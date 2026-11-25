@@ -1,5 +1,5 @@
 import type { FastifyInstance } from 'fastify';
-import { env } from './config.js';
+import { env, loadFeatured } from './config.js';
 import type { Policy } from './policy.js';
 import { canRead, canSurface, domainOf, filterStates } from './policy.js';
 import { hasFreshStepUp, type Principal } from './auth.js';
@@ -43,6 +43,7 @@ function giveGrant(sub: string, surface: string): void {
 
 export function registerRoutes(app: FastifyInstance, deps: Deps): void {
   const { policy, audit, ha, push, chat } = deps;
+  const featured = new Set(loadFeatured());
   const who = (req: any) => req.principal as Principal;
 
   const gate = (req: any, reply: any, surface: string): Principal | null => {
@@ -384,16 +385,25 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
 
   // -------------------------------------------------------------- rooms ----
   /** The home screen: entities grouped by HA area, already policy-filtered. */
-  app.get('/api/v1/rooms', async (req, reply) => {
+  app.get<{ Querystring: { all?: string } }>('/api/v1/rooms', async (req, reply) => {
     const p = gate(req, reply, 'home');
     if (!p) return;
-    const visible = filterStates(policy, p.role, ha.snapshot());
-    const interesting = new Set(['light', 'switch', 'fan', 'media_player', 'climate', 'cover', 'lock', 'vacuum']);
+    const showAll = req.query.all === '1' || featured.size === 0;
+    const visible = filterStates(policy, p.role, ha.snapshot())
+      // The curated list narrows what is *shown*; the policy above already
+      // decided what may be seen at all, and this can only ever remove more.
+      .filter((s) => showAll || featured.has(s.entity_id));
+    const interesting = new Set([
+      'light', 'switch', 'fan', 'media_player', 'climate', 'cover', 'lock', 'vacuum',
+      ...(showAll ? [] : ['script']),
+    ]);
     const rooms = new Map<string, any[]>();
     for (const s of visible) {
       const domain = domainOf(s.entity_id);
       if (!interesting.has(domain)) continue;
-      const area = (s.attributes?.area as string) ?? inferArea(s.entity_id, s.attributes);
+      // The real area from HA's registry. Scripts have none by design, and a
+      // genuinely unassigned entity says so rather than being guessed at.
+      const area = ha.areaOf(s.entity_id) ?? (domain === 'script' ? 'Shortcuts' : 'Unassigned');
       const list = rooms.get(area) ?? [];
       list.push({
         entity_id: s.entity_id,
@@ -410,9 +420,14 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
       });
       rooms.set(area, list);
     }
-    return [...rooms.entries()]
-      .map(([area, entities]) => ({ area, entities: entities.sort((a, b) => a.name.localeCompare(b.name)) }))
-      .sort((a, b) => a.area.localeCompare(b.area));
+    return {
+      curated: !showAll,
+      featured_count: featured.size,
+      total_visible: filterStates(policy, p.role, ha.snapshot()).length,
+      rooms: [...rooms.entries()]
+        .map(([area, entities]) => ({ area, entities: entities.sort((a, b) => a.name.localeCompare(b.name)) }))
+        .sort((a, b) => a.area.localeCompare(b.area)),
+    };
   });
 }
 
@@ -422,21 +437,3 @@ function pick(attrs: Record<string, unknown> | undefined, keys: string[]): Recor
   return out;
 }
 
-/**
- * HA does not put the area on the state object, and the registry is only
- * available over the WebSocket admin API. Grouping by the leading words of the
- * friendly name is a pragmatic stand-in that matches how this house is named
- * ("Living Room Lamp", "Office Light") — not perfect, and honest about it.
- */
-const KNOWN_AREAS = [
-  'Living Room', 'Rec Room', 'Bonus Room', 'Office', 'Kitchen', 'Dining Room', 'Basement',
-  'Bedroom', 'Master Bedroom', 'Bathroom', 'Garage', 'Porch', 'Back Door', 'Front Door',
-  'Laundry', 'Hallway', 'Outside', 'Reading',
-];
-function inferArea(entityId: string, attrs: Record<string, unknown> | undefined): string {
-  const name = String(attrs?.friendly_name ?? entityId);
-  for (const a of KNOWN_AREAS) {
-    if (name.toLowerCase().startsWith(a.toLowerCase())) return a;
-  }
-  return 'Other';
-}

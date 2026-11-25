@@ -18,10 +18,16 @@ type Listener = (state: HaState) => void;
  */
 export class HaClient {
   readonly states = new Map<string, HaState>();
+  /** entity_id → area name, resolved from HA's own registries. */
+  readonly areas = new Map<string, string>();
+  areasLoaded = false;
   connected = false;
   lastError: string | null = null;
   private ws: WebSocket | null = null;
   private nextId = 1;
+  private pending = new Map<number, (result: unknown) => void>();
+  private areaNames = new Map<string, string>();
+  private deviceArea = new Map<string, string>();
   private listeners = new Set<Listener>();
   private backoffMs = 1000;
   private stopped = false;
@@ -79,13 +85,22 @@ export class HaClient {
         this.connected = true;
         this.lastError = null;
         this.backoffMs = 1000;
-        ws.send(JSON.stringify({ id: this.nextId++, type: 'get_states' }));
+        this.send(ws, { type: 'get_states' }, (result) => {
+          for (const s of result as HaState[]) this.states.set(s.entity_id, s);
+          this.log(`ha: state cache primed with ${this.states.size} entities`);
+        });
         ws.send(JSON.stringify({ id: this.nextId++, type: 'subscribe_events', event_type: 'state_changed' }));
+        this.loadRegistries(ws);
         return;
       }
-      if (msg.type === 'result' && Array.isArray(msg.result)) {
-        for (const s of msg.result as HaState[]) this.states.set(s.entity_id, s);
-        this.log(`ha: state cache primed with ${this.states.size} entities`);
+      if (msg.type === 'result' && this.pending.has(msg.id)) {
+        const fn = this.pending.get(msg.id)!;
+        this.pending.delete(msg.id);
+        if (msg.success === false) {
+          this.log(`ha: request ${msg.id} failed: ${JSON.stringify(msg.error ?? {})}`);
+        } else {
+          try { fn(msg.result); } catch (err) { this.log(`ha: handler threw ${(err as Error).message}`); }
+        }
         return;
       }
       if (msg.type === 'event' && msg.event?.event_type === 'state_changed') {
@@ -121,6 +136,45 @@ export class HaClient {
       this.lastError = String(err instanceof Error ? err.message : err);
       this.log(`ha: socket error ${this.lastError}`);
     });
+  }
+
+  private send(ws: WebSocket, payload: Record<string, unknown>, onResult: (r: unknown) => void): void {
+    const id = this.nextId++;
+    this.pending.set(id, onResult);
+    ws.send(JSON.stringify({ id, ...payload }));
+  }
+
+  /**
+   * HA does not put the area on the state object — it lives only in the
+   * registries, which are WebSocket-only. Resolve entity → area properly:
+   * an entity's own area_id wins, otherwise it inherits its device's.
+   */
+  private loadRegistries(ws: WebSocket): void {
+    this.send(ws, { type: 'config/area_registry/list' }, (r) => {
+      for (const a of r as Array<{ area_id: string; name: string }>) {
+        this.areaNames.set(a.area_id, a.name);
+      }
+      this.send(ws, { type: 'config/device_registry/list' }, (rd) => {
+        for (const d of rd as Array<{ id: string; area_id: string | null }>) {
+          if (d.area_id) this.deviceArea.set(d.id, d.area_id);
+        }
+        this.send(ws, { type: 'config/entity_registry/list' }, (re) => {
+          this.areas.clear();
+          for (const e of re as Array<{ entity_id: string; area_id: string | null; device_id: string | null }>) {
+            const areaId = e.area_id ?? (e.device_id ? this.deviceArea.get(e.device_id) : undefined);
+            const name = areaId ? this.areaNames.get(areaId) : undefined;
+            if (name) this.areas.set(e.entity_id, name);
+          }
+          this.areasLoaded = true;
+          this.log(`ha: area registry resolved ${this.areas.size} entities into ${this.areaNames.size} areas`);
+        });
+      });
+    });
+  }
+
+  /** The real area, or null. Never a guess. */
+  areaOf(entityId: string): string | null {
+    return this.areas.get(entityId) ?? null;
   }
 
   snapshot(): HaState[] {

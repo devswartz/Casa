@@ -19,6 +19,7 @@ export const env = {
   dataDir: process.env.CASA_DATA ?? '/data',
   policyPath: process.env.CASA_POLICY ?? '/app/config/policy.yaml',
   usersPath: process.env.CASA_USERS ?? '/app/config/users.yaml',
+  homePath: process.env.CASA_HOME ?? '/app/config/home.yaml',
   haUrl: (process.env.CASA_HA_URL ?? '').replace(/\/+$/, ''),
   haToken: process.env.CASA_HA_TOKEN ?? '',
   oidcIssuer: process.env.CASA_OIDC_ISSUER ?? '',
@@ -73,6 +74,16 @@ export function loadPolicy(path = env.policyPath): Policy {
     throw new Error(`policy ${path} is invalid:\n  - ${problems.join('\n  - ')}`);
   }
   return policy;
+}
+
+/** The curated Home list. A display filter only — never a permission. */
+export function loadFeatured(path = env.homePath): string[] {
+  try {
+    const doc = YAML.parse(readFileSync(path, 'utf8')) as { featured?: string[] };
+    return doc.featured ?? [];
+  } catch {
+    return [];
+  }
 }
 
 export function loadUsers(path = env.usersPath): UserMapping[] {

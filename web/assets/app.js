@@ -7,7 +7,7 @@
 const IDP = { authorize: null, token: null, issuer: null };
 const S = {
   token: null, me: null, states: new Map(), rooms: [], view: 'home',
-  pending: null, ws: null, chat: [],
+  pending: null, ws: null, chat: [], home: null, showAll: false,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -151,19 +151,51 @@ const friendly = (id) => S.states.get(id)?.attributes?.friendly_name || id;
 const isOn = (st) => ['on', 'open', 'playing', 'cleaning', 'heat', 'cool', 'heat_cool', 'unlocked'].includes(st);
 
 /* ----------------------------------------------------------------- views */
-const GLYPH = { light: '☀', switch: '⏻', fan: '✱', media_player: '▶', climate: '◈', cover: '▭', lock: '⚿', vacuum: '◌' };
+const GLYPH = { light: '☀', switch: '⏻', fan: '✱', media_player: '▶', climate: '◈', cover: '▭', lock: '⚿', vacuum: '◌', script: '➔' };
+
+async function loadHome() {
+  S.home = await apiJson('/api/v1/rooms' + (S.showAll ? '?all=1' : ''));
+  S.rooms = S.home.rooms || [];
+  renderHome();
+}
 
 function renderHome() {
   const v = $('view-home'); v.textContent = '';
-  if (!S.rooms.length) { v.append(el('p', 'empty', 'No rooms to show.')); return; }
+  if (!S.rooms.length) { v.append(el('p', 'empty', 'Nothing to show.')); return; }
+
+  // Scenes and scripts first: they are the things you tap on purpose, rather
+  // than scroll past looking for.
+  const scripts = S.rooms.flatMap((r) => r.entities).filter((e) => e.domain === 'script');
+  if (scripts.length) {
+    const g = el('div', 'group');
+    g.append(headRow('Shortcuts', String(scripts.length)));
+    const card = el('div', 'card');
+    for (const e of scripts) card.append(entityRow(e));
+    g.append(card); v.append(g);
+  }
+
   for (const room of S.rooms) {
+    const entities = room.entities.filter((e) => e.domain !== 'script');
+    if (!entities.length) continue;
     const g = el('div', 'group');
     const head = el('div', 'group-head');
-    head.append(el('h2', null, room.area), el('span', 'count', String(room.entities.length)));
+    head.append(el('h2', null, room.area), el('span', 'count', String(entities.length)));
     const card = el('div', 'card');
-    for (const e of room.entities) card.append(entityRow(e));
+    for (const e of entities) card.append(entityRow(e));
     g.append(head, card); v.append(g);
   }
+
+  // The escape hatch, stated plainly rather than hidden in a menu.
+  const foot = el('p', 'empty');
+  const shown = S.rooms.reduce((n, r) => n + r.entities.length, 0);
+  foot.textContent = S.home?.curated
+    ? `Showing the ${shown} devices you use. `
+    : `Showing all ${shown} devices. `;
+  const toggle = el('button', 'pill', S.home?.curated ? 'Show everything' : 'Show only what I use');
+  toggle.type = 'button';
+  toggle.onclick = async () => { S.showAll = !S.showAll; await loadHome(); };
+  foot.append(toggle);
+  v.append(foot);
 }
 
 function entityRow(e) {
@@ -214,6 +246,15 @@ function entityRow(e) {
     const b = el('button', 'pill', isOn(state) ? 'Pause' : 'Play'); b.type = 'button';
     b.onclick = () => act(e.entity_id, 'media_play_pause');
     row.append(b);
+  } else if (e.domain === 'script') {
+    const b = el('button', 'pill', 'Run'); b.type = 'button';
+    b.onclick = async () => {
+      b.textContent = '…';
+      const ok = await act(e.entity_id, 'turn_on');
+      b.textContent = ok ? 'Done' : 'Run';
+      setTimeout(() => { b.textContent = 'Run'; }, 2000);
+    };
+    row.append(b);
   } else if (e.domain === 'vacuum') {
     const b = el('button', 'pill', isOn(state) ? 'Stop' : 'Clean'); b.type = 'button';
     b.onclick = () => act(e.entity_id, isOn(state) ? 'return_to_base' : 'start');
@@ -238,6 +279,7 @@ function dimmer(e, brightness) {
 }
 
 function subtitle(e, state, live) {
+  if (e.domain === 'script') return 'Tap to run';
   if (e.step_up_required) return 'Needs confirmation';
   if (e.domain === 'media_player' && live?.attributes?.media_title) return live.attributes.media_title;
   if (e.domain === 'climate') {
@@ -531,7 +573,7 @@ function openStream() {
 function patchRow(state) {
   const row = document.querySelector(`.row[data-entity="${CSS.escape(state.entity_id)}"]`);
   if (!row) return;
-  const room = S.rooms.find((r) => r.entities.some((e) => e.entity_id === state.entity_id));
+  const room = (S.rooms || []).find((r) => r.entities.some((e) => e.entity_id === state.entity_id));
   const e = room?.entities.find((x) => x.entity_id === state.entity_id);
   if (e) row.replaceWith(entityRow(e));
 }
@@ -553,7 +595,7 @@ async function show(view) {
   for (const t of document.querySelectorAll('.tab')) t.setAttribute('aria-selected', String(t.dataset.view === view));
   for (const s of document.querySelectorAll('.view')) s.hidden = s.id !== 'view-' + view;
   banner(null);
-  if (view === 'home') { S.rooms = await apiJson('/api/v1/rooms'); renderHome(); }
+  if (view === 'home') await loadHome();
   if (view === 'cameras') renderCameras();
   if (view === 'media') renderMedia();
   if (view === 'money') renderMoney();
