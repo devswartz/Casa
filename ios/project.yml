@@ -1,0 +1,42 @@
+# XcodeGen spec. The project file itself is generated in CI, so there is no
+# .xcodeproj to merge-conflict over and the whole app stays reviewable as text.
+#   brew install xcodegen && xcodegen generate
+name: Casa
+options:
+  bundleIdPrefix: com.devswartz
+  deploymentTarget: { iOS: "17.0" }
+  createIntermediateGroups: true
+settings:
+  base:
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    SWIFT_VERSION: "5.10"
+    # Set DEVELOPMENT_TEAM in CI (or locally) rather than committing it.
+    CODE_SIGN_STYLE: Automatic
+targets:
+  Casa:
+    type: application
+    platform: iOS
+    sources: [Casa]
+    info:
+      path: Casa/Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.devswartz.casa
+        INFOPLIST_FILE: Casa/Info.plist
+        TARGETED_DEVICE_FAMILY: "1,2"
+    entitlements:
+      path: Casa/Casa.entitlements
+      properties:
+        aps-environment: production
+    dependencies:
+      - target: CasaNotifications
+        embed: true
+  CasaNotifications:
+    type: app-extension
+    platform: iOS
+    sources: [CasaNotifications]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.devswartz.casa.notifications
+        INFOPLIST_FILE: CasaNotifications/Info.plist

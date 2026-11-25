@@ -1,0 +1,317 @@
+import type { FastifyInstance } from 'fastify';
+import { env } from './config.js';
+import type { Policy } from './policy.js';
+import { canRead, canSurface, domainOf, filterStates } from './policy.js';
+import { hasFreshStepUp, type Principal } from './auth.js';
+import type { Audit } from './audit.js';
+import type { HaClient } from './ha.js';
+import type { Push } from './push.js';
+import type { Chat } from './chat.js';
+import { frigate, jellyfin, prometheus, proxyBytes, sure } from './upstreams.js';
+import { signedUrl, verify } from './sign.js';
+
+export interface Deps {
+  policy: Policy;
+  audit: Audit;
+  ha: HaClient;
+  push: Push;
+  chat: Chat;
+}
+
+/** Reads are denied as 404 so a refusal never confirms that something exists. */
+const notFound = (reply: any) => reply.code(404).send({ error: 'not_found' });
+
+export function registerRoutes(app: FastifyInstance, deps: Deps): void {
+  const { policy, audit, ha, push, chat } = deps;
+  const who = (req: any) => req.principal as Principal;
+
+  const gate = (req: any, reply: any, surface: string): Principal | null => {
+    const p = who(req);
+    const d = canSurface(policy, p.role, surface);
+    if (!d.allow) {
+      audit.log({
+        user: p.user, role: p.role, device: p.device, source: 'ui',
+        method: `${req.method} ${req.url.split('?')[0]}`, target: surface,
+        decision: 'deny', reason: d.reason,
+      });
+      notFound(reply);
+      return null;
+    }
+    if (d.stepup && !hasFreshStepUp(p)) {
+      audit.log({
+        user: p.user, role: p.role, device: p.device, source: 'ui',
+        method: `${req.method} ${req.url.split('?')[0]}`, target: surface,
+        decision: 'stepup-required', reason: 'surface requires a fresh assertion',
+      });
+      reply.code(403).send({ error: 'step_up_required', surface, max_age_sec: env.stepUpMaxAgeSec });
+      return null;
+    }
+    return p;
+  };
+
+  // ------------------------------------------------------------- cameras ---
+  app.get('/api/v1/cameras', async (req, reply) => {
+    const p = gate(req, reply, 'cameras');
+    if (!p) return;
+    if (!frigate.enabled()) return [];
+    const all = await frigate.cameras();
+    return all
+      .filter((c) => canRead(policy, p.role, `camera.${c}`).allow)
+      .map((c) => ({
+        name: c,
+        entity_id: `camera.${c}`,
+        snapshot: `/api/v1/cameras/${encodeURIComponent(c)}/snapshot`,
+      }));
+  });
+
+  app.get<{ Params: { name: string } }>('/api/v1/cameras/:name/snapshot', async (req, reply) => {
+    const p = gate(req, reply, 'cameras');
+    if (!p) return;
+    const name = req.params.name;
+    if (!canRead(policy, p.role, `camera.${name}`).allow) return notFound(reply);
+    const r = await proxyBytes(frigate.snapshotUrl(name));
+    return reply.code(r.status).header('content-type', r.contentType).header('cache-control', 'no-store').send(r.body);
+  });
+
+  app.get<{ Querystring: { camera?: string; limit?: string; label?: string } }>(
+    '/api/v1/clips',
+    async (req, reply) => {
+      const p = gate(req, reply, 'cameras');
+      if (!p) return;
+      if (!frigate.enabled()) return [];
+      const camera = req.query.camera;
+      if (camera && !canRead(policy, p.role, `camera.${camera}`).allow) return notFound(reply);
+      const evs = await frigate.events({
+        camera,
+        label: req.query.label,
+        limit: Math.min(Number(req.query.limit ?? 20) || 20, 100),
+      });
+      return evs
+        .filter((e) => canRead(policy, p.role, `camera.${e.camera}`).allow)
+        .map((e) => ({
+          id: e.id,
+          camera: e.camera,
+          label: e.label,
+          start: e.start_time,
+          end: e.end_time,
+          score: e.data?.score ?? e.top_score ?? null,
+          has_clip: e.has_clip,
+          thumbnail: `/api/v1/clips/${e.id}/thumbnail`,
+          clip: e.has_clip ? `/api/v1/clips/${e.id}/video` : null,
+          // Shareable with a push notification: no session needed, expires.
+          push_image: env.signingSecret
+            ? signedUrl(env.signingSecret, env.publicBase, `/api/v1/snapshot/${e.id}`, 600)
+            : null,
+        }));
+    },
+  );
+
+  app.get<{ Params: { id: string } }>('/api/v1/clips/:id/thumbnail', async (req, reply) => {
+    const p = gate(req, reply, 'cameras');
+    if (!p) return;
+    const r = await proxyBytes(frigate.eventSnapshotUrl(req.params.id));
+    return reply.code(r.status).header('content-type', r.contentType).send(r.body);
+  });
+
+  app.get<{ Params: { id: string } }>('/api/v1/clips/:id/video', async (req, reply) => {
+    const p = gate(req, reply, 'cameras');
+    if (!p) return;
+    const r = await proxyBytes(frigate.eventClipUrl(req.params.id));
+    return reply.code(r.status).header('content-type', r.contentType).send(r.body);
+  });
+
+  /**
+   * Signed, session-less snapshot — this is the one route the iOS Notification
+   * Service Extension can reach, because it runs outside the app's session.
+   */
+  app.get<{ Params: { id: string }; Querystring: { exp?: string; sig?: string } }>(
+    '/api/v1/snapshot/:id',
+    { config: { public: true } },
+    async (req, reply) => {
+      const path = `/api/v1/snapshot/${req.params.id}`;
+      const ok = verify(env.signingSecret, path, Number(req.query.exp ?? 0), String(req.query.sig ?? ''));
+      if (!ok) return reply.code(403).send({ error: 'bad_signature' });
+      const r = await proxyBytes(frigate.eventSnapshotUrl(req.params.id));
+      return reply.code(r.status).header('content-type', r.contentType).send(r.body);
+    },
+  );
+
+  // --------------------------------------------------------------- media ---
+  app.get<{ Querystring: { kind?: string } }>('/api/v1/media', async (req, reply) => {
+    const p = gate(req, reply, 'media');
+    if (!p) return;
+    if (!jellyfin.enabled()) return { latest: [], resume: [] };
+    const [latest, resume] = await Promise.all([jellyfin.latest(), jellyfin.resume()]);
+    const shape = (i: any) => ({
+      id: i.Id, name: i.Name, type: i.Type, series: i.SeriesName ?? null,
+      year: i.ProductionYear ?? null,
+      watched_pct: i.UserData?.PlayedPercentage ?? null,
+      image: `/api/v1/media/image/${i.Id}`,
+    });
+    return { latest: latest.map(shape), resume: resume.map(shape) };
+  });
+
+  app.get<{ Params: { id: string } }>('/api/v1/media/image/:id', async (req, reply) => {
+    const p = gate(req, reply, 'media');
+    if (!p) return;
+    const r = await proxyBytes(jellyfin.imageUrl(req.params.id), jellyfin.headers());
+    return reply
+      .code(r.status)
+      .header('content-type', r.contentType)
+      .header('cache-control', 'private, max-age=3600')
+      .send(r.body);
+  });
+
+  // ------------------------------------------------------------- metrics ---
+  app.get('/api/v1/metrics', async (req, reply) => {
+    const p = gate(req, reply, 'metrics');
+    if (!p) return;
+    if (!prometheus.enabled()) return {};
+    const names = prometheus.queries();
+    const out: Record<string, unknown> = {};
+    await Promise.all(
+      names.map(async (n) => {
+        try {
+          out[n] = await prometheus.instant(n);
+        } catch (err) {
+          out[n] = { error: (err as Error).message };
+        }
+      }),
+    );
+    return out;
+  });
+
+  // ------------------------------------------------------------- finance ---
+  // Admin only AND step-up — both enforced by `gate` from the policy file.
+  app.get('/api/v1/finance', async (req, reply) => {
+    const p = gate(req, reply, 'finance');
+    if (!p) return;
+    if (!sure.enabled()) return { accounts: null, budgets: null };
+    const [accounts, budgets] = await Promise.all([
+      sure.accounts().catch((e) => ({ error: String(e.message) })),
+      sure.budgets().catch((e) => ({ error: String(e.message) })),
+    ]);
+    audit.log({
+      user: p.user, role: p.role, device: p.device, source: 'ui',
+      method: 'GET /api/v1/finance', target: 'finance', decision: 'allow',
+    });
+    return { accounts, budgets };
+  });
+
+  app.get<{ Querystring: { per_page?: string; page?: string } }>(
+    '/api/v1/finance/transactions',
+    async (req, reply) => {
+      const p = gate(req, reply, 'finance');
+      if (!p) return;
+      if (!sure.enabled()) return [];
+      audit.log({
+        user: p.user, role: p.role, device: p.device, source: 'ui',
+        method: 'GET /api/v1/finance/transactions', target: 'finance', decision: 'allow',
+      });
+      return sure.transactions(
+        Math.min(Number(req.query.per_page ?? 25) || 25, 100),
+        Math.max(Number(req.query.page ?? 1) || 1, 1),
+      );
+    },
+  );
+
+  // ------------------------------------------------------------- devices ---
+  app.post<{ Body: { token?: string; name?: string } }>('/api/v1/devices', async (req, reply) => {
+    const p = who(req);
+    const token = String(req.body?.token ?? '');
+    if (!/^[0-9a-fA-F]{64,200}$/.test(token)) {
+      return reply.code(400).send({ error: 'a hex APNs device token is required' });
+    }
+    push.register(p.user, token, req.body?.name);
+    audit.log({
+      user: p.user, role: p.role, device: p.device, source: 'ui',
+      method: 'POST /api/v1/devices', decision: 'allow',
+      params: { name: req.body?.name ?? null },
+    });
+    return { ok: true, apns_configured: push.configured() };
+  });
+
+  // ---------------------------------------------------------------- chat ---
+  app.post<{ Body: { messages?: unknown; thread_id?: string } }>('/api/v1/chat', async (req, reply) => {
+    const p = gate(req, reply, 'chat');
+    if (!p) return;
+    if (!chat.enabled()) return reply.code(503).send({ error: 'assistant_not_configured' });
+    if (chat.overBudget()) {
+      return reply.code(429).send({ error: 'daily_budget_reached', usage: chat.usageToday() });
+    }
+    const msgs = Array.isArray(req.body?.messages) ? (req.body!.messages as any[]) : [];
+    if (msgs.length === 0) return reply.code(400).send({ error: 'messages[] is required' });
+    const threadId = String(req.body?.thread_id ?? `t-${Date.now()}`);
+    try {
+      const out = await chat.respond(msgs, p, { policy, audit, ha }, threadId);
+      return { ...out, thread_id: threadId, usage_today: chat.usageToday() };
+    } catch (err) {
+      req.log.error({ err }, 'chat failed');
+      return reply.code(502).send({ error: (err as Error).message });
+    }
+  });
+
+  app.get('/api/v1/chat/usage', async (req, reply) => {
+    const p = gate(req, reply, 'chat');
+    if (!p) return;
+    return { ...chat.usageToday(), cap: env.chatDailyTokenCap, model: env.chatModel, enabled: chat.enabled() };
+  });
+
+  // -------------------------------------------------------------- rooms ----
+  /** The home screen: entities grouped by HA area, already policy-filtered. */
+  app.get('/api/v1/rooms', async (req, reply) => {
+    const p = gate(req, reply, 'home');
+    if (!p) return;
+    const visible = filterStates(policy, p.role, ha.snapshot());
+    const interesting = new Set(['light', 'switch', 'fan', 'media_player', 'climate', 'cover', 'lock', 'vacuum']);
+    const rooms = new Map<string, any[]>();
+    for (const s of visible) {
+      const domain = domainOf(s.entity_id);
+      if (!interesting.has(domain)) continue;
+      const area = (s.attributes?.area as string) ?? inferArea(s.entity_id, s.attributes);
+      const list = rooms.get(area) ?? [];
+      list.push({
+        entity_id: s.entity_id,
+        name: (s.attributes?.friendly_name as string) ?? s.entity_id,
+        domain,
+        state: s.state,
+        step_up_required: canRead(policy, p.role, s.entity_id).allow
+          ? (canRead(policy, p.role, s.entity_id) as { stepup: boolean }).stepup
+          : false,
+        attributes: pick(s.attributes, [
+          'brightness', 'color_temp', 'current_temperature', 'temperature',
+          'hvac_action', 'media_title', 'volume_level', 'battery_level',
+        ]),
+      });
+      rooms.set(area, list);
+    }
+    return [...rooms.entries()]
+      .map(([area, entities]) => ({ area, entities: entities.sort((a, b) => a.name.localeCompare(b.name)) }))
+      .sort((a, b) => a.area.localeCompare(b.area));
+  });
+}
+
+function pick(attrs: Record<string, unknown> | undefined, keys: string[]): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const k of keys) if (attrs && attrs[k] !== undefined) out[k] = attrs[k];
+  return out;
+}
+
+/**
+ * HA does not put the area on the state object, and the registry is only
+ * available over the WebSocket admin API. Grouping by the leading words of the
+ * friendly name is a pragmatic stand-in that matches how this house is named
+ * ("Living Room Lamp", "Office Light") — not perfect, and honest about it.
+ */
+const KNOWN_AREAS = [
+  'Living Room', 'Rec Room', 'Bonus Room', 'Office', 'Kitchen', 'Dining Room', 'Basement',
+  'Bedroom', 'Master Bedroom', 'Bathroom', 'Garage', 'Porch', 'Back Door', 'Front Door',
+  'Laundry', 'Hallway', 'Outside', 'Reading',
+];
+function inferArea(entityId: string, attrs: Record<string, unknown> | undefined): string {
+  const name = String(attrs?.friendly_name ?? entityId);
+  for (const a of KNOWN_AREAS) {
+    if (name.toLowerCase().startsWith(a.toLowerCase())) return a;
+  }
+  return 'Other';
+}

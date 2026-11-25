@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#11161c">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>Casa</title>
+<link rel="manifest" href="/app.webmanifest">
+<link rel="stylesheet" href="/assets/styles.css">
+</head>
+<body>
+<div id="boot" class="boot"><div class="boot-mark">casa</div><div id="boot-msg" class="boot-msg">starting…</div></div>
+
+<header id="topbar" class="topbar" hidden>
+  <div class="topbar-row">
+    <h1 id="view-title">Home</h1>
+    <button id="who" class="who" type="button" title="Session"></button>
+  </div>
+  <div id="banner" class="banner" hidden></div>
+</header>
+
+<main id="main" hidden>
+  <section id="view-home" class="view"></section>
+  <section id="view-cameras" class="view" hidden></section>
+  <section id="view-media" class="view" hidden></section>
+  <section id="view-money" class="view" hidden></section>
+  <section id="view-lab" class="view" hidden></section>
+  <section id="view-ask" class="view" hidden>
+    <div id="chat-log" class="chat-log"></div>
+    <form id="chat-form" class="chat-form">
+      <input id="chat-input" class="chat-input" type="text" autocomplete="off"
+             placeholder="Ask about the house…" aria-label="Ask about the house">
+      <button class="chat-send" type="submit" aria-label="Send">→</button>
+    </form>
+  </section>
+</main>
+
+<nav id="tabs" class="tabs" hidden>
+  <button class="tab" data-view="home" type="button"><span class="ico">◧</span>Home</button>
+  <button class="tab" data-view="cameras" type="button"><span class="ico">◉</span>Cameras</button>
+  <button class="tab" data-view="media" type="button"><span class="ico">▶</span>Media</button>
+  <button class="tab" data-view="money" type="button" hidden><span class="ico">◆</span>Money</button>
+  <button class="tab" data-view="lab" type="button" hidden><span class="ico">▦</span>Lab</button>
+  <button class="tab" data-view="ask" type="button"><span class="ico">✳</span>Ask</button>
+</nav>
+
+<div id="sheet" class="sheet" hidden>
+  <div class="sheet-card">
+    <h2 id="sheet-title">Confirm</h2>
+    <p id="sheet-body"></p>
+    <div class="sheet-actions">
+      <button id="sheet-cancel" class="btn btn-quiet" type="button">Cancel</button>
+      <button id="sheet-ok" class="btn btn-danger" type="button">Confirm</button>
+    </div>
+  </div>
+</div>
+
+<script type="module" src="/assets/app.js"></script>
+</body>
+</html>

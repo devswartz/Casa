@@ -1,0 +1,43 @@
+services:
+  api:
+    build: .
+    image: casa-api:local
+    container_name: casa-api
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      CASA_HOST: 0.0.0.0
+      CASA_PORT: 8080
+      CASA_DATA: /data
+      CASA_POLICY: /app/config/policy.yaml
+      CASA_USERS: /app/config/users.yaml
+      CASA_WEB_ROOT: /app/web
+      # CASA_OIDC_AUDIENCE comes from .env (it is the OIDC client_id). Do NOT
+      # set it here: compose's `environment:` overrides `env_file:`, which is
+      # exactly how a stale value silently survived an .env edit.
+    volumes:
+      - ./data:/data
+    ports:
+      - "3200:8080"
+
+  # Identity provider. Passkey enrollment needs the real HTTPS origin, because
+  # WebAuthn binds each credential to the RP ID.
+  #
+  # Hostname is id.devswartz.com, NOT id.home.devswartz.com: Cloudflare's
+  # Universal SSL covers only one level of subdomain (*.devswartz.com), so a
+  # two-level host would serve a certificate error on the login page.
+  idp:
+    image: ghcr.io/pocket-id/pocket-id:latest
+    container_name: casa-idp
+    profiles: ["idp"]
+    restart: unless-stopped
+    # Its OWN env file, deliberately: sharing .env would inject the Home
+    # Assistant token into the identity provider for no reason.
+    env_file: .env.idp
+    environment:
+      APP_URL: https://id.devswartz.com
+      TRUST_PROXY: "true"
+    volumes:
+      - ./idp-data:/app/data
+    ports:
+      - "3201:1411"

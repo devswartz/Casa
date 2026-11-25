@@ -1,0 +1,131 @@
+import { env } from './config.js';
+
+const TIMEOUT = 15_000;
+
+async function getJson<T>(url: string, headers: Record<string, string> = {}): Promise<T> {
+  const res = await fetch(url, { headers, signal: AbortSignal.timeout(TIMEOUT) });
+  if (!res.ok) throw new Error(`${url} -> ${res.status}`);
+  return (await res.json()) as T;
+}
+
+/** Pass an upstream binary response (image/video) straight through. */
+export async function proxyBytes(
+  url: string,
+  headers: Record<string, string> = {},
+): Promise<{ status: number; contentType: string; body: Buffer }> {
+  const res = await fetch(url, { headers, signal: AbortSignal.timeout(30_000) });
+  const body = Buffer.from(await res.arrayBuffer());
+  return {
+    status: res.status,
+    contentType: res.headers.get('content-type') ?? 'application/octet-stream',
+    body,
+  };
+}
+
+// ---------------------------------------------------------------- Frigate ---
+export interface FrigateEvent {
+  id: string;
+  camera: string;
+  label: string;
+  start_time: number;
+  end_time: number | null;
+  has_clip: boolean;
+  has_snapshot: boolean;
+  zones: string[];
+  top_score?: number;
+  data?: { score?: number };
+}
+
+export const frigate = {
+  enabled: () => env.frigateUrl !== '',
+  async cameras(): Promise<string[]> {
+    const cfg = await getJson<{ cameras: Record<string, unknown> }>(`${env.frigateUrl}/api/config`);
+    return Object.keys(cfg.cameras ?? {});
+  },
+  async events(opts: { camera?: string; limit?: number; label?: string } = {}) {
+    const p = new URLSearchParams({ limit: String(opts.limit ?? 20) });
+    if (opts.camera) p.set('cameras', opts.camera);
+    if (opts.label) p.set('labels', opts.label);
+    return getJson<FrigateEvent[]>(`${env.frigateUrl}/api/events?${p}`);
+  },
+  snapshotUrl: (camera: string) => `${env.frigateUrl}/api/${encodeURIComponent(camera)}/latest.jpg?h=720`,
+  eventSnapshotUrl: (id: string) => `${env.frigateUrl}/api/events/${encodeURIComponent(id)}/snapshot.jpg?h=480`,
+  eventClipUrl: (id: string) => `${env.frigateUrl}/api/events/${encodeURIComponent(id)}/clip.mp4`,
+};
+
+// --------------------------------------------------------------- Jellyfin ---
+export interface JfItem {
+  Id: string;
+  Name: string;
+  Type: string;
+  SeriesName?: string;
+  ProductionYear?: number;
+  UserData?: { PlayedPercentage?: number };
+  RunTimeTicks?: number;
+}
+
+const jfHeaders = () => ({ Authorization: `MediaBrowser Token="${env.jellyfinToken}"` });
+
+export const jellyfin = {
+  enabled: () => env.jellyfinUrl !== '' && env.jellyfinToken !== '',
+  async latest(limit = 12): Promise<JfItem[]> {
+    return getJson<JfItem[]>(
+      `${env.jellyfinUrl}/Users/${env.jellyfinUserId}/Items/Latest?Limit=${limit}&EnableImages=true`,
+      jfHeaders(),
+    );
+  },
+  async resume(limit = 8): Promise<JfItem[]> {
+    const d = await getJson<{ Items: JfItem[] }>(
+      `${env.jellyfinUrl}/Users/${env.jellyfinUserId}/Items/Resume?Limit=${limit}`,
+      jfHeaders(),
+    );
+    return d.Items ?? [];
+  },
+  imageUrl: (id: string) =>
+    `${env.jellyfinUrl}/Items/${encodeURIComponent(id)}/Images/Primary?maxHeight=400&quality=85`,
+  headers: jfHeaders,
+};
+
+// ------------------------------------------------------------- Prometheus ---
+/**
+ * Named queries only. Accepting raw PromQL from a browser would let any
+ * signed-in user read every series the homelab exposes, which is precisely
+ * the thing the policy layer exists to prevent.
+ */
+export const PROM_QUERIES: Record<string, string> = {
+  cpu_by_container: 'topk(8, sum by (name) (rate(container_cpu_usage_seconds_total{name!=""}[5m])) * 100)',
+  mem_by_container: 'topk(8, sum by (name) (container_memory_working_set_bytes{name!=""}) / 1024 / 1024)',
+  host_load: 'node_load1',
+  host_mem_available_pct:
+    '100 * node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes',
+  host_fs_used_pct:
+    '100 - (100 * sum by (mountpoint) (node_filesystem_avail_bytes{fstype!~"tmpfs|overlay"}) / sum by (mountpoint) (node_filesystem_size_bytes{fstype!~"tmpfs|overlay"}))',
+  up_targets: 'sum by (job) (up)',
+};
+
+export const prometheus = {
+  enabled: () => env.prometheusUrl !== '',
+  async instant(name: string) {
+    const q = PROM_QUERIES[name];
+    if (!q) throw new Error(`unknown query: ${name}`);
+    const d = await getJson<{ data: { result: unknown[] } }>(
+      `${env.prometheusUrl}/api/v1/query?query=${encodeURIComponent(q)}`,
+    );
+    return d.data?.result ?? [];
+  },
+  queries: () => Object.keys(PROM_QUERIES),
+};
+
+// ------------------------------------------------------------------- Sure ---
+const sureHeaders = () => ({ 'X-Api-Key': env.sureKey });
+
+export const sure = {
+  enabled: () => env.sureUrl !== '' && env.sureKey !== '',
+  accounts: () => getJson<unknown>(`${env.sureUrl}/api/v1/accounts`, sureHeaders()),
+  budgets: () => getJson<unknown>(`${env.sureUrl}/api/v1/budgets`, sureHeaders()),
+  transactions: (perPage = 25, page = 1) =>
+    getJson<unknown>(
+      `${env.sureUrl}/api/v1/transactions?per_page=${perPage}&page=${page}`,
+      sureHeaders(),
+    ),
+};

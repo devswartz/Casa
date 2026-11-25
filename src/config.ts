@@ -1,0 +1,73 @@
+import { readFileSync } from 'node:fs';
+import YAML from 'yaml';
+import type { Policy } from './policy.js';
+import { validatePolicy } from './policy.js';
+
+export interface UserMapping {
+  user: string;
+  role: string;
+  sub?: string | null;
+  email?: string | null;
+}
+
+const num = (v: string | undefined, fallback: number) =>
+  v === undefined || v === '' ? fallback : Number(v);
+
+export const env = {
+  port: num(process.env.CASA_PORT, 8080),
+  host: process.env.CASA_HOST ?? '0.0.0.0',
+  dataDir: process.env.CASA_DATA ?? '/data',
+  policyPath: process.env.CASA_POLICY ?? '/app/config/policy.yaml',
+  usersPath: process.env.CASA_USERS ?? '/app/config/users.yaml',
+  haUrl: (process.env.CASA_HA_URL ?? '').replace(/\/+$/, ''),
+  haToken: process.env.CASA_HA_TOKEN ?? '',
+  oidcIssuer: process.env.CASA_OIDC_ISSUER ?? '',
+  oidcJwks: process.env.CASA_OIDC_JWKS ?? '',
+  oidcAudience: process.env.CASA_OIDC_AUDIENCE ?? 'casa',
+  /** When set, HS256 tokens minted by `npm run mint` are accepted. Phase-zero
+   *  only: this MUST be unset before the hostname is published. */
+  devSecret: process.env.CASA_DEV_SECRET ?? '',
+  accessTtlSec: num(process.env.CASA_ACCESS_TTL, 600),
+  stepUpMaxAgeSec: num(process.env.CASA_STEPUP_MAX_AGE, 120),
+
+  /** Secret for signed, expiring asset URLs (push images fetched with no session). */
+  signingSecret: process.env.CASA_SIGNING_SECRET ?? '',
+  publicBase: (process.env.CASA_PUBLIC_BASE ?? '').replace(/\/+$/, ''),
+
+  // Upstreams. An empty value disables that surface rather than erroring.
+  frigateUrl: (process.env.CASA_FRIGATE_URL ?? '').replace(/\/+$/, ''),
+  jellyfinUrl: (process.env.CASA_JELLYFIN_URL ?? '').replace(/\/+$/, ''),
+  jellyfinToken: process.env.CASA_JELLYFIN_TOKEN ?? '',
+  jellyfinUserId: process.env.CASA_JELLYFIN_USER_ID ?? '',
+  prometheusUrl: (process.env.CASA_PROMETHEUS_URL ?? '').replace(/\/+$/, ''),
+  sureUrl: (process.env.CASA_SURE_URL ?? '').replace(/\/+$/, ''),
+  sureKey: process.env.CASA_SURE_KEY ?? '',
+
+  // Assistant
+  anthropicKey: process.env.ANTHROPIC_API_KEY ?? '',
+  chatModel: process.env.CASA_CHAT_MODEL ?? 'claude-opus-5',
+  chatDailyTokenCap: num(process.env.CASA_CHAT_DAILY_TOKEN_CAP, 2_000_000),
+
+  // APNs (cannot be exercised until the native shell exists)
+  apnsKey: process.env.CASA_APNS_KEY ?? '',
+  apnsKeyId: process.env.CASA_APNS_KEY_ID ?? '',
+  apnsTeamId: process.env.CASA_APNS_TEAM_ID ?? '',
+  apnsTopic: process.env.CASA_APNS_TOPIC ?? '',
+  apnsSandbox: (process.env.CASA_APNS_SANDBOX ?? 'false') === 'true',
+
+  webRoot: process.env.CASA_WEB_ROOT ?? '/app/web',
+};
+
+export function loadPolicy(path = env.policyPath): Policy {
+  const policy = YAML.parse(readFileSync(path, 'utf8')) as Policy;
+  const problems = validatePolicy(policy);
+  if (problems.length) {
+    throw new Error(`policy ${path} is invalid:\n  - ${problems.join('\n  - ')}`);
+  }
+  return policy;
+}
+
+export function loadUsers(path = env.usersPath): UserMapping[] {
+  const doc = YAML.parse(readFileSync(path, 'utf8')) as { users?: UserMapping[] };
+  return doc.users ?? [];
+}
