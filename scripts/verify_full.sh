@@ -44,6 +44,11 @@ chk "deep link /auth/callback serves app"  200 "$(code $API/auth/callback)"
 chk "stylesheet"                           200 "$(code $API/assets/styles.css)"
 chk "app.js"                               200 "$(code $API/assets/app.js)"
 chk "manifest"                             200 "$(code $API/app.webmanifest)"
+# Regression guard: every one of .boot/.sheet/.tabs/.view sets `display`, which
+# outranks the UA's [hidden] rule. Without this line `el.hidden = true` does
+# nothing and the boot overlay sits on top of a working app.
+chk "[hidden] override is present"         1   "$(curl -s $API/assets/styles.css | grep -c '^\[hidden\]{display:none!important}')"
+chk "index busts the asset cache"          2   "$(curl -s $API/ | grep -cE '/assets/[a-z.]+\?v=')"
 chk "public oidc metadata, no token"       200 "$(code $API/api/v1/public/oidc)"
 # A traversal attempt correctly gets the SPA shell - that is what a single-page
 # app does with an unknown path. What matters is that no file outside the web

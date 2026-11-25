@@ -32,7 +32,9 @@ export async function serveStatic(req: any, reply: any, root: string): Promise<u
     const stat = await fs.stat(candidate);
     if (stat.isFile()) {
       const type = TYPES[extname(candidate)] ?? 'application/octet-stream';
-      const cache = rel.startsWith('assets/') ? 'public, max-age=86400' : 'no-cache';
+      // Everything here is small and same-origin, and a stale asset after a
+      // deploy is a far worse bug than a revalidation round-trip.
+      const cache = 'no-cache';
       return reply.code(200).header('content-type', type).header('cache-control', cache).send(createReadStream(candidate));
     }
   } catch {

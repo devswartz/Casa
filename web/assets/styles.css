@@ -14,6 +14,11 @@
     --on:#b4780a; --good:#2f7a5c; --warn:#8a5d12; --bad:#a3453c;
   }
 }
+/* MUST come before any class that sets `display`. Every one of .boot, .sheet,
+   .tabs and .view sets one, and a class selector outranks the user agent's
+   own [hidden]{display:none} - so `el.hidden = true` silently did nothing and
+   the boot overlay and the confirm sheet sat on top of a fully working app. */
+[hidden]{display:none!important}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
 html,body{margin:0;padding:0;background:var(--bg);color:var(--ink)}
 body{
