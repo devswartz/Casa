@@ -43,6 +43,17 @@ test('member cannot read or operate the garage door', () => {
   assert.equal(write.allow, false, 'member must not operate the garage');
 });
 
+test('nobody can cut rack power without a fresh ceremony, and member cannot at all', () => {
+  // switch.rack_power kills mains to the rack: HA, cameras, network services and
+  // this app. It was writable by member with no confirmation until 2026-11-25.
+  assert.equal(stepUpRequired(policy, 'switch.rack_power'), true);
+  assert.equal(canRead(policy, 'member', 'switch.rack_power').allow, false);
+  assert.equal(canWrite(policy, 'member', 'switch.rack_power').allow, false);
+  const admin = canWrite(policy, 'admin', 'switch.rack_power');
+  assert.equal(admin.allow, true);
+  assert.equal(admin.stepup, true, 'admin must still step up to cut rack power');
+});
+
 test('member cannot reach finance, metrics or the audit log', () => {
   for (const surface of ['finance', 'metrics', 'audit']) {
     assert.equal(canSurface(policy, 'member', surface).allow, false, surface);
