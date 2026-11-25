@@ -107,7 +107,39 @@ async function act(entityId, service, data) {
   return true;
 }
 
+/** A sheet with N labelled choices. Used for "play this on…". */
+function chooseSheet({ title, body, options }) {
+  $('sheet-title').textContent = title;
+  $('sheet-body').textContent = body || '';
+  const actions = document.querySelector('.sheet-actions');
+  actions.textContent = '';
+  actions.style.flexWrap = 'wrap';
+  for (const o of options) {
+    const b = el('button', 'btn ' + (o.kind === 'quiet' ? 'btn-quiet' : 'btn-danger'), o.label);
+    b.type = 'button';
+    b.style.flex = '1 1 46%';
+    b.onclick = () => { $('sheet').hidden = true; restoreSheet(); o.onPick?.(); };
+    actions.append(b);
+  }
+  const cancel = el('button', 'btn btn-quiet', 'Cancel');
+  cancel.type = 'button'; cancel.style.flex = '1 1 100%';
+  cancel.onclick = () => { $('sheet').hidden = true; restoreSheet(); };
+  actions.append(cancel);
+  $('sheet').hidden = false;
+}
+
+/** Put the two fixed buttons back after a chooseSheet replaced them. */
+function restoreSheet() {
+  const actions = document.querySelector('.sheet-actions');
+  actions.textContent = '';
+  actions.style.flexWrap = '';
+  const cancel = el('button', 'btn btn-quiet', 'Cancel'); cancel.type = 'button'; cancel.id = 'sheet-cancel';
+  const ok = el('button', 'btn btn-danger', 'Confirm'); ok.type = 'button'; ok.id = 'sheet-ok';
+  actions.append(cancel, ok);
+}
+
 function confirmSheet({ title, body, onOk }) {
+  restoreSheet();
   $('sheet-title').textContent = title;
   $('sheet-body').textContent = body;
   $('sheet').hidden = false;
@@ -229,7 +261,7 @@ async function renderCameras() {
         const fig = el('figure', 'cam');
         const img = document.createElement('img');
         img.alt = c.name.replace(/_/g, ' ');
-        img.src = c.snapshot + '?t=' + Date.now();
+        img.src = c.snapshot + '&t=' + Date.now();   // signed URL already has a query
         img.loading = 'lazy';
         fig.append(img, el('figcaption', null, c.name.replace(/_/g, ' ')));
         grid.append(fig);
@@ -263,32 +295,102 @@ async function renderCameras() {
 async function renderMedia() {
   const v = $('view-media'); v.textContent = ''; v.append(loading());
   try {
-    const d = await apiJson('/api/v1/media');
+    const [d, t] = await Promise.all([apiJson('/api/v1/media'), apiJson('/api/v1/media/targets')]);
     v.textContent = '';
+
+    // What is playing right now, with controls that actually drive it.
+    if (t.now_playing?.length) {
+      const g = el('div', 'group');
+      g.append(headRow('Playing now'));
+      const card = el('div', 'card');
+      for (const n of t.now_playing) {
+        const row = el('div', 'row');
+        row.append(el('div', 'glyph', '▶'));
+        const label = el('div', 'label');
+        label.append(el('b', null, n.item || 'Something'),
+                     el('span', null, `${n.device}${n.progress_pct != null ? ' · ' + n.progress_pct + '%' : ''}`));
+        row.append(label);
+        const pp = el('button', 'pill', n.paused ? 'Resume' : 'Pause'); pp.type = 'button';
+        pp.onclick = async () => { await mediaCommand(n.session_id, 'PlayPause'); renderMedia(); };
+        row.append(pp);
+        card.append(row);
+        const stopRow = el('div', 'row');
+        stopRow.append(el('div', 'glyph', '■'), el('div', 'label'));
+        const stop = el('button', 'pill', 'Stop'); stop.type = 'button';
+        stop.onclick = async () => { await mediaCommand(n.session_id, 'Stop'); renderMedia(); };
+        stopRow.querySelector('.label').append(el('b', null, 'Stop playback'), el('span', null, n.device));
+        stopRow.append(stop);
+        card.append(stopRow);
+      }
+      g.append(card); v.append(g);
+    }
+
+    const targets = t.targets || [];
     for (const [title, items] of [['Continue watching', d.resume], ['Recently added', d.latest]]) {
       if (!items?.length) continue;
       const g = el('div', 'group');
       g.append(headRow(title, String(items.length)));
       const shelf = el('div', 'shelf');
-      for (const i of items) {
-        const card = el('div', 'poster');
-        const img = document.createElement('img');
-        img.src = i.image; img.alt = i.name; img.loading = 'lazy';
-        const m = el('div', 'meta');
-        m.append(el('b', null, i.series ? `${i.series} — ${i.name}` : i.name),
-                 el('span', null, [i.type, i.year].filter(Boolean).join(' · ')));
-        card.append(img);
-        if (i.watched_pct != null) {
-          const bar = el('div', 'bar'); const fill = el('i');
-          fill.style.width = Math.min(100, Math.round(i.watched_pct)) + '%';
-          bar.append(fill); card.append(bar);
-        }
-        card.append(m); shelf.append(card);
-      }
+      for (const i of items) shelf.append(poster(i, targets));
       g.append(shelf); v.append(g);
     }
-    if (!v.children.length) v.append(el('p', 'empty', 'Nothing in the library yet.'));
+
+    const note = el('p', 'empty');
+    note.textContent = targets.length
+      ? `Tap anything to play it on ${targets.map((x) => x.device).join(' or ')}.`
+      : 'No Jellyfin device is signed in right now, so there is nothing to cast to — tap anything to open it in Jellyfin instead. Open Jellyfin on the TV and it will appear here.';
+    v.append(note);
+
+    if (!d.latest?.length && !d.resume?.length) v.append(el('p', 'empty', 'Nothing in the library yet.'));
   } catch (err) { v.textContent = ''; v.append(el('p', 'empty', String(err.message))); }
+}
+
+function poster(i, targets) {
+  const card = el('button', 'poster'); card.type = 'button'; card.style.textAlign = 'left';
+  const img = document.createElement('img');
+  img.src = i.image; img.alt = i.name; img.loading = 'lazy';
+  const m = el('div', 'meta');
+  m.append(el('b', null, i.series ? `${i.series} — ${i.name}` : i.name),
+           el('span', null, [i.type, i.year].filter(Boolean).join(' · ')));
+  card.append(img);
+  if (i.watched_pct != null) {
+    const bar = el('div', 'bar'); const fill = el('i');
+    fill.style.width = Math.min(100, Math.round(i.watched_pct)) + '%';
+    bar.append(fill); card.append(bar);
+  }
+  card.append(m);
+  card.onclick = () => {
+    const options = targets.map((t) => ({
+      label: (t.busy ? 'Replace on ' : 'Play on ') + t.device,
+      onPick: () => playOn(i, t),
+    }));
+    if (i.watch) options.push({ label: 'Open in Jellyfin', kind: 'quiet', onPick: () => window.open(i.watch, '_blank') });
+    if (!options.length) { banner('Nothing can play this right now.'); return; }
+    chooseSheet({
+      title: i.series ? `${i.series} — ${i.name}` : i.name,
+      body: targets.length ? 'Where should this play?' : 'No device is signed in to Jellyfin right now.',
+      options,
+    });
+  };
+  return card;
+}
+
+async function playOn(item, target) {
+  const r = await api('/api/v1/media/play', {
+    method: 'POST',
+    body: JSON.stringify({ item_id: item.id, session_id: target.session_id }),
+  });
+  banner(r.ok ? null : `Could not start that on ${target.device}.`);
+  if (r.ok) { banner(`Playing on ${target.device}.`, 'info'); setTimeout(renderMedia, 1500); }
+}
+
+async function mediaCommand(sessionId, command) {
+  const r = await api('/api/v1/media/command', {
+    method: 'POST',
+    body: JSON.stringify({ session_id: sessionId, command }),
+  });
+  if (!r.ok) banner('That control did not work.');
+  return r.ok;
 }
 
 const money = (n, cur) => {

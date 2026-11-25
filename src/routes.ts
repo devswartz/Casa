@@ -8,7 +8,7 @@ import type { HaClient } from './ha.js';
 import type { Push } from './push.js';
 import type { Chat } from './chat.js';
 import { frigate, jellyfin, prometheus, proxyBytes, sure } from './upstreams.js';
-import { signedUrl, verify } from './sign.js';
+import { signedPath, signedUrl, verify } from './sign.js';
 
 export interface Deps {
   policy: Policy;
@@ -20,6 +20,26 @@ export interface Deps {
 
 /** Reads are denied as 404 so a refusal never confirms that something exists. */
 const notFound = (reply: any) => reply.code(404).send({ error: 'not_found' });
+
+/**
+ * A successful step-up on a *surface* is remembered briefly, so opening the
+ * Money tab twice in a minute does not demand a passkey twice. Entity step-up
+ * (locks, the garage) is deliberately NOT granted this way — those stay
+ * per-action, every time, which is the whole point of them.
+ *
+ * In memory on purpose: a restart revokes every grant.
+ */
+const surfaceGrants = new Map<string, number>();
+const grantKey = (sub: string, surface: string) => `${sub}|${surface}`;
+function hasGrant(sub: string, surface: string): boolean {
+  const until = surfaceGrants.get(grantKey(sub, surface));
+  if (!until) return false;
+  if (until < Date.now()) { surfaceGrants.delete(grantKey(sub, surface)); return false; }
+  return true;
+}
+function giveGrant(sub: string, surface: string): void {
+  surfaceGrants.set(grantKey(sub, surface), Date.now() + env.surfaceGrantSec * 1000);
+}
 
 export function registerRoutes(app: FastifyInstance, deps: Deps): void {
   const { policy, audit, ha, push, chat } = deps;
@@ -37,7 +57,8 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
       notFound(reply);
       return null;
     }
-    if (d.stepup && !hasFreshStepUp(p)) {
+    if (d.stepup && hasFreshStepUp(p)) giveGrant(p.sub, surface);
+    if (d.stepup && !hasFreshStepUp(p) && !hasGrant(p.sub, surface)) {
       audit.log({
         user: p.user, role: p.role, device: p.device, source: 'ui',
         method: `${req.method} ${req.url.split('?')[0]}`, target: surface,
@@ -60,7 +81,9 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
       .map((c) => ({
         name: c,
         entity_id: `camera.${c}`,
-        snapshot: `/api/v1/cameras/${encodeURIComponent(c)}/snapshot`,
+        // Signed: an <img> cannot carry a bearer token. Minted only after the
+        // policy check two lines up.
+        snapshot: signedPath(env.signingSecret, `/api/v1/s/cam/${encodeURIComponent(c)}`, env.assetUrlTtlSec),
       }));
   });
 
@@ -96,8 +119,10 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
           end: e.end_time,
           score: e.data?.score ?? e.top_score ?? null,
           has_clip: e.has_clip,
-          thumbnail: `/api/v1/clips/${e.id}/thumbnail`,
-          clip: e.has_clip ? `/api/v1/clips/${e.id}/video` : null,
+          thumbnail: signedPath(env.signingSecret, `/api/v1/s/thumb/${e.id}`, env.assetUrlTtlSec),
+          clip: e.has_clip
+            ? signedPath(env.signingSecret, `/api/v1/s/clip/${e.id}`, env.assetUrlTtlSec)
+            : null,
           // Shareable with a push notification: no session needed, expires.
           push_image: env.signingSecret
             ? signedUrl(env.signingSecret, env.publicBase, `/api/v1/snapshot/${e.id}`, 600)
@@ -136,6 +161,38 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
     },
   );
 
+  /**
+   * Signed assets. No bearer token: the signature IS the capability, it is
+   * scoped to exactly this path, and it expires. This is the only way an
+   * <img>/<video> tag can fetch a protected image, and it is the same
+   * mechanism the push notification extension uses.
+   */
+  app.get<{ Params: { kind: string; id: string }; Querystring: { exp?: string; sig?: string } }>(
+    '/api/v1/s/:kind/:id',
+    async (req, reply) => {
+      const { kind, id } = req.params;
+      const path = `/api/v1/s/${kind}/${encodeURIComponent(id)}`;
+      if (!verify(env.signingSecret, path, Number(req.query.exp ?? 0), String(req.query.sig ?? ''))) {
+        return reply.code(403).send({ error: 'bad_or_expired_signature' });
+      }
+      let upstream: string;
+      let headers: Record<string, string> = {};
+      switch (kind) {
+        case 'cam': upstream = frigate.snapshotUrl(id); break;
+        case 'thumb': upstream = frigate.eventSnapshotUrl(id); break;
+        case 'clip': upstream = frigate.eventClipUrl(id); break;
+        case 'poster': upstream = jellyfin.imageUrl(id); headers = jellyfin.headers(); break;
+        default: return reply.code(404).send({ error: 'not_found' });
+      }
+      const r = await proxyBytes(upstream, headers);
+      return reply
+        .code(r.status)
+        .header('content-type', r.contentType)
+        .header('cache-control', kind === 'cam' ? 'no-store' : 'private, max-age=600')
+        .send(r.body);
+    },
+  );
+
   // --------------------------------------------------------------- media ---
   app.get<{ Querystring: { kind?: string } }>('/api/v1/media', async (req, reply) => {
     const p = gate(req, reply, 'media');
@@ -146,10 +203,78 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
       id: i.Id, name: i.Name, type: i.Type, series: i.SeriesName ?? null,
       year: i.ProductionYear ?? null,
       watched_pct: i.UserData?.PlayedPercentage ?? null,
-      image: `/api/v1/media/image/${i.Id}`,
+      image: signedPath(env.signingSecret, `/api/v1/s/poster/${i.Id}`, env.assetUrlTtlSec),
+      watch: env.jellyfinPublicBase ? `${env.jellyfinPublicBase}/web/#/details?id=${i.Id}` : null,
     });
     return { latest: latest.map(shape), resume: resume.map(shape) };
   });
+
+  /** What is playing, and what you could play it on. */
+  app.get('/api/v1/media/targets', async (req, reply) => {
+    const p = gate(req, reply, 'media');
+    if (!p) return;
+    if (!jellyfin.enabled()) return { now_playing: [], targets: [] };
+    const sessions = await jellyfin.sessions();
+    const shapeNow = (s: any) => ({
+      session_id: s.Id,
+      device: s.DeviceName,
+      client: s.Client,
+      item: s.NowPlayingItem?.SeriesName
+        ? `${s.NowPlayingItem.SeriesName} — ${s.NowPlayingItem.Name}`
+        : s.NowPlayingItem?.Name,
+      paused: s.PlayState?.IsPaused ?? false,
+      progress_pct:
+        s.NowPlayingItem?.RunTimeTicks && s.PlayState?.PositionTicks
+          ? Math.round((s.PlayState.PositionTicks / s.NowPlayingItem.RunTimeTicks) * 100)
+          : null,
+    });
+    return {
+      now_playing: sessions.filter((s) => s.NowPlayingItem).map(shapeNow),
+      // Only devices that can actually be driven remotely, and never this phone.
+      targets: sessions
+        .filter((s) => s.SupportsRemoteControl && s.Client !== 'casa')
+        .map((s) => ({ session_id: s.Id, device: s.DeviceName, client: s.Client, busy: Boolean(s.NowPlayingItem) })),
+    };
+  });
+
+  app.post<{ Body: { item_id?: string; session_id?: string } }>(
+    '/api/v1/media/play',
+    async (req, reply) => {
+      const p = gate(req, reply, 'media');
+      if (!p) return;
+      const itemId = String(req.body?.item_id ?? '');
+      const sessionId = String(req.body?.session_id ?? '');
+      if (!itemId || !sessionId) return reply.code(400).send({ error: 'item_id and session_id are required' });
+      const status = await jellyfin.playOn(sessionId, itemId);
+      audit.log({
+        user: p.user, role: p.role, device: p.device, source: 'ui',
+        method: 'POST /api/v1/media/play', target: itemId,
+        params: { session_id: sessionId }, decision: 'allow', upstream_status: status,
+      });
+      return reply.code(status < 400 ? 200 : 502).send({ ok: status < 400, upstream_status: status });
+    },
+  );
+
+  app.post<{ Body: { session_id?: string; command?: string } }>(
+    '/api/v1/media/command',
+    async (req, reply) => {
+      const p = gate(req, reply, 'media');
+      if (!p) return;
+      const allowed = ['PlayPause', 'Stop', 'NextTrack', 'PreviousTrack'];
+      const command = String(req.body?.command ?? '');
+      const sessionId = String(req.body?.session_id ?? '');
+      if (!sessionId || !allowed.includes(command)) {
+        return reply.code(400).send({ error: `session_id and one of ${allowed.join(', ')} are required` });
+      }
+      const status = await jellyfin.command(sessionId, command);
+      audit.log({
+        user: p.user, role: p.role, device: p.device, source: 'ui',
+        method: 'POST /api/v1/media/command', target: sessionId,
+        params: { command }, decision: 'allow', upstream_status: status,
+      });
+      return reply.code(status < 400 ? 200 : 502).send({ ok: status < 400, upstream_status: status });
+    },
+  );
 
   app.get<{ Params: { id: string } }>('/api/v1/media/image/:id', async (req, reply) => {
     const p = gate(req, reply, 'media');

@@ -84,7 +84,43 @@ export const jellyfin = {
   imageUrl: (id: string) =>
     `${env.jellyfinUrl}/Items/${encodeURIComponent(id)}/Images/Primary?maxHeight=400&quality=85`,
   headers: jfHeaders,
+
+  /** Devices currently signed in to Jellyfin — the things you can cast to. */
+  async sessions(): Promise<JfSession[]> {
+    const all = await getJson<JfSession[]>(`${env.jellyfinUrl}/Sessions`, jfHeaders());
+    return all.filter((s) => s.DeviceName && s.Id);
+  },
+
+  async playOn(sessionId: string, itemId: string): Promise<number> {
+    const res = await fetch(
+      `${env.jellyfinUrl}/Sessions/${encodeURIComponent(sessionId)}/Playing` +
+        `?itemIds=${encodeURIComponent(itemId)}&playCommand=PlayNow`,
+      { method: 'POST', headers: jfHeaders(), signal: AbortSignal.timeout(TIMEOUT) },
+    );
+    return res.status;
+  },
+
+  /** PlayPause | Stop | NextTrack | PreviousTrack */
+  async command(sessionId: string, command: string): Promise<number> {
+    const res = await fetch(
+      `${env.jellyfinUrl}/Sessions/${encodeURIComponent(sessionId)}/Playing/${encodeURIComponent(command)}`,
+      { method: 'POST', headers: jfHeaders(), signal: AbortSignal.timeout(TIMEOUT) },
+    );
+    return res.status;
+  },
 };
+
+export interface JfSession {
+  Id: string;
+  DeviceName: string;
+  Client: string;
+  UserName?: string;
+  SupportsRemoteControl?: boolean;
+  NowPlayingItem?: {
+    Id: string; Name: string; SeriesName?: string; Type: string; RunTimeTicks?: number;
+  };
+  PlayState?: { PositionTicks?: number; IsPaused?: boolean };
+}
 
 // ------------------------------------------------------------- Prometheus ---
 /**

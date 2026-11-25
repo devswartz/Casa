@@ -21,3 +21,9 @@ export function signedUrl(secret: string, base: string, path: string, ttlSec = 6
   const exp = Math.floor(Date.now() / 1000) + ttlSec;
   return `${base}${path}?exp=${exp}&sig=${sign(secret, path, exp)}`;
 }
+
+/** Same signature, returned as a same-origin path for use in an <img src>. */
+export function signedPath(secret: string, path: string, ttlSec = 1800): string {
+  const exp = Math.floor(Date.now() / 1000) + ttlSec;
+  return `${path}?exp=${exp}&sig=${sign(secret, path, exp)}`;
+}

@@ -87,6 +87,10 @@ app.addHook('preHandler', async (req, reply) => {
   // The signed snapshot URL carries its own credential (HMAC + expiry) because
   // the push service extension holds no session. Skip bearer auth for it only.
   if (req.url.startsWith('/api/v1/snapshot/')) return;
+  // Signed asset URLs. An <img> tag cannot send an Authorization header, so
+  // image routes carry their own short-lived capability in the URL instead.
+  // The signature is only ever minted for an asset the policy already allowed.
+  if (req.url.startsWith('/api/v1/s/')) return;
   if (req.url.startsWith('/api/v1/public/')) return;
   try {
     req.principal = await verifyToken(bearerFrom(req.headers as any), users);

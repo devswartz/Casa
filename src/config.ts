@@ -29,6 +29,12 @@ export const env = {
   devSecret: process.env.CASA_DEV_SECRET ?? '',
   accessTtlSec: num(process.env.CASA_ACCESS_TTL, 600),
   stepUpMaxAgeSec: num(process.env.CASA_STEPUP_MAX_AGE, 120),
+  /** After a successful step-up on a SURFACE (finance), how long before it is
+   *  demanded again. Entity step-up (locks, garage) is never granted: those
+   *  stay per-action. */
+  surfaceGrantSec: num(process.env.CASA_SURFACE_GRANT_SEC, 900),
+  /** Lifetime of a signed asset URL handed to an <img> tag. */
+  assetUrlTtlSec: num(process.env.CASA_ASSET_URL_TTL, 1800),
 
   /** Secret for signed, expiring asset URLs (push images fetched with no session). */
   signingSecret: process.env.CASA_SIGNING_SECRET ?? '',
@@ -39,6 +45,8 @@ export const env = {
   jellyfinUrl: (process.env.CASA_JELLYFIN_URL ?? '').replace(/\/+$/, ''),
   jellyfinToken: process.env.CASA_JELLYFIN_TOKEN ?? '',
   jellyfinUserId: process.env.CASA_JELLYFIN_USER_ID ?? '',
+  /** Public Jellyfin origin, for "open this in Jellyfin" links that work off-LAN. */
+  jellyfinPublicBase: (process.env.CASA_JELLYFIN_PUBLIC_BASE ?? '').replace(/\/+$/, ''),
   prometheusUrl: (process.env.CASA_PROMETHEUS_URL ?? '').replace(/\/+$/, ''),
   sureUrl: (process.env.CASA_SURE_URL ?? '').replace(/\/+$/, ''),
   sureKey: process.env.CASA_SURE_KEY ?? '',
