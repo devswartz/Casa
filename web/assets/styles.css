@@ -400,6 +400,13 @@ body[data-view="money"]{--ground:158 58%}
   box-shadow:0 20px 60px -20px #000}
 .player p{margin:11px 2px 0;font-size:13px;color:var(--ink-2);text-align:center}
 
+/* The only account control there is. A 30-day session needs a way out that a
+   guest, or a borrowed phone, can actually find. */
+.whoami{display:flex;align-items:center;justify-content:center;gap:10px;
+  margin:26px 16px 4px;font-size:11.5px;color:var(--mute)}
+.whoami button{padding:5px 11px;border-radius:999px;font-size:11.5px;font-weight:620;
+  color:var(--ink-2);background:rgba(255,255,255,.08);cursor:pointer}
+
 /* ================================================================ money ===
    One number, then the evidence for it. */
 .hero{margin:4px 2px 14px}

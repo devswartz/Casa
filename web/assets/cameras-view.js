@@ -8,8 +8,8 @@
  * policy check. Live frames are cache-busted with `&t=`, never `?t=`: the
  * signed path already has a query string, and `?t=` would break the signature.
  */
-import { svg } from './icons.js?v=18';
-import { detailHead, esc } from './parts.js?v=18';
+import { svg } from './icons.js?v=19';
+import { detailHead, esc } from './parts.js?v=19';
 
 const LABELS = [['all', 'All'], ['person', 'People'], ['car', 'Cars'], ['dog', 'Dogs'], ['cat', 'Cats']];
 

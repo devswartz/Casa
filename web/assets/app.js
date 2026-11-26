@@ -1,86 +1,69 @@
 /* Casa — the home app.
  *
- * Auth is OIDC authorization-code + PKCE against Pocket ID, run in the page;
- * the token lives in sessionStorage only. Everything else is the Home screen:
+ * Auth is a server-side session: the browser holds an httpOnly cookie it
+ * cannot read, and this file holds no credential at all. Everything else is
+ * the Home screen:
  * it renders whatever /api/v1/rooms returns, so the curated list and the
  * policy decide what exists, never this file.
  */
-import { svg } from './icons.js?v=18';
-import { labDetailHtml, labOverviewHtml } from './lab-view.js?v=18';
-import { cameraDetailHtml, camerasHtml, playerHtml } from './cameras-view.js?v=18';
-import { moneyHtml, moneyLockedHtml } from './money-view.js?v=18';
-import { appDetailHtml, appsHtml } from './apps-view.js?v=18';
+import { svg } from './icons.js?v=19';
+import { labDetailHtml, labOverviewHtml } from './lab-view.js?v=19';
+import { cameraDetailHtml, camerasHtml, playerHtml } from './cameras-view.js?v=19';
+import { moneyHtml, moneyLockedHtml } from './money-view.js?v=19';
+import { appDetailHtml, appsHtml } from './apps-view.js?v=19';
 
-const IDP = {};
-const S = { token: null, me: null, data: null, states: new Map(), ws: null, view: 'home', route: 'home' };
+const S = { me: null, data: null, states: new Map(), ws: null, view: 'home', route: 'home' };
 
 const $ = (id) => document.getElementById(id);
 const boot = (m) => { const b = $('boot-msg'); if (b) b.textContent = m; };
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
 /* ------------------------------------------------------------------ auth */
-const b64url = (b) => btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-const rand = (n = 32) => b64url(crypto.getRandomValues(new Uint8Array(n)));
-const challenge = async (v) => b64url(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(v)));
-
-async function discover() {
-  const r = await fetch('/api/v1/public/oidc');
-  if (!r.ok) throw new Error('no identity provider is configured');
-  Object.assign(IDP, await r.json());
-}
-
-async function login({ stepUp = false, resume = null } = {}) {
-  const verifier = rand(40), state = rand(16);
-  sessionStorage.setItem('pkce', verifier);
-  sessionStorage.setItem('state', state);
+/*
+ * There is none, in here. The authorization-code exchange runs on the server
+ * and the browser holds an httpOnly `casa_sid` cookie it cannot read — see
+ * src/session.ts. This file therefore has no token, no PKCE and no refresh
+ * logic; signing in is a navigation, and staying signed in is the cookie.
+ *
+ * `next` brings you back to the tab you were on, and `resume` (an action you
+ * were part way through when a passkey was demanded) rides in sessionStorage,
+ * which is fine: it is a UI intention, not a credential.
+ */
+function login({ stepUp = false, resume = null } = {}) {
   if (resume) sessionStorage.setItem('resume', JSON.stringify(resume));
-  const p = new URLSearchParams({
-    client_id: IDP.client_id, response_type: 'code',
-    redirect_uri: location.origin + '/auth/callback',
-    scope: 'openid profile email', state, nonce: rand(12),
-    code_challenge: await challenge(verifier), code_challenge_method: 'S256',
-  });
-  // A step-up is a brand-new ceremony: the server only accepts an auth_time
-  // inside its window, so prompt=login + max_age=0 is the whole gate.
-  if (stepUp) { p.set('prompt', 'login'); p.set('max_age', '0'); }
-  location.assign(`${IDP.authorization_endpoint}?${p}`);
+  const next = '/' + (location.hash || '');
+  location.assign(`/auth/login?next=${encodeURIComponent(next)}${stepUp ? '&stepup=1' : ''}`);
 }
 
-async function finishLogin() {
-  const q = new URLSearchParams(location.search);
-  if (q.get('error')) throw new Error(q.get('error_description') || q.get('error'));
-  const code = q.get('code');
-  if (!code) throw new Error('no authorization code came back');
-  if (q.get('state') !== sessionStorage.getItem('state')) throw new Error('state mismatch — sign-in stopped');
-  const body = new URLSearchParams({
-    grant_type: 'authorization_code', code,
-    redirect_uri: location.origin + '/auth/callback',
-    client_id: IDP.client_id, code_verifier: sessionStorage.getItem('pkce') || '',
-  });
-  const r = await fetch(IDP.token_endpoint, {
-    method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body,
-  });
-  if (!r.ok) throw new Error('token exchange failed (' + r.status + ')');
-  const t = await r.json();
-  if (!t.id_token) throw new Error('no id_token in the response');
-  sessionStorage.setItem('tok', t.id_token);
-  sessionStorage.removeItem('pkce'); sessionStorage.removeItem('state');
-  const resume = sessionStorage.getItem('resume');
+function takeResume() {
+  const r = sessionStorage.getItem('resume');
   sessionStorage.removeItem('resume');
-  history.replaceState({}, '', '/');
-  return resume ? JSON.parse(resume) : null;
+  return r ? JSON.parse(r) : null;
+}
+
+async function logout() {
+  await fetch('/auth/logout', {
+    method: 'POST', credentials: 'same-origin', headers: { 'X-Casa': '1' },
+  }).catch(() => {});
+  location.assign('/');
 }
 
 /* ------------------------------------------------------------------- api */
 async function api(path, opts = {}) {
+  const method = (opts.method || 'GET').toUpperCase();
   const r = await fetch(path, {
     ...opts,
+    credentials: 'same-origin',
     headers: {
-      ...(opts.headers || {}), Authorization: 'Bearer ' + S.token,
+      ...(opts.headers || {}),
+      // Proves the request came from this app's own code, not from someone
+      // else's page riding the cookie. The server demands it on every
+      // state-changing request; see the preHandler in src/server.ts.
+      ...(method === 'GET' || method === 'HEAD' ? {} : { 'X-Casa': '1' }),
       ...(opts.body ? { 'Content-Type': 'application/json' } : {}),
     },
   });
-  if (r.status === 401) { sessionStorage.removeItem('tok'); await login(); throw new Error('session expired'); }
+  if (r.status === 401) { login(); throw new Error('signed out'); }
   return r;
 }
 const apiJson = async (p, o) => { const r = await api(p, o); if (!r.ok) throw new Error(`${p} → ${r.status}`); return r.json(); };
@@ -248,6 +231,7 @@ function renderHome() {
         data-domain="${e.domain}" type="button"><span class="chip">${svg('power_settings_new')}</span>
         <b class="nm">${esc(e.name.replace(/ Lights Off| Off/i, ''))}</b></button>`).join('')
     }</div></section>` : ''}
+    <p class="whoami">Signed in as ${esc(S.me?.user || '')}<button data-signout="1" type="button">Sign out</button></p>
   `;
   $('view-home').dataset.lockUp = lockUp ? lockUp.entity_id : '';
   $('view-home').dataset.allOff = allOff ? allOff.entity_id : '';
@@ -268,6 +252,7 @@ function climateLabel(attrs, state) {
 /* ---------------------------------------------------------- interactions */
 function wire() {
   $('view-home').addEventListener('click', async (ev) => {
+    if (ev.target.closest('[data-signout]')) return logout();
     const hc = ev.target.closest('[data-act]');
     if (hc) return houseAction(hc.dataset.act);
     if (ev.target.closest('.lvl')) return;   // the slider owns its own taps
@@ -394,7 +379,8 @@ async function houseAction(kind) {
 function openStream() {
   if (S.ws) { try { S.ws.close(); } catch {} }
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-  const ws = new WebSocket(`${proto}://${location.host}/api/v1/stream?access_token=${encodeURIComponent(S.token)}`);
+  // No credential in the URL: the cookie rides along on a same-origin upgrade.
+  const ws = new WebSocket(`${proto}://${location.host}/api/v1/stream`);
   S.ws = ws;
   let pending = null;
   ws.onmessage = (ev) => {
@@ -405,7 +391,7 @@ function openStream() {
     clearTimeout(pending);
     pending = setTimeout(() => { if (S.view === 'home') renderHome(); }, 120);
   };
-  ws.onclose = () => setTimeout(() => { if (S.token) openStream(); }, 4000);
+  ws.onclose = () => setTimeout(openStream, 4000);
 }
 
 /* ------------------------------------------------------------------- lab */
@@ -667,21 +653,15 @@ function show_(route, push = true) {
 }
 
 async function start() {
-  boot('checking identity provider…');
-  await discover();
-  if (location.pathname === '/auth/callback') {
-    boot('finishing sign-in…');
-    const resume = await finishLogin();
-    S.token = sessionStorage.getItem('tok');
-    await bootUi();
-    if (resume?.entityId) await act(resume.entityId, resume.service, resume.data);
-    // A step-up taken to open a tab should land back on that tab, not on Home.
-    else if (resume?.view) show_(resume.view);
-    return;
-  }
-  S.token = sessionStorage.getItem('tok');
-  if (!S.token) { boot('redirecting to sign in…'); await login(); return; }
+  // There is nothing to check before the first request: either the cookie is
+  // good and /api/v1/me answers, or it is not and the server says 401, which
+  // api() turns into a navigation to /auth/login.
+  boot('loading the house…');
   await bootUi();
+  // An action or a tab that a passkey check interrupted, picked back up.
+  const resume = takeResume();
+  if (resume?.entityId) await act(resume.entityId, resume.service, resume.data);
+  else if (resume?.view) show_(resume.view);
 }
 
 async function bootUi() {

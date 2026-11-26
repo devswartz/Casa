@@ -4,6 +4,10 @@ import { env, loadPolicy, loadUsers } from './config.js';
 import { Audit } from './audit.js';
 import { HaClient, type HaState } from './ha.js';
 import { AuthError, bearerFrom, hasFreshStepUp, verifyToken, type Principal } from './auth.js';
+import {
+  FLOW, SESSION_TTL_SEC, SID, Sessions, clearCookie, readCookie, sameState, setCookie,
+} from './session.js';
+import { createHash, randomBytes } from 'node:crypto';
 import { canRead, canSurface, canWrite, domainOf, filterStates } from './policy.js';
 import { registerRoutes } from './routes.js';
 import { Push } from './push.js';
@@ -96,6 +100,142 @@ app.get('/api/v1/public/oidc', async (_req, reply) => {
   };
 });
 
+/* ----------------------------------------------------------- sign-in ---
+ * The authorization-code exchange runs HERE, not in the browser. See
+ * src/session.ts for why: the browser gets an opaque httpOnly cookie and
+ * never holds a credential it could leak.
+ */
+const sessions = new Sessions(env.dataDir);
+const b64url = (b: Buffer) => b.toString('base64url');
+
+/** Only ever send someone back inside this app. */
+function safeNext(raw: unknown): string {
+  const s = typeof raw === 'string' ? raw : '';
+  return /^\/(?![/\\])[A-Za-z0-9/_\-.#?=&%]*$/.test(s) ? s : '/';
+}
+
+app.get<{ Querystring: { next?: string; stepup?: string } }>('/auth/login', async (req, reply) => {
+  if (!env.oidcIssuer) return reply.code(503).send({ error: 'no identity provider configured' });
+  const verifier = b64url(randomBytes(40));
+  const state = b64url(randomBytes(16));
+  const stepup = req.query.stepup === '1';
+  const flowId = sessions.startFlow(state, verifier, safeNext(req.query.next), stepup);
+
+  const p = new URLSearchParams({
+    client_id: env.oidcAudience,
+    response_type: 'code',
+    redirect_uri: `${env.publicBase}/auth/callback`,
+    scope: 'openid profile email',
+    state,
+    nonce: b64url(randomBytes(12)),
+    code_challenge: b64url(createHash('sha256').update(verifier).digest()),
+    code_challenge_method: 'S256',
+  });
+  // A step-up is a brand-new ceremony, every time: the server only accepts an
+  // auth_time inside its window, and this is what produces a fresh one.
+  if (stepup) { p.set('prompt', 'login'); p.set('max_age', '0'); }
+
+  return reply
+    .header('set-cookie', setCookie(FLOW, flowId, 900))
+    .redirect(`${env.oidcIssuer}/authorize?${p}`, 302);
+});
+
+app.get<{ Querystring: { code?: string; state?: string; error?: string; error_description?: string } }>(
+  '/auth/callback',
+  async (req, reply) => {
+    const fail = (why: string) => {
+      req.log.warn({ why }, 'sign-in failed');
+      return reply
+        .header('set-cookie', clearCookie(FLOW))
+        .type('text/html')
+        .code(400)
+        .send(`<!doctype html><meta charset=utf-8><title>Sign-in failed</title>
+<body style="font:15px system-ui;background:#0d1016;color:#e8eaef;display:grid;place-content:center;height:100vh;text-align:center">
+<p>${why.replace(/[<&]/g, '')}</p><p><a style="color:#7fb4d8" href="/auth/login">Try again</a></p>`);
+    };
+    if (req.query.error) return fail(req.query.error_description || req.query.error);
+
+    const flow = sessions.takeFlow(readCookie(req.headers.cookie, FLOW));
+    if (!flow) return fail('That sign-in link expired. Start again.');
+    if (!sameState(flow.state, String(req.query.state ?? ''))) return fail('State mismatch — sign-in stopped.');
+
+    const body = new URLSearchParams({
+      grant_type: 'authorization_code',
+      code: String(req.query.code ?? ''),
+      redirect_uri: `${env.publicBase}/auth/callback`,
+      client_id: env.oidcAudience,
+      code_verifier: flow.verifier,
+    });
+    let idToken = '';
+    try {
+      const r = await fetch(`${env.oidcIssuer}/api/oidc/token`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body,
+        signal: AbortSignal.timeout(15_000),
+      });
+      if (!r.ok) return fail(`The identity provider refused the code (${r.status}).`);
+      idToken = String(((await r.json()) as { id_token?: string }).id_token ?? '');
+    } catch (err) {
+      return fail(`Could not reach the identity provider: ${(err as Error).message}`);
+    }
+
+    let principal: Principal;
+    try {
+      principal = await verifyToken(idToken, users);
+    } catch (err) {
+      return fail((err as Error).message);
+    }
+
+    // A step-up on an existing session restarts its clock rather than piling
+    // up a second session for the same browser.
+    const existing = sessions.get(readCookie(req.headers.cookie, SID));
+    const authTime = principal.stepUpAt ?? Math.floor(Date.now() / 1000);
+    let sid: string;
+    if (existing && existing.user === principal.user) {
+      sessions.refreshAuthTime(existing.id, authTime);
+      sid = existing.id;
+    } else {
+      sid = sessions.create(principal, authTime);
+    }
+
+    audit.log({
+      user: principal.user, role: principal.role, device: principal.device, source: 'ui',
+      method: 'GET /auth/callback', target: 'session', decision: 'allow',
+      params: { stepup: flow.stepup, new_session: sid !== existing?.id },
+    });
+
+    return reply
+      .header('set-cookie', [setCookie(SID, sid, SESSION_TTL_SEC), clearCookie(FLOW)])
+      .redirect(flow.next || '/', 302);
+  },
+);
+
+app.post('/auth/logout', async (req, reply) => {
+  const sid = readCookie(req.headers.cookie, SID);
+  if (sid) sessions.destroy(sid);
+  return reply.header('set-cookie', clearCookie(SID)).send({ ok: true });
+});
+
+/**
+ * Cookie first, bearer second. The cookie is how a person uses the app; the
+ * bearer is how the iOS shell, the verification script and dev tokens do.
+ */
+async function principalFor(req: any): Promise<Principal> {
+  const sid = readCookie(req.headers.cookie, SID);
+  if (sid) {
+    const row = sessions.get(sid);
+    if (row) {
+      sessions.touch(sid);
+      return {
+        sub: row.sub, user: row.user, role: row.role, device: row.device,
+        stepUpAt: row.auth_time, amr: [], via: 'oidc',
+      };
+    }
+  }
+  return verifyToken(bearerFrom(req.headers as any), users);
+}
+
 app.addHook('preHandler', async (req, reply) => {
   if (!req.url.startsWith('/api/')) return;
   // The signed snapshot URL carries its own credential (HMAC + expiry) because
@@ -107,7 +247,17 @@ app.addHook('preHandler', async (req, reply) => {
   if (req.url.startsWith('/api/v1/s/')) return;
   if (req.url.startsWith('/api/v1/public/')) return;
   try {
-    req.principal = await verifyToken(bearerFrom(req.headers as any), users);
+    req.principal = await principalFor(req);
+    // A cookie is sent by the browser on any navigation, so a state-changing
+    // request has to prove it came from this app's own code. SameSite=Lax
+    // already blocks cross-site POSTs; this is the second lock, and it costs
+    // one header. (Bearer callers are unaffected — a bearer cannot be
+    // attached by somebody else's page.)
+    if (req.method !== 'GET' && req.method !== 'HEAD'
+        && readCookie(req.headers.cookie, SID)
+        && req.headers['x-casa'] !== '1') {
+      return reply.code(403).send({ error: 'missing_origin_header' });
+    }
   } catch (err) {
     const msg =
       err instanceof AuthError
@@ -207,6 +357,19 @@ app.post<{ Body: ActionBody }>('/api/v1/action', async (req, reply) => {
     return notFound(reply);
   }
 
+  /**
+   * The policy allows by PATTERN, so `lock.*` permits a `lock.front_door` that
+   * does not exist on this instance — Home Assistant accepts the call, does
+   * nothing, and the audit log records a confident `allow` for an action that
+   * never happened. Found 2026-11-26 when a verification script aimed a `lock`
+   * service at an invented entity id and got a 200 back. An unknown entity is
+   * a 404 like any other unknown thing.
+   */
+  if (!ha.states.has(entityId)) {
+    audit.log({ ...base, decision: 'deny', reason: 'no such entity', ms: Date.now() - started });
+    return notFound(reply);
+  }
+
   if (decision.stepup && !hasFreshStepUp(p)) {
     audit.log({ ...base, decision: 'stepup-required', reason: 'no fresh assertion', ms: Date.now() - started });
     return reply.code(403).send({
@@ -292,7 +455,12 @@ app.server.on('upgrade', async (request, socket, head) => {
   }
   let principal: Principal;
   try {
-    principal = await verifyToken(bearerFrom(request.headers as any, url), users);
+    const sid = readCookie(request.headers.cookie, SID);
+    const row = sid ? sessions.get(sid) : null;
+    principal = row
+      ? { sub: row.sub, user: row.user, role: row.role, device: row.device,
+          stepUpAt: row.auth_time, amr: [], via: 'oidc' }
+      : await verifyToken(bearerFrom(request.headers as any, url), users);
   } catch {
     socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
     socket.destroy();

@@ -40,7 +40,13 @@ case "$V" in eyJ*) MEMBER_CHECKS=yes; M=(-H "Authorization: Bearer $V");; *) MEM
 
 echo "== the web app itself =="
 chk "GET / serves the app"                 200 "$(code $API/)"
-chk "deep link /auth/callback serves app"  200 "$(code $API/auth/callback)"
+# /auth/callback is a SERVER route now, not an SPA deep link: the code
+# exchange happens here so the browser never holds a token. Hit bare, it must
+# refuse cleanly rather than crash or hand out a session.
+chk "/auth/callback without a flow refuses" 400 "$(code $API/auth/callback)"
+chk "/auth/login redirects to the IdP"      302 "$(code $API/auth/login)"
+chk "a forged session cookie is rejected"   401 "$(code -H 'Cookie: casa_sid=forgedvaluethatisnotreal' $API/api/v1/me)"
+chk "deep link into a tab still serves app" 200 "$(code $API/some/deep/link)"
 chk "stylesheet"                           200 "$(code $API/assets/styles.css)"
 chk "lab view module"                      200 "$(code $API/assets/lab-view.js)"
 for m in parts cameras-view money-view apps-view; do
@@ -106,6 +112,43 @@ echo "  $(curl -s "${A[@]}" $API/api/v1/media | python3 -c "import sys,json;d=js
 [ "$MEMBER_CHECKS" = yes ] && chk "media (vida, allowed)"                200 "$(code "${M[@]}" $API/api/v1/media)"
 chk "metrics (admin)"                      200 "$(code "${A[@]}" $API/api/v1/metrics)"
 [ "$MEMBER_CHECKS" = yes ] && chk "metrics (vida) is hidden"             404 "$(code "${M[@]}" $API/api/v1/metrics)"
+
+echo "== cookie session =="
+# The browser path: no bearer anywhere. /tmp/cookie_login.sh drives the whole
+# server-side flow and leaves casa_sid in a jar.
+# The session cookie is Secure, so it is never sent over the plain-http
+# localhost URL the rest of this script uses. These checks go through the real
+# public origin, which is also the path a phone actually takes.
+PUB=https://home.devswartz.com
+if PID_KEY="$PID_KEY" bash /tmp/cookie_login.sh >/dev/null 2>&1 && [ -s /tmp/casa_jar.txt ]; then
+  CJ=(-b /tmp/casa_jar.txt)
+  chk "cookie reads /api/v1/me"               200 "$(code "${CJ[@]}" $PUB/api/v1/me)"
+  chk "cookie reads rooms"                    200 "$(code "${CJ[@]}" $PUB/api/v1/rooms)"
+  # SameSite=Lax blocks a cross-site POST; this is the second lock, and the
+  # reason the client sends X-Casa on every mutating request.
+  chk "cookie POST without X-Casa is refused" 403 "$(code "${CJ[@]}" -X POST -H 'Content-Type: application/json' -d '{"token":"nope"}' $PUB/api/v1/devices)"
+  chk "cookie POST with X-Casa reaches it"    400 "$(code "${CJ[@]}" -X POST -H 'X-Casa: 1' -H 'Content-Type: application/json' -d '{"token":"nope"}' $PUB/api/v1/devices)"
+  # The whole point: a long session buys convenience for reads and NOTHING for
+  # anything behind step-up. Proved by ageing this session's ceremony and
+  # watching a step-up surface refuse it.
+  #
+  # It is proved on `finance`, a READ, and never on a lock. A verification
+  # script must not contain a lock/garage/alarm service call — the first
+  # version of this check did, and only the fact that `lock.front_door` is not
+  # a real entity here stopped it from locking the front door on every run.
+  SID=$(awk '/casa_sid/{print $7}' /tmp/casa_jar.txt)
+  python3 - "$SID" <<'PY' >/dev/null
+import sqlite3, sys
+c = sqlite3.connect("/opt/casa/data/casa.db")
+c.execute("UPDATE sessions SET auth_time = auth_time - 900 WHERE id = ?", (sys.argv[1],))
+c.commit()
+PY
+  docker compose restart api >/dev/null 2>&1; sleep 6   # drop the 15-min surface grant
+  chk "an aged session still reads the house"  200 "$(code "${CJ[@]}" $PUB/api/v1/rooms)"
+  chk "an aged session is refused by Money"    403 "$(code "${CJ[@]}" $PUB/api/v1/finance/overview)"
+else
+  echo "  (skipped: could not complete the cookie sign-in)"
+fi
 
 echo "== apps =="
 chk "apps overview"                        200 "$(code "${A[@]}" $API/api/v1/apps)"
