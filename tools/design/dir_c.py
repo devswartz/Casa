@@ -48,7 +48,7 @@ def build(evening=False):
 
     o.append(f'''<section class="climate glass">
       <span class="chip warm">{icon('thermostat')}</span>
-      <span class="ct"><b>69<i>&deg;F</i></b><s>ComfortSync · heating</s></span>
+      <span class="ct"><b>69<i>&deg;F</i></b><s>Heating</s></span>
       <span class="stp"><em>−</em><em>+</em></span>
     </section>''')
 
@@ -64,7 +64,7 @@ def build(evening=False):
              ''.join(f'<button class="tile act wide2" style="--h:150 50%" type="button">'
                      f'<span class="chip">{icon("power_settings_new")}</span>'
                      f'<span class="txt"><b>{s["name"].replace(" Lights Off","").replace(" Off","")}</b>'
-                     f'<s>Run</s></span></button>'
+                     f'<s>Turn off</s></span></button>'
                      for s in sorted(d['levels'], key=lambda x: x['name'], reverse=True)) +
              '</div></section>')
 

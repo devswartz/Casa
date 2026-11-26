@@ -61,7 +61,7 @@ def state_of(e, evening):
     """Returns (on, level_or_None, label)."""
     dead = e['state'] == 'unavailable'
     if dead:
-        return False, None, 'Unavailable'
+        return False, None, 'Offline'
     if evening and e['name'] in EVENING:
         lvl = EVENING[e['name']]
         return True, (lvl if e.get('dimmable') else None), (f'{lvl}%' if lvl and e.get('dimmable') else 'On')

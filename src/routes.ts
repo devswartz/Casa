@@ -55,7 +55,7 @@ const MDI_ICON: Record<string, string> = {
   'mdi:coach-lamp': 'lightbulb', 'mdi:candle': 'lightbulb',
   'mdi:floor-lamp': 'lightbulb', 'mdi:lamp': 'lightbulb',
   'mdi:hearth': 'local_fire_department', 'mdi:radiator': 'mode_heat',
-  'mdi:fan': 'mode_fan', 'mdi:television': 'tv', 'mdi:power-plug': 'outlet',
+  'mdi:fan': 'mode_fan', 'mdi:sofa': 'weekend', 'mdi:television': 'tv', 'mdi:power-plug': 'outlet',
 };
 const NAME_ICON: Array<[RegExp, string]> = [
   [/\b(lights?|lamps?|candles?|sconces?|chandeliers?)\b/i, 'lightbulb'],

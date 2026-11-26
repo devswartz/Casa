@@ -21,14 +21,16 @@ body{
 }
 /* the picture, fixed so the glass slides over it */
 body::before{content:"";position:fixed;inset:0;z-index:-2;
-  background-image:url("__BG__");background-size:cover;background-position:50% 14%}
+  background-image:url("__BG__");background-size:cover;background-position:50% 30%}
 /* a whisper of scrim: enough for dark ink at the top, never a grey veil */
 /* The picture is strongest at the top where the sky is, and settles into a
    soft wash further down so a dark beach never eats the text. */
+/* A real photograph with a subject in it needs more help than a pastel sky:
+   enough wash that glass reads, not so much that you lose the picture. */
 body::after{content:"";position:fixed;inset:0;z-index:-1;pointer-events:none;
   background:linear-gradient(180deg,
-    rgba(255,255,255,.30) 0%, rgba(255,255,255,.04) 22%,
-    rgba(255,251,247,.42) 62%, rgba(253,248,244,.72) 100%)}
+    rgba(255,252,248,.42) 0%, rgba(255,252,248,.30) 26%,
+    rgba(255,251,246,.58) 64%, rgba(254,250,245,.80) 100%)}
 body.eve::after{background:linear-gradient(180deg,rgba(8,11,18,.46) 0%,rgba(8,11,18,.24) 24%,
              rgba(8,11,18,.52) 64%, rgba(8,11,18,.68) 100%)}
 button{font:inherit;color:inherit;border:0;background:none;text-align:left}
