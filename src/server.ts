@@ -15,7 +15,21 @@ const users = loadUsers();
 const audit = new Audit(env.dataDir);
 
 const app = Fastify({
-  logger: { level: process.env.CASA_LOG_LEVEL ?? 'info' },
+  logger: {
+    level: process.env.CASA_LOG_LEVEL ?? 'info',
+    serializers: {
+      // Tokens travel in the query string in two places an <img> or a
+      // WebSocket cannot send a header, and the request log would otherwise
+      // keep them in plain text long after they were useful.
+      req(req: any) {
+        const url = String(req.url ?? '').replace(
+          /([?&](?:access_token|sig|t)=)[^&]*/gi,
+          '$1<redacted>',
+        );
+        return { method: req.method, url, host: req.headers?.host, remoteAddress: req.ip };
+      },
+    },
+  },
   trustProxy: true,
 });
 
