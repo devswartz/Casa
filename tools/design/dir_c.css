@@ -1,5 +1,9 @@
-/* Direction C — a photograph, and everything else is glass on top of it. */
+/* Direction C — a photograph, and everything else is glass on top of it.
+   Locked to dark: the app always wears the night treatment, whatever the
+   phone's theme says. `color-scheme` is pinned so form controls and the
+   scrollbar follow. */
 :root{
+  color-scheme:dark;
   --ink:#16181d; --ink-2:#3f434b; --mute:#5f646d;
   --glass:rgba(255,255,255,.60); --glass-2:rgba(255,255,255,.44);
   --edge:rgba(255,255,255,.65); --shade:rgba(20,24,32,.14);

@@ -83,5 +83,5 @@ if __name__ == '__main__':
           '<!doctype html><html lang="en"><head><meta charset="utf-8">'
           '<meta name="viewport" content="width=device-width,initial-scale=1">'
           f'<title>Casa Home</title><style>{css}</style></head>'
-          f'<body class="{"eve" if eve else "day"}">{build(eve)}</body></html>')
+          f'<body class="eve">{build(eve)}</body></html>')
         print(f'  {name}.html')
