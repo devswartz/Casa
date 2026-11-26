@@ -5,7 +5,7 @@
  * it renders whatever /api/v1/rooms returns, so the curated list and the
  * policy decide what exists, never this file.
  */
-import { svg } from './icons.js?v=14';
+import { svg } from './icons.js?v=15';
 
 const IDP = {};
 const S = { token: null, me: null, data: null, states: new Map(), ws: null, view: 'home' };
@@ -242,7 +242,7 @@ function renderHome() {
     ${levels.length ? `<section class="room"><h2>Lights off</h2><div class="grid">${
       levels.map((e) => `<button class="tile act wide2" style="--h:150 50%" data-entity="${esc(e.entity_id)}"
         data-domain="${e.domain}" type="button"><span class="chip">${svg('power_settings_new')}</span>
-        <b class="nm">${esc(e.name.replace(/ Lights Off| Off/i, ''))}</b><s>Turn off</s></button>`).join('')
+        <b class="nm">${esc(e.name.replace(/ Lights Off| Off/i, ''))}</b></button>`).join('')
     }</div></section>` : ''}
   `;
   $('view-home').dataset.lockUp = lockUp ? lockUp.entity_id : '';

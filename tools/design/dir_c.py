@@ -62,7 +62,7 @@ def build(evening=False):
              ''.join(f'<button class="tile act wide2" style="--h:150 50%" type="button">'
                      f'<span class="chip">{icon("power_settings_new")}</span>'
                      f'<b class="nm">{s["name"].replace(" Lights Off","").replace(" Off","")}</b>'
-                     f'<s>Turn off</s></button>'
+                     f'</button>'
                      for s in sorted(d['levels'], key=lambda x: x['name'], reverse=True)) +
              '</div></section>')
 
