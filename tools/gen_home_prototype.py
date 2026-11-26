@@ -99,6 +99,9 @@ def action(e):
 def tile(e, area, demo_on=False, wide=False):
     dom = e['domain']
     g, hue, darkink = DOMAIN.get(dom, ('bolt', '220 10%', False))
+    g = e.get('icon') or g          # the API now says what the thing IS
+    if g == 'lightbulb' and dom == 'switch':
+        hue, darkink = DOMAIN['light'][1], DOMAIN['light'][2]   # looks like a light, glows like one
     dead = e['state'] == 'unavailable'
     on = (e['state'] in ON or demo_on) and not dead
     secure = e.get('step_up_required')
@@ -151,23 +154,21 @@ def build(evening=False):
         lock_cta = 'Unlock'
     g_open = bool(evening) or (garage and garage['state'] != 'closed')
     out.append(f'''<section class="topcard">
-      <button class="lockrow {lock_state[0]}" type="button">
+      <button class="trow hero {lock_state[0]}" type="button">
         <span class="g">{icon('lock')}</span>
         <span class="lt"><b>{lock_state[1]}</b><s>{lock_state[2]}</s></span>
         <span class="cta">{lock_cta}</span>
       </button>
-      <div class="pair">
-        <button class="cell{' open' if g_open else ''}" type="button">
-          <span class="g">{icon('garage')}</span>
-          <span class="n">Garage</span>
-          <span class="s">{'Open' if g_open else 'Closed'}</span>
-        </button>
-        <button class="cell" type="button">
-          <span class="g">{icon('power_settings_new')}</span>
-          <span class="n">All lights</span>
-          <span class="s">Turn off</span>
-        </button>
-      </div>
+      <button class="trow{' open' if g_open else ''}" type="button">
+        <span class="g sm">{icon('garage')}</span>
+        <span class="lt"><b>Garage</b></span>
+        <span class="val">{'Open' if g_open else 'Closed'}</span>
+      </button>
+      <button class="trow" type="button">
+        <span class="g sm lights">{icon('lightbulb')}</span>
+        <span class="lt"><b>All lights off</b></span>
+        <span class="val go">Run</span>
+      </button>
     </section>''')
 
     def section(area):

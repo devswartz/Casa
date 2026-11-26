@@ -41,6 +41,45 @@ function giveGrant(sub: string, surface: string): void {
   surfaceGrants.set(grantKey(sub, surface), Date.now() + env.surfaceGrantSec * 1000);
 }
 
+
+/**
+ * What the thing IS, not what domain it lives in.
+ *
+ * Several lights in this house are wired as `switch` entities, so keying the
+ * icon off the domain put a power symbol on half the lamps. HA gives three
+ * usable signals, in descending reliability: the entity's own mdi icon, its
+ * device_class, and failing those the name.
+ */
+const MDI_ICON: Record<string, string> = {
+  'mdi:lightbulb': 'lightbulb', 'mdi:ceiling-light': 'lightbulb',
+  'mdi:coach-lamp': 'lightbulb', 'mdi:candle': 'lightbulb',
+  'mdi:floor-lamp': 'lightbulb', 'mdi:lamp': 'lightbulb',
+  'mdi:hearth': 'local_fire_department', 'mdi:radiator': 'mode_heat',
+  'mdi:fan': 'mode_fan', 'mdi:television': 'tv', 'mdi:power-plug': 'outlet',
+};
+const NAME_ICON: Array<[RegExp, string]> = [
+  [/\b(lights?|lamps?|candles?|sconces?|chandeliers?)\b/i, 'lightbulb'],
+  [/\bfan\b/i, 'mode_fan'],
+  [/\b(tv|television)\b/i, 'tv'],
+  [/\b(hearth|heat)\b/i, 'local_fire_department'],
+  [/\b(plug|outlet)\b/i, 'outlet'],
+];
+const DOMAIN_ICON: Record<string, string> = {
+  light: 'lightbulb', switch: 'power_settings_new', fan: 'mode_fan',
+  climate: 'thermostat', lock: 'lock', cover: 'garage', media_player: 'tv',
+  vacuum: 'cleaning_services', script: 'bolt', scene: 'bolt',
+};
+
+function iconFor(entityId: string, attrs: Record<string, unknown> | undefined): string {
+  const mdi = typeof attrs?.icon === 'string' ? attrs.icon : '';
+  if (mdi && MDI_ICON[mdi]) return MDI_ICON[mdi]!;
+  const name = String(attrs?.friendly_name ?? entityId);
+  for (const [re, ic] of NAME_ICON) if (re.test(name)) return ic;
+  const dc = typeof attrs?.device_class === 'string' ? attrs.device_class : '';
+  if (dc === 'outlet') return 'outlet';
+  return DOMAIN_ICON[domainOf(entityId)] ?? 'bolt';
+}
+
 export function registerRoutes(app: FastifyInstance, deps: Deps): void {
   const { policy, audit, ha, push, chat } = deps;
   const featured = new Set(loadFeatured());
@@ -417,6 +456,7 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
         entity_id: s.entity_id,
         name: (s.attributes?.friendly_name as string) ?? s.entity_id,
         domain,
+        icon: iconFor(s.entity_id, s.attributes),
         state: s.state,
         step_up_required: canRead(policy, p.role, s.entity_id).allow
           ? (canRead(policy, p.role, s.entity_id) as { stepup: boolean }).stepup
