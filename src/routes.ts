@@ -70,6 +70,16 @@ const DOMAIN_ICON: Record<string, string> = {
   vacuum: 'cleaning_services', script: 'bolt', scene: 'bolt',
 };
 
+const COLOUR_MODES = ['hs', 'rgb', 'rgbw', 'rgbww', 'xy'];
+function supportsBrightness(attrs: Record<string, unknown> | undefined): boolean {
+  const modes = (attrs?.supported_color_modes as string[] | undefined) ?? [];
+  return modes.some((m) => m === 'brightness' || m === 'color_temp' || COLOUR_MODES.includes(m));
+}
+function supportsColour(attrs: Record<string, unknown> | undefined): boolean {
+  const modes = (attrs?.supported_color_modes as string[] | undefined) ?? [];
+  return modes.some((m) => COLOUR_MODES.includes(m));
+}
+
 function iconFor(entityId: string, attrs: Record<string, unknown> | undefined): string {
   const mdi = typeof attrs?.icon === 'string' ? attrs.icon : '';
   if (mdi && MDI_ICON[mdi]) return MDI_ICON[mdi]!;
@@ -457,12 +467,16 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
         name: (s.attributes?.friendly_name as string) ?? s.entity_id,
         domain,
         icon: iconFor(s.entity_id, s.attributes),
+        // Six of this house's "lights" are switch entities that cannot dim.
+        // Say so, so the UI never offers a slider it can't honour.
+        dimmable: supportsBrightness(s.attributes),
+        colour: supportsColour(s.attributes),
         state: s.state,
         step_up_required: canRead(policy, p.role, s.entity_id).allow
           ? (canRead(policy, p.role, s.entity_id) as { stepup: boolean }).stepup
           : false,
         attributes: pick(s.attributes, [
-          'brightness', 'color_temp', 'current_temperature', 'temperature',
+          'brightness', 'rgb_color', 'color_temp_kelvin', 'current_temperature', 'temperature',
           'hvac_action', 'media_title', 'volume_level', 'battery_level',
         ]),
       });

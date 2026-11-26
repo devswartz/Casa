@@ -100,8 +100,13 @@ def tile(e, area, demo_on=False, wide=False):
     dom = e['domain']
     g, hue, darkink = DOMAIN.get(dom, ('bolt', '220 10%', False))
     g = e.get('icon') or g          # the API now says what the thing IS
-    if g == 'lightbulb' and dom == 'switch':
-        hue, darkink = DOMAIN['light'][1], DOMAIN['light'][2]   # looks like a light, glows like one
+    # Colour follows the icon too: a hearth wired as a switch should not
+    # glow the same blue as a wall socket.
+    ICON_HUE = {'lightbulb': ('42 95%', True), 'local_fire_department': ('18 92%', False),
+                'mode_heat': ('14 88%', False), 'mode_fan': ('188 80%', True),
+                'tv': ('280 70%', False), 'outlet': ('202 85%', False)}
+    if g in ICON_HUE:
+        hue, darkink = ICON_HUE[g]
     dead = e['state'] == 'unavailable'
     on = (e['state'] in ON or demo_on) and not dead
     secure = e.get('step_up_required')
@@ -112,8 +117,19 @@ def tile(e, area, demo_on=False, wide=False):
     cls += ' dead' if dead else ''
     cls += ' secure' if secure else ''
     cls += ' wide' if wide else ''
+    # The tile fills to the light's own level, so brightness is readable at a
+    # glance instead of hidden behind a long-press. Only where it can dim.
+    level = e.get('demo_level')
+    if on and e.get('dimmable') and level:
+        cls += ' dim'
+        # The label sits at the bottom and the fill rises from the bottom, so
+        # below roughly a third the text is over the unlit half and has to
+        # flip to light ink. Deterministic, rather than hoping.
+        if level < 35: cls += ' lowlvl'
+        sub = f'On · {level}%'
     if darkink: cls += ' darkink'
-    return f'''<button class="t{cls}" style="--h:{hue}" type="button">
+    lvl = f' --lvl:{level}%;' if (on and e.get('dimmable') and level) else ''
+    return f'''<button class="t{cls}" style="--h:{hue};{lvl}" type="button">
       <span class="g">{icon(g)}</span>
       <span class="n">{short(e['name'], area)}</span>
       <span class="s">{sub}</span>
@@ -124,7 +140,10 @@ def build(evening=False):
     # so the second render saw a house with zero doors. Never mutate it.
     import copy
     by = copy.deepcopy(BY)
-    lit = {'Living Room Light','Living Room Floor Lamp','Fireplace Plug','Office Light'} if evening else set()
+    lit = ({'Living Room Light','Living Room Floor Lamp','Office Light',
+            'Reading light','Living Room Window Lamp'} if evening else set())
+    LEVELS = {'Living Room Floor Lamp': 40, 'Office Light': 85,
+              'Reading light': 60, 'Living Room Window Lamp': 12}
     out = []
     on_count = len(lit)
     # The status line must agree with the card beneath it.
@@ -153,25 +172,26 @@ def build(evening=False):
         lock_state = ('ok', 'House locked', 'Front and back')
         lock_cta = 'Unlock'
     g_open = bool(evening) or (garage and garage['state'] != 'closed')
-    out.append(f'''<section class="topcard">
-      <button class="trow hero {lock_state[0]}" type="button">
+    out.append(f'''<section class="topcard three">
+      <button class="cell {lock_state[0]}" type="button">
         <span class="g">{icon('lock')}</span>
-        <span class="lt"><b>{lock_state[1]}</b><s>{lock_state[2]}</s></span>
-        <span class="cta">{lock_cta}</span>
+        <span class="n">{'Unlocked' if unlocked else 'Locked'}</span>
+        <span class="s">{lock_cta}</span>
       </button>
-      <button class="trow{' open' if g_open else ''}" type="button">
-        <span class="g sm">{icon('garage')}</span>
-        <span class="lt"><b>Garage</b></span>
-        <span class="val">{'Open' if g_open else 'Closed'}</span>
+      <button class="cell{' open' if g_open else ''}" type="button">
+        <span class="g">{icon('garage')}</span>
+        <span class="n">{'Open' if g_open else 'Closed'}</span>
+        <span class="s">Garage</span>
       </button>
-      <button class="trow" type="button">
-        <span class="g sm lights">{icon('lightbulb')}</span>
-        <span class="lt"><b>All lights off</b></span>
-        <span class="val go">Run</span>
+      <button class="cell lights" type="button">
+        <span class="g">{icon('lightbulb')}</span>
+        <span class="n">All off</span>
+        <span class="s">Lights</span>
       </button>
     </section>''')
 
-    def section(area):
+    def section(area, LEVELS=None):
+        LEVELS = LEVELS or {}
         ents = by.get(area, [])
         devices = [e for e in ents if e['domain'] not in ('script', 'scene')]
         ents = devices + [e for e in ents if e['domain'] in ('script', 'scene')]
@@ -181,7 +201,7 @@ def build(evening=False):
                 else f'{len(devices)} device' + ('s' if len(devices) != 1 else ''))
         return (f'<section class="room"><div class="rh"><h2>{area}</h2><span>{meta}</span></div><div class="grid">'
                 + ''.join(action(e) if e['domain'] in ('script','scene')
-                          else tile(e, area, e['name'] in lit,
+                          else tile(dict(e, demo_level=LEVELS.get(e['name'])), area, e['name'] in lit,
                                     wide=(len(devices) % 2 == 1 and i == len(devices) - 1))
                           for i, e in enumerate(ents)) + '</div></section>')
     by['Outside'] = [e for e in by.get('Outside', [])
@@ -213,7 +233,7 @@ def build(evening=False):
                    '<div class="grid">' +
                    ''.join(
                        action(e) if e['domain'] in ('script', 'scene')
-                       else tile(e, area, e['name'] in lit,
+                       else tile(dict(e, demo_level=LEVELS.get(e['name'])), area, e['name'] in lit,
                                  wide=(len(devices) % 2 == 1 and i == len(devices) - 1))
                        for i, e in enumerate(ents)) + '</div></section>')
     out.append('</main>')

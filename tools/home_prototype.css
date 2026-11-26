@@ -155,39 +155,52 @@ body.evening .tabs .sel{color:hsl(210 100% 70%)}
 .t.act .run{margin-left:auto;font-size:13px;font-weight:650;color:hsl(212 85% 46%)}
 #casa-root.evening .t.act .run,body.evening .t.act .run{color:hsl(212 100% 72%)}
 
-/* ---- the top card: three rows, one rhythm --------------------------- */
+/* ---- the top row: three equal cells, one line ----------------------- */
 .topcard{border-radius:var(--r);overflow:hidden;background:var(--glass);
   backdrop-filter:blur(26px) saturate(1.7);-webkit-backdrop-filter:blur(26px) saturate(1.7);
   box-shadow:inset 0 0 0 .5px var(--edge), 0 8px 26px -10px var(--shade)}
-.trow{width:100%;border:0;background:none;color:inherit;text-align:left;
-  display:flex;align-items:center;gap:13px;padding:11px 15px;min-height:60px}
-/* a white hairline is invisible on a white card: give light mode its own */
-.trow + .trow{box-shadow:inset 0 .5px 0 var(--rule)}
-.trow.hero{padding:15px 15px 14px}
-.trow .g{width:36px;height:36px;border-radius:11px;display:grid;place-items:center;
-  font-size:20px;flex:0 0 auto;background:var(--glass-2);color:var(--ink-2)}
-.trow.hero .g{width:44px;height:44px;border-radius:14px;font-size:24px}
-.trow.hero.ok .g{background:hsl(150 55% 42% / .15);color:hsl(150 60% 32%)}
-.trow.hero.alert .g{background:hsl(6 78% 55% / .16);color:hsl(6 72% 45%)}
-.trow .g.lights{background:hsl(42 95% 50% / .15);color:hsl(42 80% 36%)}
-.trow.open .g{background:hsl(6 78% 55% / .16);color:hsl(6 72% 45%)}
-.trow.open .val{color:hsl(6 72% 48%);font-weight:620}
-#casa-root.evening .trow.open .val{color:hsl(6 85% 70%)}
-#casa-root.evening .trow.hero.ok .g{background:hsl(150 55% 50% / .2);color:hsl(150 62% 60%)}
-#casa-root.evening .trow.hero.alert .g,#casa-root.evening .trow.open .g{background:hsl(6 80% 60% / .22);color:hsl(6 85% 68%)}
-#casa-root.evening .trow .g.lights{background:hsl(42 95% 55% / .2);color:hsl(42 95% 62%)}
-.trow .lt{flex:1;min-width:0;display:flex;flex-direction:column}
-.trow .lt b{font-size:15.5px;font-weight:600;letter-spacing:-.014em;
-  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.trow.hero .lt b{font-size:19px;font-weight:680;letter-spacing:-.022em}
-.trow .lt s{text-decoration:none;font-size:13px;color:var(--mute);margin-top:1px;
-  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.trow .val{font-size:14px;color:var(--mute);white-space:nowrap}
-.trow .val.go{color:hsl(212 85% 46%);font-weight:620}
-#casa-root.evening .trow .val.go{color:hsl(212 100% 72%)}
-.trow .cta{font-size:14px;font-weight:650;padding:9px 15px;border-radius:999px;
-  background:var(--glass-2);box-shadow:inset 0 0 0 .5px var(--edge);white-space:nowrap}
-.trow.alert .cta{background:hsl(6 72% 50%);color:#fff;box-shadow:none}
+.topcard.three{display:grid;grid-template-columns:repeat(3,1fr)}
+.topcard .cell{border:0;background:none;color:inherit;padding:13px 10px 12px;
+  display:flex;flex-direction:column;align-items:center;gap:7px;min-height:98px;text-align:center}
+.topcard .cell + .cell{box-shadow:inset .5px 0 0 var(--rule)}
+.topcard .cell .g{width:38px;height:38px;border-radius:12px;display:grid;place-items:center;
+  font-size:21px;background:var(--glass-2);color:var(--ink-2)}
+.topcard .cell.ok .g{background:hsl(150 55% 42% / .15);color:hsl(150 60% 32%)}
+.topcard .cell.alert .g,.topcard .cell.open .g{background:hsl(6 78% 55% / .16);color:hsl(6 72% 45%)}
+.topcard .cell.lights .g{background:hsl(42 95% 50% / .15);color:hsl(42 80% 36%)}
+#casa-root.evening .topcard .cell.ok .g{background:hsl(150 55% 50% / .2);color:hsl(150 62% 60%)}
+#casa-root.evening .topcard .cell.alert .g,#casa-root.evening .topcard .cell.open .g{background:hsl(6 80% 60% / .22);color:hsl(6 85% 68%)}
+#casa-root.evening .topcard .cell.lights .g{background:hsl(42 95% 55% / .2);color:hsl(42 95% 62%)}
+.topcard .cell .n{font-size:15px;font-weight:650;letter-spacing:-.015em;line-height:1.1}
+.topcard .cell.alert .n,.topcard .cell.open .n{color:hsl(6 72% 46%)}
+#casa-root.evening .topcard .cell.alert .n,#casa-root.evening .topcard .cell.open .n{color:hsl(6 85% 70%)}
+.topcard .cell .s{font-size:12px;color:var(--mute);line-height:1.1}
+
+/* ---- a dimmable tile fills to its own level ------------------------- */
+/* The unlit part must read as unlit, or the level is invisible.
+   NOTE the selector weight: .t.on.darkink already sets a background, so a
+   bare .t.dim loses to it and amber lights silently ignored the gradient. */
+.t.on.dim{background:linear-gradient(0deg,
+  hsl(var(--h) 58%) 0 var(--lvl),
+  hsl(var(--h) 40% / .10) var(--lvl) 100%)}
+.t.on.dim.darkink{background:linear-gradient(0deg,
+  hsl(var(--h) 66%) 0 var(--lvl),
+  hsl(var(--h) 50% / .12) var(--lvl) 100%)}
+#casa-root.evening .t.on.dim{background:linear-gradient(0deg,
+  hsl(var(--h) 52%) 0 var(--lvl),
+  hsl(var(--h) 30% / .18) var(--lvl) 100%)}
+#casa-root.evening .t.on.dim.darkink{background:linear-gradient(0deg,
+  hsl(var(--h) 62%) 0 var(--lvl),
+  hsl(var(--h) 34% / .20) var(--lvl) 100%)}
+.t.on.dim::after{content:"";position:absolute;left:0;right:0;bottom:var(--lvl);height:1.5px;
+  background:hsl(var(--h) 95% / .85)}
+/* ink follows which half the label actually lands on */
+.t.on.dim .n{color:hsl(var(--h) 18%)}
+.t.on.dim .s{color:hsl(var(--h) 28%)}
+.t.on.dim.lowlvl .n{color:var(--ink)}
+.t.on.dim.lowlvl .s{color:var(--ink-2)}
+.t.on.dim .g{background:rgba(0,0,0,.16);color:hsl(var(--h) 22%)}
+.t.on.dim.lowlvl .g{background:hsl(var(--h) 85% / .20);color:hsl(var(--h) 70%)}
 .offs.two{grid-template-columns:1fr 1fr}
 
 .st em{font-style:normal;color:hsl(6 80% 58%);font-weight:650}
