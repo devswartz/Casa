@@ -187,3 +187,9 @@ body.evening .tabs .sel{color:hsl(210 100% 70%)}
 
 .st em{font-style:normal;color:hsl(6 80% 58%);font-weight:650}
 #casa-root.evening .st em{color:hsl(6 90% 70%)}
+
+/* keep the top card on exactly three lines, whatever the state */
+.lockrow .lt b{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.lockrow .lt s{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pair .cell{min-height:86px}
+.pair .cell .n,.pair .cell .s{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%}

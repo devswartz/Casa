@@ -36,7 +36,8 @@ SCRIPT_ICON = {
 # What gets a seat in the row, in order. Everything else (the seven
 # vacuum-a-room scripts) lives behind "more" — they are real, just not what
 # you open the app for.
-SHORTCUT_ORDER = ['Living Room Cozy Mode', 'Movie Mode', 'Basement Lights']
+SCRIPT_AREA = {'Living Room Cozy Mode': 'Living Room', 'Movie Mode': 'Living Room',
+               'Basement Lights': 'Basement'}
 LIGHTS_OFF = ['Upstairs Lights Off', 'Basement Off']
 SHORT_LABEL = {'Living Room Cozy Mode': 'Cozy', 'Basement Lights': 'Basement on',
                'Upstairs Lights Off': 'Upstairs', 'Basement Off': 'Basement',
@@ -62,6 +63,11 @@ outside = [e for e in outside if e['domain'] in SECURITY_DOMAINS] + \
 # scene.lock_up sets exactly the two locks and nothing else (verified in
 # scenes.yaml), so it IS the lock card's button — never also a tile.
 scripts = [s for s in scripts if s['name'] != 'Lock Up']
+for sc in list(scripts):
+    area = SCRIPT_AREA.get(sc['name'])
+    if area and area in by:
+        by[area].append(sc)
+        scripts = [x for x in scripts if x is not sc]
 by['Outside'] = outside
 BY = by
 for area in list(by):
@@ -138,11 +144,10 @@ def build(evening=False):
     unlocked = ([e for e in locks if 'back' in e['name'].lower()] if evening
                 else [e for e in locks if e['state'] != 'locked'])
     if unlocked:
-        lock_state = ('alert', 'Back door unlocked',
-                      'for 12 minutes · everything else locked')
+        lock_state = ('alert', 'Back door unlocked', 'for 12 minutes')
         lock_cta = 'Lock up'
     else:
-        lock_state = ('ok', 'House locked', f'{len(locks)} doors')
+        lock_state = ('ok', 'House locked', 'Front and back')
         lock_cta = 'Unlock'
     g_open = bool(evening) or (garage and garage['state'] != 'closed')
     out.append(f'''<section class="topcard">
@@ -187,22 +192,13 @@ def build(evening=False):
       <div class="ht"><span class="deg">69<i>°F</i></span><span class="hs">ComfortSync · heating</span></div>
       <div class="step"><span>−</span><b>69</b><span>+</span></div>
     </section>''')
-    # Lights are a turn-OFF, by level. One row, three targets, no ambiguity.
+    # Lights are a turn-OFF, by level. Two targets, no ambiguity.
     offs = [s for s in scripts if s['name'] in LIGHTS_OFF]
     offs.sort(key=lambda s: LIGHTS_OFF.index(s['name']))
     out.append('<section class="offrow"><div class="rh"><h2>Lights off by level</h2></div><div class="offs two">' +
       ''.join(f'<button class="off" type="button">{icon("power_settings_new")}'
               f'<span>{SHORT_LABEL.get(s["name"], s["name"])}</span></button>' for s in offs) +
       '</div></section>')
-
-    # Modes and the one light action that is a turn-ON.
-    modes = [s for s in scripts if s['name'] in SHORTCUT_ORDER]
-    modes.sort(key=lambda s: SHORTCUT_ORDER.index(s['name']))
-    rest = len([s for s in scripts if s['name'] not in SHORTCUT_ORDER + LIGHTS_OFF])
-    out.append('<div class="scenes">' + ''.join(
-      f'<button class="sc" type="button">{icon(SCRIPT_ICON.get(s["name"],"bolt"))}'
-      f'<span>{SHORT_LABEL.get(s["name"], s["name"])}</span></button>' for s in modes) +
-      (f'<button class="sc more" type="button"><span>{rest} more</span></button>' if rest else '') + '</div>')
 
     for area in ORDER:
         ents = by.get(area, [])
