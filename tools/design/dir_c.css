@@ -1,16 +1,10 @@
 /* Direction C — a photograph, and everything else is glass on top of it.
-   Locked to dark: the app always wears the night treatment, whatever the
-   phone's theme says. `color-scheme` is pinned so form controls and the
-   scrollbar follow. */
+   DARK IS THE ONLY THEME. It used to be a `.eve` class applied by the
+   prototype, which meant the live app — whose <body> never carried that
+   class — silently rendered the light tokens instead. The dark values are
+   now simply :root. There is no light mode to fall back to. */
 :root{
   color-scheme:dark;
-  --ink:#16181d; --ink-2:#3f434b; --mute:#5f646d;
-  --glass:rgba(255,255,255,.60); --glass-2:rgba(255,255,255,.44);
-  --edge:rgba(255,255,255,.65); --shade:rgba(20,24,32,.14);
-  --warn:#c0392b; --ok:#1f7a52;
-  --r:24px;
-}
-body.eve{
   --ink:#f6f7f9; --ink-2:#d4d8df; --mute:#a8aeb8;
   --glass:rgba(22,26,34,.44); --glass-2:rgba(22,26,34,.30);
   --edge:rgba(255,255,255,.16); --shade:rgba(0,0,0,.40);
@@ -26,7 +20,7 @@ body.eve{
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
 html,body{margin:0;min-height:100%}
 body{
-  color:var(--ink); padding:0 0 124px; position:relative;
+  color:var(--ink); padding:0 0 calc(86px + env(safe-area-inset-bottom)); position:relative;
   font:15px/1.42 ui-rounded,"SF Pro Rounded",system-ui,-apple-system,sans-serif;
   -webkit-font-smoothing:antialiased;
 }
@@ -42,7 +36,7 @@ body::after{content:"";position:fixed;inset:0;z-index:-1;pointer-events:none;
   background:linear-gradient(180deg,
     rgba(255,252,248,.42) 0%, rgba(255,252,248,.30) 26%,
     rgba(255,251,246,.58) 64%, rgba(254,250,245,.80) 100%)}
-body.eve::after{background:linear-gradient(180deg,rgba(8,11,18,.46) 0%,rgba(8,11,18,.24) 24%,
+body::after{background:linear-gradient(180deg,rgba(8,11,18,.46) 0%,rgba(8,11,18,.24) 24%,
              rgba(8,11,18,.52) 64%, rgba(8,11,18,.68) 100%)}
 button{font:inherit;color:inherit;border:0;background:none;text-align:left}
 svg{width:1em;height:1em;display:block}
@@ -56,7 +50,7 @@ svg{width:1em;height:1em;display:block}
 .hd{padding:34px 18px 14px}
 h1{margin:0;font-size:36px;font-weight:700;letter-spacing:-.036em;
   text-shadow:0 1px 14px rgba(255,255,255,.4)}
-body.eve h1{text-shadow:0 1px 18px rgba(0,0,0,.5)}
+h1{text-shadow:0 1px 18px rgba(0,0,0,.5)}
 .sub{margin:7px 0 0;font-size:15px;color:var(--ink-2);font-weight:520}
 .sub b{color:var(--ink);font-weight:680}
 .sub em{font-style:normal;color:var(--warn);font-weight:680}
@@ -75,7 +69,7 @@ body.eve h1{text-shadow:0 1px 18px rgba(0,0,0,.5)}
 .hc.warn .chip{background:hsl(6 75% 55% / .22);color:var(--warn)}
 .hc.warn b{color:var(--warn)}
 .hc.lights .chip{background:hsl(42 95% 52% / .26);color:hsl(38 85% 34%)}
-body.eve .hc.lights .chip{color:hsl(42 95% 66%)}
+.hc.lights .chip{color:hsl(42 95% 66%)}
 
 .climate{display:flex;align-items:center;gap:12px;margin:10px 16px 0;padding:13px 15px;border-radius:var(--r)}
 .climate .chip.warm{background:linear-gradient(160deg,hsl(18 90% 60%),hsl(6 85% 54%));color:#fff;
@@ -93,7 +87,7 @@ body.eve .hc.lights .chip{color:hsl(42 95% 66%)}
 .room h2{margin:0 0 10px;font-size:13px;font-weight:720;letter-spacing:.09em;text-transform:uppercase;
   color:var(--ink-2);display:flex;justify-content:space-between;
   text-shadow:0 1px 8px rgba(255,255,255,.35)}
-body.eve .room h2{text-shadow:0 1px 10px rgba(0,0,0,.45)}
+.room h2{text-shadow:0 1px 10px rgba(0,0,0,.45)}
 .room h2 span{letter-spacing:0;text-transform:none;font-weight:640}
 .grid{display:grid;grid-template-columns:1fr 1fr;gap:9px}
 .grid.two{grid-template-columns:1fr 1fr}
@@ -101,7 +95,7 @@ body.eve .room h2{text-shadow:0 1px 10px rgba(0,0,0,.45)}
 .tile{position:relative;overflow:hidden;border-radius:var(--r);padding:12px 13px 13px;
   min-height:100px;display:flex;flex-direction:column}
 .tile .chip{margin-bottom:auto;background:hsl(var(--h) 60% / .22);color:hsl(var(--h) 32%)}
-body.eve .tile .chip{background:hsl(var(--h) 60% / .26);color:hsl(var(--h) 72%)}
+.tile .chip{background:hsl(var(--h) 60% / .26);color:hsl(var(--h) 72%)}
 .tile .txt{margin-top:11px}
 .tile .txt b{display:block;font-size:14.5px;font-weight:650;letter-spacing:-.015em;line-height:1.2}
 .tile .txt s{text-decoration:none;display:block;font-size:12.5px;color:var(--mute);margin-top:2px}
@@ -109,12 +103,12 @@ body.eve .tile .chip{background:hsl(var(--h) 60% / .26);color:hsl(var(--h) 72%)}
   0 10px 26px -12px hsl(var(--h) 60% / .8)}
 .tile.on .chip{background:hsl(var(--h) 52%);color:#fff;box-shadow:none}
 .tile.on .txt s{color:hsl(var(--h) 26%);font-weight:650}
-body.eve .tile.on{background:hsl(var(--h) 58% / .55)}
-body.eve .tile.on .txt b,body.eve .tile.on .txt s{color:hsl(var(--h) 14%)}
+.tile.on{background:hsl(var(--h) 58% / .55)}
+.tile.on .txt b,.tile.on .txt s{color:hsl(var(--h) 14%)}
 .tile.dead{opacity:.52}
 .tile.dead .txt s{color:var(--warn)}
 .tile.act .chip{background:hsl(150 50% 45% / .22);color:hsl(150 50% 28%)}
-body.eve .tile.act .chip{color:hsl(150 55% 64%)}
+.tile.act .chip{color:hsl(150 55% 64%)}
 .tile.wide{grid-column:1/-1;min-height:74px;flex-direction:row;align-items:center;gap:13px}
 .tile.wide .chip{margin-bottom:0}
 .tile.wide .txt{margin-top:0}
@@ -126,10 +120,12 @@ body.eve .tile.act .chip{color:hsl(150 55% 64%)}
 .lvl i{display:block;height:100%;background:hsl(var(--h) 38%);border-radius:2px}
 .tile.wide .lvl{left:auto;right:13px;bottom:auto;width:66px}
 
-.tabs{position:fixed;left:14px;right:14px;bottom:16px;height:66px;border-radius:23px;display:flex;
-  align-items:center;z-index:9}
+.tabs{position:fixed;left:0;right:0;bottom:0;z-index:9;display:flex;align-items:center;
+  height:calc(62px + env(safe-area-inset-bottom));padding-bottom:env(safe-area-inset-bottom);
+  background:#141820;border-top:.75px solid rgba(255,255,255,.14);
+  backdrop-filter:none;-webkit-backdrop-filter:none;box-shadow:none}
 .tabs button{flex:1;display:flex;flex-direction:column;align-items:center;gap:3px;font-size:10.5px;
   font-weight:650;color:var(--mute)}
 .tabs svg{font-size:21px}
 .tabs .sel{color:hsl(210 90% 42%)}
-body.eve .tabs .sel{color:hsl(205 100% 72%)}
+.tabs .sel{color:hsl(205 100% 72%)}

@@ -5,7 +5,7 @@
  * it renders whatever /api/v1/rooms returns, so the curated list and the
  * policy decide what exists, never this file.
  */
-import { svg } from './icons.js?v=6';
+import { svg } from './icons.js?v=9';
 
 const IDP = {};
 const S = { token: null, me: null, data: null, states: new Map(), ws: null, view: 'home' };
@@ -393,10 +393,14 @@ function renderTabs() {
   };
 }
 
-function show_(view) {
+function show_(view, push = true) {
   S.view = view;
+  // Deep links: the native shell turns casa://camera/front_door into a path,
+  // and a plain #lab has to work too.
+  if (push && location.hash.slice(1) !== view) history.replaceState({}, '', '#' + view);
   for (const s of document.querySelectorAll('.view')) s.classList.toggle('on', s.id === 'view-' + view);
   renderTabs();
+  if (!$('view-' + view)) { S.view = 'home'; view = 'home'; }
   if (view === 'home') renderHome();
   else {
     const el = $('view-' + view);
@@ -433,6 +437,12 @@ async function bootUi() {
   renderTabs();
   wire();
   openStream();
+  const want = (location.hash.slice(1) || '').toLowerCase();
+  if (want && want !== 'home') show_(want, false);
+  addEventListener('hashchange', () => {
+    const v = (location.hash.slice(1) || 'home').toLowerCase();
+    if (v !== S.view) show_(v, false);
+  });
   $('boot').hidden = true;
   $('app').hidden = false;
 }
