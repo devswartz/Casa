@@ -188,15 +188,19 @@ h1{text-shadow:0 1px 18px rgba(0,0,0,.5)}
    wrapper inside the view: the photo and its scrim are body pseudo-elements,
    so only the body can turn them off. */
 body[data-view="lab"]::before,
-body[data-view="lab"]::after{display:none}
-body[data-view="lab"]{
+body[data-view="lab"]::after,
+body[data-view="money"]::before,
+body[data-view="money"]::after{display:none}
+body[data-view="lab"],
+body[data-view="money"]{
   background:
-    radial-gradient(118% 52% at 50% -6%, hsl(196 90% 50% / .15), transparent 62%),
+    radial-gradient(118% 52% at 50% -6%, hsl(var(--ground, 196 90%) 50% / .15), transparent 62%),
     linear-gradient(rgba(255,255,255,.026) 1px, transparent 1px) 0 0/100% 34px,
     linear-gradient(90deg, rgba(255,255,255,.026) 1px, transparent 1px) 0 0/34px 100%,
     #090c12;
   background-attachment:fixed;
 }
+body[data-view="money"]{--ground:158 58%}
 
 /* Two hues, deliberately: `--a` is the accent — what this page *is*, cyan
    throughout — and `--s` is the status — what it is *telling* you, which is
@@ -204,16 +208,18 @@ body[data-view="lab"]{
    reads as one cool instrument rather than a wall of green; a warning or a
    fault pulls the accent over to the status hue so the whole card changes
    colour, not just a 6px dot. */
-#view-lab{
+.panelui{
   --lab:196 90%;
-  --a:196 90%; --s:196 90%;
+  --a:var(--lab); --s:var(--lab);
   padding:calc(env(safe-area-inset-top) + 12px) 14px 8px;
   font-variant-numeric:tabular-nums;
 }
-#view-lab .ok{--s:152 52%; --a:196 90%}
-#view-lab .warn{--s:38 92%; --a:38 92%}
-#view-lab .bad{--s:6 80%; --a:6 80%}
-#view-lab .idle{--s:210 8%; --a:208 12%}
+.panelui .ok{--s:152 52%; --a:var(--lab)}
+.panelui .warn{--s:38 92%; --a:38 92%}
+.panelui .bad{--s:6 80%; --a:6 80%}
+.panelui .idle{--s:210 8%; --a:208 12%}
+/* Money is the same instrument in a different key. */
+#view-money{--lab:158 58%}
 
 /* --- the one-line verdict at the top ----------------------------------- */
 .labhd{display:flex;align-items:center;gap:9px;margin:0 2px 12px;font-size:13px}
@@ -351,3 +357,123 @@ body[data-view="lab"]{
   .pgrid{grid-template-columns:repeat(3, 1fr)}
   .stats{grid-template-columns:repeat(4, 1fr)}
 }
+
+/* ============================================================== cameras ===
+   The frames are the design. Everything around them is a caption. */
+#view-cameras{--lab:205 90%}
+.cams{display:grid;gap:10px;margin-bottom:12px}
+.cam{position:relative;display:block;width:100%;aspect-ratio:16/9;overflow:hidden;
+  border-radius:var(--r-sm, 14px);background:#0b0f16;cursor:pointer;
+  box-shadow:inset 0 0 0 .75px rgba(255,255,255,.1)}
+.cam img{display:block;width:100%;height:100%;object-fit:cover}
+.cam.big{aspect-ratio:16/9}
+.camlabel{position:absolute;left:0;right:0;bottom:0;display:flex;align-items:center;gap:7px;
+  padding:22px 12px 9px;font-size:12.5px;font-weight:650;color:#fff;
+  background:linear-gradient(transparent, rgba(6,9,14,.82));text-shadow:0 1px 6px rgba(0,0,0,.6)}
+.camlabel i{width:7px;height:7px;border-radius:50%;background:hsl(6 80% 58%);flex:none;
+  box-shadow:0 0 0 3px hsl(6 80% 58% / .25);animation:pulse 2.6s ease-in-out infinite}
+@keyframes pulse{50%{opacity:.35}}
+@media (prefers-reduced-motion:reduce){.camlabel i{animation:none}}
+
+/* Filter pills, shared with Ask's suggestions. NOT `.chip` — that name is
+   already Home's 36px icon tile, and reusing it squeezed every filter to 36px
+   with its label spilling over the next one. */
+.pills{display:flex;flex-wrap:wrap;gap:7px;margin-bottom:12px}
+.pill{flex:none;padding:7px 12px;border-radius:999px;font-size:12.5px;font-weight:620;cursor:pointer;
+  color:var(--ink-2);background:rgba(255,255,255,.07);
+  box-shadow:inset 0 0 0 .75px rgba(255,255,255,.07)}
+.pill.on{color:#07121a;background:hsl(var(--lab) 66%);box-shadow:none}
+
+.rows.clips li{grid-template-columns:72px 1fr auto}
+.rows .thumb{width:72px;height:41px;border-radius:7px;object-fit:cover;
+  background:rgba(255,255,255,.06)}
+.rows.clips .rv svg{width:20px;height:20px;color:hsl(var(--lab) 66%)}
+
+/* the clip player */
+.player{position:fixed;inset:0;z-index:80;display:grid;place-items:center;padding:16px;
+  background:rgba(4,6,10,.88);backdrop-filter:blur(8px)}
+.player .pwrap{width:100%;max-width:640px}
+.player video{display:block;width:100%;border-radius:var(--r-sm, 14px);background:#000;
+  box-shadow:0 20px 60px -20px #000}
+.player p{margin:11px 2px 0;font-size:13px;color:var(--ink-2);text-align:center}
+
+/* ================================================================ money ===
+   One number, then the evidence for it. */
+.hero{margin:4px 2px 14px}
+.hero em{display:block;font-style:normal;font-size:11px;font-weight:700;letter-spacing:.09em;
+  text-transform:uppercase;color:var(--mute)}
+.hero b{display:block;margin-top:4px;font-size:40px;font-weight:700;letter-spacing:-.035em;
+  line-height:1;color:var(--ink)}
+.block{margin:14px 0 0}
+.block h3{display:flex;align-items:baseline;justify-content:space-between;gap:10px;
+  margin:0 4px 8px;font-size:11px;font-weight:700;letter-spacing:.09em;text-transform:uppercase;
+  color:var(--mute)}
+.block h3 span{letter-spacing:0;text-transform:none;font-weight:620;font-size:12px;
+  color:var(--ink-2)}
+/* a category row is a bar first and a number second */
+.rows.cat .rn .track{height:5px;margin-top:4px}
+
+.locked{margin:22vh 10px 0;text-align:center}
+.locked b{display:block;font-size:19px;font-weight:680;letter-spacing:-.02em;color:var(--ink)}
+.locked p{margin:9px auto 0;max-width:30ch;font-size:13.5px;line-height:1.5;color:var(--mute)}
+.locked button{margin-top:18px;padding:13px 20px;border-radius:14px;font-size:15px;font-weight:650;
+  color:#07121a;background:hsl(var(--lab) 66%);cursor:pointer}
+
+/* ================================================================== ask ===
+   A conversation, with the input docked above the tab bar. The thread scrolls
+   under it; the page's own bottom padding is what keeps the last bubble clear. */
+#view-ask{padding:calc(env(safe-area-inset-top) + 12px) 14px 0}
+.askwrap{padding-bottom:70px}
+.askintro{margin:16vh 2px 0;text-align:center}
+.askintro b{display:block;font-size:21px;font-weight:700;letter-spacing:-.025em;color:var(--ink)}
+.askintro p{margin:10px auto 18px;max-width:34ch;font-size:13.5px;line-height:1.55;
+  color:var(--ink-2);text-shadow:0 1px 10px rgba(0,0,0,.4)}
+.askintro .pills{justify-content:center}
+
+.thread{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:10px}
+.thread li{max-width:86%;display:flex;flex-direction:column;gap:8px}
+.thread li p{margin:0;padding:11px 14px;border-radius:19px;font-size:14.5px;line-height:1.45;
+  white-space:pre-wrap;overflow-wrap:anywhere}
+.thread .me{align-self:flex-end;align-items:flex-end}
+.thread .me p{background:hsl(205 92% 58%);color:#06131d;border-bottom-right-radius:7px;
+  font-weight:520}
+.thread .bot p{background:rgba(20,24,32,.72);color:var(--ink);border-bottom-left-radius:7px;
+  backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);
+  box-shadow:inset 0 0 0 .75px rgba(255,255,255,.1)}
+.thread .pending p{display:flex;gap:5px;padding:15px 16px}
+.thread .pending i{width:6px;height:6px;border-radius:50%;background:var(--mute);
+  animation:blink 1.3s ease-in-out infinite}
+.thread .pending i:nth-child(2){animation-delay:.18s}
+.thread .pending i:nth-child(3){animation-delay:.36s}
+@keyframes blink{40%{opacity:.25}}
+@media (prefers-reduced-motion:reduce){.thread .pending i{animation:none;opacity:.5}}
+
+/* a confirmation card is the only way the assistant can touch a lock */
+.confirm{display:flex;align-items:center;gap:11px;width:100%;padding:12px 13px;
+  border-radius:16px;text-align:left;cursor:pointer;color:var(--ink);
+  background:rgba(20,24,32,.72);box-shadow:inset 0 0 0 .75px rgba(255,255,255,.14)}
+.confirm svg{width:20px;height:20px;flex:none;color:hsl(42 95% 62%)}
+.confirm.warn svg{color:hsl(6 82% 62%)}
+.confirm span{min-width:0;display:flex;flex-direction:column;gap:2px}
+.confirm b{font-size:14px;font-weight:650;text-transform:capitalize}
+.confirm s{text-decoration:none;font-size:12px;color:var(--mute);
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.confirm em{margin-left:auto;font-style:normal;font-size:12.5px;font-weight:680;
+  padding:7px 12px;border-radius:10px;background:hsl(42 95% 58%);color:#1a1205;flex:none}
+.confirm.warn em{background:hsl(6 82% 56%);color:#fff}
+.confirm:disabled{opacity:.5}
+
+.askerr{margin:12px 2px 0;font-size:13px;color:var(--warn)}
+.askbar{position:fixed;left:0;right:0;bottom:calc(62px + env(safe-area-inset-bottom));
+  z-index:8;display:flex;align-items:center;gap:8px;padding:9px 14px 10px;
+  background:rgba(13,16,22,.92);backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);
+  box-shadow:inset 0 .75px 0 rgba(255,255,255,.1)}
+.askbar input{flex:1;min-width:0;height:42px;padding:0 15px;border:0;border-radius:21px;
+  font:inherit;font-size:15px;color:var(--ink);background:rgba(255,255,255,.08)}
+.askbar input::placeholder{color:var(--mute)}
+.askbar input:focus{outline:2px solid hsl(205 92% 58% / .6);outline-offset:0}
+.askbar button{width:42px;height:42px;border-radius:21px;display:grid;place-items:center;
+  background:hsl(205 92% 58%);color:#06131d;cursor:pointer;flex:none}
+.askbar button svg{width:22px;height:22px}
+.askusage{position:fixed;left:0;right:0;bottom:calc(62px + env(safe-area-inset-bottom) + 62px);
+  z-index:7;margin:0;text-align:center;font-size:10.5px;color:var(--mute);pointer-events:none}

@@ -33,12 +33,19 @@ Wikimedia Commons. Attribution is required and is printed in the app footer.
 Chosen because it is soft and low-detail: a busy photograph fights glass and
 eats text.
 
-## Lab
+## Every tab but Home
 
-The Lab tab has no prototype generator: `tools/design/lab_shot.mjs` imports the
-app's own view module (`web/assets/lab-view.js`) and stylesheet and renders a
-captured API response, so there is nothing to keep in sync. See `docs/lab.md`.
+Home is the only tab with a prototype generator. The rest are rendered by
+`tools/design/shot.mjs`, which imports the app's own view modules
+(`web/assets/*-view.js`) and stylesheet and feeds them a captured API response
+— so there is nothing to keep in sync, and a screenshot is the page rather
+than a copy of it. The payload's shape picks the renderer; see the file's
+header. `--base=` turns the signed asset paths absolute so camera frames and
+posters load.
 
 ```bash
-node tools/design/lab_shot.mjs cap_overview.json cap_host.json   # → /tmp/lab_*.html
+node tools/design/shot.mjs --base=http://192.168.12.151:3200 cap_*.json
 ```
+
+Home still has `dir_c.py`, because its markup lives in app.js rather than in a
+view module. Moving it would be the tidier end state.

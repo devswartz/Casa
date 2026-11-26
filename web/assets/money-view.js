@@ -1,0 +1,39 @@
+/*
+ * Money. The whole page is one question — "where does the household stand" —
+ * so net worth is the only big number, and everything else is a supporting
+ * row. Shaped by src/money.ts; nothing here knows what a cent is.
+ *
+ * This surface costs a passkey to open. The grant lasts fifteen minutes, so
+ * the page is allowed to assume it will be read, not glanced at.
+ */
+import { esc, rowsHtml, statsHtml } from './parts.js?v=17';
+
+export function moneyHtml(d) {
+  return `<div class="hero">
+      <em>Net worth</em>
+      <b>${esc(d.net)}</b>
+    </div>
+    ${statsHtml(d.stats)}
+    ${d.spend ? `<section class="block">
+      <h3>Spending<span>${esc(d.spend.label)} · ${esc(d.spend.total)}</span></h3>
+      ${rowsHtml(d.spend.rows, 'cat')}
+    </section>` : ''}
+    <section class="block">
+      <h3>Accounts</h3>
+      ${rowsHtml(d.accounts)}
+    </section>
+    ${d.recent.length ? `<section class="block">
+      <h3>Recent<span>this month</span></h3>
+      ${rowsHtml(d.recent)}
+    </section>` : ''}
+    ${d.note ? `<p class="note">${esc(d.note)}</p>` : ''}`;
+}
+
+/** What the tab shows before the passkey, and after a refusal. */
+export function moneyLockedHtml(msg) {
+  return `<div class="locked">
+    <b>Money is locked</b>
+    <p>${esc(msg || 'This tab asks for your passkey every fifteen minutes.')}</p>
+    <button data-unlock="1" type="button">Unlock with a passkey</button>
+  </div>`;
+}

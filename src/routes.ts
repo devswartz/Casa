@@ -9,6 +9,7 @@ import type { Push } from './push.js';
 import type { Chat } from './chat.js';
 import { frigate, jellyfin, prometheus, proxyBytes, sure } from './upstreams.js';
 import { PANEL_SURFACE, labDetail, labOverview } from './lab.js';
+import { moneyOverview } from './money.js';
 import { signedPath, signedUrl, verify } from './sign.js';
 
 export interface Deps {
@@ -398,6 +399,18 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
       method: 'GET /api/v1/finance', target: 'finance', decision: 'allow',
     });
     return { accounts, budgets };
+  });
+
+  /** The Money page, shaped. Same gate as /finance — see src/money.ts. */
+  app.get('/api/v1/finance/overview', async (req, reply) => {
+    const p = gate(req, reply, 'finance');
+    if (!p) return;
+    if (!sure.enabled()) return notFound(reply);
+    audit.log({
+      user: p.user, role: p.role, device: p.device, source: 'ui',
+      method: 'GET /api/v1/finance/overview', target: 'finance', decision: 'allow',
+    });
+    return moneyOverview();
   });
 
   app.get<{ Querystring: { per_page?: string; page?: string } }>(

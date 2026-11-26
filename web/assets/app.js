@@ -5,8 +5,11 @@
  * it renders whatever /api/v1/rooms returns, so the curated list and the
  * policy decide what exists, never this file.
  */
-import { svg } from './icons.js?v=16';
-import { labDetailHtml, labOverviewHtml } from './lab-view.js?v=16';
+import { svg } from './icons.js?v=17';
+import { labDetailHtml, labOverviewHtml } from './lab-view.js?v=17';
+import { cameraDetailHtml, camerasHtml, playerHtml } from './cameras-view.js?v=17';
+import { moneyHtml, moneyLockedHtml } from './money-view.js?v=17';
+import { askHtml } from './ask-view.js?v=17';
 
 const IDP = {};
 const S = { token: null, me: null, data: null, states: new Map(), ws: null, view: 'home', route: 'home' };
@@ -463,6 +466,178 @@ async function renderLab(key = null) {
   }, 30_000);
 }
 
+/* --------------------------------------------------------------- cameras */
+/*
+ * Live frames plus whatever Frigate recorded. The signed image URLs last a
+ * day, so the page re-paints the same URL with a `&t=` cache-buster rather
+ * than re-fetching the list — `?t=` would land outside the signed path and
+ * fail the signature, which is the kind of bug that only shows up live.
+ */
+const CAM = { list: null, clips: [], filter: 'all', key: null, timer: 0, err: null };
+
+async function loadClips() {
+  const q = new URLSearchParams({ limit: '40' });
+  if (CAM.filter !== 'all') q.set('label', CAM.filter);
+  if (CAM.key) q.set('camera', CAM.key);
+  CAM.clips = await apiJson('/api/v1/clips?' + q);
+}
+
+function liveRefresh(el) {
+  clearInterval(CAM.timer);
+  CAM.timer = setInterval(() => {
+    if (S.view !== 'cameras' || document.hidden) return;
+    for (const img of el.querySelectorAll('img[data-live]')) {
+      img.src = img.dataset.live + '&t=' + Date.now();
+    }
+  }, 9000);
+}
+
+async function renderCameras(key = null) {
+  const el = $('view-cameras');
+  CAM.key = key;
+  const paint = () => {
+    if (CAM.err) { el.innerHTML = `<p class="empty">${esc(CAM.err)}</p>`; return; }
+    if (!CAM.list) { el.innerHTML = '<p class="empty">loading…</p>'; return; }
+    el.innerHTML = key
+      ? cameraDetailHtml({ camera: key, cameras: CAM.list, clips: CAM.clips, filter: CAM.filter })
+      : camerasHtml({ cameras: CAM.list, clips: CAM.clips, filter: CAM.filter });
+    liveRefresh(el);
+  };
+
+  el.onclick = async (ev) => {
+    if (ev.target.closest('[data-back]')) { history.back(); return; }
+    const f = ev.target.closest('[data-filter]');
+    if (f) {
+      CAM.filter = f.dataset.filter;
+      await loadClips().catch((e) => { CAM.err = e.message; });
+      paint();
+      return;
+    }
+    const clip = ev.target.closest('[data-clip]');
+    if (clip && clip.dataset.src) { openPlayer(clip.dataset.title, clip.dataset.src); return; }
+    const cam = ev.target.closest('[data-cam]');
+    if (cam && !key) location.hash = 'cameras/' + cam.dataset.cam;
+  };
+
+  paint();
+  try {
+    CAM.err = null;
+    if (!CAM.list) CAM.list = await apiJson('/api/v1/cameras');
+    await loadClips();
+  } catch (err) {
+    CAM.err = err.message;
+  }
+  if (S.view === 'cameras' && CAM.key === key) paint();
+}
+
+function openPlayer(title, src) {
+  const p = $('player');
+  p.innerHTML = playerHtml(title, src);
+  p.hidden = false;
+  p.onclick = (ev) => { if (!ev.target.closest('video')) closePlayer(); };
+}
+function closePlayer() {
+  const p = $('player');
+  p.hidden = true;
+  p.innerHTML = '';     // stops playback and releases the stream
+}
+
+/* ----------------------------------------------------------------- money */
+/*
+ * Opening this tab costs a passkey. The 403 that says so is not an error to
+ * show the user raw — it is the normal first state of the page, so it renders
+ * as a lock screen with a button rather than a red banner.
+ */
+const MONEY = { data: null, locked: false, err: null };
+
+async function renderMoney() {
+  const el = $('view-money');
+  const paint = () => {
+    el.innerHTML = MONEY.locked ? moneyLockedHtml(MONEY.err)
+      : MONEY.data ? moneyHtml(MONEY.data)
+      : `<p class="empty">${esc(MONEY.err || 'loading…')}</p>`;
+  };
+  el.onclick = (ev) => {
+    if (ev.target.closest('[data-unlock]')) login({ stepUp: true, resume: { view: 'money' } });
+  };
+  paint();
+
+  const r = await api('/api/v1/finance/overview');
+  if (r.status === 403) {
+    MONEY.locked = true;
+    MONEY.err = 'Your passkey confirms it is you before any balance is shown.';
+  } else if (!r.ok) {
+    MONEY.locked = false;
+    MONEY.err = `Money is unavailable (${r.status}).`;
+  } else {
+    MONEY.locked = false;
+    MONEY.err = null;
+    MONEY.data = await r.json();
+  }
+  if (S.view === 'money') paint();
+}
+
+/* ------------------------------------------------------------------- ask */
+const ASK = { messages: [], usage: '', busy: false, err: null, thread: `t-${Date.now()}` };
+
+function renderAsk() {
+  const el = $('view-ask');
+  el.innerHTML = askHtml({ messages: ASK.messages, usage: ASK.usage, error: ASK.err });
+  const form = el.querySelector('.askbar');
+  const input = $('ask-input');
+  form.onsubmit = (ev) => { ev.preventDefault(); send(input.value); };
+  el.onclick = async (ev) => {
+    const s = ev.target.closest('[data-say]');
+    if (s) { send(s.dataset.say); return; }
+    const c = ev.target.closest('[data-confirm]');
+    if (c) {
+      c.disabled = true;
+      await act(c.dataset.confirm, c.dataset.service);
+    }
+  };
+  // Stay at the newest message; the input is docked, so this is about the thread.
+  const thread = el.querySelector('.thread');
+  if (thread) thread.lastElementChild?.scrollIntoView({ block: 'end' });
+}
+
+async function send(text) {
+  text = String(text || '').trim();
+  if (!text || ASK.busy) return;
+  ASK.busy = true;
+  ASK.err = null;
+  ASK.messages.push({ role: 'user', text });
+  ASK.messages.push({ role: 'assistant', pending: true });
+  renderAsk();
+  try {
+    const body = {
+      thread_id: ASK.thread,
+      // The server keeps no history, so the thread is replayed each turn. Only
+      // the text goes back: cards are UI, and sending them would invite the
+      // model to believe it had already been confirmed.
+      messages: ASK.messages.filter((m) => !m.pending)
+        .map((m) => ({ role: m.role, content: m.text })),
+    };
+    const r = await api('/api/v1/chat', { method: 'POST', body: JSON.stringify(body) });
+    const d = await r.json().catch(() => ({}));
+    ASK.messages.pop();
+    if (r.status === 429) {
+      ASK.err = 'The assistant has reached its budget for today.';
+    } else if (!r.ok) {
+      ASK.err = d.error || `The assistant failed (${r.status}).`;
+    } else {
+      ASK.messages.push({ role: 'assistant', text: d.text, cards: d.cards || [] });
+      if (d.usage_today) {
+        ASK.usage = `${(d.usage_today.input + d.usage_today.output).toLocaleString()} tokens today`;
+      }
+    }
+  } catch (err) {
+    ASK.messages.pop();
+    ASK.err = err.message;
+  }
+  ASK.busy = false;
+  renderAsk();
+}
+
 /* ----------------------------------------------------------------- shell */
 const TABS = [['home', 'Home', 'home'], ['cameras', 'Cameras', 'videocam'], ['lab', 'Lab', 'monitoring'],
               ['money', 'Money', 'account_balance_wallet'], ['ask', 'Ask', 'chat_bubble']];
@@ -496,14 +671,10 @@ function show_(route, push = true) {
   renderTabs();
   if (view === 'home') renderHome();
   else if (view === 'lab') renderLab(sub || null);
-  else {
-    const el = $('view-' + view);
-    if (!el.dataset.filled) {
-      el.innerHTML = `<header class="hd"><h1>${TABS.find((t) => t[0] === view)[1]}</h1></header>
-        <p class="empty">Not built yet. Home is the one that is finished.</p>`;
-      el.dataset.filled = '1';
-    }
-  }
+  else if (view === 'cameras') renderCameras(sub || null);
+  else if (view === 'money') renderMoney();
+  else if (view === 'ask') renderAsk();
+  if (view !== 'cameras') { clearInterval(CAM.timer); closePlayer(); }
 }
 
 async function start() {
@@ -515,6 +686,8 @@ async function start() {
     S.token = sessionStorage.getItem('tok');
     await bootUi();
     if (resume?.entityId) await act(resume.entityId, resume.service, resume.data);
+    // A step-up taken to open a tab should land back on that tab, not on Home.
+    else if (resume?.view) show_(resume.view);
     return;
   }
   S.token = sessionStorage.getItem('tok');

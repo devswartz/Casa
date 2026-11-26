@@ -43,6 +43,9 @@ chk "GET / serves the app"                 200 "$(code $API/)"
 chk "deep link /auth/callback serves app"  200 "$(code $API/auth/callback)"
 chk "stylesheet"                           200 "$(code $API/assets/styles.css)"
 chk "lab view module"                      200 "$(code $API/assets/lab-view.js)"
+for m in parts cameras-view money-view ask-view; do
+  chk "$m module" 200 "$(code $API/assets/$m.js)"
+done
 chk "app.js"                               200 "$(code $API/assets/app.js)"
 chk "manifest"                             200 "$(code $API/app.webmanifest)"
 # Regression guard: every one of .boot/.sheet/.tabs/.view sets `display`, which
@@ -104,6 +107,8 @@ chk "metrics (admin)"                      200 "$(code "${A[@]}" $API/api/v1/met
 echo "== finance =="
 chk "finance for admin with fresh auth"    200 "$(code "${A[@]}" $API/api/v1/finance)"
 chk "finance transactions"                 200 "$(code "${A[@]}" $API/api/v1/finance/transactions?per_page=3)"
+chk "money overview"                       200 "$(code "${A[@]}" $API/api/v1/finance/overview)"
+echo "  $(curl -s "${A[@]}" $API/api/v1/finance/overview | python3 -c "import sys,json;d=json.load(sys.stdin);print('net',d['net'],'|',len(d['accounts']),'account rows |',len(d['recent']),'recent')" 2>/dev/null)"
 [ "$MEMBER_CHECKS" = yes ] && chk "finance for vida is absent"           404 "$(code "${M[@]}" $API/api/v1/finance)"
 VS=$(docker compose exec -T api node dist/mint.js devon 2>/dev/null | tr -d '\r\n')   # no --stepup => no auth_time
 case "$VS" in eyJ*) chk "finance WITHOUT step-up is refused"   403 "$(code -H "Authorization: Bearer $VS" $API/api/v1/finance)";; esac
