@@ -177,3 +177,177 @@ h1{text-shadow:0 1px 18px rgba(0,0,0,.5)}
 .view{display:none}
 .view.on{display:block}
 .empty{margin:30px 16px;text-align:center;color:var(--mute);font-size:13.5px}
+
+/* ================================================================== lab ===
+   The private page, and the one place the photograph does not reach: Lab is
+   read, not shown off, so it gets an opaque blueprint ground, a cool accent
+   against Home's amber, and tabular figures throughout. Everything else —
+   radii, glass, icons, type — is Home's, so the two are plainly one app.
+
+   The ground is keyed off body[data-view], set by show_(), rather than a
+   wrapper inside the view: the photo and its scrim are body pseudo-elements,
+   so only the body can turn them off. */
+body[data-view="lab"]::before,
+body[data-view="lab"]::after{display:none}
+body[data-view="lab"]{
+  background:
+    radial-gradient(118% 52% at 50% -6%, hsl(196 90% 50% / .15), transparent 62%),
+    linear-gradient(rgba(255,255,255,.026) 1px, transparent 1px) 0 0/100% 34px,
+    linear-gradient(90deg, rgba(255,255,255,.026) 1px, transparent 1px) 0 0/34px 100%,
+    #090c12;
+  background-attachment:fixed;
+}
+
+/* Two hues, deliberately: `--a` is the accent — what this page *is*, cyan
+   throughout — and `--s` is the status — what it is *telling* you, which is
+   green/amber/red. Charts, bars and icons take the accent so a healthy page
+   reads as one cool instrument rather than a wall of green; a warning or a
+   fault pulls the accent over to the status hue so the whole card changes
+   colour, not just a 6px dot. */
+#view-lab{
+  --lab:196 90%;
+  --a:196 90%; --s:196 90%;
+  padding:calc(env(safe-area-inset-top) + 12px) 14px 8px;
+  font-variant-numeric:tabular-nums;
+}
+#view-lab .ok{--s:152 52%; --a:196 90%}
+#view-lab .warn{--s:38 92%; --a:38 92%}
+#view-lab .bad{--s:6 80%; --a:6 80%}
+#view-lab .idle{--s:210 8%; --a:208 12%}
+
+/* --- the one-line verdict at the top ----------------------------------- */
+.labhd{display:flex;align-items:center;gap:9px;margin:0 2px 12px;font-size:13px}
+.labhd i{width:8px;height:8px;border-radius:50%;background:hsl(var(--s) 52%);
+  box-shadow:0 0 0 4px hsl(var(--s) 52% / .18);flex:none}
+.labhd b{font-weight:620;color:var(--ink-2);letter-spacing:-.01em}
+.labhd s{margin-left:auto;text-decoration:none;color:var(--mute);font-size:12px}
+
+/* --- the overview grid ------------------------------------------------- */
+.pgrid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.pcard{grid-column:span 1;display:flex;flex-direction:column;align-items:stretch;gap:0;
+  padding:12px 13px 13px;border-radius:var(--r-sm, 14px);text-align:left;cursor:pointer;
+  background:rgba(17,22,31,.82);
+  box-shadow:inset 0 0 0 .75px rgba(255,255,255,.08), 0 10px 24px -18px #000;
+  transition:transform .08s ease, box-shadow .15s ease}
+.pcard:active{transform:scale(.99)}
+.pcard.wide{grid-column:1/-1}
+.pcard.warn{box-shadow:inset 0 0 0 .75px hsl(var(--s) 60% / .4), 0 10px 24px -18px #000}
+.pcard.bad{box-shadow:inset 0 0 0 .75px hsl(var(--s) 70% / .55), 0 10px 24px -18px #000}
+
+.phd{display:flex;align-items:center;gap:7px;color:hsl(var(--a) 62%)}
+.phd svg{width:17px;height:17px;flex:none}
+.phd em{font-style:normal;font-size:11px;font-weight:700;letter-spacing:.08em;
+  text-transform:uppercase;color:var(--mute);white-space:nowrap;overflow:hidden;
+  text-overflow:ellipsis}
+.phd .pdot{margin-left:auto;width:6px;height:6px;border-radius:50%;flex:none;
+  background:hsl(var(--s) 55%)}
+.pcard.idle .phd .pdot{background:hsl(210 8% 42%)}
+
+.pval{margin-top:9px;font-size:28px;font-weight:680;letter-spacing:-.03em;line-height:1;
+  color:var(--ink);display:flex;align-items:baseline;gap:6px;flex-wrap:wrap}
+.pval u{text-decoration:none;font-size:11.5px;font-weight:620;letter-spacing:.01em;
+  color:var(--mute)}
+.psub{margin-top:6px;font-size:12px;line-height:1.35;color:var(--ink-2);
+  display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.pcard.bad .psub{color:hsl(var(--s) 72%)}
+
+.pspark{display:block;margin-top:10px;height:24px}
+.spark{display:block;width:100%;height:24px;overflow:visible}
+.spark .line{fill:none;stroke:hsl(var(--a) 58%);stroke-width:1.5;vector-effect:non-scaling-stroke;
+  stroke-linejoin:round}
+.spark .fill{fill:hsl(var(--a) 58% / .16);stroke:none}
+
+/* --- storage bars ------------------------------------------------------ */
+.pbars{display:grid;gap:7px;margin-top:11px}
+.bar{display:grid;grid-template-columns:34px 1fr auto;align-items:center;gap:9px;font-size:11px}
+.bar em{font-style:normal;font-weight:700;letter-spacing:.04em;color:var(--mute)}
+.bar s{text-decoration:none;color:var(--ink-2);font-size:11px}
+.track{position:relative;height:6px;border-radius:3px;background:rgba(255,255,255,.09);
+  overflow:hidden}
+.track i{position:absolute;inset:0 auto 0 0;border-radius:3px;background:hsl(var(--a) 55%)}
+
+/* --- service dots ------------------------------------------------------ */
+.pdots{display:flex;flex-wrap:wrap;gap:5px;margin-top:11px}
+.pdots .dot{font-size:10.5px;font-weight:600;padding:3px 7px 3px 6px;border-radius:7px;
+  display:inline-flex;align-items:center;gap:5px;color:var(--ink-2);
+  background:rgba(255,255,255,.06)}
+.pdots .dot::before{content:"";width:5px;height:5px;border-radius:50%;flex:none;
+  background:hsl(152 52% 52%)}
+.pdots .dot.bad{color:hsl(6 80% 76%);background:hsl(6 80% 50% / .16)}
+.pdots .dot.bad::before{background:hsl(6 80% 60%)}
+
+/* --- a detail page ----------------------------------------------------- */
+.dhd{margin:0 2px 14px}
+.dhd .back{display:inline-flex;align-items:center;gap:2px;margin:0 0 10px -6px;padding:4px 8px 4px 2px;
+  border-radius:9px;color:hsl(var(--lab) 70%);font-size:13.5px;font-weight:620;cursor:pointer}
+.dhd .back svg{width:19px;height:19px}
+.dhd h2{margin:0;font-size:25px;font-weight:700;letter-spacing:-.03em;color:var(--ink)}
+.dhd p{margin:5px 0 0;font-size:12.5px;line-height:1.45;color:var(--mute);max-width:46ch}
+
+.stats{display:grid;grid-template-columns:repeat(3, 1fr);gap:8px;margin-bottom:14px}
+.stat{padding:10px 11px;border-radius:var(--r-sm, 14px);background:rgba(17,22,31,.82);
+  box-shadow:inset 0 0 0 .75px rgba(255,255,255,.07);display:flex;flex-direction:column;gap:5px}
+.stat em{font-style:normal;font-size:10px;font-weight:700;letter-spacing:.07em;
+  text-transform:uppercase;color:var(--mute);white-space:nowrap;overflow:hidden;
+  text-overflow:ellipsis}
+.stat b{font-size:19px;font-weight:670;letter-spacing:-.02em;color:var(--ink);line-height:1}
+.stat u{text-decoration:none;font-size:10.5px;font-weight:600;color:var(--mute);margin-left:3px}
+.stat s{text-decoration:none;font-size:10.5px;color:var(--mute);white-space:nowrap;
+  overflow:hidden;text-overflow:ellipsis}
+.stat.warn b,.stat.bad b{color:hsl(var(--s) 70%)}
+.stats.n4{grid-template-columns:repeat(2, 1fr)}
+.stats.n2{grid-template-columns:repeat(2, 1fr)}
+
+/* --- charts: the SVG is stretched to the box, so labels are HTML -------- */
+.chart{margin:0 0 12px;padding:12px 13px 10px;border-radius:var(--r-sm, 14px);
+  background:rgba(17,22,31,.82);box-shadow:inset 0 0 0 .75px rgba(255,255,255,.07)}
+.chart figcaption{display:flex;align-items:baseline;justify-content:space-between;gap:10px;
+  font-size:11px;font-weight:700;letter-spacing:.07em;text-transform:uppercase;color:var(--mute)}
+.chart figcaption b{font-size:17px;font-weight:670;letter-spacing:-.02em;text-transform:none;
+  color:var(--ink)}
+.chart figcaption b i{font-style:normal;font-size:10.5px;font-weight:600;color:var(--mute);
+  margin-left:2px}
+.chart .plot{position:relative;height:84px;margin-top:9px}
+.chart .plot svg{display:block;width:100%;height:100%;overflow:visible}
+.chart .line{fill:none;stroke:hsl(var(--a) 60%);stroke-width:1.75;
+  vector-effect:non-scaling-stroke;stroke-linejoin:round;stroke-linecap:round}
+.chart .fill{fill:hsl(var(--a) 60% / .14);stroke:none}
+.chart .plot .hi,.chart .plot .lo{position:absolute;right:0;font-size:10px;color:var(--mute);
+  background:rgba(9,12,18,.82);padding:1px 4px;border-radius:5px;pointer-events:none}
+.chart .plot .hi{top:0}
+.chart .plot .lo{bottom:1px}
+.chart .plot.empty{display:grid;place-items:center;font-size:12px;color:var(--mute);
+  border-radius:9px;background:rgba(255,255,255,.03)}
+.chart .axis{display:flex;justify-content:space-between;margin-top:7px;font-size:10px;
+  color:var(--mute)}
+.chart .axis em{font-style:normal}
+
+/* --- row lists --------------------------------------------------------- */
+.rows{list-style:none;margin:0 0 12px;padding:6px 4px;border-radius:var(--r-sm, 14px);
+  background:rgba(17,22,31,.82);box-shadow:inset 0 0 0 .75px rgba(255,255,255,.07)}
+.rows li{display:grid;grid-template-columns:1fr auto;align-items:center;gap:10px;
+  padding:9px 10px;border-radius:10px}
+.rows li + li{box-shadow:inset 0 .75px 0 rgba(255,255,255,.055)}
+.rows li.head{display:block;padding:11px 10px 5px;font-size:10px;font-weight:700;
+  letter-spacing:.09em;text-transform:uppercase;color:var(--mute);box-shadow:none}
+.rows li.head + li{box-shadow:none}
+.rows .rn{min-width:0;display:flex;flex-direction:column;gap:3px}
+.rows .rn b{font-size:13.5px;font-weight:620;color:var(--ink);letter-spacing:-.01em;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.rows .rn s{text-decoration:none;font-size:11.5px;color:var(--mute);white-space:nowrap;
+  overflow:hidden;text-overflow:ellipsis}
+.rows .rn .track{margin-top:2px;height:4px}
+.rows .rv{font-size:13px;font-weight:650;color:var(--ink-2);white-space:nowrap}
+.rows li.warn .rv,.rows li.bad .rv{color:hsl(var(--s) 72%)}
+.rows li.idle .rv{color:var(--mute)}
+.rows li.idle .rn b{color:var(--ink-2)}
+.rows li:has(.poster){grid-template-columns:34px 1fr auto}
+.rows .poster{width:34px;height:50px;border-radius:5px;object-fit:cover;
+  background:rgba(255,255,255,.06)}
+
+.note{margin:2px 4px 0;font-size:11px;line-height:1.5;color:var(--mute)}
+
+@media (min-width:520px){
+  .pgrid{grid-template-columns:repeat(3, 1fr)}
+  .stats{grid-template-columns:repeat(4, 1fr)}
+}

@@ -8,6 +8,7 @@ import type { HaClient } from './ha.js';
 import type { Push } from './push.js';
 import type { Chat } from './chat.js';
 import { frigate, jellyfin, prometheus, proxyBytes, sure } from './upstreams.js';
+import { PANEL_SURFACE, labDetail, labOverview } from './lab.js';
 import { signedPath, signedUrl, verify } from './sign.js';
 
 export interface Deps {
@@ -354,6 +355,32 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
       }),
     );
     return out;
+  });
+
+  /**
+   * The Lab surface. `/lab` is the overview grid; `/lab/:panel` is one panel's
+   * detail page. Both are shaped server-side — see src/lab.ts for why the
+   * browser is never allowed to name a query.
+   */
+  app.get('/api/v1/lab', async (req, reply) => {
+    const p = gate(req, reply, 'metrics');
+    if (!p) return;
+    if (!prometheus.enabled()) return { panels: [], generated: Date.now() };
+    // The Jellyfin panel rides on the `media` surface, so someone with metrics
+    // but not media simply does not get that card.
+    return labOverview((surface) => canSurface(policy, p.role, surface).allow);
+  });
+
+  app.get<{ Params: { panel: string } }>('/api/v1/lab/:panel', async (req, reply) => {
+    const p = gate(req, reply, PANEL_SURFACE[req.params.panel] ?? 'metrics');
+    if (!p) return;
+    // Every panel but Jellyfin is Prometheus-backed.
+    if (!prometheus.enabled() && req.params.panel !== 'media') return notFound(reply);
+    const d = await labDetail(req.params.panel);
+    // An unknown panel is a 404 like any other unknown thing, so probing the
+    // catalogue tells you nothing you could not already see in the overview.
+    if (!d) return notFound(reply);
+    return d;
   });
 
   // ------------------------------------------------------------- finance ---

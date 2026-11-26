@@ -5,10 +5,11 @@
  * it renders whatever /api/v1/rooms returns, so the curated list and the
  * policy decide what exists, never this file.
  */
-import { svg } from './icons.js?v=15';
+import { svg } from './icons.js?v=16';
+import { labDetailHtml, labOverviewHtml } from './lab-view.js?v=16';
 
 const IDP = {};
-const S = { token: null, me: null, data: null, states: new Map(), ws: null, view: 'home' };
+const S = { token: null, me: null, data: null, states: new Map(), ws: null, view: 'home', route: 'home' };
 
 const $ = (id) => document.getElementById(id);
 const boot = (m) => { const b = $('boot-msg'); if (b) b.textContent = m; };
@@ -404,6 +405,64 @@ function openStream() {
   ws.onclose = () => setTimeout(() => { if (S.token) openStream(); }, 4000);
 }
 
+/* ------------------------------------------------------------------- lab */
+/*
+ * The private page. No photograph and no friendly copy: this one is for
+ * reading numbers, so it gets a blueprint ground, denser type and tabular
+ * figures. It still shares the app's radii, glass and icons, so moving
+ * between the two tabs does not feel like moving between two apps.
+ *
+ * Everything here arrives shaped from /api/v1/lab. The browser knows no
+ * metric names, no entity ids and no units — see src/lab.ts for why. How it
+ * is drawn lives in lab-view.js, which the design loop imports directly.
+ */
+const LAB = { panels: null, detail: null, key: null, at: 0, timer: 0, err: null };
+
+async function renderLab(key = null) {
+  const el = $('view-lab');
+  LAB.key = key;
+  const paint = () => {
+    if (LAB.err) {
+      el.innerHTML = `<p class="empty">${esc(LAB.err)}</p>`;
+      return;
+    }
+    if (key) el.innerHTML = LAB.detail ? labDetailHtml(LAB.detail) : '<p class="empty">loading…</p>';
+    else el.innerHTML = LAB.panels ? labOverviewHtml(LAB.panels, LAB.at) : '<p class="empty">loading…</p>';
+  };
+
+  // Wired before the fetch, so a tap during the first load is not swallowed.
+  el.onclick = (ev) => {
+    if (ev.target.closest('[data-back]')) { history.back(); return; }
+    const card = ev.target.closest('[data-panel]');
+    if (card) location.hash = 'lab/' + card.dataset.panel;
+  };
+
+  // Show what is already known immediately; a tab switch should never blank.
+  if (key && LAB.detail?.key !== key) LAB.detail = null;
+  LAB.err = null;
+  paint();
+
+  try {
+    if (key) {
+      LAB.detail = await apiJson('/api/v1/lab/' + encodeURIComponent(key));
+    } else {
+      const d = await apiJson('/api/v1/lab');
+      LAB.panels = d.panels;
+      LAB.at = d.generated || Date.now();
+    }
+  } catch (err) {
+    LAB.err = /404/.test(err.message) ? 'That panel is not available to you.' : err.message;
+  }
+  if (S.view === 'lab' && LAB.key === key) paint();
+
+  // Numbers go stale fast and this page exists to be watched.
+  clearInterval(LAB.timer);
+  LAB.timer = setInterval(() => {
+    if (S.view !== 'lab' || document.hidden) return;
+    renderLab(LAB.key);
+  }, 30_000);
+}
+
 /* ----------------------------------------------------------------- shell */
 const TABS = [['home', 'Home', 'home'], ['cameras', 'Cameras', 'videocam'], ['lab', 'Lab', 'monitoring'],
               ['money', 'Money', 'account_balance_wallet'], ['ask', 'Ask', 'chat_bubble']];
@@ -417,19 +476,26 @@ function renderTabs() {
     `<button class="${k === S.view ? 'sel' : ''}" data-view="${k}" type="button">${svg(ic)}<span>${label}</span></button>`).join('');
   $('tabs').onclick = (ev) => {
     const b = ev.target.closest('[data-view]');
-    if (b) show_(b.dataset.view);
+    if (b) show_(b.dataset.view);   // always the tab's root, never its last detail
   };
 }
 
-function show_(view, push = true) {
+function show_(route, push = true) {
+  // A route is `tab` or `tab/detail` — Lab's panels are real history entries so
+  // the phone's back gesture leaves a detail page the way you would expect.
+  const [view, sub] = String(route).split('/');
+  S.route = route;
   S.view = view;
   // Deep links: the native shell turns casa://camera/front_door into a path,
   // and a plain #lab has to work too.
-  if (push && location.hash.slice(1) !== view) history.replaceState({}, '', '#' + view);
+  if (push && location.hash.slice(1) !== route) history.replaceState({}, '', '#' + route);
+  if (!$('view-' + view)) { S.view = 'home'; S.route = 'home'; return show_('home', push); }
   for (const s of document.querySelectorAll('.view')) s.classList.toggle('on', s.id === 'view-' + view);
+  // Lab turns the photograph off — see the lab block in styles.css.
+  document.body.dataset.view = view;
   renderTabs();
-  if (!$('view-' + view)) { S.view = 'home'; view = 'home'; }
   if (view === 'home') renderHome();
+  else if (view === 'lab') renderLab(sub || null);
   else {
     const el = $('view-' + view);
     if (!el.dataset.filled) {
@@ -469,7 +535,7 @@ async function bootUi() {
   if (want && want !== 'home') show_(want, false);
   addEventListener('hashchange', () => {
     const v = (location.hash.slice(1) || 'home').toLowerCase();
-    if (v !== S.view) show_(v, false);
+    if (v !== S.route) show_(v, false);
   });
   $('boot').hidden = true;
   $('app').hidden = false;

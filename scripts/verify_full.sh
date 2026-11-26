@@ -42,6 +42,7 @@ echo "== the web app itself =="
 chk "GET / serves the app"                 200 "$(code $API/)"
 chk "deep link /auth/callback serves app"  200 "$(code $API/auth/callback)"
 chk "stylesheet"                           200 "$(code $API/assets/styles.css)"
+chk "lab view module"                      200 "$(code $API/assets/lab-view.js)"
 chk "app.js"                               200 "$(code $API/assets/app.js)"
 chk "manifest"                             200 "$(code $API/app.webmanifest)"
 # Regression guard: every one of .boot/.sheet/.tabs/.view sets `display`, which
@@ -78,6 +79,20 @@ if [ -n "$SIGNED" ]; then
   chk "signed snapshot works with NO token" 200 "$(code "$API$P")"
   chk "tampered signature refused"          403 "$(code "$API$(echo "$P" | sed 's/sig=./sig=X/')")"
 else echo "  (no clips to sign)"; fi
+
+echo "== lab =="
+L=$(curl -s "${A[@]}" $API/api/v1/lab)
+chk "lab overview"                         200 "$(code "${A[@]}" $API/api/v1/lab)"
+echo "  $(echo "$L" | python3 -c "import sys,json;p=json.load(sys.stdin)['panels'];print(len(p),'panels;',' '.join(x['key']+'='+x.get('state','?') for x in p))" 2>/dev/null)"
+# Every panel must resolve. A dead exporter shows up as state=bad above, but a
+# panel that throws on its detail page would only ever be found by tapping it.
+BAD=$(echo "$L" | python3 -c "import sys,json;print(sum(1 for x in json.load(sys.stdin)['panels'] if x.get('state')=='bad'))" 2>/dev/null)
+chk "no panel is failing"                  0 "$BAD"
+for k in host guests storage internet services power downloads movies tv books media; do
+  chk "lab/$k" 200 "$(code "${A[@]}" $API/api/v1/lab/$k)"
+done
+chk "unknown lab panel is a 404"           404 "$(code "${A[@]}" $API/api/v1/lab/nope)"
+[ "$MEMBER_CHECKS" = yes ] && chk "lab (vida) is hidden"                  404 "$(code "${M[@]}" $API/api/v1/lab)"
 
 echo "== media + metrics =="
 chk "media (admin)"                        200 "$(code "${A[@]}" $API/api/v1/media)"

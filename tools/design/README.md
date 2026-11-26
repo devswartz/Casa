@@ -32,3 +32,13 @@ Canterbury, New Zealand 02* by **Michal Klajban**, **CC BY-SA 4.0**, via
 Wikimedia Commons. Attribution is required and is printed in the app footer.
 Chosen because it is soft and low-detail: a busy photograph fights glass and
 eats text.
+
+## Lab
+
+The Lab tab has no prototype generator: `tools/design/lab_shot.mjs` imports the
+app's own view module (`web/assets/lab-view.js`) and stylesheet and renders a
+captured API response, so there is nothing to keep in sync. See `docs/lab.md`.
+
+```bash
+node tools/design/lab_shot.mjs cap_overview.json cap_host.json   # → /tmp/lab_*.html
+```
