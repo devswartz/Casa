@@ -10,6 +10,7 @@ import type { Chat } from './chat.js';
 import { frigate, jellyfin, prometheus, proxyBytes, sure } from './upstreams.js';
 import { PANEL_SURFACE, labDetail, labOverview } from './lab.js';
 import { moneyOverview } from './money.js';
+import { appDetail, appsOverview } from './apps.js';
 import { signedPath, signedUrl, verify } from './sign.js';
 
 export interface Deps {
@@ -380,6 +381,26 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
     const d = await labDetail(req.params.panel);
     // An unknown panel is a 404 like any other unknown thing, so probing the
     // catalogue tells you nothing you could not already see in the overview.
+    if (!d) return notFound(reply);
+    return d;
+  });
+
+  /**
+   * The Apps surface. Same shape as Lab — an overview of cards, then one
+   * detail per app — because they are the same kind of page and the UI draws
+   * them with the same components.
+   */
+  app.get('/api/v1/apps', async (req, reply) => {
+    const p = gate(req, reply, 'apps');
+    if (!p) return;
+    if (!prometheus.enabled()) return { apps: [], generated: Date.now() };
+    return appsOverview();
+  });
+
+  app.get<{ Params: { app: string } }>('/api/v1/apps/:app', async (req, reply) => {
+    const p = gate(req, reply, 'apps');
+    if (!p) return;
+    const d = await appDetail(req.params.app);
     if (!d) return notFound(reply);
     return d;
   });

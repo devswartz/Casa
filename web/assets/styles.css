@@ -190,9 +190,12 @@ h1{text-shadow:0 1px 18px rgba(0,0,0,.5)}
 body[data-view="lab"]::before,
 body[data-view="lab"]::after,
 body[data-view="money"]::before,
-body[data-view="money"]::after{display:none}
+body[data-view="money"]::after,
+body[data-view="apps"]::before,
+body[data-view="apps"]::after{display:none}
 body[data-view="lab"],
-body[data-view="money"]{
+body[data-view="money"],
+body[data-view="apps"]{
   background:
     radial-gradient(118% 52% at 50% -6%, hsl(var(--ground, 196 90%) 50% / .15), transparent 62%),
     linear-gradient(rgba(255,255,255,.026) 1px, transparent 1px) 0 0/100% 34px,
@@ -419,61 +422,28 @@ body[data-view="money"]{--ground:158 58%}
 .locked button{margin-top:18px;padding:13px 20px;border-radius:14px;font-size:15px;font-weight:650;
   color:#07121a;background:hsl(var(--lab) 66%);cursor:pointer}
 
-/* ================================================================== ask ===
-   A conversation, with the input docked above the tab bar. The thread scrolls
-   under it; the page's own bottom padding is what keeps the last bubble clear. */
-#view-ask{padding:calc(env(safe-area-inset-top) + 12px) 14px 0}
-.askwrap{padding-bottom:70px}
-.askintro{margin:16vh 2px 0;text-align:center}
-.askintro b{display:block;font-size:21px;font-weight:700;letter-spacing:-.025em;color:var(--ink)}
-.askintro p{margin:10px auto 18px;max-width:34ch;font-size:13.5px;line-height:1.55;
-  color:var(--ink-2);text-shadow:0 1px 10px rgba(0,0,0,.4)}
-.askintro .pills{justify-content:center}
-
-.thread{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:10px}
-.thread li{max-width:86%;display:flex;flex-direction:column;gap:8px}
-.thread li p{margin:0;padding:11px 14px;border-radius:19px;font-size:14.5px;line-height:1.45;
-  white-space:pre-wrap;overflow-wrap:anywhere}
-.thread .me{align-self:flex-end;align-items:flex-end}
-.thread .me p{background:hsl(205 92% 58%);color:#06131d;border-bottom-right-radius:7px;
-  font-weight:520}
-.thread .bot p{background:rgba(20,24,32,.72);color:var(--ink);border-bottom-left-radius:7px;
-  backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);
-  box-shadow:inset 0 0 0 .75px rgba(255,255,255,.1)}
-.thread .pending p{display:flex;gap:5px;padding:15px 16px}
-.thread .pending i{width:6px;height:6px;border-radius:50%;background:var(--mute);
-  animation:blink 1.3s ease-in-out infinite}
-.thread .pending i:nth-child(2){animation-delay:.18s}
-.thread .pending i:nth-child(3){animation-delay:.36s}
-@keyframes blink{40%{opacity:.25}}
-@media (prefers-reduced-motion:reduce){.thread .pending i{animation:none;opacity:.5}}
-
-/* a confirmation card is the only way the assistant can touch a lock */
-.confirm{display:flex;align-items:center;gap:11px;width:100%;padding:12px 13px;
-  border-radius:16px;text-align:left;cursor:pointer;color:var(--ink);
-  background:rgba(20,24,32,.72);box-shadow:inset 0 0 0 .75px rgba(255,255,255,.14)}
-.confirm svg{width:20px;height:20px;flex:none;color:hsl(42 95% 62%)}
-.confirm.warn svg{color:hsl(6 82% 62%)}
-.confirm span{min-width:0;display:flex;flex-direction:column;gap:2px}
-.confirm b{font-size:14px;font-weight:650;text-transform:capitalize}
-.confirm s{text-decoration:none;font-size:12px;color:var(--mute);
-  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.confirm em{margin-left:auto;font-style:normal;font-size:12.5px;font-weight:680;
-  padding:7px 12px;border-radius:10px;background:hsl(42 95% 58%);color:#1a1205;flex:none}
-.confirm.warn em{background:hsl(6 82% 56%);color:#fff}
-.confirm:disabled{opacity:.5}
-
-.askerr{margin:12px 2px 0;font-size:13px;color:var(--warn)}
-.askbar{position:fixed;left:0;right:0;bottom:calc(62px + env(safe-area-inset-bottom));
-  z-index:8;display:flex;align-items:center;gap:8px;padding:9px 14px 10px;
-  background:rgba(13,16,22,.92);backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);
-  box-shadow:inset 0 .75px 0 rgba(255,255,255,.1)}
-.askbar input{flex:1;min-width:0;height:42px;padding:0 15px;border:0;border-radius:21px;
-  font:inherit;font-size:15px;color:var(--ink);background:rgba(255,255,255,.08)}
-.askbar input::placeholder{color:var(--mute)}
-.askbar input:focus{outline:2px solid hsl(205 92% 58% / .6);outline-offset:0}
-.askbar button{width:42px;height:42px;border-radius:21px;display:grid;place-items:center;
-  background:hsl(205 92% 58%);color:#06131d;cursor:pointer;flex:none}
-.askbar button svg{width:22px;height:22px}
-.askusage{position:fixed;left:0;right:0;bottom:calc(62px + env(safe-area-inset-bottom) + 62px);
-  z-index:7;margin:0;text-align:center;font-size:10.5px;color:var(--mute);pointer-events:none}
+/* ================================================================= apps ===
+   The tab that used to be Ask. Dashboards for the things I run that are not
+   the house, so: the same instrument as Lab, in indigo, and each card is a
+   product rather than a subsystem. */
+#view-apps{--lab:248 72%}
+body[data-view="apps"]{--ground:248 72%}
+.agrid{display:grid;gap:10px}
+.acard{display:flex;flex-direction:column;align-items:stretch;padding:14px 15px 15px;
+  border-radius:var(--r-sm, 14px);text-align:left;cursor:pointer;
+  background:rgba(17,22,31,.82);
+  box-shadow:inset 0 0 0 .75px rgba(255,255,255,.08), 0 10px 24px -18px #000;
+  transition:transform .08s ease}
+.acard:active{transform:scale(.995)}
+.acard.warn{box-shadow:inset 0 0 0 .75px hsl(var(--s) 60% / .4), 0 10px 24px -18px #000}
+.acard.bad{box-shadow:inset 0 0 0 .75px hsl(var(--s) 70% / .55), 0 10px 24px -18px #000}
+.ahd{display:flex;align-items:center;gap:8px;color:hsl(var(--a) 66%)}
+.ahd svg{width:19px;height:19px;flex:none}
+.ahd em{font-style:normal;font-size:14px;font-weight:680;letter-spacing:-.01em;color:var(--ink)}
+.ahd .pdot{margin-left:auto;width:7px;height:7px;border-radius:50%;flex:none;
+  background:hsl(var(--s) 55%)}
+.acard.idle .ahd .pdot{background:hsl(210 8% 42%)}
+.acard .pval{margin-top:11px;font-size:30px}
+.acard .pspark{height:28px}
+.acard .spark{height:28px}
+@media (min-width:520px){.agrid{grid-template-columns:repeat(2, 1fr)}}

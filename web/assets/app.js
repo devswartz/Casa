@@ -5,11 +5,11 @@
  * it renders whatever /api/v1/rooms returns, so the curated list and the
  * policy decide what exists, never this file.
  */
-import { svg } from './icons.js?v=17';
-import { labDetailHtml, labOverviewHtml } from './lab-view.js?v=17';
-import { cameraDetailHtml, camerasHtml, playerHtml } from './cameras-view.js?v=17';
-import { moneyHtml, moneyLockedHtml } from './money-view.js?v=17';
-import { askHtml } from './ask-view.js?v=17';
+import { svg } from './icons.js?v=18';
+import { labDetailHtml, labOverviewHtml } from './lab-view.js?v=18';
+import { cameraDetailHtml, camerasHtml, playerHtml } from './cameras-view.js?v=18';
+import { moneyHtml, moneyLockedHtml } from './money-view.js?v=18';
+import { appDetailHtml, appsHtml } from './apps-view.js?v=18';
 
 const IDP = {};
 const S = { token: null, me: null, data: null, states: new Map(), ws: null, view: 'home', route: 'home' };
@@ -577,76 +577,64 @@ async function renderMoney() {
   if (S.view === 'money') paint();
 }
 
-/* ------------------------------------------------------------------- ask */
-const ASK = { messages: [], usage: '', busy: false, err: null, thread: `t-${Date.now()}` };
+/* ------------------------------------------------------------------ apps */
+/*
+ * The tab that used to be Ask. Same shape as Lab — cards, then a detail each —
+ * because an app dashboard and a subsystem panel are the same kind of page.
+ *
+ * The chat endpoint it replaced is still there and still tested; it just has
+ * no tab, because in three weeks of running it answered nothing but my own
+ * verification script.
+ */
+const APPS = { list: null, detail: null, key: null, at: 0, timer: 0, err: null };
 
-function renderAsk() {
-  const el = $('view-ask');
-  el.innerHTML = askHtml({ messages: ASK.messages, usage: ASK.usage, error: ASK.err });
-  const form = el.querySelector('.askbar');
-  const input = $('ask-input');
-  form.onsubmit = (ev) => { ev.preventDefault(); send(input.value); };
-  el.onclick = async (ev) => {
-    const s = ev.target.closest('[data-say]');
-    if (s) { send(s.dataset.say); return; }
-    const c = ev.target.closest('[data-confirm]');
-    if (c) {
-      c.disabled = true;
-      await act(c.dataset.confirm, c.dataset.service);
-    }
+async function renderApps(key = null) {
+  const el = $('view-apps');
+  APPS.key = key;
+  const paint = () => {
+    if (APPS.err) { el.innerHTML = `<p class="empty">${esc(APPS.err)}</p>`; return; }
+    if (key) el.innerHTML = APPS.detail ? appDetailHtml(APPS.detail) : '<p class="empty">loading…</p>';
+    else el.innerHTML = APPS.list ? appsHtml(APPS.list, APPS.at) : '<p class="empty">loading…</p>';
   };
-  // Stay at the newest message; the input is docked, so this is about the thread.
-  const thread = el.querySelector('.thread');
-  if (thread) thread.lastElementChild?.scrollIntoView({ block: 'end' });
-}
 
-async function send(text) {
-  text = String(text || '').trim();
-  if (!text || ASK.busy) return;
-  ASK.busy = true;
-  ASK.err = null;
-  ASK.messages.push({ role: 'user', text });
-  ASK.messages.push({ role: 'assistant', pending: true });
-  renderAsk();
+  el.onclick = (ev) => {
+    if (ev.target.closest('[data-back]')) { history.back(); return; }
+    const card = ev.target.closest('[data-app]');
+    if (card) location.hash = 'apps/' + card.dataset.app;
+  };
+
+  if (key && APPS.detail?.key !== key) APPS.detail = null;
+  APPS.err = null;
+  paint();
+
   try {
-    const body = {
-      thread_id: ASK.thread,
-      // The server keeps no history, so the thread is replayed each turn. Only
-      // the text goes back: cards are UI, and sending them would invite the
-      // model to believe it had already been confirmed.
-      messages: ASK.messages.filter((m) => !m.pending)
-        .map((m) => ({ role: m.role, content: m.text })),
-    };
-    const r = await api('/api/v1/chat', { method: 'POST', body: JSON.stringify(body) });
-    const d = await r.json().catch(() => ({}));
-    ASK.messages.pop();
-    if (r.status === 429) {
-      ASK.err = 'The assistant has reached its budget for today.';
-    } else if (!r.ok) {
-      ASK.err = d.error || `The assistant failed (${r.status}).`;
-    } else {
-      ASK.messages.push({ role: 'assistant', text: d.text, cards: d.cards || [] });
-      if (d.usage_today) {
-        ASK.usage = `${(d.usage_today.input + d.usage_today.output).toLocaleString()} tokens today`;
-      }
+    if (key) APPS.detail = await apiJson('/api/v1/apps/' + encodeURIComponent(key));
+    else {
+      const d = await apiJson('/api/v1/apps');
+      APPS.list = d.apps;
+      APPS.at = d.generated || Date.now();
     }
   } catch (err) {
-    ASK.messages.pop();
-    ASK.err = err.message;
+    APPS.err = /404/.test(err.message) ? 'That app is not available to you.' : err.message;
   }
-  ASK.busy = false;
-  renderAsk();
+  if (S.view === 'apps' && APPS.key === key) paint();
+
+  clearInterval(APPS.timer);
+  APPS.timer = setInterval(() => {
+    if (S.view !== 'apps' || document.hidden) return;
+    renderApps(APPS.key);
+  }, 60_000);
 }
 
 /* ----------------------------------------------------------------- shell */
 const TABS = [['home', 'Home', 'home'], ['cameras', 'Cameras', 'videocam'], ['lab', 'Lab', 'monitoring'],
-              ['money', 'Money', 'account_balance_wallet'], ['ask', 'Ask', 'chat_bubble']];
+              ['money', 'Money', 'account_balance_wallet'], ['apps', 'Apps', 'grid_view']];
 
 function renderTabs() {
   const allowed = new Set((S.me.surfaces || []).map((s) => s.name));
-  const show = TABS.filter(([k]) => k === 'home' || k === 'ask'
+  const show = TABS.filter(([k]) => k === 'home'
     || (k === 'cameras' && allowed.has('cameras')) || (k === 'lab' && allowed.has('metrics'))
-    || (k === 'money' && allowed.has('finance')));
+    || (k === 'money' && allowed.has('finance')) || (k === 'apps' && allowed.has('apps')));
   $('tabs').innerHTML = show.map(([k, label, ic]) =>
     `<button class="${k === S.view ? 'sel' : ''}" data-view="${k}" type="button">${svg(ic)}<span>${label}</span></button>`).join('');
   $('tabs').onclick = (ev) => {
@@ -673,8 +661,9 @@ function show_(route, push = true) {
   else if (view === 'lab') renderLab(sub || null);
   else if (view === 'cameras') renderCameras(sub || null);
   else if (view === 'money') renderMoney();
-  else if (view === 'ask') renderAsk();
+  else if (view === 'apps') renderApps(sub || null);
   if (view !== 'cameras') { clearInterval(CAM.timer); closePlayer(); }
+  if (view !== 'apps') clearInterval(APPS.timer);
 }
 
 async function start() {

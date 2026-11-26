@@ -43,9 +43,12 @@ chk "GET / serves the app"                 200 "$(code $API/)"
 chk "deep link /auth/callback serves app"  200 "$(code $API/auth/callback)"
 chk "stylesheet"                           200 "$(code $API/assets/styles.css)"
 chk "lab view module"                      200 "$(code $API/assets/lab-view.js)"
-for m in parts cameras-view money-view ask-view; do
+for m in parts cameras-view money-view apps-view; do
   chk "$m module" 200 "$(code $API/assets/$m.js)"
 done
+# Until 2026-11-26 the SPA fallback answered 200 with index.html for any
+# missing asset, so every check above would have passed with the files deleted.
+chk "a missing asset is a 404, not index.html" 404 "$(code $API/assets/deleted.js)"
 chk "app.js"                               200 "$(code $API/assets/app.js)"
 chk "manifest"                             200 "$(code $API/app.webmanifest)"
 # Regression guard: every one of .boot/.sheet/.tabs/.view sets `display`, which
@@ -103,6 +106,13 @@ echo "  $(curl -s "${A[@]}" $API/api/v1/media | python3 -c "import sys,json;d=js
 [ "$MEMBER_CHECKS" = yes ] && chk "media (vida, allowed)"                200 "$(code "${M[@]}" $API/api/v1/media)"
 chk "metrics (admin)"                      200 "$(code "${A[@]}" $API/api/v1/metrics)"
 [ "$MEMBER_CHECKS" = yes ] && chk "metrics (vida) is hidden"             404 "$(code "${M[@]}" $API/api/v1/metrics)"
+
+echo "== apps =="
+chk "apps overview"                        200 "$(code "${A[@]}" $API/api/v1/apps)"
+echo "  $(curl -s "${A[@]}" $API/api/v1/apps | python3 -c "import sys,json;a=json.load(sys.stdin)['apps'];print(len(a),'apps;',' '.join(x['key']+'='+x.get('state','?') for x in a))" 2>/dev/null)"
+chk "apps/notivelo"                        200 "$(code "${A[@]}" $API/api/v1/apps/notivelo)"
+chk "unknown app is a 404"                 404 "$(code "${A[@]}" $API/api/v1/apps/nope)"
+[ "$MEMBER_CHECKS" = yes ] && chk "apps (vida) is hidden"                 404 "$(code "${M[@]}" $API/api/v1/apps)"
 
 echo "== finance =="
 chk "finance for admin with fresh auth"    200 "$(code "${A[@]}" $API/api/v1/finance)"

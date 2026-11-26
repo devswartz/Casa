@@ -41,6 +41,16 @@ export async function serveStatic(req: any, reply: any, root: string): Promise<u
     /* fall through to the SPA entry point */
   }
 
+  /**
+   * An asset request is NOT a client-side route. Falling back to index.html
+   * for `/assets/gone.js` hands the browser HTML with a JS content type — a
+   * confusing MIME error instead of a plain 404 — and, worse, makes a
+   * deploy-verification check for a missing module pass.
+   */
+  if (rel.startsWith('assets/')) {
+    return reply.code(404).send({ error: 'not_found' });
+  }
+
   try {
     const html = await fs.readFile(join(root, 'index.html'));
     return reply.code(200).header('content-type', TYPES['.html']!).header('cache-control', 'no-cache').send(html);
