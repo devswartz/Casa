@@ -1,0 +1,74 @@
+:root{
+  --bg:#f4f4f6; --card:#ffffff; --line:#e6e6ea; --ink:#121317; --ink-2:#55575f; --mute:#8b8d96;
+  --warn:#c0392b; --ok:#2e7d58;
+}
+body.eve{
+  --bg:#0c0d10; --card:#17181c; --line:#24262c; --ink:#f3f4f6; --ink-2:#b7b9c1; --mute:#80838d;
+  --warn:#f07a68; --ok:#58c08d;
+}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0}
+body{background:var(--bg);color:var(--ink);padding:0 0 116px;
+  font:15px/1.4 ui-rounded,"SF Pro Rounded",system-ui,-apple-system,sans-serif;
+  -webkit-font-smoothing:antialiased}
+button{font:inherit;color:inherit;border:0;background:none;text-align:left}
+svg{width:1em;height:1em;display:block}
+
+.hd{padding:28px 18px 12px}
+.hrow{display:flex;align-items:baseline;justify-content:space-between}
+h1{margin:0;font-size:32px;font-weight:700;letter-spacing:-.034em}
+.deg{font-size:22px;font-weight:650;color:var(--ink-2);letter-spacing:-.02em}
+.sub{margin:7px 0 0;font-size:14.5px;color:var(--ink-2)}
+.sub b{color:var(--ink);font-weight:650}
+.sub em{font-style:normal;color:var(--warn);font-weight:640}
+
+/* the house bar: three states, one line */
+.house{display:grid;grid-template-columns:repeat(3,1fr);gap:7px;padding:0 18px}
+.hb{background:var(--card);border-radius:16px;padding:11px 12px 12px;display:flex;
+  flex-direction:column;gap:2px;box-shadow:inset 0 0 0 1px var(--line)}
+.hb svg{font-size:19px;color:var(--mute);margin-bottom:4px}
+.hb b{font-size:14.5px;font-weight:660;letter-spacing:-.015em}
+.hb s{text-decoration:none;font-size:11.5px;color:var(--mute)}
+.hb.ok svg{color:var(--ok)}
+.hb.warn{box-shadow:inset 0 0 0 1.5px var(--warn)}
+.hb.warn svg,.hb.warn b{color:var(--warn)}
+
+.rm{margin:24px 18px 0}
+.rm h2{margin:0 0 9px;font-size:12.5px;font-weight:700;letter-spacing:.11em;text-transform:uppercase;
+  color:var(--mute);display:flex;justify-content:space-between}
+.rm h2 span{letter-spacing:0;text-transform:none;font-weight:620;color:var(--ink-2)}
+.rows{border-radius:17px;overflow:hidden;background:var(--card);box-shadow:inset 0 0 0 1px var(--line)}
+
+/* the row IS the level: a fill behind the content, clipped to the row */
+.row{position:relative;display:flex;align-items:center;gap:12px;width:100%;
+  padding:13px 15px;min-height:58px;isolation:isolate}
+.row + .row{box-shadow:inset 0 1px 0 var(--line)}
+.row .fill{position:absolute;inset:0;z-index:-1;width:var(--lvl);
+  background:linear-gradient(90deg,hsl(var(--h) 58% / .30),hsl(var(--h) 58% / .16));
+  border-right:1.5px solid hsl(var(--h) 70% / .55)}
+.row.on .fill{background:linear-gradient(90deg,hsl(var(--h) 58% / .38),hsl(var(--h) 58% / .2))}
+body.eve .row .fill{background:linear-gradient(90deg,hsl(var(--h) 55% / .36),hsl(var(--h) 55% / .18))}
+.row[style*="--lvl:0%"] .fill,.row[style*="--lvl:100%"] .fill{border-right:0}
+.row .ic{width:32px;height:32px;border-radius:10px;display:grid;place-items:center;font-size:18px;
+  flex:0 0 auto;background:hsl(var(--h) 55% / .14);color:hsl(var(--h) 34%)}
+body.eve .row .ic{background:hsl(var(--h) 55% / .2);color:hsl(var(--h) 66%)}
+.row.on .ic{background:hsl(var(--h) 56%);color:#fff}
+.row .nm{flex:1;min-width:0;font-size:15px;font-weight:600;letter-spacing:-.014em;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.row .st{font-size:13.5px;color:var(--mute);font-weight:550;white-space:nowrap}
+.row.on .st{color:hsl(var(--h) 30%);font-weight:650}
+body.eve .row.on .st{color:hsl(var(--h) 72%)}
+.row.dead{opacity:.5}
+.row.dead .st{color:var(--warn)}
+.row.act .ic{background:hsl(152 48% 45% / .14);color:hsl(152 48% 30%)}
+body.eve .row.act .ic{background:hsl(152 48% 50% / .2);color:hsl(152 50% 60%)}
+.row.act .st{color:hsl(212 80% 48%);font-weight:650}
+body.eve .row.act .st{color:hsl(212 95% 70%)}
+
+.tabs{position:fixed;left:14px;right:14px;bottom:16px;height:64px;border-radius:21px;display:flex;
+  align-items:center;background:color-mix(in srgb,var(--card) 90%,transparent);backdrop-filter:blur(20px);
+  box-shadow:inset 0 0 0 1px var(--line),0 10px 30px -12px rgba(0,0,0,.3)}
+.tabs button{flex:1;display:flex;flex-direction:column;align-items:center;gap:3px;font-size:10.5px;
+  font-weight:620;color:var(--mute)}
+.tabs svg{font-size:20px}
+.tabs .sel{color:var(--ink)}
