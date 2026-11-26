@@ -62,7 +62,7 @@ chk "nothing outside the web root leaks"     no "$LEAKED"
 echo "== home =="
 R=$(curl -s "${A[@]}" $API/api/v1/rooms)
 chk "rooms for admin"                      200 "$(code "${A[@]}" $API/api/v1/rooms)"
-echo "  areas: $(echo "$R" | python3 -c "import sys,json;d=json.load(sys.stdin);print(', '.join(f\"{r['area']}({len(r['entities'])})\" for r in d))" 2>/dev/null | cut -c1-150)"
+echo "  areas: $(echo "$R" | python3 -c "import sys,json;d=json.load(sys.stdin)['rooms'];print(', '.join(f\"{r['area']}({len(r['entities'])})\" for r in d))" 2>/dev/null | cut -c1-150)"
 [ "$MEMBER_CHECKS" = no ] && echo "  (member checks skipped: dev tokens are off, as they should be in production)"
 [ "$MEMBER_CHECKS" = yes ] && echo "  vida areas: $(curl -s "${M[@]}" $API/api/v1/rooms | python3 -c "import sys,json;d=json.load(sys.stdin);print(sum(len(r['entities']) for r in d),'entities in',len(d),'areas')" 2>/dev/null)"
 

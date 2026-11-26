@@ -16,23 +16,21 @@ def tile(e, area, evening, wide=False):
     dead = e['state'] == 'unavailable'
     act  = e['domain'] in ('script','scene')
     cls  = (' on' if on else '') + (' dead' if dead else '') + (' wide' if wide else '') + (' act' if act else '')
-    bar  = f'<span class="lvl"><i style="width:{lvl}%"></i></span>' if (on and lvl) else ''
+    # Beside the icon sits either the slider (lit and dimmable) or the state
+    # word. A tile never shows both: the slider already says "35%".
+    ctl  = (f'<span class="lvl" role="slider" aria-label="Brightness" aria-valuemin="1" '
+            f'aria-valuemax="100" aria-valuenow="{lvl}" tabindex="0" style="--p:{lvl}">'
+            f'<i></i><u></u></span>') if (on and lvl) else f'<s>{label}</s>'
     return f'''<button class="tile{cls}" style="--h:{hue_of(e)}" type="button">
       <span class="chip">{icon(e['icon'])}</span>
-      <span class="txt"><b>{short(e['name'], area)}</b><s>{label}</s></span>
-      {bar}
+      <b class="nm">{short(e['name'], area)}</b>
+      {ctl}
     </button>'''
 
 def build(evening=False):
     d = load()
     lit = sum(1 for _, ents in d['rooms'] for e in ents if state_of(e, evening)[0])
     o = []
-    o.append(f'''<header class="hd">
-      <h1>Home</h1>
-      <p class="sub">{'<b>'+str(lit)+' on</b>' if lit else 'Nothing on'} ·
-        {'<em>back door unlocked</em>' if evening else 'everything locked'} ·
-        {'<em>garage open</em>' if evening else 'garage closed'} · 69&deg;</p>
-    </header>''')
 
     o.append(f'''<div class="house glass">
       <button class="hc {'warn' if evening else 'ok'}" type="button">
@@ -63,8 +61,8 @@ def build(evening=False):
     o.append('<section class="room"><h2>Lights off</h2><div class="grid two">' +
              ''.join(f'<button class="tile act wide2" style="--h:150 50%" type="button">'
                      f'<span class="chip">{icon("power_settings_new")}</span>'
-                     f'<span class="txt"><b>{s["name"].replace(" Lights Off","").replace(" Off","")}</b>'
-                     f'<s>Turn off</s></span></button>'
+                     f'<b class="nm">{s["name"].replace(" Lights Off","").replace(" Off","")}</b>'
+                     f'<s>Turn off</s></button>'
                      for s in sorted(d['levels'], key=lambda x: x['name'], reverse=True)) +
              '</div></section>')
 

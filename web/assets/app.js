@@ -5,7 +5,7 @@
  * it renders whatever /api/v1/rooms returns, so the curated list and the
  * policy decide what exists, never this file.
  */
-import { svg } from './icons.js?v=9';
+import { svg } from './icons.js?v=14';
 
 const IDP = {};
 const S = { token: null, me: null, data: null, states: new Map(), ws: null, view: 'home' };
@@ -165,16 +165,19 @@ function tile(e, area, wide) {
   let label = dead ? 'Offline' : on ? 'On' : 'Off';
   if (action) label = 'Turn off';
   if (e.domain === 'vacuum') label = l.state === 'docked' ? 'Docked' : l.state;
-  if (lvl) label = `${lvl}%`;
   const cls = ['tile', on ? 'on' : '', dead ? 'dead' : '', wide ? 'wide' : '',
-               action ? 'act' : '', lvl ? 'dim' : '', (lvl && lvl < 35) ? 'lowlvl' : '',
-               darkInk ? 'darkink' : ''].filter(Boolean).join(' ');
-  const style = `--h:${hue}${lvl ? `;--lvl:${lvl}%` : ''}`;
-  return `<button class="${cls}" style="${style}" data-entity="${esc(e.entity_id)}" data-domain="${e.domain}"
+               action ? 'act' : '', darkInk ? 'darkink' : ''].filter(Boolean).join(' ');
+  // Beside the icon sits either the slider or the state word, never both: the
+  // slider already says what "35%" said, and dropping the line shortens the tile.
+  const ctl = lvl
+    ? `<span class="lvl" role="slider" aria-label="Brightness" aria-valuemin="1" aria-valuemax="100"
+         aria-valuenow="${lvl}" tabindex="0" style="--p:${lvl}"><i></i><u></u></span>`
+    : `<s>${esc(label)}</s>`;
+  return `<button class="${cls}" style="--h:${hue}" data-entity="${esc(e.entity_id)}" data-domain="${e.domain}"
             ${e.step_up_required ? 'data-secure="1"' : ''} ${e.dimmable ? 'data-dim="1"' : ''} type="button">
       <span class="chip">${svg(e.icon)}</span>
-      <span class="txt"><b>${esc(shortName(e.name, area))}</b><s>${esc(label)}</s></span>
-      ${lvl ? `<span class="lvl"><i style="width:${lvl}%"></i></span>` : ''}
+      <b class="nm">${esc(shortName(e.name, area))}</b>
+      ${ctl}
     </button>`;
 }
 
@@ -210,8 +213,11 @@ function renderHome() {
     .filter((r) => r.ents.length)
     .sort((a, b) => roomRank(a.area) - roomRank(b.area) || a.area.localeCompare(b.area));
 
+  // No title and no status line: the card below says "locked / closed / all
+  // off" better than a sentence repeating it, and the temperature is in the
+  // climate row. `bits` is still computed for the document title.
+  document.title = 'Casa — ' + bits.filter(Boolean).join(' · ');
   $('view-home').innerHTML = `
-    <header class="hd"><h1>Home</h1><p class="sub">${bits.join(' · ')}</p></header>
     <div class="house glass">
       <button class="hc ${unlocked.length ? 'warn' : 'ok'}" data-act="lock" type="button">
         <span class="chip">${svg('lock')}</span>
@@ -236,7 +242,7 @@ function renderHome() {
     ${levels.length ? `<section class="room"><h2>Lights off</h2><div class="grid">${
       levels.map((e) => `<button class="tile act wide2" style="--h:150 50%" data-entity="${esc(e.entity_id)}"
         data-domain="${e.domain}" type="button"><span class="chip">${svg('power_settings_new')}</span>
-        <span class="txt"><b>${esc(e.name.replace(/ Lights Off| Off/i, ''))}</b><s>Turn off</s></span></button>`).join('')
+        <b class="nm">${esc(e.name.replace(/ Lights Off| Off/i, ''))}</b><s>Turn off</s></button>`).join('')
     }</div></section>` : ''}
   `;
   $('view-home').dataset.lockUp = lockUp ? lockUp.entity_id : '';
@@ -260,41 +266,63 @@ function wire() {
   $('view-home').addEventListener('click', async (ev) => {
     const hc = ev.target.closest('[data-act]');
     if (hc) return houseAction(hc.dataset.act);
+    if (ev.target.closest('.lvl')) return;   // the slider owns its own taps
     const t = ev.target.closest('.tile');
     if (!t || t.dataset.dragged === '1') return;
     await tileAction(t);
   });
-  // Drag a lit, dimmable tile up or down to set its level.
-  let drag = null;
+  /* Brightness.
+   *
+   * This was a vertical drag on the tile, which simply does not work on a
+   * phone: the browser claims vertical movement for scrolling and never
+   * delivers the move events. It is now a visible horizontal slider inside
+   * the lit tile, with `touch-action: pan-y` so the page still scrolls when
+   * you drag up and down over it. Tap anywhere on the track to jump.
+   */
+  let slide = null;
+  const levelFromX = (track, clientX) => {
+    const r = track.getBoundingClientRect();
+    return Math.max(1, Math.min(100, Math.round(((clientX - r.left) / r.width) * 100)));
+  };
+  const paint = (track, lvl) => {
+    track.style.setProperty('--p', String(lvl));   // fill and knob both read --p
+    track.setAttribute('aria-valuenow', String(lvl));
+  };
   $('view-home').addEventListener('pointerdown', (ev) => {
-    const t = ev.target.closest('.tile.dim');
-    if (!t) return;
-    drag = { t, y: ev.clientY, start: Number(t.style.getPropertyValue('--lvl').replace('%', '')) || 50 };
-    t.dataset.dragged = '0';
-    t.setPointerCapture?.(ev.pointerId);
+    const track = ev.target.closest('.lvl');
+    if (!track) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    slide = { track, id: track.closest('.tile').dataset.entity };
+    track.setPointerCapture?.(ev.pointerId);
+    slide.lvl = levelFromX(track, ev.clientX);
+    paint(track, slide.lvl);
   });
   $('view-home').addEventListener('pointermove', (ev) => {
-    if (!drag) return;
-    const dy = drag.y - ev.clientY;
-    if (Math.abs(dy) < 6) return;
-    drag.t.dataset.dragged = '1';
-    const lvl = Math.max(1, Math.min(100, Math.round(drag.start + dy / 1.6)));
-    drag.t.style.setProperty('--lvl', lvl + '%');
-    drag.t.classList.toggle('lowlvl', lvl < 35);
-    const s = drag.t.querySelector('.txt s'); if (s) s.textContent = lvl + '%';
-    const bar = drag.t.querySelector('.lvl i'); if (bar) bar.style.width = lvl + '%';
-    drag.lvl = lvl;
+    if (!slide) return;
+    slide.lvl = levelFromX(slide.track, ev.clientX);
+    paint(slide.track, slide.lvl);
   });
-  $('view-home').addEventListener('pointerup', async () => {
-    if (!drag) return;
-    const { t, lvl } = drag; drag = null;
-    if (lvl == null) return;
-    await act(t.dataset.entity, 'turn_on', { brightness_pct: lvl });
-    setTimeout(() => { t.dataset.dragged = '0'; }, 50);
+  const endSlide = async () => {
+    if (!slide) return;
+    const { id, lvl, track } = slide;
+    slide = null;
+    track.closest('.tile').dataset.dragged = '1';
+    await act(id, 'turn_on', { brightness_pct: lvl });
+    setTimeout(() => { track.closest('.tile').dataset.dragged = '0'; }, 120);
+  };
+  for (const e of ['pointerup', 'pointercancel']) $('view-home').addEventListener(e, endSlide);
+  // Keyboard, because a slider that only works by touch is not a control.
+  $('view-home').addEventListener('keydown', async (ev) => {
+    const track = ev.target.closest?.('.lvl');
+    if (!track) return;
+    const step = ev.key === 'ArrowRight' ? 5 : ev.key === 'ArrowLeft' ? -5 : 0;
+    if (!step) return;
+    ev.preventDefault();
+    const lvl = Math.max(1, Math.min(100, Number(track.getAttribute('aria-valuenow')) + step));
+    paint(track, lvl);
+    await act(track.closest('.tile').dataset.entity, 'turn_on', { brightness_pct: lvl });
   });
-  for (const ev of ['pointercancel', 'pointerleave']) {
-    $('view-home').addEventListener(ev, () => { drag = null; });
-  }
 }
 
 async function tileAction(t) {
