@@ -1,0 +1,158 @@
+import json, re, io, os, sys
+
+ICON_DIR = '/home/agent/casa/web/assets/icons'
+def icon(name):
+    """Inline a Material Symbol path so it can take currentColor."""
+    p = os.path.join(ICON_DIR, name + '.svg')
+    if not os.path.exists(p): return ''
+    s = io.open(p).read()
+    paths = ''.join(re.findall(r'<path[^>]*/>|<path[^>]*>.*?</path>', s, re.S))
+    paths = re.sub(r'\sfill="[^"]*"', '', paths)
+    m = re.search(r'viewBox="([^"]+)"', s)
+    if not m or not paths: return ''
+    vb = m.group(1)
+    return f'<svg viewBox="{vb}" fill="currentColor" aria-hidden="true">{paths}</svg>'
+
+# glyph · hue · whether a lit tile needs dark ink. A bright amber tile with
+# white text is unreadable; the same white on indigo is fine. Decided per hue
+# rather than globally, which is the whole reason the first pass looked washed.
+DOMAIN = {
+  'light':        ('lightbulb',           '42 95%',  True),
+  'switch':       ('power_settings_new',  '202 85%', False),
+  'fan':          ('mode_fan',            '188 80%', True),
+  'climate':      ('thermostat',          '18 88%',  False),
+  'lock':         ('lock',                '150 55%', False),
+  'cover':        ('garage',              '222 40%', False),
+  'media_player': ('tv',                  '280 70%', False),
+  'vacuum':       ('cleaning_services',   '255 60%', False),
+  'script':       ('bolt',                '48 90%',  True),
+}
+SECURITY_DOMAINS = {'lock', 'cover'}
+SCRIPT_ICON = {'All Lights Off':'power_settings_new','Upstairs Lights Off':'power_settings_new',
+               'Movie Mode':'movie'}
+
+rooms = json.load(open('/tmp/rooms.json'))['rooms']
+by = {r['area']: list(r['entities']) for r in rooms}
+scripts = by.pop('Shortcuts', [])
+
+# Hoist every lock and cover into Outside, wherever HA files them, and keep
+# the genuinely-outside entities with them. Climate is the hero, not a tile.
+outside = by.pop('Outside', [])
+for area in list(by):
+    keep, moved = [], []
+    for e in by[area]:
+        (moved if e['domain'] in SECURITY_DOMAINS else keep).append(e)
+    by[area] = keep
+    outside = moved + outside
+outside = [e for e in outside if e['domain'] in SECURITY_DOMAINS] + \
+          [e for e in outside if e['domain'] not in SECURITY_DOMAINS]
+by['Outside'] = outside
+for area in list(by):
+    by[area] = [e for e in by[area] if e['domain'] != 'climate']
+    if not by[area]: by.pop(area)
+# Outside leads: the things you check before leaving or going to bed. Both
+# locks and the garage are lifted out of whatever room HA files them under,
+# because "is the house shut" is one question, not three rooms.
+ORDER = ['Outside','Living Room','Basement','Master Bedroom','Office','Dining Room',
+         'Kitchen','Bonus Room']
+
+def short(name, area):
+    n = re.sub(r'^Channel \d+ ', '', name)
+    if area != 'Unassigned' and n.lower().startswith(area.lower()):
+        n = n[len(area):].strip() or n
+    return n
+
+ON = {'on','open','playing','cleaning','heat','cool','heat_cool'}
+
+def tile(e, area, demo_on=False, wide=False):
+    dom = e['domain']
+    g, hue, darkink = DOMAIN.get(dom, ('bolt', '220 10%', False))
+    dead = e['state'] == 'unavailable'
+    on = (e['state'] in ON or demo_on) and not dead
+    secure = e.get('step_up_required')
+    sub = {'lock':'Locked' if e['state']=='locked' else 'Unlocked',
+           'cover':'Closed' if e['state']=='closed' else 'Open',
+           'climate':'69° · heating'}.get(dom, 'Unavailable' if dead else ('On' if on else 'Off'))
+    cls = ' on' if on else ''
+    cls += ' dead' if dead else ''
+    cls += ' secure' if secure else ''
+    cls += ' wide' if wide else ''
+    if darkink: cls += ' darkink'
+    return f'''<button class="t{cls}" style="--h:{hue}" type="button">
+      <span class="g">{icon(g)}</span>
+      <span class="n">{short(e['name'], area)}</span>
+      <span class="s">{sub}</span>
+    </button>'''
+
+def build(evening=False):
+    lit = {'Living Room Light','Living Room Floor Lamp','Fireplace Plug','Office Light'} if evening else set()
+    out = []
+    out.append('<div class="sky"></div><div class="grain"></div>')
+    on_count = len(lit)
+    status = (f'<b>{on_count} on</b> · both doors locked · garage closed'
+              if evening else 'Nothing on · both doors locked · garage closed')
+    out.append(f'''<header class="top">
+      <div class="trow"><h1>Home</h1><button class="rnd" type="button">{icon("search")}</button></div>
+      <p class="st">{status} · <b>69°</b> holding heat</p>
+    </header>''')
+
+    out.append('<main>')
+    # climate hero
+    out.append(f'''<section class="hero">
+      <span class="g big">{icon("thermostat")}</span>
+      <div class="ht"><span class="deg">69<i>°F</i></span><span class="hs">ComfortSync · heating to 69</span></div>
+      <div class="step"><span>−</span><b>69</b><span>+</span></div>
+    </section>''')
+    # scenes
+    out.append('<div class="scenes">' + ''.join(
+      f'<button class="sc" type="button">{icon(SCRIPT_ICON.get(s["name"],"bolt"))}<span>{s["name"]}</span></button>'
+      for s in scripts[:3]) + '<button class="sc more" type="button"><span>7 more</span></button></div>')
+
+    for area in ORDER:
+        ents = [e for e in by.get(area, []) if e['domain'] != 'script']
+        if not ents: continue
+        lit_here = sum(1 for e in ents if e['name'] in lit)
+        meta = f'{lit_here} on' if lit_here else f'{len(ents)} devices'
+        out.append(f'<section class="room"><div class="rh"><h2>{area}</h2><span>{meta}</span></div>'
+                   '<div class="grid">' +
+                   ''.join(tile(e, area, e['name'] in lit, wide=(len(ents) % 2 == 1 and i == len(ents) - 1))
+                           for i, e in enumerate(ents)) + '</div></section>')
+    out.append('</main>')
+    out.append('<nav class="tabs">' + ''.join(
+      f'<button class="{"sel" if k=="Home" else ""}" type="button">{icon(v)}<span>{k}</span></button>'
+      for k, v in [('Home','home'),('Cameras','videocam'),('Lab','monitoring'),('Money','account_balance_wallet'),('Ask','chat_bubble')]
+    ) + '</nav>')
+    return '\n'.join(out)
+
+css = io.open('/tmp/home_v2.css').read()
+day, eve = build(False), build(True)
+toggle = '''
+<div class="revbar">
+  <button type="button" id="b-day" aria-pressed="true">Daytime · nothing on</button>
+  <button type="button" id="b-eve" aria-pressed="false">Evening · four on</button>
+</div>
+<script>
+const B=document.body, day=document.getElementById('b-day'), eve=document.getElementById('b-eve');
+function go(e){
+  B.className = e ? 'evening' : 'day';
+  document.getElementById('scene-day').hidden = e;
+  document.getElementById('scene-eve').hidden = !e;
+  day.setAttribute('aria-pressed', String(!e)); eve.setAttribute('aria-pressed', String(e));
+}
+day.onclick=()=>go(false); eve.onclick=()=>go(true);
+</script>'''
+revcss = '''
+.revbar{position:fixed;top:8px;left:50%;transform:translateX(-50%);z-index:30;display:flex;gap:6px;
+  padding:5px;border-radius:999px;background:rgba(128,128,128,.22);backdrop-filter:blur(18px)}
+.revbar button{border:0;border-radius:999px;padding:8px 14px;font:600 12px/1 ui-rounded,system-ui,sans-serif;
+  background:transparent;color:var(--ink-2)}
+.revbar button[aria-pressed="true"]{background:var(--glass);color:var(--ink);
+  box-shadow:inset 0 0 0 .5px var(--edge)}
+.top{padding-top:62px}
+'''
+html = ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">'
+        f'<title>Casa Home</title><style>{css}{revcss}</style></head>'
+        f'<body class="day"><div id="scene-day">{day}</div><div id="scene-eve" hidden>{eve}</div>{toggle}</body></html>')
+io.open('/tmp/home_v2_both.html','w').write(html)
+print(f'  combined: {len(html)//1024} KB')

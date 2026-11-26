@@ -28,6 +28,7 @@ export class HaClient {
   private pending = new Map<number, (result: unknown) => void>();
   private areaNames = new Map<string, string>();
   private deviceArea = new Map<string, string>();
+  private registryTimer: ReturnType<typeof setTimeout> | undefined;
   private listeners = new Set<Listener>();
   private backoffMs = 1000;
   private stopped = false;
@@ -91,6 +92,11 @@ export class HaClient {
         });
         ws.send(JSON.stringify({ id: this.nextId++, type: 'subscribe_events', event_type: 'state_changed' }));
         this.loadRegistries(ws);
+        // Areas are cached at connect, so a reassignment in HA would otherwise
+        // need a restart here to show up. Re-read on any registry change.
+        for (const ev of ['area_registry_updated', 'device_registry_updated', 'entity_registry_updated']) {
+          ws.send(JSON.stringify({ id: this.nextId++, type: 'subscribe_events', event_type: ev }));
+        }
         return;
       }
       if (msg.type === 'result' && this.pending.has(msg.id)) {
@@ -101,6 +107,12 @@ export class HaClient {
         } else {
           try { fn(msg.result); } catch (err) { this.log(`ha: handler threw ${(err as Error).message}`); }
         }
+        return;
+      }
+      if (msg.type === 'event' && String(msg.event?.event_type ?? '').endsWith('_registry_updated')) {
+        clearTimeout(this.registryTimer);
+        this.registryTimer = setTimeout(() => this.loadRegistries(ws), 1500);
+        this.registryTimer.unref?.();
         return;
       }
       if (msg.type === 'event' && msg.event?.event_type === 'state_changed') {
