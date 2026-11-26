@@ -71,7 +71,7 @@ main{padding:4px 16px 0;display:flex;flex-direction:column;gap:22px}
 .ht{flex:1;min-width:0;display:flex;flex-direction:column;gap:1px}
 .deg{font-size:30px;font-weight:700;letter-spacing:-.035em;line-height:1}
 .deg i{font-size:15px;font-style:normal;font-weight:600;color:var(--mute);letter-spacing:0}
-.hs{font-size:13px;color:var(--mute)}
+.hs{font-size:13px;color:var(--mute);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .step{display:flex;align-items:center;gap:2px;background:var(--glass-2);border-radius:13px;padding:3px}
 .step span{width:36px;height:36px;border-radius:10px;display:grid;place-items:center;font-size:19px;color:var(--ink-2)}
 .step b{min-width:34px;text-align:center;font-size:16px;font-weight:650}
@@ -152,3 +152,38 @@ body.evening .tabs .sel{color:hsl(210 100% 70%)}
 #casa-root.evening .t.act .g,body.evening .t.act .g{background:hsl(212 90% 62% / .18);color:hsl(212 95% 70%)}
 .t.act .run{margin-left:auto;font-size:13px;font-weight:650;color:hsl(212 85% 46%)}
 #casa-root.evening .t.act .run,body.evening .t.act .run{color:hsl(212 100% 72%)}
+
+/* ---- the top card: is the house shut, and the two things used most ---- */
+.topcard{border-radius:var(--r);overflow:hidden;background:var(--glass);
+  backdrop-filter:blur(26px) saturate(1.7);-webkit-backdrop-filter:blur(26px) saturate(1.7);
+  box-shadow:inset 0 0 0 .5px var(--edge), 0 8px 26px -10px var(--shade)}
+.lockrow{width:100%;border:0;background:none;display:flex;align-items:center;gap:13px;
+  padding:15px 15px 14px;color:inherit;text-align:left}
+.lockrow .g{width:44px;height:44px;border-radius:14px;display:grid;place-items:center;font-size:24px;flex:0 0 auto}
+.lockrow.ok .g{background:hsl(150 55% 42% / .15);color:hsl(150 60% 32%)}
+.lockrow.alert .g{background:hsl(6 78% 55% / .16);color:hsl(6 72% 45%)}
+#casa-root.evening .lockrow.ok .g{background:hsl(150 55% 50% / .2);color:hsl(150 62% 60%)}
+#casa-root.evening .lockrow.alert .g{background:hsl(6 80% 60% / .22);color:hsl(6 85% 68%)}
+.lockrow .lt{flex:1;min-width:0;display:flex;flex-direction:column}
+.lockrow .lt b{font-size:19px;font-weight:680;letter-spacing:-.022em}
+.lockrow .lt s{text-decoration:none;font-size:13px;color:var(--mute);margin-top:1px}
+.lockrow .cta{font-size:14px;font-weight:650;padding:10px 15px;border-radius:999px;
+  background:var(--glass-2);box-shadow:inset 0 0 0 .5px var(--edge);white-space:nowrap}
+.lockrow.alert .cta{background:hsl(6 72% 50%);color:#fff;box-shadow:none}
+
+.pair{display:grid;grid-template-columns:1fr 1fr;border-top:.5px solid var(--edge)}
+.pair .cell{border:0;background:none;color:inherit;text-align:left;padding:13px 15px 14px;
+  display:flex;flex-direction:column;align-items:flex-start;min-height:92px}
+.pair .cell + .cell{border-left:.5px solid var(--edge)}
+.pair .cell .g{width:36px;height:36px;border-radius:11px;display:grid;place-items:center;font-size:20px;
+  background:hsl(222 40% 55% / .14);color:hsl(222 45% 42%);margin-bottom:auto}
+#casa-root.evening .pair .cell .g{background:hsl(222 55% 65% / .2);color:hsl(222 70% 72%)}
+.pair .cell:last-child .g{background:hsl(42 95% 50% / .15);color:hsl(42 80% 36%)}
+#casa-root.evening .pair .cell:last-child .g{background:hsl(42 95% 55% / .2);color:hsl(42 95% 62%)}
+.pair .cell.open .g{background:hsl(6 78% 55% / .16);color:hsl(6 72% 45%)}
+.pair .cell .n{font-size:15px;font-weight:620;margin-top:10px;letter-spacing:-.012em}
+.pair .cell .s{font-size:13px;color:var(--mute);margin-top:1px}
+.offs.two{grid-template-columns:1fr 1fr}
+
+.st em{font-style:normal;color:hsl(6 80% 58%);font-weight:650}
+#casa-root.evening .st em{color:hsl(6 90% 70%)}

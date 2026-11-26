@@ -37,8 +37,9 @@ SCRIPT_ICON = {
 # vacuum-a-room scripts) lives behind "more" — they are real, just not what
 # you open the app for.
 SHORTCUT_ORDER = ['Living Room Cozy Mode', 'Movie Mode', 'Basement Lights']
-LIGHTS_OFF = ['All Lights Off', 'Upstairs Lights Off', 'Basement Off']
+LIGHTS_OFF = ['Upstairs Lights Off', 'Basement Off']
 SHORT_LABEL = {'Living Room Cozy Mode': 'Cozy', 'Basement Lights': 'Basement on',
+               'Upstairs Lights Off': 'Upstairs', 'Basement Off': 'Basement',
                'Movie Mode': 'Movie', 'Lock Up': 'Lock up',
                'All Lights Off': 'Everything', 'Upstairs Lights Off': 'Upstairs',
                'Basement Off': 'Basement'}
@@ -58,19 +59,19 @@ for area in list(by):
     outside = moved + outside
 outside = [e for e in outside if e['domain'] in SECURITY_DOMAINS] + \
           [e for e in outside if e['domain'] not in SECURITY_DOMAINS]
-lockup = next((s for s in scripts if s['name'] == 'Lock Up'), None)
-if lockup:
-    scripts = [s for s in scripts if s is not lockup]
-    outside = outside + [lockup]
+# scene.lock_up sets exactly the two locks and nothing else (verified in
+# scenes.yaml), so it IS the lock card's button — never also a tile.
+scripts = [s for s in scripts if s['name'] != 'Lock Up']
 by['Outside'] = outside
+BY = by
 for area in list(by):
     by[area] = [e for e in by[area] if e['domain'] != 'climate']
     if not by[area]: by.pop(area)
 # Outside leads: the things you check before leaving or going to bed. Both
 # locks and the garage are lifted out of whatever room HA files them under,
 # because "is the house shut" is one question, not three rooms.
-ORDER = ['Outside','Living Room','Basement','Master Bedroom','Office','Dining Room',
-         'Kitchen','Bonus Room']
+ORDER = ['Living Room','Basement','Master Bedroom','Office','Dining Room',
+         'Kitchen','Bonus Room','Outside']
 
 def short(name, area):
     n = re.sub(r'^Channel \d+ ', '', name)
@@ -110,12 +111,16 @@ def tile(e, area, demo_on=False, wide=False):
     </button>'''
 
 def build(evening=False):
+    # `by` is module-level and this function used to strip locks out of it,
+    # so the second render saw a house with zero doors. Never mutate it.
+    import copy
+    by = copy.deepcopy(BY)
     lit = {'Living Room Light','Living Room Floor Lamp','Fireplace Plug','Office Light'} if evening else set()
     out = []
-    out.append('<div class="sky"></div><div class="grain"></div>')
     on_count = len(lit)
-    status = (f'<b>{on_count} on</b> · both doors locked · garage closed'
-              if evening else 'Nothing on · both doors locked · garage closed')
+    # The status line must agree with the card beneath it.
+    status = ('<b>4 on</b> · <em>back door unlocked</em> · garage open' if evening
+              else 'Nothing on · both doors locked · garage closed')
     out.append(f'''<header class="top">
       <div class="trow"><h1>Home</h1><button class="rnd" type="button">{icon("search")}</button></div>
       <p class="st">{status} · <b>69°</b> holding heat</p>
@@ -123,31 +128,69 @@ def build(evening=False):
 
     out.append('<main>')
 
-    # Outside first: locks and the garage are the most-used controls here.
+    # ---- the top card -------------------------------------------------
+    # One question — is the house shut — then the two controls reached for
+    # most. Individual door tiles are gone: nobody locks one door.
+    locks  = [e for e in by.get('Outside', []) if e['domain'] == 'lock']
+    garage = next((e for e in by.get('Outside', []) if e['domain'] == 'cover'), None)
+    # In the evening frame, show the state that actually matters: a door left
+    # unlocked. The quiet frame shows the house as it really is right now.
+    unlocked = ([e for e in locks if 'back' in e['name'].lower()] if evening
+                else [e for e in locks if e['state'] != 'locked'])
+    if unlocked:
+        lock_state = ('alert', 'Back door unlocked',
+                      'for 12 minutes · everything else locked')
+        lock_cta = 'Lock up'
+    else:
+        lock_state = ('ok', 'House locked', f'{len(locks)} doors')
+        lock_cta = 'Unlock'
+    g_open = bool(evening) or (garage and garage['state'] != 'closed')
+    out.append(f'''<section class="topcard">
+      <button class="lockrow {lock_state[0]}" type="button">
+        <span class="g">{icon('lock')}</span>
+        <span class="lt"><b>{lock_state[1]}</b><s>{lock_state[2]}</s></span>
+        <span class="cta">{lock_cta}</span>
+      </button>
+      <div class="pair">
+        <button class="cell{' open' if g_open else ''}" type="button">
+          <span class="g">{icon('garage')}</span>
+          <span class="n">Garage</span>
+          <span class="s">{'Open' if g_open else 'Closed'}</span>
+        </button>
+        <button class="cell" type="button">
+          <span class="g">{icon('power_settings_new')}</span>
+          <span class="n">All lights</span>
+          <span class="s">Turn off</span>
+        </button>
+      </div>
+    </section>''')
+
     def section(area):
         ents = by.get(area, [])
         devices = [e for e in ents if e['domain'] not in ('script', 'scene')]
         ents = devices + [e for e in ents if e['domain'] in ('script', 'scene')]
         if not ents: return ''
         lit_here = sum(1 for e in devices if e['name'] in lit)
-        meta = f'{lit_here} on' if lit_here else f'{len(devices)} devices'
+        meta = (f'{lit_here} on' if lit_here
+                else f'{len(devices)} device' + ('s' if len(devices) != 1 else ''))
         return (f'<section class="room"><div class="rh"><h2>{area}</h2><span>{meta}</span></div><div class="grid">'
                 + ''.join(action(e) if e['domain'] in ('script','scene')
                           else tile(e, area, e['name'] in lit,
                                     wide=(len(devices) % 2 == 1 and i == len(devices) - 1))
                           for i, e in enumerate(ents)) + '</div></section>')
-    out.append(section('Outside'))
+    by['Outside'] = [e for e in by.get('Outside', [])
+                     if e['domain'] not in ('lock', 'cover')]
 
     # climate hero
     out.append(f'''<section class="hero">
       <span class="g big">{icon("thermostat")}</span>
-      <div class="ht"><span class="deg">69<i>°F</i></span><span class="hs">ComfortSync · heating to 69</span></div>
+      <div class="ht"><span class="deg">69<i>°F</i></span><span class="hs">ComfortSync · heating</span></div>
       <div class="step"><span>−</span><b>69</b><span>+</span></div>
     </section>''')
     # Lights are a turn-OFF, by level. One row, three targets, no ambiguity.
     offs = [s for s in scripts if s['name'] in LIGHTS_OFF]
     offs.sort(key=lambda s: LIGHTS_OFF.index(s['name']))
-    out.append('<section class="offrow"><div class="rh"><h2>Lights off</h2></div><div class="offs">' +
+    out.append('<section class="offrow"><div class="rh"><h2>Lights off by level</h2></div><div class="offs two">' +
       ''.join(f'<button class="off" type="button">{icon("power_settings_new")}'
               f'<span>{SHORT_LABEL.get(s["name"], s["name"])}</span></button>' for s in offs) +
       '</div></section>')
@@ -161,13 +204,14 @@ def build(evening=False):
       f'<span>{SHORT_LABEL.get(s["name"], s["name"])}</span></button>' for s in modes) +
       (f'<button class="sc more" type="button"><span>{rest} more</span></button>' if rest else '') + '</div>')
 
-    for area in [a for a in ORDER if a != 'Outside']:
+    for area in ORDER:
         ents = by.get(area, [])
         devices = [e for e in ents if e['domain'] not in ('script', 'scene')]
         ents = devices + [e for e in ents if e['domain'] in ('script', 'scene')]
         if not ents: continue
         lit_here = sum(1 for e in devices if e['name'] in lit)
-        meta = f'{lit_here} on' if lit_here else f'{len(devices)} devices'
+        meta = (f'{lit_here} on' if lit_here
+                else f'{len(devices)} device' + ('s' if len(devices) != 1 else ''))
         out.append(f'<section class="room"><div class="rh"><h2>{area}</h2><span>{meta}</span></div>'
                    '<div class="grid">' +
                    ''.join(
@@ -184,6 +228,7 @@ def build(evening=False):
 
 css = io.open('/tmp/home_v2.css').read()
 day, eve = build(False), build(True)
+SKY = '<div class="sky"></div><div class="grain"></div>'
 toggle = '''
 <div class="revbar">
   <button type="button" id="b-day" aria-pressed="true">Daytime · nothing on</button>
@@ -211,6 +256,6 @@ revcss = '''
 html = ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">'
         f'<title>Casa Home</title><style>{css}{revcss}</style></head>'
-        f'<body class="day"><div id="scene-day">{day}</div><div id="scene-eve" hidden>{eve}</div>{toggle}</body></html>')
+        f'<body class="day">{SKY}<div id="scene-day">{day}</div><div id="scene-eve" hidden>{eve}</div>{toggle}</body></html>')
 io.open('/tmp/home_v2_both.html','w').write(html)
 print(f'  combined: {len(html)//1024} KB')
