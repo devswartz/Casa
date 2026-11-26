@@ -136,3 +136,19 @@ body.evening .t .g{background:hsl(var(--h) 85% / .20);color:hsl(var(--h) 70%)}
 .tabs svg{font-size:21px}
 .tabs .sel{color:hsl(212 90% 52%)}
 body.evening .tabs .sel{color:hsl(210 100% 70%)}
+
+/* ---- lights off, by level. Three targets, one row, all destructive-safe */
+.offrow{display:flex;flex-direction:column;gap:10px}
+.offs{display:grid;grid-template-columns:repeat(3,1fr);gap:9px}
+.off{border-radius:18px;height:62px;display:flex;flex-direction:column;align-items:center;
+  justify-content:center;gap:3px;font-size:12.5px;font-weight:600;color:var(--ink-2);border:0;
+  background:var(--glass);backdrop-filter:blur(26px) saturate(1.7);
+  box-shadow:inset 0 0 0 .5px var(--edge), 0 6px 20px -8px var(--shade)}
+.off svg{font-size:20px;color:var(--mute)}
+
+/* ---- an action, not a device ----------------------------------------- */
+.t.act{min-height:70px}
+.t.act .g{background:hsl(212 90% 52% / .13);color:hsl(212 80% 42%)}
+#casa-root.evening .t.act .g,body.evening .t.act .g{background:hsl(212 90% 62% / .18);color:hsl(212 95% 70%)}
+.t.act .run{margin-left:auto;font-size:13px;font-weight:650;color:hsl(212 85% 46%)}
+#casa-root.evening .t.act .run,body.evening .t.act .run{color:hsl(212 100% 72%)}

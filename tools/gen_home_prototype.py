@@ -28,8 +28,20 @@ DOMAIN = {
   'script':       ('bolt',                '48 90%',  True),
 }
 SECURITY_DOMAINS = {'lock', 'cover'}
-SCRIPT_ICON = {'All Lights Off':'power_settings_new','Upstairs Lights Off':'power_settings_new',
-               'Movie Mode':'movie'}
+SCRIPT_ICON = {
+  'Lock Up': 'lock', 'Living Room Cozy Mode': 'thermostat', 'Movie Mode': 'movie',
+  'All Lights Off': 'power_settings_new', 'Upstairs Lights Off': 'power_settings_new',
+  'Basement Off': 'power_settings_new', 'Basement Lights': 'lightbulb',
+}
+# What gets a seat in the row, in order. Everything else (the seven
+# vacuum-a-room scripts) lives behind "more" — they are real, just not what
+# you open the app for.
+SHORTCUT_ORDER = ['Living Room Cozy Mode', 'Movie Mode', 'Basement Lights']
+LIGHTS_OFF = ['All Lights Off', 'Upstairs Lights Off', 'Basement Off']
+SHORT_LABEL = {'Living Room Cozy Mode': 'Cozy', 'Basement Lights': 'Basement on',
+               'Movie Mode': 'Movie', 'Lock Up': 'Lock up',
+               'All Lights Off': 'Everything', 'Upstairs Lights Off': 'Upstairs',
+               'Basement Off': 'Basement'}
 
 rooms = json.load(open('/tmp/rooms.json'))['rooms']
 by = {r['area']: list(r['entities']) for r in rooms}
@@ -46,6 +58,10 @@ for area in list(by):
     outside = moved + outside
 outside = [e for e in outside if e['domain'] in SECURITY_DOMAINS] + \
           [e for e in outside if e['domain'] not in SECURITY_DOMAINS]
+lockup = next((s for s in scripts if s['name'] == 'Lock Up'), None)
+if lockup:
+    scripts = [s for s in scripts if s is not lockup]
+    outside = outside + [lockup]
 by['Outside'] = outside
 for area in list(by):
     by[area] = [e for e in by[area] if e['domain'] != 'climate']
@@ -63,6 +79,15 @@ def short(name, area):
     return n
 
 ON = {'on','open','playing','cleaning','heat','cool','heat_cool'}
+
+def action(e):
+    """A scene or script inside a room section. It has no state worth showing —
+    "Lock Up · Off" is nonsense — so it renders as a thing you press."""
+    g = SCRIPT_ICON.get(e['name'], 'bolt')
+    return (f'<button class="t act wide" type="button">'
+            f'<span class="g">{icon(g)}</span>'
+            f'<span class="n">{SHORT_LABEL.get(e["name"], e["name"])}</span>'
+            f'<span class="run">Run</span></button>')
 
 def tile(e, area, demo_on=False, wide=False):
     dom = e['domain']
@@ -97,26 +122,59 @@ def build(evening=False):
     </header>''')
 
     out.append('<main>')
+
+    # Outside first: locks and the garage are the most-used controls here.
+    def section(area):
+        ents = by.get(area, [])
+        devices = [e for e in ents if e['domain'] not in ('script', 'scene')]
+        ents = devices + [e for e in ents if e['domain'] in ('script', 'scene')]
+        if not ents: return ''
+        lit_here = sum(1 for e in devices if e['name'] in lit)
+        meta = f'{lit_here} on' if lit_here else f'{len(devices)} devices'
+        return (f'<section class="room"><div class="rh"><h2>{area}</h2><span>{meta}</span></div><div class="grid">'
+                + ''.join(action(e) if e['domain'] in ('script','scene')
+                          else tile(e, area, e['name'] in lit,
+                                    wide=(len(devices) % 2 == 1 and i == len(devices) - 1))
+                          for i, e in enumerate(ents)) + '</div></section>')
+    out.append(section('Outside'))
+
     # climate hero
     out.append(f'''<section class="hero">
       <span class="g big">{icon("thermostat")}</span>
       <div class="ht"><span class="deg">69<i>°F</i></span><span class="hs">ComfortSync · heating to 69</span></div>
       <div class="step"><span>−</span><b>69</b><span>+</span></div>
     </section>''')
-    # scenes
-    out.append('<div class="scenes">' + ''.join(
-      f'<button class="sc" type="button">{icon(SCRIPT_ICON.get(s["name"],"bolt"))}<span>{s["name"]}</span></button>'
-      for s in scripts[:3]) + '<button class="sc more" type="button"><span>7 more</span></button></div>')
+    # Lights are a turn-OFF, by level. One row, three targets, no ambiguity.
+    offs = [s for s in scripts if s['name'] in LIGHTS_OFF]
+    offs.sort(key=lambda s: LIGHTS_OFF.index(s['name']))
+    out.append('<section class="offrow"><div class="rh"><h2>Lights off</h2></div><div class="offs">' +
+      ''.join(f'<button class="off" type="button">{icon("power_settings_new")}'
+              f'<span>{SHORT_LABEL.get(s["name"], s["name"])}</span></button>' for s in offs) +
+      '</div></section>')
 
-    for area in ORDER:
-        ents = [e for e in by.get(area, []) if e['domain'] != 'script']
+    # Modes and the one light action that is a turn-ON.
+    modes = [s for s in scripts if s['name'] in SHORTCUT_ORDER]
+    modes.sort(key=lambda s: SHORTCUT_ORDER.index(s['name']))
+    rest = len([s for s in scripts if s['name'] not in SHORTCUT_ORDER + LIGHTS_OFF])
+    out.append('<div class="scenes">' + ''.join(
+      f'<button class="sc" type="button">{icon(SCRIPT_ICON.get(s["name"],"bolt"))}'
+      f'<span>{SHORT_LABEL.get(s["name"], s["name"])}</span></button>' for s in modes) +
+      (f'<button class="sc more" type="button"><span>{rest} more</span></button>' if rest else '') + '</div>')
+
+    for area in [a for a in ORDER if a != 'Outside']:
+        ents = by.get(area, [])
+        devices = [e for e in ents if e['domain'] not in ('script', 'scene')]
+        ents = devices + [e for e in ents if e['domain'] in ('script', 'scene')]
         if not ents: continue
-        lit_here = sum(1 for e in ents if e['name'] in lit)
-        meta = f'{lit_here} on' if lit_here else f'{len(ents)} devices'
+        lit_here = sum(1 for e in devices if e['name'] in lit)
+        meta = f'{lit_here} on' if lit_here else f'{len(devices)} devices'
         out.append(f'<section class="room"><div class="rh"><h2>{area}</h2><span>{meta}</span></div>'
                    '<div class="grid">' +
-                   ''.join(tile(e, area, e['name'] in lit, wide=(len(ents) % 2 == 1 and i == len(ents) - 1))
-                           for i, e in enumerate(ents)) + '</div></section>')
+                   ''.join(
+                       action(e) if e['domain'] in ('script', 'scene')
+                       else tile(e, area, e['name'] in lit,
+                                 wide=(len(devices) % 2 == 1 and i == len(devices) - 1))
+                       for i, e in enumerate(ents)) + '</div></section>')
     out.append('</main>')
     out.append('<nav class="tabs">' + ''.join(
       f'<button class="{"sel" if k=="Home" else ""}" type="button">{icon(v)}<span>{k}</span></button>'

@@ -395,7 +395,10 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
       .filter((s) => showAll || featured.has(s.entity_id));
     const interesting = new Set([
       'light', 'switch', 'fan', 'media_player', 'climate', 'cover', 'lock', 'vacuum',
-      ...(showAll ? [] : ['script']),
+      // Scenes and scripts are the most-used controls in this house (lock up,
+      // cozy mode, lights-off-by-level), so they belong in the curated view.
+      // In "show everything" they would bury the devices, hence the split.
+      ...(showAll ? [] : ['script', 'scene']),
     ]);
     const rooms = new Map<string, any[]>();
     for (const s of visible) {
@@ -403,7 +406,12 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
       if (!interesting.has(domain)) continue;
       // The real area from HA's registry. Scripts have none by design, and a
       // genuinely unassigned entity says so rather than being guessed at.
-      const area = ha.areaOf(s.entity_id) ?? (domain === 'script' ? 'Shortcuts' : 'Unassigned');
+      // Scenes and scripts are house-wide actions, not room fixtures: they
+      // have no area in HA and should never fall into "Unassigned".
+      const area =
+        domain === 'script' || domain === 'scene'
+          ? 'Shortcuts'
+          : (ha.areaOf(s.entity_id) ?? 'Unassigned');
       const list = rooms.get(area) ?? [];
       list.push({
         entity_id: s.entity_id,
