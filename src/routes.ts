@@ -7,7 +7,7 @@ import type { Audit } from './audit.js';
 import type { HaClient } from './ha.js';
 import type { Push } from './push.js';
 import type { Chat } from './chat.js';
-import { frigate, jellyfin, prometheus, proxyBytes, sure } from './upstreams.js';
+import { frigate, jellyfin, prometheus, proxyBytes, proxyStream, sure } from './upstreams.js';
 import { PANEL_SURFACE, labDetail, labOverview } from './lab.js';
 import { moneyOverview } from './money.js';
 import { appDetail, appsOverview } from './apps.js';
@@ -138,6 +138,10 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
         // Signed: an <img> cannot carry a bearer token. Minted only after the
         // policy check two lines up.
         snapshot: signedPath(env.signingSecret, `/api/v1/s/cam/${encodeURIComponent(c)}`, env.assetUrlTtlSec),
+        // The same trick for the moving picture. The signature covers the
+        // path only, so the page appends its own fps/height — see the `live`
+        // case in the signed route for the clamps.
+        live: signedPath(env.signingSecret, `/api/v1/s/live/${encodeURIComponent(c)}`, env.assetUrlTtlSec),
       }));
   });
 
@@ -221,7 +225,7 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
    * <img>/<video> tag can fetch a protected image, and it is the same
    * mechanism the push notification extension uses.
    */
-  app.get<{ Params: { kind: string; id: string }; Querystring: { exp?: string; sig?: string } }>(
+  app.get<{ Params: { kind: string; id: string }; Querystring: { exp?: string; sig?: string; fps?: string; h?: string } }>(
     '/api/v1/s/:kind/:id',
     async (req, reply) => {
       const { kind, id } = req.params;
@@ -233,6 +237,20 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
       let headers: Record<string, string> = {};
       switch (kind) {
         case 'cam': upstream = frigate.snapshotUrl(id); break;
+        case 'live': {
+          // Endless by nature, so it is piped rather than buffered, and the
+          // quality is a query the page asks for: a phone on cellular wants
+          // fewer, smaller frames than a laptop on the LAN.
+          const fps = Math.min(Math.max(Number(req.query.fps ?? 6) || 6, 1), 15);
+          const h = Math.min(Math.max(Number(req.query.h ?? 720) || 720, 240), 1080);
+          const live = await proxyStream(frigate.liveUrl(id, fps, h), reply as never);
+          if (!live.body) return reply.code(live.status).send();
+          return reply
+            .code(live.status)
+            .header('content-type', live.contentType)
+            .header('cache-control', 'no-store')
+            .send(live.body);
+        }
         case 'thumb': upstream = frigate.eventSnapshotUrl(id); break;
         case 'clip': upstream = frigate.eventClipUrl(id); break;
         case 'poster': upstream = jellyfin.imageUrl(id); headers = jellyfin.headers(); break;

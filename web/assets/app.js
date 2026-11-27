@@ -8,7 +8,7 @@
  */
 import { svg } from './icons.js?v=20';
 import { labDetailHtml, labOverviewHtml } from './lab-view.js?v=20';
-import { cameraDetailHtml, camerasHtml, playerHtml } from './cameras-view.js?v=20';
+import { cameraDetailHtml, camerasHtml, liveHtml, playerHtml } from './cameras-view.js?v=20';
 import { moneyHtml, moneyLockedHtml } from './money-view.js?v=20';
 import { appDetailHtml, appsHtml } from './apps-view.js?v=20';
 import { detailHtml } from './thing-view.js?v=20';
@@ -636,7 +636,8 @@ async function renderLab(key = null) {
  * than re-fetching the list — `?t=` would land outside the signed path and
  * fail the signature, which is the kind of bug that only shows up live.
  */
-const CAM = { list: null, clips: [], filter: 'all', key: null, timer: 0, err: null };
+const CAM = { list: null, clips: [], filter: 'all', key: null, timer: 0, err: null,
+              live: null, quality: 'high', wake: null };
 
 async function loadClips() {
   const q = new URLSearchParams({ limit: '40' });
@@ -678,6 +679,10 @@ async function renderCameras(key = null) {
     }
     const clip = ev.target.closest('[data-clip]');
     if (clip && clip.dataset.src) { openPlayer(clip.dataset.title, clip.dataset.src); return; }
+    // The play badge opens the moving picture; the rest of the tile opens
+    // that camera's own page, which is where its clips are.
+    const watch = ev.target.closest('[data-watch]');
+    if (watch) { ev.stopPropagation(); openLive(watch.dataset.watch); return; }
     const cam = ev.target.closest('[data-cam]');
     if (cam && !key) location.hash = 'cameras/' + cam.dataset.cam;
   };
@@ -691,6 +696,63 @@ async function renderCameras(key = null) {
     CAM.err = err.message;
   }
   if (S.view === 'cameras' && CAM.key === key) paint();
+}
+
+/* ---------------------------------------------------------------- live --
+ *
+ * Full screen, one camera, the moving picture. It lives in the same overlay
+ * the clip player uses, so there is exactly one thing that can be on top of
+ * the app.
+ *
+ * Two rules learnt the hard way elsewhere in this file: the cache-buster is
+ * `&t=` (the signed URL already has a query string), and the stream MUST be
+ * torn down on close — an <img> holding an MJPEG connection keeps Frigate
+ * encoding frames for a screen nobody is looking at.
+ */
+async function openLive(camera) {
+  if (!CAM.list) return;
+  // One history entry for the whole live session, so the phone's back gesture
+  // closes the picture instead of leaving the app.
+  if (!CAM.pushed) { CAM.pushed = true; history.pushState({ live: 1 }, '', location.hash || '#cameras'); }
+  CAM.live = camera;
+  const p = $('player');
+  p.className = 'player live';
+  p.innerHTML = liveHtml(camera, CAM.list, CAM.quality);
+  p.hidden = false;
+  p.onclick = (ev) => {
+    if (ev.target.closest('[data-closelive]')) { closeLive(); return; }
+    const other = ev.target.closest('[data-watch]');
+    if (other) { openLive(other.dataset.watch); return; }
+    const q = ev.target.closest('[data-quality]');
+    if (q) { CAM.quality = q.dataset.quality; openLive(CAM.live); return; }
+    // A 16:9 picture in a portrait phone letterboxes hard. Tapping it fills
+    // the screen instead, cropping the sides — the usual bargain.
+    const pic = ev.target.closest('.liveimg');
+    if (pic) pic.classList.toggle('fill');
+  };
+  // The screen going to sleep mid-watch is the one thing that makes a live
+  // view useless. Best-effort: not every browser has it, and a denied request
+  // must not break the page.
+  try { CAM.wake = await navigator.wakeLock?.request('screen'); } catch { CAM.wake = null; }
+  try { await p.requestFullscreen?.(); } catch { /* iOS has none for a div; the overlay already fills it */ }
+}
+
+function closeLive(fromPop = false) {
+  const p = $('player');
+  if (!p || p.hidden) { CAM.pushed = false; return; }
+  // Drop the <img> before hiding: clearing src is what actually closes the
+  // connection, and hiding alone leaves it streaming.
+  for (const img of p.querySelectorAll('img')) { img.src = ''; img.remove(); }
+  p.hidden = true;
+  p.innerHTML = '';
+  p.className = 'player';
+  CAM.live = null;
+  try { CAM.wake?.release?.(); } catch { /* already gone */ }
+  CAM.wake = null;
+  if (document.fullscreenElement) document.exitFullscreen?.().catch(() => {});
+  const pushed = CAM.pushed;
+  CAM.pushed = false;
+  if (pushed && !fromPop) history.back();
 }
 
 function openPlayer(title, src) {
@@ -826,7 +888,7 @@ function show_(route, push = true) {
   else if (view === 'cameras') renderCameras(sub || null);
   else if (view === 'money') renderMoney();
   else if (view === 'apps') renderApps(sub || null);
-  if (view !== 'cameras') { clearInterval(CAM.timer); closePlayer(); }
+  if (view !== 'cameras') { clearInterval(CAM.timer); closePlayer(); closeLive(); }
   if (view !== 'apps') clearInterval(APPS.timer);
 }
 
@@ -853,6 +915,8 @@ async function bootUi() {
   openStream();
   const want = (location.hash.slice(1) || '').toLowerCase();
   if (want && want !== 'home') show_(want, false);
+  // Back closes the live picture first, and only then leaves the tab.
+  addEventListener('popstate', () => { if (CAM.live) closeLive(true); });
   addEventListener('hashchange', () => {
     const v = (location.hash.slice(1) || 'home').toLowerCase();
     if (v !== S.route) show_(v, false);

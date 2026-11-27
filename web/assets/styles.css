@@ -549,3 +549,38 @@ body[data-view="apps"]{--ground:248 72%}
 /* Wraps rather than ellipsing: the one line it carries explains what the
    button actually starts, which is worth two lines on a narrow phone. */
 .pact s{text-decoration:none;font-size:11.5px;line-height:1.35;color:var(--mute)}
+
+/* ======================================================= the live picture ===
+   Full screen, one camera, edge to edge. The stream is MJPEG in an <img>
+   (go2rtc's port is not published off CT106, so WebRTC and MSE cannot be
+   reached from here, and the tunnel carries no UDP) — so this is an image
+   that happens to move, and it is laid out like a video player. */
+.player.live{padding:0;background:#000;display:block}
+.livewrap{position:absolute;inset:0;display:grid;place-items:center;background:#000}
+.liveimg{width:100%;height:100%;object-fit:contain;background:#000;cursor:zoom-in}
+.liveimg.fill{object-fit:cover;cursor:zoom-out}
+.livebar{position:absolute;left:0;right:0;display:flex;align-items:center;gap:10px;
+  padding:12px 14px;pointer-events:none}
+.livebar>*{pointer-events:auto}
+.livebar.top{top:0;padding-top:calc(env(safe-area-inset-top) + 12px);
+  background:linear-gradient(rgba(0,0,0,.62), transparent)}
+.livebar.bottom{bottom:0;padding-bottom:calc(env(safe-area-inset-bottom) + 14px);
+  justify-content:center;background:linear-gradient(transparent, rgba(0,0,0,.62))}
+.livename{flex:1;display:flex;align-items:center;gap:8px;font-size:15px;font-weight:650;
+  color:#fff;text-shadow:0 1px 8px rgba(0,0,0,.7)}
+.livename i{width:8px;height:8px;border-radius:50%;background:hsl(6 80% 58%);flex:none;
+  box-shadow:0 0 0 3px hsl(6 80% 58% / .3);animation:pulse 2.6s ease-in-out infinite}
+.livebtn{display:grid;place-items:center;min-width:40px;height:40px;padding:0 11px;
+  border-radius:12px;cursor:pointer;color:#fff;font-size:13px;font-weight:640;
+  background:rgba(22,26,34,.62);backdrop-filter:blur(14px);
+  box-shadow:inset 0 0 0 .75px rgba(255,255,255,.18)}
+.livebtn svg{width:20px;height:20px}
+.livebtn.wide{display:flex;align-items:center;gap:8px;height:42px;padding:0 15px}
+.livebtn.q{font-variant-numeric:tabular-nums}
+
+/* the badge that says "there is a moving picture behind this still" */
+.camplay{position:absolute;right:10px;top:10px;display:flex;align-items:center;gap:6px;
+  padding:7px 11px 7px 9px;border-radius:999px;cursor:pointer;
+  color:#fff;font-size:12px;font-weight:650;background:rgba(10,13,18,.58);
+  backdrop-filter:blur(12px);box-shadow:inset 0 0 0 .75px rgba(255,255,255,.22)}
+.camplay svg{width:16px;height:16px}

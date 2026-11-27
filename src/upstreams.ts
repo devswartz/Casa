@@ -1,3 +1,4 @@
+import { Readable } from 'node:stream';
 import { env } from './config.js';
 
 const TIMEOUT = 15_000;
@@ -15,6 +16,31 @@ export async function proxyBytes(
 ): Promise<{ status: number; contentType: string; body: Buffer }> {
   const res = await fetch(url, { headers, signal: AbortSignal.timeout(30_000) });
   const body = Buffer.from(await res.arrayBuffer());
+  return {
+    status: res.status,
+    contentType: res.headers.get('content-type') ?? 'application/octet-stream',
+    body,
+  };
+}
+
+/**
+ * Pipe an upstream response straight through, without buffering it.
+ *
+ * `proxyBytes` reads the whole body first, which is correct for a JPEG and
+ * fatal for an endless MJPEG stream — it would sit there filling memory
+ * forever. This hands the socket to the client and, crucially, aborts the
+ * upstream the moment the client goes away: a phone that locks its screen
+ * must not leave Frigate encoding frames for nobody.
+ */
+export async function proxyStream(
+  url: string,
+  reply: { raw: NodeJS.WritableStream & { on(ev: string, fn: () => void): unknown } },
+  headers: Record<string, string> = {},
+): Promise<{ status: number; contentType: string; body: NodeJS.ReadableStream | null }> {
+  const ac = new AbortController();
+  reply.raw.on('close', () => ac.abort());
+  const res = await fetch(url, { headers, signal: ac.signal });
+  const body = res.body ? (Readable.fromWeb(res.body as never) as NodeJS.ReadableStream) : null;
   return {
     status: res.status,
     contentType: res.headers.get('content-type') ?? 'application/octet-stream',
@@ -49,6 +75,19 @@ export const frigate = {
     return getJson<FrigateEvent[]>(`${env.frigateUrl}/api/events?${p}`);
   },
   snapshotUrl: (camera: string) => `${env.frigateUrl}/api/${encodeURIComponent(camera)}/latest.jpg?h=720`,
+  /**
+   * The live view, as MJPEG.
+   *
+   * Not a choice so much as the only thing that reaches a phone from here:
+   * go2rtc's own port (1984) is not published off CT106, so WebRTC and MSE
+   * are unreachable, and the Cloudflare tunnel carries no UDP anyway. Frigate
+   * re-encodes from the already-decoded stream, so another viewer costs the
+   * camera nothing — the RTSP slots stay with go2rtc.
+   *
+   * Measured from CT117: ~1.4 Mbit/s at the default, ~4.8 at 10fps/720p.
+   */
+  liveUrl: (camera: string, fps = 6, height = 720) =>
+    `${env.frigateUrl}/api/${encodeURIComponent(camera)}?fps=${fps}&h=${height}&bbox=0&timestamp=0&zones=0&motion=0&regions=0`,
   eventSnapshotUrl: (id: string) => `${env.frigateUrl}/api/events/${encodeURIComponent(id)}/snapshot.jpg?h=480`,
   eventClipUrl: (id: string) => `${env.frigateUrl}/api/events/${encodeURIComponent(id)}/clip.mp4`,
 };

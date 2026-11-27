@@ -21,7 +21,7 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import { basename } from 'node:path';
 import { labDetailHtml, labOverviewHtml } from '../../web/assets/lab-view.js';
-import { cameraDetailHtml, camerasHtml } from '../../web/assets/cameras-view.js';
+import { cameraDetailHtml, camerasHtml, liveHtml } from '../../web/assets/cameras-view.js';
 import { moneyHtml } from '../../web/assets/money-view.js';
 import { appDetailHtml, appsHtml } from '../../web/assets/apps-view.js';
 import { climateDetailHtml, vacuumDetailHtml } from '../../web/assets/thing-view.js';
@@ -46,11 +46,17 @@ const page = (title, view, body) => `<!doctype html><html lang="en" data-theme="
   view === 'home' ? css.replace('/assets/backdrop.jpg', 'backdrop.jpg') : css
 }</style></head>
 <body data-view="${view}">
-<section id="view-${view}" class="view${view === 'home' ? '' : ' panelui'} on">${body}</section>
-${nav(view)}
+${view === 'live' ? body : `<section id="view-${view}" class="view${view === 'home' ? '' : ' panelui'} on">${body}</section>${nav(view)}`}
 </body></html>`;
 
 function render(d) {
+  /* The full-screen live view. The moving picture cannot be photographed by
+     the real browser — captureScreenshot never returns while an endless MJPEG
+     response is streaming into the page — so a still frame from the same
+     camera stands in for it, and the stream itself is proved by curl in
+     scripts/verify_full.sh. Everything else here is the app's own markup. */
+  if (d.live) return ['live', `<div class="player live">${
+    liveHtml(d.live.camera, d.live.cameras, d.live.quality || 'high')}</div>`];
   // A thing's own page — `__sel` is the rooms a person has picked, which only
   // ever exists in the browser; the capture carries it so the picked state
   // can be reviewed too.

@@ -54,9 +54,15 @@ function clipList(clips, showCam) {
   return `<ul class="rows clips">${out.join('')}</ul>`;
 }
 
+/*
+ * A still, repainted every 9s. Deliberately not the moving picture: two MJPEG
+ * streams side by side is 3-10 Mbit/s for a page you are only glancing at.
+ * The moving picture is one tap away, full screen, one camera at a time.
+ */
 const liveTile = (c, big) => `<button class="cam${big ? ' big' : ''}" data-cam="${esc(c.name)}" type="button">
     <img src="${esc(c.snapshot)}" alt="${esc(prettyCam(c.name))}" data-live="${esc(c.snapshot)}">
     <span class="camlabel"><i></i>${esc(prettyCam(c.name))}</span>
+    <span class="camplay" data-watch="${esc(c.name)}">${svg('play_arrow')}<b>Live</b></span>
   </button>`;
 
 const filterBar = (filter) => `<div class="pills">${LABELS.map(([k, label]) =>
@@ -76,6 +82,35 @@ export function cameraDetailHtml({ camera, cameras, clips, filter }) {
     + `<div class="cams">${liveTile(c, true)}</div>`
     + filterBar(filter)
     + clipList(clips, false);
+}
+
+/**
+ * The full-screen live view: one camera, edge to edge, in the moving picture.
+ *
+ * An <img> rather than a <video> because the stream is MJPEG — go2rtc's own
+ * port is not published off CT106, so WebRTC and MSE cannot be reached, and
+ * the tunnel carries no UDP. MJPEG costs more bandwidth and has no audio, but
+ * it plays in every browser including iOS, needs no player library, and the
+ * lag is about a second.
+ *
+ * `&t=` not `?t=`: the signed path already carries its query string.
+ */
+export function liveHtml(camera, cameras, quality) {
+  const c = cameras.find((x) => x.name === camera);
+  if (!c) return '<p class="empty">No such camera.</p>';
+  const others = cameras.filter((x) => x.name !== camera);
+  const q = quality === 'low' ? 'fps=4&h=480' : 'fps=8&h=720';
+  return `<div class="livewrap">
+    <img class="liveimg" src="${esc(c.live)}&${q}&t=${Date.now()}" alt="${esc(prettyCam(c.name))}">
+    <div class="livebar top">
+      <button class="livebtn" data-closelive="1" type="button" aria-label="Close">${svg('chevron_left')}</button>
+      <span class="livename"><i></i>${esc(prettyCam(c.name))}</span>
+      <button class="livebtn q" data-quality="${quality === 'low' ? 'high' : 'low'}" type="button">${
+        quality === 'low' ? 'Low' : 'HD'}</button>
+    </div>
+    ${others.length ? `<div class="livebar bottom">${others.map((o) =>
+      `<button class="livebtn wide" data-watch="${esc(o.name)}" type="button">${svg('videocam')}${esc(prettyCam(o.name))}</button>`).join('')}</div>` : ''}
+  </div>`;
 }
 
 /** The clip player. One <video>, controls, and a tap anywhere else to close. */

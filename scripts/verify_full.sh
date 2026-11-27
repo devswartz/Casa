@@ -110,6 +110,22 @@ chk "live snapshot is a real jpeg"          image/jpeg "$(curl -s -o /dev/null -
 chk "clips list"                           200 "$(code "${A[@]}" $API/api/v1/clips?limit=5)"
 echo "  $(curl -s "${A[@]}" "$API/api/v1/clips?limit=5" | python3 -c "import sys,json;d=json.load(sys.stdin);print(len(d),'events;',[e['label'] for e in d[:4]])" 2>/dev/null)"
 SIGNED=$(curl -s "${A[@]}" "$API/api/v1/clips?limit=1" | python3 -c "import sys,json;d=json.load(sys.stdin);print(d[0]['push_image'] if d else '')" 2>/dev/null)
+# The live picture. A signed, endless MJPEG stream: proved by reading the
+# content type and a couple of frames, then hanging up — never by letting it
+# run, which would keep Frigate encoding for a script.
+LIVE=$(curl -s "${A[@]}" $API/api/v1/cameras | python3 -c "
+import sys,json
+d=json.load(sys.stdin)
+print(d[0]['live'] if d and d[0].get('live') else '')" 2>/dev/null)
+if [ -n "$LIVE" ]; then
+  chk "live stream is multipart MJPEG, unauthenticated" "multipart/x-mixed-replace;boundary=frame" \
+    "$(curl -s -o /dev/null --max-time 4 -w '%{content_type}' "$API$LIVE&fps=2&h=480")"
+  chk "live bytes actually arrive"            yes \
+    "$(B=$(curl -s --max-time 4 "$API$LIVE&fps=2&h=480" | wc -c); [ "$B" -gt 20000 ] && echo yes || echo "only $B")"
+  chk "a tampered live signature is refused"  403 \
+    "$(code --max-time 4 "$API$(echo "$LIVE" | sed 's/sig=./sig=X/')")"
+else echo "  (no live URL offered)"; fi
+
 if [ -n "$SIGNED" ]; then
   P=$(echo "$SIGNED" | sed 's|https://home.devswartz.com||')
   chk "signed snapshot works with NO token" 200 "$(code "$API$P")"
