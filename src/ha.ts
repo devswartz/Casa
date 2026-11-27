@@ -11,6 +11,24 @@ export interface HaState {
 type Listener = (state: HaState) => void;
 
 /**
+ * The parts of an entity's registry row that are not on its state object.
+ *
+ * `options` is where a vacuum's area→segment mapping lives (written by HA's
+ * own "areas this vacuum can clean" dialog), and `unique_id` is the only
+ * honest way to tell which entities belong to the same physical machine: a
+ * Roborock dock is a SEPARATE device from its vacuum, with no via_device
+ * linking them, but every entity of both carries the vacuum's duid inside its
+ * unique_id.
+ */
+export interface RegistryEntry {
+  entity_id: string;
+  unique_id: string;
+  platform: string;
+  device_id: string | null;
+  options: Record<string, Record<string, unknown>>;
+}
+
+/**
  * One upstream connection to Home Assistant for the whole service.
  *
  * The state cache lives here and downstream subscribers are filtered per user
@@ -26,8 +44,12 @@ export class HaClient {
   private ws: WebSocket | null = null;
   private nextId = 1;
   private pending = new Map<number, (result: unknown) => void>();
+  /** Error replies for request(): HA sends `success:false` with no result. */
+  private failures = new Map<number, () => void>();
   private areaNames = new Map<string, string>();
   private deviceArea = new Map<string, string>();
+  /** The registry row itself, for the things that live only there. */
+  private registry = new Map<string, RegistryEntry>();
   private registryTimer: ReturnType<typeof setTimeout> | undefined;
   private listeners = new Set<Listener>();
   private backoffMs = 1000;
@@ -104,6 +126,7 @@ export class HaClient {
         this.pending.delete(msg.id);
         if (msg.success === false) {
           this.log(`ha: request ${msg.id} failed: ${JSON.stringify(msg.error ?? {})}`);
+          this.failures.get(msg.id)?.();
         } else {
           try { fn(msg.result); } catch (err) { this.log(`ha: handler threw ${(err as Error).message}`); }
         }
@@ -172,10 +195,18 @@ export class HaClient {
         }
         this.send(ws, { type: 'config/entity_registry/list' }, (re) => {
           this.areas.clear();
-          for (const e of re as Array<{ entity_id: string; area_id: string | null; device_id: string | null }>) {
+          this.registry.clear();
+          for (const e of re as Array<RegistryEntry & { area_id: string | null }>) {
             const areaId = e.area_id ?? (e.device_id ? this.deviceArea.get(e.device_id) : undefined);
             const name = areaId ? this.areaNames.get(areaId) : undefined;
             if (name) this.areas.set(e.entity_id, name);
+            this.registry.set(e.entity_id, {
+              entity_id: e.entity_id,
+              unique_id: String(e.unique_id ?? ''),
+              platform: String(e.platform ?? ''),
+              device_id: e.device_id ?? null,
+              options: (e.options ?? {}) as Record<string, Record<string, unknown>>,
+            });
           }
           this.areasLoaded = true;
           this.log(`ha: area registry resolved ${this.areas.size} entities into ${this.areaNames.size} areas`);
@@ -187,6 +218,68 @@ export class HaClient {
   /** The real area, or null. Never a guess. */
   areaOf(entityId: string): string | null {
     return this.areas.get(entityId) ?? null;
+  }
+
+  /** An area's display name, by id — the other direction from areaOf(). */
+  areaName(areaId: string): string | null {
+    return this.areaNames.get(areaId) ?? null;
+  }
+
+  registryOf(entityId: string): RegistryEntry | null {
+    return this.registry.get(entityId) ?? null;
+  }
+
+  /**
+   * Every entity belonging to the same physical machine, by unique_id.
+   *
+   * A Roborock vacuum's dock is its own device with no link back, so walking
+   * the device registry misses the water tank, the dust bin and the dock
+   * error. Both devices' entities carry the vacuum's duid inside their own
+   * unique_id, which is what this matches on. Entity-id prefixes would be
+   * wrong here: `vacuum.downstairs`'s prefix also matches every
+   * `*_upstairs_*` entity of the OTHER vacuum.
+   */
+  relatives(entityId: string): string[] {
+    const self = this.registry.get(entityId);
+    if (!self || !self.unique_id) return [];
+    const out: string[] = [];
+    for (const e of this.registry.values()) {
+      if (e.entity_id === entityId) continue;
+      if (e.platform !== self.platform) continue;
+      if (!e.unique_id.includes(self.unique_id)) continue;
+      out.push(e.entity_id);
+    }
+    return out;
+  }
+
+  /**
+   * One request/response over the upstream socket.
+   *
+   * Used for the few things that exist only as WebSocket commands —
+   * `vacuum/get_segments`, which asks the robot which rooms its CURRENT map
+   * has. Resolves null rather than throwing when the socket is down or the
+   * command fails, because every caller here degrades to "no rooms" fine.
+   */
+  request<T>(type: string, payload: Record<string, unknown> = {}, timeoutMs = 10_000): Promise<T | null> {
+    const ws = this.ws;
+    if (!ws || !this.connected) return Promise.resolve(null);
+    return new Promise<T | null>((resolve) => {
+      const id = this.nextId++;
+      const done = (v: T | null) => { clearTimeout(timer); this.pending.delete(id); this.failures.delete(id); resolve(v); };
+      const timer = setTimeout(() => done(null), timeoutMs);
+      timer.unref?.();
+      this.pending.set(id, (result) => done(result as T));
+      // An error reply never reaches `pending` — the message handler drops it
+      // — so without this the promise would sit until the timeout.
+      this.failures.set(id, () => done(null));
+      try {
+        ws.send(JSON.stringify({ id, type, ...payload }));
+      } catch {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        resolve(null);
+      }
+    });
   }
 
   snapshot(): HaState[] {

@@ -49,7 +49,7 @@ chk "a forged session cookie is rejected"   401 "$(code -H 'Cookie: casa_sid=for
 chk "deep link into a tab still serves app" 200 "$(code $API/some/deep/link)"
 chk "stylesheet"                           200 "$(code $API/assets/styles.css)"
 chk "lab view module"                      200 "$(code $API/assets/lab-view.js)"
-for m in parts cameras-view money-view apps-view; do
+for m in parts cameras-view money-view apps-view thing-view; do
   chk "$m module" 200 "$(code $API/assets/$m.js)"
 done
 # Until 2026-11-26 the SPA fallback answered 200 with index.html for any
@@ -78,6 +78,30 @@ chk "rooms for admin"                      200 "$(code "${A[@]}" $API/api/v1/roo
 echo "  areas: $(echo "$R" | python3 -c "import sys,json;d=json.load(sys.stdin)['rooms'];print(', '.join(f\"{r['area']}({len(r['entities'])})\" for r in d))" 2>/dev/null | cut -c1-150)"
 [ "$MEMBER_CHECKS" = no ] && echo "  (member checks skipped: dev tokens are off, as they should be in production)"
 [ "$MEMBER_CHECKS" = yes ] && echo "  vida areas: $(curl -s "${M[@]}" $API/api/v1/rooms | python3 -c "import sys,json;d=json.load(sys.stdin);print(sum(len(r['entities']) for r in d),'entities in',len(d),'areas')" 2>/dev/null)"
+
+echo "== a thing's own page =="
+# The page behind a tile. Read-only here: every control it draws goes back out
+# through /api/v1/action, and this script performs no call against the house.
+for E in vacuum.downstairs vacuum.upstairs climate.thermostat; do
+  chk "thing/$E" 200 "$(code "${A[@]}" $API/api/v1/thing/$E)"
+done
+echo "  $(curl -s "${A[@]}" $API/api/v1/thing/vacuum.upstairs | python3 -c "
+import sys,json
+d=json.load(sys.stdin)
+print(d['name'],'|',d['headline'],'| rooms:',', '.join(f\"{r['name']}{'' if r['on_map'] else ' (off-map)'}\" for r in d['rooms']) or d['rooms_note'])" 2>/dev/null)"
+# Rooms are the point of the page: a mapping that has gone missing, or a map
+# the robot no longer has, both end as a button that silently does nothing.
+for E in vacuum.downstairs vacuum.upstairs; do
+  chk "$E has usable rooms" ok "$(curl -s "${A[@]}" $API/api/v1/thing/$E | python3 -c "
+import sys,json
+d=json.load(sys.stdin)
+r=d['rooms']
+print('ok' if r and all(x['on_map'] for x in r) else 'none' if not r else 'off-map')" 2>/dev/null)"
+done
+# A lamp has nothing more to say than on/off, and an invented entity must not
+# confirm itself by answering differently from one that is merely not shown.
+chk "a light has no detail page"           404 "$(code "${A[@]}" $API/api/v1/thing/light.living_room)"
+chk "an unknown entity is a 404"           404 "$(code "${A[@]}" $API/api/v1/thing/vacuum.nope)"
 
 echo "== cameras =="
 chk "cameras list"                         200 "$(code "${A[@]}" $API/api/v1/cameras)"

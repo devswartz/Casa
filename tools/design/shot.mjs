@@ -24,6 +24,7 @@ import { labDetailHtml, labOverviewHtml } from '../../web/assets/lab-view.js';
 import { cameraDetailHtml, camerasHtml } from '../../web/assets/cameras-view.js';
 import { moneyHtml } from '../../web/assets/money-view.js';
 import { appDetailHtml, appsHtml } from '../../web/assets/apps-view.js';
+import { climateDetailHtml, vacuumDetailHtml } from '../../web/assets/thing-view.js';
 import { svg } from '../../web/assets/icons.js';
 
 const css = readFileSync(new URL('../../web/assets/styles.css', import.meta.url), 'utf8');
@@ -39,13 +40,22 @@ const nav = (view) => `<nav class="tabs glass">${TABS.map(([k, label, icon]) =>
 /** The shell index.html provides: the view wrapper, the tab bar, the ground. */
 const page = (title, view, body) => `<!doctype html><html lang="en" data-theme="dark"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>${title}</title><style>${css}</style></head>
+<title>${title}</title><style>${
+  // Home keeps the photograph, so the backdrop has to resolve next to the
+  // file rather than at the app's own /assets path.
+  view === 'home' ? css.replace('/assets/backdrop.jpg', 'backdrop.jpg') : css
+}</style></head>
 <body data-view="${view}">
-<section id="view-${view}" class="view panelui on">${body}</section>
+<section id="view-${view}" class="view${view === 'home' ? '' : ' panelui'} on">${body}</section>
 ${nav(view)}
 </body></html>`;
 
 function render(d) {
+  // A thing's own page — `__sel` is the rooms a person has picked, which only
+  // ever exists in the browser; the capture carries it so the picked state
+  // can be reviewed too.
+  if (d.kind === 'vacuum') return ['home', vacuumDetailHtml(d, d.__sel || [])];
+  if (d.kind === 'climate') return ['home', climateDetailHtml(d)];
   if (d.panels) return ['lab', labOverviewHtml(d.panels, d.generated)];
   if (d.net) return ['money', moneyHtml(d)];
   if (d.cameras) {

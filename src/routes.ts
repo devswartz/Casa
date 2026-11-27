@@ -12,6 +12,7 @@ import { PANEL_SURFACE, labDetail, labOverview } from './lab.js';
 import { moneyOverview } from './money.js';
 import { appDetail, appsOverview } from './apps.js';
 import { signedPath, signedUrl, verify } from './sign.js';
+import { climateDetail, vacuumDetail } from './thing.js';
 
 export interface Deps {
   policy: Policy;
@@ -491,6 +492,27 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
     const p = gate(req, reply, 'chat');
     if (!p) return;
     return { ...chat.usageToday(), cap: env.chatDailyTokenCap, model: env.chatModel, enabled: chat.enabled() };
+  });
+
+  // ------------------------------------------------------------- detail ----
+  /**
+   * The page behind a tile, for the things that have more to say than on/off.
+   *
+   * Read-only: every control it offers goes back out through /api/v1/action
+   * like any other tap, so the policy, the step-up rules and the audit log
+   * are exactly the ones the Home tab already uses. A domain with no detail
+   * page is a 404, like anything else this user may not have.
+   */
+  app.get<{ Params: { id: string } }>('/api/v1/thing/:id', async (req, reply) => {
+    const p = gate(req, reply, 'home');
+    if (!p) return;
+    const id = req.params.id;
+    const s = ha.states.get(id);
+    if (!s || !canRead(policy, p.role, id).allow) return notFound(reply);
+    const domain = domainOf(id);
+    if (domain === 'vacuum') return vacuumDetail(ha, s);
+    if (domain === 'climate') return climateDetail(ha, s);
+    return notFound(reply);
   });
 
   // -------------------------------------------------------------- rooms ----

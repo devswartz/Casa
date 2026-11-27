@@ -454,3 +454,84 @@ body[data-view="apps"]{--ground:248 72%}
 .acard .pspark{height:28px}
 .acard .spark{height:28px}
 @media (min-width:520px){.agrid{grid-template-columns:repeat(2, 1fr)}}
+
+/* ================================================= a thing's own page ===
+   The page behind a Home tile. It stays on the photograph — this is still
+   the half of the app that guests see — so it is built from Home's glass,
+   radii and hues rather than Lab's opaque instrument cards. */
+.dhd.home{margin:calc(env(safe-area-inset-top) + 18px) 18px 14px}
+.dhd.home .back{color:var(--ink);opacity:.9}
+.dhd.home h2{font-size:28px}
+.dhd.home p{color:var(--ink-2);font-size:13.5px;text-shadow:0 1px 10px rgba(0,0,0,.45)}
+
+/* what it is doing, right now */
+.vhero{display:flex;align-items:center;gap:13px;margin:0 16px;padding:15px;
+  border-radius:var(--r, 24px)}
+.vhero .chip.big{width:46px;height:46px;border-radius:15px;font-size:24px;flex:none;
+  background:hsl(258 62% 55% / .3);color:hsl(258 72% 78%)}
+.vhero .chip.big.warm{background:linear-gradient(160deg,hsl(18 90% 60%),hsl(6 85% 54%));color:#fff}
+.vhero .vh{flex:1;min-width:0;display:flex;flex-direction:column;gap:3px}
+.vhero .vh b{font-size:19px;font-weight:680;letter-spacing:-.025em;line-height:1.15}
+.vhero .vh b i{font-style:normal;font-size:13px;font-weight:600;color:var(--mute);margin-left:1px}
+.vhero .vh s{text-decoration:none;font-size:12.5px;color:var(--mute)}
+.vhero .fig{flex:none;display:flex;flex-direction:column;align-items:flex-end;gap:1px}
+.vhero .fig b{font-size:22px;font-weight:700;letter-spacing:-.03em;color:var(--ink);line-height:1}
+.vhero .fig b i{font-style:normal;font-size:12px;font-weight:600;color:var(--mute);margin-left:1px}
+.vhero .fig s{text-decoration:none;font-size:10px;font-weight:600;letter-spacing:.06em;
+  text-transform:uppercase;color:var(--mute)}
+.vhero .fig.low b{color:var(--warn)}
+
+/* something is wrong with it, said plainly */
+.trouble{margin:10px 16px 0;padding:12px 14px;border-radius:var(--r, 24px);
+  box-shadow:inset 0 0 0 1px hsl(6 75% 60% / .5)}
+.trouble p{display:flex;align-items:flex-start;gap:9px;margin:0;font-size:13.5px;
+  line-height:1.4;color:var(--ink)}
+.trouble p + p{margin-top:8px}
+.trouble svg{width:18px;height:18px;flex:none;margin-top:1px;color:var(--warn)}
+
+/* the few things it can be told to do */
+.vacts{display:flex;flex-wrap:wrap;gap:8px;margin:12px 16px 0}
+.vacts button{flex:1 1 44%;display:flex;align-items:center;gap:8px;padding:12px 13px;
+  border-radius:var(--r-sm, 14px);font-size:13.5px;font-weight:640;cursor:pointer;
+  color:var(--ink);background:var(--glass);
+  backdrop-filter:blur(22px) saturate(1.9);-webkit-backdrop-filter:blur(22px) saturate(1.9);
+  box-shadow:inset 0 0 0 .75px var(--edge)}
+.vacts button svg{width:19px;height:19px;flex:none;color:var(--ink-2)}
+.vacts button:active{transform:scale(.985)}
+
+/* picking rooms: the same tile, latched rather than toggled */
+#view-home .grid.rooms{margin:0 0 12px}
+#view-home .rooms .tile.on .nm{color:#fff}
+#view-home .rooms .tile.on .chip{background:rgba(255,255,255,.22)}
+#view-home .rooms .tile.dead{opacity:.45}
+.go{display:block;width:100%;padding:15px;border-radius:var(--r-sm, 14px);text-align:center;
+  font-size:15px;font-weight:660;cursor:pointer;color:#fff;background:hsl(258 62% 52%);
+  box-shadow:0 10px 26px -14px hsl(258 62% 52%)}
+.go.off{color:var(--mute);background:var(--glass-2);box-shadow:inset 0 0 0 .75px var(--edge);
+  cursor:default}
+
+/* one-of-many settings: suction, mode, fan, preset */
+.segs{display:flex;flex-wrap:wrap;gap:7px}
+.seg{padding:9px 14px;border-radius:999px;font-size:13px;font-weight:620;cursor:pointer;
+  color:var(--ink-2);background:var(--glass-2);box-shadow:inset 0 0 0 .75px var(--edge)}
+.seg.sel{color:#09121a;background:#fff;box-shadow:none}
+
+/* a target temperature, which is two numbers in heat_cool */
+.setrow{display:flex;align-items:center;gap:12px;margin-bottom:9px;padding:11px 14px;
+  border-radius:var(--r, 24px);background:var(--glass);
+  backdrop-filter:blur(22px) saturate(1.9);-webkit-backdrop-filter:blur(22px) saturate(1.9);
+  box-shadow:inset 0 0 0 .75px var(--edge)}
+.setrow em{flex:1;font-style:normal;font-size:13px;font-weight:620;color:var(--ink-2)}
+.setrow b{min-width:62px;text-align:center;font-size:24px;font-weight:700;letter-spacing:-.03em}
+.setrow b i{font-style:normal;font-size:12px;font-weight:600;color:var(--mute)}
+.setrow button{width:40px;height:40px;border-radius:13px;display:grid;place-items:center;
+  font-size:19px;color:var(--ink);background:var(--glass-2);cursor:pointer;
+  box-shadow:inset 0 0 0 .75px var(--edge)}
+
+/* consumables: a list, in glass, where red means "replace it" */
+#view-home .rows.care{margin:0;padding:4px;background:var(--glass);
+  backdrop-filter:blur(22px) saturate(1.9);-webkit-backdrop-filter:blur(22px) saturate(1.9);
+  box-shadow:inset 0 0 0 .75px var(--edge)}
+#view-home .rows.care li.warn .rv{color:hsl(38 92% 68%)}
+#view-home .rows.care li.bad .rv{color:var(--warn)}
+#view-home .note{margin:0 2px;font-size:13px;color:var(--ink-2);line-height:1.5}

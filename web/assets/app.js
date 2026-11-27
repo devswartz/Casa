@@ -6,13 +6,19 @@
  * it renders whatever /api/v1/rooms returns, so the curated list and the
  * policy decide what exists, never this file.
  */
-import { svg } from './icons.js?v=19';
-import { labDetailHtml, labOverviewHtml } from './lab-view.js?v=19';
-import { cameraDetailHtml, camerasHtml, playerHtml } from './cameras-view.js?v=19';
-import { moneyHtml, moneyLockedHtml } from './money-view.js?v=19';
-import { appDetailHtml, appsHtml } from './apps-view.js?v=19';
+import { svg } from './icons.js?v=20';
+import { labDetailHtml, labOverviewHtml } from './lab-view.js?v=20';
+import { cameraDetailHtml, camerasHtml, playerHtml } from './cameras-view.js?v=20';
+import { moneyHtml, moneyLockedHtml } from './money-view.js?v=20';
+import { appDetailHtml, appsHtml } from './apps-view.js?v=20';
+import { detailHtml } from './thing-view.js?v=20';
 
 const S = { me: null, data: null, states: new Map(), ws: null, view: 'home', route: 'home' };
+
+/* The page behind a tile. `sel` is the set of rooms picked for a vacuum —
+   a UI intention, so it lives here and never goes to the server until the
+   person presses Clean. */
+const THING = { id: null, data: null, sel: [], err: null, timer: 0, pending: 0 };
 
 const $ = (id) => document.getElementById(id);
 const boot = (m) => { const b = $('boot-msg'); if (b) b.textContent = m; };
@@ -125,6 +131,10 @@ const ICON_HUE = {
   weekend: ['28 70%', false], outlet: ['202 85%', false], power_settings_new: ['202 85%', false],
 };
 const hueOf = (e) => ICON_HUE[e.icon] || ['38 95%', true];
+const VACUUM_WORD = {
+  docked: 'Docked', cleaning: 'Cleaning', returning: 'Heading back', paused: 'Paused',
+  error: 'Needs a hand', idle: 'Idle', unavailable: 'Offline',
+};
 
 function shortName(name, area) {
   let n = String(name).replace(/^Channel \d+ /, '');
@@ -151,7 +161,9 @@ function tile(e, area, wide) {
   const lvl = on ? levelOf(e) : null;
   let label = dead ? 'Offline' : on ? 'On' : 'Off';
   if (action) label = 'Turn off';
-  if (e.domain === 'vacuum') label = l.state === 'docked' ? 'Docked' : l.state;
+  // Guest-facing copy: `returning` and `error` are Home Assistant's words,
+  // not words anyone says. The tile opens the robot's own page anyway.
+  if (e.domain === 'vacuum') label = VACUUM_WORD[l.state] || 'Idle';
   const cls = ['tile', on ? 'on' : '', dead ? 'dead' : '', wide ? 'wide' : '',
                action ? 'act' : '', darkInk ? 'darkink' : ''].filter(Boolean).join(' ');
   // Beside the icon sits either the slider or the state word, never both: the
@@ -169,6 +181,8 @@ function tile(e, area, wide) {
 }
 
 function renderHome() {
+  // `home/<entity_id>` is a thing's own page; it owns the view while it is up.
+  if (String(S.route).includes('/')) return paintThing();
   const d = S.data;
   if (!d) return;
   const all = d.rooms.flatMap((r) => r.entities.map((e) => ({ ...e, area: r.area })));
@@ -215,7 +229,7 @@ function renderHome() {
       <button class="hc lights" data-act="alloff" type="button">
         <span class="chip">${svg('lightbulb')}</span><b>All off</b><s>Lights</s></button>
     </div>
-    ${climate ? `<section class="climate glass">
+    ${climate ? `<section class="climate glass" data-thing="${esc(climate.entity_id)}">
       <span class="chip warm">${svg('thermostat')}</span>
       <span class="ct"><b>${now != null ? Math.round(now) : '—'}<i>°F</i></b>
         <s>${esc(climateLabel(cTemp, live(climate).state))}</s></span>
@@ -240,6 +254,137 @@ function renderHome() {
   $('view-home').dataset.climate = climate ? climate.entity_id : '';
 }
 
+/* ------------------------------------------------------------- a thing --
+ *
+ * The page behind a tile, for the two domains that have more to say than
+ * on/off. It is a route (`home/<entity_id>`), not an overlay, so the phone's
+ * back gesture leaves it the way it leaves a Lab panel.
+ *
+ * Everything it shows is shaped by /api/v1/thing/:id. Everything it does goes
+ * back out through act() — the same policy, step-up and audit path as a tap
+ * on the Home screen.
+ */
+function paintThing() {
+  const el = $('view-home');
+  if (THING.err) { el.innerHTML = `<p class="empty">${esc(THING.err)}</p>`; return; }
+  el.innerHTML = detailHtml(THING.data, THING.sel);
+}
+
+async function renderThing(id) {
+  if (THING.id !== id) { THING.id = id; THING.data = null; THING.sel = []; }
+  THING.err = null;
+  paintThing();
+  try {
+    const d = await apiJson('/api/v1/thing/' + encodeURIComponent(id));
+    if (THING.id !== id) return;                    // navigated away mid-fetch
+    THING.data = d;
+    // Drop a room that has gone (a remapped vacuum) rather than cleaning it.
+    if (d.kind === 'vacuum') {
+      const live = new Set(d.rooms.map((r) => r.area_id));
+      THING.sel = THING.sel.filter((a) => live.has(a));
+    }
+  } catch (err) {
+    THING.err = /404/.test(err.message) ? 'That is not something you can open.' : err.message;
+  }
+  if (S.view === 'home' && THING.id === id) paintThing();
+
+  // A robot part way through a room changes every few seconds; a thermostat
+  // does not. Both are cheap, and the page is only up while it is looked at.
+  clearInterval(THING.timer);
+  THING.timer = setInterval(() => {
+    if (S.view !== 'home' || !THING.id || document.hidden) return;
+    refreshThing();
+  }, THING.data?.busy ? 10_000 : 30_000);
+}
+
+/** Re-read the open page without blanking it. */
+async function refreshThing() {
+  const id = THING.id;
+  if (!id) return;
+  clearTimeout(THING.pending);
+  try {
+    const d = await apiJson('/api/v1/thing/' + encodeURIComponent(id));
+    if (THING.id !== id || S.view !== 'home') return;
+    THING.data = d;
+    paintThing();
+  } catch { /* the periodic timer will try again */ }
+}
+
+/** Taps inside a thing's page. */
+async function thingClick(ev) {
+  const d = THING.data;
+  if (!d) return;
+  const id = d.entity_id;
+
+  const room = ev.target.closest('[data-room]');
+  if (room) {
+    const a = room.dataset.room;
+    THING.sel = THING.sel.includes(a) ? THING.sel.filter((x) => x !== a) : [...THING.sel, a];
+    paintThing();
+    return;
+  }
+  if (ev.target.closest('[data-clean]')) {
+    if (!THING.sel.length) return;
+    const names = d.rooms.filter((r) => THING.sel.includes(r.area_id)).map((r) => r.name);
+    const ok = await act(id, 'clean_area', { cleaning_area_id: [...THING.sel] });
+    if (ok) {
+      banner(names.length === 1 ? `Off to the ${names[0].toLowerCase()}.` : `Off to clean ${names.length} rooms.`, 'ok');
+      THING.sel = [];
+      setTimeout(refreshThing, 2500);
+    }
+    return;
+  }
+  const vac = ev.target.closest('[data-vac]');
+  if (vac) {
+    const service = vac.dataset.vac;
+    if (await act(id, service)) setTimeout(refreshThing, 2000);
+    return;
+  }
+  /* One-of-many settings. The chosen chip latches NOW and the re-read is the
+     real answer, because the robot is polled: a suction change took 25
+     seconds to come back through Home Assistant, and a chip that springs
+     back to the old value in the meantime looks like a failed tap. */
+  const pick = [
+    ['fan', 'set_fan_speed', 'fan_speed', 'fan_speed'],
+    ['mode', 'set_hvac_mode', 'hvac_mode', 'mode'],
+    ['fanmode', 'set_fan_mode', 'fan_mode', 'fan_mode'],
+    ['preset', 'set_preset_mode', 'preset_mode', 'preset'],
+  ].map(([attr, service, arg, field]) => [ev.target.closest(`[data-${attr}]`), attr, service, arg, field])
+    .find(([el]) => el);
+  if (pick) {
+    const [el, attr, service, arg, field] = pick;
+    const chosen = el.dataset[attr];
+    const was = d[field];
+    d[field] = chosen;
+    paintThing();
+    if (await act(id, service, { [arg]: chosen })) setTimeout(refreshThing, 4000);
+    else { d[field] = was; paintThing(); }
+    return;
+  }
+
+  const temp = ev.target.closest('[data-temp]');
+  if (temp && d.kind === 'climate') {
+    const [which, byRaw] = temp.dataset.temp.split(':');
+    const by = Number(byRaw);
+    const t = d.target;
+    const clamp = (v) => Math.max(t.min, Math.min(t.max, v));
+    // heat_cool keeps the pair in low/high and leaves `temperature` null, so
+    // both ends must be sent together or HA rejects the call.
+    const data = t.kind === 'range'
+      ? {
+        target_temp_low: clamp(Math.round(t.low) + (which === 'low' ? by : 0)),
+        target_temp_high: clamp(Math.round(t.high) + (which === 'high' ? by : 0)),
+      }
+      : { temperature: clamp(Math.round(t.value ?? 70) + by) };
+    if (t.kind === 'range' && data.target_temp_low >= data.target_temp_high) return;
+    // Move the number now; the refresh a moment later is the real answer.
+    if (t.kind === 'range') { t.low = data.target_temp_low; t.high = data.target_temp_high; }
+    else t.value = data.temperature;
+    paintThing();
+    if (await act(id, 'set_temperature', data)) setTimeout(refreshThing, 1500);
+  }
+}
+
 function climateLabel(attrs, state) {
   if (state === 'off') return 'Off';
   const a = attrs.hvac_action;
@@ -253,8 +398,15 @@ function climateLabel(attrs, state) {
 function wire() {
   $('view-home').addEventListener('click', async (ev) => {
     if (ev.target.closest('[data-signout]')) return logout();
+    if (ev.target.closest('[data-back]')) return history.back();
+    // A thing's own page is a different set of controls entirely.
+    if (String(S.route).includes('/')) return thingClick(ev);
     const hc = ev.target.closest('[data-act]');
     if (hc) return houseAction(hc.dataset.act);
+    // The climate card opens its page; its +/− steppers are handled above and
+    // never reach here, so the two do not fight over the same tap.
+    const thing = ev.target.closest('[data-thing]');
+    if (thing) { location.hash = 'home/' + thing.dataset.thing; return; }
     if (ev.target.closest('.lvl')) return;   // the slider owns its own taps
     const t = ev.target.closest('.tile');
     if (!t || t.dataset.dragged === '1') return;
@@ -327,7 +479,10 @@ async function tileAction(t) {
     });
   }
   if (domain === 'script' || domain === 'scene') { if (await act(id, 'turn_on')) banner(`${friendly(id)} — done.`, 'ok'); return; }
-  if (domain === 'vacuum') return act(id, on ? 'return_to_base' : 'start');
+  // A vacuum opens its page instead of toggling: "docked" is not the useful
+  // thing to know about it, and one tap should not send it off round the
+  // whole house when the room you meant is one of nine.
+  if (domain === 'vacuum') { location.hash = 'home/' + id; return; }
   if (domain === 'media_player') return act(id, 'media_play_pause');
   await act(id, on ? 'turn_off' : 'turn_on');
 }
@@ -387,6 +542,13 @@ function openStream() {
     const m = JSON.parse(ev.data);
     if (m.type === 'snapshot') for (const s of m.states) S.states.set(s.entity_id, s);
     else if (m.type === 'state') S.states.set(m.state.entity_id, m.state);
+    // A thing's page is built server-side from its whole machine — the dock,
+    // the consumables, the current room — so a change to it is a re-read, not
+    // a repaint. Debounced, because a vacuum setting off fires several.
+    if (THING.id && m.type === 'state' && m.state.entity_id === THING.id) {
+      clearTimeout(THING.pending);
+      THING.pending = setTimeout(refreshThing, 1200);
+    }
     // Coalesce: HA can burst a dozen changes when a scene runs.
     clearTimeout(pending);
     pending = setTimeout(() => { if (S.view === 'home') renderHome(); }, 120);
@@ -643,7 +805,8 @@ function show_(route, push = true) {
   // Lab turns the photograph off — see the lab block in styles.css.
   document.body.dataset.view = view;
   renderTabs();
-  if (view === 'home') renderHome();
+  if (view !== 'home' || !sub) { clearInterval(THING.timer); THING.id = null; THING.data = null; THING.sel = []; }
+  if (view === 'home') { if (sub) renderThing(sub); else renderHome(); }
   else if (view === 'lab') renderLab(sub || null);
   else if (view === 'cameras') renderCameras(sub || null);
   else if (view === 'money') renderMoney();
