@@ -60,10 +60,19 @@ test('member cannot reach finance, metrics or the audit log', () => {
   }
 });
 
-test('admin reaches finance, and only behind a step-up', () => {
+test('admin reaches finance with the ordinary session, no second passkey', () => {
+  // Changed 2026-11-27 at Devon's instruction. Signing in IS a passkey; the
+  // surface step-up on top of it was the thing he did not want. If this is
+  // ever reinstated, flip the assertion here first and let the config follow.
   const d = canSurface(policy, 'admin', 'finance');
   assert.equal(d.allow, true);
-  assert.equal(d.stepup, true, 'finance must demand a fresh assertion');
+  assert.equal(d.stepup ?? false, false, 'Money must not demand a second passkey');
+});
+
+test('no SURFACE demands a step-up any more — only entities do', () => {
+  for (const surface of Object.keys(policy.surfaces)) {
+    assert.equal(canSurface(policy, 'admin', surface).stepup ?? false, false, surface);
+  }
 });
 
 test('every lock and the garage demand a step-up, for both roles', () => {

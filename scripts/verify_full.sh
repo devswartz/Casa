@@ -152,14 +152,18 @@ if PID_KEY="$PID_KEY" bash /tmp/cookie_login.sh >/dev/null 2>&1 && [ -s /tmp/cas
   # reason the client sends X-Casa on every mutating request.
   chk "cookie POST without X-Casa is refused" 403 "$(code "${CJ[@]}" -X POST -H 'Content-Type: application/json' -d '{"token":"nope"}' $PUB/api/v1/devices)"
   chk "cookie POST with X-Casa reaches it"    400 "$(code "${CJ[@]}" -X POST -H 'X-Casa: 1' -H 'Content-Type: application/json' -d '{"token":"nope"}' $PUB/api/v1/devices)"
-  # The whole point: a long session buys convenience for reads and NOTHING for
-  # anything behind step-up. Proved by ageing this session's ceremony and
-  # watching a step-up surface refuse it.
+  # A long session is convenience for READS. Since 2026-11-27 that includes
+  # Money, at Devon's instruction: signing in is already a passkey, and he did
+  # not want a second one for balances. So an aged ceremony must now read both
+  # the house AND Money.
   #
-  # It is proved on `finance`, a READ, and never on a lock. A verification
-  # script must not contain a lock/garage/alarm service call — the first
-  # version of this check did, and only the fact that `lock.front_door` is not
-  # a real entity here stopped it from locking the front door on every run.
+  # What a long session must still buy NOTHING for is the physical-security
+  # entities. That cannot be proved here by doing it — a verification script
+  # must contain no lock/garage/alarm service call, ever, not even one it
+  # expects to be refused (the first version of this check did, and only the
+  # fact that `lock.front_door` is not a real entity here stopped it from
+  # unlocking the front door on every run). It is proved instead by the flag
+  # the UI itself keys off, plus the unit tests that run in every build.
   SID=$(awk '/casa_sid/{print $7}' /tmp/casa_jar.txt)
   python3 - "$SID" <<'PY' >/dev/null
 import sqlite3, sys
@@ -167,9 +171,17 @@ c = sqlite3.connect("/opt/casa/data/casa.db")
 c.execute("UPDATE sessions SET auth_time = auth_time - 900 WHERE id = ?", (sys.argv[1],))
 c.commit()
 PY
-  docker compose restart api >/dev/null 2>&1; sleep 6   # drop the 15-min surface grant
+  docker compose restart api >/dev/null 2>&1; sleep 6
   chk "an aged session still reads the house"  200 "$(code "${CJ[@]}" $PUB/api/v1/rooms)"
-  chk "an aged session is refused by Money"    403 "$(code "${CJ[@]}" $PUB/api/v1/finance/overview)"
+  chk "an aged session reads Money too, now"   200 "$(code "${CJ[@]}" $PUB/api/v1/finance/overview)"
+  LOCKFLAG=$(curl -s "${CJ[@]}" $PUB/api/v1/rooms | python3 -c "
+import sys,json
+e=[x for r in json.load(sys.stdin)['rooms'] for x in r['entities']]
+locks=[x for x in e if x['entity_id'].startswith('lock.')]
+lights=[x for x in e if x['entity_id'].startswith('light.')]
+print('yes' if locks and all(x['step_up_required'] for x in locks)
+      and all(not x['step_up_required'] for x in lights) else 'no')" 2>/dev/null)
+  chk "locks still ask for a passkey, Money does not" yes "$LOCKFLAG"
 else
   echo "  (skipped: could not complete the cookie sign-in)"
 fi
