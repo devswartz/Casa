@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import YAML from 'yaml';
 import {
-  canRead, canWrite, canSurface, stepUpRequired,
+  assistantNever, canRead, canWrite, canSurface, stepUpRequired,
   filterStates, validatePolicy, domainOf,
 } from '../dist/policy.js';
 
@@ -75,18 +75,50 @@ test('no SURFACE demands a step-up any more — only entities do', () => {
   }
 });
 
-test('every lock and the garage demand a step-up, for both roles', () => {
+test('the doors need no second passkey, and are still reachable', () => {
+  // Changed 2026-11-27 at Devon's instruction, along with Money. The test
+  // states the intent and the config follows it, not the other way round.
+  // The UI still confirms every open and every unlock; what went is the
+  // ceremony on top of the session.
   for (const id of [...LOCKS, GARAGE]) {
-    assert.equal(stepUpRequired(policy, id), true, id);
+    assert.equal(stepUpRequired(policy, id), false, id);
   }
   for (const id of LOCKS) {
     const admin = canWrite(policy, 'admin', id);
     assert.equal(admin.allow, true);
-    assert.equal(admin.stepup, true, `admin must still step up for ${id}`);
-    const member = canWrite(policy, 'member', id);
-    assert.equal(member.allow, true);
-    assert.equal(member.stepup, true, `member must still step up for ${id}`);
+    assert.equal(admin.stepup, false, `${id} must not demand a second passkey`);
+    // member keeps the locks she already had, now without the ceremony.
+    assert.equal(canWrite(policy, 'member', id).allow, true, id);
   }
+});
+
+test('the assistant may never touch a door, passkey or no passkey', () => {
+  // The guard in chat.ts used to ask stepUpRequired(). When the doors left
+  // the step-up list on 2026-11-27 that would have silently made them
+  // callable by the model. These are two different questions and two
+  // different lists; this test is what keeps them from merging again.
+  for (const id of [...LOCKS, GARAGE, 'switch.rack_power', 'alarm_control_panel.house']) {
+    assert.equal(assistantNever(policy, id), true, id);
+  }
+  for (const id of ['light.living_room', 'vacuum.downstairs', 'climate.thermostat']) {
+    assert.equal(assistantNever(policy, id), false, id);
+  }
+  // And the human's own path is unaffected by that list.
+  assert.equal(canWrite(policy, 'admin', GARAGE).allow, true);
+});
+
+test('a policy with no assistant_never list is invalid', () => {
+  const { assistant_never: _gone, ...without } = policy;
+  assert.ok(validatePolicy(without).some((p) => p.includes('assistant_never')),
+    'an empty list must fail the build, not default to "anything goes"');
+});
+
+test('rack power is the last thing standing behind a fresh ceremony', () => {
+  // If this list ever empties, the step-up path stops being exercised at all
+  // and will rot. It is deliberately not the doors any more.
+  const gated = (policy.stepup || []).filter((p) => !p.startsWith('alarm_control_panel'));
+  assert.deepEqual(gated, ['switch.rack_power']);
+  assert.equal(stepUpRequired(policy, 'switch.rack_power'), true);
 });
 
 test('member sees both exterior cameras and nothing else camera-shaped', () => {

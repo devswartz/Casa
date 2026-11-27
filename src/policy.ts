@@ -18,6 +18,8 @@ export interface Policy {
   version: number;
   surfaces: Record<string, SurfaceRule>;
   stepup: string[];
+  /** Never callable by the assistant, whatever the caller may do by hand. */
+  assistant_never: string[];
   roles: Record<string, RolePolicy>;
 }
 
@@ -41,6 +43,19 @@ export function domainOf(entityId: string): string {
 /** True when this entity may only be acted on behind a fresh assertion. */
 export function stepUpRequired(policy: Policy, entityId: string): boolean {
   return matchesAny(entityId, policy.stepup);
+}
+
+/**
+ * True when the assistant must not call this entity itself.
+ *
+ * Deliberately NOT `stepUpRequired`. Those two were the same list until
+ * 2026-11-27, so relaxing the human's own re-authentication would have
+ * widened the model's reach at the same time — a person deciding they do not
+ * want to tap a passkey for their own front door is not a decision to let an
+ * LLM open it.
+ */
+export function assistantNever(policy: Policy, entityId: string): boolean {
+  return matchesAny(entityId, policy.assistant_never ?? []);
 }
 
 function rulesFor(policy: Policy, role: string): RolePolicy | undefined {
@@ -112,6 +127,11 @@ export function validatePolicy(policy: Policy): string[] {
   const problems: string[] = [];
   if (typeof policy.version !== 'number') problems.push('version must be a number');
   if (!policy.roles || Object.keys(policy.roles).length === 0) problems.push('no roles defined');
+  // A missing list here reads as "the model may call anything", which is the
+  // one direction this file must never fail in silently.
+  if (!Array.isArray(policy.assistant_never) || policy.assistant_never.length === 0) {
+    problems.push('assistant_never must list the entities the assistant may never call');
+  }
   for (const [name, rp] of Object.entries(policy.roles ?? {})) {
     if (!rp.ha?.allow_domains?.length) problems.push(`role ${name}: no allow_domains`);
     for (const d of rp.ha?.write_domains ?? []) {

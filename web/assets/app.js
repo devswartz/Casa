@@ -473,7 +473,7 @@ async function tileAction(t) {
   if (t.dataset.secure) {
     return confirmSheet({
       title: `${on ? 'Turn off' : 'Turn on'} ${friendly(id)}?`,
-      body: 'This is a physical-security control. It is confirmed every time, then checked against your passkey.',
+      body: 'This one is confirmed every time, then checked against your passkey.',
       yes: on ? 'Turn off' : 'Turn on',
       onYes: () => act(id, on ? 'turn_off' : 'turn_on'),
     });
@@ -494,7 +494,7 @@ async function houseAction(kind) {
     const open = h.garage && ON.has(live({ entity_id: h.garage, state: '' }).state);
     return confirmSheet({
       title: open ? 'Close the garage?' : 'Open the garage?',
-      body: 'The garage is confirmed every time, then checked against your passkey.',
+      body: 'The garage is always confirmed before it moves.',
       yes: open ? 'Close' : 'Open',
       onYes: () => act(h.garage, open ? 'close_cover' : 'open_cover'),
     });
@@ -504,13 +504,13 @@ async function houseAction(kind) {
     const anyUnlocked = ids.some((id) => live({ entity_id: id, state: '' }).state !== 'locked');
     if (anyUnlocked) {
       return confirmSheet({
-        title: 'Lock the house?', body: 'Locks both doors. Checked against your passkey.',
+        title: 'Lock the house?', body: 'Locks the front and back doors.',
         yes: 'Lock up', onYes: () => act(h.lockUp, 'turn_on'),
       });
     }
     return confirmSheet({
       title: 'Unlock both doors?',
-      body: 'Unlocking is confirmed every time, then checked against your passkey.',
+      body: 'Both doors will unlock. This is always confirmed first.',
       yes: 'Unlock', onYes: async () => { for (const id of ids) await act(id, 'unlock'); },
     });
   }

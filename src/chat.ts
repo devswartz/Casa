@@ -3,7 +3,7 @@ import Database from 'better-sqlite3';
 import { join } from 'node:path';
 import { env } from './config.js';
 import type { Policy } from './policy.js';
-import { canRead, canSurface, canWrite, domainOf, stepUpRequired, filterStates } from './policy.js';
+import { assistantNever, canRead, canSurface, canWrite, domainOf, filterStates } from './policy.js';
 import type { Principal } from './auth.js';
 import type { Audit } from './audit.js';
 import type { HaClient } from './ha.js';
@@ -279,7 +279,11 @@ export class Chat {
       }
       case 'call_service': {
         const id = String(input.entity_id ?? '');
-        if (stepUpRequired(deps.policy, id)) {
+        // `assistant_never`, NOT the step-up list: the two were the same
+        // until the doors left step-up, and borrowing it would have handed
+        // the model a front door the moment a person stopped wanting to tap
+        // a passkey for their own.
+        if (assistantNever(deps.policy, id)) {
           log('deny', id, 'physical-security entity is not callable from chat');
           return {
             error: 'confirmation_required',

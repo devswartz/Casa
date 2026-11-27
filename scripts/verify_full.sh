@@ -174,17 +174,25 @@ PY
   docker compose restart api >/dev/null 2>&1; sleep 6
   chk "an aged session still reads the house"  200 "$(code "${CJ[@]}" $PUB/api/v1/rooms)"
   chk "an aged session reads Money too, now"   200 "$(code "${CJ[@]}" $PUB/api/v1/finance/overview)"
-  LOCKFLAG=$(curl -s "${CJ[@]}" $PUB/api/v1/rooms | python3 -c "
+  # Since 2026-11-27 NOTHING in the house asks for a second passkey: the doors
+  # came out of step-up on Devon's instruction, so an aged session operates
+  # them (after the app's own confirmation sheet, which is not a policy
+  # matter). The flag must say so, or the UI will demand a ceremony that the
+  # server no longer wants and the tap will dead-end.
+  DOORFLAG=$(curl -s "${CJ[@]}" $PUB/api/v1/rooms | python3 -c "
 import sys,json
 e=[x for r in json.load(sys.stdin)['rooms'] for x in r['entities']]
-locks=[x for x in e if x['entity_id'].startswith('lock.')]
-lights=[x for x in e if x['entity_id'].startswith('light.')]
-print('yes' if locks and all(x['step_up_required'] for x in locks)
-      and all(not x['step_up_required'] for x in lights) else 'no')" 2>/dev/null)
-  chk "locks still ask for a passkey, Money does not" yes "$LOCKFLAG"
+doors=[x for x in e if x['entity_id'].startswith('lock.') or x['entity_id'].startswith('cover.')]
+print('yes' if doors and not any(x['step_up_required'] for x in doors) else 'no')" 2>/dev/null)
+  chk "no door asks for a passkey any more"    yes "$DOORFLAG"
 else
   echo "  (skipped: could not complete the cookie sign-in)"
 fi
+
+# The ceremony still exists for the one thing that kept it. This is a READ of
+# the flag the UI keys off — `switch.rack_power` cuts mains to the rack and is
+# never called from a script.
+chk "rack power still flagged for a passkey" true "$(curl -s "${A[@]}" $API/api/v1/states/switch.rack_power | python3 -c "import sys,json;print(str(json.load(sys.stdin).get('step_up_required')).lower())" 2>/dev/null)"
 
 echo "== apps =="
 chk "apps overview"                        200 "$(code "${A[@]}" $API/api/v1/apps)"

@@ -32,8 +32,9 @@ without replacing Home Assistant.
 `config/policy.yaml` is the only place authorization lives. A denied read is a
 **404, never a 403** — a 403 confirms the thing exists. The HA WebSocket is
 subscribed **once** and filtered per user inside this process; the raw stream is
-never fanned out to browsers. Locks, the garage and alarms always require a
-fresh passkey ceremony, for every role.
+never fanned out to browsers. The doors are confirmed in the UI every time but
+need no second passkey (Devon, 2026-11-27); an alarm, if one is ever added,
+and rack power still demand a fresh ceremony for every role.
 
 Change the policy and the build will tell you if you broke it:
 
