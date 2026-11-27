@@ -17,6 +17,9 @@ services:
       # exactly how a stale value silently survived an .env edit.
     volumes:
       - ./data:/data
+      # The nightly clip archive on the DAS, by way of CT117's own mp0 bind.
+      # Read-only on both hops: casa browses this, it never writes it.
+      - /archive:/archive:ro
     ports:
       - "3200:8080"
 

@@ -90,6 +90,31 @@ export const frigate = {
     `${env.frigateUrl}/api/${encodeURIComponent(camera)}?fps=${fps}&h=${height}&bbox=0&timestamp=0&zones=0&motion=0&regions=0`,
   eventSnapshotUrl: (id: string) => `${env.frigateUrl}/api/events/${encodeURIComponent(id)}/snapshot.jpg?h=480`,
   eventClipUrl: (id: string) => `${env.frigateUrl}/api/events/${encodeURIComponent(id)}/clip.mp4`,
+
+  /* ---- the continuous recording, for as long as Frigate still has it ---- */
+
+  /**
+   * Every retained segment in a window, with real epoch bounds.
+   *
+   * `after`/`before` are not optional in practice: without them Frigate
+   * returns only the LAST HOUR, which looked exactly like "the archive only
+   * has an hour in it". Three days covers a two-day retention and its edges.
+   */
+  async recordings(camera: string, hours = 72): Promise<Array<{ start_time: number; end_time: number; motion?: number }>> {
+    const now = Math.floor(Date.now() / 1000);
+    const q = `after=${now - hours * 3600}&before=${now}`;
+    return getJson(`${env.frigateUrl}/api/${encodeURIComponent(camera)}/recordings?${q}`);
+  },
+  /**
+   * HLS for a time range. The playlist's segment URIs are RELATIVE, so a
+   * proxy that keeps the same path prefix needs to rewrite nothing — which is
+   * why the footage routes are shaped `.../:start/:end/:file`.
+   */
+  vodUrl: (camera: string, start: number, end: number, file = 'index.m3u8') =>
+    `${env.frigateUrl}/vod/${encodeURIComponent(camera)}/start/${start}/end/${end}/${encodeURIComponent(file)}`,
+  /** A plain mp4 of a range, for browsers with no native HLS. */
+  rangeClipUrl: (camera: string, start: number, end: number) =>
+    `${env.frigateUrl}/api/${encodeURIComponent(camera)}/start/${start}/end/${end}/clip.mp4`,
 };
 
 // --------------------------------------------------------------- Jellyfin ---

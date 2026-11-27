@@ -13,12 +13,13 @@
     "mint": "node dist/mint.js"
   },
   "dependencies": {
+    "@anthropic-ai/sdk": "^1.14.0",
     "better-sqlite3": "^11.0.0",
     "fastify": "^5.0.0",
     "jose": "^5.0.0",
+    "sharp": "^0.35.5",
     "ws": "^8.0.0",
-    "yaml": "^2.0.0",
-    "@anthropic-ai/sdk": "^1.14.0"
+    "yaml": "^2.0.0"
   },
   "devDependencies": {
     "@types/better-sqlite3": "^7.0.0",

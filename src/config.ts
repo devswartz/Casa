@@ -65,6 +65,11 @@ export const env = {
   apnsSandbox: (process.env.CASA_APNS_SANDBOX ?? 'false') === 'true',
 
   webRoot: process.env.CASA_WEB_ROOT ?? '/app/web',
+
+  /** Where CT106's nightly clip archive is mounted, read-only. */
+  archiveDir: process.env.CASA_ARCHIVE_DIR ?? '/archive',
+  /** The house's own clock. Frigate buckets recordings by LOCAL day and hour. */
+  tz: process.env.CASA_TZ ?? 'America/Chicago',
 };
 
 export function loadPolicy(path = env.policyPath): Policy {

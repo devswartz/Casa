@@ -71,7 +71,11 @@ const filterBar = (filter) => `<div class="pills">${LABELS.map(([k, label]) =>
 export function camerasHtml({ cameras, clips, filter }) {
   return `<div class="cams">${cameras.map((c) => liveTile(c, cameras.length === 1)).join('')}</div>
     ${filterBar(filter)}
-    ${clipList(clips, true)}`;
+    ${clipList(clips, true)}
+    <button class="olderlink" data-older="1" type="button">
+      ${svg('schedule')}<span><b>Older recordings</b>
+      <s>Archived clips, and the continuous footage Frigate still has</s></span>
+      ${svg('chevron_right')}</button>`;
 }
 
 export function cameraDetailHtml({ camera, cameras, clips, filter }) {
@@ -82,6 +86,79 @@ export function cameraDetailHtml({ camera, cameras, clips, filter }) {
     + `<div class="cams">${liveTile(c, true)}</div>`
     + filterBar(filter)
     + clipList(clips, false);
+}
+
+/* ----------------------------------------------------- older recordings --
+ *
+ * Two stores behind one page. CLIPS are the nightly archive on the DAS and go
+ * back months; FOOTAGE is the continuous recording, which only exists for as
+ * long as Frigate keeps it. The page says which is which rather than pretending
+ * one list covers both.
+ */
+const dayLabel = (day) => {
+  const [y, m, d] = day.split('-').map(Number);
+  const dt = new Date(y, m - 1, d);
+  const today = new Date(); today.setHours(0, 0, 0, 0);
+  const diff = Math.round((today - dt) / 86400000);
+  if (diff === 0) return 'Today';
+  if (diff === 1) return 'Yesterday';
+  return dt.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' });
+};
+
+const hourLabel = (h) => {
+  const n = Number(h);
+  const am = n < 12 ? 'am' : 'pm';
+  return `${((n + 11) % 12) + 1}${am}`;
+};
+
+const mins = (s) => (s >= 3540 ? 'full hour' : `${Math.round(s / 60)} min`);
+
+export function olderHtml({ mode, camera, cameras, day, archive, footage, items, loading }) {
+  const cams = cameras.map((c) => `<button class="pill${c.name === camera ? ' on' : ''}"
+      data-older-cam="${esc(c.name)}" type="button">${esc(prettyCam(c.name))}</button>`).join('');
+  const days = mode === 'clips'
+    ? (archive || []).map((d) => ({ day: d.day, sub: `${d.clips} clip${d.clips === 1 ? '' : 's'}` }))
+    : (footage || []).map((d) => ({ day: d.day, sub: `${d.hours.length} hour${d.hours.length === 1 ? '' : 's'}` }));
+
+  const body = loading ? '<p class="empty">loading…</p>'
+    : !days.length ? `<p class="empty">${mode === 'clips'
+        ? 'Nothing archived for this camera yet.'
+        : 'Frigate keeps about two days of continuous recording, and none of it is here yet.'}</p>`
+    : `<div class="daylist">${days.map((d) => `<button class="dayrow${d.day === day ? ' on' : ''}"
+          data-older-day="${esc(d.day)}" type="button">
+          <b>${esc(dayLabel(d.day))}</b><s>${esc(d.sub)}</s>${svg('chevron_right')}</button>
+        ${d.day === day ? `<div class="daybody">${
+          mode === 'clips' ? clipGrid(items) : hourGrid(items)}</div>` : ''}`).join('')}</div>`;
+
+  return detailHead('Older recordings', mode === 'clips'
+    ? 'Event clips kept on the archive drive, long after Frigate drops them.'
+    : 'The continuous recording — everything, not just events — for as long as Frigate holds it.', 'Cameras')
+    + `<div class="pills">
+        <button class="pill${mode === 'clips' ? ' on' : ''}" data-older-mode="clips" type="button">Clips</button>
+        <button class="pill${mode === 'footage' ? ' on' : ''}" data-older-mode="footage" type="button">Footage</button>
+      </div>
+      <div class="pills">${cams}</div>`
+    + body;
+}
+
+function clipGrid(items) {
+  if (!items) return '<p class="empty">loading…</p>';
+  if (!items.length) return '<p class="empty">No clips that day.</p>';
+  return `<div class="arcgrid">${items.map((c) => `<button class="arcclip"
+      data-clip="${esc(c.id)}" data-src="${esc(c.clip)}"
+      data-title="${esc(`${c.label} · ${c.time}`)}" type="button">
+      <img src="${esc(c.thumbnail)}" alt="" loading="lazy">
+      <span><b>${esc(c.time.slice(0, 5))}</b><s>${esc(c.label)}</s></span>
+    </button>`).join('')}</div>`;
+}
+
+function hourGrid(hours) {
+  if (!hours) return '<p class="empty">loading…</p>';
+  if (!hours.length) return '<p class="empty">Nothing recorded that day.</p>';
+  return `<div class="hourgrid">${hours.map((h) => `<button class="hourcell"
+      data-hour-start="${h.start}" data-hour-end="${h.end}"
+      data-title="${esc(hourLabel(h.hour))}" type="button">
+      <b>${esc(hourLabel(h.hour))}</b><s>${esc(mins(h.seconds))}</s></button>`).join('')}</div>`;
 }
 
 /**

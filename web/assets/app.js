@@ -8,7 +8,7 @@
  */
 import { svg } from './icons.js?v=20';
 import { labDetailHtml, labOverviewHtml } from './lab-view.js?v=20';
-import { cameraDetailHtml, camerasHtml, liveHtml, playerHtml } from './cameras-view.js?v=20';
+import { cameraDetailHtml, camerasHtml, liveHtml, olderHtml, playerHtml } from './cameras-view.js?v=20';
 import { moneyHtml, moneyLockedHtml } from './money-view.js?v=20';
 import { appDetailHtml, appsHtml } from './apps-view.js?v=20';
 import { detailHtml } from './thing-view.js?v=20';
@@ -637,7 +637,11 @@ async function renderLab(key = null) {
  * fail the signature, which is the kind of bug that only shows up live.
  */
 const CAM = { list: null, clips: [], filter: 'all', key: null, timer: 0, err: null,
-              live: null, quality: 'high', wake: null };
+              live: null, quality: 'high', wake: null,
+              /* the `older` page: which store, which camera, which day, and
+                 that day's contents once fetched */
+              older: { mode: 'clips', camera: null, day: null, archive: null, footage: null,
+                       items: null, loading: false } };
 
 async function loadClips() {
   const q = new URLSearchParams({ limit: '40' });
@@ -662,6 +666,7 @@ async function renderCameras(key = null) {
   const paint = () => {
     if (CAM.err) { el.innerHTML = `<p class="empty">${esc(CAM.err)}</p>`; return; }
     if (!CAM.list) { el.innerHTML = '<p class="empty">loading…</p>'; return; }
+    if (key === 'older') { el.innerHTML = olderHtml({ ...CAM.older, cameras: CAM.list }); return; }
     el.innerHTML = key
       ? cameraDetailHtml({ camera: key, cameras: CAM.list, clips: CAM.clips, filter: CAM.filter })
       : camerasHtml({ cameras: CAM.list, clips: CAM.clips, filter: CAM.filter });
@@ -677,6 +682,8 @@ async function renderCameras(key = null) {
       paint();
       return;
     }
+    if (ev.target.closest('[data-older]')) { location.hash = 'cameras/older'; return; }
+    if (key === 'older' && await olderClick(ev)) return;
     const clip = ev.target.closest('[data-clip]');
     if (clip && clip.dataset.src) { openPlayer(clip.dataset.title, clip.dataset.src); return; }
     // The play badge opens the moving picture; the rest of the tile opens
@@ -691,11 +698,97 @@ async function renderCameras(key = null) {
   try {
     CAM.err = null;
     if (!CAM.list) CAM.list = await apiJson('/api/v1/cameras');
-    await loadClips();
+    if (key === 'older') { paint(); await loadOlder(); }
+    else await loadClips();
   } catch (err) {
     CAM.err = err.message;
   }
   if (S.view === 'cameras' && CAM.key === key) paint();
+}
+
+/* ------------------------------------------------------ older recordings --
+ *
+ * Two stores, one page: the clip archive on the DAS (months of events) and
+ * the continuous recording Frigate still holds (about two days of
+ * everything). Both are plain authenticated routes — a same-origin <video>
+ * sends the session cookie itself, and an HLS playlist's segment URIs are
+ * relative, so a signed URL could not survive them anyway.
+ */
+async function loadOlder() {
+  const o = CAM.older;
+  if (!o.camera) o.camera = CAM.list?.[0]?.name ?? null;
+  if (!o.camera) return;
+  o.loading = true;
+  try {
+    if (o.mode === 'clips' && !o.archive) {
+      const all = await apiJson('/api/v1/archive');
+      o.archive = (all.find((a) => a.camera === o.camera) || {}).days || [];
+    }
+    if (o.mode === 'footage' && !o.footage) {
+      o.footage = await apiJson('/api/v1/footage/' + encodeURIComponent(o.camera));
+    }
+  } finally {
+    o.loading = false;
+  }
+  if (S.view === 'cameras' && CAM.key === 'older') renderCameras('older');
+}
+
+async function loadOlderDay() {
+  const o = CAM.older;
+  o.items = null;
+  if (S.view === 'cameras') renderCameras('older');
+  if (o.mode === 'clips') {
+    o.items = await apiJson(`/api/v1/archive/${encodeURIComponent(o.camera)}/${encodeURIComponent(o.day)}`);
+  } else {
+    const d = (o.footage || []).find((x) => x.day === o.day);
+    o.items = d ? d.hours : [];
+  }
+  if (S.view === 'cameras' && CAM.key === 'older') renderCameras('older');
+}
+
+/** Returns true when the tap belonged to this page. */
+async function olderClick(ev) {
+  const o = CAM.older;
+  const mode = ev.target.closest('[data-older-mode]');
+  if (mode) {
+    o.mode = mode.dataset.olderMode; o.day = null; o.items = null;
+    await loadOlder();
+    return true;
+  }
+  const cam = ev.target.closest('[data-older-cam]');
+  if (cam) {
+    o.camera = cam.dataset.olderCam;
+    o.archive = null; o.footage = null; o.day = null; o.items = null;
+    await loadOlder();
+    return true;
+  }
+  const day = ev.target.closest('[data-older-day]');
+  if (day) {
+    o.day = o.day === day.dataset.olderDay ? null : day.dataset.olderDay;
+    if (o.day) await loadOlderDay();
+    else renderCameras('older');
+    return true;
+  }
+  const hour = ev.target.closest('[data-hour-start]');
+  if (hour) {
+    openFootage(o.camera, Number(hour.dataset.hourStart), Number(hour.dataset.hourEnd), hour.dataset.title);
+    return true;
+  }
+  return false;
+}
+
+/**
+ * An hour of continuous footage.
+ *
+ * HLS where the browser has it (Safari and the iOS shell do, natively), and a
+ * plain mp4 of the same range where it does not — no player library either
+ * way. Frigate builds both on the fly from the segments on its SSD.
+ */
+function openFootage(camera, start, end, title) {
+  const base = `/api/v1/footage/${encodeURIComponent(camera)}/${start}/${end}`;
+  const hls = document.createElement('video').canPlayType('application/vnd.apple.mpegurl');
+  openPlayer(`${title} · ${new Date(start * 1000).toLocaleDateString([], { month: 'short', day: 'numeric' })}`,
+             hls ? `${base}/index.m3u8` : `${base}/clip.mp4`);
 }
 
 /* ---------------------------------------------------------------- live --

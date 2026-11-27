@@ -584,3 +584,42 @@ body[data-view="apps"]{--ground:248 72%}
   color:#fff;font-size:12px;font-weight:650;background:rgba(10,13,18,.58);
   backdrop-filter:blur(12px);box-shadow:inset 0 0 0 .75px rgba(255,255,255,.22)}
 .camplay svg{width:16px;height:16px}
+
+/* ---------------------------------------------- older recordings ------- */
+.olderlink{display:flex;align-items:center;gap:11px;width:100%;margin:4px 0 10px;padding:13px 14px;
+  border-radius:var(--r-sm, 14px);cursor:pointer;background:rgba(17,22,31,.82);
+  box-shadow:inset 0 0 0 .75px rgba(255,255,255,.08)}
+.olderlink svg{width:19px;height:19px;flex:none;color:hsl(var(--a) 62%)}
+.olderlink svg:last-child{margin-left:auto;color:var(--mute)}
+.olderlink span{display:flex;flex-direction:column;gap:2px;min-width:0}
+.olderlink b{font-size:13.5px;font-weight:650;color:var(--ink)}
+.olderlink s{text-decoration:none;font-size:11.5px;color:var(--mute);line-height:1.35}
+
+.daylist{display:grid;gap:8px}
+.dayrow{display:flex;align-items:center;gap:10px;width:100%;padding:12px 13px;
+  border-radius:var(--r-sm, 14px);cursor:pointer;background:rgba(17,22,31,.82);
+  box-shadow:inset 0 0 0 .75px rgba(255,255,255,.08)}
+.dayrow b{font-size:13.5px;font-weight:650;color:var(--ink)}
+.dayrow s{text-decoration:none;font-size:11.5px;color:var(--mute)}
+.dayrow svg{width:18px;height:18px;margin-left:auto;color:var(--mute);transition:transform .12s ease}
+.dayrow.on{box-shadow:inset 0 0 0 .75px hsl(var(--a) 60% / .45)}
+.dayrow.on svg{transform:rotate(90deg);color:hsl(var(--a) 62%)}
+.daybody{margin:2px 0 6px}
+
+/* a day of archived clips */
+.arcgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(108px,1fr));gap:8px}
+.arcclip{display:flex;flex-direction:column;gap:0;border-radius:11px;overflow:hidden;cursor:pointer;
+  background:rgba(17,22,31,.9);box-shadow:inset 0 0 0 .75px rgba(255,255,255,.08)}
+.arcclip img{display:block;width:100%;aspect-ratio:16/9;object-fit:cover;background:#0b0f16}
+.arcclip span{display:flex;align-items:baseline;gap:6px;padding:7px 9px 8px}
+.arcclip b{font-size:12.5px;font-weight:650;color:var(--ink);font-variant-numeric:tabular-nums}
+.arcclip s{text-decoration:none;font-size:11px;color:var(--mute)}
+
+/* a day of continuous footage, by the hour */
+.hourgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(78px,1fr));gap:7px}
+.hourcell{display:flex;flex-direction:column;align-items:flex-start;gap:2px;padding:10px 11px;
+  border-radius:11px;cursor:pointer;background:rgba(17,22,31,.9);
+  box-shadow:inset 0 0 0 .75px rgba(255,255,255,.08)}
+.hourcell b{font-size:13px;font-weight:650;color:var(--ink);font-variant-numeric:tabular-nums}
+.hourcell s{text-decoration:none;font-size:10.5px;color:var(--mute)}
+.hourcell:active,.arcclip:active,.dayrow:active,.olderlink:active{transform:scale(.99)}

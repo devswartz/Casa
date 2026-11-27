@@ -13,6 +13,7 @@ import { moneyOverview } from './money.js';
 import { appDetail, appsOverview } from './apps.js';
 import { signedPath, signedUrl, verify } from './sign.js';
 import { climateDetail, vacuumDetail } from './thing.js';
+import { archiveClips, archiveDays, archivePath, sendArchiveFile, thumbPath, warmThumbs } from './archive.js';
 
 export interface Deps {
   policy: Policy;
@@ -535,6 +536,136 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
     if (!p) return;
     return { ...chat.usageToday(), cap: env.chatDailyTokenCap, model: env.chatModel, enabled: chat.enabled() };
   });
+
+  // ------------------------------------------------------------ archive ----
+  /*
+   * What the cameras recorded before Frigate forgot it.
+   *
+   * Two different stores, two different shapes, one tab:
+   *   /api/v1/archive/...  the nightly CLIP archive on the DAS (months)
+   *   /api/v1/footage/...  the CONTINUOUS recording, straight from Frigate,
+   *                        which only has the last two days of it
+   *
+   * These are cookie-authenticated like every other route rather than signed:
+   * a same-origin <video> sends the session cookie by itself, and a signed URL
+   * could not work here anyway — an HLS playlist's segment URIs are relative
+   * and would resolve without the query string that carries the signature.
+   */
+  const maySee = (p: Principal, camera: string) => canRead(policy, p.role, `camera.${camera}`).allow;
+
+  app.get('/api/v1/archive', async (req, reply) => {
+    const p = gate(req, reply, 'cameras');
+    if (!p) return;
+    const cams = (await frigate.cameras().catch(() => [] as string[])).filter((c) => maySee(p, c));
+    const out = [];
+    for (const camera of cams) out.push({ camera, days: await archiveDays(camera) });
+    return out;
+  });
+
+  app.get<{ Params: { camera: string; day: string } }>('/api/v1/archive/:camera/:day', async (req, reply) => {
+    const p = gate(req, reply, 'cameras');
+    if (!p) return;
+    const { camera, day } = req.params;
+    if (!maySee(p, camera)) return notFound(reply);
+    const clips = await archiveClips(camera, day);
+    warmThumbs(camera, day, clips.map((c) => c.file.replace(/\.mp4$/, '.jpg')));
+    return clips.map((c) => ({
+      id: c.id,
+      label: c.label,
+      time: c.time,
+      start: c.start,
+      bytes: c.bytes,
+      clip: `/api/v1/archive/${encodeURIComponent(camera)}/${encodeURIComponent(day)}/${encodeURIComponent(c.file)}`,
+      thumbnail: `/api/v1/archive/${encodeURIComponent(camera)}/${encodeURIComponent(day)}/${encodeURIComponent(c.file.replace(/\.mp4$/, '.jpg'))}?thumb=1`,
+    }));
+  });
+
+  app.get<{ Params: { camera: string; day: string; file: string }; Querystring: { thumb?: string } }>(
+    '/api/v1/archive/:camera/:day/:file',
+    async (req, reply) => {
+      const p = gate(req, reply, 'cameras');
+      if (!p) return;
+      const { camera, day, file } = req.params;
+      if (!maySee(p, camera)) return notFound(reply);
+      // `?thumb=1` asks for the 320px version; the clip grid always does.
+      const path = req.query.thumb === '1'
+        ? await thumbPath(camera, day, file)
+        : archivePath(camera, day, file);
+      if (!path) return notFound(reply);
+      return sendArchiveFile(path, req, reply);
+    },
+  );
+
+  // ------------------------------------------------------------ footage ----
+  /** Local day/hour buckets, built from the segments Frigate still holds. */
+  app.get<{ Params: { camera: string } }>('/api/v1/footage/:camera', async (req, reply) => {
+    const p = gate(req, reply, 'cameras');
+    if (!p) return;
+    const camera = req.params.camera;
+    if (!maySee(p, camera)) return notFound(reply);
+    const segs = await frigate.recordings(camera).catch(() => []);
+    // Frigate buckets by LOCAL day and hour; so must this, or an hour lands on
+    // the wrong date for everyone west of Greenwich.
+    const fmt = new Intl.DateTimeFormat('en-CA', {
+      timeZone: env.tz, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', hour12: false,
+    });
+    const buckets = new Map<string, { day: string; hour: string; start: number; end: number; seconds: number }>();
+    for (const sg of segs) {
+      const parts = fmt.formatToParts(new Date(sg.start_time * 1000));
+      const get = (t: string) => parts.find((x) => x.type === t)?.value ?? '';
+      const day = `${get('year')}-${get('month')}-${get('day')}`;
+      const hour = get('hour') === '24' ? '00' : get('hour');
+      const key = `${day} ${hour}`;
+      const b = buckets.get(key) ?? { day, hour, start: sg.start_time, end: sg.end_time, seconds: 0 };
+      b.start = Math.min(b.start, sg.start_time);
+      b.end = Math.max(b.end, sg.end_time);
+      b.seconds += Math.max(0, sg.end_time - sg.start_time);
+      buckets.set(key, b);
+    }
+    const days = new Map<string, Array<{ hour: string; start: number; end: number; seconds: number }>>();
+    for (const b of buckets.values()) {
+      const list = days.get(b.day) ?? [];
+      list.push({ hour: b.hour, start: Math.floor(b.start), end: Math.ceil(b.end), seconds: Math.round(b.seconds) });
+      days.set(b.day, list);
+    }
+    return [...days.entries()]
+      .map(([day, hours]) => ({ day, hours: hours.sort((a, b) => b.hour.localeCompare(a.hour)) }))
+      .sort((a, b) => b.day.localeCompare(a.day));
+  });
+
+  /**
+   * The playlist and its segments, under one path prefix.
+   *
+   * `index.m3u8` names its segments relatively, so they arrive back here as
+   * siblings and are proxied the same way. `clip.mp4` is the fallback for a
+   * browser with no native HLS; both are capped so one tap cannot ask Frigate
+   * to transcode an afternoon.
+   */
+  const MAX_FOOTAGE_SEC = 3900;
+  app.get<{ Params: { camera: string; start: string; end: string; file: string } }>(
+    '/api/v1/footage/:camera/:start/:end/:file',
+    async (req, reply) => {
+      const p = gate(req, reply, 'cameras');
+      if (!p) return;
+      const { camera, file } = req.params;
+      const start = Number(req.params.start);
+      const end = Number(req.params.end);
+      if (!maySee(p, camera)) return notFound(reply);
+      if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return notFound(reply);
+      if (end - start > MAX_FOOTAGE_SEC) return reply.code(413).send({ error: 'range_too_long' });
+      if (!/^[A-Za-z0-9._-]+$/.test(file)) return notFound(reply);
+      const url = file === 'clip.mp4'
+        ? frigate.rangeClipUrl(camera, start, end)
+        : frigate.vodUrl(camera, start, end, file);
+      const r = await proxyStream(url, reply as never);
+      if (!r.body) return reply.code(r.status).send();
+      return reply
+        .code(r.status)
+        .header('content-type', r.contentType)
+        .header('cache-control', 'private, max-age=60')
+        .send(r.body);
+    },
+  );
 
   // ------------------------------------------------------------- detail ----
   /**

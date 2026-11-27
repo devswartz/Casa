@@ -142,6 +142,60 @@ if [ -n "$SIGNED" ]; then
   chk "tampered signature refused"          403 "$(code "$API$(echo "$P" | sed 's/sig=/sig=Z/')")"
 else echo "  (no clips to sign)"; fi
 
+echo "== older recordings =="
+# The clip archive on the DAS (months) and the continuous recording Frigate
+# still holds (about two days). Both are cookie-authenticated, not signed: a
+# same-origin <video> sends the session cookie, and an HLS playlist's segment
+# URIs are relative, so a signature in the query string could not survive them.
+A1=$(curl -s "${A[@]}" $API/api/v1/archive)
+chk "archive index"                        200 "$(code "${A[@]}" $API/api/v1/archive)"
+echo "  $(echo "$A1" | python3 -c "
+import sys,json
+for c in json.load(sys.stdin):
+    d=c['days']
+    print(f\" {c['camera']}: {len(d)} days, {sum(x['clips'] for x in d)} clips, {d[-1]['day'] if d else '-'} .. {d[0]['day'] if d else '-'}\")" 2>/dev/null)"
+DAY=$(echo "$A1" | python3 -c "
+import sys,json
+a=[c for c in json.load(sys.stdin) if c['camera']=='front_door']
+print(a[0]['days'][1]['day'] if a and len(a[0]['days'])>1 else '')" 2>/dev/null)
+if [ -n "$DAY" ]; then
+  chk "a day of archived clips"             200 "$(code "${A[@]}" $API/api/v1/archive/front_door/$DAY)"
+  CLIP=$(curl -s "${A[@]}" $API/api/v1/archive/front_door/$DAY | python3 -c "import sys,json;d=json.load(sys.stdin);print(d[0]['clip'] if d else '')" 2>/dev/null)
+  # The first version of this route answered 200 with content-length 0: an
+  # async Fastify handler that resolves to undefined AFTER reply.send() wipes
+  # the body. Assert on BYTES, never on the status code alone.
+  chk "an archived clip actually has bytes" yes "$(B=$(curl -s "${A[@]}" "$API$CLIP" | wc -c); [ "$B" -gt 100000 ] && echo yes || echo "only $B")"
+  chk "clips support Range (Safari scrubs)" 206 "$(code "${A[@]}" -H 'Range: bytes=0-999' "$API$CLIP")"
+  THUMB=$(curl -s "${A[@]}" $API/api/v1/archive/front_door/$DAY | python3 -c "import sys,json;d=json.load(sys.stdin);print(d[0]['thumbnail'] if d else '')" 2>/dev/null)
+  chk "thumbnails are small, not 1.4MB frames" yes "$(B=$(curl -s "${A[@]}" "$API$THUMB" | wc -c); [ "$B" -gt 2000 ] && [ "$B" -lt 120000 ] && echo yes || echo "$B bytes")"
+fi
+chk "a traversal in the archive path is a 404" 404 "$(code "${A[@]}" --path-as-is "$API/api/v1/archive/front_door/2026-11-17/..%2f..%2f..%2fetc%2fpasswd")"
+
+F1=$(curl -s "${A[@]}" $API/api/v1/footage/front_door)
+chk "footage days"                         200 "$(code "${A[@]}" $API/api/v1/footage/front_door)"
+echo "  $(echo "$F1" | python3 -c "
+import sys,json
+for d in json.load(sys.stdin): print(f\" {d['day']}: {len(d['hours'])}h\", end='')
+print()" 2>/dev/null)"
+# Frigate's /recordings returns only the LAST HOUR unless after/before are
+# passed — which looked exactly like "the archive has an hour in it".
+chk "footage covers more than one hour"    yes "$(echo "$F1" | python3 -c "
+import sys,json
+d=json.load(sys.stdin)
+print('yes' if sum(len(x['hours']) for x in d) > 1 else 'no')" 2>/dev/null)"
+HR=$(echo "$F1" | python3 -c "
+import sys,json
+d=json.load(sys.stdin)
+h=(d[0]['hours']+[None])[0] if d else None
+print(f\"{h['start']} {h['end']}\" if h else '')" 2>/dev/null)
+if [ -n "$HR" ]; then
+  set -- $HR
+  chk "an hour's HLS playlist"              application/vnd.apple.mpegurl "$(curl -s -o /dev/null -w '%{content_type}' "${A[@]}" "$API/api/v1/footage/front_door/$1/$2/index.m3u8")"
+  SEG=$(curl -s "${A[@]}" "$API/api/v1/footage/front_door/$1/$2/index.m3u8" | grep -m1 '\.m4s')
+  chk "its segments resolve and stream"     yes "$(B=$(curl -s "${A[@]}" "$API/api/v1/footage/front_door/$1/$2/$SEG" | wc -c); [ "$B" -gt 50000 ] && echo yes || echo "only $B")"
+  chk "an absurd range is refused"          413 "$(code "${A[@]}" "$API/api/v1/footage/front_door/$1/$(( $2 + 90000 ))/index.m3u8")"
+fi
+
 echo "== lab =="
 L=$(curl -s "${A[@]}" $API/api/v1/lab)
 chk "lab overview"                         200 "$(code "${A[@]}" $API/api/v1/lab)"
