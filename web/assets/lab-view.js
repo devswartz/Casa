@@ -21,7 +21,19 @@ export function labCard(p) {
   </button>`;
 }
 
-export function labOverviewHtml(panels, at) {
+/**
+ * The things Lab can do, not show. Server-supplied: this file never names an
+ * entity. One row, above the cards, because it is a verb among nouns.
+ */
+export function labActionsHtml(actions) {
+  if (!actions || !actions.length) return '';
+  return `<div class="pacts">${actions.map((a) => `
+    <button class="pact" data-labact="${esc(a.entity_id)}" data-service="${esc(a.service)}" type="button">
+      ${svg(a.icon || 'bolt')}<span><b>${esc(a.label)}</b>${a.sub ? `<s>${esc(a.sub)}</s>` : ''}</span>
+    </button>`).join('')}</div>`;
+}
+
+export function labOverviewHtml(panels, at, actions) {
   const ps = panels || [];
   const bad = ps.filter((p) => p.state === 'bad');
   const warn = ps.filter((p) => p.state === 'warn');
@@ -30,6 +42,7 @@ export function labOverviewHtml(panels, at) {
     : ['ok', 'Everything is behaving'];
   const when = at ? new Date(at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
   return `<div class="labhd ${head[0]}"><i></i><b>${esc(head[1])}</b><s>${esc(when)}</s></div>
+    ${labActionsHtml(actions)}
     <div class="pgrid">${ps.map(labCard).join('')}</div>`;
 }
 

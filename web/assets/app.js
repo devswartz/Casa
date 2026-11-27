@@ -80,7 +80,9 @@ function banner(msg, kind) {
   const b = document.createElement('div');
   b.className = 'banner' + (kind ? ' ' + kind : '');
   b.textContent = msg;
-  $('view-home').prepend(b);
+  // Whichever tab is in front — it used to always land on Home, so a banner
+  // raised from Lab was written into a hidden section and never seen.
+  ($('view-' + S.view) || $('view-home')).prepend(b);
   if (kind === 'ok') setTimeout(() => b.remove(), 2600);
 }
 
@@ -567,7 +569,7 @@ function openStream() {
  * metric names, no entity ids and no units — see src/lab.ts for why. How it
  * is drawn lives in lab-view.js, which the design loop imports directly.
  */
-const LAB = { panels: null, detail: null, key: null, at: 0, timer: 0, err: null };
+const LAB = { panels: null, actions: [], detail: null, key: null, at: 0, timer: 0, err: null };
 
 async function renderLab(key = null) {
   const el = $('view-lab');
@@ -578,12 +580,24 @@ async function renderLab(key = null) {
       return;
     }
     if (key) el.innerHTML = LAB.detail ? labDetailHtml(LAB.detail) : '<p class="empty">loading…</p>';
-    else el.innerHTML = LAB.panels ? labOverviewHtml(LAB.panels, LAB.at) : '<p class="empty">loading…</p>';
+    else el.innerHTML = LAB.panels ? labOverviewHtml(LAB.panels, LAB.at, LAB.actions) : '<p class="empty">loading…</p>';
   };
 
   // Wired before the fetch, so a tap during the first load is not swallowed.
-  el.onclick = (ev) => {
+  el.onclick = async (ev) => {
     if (ev.target.closest('[data-back]')) { history.back(); return; }
+    // The one thing Lab does rather than shows. It is a real Claude Code
+    // session on CT105, so the button says what happened and then goes quiet:
+    // the script returns nothing to report, and the session is connected to
+    // from the Claude app, not from here.
+    const run = ev.target.closest('[data-labact]');
+    if (run) {
+      run.disabled = true;
+      const ok = await act(run.dataset.labact, run.dataset.service || 'turn_on');
+      run.disabled = false;
+      banner(ok ? 'Agent starting on claude-agent.' : 'That did not start.', ok ? 'ok' : undefined);
+      return;
+    }
     const card = ev.target.closest('[data-panel]');
     if (card) location.hash = 'lab/' + card.dataset.panel;
   };
@@ -599,6 +613,7 @@ async function renderLab(key = null) {
     } else {
       const d = await apiJson('/api/v1/lab');
       LAB.panels = d.panels;
+      LAB.actions = d.actions || [];
       LAB.at = d.generated || Date.now();
     }
   } catch (err) {

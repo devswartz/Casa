@@ -535,3 +535,17 @@ body[data-view="apps"]{--ground:248 72%}
 #view-home .rows.care li.warn .rv{color:hsl(38 92% 68%)}
 #view-home .rows.care li.bad .rv{color:var(--warn)}
 #view-home .note{margin:0 2px;font-size:13px;color:var(--ink-2);line-height:1.5}
+
+/* --- the one row of verbs on an instrument page ------------------------ */
+.pacts{display:grid;gap:8px;margin:0 0 10px}
+.pact{display:flex;align-items:center;gap:10px;padding:12px 13px;border-radius:var(--r-sm, 14px);
+  cursor:pointer;text-align:left;background:rgba(17,22,31,.82);
+  box-shadow:inset 0 0 0 .75px hsl(var(--a) 60% / .35);transition:transform .08s ease}
+.pact:active{transform:scale(.995)}
+.pact[disabled]{opacity:.55;cursor:default}
+.pact svg{width:19px;height:19px;flex:none;color:hsl(var(--a) 62%)}
+.pact span{display:flex;flex-direction:column;gap:2px;min-width:0}
+.pact b{font-size:13.5px;font-weight:650;letter-spacing:-.01em;color:var(--ink)}
+/* Wraps rather than ellipsing: the one line it carries explains what the
+   button actually starts, which is worth two lines on a narrow phone. */
+.pact s{text-decoration:none;font-size:11.5px;line-height:1.35;color:var(--mute)}

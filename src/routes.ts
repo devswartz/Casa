@@ -1,7 +1,7 @@
 import type { FastifyInstance } from 'fastify';
 import { env, loadFeatured } from './config.js';
 import type { Policy } from './policy.js';
-import { canRead, canSurface, domainOf, filterStates } from './policy.js';
+import { canRead, canSurface, canWrite, domainOf, filterStates } from './policy.js';
 import { hasFreshStepUp, type Principal } from './auth.js';
 import type { Audit } from './audit.js';
 import type { HaClient } from './ha.js';
@@ -365,13 +365,37 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
    * detail page. Both are shaped server-side — see src/lab.ts for why the
    * browser is never allowed to name a query.
    */
+  /**
+   * The handful of things Lab can DO rather than show.
+   *
+   * Named here and not in the browser, like every other entity id in this
+   * app, and each one is checked against the caller's own policy before it is
+   * offered — an action a person cannot perform must not appear as a button
+   * that 404s when tapped.
+   */
+  const LAB_ACTIONS = [
+    {
+      entity_id: 'script.start_agent',
+      service: 'turn_on',
+      label: 'Start an agent',
+      icon: 'bolt',
+      // What actually happens, in one line, because the button fires a real
+      // Claude Code session on CT105 that then waits to be connected to.
+      sub: 'Opens a Claude Code session on claude-agent, ready for remote control',
+    },
+  ];
+
   app.get('/api/v1/lab', async (req, reply) => {
     const p = gate(req, reply, 'metrics');
     if (!p) return;
-    if (!prometheus.enabled()) return { panels: [], generated: Date.now() };
+    const actions = LAB_ACTIONS.filter(
+      (a) => ha.states.has(a.entity_id) && canWrite(policy, p.role, a.entity_id).allow,
+    );
+    if (!prometheus.enabled()) return { panels: [], actions, generated: Date.now() };
     // The Jellyfin panel rides on the `media` surface, so someone with metrics
     // but not media simply does not get that card.
-    return labOverview((surface) => canSurface(policy, p.role, surface).allow);
+    const out = await labOverview((surface) => canSurface(policy, p.role, surface).allow);
+    return { ...out, actions };
   });
 
   app.get<{ Params: { panel: string } }>('/api/v1/lab/:panel', async (req, reply) => {

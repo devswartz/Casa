@@ -124,10 +124,17 @@ echo "  $(echo "$L" | python3 -c "import sys,json;p=json.load(sys.stdin)['panels
 # panel that throws on its detail page would only ever be found by tapping it.
 BAD=$(echo "$L" | python3 -c "import sys,json;print(sum(1 for x in json.load(sys.stdin)['panels'] if x.get('state')=='bad'))" 2>/dev/null)
 chk "no panel is failing"                  0 "$BAD"
-for k in host guests storage internet services power downloads movies tv books media; do
+for k in host guests storage internet power downloads movies tv books media; do
   chk "lab/$k" 200 "$(code "${A[@]}" $API/api/v1/lab/$k)"
 done
 chk "unknown lab panel is a 404"           404 "$(code "${A[@]}" $API/api/v1/lab/nope)"
+chk "the retired Services panel is gone"   404 "$(code "${A[@]}" $API/api/v1/lab/services)"
+# Lab's one verb. The button must be OFFERED (entity exists and the caller may
+# call it) — it is never pressed here: it would spawn a real Claude Code
+# session on CT105 every run.
+chk "Lab offers the start-agent button"    script.start_agent "$(echo "$L" | python3 -c "
+import sys,json
+print(','.join(a['entity_id'] for a in json.load(sys.stdin).get('actions',[])) or 'none')" 2>/dev/null)"
 [ "$MEMBER_CHECKS" = yes ] && chk "lab (vida) is hidden"                  404 "$(code "${M[@]}" $API/api/v1/lab)"
 
 echo "== media + metrics =="

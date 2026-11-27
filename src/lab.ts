@@ -171,47 +171,6 @@ const nodeMem = `100 * (1 - node_memory_MemAvailable_bytes{instance="${HOST}"}`
 const nodeRoot = `100 - 100 * node_filesystem_avail_bytes{instance="${HOST}",mountpoint="/"}`
   + ` / node_filesystem_size_bytes{instance="${HOST}",mountpoint="/"}`;
 
-/** Friendly names for the blackbox targets, which are bare URLs in Prometheus. */
-const SERVICE_NAMES: [RegExp, string][] = [
-  [/192\.168\.12\.150:8096/, 'Jellyfin'],
-  [/192\.168\.12\.150:7878/, 'Radarr'],
-  [/192\.168\.12\.150:8989/, 'Sonarr'],
-  [/192\.168\.12\.150:8686/, 'Lidarr'],
-  [/192\.168\.12\.150:9696/, 'Prowlarr'],
-  [/192\.168\.12\.150:5055/, 'Jellyseerr'],
-  [/192\.168\.12\.150:4533/, 'Navidrome'],
-  [/192\.168\.12\.150:13378/, 'Audiobookshelf'],
-  [/192\.168\.12\.223:8080/, 'qBittorrent'],
-  [/192\.168\.12\.192:8971/, 'Frigate'],
-  [/192\.168\.12\.202:3000/, 'Sure'],
-  [/192\.168\.12\.197/, 'Vaultwarden'],
-  [/192\.168\.12\.252/, 'AdGuard'],
-  [/192\.168\.12\.180/, 'Home Assistant'],
-  [/192\.168\.12\.50:8006/, 'Proxmox'],
-  [/192\.168\.12\.50$/, 'Proxmox'],
-  [/192\.168\.12\.209:3100/, 'Notivelo'],
-  [/192\.168\.12\.209:3101/, 'Notivelo staging'],
-  [/192\.168\.12\.209$/, 'CT115'],
-  [/notes-staging\.devswartz\.com/, 'notes-staging.devswartz.com'],
-  [/notes\.devswartz\.com/, 'notes.devswartz.com'],
-  [/192\.168\.12\.1$/, 'Router'],
-  [/^1\.1\.1\.1$/, 'Cloudflare DNS'],
-];
-
-/**
- * Notivelo's origin ports are firewalled to CT102/cloudflared and localhost, so
- * a probe from CT116 is *supposed* to fail. Counting that as an outage would
- * make the panel permanently red and teach me to ignore it — the public probes
- * (notes.devswartz.com) are the ones that prove the app is actually serving.
- */
-const BY_DESIGN: RegExp[] = [/192\.168\.12\.209:310[01]/];
-const blockedByDesign = (target: string) => BY_DESIGN.some((re) => re.test(target));
-
-const serviceName = (target: string): string => {
-  const bare = target.replace(/^https?:\/\//, '').replace(/\/$/, '').replace(/\/api\/health$/, '');
-  for (const [re, name] of SERVICE_NAMES) if (re.test(bare)) return name;
-  return bare;
-};
 
 // ------------------------------------------------------------------- host ---
 
@@ -512,95 +471,6 @@ async function internetDetail(): Promise<Detail> {
   };
 }
 
-// --------------------------------------------------------------- services ---
-
-interface Svc { name: string; ok: boolean; ms: number | null; job: string; target: string; expected: boolean }
-
-async function serviceRows(): Promise<Svc[]> {
-  const [succ, dur2] = await Promise.all([
-    instant('probe_success'), instant('probe_duration_seconds'),
-  ]);
-  const D = new Map(dur2.map((s) => [s.metric.instance ?? '', Number(s.value[1])]));
-  return succ
-    .map((s) => {
-      const target = s.metric.instance ?? '';
-      const ms = D.get(target);
-      return {
-        name: serviceName(target),
-        ok: Number(s.value[1]) === 1,
-        ms: ms == null ? null : ms * 1000,
-        job: s.metric.job ?? '',
-        target,
-        expected: blockedByDesign(target),
-      };
-    })
-    // One host often has both an HTTP and an ICMP probe; two "Home Assistant"
-    // rows say nothing the first one did not. The HTTP probe wins — it proves
-    // the service answers, not merely that the box is pingable.
-    .filter((s, _, all) => s.job.includes('http') || !s.job.includes('icmp')
-      || !all.some((o) => o !== s && o.name === s.name && !o.job.includes('icmp')))
-    .sort((a, b) => Number(a.expected) - Number(b.expected)
-      || Number(a.ok) - Number(b.ok)
-      || a.name.localeCompare(b.name));
-}
-
-/** Round-to-zero reads as broken; a LAN probe really does answer in under a ms. */
-const ms = (v: number) => (v < 1 ? '<1 ms' : `${Math.round(v)} ms`);
-
-async function servicesPanel(): Promise<Panel> {
-  const r = await serviceRows();
-  const counted = r.filter((x) => !x.expected);
-  const down = counted.filter((x) => !x.ok);
-  return {
-    key: 'services', title: 'Services', icon: 'checklist', wide: true,
-    value: `${counted.length - down.length}`, unit: `of ${counted.length} answering`,
-    state: down.length ? 'bad' : 'ok',
-    sub: down.length ? `${down.map((x) => x.name).join(', ')} not answering` : 'every probe green',
-    dots: r.filter((x) => !x.expected)
-      .map((x) => ({ label: x.name, ok: x.ok, sub: x.ms == null ? undefined : ms(x.ms) })),
-  };
-}
-
-async function servicesDetail(): Promise<Detail> {
-  const [r, ssl] = await Promise.all([
-    serviceRows(), instant('probe_ssl_earliest_cert_expiry'),
-  ]);
-  const slow = [...r].filter((x) => x.ms != null && x.ok && !x.expected)
-    .sort((a, b) => (b.ms as number) - (a.ms as number))[0];
-  const certs: Row[] = ssl
-    .map((s) => ({ name: serviceName(s.metric.instance ?? '?'),
-                   days: (Number(s.value[1]) - Date.now() / 1000) / 86400 }))
-    .filter((c) => Number.isFinite(c.days))
-    .sort((a, b) => a.days - b.days)
-    .map((c) => ({ name: `${c.name} certificate`, value: `${Math.round(c.days)} d`,
-                   sub: 'until expiry', state: flag(c.days < 14, c.days < 5 ? 'bad' : 'warn') }));
-  return {
-    key: 'services',
-    title: 'Services',
-    subtitle: 'Blackbox probes every 30 seconds — HTTP for anything with a UI, ICMP for the rest',
-    stats: [
-      { label: 'Answering', value: `${r.filter((x) => x.ok).length}` },
-      { label: 'Down', value: `${r.filter((x) => !x.ok && !x.expected).length}`,
-        state: r.some((x) => !x.ok && !x.expected) ? 'bad' : 'ok' },
-      ...(slow ? [{ label: 'Slowest', value: ms(slow.ms as number),
-                    sub: slow.name, state: level(slow.ms, 500, 2000) }] : []),
-    ],
-    charts: [],
-    rows: [
-      ...r.map((x) => ({
-        name: x.name,
-        value: x.ok ? (x.ms == null ? 'up' : ms(x.ms)) : x.expected ? 'n/a' : 'down',
-        sub: x.expected
-          ? 'not reachable from the probe host by design'
-          : x.target.replace(/^https?:\/\//, ''),
-        state: (x.ok ? level(x.ms, 500, 2000) : x.expected ? 'idle' : 'bad') as State,
-      })),
-      ...certs,
-    ],
-    note: 'blackbox_exporter on CT116 · a LAN-only target failing from here would be a firewall rule, not an outage',
-  };
-}
-
 // ------------------------------------------------------------------ power ---
 
 async function powerPanel(): Promise<Panel> {
@@ -895,7 +765,6 @@ const PANELS: Record<string, { panel: () => Promise<Panel>; detail: () => Promis
   guests:    { panel: guestsPanel,    detail: guestsDetail },
   storage:   { panel: storagePanel,   detail: storageDetail },
   internet:  { panel: internetPanel,  detail: internetDetail },
-  services:  { panel: servicesPanel,  detail: servicesDetail },
   power:     { panel: powerPanel,     detail: powerDetail },
   downloads: { panel: downloadsPanel, detail: downloadsDetail },
   movies:    { panel: () => libPanel(LIBS.movies), detail: () => libDetail(LIBS.movies) },
