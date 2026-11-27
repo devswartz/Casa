@@ -62,6 +62,13 @@ chk "manifest"                             200 "$(code $API/app.webmanifest)"
 # nothing and the boot overlay sits on top of a working app.
 chk "[hidden] override is present"         1   "$(curl -s $API/assets/styles.css | grep -c '^\[hidden\]{display:none!important}')"
 chk "index busts the asset cache"          2   "$(curl -s $API/ | grep -cE '/assets/[a-z.]+\?v=')"
+# The version is a hash of the assets, stamped at build time. It used to be a
+# number bumped by hand, and the live camera view shipped behind a stale one —
+# Cloudflare hands browsers max-age=14400 whatever the origin says, so a
+# changed file behind an unchanged ?v= is invisible for four hours. A version
+# that still looks like the old hand-written counter means the stamp did not run.
+chk "the asset version is a content hash"  yes "$(curl -s $API/ | grep -oE '\?v=[0-9a-f]+' | head -1 | grep -qE '\?v=[0-9a-f]{8}' && echo yes || echo no)"
+chk "every module import carries it too"   yes "$(V=$(curl -s $API/ | grep -oE 'app\.js\?v=[0-9a-f]+' | cut -d= -f2); curl -s "$API/assets/app.js?v=$V" | grep -qE "cameras-view\.js\?v=$V" && echo yes || echo no)"
 chk "public oidc metadata, no token"       200 "$(code $API/api/v1/public/oidc)"
 # A traversal attempt correctly gets the SPA shell - that is what a single-page
 # app does with an unknown path. What matters is that no file outside the web
@@ -123,13 +130,16 @@ if [ -n "$LIVE" ]; then
   chk "live bytes actually arrive"            yes \
     "$(B=$(curl -s --max-time 4 "$API$LIVE&fps=2&h=480" | wc -c); [ "$B" -gt 20000 ] && echo yes || echo "only $B")"
   chk "a tampered live signature is refused"  403 \
-    "$(code --max-time 4 "$API$(echo "$LIVE" | sed 's/sig=./sig=X/')")"
+    "$(code --max-time 4 "$API$(echo "$LIVE" | sed 's/sig=/sig=Z/')")"
 else echo "  (no live URL offered)"; fi
 
 if [ -n "$SIGNED" ]; then
   P=$(echo "$SIGNED" | sed 's|https://home.devswartz.com||')
   chk "signed snapshot works with NO token" 200 "$(code "$API$P")"
-  chk "tampered signature refused"          403 "$(code "$API$(echo "$P" | sed 's/sig=./sig=X/')")"
+  # NOT `s/sig=./sig=X/`: a base64url signature can itself start with X, and
+  # then the "tampered" URL is the original one and the check fails for no
+  # reason, about one run in sixty-four. Prepending always changes it.
+  chk "tampered signature refused"          403 "$(code "$API$(echo "$P" | sed 's/sig=/sig=Z/')")"
 else echo "  (no clips to sign)"; fi
 
 echo "== lab =="

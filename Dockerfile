@@ -20,6 +20,17 @@ COPY --from=build /app/dist ./dist
 COPY package.json ./
 COPY config ./config
 COPY web ./web
+# Stamp every asset URL with a hash of the assets themselves.
+#
+# Cloudflare hands browsers `max-age=14400` for static files whatever the
+# origin says, so a changed file behind an UNCHANGED `?v=` is invisible for
+# four hours. The version used to be a number bumped by hand, which worked
+# exactly until the hand forgot: the live camera view shipped behind a `?v=20`
+# that phones had already cached from an earlier build of the same version.
+# Now it cannot drift — change any asset and every URL changes with it.
+RUN V=$(cat web/assets/*.js web/assets/*.css | md5sum | cut -c1-8) \
+ && sed -i "s/?v=[0-9a-f]\+/?v=$V/g" web/index.html web/assets/*.js \
+ && echo "asset version: $V"
 USER node
 EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
