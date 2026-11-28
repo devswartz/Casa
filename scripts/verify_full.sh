@@ -1,6 +1,15 @@
 #!/bin/bash
 # Full-stack verification. Performs NO state-changing call against the house.
 set -u
+
+# The admin's IdP subject lives in config/users.yaml, which is not committed:
+# this repo is public and a subject claim identifies a real person. Taken from
+# the file the app itself reads, so the two can never disagree.
+CFG=${CASA_CONFIG_DIR:-$(cd "$(dirname "$0")/../config" && pwd)}
+ADMIN_SUB=$(sed -n 's/^ *sub: *//p' "$CFG/users.yaml" 2>/dev/null | grep -v '^null$' | head -1)
+[ -n "${ADMIN_SUB:-}" ] || { echo "no admin sub in $CFG/users.yaml" >&2; exit 1; }
+CRIT=$CFG/critical.yaml; [ -f "$CRIT" ] || CRIT=$CFG/critical.example.yaml
+RACK=$(sed -n 's/^rack_power: *//p' "$CRIT" | head -1)
 CID="977250bd-69be-44d8-9592-ffb69e65f54f"
 IDP=http://127.0.0.1:3201; API=http://127.0.0.1:3200
 PASS=0; FAIL=0
@@ -10,7 +19,7 @@ code(){ curl -s -o /dev/null -w '%{http_code}' "$@"; }
 # real OIDC token for devon (fresh auth_time => step-up satisfied)
 rm -f /tmp/cj.txt
 T=$(curl -s -X POST -H "X-API-KEY: $PID_KEY" -H "Content-Type: application/json" -d '{"ttl":"15m"}' \
-  "$IDP/api/users/00000000-0000-0000-0000-000000000000/one-time-access-token" | python3 -c "import sys,json;print(json.load(sys.stdin)['token'])")
+  "$IDP/api/users/$ADMIN_SUB/one-time-access-token" | python3 -c "import sys,json;print(json.load(sys.stdin)['token'])")
 curl -s -c /tmp/cj.txt -o /dev/null -X POST "$IDP/api/one-time-access-token/$T"
 CH=$(python3 -c "
 import os,hashlib,base64
@@ -277,9 +286,9 @@ else
 fi
 
 # The ceremony still exists for the one thing that kept it. This is a READ of
-# the flag the UI keys off — `switch.rack_power` cuts mains to the rack and is
+# the flag the UI keys off — the rack power switch cuts mains to the rack
 # never called from a script.
-chk "rack power still flagged for a passkey" true "$(curl -s "${A[@]}" $API/api/v1/states/switch.rack_power | python3 -c "import sys,json;print(str(json.load(sys.stdin).get('step_up_required')).lower())" 2>/dev/null)"
+chk "rack power still flagged for a passkey" true "$(curl -s "${A[@]}" $API/api/v1/states/$RACK | python3 -c "import sys,json;print(str(json.load(sys.stdin).get('step_up_required')).lower())" 2>/dev/null)"
 
 echo "== apps =="
 chk "apps overview"                        200 "$(code "${A[@]}" $API/api/v1/apps)"
