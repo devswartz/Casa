@@ -6,3 +6,4 @@ backups/
 .env.idp
 idp-data/
 *.xcodeproj/
+secrets/

@@ -616,10 +616,100 @@ body[data-view="apps"]{--ground:248 72%}
 .arcclip s{text-decoration:none;font-size:11px;color:var(--mute)}
 
 /* a day of continuous footage, by the hour */
-.hourgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(78px,1fr));gap:7px}
-.hourcell{display:flex;flex-direction:column;align-items:flex-start;gap:2px;padding:10px 11px;
-  border-radius:11px;cursor:pointer;background:rgba(17,22,31,.9);
+.arcclip:active,.dayrow:active,.olderlink:active{transform:scale(.99)}
+
+/* ------------------------------------------------- the footage timeline ---
+   A day of continuous recording, drawn from its own motion scores. It
+   replaced a grid of hour cells that all said "full hour", which is why
+   there is so much more ink here than there used to be: the ribbon IS the
+   picker, so it has to carry the day's shape, its gaps and its alerts at a
+   glance, on a phone, over a photograph. */
+
+/* the day strip: each day wearing its own 24-hour histogram */
+.tldays{display:flex;gap:7px;overflow-x:auto;margin:0 -16px 13px;padding:1px 16px 3px;
+  scrollbar-width:none;-webkit-overflow-scrolling:touch}
+.tldays::-webkit-scrollbar{display:none}
+.tlday{position:relative;flex:none;width:96px;display:flex;flex-direction:column;gap:5px;
+  padding:9px 10px 8px;border-radius:13px;cursor:pointer;background:rgba(17,22,31,.82);
   box-shadow:inset 0 0 0 .75px rgba(255,255,255,.08)}
-.hourcell b{font-size:13px;font-weight:650;color:var(--ink);font-variant-numeric:tabular-nums}
-.hourcell s{text-decoration:none;font-size:10.5px;color:var(--mute)}
-.hourcell:active,.arcclip:active,.dayrow:active,.olderlink:active{transform:scale(.99)}
+/* the event count as a corner badge: "11h · 22 events" never fitted on one
+   96px line and ellipsised into "11h · 22 ev…" */
+.tlday u{position:absolute;top:7px;right:8px;text-decoration:none;min-width:17px;height:17px;
+  padding:0 4px;border-radius:9px;display:grid;place-items:center;font-size:10px;font-weight:720;
+  font-variant-numeric:tabular-nums;color:#07121a;background:var(--warn)}
+.tlday b{font-size:12.5px;font-weight:650;color:var(--ink-2);letter-spacing:-.01em;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+/* only the chips that carry a count need to get out of its way: a flat
+   padding turned every "Yesterday" into "Yeste…", badge or no badge */
+.tlday:has(u) b{padding-right:22px}
+.tlday s{text-decoration:none;font-size:10px;color:var(--mute);white-space:nowrap;
+  overflow:hidden;text-overflow:ellipsis}
+.tlday .tlshape{width:100%;height:14px;fill:hsl(var(--lab) 60% / .45)}
+.tlday.on{background:rgba(23,31,43,.95);box-shadow:inset 0 0 0 1px hsl(var(--lab) 62% / .55)}
+.tlday.on b{color:var(--ink)}
+.tlday.on .tlshape{fill:hsl(var(--lab) 68% / .95)}
+.tlday:active{transform:scale(.985)}
+
+/* the picture */
+.tlview{position:relative;aspect-ratio:16/9;border-radius:var(--r-sm, 14px);overflow:hidden;
+  background:#070a10;box-shadow:inset 0 0 0 .75px rgba(255,255,255,.09)}
+.tlvid,.tlsharp{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;display:block}
+/* the timelapse is 320x180 and looks it; smoothing it is kinder than
+   pretending otherwise, and the sharp frame fades in on top when parked */
+.tlvid{filter:saturate(1.05)}
+.tlsharp{opacity:0;transition:opacity .22s ease;background:#070a10}
+.tlsharp.on{opacity:1}
+.tlclock{position:absolute;left:9px;bottom:9px;display:flex;align-items:baseline;gap:6px;
+  padding:5px 9px;border-radius:9px;background:rgba(6,9,14,.62);
+  backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px)}
+.tlclock b{font-size:15px;font-weight:660;letter-spacing:-.01em;color:#fff;
+  font-variant-numeric:tabular-nums}
+.tlclock s{text-decoration:none;font-size:11px;color:rgba(255,255,255,.66)}
+.tlspeed,.tlgap{position:absolute;top:9px;padding:4px 8px;border-radius:999px;
+  font-size:11px;font-weight:680;font-variant-numeric:tabular-nums;
+  background:rgba(6,9,14,.62);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px)}
+.tlspeed{right:9px;color:hsl(var(--lab) 76%)}
+.tlgap{left:9px;color:var(--warn)}
+
+/* the ribbon */
+.tlribbon{position:relative;height:74px;margin:11px 0 12px;border-radius:11px;
+  background:rgba(10,14,20,.6);box-shadow:inset 0 0 0 .75px rgba(255,255,255,.07);
+  touch-action:none;cursor:ew-resize;overflow:hidden}
+.tlbars{position:absolute;left:0;right:0;top:11px;height:45px;width:100%}
+.tlbars .m{fill:hsl(var(--lab) 64% / .8)}
+.tlbars .g{fill:rgba(255,255,255,.04)}
+/* not a quiet hour — no footage at all. Most of today is this. */
+.tlbars .n{fill:rgba(0,0,0,.45)}
+.tlbars .r{fill:rgba(255,255,255,.1)}
+.tlmarks{position:absolute;left:0;right:0;top:2px;height:7px;width:100%}
+.tlmarks .alert{fill:var(--warn)}
+.tlmarks .det{fill:hsl(var(--lab) 70% / .5)}
+/* the playhead, moved by `left` alone so a 100 ms tick never lays out the page */
+.tlhead{position:absolute;top:0;bottom:15px;width:2px;margin-left:-1px;
+  background:#fff;box-shadow:0 0 10px rgba(255,255,255,.6);pointer-events:none}
+.tlhead::after{content:"";position:absolute;left:-4px;top:-1px;width:10px;height:10px;
+  border-radius:50%;background:#fff;box-shadow:0 1px 4px rgba(0,0,0,.5)}
+.tlhours{position:absolute;left:0;right:0;bottom:3px;height:12px;pointer-events:none}
+.tlhours em{position:absolute;font-style:normal;font-size:9.5px;font-weight:650;
+  letter-spacing:.04em;color:var(--mute);transform:translateX(2px)}
+
+/* the transport */
+.tltrans{display:flex;align-items:center;gap:7px;margin-bottom:11px}
+.tlb{display:inline-flex;align-items:center;justify-content:center;gap:5px;flex:none;
+  width:42px;height:42px;border-radius:12px;cursor:pointer;color:var(--ink-2);
+  background:rgba(255,255,255,.07);box-shadow:inset 0 0 0 .75px rgba(255,255,255,.08)}
+.tlb svg{width:22px;height:22px}
+.tlb svg.off{display:none}
+.tlb.big{width:54px;height:42px;color:#07121a;background:hsl(var(--lab) 66%);box-shadow:none}
+.tlb.big svg{width:26px;height:26px}
+.tlb.spd{width:auto;min-width:52px;padding:0 10px;font-size:13px;font-weight:680;
+  font-variant-numeric:tabular-nums;color:hsl(var(--lab) 74%)}
+.tlb.watch{width:auto;margin-left:auto;padding:0 13px;font-size:12.5px;font-weight:650}
+.tlb.watch svg{width:17px;height:17px}
+.tlb:active{transform:scale(.97)}
+
+.tlhop{align-items:center;gap:7px}
+.tlhl{font-size:10px;font-weight:700;letter-spacing:.07em;text-transform:uppercase;
+  color:var(--mute)}
+.tlhop .pill i{font-style:normal;opacity:.6;font-variant-numeric:tabular-nums}
+.tlhop .pill.off{opacity:.4}

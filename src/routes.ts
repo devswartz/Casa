@@ -7,7 +7,8 @@ import type { Audit } from './audit.js';
 import type { HaClient } from './ha.js';
 import type { Push } from './push.js';
 import type { Chat } from './chat.js';
-import { frigate, jellyfin, prometheus, proxyBytes, proxyStream, sure } from './upstreams.js';
+import { frigate, jellyfin, prometheus, proxyBytes, proxyRange, proxyStream, sure } from './upstreams.js';
+import { footageDay, footageDays, knownCamera, previewUrl, validDay } from './footage.js';
 import { PANEL_SURFACE, labDetail, labOverview } from './lab.js';
 import { moneyOverview } from './money.js';
 import { appDetail, appsOverview } from './apps.js';
@@ -601,7 +602,7 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
     const p = gate(req, reply, 'cameras');
     if (!p) return;
     const camera = req.params.camera;
-    if (!maySee(p, camera)) return notFound(reply);
+    if (!maySee(p, camera) || !(await knownCamera(camera))) return notFound(reply);
     const segs = await frigate.recordings(camera).catch(() => []);
     // Frigate buckets by LOCAL day and hour; so must this, or an hour lands on
     // the wrong date for everyone west of Greenwich.
@@ -662,6 +663,87 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
         .code(r.status)
         .header('content-type', r.contentType)
         .header('cache-control', 'private, max-age=60')
+        .send(r.body);
+    },
+  );
+
+  /* ------------------------------ the timeline ------------------------- */
+  /**
+   * Four reads behind one scrubbable day. See footage.ts for why each exists;
+   * the short version is that the old picker could not tell you which hour
+   * had anything in it, and all of this was already on the recorder.
+   */
+  app.get<{ Params: { camera: string } }>('/api/v1/footage/:camera/days', async (req, reply) => {
+    const p = gate(req, reply, 'cameras');
+    if (!p) return;
+    const { camera } = req.params;
+    if (!maySee(p, camera) || !(await knownCamera(camera))) return notFound(reply);
+    return { camera, tz: env.tz, days: await footageDays(camera) };
+  });
+
+  app.get<{ Params: { camera: string; day: string } }>('/api/v1/footage/:camera/day/:day', async (req, reply) => {
+    const p = gate(req, reply, 'cameras');
+    if (!p) return;
+    const { camera, day } = req.params;
+    if (!maySee(p, camera) || !(await knownCamera(camera))) return notFound(reply);
+    if (!validDay(day)) return notFound(reply);
+    return footageDay(camera, day);
+  });
+
+  /**
+   * One hour of timelapse, by the window the day document named.
+   *
+   * The Range header has to survive: a `<video>` scrubbing an mp4 is doing
+   * byte-range requests, and Safari will not scrub a file whose server
+   * answered 200 to one. `accept-ranges` goes back out for the same reason.
+   * These files never change once written, so they cache hard.
+   */
+  app.get<{ Params: { camera: string; start: string; end: string } }>(
+    '/api/v1/footage/:camera/preview/:start/:end',
+    async (req, reply) => {
+      const p = gate(req, reply, 'cameras');
+      if (!p) return;
+      const { camera } = req.params;
+      const start = Number(req.params.start);
+      const end = Number(req.params.end);
+      if (!maySee(p, camera) || !(await knownCamera(camera))) return notFound(reply);
+      if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start || end - start > 2 * 3600) {
+        return notFound(reply);
+      }
+      const url = await previewUrl(camera, start, end);
+      if (!url) return notFound(reply);
+      const r = await proxyRange(url, reply as never, req.headers.range as string | undefined);
+      if (!r.body) return reply.code(r.status).send();
+      reply.code(r.status)
+        .header('content-type', r.contentType)
+        .header('accept-ranges', 'bytes')
+        .header('cache-control', 'private, max-age=86400');
+      if (r.contentRange) reply.header('content-range', r.contentRange);
+      if (r.contentLength) reply.header('content-length', r.contentLength);
+      return reply.send(r.body);
+    },
+  );
+
+  /**
+   * A sharp frame at one second, so the picture stops being a 320-pixel blur
+   * the moment a scrub stops moving. Height is clamped because the default is
+   * 2560x1440 and half a megabyte.
+   */
+  app.get<{ Params: { camera: string; ts: string }; Querystring: { h?: string } }>(
+    '/api/v1/footage/:camera/frame/:ts',
+    async (req, reply) => {
+      const p = gate(req, reply, 'cameras');
+      if (!p) return;
+      const { camera } = req.params;
+      const ts = Number(req.params.ts);
+      if (!maySee(p, camera) || !(await knownCamera(camera))) return notFound(reply);
+      if (!Number.isFinite(ts) || ts < 1e9) return notFound(reply);
+      const h = Math.max(120, Math.min(720, Number(req.query.h) || 320));
+      const r = await proxyBytes(frigate.frameUrl(camera, ts, h));
+      if (r.status !== 200) return notFound(reply);
+      return reply.code(200)
+        .header('content-type', r.contentType)
+        .header('cache-control', 'private, max-age=3600')
         .send(r.body);
     },
   );

@@ -8,8 +8,9 @@
  * policy check. Live frames are cache-busted with `&t=`, never `?t=`: the
  * signed path already has a query string, and `?t=` would break the signature.
  */
-import { svg } from './icons.js?v=20';
-import { detailHead, esc } from './parts.js?v=20';
+import { svg } from './icons.js?v=21';
+import { detailHead, esc } from './parts.js?v=21';
+import { timelineHtml } from './timeline-view.js?v=21';
 
 /* Frigate tracks person, car, dog and cat; this house has no cat, so the
    filter was a pill that always came back empty. Frigate still TRACKS cats —
@@ -114,8 +115,6 @@ const hourLabel = (h) => {
   return `${((n + 11) % 12) + 1} ${n < 12 ? 'am' : 'pm'}`;
 };
 
-const mins = (s) => (s >= 3540 ? 'full hour' : `${Math.round(s / 60)} min`);
-
 /** "22:19:39" from an archived file name -> "10:19 pm". */
 const clock12 = (hms) => {
   const [h, m] = String(hms).split(':').map(Number);
@@ -123,32 +122,34 @@ const clock12 = (hms) => {
   return `${((h + 11) % 12) + 1}:${String(m).padStart(2, '0')} ${h < 12 ? 'am' : 'pm'}`;
 };
 
-export function olderHtml({ mode, camera, cameras, day, archive, footage, items, loading }) {
+export function olderHtml({ mode, camera, cameras, day, archive, footage, items, loading, tl }) {
   const cams = cameras.map((c) => `<button class="pill${c.name === camera ? ' on' : ''}"
       data-older-cam="${esc(c.name)}" type="button">${esc(prettyCam(c.name))}</button>`).join('');
-  const days = mode === 'clips'
-    ? (archive || []).map((d) => ({ day: d.day, sub: `${d.clips} clip${d.clips === 1 ? '' : 's'}` }))
-    : (footage || []).map((d) => ({ day: d.day, sub: `${d.hours.length} hour${d.hours.length === 1 ? '' : 's'}` }));
-
-  const body = loading ? '<p class="empty">loading…</p>'
-    : !days.length ? `<p class="empty">${mode === 'clips'
-        ? 'Nothing archived for this camera yet.'
-        : 'Frigate keeps about two days of continuous recording, and none of it is here yet.'}</p>`
-    : `<div class="daylist">${days.map((d) => `<button class="dayrow${d.day === day ? ' on' : ''}"
-          data-older-day="${esc(d.day)}" type="button">
-          <b>${esc(dayLabel(d.day))}</b><s>${esc(d.sub)}</s>${svg('chevron_right')}</button>
-        ${d.day === day ? `<div class="daybody">${
-          mode === 'clips' ? clipGrid(items) : hourGrid(items)}</div>` : ''}`).join('')}</div>`;
-
-  return detailHead('Older recordings', mode === 'clips'
+  const head = detailHead('Older recordings', mode === 'clips'
     ? 'Event clips kept on the archive drive, long after Frigate drops them.'
-    : 'The continuous recording — everything, not just events — for as long as Frigate holds it.', 'Cameras')
+    : 'Seven days of everything the camera saw. Scan it, or jump between the moments something moved.', 'Cameras')
     + `<div class="pills">
         <button class="pill${mode === 'clips' ? ' on' : ''}" data-older-mode="clips" type="button">Clips</button>
         <button class="pill${mode === 'footage' ? ' on' : ''}" data-older-mode="footage" type="button">Footage</button>
-      </div>
-      <div class="pills">${cams}</div>`
-    + body;
+      </div>`;
+
+  /*
+   * Footage is no longer a list of hours. It is its own instrument — a day
+   * strip, a motion ribbon and a transport — so the whole page below the mode
+   * pills comes from timeline-view.js, camera pills included.
+   */
+  if (mode === 'footage') return head + timelineHtml({ ...(tl || {}), camera, cameras });
+
+  const days = (archive || []).map((d) => ({ day: d.day, sub: `${d.clips} clip${d.clips === 1 ? '' : 's'}` }));
+
+  const body = loading ? '<p class="empty">loading…</p>'
+    : !days.length ? '<p class="empty">Nothing archived for this camera yet.</p>'
+    : `<div class="daylist">${days.map((d) => `<button class="dayrow${d.day === day ? ' on' : ''}"
+          data-older-day="${esc(d.day)}" type="button">
+          <b>${esc(dayLabel(d.day))}</b><s>${esc(d.sub)}</s>${svg('chevron_right')}</button>
+        ${d.day === day ? `<div class="daybody">${clipGrid(items)}</div>` : ''}`).join('')}</div>`;
+
+  return head + `<div class="pills">${cams}</div>` + body;
 }
 
 function clipGrid(items) {
@@ -162,14 +163,6 @@ function clipGrid(items) {
     </button>`).join('')}</div>`;
 }
 
-function hourGrid(hours) {
-  if (!hours) return '<p class="empty">loading…</p>';
-  if (!hours.length) return '<p class="empty">Nothing recorded that day.</p>';
-  return `<div class="hourgrid">${hours.map((h) => `<button class="hourcell"
-      data-hour-start="${h.start}" data-hour-end="${h.end}"
-      data-title="${esc(hourLabel(h.hour))}" type="button">
-      <b>${esc(hourLabel(h.hour))}</b><s>${esc(mins(h.seconds))}</s></button>`).join('')}</div>`;
-}
 
 /**
  * The full-screen live view: one camera, edge to edge, in the moving picture.

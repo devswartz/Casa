@@ -48,6 +48,40 @@ export async function proxyStream(
   };
 }
 
+/**
+ * Pipe an upstream response through, honouring the client's Range header.
+ *
+ * `<video>` seeking in an mp4 is byte-range seeking: Safari in particular
+ * will not scrub a file whose server answered 200 to a ranged request. The
+ * timelapse previews are the whole point of the timeline, so the range has
+ * to survive the proxy — header in, 206 and content-range back out.
+ */
+export async function proxyRange(
+  url: string,
+  reply: { raw: NodeJS.WritableStream & { on(ev: string, fn: () => void): unknown } },
+  range: string | undefined,
+): Promise<{
+  status: number;
+  contentType: string;
+  contentRange: string | null;
+  contentLength: string | null;
+  body: NodeJS.ReadableStream | null;
+}> {
+  const ac = new AbortController();
+  reply.raw.on('close', () => ac.abort());
+  const res = await fetch(url, {
+    headers: range ? { range } : {},
+    signal: ac.signal,
+  });
+  return {
+    status: res.status,
+    contentType: res.headers.get('content-type') ?? 'application/octet-stream',
+    contentRange: res.headers.get('content-range'),
+    contentLength: res.headers.get('content-length'),
+    body: res.body ? (Readable.fromWeb(res.body as never) as NodeJS.ReadableStream) : null,
+  };
+}
+
 // ---------------------------------------------------------------- Frigate ---
 export interface FrigateEvent {
   id: string;
@@ -98,9 +132,10 @@ export const frigate = {
    *
    * `after`/`before` are not optional in practice: without them Frigate
    * returns only the LAST HOUR, which looked exactly like "the archive only
-   * has an hour in it". Three days covers a two-day retention and its edges.
+   * has an hour in it". The window must cover the whole retention and its
+   * edges: eight days for the seven Frigate now keeps.
    */
-  async recordings(camera: string, hours = 72): Promise<Array<{ start_time: number; end_time: number; motion?: number }>> {
+  async recordings(camera: string, hours = 192): Promise<Array<{ start_time: number; end_time: number; motion?: number }>> {
     const now = Math.floor(Date.now() / 1000);
     const q = `after=${now - hours * 3600}&before=${now}`;
     return getJson(`${env.frigateUrl}/api/${encodeURIComponent(camera)}/recordings?${q}`);
@@ -115,7 +150,102 @@ export const frigate = {
   /** A plain mp4 of a range, for browsers with no native HLS. */
   rangeClipUrl: (camera: string, start: number, end: number) =>
     `${env.frigateUrl}/api/${encodeURIComponent(camera)}/start/${start}/end/${end}/clip.mp4`,
+
+  /* ---------------- what the timeline is built from ---------------- */
+
+  /**
+   * Per-day, per-hour counts for every day still retained — one small call.
+   *
+   * This is the fix for a picker where every hour looked identical: the hour
+   * rows carry their own motion, object and event counts, so "nothing
+   * happened between two and three" is visible without opening it. Frigate
+   * buckets by LOCAL day, hence the timezone.
+   */
+  async recordingsSummary(camera: string, tz: string): Promise<FrigateDaySummary[]> {
+    return getJson<FrigateDaySummary[]>(
+      `${env.frigateUrl}/api/${encodeURIComponent(camera)}/recordings/summary?timezone=${encodeURIComponent(tz)}`,
+    );
+  },
+
+  /**
+   * Every 10-second segment in a window, with its motion score.
+   *
+   * A day is ~8,600 of these and 1.7 MB on the wire, almost all of it the
+   * `motion_heatmap` grid nothing here uses. It is cheap for the server (90
+   * ms on the LAN) and far too much for a phone, so it is aggregated before
+   * it leaves the house — see footage.ts.
+   */
+  async segments(camera: string, after: number, before: number): Promise<FrigateSegment[]> {
+    return getJson<FrigateSegment[]>(
+      `${env.frigateUrl}/api/${encodeURIComponent(camera)}/recordings?after=${Math.floor(after)}&before=${Math.ceil(before)}`,
+    );
+  },
+
+  /** Alert and detection spans — the marks worth jumping between. */
+  async review(camera: string, after: number, before: number, limit = 500): Promise<FrigateReview[]> {
+    const q = `cameras=${encodeURIComponent(camera)}&after=${Math.floor(after)}&before=${Math.ceil(before)}&limit=${limit}`;
+    return getJson<FrigateReview[]>(`${env.frigateUrl}/api/review?${q}`);
+  },
+
+  /**
+   * The hourly timelapse files Frigate already writes and nothing was using.
+   *
+   * Each is 320x180, ~184 frames spanning a real 3600-second timeline, about
+   * 4 MB. Because the frames keep their true timestamps, seeking the file is
+   * seeking the hour: that is what makes scrubbing a day feel instant, and
+   * why the scan speed can be anything we like instead of whatever
+   * `playbackRate` survives.
+   */
+  async previews(camera: string, after: number, before: number): Promise<FrigatePreview[]> {
+    return getJson<FrigatePreview[]>(
+      `${env.frigateUrl}/api/preview/${encodeURIComponent(camera)}/start/${Math.floor(after)}/end/${Math.ceil(before)}`,
+    );
+  },
+  /** Only ever called with an `src` Frigate itself just handed us. */
+  previewFileUrl: (src: string) => `${env.frigateUrl}${src}`,
+
+  /**
+   * A real frame from the continuous recording at any second.
+   *
+   * 2560x1440 by default and 473 kB of it; `height` is not optional in
+   * practice. At 320 it is 46 kB in 185 ms, which is what lets the picture
+   * sharpen the moment a scrub stops moving.
+   */
+  frameUrl: (camera: string, ts: number, height: number) =>
+    `${env.frigateUrl}/api/${encodeURIComponent(camera)}/recordings/${Math.floor(ts)}/snapshot.jpg?height=${height}`,
 };
+
+export interface FrigateDaySummary {
+  day: string;
+  events: number;
+  hours: Array<{ hour: string; events: number; motion: number; objects: number; duration: number }>;
+}
+
+export interface FrigateSegment {
+  start_time: number;
+  end_time: number;
+  motion?: number;
+  objects?: number;
+  duration?: number;
+}
+
+export interface FrigateReview {
+  id: string;
+  camera: string;
+  start_time: number;
+  end_time: number | null;
+  severity: 'alert' | 'detection' | string;
+  has_been_reviewed?: boolean;
+  data?: { objects?: string[]; sub_labels?: string[]; zones?: string[]; thumb_time?: number };
+}
+
+export interface FrigatePreview {
+  camera: string;
+  src: string;
+  type: string;
+  start: number;
+  end: number;
+}
 
 // --------------------------------------------------------------- Jellyfin ---
 export interface JfItem {

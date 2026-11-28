@@ -6,12 +6,13 @@
  * it renders whatever /api/v1/rooms returns, so the curated list and the
  * policy decide what exists, never this file.
  */
-import { svg } from './icons.js?v=20';
-import { labDetailHtml, labOverviewHtml } from './lab-view.js?v=20';
-import { cameraDetailHtml, camerasHtml, liveHtml, olderHtml, playerHtml } from './cameras-view.js?v=20';
-import { moneyHtml, moneyLockedHtml } from './money-view.js?v=20';
-import { appDetailHtml, appsHtml } from './apps-view.js?v=20';
-import { detailHtml } from './thing-view.js?v=20';
+import { svg } from './icons.js?v=21';
+import { labDetailHtml, labOverviewHtml } from './lab-view.js?v=21';
+import { cameraDetailHtml, camerasHtml, liveHtml, olderHtml, playerHtml } from './cameras-view.js?v=21';
+import { SPEEDS, clockOf } from './timeline-view.js?v=21';
+import { moneyHtml, moneyLockedHtml } from './money-view.js?v=21';
+import { appDetailHtml, appsHtml } from './apps-view.js?v=21';
+import { detailHtml } from './thing-view.js?v=21';
 
 const S = { me: null, data: null, states: new Map(), ws: null, view: 'home', route: 'home' };
 
@@ -639,9 +640,15 @@ async function renderLab(key = null) {
 const CAM = { list: null, clips: [], filter: 'all', key: null, timer: 0, err: null,
               live: null, quality: 'high', wake: null,
               /* the `older` page: which store, which camera, which day, and
-                 that day's contents once fetched */
-              older: { mode: 'clips', camera: null, day: null, archive: null, footage: null,
-                       items: null, loading: false } };
+                 that day's contents once fetched. `tl` is the footage
+                 timeline, which keeps its own playhead because the transport
+                 mutates the DOM in place rather than re-rendering — a
+                 re-render would throw away the <video> and its buffer. */
+              older: { mode: 'clips', camera: null, day: null, archive: null,
+                       items: null, loading: false,
+                       tl: { days: null, day: null, data: null, playhead: 0, speed: 200,
+                             playing: false, hopMode: 'motion', tz: 'America/Chicago',
+                             timer: 0, sharpTimer: 0, src: null, scrubbing: false } } };
 
 async function loadClips() {
   const q = new URLSearchParams({ limit: '40' });
@@ -662,11 +669,19 @@ function liveRefresh(el) {
 
 async function renderCameras(key = null) {
   const el = $('view-cameras');
+  if (key !== 'older') tlTeardown();
   CAM.key = key;
   const paint = () => {
     if (CAM.err) { el.innerHTML = `<p class="empty">${esc(CAM.err)}</p>`; return; }
     if (!CAM.list) { el.innerHTML = '<p class="empty">loading…</p>'; return; }
-    if (key === 'older') { el.innerHTML = olderHtml({ ...CAM.older, cameras: CAM.list }); return; }
+    if (key === 'older') {
+      el.innerHTML = olderHtml({ ...CAM.older, cameras: CAM.list });
+      /* The timeline's <video>, playhead and pointer handlers belong to the
+         nodes that were just created, so they are attached here and nowhere
+         else. */
+      if (CAM.older.mode === 'footage') tlMount();
+      return;
+    }
     el.innerHTML = key
       ? cameraDetailHtml({ camera: key, cameras: CAM.list, clips: CAM.clips, filter: CAM.filter })
       : camerasHtml({ cameras: CAM.list, clips: CAM.clips, filter: CAM.filter });
@@ -709,8 +724,8 @@ async function renderCameras(key = null) {
 /* ------------------------------------------------------ older recordings --
  *
  * Two stores, one page: the clip archive on the DAS (months of events) and
- * the continuous recording Frigate still holds (about two days of
- * everything). Both are plain authenticated routes — a same-origin <video>
+ * the continuous recording Frigate holds, which is now seven days of
+ * everything. Both are plain authenticated routes — a same-origin <video>
  * sends the session cookie itself, and an HLS playlist's segment URIs are
  * relative, so a signed URL could not survive them anyway.
  */
@@ -718,45 +733,312 @@ async function ensureOlder() {
   const o = CAM.older;
   if (!o.camera) o.camera = CAM.list?.[0]?.name ?? null;
   if (!o.camera) return;
-  if (o.mode === 'clips' && !o.archive) {
-    const all = await apiJson('/api/v1/archive');
-    o.archive = (all.find((a) => a.camera === o.camera) || {}).days || [];
+
+  if (o.mode === 'clips') {
+    if (!o.archive) {
+      const all = await apiJson('/api/v1/archive');
+      o.archive = (all.find((a) => a.camera === o.camera) || {}).days || [];
+    }
+    if (o.day && !o.items) {
+      o.items = await apiJson(`/api/v1/archive/${encodeURIComponent(o.camera)}/${encodeURIComponent(o.day)}`);
+    }
+    return;
   }
-  if (o.mode === 'footage' && !o.footage) {
-    o.footage = await apiJson('/api/v1/footage/' + encodeURIComponent(o.camera));
+
+  const t = o.tl;
+  if (!t.days) {
+    const d = await apiJson('/api/v1/footage/' + encodeURIComponent(o.camera) + '/days');
+    t.days = d.days || [];
+    t.tz = d.tz || t.tz;
+    if (!t.day || !t.days.some((x) => x.day === t.day)) t.day = t.days[0]?.day ?? null;
   }
-  if (o.day && !o.items) {
-    o.items = o.mode === 'clips'
-      ? await apiJson(`/api/v1/archive/${encodeURIComponent(o.camera)}/${encodeURIComponent(o.day)}`)
-      : ((o.footage || []).find((x) => x.day === o.day) || {}).hours || [];
+  if (t.day && t.data?.day !== t.day) {
+    t.data = await apiJson(`/api/v1/footage/${encodeURIComponent(o.camera)}/day/${encodeURIComponent(t.day)}`);
+    t.playhead = openingMoment(t.data);
+    t.playing = false;
   }
+}
+
+/**
+ * Where a day opens.
+ *
+ * Not midnight: a day that opens on eight hours of an empty driveway teaches
+ * you nothing and is exactly the dead end the hour grid used to be. The first
+ * alert if the day has one, otherwise the busiest five minutes in it — so the
+ * first thing on screen is the thing most likely to be looked for.
+ */
+function openingMoment(d) {
+  if (!d) return 0;
+  if (d.markers?.length) return d.markers[0].thumb || d.markers[0].t;
+  let best = null;
+  for (const b of d.bars || []) if (!best || b.m > best.m) best = b;
+  return best && best.m > 0 ? Math.min(best.t + 150, d.last ?? d.end) : (d.first ?? d.start);
+}
+
+/* ----------------------------------------------------------- the transport --
+ *
+ * The <video> is never played. It holds Frigate's hourly timelapse, whose
+ * ~184 frames carry their real timestamps across a 3600-second timeline, so
+ * `currentTime = playhead - previewStart` lands on the right moment exactly.
+ * Stepping that by hand every 100 ms gives any speed we like and behaves the
+ * same in every browser, which `playbackRate` does not: Safari quietly
+ * refuses most of the range, and above about 8x no decoder keeps up with real
+ * footage anyway. At 200x one tick is one preview frame, which is the point
+ * where scanning stops being a slideshow.
+ */
+const TL_EL = () => $('view-cameras');
+
+function tlSeek(ts, force = false) {
+  const t = CAM.older.tl, d = t.data;
+  if (!d) return;
+  /* Clamp to what exists, not to the calendar day. Most of today is the
+     future: a scrubber that runs into it answers with a removed <video> and
+     a 404 frame, which reads as broken rather than as "nothing happened
+     yet". */
+  t.playhead = Math.min(d.last ?? d.end - 1, Math.max(d.first ?? d.start, ts));
+  const el = TL_EL();
+  const head = el.querySelector('.tlhead');
+  if (head) head.style.left = (((t.playhead - d.start) / (d.end - d.start)) * 100).toFixed(3) + '%';
+  const clock = el.querySelector('.tlclock b');
+  if (clock) clock.textContent = clockOf(t.playhead, t.tz);
+
+  const vid = el.querySelector('.tlvid');
+  const p = (d.previews || []).find((x) => t.playhead >= x.start && t.playhead < x.end);
+  if (vid) {
+    if (!p) {
+      /* No timelapse for this hour — it aged out with the recording, or the
+         hour is a gap. The sharp frame carries the page instead of a black
+         box. */
+      if (t.src) { t.src = null; vid.removeAttribute('src'); vid.load(); }
+    } else {
+      if (force || t.src !== p.url) { t.src = p.url; vid.src = p.url; }
+      tlVideoSeek(vid, t.playhead - p.start);
+    }
+  }
+  tlSharpSoon();
+}
+
+/** currentTime before metadata is a no-op, so wait for it exactly once. */
+function tlVideoSeek(vid, off) {
+  if (!Number.isFinite(off) || off < 0) return;
+  if (vid.readyState >= 1) { try { vid.currentTime = off; } catch { /* seeking a dead src */ } return; }
+  vid.onloadedmetadata = () => { try { vid.currentTime = off; } catch { /* ignore */ } };
+}
+
+/*
+ * The timelapse is 320x180 and looks it. Frigate will cut a real frame from
+ * the recording at any second for 46 kB, so the picture sharpens as soon as
+ * the scrub stops moving: blurry while you hunt, crisp when you have found
+ * it. Only when parked — asking for one per 100 ms tick would be 36,000
+ * frame requests for a day of scanning.
+ */
+function tlSharpSoon() {
+  const t = CAM.older.tl;
+  clearTimeout(t.sharpTimer);
+  const img = TL_EL().querySelector('.tlsharp');
+  /* Only drop it if it is the wrong second: the first paint already carries
+     the frame at the opening moment, and blinking it off and straight back on
+     is a flash for nothing. */
+  const want = String(Math.floor(t.playhead));
+  if (img && img.dataset.at !== want) img.classList.remove('on');
+  if (t.playing || t.scrubbing) return;
+  if (img && img.dataset.at === want && img.complete) { img.classList.add('on'); return; }
+  t.sharpTimer = setTimeout(tlSharp, 320);
+}
+
+function tlSharp() {
+  const t = CAM.older.tl;
+  const img = TL_EL().querySelector('.tlsharp');
+  if (!img || t.playing) return;
+  const at = Math.floor(t.playhead);
+  img.onload = () => img.classList.add('on');
+  img.onerror = () => img.classList.remove('on');
+  img.dataset.at = String(at);
+  img.src = `/api/v1/footage/${encodeURIComponent(CAM.older.camera)}/frame/${at}?h=720`;
+}
+
+/** Play/pause state and the speed label, mutated in place. */
+function tlChrome() {
+  const t = CAM.older.tl, el = TL_EL();
+  const btn = el.querySelector('[data-tl-play]');
+  if (btn) {
+    const icons = btn.querySelectorAll('svg');
+    if (icons[0]) icons[0].classList.toggle('off', t.playing);
+    if (icons[1]) icons[1].classList.toggle('off', !t.playing);
+    btn.setAttribute('aria-label', t.playing ? 'Pause' : 'Play');
+  }
+  const badge = el.querySelector('.tlspeed');
+  if (badge) { badge.textContent = t.speed + '\u00d7'; badge.hidden = !t.playing; }
+  const spd = el.querySelector('[data-tl-speed]');
+  if (spd) spd.textContent = t.speed + '\u00d7';
+}
+
+function tlPlay() {
+  const t = CAM.older.tl;
+  if (!t.data) return;
+  if (t.playhead >= (t.data.last ?? t.data.end) - 2) tlSeek(t.data.first ?? t.data.start);
+  t.playing = true;
+  tlChrome();
+  clearInterval(t.timer);
+  t.timer = setInterval(() => {
+    /* A background tab must not keep seeking: it would hold the connection
+       open and drain the phone for a picture nobody is looking at. */
+    if (S.view !== 'cameras' || CAM.key !== 'older' || document.hidden) { tlPause(); return; }
+    const next = t.playhead + t.speed / 10;
+    const stop = t.data.last ?? t.data.end - 1;
+    if (next >= stop) { tlSeek(stop); tlPause(); return; }
+    tlSeek(next);
+  }, 100);
+}
+
+function tlPause() {
+  const t = CAM.older.tl;
+  clearInterval(t.timer);
+  t.timer = 0;
+  t.playing = false;
+  tlChrome();
+  tlSharpSoon();
+}
+
+/**
+ * The thing that actually finds footage: hop, do not scan.
+ *
+ * Motion runs come from the segment scores at the 90th percentile of the
+ * day's own noise, so a windy night does not become a hop every ten seconds.
+ * Events are Frigate's own review items, which is the precise list when what
+ * you want is a person rather than a branch.
+ */
+function tlHop(dir) {
+  const t = CAM.older.tl, d = t.data;
+  if (!d) return;
+  const list = t.hopMode === 'events'
+    ? (d.markers || []).map((m) => m.thumb || m.t)
+    : (d.runs || []).map((r) => r.start);
+  if (!list.length) return;
+  const EPS = 2;
+  const next = dir > 0
+    ? list.find((x) => x > t.playhead + EPS)
+    : list.slice().reverse().find((x) => x < t.playhead - EPS);
+  if (next === undefined) return;
+  tlPause();
+  tlSeek(next);
+}
+
+/** Half an hour of the real recording from here, in the ordinary player. */
+function tlWatch() {
+  const t = CAM.older.tl, d = t.data;
+  if (!d) return;
+  tlPause();
+  const start = Math.floor(t.playhead);
+  const end = Math.min(Math.floor(d.end), start + 1800);
+  openFootage(CAM.older.camera, start, end, clockOf(start, t.tz));
+}
+
+/** Dragging the ribbon IS the scan. One pointer, captured, so a finger that
+ *  slides off the bar keeps scrubbing instead of stopping dead. */
+function tlBindScrub() {
+  const rib = TL_EL().querySelector('[data-tl-scrub]');
+  if (!rib) return;
+  const t = CAM.older.tl;
+  const posOf = (ev) => {
+    const r = rib.getBoundingClientRect();
+    const f = Math.min(1, Math.max(0, (ev.clientX - r.left) / r.width));
+    return t.data.start + f * (t.data.end - t.data.start);
+  };
+  rib.onpointerdown = (ev) => {
+    if (!t.data) return;
+    ev.preventDefault();
+    try { rib.setPointerCapture(ev.pointerId); } catch { /* mouse without capture */ }
+    t.scrubbing = true;
+    tlPause();
+    tlSeek(posOf(ev));
+  };
+  rib.onpointermove = (ev) => { if (t.scrubbing) tlSeek(posOf(ev)); };
+  const done = () => { if (!t.scrubbing) return; t.scrubbing = false; tlSharpSoon(); };
+  rib.onpointerup = done;
+  rib.onpointercancel = done;
+}
+
+/** Re-attach to a freshly rendered page. */
+function tlMount() {
+  const t = CAM.older.tl;
+  if (!t.data) return;
+  tlBindScrub();
+  tlChrome();
+  tlSeek(t.playhead, true);
+}
+
+/** Stop the clock and let go of the file. A 4 MB mp4 still downloading for a
+ *  page nobody is on is the same bug as a live stream left running. */
+function tlTeardown() {
+  const t = CAM.older.tl;
+  clearInterval(t.timer); t.timer = 0;
+  clearTimeout(t.sharpTimer);
+  t.playing = false;
+  t.scrubbing = false;
+  const vid = TL_EL().querySelector('.tlvid');
+  if (vid) { vid.removeAttribute('src'); vid.load(); }
+  t.src = null;
 }
 
 /**
  * Returns true when the tap belonged to this page.
  *
- * Every branch does the same two things: change the state, then ask for ONE
- * re-render. It used to call a loader that re-rendered, and the re-render
- * called the loader — mutual recursion with no base case, so opening a day
- * rebuilt the DOM (and all its images) forever. The server was answering in
- * 120 ms while the phone sat at 100% CPU for ten seconds; nothing in the API
- * timings could ever have shown it.
+ * Every branch either changes state and asks for ONE re-render, or mutates
+ * the DOM in place. It used to call a loader that re-rendered, and the
+ * re-render called the loader — mutual recursion with no base case, so
+ * opening a day rebuilt the DOM (and all its images) forever. The server was
+ * answering in 120 ms while the phone sat at 100% CPU for ten seconds;
+ * nothing in the API timings could ever have shown it.
  */
 async function olderClick(ev) {
-  const o = CAM.older;
+  const o = CAM.older, t = o.tl;
+
   const mode = ev.target.closest('[data-older-mode]');
   if (mode) {
+    if (mode.dataset.olderMode !== o.mode) tlTeardown();
     o.mode = mode.dataset.olderMode; o.day = null; o.items = null;
     await renderCameras('older');
     return true;
   }
   const cam = ev.target.closest('[data-older-cam]');
   if (cam) {
+    tlTeardown();
     o.camera = cam.dataset.olderCam;
-    o.archive = null; o.footage = null; o.day = null; o.items = null;
+    o.archive = null; o.day = null; o.items = null;
+    t.days = null; t.day = null; t.data = null;
     await renderCameras('older');
     return true;
   }
+
+  /* ---- the timeline, which re-renders as little as it can ---- */
+  const tday = ev.target.closest('[data-tl-day]');
+  if (tday) {
+    if (tday.dataset.tlDay !== t.day) { tlTeardown(); t.day = tday.dataset.tlDay; t.data = null; }
+    await renderCameras('older');
+    return true;
+  }
+  if (ev.target.closest('[data-tl-play]')) { if (t.playing) tlPause(); else tlPlay(); return true; }
+  const hop = ev.target.closest('[data-tl-hop]');
+  if (hop) { tlHop(Number(hop.dataset.tlHop)); return true; }
+  if (ev.target.closest('[data-tl-speed]')) {
+    t.speed = SPEEDS[(SPEEDS.indexOf(t.speed) + 1) % SPEEDS.length];
+    tlChrome();
+    return true;
+  }
+  if (ev.target.closest('[data-tl-watch]')) { tlWatch(); return true; }
+  const hm = ev.target.closest('[data-tl-hopmode]');
+  if (hm) {
+    t.hopMode = hm.dataset.tlHopmode;
+    for (const b of TL_EL().querySelectorAll('[data-tl-hopmode]')) {
+      b.classList.toggle('on', b.dataset.tlHopmode === t.hopMode);
+    }
+    return true;
+  }
+  /* The ribbon is driven by pointer events; swallow its click so nothing
+     below it treats a scrub as a tap on the page. */
+  if (ev.target.closest('[data-tl-scrub]')) return true;
+
   const day = ev.target.closest('[data-older-day]');
   if (day) {
     o.day = o.day === day.dataset.olderDay ? null : day.dataset.olderDay;
@@ -764,16 +1046,11 @@ async function olderClick(ev) {
     await renderCameras('older');
     return true;
   }
-  const hour = ev.target.closest('[data-hour-start]');
-  if (hour) {
-    openFootage(o.camera, Number(hour.dataset.hourStart), Number(hour.dataset.hourEnd), hour.dataset.title);
-    return true;
-  }
   return false;
 }
 
 /**
- * An hour of continuous footage.
+ * An hour of continuous footage, at 1x.
  *
  * HLS where the browser has it (Safari and the iOS shell do, natively), and a
  * plain mp4 of the same range where it does not — no player library either
