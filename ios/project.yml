@@ -8,7 +8,10 @@ options:
   createIntermediateGroups: true
 settings:
   base:
-    MARKETING_VERSION: "0.1.0"
+    # Must match the App Store Connect version this build is for. A binary
+    # declaring 0.1.0 lands under a pre-release version of that name and
+    # cannot be attached to store version 1.0.
+    MARKETING_VERSION: "1.0"
     CURRENT_PROJECT_VERSION: "1"
     SWIFT_VERSION: "5.10"
     # Set DEVELOPMENT_TEAM in CI (or locally) rather than committing it.
@@ -24,6 +27,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.devswartz.casa
         INFOPLIST_FILE: Casa/Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         # iPhone only. "1,2" would claim iPad support, and App Store
         # Connect then requires a full set of iPad screenshots for a layout
         # that was never designed for one — the web UI is a phone UI. Claiming
