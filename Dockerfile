@@ -32,7 +32,11 @@ COPY web ./web
 # exactly until the hand forgot: the live camera view shipped behind a `?v=20`
 # that phones had already cached from an earlier build of the same version.
 # Now it cannot drift — change any asset and every URL changes with it.
-RUN V=$(cat web/assets/*.js web/assets/*.css | md5sum | cut -c1-8) \
+# `find`, not `web/assets/*.js`: the glob does not descend into
+# web/assets/vendor/, so a vendored library upgrade would leave the hash
+# unchanged and phones would keep the old copy behind Cloudflare's four-hour
+# max-age — the same invisible-stale-asset bug this stamping exists to kill.
+RUN V=$(find web/assets -type f \( -name '*.js' -o -name '*.css' \) | sort | xargs cat | md5sum | cut -c1-8) \
  && sed -i "s/?v=[0-9a-f]\+/?v=$V/g" web/index.html web/assets/*.js \
  && echo "asset version: $V"
 USER node

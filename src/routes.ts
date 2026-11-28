@@ -15,6 +15,8 @@ import { appDetail, appsOverview } from './apps.js';
 import { signedPath, signedUrl, verify } from './sign.js';
 import { climateDetail, vacuumDetail } from './thing.js';
 import { archiveClips, archiveDays, archivePath, sendArchiveFile, thumbPath, warmThumbs } from './archive.js';
+import { TRACK_MAX, type People, type PersonLive, type Place } from './people.js';
+import { getTile, parseTile } from './tiles.js';
 
 export interface Deps {
   policy: Policy;
@@ -22,6 +24,7 @@ export interface Deps {
   ha: HaClient;
   push: Push;
   chat: Chat;
+  people: People;
 }
 
 /** Reads are denied as 404 so a refusal never confirms that something exists. */
@@ -60,14 +63,14 @@ const MDI_ICON: Record<string, string> = {
   'mdi:lightbulb': 'lightbulb', 'mdi:ceiling-light': 'lightbulb',
   'mdi:coach-lamp': 'lightbulb', 'mdi:candle': 'lightbulb',
   'mdi:floor-lamp': 'lightbulb', 'mdi:lamp': 'lightbulb',
-  'mdi:hearth': 'local_fire_department', 'mdi:radiator': 'mode_heat',
+  'mdi:fireplace': 'local_fire_department', 'mdi:radiator': 'mode_heat',
   'mdi:fan': 'mode_fan', 'mdi:sofa': 'weekend', 'mdi:television': 'tv', 'mdi:power-plug': 'outlet',
 };
 const NAME_ICON: Array<[RegExp, string]> = [
   [/\b(lights?|lamps?|candles?|sconces?|chandeliers?)\b/i, 'lightbulb'],
   [/\bfan\b/i, 'mode_fan'],
   [/\b(tv|television)\b/i, 'tv'],
-  [/\b(hearth|heat)\b/i, 'local_fire_department'],
+  [/\b(fireplace|heat)\b/i, 'local_fire_department'],
   [/\b(plug|outlet)\b/i, 'outlet'],
 ];
 const DOMAIN_ICON: Record<string, string> = {
@@ -97,7 +100,7 @@ function iconFor(entityId: string, attrs: Record<string, unknown> | undefined): 
 }
 
 export function registerRoutes(app: FastifyInstance, deps: Deps): void {
-  const { policy, audit, ha, push, chat } = deps;
+  const { policy, audit, ha, push, chat, people } = deps;
   const featured = new Set(loadFeatured());
   const who = (req: any) => req.principal as Principal;
 
@@ -830,6 +833,473 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
         .sort((a, b) => a.area.localeCompare(b.area)),
     };
   });
+
+  /* ====================================================== people =========
+   *
+   * The family map and its history — the Life360 replacement. Kept in one
+   * block after everything that came before it so the diff that added a
+   * whole feature reads as one thing.
+   *
+   * Three rules shape all of it:
+   *
+   *  1. A person this role may not see DOES NOT EXIST. Not 403 — 404, via the
+   *     same `notFound()` as every other refusal, and the key never appears
+   *     in a response or an error message. "no such person: X" and "you
+   *     may not see X" are the same sentence to anybody probing.
+   *
+   *  2. Positions are read from `ha.states` inside this process, so the
+   *     per-user HA entity filter never runs on this data. The `people`
+   *     surface plus `visible_to` in config/people.yaml IS the gate. Nothing
+   *     in config/policy.yaml needed widening for this feature — in
+   *     particular `member` still has no `device_tracker` domain, and must
+   *     not gain one as a tidy-up.
+   *
+   *  3. Writes are narrow. A place write is audited with its actor and open
+   *     to the same roles the surface is. A location point can only ever be
+   *     written for the caller's OWN person.
+   */
+
+  /** Per-person visibility, from people.yaml — never from the HA policy. */
+  const maySeePerson = (p: Principal, key: string): boolean =>
+    people.visibleTo(p.role).some((c) => c.key === key);
+
+  /** The house's own calendar day. Same reason as the footage buckets: a day
+   *  boundary in UTC puts the evening on tomorrow's timeline. */
+  const peopleDayFmt = new Intl.DateTimeFormat('en-CA', {
+    timeZone: env.tz, year: 'numeric', month: '2-digit', day: '2-digit',
+  });
+  const peopleLocalDay = (ms: number): string => {
+    const parts = peopleDayFmt.formatToParts(new Date(ms));
+    const get = (t: string) => parts.find((x) => x.type === t)?.value ?? '';
+    return `${get('year')}-${get('month')}-${get('day')}`;
+  };
+
+  /** `YYYY-MM-DD` and nothing else, the same strict shape the archive uses. */
+  const peopleIsDay = (s: string): boolean => {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return false;
+    const month = Number(s.slice(5, 7));
+    const dom = Number(s.slice(8, 10));
+    return month >= 1 && month <= 12 && dom >= 1 && dom <= 31;
+  };
+
+  /**
+   * The rows this caller may see, each marked if it IS the caller.
+   *
+   * `is_me` is here because "add a place where I am" has to know which row is
+   * the person holding the phone. The browser was inferring that by matching
+   * the signed-in username against a person's key and then against their
+   * first name — a guess that silently picks the wrong person's coordinates
+   * the day a name changes. The session already knows; say so.
+   */
+  const peopleFor = (p: Principal, rows: PersonLive[]): Array<PersonLive & { is_me: boolean }> => {
+    const allowed = new Set(people.visibleTo(p.role).map((c) => c.key));
+    const mine = people.list().find((c) => c.key === p.user)?.key ?? null;
+    return rows.filter((x) => allowed.has(x.key)).map((x) => ({ ...x, is_me: x.key === mine }));
+  };
+
+  app.get('/api/v1/people', async (req, reply) => {
+    const p = gate(req, reply, 'people');
+    if (!p) return;
+    return {
+      asof_ms: Date.now(),
+      stale_sec: env.locationStaleSec,
+      people: peopleFor(p, people.live()),
+    };
+  });
+
+  app.get<{ Params: { key: string } }>('/api/v1/people/:key', async (req, reply) => {
+    const p = gate(req, reply, 'people');
+    if (!p) return;
+    if (!maySeePerson(p, req.params.key)) return notFound(reply);
+    const one = people.one(req.params.key);
+    // Configured but with no fix yet is still a 404 here rather than a half
+    // person: the UI's list comes from /people, and a direct hit on a key it
+    // did not offer should tell you nothing.
+    if (!one) return notFound(reply);
+    return peopleFor(p, [one])[0];
+  });
+
+  app.get<{ Params: { key: string }; Querystring: { day?: string } }>(
+    '/api/v1/people/:key/timeline',
+    async (req, reply) => {
+      const p = gate(req, reply, 'people');
+      if (!p) return;
+      if (!maySeePerson(p, req.params.key)) return notFound(reply);
+      // Defaults to today in the house's timezone so the UI can open the page
+      // without first working out what day it is here.
+      const day = req.query.day ?? peopleLocalDay(Date.now());
+      // A malformed day is a 404, exactly as a malformed camera/day/file is in
+      // the footage routes: it names nothing, so there is nothing to report.
+      if (!peopleIsDay(day)) return notFound(reply);
+      // `truncated` travels with the day: a dense day is thinned to keep the
+      // response small, and a track drawn from fewer points than were stored
+      // must say so rather than quietly flattening someone's afternoon.
+      const { visits, track, truncated } = people.timeline(req.params.key, day, env.tz);
+      return { person: req.params.key, day, tz: env.tz, visits, track, truncated };
+    },
+  );
+
+  /*
+   * A day of track points is a few hundred; a month is tens of thousands, and
+   * a phone drawing a polyline of those is a locked-up tab. `max` is the
+   * caller's hint, `TRACK_MAX` is the ceiling, and `truncated` tells the UI to
+   * say "simplified" rather than quietly drawing a lie.
+   *
+   * The ceiling is imported from people.ts rather than written again here:
+   * the store thins to the same number, and two copies of a cap are two
+   * numbers that drift.
+   */
+  app.get<{ Params: { key: string }; Querystring: { from?: string; to?: string; max?: string } }>(
+    '/api/v1/people/:key/track',
+    async (req, reply) => {
+      const p = gate(req, reply, 'people');
+      if (!p) return;
+      if (!maySeePerson(p, req.params.key)) return notFound(reply);
+      const to = req.query.to === undefined ? Date.now() : Number(req.query.to);
+      const from = req.query.from === undefined ? to - 86_400_000 : Number(req.query.from);
+      if (!Number.isFinite(from) || !Number.isFinite(to) || to <= from) {
+        return reply.code(400).send({ error: 'from and to must be unix ms, with to after from' });
+      }
+      const max = Math.min(Math.max(Number(req.query.max ?? 2000) || 2000, 1), TRACK_MAX);
+      const out = people.track(req.params.key, from, to, max);
+      return { ...out, max, cap: TRACK_MAX };
+    },
+  );
+
+  // ------------------------------------------------------------- places ----
+  app.get('/api/v1/places', async (req, reply) => {
+    const p = gate(req, reply, 'people');
+    if (!p) return;
+    return { places: people.places() };
+  });
+
+  /*
+   * Place writes follow the `people` surface — admin AND member — on Devon's
+   * instruction, 2026-11-28: "let Vida add places too". They were admin-only
+   * in the first build on my own reasoning, never his.
+   *
+   * There is deliberately no separate gate left here. A role check with one
+   * consumer is the kind that drifts out of step with the policy it is
+   * supposed to express, and the surface already answers the question. Every
+   * write is still audited with the actor who made it, which is what makes a
+   * shared geofence list accountable rather than anonymous.
+   */
+
+  /*
+   * What a place may be, and why each bound is where it is:
+   *
+   *   name      1..60 characters. It is a label on a map pin, not a note.
+   *   lat/lon   the limits of the coordinate system itself. Anything outside
+   *             them is not a point on Earth, and `resolvePlace` would answer
+   *             nonsense for every fix from then on.
+   *   radius_m  25..20000. Below 25 m is inside GPS noise, so the place would
+   *             flap arrived/left all day and fill `place_visits` with
+   *             garbage; above 20 km it covers the metro and every point in
+   *             the house's life is "at" it.
+   */
+  const RADIUS_MIN_M = 25;
+  const RADIUS_MAX_M = 20_000;
+  interface PlaceInput {
+    name: string; lat: number; lon: number; radius_m: number; icon: string | null;
+  }
+  /** The validated fields, or the one-line reason there are none. `base` is
+   *  the existing row on a PATCH, so an omitted field means "leave it". */
+  const readPlace = (body: any, base?: Place): PlaceInput | string => {
+    const name = String(body?.name ?? base?.name ?? '').trim();
+    if (name.length < 1 || name.length > 60) return 'name must be 1 to 60 characters';
+    const given = (v: unknown, fallback: number | undefined): number =>
+      v === undefined || v === null || v === '' ? (fallback ?? NaN) : Number(v);
+    const lat = given(body?.lat, base?.lat);
+    const lon = given(body?.lon, base?.lon);
+    const radius_m = given(body?.radius_m, base?.radius_m);
+    if (!Number.isFinite(lat) || lat < -90 || lat > 90) return 'lat must be between -90 and 90';
+    if (!Number.isFinite(lon) || lon < -180 || lon > 180) return 'lon must be between -180 and 180';
+    if (!Number.isFinite(radius_m) || radius_m < RADIUS_MIN_M || radius_m > RADIUS_MAX_M) {
+      return `radius_m must be between ${RADIUS_MIN_M} and ${RADIUS_MAX_M} metres`;
+    }
+    // A short keyword the UI maps to a glyph. Stripped rather than rejected:
+    // it is decoration, and it is also the only free text that reaches a
+    // page, so it leaves here as [a-z0-9_-] and nothing else.
+    const rawIcon = body?.icon === undefined ? (base?.icon ?? null) : body.icon;
+    const icon = rawIcon === null || rawIcon === '' ? null
+      : String(rawIcon).replace(/[^a-z0-9_-]/gi, '').slice(0, 32) || null;
+    return { name, lat, lon, radius_m, icon };
+  };
+
+  app.post<{ Body: any }>('/api/v1/places', async (req, reply) => {
+    const p = gate(req, reply, 'people');
+    if (!p) return;
+    const f = readPlace(req.body);
+    if (typeof f === 'string') return reply.code(400).send({ error: f });
+    /*
+     * `savePlace`, not `upsertPlace`: it answers with the re-resolved people
+     * as well as the saved place. Devon drops a place around where he is
+     * standing and expects his own card to say "at Work" under his thumb; the
+     * extra round-trip the browser would otherwise need is exactly the window
+     * in which it shows a stale "Away".
+     */
+    const saved = people.savePlace(f);
+    audit.log({
+      user: p.user, role: p.role, device: p.device, source: 'ui',
+      method: 'POST /api/v1/places', target: saved.place.id,
+      params: { created: f }, decision: 'allow',
+    });
+    return reply.code(201).send({ place: saved.place, people: peopleFor(p, saved.people) });
+  });
+
+  app.patch<{ Params: { id: string }; Body: any }>('/api/v1/places/:id', async (req, reply) => {
+    const p = gate(req, reply, 'people');
+    if (!p) return;
+    const base = people.places().find((x) => x.id === req.params.id);
+    if (!base) return notFound(reply);
+    const f = readPlace(req.body, base);
+    if (typeof f === 'string') return reply.code(400).send({ error: f });
+    // Only what actually moved goes into the audit line. "someone updated a place"
+    // with no diff is not a record of anything, and this log is the only
+    // place a changed geofence is ever written down.
+    const changed: Record<string, { from: unknown; to: unknown }> = {};
+    for (const k of ['name', 'lat', 'lon', 'radius_m', 'icon'] as const) {
+      if (f[k] !== base[k]) changed[k] = { from: base[k], to: f[k] };
+    }
+    // A place seeded from an HA zone CAN be edited here — renaming or
+    // resizing it locally is the point of having our own `places` table — and
+    // the edit deliberately does not write back to HA. Hard rule 1: six
+    // presence automations key off HA's own zones, and one of them opens a
+    // garage door.
+    const saved = people.savePlace({ id: base.id, ...f });
+    audit.log({
+      user: p.user, role: p.role, device: p.device, source: 'ui',
+      method: 'PATCH /api/v1/places/:id', target: base.id,
+      params: { changed, mirrors_ha_zone: base.ha_zone ?? null }, decision: 'allow',
+    });
+    return { place: saved.place, people: peopleFor(p, saved.people) };
+  });
+
+  app.delete<{ Params: { id: string } }>('/api/v1/places/:id', async (req, reply) => {
+    const p = gate(req, reply, 'people');
+    if (!p) return;
+    const base = people.places().find((x) => x.id === req.params.id);
+    if (!base) return notFound(reply);
+    if (base.ha_zone) {
+      /*
+       * It mirrors an HA zone, so the seeder puts it straight back on the
+       * next start: the delete would appear to work and then undo itself,
+       * which is the worst of the three possible behaviours.
+       *
+       * Said out loud as a 409 rather than hidden as a 404 — this is not a
+       * secrecy question. The caller is an admin who can already see the
+       * place and its `ha_zone` in /places; the useful answer is what to do
+       * instead.
+       */
+      audit.log({
+        user: p.user, role: p.role, device: p.device, source: 'ui',
+        method: 'DELETE /api/v1/places/:id', target: base.id,
+        decision: 'deny', reason: `mirrors HA zone ${base.ha_zone}`,
+      });
+      return reply.code(409).send({
+        error: 'mirrors_ha_zone',
+        ha_zone: base.ha_zone,
+        message: `"${base.name}" mirrors the Home Assistant zone ${base.ha_zone}, and would be re-seeded the next time casa starts. Remove the zone in Home Assistant instead, or rename this place here.`,
+      });
+    }
+    const removed = people.removePlace(base.id);
+    audit.log({
+      user: p.user, role: p.role, device: p.device, source: 'ui',
+      method: 'DELETE /api/v1/places/:id', target: base.id,
+      params: { deleted: { name: base.name, lat: base.lat, lon: base.lon, radius_m: base.radius_m } },
+      decision: 'allow',
+    });
+    return { ok: removed.deleted, id: base.id, people: peopleFor(p, removed.people) };
+  });
+
+  // ------------------------------------------------------------- ingest ----
+  /*
+   * Where casa's own iOS app will post the trail.
+   *
+   * Nothing calls this yet — today's points come from HA's trackers, read
+   * in-process. It exists now so the native work has a target that already
+   * exists, and so that the swap changes nothing above it.
+   *
+   * THE PERSON KEY COMES FROM THE SESSION, NEVER FROM THE BODY. A `person`
+   * field in the payload is ignored outright. This is the one route in casa
+   * where a signed-in member could otherwise write history attributed to
+   * somebody else — a fabricated trail for the person whose arrival unlocks
+   * the front door — so the authenticated identity is the only input that
+   * decides whose row it becomes. The source string is ours to state for the
+   * same reason: provenance a caller can choose is not provenance.
+   */
+  const INGEST_MAX_POINTS = 200;
+  /** A phone's clock can be minutes out, and a point from a flight crosses
+   *  zones; a day of slack covers both. Anything beyond it is a broken clock,
+   *  and a fix dated next week would sit at the top of the timeline forever. */
+  const INGEST_FUTURE_MS = 24 * 3_600_000;
+  /** Older than this is a backfill, not a report. `CASA_LOCATION_BACKFILL_DAYS`
+   *  is the sanctioned path for history, and it reads HA's recorder directly. */
+  const INGEST_PAST_MS = 30 * 86_400_000;
+  /** Below this an epoch is in seconds; above it, milliseconds. A 10-digit ms
+   *  value would be 1970, so there is no ambiguity to guess wrong about. */
+  const INGEST_SECONDS_CEILING = 1e11;
+
+  /*
+   * The app does not exist yet, so this accepts the spellings it is plausibly
+   * going to use (`ts_ms`, `ts`, `timestamp`; epoch ms, epoch seconds, or
+   * ISO-8601) rather than making the first build of an iOS client a protocol
+   * negotiation.
+   *
+   * A MISSING timestamp is an error, not "now". The store is keyed
+   * UNIQUE(person, ts, source), so stamping `now` on a batch uploaded after a
+   * day offline would collapse the whole trail onto one instant and keep
+   * exactly one point of it.
+   */
+  const ingestTsOf = (pt: any): number | null => {
+    const raw = pt?.ts_ms ?? pt?.ts ?? pt?.timestamp;
+    const fromNumber = (n: number) =>
+      n < INGEST_SECONDS_CEILING ? Math.round(n * 1000) : Math.round(n);
+    if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) return fromNumber(raw);
+    if (typeof raw === 'string' && raw.trim() !== '') {
+      const n = Number(raw);
+      if (Number.isFinite(n) && n > 0) return fromNumber(n);
+      const parsed = Date.parse(raw);
+      return Number.isFinite(parsed) ? parsed : null;
+    }
+    return null;
+  };
+  const ingestNum = (v: unknown): number | null =>
+    v === undefined || v === null || v === '' || !Number.isFinite(Number(v)) ? null : Number(v);
+
+  app.post<{ Body: any }>('/api/v1/ingest/location', async (req, reply) => {
+    const p = gate(req, reply, 'people');
+    if (!p) return;
+
+    /*
+     * Session → person. casa's user names and people.yaml's keys are the same
+     * strings today, so the match is direct; if they ever
+     * diverge this becomes a `casa_user:` field in people.yaml and a lookup
+     * here — never a body parameter.
+     *
+     * `list()`, not `visibleTo()`: this is your own trail, and whether your
+     * role may look at the map is a different question from whether you may
+     * report where you are. A user who maps to no person gets a 404 — there
+     * is nothing here for them, and saying more would tell them which keys
+     * exist.
+     */
+    const me = people.list().find((c) => c.key === p.user);
+    if (!me) {
+      audit.log({
+        user: p.user, role: p.role, device: p.device, source: 'ui',
+        method: 'POST /api/v1/ingest/location', target: 'ingest',
+        decision: 'deny', reason: 'no person is configured for this user',
+      });
+      return notFound(reply);
+    }
+
+    const body: any = req.body ?? {};
+    // `{points:[...]}` is what the app will send after a period offline; a
+    // bare point is the convenient shape for a single live fix and for a
+    // one-line curl during the native build.
+    const raw: any[] | null = Array.isArray(body.points)
+      ? body.points
+      : (body && typeof body === 'object' && body.lat !== undefined ? [body] : null);
+    if (!raw || raw.length === 0) {
+      return reply.code(400).send({ error: 'points[] or a single point with lat and lon is required' });
+    }
+    if (raw.length > INGEST_MAX_POINTS) {
+      // 413 rather than a silent truncation: the app has to know the batch did
+      // not land, or it will drop the tail of a day's trail and never retry.
+      return reply.code(413).send({ error: 'too_many_points', max: INGEST_MAX_POINTS, sent: raw.length });
+    }
+
+    const now = Date.now();
+    const results = raw.map((pt) => {
+      const lat = Number(pt?.lat);
+      const lon = Number(pt?.lon);
+      if (!Number.isFinite(lat) || lat < -90 || lat > 90) {
+        return { stored: false, place_id: null, reason: 'bad_lat' };
+      }
+      if (!Number.isFinite(lon) || lon < -180 || lon > 180) {
+        return { stored: false, place_id: null, reason: 'bad_lon' };
+      }
+      const ts = ingestTsOf(pt);
+      if (ts === null) return { stored: false, place_id: null, reason: 'missing_timestamp' };
+      if (ts > now + INGEST_FUTURE_MS) return { stored: false, place_id: null, reason: 'timestamp_in_future' };
+      if (ts < now - INGEST_PAST_MS) return { stored: false, place_id: null, reason: 'timestamp_too_old' };
+      // One bad reading does not fail the batch: an offline phone's upload is
+      // the one thing that must not be all-or-nothing.
+      const out = people.ingest({
+        person: me.key,
+        ts_ms: ts,
+        lat,
+        lon,
+        accuracy: ingestNum(pt?.accuracy),
+        speed: ingestNum(pt?.speed),
+        course: ingestNum(pt?.course),
+        battery: ingestNum(pt?.battery) === null ? null : Math.round(Number(pt.battery)),
+        source: 'casa:ios',
+      });
+      return out.reason
+        ? { stored: out.stored, place_id: out.place_id, reason: out.reason }
+        : { stored: out.stored, place_id: out.place_id };
+    });
+
+    const stored = results.filter((r) => r.stored).length;
+    /*
+     * Routine ingest is NOT audited.
+     *
+     * A phone reporting every few minutes is roughly five hundred rows a day,
+     * which would push every real event out of the last-100 window the audit
+     * view reads — an audit log nobody can read is not an audit log. Anything
+     * unusual is still recorded, and the points themselves are the record of
+     * what was written.
+     */
+    if (stored < results.length) {
+      const reasons = [...new Set(results.filter((r) => !r.stored).map((r) => r.reason ?? 'rejected'))];
+      audit.log({
+        user: p.user, role: p.role, device: p.device, source: 'ui',
+        method: 'POST /api/v1/ingest/location', target: me.key,
+        params: { received: results.length, stored, reasons }, decision: 'deny',
+        reason: `${results.length - stored} of ${results.length} points rejected`,
+      });
+    }
+    return { person: me.key, received: results.length, stored, results };
+  });
+
+  // -------------------------------------------------------------- tiles ----
+  /*
+   * The map's own pixels. See src/tiles.ts for why they are proxied at all —
+   * in one line: a direct tile URL hands a third party a live feed of where
+   * this household is looking at a map.
+   *
+   * Registered as `:y` with the `.png` stripped here rather than as `:y.png`.
+   * Both spellings work in the router; one fewer router feature in the path of
+   * the only route in this app that turns URL integers into a filesystem path
+   * is worth the one line. Validation lives in `parseTile`, which is pure and
+   * has its own tests.
+   */
+  app.get<{ Params: { z: string; x: string; y: string } }>(
+    '/api/v1/tiles/:z/:x/:y',
+    async (req, reply) => {
+      const p = gate(req, reply, 'people');
+      if (!p) return;
+      const t = parseTile(req.params.z, req.params.x, req.params.y.replace(/\.png$/, ''));
+      // Not a tile that can exist. 404, like every other unknown thing.
+      if (!t) return notFound(reply);
+      const tile = await getTile(t);
+      // Upstream failed AND nothing was cached: a broken dependency, not a
+      // missing resource. The map leaves a hole and the next pan retries.
+      if (!tile) return reply.code(502).send({ error: 'tile_unavailable' });
+      return reply
+        .code(200)
+        .header('content-type', 'image/png')
+        // A tile for a given z/x/y does not change meaningfully, so a browser
+        // should never ask twice. `private` on purpose: Cloudflare sits in
+        // front of this app, and a shared edge cache of exactly which squares
+        // of the world this household looks at is the thing the proxy exists
+        // to avoid.
+        .header('cache-control', 'private, max-age=2592000, immutable')
+        .header('x-tile-source', tile.from)
+        .send(tile.body);
+    },
+  );
 }
 
 function pick(attrs: Record<string, unknown> | undefined, keys: string[]): Record<string, unknown> {

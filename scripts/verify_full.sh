@@ -343,6 +343,70 @@ print('  answer:', (d.get('text') or d.get('error'))[:240])
 print('  cards:', d.get('cards'), '| tokens:', d.get('usage'))
 " 2>&1 | head -4
 
+echo "== people: the family map =="
+# Person keys come from the API's own answer, not from this file: the repo is
+# public, and who lives here is config/people.yaml's business. Same reason the
+# admin subject is read from config/users.yaml above.
+PKEYS=$(curl -s "${A[@]}" $API/api/v1/people | python3 -c "
+import sys,json
+try: print(' '.join(p['key'] for p in json.load(sys.stdin).get('people',[])))
+except Exception: print('')
+" 2>/dev/null)
+P1=$(echo "$PKEYS" | awk '{print $1}')
+[ -n "${P1:-}" ] || echo "  (no people configured — per-person checks skipped)"
+chk "people overview (admin)"               200 "$(code "${A[@]}" $API/api/v1/people)"
+chk "the map needs a session"               401 "$(code $API/api/v1/people)"
+chk "an invisible person is 404, not 403"   404 "$(code "${A[@]}" $API/api/v1/people/nobody)"
+[ -n "${P1:-}" ] && chk "timeline for today"                    200 "$(code "${A[@]}" "$API/api/v1/people/$P1/timeline?day=$(date +%F)")"
+[ -n "${P1:-}" ] && chk "a malformed day is refused"            404 "$(code "${A[@]}" "$API/api/v1/people/$P1/timeline?day=2026-13-99")"
+[ -n "${P1:-}" ] && chk "track defaults to the last 24h"        200 "$(code "${A[@]}" $API/api/v1/people/$P1/track)"
+chk "places list"                           200 "$(code "${A[@]}" $API/api/v1/places)"
+[ "$MEMBER_CHECKS" = yes ] && chk "the map is symmetric: a member sees it"  200 "$(code "${M[@]}" $API/api/v1/people)"
+# Place writes follow the `people` surface, so a member may make one. The body
+# is deliberately INVALID — a 1 m radius is below the 25 m floor — so this
+# proves the request got PAST authorization and died at validation, without
+# ever leaving a stray place behind. A 404 would mean it was refused outright,
+# which is no longer the policy.
+[ "$MEMBER_CHECKS" = yes ] && chk "a member may create a place"        400 "$(code -X POST "${M[@]}" -H 'Content-Type: application/json' -d '{"name":"verify","lat":12.3456,"lon":-65.4321,"radius_m":1}' $API/api/v1/places)"
+# The ingest route exists for casa's own iOS collector. NEVER post a real point
+# from a verification run: a fabricated fix would land in a person's actual
+# location history and show up in their timeline as a place they never were.
+# An empty body proves the route is alive and validating, and writes nothing.
+chk "ingest refuses an empty body"          400 "$(code -X POST "${A[@]}" -H 'Content-Type: application/json' -d '{}' $API/api/v1/ingest/location)"
+chk "ingest needs a session"                401 "$(code -X POST $API/api/v1/ingest/location)"
+
+echo "  --- map tiles (proxied, so no tile host ever sees the household) ---"
+chk "a map tile is served"                  200 "$(code "${A[@]}" $API/api/v1/tiles/2/1/1.png)"
+chk "tiles need a session"                  401 "$(code $API/api/v1/tiles/2/1/1.png)"
+# Clamping z would answer a z=22 request with the z=19 tile at z=22's
+# coordinates: a real picture of the wrong place, with no error anywhere.
+chk "zoom 22 is refused, not clamped"       404 "$(code "${A[@]}" $API/api/v1/tiles/22/1/1.png)"
+chk "a traversal tile path is refused"      404 "$(code --path-as-is "${A[@]}" "$API/api/v1/tiles/12/../../../etc/passwd")"
+echo "  tile came from: $(curl -s -o /dev/null -D - "${A[@]}" $API/api/v1/tiles/2/1/1.png | tr -d '\r' | awk -F': ' '/^[xX]-tile-source/{print $2}')"
+
+echo "  --- the people view itself ---"
+chk "people view module"                    200 "$(code $API/assets/people-view.js)"
+chk "vendored leaflet js"                   200 "$(code $API/assets/vendor/leaflet.js)"
+chk "vendored leaflet css"                  200 "$(code $API/assets/vendor/leaflet.css)"
+# A family map must not phone anyone. The ONLY external origin allowed to
+# appear is openstreetmap.org, which is the attribution link OSM's licence
+# requires; anything else means a CDN, a font, a tile host or a geocoder got
+# in, and with it a third party learning where this family is.
+chk "the people view calls nothing external" 0 "$(curl -s $API/assets/people-view.js | grep -oE 'https?://[a-z0-9.-]+' | grep -cv 'openstreetmap\.org' || true)"
+chk "no external url() in the stylesheet"    0 "$(curl -s $API/assets/styles.css | grep -cE 'url\(\s*.?https?:' || true)"
+echo "  $(curl -s "${A[@]}" $API/api/v1/people | python3 -c "
+import sys,json
+d=json.load(sys.stdin)
+for p in d.get('people',[]):
+    where=p.get('place_name') or (f\"{round((p.get('distance_m') or 0)/1609.34,1)} mi {p.get('bearing') or ''} of home\" if p.get('distance_m') is not None else 'unknown')
+    print(f\"{p['name']}: {where}\" + (' [stale]' if p.get('stale') else ''), end='  |  ')
+" 2>/dev/null)"
+echo "  $(curl -s "${A[@]}" $API/api/v1/health | python3 -c "
+import sys,json
+d=json.load(sys.stdin).get('people',{})
+print('store:', d.get('points'), 'points,', d.get('visits'), 'visits, backfilled', d.get('backfilled'), ', push_ha', d.get('push_ha'))
+" 2>/dev/null)"
+
 # A green run with checks MISSING is worse than a red one: nothing in the
 # output says anything is wrong, so you have to already know the number.
 #
@@ -356,7 +420,7 @@ print('  cards:', d.get('cards'), '| tokens:', d.get('usage'))
 # not. Adding checks never breaks this; losing them always does. Raise the
 # floor when a section is merged in — and if someone forgets, the run still
 # passes rather than blocking on a stale constant.
-CHECKS_EXPECTED=76
+CHECKS_EXPECTED=94
 TOTAL=$((PASS + FAIL))
 
 echo

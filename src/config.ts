@@ -10,8 +10,23 @@ export interface UserMapping {
   email?: string | null;
 }
 
-const num = (v: string | undefined, fallback: number) =>
-  v === undefined || v === '' ? fallback : Number(v);
+/**
+ * A numeric env var, or the default.
+ *
+ * The non-finite branch matters more than it looks. `CASA_LOCATION_MIN_METRES='25m'`
+ * used to yield NaN, and NaN makes every comparison false — so the location
+ * throttle silently stopped storing anything but place changes, with no error
+ * anywhere. A typo must not be able to disable a feature quietly.
+ */
+const num = (v: string | undefined, fallback: number) => {
+  if (v === undefined || v === '') return fallback;
+  const n = Number(v);
+  if (!Number.isFinite(n)) {
+    console.warn(`casa: env value ${JSON.stringify(v)} is not a number, using ${fallback}`);
+    return fallback;
+  }
+  return n;
+};
 
 /**
  * The APNs signing key, as PEM.
@@ -107,6 +122,42 @@ export const env = {
   archiveDir: process.env.CASA_ARCHIVE_DIR ?? '/archive',
   /** The house's own clock. Frigate buckets recordings by LOCAL day and hour. */
   tz: process.env.CASA_TZ ?? 'America/Chicago',
+
+  // People / location history. See docs/design/people.md.
+  peoplePath: process.env.CASA_PEOPLE_PATH ?? '/app/config/people.yaml',
+  /** 0 = keep forever. Two throttled phones are ~35k rows a year. */
+  locationKeepDays: num(process.env.CASA_LOCATION_KEEP_DAYS, 0),
+  /** A parked phone reports every few seconds; this is the throttle. */
+  locationMinMetres: num(process.env.CASA_LOCATION_MIN_METRES, 25),
+  /** …unless this long has passed, or the resolved place changed. */
+  locationMinSec: num(process.env.CASA_LOCATION_MIN_SEC, 60),
+  /** One-time import from HA's recorder on first start. It purges at 10 days,
+   *  so there is nothing older to fetch and this only ever runs once. */
+  locationBackfillDays: num(process.env.CASA_LOCATION_BACKFILL_DAYS, 10),
+  /** Push casa's own fixes back into HA. Leave off: six automations key off
+   *  HA's presence and one of them opens the garage door on arrival. */
+  locationPushHa: (process.env.CASA_LOCATION_PUSH_HA ?? 'false') === 'true',
+  /** Older than this and the UI says so instead of implying it is live. Also
+   *  how long a tracker may sit unchanged before a tracker behind it in the
+   *  person's list is allowed to speak. */
+  locationStaleSec: num(process.env.CASA_LOCATION_STALE_SEC, 2700),
+  /** Hysteresis. A place is ENTERED at its radius but only LEFT this much
+   *  past it, so a motionless phone jittering across a boundary does not
+   *  manufacture a visit per fix. */
+  locationExitMarginM: num(process.env.CASA_LOCATION_EXIT_MARGIN_M, 50),
+  /** A fix this coarse says nothing about which side of a 100 m boundary the
+   *  phone is on, so it is stored but not allowed to change the place. */
+  locationPlaceAccuracyMax: num(process.env.CASA_LOCATION_PLACE_ACCURACY_MAX, 250),
+  /** A place visit shorter than this, between two stays at the SAME place, is
+   *  GPS noise rather than a trip, and is folded back into them. */
+  locationMinDwellSec: num(process.env.CASA_LOCATION_MIN_DWELL_SEC, 180),
+
+  // Map tiles, fetched through our own proxy so the tile host sees casa's IP
+  // and a viewport — never a browser, a session or a person.
+  tileUrl: process.env.CASA_TILE_URL ?? 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+  tileCacheDays: num(process.env.CASA_TILE_CACHE_DAYS, 30),
+  /** An honest UA with a contactable scale, per OSM's tile usage policy. */
+  tileUa: process.env.CASA_TILE_UA ?? 'casa/0.1 (private homelab; 1 household)',
 };
 
 export function loadPolicy(path = env.policyPath): Policy {

@@ -189,3 +189,64 @@ test('filtering the whole entity inventory leaks nothing', () => {
 
   console.log(`      inventory ${states.length} · admin sees ${adminVisible.length} · member sees ${memberVisible.length}`);
 });
+
+/* ----------------------------------------------------------- people ------
+ * The family map. Added 2026-11-28 with the People feature.
+ */
+
+test('the people surface is symmetric: admin and member both reach it', () => {
+  // Deliberate, and the reason the surface exists at all: a family map only
+  // one person can open is not a replacement for Life360. Per-PERSON
+  // visibility is the finer gate and lives in config/people.yaml
+  // (`visible_to`), so narrowing this is a one-line change here.
+  for (const role of ['admin', 'member']) {
+    assert.equal(canSurface(policy, role, 'people').allow, true, role);
+  }
+});
+
+test('an unknown role reaches the map no more than anything else', () => {
+  assert.equal(canSurface(policy, 'guest', 'people').allow, false);
+  assert.equal(canSurface(policy, '', 'people').allow, false);
+  assert.equal(canSurface(policy, 'admin', 'people_places').allow, false,
+    'there is no second places surface — place writes are a role check in routes.ts');
+});
+
+test('the map demands no second passkey', () => {
+  // Same decision as Money on 2026-11-27: signing in to casa IS a passkey
+  // ceremony, and a map you cannot open with your own session is a map
+  // nobody opens. (The loop above over every surface covers this too; it is
+  // stated here so a future edit to policy.yaml fails on the specific line.)
+  assert.equal(canSurface(policy, 'admin', 'people').stepup ?? false, false);
+  assert.equal(canSurface(policy, 'member', 'people').stepup ?? false, false);
+});
+
+test('People added nothing to the step-up or assistant_never lists', () => {
+  // Those two lists answer questions about doors and mains power. Location
+  // is a READ surface with one admin-only write, and a `person.*` or
+  // `device_tracker.*` pattern appearing in either list would mean somebody
+  // had reached for the wrong mechanism.
+  for (const pattern of [...(policy.stepup ?? []), ...(policy.assistant_never ?? [])]) {
+    assert.ok(!/^(person|device_tracker|zone)\./.test(pattern),
+      `${pattern} does not belong in an entity gate — people.yaml is the gate`);
+  }
+});
+
+test('People did not widen any role’s raw entity access', () => {
+  // The server reads positions from its own in-process HA state cache, so the
+  // per-user entity filter never runs on the People routes and nothing needed
+  // widening. `device_tracker` staying out of member is the specific thing:
+  // adding it would hand her 18 router-based trackers of pure noise and
+  // silently broaden her raw /states view, which is exactly the "tidy-up"
+  // the comments in policy.yaml warn about.
+  assert.equal(policy.roles.member.ha.allow_domains.includes('device_tracker'), false,
+    'member must not gain device_tracker for the People feature');
+  assert.equal(policy.roles.admin.ha.allow_domains.includes('device_tracker'), true);
+  // Positions are read, never written back: HA stays authoritative for
+  // presence because six automations key off it and one opens a garage door.
+  for (const role of Object.keys(policy.roles)) {
+    for (const domain of ['person', 'device_tracker', 'zone']) {
+      assert.equal(policy.roles[role].ha.write_domains.includes(domain), false,
+        `${role} must not be able to write ${domain}`);
+    }
+  }
+});

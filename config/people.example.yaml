@@ -1,0 +1,38 @@
+# Who the map shows, and where each person's position comes from. THE EXAMPLE
+# — the deployment keeps its own config/people.yaml, which is not committed:
+# naming a person's phone, their home-automation person entity and the people
+# allowed to watch them is exactly the inventory this repo takes out.
+#
+# `trackers` is ORDERED and the order is load-bearing: the first tracker
+# currently holding a real fix wins. A tracker that reports only home/away
+# with no coordinates — a router or ARP-based one — never produces a point and
+# can never displace a GPS fix, which is why a person whose automation-side
+# person entity is driven by a router tracker still maps correctly.
+#
+# When casa's own iOS app starts reporting it goes at the FRONT of this list
+# and the companion app stays behind it as a fallback beacon. Nothing else
+# changes: the collector is swappable by design.
+people:
+  - key: person_one
+    name: Person One
+    ha_person: person.person_one
+    trackers:
+      - device_tracker.person_one_router   # presence only, no coordinates
+      - device_tracker.person_one_phone    # the GPS one
+    battery: sensor.person_one_phone_battery_level
+    geocode: sensor.person_one_phone_geocoded_location
+    # Who may see this person at all, by role. Symmetric by default.
+    visible_to: [admin, member]
+
+  - key: person_two
+    name: Person Two
+    ha_person: person.person_two
+    trackers:
+      - device_tracker.person_two_phone
+    # A companion app with its sensors switched off at the app level exposes
+    # no battery or geocode entity at all — not an unavailable one, an absent
+    # one. Say null rather than naming an entity that will never exist; both
+    # arrive for free when casa's own app becomes the collector.
+    battery: null
+    geocode: null
+    visible_to: [admin, member]

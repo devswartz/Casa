@@ -17,6 +17,18 @@ surfaces:
   cameras:  { roles: [admin, member] }
   media:    { roles: [admin, member] }
   chat:     { roles: [admin, member] }
+  # The family map and its location history.
+  #
+  # Symmetric between admin and member on purpose: a map only one person can
+  # open is not the thing it replaces. Per-PERSON visibility is a second,
+  # finer gate in config/people.yaml (`visible_to`), so narrowing this is a
+  # one-line change here and needs no code.
+  #
+  # No step-up, for the same reason as the money surface: signing in is
+  # already a passkey ceremony, and a map you cannot open with your own
+  # session is a map nobody opens. Writing a PLACE follows this surface too,
+  # so any role that can see the map can name one; every write is audited.
+  people:   { roles: [admin, member] }
   finance:  { roles: [admin] }
   metrics:  { roles: [admin] }
   apps:     { roles: [admin] }

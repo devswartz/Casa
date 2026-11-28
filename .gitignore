@@ -18,6 +18,7 @@ config/policy.yaml
 config/users.yaml
 config/home.yaml
 config/critical.yaml
+config/people.yaml
 test/fixtures/entities.json
 
 # House-specific design notes. These are working documents written against the

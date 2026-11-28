@@ -13,6 +13,7 @@ import { registerRoutes } from './routes.js';
 import { warmAllThumbs } from './archive.js';
 import { Push } from './push.js';
 import { Chat } from './chat.js';
+import { People, loadPeople } from './people.js';
 import { serveStatic } from './static.js';
 
 const policy = loadPolicy();
@@ -41,6 +42,16 @@ const app = Fastify({
 const ha = new HaClient(env.haUrl, env.haToken, (m) => app.log.info(m), env.fixtureFile);
 const push = new Push(env.dataDir);
 const chat = new Chat(env.dataDir);
+/*
+ * Location history. Constructed here and started below, after ha.start().
+ *
+ * It owns its own tables in the same casa.db every other module uses, and it
+ * READS Home Assistant — one subscription to the already-filtered in-process
+ * state cache. It never calls an HA service: six presence automations key off
+ * `person.*`, one of which opens the garage door, so HA stays authoritative
+ * for presence and casa keeps only the history HA throws away after 10 days.
+ */
+const people = new People(env.dataDir, loadPeople(env.peoplePath), ha, (m) => app.log.info(m));
 
 if (env.devSecret) {
   app.log.warn(
@@ -106,6 +117,24 @@ app.get('/api/v1/health', async (req, reply) => {
       sure: env.sureUrl !== '' && env.sureKey !== '',
     },
     assistant: { enabled: chat.enabled(), model: env.chatModel, usage_today: chat.usageToday() },
+    /*
+     * Location history, the four numbers that say whether this feature is
+     * actually working. `oldest_ms` is the one that matters most: the whole
+     * point of the store is outliving HA's 10-day recorder purge, so a value
+     * that never gets older than ten days means the backfill ran and nothing
+     * has been written since. `push_ha` must read false — see hard rule 1.
+     */
+    people: (() => {
+      const s = people.stats();
+      return {
+        people: people.list().length,
+        points: s.points,
+        visits: s.visits,
+        oldest_ms: s.oldest_ms,
+        backfilled: s.backfilled,
+        push_ha: env.locationPushHa,
+      };
+    })(),
     push: { apns_configured: push.configured() },
     signed_urls: env.signingSecret !== '',
   };
@@ -497,7 +526,7 @@ app.get<{ Querystring: { limit?: string; user?: string; decision?: string } }>(
   },
 );
 
-registerRoutes(app, { policy, audit, ha, push, chat });
+registerRoutes(app, { policy, audit, ha, push, chat, people });
 
 // The web UI is served from this same origin: one origin means no CORS, and
 // the browser's token never has to cross one.
@@ -569,6 +598,7 @@ app.server.on('upgrade', async (request, socket, head) => {
 
 const shutdown = async () => {
   app.log.info('shutting down');
+  people.stop();
   ha.stop();
   for (const c of clients) c.socket.close();
   await app.close();
@@ -579,6 +609,12 @@ process.on('SIGTERM', shutdown);
 process.on('SIGINT', shutdown);
 
 ha.start();
+/*
+ * After ha.start(), never before: People seeds from `ha.states`, which is
+ * empty until the socket has primed it. It also subscribes to onState, so a
+ * cold cache here costs nothing — the first state event catches it up.
+ */
+people.start();
 await app.listen({ port: env.port, host: env.host });
 app.log.info(`casa-api listening on ${env.host}:${env.port}, policy v${policy.version}`);
 

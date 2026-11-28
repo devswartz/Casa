@@ -1,0 +1,1794 @@
+/*
+ * People — where the household is, and where it has been.
+ *
+ * The collection already existed; the storage did not. HA's recorder holds a
+ * real GPS trail and purges it after 10 days, and `purge_keep_days` is global,
+ * so "keep location longer" would have meant keeping *everything* longer
+ * (565 MB per 10 days). Prometheus has two years of `hass_person_state` but
+ * that series is 1/0 — no coordinates — and the Grafana in front of it has
+ * anonymous viewing on. So the history lives here instead, in the SQLite
+ * database every other module already uses.
+ *
+ * Three things shape this file:
+ *
+ *  1. **One write path.** `ingest()` is it. The HA subscriber turns a tracker
+ *     state change into an `ingest()` call with source `ha:<entity_id>`; the
+ *     backfill feeds the recorder's history through the same call; casa's
+ *     future iOS collector will POST into it with source `casa:ios`. Two code
+ *     paths would mean two throttles and two visit machines that disagree,
+ *     and the whole point of the design is that nothing downstream notices
+ *     when the source swaps.
+ *  2. **Presence must not fork.** Six HA automations key off `person.*` and
+ *     its trackers — garage door on arrival, unlock on
+ *     arrival, relock, lock when empty, lights off when empty, wax melt.
+ *     HA stays authoritative for every one of them. This module READS
+ *     trackers. The push back into HA exists but is default OFF; see
+ *     `pushToHa()`.
+ *  3. **No third-party geocoder.** Household coordinates never leave the
+ *     house. Inside a place we show the place's name; outside one we show
+ *     distance and bearing from home, computed here.
+ */
+import Database from 'better-sqlite3';
+import { mkdirSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import YAML from 'yaml';
+import { env } from './config.js';
+import type { HaClient, HaState } from './ha.js';
+
+export interface PersonConfig {
+  key: string;
+  name: string;
+  ha_person: string;
+  trackers: string[];
+  battery?: string | null;
+  geocode?: string | null;
+  visible_to: string[];
+}
+
+export interface Place {
+  id: string;
+  name: string;
+  lat: number;
+  lon: number;
+  radius_m: number;
+  icon: string | null;
+  ha_zone: string | null;
+}
+
+export interface Visit {
+  id: number;
+  person: string;
+  place_id: string | null;
+  place_name: string;
+  arrived_ms: number;
+  left_ms: number | null;
+  /** Clipped to the queried window, so "yesterday" cannot report 1500 minutes. */
+  minutes: number;
+  lat: number | null;
+  lon: number | null;
+  /**
+   * True when this row is an interval the phone said NOTHING about, rather
+   * than an observed stay. Never labelled "Away": not reporting is not the
+   * same as being out, and the UI has to be able to tell them apart.
+   */
+  gap: boolean;
+  /**
+   * On a gap row, where the person was last SEEN before the silence — so the
+   * UI can say "No data since 6:04 PM · last seen at Home" instead of
+   * throwing away the one fact the interval contains. Null on an ordinary
+   * stay, and null on a gap that began somewhere unnamed.
+   *
+   * It is deliberately NOT `place_id`: that stays NULL on a gap row so a
+   * consumer which only knows about stays cannot mistake a hole for one.
+   */
+  last_place_id: string | null;
+  last_place_name: string | null;
+}
+
+export interface TrackPoint {
+  ts: number;
+  lat: number;
+  lon: number;
+  accuracy: number | null;
+}
+
+export interface PersonLive {
+  key: string;
+  name: string;
+  state: string;
+  place_id: string | null;
+  place_name: string | null;
+  since_ms: number | null;
+  lat: number | null;
+  lon: number | null;
+  accuracy: number | null;
+  distance_m: number | null;
+  bearing: string | null;
+  battery: number | null;
+  battery_state: string | null;
+  geocode: string | null;
+  last_ms: number | null;
+  stale: boolean;
+  /**
+   * True when the open row is really a SILENCE rather than a whereabouts: the
+   * phone has not reported for longer than VISIT_GAP_MS and the last fix
+   * resolved to no named place. `state` is then 'unknown' and `since_ms` is
+   * when the silence began, so the UI says "no data since 10:04 PM" instead of
+   * asserting where someone is.
+   *
+   * Distinct from `stale`, which is a much shorter fuse (45 minutes) and only
+   * means "this reading is not fresh". A stale fix at a named place is still a
+   * position; a gap is the absence of one.
+   */
+  gap: boolean;
+  source: string | null;
+}
+
+export interface IngestPoint {
+  person: string;
+  ts_ms: number;
+  lat: number;
+  lon: number;
+  accuracy?: number | null;
+  speed?: number | null;
+  course?: number | null;
+  battery?: number | null;
+  source: string;
+}
+
+/**
+ * How long a hole between fixes has to be before it is reported as a hole.
+ *
+ * This rule is PLACE-AWARE, and that is the whole of it. The first version
+ * closed the open visit on any gap this long, which assumed the 60-second
+ * cadence of a live companion app. HA's recorder samples a parked phone about
+ * once every 44 minutes, so every workday and every night exceeded two hours:
+ * a nine-hour day at the office came back as "Work, 12 minutes" plus a
+ * nine-hour hole attributed to nobody, and because the backfill runs exactly
+ * once that corruption was permanent.
+ *
+ * So: a fix arriving after a gap that resolves to the SAME place CONTINUES the
+ * open visit — the person was plausibly there the whole time, and the stay is
+ * the thing being measured. Only a gap whose new fix resolves to a DIFFERENT
+ * place closes the open visit, at the last fix actually inside it, and the
+ * unknown interval between the two is written as its own `gap` row.
+ */
+const VISIT_GAP_MS = 2 * 60 * 60 * 1000;
+
+/**
+ * How far ahead of now a point's timestamp may be.
+ *
+ * A single point stamped in the future froze derivation until the wall clock
+ * caught up: `forward` is `ts >= last.ts`, so every real fix after it counted
+ * as out-of-order and derived nothing, while `live()` reported the frozen
+ * position as fresh because `now - last.ts` was negative. Five minutes covers
+ * ordinary clock skew between a phone and this container; past that the
+ * timestamp is wrong and the point is refused rather than stored.
+ */
+const FUTURE_TOLERANCE_MS = 5 * 60 * 1000;
+
+/** `track()` and the timeline never hand the browser more than this. */
+export const TRACK_MAX = 5000;
+
+const COMPASS = ['N', 'NNE', 'NE', 'ENE', 'E', 'ESE', 'SE', 'SSE',
+                 'S', 'SSW', 'SW', 'WSW', 'W', 'WNW', 'NW', 'NNW'] as const;
+
+const R_EARTH_M = 6_371_000;
+const rad = (d: number) => (d * Math.PI) / 180;
+const DAY = /^\d{4}-\d{2}-\d{2}$/;
+
+/**
+ * A number from an untrusted attribute, or null.
+ *
+ * `Number(null)` is 0, not NaN. HA sends an explicit `"gps_accuracy": null`
+ * when the platform has no accuracy to report and `"battery_level": null`
+ * when the sensor is off, and reading those with `Number()` stored a null
+ * accuracy as a PERFECT fix and rendered the phone as flat. The same mistake
+ * had already been caught once in `batteryOf`; this is the helper that stops
+ * it being made a third time.
+ */
+const numOrNull = (v: unknown): number | null => {
+  if (v === null || v === undefined || v === '') return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+};
+
+// ------------------------------------------------------------------ pure ---
+
+/** Great-circle distance in metres. */
+export function haversineM(aLat: number, aLon: number, bLat: number, bLon: number): number {
+  const dLat = rad(bLat - aLat);
+  const dLon = rad(bLon - aLon);
+  const s = Math.sin(dLat / 2) ** 2
+    + Math.cos(rad(aLat)) * Math.cos(rad(bLat)) * Math.sin(dLon / 2) ** 2;
+  return 2 * R_EARTH_M * Math.asin(Math.min(1, Math.sqrt(s)));
+}
+
+/** Initial compass bearing from a→b, as a 16-point label: 'NW'. */
+export function bearingOf(aLat: number, aLon: number, bLat: number, bLon: number): string {
+  const f1 = rad(aLat);
+  const f2 = rad(bLat);
+  const dl = rad(bLon - aLon);
+  const y = Math.sin(dl) * Math.cos(f2);
+  const x = Math.cos(f1) * Math.sin(f2) - Math.sin(f1) * Math.cos(f2) * Math.cos(dl);
+  const deg = ((Math.atan2(y, x) * 180) / Math.PI + 360) % 360;
+  return COMPASS[Math.round(deg / 22.5) % 16]!;
+}
+
+/**
+ * Which place a fix is in, or null for away.
+ *
+ * The smallest radius wins when places overlap. Home has a 100 m radius and
+ * sits inside anything larger a person might later draw ("the neighbourhood",
+ * "the street my parents live on"); resolving to the big one would collapse every
+ * arrival home into a stay in the wrapper and the timeline would lose the
+ * edge it is built from.
+ */
+export function resolvePlace(places: Place[], lat: number, lon: number): Place | null {
+  let best: Place | null = null;
+  let bestD = Infinity;
+  for (const p of places) {
+    const d = haversineM(lat, lon, p.lat, p.lon);
+    if (d > p.radius_m) continue;
+    if (best === null
+      || p.radius_m < best.radius_m
+      // Deterministic tie-break, so two places with the same radius do not
+      // flip between restarts and manufacture visit churn.
+      || (p.radius_m === best.radius_m && (d < bestD || (d === bestD && p.id < best.id)))) {
+      best = p;
+      bestD = d;
+    }
+  }
+  return best;
+}
+
+/**
+ * Is this point worth a row?
+ *
+ * A parked phone reports every few seconds. Four ways in: nothing stored yet,
+ * the resolved place changed, enough time has passed, or it actually moved.
+ *
+ * `placeChanged` short-circuits everything else and that is deliberate — a
+ * place change is the edge the whole timeline is derived from, and an arrival
+ * that lands two metres from the last fix (walking in from the drive, where
+ * the previous point was already inside the 100 m home radius... or just a
+ * GPS wobble across the boundary) is exactly the point that must not be
+ * dropped. Dropping it would leave the visit open forever.
+ */
+export function shouldStore(
+  prev: TrackPoint | null,
+  next: { ts: number; lat: number; lon: number },
+  minMetres: number,
+  minSec: number,
+  placeChanged: boolean,
+): boolean {
+  if (!prev) return true;
+  if (placeChanged) return true;
+  if (Math.abs(next.ts - prev.ts) >= minSec * 1000) return true;
+  return haversineM(prev.lat, prev.lon, next.lat, next.lon) >= minMetres;
+}
+
+/**
+ * Reduce a track to at most `max` points while keeping its shape.
+ *
+ * Even sampling was the first attempt and it was wrong: every third point of a
+ * drive round a lake draws a straight line across the lake. This is
+ * Douglas–Peucker driven by a point budget instead of a tolerance — repeatedly
+ * keep whatever point is furthest from the line it currently sits on — so the
+ * corners survive and the long straight stretches are the parts that go. The
+ * endpoints are always kept, because "where the day started and ended" is the
+ * one thing a reader checks first.
+ *
+ * Deviation is measured in degrees with longitude scaled by cos(lat), not in
+ * metres: only the ORDER of the deviations matters here, and a haversine per
+ * candidate per iteration is a lot of trigonometry for a ranking.
+ */
+export function thinTrack(points: TrackPoint[], max: number): TrackPoint[] {
+  const n = points.length;
+  if (max <= 0) return [];
+  if (n <= max) return points.slice();
+  if (max === 1) return [points[0]!];
+
+  const kx = Math.cos(rad(points[n >> 1]!.lat)) || 1;
+  const keep = new Set<number>([0, n - 1]);
+  interface Seg { lo: number; hi: number; idx: number; d: number }
+  // Kept sorted ascending by deviation so the next split is always pop().
+  const segs: Seg[] = [];
+
+  const consider = (lo: number, hi: number): void => {
+    if (hi - lo < 2) return;
+    const a = points[lo]!;
+    const b = points[hi]!;
+    const ax = a.lon * kx;
+    const ay = a.lat;
+    const dx = b.lon * kx - ax;
+    const dy = b.lat - ay;
+    const len2 = dx * dx + dy * dy;
+    let idx = -1;
+    let best = -1;
+    for (let i = lo + 1; i < hi; i++) {
+      const p = points[i]!;
+      const px = p.lon * kx;
+      const py = p.lat;
+      let d: number;
+      if (len2 === 0) {
+        d = Math.hypot(px - ax, py - ay);
+      } else {
+        const t = Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / len2));
+        d = Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
+      }
+      if (d > best) {
+        best = d;
+        idx = i;
+      }
+    }
+    if (idx < 0) return;
+    let at = segs.length;
+    while (at > 0 && segs[at - 1]!.d > best) at--;
+    segs.splice(at, 0, { lo, hi, idx, d: best });
+  };
+
+  consider(0, n - 1);
+  while (keep.size < max) {
+    const s = segs.pop();
+    if (!s) break;
+    keep.add(s.idx);
+    consider(s.lo, s.idx);
+    consider(s.idx, s.hi);
+  }
+  return [...keep].sort((a, b) => a - b).map((i) => points[i]!);
+}
+
+/** Slug for a place id: 'The Gym' → 'the-gym'. */
+function slug(name: string): string {
+  const s = name.normalize('NFKD').replace(/[̀-ͯ]/g, '')
+    .toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+  return s || 'place';
+}
+
+/** 'the-gym' → 'The Gym'. Only ever a fallback for a deleted place. */
+function prettify(id: string): string {
+  return id.split('-').map((w) => (w ? w[0]!.toUpperCase() + w.slice(1) : w)).join(' ');
+}
+
+/**
+ * How far `tz` is ahead of UTC at a given instant, in ms.
+ *
+ * There is no tz library in this project and none is wanted for this. The zone
+ * is America/Chicago, which observes DST, so a hardcoded −06:00 would put
+ * every timeline an hour out for seven months of the year and the two
+ * changeover days would be wrong in the other direction. Intl already carries
+ * the rules; this reads the wall clock back out of it.
+ */
+function offsetMs(utcMs: number, tz: string): number {
+  const f = new Intl.DateTimeFormat('en-US', {
+    timeZone: tz, hourCycle: 'h23',
+    year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', second: '2-digit',
+  });
+  const p: Record<string, string> = {};
+  for (const part of f.formatToParts(new Date(utcMs))) {
+    if (part.type !== 'literal') p[part.type] = part.value;
+  }
+  return Date.UTC(Number(p.year), Number(p.month) - 1, Number(p.day),
+    Number(p.hour), Number(p.minute), Number(p.second)) - utcMs;
+}
+
+/**
+ * The UTC millisecond range of one local calendar day.
+ *
+ * Two passes, because the offset has to be read at the instant we are solving
+ * for: on a spring-forward day the first guess lands in the wrong offset and a
+ * single pass would start the day an hour early.
+ */
+function dayRange(dayISO: string, tz: string): { start: number; end: number } {
+  const solve = (guess: number): number => {
+    const once = guess - offsetMs(guess, tz);
+    return guess - offsetMs(once, tz);
+  };
+  const midnight = Date.parse(`${dayISO}T00:00:00Z`);
+  return { start: solve(midnight), end: solve(midnight + 86_400_000) };
+}
+
+/**
+ * The mapping, from `config/people.yaml`.
+ *
+ * A missing file returns an empty list rather than throwing, the same way an
+ * empty upstream URL disables a surface instead of refusing to boot. A file
+ * that EXISTS but is malformed does throw: that is a typo in a config someone
+ * just edited, and failing the build is how they find out.
+ */
+export function loadPeople(path = env.peoplePath): PersonConfig[] {
+  let raw: string;
+  try {
+    raw = readFileSync(path, 'utf8');
+  } catch {
+    return [];
+  }
+  const doc = YAML.parse(raw) as { people?: PersonConfig[] } | null;
+  const people = doc?.people ?? [];
+  const problems: string[] = [];
+  const seen = new Set<string>();
+  for (const [i, p] of people.entries()) {
+    const where = p?.key ? `people[${i}] (${p.key})` : `people[${i}]`;
+    if (!p?.key || !/^[a-z0-9_]+$/.test(p.key)) problems.push(`${where}: key must be [a-z0-9_]+`);
+    else if (seen.has(p.key)) problems.push(`${where}: duplicate key`);
+    else seen.add(p.key);
+    if (!p?.name) problems.push(`${where}: no name`);
+    if (!Array.isArray(p?.trackers) || p.trackers.length === 0) {
+      problems.push(`${where}: trackers must list at least one device_tracker entity`);
+    }
+    if (!Array.isArray(p?.visible_to) || p.visible_to.length === 0) {
+      problems.push(`${where}: visible_to must list the roles that may see this person`);
+    }
+  }
+  if (problems.length) {
+    throw new Error(`people ${path} is invalid:\n  - ${problems.join('\n  - ')}`);
+  }
+  return people;
+}
+
+// ----------------------------------------------------------------- store ---
+
+interface PointRow {
+  ts: number; lat: number; lon: number; accuracy: number | null;
+  battery: number | null; place_id: string | null; source: string;
+}
+interface VisitRow {
+  id: number; person: string; place_id: string | null; arrived_ms: number;
+  left_ms: number | null; lat: number | null; lon: number | null; gap: number;
+  last_place: string | null;
+}
+/** Forward-only derivation state, one per person. Loaded lazily from the DB. */
+interface PersonState {
+  last: { ts: number; lat: number; lon: number; place: string | null } | null;
+  visit: { id: number; place_id: string | null; arrived_ms: number } | null;
+}
+
+/** What a tracker state has to carry before it counts as a fix. */
+interface Fix {
+  lat: number;
+  lon: number;
+  accuracy: number | null;
+  battery: number | null;
+  /** The source's own timestamp, or null when it did not supply one. */
+  ts: number | null;
+}
+
+/**
+ * A tracker state is only a fix if it has real coordinates.
+ *
+ * A person entity can be driven by a router/ARP tracker rather than GPS,
+ * which reports `home` / `not_home` and nothing else. Treating that as a
+ * position would either plot him at 0,0 or — worse — let a presence flip
+ * overwrite the real GPS fix from his phone and teleport him across town.
+ */
+function fixOf(s: HaState | undefined): Fix | null {
+  if (!s) return null;
+  if (s.state === 'unavailable' || s.state === 'unknown') return null;
+  const a = s.attributes ?? {};
+  // Either coordinate being absent kills the fix. The old `lat === 0 && lon === 0`
+  // guard let `{latitude: null, longitude: 5}` through as 0,5 — a point in the
+  // Gulf of Guinea, which would then anchor the trail and the distance-from-home.
+  const lat = numOrNull(a.latitude);
+  const lon = numOrNull(a.longitude);
+  if (lat === null || lon === null) return null;
+  if (lat === 0 && lon === 0) return null;
+  if (Math.abs(lat) > 90 || Math.abs(lon) > 180) return null;
+  const bat = numOrNull(a.battery_level);
+  const stamp = Date.parse(String(s.last_updated ?? s.last_changed ?? ''));
+  return {
+    lat,
+    lon,
+    accuracy: numOrNull(a.gps_accuracy),
+    battery: bat === null ? null : Math.round(bat),
+    ts: Number.isFinite(stamp) ? stamp : null,
+  };
+}
+
+export class People {
+  private db: Database.Database;
+  private cfg: PersonConfig[];
+  private byKey = new Map<string, PersonConfig>();
+  /** entity_id → person key, for the state subscriber's hot path. */
+  private trackerOwner = new Map<string, string>();
+  private state = new Map<string, PersonState>();
+  private placeCache: Place[] | null = null;
+  private unsubscribe: (() => void) | null = null;
+  private timers: Array<ReturnType<typeof setInterval>> = [];
+  /**
+   * Live points are queued while the one-time backfill runs.
+   *
+   * Visit derivation is forward-only, so interleaving a fix from ten days ago
+   * with one from thirty seconds ago would close today's stay with last
+   * week's timestamp. Buffering the live stream for the minute or two the
+   * import takes keeps a single ordered sequence through `ingest()`.
+   */
+  private backfilling = false;
+  private queued: IngestPoint[] = [];
+
+  constructor(
+    dataDir: string,
+    cfg: PersonConfig[],
+    private readonly ha: HaClient,
+    private readonly log: (m: string) => void = () => {},
+  ) {
+    this.cfg = cfg;
+    for (const p of cfg) {
+      this.byKey.set(p.key, p);
+      for (const t of p.trackers) this.trackerOwner.set(t, p.key);
+    }
+    mkdirSync(dataDir, { recursive: true });
+    this.db = new Database(join(dataDir, 'casa.db'));
+    this.db.pragma('journal_mode = WAL');
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS location_points (
+        id        INTEGER PRIMARY KEY,
+        person    TEXT    NOT NULL,
+        ts        INTEGER NOT NULL,
+        lat       REAL    NOT NULL,
+        lon       REAL    NOT NULL,
+        accuracy  REAL,
+        speed     REAL,
+        course    REAL,
+        battery   INTEGER,
+        place_id  TEXT,
+        source    TEXT    NOT NULL,
+        UNIQUE(person, ts, source)
+      );
+      CREATE INDEX IF NOT EXISTS location_points_person_ts ON location_points(person, ts DESC);
+
+      CREATE TABLE IF NOT EXISTS place_visits (
+        id         INTEGER PRIMARY KEY,
+        person     TEXT    NOT NULL,
+        place_id   TEXT,
+        arrived_ms INTEGER NOT NULL,
+        left_ms    INTEGER,
+        lat        REAL,
+        lon        REAL,
+        source     TEXT    NOT NULL,
+        -- 1 when this row is an interval nothing was reported for, rather than
+        -- an observed stay. See VISIT_GAP_MS.
+        gap        INTEGER NOT NULL DEFAULT 0,
+        -- On a gap row: the place the person was last SEEN at before the
+        -- silence. Not a claim about the interval -- place_id stays NULL
+        -- there -- but it is the only thing we know about it, and losing it
+        -- turned ten nights at home into ten nights of "away".
+        last_place TEXT
+      );
+      CREATE INDEX IF NOT EXISTS place_visits_person_arrived ON place_visits(person, arrived_ms DESC);
+
+      CREATE TABLE IF NOT EXISTS places (
+        id         TEXT PRIMARY KEY,
+        name       TEXT NOT NULL,
+        lat        REAL NOT NULL,
+        lon        REAL NOT NULL,
+        radius_m   REAL NOT NULL,
+        icon       TEXT,
+        ha_zone    TEXT,
+        created_ms INTEGER NOT NULL,
+        updated_ms INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS people_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+    `);
+    // The schema is unreleased, but a dev database from an earlier run of this
+    // branch already exists on CT117 and an INSERT naming a missing column
+    // fails at runtime rather than at boot. Cheaper to add it than to debug it.
+    const cols = this.db.prepare('PRAGMA table_info(place_visits)').all() as Array<{ name: string }>;
+    if (!cols.some((c) => c.name === 'gap')) {
+      this.db.exec('ALTER TABLE place_visits ADD COLUMN gap INTEGER NOT NULL DEFAULT 0');
+    }
+    if (!cols.some((c) => c.name === 'last_place')) {
+      this.db.exec('ALTER TABLE place_visits ADD COLUMN last_place TEXT');
+    }
+  }
+
+  // ------------------------------------------------------------ lifecycle ---
+
+  start(): void {
+    /*
+     * Decide about the backfill BEFORE anything is offered.
+     *
+     * The first version set `backfilling` inside backfill() itself, which runs
+     * a tick later — so the priming fix below and the first live state change
+     * went in at today's timestamp, and every one of the ten backfilled days
+     * then arrived "out of order" and derived no visits at all. The import
+     * would have looked like it worked (35k points) and the timeline would
+     * have been empty, which is the whole feature.
+     */
+    this.backfilling = this.backfillPending();
+
+    // Subscribe before the backfill so nothing live is lost while it runs;
+    // offer() queues instead of ingesting until the import is finished.
+    this.unsubscribe = this.ha.onState((s) => this.onTrackerState(s));
+
+    this.purge();
+    // Daily is plenty — retention is a housekeeping job, not a guarantee.
+    // unref() so a shutdown is not held open by it, same as ha.ts.
+    const t = setInterval(() => this.purge(), 86_400_000);
+    t.unref?.();
+    this.timers.push(t);
+
+    void this.begin();
+  }
+
+  /**
+   * Everything that needs Home Assistant's state cache — once it exists.
+   *
+   * `ha.start()` only OPENS a websocket. The cache is filled by the
+   * `get_states` reply a few hundred milliseconds later, so seeding places
+   * from `zone.*` synchronously in start() read an empty map on a cold boot.
+   * That is not theoretical: the first deploy logged "seeded 0 place(s)", and
+   * with no Home to resolve against, all 569 backfilled points landed as one
+   * undifferentiated away stretch per person — ten days of history with no
+   * arrivals, no departures and nowhere named. The import had already marked
+   * itself done, so it would never have repaired itself either.
+   *
+   * Seeding is also why this has to happen BEFORE the import rather than
+   * beside it: every imported point resolves against the place list as it
+   * stands at that moment.
+   */
+  private async begin(): Promise<void> {
+    await this.primed();
+    this.seedPlaces();
+
+    // Prime from the cache HA handed us at connect. Without this, a person
+    // whose phone happens not to move for an hour after a restart has no
+    // position at all and the map opens empty.
+    for (const p of this.cfg) {
+      const winner = this.winningTracker(p);
+      if (!winner) continue;
+      const fix = fixOf(this.ha.states.get(winner));
+      if (fix) this.offer(this.fixToPoint(p.key, winner, fix));
+    }
+
+    await this.backfill();
+  }
+
+  /**
+   * Resolve once HA's state cache has anything in it, or give up quietly.
+   *
+   * Giving up still runs the rest: a casa that starts while HA is down must
+   * come up with an empty map and heal when HA returns, not refuse to start.
+   * The seed marker is only written when seeding actually ran, so a later
+   * restart with HA up will seed then.
+   */
+  private primed(timeoutMs = 60_000): Promise<void> {
+    if (this.ha.states.size > 0) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      const started = Date.now();
+      const tick = setInterval(() => {
+        if (this.ha.states.size > 0 || Date.now() - started > timeoutMs) {
+          clearInterval(tick);
+          if (this.ha.states.size === 0) {
+            this.log('people: HA state cache still empty — starting with no places seeded');
+          }
+          resolve();
+        }
+      }, 250);
+      tick.unref?.();
+    });
+  }
+
+  stop(): void {
+    this.unsubscribe?.();
+    this.unsubscribe = null;
+    for (const t of this.timers) clearInterval(t);
+    this.timers = [];
+  }
+
+  list(): PersonConfig[] {
+    return this.cfg;
+  }
+
+  visibleTo(role: string): PersonConfig[] {
+    return this.cfg.filter((p) => p.visible_to.includes(role));
+  }
+
+  // ------------------------------------------------------------ meta/keys ---
+
+  private meta(k: string): string | null {
+    const row = this.db.prepare('SELECT v FROM people_meta WHERE k = ?').get(k) as
+      { v: string } | undefined;
+    return row?.v ?? null;
+  }
+
+  private setMeta(k: string, v: string): void {
+    this.db.prepare('INSERT INTO people_meta (k,v) VALUES (?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v')
+      .run(k, v);
+  }
+
+  // --------------------------------------------------------------- places ---
+
+  places(): Place[] {
+    if (!this.placeCache) {
+      this.placeCache = this.db
+        .prepare('SELECT id,name,lat,lon,radius_m,icon,ha_zone FROM places ORDER BY radius_m ASC, id ASC')
+        .all() as Place[];
+    }
+    return this.placeCache;
+  }
+
+  private placeName(id: string | null, gap = false): string {
+    // Not reporting is not being out. A gap row says so in the one place the
+    // UI reads a label from.
+    if (gap) return 'No data';
+    if (id === null) return 'Away';
+    // A deleted place leaves its id behind on the rows it used to resolve.
+    // History is not rewritten when someone removes a place, so fall back to
+    // the id rather than relabelling a past stay as "Away".
+    return this.places().find((p) => p.id === id)?.name ?? prettify(id);
+  }
+
+  private homePlace(): Place | null {
+    const all = this.places();
+    return all.find((p) => p.id === 'home')
+      ?? all.find((p) => p.ha_zone === 'zone.home')
+      ?? null;
+  }
+
+  /**
+   * Seed `places` from HA's own `zone.*` entities, once.
+   *
+   * Today that is only `zone.home`, radius 100 m, which is the whole point:
+   * Home exists without anyone typing coordinates into a form. The marker
+   * makes this one-shot, so a later edit here — a wider radius, a nicer name
+   * — is not quietly undone on the next restart.
+   *
+   * An edit here NEVER writes back to HA. Six automations key off HA's own
+   * zone and this module is not allowed to move them.
+   */
+  private seedPlaces(): void {
+    if (this.meta('places_seeded')) return;
+    const now = Date.now();
+    const ins = this.db.prepare(
+      `INSERT INTO places (id,name,lat,lon,radius_m,icon,ha_zone,created_ms,updated_ms)
+       VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING`,
+    );
+    let n = 0;
+    for (const s of this.ha.states.values()) {
+      if (!s.entity_id.startsWith('zone.')) continue;
+      const a = s.attributes ?? {};
+      const lat = Number(a.latitude);
+      const lon = Number(a.longitude);
+      const radius = Number(a.radius);
+      if (!Number.isFinite(lat) || !Number.isFinite(lon) || !Number.isFinite(radius)) continue;
+      const name = String(a.friendly_name ?? s.entity_id.slice(5));
+      const id = slug(name);
+      const already = this.db.prepare('SELECT id FROM places WHERE ha_zone = ?').get(s.entity_id);
+      if (already) continue;
+      const icon = s.entity_id === 'zone.home' ? 'home' : null;
+      ins.run(id, name, lat, lon, radius, icon, s.entity_id, now, now);
+      n++;
+    }
+    this.placeCache = null;
+    // Only claim the seed happened if it actually found zones. Marking it
+    // done after seeding nothing is how a cold-boot race becomes permanent.
+    if (n === 0) {
+      this.log('people: no zone.* entities visible yet — not marking places as seeded');
+      return;
+    }
+    this.setMeta('places_seeded', new Date(now).toISOString());
+    this.log(`people: seeded ${n} place(s) from HA zones`);
+  }
+
+  upsertPlace(p: { id?: string; name: string; lat: number; lon: number; radius_m: number;
+    icon?: string | null }): Place {
+    const write = this.db.transaction((): string => {
+      const now = Date.now();
+      let id: string;
+      if (p.id) {
+        const existing = this.places().find((q) => q.id === p.id);
+        if (!existing) throw new Error(`no such place: ${p.id}`);
+        this.db.prepare(
+          'UPDATE places SET name=?, lat=?, lon=?, radius_m=?, icon=?, updated_ms=? WHERE id=?',
+        ).run(p.name, p.lat, p.lon, p.radius_m, p.icon ?? existing.icon, now, p.id);
+        id = p.id;
+      } else {
+        // Collisions are real: "Work" for two people, or a place named after a
+        // zone that was already seeded. Suffix rather than overwrite.
+        id = slug(p.name);
+        let n = 2;
+        while (this.db.prepare('SELECT 1 FROM places WHERE id = ?').get(id)) id = `${slug(p.name)}-${n++}`;
+        this.db.prepare(
+          `INSERT INTO places (id,name,lat,lon,radius_m,icon,ha_zone,created_ms,updated_ms)
+           VALUES (?,?,?,?,?,?,NULL,?,?)`,
+        ).run(id, p.name, p.lat, p.lon, p.radius_m, p.icon ?? null, now, now);
+      }
+      // Invalidate BEFORE reconciling: resolvePlace() below has to see the row
+      // that was just written, and a stale cache here was how the first
+      // version of this made "add a place" look like it had done nothing.
+      this.placeCache = null;
+      this.reconcileAll();
+      return id;
+    });
+    const id = this.commit(write);
+    return this.places().find((q) => q.id === id)!;
+  }
+
+  /** False when the id is unknown or the place mirrors an HA zone. */
+  deletePlace(id: string): boolean {
+    const write = this.db.transaction((): boolean => {
+      const place = this.places().find((q) => q.id === id);
+      if (!place) return false;
+      // Deleting a mirrored zone here would not delete it in HA, so the next
+      // seed-marker reset would bring it back and the UI would look broken.
+      // HA owns its zones; this refuses rather than pretending.
+      if (place.ha_zone) return false;
+      this.db.prepare('DELETE FROM places WHERE id = ?').run(id);
+      this.placeCache = null;
+      this.reconcileAll();
+      return true;
+    });
+    return this.commit(write);
+  }
+
+  /**
+   * Run a write transaction, and drop the derivation cache if it rolls back.
+   *
+   * `reconcileAll()` mutates the in-memory open-visit state as it goes. If the
+   * transaction aborts, those writes are gone from the database but the
+   * objects in `this.state` still describe them, and the next ingest would
+   * derive from a visit that does not exist. Clearing forces a lazy reload
+   * from the rows that actually survived.
+   */
+  private commit<T>(tx: () => T): T {
+    try {
+      return tx();
+    } catch (err) {
+      this.placeCache = null;
+      this.state.clear();
+      throw err;
+    }
+  }
+
+  /**
+   * `upsertPlace` plus the fresh snapshot, as one call.
+   *
+   * Devon names places from the app and expects the map to change under his
+   * thumb, so the route answers with the saved place AND the re-resolved
+   * people rather than making the browser fire a second request and show a
+   * stale "Away" in between. Agent B's route calls this; nothing outside this
+   * module has to know that a place write moves visits.
+   */
+  savePlace(p: { id?: string; name: string; lat: number; lon: number; radius_m: number;
+    icon?: string | null }): { place: Place; people: PersonLive[] } {
+    return { place: this.upsertPlace(p), people: this.live() };
+  }
+
+  /** `deletePlace` plus the fresh snapshot. See savePlace(). */
+  removePlace(id: string): { deleted: boolean; people: PersonLive[] } {
+    return { deleted: this.deletePlace(id), people: this.live() };
+  }
+
+  // ----------------------------------------------------------- reconcile ---
+
+  /**
+   * How far back a place edit is allowed to look for the start of a stay.
+   *
+   * Bounded so one tap in the app cannot scan the whole points table. A stay
+   * longer than this keeps its original arrival time, which is the safe end to
+   * be wrong on: it under-claims rather than inventing a day-long presence.
+   */
+  private static readonly RECONCILE_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+  private reconcileAll(): void {
+    for (const c of this.cfg) this.reconcile(c.key);
+  }
+
+  /**
+   * Re-resolve the present after a place was added, moved, resized or deleted.
+   *
+   * Places are edited from the app in real time, so a write is not just a row:
+   * the person standing in the middle of the new place is in it NOW, and the
+   * open visit has to say so before the response goes back.
+   *
+   * The arrival is back-dated honestly. Devon standing in his office naming it
+   * should read "here since 8:31 AM" — the moment he actually got there —
+   * not "here since just now", which is the one number the feature exists to
+   * provide. So this walks back through his recent points and takes the first
+   * of the consecutive run that also falls inside the new place.
+   *
+   * The walk-back never crosses the open visit's own arrival: the run of
+   * "nowhere named" points before Devon reached the office is a stay that has
+   * already been closed, and extending into it would leave two overlapping
+   * rows claiming the same minutes.
+   *
+   * Past points and visits OUTSIDE that window are deliberately left alone —
+   * re-resolving the whole history on every radius tweak would rewrite days
+   * Devon had already looked at.
+   */
+  private reconcile(person: string): void {
+    const st = this.stateOf(person);
+    const latest = this.db.prepare(
+      'SELECT ts,lat,lon,accuracy,battery,place_id,source FROM location_points WHERE person=? AND ts<=? ORDER BY ts DESC LIMIT 1',
+    ).get(person, Date.now() + FUTURE_TOLERANCE_MS) as PointRow | undefined;
+    // Nobody with no position at all gets an invented one. A person whose
+    // phone has never reported has no open visit and should not acquire one.
+    if (!latest) return;
+
+    const places = this.places();
+    /*
+     * The geometric resolver, NOT the hysteresis layer.
+     *
+     * Hysteresis exists to ignore sensor noise. A place edit is not noise — it
+     * is Devon telling the app something — and holding a shrunk radius back
+     * until he physically walks 50 m further would make the edit look like it
+     * had not worked, which is the complaint this whole path exists to answer.
+     */
+    const resolved = resolvePlace(places, latest.lat, latest.lon)?.id ?? null;
+    st.last = { ts: latest.ts, lat: latest.lat, lon: latest.lon, place: resolved };
+
+    if (!st.visit) {
+      // Points but no open visit: a purge took it, or the person's first point
+      // predates this code. Start the chain again from where they are.
+      this.openVisit(st, person, resolved, latest.ts, latest.lat, latest.lon, latest.source, false);
+      this.db.prepare('UPDATE location_points SET place_id=? WHERE person=? AND ts>=?')
+        .run(resolved, person, latest.ts);
+      return;
+    }
+    if (st.visit.place_id === resolved) return;
+
+    const floor = latest.ts - People.RECONCILE_WINDOW_MS;
+    const window = this.db.prepare(
+      'SELECT ts,lat,lon FROM location_points WHERE person=? AND ts>=? AND ts<=? ORDER BY ts DESC LIMIT 5000',
+    ).all(person, floor, latest.ts) as Array<{ ts: number; lat: number; lon: number }>;
+
+    let arrival = latest.ts;
+    let at = { lat: latest.lat, lon: latest.lon };
+    // True when the walk-back never found a point that disagrees — so there is
+    // no evidence of when this stay began, only that it began before the
+    // window. Splitting then would invent an arrival exactly 24 h ago, so the
+    // whole open visit is relabelled and keeps the arrival it already had.
+    let exhausted = true;
+    for (const row of window) {
+      if ((resolvePlace(places, row.lat, row.lon)?.id ?? null) !== resolved) {
+        exhausted = false;
+        break;
+      }
+      arrival = row.ts;
+      at = { lat: row.lat, lon: row.lon };
+    }
+
+    if (exhausted || arrival <= st.visit.arrived_ms) {
+      /*
+       * The run covers the whole open stay, which is what a DELETE looks like:
+       * every point of the office visit now resolves to nowhere. Relabel the
+       * row in place instead of closing it and opening a replacement at the
+       * same instant — that would leave a zero-length visit behind, and a
+       * timeline full of 0-minute stays is worse than no timeline.
+       */
+      // A relabelled row is an observed stay again, whatever it used to be.
+      this.db.prepare('UPDATE place_visits SET place_id=?, gap=0, last_place=NULL WHERE id=?')
+        .run(resolved, st.visit.id);
+      st.visit = { ...st.visit, place_id: resolved };
+      arrival = st.visit.arrived_ms;
+    } else {
+      const from = this.closeOpen(st, arrival);
+      this.openVisit(st, person, resolved, from, at.lat, at.lon, latest.source, false);
+      arrival = from;
+    }
+
+    // Keep the point rows agreeing with the visit that now covers them. Only
+    // the reconciled run is re-stamped, so this is bounded by the same window.
+    this.db.prepare('UPDATE location_points SET place_id=? WHERE person=? AND ts>=?')
+      .run(resolved, person, arrival);
+  }
+
+  // --------------------------------------------------------------- ingest ---
+
+  private stateOf(person: string): PersonState {
+    const cached = this.state.get(person);
+    if (cached) return cached;
+    /*
+     * `ts <= now` excludes a future-stamped row, and that is a self-heal, not
+     * a theory: the build before the future guard could WRITE such a row, and
+     * adopting it as `last` would re-freeze derivation on every restart for as
+     * long as its timestamp stayed ahead. Refusing them at ingest stops new
+     * ones; this is how an existing one stops mattering.
+     */
+    const last = this.db.prepare(
+      'SELECT ts,lat,lon,place_id FROM location_points WHERE person=? AND ts<=? ORDER BY ts DESC LIMIT 1',
+    ).get(person, Date.now() + FUTURE_TOLERANCE_MS) as
+      { ts: number; lat: number; lon: number; place_id: string | null } | undefined;
+    const visit = this.db.prepare(
+      'SELECT id,place_id,arrived_ms FROM place_visits WHERE person=? AND left_ms IS NULL ORDER BY arrived_ms DESC LIMIT 1',
+    ).get(person) as { id: number; place_id: string | null; arrived_ms: number } | undefined;
+    const fresh: PersonState = {
+      last: last ? { ts: last.ts, lat: last.lat, lon: last.lon, place: last.place_id } : null,
+      visit: visit ?? null,
+    };
+    this.state.set(person, fresh);
+    return fresh;
+  }
+
+  /**
+   * The one write path. Every source goes through here.
+   *
+   * `stored: false` is the normal case, not an error — a parked phone reports
+   * constantly and most of those points are the same point.
+   */
+  ingest(p: IngestPoint): { stored: boolean; place_id: string | null; reason?: string } {
+    if (!this.byKey.has(p.person)) return { stored: false, place_id: null, reason: 'unknown person' };
+    if (!Number.isFinite(p.lat) || !Number.isFinite(p.lon)
+      || Math.abs(p.lat) > 90 || Math.abs(p.lon) > 180) {
+      return { stored: false, place_id: null, reason: 'no fix' };
+    }
+    const ts = Number.isFinite(p.ts_ms) ? Math.round(p.ts_ms) : Date.now();
+    // Refused, not stored and not clamped. A clamp would still advance
+    // `st.last` past every subsequent real fix; routes.ts clamping to +24 h
+    // left derivation frozen for a day and never covered the HA path at all.
+    if (ts > Date.now() + FUTURE_TOLERANCE_MS) {
+      return { stored: false, place_id: null, reason: 'timestamp_in_future' };
+    }
+    const st = this.stateOf(p.person);
+
+    /*
+     * Out-of-order points are stored but do not drive derivation.
+     *
+     * The backfill queues the live stream so this is rare, but a chunk that
+     * retries, or a companion-app fix that arrives with an older
+     * `last_updated` than the one before it, must not be able to walk the
+     * visit machine backwards. Such a point is history: worth keeping in the
+     * track, not worth re-opening a closed stay for.
+     */
+    const forward = st.last === null || ts >= st.last.ts;
+    /*
+     * Hysteresis only applies going forward. `st.last.place` is where the
+     * person is NOW, which says nothing about where they were when a
+     * ten-day-old recorder row was recorded, so a historic point is resolved
+     * geometrically and judged on its own coordinates.
+     */
+    const placeId = forward
+      ? this.placeFor(st.last?.place ?? null, p.lat, p.lon, p.accuracy ?? null)
+      : resolvePlace(this.places(), p.lat, p.lon)?.id ?? null;
+    const prev: TrackPoint | null = forward
+      ? (st.last ? { ts: st.last.ts, lat: st.last.lat, lon: st.last.lon, accuracy: null } : null)
+      : (this.db.prepare(
+        'SELECT ts,lat,lon,accuracy FROM location_points WHERE person=? AND ts<? ORDER BY ts DESC LIMIT 1',
+      ).get(p.person, ts) as TrackPoint | undefined) ?? null;
+    const placeChanged = forward && st.last !== null && st.last.place !== placeId;
+    /*
+     * A point that would change the DERIVED state is never redundant.
+     *
+     * The throttle compares against the last POINT, which is the right test
+     * for "is this row worth keeping". It is the wrong test for "does the
+     * visit chain still agree with reality": if the open visit names a
+     * different place than this fix resolves to, or there is no open visit at
+     * all while points exist, the chain needs this fix to repair itself — and
+     * without this it was unreachable, because a re-sent fix is always within
+     * 0 m and 0 s of itself and so always throttled.
+     */
+    const chainStale = forward && (st.visit === null || st.visit.place_id !== placeId);
+
+    if (!shouldStore(prev, { ts, lat: p.lat, lon: p.lon },
+      env.locationMinMetres, env.locationMinSec, placeChanged || chainStale)) {
+      return { stored: false, place_id: placeId, reason: 'throttled' };
+    }
+
+    // The row and the visit it implies are one change. Half of this applied —
+    // a point with no visit, or a closed visit whose replacement never
+    // inserted — is the state nothing downstream can recover from.
+    const apply = this.db.transaction((): boolean => {
+      // UNIQUE(person, ts, source) plus OR IGNORE is what makes a re-run of the
+      // backfill — or an iOS client retrying a POST it never saw the reply to —
+      // free instead of a duplicate trail.
+      const res = this.db.prepare(
+        `INSERT OR IGNORE INTO location_points
+           (person, ts, lat, lon, accuracy, speed, course, battery, place_id, source)
+         VALUES (?,?,?,?,?,?,?,?,?,?)`,
+      ).run(p.person, ts, p.lat, p.lon, p.accuracy ?? null, p.speed ?? null,
+        p.course ?? null, p.battery ?? null, placeId, p.source);
+      /*
+       * Derivation runs whether or not the row was new.
+       *
+       * It used to return early on a collision, so a point that duplicated an
+       * existing (person, ts, source) but carried a PLACE CHANGE — the same
+       * instant re-reported after a place edit, or a backfill chunk overlapping
+       * a live fix — left the open visit stale forever. The row is the same
+       * either way; the visit still has to follow it.
+       */
+      if (forward) {
+        const lastTs = st.last?.ts ?? null;
+        st.last = { ts, lat: p.lat, lon: p.lon, place: placeId };
+        this.deriveVisit(p.person, st, ts, p.lat, p.lon, placeId, p.source, lastTs);
+      }
+      return res.changes > 0;
+    });
+    const stored = this.commit(apply);
+    if (stored) this.pushToHa(p);
+    return stored
+      ? { stored: true, place_id: placeId }
+      : { stored: false, place_id: placeId, reason: 'duplicate' };
+  }
+
+  /**
+   * Which place a fix counts as being in, given where the person already was.
+   *
+   * `resolvePlace()` stays pure and geometric; this is the stateful layer on
+   * top, and it exists because the pure answer flaps. A phone sitting
+   * motionless on a worktop 100 m from the centre of a 100 m place produced
+   * twenty visits in six and a half minutes — each one a real row, each one
+   * closing and opening a stay, and the day's timeline was unreadable.
+   *
+   * Asymmetric on purpose: ENTER at the radius, LEAVE only once past the
+   * radius plus a margin. The margin is the larger of the fix's own accuracy
+   * and `CASA_LOCATION_EXIT_MARGIN_M`, because a 200 m fix cannot distinguish
+   * either side of the line and should not be allowed to try.
+   */
+  private placeFor(
+    current: string | null, lat: number, lon: number, accuracy: number | null,
+  ): string | null {
+    // Too coarse to rule on. The point is still stored — the trail wants it —
+    // but the place it implies is whatever was already true.
+    if (accuracy !== null && accuracy > env.locationPlaceAccuracyMax) return current;
+
+    const places = this.places();
+    const entered = resolvePlace(places, lat, lon);
+    if (entered && entered.id === current) return current;
+
+    if (current !== null) {
+      const held = places.find((q) => q.id === current);
+      // A `current` naming a place that no longer exists has nothing to hold.
+      if (held) {
+        const d = haversineM(lat, lon, held.lat, held.lon);
+        const margin = Math.max(accuracy ?? 0, env.locationExitMarginM);
+        if (d <= held.radius_m + margin) {
+          // Inside the exit margin — but a fix that is FIRMLY inside a
+          // different place has crossed a real boundary, and holding it back
+          // would pin someone to their driveway when they walk next door.
+          return entered ? entered.id : current;
+        }
+      }
+    }
+    return entered?.id ?? null;
+  }
+
+  /**
+   * Maintain the open visit (`left_ms IS NULL`) for one person.
+   *
+   * A visit is a stay: `place_id` null means away / in transit, which is a
+   * first-class row rather than a hole, because "left home at 08:12, arrived
+   * at work at 08:41" needs the 29 minutes in between to exist.
+   */
+  private deriveVisit(
+    person: string, st: PersonState, ts: number, lat: number, lon: number,
+    placeId: string | null, source: string, lastTs: number | null,
+  ): void {
+    if (!st.visit) {
+      this.openVisit(st, person, placeId, ts, lat, lon, source, false);
+      return;
+    }
+
+    const samePlace = st.visit.place_id === placeId;
+    const gapped = lastTs !== null && ts - lastTs > VISIT_GAP_MS;
+
+    /*
+     * A NAMED place bridges a silence. The absence of one does not.
+     *
+     * These two branches look like they ought to be symmetrical and they are
+     * not, on purpose — do not unify them.
+     *
+     *   "At Work at 09:00 and at Work at 17:00" is good evidence of having
+     *   been at Work in between. That is what makes a sparse workday derive as
+     *   ONE stay instead of twelve 12-minute fragments, and it must stay.
+     *
+     *   "Somewhere unnamed at 22:00 and somewhere unnamed at 16:00 the next
+     *   day" is evidence of nothing whatsoever. `away` is not a place; it is
+     *   the absence of one, and it says nothing at all about the interval
+     *   between two sightings.
+     *
+     * Treating `null === null` as "same place" merged those, and on ten days
+     * of real data it produced ONE open `away` row 238 hours long — 9.9 days,
+     * containing an 18-hour silence — for someone who slept at home every
+     * night. The phone had simply never reported a home-resolving fix: iOS
+     * reports a burst of fixes while moving and goes quiet when stationary, so
+     * of 401 imported points only eleven were within 100 m of the house.
+     *
+     * The representative lat/lon stays the arrival point for both kinds of
+     * visit: using the place centre for a place and the first fix for an away
+     * stretch would be two rules, and the away rows are the ones the map
+     * actually draws a pin for.
+     */
+    if (samePlace && (placeId !== null || !gapped)) return;
+
+    if (gapped) {
+      /*
+       * A hole, and the person came out of it somewhere else. We know they
+       * were at the old place at `lastTs` and are at the new one now, and
+       * nothing about the hours in between. So: close the stay at the last fix
+       * actually inside it, record the unknown interval AS unknown, and open
+       * the new stay at this fix.
+       *
+       * The alternative — one long "Away" row — would be a claim, and the
+       * wrong one: a phone in a pocket in a basement is not out.
+       */
+      /*
+       * `last_place` is the point of this row, not decoration.
+       *
+       * A stay with exactly ONE fix is the NORMAL shape for a night at home,
+       * not an edge case: the companion app reports a burst while moving and
+       * goes quiet on arrival, so of one person's 401 imported points over ten
+       * days only eleven were within 100 m of home. Such a stay cannot be
+       * given a duration — we know where they were at `lastTs` and nothing
+       * about any instant after it — and `closeOpen` therefore removes it
+       * rather than writing a zero-length row.
+       *
+       * Without `last_place` that removal threw away the only thing the
+       * evening contained. The timeline read away → no data → away and never
+       * mentioned the house at all, for every night of the import. Now the
+       * hole carries who we last saw and where, so the UI can say "no data
+       * since 6:04 PM · last seen at Home".
+       */
+      const seenAt = st.visit.place_id;
+      /*
+       * The hole starts at `lastTs` — the last fix we actually have — and NOT
+       * at whatever `closeOpen` hands back. They are equal today, because a
+       * removed one-fix stay arrived at `lastTs` by definition, but writing
+       * `from` here would make the boundary depend on how the previous row was
+       * disposed of. That is the coupling that turns a tidy-up into a
+       * multi-day away row, so the dependency is deliberately not created.
+       */
+      this.closeOpen(st, lastTs);
+      // No coordinates: a hole has no position, and leaving the NEW fix's
+      // coordinates on it invited the map to pin the silence where it ended.
+      this.db.prepare(
+        `INSERT INTO place_visits (person,place_id,arrived_ms,left_ms,lat,lon,source,gap,last_place)
+         VALUES (?,NULL,?,?,NULL,NULL,?,1,?)`,
+      ).run(person, lastTs, ts, source, seenAt);
+      // And the new stay begins at the NEW fix, never back at the old arrival.
+      this.openVisit(st, person, placeId, ts, lat, lon, source, false);
+      return;
+    }
+
+    // An ordinary place change — unless the stay being closed was too short to
+    // have been a stay at all.
+    if (this.foldNoise(st, person, placeId, ts)) return;
+    const from = this.closeOpen(st, ts);
+    this.openVisit(st, person, placeId, from, lat, lon, source, false);
+  }
+
+  private openVisit(
+    st: PersonState, person: string, placeId: string | null, ts: number,
+    lat: number, lon: number, source: string, gap: boolean,
+  ): void {
+    const r = this.db.prepare(
+      'INSERT INTO place_visits (person,place_id,arrived_ms,left_ms,lat,lon,source,gap) VALUES (?,?,?,NULL,?,?,?,?)',
+    ).run(person, placeId, ts, lat, lon, source, gap ? 1 : 0);
+    st.visit = { id: Number(r.lastInsertRowid), place_id: placeId, arrived_ms: ts };
+  }
+
+  /**
+   * Close the open visit at `at`, and return where the next one must start.
+   *
+   * A zero-length visit is never written. The old code clamped with
+   * `Math.max(at, arrived_ms)`, which stopped a NEGATIVE length and
+   * guaranteed a zero one every time the visit held a single point — closing
+   * it at its own arrival. The timeline filled with 0-minute rows.
+   *
+   * A row that would close degenerately is deleted outright and its arrival
+   * handed to the visit that follows, so the chain stays gapless and no
+   * duration is invented for a stay we only ever saw one fix of.
+   */
+  private closeOpen(st: PersonState, at: number): number {
+    const v = st.visit;
+    if (!v) return at;
+    st.visit = null;
+    if (at <= v.arrived_ms) {
+      this.db.prepare('DELETE FROM place_visits WHERE id=?').run(v.id);
+      return v.arrived_ms;
+    }
+    this.db.prepare('UPDATE place_visits SET left_ms=? WHERE id=?').run(at, v.id);
+    return at;
+  }
+
+  /**
+   * Was the stay now ending too brief to have been real?
+   *
+   * Hysteresis stops most boundary flapping, but not all of it: a fix with
+   * good reported accuracy can still land a few hundred metres out, and that
+   * single point would otherwise split a two-hour stay at home into
+   * home / 40-seconds-away / home. If the stay being closed is shorter than
+   * `CASA_LOCATION_MIN_DWELL_SEC` and its two neighbours are the same place,
+   * it was noise: drop it and reopen the stay it interrupted.
+   *
+   * Returns true when it handled the transition and the caller must not
+   * close or open anything.
+   */
+  private foldNoise(st: PersonState, person: string, placeId: string | null, ts: number): boolean {
+    const v = st.visit;
+    if (!v) return false;
+    if (ts - v.arrived_ms >= env.locationMinDwellSec * 1000) return false;
+    // The row immediately before the open one, by its own join to it.
+    const prev = this.db.prepare(
+      'SELECT id,place_id,arrived_ms,gap FROM place_visits WHERE person=? AND left_ms=? ORDER BY arrived_ms DESC LIMIT 1',
+    ).get(person, v.arrived_ms) as
+      { id: number; place_id: string | null; arrived_ms: number; gap: number } | undefined;
+    // A gap row is a statement about missing data, not a stay, and must never
+    // be reopened and extended over fixes we actually have.
+    if (!prev || prev.gap === 1 || prev.place_id !== placeId) return false;
+
+    this.db.prepare('DELETE FROM place_visits WHERE id=?').run(v.id);
+    this.db.prepare('UPDATE place_visits SET left_ms=NULL WHERE id=?').run(prev.id);
+    st.visit = { id: prev.id, place_id: prev.place_id, arrived_ms: prev.arrived_ms };
+    // The blip's points were stamped with the blip's place. Re-stamp them so
+    // the rows agree with the visit that now covers them.
+    this.db.prepare('UPDATE location_points SET place_id=? WHERE person=? AND ts>=? AND ts<=?')
+      .run(placeId, person, v.arrived_ms, ts);
+    return true;
+  }
+
+  /**
+   * The iOS collector's fixes, mirrored into HA as a `device_tracker`.
+   *
+   * Default OFF, and it stays off until casa's own app is the collector.
+   * Rule 1 of the design: six automations key off HA's presence, one of which
+   * opens the garage door on arrival. A wrong arrival pushed from here would
+   * open the garage door of an empty house. Nothing else may be called —
+   * `device_tracker.see` is the only HA service this whole module touches.
+   *
+   * Only `casa:*` sources are ever pushed. Pushing a point that came FROM HA
+   * straight back into HA is a feedback loop: the see call changes a tracker
+   * state, the subscriber ingests it, and it pushes again.
+   */
+  private pushToHa(p: IngestPoint): void {
+    if (!env.locationPushHa) return;
+    if (!p.source.startsWith('casa:')) return;
+    const data: Record<string, unknown> = {
+      dev_id: `casa_${p.person}`,
+      gps: [p.lat, p.lon],
+    };
+    if (p.accuracy != null) data.gps_accuracy = Math.round(p.accuracy);
+    if (p.battery != null) data.battery = p.battery;
+    this.ha.callService('device_tracker', 'see', data).then(
+      (r) => {
+        if (r.status >= 300) this.log(`people: device_tracker.see -> ${r.status}`);
+      },
+      (e: unknown) => this.log(`people: device_tracker.see failed: ${(e as Error).message}`),
+    );
+  }
+
+  // ------------------------------------------------------------ ha stream ---
+
+  /**
+   * The first configured tracker holding a usable AND RECENT fix.
+   *
+   * Freshness is not optional. A tracker that keeps its last coordinates and
+   * simply stops updating — a companion app the OS has stopped waking, a
+   * `device_tracker.see` entity nothing calls any more — still produced a
+   * valid-looking fix, stayed the winner forever, and silently discarded every
+   * update from the tracker behind it. That is latent while Devon has one GPS
+   * tracker and becomes live the day `casa:ios` goes to the front of the list.
+   *
+   * If every tracker is stale the first one still wins: the companion app can
+   * legitimately go 45 minutes between fixes, and "all stale" must degrade to
+   * a stale position rather than to no position at all.
+   */
+  private winningTracker(p: PersonConfig): string | null {
+    const now = Date.now();
+    let stalest: string | null = null;
+    for (const id of p.trackers) {
+      const fix = fixOf(this.ha.states.get(id));
+      if (!fix) continue;
+      if (now - (fix.ts ?? now) <= env.locationStaleSec * 1000) return id;
+      stalest ??= id;
+    }
+    return stalest;
+  }
+
+  private fixToPoint(person: string, entityId: string, fix: Fix): IngestPoint {
+    return {
+      person,
+      // A live state with an unparseable `last_updated` is happening now; a
+      // recorder row without one is unusable and importDay drops it instead.
+      ts_ms: fix.ts ?? Date.now(),
+      lat: fix.lat,
+      lon: fix.lon,
+      accuracy: fix.accuracy,
+      // HA's companion app sends neither, and inventing them from consecutive
+      // points would put a speed on GPS jitter. casa's own collector has both.
+      speed: null,
+      course: null,
+      battery: fix.battery,
+      source: `ha:${entityId}`,
+    };
+  }
+
+  private onTrackerState(s: HaState): void {
+    const person = this.trackerOwner.get(s.entity_id);
+    if (!person) return;
+    const cfg = this.byKey.get(person);
+    if (!cfg) return;
+    /*
+     * `trackers` is ordered and the first tracker with a fix wins. Once casa's
+     * own app is at the front of that list, the companion app's updates are
+     * ignored while casa is reporting — without this, the two sources would
+     * fight and the trail would zigzag between them.
+     *
+     * A state change on a tracker that is not the winner is dropped here, and
+     * so is a change on a tracker with no coordinates at all.
+     */
+    if (this.winningTracker(cfg) !== s.entity_id) return;
+    const fix = fixOf(s);
+    if (!fix) return;
+    this.offer(this.fixToPoint(person, s.entity_id, fix));
+  }
+
+  private offer(p: IngestPoint): void {
+    if (!this.backfilling) {
+      this.ingest(p);
+      return;
+    }
+    // Bounded: the import is minutes, not hours, and an unbounded queue behind
+    // a wedged HTTP call is how a long-running process quietly eats a container.
+    if (this.queued.length < 10_000) this.queued.push(p);
+  }
+
+  private drainQueue(): void {
+    const pending = this.queued;
+    this.queued = [];
+    this.backfilling = false;
+    pending.sort((a, b) => a.ts_ms - b.ts_ms);
+    for (const p of pending) this.ingest(p);
+    if (pending.length) this.log(`people: replayed ${pending.length} live point(s) held during backfill`);
+  }
+
+  // -------------------------------------------------------------- backfill ---
+
+  /**
+   * One-time import of HA's recorder history.
+   *
+   * This is what gives Devon ten days of timeline on day one instead of an
+   * empty map, and it only ever runs once: anything older than
+   * `purge_keep_days` has already been purged upstream, so a second run would
+   * fetch nothing and a re-run after a month would fetch a different, shorter
+   * window. The marker is the whole mechanism.
+   *
+   * Chunked by 24-hour window rather than by one long request, because the
+   * recorder query for ten days of a phone's attributes is slow enough to time
+   * out and a single bad response must not cost the other nine days. Every
+   * point goes through `ingest()`, so throttling and visit derivation are
+   * identical to live — a backfilled day and a live day are indistinguishable
+   * downstream, which is the only way the timeline is self-consistent across
+   * the boundary.
+   *
+   * Tolerant by construction: it is startup work for a nice-to-have, and
+   * nothing here may stop the service coming up.
+   */
+  private backfillPending(): boolean {
+    if (env.locationBackfillDays <= 0 || this.meta('backfill_done')) return false;
+    if (!env.haUrl || !env.haToken) {
+      this.log('people: backfill skipped, no HA url/token');
+      return false;
+    }
+    return true;
+  }
+
+  private async backfill(): Promise<void> {
+    // start() already decided, and the live stream is queued behind that
+    // decision. Anything else here would strand the queue.
+    if (!this.backfilling) return;
+    const days = env.locationBackfillDays;
+    let imported = 0;
+    try {
+      const now = Date.now();
+      for (let d = days; d >= 1; d--) {
+        const from = now - d * 86_400_000;
+        const to = Math.min(now, from + 86_400_000);
+        for (const person of this.cfg) {
+          try {
+            imported += this.importDay(person, await this.history(person.trackers, from, to));
+          } catch (err) {
+            // One day of one person. Keep going: a partial trail beats none.
+            this.log(`people: backfill ${person.key} day -${d} failed: ${(err as Error).message}`);
+          }
+        }
+      }
+      this.setMeta('backfill_done', new Date().toISOString());
+      this.log(`people: backfill imported ${imported} point(s) over ${days} day(s)`);
+    } catch (err) {
+      this.log(`people: backfill aborted: ${(err as Error).message}`);
+    } finally {
+      this.drainQueue();
+    }
+  }
+
+  private async history(entityIds: string[], fromMs: number, toMs: number): Promise<HaState[][]> {
+    // NO `minimal_response` here, deliberately — and do not "fix" that by
+    // passing it as false. HA's history endpoint treats these flags as
+    // PRESENT-MEANS-TRUE, so `&minimal_response=false` enables it exactly as
+    // `=true` would, and a minimal response omits every attribute-only
+    // update. For a device_tracker sitting in one place, the new coordinates
+    // ARE attribute-only updates: the state stays `home` and the whole trail
+    // is dropped. Measured against this recorder on 2026-11-28, one 24-hour
+    // window returned 1 row with the param and 33 without it — a ten-day
+    // backfill would have imported ten points and looked like an empty map.
+    const url = `${env.haUrl}/api/history/period/${new Date(fromMs).toISOString()}`
+      + `?end_time=${encodeURIComponent(new Date(toMs).toISOString())}`
+      + `&filter_entity_id=${encodeURIComponent(entityIds.join(','))}`;
+    const res = await fetch(url, {
+      headers: { Authorization: `Bearer ${env.haToken}` },
+      signal: AbortSignal.timeout(60_000),
+    });
+    if (!res.ok) throw new Error(`history ${res.status}`);
+    return (await res.json()) as HaState[][];
+  }
+
+  /**
+   * Turn one day of recorder history into points.
+   *
+   * The response is one array per entity. Only ONE tracker's series is used
+   * per person per day — the first in `trackers` order that produced any fix
+   * at all — because splicing two phones' trails into one day draws a sawtooth
+   * between them, and the ordering rule that applies live has to apply here too.
+   */
+  private importDay(person: PersonConfig, series: HaState[][]): number {
+    const byEntity = new Map<string, HaState[]>();
+    for (const list of series ?? []) {
+      const id = list?.[0]?.entity_id;
+      if (id) byEntity.set(id, list);
+    }
+    for (const trackerId of person.trackers) {
+      const list = byEntity.get(trackerId);
+      if (!list) continue;
+      const points: IngestPoint[] = [];
+      for (const s of list) {
+        const fix = fixOf({ ...s, entity_id: trackerId });
+        // No timestamp means no place in a history: dating it `now` would
+        // stack ten days of trail onto this minute.
+        if (fix && fix.ts !== null) points.push(this.fixToPoint(person.key, trackerId, fix));
+      }
+      if (!points.length) continue;
+      points.sort((a, b) => a.ts_ms - b.ts_ms);
+      let n = 0;
+      for (const p of points) if (this.ingest(p).stored) n++;
+      return n;
+    }
+    return 0;
+  }
+
+  // ------------------------------------------------------------- retention ---
+
+  /**
+   * Drop points past the retention window.
+   *
+   * Default is 0 — keep forever. Two phones at one point a minute, throttled,
+   * is about 35k rows a year, which is nothing next to the clip archive, and
+   * "where were we last Christmas" is the kind of question this replaces
+   * Life360 to be able to answer.
+   *
+   * `keepDays` is a parameter so the behaviour is testable without reaching
+   * into process.env.
+   */
+  purge(keepDays = env.locationKeepDays): { points: number; visits: number } {
+    if (!keepDays || keepDays <= 0) return { points: 0, visits: 0 };
+    const cutoff = Date.now() - keepDays * 86_400_000;
+    const points = this.db.prepare('DELETE FROM location_points WHERE ts < ?').run(cutoff).changes;
+    /*
+     * Keyed on `left_ms`, never on `arrived_ms`, and that matters twice:
+     *
+     *  - An OPEN visit (`left_ms IS NULL`) survives whatever its age. It is
+     *    where the person is NOW, and dropping it would make `live()` report
+     *    an unknown position for someone who has simply been home for a
+     *    fortnight.
+     *  - A visit STRADDLING the cutoff — arrived before it, left after it — is
+     *    kept whole, arrival time included. So the oldest row in the window
+     *    can legitimately claim an arrival older than the retention period.
+     *    That is deliberate: truncating it to the cutoff would invent an
+     *    arrival, and the first row of a timeline losing its start time is
+     *    exactly the thing a reader notices.
+     *
+     * Visits therefore outlive the points they were derived from. The summary
+     * is the durable artefact; the raw trail is the part that costs rows.
+     */
+    const visits = this.db
+      .prepare('DELETE FROM place_visits WHERE left_ms IS NOT NULL AND left_ms < ?')
+      .run(cutoff).changes;
+    if (points || visits) this.log(`people: purged ${points} point(s), ${visits} visit(s)`);
+    return { points, visits };
+  }
+
+  // ------------------------------------------------------------------ read ---
+
+  live(): PersonLive[] {
+    return this.cfg.map((p) => this.one(p.key)).filter((p): p is PersonLive => p !== null);
+  }
+
+  one(key: string): PersonLive | null {
+    const cfg = this.byKey.get(key);
+    if (!cfg) return null;
+    // Same bound as stateOf(): a row stamped in the future must not be the
+    // position the map draws, however it got into the table.
+    const last = this.db.prepare(
+      `SELECT ts,lat,lon,accuracy,battery,place_id,source FROM location_points
+        WHERE person=? AND ts<=? ORDER BY ts DESC LIMIT 1`,
+    ).get(key, Date.now() + FUTURE_TOLERANCE_MS) as PointRow | undefined;
+    const visit = this.db.prepare(
+      'SELECT * FROM place_visits WHERE person=? AND left_ms IS NULL ORDER BY arrived_ms DESC LIMIT 1',
+    ).get(key) as VisitRow | undefined;
+
+    const placeId = visit ? visit.place_id : (last?.place_id ?? null);
+    const place = placeId ? this.places().find((q) => q.id === placeId) ?? null : null;
+    const home = this.homePlace();
+
+    let distance: number | null = null;
+    let bearing: string | null = null;
+    if (last && home) {
+      // Computed whenever there is a fix, not only when away: the UI decides
+      // when to show it, and a surface that sometimes omits a field is harder
+      // for the browser to render than one that always carries it.
+      distance = Math.round(haversineM(home.lat, home.lon, last.lat, last.lon));
+      bearing = bearingOf(home.lat, home.lon, last.lat, last.lon);
+    }
+
+    /*
+     * The same asymmetry as deriveVisit, applied to the present.
+     *
+     * Derivation can only close an away stretch when the NEXT fix arrives, so
+     * between the last fix and the next one the open row still says "away
+     * since 22:00". Eighteen hours later that row is a claim about someone's
+     * whereabouts that nothing supports — and it is the row the Home tab
+     * draws. So a quiet phone with no named place reads as unreported here,
+     * with the silence dated from the last fix we actually have.
+     *
+     * A quiet phone AT a named place is left alone, for the same reason the
+     * derivation leaves it alone: the place bridges the silence. "Home since
+     * 10 PM" with no fix since is the honest answer, and `stale` already says
+     * the reading is not fresh.
+     */
+    const unreported = last !== undefined && placeId === null
+      && Math.max(0, Date.now() - last.ts) > VISIT_GAP_MS;
+
+    const state = !last || unreported
+      ? 'unknown'
+      : placeId === null
+        ? 'away'
+        : placeId === 'home' || place?.ha_zone === 'zone.home'
+          ? 'home'
+          : place?.name ?? prettify(placeId);
+
+    return {
+      key: cfg.key,
+      name: cfg.name,
+      state,
+      place_id: placeId,
+      place_name: placeId === null ? null : this.placeName(placeId),
+      // When unreported, "since" is when the silence began, not when an away
+      // stretch nobody can vouch for was opened.
+      since_ms: unreported ? last.ts : visit?.arrived_ms ?? null,
+      lat: last?.lat ?? null,
+      lon: last?.lon ?? null,
+      accuracy: last?.accuracy ?? null,
+      distance_m: distance,
+      bearing,
+      battery: this.batteryOf(cfg, last),
+      battery_state: this.batteryState(cfg),
+      geocode: this.entityState(cfg.geocode),
+      last_ms: last?.ts ?? null,
+      // max(0, …) because a point stamped slightly ahead of this container's
+      // clock would otherwise produce a negative age and read as fresh — the
+      // exact pairing that made a future-stamped fix look live forever.
+      stale: last ? Math.max(0, Date.now() - last.ts) > env.locationStaleSec * 1000 : true,
+      gap: unreported,
+      source: last?.source ?? null,
+    };
+  }
+
+  /**
+   * A plain state string from HA, or null.
+   *
+   * Vida's companion sensors are `disabled_by: integration`, so they are not
+   * in the state machine at ALL — not `unavailable`, absent. Her config names
+   * none of them, but this is read defensively anyway: the entity may vanish
+   * the moment she toggles a sensor off in the app, and a crash in `live()`
+   * would take the whole People surface down with it.
+   */
+  private entityState(entityId: string | null | undefined): string | null {
+    if (!entityId) return null;
+    const s = this.ha.states.get(entityId);
+    if (!s) return null;
+    if (s.state === 'unknown' || s.state === 'unavailable' || s.state === '') return null;
+    return s.state;
+  }
+
+  private batteryOf(cfg: PersonConfig, last: PointRow | undefined): number | null {
+    // The null check has to be explicit: `Number(null)` is 0, not NaN, so a
+    // missing entity reported every phone as flat until the test caught it.
+    const raw = this.entityState(cfg.battery);
+    if (raw !== null && Number.isFinite(Number(raw))) return Math.round(Number(raw));
+    // The companion app also puts battery_level on the tracker itself on some
+    // versions, which is the only reading Vida has any chance of having.
+    return last?.battery ?? null;
+  }
+
+  /**
+   * Charging / discharging / full, when HA has it.
+   *
+   * Derived from the configured battery entity rather than named separately in
+   * the YAML: the companion app always creates the pair, and a second nullable
+   * field per person for a string nobody will ever set differently is config
+   * nobody will maintain. Guarded by existence, so a wrong guess is a null.
+   */
+  private batteryState(cfg: PersonConfig): string | null {
+    if (!cfg.battery) return null;
+    return this.entityState(cfg.battery.replace(/_battery_level$/, '_battery_state'));
+  }
+
+  timeline(key: string, dayISO: string, tz: string):
+  { visits: Visit[]; track: TrackPoint[]; truncated: boolean } {
+    if (!this.byKey.has(key) || !DAY.test(dayISO)) {
+      return { visits: [], track: [], truncated: false };
+    }
+    const { start, end } = dayRange(dayISO, tz);
+    // Overlap, not containment: the stay that started at 22:00 yesterday and
+    // the one still open now both belong on this day.
+    const rows = this.db.prepare(
+      `SELECT * FROM place_visits
+        WHERE person=? AND arrived_ms < ? AND (left_ms IS NULL OR left_ms > ?)
+        ORDER BY arrived_ms ASC`,
+    ).all(key, end, start) as VisitRow[];
+    // `truncated` was being dropped here, so a dense day silently drew a
+    // thinned track with nothing telling the UI it was thinned.
+    const t = this.track(key, start, end, TRACK_MAX);
+    return {
+      visits: rows.map((r) => this.toVisit(r, start, end)),
+      track: t.track,
+      truncated: t.truncated,
+    };
+  }
+
+  /**
+   * One visit row, as the API shape.
+   *
+   * `minutes` is clipped to `[from, to]` when a window is given, because a
+   * visit is deliberately allowed to straddle a day boundary: the stay that
+   * began at 22:00 yesterday and is still open belongs on both days. Unclipped,
+   * yesterday's page reported "Home, 1500 minutes" on a 1440-minute day.
+   * `arrived_ms` / `left_ms` stay raw — the UI shows the real arrival time,
+   * only the duration is per-day.
+   */
+  private toVisit(r: VisitRow, from = -Infinity, to = Infinity): Visit {
+    const start = Math.max(r.arrived_ms, from);
+    const end = Math.min(r.left_ms ?? Date.now(), to);
+    return {
+      id: r.id,
+      person: r.person,
+      place_id: r.place_id,
+      place_name: this.placeName(r.place_id, r.gap === 1),
+      arrived_ms: r.arrived_ms,
+      left_ms: r.left_ms,
+      minutes: Math.max(0, Math.round((end - start) / 60_000)),
+      lat: r.lat,
+      lon: r.lon,
+      gap: r.gap === 1,
+      last_place_id: r.last_place,
+      // The real name, not 'No data' — this field is the thing that rescues
+      // the label, so it must never inherit the gap row's own.
+      last_place_name: r.last_place === null ? null : this.placeName(r.last_place),
+    };
+  }
+
+  track(key: string, fromMs: number, toMs: number, max: number): { track: TrackPoint[]; truncated: boolean } {
+    if (!this.byKey.has(key)) return { track: [], truncated: false };
+    const cap = Math.max(2, Math.min(Math.round(max) || TRACK_MAX, TRACK_MAX));
+    const rows = this.db.prepare(
+      `SELECT ts,lat,lon,accuracy FROM location_points
+        WHERE person=? AND ts>=? AND ts<? ORDER BY ts ASC`,
+    ).all(key, fromMs, toMs) as TrackPoint[];
+    if (rows.length <= cap) return { track: rows, truncated: false };
+    return { track: thinTrack(rows, cap), truncated: true };
+  }
+
+  stats(): { points: number; visits: number; oldest_ms: number | null; backfilled: boolean } {
+    const p = this.db.prepare('SELECT COUNT(*) n, MIN(ts) oldest FROM location_points')
+      .get() as { n: number; oldest: number | null };
+    const v = this.db.prepare('SELECT COUNT(*) n FROM place_visits').get() as { n: number };
+    return { points: p.n, visits: v.n, oldest_ms: p.oldest ?? null, backfilled: this.meta('backfill_done') !== null };
+  }
+
+  close(): void {
+    this.stop();
+    this.db.close();
+  }
+}

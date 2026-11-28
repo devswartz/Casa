@@ -25,11 +25,13 @@ import { cameraDetailHtml, camerasHtml, liveHtml, olderHtml } from '../../web/as
 import { moneyHtml } from '../../web/assets/money-view.js';
 import { appDetailHtml, appsHtml } from '../../web/assets/apps-view.js';
 import { climateDetailHtml, vacuumDetailHtml } from '../../web/assets/thing-view.js';
+import { peopleBodyHtml, peopleShellHtml, peopleToday, peopleTopHtml } from '../../web/assets/people-view.js';
 import { svg } from '../../web/assets/icons.js';
 
 const css = readFileSync(new URL('../../web/assets/styles.css', import.meta.url), 'utf8');
 
-const TABS = [['home', 'Home', 'home'], ['cameras', 'Cameras', 'videocam'], ['lab', 'Lab', 'monitoring'],
+const TABS = [['home', 'Home', 'home'], ['people', 'People', 'group'],
+              ['cameras', 'Cameras', 'videocam'], ['lab', 'Lab', 'monitoring'],
               ['money', 'Money', 'account_balance_wallet'], ['apps', 'Apps', 'grid_view']];
 
 /** The tab bar, from the app's own icons, so a renamed tab cannot go stale. */
@@ -63,6 +65,37 @@ function render(d) {
   // can be reviewed too.
   if (d.kind === 'vacuum') return ['home', vacuumDetailHtml(d, d.__sel || [])];
   if (d.kind === 'climate') return ['home', climateDetailHtml(d)];
+  /*
+   * The People tab.
+   *
+   * The map itself cannot appear in a static file: Leaflet needs a live DOM
+   * and the tiles come from an authenticated proxy, so the map area renders
+   * as its own empty box. This shot is for the verdict line, the person
+   * cards, the places list and a person's day — the tile filter has to be
+   * judged on the real page, signed in.
+   *
+   *   { people: [...], places: [...] }      → the overview
+   *   { key, day, tl: { visits, track } }   → one person's day
+   */
+  if (d.people || d.tl) {
+    const st = {
+      key: d.key || null,
+      day: d.day || peopleToday(),
+      people: d.people || (d.person ? [d.person] : []),
+      places: d.places || [],
+      canEdit: d.canEdit !== false,
+      meHasFix: d.meHasFix !== false,
+      asof: d.asof_ms || Date.now(),
+      now: d.now || Date.now(),
+      staleSec: d.stale_sec || 0,
+      tl: d.tl || null,
+    };
+    return ['people', peopleShellHtml()
+      .replace('id="people-top" class="people-top"></div>',
+        `id="people-top" class="people-top">${peopleTopHtml(st)}</div>`)
+      .replace('id="people-body" class="people-body"></div>',
+        `id="people-body" class="people-body">${peopleBodyHtml(st)}</div>`)];
+  }
   if (d.panels) return ['lab', labOverviewHtml(d.panels, d.generated)];
   if (d.net) return ['money', moneyHtml(d)];
   if (d.cameras) {
