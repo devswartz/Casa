@@ -60,6 +60,26 @@ jobs:
       - name: Generate the project
         run: xcodegen generate
 
+      # Stamp the build number into the plists literally, before anything
+      # reads them.
+      #
+      # Passing CURRENT_PROJECT_VERSION on the xcodebuild command line looked
+      # equivalent and was not: it reached the EXTENSION (18) and not the app
+      # (1), and Apple rejected the pair with "CFBundleVersion of an app
+      # extension ('18') must match that of its containing parent app ('1')".
+      # Both plists resolve $(CURRENT_PROJECT_VERSION), so that asymmetry is
+      # xcodebuild setting precedence doing something subtle. A literal value
+      # has no precedence to get wrong, and printing it back means the log
+      # always says what shipped.
+      - name: Stamp the build number
+        run: |
+          set -euo pipefail
+          BUILD="${{ github.run_number }}"
+          for p in Casa/Info.plist CasaNotifications/Info.plist; do
+            /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD" "$p"
+            echo "  $p CFBundleVersion = $(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$p")"
+          done
+
       - name: Can this run sign?
         id: signing
         run: |
@@ -104,7 +124,6 @@ jobs:
             -authenticationKeyID "${{ secrets.ASC_KEY_ID }}" \
             -authenticationKeyIssuerID "${{ secrets.ASC_ISSUER_ID }}" \
             DEVELOPMENT_TEAM="${{ secrets.APPLE_TEAM_ID }}" \
-            CURRENT_PROJECT_VERSION="${{ github.run_number }}" \
             archive
 
       # `app-store-connect` is the export method for anything that goes through
