@@ -111,11 +111,17 @@ const dayLabel = (day) => {
 
 const hourLabel = (h) => {
   const n = Number(h);
-  const am = n < 12 ? 'am' : 'pm';
-  return `${((n + 11) % 12) + 1}${am}`;
+  return `${((n + 11) % 12) + 1} ${n < 12 ? 'am' : 'pm'}`;
 };
 
 const mins = (s) => (s >= 3540 ? 'full hour' : `${Math.round(s / 60)} min`);
+
+/** "22:19:39" from an archived file name -> "10:19 pm". */
+const clock12 = (hms) => {
+  const [h, m] = String(hms).split(':').map(Number);
+  if (!Number.isFinite(h) || !Number.isFinite(m)) return hms;
+  return `${((h + 11) % 12) + 1}:${String(m).padStart(2, '0')} ${h < 12 ? 'am' : 'pm'}`;
+};
 
 export function olderHtml({ mode, camera, cameras, day, archive, footage, items, loading }) {
   const cams = cameras.map((c) => `<button class="pill${c.name === camera ? ' on' : ''}"
@@ -150,9 +156,9 @@ function clipGrid(items) {
   if (!items.length) return '<p class="empty">No clips that day.</p>';
   return `<div class="arcgrid">${items.map((c) => `<button class="arcclip"
       data-clip="${esc(c.id)}" data-src="${esc(c.clip)}"
-      data-title="${esc(`${c.label} · ${c.time}`)}" type="button">
+      data-title="${esc(`${c.label} · ${clock12(c.time)}`)}" type="button">
       <img src="${esc(c.thumbnail)}" alt="" loading="lazy">
-      <span><b>${esc(c.time.slice(0, 5))}</b><s>${esc(c.label)}</s></span>
+      <span><b>${esc(clock12(c.time))}</b><s>${esc(c.label)}</s></span>
     </button>`).join('')}</div>`;
 }
 

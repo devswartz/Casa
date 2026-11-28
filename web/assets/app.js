@@ -698,7 +698,7 @@ async function renderCameras(key = null) {
   try {
     CAM.err = null;
     if (!CAM.list) CAM.list = await apiJson('/api/v1/cameras');
-    if (key === 'older') { paint(); await loadOlder(); }
+    if (key === 'older') { paint(); await ensureOlder(); }
     else await loadClips();
   } catch (err) {
     CAM.err = err.message;
@@ -714,59 +714,54 @@ async function renderCameras(key = null) {
  * sends the session cookie itself, and an HLS playlist's segment URIs are
  * relative, so a signed URL could not survive them anyway.
  */
-async function loadOlder() {
+async function ensureOlder() {
   const o = CAM.older;
   if (!o.camera) o.camera = CAM.list?.[0]?.name ?? null;
   if (!o.camera) return;
-  o.loading = true;
-  try {
-    if (o.mode === 'clips' && !o.archive) {
-      const all = await apiJson('/api/v1/archive');
-      o.archive = (all.find((a) => a.camera === o.camera) || {}).days || [];
-    }
-    if (o.mode === 'footage' && !o.footage) {
-      o.footage = await apiJson('/api/v1/footage/' + encodeURIComponent(o.camera));
-    }
-  } finally {
-    o.loading = false;
+  if (o.mode === 'clips' && !o.archive) {
+    const all = await apiJson('/api/v1/archive');
+    o.archive = (all.find((a) => a.camera === o.camera) || {}).days || [];
   }
-  if (S.view === 'cameras' && CAM.key === 'older') renderCameras('older');
+  if (o.mode === 'footage' && !o.footage) {
+    o.footage = await apiJson('/api/v1/footage/' + encodeURIComponent(o.camera));
+  }
+  if (o.day && !o.items) {
+    o.items = o.mode === 'clips'
+      ? await apiJson(`/api/v1/archive/${encodeURIComponent(o.camera)}/${encodeURIComponent(o.day)}`)
+      : ((o.footage || []).find((x) => x.day === o.day) || {}).hours || [];
+  }
 }
 
-async function loadOlderDay() {
-  const o = CAM.older;
-  o.items = null;
-  if (S.view === 'cameras') renderCameras('older');
-  if (o.mode === 'clips') {
-    o.items = await apiJson(`/api/v1/archive/${encodeURIComponent(o.camera)}/${encodeURIComponent(o.day)}`);
-  } else {
-    const d = (o.footage || []).find((x) => x.day === o.day);
-    o.items = d ? d.hours : [];
-  }
-  if (S.view === 'cameras' && CAM.key === 'older') renderCameras('older');
-}
-
-/** Returns true when the tap belonged to this page. */
+/**
+ * Returns true when the tap belonged to this page.
+ *
+ * Every branch does the same two things: change the state, then ask for ONE
+ * re-render. It used to call a loader that re-rendered, and the re-render
+ * called the loader — mutual recursion with no base case, so opening a day
+ * rebuilt the DOM (and all its images) forever. The server was answering in
+ * 120 ms while the phone sat at 100% CPU for ten seconds; nothing in the API
+ * timings could ever have shown it.
+ */
 async function olderClick(ev) {
   const o = CAM.older;
   const mode = ev.target.closest('[data-older-mode]');
   if (mode) {
     o.mode = mode.dataset.olderMode; o.day = null; o.items = null;
-    await loadOlder();
+    await renderCameras('older');
     return true;
   }
   const cam = ev.target.closest('[data-older-cam]');
   if (cam) {
     o.camera = cam.dataset.olderCam;
     o.archive = null; o.footage = null; o.day = null; o.items = null;
-    await loadOlder();
+    await renderCameras('older');
     return true;
   }
   const day = ev.target.closest('[data-older-day]');
   if (day) {
     o.day = o.day === day.dataset.olderDay ? null : day.dataset.olderDay;
-    if (o.day) await loadOlderDay();
-    else renderCameras('older');
+    o.items = null;
+    await renderCameras('older');
     return true;
   }
   const hour = ev.target.closest('[data-hour-start]');
