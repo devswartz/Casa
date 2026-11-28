@@ -33,6 +33,27 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Apple rejects uploads built with an SDK older than iOS 26:
+      #   "This app was built with the iOS 18.5 SDK. iOS and iPadOS apps must
+      #    be built with the iOS 26 SDK or later, included in Xcode 26 or
+      #    later, in order to be uploaded to App Store Connect."
+      # The runner image ships several Xcodes and defaults to an older one, so
+      # pick the newest and fail loudly rather than build something Apple will
+      # refuse after a five-minute archive. (From April 2027 this becomes
+      # iOS 27 / Xcode 27 — expect to meet this again.)
+      - name: Select an Xcode new enough for App Store Connect
+        run: |
+          set -euo pipefail
+          echo "Installed:"; ls -d /Applications/Xcode*.app
+          newest=$(ls -d /Applications/Xcode_26*.app /Applications/Xcode_27*.app 2>/dev/null | sort -V | tail -1 || true)
+          if [ -z "$newest" ]; then
+            echo "::error::No Xcode 26+ on this runner. Apple will refuse the upload."
+            exit 1
+          fi
+          sudo xcode-select -s "$newest/Contents/Developer"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
       - name: Install XcodeGen
         run: brew install xcodegen
 

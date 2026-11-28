@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import WebSocket from 'ws';
 
 export interface HaState {
@@ -34,6 +35,30 @@ export interface RegistryEntry {
  * The state cache lives here and downstream subscribers are filtered per user
  * before anything leaves the process — the raw stream is never fanned out.
  */
+/**
+ * What a service call does to an invented entity. Returns null to leave it
+ * alone — a service this does not model should be a no-op, not a guess.
+ */
+function fixtureStateFor(domain: string, service: string, st: HaState): string | null {
+  const on = ['turn_on', 'open_cover', 'unlock', 'start', 'play'];
+  const off = ['turn_off', 'close_cover', 'lock', 'stop', 'pause', 'return_to_base'];
+  if (service === 'toggle') return st.state === 'on' ? 'off' : 'on';
+  if (domain === 'lock') return service === 'lock' ? 'locked' : service === 'unlock' ? 'unlocked' : null;
+  if (domain === 'cover') {
+    return service === 'close_cover' ? 'closed' : service === 'open_cover' ? 'open' : null;
+  }
+  if (domain === 'vacuum') {
+    if (service === 'start') return 'cleaning';
+    if (service === 'return_to_base') return 'returning';
+    if (service === 'stop' || service === 'pause') return 'paused';
+    return null;
+  }
+  if (domain === 'scene' || domain === 'script' || domain === 'button') return st.state;
+  if (on.includes(service)) return 'on';
+  if (off.includes(service)) return 'off';
+  return null;
+}
+
 export class HaClient {
   readonly states = new Map<string, HaState>();
   /** entity_id → area name, resolved from HA's own registries. */
@@ -59,7 +84,26 @@ export class HaClient {
     private readonly httpUrl: string,
     private readonly token: string,
     private readonly log: (msg: string) => void = () => {},
+    /**
+     * Fixture mode. When set, this client NEVER opens a socket and never calls
+     * a service upstream: it loads an invented house from this file and serves
+     * that instead.
+     *
+     * It exists so an App Store reviewer can use the app without being pointed
+     * at a real home. The flag belongs to the whole PROCESS, deliberately —
+     * the demo runs as its own container with no Home Assistant token, no
+     * finance key and no camera host, so it cannot reach the real house even
+     * if some future route forgets to ask. A per-request "use fixtures" flag
+     * in the live process would have had to be threaded through 45+ upstream
+     * call sites, and missing one would show a stranger a real camera.
+     */
+    private readonly fixtureFile: string = '',
   ) {}
+
+  /** True when this process is serving an invented house. */
+  get isFixture(): boolean {
+    return this.fixtureFile !== '';
+  }
 
   onState(fn: Listener): () => void {
     this.listeners.add(fn);
@@ -68,7 +112,32 @@ export class HaClient {
 
   start(): void {
     this.stopped = false;
+    if (this.isFixture) {
+      this.loadFixture();
+      return;
+    }
     this.open();
+  }
+
+  /**
+   * Populate from the fixture file. Accepts either a bare `/api/states` array
+   * or `{ states, areas }`, so the file can carry the area mapping that HA's
+   * own /api/states does not include.
+   */
+  private loadFixture(): void {
+    const raw = JSON.parse(readFileSync(this.fixtureFile, 'utf8')) as
+      | HaState[]
+      | { states: HaState[]; areas?: Record<string, string> };
+    const states = Array.isArray(raw) ? raw : raw.states;
+    const areas = Array.isArray(raw) ? {} : raw.areas ?? {};
+    this.states.clear();
+    for (const st of states) this.states.set(st.entity_id, st);
+    this.areas.clear();
+    for (const [id, area] of Object.entries(areas)) this.areas.set(id, area);
+    this.areasLoaded = true;
+    this.connected = true;
+    this.lastError = null;
+    this.log(`ha: FIXTURE mode — ${this.states.size} invented entities, ${this.areas.size} mapped to areas`);
   }
 
   stop(): void {
@@ -292,6 +361,28 @@ export class HaClient {
     service: string,
     data: Record<string, unknown>,
   ): Promise<{ status: number; body: unknown }> {
+    // In fixture mode the call is applied to the in-memory house and goes
+    // nowhere. A reviewer who taps a light must see it change, or the app
+    // looks broken; and there is no upstream here to call even if we wanted
+    // one. Notifying listeners keeps the live stream honest too.
+    if (this.isFixture) {
+      const ids = ([] as string[]).concat((data.entity_id as string | string[]) ?? []);
+      for (const id of ids) {
+        const st = this.states.get(id);
+        if (!st) continue;
+        const next = fixtureStateFor(domain, service, st);
+        if (next === null) continue;
+        const updated: HaState = {
+          ...st,
+          state: next,
+          last_changed: new Date().toISOString(),
+          last_updated: new Date().toISOString(),
+        };
+        this.states.set(id, updated);
+        for (const fn of this.listeners) fn(updated);
+      }
+      return { status: 200, body: [] };
+    }
     const res = await fetch(`${this.httpUrl}/api/services/${domain}/${service}`, {
       method: 'POST',
       headers: {

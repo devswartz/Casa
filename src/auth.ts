@@ -11,7 +11,7 @@ export interface Principal {
   /** Whatever the IdP reported about *how* they authenticated. Recorded for
    *  the audit log; deliberately NOT used as the step-up gate — see below. */
   amr: string[];
-  via: 'oidc' | 'dev';
+  via: 'oidc' | 'dev' | 'demo';
 }
 
 export class AuthError extends Error {

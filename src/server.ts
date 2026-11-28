@@ -7,7 +7,7 @@ import { AuthError, bearerFrom, hasFreshStepUp, verifyToken, type Principal } fr
 import {
   FLOW, SESSION_TTL_SEC, SID, Sessions, clearCookie, readCookie, sameState, setCookie,
 } from './session.js';
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { canRead, canSurface, canWrite, domainOf, filterStates } from './policy.js';
 import { registerRoutes } from './routes.js';
 import { warmAllThumbs } from './archive.js';
@@ -38,7 +38,7 @@ const app = Fastify({
   trustProxy: true,
 });
 
-const ha = new HaClient(env.haUrl, env.haToken, (m) => app.log.info(m));
+const ha = new HaClient(env.haUrl, env.haToken, (m) => app.log.info(m), env.fixtureFile);
 const push = new Push(env.dataDir);
 const chat = new Chat(env.dataDir);
 
@@ -139,6 +139,59 @@ function safeNext(raw: unknown): string {
   const s = typeof raw === 'string' ? raw : '';
   return /^\/(?![/\\])[A-Za-z0-9/_\-.#?=&%]*$/.test(s) ? s : '/';
 }
+
+/**
+ * The reviewer demo door.
+ *
+ * App Store review cannot complete a passkey ceremony — a passkey is bound to
+ * a device authenticator, and there is nothing to type into a form. So the
+ * demo instance accepts a password instead.
+ *
+ * TWO conditions, both required, and the first is the one that matters:
+ * this process must be in FIXTURE mode, and a password must be set. The live
+ * instance has no fixture file, so these routes do not exist there at all —
+ * setting CASA_DEMO_PASSWORD on the real container would do nothing. That is
+ * deliberate: a password door into the real house is exactly what passkey-only
+ * sign-in exists to prevent.
+ */
+const demoEnabled = (): boolean => ha.isFixture && env.demoPassword !== '';
+
+app.get('/auth/demo', async (_req, reply) => {
+  if (!demoEnabled()) return notFound(reply);
+  return reply.type('text/html').send(`<!doctype html><meta name=viewport content="width=device-width,initial-scale=1">
+<title>casa — reviewer demo</title>
+<body style="background:#111418;color:#e8eaed;font:16px/1.5 -apple-system,system-ui,sans-serif;display:grid;place-items:center;height:100vh;margin:0">
+<form method="post" action="/auth/demo" style="width:min(22rem,86vw);text-align:center">
+  <h1 style="font-size:1.4rem;font-weight:600">casa</h1>
+  <p style="color:#9aa5b1">Reviewer demo. This instance shows an invented house:
+     no real home, camera or account is reachable from here.</p>
+  <input name="password" type="password" autocomplete="current-password" placeholder="Demo password"
+    style="width:100%;padding:.8rem;border-radius:.6rem;border:1px solid #2a313a;background:#181c21;color:inherit;font-size:1rem">
+  <button type="submit" style="width:100%;margin-top:.7rem;padding:.8rem;border:0;border-radius:.6rem;background:#2f6f9f;color:#fff;font-size:1rem">Sign in</button>
+</form></body>`);
+});
+
+app.post<{ Body: { password?: string } }>('/auth/demo', async (req, reply) => {
+  if (!demoEnabled()) return notFound(reply);
+  const given = Buffer.from(String(req.body?.password ?? ''));
+  const want = Buffer.from(env.demoPassword);
+  const ok = given.length === want.length && timingSafeEqual(given, want);
+  audit.log({
+    user: 'reviewer', role: 'admin', source: 'ui',
+    method: 'POST /auth/demo', target: null,
+    decision: ok ? 'allow' : 'deny',
+    reason: ok ? 'demo sign-in (fixture instance)' : 'wrong demo password',
+  });
+  if (!ok) return reply.code(401).type('text/html').send('<body style="background:#111418;color:#e8eaed;font-family:system-ui;padding:2rem">Wrong password. <a style="color:#7fb4d8" href="/auth/demo">Try again</a></body>');
+  // admin, on a house that does not exist. The role is not the safeguard here;
+  // the absence of any real upstream in this process is.
+  const sid = sessions.create(
+    { sub: 'demo-reviewer', user: 'reviewer', role: 'admin', device: null,
+      stepUpAt: Math.floor(Date.now() / 1000), amr: ['pwd'], via: 'demo' },
+    Math.floor(Date.now() / 1000),
+  );
+  return reply.header('set-cookie', setCookie(SID, sid, SESSION_TTL_SEC)).redirect('/');
+});
 
 app.get<{ Querystring: { next?: string; stepup?: string } }>('/auth/login', async (req, reply) => {
   if (!env.oidcIssuer) return reply.code(503).send({ error: 'no identity provider configured' });

@@ -2,9 +2,22 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+  <!-- The standard bundle keys. XcodeGen synthesises these only when it
+       generates the plist itself; because this target supplies its own
+       INFOPLIST_FILE, they have to be here. Apple's upload validator rejects
+       a bundle without them — and the message it gives for a missing
+       CFBundleExecutable is "binary file is not permitted... cannot contain
+       standalone executables", which sounds like a code-signing or layout
+       problem rather than four absent plist keys. -->
+  <key>CFBundleExecutable</key><string>$(EXECUTABLE_NAME)</string>
+  <key>CFBundleName</key><string>$(PRODUCT_NAME)</string>
+  <key>CFBundlePackageType</key><string>$(PRODUCT_BUNDLE_PACKAGE_TYPE)</string>
+  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+  <key>CFBundleDevelopmentRegion</key><string>$(DEVELOPMENT_LANGUAGE)</string>
   <key>CFBundleDisplayName</key><string>Casa</string>
   <key>CFBundleIdentifier</key><string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
-  <key>CFBundleShortVersionString</key><string>0.1.0</string>
+  <key>CFBundleShortVersionString</key><string>$(MARKETING_VERSION)</string>
+  <key>CFBundleVersion</key><string>$(CURRENT_PROJECT_VERSION)</string>
   <key>UIBackgroundModes</key>
   <array><string>remote-notification</string></array>
   <key>CFBundleURLTypes</key>

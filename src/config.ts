@@ -46,6 +46,10 @@ export const env = {
   homePath: process.env.CASA_HOME ?? '/app/config/home.yaml',
   labPath: process.env.CASA_LAB ?? '/app/config/lab.yaml',
   housePath: process.env.CASA_HOUSE ?? '/app/config/critical.yaml',
+  /** Fixture mode: serve an invented house from this file, never a real one. */
+  fixtureFile: process.env.CASA_FIXTURE_FILE ?? '',
+  /** Password for the reviewer demo. Only honoured in fixture mode. */
+  demoPassword: process.env.CASA_DEMO_PASSWORD ?? '',
   haUrl: (process.env.CASA_HA_URL ?? '').replace(/\/+$/, ''),
   haToken: process.env.CASA_HA_TOKEN ?? '',
   oidcIssuer: process.env.CASA_OIDC_ISSUER ?? '',
