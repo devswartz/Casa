@@ -1,0 +1,186 @@
+# casa policy — THE EXAMPLE. Structure is real; every entity id is invented.
+#
+# The deployment keeps its own config/policy.yaml beside this file, which is
+# not committed: it is a map of one particular house, down to which switch
+# cuts mains power. The self-tests prefer the real file when it is present, so
+# the image build on the box validates the real policy; a clone of this repo
+# runs the same assertions against this stand-in and proves the engine.
+#
+# DENY BY DEFAULT. An entity or surface not matched by a rule below is not
+# merely hidden in the UI: it is absent from /states and the live stream, and a
+# direct call for it answers 404 (never 403 — a 403 would confirm it exists).
+version: 1
+
+# Non-entity capability surfaces.
+surfaces:
+  home:     { roles: [admin, member] }
+  cameras:  { roles: [admin, member] }
+  media:    { roles: [admin, member] }
+  chat:     { roles: [admin, member] }
+  finance:  { roles: [admin] }
+  metrics:  { roles: [admin] }
+  apps:     { roles: [admin] }
+  audit:    { roles: [admin] }
+
+# Entities the in-app assistant may NEVER call, whatever the person's own
+# policy says. Its only move for these is `request_confirmation`, which hands
+# back a card for a person to tap.
+#
+# This list used to BE the `stepup` list below — the guard in chat.ts asked
+# stepUpRequired(). When the doors came out of step-up, that would silently
+# have handed the model the front door and the garage. Keep the two lists
+# separate: they answer different questions.
+assistant_never:
+  - lock.*
+  - cover.garage_door
+  - alarm_control_panel.*
+  - switch.rack_power
+
+# Entity patterns that ALWAYS require a fresh WebAuthn assertion, for every
+# role including admin.
+#
+# The doors are deliberately NOT here. They are confirmed by a sheet in the UI
+# every time, which is the whole gate; the owner decided a second ceremony on
+# his own front door was not worth the cost. Do not add them back as a tidy-up.
+stepup:
+  - alarm_control_panel.*
+  # Cuts mains power to the whole rack. Not a household control: pulling it
+  # takes down the home automation hub, the cameras and this app itself.
+  - switch.rack_power
+
+roles:
+  admin:
+    ha:
+      allow_domains:
+        - light
+        - switch
+        - scene
+        - script
+        - media_player
+        - climate
+        - cover
+        - lock
+        - fan
+        - vacuum
+        - automation
+        - button
+        - select
+        - number
+        - time
+        - input_boolean
+        - input_number
+        - input_select
+        - input_text
+        - input_datetime
+        - sensor
+        - binary_sensor
+        - camera
+        - image
+        - person
+        - device_tracker
+        - weather
+        - remote
+        - infrared
+        - todo
+        - calendar
+        - group
+        - update
+        - event
+        - zone
+        - sun
+        - conversation
+        - notify
+        - tts
+      write_domains:
+        - light
+        - switch
+        - scene
+        - script
+        - media_player
+        - climate
+        - cover
+        - lock
+        - fan
+        - vacuum
+        - automation
+        - button
+        - select
+        - number
+        - time
+        - input_boolean
+        - input_number
+        - input_select
+        - input_text
+        - input_datetime
+        - remote
+        - infrared
+        - todo
+        - notify
+      deny_entities: []
+      deny_patterns: []
+    cameras: "*"
+
+  member:
+    ha:
+      allow_domains:
+        - light
+        - switch
+        - scene
+        - script
+        - media_player
+        - climate
+        - lock
+        - fan
+        - vacuum
+        - sensor
+        - binary_sensor
+        - camera
+        - image
+        - weather
+        - todo
+        - calendar
+        - person
+        - time
+      write_domains:
+        - light
+        - switch
+        - scene
+        - script
+        - media_player
+        - climate
+        - lock
+        - fan
+        - vacuum
+        - todo
+      # `cover` is absent from allow_domains on purpose: the garage is the only
+      # cover in the instance this was written against, so "all covers but the
+      # garage" and "no covers" are the same policy. Listed here too, belt and
+      # braces, so adding a second cover later does not quietly widen her view.
+      deny_entities:
+        - cover.garage_door
+        - switch.rack_power
+      # Infrastructure telemetry. On a real instance this is the single
+      # noisiest thing in the entity list and none of it is household.
+      deny_patterns:
+        - sensor.*_cpu_usage
+        - sensor.*_memory_usage*
+        - sensor.*_max_memory*
+        - sensor.*_uptime
+        - sensor.*_disk_*
+        - sensor.*_free_gb
+        - sensor.*_used_gb
+        - sensor.host_*
+        - sensor.hypervisor_*
+        - sensor.pool_*
+        - sensor.storage_*
+        - sensor.backup_*
+        - sensor.svc_*
+        - sensor.speedtest_*
+        - sensor.router_*
+        - binary_sensor.*_running
+        - binary_sensor.svc_*
+        - binary_sensor.pool_*
+        - binary_sensor.internet_*
+    cameras:
+      - camera.front_door
+      - camera.back_door

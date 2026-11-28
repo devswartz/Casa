@@ -21,6 +21,9 @@ services:
       # exactly how a stale value silently survived an .env edit.
     volumes:
       - ./data:/data
+      # The policy, the user map and the home layout. Read-only: casa reads
+      # these, it never writes them. Not baked into the image — see Dockerfile.
+      - ./config:/app/config:ro
       # The nightly clip archive on the DAS, by way of CT117's own mp0 bind.
       # Read-only on both hops: casa browses this, it never writes it.
       - /archive:/archive:ro

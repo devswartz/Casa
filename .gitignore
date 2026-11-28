@@ -7,3 +7,15 @@ backups/
 idp-data/
 *.xcodeproj/
 secrets/
+
+# The repo is public. These describe one particular house — the policy names
+# the locks, the garage and the switch that cuts mains to the rack; the
+# inventory is every entity in it; home.yaml is effectively a floor plan.
+# Their *.example.yaml counterparts are committed, and the self-tests prefer
+# the real files when present, so the image build on the box still validates
+# what actually ships.
+config/policy.yaml
+config/users.yaml
+config/home.yaml
+config/critical.yaml
+test/fixtures/entities.json

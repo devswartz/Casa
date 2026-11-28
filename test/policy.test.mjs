@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import YAML from 'yaml';
@@ -10,13 +10,38 @@ import {
 } from '../dist/policy.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
-const policy = YAML.parse(readFileSync(join(here, '..', 'config', 'policy.yaml'), 'utf8'));
-const entityIds = JSON.parse(readFileSync(join(here, 'fixtures', 'entities.json'), 'utf8'));
+
+/**
+ * Real config if it is here, the committed example otherwise.
+ *
+ * The repo is public; the real policy, the real 947-entity inventory and the
+ * ids of the two door locks are not in it. They sit beside the examples on the
+ * deployment, so the image build there still validates exactly what ships —
+ * the gate did not move when the repo opened up. A clone runs these same
+ * assertions against the examples and proves the engine.
+ */
+const pick = (...candidates) => {
+  for (const c of candidates) if (existsSync(c)) return c;
+  throw new Error(`none of these exist: ${candidates.join(', ')}`);
+};
+const cfg = (name) => pick(join(here, '..', 'config', `${name}.yaml`),
+                           join(here, '..', 'config', `${name}.example.yaml`));
+
+const policyPath = cfg('policy');
+const policy = YAML.parse(readFileSync(policyPath, 'utf8'));
+const critical = YAML.parse(readFileSync(cfg('critical'), 'utf8'));
+const entityIds = JSON.parse(readFileSync(
+  pick(join(here, 'fixtures', 'entities.json'),
+       join(here, 'fixtures', 'entities.example.json')), 'utf8'));
 const states = entityIds.map((id) => ({ entity_id: id, state: 'unknown', attributes: {} }));
 
-const GARAGE = 'cover.garage_door';
-const LOCKS = ['lock.front_door', 'lock.back_door'];
-const CAMERAS = ['camera.front_door', 'camera.back_door'];
+const GARAGE = critical.garage;
+const LOCKS = critical.locks;
+const CAMERAS = critical.cameras;
+const RACK = critical.rack_power;
+const ALARM = critical.alarm;
+
+console.log(`      policy: ${policyPath.endsWith('.example.yaml') ? 'example' : 'REAL'} · ${entityIds.length} entities`);
 
 test('the policy file is internally consistent', () => {
   assert.deepEqual(validatePolicy(policy), []);
@@ -44,12 +69,13 @@ test('member cannot read or operate the garage door', () => {
 });
 
 test('nobody can cut rack power without a fresh ceremony, and member cannot at all', () => {
-  // switch.rack_power kills mains to the rack: HA, cameras, network services and
-  // this app. It was writable by member with no confirmation until 2026-11-25.
-  assert.equal(stepUpRequired(policy, 'switch.rack_power'), true);
-  assert.equal(canRead(policy, 'member', 'switch.rack_power').allow, false);
-  assert.equal(canWrite(policy, 'member', 'switch.rack_power').allow, false);
-  const admin = canWrite(policy, 'admin', 'switch.rack_power');
+  // The rack power switch kills mains to the whole rack: the automation hub,
+  // the cameras, the network services and this app. It was writable by member
+  // with no confirmation at all until 2026-11-25.
+  assert.equal(stepUpRequired(policy, RACK), true);
+  assert.equal(canRead(policy, 'member', RACK).allow, false);
+  assert.equal(canWrite(policy, 'member', RACK).allow, false);
+  const admin = canWrite(policy, 'admin', RACK);
   assert.equal(admin.allow, true);
   assert.equal(admin.stepup, true, 'admin must still step up to cut rack power');
 });
@@ -97,10 +123,10 @@ test('the assistant may never touch a door, passkey or no passkey', () => {
   // the step-up list on 2026-11-27 that would have silently made them
   // callable by the model. These are two different questions and two
   // different lists; this test is what keeps them from merging again.
-  for (const id of [...LOCKS, GARAGE, 'switch.rack_power', 'alarm_control_panel.house']) {
+  for (const id of [...LOCKS, GARAGE, RACK, ALARM]) {
     assert.equal(assistantNever(policy, id), true, id);
   }
-  for (const id of ['light.living_room', 'vacuum.downstairs', 'climate.thermostat']) {
+  for (const id of critical.assistant_may) {
     assert.equal(assistantNever(policy, id), false, id);
   }
   // And the human's own path is unaffected by that list.
@@ -117,29 +143,21 @@ test('rack power is the last thing standing behind a fresh ceremony', () => {
   // If this list ever empties, the step-up path stops being exercised at all
   // and will rot. It is deliberately not the doors any more.
   const gated = (policy.stepup || []).filter((p) => !p.startsWith('alarm_control_panel'));
-  assert.deepEqual(gated, ['switch.rack_power']);
-  assert.equal(stepUpRequired(policy, 'switch.rack_power'), true);
+  assert.deepEqual(gated, [RACK]);
+  assert.equal(stepUpRequired(policy, RACK), true);
 });
 
 test('member sees both exterior cameras and nothing else camera-shaped', () => {
   for (const id of CAMERAS) {
     assert.equal(canRead(policy, 'member', id).allow, true, id);
   }
-  assert.equal(canRead(policy, 'member', 'camera.bedroom').allow, false);
-  assert.equal(canRead(policy, 'member', 'camera.anything_new').allow, false,
+  assert.equal(canRead(policy, 'member', critical.camera_absent).allow, false);
+  assert.equal(canRead(policy, 'member', 'camera.invented_' + 'later').allow, false,
     'a camera added later must be denied until it is added to her allowlist');
 });
 
-test('member sees no homelab telemetry, admin still does', () => {
-  const infra = [
-    'sensor.app_cpu_usage',
-    'sensor.dns_memory_usage_percentage',
-    'sensor.drive_x_free_gb',
-    'sensor.hypervisor_cpu_usage',
-    'sensor.downloader_download_speed',
-    'sensor.frigate_detection_fps',
-  ];
-  for (const id of infra) {
+test('member sees no infrastructure telemetry, admin still does', () => {
+  for (const id of critical.infra) {
     assert.equal(canRead(policy, 'member', id).allow, false, `member saw ${id}`);
     assert.equal(canRead(policy, 'admin', id).allow, true, `admin lost ${id}`);
   }
@@ -147,14 +165,14 @@ test('member sees no homelab telemetry, admin still does', () => {
 
 test('member is read-only where she should be', () => {
   // She can read household sensors but never call services on them.
-  assert.equal(canRead(policy, 'member', 'sensor.washer_state').allow, true);
-  assert.equal(canWrite(policy, 'member', 'sensor.washer_state').allow, false);
+  assert.equal(canRead(policy, 'member', critical.household_sensor).allow, true);
+  assert.equal(canWrite(policy, 'member', critical.household_sensor).allow, false);
   // Automations are admin-only in both directions.
-  assert.equal(canRead(policy, 'member', 'automation.cozy_mode').allow, false);
-  assert.equal(canWrite(policy, 'member', 'automation.cozy_mode').allow, false);
+  assert.equal(canRead(policy, 'member', critical.automation).allow, false);
+  assert.equal(canWrite(policy, 'member', critical.automation).allow, false);
 });
 
-test('filtering the real 947-entity inventory leaks nothing', () => {
+test('filtering the whole entity inventory leaks nothing', () => {
   const memberVisible = filterStates(policy, 'member', states).map((s) => s.entity_id);
   const adminVisible = filterStates(policy, 'admin', states).map((s) => s.entity_id);
 

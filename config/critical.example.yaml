@@ -1,0 +1,39 @@
+# The house-specific entity ids that config/policy.yaml's self-tests assert on.
+#
+# THIS IS THE EXAMPLE. Generic ids, so a clone of this repo can run the policy
+# self-tests against config/policy.example.yaml and prove the engine works.
+#
+# The real deployment keeps config/critical.yaml beside it with its own entity
+# ids; the tests prefer that file when it exists, so the image build validates
+# the real policy rather than this stand-in.
+locks:
+  - lock.front_door
+  - lock.back_door
+garage: cover.garage_door
+rack_power: switch.rack_power
+alarm: alarm_control_panel.house
+
+cameras:
+  - camera.front_door
+  - camera.back_door
+# A camera id that does not exist and must still be refused to member.
+camera_absent: camera.bedroom
+
+# Infrastructure telemetry member must never see and admin must keep.
+infra:
+  - sensor.host_a_cpu_usage
+  - sensor.host_b_memory_usage_percentage
+  - sensor.pool_free_gb
+  - sensor.hypervisor_cpu_usage
+  - sensor.svc_one_download_speed
+  - sensor.svc_two_detection_fps
+
+# Readable by member, never callable by her.
+household_sensor: sensor.appliance_state
+# Admin-only in both directions.
+automation: automation.evening
+# Ordinary controls the assistant IS allowed to operate.
+assistant_may:
+  - light.living_room
+  - vacuum.downstairs
+  - climate.thermostat

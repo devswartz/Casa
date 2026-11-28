@@ -18,7 +18,11 @@ ENV NODE_ENV=production
 COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist
 COPY package.json ./
-COPY config ./config
+# NOTE: config/ is deliberately NOT copied here. It is bind-mounted read-only
+# at /app/config, so the house's policy, user map and home layout live on the
+# box and never inside a published image. The BUILD stage above still copies
+# it, which is what keeps the policy self-tests running against the real file:
+# the gate is unchanged, it just no longer ships in the artifact.
 COPY web ./web
 # Stamp every asset URL with a hash of the assets themselves.
 #

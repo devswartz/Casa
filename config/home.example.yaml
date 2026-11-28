@@ -1,0 +1,27 @@
+# What the Home tab shows by default. THE EXAMPLE — the deployment keeps its
+# own config/home.yaml, which is not committed: a curated list of the rooms and
+# devices someone actually has is a floor plan.
+#
+# This is a DISPLAY list, not a permission list. config/policy.yaml still
+# decides what may be read or called; nothing here can widen that. Anything
+# omitted is still reachable via "Show everything".
+featured:
+  - climate.thermostat
+
+  - light.living_room
+  - light.kitchen
+  - light.bedroom_lamp
+  - light.office
+
+  - switch.porch
+  - switch.hearth_control
+
+  - lock.front_door
+  - lock.back_door
+
+  - cover.garage_door
+
+  - vacuum.downstairs
+
+  - scene.evening
+  - script.lock_up

@@ -1,0 +1,17 @@
+# Maps an IdP subject to a casa user and role. THE EXAMPLE — the deployment
+# keeps its own config/users.yaml, which is not committed because a subject
+# claim plus an email address identifies a real person.
+#
+# `sub` is the IdP's user id and is matched first; `email` is a fallback so the
+# mapping survives re-creating an account in the IdP. Passkey enrollment is
+# each person's own to do from their own device — no credential material
+# belongs in this file, now or ever.
+users:
+  - user: admin_example
+    role: admin
+    sub: 00000000-0000-0000-0000-000000000000
+    email: admin@example.com
+  - user: member_example
+    role: member
+    sub: null
+    email: null
