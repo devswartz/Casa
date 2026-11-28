@@ -19,3 +19,14 @@ config/users.yaml
 config/home.yaml
 config/critical.yaml
 test/fixtures/entities.json
+
+# House-specific design notes. These are working documents written against the
+# live instance — home-scope.md is a room-by-room table of real entity ids, and
+# the design/ proposals name the same devices and the homelab's own sensors.
+# They stay on the box; the repo is public. Decided with Devon 2026-11-28 after
+# measuring 183 id-occurrences across 11 committed files.
+docs/home-scope.md
+docs/lab.md
+docs/next-home-and-lab.md
+docs/design/
+config/lab.yaml

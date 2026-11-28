@@ -1,0 +1,65 @@
+# Which entities the Lab panels read.
+#
+# THIS IS THE EXAMPLE, with invented ids. The panel layout, the maths and the
+# thresholds are code; WHICH sensors they read describes one particular
+# homelab — drive sizes, datastores, media services, the power meter — so the
+# real file sits beside policy.yaml and home.yaml and is not committed.
+#
+# A missing key raises rather than resolving to undefined: the panel then
+# renders as visibly dead, which is the honest outcome, instead of quietly
+# reporting a wrong number.
+
+# The DAS drives, in the order they appear in the storage panel.
+drives: ['disk_a', 'disk_b', 'disk_c', 'disk_d']
+
+# Entity-id prefixes for the families read by regex (hassFamily) and by
+# per-key lookup. These name the services this house runs.
+prefixes:
+  downloads: downloader
+  movies: library_a
+  tv: library_b
+  books: library_c
+
+entities:
+  # Proxmox host
+  host_cpu_temp: sensor.hypervisor_cpu_temperature
+  # The DAS pool
+  pool_used_percent: sensor.pool_used_percent
+  pool_used: sensor.pool_used_space
+  pool_total: sensor.pool_total_space
+  pool_free: sensor.pool_free_space
+  pool_used_7d_change: sensor.pool_used_7d_change
+  # Proxmox datastores
+  store_local: sensor.store_a_usage_percent
+  store_local_lvm: sensor.store_b_usage_percent
+  store_backup: sensor.store_c_usage_percent
+  # WAN
+  internet_down: sensor.wan_download_speed
+  internet_up: sensor.wan_upload_speed
+  internet_ping: sensor.wan_ping
+  internet_torrent_load: sensor.wan_concurrent_load
+  # Rack power and cost
+  power_w: sensor.rack_power_w
+  power_voltage: sensor.rack_voltage
+  power_current: sensor.rack_current
+  power_mean_24h: sensor.rack_power_mean_24h
+  power_mean_7d: sensor.rack_power_mean_7d
+  cost_24h: sensor.rack_cost_24h
+  cost_7d: sensor.rack_cost_7d
+  cost_month: sensor.rack_cost_month
+  energy_today: sensor.rack_energy_today
+  energy_month: sensor.rack_energy_month
+  # Downloads
+  downloads_active: sensor.downloader_active
+  downloads_all: sensor.downloader_all
+  downloads_errored: sensor.downloader_errored
+  downloads_queued_data: sensor.downloader_queued_gb
+  # Library health
+  movies_health: binary_sensor.library_a_health
+
+# `{drive}` is substituted from `drives` above.
+patterns:
+  drive_used: sensor.drive_{drive}_used_gb
+  drive_free: sensor.drive_{drive}_free_gb
+  drive_temp: sensor.drive_{drive}_temperature
+  drive_health: binary_sensor.drive_{drive}_health_problem

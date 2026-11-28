@@ -17,7 +17,7 @@
  * node_exporter wins: it is scraped directly and does not depend on HA's own
  * template/MQTT plumbing being healthy.
  */
-import { env } from './config.js';
+import { env, loadLab } from './config.js';
 import { jellyfin } from './upstreams.js';
 import { signedPath } from './sign.js';
 
@@ -149,6 +149,30 @@ const level = (v: number | null, warn: number, bad: number): State =>
 /** For the many checks that are simply "is this a problem": `flag(days < 14)`. */
 const flag = (bad: boolean, degree: State = 'warn'): State => (bad ? degree : 'ok');
 
+/**
+ * Which entities these panels read lives in config/lab.yaml, not here: the
+ * layout and the maths are code, but the sensor ids describe one particular
+ * homelab and the repo is public. A missing key THROWS — every panel is
+ * settled independently, so it renders as a visibly dead card, which beats
+ * quietly reporting a number derived from undefined.
+ */
+const LAB = loadLab();
+const E = (key: string): string => {
+  const id = LAB.entities[key];
+  if (!id) throw new Error(`config/lab.yaml: no entity for "${key}"`);
+  return id;
+};
+const P = (key: string, drive: string): string => {
+  const pat = LAB.patterns[key];
+  if (!pat) throw new Error(`config/lab.yaml: no pattern for "${key}"`);
+  return pat.replace('{drive}', drive);
+};
+const PREFIX = (key: string): string => {
+  const pref = LAB.prefixes[key];
+  if (!pref) throw new Error(`config/lab.yaml: no prefix for "${key}"`);
+  return pref;
+};
+
 const dash = '—';
 
 /** A sparkline is ~90px wide; 97 points is payload for nothing. */
@@ -177,7 +201,7 @@ const nodeRoot = `100 - 100 * node_filesystem_avail_bytes{instance="${HOST}",mou
 async function hostPanel(): Promise<Panel> {
   const [cpu, mem, temp, up, spark] = await Promise.all([
     num(nodeCpu), num(nodeMem),
-    num('hass_sensor_temperature_celsius{entity="sensor.hypervisor_cpu_temperature"}'),
+    num(`hass_sensor_temperature_celsius{entity="${E('host_cpu_temp')}"}`),
     num(`time() - node_boot_time_seconds{instance="${HOST}"}`),
     range(nodeCpu, 24, 900),
   ]);
@@ -199,7 +223,7 @@ async function hostDetail(): Promise<Detail> {
          cpuSeries, tempSeries, memSeries, mounts] = await Promise.all([
     num(nodeCpu), num(nodeMem), num(`node_memory_MemTotal_bytes{instance="${HOST}"}`),
     num(nodeRoot),
-    num('hass_sensor_temperature_celsius{entity="sensor.hypervisor_cpu_temperature"}'),
+    num(`hass_sensor_temperature_celsius{entity="${E('host_cpu_temp')}"}`),
     num(`time() - node_boot_time_seconds{instance="${HOST}"}`),
     num(`node_load1{instance="${HOST}"}`), num(`node_load5{instance="${HOST}"}`),
     num(`node_load15{instance="${HOST}"}`),
@@ -207,7 +231,7 @@ async function hostDetail(): Promise<Detail> {
     num(`sum(rate(node_network_receive_bytes_total{instance="${HOST}",device!~"lo|veth.*|tap.*|fw.*"}[5m]))`),
     num(`sum(rate(node_network_transmit_bytes_total{instance="${HOST}",device!~"lo|veth.*|tap.*|fw.*"}[5m]))`),
     range(nodeCpu, 24, 900),
-    range('hass_sensor_temperature_celsius{entity="sensor.hypervisor_cpu_temperature"}', 24, 900),
+    range(`hass_sensor_temperature_celsius{entity="${E('host_cpu_temp')}"}`, 24, 900),
     range(nodeMem, 24, 900),
     // > 4 GB only: /etc/pve is a FUSE mount and /boot/efi is a rounding error,
     // and a list of 0% rows teaches you to stop reading the list.
@@ -329,17 +353,17 @@ async function guestsDetail(): Promise<Detail> {
 
 // ---------------------------------------------------------------- storage ---
 
-const DRIVES = ['8tb', '5tb', '2tb', '1tb'];
+const DRIVES = LAB.drives;
 
 async function storagePanel(): Promise<Panel> {
   const h = await hassFamily('sensor\\.das_.*');
-  const usedPct = h.get('sensor.pool_used_percent') ?? null;
-  const used = h.get('sensor.pool_used_space');
-  const total = h.get('sensor.pool_total_space');
-  const change = h.get('sensor.pool_used_7d_change');
+  const usedPct = h.get(E('pool_used_percent')) ?? null;
+  const used = h.get(E('pool_used'));
+  const total = h.get(E('pool_total'));
+  const change = h.get(E('pool_used_7d_change'));
   const bars: Bar[] = DRIVES.map((d) => {
-    const u = h.get(`sensor.das_${d}_used_gb`) ?? 0;
-    const f = h.get(`sensor.das_${d}_free_gb`) ?? 0;
+    const u = h.get(P('drive_used', d)) ?? 0;
+    const f = h.get(P('drive_free', d)) ?? 0;
     const cap = u + f;
     const p = cap ? (u / cap) * 100 : 0;
     return { label: d.toUpperCase(), pct: p, sub: cap ? `${gb(u)} of ${gb(cap)}` : dash,
@@ -360,21 +384,21 @@ async function storageDetail(): Promise<Detail> {
   const [h, pve, series] = await Promise.all([
     hassFamily('sensor\\.das_.*'),
     hassFamily('sensor\\.storage_.*'),
-    range('hass_sensor_unit_gb{entity="sensor.pool_used_space"}', 24 * 30, 21600),
+    range(`hass_sensor_unit_gb{entity="${E('pool_used')}"}`, 24 * 30, 21600),
   ]);
-  const used = h.get('sensor.pool_used_space');
-  const total = h.get('sensor.pool_total_space');
-  const free = h.get('sensor.pool_free_space');
-  const change = h.get('sensor.pool_used_7d_change') ?? 0;
+  const used = h.get(E('pool_used'));
+  const total = h.get(E('pool_total'));
+  const free = h.get(E('pool_free'));
+  const change = h.get(E('pool_used_7d_change')) ?? 0;
   // At this week's rate, how long until the pool is full? Worth knowing before
   // a 400 GB season pack lands, and the reason the 7-day delta exists at all.
   const weeksLeft = change > 0 && free != null ? free / change : null;
   const rows: Row[] = [];
   for (const d of DRIVES) {
-    const u = h.get(`sensor.das_${d}_used_gb`);
-    const f = h.get(`sensor.das_${d}_free_gb`);
-    const t = h.get(`sensor.das_${d}_temperature`);
-    const bad = h.get(`binary_sensor.das_${d}_health_problem`);
+    const u = h.get(P('drive_used', d));
+    const f = h.get(P('drive_free', d));
+    const t = h.get(P('drive_temp', d));
+    const bad = h.get(P('drive_health', d));
     if (u == null || f == null) continue;
     const cap = u + f;
     const p = cap ? (u / cap) * 100 : 0;
@@ -387,9 +411,9 @@ async function storageDetail(): Promise<Detail> {
       state: bad ? 'bad' : level(p, 80, 92),
     });
   }
-  for (const [label, key] of [['local', 'sensor.store_a_usage_percent'],
-                              ['local-lvm', 'sensor.store_b_usage_percent'],
-                              ['backup-das', 'sensor.store_c_usage_percent']] as const) {
+  for (const [label, key] of [['local', E('store_local')],
+                              ['local-lvm', E('store_local_lvm')],
+                              ['backup-das', E('store_backup')]] as const) {
     const v = pve.get(key);
     if (v == null) continue;
     rows.push({ name: `Proxmox ${label}`, value: pct(v), pct: v, state: level(v, 80, 92) });
@@ -419,11 +443,11 @@ async function storageDetail(): Promise<Detail> {
 async function internetPanel(): Promise<Panel> {
   const [h, spark] = await Promise.all([
     hassFamily('sensor\\.internet_.*'),
-    range('hass_sensor_unit_mbit_per_s{entity="sensor.wan_download_speed"}', 24, 1800),
+    range(`hass_sensor_unit_mbit_per_s{entity="${E('internet_down')}"}`, 24, 1800),
   ]);
-  const down = h.get('sensor.wan_download_speed');
-  const up = h.get('sensor.wan_upload_speed');
-  const ping = h.get('sensor.wan_ping');
+  const down = h.get(E('internet_down'));
+  const up = h.get(E('internet_up'));
+  const ping = h.get(E('internet_ping'));
   return {
     key: 'internet', title: 'Internet', icon: 'speed',
     value: down == null ? dash : n0(down), unit: 'Mbps down',
@@ -437,14 +461,14 @@ async function internetPanel(): Promise<Panel> {
 async function internetDetail(): Promise<Detail> {
   const [h, dl, ul, pg] = await Promise.all([
     hassFamily('sensor\\.internet_.*'),
-    range('hass_sensor_unit_mbit_per_s{entity="sensor.wan_download_speed"}', 24, 1800),
-    range('hass_sensor_unit_mbit_per_s{entity="sensor.wan_upload_speed"}', 24, 1800),
-    range('hass_sensor_unit_ms{entity="sensor.wan_ping"}', 24, 1800),
+    range(`hass_sensor_unit_mbit_per_s{entity="${E('internet_down')}"}`, 24, 1800),
+    range(`hass_sensor_unit_mbit_per_s{entity="${E('internet_up')}"}`, 24, 1800),
+    range(`hass_sensor_unit_ms{entity="${E('internet_ping')}"}`, 24, 1800),
   ]);
-  const down = h.get('sensor.wan_download_speed');
-  const up = h.get('sensor.wan_upload_speed');
-  const ping = h.get('sensor.wan_ping');
-  const load = h.get('sensor.wan_concurrent_load');
+  const down = h.get(E('internet_down'));
+  const up = h.get(E('internet_up'));
+  const ping = h.get(E('internet_ping'));
+  const load = h.get(E('internet_torrent_load'));
   const avg = dl.length ? dl.reduce((a, p) => a + p.v, 0) / dl.length : null;
   const lo = dl.length ? Math.min(...dl.map((p) => p.v)) : null;
   return {
@@ -476,11 +500,11 @@ async function internetDetail(): Promise<Detail> {
 async function powerPanel(): Promise<Panel> {
   const [h, spark] = await Promise.all([
     hassFamily('sensor\\.(homelab|laundry_homelab)_.*'),
-    range('hass_sensor_power_w{entity="sensor.rack_current_consumption"}', 24, 900),
+    range(`hass_sensor_power_w{entity="${E('power_w')}"}`, 24, 900),
   ]);
-  const w = h.get('sensor.rack_current_consumption');
-  const day = h.get('sensor.rack_cost_24h');
-  const week = h.get('sensor.rack_cost_7d');
+  const w = h.get(E('power_w'));
+  const day = h.get(E('cost_24h'));
+  const week = h.get(E('cost_7d'));
   return {
     key: 'power', title: 'Power', icon: 'bolt',
     value: w == null ? dash : n0(w), unit: 'watts',
@@ -494,13 +518,13 @@ async function powerPanel(): Promise<Panel> {
 async function powerDetail(): Promise<Detail> {
   const [h, series, week] = await Promise.all([
     hassFamily('sensor\\.(homelab|laundry_homelab)_.*'),
-    range('hass_sensor_power_w{entity="sensor.rack_current_consumption"}', 24, 900),
-    range('hass_sensor_power_w{entity="sensor.rack_current_consumption"}', 24 * 7, 3600),
+    range(`hass_sensor_power_w{entity="${E('power_w')}"}`, 24, 900),
+    range(`hass_sensor_power_w{entity="${E('power_w')}"}`, 24 * 7, 3600),
   ]);
   const g = (k: string) => h.get(k) ?? null;
-  const w = g('sensor.rack_current_consumption');
-  const mean24 = g('sensor.rack_power_mean_24h');
-  const mean7 = g('sensor.rack_power_mean_7d');
+  const w = g(E('power_w'));
+  const mean24 = g(E('power_mean_24h'));
+  const mean7 = g(E('power_mean_7d'));
   return {
     key: 'power',
     title: 'Power',
@@ -509,23 +533,23 @@ async function powerDetail(): Promise<Detail> {
       { label: 'Now', value: w == null ? dash : n0(w), unit: 'W' },
       { label: '24h mean', value: mean24 == null ? dash : n0(mean24), unit: 'W' },
       { label: '7d mean', value: mean7 == null ? dash : n0(mean7), unit: 'W' },
-      { label: 'Per day', value: g('sensor.rack_cost_24h') == null ? dash : money(g('sensor.rack_cost_24h') as number) },
-      { label: 'Per week', value: g('sensor.rack_cost_7d') == null ? dash : money(g('sensor.rack_cost_7d') as number) },
-      { label: 'This month', value: g('sensor.rack_cost_month') == null ? dash : money(g('sensor.rack_cost_month') as number) },
+      { label: 'Per day', value: g(E('cost_24h')) == null ? dash : money(g(E('cost_24h')) as number) },
+      { label: 'Per week', value: g(E('cost_7d')) == null ? dash : money(g(E('cost_7d')) as number) },
+      { label: 'This month', value: g(E('cost_month')) == null ? dash : money(g(E('cost_month')) as number) },
     ],
     charts: [
       { label: 'Draw, last day', unit: 'W', points: series },
       { label: 'Draw, last week', unit: 'W', points: week },
     ],
     rows: [
-      ...(g('sensor.rack_energy_today') != null
-        ? [{ name: 'Energy today', value: `${n1(g('sensor.rack_energy_today') as number)} kWh` }] : []),
-      ...(g('sensor.rack_energy_month') != null
-        ? [{ name: 'Energy this month', value: `${n0(g('sensor.rack_energy_month') as number)} kWh` }] : []),
-      ...(g('sensor.rack_voltage') != null
-        ? [{ name: 'Voltage', value: `${n1(g('sensor.rack_voltage') as number)} V` }] : []),
-      ...(g('sensor.rack_current') != null
-        ? [{ name: 'Current', value: `${n1(g('sensor.rack_current') as number)} A` }] : []),
+      ...(g(E('energy_today')) != null
+        ? [{ name: 'Energy today', value: `${n1(g(E('energy_today')) as number)} kWh` }] : []),
+      ...(g(E('energy_month')) != null
+        ? [{ name: 'Energy this month', value: `${n0(g(E('energy_month')) as number)} kWh` }] : []),
+      ...(g(E('power_voltage')) != null
+        ? [{ name: 'Voltage', value: `${n1(g(E('power_voltage')) as number)} V` }] : []),
+      ...(g(E('power_current')) != null
+        ? [{ name: 'Current', value: `${n1(g(E('power_current')) as number)} A` }] : []),
     ],
     note: 'The daily and weekly figures are rolling averages, not calendar totals — they do not reset at midnight',
   };
@@ -534,11 +558,11 @@ async function powerDetail(): Promise<Detail> {
 // -------------------------------------------------------------- downloads ---
 
 async function downloadsPanel(): Promise<Panel> {
-  const h = await hassFamily('sensor\\.qbittorrent_.*');
-  const active = h.get('sensor.downloader_active');
-  const all = h.get('sensor.downloader_all');
-  const queuedGb = h.get('sensor.downloader_queued_gb');
-  const errored = h.get('sensor.downloader_errored');
+  const h = await hassFamily(`sensor\\.${PREFIX('downloads')}_.*`);
+  const active = h.get(E('downloads_active'));
+  const all = h.get(E('downloads_all'));
+  const queuedGb = h.get(E('downloads_queued_data'));
+  const errored = h.get(E('downloads_errored'));
   return {
     key: 'downloads', title: 'Downloads', icon: 'download',
     value: active == null ? dash : n0(active), unit: 'downloading',
@@ -551,10 +575,10 @@ async function downloadsPanel(): Promise<Panel> {
 
 async function downloadsDetail(): Promise<Detail> {
   const [h, series] = await Promise.all([
-    hassFamily('sensor\\.qbittorrent_.*'),
-    range('hass_sensor_unit_gb{entity="sensor.downloader_queued_gb"}', 24 * 7, 3600),
+    hassFamily(`sensor\\.${PREFIX('downloads')}_.*`),
+    range(`hass_sensor_unit_gb{entity="${E('downloads_queued_data')}"}`, 24 * 7, 3600),
   ]);
-  const g = (k: string) => h.get(`sensor.qbittorrent_${k}`) ?? null;
+  const g = (k: string) => h.get(`sensor.${PREFIX('downloads')}_${k}`) ?? null;
   const num2 = (v: number | null) => (v == null ? dash : n0(v));
   return {
     key: 'downloads',
@@ -592,19 +616,19 @@ interface LibDef {
 
 const LIBS = {
   movies: {
-    key: 'movies', title: 'Movies', icon: 'movie', prefix: 'library_a',
+    key: 'movies', title: 'Movies', icon: 'movie', prefix: PREFIX('movies'),
     countKey: 'movie_count', countLabel: 'in the library', countStat: 'Movies',
     extra: [['missing_count', 'Missing'], ['queued_data_2', 'Queued'], ['disk_usage_2', 'On disk']],
-    health: 'binary_sensor.library_a_health',
+    health: E('movies_health'),
   },
   tv: {
-    key: 'tv', title: 'TV', icon: 'live_tv', prefix: 'library_b',
+    key: 'tv', title: 'TV', icon: 'live_tv', prefix: PREFIX('tv'),
     countKey: 'series_count', countLabel: 'series', countStat: 'Series',
     extra: [['airing_this_week', 'Airing this week'], ['missing_count', 'Missing'],
             ['upcoming', 'Upcoming'], ['queued_data_2', 'Queued'], ['disk_usage_2', 'On disk']],
   },
   books: {
-    key: 'books', title: 'Books', icon: 'menu_book', prefix: 'library_c',
+    key: 'books', title: 'Books', icon: 'menu_book', prefix: PREFIX('books'),
     countKey: 'library_count', countLabel: 'in the library', countStat: 'Books',
     extra: [['active_downloads', 'Downloading'], ['needs_attention', 'Needs attention'],
             ['requests_raw', 'Requests'], ['disk_usage_2', 'On disk']],

@@ -44,6 +44,7 @@ export const env = {
   policyPath: process.env.CASA_POLICY ?? '/app/config/policy.yaml',
   usersPath: process.env.CASA_USERS ?? '/app/config/users.yaml',
   homePath: process.env.CASA_HOME ?? '/app/config/home.yaml',
+  labPath: process.env.CASA_LAB ?? '/app/config/lab.yaml',
   haUrl: (process.env.CASA_HA_URL ?? '').replace(/\/+$/, ''),
   haToken: process.env.CASA_HA_TOKEN ?? '',
   oidcIssuer: process.env.CASA_OIDC_ISSUER ?? '',
@@ -120,6 +121,24 @@ export function loadFeatured(path = env.homePath): string[] {
   } catch {
     return [];
   }
+}
+
+/** Which entities the Lab panels read. House-specific, so not in the repo. */
+export interface LabMap {
+  drives: string[];
+  prefixes: Record<string, string>;
+  entities: Record<string, string>;
+  patterns: Record<string, string>;
+}
+
+export function loadLab(path = env.labPath): LabMap {
+  const doc = YAML.parse(readFileSync(path, 'utf8')) as Partial<LabMap>;
+  return {
+    drives: doc.drives ?? [],
+    prefixes: doc.prefixes ?? {},
+    entities: doc.entities ?? {},
+    patterns: doc.patterns ?? {},
+  };
 }
 
 export function loadUsers(path = env.usersPath): UserMapping[] {
