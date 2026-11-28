@@ -11,7 +11,11 @@
 import { svg } from './icons.js?v=20';
 import { detailHead, esc } from './parts.js?v=20';
 
-const LABELS = [['all', 'All'], ['person', 'People'], ['car', 'Cars'], ['dog', 'Dogs'], ['cat', 'Cats']];
+/* Frigate tracks person, car, dog and cat; this house has no cat, so the
+   filter was a pill that always came back empty. Frigate still TRACKS cats —
+   a neighbour's cat in the yard is still recorded, it just has no pill of its
+   own and shows up under All. */
+const LABELS = [['all', 'All'], ['person', 'People'], ['car', 'Cars'], ['dog', 'Dogs']];
 
 export const prettyCam = (name) => name.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
 
