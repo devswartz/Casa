@@ -76,7 +76,11 @@ struct WebShellView: UIViewRepresentable {
             guard let url = navigationAction.request.url else { return decisionHandler(.allow) }
             // The identity provider is a separate origin and must stay in-app,
             // or the passkey ceremony cannot complete.
-            let inAppHosts = ["home.devswartz.com", "id.devswartz.com"]
+            // demo.devswartz.com is the reviewer instance: a copy of the app
+            // over an invented house, with no credentials for the real one. It
+            // stays in-app so App Store review experiences the app rather than
+            // a Safari tab.
+            let inAppHosts = ["home.devswartz.com", "id.devswartz.com", "demo.devswartz.com"]
             if let host = url.host, inAppHosts.contains(host) || url.scheme == "about" {
                 return decisionHandler(.allow)
             }

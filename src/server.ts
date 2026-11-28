@@ -185,6 +185,28 @@ function safeNext(raw: unknown): string {
  */
 const demoEnabled = (): boolean => ha.isFixture && env.demoPassword !== '';
 
+// Registered ONLY in fixture mode, so on the live instance these paths do not
+// exist at all rather than existing-and-refusing. Measured: with fixture off,
+// GET was already 404 (the handler's own guard) but POST answered 415 from
+// Fastify's content-type check, which runs BEFORE any handler — so the route
+// was observably there. Absent is better than refusing.
+//
+// The 415 was also a real bug in the door itself: an HTML form posts
+// `application/x-www-form-urlencoded`, which Fastify does not parse out of the
+// box, so the reviewer's sign-in would have failed with an unhelpful error.
+// Parsed here rather than app-wide: the live app has no business accepting
+// form bodies on any route.
+if (demoEnabled()) {
+  app.addContentTypeParser(
+    'application/x-www-form-urlencoded',
+    { parseAs: 'string' },
+    (_req, body, done) => {
+      const out: Record<string, string> = {};
+      for (const [k, v] of new URLSearchParams(String(body))) out[k] = v;
+      done(null, out);
+    },
+  );
+
 app.get('/auth/demo', async (_req, reply) => {
   if (!demoEnabled()) return notFound(reply);
   return reply.type('text/html').send(`<!doctype html><meta name=viewport content="width=device-width,initial-scale=1">
@@ -221,6 +243,7 @@ app.post<{ Body: { password?: string } }>('/auth/demo', async (req, reply) => {
   );
   return reply.header('set-cookie', setCookie(SID, sid, SESSION_TTL_SEC)).redirect('/');
 });
+}
 
 app.get<{ Querystring: { next?: string; stepup?: string } }>('/auth/login', async (req, reply) => {
   if (!env.oidcIssuer) return reply.code(503).send({ error: 'no identity provider configured' });
@@ -337,7 +360,13 @@ async function principalFor(req: any): Promise<Principal> {
       sessions.touch(sid);
       return {
         sub: row.sub, user: row.user, role: row.role, device: row.device,
-        stepUpAt: row.auth_time, amr: [], via: 'oidc',
+        stepUpAt: row.auth_time, amr: [],
+        // In a fixture process every cookie session came through the password
+        // door, because there is no identity provider wired to one. Derived
+        // rather than stored: it needs no column, and it cannot drift from
+        // the truth of which process this is. Reporting a password sign-in as
+        // `oidc` would have put a false claim in the audit log.
+        via: ha.isFixture ? 'demo' : 'oidc',
       };
     }
   }

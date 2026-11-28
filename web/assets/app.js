@@ -1286,10 +1286,42 @@ function show_(route, push = true) {
   if (view !== 'people') PEOPLE.hide();
 }
 
+/**
+ * The sign-in screen, shown when the FIRST request of a visit finds no session.
+ *
+ * It used to bounce straight to the identity provider. That is one tap fewer
+ * for the person who lives here, and a dead end for anyone who cannot complete
+ * a passkey ceremony — App Store review among them: they would land on a
+ * WebAuthn prompt with no way back and no address bar to escape it. A 401
+ * LATER in a visit still redirects as before, so nothing changes mid-session.
+ */
+function signInScreen() {
+  const b = $('boot');
+  b.innerHTML = '';
+  const wrap = document.createElement('div');
+  wrap.className = 'signin';
+  const h = document.createElement('b');
+  h.textContent = 'casa';
+  const go = document.createElement('button');
+  go.type = 'button';
+  go.className = 'signin-go';
+  go.textContent = 'Sign in';
+  go.onclick = () => login();
+  const demo = document.createElement('a');
+  demo.className = 'signin-demo';
+  demo.href = 'https://demo.devswartz.com/auth/demo';
+  demo.textContent = 'Reviewer demo';
+  wrap.append(h, go, demo);
+  b.append(wrap);
+  b.hidden = false;
+  $('app').hidden = true;
+}
+
 async function start() {
-  // There is nothing to check before the first request: either the cookie is
-  // good and /api/v1/me answers, or it is not and the server says 401, which
-  // api() turns into a navigation to /auth/login.
+  // Ask once, quietly, so a visitor with no session gets a screen rather than
+  // an immediate redirect to a passkey prompt.
+  const probe = await fetch('/api/v1/me', { credentials: 'same-origin' }).catch(() => null);
+  if (!probe || probe.status === 401) return signInScreen();
   boot('loading the house…');
   await bootUi();
   // An action or a tab that a passkey check interrupted, picked back up.

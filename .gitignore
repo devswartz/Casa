@@ -31,3 +31,5 @@ docs/lab.md
 docs/next-home-and-lab.md
 docs/design/
 config/lab.yaml
+.env.demo
+demo-data/

@@ -936,3 +936,13 @@ body[data-view="people"]{
   .people-mapwrap{height:min(52vh,420px)}
   .people-icons{grid-template-columns:repeat(8,1fr)}
 }
+
+/* The sign-in screen. Deliberately plain: it is the one page shown to someone
+   who is not yet anybody, so it says the name and offers two doors. The demo
+   link is muted because it is not for the household. */
+.signin{display:grid;gap:.9rem;place-items:center;text-align:center;width:min(20rem,80vw)}
+.signin b{font-size:1.5rem;letter-spacing:.02em}
+.signin-go{width:100%;padding:.85rem 1rem;border:0;border-radius:.7rem;
+  background:hsl(var(--accent,205 45% 45%));color:#fff;font:inherit;font-weight:600}
+.signin-demo{font-size:.82rem;color:hsl(0 0% 100% / .42);text-decoration:none}
+.signin-demo:active{color:hsl(0 0% 100% / .7)}

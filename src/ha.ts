@@ -151,6 +151,15 @@ export class HaClient {
 
   private open(): void {
     if (this.stopped) return;
+    // An empty or malformed base URL used to take the whole process down here:
+    // `new WebSocket('ws:///api/websocket')` throws, at startup, before the
+    // server listens. Fail visibly instead — a misconfigured upstream should
+    // leave a dead-looking house, not a crash loop.
+    if (this.httpUrl === '') {
+      this.lastError = 'no Home Assistant URL configured';
+      this.log('ha: no CASA_HA_URL — not connecting');
+      return;
+    }
     const ws = new WebSocket(this.wsUrl());
     this.ws = ws;
 

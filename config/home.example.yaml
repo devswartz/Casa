@@ -2,37 +2,83 @@
 # own config/home.yaml, which is not committed: a curated list of the rooms and
 # devices someone actually has is a floor plan.
 #
+# This list is also what the reviewer demo renders, so it is deliberately wide
+# enough to look like a house: the Home tab groups these by area, and a list of
+# fifteen made every room exactly one lamp deep.
+#
 # This is a DISPLAY list, not a permission list. config/policy.yaml still
 # decides what may be read or called; nothing here can widen that. Anything
 # omitted is still reachable via "Show everything".
-#
-# SOURCE OF TRUTH for the real file, now that it is out of git: the copy in
-# **/opt/casa/config/home.yaml on CT117** is what the app reads, and the copy
-# in a working tree on CT105 is a convenience for editing. They are no longer
-# linked by anything, so nothing will flag drift between them — if you change
-# one, sync the other in the same breath. Found the hard way: a comment in here
-# describing what `script.downstairs_off` covers went stale in BOTH copies
-# on 2026-11-28, hours after the script itself was widened in Home Assistant.
-# Anything in here that describes behaviour living somewhere else (a script on
-# the HA VM, an area id) is a claim with an expiry date — re-verify it against
-# the source before trusting it.
 featured:
-  - climate.thermostat
 
-  - light.living_room
-  - light.kitchen
+  # Basement
+  - light.basement
+  - light.basement_lamp
+  - script.basement_off
+  - script.basement_on
+
+  # Bathroom
+  - light.bathroom
+  - light.bathroom_lamp
+
+  # Bedroom
+  - vacuum.upstairs
+  - light.bedroom
   - light.bedroom_light
-  - light.office
+  - fan.bedroom
+  - media_player.bedroom_tv
 
-  - switch.porch
-  - switch.hearth_control
+  # Closet
+  - light.closet
+  - light.closet_lamp
 
-  - lock.front_door
-  - lock.back_door
+  # Dining Room
+  - light.dining_room
+  - light.dining_room_lamp
 
+  # Garage
   - cover.garage_door
+  - light.garage
+  - light.garage_lamp
 
+  # Hallway
+  - light.hallway
+  - light.hallway_lamp
+  - light.stairs
+  - light.stairs_lamp
+
+  # Kitchen
+  - light.kitchen
+  - light.kitchen_lamp
+  - switch.kitchen_outlet
+  - media_player.kitchen_speaker
+
+  # Laundry
+  - light.laundry
+  - light.laundry_lamp
+  - switch.laundry_outlet
+
+  # Living Room
   - vacuum.downstairs
+  - light.living_room
+  - light.living_room_lamp
+  - switch.living_room_outlet
+  - fan.living_room
 
-  - scene.evening
-  - script.lock_up
+  # Nursery
+  - light.nursery
+  - light.nursery_lamp
+
+  # Office
+  - light.office
+  - light.office_lamp
+  - switch.office_outlet
+  - fan.office
+  - media_player.office_speaker
+
+  # Outside
+  - light.patio
+  - light.patio_lamp
+  - light.porch
+  - light.porch_lamp
+  - switch.patio_outlet

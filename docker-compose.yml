@@ -34,6 +34,50 @@ services:
     ports:
       - "3200:8080"
 
+  # ----------------------------------------------------------- the demo ---
+  # The reviewer instance. Same image, and the ONLY thing that makes it safe
+  # is what is absent from this block: no CASA_HA_TOKEN, no CASA_SURE_KEY, no
+  # Frigate, Prometheus or Jellyfin host, no ANTHROPIC_API_KEY, no signing
+  # secret. It cannot reach the house because it holds nothing to reach it
+  # with — structural, not a policy rule that some future route might forget
+  # to consult.
+  #
+  # Note there is NO `env_file: .env` here, deliberately. Inheriting the real
+  # environment is exactly the mistake this service exists to avoid.
+  #
+  # Profile-gated: `docker compose --profile demo up -d demo`.
+  demo:
+    build: .
+    image: casa-api:local
+    container_name: casa-demo
+    restart: unless-stopped
+    profiles: ['demo']
+    environment:
+      CASA_HOST: 0.0.0.0
+      CASA_PORT: 8080
+      CASA_DATA: /data
+      CASA_POLICY: /app/config/policy.example.yaml
+      CASA_USERS: /app/config/users.example.yaml
+      CASA_HOME: /app/config/home.example.yaml
+      CASA_LAB: /app/config/lab.example.yaml
+      CASA_HOUSE: /app/config/critical.example.yaml
+      CASA_WEB_ROOT: /app/web
+      # The invented house, and the switch that stops HaClient ever opening a
+      # socket or calling a service upstream.
+      CASA_FIXTURE_FILE: /app/config/fixture-states.json
+      CASA_PUBLIC_BASE: https://demo.devswartz.com
+      # Location import would otherwise try to read a recorder this instance
+      # has no business talking to.
+      CASA_LOCATION_BACKFILL_DAYS: "0"
+      CASA_LOCATION_PUSH_HA: "false"
+      UV_THREADPOOL_SIZE: "4"
+    env_file: .env.demo
+    volumes:
+      - ./demo-data:/data
+      - ./config:/app/config:ro
+    ports:
+      - "3202:8080"
+
   # Identity provider. Passkey enrollment needs the real HTTPS origin, because
   # WebAuthn binds each credential to the RP ID.
   #
