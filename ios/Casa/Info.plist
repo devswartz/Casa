@@ -17,6 +17,13 @@
   <!-- Required for any iOS app submitted to App Store Connect. Without it
        the upload is ACCEPTED and then discarded server-side, so the build
        simply never appears — which looks exactly like Apple being slow. -->
+  <!-- Answers the export-compliance question at build time instead of once
+       per upload. casa uses only OS-provided HTTPS and the platform's own
+       WebAuthn; the HMAC URL signing runs server-side, not in this binary,
+       so it qualifies for the standard exemption. Without this key every
+       single TestFlight build stalls on "Missing Compliance" until someone
+       answers the same question again by hand. -->
+  <key>ITSAppUsesNonExemptEncryption</key><false/>
   <key>CFBundleIconName</key><string>AppIcon</string>
   <key>CFBundleDisplayName</key><string>Casa</string>
   <key>CFBundleIdentifier</key><string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
