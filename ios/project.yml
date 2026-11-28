@@ -24,7 +24,12 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.devswartz.casa
         INFOPLIST_FILE: Casa/Info.plist
-        TARGETED_DEVICE_FAMILY: "1,2"
+        # iPhone only. "1,2" would claim iPad support, and App Store
+        # Connect then requires a full set of iPad screenshots for a layout
+        # that was never designed for one — the web UI is a phone UI. Claiming
+        # a device family you have not designed for is also a review risk in
+        # itself.
+        TARGETED_DEVICE_FAMILY: "1"
     entitlements:
       path: Casa/Casa.entitlements
       properties:

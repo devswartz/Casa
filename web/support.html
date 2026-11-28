@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Casa — Support</title>
+<link rel="stylesheet" href="/legal.css">
+<main>
+<h1>Support</h1>
+<p class="sub">Casa · a self-hosted home app for one household</p>
+
+<p>Casa is the front end for a server that this household runs on its own
+hardware. The app on its own does nothing: it needs that server, and an account
+on it. If you have not been given an account by whoever runs it, the app will
+show a sign-in screen and stop there — that is expected, not a fault.</p>
+
+<div class="note">
+<strong>Reviewing the app?</strong> There is a demo instance with an invented house
+and no connection to anyone's real home — tap <em>Reviewer demo</em> on the
+sign-in screen, or go to
+<a href="https://demo.devswartz.com/auth/demo">demo.devswartz.com</a>. The
+password is in the review notes submitted with the app.
+</div>
+
+<h2>Signing in</h2>
+<p>Casa uses a <strong>passkey</strong>, not a password. The first time you sign in,
+your device creates one and stores it in your keychain; after that, signing in is
+Face ID or Touch ID. There is no password to forget and nothing to phish.</p>
+<p>If sign-in fails or loops:</p>
+<ul>
+<li>Check that the household's server is reachable — open the same address in Safari.</li>
+<li>Make sure your passkey is on the device you are using, or synced to it through
+    your keychain.</li>
+<li>Sign out and in again from inside the app.</li>
+<li>If your passkey is gone — new phone, wiped device — it cannot be recovered. Ask
+    whoever runs the server to let you enrol a new one.</li>
+</ul>
+
+<h2>Nothing loads, or a tab is empty</h2>
+<p>Each part of the app talks to a different service on the household's server.
+A single empty tab usually means that one service is down or was never set up,
+rather than anything being wrong with the app:</p>
+<ul>
+<li><strong>Home</strong> needs the home-automation system.</li>
+<li><strong>Cameras</strong> needs the camera recorder.</li>
+<li><strong>Lab</strong> needs the metrics service.</li>
+<li><strong>Money</strong> needs the finance service, and is visible to household
+    administrators only.</li>
+</ul>
+<p>If everything is empty, the server or its connection is down. The app cannot
+work offline — it has no copy of your house.</p>
+
+<h2>Something is missing that you expected to see</h2>
+<p>What each person can see is decided on the server, per person, and anything you
+are not permitted to see is simply absent rather than greyed out. If a room, a
+camera or a whole tab is not there, it was not shared with your account. Ask the
+household administrator.</p>
+
+<h2>Notifications</h2>
+<p>If notifications stop arriving, check them for Casa in iOS Settings, then open
+the app once — it re-registers the device each time it starts. Notifications come
+from the household's own server, so they also stop if the server is down.</p>
+
+<h2>Locks, doors and the garage</h2>
+<p>These always ask you to confirm, every single time, and the confirmation cannot
+be switched off. That is deliberate.</p>
+
+<h2>Getting help</h2>
+<p>Email <a href="mailto:support@devswartz.com">support@devswartz.com</a>. Because
+this is one household's software, support is best-effort and from a person, not a
+help desk. Saying which tab, what you expected and what happened instead will get
+you a useful answer much faster.</p>
+
+<footer>
+<a href="/privacy">Privacy policy</a> · <a href="/">Open the app</a>
+</footer>
+</main>

@@ -42,6 +42,29 @@ export async function serveStatic(req: any, reply: any, root: string): Promise<u
   }
 
   /**
+   * Clean URLs for real pages: `/privacy` serves `web/privacy.html` when that
+   * file exists. Only ever a fallback — it fires after the exact-path lookup
+   * above and before the SPA entry point, so it cannot shadow an asset or a
+   * client-side route, and it does nothing unless the file is there.
+   *
+   * Apple requires a publicly reachable support URL and privacy policy URL,
+   * and `/privacy` is a better thing to put in an App Store listing than
+   * `/privacy.html`.
+   */
+  if (rel !== '' && !rel.includes('.') && (req.method === 'GET' || req.method === 'HEAD')) {
+    try {
+      const page = join(root, `${rel}.html`);
+      const html = await fs.readFile(page);
+      return reply.code(200)
+        .header('content-type', TYPES['.html']!)
+        .header('cache-control', 'public, max-age=300')
+        .send(html);
+    } catch {
+      /* not a page either — fall through */
+    }
+  }
+
+  /**
    * An asset request is NOT a client-side route. Falling back to index.html
    * for `/assets/gone.js` hands the browser HTML with a JS content type — a
    * confusing MIME error instead of a plain 404 — and, worse, makes a

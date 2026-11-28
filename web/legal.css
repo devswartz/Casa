@@ -1,0 +1,28 @@
+/* The two public pages Apple requires. Deliberately plain, self-contained and
+   JS-free: Apple fetches the privacy URL with a crawler, and a reviewer may
+   open either on a bad connection. No fonts, no scripts, no analytics — it
+   would be odd for a privacy policy to load a tracker. */
+:root{color-scheme:dark light}
+*{box-sizing:border-box}
+body{margin:0;background:#0f1216;color:#e7eaee;
+  font:16px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif}
+main{max-width:44rem;margin:0 auto;padding:3rem 1.25rem 5rem}
+h1{font-size:1.9rem;line-height:1.2;margin:0 0 .35rem}
+.sub{color:#93a0ad;margin:0 0 2.5rem}
+h2{font-size:1.1rem;margin:2.4rem 0 .6rem;letter-spacing:.01em}
+p,li{color:#c9d2dc}
+a{color:#79b8e3}
+ul{padding-left:1.15rem}
+li{margin:.35rem 0}
+code{background:#1a1f26;padding:.1rem .35rem;border-radius:.25rem;font-size:.9em}
+table{width:100%;border-collapse:collapse;margin:.8rem 0 1.2rem;font-size:.95rem}
+th,td{text-align:left;padding:.5rem .6rem;border-bottom:1px solid #222831;vertical-align:top}
+th{color:#93a0ad;font-weight:600}
+.note{background:#151a20;border:1px solid #222831;border-radius:.6rem;padding:.9rem 1rem;margin:1.4rem 0}
+footer{margin-top:3.5rem;padding-top:1.2rem;border-top:1px solid #222831;color:#7c8894;font-size:.9rem}
+@media(prefers-color-scheme:light){
+  body{background:#fbfcfd;color:#1b2127}
+  p,li{color:#333d47}.sub,th,footer{color:#5b6773}
+  code,.note{background:#f1f4f7;border-color:#e2e7ec}
+  th,td,footer,.note{border-color:#e2e7ec}
+}
