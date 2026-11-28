@@ -141,6 +141,21 @@ jobs:
           path: ${{ runner.temp }}/export/*.ipa
           if-no-files-found: error
 
+      # Ask Apple to validate BEFORE uploading, and fail the run on its answer.
+      #
+      # `altool --upload-app` only checks what it can locally: it accepted
+      # three binaries that Apple then discarded server-side with no signal
+      # here at all — a missing app icon, and twice more after that. Each one
+      # looked like "Apple is being slow" and cost far more time than the fix.
+      # `--validate-app` runs the same server-side checks and PRINTS what is
+      # wrong, synchronously. An upload that has not been validated is a guess.
+      - name: Validate with Apple
+        if: steps.signing.outputs.enabled == 'true'
+        run: |
+          xcrun altool --validate-app -f "$RUNNER_TEMP"/export/*.ipa -t ios \
+            --apiKey "${{ secrets.ASC_KEY_ID }}" \
+            --apiIssuer "${{ secrets.ASC_ISSUER_ID }}"
+
       # Separate from the archive on purpose. Uploading needs the app record to
       # exist in App Store Connect, and Apple's API cannot create one — that is
       # a one-time manual step in the web UI. Until it exists this step is the
