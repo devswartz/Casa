@@ -22,6 +22,18 @@ import { dirname, join } from 'node:path';
 import sharp from 'sharp';
 import { env } from './config.js';
 
+/*
+ * sharp runs on libuv's threadpool — and so does every fs call in Node.
+ * Left alone it took all four threads, and a plain `readdir` of an archive
+ * day queued behind a pile of image resizes: listing a day took 5 to 12
+ * seconds while thumbnails were being made, which is exactly the lag that
+ * made this page feel broken. One worker for resizing, a bigger pool for
+ * everything else (UV_THREADPOOL_SIZE in docker-compose), and the listings
+ * stay instant while thumbnails trickle in behind them.
+ */
+sharp.concurrency(1);
+sharp.cache({ files: 0, memory: 32 });
+
 const CAMERA = /^[a-z0-9_]+$/;
 const DAY = /^\d{4}-\d{2}-\d{2}$/;
 const FILE = /^\d{6}_[a-z0-9_]+_[A-Za-z0-9_.-]+\.(mp4|jpg)$/;
@@ -34,8 +46,21 @@ export interface ArchiveClip {
   time: string;
   start: number;
   file: string;
-  bytes: number;
 }
+
+/**
+ * The archive is written once a night by a cron on CT106, so a listing is
+ * good for far longer than a page view. Caching it also keeps a spun-down
+ * DAS out of the request path entirely.
+ */
+const TTL_MS = 10 * 60 * 1000;
+const dayCache = new Map<string, { at: number; value: Array<{ day: string; clips: number }> }>();
+const clipCache = new Map<string, { at: number; value: ArchiveClip[] }>();
+const fresh = <T>(c: Map<string, { at: number; value: T }>, key: string): T | null => {
+  const hit = c.get(key);
+  if (hit && Date.now() - hit.at < TTL_MS) return hit.value;
+  return null;
+};
 
 const ok = (camera: string, day?: string, file?: string): boolean =>
   CAMERA.test(camera)
@@ -60,6 +85,8 @@ export async function archiveCameras(): Promise<string[]> {
 /** Newest first — the day you want is almost never September. */
 export async function archiveDays(camera: string): Promise<Array<{ day: string; clips: number }>> {
   if (!ok(camera)) return [];
+  const cached = fresh(dayCache, camera);
+  if (cached) return cached;
   let days: string[];
   try {
     const entries = await readdir(join(env.archiveDir, camera), { withFileTypes: true });
@@ -77,11 +104,16 @@ export async function archiveDays(camera: string): Promise<Array<{ day: string; 
       /* a day that vanished between listings is simply not offered */
     }
   }
-  return out.filter((d) => d.clips > 0);
+  const value = out.filter((d) => d.clips > 0);
+  dayCache.set(camera, { at: Date.now(), value });
+  return value;
 }
 
 export async function archiveClips(camera: string, day: string): Promise<ArchiveClip[]> {
   if (!ok(camera, day)) return [];
+  const key = `${camera}/${day}`;
+  const cached = fresh(clipCache, key);
+  if (cached) return cached;
   let files: string[];
   try {
     files = await readdir(join(env.archiveDir, camera, day));
@@ -95,8 +127,8 @@ export async function archiveClips(camera: string, day: string): Promise<Archive
     const m = /^(\d{2})(\d{2})(\d{2})_([a-z0-9_]+)_(.+)\.mp4$/.exec(file);
     if (!m) continue;
     const [, hh, mm, ss, label, id] = m;
-    let bytes = 0;
-    try { bytes = (await stat(join(env.archiveDir, camera, day, file))).size; } catch { /* keep 0 */ }
+    // No stat() per file: nothing shows the size, and forty stats against a
+    // sleeping USB array is a real cost for a number nobody reads.
     clips.push({
       id: id!,
       camera,
@@ -105,10 +137,11 @@ export async function archiveClips(camera: string, day: string): Promise<Archive
       time: `${hh}:${mm}:${ss}`,
       start: Number(String(id).split('.')[0]) || 0,
       file,
-      bytes,
     });
   }
-  return clips.sort((a, b) => b.time.localeCompare(a.time));
+  const value = clips.sort((a, b) => b.time.localeCompare(a.time));
+  clipCache.set(key, { at: Date.now(), value });
+  return value;
 }
 
 /**
@@ -157,7 +190,37 @@ export function warmThumbs(camera: string, day: string, files: string[]): void {
     await thumbPath(camera, day, file).catch(() => null);
     return next();
   };
-  for (let n = 0; n < 4; n++) void next();
+  for (let n = 0; n < 2; n++) void next();
+}
+
+/**
+ * Make every thumbnail the archive will ever need, newest day first.
+ *
+ * Six thousand clips at ~16 KB is about a hundred megabytes and a few
+ * minutes of one thread — once. After that the page never waits for an
+ * image. Deliberately serial: this runs in the background of a live service,
+ * and finishing slowly matters less than not competing with it.
+ */
+export async function warmAllThumbs(log: (m: string) => void = () => {}): Promise<void> {
+  const cams = await archiveCameras();
+  let made = 0;
+  let seen = 0;
+  for (const camera of cams) {
+    for (const { day } of await archiveDays(camera)) {
+      const clips = await archiveClips(camera, day);
+      for (const c of clips) {
+        seen++;
+        const jpg = c.file.replace(/\.mp4$/, '.jpg');
+        const out = join(env.dataDir, 'thumbs', camera, day, jpg);
+        if (await stat(out).then((st) => st.size > 0).catch(() => false)) continue;
+        await thumbPath(camera, day, jpg).catch(() => null);
+        made++;
+        // Let the event loop breathe between images.
+        await new Promise((r) => setTimeout(r, 25));
+      }
+    }
+  }
+  log(`archive: thumbnails ready (${made} made, ${seen} clips)`);
 }
 
 /**

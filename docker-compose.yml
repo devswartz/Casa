@@ -12,6 +12,10 @@ services:
       CASA_POLICY: /app/config/policy.yaml
       CASA_USERS: /app/config/users.yaml
       CASA_WEB_ROOT: /app/web
+      # libuv's pool is shared by sharp AND every fs call. Four threads meant
+      # a directory listing queued behind image resizes and a day of clips
+      # took seconds to list.
+      UV_THREADPOOL_SIZE: "8"
       # CASA_OIDC_AUDIENCE comes from .env (it is the OIDC client_id). Do NOT
       # set it here: compose's `environment:` overrides `env_file:`, which is
       # exactly how a stale value silently survived an .env edit.

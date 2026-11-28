@@ -574,7 +574,6 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
       label: c.label,
       time: c.time,
       start: c.start,
-      bytes: c.bytes,
       clip: `/api/v1/archive/${encodeURIComponent(camera)}/${encodeURIComponent(day)}/${encodeURIComponent(c.file)}`,
       thumbnail: `/api/v1/archive/${encodeURIComponent(camera)}/${encodeURIComponent(day)}/${encodeURIComponent(c.file.replace(/\.mp4$/, '.jpg'))}?thumb=1`,
     }));

@@ -10,6 +10,7 @@ import {
 import { createHash, randomBytes } from 'node:crypto';
 import { canRead, canSurface, canWrite, domainOf, filterStates } from './policy.js';
 import { registerRoutes } from './routes.js';
+import { warmAllThumbs } from './archive.js';
 import { Push } from './push.js';
 import { Chat } from './chat.js';
 import { serveStatic } from './static.js';
@@ -502,3 +503,12 @@ process.on('SIGINT', shutdown);
 ha.start();
 await app.listen({ port: env.port, host: env.host });
 app.log.info(`casa-api listening on ${env.host}:${env.port}, policy v${policy.version}`);
+
+/*
+ * Build every archive thumbnail once, in the background, newest first.
+ *
+ * Without it the first visit to a day waits on sharp for each image; with it
+ * the page is instant from the second night onward. Serial and unawaited: it
+ * must never delay startup or compete with a request.
+ */
+void warmAllThumbs((m) => app.log.info(m));
