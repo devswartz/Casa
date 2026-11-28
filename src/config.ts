@@ -13,6 +13,30 @@ export interface UserMapping {
 const num = (v: string | undefined, fallback: number) =>
   v === undefined || v === '' ? fallback : Number(v);
 
+/**
+ * The APNs signing key, as PEM.
+ *
+ * Apple hands you a `.p8` file, and a PKCS#8 PEM is inherently multi-line —
+ * which a docker `.env` file cannot carry. The old route was to linearize it
+ * into `CASA_APNS_KEY` with literal `\n`, by hand, for a value you only get to
+ * download once. `CASA_APNS_KEY_FILE` points at the file instead, so the key
+ * is dropped on the box as Apple gave it and nothing retypes it.
+ */
+const apnsKey = (): string => {
+  const file = process.env.CASA_APNS_KEY_FILE ?? '';
+  if (file !== '') {
+    try {
+      return readFileSync(file, 'utf8');
+    } catch (e) {
+      // Not fatal: push is optional, and a missing key must not take the house
+      // app down. push.configured() goes false and sends throw instead.
+      console.error(`casa: APNs key file ${file} is unreadable: ${(e as Error).message}`);
+      return '';
+    }
+  }
+  return process.env.CASA_APNS_KEY ?? '';
+};
+
 export const env = {
   port: num(process.env.CASA_PORT, 8080),
   host: process.env.CASA_HOST ?? '0.0.0.0',
@@ -58,7 +82,7 @@ export const env = {
   chatDailyTokenCap: num(process.env.CASA_CHAT_DAILY_TOKEN_CAP, 2_000_000),
 
   // APNs (cannot be exercised until the native shell exists)
-  apnsKey: process.env.CASA_APNS_KEY ?? '',
+  apnsKey: apnsKey(),
   apnsKeyId: process.env.CASA_APNS_KEY_ID ?? '',
   apnsTeamId: process.env.CASA_APNS_TEAM_ID ?? '',
   apnsTopic: process.env.CASA_APNS_TOPIC ?? '',

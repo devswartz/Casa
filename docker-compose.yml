@@ -24,6 +24,10 @@ services:
       # The nightly clip archive on the DAS, by way of CT117's own mp0 bind.
       # Read-only on both hops: casa browses this, it never writes it.
       - /archive:/archive:ro
+      # Apple's APNs .p8, dropped here as downloaded rather than linearized
+      # into .env. Read-only, and the directory may legitimately be empty:
+      # push stays unconfigured until CASA_APNS_KEY_FILE points into it.
+      - ./secrets:/secrets:ro
     ports:
       - "3200:8080"
 

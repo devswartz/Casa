@@ -29,6 +29,19 @@ targets:
       path: Casa/Casa.entitlements
       properties:
         aps-environment: production
+        # Passkeys inside a WKWebView are gated on associated domains: without
+        # a webcredentials entry for the WebAuthn relying party, the ceremony
+        # fails in the shell while working fine in Safari. id.devswartz.com is
+        # the RP (Pocket ID); home.devswartz.com is listed so the entitlement
+        # survives the RP ever moving onto the app's own origin.
+        #
+        # This half is inert on its own. Apple also requires
+        #   https://id.devswartz.com/.well-known/apple-app-site-association
+        # to serve {"webcredentials":{"apps":["<TEAMID>.com.devswartz.casa"]}},
+        # which needs the team id — see ios/README.md.
+        com.apple.developer.associated-domains:
+          - webcredentials:id.devswartz.com
+          - webcredentials:home.devswartz.com
     dependencies:
       - target: CasaNotifications
         embed: true
