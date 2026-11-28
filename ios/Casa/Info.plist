@@ -33,9 +33,7 @@
        Found on the first TestFlight install, which is exactly what TestFlight
        is for: it looks like a zoom bug and is actually a missing key. -->
   <key>UILaunchScreen</key>
-  <dict>
-    <key>UIColorName</key><string></string>
-  </dict>
+  <dict/>
   <key>UISupportedInterfaceOrientations</key>
   <array>
     <string>UIInterfaceOrientationPortrait</string>
