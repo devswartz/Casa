@@ -216,10 +216,24 @@ echo "== lab =="
 L=$(curl -s "${A[@]}" $API/api/v1/lab)
 chk "lab overview"                         200 "$(code "${A[@]}" $API/api/v1/lab)"
 echo "  $(echo "$L" | python3 -c "import sys,json;p=json.load(sys.stdin)['panels'];print(len(p),'panels;',' '.join(x['key']+'='+x.get('state','?') for x in p))" 2>/dev/null)"
-# Every panel must resolve. A dead exporter shows up as state=bad above, but a
-# panel that throws on its detail page would only ever be found by tapping it.
-BAD=$(echo "$L" | python3 -c "import sys,json;print(sum(1 for x in json.load(sys.stdin)['panels'] if x.get('state')=='bad'))" 2>/dev/null)
-chk "no panel is failing"                  0 "$BAD"
+# Every panel must BUILD. This used to assert that no panel reported
+# state=bad, which conflated two different things: a panel that failed to
+# build, and a panel that built correctly and is reporting bad news.
+#
+# It cost a false failure on 2026-11-28 — the Proxmox host's CPU temperature
+# was 185 °F, which the panel is right to call bad. Seven days of history put
+# the mean at 174-176 °F with daily peaks to 198 °F, so that check would flap
+# forever depending on where the temperature sat when the script ran, and a
+# verification that cries wolf about a chronic condition trains you to ignore
+# it. The house being unhealthy is not a test failure; the app failing to say
+# so is.
+#
+# labOverview() catches a thrown panel and substitutes icon=error, so that is
+# the honest discriminator.
+BROKEN=$(echo "$L" | python3 -c "import sys,json;print(sum(1 for x in json.load(sys.stdin)['panels'] if x.get('icon')=='error'))" 2>/dev/null)
+chk "every panel built"                    0 "$BROKEN"
+# Report what the panels actually say, without asserting on it.
+echo "  states: $(echo "$L" | python3 -c "import sys,json;p=json.load(sys.stdin)['panels'];import collections;c=collections.Counter(x.get('state','?') for x in p);print(', '.join(f'{v} {k}' for k,v in sorted(c.items())))" 2>/dev/null)"
 for k in host guests storage internet power downloads movies tv books media; do
   chk "lab/$k" 200 "$(code "${A[@]}" $API/api/v1/lab/$k)"
 done
