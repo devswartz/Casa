@@ -24,6 +24,22 @@
        single TestFlight build stalls on "Missing Compliance" until someone
        answers the same question again by hand. -->
   <key>ITSAppUsesNonExemptEncryption</key><false/>
+  <!-- Opting in to the device's real screen. Without a launch screen, iOS
+       assumes the binary predates modern displays and runs it LETTERBOXED in
+       a compatibility window — black bars top and bottom, the UI scaled into
+       a legacy aspect ratio. An empty dictionary is enough to declare modern
+       support; the shell paints its own background immediately anyway, so
+       there is nothing to draw here.
+       Found on the first TestFlight install, which is exactly what TestFlight
+       is for: it looks like a zoom bug and is actually a missing key. -->
+  <key>UILaunchScreen</key>
+  <dict>
+    <key>UIColorName</key><string></string>
+  </dict>
+  <key>UISupportedInterfaceOrientations</key>
+  <array>
+    <string>UIInterfaceOrientationPortrait</string>
+  </array>
   <key>CFBundleIconName</key><string>AppIcon</string>
   <key>CFBundleDisplayName</key><string>Casa</string>
   <key>CFBundleIdentifier</key><string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
