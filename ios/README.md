@@ -52,6 +52,7 @@ is free on public repos.
   is that the WebAuthn ceremony itself runs in the webview, which is exactly
   what the associated-domains entitlement above is for.
 - **Background location.** The companion app stays installed as the beacon
-  until this lands. Keep *Offload Unused Apps* off, and watch
-  `sensor.phone_location_permission` for a silent downgrade from
-  `Authorized Always`.
+  until this lands. Keep *Offload Unused Apps* off, and watch the phone's
+  own `*_location_permission` sensor for a silent downgrade from
+  `Authorized Always` — iOS does that quietly, and the beacon stops
+  reporting without anything failing.
