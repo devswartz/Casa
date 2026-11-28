@@ -4,6 +4,25 @@ on:
   push:
     paths: ['ios/**', '.github/workflows/ios.yml']
   workflow_dispatch:
+    inputs:
+      upload:
+        description: 'Upload the build to App Store Connect'
+        type: boolean
+        default: false
+
+# Signing runs entirely off an App Store Connect API key — no certificate or
+# provisioning profile is stored in this repo or in CI. `-allowProvisioningUpdates`
+# lets xcodebuild create and fetch what it needs through that key ("cloud
+# signing"), which is why there is no fastlane match or base64'd .p12 here.
+#
+# Required repository secrets. Without them the job still builds unsigned, so a
+# fork or a clone is not broken by their absence:
+#   ASC_KEY_ID        the App Store Connect API key id
+#   ASC_ISSUER_ID     the issuer id (one per account, not per key)
+#   ASC_PRIVATE_KEY   the contents of the AuthKey_<id>.p8, verbatim
+#   APPLE_TEAM_ID     the 10-character team id
+env:
+  BUNDLE_ID: com.devswartz.casa
 
 jobs:
   build:
@@ -20,22 +39,93 @@ jobs:
       - name: Generate the project
         run: xcodegen generate
 
-      # Unsigned build. It proves the code compiles and the extension is wired,
-      # which is what CI can do without a signing identity. Add the signing
-      # secrets (APPLE_TEAM_ID + an App Store Connect API key) and swap this for
-      # `archive` + `-exportArchive` when the app is registered.
+      - name: Can this run sign?
+        id: signing
+        run: |
+          if [ -n "${{ secrets.ASC_KEY_ID }}" ] && [ -n "${{ secrets.APPLE_TEAM_ID }}" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::No App Store Connect secrets — building unsigned."
+          fi
+
+      # altool and xcodebuild both look for the key in this exact directory,
+      # by this exact filename. Written outside the workspace so it cannot be
+      # picked up by a later step or left in an artifact.
+      - name: Install the API key
+        if: steps.signing.outputs.enabled == 'true'
+        env:
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+        run: |
+          mkdir -p ~/.appstoreconnect/private_keys
+          printf '%s\n' "$ASC_PRIVATE_KEY" > ~/.appstoreconnect/private_keys/AuthKey_${{ secrets.ASC_KEY_ID }}.p8
+          chmod 600 ~/.appstoreconnect/private_keys/AuthKey_${{ secrets.ASC_KEY_ID }}.p8
+
       - name: Build (unsigned)
+        if: steps.signing.outputs.enabled != 'true'
         run: |
           xcodebuild \
-            -project Casa.xcodeproj \
-            -scheme Casa \
-            -configuration Release \
-            -destination 'generic/platform=iOS' \
-            -skipPackagePluginValidation \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" \
-            build | xcpretty || xcodebuild \
             -project Casa.xcodeproj -scheme Casa -configuration Release \
             -destination 'generic/platform=iOS' \
-            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
+            -skipPackagePluginValidation \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Archive (signed)
+        if: steps.signing.outputs.enabled == 'true'
+        run: |
+          xcodebuild \
+            -project Casa.xcodeproj -scheme Casa -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/Casa.xcarchive" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath ~/.appstoreconnect/private_keys/AuthKey_${{ secrets.ASC_KEY_ID }}.p8 \
+            -authenticationKeyID "${{ secrets.ASC_KEY_ID }}" \
+            -authenticationKeyIssuerID "${{ secrets.ASC_ISSUER_ID }}" \
+            DEVELOPMENT_TEAM="${{ secrets.APPLE_TEAM_ID }}" \
+            archive
+
+      # `app-store-connect` is the export method for anything that goes through
+      # App Store Connect, unlisted distribution included: unlisted is a
+      # property of the listing, not of the build.
+      - name: Export the ipa
+        if: steps.signing.outputs.enabled == 'true'
+        run: |
+          cat > "$RUNNER_TEMP/export.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>method</key><string>app-store-connect</string>
+            <key>teamID</key><string>${{ secrets.APPLE_TEAM_ID }}</string>
+            <key>destination</key><string>export</string>
+            <key>uploadSymbols</key><true/>
+            <key>manageAppVersionAndBuildNumber</key><false/>
+          </dict></plist>
+          PLIST
+          xcodebuild -exportArchive \
+            -archivePath "$RUNNER_TEMP/Casa.xcarchive" \
+            -exportPath "$RUNNER_TEMP/export" \
+            -exportOptionsPlist "$RUNNER_TEMP/export.plist" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath ~/.appstoreconnect/private_keys/AuthKey_${{ secrets.ASC_KEY_ID }}.p8 \
+            -authenticationKeyID "${{ secrets.ASC_KEY_ID }}" \
+            -authenticationKeyIssuerID "${{ secrets.ASC_ISSUER_ID }}"
+
+      - name: Keep the ipa
+        if: steps.signing.outputs.enabled == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Casa-ipa
+          path: ${{ runner.temp }}/export/*.ipa
+          if-no-files-found: error
+
+      # Separate from the archive on purpose. Uploading needs the app record to
+      # exist in App Store Connect, and Apple's API cannot create one — that is
+      # a one-time manual step in the web UI. Until it exists this step is the
+      # only thing that fails, and the signed ipa is still kept above.
+      - name: Upload to App Store Connect
+        if: steps.signing.outputs.enabled == 'true' && inputs.upload
+        run: |
+          xcrun altool --upload-app -f "$RUNNER_TEMP"/export/*.ipa -t ios \
+            --apiKey "${{ secrets.ASC_KEY_ID }}" \
+            --apiIssuer "${{ secrets.ASC_ISSUER_ID }}"

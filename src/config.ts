@@ -88,6 +88,13 @@ export const env = {
   apnsTopic: process.env.CASA_APNS_TOPIC ?? '',
   apnsSandbox: (process.env.CASA_APNS_SANDBOX ?? 'false') === 'true',
 
+  // Apple's associated-domains file is served from this app, for both
+  // home.devswartz.com and (by a path-scoped tunnel rule) the IdP's hostname.
+  // Kept in env rather than in the repo: the team id is not a secret, but this
+  // repo is public and the house's own identifiers do not belong in it.
+  appleTeamId: process.env.CASA_APPLE_TEAM_ID ?? '',
+  appleBundleId: process.env.CASA_APPLE_BUNDLE_ID ?? '',
+
   webRoot: process.env.CASA_WEB_ROOT ?? '/app/web',
 
   /** Where CT106's nightly clip archive is mounted, read-only. */

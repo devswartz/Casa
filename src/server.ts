@@ -64,6 +64,31 @@ const notFound = (reply: any) => reply.code(404).send({ error: 'not_found' });
  */
 app.get('/healthz', async () => ({ ok: true, policy_version: policy.version }));
 
+/**
+ * Apple's associated-domains file.
+ *
+ * A passkey ceremony inside a WKWebView only works if the app claims the
+ * WebAuthn relying party in its associated-domains entitlement AND Apple can
+ * fetch this file from that host and find the app listed. The entitlement on
+ * its own does nothing, which makes this the most likely thing to be broken on
+ * a first install.
+ *
+ * The relying party here is the IdP's hostname, which the tunnel sends to
+ * Pocket ID — so a path-scoped ingress rule sends just this one path here
+ * instead. Served for the app's own origin too, since the entitlement claims
+ * both. 404s when unconfigured rather than serving a file naming no app:
+ * Apple caches what it fetches.
+ */
+app.get('/.well-known/apple-app-site-association', async (_req, reply) => {
+  if (env.appleTeamId === '' || env.appleBundleId === '') {
+    return reply.code(404).send({ error: 'not_found' });
+  }
+  reply
+    .header('content-type', 'application/json')
+    .header('cache-control', 'public, max-age=3600');
+  return { webcredentials: { apps: [`${env.appleTeamId}.${env.appleBundleId}`] } };
+});
+
 app.get('/api/v1/health', async (req, reply) => {
   const p = (req as any).principal as Principal;
   if (!canSurface(policy, p.role, 'audit').allow) return reply.code(404).send({ error: 'not_found' });
