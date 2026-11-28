@@ -5,6 +5,17 @@
 # This is a DISPLAY list, not a permission list. config/policy.yaml still
 # decides what may be read or called; nothing here can widen that. Anything
 # omitted is still reachable via "Show everything".
+#
+# SOURCE OF TRUTH for the real file, now that it is out of git: the copy in
+# **/opt/casa/config/home.yaml on CT117** is what the app reads, and the copy
+# in a working tree on CT105 is a convenience for editing. They are no longer
+# linked by anything, so nothing will flag drift between them — if you change
+# one, sync the other in the same breath. Found the hard way: a comment in here
+# describing what `script.downstairs_lights_off` covers went stale in BOTH copies
+# on 2026-11-28, hours after the script itself was widened in Home Assistant.
+# Anything in here that describes behaviour living somewhere else (a script on
+# the HA VM, an area id) is a claim with an expiry date — re-verify it against
+# the source before trusting it.
 featured:
   - climate.thermostat
 
