@@ -1269,6 +1269,46 @@ async function start() {
   else if (resume?.view) show_(resume.view);
 }
 
+/* --------------------------------------------------------------- push ---
+ * Registering this device for APNs.
+ *
+ * Only the native shell has a device token — iOS gives none to a web page —
+ * so this is a no-op in Safari, which is where the app is usually opened.
+ * The shell's half of the bridge is ios/Casa/WebShellView.swift: we ask by
+ * posting {type:"deviceToken"}, and it answers by setting
+ * window.casaDeviceToken and firing casa:devicetoken. It also fires that
+ * event unprompted when APNs hands it a token later, which is the common
+ * case on a first launch: the page is up well before the token exists.
+ */
+async function registerDevice() {
+  const bridge = window.webkit?.messageHandlers?.casa;
+  if (!bridge) return;                       // a browser, not the shell
+
+  const send = async () => {
+    const token = window.casaDeviceToken;
+    if (!token) return false;
+    // The server upserts on the token and refreshes last_seen, so repeating
+    // this on every launch is deliberate: it is how a stale device ages out.
+    try {
+      const r = await apiJson('/api/v1/devices', {
+        method: 'POST',
+        body: JSON.stringify({ token, name: window.casaDeviceName || 'iPhone' }),
+      });
+      if (!r.apns_configured) console.warn('casa: device registered, but APNs is not configured server-side');
+      return true;
+    } catch (err) {
+      // Never fatal. A house app that will not open because push failed is
+      // worse than a house app without push.
+      console.warn('casa: device registration failed:', err.message);
+      return true;                           // do not retry a server refusal
+    }
+  };
+
+  addEventListener('casa:devicetoken', () => { send(); });
+  if (await send()) return;
+  bridge.postMessage({ type: 'deviceToken' });
+}
+
 async function bootUi() {
   boot('loading the house…');
   S.me = await apiJson('/api/v1/me');
@@ -1288,6 +1328,8 @@ async function bootUi() {
   });
   $('boot').hidden = true;
   $('app').hidden = false;
+  // After the UI is up: it must never delay the house appearing.
+  registerDevice();
 }
 
 start().catch((err) => {

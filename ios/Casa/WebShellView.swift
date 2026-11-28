@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import WebKit
 
 /// Where the web UI is served from. One origin, so the browser's token never
@@ -48,6 +49,14 @@ struct WebShellView: UIViewRepresentable {
             ) { [weak self] note in
                 if let url = note.object as? URL { self?.router.handle(url) }
             }
+            // APNs usually hands over the token AFTER the page has loaded and
+            // already asked for it, so push it when it arrives rather than
+            // making the web layer poll.
+            NotificationCenter.default.addObserver(
+                forName: .casaDeviceToken, object: nil, queue: .main
+            ) { [weak self] note in
+                if let token = note.object as? String { self?.deliverDeviceToken(token) }
+            }
         }
 
         func navigate(to path: String) {
@@ -78,6 +87,20 @@ struct WebShellView: UIViewRepresentable {
             decisionHandler(.allow)
         }
 
+        /// Hands the APNs token to the web layer, which owns the session and
+        /// so is the only side that can register it. An empty token is
+        /// delivered too: the page reads that as "not yet" and waits for the
+        /// event. Both values are sanitised because they are interpolated
+        /// into JavaScript source, not passed as data.
+        func deliverDeviceToken(_ token: String) {
+            let safe = token.filter { $0.isHexDigit }
+            let name = UIDevice.current.name.filter { $0.isLetter || $0.isNumber || $0 == " " }
+            let js = "window.casaDeviceToken=\"\(safe)\";"
+                + "window.casaDeviceName=\"\(name)\";"
+                + "window.dispatchEvent(new Event(\"casa:devicetoken\"));"
+            web?.evaluateJavaScript(js)
+        }
+
         func userContentController(
             _ userContentController: WKUserContentController,
             didReceive message: WKScriptMessage
@@ -86,8 +109,7 @@ struct WebShellView: UIViewRepresentable {
                   let kind = body["type"] as? String else { return }
             switch kind {
             case "deviceToken":
-                let token = AppDelegate.deviceTokenHex ?? ""
-                web?.evaluateJavaScript("window.casaDeviceToken=\"\(token)\";window.dispatchEvent(new Event(\"casa:devicetoken\"))")
+                deliverDeviceToken(AppDelegate.deviceTokenHex ?? "")
             default:
                 break
             }
