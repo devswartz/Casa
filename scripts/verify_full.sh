@@ -343,6 +343,27 @@ print('  answer:', (d.get('text') or d.get('error'))[:240])
 print('  cards:', d.get('cards'), '| tokens:', d.get('usage'))
 " 2>&1 | head -4
 
+# A green run with checks MISSING is worse than a red one: nothing in the
+# output says anything is wrong, so you have to already know the number.
+#
+# Earned on 2026-11-28. I copied this file from a branch that did not carry
+# the People section over the deployed copy that did, losing 18 checks. The
+# run then reported "76 passed, 0 failed" and read as a pass. Absence read as
+# success — the same shape as a seeder that finds nothing, marks itself done
+# and reports fine.
+#
+# Deliberately asymmetric: FEWER checks than expected is a failure, more is
+# not. Adding checks never breaks this; losing them always does. Raise the
+# floor when a section is merged in — and if someone forgets, the run still
+# passes rather than blocking on a stale constant.
+CHECKS_EXPECTED=76
+TOTAL=$((PASS + FAIL))
+
 echo
-echo "  $PASS passed, $FAIL failed"
+echo "  $PASS passed, $FAIL failed  ($TOTAL checks, expected at least $CHECKS_EXPECTED)"
+if [ "$TOTAL" -lt "$CHECKS_EXPECTED" ]; then
+  echo "  TRUNCATED: $((CHECKS_EXPECTED - TOTAL)) checks did not run. This is a FAILURE," >&2
+  echo "  whatever the pass count says — a section is missing from this copy." >&2
+  exit 1
+fi
 [ "$FAIL" -eq 0 ] || exit 1
