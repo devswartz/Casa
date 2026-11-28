@@ -45,6 +45,7 @@ export const env = {
   usersPath: process.env.CASA_USERS ?? '/app/config/users.yaml',
   homePath: process.env.CASA_HOME ?? '/app/config/home.yaml',
   labPath: process.env.CASA_LAB ?? '/app/config/lab.yaml',
+  housePath: process.env.CASA_HOUSE ?? '/app/config/critical.yaml',
   haUrl: (process.env.CASA_HA_URL ?? '').replace(/\/+$/, ''),
   haToken: process.env.CASA_HA_TOKEN ?? '',
   oidcIssuer: process.env.CASA_OIDC_ISSUER ?? '',
@@ -139,6 +140,20 @@ export function loadLab(path = env.labPath): LabMap {
     entities: doc.entities ?? {},
     patterns: doc.patterns ?? {},
   };
+}
+
+/**
+ * The handful of entity ids that code genuinely has to name, kept out of the
+ * repo for the same reason the policy is: this one names a script that starts
+ * an agent on the rack. Separate from loadLab() because the Lab map is a
+ * panel-by-panel description and this is a flat handful.
+ */
+export function loadHouse(path = env.housePath): Record<string, unknown> {
+  try {
+    return (YAML.parse(readFileSync(path, 'utf8')) as Record<string, unknown>) ?? {};
+  } catch {
+    return {};
+  }
 }
 
 export function loadUsers(path = env.usersPath): UserMapping[] {

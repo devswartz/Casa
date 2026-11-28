@@ -14,8 +14,8 @@ rack_power: switch.rack_power
 alarm: alarm_control_panel.house
 
 cameras:
-  - camera.front_door
-  - camera.back_door
+  - camera.porch
+  - camera.yard
 # A camera id that does not exist and must still be refused to member.
 camera_absent: camera.bedroom
 
@@ -37,3 +37,12 @@ assistant_may:
   - light.living_room
   - vacuum.downstairs
   - climate.thermostat
+
+# Entities named by code or by verification, not by the policy tests.
+agent_script: script.start_agent
+vacuums:
+  - vacuum.downstairs
+  - vacuum.upstairs
+climate: climate.thermostat
+# A domain with no detail page, used to assert the 404.
+no_detail_page: light.living_room

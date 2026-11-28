@@ -9,7 +9,14 @@ CFG=${CASA_CONFIG_DIR:-$(cd "$(dirname "$0")/../config" && pwd)}
 ADMIN_SUB=$(sed -n 's/^ *sub: *//p' "$CFG/users.yaml" 2>/dev/null | grep -v '^null$' | head -1)
 [ -n "${ADMIN_SUB:-}" ] || { echo "no admin sub in $CFG/users.yaml" >&2; exit 1; }
 CRIT=$CFG/critical.yaml; [ -f "$CRIT" ] || CRIT=$CFG/critical.example.yaml
-RACK=$(sed -n 's/^rack_power: *//p' "$CRIT" | head -1)
+cget() { sed -n "s/^$1: *//p" "$CRIT" | head -1; }
+clist() { awk -v k="$1:" '$0==k{f=1;next} f&&/^[[:space:]]*-[[:space:]]/{sub(/^[[:space:]]*-[[:space:]]*/,"");print;next} f&&/^[^[:space:]]/{f=0}' "$CRIT"; }
+RACK=$(cget rack_power)
+AGENT_SCRIPT=$(cget agent_script)
+CLIMATE=$(cget climate)
+NO_DETAIL=$(cget no_detail_page)
+VAC1=$(clist vacuums | sed -n 1p)
+VAC2=$(clist vacuums | sed -n 2p)
 CID="977250bd-69be-44d8-9592-ffb69e65f54f"
 IDP=http://127.0.0.1:3201; API=http://127.0.0.1:3200
 PASS=0; FAIL=0
@@ -98,16 +105,16 @@ echo "  areas: $(echo "$R" | python3 -c "import sys,json;d=json.load(sys.stdin)[
 echo "== a thing's own page =="
 # The page behind a tile. Read-only here: every control it draws goes back out
 # through /api/v1/action, and this script performs no call against the house.
-for E in vacuum.downstairs vacuum.upstairs climate.thermostat; do
+for E in "$VAC1" "$VAC2" "$CLIMATE"; do
   chk "thing/$E" 200 "$(code "${A[@]}" $API/api/v1/thing/$E)"
 done
-echo "  $(curl -s "${A[@]}" $API/api/v1/thing/vacuum.upstairs | python3 -c "
+echo "  $(curl -s "${A[@]}" $API/api/v1/thing/$VAC2 | python3 -c "
 import sys,json
 d=json.load(sys.stdin)
 print(d['name'],'|',d['headline'],'| rooms:',', '.join(f\"{r['name']}{'' if r['on_map'] else ' (off-map)'}\" for r in d['rooms']) or d['rooms_note'])" 2>/dev/null)"
 # Rooms are the point of the page: a mapping that has gone missing, or a map
 # the robot no longer has, both end as a button that silently does nothing.
-for E in vacuum.downstairs vacuum.upstairs; do
+for E in "$VAC1" "$VAC2"; do
   chk "$E has usable rooms" ok "$(curl -s "${A[@]}" $API/api/v1/thing/$E | python3 -c "
 import sys,json
 d=json.load(sys.stdin)
@@ -116,7 +123,7 @@ print('ok' if r and all(x['on_map'] for x in r) else 'none' if not r else 'off-m
 done
 # A lamp has nothing more to say than on/off, and an invented entity must not
 # confirm itself by answering differently from one that is merely not shown.
-chk "a light has no detail page"           404 "$(code "${A[@]}" $API/api/v1/thing/light.living_room)"
+chk "a light has no detail page"           404 "$(code "${A[@]}" $API/api/v1/thing/$NO_DETAIL)"
 chk "an unknown entity is a 404"           404 "$(code "${A[@]}" $API/api/v1/thing/vacuum.nope)"
 
 echo "== cameras =="
@@ -221,7 +228,7 @@ chk "the retired Services panel is gone"   404 "$(code "${A[@]}" $API/api/v1/lab
 # Lab's one verb. The button must be OFFERED (entity exists and the caller may
 # call it) — it is never pressed here: it would spawn a real Claude Code
 # session on CT105 every run.
-chk "Lab offers the start-agent button"    script.start_agent "$(echo "$L" | python3 -c "
+chk "Lab offers the start-agent button"    "$AGENT_SCRIPT" "$(echo "$L" | python3 -c "
 import sys,json
 print(','.join(a['entity_id'] for a in json.load(sys.stdin).get('actions',[])) or 'none')" 2>/dev/null)"
 [ "$MEMBER_CHECKS" = yes ] && chk "lab (vida) is hidden"                  404 "$(code "${M[@]}" $API/api/v1/lab)"

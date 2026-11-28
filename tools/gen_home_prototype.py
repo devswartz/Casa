@@ -60,7 +60,7 @@ for area in list(by):
     outside = moved + outside
 outside = [e for e in outside if e['domain'] in SECURITY_DOMAINS] + \
           [e for e in outside if e['domain'] not in SECURITY_DOMAINS]
-# scene.lock_up sets exactly the two locks and nothing else (verified in
+# scene.lock_up_example sets exactly the two locks and nothing else (verified in
 # scenes.yaml), so it IS the lock card's button — never also a tile.
 scripts = [s for s in scripts if s['name'] != 'Lock Up']
 for sc in list(scripts):

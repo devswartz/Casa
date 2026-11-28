@@ -236,8 +236,8 @@ export class HaClient {
    * the device registry misses the water tank, the dust bin and the dock
    * error. Both devices' entities carry the vacuum's duid inside their own
    * unique_id, which is what this matches on. Entity-id prefixes would be
-   * wrong here: `vacuum.downstairs`'s prefix also matches every
-   * `*_upstairs_*` entity of the OTHER vacuum.
+   * wrong here: where two robots share a brand, one vacuum's id prefix also
+   * matches every entity belonging to the OTHER one.
    */
   relatives(entityId: string): string[] {
     const self = this.registry.get(entityId);

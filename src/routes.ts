@@ -1,5 +1,5 @@
 import type { FastifyInstance } from 'fastify';
-import { env, loadFeatured } from './config.js';
+import { env, loadFeatured, loadHouse } from './config.js';
 import type { Policy } from './policy.js';
 import { canRead, canSurface, canWrite, domainOf, filterStates } from './policy.js';
 import { hasFreshStepUp, type Principal } from './auth.js';
@@ -393,9 +393,11 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
    * offered — an action a person cannot perform must not appear as a button
    * that 404s when tapped.
    */
+  /** The one entity id code has to name. Private; see config/critical.yaml. */
+  const HOUSE = loadHouse() as { agent_script?: string };
   const LAB_ACTIONS = [
     {
-      entity_id: 'script.start_agent',
+      entity_id: HOUSE.agent_script ?? '',
       service: 'turn_on',
       label: 'Start an agent',
       icon: 'bolt',

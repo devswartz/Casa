@@ -11,7 +11,7 @@
 # in a working tree on CT105 is a convenience for editing. They are no longer
 # linked by anything, so nothing will flag drift between them — if you change
 # one, sync the other in the same breath. Found the hard way: a comment in here
-# describing what `script.downstairs_lights_off` covers went stale in BOTH copies
+# describing what `script.downstairs_off` covers went stale in BOTH copies
 # on 2026-11-28, hours after the script itself was widened in Home Assistant.
 # Anything in here that describes behaviour living somewhere else (a script on
 # the HA VM, an area id) is a claim with an expiry date — re-verify it against
@@ -21,7 +21,7 @@ featured:
 
   - light.living_room
   - light.kitchen
-  - light.bedroom_lamp
+  - light.bedroom_light
   - light.office
 
   - switch.porch

@@ -136,8 +136,8 @@ export async function vacuumDetail(ha: HaClient, s: HaState): Promise<VacuumDeta
   const base = s.entity_id.split('.')[1] ?? '';
 
   /* Every sibling entity of the same machine, keyed by what it is rather than
-     by its full id — `sensor.upstairs_battery` and
-     `sensor.downstairs_battery` are both just `battery` here. */
+     by its full id — two robots' battery sensors are both
+     just `battery` here, whatever each one is called. */
   const kin = new Map<string, HaState>();
   for (const id of ha.relatives(s.entity_id)) {
     const st = ha.states.get(id);
