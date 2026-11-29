@@ -17,6 +17,7 @@ import { climateDetail, vacuumDetail } from './thing.js';
 import { archiveClips, archiveDays, archivePath, sendArchiveFile, thumbPath, warmThumbs } from './archive.js';
 import { TRACK_MAX, type People, type PersonLive, type Place } from './people.js';
 import { getTile, parseTile } from './tiles.js';
+import { iconFor } from './icons.js';
 
 export interface Deps {
   policy: Policy;
@@ -51,34 +52,6 @@ function giveGrant(sub: string, surface: string): void {
 }
 
 
-/**
- * What the thing IS, not what domain it lives in.
- *
- * Several lights in this house are wired as `switch` entities, so keying the
- * icon off the domain put a power symbol on half the lamps. HA gives three
- * usable signals, in descending reliability: the entity's own mdi icon, its
- * device_class, and failing those the name.
- */
-const MDI_ICON: Record<string, string> = {
-  'mdi:lightbulb': 'lightbulb', 'mdi:ceiling-light': 'lightbulb',
-  'mdi:coach-lamp': 'lightbulb', 'mdi:candle': 'lightbulb',
-  'mdi:floor-lamp': 'lightbulb', 'mdi:lamp': 'lightbulb',
-  'mdi:fireplace': 'local_fire_department', 'mdi:radiator': 'mode_heat',
-  'mdi:fan': 'mode_fan', 'mdi:sofa': 'weekend', 'mdi:television': 'tv', 'mdi:power-plug': 'outlet',
-};
-const NAME_ICON: Array<[RegExp, string]> = [
-  [/\b(lights?|lamps?|candles?|sconces?|chandeliers?)\b/i, 'lightbulb'],
-  [/\bfan\b/i, 'mode_fan'],
-  [/\b(tv|television)\b/i, 'tv'],
-  [/\b(fireplace|heat)\b/i, 'local_fire_department'],
-  [/\b(plug|outlet)\b/i, 'outlet'],
-];
-const DOMAIN_ICON: Record<string, string> = {
-  light: 'lightbulb', switch: 'power_settings_new', fan: 'mode_fan',
-  climate: 'thermostat', lock: 'lock', cover: 'garage', media_player: 'tv',
-  vacuum: 'cleaning_services', script: 'bolt', scene: 'bolt',
-};
-
 const COLOUR_MODES = ['hs', 'rgb', 'rgbw', 'rgbww', 'xy'];
 function supportsBrightness(attrs: Record<string, unknown> | undefined): boolean {
   const modes = (attrs?.supported_color_modes as string[] | undefined) ?? [];
@@ -87,16 +60,6 @@ function supportsBrightness(attrs: Record<string, unknown> | undefined): boolean
 function supportsColour(attrs: Record<string, unknown> | undefined): boolean {
   const modes = (attrs?.supported_color_modes as string[] | undefined) ?? [];
   return modes.some((m) => COLOUR_MODES.includes(m));
-}
-
-function iconFor(entityId: string, attrs: Record<string, unknown> | undefined): string {
-  const mdi = typeof attrs?.icon === 'string' ? attrs.icon : '';
-  if (mdi && MDI_ICON[mdi]) return MDI_ICON[mdi]!;
-  const name = String(attrs?.friendly_name ?? entityId);
-  for (const [re, ic] of NAME_ICON) if (re.test(name)) return ic;
-  const dc = typeof attrs?.device_class === 'string' ? attrs.device_class : '';
-  if (dc === 'outlet') return 'outlet';
-  return DOMAIN_ICON[domainOf(entityId)] ?? 'bolt';
 }
 
 export function registerRoutes(app: FastifyInstance, deps: Deps): void {

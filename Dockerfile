@@ -14,6 +14,11 @@ COPY config ./config
 # .gitignore to assert no real household config is committable to this public
 # repo. Copied into the BUILD stage only; neither ships in the runtime image.
 COPY docker-compose.yml .gitignore ./
+# The icon self-test reads web/assets/icons.js and web/assets/places.js: the
+# server names a glyph, the browser owns the SVG and the hue, and nothing but
+# a test spanning both files can catch them drifting apart. Copied into the
+# BUILD stage for that; the runtime stage copies web/ separately, below.
+COPY web ./web
 COPY test ./test
 RUN npm run build && npm test && npm prune --omit=dev
 

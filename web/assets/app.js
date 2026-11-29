@@ -6,7 +6,7 @@
  * it renders whatever /api/v1/rooms returns, so the curated list and the
  * policy decide what exists, never this file.
  */
-import { svg } from './icons.js?v=21';
+import { hueOf, svg } from './icons.js?v=21';
 import { labDetailHtml, labOverviewHtml } from './lab-view.js?v=21';
 import { cameraDetailHtml, camerasHtml, liveHtml, olderHtml, playerHtml } from './cameras-view.js?v=21';
 import { SPEEDS, clockOf } from './timeline-view.js?v=21';
@@ -150,12 +150,6 @@ const ON = new Set(['on', 'open', 'playing', 'cleaning', 'heat', 'cool', 'heat_c
    name, which buries the Living Room under Basement and Bonus Room. */
 const ROOM_ORDER = ['Living Room', 'Basement', 'Master Bedroom', 'Dining Room', 'Bonus Room', 'Office'];
 const roomRank = (a) => { const i = ROOM_ORDER.indexOf(a); return i < 0 ? ROOM_ORDER.length : i; };
-const ICON_HUE = {
-  lightbulb: ['38 95%', true], local_fire_department: ['14 92%', false], mode_heat: ['8 88%', false],
-  mode_fan: ['192 75%', true], cleaning_services: ['258 62%', false], tv: ['284 64%', false],
-  weekend: ['28 70%', false], outlet: ['202 85%', false], power_settings_new: ['202 85%', false],
-};
-const hueOf = (e) => ICON_HUE[e.icon] || ['38 95%', true];
 const VACUUM_WORD = {
   docked: 'Docked', cleaning: 'Cleaning', returning: 'Heading back', paused: 'Paused',
   error: 'Needs a hand', idle: 'Idle', unavailable: 'Offline',
@@ -177,7 +171,9 @@ function levelOf(e) {
   return e.dimmable && typeof b === 'number' ? Math.max(1, Math.round((b / 255) * 100)) : null;
 }
 
-function tile(e, area, wide) {
+/* Exported so tools/design/shot.mjs can photograph real tiles with real
+   glyphs and real hues, rather than a copy of this markup that drifts. */
+export function tile(e, area, wide) {
   const l = live(e);
   const dead = l.state === 'unavailable';
   const action = e.domain === 'script' || e.domain === 'scene';
