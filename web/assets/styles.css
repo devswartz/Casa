@@ -831,6 +831,23 @@ body[data-view="people"]{
 .leaflet-retina .leaflet-control-layers-toggle,
 .leaflet-default-icon-path{background-image:none!important}
 
+/* Leaflet draws every vector into one <svg> in the overlay pane and sizes it
+   with presentation ATTRIBUTES (width/height, plus a viewBox it moves as you
+   pan). A stylesheet beats a presentation attribute, so the global
+   `svg{width:1em;height:1em}` on line 49 was sizing that element too: the svg
+   carried width="480" height="360" and rendered in a 12x12 box, collapsing the
+   geofence circles, the accuracy halos, the day track and the stop dots into
+   an invisible smudge at the map origin.
+
+   `.leaflet-pane > svg` is Leaflet's own selector for that element, so this
+   stays right if a renderer ever moves pane. The child combinator is what
+   makes it safe: every marker here is a divIcon, so its icon <svg> sits
+   inside a <div> and keeps the 1em sizing that .people-mk b svg expects.
+   Measured in headless Chromium: 12x12 before, 480x360 after — identical to
+   the same page with the global rule removed entirely, while the nested
+   marker icon stayed 12x12 in both. */
+#people-map .leaflet-pane > svg{width:auto;height:auto}
+
 /* --- what is drawn on it ----------------------------------------------- */
 .people-icon{background:none;border:0}
 .people-mk{position:absolute;left:1px;top:0;width:32px;height:32px;border-radius:50%;
