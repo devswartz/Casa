@@ -53,3 +53,19 @@ docker compose logs -f api
 ```
 
 Backups: `/usr/local/bin/casa_backup.sh` at 04:25 daily (audit log, restore-tested).
+
+## Deploying
+
+```sh
+ssh root@192.168.12.151 'bash /opt/casa/scripts/deploy.sh'
+```
+
+`/opt/casa` is a **git checkout of this repo**, and deploying pulls. It used
+to be a tarball pushed over ssh, which silently overwrote anything the box
+had and the repo did not — that is how a week of Money work was lost on
+2026-11-28. The script refuses to run if the box has uncommitted changes or
+untracked source files, so that failure now stops the deploy instead of
+disappearing into it.
+
+Config and secrets live only on the box and are gitignored: `.env`,
+`.env.demo`, `.env.idp`, `config/*.yaml`, `secrets/`, `data/`.
