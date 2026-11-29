@@ -36,6 +36,8 @@ process.env.CASA_HA_TOKEN = '';
 
 const {
   People, loadPeople, haversineM, bearingOf, resolvePlace, shouldStore, thinTrack,
+  LocateLimiter, LOCATE_MESSAGE, LOCATE_SERVICE_PREFIX, fixesInVisit, locateServiceOk,
+  visitKind,
 } = await import('../dist/people.js');
 const { env } = await import('../dist/config.js');
 
@@ -1124,10 +1126,18 @@ test('a motionless phone at a boundary produces one visit, not twenty', () => {
    * Before hysteresis this exact input produced twenty visits in six and a
    * half minutes — each a real row, each closing and opening a stay, and the
    * day was unreadable. ENTER at the radius, LEAVE only past radius + margin.
+   *
+   * The geometry is DERIVED from the two constants rather than written out,
+   * because every place is now one radius (`CASA_PLACE_RADIUS_M`) and the
+   * literal 90/130/200 metres this test used to carry were three numbers
+   * that silently stopped meaning inside / in-the-margin / out the day that
+   * radius changed. What is under test is the hysteresis, not the arithmetic.
    */
   const { people, db } = store();
-  const inside = north(HOME, 90);
-  const outside = north(HOME, 130);
+  const R = env.placeRadiusM;
+  const M = env.locationExitMarginM;
+  const inside = north(HOME, Math.round(R * 0.6));
+  const outside = north(HOME, Math.round(R + M * 0.6));   // past R, inside R+M
   for (let i = 0; i < 20; i++) {
     const at = i % 2 ? outside : inside;
     people.ingest({ person: 'person_one', ts_ms: T0 + i * 70_000,
@@ -1139,8 +1149,8 @@ test('a motionless phone at a boundary produces one visit, not twenty', () => {
   assert.equal(visits.length, 1, `boundary jitter produced ${visits.length} visits`);
   assert.equal(visits[0].place_id, 'home');
 
-  // Past the margin is a real departure: 130 m is inside 100+50, 200 m is not.
-  const far = north(HOME, 200);
+  // Past the margin is a real departure: R+0.6M is inside R+M, R+M+50 is not.
+  const far = north(HOME, R + M + 50);
   people.ingest({ person: 'person_one', ts_ms: T0 + 40 * MIN,
     lat: far.lat, lon: far.lon, accuracy: 10, source: 'casa:ios' });
   const after = checkChain(db, 'person_one');
@@ -1336,25 +1346,48 @@ test('deleting a place puts the person back on an away visit, keeping the arriva
 });
 
 test('shrinking a radius past the current point behaves like a delete', () => {
+  /*
+   * A geofence can still change size — `upsertPlace` normalises every write
+   * to `CASA_PLACE_RADIUS_M`, so a row written under one value and saved
+   * again under another is exactly that — and when it does, the visits it
+   * resolved have to be reclassified. That reclassification is the subject
+   * here, and it is the expensive path: `reconcileAll` relabels and merges
+   * rows across the whole table.
+   *
+   * The caller no longer chooses, so the test moves the CONSTANT rather than
+   * passing a radius. That is not a trick to make an assertion pass: it is
+   * the only remaining way a place's size changes, and this is what it looks
+   * like when it does. Restored at the end, because `env` is shared.
+   */
   const { people, db } = store();
-  // Anchored to now: see `recent`.
-  const base = recent(25);
-  const near = north(HOME, 300);
-  const src = 'casa:ios';
-  people.upsertPlace({ id: 'home', name: 'Home', lat: HOME.lat, lon: HOME.lon, radius_m: 400 });
-  people.ingest({ person: 'person_one', ts_ms: base, lat: near.lat, lon: near.lon, source: src });
-  people.ingest({ person: 'person_one', ts_ms: base + 20 * MIN, lat: near.lat, lon: near.lon, source: src });
-  assert.equal(people.one('person_one').place_id, 'home');
+  const was = env.placeRadiusM;
+  try {
+    // Anchored to now: see `recent`.
+    const base = recent(25);
+    const near = north(HOME, 300);
+    const src = 'casa:ios';
+    env.placeRadiusM = 400;
+    people.upsertPlace({ id: 'home', name: 'Home', lat: HOME.lat, lon: HOME.lon });
+    people.ingest({ person: 'person_one', ts_ms: base, lat: near.lat, lon: near.lon, source: src });
+    people.ingest({ person: 'person_one', ts_ms: base + 20 * MIN, lat: near.lat, lon: near.lon, source: src });
+    assert.equal(people.one('person_one').place_id, 'home');
 
-  people.upsertPlace({ id: 'home', name: 'Home', lat: HOME.lat, lon: HOME.lon, radius_m: 100 });
-  assert.equal(people.one('person_one').place_id, null);
-  assert.equal(people.one('person_one').since_ms, base, 'he did not move, so the arrival stands');
-  checkChain(db, 'person_one');
+    env.placeRadiusM = 100;
+    people.upsertPlace({ id: 'home', name: 'Home', lat: HOME.lat, lon: HOME.lon });
+    assert.equal(people.places().find((p) => p.id === 'home').radius_m, 100,
+      'the save is what normalises a row — not a migration');
+    assert.equal(people.one('person_one').place_id, null);
+    assert.equal(people.one('person_one').since_ms, base, 'he did not move, so the arrival stands');
+    checkChain(db, 'person_one');
 
-  people.upsertPlace({ id: 'home', name: 'Home', lat: HOME.lat, lon: HOME.lon, radius_m: 400 });
-  assert.equal(people.one('person_one').place_id, 'home');
-  assert.equal(people.one('person_one').since_ms, base);
-  checkChain(db, 'person_one');
+    env.placeRadiusM = 400;
+    people.upsertPlace({ id: 'home', name: 'Home', lat: HOME.lat, lon: HOME.lon });
+    assert.equal(people.one('person_one').place_id, 'home');
+    assert.equal(people.one('person_one').since_ms, base);
+    checkChain(db, 'person_one');
+  } finally {
+    env.placeRadiusM = was;
+  }
 });
 
 test('a failed derivation takes the point row with it', () => {
@@ -1934,4 +1967,313 @@ test('a cold boot seeds zones once HA\'s cache arrives, not before', async () =>
   assert.equal(rows[0].ha_zone, 'zone.home');
   assert.equal(rows[0].radius_m, 100);
   people.stop();
+});
+
+/* ===========================================================================
+ * STAYS, JOURNEYS AND HOLES — derived on read.
+ *
+ * This is the part of the feature that can silently become a lie, so it is
+ * tested both ways round. The rule that matters is NOT "an away row is a
+ * trip": it is "an away row with fixes that MOVED is a trip". The inverse
+ * once cost ten days of real history, merged into a single open away row 238
+ * hours long for somebody who slept at home every one of those nights.
+ * ======================================================================== */
+
+/** A visit row, as `toVisit` shapes one. */
+const vis = (over = {}) => ({
+  id: 1, person: 'person_one', place_id: null, place_name: 'Away',
+  arrived_ms: T0, left_ms: T0 + 30 * MIN, minutes: 30,
+  lat: HOME.lat, lon: HOME.lon, gap: false,
+  last_place_id: null, last_place_name: null, kind: 'stay', ...over,
+});
+/** A fix inside that row, `m` metres north of HOME. */
+const fix = (atMin, m) => ({ ts: T0 + atMin * MIN, ...north(HOME, m), accuracy: 10 });
+
+test('A SILENCE IS NEVER A JOURNEY — a gap row cannot be promoted, ever', () => {
+  // Whatever its duration, and whatever is handed to it as evidence. The
+  // store writes a hole with lat/lon NULL deliberately, so BOTH guards are
+  // asserted: the flag, and the missing position.
+  for (const minutes of [1, 30, 240, 14_280 /* 238 hours, the real bug */]) {
+    const hole = vis({
+      gap: true, lat: null, lon: null, place_id: null,
+      left_ms: T0 + minutes * MIN, minutes,
+    });
+    assert.equal(visitKind(hole, []), 'gap', `${minutes} min of silence`);
+    // Even with two far-apart fixes wrongly attributed to it.
+    assert.equal(visitKind(hole, [fix(0, 0), fix(20, 5000)]), 'gap',
+      `${minutes} min of silence, with fixes handed to it`);
+  }
+});
+
+test('a row with no coordinates is never a journey, gap flag or not', () => {
+  // The structural guard, independent of the flag: nothing without a position
+  // is evidence of travel.
+  const nowhere = vis({ lat: null, lon: null, gap: false });
+  assert.equal(visitKind(nowhere, [fix(0, 0), fix(20, 5000)]), 'stay');
+  assert.notEqual(visitKind(nowhere, [fix(0, 0), fix(20, 5000)]), 'journey');
+});
+
+test('a named place is a stay, however far its fixes wandered', () => {
+  const stay = vis({ place_id: 'home', place_name: 'Home' });
+  assert.equal(visitKind(stay, [fix(0, 0), fix(20, 9000)]), 'stay');
+});
+
+test('an away row is promoted only on fixes that moved', () => {
+  // One fix is not two points, so there is no distance to measure.
+  assert.equal(visitKind(vis(), [fix(0, 0)]), 'stay', 'one fix');
+  assert.equal(visitKind(vis(), []), 'stay', 'no fixes at all');
+  // Two fixes that stayed inside one place radius: a phone drifting in a car
+  // park is not a drive.
+  assert.equal(visitKind(vis(), [fix(0, 0), fix(20, env.placeRadiusM - 20)]), 'stay',
+    'inside one radius');
+  // Two fixes 3 km apart: travel, evidenced.
+  assert.equal(visitKind(vis(), [fix(0, 0), fix(20, 3000)]), 'journey');
+  // Exactly AT the radius is not past it — the threshold is strict, on the
+  // side that under-claims.
+  assert.equal(visitKind(vis(), [fix(0, 0), fix(20, env.placeRadiusM)]), 'stay', 'at the radius');
+});
+
+test('the journey threshold is the one place radius, not a second number', () => {
+  const pts = [fix(0, 0), fix(20, 300)];
+  assert.equal(visitKind(vis(), pts, 150), 'journey');
+  assert.equal(visitKind(vis(), pts, 400), 'stay');
+});
+
+test('fixesIn takes the row window, and an open row runs to now', () => {
+  const track = [fix(-10, 10), fix(5, 20), fix(25, 30), fix(45, 40)];
+  const closed = vis({ arrived_ms: T0, left_ms: T0 + 30 * MIN });
+  assert.deepEqual(fixesInVisit(track, closed, T0 + 60 * MIN).map((t) => t.ts),
+    [T0 + 5 * MIN, T0 + 25 * MIN]);
+  const open = vis({ arrived_ms: T0, left_ms: null });
+  assert.equal(fixesInVisit(track, open, T0 + 60 * MIN).length, 3);
+  // A coordinate-less point is not evidence and never counts as a fix.
+  assert.equal(fixesInVisit([{ ts: T0 + MIN, lat: null, lon: null }], open, T0 + MIN).length, 0);
+});
+
+test('timeline labels every row, and the day reads as stays and journeys', () => {
+  const { people } = store();
+  // home → away → work → away → home, the same walk the chain test uses.
+  walkTheDay(people);
+  const day = people.timeline('person_one', '2026-11-20', 'UTC');
+  /*
+   * The whole point of the shape: the two away stretches are JOURNEYS,
+   * because their fixes moved three kilometres, and the three place rows are
+   * stays. That is the day Devon asked for — Home · To Work · Work · To Home
+   * — and it is derived, with no table behind it.
+   */
+  assert.deepEqual(day.visits.map((v) => v.kind),
+    ['stay', 'journey', 'stay', 'journey', 'stay']);
+  for (const v of day.visits) {
+    assert.ok(['stay', 'journey', 'gap'].includes(v.kind), `kind was ${v.kind}`);
+    if (v.place_id) assert.equal(v.kind, 'stay', 'a place is never a trip');
+  }
+});
+
+test('a day of holes labels every hole a hole and promotes none of them', () => {
+  const { people } = store();
+  const src = 'casa:ios';
+  const far = north(HOME, 5000);
+  // Two sightings three days apart, in two very different places. Everything
+  // between them is silence, which the store writes as holes — and not one of
+  // them may become a trip, however far apart the sightings were.
+  people.ingest({ person: 'person_one', ts_ms: T0, lat: HOME.lat, lon: HOME.lon, source: src });
+  people.ingest({ person: 'person_one', ts_ms: T0 + 6 * HOUR, lat: far.lat, lon: far.lon, source: src });
+  people.ingest({ person: 'person_one', ts_ms: T0 + 20 * HOUR, lat: HOME.lat, lon: HOME.lon, source: src });
+  const day = people.timeline('person_one', '2026-11-20', 'UTC');
+  const holes = day.visits.filter((v) => v.gap);
+  assert.ok(holes.length >= 1, 'the silences should have produced holes');
+  for (const h of holes) {
+    assert.equal(h.kind, 'gap');
+    assert.equal(h.lat, null, 'a hole has no position, and that is what protects it');
+  }
+  assert.equal(day.visits.filter((v) => v.kind === 'journey' && v.gap).length, 0);
+});
+
+/* ===========================================================================
+ * ONE RADIUS
+ * ======================================================================== */
+
+test('every place written through upsertPlace comes back at the one radius', () => {
+  const { people } = store({ seedPlaces: false });
+  for (const asked of [undefined, 25, 100, 400, 20_000]) {
+    const saved = people.upsertPlace({
+      name: `P${asked}`, lat: HOME.lat, lon: HOME.lon, radius_m: asked,
+    });
+    assert.equal(saved.radius_m, env.placeRadiusM,
+      `a caller asking for ${asked} got ${saved.radius_m}`);
+  }
+  // And again on an edit, which is the path an existing oversized row takes.
+  const edited = people.upsertPlace({
+    id: 'p400', name: 'P400', lat: HOME.lat, lon: HOME.lon, radius_m: 9999,
+  });
+  assert.equal(edited.radius_m, env.placeRadiusM);
+});
+
+/* ===========================================================================
+ * ASKING A PHONE TO REPORT
+ *
+ * NOT ONE REAL SERVICE CALL anywhere in here: the default fake upstream
+ * throws if anything reaches `callService`, and the suites that expect a call
+ * use the recording fake, which touches nothing. Hard rule 2, and this is the
+ * route that makes it tempting.
+ * ======================================================================== */
+
+const ROSTER_LOCATE = [
+  { key: 'person_one', name: 'Person One', ha_person: 'person.person_one',
+    trackers: ['device_tracker.person_one_phone'],
+    locate: 'notify.mobile_app_person_one_iphone', visible_to: ['admin', 'member'] },
+  { key: 'person_two', name: 'Person Two', ha_person: 'person.person_two',
+    trackers: ['device_tracker.person_two_phone'], locate: null,
+    visible_to: ['admin', 'member'] },
+  // No ha_person and no locate: the collar.
+  { key: 'pet', name: 'Pet', trackers: ['device_tracker.pet_collar'],
+    visible_to: ['admin', 'member'] },
+];
+
+test('kind is tracker exactly when there is no person entity, and locate is a boolean', () => {
+  const { people } = store({ roster: ROSTER_LOCATE, ha: fakeHa({ record: true }) });
+  const by = new Map(people.live().map((p) => [p.key, p]));
+  assert.equal(by.get('person_one').kind, 'person');
+  assert.equal(by.get('person_two').kind, 'person');
+  assert.equal(by.get('pet').kind, 'tracker');
+  // A boolean, never the service name: nothing in the browser ever learns
+  // what HA calls anybody's phone.
+  assert.equal(by.get('person_one').locate, true);
+  assert.equal(by.get('person_two').locate, false);
+  assert.equal(by.get('pet').locate, false);
+  for (const p of people.live()) {
+    assert.equal(typeof p.locate, 'boolean');
+    assert.ok(!JSON.stringify(p).includes('notify.'), `${p.key} leaked a service name`);
+  }
+});
+
+test('a locate value that is not a mobile_app notify service fails the config', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'casa-locate-'));
+  dirs.push(dir);
+  const write = (locate) => {
+    const f = join(dir, 'people.yaml');
+    writeFileSync(f, `people:\n  - key: a\n    name: A\n    trackers: [device_tracker.a]\n`
+      + `    visible_to: [admin]\n    locate: ${locate}\n`);
+    return f;
+  };
+  // The shapes somebody would actually reach for, and the shapes an attacker
+  // would. None of them boots.
+  for (const bad of ['lock.front_door', 'notify.persistent_notification', 'script.anything',
+    '"notify.mobile_app_x; lock.unlock"', '"notify.mobile_app_"', '"NOTIFY.MOBILE_APP_X"',
+    '"../notify.mobile_app_x"', '12']) {
+    assert.throws(() => loadPeople(write(bad)), /locate must be a notify\.mobile_app_/,
+      `${bad} was accepted`);
+  }
+  // Absent and null both mean "nothing to ask", and both are fine.
+  assert.equal(loadPeople(write('null'))[0].locate, null);
+  assert.equal(loadPeople(write('notify.mobile_app_someones_iphone'))[0].locate,
+    'notify.mobile_app_someones_iphone');
+  // And the predicate the route leans on agrees, on its own.
+  assert.equal(locateServiceOk('notify.mobile_app_x'), true);
+  assert.equal(locateServiceOk('notify.mobile_app_'), false);
+  assert.equal(locateServiceOk('lock.front_door'), false);
+  assert.equal(locateServiceOk(null), false);
+  assert.equal(locateServiceOk(undefined), false);
+  assert.ok(LOCATE_SERVICE_PREFIX.startsWith('notify.'));
+});
+
+test('requestLocation calls the configured notify service, and only that', async () => {
+  const ha = fakeHa({ record: true });
+  const { people } = store({ roster: ROSTER_LOCATE, ha });
+  const r = await people.requestLocation('person_one');
+  assert.equal(r.ok, true);
+  assert.equal(ha.calls.length, 1);
+  // notify.mobile_app_x → domain `notify`, service `mobile_app_x`.
+  assert.deepEqual(ha.calls[0], {
+    domain: 'notify',
+    service: 'mobile_app_person_one_iphone',
+    data: { message: LOCATE_MESSAGE },
+  });
+  assert.equal(LOCATE_MESSAGE, 'request_location_update');
+  // Nothing actuable is reachable through it, and nothing names an entity.
+  assert.ok(!JSON.stringify(ha.calls[0]).includes('entity_id'));
+  assert.ok(!/^(lock|cover|alarm_control_panel|switch|script)$/.test(ha.calls[0].domain));
+});
+
+test('a member with no locate channel is refused, and NOTHING is called', async () => {
+  const ha = fakeHa({ record: true });
+  const { people } = store({ roster: ROSTER_LOCATE, ha });
+  for (const key of ['person_two', 'pet', 'nobody']) {
+    const r = await people.requestLocation(key);
+    assert.equal(r.ok, false, key);
+    assert.equal(r.reason, 'no_channel', key);
+  }
+  assert.equal(ha.calls.length, 0, 'a refusal must not reach the upstream');
+});
+
+test('a locate service that is not notify.mobile_app_* is refused at the call site too', async () => {
+  // The belt to loadPeople's braces: a store built by hand, or a config that
+  // changed under a running process, must still not produce the call.
+  const ha = fakeHa({ record: true });
+  const { people } = store({
+    ha,
+    roster: [{ key: 'a', name: 'A', ha_person: 'person.a', trackers: ['device_tracker.a'],
+      locate: 'lock.front_door', visible_to: ['admin'] }],
+  });
+  const r = await people.requestLocation('a');
+  assert.equal(r.ok, false);
+  assert.equal(r.reason, 'refused');
+  assert.equal(ha.calls.length, 0, 'IT CALLED A LOCK');
+  // And the boolean the API hands the browser says there is nothing to ask.
+  assert.equal(people.live()[0].locate, false);
+});
+
+test('the rate limiter: a floor per phone, a floor per household, a cap per hour', () => {
+  // 60 s per phone, 20 s across the household, 3/hour here so the cap is
+  // reachable without a loop of twenty.
+  const lim = new LocateLimiter(60, 20, 3);
+  const t = 1_700_000_000_000;
+
+  // First ask: allowed, and it reports when the next one may happen.
+  const a = lim.check('one', t);
+  assert.equal(a.ok, true);
+  assert.equal(a.next_allowed_ms, t + 60_000);
+  lim.took('one', t);
+
+  // The SAME phone, inside its own minute: refused, with a time.
+  const again = lim.check('one', t + 30_000);
+  assert.equal(again.ok, false);
+  assert.equal(again.reason, 'rate_limited');
+  assert.equal(again.next_allowed_ms, t + 60_000);
+
+  // A DIFFERENT phone, one second later: refused by the household floor,
+  // which the per-phone floor alone would have allowed. This is the case a
+  // single limit misses — a fast thumb down a list of three.
+  const other = lim.check('two', t + 1_000);
+  assert.equal(other.ok, false);
+  assert.equal(other.next_allowed_ms, t + 20_000);
+  // Past the household floor, it goes through.
+  assert.equal(lim.check('two', t + 21_000).ok, true);
+
+  // A CHECK THAT IS NOT TAKEN SPENDS NOTHING — a request that dies on a
+  // prefix check or an upstream refusal must not cost anybody their budget.
+  assert.equal(lim.usedThisHour('two', t + 21_000), 0);
+
+  // The hourly cap, counted over a ROLLING hour rather than a bucket.
+  lim.took('one', t + 10 * 60_000);
+  lim.took('one', t + 20 * 60_000);
+  assert.equal(lim.usedThisHour('one', t + 20 * 60_000), 3);
+  const capped = lim.check('one', t + 30 * 60_000);
+  assert.equal(capped.ok, false);
+  assert.equal(capped.reason, 'rate_limited');
+  // The next slot is when the OLDEST of the three falls out of the window.
+  assert.equal(capped.next_allowed_ms, t + 3_600_000);
+  assert.equal(lim.check('one', t + 3_600_001).ok, true, 'the window never empties');
+});
+
+test('a rate-limited request makes no call at all', async () => {
+  const ha = fakeHa({ record: true });
+  const { people } = store({ roster: ROSTER_LOCATE, ha });
+  const t = Date.now();
+  assert.equal((await people.requestLocation('person_one', t)).ok, true);
+  const second = await people.requestLocation('person_one', t + 1_000);
+  assert.equal(second.ok, false);
+  assert.equal(second.reason, 'rate_limited');
+  assert.ok(second.next_allowed_ms > t);
+  assert.equal(ha.calls.length, 1, 'the refused request still reached the upstream');
 });

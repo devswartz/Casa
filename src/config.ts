@@ -259,6 +259,41 @@ export const env = {
   /** A place visit shorter than this, between two stays at the SAME place, is
    *  GPS noise rather than a trip, and is folded back into them. */
   locationMinDwellSec: num(process.env.CASA_LOCATION_MIN_DWELL_SEC, 180),
+  /**
+   * The ONE radius every place casa keeps is, applied on every write.
+   *
+   * 150 m is the smallest circle that reliably contains a building *and the
+   * parking lot you arrive in*, which is what "being at the gym" means to a
+   * person; with `locationExitMarginM` on top of it, it does not flap when a
+   * parked phone's fix drifts. The interface never shows this number, never
+   * offers it and never prints it in feet — see docs/design/map/proposal.md §4.
+   *
+   * Deliberately NOT a migration: existing rows keep the radius they have
+   * until somebody edits them, because silently resizing a geofence a person
+   * is relying on is a change they never asked for and cannot see.
+   *
+   * It is also the distance threshold a journey has to clear — travel means
+   * ending up further from where you started than a place is wide — so there
+   * is one number rather than two that drift.
+   */
+  placeRadiusM: num(process.env.CASA_PLACE_RADIUS_M, 150),
+
+  /*
+   * Asking a phone to report its position. See docs/design/map/plan.md §4c.
+   *
+   * Three limits, all enforced server-side, because the browser's are a
+   * courtesy: a per-phone floor so one row cannot be hammered, a household
+   * floor so a fast thumb down a list cannot fan out, and an hourly cap so a
+   * loop that gets past both still cannot run all day. There is deliberately
+   * no timer anywhere — casa must never poke anybody's phone in the
+   * background, so every one of these is an answer to a tap.
+   */
+  /** Per phone: no second request inside this. */
+  locateMinSec: num(process.env.CASA_LOCATE_MIN_SEC, 60),
+  /** Across the whole household: no two requests inside this. */
+  locateHouseholdMinSec: num(process.env.CASA_LOCATE_HOUSEHOLD_MIN_SEC, 20),
+  /** Per phone, per rolling hour. */
+  locateMaxPerHour: num(process.env.CASA_LOCATE_MAX_PER_HOUR, 20),
 
   // Map tiles, fetched through our own proxy so the tile host sees casa's IP
   // and a viewport — never a browser, a session or a person.

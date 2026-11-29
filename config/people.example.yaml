@@ -21,6 +21,22 @@ people:
       - device_tracker.person_one_phone    # the GPS one
     battery: sensor.person_one_phone_battery_level
     geocode: sensor.person_one_phone_geocoded_location
+    # The notify service that ASKS THIS PHONE TO REPORT ITS POSITION, when
+    # the Map tab's `Ask` is tapped. It is the only HA service casa calls
+    # besides the default-off presence push, and this line is the whole
+    # allowlist: the member key in the URL selects an entry here, a request
+    # body naming a service is not read by anything, and the value is checked
+    # against a `notify.mobile_app_` prefix before the call — a value that
+    # does not match fails the boot rather than becoming a call nobody meant.
+    #
+    # A `notify.mobile_app_*` push cannot actuate anything in the house; it
+    # asks a phone for its own position and nothing else is ever sent with it.
+    # Leave it out, or say null, for anyone who should not be asked.
+    #
+    # Rate limits are server-side and not configured here: 60 s per phone,
+    # 20 s across the household, 20 per phone per hour. There is NO timer —
+    # every request is the answer to a tap.
+    locate: notify.mobile_app_person_one_iphone
     # Who may see this person at all, by role. Symmetric by default.
     visible_to: [admin, member]
 
@@ -35,6 +51,7 @@ people:
     # arrive for free when casa's own app becomes the collector.
     battery: null
     geocode: null
+    locate: notify.mobile_app_person_two_iphone
     visible_to: [admin, member]
 
   # Not everyone on a family map carries a phone. A pet tracker is an ordinary
@@ -51,6 +68,9 @@ people:
   #  - **charging is its own binary_sensor**, named here. `on` becomes the word
   #    "charging"; `off` reports nothing, because the badge only ever says
   #    charging and a false reads the same as no reading.
+  #  - **no `locate`.** There is no companion app behind a collar, so there is
+  #    nothing to ask. The API answers `locate: false` for it, and the UI
+  #    offers no button — and no sentence about the absent button either.
   #
   # Everything else is identical: it is named in `trackers`, it produces real
   # fixes, and the same stay derivation applies. A tracker that parks its GPS
@@ -62,4 +82,5 @@ people:
     battery: sensor.pet_collar_battery
     charging: binary_sensor.pet_collar_charging
     geocode: null
+    locate: null
     visible_to: [admin, member]

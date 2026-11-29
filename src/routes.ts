@@ -972,6 +972,72 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
     },
   );
 
+  /*
+   * ASK ONE PHONE TO REPORT ITS OWN POSITION.
+   *
+   * The only outbound action the Map tab has, and the one place casa WRITES
+   * to Home Assistant outside the default-off presence push. Hard rule 1 in
+   * docs/design/people.md — "no code path may call any other HA service" —
+   * is amended by exactly this one service family, with the argument written
+   * down beside the allowlist in people.ts (`LOCATE_SERVICE_PREFIX`): a
+   * `notify.mobile_app_*` push cannot actuate anything in the house, it asks
+   * a phone to report its own position, and it is reachable only through an
+   * allowlist built from config. Signed off by Devon, 2026-11-29, on
+   * docs/design/map/proposal.md §7. Nothing else may be added here.
+   *
+   *   202  { asked: true, next_allowed_ms }
+   *   429  { error: 'rate_limited', next_allowed_ms }
+   *   404  not a member you may see, or no locate channel for them
+   *
+   * 202 and not the fix: the phone answers asynchronously through HA's normal
+   * state path, so this must not block and must not pretend.
+   *
+   * The REQUEST BODY IS NOT READ. The member key in the URL selects a service
+   * name out of config/people.yaml and nothing else does — the same reasoning
+   * as /ingest/location taking the person key from the session.
+   */
+  app.post<{ Params: { key: string } }>('/api/v1/people/:key/locate', async (req, reply) => {
+    const p = gate(req, reply, 'people');
+    if (!p) return;
+    const key = req.params.key;
+    if (!maySeePerson(p, key)) return notFound(reply);
+    const r = await people.requestLocation(key);
+    /*
+     * Audited, but not per-request-flood. A refusal is rare and is always
+     * worth a line; an allowed request is routine, so one line carries the
+     * running hourly count for that phone rather than a line per tap — the
+     * same reasoning that keeps routine /ingest/location out of the log.
+     */
+    const base = {
+      user: p.user, role: p.role, device: p.device, source: 'ui' as const,
+      method: 'POST /api/v1/people/:key/locate', target: key,
+    };
+    if (!r.ok) {
+      audit.log({
+        ...base,
+        decision: 'deny',
+        reason: r.reason === 'rate_limited' ? 'rate limited'
+          : r.reason === 'no_channel' ? 'no locate channel configured'
+            : r.detail ?? 'refused',
+      });
+      /* A phone that cannot be asked is a 404, the same shape as a member you
+         may not see: there is no affordance for it in the UI, so a caller
+         reaching it is asking about something that does not exist for them.
+         A misconfigured service is the same answer on purpose — the reason is
+         in the audit line and the log, not in the response. */
+      if (r.reason === 'rate_limited') {
+        return reply.code(429).send({ error: 'rate_limited', next_allowed_ms: r.next_allowed_ms });
+      }
+      return notFound(reply);
+    }
+    audit.log({
+      ...base,
+      params: { asked_this_hour: people.locateUsed(key) },
+      decision: 'allow',
+    });
+    return reply.code(202).send({ asked: true, next_allowed_ms: r.next_allowed_ms });
+  });
+
   // ------------------------------------------------------------- places ----
   app.get('/api/v1/places', async (req, reply) => {
     const p = gate(req, reply, 'people');

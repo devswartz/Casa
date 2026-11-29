@@ -58,6 +58,20 @@ export interface PersonConfig {
    */
   charging?: string | null;
   geocode?: string | null;
+  /**
+   * The notify service that asks THIS member's phone to report its position,
+   * or null/absent when there is nothing to ask.
+   *
+   * It is config rather than inference for two reasons. The browser must
+   * never name an HA service — it only ever sees the boolean `locate` on
+   * PersonLive — and the resolved string is prefix-checked against
+   * `LOCATE_SERVICE_PREFIX` before any call, so this field is an allowlist
+   * built by hand and not a parameter.
+   *
+   * Absent for the dog's collar: there is no phone behind it, nothing can be
+   * asked, and the UI offers no button and no sentence about the missing one.
+   */
+  locate?: string | null;
   visible_to: string[];
 }
 
@@ -99,6 +113,24 @@ export interface Visit {
    */
   last_place_id: string | null;
   last_place_name: string | null;
+  /**
+   * What this row IS, derived on read from the row plus the day's own track.
+   * Nothing is stored and there is no migration — see docs/design/map/
+   * proposal.md §6a for the long argument and plan.md §4e for the short one.
+   *
+   *   'gap'      the store's hole: no fixes at all for longer than the
+   *              two-hour fuse. It carries lat/lon NULL on purpose, so a row
+   *              with no coordinates can never be promoted. Structural, not a
+   *              threshold — a SILENCE IS NEVER A JOURNEY, and the inverse of
+   *              that rule once collapsed ten days of real history into one
+   *              238-hour row.
+   *   'stay'     a named place; or somewhere unnamed they did not leave.
+   *   'journey'  an away row with at least two fixes in it whose first and
+   *              last are more than one place radius apart. Travel has to be
+   *              evidenced by fixes that MOVED; an interval alone never
+   *              promotes anything.
+   */
+  kind: 'stay' | 'journey' | 'gap';
 }
 
 export interface TrackPoint {
@@ -138,6 +170,24 @@ export interface PersonLive {
    */
   gap: boolean;
   source: string | null;
+  /**
+   * A person, or a thing with a tracker on it.
+   *
+   * Derived from the absence of `ha_person`, which is the one field that is
+   * already documented as "the dog's collar has no person entity and never
+   * will". The browser draws a tracker as a different SHAPE, and it must not
+   * sniff this from the name, the battery entity's suffix or the source
+   * string — all three are guesses that break the day somebody adds a second
+   * tracker.
+   */
+  kind: 'person' | 'tracker';
+  /**
+   * Whether this member has a phone that can be asked to report.
+   *
+   * A boolean, never the service name: nothing in the browser ever learns
+   * what HA calls anybody's phone.
+   */
+  locate: boolean;
 }
 
 export interface IngestPoint {
@@ -355,6 +405,161 @@ export function thinTrack(points: TrackPoint[], max: number): TrackPoint[] {
   return [...keep].sort((a, b) => a - b).map((i) => points[i]!);
 }
 
+/* ------------------------------------------------------- stays & journeys ---
+ *
+ * Derived on read. Nothing below writes anything, there is no table and there
+ * is no migration — the long argument is docs/design/map/proposal.md §6a; the
+ * short one is that a journey holds no fact of its own (its endpoints and
+ * duration ARE the away row, its route is the slice of the day's track the
+ * timeline response already carries), and the visit machine deletes and
+ * rewrites rows in four places, every one of which would need a journey
+ * fix-up.
+ */
+
+/** The row's own window, with an open row running to `now`. */
+const visitWindow = (v: Pick<Visit, 'arrived_ms' | 'left_ms'>, nowMs: number):
+{ from: number; to: number } => ({
+  from: v.arrived_ms,
+  to: v.left_ms ?? nowMs,
+});
+
+/**
+ * The fixes that fall inside one timeline row.
+ *
+ * Coordinate-less points are dropped here rather than relied on being absent:
+ * the one input that must never produce a journey is a row the phone said
+ * nothing inside, and a point with no position is not evidence of movement.
+ */
+export function fixesInVisit(
+  track: readonly TrackPoint[],
+  v: Pick<Visit, 'arrived_ms' | 'left_ms'>,
+  nowMs = Date.now(),
+): TrackPoint[] {
+  const { from, to } = visitWindow(v, nowMs);
+  return (track ?? []).filter(
+    (t) => t != null && t.lat != null && t.lon != null && t.ts >= from && t.ts <= to,
+  );
+}
+
+/**
+ * WHAT A TIMELINE ROW IS. Three answers, decided in this order.
+ *
+ * Read the order as the safety argument, because it is one:
+ *
+ *  1. A GAP IS NEVER A JOURNEY, and that is STRUCTURAL rather than a
+ *     threshold. The store writes a hole with `lat`/`lon` NULL deliberately —
+ *     "a hole has no position" — so a row with no coordinates cannot be
+ *     promoted however long it lasted. Both guards are here on purpose: the
+ *     `gap` flag, and the absence of coordinates. Treating a silence as
+ *     travel is the bug that once merged ten days of real history into a
+ *     single open away row 238 hours long, about somebody who slept at home
+ *     every one of those nights.
+ *  2. A named place is a stay. Nothing about a place is ever a trip.
+ *  3. An away row is promoted ONLY on the strength of fixes that moved: at
+ *     least two of them, more than one place radius apart end to end. An
+ *     interval on its own promotes nothing, ever. If anyone "simplifies" this
+ *     into "an away row is a trip", the 238-hour bug is back in a new
+ *     costume.
+ *
+ * The threshold reuses the one place radius rather than inventing a second
+ * number: travel means ending up further from where you started than a place
+ * is wide.
+ */
+export function visitKind(
+  v: Pick<Visit, 'gap' | 'place_id' | 'lat' | 'lon'>,
+  pts: readonly Pick<TrackPoint, 'lat' | 'lon'>[],
+  radiusM = env.placeRadiusM,
+): Visit['kind'] {
+  if (v.gap) return 'gap';
+  if (v.place_id != null) return 'stay';
+  /* No position on the row at all. It is not a hole — only the store gets to
+     say that — but it is certainly not evidence of travel, so it falls
+     through to the safe answer rather than being promoted. */
+  if (v.lat == null || v.lon == null) return 'stay';
+  if (pts.length < 2) return 'stay';
+  const a = pts[0]!;
+  const b = pts[pts.length - 1]!;
+  return haversineM(a.lat, a.lon, b.lat, b.lon) > radiusM ? 'journey' : 'stay';
+}
+
+/* ------------------------------------------------- asking a phone to report -
+ *
+ * casa had NO rate limiting anywhere before this, so there is no helper to
+ * reuse and this is written to be read.
+ */
+
+export interface LocateVerdict {
+  /** True only when a call should actually be made. */
+  ok: boolean;
+  /** When this phone may be asked again. Always present, allowed or not. */
+  next_allowed_ms: number;
+  /** Why not, when not. */
+  reason?: 'rate_limited';
+}
+
+/**
+ * Three limits, and the reason there are three rather than one.
+ *
+ * A per-phone floor stops one row being hammered. A household floor stops a
+ * fast thumb down a list of three fanning out into three pushes in a second —
+ * which the per-phone floor alone would happily allow. An hourly cap stops
+ * anything that gets past both from running all day. Every one of them is an
+ * answer to a tap: THERE IS NO TIMER, and nothing may add one. casa must not
+ * poke anybody's phone in the background.
+ *
+ * In memory on purpose. A restart forgets, which is the right failure
+ * direction for a limiter whose job is to damp a human thumb rather than to
+ * enforce a quota — and persisting it would mean a schema and a migration for
+ * a number that is meaningless an hour later.
+ */
+export class LocateLimiter {
+  /** Last allowed request per member key. */
+  private readonly last = new Map<string, number>();
+  /** Allowed request timestamps per member key, within the last hour. */
+  private readonly hour = new Map<string, number[]>();
+  /** Last allowed request to anybody. */
+  private lastAny = 0;
+
+  constructor(
+    private readonly perSec = env.locateMinSec,
+    private readonly householdSec = env.locateHouseholdMinSec,
+    private readonly maxPerHour = env.locateMaxPerHour,
+  ) {}
+
+  /**
+   * May this phone be asked right now? Does NOT consume the slot — call
+   * `took()` once the call has actually been made, so a request that dies on
+   * a prefix check or an upstream refusal does not spend anybody's budget.
+   */
+  check(key: string, nowMs = Date.now()): LocateVerdict {
+    const perFloor = (this.last.get(key) ?? -Infinity) + this.perSec * 1000;
+    const anyFloor = this.lastAny === 0 ? -Infinity : this.lastAny + this.householdSec * 1000;
+    const recent = (this.hour.get(key) ?? []).filter((t) => nowMs - t < 3_600_000);
+    // At the cap, the next slot is when the OLDEST of the hour's requests
+    // falls out of the window — a rolling hour, not a bucket that empties.
+    const hourFloor = recent.length >= this.maxPerHour
+      ? (recent[0] ?? nowMs) + 3_600_000
+      : -Infinity;
+    const next = Math.max(perFloor, anyFloor, hourFloor);
+    if (next > nowMs) return { ok: false, next_allowed_ms: next, reason: 'rate_limited' };
+    return { ok: true, next_allowed_ms: nowMs + this.perSec * 1000 };
+  }
+
+  /** Record a request that really went out. */
+  took(key: string, nowMs = Date.now()): void {
+    this.last.set(key, nowMs);
+    this.lastAny = nowMs;
+    const recent = (this.hour.get(key) ?? []).filter((t) => nowMs - t < 3_600_000);
+    recent.push(nowMs);
+    this.hour.set(key, recent);
+  }
+
+  /** How many of this phone's hourly allowance are spent. For the audit. */
+  usedThisHour(key: string, nowMs = Date.now()): number {
+    return (this.hour.get(key) ?? []).filter((t) => nowMs - t < 3_600_000).length;
+  }
+}
+
 /** Slug for a place id: 'The Gym' → 'the-gym'. */
 function slug(name: string): string {
   const s = name.normalize('NFKD').replace(/[̀-ͯ]/g, '')
@@ -407,6 +612,34 @@ function dayRange(dayISO: string, tz: string): { start: number; end: number } {
 }
 
 /**
+ * THE ONLY HA SERVICE FAMILY THIS MODULE MAY CALL BESIDES `device_tracker/see`.
+ *
+ * Hard rule 1 in docs/design/people.md says no code path may call any other
+ * HA service, and the reason it exists is that a wrong arrival opens a garage
+ * door. This amends it by exactly one family and writes the argument down:
+ *
+ *   · a `notify.mobile_app_*` push CANNOT ACTUATE ANYTHING IN THE HOUSE. It
+ *     asks a phone to report its own position. There is no lock, no cover, no
+ *     alarm and no switch reachable through it.
+ *   · it is reachable only through an allowlist built from config/people.yaml
+ *     and checked against this prefix, so neither a request body nor a
+ *     mistyped config line can widen it. A request that names a service is
+ *     ignored outright; the key in the URL is the only thing that selects
+ *     anything.
+ *
+ * Signed off by Devon, 2026-11-29 ("Yes, build"), on the proposal that
+ * carries this argument — docs/design/map/proposal.md §7 and plan.md §4c.
+ * Do not widen it. A second family wants its own argument and its own yes.
+ */
+export const LOCATE_SERVICE_PREFIX = 'notify.mobile_app_';
+/** The one thing that is ever sent. Not a parameter: a constant. */
+export const LOCATE_MESSAGE = 'request_location_update';
+/** Is this string a service this module is allowed to call? */
+export const locateServiceOk = (s: unknown): s is string =>
+  typeof s === 'string' && s.startsWith(LOCATE_SERVICE_PREFIX)
+  && /^notify\.mobile_app_[a-z0-9_]+$/.test(s);
+
+/**
  * The mapping, from `config/people.yaml`.
  *
  * A missing file returns an empty list rather than throwing, the same way an
@@ -436,6 +669,13 @@ export function loadPeople(path = env.peoplePath): PersonConfig[] {
     }
     if (!Array.isArray(p?.visible_to) || p.visible_to.length === 0) {
       problems.push(`${where}: visible_to must list the roles that may see this person`);
+    }
+    /* The allowlist is this file, so a typo in it has to fail the boot rather
+       than become a service call nobody meant. Absent and null both mean
+       "nothing to ask" and are fine; anything else must be a mobile_app
+       notify service, spelled exactly. */
+    if (p?.locate !== undefined && p.locate !== null && !locateServiceOk(p.locate)) {
+      problems.push(`${where}: locate must be a ${LOCATE_SERVICE_PREFIX}* service, or null`);
     }
   }
   if (problems.length) {
@@ -522,6 +762,9 @@ export class People {
    */
   private backfilling = false;
   private queued: IngestPoint[] = [];
+
+  /** The three locate limits. In memory; see LocateLimiter. */
+  private readonly locateLimit = new LocateLimiter();
 
   constructor(
     dataDir: string,
@@ -789,8 +1032,20 @@ export class People {
     this.log(`people: seeded ${n} place(s) from HA zones`);
   }
 
-  upsertPlace(p: { id?: string; name: string; lat: number; lon: number; radius_m: number;
+  /**
+   * Write a place. EVERY place casa keeps is one radius across.
+   *
+   * `radius_m` is still on the input because the API still accepts and
+   * validates one, and this is the only write path — so normalising here is
+   * enough and there is deliberately NO migration. Existing rows keep the
+   * radius they have until somebody edits them: silently resizing a geofence
+   * a person is relying on is a change they never asked for and cannot see.
+   *
+   * Nothing on screen says the number. See docs/design/map/proposal.md §4.
+   */
+  upsertPlace(p: { id?: string; name: string; lat: number; lon: number; radius_m?: number;
     icon?: string | null }): Place {
+    const radius = env.placeRadiusM;
     const write = this.db.transaction((): string => {
       const now = Date.now();
       let id: string;
@@ -799,7 +1054,7 @@ export class People {
         if (!existing) throw new Error(`no such place: ${p.id}`);
         this.db.prepare(
           'UPDATE places SET name=?, lat=?, lon=?, radius_m=?, icon=?, updated_ms=? WHERE id=?',
-        ).run(p.name, p.lat, p.lon, p.radius_m, p.icon ?? existing.icon, now, p.id);
+        ).run(p.name, p.lat, p.lon, radius, p.icon ?? existing.icon, now, p.id);
         id = p.id;
       } else {
         // Collisions are real: "Work" for two people, or a place named after a
@@ -810,7 +1065,7 @@ export class People {
         this.db.prepare(
           `INSERT INTO places (id,name,lat,lon,radius_m,icon,ha_zone,created_ms,updated_ms)
            VALUES (?,?,?,?,?,?,NULL,?,?)`,
-        ).run(id, p.name, p.lat, p.lon, p.radius_m, p.icon ?? null, now, now);
+        ).run(id, p.name, p.lat, p.lon, radius, p.icon ?? null, now, now);
       }
       // Invalidate BEFORE reconciling: resolvePlace() below has to see the row
       // that was just written, and a stale cache here was how the first
@@ -868,7 +1123,7 @@ export class People {
    * stale "Away" in between. Agent B's route calls this; nothing outside this
    * module has to know that a place write moves visits.
    */
-  savePlace(p: { id?: string; name: string; lat: number; lon: number; radius_m: number;
+  savePlace(p: { id?: string; name: string; lat: number; lon: number; radius_m?: number;
     icon?: string | null }): { place: Place; people: PersonLive[] } {
     return { place: this.upsertPlace(p), people: this.live() };
   }
@@ -876,6 +1131,90 @@ export class People {
   /** `deletePlace` plus the fresh snapshot. See savePlace(). */
   removePlace(id: string): { deleted: boolean; people: PersonLive[] } {
     return { deleted: this.deletePlace(id), people: this.live() };
+  }
+
+  // ------------------------------------------- asking a phone to report ---
+
+  /**
+   * ASK ONE PHONE TO REPORT ITS OWN POSITION. The only outbound action the
+   * Map tab has, and the only HA write in this module besides the
+   * default-off `device_tracker/see` push.
+   *
+   * Everything that could go wrong with a route that calls a service is
+   * closed here rather than at the edge:
+   *
+   *  · THE SERVICE NAME COMES FROM CONFIG, selected by the member key, and
+   *    the resolved string is checked against `LOCATE_SERVICE_PREFIX` before
+   *    the call. There is no parameter for it. A request body that names a
+   *    service is not read by anything — the same reasoning as
+   *    `/ingest/location` taking the person key from the session rather than
+   *    the payload.
+   *  · THE MESSAGE IS A CONSTANT. `request_location_update` is what a
+   *    companion app answers; nothing else is ever sent, and no caller can
+   *    choose.
+   *  · IT RETURNS, IT DOES NOT WAIT. The phone answers asynchronously through
+   *    HA's normal state path, so this resolves as soon as the push is handed
+   *    over and never pretends to carry a position.
+   *
+   * A refusal spends nothing: the limiter's slot is only consumed once a call
+   * has really been made.
+   */
+  async requestLocation(key: string, nowMs = Date.now()): Promise<{
+    ok: boolean;
+    next_allowed_ms: number;
+    reason?: 'no_channel' | 'rate_limited' | 'refused';
+    /** Only ever filled for the audit log, and only on a refusal. */
+    detail?: string;
+  }> {
+    const cfg = this.byKey.get(key);
+    if (!cfg) return { ok: false, next_allowed_ms: nowMs, reason: 'no_channel' };
+    const service = cfg.locate ?? null;
+    /* Absent is the collar: nothing to ask, no button offered for it, and no
+       sentence about the absent button either. */
+    if (service === null) return { ok: false, next_allowed_ms: nowMs, reason: 'no_channel' };
+    /* The prefix check. `loadPeople` already refuses to boot on a bad value,
+       so reaching this is a config that changed under a running process or a
+       caller that built a store by hand — either way it stops here rather
+       than becoming a service call nobody meant. */
+    if (!locateServiceOk(service)) {
+      this.log(`people: refusing to call ${String(service)} — not a ${LOCATE_SERVICE_PREFIX}* service`);
+      return {
+        ok: false, next_allowed_ms: nowMs, reason: 'refused',
+        detail: `locate service for ${key} is not ${LOCATE_SERVICE_PREFIX}*`,
+      };
+    }
+    const verdict = this.locateLimit.check(key, nowMs);
+    if (!verdict.ok) {
+      return { ok: false, next_allowed_ms: verdict.next_allowed_ms, reason: 'rate_limited' };
+    }
+    // `notify.mobile_app_x` → domain `notify`, service `mobile_app_x`. Split
+    // on the FIRST dot only: a service name may contain more.
+    const dot = service.indexOf('.');
+    const domain = service.slice(0, dot);
+    const name = service.slice(dot + 1);
+    this.locateLimit.took(key, nowMs);
+    try {
+      const r = await this.ha.callService(domain, name, { message: LOCATE_MESSAGE });
+      if (r.status >= 300) {
+        this.log(`people: locate ${key} -> ${r.status}`);
+        return {
+          ok: false, next_allowed_ms: verdict.next_allowed_ms, reason: 'refused',
+          detail: `upstream ${r.status}`,
+        };
+      }
+    } catch (err) {
+      this.log(`people: locate ${key} failed: ${(err as Error).message}`);
+      return {
+        ok: false, next_allowed_ms: verdict.next_allowed_ms, reason: 'refused',
+        detail: (err as Error).message,
+      };
+    }
+    return { ok: true, next_allowed_ms: verdict.next_allowed_ms };
+  }
+
+  /** How much of this phone's hourly allowance is spent. For the audit. */
+  locateUsed(key: string, nowMs = Date.now()): number {
+    return this.locateLimit.usedThisHour(key, nowMs);
   }
 
   // ----------------------------------------------------------- reconcile ---
@@ -1688,6 +2027,12 @@ export class People {
       stale: last ? Math.max(0, Date.now() - last.ts) > env.locationStaleSec * 1000 : true,
       gap: unreported,
       source: last?.source ?? null,
+      /* From the absence of `ha_person` and nothing else. The browser draws a
+         tracker as a different shape and must not guess this from a name, a
+         battery entity's suffix or the source string. */
+      kind: cfg.ha_person ? 'person' : 'tracker',
+      /* A boolean, never the service name. */
+      locate: locateServiceOk(cfg.locate),
     };
   }
 
@@ -1765,8 +2110,22 @@ export class People {
     // `truncated` was being dropped here, so a dense day silently drew a
     // thinned track with nothing telling the UI it was thinned.
     const t = this.track(key, start, end, TRACK_MAX);
+    /*
+     * `kind` is decided HERE rather than in `toVisit()`, because this is the
+     * one place the day's own track is already in hand — the journey rule is
+     * a question about fixes inside a row, and nothing else in this file has
+     * both halves at once. No extra query, no extra column, no migration.
+     *
+     * Thinning is harmless to it: `thinTrack` only ever REMOVES points and
+     * always keeps both endpoints, so the first-to-last distance a promotion
+     * turns on is exactly the same on a thinned track as on the full one.
+     */
+    const now = Date.now();
     return {
-      visits: rows.map((r) => this.toVisit(r, start, end)),
+      visits: rows.map((r) => {
+        const v = this.toVisit(r, start, end);
+        return { ...v, kind: visitKind(v, fixesInVisit(t.track, v, now)) };
+      }),
       track: t.track,
       truncated: t.truncated,
     };
@@ -1800,6 +2159,11 @@ export class People {
       // The real name, not 'No data' — this field is the thing that rescues
       // the label, so it must never inherit the gap row's own.
       last_place_name: r.last_place === null ? null : this.placeName(r.last_place),
+      /* The safe answer, so a caller that builds a Visit without the day's
+         track in hand can never hand out a journey by omission. `timeline()`
+         is the one place that knows enough to promote anything, and it
+         overwrites this. */
+      kind: r.gap === 1 ? 'gap' : 'stay',
     };
   }
 
