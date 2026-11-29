@@ -108,7 +108,16 @@ export const frigate = {
     if (opts.label) p.set('labels', opts.label);
     return getJson<FrigateEvent[]>(`${env.frigateUrl}/api/events?${p}`);
   },
-  snapshotUrl: (camera: string) => `${env.frigateUrl}/api/${encodeURIComponent(camera)}/latest.jpg?h=720`,
+  /**
+   * A still frame from a camera, for a tile.
+   *
+   * **The resize parameter is `height`, not `h`.** Frigate 0.18 renamed it and
+   * ignores the old name in silence: `?h=720` comes back 200, with the full
+   * 2560x1440 frame. That landed here on 2026-11-13 with the 0.18.2 container
+   * and cost two weeks of "the clips are slow" — see `eventSnapshotUrl`.
+   */
+  snapshotUrl: (camera: string, height = 720) =>
+    `${env.frigateUrl}/api/${encodeURIComponent(camera)}/latest.jpg?height=${height}`,
   /**
    * The live view, as MJPEG.
    *
@@ -119,10 +128,30 @@ export const frigate = {
    * camera nothing — the RTSP slots stay with go2rtc.
    *
    * Measured from CT117: ~1.4 Mbit/s at the default, ~4.8 at 10fps/720p.
+   *
+   * **`h` is ignored here too since 0.18** (it is `height` now), so the page's
+   * quality knob does nothing and every viewer gets the default 640x360 at
+   * ~2 Mbit/s. Left as it is on purpose: honouring it measured 5.7 Mbit/s,
+   * which is a bandwidth-for-sharpness trade to make deliberately and not as
+   * a side effect of a thumbnail fix.
    */
   liveUrl: (camera: string, fps = 6, height = 720) =>
     `${env.frigateUrl}/api/${encodeURIComponent(camera)}?fps=${fps}&h=${height}&bbox=0&timestamp=0&zones=0&motion=0&regions=0`,
-  eventSnapshotUrl: (id: string) => `${env.frigateUrl}/api/events/${encodeURIComponent(id)}/snapshot.jpg?h=480`,
+  /**
+   * The still frame for one event.
+   *
+   * `height` for the same reason as above, and a `quality` because these are
+   * fetched by the dozen: a clip list asks for twenty or thirty at once. With
+   * the ignored `h=480`, one screen of the list was **42 MB** of full-size
+   * JPEG (860 KB a frame at the back door, 2 MB at the front), and every
+   * server-side timing looked fine — the seconds were spent flushing those
+   * bytes to a phone, which is counted inside `responseTime` and nowhere
+   * else. At `height=240&quality=70` the same screen is 0.7 MB.
+   *
+   * So: anything that touches this asserts on BYTES, never on the status code.
+   */
+  eventSnapshotUrl: (id: string, height = 480, quality = 70) =>
+    `${env.frigateUrl}/api/events/${encodeURIComponent(id)}/snapshot.jpg?height=${height}&quality=${quality}`,
   eventClipUrl: (id: string) => `${env.frigateUrl}/api/events/${encodeURIComponent(id)}/clip.mp4`,
 
   /* ---- the continuous recording, for as long as Frigate still has it ---- */

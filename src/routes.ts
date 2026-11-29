@@ -243,7 +243,10 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
             .header('cache-control', 'no-store')
             .send(live.body);
         }
-        case 'thumb': upstream = frigate.eventSnapshotUrl(id); break;
+        // The clip list draws these at 72x41 CSS pixels, so 240 is already
+        // generous at 3x. The push/NSE route below keeps the larger default:
+        // that one is a single image on a lock screen.
+        case 'thumb': upstream = frigate.eventSnapshotUrl(id, 240); break;
         case 'clip': upstream = frigate.eventClipUrl(id); break;
         case 'poster': upstream = jellyfin.imageUrl(id); headers = jellyfin.headers(); break;
         default: return reply.code(404).send({ error: 'not_found' });
