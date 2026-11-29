@@ -755,36 +755,59 @@ body[data-view="apps"]{--ground:248 72%}
 .tlhop .pill i{font-style:normal;opacity:.6;font-variant-numeric:tabular-nums}
 .tlhop .pill.off{opacity:.4}
 
-/* =============================================================== people ===
-   Where everyone is. An instrument page like Lab, in violet, with one
-   difference: the biggest thing on it is a photograph of the world, so the
-   panel vocabulary has to survive sitting on top of a map.
+/* ================================================================== map ===
+   Where everyone is. The MAP TAB, in violet — the one view in casa that is
+   not a panel page, because the map is the page and everything else floats
+   on it.
 
-   Everything here is prefixed `people-` on purpose — this tab arrived while
-   two other sessions were editing this file, and a class named `.card` or
-   `.map` would have been a collision waiting to happen. */
-#view-people{--lab:282 62%}
-body[data-view="people"]::before,
-body[data-view="people"]::after{display:none}
-body[data-view="people"]{
-  --ground:282 62%;
-  background:
-    radial-gradient(118% 52% at 50% -6%, hsl(var(--ground) 50% / .15), transparent 62%),
-    linear-gradient(rgba(255,255,255,.026) 1px, transparent 1px) 0 0/100% 34px,
-    linear-gradient(90deg, rgba(255,255,255,.026) 1px, transparent 1px) 0 0/34px 100%,
-    #090c12;
-  background-attachment:fixed;
-}
+   THE CLASS PREFIX IS STILL `people-` AND THAT IS DELIBERATE. It is a
+   namespace over ~90 selectors, it is still styling people, and churning it
+   buys nothing; the tab's own new furniture — the stage, the dock, the rows,
+   the rail, the routes — is prefixed `map-`. `#view-people` keeps its accent
+   alongside `#view-map` because tools/design/glyphs.mjs renders the place
+   picker inside an element of that id, and the picker needs `--lab` to paint.
+
+   Everything was prefixed on purpose — this tab arrived while two other
+   sessions were editing this file, and a class named `.card` or `.map` would
+   have been a collision waiting to happen. */
+#view-people,
+#view-map{--lab:282 62%}
+body[data-view="map"]::before,
+body[data-view="map"]::after{display:none}
+/* Full-bleed: the photograph and its wash would both be behind a map that
+   covers the viewport, so neither is paid for. */
+body[data-view="map"]{background:#090c12}
+
+/* `.panelui` carries the state-colour variables (`--s`/`--a`) the panel
+   vocabulary reads, and the Map tab is NOT a `.panelui` — so they have to be
+   redeclared here or a reused dot paints with an undefined hue and comes out
+   black. That was the one visible bug the design mock's first render had.
+
+   `.warn` and `.bad` are declared NEUTRAL on purpose: THIS TAB HAS NO ALARM
+   COLOUR. Being out of date is the normal condition of a phone sitting still,
+   so a page that went amber for it would be amber most of the day and would
+   have stopped saying anything. Any reused markup that asks for an alarm gets
+   grey rather than a false one. The only colour freshness is allowed is a
+   green "now" — and the one exception on the whole tab is the fault bar. */
+.mapui .ok{--s:152 52%; --a:var(--lab)}
+.mapui .idle,
+.mapui .warn,
+.mapui .bad{--s:210 8%; --a:208 12%}
+
+/* The page is the map. `--peek` — how much of the dock is showing — is the
+   one number the layout hangs off, and it is MEASURED by a ResizeObserver
+   rather than declared, because the dock is as tall as its content. The one
+   floating control and the attribution read it so they ride up and down with
+   the dock instead of being covered by it. */
+.mapui{position:fixed;inset:0;padding:0;overflow:hidden;
+  --tabh:calc(62px + env(safe-area-inset-bottom));--peek:300px}
 
 /* --- the map ----------------------------------------------------------- */
-/* `isolation` plus z-index 0 on the container pins Leaflet's own panes
-   (200–700) inside their own stacking context, so the buttons and the
-   attribution sit above them without having to out-number them. */
-.people-mapwrap{position:relative;isolation:isolate;height:min(46vh,340px);min-height:210px;
-  margin:0 0 14px;border-radius:var(--r-sm, 14px);overflow:hidden;
-  box-shadow:inset 0 0 0 .75px rgba(255,255,255,.1), 0 12px 30px -20px #000}
-.people-map{position:relative;z-index:0;width:100%;height:100%}
-#people-map{background:#0b0e15;font:inherit;font-size:12px;outline:none;
+/* Full-bleed, behind everything. `isolation` plus z-index 0 pins Leaflet's
+   own panes (200–700) inside their own stacking context, so the chrome above
+   sits on top without having to out-number them. */
+.map-stage{position:absolute;inset:0;z-index:0;isolation:isolate;background:#0b0e15;
+  font:inherit;font-size:12px;outline:none;
   /* A long press is how a place is added, so iOS must not answer it with
      the text-selection callout instead. */
   -webkit-touch-callout:none;-webkit-user-select:none;user-select:none}
@@ -801,8 +824,8 @@ body[data-view="people"]{
    Applied to each TILE rather than to the pane: leaflet.css deliberately sets
    `filter: inherit` on tiles, so filtering the pane would apply the whole
    thing twice, and per-tile filtering is kinder to Safari during a pinch. */
-#people-map .leaflet-tile-pane{filter:none}
-#people-map .leaflet-tile{
+.map-stage .leaflet-tile-pane{filter:none}
+.map-stage .leaflet-tile{
   filter:invert(1) hue-rotate(180deg) saturate(.72) brightness(1.35) contrast(.82);
 }
 
@@ -813,7 +836,64 @@ body[data-view="people"]{
   backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);pointer-events:none;
   box-shadow:inset 0 0 0 .5px rgba(255,255,255,.1)}
 
-.people-mapacts{position:absolute;right:9px;top:9px;z-index:2;display:grid;gap:6px}
+/* ONE floating control, not four. The zoom buttons went: a phone pinches,
+   and two fewer buttons is two more pieces of map. It rides with the dock,
+   and stands down when the dock is tall enough that the map is only a strip.
+   The attribution does NOT stand down — it is a licence requirement and may
+   only be relocated — and it stays bottom-left rather than moving to the top,
+   because the top is where the fault bar and the follow pill live and a
+   licence notice must not be the thing that collides with a fault. */
+.map-acts{position:absolute;right:12px;z-index:3;display:grid;gap:7px;
+  bottom:calc(var(--peek) + var(--tabh) + 12px);
+  transition:bottom .24s cubic-bezier(.22,.8,.3,1)}
+.mapui[data-tall="1"] .map-acts{opacity:0;pointer-events:none}
+.mapui .people-attr{right:auto;left:12px;bottom:calc(var(--peek) + var(--tabh) + 16px);
+  transition:bottom .24s cubic-bezier(.22,.8,.3,1)}
+.mapui .people-mapnote{bottom:calc(var(--peek) + var(--tabh) + 46px);top:auto}
+
+.map-top{position:absolute;left:12px;right:12px;top:calc(env(safe-area-inset-top) + 10px);
+  z-index:3;display:flex;align-items:flex-start;gap:8px;pointer-events:none}
+.map-top>*{pointer-events:auto}
+.map-places-btn svg{width:19px;height:19px}
+
+/* Follow mode has to be visible and cancellable, because it is the one thing
+   on this page that moves the map on its own. */
+.map-follow{display:flex;align-items:center;gap:7px;margin:0 auto;padding:6px 7px 6px 11px;
+  border-radius:999px;font-size:12px;font-weight:620;color:var(--ink);
+  background:rgba(14,18,26,.74);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);
+  box-shadow:inset 0 0 0 .75px rgba(255,255,255,.16)}
+.map-follow i{width:7px;height:7px;border-radius:50%;background:hsl(var(--h, 282 62%) 62%)}
+.map-follow button{display:grid;place-items:center;width:20px;height:20px;border-radius:50%;
+  font-size:13px;line-height:1;color:var(--ink-2);background:rgba(255,255,255,.12);cursor:pointer}
+
+/* --- THE FAULT BAR ------------------------------------------------------ */
+/* AMBER COMES BACK, FOR EXACTLY ONE ELEMENT ON THIS TAB.
+
+   It was banned everywhere else because it was being spent on the NORMAL
+   case — a phone sitting still that has not reported for an hour — and a page
+   that is amber most of the day has stopped saying anything. This is the
+   opposite case: something has actually stopped working. It is rare, it is
+   actionable, and the owner has said he would rather see a fault than have it
+   smoothed over. So the colour is reserved for it and used nowhere else.
+
+   It rides in the map CHROME, not in the dock, so it is on screen even when
+   the dock is tucked away: a fault nobody notices stays unfixed. It takes the
+   centre slot and the follow pill stands down while it is showing — a fault
+   outranks a label for something the reader did on purpose — and the two are
+   never stacked. */
+.map-faultbar{display:flex;align-items:center;gap:8px;margin:0 auto;min-width:0;flex:0 1 auto;
+  padding:7px 12px;border-radius:999px;cursor:pointer;
+  font-size:12px;font-weight:620;line-height:1.25;color:hsl(38 92% 82%);
+  background:rgba(50,34,6,.9);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);
+  box-shadow:inset 0 0 0 .75px hsl(38 92% 60% / .5)}
+.map-faultbar i{flex:none;width:7px;height:7px;border-radius:50%;background:hsl(38 92% 60%)}
+.map-faultbar s{text-decoration:none;min-width:0;overflow:hidden;text-overflow:ellipsis;
+  white-space:nowrap}
+/* The same sentence leads the dock, so it is also there when the dock is up
+   and the reader is already looking down. PLAIN, not amber: one alarm colour
+   on a screen is a signal, two are decoration. */
+.map-say.fault b{color:hsl(38 92% 82%)}
+
 .people-mapbtn{display:grid;place-items:center;width:34px;height:34px;border-radius:11px;cursor:pointer;
   color:var(--ink);font-size:17px;font-weight:620;line-height:1;background:rgba(14,18,26,.7);
   backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);
@@ -846,7 +926,10 @@ body[data-view="people"]{
    Measured in headless Chromium: 12x12 before, 480x360 after — identical to
    the same page with the global rule removed entirely, while the nested
    marker icon stayed 12x12 in both. */
-#people-map .leaflet-pane > svg{width:auto;height:auto}
+/* Scoped to `.map-stage`, which is where the map now lives. Do NOT replace
+   this with a global `svg` rule: the reason the bug existed is that a global
+   one matched this element in the first place. */
+.map-stage .leaflet-pane > svg{width:auto;height:auto}
 
 /* --- what is drawn on it ----------------------------------------------- */
 .people-icon{background:none;border:0}
@@ -857,16 +940,34 @@ body[data-view="people"]{
 .people-mk b svg{width:16px;height:16px}
 .people-mk::after{content:"";position:absolute;left:12px;top:30px;width:0;height:0;
   border:5px solid transparent;border-top:11px solid rgba(255,255,255,.88)}
-.people-mk.stale{background:hsl(var(--h, 200 85%) 24%);color:var(--ink-2);
-  box-shadow:0 0 0 2px rgba(255,255,255,.4), 0 7px 16px -6px rgba(0,0,0,.7)}
-.people-mk.stale::after{border-top-color:rgba(255,255,255,.4)}
 .people-mk.pin{background:hsl(var(--lab) 64%);color:#09121a}
-
-/* The phone's own idea of how wrong it might be, drawn only when that number
-   is bad enough to matter. Deliberately colourless: it is a doubt, not a
-   person. */
-.people-halo{stroke:rgba(255,255,255,.3);stroke-width:1;stroke-opacity:.5;
-  fill:rgba(255,255,255,.07);fill-opacity:1}
+/* TWO PIN TREATMENTS, AND NO KEY TO READ THEM BY. Filled in the member's hue
+   is a recent position; hollow (painted inline, because it carries the
+   member's own hue) means this is where they WERE, and the age under the pin
+   says when. An earlier revision had five states and a legend; a person
+   either has a recent location or they do not.
+   Shape rather than a third colour separates a tracker from a person: colour
+   is already spent on identity, and a dog is not a second kind of person. */
+.people-mk.pet{border-radius:9px}
+.people-mk.sel{box-shadow:0 0 0 2px rgba(255,255,255,.95), 0 0 0 7px hsl(var(--h) 60% / .28),
+  0 8px 18px -5px rgba(0,0,0,.85)}
+/* A pin whose phone is being asked pulses for as long as the request is in
+   flight — and a hollow pin STAYS HOLLOW while it is being asked, because
+   asking is not an answer. */
+.people-mk.asking{animation:map-ask 1.4s ease-in-out infinite}
+@keyframes map-ask{
+  0%,100%{box-shadow:0 0 0 2px rgba(255,255,255,.9), 0 0 0 4px hsl(var(--lab) 62% / .35),
+    0 8px 18px -5px rgba(0,0,0,.85)}
+  50%{box-shadow:0 0 0 2px rgba(255,255,255,.9), 0 0 0 13px hsl(var(--lab) 62% / .07),
+    0 8px 18px -5px rgba(0,0,0,.85)}}
+/* The age, under the pin and outside the icon box — Leaflet does not clip a
+   divIcon, so this needs no change to iconAnchor and the tip stays on the
+   coordinate it is claiming. */
+.map-cuff{position:absolute;left:50%;top:44px;transform:translateX(-50%);white-space:nowrap;
+  padding:1.5px 7px;border-radius:999px;text-decoration:none;
+  font-size:9.5px;font-weight:660;font-variant-numeric:tabular-nums;color:var(--ink-2);
+  background:rgba(7,10,15,.78);backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px);
+  box-shadow:inset 0 0 0 .5px rgba(255,255,255,.14)}
 
 /* A geofence you can see rather than guess at. */
 .people-place{stroke:hsl(var(--lab) 64%);stroke-opacity:.5;stroke-width:1.25;stroke-dasharray:5 5;
@@ -874,8 +975,20 @@ body[data-view="people"]{
 .people-place.editing{opacity:0}
 .people-editring{stroke:hsl(var(--lab) 72%);stroke-opacity:.95;stroke-width:2;stroke-dasharray:none;
   fill:hsl(var(--lab) 66%);fill-opacity:.16}
-.people-line{stroke:hsl(var(--lab) 70%);stroke-opacity:.92;stroke-width:3;fill:none;
-  stroke-linejoin:round;stroke-linecap:round}
+/* --- A ROUTE ON THE MAP ------------------------------------------------- */
+/* Solid where the fixes are close together in time, dashed where they are
+   not. The dash is not decoration and not a legend entry: a dashed segment is
+   a straight line drawn between two places the phone actually was, with no
+   evidence at all about anything in between. casa does not snap to roads and
+   does not interpolate, so the line must not pretend to be a path. */
+.map-route{fill:none;stroke:hsl(var(--lab) 72%);stroke-width:4.5;stroke-linecap:round;
+  stroke-linejoin:round;filter:drop-shadow(0 2px 4px rgba(0,0,0,.6))}
+.map-route.rough{stroke-width:3;stroke-dasharray:1 8;opacity:.85}
+/* Each actual fix, on a selected trip. The dots are the evidence; everything
+   between them is the drawing. */
+.map-fix{fill:#0b0e15;stroke:hsl(var(--lab) 78%);stroke-width:2.5}
+/* The rest of the day, behind the selected trip. */
+.map-route.dim{stroke:rgba(255,255,255,.22);stroke-width:2.5;filter:none}
 .people-stop{stroke:#fff;stroke-opacity:.85;stroke-width:2;fill:hsl(var(--lab) 58%);fill-opacity:1}
 
 /* A place's name, centred on its middle. Leaflet transforms the icon's root
@@ -892,28 +1005,166 @@ body[data-view="people"]{
   color:var(--ink-2);background:rgba(9,12,18,.72);box-shadow:inset 0 0 0 .5px rgba(255,255,255,.12)}
 .people-pl.editing b{color:#09121a;background:hsl(var(--lab) 68%)}
 
-/* --- a person's card --------------------------------------------------- */
-.people-list{display:grid;gap:8px;margin:0 0 14px}
-.people-card{display:grid;grid-template-columns:38px minmax(0,1fr) auto auto;align-items:center;
-  gap:10px;width:100%;padding:11px 8px 11px 11px;border-radius:var(--r-sm, 14px);cursor:pointer;
-  background:rgba(17,22,31,.82);
-  box-shadow:inset 0 0 0 .75px rgba(255,255,255,.08), 0 10px 24px -18px #000;
+/* --- THE DOCK ----------------------------------------------------------- */
+/* Below the tab bar's z-index ON PURPOSE: at its tallest it must not cover
+   the way out of the tab.
+
+   The dock is AS TALL AS WHAT IT HAS TO SAY, capped so the map is never fully
+   covered. An earlier revision had three fixed positions and the middle one
+   left a third of the sheet empty on a three-person household; a sheet sized
+   to its content cannot have empty space in it, and cannot be the wrong size
+   for a list that grows by a row.
+
+   Visibility is TRANSFORM ONLY, never a class that sets `display` — `.view`
+   and `.sheet` class selectors already out-rank the UA's `[hidden]` rule,
+   which is why this file opens with `[hidden]{display:none!important}`, and
+   that is a trap this project has fallen into twice. */
+.map-dock{position:absolute;left:0;right:0;bottom:var(--tabh);z-index:2;
+  height:auto;max-height:min(76vh,580px);display:flex;flex-direction:column;
+  border-radius:20px 20px 0 0;background:rgba(10,13,19,.8);
+  backdrop-filter:blur(20px) saturate(1.4);-webkit-backdrop-filter:blur(20px) saturate(1.4);
+  box-shadow:inset 0 .75px 0 rgba(255,255,255,.14), 0 -20px 44px -26px #000;
+  transform:none;transition:transform .24s cubic-bezier(.22,.8,.3,1)}
+/* Tucked: out of the way, down to the grabber. NEVER TO ZERO — the way back
+   has to stay on screen. */
+.mapui[data-detent="tuck"] .map-dock{transform:translateY(calc(100% - 30px))}
+.map-dock.dragging{transition:none}
+.map-handle{flex:none;padding:7px 14px 0;touch-action:none;cursor:grab}
+.map-grab{display:block;width:36px;height:4px;margin:0 auto 10px;border-radius:2px;
+  background:rgba(255,255,255,.24)}
+.map-handle .people-scrub{margin:0 0 10px}
+.map-scroll{flex:1;min-height:0;overflow-y:auto;overscroll-behavior:contain;
+  -webkit-overflow-scrolling:touch;padding:0 14px 18px}
+
+/* The person card's own heading, in the handle. Name, where, age — the same
+   three facts the row carried, in the same order, so nothing has to be
+   re-learned on the way in. */
+.map-head{display:flex;align-items:center;gap:9px;margin:0 2px 11px}
+.map-head b{font-size:15px;font-weight:660;color:var(--ink)}
+.map-head s{min-width:0;flex:1;text-decoration:none;font-size:13px;color:var(--ink-2);
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+
+/* --- A MEMBER ROW ------------------------------------------------------- */
+/* A div, not a button: a not-recent row carries its own Ask pill, and a
+   button inside a button is not a thing. The whole row is still one tap
+   target through the delegated handler. */
+.map-rows{display:grid;gap:7px;margin:0 0 4px}
+.map-row{display:grid;grid-template-columns:40px minmax(0,1fr) auto 14px;align-items:center;
+  gap:10px;width:100%;padding:9px 11px 9px 9px;border-radius:15px;text-align:left;cursor:pointer;
+  background:rgba(255,255,255,.045);box-shadow:inset 0 0 0 .75px rgba(255,255,255,.065);
   transition:transform .08s ease}
-.people-card:active{transform:scale(.995)}
+.map-row:active{transform:scale(.995)}
+.map-row.sel{background:hsl(var(--lab) 60% / .15);box-shadow:inset 0 0 0 1px hsl(var(--lab) 62% / .45)}
+.map-row .people-av{width:40px;height:40px}
+.map-row .people-who b{font-size:14.5px}
+.map-row .people-who s{white-space:normal;overflow:visible;text-overflow:clip}
+/* Not recent: the avatar goes quiet. One treatment, no key to learn. */
+.map-row.old .people-av{background:hsl(var(--h) 24%);color:var(--ink-2);box-shadow:none}
+/* A tracker is a square-ish mark, not a disc — on the row and on the map
+   both. */
+.people-av.pet{border-radius:12px}
+.map-you{margin-left:5px;padding:1px 5px;border-radius:5px;font-size:9px;font-weight:700;
+  letter-spacing:.04em;text-transform:uppercase;color:var(--mute);background:rgba(255,255,255,.1)}
+
+/* The one action a row can take. One word, because the word is the whole
+   explanation. */
+.map-rowact{grid-column:2/5;display:flex;flex-wrap:wrap;gap:6px;margin:7px 0 1px}
+.map-pill{display:inline-flex;align-items:center;gap:5px;padding:5px 12px;border-radius:999px;
+  font-size:11.5px;font-weight:640;cursor:pointer;color:hsl(var(--lab) 78%);
+  background:hsl(var(--lab) 62% / .16);box-shadow:inset 0 0 0 .75px hsl(var(--lab) 62% / .3)}
+.map-pill svg{width:13px;height:13px}
+.map-pill.quiet{color:var(--ink-2);background:rgba(255,255,255,.07);
+  box-shadow:inset 0 0 0 .75px rgba(255,255,255,.1)}
+.map-pill[disabled]{cursor:default}
+/* In flight, with the old age still showing beside it: asking a phone is not
+   the same as it having answered, and the optimistic version of this is the
+   exact bug the tab exists to avoid. */
+.map-pill.asking{color:var(--ink-2);background:rgba(255,255,255,.07);
+  box-shadow:inset 0 0 0 .75px rgba(255,255,255,.1);animation:map-fade 1.3s ease-in-out infinite}
+@keyframes map-fade{0%,100%{opacity:.55}50%{opacity:1}}
+/* A failure is ONE SHORT LINE. Not a colour, and not an enumeration of
+   causes: the position on the row is still the one casa has, which the row
+   already says. */
+.map-fail{grid-column:2/5;margin:7px 0 1px;font-size:11.5px;line-height:1.4;color:var(--mute)}
+
+/* THE AGE. On every row and under every pin, always, because a position from
+   an hour ago must never read as current. Grey, in words, with no severity
+   attached — the honesty is in the number, not in a colour. */
+.map-fresh{display:flex;flex-direction:column;align-items:flex-end;gap:5px;flex:none}
+.map-age{font-size:11px;font-weight:620;color:var(--ink-2);white-space:nowrap;
+  font-variant-numeric:tabular-nums}
+.map-age.now{color:hsl(150 52% 70%)}
+
+/* --- the one line the dock ever has to say ------------------------------ */
+/* Replaces three bands, two of them coloured. Short label, one button. */
+.map-say{margin:2px 2px 12px;font-size:13px;color:var(--ink-2)}
+.map-say b{display:block;margin-bottom:9px;font-size:14px;font-weight:620;color:var(--ink)}
+
+/* --- THE DAY, AS A TIMELINE -------------------------------------------- */
+/* A rail down the left: a filled dot where somebody stayed, a solid bar where
+   they travelled, a dashed bar where the route is a guess or where casa has
+   nothing at all. The rail is the only thing that says "these rows are in
+   order and they touch" — without it a stay and a trip are just two rows. No
+   words are spent on it. */
+.map-tl{padding-left:0}
+.map-tl li{position:relative;padding-left:36px}
+.map-tl li::before{content:"";position:absolute;left:14px;top:50%;width:9px;height:9px;
+  margin-top:-4.5px;border-radius:50%;background:hsl(var(--lab) 66%)}
+.map-tl li::after{content:"";position:absolute;left:18px;top:-6px;bottom:-6px;width:1px;
+  background:rgba(255,255,255,.14);z-index:-1}
+.map-tl li:first-child::after{top:50%}
+.map-tl li:last-child::after{bottom:50%}
+/* A trip is the line, not a point on it. Dotted when the route it would draw
+   is a guess, so the list says it before you open the route. */
+.map-tl li.trip::before{left:16.5px;top:14px;bottom:14px;width:3px;height:auto;margin:0;
+  border-radius:2px;background:hsl(var(--lab) 62%)}
+.map-tl li.trip.rough::before{background:repeating-linear-gradient(
+  to bottom, hsl(var(--lab) 62%) 0 3px, transparent 3px 7px)}
+.map-tl li.hole::before{left:16.5px;top:14px;bottom:14px;width:3px;height:auto;margin:0;
+  border-radius:2px;background:repeating-linear-gradient(
+  to bottom, rgba(255,255,255,.22) 0 3px, transparent 3px 7px)}
+.map-tl li.trip{cursor:pointer}
+.map-tl li.trip.sel{background:hsl(var(--lab) 60% / .16);
+  box-shadow:inset 0 0 0 1px hsl(var(--lab) 62% / .4)}
+.map-tl li.hole .rn b{color:var(--ink-2)}
+
+/* --- THE PLACES LIST ---------------------------------------------------- */
+/* Each place carries its icon. Wordless recognition, and it is the only
+   reason the icon exists. No radius on any row, because they are all the
+   same. */
+.map-plrow{display:flex;align-items:center;gap:11px;width:100%;padding:11px 10px;
+  border-radius:10px;cursor:pointer;text-align:left}
+.map-plrow + .map-plrow{box-shadow:inset 0 .75px 0 rgba(255,255,255,.055)}
+.map-plrow b{flex:1;min-width:0;font-size:14px;font-weight:620;color:var(--ink);
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.map-plrow .people-plg{display:grid;place-items:center;width:30px;height:30px;border-radius:9px;
+  flex:none;color:hsl(var(--lab) 68%);background:hsl(var(--lab) 60% / .16)}
+.map-plrow .people-plg svg{width:16px;height:16px}
+.map-plrow .people-go{flex:none}
+/* ON THIS TAB THE SHEET STOPS AT THE TAB BAR. Everywhere else the view
+   scrolls under a sheet pinned to the bottom of the window; here the view is
+   fixed and full-bleed, so a sheet at bottom:0 puts its own Save, Cancel and
+   Done buttons underneath the tab bar — which is both unusable and the one
+   thing this tab promises never to cover. */
+.mapui .people-sheet{bottom:var(--tabh)}
+.map-places-list{list-style:none;margin:0 0 12px;padding:6px 4px;border-radius:14px;
+  background:rgba(17,22,31,.82);box-shadow:inset 0 0 0 .75px rgba(255,255,255,.07)}
+.map-set .note{margin:12px 2px 0}
+.map-close{display:block;width:100%;margin-top:16px;height:46px;border-radius:14px;
+  text-align:center;font-size:15px;font-weight:660;cursor:pointer;
+  color:var(--ink);background:rgba(255,255,255,.1)}
+
 .people-av{width:38px;height:38px;border-radius:50%;display:grid;place-items:center;flex:none;
   background:hsl(var(--h) 56%);color:#0a0d13;box-shadow:0 0 0 1.5px hsl(var(--h) 72% / .45)}
 .people-av b{font-size:14px;font-weight:760;letter-spacing:-.02em}
-.people-card.stale .people-av{background:hsl(var(--h) 24%);color:var(--ink-2);box-shadow:none}
 .people-who{min-width:0;display:flex;flex-direction:column;gap:2px}
 .people-who>b{font-size:14.5px;font-weight:660;letter-spacing:-.012em;color:var(--ink);
   white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .people-who s{text-decoration:none;font-size:11.5px;line-height:1.3;color:var(--mute);
   white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+/* WHERE SOMEBODY IS. It does not change colour when a position goes old, and
+   that is the point: the age next to it is what says the position is old. */
 .people-who s.people-at{font-size:12.5px;color:var(--ink-2);font-weight:560}
-.people-who s.people-geo{font-size:10.5px;opacity:.8}
-/* Stale is said in the warning hue and in words — "last seen 40 min ago" —
-   never by quietly showing an old position as if it were current. */
-.people-card.stale s.people-at{color:hsl(38 92% 70%)}
 .people-go{display:grid;place-items:center}
 .people-go svg{width:18px;height:18px;color:var(--mute)}
 
@@ -933,32 +1184,22 @@ body[data-view="people"]{
 .people-scrub{display:flex;align-items:center;gap:8px;margin:0 2px 12px}
 .people-scrub>b{flex:1;text-align:center;font-size:13px;font-weight:650;color:var(--ink-2)}
 
-/* --- places ------------------------------------------------------------ */
-.people-places{display:grid;gap:7px}
-.people-place-row{display:grid;grid-template-columns:30px minmax(0,1fr) auto auto;align-items:center;
-  gap:10px;width:100%;padding:9px 10px;border-radius:var(--r-sm, 14px);cursor:pointer;
-  background:rgba(17,22,31,.82);box-shadow:inset 0 0 0 .75px rgba(255,255,255,.07)}
-.people-place-row.flat{cursor:default}
-.people-place-row:active{transform:scale(.995)}
-.people-place-row .people-plg{display:grid;place-items:center;width:30px;height:30px;border-radius:9px;
-  color:hsl(var(--lab) 68%);background:hsl(var(--lab) 60% / .16)}
-.people-place-row .people-plg svg{width:16px;height:16px}
-.people-lk{display:grid;place-items:center}
-.people-lk svg{width:15px;height:15px;color:var(--mute)}
-
-/* --- the place editor -------------------------------------------------- */
-/* A sheet at the bottom, so the map above it stays in view: the circle on the
-   map IS the radius readout, and an editor that covered it would be guesswork
-   with a number next to it. */
-.people-sheet{position:fixed;left:0;right:0;bottom:0;z-index:68;padding:12px;
+/* --- the two sheets ---------------------------------------------------- */
+/* A sheet at the bottom, so the map above it stays in view: the pin on the
+   map IS the coordinate, and an editor that covered it would be guesswork.
+   The place editor and the Places list share this one overlay deliberately —
+   one sheet vocabulary on this tab, not two — and it is a DIFFERENT thing
+   from the dock, at a different z-index. Do not merge them, and keep it
+   INSIDE the view element: `--lab` is declared per view, and a sheet outside
+   it paints its Save button and its selected icon tile with an invalid
+   colour, which is to say invisible. */
+.people-sheet{position:absolute;left:0;right:0;bottom:0;z-index:68;padding:12px;
   padding-bottom:calc(12px + env(safe-area-inset-bottom));
   background:linear-gradient(transparent, rgba(5,7,11,.7) 38%)}
 .people-card-sheet{max-height:62vh;overflow-y:auto;border-radius:20px;padding:15px 15px 16px;
   background:rgba(22,27,36,.95);backdrop-filter:blur(26px);-webkit-backdrop-filter:blur(26px);
   box-shadow:inset 0 0 0 .75px rgba(255,255,255,.14), 0 24px 60px -22px #000}
 .people-card-sheet h3{margin:0;font-size:17px;font-weight:680;letter-spacing:-.02em;color:var(--ink)}
-.people-lockmsg{margin:8px 0 0;font-size:12.5px;line-height:1.45;color:var(--ink-2)}
-.people-lockmsg b{font-weight:650;color:var(--ink)}
 .people-field{display:block;margin:13px 0 0}
 .people-field em{display:flex;align-items:baseline;justify-content:space-between;gap:10px;
   margin-bottom:6px;font-style:normal;font-size:10px;font-weight:700;letter-spacing:.08em;
@@ -969,8 +1210,6 @@ body[data-view="people"]{
   font:inherit;font-size:15px;color:var(--ink);background:rgba(255,255,255,.07);
   box-shadow:inset 0 0 0 .75px rgba(255,255,255,.12)}
 .people-field input[type="text"]:focus{outline:2px solid hsl(var(--lab) 62%);outline-offset:1px}
-.people-field input[type="range"]{width:100%;height:30px;margin:0;background:none;
-  accent-color:hsl(var(--lab) 64%)}
 .people-field input:disabled{opacity:.5}
 .people-icons{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin-top:12px}
 .people-ic{display:flex;flex-direction:column;align-items:center;gap:3px;padding:8px 2px 7px;
@@ -991,7 +1230,9 @@ body[data-view="people"]{
   font-size:13.5px;font-weight:620;cursor:pointer;color:hsl(6 80% 74%);background:hsl(6 80% 50% / .13)}
 
 @media (min-width:520px){
-  .people-mapwrap{height:min(52vh,420px)}
+  /* On anything wider than a phone the dock stops being a full-width sheet
+     and becomes a panel in the corner, so the map keeps the rest. */
+  .map-dock{left:auto;right:12px;width:380px;border-radius:20px;bottom:calc(var(--tabh) + 8px)}
   .people-icons{grid-template-columns:repeat(8,1fr)}
 }
 

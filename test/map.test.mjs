@@ -1,0 +1,698 @@
+/*
+ * The Map tab's browser half.
+ *
+ * Three things are tested here and they are each here for a reason.
+ *
+ *  1. THE JOURNEY RULE, which is the part of this feature that can silently
+ *     become a lie. A gap promoted to a trip is a confident line drawn across
+ *     town through a period nothing was observed; the inverse of this rule
+ *     once merged ten days of real history into a single open away row 238
+ *     hours long, about somebody who slept at home every one of those nights.
+ *     It is tested in both directions.
+ *
+ *  2. THE FAULT BAR, which is the one amber element on the tab. It has to
+ *     fire on a real fault and MUST NOT fire on an ordinary quiet evening: if
+ *     it is on screen on a normal night the threshold is wrong and the
+ *     feature has failed the same test an earlier revision's amber failed.
+ *
+ *  3. THE COPY, because copy is what the owner rejected about the first
+ *     draft. The design's complete on-screen vocabulary is
+ *     docs/design/map/proposal.md §12, and anything outside it should not be
+ *     on the screen — so the words that revision banned are grepped out of
+ *     the module, and the words it kept are asserted to still be rendered.
+ *
+ * The household is Devon, Vida and Miley the dog, here as everywhere. The
+ * coordinates are a test fixture's and are not anybody's.
+ */
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import {
+  COARSE_MS, PLACE_RADIUS_M, SILENT_MS, ago, canAsk, dayHtml, dockListHtml,
+  editorSheetHtml, faultOf, fixesIn, isPet, isRecent, isRough, kindOf,
+  mapHandleHtml, mapShellHtml, memberRow, peopleInitials, personActsHtml, pinHtml,
+  placesSheetHtml, routeRuns, runMetres, tripRows, whenWord, whereLine,
+} from '../web/assets/map-view.js';
+import { PLACE_KINDS, placeGlyph } from '../web/assets/places.js';
+import { thinTrack } from '../dist/people.js';
+
+const SRC = readFileSync(new URL('../web/assets/map-view.js', import.meta.url), 'utf8');
+
+/** The module with every comment removed, so a word in prose ABOUT the code
+ *  is not mistaken for a word on the screen. */
+const CODE = SRC
+  .replace(/\/\*[\s\S]*?\*\//g, ' ')
+  .replace(/(^|[^:])\/\/.*$/gm, '$1');
+
+/**
+ * Every string literal in the module, reduced to the text that would reach a
+ * reader: markup stripped, interpolations removed, and anything that is
+ * plainly an identifier rather than prose discarded.
+ */
+function proseLiterals(src) {
+  const out = [];
+  for (const m of src.matchAll(/'([^'\\\n]*)'|"([^"\\\n]*)"|`([^`\\]*)`/g)) {
+    const raw = m[1] ?? m[2] ?? m[3] ?? '';
+    const text = raw
+      .replace(/\$\{[^}]*\}/g, ' ')
+      .replace(/<[^>]*>/g, ' ')
+      .replace(/[a-z-]+="[^"]*"?/gi, ' ')
+      .trim();
+    if (!text || !/[A-Za-z]{2}/.test(text)) continue;
+    // A bare kebab / snake / dotted token is a class, an id, a kind key or a
+    // path — not something a person reads. Leading and trailing separators
+    // are allowed because a literal is often one half of a built id.
+    if (/^[-_./]*[a-z0-9]+([-_./][a-z0-9]+)*[-_./]*$/.test(text)) continue;
+    if (/^[a-z-]+:/.test(text)) continue;                 // a CSS declaration
+    out.push(text);
+  }
+  return out;
+}
+
+const MIN = 60_000;
+const HOUR = 60 * MIN;
+const T0 = Date.UTC(2026, 10, 20, 8, 0, 0);
+/* A fixture's coordinates, not the household's — the same ones the store
+   suite uses. */
+const HOME = { lat: 41.5, lon: -93.6 };
+const north = (m) => ({ lat: HOME.lat + m / 111195, lon: HOME.lon });
+
+const visit = (over = {}) => ({
+  id: 1, place_id: null, place_name: 'Away',
+  arrived_ms: T0, left_ms: T0 + 30 * MIN, minutes: 30,
+  lat: HOME.lat, lon: HOME.lon, gap: false,
+  last_place_id: null, last_place_name: null, ...over,
+});
+const fix = (atMin, m) => ({ ts: T0 + atMin * MIN, ...north(m), accuracy: 10 });
+
+const DEVON = {
+  key: 'devon', name: 'Devon', is_me: true, kind: 'person', locate: true,
+  place_id: null, place_name: null, lat: HOME.lat, lon: HOME.lon,
+  distance_m: 4184, bearing: 'NNW', battery: 46, battery_state: null,
+  last_ms: T0, since_ms: T0, stale: false, gap: false, accuracy: 12, state: 'away',
+};
+const VIDA = {
+  key: 'vida', name: 'Vida', is_me: false, kind: 'person', locate: true,
+  place_id: 'vidas-work', place_name: "Vida's Work", lat: HOME.lat, lon: HOME.lon,
+  distance_m: 3200, bearing: null, battery: null, battery_state: null,
+  last_ms: T0 - 3 * HOUR, since_ms: T0 - 3 * HOUR, stale: true, gap: false,
+  accuracy: null, state: "Vida's Work",
+};
+const MILEY = {
+  key: 'miley', name: 'Miley', is_me: false, kind: 'tracker', locate: false,
+  place_id: 'home', place_name: 'Home', lat: HOME.lat, lon: HOME.lon,
+  distance_m: 0, bearing: null, battery: 72, battery_state: 'charging',
+  last_ms: T0 - 20 * MIN, since_ms: T0 - 9 * HOUR, stale: false, gap: false,
+  accuracy: 8, state: 'home',
+};
+const HOUSEHOLD = [DEVON, VIDA, MILEY];
+const stateOf = (over = {}) => ({
+  people: HOUSEHOLD, places: [], key: null, day: '2026-11-20',
+  now: T0, asof: T0, tl: null, trip: null, offline: false,
+  asking: null, failed: null, ...over,
+});
+
+/* ======================================================= the journey rule */
+
+test('A SILENCE IS NEVER A JOURNEY, whatever its duration or its evidence', () => {
+  for (const minutes of [1, 30, 240, 14_280 /* 238 hours, the real bug */]) {
+    const hole = visit({ gap: true, lat: null, lon: null, left_ms: T0 + minutes * MIN, minutes });
+    assert.equal(kindOf(hole, []), 'gap', `${minutes} min`);
+    assert.equal(kindOf(hole, [fix(0, 0), fix(20, 5000)]), 'gap',
+      `${minutes} min, with fixes wrongly handed to it`);
+  }
+});
+
+test('a row with no coordinates can never be promoted', () => {
+  const nowhere = visit({ lat: null, lon: null });
+  assert.notEqual(kindOf(nowhere, [fix(0, 0), fix(20, 5000)]), 'journey');
+});
+
+test('a named place is a stay, and an away row needs fixes that moved', () => {
+  assert.equal(kindOf(visit({ place_id: 'home' }), [fix(0, 0), fix(20, 9000)]), 'stay');
+  assert.equal(kindOf(visit(), []), 'stay');
+  assert.equal(kindOf(visit(), [fix(0, 0)]), 'stay');
+  assert.equal(kindOf(visit(), [fix(0, 0), fix(20, PLACE_RADIUS_M - 20)]), 'stay',
+    'just inside one radius is a phone that did not go anywhere');
+  assert.equal(kindOf(visit(), [fix(0, 0), fix(20, PLACE_RADIUS_M + 20)]), 'journey',
+    'just outside it is travel, evidenced');
+  assert.equal(kindOf(visit(), [fix(0, 0), fix(20, 3000)]), 'journey');
+});
+
+test('the server has the last word on what a row is', () => {
+  /* `kind` arrives in the payload and the browser does not get a second
+     opinion — the derivation above it is only the floor under a fixture or an
+     older server. Asserted in the direction that matters: a row the server
+     calls a hole stays a hole even when the browser's own arithmetic would
+     have promoted it. */
+  const moved = [fix(0, 0), fix(20, 5000)];
+  assert.equal(kindOf(visit({ kind: 'gap' }), moved), 'gap');
+  assert.equal(kindOf(visit({ kind: 'stay' }), moved), 'stay');
+  assert.equal(kindOf(visit({ kind: 'journey' }), []), 'journey');
+  // Garbage in that field falls back to deriving rather than rendering it.
+  assert.equal(kindOf(visit({ kind: 'drive' }), moved), 'journey');
+});
+
+test('a journey is named by where it ENDED, from the next row in the list', () => {
+  const visits = [
+    visit({ place_id: 'home', place_name: 'Home', arrived_ms: T0, left_ms: T0 + 60 * MIN }),
+    visit({ id: 2, arrived_ms: T0 + 60 * MIN, left_ms: T0 + 85 * MIN }),
+    visit({ id: 3, place_id: 'work', place_name: 'Work', arrived_ms: T0 + 85 * MIN, left_ms: T0 + 200 * MIN }),
+    visit({ id: 4, arrived_ms: T0 + 200 * MIN, left_ms: null }),
+  ];
+  const track = [fix(60, 0), fix(70, 1500), fix(85, 4000), fix(200, 4000), fix(215, 200)];
+  const rows = tripRows(visits, track, T0 + 220 * MIN);
+  assert.deepEqual(rows.map((r) => r.kind), ['stay', 'journey', 'stay', 'journey']);
+  assert.equal(rows[1].to, 'Work');
+  // The last journey is still going, so it ends nowhere named and says so by
+  // not naming one.
+  assert.equal(rows[3].to, null);
+});
+
+/* ========================================================== drawing a route */
+
+test('a segment is solid under two minutes and dashed over, per segment', () => {
+  const dense = [fix(0, 0), fix(1, 500), fix(2, 1000), fix(3, 1500)];
+  assert.equal(isRough(dense), false);
+  assert.deepEqual(routeRuns(dense).map((r) => r.rough), [false]);
+  assert.equal(routeRuns(dense)[0].line.length, 4, 'one polyline per RUN, not per pair');
+
+  const sparse = [fix(0, 0), fix(6, 3000), fix(12, 6000)];
+  assert.equal(isRough(sparse), true);
+  assert.deepEqual(routeRuns(sparse).map((r) => r.rough), [true]);
+
+  // Mixed: traced, then a quiet stretch, then traced again. Three runs, and
+  // the dashed one is the middle.
+  const mixed = [fix(0, 0), fix(1, 500), fix(20, 9000), fix(21, 9500)];
+  assert.deepEqual(routeRuns(mixed).map((r) => r.rough), [false, true, false]);
+  assert.equal(COARSE_MS, 2 * MIN);
+});
+
+test('A THINNED TRACK IS NEVER DRAWN MORE CONFIDENTLY THAN THE FULL ONE', () => {
+  /*
+   * Thinning only ever REMOVES points, so it can only make a segment look
+   * LONGER in time — never shorter. That is the whole reason no extra server
+   * field is needed to decide the dashing, and it is the safe direction: a
+   * thinned dense route is drawn more cautiously than it deserves.
+   *
+   * Asserted as the property, over a minute-by-minute drive: however hard it
+   * is thinned, the count of dashed runs never goes DOWN and a route that was
+   * rough never becomes smooth.
+   */
+  const full = Array.from({ length: 60 }, (_, i) => fix(i, i * 180));
+  const dashedRuns = (pts) => routeRuns(pts).filter((r) => r.rough).length;
+  assert.equal(dashedRuns(full), 0, 'a fix a minute is a traced route');
+  for (const cap of [40, 20, 10, 5, 3, 2]) {
+    const thin = thinTrack(full, cap);
+    assert.ok(thin.length <= full.length);
+    assert.ok(dashedRuns(thin) >= dashedRuns(full),
+      `thinning to ${cap} lost a dashed run`);
+    assert.ok(isRough(thin) || !isRough(full),
+      `thinning to ${cap} turned a rough route smooth`);
+    // And the endpoints survive, which is what keeps a promotion stable.
+    assert.deepEqual([thin[0].ts, thin.at(-1).ts], [full[0].ts, full.at(-1).ts]);
+  }
+});
+
+test('a journey with a quiet stretch in the middle draws dashed, not solid', () => {
+  // A tunnel, or a phone that slept. The row stays one journey — the store
+  // only splits it if the silence outruns its two-hour fuse — and the drawing
+  // is honest about the middle.
+  const pts = [fix(0, 0), fix(1, 600), fix(41, 24_000), fix(42, 24_600)];
+  const rows = tripRows([visit({ left_ms: T0 + 45 * MIN })], pts, T0 + 50 * MIN);
+  assert.equal(rows[0].kind, 'journey');
+  assert.equal(rows[0].rough, true);
+  const runs = routeRuns(rows[0].pts);
+  assert.ok(runs.some((r) => r.rough), 'the quiet middle was drawn as a trace');
+  assert.ok(runs.some((r) => !r.rough), 'the known pieces were thrown away');
+});
+
+test('distance is the straight-line sum, so it reads low rather than high', () => {
+  // Three legs of 1 km due north is 3 km, never more: nothing is snapped to a
+  // road and nothing is interpolated, and a straight line is shorter than the
+  // road it stands in for.
+  const m = runMetres([fix(0, 0), fix(1, 1000), fix(2, 2000), fix(3, 3000)]);
+  assert.ok(Math.abs(m - 3000) < 20, `${m} m`);
+  assert.equal(runMetres([fix(0, 0)]), 0);
+  assert.equal(runMetres([]), 0);
+});
+
+test('fixesIn takes the row window, and an open row runs to now', () => {
+  const track = [fix(-10, 10), fix(5, 20), fix(25, 30), fix(45, 40)];
+  assert.equal(fixesIn(track, visit(), T0 + 60 * MIN).length, 2);
+  assert.equal(fixesIn(track, visit({ left_ms: null }), T0 + 60 * MIN).length, 3);
+  assert.equal(fixesIn([{ ts: T0, lat: null, lon: null }], visit(), T0).length, 0);
+});
+
+/* =============================================================== freshness */
+
+test('ONE spelling of an age, used on the row and under the pin both', () => {
+  assert.equal(ago(0), 'now');
+  assert.equal(ago(80_000), 'now');
+  assert.equal(ago(4 * MIN), '4 min ago');
+  assert.equal(ago(59 * MIN), '59 min ago');
+  assert.equal(ago(3 * HOUR), '3h ago');
+  assert.equal(ago(25 * HOUR), 'Yesterday');
+  assert.equal(ago(3 * 24 * HOUR), '3 days ago');
+  assert.equal(ago(NaN), '');
+  // Never two units and never a bare unit letter.
+  for (const ms of [0, MIN, 40 * MIN, 5 * HOUR, 30 * HOUR, 90 * HOUR]) {
+    const s = ago(ms);
+    assert.ok(!/\dh \d/.test(s), `${s} used two units`);
+    assert.ok(!/^\d+[a-z]$/.test(s), `${s} is a unit letter on its own`);
+  }
+});
+
+test('freshness is the server\u2019s verdict, with no second threshold here', () => {
+  assert.equal(isRecent({ last_ms: T0, stale: false }), true);
+  assert.equal(isRecent({ last_ms: T0, stale: true }), false);
+  assert.equal(isRecent({ last_ms: null, stale: false }), false);
+  // A place does NOT rescue a stale reading's pin treatment any more — the
+  // bridging rule still lives in the store, it just no longer paints.
+  assert.equal(isRecent({ last_ms: T0, stale: true, place_name: 'Home' }), false);
+});
+
+test('where somebody is: a place beats a distance, and there is no geocoder', () => {
+  assert.equal(whereLine(VIDA), "Vida's Work");
+  assert.equal(whereLine(DEVON), '2.6 mi from home');
+  assert.equal(whereLine({ place_name: null, distance_m: null }), 'No location yet');
+  // The bearing is gone: "NNW" is a word off a compass. DEVON carries one and
+  // it must not reach the line.
+  assert.ok(!whereLine(DEVON).includes('NNW'));
+  // It does not change when the position goes old — the age beside it is what
+  // says the position is old.
+  assert.equal(whereLine({ ...DEVON, stale: true }), whereLine(DEVON));
+  // And a geocode string is never rendered, even when the API sends one.
+  assert.ok(!whereLine({ ...DEVON, geocode: '123 Fake St' }).includes('Fake'));
+});
+
+/* =============================================================== the fault */
+
+test('NO FAULT BAR ON AN ORDINARY QUIET EVENING', () => {
+  /* The test an earlier revision's amber failed. At this household's cadence
+     most positions are hours old most of the time; a bar that fired on that
+     would be on screen most of the evening and would have stopped saying
+     anything. */
+  assert.equal(faultOf(stateOf()), null, 'a 3-hour-old position is not a fault');
+  const quiet = HOUSEHOLD.map((p) => ({ ...p, last_ms: T0 - 20 * HOUR, stale: true }));
+  assert.equal(faultOf(stateOf({ people: quiet })), null, '20 hours is still a quiet phone');
+  assert.equal(SILENT_MS, 24 * HOUR, 'a day. A human unit, not a tuned constant');
+});
+
+test('past a day it is a fault, and it names whose and since when', () => {
+  const st = stateOf({ people: [DEVON, { ...VIDA, last_ms: T0 - 25 * HOUR }, MILEY] });
+  const bar = faultOf(st);
+  assert.ok(bar.startsWith('Vida’s phone hasn’t reported since '), bar);
+  assert.ok(!/entity|device_tracker|websocket|integration|sensor\./i.test(bar),
+    `the bar explained itself: ${bar}`);
+});
+
+test('a collar is a collar, and it is never offered an Ask', () => {
+  const st = stateOf({ people: [DEVON, VIDA, { ...MILEY, last_ms: T0 - 30 * HOUR }] });
+  assert.ok(faultOf(st).includes('Miley’s collar'), faultOf(st));
+  assert.ok(!faultOf(st).includes('phone'));
+  assert.equal(isPet(MILEY), true);
+  assert.equal(canAsk(MILEY), false);
+  assert.equal(canAsk(DEVON), true);
+  // No button, and no sentence about the absent button either.
+  const row = memberRow({ ...MILEY, stale: true }, '150 52%', 'M', T0, stateOf());
+  assert.ok(!row.includes('data-map-ask'));
+  assert.ok(!/collar|cannot|can’t/i.test(row.replace(/<[^>]*>/g, '')));
+});
+
+test('a phone that has never reported says so', () => {
+  const st = stateOf({ people: [DEVON, { ...VIDA, last_ms: null }, MILEY] });
+  assert.equal(faultOf(st), 'Vida’s phone has never reported');
+});
+
+test('several is a count, not a list', () => {
+  const st = stateOf({
+    people: [DEVON, { ...VIDA, last_ms: T0 - 25 * HOUR }, { ...MILEY, last_ms: T0 - 30 * HOUR }],
+  });
+  assert.ok(faultOf(st).startsWith('2 phones haven’t reported since '), faultOf(st));
+});
+
+test('casa not answering OUTRANKS a silent phone, and there is only ever one bar', () => {
+  const st = stateOf({
+    offline: true, asof: T0, people: [DEVON, { ...VIDA, last_ms: T0 - 25 * HOUR }, MILEY],
+  });
+  const bar = faultOf(st);
+  assert.ok(bar.startsWith('Not updating since '), bar);
+  assert.ok(!bar.includes('Vida'), 'two faults were stacked into one bar');
+  // The worst TRUE fault wins, and the ages below it keep counting: the
+  // sentence is dated from the last payload, not from now.
+  assert.ok(bar.includes('8:00') || /\d:\d\d/.test(bar), bar);
+});
+
+/* ============================================================== the markup */
+
+test('an age is on every row and under every pin, always', () => {
+  const st = stateOf();
+  const ini = peopleInitials(HOUSEHOLD);
+  for (const p of HOUSEHOLD) {
+    const row = memberRow(p, '200 85%', ini.get(p.key), T0, st);
+    const pin = pinHtml(p, '200 85%', ini.get(p.key), T0, st);
+    assert.ok(/class="map-age/.test(row), `${p.key} row had no age`);
+    assert.ok(/class="map-cuff"/.test(pin), `${p.key} pin had no age`);
+  }
+  // A member with no fix at all shows no age rather than saying "no location"
+  // twice — the where line already said it.
+  const none = { ...DEVON, last_ms: null, distance_m: null, place_name: null };
+  assert.ok(memberRow(none, '200 85%', 'D', T0, st).includes('No location yet'));
+  assert.ok(!pinHtml(none, '200 85%', 'D', T0, st).includes('map-cuff'));
+});
+
+test('a tracker is a different SHAPE, not a third colour', () => {
+  const st = stateOf();
+  assert.ok(memberRow(MILEY, '150 52%', 'M', T0, st).includes('people-av pet'));
+  assert.ok(pinHtml(MILEY, '150 52%', 'M', T0, st).includes('people-mk pet'));
+  assert.ok(!memberRow(DEVON, '200 85%', 'D', T0, st).includes(' pet'));
+});
+
+test('a hollow pin stays hollow while it is being asked', () => {
+  const st = stateOf({ asking: 'vida' });
+  const pin = pinHtml({ ...VIDA, stale: true }, '322 60%', 'V', T0, st);
+  assert.ok(pin.includes('asking'), 'no pulse while the request is in flight');
+  assert.ok(pin.includes('background:transparent'), 'asking repainted it as recent');
+});
+
+test('the dock says one thing when there is one thing to say', () => {
+  assert.ok(dockListHtml(stateOf({ people: [] })).includes('Nobody is on the map yet'));
+  /* NOBODY HAS EVER REPORTED IS NOT A FAULT — it is an install that has not
+     started. There is nothing that stopped and nothing to go and fix, so the
+     dock says what is true and offers the one thing that would help, and the
+     amber bar stays off. */
+  const noFix = HOUSEHOLD.map((p) => ({ ...p, last_ms: null, place_name: null, distance_m: null }));
+  const empty = dockListHtml(stateOf({ people: noFix }));
+  assert.equal(faultOf(stateOf({ people: noFix })), null);
+  assert.ok(empty.includes('No locations yet'));
+  assert.ok(empty.includes('Ask the phones'));
+  const old = HOUSEHOLD.map((p) => ({ ...p, stale: true, last_ms: T0 - 4 * HOUR }));
+  const quiet = dockListHtml(stateOf({ people: old }));
+  assert.ok(quiet.includes('No recent locations'));
+  // Plain, not an alarm — and NO PIN IS REMOVED, so every row is still there.
+  assert.ok(!/map-faultbar|warn|bad/.test(quiet));
+  assert.equal((quiet.match(/data-map-person=/g) || []).length, 3, 'a pin was removed');
+});
+
+test('the fault leads the list in PLAIN text, and the chrome gets the amber', () => {
+  const st = stateOf({ people: [DEVON, { ...VIDA, last_ms: T0 - 25 * HOUR }, MILEY] });
+  const list = dockListHtml(st);
+  assert.ok(list.includes('map-say fault'), 'the sentence does not lead the list');
+  assert.ok(list.includes('Vida’s phone hasn’t reported'));
+  // One alarm colour on a screen is a signal; two are decoration. The dock's
+  // copy of the sentence carries no bar and no icon.
+  assert.ok(!list.includes('map-faultbar'));
+});
+
+test('Ask appears only where there is a phone that is worth asking', () => {
+  const st = stateOf();
+  // Recent: nothing to ask for.
+  assert.ok(!memberRow(DEVON, '200 85%', 'D', T0, st).includes('data-map-ask'));
+  // Not recent, and has a phone: Ask.
+  assert.ok(memberRow(VIDA, '322 60%', 'V', T0, st).includes('>Ask<'));
+  // In flight: the pill says Asking, is disabled, and THE OLD AGE IS STILL
+  // THERE — asking a phone is not the same as it having answered.
+  const flight = memberRow(VIDA, '322 60%', 'V', T0, stateOf({ asking: 'vida' }));
+  assert.ok(flight.includes('Asking…'));
+  assert.ok(flight.includes('disabled'));
+  assert.ok(flight.includes('3h ago'));
+  // Failed: one line, and the pill is gone rather than inviting a retry loop.
+  const failed = memberRow(VIDA, '322 60%', 'V', T0, stateOf({ failed: 'vida' }));
+  assert.equal(failed.includes('Couldn’t reach Vida’s phone.'), true);
+  assert.ok(!failed.includes('data-map-ask'));
+  assert.ok(failed.includes('3h ago'), 'the position casa has must still be on the row');
+});
+
+test('Name this spot is offered on the card, but never mid-journey', () => {
+  const st = stateOf({ key: 'devon' });
+  assert.ok(personActsHtml(DEVON, st, false).includes('Name this spot'));
+  assert.ok(!personActsHtml(DEVON, st, true).includes('Name this spot'),
+    'it was offered for the whole of a drive');
+  // Not where they already are somewhere named.
+  assert.ok(!personActsHtml(VIDA, st, false).includes('Name this spot'));
+  // And not on the list, where it would sit on nearly every row.
+  assert.ok(!dockListHtml(stateOf()).includes('Name this spot'));
+});
+
+test('the person card leads with the same three fields as the row', () => {
+  const head = mapHandleHtml(stateOf({ key: 'vida' }));
+  assert.ok(head.includes('Vida'));
+  assert.ok(head.includes("Vida's Work"));
+  assert.ok(head.includes('3h ago'));
+  assert.ok(head.includes('people-scrub'), 'the day scrubber moved into the handle');
+  // The list has no card head and no scrubber: just the grabber.
+  assert.equal(mapHandleHtml(stateOf()).trim(), '<i class="map-grab"></i>');
+});
+
+test('the day is stays, journeys and holes on one rail, with three figures', () => {
+  const visits = [
+    visit({ place_id: 'home', place_name: 'Home', arrived_ms: T0, left_ms: T0 + 60 * MIN, minutes: 60 }),
+    visit({ id: 2, arrived_ms: T0 + 60 * MIN, left_ms: T0 + 85 * MIN, minutes: 25 }),
+    visit({ id: 3, place_id: 'work', place_name: 'Work', arrived_ms: T0 + 85 * MIN, left_ms: T0 + 300 * MIN, minutes: 215 }),
+    visit({ id: 4, gap: true, lat: null, lon: null, place_name: 'No data',
+      last_place_name: 'Work', arrived_ms: T0 + 300 * MIN, left_ms: T0 + 420 * MIN, minutes: 120 }),
+  ];
+  const track = [fix(60, 0), fix(61, 600), fix(85, 4000)];
+  const st = stateOf({ key: 'devon', tl: { visits, track }, now: T0 + 430 * MIN });
+  const html = dayHtml(st);
+  assert.ok(html.includes('>Stops<') && html.includes('>Trips<') && html.includes('>Travelled<'));
+  assert.ok(!html.includes('>Away<'), 'Away is replaced by Trips');
+  assert.ok(html.includes('To Work'), 'the journey is named by where it ended');
+  assert.ok(html.includes('class="trip'), 'the journey has no rail treatment');
+  assert.ok(html.includes('class="hole"'), 'the hole has no rail treatment');
+  // A hole is "No location", once, with the one fact the interval contains.
+  assert.ok(html.includes('No location'));
+  assert.ok(!html.includes('No data'), 'two spellings of the same row');
+  assert.ok(html.includes('last seen at Work'));
+  // `rough route` only on the SELECTED trip.
+  assert.ok(!html.includes('rough route'));
+  const sel = dayHtml({ ...st, trip: 1 });
+  assert.ok(sel.includes('rough route'));
+  // And a selected trip collapses the dock to that one row.
+  assert.equal((sel.match(/<li /g) || []).length, 1);
+  assert.ok(!sel.includes('>Stops<'), 'the figures stayed behind the route');
+});
+
+test('a day with nothing in it says so, and names the day it means', () => {
+  assert.ok(dayHtml(stateOf({ key: 'devon', day: '2026-11-20', tl: { visits: [], track: [] } }))
+    .includes('No location for'));
+  // The explanatory paragraph under every day is gone for good. Scanned
+  // against the comment-stripped module, because the comment that records
+  // what was removed quotes it.
+  assert.ok(!CODE.includes('simplified for this view'));
+  assert.ok(!CODE.includes('counted nowhere above'));
+});
+
+test('a mostly-empty day replaces the figures with the one true sentence', () => {
+  const visits = [
+    visit({ place_id: 'home', place_name: 'Home', arrived_ms: T0, left_ms: T0 + 30 * MIN, minutes: 30 }),
+    visit({ id: 2, gap: true, lat: null, lon: null, arrived_ms: T0 + 30 * MIN,
+      left_ms: T0 + 600 * MIN, minutes: 570 }),
+  ];
+  const html = dayHtml(stateOf({ key: 'devon', tl: { visits, track: [] }, now: T0 + 610 * MIN }));
+  assert.ok(html.includes('Most of this day has no location.'));
+  assert.ok(!html.includes('>Stops<'));
+  // The guard is kept and the amber is gone.
+  assert.ok(!/labhd|warn/.test(html));
+});
+
+/* ================================================================= places */
+
+test('the places sheet shows a name and an icon, and never a radius', () => {
+  const places = [
+    { id: 'home', name: 'Home', lat: HOME.lat, lon: HOME.lon, radius_m: 150, icon: 'home', ha_zone: 'zone.home' },
+    { id: 'gym', name: 'Gym', lat: HOME.lat, lon: HOME.lon, radius_m: 400, icon: 'gym', ha_zone: null },
+  ];
+  const html = placesSheetHtml(stateOf({ places, meHasFix: true }));
+  assert.ok(html.includes('>Home<') && html.includes('>Gym<'));
+  assert.ok(html.includes('Save where I am'));
+  assert.ok(html.includes('Press and hold the map to add a place anywhere.'));
+  assert.ok(html.includes('>Done<'));
+  // Not a radius, not a number of feet, not a mention of a Home Assistant
+  // zone — even though the fixture carries all three.
+  assert.ok(!/radius|\bft\b|400|zone/i.test(html.replace(/<[^>]*>/g, '')));
+  // The lock glyph went with the zone vocabulary.
+  assert.ok(!html.includes('people-lk'));
+});
+
+test('the editor is a name, eight icons and two buttons', () => {
+  const html = editorSheetHtml({ id: null, name: '', icon: null });
+  assert.ok(html.includes('>New place<'));
+  assert.ok(html.includes('placeholder="Work, Gym, School"'));
+  assert.ok(html.includes('Drag the pin to move it.'));
+  assert.ok(html.includes('>Cancel<') && html.includes('>Save<'));
+  // No slider, no readout, no coordinates.
+  assert.ok(!html.includes('type="range"'));
+  assert.ok(!/radius/i.test(html));
+  assert.ok(!/-?\d{2}\.\d{4}/.test(html), 'a coordinate reached the sheet');
+  // Eight tiles, each a kind from places.js, with that kind's own glyph.
+  assert.equal((html.match(/data-map-icon=/g) || []).length, 8);
+  assert.equal(PLACE_KINDS.length, 8);
+  for (const k of PLACE_KINDS) {
+    assert.ok(html.includes(`data-map-icon="${k.key}"`), `${k.key} is not in the picker`);
+    assert.ok(html.includes(`>${k.word}<`), `${k.word} is not labelled`);
+  }
+  // Delete is offered on an existing place and not on a new one.
+  assert.ok(!html.includes('data-map-del'));
+  assert.ok(editorSheetHtml({ id: 'gym', name: 'Gym', icon: 'gym' }).includes('data-map-del'));
+  assert.ok(editorSheetHtml({ id: 'gym', name: 'Gym', icon: 'gym' }).includes('Delete this place'));
+});
+
+test('THE DEFAULT ICON IS THE GENERIC PIN, never guessed from the typed name', () => {
+  /* A wrong pre-selection is worse than a neutral one, because nobody
+     notices it — and "Dad's Gym" would guess wrong either way. */
+  const fresh = editorSheetHtml({ id: null, name: '', icon: null });
+  assert.ok(/data-map-icon="other"[^>]*class|class="people-ic on" data-map-icon="other"/.test(fresh)
+    || fresh.includes('class="people-ic on" data-map-icon="other"'), 'other is not preselected');
+  assert.equal((fresh.match(/people-ic on/g) || []).length, 1, 'more than one tile is selected');
+  for (const typed of ['Gym', "Dad's Gym", 'Work', 'Church', 'School']) {
+    const h = editorSheetHtml({ id: null, name: typed, icon: null });
+    assert.ok(h.includes('class="people-ic on" data-map-icon="other"'),
+      `"${typed}" was guessed at`);
+  }
+});
+
+test('the place vocabulary is places.js\u2019s, not this module\u2019s', () => {
+  // The one bridge from a kind to a glyph, and nothing here may add a second.
+  assert.ok(!/fitness_center|cottage/.test(SRC),
+    'this module named a glyph the glyph agent vetoed at picker size');
+  assert.equal(placeGlyph('gym'), 'exercise');
+  assert.equal(placeGlyph('family'), 'group');
+  assert.equal(placeGlyph('other'), 'place');
+  assert.equal(placeGlyph('nonesuch'), 'place', 'an unknown kind still draws something');
+});
+
+/* =================================================================== copy
+ *
+ * The complete on-screen vocabulary is docs/design/map/proposal.md §12. Two
+ * directions are checked: the words that revision BANNED must not reach the
+ * screen, and the words it KEPT must still be rendered.
+ */
+
+test('NOT ONE BANNED WORD REACHES THE SCREEN', () => {
+  /*
+   * These are the words an earlier revision spent on explaining casa to the
+   * reader. The owner's verdict was "way too technical right now" — so they
+   * are out of the markup, and this is what keeps them out. `stale`, `gap`
+   * and `radius_m` still exist as FIELDS, which is why this scans the text a
+   * literal would render rather than the source.
+   */
+  const BANNED = [
+    'stale', 'fuse', 'accuracy', 'ingest', 'zone', 'radius', 'metres', 'meters',
+    'geofence', 'interpolat', 'significant location', 'device_tracker',
+    'Home Assistant', 'websocket', 'entity', 'truncated', 'thinned', 'poll',
+  ];
+  const prose = proseLiterals(CODE);
+  assert.ok(prose.length >= 20, `only ${prose.length} prose literals found — the scan broke`);
+  for (const text of prose) {
+    for (const word of BANNED) {
+      assert.ok(!new RegExp(`\\b${word}`, 'i').test(text),
+        `"${word}" is on the screen, in: ${JSON.stringify(text)}`);
+    }
+    // "gap" and "fix" are banned as NOUNS a reader would see; they are
+    // allowed inside an identifier, which the discard rules above have
+    // already dropped.
+    assert.ok(!/\b(gaps?|fixe?s?)\b/i.test(text),
+      `a store word is on the screen, in: ${JSON.stringify(text)}`);
+  }
+});
+
+test('and the retired prose is gone for good', () => {
+  for (const dead of [
+    'No data since', 'Last seen', 'No fix yet', 'Nothing recorded',
+    'mirrors a Home Assistant zone', 'Not much was recorded',
+    'the zone would put it straight back', 'Add where I am',
+    'is called out as stale', 'Only Home is named',
+  ]) {
+    assert.ok(!CODE.includes(dead), `${JSON.stringify(dead)} survived`);
+  }
+});
+
+test('every word §12 kept is still rendered', () => {
+  /*
+   * The other direction. A grep for banned words passes trivially on an empty
+   * file, so the vocabulary the design DID commit to is asserted present —
+   * each one against the surface it belongs to, rendered, not grepped out of
+   * the source.
+   */
+  const places = [{ id: 'home', name: 'Home', lat: HOME.lat, lon: HOME.lon, radius_m: 150, icon: 'home', ha_zone: null }];
+  const visits = [
+    visit({ place_id: 'home', place_name: 'Home', arrived_ms: T0, left_ms: T0 + 60 * MIN, minutes: 60 }),
+    visit({ id: 2, arrived_ms: T0 + 60 * MIN, left_ms: T0 + 85 * MIN, minutes: 25 }),
+    visit({ id: 3, place_id: 'work', place_name: 'Work', arrived_ms: T0 + 85 * MIN, left_ms: null, minutes: 100 }),
+  ];
+  const track = [fix(60, 0), fix(61, 600), fix(85, 4000)];
+  const day = stateOf({ key: 'devon', tl: { visits, track }, now: T0 + 185 * MIN });
+  const rendered = [
+    mapShellHtml(),
+    dockListHtml(stateOf()),
+    dockListHtml(stateOf({ people: [] })),
+    dockListHtml(stateOf({ people: HOUSEHOLD.map((p) => ({ ...p, last_ms: null, place_name: null, distance_m: null })) })),
+    dockListHtml(stateOf({ failed: 'devon' })),
+    dockListHtml(stateOf({ asking: 'devon' })),
+    mapHandleHtml(day),
+    personActsHtml(DEVON, day, false),
+    dayHtml(day),
+    dayHtml({ ...day, trip: 1 }),
+    placesSheetHtml(stateOf({ places, meHasFix: true })),
+    editorSheetHtml({ id: 'gym', name: 'Gym', icon: 'gym' }),
+    editorSheetHtml({ id: null, name: '', icon: null }),
+    ...HOUSEHOLD.map((p) => memberRow(p, '200 85%', 'X', T0, stateOf())),
+    ...HOUSEHOLD.map((p) => pinHtml(p, '200 85%', 'X', T0, stateOf())),
+  ].join('\n');
+
+  const KEPT = [
+    // the chrome
+    'Places', 'Show everyone', '© OpenStreetMap contributors',
+    // a member row
+    'Devon', 'Vida', 'Miley', 'Home', 'Work', '2.6 mi from home', 'No location yet',
+    'now', '3h ago', 'charging', 'Ask', 'Asking…', 'Couldn’t reach Devon’s phone.',
+    // the dock, when there is one thing to say
+    'Nobody is on the map yet', 'No locations yet', 'Ask the phones',
+    // a person's card
+    'Name this spot', 'Today',
+    // the day
+    'Stops', 'Trips', 'Travelled', 'The day', 'To Work', 'rough route',
+    // places and the editor
+    'Save where I am', 'Press and hold the map to add a place anywhere.', 'Done',
+    'New place', 'Edit place', 'Name', 'Work, Gym, School',
+    'Drag the pin to move it.', 'Cancel', 'Save', 'Delete this place',
+    // the eight kinds, as places.js words them
+    ...PLACE_KINDS.map((k) => k.word),
+  ];
+  const missing = KEPT.filter((w) => !rendered.includes(w));
+  assert.deepEqual(missing, [], `§12 copy that is no longer rendered: ${missing.join(' · ')}`);
+
+  // The fault bar's sentences, which are a function rather than markup.
+  const faults = [
+    faultOf(stateOf({ offline: true })),
+    faultOf(stateOf({ people: [DEVON, { ...VIDA, last_ms: T0 - 25 * HOUR }, MILEY] })),
+    faultOf(stateOf({ people: [DEVON, { ...VIDA, last_ms: null }, MILEY] })),
+    faultOf(stateOf({ people: [DEVON, { ...VIDA, last_ms: T0 - 25 * HOUR }, { ...MILEY, last_ms: T0 - 26 * HOUR }] })),
+    faultOf(stateOf({ people: [DEVON, VIDA, { ...MILEY, last_ms: T0 - 30 * HOUR }] })),
+  ].join('\n');
+  for (const w of ['Not updating since', 'Vida’s phone hasn’t reported since',
+    'Vida’s phone has never reported', '2 phones haven’t reported since',
+    'Miley’s collar hasn’t reported since']) {
+    assert.ok(faults.includes(w), `the fault bar no longer says ${JSON.stringify(w)}`);
+  }
+});
+
+test('the tab never claims to be live, and nothing on it pulses to suggest a feed', () => {
+  const prose = proseLiterals(CODE).join('\n');
+  assert.ok(!/\blive\b/i.test(prose), 'the tab called itself live');
+  assert.ok(!/real[- ]?time/i.test(prose));
+  // The honest claim is made by the ages, which is why they are the one thing
+  // that must re-render on a tick whether the payload changed or not.
+  assert.ok(/visible\(\) \? load\(\) : paint\(\)/.test(SRC)
+    || /else paint\(\)/.test(SRC), 'the ages stopped ticking when the poll did');
+});
+
+test('whenWord says the day the way a person would', () => {
+  const noon = Date.UTC(2026, 10, 20, 18, 0, 0);
+  assert.match(whenWord(noon, noon), /\d:\d\d/);
+  assert.equal(whenWord(noon - 24 * HOUR, noon), 'yesterday');
+  assert.match(whenWord(noon - 3 * 24 * HOUR, noon), /^[A-Z][a-z]+day$/);
+  assert.match(whenWord(noon - 20 * 24 * HOUR, noon), /^[A-Z][a-z]{2} \d+$/);
+});

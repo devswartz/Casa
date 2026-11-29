@@ -1,50 +1,88 @@
 /*
  * Map — where everyone is, and where they have been.
  *
- * Renamed from people-view.js. THE TAB IS CALLED Map AND THE API IS CALLED
- * `people`, and the asymmetry is deliberate rather than half a rename: the
- * resource is people and a map is one view of them. More to the point, the
- * tab is rendered only when the session carries the `people` SURFACE and a
- * 404 HIDES it, and config/policy.yaml is gitignored config that lives on
- * the box — so a surface rename out of step with a deploy would not error,
- * the tab would silently vanish. The surface, the routes, the audit strings,
- * the tables and this file's `people-` CSS prefix all keep the old word.
+ * The front half of casa's Life360 replacement, and the one view in casa that
+ * is not a panel page: the map IS the page, and everything else floats on it.
+ * Everything this tab does lives in this one file — the markup, the
+ * arithmetic, the Leaflet instance, the dock, the places sheet. app.js keeps
+ * only a route, a tab and a state hook, because several sessions edit that
+ * file and the smallest possible footprint there is worth a long file here.
  *
- * The front half of casa's Life360 replacement. Everything this tab does
- * lives in this one file: the markup, the arithmetic, the Leaflet map and the
- * place editor. app.js keeps only a route, a tab and a state hook, because
- * three sessions are editing that file and the smallest possible footprint
- * there is worth a long file here.
+ * THE TAB IS CALLED Map AND THE API IS CALLED `people`. That is deliberate,
+ * not half a rename. The resource is people and a map is one view of them;
+ * `/api/v1/map/:key/timeline` would be nonsense. More to the point, the tab
+ * is rendered only when the session carries the `people` SURFACE and a 404
+ * HIDES it — and `config/policy.yaml` is gitignored config that lives on the
+ * box, so a surface rename out of step with a deploy would not error, the tab
+ * would silently vanish. So the surface, the routes, the audit strings, the
+ * tables and this file's `people-` CSS prefix all keep the old word; the tab
+ * label, the route, the view id, the layout class and this file's name are
+ * the UI, and they say Map. See docs/design/map/plan.md §1.
  *
  * What it draws arrives shaped from /api/v1/people, /api/v1/places and
- * /api/v1/people/:key/timeline — see docs/design/people.md. This file knows
- * no entity ids and no zone radii of its own, and it never asks the browser
- * for a geolocation: the point of the feature is that the HOUSE knows where
- * you are. The only outbound request a visitor's browser makes is a map tile,
- * through casa's own proxy.
+ * /api/v1/people/:key/timeline — see docs/design/people.md and
+ * docs/design/map/proposal.md. This file knows no entity ids and no HA
+ * service names of its own, it never reads a Home Assistant zone, and it
+ * never asks the browser for a geolocation: the point of the feature is that
+ * the HOUSE knows where you are. The only outbound request a visitor's
+ * browser makes is a map tile, through casa's own proxy.
+ *
+ * It never says "live", and nothing pulses to suggest a feed. Positions
+ * refresh on a 20-second poll and the honest claim is made by the ages
+ * themselves — which is why an age is on every row and under every pin,
+ * always, and why they must keep counting even when the payload does not
+ * change.
  *
  * Times are 12-hour, explicitly (`hour12: true`) — a 24-hour browser locale
  * does not get to make this the one page in the house that reads 17:04.
  */
 import { svg } from './icons.js?v=21';
 /* Places are their own vocabulary — a kind key, not a glyph name. See
-   places.js for why the two are kept apart. */
+   places.js for why the two are kept apart, and why Gym draws `exercise`
+   rather than a dumbbell that collapses to a slash at picker size. This
+   module must never map a kind to a glyph itself. */
 import { PLACE_KINDS, placeGlyph } from './places.js?v=21';
-import { detailHead, esc, statsHtml } from './parts.js?v=21';
+import { esc, statsHtml } from './parts.js?v=21';
 
-/* One hue per person, so the dot on the map and the chip on the card are
+/* One hue per person, so the dot on the map and the row in the dock are
    plainly the same object. Red and amber are left out on purpose: in this app
    they mean "something is wrong", not "this is somebody". */
 const HUES = ['200 85%', '322 60%', '150 52%', '268 70%', '186 70%', '42 92%'];
 export const peopleHue = (i) => HUES[i % HUES.length];
 
-
-/* The radius ladder, in feet, so the control always lands on a round number.
-   Ends clamp inside the API's 25–20000 m: 100 ft is 30 m, 65600 ft is 20 km. */
-const RADII_FT = [100, 150, 200, 250, 330, 400, 500, 650, 800, 1000, 1300, 1600,
-  2000, 2600, 3300, 5280, 7920, 10560, 15840, 26400, 42240, 65600];
-const FT = 0.3048;
-const DEFAULT_FT = 330;             // ≈100 m, the same as a default HA home zone
+/*
+ * FIVE NUMBERS, AND THEY MEAN FIVE DIFFERENT THINGS.
+ *
+ * Named together because the next person to tune one needs to see the other
+ * four first. Three of them are thresholds about silence and they are NOT
+ * interchangeable; none of the five is ever printed on screen.
+ *
+ *   stale_sec            45 min, SERVER. Is this reading fresh? It arrives in
+ *                        the payload and the browser invents no second
+ *                        threshold of its own — `isRecent` reads the server's
+ *                        verdict and nothing else.
+ *   the visit fuse        2 h,   SERVER. Has casa stopped claiming a position
+ *                        at all? Past it the store writes a hole, with no
+ *                        coordinates, and that hole is what stops a silence
+ *                        being read as travel.
+ *   SILENT_MS            24 h,   BROWSER. Has this phone stopped working? A
+ *                        render threshold for the fault bar only. Below a day,
+ *                        silence is a phone sitting still, which is the normal
+ *                        condition of this household — a bar that fired on it
+ *                        would be on screen most of the day and would have
+ *                        stopped saying anything.
+ *   COARSE_MS             2 min,  BROWSER. Is this drawn segment a trace or a
+ *                        guess? Roughly a mile at driving speed, which is the
+ *                        scale at which a straight line between two fixes
+ *                        stops resembling a road.
+ *   PLACE_RADIUS_M      150 m,   BOTH. The size of every place, and the
+ *                        distance a journey has to clear. One number rather
+ *                        than two, because travel means ending up further
+ *                        from where you started than a place is wide.
+ */
+export const SILENT_MS = 24 * 60 * 60 * 1000;
+export const COARSE_MS = 2 * 60 * 1000;
+export const PLACE_RADIUS_M = 150;
 
 /* ---------------------------------------------------------------- clocks */
 
@@ -82,14 +120,6 @@ export function peopleDur(ms) {
   return rh ? `${d}d ${rh}h` : `${d}d`;
 }
 
-/** "40 min ago" — what the stale treatment leans on. */
-export function peopleAgo(ms, now = Date.now()) {
-  if (num(ms) == null) return 'at some point';
-  const delta = now - Number(ms);
-  if (delta < 60_000) return 'just now';
-  return `${peopleDur(delta)} ago`;
-}
-
 const ymd = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 export const peopleToday = () => ymd(new Date());
 
@@ -107,6 +137,39 @@ export function peopleDayWord(iso) {
   return D(peopleDayStart(iso)).toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' });
 }
 
+/**
+ * HOW OLD A POSITION IS, in the words a person would use.
+ *
+ * ONE form, used on the row and under the pin both, so the same fact can
+ * never appear in two spellings. "now" under 90 seconds, then minutes, then
+ * hours, then days. Never two units, never a unit letter on its own.
+ *
+ * This replaced a pair of functions that wrote sentences — "No data since
+ * 10:04 PM", "Last seen 1.5 mi SE of home, 8h 4m ago". The facts they carried
+ * are still on screen; they are now a place or a distance in one field and a
+ * number in the next, rather than a paragraph in both.
+ */
+export function ago(ms) {
+  if (!Number.isFinite(ms)) return '';
+  const s = Math.max(0, Math.round(ms / 1000));
+  if (s < 90) return 'now';
+  const m = Math.round(s / 60);
+  if (m < 60) return `${m} min ago`;
+  const h = Math.round(m / 60);
+  if (h < 24) return `${h}h ago`;
+  const d = Math.round(h / 24);
+  return d === 1 ? 'Yesterday' : `${d} days ago`;
+}
+
+/** "4:12 PM" today, "yesterday", "Friday" this week, "Nov 14" before that. */
+export function whenWord(ms, now = Date.now()) {
+  const days = Math.round((peopleDayStart(ymd(D(now))) - peopleDayStart(ymd(D(ms)))) / 86_400_000);
+  if (days <= 0) return peopleClock(ms);
+  if (days === 1) return 'yesterday';
+  if (days < 7) return D(ms).toLocaleDateString([], { weekday: 'long' });
+  return D(ms).toLocaleDateString([], { month: 'short', day: 'numeric' });
+}
+
 /* ------------------------------------------------------------- distances */
 
 /** Miles and feet, because this is the household with the °F thermostat. */
@@ -119,16 +182,6 @@ export function peopleDist(m) {
   return `${Math.round(mi)} mi`;
 }
 
-/* A radius in the units the rest of this tab speaks. Rounded to the nearest
-   ten above a thousand feet, because the API stores metres: pick 1000 ft, and
-   305 m comes back as 1001, which reads like a typo rather than a radius. */
-const ftWord = (ft) => {
-  const n = ft >= 1000 ? Math.round(ft / 10) * 10 : ft;
-  return n < 2000 ? `${n} ft` : `${(n / 5280).toFixed(1)} mi`;
-};
-
-/* The one number the API does not carry: how far a day's track actually ran.
-   Thinning upstream can only make this smaller, never larger. */
 function haversineM(aLat, aLon, bLat, bLon) {
   const r = Math.PI / 180;
   const dLat = (bLat - aLat) * r, dLon = (bLon - aLon) * r;
@@ -136,55 +189,122 @@ function haversineM(aLat, aLon, bLat, bLon) {
     + Math.cos(aLat * r) * Math.cos(bLat * r) * Math.sin(dLon / 2) ** 2;
   return 2 * 6371008.8 * Math.asin(Math.min(1, Math.sqrt(s)));
 }
-/**
- * The windows the day has no data for, from the timeline's own gap rows.
- *
- * A gap is not a journey and not a stay. The store writes it as its own row
- * rather than letting a stay swallow it, and everything derived from the
- * track here has to respect that or it invents movement that was never
- * recorded.
+
+/* ------------------------------------------------------- stays & journeys */
+/*
+ * A day is an alternating sequence of stays and journeys on one rail, and a
+ * journey is a ROW WITH A DURATION rather than the blank space between two
+ * stays. None of it is stored: the server answers each timeline row with a
+ * `kind`, derived on read from the row plus the day's own track, and
+ * everything below is the drawing.
  */
-export function peopleGaps(visits) {
-  return (visits || [])
-    .filter((v) => v.gap)
-    .map((v) => ({ from: num(v.arrived_ms), to: num(v.left_ms) ?? Infinity }))
-    .filter((g) => g.from != null);
+
+/** The fixes that fall inside one timeline row. */
+export function fixesIn(track, v, now = Date.now()) {
+  const to = v.left_ms == null ? now : Number(v.left_ms);
+  return (track || []).filter((t) => t && num(t.lat) != null && num(t.lon) != null
+    && t.ts >= Number(v.arrived_ms) && t.ts <= to);
 }
 
-/* Strict on both ends: a segment that merely ENDS where a silence begins (or
-   begins where one ends) is the last thing actually observed, and dropping it
-   would under-count the day by one leg. Only a segment that genuinely
-   straddles the hole is thrown away. */
-const spansGap = (a, b, gaps) => gaps.some((g) => a < g.to && b > g.from);
+/**
+ * WHAT A TIMELINE ROW IS.
+ *
+ * The server decides this and sends it, so the first branch is the one that
+ * normally runs: `kind` is authoritative and the browser does not get a
+ * second opinion. The derivation below it is the floor under a payload that
+ * carries no `kind` — a captured fixture, or an older server — and it is
+ * written to the SAME rule as `visitKind()` in src/people.ts, in the same
+ * order, for the same reasons:
+ *
+ *  1. A GAP IS NEVER A JOURNEY, and that is structural rather than a
+ *     threshold: the store writes a hole with no coordinates, deliberately,
+ *     because a hole has no position. Treating silence as travel is the bug
+ *     that once merged ten days of real history into one open away row 238
+ *     hours long, about somebody who slept at home every one of those nights.
+ *  2. A named place is a stay. Nothing about a place is ever a trip.
+ *  3. An away row is promoted ONLY on the strength of fixes that moved — at
+ *     least two of them, more than one place radius apart end to end. An
+ *     interval on its own promotes nothing. If anyone "simplifies" this into
+ *     "an away row is a trip", the 238-hour bug is back in a new costume.
+ */
+export function kindOf(v, pts) {
+  if (v.kind === 'stay' || v.kind === 'journey' || v.kind === 'gap') return v.kind;
+  if (v.gap) return 'gap';
+  if (v.place_id != null) return 'stay';
+  /* No position on the row at all. Not a hole — only the store says that —
+     but certainly not evidence of travel either. */
+  if (num(v.lat) == null || num(v.lon) == null) return 'stay';
+  if (pts.length < 2) return 'stay';
+  const a = pts[0], b = pts[pts.length - 1];
+  return haversineM(a.lat, a.lon, b.lat, b.lon) > PLACE_RADIUS_M ? 'journey' : 'stay';
+}
+
+/** How far the drawn fixes actually run. Straight lines, so it reads low. */
+export function runMetres(pts) {
+  let m = 0;
+  for (let i = 1; i < pts.length; i++) {
+    m += haversineM(pts[i - 1].lat, pts[i - 1].lon, pts[i].lat, pts[i].lon);
+  }
+  return m;
+}
+
+/** Is any drawn segment of this route a guess rather than a trace? */
+export const isRough = (pts) => pts.some((q, i) => i > 0 && q.ts - pts[i - 1].ts > COARSE_MS);
 
 /**
- * The day's track, cut into runs wherever it crosses a window with no data.
+ * A route, split into runs of the same confidence.
  *
- * One continuous polyline through a four-hour hole draws a confident straight
- * line across town that nothing ever observed. Breaking it is the honest
- * picture: two runs with a hole between them.
+ * Returns `[{ rough, line: [[lat,lon], …] }]`. Consecutive segments of the
+ * same kind become ONE polyline, so a 500-fix day costs a handful of paths
+ * instead of 499 of them.
+ *
+ * Solid where two consecutive fixes are close together in time, dashed where
+ * they are not. The dash is not decoration and not a legend entry: a dashed
+ * segment is a straight line between two places the phone actually was, with
+ * no evidence at all about anything in between. casa does not snap to roads
+ * and does not interpolate — absence of data is not data.
+ *
+ * Thinning upstream can only REMOVE points, which can only make a segment
+ * look longer in time, so a thinned dense route is drawn more cautiously than
+ * it deserves and never less. That is the safe direction, and it is why no
+ * extra field from the server is needed to decide any of this.
  */
-export function peopleRuns(track, gaps) {
+export function routeRuns(pts) {
   const runs = [];
-  let run = [];
-  for (let i = 0; i < (track || []).length; i++) {
-    const t = track[i];
-    if (i && spansGap(track[i - 1].ts, t.ts, gaps)) { if (run.length > 1) runs.push(run); run = []; }
-    run.push([t.lat, t.lon]);
+  for (let i = 1; i < pts.length; i++) {
+    const rough = pts[i].ts - pts[i - 1].ts > COARSE_MS;
+    const last = runs[runs.length - 1];
+    if (last && last.rough === rough) last.line.push([pts[i].lat, pts[i].lon]);
+    else runs.push({ rough, line: [[pts[i - 1].lat, pts[i - 1].lon], [pts[i].lat, pts[i].lon]] });
   }
-  if (run.length > 1) runs.push(run);
   return runs;
 }
 
-/** Metres along the track, never across a hole in it. */
-function trackLength(track, gaps = []) {
-  let sum = 0;
-  for (let i = 1; i < (track || []).length; i++) {
-    const a = track[i - 1], b = track[i];
-    if (spansGap(a.ts, b.ts, gaps)) continue;
-    sum += haversineM(a.lat, a.lon, b.lat, b.lon);
+/**
+ * The day's rows, each with what it is and — for a journey — where it ended.
+ *
+ * The destination comes from the NEXT row in the same ordered list, which is
+ * why this is a pass over the timeline rather than a property of a row. A
+ * journey that ends in a hole, or one that is still going, has no destination
+ * and says so by not naming one.
+ */
+export function tripRows(visits, track, now = Date.now()) {
+  const out = (visits || []).map((v) => {
+    const pts = fixesIn(track, v, now);
+    const kind = kindOf(v, pts);
+    return {
+      v, pts, kind,
+      metres: kind === 'journey' ? runMetres(pts) : 0,
+      rough: kind === 'journey' ? isRough(pts) : false,
+      to: null,
+    };
+  });
+  for (let i = 0; i < out.length; i++) {
+    if (out[i].kind !== 'journey') continue;
+    const next = out[i + 1];
+    out[i].to = next && next.kind === 'stay' && next.v.place_name ? next.v.place_name : null;
   }
-  return sum;
+  return out;
 }
 
 /* ---------------------------------------------------------------- people */
@@ -194,95 +314,52 @@ const firstName = (p) => String(p.name || p.key || '').split(/\s+/)[0];
 const hasFix = (p) => num(p.lat) != null && num(p.lon) != null;
 
 /**
- * Where someone is, in one phrase.
+ * RECENT, OR NOT. The whole freshness vocabulary of this tab.
  *
- * Inside a place it is the place's name. Outside one it is distance and
- * bearing from home, computed in the house — there is no geocoder in this
- * app and household coordinates never leave the building.
+ * The server already decides this — `stale` is its verdict against its own
+ * fuse — so there is no second threshold invented in the browser. An earlier
+ * revision had five states here (fresh / held / stale / gap / asking) and a
+ * key to read them by; a person either has a recent location or they do not,
+ * and that is the only distinction worth putting on a map. How old it is, is
+ * said in words beside it.
  */
-function locWord(p) {
-  if (p.place_name) return p.place_name;
-  if (num(p.distance_m) != null) {
-    const d = peopleDist(p.distance_m);
-    return p.bearing ? `${d} ${p.bearing} of home` : `${d} from home`;
-  }
-  return p.geocode || null;
-}
+export const isRecent = (p) => num(p.last_ms) != null && !p.stale;
 
-export function peopleWhere(p) {
-  const loc = locWord(p);
-  if (loc) return loc;
-  if (!p.state || p.state === 'unknown') return 'No fix yet';
-  return titled(p.state);
+/**
+ * WHERE SOMEONE IS, in as few words as the truth allows.
+ *
+ * A saved place gives its name. Outside one it is a distance from home,
+ * computed in the house — there is no geocoder in this app and household
+ * coordinates never leave the building. The compass bearing went with the
+ * prose: "NNW" is a word off a compass, not a word off a kitchen table.
+ *
+ * It DOES NOT CHANGE when a position goes old, and that is the point: the age
+ * beside it is what says the position is old. Two facts, one each, neither
+ * hedged.
+ */
+export function whereLine(p) {
+  if (p.place_name) return p.place_name;
+  if (num(p.distance_m) != null) return `${peopleDist(p.distance_m)} from home`;
+  return 'No location yet';
 }
 
 /**
- * The one phrase that goes first on a card.
+ * A thing with a tracker on it rather than a person.
  *
- * `gap` is not `stale` and the difference is the whole point of this
- * function. `stale` means the reading is not fresh — an hour-old fix out on a
- * road is still a whereabouts, and it renders as one. `gap` means there is no
- * whereabouts to report at all: the phone has gone quiet somewhere unnamed,
- * and `since_ms` is when the SILENCE began rather than an arrival. So a gap
- * says "No data since 10:04 PM" and never names a place and never says Away —
- * ten days of quiet once derived as a single open away row, which would have
- * read "away since ten days ago" about somebody who slept at home every one
- * of those nights.
- *
- * A named place is exempt, however quiet it goes: "Home since 10 PM" is
- * honest, because a named place does bridge a silence. The store will not set
- * `gap` in that case, and the place still wins here if it ever does.
+ * From the server's `kind`, which is derived from the absence of an
+ * `ha_person` entry. Never sniffed from the name, the battery entity's suffix
+ * or the source string — all three are guesses that break the day somebody
+ * adds a second tracker.
  */
-export function peopleHeadline(p) {
-  if (p.place_name) return p.place_name;
-  if (p.gap) {
-    const began = peopleClock(p.since_ms);
-    return began ? `No data since ${began}` : 'No data';
-  }
-  return peopleWhere(p);
-}
+export const isPet = (p) => p.kind === 'tracker';
 
-/** The short form, for the one-line verdict at the top. */
-function shortWhere(p) {
-  if (p.place_name) return p.place_name.toLowerCase();
-  if (p.gap) return 'no data';
-  if (num(p.distance_m) != null) return `${peopleDist(p.distance_m)} away`;
-  if (!p.state || p.state === 'unknown') return 'no fix';
-  return String(p.state).toLowerCase();
-}
-
-/** How long they have been there — or how long ago we last heard anything. */
-export function peopleSince(p, now = Date.now()) {
-  /* In a gap the coordinates are still the one fact the silence contains, and
-     they are worth showing — as a last sighting, explicitly, never as a
-     current position. The line above has already said there is no data. */
-  if (p.gap && !p.place_name) {
-    const where = locWord(p);
-    const when = num(p.last_ms) != null ? peopleAgo(p.last_ms, now) : null;
-    if (where && when) return `Last seen ${where}, ${when}`;
-    if (where) return `Last seen ${where}`;
-    if (when) return `Last seen ${when}`;
-    return 'No position has been reported';
-  }
-  /* Not fresh, and no named place to vouch for the position: say how old it
-     is rather than presenting a coordinate as current.
-     A NAMED place is exempt. It bridges a silence — that is the store's own
-     rule and the reason `gap` is never set at one — so a quiet stay there is
-     still a stay, and the honest line is "9h · since 9:30 PM" rather than a
-     last-seen warning about somebody sitting in their own living room. At the
-     real cadence (a burst while moving, nothing while still) every evening at
-     home would otherwise read as an alarm. */
-  if (p.stale && !p.place_name) {
-    if (num(p.last_ms) == null) return '';
-    return `Last seen ${peopleAgo(p.last_ms, now)}`;
-  }
-  const since = num(p.since_ms);
-  if (since == null) return '';
-  const when = ymd(D(since)) === peopleToday()
-    ? peopleClock(since)
-    : `${peopleDayWord(ymd(D(since))).toLowerCase()} ${peopleClock(since)}`;
-  return `${peopleDur(now - since)} · since ${when}`;
-}
+/**
+ * Can this member's phone be asked to report?
+ *
+ * Config, answered by the API as a boolean. A collar has no phone, so it gets
+ * no button — and no sentence about the absent button either.
+ */
+export const canAsk = (p) => !isPet(p) && !!p.locate;
 
 /**
  * One or two letters for the marker. Two people whose names both start with V
@@ -301,18 +378,6 @@ export function peopleInitials(people) {
   return out;
 }
 
-/*
- * Is this position actually in doubt?
- *
- * `stale` alone is neither necessary nor sufficient. At a NAMED place a
- * silence is bridged by the place itself, so the amber "last seen" treatment
- * there would put a warning on somebody sitting in their own living room — at
- * the real reporting cadence, every quiet evening. Away from one, a stale
- * coordinate is exactly the thing that needs marking, and a `gap` is doubt by
- * definition whether or not the shorter fuse has also blown.
- */
-const inDoubt = (p) => (!!p.stale || !!p.gap) && !p.place_name;
-
 const charging = (p) => {
   const s = String(p.battery_state || '');
   return /charg|full/i.test(s) && !/not[_ ]?charg|discharg/i.test(s);
@@ -323,7 +388,7 @@ const charging = (p) => {
  *
  * A phone whose companion app has its sensors switched off at the app level
  * exposes no battery entity at all, and that is a normal configuration here.
- * A person with no battery shows no battery — not "unknown", not 0%.
+ * A member with no battery shows no battery — not "unknown", not 0%.
  */
 function batteryHtml(p) {
   const b = num(p.battery);
@@ -337,20 +402,66 @@ function batteryHtml(p) {
     </span>`;
 }
 
-/*
- * A marker's inner HTML — wrapped in an L.divIcon by the controller.
- *
- * A person in a gap gets a hollow mark rather than a solid dot: what is on
- * the map is where they were last SEEN, not where they are, and a filled dot
- * identical to everyone else's would assert the second. Painted inline
- * because styles.css belongs to a section this change may not touch.
- */
-const GHOST_PAINT = 'background:transparent;opacity:.62;color:hsl(var(--h) 74%);'
-  + 'box-shadow:inset 0 0 0 2px hsl(var(--h) 52%)';
+/* ------------------------------------------------------------ the fault */
 
-function markerHtml(p, hue, initials) {
-  return `<i class="people-mk${inDoubt(p) ? ' stale' : ''}"
-    style="--h:${esc(hue)}${p.gap ? `;${GHOST_PAINT}` : ''}"><b>${esc(initials)}</b></i>`;
+/**
+ * THE ONE FAULT, IF THERE IS ONE.
+ *
+ * Devon's posture, in his words: *"I would rather they not fire if there's an
+ * issue so that we could see issues with the system."* That is a design
+ * instruction, so this tab fails VISIBLY. The rule is the worst TRUE fault,
+ * named precisely enough to act on, and never explained:
+ *
+ *   1. casa is not answering             → what stopped, and when it last did
+ *   2. one member silent over a day      → whose, and since when
+ *   3. several                           → how many, and since when
+ *   4. otherwise                         → no bar at all
+ *
+ * A DAY IS THE THRESHOLD, and it is a human unit rather than a tuned
+ * constant. Below it, silence is a phone sitting still, which is the normal
+ * state of this house; a bar that fired on that would be on screen most of
+ * the evening and would have stopped saying anything. Past it, the phone has
+ * stopped talking to casa, which is a thing to go and fix.
+ *
+ * What it never does is explain. No entity ids, no transport errors, no
+ * integration names — *what* stopped and *since when* is the part a person
+ * can act on, and *why* belongs in the Lab tab.
+ *
+ * A pure function of the payload the tab already has, plus the browser's own
+ * knowledge that the last poll failed. It needs no new API.
+ */
+export function faultOf(st) {
+  if (st.offline) return `Not updating since ${peopleClock(st.asof)}`;
+  const now = st.now || Date.now();
+  const ps = st.people || [];
+  /*
+   * NOBODY HAS EVER REPORTED IS NOT A FAULT. It is an install that has not
+   * started yet: there is nothing that stopped and nothing to go and fix, and
+   * a bar that said so would be on screen for ever on a fresh box. The dock
+   * says "No locations yet" and offers the one thing that would help.
+   *
+   * A single member who has never reported, among others who do, IS a fault —
+   * that phone is not working — and the branch below names it.
+   */
+  if (!ps.some((p) => num(p.last_ms) != null)) return null;
+  const dead = ps.filter((p) => num(p.last_ms) == null || now - Number(p.last_ms) > SILENT_MS);
+  if (!dead.length) return null;
+  /* A collar is a collar. It is never called a phone, and it is never offered
+     an Ask. */
+  const noun = (p) => `${firstName(p)}’s ${isPet(p) ? 'collar' : 'phone'}`;
+  if (dead.length === 1) {
+    const p = dead[0];
+    return num(p.last_ms) == null
+      ? `${noun(p)} has never reported`
+      : `${noun(p)} hasn’t reported since ${whenWord(Number(p.last_ms), now)}`;
+  }
+  const seen = dead.map((p) => num(p.last_ms)).filter((t) => t != null);
+  const oldest = seen.length ? Math.max(...seen) : null;
+  /* Plural, and it says phones even when one of them is a collar: the bar is
+     one line and naming three nouns in it would be a sentence. The singular
+     branch above is the one that gets the noun right, and it is the branch
+     that fires in a household this size. */
+  return `${dead.length} phones haven’t reported${oldest == null ? '' : ` since ${whenWord(oldest, now)}`}`;
 }
 
 /* ------------------------------------------------------------- the shell */
@@ -358,54 +469,39 @@ function markerHtml(p, hue, initials) {
 /*
  * Written once, then left alone.
  *
- * Everything that changes lives in #people-top and #people-body; the map
- * between them is a live Leaflet instance that has to survive a repaint, or
- * the 20-second poll would snatch the map out from under a finger mid-pan.
+ * Everything that changes lives in the dock's handle and scroller, in the two
+ * chrome slots and in the sheet; the map behind them is a live Leaflet
+ * instance that has to survive a repaint, or the 20-second poll would snatch
+ * the map out from under a finger mid-pan.
+ *
+ * THE SHEET IS INSIDE THE VIEW ELEMENT. `--lab` is declared per view, and a
+ * sheet rendered outside it paints its Save button and its selected icon tile
+ * with an invalid colour — which is to say invisible.
  *
  * The attribution is ours rather than Leaflet's own control: OpenStreetMap's
- * credit is required and stays visible, and writing it by hand means the page
- * emits no link to anywhere outside this house.
+ * credit is required and stays visible in both dock positions, and writing it
+ * by hand means the page emits no link to anywhere outside this house. It may
+ * be relocated; it may never be hidden.
  */
-export function peopleShellHtml() {
-  return `<div id="people-top" class="people-top"></div>
-    <div class="people-mapwrap">
-      <div id="people-map" class="people-map"></div>
-      <div class="people-mapacts">
-        <button class="people-mapbtn" data-people-zoom="1" type="button" aria-label="Zoom in">+</button>
-        <button class="people-mapbtn" data-people-zoom="-1" type="button" aria-label="Zoom out">−</button>
-        <button class="people-mapbtn" data-people-fit="1" type="button" aria-label="Fit the map">${svg('search')}</button>
-      </div>
-      <span class="people-attr">© OpenStreetMap contributors</span>
-      <p class="people-mapnote" id="people-mapnote" hidden></p>
+export function mapShellHtml() {
+  return `<div id="map-stage" class="map-stage"></div>
+    <div class="map-top">
+      <button class="people-mapbtn map-places-btn" data-map-places="1" type="button"
+        aria-label="Places">${svg('place')}</button>
+      <button id="map-faultbar" class="map-faultbar" data-map-raise="1" type="button" hidden></button>
+      <div id="map-follow" class="map-follow" hidden></div>
     </div>
-    <div id="people-body" class="people-body"></div>
-    <div id="people-sheet" class="people-sheet" hidden></div>`;
-}
-
-/** The one-line verdict above the map, or a person page's head and scrubber. */
-export function peopleTopHtml(st) {
-  if (st.key) return personTopHtml(st);
-  const ps = st.people || [];
-  if (!ps.length) return '';
-  const atHome = ps.filter((p) => p.place_id === 'home' || /^home$/i.test(p.state || ''));
-  // Amber for a position actually in doubt, not merely for a quiet phone: a
-  // whole household at home all evening is the normal state of this house,
-  // not a warning.
-  const doubtful = ps.filter(inDoubt);
-  const line = atHome.length === ps.length
-    ? (ps.length === 1 ? 'Home' : ps.length === 2 ? 'Both home' : 'Everyone home')
-    : ps.map((p) => `${firstName(p)} ${shortWhere(p)}`).join(' · ');
-  return `<div class="labhd ${doubtful.length ? 'warn' : 'ok'}"><i></i>
-    <b>${esc(line)}</b><s>${esc(st.asof ? peopleClock(st.asof) : '')}</s></div>`;
-}
-
-function personTopHtml(st) {
-  const p = (st.people || []).find((x) => x.key === st.key);
-  // The headline and the since line, in that order, the same two facts the
-  // card shows. peopleSince() already says its own piece about a stale
-  // reading or a silence, so there is no third branch for staleness here.
-  const sub = p ? [peopleHeadline(p), peopleSince(p, st.now)].filter(Boolean).join(' · ') : '';
-  return detailHead(p ? p.name : titled(st.key), sub, 'People') + scrubHtml(st.day);
+    <div class="map-acts">
+      <button class="people-mapbtn" data-map-fit="1" type="button"
+        aria-label="Show everyone">${svg('search')}</button>
+    </div>
+    <span class="people-attr">© OpenStreetMap contributors</span>
+    <p class="people-mapnote" id="map-note" hidden></p>
+    <div id="map-dock" class="map-dock">
+      <div id="map-handle" class="map-handle"></div>
+      <div id="map-scroll" class="map-scroll"></div>
+    </div>
+    <div id="map-sheet" class="people-sheet" hidden></div>`;
 }
 
 /** Prev, next, and today always one tap away. */
@@ -413,127 +509,213 @@ function scrubHtml(day) {
   const today = peopleToday();
   const atToday = day === today;
   return `<div class="people-scrub">
-    <button class="people-mapbtn" data-people-day="${esc(dayShift(day, -1))}" type="button"
+    <button class="people-mapbtn" data-map-day="${esc(dayShift(day, -1))}" type="button"
       aria-label="Previous day">${svg('chevron_left')}</button>
     <b>${esc(peopleDayWord(day))}</b>
-    <button class="people-mapbtn" data-people-day="${esc(dayShift(day, 1))}" type="button"
+    <button class="people-mapbtn" data-map-day="${esc(dayShift(day, 1))}" type="button"
       aria-label="Next day"${atToday ? ' disabled' : ''}>${svg('chevron_right')}</button>
-    ${atToday ? '' : `<button class="pill" data-people-day="${esc(today)}" type="button">Today</button>`}
+    ${atToday ? '' : `<button class="pill" data-map-day="${esc(today)}" type="button">Today</button>`}
   </div>`;
 }
 
-/* ----------------------------------------------------------- the overview */
+/**
+ * The dock's handle: a grabber, and — on a person's page — their own three
+ * fields and the day scrubber.
+ *
+ * Name, where, and how long ago: the same three facts the row carried, in the
+ * same order, so nothing has to be re-learned on the way in.
+ */
+export function mapHandleHtml(st) {
+  const sel = (st.people || []).find((p) => p.key === st.key) || null;
+  if (!sel) return '<i class="map-grab"></i>';
+  const recent = isRecent(sel);
+  const age = num(sel.last_ms) == null ? '' : ago((st.now || Date.now()) - Number(sel.last_ms));
+  return `<i class="map-grab"></i>
+    <div class="map-head"><b>${esc(sel.name)}</b>
+      <s>${esc(whereLine(sel))}</s>
+      <span class="map-age${recent && age === 'now' ? ' now' : ''}">${esc(age)}</span></div>
+    ${scrubHtml(st.day)}`;
+}
 
-function personCard(p, hue, initials, now) {
-  // The street, when it is not already the line above it — distance-and-
-  // bearing and an address are two different facts, and a person in a gap
-  // deserves both as a last sighting; but when there are no coordinates to
-  // measure, the line above IS the geocode and repeating it says nothing.
-  const geo = !p.place_name && p.geocode && locWord(p) !== p.geocode ? p.geocode : '';
-  return `<button class="people-card${inDoubt(p) ? ' stale' : ''}" data-person="${esc(p.key)}"
-      style="--h:${esc(hue)}" type="button">
-    <span class="people-av"><b>${esc(initials)}</b></span>
+/* ------------------------------------------------------------- the rows */
+
+/**
+ * ONE MEMBER, IN THE DOCK.
+ *
+ * Four fields, and a fifth only when there is something to do: who, where,
+ * when, battery, and Ask.
+ *
+ * A `<div role="button">` rather than a `<button>`, because the row carries
+ * the Ask pill and a button inside a button is not a thing. The whole row is
+ * still one tap target through the delegated handler.
+ */
+export function memberRow(p, hue, initials, now, st) {
+  const asking = st.asking === p.key;
+  const recent = isRecent(p);
+  /* No fix at all: the where line already says "No location yet", so the age
+     field stays empty rather than saying it a second time. */
+  const age = num(p.last_ms) == null ? '' : ago(now - Number(p.last_ms));
+  const failed = st.failed === p.key;
+  let act = '';
+  if (asking) {
+    act = '<button class="map-pill asking" disabled type="button">Asking…</button>';
+  } else if (!failed && canAsk(p) && !recent) {
+    act = `<button class="map-pill quiet" data-map-ask="${esc(p.key)}" type="button">Ask</button>`;
+  }
+  return `<div class="map-row${recent ? '' : ' old'}${st.key === p.key ? ' sel' : ''}"
+      role="button" tabindex="0" data-map-person="${esc(p.key)}" style="--h:${esc(hue)}">
+    <span class="people-av${isPet(p) ? ' pet' : ''}"><b>${esc(initials)}</b></span>
     <span class="people-who">
-      <b>${esc(p.name)}</b>
-      <s class="people-at">${esc(peopleHeadline(p))}</s>
-      <s>${esc(peopleSince(p, now))}</s>
-      ${geo ? `<s class="people-geo">${esc(geo)}</s>` : ''}
+      <b>${esc(p.name)}${p.is_me ? '<s class="map-you">you</s>' : ''}</b>
+      <s class="people-at">${esc(whereLine(p))}</s>
     </span>
-    ${batteryHtml(p)}
+    <span class="map-fresh">
+      <span class="map-age${recent && age === 'now' ? ' now' : ''}">${esc(age)}</span>
+      ${batteryHtml(p)}
+    </span>
     <span class="people-go">${svg('chevron_right')}</span>
-  </button>`;
+    ${failed ? `<p class="map-fail">Couldn’t reach ${esc(firstName(p))}’s phone.</p>` : ''}
+    ${act ? `<span class="map-rowact">${act}</span>` : ''}
+  </div>`;
 }
 
 /**
- * The places list.
+ * THE DOCK'S LIST. Places are not here — they are behind the pin button.
  *
- * Everyone who can open this tab sees the geofences, and everyone who can see
- * them can name one: place writes follow the `people` surface rather than a
- * role, so the rows open for anyone the tab opened for. Knowing which circle
- * "Work" actually means is the whole point of the place names on the cards.
- *
- * The non-interactive branch stays for a caller with no session at all, so
- * this never renders a row that would 404 — the house convention is that a
- * thing you may not do does not appear as a button.
+ * There is no verdict line above the rows. One used to say "2 home · Devon
+ * out · Vida at Vida's Work" directly above the rows that said the same
+ * thing, and it forced a third dock position to exist so there would be
+ * something to show when the dock was down.
  */
-function placesHtml(places, canEdit, meHasFix, meOnMap) {
-  const rows = (places || []).map((pl) => {
-    const ft = Math.round(Number(pl.radius_m || 0) / FT);
-    const mirrored = !!pl.ha_zone;
-    const [open, close] = canEdit
-      ? [`<button class="people-place-row" data-people-place="${esc(pl.id)}" type="button">`, '</button>']
-      : ['<div class="people-place-row flat">', '</div>'];
-    return `${open}
-      <span class="people-plg">${svg(placeGlyph(pl.icon))}</span>
-      <span class="people-who"><b>${esc(pl.name)}</b><s>${esc(ftWord(ft))} radius${mirrored ? ' · mirrors a Home Assistant zone' : ''}</s></span>
-      ${mirrored ? `<span class="people-lk">${svg('lock')}</span>` : ''}
-      ${canEdit ? `<span class="people-go">${svg('chevron_right')}</span>` : ''}
-    ${close}`;
-  }).join('');
-  return `<section class="block"><h3>Places<span>${(places || []).length} on the map</span></h3>
-    ${canEdit && meOnMap ? `<div class="pacts">
-      <button class="pact" data-people-here="1" type="button"${meHasFix ? '' : ' disabled'}>
-        ${svg('home')}<span><b>Add where I am</b>
-        <s>${meHasFix ? 'Names the spot your own phone is reporting right now.'
-          : 'Needs a fix from your own phone first.'}</s></span></button>
-    </div>` : ''}
-    ${rows ? `<div class="people-places">${rows}</div>`
-      : `<p class="empty">No places yet.${canEdit ? ' Home arrives on its own from the Home Assistant zone.' : ''}</p>`}
-    ${canEdit ? '<p class="note">Press and hold anywhere on the map to add a place there.</p>' : ''}
-  </section>`;
-}
-
-export function peopleBodyHtml(st) {
-  if (st.key) return personBodyHtml(st);
-  if (st.err) return `<p class="empty">${esc(st.err)}</p>`;
-  const ps = st.people;
-  if (!ps) return '<p class="empty">loading…</p>';
+export function dockListHtml(st) {
+  const ps = st.people || [];
   const now = st.now || Date.now();
+  if (!ps.length) return '<p class="map-say"><b>Nobody is on the map yet</b></p>';
+
   const ini = peopleInitials(ps);
-  const cards = ps.length
-    ? `<div class="people-list">${ps.map((p, i) => personCard(p, peopleHue(i), ini.get(p.key) || '?', now)).join('')}</div>`
-    : '<p class="empty">Nobody is on the map yet.</p>';
-  return cards
-    + placesHtml(st.places, st.canEdit, st.meHasFix, st.meOnMap)
-    + (st.staleSec ? `<p class="note">A fix older than ${peopleDur(st.staleSec * 1000)} is called out as stale.</p>` : '');
+  const hues = new Map(ps.map((p, i) => [p.key, peopleHue(i)]));
+  const askable = ps.some(canAsk);
+  const anyFix = ps.some((p) => num(p.last_ms) != null);
+  const anyRecent = ps.some(isRecent);
+  let say = '';
+
+  const fault = faultOf(st);
+  if (fault) {
+    /* The amber bar in the chrome already carries this, where it is visible
+       with the dock tucked away. Repeating it at the head of the list is for
+       the reader who is already looking down here — and it is PLAIN, because
+       one alarm colour on a screen is a signal and two are decoration. */
+    say = `<p class="map-say fault"><b>${esc(fault)}</b></p>`;
+  } else if (!anyFix) {
+    say = `<p class="map-say"><b>No locations yet</b>${askable
+      ? '<button class="map-pill" data-map-ask="*" type="button">Ask the phones</button>' : ''}</p>`;
+  } else if (!anyRecent) {
+    /* Plain, not an alarm: at this household's cadence most positions are not
+       recent most of the time. Every pin stays on the map, hollow — where
+       somebody was last seen is the one fact available and deleting it helps
+       nobody. */
+    say = `<p class="map-say"><b>No recent locations</b>${askable
+      ? '<button class="map-pill" data-map-ask="*" type="button">Ask the phones</button>' : ''}</p>`;
+  }
+
+  return `${say}<div class="map-rows">${ps.map((p) =>
+    memberRow(p, hues.get(p.key), ini.get(p.key) || '?', now, st)).join('')}</div>`;
 }
 
-/* -------------------------------------------------------------- a person */
+/**
+ * A PIN: a mark, and the age under it.
+ *
+ * Two treatments and no key to read them by. Filled in the member's hue means
+ * casa heard from them lately; hollow means this is where they WERE, and the
+ * age says when. A hollow pin stays hollow while it is being asked, because
+ * asking is not an answer.
+ *
+ * Shape rather than a third colour separates a tracker from a person: colour
+ * is already spent on identity, and a dog is not a second kind of person.
+ *
+ * The age is rendered OUTSIDE the 34×42 divIcon box — Leaflet does not clip a
+ * divIcon — so it costs nothing in anchor maths, the tip stays on the
+ * coordinate it is claiming, and no pin on this map can be read as current
+ * without saying how old it is.
+ */
+export function pinHtml(p, hue, initials, now, st) {
+  const hollow = isRecent(p) ? ''
+    : ';background:transparent;opacity:.66;color:hsl(var(--h) 74%);box-shadow:inset 0 0 0 2px hsl(var(--h) 52%)';
+  const cls = ['people-mk', isPet(p) ? 'pet' : '', st.asking === p.key ? 'asking' : '',
+    st.key === p.key ? 'sel' : ''].filter(Boolean).join(' ');
+  const age = num(p.last_ms) == null ? '' : ago(now - Number(p.last_ms));
+  return `<i class="${cls}" style="--h:${esc(hue)}${hollow}"><b>${esc(initials)}</b></i>`
+    + (age ? `<s class="map-cuff">${esc(age)}</s>` : '');
+}
+
+/** The person card's own actions. Two words of button, at most. */
+export function personActsHtml(p, st, moving) {
+  const bits = [];
+  if (st.asking === p.key) {
+    bits.push('<button class="map-pill asking" disabled type="button">Asking…</button>');
+  } else if (st.failed === p.key) {
+    bits.push(`<p class="map-fail">Couldn’t reach ${esc(firstName(p))}’s phone.</p>`);
+  } else if (canAsk(p) && !isRecent(p)) {
+    bits.push(`<button class="map-pill quiet" data-map-ask="${esc(p.key)}" type="button">Ask</button>`);
+  }
+  /* Offered where someone has already asked about one person — not on the
+     list, where it would sit on nearly every row, because nearly every row is
+     somewhere unnamed and that is exactly what makes it clutter rather than a
+     prompt.
+     NOT while they are travelling: naming the stretch of road somebody
+     happens to be on is never what anyone meant, and the offer would
+     otherwise be on screen for the whole of every journey. */
+  if (!p.place_name && hasFix(p) && !moving) {
+    bits.push(`<button class="map-pill" data-map-name="${esc(p.key)}" type="button">`
+      + `${svg('place')}Name this spot</button>`);
+  }
+  return bits.length
+    ? `<span class="map-rowact" style="grid-column:auto;margin:0 2px 12px">${bits.join('')}</span>`
+    : '';
+}
+
+/* -------------------------------------------------------------- the day */
 
 /*
  * A hole in the record, dimmed and hatched.
  *
- * The treatment is inline rather than a class because styles.css belongs to
- * a section this change may not touch; it is the one place in this file that
- * carries its own paint. A gap must not look like a place and must not look
- * like Away — it is the phone having said nothing, which is a different fact
- * from somebody having been out.
+ * The treatment is inline rather than a class because it belongs to this one
+ * row type. A hole must not look like a place and must not look like Away —
+ * it is the phone having said nothing, which is a different fact from
+ * somebody having been out.
  */
 const GAP_PAINT = 'opacity:.62;background:repeating-linear-gradient(135deg,'
   + 'transparent 0 5px,rgba(255,255,255,.04) 5px 10px)';
 
+/**
+ * One row of the day: its name, its clock span and how long it lasted.
+ *
+ * A hole is called "No location" HERE, once, so there is one spelling of it
+ * in this file. The API field still says "No data" — it is an API field, and
+ * renaming it would split a shipped shape for a word on a screen — so the
+ * mapping happens on the way to the page rather than in two places on it.
+ */
 function visitRow(v, from) {
   const began = num(v.arrived_ms);
   const open = v.left_ms == null;
   const carried = began != null && began < from;
   const sub = carried && open ? 'all day'
     : carried ? `until ${peopleClock(v.left_ms)}`
-    : open ? `${peopleClock(began)} – now`
-    : `${peopleClock(began)} – ${peopleClock(v.left_ms)}`;
+      : open ? `${peopleClock(began)} – now`
+        : `${peopleClock(began)} – ${peopleClock(v.left_ms)}`;
   const mins = num(v.minutes);
   const ms = mins != null ? mins * 60_000
     : (began != null ? (open ? Date.now() : Number(v.left_ms)) - began : NaN);
   /* A gap row carries the place the person was last SEEN at, deliberately in
      `last_place_name` rather than `place_id` so nothing can mistake a hole
      for a stay. It is the one fact the interval contains, so it goes on the
-     line: "6:04 PM – 10:04 PM · last seen at Home". */
+     line: "1:06 PM – 3:30 PM · last seen at Gym". */
   const lastSeen = v.gap && v.last_place_name ? ` · last seen at ${v.last_place_name}` : '';
   return {
-    name: v.gap ? (v.place_name || 'No data') : (v.place_name || (v.place_id ? titled(v.place_id) : 'Away')),
+    name: v.gap ? 'No location'
+      : (v.place_name || (v.place_id ? titled(v.place_id) : 'Away')),
     sub: sub + lastSeen,
     value: peopleDur(ms),
-    state: v.place_id ? '' : 'idle',
-    paint: v.gap ? GAP_PAINT : '',
   };
 }
 
@@ -542,11 +724,11 @@ function visitRow(v, from) {
  *
  * `timeline()` renders the stored table faithfully and deliberately does not
  * split a row at read time, so today can come back as "Away 10:04 PM – now"
- * for the very person whose card says "No data since 10:04 PM". Both are true
- * of the table; only one is true of the day. The wall-clock rule is applied
- * here instead: the part of an open away stretch that follows the last fix is
- * a hole, not time spent out, and it is kept out of the Away figure the same
- * way a stored gap row is.
+ * for the very person whose position casa has not heard since 10:04 PM. Both
+ * are true of the table; only one is true of the day. The wall-clock rule is
+ * applied here instead: the part of an open away stretch that follows the
+ * last fix is a hole, not time spent out, and it is kept out of every figure
+ * the same way a stored gap row is.
  *
  * Only ever today, and only when the live row agrees it is a silence — the
  * person's own `gap` flag is the server's verdict, so there is no second
@@ -565,10 +747,15 @@ export function peopleSplitTail(visits, person, dayISO, now = Date.now()) {
     ...last,
     id: `${last.id}-gap`,
     gap: true,
+    kind: 'gap',
     place_id: null,
-    place_name: 'No data',
+    place_name: null,
     last_place_id: null,
     last_place_name: null,
+    /* A hole has no position, and that is what stops it ever being read as
+       travel. The synthesised one has to say so too. */
+    lat: null,
+    lon: null,
     arrived_ms: from,
     left_ms: null,
     minutes: Math.max(0, (now - from) / 60_000),
@@ -580,127 +767,181 @@ export function peopleSplitTail(visits, person, dayISO, now = Date.now()) {
     hole];
 }
 
-/*
- * The day, as a list.
- *
- * Deliberately the same `.rows` markup parts.js emits — the same list, the
- * same two-line name, the same right-hand value — written out here only so a
- * gap row can carry the inline paint above. parts.js belongs to another
- * section, and `rowsHtml` has no hook for it.
- */
-function visitsHtml(visits, from) {
-  const items = visits.map((v) => {
-    const r = visitRow(v, from);
-    return `<li class="${r.state}"${r.paint ? ` style="${r.paint}"` : ''}>
-      <span class="rn"><b>${esc(r.name)}</b>${r.sub ? `<s>${esc(r.sub)}</s>` : ''}</span>
-      <span class="rv">${esc(r.value)}</span></li>`;
-  }).join('');
-  return `<ul class="rows">${items}</ul>`;
-}
+/** "7:53 AM – 8:18 AM", or "– now" while it is still going. */
+const clockSpan = (v) => `${peopleClock(v.arrived_ms)} – ${v.left_ms == null ? 'now' : peopleClock(v.left_ms)}`;
 
 /**
- * One line, under the track, about how much to trust the numbers above it.
+ * A PERSON'S DAY: stays and journeys, alternating, on one rail.
  *
- * Thinning and gaps are the same kind of admission, so they are said once
- * together rather than as two separate apologies.
+ * Devon's shape, exactly: Home · 7h 43m / To Work · 25 min / Work · 3h 58m /
+ * To Gym · 12 min / Gym · 38 min. A journey is a row with a duration, not the
+ * blank space between two stays, and tapping one draws its route.
+ *
+ * Every gap-aware rule above it is load-bearing and is reused unchanged:
+ * holes are counted nowhere, and Travelled is the sum of the journeys' own
+ * straight-line distances — which means it can only read low, and it can
+ * never cross a hole, because a hole is a row of its own and a row of its own
+ * is never a journey.
+ *
+ * What is NOT here any more is the paragraph that used to sit underneath:
+ * "162 fixes, simplified for this view · America/Chicago. Travelled follows
+ * the track as stored and never crosses a stretch with no data, so it reads
+ * low rather than high." The arithmetic rule is still enforced; it is no
+ * longer confessed.
  */
-function dayNote(tl, track, gapMin) {
-  const bits = [];
-  if (track.length) {
-    bits.push(`${track.length} fix${track.length === 1 ? '' : 'es'}${tl.truncated ? ', simplified for this view' : ''}${tl.tz ? ` · ${esc(tl.tz)}` : ''}.`);
-    bits.push('Travelled follows the track as stored and never crosses a stretch with no data, so it reads low rather than high.');
-  } else {
-    bits.push('Visits only — no individual fixes were kept for this day.');
-  }
-  if (gapMin) bits.push(`${peopleDur(gapMin * 60_000)} of the day has no data at all, and is counted nowhere above.`);
-  return `<p class="note">${bits.join(' ')}</p>`;
-}
-
-function personBodyHtml(st) {
+export function dayHtml(st) {
   if (st.tlErr) return `<p class="empty">${esc(st.tlErr)}</p>`;
   const tl = st.tl;
   if (!tl) return '<p class="empty">loading…</p>';
+  const now = st.now || Date.now();
   const person = (st.people || []).find((x) => x.key === st.key);
-  const visits = peopleSplitTail(tl.visits || [], person, st.day, st.now || Date.now());
-  const track = tl.track || [];
+  const visits = peopleSplitTail(tl.visits || [], person, st.day, now);
+  const track = (tl.track || []).filter((t) => num(t.lat) != null);
   if (!visits.length && !track.length) {
     const word = peopleDayWord(st.day);
-    const when = word === 'Today' ? 'yet today' : word === 'Yesterday' ? 'yesterday' : `on ${word}`;
-    return `<p class="empty">No location recorded ${when}. Nothing was kept for this day.</p>`;
+    const when = word === 'Today' ? 'for today yet'
+      : word === 'Yesterday' ? 'for yesterday' : `for ${word}`;
+    return `<p class="empty">No location ${esc(when)}.</p>`;
   }
   const from = peopleDayStart(st.day);
-
-  /* Gaps are excluded from every figure here. A four-hour hole is not four
-     hours Away, it is not a stop, and the straight line across it is not
-     distance travelled — counting any of those turns an absence of data into
-     a confident claim, which is the whole bug this row type exists to fix. */
+  const rows = tripRows(visits, track, now);
   const real = visits.filter((v) => !v.gap);
-  const mins = (vs) => vs.reduce((s, v) => s + (num(v.minutes) || 0), 0);
+  const mins = (vs) => vs.reduce((a, v) => a + (num(v.minutes) || 0), 0);
   const gapMin = mins(visits.filter((v) => v.gap));
-  const awayMin = mins(real.filter((v) => !v.place_id));
   const covered = mins(visits);
 
-  const head = `<section class="block"><h3>The day<span>${esc(peopleDayWord(st.day))}</span></h3>
-      ${visitsHtml(visits, from)}</section>`;
+  /*
+   * A SELECTED TRIP HANDS THE SCREEN TO THE MAP.
+   *
+   * The dock is content-sized, so "show less" is the entire mechanism: with
+   * one row in it the sheet is about 190 px and the route has the rest of the
+   * phone. Tapping the row again puts the day back. This is why the design
+   * needs no third dock position and no full-screen route page.
+   */
+  const open = st.trip != null && rows[st.trip] ? rows[st.trip] : null;
+  const shown = open ? [{ r: open, i: st.trip }] : rows.map((r, i) => ({ r, i }));
+  const items = shown.map(({ r, i }) => {
+    const base = visitRow(r.v, from);
+    let name = base.name;
+    let sub = base.sub;
+    let cls = r.v.place_id ? 'stay' : 'stay idle';
+    let paint = '';
+    if (r.kind === 'gap') {
+      cls = 'hole';
+      paint = GAP_PAINT;
+    } else if (r.kind === 'journey') {
+      name = r.to ? `To ${r.to}` : 'On the move';
+      cls = `trip${r.rough ? ' rough' : ''}${st.trip === i ? ' sel' : ''}`;
+      /* The caveat rides on the SELECTED trip only — which is exactly when
+         somebody is looking at the line and could form the wrong impression.
+         Printed on every row it would be wallpaper: until casa's own
+         collector ships, nearly every trip is rough. */
+      sub = `${clockSpan(r.v)} · ${peopleDist(r.metres)}`
+        + (st.trip === i && r.rough ? ' · rough route' : '');
+    }
+    return `<li class="${cls}"${r.kind === 'journey' ? ` data-map-trip="${i}"` : ''}${
+      paint ? ` style="${paint}"` : ''}>
+      <span class="rn"><b>${esc(name)}</b>${sub ? `<s>${esc(sub)}</s>` : ''}</span>
+      <span class="rv">${esc(base.value)}</span></li>`;
+  }).join('');
+
+  const head = `<section class="block">${open ? ''
+    : `<h3>The day<span>${esc(peopleDayWord(st.day))}</span></h3>`}
+    <ul class="rows map-tl">${items}</ul></section>`;
+  if (open) return head;
 
   /* Mostly hole: the three figures would be arithmetic on almost nothing, so
-     they are replaced by the one sentence that is actually true about the day. */
+     they are replaced by the one sentence that is actually true of the day.
+     The guard is kept and the amber is gone. */
   if (gapMin && covered && gapMin / covered > 0.5) {
-    return `<div class="labhd warn"><i></i><b>Mostly no data — nothing was reported for ${esc(peopleDur(gapMin * 60_000))} of this day</b></div>`
-      + head + dayNote(tl, track, gapMin);
+    return `<p class="map-say">Most of this day has no location.</p>${head}`;
   }
-
-  const stats = [
+  const trips = rows.filter((r) => r.kind === 'journey');
+  return statsHtml([
     { label: 'Stops', value: String(real.filter((v) => v.place_id).length) },
-    { label: 'Away', value: awayMin ? peopleDur(awayMin * 60_000) : '—' },
-    { label: 'Travelled', value: track.length > 1 ? peopleDist(trackLength(track, peopleGaps(visits))) : '—' },
-  ];
-  return statsHtml(stats) + head + dayNote(tl, track, gapMin);
+    { label: 'Trips', value: String(trips.length) },
+    { label: 'Travelled', value: trips.length ? peopleDist(trips.reduce((a, r) => a + r.metres, 0)) : '—' },
+  ]) + head;
 }
 
-/* ------------------------------------------------------- the place editor */
+/* ------------------------------------------------------------- the places */
 
 /**
- * The sheet. Rendered ONCE when it opens: the radius readout, the icon
- * selection and the live circle are all updated in place afterwards, because
- * re-rendering would throw away whatever is half-typed in the name field.
+ * THE PLACES SHEET, behind the pin button in the map chrome.
+ *
+ * An earlier revision called this "Map settings" and put five headings in it:
+ * places, who is on the map, who may see whom, what a location request does,
+ * and the two fuses. Four of those five were casa explaining itself, and
+ * three of them described things the reader cannot change. A place is the only
+ * thing in here anyone can change, so the sheet is called Places and contains
+ * places.
+ *
+ * NO RADIUS ON ANY ROW, because every place has the same one. Place writes
+ * follow the `people` surface rather than a role — anyone who can open this
+ * tab can add a place, and every write is audited with its actor — so there
+ * is no admin-only affordance anywhere on this tab and no screen telling the
+ * reader about a setting they cannot change.
  */
-function editorHtml(e) {
-  const idx = nearestFt(e.radius_m);
-  return `<div class="people-card-sheet">
-    <h3>${e.id ? 'Edit place' : 'New place'}</h3>
-    ${e.mirrored ? `<p class="people-lockmsg">${svg('lock')} This one mirrors the Home Assistant zone
-      <b>${esc(e.ha_zone || '')}</b>. Renaming or resizing it here changes casa only — Home
-      Assistant's own zone, and the automations that key off it, are untouched. It cannot be
-      deleted here: the zone would put it straight back.</p>` : ''}
-    <label class="people-field"><em>Name</em>
-      <input id="people-name" type="text" value="${esc(e.name || '')}" maxlength="40"
-        placeholder="Work, Gym, School" autocomplete="off" enterkeyhint="done"></label>
-    <label class="people-field"><em>Radius<b id="people-radv">${esc(ftWord(RADII_FT[idx]))}</b></em>
-      <input id="people-rad" type="range" min="0" max="${RADII_FT.length - 1}" step="1" value="${idx}"></label>
-    <div class="people-icons">${PLACE_KINDS.map(({ key, word, glyph }) => `
-      <button class="people-ic${e.icon === key ? ' on' : ''}" data-people-icon="${key}" type="button">
-        ${svg(glyph)}<s>${word}</s></button>`).join('')}</div>
-    <p class="people-coord" id="people-coord">${esc(coordWord(e))}</p>
-    <p class="people-err" id="people-err" hidden></p>
-    <div class="acts">
-      <button class="no" data-people-cancel="1" type="button">Cancel</button>
-      <button class="yes" data-people-save="1" type="button">Save</button>
-    </div>
-    ${e.id && !e.mirrored ? '<button class="people-del" data-people-del="1" type="button">Delete this place</button>' : ''}
+export function placesSheetHtml(st) {
+  const rows = (st.places || []).map((pl) =>
+    `<button class="map-plrow" data-map-place="${esc(pl.id)}" type="button">
+      <span class="people-plg">${svg(placeGlyph(pl.icon))}</span>
+      <b>${esc(pl.name)}</b>
+      <span class="people-go">${svg('chevron_right')}</span></button>`).join('');
+  return `<div class="people-card-sheet map-set">
+    <h3>Places</h3>
+    ${rows ? `<ul class="map-places-list">${rows}</ul>` : '<p class="empty">No places yet.</p>'}
+    ${st.meHasFix ? `<div class="pacts">
+      <button class="pact" data-map-here="1" type="button">${svg('place')}
+        <span><b>Save where I am</b></span></button></div>` : ''}
+    <p class="note">Press and hold the map to add a place anywhere.</p>
+    <button class="map-close" data-map-cancel="1" type="button">Done</button>
   </div>`;
 }
 
-const coordWord = (e) => `${Number(e.lat).toFixed(5)}, ${Number(e.lon).toFixed(5)} · drag the pin to move it`;
-
-function nearestFt(radiusM) {
-  const ft = Number(radiusM) / FT;
-  let best = 0;
-  for (let i = 1; i < RADII_FT.length; i++) {
-    if (Math.abs(RADII_FT[i] - ft) < Math.abs(RADII_FT[best] - ft)) best = i;
-  }
-  return Number.isFinite(ft) ? best : RADII_FT.indexOf(DEFAULT_FT);
+/**
+ * THE PLACE EDITOR: drop a pin, give it a name, pick an icon, done.
+ *
+ * The radius slider is gone, and so is the readout, the ladder in feet and
+ * the coordinate line. Every place casa keeps is the same size, that size is
+ * a sensible default nobody has to think about, and a number in feet is a
+ * thing a non-technical person would have to learn before they could finish
+ * naming their gym. The pin on the map behind this sheet IS the coordinate,
+ * and it can be dragged.
+ *
+ * Rendered ONCE when it opens: the icon selection and the live pin are
+ * updated in place afterwards, because re-rendering would throw away whatever
+ * is half-typed in the name field.
+ *
+ * THE DEFAULT IS THE GENERIC PIN, never guessed from the typed name. A wrong
+ * pre-selection is worse than a neutral one because nobody notices it, and
+ * "Dad's Gym" would guess wrong either way.
+ */
+export function editorSheetHtml(e) {
+  const chosen = e.icon || PLACE_DEFAULT;
+  return `<div class="people-card-sheet">
+    <h3>${e.id ? 'Edit place' : 'New place'}</h3>
+    <label class="people-field"><em>Name</em>
+      <input id="map-name" type="text" value="${esc(e.name || '')}" maxlength="40"
+        placeholder="Work, Gym, School" autocomplete="off" enterkeyhint="done"></label>
+    <div class="people-icons">${PLACE_KINDS.map(({ key, word, glyph }) => `
+      <button class="people-ic${chosen === key ? ' on' : ''}" data-map-icon="${key}" type="button">
+        ${svg(glyph)}<s>${word}</s></button>`).join('')}</div>
+    <p class="people-coord">Drag the pin to move it.</p>
+    <p class="people-err" id="map-err" hidden></p>
+    <div class="acts">
+      <button class="no" data-map-cancel="1" type="button">Cancel</button>
+      <button class="yes" data-map-save="1" type="button">Save</button>
+    </div>
+    ${e.id && !e.mirrored ? '<button class="people-del" data-map-del="1" type="button">Delete this place</button>' : ''}
+  </div>`;
 }
+
+/* The generic pin is load-bearing, not a leftover: it is what lets the set
+   stay at eight without the picker ever being a dead end. Somebody saving a
+   one-off spot gets a pin and a typed name, and the NAME is what carries the
+   meaning — the icon only has to be recognisable in a list. */
+const PLACE_DEFAULT = 'other';
 
 /* ------------------------------------------------------------ the loader */
 
@@ -739,30 +980,51 @@ function loadLeaflet() {
 /* --------------------------------------------------------- the controller */
 
 /**
+ * How much of the dock is left on screen when it is tucked away. Never zero:
+ * the way back has to stay reachable.
+ *
+ * It is here AND in `styles.css` (the `tuck` transform) because one is a
+ * paint and the other is the number `fitBounds` pads by. The tab bar's own
+ * height is CSS only — `--tabh` — because nothing in here measures against
+ * it; the dock sits on top of the bar by rule, not by arithmetic.
+ */
+const TUCK_PX = 30;
+
+/**
  * The whole tab, as one object. app.js holds the route and the tab button and
- * calls show/hide/onState; nothing else about People lives over there.
+ * calls show/hide/onState; nothing else about the Map tab lives over there.
  *
  * deps: { host, api, apiJson, banner, confirmSheet, me, visible, go, onDenied }
  */
 export function createMapTab(deps) {
   const { host, api, apiJson, banner, confirmSheet, me, visible, go, onDenied } = deps;
-  /* Scoped to this tab's own host, not the whole document.
-     The ids are all `people-`-prefixed and the live app has exactly one of
-     these, so a document-wide lookup worked — right up until a second
-     instance existed (a design harness rendering two states side by side),
-     at which point the second one silently painted into the first one's
-     shell. Falling back to the document keeps it working if the host is
+  /* Scoped to this tab's own host, not the whole document: the live app has
+     exactly one of these, so a document-wide lookup worked right up until a
+     second instance existed (a design harness rendering two states side by
+     side), at which point the second one silently painted into the first
+     one's shell. Falling back to the document keeps it working if the host is
      somehow not an ancestor. */
   const $id = (id) => host()?.querySelector(`#${id}`) || document.getElementById(id);
 
   const st = {
     people: null, asof: 0, staleSec: 0, places: [], placesLoaded: false,
     err: null, denied: false, now: Date.now(),
+    /* The browser's own knowledge that the last poll failed. It must survive
+       a byte-identical payload and clear on the first success. */
+    offline: false,
     key: null, day: peopleToday(), tl: null, tlFor: null, tlErr: null,
+    trip: null,
+    detent: 'rest', peek: 0,
+    /* Follow is only ever entered by an explicit tap and is cancelled by any
+       pan. See `wireMap`. */
+    follow: false,
+    asking: null, failed: null, askedOnOpen: false,
+    sheet: null, edit: null,
     built: false, timer: 0, bump: 0, fitFor: null, hasView: false,
     L: null, map: null, tiles: null, mapErr: null,
-    marks: new Map(), halos: new Map(), circles: new Map(), labels: new Map(),
-    line: null, lineSig: "", dots: [], edit: null, editMark: null, editCircle: null, press: null,
+    marks: new Map(), circles: new Map(), labels: new Map(),
+    routes: [], fixes: [], routeSig: '', dots: [],
+    editMark: null, editCircle: null, press: null, ro: null, drag: null,
   };
 
   // Anyone who can open this tab can name a place — the owner's own call,
@@ -778,27 +1040,40 @@ export function createMapTab(deps) {
    * human. An earlier pass matched the username against the key and then
    * against a first name, which held only for as long as nobody's casa login
    * differed from their name.
-   *
-   * A signed-in user who is not a configured person has no row at all, and
-   * "Add where I am" is then not offered rather than guessing at somebody
-   * else's coordinates.
    */
   const mePerson = () => (st.people || []).find((p) => p.is_me === true) || null;
+
+  const view = () => ({
+    ...st,
+    canEdit: canEdit(),
+    meHasFix: !!(canEdit() && mePerson() && hasFix(mePerson())),
+  });
 
   /* ---------------------------------------------------------- fetching -- */
 
   async function load() {
     try {
       const d = await apiJson('/api/v1/people');
-      st.people = d.people || [];
+      st.people = (d.people || []).map((p) => ({
+        /* `kind` and `locate` are served; defaulted here only so a payload
+           from an older server renders as people with nothing to ask rather
+           than as undefined. Never guessed from a name. */
+        kind: 'person', locate: false, ...p,
+      }));
       st.asof = d.asof_ms || Date.now();
       st.staleSec = d.stale_sec || st.staleSec;
       st.err = null;
+      st.offline = false;
     } catch (err) {
       // 404 is the house's "not for you". Hide the tab rather than show a
       // broken one; a 403 would have confirmed the thing exists.
       if (/404/.test(err.message)) { st.denied = true; onDenied?.(); return; }
-      st.err = st.people ? null : 'People is unavailable right now.';
+      st.err = st.people ? null : 'The map is unavailable right now.';
+      /* The last payload stays on screen and the ages keep counting up. That
+         is what the fault bar is for, and it is why `paint()` has to run on
+         this path too — an age frozen at "12 min ago" while twenty minutes
+         pass is precisely the lie this tab exists to prevent. */
+      if (st.people) st.offline = true;
     }
     if (!st.placesLoaded) {
       try { st.places = sortPlaces((await apiJson('/api/v1/places')).places || []); st.placesLoaded = true; }
@@ -806,6 +1081,7 @@ export function createMapTab(deps) {
     }
     if (st.key) await loadTimeline();
     paint();
+    askOnOpen();
   }
 
   async function loadTimeline() {
@@ -826,42 +1102,186 @@ export function createMapTab(deps) {
   const sortPlaces = (ps) => ps.slice().sort((a, b) => (a.id === 'home' ? -1 : b.id === 'home' ? 1
     : String(a.name).localeCompare(String(b.name))));
 
+  /* -------------------------------------------- asking a phone to report */
+
+  /**
+   * ASK ONE PHONE. One word of UI, and the honest version of it.
+   *
+   * In flight the pill says "Asking…" with the OLD AGE STILL SHOWING,
+   * because asking a phone is not the same as it having answered — the
+   * optimistic version of this is the exact bug the tab exists to avoid. If
+   * nothing comes back it is one line, with no causes enumerated: the
+   * position on the row is still the one casa has, which the row already
+   * says.
+   *
+   * The server enforces the limits; the browser's own guard here is a
+   * courtesy that keeps a double tap from drawing a 429.
+   */
+  async function ask(key, { quiet = false } = {}) {
+    if (st.asking) return false;
+    const p = (st.people || []).find((x) => x.key === key);
+    if (!p || !canAsk(p)) return false;
+    st.asking = key;
+    st.failed = null;
+    paint();
+    let ok = false;
+    try {
+      const r = await api(`/api/v1/people/${encodeURIComponent(key)}/locate`, { method: 'POST' });
+      ok = r.status === 202;
+    } catch { ok = false; }
+    st.asking = null;
+    /* An auto-ask the person did not make must not report its own failure —
+       a rate-limited one in particular is the limiter working, not a fault. */
+    st.failed = ok || quiet ? null : key;
+    paint();
+    /* The answer arrives through HA's normal state path, so there is nothing
+       to wait for here: the 20-second poll and the live state hook are what
+       bring the new position in. */
+    return ok;
+  }
+
+  /**
+   * On opening the tab, ask anyone casa has not heard from in five minutes.
+   *
+   * Sequential and stop-on-refusal, on purpose. The household floor is 20
+   * seconds, so a three-person list cannot be asked all at once however the
+   * loop is written; firing requests this code already knows will be refused
+   * would be noise in the audit log for no gain. The first eligible phone is
+   * asked, and the rest are left to the Ask on their own row — which is a tap
+   * the person makes, twenty seconds later, and which will succeed.
+   *
+   * NEVER ON A TIMER. Every request this tab makes is the answer to something
+   * somebody did: opening the tab, pulling the list down, or tapping Ask.
+   */
+  async function askOnOpen() {
+    if (st.askedOnOpen || !st.people) return;
+    st.askedOnOpen = true;
+    const now = Date.now();
+    const eligible = (st.people || [])
+      .filter((p) => canAsk(p) && (num(p.last_ms) == null || now - Number(p.last_ms) > 300_000))
+      .sort((a, b) => (num(a.last_ms) ?? 0) - (num(b.last_ms) ?? 0));
+    for (const p of eligible) {
+      if (await ask(p.key, { quiet: true })) break;
+    }
+  }
+
   /* ------------------------------------------------------------ painting */
 
   function paint() {
     if (!st.built) return;
     st.now = Date.now();
-    const top = $id('people-top'), body = $id('people-body');
-    if (!top || !body) return;
-    const mine = mePerson();
-    const view = { ...st, canEdit: canEdit(), meOnMap: !!mine, meHasFix: !!(mine && hasFix(mine)) };
-    top.innerHTML = peopleTopHtml(view);
-    body.innerHTML = peopleBodyHtml(view);
+    const handle = $id('map-handle'), scroll = $id('map-scroll');
+    if (!handle || !scroll) return;
+    const v = view();
+    const root = host();
+    root.dataset.detent = st.detent;
+
+    const sel = (st.people || []).find((p) => p.key === st.key) || null;
+    handle.innerHTML = mapHandleHtml(v);
+    if (sel) {
+      const rows = st.tl
+        ? tripRows(peopleSplitTail(st.tl.visits || [], sel, st.day, st.now),
+          (st.tl.track || []).filter((t) => num(t.lat) != null), st.now)
+        : [];
+      const open = rows[rows.length - 1];
+      const moving = !!open && open.kind === 'journey' && open.v.left_ms == null;
+      scroll.innerHTML = personActsHtml(sel, v, moving) + dayHtml(v);
+    } else if (st.err) {
+      scroll.innerHTML = `<p class="empty">${esc(st.err)}</p>`;
+    } else if (!st.people) {
+      scroll.innerHTML = '<p class="empty">loading…</p>';
+    } else {
+      scroll.innerHTML = dockListHtml(v);
+    }
+
+    /*
+     * The fault bar takes the CENTRE SLOT of the map chrome, and the follow
+     * pill stands down while it is showing: a fault outranks a label for
+     * something the reader did on purpose. They are never stacked, and the
+     * attribution never moves up into that row — a licence notice must not be
+     * the thing that collides with a fault.
+     */
+    const bar = $id('map-faultbar');
+    const fault = faultOf(v);
+    if (bar) {
+      bar.hidden = !fault;
+      if (fault) bar.innerHTML = `<i></i><s>${esc(fault)}</s>`;
+    }
+    const pill = $id('map-follow');
+    if (pill) {
+      pill.hidden = !sel || !!fault;
+      if (sel && !fault) {
+        pill.style.setProperty('--h', peopleHue((st.people || []).findIndex((p) => p.key === sel.key)));
+        pill.innerHTML = `<i></i>Following ${esc(firstName(sel))}`
+          + '<button data-map-unfollow="1" type="button" aria-label="Stop following">×</button>';
+      }
+    }
+
+    const sheet = $id('map-sheet');
+    if (sheet && !st.edit) {
+      sheet.hidden = st.sheet !== 'places';
+      sheet.innerHTML = st.sheet === 'places' ? placesSheetHtml(v) : '';
+    }
+
+    measure();
     syncMap();
   }
 
   function note(msg) {
-    const n = $id('people-mapnote');
+    const n = $id('map-note');
     if (!n) return;
     n.textContent = msg || '';
     n.hidden = !msg;
   }
 
+  /**
+   * `--peek` — HOW MUCH OF THE DOCK IS SHOWING — is measured, not declared.
+   *
+   * The dock's height is `auto` with a max, so no CSS rule knows the number,
+   * and three things read it: the floating button, the attribution and
+   * `fitBounds`'s bottom padding. Two traps live here. A `ResizeObserver`
+   * fires AFTER the first paint, so the map must be framed from the measured
+   * value rather than from a guess; and a re-measure must not itself trigger
+   * a re-frame, or a list that grows by one row snatches the map — which is
+   * why this only ever writes a custom property and never calls `fitTo`.
+   */
+  function measure() {
+    const dock = $id('map-dock');
+    const root = host();
+    if (!dock || !root) return 0;
+    const h = st.detent === 'tuck' ? TUCK_PX : Math.round(dock.getBoundingClientRect().height);
+    if (!h) return st.peek;
+    st.peek = h;
+    root.style.setProperty('--peek', `${h}px`);
+    /* At the dock's tallest the floating control stands down. The attribution
+       does not — it is a licence requirement. */
+    root.dataset.tall = h > window.innerHeight * 0.55 ? '1' : '';
+    return h;
+  }
+
+  function watchDock() {
+    if (st.ro || typeof ResizeObserver === 'undefined') return;
+    const dock = $id('map-dock');
+    if (!dock) return;
+    st.ro = new ResizeObserver(() => measure());
+    st.ro.observe(dock);
+  }
+
   /* ----------------------------------------------------------- the map -- */
 
   async function syncMap() {
-    const el = $id('people-map');
+    const el = $id('map-stage');
     if (!el || st.mapErr) return;
     let L = st.L;
     if (!L) {
       try { L = st.L = await loadLeaflet(); }
       catch { st.mapErr = true; note('The map could not load.'); return; }
-      if (!$id('people-map')) return;
+      if (!$id('map-stage')) return;
     }
     if (!st.map) {
       st.map = L.map(el, {
         attributionControl: false,        // ours is in the shell, and links nowhere
-        zoomControl: false,               // ours is in the house's own buttons
+        zoomControl: false,               // a phone pinches
         minZoom: 3, maxZoom: 19, zoomSnap: 0.5,
         /* Pinch, pan and inertia are exactly why Leaflet is vendored rather
            than hand-rolled. All three are Leaflet defaults; they are named
@@ -870,15 +1290,16 @@ export function createMapTab(deps) {
       });
       st.tiles = L.tileLayer('/api/v1/tiles/{z}/{x}/{y}.png', {
         minZoom: 3, maxZoom: 19, keepBuffer: 2, className: 'people-tile',
-        /* Attribution is rendered in the shell, not by a control — but the
-           option is honest about where the pixels come from. */
         attribution: '© OpenStreetMap contributors',
       }).addTo(st.map);
       wireMap(L);
     }
-    // The container is display:none while another tab is up, so Leaflet can
-    // have measured it at zero. Only re-measure when there is something to
-    // measure — telling it the map is 0 px wide helps nobody.
+    /* The stage is `position:absolute; inset:0` inside a `.view` that is
+       `display:none` while another tab is up, so Leaflet can still have
+       measured it at 0×0. Only re-measure when there is something to
+       measure — telling it the map is 0 px wide helps nobody.
+       The good news of full-bleed: the map's size does NOT change when the
+       dock moves, so there is no invalidate-per-frame during a drag. */
     if (el.clientWidth && st.map.getSize().x !== el.clientWidth) st.map.invalidateSize({ animate: false });
 
     const people = (st.people || []).filter(hasFix);
@@ -893,18 +1314,32 @@ export function createMapTab(deps) {
     if (!st.hasView && !pts.length) { note('Waiting for a position.'); return; }
     note('');
 
-    /* The map re-frames itself when the PAGE changes — overview to a person,
-       one day to another, or the Fit button — and never otherwise. An earlier
-       pass keyed this off the number of points too, which looked tidier and
-       meant a fix arriving mid-pan snatched the map back; a map that moves
-       under your finger is worse than one that needs a tap to re-centre.
-       It happens before the layers go on, because Leaflet will not take a
-       marker until the map has a view at all. */
-    const fitFor = `${st.key || 'all'}@${st.key ? st.day : ''}`;
+    /*
+     * The map re-frames itself when the PAGE changes — the list to a person,
+     * one day to another, one trip to another, or the Show-everyone button —
+     * and never otherwise. An earlier pass keyed this off the number of
+     * points too, which looked tidier and meant a fix arriving mid-pan
+     * snatched the map back; a map that moves under your finger is worse than
+     * one that needs a tap to re-centre.
+     *
+     * FOLLOW is the single exception, and it is the only thing on this page
+     * allowed to move the map on its own: it is entered only by an explicit
+     * tap, it is always labelled while active, and any pan cancels it.
+     *
+     * It happens BEFORE the layers go on, because Leaflet's SVG renderer
+     * sizes its canvas from the bounds it had when the first vector was
+     * added — pan after that and the paths are drawn in correct layer
+     * coordinates and then clipped away by a stale viewBox: present in the
+     * DOM, invisible on screen.
+     */
+    const fitFor = `${st.key || 'all'}@${st.key ? st.day : ''}@${st.trip ?? ''}`;
     if (pts.length && (!st.hasView || st.fitFor !== fitFor)) { fitTo(L, pts); st.fitFor = fitFor; }
+    else if (st.follow && st.key && shown.length === 1) {
+      st.map.panTo([shown[0].lat, shown[0].lon], { animate: true, duration: 0.4 });
+    }
 
     syncPlaces(L);
-    syncTrack(L);
+    syncRoutes(L);
     syncMarks(L, shown, hues, ini);
     syncEditLayers(L);
   }
@@ -913,6 +1348,11 @@ export function createMapTab(deps) {
   function collect(shown) {
     const pts = shown.map((p) => [p.lat, p.lon]);
     if (st.key && st.tl) {
+      /* A selected trip is the subject, so it is the frame. Otherwise the
+         day's whole track is — not the dot, which would hide the line that
+         explains it. */
+      const open = selectedTrip();
+      if (open) return open.pts.map((t) => [t.lat, t.lon]);
       for (const t of st.tl.track || []) if (num(t.lat) != null) pts.push([t.lat, t.lon]);
       for (const v of st.tl.visits || []) if (num(v.lat) != null) pts.push([v.lat, v.lon]);
     }
@@ -925,8 +1365,25 @@ export function createMapTab(deps) {
 
   function fitTo(L, pts) {
     if (!pts.length) return;
-    if (pts.length === 1) st.map.setView(pts[0], st.hasView ? Math.max(st.map.getZoom(), 15) : 16);
-    else st.map.fitBounds(L.latLngBounds(pts), { padding: [34, 34], maxZoom: 16 });
+    /* The dock covers the bottom of the map, so the subject has to be framed
+       in the part that is still visible. Without this, every pin frames
+       itself under the sheet — the first bug the design mock had. */
+    /* Wide enough for a PIN, not for a hairline: the mark is 34 px across and
+       hangs off the coordinate, so a 12 px gutter clipped whoever was
+       furthest east. The bottom is the dock, measured. */
+    const pad = [34, Math.max(TUCK_PX, st.peek) + 16];
+    if (pts.length === 1) {
+      st.map.setView(pts[0], st.hasView ? Math.max(st.map.getZoom(), 15) : 16);
+      /* setView has no padding, so the centre is shifted by half the hidden
+         strip instead. Folded into the view change rather than applied
+         afterwards with panBy(), for the stale-viewBox reason above. */
+      const z = st.map.getZoom();
+      st.map.setView(st.map.unproject(st.map.project(pts[0], z).add([0, pad[1] / 2]), z), z, { animate: false });
+    } else {
+      st.map.fitBounds(L.latLngBounds(pts), {
+        padding: [34, 34], paddingBottomRight: pad, maxZoom: 16, animate: false,
+      });
+    }
     st.hasView = true;
   }
 
@@ -936,43 +1393,24 @@ export function createMapTab(deps) {
     const want = new Set();
     for (const p of people) {
       want.add(p.key);
-      const html = markerHtml(p, hues.get(p.key) || HUES[0], ini.get(p.key) || '?');
+      const html = pinHtml(p, hues.get(p.key) || HUES[0], ini.get(p.key) || '?', st.now, st);
       let m = st.marks.get(p.key);
       if (!m) {
-        m = L.marker([p.lat, p.lon], {
-          icon: divIcon(L, html), keyboard: false, zIndexOffset: 600,
-          // The hover/long-press label says which fact the pin is, too.
-          title: p.gap ? `${p.name} — last seen ${peopleAgo(p.last_ms)}` : p.name,
-        });
-        m.on('click', () => go(`people/${p.key}`));
+        m = L.marker([p.lat, p.lon], { icon: divIcon(L, html), keyboard: false, zIndexOffset: 600 });
+        /* Tapping a pin selects that member, and selection IS follow. */
+        m.on('click', () => select(p.key));
         m.addTo(st.map);
         st.marks.set(p.key, m);
       } else {
         m.setLatLng([p.lat, p.lon]);
-        if (m._peopleHtml !== html) {
-          // setIcon rebuilds the element, and Leaflet re-applies options.title
-          // to it, so the label follows a person in and out of a silence.
-          // Guarded: a throw in here would take down the whole repaint, and a
-          // tooltip is not worth a blank tab.
-          if (m.options) m.options.title = p.gap ? `${p.name} — last seen ${peopleAgo(p.last_ms)}` : p.name;
-          m.setIcon(divIcon(L, html));
-        }
+        // setIcon rebuilds the element, so it only runs when the markup
+        // actually changed — otherwise the age under every pin would rebuild
+        // four pins a minute for nothing.
+        if (m._mapHtml !== html) m.setIcon(divIcon(L, html));
       }
-      m._peopleHtml = html;
-
-      /* A quiet ring at the radius the phone actually claims, and only when
-         that number is bad enough to matter. Capped so a 20 km GPS shrug
-         does not paint over the county. */
-      const acc = num(p.accuracy);
-      let h = st.halos.get(p.key);
-      if (acc != null && acc > 120) {
-        const r = Math.min(acc, 5000);
-        if (!h) { h = L.circle([p.lat, p.lon], { radius: r, className: 'people-halo', interactive: false }).addTo(st.map); st.halos.set(p.key, h); }
-        else { h.setLatLng([p.lat, p.lon]); h.setRadius(r); }
-      } else if (h) { h.remove(); st.halos.delete(p.key); }
+      m._mapHtml = html;
     }
     for (const [k, m] of [...st.marks]) if (!want.has(k)) { m.remove(); st.marks.delete(k); }
-    for (const [k, h] of [...st.halos]) if (!want.has(k)) { h.remove(); st.halos.delete(k); }
   }
 
   /** Places are on the map at all times: a geofence you can see, not guess. */
@@ -982,7 +1420,7 @@ export function createMapTab(deps) {
       if (num(pl.lat) == null || num(pl.lon) == null) continue;
       want.add(pl.id);
       const ll = [pl.lat, pl.lon];
-      const r = Math.max(10, Number(pl.radius_m) || 10);
+      const r = Math.max(10, Number(pl.radius_m) || PLACE_RADIUS_M);
       const editing = st.edit && st.edit.id === pl.id;
       let c = st.circles.get(pl.id);
       if (!c) {
@@ -996,7 +1434,11 @@ export function createMapTab(deps) {
       // stroke-opacity attribute on the way back.
       c.getElement?.()?.classList.toggle('editing', !!editing);
 
-      const html = `<i class="people-pl${editing ? ' editing' : ''}"><span class="people-plg">${svg(placeGlyph(pl.icon))}</span><b>${esc(pl.name)}</b></i>`;
+      /* THE ICON IS THE MAP PIN. The chosen glyph marks the place here, not
+         only in the editor and the list — if it changed a row and nothing
+         else it would not be worth having. */
+      const html = `<i class="people-pl${editing ? ' editing' : ''}"><span class="people-plg">${
+        svg(placeGlyph(pl.icon))}</span><b>${esc(pl.name)}</b></i>`;
       let lab = st.labels.get(pl.id);
       if (!lab) {
         lab = L.marker(ll, {
@@ -1008,9 +1450,9 @@ export function createMapTab(deps) {
         st.labels.set(pl.id, lab);
       } else {
         lab.setLatLng(ll);
-        if (lab._peopleHtml !== html) lab.setIcon(L.divIcon({ html, className: 'people-labelwrap', iconSize: null }));
+        if (lab._mapHtml !== html) lab.setIcon(L.divIcon({ html, className: 'people-labelwrap', iconSize: null }));
       }
-      lab._peopleHtml = html;
+      lab._mapHtml = html;
     }
     for (const [k, c] of [...st.circles]) if (!want.has(k)) { c.remove(); st.circles.delete(k); }
     for (const [k, l] of [...st.labels]) if (!want.has(k)) { l.remove(); st.labels.delete(k); }
@@ -1020,34 +1462,72 @@ export function createMapTab(deps) {
      * A place can sit inside another one — Home inside a two-mile "Town", say
      * — and SVG hit-testing gives the tap to whichever path was drawn last.
      * Without this, tapping Home would open Town, which is both wrong and
-     * impossible to work out from looking at it. Front-to-back by radius,
-     * descending, leaves the tightest geofence frontmost. */
+     * impossible to work out from looking at it. */
     [...st.circles.values()]
       .sort((a, b) => b.getRadius() - a.getRadius())
       .forEach((c) => c.bringToFront());
   }
 
-  /** The open person's day, drawn as one line with a dot at every stop. */
-  function syncTrack(L) {
-    const track = st.key && st.tl ? (st.tl.track || []).filter((t) => num(t.lat) != null) : [];
-    // Rebuilding the line on every 20-second poll would flicker it, so the
-    // day's identity and length are the signature that something changed.
-    const sig = `${st.key || ''}@${st.tlFor || ''}@${track.length}@${(st.tl?.visits || []).length}`;
-    if (st.lineSig === sig) return;
-    st.lineSig = sig;
-    if (st.line) { st.line.remove(); st.line = null; }
-    for (const d of st.dots) d.remove();
-    st.dots = [];
-    /* One polyline, but cut wherever the day has no data: Leaflet takes an
-       array of runs and draws them as separate strokes, so a four-hour hole
-       is a hole rather than a straight line across town that nothing ever
-       observed. */
+  const selectedTrip = () => {
+    if (!st.key || !st.tl || st.trip == null) return null;
     const person = (st.people || []).find((p) => p.key === st.key);
-    const runs = peopleRuns(track, peopleGaps(peopleSplitTail(st.tl?.visits || [], person, st.day)));
-    if (runs.length) {
-      st.line = L.polyline(runs, {
-        className: 'people-line', interactive: false, smoothFactor: 1.2,
-      }).addTo(st.map);
+    const visits = peopleSplitTail(st.tl.visits || [], person, st.day, st.now);
+    const track = (st.tl.track || []).filter((t) => num(t.lat) != null);
+    return tripRows(visits, track, st.now)[st.trip] || null;
+  };
+
+  /**
+   * THE DAY'S JOURNEYS, drawn as what they are.
+   *
+   * One polyline per RUN of segments of the same confidence, not one per pair
+   * of fixes: a 500-fix day drawn as 499 Leaflet paths would not be pleasant,
+   * and grouped it costs a handful.
+   *
+   * A selected trip is drawn in full with a dot on EVERY ACTUAL FIX — the
+   * dots are the evidence, the line between them is the drawing — and the
+   * rest of the day goes grey behind it. Nothing is snapped to a road and
+   * nothing is interpolated.
+   */
+  function syncRoutes(L) {
+    const rows = st.key && st.tl
+      ? tripRows(
+        peopleSplitTail(st.tl.visits || [], (st.people || []).find((p) => p.key === st.key), st.day, st.now),
+        (st.tl.track || []).filter((t) => num(t.lat) != null), st.now,
+      )
+      : [];
+    // Rebuilding the vectors on every 20-second poll would flicker them, so
+    // the day's identity, its length and the selection are the signature.
+    const sig = `${st.key || ''}@${st.tlFor || ''}@${rows.length}@${
+      (st.tl?.track || []).length}@${st.trip ?? ''}`;
+    if (st.routeSig === sig) return;
+    st.routeSig = sig;
+    for (const r of st.routes) r.remove();
+    for (const f of st.fixes) f.remove();
+    for (const d of st.dots) d.remove();
+    st.routes = []; st.fixes = []; st.dots = [];
+
+    const open = st.trip != null ? rows[st.trip] : null;
+    const draw = (r, dim) => {
+      for (const run of routeRuns(r.pts)) {
+        st.routes.push(L.polyline(run.line, {
+          className: `map-route${run.rough ? ' rough' : ''}${dim ? ' dim' : ''}`,
+          interactive: false, smoothFactor: 1,
+        }).addTo(st.map));
+      }
+    };
+    for (const r of rows) {
+      if (r.kind !== 'journey') continue;
+      if (open && r !== open) draw(r, true);
+      else if (!open) draw(r, false);
+    }
+    if (open) {
+      draw(open, false);
+      for (const q of open.pts) {
+        st.fixes.push(L.circleMarker([q.lat, q.lon], {
+          radius: 3.5, className: 'map-fix', interactive: false,
+        }).addTo(st.map));
+      }
+      return;
     }
     if (!st.key || !st.tl) return;
     for (const v of st.tl.visits || []) {
@@ -1061,6 +1541,21 @@ export function createMapTab(deps) {
   /* ------------------------------------------------- map interactions -- */
 
   function wireMap(L) {
+    /*
+     * ANY MANUAL PAN OR PINCH CANCELS FOLLOW, immediately.
+     *
+     * Keyed on `originalEvent`, which is present only when a finger or a
+     * mouse started it: casa's own `panTo` and `fitBounds` carry none, so
+     * follow does not cancel itself.
+     */
+    const bail = (ev) => {
+      if (!st.follow || !ev.originalEvent) return;
+      st.follow = false;
+      paint();
+    };
+    st.map.on('dragstart', bail);
+    st.map.on('zoomstart', bail);
+
     /* Long-press to drop a pin.
      *
      * Leaflet's own TapHold raises `contextmenu` on iOS Safari (and a real
@@ -1068,14 +1563,22 @@ export function createMapTab(deps) {
      * so there is a pointer-timer as well. Both land in dropPin(), which
      * ignores a second call inside a second — belt and braces, not two pins.
      */
-    st.map.on('contextmenu', (ev) => { ev.originalEvent?.preventDefault?.(); dropPin(ev.latlng); });
+    st.map.on('contextmenu', (ev) => {
+      if (ev.originalEvent?.target?.closest?.('.leaflet-marker-icon')) return;
+      ev.originalEvent?.preventDefault?.();
+      dropPin(ev.latlng);
+    });
 
     const el = st.map.getContainer();
     const clear = () => { if (st.press) { clearTimeout(st.press.t); st.press = null; } };
     el.addEventListener('pointerdown', (ev) => {
       // A second finger means a pinch, not a hold.
       if (!ev.isPrimary) { clear(); return; }
-      if (!canEdit() || ev.button === 2 || st.edit) return;
+      if (!canEdit() || ev.button === 2 || st.edit || st.sheet) return;
+      /* A press that starts ON A PIN or a place label is that marker's tap,
+         not a new place where the marker happens to be. Nor is a press that
+         starts while the dock is being dragged. */
+      if (ev.target?.closest?.('.leaflet-marker-icon') || st.drag) return;
       const at = { x: ev.clientX, y: ev.clientY };
       st.press = {
         at,
@@ -1100,6 +1603,23 @@ export function createMapTab(deps) {
     openEditor(null, { lat: latlng.lat, lon: latlng.lng });
   }
 
+  /* -------------------------------------------------------- selection -- */
+
+  /**
+   * Tapping a pin or a row selects that member, AND SELECTION IS FOLLOW.
+   *
+   * There is no follow button: the map centres on them and keeps centring as
+   * fixes land, the dock becomes their card, and a "Following Devon ×" pill
+   * appears. Tapping the selected member again, or the ×, returns to the
+   * list — and the route is `#map/<key>`, so the phone's back gesture does
+   * the same thing.
+   */
+  function select(key) {
+    if (st.key === key) { go('map'); return; }
+    st.follow = true;
+    go(`map/${key}`);
+  }
+
   /* ------------------------------------------------------- the editor -- */
 
   function openEditor(id, seed) {
@@ -1111,34 +1631,31 @@ export function createMapTab(deps) {
     const pl = id ? (st.places || []).find((p) => p.id === id) : null;
     if (id && !pl) return;
     /* `mirrored` rather than `locked`: routes.ts deliberately ALLOWS a PATCH
-       of a place seeded from an HA zone — renaming or resizing Home in casa
-       without touching Home Assistant's own zone is the point of casa owning
-       a places table — and only DELETE is refused, with a 409. So the editor
-       says loudly where the place came from and takes the Delete button away,
-       rather than pretending the fields are read-only. */
+       of a place seeded from an HA zone — renaming one in casa without
+       touching Home Assistant's own zone is the point of casa owning a places
+       table — and only DELETE is refused. So the Delete button is taken away
+       and nothing is said about why: this tab neither knows nor mentions a
+       Home Assistant zone, and the refusal has its own message if it is ever
+       reached. */
     st.edit = pl
-      ? {
-        id: pl.id, name: pl.name, lat: pl.lat, lon: pl.lon, radius_m: pl.radius_m,
-        icon: pl.icon || null, mirrored: !!pl.ha_zone, ha_zone: pl.ha_zone || null,
-      }
-      : {
-        id: null, name: '', lat: seed.lat, lon: seed.lon,
-        radius_m: Math.round(DEFAULT_FT * FT), icon: null, mirrored: false, ha_zone: null,
-      };
-    const sheet = $id('people-sheet');
-    sheet.innerHTML = editorHtml(st.edit);
+      ? { id: pl.id, name: pl.name, lat: pl.lat, lon: pl.lon, icon: pl.icon || null, mirrored: !!pl.ha_zone }
+      : { id: null, name: '', lat: seed.lat, lon: seed.lon, icon: null, mirrored: false };
+    st.sheet = null;
+    const sheet = $id('map-sheet');
+    sheet.innerHTML = editorSheetHtml(st.edit);
     sheet.hidden = false;
     syncMap();
     // A pin dropped on the map wants the keyboard; an edit does not steal it.
-    if (!st.edit.id) setTimeout(() => $id('people-name')?.focus(), 60);
+    if (!st.edit.id) setTimeout(() => $id('map-name')?.focus(), 60);
   }
 
-  function closeEditor() {
+  function closeSheets() {
     st.edit = null;
-    const sheet = $id('people-sheet');
+    st.sheet = null;
+    const sheet = $id('map-sheet');
     if (sheet) { sheet.hidden = true; sheet.innerHTML = ''; }
     dropEditLayers();
-    syncMap();
+    paint();
   }
 
   function dropEditLayers() {
@@ -1146,36 +1663,38 @@ export function createMapTab(deps) {
     if (st.editCircle) { st.editCircle.remove(); st.editCircle = null; }
   }
 
-  /** The pin you drag and the circle that follows the radius control. */
+  /** The pin you drag, and the one circle every place is. */
   function syncEditLayers(L) {
     const e = st.edit;
     if (!e) { dropEditLayers(); return; }
     const ll = [e.lat, e.lon];
     if (!st.editCircle) {
-      st.editCircle = L.circle(ll, { radius: e.radius_m, className: 'people-editring', interactive: false }).addTo(st.map);
-    } else { st.editCircle.setLatLng(ll); st.editCircle.setRadius(e.radius_m); }
-    const pinHtml = `<i class="people-mk pin"><b>${svg(placeGlyph(e.icon))}</b></i>`;
+      st.editCircle = L.circle(ll, {
+        radius: PLACE_RADIUS_M, className: 'people-editring', interactive: false,
+      }).addTo(st.map);
+    } else { st.editCircle.setLatLng(ll); }
+    /* The pin takes the chosen glyph the moment it is picked, so the icon is
+       something you choose by looking at the map rather than at the tiles. */
+    const html = `<i class="people-mk pin"><b>${svg(placeGlyph(e.icon || PLACE_DEFAULT))}</b></i>`;
     if (!st.editMark) {
       st.editMark = L.marker(ll, {
-        icon: divIcon(L, pinHtml), draggable: true, autoPan: true, zIndexOffset: 900,
+        icon: divIcon(L, html), draggable: true, autoPan: true, zIndexOffset: 900,
       }).addTo(st.map);
       st.editMark.on('drag', () => {
         const p = st.editMark.getLatLng();
         st.edit.lat = p.lat; st.edit.lon = p.lng;
         st.editCircle?.setLatLng(p);
-        const c = $id('people-coord');
-        if (c) c.textContent = coordWord(st.edit);
       });
     } else {
       st.editMark.setLatLng(ll);
-      if (st.editMark._peopleHtml !== pinHtml) st.editMark.setIcon(divIcon(L, pinHtml));
+      if (st.editMark._mapHtml !== html) st.editMark.setIcon(divIcon(L, html));
     }
-    st.editMark._peopleHtml = pinHtml;
+    st.editMark._mapHtml = html;
     if (!st.hasView) fitTo(L, [ll]);
   }
 
   function sheetErr(msg) {
-    const p = $id('people-err');
+    const p = $id('map-err');
     if (!p) return;
     p.textContent = msg || '';
     p.hidden = !msg;
@@ -1184,30 +1703,20 @@ export function createMapTab(deps) {
   /*
    * Why a write failed, in words rather than a status code.
    *
-   * 400 and 409 carry a deliberate, user-facing `message` from routes.ts (the
-   * radius bounds, or what to do about a mirrored HA zone), and it is better
-   * copy than a second version of the same sentence written here. Everything
-   * else gets house words: a 404 is "not for you", and that is all it says.
+   * 400 and 409 carry a deliberate, user-facing `message` from routes.ts and
+   * it is better copy than a second version of the same sentence written
+   * here. Everything else gets house words: a 404 is "not for you", and that
+   * is all it says.
    */
   function writeMsg(status, name, body) {
     const own = typeof body?.message === 'string' ? body.message : null;
     if (status === 404) return 'That is not something you can change.';
-    if (status === 409) return own || `${name} mirrors a Home Assistant zone, so it stays where it is.`;
-    if (status === 400 || status === 422) return own || 'That name, position or radius was refused.';
+    if (status === 409) return own || `${name} stays where it is.`;
+    if (status === 400 || status === 422) return own || 'That name or position was refused.';
     return 'That did not save. Nothing changed.';
   }
   const bodyOf = async (r) => { try { return await r.json(); } catch { return {}; } };
 
-  /**
-   * The saved place out of a write's response.
-   *
-   * POST and PATCH answer `{ place, people }` and DELETE answers
-   * `{ ok, id, people }`, so the envelope is what runs: `absorb` below takes
-   * that `people` — already filtered to what the caller may see, already
-   * carrying `is_me` — and the loop closes from the write's own response
-   * with no second request. The bare-Place branch is kept only as a floor
-   * under an older server, and it is the branch that costs a re-read.
-   */
   const pickPlace = (d) => {
     if (!d || typeof d !== 'object') return null;
     if (d.place && typeof d.place === 'object') return d.place;
@@ -1223,22 +1732,26 @@ export function createMapTab(deps) {
   async function save() {
     const e = st.edit;
     if (!e || e.saving) return;
-    const name = ($id('people-name')?.value || '').trim();
+    const name = ($id('map-name')?.value || '').trim();
     if (!name) { sheetErr('Give it a name.'); return; }
+    /* ONE RADIUS, and the server is the one that applies it: it is sent so an
+       older server still gets a valid body, and `upsertPlace` normalises every
+       write to the one number whatever arrives. Existing rows normalise ON
+       SAVE rather than in a migration — silently resizing a geofence somebody
+       is relying on is a change they never asked for and cannot see. */
     const body = {
       name, lat: Number(e.lat), lon: Number(e.lon),
-      radius_m: Math.round(Number(e.radius_m)), icon: e.icon || null,
+      radius_m: PLACE_RADIUS_M, icon: e.icon || PLACE_DEFAULT,
     };
     e.saving = true;
     const before = st.places.slice();
-    const tmp = e.id || `people-new-${Date.now()}`;
+    const tmp = e.id || `map-new-${Date.now()}`;
     // Optimistic: the circle and the row appear now. A refusal puts the old
     // list straight back and says so.
     st.places = sortPlaces(e.id
       ? st.places.map((p) => (p.id === e.id ? { ...p, ...body } : p))
       : [...st.places, { id: tmp, ha_zone: null, ...body }]);
-    closeEditor();
-    paint();
+    closeSheets();
 
     const r = await api(e.id ? `/api/v1/places/${encodeURIComponent(e.id)}` : '/api/v1/places', {
       method: e.id ? 'PATCH' : 'POST', body: JSON.stringify(body),
@@ -1251,7 +1764,7 @@ export function createMapTab(deps) {
       : st.places);
     const fresh = absorb(d);
     paint();
-    // A place dropped where someone is standing flips their card to "at Work"
+    // A place dropped where someone is standing flips their row to "Work"
     // from this very response — that is what the `people` in the envelope is
     // for. `load()` is the fallback for a server that did not send one.
     if (!fresh) load();
@@ -1264,11 +1777,11 @@ export function createMapTab(deps) {
     const { id, name } = e;
     confirmSheet({
       title: `Delete ${name}?`,
-      body: 'The geofence goes away and this spot stops being named on the map. It cannot be undone.',
+      body: 'This spot stops being named on the map. It cannot be undone.',
       yes: 'Delete',
       onYes: () => remove(id, name),
     });
-    closeEditor();
+    closeSheets();
   }
 
   async function remove(id, name) {
@@ -1277,10 +1790,6 @@ export function createMapTab(deps) {
     paint();
     const r = await api(`/api/v1/places/${encodeURIComponent(id)}`, { method: 'DELETE' });
     const d = await bodyOf(r);
-    // 409 means it mirrors an HA zone and would be re-seeded on the next
-    // start. The Delete button is not offered for one of those, so this is
-    // the belt to that braces — and it rolls the row back rather than
-    // leaving the map saying something that is not true.
     if (!r.ok) { st.places = before; paint(); banner(writeMsg(r.status, name, d)); return; }
     if (!absorb(d)) load();
     banner(`${name} deleted.`, 'ok');
@@ -1291,74 +1800,155 @@ export function createMapTab(deps) {
   function wire() {
     const el = host();
     el.addEventListener('click', (ev) => {
-      if (ev.target.closest('[data-back]')) { history.back(); return; }
+      // The sheets' own taps, before anything underneath them.
+      if (ev.target.closest('[data-map-cancel]')) { closeSheets(); return; }
+      if (ev.target.closest('[data-map-save]')) { save(); return; }
+      if (ev.target.closest('[data-map-del]')) { askDelete(); return; }
+      const ic = ev.target.closest('[data-map-icon]');
+      if (ic) {
+        if (!st.edit) return;
+        /* Always a kind, never null: the picker has a generic pin in it, so
+           there is no such thing as a place with no icon to choose. */
+        st.edit.icon = ic.dataset.mapIcon;
+        for (const b of el.querySelectorAll('[data-map-icon]')) {
+          b.classList.toggle('on', b.dataset.mapIcon === st.edit.icon);
+        }
+        syncMap();
+        return;
+      }
+      if (ev.target.closest('[data-map-places]')) {
+        st.sheet = st.sheet === 'places' ? null : 'places';
+        paint();
+        return;
+      }
+      const place = ev.target.closest('[data-map-place]');
+      if (place) { openEditor(place.dataset.mapPlace); return; }
+      if (ev.target.closest('[data-map-here]')) {
+        const mine = mePerson();
+        if (mine && hasFix(mine)) openEditor(null, { lat: mine.lat, lon: mine.lon });
+        return;
+      }
 
-      const zoom = ev.target.closest('[data-people-zoom]');
-      if (zoom) { st.map?.[Number(zoom.dataset.peopleZoom) > 0 ? 'zoomIn' : 'zoomOut'](); return; }
-      if (ev.target.closest('[data-people-fit]')) { st.fitFor = null; syncMap(); return; }
+      if (ev.target.closest('[data-map-fit]')) { st.fitFor = null; syncMap(); return; }
+      if (ev.target.closest('[data-map-raise]')) { st.detent = 'rest'; paint(); return; }
+      if (ev.target.closest('[data-map-unfollow]')) { go('map'); return; }
 
-      const day = ev.target.closest('[data-people-day]');
+      const day = ev.target.closest('[data-map-day]');
       if (day) {
         if (day.disabled) return;
-        st.day = day.dataset.peopleDay;
-        st.tl = null; st.tlFor = null; st.tlErr = null; st.fitFor = null;
+        st.day = day.dataset.mapDay;
+        st.tl = null; st.tlFor = null; st.tlErr = null; st.fitFor = null; st.trip = null;
         paint();
         loadTimeline().then(paint);
         return;
       }
 
-      // The editor's own taps, before anything underneath it.
-      if (ev.target.closest('[data-people-cancel]')) { closeEditor(); return; }
-      if (ev.target.closest('[data-people-save]')) { save(); return; }
-      if (ev.target.closest('[data-people-del]')) { askDelete(); return; }
-      const ic = ev.target.closest('[data-people-icon]');
-      if (ic) {
-        if (!st.edit) return;
-        st.edit.icon = st.edit.icon === ic.dataset.peopleIcon ? null : ic.dataset.peopleIcon;
-        for (const b of host().querySelectorAll('[data-people-icon]')) {
-          b.classList.toggle('on', b.dataset.peopleIcon === st.edit.icon);
-        }
-        syncMap();
+      const askBtn = ev.target.closest('[data-map-ask]');
+      if (askBtn) {
+        const k = askBtn.dataset.mapAsk;
+        if (k === '*') {
+          /* "Ask the phones" asks the one the household floor will actually
+             let through. See askOnOpen(). */
+          const first = (st.people || []).filter(canAsk)
+            .sort((a, b) => (num(a.last_ms) ?? 0) - (num(b.last_ms) ?? 0))[0];
+          if (first) ask(first.key);
+        } else ask(k);
         return;
       }
 
-      if (ev.target.closest('[data-people-here]')) {
-        const mine = mePerson();
-        if (mine && hasFix(mine)) openEditor(null, { lat: mine.lat, lon: mine.lon });
-        else if (mine) banner('Your own phone has not reported a position yet.');
-        else banner('You are not one of the people on this map, so there is no "here" to use.');
+      const trip = ev.target.closest('[data-map-trip]');
+      if (trip) {
+        const i = Number(trip.dataset.mapTrip);
+        st.trip = st.trip === i ? null : i;
+        st.fitFor = null;
+        paint();
         return;
       }
-      const place = ev.target.closest('[data-people-place]');
-      if (place) { openEditor(place.dataset.peoplePlace); return; }
 
-      const who = ev.target.closest('[data-person]');
-      if (who) go(`people/${who.dataset.person}`);
+      const name = ev.target.closest('[data-map-name]');
+      if (name) {
+        const p = (st.people || []).find((x) => x.key === name.dataset.mapName);
+        if (p && hasFix(p)) openEditor(null, { lat: p.lat, lon: p.lon });
+        return;
+      }
+
+      const who = ev.target.closest('[data-map-person]');
+      if (who) select(who.dataset.mapPerson);
     });
 
     // Done on the keyboard saves it, like any one-field form.
     el.addEventListener('keydown', (ev) => {
-      if (ev.key === 'Enter' && ev.target.id === 'people-name') { ev.preventDefault(); save(); }
+      if (ev.key === 'Enter' && ev.target.id === 'map-name') { ev.preventDefault(); save(); }
+      /* The row is a div so it can carry the Ask pill, which means it has to
+         answer the keyboard itself. */
+      const row = ev.target.closest?.('[data-map-person]');
+      if (row && (ev.key === 'Enter' || ev.key === ' ')) {
+        ev.preventDefault();
+        select(row.dataset.mapPerson);
+      }
     });
 
-    // The radius control. The circle on the map is the real readout.
-    el.addEventListener('input', (ev) => {
-      if (ev.target.id !== 'people-rad' || !st.edit) return;
-      const ft = RADII_FT[Math.max(0, Math.min(RADII_FT.length - 1, Number(ev.target.value)))];
-      st.edit.radius_m = Math.round(ft * FT);
-      const out = $id('people-radv');
-      if (out) out.textContent = ftWord(ft);
-      st.editCircle?.setRadius(st.edit.radius_m);
+    wireDrag();
+  }
+
+  /**
+   * THE DOCK'S TWO POSITIONS, and the drag between them.
+   *
+   * `up` is the dock at its CONTENT HEIGHT, capped in CSS so the map is never
+   * fully covered — a sheet sized to its content cannot have empty space in
+   * it and cannot be the wrong size for a list that grows. `tucked` is down to
+   * the grabber, 30 px, and never to zero.
+   *
+   * Visibility is `transform: translateY()` only, never a class that sets
+   * `display`: `.view` and `.sheet` class selectors already out-rank the UA's
+   * `[hidden]` rule, which is why styles.css opens with
+   * `[hidden]{display:none!important}` — a trap this project has fallen into
+   * twice.
+   *
+   * The gesture is on the handle. Promoting an upward drag that STARTS IN THE
+   * LIST into a sheet drag — only when the list is scrolled to the top, while
+   * leaving Leaflet's own pan alone underneath — wants a real device to tune
+   * and is deliberately not guessed at here; `overscroll-behavior: contain` on
+   * the scroller is what keeps a list drag from becoming a page drag in the
+   * meantime.
+   */
+  function wireDrag() {
+    const handle = $id('map-handle');
+    const dock = $id('map-dock');
+    if (!handle || !dock) return;
+    handle.addEventListener('pointerdown', (ev) => {
+      /* Not the scrubber's buttons, which live in the handle. */
+      if (ev.target.closest('button')) return;
+      st.drag = { y: ev.clientY, from: st.detent };
+      dock.classList.add('dragging');
+      handle.setPointerCapture?.(ev.pointerId);
     });
+    handle.addEventListener('pointermove', (ev) => {
+      if (!st.drag) return;
+      const base = st.drag.from === 'tuck' ? dock.getBoundingClientRect().height - TUCK_PX : 0;
+      dock.style.transform = `translateY(${Math.max(0, base + (ev.clientY - st.drag.y))}px)`;
+    });
+    const end = (ev) => {
+      if (!st.drag) return;
+      const dy = ev.clientY - st.drag.y;
+      dock.classList.remove('dragging');
+      dock.style.transform = '';
+      if (dy < -40) st.detent = 'rest';
+      else if (dy > 40) st.detent = 'tuck';
+      st.drag = null;
+      paint();
+    };
+    for (const e of ['pointerup', 'pointercancel']) handle.addEventListener(e, end);
   }
 
   /* -------------------------------------------------------------- shell */
 
   function mount() {
     if (st.built) return;
-    host().innerHTML = peopleShellHtml();
+    host().innerHTML = mapShellHtml();
     st.built = true;
     wire();
+    watchDock();
   }
 
   return {
@@ -1369,24 +1959,32 @@ export function createMapTab(deps) {
         st.key = k;
         st.tl = null; st.tlFor = null; st.tlErr = null;
         st.day = peopleToday();
-        st.fitFor = null;
-        if (st.edit) closeEditor();
+        st.fitFor = null; st.trip = null;
+        /* Leaving the person page leaves follow behind with it. */
+        if (!k) st.follow = false;
+        if (st.edit || st.sheet) closeSheets();
       }
       mount();
+      /* Immediately, before the first fetch returns: an age frozen at "12 min
+         ago" while twenty minutes pass is the lie this tab exists to prevent,
+         so the first thing that happens is a re-stamp of `now`. */
       paint();
       load();
       clearInterval(st.timer);
       // Twenty seconds: a dot that is a third of a minute behind is still a
       // useful dot, and the poll is suspended the moment the tab or the whole
-      // page goes away.
-      st.timer = setInterval(() => { if (visible()) load(); }, 20_000);
+      // page goes away. The ages re-render on every tick whether the payload
+      // changed or not.
+      st.timer = setInterval(() => { if (visible()) load(); else paint(); }, 20_000);
     },
 
     hide() {
       clearInterval(st.timer);
+      st.follow = false;
+      st.askedOnOpen = false;
       // A half-written place must not be waiting behind another tab, and its
       // bright circle must not be left on the map for the next visit.
-      if (st.edit) closeEditor();
+      if (st.edit || st.sheet) closeSheets();
     },
 
     denied: () => st.denied,
@@ -1397,7 +1995,7 @@ export function createMapTab(deps) {
      * The filtered stream carries `person.*` for every role but
      * `device_tracker.*` only for an admin, so a tracker event is a bonus
      * that may never arrive — and neither one is ever rendered directly: a
-     * person entity can have no coordinates at all — one driven by a
+     * person entity can have no coordinates at all, because one driven by a
      * router-based tracker has no GPS to report. The event means "ask the
      * server again, now", nothing more.
      */
