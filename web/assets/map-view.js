@@ -474,6 +474,42 @@ export async function enrolCollector(io) {
 }
 
 /**
+ * THE OFF SWITCH THE SERVER CAN REACH ON ITS OWN.
+ *
+ * `enrolCollector` above hands `enabled` down only when somebody taps. But
+ * the roster can be switched back to Home-Assistant-sourced positions while
+ * nobody is tapping anything — and when it is, the server revokes the
+ * credential the phone is holding. Until this existed, the page learned that
+ * on every launch (`registerDevice` in app.js reads `collector_enabled` off
+ * the same response) and threw it away, so a revoked phone went on holding a
+ * dead credential, with Always still granted, until its owner happened to
+ * open the Map tab and tap. The server believed it had switched the collector
+ * off; the device had not been told. A gap between those two is a defect in
+ * its own right, whatever else it leads to.
+ *
+ * ONLY A LITERAL `false` STANDS ANYTHING DOWN. An older server that does not
+ * send the key, a response that failed to parse, a missing field — none of
+ * those mean "revoked", and reading them that way would wipe a working
+ * collector and its undelivered queue. That is the same direction
+ * `POST /api/v1/devices` takes with `has_credential` (src/routes.ts), for the
+ * same reason: guess, and guess the way that cannot silently destroy.
+ *
+ * Returns whether it actually said anything, so a caller can be tested on the
+ * outcome rather than on having called it.
+ */
+export function standDownIfRevoked(io) {
+  const { bridge, collectorEnabled, origin } = io || {};
+  if (!bridge) return false;                 // a browser: there is nothing to tell
+  if (collectorEnabled !== false) return false;
+  try {
+    bridge.postMessage({ type: 'collector', enabled: false, origin });
+  } catch {
+    return false;
+  }
+  return true;
+}
+
+/**
  * The one line and at most one button this gets on your own card.
  *
  * No explanation and no mechanism — the owner's rule for anything a guest or
@@ -486,7 +522,22 @@ export function collectorActsHtml(p, st) {
   if (c.busy) return '<button class="map-pill asking" disabled type="button">Turning on…</button>';
   switch (c.state) {
     case 'on':
-      return '<p class="map-note">Live location is on.</p>';
+      /*
+       * ON, AND HONEST ABOUT WHAT IS NOT WORKING.
+       *
+       * The app reports `geofences: false` when it is running without the
+       * arrival and departure watches — it stands them down for a launch
+       * after one died building them, rather than trying again and looping.
+       * Movement is still collected, so "on" is true; the edges are late, so
+       * saying only "on" would be the comfortable half of the truth.
+       *
+       * The outcome, not the mechanism: nothing here names a monitor, a
+       * geofence or a crash. `=== false` and not falsy, so an older app that
+       * does not report the key is not accused of being degraded.
+       */
+      return c.shell.geofences === false
+        ? '<p class="map-note">Live location is on. Arrivals and departures may be late.</p>'
+        : '<p class="map-note">Live location is on.</p>';
     case 'permission':
       return '<p class="map-note">Allow location access to finish.</p>'
         + '<button class="map-pill" data-map-live="1" type="button">Continue</button>';
