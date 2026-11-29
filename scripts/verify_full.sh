@@ -376,6 +376,13 @@ chk "places list"                           200 "$(code "${A[@]}" $API/api/v1/pl
 # An empty body proves the route is alive and validating, and writes nothing.
 chk "ingest refuses an empty body"          400 "$(code -X POST "${A[@]}" -H 'Content-Type: application/json' -d '{}' $API/api/v1/ingest/location)"
 chk "ingest needs a session"                401 "$(code -X POST $API/api/v1/ingest/location)"
+# Asking a phone to report. This is the ONE route that calls out to Home
+# Assistant, so a verification run must never reach the call: both checks
+# below are refused BEFORE any service lookup happens — no session at all, and
+# a person key that names nobody. Never point this at a real member: it would
+# push to somebody's phone every time the script ran.
+chk "locate needs a session"                401 "$(code -X POST $API/api/v1/people/nobody/locate)"
+chk "locate for an invisible person is 404" 404 "$(code -X POST "${A[@]}" $API/api/v1/people/nobody/locate)"
 
 echo "  --- map tiles (proxied, so no tile host ever sees the household) ---"
 chk "a map tile is served"                  200 "$(code "${A[@]}" $API/api/v1/tiles/2/1/1.png)"
@@ -386,15 +393,23 @@ chk "zoom 22 is refused, not clamped"       404 "$(code "${A[@]}" $API/api/v1/ti
 chk "a traversal tile path is refused"      404 "$(code --path-as-is "${A[@]}" "$API/api/v1/tiles/12/../../../etc/passwd")"
 echo "  tile came from: $(curl -s -o /dev/null -D - "${A[@]}" $API/api/v1/tiles/2/1/1.png | tr -d '\r' | awk -F': ' '/^[xX]-tile-source/{print $2}')"
 
-echo "  --- the people view itself ---"
-chk "people view module"                    200 "$(code $API/assets/people-view.js)"
+echo "  --- the map view itself ---"
+# Renamed from people-view.js, 2026-11-29, when the People tab became the Map
+# tab. UI only: the surface, the routes, the audit strings and the tables all
+# still say `people`, because a renamed SURFACE fails silently — the tab is
+# gated on it and a 404 HIDES the tab, and policy.yaml is gitignored config
+# that lives on this box. So the stale name is asserted GONE as well as the
+# new one present: a deploy that served both would mean the rename only half
+# happened.
+chk "map view module"                       200 "$(code $API/assets/map-view.js)"
+chk "the retired people view is gone"       404 "$(code $API/assets/people-view.js)"
 chk "vendored leaflet js"                   200 "$(code $API/assets/vendor/leaflet.js)"
 chk "vendored leaflet css"                  200 "$(code $API/assets/vendor/leaflet.css)"
 # A family map must not phone anyone. The ONLY external origin allowed to
 # appear is openstreetmap.org, which is the attribution link OSM's licence
 # requires; anything else means a CDN, a font, a tile host or a geocoder got
 # in, and with it a third party learning where this family is.
-chk "the people view calls nothing external" 0 "$(curl -s $API/assets/people-view.js | grep -oE 'https?://[a-z0-9.-]+' | grep -cv 'openstreetmap\.org' || true)"
+chk "the map view calls nothing external"    0 "$(curl -s $API/assets/map-view.js | grep -oE 'https?://[a-z0-9.-]+' | grep -cv 'openstreetmap\.org' || true)"
 chk "no external url() in the stylesheet"    0 "$(curl -s $API/assets/styles.css | grep -cE 'url\(\s*.?https?:' || true)"
 echo "  $(curl -s "${A[@]}" $API/api/v1/people | python3 -c "
 import sys,json
@@ -422,7 +437,7 @@ print('store:', d.get('points'), 'points,', d.get('visits'), 'visits, backfilled
 # not. Adding checks never breaks this; losing them always does. Raise the
 # floor when a section is merged in — and if someone forgets, the run still
 # passes rather than blocking on a stale constant.
-CHECKS_EXPECTED=96
+CHECKS_EXPECTED=99
 TOTAL=$((PASS + FAIL))
 
 echo

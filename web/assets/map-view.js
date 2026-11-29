@@ -1,5 +1,14 @@
 /*
- * People — where everyone is, and where they have been.
+ * Map — where everyone is, and where they have been.
+ *
+ * Renamed from people-view.js. THE TAB IS CALLED Map AND THE API IS CALLED
+ * `people`, and the asymmetry is deliberate rather than half a rename: the
+ * resource is people and a map is one view of them. More to the point, the
+ * tab is rendered only when the session carries the `people` SURFACE and a
+ * 404 HIDES it, and config/policy.yaml is gitignored config that lives on
+ * the box — so a surface rename out of step with a deploy would not error,
+ * the tab would silently vanish. The surface, the routes, the audit strings,
+ * the tables and this file's `people-` CSS prefix all keep the old word.
  *
  * The front half of casa's Life360 replacement. Everything this tab does
  * lives in this one file: the markup, the arithmetic, the Leaflet map and the
@@ -735,7 +744,7 @@ function loadLeaflet() {
  *
  * deps: { host, api, apiJson, banner, confirmSheet, me, visible, go, onDenied }
  */
-export function createPeopleTab(deps) {
+export function createMapTab(deps) {
   const { host, api, apiJson, banner, confirmSheet, me, visible, go, onDenied } = deps;
   /* Scoped to this tab's own host, not the whole document.
      The ids are all `people-`-prefixed and the live app has exactly one of

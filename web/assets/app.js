@@ -13,7 +13,7 @@ import { SPEEDS, clockOf } from './timeline-view.js?v=21';
 import { moneyCategoryHtml, moneyHtml, moneyLockedHtml } from './money-view.js?v=21';
 import { appDetailHtml, appsHtml } from './apps-view.js?v=21';
 import { detailHtml } from './thing-view.js?v=21';
-import { createPeopleTab } from './people-view.js?v=21';
+import { createMapTab } from './map-view.js?v=21';
 
 const S = { me: null, data: null, states: new Map(), ws: null, view: 'home', route: 'home' };
 
@@ -572,7 +572,7 @@ function openStream() {
     }
     // A person or a tracker moving is People's cue to re-read itself at once,
     // rather than waiting out the rest of its 20-second poll.
-    if (m.type === 'state') PEOPLE.onState(m.state.entity_id);
+    if (m.type === 'state') MAP.onState(m.state.entity_id);
     // Coalesce: HA can burst a dozen changes when a scene runs.
     clearTimeout(pending);
     pending = setTimeout(() => { if (S.view === 'home') renderHome(); }, 120);
@@ -1285,36 +1285,44 @@ async function renderApps(key = null) {
   }, 60_000);
 }
 
-/* ---------------------------------------------------------------- people */
+/* ------------------------------------------------------------------- map */
 /*
  * The family map. Everything it does — the markup, the Leaflet instance, the
- * place editor — lives in people-view.js; this is the whole of it in here,
- * deliberately, because three sessions are editing this file at once.
+ * dock, the places sheet — lives in map-view.js; this is the whole of it in
+ * here, deliberately, because several sessions edit this file at once.
  *
- * The tab appears only for a role the `people` surface is open to, and a 404
- * from the API takes it away again: the house convention is that a thing you
- * may not have does not appear, and a 403 would confirm it exists.
+ * THE TAB IS CALLED Map AND THE API IS CALLED `people`, and the asymmetry is
+ * on purpose rather than half a rename: the resource is people, a map is one
+ * view of them, and a renamed SURFACE would fail silently. The tab is
+ * rendered only when `S.me.surfaces` carries `people`, and `config/policy.yaml`
+ * is gitignored config that lives on the box — so a surface rename out of
+ * step with a deploy would not error, the tab would simply not be there. See
+ * docs/design/map/plan.md §1.
+ *
+ * A 404 from the API takes the tab away too: the house convention is that a
+ * thing you may not have does not appear, and a 403 would confirm it exists.
  */
-const PEOPLE = createPeopleTab({
-  host: () => $('view-people'),
+const MAP = createMapTab({
+  host: () => $('view-map'),
   api,
   apiJson,
   banner,
   confirmSheet,
   me: () => S.me,
-  visible: () => S.view === 'people' && !document.hidden,
+  visible: () => S.view === 'map' && !document.hidden,
   go: (route) => { location.hash = route; },
-  onDenied: () => { renderTabs(); if (S.view === 'people') show_('home'); },
+  onDenied: () => { renderTabs(); if (S.view === 'map') show_('home'); },
 });
 
 /* ----------------------------------------------------------------- shell */
-const TABS = [['home', 'Home', 'home'], ['people', 'People', 'group'], ['cameras', 'Cameras', 'videocam'], ['lab', 'Lab', 'monitoring'],
+const TABS = [['home', 'Home', 'home'], ['map', 'Map', 'place'], ['cameras', 'Cameras', 'videocam'], ['lab', 'Lab', 'monitoring'],
               ['money', 'Money', 'account_balance_wallet'], ['apps', 'Apps', 'grid_view']];
 
 function renderTabs() {
   const allowed = new Set((S.me.surfaces || []).map((s) => s.name));
   const show = TABS.filter(([k]) => k === 'home'
-    || (k === 'people' && allowed.has('people') && !PEOPLE.denied())
+    // 'map' the tab key, 'people' the surface — see the MAP block above.
+    || (k === 'map' && allowed.has('people') && !MAP.denied())
     || (k === 'cameras' && allowed.has('cameras')) || (k === 'lab' && allowed.has('metrics'))
     || (k === 'money' && allowed.has('finance')) || (k === 'apps' && allowed.has('apps')));
   $('tabs').innerHTML = show.map(([k, label, ic]) =>
@@ -1345,10 +1353,10 @@ function show_(route, push = true) {
   else if (view === 'cameras') renderCameras(sub || null);
   else if (view === 'money') renderMoney(sub || null);
   else if (view === 'apps') renderApps(sub || null);
-  else if (view === 'people') PEOPLE.show(sub || null);
+  else if (view === 'map') MAP.show(sub || null);
   if (view !== 'cameras') { clearInterval(CAM.timer); closePlayer(); closeLive(); }
   if (view !== 'apps') clearInterval(APPS.timer);
-  if (view !== 'people') PEOPLE.hide();
+  if (view !== 'map') MAP.hide();
 }
 
 /**

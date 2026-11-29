@@ -26,12 +26,12 @@ import { cameraDetailHtml, camerasHtml, liveHtml, olderHtml } from '../../web/as
 import { moneyCategoryHtml, moneyHtml } from '../../web/assets/money-view.js';
 import { appDetailHtml, appsHtml } from '../../web/assets/apps-view.js';
 import { climateDetailHtml, vacuumDetailHtml } from '../../web/assets/thing-view.js';
-import { peopleBodyHtml, peopleShellHtml, peopleToday, peopleTopHtml } from '../../web/assets/people-view.js';
+import { peopleBodyHtml, peopleShellHtml, peopleToday, peopleTopHtml } from '../../web/assets/map-view.js';
 import { svg } from '../../web/assets/icons.js';
 
 const css = readFileSync(new URL('../../web/assets/styles.css', import.meta.url), 'utf8');
 
-const TABS = [['home', 'Home', 'home'], ['people', 'People', 'group'],
+const TABS = [['home', 'Home', 'home'], ['map', 'Map', 'place'],
               ['cameras', 'Cameras', 'videocam'], ['lab', 'Lab', 'monitoring'],
               ['money', 'Money', 'account_balance_wallet'], ['apps', 'Apps', 'grid_view']];
 
@@ -67,7 +67,7 @@ function render(d) {
   if (d.kind === 'vacuum') return ['home', vacuumDetailHtml(d, d.__sel || [])];
   if (d.kind === 'climate') return ['home', climateDetailHtml(d)];
   /*
-   * The People tab.
+   * The Map tab.
    *
    * The map itself cannot appear in a static file: Leaflet needs a live DOM
    * and the tiles come from an authenticated proxy, so the map area renders
@@ -91,7 +91,7 @@ function render(d) {
       staleSec: d.stale_sec || 0,
       tl: d.tl || null,
     };
-    return ['people', peopleShellHtml()
+    return ['map', peopleShellHtml()
       .replace('id="people-top" class="people-top"></div>',
         `id="people-top" class="people-top">${peopleTopHtml(st)}</div>`)
       .replace('id="people-body" class="people-body"></div>',
