@@ -501,3 +501,488 @@ the first run was green:
   expressed as `@MainActor` and checked by the compiler. File and network work
   stays on its own serial queues, and the two `UIApplication` calls are behind
   `@MainActor` helpers.
+
+## 6. The crash loop of 2026-11-29, and the two guards it produced
+
+Build 28 reached a real phone and crash-looped. The owner's words: *"The
+TestFlight app got stuck in a crash loop after I set location to always in
+settings. I had to restart my phone to escape."*
+
+### What was measured
+
+From the server (audit log, `device_creds`, api log) and from the symbolicated
+crash report, all times UTC:
+
+| | |
+|---|---|
+| 17:54:53 | the app launched; the page registered the device (`want_collector:false`) |
+| **17:55:44.728** | the deliberate tap. A credential was minted — he **did** enrol. The prompt that followed was answered **"Allow Once"**, a temporary `.authorizedWhenInUse` |
+| 17:55:55 / 17:55:56 | two more enrolment calls, `has_credential:true`, nothing minted — the flow asking for the second permission step |
+| ~17:56:0x | **Always** picked in iOS Settings. This is the first moment `rearm()` could ever get past its `.authorizedAlways` guard, and therefore the first moment `CLMonitor("casa.places")` was reachable at all |
+| **17:56:42.8697** | a **new** process, `parentProc launchd`, `procRole "Non UI"` |
+| **17:56:43.0044** | `abort()` inside `CLMonitor.init(_:)`, **135 ms old**. `NSAssertionHandler` → `objc_exception_throw` → `std::terminate` |
+| 17:56:43 – 18:02:37 | **6m41s of total server silence** — the loop, then the reboot |
+
+**No point ever arrived.** `device_creds.last_seen` was `NULL` and
+`location_points` held zero non-`ha:` rows. The collector died before its
+first upload.
+
+### What the code says, measured
+
+- Exactly **one** `CLMonitor` construction site, exactly **one**
+  `CollectorController` (`shared`), and the name is the constant
+  `"casa.places"`.
+- The `guard monitorTask == nil` / `monitorTask = Task {…}` pair is one
+  uninterrupted main-actor synchronous region — **no suspension point between
+  the check and the assignment** — and `monitorTask` is never reset to nil. So
+  a second construction **within one process is impossible**. The obvious
+  re-entrancy hypothesis is refuted by the code, not argued around.
+- Therefore the second construction was **across processes**.
+- `MainActor.assumeIsolated` is **not** implicated: it is nowhere in the trace,
+  and a Swift isolation precondition does not surface through
+  `NSAssertionHandler`.
+
+### What is inferred, and says so
+
+**DEAD, 2026-11-29. Not demoted — refuted.** Read "The cause, settled" below.
+The real reason is `'Monitor name is not valid'`: `CLMonitor` rejected the
+dotted name `"casa.places"` on every construction. No surviving claim, no
+second process, no race. The paragraph below is kept only as a record of what
+was believed and why it was wrong — **do not reason from it.**
+
+~~The explanation was that the monitor **name claim lives in `locationd`, a
+daemon that outlives the app process**.~~ Process A constructed the monitor
+successfully the moment Always landed; process A then died (jetsam is the
+obvious candidate for a `WKWebView` host backgrounded while its owner was in
+Settings); the location event relaunched the app; `CLMonitor("casa.places")`
+found the name still claimed and asserted; iOS relaunched for the event it
+never handled; repeat. **A reboot restarts `locationd` and discards the pending
+launch, which is the only reason rebooting was the escape.**
+
+This cannot be confirmed. **The crash report contains no assertion message** —
+`"asi"` carries only `abort() called` and `"termination"` has no `details`
+array — so "already in use" versus some other `CLMonitor.init` assertion is
+simply not decidable from the evidence we have. Everything below is written to
+be correct either way.
+
+### `CLMonitor.init` cannot be made survivable. This is load-bearing.
+
+It fails by raising an `NSException` through `NSAssertionHandler`, and **Swift
+cannot catch an `NSException`** — `do/catch` does not see it. The usual escape
+is an Objective-C `@try/@catch` shim, and that does not work here either:
+`CLMonitor(_:)` is an **`async`** initialiser, and an ObjC block cannot await
+one and return its result. So the construction stays fatal, and no amount of
+error handling at the call site changes that.
+
+What **can** be made impossible is the second attempt. One crash is
+survivable; a loop is a brick.
+
+### The two guards (`ios/Casa/CollectorGuards.swift`)
+
+1. **The monitor sentinel.** A file is written atomically immediately before
+   construction and removed the moment it returns. A launch that finds it set
+   **skips the monitor entirely** for that process: the spine and the bursts
+   need none of it, so movement is still collected and only the crisp arrival
+   and departure instants are lost. `status()` then reports
+   `geofences: false` and the Map card says *"Live location is on. Arrivals and
+   departures may be late."* — the outcome, no mechanism. The failure count is
+   cleared **only by a construction that returned**, so degraded cannot quietly
+   read as healthy.
+2. **The launch counter.** Incremented as the very first statement of
+   `start()`, before `manager.delegate = self`; cleared **only** by
+   `applicationDidBecomeActive()`. Past `launchCrashCap` (3) the collector arms
+   nothing at all — no delegate, no uploader, no monitor. This guards the
+   *class* of bug, not this instance: any launch-path crash produces the same
+   invisible loop, including ones not yet found.
+
+Both are **files**, not `UserDefaults` keys. A value set 135 ms before an
+`abort()` has no guarantee of having been flushed by `UserDefaults`, so a
+counter kept there can read back as zero on the very relaunch it exists to
+catch. `Data.write(to:options:.atomic)` is a synchronous write plus a rename.
+
+**A foreground clears the sentinel on purpose**, so exactly one retry of the
+fatal line happens per human foreground. If it dies then, it dies in front of
+somebody rather than in a background launch nobody can see. **Moving the crash
+from the invisible path to the visible one is the fix, not a side effect.**
+
+Accepted cost: a jetsam inside the construction window reads identically to a
+crash in it. The price of a false positive is place edges until the app is
+next opened; the price of guessing the other way is the phone its owner had to
+reboot.
+
+### Switching the collector off now reaches the device
+
+`enrolCollector()` was the only thing that ever handed `enabled: false` down,
+and it only runs on a deliberate tap. `registerDevice()` — which runs on
+**every** launch — received `collector_enabled` on the same response and threw
+it away. So a member switched back to `collector: ha` had their credential
+revoked server-side while their phone went on holding it, still authorised for
+Always, until somebody happened to open the Map tab. `standDownIfRevoked()`
+closes that: **only a literal `false`** stands anything down, because
+`apply(enabled:false)` clears the Keychain, the queue and the places, and a
+missing key must never be read as a revocation.
+
+### What the simulator tests do NOT cover
+
+`ios/CasaTests` and `ios/CasaUITests` are the first Swift tests in this repo;
+before them nothing under `ios/` had ever been executed anywhere. **Read this
+list before trusting a green run.**
+
+- ~~The simulator would not reproduce the root cause, only the shape.~~
+  **REFUTED 2026-11-29 by run 34 — see "The simulator reproduces it" below.**
+  The simulator crashes in `CLMonitor.init` frame-for-frame with Devon's
+  device. A *passing* run is still not proof the bug is fixed, but a failing
+  one is now direct evidence about the bug itself.
+- `XCUIApplication.terminate()` is a **clean** exit, not an abort. A name
+  released on a clean exit may well not be released on a crash.
+- Every launch in the UI test is a **foreground** launch — the one kind iOS
+  never performs by itself. The crash happened in a `"Non UI"` launch, and
+  nothing here can produce one.
+- There is **no casa server**, so no credential is real and no point is ever
+  uploaded. The Debug-only harness in `CasaApp.swift` puts a correctly-shaped,
+  worthless fixture credential in the Keychain purely so that `rearm()` gets
+  past `isHeld` and the path under test is the real one. Without it the test
+  would launch an app in which the whole feature is skipped, and pass.
+- Nothing proves the sentinel's atomic write lands within the 135 ms a crashing
+  process actually gets on real hardware.
+- The device was on **iOS 27.3 beta (24C5037i)** against the iOS 26.2 SDK.
+  Nothing here says anything about beta behaviour.
+
+**What they do cover**, which is the part that cost a morning: an app that dies
+on the launch path and is relaunched into the same death. Two cases, and the
+second is the one that matters:
+
+1. `testNormalRelaunchesDoNotTripTheGuard` — launch, **wait for the app's own
+   `monitor_live` to go true**, terminate, relaunch, five times, insisting it
+   comes up every time and never reports itself degraded. This is the happy
+   path *and* the assertion that the guard does not fire during ordinary use.
+2. `testALeftoverSentinelIsSurvivedAndRecoveredFrom` — a sentinel is injected,
+   which is exactly the state a process that died mid-construction leaves
+   behind. The app must **survive** that launch instead of repeating the death,
+   and the following foreground must buy it exactly one clean retry. Before the
+   guard, this launch is the crash.
+
+Without the second, all of this would prove only that the happy path is happy.
+The guard exists for the unhappy one.
+
+**No sleeps.** Both wait on `casa.collector.monitor_live`, a debug-only
+invisible probe carrying the app's own answer, with a timeout — so a hang fails
+loudly rather than flaking on a slow runner. `geofences` is deliberately *not*
+the wait condition: it is **true before construction has even been attempted**,
+because nothing has failed yet, so waiting on it would pass instantly and prove
+nothing. `monitor_live` (`monitor != nil`) is the signal that construction
+returned. Two keys because they answer two different questions — one is what a
+reader is told, the other is what a maintainer needs.
+
+**Case 2 injects the precondition, not the timing.** Producing a leftover
+sentinel by actually terminating inside the construction window is a sub-second
+race no test should depend on. The state is written directly instead. The
+precondition is real; only the way it arises differs.
+
+**The degraded state is not observable from a UI test, so CI reads it from a
+file.** `geofences: false` is published inside `start()`, before any view
+exists, and `applicationDidBecomeActive` then clears the stand-down — so in a
+*foreground* launch the degraded moment is real, correct, and over before
+anything could render it. A simulator cannot produce a background launch. The
+app therefore appends every published status to `uitest.status.jsonl` under the
+UI-test launch argument, and CI asserts that a line said
+`"geofences":false` (**the guard fired**) and that the last line says
+`true` (**it recovered**). That step is the only one that proves the guard
+fires at all.
+
+CI also reads the app container and asserts the **count** of launches the app
+itself recorded — six for case 1, one for case 2 — and asserts a *positive*
+minimum number of published status lines, because "no line said false" is
+satisfied by a file with nothing in it.
+
+### Still unproven, and the open question that gates re-enrolment
+
+Nothing has run on Devon's phone since. **Whether deleting and reinstalling the
+app clears the `locationd` name claim is not established.** Deleting an iOS app
+removes its container and iOS is documented to cancel that app's region
+monitoring, which should take the claim with it — but `CLMonitor`'s named store
+is system-persisted and we cannot observe `locationd`, so "should" is the
+honest word. The cheap, certain sequence before any re-enrolment is: **delete
+the app, restart the phone, then install.** A restart is the only clear we have
+actually seen work.
+
+### The debug harness must not ship, and that is checked rather than assumed
+
+There are three debug-only things in the app target: the fixture credential
+writer, the `-casa-leave-monitor-sentinel` launch argument, and the probe
+overlay. The first is the one that matters — it writes a **correctly-shaped**
+credential, so in a release build the app would believe it holds one and arm
+the collector against a worthless secret.
+
+"It is behind `#if DEBUG` and we archive `-configuration Release`" is an
+assumption about the build, and the last two incidents here were both
+assumptions about configuration that turned out false (the demo instance
+reading the real roster; `automations.yaml` breaking the config API). So CI
+unzips the **exported ipa** — the bytes Apple receives — and greps the Mach-O
+for all eleven debug-only literals, failing the run if any is present. The
+fixture is spelled as one distinctive literal (`casa1.CASAUITESTFIXTUREONLY.…`)
+rather than assembled with `String(repeating:)` precisely so that it *can* be
+found: assembled, it left nothing searchable, and `"casa1."` on its own is in
+release code because `looksLikeCredential` checks for it.
+
+The step asserts a **positive control** first — `com.devswartz.casa.collector`,
+the Keychain service, which must be present in any real build — because a grep
+over the wrong path or an empty extraction would otherwise report every
+forbidden string as absent and pass while looking at nothing.
+
+### The dead activation hook, and what it means it switched on
+
+Found on 2026-11-29 **from a one-byte file in a CI container listing**: after
+six launches, `launches` — the crash-loop counter — was still on disk. Only
+`CollectorGuards.noteForeground()` deletes it, and that is reachable from
+exactly one place: `CollectorController.applicationDidBecomeActive()`, called
+from `AppDelegate.applicationDidBecomeActive(_:)`.
+
+**That delegate method never fires in this app.** It adopts SwiftUI scenes
+(`WindowGroup` + `@UIApplicationDelegateAdaptor`), and UIKit stops calling the
+app-delegate activation callbacks once an app adopts scenes. Nothing had ever
+noticed, because until the counter existed nothing depended on it.
+
+Two things follow, and the second is bigger than the first.
+
+**1. The new launch counter was a kill switch with no off position.** Its reset
+never ran, so after four launches of any kind the collector would have armed
+nothing — no delegate, no uploader, no monitor — permanently, on every phone.
+Worse than the bug it was written to prevent. Now triggered by
+`UIApplication.didBecomeActiveNotification`, which IS posted in a scene-based
+app, with the delegate method kept as a second path. Both call the same
+idempotent method, so two triggers are indistinguishable from one. CI asserts
+the counter file is **absent** after the final launch — the check that would
+have caught this.
+
+**2. It also switched on `drain()`-on-foreground and the foreground re-arm FOR
+THE FIRST TIME EVER.** Say this out loud, because a reader seeing "fixed the
+activation hook" will not guess it started other paths: `refreshDeviceState()`,
+`rearm(reason: "foreground")` and `CollectorUploader.shared.drain()` have
+**never executed on any build, including 28**. They compile. That is all that
+is known about them. Treat them as unproven code, not working code.
+
+**What that did NOT mean for build 28.** Measured, not assumed: `drain()` has
+five callers, and only one was the dead hook. `didUpdate(_:)` (every
+significant-location-change delivery), `handle(_:)` (every geofence edge),
+`endBurst(_:)` and `apply(...)` (the enrolment tap) all call it, and the
+uploader re-schedules itself on a clock while the queue is non-empty. **So,
+absent the crash, build 28 would have collected AND delivered** — the first
+500 m of movement would have drained the queue. The dead hook cost recovery and
+freshness, not delivery: a queue parked behind a backoff would wait for the
+next movement event instead of being retried when the app was opened, the
+device envelope attached to uploads would go stale between events, and a
+collector stopped for a transient reason at launch would not restart when its
+owner opened the app. That is a real defect and it is **not** "collected and
+never delivered".
+
+**What the simulator still cannot exercise**: the counter's cap. Every launch
+in the UI tests is a foreground, so `noteForeground()` clears the counter each
+time and it never reaches four. The cap's arithmetic is covered by
+`CollectorGuardsTests`; its end-to-end behaviour is not, and cannot be without
+a background relaunch.
+
+### The simulator reproduces it — 2026-11-29, run 34
+
+`CLMonitor.init` asserts **in the simulator**, and the crash report is
+frame-for-frame Devon's:
+
+```
+exception:   {"type": "EXC_CRASH", "signal": "SIGABRT"}
+termination: {"indicator": "Abort trap: 6", "byProc": "Casa"}
+procRole:    "Foreground"      parentProc: "launchd_sim"
+
+  __pthread_kill → pthread_kill → abort → abort_message
+  → demangling_terminate_handler() → _objc_terminate() → std::__terminate
+  → __cxa_throw → objc_exception_throw
+  → -[NSAssertionHandler handleFailureInMethod:object:file:lineNumber:description:]
+  → CoreLocation
+  → CLMonitor.init(_:)                                  ← libswiftCoreLocation
+  → closure #1 in CollectorController.startMonitorLoop()
+  → completeTaskWithClosure(swift::AsyncContext*, swift::SwiftError*)
+```
+
+Identical to the device report but for `procRole: "Foreground"` (we launch in
+the foreground; iOS launched his in the background) and our own symbolised
+frame. **This is the first time anything about this bug has been observable
+without his phone.**
+
+**It was a FIRST construction in a FRESH container.** Run 32 never armed at
+all — `has_credential:false`, so `rearm()` bailed before the monitor — and
+run 34's container was created by a clean install. Nothing had ever claimed
+the name. **So the cross-process `locationd`-claim theory is not what is
+happening here**, and the simpler reading explains Devon's sequence without
+it: `CLMonitor.init` asserts on *every* construction; he granted Always while
+the app was backgrounded, it armed, the assertion fired, and iOS relaunched it
+into the same assertion. Both explanations are recorded above; the evidence now
+favours this one.
+
+**What that did to the breaker's meaning, before the cause was known.** While
+the name was invalid, the breaker did not occasionally degrade a working
+collector — it turned the geofence layer off after the first launch and left
+the collector on the spine alone permanently, making `geofences: false` the
+steady state. **With a valid name that reverts: it is an exception again.**
+
+**Not settled**: whether Devon's device shares this cause or only this frame.
+He is on iOS 27.3 beta (24C5037i); the simulator is 26.2. Foreground versus
+background launch differs too. And **the assertion reason string is still
+missing from both reports** — `asi` carries only `abort() called` and
+`termination` has no `details` — so "already in use" versus some other
+`CLMonitor.init` assertion remains undecided by direct evidence.
+
+### The hazard this codebase keeps producing
+
+Named because it predicts the next one, and because five instances turned up in
+a single day's work. The shared root: **building a measurement apparatus for a
+platform that cannot be executed locally, where every layer has a first-run
+defect.** Three polarities, and they need different responses:
+
+1. **The check looked at nothing and said PASS.** The dangerous one. The
+   `noteLaunch`/delegate ordering test, satisfied by an earlier surviving
+   occurrence of the string it grepped for. The `geofences` key, true before
+   construction was ever attempted, so a wait on it would have passed
+   instantly. And the dead activation hook itself — nothing noticed for the
+   life of the app **because nothing depended on the reset firing**. *A
+   guarantee with no consumer is indistinguishable from a broken one.*
+2. **The check looked at nothing and said FAIL.** Merely expensive. The
+   `"Test case"` grep counting 0 of 8 passing tests, case-sensitively.
+3. **The check perturbed what it measured, then blamed it.** A hand-rolled
+   poll loop on `waitForExistence(timeout:)` — which returns immediately when
+   the element exists — spun for thirty seconds issuing synchronous
+   accessibility queries into the app's main thread, starving the work it was
+   waiting for and reporting it as never having happened.
+
+The useful measure of whether this is converging is **falling diagnosis cost**,
+not fewer failures: run 30 needed a log dig, run 31 could only be
+hypothesised about, run 32 was classified in one line by a diagnostic that
+run 31 taught us to add, and run 34 produced the crashing frame automatically.
+Every red was strictly more informative than the last.
+
+This list covers instances **observed in this work**; it is not a survey.
+
+### The cause, settled — `'Monitor name is not valid'`
+
+The crash report gave the frame and not the reason, on Devon's device *and* in
+the simulator. The reason exists in exactly one place:
+
+```
+Casa (CoreLocation) CL: CLMonitorConfiguration #monitor
+Casa [locationd.Core:Client] {"_cmd":initWithName:path:onSilo:…, "name":casa.places}
+Casa *** Assertion failure in +[CLMonitor _requestMonitorWithConfiguration:
+                                locationManager:completion:], CLMonitor.mm:507
+Casa *** Terminating app due to uncaught exception
+         'NSInternalInconsistencyException', reason: 'Monitor name is not valid'
+```
+
+**`CLMonitor` rejects the name `"casa.places"`.** The dot. It fails on every
+construction, deterministically, at input validation — before any store,
+claim, process or race is involved. Fixed by renaming to `casaplaces`.
+
+**THE REUSABLE LESSON, and it is why this took six hours and two devices: the
+assertion reason string exists ONLY in the unified log. It is never in the
+`.ips`.** `asi` carried only `abort() called` and `termination` had no
+`details`, on both machines. A crash report from an `NSAssertionHandler`
+failure will name the *function* and never the *reason*, so for any future
+`NSException` crash go straight to
+`log show --predicate 'eventMessage CONTAINS "Assertion failure"'` — and do not
+truncate it, which is how run 34 threw the answer away. `CoreSimulator/system.log`
+had nothing; the unified log is the route that works. The capture step now does
+this automatically.
+
+**What the validation accepts, as far as this work proves it** — Apple
+documents none of it: **a dot is rejected; plain lowercase alphanumeric is
+accepted.** Where the boundary lies between those is unknown and deliberately
+untested. There is no underscore or hyphen in the name for that reason. The
+name is also a *persistent store identifier*, so changing it orphans whatever
+the old name created — free exactly once, which was this time, because the old
+name never constructed anything.
+
+**What this means about Devon's crash.** It explains the whole sequence with
+nothing left over: he granted Always while the app was backgrounded, `rearm()`
+reached `startMonitorLoop()` for the first time, the assertion fired, iOS
+relaunched the app for the location event it never handled, and it fired again.
+The reboot broke the loop by discarding the pending launch, not by clearing any
+claim.
+
+**And the honest note about the guards.** They were reasoned about the wrong
+mechanism — a cross-process name claim that turned out not to exist — and they
+are nonetheless correct and still necessary. The breaker is what made run 33
+survivable: the app came up degraded instead of looping, which is the whole
+property they were built for, and it held against a cause nobody had predicted.
+A guard that works for a reason other than the one you argued for is still a
+working guard; a guard argued for correctly that does not fire is not. Keep
+both, and keep this paragraph, because the temptation after a finding like this
+is to assume the guard was unnecessary.
+
+### The guard is a sliding window, and which activation paths are OBSERVED
+
+**Two activation mechanisms have been wrong.** Stated as observed versus merely
+coded, because describing the set as a whole is how the second one slipped
+through:
+
+| path | status |
+|---|---|
+| `AppDelegate.applicationDidBecomeActive(_:)` | **observed NOT firing.** Scene-based apps do not get it. |
+| `UIApplication.didBecomeActiveNotification` → collector observer | **observed firing in the unit-test host only.** Four `XCUIApplication` launches in run 36 left the counter at 4, and a working `rearm(reason:"foreground")` would have logged `no credential (foreground)` once the 401 cleared the credential. It logged nothing. |
+| `scenePhase == .active` | **coded, not yet observed.** |
+| **time passing** | **the one thing carrying the guarantee.** |
+
+The claim that the hook was "proven working by measurement" was wrong: the log
+line came from the unit-test host, which XCTest launches as its own app. One
+launch path's evidence was treated as another's — the same error this document
+is mostly about.
+
+**So the guard stopped being a counter.** A counter needs something to clear
+it, and we have direct evidence we cannot predict which callback fires. A
+**sliding window** — at most 20 launches in any 5 minutes — needs no reset
+mechanism at all. Three consequences, and the third is what made a stronger
+guard acceptable:
+
+1. **It catches a slow loop as well as a fast one**, because a loop is
+   intrinsically a rate. A counter reset by survival could not: a crash
+   landing after the survival threshold would clear the count every pass.
+2. **Nothing has to fire.** Stamps older than the window are pruned as they
+   are read.
+3. **A false positive self-heals.** Twenty launches in five minutes stands the
+   collector down for the rest of that window and no longer. It cannot brick a
+   healthy phone — which is exactly why a second counter guard was rejected
+   when it would have needed a second reliable reset.
+
+Twenty, not five: significant-location-change cannot plausibly deliver twenty
+launches in five minutes (one every fifteen seconds), while a process dying in
+135 ms produces far more even with iOS's relaunch backoff. The margin is
+deliberately on the side of never standing down a working collector, and the
+unit tests assert both directions as *rates* — a death every two seconds must
+trip it; thirty launches two minutes apart must not.
+
+**The three-second survival timer was removed, not demoted.** It cleared the
+counter once a process had lived three seconds. Against a window that is not
+belt-and-braces but a **hole**: a loop whose crashes land after three seconds
+would clear the window on every pass and never trip the guard — precisely the
+slow loop the window exists to catch. Two mechanisms that each weaken the other
+are worse than one that stands alone. The three callback paths are still kept,
+because they cost nothing and clear the window immediately for a person who
+opens the app; **none is load-bearing.**
+
+**The stand-down still arms nothing** — no delegate, no uploader, no monitor —
+so the next launch has nothing left to die in. A stood-down phone recovers when
+the window empties, which needs no human and no callback.
+
+### CI reached the household's production server, and was found by reading
+
+Run 36's CI job armed the collector, captured a point and POSTed the fixture
+credential to `https://home.devswartz.com`, which refused it four times
+(`device credential rejected`, audit ids 1287/1289/1290/1291 on CT117). The
+webview was the worse half: it loaded production on **every** launch.
+
+**Nothing was stored** — verified, not assumed: `location_points` holds zero
+non-`ha:` rows, the fixture coordinate was London, and `device_creds` was
+untouched. But nobody designed a CI runner that talks to the real house, and
+**it was found by reading an audit log rather than by anything failing**, which
+is the same shape as everything else in this section.
+
+Under `-casa-ui-test` both `casaOrigin` and `CollectorDefaults.origin` now
+resolve to `https://127.0.0.1:1`, and the harness **asserts** it: if either
+resolves anywhere else it refuses to store the credential and says so, so the
+UI test fails on `has_credential:false` with a message naming the harness. A
+default being correct is not a default being checked.
