@@ -21,8 +21,19 @@ targets:
     type: application
     platform: iOS
     sources: [Casa]
-    info:
-      path: Casa/Info.plist
+    # NO `info:` block here, deliberately. XcodeGen's `info:` key GENERATES an
+    # Info.plist at that path, overwriting the hand-written one with its own
+    # defaults plus whatever `properties:` are listed — and none were. So every
+    # key in Casa/Info.plist was silently discarded at `xcodegen generate`
+    # time, before any build: the launch screen, the icon name, the casa://
+    # URL scheme, the background modes, the export-compliance answer.
+    #
+    # That is also the real reason the app's CFBundleVersion stayed 1 while the
+    # extension's became 18 — the extension has no `info:` block, so its plist
+    # is the one in the repo. I blamed xcodebuild setting precedence for that.
+    # It was this.
+    #
+    # INFOPLIST_FILE below points at the file; that is all this target needs.
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.devswartz.casa

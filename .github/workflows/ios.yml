@@ -71,6 +71,22 @@ jobs:
       # xcodebuild setting precedence doing something subtle. A literal value
       # has no precedence to get wrong, and printing it back means the log
       # always says what shipped.
+      # Print what the project actually ends up with. XcodeGen quietly
+      # regenerated this file for several builds, discarding every key in it,
+      # and nothing in the build or Apple's validation said so — the only
+      # symptom was an app letterboxed on the phone. Assert the keys exist.
+      - name: Check the Info.plist survived generation
+        run: |
+          set -euo pipefail
+          for k in UILaunchScreen CFBundleIconName CFBundleURLTypes ITSAppUsesNonExemptEncryption; do
+            if /usr/libexec/PlistBuddy -c "Print :$k" Casa/Info.plist >/dev/null 2>&1; then
+              echo "  ok   $k"
+            else
+              echo "::error::$k is missing from Casa/Info.plist after xcodegen"
+              exit 1
+            fi
+          done
+
       - name: Stamp the build number
         run: |
           set -euo pipefail
