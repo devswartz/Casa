@@ -316,8 +316,14 @@ jobs:
           #
           # The cap is duplicated here, so it is asserted against the source
           # rather than left to drift.
-          /bin/grep -q 'launchBurstCap = 20' Casa/CollectorGuards.swift || {
-            echo "::error::launchBurstCap changed in the source but not in this check"; exit 1; }
+          # Plain `grep`. A macOS runner has no grep under /bin, and spelling
+          # it with that absolute path — correct discipline on the homelab box
+          # whose shell grep honours .gitignore, wrong here — made this check
+          # fail with a message blaming the source for a missing binary. A
+          # check whose failure message can lie is worse than no check.
+          grep -q 'launchBurstCap = 20' Casa/CollectorGuards.swift || {
+            echo "::error::launchBurstCap is not 20 in the source, or this check could not read the file"
+            exit 1; }
           W=0
           [ -f "$D/launches" ] && W=$(wc -l < "$D/launches" | tr -d ' ')
           echo "launch stamps inside the window: $W (cap 20)"
