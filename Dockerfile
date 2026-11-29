@@ -19,6 +19,18 @@ COPY docker-compose.yml .gitignore ./
 # a test spanning both files can catch them drifting apart. Copied into the
 # BUILD stage for that; the runtime stage copies web/ separately, below.
 COPY web ./web
+# The collector's contract spans three languages and only one of them is
+# compiled here. Two tests read the Swift and ios/COLLECTOR.md to assert the
+# server, the page and the app still name `has_credential` the same way — the
+# only mechanical check that they have not drifted, since Swift is built in
+# CI and not in this image. Copied into the BUILD stage only; it does not
+# ship, like docker-compose.yml and .gitignore above.
+#
+# They are deliberately NOT written to skip when ios/ is absent: a suite that
+# quietly runs fewer checks than it claims is how this repo has been bitten
+# before, so a missing ios/ fails the build instead — which is exactly what
+# it did the first time this COPY was missing.
+COPY ios ./ios
 COPY test ./test
 RUN npm run build && npm test && npm prune --omit=dev
 
