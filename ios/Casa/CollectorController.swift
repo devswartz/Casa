@@ -585,6 +585,11 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
                screen stops saying the collector is degraded. */
             CollectorGuards.endMonitorAttempt()
             self.monitor = monitor
+            /* And this launch is no longer the stood-down one: the retry that
+               cleared it is not always a foreground (an authorization change
+               rearms too), so clearing it only there left `geofences` false
+               for the life of a process whose monitor was in fact live. */
+            self.monitorStoodDown = false
             self.publishStatus()
             await self.syncConditions(monitor)
             do {

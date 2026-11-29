@@ -695,6 +695,28 @@ itself recorded — six for case 1, one for case 2 — and asserts a *positive*
 minimum number of published status lines, because "no line said false" is
 satisfied by a file with nothing in it.
 
+### Two defects the first CI run of these tests found (2026-11-29, evening)
+
+**1. The recovered launch kept reporting itself degraded.** `geofences` stayed
+`false` for the whole life of a process whose monitor was in fact live and
+whose conditions were synced — `testALeftoverSentinelIsSurvivedAndRecoveredFrom`
+failed on exactly that, with `monitor_live:true` and `geofences:false` in the
+same published line. Cause: `monitorStoodDown` was cleared **only** in
+`applicationDidBecomeActive`, but the clean retry is not always bought by a
+foreground — in CI the rebuild came from the authorization-change `rearm()`,
+and the app container's `launches` file was still present afterwards, which is
+CI's own proof that the activation hook never ran at all. So the paragraph
+above ("`applicationDidBecomeActive` then clears the stand-down") describes one
+of the two ways the retry happens, not the only one. **Fixed** by clearing the
+flag where `monitor_live` becomes true — a monitor that was built is not a
+monitor that was stood down. The label had been lying in the safe direction
+(claiming degraded while healthy); the opposite would have been unshippable.
+
+**2. "Assert the launches really happened, and the guard stayed quiet" (step 12
+of `ios.yml`) is flaky in its own right.** It failed and passed on the *same
+commit* `0f44b5a` in two runs seconds apart (`46310222175` vs `46310243853`).
+Not investigated — written down so it is not rediscovered as a product bug.
+
 ### Still unproven, and the open question that gates re-enrolment
 
 Nothing has run on Devon's phone since. **Whether deleting and reinstalling the
