@@ -551,13 +551,41 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
    * config plus a restart, with no build and no App Store in the loop. A
    * reviewer on the demo instance maps to no person at all and so can never
    * be minted one.
+   *
+   * MINTING IS CONDITIONAL ON THE PHONE NOT ALREADY HOLDING ONE, and that is
+   * about keeping faults visible rather than about saving a row. Minting
+   * revokes what it replaces, so minting on every foreground meant any
+   * background upload in flight across a foreground came back `401`. The
+   * client recovers from that correctly — it discards the credential and
+   * keeps the queue — but a log full of EXPECTED auth failures is exactly
+   * where a real credential problem hides. So the shell reports whether it
+   * holds one (`has_credential`), and when it does the server neither mints
+   * nor rotates.
+   *
+   * The claim is the phone's and is not verified here: the server cannot tell
+   * WHICH credential the phone is holding, only how many live rows this user
+   * has. It does not need to. A phone whose credential has since been revoked
+   * or expired gets one `401`, clears it (ios/COLLECTOR.md §4), and reports
+   * `has_credential: false` on the next foreground — so a stale claim costs
+   * one round trip and self-heals, and no claim can keep a credential alive
+   * that this server has revoked.
+   *
+   * The flag defaults to FALSE, which is the old behaviour: a shell too old
+   * to report, or one whose bridge did not answer in time, is minted one as
+   * before. The failure direction matters — defaulting the other way would
+   * leave a phone that holds nothing with nothing, and silently.
    */
-  app.post<{ Body: { token?: string; name?: string; want_collector?: boolean } }>(
+  app.post<{ Body: { token?: string; name?: string; want_collector?: boolean; has_credential?: boolean } }>(
     '/api/v1/devices',
     async (req, reply) => {
       const p = who(req);
       const token = String(req.body?.token ?? '');
       const wantCollector = req.body?.want_collector === true;
+      /* Only a literal `true` counts. Anything else — absent, null, a string,
+         a truthy object from a mangled body — reads as "holds none" and so
+         mints, because that is the direction that cannot leave a collector
+         silently dead. */
+      const heldByShell = req.body?.has_credential === true;
       const name = req.body?.name ? String(req.body.name).slice(0, 80) : null;
       const hasToken = /^[0-9a-fA-F]{64,200}$/.test(token);
       /* A phone that declined notifications still has to be able to enrol a
@@ -572,7 +600,7 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
       const me = people.list().find((c) => c.key === p.user);
       const enabled = collectsForCasa(me);
       let minted: { id: string; secret: string; expires: number } | null = null;
-      if (wantCollector && enabled) {
+      if (wantCollector && enabled && !heldByShell) {
         minted = creds.mint({ user: p.user, name, apnsToken: hasToken ? token : null });
       } else if (!enabled) {
         /*
@@ -598,13 +626,20 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
         params: {
           name, push: hasToken, want_collector: wantCollector,
           collector_enabled: enabled, minted: minted !== null,
+          /* Both of them, so "no credential was minted" can be read back as
+             either "the phone already had one" or "this member does not
+             collect" without guessing. */
+          has_credential: heldByShell,
         },
       });
       return {
         ok: true,
         apns_configured: push.configured(),
         /* The server decides, and says so plainly: the shell stands down on
-           false rather than guessing from a missing credential. */
+           false rather than guessing from a missing credential. ALWAYS
+           present, including on the path that mints nothing because the phone
+           already holds one — that is the only thing telling a phone that is
+           happily collecting that its roster entry has been switched off. */
         collector_enabled: enabled,
         /*
          * THE PLAINTEXT, ONCE. Only ever in this response — the table holds
@@ -613,9 +648,12 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
          * `credential` is the WHOLE `casa1.<id>.<secret>` string, named as
          * the bridge contract names it (ios/COLLECTOR.md §3), so the page
          * passes it straight through to the shell and never has to assemble
-         * a secret itself. Omitted, not null, when nothing was minted: the
-         * contract reads an absent `credential` as "nothing new, keep what
-         * you have", and the shell leaves its Keychain item alone.
+         * a secret itself. Omitted, not null, when nothing was minted — both
+         * when this member does not collect and when the phone said it
+         * already holds one: the contract reads an absent `credential` as
+         * "nothing new, keep what you have", and the shell leaves its
+         * Keychain item alone. `null` would be a second spelling of the same
+         * thing and the shell would have to learn it, so it is never sent.
          */
         ...(minted
           ? { collector: { id: minted.id, credential: minted.secret, expires: minted.expires } }

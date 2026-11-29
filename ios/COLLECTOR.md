@@ -5,7 +5,9 @@ is actually working. The design it implements is
 `docs/design/collector/proposal.md` and `plan.md`; this file is the operational
 half of it and the only thing that needs handing to a person.
 
-**Status: compiles, archives and validates. Never run on a device.** See
+**Status: compiles, archives and validates. Never run on a device. The
+conditional-minting change of 2026-11-29 is NOT YET COMPILED — it is waiting
+on CI run 26.** See
 *What is proven, and what is not* at the end before trusting anything here —
 the distinction matters, because "it builds" and "it works" are very different
 claims for a collector whose whole job happens while nobody is looking.
@@ -103,10 +105,58 @@ The native side is **passive**. It mints nothing, asks for nothing, and starts
 nothing until the page tells it to, which is what makes the build safe to ship
 before the server is ready.
 
-Page → shell, over the existing `window.webkit.messageHandlers.casa`:
+### Page → server, on every foreground
+
+`registerDevice()` in `web/assets/app.js` posts this on every foreground, and
+everything behind it is idempotent:
 
 ```js
-// On each foreground, after POST /api/v1/devices { want_collector: true }.
+POST /api/v1/devices
+{ token: '<apns hex>', name: 'iPhone',
+  want_collector: true,        // ask to be enrolled at all
+  has_credential: false }      // does the SHELL already hold one?
+```
+
+**`has_credential` is the shell's answer, not the page's guess.** The page asks
+for it with `{ type: 'collectorStatus' }` and reads `has_credential` off the
+`window.casaCollector` the shell pushes back; the shell decides it with
+`CollectorCredential.isHeld`, which is `looksLikeCredential` and nothing else —
+one notion of "we hold one", shared with the arming path and the uploader.
+
+What the server does with it:
+
+- **`has_credential: true`** → it does **not** mint and does **not** rotate.
+  `collector_enabled` still comes back, so a phone that is happily collecting
+  still learns the moment its roster entry is switched off. The `credential`
+  key is **omitted, not null** — the same "nothing new, keep what you have"
+  the rules below already describe.
+- **`has_credential: false`, or absent, or anything that is not a literal
+  `true`** → it mints, exactly as it always did.
+
+**Why, and it is not about saving a row.** Minting revokes the row it replaces,
+so minting on every foreground meant any background upload in flight across a
+foreground came back `401`. The client handles that correctly — it discards the
+credential and keeps the queue — and that is the problem: a log full of
+**expected** auth failures is where a genuine credential fault hides, and in
+this house faults have to stay visible.
+
+**The claim is not verified server-side, and does not need to be.** The server
+cannot tell *which* credential a phone is holding, only how many live rows the
+user has. A phone whose credential has since been revoked or expired gets one
+`401`, clears it (§4), and reports `has_credential: false` on the next
+foreground — so a stale claim costs one round trip and heals itself, and no
+claim can keep alive a credential this server has revoked. The flag's default
+is `false` in both directions, page and server: an older shell, or a bridge
+that does not answer in time, is minted one as before. The failure direction is
+deliberate — defaulting the other way would leave a phone holding nothing, and
+silently.
+
+### Page → shell
+
+Over the existing `window.webkit.messageHandlers.casa`:
+
+```js
+// On each foreground, after the POST above.
 bridge.postMessage({
   type: 'collector',
   enabled: true,                       // false = stand down, destructively
@@ -123,17 +173,25 @@ bridge.postMessage({ type: 'collectorPermission', step: 'always' });
 bridge.postMessage({ type: 'collectorStatus' });
 ```
 
-Shell → page: `window.casaCollector` is set and a `casa:collector` event is
-dispatched, on every state change as well as on request:
+### Shell → page
+
+`window.casaCollector` is set and a `casa:collector` event is dispatched, on
+every state change as well as on request:
 
 ```js
 { available: true, enabled: true, authorization: 'always',   // notDetermined |
-  precise: true, queued: 0, places: 1, monitoring: true,     //  whenInUse |
-  bursting: false, last_upload_ts: 1764300000,               //  denied | restricted
+  has_credential: true,                                      //  whenInUse |
+  precise: true, queued: 0, places: 1, monitoring: true,     //  denied | restricted
+  bursting: false, last_upload_ts: 1764300000,
   last_error: null }
 ```
 
-Three rules the page must respect:
+`has_credential` and `enabled` are both `CollectorCredential.isHeld` today and
+are still reported separately on purpose: the mint decision must be read off
+the key that means it, so that the day they stop agreeing the page does not
+break silently.
+
+Four rules the page must respect:
 
 - **`enabled: false` is destructive.** It clears the credential, the queue and
   the geofences. Send it only when the server says this member does not
@@ -143,6 +201,10 @@ Three rules the page must respect:
 - **`origin` is checked against an allowlist** (`home.devswartz.com`,
   `demo.devswartz.com`) before it is stored. Anything else is refused and
   logged.
+- **Ask the shell for `has_credential`, every time; never cache it.** A `401`
+  between two foregrounds clears the credential, so a value left over from the
+  previous launch can be wrong in the direction that matters. If the shell does
+  not answer, send `false`.
 
 ---
 
@@ -232,6 +294,18 @@ false` so no cookie can be attached by accident.
 
 ## What is proven, and what is not
 
+**Not yet proven: conditional minting (`has_credential`), 2026-11-29.**
+`CollectorCredential.isHeld`, the `has_credential` key in
+`CollectorController.status()`, and the four `load() != nil` gates it replaces
+have **never been through a compiler**. Swift cannot be built in the
+environment this change was written in; what was verified there was the server
+and the page, by test, and the Swift by reading only. **CI run 26 is the run
+that proves it**, to the same standard as runs 24 and 25 — compile result, the
+plist assertions' `ok` lines printed, `xcodegen` generating with `Info.plist`
+surviving, `altool --validate-app`, the upload step proven skipped two ways,
+and the `Info.plist` read back out of the signed `.ipa`. Until that run is
+green this paragraph stands; when it is, it says so and gives the numbers.
+
 **Proven, by CI run 25 on branch `ios-collector` (Xcode 26.3, iOS 26.2 SDK) —
 the run that compiled the isolation change below; run 24 was the first green
 build and is identical on every point except the warning count:**
@@ -266,8 +340,15 @@ build and is identical on every point except the warning count:**
   ones a compiler cannot see: whether the app is actually relaunched from
   terminated, whether a burst survives being backgrounded, and whether the
   queue drains in order after a genuine offline period.
-- The server half does not exist yet, so the end-to-end path — mint, post,
-  store, derive a visit — has never been exercised at all.
+- **The server half now exists and is live** (it shipped on `main` ahead of
+  this file landing there), and is covered by `test/collector.test.mjs`. What
+  has still never been exercised is the path *through a phone*: mint, post,
+  store, derive a visit, end to end. The page's enrolment half is also still
+  unbuilt — `web/assets/app.js` reports `has_credential` but does not yet send
+  `want_collector: true`, because nothing there can hand a minted credential
+  down to the shell yet, and asking to mint before it can would mint a
+  credential and drop it, once per foreground. So no credential has ever been
+  minted outside a test.
 - **Known warnings at build time — exactly one, and it is deliberate** (down
   from six; the five others are discussed below):
   `CollectorController.swift:554:45: warning: 'isStationary' is deprecated:

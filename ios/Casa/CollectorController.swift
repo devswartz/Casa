@@ -275,10 +275,21 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
 
     /// What the person detail page needs to tell three states apart:
     /// collecting; permission lost; collector silent and HA covering.
+    ///
+    /// `has_credential` is also what the page sends back up to the server as
+    /// `has_credential` on `POST /api/v1/devices`, so that a foreground does
+    /// not mint a replacement and `401` an upload that was already in flight.
+    /// It is the same `CollectorCredential.isHeld` the arming path gates on —
+    /// one notion of "we hold one", not a second opinion. It is reported
+    /// separately from `enabled` on purpose: they happen to agree today, and
+    /// a page that read the mint decision off a key named `enabled` would
+    /// break silently the day they stop.
     func status() -> [String: Any] {
+        let held = CollectorCredential.isHeld
         var out: [String: Any] = [
             "available": true,
-            "enabled": CollectorCredential.load() != nil,
+            "enabled": held,
+            "has_credential": held,
             "authorization": Self.label(manager.authorizationStatus),
             "precise": manager.accuracyAuthorization == .fullAccuracy,
             "queued": CollectorStore.shared.count,
@@ -303,7 +314,7 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
     // MARK: - arming and disarming
 
     private func rearm(reason: String) {
-        guard CollectorCredential.load() != nil else {
+        guard CollectorCredential.isHeld else {
             if spineRunning { stop(reason: "no credential") }
             NSLog("%@", "casa collector: no credential (\(reason)) — nothing to do")
             publishStatus()
@@ -521,7 +532,7 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
 
     private func startBurst(reason: String) {
         guard burstTask == nil, burstSession == nil else { return }
-        guard CollectorCredential.load() != nil, manager.authorizationStatus == .authorizedAlways else { return }
+        guard CollectorCredential.isHeld, manager.authorizationStatus == .authorizedAlways else { return }
 
         /*
          * CLBackgroundActivitySession is what keeps live updates coming in the

@@ -1418,6 +1418,56 @@ async function registerDevice() {
   const bridge = window.webkit?.messageHandlers?.casa;
   if (!bridge) return;                       // a browser, not the shell
 
+  /*
+   * Does the shell already hold a collector credential?
+   *
+   * This runs on every foreground, and minting revokes what it replaces — so
+   * asking for a credential every time would 401 whatever background upload
+   * was in flight across the foreground. The client recovers from that, but
+   * routine 401s are where a real one hides, and faults here have to stay
+   * visible. So we ask the shell and tell the server, which then neither
+   * mints nor rotates (src/routes.ts, POST /api/v1/devices).
+   *
+   * The shell answers by setting window.casaCollector and firing
+   * casa:collector — the same push it does on any state change. We always
+   * ask rather than trusting a value left over from a previous foreground,
+   * because a 401 in between will have cleared the credential.
+   *
+   * FALSE IS THE SAFE ANSWER and so it is the fallback for every way this
+   * can fail — no answer, an older shell with no such key, a bridge that
+   * throws. False means "mint one", which is what this did before; the other
+   * direction would leave a phone holding nothing, with nothing to show for
+   * it.
+   *
+   * WHY `want_collector` IS NOT SENT HERE YET. The server only mints when it
+   * is asked to, and the page is not yet able to do anything with what comes
+   * back: handing the credential down needs the rest of the enrolment half —
+   * the explanation screen, the two permission steps, the place list, and the
+   * {type:"collector"} message in ios/COLLECTOR.md §3. Asking to mint before
+   * that exists would mint a credential and drop it on the floor, once per
+   * foreground, which is worse than not asking. So this call reports the
+   * shell's state and nothing more; the day `want_collector: true` joins this
+   * same body, the server's side of the contract is already right.
+   */
+  const heldByShell = () => new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      removeEventListener('casa:collector', finish);
+      clearTimeout(timer);
+      resolve(window.casaCollector?.has_credential === true);
+    };
+    addEventListener('casa:collector', finish);
+    const timer = setTimeout(finish, 1200);
+    try {
+      bridge.postMessage({ type: 'collectorStatus' });
+    } catch (err) {
+      console.warn('casa: the shell would not report its collector state:', err.message);
+      finish();
+    }
+  });
+
   const send = async () => {
     const token = window.casaDeviceToken;
     if (!token) return false;
@@ -1426,7 +1476,11 @@ async function registerDevice() {
     try {
       const r = await apiJson('/api/v1/devices', {
         method: 'POST',
-        body: JSON.stringify({ token, name: window.casaDeviceName || 'iPhone' }),
+        body: JSON.stringify({
+          token,
+          name: window.casaDeviceName || 'iPhone',
+          has_credential: await heldByShell(),
+        }),
       });
       if (!r.apns_configured) console.warn('casa: device registered, but APNs is not configured server-side');
       return true;

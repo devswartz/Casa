@@ -57,6 +57,26 @@ enum CollectorCredential {
         return value
     }
 
+    /// Whether this device holds a credential — stored, non-empty, and the
+    /// right shape.
+    ///
+    /// THE ONE NOTION OF "WE HOLD ONE", deliberately. It is what the arming
+    /// path gates on, what `status()` reports, and — through
+    /// `has_credential` on `POST /api/v1/devices` — what stops the server
+    /// minting a replacement on every foreground and `401`-ing whatever
+    /// upload was in flight. Three near-identical checks would drift, and the
+    /// one that drifted would turn routine 401s back on, which is the noise
+    /// this exists to remove. Shape is judged by `looksLikeCredential` and
+    /// nowhere else.
+    ///
+    /// It says nothing about whether the server still honours it. That is not
+    /// knowable from here and does not need to be: a revoked credential comes
+    /// back `401` once, is discarded, and the next foreground reports false.
+    static var isHeld: Bool {
+        guard let value = load() else { return false }
+        return looksLikeCredential(value)
+    }
+
     /// Replaces whatever is there. The server revokes the previous row when it
     /// mints, so two credentials must never be live on one device — storing a
     /// second one would mean uploading with a credential the server has

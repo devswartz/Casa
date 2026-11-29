@@ -103,7 +103,7 @@ final class CollectorUploader: NSObject, URLSessionDataDelegate {
             guard !self.inFlight else { return }
             guard CollectorDefaults.pendingUpload == 0 else { return }
             guard Date().timeIntervalSince1970 >= CollectorDefaults.backoffUntil else { return }
-            guard CollectorCredential.load() != nil else { return }
+            guard CollectorCredential.isHeld else { return }
             guard CollectorStore.shared.count > 0 else { return }
             self.inFlight = true
             Task { await self.pass() }

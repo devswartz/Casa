@@ -174,14 +174,24 @@ async function harness({ roster = ROSTER } = {}) {
   return { app, dir, db, people, creds, deps };
 }
 
-/** Mint a credential the way the app does: through the real route. */
-async function enrol(h, { user = 'person_one', token = 'a'.repeat(64) } = {}) {
+/**
+ * Mint a credential the way the app does: through the real route.
+ *
+ * `hasCredential` is the shell's report of whether it already holds one. It
+ * is left OFF THE WIRE ENTIRELY unless a caller passes it, so every test
+ * written before the flag existed still sends byte-identically what it sent
+ * then — and so the absent case stays covered by all of them rather than by
+ * one test that remembers to check it.
+ */
+async function enrol(h, { user = 'person_one', token = 'a'.repeat(64), hasCredential } = {}) {
+  const payload = { token, name: 'iPhone', want_collector: true };
+  if (hasCredential !== undefined) payload.has_credential = hasCredential;
   const r = await h.app.inject({
     method: 'POST', url: '/api/v1/devices',
     headers: { 'x-test-user': user },
-    payload: { token, name: 'iPhone', want_collector: true },
+    payload,
   });
-  return { status: r.statusCode, body: r.json() };
+  return { status: r.statusCode, body: r.json(), raw: r.payload };
 }
 
 const post = (h, secret, payload) => h.app.inject({
@@ -464,6 +474,171 @@ test('switching a member back to HA kills the credential the phone holds', async
   // And the credential it was holding is refused at the door, not ignored.
   const r = await post(h, secret, { lat: HOME.lat, lon: HOME.lon, ts_ms: Date.now() });
   assert.equal(r.statusCode, 401);
+});
+
+// ------------------------------------------- minting only when it is needed ---
+
+/*
+ * WHY THESE EXIST. `registerDevice()` runs on every foreground, and minting
+ * revokes the row it replaces — so minting every time meant any background
+ * upload in flight across a foreground came back 401. The client handles that
+ * correctly, which is the problem: a log full of EXPECTED auth failures is
+ * where a genuine credential fault hides, and in this house faults have to
+ * stay visible.
+ *
+ * So the shell reports whether it holds one and the server believes it. The
+ * four things that must hold, and each is asserted below rather than argued:
+ * it does not mint; it does not ROTATE either (the credential the phone is
+ * already using has to keep working, or this trade made things worse); it
+ * still answers `collector_enabled`, which is the only way a happily
+ * collecting phone learns it has been switched off; and switching off still
+ * revokes, on this path too.
+ */
+
+/** Is the key absent, as opposed to present and null? Those differ here. */
+const absent = (obj, key) => !Object.prototype.hasOwnProperty.call(obj, key);
+
+test('a phone that already holds one is not minted another, nor rotated', async () => {
+  const h = await harness();
+  const first = await enrol(h);
+  const secret = first.body.collector.credential;
+  const id = first.body.collector.id;
+  const created = h.db.prepare('SELECT created FROM device_creds WHERE id=?').get(id).created;
+
+  // Ten foregrounds, each saying "I already have one".
+  for (let i = 0; i < 10; i += 1) {
+    const again = await enrol(h, { hasCredential: true });
+    assert.equal(again.status, 200);
+
+    // Nothing minted — and `credential` OMITTED, not null. The shell reads an
+    // absent key as "nothing new, keep what you have"; `null` would be a
+    // second spelling of that which it has never been taught.
+    assert.ok(absent(again.body, 'collector'),
+      'a credential was minted for a phone that said it already had one');
+    assert.ok(!('credential' in (again.body.collector ?? {})));
+    assert.doesNotMatch(again.raw, /credential/,
+      'the word credential reached the wire on a call that minted nothing');
+    assert.doesNotMatch(again.raw, /null/, 'a null was sent where a key should be absent');
+
+    // Still switched on, and said so plainly on every one of those calls.
+    assert.equal(again.body.collector_enabled, true);
+  }
+
+  // NOT ROTATED. The whole point: what the phone is holding still works.
+  assert.ok(h.creds.resolve(secret), 'the credential the phone holds stopped working');
+  assert.equal(h.creds.list('person_one').length, 1);
+  assert.equal(h.db.prepare('SELECT COUNT(*) n FROM device_creds').get().n, 1,
+    'ten foregrounds left more than the one row they started with');
+  assert.equal(h.db.prepare('SELECT COUNT(*) n FROM device_creds WHERE revoked_at IS NOT NULL').get().n, 0,
+    'something was revoked while the phone was happily using it');
+  const row = h.db.prepare('SELECT id,created FROM device_creds').get();
+  assert.equal(row.id, id, 'the row was replaced rather than left alone');
+  assert.equal(row.created, created);
+
+  // And it can still post, which is the outcome all of the above is for.
+  const r = await post(h, secret, { lat: HOME.lat, lon: HOME.lon, ts_ms: Date.now() });
+  assert.equal(r.statusCode, 200);
+});
+
+test('a phone that holds none is minted one, exactly as before', async () => {
+  const h = await harness();
+
+  // Said explicitly, and omitted entirely: both mean "holds none", because
+  // the direction that cannot leave a collector silently dead is to mint.
+  for (const hasCredential of [false, undefined]) {
+    const { status, body } = await enrol(h, { hasCredential });
+    assert.equal(status, 200);
+    assert.equal(body.collector_enabled, true);
+    assert.ok(body.collector, `nothing was minted for a phone holding none (has_credential: ${hasCredential})`);
+    assert.match(body.collector.credential, /^casa1\.[0-9a-f]{16}\.[A-Za-z0-9_-]{20,}$/);
+    assert.ok(h.creds.resolve(body.collector.credential));
+  }
+
+  // Two mints, and the second revoked the first: unchanged behaviour.
+  assert.equal(h.creds.list('person_one').length, 1);
+  assert.equal(h.db.prepare('SELECT COUNT(*) n FROM device_creds').get().n, 2);
+
+  /* Only a literal `true` is a claim. A mangled body must mint rather than
+     leave the phone with nothing — these all have to behave like `false`. */
+  for (const claim of ['true', 1, {}, [], 'yes', null]) {
+    const r = await h.app.inject({
+      method: 'POST', url: '/api/v1/devices',
+      headers: { 'x-test-user': 'person_one' },
+      payload: { token: 'a'.repeat(64), name: 'iPhone', want_collector: true, has_credential: claim },
+    });
+    assert.equal(r.statusCode, 200);
+    assert.ok(r.json().collector, `has_credential: ${JSON.stringify(claim)} was read as a credential`);
+  }
+});
+
+test('switching a member off still revokes, even when the phone says it holds one', async () => {
+  /*
+   * THE WORST POSSIBLE REGRESSION HERE would be a phone that keeps posting
+   * after being switched off, and the new early exit runs near the code that
+   * revokes — so this is the test that matters most in this section.
+   */
+  const h = await harness();
+  const secret = (await enrol(h)).body.collector.credential;
+  assert.ok(h.creds.resolve(secret));
+
+  // A foreground while still switched on, claiming to hold one: still alive.
+  assert.equal((await enrol(h, { hasCredential: true })).body.collector_enabled, true);
+  assert.ok(h.creds.resolve(secret));
+
+  // The roster line comes out. The next foreground still claims to hold one —
+  // it does, and that claim must not buy it a reprieve.
+  h.people.list()[0].collector = 'ha';
+  const after = await enrol(h, { hasCredential: true });
+  assert.equal(after.body.collector_enabled, false,
+    'a phone claiming to hold a credential was not told it is switched off');
+  assert.ok(absent(after.body, 'collector'));
+  assert.equal(h.creds.resolve(secret), null,
+    'the phone can still post after being switched off');
+  assert.equal(h.creds.list('person_one').length, 0);
+  assert.equal(h.db.prepare('SELECT COUNT(*) n FROM device_creds WHERE revoked_at IS NULL').get().n, 0);
+
+  // Refused at the door, not ignored.
+  const r = await post(h, secret, { lat: HOME.lat, lon: HOME.lon, ts_ms: Date.now() });
+  assert.equal(r.statusCode, 401);
+});
+
+test('all three surfaces of has_credential agree, in the source', () => {
+  /*
+   * The Swift cannot be compiled here and the page is not exercised by this
+   * suite, so this is the only mechanical check that the three halves of one
+   * contract still line up. It is deliberately about the few strings that
+   * carry the contract — the key name, and which check decides it — because
+   * those are what drift when one surface is edited alone.
+   */
+  const read = (p) => readFileSync(join(root, p), 'utf8');
+
+  // The shell: ONE notion of "we hold one", and it is looksLikeCredential's.
+  const cred = read('ios/Casa/CollectorCredential.swift');
+  assert.match(cred, /static var isHeld: Bool/);
+  assert.match(cred, /isHeld[\s\S]{0,200}looksLikeCredential\(value\)/,
+    'isHeld decides credential validity by some means other than looksLikeCredential');
+  for (const f of ['ios/Casa/CollectorController.swift', 'ios/Casa/CollectorUploader.swift']) {
+    assert.doesNotMatch(read(f), /CollectorCredential\.load\(\) != nil/,
+      `${f} still has a second opinion about holding a credential`);
+  }
+
+  // The shell reports it over the bridge, off that same check.
+  const ctl = read('ios/Casa/CollectorController.swift');
+  assert.match(ctl, /"has_credential": held/);
+  assert.match(ctl, /let held = CollectorCredential\.isHeld/);
+
+  // The page sends it on the one call that runs on every foreground.
+  const app = read('web/assets/app.js');
+  assert.match(app, /has_credential: await heldByShell\(\)/);
+  assert.match(app, /window\.casaCollector\?\.has_credential === true/);
+
+  // The server reads a literal true and gates minting on it.
+  const routes = read('src/routes.ts');
+  assert.match(routes, /const heldByShell = req\.body\?\.has_credential === true;/);
+  assert.match(routes, /if \(wantCollector && enabled && !heldByShell\)/);
+
+  // And the contract handed to the next person says the same thing.
+  assert.match(read('ios/COLLECTOR.md'), /has_credential/);
 });
 
 // ------------------------------------------------------------- the one door ---
