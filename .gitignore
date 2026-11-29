@@ -33,3 +33,9 @@ docs/design/
 config/lab.yaml
 .env.demo
 demo-data/
+
+# Hand-made backups on the box (.env.bak.*, policy.yaml.bak-before-people).
+# Kept there deliberately; they are snapshots of live state, not source.
+*.bak
+*.bak.*
+*.bak-*
