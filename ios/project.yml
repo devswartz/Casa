@@ -73,3 +73,57 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.devswartz.casa.notifications
         INFOPLIST_FILE: CasaNotifications/Info.plist
+
+  # ---------------------------------------------------------------- tests ---
+  #
+  # Added 2026-11-29, after build 28 crash-looped on a real phone during a
+  # BACKGROUND relaunch and the owner had to restart the device to escape it.
+  # Until then this target had no tests of any kind: the 198 in the repo are
+  # all server and browser, and `ios/` had never been executed anywhere.
+  #
+  # READ ios/COLLECTOR.md §6 before trusting these. They caught the shape of
+  # that bug — an app that dies on the launch path and is relaunched into the
+  # same death — and then, unexpectedly, reproduced the bug ITSELF: run 34
+  # caught CLMonitor.init asserting in the simulator, frame-for-frame with the
+  # device report.
+  CasaTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources: [CasaTests]
+    dependencies:
+      - target: Casa
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.devswartz.casa.tests
+        GENERATE_INFOPLIST_FILE: true
+
+  CasaUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [CasaUITests]
+    dependencies:
+      - target: Casa
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.devswartz.casa.uitests
+        GENERATE_INFOPLIST_FILE: true
+
+# The scheme is named explicitly so that `xcodebuild -scheme Casa test` runs
+# the two targets above. CI already builds and archives with `-scheme Casa`;
+# the test action is additive and the archive action is untouched, so nothing
+# about what ships changes. The test targets are not dependencies of the app.
+schemes:
+  Casa:
+    build:
+      targets:
+        Casa: all
+    run:
+      config: Debug
+    test:
+      config: Debug
+      gatherCoverageData: false
+      targets:
+        - CasaTests
+        - CasaUITests
+    archive:
+      config: Release

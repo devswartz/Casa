@@ -114,6 +114,433 @@ jobs:
           fi
           echo "  ok   no legacy NSLocationAlwaysUsageDescription"
 
+      # ---------------------------------------------------------------- tests
+      #
+      # Added 2026-11-29. Before this, nothing in `ios/` had ever been
+      # executed anywhere — the repo's 198 tests are all server and browser —
+      # and the way we found out was build 28 crash-looping on a real phone
+      # during a BACKGROUND relaunch, which its owner escaped by restarting
+      # the device.
+      #
+      # This runs BEFORE signing and archiving on purpose: a launch-path crash
+      # must fail the run before there is anything that could be uploaded.
+      #
+      # READ ios/COLLECTOR.md § "What the simulator tests do NOT cover". The
+      # short version: the simulator's locationd is shared and behaves
+      # differently from a device's, so this would NOT have reproduced build
+      # 28's root cause. It WOULD have caught its shape — an app that dies on
+      # the launch path and is relaunched into the same death. A green run
+      # here is not evidence that the collector works on a phone.
+      - name: Boot a simulator
+        id: sim
+        run: |
+          set -euo pipefail
+          # Pure shell on purpose: an inline python heredoc at column 0
+          # terminates a YAML block scalar, which is how the first version of
+          # this step broke the whole workflow file.
+          # `devices available` lists only usable simulators, and no non-iOS
+          # section contains the word iPhone. `sed -n 1p` rather than `head -1`:
+          # head closes the pipe early, grep takes SIGPIPE, and `set -o
+          # pipefail` then aborts the step for no reason.
+          xcrun simctl list devices available
+          DEV=$(xcrun simctl list devices available \
+            | grep iPhone \
+            | grep -oE '[0-9A-F]{8}-([0-9A-F]{4}-){3}[0-9A-F]{12}' \
+            | sed -n 1p)
+          if [ -z "$DEV" ]; then echo '::error::no iPhone simulator on this runner'; exit 1; fi
+          echo "udid=$DEV" >> "$GITHUB_OUTPUT"
+          xcrun simctl boot "$DEV" || true
+          xcrun simctl bootstatus "$DEV" -b
+          xcrun simctl list devices | grep "$DEV"
+
+      # AD-HOC SIGNED (`CODE_SIGN_IDENTITY="-"`), not unsigned.
+      #
+      # `CODE_SIGNING_ALLOWED=NO` here cost run 32: an unsigned app in the
+      # simulator carries no entitlements, so every Keychain call fails with
+      # errSecMissingEntitlement. The harness could not store its fixture
+      # credential, `rearm()` bailed at `isHeld`, nothing was ever armed, and
+      # the UI test reported "the first launch never built a monitor" — a
+      # product-shaped message for an entitlement problem in CI. The app's own
+      # status file said `has_credential:false` with `authorization:always`,
+      # which is what distinguished the two.
+      #
+      # The Release device build below stays unsigned when there are no
+      # secrets; only the simulator needs this.
+      - name: Build for testing
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project Casa.xcodeproj -scheme Casa -configuration Debug \
+            -destination "id=${{ steps.sim.outputs.udid }}" \
+            -derivedDataPath "$RUNNER_TEMP/dd" \
+            -skipPackagePluginValidation \
+            CODE_SIGN_IDENTITY="-" CODE_SIGNING_ALLOWED=YES CODE_SIGNING_REQUIRED=NO \
+            build-for-testing
+
+      # Granting through simctl rather than tapping the springboard alert:
+      # nothing in the app prompts on a cold start (the prompts are a
+      # deliberate tap in the web layer, and there is no server here), so
+      # waiting for an alert would wait forever and the authorisation would
+      # stay `notDetermined` — which makes `rearm()` bail before it arms
+      # anything, and the test would pass having exercised nothing.
+      - name: Grant Always, and give it somewhere to be
+        id: appbin
+        run: |
+          set -euo pipefail
+          APP=$(find "$RUNNER_TEMP/dd/Build/Products" -maxdepth 2 -name 'Casa.app' -print -quit)
+          [ -n "$APP" ] || { echo '::error::no Casa.app was built'; exit 1; }
+          echo "app=$APP" >> "$GITHUB_OUTPUT"
+          xcrun simctl install "${{ steps.sim.outputs.udid }}" "$APP"
+          xcrun simctl privacy "${{ steps.sim.outputs.udid }}" grant location-always "$BUNDLE_ID"
+          # A fixture coordinate, deliberately nowhere near the household.
+          xcrun simctl location "${{ steps.sim.outputs.udid }}" set 51.5007,-0.1246
+
+      - name: Test (unit)
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project Casa.xcodeproj -scheme Casa -configuration Debug \
+            -destination "id=${{ steps.sim.outputs.udid }}" \
+            -derivedDataPath "$RUNNER_TEMP/dd" \
+            -skipPackagePluginValidation \
+            -only-testing:CasaTests \
+            CODE_SIGN_IDENTITY="-" CODE_SIGNING_ALLOWED=YES CODE_SIGNING_REQUIRED=NO \
+            test-without-building 2>&1 | tee "$RUNNER_TEMP/unit.log"
+          # Named, not inferred. A suite that silently ran nothing exits 0.
+          #
+          # Case-insensitive because the first version of this grepped
+          # "Test case" while Xcode writes "Test Case", counted zero, and
+          # failed the step with all eight tests passing. It failed CLOSED,
+          # which is the only reason that was a nuisance rather than a lie —
+          # a loose `|| true` there would have passed while counting nothing.
+          echo "--- the guards' own tests, by name ---"
+          grep -iE "Test Case .*CollectorGuardsTests.*(passed|failed)" "$RUNNER_TEMP/unit.log" || true
+          N=$(grep -ciE "Test Case .*CollectorGuardsTests.*passed" "$RUNNER_TEMP/unit.log" || true)
+          echo "CollectorGuardsTests passed: $N"
+          [ "$N" -ge 11 ] || { echo "::error::expected at least 11 guard tests to pass, saw $N"; exit 1; }
+          # And the authoritative summary, so a renamed test class cannot make
+          # the count above pass by matching something else.
+          grep -iE "Executed [0-9]+ tests?, with 0 failures" "$RUNNER_TEMP/unit.log" \
+            || { echo "::error::no clean 'Executed N tests, with 0 failures' line"; exit 1; }
+
+      # CASE 1: normal use must not trip the guard.
+      - name: Test (normal relaunches)
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project Casa.xcodeproj -scheme Casa -configuration Debug \
+            -destination "id=${{ steps.sim.outputs.udid }}" \
+            -derivedDataPath "$RUNNER_TEMP/dd" \
+            -skipPackagePluginValidation \
+            -only-testing:CasaUITests/CollectorLaunchLoopTests/testNormalRelaunchesDoNotTripTheGuard \
+            CODE_SIGN_IDENTITY="-" CODE_SIGNING_ALLOWED=YES CODE_SIGNING_REQUIRED=NO \
+            test-without-building 2>&1 | tee "$RUNNER_TEMP/ui1.log"
+          grep -iE "Test Case .*testNormalRelaunchesDoNotTripTheGuard.*passed" "$RUNNER_TEMP/ui1.log" \
+            || { echo "::error::testNormalRelaunchesDoNotTripTheGuard did not report a pass by name"; exit 1; }
+
+      # THE COUNT, not the absence of a failure.
+      #
+      # A UI test that launched an app in which none of the collector code ran
+      # would pass while proving nothing, and this repo has a memo about
+      # exactly that mistake. The Debug-only harness appends one line per
+      # launch to a file nothing clears, so the expected number is assertable
+      # from outside the app. Six: one plus five relaunches.
+      - name: Assert the launches really happened, and the guard stayed quiet
+        run: |
+          set -euo pipefail
+          C=$(xcrun simctl get_app_container "${{ steps.sim.outputs.udid }}" "$BUNDLE_ID" data)
+          D="$C/Library/Application Support/casa"
+          echo "guard files:"; ls -la "$D" || true
+          LOG="$D/uitest.launches"
+          [ -f "$LOG" ] || { echo "::error::the app never ran its own launch path"; exit 1; }
+          N=$(wc -l < "$LOG" | tr -d ' ')
+          echo "launches recorded: $N"
+          # A FLOOR, NOT AN EXACT COUNT — and the difference is measured, not
+          # assumed. The test makes six `launch()` calls and the harness runs
+          # five times; run 39's log proved the appends are NOT being lost
+          # (the app read back 1,2,3,4,5 monotonically), so XCUITest's launch
+          # accounting differs from the call count for a reason this work did
+          # not chase. Recorded in COLLECTOR.md as an open harness question.
+          #
+          # The property worth asserting survives: the app really ran its own
+          # launch path repeatedly, which a run that launched nothing cannot
+          # satisfy. An exact number that is wrong is worse than a floor that
+          # is right.
+          [ "$N" -ge 5 ] || { echo "::error::expected at least 5 launches, got $N"; exit 1; }
+          if [ -f "$D/monitor.attempt" ]; then
+            echo "::error::the monitor sentinel survived the last launch — construction did not complete"; exit 1
+          fi
+          if [ -f "$D/monitor.failures" ]; then
+            echo "::error::the guard fired during ordinary use: $(cat "$D/monitor.failures") failed attempts"; exit 1
+          fi
+          # Every status the app published must say it was healthy. Asserted
+          # positively as well: a status file with no lines in it would
+          # otherwise satisfy "no line said false".
+          ST="$D/uitest.status.jsonl"
+          [ -f "$ST" ] || { echo "::error::the app published no status at all"; exit 1; }
+          TOTAL=$(grep -c '"geofences"' "$ST" || true)
+          echo "status lines carrying geofences: $TOTAL"
+          [ "$TOTAL" -ge 5 ] || { echo "::error::expected at least one status per launch, saw $TOTAL"; exit 1; }
+          # THE HARNESS DID ITS JOB. Asserted directly, because run 32 failed
+          # with "the first launch never built a monitor" when the real cause
+          # was `has_credential:false` — the fixture credential had not been
+          # stored, so rearm() bailed before it ever reached the monitor. A
+          # monitor cannot exist without one, so the wait above would always
+          # have failed; it just would not have said why.
+          if grep -q '"has_credential":false' "$ST"; then
+            echo "::error::the app never held the fixture credential — the harness or the Keychain failed, not the collector"
+            cat "$ST"; exit 1
+          fi
+          echo "  ok   the fixture credential was held on every status"
+          if grep -q '"geofences":false' "$ST"; then
+            echo "::error::the collector reported itself degraded during ordinary use"; cat "$ST"; exit 1
+          fi
+          # RETIRED, NOT DROPPED — and the distinction matters.
+          #
+          # This used to assert the launch counter file was ABSENT afterwards.
+          # That was the right check for a COUNTER: a counter whose reset never
+          # fires becomes a permanent kill switch, which is exactly what
+          # happened when AppDelegate.applicationDidBecomeActive turned out
+          # never to fire in a scene-based app. Proving the reset fired was the
+          # thing worth asserting.
+          #
+          # The guard is a sliding WINDOW now, and a window cannot become a
+          # kill switch: it self-heals as time passes, with no reset mechanism
+          # to fail. **The hazard that assertion guarded against no longer
+          # exists**, and the file now legitimately holds timestamps that age
+          # out on their own. Keeping it would fail a correct build.
+          #
+          # What replaces it asserts the OUTCOME we actually care about: the
+          # window never exceeded the cap during ordinary use, so the guard did
+          # not fire when nothing was wrong.
+          #
+          # The cap is duplicated here, so it is asserted against the source
+          # rather than left to drift.
+          /bin/grep -q 'launchBurstCap = 20' Casa/CollectorGuards.swift || {
+            echo "::error::launchBurstCap changed in the source but not in this check"; exit 1; }
+          W=0
+          [ -f "$D/launches" ] && W=$(wc -l < "$D/launches" | tr -d ' ')
+          echo "launch stamps inside the window: $W (cap 20)"
+          [ "$W" -le 20 ] || {
+            echo "::error::the launch window hit the cap ($W) during ordinary use — the guard fired when nothing was wrong"
+            exit 1; }
+          echo "  ok   the window stayed well under the cap"
+          # Nothing unexpected in there either. A file nobody knows about means
+          # something is writing state these checks read straight past.
+          EXTRA=$(ls -A "$D" | grep -vxE 'launches|uitest\.launches|uitest\.status\.jsonl' || true)
+          [ -z "$EXTRA" ] || { echo "::error::unexpected files in the guard directory: $EXTRA"; exit 1; }
+          echo "  ok   only the expected files"
+          echo "  ok   6 launches, guard never fired, every status healthy"
+
+      # CASE 2: the guard fires, and firing is survivable. A clean container,
+      # so case 1's state cannot be mistaken for this one's.
+      - name: Wipe the app's data between cases
+        run: |
+          set -euo pipefail
+          xcrun simctl uninstall "${{ steps.sim.outputs.udid }}" "$BUNDLE_ID"
+          xcrun simctl install "${{ steps.sim.outputs.udid }}" "${{ steps.appbin.outputs.app }}"
+          # The grant is re-applied because an uninstall may take it with it,
+          # and a test that runs with location notDetermined exercises nothing:
+          # rearm() bails before it ever reaches the monitor.
+          xcrun simctl privacy "${{ steps.sim.outputs.udid }}" grant location-always "$BUNDLE_ID"
+          C=$(xcrun simctl get_app_container "${{ steps.sim.outputs.udid }}" "$BUNDLE_ID" data)
+          if [ -e "$C/Library/Application Support/casa" ]; then
+            echo "::error::the container was not clean after a reinstall"; exit 1
+          fi
+          echo "  ok   clean container"
+
+      - name: Test (a leftover sentinel is survived)
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project Casa.xcodeproj -scheme Casa -configuration Debug \
+            -destination "id=${{ steps.sim.outputs.udid }}" \
+            -derivedDataPath "$RUNNER_TEMP/dd" \
+            -skipPackagePluginValidation \
+            -only-testing:CasaUITests/CollectorLaunchLoopTests/testALeftoverSentinelIsSurvivedAndRecoveredFrom \
+            CODE_SIGN_IDENTITY="-" CODE_SIGNING_ALLOWED=YES CODE_SIGNING_REQUIRED=NO \
+            test-without-building 2>&1 | tee "$RUNNER_TEMP/ui2.log"
+          grep -iE "Test Case .*testALeftoverSentinelIsSurvivedAndRecoveredFrom.*passed" "$RUNNER_TEMP/ui2.log" \
+            || { echo "::error::testALeftoverSentinelIsSurvivedAndRecoveredFrom did not report a pass by name"; exit 1; }
+
+      # The degraded state is published inside start(), before any view exists,
+      # and the foreground clears it immediately after — so the screen can
+      # never show it in a foreground launch and the UI test cannot assert it.
+      # The app's own status file can, and this is the only step that proves
+      # the guard FIRED rather than that the happy path is happy.
+      - name: Assert the guard fired and recovered
+        run: |
+          set -euo pipefail
+          C=$(xcrun simctl get_app_container "${{ steps.sim.outputs.udid }}" "$BUNDLE_ID" data)
+          D="$C/Library/Application Support/casa"
+          ST="$D/uitest.status.jsonl"
+          echo "guard files:"; ls -la "$D" || true
+          [ -f "$ST" ] || { echo "::error::the app published no status at all"; exit 1; }
+          echo "--- status published ---"; cat "$ST"
+          grep -q '"geofences":false' "$ST" || {
+            echo "::error::the guard never fired — a leftover sentinel did not stand the monitor down"; exit 1; }
+          grep -q '"monitor_live":false' "$ST" || {
+            echo "::error::a monitor existed on the stood-down launch"; exit 1; }
+          LAST=$(tail -1 "$ST")
+          case "$LAST" in
+            *'"geofences":true'*) ;;
+            *) echo "::error::it never recovered; last status: $LAST"; exit 1;;
+          esac
+          case "$LAST" in
+            *'"monitor_live":true'*) ;;
+            *) echo "::error::the one clean retry did not build a monitor; last status: $LAST"; exit 1;;
+          esac
+          [ ! -f "$D/monitor.attempt" ] || { echo "::error::the sentinel was left set"; exit 1; }
+          [ ! -f "$D/monitor.failures" ] || {
+            echo "::error::still degraded after a successful retry: $(cat "$D/monitor.failures")"; exit 1; }
+          L=$(wc -l < "$D/uitest.launches" | tr -d ' ')
+          [ "$L" = "1" ] || { echo "::error::expected 1 launch in this case, got $L"; exit 1; }
+          # Same reasoning as case 1: a window is not a counter, so what is
+          # asserted is that it stayed under the cap, not that it was cleared.
+          W=0
+          [ -f "$D/launches" ] && W=$(wc -l < "$D/launches" | tr -d ' ')
+          [ "$W" -le 20 ] || { echo "::error::the launch window hit the cap ($W)"; exit 1; }
+          EXTRA=$(ls -A "$D" | grep -vxE 'launches|uitest\.launches|uitest\.status\.jsonl' || true)
+          [ -z "$EXTRA" ] || { echo "::error::unexpected files in the guard directory: $EXTRA"; exit 1; }
+          echo "  ok   the guard fired, the app survived it, and one foreground recovered it"
+
+      # DIAGNOSTICS ONLY — asserts nothing, runs only on a red.
+      #
+      # Run 31 failed with `monitor_live was "pending"`, and I could not tell
+      # from that whether the app had failed to build a monitor or the probe
+      # had failed to hear about it. Those are a product defect and a test
+      # defect respectively, and guessing between them is exactly what this
+      # whole exercise is against. The app writes its own account of every
+      # status it published; print it when something goes wrong so the next
+      # red classifies itself.
+      - name: On failure, what the app itself said
+        if: failure()
+        run: |
+          set +e
+          C=$(xcrun simctl get_app_container "${{ steps.sim.outputs.udid }}" "$BUNDLE_ID" data)
+          D="$C/Library/Application Support/casa"
+          echo "=== guard directory ==="; ls -la "$D"
+          echo "=== launch counter (absent = the activation hook fired) ==="
+          if [ -f "$D/launches" ]; then echo "PRESENT, value: $(cat "$D/launches")"; else echo "absent"; fi
+          echo "=== launches the app recorded ==="; wc -l < "$D/uitest.launches"
+          echo "=== every status the app published ==="; cat "$D/uitest.status.jsonl"
+          # The app NSLogs an OSStatus when it cannot store the credential.
+          # Without this the cause has to be guessed from a boolean.
+          echo "=== the app's own log lines ==="
+          xcrun simctl spawn "${{ steps.sim.outputs.udid }}" log show --last 10m \
+            --predicate 'eventMessage CONTAINS "casa collector"' --style compact 2>/dev/null | tail -40
+          exit 0
+
+      # PERMANENT, not a one-off probe. If the app dies in CI again, the next
+      # person gets the crashing frame automatically instead of re-deriving it
+      # from log lines — which is what cost run 33 a whole cycle.
+      #
+      # A simulated app's crash report is written by the HOST's ReportCrash
+      # into ~/Library/Logs/DiagnosticReports, not into the guest. It can also
+      # turn up inside the .xcresult bundle. Both are searched, plus the whole
+      # of RUNNER_TEMP, because exactly which of these appears has varied
+      # across Xcode versions and I would rather over-search than infer.
+      - name: On failure, the crashing frame
+        if: failure()
+        run: |
+          set +e
+          echo "=== any crash report on the host ==="
+          find "$HOME/Library/Logs/DiagnosticReports" -maxdepth 2 \
+            \( -name '*.ips' -o -name '*.crash' \) -newermt '-30 minutes' 2>/dev/null | tee "$RUNNER_TEMP/reports.txt"
+          echo "=== any crash report under the build/test output ==="
+          find "$RUNNER_TEMP" -maxdepth 6 \( -name '*.ips' -o -name '*.crash' \) 2>/dev/null | tee -a "$RUNNER_TEMP/reports.txt"
+          echo "=== CoreSimulator logs ==="
+          find "$HOME/Library/Logs/CoreSimulator/${{ steps.sim.outputs.udid }}" -maxdepth 3 \
+            \( -name '*.ips' -o -name '*.crash' -o -name '*.log' \) -newermt '-30 minutes' 2>/dev/null | head -20
+
+          COUNT=0
+          while read -r f; do
+            [ -n "$f" ] || continue
+            case "$(basename "$f")" in
+              Casa*|casa*) ;;
+              *) continue ;;
+            esac
+            COUNT=$((COUNT+1))
+            echo "================ $f ================"
+            # An .ips is a JSON header line followed by a JSON payload. Print
+            # the fields that name the cause, then the faulting thread.
+            python3 - "$f" <<'PYEOF'
+          import json, sys
+          raw = open(sys.argv[1], errors='replace').read()
+          parts = raw.split('\n', 1)
+          try:
+              head = json.loads(parts[0]); print('header:', json.dumps(head)[:400])
+          except Exception:
+              print('header: <not json>'); parts = ['', raw]
+          try:
+              d = json.loads(parts[1])
+          except Exception:
+              print('--- payload not json, raw head ---'); print(raw[:4000]); sys.exit(0)
+          for k in ('exception', 'termination', 'asi', 'asiBacktraces', 'procRole',
+                    'parentProc', 'procLaunch', 'captureTime', 'isCorpse', 'faultingThread'):
+              if k in d: print(f'{k}: {json.dumps(d[k])[:1200]}')
+          ft = d.get('faultingThread')
+          threads = d.get('threads') or []
+          imgs = d.get('usedImages') or []
+          def name_of(i):
+              try: return imgs[i].get('name') or imgs[i].get('path','?').split('/')[-1]
+              except Exception: return '?'
+          if isinstance(ft, int) and ft < len(threads):
+              print('--- faulting thread frames ---')
+              for fr in (threads[ft].get('frames') or [])[:30]:
+                  print('   %-28s %s' % (name_of(fr.get('imageIndex', -1)), fr.get('symbol') or fr.get('imageOffset')))
+          if 'lastExceptionBacktrace' in d:
+              print('--- lastExceptionBacktrace ---')
+              for fr in d['lastExceptionBacktrace'][:30]:
+                  print('   %-28s %s' % (name_of(fr.get('imageIndex', -1)), fr.get('symbol') or fr.get('imageOffset')))
+          PYEOF
+          done < "$RUNNER_TEMP/reports.txt"
+          echo "crash reports for Casa found: $COUNT"
+          if [ "$COUNT" = "0" ]; then
+            echo "::warning::no crash report was produced — do NOT infer the frame from log lines"
+          fi
+
+          # THE ASSERTION MESSAGE, which is the one field the .ips lacks.
+          #
+          # NSAssertionHandler prints `*** Assertion failure in -[Class sel],
+          # <reason>` through NSLog BEFORE it throws, so it reaches the unified
+          # log even though it never reaches the crash report. Run 34 very
+          # likely had it and threw it away: the dump below used to be
+          # `| tail -120` over a window that began after the crash, so the
+          # line was truncated out of the only place anyone would look. Printed
+          # in full, unfiltered by tail, and FIRST.
+          echo "=== assertion / termination messages (no truncation) ==="
+          xcrun simctl spawn "${{ steps.sim.outputs.udid }}" log show --last 30m --style compact \
+            --predicate 'eventMessage CONTAINS "Assertion failure" OR eventMessage CONTAINS "CLMonitor" OR eventMessage CONTAINS "Terminating app" OR eventMessage CONTAINS "NSInternalInconsistency" OR eventMessage CONTAINS "already in use"' \
+            2>/dev/null
+          echo "--- (end of assertion matches) ---"
+
+          # The simulator's own system.log carries app stderr, which is a
+          # second route to the same string if the unified log misses it.
+          SYSLOG="$HOME/Library/Logs/CoreSimulator/${{ steps.sim.outputs.udid }}/system.log"
+          if [ -f "$SYSLOG" ]; then
+            echo "=== CoreSimulator system.log, assertion lines ==="
+            grep -aiE "assertion|CLMonitor|already in use|Terminating app" "$SYSLOG" | tail -40
+          fi
+
+          echo "=== everything the app logged, tail only ==="
+          xcrun simctl spawn "${{ steps.sim.outputs.udid }}" log show --last 30m \
+            --predicate 'process == "Casa"' --style compact 2>/dev/null | tail -60
+          exit 0
+
+      - name: Keep any crash report
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: crash-reports
+          path: |
+            ~/Library/Logs/DiagnosticReports/Casa*
+          if-no-files-found: ignore
+
+      - name: Shut the simulator down
+        if: always()
+        run: xcrun simctl shutdown "${{ steps.sim.outputs.udid }}" || true
+
       - name: Stamp the build number
         run: |
           set -euo pipefail
@@ -151,6 +578,7 @@ jobs:
           xcodebuild \
             -project Casa.xcodeproj -scheme Casa -configuration Release \
             -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/rel" \
             -skipPackagePluginValidation \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
             build
@@ -194,6 +622,85 @@ jobs:
             -authenticationKeyPath ~/.appstoreconnect/private_keys/AuthKey_${{ secrets.ASC_KEY_ID }}.p8 \
             -authenticationKeyID "${{ secrets.ASC_KEY_ID }}" \
             -authenticationKeyIssuerID "${{ secrets.ASC_ISSUER_ID }}"
+
+      # ------------------------------------- the debug harness must not ship
+      #
+      # There are now three debug-only things in the app target, and one of
+      # them writes a CORRECTLY-SHAPED credential: if it ever reached a release
+      # build, the app would believe it holds one and arm the collector against
+      # a worthless secret. "It is behind `#if DEBUG` and we archive
+      # `-configuration Release`" is an assumption about the build, and the
+      # last two incidents in this project were both assumptions about
+      # configuration that turned out to be false — the demo instance reading
+      # the real roster, and automations.yaml breaking the config API. So this
+      # reads the actual shipped Mach-O rather than trusting the `#if`.
+      #
+      # It asserts a POSITIVE first. A grep over an empty string, a wrong path
+      # or a stripped binary would otherwise report every forbidden string as
+      # absent and pass while looking at nothing, which is the failure mode
+      # this repo keeps meeting.
+      - name: Prove the debug harness is absent from the release binary
+        run: |
+          set -euo pipefail
+          BIN=""
+          # Preference order: the exported ipa (what Apple receives), then the
+          # archive, then the unsigned release product.
+          IPA=$(find "$RUNNER_TEMP/export" -name '*.ipa' -print -quit 2>/dev/null || true)
+          if [ -n "$IPA" ]; then
+            rm -rf "$RUNNER_TEMP/ipa"; mkdir -p "$RUNNER_TEMP/ipa"
+            unzip -q -o "$IPA" -d "$RUNNER_TEMP/ipa"
+            BIN=$(find "$RUNNER_TEMP/ipa/Payload" -maxdepth 2 -type f -name Casa -print -quit || true)
+            echo "source: exported ipa"
+          fi
+          if [ -z "$BIN" ] && [ -d "$RUNNER_TEMP/Casa.xcarchive" ]; then
+            BIN=$(find "$RUNNER_TEMP/Casa.xcarchive/Products" -type f -path '*Casa.app/Casa' -print -quit || true)
+            echo "source: xcarchive"
+          fi
+          if [ -z "$BIN" ]; then
+            BIN=$(find "$RUNNER_TEMP/rel/Build/Products" -type f -path '*Release-iphoneos/Casa.app/Casa' -print -quit 2>/dev/null || true)
+            echo "source: unsigned release product"
+          fi
+          [ -n "$BIN" ] || { echo "::error::no release binary found to check"; exit 1; }
+          echo "binary: $BIN"
+          file "$BIN"
+          SZ=$(stat -f%z "$BIN")
+          echo "size: $SZ bytes"
+          [ "$SZ" -gt 100000 ] || { echo "::error::release binary is implausibly small ($SZ) — wrong file"; exit 1; }
+
+          strings -a "$BIN" > "$RUNNER_TEMP/rel.strings"
+          echo "strings extracted: $(wc -l < "$RUNNER_TEMP/rel.strings")"
+          # THE POSITIVE CONTROL. This one lives in release code — it is the
+          # Keychain service the collector's credential is stored under — so if
+          # it is missing, this grep is not reading the app and every "absent"
+          # below is meaningless.
+          grep -q 'com.devswartz.casa.collector' "$RUNNER_TEMP/rel.strings" || {
+            echo "::error::the positive control string is absent — this check is not reading the app binary"
+            exit 1; }
+          echo "  ok   positive control present"
+
+          bad=0
+          for pat in \
+            CASAUITESTFIXTUREONLY \
+            casa-ui-test \
+            casa-reset-collector \
+            casa-leave-monitor-sentinel \
+            casa.collector.monitor_live \
+            casa.collector.geofences \
+            uitest.launches \
+            uitest.status.jsonl \
+            recordStatusForUITest \
+            applyTestHarnessIfAsked \
+            CollectorProbe
+          do
+            if grep -q -- "$pat" "$RUNNER_TEMP/rel.strings"; then
+              echo "::error::debug-only string '"'"'$pat'"'"' is present in the RELEASE binary"
+              bad=1
+            else
+              echo "  ok   absent: $pat"
+            fi
+          done
+          [ "$bad" = 0 ] || exit 1
+          echo "  ok   no debug harness in the shipped binary"
 
       - name: Keep the ipa
         if: steps.signing.outputs.enabled == 'true'

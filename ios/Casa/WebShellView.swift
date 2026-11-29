@@ -5,7 +5,32 @@ import WebKit
 /// Where the web UI is served from. One origin, so the browser's token never
 /// has to cross one. Not private: the collector needs the same default when it
 /// wakes in the background with no webview to ask.
+#if DEBUG
+/*
+ * UNDER THE UI-TEST LAUNCH ARGUMENT THE SHELL MUST NOT TOUCH THE REAL HOUSE.
+ *
+ * Found by reading CT117's audit log, not by anything failing: run 36's CI job
+ * armed the collector, captured a point, and POSTed the fixture credential to
+ * https://home.devswartz.com, which correctly refused it four times
+ * ("device credential rejected"). Nothing was stored — `location_points` still
+ * holds zero non-`ha:` rows — but a CI runner reaching the household's
+ * production server is not something anybody designed.
+ *
+ * The webview was the worse half: it loaded production on EVERY launch, which
+ * is more traffic than the uploads were.
+ *
+ * 127.0.0.1:1 is a closed port, so the webview shows an error page and nothing
+ * leaves the runner. The uploader's fallback resolves here too
+ * (`CollectorDefaults.origin ?? casaOrigin`), and the harness pins
+ * `CollectorDefaults.origin` as well and refuses to store a credential if
+ * either resolves anywhere routable — a default is not an assertion.
+ */
+let casaUITestOrigin = "https://127.0.0.1:1"
+let casaOrigin: String = ProcessInfo.processInfo.arguments.contains("-casa-ui-test")
+    ? casaUITestOrigin : "https://home.devswartz.com"
+#else
 let casaOrigin = "https://home.devswartz.com"
+#endif
 
 struct WebShellView: UIViewRepresentable {
     @ObservedObject var router: Router

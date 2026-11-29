@@ -33,6 +33,7 @@ import {
   mapHandleHtml, mapShellHtml, memberRow, peopleInitials, personActsHtml, pinHtml,
   placesSheetHtml, routeRuns, runMetres, tripRows, whenWord, whereLine,
   collectorActsHtml, collectorPlaces, collectorStepFor, enrolCollector,
+  standDownIfRevoked,
 } from '../web/assets/map-view.js';
 import { PLACE_KINDS, placeGlyph } from '../web/assets/places.js';
 import { thinTrack } from '../dist/people.js';
@@ -41,9 +42,11 @@ const SRC = readFileSync(new URL('../web/assets/map-view.js', import.meta.url), 
 
 /** The module with every comment removed, so a word in prose ABOUT the code
  *  is not mistaken for a word on the screen. */
-const CODE = SRC
+const decomment = (text) => text
   .replace(/\/\*[\s\S]*?\*\//g, ' ')
   .replace(/(^|[^:])\/\/.*$/gm, '$1');
+
+const CODE = decomment(SRC);
 
 /**
  * Every string literal in the module, reduced to the text that would reach a
@@ -964,6 +967,169 @@ test('the hand-down succeeds, is verified by asking again, and reads as on', asy
   assert.match(collectorActsHtml(DEVON, stateOf({
     collector: { shell: shellSays({ has_credential: true, authorization: 'always' }), state: 'on' },
   })), /Live location is on\./);
+});
+
+/* ============================ switching it off without anybody tapping ===
+ *
+ * 2026-11-29. Build 28 crash-looped on a real phone and the roster was
+ * switched back to Home-Assistant-sourced positions to contain it. The server
+ * revoked the device's pass immediately — and the phone went on holding it,
+ * still authorized for Always, because the only thing that told the app
+ * anything was the deliberate tap. `registerDevice()` had the answer on every
+ * single launch and dropped it on the floor.
+ *
+ * These assert the gap is closed, and closed in the direction that cannot
+ * destroy a working collector by accident.
+ */
+
+test('a revoked member is stood down on the next launch, with no tap', () => {
+  const b = fakeBridge();
+  assert.equal(standDownIfRevoked({
+    bridge: b, collectorEnabled: false, origin: 'https://home.example',
+  }), true);
+  assert.deepEqual(b.sent, [{
+    type: 'collector', enabled: false, origin: 'https://home.example',
+  }]);
+});
+
+test('ONLY a literal false stands anything down', () => {
+  /*
+   * The dangerous direction. `apply(enabled: false)` in the app clears the
+   * Keychain, the queue and the places — so reading a missing key, an older
+   * server, or a response that did not parse as "revoked" would wipe a
+   * working collector and whatever it had not yet delivered. Enumerated
+   * rather than spot-checked, because this is the half that cannot be
+   * recovered from.
+   */
+  for (const v of [true, undefined, null, 0, '', 'false', NaN, {}, []]) {
+    const b = fakeBridge();
+    assert.equal(standDownIfRevoked({
+      bridge: b, collectorEnabled: v, origin: 'https://home.example',
+    }), false, `${JSON.stringify(v)} was read as revoked`);
+    assert.deepEqual(b.sent, [], `${JSON.stringify(v)} stood the app down`);
+  }
+});
+
+test('outside the app, and through a bridge that throws, it says nothing', () => {
+  assert.equal(standDownIfRevoked({ bridge: null, collectorEnabled: false }), false);
+  assert.equal(standDownIfRevoked(), false);
+  const dead = { postMessage: () => { throw new Error('gone'); } };
+  assert.equal(standDownIfRevoked({ bridge: dead, collectorEnabled: false }), false,
+    'it reported success through a bridge that refused the message');
+});
+
+test('the launch path really is wired to it — not just the module', () => {
+  /*
+   * The same reason collector.test.mjs asserts src/server.ts composes its
+   * three pieces: a tested helper nothing calls is a test that passes while
+   * the phone stays armed. `registerDevice()` is the only function that runs
+   * on every launch, so the call has to be inside it and it has to read the
+   * server's own field.
+   */
+  const app = readFileSync(new URL('../web/assets/app.js', import.meta.url), 'utf8');
+  assert.match(app, /import \{[^}]*standDownIfRevoked[^}]*\} from '\.\/map-view\.js/);
+  /* Comments first. The prose inside registerDevice() explains at length why
+     it does NOT send `want_collector`, so a grep over the raw source reads
+     its own explanation as the thing it forbids. Same reason `CODE` exists
+     at the top of this file. */
+  const code = decomment(app);
+  const reg = code.slice(code.indexOf('async function registerDevice('));
+  const body = reg.slice(0, reg.indexOf('\nasync function '));
+  assert.ok(body.includes('standDownIfRevoked({'),
+    'registerDevice() does not stand a revoked phone down');
+  assert.match(body, /collectorEnabled: r\?\.collector_enabled/,
+    'it stood down on something other than what the server said');
+  // And it must NOT have grown the ability to switch anything ON.
+  assert.ok(!body.includes('want_collector'),
+    'registerDevice() can now mint behind your back');
+  assert.ok(body.includes('apiJson'), 'the slice missed the body entirely');
+});
+
+/* ======================= a collector with no edges says it has no edges === */
+
+test('on, but degraded, is not reported as simply on', () => {
+  const on = (over) => collectorActsHtml(DEVON, stateOf({
+    collector: {
+      shell: shellSays({ has_credential: true, authorization: 'always', ...over }),
+      state: 'on',
+    },
+  }));
+  // The app stood the watches down for this launch: say so, in the outcome.
+  const degraded = on({ geofences: false });
+  assert.match(degraded, /Live location is on\./);
+  assert.match(degraded, /Arrivals and departures may be late\./);
+  // Healthy, and an older app that does not report the key at all, both read
+  // as plainly on — `=== false`, not falsy.
+  for (const over of [{ geofences: true }, {}]) {
+    const html = on(over);
+    assert.match(html, /Live location is on\./);
+    assert.doesNotMatch(html, /may be late/, `${JSON.stringify(over)} was accused of being degraded`);
+  }
+});
+
+/* ===================== the fatal line is behind the breaker, in the app === */
+
+test('THE BREAKER: nothing constructs the monitor without arming the sentinel first', () => {
+  /*
+   * CLMonitor.init raises an NSException, Swift cannot catch an NSException,
+   * and `CLMonitor(_:)` is an `async` initialiser so an Objective-C
+   * @try/@catch shim cannot wrap it either. The construction stays fatal. So
+   * the only thing standing between one crash and the loop that cost Devon a
+   * reboot is the ORDER of three lines, and nothing else in this repo can
+   * check that order: there is no device and no simulator here.
+   *
+   * So it is checked as text. Crude, and it is the only net that runs on
+   * every commit.
+   */
+  const src = decomment(
+    readFileSync(new URL('../ios/Casa/CollectorController.swift', import.meta.url), 'utf8'));
+  const made = src.indexOf('await CLMonitor(name)');
+  const armed = src.indexOf('CollectorGuards.beginMonitorAttempt()');
+  const checked = src.indexOf('CollectorGuards.monitorAttemptUnfinished');
+  const cleared = src.indexOf('CollectorGuards.endMonitorAttempt()');
+  for (const [what, at] of [['construction', made], ['the sentinel', armed],
+    ['the check', checked], ['the clear', cleared]]) {
+    assert.ok(at > 0, `${what} is not in CollectorController.swift at all`);
+  }
+  assert.ok(checked < armed, 'the sentinel is armed before anything checks it');
+  assert.ok(armed < made, 'the monitor is constructed before the sentinel is armed');
+  assert.ok(cleared > made, 'the sentinel is cleared before the construction it guards');
+  // Exactly one construction, still. The guard is worthless if a second path
+  // appears beside it.
+  assert.equal(src.split('await CLMonitor(').length - 1, 1,
+    'a second CLMonitor construction appeared');
+  /*
+   * And the launch counter. Checked STRUCTURALLY, not by comparing two
+   * offsets in the whole file: the first version of this compared
+   * `indexOf('noteLaunch')` with `indexOf('manager.delegate = self')`, which
+   * passed happily when the count was moved into attach() AFTER the delegate,
+   * because a different, earlier occurrence still satisfied the ordering.
+   * Found by provoking it; the weak form is why it is written out like this.
+   *
+   * A count written after the line that kills the process is a count that is
+   * never written, so: exactly one of each, the count inside start()'s own
+   * body, and the delegate NOT in there.
+   */
+  assert.equal(src.split('CollectorGuards.noteLaunch()').length - 1, 1,
+    'the launch is counted in more than one place');
+  assert.equal(src.split('manager.delegate = self').length - 1, 1,
+    'the delegate is assigned in more than one place');
+  const bodyOf = (signature) => {
+    const from = src.indexOf(signature);
+    assert.ok(from > 0, `${signature} is gone`);
+    const rest = src.slice(from + signature.length);
+    const next = rest.search(/\n    (?:private |override )?func /);
+    return next < 0 ? rest : rest.slice(0, next);
+  };
+  const startBody = bodyOf('    func start() {');
+  assert.ok(startBody.includes('CollectorGuards.noteLaunch()'),
+    'start() does not count the launch itself');
+  assert.ok(!startBody.includes('manager.delegate = self'),
+    'the delegate is assigned in start(), ahead of or alongside the count');
+  assert.ok(startBody.indexOf('CollectorGuards.noteLaunch()') < startBody.indexOf('attach()'),
+    'start() attaches before it counts the launch');
+  assert.ok(bodyOf('    private func attach() {').includes('manager.delegate = self'),
+    'the delegate assignment left attach(), so the ordering above proves nothing');
 });
 
 test('an app that already holds one says so, and is not issued another', async () => {

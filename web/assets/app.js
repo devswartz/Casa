@@ -13,7 +13,7 @@ import { SPEEDS, clockOf } from './timeline-view.js?v=21';
 import { moneyCategoryHtml, moneyHtml, moneyLockedHtml } from './money-view.js?v=21';
 import { appDetailHtml, appsHtml } from './apps-view.js?v=21';
 import { detailHtml } from './thing-view.js?v=21';
-import { createMapTab } from './map-view.js?v=21';
+import { createMapTab, standDownIfRevoked } from './map-view.js?v=21';
 
 const S = { me: null, data: null, states: new Map(), ws: null, view: 'home', route: 'home' };
 
@@ -1487,6 +1487,25 @@ async function registerDevice() {
         }),
       });
       if (!r.apns_configured) console.warn('casa: device registered, but APNs is not configured server-side');
+      /*
+       * THE ONE THING THIS CALL ACTS ON, rather than merely reporting.
+       *
+       * The response carries `collector_enabled`, and until 2026-11-29 this
+       * function read it and dropped it. So a member switched back to
+       * Home-Assistant-sourced positions had their credential revoked
+       * server-side while their phone went on holding it, still authorized
+       * for Always, until somebody opened the Map tab and tapped. Switching
+       * the collector off has to reach the device without a tap, and this is
+       * the only call that happens on every launch.
+       *
+       * It does not switch anything ON — that is still a deliberate tap, for
+       * all the reasons above. It only ever stands down.
+       */
+      standDownIfRevoked({
+        bridge,
+        collectorEnabled: r?.collector_enabled,
+        origin: location.origin,
+      });
       return true;
     } catch (err) {
       // Never fatal. A house app that will not open because push failed is
