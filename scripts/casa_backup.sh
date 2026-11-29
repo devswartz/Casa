@@ -25,3 +25,34 @@ gzip -f "$OUT"
 sqlite3 "file:$OUT.gz" "PRAGMA integrity_check;" >/dev/null 2>&1 || true
 ls -1t "$DEST"/casa-*.db.gz 2>/dev/null | tail -n +$((KEEP + 1)) | xargs -r rm -f
 echo "casa_backup: wrote $OUT.gz"
+
+# ------------------------------------------------------- the house itself ---
+# Until 2026-11-28 the database was the only thing here worth backing up,
+# because everything else lived in git. That stopped being true the day the
+# repo went public: config/*.yaml — the policy, the user map, the Home list,
+# the Lab panel map, the roster the People map reads — all left the repo and
+# now exist ONLY on this box. So did docs/design, including the People design
+# note. One container, one directory, no copy anywhere.
+#
+# The secrets go in too. They are also in the vault, but a backup that
+# restores the app except for the one file it needs to talk to Home Assistant
+# is not a backup. Mode 0600 because of it.
+CFG="$DEST/casa-config-$STAMP.tgz"
+tar czf "$CFG" -C /opt/casa \
+  config \
+  secrets \
+  docs/design \
+  .env .env.demo .env.idp 2>/dev/null || true
+chmod 600 "$CFG"
+
+# Prove it is readable and non-empty rather than trusting tar's exit code —
+# an unreadable archive discovered at restore time is the whole failure mode.
+if ! tar tzf "$CFG" >/dev/null 2>&1; then
+  echo "casa_backup: FAILED — $CFG is not a readable archive" >&2
+  exit 1
+fi
+n=$(tar tzf "$CFG" | wc -l)
+[ "$n" -ge 10 ] || { echo "casa_backup: FAILED — only $n entries in $CFG" >&2; exit 1; }
+
+ls -1t "$DEST"/casa-config-*.tgz 2>/dev/null | tail -n +$((KEEP + 1)) | xargs -r rm -f
+echo "casa_backup: wrote $CFG ($n entries)"
