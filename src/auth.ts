@@ -11,7 +11,17 @@ export interface Principal {
   /** Whatever the IdP reported about *how* they authenticated. Recorded for
    *  the audit log; deliberately NOT used as the step-up gate — see below. */
   amr: string[];
-  via: 'oidc' | 'dev' | 'demo';
+  via: 'oidc' | 'dev' | 'demo' | 'device';
+  /**
+   * Present ONLY on a device credential, and it narrows rather than widens.
+   *
+   * A principal carrying scopes is refused every URL but the ones its scope
+   * names — see `denyScoped()` in src/devicecreds.ts, which the preHandler
+   * hook applies at the edge. A session principal has no `scopes` field at
+   * all, so nothing here can be read as granting anything: the only code that
+   * looks at it is code that denies.
+   */
+  scopes?: string[];
 }
 
 export class AuthError extends Error {

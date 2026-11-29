@@ -14,6 +14,7 @@ import { warmAllThumbs } from './archive.js';
 import { Push } from './push.js';
 import { Chat } from './chat.js';
 import { People, loadPeople } from './people.js';
+import { CRED_PREFIX, DeviceCreds, denyScoped, devicePrincipal } from './devicecreds.js';
 import { serveStatic } from './static.js';
 
 const policy = loadPolicy();
@@ -42,6 +43,13 @@ const app = Fastify({
 const ha = new HaClient(env.haUrl, env.haToken, (m) => app.log.info(m), env.fixtureFile);
 const push = new Push(env.dataDir);
 const chat = new Chat(env.dataDir);
+/*
+ * The collector's credentials. Its own table in the same casa.db, and the
+ * only thing in this process that can mint one is POST /api/v1/devices,
+ * inside an authenticated session, for a member whose roster entry says
+ * `collector: casa`. See src/devicecreds.ts for what it may reach.
+ */
+const creds = new DeviceCreds(env.dataDir);
 /*
  * Location history. Constructed here and started below, after ha.start().
  *
@@ -349,8 +357,18 @@ app.post('/auth/logout', async (req, reply) => {
 });
 
 /**
- * Cookie first, bearer second. The cookie is how a person uses the app; the
- * bearer is how the iOS shell, the verification script and dev tokens do.
+ * Cookie first, device credential second, bearer token last.
+ *
+ * The cookie is how a person uses the app; the token is how the verification
+ * script and dev tokens do. The middle tier is casa's own location collector,
+ * and it is NOT a session: `casa1.<id>.<secret>` resolves against
+ * `device_creds` into a principal that is refused every URL but
+ * `POST /api/v1/ingest/location` by the hook below, carries `stepUpAt: null`
+ * so it can never step up, and carries a role no policy defines so every
+ * surface and entity check denies it anyway.
+ *
+ * It is checked BEFORE `verifyToken` because it is not a JWT and would fail
+ * there with a misleading "malformed token".
  */
 async function principalFor(req: any): Promise<Principal> {
   const sid = readCookie(req.headers.cookie, SID);
@@ -370,7 +388,27 @@ async function principalFor(req: any): Promise<Principal> {
       };
     }
   }
-  return verifyToken(bearerFrom(req.headers as any), users);
+  const bearer = bearerFrom(req.headers as any);
+  if (bearer.startsWith(CRED_PREFIX)) {
+    const cred = creds.resolve(bearer);
+    if (!cred) throw new AuthError('device credential rejected');
+    return devicePrincipal(cred);
+  }
+  return verifyToken(bearer, users);
+}
+
+/**
+ * One audit line per credential per hour for a denial. See its use below.
+ *
+ * In memory, like every other damper in this app: a restart forgetting it
+ * costs one extra line.
+ */
+const scopedDenials = new Map<string, number>();
+function noteScopedDenial(sub: string, nowMs = Date.now()): boolean {
+  const last = scopedDenials.get(sub) ?? 0;
+  if (nowMs - last < 3_600_000) return false;
+  scopedDenials.set(sub, nowMs);
+  return true;
 }
 
 app.addHook('preHandler', async (req, reply) => {
@@ -385,6 +423,44 @@ app.addHook('preHandler', async (req, reply) => {
   if (req.url.startsWith('/api/v1/public/')) return;
   try {
     req.principal = await principalFor(req);
+    /*
+     * DENY-BY-DEFAULT AT THE EDGE, for a scoped principal.
+     *
+     * casa's collector credential may reach exactly one URL. The check is
+     * here, once, rather than as a reminder in each route somebody forgets:
+     * a scoped principal never reaches `gate()`, the WebSocket handler,
+     * `/api/v1/action` or `/api/v1/me`. It is a positive match on method AND
+     * path — not a prefix test — so `/api/v1/ingest/location/../people`
+     * cannot pass whatever a proxy did to the URL first.
+     *
+     * 404, like every other refusal in this app: a 403 would confirm the
+     * route exists.
+     */
+    if (denyScoped(req.principal, req.method, req.url)) {
+      req.log.warn(
+        { user: req.principal.user, sub: req.principal.sub },
+        'scoped credential refused a url outside its allowlist',
+      );
+      /*
+       * Audited ONCE AN HOUR per credential, not once per request.
+       *
+       * A scoped credential reaching anything but its one URL is a real
+       * event and belongs in the record. Its REPETITIONS do not: the premise
+       * of this whole design is that the credential may leak, and something
+       * hammering a denied URL would otherwise write an audit row per
+       * request and push every real event out of the last-100 window the
+       * audit view reads. The warn above carries every one of them.
+       */
+      if (noteScopedDenial(req.principal.sub)) {
+        audit.log({
+          user: req.principal.user, role: req.principal.role,
+          device: req.principal.device, source: 'ui',
+          method: `${req.method} ${req.url.split('?')[0]}`,
+          decision: 'deny', reason: 'device credential is scoped to location ingest',
+        });
+      }
+      return notFound(reply);
+    }
     // A cookie is sent by the browser on any navigation, so a state-changing
     // request has to prove it came from this app's own code. SameSite=Lax
     // already blocks cross-site POSTs; this is the second lock, and it costs
@@ -555,7 +631,7 @@ app.get<{ Querystring: { limit?: string; user?: string; decision?: string } }>(
   },
 );
 
-registerRoutes(app, { policy, audit, ha, push, chat, people });
+registerRoutes(app, { policy, audit, ha, push, chat, people, creds });
 
 // The web UI is served from this same origin: one origin means no CORS, and
 // the browser's token never has to cross one.

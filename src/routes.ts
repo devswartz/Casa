@@ -15,7 +15,11 @@ import { appDetail, appsOverview } from './apps.js';
 import { signedPath, signedUrl, verify } from './sign.js';
 import { climateDetail, vacuumDetail } from './thing.js';
 import { archiveClips, archiveDays, archivePath, sendArchiveFile, thumbPath, warmThumbs } from './archive.js';
-import { TRACK_MAX, type People, type PersonLive, type Place } from './people.js';
+import {
+  FUTURE_TOLERANCE_MS, IngestLimiter, RejectedFixes, TRACK_MAX, collectsForCasa,
+  implausibleFix, isIngestFault, type People, type PersonLive, type Place,
+} from './people.js';
+import { DEVICE_SCOPE, type DeviceCreds } from './devicecreds.js';
 import { getTile, parseTile } from './tiles.js';
 import { iconFor } from './icons.js';
 
@@ -26,6 +30,7 @@ export interface Deps {
   push: Push;
   chat: Chat;
   people: People;
+  creds: DeviceCreds;
 }
 
 /** Reads are denied as 404 so a refusal never confirms that something exists. */
@@ -63,8 +68,27 @@ function supportsColour(attrs: Record<string, unknown> | undefined): boolean {
 }
 
 export function registerRoutes(app: FastifyInstance, deps: Deps): void {
-  const { policy, audit, ha, push, chat, people } = deps;
+  const { policy, audit, ha, push, chat, people, creds } = deps;
   const featured = new Set(loadFeatured());
+  /*
+   * The collector's two in-memory ledgers. In memory for the same reason
+   * `surfaceGrants` above is: a restart forgetting them is the right failure
+   * direction, and neither is worth a table and a migration for a number
+   * that is meaningless a day later.
+   *
+   *   · how many requests each principal has made, so a retry loop on a
+   *     long-lived credential cannot write unboundedly (there was no rate
+   *     limiting anywhere in casa before the Map tab's `Ask`);
+   *   · how many fixes were REFUSED, per person, over the last day — the
+   *     number GET /api/v1/people puts on the wire and the Map tab's fault
+   *     bar renders, because a filter nobody can see is a paper-over.
+   *
+   * Per instance rather than per module: there is exactly one of these in a
+   * server, and two instances in one process (a self-test) must not be able
+   * to see each other's counts.
+   */
+  const ingestLimit = new IngestLimiter();
+  const refusedFixes = new RejectedFixes();
   const who = (req: any) => req.principal as Principal;
 
   const gate = (req: any, reply: any, surface: string): Principal | null => {
@@ -508,19 +532,126 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
   );
 
   // ------------------------------------------------------------- devices ---
-  app.post<{ Body: { token?: string; name?: string } }>('/api/v1/devices', async (req, reply) => {
+  /*
+   * One phone, two credentials, and they are deliberately not the same row.
+   *
+   *   · the APNs token (`push.devices`), which Apple rotates under you;
+   *   · casa's own collector credential (`device_creds`), which the native
+   *     shell sends as a bearer from a background launch.
+   *
+   * `registerDevice()` in web/assets/app.js calls this on every foreground,
+   * so everything here has to be idempotent: the push row upserts on the
+   * token, and minting revokes the credential it replaces rather than adding
+   * a second one.
+   *
+   * THE COLLECTOR SHIPS DARK. A credential is minted only when the caller's
+   * own roster entry says `collector: casa`, so a build on a phone whose
+   * member has not been switched on is inert — it never asks for background
+   * location and never starts a location API — and the switch is one line of
+   * config plus a restart, with no build and no App Store in the loop. A
+   * reviewer on the demo instance maps to no person at all and so can never
+   * be minted one.
+   */
+  app.post<{ Body: { token?: string; name?: string; want_collector?: boolean } }>(
+    '/api/v1/devices',
+    async (req, reply) => {
+      const p = who(req);
+      const token = String(req.body?.token ?? '');
+      const wantCollector = req.body?.want_collector === true;
+      const name = req.body?.name ? String(req.body.name).slice(0, 80) : null;
+      const hasToken = /^[0-9a-fA-F]{64,200}$/.test(token);
+      /* A phone that declined notifications still has to be able to enrol a
+         collector, so the token is only required when that is all this call
+         is for. A malformed token is still a 400 either way: silently
+         ignoring it would register push for nothing and look like success. */
+      if (!hasToken && (!wantCollector || token !== '')) {
+        return reply.code(400).send({ error: 'a hex APNs device token is required' });
+      }
+      if (hasToken) push.register(p.user, token, name ?? undefined);
+
+      const me = people.list().find((c) => c.key === p.user);
+      const enabled = collectsForCasa(me);
+      let minted: { id: string; secret: string; expires: number } | null = null;
+      if (wantCollector && enabled) {
+        minted = creds.mint({ user: p.user, name, apnsToken: hasToken ? token : null });
+      } else if (!enabled) {
+        /*
+         * Switching a member back to `collector: ha` has to STOP THE PHONE
+         * POSTING, not merely stop issuing new credentials — so the next
+         * foreground after the roster changes kills what it is holding. A
+         * member who was never switched on has nothing to revoke and this
+         * costs one no-op UPDATE.
+         */
+        const gone = creds.revokeAllFor(p.user);
+        if (gone > 0) {
+          audit.log({
+            user: p.user, role: p.role, device: p.device, source: 'ui',
+            method: 'POST /api/v1/devices', target: 'collector',
+            decision: 'allow', reason: `revoked ${gone} collector credential(s): not a casa collector`,
+          });
+        }
+      }
+
+      audit.log({
+        user: p.user, role: p.role, device: p.device, source: 'ui',
+        method: 'POST /api/v1/devices', decision: 'allow',
+        params: {
+          name, push: hasToken, want_collector: wantCollector,
+          collector_enabled: enabled, minted: minted !== null,
+        },
+      });
+      return {
+        ok: true,
+        apns_configured: push.configured(),
+        /* The server decides, and says so plainly: the shell stands down on
+           false rather than guessing from a missing credential. */
+        collector_enabled: enabled,
+        /*
+         * THE PLAINTEXT, ONCE. Only ever in this response — the table holds
+         * sha256(secret) and nothing can read it back out.
+         *
+         * `credential` is the WHOLE `casa1.<id>.<secret>` string, named as
+         * the bridge contract names it (ios/COLLECTOR.md §3), so the page
+         * passes it straight through to the shell and never has to assemble
+         * a secret itself. Omitted, not null, when nothing was minted: the
+         * contract reads an absent `credential` as "nothing new, keep what
+         * you have", and the shell leaves its Keychain item alone.
+         */
+        ...(minted
+          ? { collector: { id: minted.id, credential: minted.secret, expires: minted.expires } }
+          : {}),
+      };
+    },
+  );
+
+  /** This user's own collector credentials. Ids and times, never a secret. */
+  app.get('/api/v1/devices', async (req) => {
     const p = who(req);
-    const token = String(req.body?.token ?? '');
-    if (!/^[0-9a-fA-F]{64,200}$/.test(token)) {
-      return reply.code(400).send({ error: 'a hex APNs device token is required' });
-    }
-    push.register(p.user, token, req.body?.name);
+    const me = people.list().find((c) => c.key === p.user);
+    return {
+      apns_configured: push.configured(),
+      collector_enabled: collectsForCasa(me),
+      devices: creds.list(p.user).map((c) => ({
+        id: c.id, name: c.name, scope: c.scope,
+        created: c.created, last_seen: c.last_seen, expires: c.expires,
+      })),
+    };
+  });
+
+  /** Revoke one phone's collector credential. Only ever your own. */
+  app.delete<{ Params: { id: string } }>('/api/v1/devices/:id', async (req, reply) => {
+    const p = who(req);
+    const id = String(req.params.id ?? '');
+    const gone = /^[0-9a-f]{16}$/.test(id) && creds.revoke(id, p.user);
     audit.log({
       user: p.user, role: p.role, device: p.device, source: 'ui',
-      method: 'POST /api/v1/devices', decision: 'allow',
-      params: { name: req.body?.name ?? null },
+      method: 'DELETE /api/v1/devices/:id', target: `device ${id}`,
+      decision: gone ? 'allow' : 'deny',
+      reason: gone ? 'collector credential revoked' : 'no such credential for this user',
     });
-    return { ok: true, apns_configured: push.configured() };
+    // Somebody else's id is the same answer as a made-up one.
+    if (!gone) return notFound(reply);
+    return { ok: true, id };
   });
 
   // ---------------------------------------------------------------- chat ---
@@ -906,10 +1037,25 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
   app.get('/api/v1/people', async (req, reply) => {
     const p = gate(req, reply, 'people');
     if (!p) return;
+    const rows = peopleFor(p, people.live());
+    /*
+     * Refused fixes travel WITH the map, so the tab that draws the pins is
+     * the tab that says when casa threw a reading away. Narrowed to the
+     * people this caller may see, by the same rule the pins are: a count
+     * attributed to a member you cannot see is still a fact about them.
+     */
+    const seen = new Set(rows.map((x) => x.key));
+    const all = refusedFixes.summary();
+    const mine = all.people.filter((x) => seen.has(x.key));
     return {
       asof_ms: Date.now(),
       stale_sec: env.locationStaleSec,
-      people: peopleFor(p, people.live()),
+      people: rows,
+      refused: {
+        since_ms: all.since_ms,
+        total: mine.reduce((n, x) => n + x.count, 0),
+        people: mine,
+      },
     };
   });
 
@@ -1201,10 +1347,6 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
    * same reason: provenance a caller can choose is not provenance.
    */
   const INGEST_MAX_POINTS = 200;
-  /** A phone's clock can be minutes out, and a point from a flight crosses
-   *  zones; a day of slack covers both. Anything beyond it is a broken clock,
-   *  and a fix dated next week would sit at the top of the timeline forever. */
-  const INGEST_FUTURE_MS = 24 * 3_600_000;
   /** Older than this is a backfill, not a report. `CASA_LOCATION_BACKFILL_DAYS`
    *  is the sanctioned path for history, and it reads HA's recorder directly. */
   const INGEST_PAST_MS = 30 * 86_400_000;
@@ -1240,8 +1382,58 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
     v === undefined || v === null || v === '' || !Number.isFinite(Number(v)) ? null : Number(v);
 
   app.post<{ Body: any }>('/api/v1/ingest/location', async (req, reply) => {
-    const p = gate(req, reply, 'people');
+    /*
+     * TWO KINDS OF CALLER, ONE IDENTITY RULE.
+     *
+     * A session (a person, or the verification script) is gated on the
+     * `people` surface as before. casa's own collector arrives with a device
+     * credential instead, and a scoped principal has a role no policy
+     * defines, so `gate()` would deny it — correctly, but for the wrong
+     * reason. The allowlist in the preHandler hook is what admits it, and it
+     * admits it to exactly this URL; by the time we are here, a scoped
+     * principal has already proved it is allowed to be here.
+     *
+     * What does NOT change is where the person comes from. A session's
+     * person is its user; a credential's person is the user recorded in
+     * `device_creds` when it was minted, server-side. Neither is in the
+     * request, and the body's `person` field is still ignored outright.
+     */
+    const scoped = (req as any).principal?.scopes?.includes(DEVICE_SCOPE) === true;
+    const p = scoped ? who(req) : gate(req, reply, 'people');
     if (!p) return;
+
+    /*
+     * RATE LIMIT, KEYED PER PRINCIPAL, BEFORE ANYTHING ELSE IS READ.
+     *
+     * casa had no rate limiting anywhere until the Map tab's `Ask`. With a
+     * long-lived credential whose whole job is to POST on a timer, a client
+     * stuck in a retry loop can write unboundedly and grow the database with
+     * nothing noticing. Per principal so one phone's storm cannot throttle
+     * the Home Assistant path for the two members who are still on it.
+     *
+     * The slot is consumed for every request that gets this far, including
+     * one that goes on to 404 or 400: a loop that is refused for some other
+     * reason is exactly the loop this is for. 429 with `Retry-After`, and the
+     * client's rule is to KEEP THE POINTS and back off — never to drop a
+     * batch.
+     */
+    const limitKey = scoped ? p.sub : `user:${p.user}`;
+    const rate = ingestLimit.check(limitKey);
+    if (!rate.ok) {
+      req.log.warn(
+        { user: p.user, via: p.via, used: ingestLimit.usedThisWindow(limitKey) },
+        'ingest rate limited',
+      );
+      return reply
+        .code(429)
+        .header('retry-after', String(rate.retry_after_sec))
+        .send({
+          error: 'rate_limited',
+          retry_after_sec: rate.retry_after_sec,
+          next_allowed_ms: rate.next_allowed_ms,
+        });
+    }
+    ingestLimit.took(limitKey);
 
     /*
      * Session → person. casa's user names and people.yaml's keys are the same
@@ -1282,6 +1474,13 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
     }
 
     const now = Date.now();
+    /*
+     * The newest point we already hold, carried forward through the batch so
+     * each fix is judged against the one before it rather than against the
+     * state of the table when the request started. `implausibleFix` needs a
+     * predecessor and a batch supplies its own after the first point.
+     */
+    let prev = people.lastPoint(me.key);
     const results = raw.map((pt) => {
       const lat = Number(pt?.lat);
       const lon = Number(pt?.lon);
@@ -1293,8 +1492,31 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
       }
       const ts = ingestTsOf(pt);
       if (ts === null) return { stored: false, place_id: null, reason: 'missing_timestamp' };
-      if (ts > now + INGEST_FUTURE_MS) return { stored: false, place_id: null, reason: 'timestamp_in_future' };
+      /*
+       * THE STORE'S future bound, imported rather than restated here.
+       *
+       * This route carried its own `INGEST_FUTURE_MS` of 24 hours while
+       * `people.ingest()` refused anything past five minutes, so every point
+       * in between passed the route and was refused by the store: the
+       * route's bound was unreachable, and its justification (a flight
+       * crossing time zones) was wrong anyway, because these are epoch
+       * timestamps and crossing a zone does not change an epoch. One number,
+       * defined beside the refusal it mirrors.
+       */
+      if (ts > now + FUTURE_TOLERANCE_MS) return { stored: false, place_id: null, reason: 'timestamp_in_future' };
       if (ts < now - INGEST_PAST_MS) return { stored: false, place_id: null, reason: 'timestamp_too_old' };
+      const accuracy = ingestNum(pt?.accuracy);
+      /*
+       * IMPLAUSIBLE FIXES ARE REFUSED, NOT SMOOTHED.
+       *
+       * A fix that cannot be reached from the previous one, a 10 km accuracy
+       * circle, or 0,0 — none of these is a position, and storing one means
+       * the map asserts it and the derivation walks through it. Every refusal
+       * is counted below, which is the half that makes this a filter rather
+       * than a paper-over.
+       */
+      const bad = implausibleFix(prev, { ts, lat, lon, accuracy });
+      if (bad) return { stored: false, place_id: null, reason: bad };
       // One bad reading does not fail the batch: an offline phone's upload is
       // the one thing that must not be all-or-nothing.
       const out = people.ingest({
@@ -1302,18 +1524,42 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
         ts_ms: ts,
         lat,
         lon,
-        accuracy: ingestNum(pt?.accuracy),
+        accuracy,
         speed: ingestNum(pt?.speed),
         course: ingestNum(pt?.course),
         battery: ingestNum(pt?.battery) === null ? null : Math.round(Number(pt.battery)),
         source: 'casa:ios',
       });
+      // Only a point that is now IN the store becomes the next predecessor.
+      // A throttled fix is a real reading that was simply not worth a row, so
+      // it counts too; a refused one must not, or one bad coordinate would
+      // make every honest fix after it look like a teleport.
+      if (out.stored || out.reason === 'throttled') {
+        if (!prev || ts >= prev.ts) prev = { ts, lat, lon, accuracy };
+      }
       return out.reason
         ? { stored: out.stored, place_id: out.place_id, reason: out.reason }
         : { stored: out.stored, place_id: out.place_id };
     });
 
     const stored = results.filter((r) => r.stored).length;
+    /*
+     * EVERY REFUSED FIX IS COUNTED AND REACHES THE SCREEN.
+     *
+     * Devon's standing rule: "I would rather they not fire if there's an
+     * issue so that we could see issues with the system." A silent filter is
+     * a paper-over — the trail looks fine, the phone looks fine, and nobody
+     * learns that a clock is wrong. `refusedFixes` keeps a rolling day per
+     * person and `GET /api/v1/people` puts it on the wire, where the Map
+     * tab's fault bar says so in words.
+     *
+     * `throttled` and `duplicate` are dropped inside `note()`: they are the
+     * normal case for a phone that reports constantly, and counting them
+     * would leave the bar amber for ever, which is how an alarm stops
+     * meaning anything.
+     */
+    for (const r of results) refusedFixes.note(me.key, r.reason ?? '');
+    const refused = results.filter((r) => isIngestFault(r.reason)).length;
     /*
      * Routine ingest is NOT audited.
      *
@@ -1323,16 +1569,25 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
      * unusual is still recorded, and the points themselves are the record of
      * what was written.
      */
-    if (stored < results.length) {
-      const reasons = [...new Set(results.filter((r) => !r.stored).map((r) => r.reason ?? 'rejected'))];
+    /*
+     * ...and a FAULT is: this line used to fire whenever `stored` was short
+     * of `received`, which was fine while nothing called this route and
+     * floods the log the moment something does. A phone draining a backlog
+     * re-sends points it already sent and a parked phone reports the same
+     * place over and over, so `duplicate` and `throttled` are the normal
+     * case, and a line per batch about them would push every real event out
+     * of the last-100 window the audit view reads.
+     */
+    if (refused > 0) {
+      const reasons = [...new Set(results.map((r) => r.reason).filter(isIngestFault))];
       audit.log({
         user: p.user, role: p.role, device: p.device, source: 'ui',
         method: 'POST /api/v1/ingest/location', target: me.key,
-        params: { received: results.length, stored, reasons }, decision: 'deny',
-        reason: `${results.length - stored} of ${results.length} points rejected`,
+        params: { received: results.length, stored, refused, reasons }, decision: 'deny',
+        reason: `${refused} of ${results.length} points refused`,
       });
     }
-    return { person: me.key, received: results.length, stored, results };
+    return { person: me.key, received: results.length, stored, refused, results };
   });
 
   // -------------------------------------------------------------- tiles ----

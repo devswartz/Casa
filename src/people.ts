@@ -72,8 +72,32 @@ export interface PersonConfig {
    * asked, and the UI offers no button and no sentence about the missing one.
    */
   locate?: string | null;
+  /**
+   * Where this member's position comes from: `ha` (default) or `casa`.
+   *
+   * THE SWITCH THAT SHIPS THE COLLECTOR DARK. `POST /api/v1/devices` refuses
+   * to mint a collector credential unless this says `casa`, so a build on a
+   * phone whose member has not been switched on cannot enrol, never asks for
+   * background location and never starts a location API. Day one is Devon
+   * only; Vida and Miley keep Home-Assistant-sourced positions and get no
+   * second enrolment path.
+   *
+   * Validated in `loadPeople()` rather than merely read: unknown fields are
+   * ignored by the loader, so `collector: cassa` would pass the image build,
+   * the member would silently never switch, and the symptom would be "the app
+   * isn't reporting" — an absence read as a pass.
+   */
+  collector?: 'ha' | 'casa' | null;
   visible_to: string[];
 }
+
+/** The two values `collector` may take. Absent means `ha`. */
+export const COLLECTORS = ['ha', 'casa'] as const;
+export type Collector = (typeof COLLECTORS)[number];
+
+/** True when this member's own phone is allowed to be the collector. */
+export const collectsForCasa = (c: PersonConfig | undefined): boolean =>
+  c?.collector === 'casa';
 
 export interface Place {
   id: string;
@@ -230,8 +254,15 @@ const VISIT_GAP_MS = 2 * 60 * 60 * 1000;
  * position as fresh because `now - last.ts` was negative. Five minutes covers
  * ordinary clock skew between a phone and this container; past that the
  * timestamp is wrong and the point is refused rather than stored.
+ *
+ * EXPORTED because the ingest route needs the same number, and for a while it
+ * had a different one: the route allowed 24 hours, the store 5 minutes, so
+ * every point in between passed the route and was refused by the store and
+ * the route's own bound was unreachable dead code. The comment justifying the
+ * day was wrong too — these are epoch timestamps, and crossing a time zone
+ * does not change an epoch. One number, in one place, with one reason.
  */
-const FUTURE_TOLERANCE_MS = 5 * 60 * 1000;
+export const FUTURE_TOLERANCE_MS = 5 * 60 * 1000;
 
 /** `track()` and the timeline never hand the browser more than this. */
 export const TRACK_MAX = 5000;
@@ -560,6 +591,202 @@ export class LocateLimiter {
   }
 }
 
+/* ------------------------------------------- casa's own collector: the door -
+ *
+ * Three pieces, all pure or in-memory, all exercised directly by the
+ * self-tests: what counts as an implausible fix, how many requests one
+ * credential may make, and the count of everything that was refused.
+ *
+ * They are separate from the `location*` throttle above on purpose. That one
+ * is process-global and also governs the Home Assistant path for the two
+ * household members who are not collecting; these only ever see a point that
+ * arrived on /api/v1/ingest/location.
+ */
+
+/**
+ * Is this fix impossible, given the one before it?
+ *
+ * Returns the reason, or null when the fix is plausible. Three refusals, each
+ * for a fix that is not a position rather than one that is merely coarse:
+ *
+ *  · `null_island` — 0,0. `fixOf()` already refuses it on the HA path,
+ *    because `{latitude: null, longitude: 5}` once arrived as a point in the
+ *    Gulf of Guinea and anchored a trail and a distance-from-home.
+ *  · `bad_accuracy` — negative, or a radius so large the fix names a county.
+ *    Distinct from `locationPlaceAccuracyMax`, which keeps a coarse fix and
+ *    only forbids it to change which place somebody is at.
+ *  · `implausible_speed` — further from the previous fix than anything can
+ *    travel in the time between them. This is the one that catches a cached
+ *    fix from last week stamped `now`, or a transposed coordinate.
+ *
+ * TWO GUARDS KEEP THE SPEED TEST FROM FIRING ON NOISE, and both matter more
+ * than the speed limit itself. It is only applied when the pair is more than
+ * a kilometre apart — 50 m of jitter between two fixes 100 ms apart is
+ * 1800 km/h and is not a teleport — and a sub-second interval is judged as
+ * one second rather than dividing by something near zero. An out-of-order or
+ * same-instant pair is not judged at all: those are stored-but-derive-nothing
+ * by design, and refusing them here would drop a retried point.
+ */
+export function implausibleFix(
+  prev: { ts: number; lat: number; lon: number } | null,
+  next: { ts: number; lat: number; lon: number; accuracy?: number | null },
+  maxKmh = env.ingestMaxKmh,
+  maxAccuracyM = env.ingestMaxAccuracyM,
+): string | null {
+  if (next.lat === 0 && next.lon === 0) return 'null_island';
+  const acc = next.accuracy;
+  if (acc !== undefined && acc !== null && Number.isFinite(acc)
+    && (acc < 0 || acc > maxAccuracyM)) return 'bad_accuracy';
+  if (!prev) return null;
+  const dt = next.ts - prev.ts;
+  if (dt <= 0) return null;
+  const metres = haversineM(prev.lat, prev.lon, next.lat, next.lon);
+  if (metres <= 1000) return null;
+  const kmh = (metres / 1000) / (Math.max(dt, 1000) / 3_600_000);
+  return kmh > maxKmh ? 'implausible_speed' : null;
+}
+
+/**
+ * Refusals that are ROUTINE and must never be counted as faults.
+ *
+ * A parked phone reports constantly and most of those points are the same
+ * point, so `throttled` and `duplicate` are the normal case — counting them
+ * would put an amber bar on the Map tab permanently, which is the failure
+ * mode of every alarm nobody can clear. Everything else is a fault by
+ * default, including a reason added later: a new refusal nobody counted is
+ * exactly the silent filter this counter exists to prevent.
+ */
+export const INGEST_ROUTINE: ReadonlySet<string> = new Set(['throttled', 'duplicate']);
+
+/** True when this refusal means a reading was WRONG, not merely redundant. */
+export const isIngestFault = (reason: string | undefined | null): boolean =>
+  typeof reason === 'string' && reason !== '' && !INGEST_ROUTINE.has(reason);
+
+export interface RefusalSummary {
+  /** The start of the window these counts cover. */
+  since_ms: number;
+  /** Refused points in the window, across everybody. */
+  total: number;
+  people: Array<{
+    key: string;
+    count: number;
+    last_ms: number;
+    /** reason → how many, so the bar can be explained without the log. */
+    reasons: Record<string, number>;
+  }>;
+}
+
+/**
+ * EVERY REFUSED FIX IS COUNTED, AND THE COUNT IS PUT ON THE SCREEN.
+ *
+ * Devon's standing rule, not a nicety: "I would rather they not fire if
+ * there's an issue so that we could see issues with the system." A filter
+ * that silently drops bad points is a paper-over — the trail looks fine and
+ * the phone looks fine and nobody learns that a clock is wrong or that a
+ * build is sending coordinates it should not. So the ingest door refuses,
+ * counts, and the Map tab's fault bar says so.
+ *
+ * In memory, like `LocateLimiter` and `surfaceGrants`: a restart forgetting is
+ * the right failure direction for a number that is about the last day, and
+ * persisting it would mean a schema and a migration for something meaningless
+ * a day later. Capped per person so a client stuck in a loop cannot grow it.
+ */
+export class RejectedFixes {
+  private readonly log = new Map<string, Array<{ ts: number; reason: string }>>();
+
+  constructor(
+    private readonly windowMs = env.ingestFaultWindowSec * 1000,
+    private readonly cap = 1000,
+  ) {}
+
+  /** Record one refused point. Routine refusals are dropped here, once. */
+  note(person: string, reason: string, nowMs = Date.now()): void {
+    if (!isIngestFault(reason)) return;
+    const kept = (this.log.get(person) ?? []).filter((r) => nowMs - r.ts < this.windowMs);
+    kept.push({ ts: nowMs, reason });
+    this.log.set(person, kept.length > this.cap ? kept.slice(-this.cap) : kept);
+  }
+
+  /** What to put on the wire. Empty `people` means nothing was refused. */
+  summary(nowMs = Date.now()): RefusalSummary {
+    const people: RefusalSummary['people'] = [];
+    let total = 0;
+    for (const [key, rows] of this.log) {
+      const kept = rows.filter((r) => nowMs - r.ts < this.windowMs);
+      if (kept.length === 0) { this.log.delete(key); continue; }
+      this.log.set(key, kept);
+      const reasons: Record<string, number> = {};
+      for (const r of kept) reasons[r.reason] = (reasons[r.reason] ?? 0) + 1;
+      people.push({
+        key, count: kept.length, last_ms: kept[kept.length - 1]!.ts, reasons,
+      });
+      total += kept.length;
+    }
+    people.sort((a, b) => b.count - a.count || a.key.localeCompare(b.key));
+    return { since_ms: nowMs - this.windowMs, total, people };
+  }
+}
+
+export interface RateVerdict {
+  ok: boolean;
+  /** Seconds to wait, for the `Retry-After` header. Always at least 1. */
+  retry_after_sec: number;
+  next_allowed_ms: number;
+}
+
+/**
+ * The ingest route's rate limit. casa had none before the Map tab's `Ask`.
+ *
+ * Shaped after `LocateLimiter` deliberately — one house pattern for this, not
+ * two — but it answers a different question. That one damps a human thumb;
+ * this one bounds a long-lived credential whose whole job is to POST on a
+ * timer. A client stuck in a retry loop can otherwise write unboundedly and
+ * grow the database with nothing noticing.
+ *
+ * A rolling window, not a bucket that empties: the next slot is when the
+ * oldest request in the window falls out of it, so a client that backs off
+ * once is not punished for an hour.
+ *
+ * KEYED PER PRINCIPAL. During the dual-run period a retry storm on Devon's
+ * phone must not be able to stop ingest for anybody else.
+ */
+export class IngestLimiter {
+  private readonly hits = new Map<string, number[]>();
+
+  constructor(
+    private readonly max = env.ingestMaxPerWindow,
+    private readonly windowSec = env.ingestWindowSec,
+  ) {}
+
+  /** May this principal post right now? Does NOT consume the slot. */
+  check(key: string, nowMs = Date.now()): RateVerdict {
+    const windowMs = this.windowSec * 1000;
+    const recent = (this.hits.get(key) ?? []).filter((t) => nowMs - t < windowMs);
+    if (recent.length < this.max) {
+      return { ok: true, retry_after_sec: 0, next_allowed_ms: nowMs };
+    }
+    const next = (recent[0] ?? nowMs) + windowMs;
+    return {
+      ok: false,
+      retry_after_sec: Math.max(1, Math.ceil((next - nowMs) / 1000)),
+      next_allowed_ms: next,
+    };
+  }
+
+  /** Record a request that was actually served. */
+  took(key: string, nowMs = Date.now()): void {
+    const windowMs = this.windowSec * 1000;
+    const recent = (this.hits.get(key) ?? []).filter((t) => nowMs - t < windowMs);
+    recent.push(nowMs);
+    this.hits.set(key, recent);
+  }
+
+  /** How much of this principal's allowance is spent. For the log. */
+  usedThisWindow(key: string, nowMs = Date.now()): number {
+    return (this.hits.get(key) ?? []).filter((t) => nowMs - t < this.windowSec * 1000).length;
+  }
+}
+
 /** Slug for a place id: 'The Gym' → 'the-gym'. */
 function slug(name: string): string {
   const s = name.normalize('NFKD').replace(/[̀-ͯ]/g, '')
@@ -676,6 +903,13 @@ export function loadPeople(path = env.peoplePath): PersonConfig[] {
        notify service, spelled exactly. */
     if (p?.locate !== undefined && p.locate !== null && !locateServiceOk(p.locate)) {
       problems.push(`${where}: locate must be a ${LOCATE_SERVICE_PREFIX}* service, or null`);
+    }
+    /* A typo here must fail the boot, not switch nothing on quietly. The
+       loader ignores unknown fields, so `collector: cassa` would otherwise
+       build, deploy, and present as "the app isn't reporting". */
+    if (p?.collector !== undefined && p.collector !== null
+      && !(COLLECTORS as readonly string[]).includes(p.collector)) {
+      problems.push(`${where}: collector must be ${COLLECTORS.join(' or ')}, or null`);
     }
   }
   if (problems.length) {
@@ -1599,7 +1833,7 @@ export class People {
 
     // An ordinary place change — unless the stay being closed was too short to
     // have been a stay at all.
-    if (this.foldNoise(st, person, placeId, ts)) return;
+    if (this.foldNoise(st, person, placeId, ts, lat, lon, source)) return;
     const from = this.closeOpen(st, ts);
     this.openVisit(st, person, placeId, from, lat, lon, source, false);
   }
@@ -1644,14 +1878,55 @@ export class People {
    * Hysteresis stops most boundary flapping, but not all of it: a fix with
    * good reported accuracy can still land a few hundred metres out, and that
    * single point would otherwise split a two-hour stay at home into
-   * home / 40-seconds-away / home. If the stay being closed is shorter than
-   * `CASA_LOCATION_MIN_DWELL_SEC` and its two neighbours are the same place,
-   * it was noise: drop it and reopen the stay it interrupted.
+   * home / 40-seconds-away / home. A stay shorter than
+   * `CASA_LOCATION_MIN_DWELL_SEC` is not a stay, and this is where one is
+   * disposed of.
+   *
+   * THERE ARE THREE DISPOSALS, AND WHICH ONE RUNS DECIDES WHO OWNS THE
+   * MINUTES. All three delete the blip; they differ in what covers it:
+   *
+   *  1. The neighbours are the SAME place (home / 40 s away / home, or away /
+   *     20 s at a shop / away). Reopen the previous row and let the stay it
+   *     interrupted continue. This is the original case and the one that
+   *     keeps the arrival time of a stay that was never really left.
+   *
+   *  2. A NAMED place passed through, with a different place on each side
+   *     (away / 20 s at a shop / home). Extend the previous row over the
+   *     blip's minutes and open the new stay at this fix. The 20 seconds
+   *     belonged to the drive, not to the shop and not to the arrival —
+   *     back-dating the arrival home by the length of the blip would be the
+   *     same lie in the other direction.
+   *
+   * Case 2 is the collector's bug, and it only became reachable at its
+   * cadence. At the companion app's sampling, driving past a 100 m place was
+   * simply never observed; at 30 seconds it is observed constantly, and every
+   * shop on Devon's commute would otherwise have grown an arrival and a
+   * departure in his timeline. Measured on five shapes before the fix: only
+   * the two same-place ones folded.
+   *
+   * AND THERE IS DELIBERATELY NO THIRD CASE. A blip with nothing usable
+   * before it — the first row this person has, or a `gap` row, which is a
+   * statement about missing data and must never be extended over fixes we do
+   * have — is LEFT ALONE, even though it is under the dwell threshold. With
+   * no neighbour there is no evidence that it was a pass-through rather than
+   * the single fix a real stay produced, and a one-fix stay at a named place
+   * is the normal shape for a night at home on this household's sampling, not
+   * an edge case. Dropping it would throw away the one thing the silence
+   * contains — the same loss `last_place` exists to prevent. Guarded by
+   * "a short stay after a gap does not reopen the gap row".
+   *
+   * An UNPLACED blip is never folded by 2 or 3, and that asymmetry is the
+   * whole point: a 30-second away row between two named places is a real
+   * transit — leaving home and arriving at work — and dropping it would merge
+   * two stays into one and claim nobody travelled between them.
    *
    * Returns true when it handled the transition and the caller must not
    * close or open anything.
    */
-  private foldNoise(st: PersonState, person: string, placeId: string | null, ts: number): boolean {
+  private foldNoise(
+    st: PersonState, person: string, placeId: string | null, ts: number,
+    lat: number, lon: number, source: string,
+  ): boolean {
     const v = st.visit;
     if (!v) return false;
     if (ts - v.arrived_ms >= env.locationMinDwellSec * 1000) return false;
@@ -1660,17 +1935,34 @@ export class People {
       'SELECT id,place_id,arrived_ms,gap FROM place_visits WHERE person=? AND left_ms=? ORDER BY arrived_ms DESC LIMIT 1',
     ).get(person, v.arrived_ms) as
       { id: number; place_id: string | null; arrived_ms: number; gap: number } | undefined;
-    // A gap row is a statement about missing data, not a stay, and must never
-    // be reopened and extended over fixes we actually have.
-    if (!prev || prev.gap === 1 || prev.place_id !== placeId) return false;
+    // Nothing to judge the blip against: see "no third case" above.
+    if (prev === undefined || prev.gap === 1) return false;
 
+    // Case 1 — the stay was never really left. Reopen it.
+    if (prev.place_id === placeId) {
+      this.db.prepare('DELETE FROM place_visits WHERE id=?').run(v.id);
+      this.db.prepare('UPDATE place_visits SET left_ms=NULL WHERE id=?').run(prev.id);
+      st.visit = { id: prev.id, place_id: prev.place_id, arrived_ms: prev.arrived_ms };
+      // The blip's points were stamped with the blip's place. Re-stamp them so
+      // the rows agree with the visit that now covers them.
+      this.db.prepare('UPDATE location_points SET place_id=? WHERE person=? AND ts>=? AND ts<=?')
+        .run(placeId, person, v.arrived_ms, ts);
+      return true;
+    }
+
+    // Only a NAMED blip is a pass-through. See the asymmetry above.
+    if (v.place_id === null) return false;
+
+    // Case 2 — the minutes belong to whatever was happening before.
+    const arrived = v.arrived_ms;
     this.db.prepare('DELETE FROM place_visits WHERE id=?').run(v.id);
-    this.db.prepare('UPDATE place_visits SET left_ms=NULL WHERE id=?').run(prev.id);
-    st.visit = { id: prev.id, place_id: prev.place_id, arrived_ms: prev.arrived_ms };
-    // The blip's points were stamped with the blip's place. Re-stamp them so
-    // the rows agree with the visit that now covers them.
-    this.db.prepare('UPDATE location_points SET place_id=? WHERE person=? AND ts>=? AND ts<=?')
-      .run(placeId, person, v.arrived_ms, ts);
+    st.visit = null;
+    this.db.prepare('UPDATE place_visits SET left_ms=? WHERE id=?').run(ts, prev.id);
+    // `<`, not `<=`: this fix is already stored with the new place and is the
+    // first point of the stay now opening.
+    this.db.prepare('UPDATE location_points SET place_id=? WHERE person=? AND ts>=? AND ts<?')
+      .run(prev.place_id, person, arrived, ts);
+    this.openVisit(st, person, placeId, ts, lat, lon, source, false);
     return true;
   }
 
@@ -2176,6 +2468,22 @@ export class People {
     ).all(key, fromMs, toMs) as TrackPoint[];
     if (rows.length <= cap) return { track: rows, truncated: false };
     return { track: thinTrack(rows, cap), truncated: true };
+  }
+
+  /**
+   * The newest stored point for one person, or null.
+   *
+   * Exists for the ingest door's plausibility check: "is this fix reachable
+   * from the last one we have" needs the last one we have. Read from the
+   * table rather than from the in-memory derivation state, because a client
+   * draining a backlog is judged against what is stored, and because a
+   * caller must not be able to reach into `PersonState`.
+   */
+  lastPoint(person: string): TrackPoint | null {
+    if (!this.byKey.has(person)) return null;
+    return (this.db.prepare(
+      'SELECT ts,lat,lon,accuracy FROM location_points WHERE person=? ORDER BY ts DESC LIMIT 1',
+    ).get(person) as TrackPoint | undefined) ?? null;
   }
 
   stats(): { points: number; visits: number; oldest_ms: number | null; backfilled: boolean } {

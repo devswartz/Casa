@@ -9,9 +9,13 @@
 # can never displace a GPS fix, which is why a person whose automation-side
 # person entity is driven by a router tracker still maps correctly.
 #
-# When casa's own iOS app starts reporting it goes at the FRONT of this list
-# and the companion app stays behind it as a fallback beacon. Nothing else
-# changes: the collector is swappable by design.
+# casa's own iOS app is NOT a tracker and cannot be listed here. `trackers` is
+# a list of Home Assistant entities; the collector writes `casa:ios` points
+# straight into casa's own store, so it is selected with the `collector:`
+# field below instead. (An earlier version of this comment said the app "goes
+# at the FRONT of this list". It cannot: the only way a casa fix could become
+# an HA entity is CASA_LOCATION_PUSH_HA, which is off and staying off — six
+# presence automations key off HA, one of which opens the garage door.)
 people:
   - key: person_one
     name: Person One
@@ -37,6 +41,24 @@ people:
     # 20 s across the household, 20 per phone per hour. There is NO timer —
     # every request is the answer to a tap.
     locate: notify.mobile_app_person_one_iphone
+    # WHERE THIS MEMBER'S POSITION COMES FROM: `ha` (the default, and what
+    # every member gets if this line is absent) or `casa`, meaning casa's own
+    # iOS collector.
+    #
+    # It is also the switch that ships the collector DARK, and that is the
+    # point of it being config rather than a build flag. `POST
+    # /api/v1/devices` refuses to mint a collector credential unless this
+    # says `casa`, so the app on a phone whose member has not been switched
+    # on never enrols, never asks for background location and never starts a
+    # location API. Switching off revokes what the phone already holds, on
+    # its next foreground: "no new credential" is not the same as "it has
+    # stopped being able to post".
+    #
+    # Turning it on or off is this line plus a restart — no image, no build,
+    # no App Store. A typo fails the boot rather than quietly switching
+    # nothing on, because "the app isn't reporting" is an absence that reads
+    # as a pass.
+    collector: ha
     # Who may see this person at all, by role. Symmetric by default.
     visible_to: [admin, member]
 

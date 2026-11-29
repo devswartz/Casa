@@ -295,6 +295,49 @@ export const env = {
   /** Per phone, per rolling hour. */
   locateMaxPerHour: num(process.env.CASA_LOCATE_MAX_PER_HOUR, 20),
 
+  /*
+   * casa's OWN collector — the device credential and the ingest door.
+   * See docs/design/collector/proposal.md §1 and §5.
+   *
+   * These are deliberately separate from the `location*` knobs above. Those
+   * are process-global and also govern the Home Assistant path for the two
+   * household members who are NOT collecting; tuning them for one dense
+   * phone would change what is stored for people who gained nothing. These
+   * only ever apply to a point arriving on /api/v1/ingest/location.
+   */
+  /** How long a minted device credential lives, refreshed on every use. */
+  deviceCredDays: num(process.env.CASA_DEVICE_CRED_DAYS, 365),
+  /** Live credentials per user. A phone re-mints on every foreground, and
+   *  minting revokes the row it replaces, so this is only ever reached by
+   *  something misbehaving. */
+  deviceCredMax: num(process.env.CASA_DEVICE_CRED_MAX, 5),
+  /** Requests per window, per principal, on the ingest route. ~12x the
+   *  intended worst case: a phone drains at most ten chunks a minute. */
+  ingestMaxPerWindow: num(process.env.CASA_INGEST_MAX_PER_WINDOW, 60),
+  /** The window those requests are counted over, in seconds. */
+  ingestWindowSec: num(process.env.CASA_INGEST_WINDOW_SEC, 300),
+  /**
+   * The speed between two consecutive fixes that means one of them is wrong.
+   *
+   * 1200 km/h is above any airliner and far above anything a phone in this
+   * household does, so it refuses teleports — a cached fix from last week
+   * stamped now, a coordinate transposed — without ruling on a flight.
+   */
+  ingestMaxKmh: num(process.env.CASA_INGEST_MAX_KMH, 1200),
+  /**
+   * The accuracy radius past which a fix is not a position.
+   *
+   * `locationPlaceAccuracyMax` (250 m) is a different question: a fix that
+   * coarse is still stored and still drawn, it just may not change which
+   * place somebody is at. A 10 km circle is not a place at all and belongs in
+   * neither the trail nor the derivation.
+   */
+  ingestMaxAccuracyM: num(process.env.CASA_INGEST_MAX_ACCURACY_M, 10_000),
+  /** How far back the refused-point counters look. A refusal is not routine
+   *  — throttled and duplicate are not counted — so a day is the window a
+   *  reader needs to see one. */
+  ingestFaultWindowSec: num(process.env.CASA_INGEST_FAULT_WINDOW_SEC, 86_400),
+
   // Map tiles, fetched through our own proxy so the tile host sees casa's IP
   // and a viewport — never a browser, a session or a person.
   tileUrl: process.env.CASA_TILE_URL ?? 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',

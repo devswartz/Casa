@@ -110,6 +110,13 @@ process.on('exit', () => {
   for (const d of dirs) { try { rmSync(d, { recursive: true, force: true }); } catch { /* temp */ } }
 });
 
+/** A fresh temp directory, cleaned up with the rest on exit. */
+function scratchFor(tag) {
+  const d = mkdtempSync(join(tmpdir(), `casa-people-${tag}-`));
+  dirs.push(d);
+  return d;
+}
+
 const openVisits = (db, person) => db
   .prepare('SELECT * FROM place_visits WHERE person=? AND left_ms IS NULL').all(person);
 const allVisits = (db, person) => db
@@ -1245,6 +1252,73 @@ test('a blip too short to be a stay is folded back into the stay it interrupted'
     ['home', null, 'work', null]);
 });
 
+test('a place driven past is not a visit, however the drive is shaped', () => {
+  /*
+   * THE COLLECTOR'S BUG, and the reason it was invisible until now.
+   *
+   * `foldNoise` folded a sub-dwell visit only when the rows on either side of
+   * it were the SAME place. At the companion app's sampling — a parked phone
+   * about every 44 minutes — driving past a place was simply never observed,
+   * so the other shapes never arose. casa's own collector reports every 30
+   * seconds while moving, and then every shop, school and gym with a saved
+   * place would grow an arrival and a departure in the timeline. Devon's
+   * first week would have read as visits to places he drove past, and the
+   * natural conclusion would have been that the collector was wrong.
+   *
+   * Four shapes, measured against the code before the fix: the first two
+   * each left an invented visit behind, and the last two must keep behaving
+   * exactly as they did.
+   *
+   * `away` here means a fix that resolves to no named place. The drive out is
+   * five minutes long so the away row it starts is a real stay by the time
+   * the first place is clipped — otherwise this would be testing the fold
+   * twice over.
+   */
+  const AWAY = { lat: 41.5350, lon: -93.6350 };
+  const seed = () => {
+    const s = store();
+    s.people.upsertPlace({ name: 'Office', lat: OFFICE.lat, lon: OFFICE.lon });
+    return s;
+  };
+  const src = 'casa:ios';
+  const drive = (s, seq) => {
+    for (const [sec, at] of seq) {
+      s.people.ingest({ person: 'person_one', ts_ms: T0 + sec * 1000,
+        lat: at.lat, lon: at.lon, accuracy: 10, source: src });
+    }
+    return checkChain(s.db, 'person_one');
+  };
+
+  // 1. Two places clipped in a row, which the same-place fold could never
+  //    reach: each one's neighbour was the OTHER place.
+  const a = drive(seed(), [[0, MID], [300, MID], [330, WORK], [360, OFFICE], [390, AWAY]]);
+  assert.deepEqual(a.map((v) => v.place_id), [null],
+    `driving past two places left ${a.length} rows`);
+  assert.equal(a[0].arrived_ms, T0, 'the drive lost its own start');
+  assert.equal(a[0].left_ms, null);
+
+  // 2. A place clipped on the way HOME. The arrival home must keep its own
+  //    instant: the twenty seconds at the shop belonged to the drive, and
+  //    back-dating the arrival is the same lie in the other direction.
+  const b = drive(seed(), [[0, MID], [300, MID], [330, WORK], [360, HOME]]);
+  assert.deepEqual(b.map((v) => v.place_id), [null, 'home']);
+  assert.equal(b[1].arrived_ms, T0 + 360_000, 'the arrival home was back-dated');
+  assert.equal(b[0].left_ms, T0 + 360_000, 'the chain has a hole in it');
+
+  // 3. THE SAME TRACE WITH A REAL STOP yields exactly one visit to the place.
+  //    This is the half that says the fix is a threshold and not a deletion.
+  const c = drive(seed(), [[0, MID], [300, MID], [330, WORK], [1530, WORK], [1560, AWAY]]);
+  assert.deepEqual(c.map((v) => v.place_id), [null, 'work', null]);
+  assert.equal(c[1].left_ms - c[1].arrived_ms, 1_230_000, 'the 20-minute stop lost its length');
+
+  // 4. And a short AWAY row between two named places is NOT noise. It is
+  //    leaving one place and arriving at another, and folding it would merge
+  //    two stays and claim nobody travelled between them.
+  const d = drive(seed(), [[0, HOME], [600, HOME], [630, AWAY], [660, WORK], [1000, WORK]]);
+  assert.deepEqual(d.map((v) => v.place_id), ['home', null, 'work']);
+  assert.equal(d[1].left_ms - d[1].arrived_ms, 30_000);
+});
+
 // --------------------------------------------------- live place edits (app) ---
 
 test('naming a place around the current point back-dates the arrival', () => {
@@ -1899,6 +1973,32 @@ test('the shipped people.yaml is valid and names the GPS trackers', () => {
     'nobody names neither, so the absent-entity path is untested against real config');
 
   for (const p of cfg) assert.deepEqual(p.visible_to, ['admin', 'member']);
+
+  /*
+   * `collector` decides whether this member's own phone is allowed to be the
+   * source, and it is the switch that ships casa's collector dark — the
+   * mint route refuses unless it says `casa`. `loadPeople()` IGNORES unknown
+   * fields, so without this assertion `collector: cassa` would pass the image
+   * build, the member would silently never switch over, and the symptom would
+   * be "the app isn't reporting": an absence read as a pass, which is the
+   * failure this household has been bitten by repeatedly.
+   */
+  for (const p of cfg) {
+    assert.ok(p.collector === undefined || p.collector === null
+      || p.collector === 'ha' || p.collector === 'casa',
+      `${p.key}: collector must be ha or casa, not ${JSON.stringify(p.collector)}`);
+  }
+  const typo = join(scratchFor('collector'), 'people.yaml');
+  writeFileSync(typo, 'people:\n  - key: a\n    name: A\n    trackers: [device_tracker.a]\n'
+    + '    visible_to: [admin]\n    collector: cassa\n');
+  assert.throws(() => loadPeople(typo), /collector must be ha or casa/);
+  // The two spellings that are allowed, and the absence that means `ha`.
+  for (const line of ['    collector: casa\n', '    collector: ha\n', '    collector: null\n', '']) {
+    const ok = join(scratchFor('collector-ok'), 'people.yaml');
+    writeFileSync(ok, 'people:\n  - key: a\n    name: A\n    trackers: [device_tracker.a]\n'
+      + `    visible_to: [admin]\n${line}`);
+    assert.equal(loadPeople(ok).length, 1, `collector line ${JSON.stringify(line)} failed the loader`);
+  }
 
   // An absent file disables the surface; a malformed one that EXISTS throws.
   assert.deepEqual(loadPeople(join(here, 'no-such-people.yaml')), []);
