@@ -232,7 +232,9 @@ false` so no cookie can be attached by accident.
 
 ## What is proven, and what is not
 
-**Proven, by CI run 24 on branch `ios-collector` (Xcode 26.3, iOS 26.2 SDK):**
+**Proven, by CI run 25 on branch `ios-collector` (Xcode 26.3, iOS 26.2 SDK) —
+the run that compiled the isolation change below; run 24 was the first green
+build and is identical on every point except the warning count:**
 
 - `xcodegen generate` succeeded and **`Casa/Info.plist` survived generation** —
   the trap that silently discarded every key in it once before. The CI step
@@ -248,7 +250,7 @@ false` so no cookie can be attached by accident.
   was unpacked and `Payload/Casa.app/Info.plist` read directly:
   `UIBackgroundModes = ['remote-notification', 'location']`, both
   `NSLocation*UsageDescription` strings present, legacy key absent,
-  `CFBundleShortVersionString 1.0`, `CFBundleVersion 24`. This is the check
+  `CFBundleShortVersionString 1.0`, `CFBundleVersion 25`. This is the check
   worth repeating on any future change to that file — "the key is in the repo"
   and "the key is in the app" have been different answers here before.
 - No upload happened: the upload step is gated on `workflow_dispatch` input,
@@ -266,11 +268,10 @@ false` so no cookie can be attached by accident.
   queue drains in order after a genuine offline period.
 - The server half does not exist yet, so the end-to-end path — mint, post,
   store, derive a visit — has never been exercised at all.
-- **Known warnings at build time** (none are errors; the build is clean
-  otherwise):
-  `CollectorController.swift: warning: 'isStationary' is deprecated: renamed
-  to 'stationary'`. This one is unavoidable at this deployment target and is
-  deliberate: Apple renamed the property in iOS 18 and deprecated the iOS 17
+- **Known warnings at build time — exactly one, and it is deliberate** (down
+  from six; the five others are discussed below):
+  `CollectorController.swift:554:45: warning: 'isStationary' is deprecated:
+  renamed to 'stationary'`. It is unavoidable at this deployment target: Apple renamed the property in iOS 18 and deprecated the iOS 17
   spelling, `stationary` is 18.0-only, the floor is 17.0, and an `#available`
   guard does not silence a deprecation. It becomes removable the day the floor
   moves to 18.
@@ -324,9 +325,17 @@ assumed, against Apple's current documentation:
   dictionary), and the `onUnauthorized` callback now captures nothing and hops
   to the main actor itself.
 
-**This isolation change has not itself been compiled.** It is prepared and
-committed on the branch, waiting for the next push — which is also when the
-status section above gets the run number of the build that proves it.
+**This worked, and it was checked rather than assumed.** Run 25 compiled it
+with **zero errors**, and the warning set went from six to one: all five
+`capture of 'self'` warnings are gone, and the log contains **no Sendable
+diagnostic of any kind** — which is the thing worth confirming, because five
+warnings disappearing could also have meant the compiler simply stopped
+looking. The one survivor is the deliberate `isStationary` deprecation.
+
+Three things about it could not be verified before that run, and all three
+held: `static let shared` on a `@MainActor` class, `Task` isolation
+inheritance doing the work the removed hops used to do, and the
+`assumeIsolated` boundaries compiling as written.
 
 Everything below was the pre-build verification, and is kept because it is why
 the first run was green:
