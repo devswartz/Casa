@@ -49,3 +49,22 @@ node tools/design/shot.mjs --base=http://192.168.12.151:3200 cap_*.json
 
 Home still has `dir_c.py`, because its markup lives in app.js rather than in a
 view module. Moving it would be the tidier end state.
+
+## Glyphs
+
+`tools/design/glyphs.mjs` renders every glyph in the contexts it is actually
+drawn in — a real Home tile (lit and unlit, in its own hue), the place
+picker, a place's map pin and its 12px map label, and a size ladder. It
+imports `tile()` from app.js, `svg`/`ICON_HUE` from icons.js and
+`PLACE_KINDS` from places.js, so it is the app's own markup rather than a
+copy. app.js needs a DOM, so this one serves the page instead of writing a
+file:
+
+```bash
+node tools/design/glyphs.mjs          # prints a URL
+```
+
+Look at it before adding a glyph, not after. styles.css sizes every svg with
+a global `svg{width:1em;height:1em}`, so a glyph is judged at 12-21px; two
+that read fine at 46px can be the same smudge in the picker. `fitness_center`
+and `storefront` were both dropped on exactly that, after looking.
