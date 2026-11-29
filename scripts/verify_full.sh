@@ -335,22 +335,40 @@ chk "device register accepts a hex token"  200 "$(code -X POST "${A[@]}" -H 'Con
 
 # --- casa's own collector: the switch, and the credential's one door --------
 #
-# THE COLLECTOR SHIPS DARK. POST /api/v1/devices mints a credential only when
-# that member's own roster entry says `collector: casa`, so a build on a phone
-# whose member has not been switched on is inert. Nobody is switched on yet,
-# which is what makes these safe to run against the house: the call below
-# MINTS NOTHING, and the checks are the live proof of that rather than a
-# reading of the code. If the switch were broken, the second check fails and
-# names it.
+# THESE THREE CHECKS CHANGED MEANING ON 2026-11-29. Read this before trusting
+# a pass.
+#
+# They used to assert "minting is refused BECAUSE the roster says no", which
+# was true only while nobody was switched on. The moment Devon's entry said
+# `collector: casa`, this block would have MINTED HIM A LIVE CREDENTIAL —
+# against the running house, from a verification script, on every run and in
+# every session that runs one. Nothing would have failed loudly; the three
+# checks would simply have inverted.
+#
+# So the call now sends `has_credential: true` — the claim a phone that
+# already holds one makes — and the checks assert the invariant that holds in
+# BOTH worlds and is strictly stronger:
+#
+#     whatever the roster says, this call mints nothing and leaves the user
+#     holding nothing.
+#
+# Switched off, nothing is minted because the roster refuses. Switched on,
+# nothing is minted because the phone says it already has one — which is the
+# conditional path added the same day, and which nothing else on the live
+# instance exercises. The switch's own value is no longer asserted as a
+# literal, because it is a fact about the roster rather than about the code;
+# it is printed instead, so a human reads it and a check does not go stale
+# the next time somebody is switched on.
 DEVW=$(curl -s -X POST "${A[@]}" -H 'Content-Type: application/json' \
-  -d "{\"token\":\"$(python3 -c 'print("b2"*32)')\",\"name\":\"verify-collector\",\"want_collector\":true}" \
+  -d "{\"token\":\"$(python3 -c 'print("b2"*32)')\",\"name\":\"verify-collector\",\"want_collector\":true,\"has_credential\":true}" \
   $API/api/v1/devices)
-chk "collector minting refused: roster says no" false \
-  "$(printf '%s' "$DEVW" | python3 -c 'import sys,json;print(str(json.load(sys.stdin).get("collector_enabled")).lower())' 2>/dev/null)"
-chk "and no credential came back"              none \
+chk "the collector switch is answered, either way"  yes \
+  "$(printf '%s' "$DEVW" | python3 -c 'import sys,json;print("yes" if isinstance(json.load(sys.stdin).get("collector_enabled"),bool) else "no")' 2>/dev/null)"
+chk "a phone that holds one is minted no second"    none \
   "$(printf '%s' "$DEVW" | python3 -c 'import sys,json;print("MINTED" if "collector" in json.load(sys.stdin) else "none")' 2>/dev/null)"
-chk "this user holds no credential"            0 \
+chk "and this user still holds none"                0 \
   "$(curl -s "${A[@]}" $API/api/v1/devices | python3 -c 'import sys,json;print(len(json.load(sys.stdin)["devices"]))' 2>/dev/null)"
+echo "  collector switch for this user: $(printf '%s' "$DEVW" | python3 -c 'import sys,json;print(str(json.load(sys.stdin).get("collector_enabled")).lower())' 2>/dev/null)"
 #
 # And the credential's blast radius. A `casa1.` bearer is its own tier in
 # principalFor(), resolved BEFORE verifyToken and scoped by the preHandler to
