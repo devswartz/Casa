@@ -332,6 +332,61 @@ test('several is a count, not a list', () => {
   assert.ok(faultOf(st).startsWith('2 phones haven’t reported since '), faultOf(st));
 });
 
+test('a reading casa would not accept is a fault, and it says whose', () => {
+  /*
+   * Devon's standing rule: *"I would rather they not fire if there's an issue
+   * so that we could see issues with the system."* A filter that silently
+   * drops a bad reading is a paper-over — the trail looks fine, the phone
+   * looks fine, and nobody learns that a clock is wrong — so the server
+   * counts every refusal and this bar says so.
+   *
+   * The server only ever counts refusals that mean a reading was WRONG: a
+   * throttled or duplicate point is the normal case for a phone reporting
+   * every thirty seconds, and counting those would leave this bar amber for
+   * ever, which is how an alarm stops meaning anything.
+   */
+  const refused = (over) => stateOf({ refused: { since_ms: T0 - 24 * HOUR, total: 0, people: [], ...over } });
+  // Nothing refused is no bar, including the field being absent entirely.
+  assert.equal(faultOf(refused({})), null);
+  assert.equal(faultOf(stateOf({ refused: null })), null);
+  assert.equal(faultOf(stateOf()), null);
+
+  const one = refused({ total: 3, people: [{ key: 'devon', count: 3, last_ms: T0, reasons: { implausible_speed: 3 } }] });
+  assert.equal(faultOf(one), '3 locations from Devon’s phone couldn’t be used');
+  const single = refused({ total: 1, people: [{ key: 'devon', count: 1, last_ms: T0, reasons: { bad_lat: 1 } }] });
+  assert.equal(faultOf(single), '1 location from Devon’s phone couldn’t be used');
+  // A collar is a collar here too.
+  const pet = refused({ total: 2, people: [{ key: 'miley', count: 2, last_ms: T0, reasons: { null_island: 2 } }] });
+  assert.equal(faultOf(pet), '2 locations from Miley’s collar couldn’t be used');
+  // Several people is a count, not a list — the bar is one line.
+  const many = refused({ total: 5, people: [
+    { key: 'devon', count: 3, last_ms: T0, reasons: {} },
+    { key: 'vida', count: 2, last_ms: T0, reasons: {} },
+  ] });
+  assert.equal(faultOf(many), '5 locations couldn’t be used');
+
+  // It never explains: no reason codes, no transport, no ids.
+  for (const bar of [faultOf(one), faultOf(pet), faultOf(many)]) {
+    assert.ok(!/implausible|null_island|bad_lat|accuracy|timestamp|429|http/i.test(bar), bar);
+  }
+
+  /*
+   * IT OUTRANKS A SILENT PHONE, on purpose. A phone whose every reading is
+   * being thrown away looks exactly like a phone that stopped, and if the
+   * silence branch won, the one sentence that distinguishes them would never
+   * be on screen. casa not answering at all still outranks both.
+   */
+  const alsoSilent = stateOf({
+    people: [DEVON, { ...VIDA, last_ms: T0 - 25 * HOUR }, MILEY],
+    refused: { since_ms: T0 - 24 * HOUR, total: 3,
+      people: [{ key: 'devon', count: 3, last_ms: T0, reasons: {} }] },
+  });
+  assert.equal(faultOf(alsoSilent), '3 locations from Devon’s phone couldn’t be used');
+  assert.ok(faultOf({ ...alsoSilent, offline: true }).startsWith('Not updating since '));
+  // And the payload really does carry it: the poll stores what the server sent.
+  assert.match(SRC, /st\.refused = d\.refused \|\| null;/);
+});
+
 test('casa not answering OUTRANKS a silent phone, and there is only ever one bar', () => {
   const st = stateOf({
     offline: true, asof: T0, people: [DEVON, { ...VIDA, last_ms: T0 - 25 * HOUR }, MILEY],

@@ -413,9 +413,10 @@ function batteryHtml(p) {
  * named precisely enough to act on, and never explained:
  *
  *   1. casa is not answering             → what stopped, and when it last did
- *   2. one member silent over a day      → whose, and since when
- *   3. several                           → how many, and since when
- *   4. otherwise                         → no bar at all
+ *   2. readings casa would not accept    → how many, and whose
+ *   3. one member silent over a day      → whose, and since when
+ *   4. several                           → how many, and since when
+ *   5. otherwise                         → no bar at all
  *
  * A DAY IS THE THRESHOLD, and it is a human unit rather than a tuned
  * constant. Below it, silence is a phone sitting still, which is the normal
@@ -427,13 +428,38 @@ function batteryHtml(p) {
  * integration names — *what* stopped and *since when* is the part a person
  * can act on, and *why* belongs in the Lab tab.
  *
- * A pure function of the payload the tab already has, plus the browser's own
- * knowledge that the last poll failed. It needs no new API.
+ * RANK 2 IS THE NEW ONE, AND IT RANKS ABOVE SILENCE ON PURPOSE. A phone that
+ * has not reported for a day is a fault about a device; a reading casa
+ * refused is a fault about casa, happening now, and the two look identical
+ * from the outside — a phone whose every reading is being thrown away reads
+ * exactly like a phone that stopped. If the silence branch won, the one
+ * sentence that distinguishes them would never be on screen. It counts only
+ * refusals that mean a reading was WRONG: the server does not count a
+ * throttled or duplicate point, which are the normal case for a phone that
+ * reports constantly, so this bar cannot become the permanent amber that
+ * banned amber in the first place.
+ *
+ * A pure function of the payload the tab already has — the refused counts
+ * ride on `/api/v1/people` beside the pins, so there is no second request —
+ * plus the browser's own knowledge that the last poll failed.
  */
 export function faultOf(st) {
   if (st.offline) return `Not updating since ${peopleClock(st.asof)}`;
-  const now = st.now || Date.now();
   const ps = st.people || [];
+  /* A collar is a collar. It is never called a phone, and it is never offered
+     an Ask. */
+  const noun = (p) => `${firstName(p)}’s ${isPet(p) ? 'collar' : 'phone'}`;
+  const bad = st.refused || null;
+  if (bad && Number(bad.total) > 0) {
+    const whose = (bad.people || []).filter((r) => r && r.count > 0);
+    const who = whose.length === 1 ? ps.find((p) => p.key === whose[0].key) : null;
+    const n = `${bad.total} ${Number(bad.total) === 1 ? 'location' : 'locations'}`;
+    /* Whose, when it is one person we can name — the same shape the silence
+       branches use, and the part somebody can act on. Never why: the reason
+       is in the audit log and the Lab tab, not on this bar. */
+    return who ? `${n} from ${noun(who)} couldn’t be used` : `${n} couldn’t be used`;
+  }
+  const now = st.now || Date.now();
   /*
    * NOBODY HAS EVER REPORTED IS NOT A FAULT. It is an install that has not
    * started yet: there is nothing that stopped and nothing to go and fix, and
@@ -446,9 +472,6 @@ export function faultOf(st) {
   if (!ps.some((p) => num(p.last_ms) != null)) return null;
   const dead = ps.filter((p) => num(p.last_ms) == null || now - Number(p.last_ms) > SILENT_MS);
   if (!dead.length) return null;
-  /* A collar is a collar. It is never called a phone, and it is never offered
-     an Ask. */
-  const noun = (p) => `${firstName(p)}’s ${isPet(p) ? 'collar' : 'phone'}`;
   if (dead.length === 1) {
     const p = dead[0];
     return num(p.last_ms) == null
@@ -1008,6 +1031,10 @@ export function createMapTab(deps) {
 
   const st = {
     people: null, asof: 0, staleSec: 0, places: [], placesLoaded: false,
+    /* Readings the server would not accept, over its own rolling day. Null
+       until a payload says otherwise — an older server that does not send it
+       must read as "nothing refused", never as a fault. */
+    refused: null,
     err: null, denied: false, now: Date.now(),
     /* The browser's own knowledge that the last poll failed. It must survive
        a byte-identical payload and clear on the first success. */
@@ -1062,6 +1089,7 @@ export function createMapTab(deps) {
       }));
       st.asof = d.asof_ms || Date.now();
       st.staleSec = d.stale_sec || st.staleSec;
+      st.refused = d.refused || null;
       st.err = null;
       st.offline = false;
     } catch (err) {
