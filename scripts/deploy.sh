@@ -82,4 +82,4 @@ done
 echo "  healthz: $(curl -fsS localhost:3200/healthz)"
 echo "  assets:  $(curl -fsS localhost:3200/ | grep -o 'app.js?v=[0-9a-f]*' | head -1)"
 echo
-echo "Deployed $(git rev-parse --short HEAD). Run scripts/verify_full.sh (needs the Pocket ID admin API key) for the full 96."
+echo "Deployed $(git rev-parse --short HEAD). Run scripts/verify_full.sh (needs the Pocket ID admin API key) for the full 99."
