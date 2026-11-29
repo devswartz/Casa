@@ -1086,6 +1086,11 @@ body[data-view="map"]{background:#090c12}
    causes: the position on the row is still the one casa has, which the row
    already says. */
 .map-fail{grid-column:2/5;margin:7px 0 1px;font-size:11.5px;line-height:1.4;color:var(--mute)}
+/* The same line, but for a state that is not a failure — live location being
+   on, or waiting on a tap. Same size and rhythm as .map-fail so the card does
+   not jump as it moves between them; ordinary ink rather than mute, because
+   this one is a fact about the phone and not an apology. */
+.map-note{grid-column:2/5;margin:7px 0 1px;font-size:11.5px;line-height:1.4;color:var(--ink-2)}
 
 /* THE AGE. On every row and under every pin, always, because a position from
    an hour ago must never read as current. Grey, in words, with no severity

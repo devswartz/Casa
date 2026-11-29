@@ -106,15 +106,34 @@ before the server is ready.
 
 ### Page → server, on every foreground
 
-`registerDevice()` in `web/assets/app.js` posts this on every foreground, and
-everything behind it is idempotent:
+Two different callers, and the difference matters.
+
+`registerDevice()` in `web/assets/app.js` posts on **every foreground** and
+only ever **reports**, so that nothing rotates a credential out from under an
+upload:
 
 ```js
 POST /api/v1/devices
 { token: '<apns hex>', name: 'iPhone',
-  want_collector: true,        // ask to be enrolled at all
-  has_credential: false }      // does the SHELL already hold one?
+  has_credential: true }       // does the SHELL already hold one?
 ```
+
+`enrolCollector()` in `web/assets/map-view.js` posts on a **deliberate tap** —
+Map tab → your own card → **Turn on live location** — and is the only caller
+that asks to be enrolled, because it is the only one that can hand the answer
+down:
+
+```js
+POST /api/v1/devices
+{ token: '<apns hex>', name: 'iPhone',
+  want_collector: true,        // ask to be issued one
+  has_credential: false }
+```
+
+The consequence is deliberate: a phone that loses its credential to a `401`
+does **not** silently get a new one on the next foreground — it needs one tap.
+Minting from the foreground path would issue a credential that path cannot
+hand down, which is a credential issued and dropped, once per launch.
 
 **`has_credential` is the shell's answer, not the page's guess.** The page asks
 for it with `{ type: 'collectorStatus' }` and reads `has_credential` off the
@@ -364,12 +383,12 @@ green build and is identical on every point except the warning count:**
 - **The server half now exists and is live** (it shipped on `main` ahead of
   this file landing there), and is covered by `test/collector.test.mjs`. What
   has still never been exercised is the path *through a phone*: mint, post,
-  store, derive a visit, end to end. The page's enrolment half is also still
-  unbuilt — `web/assets/app.js` reports `has_credential` but does not yet send
-  `want_collector: true`, because nothing there can hand a minted credential
-  down to the shell yet, and asking to mint before it can would mint a
-  credential and drop it, once per foreground. So no credential has ever been
-  minted outside a test.
+  store, derive a visit, end to end. **The page's enrolment half now exists**
+  (Map tab → your own card → **Turn on live location**, §3) and is covered by
+  `test/map.test.mjs`, but it has only ever run against a fake bridge and a
+  fake server — never in the app, and no credential has ever been minted
+  outside a test. Nobody's roster entry says `collector: casa`, so the state
+  it has actually been exercised in is the switched-off one.
 - **Known warnings at build time — exactly one, and it is deliberate** (down
   from six; the five others are discussed below):
   `CollectorController.swift:554:45: warning: 'isStationary' is deprecated:

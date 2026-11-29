@@ -361,6 +361,145 @@ export const isPet = (p) => p.kind === 'tracker';
  */
 export const canAsk = (p) => !isPet(p) && !!p.locate;
 
+/* ================================================= live location, this phone
+ *
+ * Turning on live location for the phone you are holding. The whole flow is
+ * three parties and the page is the only one that can talk to both others:
+ * the server is the only thing that may issue the phone's pass, the native
+ * shell is the only thing that can keep one, and neither can reach the other.
+ * So the page asks the server, hands the answer down, and then ASKS THE SHELL
+ * WHAT IT ACTUALLY HAS rather than assuming the hand-down worked.
+ *
+ * Only ever offered on your own card, and only inside the app: a browser has
+ * nowhere to keep a pass, so there the control is absent rather than present
+ * and broken. `shellStatus()` returning null IS that condition.
+ *
+ * The contract both ends of this implement is ios/COLLECTOR.md §3.
+ */
+
+/** A hex APNs token or nothing. A malformed one is a 400, so it is dropped. */
+const apnsOrEmpty = (t) => (/^[0-9a-fA-F]{64,200}$/.test(String(t ?? '')) ? String(t) : '');
+
+/**
+ * The places the shell watches, in the shape the bridge takes.
+ *
+ * `radius_m` is the server's field name and `radius` is the bridge's; the
+ * rename happens here, once, rather than on both sides of it. A place with no
+ * usable centre is dropped rather than sent as nulls for the shell to refuse.
+ */
+export function collectorPlaces(places) {
+  return (places || [])
+    .map((p) => ({ id: p.id, lat: num(p.lat), lon: num(p.lon), radius: num(p.radius_m) ?? PLACE_RADIUS_M }))
+    .filter((p) => p.id && p.lat != null && p.lon != null);
+}
+
+/**
+ * Which permission step to ask for next, or null when there is nothing to ask.
+ *
+ * ONE AT A TIME, never both in the same breath: iOS gives exactly one chance
+ * at each dialog, and a second one fired off the back of the first is a
+ * "Don't Allow". `always` is only reachable from `whenInUse`, which is the
+ * order iOS enforces anyway.
+ */
+export function collectorStepFor(authorization) {
+  if (authorization === 'notDetermined') return 'whenInUse';
+  if (authorization === 'whenInUse') return 'always';
+  return null;
+}
+
+/**
+ * Turn it on. Returns the state the card should show, and nothing else.
+ *
+ * Every outcome is a named state rather than a thrown error, because the one
+ * thing this must never do is leave a control that looks armed and is not.
+ *
+ *   unavailable  not the app — there is nowhere to keep a pass. No request is
+ *                made at all; the control is not drawn in this state.
+ *   off          the house has not switched live location on for this member.
+ *                The shell is stood down, which is destructive and deliberate:
+ *                "no new pass" is not the same as "stopped", and stopped is
+ *                what off means.
+ *   on           the shell holds one and may run.
+ *   permission   the shell holds one but iOS has not been asked yet.
+ *   failed       anything else, said plainly and never dressed up.
+ */
+export async function enrolCollector(io) {
+  const { bridge, apiJson, shellStatus, origin, places = [], deviceToken, deviceName } = io;
+  if (!bridge) return { state: 'unavailable' };
+
+  const before = await shellStatus();
+  // No answer from the shell is not the app either — and must not be read as
+  // "holds none", which would ask the server to issue one with nowhere to put
+  // it.
+  if (!before) return { state: 'unavailable' };
+
+  let r;
+  try {
+    r = await apiJson('/api/v1/devices', {
+      method: 'POST',
+      body: JSON.stringify({
+        token: apnsOrEmpty(deviceToken),
+        name: deviceName || 'iPhone',
+        want_collector: true,
+        has_credential: before.has_credential === true,
+      }),
+    });
+  } catch {
+    return { state: 'failed' };
+  }
+
+  const enabled = r?.collector_enabled === true;
+  const down = { type: 'collector', enabled, origin };
+  /* Omitted, not null, when the server issued nothing: the shell reads an
+     absent key as "nothing new, keep what you have". Sending null would be a
+     second spelling of that which it has never been taught. */
+  if (r?.collector?.credential) down.credential = r.collector.credential;
+  if (enabled) down.places = collectorPlaces(places);
+  try { bridge.postMessage(down); } catch { return { state: 'failed' }; }
+
+  if (!enabled) return { state: 'off' };
+
+  /* THE OUTCOME, NOT THE MECHANISM. The hand-down is a one-way message with
+     no reply, so the only honest way to know it landed is to ask the shell
+     again. A page that reported success off its own postMessage would say
+     "on" for a phone holding nothing. */
+  const after = await shellStatus();
+  if (!after?.has_credential) return { state: 'failed' };
+  const step = collectorStepFor(after.authorization);
+  if (step) {
+    try { bridge.postMessage({ type: 'collectorPermission', step }); } catch { /* the line below still tells the truth */ }
+    return { state: 'permission' };
+  }
+  return { state: 'on' };
+}
+
+/**
+ * The one line and at most one button this gets on your own card.
+ *
+ * No explanation and no mechanism — the owner's rule for anything a guest or
+ * a household member reads. Nothing is drawn at all until the shell has
+ * answered, so a browser shows no trace of a thing it cannot do.
+ */
+export function collectorActsHtml(p, st) {
+  const c = st.collector || {};
+  if (!p || p.is_me !== true || !c.shell) return '';
+  if (c.busy) return '<button class="map-pill asking" disabled type="button">Turning on…</button>';
+  switch (c.state) {
+    case 'on':
+      return '<p class="map-note">Live location is on.</p>';
+    case 'permission':
+      return '<p class="map-note">Allow location access to finish.</p>'
+        + '<button class="map-pill" data-map-live="1" type="button">Continue</button>';
+    case 'off':
+      return '<p class="map-note">Live location isn’t available for you.</p>';
+    case 'failed':
+      return '<p class="map-fail">Couldn’t turn on live location.</p>'
+        + '<button class="map-pill quiet" data-map-live="1" type="button">Try again</button>';
+    default:
+      return '<button class="map-pill" data-map-live="1" type="button">Turn on live location</button>';
+  }
+}
+
 /**
  * One or two letters for the marker. Two people whose names both start with V
  * get "Vi" and "Va" rather than two identical dots.
@@ -692,6 +831,10 @@ export function personActsHtml(p, st, moving) {
     bits.push(`<button class="map-pill" data-map-name="${esc(p.key)}" type="button">`
       + `${svg('place')}Name this spot</button>`);
   }
+  /* Live location, last and only on your own card. It is about the phone in
+     your hand, so it has no meaning on anybody else's. */
+  const live = collectorActsHtml(p, st);
+  if (live) bits.push(live);
   return bits.length
     ? `<span class="map-rowact" style="grid-column:auto;margin:0 2px 12px">${bits.join('')}</span>`
     : '';
@@ -1046,6 +1189,10 @@ export function createMapTab(deps) {
        pan. See `wireMap`. */
     follow: false,
     asking: null, failed: null, askedOnOpen: false,
+    /* Live location, this phone. `shell` is the app's own answer and stays
+       null in a browser, which is what keeps the control off the card there
+       — absent rather than present and broken. */
+    collector: { shell: null, state: null, busy: false, asked: false },
     sheet: null, edit: null,
     built: false, timer: 0, bump: 0, fitFor: null, hasView: false,
     L: null, map: null, tiles: null, mapErr: null,
@@ -1129,6 +1276,71 @@ export function createMapTab(deps) {
 
   const sortPlaces = (ps) => ps.slice().sort((a, b) => (a.id === 'home' ? -1 : b.id === 'home' ? 1
     : String(a.name).localeCompare(String(b.name))));
+
+  /* ------------------------------------------- live location, this phone */
+
+  const bridge = () => window.webkit?.messageHandlers?.casa || null;
+
+  /**
+   * What the app says about itself, or null when there is no app asking.
+   *
+   * Always asked, never remembered: the pass can be discarded between one
+   * look and the next, and a stale "yes" is the answer that would have the
+   * server keep a dead one alive. Null on silence, which reads as "not the
+   * app" everywhere it is used — the safe direction, since the alternative
+   * asks the server to issue something with nowhere to put it.
+   */
+  const shellStatus = () => new Promise((resolve) => {
+    const b = bridge();
+    if (!b) return resolve(null);
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      removeEventListener('casa:collector', finish);
+      clearTimeout(timer);
+      resolve(window.casaCollector || null);
+    };
+    addEventListener('casa:collector', finish);
+    const timer = setTimeout(finish, 1200);
+    try { b.postMessage({ type: 'collectorStatus' }); } catch { finish(); }
+  });
+
+  /** Read the app's state once, when a person's own card is first opened. */
+  async function readCollector() {
+    if (st.collector.asked || !bridge()) return;
+    st.collector.asked = true;
+    const s = await shellStatus();
+    if (!s) return;                      // a browser: the control stays away
+    st.collector.shell = s;
+    /* An app that already holds one and has the permission is already on, and
+       must say so without being tapped. */
+    if (s.has_credential === true) {
+      st.collector.state = collectorStepFor(s.authorization) ? 'permission' : 'on';
+    }
+    paint();
+  }
+
+  /** The tap. One request, one hand-down, and then the app is asked again. */
+  async function turnOnLive() {
+    if (st.collector.busy) return;
+    st.collector.busy = true;
+    paint();
+    const out = await enrolCollector({
+      bridge: bridge(),
+      apiJson,
+      shellStatus,
+      origin: location.origin,
+      places: st.places,
+      deviceToken: window.casaDeviceToken,
+      deviceName: window.casaDeviceName,
+    });
+    st.collector.busy = false;
+    st.collector.state = out.state === 'unavailable' ? null : out.state;
+    // Keep the card's own view of the app current, whatever happened.
+    st.collector.shell = (await shellStatus()) || st.collector.shell;
+    paint();
+  }
 
   /* -------------------------------------------- asking a phone to report */
 
@@ -1884,6 +2096,9 @@ export function createMapTab(deps) {
         return;
       }
 
+      const live = ev.target.closest('[data-map-live]');
+      if (live) { turnOnLive(); return; }
+
       const trip = ev.target.closest('[data-map-trip]');
       if (trip) {
         const i = Number(trip.dataset.mapTrip);
@@ -1998,6 +2213,11 @@ export function createMapTab(deps) {
          so the first thing that happens is a re-stamp of `now`. */
       paint();
       load();
+      /* Live location is about the phone in your hand, so the app is asked
+         once, the first time a person's own card is opened — never on the
+         list, and never in a browser, where `bridge()` is null and this
+         returns without doing anything. */
+      if (k) readCollector();
       clearInterval(st.timer);
       // Twenty seconds: a dot that is a third of a minute behind is still a
       // useful dot, and the poll is suspended the moment the tab or the whole

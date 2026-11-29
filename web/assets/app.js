@@ -1439,15 +1439,19 @@ async function registerDevice() {
    * direction would leave a phone holding nothing, with nothing to show for
    * it.
    *
-   * WHY `want_collector` IS NOT SENT HERE YET. The server only mints when it
-   * is asked to, and the page is not yet able to do anything with what comes
-   * back: handing the credential down needs the rest of the enrolment half —
-   * the explanation screen, the two permission steps, the place list, and the
-   * {type:"collector"} message in ios/COLLECTOR.md §3. Asking to mint before
-   * that exists would mint a credential and drop it on the floor, once per
-   * foreground, which is worse than not asking. So this call reports the
-   * shell's state and nothing more; the day `want_collector: true` joins this
-   * same body, the server's side of the contract is already right.
+   * WHY `want_collector` IS NOT SENT HERE. Enrolment is a deliberate tap on
+   * your own card in the Map tab (`enrolCollector` in map-view.js), not
+   * something a foreground does behind your back: that is the one place that
+   * has the place list to hand down with it, and the one place a permission
+   * prompt may honestly follow from. This call reports the shell's state and
+   * nothing more, so the server knows not to rotate a credential out from
+   * under an upload — the reason the flag exists.
+   *
+   * The consequence, which is deliberate but is a real limit: a phone that
+   * loses its credential to a 401 does not silently get a new one on the next
+   * foreground. It needs one tap. Wiring that would mean minting from a path
+   * that cannot hand the result down, which is how a credential gets issued
+   * and dropped.
    */
   const heldByShell = () => new Promise((resolve) => {
     let settled = false;

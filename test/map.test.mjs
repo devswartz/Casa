@@ -32,6 +32,7 @@ import {
   editorSheetHtml, faultOf, fixesIn, isPet, isRecent, isRough, kindOf,
   mapHandleHtml, mapShellHtml, memberRow, peopleInitials, personActsHtml, pinHtml,
   placesSheetHtml, routeRuns, runMetres, tripRows, whenWord, whereLine,
+  collectorActsHtml, collectorPlaces, collectorStepFor, enrolCollector,
 } from '../web/assets/map-view.js';
 import { PLACE_KINDS, placeGlyph } from '../web/assets/places.js';
 import { thinTrack } from '../dist/people.js';
@@ -64,6 +65,13 @@ function proseLiterals(src) {
     // are allowed because a literal is often one half of a built id.
     if (/^[-_./]*[a-z0-9]+([-_./][a-z0-9]+)*[-_./]*$/.test(text)) continue;
     if (/^[a-z-]+:/.test(text)) continue;                 // a CSS declaration
+    /* An attribute selector — `[data-map-live]` — is a selector and can never
+       be screen text; the rule above misses it only because of the brackets.
+       Without this, any banned word appearing in a data-attribute NAME reads
+       as copy, which is a false positive rather than a caught lie. The
+       attribute's VALUE still cannot hide anything: a selector has none, and
+       a rendered `data-x="…"` is stripped as markup before this point. */
+    if (/^\[[^\]]*\]$/.test(text)) continue;
     out.push(text);
   }
   return out;
@@ -637,6 +645,11 @@ test('NOT ONE BANNED WORD REACHES THE SCREEN', () => {
     'stale', 'fuse', 'accuracy', 'ingest', 'zone', 'radius', 'metres', 'meters',
     'geofence', 'interpolat', 'significant location', 'device_tracker',
     'Home Assistant', 'websocket', 'entity', 'truncated', 'thinned', 'poll',
+    /* Added with the live-location control, 2026-11-29. Turning it on hands a
+       pass from the server down to the app, and NONE of that may reach the
+       screen: what the reader gets is "Live location is on." The mechanism is
+       in ios/COLLECTOR.md §3, where the reader is a maintainer. */
+    'credential', 'token', 'bearer', 'keychain', 'mint', 'enrol', 'enroll', 'bridge',
   ];
   const prose = proseLiterals(CODE);
   assert.ok(prose.length >= 20, `only ${prose.length} prose literals found — the scan broke`);
@@ -736,7 +749,26 @@ test('every word §12 kept is still rendered', () => {
 
 test('the tab never claims to be live, and nothing on it pulses to suggest a feed', () => {
   const prose = proseLiterals(CODE).join('\n');
-  assert.ok(!/\blive\b/i.test(prose), 'the tab called itself live');
+  /*
+   * "live location" is the ONE allowed exception, added 2026-11-29, and it is
+   * a different claim from the one this test exists to stop.
+   *
+   * The ban is on the tab implying its POSITIONS are a live feed. They are
+   * not: they are polled, and the honest claim is the age on every row, which
+   * is why the assertion below about the ages ticking is in this same test.
+   * "Turn on live location" names a SETTING ON THE PHONE — the words
+   * ios/COLLECTOR.md §1 already promises the user, and the words iOS uses for
+   * it — and says nothing about how fresh anything on screen is.
+   *
+   * It is allowed by exact phrase and COUNTED, so the exception cannot spread
+   * into the claim it is carved out of: strip the phrase, and not one bare
+   * "live" may remain anywhere in the module's prose.
+   */
+  const named = prose.match(/live location/gi) || [];
+  assert.ok(named.length >= 1 && named.length <= 6,
+    `"live location" appears ${named.length} times — the carve-out is spreading`);
+  const rest = prose.replace(/live location/gi, ' ');
+  assert.ok(!/\blive\b/i.test(rest), 'the tab called itself live');
   assert.ok(!/real[- ]?time/i.test(prose));
   // The honest claim is made by the ages, which is why they are the one thing
   // that must re-render on a tick whether the payload changed or not.
@@ -750,4 +782,296 @@ test('whenWord says the day the way a person would', () => {
   assert.equal(whenWord(noon - 24 * HOUR, noon), 'yesterday');
   assert.match(whenWord(noon - 3 * 24 * HOUR, noon), /^[A-Z][a-z]+day$/);
   assert.match(whenWord(noon - 20 * 24 * HOUR, noon), /^[A-Z][a-z]{2} \d+$/);
+});
+
+/* ============================================ live location, on this phone
+ *
+ * Turning it on is three parties: the server issues the phone's pass, the
+ * native app keeps it, and the page is the only one that can talk to both.
+ * What is asserted here is the part that can silently go wrong.
+ *
+ *  1. OUTSIDE THE APP IT IS NOT OFFERED AT ALL. A browser has nowhere to keep
+ *     a pass, so the control must be absent rather than present and broken —
+ *     and no request may be made either, because a pass issued to a page that
+ *     cannot store it is a pass issued and dropped, once per tap.
+ *  2. THE ROSTER IS HONOURED. Nobody is switched on yet, so this is the state
+ *     it will actually be developed and first used against; it must say so
+ *     plainly and must stand the app down rather than merely not issue.
+ *  3. THE HAND-DOWN IS VERIFIED, NOT ASSUMED. postMessage has no reply, so
+ *     the only honest check is to ask the app again afterwards. A page that
+ *     reported success off its own postMessage would say "on" for a phone
+ *     holding nothing.
+ *
+ * Nothing here touches a real house, a real phone or a real pass: the bridge
+ * and the server are both fakes, and the pass is an obvious fixture string.
+ */
+
+/** The app's bridge, recording what it was handed. */
+const fakeBridge = () => {
+  const sent = [];
+  return { sent, postMessage: (m) => sent.push(m) };
+};
+
+/** `casa1.<id>.<secret>` shaped, and plainly a fixture. */
+const FIXTURE_PASS = `casa1.${'0'.repeat(16)}.${'t'.repeat(43)}`;
+
+/**
+ * A server that answers POST /api/v1/devices and records the body.
+ * `issue: false` is a member the roster has not switched on.
+ */
+const fakeApi = ({ enabled = true, issue = true, throws = false } = {}) => {
+  const calls = [];
+  return {
+    calls,
+    apiJson: async (url, opts) => {
+      calls.push({ url, body: JSON.parse(opts.body) });
+      if (throws) throw new Error('500');
+      return {
+        ok: true, apns_configured: true, collector_enabled: enabled,
+        ...(enabled && issue
+          ? { collector: { id: '0'.repeat(16), credential: FIXTURE_PASS, expires: T0 + 1 } }
+          : {}),
+      };
+    },
+  };
+};
+
+/** The app's status, as the bridge would push it. */
+const shellSays = (over = {}) => ({
+  available: true, enabled: false, has_credential: false,
+  authorization: 'notDetermined', precise: true, queued: 0, places: 0,
+  monitoring: false, bursting: false, last_error: null, ...over,
+});
+
+test('outside the app it is not offered, and nothing is asked for', async () => {
+  const api = fakeApi();
+  // No bridge at all: a browser.
+  const out = await enrolCollector({
+    bridge: null, apiJson: api.apiJson, shellStatus: async () => null,
+    origin: 'https://example.invalid', places: [],
+  });
+  assert.equal(out.state, 'unavailable');
+  assert.equal(api.calls.length, 0, 'a browser asked the server to issue a pass');
+
+  /*
+   * The missing bridge must stop it ON ITS OWN.
+   *
+   * The first version of this test only ever paired a null bridge with a
+   * silent `shellStatus`, so the SECOND guard caught every case and removing
+   * the first one failed nothing — the absence of a bridge was being read as
+   * a pass. Here the app answers while the bridge is gone, which is the only
+   * arrangement that makes the first guard load-bearing: without it this
+   * reaches `bridge.postMessage` and throws.
+   */
+  const answered = await enrolCollector({
+    bridge: null, apiJson: api.apiJson,
+    shellStatus: async () => shellSays({ has_credential: true, authorization: 'always' }),
+    origin: 'https://example.invalid', places: [],
+  });
+  assert.equal(answered.state, 'unavailable');
+  assert.equal(api.calls.length, 0, 'it asked the server with nowhere to put the answer');
+
+  // A bridge that never answers is not the app either, and must be read the
+  // same way — never as "holds none", which would ask for one regardless.
+  const b = fakeBridge();
+  const silent = await enrolCollector({
+    bridge: b, apiJson: api.apiJson, shellStatus: async () => null,
+    origin: 'https://example.invalid', places: [],
+  });
+  assert.equal(silent.state, 'unavailable');
+  assert.equal(api.calls.length, 0, 'a silent app asked the server to issue a pass');
+  assert.equal(b.sent.length, 0);
+
+  // And the control draws nothing at all without the app's answer.
+  assert.equal(collectorActsHtml(DEVON, stateOf({ collector: { shell: null } })), '');
+  assert.equal(collectorActsHtml(DEVON, stateOf()), '');
+});
+
+test('it is only ever on your own card', () => {
+  const on = { shell: shellSays(), state: null, busy: false };
+  assert.match(collectorActsHtml(DEVON, stateOf({ collector: on })), /Turn on live location/);
+  for (const other of [VIDA, MILEY]) {
+    assert.equal(collectorActsHtml(other, stateOf({ collector: on })), '',
+      `${other.key} was offered live location`);
+  }
+  // personActsHtml is the surface it actually reaches, so assert it there too.
+  const day = stateOf({ key: 'devon', collector: on });
+  assert.match(personActsHtml(DEVON, day, false), /Turn on live location/);
+  assert.doesNotMatch(personActsHtml(VIDA, day, false), /live location/i);
+});
+
+test('a member the roster has not switched on is told plainly, and stood down', async () => {
+  const api = fakeApi({ enabled: false });
+  const b = fakeBridge();
+  const out = await enrolCollector({
+    bridge: b, apiJson: api.apiJson, shellStatus: async () => shellSays(),
+    origin: 'https://home.example', places: [{ id: 'home', lat: HOME.lat, lon: HOME.lon, radius_m: 150 }],
+  });
+  assert.equal(out.state, 'off');
+
+  // Stood DOWN, not merely not issued: "no new pass" is not "stopped".
+  assert.equal(b.sent.length, 1);
+  assert.equal(b.sent[0].type, 'collector');
+  assert.equal(b.sent[0].enabled, false);
+  // Nothing was handed down that it could keep, and the key is ABSENT.
+  assert.ok(!Object.prototype.hasOwnProperty.call(b.sent[0], 'credential'));
+
+  // The card says so in one line, with no button pretending otherwise.
+  const html = collectorActsHtml(DEVON, stateOf({ collector: { shell: shellSays(), state: 'off' } }));
+  assert.match(html, /isn’t available/);
+  assert.doesNotMatch(html, /<button/, 'a control that cannot do anything was still drawn');
+});
+
+test('the hand-down succeeds, is verified by asking again, and reads as on', async () => {
+  const api = fakeApi();
+  const b = fakeBridge();
+  let look = 0;
+  const out = await enrolCollector({
+    bridge: b,
+    apiJson: api.apiJson,
+    // Holds none before; holds one with full permission after.
+    shellStatus: async () => (look++ === 0
+      ? shellSays()
+      : shellSays({ has_credential: true, authorization: 'always' })),
+    origin: 'https://home.example',
+    places: [
+      { id: 'home', lat: HOME.lat, lon: HOME.lon, radius_m: 150 },
+      { id: 'nowhere', lat: null, lon: null, radius_m: 100 },
+    ],
+    deviceToken: 'a'.repeat(64),
+    deviceName: 'iPhone',
+  });
+  assert.equal(out.state, 'on');
+
+  // What the server was asked, exactly once.
+  assert.equal(api.calls.length, 1);
+  assert.equal(api.calls[0].url, '/api/v1/devices');
+  assert.equal(api.calls[0].body.want_collector, true);
+  assert.equal(api.calls[0].body.has_credential, false, 'it claimed to hold one when it did not');
+  assert.equal(api.calls[0].body.token, 'a'.repeat(64));
+
+  // What the app was handed: the pass, the origin, and the watched places in
+  // the bridge's own shape — one of them dropped for having no centre.
+  const down = b.sent.find((m) => m.type === 'collector');
+  assert.ok(down, 'nothing was handed down');
+  assert.equal(down.enabled, true);
+  assert.equal(down.credential, FIXTURE_PASS);
+  assert.equal(down.origin, 'https://home.example');
+  assert.deepEqual(down.places, [{ id: 'home', lat: HOME.lat, lon: HOME.lon, radius: 150 }]);
+
+  // Full permission already: nothing more to ask iOS for.
+  assert.equal(b.sent.filter((m) => m.type === 'collectorPermission').length, 0);
+  assert.match(collectorActsHtml(DEVON, stateOf({
+    collector: { shell: shellSays({ has_credential: true, authorization: 'always' }), state: 'on' },
+  })), /Live location is on\./);
+});
+
+test('an app that already holds one says so, and is not issued another', async () => {
+  const api = fakeApi();
+  const held = shellSays({ has_credential: true, authorization: 'always' });
+  const out = await enrolCollector({
+    bridge: fakeBridge(), apiJson: api.apiJson, shellStatus: async () => held,
+    origin: 'https://home.example', places: [],
+  });
+  assert.equal(out.state, 'on');
+  assert.equal(api.calls[0].body.has_credential, true,
+    'the server was not told the app already holds one');
+});
+
+test('permission is asked for one step at a time, and never claimed early', async () => {
+  assert.equal(collectorStepFor('notDetermined'), 'whenInUse');
+  assert.equal(collectorStepFor('whenInUse'), 'always');
+  // Nothing left to ask, or nothing that asking would fix.
+  for (const a of ['always', 'denied', 'restricted', undefined, null]) {
+    assert.equal(collectorStepFor(a), null, `asked again at ${a}`);
+  }
+
+  const api = fakeApi();
+  const b = fakeBridge();
+  let look = 0;
+  const out = await enrolCollector({
+    bridge: b, apiJson: api.apiJson,
+    shellStatus: async () => (look++ === 0
+      ? shellSays()
+      : shellSays({ has_credential: true, authorization: 'notDetermined' })),
+    origin: 'https://home.example', places: [],
+  });
+  assert.equal(out.state, 'permission');
+  const steps = b.sent.filter((m) => m.type === 'collectorPermission');
+  assert.equal(steps.length, 1, 'more than one prompt in the same breath');
+  assert.equal(steps[0].step, 'whenInUse');
+
+  // And it does not read as on until iOS has actually answered.
+  const html = collectorActsHtml(DEVON, stateOf({
+    collector: { shell: shellSays({ has_credential: true }), state: 'permission' },
+  }));
+  assert.doesNotMatch(html, /is on\./, 'it claimed to be on before permission was given');
+  assert.match(html, /Allow location access/);
+});
+
+test('every way it can fail says so, and leaves nothing looking armed', async () => {
+  // The server refused.
+  const dead = await enrolCollector({
+    bridge: fakeBridge(), apiJson: fakeApi({ throws: true }).apiJson,
+    shellStatus: async () => shellSays(), origin: 'https://home.example', places: [],
+  });
+  assert.equal(dead.state, 'failed');
+
+  // The server said yes but the app ended up holding nothing — the case a
+  // page that trusted its own postMessage would have called success.
+  const lost = await enrolCollector({
+    bridge: fakeBridge(), apiJson: fakeApi().apiJson,
+    shellStatus: async () => shellSays(), origin: 'https://home.example', places: [],
+  });
+  assert.equal(lost.state, 'failed', 'a phone holding nothing was reported as on');
+
+  const html = collectorActsHtml(DEVON, stateOf({
+    collector: { shell: shellSays(), state: 'failed' },
+  }));
+  assert.match(html, /Couldn’t turn on live location\./);
+  assert.match(html, /Try again/);
+  assert.doesNotMatch(html, /is on\./);
+
+  // In flight it says what it is doing and cannot be tapped again.
+  const busy = collectorActsHtml(DEVON, stateOf({ collector: { shell: shellSays(), busy: true } }));
+  assert.match(busy, /disabled/);
+  assert.match(busy, /Turning on…/);
+});
+
+test('collectorPlaces renames the one field and drops what it cannot use', () => {
+  assert.deepEqual(collectorPlaces([
+    { id: 'home', lat: 1, lon: 2, radius_m: 150 },
+    { id: 'bare', lat: 3, lon: 4 },
+    { id: 'nolat', lat: null, lon: 5, radius_m: 100 },
+    { id: '', lat: 6, lon: 7, radius_m: 100 },
+  ]), [
+    { id: 'home', lat: 1, lon: 2, radius: 150 },
+    { id: 'bare', lat: 3, lon: 4, radius: PLACE_RADIUS_M },
+  ]);
+  assert.deepEqual(collectorPlaces(null), []);
+});
+
+test('the page half and the bridge contract still name the same things', () => {
+  /*
+   * The three surfaces of this flow live in three languages and only one of
+   * them is compiled here, so this is the mechanical check that they still
+   * line up. It is deliberately about the few strings that carry the
+   * contract, because those are what drift when one side is edited alone.
+   */
+  const app = readFileSync(new URL('../web/assets/app.js', import.meta.url), 'utf8');
+  const doc = readFileSync(new URL('../ios/COLLECTOR.md', import.meta.url), 'utf8');
+
+  // The page asks the app, and sends the answer on the enrolment call.
+  assert.match(SRC, /type: 'collectorStatus'/);
+  assert.match(SRC, /has_credential: before\.has_credential === true/);
+  assert.match(SRC, /want_collector: true/);
+  // And on the every-foreground call, which is a different place.
+  assert.match(app, /has_credential: await heldByShell\(\)/);
+
+  // The hand-down is the shape ios/COLLECTOR.md §3 documents.
+  assert.match(SRC, /type: 'collector', enabled, origin/);
+  assert.match(SRC, /type: 'collectorPermission', step/);
+  for (const key of ['want_collector', 'has_credential', 'collectorStatus', 'collectorPermission']) {
+    assert.ok(doc.includes(key), `${key} is not in the contract document`);
+  }
 });
