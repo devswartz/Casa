@@ -36,3 +36,30 @@ people:
     battery: null
     geocode: null
     visible_to: [admin, member]
+
+  # Not everyone on a family map carries a phone. A pet tracker is an ordinary
+  # member with three differences, and each one is spelled out rather than
+  # guessed at:
+  #
+  #  - **no `ha_person`.** The field is optional. Presence automations key off
+  #    phones, so there is no `person.*` entity for a collar and never will
+  #    be; naming one to fill the slot would put a dead id in the file.
+  #  - **its percentage is not a companion-app `_battery_level`.** The
+  #    `_battery_state` companion entity is derived from that suffix, so on an
+  #    id without it there is nothing to derive and casa reports no charge
+  #    state rather than inventing one.
+  #  - **charging is its own binary_sensor**, named here. `on` becomes the word
+  #    "charging"; `off` reports nothing, because the badge only ever says
+  #    charging and a false reads the same as no reading.
+  #
+  # Everything else is identical: it is named in `trackers`, it produces real
+  # fixes, and the same stay derivation applies. A tracker that parks its GPS
+  # radio while at home is exactly the silence a NAMED place bridges.
+  - key: pet
+    name: Pet
+    trackers:
+      - device_tracker.pet_collar
+    battery: sensor.pet_collar_battery
+    charging: binary_sensor.pet_collar_charging
+    geocode: null
+    visible_to: [admin, member]

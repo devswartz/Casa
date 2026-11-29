@@ -38,9 +38,25 @@ import type { HaClient, HaState } from './ha.js';
 export interface PersonConfig {
   key: string;
   name: string;
-  ha_person: string;
+  /**
+   * The automation-side `person.*` entity, when there is one.
+   *
+   * Documentation only — nothing in this module reads it, and that is on
+   * purpose: presence belongs to HA and casa resolves position from
+   * `trackers`. Optional because not everyone on the map is a person. The
+   * dog's collar has no `person` entity and never will — the six presence
+   * automations key off phones — and writing `person.miley` here to satisfy
+   * the type would put a lie in the one file that exists to be read.
+   */
+  ha_person?: string | null;
   trackers: string[];
   battery?: string | null;
+  /**
+   * An explicit charging entity, for a tracker that reports it as its own
+   * `binary_sensor` instead of as the companion app's `_battery_state`
+   * string. See `batteryState()`.
+   */
+  charging?: string | null;
   geocode?: string | null;
   visible_to: string[];
 }
@@ -1709,10 +1725,28 @@ export class People {
    * the YAML: the companion app always creates the pair, and a second nullable
    * field per person for a string nobody will ever set differently is config
    * nobody will maintain. Guarded by existence, so a wrong guess is a null.
+   *
+   * The dog's collar broke both halves of that, so it says what it means:
+   *
+   *  - it reports charging as a `binary_sensor`, whose state is `on`, and the
+   *    UI's charging test looks for the WORD — `on` is not one. Mapped here,
+   *    and `off` becomes null rather than "not charging": the badge only ever
+   *    says charging, so a false reads the same as no reading;
+   *  - its percentage lives on `sensor.<id>_battery`, which does not end in
+   *    `_battery_level`, so the derivation below was a no-op that looked up
+   *    the PERCENTAGE entity and returned "62" as a battery state. Nothing
+   *    renders it today, but a number masquerading as a state on a field
+   *    consumers test for the word "charging" is a trap set for later.
    */
   private batteryState(cfg: PersonConfig): string | null {
+    if (cfg.charging) {
+      const s = this.entityState(cfg.charging);
+      return s === 'on' ? 'charging' : s === 'off' ? null : s;
+    }
     if (!cfg.battery) return null;
-    return this.entityState(cfg.battery.replace(/_battery_level$/, '_battery_state'));
+    const derived = cfg.battery.replace(/_battery_level$/, '_battery_state');
+    if (derived === cfg.battery) return null;
+    return this.entityState(derived);
   }
 
   timeline(key: string, dayISO: string, tz: string):

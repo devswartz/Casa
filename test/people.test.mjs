@@ -92,10 +92,10 @@ function fakeHa({ record = false } = {}) {
 }
 
 const dirs = [];
-function store({ seedPlaces = true, ha = fakeHa() } = {}) {
+function store({ seedPlaces = true, ha = fakeHa(), roster = PEOPLE } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'casa-people-'));
   dirs.push(dir);
-  const people = new People(dir, PEOPLE, ha, () => {});
+  const people = new People(dir, roster, ha, () => {});
   if (seedPlaces) {
     people.upsertPlace({ name: 'Home', lat: HOME.lat, lon: HOME.lon, radius_m: 100, icon: 'home' });
     people.upsertPlace({ name: 'Work', lat: WORK.lat, lon: WORK.lon, radius_m: 150 });
@@ -1502,6 +1502,48 @@ test('retention keeps the open visit however old, and the straddling one whole',
 
 // ---------------------------------------------------------------- surfaces ---
 
+/*
+ * Not everyone on the map carries a phone.
+ *
+ * The dog's Tractive collar is the first member with no `person` entity, a
+ * percentage on `sensor.<id>_battery` rather than `_battery_level`, and
+ * charging as a binary_sensor. Each of those broke a different assumption
+ * that had only ever met a companion app, and the `_battery_level` →
+ * `_battery_state` derivation was the dangerous one: it was a no-op on this
+ * id, so it read the PERCENTAGE back as a battery state and reported "62".
+ */
+test('a tracker with no person entity still places, and charging is a word', () => {
+  const COLLAR = [{
+    key: 'dog', name: 'Dog',
+    trackers: ['device_tracker.collar'],
+    battery: 'sensor.collar_battery',
+    charging: 'binary_sensor.collar_charging',
+    geocode: null,
+    visible_to: ['admin', 'member'],
+  }];
+  const ha = fakeHa();
+  const { people } = store({ ha, roster: COLLAR });
+
+  ha.put('sensor.collar_battery', '62');
+  people.ingest({ person: 'dog', ts_ms: Date.now(), lat: HOME.lat, lon: HOME.lon,
+    accuracy: 30, source: 'ha:device_tracker.collar' });
+
+  let d = people.one('dog');
+  assert.equal(d.state, 'home', 'a member with no person entity must still resolve a place');
+  assert.equal(d.battery, 62);
+  // The bug: `sensor.collar_battery` does not end in `_battery_level`, so the
+  // derivation returned the percentage entity's own state as a battery state.
+  assert.equal(d.battery_state, null, 'a percentage leaked into battery_state');
+
+  ha.put('binary_sensor.collar_charging', 'off');
+  assert.equal(people.one('dog').battery_state, null, '`off` is not a state worth reporting');
+  ha.put('binary_sensor.collar_charging', 'on');
+  d = people.one('dog');
+  assert.equal(d.battery_state, 'charging', '`on` has to become the word the UI looks for');
+  assert.equal(people.live().length, 1);
+  assert.deepEqual(people.visibleTo('member').map((p) => p.key), ['dog']);
+});
+
 test('visibility, battery and geocode read only what exists', () => {
   const { ha, people } = store();
   assert.deepEqual(people.visibleTo('admin').map((p) => p.key), ['person_one', 'person_two']);
@@ -1780,6 +1822,12 @@ test('the shipped people.yaml is valid and names the GPS trackers', () => {
    * spelled `null` rather than named, so a permanently absent entity is never
    * mistaken for a missing one. Both shapes have to be present: one person who
    * names battery and geocode, one who names neither.
+   *
+   * `ha_person` is OPTIONAL, and that is the contract rather than a loophole:
+   * the dog's collar has no `person` entity and inventing one would put a
+   * dead id in the file. When a member does name one it still has to be a
+   * person entity, because a `device_tracker` there would read as the mapping
+   * deferring to presence — the exact thing this file exists to prevent.
    */
   const cfgPath = ['people.yaml', 'people.example.yaml']
     .map((n) => join(here, '..', 'config', n)).find((f) => existsSync(f));
@@ -1791,7 +1839,9 @@ test('the shipped people.yaml is valid and names the GPS trackers', () => {
   for (const p of cfg) {
     assert.match(p.key, /^[a-z0-9_]+$/, `${p.key}: a key is a lowercase slug`);
     assert.ok(p.name, `${p.key}: no display name`);
-    assert.match(p.ha_person, /^person\./, `${p.key}: ha_person is not a person entity`);
+    if (p.ha_person != null) {
+      assert.match(p.ha_person, /^person\./, `${p.key}: ha_person is not a person entity`);
+    }
     assert.ok(Array.isArray(p.trackers) && p.trackers.length,
       `${p.key}: no tracker named, so this person can never be placed`);
     for (const t of p.trackers) {
@@ -1802,6 +1852,10 @@ test('the shipped people.yaml is valid and names the GPS trackers', () => {
       assert.ok(p[k] === null || /^sensor\./.test(p[k]),
         `${p.key}: ${k} must be a sensor entity or null, not ${JSON.stringify(p[k])}`);
     }
+    // Charging is the one field that may legitimately be a binary_sensor: a
+    // collar reports it as one. Absent is fine; a wrong domain is not.
+    assert.ok(p.charging == null || /^(binary_)?sensor\./.test(p.charging),
+      `${p.key}: charging must be a sensor entity or null, not ${JSON.stringify(p.charging)}`);
   }
   // The read-what-exists path and the nothing-to-read path both have to be
   // represented, or the live-surface test above is covering a shape nothing
