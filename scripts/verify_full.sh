@@ -65,7 +65,9 @@ chk "a forged session cookie is rejected"   401 "$(code -H 'Cookie: casa_sid=for
 chk "deep link into a tab still serves app" 200 "$(code $API/some/deep/link)"
 chk "stylesheet"                           200 "$(code $API/assets/styles.css)"
 chk "lab view module"                      200 "$(code $API/assets/lab-view.js)"
-for m in parts cameras-view money-view apps-view thing-view; do
+# icons.js is the whole glyph table and places.js the place vocabulary; a 404
+# on either empties every icon in the app, which no other check would notice.
+for m in parts cameras-view money-view apps-view thing-view icons places; do
   chk "$m module" 200 "$(code $API/assets/$m.js)"
 done
 # Until 2026-11-26 the SPA fallback answered 200 with index.html for any
@@ -420,7 +422,7 @@ print('store:', d.get('points'), 'points,', d.get('visits'), 'visits, backfilled
 # not. Adding checks never breaks this; losing them always does. Raise the
 # floor when a section is merged in — and if someone forgets, the run still
 # passes rather than blocking on a stale constant.
-CHECKS_EXPECTED=94
+CHECKS_EXPECTED=96
 TOTAL=$((PASS + FAIL))
 
 echo

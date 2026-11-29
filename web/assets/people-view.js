@@ -18,6 +18,9 @@
  * does not get to make this the one page in the house that reads 17:04.
  */
 import { svg } from './icons.js?v=21';
+/* Places are their own vocabulary — a kind key, not a glyph name. See
+   places.js for why the two are kept apart. */
+import { PLACE_KINDS, placeGlyph } from './places.js?v=21';
 import { detailHead, esc, statsHtml } from './parts.js?v=21';
 
 /* One hue per person, so the dot on the map and the chip on the card are
@@ -26,17 +29,6 @@ import { detailHead, esc, statsHtml } from './parts.js?v=21';
 const HUES = ['200 85%', '322 60%', '150 52%', '268 70%', '186 70%', '42 92%'];
 export const peopleHue = (i) => HUES[i % HUES.length];
 
-/* A place's keyword, the word for it, and the glyph it borrows. icons.js
-   belongs to another section, so these are the closest existing glyphs
-   rather than eight new ones. */
-const PLACE_ICONS = [
-  ['home', 'Home', 'home'], ['work', 'Work', 'description'],
-  ['school', 'School', 'menu_book'], ['gym', 'Gym', 'local_fire_department'],
-  ['store', 'Store', 'inventory_2'], ['family', 'Family', 'group'],
-  ['church', 'Church', 'forum'], ['park', 'Park', 'weekend'],
-];
-const GLYPH = new Map(PLACE_ICONS.map(([k, , g]) => [k, g]));
-const glyphOf = (icon) => GLYPH.get(String(icon || '')) || 'home';
 
 /* The radius ladder, in feet, so the control always lands on a round number.
    Ends clamp inside the API's 25–20000 m: 100 ft is 30 m, 65600 ft is 20 km. */
@@ -463,7 +455,7 @@ function placesHtml(places, canEdit, meHasFix, meOnMap) {
       ? [`<button class="people-place-row" data-people-place="${esc(pl.id)}" type="button">`, '</button>']
       : ['<div class="people-place-row flat">', '</div>'];
     return `${open}
-      <span class="people-plg">${svg(glyphOf(pl.icon))}</span>
+      <span class="people-plg">${svg(placeGlyph(pl.icon))}</span>
       <span class="people-who"><b>${esc(pl.name)}</b><s>${esc(ftWord(ft))} radius${mirrored ? ' · mirrors a Home Assistant zone' : ''}</s></span>
       ${mirrored ? `<span class="people-lk">${svg('lock')}</span>` : ''}
       ${canEdit ? `<span class="people-go">${svg('chevron_right')}</span>` : ''}
@@ -677,9 +669,9 @@ function editorHtml(e) {
         placeholder="Work, Gym, School" autocomplete="off" enterkeyhint="done"></label>
     <label class="people-field"><em>Radius<b id="people-radv">${esc(ftWord(RADII_FT[idx]))}</b></em>
       <input id="people-rad" type="range" min="0" max="${RADII_FT.length - 1}" step="1" value="${idx}"></label>
-    <div class="people-icons">${PLACE_ICONS.map(([k, word, g]) => `
-      <button class="people-ic${e.icon === k ? ' on' : ''}" data-people-icon="${k}" type="button">
-        ${svg(g)}<s>${word}</s></button>`).join('')}</div>
+    <div class="people-icons">${PLACE_KINDS.map(({ key, word, glyph }) => `
+      <button class="people-ic${e.icon === key ? ' on' : ''}" data-people-icon="${key}" type="button">
+        ${svg(glyph)}<s>${word}</s></button>`).join('')}</div>
     <p class="people-coord" id="people-coord">${esc(coordWord(e))}</p>
     <p class="people-err" id="people-err" hidden></p>
     <div class="acts">
@@ -995,7 +987,7 @@ export function createPeopleTab(deps) {
       // stroke-opacity attribute on the way back.
       c.getElement?.()?.classList.toggle('editing', !!editing);
 
-      const html = `<i class="people-pl${editing ? ' editing' : ''}"><span class="people-plg">${svg(glyphOf(pl.icon))}</span><b>${esc(pl.name)}</b></i>`;
+      const html = `<i class="people-pl${editing ? ' editing' : ''}"><span class="people-plg">${svg(placeGlyph(pl.icon))}</span><b>${esc(pl.name)}</b></i>`;
       let lab = st.labels.get(pl.id);
       if (!lab) {
         lab = L.marker(ll, {
@@ -1153,7 +1145,7 @@ export function createPeopleTab(deps) {
     if (!st.editCircle) {
       st.editCircle = L.circle(ll, { radius: e.radius_m, className: 'people-editring', interactive: false }).addTo(st.map);
     } else { st.editCircle.setLatLng(ll); st.editCircle.setRadius(e.radius_m); }
-    const pinHtml = `<i class="people-mk pin"><b>${svg(glyphOf(e.icon))}</b></i>`;
+    const pinHtml = `<i class="people-mk pin"><b>${svg(placeGlyph(e.icon))}</b></i>`;
     if (!st.editMark) {
       st.editMark = L.marker(ll, {
         icon: divIcon(L, pinHtml), draggable: true, autoPan: true, zIndexOffset: 900,

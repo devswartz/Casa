@@ -15,7 +15,9 @@
  *   · the resolution chain's ORDER (mdi > device_class > name > domain)
  *   · the mdi normalising rule, which is what stops MDI_ICON going back to
  *     being a closed list that has to be edited for every new icon
- *  */
+ *   · place kinds and device glyphs stay two vocabularies, with one explicit
+ *     bridge between them and no inference either way
+ */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
@@ -23,13 +25,14 @@ import {
   iconFor, mdiGlyph, reachableGlyphs,
 } from '../dist/icons.js';
 import { ICONS, ICON_HUE, hueOf, svg } from '../web/assets/icons.js';
+import { PLACE_KINDS, placeGlyph } from '../web/assets/places.js';
 
 const glyphNames = Object.keys(ICONS);
 const hueNames = Object.keys(ICON_HUE);
 const reachable = reachableGlyphs();
 
 console.log(`      ${glyphNames.length} inlined glyphs · ${hueNames.length} device glyphs`
-  + ` · ${reachable.length} reachable ·`);
+  + ` · ${reachable.length} reachable · ${PLACE_KINDS.length} place kinds`);
 
 /* ------------------------------------------------- the tables are real --- */
 
@@ -213,4 +216,51 @@ test('a speaker is not a television', () => {
     { friendly_name: 'Kitchen Alexa', device_class: 'speaker' }), 'speaker');
   assert.equal(iconFor('media_player.living_room_tv',
     { friendly_name: 'Living Room TV' }), 'tv');
+});
+
+/* ------------------------------------------------ places are their own --- */
+
+test('the place vocabulary is complete, explicit and drawable', () => {
+  assert.ok(PLACE_KINDS.length >= 4 && PLACE_KINDS.length <= 12,
+    `${PLACE_KINDS.length} place kinds — the picker is a grid on a phone`);
+  const keys = new Set();
+  for (const k of PLACE_KINDS) {
+    assert.match(k.key, /^[a-z0-9_-]{1,32}$/, `${k.key} would not survive the API's sanitiser`);
+    assert.ok(!keys.has(k.key), `duplicate place kind ${k.key}`);
+    keys.add(k.key);
+    assert.ok(k.word && k.word.length <= 10, `${k.key} needs a short label for the grid`);
+    // Declared, never inferred from the key — see the next test for why.
+    assert.ok(k.glyph, `${k.key} does not declare a glyph`);
+    assert.ok(ICONS[k.glyph], `place kind ${k.key} draws '${k.glyph}', which is not inlined`);
+  }
+  assert.ok(keys.has('other'), 'the picker needs a generic kind or it is a dead end');
+});
+
+test('a place kind is never taken for a glyph name, in either direction', () => {
+  // The two vocabularies overlap by accident ('home' is both) and must stay
+  // independent. `placeGlyph` is the ONLY bridge, and it is driven by
+  // PLACE_KINDS alone: a glyph name that is not a declared kind must not
+  // resolve to itself just because a glyph of that name happens to exist.
+  const kinds = new Set(PLACE_KINDS.map((k) => k.key));
+  for (const g of glyphNames) {
+    if (kinds.has(g)) continue;
+    assert.equal(placeGlyph(g), 'place',
+      `placeGlyph('${g}') leaked a glyph name into the place vocabulary`);
+  }
+  // And the mirror: a glyph that exists only for the picker must not be
+  // something a device can resolve to.
+  const placeOnly = PLACE_KINDS.map((k) => k.glyph).filter((g) => !DEVICE_GLYPHS.has(g));
+  assert.ok(placeOnly.length > 0, 'the two vocabularies have collapsed into one');
+  for (const g of placeOnly) assert.ok(!reachable.includes(g), `${g} is reachable from a device`);
+});
+
+test('placeGlyph is total — an unknown or retired kind still draws something', () => {
+  // `park` was offered as a place kind and retired; a row saved then must not
+  // render as an empty pin today.
+  for (const bad of ['park', '', null, undefined, 'nonsense', 0]) {
+    const g = placeGlyph(bad);
+    assert.ok(ICONS[g], `placeGlyph(${JSON.stringify(bad)}) gave an undrawable '${g}'`);
+  }
+  assert.equal(placeGlyph('home'), 'home');
+  assert.equal(placeGlyph('gym'), 'exercise', 'a kind and its glyph are allowed to differ');
 });
