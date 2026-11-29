@@ -38,12 +38,11 @@ final class CollectorUploader: NSObject, URLSessionDataDelegate {
     private let backgroundIdentifier = "com.devswartz.casa.collector.upload"
     private let q = DispatchQueue(label: "com.devswartz.casa.collector.upload")
 
-    /// Set by the controller. Reports the phone's own state alongside the
-    /// points so casa can say "live location is off on this phone" instead of
-    /// just going quiet — the silent-downgrade trap.
-    var deviceEnvelope: () -> [String: Any] = { () -> [String: Any] in [:] }
     /// Called when the server rejects the credential, so the controller can
-    /// stop and wait for the web layer to mint a new one.
+    /// stop and wait for the web layer to mint a new one. Deliberately a
+    /// plain, non-`@Sendable` function type: it is invoked from a network
+    /// thread, and the controller supplies a closure that captures nothing
+    /// and hops to the main actor itself.
     var onUnauthorized: () -> Void = {}
 
     /// Held for `application(_:handleEventsForBackgroundURLSession:…)`.
@@ -232,10 +231,17 @@ final class CollectorUploader: NSObject, URLSessionDataDelegate {
         }
     }
 
+    /// The phone's state rides along with the points so casa can say "live
+    /// location is off on this phone" instead of just going quiet — the
+    /// silent-downgrade trap. It is read from the thread-safe store rather
+    /// than off UIDevice and CLLocationManager, which are main-actor types
+    /// and are not reachable from here.
     private func body(for chunk: [CollectorFix]) -> [String: Any] {
-        [
+        var device = CollectorDefaults.deviceEnvelope
+        device["queued"] = CollectorStore.shared.count
+        return [
             "points": chunk.map { $0.wire },
-            "device": deviceEnvelope(),
+            "device": device,
         ]
     }
 

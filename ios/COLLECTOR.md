@@ -5,9 +5,10 @@ is actually working. The design it implements is
 `docs/design/collector/proposal.md` and `plan.md`; this file is the operational
 half of it and the only thing that needs handing to a person.
 
-**Status: written, not built.** There is no macOS runner outside CI, so none of
-the Swift below has been compiled. See *What is unverified* at the end before
-trusting anything here.
+**Status: compiles, archives and validates. Never run on a device.** See
+*What is proven, and what is not* at the end before trusting anything here —
+the distinction matters, because "it builds" and "it works" are very different
+claims for a collector whose whole job happens while nobody is looking.
 
 ---
 
@@ -229,14 +230,106 @@ false` so no cookie can be attached by accident.
 
 ---
 
-## What is unverified, and what was done instead
+## What is proven, and what is not
 
-**The Swift in `ios/Casa/Collector*.swift` has never been compiled.** There is
-no Swift toolchain, no Xcode and no macOS on this box; CI is the only build
-path. Nothing here may be described as building, let alone working, until a CI
-run says so.
+**Proven, by CI run 24 on branch `ios-collector` (Xcode 26.3, iOS 26.2 SDK):**
 
-What was done instead:
+- `xcodegen generate` succeeded and **`Casa/Info.plist` survived generation** —
+  the trap that silently discarded every key in it once before. The CI step
+  printed `ok` for all seven keys, for **both** `UIBackgroundModes` entries,
+  and for the absence of the iOS 10 legacy key.
+- **The Swift compiles and links**: `** ARCHIVE SUCCEEDED **`, then
+  `** EXPORT SUCCEEDED **`, signed, with **zero errors**.
+- **Apple validated the binary**: `altool --validate-app` →
+  `VERIFY SUCCEEDED with no errors, 1 warning`. The warning is 90725, the
+  pre-existing SDK floor notice (from April 2027 builds must use the iOS 27
+  SDK); it applies to every build of this app, not to this change.
+- **The keys reached the binary, not just the repo file.** The signed `.ipa`
+  was unpacked and `Payload/Casa.app/Info.plist` read directly:
+  `UIBackgroundModes = ['remote-notification', 'location']`, both
+  `NSLocation*UsageDescription` strings present, legacy key absent,
+  `CFBundleShortVersionString 1.0`, `CFBundleVersion 24`. This is the check
+  worth repeating on any future change to that file — "the key is in the repo"
+  and "the key is in the app" have been different answers here before.
+- No upload happened: the upload step is gated on `workflow_dispatch` input,
+  reported `skipped`, and `altool --upload-app` appears nowhere in the log.
+
+**NOT proven, and the gap that matters most:**
+
+- **Nothing has ever run on a device.** Not one authorization prompt, not one
+  geofence crossing, not one significant-location-change relaunch, not one
+  upload. Every behavioural claim in sections 2 and 4 above is a claim about
+  what the code is written to do, not an observation. The first real test is
+  the one in Devon's pocket, and the things most likely to be wrong are the
+  ones a compiler cannot see: whether the app is actually relaunched from
+  terminated, whether a burst survives being backgrounded, and whether the
+  queue drains in order after a genuine offline period.
+- The server half does not exist yet, so the end-to-end path — mint, post,
+  store, derive a visit — has never been exercised at all.
+- **Known warnings at build time** (none are errors; the build is clean
+  otherwise):
+  `CollectorController.swift: warning: 'isStationary' is deprecated: renamed
+  to 'stationary'`. This one is unavoidable at this deployment target and is
+  deliberate: Apple renamed the property in iOS 18 and deprecated the iOS 17
+  spelling, `stationary` is 18.0-only, the floor is 17.0, and an `#available`
+  guard does not silence a deprecation. It becomes removable the day the floor
+  moves to 18.
+  Two unrelated pre-existing ones also appear and are not from this change:
+  `appintentsmetadataprocessor … No AppIntents.framework dependency found`,
+  and GitHub's own `Node.js 20 is deprecated` notice for the checkout and
+  upload-artifact actions.
+
+### The concurrency decision, and why it is not `@unchecked Sendable`
+
+Run 24 also produced five `capture of 'self' with non-Sendable type
+'CollectorController' in a '@Sendable' closure` warnings — warnings under the
+pinned `SWIFT_VERSION: 5.10`, **errors under Swift 6 language mode**, so a real
+problem rather than lint. They all came from one shape: a nonisolated class
+whose state is main-only, with async tasks hopping back to it through
+`DispatchQueue.main.async { self.… }`.
+
+`CollectorController` is now **`@MainActor`**, which states the same invariant
+`@unchecked Sendable` would have *asserted* — and has the compiler check it.
+That matters because an assertion rots silently the first time somebody adds a
+property touched off-main, whereas this fails at the point of the mistake.
+
+It also removed code rather than adding it. An unstructured `Task` created in a
+main-isolated method inherits that isolation, so the geofence loop and the
+live-update loop now mutate state directly; **all five hops are gone**, and
+event ordering is no longer re-interleaved by a hop. The 45-minute burst cap
+became a `Task` with `Task.sleep` instead of a `DispatchWorkItem`, for the
+same reason.
+
+It propagates no further than this one file, which was checked rather than
+assumed, against Apple's current documentation:
+
+- `UIApplicationDelegate`, `WKScriptMessageHandler` and `WKNavigationDelegate`
+  are all declared **`@MainActor`**, so the app delegate's and the webview
+  coordinator's methods are already main-isolated and call into the controller
+  with no ceremony and no change.
+- `CLLocationManagerDelegate` and `CLLocationManager` are **not** isolated
+  (verified: the documentation renderer does print `@MainActor` — it does for
+  `UIApplication`, `UIDevice` and `UIViewController` — and prints none for
+  these). So the three delegate methods stay `nonisolated`, witnessing the
+  requirement exactly, and assert isolation at the boundary with
+  `MainActor.assumeIsolated` (iOS 13+, and its operation is **not**
+  `@Sendable`, so capturing `self` there is clean). That assertion is true
+  because the manager is created on the main thread and Core Location delivers
+  on the thread the manager was initialized on — and if it ever stops being
+  true it traps at the boundary instead of corrupting state from two threads
+  with nothing failing.
+- The two things that genuinely are touched off-main no longer share any state
+  with the controller: the device envelope moved into the store, where
+  UserDefaults is thread-safe by design (deleting an `NSLock` and a shared
+  dictionary), and the `onUnauthorized` callback now captures nothing and hops
+  to the main actor itself.
+
+**This isolation change has not itself been compiled.** It is prepared and
+committed on the branch, waiting for the next push — which is also when the
+status section above gets the run number of the build that proves it.
+
+Everything below was the pre-build verification, and is kept because it is why
+the first run was green:
 
 - **Every Core Location symbol used was checked against Apple's current
   documentation**, for existence, exact signature, and availability against the
@@ -273,9 +366,8 @@ What was done instead:
   asserts the plist survived generation now also asserts both new keys, both
   background modes, and the absence of the legacy key — that step is the proof
   the trap did not recur, and it runs before anything is built.
-- Concurrency-isolation diagnostics (`UIApplication`/`UIDevice` being
-  main-actor isolated) are **warnings** under the pinned `SWIFT_VERSION: 5.10`
-  language mode, not errors. The code is main-thread-correct by construction:
-  every Core Location call and every piece of mutable state is touched on the
-  main queue, file and network work is on its own serial queues, and the two
-  `UIApplication` calls are behind `@MainActor` helpers.
+- Concurrency isolation was reasoned about rather than annotated on the first
+  pass, which is what produced the five warnings discussed above. It is now
+  expressed as `@MainActor` and checked by the compiler. File and network work
+  stays on its own serial queues, and the two `UIApplication` calls are behind
+  `@MainActor` helpers.

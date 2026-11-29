@@ -40,6 +40,40 @@ import UIKit
  * nothing, logs one line and does nothing else: no prompts, no monitoring, no
  * network, no retries. "Not enabled" is a normal state here, not an error.
  */
+/*
+ * ISOLATION. This class is @MainActor, and that is load-bearing rather than
+ * decorative.
+ *
+ * Everything here is main-thread work already: CLLocationManager is created on
+ * the main thread and delivers to its delegate there, the geofence and burst
+ * event loops mutate this object's state, and UIDevice and UIApplication are
+ * themselves @MainActor. Saying so lets the COMPILER prove it, which is the
+ * difference between an invariant and a hope — the alternative considered was
+ * `@unchecked Sendable`, which merely asserts the same thing and would rot
+ * silently the first time somebody adds a property touched off-main.
+ *
+ * It also deletes work rather than adding it: an unstructured `Task` created
+ * in a main-isolated method inherits that isolation, so the geofence and
+ * live-update loops now mutate state directly instead of hopping through
+ * DispatchQueue.main, and the ordering of what they capture is preserved
+ * instead of being re-interleaved by a hop.
+ *
+ * Three things sit outside, each deliberately:
+ *   - the CLLocationManagerDelegate methods. CLLocationManagerDelegate is NOT
+ *     an isolated protocol (unlike UIApplicationDelegate and
+ *     WKScriptMessageHandler, which are, so the app delegate and the webview
+ *     bridge can call in here without ceremony). They stay `nonisolated` so
+ *     they witness the requirement exactly, and assert main-actor isolation at
+ *     the boundary — which is true because the manager was created on the main
+ *     thread, and Core Location delivers on the thread the manager was
+ *     initialized on. A checked assertion that fails loudly beats an unchecked
+ *     one that corrupts quietly.
+ *   - the `onUnauthorized` callback, which is invoked from a network thread.
+ *     The closure installed below captures nothing and hops here itself.
+ *   - the device envelope, which the uploader needs from a network thread and
+ *     which now lives in the thread-safe store instead of behind a lock here.
+ */
+@MainActor
 final class CollectorController: NSObject, CLLocationManagerDelegate {
     static let shared = CollectorController()
 
@@ -79,7 +113,10 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
     private var burstTask: Task<Void, Never>?
     private var burstSession: CLBackgroundActivitySession?
     private var burstStartedAt: Date?
-    private var burstTimeout: DispatchWorkItem?
+    /// A Task rather than a DispatchWorkItem: its body inherits this object's
+    /// isolation, so it can simply end the burst. A DispatchWorkItem's block is
+    /// not isolated and could not.
+    private var burstTimeout: Task<Void, Never>?
     private var stationarySince: Date?
     private var lastKept: CLLocation?
     private var spineRunning = false
@@ -88,12 +125,6 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
     /// change — and an arrival must not be mistaken for setting off on a
     /// journey and start a burst.
     private var pendingSingleFix = false
-
-    /// Read from another thread by the uploader, so it is behind a lock rather
-    /// than read live off UIDevice and CLLocationManager from wherever the
-    /// upload happens to be running.
-    private let lock = NSLock()
-    private var cachedDevice: [String: Any] = [:]
 
     // Use `shared`. One instance per process is not a style preference here:
     // CLMonitor crashes if a second monitor with the same name is created, and
@@ -123,9 +154,13 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
         UIDevice.current.isBatteryMonitoringEnabled = true
         refreshDeviceState()
 
-        CollectorUploader.shared.deviceEnvelope = { [weak self] in self?.deviceEnvelope() ?? [:] }
-        CollectorUploader.shared.onUnauthorized = { [weak self] in
-            DispatchQueue.main.async { self?.credentialRefused() }
+        // Captures nothing: it is called from a network thread, so it hops to
+        // the main actor and goes through the singleton rather than holding a
+        // reference to a main-isolated object across that boundary.
+        CollectorUploader.shared.onUnauthorized = {
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { CollectorController.shared.credentialRefused() }
+            }
         }
         CollectorUploader.shared.prepare()
 
@@ -347,7 +382,7 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
         monitorTask = Task { [weak self] in
             guard let self else { return }
             let monitor = await CLMonitor(name)
-            DispatchQueue.main.async { self.monitor = monitor }
+            self.monitor = monitor
             await self.syncConditions(monitor)
             do {
                 /*
@@ -357,8 +392,7 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
                  * subscribers, so a second loop silently steals half of them.
                  */
                 for try await event in await monitor.events {
-                    let e = event
-                    DispatchQueue.main.async { self.handle(e) }
+                    self.handle(event)
                 }
             } catch {
                 NSLog("%@", "casa collector: the geofence event stream ended: \(error.localizedDescription)")
@@ -428,7 +462,21 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
 
     // MARK: - spine (significant location change)
 
-    func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+    /*
+     * The three CLLocationManagerDelegate methods below are `nonisolated` so
+     * they witness a nonisolated protocol requirement exactly, and each
+     * asserts main-actor isolation at the boundary instead of hopping. The
+     * assertion holds because the manager is created on the main thread in
+     * didFinishLaunching, and Core Location delivers to the delegate on the
+     * thread the manager was initialized on. If that ever stopped being true
+     * this would trap at the boundary, which is what you want — the
+     * alternative is state corrupted from two threads with nothing failing.
+     */
+    nonisolated func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+        MainActor.assumeIsolated { self.didUpdate(locations) }
+    }
+
+    private func didUpdate(_ locations: [CLLocation]) {
         guard spineRunning else { return }
         guard let last = locations.last else { return }
         let answeringRequest = pendingSingleFix
@@ -446,13 +494,21 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
         publishStatus()
     }
 
-    func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+    nonisolated func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        MainActor.assumeIsolated { self.authorizationChanged() }
+    }
+
+    private func authorizationChanged() {
         NSLog("%@", "casa collector: authorization is now \(Self.label(manager.authorizationStatus))")
         refreshDeviceState()
         rearm(reason: "authorization changed")
     }
 
-    func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
+    nonisolated func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
+        MainActor.assumeIsolated { self.failed(error) }
+    }
+
+    private func failed(_ error: Error) {
         // Log and nothing else. A failed fix is routine (a tunnel, a cold
         // start indoors) and retrying it by hand is how a collector turns into
         // a battery drain. The one-shot flag is cleared, or the next real
@@ -478,25 +534,33 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
         stationarySince = nil
         NSLog("%@", "casa collector: burst started (\(reason))")
 
-        let timeout = DispatchWorkItem { [weak self] in self?.endBurst(reason: "45 minute cap") }
-        burstTimeout = timeout
-        DispatchQueue.main.asyncAfter(deadline: .now() + burstCap, execute: timeout)
+        let cap = burstCap
+        burstTimeout = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(cap) * 1_000_000_000)
+            guard !Task.isCancelled else { return }
+            self?.endBurst(reason: "45 minute cap")
+        }
 
         burstTask = Task { [weak self] in
             guard let self else { return }
             do {
                 for try await update in CLLocationUpdate.liveUpdates() {
                     if Task.isCancelled { break }
+                    // `isStationary` rather than `stationary`: Apple renamed it
+                    // in iOS 18 and deprecated this spelling, but the new one
+                    // is 18.0-only and the deployment target is 17.0. An
+                    // availability guard cannot silence a deprecation, so the
+                    // warning is the correct cost of the 17.0 floor.
                     let stationary = update.isStationary
                     if let location = update.location {
-                        DispatchQueue.main.async { self.capture(location, trigger: "burst", forced: false) }
+                        self.capture(location, trigger: "burst", forced: false)
                     }
-                    DispatchQueue.main.async { self.noteStationary(stationary) }
+                    self.noteStationary(stationary)
                 }
             } catch {
                 NSLog("%@", "casa collector: live updates ended: \(error.localizedDescription)")
             }
-            DispatchQueue.main.async { self.burstFinished() }
+            self.burstFinished()
         }
     }
 
@@ -584,6 +648,10 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
 
     // MARK: - device state
 
+    /// Publishes the phone's own state to the store, where the uploader can
+    /// read it from a network thread. Written here, on the main actor, because
+    /// both UIDevice and CLLocationManager's authorization are main-actor
+    /// reads; the store is the thread-safe seam between the two sides.
     private func refreshDeviceState() {
         let battery: String
         switch UIDevice.current.batteryState {
@@ -592,22 +660,11 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
         case .unplugged: battery = "unplugged"
         default: battery = "unknown"
         }
-        let envelope: [String: Any] = [
+        CollectorDefaults.deviceEnvelope = [
             "authorization": Self.label(manager.authorizationStatus),
             "precise": manager.accuracyAuthorization == .fullAccuracy,
             "battery_state": battery,
         ]
-        lock.lock()
-        cachedDevice = envelope
-        lock.unlock()
-    }
-
-    private func deviceEnvelope() -> [String: Any] {
-        lock.lock()
-        var out = cachedDevice
-        lock.unlock()
-        out["queued"] = CollectorStore.shared.count
-        return out
     }
 
     private func batterySnapshot() -> Int? {

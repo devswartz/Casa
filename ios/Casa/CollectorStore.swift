@@ -270,8 +270,25 @@ enum CollectorDefaults {
         set { d.set(newValue, forKey: "casa.collector.lastError") }
     }
 
+    /*
+     * The phone's own state, as reported alongside every batch of points.
+     *
+     * It lives HERE, rather than being read off UIDevice and CLLocationManager
+     * at upload time, because the upload runs on a network thread and both of
+     * those are main-actor types. The controller writes this on the main
+     * thread whenever the authorization or the battery state changes; the
+     * uploader reads it from wherever it happens to be. UserDefaults is
+     * thread-safe, which is the whole reason it is the seam: it replaces a
+     * hand-rolled lock around a shared dictionary, and it means the collector
+     * needs no shared mutable state of its own at all.
+     */
+    static var deviceEnvelope: [String: Any] {
+        get { d.dictionary(forKey: "casa.collector.device") ?? [:] }
+        set { d.set(newValue, forKey: "casa.collector.device") }
+    }
+
     static func reset() {
-        for k in ["origin", "lastTs", "pending", "backoffUntil", "failures", "lastUploadAt", "lastError"] {
+        for k in ["origin", "lastTs", "pending", "backoffUntil", "failures", "lastUploadAt", "lastError", "device"] {
             d.removeObject(forKey: "casa.collector." + k)
         }
     }
