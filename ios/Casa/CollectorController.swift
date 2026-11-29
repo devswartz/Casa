@@ -103,9 +103,35 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
     /// Apple's budget is 20 regions per app. Home comes first; today it is the
     /// only place that exists.
     private let maxGeofences = 20
-    /// One CLMonitor per name per process — a second one with the same name
-    /// crashes with "Monitor named … is already in use".
-    private let monitorName = "casa.places"
+    /*
+     * THE MONITOR'S NAME, AND WHY IT HAS NO PUNCTUATION IN IT.
+     *
+     * This was `"casa.places"` and that is what crashed Devon's phone on
+     * 2026-11-29. `CLMonitor` validates the name and rejects a dot:
+     *
+     *   *** Assertion failure in +[CLMonitor _requestMonitorWithConfiguration:
+     *       locationManager:completion:], CLMonitor.mm:507
+     *   *** Terminating app due to uncaught exception
+     *       'NSInternalInconsistencyException', reason: 'Monitor name is not valid'
+     *
+     * It fails on EVERY construction, deterministically, with no second
+     * process and no prior store involved — reproduced in a simulator on a
+     * first construction in a fresh container. Apple documents none of this.
+     * What this codebase has actually proven: **a dot is rejected; plain
+     * lowercase alphanumeric is accepted.** Where the real boundary lies
+     * between those two is unknown and deliberately untested, which is why
+     * there is no underscore or hyphen here either.
+     *
+     * IT IS A PERSISTENT STORE IDENTIFIER. The system keeps the condition set
+     * under this name across launches, so changing it orphans whatever the old
+     * name created. That is free exactly once — now, because the old name
+     * never successfully constructed anything — and never free again. So this
+     * spelling is the conservative one and it stays.
+     *
+     * One monitor per name per process; the comments on `stop()` and
+     * `startMonitorLoop()` explain why it is created once and never torn down.
+     */
+    private let monitorName = "casaplaces"
 
     private let manager = CLLocationManager()
     private var monitor: CLMonitor?
@@ -120,6 +146,17 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
     private var stationarySince: Date?
     private var lastKept: CLLocation?
     private var spineRunning = false
+    /// Set once `attach()` has run in this process, so a launch that stood
+    /// down after a crash loop can still come up properly the moment somebody
+    /// opens the app.
+    private var attached = false
+    /// This process gave up before arming anything: too many launches in a
+    /// row died without the app ever being opened. See CollectorGuards.
+    private var crashLoopStandDown = false
+    /// This process is deliberately running without geofences, because the
+    /// previous one died while constructing the monitor. The spine and the
+    /// bursts still work, so the collector degrades rather than looping.
+    private var monitorStoodDown = false
     /// Set while a one-shot `requestLocation()` is outstanding, because its
     /// answer arrives through the same delegate method as a significant
     /// change — and an arrival must not be mistaken for setting off on a
@@ -150,6 +187,42 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
      * is both simpler and what the deprecation note asks for.)
      */
     func start() {
+        /*
+         * COUNT THE LAUNCH BEFORE TOUCHING ANYTHING THAT CAN DIE.
+         *
+         * Not after `manager.delegate = self`, which is what arms the delegate
+         * callbacks, and not after the uploader is prepared: if any of that
+         * killed the process the count would never be written and the loop
+         * would be invisible for the same reason it was invisible on
+         * 2026-11-29. This line is first on purpose.
+         */
+        let launches = CollectorGuards.noteLaunch()
+        guard launches <= CollectorGuards.launchBurstCap else {
+            /*
+             * At least four launches in a row, none of them followed by
+             * anybody opening the app. Something on this path is killing us
+             * and iOS is relaunching for an event we never handle. Arm
+             * nothing at all — no delegate, no uploader, no monitor — so the
+             * next relaunch has nothing left to die in, and the loop ends.
+             *
+             * This is the guard for the bugs that have not been found yet. It
+             * knows nothing about geofences.
+             */
+            crashLoopStandDown = true
+            NSLog("%@", "casa collector: \(launches) launches in \(Int(CollectorGuards.windowSeconds / 60)) minutes — standing down for the rest of this window")
+            publishStatus()
+            return
+        }
+        attach()
+
+        rearm(reason: "launch")
+    }
+
+    /// Everything `start()` used to do inline. Separated only so that a
+    /// process which stood down can still come up when a person opens the app.
+    private func attach() {
+        guard !attached else { return }
+        attached = true
         manager.delegate = self
         UIDevice.current.isBatteryMonitoringEnabled = true
         refreshDeviceState()
@@ -164,12 +237,64 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
         }
         CollectorUploader.shared.prepare()
 
-        rearm(reason: "launch")
+        /*
+         * THE ACTIVATION HOOK — VIA THE NOTIFICATION, NOT ONLY THE DELEGATE.
+         *
+         * `AppDelegate.applicationDidBecomeActive(_:)` DOES NOT FIRE IN THIS
+         * APP. It adopts SwiftUI scenes (`WindowGroup` plus
+         * `@UIApplicationDelegateAdaptor`), and UIKit stops calling the
+         * app-delegate activation callbacks once an app adopts scenes; the
+         * scene equivalents replace them.
+         *
+         * Found on 2026-11-29 from a one-byte file in a CI container listing:
+         * after six launches the launch counter was still on disk, and the
+         * only thing that deletes it is this hook. Nothing had ever noticed,
+         * because until the counter existed nothing depended on it firing —
+         * and a guard whose reset never runs is not a guard, it is a kill
+         * switch with no off position. It would have stood the collector down
+         * permanently on every phone after four launches.
+         *
+         * `UIApplication.didBecomeActiveNotification` IS still posted in a
+         * scene-based app, so that is the trigger. The delegate method is kept
+         * as a second path in case this app ever stops adopting scenes. Both
+         * call the same method and that method is idempotent — `noteForeground`
+         * deletes files, the two flags are assignments, `attach`, `rearm` and
+         * `drain` are each already guarded — so two triggers firing are
+         * indistinguishable from one.
+         *
+         * `queue: .main` means the block runs on the main queue, which is what
+         * makes the isolation assertion true here; it is the same shape as the
+         * `onUnauthorized` hop above.
+         */
+        _ = NotificationCenter.default.addObserver(
+            forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main
+        ) { _ in
+            MainActor.assumeIsolated { CollectorController.shared.applicationDidBecomeActive() }
+        }
     }
 
     /// The foreground is where the web layer re-mints the credential and hands
     /// the place list down, and it is the cheapest moment to drain.
     func applicationDidBecomeActive() {
+        /*
+         * A PERSON IS LOOKING AT THIS. That is what resets both guards.
+         *
+         * iOS never relaunches an app into the foreground by itself, so a
+         * foreground is proof the loop is broken — and it is also the one
+         * moment when trying the fatal line again is honest, because if it
+         * dies now it dies in front of somebody instead of in a background
+         * launch nobody can see. Moving the crash from the invisible path to
+         * the visible one is the whole point; it is not a side effect.
+         */
+        /* This also clears the monitor sentinel, including one belonging to a
+           construction still in flight. That is safe for the same reason the
+           retry is: activation means a person is here, and iOS does not
+           relaunch a foreground app. A BACKGROUND relaunch never activates, so
+           the sentinel survives exactly where it has to. */
+        CollectorGuards.noteForeground()
+        crashLoopStandDown = false
+        monitorStoodDown = false
+        attach()
         refreshDeviceState()
         rearm(reason: "foreground")
         CollectorUploader.shared.drain()
@@ -296,6 +421,29 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
             "places": CollectorStore.shared.places().count,
             "monitoring": spineRunning,
             "bursting": burstTask != nil,
+            /*
+             * Whether the arrival and departure edges are actually being
+             * watched. Reported separately from `monitoring` because they fail
+             * separately: the spine can be running perfectly while the
+             * geofences are stood down, and a card that read "on" off
+             * `monitoring` alone would call that healthy.
+             *
+             * False until a construction has RETURNED, not until one has been
+             * attempted — `monitorFailures` is cleared by success only.
+             */
+            "geofences": !monitorStoodDown && !crashLoopStandDown
+                && CollectorGuards.monitorFailures == 0,
+            /*
+             * Whether a monitor object exists right now. A maintainer's fact,
+             * not a reader's, and NOT the same question as `geofences`.
+             *
+             * It exists because `geofences` is TRUE before construction has
+             * even been attempted — nothing has failed yet — so waiting on
+             * `geofences` to learn that construction returned would pass
+             * instantly and prove nothing. This one is false until the object
+             * is assigned, which is the signal the UI test waits for.
+             */
+            "monitor_live": monitor != nil,
         ]
         if let started = burstStartedAt {
             out["burst_started_ts"] = Int(started.timeIntervalSince1970)
@@ -308,12 +456,26 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
     }
 
     private func publishStatus() {
-        NotificationCenter.default.post(name: .casaCollectorStatus, object: status())
+        let s = status()
+        #if DEBUG
+        /* Under the UI-test launch argument only, every publication is also
+           appended to a file. The degraded state is published during
+           `start()`, BEFORE any view exists, and a foreground then buys an
+           immediate retry that erases it — so the screen can never show it in
+           a foreground launch and a UI test cannot observe it. The file can.
+           CI reads it to prove the guard actually fired. */
+        CollectorGuards.recordStatusForUITest(s)
+        #endif
+        NotificationCenter.default.post(name: .casaCollectorStatus, object: s)
     }
 
     // MARK: - arming and disarming
 
     private func rearm(reason: String) {
+        guard !crashLoopStandDown else {
+            publishStatus()
+            return
+        }
         guard CollectorCredential.isHeld else {
             if spineRunning { stop(reason: "no credential") }
             NSLog("%@", "casa collector: no credential (\(reason)) — nothing to do")
@@ -389,11 +551,41 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
             reconcilePlaces()
             return
         }
+        if CollectorGuards.monitorAttemptUnfinished {
+            /*
+             * The last process began constructing this monitor and did not
+             * live to see it finish. Do not try again here: a crash on this
+             * line is reached from a background relaunch, so trying again is
+             * what turns one crash into a loop that only a reboot ends.
+             *
+             * The spine and the bursts need none of this, so the collector
+             * keeps reporting movement and loses only the crisp arrival and
+             * departure instants — which `status()` then says out loud rather
+             * than looking healthy. The sentinel is cleared here so that the
+             * next FOREGROUND gets exactly one clean attempt, in front of
+             * somebody.
+             *
+             * A jetsam inside the construction window reads identically to a
+             * crash in it, and that is accepted: the cost of being wrong is
+             * place edges until the app is next opened, and the cost of
+             * guessing the other way is the phone Devon had to reboot.
+             */
+            CollectorGuards.noteMonitorAttemptFailed()
+            monitorStoodDown = true
+            NSLog("casa collector: no geofences this launch — the last one died building them")
+            publishStatus()
+            return
+        }
+        CollectorGuards.beginMonitorAttempt()
         let name = monitorName
         monitorTask = Task { [weak self] in
             guard let self else { return }
             let monitor = await CLMonitor(name)
+            /* Survived it. Clears the sentinel and the failure count, so the
+               screen stops saying the collector is degraded. */
+            CollectorGuards.endMonitorAttempt()
             self.monitor = monitor
+            self.publishStatus()
             await self.syncConditions(monitor)
             do {
                 /*
