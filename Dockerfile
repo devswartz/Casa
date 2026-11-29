@@ -46,9 +46,21 @@ COPY web ./web
 # web/assets/vendor/, so a vendored library upgrade would leave the hash
 # unchanged and phones would keep the old copy behind Cloudflare's four-hour
 # max-age — the same invisible-stale-asset bug this stamping exists to kill.
+#
+# privacy.html and support.html are stamped too, and their stylesheet lives
+# under web/assets/ for the same reason rather than at the web root: as
+# `/legal.css` it was in NONE of the three nets — not in the hash, not
+# carrying a `?v=`, and not a sed target — so an edit to it was invisible for
+# four hours. Those two pages are the privacy policy and support URL Apple's
+# reviewer loads, which makes them the worst place in the app to serve a
+# stale file from. Anything else referenced from an HTML file must be added
+# here and live under web/assets/, or it is in that same position.
 RUN V=$(find web/assets -type f \( -name '*.js' -o -name '*.css' \) | sort | xargs cat | md5sum | cut -c1-8) \
- && sed -i "s/?v=[0-9a-f]\+/?v=$V/g" web/index.html web/assets/*.js \
- && echo "asset version: $V"
+ && sed -i "s/?v=[0-9a-f]\+/?v=$V/g" web/index.html web/privacy.html web/support.html web/assets/*.js \
+ && echo "asset version: $V" \
+ && grep -q "legal.css?v=$V" web/privacy.html \
+ && grep -q "legal.css?v=$V" web/support.html \
+ && echo "legal.css stamped on both Apple-facing pages"
 USER node
 EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
