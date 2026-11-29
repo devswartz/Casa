@@ -501,6 +501,49 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
     },
   );
 
+  /**
+   * Move one transaction to another category (or to none).
+   *
+   * The only write this app makes against Sure, so it is deliberately narrow:
+   * a transaction id and a category id, nothing else about the transaction can
+   * be changed from here. Same `finance` gate as every other Money call, and
+   * the state-changing-request header check in server.ts applies on top.
+   *
+   * Sure has no API for creating rules — `config/routes.rb` exposes rules as
+   * read-only — so this changes THIS transaction and nothing about the next
+   * one from the same merchant. The UI says so.
+   */
+  app.post<{ Params: { id: string }; Body: { category_id?: string | null } }>(
+    '/api/v1/finance/transactions/:id/category',
+    async (req, reply) => {
+      const p = gate(req, reply, 'finance');
+      if (!p) return;
+      if (!sure.enabled()) return notFound(reply);
+      const id = String(req.params.id ?? '');
+      if (!/^[0-9a-fA-F-]{36}$/.test(id)) {
+        return reply.code(400).send({ error: 'a transaction id is required' });
+      }
+      const categoryId = req.body?.category_id ? String(req.body.category_id) : null;
+      try {
+        const out = await sure.setCategory(id, categoryId);
+        audit.log({
+          user: p.user, role: p.role, device: p.device, source: 'ui',
+          method: 'POST /api/v1/finance/transactions/:id/category',
+          target: `transaction ${id} -> ${out.category?.name ?? 'no category'}`,
+          decision: 'allow',
+        });
+        return { ok: true, category: out.category ?? null };
+      } catch (e) {
+        audit.log({
+          user: p.user, role: p.role, device: p.device, source: 'ui',
+          method: 'POST /api/v1/finance/transactions/:id/category',
+          target: `transaction ${id}`, decision: 'deny',
+        });
+        return reply.code(502).send({ error: String((e as Error).message) });
+      }
+    },
+  );
+
   // ------------------------------------------------------------- devices ---
   app.post<{ Body: { token?: string; name?: string } }>('/api/v1/devices', async (req, reply) => {
     const p = who(req);

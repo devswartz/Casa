@@ -349,6 +349,28 @@ export const prometheus = {
 // ------------------------------------------------------------------- Sure ---
 const sureHeaders = () => ({ 'X-Api-Key': env.sureKey });
 
+/**
+ * The one upstream call that writes. Sure wants the body nested under
+ * `transaction`, and answers with the updated row — which is what gets
+ * returned, so a caller can show what actually landed rather than what it
+ * hoped for.
+ */
+async function sendJson<T>(
+  url: string, method: string, body: unknown, headers: Record<string, string> = {},
+): Promise<T> {
+  const res = await fetch(url, {
+    method,
+    headers: { ...headers, 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(TIMEOUT),
+  });
+  if (!res.ok) {
+    const detail = await res.text().catch(() => '');
+    throw new Error(`${method} ${url} -> ${res.status}${detail ? ` ${detail.slice(0, 200)}` : ''}`);
+  }
+  return (await res.json()) as T;
+}
+
 export const sure = {
   enabled: () => env.sureUrl !== '' && env.sureKey !== '',
   accounts: () => getJson<unknown>(`${env.sureUrl}/api/v1/accounts`, sureHeaders()),
@@ -356,6 +378,17 @@ export const sure = {
   transactions: (perPage = 25, page = 1) =>
     getJson<unknown>(
       `${env.sureUrl}/api/v1/transactions?per_page=${perPage}&page=${page}`,
+      sureHeaders(),
+    ),
+  categories: () =>
+    getJson<unknown>(`${env.sureUrl}/api/v1/categories?per_page=100`, sureHeaders()),
+  /** `null` clears the category. Sure locks the attribute on write, so a rule
+   *  will not later overwrite a choice a person made by hand. */
+  setCategory: (id: string, categoryId: string | null) =>
+    sendJson<{ category?: { id: string; name: string } | null }>(
+      `${env.sureUrl}/api/v1/transactions/${encodeURIComponent(id)}`,
+      'PATCH',
+      { transaction: { category_id: categoryId } },
       sureHeaders(),
     ),
 };

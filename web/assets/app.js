@@ -10,7 +10,7 @@ import { svg } from './icons.js?v=21';
 import { labDetailHtml, labOverviewHtml } from './lab-view.js?v=21';
 import { cameraDetailHtml, camerasHtml, liveHtml, olderHtml, playerHtml } from './cameras-view.js?v=21';
 import { SPEEDS, clockOf } from './timeline-view.js?v=21';
-import { moneyHtml, moneyLockedHtml } from './money-view.js?v=21';
+import { moneyCategoryHtml, moneyHtml, moneyLockedHtml } from './money-view.js?v=21';
 import { appDetailHtml, appsHtml } from './apps-view.js?v=21';
 import { detailHtml } from './thing-view.js?v=21';
 import { createPeopleTab } from './people-view.js?v=21';
@@ -107,6 +107,27 @@ async function act(entityId, service, data) {
   }
   if (!r.ok) { banner(`That did not work. ${friendly(entityId)} is unchanged.`); return false; }
   return true;
+}
+
+/**
+ * A sheet that asks "which one", rather than "are you sure". Its own overlay,
+ * not confirmSheet's, because that one's card has a fixed shape and this one
+ * needs a scrolling list in the middle of it.
+ */
+function pickSheet({ title, note, options, onPick }) {
+  $('pick-title').textContent = title;
+  $('pick-note').textContent = note || '';
+  $('pick-note').hidden = !note;
+  $('pick-list').innerHTML = options.map((o) =>
+    `<li data-pick="${esc(o.id)}"><span class="rn"><b>${esc(o.name)}</b></span></li>`).join('');
+  $('pick').hidden = false;
+  $('pick-list').onclick = (ev) => {
+    const li = ev.target.closest('[data-pick]');
+    if (!li) return;
+    $('pick').hidden = true;
+    onPick(li.dataset.pick);
+  };
+  $('pick-no').onclick = () => { $('pick').hidden = true; };
 }
 
 function confirmSheet({ title, body, yes = 'Confirm', onYes }) {
@@ -1144,17 +1165,60 @@ function closePlayer() {
  */
 const MONEY = { data: null, locked: false, err: null };
 
-async function renderMoney() {
+/**
+ * Move one transaction to another category. Sure's API has no way to create a
+ * rule, so this is a one-off correction and the sheet says as much rather than
+ * letting the next month's charge come as a surprise.
+ */
+function recategorise(id, label) {
+  const cats = MONEY.data?.picker || [];
+  if (!cats.length) return;
+  pickSheet({
+    title: label,
+    note: 'Applies to this transaction only — it does not teach Sure a rule, '
+      + 'so the next charge from here still needs sorting.',
+    options: [...cats, { id: '', name: 'No category' }],
+    onPick: async (categoryId) => {
+      const r = await api(`/api/v1/finance/transactions/${encodeURIComponent(id)}/category`, {
+        method: 'POST', body: JSON.stringify({ category_id: categoryId || null }),
+      });
+      // Every total on the page moves with this, so nothing is patched in
+      // place: the month is fetched again and redrawn from the server's shape.
+      MONEY.data = null;
+      if (!r.ok) MONEY.err = `That change did not stick (${r.status}).`;
+      renderMoney(String(S.route).split('/')[1] || null);
+    },
+  });
+}
+
+async function renderMoney(sub) {
   const el = $('view-money');
   const paint = () => {
+    const d = MONEY.data;
+    // A spending category, or one of the figures at the top of the page — the
+    // same shape either way, so one renderer draws both.
+    const cat = sub && d ? (d.categories?.[sub] ?? d.breakdowns?.[sub] ?? null) : null;
     el.innerHTML = MONEY.locked ? moneyLockedHtml(MONEY.err)
+      : cat ? moneyCategoryHtml(cat)
       : MONEY.data ? moneyHtml(MONEY.data)
       : `<p class="empty">${esc(MONEY.err || 'loading…')}</p>`;
   };
   el.onclick = (ev) => {
-    if (ev.target.closest('[data-unlock]')) login({ stepUp: true, resume: { view: 'money' } });
+    if (ev.target.closest('[data-unlock]')) return login({ stepUp: true, resume: { view: 'money' } });
+    if (ev.target.closest('[data-back]')) return history.back();
+    // A category row carries its own destination, so this stays true however
+    // the categories are named or ordered.
+    const go = ev.target.closest('[data-go]');
+    if (go) return location.hash = go.dataset.go;
+    const tx = ev.target.closest('[data-txn]');
+    if (tx) recategorise(tx.dataset.txn, tx.querySelector('.rn b')?.textContent || 'This transaction');
   };
   paint();
+
+  // A detail page is a view of the month the browser is already holding.
+  // Re-fetching on every tap in and back would walk Sure's paginated
+  // transactions four pages at a time for a number that cannot have changed.
+  if (sub && MONEY.data) return;
 
   const r = await api('/api/v1/finance/overview');
   if (r.status === 403) {
@@ -1167,6 +1231,11 @@ async function renderMoney() {
     MONEY.locked = false;
     MONEY.err = null;
     MONEY.data = await r.json();
+  }
+  // A category that has just been emptied out has no page left to show.
+  if (sub && MONEY.data && MONEY.data.categories
+      && !MONEY.data.categories[sub] && !MONEY.data.breakdowns?.[sub]) {
+    return void (location.hash = 'money');
   }
   if (S.view === 'money') paint();
 }
@@ -1278,7 +1347,7 @@ function show_(route, push = true) {
   if (view === 'home') { if (sub) renderThing(sub); else renderHome(); }
   else if (view === 'lab') renderLab(sub || null);
   else if (view === 'cameras') renderCameras(sub || null);
-  else if (view === 'money') renderMoney();
+  else if (view === 'money') renderMoney(sub || null);
   else if (view === 'apps') renderApps(sub || null);
   else if (view === 'people') PEOPLE.show(sub || null);
   if (view !== 'cameras') { clearInterval(CAM.timer); closePlayer(); closeLive(); }

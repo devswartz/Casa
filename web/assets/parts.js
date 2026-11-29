@@ -77,24 +77,27 @@ export function dotsHtml(dots) {
       title="${esc(d.label)}${d.sub ? ' · ' + esc(d.sub) : ''}">${esc(d.label)}</span>`).join('');
 }
 
-/** A grid of small labelled figures. The count drives the column rule. */
+/** A grid of small labelled figures. The count drives the column rule; a tile
+ *  with `go` opens a route and says so with a chevron on its label. */
 export function statsHtml(stats) {
   if (!stats || !stats.length) return '';
-  const cells = stats.map((s) => `<span class="stat ${s.state || ''}">
-      <em>${esc(s.label)}</em><b>${esc(s.value)}${s.unit ? `<u>${esc(s.unit)}</u>` : ''}</b>
+  const cells = stats.map((s) => `<span class="stat ${s.state || ''}"${s.go ? ` data-go="${esc(s.go)}"` : ''}>
+      <em>${esc(s.label)}${s.go ? svg('chevron_right') : ''}</em>
+      <b>${esc(s.value)}${s.unit ? `<u>${esc(s.unit)}</u>` : ''}</b>
       ${s.sub ? `<s>${esc(s.sub)}</s>` : ''}</span>`).join('');
   return `<div class="stats n${stats.length}">${cells}</div>`;
 }
 
 /**
  * A list of rows. A row with `head` is a heading, not a row; `pct` draws a
- * bar under the name; `img` puts a thumbnail in front of it.
+ * bar under the name; `img` puts a thumbnail in front of it; `go` makes it
+ * open a route, and `txn` makes it a transaction something can be done to.
  */
 export function rowsHtml(rows, cls = '') {
   if (!rows || !rows.length) return '';
   const items = rows.map((r) => (r.head
     ? `<li class="head">${esc(r.name)}</li>`
-    : `<li class="${r.state || ''}"${r.go ? ` data-go="${esc(r.go)}"` : ''}>
+    : `<li class="${r.state || ''}"${r.go ? ` data-go="${esc(r.go)}"` : ''}${r.txn ? ` data-txn="${esc(r.txn)}"` : ''}>
       ${r.img ? `<img class="poster" src="${esc(r.img)}" alt="" loading="lazy">` : ''}
       <span class="rn"><b>${esc(r.name)}</b>${r.sub ? `<s>${esc(r.sub)}</s>` : ''}
         ${Number.isFinite(r.pct) ? `<span class="track"><i style="width:${Math.max(1, Math.min(100, r.pct)).toFixed(1)}%"></i></span>` : ''}

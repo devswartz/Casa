@@ -6,12 +6,17 @@
  * This surface costs a passkey to open. The grant lasts fifteen minutes, so
  * the page is allowed to assume it will be read, not glanced at.
  */
-import { esc, rowsHtml, statsHtml } from './parts.js?v=21';
+import { detailHead, esc, rowsHtml, statsHtml } from './parts.js?v=21';
+import { svg } from './icons.js?v=21';
 
 export function moneyHtml(d) {
   return `<div class="hero">
-      <em>Net worth</em>
-      <b>${esc(d.net)}</b>
+      <span class="main"${d.breakdowns?.['net-worth'] ? ' data-go="money/net-worth"' : ''}>
+        <em>Net worth${d.breakdowns?.['net-worth'] ? svg('chevron_right') : ''}</em>
+        <b>${esc(d.net)}</b></span>
+      ${d.liquid ? `<span class="aside"${d.breakdowns?.liquid ? ' data-go="money/liquid"' : ''}>
+        <em>Liquid${d.breakdowns?.liquid ? svg('chevron_right') : ''}</em>
+        <b>${esc(d.liquid)}</b></span>` : ''}
     </div>
     ${statsHtml(d.stats)}
     ${d.spend ? `<section class="block">
@@ -27,6 +32,20 @@ export function moneyHtml(d) {
       ${rowsHtml(d.recent)}
     </section>` : ''}
     ${d.note ? `<p class="note">${esc(d.note)}</p>` : ''}`;
+}
+
+/**
+ * One category, opened from the Spending list. Every transaction behind the
+ * number, newest first — the whole point of tapping the row is to find the
+ * charge you did not recognise, so nothing is summarised or truncated here.
+ */
+export function moneyCategoryHtml(c) {
+  const caption = c.caption
+    ?? `${c.label} · ${c.total} · ${c.count} transaction${c.count === 1 ? '' : 's'}`;
+  return `${detailHead(c.name, caption, 'Money')}
+    <section class="block">
+      ${rowsHtml(c.rows)}
+    </section>`;
 }
 
 /** What the tab shows before the passkey, and after a refusal. */

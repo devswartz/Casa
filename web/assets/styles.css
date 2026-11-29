@@ -174,6 +174,15 @@ h1{text-shadow:0 1px 18px rgba(0,0,0,.5)}
 .sheet .acts button{flex:1;height:50px;border-radius:14px;font-weight:660;font-size:15px}
 .sheet .no{background:rgba(255,255,255,.1);color:var(--ink)}
 .sheet .yes{background:#c0392b;color:#fff}
+/* The picker is the same sheet with a scrolling list where the message goes,
+   so a list of twenty-odd categories cannot push the Cancel button off the
+   bottom of a phone. */
+.sheet.pick .card{display:flex;flex-direction:column;max-height:78vh}
+.sheet.pick #pick-list{flex:1;min-height:0;overflow-y:auto;margin:14px 0 0;
+  background:rgba(12,16,22,.55);-webkit-overflow-scrolling:touch}
+.sheet.pick #pick-list li{cursor:pointer}
+.sheet.pick #pick-list li:active{background:rgba(255,255,255,.07)}
+.sheet.pick .acts{margin-top:12px}
 .view{display:none}
 .view.on{display:block}
 .empty{margin:30px 16px;text-align:center;color:var(--mute);font-size:13.5px}
@@ -304,6 +313,12 @@ body[data-view="money"]{--ground:158 58%}
 .stat s{text-decoration:none;font-size:10.5px;color:var(--mute);white-space:nowrap;
   overflow:hidden;text-overflow:ellipsis}
 .stat.warn b,.stat.bad b{color:hsl(var(--s) 70%)}
+/* A tile that opens something. The chevron rides on the label, not the value,
+   so the figures stay aligned down the column. */
+.stat[data-go]{cursor:pointer}
+.stat[data-go]:active{transform:scale(.99)}
+.stat[data-go] em{display:flex;align-items:center;justify-content:space-between;gap:6px}
+.stat[data-go] em svg{flex:none;width:14px;height:14px;opacity:.75;margin-right:-2px}
 .stats.n4{grid-template-columns:repeat(2, 1fr)}
 .stats.n2{grid-template-columns:repeat(2, 1fr)}
 
@@ -351,6 +366,14 @@ body[data-view="money"]{--ground:158 58%}
 .rows li.idle .rv{color:var(--mute)}
 .rows li.idle .rn b{color:var(--ink-2)}
 .rows li:has(.poster){grid-template-columns:34px 1fr auto}
+/* A row that opens something. The chevron is drawn by parts.js and only ever
+   appears on a row carrying a destination, so this rule and that one cannot
+   disagree about which rows are pressable. */
+.rows li[data-go],.rows li[data-txn]{cursor:pointer}
+.rows li[data-txn]:active{transform:scale(.995);background:rgba(255,255,255,.045)}
+.rows li[data-go]:active{transform:scale(.995);background:rgba(255,255,255,.045)}
+.rows li[data-go] .rv{display:inline-flex;align-items:center;gap:2px}
+.rows li[data-go] .rv svg{width:17px;height:17px;margin-right:-4px;color:var(--mute);opacity:.9}
 .rows .poster{width:34px;height:50px;border-radius:5px;object-fit:cover;
   background:rgba(255,255,255,.06)}
 
@@ -409,11 +432,27 @@ body[data-view="money"]{--ground:158 58%}
 
 /* ================================================================ money ===
    One number, then the evidence for it. */
-.hero{margin:4px 2px 14px}
+.hero{display:flex;align-items:baseline;justify-content:space-between;gap:12px;margin:4px 2px 14px}
 .hero em{display:block;font-style:normal;font-size:11px;font-weight:700;letter-spacing:.09em;
   text-transform:uppercase;color:var(--mute)}
 .hero b{display:block;margin-top:4px;font-size:40px;font-weight:700;letter-spacing:-.035em;
   line-height:1;color:var(--ink)}
+.hero .main{min-width:0}
+.hero [data-go]{cursor:pointer}
+.hero [data-go]:active{transform:scale(.99)}
+/* svg is display:block globally (line 49), so the chevron would drop to its
+   own line under the label without this. */
+.hero em svg{display:inline-block;width:13px;height:13px;vertical-align:-1px;
+  margin-left:3px;opacity:.7}
+/* The second figure sits beside net worth rather than under it, and is plainly
+   secondary: same type, two thirds the size, muted. At 320px the two numbers
+   stop competing for one line and it drops below. */
+.hero .aside{flex:none;text-align:right}
+.hero .aside b{font-size:25px;color:var(--ink-2)}
+@media (max-width:359px){
+  .hero{flex-direction:column;align-items:flex-start;gap:10px}
+  .hero .aside{text-align:left}
+}
 .block{margin:14px 0 0}
 .block h3{display:flex;align-items:baseline;justify-content:space-between;gap:10px;
   margin:0 4px 8px;font-size:11px;font-weight:700;letter-spacing:.09em;text-transform:uppercase;

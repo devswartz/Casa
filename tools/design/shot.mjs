@@ -10,6 +10,7 @@
  *   { panels: [...] }           → the Lab overview
  *   { stats, charts, rows }     → a Lab detail page
  *   { net, accounts }           → Money
+ *   { net, __cat: "<slug>" }    → one category, or one top-of-page figure
  *   { cameras, clips }          → Cameras (compose the two responses yourself)
  *   { apps: [...] }             → the Apps overview
  *
@@ -22,7 +23,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { basename } from 'node:path';
 import { labDetailHtml, labOverviewHtml } from '../../web/assets/lab-view.js';
 import { cameraDetailHtml, camerasHtml, liveHtml, olderHtml } from '../../web/assets/cameras-view.js';
-import { moneyHtml } from '../../web/assets/money-view.js';
+import { moneyCategoryHtml, moneyHtml } from '../../web/assets/money-view.js';
 import { appDetailHtml, appsHtml } from '../../web/assets/apps-view.js';
 import { climateDetailHtml, vacuumDetailHtml } from '../../web/assets/thing-view.js';
 import { peopleBodyHtml, peopleShellHtml, peopleToday, peopleTopHtml } from '../../web/assets/people-view.js';
@@ -97,6 +98,10 @@ function render(d) {
         `id="people-body" class="people-body">${peopleBodyHtml(st)}</div>`)];
   }
   if (d.panels) return ['lab', labOverviewHtml(d.panels, d.generated)];
+  // One spending category, as opened from the Money list. The capture is the
+  // whole Money payload plus `__cat`, the slug its row links to.
+  if (d.net && d.__cat) return ['money', moneyCategoryHtml(
+    d.categories[d.__cat] ?? d.breakdowns?.[d.__cat])];
   if (d.net) return ['money', moneyHtml(d)];
   if (d.cameras) {
     const args = { cameras: d.cameras, clips: d.clips || [], filter: d.filter || 'all' };
