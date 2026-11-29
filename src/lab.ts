@@ -52,7 +52,11 @@ export interface Detail {
 
 type State = 'ok' | 'warn' | 'bad' | 'idle';
 interface Stat { label: string; value: string; unit?: string; sub?: string; state?: State }
-interface Chart { label: string; unit: string; points: Point[]; state?: State }
+interface Chart { label: string; unit: string; points: Point[]; state?: State;
+                 /** Period average. When set, the card headline shows this instead of the
+                  *  latest sample — right for a rate over a named window ("Draw, last day"),
+                  *  wrong for a level like "Pool used", where the current value is the point. */
+                 mean?: number }
 interface Row { name: string; value: string; sub?: string; pct?: number; state?: State;
                 img?: string; head?: boolean }
 interface Bar { label: string; pct: number; sub?: string; state?: State }
@@ -516,10 +520,19 @@ async function powerPanel(): Promise<Panel> {
 }
 
 async function powerDetail(): Promise<Detail> {
-  const [h, series, week] = await Promise.all([
+  /*
+   * The chart averages are asked of Prometheus rather than reduced from
+   * `series`/`week`. `range()` is a bare query_range, so its points are
+   * instantaneous samples at each step, not bucket averages — a day is 97 of
+   * them. Averaging those gives 113.7 W where the true figure is 116.1 W, which
+   * would sit on the card contradicting the 24h-mean tile right above it.
+   */
+  const [h, series, week, meanDay, meanWeek] = await Promise.all([
     hassFamily('sensor\\.(homelab|laundry_homelab)_.*'),
     range(`hass_sensor_power_w{entity="${E('power_w')}"}`, 24, 900),
     range(`hass_sensor_power_w{entity="${E('power_w')}"}`, 24 * 7, 3600),
+    num(`avg_over_time(hass_sensor_power_w{entity="${E('power_w')}"}[24h])`),
+    num(`avg_over_time(hass_sensor_power_w{entity="${E('power_w')}"}[7d])`),
   ]);
   const g = (k: string) => h.get(k) ?? null;
   const w = g(E('power_w'));
@@ -538,8 +551,8 @@ async function powerDetail(): Promise<Detail> {
       { label: 'This month', value: g(E('cost_month')) == null ? dash : money(g(E('cost_month')) as number) },
     ],
     charts: [
-      { label: 'Draw, last day', unit: 'W', points: series },
-      { label: 'Draw, last week', unit: 'W', points: week },
+      { label: 'Draw, last day', unit: 'W', points: series, mean: meanDay ?? undefined },
+      { label: 'Draw, last week', unit: 'W', points: week, mean: meanWeek ?? undefined },
     ],
     rows: [
       ...(g(E('energy_today')) != null

@@ -331,6 +331,8 @@ body[data-view="money"]{--ground:158 58%}
   color:var(--ink)}
 .chart figcaption b i{font-style:normal;font-size:10.5px;font-weight:600;color:var(--mute);
   margin-left:2px}
+.chart figcaption b em{font-style:normal;font-size:10.5px;font-weight:600;color:var(--mute);
+  margin-right:3px}
 .chart .plot{position:relative;height:84px;margin-top:9px}
 .chart .plot svg{display:block;width:100%;height:100%;overflow:visible}
 .chart .line{fill:none;stroke:hsl(var(--a) 60%);stroke-width:1.75;

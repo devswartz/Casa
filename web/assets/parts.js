@@ -47,10 +47,20 @@ export function chartBox(c) {
   const d = pts.map((p, i) => `${i ? 'L' : 'M'}${x(i).toFixed(1)} ${y(p.v).toFixed(1)}`).join('');
   const hours = Math.round((pts[pts.length - 1].t - pts[0].t) / 3600);
   const span = hours >= 48 ? `${Math.round(hours / 24)} days` : `${hours} hours`;
-  const last = pts[pts.length - 1].v;
   const fmt = (v) => (Math.abs(v) >= 100 ? Math.round(v) : Math.round(v * 10) / 10);
+  /*
+   * A chart headline is the latest sample by default, which is what a level
+   * wants: "Pool used" or "On disk" mean the size right now. A rate measured
+   * over a named window does not — "Draw, last day" showing the current watts
+   * just repeats the Now tile. Those charts send `mean`, and it is labelled so
+   * it cannot be read as a live figure.
+   */
+  const avg = Number.isFinite(c.mean);
+  const head = avg
+    ? `<em>avg</em>${fmt(c.mean)}`
+    : `${fmt(pts[pts.length - 1].v)}`;
   return `<figure class="chart ${c.state || 'ok'}">
-    <figcaption>${esc(c.label)}<b>${fmt(last)}<i>${esc(c.unit || '')}</i></b></figcaption>
+    <figcaption>${esc(c.label)}<b>${head}<i>${esc(c.unit || '')}</i></b></figcaption>
     <div class="plot">
       <svg viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" aria-hidden="true">
         <path class="fill" d="${d}L${w} ${h}L0 ${h}Z"/>
