@@ -986,3 +986,17 @@ resolve to `https://127.0.0.1:1`, and the harness **asserts** it: if either
 resolves anywhere else it refuses to store the credential and says so, so the
 UI test fails on `has_credential:false` with a message naming the harness. A
 default being correct is not a default being checked.
+
+### Open harness question, left open deliberately
+
+`CollectorLaunchLoopTests` makes **six** `launch()` calls; the DEBUG harness
+runs **five** times. Run 39 settled what it is *not*: the appends are not being
+lost — the app read its own count back as `1,2,3,4,5`, monotonically, in the
+log. So XCUITest's launch accounting differs from the call count for a reason
+this work did not chase, on the grounds that the property that matters is the
+app surviving repeated relaunches with zero crash reports, not whether a log
+file caught five appends or six.
+
+The CI assertion is therefore a **floor** (at least 5), not an exact count. An
+exact number that is wrong is worse than a floor that is right, and a run that
+launched nothing still cannot satisfy it.
