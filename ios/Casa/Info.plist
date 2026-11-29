@@ -43,8 +43,31 @@
   <key>CFBundleIdentifier</key><string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
   <key>CFBundleShortVersionString</key><string>$(MARKETING_VERSION)</string>
   <key>CFBundleVersion</key><string>$(CURRENT_PROJECT_VERSION)</string>
+  <!-- APPENDED, not replaced. `remote-notification` was already here and the
+       push half of the app stops working without it. `location` is needed for
+       the collector's bounded live-update bursts (and for the
+       CLBackgroundActivitySession that carries them); the significant-location-
+       change spine and the CLMonitor geofences would work without it.
+       The failure mode if this is ever lost: a HARD RUNTIME EXCEPTION, thrown
+       during a BACKGROUND launch, where nobody ever sees a crash — only a
+       collector that quietly stopped. CI asserts both entries are present
+       after `xcodegen generate` for exactly that reason. -->
   <key>UIBackgroundModes</key>
-  <array><string>remote-notification</string></array>
+  <array>
+    <string>remote-notification</string>
+    <string>location</string>
+  </array>
+  <!-- The two location purpose strings. A MISSING one does not error: the
+       authorization request simply never authorizes, with no prompt and no
+       callback, which is indistinguishable from iOS being iOS.
+       `NSLocationAlwaysUsageDescription` is deliberately NOT here — it is the
+       iOS 10 and earlier key and the deployment target is 17.0.
+       They name the benefit rather than the mechanism, because this text is
+       the whole of the argument at the moment somebody decides. -->
+  <key>NSLocationWhenInUseUsageDescription</key>
+  <string>Casa shows your household where each other is, on your own home server. Nothing leaves it.</string>
+  <key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
+  <string>Casa keeps your place history and notices when you arrive home or leave, on your own home server. Allowing &#8220;Always&#8221; is what lets it do that without the app being open; nothing leaves your server.</string>
   <key>CFBundleURLTypes</key>
   <array>
     <dict>
