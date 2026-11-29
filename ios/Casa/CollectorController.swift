@@ -1,0 +1,642 @@
+import CoreLocation
+import Foundation
+import UIKit
+
+/*
+ * casa's own location collector.
+ *
+ * THREE LAYERS, NOT ONE API. Each does something the others cannot:
+ *
+ *   spine   startMonitoringSignificantLocationChanges()
+ *           The only API that relaunches a TERMINATED app for arbitrary
+ *           movement. Cell/Wi-Fi based, roughly every 500 m or few minutes,
+ *           near-zero battery. It is what makes the collector survive a
+ *           reboot, a force-quit and an OS memory purge.
+ *   edges   CLMonitor + CircularGeographicCondition around casa's places
+ *           The arrival and departure instants, which is where the entire win
+ *           is: the derived timeline is made of those edges. Its condition set
+ *           is persisted by the system, so it survives relaunch without being
+ *           re-registered.
+ *   shape   CLLocationUpdate.liveUpdates() inside a CLBackgroundActivitySession
+ *           Bounded bursts, so a drive looks like a drive instead of three
+ *           dots. Stops itself on arrival, when the phone goes stationary, or
+ *           after 45 minutes.
+ *
+ * DELIBERATELY NOT USED:
+ *   - allowDeferredLocationUpdates(untilTraveled:timeout:) — deprecated since
+ *     iOS 13 and effectively a no-op on current hardware.
+ *   - startUpdatingLocation() with pausesLocationUpdatesAutomatically — the
+ *     battery-eater, and the pause heuristic is exactly the thing that makes a
+ *     trail stop without anything failing.
+ *   - allowsBackgroundLocationUpdates — never set, so the hard runtime
+ *     exception for setting it without the `location` background mode cannot
+ *     happen. The bursts need that plist key for their own reasons; the spine
+ *     and the geofences do not.
+ *
+ * IT SHIPS DARK. Everything below starts only once a credential exists, and a
+ * credential exists only if the SERVER minted one — which it refuses to do
+ * unless the roster says this member collects. So on a phone where nothing has
+ * been switched on, this class reads the Keychain once at launch, finds
+ * nothing, logs one line and does nothing else: no prompts, no monitoring, no
+ * network, no retries. "Not enabled" is a normal state here, not an error.
+ */
+final class CollectorController: NSObject, CLLocationManagerDelegate {
+    static let shared = CollectorController()
+
+    // MARK: tuning
+    //
+    // THE THROTTLE LIVES HERE, ON THE CLIENT, ON PURPOSE. The server's
+    // CASA_LOCATION_MIN_METRES / _MIN_SEC are process-GLOBAL: relaxing them to
+    // admit a dense burst would also admit more jitter from the companion
+    // app's coarse fixes for the household members who are still on that path
+    // and gain nothing from this. So the client sends roughly what the server
+    // would keep, and the server's throttle stays the backstop it is.
+
+    /// A burst is capped rather than trusted to end. Something has to stop it
+    /// if neither an arrival nor a stationary phone does.
+    private let burstCap: TimeInterval = 45 * 60
+    /// Within a burst: keep a fix only if it is both this far apart in time
+    /// and this far apart in space. liveUpdates has no `distanceFilter` of its
+    /// own (that is a CLLocationManager property), so this IS the filter.
+    private let burstMinInterval: TimeInterval = 60
+    private let burstMinMetres: CLLocationDistance = 60
+    /// …but never go longer than this without a point while a burst runs, so a
+    /// stop at a traffic light still reads as "alive".
+    private let burstHeartbeat: TimeInterval = 300
+    /// How long the phone has to report itself stationary before the burst is
+    /// ended. One stationary update is a red light, not an arrival.
+    private let stationaryGrace: TimeInterval = 300
+    /// Apple's budget is 20 regions per app. Home comes first; today it is the
+    /// only place that exists.
+    private let maxGeofences = 20
+    /// One CLMonitor per name per process — a second one with the same name
+    /// crashes with "Monitor named … is already in use".
+    private let monitorName = "casa.places"
+
+    private let manager = CLLocationManager()
+    private var monitor: CLMonitor?
+    private var monitorTask: Task<Void, Never>?
+    private var burstTask: Task<Void, Never>?
+    private var burstSession: CLBackgroundActivitySession?
+    private var burstStartedAt: Date?
+    private var burstTimeout: DispatchWorkItem?
+    private var stationarySince: Date?
+    private var lastKept: CLLocation?
+    private var spineRunning = false
+    /// Set while a one-shot `requestLocation()` is outstanding, because its
+    /// answer arrives through the same delegate method as a significant
+    /// change — and an arrival must not be mistaken for setting off on a
+    /// journey and start a burst.
+    private var pendingSingleFix = false
+
+    /// Read from another thread by the uploader, so it is behind a lock rather
+    /// than read live off UIDevice and CLLocationManager from wherever the
+    /// upload happens to be running.
+    private let lock = NSLock()
+    private var cachedDevice: [String: Any] = [:]
+
+    // Use `shared`. One instance per process is not a style preference here:
+    // CLMonitor crashes if a second monitor with the same name is created, and
+    // a second background URLSession with the same identifier is equally
+    // unwelcome.
+
+    // MARK: - lifecycle
+
+    /*
+     * Called SYNCHRONOUSLY from application(_:didFinishLaunchingWithOptions:).
+     *
+     * This is the classic significant-location-change bug and the reason it is
+     * not created lazily from the webview coordinator: when iOS relaunches a
+     * terminated app for a location event, the event is delivered to a
+     * CLLocationManager delegate that must ALREADY EXIST by the time
+     * didFinishLaunching returns. A manager created later gets nothing, and
+     * the symptom is a collector that works in the foreground and never wakes.
+     *
+     * (The old signal for that launch path, launchOptions[.location], is
+     * deprecated as of iOS 26 — Apple's replacement advice is exactly this:
+     * create the delegate and let Core Location deliver. So it is not read.
+     * Re-arming happens on every launch regardless of why we launched, which
+     * is both simpler and what the deprecation note asks for.)
+     */
+    func start() {
+        manager.delegate = self
+        UIDevice.current.isBatteryMonitoringEnabled = true
+        refreshDeviceState()
+
+        CollectorUploader.shared.deviceEnvelope = { [weak self] in self?.deviceEnvelope() ?? [:] }
+        CollectorUploader.shared.onUnauthorized = { [weak self] in
+            DispatchQueue.main.async { self?.credentialRefused() }
+        }
+        CollectorUploader.shared.prepare()
+
+        rearm(reason: "launch")
+    }
+
+    /// The foreground is where the web layer re-mints the credential and hands
+    /// the place list down, and it is the cheapest moment to drain.
+    func applicationDidBecomeActive() {
+        refreshDeviceState()
+        rearm(reason: "foreground")
+        CollectorUploader.shared.drain()
+    }
+
+    // MARK: - the bridge
+
+    /*
+     * What the web layer hands down, on each foreground:
+     *
+     *   { type: "collector", enabled: Bool, credential: "casa1.<id>.<secret>"?,
+     *     origin: "https://home.devswartz.com", places: [{id, lat, lon, radius}]? }
+     *
+     * `enabled: false` is the off switch and it is destructive on purpose: the
+     * server revokes the credential when a member is switched back to
+     * HA-sourced positions, so anything still queued can never be delivered.
+     * A missing `credential` with `enabled: true` means "nothing new" and
+     * leaves the stored one alone — the page only has a secret in the moment
+     * the server mints one.
+     */
+    func apply(enabled: Bool, credential: String?, origin: String?, places: [[String: Any]]?) {
+        if let origin, Self.allowedOrigins.contains(origin) {
+            CollectorDefaults.origin = origin
+        } else if let origin {
+            // A page that asks the collector to post somewhere else is either
+            // broken or hostile; either way the answer is no.
+            NSLog("%@", "casa collector: refusing an origin outside the allowlist: \(origin)")
+        }
+
+        guard enabled else {
+            NSLog("casa collector: the server says this member does not collect; standing down")
+            CollectorCredential.clear()
+            CollectorStore.shared.clearQueue()
+            CollectorStore.shared.setPlaces([])
+            CollectorDefaults.reset()
+            stop(reason: "disabled by the server")
+            publishStatus()
+            return
+        }
+
+        if let credential, !credential.isEmpty {
+            if CollectorCredential.save(credential) {
+                CollectorDefaults.failures = 0
+                CollectorDefaults.backoffUntil = 0
+                NSLog("casa collector: credential stored")
+            } else {
+                NSLog("casa collector: the web layer handed down something that is not a credential")
+            }
+        }
+
+        if let places {
+            let parsed: [CollectorPlace] = places.compactMap { raw in
+                guard let id = raw["id"] as? String,
+                      let lat = (raw["lat"] as? NSNumber)?.doubleValue,
+                      let lon = (raw["lon"] as? NSNumber)?.doubleValue
+                else { return nil }
+                let radius = (raw["radius"] as? NSNumber)?.doubleValue ?? 100
+                guard abs(lat) <= 90, abs(lon) <= 180, radius >= 20, radius <= 20_000 else { return nil }
+                return CollectorPlace(id: id, lat: lat, lon: lon, radius: radius)
+            }
+            CollectorStore.shared.setPlaces(Array(parsed.prefix(maxGeofences)))
+            if parsed.count > maxGeofences {
+                NSLog("%@", "casa collector: \(parsed.count) places, keeping the first \(maxGeofences) (Apple's budget)")
+            }
+        }
+
+        rearm(reason: "bridge")
+        CollectorUploader.shared.drain()
+    }
+
+    /*
+     * The permission prompts, split in two because iOS gives exactly one shot
+     * at each and a prompt with no context is a "Don't Allow".
+     *
+     * The web layer shows its own plain-language screen first and then asks for
+     * ONE step at a time — never both in the same breath. Nothing here prompts
+     * on a cold start.
+     */
+    func requestAuthorization(step: String) {
+        switch step {
+        case "whenInUse":
+            guard manager.authorizationStatus == .notDetermined else {
+                publishStatus()
+                return
+            }
+            manager.requestWhenInUseAuthorization()
+        case "always":
+            guard manager.authorizationStatus == .authorizedWhenInUse else {
+                publishStatus()
+                return
+            }
+            // iOS 13+ answers this with a PROVISIONAL Always: it behaves like
+            // Always, and iOS decides for itself when to confirm it with the
+            // user — showing a map of where the app has used location, with
+            // Keep / Change. There is no way to suppress that and no point
+            // trying; the explanation screen before this call is what makes
+            // the answer "Keep".
+            manager.requestAlwaysAuthorization()
+        default:
+            break
+        }
+    }
+
+    /// What the person detail page needs to tell three states apart:
+    /// collecting; permission lost; collector silent and HA covering.
+    func status() -> [String: Any] {
+        var out: [String: Any] = [
+            "available": true,
+            "enabled": CollectorCredential.load() != nil,
+            "authorization": Self.label(manager.authorizationStatus),
+            "precise": manager.accuracyAuthorization == .fullAccuracy,
+            "queued": CollectorStore.shared.count,
+            "places": CollectorStore.shared.places().count,
+            "monitoring": spineRunning,
+            "bursting": burstTask != nil,
+        ]
+        if let started = burstStartedAt {
+            out["burst_started_ts"] = Int(started.timeIntervalSince1970)
+        }
+        if CollectorDefaults.lastUploadAt > 0 {
+            out["last_upload_ts"] = Int(CollectorDefaults.lastUploadAt)
+        }
+        if let err = CollectorDefaults.lastError { out["last_error"] = err }
+        return out
+    }
+
+    private func publishStatus() {
+        NotificationCenter.default.post(name: .casaCollectorStatus, object: status())
+    }
+
+    // MARK: - arming and disarming
+
+    private func rearm(reason: String) {
+        guard CollectorCredential.load() != nil else {
+            if spineRunning { stop(reason: "no credential") }
+            NSLog("%@", "casa collector: no credential (\(reason)) — nothing to do")
+            publishStatus()
+            return
+        }
+
+        /*
+         * The whole collector needs Always. Significant-location-change does
+         * not deliver to a when-in-use app in the background, and that is the
+         * spine. Rather than run something that looks alive and reports
+         * nothing, stop and let the status say so — the silent downgrade from
+         * Always to When In Use is iOS's own doing and is invisible from the
+         * inside unless somebody reports it.
+         */
+        guard manager.authorizationStatus == .authorizedAlways else {
+            if spineRunning { stop(reason: "authorization is \(Self.label(manager.authorizationStatus))") }
+            publishStatus()
+            return
+        }
+
+        if !spineRunning {
+            guard CLLocationManager.significantLocationChangeMonitoringAvailable() else {
+                NSLog("casa collector: significant-location-change is unavailable on this device")
+                publishStatus()
+                return
+            }
+            manager.startMonitoringSignificantLocationChanges()
+            spineRunning = true
+            NSLog("%@", "casa collector: armed (\(reason))")
+        }
+        startMonitorLoop()
+        refreshDeviceState()
+        publishStatus()
+    }
+
+    /*
+     * Disarms everything, and deliberately does NOT tear the CLMonitor down.
+     *
+     * A CLMonitor name may exist once per process — creating a second monitor
+     * with the same name crashes with "Monitor named … is already in use" —
+     * and whether dropping the last reference has released the name yet is not
+     * something to race on an off-by-one restart. So the monitor and its event
+     * loop are created once and live for the life of the process; what
+     * stopping means is that its conditions are removed and the events it does
+     * deliver are ignored. An idle monitor with no conditions costs nothing.
+     */
+    private func stop(reason: String) {
+        NSLog("%@", "casa collector: standing down (\(reason))")
+        manager.stopMonitoringSignificantLocationChanges()
+        spineRunning = false
+        endBurst(reason: "stopped")
+        if let monitor {
+            Task { for id in await monitor.identifiers { await monitor.remove(id) } }
+        }
+    }
+
+    /// 401/403 from the server. The credential is gone; the queue is not. The
+    /// web layer mints a new one on the next foreground if the server still
+    /// allows it — there is deliberately no retry here, because a credential
+    /// the server refused will keep being refused.
+    private func credentialRefused() {
+        stop(reason: "the server refused the credential")
+        publishStatus()
+    }
+
+    // MARK: - edges (CLMonitor)
+
+    private func startMonitorLoop() {
+        guard monitorTask == nil else {
+            // Already running for this process. Only the condition set can
+            // have changed, so reconcile that and leave the loop alone.
+            reconcilePlaces()
+            return
+        }
+        let name = monitorName
+        monitorTask = Task { [weak self] in
+            guard let self else { return }
+            let monitor = await CLMonitor(name)
+            DispatchQueue.main.async { self.monitor = monitor }
+            await self.syncConditions(monitor)
+            do {
+                /*
+                 * `await monitor.events` because CLMonitor is an actor, and
+                 * `for try await` because the sequence can fail. Subscribe
+                 * exactly once per monitor: events are handed out between
+                 * subscribers, so a second loop silently steals half of them.
+                 */
+                for try await event in await monitor.events {
+                    let e = event
+                    DispatchQueue.main.async { self.handle(e) }
+                }
+            } catch {
+                NSLog("%@", "casa collector: the geofence event stream ended: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    /// The condition set is persisted by the system, so this reconciles rather
+    /// than re-registers: identifiers that are gone from casa's places are
+    /// removed, the rest are added (adding over an existing identifier
+    /// replaces it, which is how a moved place is handled).
+    private func syncConditions(_ monitor: CLMonitor) async {
+        let places = CollectorStore.shared.places()
+        let wanted = Set(places.map { $0.id })
+        for id in await monitor.identifiers where !wanted.contains(id) {
+            await monitor.remove(id)
+        }
+        for place in places {
+            let condition = CLMonitor.CircularGeographicCondition(
+                center: CLLocationCoordinate2D(latitude: place.lat, longitude: place.lon),
+                radius: place.radius
+            )
+            // `assuming: .unsatisfied` so the first real edge is reported.
+            // Without it the initial state is `.unknown` and the first event
+            // is an uninformative transition out of it.
+            await monitor.add(condition, identifier: place.id, assuming: .unsatisfied)
+        }
+    }
+
+    /// Pushes the current place list at the monitor that already exists.
+    private func reconcilePlaces() {
+        guard let monitor else { return }
+        Task { [weak self] in await self?.syncConditions(monitor) }
+    }
+
+    private func handle(_ event: CLMonitor.Event) {
+        /*
+         * An event can arrive after the collector has been switched off, or
+         * while the authorization is no longer Always — the conditions are
+         * removed on the way down but the system may already have one in
+         * flight. Capturing a point we can never upload is worse than missing
+         * one, because it sits in the queue looking like data.
+         */
+        guard spineRunning else { return }
+        switch event.state {
+        case .satisfied:
+            // An arrival. The edge itself is the point the timeline is built
+            // from, so it is never throttled away — and the drive is over, so
+            // the burst ends.
+            NSLog("%@", "casa collector: arrived at \(event.identifier)")
+            captureCurrent(trigger: "place")
+            endBurst(reason: "arrived at " + event.identifier)
+        case .unsatisfied:
+            NSLog("%@", "casa collector: left \(event.identifier)")
+            captureCurrent(trigger: "place")
+            startBurst(reason: "left " + event.identifier)
+        case .unknown:
+            break
+        case .unmonitored:
+            NSLog("%@", "casa collector: \(event.identifier) is not being monitored (over the region budget?)")
+        @unknown default:
+            break
+        }
+        CollectorUploader.shared.drain()
+        publishStatus()
+    }
+
+    // MARK: - spine (significant location change)
+
+    func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+        guard spineRunning else { return }
+        guard let last = locations.last else { return }
+        let answeringRequest = pendingSingleFix
+        pendingSingleFix = false
+        for location in locations {
+            capture(location, trigger: answeringRequest ? "place" : "slc", forced: true)
+        }
+        // Real movement, and the app may well have just been relaunched for
+        // it. Give the next stretch its shape — but not when this fix is the
+        // answer to a one-shot request for an edge we already handled.
+        if !answeringRequest, burstTask == nil, last.horizontalAccuracy >= 0 {
+            startBurst(reason: "significant change")
+        }
+        CollectorUploader.shared.drain()
+        publishStatus()
+    }
+
+    func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        NSLog("%@", "casa collector: authorization is now \(Self.label(manager.authorizationStatus))")
+        refreshDeviceState()
+        rearm(reason: "authorization changed")
+    }
+
+    func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
+        // Log and nothing else. A failed fix is routine (a tunnel, a cold
+        // start indoors) and retrying it by hand is how a collector turns into
+        // a battery drain. The one-shot flag is cleared, or the next real
+        // significant change would be mistaken for its answer.
+        pendingSingleFix = false
+        NSLog("%@", "casa collector: location error: \(error.localizedDescription)")
+    }
+
+    // MARK: - shape (bounded bursts)
+
+    private func startBurst(reason: String) {
+        guard burstTask == nil, burstSession == nil else { return }
+        guard CollectorCredential.load() != nil, manager.authorizationStatus == .authorizedAlways else { return }
+
+        /*
+         * CLBackgroundActivitySession is what keeps live updates coming in the
+         * background — and it is also what puts the blue indicator in the
+         * status bar while it runs. That is honest: something IS using
+         * location continuously for these minutes.
+         */
+        burstSession = CLBackgroundActivitySession()
+        burstStartedAt = Date()
+        stationarySince = nil
+        NSLog("%@", "casa collector: burst started (\(reason))")
+
+        let timeout = DispatchWorkItem { [weak self] in self?.endBurst(reason: "45 minute cap") }
+        burstTimeout = timeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + burstCap, execute: timeout)
+
+        burstTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                for try await update in CLLocationUpdate.liveUpdates() {
+                    if Task.isCancelled { break }
+                    let stationary = update.isStationary
+                    if let location = update.location {
+                        DispatchQueue.main.async { self.capture(location, trigger: "burst", forced: false) }
+                    }
+                    DispatchQueue.main.async { self.noteStationary(stationary) }
+                }
+            } catch {
+                NSLog("%@", "casa collector: live updates ended: \(error.localizedDescription)")
+            }
+            DispatchQueue.main.async { self.burstFinished() }
+        }
+    }
+
+    private func noteStationary(_ stationary: Bool) {
+        guard burstTask != nil else { return }
+        guard stationary else { stationarySince = nil; return }
+        if let since = stationarySince {
+            if Date().timeIntervalSince(since) >= stationaryGrace {
+                endBurst(reason: "stationary")
+            }
+        } else {
+            stationarySince = Date()
+        }
+    }
+
+    private func endBurst(reason: String) {
+        guard burstTask != nil || burstSession != nil else { return }
+        NSLog("%@", "casa collector: burst ended (\(reason))")
+        burstTimeout?.cancel()
+        burstTimeout = nil
+        burstTask?.cancel()
+        burstTask = nil
+        burstSession?.invalidate()
+        burstSession = nil
+        burstStartedAt = nil
+        stationarySince = nil
+        CollectorUploader.shared.drain()
+    }
+
+    /// The stream ended on its own (authorization lost, the system stopped
+    /// it). Tidy up without pretending anything failed.
+    private func burstFinished() {
+        guard burstTask != nil else { return }
+        endBurst(reason: "the update stream ended")
+    }
+
+    // MARK: - capture
+
+    /// The one place a fix becomes a queued point.
+    ///
+    /// `forced` is for the edges — an arrival, a departure, a significant
+    /// change. Those are the points the whole timeline is derived from and
+    /// they are never thrown away by the throttle, which mirrors the server's
+    /// own rule that a place change short-circuits everything else.
+    private func capture(_ location: CLLocation, trigger: String, forced: Bool) {
+        guard location.horizontalAccuracy >= 0 else { return }   // negative means the fix is invalid
+
+        if !forced, let previous = lastKept {
+            let elapsed = location.timestamp.timeIntervalSince(previous.timestamp)
+            let moved = location.distance(from: previous)
+            let interesting = (elapsed >= burstMinInterval && moved >= burstMinMetres)
+                || elapsed >= burstHeartbeat
+            guard interesting else { return }
+        }
+
+        let battery = batterySnapshot()
+        let fix = CollectorFix(
+            // Rounded ONCE, here. See CollectorFix.
+            ts: Int(location.timestamp.timeIntervalSince1970.rounded()),
+            lat: location.coordinate.latitude,
+            lon: location.coordinate.longitude,
+            accuracy: location.horizontalAccuracy,
+            speed: location.speed >= 0 ? location.speed : nil,
+            course: location.course >= 0 ? location.course : nil,
+            battery: battery,
+            trigger: trigger
+        )
+        if CollectorStore.shared.append(fix) {
+            lastKept = location
+        }
+    }
+
+    /// A fix for right now, for an edge that arrived without one.
+    private func captureCurrent(trigger: String) {
+        if let location = manager.location {
+            capture(location, trigger: trigger, forced: true)
+            return
+        }
+        // No cached fix. requestLocation() delivers exactly one through the
+        // delegate and then stops by itself, which is the cheapest way to turn
+        // an edge into a point.
+        pendingSingleFix = true
+        manager.requestLocation()
+    }
+
+    // MARK: - device state
+
+    private func refreshDeviceState() {
+        let battery: String
+        switch UIDevice.current.batteryState {
+        case .charging: battery = "charging"
+        case .full: battery = "full"
+        case .unplugged: battery = "unplugged"
+        default: battery = "unknown"
+        }
+        let envelope: [String: Any] = [
+            "authorization": Self.label(manager.authorizationStatus),
+            "precise": manager.accuracyAuthorization == .fullAccuracy,
+            "battery_state": battery,
+        ]
+        lock.lock()
+        cachedDevice = envelope
+        lock.unlock()
+    }
+
+    private func deviceEnvelope() -> [String: Any] {
+        lock.lock()
+        var out = cachedDevice
+        lock.unlock()
+        out["queued"] = CollectorStore.shared.count
+        return out
+    }
+
+    private func batterySnapshot() -> Int? {
+        let level = UIDevice.current.batteryLevel
+        guard level >= 0 else { return nil }   // -1 when monitoring is off
+        return Int((level * 100).rounded())
+    }
+
+    // MARK: - small helpers
+
+    /// The only hosts a credential may be posted to. The webview's navigation
+    /// policy has the same list for the same reason.
+    private static let allowedOrigins: Set<String> = [
+        "https://home.devswartz.com",
+        "https://demo.devswartz.com",
+    ]
+
+    private static func label(_ status: CLAuthorizationStatus) -> String {
+        switch status {
+        case .notDetermined: return "notDetermined"
+        case .restricted: return "restricted"
+        case .denied: return "denied"
+        case .authorizedAlways: return "always"
+        case .authorizedWhenInUse: return "whenInUse"
+        @unknown default: return "unknown"
+        }
+    }
+}
+
+extension Notification.Name {
+    static let casaCollectorStatus = Notification.Name("casaCollectorStatus")
+}

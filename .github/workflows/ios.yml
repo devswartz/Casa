@@ -78,7 +78,9 @@ jobs:
       - name: Check the Info.plist survived generation
         run: |
           set -euo pipefail
-          for k in UILaunchScreen CFBundleIconName CFBundleURLTypes ITSAppUsesNonExemptEncryption; do
+          for k in UILaunchScreen CFBundleIconName CFBundleURLTypes ITSAppUsesNonExemptEncryption \
+                   UIBackgroundModes NSLocationWhenInUseUsageDescription \
+                   NSLocationAlwaysAndWhenInUseUsageDescription; do
             if /usr/libexec/PlistBuddy -c "Print :$k" Casa/Info.plist >/dev/null 2>&1; then
               echo "  ok   $k"
             else
@@ -86,6 +88,31 @@ jobs:
               exit 1
             fi
           done
+          # The background modes are an ARRAY, and the collector's addition had
+          # to be appended to it rather than replace it. Both entries are
+          # load-bearing and both fail invisibly:
+          #   remote-notification missing -> push stops arriving
+          #   location missing            -> enabling background location
+          #                                  throws, during a BACKGROUND launch,
+          #                                  where no crash is ever seen
+          modes=$(/usr/libexec/PlistBuddy -c "Print :UIBackgroundModes" Casa/Info.plist)
+          for m in remote-notification location; do
+            if printf '%s\n' "$modes" | grep -q "^[[:space:]]*$m\$"; then
+              echo "  ok   UIBackgroundModes: $m"
+            else
+              echo "::error::UIBackgroundModes is missing '$m' in Casa/Info.plist after xcodegen"
+              printf '%s\n' "$modes"
+              exit 1
+            fi
+          done
+          # The iOS 10 legacy key is not wanted: the deployment target is 17.0,
+          # and a stray Always-only string is a sign the plist was regenerated
+          # from somebody's template rather than read from this repo.
+          if /usr/libexec/PlistBuddy -c "Print :NSLocationAlwaysUsageDescription" Casa/Info.plist >/dev/null 2>&1; then
+            echo "::error::NSLocationAlwaysUsageDescription is present; it is an iOS 10 key and should not be"
+            exit 1
+          fi
+          echo "  ok   no legacy NSLocationAlwaysUsageDescription"
 
       - name: Stamp the build number
         run: |

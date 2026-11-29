@@ -3,8 +3,9 @@ import UIKit
 import WebKit
 
 /// Where the web UI is served from. One origin, so the browser's token never
-/// has to cross one.
-private let casaOrigin = "https://home.devswartz.com"
+/// has to cross one. Not private: the collector needs the same default when it
+/// wakes in the background with no webview to ask.
+let casaOrigin = "https://home.devswartz.com"
 
 struct WebShellView: UIViewRepresentable {
     @ObservedObject var router: Router
@@ -57,6 +58,14 @@ struct WebShellView: UIViewRepresentable {
             ) { [weak self] note in
                 if let token = note.object as? String { self?.deliverDeviceToken(token) }
             }
+            // Same shape for the collector: its state changes on a permission
+            // answer, an upload and a background wake, none of which the page
+            // can see, so it is pushed rather than polled.
+            NotificationCenter.default.addObserver(
+                forName: .casaCollectorStatus, object: nil, queue: .main
+            ) { [weak self] note in
+                if let status = note.object as? [String: Any] { self?.deliverCollectorStatus(status) }
+            }
         }
 
         func navigate(to path: String) {
@@ -105,6 +114,20 @@ struct WebShellView: UIViewRepresentable {
             web?.evaluateJavaScript(js)
         }
 
+        /*
+         * The collector's state, pushed into the page. JSON is interpolated as
+         * a JS literal rather than a string, so the page gets numbers and
+         * booleans instead of having to parse them; every value in it is one
+         * this app produced.
+         */
+        func deliverCollectorStatus(_ status: [String: Any]) {
+            guard let data = try? JSONSerialization.data(withJSONObject: status),
+                  let json = String(data: data, encoding: .utf8) else { return }
+            let js = "window.casaCollector=\(json);"
+                + "window.dispatchEvent(new Event(\"casa:collector\"));"
+            web?.evaluateJavaScript(js)
+        }
+
         func userContentController(
             _ userContentController: WKUserContentController,
             didReceive message: WKScriptMessage
@@ -114,6 +137,50 @@ struct WebShellView: UIViewRepresentable {
             switch kind {
             case "deviceToken":
                 deliverDeviceToken(AppDelegate.deviceTokenHex ?? "")
+
+            /*
+             * THE COLLECTOR'S ENROLMENT, and why it comes through here.
+             *
+             * The device credential is minted by POST /api/v1/devices inside
+             * the page's own authenticated session and handed down. The shell
+             * never reads `casa_sid` out of the cookie store to do it itself —
+             * that cookie can open the front door with one POST, and a
+             * location collector has no business holding something that can.
+             *
+             * The place list arrives the same way, so the credential stays
+             * single-purpose: it never needs read access to /api/v1/places.
+             *
+             *   { type: "collector", enabled: Bool,
+             *     credential: "casa1.<id>.<secret>"?,   // only when just minted
+             *     origin: "https://home.devswartz.com",
+             *     places: [{ id, lat, lon, radius }]? }
+             *
+             * No message at all is the normal case today: the server refuses
+             * to mint for a member whose roster entry does not say so, and the
+             * shell then does nothing at all.
+             */
+            case "collector":
+                CollectorController.shared.apply(
+                    enabled: (body["enabled"] as? NSNumber)?.boolValue ?? false,
+                    credential: body["credential"] as? String,
+                    origin: body["origin"] as? String ?? casaOrigin,
+                    places: body["places"] as? [[String: Any]]
+                )
+
+            /*
+             * One step at a time, each after the page has explained itself:
+             * "whenInUse" then, separately and later, "always". iOS gives
+             * exactly one shot at each dialog, and a prompt with no context is
+             * a "Don't Allow".
+             */
+            case "collectorPermission":
+                CollectorController.shared.requestAuthorization(
+                    step: body["step"] as? String ?? ""
+                )
+
+            case "collectorStatus":
+                deliverCollectorStatus(CollectorController.shared.status())
+
             default:
                 break
             }

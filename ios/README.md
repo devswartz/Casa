@@ -81,3 +81,14 @@ is free on public repos.
   own `*_location_permission` sensor for a silent downgrade from
   `Authorized Always` — iOS does that quietly, and the beacon stops
   reporting without anything failing.
+  **The iOS half is now written** (unbuilt — see `ios/COLLECTOR.md` for the
+  permission checklist Devon needs, the bridge contract the web layer has to
+  match, and exactly what has not been compiled). It ships **dark**: the
+  server refuses to mint a collector credential unless that member's roster
+  entry says so, so a build that reaches a phone before the server half lands
+  sits quietly and does nothing.
+  Note that point 3 at the top of this file is wrong — this does **not**
+  retire the companion app, because six HA presence automations key off
+  `person.*` and casa only reads them. Whether retiring it is still the
+  eventual goal is open question 7 in `docs/design/collector/`, which is
+  Devon's to answer, so the sentence is left as it is for now.
