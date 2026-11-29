@@ -9,6 +9,11 @@ COPY package.json tsconfig.json ./
 RUN npm install --no-audit --no-fund
 COPY src ./src
 COPY config ./config
+# The demo self-test reads the `demo:` service's environment out of compose and
+# asserts it overrides every config path declared in src/config.ts, and reads
+# .gitignore to assert no real household config is committable to this public
+# repo. Copied into the BUILD stage only; neither ships in the runtime image.
+COPY docker-compose.yml .gitignore ./
 COPY test ./test
 RUN npm run build && npm test && npm prune --omit=dev
 

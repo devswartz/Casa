@@ -61,6 +61,13 @@ services:
       CASA_HOME: /app/config/home.example.yaml
       CASA_LAB: /app/config/lab.example.yaml
       CASA_HOUSE: /app/config/critical.example.yaml
+      # The roster. Overriding this is not optional: config.ts falls back to
+      # the real people.yaml, which is bind-mounted here along with every
+      # other real config, and the demo session resolves to an admin.
+      # src/config.ts refuses to start a fixture-mode instance that resolves
+      # any config path to a non-example file, so a missing line here is now
+      # a boot failure rather than a silent leak.
+      CASA_PEOPLE_PATH: /app/config/people.example.yaml
       CASA_WEB_ROOT: /app/web
       # The invented house, and the switch that stops HaClient ever opening a
       # socket or calling a service upstream.

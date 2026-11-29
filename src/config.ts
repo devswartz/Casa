@@ -52,15 +52,123 @@ const apnsKey = (): string => {
   return process.env.CASA_APNS_KEY ?? '';
 };
 
+/**
+ * Every setting that resolves to a file in the house's config directory.
+ *
+ * A table rather than one bare `process.env.X ?? <real path>` fallback per
+ * setting, for one reason: the fixture-mode guard below has to be able to
+ * ENUMERATE them. `peoplePath` arrived as a lone fallback of that shape and the
+ * `demo:` service in docker-compose.yml was never taught to override it, so
+ * the reviewer instance — which bind-mounts the same real ./config as the live
+ * app — read the real roster and would have served three real names and their
+ * device_tracker ids to anyone who got through the demo password. Nothing
+ * could have caught it, because nothing knew the path existed.
+ *
+ * Declare a config file here and three things come free: the guard below
+ * refuses to start a demo that resolves it to a real file, a self-test asserts
+ * the `demo:` service overrides it, and another self-test fails if a future
+ * config path is declared anywhere in src/ but here.
+ *
+ * CASA_FIXTURE_FILE is deliberately NOT in this table — it is the mode switch,
+ * not household config, and the invented house it names (fixture-states.json)
+ * is committed under its own name rather than as an `*.example.*`. It gets its
+ * own, narrower check in fixtureConfigProblems().
+ */
+export const CONFIG_PATHS = {
+  policyPath: { envVar: 'CASA_POLICY', real: '/app/config/policy.yaml' },
+  usersPath: { envVar: 'CASA_USERS', real: '/app/config/users.yaml' },
+  homePath: { envVar: 'CASA_HOME', real: '/app/config/home.yaml' },
+  labPath: { envVar: 'CASA_LAB', real: '/app/config/lab.yaml' },
+  housePath: { envVar: 'CASA_HOUSE', real: '/app/config/critical.yaml' },
+  peoplePath: { envVar: 'CASA_PEOPLE_PATH', real: '/app/config/people.yaml' },
+} as const;
+
+export type ConfigPathKey = keyof typeof CONFIG_PATHS;
+
+/** An env lookup, injectable so the self-tests can provoke the guard. */
+export type EnvLookup = (name: string) => string | undefined;
+
+const fromEnv: EnvLookup = (name) => process.env[name];
+
+/** Resolve one declared config path: the env override, or the real default. */
+export const configPath = (key: ConfigPathKey, lookup: EnvLookup = fromEnv): string =>
+  lookup(CONFIG_PATHS[key].envVar) ?? CONFIG_PATHS[key].real;
+
+/** The only file names a demo instance may read out of the config directory. */
+const EXAMPLE_FILE = /\.example\.(ya?ml|json)$/;
+
+const baseName = (p: string) => p.split('/').pop() ?? p;
+
+/**
+ * Why a fixture-mode instance must not start, if it must not.
+ *
+ * Pure and injectable: the self-test provokes every branch of this without a
+ * server, and the real `demo:` environment out of docker-compose.yml is fed
+ * through it as written.
+ *
+ * Returns [] when CASA_FIXTURE_FILE is unset — a real instance is SUPPOSED to
+ * read the real files, and this says nothing about it.
+ */
+export function fixtureConfigProblems(lookup: EnvLookup = fromEnv): string[] {
+  const fixture = lookup('CASA_FIXTURE_FILE') ?? '';
+  if (fixture === '') return [];
+
+  const problems: string[] = [];
+
+  // The invented house itself. A real states dump would be real household
+  // data, so the one thing this must not be is one of the real configs.
+  const realNames = new Set(Object.values(CONFIG_PATHS).map((c) => baseName(c.real)));
+  if (realNames.has(baseName(fixture))) {
+    problems.push(`CASA_FIXTURE_FILE=${fixture} is a real household config, not an invented house`);
+  } else if (!fixture.endsWith('.json')) {
+    problems.push(`CASA_FIXTURE_FILE=${fixture} is not a .json states file`);
+  }
+
+  for (const key of Object.keys(CONFIG_PATHS) as ConfigPathKey[]) {
+    const { envVar } = CONFIG_PATHS[key];
+    const override = lookup(envVar);
+    const path = configPath(key, lookup);
+    if (EXAMPLE_FILE.test(path)) continue;
+    problems.push(
+      `${envVar}=${path} is not a committed *.example.* file` +
+        (override === undefined
+          ? ' (unset, so it fell through to the real household default)'
+          : ''),
+    );
+  }
+
+  return problems;
+}
+
+/**
+ * Fail closed. A demo that refuses to boot is strictly better than one that
+ * boots holding the real roster.
+ *
+ * Called at module load rather than from server.ts on purpose: every entry
+ * point that can read a config — the server, `npm run mint`, anything under
+ * tools/ — imports this module, so there is no path that can forget to ask.
+ */
+export function assertFixtureConfig(lookup: EnvLookup = fromEnv): void {
+  const problems = fixtureConfigProblems(lookup);
+  if (problems.length === 0) return;
+  throw new Error(
+    'casa: CASA_FIXTURE_FILE is set, so this is a demo instance, but these config ' +
+      `paths do not point at committed examples:\n  - ${problems.join('\n  - ')}\n` +
+      'Refusing to start. Point each at its *.example.* counterpart in docker-compose.yml.',
+  );
+}
+
+assertFixtureConfig();
+
 export const env = {
   port: num(process.env.CASA_PORT, 8080),
   host: process.env.CASA_HOST ?? '0.0.0.0',
   dataDir: process.env.CASA_DATA ?? '/data',
-  policyPath: process.env.CASA_POLICY ?? '/app/config/policy.yaml',
-  usersPath: process.env.CASA_USERS ?? '/app/config/users.yaml',
-  homePath: process.env.CASA_HOME ?? '/app/config/home.yaml',
-  labPath: process.env.CASA_LAB ?? '/app/config/lab.yaml',
-  housePath: process.env.CASA_HOUSE ?? '/app/config/critical.yaml',
+  policyPath: configPath('policyPath'),
+  usersPath: configPath('usersPath'),
+  homePath: configPath('homePath'),
+  labPath: configPath('labPath'),
+  housePath: configPath('housePath'),
   /** Fixture mode: serve an invented house from this file, never a real one. */
   fixtureFile: process.env.CASA_FIXTURE_FILE ?? '',
   /** Password for the reviewer demo. Only honoured in fixture mode. */
@@ -124,7 +232,7 @@ export const env = {
   tz: process.env.CASA_TZ ?? 'America/Chicago',
 
   // People / location history. See docs/design/people.md.
-  peoplePath: process.env.CASA_PEOPLE_PATH ?? '/app/config/people.yaml',
+  peoplePath: configPath('peoplePath'),
   /** 0 = keep forever. Two throttled phones are ~35k rows a year. */
   locationKeepDays: num(process.env.CASA_LOCATION_KEEP_DAYS, 0),
   /** A parked phone reports every few seconds; this is the throttle. */
