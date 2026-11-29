@@ -1,5 +1,8 @@
 import SwiftUI
 import UserNotifications
+#if DEBUG
+import Combine
+#endif
 
 /// The whole app: a WKWebView pointed at the homelab, plus the three native
 /// capabilities a web app cannot have on iOS — a URL scheme it can be deep
@@ -8,15 +11,97 @@ import UserNotifications
 struct CasaApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
     @StateObject private var router = Router()
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some Scene {
-        WindowGroup {
-            WebShellView(router: router)
-                .ignoresSafeArea()
-                .onOpenURL { url in router.handle(url) }
-        }
+        WindowGroup { shell }
+            /*
+             * A THIRD, IDEMPOTENT RESET — and none of the three is
+             * load-bearing alone.
+             *
+             * `AppDelegate.applicationDidBecomeActive` does not fire in a
+             * scene-based app. `UIApplication.didBecomeActiveNotification`
+             * did not reach the collector's observer in an XCUIApplication
+             * launch. Both are kept because they cost nothing and may fire
+             * where this does not. This one is the scene-era spelling, and
+             * the probe overlay already proves the SwiftUI view lifecycle
+             * runs in these launches.
+             *
+             * What actually carries the guarantee is the three-second
+             * survival timer in `start()`, which depends on no callback at
+             * all. This exists so that a person opening the app clears the
+             * counter immediately rather than three seconds later.
+             */
+            .onChange(of: scenePhase) { _, phase in
+                guard phase == .active else { return }
+                CollectorController.shared.applicationDidBecomeActive()
+            }
+    }
+
+    /// Split out only so the debug probe can be added without a conditional
+    /// inside a modifier chain.
+    private var shell: some View {
+        let base = WebShellView(router: router)
+            .ignoresSafeArea()
+            .onOpenURL { url in router.handle(url) }
+        #if DEBUG
+        return AnyView(base.overlay(alignment: .topLeading) { CollectorProbe() })
+        #else
+        return AnyView(base)
+        #endif
     }
 }
+
+#if DEBUG
+/*
+ * TWO INVISIBLE LABELS CARRYING THE COLLECTOR'S OWN ANSWERS.
+ *
+ * They exist so the UI test can WAIT FOR A CONDITION instead of sleeping and
+ * hoping: `monitor_live` goes true the moment construction returns, which is
+ * the only honest signal that the launch path finished its work. A fixed sleep
+ * would flake on a slow runner and, worse, would pass on a hang.
+ *
+ * `geofences` is here too, but the test does not wait on it — it is true
+ * before construction is even attempted, so waiting on it would pass
+ * instantly and prove nothing.
+ *
+ * Debug only, and CI asserts both identifiers are absent from the release
+ * binary rather than trusting this `#if`.
+ */
+private struct CollectorProbe: View {
+    @State private var live = "pending"
+    @State private var geofences = "pending"
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Text(live).accessibilityIdentifier("casa.collector.monitor_live")
+            Text(geofences).accessibilityIdentifier("casa.collector.geofences")
+        }
+        .font(.system(size: 1))
+        // Not zero: a fully transparent view can be dropped from the
+        // accessibility tree, and then the test would query something that
+        // does not exist and read that as "not ready yet" forever.
+        .opacity(0.02)
+        .allowsHitTesting(false)
+        /* SEEDED, not only subscribed. The first status is published inside
+           `start()`, long before this view exists, so a probe that waited for
+           the NEXT notification was betting on one arriving — and when none
+           did, it read as "the app never built a monitor" rather than as "the
+           probe never heard". Reading the current answer on appear removes
+           the bet; the subscription below then keeps it current. */
+        .task { absorb(CollectorController.shared.status()) }
+        .onReceive(NotificationCenter.default.publisher(for: .casaCollectorStatus)) { note in
+            guard let s = note.object as? [String: Any] else { return }
+            absorb(s)
+        }
+    }
+
+    private func absorb(_ s: [String: Any]) {
+        if let v = s["monitor_live"] as? Bool { live = v ? "true" : "false" }
+        if let v = s["geofences"] as? Bool { geofences = v ? "true" : "false" }
+    }
+}
+#endif
 
 /// Translates `casa://camera/front_door?event=123` into a path the web UI
 /// understands. The scheme is the entire reason this is a native target: iOS
@@ -58,6 +143,9 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
          * session, which is how a transfer the system completed while the app
          * was dead gets its completion seen exactly once.
          */
+        #if DEBUG
+        Self.applyTestHarnessIfAsked()
+        #endif
         CollectorController.shared.start()
 
         UNUserNotificationCenter.current().delegate = self
@@ -67,6 +155,115 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         }
         return true
     }
+
+    #if DEBUG
+    /*
+     * THE SIMULATOR HARNESS. Debug only, so it is not in the Release archive
+     * that ships — the `Build (unsigned)` and `Archive (signed)` steps in
+     * .github/workflows/ios.yml both pass `-configuration Release`, and the
+     * test action is the only thing that builds Debug.
+     *
+     * WHY IT HAS TO EXIST. There is no casa server in a simulator, so no
+     * credential can ever be minted there — and `rearm()` refuses to arm
+     * without one. A UI test with no credential would launch an app in which
+     * the entire path under test is skipped, and pass. That is the exact
+     * shape of mistake this project has a memo about: an absence read as a
+     * pass. So the harness puts a correctly-SHAPED, worthless fixture
+     * credential in the Keychain and nothing else.
+     *
+     * The fixture cannot do anything. It is `casa1.<16 zeroes>.<43 t's>`; the
+     * server stores sha256(secret) and would reject it, and there is no
+     * server reachable from a simulator anyway. It exists to get past one
+     * `isHeld` check.
+     *
+     * It also appends one line per launch to a file nothing clears, because
+     * `applicationDidBecomeActive` wipes the launch counter and the UI test
+     * foregrounds every time — so the counter cannot be used to prove the
+     * launches happened. CI asserts the COUNT of these lines, which is the
+     * only positive evidence that our launch path really ran six times in a
+     * real process rather than the test having launched an app that did
+     * nothing.
+     */
+    static func applyTestHarnessIfAsked() {
+        let args = ProcessInfo.processInfo.arguments
+        guard args.contains("-casa-ui-test") else { return }
+
+        if args.contains("-casa-reset-collector") {
+            CollectorCredential.clear()
+            CollectorGuards.noteForeground()
+            try? FileManager.default.removeItem(at: harnessLaunchLog)
+        }
+
+        /*
+         * ONE DISTINCTIVE LITERAL, not an assembled string.
+         *
+         * Built as `"casa1." + String(repeating:)` this left nothing
+         * searchable in the binary — and `"casa1."` on its own is in release
+         * code, because `looksLikeCredential` checks for it. So the fixture
+         * would have been unfindable by the CI step whose whole job is to
+         * prove it is not in the shipped binary. It is spelled out here so
+         * that step can actually look for it.
+         *
+         * It satisfies `looksLikeCredential` and nothing else: the server
+         * stores sha256(secret), so this would be refused even if it reached
+         * one, and no server is reachable from a simulator anyway.
+         */
+        /*
+         * PIN THE UPLOAD ORIGIN, THEN ASSERT IT. A default being correct is
+         * not the same as a default being checked, and this combination — a
+         * valid-SHAPED credential plus a production origin — is what reached
+         * CT117 from a CI runner in run 36.
+         */
+        CollectorDefaults.origin = casaUITestOrigin
+        let effective = CollectorDefaults.origin ?? casaOrigin
+        guard effective == casaUITestOrigin, casaOrigin == casaUITestOrigin else {
+            /* Refuse to arm rather than crash: the UI test then fails on
+               `has_credential:false`, which CI already asserts with a message
+               naming the harness. A fixture credential that cannot be stored
+               cannot be sent anywhere. */
+            NSLog("%@", "casa collector: REFUSING to store the test credential — origin resolves to \(effective) / \(casaOrigin), not loopback")
+            return
+        }
+
+        _ = CollectorCredential.save(
+            "casa1.CASAUITESTFIXTUREONLY.not-a-real-secret-not-a-real-secret")
+
+        if args.contains("-casa-leave-monitor-sentinel") {
+            /*
+             * INJECT THE PRECONDITION, NOT THE TIMING.
+             *
+             * What needs testing is: given a sentinel a dead process left
+             * behind, does the next launch survive, degrade, and buy one
+             * clean retry? Producing that sentinel by actually terminating
+             * inside the construction window is a sub-second race no test
+             * should depend on, so the state is written directly. This IS the
+             * state a crash leaves; only the way it got there differs, and
+             * that limit is recorded in COLLECTOR.md §6.
+             */
+            CollectorGuards.beginMonitorAttempt()
+        }
+
+        CollectorGuards.appendLine(harnessLaunchLogName, "launch")
+        /*
+         * SAY SO IN THE LOG AS WELL AS IN THE FILE.
+         *
+         * Run 37 passed the six-launch relaunch loop and then failed its
+         * container assertion with "expected 6 launches, got 3" — and there
+         * was no way to tell from that whether the app had launched three
+         * times or the file had lost three appends. Those are a test-harness
+         * bug and a filesystem bug respectively. The log gives a count that
+         * does not come from the thing under suspicion.
+         */
+        let recorded = (try? String(contentsOf: harnessLaunchLog, encoding: .utf8))?
+            .split(separator: "\n").count ?? -1
+        NSLog("%@", "casa collector: ui-test harness ran; launches recorded in file = \(recorded)")
+    }
+
+    static let harnessLaunchLogName = "uitest.launches"
+    static var harnessLaunchLog: URL {
+        CollectorGuards.directory.appendingPathComponent(harnessLaunchLogName)
+    }
+    #endif
 
     func application(
         _ application: UIApplication,
