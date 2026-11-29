@@ -332,6 +332,36 @@ case "$VS" in eyJ*) chk "finance WITHOUT step-up is refused"   403 "$(code -H "A
 echo "== devices + assistant =="
 chk "device register rejects junk token"   400 "$(code -X POST "${A[@]}" -H 'Content-Type: application/json' -d '{"token":"nope"}' $API/api/v1/devices)"
 chk "device register accepts a hex token"  200 "$(code -X POST "${A[@]}" -H 'Content-Type: application/json' -d "{\"token\":\"$(python3 -c 'print("a1"*32)')\",\"name\":\"verify\"}" $API/api/v1/devices)"
+
+# --- casa's own collector: the switch, and the credential's one door --------
+#
+# THE COLLECTOR SHIPS DARK. POST /api/v1/devices mints a credential only when
+# that member's own roster entry says `collector: casa`, so a build on a phone
+# whose member has not been switched on is inert. Nobody is switched on yet,
+# which is what makes these safe to run against the house: the call below
+# MINTS NOTHING, and the checks are the live proof of that rather than a
+# reading of the code. If the switch were broken, the second check fails and
+# names it.
+DEVW=$(curl -s -X POST "${A[@]}" -H 'Content-Type: application/json' \
+  -d "{\"token\":\"$(python3 -c 'print("b2"*32)')\",\"name\":\"verify-collector\",\"want_collector\":true}" \
+  $API/api/v1/devices)
+chk "collector minting refused: roster says no" false \
+  "$(printf '%s' "$DEVW" | python3 -c 'import sys,json;print(str(json.load(sys.stdin).get("collector_enabled")).lower())' 2>/dev/null)"
+chk "and no credential came back"              none \
+  "$(printf '%s' "$DEVW" | python3 -c 'import sys,json;print("MINTED" if "collector" in json.load(sys.stdin) else "none")' 2>/dev/null)"
+chk "this user holds no credential"            0 \
+  "$(curl -s "${A[@]}" $API/api/v1/devices | python3 -c 'import sys,json;print(len(json.load(sys.stdin)["devices"]))' 2>/dev/null)"
+#
+# And the credential's blast radius. A `casa1.` bearer is its own tier in
+# principalFor(), resolved BEFORE verifyToken and scoped by the preHandler to
+# exactly POST /api/v1/ingest/location. An unknown one is refused everywhere,
+# and asserting the refusal is the whole test here: no real credential is
+# minted for a phone that is not switched on.
+FAKECRED=(-H "Authorization: Bearer casa1.00112233445566aa.$(python3 -c 'import secrets;print(secrets.token_urlsafe(32))')")
+chk "an unknown collector credential cannot post" 401 \
+  "$(code -X POST "${FAKECRED[@]}" -H 'Content-Type: application/json' -d '{}' $API/api/v1/ingest/location)"
+chk "an unknown collector credential reads nothing" 401 \
+  "$(code "${FAKECRED[@]}" $API/api/v1/people)"
 chk "assistant usage (admin)"              200 "$(code "${A[@]}" $API/api/v1/chat/usage)"
 chk "assistant hidden from nobody"         401 "$(code $API/api/v1/chat/usage)"
 
@@ -437,7 +467,7 @@ print('store:', d.get('points'), 'points,', d.get('visits'), 'visits, backfilled
 # not. Adding checks never breaks this; losing them always does. Raise the
 # floor when a section is merged in — and if someone forgets, the run still
 # passes rather than blocking on a stale constant.
-CHECKS_EXPECTED=99
+CHECKS_EXPECTED=104
 TOTAL=$((PASS + FAIL))
 
 echo
