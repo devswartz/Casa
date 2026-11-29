@@ -5,9 +5,8 @@ is actually working. The design it implements is
 `docs/design/collector/proposal.md` and `plan.md`; this file is the operational
 half of it and the only thing that needs handing to a person.
 
-**Status: compiles, archives and validates. Never run on a device. The
-conditional-minting change of 2026-11-29 is NOT YET COMPILED — it is waiting
-on CI run 26.** See
+**Status: compiles, archives and validates, as of CI run 26 (build 26) on
+`main`. Never run on a device.** See
 *What is proven, and what is not* at the end before trusting anything here —
 the distinction matters, because "it builds" and "it works" are very different
 claims for a collector whose whole job happens while nobody is looking.
@@ -294,21 +293,43 @@ false` so no cookie can be attached by accident.
 
 ## What is proven, and what is not
 
-**Not yet proven: conditional minting (`has_credential`), 2026-11-29.**
-`CollectorCredential.isHeld`, the `has_credential` key in
-`CollectorController.status()`, and the four `load() != nil` gates it replaces
-have **never been through a compiler**. Swift cannot be built in the
-environment this change was written in; what was verified there was the server
-and the page, by test, and the Swift by reading only. **CI run 26 is the run
-that proves it**, to the same standard as runs 24 and 25 — compile result, the
-plist assertions' `ok` lines printed, `xcodegen` generating with `Info.plist`
-surviving, `altool --validate-app`, the upload step proven skipped two ways,
-and the `Info.plist` read back out of the signed `.ipa`. Until that run is
-green this paragraph stands; when it is, it says so and gives the numbers.
+**Conditional minting (`has_credential`), 2026-11-29: PROVEN BY CI RUN 26**
+(build 26, on `main`, Xcode 26.3, iOS 26.2 SDK — the first run on `main`
+rather than the branch). It was written where Swift cannot be compiled, so
+until this run `CollectorCredential.isHeld`, the `has_credential` key in
+`CollectorController.status()` and the four `load() != nil` gates it replaced
+had never been through a compiler. Run 26 compiled all of it, to the same
+standard as runs 24 and 25:
 
-**Proven, by CI run 25 on branch `ios-collector` (Xcode 26.3, iOS 26.2 SDK) —
-the run that compiled the isolation change below; run 24 was the first green
-build and is identical on every point except the warning count:**
+- **`** ARCHIVE SUCCEEDED **`, then `** EXPORT SUCCEEDED **`, signed, with
+  ZERO `error:` lines** — and all six Swift files appear in the compile log,
+  so the new code was built rather than skipped.
+- **The warning set did not grow.** Exactly one Swift warning, the same
+  deliberate one run 25 had:
+  `'isStationary' is deprecated: renamed to 'stationary'`. **No Sendable or
+  concurrency diagnostic of any kind** (grepped for, count zero), and no
+  diagnostic naming `isHeld` or `CollectorCredential`. The pre-existing
+  `No AppIntents.framework dependency found` notice also appears, as before.
+- **`xcodegen generate` succeeded and `Casa/Info.plist` survived it.** All ten
+  `ok` lines printed: the seven keys, **both** `UIBackgroundModes` entries,
+  and the absence of the legacy iOS 10 key.
+- **Apple validated the binary**: `VERIFY SUCCEEDED with no errors, 1 warning`
+  — 90725, the April-2027 SDK-floor notice that applies to every build of this
+  app, not to this change.
+- **The keys reached the binary.** The signed `.ipa` was unpacked and
+  `Payload/Casa.app/Info.plist` read directly:
+  `UIBackgroundModes = ['remote-notification', 'location']`, both
+  `NSLocation*UsageDescription` strings present, legacy key absent,
+  `CFBundleShortVersionString 1.0`, `CFBundleVersion 26`.
+- **No upload happened**, proven two ways: the step is gated on
+  `inputs.upload`, which a `push` cannot set, and reported `skipped`; and
+  `altool --upload-app` appears **zero** times across every log file in the
+  run — no log file was produced for that step at all. Version 1.0 still has
+  build 22 attached; nothing in App Store Connect was touched.
+
+**Also proven, by CI run 25 on branch `ios-collector` (Xcode 26.3, iOS 26.2
+SDK) — the run that compiled the isolation change below; run 24 was the first
+green build and is identical on every point except the warning count:**
 
 - `xcodegen generate` succeeded and **`Casa/Info.plist` survived generation** —
   the trap that silently discarded every key in it once before. The CI step
