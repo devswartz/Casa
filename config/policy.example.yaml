@@ -33,6 +33,10 @@ surfaces:
   metrics:  { roles: [admin] }
   apps:     { roles: [admin] }
   audit:    { roles: [admin] }
+  # The Claude agent's own login, renewable from the phone. Admin only, and
+  # the whole group is absent unless CASA_RELOGIN_URL is set — which it is not
+  # on the demo. See src/agentlogin.ts.
+  agent:    { roles: [admin] }
 
 # Entities the in-app assistant may NEVER call, whatever the person's own
 # policy says. Its only move for these is `request_confirmation`, which hands

@@ -108,7 +108,12 @@ test('the demo is in fixture mode and the live api is not', () => {
   assert.ok(String(demoEnv.CASA_FIXTURE_FILE ?? '') !== '', 'demo: CASA_FIXTURE_FILE is unset');
   assert.equal(apiEnv.CASA_FIXTURE_FILE, undefined, 'api: must never be in fixture mode');
   // And the demo must carry no credential that could reach the house.
-  for (const secret of ['CASA_HA_TOKEN', 'CASA_SURE_KEY', 'ANTHROPIC_API_KEY', 'CASA_SIGNING_SECRET']) {
+  // CASA_RELOGIN_TOKEN is the shared secret for the agent re-login service on
+  // CT105. Its absence is the ONLY thing keeping that control off the public
+  // reviewer instance — `enabled()` is false without it and the whole surface
+  // 404s — so its absence is asserted, not assumed.
+  for (const secret of ['CASA_HA_TOKEN', 'CASA_SURE_KEY', 'ANTHROPIC_API_KEY', 'CASA_SIGNING_SECRET',
+                        'CASA_RELOGIN_URL', 'CASA_RELOGIN_TOKEN']) {
     assert.equal(demoEnv[secret], undefined, `demo: must not set ${secret}`);
   }
 });

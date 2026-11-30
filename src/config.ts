@@ -204,6 +204,13 @@ export const env = {
   prometheusUrl: (process.env.CASA_PROMETHEUS_URL ?? '').replace(/\/+$/, ''),
   sureUrl: (process.env.CASA_SURE_URL ?? '').replace(/\/+$/, ''),
   sureKey: process.env.CASA_SURE_KEY ?? '',
+  /*
+   * The agent re-login service on CT105 (`claude-relogin.service`, LAN-only on
+   * :8992). Both empty on the demo, which is what keeps that control off the
+   * public instance — absence, not a flag. See src/agentlogin.ts.
+   */
+  reloginUrl: (process.env.CASA_RELOGIN_URL ?? '').replace(/\/+$/, ''),
+  reloginToken: process.env.CASA_RELOGIN_TOKEN ?? '',
 
   // Assistant
   anthropicKey: process.env.ANTHROPIC_API_KEY ?? '',

@@ -19,6 +19,7 @@
  */
 import { env, loadLab } from './config.js';
 import { jellyfin } from './upstreams.js';
+import * as agentLogin from './agentlogin.js';
 import { signedPath } from './sign.js';
 
 const TIMEOUT = 12_000;
@@ -48,6 +49,15 @@ export interface Detail {
   charts: Chart[];
   rows: Row[];
   note?: string;
+  /**
+   * A named interactive block the client knows how to draw. The server still
+   * shapes every number on the page; this says what *kind* of thing the page
+   * is, which is as close to "the server shapes, the client draws" as a
+   * three-step browser conversation gets.
+   */
+  flow?: 'agent-login';
+  /** A flow already in progress, so a reopened page does not lose it. */
+  flowState?: { url: string | null; age: number | null } | null;
 }
 
 type State = 'ok' | 'warn' | 'bad' | 'idle';
@@ -797,7 +807,69 @@ async function mediaDetail(): Promise<Detail> {
 
 // ------------------------------------------------------------------ build ---
 
-const PANELS: Record<string, { panel: () => Promise<Panel>; detail: () => Promise<Detail> }> = {
+// ----------------------------------------------------------- agent login ---
+
+/*
+ * The one panel here that is not Prometheus-backed, and the one that is about
+ * this app's own operator rather than the house.
+ *
+ * CT105's Claude Code credential expires on a fixed date whether it is used or
+ * not, and when it does, Devon's phone cannot reach the agent at all. So the
+ * number belongs on the wall where he already looks, legible a week before it
+ * matters rather than discovered on the morning it breaks. The renewing is
+ * done from the detail page; see src/agentlogin.ts.
+ */
+async function agentPanel(): Promise<Panel> {
+  const { login, error } = await agentLogin.status();
+  const d = agentLogin.describe(login);
+  return {
+    key: 'agent', title: 'Agent login', icon: 'update',
+    value: d.value, unit: login?.expired || !login ? undefined : 'left',
+    sub: error ? `Service unreachable: ${error}` : d.sub,
+    state: error ? 'bad' : d.state,
+  };
+}
+
+async function agentDetail(): Promise<Detail> {
+  const { login, flow, error } = await agentLogin.status();
+  const d = agentLogin.describe(login);
+  const ends = login?.ends ? new Date(login.ends) : null;
+  return {
+    key: 'agent',
+    title: 'Agent login',
+    subtitle: error ? 'The re-login service is not answering' : d.sub,
+    stats: [
+      { label: 'Expires in', value: d.value, state: error ? 'bad' : d.state },
+      { label: 'On', value: ends ? ends.toLocaleDateString([], { month: 'short', day: 'numeric' }) : dash,
+        sub: ends ? ends.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : undefined },
+      { label: 'Plan', value: login?.subscription ?? dash },
+      { label: 'Remote Control', value: login?.remote_control_capable ? 'yes' : 'no',
+        state: login?.remote_control_capable ? 'ok' : 'bad' },
+    ],
+    charts: [],
+    rows: [],
+    // The client draws the sign-in flow when it sees this. The server still
+    // shapes everything it can; what it cannot shape is a three-step
+    // conversation with a browser.
+    flow: 'agent-login',
+    flowState: flow && !flow.done ? { url: flow.url, age: flow.age } : null,
+    note: error
+      ? 'Renewing needs claude-relogin.service on claude-agent, which is not answering right now.'
+      : 'Using Claude Code does not extend this. Only a browser sign-in renews it, and a '
+        + 'long-lived token cannot replace it: those cannot establish Remote Control sessions.',
+  };
+}
+
+interface PanelDef {
+  panel: () => Promise<Panel>;
+  detail: () => Promise<Detail>;
+  /** False when the thing behind the panel is not configured at all. */
+  available?: () => boolean;
+  /** Panels that do not read Prometheus still render when Prometheus is down. */
+  needsProm?: boolean;
+}
+
+const PANELS: Record<string, PanelDef> = {
   host:      { panel: hostPanel,      detail: hostDetail },
   guests:    { panel: guestsPanel,    detail: guestsDetail },
   storage:   { panel: storagePanel,   detail: storageDetail },
@@ -807,11 +879,13 @@ const PANELS: Record<string, { panel: () => Promise<Panel>; detail: () => Promis
   movies:    { panel: () => libPanel(LIBS.movies), detail: () => libDetail(LIBS.movies) },
   tv:        { panel: () => libPanel(LIBS.tv),     detail: () => libDetail(LIBS.tv) },
   books:     { panel: () => libPanel(LIBS.books),  detail: () => libDetail(LIBS.books) },
-  media:     { panel: mediaPanel,     detail: mediaDetail },
+  media:     { panel: mediaPanel,     detail: mediaDetail, needsProm: false },
+  agent:     { panel: agentPanel,     detail: agentDetail,
+               available: agentLogin.enabled, needsProm: false },
 };
 
 /** Panels that belong to a surface other than `metrics`. */
-export const PANEL_SURFACE: Record<string, string> = { media: 'media' };
+export const PANEL_SURFACE: Record<string, string> = { media: 'media', agent: 'agent' };
 
 export const labPanelKeys = () => Object.keys(PANELS);
 
@@ -822,9 +896,19 @@ export const labPanelKeys = () => Object.keys(PANELS);
  */
 export async function labOverview(
   allowed: (surface: string) => boolean,
+  /*
+   * When Prometheus is down the Prometheus panels are dropped rather than
+   * shown dead — but the ones that read something else stay. The agent-login
+   * expiry in particular must not disappear because a metrics exporter did:
+   * that is the one number whose whole job is to be visible early.
+   */
+  opts: { prometheus?: boolean } = {},
 ): Promise<{ panels: Panel[]; generated: number }> {
+  const prom = opts.prometheus ?? true;
   const entries = Object.entries(PANELS)
-    .filter(([k]) => allowed(PANEL_SURFACE[k] ?? 'metrics'));
+    .filter(([k, v]) => allowed(PANEL_SURFACE[k] ?? 'metrics')
+      && (v.available ? v.available() : true)
+      && (prom || v.needsProm === false));
   const results = await Promise.allSettled(entries.map(([, v]) => v.panel()));
   const panels: Panel[] = results.map((r, i) => {
     const key = entries[i]?.[0] ?? 'unknown';
@@ -839,5 +923,9 @@ export async function labOverview(
 export async function labDetail(key: string): Promise<Detail | null> {
   const p = PANELS[key];
   if (!p) return null;
+  if (p.available && !p.available()) return null;
   return p.detail();
 }
+
+/** Does this panel read Prometheus? Used to answer when Prometheus is down. */
+export const panelNeedsProm = (key: string) => PANELS[key]?.needsProm !== false;

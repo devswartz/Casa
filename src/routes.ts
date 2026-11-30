@@ -9,7 +9,7 @@ import type { Push } from './push.js';
 import type { Chat } from './chat.js';
 import { frigate, jellyfin, prometheus, proxyBytes, proxyRange, proxyStream, sure } from './upstreams.js';
 import { footageDay, footageDays, knownCamera, previewUrl, validDay } from './footage.js';
-import { PANEL_SURFACE, labDetail, labOverview } from './lab.js';
+import { PANEL_SURFACE, labDetail, labOverview, panelNeedsProm } from './lab.js';
 import { moneyOverview } from './money.js';
 import { appDetail, appsOverview } from './apps.js';
 import { signedPath, signedUrl, verify } from './sign.js';
@@ -23,6 +23,7 @@ import { DEVICE_SCOPE, type DeviceCreds } from './devicecreds.js';
 import { getTile, parseTile } from './tiles.js';
 import { iconFor } from './icons.js';
 import { onLan } from './net.js';
+import * as agentLogin from './agentlogin.js';
 
 export interface Deps {
   policy: Policy;
@@ -422,18 +423,114 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
     const actions = LAB_ACTIONS.filter(
       (a) => ha.states.has(a.entity_id) && canWrite(policy, p.role, a.entity_id).allow,
     );
-    if (!prometheus.enabled()) return { panels: [], actions, generated: Date.now() };
     // The Jellyfin panel rides on the `media` surface, so someone with metrics
-    // but not media simply does not get that card.
-    const out = await labOverview((surface) => canSurface(policy, p.role, surface).allow);
+    // but not media simply does not get that card. And a dead Prometheus drops
+    // the Prometheus panels without taking the others — the agent-login expiry
+    // is the one number that must never go quiet because an exporter did.
+    const out = await labOverview(
+      (surface) => canSurface(policy, p.role, surface).allow,
+      { prometheus: prometheus.enabled() },
+    );
     return { ...out, actions };
+  });
+
+  /* ------------------------------------------------- the agent's login ---
+   *
+   * Renewing CT105's Claude Code credential from a phone. The expiry is fixed
+   * and using Claude Code does not extend it, so when it lapses Devon loses
+   * Remote Control entirely — and he has no terminal on a phone. Hence a
+   * three-step conversation here: start a flow, open the URL in a browser,
+   * hand back the code.
+   *
+   * `agent` is an admin-only surface and the whole group is absent unless
+   * `CASA_RELOGIN_URL`/`CASA_RELOGIN_TOKEN` are set, which they are not on the
+   * demo instance. The shared secret never leaves the box: the browser talks
+   * to casa, casa talks to the LAN-only service on :8992.
+   *
+   * No step-up. Devon took the second ceremony off Money and off his own front
+   * door on 2026-11-27, and this is less consequential than either: nothing
+   * here touches the house, and the one destructive action (restarting the
+   * agent, which drops live sessions) is confirmed in the UI every time.
+   * Everything is audited.
+   */
+  const agentGate = (req: any, reply: any): Principal | null => {
+    if (!agentLogin.enabled()) { notFound(reply); return null; }
+    return gate(req, reply, 'agent');
+  };
+
+  const agentAudit = (p: Principal, req: any, target: string, note?: string) =>
+    audit.log({
+      user: p.user, role: p.role, device: p.device, source: 'ui',
+      method: `${req.method} ${req.url.split('?')[0]}`, target,
+      decision: 'allow', reason: note ?? 'agent login',
+    });
+
+  app.get('/api/v1/agent', async (req, reply) => {
+    const p = agentGate(req, reply);
+    if (!p) return;
+    return agentLogin.status();
+  });
+
+  app.post('/api/v1/agent/flow/start', async (req, reply) => {
+    const p = agentGate(req, reply);
+    if (!p) return;
+    agentAudit(p, req, 'agent.flow.start');
+    try {
+      return await agentLogin.startFlow();
+    } catch (e) {
+      return reply.code(502).send({ error: 'relogin_unreachable', detail: (e as Error).message });
+    }
+  });
+
+  app.post<{ Body: { code?: string } }>('/api/v1/agent/flow/code', async (req, reply) => {
+    const p = agentGate(req, reply);
+    if (!p) return;
+    const code = String(req.body?.code ?? '').trim();
+    // Shaped `<code>#<state>`; checked here only so an empty tap is not a
+    // round trip. The service is the authority on whether it is valid.
+    if (!code) return reply.code(400).send({ error: 'no_code' });
+    agentAudit(p, req, 'agent.flow.code');
+    try {
+      return await agentLogin.submitCode(code);
+    } catch (e) {
+      return reply.code(502).send({ error: 'relogin_unreachable', detail: (e as Error).message });
+    }
+  });
+
+  app.post('/api/v1/agent/flow/cancel', async (req, reply) => {
+    const p = agentGate(req, reply);
+    if (!p) return;
+    agentAudit(p, req, 'agent.flow.cancel');
+    try {
+      return await agentLogin.cancelFlow();
+    } catch (e) {
+      return reply.code(502).send({ error: 'relogin_unreachable', detail: (e as Error).message });
+    }
+  });
+
+  /**
+   * Restart the agent so it picks up a new credential.
+   *
+   * This ends whatever Claude Code session is running on CT105 — which is
+   * exactly what you want once the login had already expired, since Remote
+   * Control was dead anyway, and is why the UI says so before it asks.
+   */
+  app.post('/api/v1/agent/restart', async (req, reply) => {
+    const p = agentGate(req, reply);
+    if (!p) return;
+    agentAudit(p, req, 'agent.restart', 'restart claude-agent.service');
+    try {
+      return await agentLogin.restartAgent();
+    } catch (e) {
+      return reply.code(502).send({ error: 'relogin_unreachable', detail: (e as Error).message });
+    }
   });
 
   app.get<{ Params: { panel: string } }>('/api/v1/lab/:panel', async (req, reply) => {
     const p = gate(req, reply, PANEL_SURFACE[req.params.panel] ?? 'metrics');
     if (!p) return;
-    // Every panel but Jellyfin is Prometheus-backed.
-    if (!prometheus.enabled() && req.params.panel !== 'media') return notFound(reply);
+    // Most panels are Prometheus-backed; the ones that are not still answer.
+    if (!prometheus.enabled() && panelNeedsProm(req.params.panel)) return notFound(reply);
     const d = await labDetail(req.params.panel);
     // An unknown panel is a 404 like any other unknown thing, so probing the
     // catalogue tells you nothing you could not already see in the overview.

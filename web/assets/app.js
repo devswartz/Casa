@@ -593,6 +593,122 @@ function openStream() {
  */
 const LAB = { panels: null, actions: [], detail: null, key: null, at: 0, timer: 0, err: null };
 
+/*
+ * Renewing the agent's login. Three taps, a browser trip, and a paste.
+ *
+ * The URL is kept on LAB.detail so a repaint cannot lose it, and the Lab
+ * auto-refresh is suppressed on this page for the same reason — being halfway
+ * through this with a dead credential is the worst possible moment to have the
+ * page redraw itself.
+ *
+ * Returns true when it handled the event.
+ */
+async function agentFlowClick(ev, paint) {
+  const root = ev.target.closest('[data-aflow]');
+  if (!root) return false;
+  const msg = (t, cls) => {
+    const el = root.querySelector('[data-amsg]');
+    if (el) { el.textContent = t || ''; el.className = `amsg${cls ? ' ' + cls : ''}`; }
+  };
+  const run = async (btn, path, body) => {
+    btn.disabled = true;
+    msg('Working…');
+    try {
+      const r = await api(path, { method: 'POST', body: JSON.stringify(body || {}) });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) { msg(d.detail || d.error || `That failed (${r.status}).`, 'bad'); return null; }
+      return d;
+    } catch (e) {
+      msg(e.message, 'bad');
+      return null;
+    } finally {
+      btn.disabled = false;
+    }
+  };
+
+  const start = ev.target.closest('[data-astart]');
+  if (start) {
+    msg('Asking claude-agent for a sign-in link — this can take 15 seconds.');
+    const d = await run(start, '/api/v1/agent/flow/start');
+    if (d) {
+      if (!d.url) { msg(d.detail || 'The service started a flow but gave no link.', 'bad'); return true; }
+      LAB.detail = { ...LAB.detail, flowState: { url: d.url, age: d.age ?? 0 } };
+      paint();
+      banner('Sign-in link ready.', 'ok');
+    }
+    return true;
+  }
+
+  const copy = ev.target.closest('[data-acopy]');
+  if (copy) {
+    const url = LAB.detail?.flowState?.url;
+    if (url) {
+      try {
+        await navigator.clipboard.writeText(url);
+        msg('Link copied.', 'ok');
+      } catch {
+        // Clipboard is permission-gated in a web view; the link is right there.
+        msg('Could not copy — long-press the link instead.', 'bad');
+      }
+    }
+    return true;
+  }
+
+  const submit = ev.target.closest('[data-asubmit]');
+  if (submit) {
+    const input = root.querySelector('[data-acode]');
+    const code = (input?.value || '').trim();
+    if (!code) { msg('Paste the code Claude gave you first.', 'bad'); return true; }
+    const d = await run(submit, '/api/v1/agent/flow/code', { code });
+    if (d) {
+      if (input) input.value = '';
+      const l = d.login || {};
+      if (l.expired || !l.readable) {
+        msg(d.flow?.detail || 'The code was not accepted. Start again and use a fresh link.', 'bad');
+      } else {
+        const days = l.days_left == null ? null : Math.floor(l.days_left);
+        msg(`Signed in. The login now lasts ${days == null ? 'a while' : days + ' days'}.`, 'ok');
+        banner('Agent login renewed.', 'ok');
+        LAB.detail = { ...LAB.detail, flowState: null };
+        // Re-read so the stats row above agrees with the message.
+        renderLab('agent');
+      }
+    }
+    return true;
+  }
+
+  const cancel = ev.target.closest('[data-acancel]');
+  if (cancel) {
+    const d = await run(cancel, '/api/v1/agent/flow/cancel');
+    if (d) {
+      LAB.detail = { ...LAB.detail, flowState: null };
+      paint();
+      msg('Flow cancelled. The existing login is untouched.', 'ok');
+    }
+    return true;
+  }
+
+  const restart = ev.target.closest('[data-arestart]');
+  if (restart) {
+    confirmSheet({
+      title: 'Restart the agent?',
+      body: 'This ends whatever Claude Code session is running on claude-agent, '
+          + 'so it picks up the new login. Any work in progress there stops.',
+      yes: 'Restart',
+      onYes: async () => {
+        const d = await run(restart, '/api/v1/agent/restart');
+        if (d) {
+          msg(d.rc === 0 ? 'Agent restarted.' : `Restart returned ${d.rc}: ${d.err || 'no detail'}`,
+              d.rc === 0 ? 'ok' : 'bad');
+          if (d.rc === 0) banner('Agent restarted.', 'ok');
+        }
+      },
+    });
+    return true;
+  }
+  return false;
+}
+
 async function renderLab(key = null) {
   const el = $('view-lab');
   LAB.key = key;
@@ -620,6 +736,7 @@ async function renderLab(key = null) {
       banner(ok ? 'Agent starting on claude-agent.' : 'That did not start.', ok ? 'ok' : undefined);
       return;
     }
+    if (await agentFlowClick(ev, paint)) return;
     const card = ev.target.closest('[data-panel]');
     if (card) location.hash = 'lab/' + card.dataset.panel;
   };
@@ -647,6 +764,10 @@ async function renderLab(key = null) {
   clearInterval(LAB.timer);
   LAB.timer = setInterval(() => {
     if (S.view !== 'lab' || document.hidden) return;
+    // Never on the agent-login page: a repaint there would throw away a live
+    // flow and whatever is half-typed into the code box, and the only number
+    // on it moves once a day.
+    if (LAB.key === 'agent') return;
     renderLab(LAB.key);
   }, 30_000);
 }

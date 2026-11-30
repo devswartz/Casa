@@ -591,6 +591,42 @@ body[data-view="apps"]{--ground:248 72%}
    button actually starts, which is worth two lines on a narrow phone. */
 .pact s{text-decoration:none;font-size:11.5px;line-height:1.35;color:var(--mute)}
 
+/* ================================================== the agent's own login ===
+   Rare, mildly urgent, probably one-handed: three steps laid out as steps, so
+   it is obvious which one you are on and what the next tap does. Styled off
+   Lab's accent like .pact, because it lives on the same page and is the same
+   kind of thing — a verb, not a number. */
+.aflow{margin:12px 0 4px;display:grid;gap:10px}
+.asteps{list-style:none;margin:0;padding:0;display:grid;gap:8px}
+.astep{display:grid;gap:6px;padding:12px 13px;border-radius:var(--r-sm, 14px);
+  background:rgba(17,22,31,.82);box-shadow:inset 0 0 0 .75px hsl(var(--a) 60% / .35)}
+/* Steps 2 and 3 are dimmed, never hidden: the shape of what is coming is part
+   of knowing you are not lost halfway through. */
+.astep.off{opacity:.5}
+.astep b{font-size:13px;font-weight:650;letter-spacing:-.01em;color:var(--ink)}
+.astep s{text-decoration:none;font-size:11.5px;line-height:1.4;color:var(--mute)}
+.astep code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;
+  padding:1px 4px;border-radius:5px;background:rgba(255,255,255,.08)}
+.arow{display:flex;gap:8px;align-items:center}
+.aurl{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.aurl a{color:hsl(var(--a) 72%);font-size:13px;font-weight:600}
+.ainput{flex:1 1 auto;min-width:0;padding:9px 11px;border:0;border-radius:10px;
+  background:rgba(255,255,255,.07);color:var(--ink);font:inherit;font-size:13.5px;
+  box-shadow:inset 0 0 0 .75px var(--edge)}
+.abtn{flex:none;padding:9px 13px;border:0;border-radius:10px;cursor:pointer;
+  font:inherit;font-size:13px;font-weight:650;color:#0b0f15;
+  background:hsl(var(--a) 62%);transition:transform .08s ease,opacity .12s ease}
+.abtn:active{transform:scale(.985)}
+.abtn[disabled]{opacity:.5;cursor:default}
+.abtn.ghost{background:rgba(255,255,255,.08);color:var(--ink-2);
+  box-shadow:inset 0 0 0 .75px var(--edge)}
+.abtn.warn{background:rgba(255,138,116,.14);color:var(--warn);
+  box-shadow:inset 0 0 0 .75px rgba(255,138,116,.4)}
+.amsg{margin:0 4px;font-size:12px;line-height:1.45;color:var(--ink-2);min-height:1.2em}
+.amsg.ok{color:var(--ok)}
+.amsg.bad{color:var(--warn)}
+.afoot{display:flex;gap:8px;justify-content:space-between;flex-wrap:wrap}
+
 /* ======================================================= the live picture ===
    Full screen, one camera, edge to edge. The stream is MJPEG in an <img>
    (go2rtc's port is not published off CT106, so WebRTC and MSE cannot be
