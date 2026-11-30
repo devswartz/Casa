@@ -312,8 +312,16 @@ final class CollectorNetworkTests: XCTestCase {
             "burst_started_ts": 1_796_037_295, "burst_reason": "left home",
             "last_trigger": "burst",
             "network": "wifi", "network_known": true, "network_at_place": true,
+            /* drive-detection: a current build's full envelope also carries
+               these, two of which are nullable and would otherwise be
+               (correctly) completed to null. */
+            "motion": "authorized", "motion_activity": "automotive",
+            "departure": true, "departure_radius": 150, "regions": 4,
+            "events_queued": 0, "events_dropped": 0,
         ]
         let out = CollectorUploader.completedDeviceEnvelope(raw, queued: 12)
+        XCTAssertEqual(out["motion_activity"] as? String, "automotive")
+        XCTAssertEqual(out["departure_radius"] as? Int, 150)
         XCTAssertEqual(out["network"] as? String, "wifi")
         XCTAssertEqual(out["network_known"] as? Bool, true)
         XCTAssertEqual(out["network_at_place"] as? Bool, true)
