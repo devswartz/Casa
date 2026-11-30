@@ -6,7 +6,9 @@ is actually working. The design it implements is
 half of it and the only thing that needs handing to a person.
 
 **Status: compiles, archives and validates, as of CI run 26 (build 26) on
-`main`. Never run on a device.** See
+`main`. Never run on a device.** The cadence and burst-lifetime work of
+2026-11-30 (§7) has not been through a compiler at all — it was written where
+Swift cannot be built. See
 *What is proven, and what is not* at the end before trusting anything here —
 the distinction matters, because "it builds" and "it works" are very different
 claims for a collector whose whole job happens while nobody is looking.
@@ -64,9 +66,14 @@ On the box:
   minute or two of when he actually walked in. That delay is the number this
   whole project exists to move; the companion app's equivalent was minutes to
   tens of minutes.
-- **Cadence** — the median gap between consecutive `casa:ios` points, split
-  into moving and stationary. Expect roughly 1–2 minutes while a burst runs,
-  3–15 minutes on the spine alone, and silence while parked at a named place.
+- **Cadence, split by `location_points.trigger`** — and split by it rather
+  than guessed at, which is the whole lesson of §7. Expect **~10–20 s between
+  `trigger='burst'` points while he is moving**, a minute or so between
+  `trigger='slc'` points on the spine alone, `trigger='place'` on each arrival
+  and departure, and a 5-minute heartbeat while parked. A column of NULL
+  triggers means the phone is on a build older than 2026-11-30.
+  **A commute made of `slc` rows, or of `burst` rows five minutes apart, is the
+  bug of §7 and not a slow network** — §7.4 has the query and how to read it.
 - **No invented visits** — any `place_visits` row for him shorter than three
   minutes at a place he did not stop at is the pass-through-blip bug
   (`plan.md` §1.4), not a collector fault.
@@ -87,8 +94,11 @@ stop, upload and refusal. The two lines worth looking for first:
 - `casa collector: no credential (launch) — nothing to do` — the build is on
   the phone and inert. This is the **expected** state until the server half
   ships and the roster says `collector: casa`.
-- `casa collector: armed (launch)` followed by `burst started` / `arrived at …`
-  — it is live.
+- `casa collector: armed (launch)` followed by `burst 1 started (…)` /
+  `arrived at …` — it is live. Burst lines carry a generation number since
+  2026-11-30, so `burst 7 ended (stalled)` and
+  `a late completion from burst 6 was ignored` are both readable as the
+  sequence they are.
 
 **Day one, honestly:** the arrival and departure instants should be obviously
 better immediately. The trail between them will look sparse until he drives
@@ -239,13 +249,30 @@ These are not preferences; each one has a specific failure behind it.
   an integer, and sent byte-identically on every retry. Dedupe is
   `UNIQUE(person, ts, source)`; a client that re-derives the timestamp writes
   two rows for one instant.
-- **The throttle is on the client.** `CASA_LOCATION_MIN_METRES` and
-  `CASA_LOCATION_MIN_SEC` are process-global: relaxing them for a dense burst
-  would also admit more jitter from the companion app's coarse fixes for the
-  two household members who are still on that path and gain nothing. Burst
-  fixes are kept only at ≥60 s **and** ≥60 m, with a 5-minute heartbeat; edges
-  (arrival, departure, significant change) are never throttled, mirroring the
-  server's own rule that a place change short-circuits everything.
+- **The throttle is on the client, and it is SPEED-AWARE.**
+  `CASA_LOCATION_MIN_METRES` and `CASA_LOCATION_MIN_SEC` are process-global:
+  relaxing them for a dense burst would also admit more jitter from the
+  companion app's coarse fixes for the two household members who are still on
+  that path and gain nothing. The client rule lives in
+  `ios/Casa/CollectorCadence.swift`:
+
+  | the phone is | kept when | in practice |
+  |---|---|---|
+  | travelling (valid speed ≥ 1.5 m/s) | ≥10 s **and** ≥25 m | ~10 s in a car, ~16 s walking |
+  | at rest | ≥60 s **and** ≥60 m | almost never; the heartbeat carries it |
+  | either | ≥300 s | the heartbeat, so a red light still reads "alive" |
+
+  A fix whose speed Core Location reports as invalid may only be called
+  travelling from a displacement of **≥100 m** — a parked phone's fixes wander
+  tens of metres, and inferring motion from that would put the collector on
+  the 10-second cadence in a driveway all night.
+
+  Edges (arrival, departure, significant change) are never throttled,
+  mirroring the server's own rule that a place change short-circuits
+  everything.
+
+  **It used to be ≥60 s AND ≥60 m for everything, which capped the whole
+  collector at one point a minute.** See *The five-minute commute* below.
 - **429 means keep the points and wait.** Never drop a batch. 401 discards the
   credential and keeps the queue. 404 means the server will not take these
   points from this credential (member not switched on, or the user maps to no
@@ -274,8 +301,11 @@ These are not preferences; each one has a specific failure behind it.
    `CLLocationUpdate.liveUpdates()` has no `distanceFilter` — that is a
    `CLLocationManager` property, and the plan rejects the `CLLocationManager`
    continuous-updates path. The 50–100 m filter the plan asks for is therefore
-   enforced in `capture()` as "≥60 s and ≥60 m", which is the same intent and
-   also satisfies "throttle on the client".
+   enforced in `capture()`, now via `CollectorCadence`. **It was a flat
+   "≥60 s and ≥60 m" and that was the 2026-11-30 defect**: a single gate for a
+   parked phone and a motorway, whose time half put a hard ceiling of one point
+   per minute on the densest trail the app could ever draw. The filter is now
+   ≥10 s / ≥25 m while travelling and the old rule while at rest.
 3. **The CLMonitor is created once per process and never torn down.** Stopping
    removes its conditions and ignores its events instead. A second
    `CLMonitor` with the same name crashes with *"Monitor named … is already in
@@ -307,6 +337,304 @@ rejected — that cookie can open the front door and the garage with one
 `POST /api/v1/action`, and a location collector has no business holding
 something that can. Both upload sessions also set `httpShouldSetCookies =
 false` so no cookie can be attached by accident.
+
+---
+
+## 7. The five-minute commute — 2026-11-30
+
+> *"The tracking on the map. I drove to work this morning, and it's only
+> showing points every few minutes instead of live tracking."* — Devon,
+> 2026-11-30
+
+The collector was delivering. `source = 'casa:ios'` rows exist for the whole
+commute. The cadence was the problem, and it was the problem on the good days
+too.
+
+### What the data says, and the one thing it cannot say
+
+Every number below is from `location_points` on CT117, `source='casa:ios'`,
+times local (UTC−6).
+
+**The server was not thinning anything.** `shouldStore` in `src/people.ts` is
+an **OR** — `|Δt| ≥ CASA_LOCATION_MIN_SEC` (60) **or**
+`moved ≥ CASA_LOCATION_MIN_METRES` (25). At 25 m/s a phone covers 25 m in one
+second, so during a drive **every point the client sends is stored**. What the
+table shows is what the client sent. (This is worth stating because "the
+server ate them" is the first cheap explanation and it is wrong.)
+
+**The 60-second client gate is visible in the data, hitting its floor.** The
+two evening drives:
+
+```
+18:12:27  gap 61   acc 2.2   spd 19.7
+18:13:28  gap 61   acc 2.3   spd 20.5
+18:14:28  gap 60   acc 2.2   spd  8.9
+18:15:29  gap 61   acc 2.7   spd 18.3
+...
+20:01:28  gap 60   acc 14.3  spd 32.7
+20:02:29  gap 61   acc  4.3  spd 33.6
+20:03:29  gap 60   acc 22.9  spd 34.4
+20:04:30  gap 61   acc  2.1  spd 20.4
+```
+
+A run of gaps pinned to 60–61 s is not a delivery rate; it is a **gate**. The
+stream was delivering faster than that and `capture()` was throwing the rest
+away, because the rule required ≥60 s. **So on the evening Devon describes as
+working, the collector was already at its ceiling. One point per minute was
+the best this app could do with everything healthy** — 1.5 km of road between
+dots at motorway speed. That is the defect, and nothing about it is
+intermittent.
+
+**The morning commute never reached that floor.**
+
+```
+05:14:55            acc 2.0   spd 13.6   crs 127
+05:19:56  gap 301   acc 2.1   spd 26.8   crs  91
+05:24:56  gap 300   acc 2.1   spd 25.1   crs  91
+05:29:56  gap 300   acc 2.0   spd 15.0   crs  88
+```
+
+Under the old rule, **any** input ≥60 s apart with ≥60 m of movement was
+kept — so the gaps in a healthy stretch equal the input intervals. 301/300/300
+therefore means the input itself arrived about once every five minutes. The
+gate was not what thinned this stretch; there was nothing to thin.
+
+**And here is what the server data CANNOT say: which layer that input was.**
+Both readings fit:
+
+- a running burst whose `CLLocationUpdate.liveUpdates()` stream was
+  duty-cycled by iOS down to ~5-minute delivery, or
+- no burst at all, and the significant-location-change spine alone — whose
+  documented floor is *also* about five minutes.
+
+Accuracy does not settle it. 2.0 m looks like GPS, but forced spine points in
+the same dataset range from 2.0 m to 67.9 m, so a 2 m fix proves nothing about
+which layer produced it. **At the time, `CollectorFix.trigger` was not on the
+wire** — "provenance a client can choose is not provenance" — so the one
+column that would have answered it in a single query did not exist. That is
+why this cost a morning, and **it is why the morning of 2026-11-30 itself
+stays unestablished: the evidence that would settle it was never recorded and
+cannot be recovered.** §7.3 puts `trigger` on the wire so the NEXT commute is
+decidable; it does nothing for this one.
+
+**What IS certain from the sub-60-second gaps.** The data also contains gaps of
+27, 48, 54, 56, 57 and 58 s. A non-forced burst point could not be kept at
+under 60 s under the old rule, and timestamp rounding moves a gap by at most
+±1 s. So those points are **forced** — `slc` or `place` — interleaved with
+the burst's own. The spine was contributing points at around a minute while
+driving, which is more often than Apple documents.
+
+### 7.1 A burst was being held open in the driveway
+
+Arming the spine delivers a fix almost immediately, and `didUpdate` treated it
+like any other significant change: it started a burst. Devon switched the
+collector on at 17:30 on 2026-11-29 while at home — and the trail then shows a
+point every ~300 s, **with no speed at all**, until 18:08. The same shape
+appears at home from 21:35 to 22:13 and at `wolffs` from 18:21 to 18:31.
+
+Nothing else in this app can produce a point from a stationary phone:
+significant-location-change needs movement, and the geofences need an edge. So
+those are burst heartbeats — a `CLBackgroundActivitySession` with the GPS open,
+running its full 45 minutes, in a driveway. Twice.
+
+`capture()`'s rest branch kept the cost down to one point per five minutes, so
+nothing looked wrong in the trail. The cost was battery and the blue indicator,
+which is the half of the budget that is not allowed to move: **driving dense is
+acceptable, idling dense is not.**
+
+`CollectorCadence.shouldStartBurst(speed:insideAKnownPlace:)` now gates it. A
+travelling speed always earns a burst; without one, a fix inside one of casa's
+own places does not, because the departure geofence is the thing that starts
+the burst when he actually leaves. A speedless fix in open country still earns
+one — that is a phone iOS relaunched mid-journey, and refusing it would lose
+the shape of exactly the drive the burst exists for.
+
+### 7.2 What changed, and the new cadence rule
+
+- **`CollectorCadence`** — the thinning rule, extracted from the controller so
+  that something other than a phone can check it. ≥10 s **and** ≥25 m while
+  travelling, the old ≥60 s / ≥60 m while at rest, a 5-minute heartbeat either
+  way. See the table in §4.
+- **`CollectorBurstState`** — the burst's lifetime as a value with a
+  **generation** on it. The old `burstFinished()` guarded on `burstTask != nil`,
+  which asks *is some burst running*, not *is the burst I belong to still the
+  current one*. `CLLocationUpdate.Updates` is not documented to honour task
+  cancellation promptly, and the loop's own `Task.isCancelled` check can only
+  run when the stream next yields — so a task cancelled by `endBurst` can wake
+  up an unbounded time later and end **the burst that replaced it**, dropping
+  the collector onto the spine with nothing logged as a failure. Not observed
+  on a phone; a logic defect, now unreachable, and pinned by
+  `testALateCompletionFromAnEndedBurstCannotEndTheOneThatReplacedIt`.
+  *(The mirror-image race everybody suspects first — that the Task body could
+  run before `burstTask = Task { … }` assigned it, poisoning the slot with a
+  finished task forever — **cannot happen.** `Task.init` is
+  `@_inheritActorContext`, so a Task created in a `@MainActor` method runs its
+  operation on the main actor and cannot begin until that actor is next free,
+  which is after the synchronous `startBurst()` has returned.)*
+- **A watchdog.** A burst whose stream has gone quiet is indistinguishable from
+  a healthy one: the task is alive, the session is alive, `bursting` says true,
+  and only the spine is still producing points. A task started with each burst
+  checks every 60 s whether anything — a location, a stationary flag, an
+  authorization signal — has arrived in the last **600 s**, and restarts the
+  burst if not. Ten minutes, not one, because `liveUpdates()` is allowed to be
+  sparse and the 2026-11-30 evidence is consistent with 5-minute delivery; a
+  watchdog that fires inside that window would rebuild a working session all
+  day. Bounded to **two** restarts, and any live update buys the budget back.
+- **The 45-minute cap rolls over.** It used to just stop, so a journey longer
+  than 45 minutes finished on the spine alone — five-minute dots, the exact
+  symptom being fixed. It now ends and immediately restarts while the phone is
+  still moving, which is only safe because of the generation.
+- **Points are drained while the burst runs**, at most once every 30 s. Nothing
+  used to drain between geofence edges and significant changes, so a drive with
+  neither arrived in one lump when the car stopped. A dense trail that lands
+  all at once is not live tracking either.
+- **`liveUpdates(.automotiveNavigation)`** when the phone is already moving at
+  ≥5 m/s, instead of the implicit `.default`. **This is the one change here
+  whose effect nobody on the Linux side can measure**, and it is the one that
+  would actually explain the morning if the burst *was* running: `.default` is
+  the most aggressively power-managed configuration there is. The
+  configuration is fixed for the life of a stream, which is why it is chosen
+  at `startBurst` and re-chosen when the cap rolls over.
+
+**Battery.** The GPS is already on for the whole of a burst; cadence changes
+what is written and uploaded, not what the radio does. A 20-minute commute goes
+from ~20 points to ~120, and a day of ordinary use from a few hundred to
+roughly 650 — still under the "a day of dense collecting is ~1500 points" the
+queue was sized for, still one upload per 30 s at worst, still ≥10 chunks a
+pass. The driveway burst in §7.1 is removed, which is a battery *saving* and a
+larger one than the denser trail costs. The at-rest branch is the old rule
+unchanged, asserted as such by
+`testAParkedPhoneIsNoDenserThanItWasBefore` — it compares the two rules rather
+than a constant, so "nothing got more expensive while parked" is a test and not
+a claim.
+
+### 7.3 The device envelope now carries the collector's own state
+
+`CollectorUploader.body(for:)` has always sent a `device` envelope beside each
+batch. It carried `authorization`, `precise`, `battery_state` and `queued`, the
+server ignored it, and **none of it could answer the only question that
+mattered on 2026-11-30.** It now carries, as a fixed contract the server half
+is written against:
+
+| key | type |
+|---|---|
+| `collector` | `"casa:ios"`, constant |
+| `bursting` | bool |
+| `burst_started_ts` | epoch **seconds** integer, or null |
+| `burst_reason` | short string, or null — e.g. `"left home"`, `"significant change"`, `"45 minute cap, still moving"`, `"restarted after a stall"` |
+| `spine` | bool — is significant-location-change armed |
+| `launches` | integer — `CollectorGuards.launchesInWindow()` |
+| `last_trigger` | `"burst"` \| `"slc"` \| `"place"`, or null |
+
+Two mechanical notes for anyone editing this:
+
+- **The nulls are added in the uploader, not where the envelope is written.**
+  The envelope is carried in `UserDefaults`, which is a property-list store: a
+  dictionary containing a nil or an `NSNull` cannot be written at all, and the
+  failure is **silent** — the old value stays and the batch reports stale
+  state. So the controller omits a key it has no value for and
+  `body(for:)` puts the JSON `null` in on the way out for the three nullable
+  keys. `bursting`, `spine` and `launches` are left ABSENT rather than
+  defaulted — the server half reads booleans as strictly tri-state so that
+  "did not say" and "said false" stay different facts, and inventing a `false`
+  here would be exactly the conflation it is guarding against.
+  `refreshDeviceState()` always writes all three, so absence only happens for
+  an envelope an older build left in UserDefaults across an upgrade.
+- **It is diagnostic and nothing may depend on it.** No authorization, minting
+  or acceptance decision reads any of it. It is a client's self-report, which
+  is precisely why it is allowed to be this detailed.
+
+**Each point also carries its own `trigger` now**, and the two answer
+different halves. Per point:
+
+| key | type |
+|---|---|
+| `trigger` | `"burst"` \| `"slc"` \| `"place"` — the value `CollectorFix.trigger` already held |
+
+The envelope's `last_trigger` is the batch's last word, which is what you want
+when a batch is a backlog and the question is what the phone is doing *now*;
+the per-point `trigger` is what each fix actually was, which is what tells **"no
+burst ran"** apart from **"a burst ran and its stream was duty-cycled"**. The
+server stores it in a new nullable `location_points.trigger`, added by
+`ALTER TABLE … ADD COLUMN`, so existing rows stay NULL and nothing re-derives.
+
+**Why this was the right call and the old reasoning was wrong.** The note on
+that property used to say it was local-only "because provenance a client can
+choose is not provenance". That is still right about `source` and it was wrong
+about this. `source` is an AUTHORITY claim — whose trail is this, may it be
+written — and must stay the server's to make. `trigger` is a DIAGNOSTIC claim
+about the client's own machinery, which **only the client can possibly know**. A
+phone lying about it can mislead a diagnostics page and nothing else.
+
+**It is load-bearing in neither direction.** The server tolerates the key being
+absent, because older builds do not send it — and the ingest route reads named
+fields off each point (`pt?.lat`, `pt?.accuracy`, …) rather than validating a
+schema, so an unknown key was always ignored rather than refused. The client
+never reads it back off the wire. It does not go through `UserDefaults` either:
+it is per point, so it never meets the plist-cannot-hold-`NSNull` problem the
+envelope does.
+
+### 7.4 What settles the open question — now a SQL query, not a Mac
+
+The question left open is whether the morning's five-minute input was a
+duty-cycled burst or the spine alone. **For 2026-11-30 itself it stays open and
+always will**: the column that answers it did not exist when those rows were
+written, and nothing can reconstruct it from what was stored. What changed is
+that the next commute is decidable, and Devon drives one every weekday.
+
+1. **The database, from a build carrying `trigger`.** This is now the primary
+   path and it needs no phone in hand and no Mac:
+
+   ```sql
+   SELECT datetime(ts/1000,'unixepoch','-6 hours') AS local,
+          ts/1000 - LAG(ts/1000) OVER (ORDER BY ts) AS gap_s,
+          trigger, round(accuracy,1) AS acc, round(speed,1) AS spd
+   FROM location_points
+   WHERE person='devon' AND source='casa:ios' AND ts > ?
+   ORDER BY ts;
+   ```
+
+   Read it like this. A commute of `trigger='slc'` rows means **no burst ran** —
+   the burst machinery is the thing to fix, and the cadence rule in §7.2 will
+   not have helped Devon at all. A commute of `trigger='burst'` rows still
+   ~300 s apart means **a burst ran and its stream was duty-cycled** — the
+   cadence rule is not the constraint either, and
+   `liveUpdates(.automotiveNavigation)` is the next lever. `trigger='burst'`
+   rows ~10 s apart means it is simply fixed. **Rows with `trigger` NULL are
+   from a build older than this change, not evidence of anything.**
+
+   Pair it with the envelope for the same window: `bursting`, `burst_reason`
+   and `spine` say what the machinery believed about itself while those points
+   were being posted, and `spine = false` on its own would explain a thin
+   trail.
+2. **The unified log, now the second path rather than the only one.**
+   `log show --predicate 'process == "Casa"' --last 2h` on a Mac with the phone
+   attached. Every burst start, end, stall, late completion and live-update
+   failure in this file is an `NSLog`, and `log show` is the only place they
+   survive — the decisive evidence for the 2026-11-29 crash existed **only**
+   there and never in the `.ips`. Reach for it when the database says a burst
+   ran and you need to know what the stream was doing inside it.
+3. **`burst_stalls` on the person card.** Non-zero means the watchdog had to
+   heal the collector, which is the collector saying out loud that it degraded
+   rather than absorbing it quietly.
+
+### 7.5 What these changes do NOT prove
+
+The cadence rule and the burst lifetime are arithmetic and are pinned by
+`ios/CasaTests/CollectorCadenceTests.swift` (17 tests). They were written on a
+box with **no Swift toolchain**, so they have never been executed anywhere but
+CI, and the "watch it fail, then watch it pass" step was done **by
+construction** rather than by running it: `CollectorCadence.beforeTheCadenceFix`
+preserves the old tuning as a value, and
+`testTheOldRuleCouldNotDrawATrailDenserThanOneAMinute` asserts what it could and
+could not do, so neither direction of this change can be reverted with the
+suite still green. That is weaker than a red-then-green test and it is said
+here rather than implied by a green tick.
+
+Nothing here has been on a phone. Specifically unproven: the delivery rate of
+`liveUpdates()`, whether `.automotiveNavigation` changes it, whether
+`CLLocationUpdate.Updates` honours task cancellation, and whether the watchdog
+ever fires. All four need a device.
 
 ---
 

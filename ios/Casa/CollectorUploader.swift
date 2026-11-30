@@ -239,6 +239,35 @@ final class CollectorUploader: NSObject, URLSessionDataDelegate {
     private func body(for chunk: [CollectorFix]) -> [String: Any] {
         var device = CollectorDefaults.deviceEnvelope
         device["queued"] = CollectorStore.shared.count
+        /*
+         * THE ENVELOPE'S CONTRACT IS COMPLETED HERE, NOT WHERE IT IS WRITTEN.
+         *
+         * Two reasons, both mechanical:
+         *
+         *  - The envelope is carried in UserDefaults, which is a PROPERTY LIST
+         *    store: a dictionary containing a nil or an NSNull cannot be
+         *    written at all, and the failure is silent — the old value stays
+         *    and the batch reports stale state. So the controller omits a key
+         *    it has no value for, and the three nullable keys get their JSON
+         *    `null` here, on the way out.
+         *  - `collector` is a fact about the binary doing the POSTing, so it
+         *    belongs here rather than in a dictionary that could have been
+         *    written by an older build and left in UserDefaults across an
+         *    upgrade.
+         *
+         * WHAT THIS DELIBERATELY DOES NOT DO is invent a `false`. The server
+         * half reads booleans as strictly tri-state — `true`, `false`, or
+         * null meaning "the app did not say" — precisely so that an older
+         * build cannot be accused of having reported a burst was not running.
+         * `bursting`, `spine` and `launches` are therefore left ABSENT when
+         * the envelope has no value for them, which reads as "not said".
+         * `refreshDeviceState()` always writes all three, so in this build
+         * that only happens for an envelope left behind by an older one.
+         */
+        device["collector"] = "casa:ios"
+        for key in ["burst_started_ts", "burst_reason", "last_trigger"] {
+            if device[key] == nil { device[key] = NSNull() }
+        }
         return [
             "points": chunk.map { $0.wire },
             "device": device,

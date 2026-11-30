@@ -23,15 +23,44 @@ struct CollectorFix: Codable {
     let speed: Double?
     let course: Double?
     let battery: Int?
-    /// Why this fix was captured — `slc`, `place`, `burst`. Local only; it is
-    /// not sent, because provenance a client can choose is not provenance and
-    /// the server states the source itself (`casa:ios`).
+    /*
+     * Why this fix was captured — `burst`, `slc` or `place`.
+     *
+     * ON THE WIRE SINCE 2026-11-30, AND IT USED NOT TO BE. The note here read
+     * "local only … because provenance a client can choose is not provenance
+     * and the server states the source itself". That reasoning is still right
+     * about `source`, and it was wrong about this.
+     *
+     * What it cost: Devon's trail drew a point every five minutes on the
+     * morning commute, and the two explanations — a burst running with a
+     * duty-cycled stream, versus no burst at all and the
+     * significant-location-change spine alone — are INDISTINGUISHABLE in the
+     * database without this. Both produce ~300 s gaps; accuracy does not
+     * separate them (forced spine points in that same dataset range from
+     * 2.0 m to 67.9 m). A morning went into inferring it from gap arithmetic
+     * and the answer is still not certain.
+     *
+     * The distinction that was being missed: `source` is an AUTHORITY claim
+     * (which person's trail is this, may it be written) and must stay the
+     * server's to make. `trigger` is a DIAGNOSTIC claim about the client's own
+     * machinery, which only the client can possibly know. A phone lying about
+     * it can mislead a diagnostics page and nothing else — it is stored in a
+     * nullable column, nothing derives from it, and no authorization, minting
+     * or acceptance decision reads it.
+     *
+     * NOT LOAD-BEARING IN EITHER DIRECTION. The server tolerates the key being
+     * absent, because older builds do not send it; the client never reads it
+     * back off the wire. If this line were deleted tomorrow, everything except
+     * the diagnostics page would behave identically.
+     */
     let trigger: String
 
     /// The wire shape. Built by hand rather than encoded from this struct so
-    /// that adding a local field here can never start sending it.
+    /// that adding a local field here can never start sending it — which is
+    /// why `trigger` appearing below is one deliberate line rather than a
+    /// side effect of the property existing.
     var wire: [String: Any] {
-        var out: [String: Any] = ["ts": ts, "lat": lat, "lon": lon]
+        var out: [String: Any] = ["ts": ts, "lat": lat, "lon": lon, "trigger": trigger]
         if let accuracy { out["accuracy"] = accuracy }
         if let speed { out["speed"] = speed }
         if let course { out["course"] = course }
