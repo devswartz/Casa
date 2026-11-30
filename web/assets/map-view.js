@@ -36,13 +36,13 @@
  * Times are 12-hour, explicitly (`hour12: true`) — a 24-hour browser locale
  * does not get to make this the one page in the house that reads 17:04.
  */
-import { svg } from './icons.js?v=21';
+import { svg } from './icons.js?v=22';
 /* Places are their own vocabulary — a kind key, not a glyph name. See
    places.js for why the two are kept apart, and why Gym draws `exercise`
    rather than a dumbbell that collapses to a slash at picker size. This
    module must never map a kind to a glyph itself. */
-import { PLACE_KINDS, placeGlyph } from './places.js?v=21';
-import { esc, statsHtml } from './parts.js?v=21';
+import { PLACE_KINDS, placeGlyph } from './places.js?v=22';
+import { esc, statsHtml } from './parts.js?v=22';
 
 /* One hue per person, so the dot on the map and the row in the dock are
    plainly the same object. Red and amber are left out on purpose: in this app
@@ -1180,9 +1180,9 @@ function loadLeaflet() {
   leafletLoading = new Promise((resolve, reject) => {
     const css = document.createElement('link');
     css.rel = 'stylesheet';
-    css.href = '/assets/vendor/leaflet.css?v=21';
+    css.href = '/assets/vendor/leaflet.css?v=22';
     const js = document.createElement('script');
-    js.src = '/assets/vendor/leaflet.js?v=21';
+    js.src = '/assets/vendor/leaflet.js?v=22';
     let pending = 2;
     const done = () => { if (--pending === 0) (window.L ? resolve(window.L) : reject(new Error('leaflet defined no L'))); };
     css.onload = done;
@@ -2300,6 +2300,30 @@ export function createMapTab(deps) {
      */
     onState(entityId) {
       if (!/^(person|device_tracker)\./.test(String(entityId))) return;
+      if (!visible()) return;
+      clearTimeout(st.bump);
+      st.bump = setTimeout(load, 250);
+    },
+
+    /**
+     * casa's own push: a point just landed in casa's own store.
+     *
+     * `onState` above only ever hears from Home Assistant, and there were two
+     * holes in that. A `casa:ios` point does not pass through Home Assistant at
+     * all, so it produced no event for anybody; and `device_tracker.*` is not
+     * readable by the `member` role, so a tracker-only dot — the dog's —
+     * produced none for them either. Between them, during a drive the dot moved
+     * on the twenty-second timer and nothing else, which is the opposite of
+     * live.
+     *
+     * The server sends only the people this viewer may already see, and sends
+     * no coordinates with them: like `onState`, the event means "ask the server
+     * again, now" and nothing more. It is an OPTIMISATION — the timer above is
+     * untouched and is still what makes this converge, so a missed frame costs
+     * at most one tick.
+     */
+    onPush(keys) {
+      if (!Array.isArray(keys) || keys.length === 0) return;
       if (!visible()) return;
       clearTimeout(st.bump);
       st.bump = setTimeout(load, 250);

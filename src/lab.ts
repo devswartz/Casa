@@ -21,6 +21,9 @@ import { env, loadLab } from './config.js';
 import { jellyfin } from './upstreams.js';
 import * as agentLogin from './agentlogin.js';
 import { signedPath } from './sign.js';
+import {
+  COLLECTOR_NAME, type CollectorPerson, type CollectorReport, type TriggerShare,
+} from './collector.js';
 
 const TIMEOUT = 12_000;
 const HOST = 'pve-host';          // node_exporter's instance label for the Proxmox host
@@ -860,11 +863,281 @@ async function agentDetail(): Promise<Detail> {
   };
 }
 
+// ------------------------------------------------------- the phone collector ---
+
+/*
+ * WHY THIS IS ON LAB AND NOT ON THE MAP.
+ *
+ * Everything on this card is the collector's own internals — a permission
+ * state, a burst, a fallback watch, a backlog. The Map tab is a family map two
+ * people and a dog's worth of household open all day, and the owner's verdict
+ * on the first draft of it was "way too technical right now… remove a lot of
+ * the explanatory text"; a later round cut five pin treatments to two because
+ * they were "casa's model of its own confidence, not a map legend". A line
+ * saying the background fallback is not running belongs to a maintainer, not to
+ * whoever is checking whether Vida is home.
+ *
+ * The Map is not left blind by that, and this card is not a replacement for
+ * anything there: it already has its own fault bar, in plain language, over the
+ * one thing a reader can act on — fixes casa threw away (`refused` on
+ * /api/v1/people). That bar stays the Map's only amber. This is the page that
+ * answers "was the app actually bursting during that drive", which is a
+ * question about the app and is asked by exactly one person in this household.
+ *
+ * Lab is `metrics`, which is admin-only in config/policy.yaml already, so no
+ * policy change was needed to put it here — and nothing on this card is drawn
+ * by a line of new browser code: it is stats and rows, like every other Lab
+ * detail page.
+ */
+
+/** "4 min", "2 h", "3 d" — a coarse age, because a diagnostic page does not
+ *  need seconds and a precise number invites reading it as live. */
+function age(ms: number | null): string {
+  if (ms === null) return dash;
+  const s = Math.max(0, Math.round(ms / 1000));
+  if (s < 90) return `${s}s`;
+  const m = Math.round(s / 60);
+  if (m < 90) return `${m} min`;
+  const h = Math.round(m / 60);
+  return h < 48 ? `${h} h` : `${Math.round(h / 24)} d`;
+}
+
+/** The headline for one person, in words a maintainer reads at a glance. */
+const COLLECTOR_WORD: Record<CollectorPerson['state'], string> = {
+  never: 'Not started',
+  blocked: 'Background location refused',
+  quiet: 'Not reporting',
+  degraded: 'Reporting, degraded',
+  bursting: 'Bursting',
+  idle: 'Reporting',
+};
+
+function collectorPanel(ctx: LabContext): Promise<Panel> {
+  const r = ctx.collector;
+  /*
+   * NOTHING EVER REPORTED IS NOT A FAULT. An install that has not started — an
+   * older app, or a member who has not tapped the control — reads as idle, and
+   * the card says so rather than going amber over an absence. Same rule as
+   * `worst` in src/collector.ts, which is where it is decided; this only draws
+   * it.
+   */
+  if (!r || r.people.length === 0) {
+    return Promise.resolve({
+      key: 'collector', title: 'Phone collector', icon: 'sensors',
+      value: dash, sub: 'No phone is set to report', state: 'idle',
+    });
+  }
+  const worst = [...r.people].sort((a, b) =>
+    (b.severity === 'bad' ? 2 : b.severity === 'warn' ? 1 : 0)
+    - (a.severity === 'bad' ? 2 : a.severity === 'warn' ? 1 : 0))[0]!;
+  return Promise.resolve({
+    key: 'collector',
+    title: 'Phone collector',
+    icon: 'sensors',
+    /* The number first, because "2 of 2" is the question on a glance and the
+       words below it are the answer to "and are they well". */
+    value: `${r.reporting}/${r.expected || r.people.length}`,
+    unit: 'reporting',
+    sub: r.people.length === 1
+      ? `${worst.name}: ${COLLECTOR_WORD[worst.state].toLowerCase()}${
+        worst.age_ms === null ? '' : `, ${age(worst.age_ms)} ago`}`
+      : `${r.bursting} bursting · worst: ${worst.name}, ${COLLECTOR_WORD[worst.state].toLowerCase()}`,
+    state: r.worst,
+    /* One dot per phone. `ok` is the dot's only vocabulary, so a warn and a bad
+       both read as not-ok here and the words below carry the difference —
+       inventing a third dot colour for this one card would be a legend. */
+    dots: r.people.map((x) => ({
+      label: x.name,
+      ok: x.severity === 'ok',
+      sub: COLLECTOR_WORD[x.state],
+    })),
+    /*
+     * AND THE LAST DAY'S CADENCE, as a bar per trigger.
+     *
+     * This is the number that settles the question gap arithmetic cannot: a
+     * burst whose live updates were duty-cycled reads as "mostly burst, and
+     * still sparse", while no burst at all reads as "all slc". Both produced
+     * the same five-minute holes, and they have different fixes. On the card
+     * rather than only on the detail page so it is answerable at a glance the
+     * morning after a commute.
+     */
+    bars: triggerBars(r.trail),
+  });
+}
+
+/**
+ * The trigger mix as labelled bars, or nothing when there is no trail.
+ *
+ * `untagged` gets a bar of its own rather than being dropped: a day that is
+ * mostly "no trigger" means the phone is on a build older than the field, and
+ * reading that as "no bursts" would be a conclusion drawn from an absence.
+ */
+function triggerBars(trail: TriggerShare | null): Bar[] | undefined {
+  if (!trail || trail.total === 0) return undefined;
+  const share = (n: number) => (n / trail.total) * 100;
+  const bars: Bar[] = trail.triggers.map((t) => ({
+    label: t.trigger, pct: share(t.count), sub: `${n0(t.count)} · ${pct(share(t.count))}`,
+  }));
+  if (trail.untagged > 0) {
+    bars.push({
+      label: 'no trigger', pct: share(trail.untagged),
+      sub: `${n0(trail.untagged)} · ${pct(share(trail.untagged))}`,
+      /* Idle, not warn: an older app is not a fault, and the whole point of
+         this card is that it does not manufacture one out of a gap. */
+      state: 'idle',
+    });
+  }
+  return bars;
+}
+
+/** The cadence, as rows. A bar under each name, so the mix reads at a glance. */
+function trailRows(trail: TriggerShare | null): Row[] {
+  if (!trail || trail.total === 0) {
+    /* Said as a zero rather than omitted: "no row" and "no points" are
+       different claims, and only one of them is a measurement. */
+    return [{ name: 'Points, last 24 h', value: '0', state: 'idle' }];
+  }
+  const out: Row[] = [{ name: 'Points, last 24 h', value: n0(trail.total) }];
+  for (const t of trail.triggers) {
+    out.push({
+      name: `Woken by ${t.trigger}`, value: n0(t.count),
+      pct: (t.count / trail.total) * 100,
+    });
+  }
+  if (trail.untagged > 0) {
+    out.push({
+      name: 'No trigger reported', value: n0(trail.untagged),
+      pct: (trail.untagged / trail.total) * 100,
+      sub: 'an older app, or a position that came from Home Assistant',
+      state: 'idle',
+    });
+  }
+  return out;
+}
+
+function collectorDetail(ctx: LabContext): Promise<Detail> {
+  const r = ctx.collector;
+  const people = r?.people ?? [];
+  const rows: Row[] = [];
+  for (const x of people) {
+    const e = x.latest?.envelope ?? null;
+    rows.push({ name: x.name, value: '', head: true });
+    rows.push({
+      name: 'Status', value: COLLECTOR_WORD[x.state],
+      /* The summary line for the block below it. `notes` is where those facts
+         are already phrased as sentences, so they are said once here rather
+         than repeated as a tail of rows with nothing in their value column. */
+      sub: x.notes.length ? x.notes.join(' · ') : undefined,
+      state: x.severity,
+    });
+    rows.push({
+      name: 'Last heard from', value: age(x.age_ms),
+      sub: x.latest ? new Date(x.latest.at_ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : undefined,
+      state: x.state === 'quiet' ? 'warn' : undefined,
+    });
+    /*
+     * WHAT WOKE THE PHONE, over the last day.
+     *
+     * ABOVE the envelope rows, and outside the `!e` branch below, because the
+     * two are independent: an app old enough to send no envelope still writes
+     * points, and the trail is the half that distinguishes a duty-cycled burst
+     * ("mostly burst, still sparse") from no burst at all ("all slc"). Reading
+     * a missing envelope as "no cadence data" would be the absence-read-as-a-
+     * pass this card was built to stop.
+     */
+    rows.push(...trailRows(x.trail));
+    if (!e) {
+      /* Said in one row rather than fifteen empty ones. An install that has not
+         started has nothing to report and must not look like a broken one. */
+      rows.push({ name: 'The app has never reported its own state', value: dash, state: 'idle' });
+      continue;
+    }
+    rows.push({
+      name: 'Background location', value: e.authorization ?? dash,
+      state: e.authorization === null ? 'idle' : x.state === 'blocked' ? 'bad' : 'ok',
+    });
+    rows.push({
+      name: 'Precise location',
+      value: e.precise === null ? dash : e.precise ? 'on' : 'off',
+      state: e.precise === false ? 'warn' : undefined,
+    });
+    rows.push({
+      name: 'Dense burst',
+      value: e.bursting === null ? dash : e.bursting ? 'running' : 'not running',
+      sub: [e.burst_reason, e.burst_started_ms === null ? null : `since ${age(Date.now() - e.burst_started_ms)} ago`]
+        .filter((v): v is string => typeof v === 'string' && v !== '').join(' · ') || undefined,
+      state: e.bursting === true ? 'ok' : undefined,
+    });
+    rows.push({
+      name: 'Background fallback',
+      value: e.spine === null ? dash : e.spine ? 'running' : 'not running',
+      state: e.spine === false ? 'warn' : undefined,
+    });
+    rows.push({ name: 'Last thing that woke it', value: e.last_trigger ?? dash });
+    rows.push({
+      name: 'Waiting to send', value: e.queued === null ? dash : n0(e.queued),
+      state: e.queued !== null && e.queued > 0 ? 'warn' : undefined,
+    });
+    rows.push({ name: 'Launches', value: e.launches === null ? dash : n0(e.launches) });
+    rows.push({ name: 'Phone battery', value: e.battery_state ?? dash });
+    rows.push({
+      name: 'App', value: e.collector ?? dash,
+      state: e.collector !== null && e.collector !== COLLECTOR_NAME ? 'warn' : undefined,
+    });
+    if (x.devices.length > 1) {
+      rows.push({ name: 'Phones posting', value: n0(x.devices.length), state: 'warn' });
+    }
+    /* Unknown keys are ACCEPTED AND IGNORED by the parser; naming them here is
+       what keeps "ignored" from meaning "invisible". An older server reading a
+       newer app is the normal way this appears, and it is not a fault. */
+    if (e.unknown_keys.length > 0) {
+      rows.push({
+        name: 'Fields this version does not read',
+        value: n0(e.unknown_keys.length), sub: e.unknown_keys.join(', '),
+      });
+    }
+  }
+  const bursting = people.filter((x) => x.state === 'bursting').length;
+  return Promise.resolve({
+    key: 'collector',
+    title: 'Phone collector',
+    subtitle: people.length === 0
+      ? 'No phone is set to report'
+      : `${people.length} phone${people.length === 1 ? '' : 's'}, ${bursting} bursting`,
+    stats: [
+      { label: 'Set to report', value: n0(r?.expected ?? 0) },
+      { label: 'Ever reported', value: n0(r?.reporting ?? 0),
+        state: (r?.expected ?? 0) > 0 && (r?.reporting ?? 0) === 0 ? 'idle' : 'ok' },
+      { label: 'Bursting', value: n0(bursting), state: bursting > 0 ? 'ok' : 'idle' },
+    ],
+    charts: [],
+    rows,
+    note: 'Everything here is what the phone says about itself, so it is only as '
+      + 'honest as the app is. Nothing on this page is used to decide what anyone '
+      + 'is allowed to see — that is config/policy.yaml and nothing else.',
+  });
+}
+
+/* ------------------------------------------------------------- the registry ---
+ *
+ * `LabContext` is the live, in-process facts a panel may need: counters that
+ * belong to the running server rather than to Prometheus. It is handed in per
+ * request rather than imported, because these ledgers are per-SERVER-instance
+ * (two in one process — a self-test — must not see each other's counts) and a
+ * module-level singleton would quietly share them.
+ */
+export interface LabContext {
+  collector?: CollectorReport;
+}
+
 interface PanelDef {
-  panel: () => Promise<Panel>;
-  detail: () => Promise<Detail>;
+  /* Every existing panel ignores the context, which is why these are typed to
+     take one rather than being rewritten: a zero-argument function satisfies
+     this signature. */
+  panel: (ctx: LabContext) => Promise<Panel>;
+  detail: (ctx: LabContext) => Promise<Detail>;
   /** False when the thing behind the panel is not configured at all. */
-  available?: () => boolean;
+  available?: (ctx: LabContext) => boolean;
   /** Panels that do not read Prometheus still render when Prometheus is down. */
   needsProm?: boolean;
 }
@@ -882,6 +1155,12 @@ const PANELS: Record<string, PanelDef> = {
   media:     { panel: mediaPanel,     detail: mediaDetail, needsProm: false },
   agent:     { panel: agentPanel,     detail: agentDetail,
                available: agentLogin.enabled, needsProm: false },
+  /* Absent entirely when no member's roster entry selects casa's own app and
+     nothing has ever posted an envelope — an empty card about a feature that is
+     switched off is worse than no card. That is also what keeps it off the
+     public demo, whose example roster is all `collector: ha`. */
+  collector: { panel: collectorPanel, detail: collectorDetail, needsProm: false,
+               available: (ctx) => (ctx.collector?.people.length ?? 0) > 0 },
 };
 
 /** Panels that belong to a surface other than `metrics`. */
@@ -903,13 +1182,14 @@ export async function labOverview(
    * that is the one number whose whole job is to be visible early.
    */
   opts: { prometheus?: boolean } = {},
+  ctx: LabContext = {},
 ): Promise<{ panels: Panel[]; generated: number }> {
   const prom = opts.prometheus ?? true;
   const entries = Object.entries(PANELS)
     .filter(([k, v]) => allowed(PANEL_SURFACE[k] ?? 'metrics')
-      && (v.available ? v.available() : true)
+      && (v.available ? v.available(ctx) : true)
       && (prom || v.needsProm === false));
-  const results = await Promise.allSettled(entries.map(([, v]) => v.panel()));
+  const results = await Promise.allSettled(entries.map(([, v]) => v.panel(ctx)));
   const panels: Panel[] = results.map((r, i) => {
     const key = entries[i]?.[0] ?? 'unknown';
     return r.status === 'fulfilled'
@@ -920,11 +1200,11 @@ export async function labOverview(
   return { panels, generated: Date.now() };
 }
 
-export async function labDetail(key: string): Promise<Detail | null> {
+export async function labDetail(key: string, ctx: LabContext = {}): Promise<Detail | null> {
   const p = PANELS[key];
   if (!p) return null;
-  if (p.available && !p.available()) return null;
-  return p.detail();
+  if (p.available && !p.available(ctx)) return null;
+  return p.detail(ctx);
 }
 
 /** Does this panel read Prometheus? Used to answer when Prometheus is down. */

@@ -84,6 +84,10 @@ const {
   IngestLimiter, People, RejectedFixes, implausibleFix, isIngestFault,
   INGEST_ROUTINE, FUTURE_TOLERANCE_MS, collectsForCasa,
 } = await import('../dist/people.js');
+const {
+  COLLECTOR_NAME, DeviceEnvelopes, ENVELOPE_KEYS, collectorReport, parseEnvelope,
+} = await import('../dist/collector.js');
+const { labDetail, labOverview } = await import('../dist/lab.js');
 const { registerRoutes } = await import('../dist/routes.js');
 const { Audit } = await import('../dist/audit.js');
 const { Push } = await import('../dist/push.js');
@@ -999,6 +1003,928 @@ test('the limiter is a rolling window, per key, and recovers', () => {
   assert.equal(l.usedThisWindow('a', t + 60_003), 0);
   // `check` never consumes: a request that dies later must not spend a slot.
   for (let i = 0; i < 5; i++) assert.equal(l.check('c', t).ok, true);
+});
+
+/* ============================================ what the phone says about itself ===
+ *
+ * The `device` envelope. It was on the wire from the first iOS build and the
+ * server read NONE of it, which is why the morning of 2026-11-30 — a drive that
+ * came back as a point every few minutes — could only be diagnosed by
+ * arithmetic over the gaps in the stored trail. Gap arithmetic cannot tell "the
+ * burst never started" from "the burst ran and every point it produced was
+ * refused", and guessing between those two is how a fix gets made to the wrong
+ * half of a system.
+ *
+ * Four properties are asserted here, and all four are failure modes that have
+ * actually shipped in this repo:
+ *
+ *  1. A MALFORMED ENVELOPE COSTS NO POINTS. The points are the payload.
+ *  2. UNKNOWN KEYS ARE ACCEPTED AND IGNORED — the iOS build ships on its own
+ *     schedule, so the server WILL be older than the app.
+ *  3. NOTHING-EVER-REPORTED IS NOT A FAULT. An install that has not started
+ *     must not light the same lamp as one that broke.
+ *  4. NOTHING ABOUT AUTHORIZATION READS ANY OF IT. It is client-supplied, which
+ *     puts it in the same category as the body's `person` field.
+ */
+
+/** The envelope a healthy app sends mid-burst. Spelled out once, here. */
+const FULL_ENVELOPE = {
+  collector: 'casa:ios',
+  authorization: 'always',
+  precise: true,
+  battery_state: 'unplugged',
+  queued: 0,
+  bursting: true,
+  burst_started_ts: 1764500000,
+  burst_reason: 'drive',
+  spine: true,
+  launches: 12,
+  last_trigger: 'burst',
+};
+
+test('the whole contract is read, and every field lands where it is named', () => {
+  const e = parseEnvelope(FULL_ENVELOPE);
+  assert.equal(e.collector, 'casa:ios');
+  assert.equal(e.authorization, 'always');
+  assert.equal(e.precise, true);
+  assert.equal(e.battery_state, 'unplugged');
+  assert.equal(e.queued, 0);
+  assert.equal(e.bursting, true);
+  assert.equal(e.spine, true);
+  assert.equal(e.launches, 12);
+  assert.equal(e.last_trigger, 'burst');
+  assert.equal(e.burst_reason, 'drive');
+  // Epoch SECONDS on the wire, milliseconds in the store — one unit inside
+  // casa, so nothing downstream has to know which half it is holding.
+  assert.equal(e.burst_started_ms, 1764500000000);
+  assert.deepEqual(e.unknown_keys, []);
+  // The contract itself, asserted as a set: a key quietly dropped from
+  // ENVELOPE_KEYS would start being reported as "unknown" instead of read.
+  for (const k of Object.keys(FULL_ENVELOPE)) {
+    assert.ok(ENVELOPE_KEYS.includes(k), `${k} is not in the known-key list`);
+  }
+  assert.equal(ENVELOPE_KEYS.length, 11);
+});
+
+test('a malformed envelope is null, never a throw and never a half-read row', () => {
+  /*
+   * Enumerated rather than spot-checked. `null` here means "there was nothing
+   * to record", which is ALSO the ordinary case for the Home-Assistant-sourced
+   * path — it posts no envelope at all and must stay exactly as unaffected by
+   * this as it was before the field was read.
+   */
+  for (const bad of [
+    undefined, null, '', 'casa:ios', 0, 1, true, false, NaN, [], [1, 2],
+    ['collector'], () => {},
+  ]) {
+    assert.equal(parseEnvelope(bad), null, `${JSON.stringify(bad)} parsed as an envelope`);
+  }
+  // POSITIVE CONTROL through the identical call: the parser is not simply
+  // returning null for everything.
+  assert.notEqual(parseEnvelope({ bursting: true }), null);
+  assert.equal(parseEnvelope({ bursting: true }).bursting, true);
+
+  // An object whose every value is the wrong type is a row of nulls, not a
+  // throw: the app said something, and none of it was usable.
+  const junk = parseEnvelope({
+    collector: 7, authorization: {}, precise: 'yes', battery_state: [],
+    queued: 'lots', bursting: 1, burst_started_ts: 'soon', burst_reason: null,
+    spine: 'on', launches: -4, last_trigger: 99,
+  });
+  assert.deepEqual(junk, {
+    collector: null, authorization: null, precise: null, battery_state: null,
+    queued: null, bursting: null, burst_started_ms: null, burst_reason: null,
+    spine: null, launches: null, last_trigger: null, unknown_keys: [],
+  });
+});
+
+test('a boolean is TRI-state: false and "not said" are different facts', () => {
+  /*
+   * The whole reason the fields are nullable. `spine: false` is a collector
+   * running without its fallback watch — the state that produced a point every
+   * few minutes. An older app that does not send the key is not making that
+   * claim, and accusing it of being degraded would be a fault invented out of
+   * an absence.
+   */
+  assert.equal(parseEnvelope({ spine: false }).spine, false);
+  assert.equal(parseEnvelope({ spine: true }).spine, true);
+  assert.equal(parseEnvelope({}).spine, null);
+  for (const v of [0, 1, '', 'false', 'true', null, undefined, [], {}]) {
+    assert.equal(parseEnvelope({ precise: v }).precise, null,
+      `precise=${JSON.stringify(v)} was coerced into a claim`);
+  }
+});
+
+test('unknown keys are accepted, ignored, NAMED — and bounded', () => {
+  /*
+   * Property 2. Ignoring them is the only option that does not break the
+   * collector on every app release; NAMING them is what keeps "ignored" from
+   * meaning "invisible", which is the same absence-read-as-a-pass this file
+   * keeps circling.
+   */
+  const e = parseEnvelope({ ...FULL_ENVELOPE, motion_state: 'automotive', altitude: 268 });
+  assert.equal(e.bursting, true, 'a known key stopped being read because an unknown one arrived');
+  assert.deepEqual(e.unknown_keys.sort(), ['altitude', 'motion_state']);
+
+  // A phone must not be able to grow the server's memory with its envelope.
+  const flood = {};
+  for (let i = 0; i < 500; i++) flood[`k${i}`.padEnd(200, 'x')] = i;
+  const big = parseEnvelope({ ...FULL_ENVELOPE, ...flood });
+  assert.equal(big.unknown_keys.length, 8, `${big.unknown_keys.length} unknown keys were kept`);
+  for (const k of big.unknown_keys) assert.ok(k.length <= 40, `a ${k.length}-char key was kept`);
+  assert.equal(big.bursting, true, 'the flood displaced the fields that matter');
+
+  // ...nor with a long string.
+  const long = parseEnvelope({ burst_reason: 'z'.repeat(5000) });
+  assert.equal(long.burst_reason.length, 64);
+});
+
+test('a burst timestamp is normalised, and nonsense becomes null', () => {
+  assert.equal(parseEnvelope({ burst_started_ts: 1764500000 }).burst_started_ms, 1764500000000);
+  // Milliseconds are tolerated rather than squared: a 13-digit value cannot be
+  // a plausible epoch in seconds.
+  assert.equal(parseEnvelope({ burst_started_ts: 1764500000000 }).burst_started_ms, 1764500000000);
+  assert.equal(parseEnvelope({ burst_started_ts: '1764500000' }).burst_started_ms, 1764500000000);
+  for (const v of [0, -5, 'soon', '', null, undefined, NaN, Infinity, {}]) {
+    assert.equal(parseEnvelope({ burst_started_ts: v }).burst_started_ms, null,
+      `burst_started_ts=${JSON.stringify(v)} became a timestamp`);
+  }
+  // An unrecognised trigger is KEPT as itself rather than flattened, so a new
+  // one shows up as a word instead of as a hole.
+  assert.equal(parseEnvelope({ last_trigger: 'visit' }).last_trigger, 'visit');
+});
+
+// ------------------------------------------------ the envelope at the door ---
+
+test('a garbage envelope does not cost a single point', async () => {
+  const h = await harness();
+  const secret = (await enrol(h)).body.collector.credential;
+
+  /*
+   * BEFORE ANY ENVELOPE: the card exists, because person_one's roster entry
+   * says `collector: casa`, and it says the app has not started. That is the
+   * state Devon was actually in on the morning of 2026-11-30 — and it is
+   * reported as IDLE, not as a fault, because nothing-ever-reported is an
+   * install that has not started.
+   */
+  const before = await h.app.inject({ method: 'GET', url: '/api/v1/lab/collector' });
+  assert.equal(before.statusCode, 200);
+  const beforeRows = before.json().rows.map((r) => `${r.name}=${r.value}`);
+  assert.ok(beforeRows.includes('Status=Not started'), beforeRows.join(' | '));
+  const beforeCard = (await h.app.inject({ method: 'GET', url: '/api/v1/lab' }))
+    .json().panels.find((x) => x.key === 'collector');
+  assert.equal(beforeCard.value, '0/1');
+  assert.equal(beforeCard.state, 'idle', 'an install that has not started raised a fault');
+
+  /*
+   * Property 1, and the direction that matters: points first, footnote second.
+   * Every one of these bodies is a different way for the envelope to be wrong,
+   * and each gets its own hour so a repeat of the previous body's coordinates
+   * is not simply throttled as a duplicate.
+   */
+  const base = Date.now() - 12 * 3_600_000;
+  /* Each body gets its own hour, so repeating the previous body's coordinates
+     is not simply throttled as a duplicate and the point counts stay readable. */
+  let hour = 0;
+  const send = async (body, label) => {
+    const h0 = hour++;
+    const points = [0, 1, 2].map((j) => ({
+      lat: WORK.lat + j * 0.01,
+      lon: WORK.lon,
+      ts_ms: base + h0 * 3_600_000 + j * 10 * MIN,
+    }));
+    const r = await post(h, secret, { ...body, points });
+    assert.equal(r.statusCode, 200, `${label} was refused outright`);
+    assert.equal(r.json().stored, 3, `${label} stored ${r.json().stored} of 3 points: ${JSON.stringify(r.json().results)}`);
+  };
+
+  // Five bodies in which there is NO envelope to read — including the absent
+  // one, which is the Home-Assistant-shaped batch.
+  const notAnEnvelope = [{ device: 'casa:ios' }, { device: 42 }, { device: [] },
+    { device: null }, {}];
+  for (const [i, body] of notAnEnvelope.entries()) await send(body, `body ${i}`);
+  assert.equal(pointCount(h.db, 'person_one'), 3 * notAnEnvelope.length);
+
+  /* And not one of those five was readable, so the page still says the app has
+     never reported its own state. The tool producing that negative is the real
+     Lab route the admin opens, not a peek at the ledger. */
+  const still = await h.app.inject({ method: 'GET', url: '/api/v1/lab/collector' });
+  assert.ok(still.json().rows.map((r) => `${r.name}=${r.value}`).includes('Status=Not started'),
+    'something that was not an envelope was recorded as if it said something');
+
+  /*
+   * A body that IS an object but whose every value is the wrong type is a
+   * different thing: the app spoke and none of it was usable. That is recorded
+   * — we heard from the phone — and every individual field reads as unknown
+   * rather than as a claim. Inventing "degraded" out of unreadable values would
+   * be a fault manufactured from an absence.
+   */
+  await send({ device: { queued: 'lots', bursting: 'maybe', spine: {} } }, 'the unusable object');
+  const mush = (await h.app.inject({ method: 'GET', url: '/api/v1/lab/collector' })).json();
+  const mushRows = mush.rows.map((r) => `${r.name}=${r.value}`);
+  assert.ok(mushRows.includes('Status=Reporting'), mushRows.join(' | '));
+  for (const unknown of ['Dense burst=—', 'Background fallback=—', 'Precise location=—',
+    'Background location=—', 'Waiting to send=—']) {
+    assert.ok(mushRows.includes(unknown), `${unknown} missing from: ${mushRows.join(' | ')}`);
+  }
+
+  /*
+   * POSITIVE CONTROL through the identical route: a GOOD envelope IS recorded.
+   * Without this, the two assertions above would read exactly the same over a
+   * ledger that is never written at all.
+   */
+  const ok = await post(h, secret, {
+    points: [{ lat: WORK.lat, lon: WORK.lon, ts_ms: Date.now() }],
+    device: FULL_ENVELOPE,
+  });
+  assert.equal(ok.json().stored, 1, 'the control point was not stored, so nothing is proved');
+  const after = await h.app.inject({ method: 'GET', url: '/api/v1/lab/collector' });
+  assert.equal(after.statusCode, 200);
+  const rows = after.json().rows.map((r) => `${r.name}=${r.value}`);
+  assert.ok(rows.includes('Status=Bursting'), rows.join(' | '));
+  assert.ok(rows.includes('Background location=always'), rows.join(' | '));
+  assert.ok(rows.includes('Dense burst=running'), rows.join(' | '));
+  assert.ok(rows.includes('Background fallback=running'), rows.join(' | '));
+  assert.ok(rows.includes('Last thing that woke it=burst'), rows.join(' | '));
+});
+
+test('the Home-Assistant-sourced path sends no envelope and is untouched by this', async () => {
+  const h = await harness();
+  /*
+   * The two members who are NOT on casa's collector report through
+   * `People.ingest()` from the HA state subscriber, which never sees a request
+   * body at all. Storing their points must not put anything on the page.
+   */
+  const out = h.people.ingest({
+    person: 'person_two', ts_ms: Date.now(), lat: HOME.lat, lon: HOME.lon,
+    accuracy: 20, speed: null, course: null, battery: 80,
+    source: 'ha:device_tracker.person_two_phone',
+  });
+  assert.equal(out.stored, true, 'the HA path stopped storing points');
+  const page = await h.app.inject({ method: 'GET', url: '/api/v1/lab/collector' });
+  assert.equal(page.statusCode, 200);
+  // person_two is not on casa's collector, so it is not their row that appears
+  // — and nothing at all has reported.
+  assert.equal(page.json().subtitle, '1 phone, 0 bursting');
+  assert.equal(page.json().rows.filter((r) => r.head).map((r) => r.name).join(','), 'Person One');
+  assert.ok(page.json().rows.some((r) => /never reported its own state/.test(r.name)),
+    'an HA-sourced point was read as the app reporting');
+});
+
+test('with nobody switched on, the card does not exist at all', async () => {
+  /*
+   * The demo instance's position, and the one case where the page is absent
+   * rather than idle: an empty card about a feature nothing uses is worse than
+   * no card. config/people.example.yaml is all `collector: ha`, which is what
+   * keeps this off the public demo.
+   */
+  const h = await harness({
+    roster: ROSTER.map((p) => ({ ...p, collector: 'ha' })),
+  });
+  assert.equal((await h.app.inject({ method: 'GET', url: '/api/v1/lab/collector' })).statusCode, 404);
+  const lab = await h.app.inject({ method: 'GET', url: '/api/v1/lab' });
+  assert.equal(lab.statusCode, 200);
+  assert.equal(lab.json().panels.some((x) => x.key === 'collector'), false);
+  // POSITIVE CONTROL: the overview DID answer with panels, so "no collector
+  // card" is a fact about the card and not about a dead route.
+  assert.ok(lab.json().panels.length >= 1, 'the Lab overview returned nothing at all');
+});
+
+test('the Lab page is admin-only, like every other number on that tab', async () => {
+  const h = await harness();
+  const secret = (await enrol(h)).body.collector.credential;
+  await post(h, secret, {
+    points: [{ lat: WORK.lat, lon: WORK.lon, ts_ms: Date.now() }], device: FULL_ENVELOPE,
+  });
+  // It exists...
+  assert.equal((await h.app.inject({ method: 'GET', url: '/api/v1/lab/collector' })).statusCode, 200);
+  // ...and it is a 404 for a member, the same answer as a thing that does not
+  // exist. `metrics` is [admin] in config/policy.yaml and this rode in on it,
+  // which is why nothing needed widening to put the page there.
+  for (const url of ['/api/v1/lab', '/api/v1/lab/collector']) {
+    const r = await h.app.inject({ method: 'GET', url, headers: { 'x-test-role': 'member' } });
+    assert.equal(r.statusCode, 404, `${url} answered a member ${r.statusCode}`);
+  }
+  // And the collector itself cannot read its own diagnostics page.
+  const asPhone = await h.app.inject({
+    method: 'GET', url: '/api/v1/lab/collector', headers: { authorization: `Bearer ${secret}` },
+  });
+  assert.equal(asPhone.statusCode, 404);
+});
+
+test('two phones for one person are two rows, and the ledger is capped', () => {
+  const led = new DeviceEnvelopes(3);
+  led.note('person_one', 'device:aaaa', parseEnvelope({ launches: 1 }), 1000);
+  led.note('person_one', 'device:bbbb', parseEnvelope({ launches: 2 }), 2000);
+  assert.equal(led.forPerson('person_one').length, 2, 'the second phone overwrote the first');
+  assert.deepEqual(led.forPerson('person_one').map((r) => r.device), ['device:bbbb', 'device:aaaa']);
+
+  // The same phone again REPLACES its own row rather than adding one.
+  led.note('person_one', 'device:aaaa', parseEnvelope({ launches: 9 }), 3000);
+  assert.equal(led.forPerson('person_one').length, 2);
+  assert.equal(led.forPerson('person_one')[0].envelope.launches, 9);
+
+  // A null envelope is a no-op, so a caller never has to branch.
+  led.note('person_one', 'device:cccc', null, 4000);
+  assert.equal(led.forPerson('person_one').length, 2);
+
+  // And the cap evicts the oldest, which is the right one to lose.
+  led.note('person_two', 'device:dddd', parseEnvelope({ launches: 1 }), 5000);
+  led.note('pet', 'device:eeee', parseEnvelope({ launches: 1 }), 6000);
+  assert.equal(led.all().length, 3, `the cap let ${led.all().length} rows through`);
+  assert.equal(led.forPerson('person_one').some((r) => r.device === 'device:bbbb'), false,
+    'the newest row was evicted instead of the oldest');
+});
+
+// -------------------------------------------- nothing-ever-reported is not a fault ---
+
+test('a household that never reported is idle, not amber', () => {
+  const roster = [
+    { key: 'person_one', name: 'Person One', casa: true },
+    { key: 'person_two', name: 'Person Two', casa: false },
+  ];
+  const quiet = 45 * 60_000;
+  const never = collectorReport({ roster, rows: [], quietMs: quiet, nowMs: 10_000_000 });
+  assert.equal(never.expected, 1);
+  assert.equal(never.reporting, 0);
+  assert.equal(never.people.length, 1, 'a member not on casa was listed anyway');
+  assert.equal(never.people[0].state, 'never');
+  assert.equal(never.people[0].severity, 'idle');
+  assert.equal(never.worst, 'idle', 'an install that has not started raised a fault');
+
+  /*
+   * POSITIVE CONTROL through the identical call: the report CAN go bad. If
+   * `worst` were hard-wired to idle the line above would pass over a phone iOS
+   * has refused.
+   */
+  const blocked = collectorReport({
+    roster,
+    rows: [{ person: 'person_one', device: 'device:aaaa', at_ms: 9_999_000,
+      envelope: parseEnvelope({ ...FULL_ENVELOPE, authorization: 'whenInUse' }) }],
+    quietMs: quiet, nowMs: 10_000_000,
+  });
+  assert.equal(blocked.people[0].state, 'blocked');
+  assert.equal(blocked.worst, 'bad');
+  assert.equal(blocked.reporting, 1);
+});
+
+test('the six states, in the order their causes matter', () => {
+  const roster = [{ key: 'person_one', name: 'Person One', casa: true }];
+  const now = 10_000_000;
+  const quiet = 45 * 60_000;
+  const state = (over, atMs = now - 60_000) => collectorReport({
+    roster,
+    rows: [{ person: 'person_one', device: 'device:aaaa', at_ms: atMs,
+      envelope: parseEnvelope({ ...FULL_ENVELOPE, ...over }) }],
+    quietMs: quiet, nowMs: now,
+  }).people[0];
+
+  assert.equal(state({}).state, 'bursting');
+  assert.equal(state({ bursting: false }).state, 'idle');
+  assert.equal(state({ precise: false }).state, 'degraded');
+  assert.equal(state({ spine: false }).state, 'degraded');
+  // Quiet outranks degraded: a phone that is not talking is the bigger fact.
+  assert.equal(state({ precise: false }, now - 3 * 3_600_000).state, 'quiet');
+  // ...and blocked outranks quiet, because the permission is the thing to act
+  // on and a blocked phone is ALSO about to go quiet.
+  assert.equal(state({ authorization: 'denied' }, now - 3 * 3_600_000).state, 'blocked');
+  // An app that does not report its authorization is not accused of anything.
+  assert.equal(state({ authorization: null }).state, 'bursting');
+  assert.deepEqual(
+    ['bursting', 'idle', 'degraded', 'quiet', 'blocked'].map((k) => k),
+    ['bursting', 'idle', 'degraded', 'quiet', 'blocked'],
+  );
+
+  // A phone still posting after the roster moved it back to Home Assistant is
+  // LISTED rather than filtered out for tidiness.
+  const strays = collectorReport({
+    roster: [{ key: 'person_one', name: 'Person One', casa: false }],
+    rows: [{ person: 'person_one', device: 'device:aaaa', at_ms: now - 60_000,
+      envelope: parseEnvelope(FULL_ENVELOPE) }],
+    quietMs: quiet, nowMs: now,
+  });
+  assert.equal(strays.expected, 0);
+  assert.equal(strays.people.length, 1);
+  assert.equal(strays.people[0].expected, false);
+  assert.ok(strays.people[0].notes.some((n) => /does not expect/.test(n)), strays.people[0].notes);
+});
+
+test('the panel only exists once something is there to say', async () => {
+  const all = () => true;
+  const empty = await labOverview(all, { prometheus: false }, {});
+  assert.equal(empty.panels.some((x) => x.key === 'collector'), false);
+  assert.equal(await labDetail('collector', {}), null);
+
+  const ctx = {
+    collector: collectorReport({
+      roster: [{ key: 'person_one', name: 'Person One', casa: true }],
+      rows: [{ person: 'person_one', device: 'device:aaaa', at_ms: Date.now(),
+        envelope: parseEnvelope(FULL_ENVELOPE) }],
+      quietMs: 45 * 60_000,
+    }),
+  };
+  const live = await labOverview(all, { prometheus: false }, ctx);
+  const card = live.panels.find((x) => x.key === 'collector');
+  assert.ok(card, `no collector card: ${live.panels.map((x) => x.key).join(',')}`);
+  assert.equal(card.value, '1/1');
+  assert.equal(card.state, 'ok');
+  assert.deepEqual(card.dots, [{ label: 'Person One', ok: true, sub: 'Bursting' }]);
+  const detail = await labDetail('collector', ctx);
+  assert.equal(detail.key, 'collector');
+  assert.ok(detail.rows.length >= 10, `only ${detail.rows.length} rows`);
+});
+
+/* ================================================ what woke the phone ===
+ *
+ * The per-point `trigger`, added 2026-11-30.
+ *
+ * WHY IT EXISTS, in one paragraph, because it decides every rule below. Devon's
+ * drive to work came back as a point every few minutes. The iOS side has since
+ * established that a 60-second client gate capped the whole collector — the
+ * drives that looked healthy were already at the ceiling — but NOT what fed the
+ * five-minute morning: a burst whose live-update stream was duty-cycled, or no
+ * burst at all sitting on the spine's ~300 s floor. Those have different fixes,
+ * and the only evidence on the server was the size of the holes in the trail,
+ * which cannot tell them apart. So the phone now says what woke it, per point,
+ * and one query settles it.
+ *
+ * THREE RULES, all of them the same rules the envelope got:
+ *
+ *  1. It never fails an ingest and never drops a point.
+ *  2. Absent or junk is tolerated — older builds send nothing and the
+ *     Home-Assistant-sourced path never will. An unrecognised string is stored
+ *     as itself; a non-string is NULL.
+ *  3. IT IS DIAGNOSTIC ONLY. Nothing about authorization, visibility, place
+ *     resolution, visit derivation or the timeline reads it, and in particular
+ *     it is not part of `shouldStore` or the forced/edge logic — provenance
+ *     must not change what gets kept, or the measurement perturbs the measured.
+ */
+
+/** Read the column back raw. Nothing in the app selects it except `triggers()`. */
+const triggerRows = (db, person) => db
+  .prepare('SELECT ts, trigger, source FROM location_points WHERE person=? ORDER BY ts ASC')
+  .all(person);
+
+test('a batch of mixed triggers lands one trigger per row', async () => {
+  const h = await harness();
+  const secret = (await enrol(h)).body.collector.credential;
+  const base = Date.now() - 6 * 3_600_000;
+  const want = ['burst', 'burst', 'slc', 'place', 'burst'];
+  const r = await post(h, secret, {
+    points: want.map((trigger, i) => ({
+      lat: WORK.lat, lon: WORK.lon + i * 0.004, ts_ms: base + i * 5 * MIN, trigger,
+    })),
+    device: FULL_ENVELOPE,
+  });
+  assert.equal(r.statusCode, 200);
+  // The COUNT first: five rows, or the column assertions below are about a
+  // table with nothing in it.
+  assert.equal(r.json().stored, 5, JSON.stringify(r.json().results));
+  assert.deepEqual(triggerRows(h.db, 'person_one').map((x) => x.trigger), want);
+
+  /* And the breakdown the Lab card reads, through the real query. */
+  const sum = h.people.triggers().people.person_one;
+  assert.equal(sum.total, 5);
+  assert.equal(sum.untagged, 0);
+  assert.deepEqual(sum.triggers, [
+    { trigger: 'burst', count: 3 },
+    { trigger: 'place', count: 1 },
+    { trigger: 'slc', count: 1 },
+  ]);
+});
+
+test('a batch with no trigger at all stores points with a NULL trigger', async () => {
+  const h = await harness();
+  const secret = (await enrol(h)).body.collector.credential;
+  const base = Date.now() - 6 * 3_600_000;
+  /*
+   * An older build, and also exactly what a one-line curl sends. Rule 1: the
+   * points are the payload.
+   */
+  const r = await post(h, secret, {
+    points: [0, 1, 2].map((i) => ({
+      lat: WORK.lat, lon: WORK.lon + i * 0.004, ts_ms: base + i * 5 * MIN,
+    })),
+  });
+  assert.equal(r.json().stored, 3, JSON.stringify(r.json().results));
+  assert.deepEqual(triggerRows(h.db, 'person_one').map((x) => x.trigger), [null, null, null]);
+  const sum = h.people.triggers().people.person_one;
+  assert.equal(sum.total, 3);
+  assert.equal(sum.untagged, 3, 'untagged points were not counted as untagged');
+  assert.deepEqual(sum.triggers, []);
+
+  /*
+   * POSITIVE CONTROL through the identical route and the identical query: a
+   * tagged point IS counted as tagged. Without it, "3 untagged" would read the
+   * same over a column that is never written at all.
+   */
+  await post(h, secret, {
+    points: [{ lat: WORK.lat, lon: WORK.lon + 0.02, ts_ms: base + 30 * MIN, trigger: 'burst' }],
+  });
+  const after = h.people.triggers().people.person_one;
+  assert.equal(after.total, 4);
+  assert.equal(after.untagged, 3);
+  assert.deepEqual(after.triggers, [{ trigger: 'burst', count: 1 }]);
+});
+
+test('a non-string trigger is NULL, an unknown string is kept as itself', async () => {
+  const h = await harness();
+  const secret = (await enrol(h)).body.collector.credential;
+  const base = Date.now() - 20 * 3_600_000;
+  /*
+   * Rule 2, enumerated. A number or an object is not a trigger and coercing one
+   * would put `[object Object]` in a column whose only job is to be grouped by.
+   * An unrecognised STRING is different: a trigger a newer build invented must
+   * show up as a word rather than as a hole, or this question is unanswerable
+   * for as long as the server is older than the app.
+   */
+  const cases = [
+    [42, null], [0, null], [true, null], [false, null], [null, null],
+    [undefined, null], [{}, null], [{ kind: 'burst' }, null], [['burst'], null],
+    ['', null], ['   ', null],
+    ['visit', 'visit'], ['BURST', 'BURST'], ['region-exit', 'region-exit'],
+    ['  slc  ', 'slc'],
+    ['z'.repeat(400), 'z'.repeat(32)],
+  ];
+  for (const [i, [sent, expected]] of cases.entries()) {
+    const point = { lat: WORK.lat, lon: WORK.lon + i * 0.004, ts_ms: base + i * 20 * MIN };
+    if (sent !== undefined) point.trigger = sent;
+    const r = await post(h, secret, { points: [point] });
+    assert.equal(r.statusCode, 200, `${JSON.stringify(sent)} was refused outright`);
+    assert.equal(r.json().stored, 1,
+      `${JSON.stringify(sent)} cost the point: ${JSON.stringify(r.json().results)}`);
+    const row = h.db.prepare('SELECT trigger FROM location_points WHERE person=? AND ts=?')
+      .get('person_one', point.ts_ms);
+    assert.equal(row.trigger, expected,
+      `trigger ${JSON.stringify(sent)} stored as ${JSON.stringify(row.trigger)}`);
+  }
+  // Every case stored a row, so none of the NULLs above is a missing point.
+  assert.equal(pointCount(h.db, 'person_one'), cases.length);
+});
+
+test('the trigger changes NOTHING about what gets kept', async () => {
+  const h = await harness();
+  const secret = (await enrol(h)).body.collector.credential;
+  const ts = Date.now() - 3 * 3_600_000;
+  const at = { lat: WORK.lat, lon: WORK.lon, ts_ms: ts };
+
+  const first = await post(h, secret, { points: [{ ...at, trigger: 'burst' }] });
+  assert.equal(first.json().stored, 1);
+
+  /*
+   * Rule 3, as behaviour rather than as a promise. The same instant and the
+   * same place with a DIFFERENT trigger is still the same point: it must not
+   * slip past the throttle, and it must not rewrite the provenance of the row
+   * that is already there. `INSERT OR IGNORE` on UNIQUE(person, ts, source) is
+   * what makes the second half true, and the first delivery is the one that
+   * actually happened.
+   */
+  const again = await post(h, secret, { points: [{ ...at, trigger: 'place' }] });
+  assert.equal(again.json().stored, 0);
+  assert.equal(again.json().results[0].reason, 'throttled');
+  assert.equal(pointCount(h.db, 'person_one'), 1);
+  assert.equal(triggerRows(h.db, 'person_one')[0].trigger, 'burst',
+    'a re-send rewrote the provenance of a row that was already stored');
+
+  /*
+   * POSITIVE CONTROL: a point that SHOULD store still does, with the trigger
+   * along for the ride. Otherwise "0 stored" above would read the same over a
+   * route that had stopped storing anything.
+   */
+  const moved = await post(h, secret, {
+    points: [{ lat: WORK.lat, lon: WORK.lon + 0.01, ts_ms: ts + 10 * MIN, trigger: 'slc' }],
+  });
+  assert.equal(moved.json().stored, 1);
+  assert.deepEqual(triggerRows(h.db, 'person_one').map((x) => x.trigger), ['burst', 'slc']);
+
+  /* And the column is not read by anything that draws the map. The timeline,
+     the track and the live row are the three surfaces a trigger could leak
+     into or, worse, change. */
+  const sources = readFileSync(join(root, 'src', 'people.ts'), 'utf8');
+  for (const [name, needle] of [
+    ['shouldStore', 'export function shouldStore('],
+    ['placeFor', 'private placeFor('],
+    ['deriveVisit', 'private deriveVisit('],
+    ['timeline', '  timeline('],
+    ['track', '  track(key: string'],
+  ]) {
+    const at2 = sources.indexOf(needle);
+    assert.ok(at2 > 0, `the scan missed ${name}`);
+    const body = sources.slice(at2, sources.indexOf('\n  }', at2));
+    assert.ok(!/\btrigger\b/.test(body), `${name}() now reads the trigger`);
+  }
+  /*
+   * POSITIVE CONTROL for that scan, through the identical slicing: the one
+   * method that IS allowed to read the column must be caught by it. Five
+   * "clean" function bodies and a regex that never matches anything look
+   * exactly the same from here.
+   */
+  const counter = sources.indexOf('  triggers(windowMs');
+  assert.ok(counter > 0, 'the scan cannot find triggers() either — it is broken');
+  assert.match(sources.slice(counter, sources.indexOf('\n  }', counter)), /\btrigger\b/);
+});
+
+// ------------------------------------------------------------ the migration ---
+
+/** The location_points schema as it was BEFORE the trigger column. */
+const PRE_TRIGGER_SCHEMA = `
+  CREATE TABLE location_points (
+    id        INTEGER PRIMARY KEY,
+    person    TEXT    NOT NULL,
+    ts        INTEGER NOT NULL,
+    lat       REAL    NOT NULL,
+    lon       REAL    NOT NULL,
+    accuracy  REAL,
+    speed     REAL,
+    course    REAL,
+    battery   INTEGER,
+    place_id  TEXT,
+    source    TEXT    NOT NULL,
+    UNIQUE(person, ts, source)
+  );`;
+
+test('the migration adds the column TWICE over without touching one row', () => {
+  /*
+   * The live database on CT117 holds real history across four sources. This is
+   * a column for a diagnostic, so the bar is absolute: not one row moves, the
+   * visit machine does not re-run, and the unique constraint is unchanged.
+   *
+   * "It did not error" is NOT the assertion. That is exactly the
+   * absence-read-as-a-pass shape this repo keeps getting caught by — an ALTER
+   * that silently rebuilt the table would not error either. So the row COUNT
+   * and a known pre-existing row are both compared before and after, field by
+   * field, and the pre-migration database is asserted to really have LACKED the
+   * column, or the migration had nothing to do and the test proves nothing.
+   */
+  const dir = mkdtempSync(join(tmpdir(), 'casa-migrate-'));
+  dirs.push(dir);
+
+  // A database from before the column, with history from four sources.
+  const seed = new Database(join(dir, 'casa.db'));
+  seed.exec(PRE_TRIGGER_SCHEMA);
+  seed.exec(`CREATE TABLE place_visits (
+    id INTEGER PRIMARY KEY, person TEXT NOT NULL, place_id TEXT,
+    arrived_ms INTEGER NOT NULL, left_ms INTEGER, lat REAL, lon REAL,
+    source TEXT NOT NULL);`);
+  const insert = seed.prepare(
+    `INSERT INTO location_points (person, ts, lat, lon, accuracy, speed, course, battery, place_id, source)
+     VALUES (?,?,?,?,?,?,?,?,?,?)`,
+  );
+  const sources = ['casa:ios', 'ha:device_tracker.person_one_phone',
+    'ha:device_tracker.person_two_phone', 'ha:device_tracker.pet_collar'];
+  let seeded = 0;
+  for (const [i, src] of sources.entries()) {
+    for (let j = 0; j < 7; j++) {
+      insert.run(i === 0 ? 'person_one' : 'person_two', 1_700_000_000_000 + i * 1e6 + j * 1000,
+        41.5 + j * 0.001, -93.6, 12.5, 1.5, 90, 77, j % 2 ? 'home' : null, src);
+      seeded++;
+    }
+  }
+  seed.prepare(`INSERT INTO place_visits (person, place_id, arrived_ms, left_ms, lat, lon, source)
+    VALUES (?,?,?,?,?,?,?)`).run('person_one', 'home', 1_700_000_000_000, null, 41.5, -93.6, 'casa:ios');
+  // The column really is absent: without this the migration has nothing to do.
+  assert.equal(
+    seed.prepare('PRAGMA table_info(location_points)').all().some((c) => c.name === 'trigger'),
+    false, 'the seed database already had the column — this test would prove nothing');
+  const before = seed.prepare('SELECT * FROM location_points ORDER BY id').all();
+  const beforeVisits = seed.prepare('SELECT * FROM place_visits ORDER BY id').all();
+  assert.equal(before.length, seeded);
+  assert.equal(before.length, 28);
+  seed.close();
+
+  const open = () => new People(dir, ROSTER.map((x) => ({ ...x })), fakeHa(), () => {});
+
+  // ...and TWICE, because the second run is the one a redeploy does.
+  for (const run of [1, 2]) {
+    const people = open();
+    const db = new Database(join(dir, 'casa.db'));
+    const cols = db.prepare('PRAGMA table_info(location_points)').all();
+    const trigger = cols.find((c) => c.name === 'trigger');
+    assert.ok(trigger, `run ${run}: the column is missing`);
+    assert.equal(trigger.type, 'TEXT', `run ${run}: the column is a ${trigger.type}`);
+    assert.equal(trigger.notnull, 0, `run ${run}: the column is NOT NULL`);
+    assert.equal(cols.filter((c) => c.name === 'trigger').length, 1,
+      `run ${run}: the column was added twice`);
+
+    const after = db.prepare('SELECT * FROM location_points ORDER BY id').all();
+    assert.equal(after.length, before.length,
+      `run ${run}: ${before.length} rows became ${after.length}`);
+    // Every pre-existing row, field for field, with the new column NULL.
+    for (const [i, row] of after.entries()) {
+      const was = before[i];
+      assert.equal(row.trigger, null, `run ${run}: row ${i} was given a trigger`);
+      for (const k of Object.keys(was)) {
+        assert.equal(row[k], was[k], `run ${run}: row ${i}.${k} changed`);
+      }
+    }
+    // Nothing re-derived: the visit row is still the one that was seeded.
+    assert.deepEqual(db.prepare('SELECT * FROM place_visits ORDER BY id').all()
+      .map((v) => ({ person: v.person, place_id: v.place_id, arrived_ms: v.arrived_ms, left_ms: v.left_ms })),
+    beforeVisits.map((v) => ({ person: v.person, place_id: v.place_id, arrived_ms: v.arrived_ms, left_ms: v.left_ms })),
+    `run ${run}: the visit machine re-ran`);
+    // And the unique constraint is untouched.
+    const sql = db.prepare("SELECT sql FROM sqlite_master WHERE name='location_points'").get().sql;
+    assert.match(sql, /UNIQUE\(person, ts, source\)/, `run ${run}: the constraint changed`);
+
+    // The migrated column really is writable, unquoted, in all three shapes
+    // this app uses it in — `trigger` is a SQLite keyword.
+    db.prepare(`INSERT INTO location_points
+      (person, ts, lat, lon, accuracy, speed, course, battery, place_id, source, trigger)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?)`)
+      .run('person_one', 1_800_000_000_000 + run, 41.5, -93.6, 5, null, null, null, null, 'casa:ios', 'burst');
+    assert.equal(
+      db.prepare('SELECT trigger FROM location_points WHERE ts=?').get(1_800_000_000_000 + run).trigger,
+      'burst');
+    /* One, not `run`: the probe row is deleted again at the end of each pass,
+       so the migration is tested against the seeded history and nothing else. */
+    assert.equal(
+      db.prepare('SELECT COUNT(*) n FROM location_points WHERE trigger = ?').get('burst').n, 1);
+    db.prepare('DELETE FROM location_points WHERE ts=?').run(1_800_000_000_000 + run);
+    db.close();
+    people.close();
+  }
+});
+
+test('a fresh database gets the column from the schema, not from the migration', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'casa-fresh-'));
+  dirs.push(dir);
+  const people = new People(dir, ROSTER.map((x) => ({ ...x })), fakeHa(), () => {});
+  const db = new Database(join(dir, 'casa.db'));
+  const sql = db.prepare("SELECT sql FROM sqlite_master WHERE name='location_points'").get().sql;
+  assert.match(sql, /trigger\s+TEXT/,
+    'a fresh database only gets the column by migration, which is one path too many');
+  assert.match(sql, /UNIQUE\(person, ts, source\)/);
+  db.close();
+  people.close();
+});
+
+// --------------------------------------------- the breakdown reaches a human ---
+
+test('the 24-hour mix is on the Lab card and on its page', async () => {
+  const h = await harness();
+  const secret = (await enrol(h)).body.collector.credential;
+  const base = Date.now() - 4 * 3_600_000;
+  // A duty-cycled burst: mostly `burst`, still sparse. The shape this is for.
+  const mix = ['burst', 'burst', 'burst', 'slc', 'place'];
+  await post(h, secret, {
+    points: mix.map((trigger, i) => ({
+      lat: WORK.lat, lon: WORK.lon + i * 0.004, ts_ms: base + i * 10 * MIN, trigger,
+    })),
+    device: FULL_ENVELOPE,
+  });
+  // One untagged point, so the "no trigger" bar has something in it.
+  await post(h, secret, {
+    points: [{ lat: WORK.lat, lon: WORK.lon + 0.05, ts_ms: base + 90 * MIN }],
+  });
+
+  const card = (await h.app.inject({ method: 'GET', url: '/api/v1/lab' }))
+    .json().panels.find((x) => x.key === 'collector');
+  assert.ok(card.bars, 'the card carries no cadence bars');
+  /* Highest count first, ties alphabetical, `no trigger` last whatever its
+     size — a stable order, so the card does not reshuffle between polls. */
+  assert.deepEqual(card.bars.map((b) => b.label), ['burst', 'place', 'slc', 'no trigger']);
+  assert.deepEqual(card.bars.map((b) => b.sub), ['3 · 50%', '1 · 17%', '1 · 17%', '1 · 17%']);
+
+  const page = (await h.app.inject({ method: 'GET', url: '/api/v1/lab/collector' })).json();
+  const rows = page.rows.map((r) => `${r.name}=${r.value}`);
+  assert.ok(rows.includes('Points, last 24 h=6'), rows.join(' | '));
+  assert.ok(rows.includes('Woken by burst=3'), rows.join(' | '));
+  assert.ok(rows.includes('Woken by slc=1'), rows.join(' | '));
+  assert.ok(rows.includes('Woken by place=1'), rows.join(' | '));
+  assert.ok(rows.includes('No trigger reported=1'), rows.join(' | '));
+
+  /*
+   * POSITIVE CONTROL: with nothing in the window there are no bars at all,
+   * through the identical route — so "these bars" above is a fact about the
+   * data and not about a builder that always emits four.
+   */
+  const quiet = await harness();
+  await enrol(quiet);
+  const quietCard = (await quiet.app.inject({ method: 'GET', url: '/api/v1/lab' }))
+    .json().panels.find((x) => x.key === 'collector');
+  assert.ok(quietCard, 'the quiet household lost its card entirely');
+  assert.equal(quietCard.bars, undefined);
+  const quietRows = (await quiet.app.inject({ method: 'GET', url: '/api/v1/lab/collector' }))
+    .json().rows.map((r) => `${r.name}=${r.value}`);
+  assert.ok(quietRows.includes('Points, last 24 h=0'), quietRows.join(' | '));
+});
+
+test('a point older than the window is not counted as today', () => {
+  /*
+   * Windowed on the point's OWN timestamp. A phone draining yesterday's backlog
+   * is reporting about yesterday, and folding it into today's cadence would
+   * make a morning look denser than it was — the same lie as stamping a
+   * backfilled point `now`.
+   */
+  const dir = mkdtempSync(join(tmpdir(), 'casa-window-'));
+  dirs.push(dir);
+  const people = new People(dir, ROSTER.map((x) => ({ ...x })), fakeHa(), () => {});
+  const now = Date.now();
+  const add = (agoMs, trigger) => people.ingest({
+    person: 'person_one', ts_ms: now - agoMs, lat: 41.5 + agoMs / 1e10, lon: -93.6,
+    accuracy: 10, speed: null, course: null, battery: null, source: 'casa:ios', trigger,
+  });
+  assert.equal(add(2 * 3_600_000, 'burst').stored, true);
+  assert.equal(add(40 * 3_600_000, 'slc').stored, true);
+  const day = people.triggers(86_400_000, now).people.person_one;
+  assert.deepEqual(day.triggers, [{ trigger: 'burst', count: 1 }]);
+  assert.equal(day.total, 1);
+  // POSITIVE CONTROL: widen the window and the older point appears, through the
+  // identical call — so "1" above is the window working, not a lost row.
+  const week = people.triggers(7 * 86_400_000, now).people.person_one;
+  assert.equal(week.total, 2);
+  assert.deepEqual(week.triggers.map((t) => t.trigger).sort(), ['burst', 'slc']);
+  people.close();
+});
+
+// ------------------------------------- one batch, one nudge to an open Map ---
+
+test('a two-hundred-point batch through the real route is ONE nudge', async () => {
+  /*
+   * The server-side half of making a dot move during a drive. A `casa:ios`
+   * point never passes through Home Assistant, so it generates no state event
+   * and an open Map tab only found out on its twenty-second timer. `People`
+   * announces a stored point and src/nudge.ts coalesces; this asserts the
+   * coalescing survives the REAL route, with INGEST_MAX_POINTS points in one
+   * request — the case a phone draining a backlog actually produces.
+   */
+  const { MapNudge } = await import('../dist/nudge.js');
+  const h = await harness();
+  const secret = (await enrol(h)).body.collector.credential;
+  const nudge = new MapNudge(20);
+  const flushes = [];
+  nudge.onFlush((keys) => flushes.push(keys));
+  h.people.onChange((k) => nudge.touch(k));
+
+  const base = Date.now() - 200 * 2 * MIN;
+  const points = Array.from({ length: 200 }, (_, i) => ({
+    lat: WORK.lat, lon: WORK.lon + i * 0.002, ts_ms: base + i * 2 * MIN,
+  }));
+  const r = await post(h, secret, { points, device: FULL_ENVELOPE });
+  assert.equal(r.statusCode, 200);
+  // The COUNT first: 200 touches coalescing to one nudge and 0 touches
+  // coalescing to one nudge look identical from the other end.
+  assert.equal(r.json().stored, 200, `only ${r.json().stored} of 200 points were stored`);
+  assert.equal(flushes.length, 0, 'it nudged during the batch instead of coalescing');
+
+  await new Promise((res) => setTimeout(res, 60));
+  assert.deepEqual(flushes, [['person_one']],
+    `200 points produced ${flushes.length} nudges`);
+
+  /* POSITIVE CONTROL: a second request produces a second nudge, so "one" above
+     is coalescing and not a subscription that died after the first. One fix
+     onward from where the batch ended — a jump across the state would be
+     refused as an implausible speed and would prove nothing. */
+  const next = await post(h, secret, {
+    points: [{ lat: WORK.lat, lon: WORK.lon + 200 * 0.002, ts_ms: Date.now() }],
+    device: FULL_ENVELOPE,
+  });
+  assert.equal(next.json().stored, 1, JSON.stringify(next.json().results));
+  await new Promise((res) => setTimeout(res, 60));
+  assert.equal(flushes.length, 2);
+  nudge.stop();
+});
+
+// ------------------------------- the envelope decides nothing about access ---
+
+test('NO authorization decision reads the envelope, anywhere', () => {
+  /*
+   * Property 4, as a mechanical check rather than a promise. The envelope is
+   * client-supplied: a phone claiming `authorization: "always"` is making a
+   * statement about a permission dialog, not presenting a capability, and the
+   * day something gates on it a build of the app can widen its own access.
+   *
+   * config/policy.yaml plus `visible_to` in config/people.yaml stay the only
+   * places authorization lives.
+   */
+  const files = ['policy.ts', 'auth.ts', 'devicecreds.ts', 'session.ts'];
+  for (const f of files) {
+    const src = readFileSync(join(root, 'src', f), 'utf8');
+    for (const word of ['collector.js', 'parseEnvelope', 'DeviceEnvelopes', 'burst', 'envelope']) {
+      assert.ok(!src.includes(word), `src/${f} now reads the envelope (${word})`);
+    }
+  }
+
+  const routes = readFileSync(join(root, 'src', 'routes.ts'), 'utf8');
+  const uses = [...routes.matchAll(/\benvelopes\.(\w+)\(/g)].map((m) => m[1]);
+  // The scan has to have found something, or the loop below checks nothing.
+  assert.ok(uses.length >= 2, `only ${uses.length} uses of the ledger were found — the scan broke`);
+  for (const u of uses) {
+    assert.ok(['note', 'all'].includes(u), `routes.ts calls envelopes.${u}()`);
+  }
+  // Parsed in exactly one place, and AFTER the points are offered to the store.
+  assert.equal([...routes.matchAll(/parseEnvelope\(/g)].length, 1);
+  assert.ok(routes.indexOf('people.ingest({') < routes.indexOf('parseEnvelope('),
+    'the envelope is read before the points are stored');
+  // The two gates in front of every read are untouched by it: neither
+  // `gate()` nor `maySeePerson()` mentions the ledger.
+  const gate = routes.slice(routes.indexOf('const gate = ('), routes.indexOf('// ------------------------------------------------------------- cameras ---'));
+  assert.ok(gate.length > 200);
+  assert.ok(!/envelope/i.test(gate), 'the surface gate now reads the envelope');
+  const may = routes.slice(routes.indexOf('const maySeePerson'), routes.indexOf('const maySeePerson') + 300);
+  assert.ok(!/envelope/i.test(may), 'maySeePerson now reads the envelope');
+  // And the name the app states about itself is never used as an identity.
+  assert.equal(COLLECTOR_NAME, 'casa:ios');
 });
 
 // ------------------------------------------------- the harness is production ---

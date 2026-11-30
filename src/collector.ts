@@ -1,0 +1,463 @@
+/**
+ * What the phone says about ITSELF — the `device` envelope on an ingest batch.
+ *
+ * casa's iOS collector posts `{ points: [...], device: {...} }`. Until now the
+ * server read the points and threw the envelope away, so when Devon's drive to
+ * work on 2026-11-30 came back as a point every few minutes there was no way to
+ * tell from the server whether the app had been bursting at all: the only
+ * evidence was gap arithmetic over the stored trail, which cannot distinguish
+ * "the burst never started" from "the burst ran and its points were refused".
+ * A diagnosis inferred from the absence of something is the exact bug class
+ * this repo keeps getting bitten by.
+ *
+ * FOUR RULES, and every one of them is load-bearing:
+ *
+ *  1. **THE ENVELOPE IS DIAGNOSTIC AND NOTHING ELSE.** It is client-supplied,
+ *     so it is in the same category as the body's `person` field: not evidence
+ *     of anything the server is allowed to act on. Nothing here is read by any
+ *     authorization decision, and nothing here may ever be. `config/policy.yaml`
+ *     plus `visible_to` in `config/people.yaml` stay the only places that
+ *     decide who may see or write what. In particular `authorization` below is
+ *     iOS's *location* authorization — a fact about a permission dialog on a
+ *     phone, with no relationship to casa's own authorization model.
+ *  2. **A GARBAGE ENVELOPE MUST NOT COST A SINGLE POINT.** The points are the
+ *     payload; this is a footnote on them. `parseEnvelope` therefore never
+ *     throws, accepts every shape, and answers `null` for anything that is not
+ *     an object — and the route calls it AFTER the points are stored.
+ *  3. **UNKNOWN KEYS ARE ACCEPTED AND IGNORED.** The iOS build ships on its
+ *     own schedule, so a newer app will send keys this server has never heard
+ *     of. Ignoring them is the only option that does not break the collector on
+ *     every app release. Their NAMES are kept (bounded) because "the app is
+ *     sending something this server does not understand" is itself the useful
+ *     diagnostic, and an unknown key that is silently discarded is invisible.
+ *  4. **NOTHING-EVER-REPORTED IS NOT A FAULT.** A household that has never
+ *     posted an envelope is an install that has not started — an older app, or
+ *     a member who has not tapped the control. Reporting that as broken is how
+ *     an amber light stops meaning anything.
+ *
+ * In memory, like `RejectedFixes` and `IngestLimiter` beside it: a restart
+ * forgetting what a phone said five minutes ago is the right failure direction,
+ * and persisting it would mean a table and a migration for a fact that is
+ * meaningless an hour later.
+ */
+
+/** The only collector that exists. Also the `source` string its points carry. */
+export const COLLECTOR_NAME = 'casa:ios';
+
+/**
+ * The envelope's contract, as agreed with the iOS side on 2026-11-30.
+ *
+ * Every field is nullable and every field defaults to null, because "the app
+ * did not say" and "the app said false" are different facts and conflating
+ * them is how an older build gets accused of being broken. A boolean here is
+ * `true`, `false`, or `null` meaning not reported — never falsy-coerced.
+ */
+export const ENVELOPE_KEYS = [
+  // Already on the wire before this file existed.
+  'authorization', 'precise', 'battery_state', 'queued',
+  // Added 2026-11-30 so a burst can be seen from the server.
+  'collector', 'bursting', 'burst_started_ts', 'burst_reason', 'spine',
+  'launches', 'last_trigger',
+] as const;
+
+export interface DeviceEnvelope {
+  /** A constant (`casa:ios`) the app states about itself. Never trusted. */
+  collector: string | null;
+  /** iOS location authorization: notDetermined/whenInUse/always/denied/… */
+  authorization: string | null;
+  /** False when iOS granted reduced accuracy — a running collector that cannot
+   *  draw a road. */
+  precise: boolean | null;
+  battery_state: string | null;
+  /** Points the app is holding that it has not managed to deliver. */
+  queued: number | null;
+  /** Whether a dense burst was running when this batch was posted. */
+  bursting: boolean | null;
+  /** When the current burst began. Normalised to epoch MILLISECONDS, because
+   *  everything else in casa is ms and two units in one store is a bug waiting
+   *  for a timezone to make it visible. The wire sends seconds. */
+  burst_started_ms: number | null;
+  burst_reason: string | null;
+  /** The always-on fallback watch. False means the app is relying on bursts
+   *  alone, which is exactly the state that produced a point every few minutes. */
+  spine: boolean | null;
+  launches: number | null;
+  /** 'burst' | 'slc' | 'place', or whatever a newer build calls it: an
+   *  unrecognised value is KEPT as a string rather than flattened to null, so a
+   *  new trigger name shows up as itself instead of as a hole. */
+  last_trigger: string | null;
+  /** Keys this build does not know, by name. Bounded; see rule 3 above. */
+  unknown_keys: string[];
+}
+
+/** Longest string this will keep out of an envelope. A phone is not allowed to
+ *  grow the server's memory with a 2 MB `burst_reason`. */
+const MAX_STR = 64;
+/** Unknown key names kept per envelope, and the longest name kept. */
+const MAX_UNKNOWN = 8;
+const MAX_KEY = 40;
+/** Above this an epoch is milliseconds; below it, seconds. A 10-digit ms value
+ *  would be 1970, so there is nothing to guess wrong about. Same constant as
+ *  the ingest route's, for the same reason. */
+const SECONDS_CEILING = 1e11;
+
+const str = (v: unknown): string | null => {
+  if (typeof v !== 'string') return null;
+  const s = v.trim();
+  return s === '' ? null : s.slice(0, MAX_STR);
+};
+
+/** Strictly tri-state. `0`, `''`, `'true'` and `undefined` are all "not said". */
+const bool = (v: unknown): boolean | null => (v === true ? true : v === false ? false : null);
+
+/** A non-negative count, or null. A float is rounded; a negative is not a count. */
+const count = (v: unknown): number | null => {
+  const n = typeof v === 'number' ? v : typeof v === 'string' && v.trim() !== '' ? Number(v) : NaN;
+  if (!Number.isFinite(n) || n < 0) return null;
+  return Math.round(n);
+};
+
+/** Epoch seconds (the contract) or milliseconds (tolerated), as ms. */
+const stamp = (v: unknown): number | null => {
+  const n = count(v);
+  if (n === null || n === 0) return null;
+  return n < SECONDS_CEILING ? Math.round(n * 1000) : n;
+};
+
+/**
+ * Read the envelope, or answer null.
+ *
+ * Null means "there was no envelope" — and that is the NORMAL case, not an
+ * error: the Home-Assistant-sourced path posts no envelope at all and must stay
+ * exactly as unaffected by this file as it was before it existed. An envelope
+ * that is present but unreadable (a string, an array, a number) is also null:
+ * there is nothing in it to record, and inventing a row of nulls would put a
+ * phone on the diagnostics page that never said anything.
+ *
+ * This function cannot throw. It is the only thing standing between a malformed
+ * body and a batch of points that would otherwise be lost.
+ */
+export function parseEnvelope(raw: unknown): DeviceEnvelope | null {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const o = raw as Record<string, unknown>;
+  const known = new Set<string>(ENVELOPE_KEYS);
+  const unknown: string[] = [];
+  for (const k of Object.keys(o)) {
+    if (known.has(k)) continue;
+    if (unknown.length >= MAX_UNKNOWN) break;
+    unknown.push(k.slice(0, MAX_KEY));
+  }
+  return {
+    collector: str(o.collector),
+    authorization: str(o.authorization),
+    precise: bool(o.precise),
+    battery_state: str(o.battery_state),
+    queued: count(o.queued),
+    bursting: bool(o.bursting),
+    burst_started_ms: stamp(o.burst_started_ts),
+    burst_reason: str(o.burst_reason),
+    spine: bool(o.spine),
+    launches: count(o.launches),
+    last_trigger: str(o.last_trigger),
+    unknown_keys: unknown,
+  };
+}
+
+/** One phone's last word, with the time the SERVER received it. */
+export interface EnvelopeRow {
+  person: string;
+  /**
+   * Which phone. The device credential's subject (`device:<id>`) for the
+   * collector, the session's device name for a signed-in browser, null when
+   * neither is known. A person can hold more than one credential, and "my old
+   * phone is still posting" is a thing that has to be visible.
+   */
+  device: string | null;
+  /** Server receipt time. NOT a timestamp from the phone: the one clock in this
+   *  whole picture that is not a client's. */
+  at_ms: number;
+  envelope: DeviceEnvelope;
+}
+
+/**
+ * The latest envelope per person per phone.
+ *
+ * Capped, and the cap is the point: `device` is derived from a credential id,
+ * and a client in a loop minting credentials must not be able to grow this
+ * without bound. The oldest row goes first, which is the right one to lose.
+ */
+export class DeviceEnvelopes {
+  private readonly rows = new Map<string, EnvelopeRow>();
+
+  constructor(private readonly cap = 32) {}
+
+  /** Record one envelope. A null envelope is a no-op, so a caller never has to
+   *  branch — `note(k, d, parseEnvelope(body.device))` is the whole call. */
+  note(person: string, device: string | null, envelope: DeviceEnvelope | null,
+    nowMs = Date.now()): void {
+    if (!envelope || typeof person !== 'string' || person === '') return;
+    const key = `${person}|${device ?? ''}`;
+    this.rows.set(key, { person, device, at_ms: nowMs, envelope });
+    if (this.rows.size > this.cap) {
+      const oldest = [...this.rows.entries()].sort((a, b) => a[1].at_ms - b[1].at_ms);
+      for (const [k] of oldest.slice(0, this.rows.size - this.cap)) this.rows.delete(k);
+    }
+  }
+
+  /** Every phone this person has posted from, newest first. */
+  forPerson(person: string): EnvelopeRow[] {
+    return [...this.rows.values()]
+      .filter((r) => r.person === person)
+      .sort((a, b) => b.at_ms - a.at_ms);
+  }
+
+  /** Everything, newest first. */
+  all(): EnvelopeRow[] {
+    return [...this.rows.values()].sort((a, b) => b.at_ms - a.at_ms);
+  }
+}
+
+/* ------------------------------------------------------------- the report ---
+ *
+ * Shaped here rather than in src/lab.ts so that the words and the state are
+ * decided in one place and the panel and its detail page cannot disagree.
+ */
+
+export type Severity = 'ok' | 'warn' | 'bad' | 'idle';
+
+export type CollectorState =
+  /** Nothing has ever been posted. An install that has not started — rule 4. */
+  | 'never'
+  /** The phone says iOS will not let it collect in the background. */
+  | 'blocked'
+  /** It reported once, and not lately. */
+  | 'quiet'
+  /** Collecting, but without precise location or without the fallback watch. */
+  | 'degraded'
+  /** A dense burst was running at the last report. */
+  | 'bursting'
+  /** Reporting, resting. The normal case. */
+  | 'idle';
+
+const SEVERITY: Record<CollectorState, Severity> = {
+  never: 'idle', blocked: 'bad', quiet: 'warn', degraded: 'warn',
+  bursting: 'ok', idle: 'ok',
+};
+
+/** The authorizations that let the app collect while it is not on screen.
+ *  Anything else — `denied`, `restricted`, `whenInUse`, `notDetermined` — is a
+ *  collector that cannot do its job, and it is the phone's own word for it. */
+const BACKGROUND_OK: ReadonlySet<string> = new Set(['always', 'authorizedAlways']);
+
+/**
+ * One person's last day of cadence, as the store recorded it.
+ *
+ * Re-declared here rather than imported from src/people.ts so this file stays
+ * free of the store: everything in it is shaped from plain data a caller hands
+ * in, which is what lets the whole report be tested without a database. The
+ * shapes are asserted to match in the self-tests.
+ */
+export interface TriggerShare {
+  since_ms: number;
+  total: number;
+  untagged: number;
+  triggers: Array<{ trigger: string; count: number }>;
+}
+
+export interface CollectorPerson {
+  key: string;
+  name: string;
+  /** True when `config/people.yaml` says this member's own phone is the source.
+   *  A person who is NOT expected but has reported anyway is still listed — a
+   *  phone posting after the roster moved back to Home Assistant is a fact. */
+  expected: boolean;
+  state: CollectorState;
+  severity: Severity;
+  /** How long ago the newest envelope arrived, by the server's clock. */
+  age_ms: number | null;
+  latest: EnvelopeRow | null;
+  /** Every phone, newest first. More than one means more than one credential. */
+  devices: EnvelopeRow[];
+  /**
+   * WHAT WOKE THE PHONE over the last day, counted.
+   *
+   * The envelope says what the app was doing at the moment it posted; this says
+   * what it has actually been doing. They answer different halves of the same
+   * question, and the second is the one that distinguishes a burst whose live
+   * updates were duty-cycled ("mostly burst, still sparse") from no burst at
+   * all ("all slc"). Null when the store had nothing for this person.
+   */
+  trail: TriggerShare | null;
+  /**
+   * Plain facts worth saying out loud, already in words. Not a mechanism and
+   * not a metric name — these are read by a maintainer on the Lab tab, which is
+   * admin-only, but there is no reason for them to be jargon even there.
+   */
+  notes: string[];
+}
+
+export interface CollectorReport {
+  /** Members whose roster entry says casa's own app is the source. */
+  expected: number;
+  /**
+   * The last day's cadence across everybody on this page, highest first, plus
+   * how many points carried no trigger. For the card, which has room for a
+   * mix but not for a table.
+   */
+  trail: TriggerShare | null;
+  /** Of those, how many have ever posted an envelope. */
+  reporting: number;
+  /** How many were bursting at their last report. */
+  bursting: number;
+  /** The worst state on the page, for the card's colour. */
+  worst: Severity;
+  people: CollectorPerson[];
+}
+
+export interface RosterEntry {
+  key: string;
+  name: string;
+  /** Whether this member's roster entry selects casa's own collector. */
+  casa: boolean;
+}
+
+/**
+ * Turn the roster and the ledger into the page.
+ *
+ * `quietMs` is how long a phone that is supposed to be collecting may say
+ * nothing before that is worth a colour. It is NOT the Map's own freshness fuse
+ * and must not be confused with it: the Map asks "is this position current",
+ * this asks "is the app still talking to us at all", and a phone can be posting
+ * envelopes for a parked car whose points are all throttled. Defaulted by the
+ * caller from `env.locationStaleSec` so there is one knob, not two.
+ */
+export function collectorReport(args: {
+  roster: readonly RosterEntry[];
+  rows: readonly EnvelopeRow[];
+  quietMs: number;
+  nowMs?: number;
+  /** person key -> the last day's trigger counts, from `People.triggers()`.
+   *  Optional: absent is "the store was not asked", which is not a fault. */
+  triggers?: Readonly<Record<string, TriggerShare>>;
+}): CollectorReport {
+  const now = args.nowMs ?? Date.now();
+  const byPerson = new Map<string, EnvelopeRow[]>();
+  for (const r of args.rows) {
+    const list = byPerson.get(r.person) ?? [];
+    list.push(r);
+    byPerson.set(r.person, list);
+  }
+  for (const list of byPerson.values()) list.sort((a, b) => b.at_ms - a.at_ms);
+
+  /* Everyone the roster expects, plus anyone who has reported without being
+     expected. The second half is deliberate: a phone still posting after its
+     member was switched back to Home Assistant is the kind of thing that has
+     to be visible rather than filtered out for tidiness. */
+  const keys = [
+    ...args.roster.filter((p) => p.casa).map((p) => p.key),
+    ...[...byPerson.keys()].filter((k) => !args.roster.some((p) => p.casa && p.key === k)),
+  ];
+
+  const people: CollectorPerson[] = keys.map((key) => {
+    const cfg = args.roster.find((p) => p.key === key);
+    const devices = byPerson.get(key) ?? [];
+    const latest = devices[0] ?? null;
+    const age = latest ? Math.max(0, now - latest.at_ms) : null;
+    const e = latest?.envelope ?? null;
+    const notes: string[] = [];
+
+    if (e) {
+      if (e.precise === false) notes.push('Precise location is off');
+      if (e.spine === false) notes.push('The background fallback is not running');
+      if (e.queued !== null && e.queued > 0) {
+        notes.push(`${e.queued} point${e.queued === 1 ? '' : 's'} waiting to send`);
+      }
+      if (e.collector !== null && e.collector !== COLLECTOR_NAME) {
+        notes.push(`Reported by ${e.collector}, not ${COLLECTOR_NAME}`);
+      }
+      if (e.unknown_keys.length > 0) {
+        notes.push(`The app is sending ${e.unknown_keys.length} field${
+          e.unknown_keys.length === 1 ? '' : 's'} this version does not read`);
+      }
+    }
+    if (devices.length > 1) notes.push(`${devices.length} phones are posting`);
+    if (cfg && !cfg.casa) notes.push('The roster does not expect this phone to be collecting');
+
+    /* Precedence, worst cause first. `blocked` outranks `quiet` because a
+       blocked phone is ALSO about to go quiet, and the permission is the thing
+       to act on. `never` outranks everything and is not a fault at all. */
+    const state: CollectorState = latest === null || e === null
+      ? 'never'
+      : e.authorization !== null && !BACKGROUND_OK.has(e.authorization)
+        ? 'blocked'
+        : age !== null && age > args.quietMs
+          ? 'quiet'
+          : e.precise === false || e.spine === false
+            ? 'degraded'
+            : e.bursting === true
+              ? 'bursting'
+              : 'idle';
+
+    return {
+      key,
+      name: cfg?.name ?? key,
+      expected: cfg?.casa === true,
+      state,
+      severity: SEVERITY[state],
+      age_ms: age,
+      latest,
+      devices,
+      trail: args.triggers?.[key] ?? null,
+      notes,
+    };
+  });
+
+  const rank: Record<Severity, number> = { ok: 0, idle: 0, warn: 1, bad: 2 };
+  const reporting = people.filter((p) => p.latest !== null).length;
+  /*
+   * NOTHING EVER REPORTED IS GREY, NOT GREEN AND NOT AMBER — rule 4 at the top
+   * of this file, and the reason this is not just the reduce below. An install
+   * that has not started must not claim to be healthy either: a green card
+   * saying "collecting" over a phone that has never said a word is the same
+   * absence-read-as-a-pass this whole file exists to stop.
+   */
+  const worst: Severity = reporting === 0
+    ? 'idle'
+    : people.reduce<Severity>((w, p) => (rank[p.severity] > rank[w] ? p.severity : w), 'ok');
+  /*
+   * The household's mix, summed over the people on THIS page only — not over
+   * the whole table. A tracker on the Home-Assistant path contributes hundreds
+   * of untagged rows a day, and folding those in would drown the one signal
+   * this is for.
+   */
+  const counts = new Map<string, number>();
+  let total = 0;
+  let untagged = 0;
+  let since = now;
+  for (const x of people) {
+    if (!x.trail) continue;
+    total += x.trail.total;
+    untagged += x.trail.untagged;
+    since = Math.min(since, x.trail.since_ms);
+    for (const t of x.trail.triggers) {
+      counts.set(t.trigger, (counts.get(t.trigger) ?? 0) + t.count);
+    }
+  }
+  const trail: TriggerShare | null = total === 0 ? null : {
+    since_ms: since,
+    total,
+    untagged,
+    triggers: [...counts.entries()]
+      .map(([trigger, count]) => ({ trigger, count }))
+      .sort((a, b) => b.count - a.count || a.trigger.localeCompare(b.trigger)),
+  };
+
+  return {
+    expected: args.roster.filter((p) => p.casa).length,
+    reporting,
+    bursting: people.filter((p) => p.state === 'bursting').length,
+    worst,
+    trail,
+    people,
+  };
+}

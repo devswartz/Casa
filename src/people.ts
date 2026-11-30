@@ -214,6 +214,27 @@ export interface PersonLive {
   locate: boolean;
 }
 
+/** One trigger and how many points carried it. */
+export interface TriggerCount { trigger: string; count: number }
+
+/** One person's recent cadence, as provenance rather than as geometry. */
+export interface TriggerBreakdown {
+  /** Start of the window these counts cover. */
+  since_ms: number;
+  /** Points stored in the window, whatever woke them. */
+  total: number;
+  /** Points carrying no trigger: the HA path, or a build older than the field. */
+  untagged: number;
+  /** Highest count first. */
+  triggers: TriggerCount[];
+}
+
+export interface TriggerSummary {
+  since_ms: number;
+  /** person key -> breakdown. A person with no points in the window is absent. */
+  people: Record<string, TriggerBreakdown>;
+}
+
 export interface IngestPoint {
   person: string;
   ts_ms: number;
@@ -224,6 +245,20 @@ export interface IngestPoint {
   course?: number | null;
   battery?: number | null;
   source: string;
+  /**
+   * What woke the phone for this fix, as the phone reported it: 'burst', 'slc',
+   * 'place', or absent.
+   *
+   * PROVENANCE, NOT INPUT. It is stored and it is counted, and nothing else in
+   * this file may ever read it — the moment it influences `shouldStore`, place
+   * resolution or the visit machine, the measurement starts perturbing the
+   * thing being measured, and the question it exists to answer ("was that
+   * 5-minute morning a duty-cycled burst or the spine's 300 s floor") stops
+   * being answerable from the data.
+   *
+   * The HA-sourced path never sets it and never will.
+   */
+  trigger?: string | null;
 }
 
 /**
@@ -987,6 +1022,13 @@ export class People {
   private unsubscribe: (() => void) | null = null;
   private timers: Array<ReturnType<typeof setInterval>> = [];
   /**
+   * Who wants to know that a point landed. See `onChange()`.
+   *
+   * A Set rather than one slot so a self-test can listen alongside the server's
+   * own subscriber without displacing it, and so `stop()` can drop them all.
+   */
+  private changed = new Set<(person: string) => void>();
+  /**
    * Live points are queued while the one-time backfill runs.
    *
    * Visit derivation is forward-only, so interleaving a fix from ten days ago
@@ -1027,6 +1069,11 @@ export class People {
         battery   INTEGER,
         place_id  TEXT,
         source    TEXT    NOT NULL,
+        -- WHAT WOKE THE PHONE for this fix: 'burst', 'slc', 'place', or NULL.
+        -- Diagnostic only. Nothing reads it to decide anything -- not
+        -- shouldStore, not place resolution, not the visit machine, not the
+        -- timeline. See the migration below and src/collector.ts.
+        trigger   TEXT,
         UNIQUE(person, ts, source)
       );
       CREATE INDEX IF NOT EXISTS location_points_person_ts ON location_points(person, ts DESC);
@@ -1074,6 +1121,28 @@ export class People {
     }
     if (!cols.some((c) => c.name === 'last_place')) {
       this.db.exec('ALTER TABLE place_visits ADD COLUMN last_place TEXT');
+    }
+    /*
+     * AND THE TRIGGER COLUMN, added 2026-11-30 so a commute is diagnosable
+     * from one query instead of from gap arithmetic over the holes.
+     *
+     * ADD COLUMN AND NOTHING ELSE. The live database on CT117 holds real
+     * history across four sources, and this is a column for a diagnostic: the
+     * four people tables are not cleared, the visit machine does not re-run,
+     * `UNIQUE(person, ts, source)` is untouched, and every existing row keeps
+     * its NULL. SQLite's ADD COLUMN is a metadata-only change, so it does not
+     * rewrite the table either.
+     *
+     * Guarded on PRAGMA rather than on a try/catch: a swallowed exception here
+     * would hide a real failure and leave every INSERT below naming a column
+     * that does not exist. `trigger` is a SQLite keyword but is accepted
+     * unquoted as a column name in all three statements this file uses it in,
+     * which is asserted by the migration test.
+     */
+    const pointCols = this.db.prepare('PRAGMA table_info(location_points)')
+      .all() as Array<{ name: string }>;
+    if (!pointCols.some((c) => c.name === 'trigger')) {
+      this.db.exec('ALTER TABLE location_points ADD COLUMN trigger TEXT');
     }
   }
 
@@ -1169,6 +1238,50 @@ export class People {
     this.unsubscribe = null;
     for (const t of this.timers) clearInterval(t);
     this.timers = [];
+    this.changed.clear();
+  }
+
+  /**
+   * Call me when a point is STORED, with whose it was.
+   *
+   * The one reason this exists: a `casa:ios` point never passes through Home
+   * Assistant, so it produces no state event and nothing downstream has any way
+   * to know it happened. An open Map tab was finding out on its 20-second poll.
+   * See src/nudge.ts for what the server does with this and for why widening
+   * the member role's `allow_domains` was the wrong fix.
+   *
+   * SOURCE-BLIND ON PURPOSE. It fires for the Home-Assistant-sourced path too,
+   * even though that path already generates a `person.*` frame for most roles —
+   * because `device_tracker.*` is NOT visible to `member`, so the dog's dot was
+   * in exactly the same position as the collector's. One signal for the one
+   * fact ("this person's trail moved"), rather than three code paths deciding
+   * separately who gets told.
+   *
+   * It is a notification and not data: it carries a key, never a position, so a
+   * listener cannot accidentally become a second, unfiltered read path.
+   *
+   * Returns its own unsubscribe, like `ha.onState`.
+   */
+  onChange(fn: (person: string) => void): () => void {
+    this.changed.add(fn);
+    return () => { this.changed.delete(fn); };
+  }
+
+  /** Fire the listeners. A throwing listener must NEVER cost a stored point —
+   *  ingest() has already committed by the time this runs, and the whole reason
+   *  the collector has a server-side door is that points are the payload. */
+  private announce(person: string): void {
+    /*
+     * SILENT DURING THE ONE-TIME IMPORT. The backfill walks ten days of
+     * recorder rows through ingest() in a tight loop; announcing each one would
+     * tell an open tab to re-read the map for the whole of a boot. The live
+     * points held behind it are NOT suppressed — `drainQueue()` clears this
+     * flag before it replays them, so they announce as the live fixes they are.
+     */
+    if (this.backfilling) return;
+    for (const fn of this.changed) {
+      try { fn(person); } catch { /* a diagnostic listener, not the write path */ }
+    }
   }
 
   list(): PersonConfig[] {
@@ -1665,10 +1778,15 @@ export class People {
       // free instead of a duplicate trail.
       const res = this.db.prepare(
         `INSERT OR IGNORE INTO location_points
-           (person, ts, lat, lon, accuracy, speed, course, battery, place_id, source)
-         VALUES (?,?,?,?,?,?,?,?,?,?)`,
+           (person, ts, lat, lon, accuracy, speed, course, battery, place_id, source, trigger)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
       ).run(p.person, ts, p.lat, p.lon, p.accuracy ?? null, p.speed ?? null,
-        p.course ?? null, p.battery ?? null, placeId, p.source);
+        p.course ?? null, p.battery ?? null, placeId, p.source,
+        /* OR IGNORE means a replayed point keeps the trigger it was first
+           stored with. That is the right way round: the first delivery is the
+           one that happened, and a re-send must not be able to rewrite
+           provenance. */
+        typeof p.trigger === 'string' && p.trigger !== '' ? p.trigger : null);
       /*
        * Derivation runs whether or not the row was new.
        *
@@ -1686,7 +1804,13 @@ export class People {
       return res.changes > 0;
     });
     const stored = this.commit(apply);
-    if (stored) this.pushToHa(p);
+    if (stored) {
+      this.pushToHa(p);
+      /* AFTER the commit and after the HA mirror, so a listener can never be
+         the reason a point is not in the table. `announce` swallows throws for
+         the same reason. */
+      this.announce(p.person);
+    }
     return stored
       ? { stored: true, place_id: placeId }
       : { stored: false, place_id: placeId, reason: 'duplicate' };
@@ -2484,6 +2608,47 @@ export class People {
     return (this.db.prepare(
       'SELECT ts,lat,lon,accuracy FROM location_points WHERE person=? ORDER BY ts DESC LIMIT 1',
     ).get(person) as TrackPoint | undefined) ?? null;
+  }
+
+  /**
+   * WHAT WOKE THE PHONE, counted over a window, per person.
+   *
+   * The whole reason the column exists. "All slc" and "mostly burst" are two
+   * different bugs with two different fixes, and before this the only evidence
+   * was the size of the holes in the trail — which cannot tell a burst whose
+   * live updates were duty-cycled from no burst at all sitting on the spine's
+   * ~300 s floor.
+   *
+   * READ-ONLY, and nothing else in this class calls it. It is a counter for a
+   * diagnostics page; the trail, the places and the visit machine do not know
+   * the column is there.
+   *
+   * Windowed on the point's OWN timestamp, not on when it was received: a
+   * phone draining yesterday's backlog is reporting about yesterday, and
+   * counting it as today's cadence would be the same lie as stamping a
+   * backfilled point `now`. An `untagged` row is either the
+   * Home-Assistant-sourced path, which never sets a trigger, or a build from
+   * before the field existed.
+   */
+  triggers(windowMs = 86_400_000, nowMs = Date.now()): TriggerSummary {
+    const since = nowMs - windowMs;
+    const rows = this.db.prepare(
+      `SELECT person, trigger AS trg, COUNT(*) AS n FROM location_points
+        WHERE ts >= ? AND ts <= ? GROUP BY person, trigger`,
+    ).all(since, nowMs) as Array<{ person: string; trg: string | null; n: number }>;
+    const byPerson = new Map<string, TriggerBreakdown>();
+    for (const r of rows) {
+      const cur = byPerson.get(r.person)
+        ?? { since_ms: since, total: 0, untagged: 0, triggers: [] };
+      cur.total += r.n;
+      if (r.trg === null || r.trg === '') cur.untagged += r.n;
+      else cur.triggers.push({ trigger: r.trg, count: r.n });
+      byPerson.set(r.person, cur);
+    }
+    for (const b of byPerson.values()) {
+      b.triggers.sort((a, c) => c.count - a.count || a.trigger.localeCompare(c.trigger));
+    }
+    return { since_ms: since, people: Object.fromEntries(byPerson) };
   }
 
   stats(): { points: number; visits: number; oldest_ms: number | null; backfilled: boolean } {

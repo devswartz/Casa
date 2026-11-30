@@ -6,14 +6,14 @@
  * it renders whatever /api/v1/rooms returns, so the curated list and the
  * policy decide what exists, never this file.
  */
-import { hueOf, svg } from './icons.js?v=21';
-import { labDetailHtml, labOverviewHtml } from './lab-view.js?v=21';
-import { cameraDetailHtml, camerasHtml, liveHtml, olderHtml, playerHtml } from './cameras-view.js?v=21';
-import { SPEEDS, clockOf } from './timeline-view.js?v=21';
-import { moneyCategoryHtml, moneyHtml, moneyLockedHtml } from './money-view.js?v=21';
-import { appDetailHtml, appsHtml } from './apps-view.js?v=21';
-import { detailHtml } from './thing-view.js?v=21';
-import { createMapTab, standDownIfRevoked } from './map-view.js?v=21';
+import { hueOf, svg } from './icons.js?v=22';
+import { labDetailHtml, labOverviewHtml } from './lab-view.js?v=22';
+import { cameraDetailHtml, camerasHtml, liveHtml, olderHtml, playerHtml } from './cameras-view.js?v=22';
+import { SPEEDS, clockOf } from './timeline-view.js?v=22';
+import { moneyCategoryHtml, moneyHtml, moneyLockedHtml } from './money-view.js?v=22';
+import { appDetailHtml, appsHtml } from './apps-view.js?v=22';
+import { detailHtml } from './thing-view.js?v=22';
+import { createMapTab, standDownIfRevoked } from './map-view.js?v=22';
 
 const S = { me: null, data: null, states: new Map(), ws: null, view: 'home', route: 'home' };
 
@@ -573,6 +573,14 @@ function openStream() {
     // A person or a tracker moving is People's cue to re-read itself at once,
     // rather than waiting out the rest of its 20-second poll.
     if (m.type === 'state') MAP.onState(m.state.entity_id);
+    // ...and casa's OWN push, for the points Home Assistant never sees: the
+    // iOS collector writes straight into casa's store, so a drive produced no
+    // state event of any kind and the dot only moved on the timer. The frame
+    // carries the person keys this viewer is allowed to see and nothing else.
+    // See src/nudge.ts. An unknown `type` is ignored by everything above it,
+    // which is what lets a phone running a cached copy of this file keep
+    // working.
+    if (m.type === 'people') MAP.onPush(m.keys);
     // Coalesce: HA can burst a dozen changes when a scene runs.
     clearTimeout(pending);
     pending = setTimeout(() => { if (S.view === 'home') renderHome(); }, 120);

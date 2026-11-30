@@ -16,6 +16,7 @@ import { Chat } from './chat.js';
 import { People, loadPeople } from './people.js';
 import { CRED_PREFIX, DeviceCreds, denyScoped, devicePrincipal } from './devicecreds.js';
 import { serveStatic } from './static.js';
+import { MapNudge, fanOut } from './nudge.js';
 
 const policy = loadPolicy();
 const users = loadUsers();
@@ -660,6 +661,39 @@ ha.onState((state: HaState) => {
   }
 });
 
+/* ---- casa's own push: a point landed -------------------------------------
+ *
+ * The stream above carries Home Assistant states and nothing else, so a
+ * `casa:ios` point — which never passes through HA at all — moved no dot until
+ * the browser's 20-second poll came round. During a drive that is the whole
+ * feature. See src/nudge.ts for the two holes this closes and for why widening
+ * `device_tracker` into the member role's `allow_domains` was rejected as the
+ * fix.
+ *
+ * COALESCED, so a phone draining its 200-point backlog is one frame and a drive
+ * at a 10-second cadence is about six a minute. FILTERED to exactly what
+ * `maySeePerson()` already permits, read fresh on every flush from the live
+ * policy and the live roster rather than cached per socket — a membership
+ * snapshot taken at connect time is a stale authorization decision, which is
+ * the one kind this app does not keep.
+ *
+ * It carries person KEYS a viewer could already read from /api/v1/people, and
+ * no positions: this is a "look again", not a second read path.
+ */
+const nudge = new MapNudge();
+nudge.onFlush((keys) => {
+  const sent = fanOut(keys, clients, {
+    ready: (c) => c.socket.readyState === 1,
+    viewer: (c) => ({
+      surfaceAllowed: canSurface(policy, c.principal.role, 'people').allow,
+      visible: people.visibleTo(c.principal.role).map((x) => x.key),
+    }),
+    send: (c, frame) => c.socket.send(JSON.stringify(frame)),
+  });
+  app.log.debug({ keys, clients: clients.size, sent }, 'map nudge');
+});
+people.onChange((person) => nudge.touch(person));
+
 app.server.on('upgrade', async (request, socket, head) => {
   const url = request.url ?? '';
   if (!url.startsWith('/api/v1/stream')) {
@@ -703,6 +737,9 @@ app.server.on('upgrade', async (request, socket, head) => {
 
 const shutdown = async () => {
   app.log.info('shutting down');
+  /* Before people.stop(): a flush firing into closing sockets is noise, and the
+     browser's poll is the floor under all of this anyway. */
+  nudge.stop();
   people.stop();
   ha.stop();
   for (const c of clients) c.socket.close();

@@ -9,7 +9,8 @@ import type { Push } from './push.js';
 import type { Chat } from './chat.js';
 import { frigate, jellyfin, prometheus, proxyBytes, proxyRange, proxyStream, sure } from './upstreams.js';
 import { footageDay, footageDays, knownCamera, previewUrl, validDay } from './footage.js';
-import { PANEL_SURFACE, labDetail, labOverview, panelNeedsProm } from './lab.js';
+import { PANEL_SURFACE, labDetail, labOverview, panelNeedsProm, type LabContext } from './lab.js';
+import { DeviceEnvelopes, collectorReport, parseEnvelope } from './collector.js';
 import { moneyOverview } from './money.js';
 import { appDetail, appsOverview } from './apps.js';
 import { signedPath, signedUrl, verify } from './sign.js';
@@ -34,6 +35,10 @@ export interface Deps {
   people: People;
   creds: DeviceCreds;
 }
+
+/** How far back the Lab card's cadence breakdown looks. A day, because the
+ *  question it answers is "what did this morning's commute look like". */
+const TRIGGER_WINDOW_MS = 86_400_000;
 
 /** Reads are denied as 404 so a refusal never confirms that something exists. */
 const notFound = (reply: any) => reply.code(404).send({ error: 'not_found' });
@@ -91,7 +96,40 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
    */
   const ingestLimit = new IngestLimiter();
   const refusedFixes = new RejectedFixes();
+  /*
+   * ...and a THIRD, added 2026-11-30: what the phone said about itself.
+   *
+   * The `device` envelope on an ingest batch was read by nothing, which is why
+   * a morning's drive that came back as a point every few minutes could only be
+   * diagnosed by arithmetic over the gaps — and gap arithmetic cannot tell "the
+   * burst never ran" from "the burst ran and its points were refused". It is
+   * DIAGNOSTIC ONLY and no authorization decision reads it; see src/collector.ts
+   * for the four rules that govern it.
+   */
+  const envelopes = new DeviceEnvelopes();
   const who = (req: any) => req.principal as Principal;
+
+  /**
+   * The non-Prometheus facts the Lab panels read out of this running server.
+   *
+   * Built per request rather than held: these are live counters, and a Lab page
+   * showing a cached collector state is the same lie as a frozen "12 min ago".
+   */
+  const labContext = (): LabContext => ({
+    collector: collectorReport({
+      roster: people.list().map((c) => ({ key: c.key, name: c.name, casa: collectsForCasa(c) })),
+      rows: envelopes.all(),
+      /* The last day's cadence, read from the one table that has it. This is
+         the number that settles "duty-cycled burst" against "no burst at all",
+         which gap arithmetic cannot. */
+      triggers: people.triggers(TRIGGER_WINDOW_MS).people,
+      /* One knob, not two. `locationStaleSec` is the house's answer to "how long
+         before silence is worth mentioning"; the collector asks it of the app
+         rather than of the position, which is a different question with no
+         reason to have a different number until one shows up. */
+      quietMs: env.locationStaleSec * 1000,
+    }),
+  });
 
   const gate = (req: any, reply: any, surface: string): Principal | null => {
     const p = who(req);
@@ -462,6 +500,7 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
     const out = await labOverview(
       (surface) => canSurface(policy, p.role, surface).allow,
       { prometheus: prometheus.enabled() },
+      labContext(),
     );
     return { ...out, actions };
   });
@@ -545,7 +584,7 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
     if (!p) return;
     // Most panels are Prometheus-backed; the ones that are not still answer.
     if (!prometheus.enabled() && panelNeedsProm(req.params.panel)) return notFound(reply);
-    const d = await labDetail(req.params.panel);
+    const d = await labDetail(req.params.panel, labContext());
     // An unknown panel is a 404 like any other unknown thing, so probing the
     // catalogue tells you nothing you could not already see in the overview.
     if (!d) return notFound(reply);
@@ -1549,6 +1588,28 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
   const ingestNum = (v: unknown): number | null =>
     v === undefined || v === null || v === '' || !Number.isFinite(Number(v)) ? null : Number(v);
 
+  /**
+   * WHAT WOKE THE PHONE for this fix: 'burst', 'slc', 'place', or null.
+   *
+   * Same three rules as the device envelope, for the same reasons. An
+   * UNRECOGNISED string is stored as itself rather than flattened — a trigger a
+   * newer build invented must show up as a word, not as a hole, or the next
+   * cadence question is unanswerable for exactly as long as this server is
+   * older than the app. A non-string is null: a number or an object is not a
+   * trigger, and coercing one would put `[object Object]` in a column meant to
+   * be grouped by. Length-capped because this lands on EVERY row, so an app
+   * sending a paragraph would grow the table rather than a single ledger entry.
+   *
+   * It never fails an ingest and it never drops a point: a bad trigger costs
+   * its own value and nothing else.
+   */
+  const INGEST_TRIGGER_MAX = 32;
+  const ingestTrigger = (v: unknown): string | null => {
+    if (typeof v !== 'string') return null;
+    const t = v.trim();
+    return t === '' ? null : t.slice(0, INGEST_TRIGGER_MAX);
+  };
+
   app.post<{ Body: any }>('/api/v1/ingest/location', async (req, reply) => {
     /*
      * TWO KINDS OF CALLER, ONE IDENTITY RULE.
@@ -1697,6 +1758,13 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
         course: ingestNum(pt?.course),
         battery: ingestNum(pt?.battery) === null ? null : Math.round(Number(pt.battery)),
         source: 'casa:ios',
+        /* PROVENANCE, NOT INPUT. It is written to the row and counted on the
+           Lab card; nothing upstream of here or downstream of the INSERT reads
+           it. In particular it is NOT part of the plausibility check above and
+           not part of the throttle inside `people.ingest()` — the day a
+           trigger changes what gets kept, the measurement is perturbing the
+           thing it is measuring. */
+        trigger: ingestTrigger(pt?.trigger),
       });
       // Only a point that is now IN the store becomes the next predecessor.
       // A throttled fix is a real reading that was simply not worth a row, so
@@ -1728,6 +1796,26 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
      */
     for (const r of results) refusedFixes.note(me.key, r.reason ?? '');
     const refused = results.filter((r) => isIngestFault(r.reason)).length;
+    /*
+     * AND WHAT THE PHONE SAID ABOUT ITSELF — recorded here, AFTER every point
+     * has been offered to the store.
+     *
+     * The order is the requirement, not a preference: the points are the
+     * payload and this is a footnote on them, so a batch whose envelope is
+     * garbage must still store its trail. `parseEnvelope` cannot throw and
+     * answers null for anything that is not an object — which is also the
+     * ordinary case for the Home-Assistant-sourced path, where there is no
+     * envelope at all and nothing here does anything. The try/catch is the
+     * belt to that braces: nothing about a diagnostic may ever cost a fix.
+     *
+     * Keyed by the CREDENTIAL, not by the body: `p.sub` for the collector and
+     * the session's device for a browser. A `device` field in the payload would
+     * be a client naming itself, which is the same non-provenance as the body's
+     * `person` field two screens up.
+     */
+    try {
+      envelopes.note(me.key, scoped ? p.sub : p.device ?? null, parseEnvelope(body.device), now);
+    } catch { /* unreachable by construction; see src/collector.ts rule 2 */ }
     /*
      * Routine ingest is NOT audited.
      *
