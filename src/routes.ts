@@ -12,7 +12,7 @@ import { footageDay, footageDays, knownCamera, previewUrl, validDay } from './fo
 import { PANEL_SURFACE, labDetail, labOverview, panelNeedsProm, type LabContext } from './lab.js';
 import { DeviceEnvelopes, collectorReport, parseEnvelope } from './collector.js';
 import { moneyOverview } from './money.js';
-import { appDetail, appsOverview } from './apps.js';
+import { appDetail, appsAvailable, appsOverview } from './apps.js';
 import { signedPath, signedUrl, verify } from './sign.js';
 import { climateDetail, vacuumDetail } from './thing.js';
 import { archiveClips, archiveDays, archivePath, sendArchiveFile, thumbPath, warmThumbs } from './archive.js';
@@ -599,13 +599,19 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
   app.get('/api/v1/apps', async (req, reply) => {
     const p = gate(req, reply, 'apps');
     if (!p) return;
-    if (!prometheus.enabled()) return { apps: [], generated: Date.now() };
+    // Not merely "no Prometheus": a fixture-mode instance (the reviewer demo)
+    // never answers here, because Notivelo's page names its real users.
+    if (!appsAvailable()) return { apps: [], generated: Date.now() };
     return appsOverview();
   });
 
   app.get<{ Params: { app: string } }>('/api/v1/apps/:app', async (req, reply) => {
     const p = gate(req, reply, 'apps');
     if (!p) return;
+    // The detail had no such check, and on an instance without Prometheus it
+    // answered a 500 from a fetch to a relative URL. A 404, like the overview's
+    // empty list, and never real data on the demo.
+    if (!appsAvailable()) return notFound(reply);
     const d = await appDetail(req.params.app);
     if (!d) return notFound(reply);
     return d;

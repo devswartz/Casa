@@ -17,10 +17,10 @@ import { env } from './config.js';
 const TIMEOUT = 12_000;
 
 export interface Point { t: number; v: number }
-type State = 'ok' | 'warn' | 'bad' | 'idle';
+export type State = 'ok' | 'warn' | 'bad' | 'idle';
 
 interface Stat { label: string; value: string; unit?: string; sub?: string; state?: State }
-interface Chart { label: string; unit: string; points: Point[]; state?: State }
+interface Chart { label: string; unit: string; points: Point[]; state?: State; mean?: number }
 interface Row { name: string; value: string; sub?: string; pct?: number; state?: State; head?: boolean }
 
 export interface AppCard {
@@ -31,11 +31,34 @@ export interface AppCard {
 export interface AppDetail {
   key: string; title: string; subtitle?: string;
   stats: Stat[]; charts: Chart[]; rows: Row[]; note?: string;
+  /** Set by apps whose page has more shape than tiles, charts and rows. */
+  notivelo?: NotiveloView;
+}
+
+/**
+ * Whether the Apps surface may answer at all.
+ *
+ * The reviewer demo (demo.devswartz.com) runs this same image on the LAN.
+ * What keeps real Notivelo users' names off it today is that its env has no
+ * CASA_PROMETHEUS_URL — absence, like every other upstream. This adds the
+ * belt to those braces: a fixture-mode instance serves an invented house, and
+ * an invented house has no apps, so Apps refuses in fixture mode even if a
+ * Prometheus URL is ever added to `.env.demo` for some other panel.
+ */
+export function appsAvailableFor(lookup: (k: string) => string | undefined): boolean {
+  if ((lookup('CASA_FIXTURE_FILE') ?? '') !== '') return false;
+  return (lookup('CASA_PROMETHEUS_URL') ?? '').trim() !== '';
+}
+
+export function appsAvailable(): boolean {
+  return appsAvailableFor((k) => (k === 'CASA_FIXTURE_FILE' ? env.fixtureFile
+    : k === 'CASA_PROMETHEUS_URL' ? env.prometheusUrl : undefined));
 }
 
 // --------------------------------------------------------------- plumbing ---
 
-interface Sample { metric: Record<string, string>; value: [number, string] }
+export interface Sample { metric: Record<string, string>; value: [number, string] }
+export interface Series { metric: Record<string, string>; points: Point[] }
 
 async function instant(query: string): Promise<Sample[]> {
   const res = await fetch(
@@ -47,27 +70,42 @@ async function instant(query: string): Promise<Sample[]> {
   return d.data?.result ?? [];
 }
 
-async function range(query: string, hours: number, step: number): Promise<Point[]> {
+async function rangeAll(query: string, seconds: number, step: number): Promise<Series[]> {
   const end = Math.floor(Date.now() / 1000);
   const res = await fetch(
     `${env.prometheusUrl}/api/v1/query_range?query=${encodeURIComponent(query)}`
-      + `&start=${end - hours * 3600}&end=${end}&step=${step}`,
+      + `&start=${end - seconds}&end=${end}&step=${step}`,
     { signal: AbortSignal.timeout(TIMEOUT) },
   );
   if (!res.ok) throw new Error(`prometheus ${res.status}`);
-  const d = (await res.json()) as { data?: { result?: { values?: [number, string][] }[] } };
-  return (d.data?.result?.[0]?.values ?? [])
-    .map(([t, v]) => ({ t, v: Number(v) }))
-    .filter((p) => Number.isFinite(p.v));
+  const d = (await res.json()) as {
+    data?: { result?: { metric?: Record<string, string>; values?: [number, string][] }[] };
+  };
+  return (d.data?.result ?? []).map((r) => ({
+    metric: r.metric ?? {},
+    points: (r.values ?? []).map(([t, v]) => ({ t, v: Number(v) })).filter((p) => Number.isFinite(p.v)),
+  }));
 }
+
+async function range(query: string, hours: number, step: number): Promise<Point[]> {
+  return (await rangeAll(query, hours * 3600, step))[0]?.points ?? [];
+}
+
+/** A query that failed is an Error value, never an empty result. */
+export type Got<T> = T | Error;
+const settle = <T>(p: Promise<T>): Promise<Got<T>> =>
+  p.catch((e: unknown) => (e instanceof Error ? e : new Error(String(e))));
+const failed = (...xs: unknown[]): Error | undefined =>
+  xs.find((x): x is Error => x instanceof Error);
 
 /**
  * Most Notivelo series are published once per environment. One query, indexed
  * by whichever label distinguishes the copies, beats a round trip per value.
  */
-async function byLabel(query: string, label = 'env'): Promise<Map<string, number>> {
+function index(rows: Got<Sample[]>, label = 'env'): Map<string, number> {
   const out = new Map<string, number>();
-  for (const s of await instant(query)) {
+  if (rows instanceof Error) return out;
+  for (const s of rows) {
     const k = s.metric[label];
     const v = Number(s.value[1]);
     if (k && Number.isFinite(v)) out.set(k, v);
@@ -76,20 +114,29 @@ async function byLabel(query: string, label = 'env'): Promise<Map<string, number
 }
 
 /** Two labels at once, keyed "a|b" — `notivelo_tasks{env,status}` and friends. */
-async function byPair(query: string, a: string, b: string): Promise<Map<string, number>> {
+function index2(rows: Got<Sample[]>, a: string, b: string): Map<string, number> {
   const out = new Map<string, number>();
-  for (const s of await instant(query)) {
+  if (rows instanceof Error) return out;
+  for (const s of rows) {
     const v = Number(s.value[1]);
     if (Number.isFinite(v)) out.set(`${s.metric[a]}|${s.metric[b]}`, v);
   }
   return out;
 }
 
+const first = (rows: Got<Sample[]>): number | null => {
+  if (rows instanceof Error || !rows.length) return null;
+  const v = Number(rows[0]!.value[1]);
+  return Number.isFinite(v) ? v : null;
+};
+
 // ----------------------------------------------------------------- format ---
 
 const n0 = (v: number) => Math.round(v).toLocaleString('en-US');
 const n1 = (v: number) => (Math.round(v * 10) / 10).toFixed(1);
 const dash = '—';
+/** A count that may be missing: a dash, never a zero standing in for "unknown". */
+const c0 = (v: number | null | undefined) => (v == null ? dash : n0(v));
 
 function bytes(v: number): string {
   if (v >= 1e9) return `${(v / 1e9).toFixed(2)} GB`;
@@ -98,7 +145,7 @@ function bytes(v: number): string {
   return `${Math.round(v)} B`;
 }
 
-function dur(sec: number): string {
+export function dur(sec: number): string {
   const d = Math.floor(sec / 86400);
   const h = Math.floor((sec % 86400) / 3600);
   if (d >= 1) return `${d}d ${h}h`;
@@ -107,12 +154,20 @@ function dur(sec: number): string {
 }
 
 /** "3 days ago" reads better than a timestamp for anything that should be recent. */
-function ago(epoch: number): string {
-  const s = Date.now() / 1000 - epoch;
+export function ago(epoch: number, now = Date.now() / 1000): string {
+  const s = now - epoch;
   if (s < 90) return 'just now';
   if (s < 5400) return `${Math.round(s / 60)} min ago`;
   if (s < 172800) return `${Math.round(s / 3600)}h ago`;
   return `${Math.round(s / 86400)}d ago`;
+}
+
+/** Availability as people quote it: never rounded UP to 100. */
+export function pct(ratio: number): string {
+  const p = ratio * 100;
+  if (p >= 100) return '100';
+  if (p >= 99.9) return (Math.floor(p * 100) / 100).toFixed(2);
+  return (Math.floor(p * 10) / 10).toFixed(1);
 }
 
 const level = (v: number | null, warn: number, bad: number): State =>
@@ -125,177 +180,634 @@ function thin(points: Point[], want = 40): number[] {
     Math.round((points[Math.floor(i * step)]?.v ?? 0) * 100) / 100);
 }
 
-// --------------------------------------------------------------- Notivelo ---
+// ------------------------------------------------------------- local time ---
+
+/** The house's calendar day, hour and weekday (0 = Monday) for an instant. */
+export function localParts(epoch: number, tz: string): { day: string; hour: number; dow: number } {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: tz, hour12: false, weekday: 'short',
+    year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit',
+  }).formatToParts(new Date(epoch * 1000));
+  const p = (t: string) => parts.find((x) => x.type === t)?.value ?? '';
+  const dow = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].indexOf(p('weekday'));
+  return { day: `${p('year')}-${p('month')}-${p('day')}`, hour: Number(p('hour')) % 24, dow };
+}
+
+/** The last `n` calendar days ending today, oldest first, as YYYY-MM-DD. */
+export function lastDays(now: number, tz: string, n: number): string[] {
+  const [y, m, d] = localParts(now, tz).day.split('-').map(Number) as [number, number, number];
+  return Array.from({ length: n }, (_, i) =>
+    new Date(Date.UTC(y, m - 1, d - (n - 1 - i))).toISOString().slice(0, 10));
+}
+
+const shortDate = (epoch: number, tz: string) =>
+  new Intl.DateTimeFormat('en-US', { timeZone: tz, month: 'short', day: 'numeric' })
+    .format(new Date(epoch * 1000));
+
+// ================================================================ Notivelo ===
+//
+// The page is in Devon's order: who is using it, whether it is up, whether it
+// has room. Everything per-environment and every deeper metric sits in a
+// collapsed "more" section that opens itself when one of those things is the
+// reason the page is not green.
+//
+// The rule that shapes all of it: a source that did not answer is shown as
+// "unavailable" with the reason, never as 0. "0 active users" from a dead
+// exporter is exactly the confident wrong number this house does not want.
+
+export interface Person {
+  name: string;
+  /** "3h ago", or "no edits yet" */
+  last: string;
+  sub: string;
+  /** Edits per day, oldest first, aligned with `UsersBlock.days`. Null = no history. */
+  days: number[] | null;
+  /** Which "active" window this person falls in — the same windows as the counts. */
+  when: 'today' | 'week' | 'month' | 'older' | 'never';
+  state: State;
+  isNew: boolean;
+}
+
+export interface UsersBlock {
+  error?: string;
+  active?: { day: number; week: number; month: number };
+  total?: number;
+  signups?: { week: number; month: number };
+  people?: Person[];
+  /** Local day keys for the per-person strips. */
+  days?: string[];
+  /** 7 rows (Mon..Sun) × 24 hours of edit moments, last 30 days, all users. */
+  heat?: number[][] | null;
+  /** Why the history parts are missing, when only they are. */
+  historyError?: string;
+  historySince?: string;
+}
+
+export interface UptimeWindow { label: string; pct: string | null; down: string | null; partial?: string; state: State }
+export interface UptimeBlock {
+  error?: string;
+  /** Production from the internet, right now. */
+  up?: boolean;
+  /** Production's own health check on CT115, right now; null when unknown. */
+  local?: boolean | null;
+  windows?: UptimeWindow[];
+  /** One cell per local day, oldest first, last 30 days. */
+  strip?: { day: string; pct: number | null; state: State }[];
+  lastOutage?: string | null;
+  /** Production's own health check over the last day (0..1), null when unknown. Separates
+   *  "the app was down" from "the tunnel or the connection was". */
+  localDay?: number | null;
+}
+
+export interface Meter { label: string; pct: number; value: string; sub: string; state: State }
+export interface CapacityBlock { error?: string; meters?: Meter[] }
+
+export interface Fault { text: string; state: State; /** opens the "more" section */ detail: boolean }
+
+export interface NotiveloView {
+  users: UsersBlock;
+  uptime: UptimeBlock;
+  capacity: CapacityBlock;
+  faults: Fault[];
+  /** Whether "more" starts open: true only when a fault lives in there. */
+  open: boolean;
+}
+
+/** The prod copy of the public probe. Matched by label, never by hostname. */
+const PUBLIC_PROD = 'probe_success{probe="public",instance!~".*staging.*"}';
+/** CT115 as the Proxmox exporter names it. */
+const GUEST = 'lxc/115';
+const WINDOWS: [string, number][] = [['24 hours', 86400], ['7 days', 7 * 86400], ['30 days', 30 * 86400]];
+
+/**
+ * A user's activity history, recovered from Prometheus.
+ *
+ * The exporter publishes each user's most recent edit as a timestamp. Read
+ * back over a range, every distinct value is a real moment that user did
+ * something — at the resolution of the range step (5 min), since several
+ * edits inside one step collapse into the latest.
+ */
+export function moments(points: Point[], since: number): number[] {
+  return [...new Set(points.map((p) => p.v))].filter((v) => v >= since).sort((a, b) => a - b);
+}
+
+/** Moments per local day, aligned with `days`. */
+export function perDay(ms: number[], days: string[], tz: string): number[] {
+  const at = new Map(days.map((d, i) => [d, i]));
+  const out = days.map(() => 0);
+  for (const m of ms) {
+    const i = at.get(localParts(m, tz).day);
+    if (i != null) out[i]! += 1;
+  }
+  return out;
+}
+
+/** Moments by weekday × local hour. */
+export function heatmap(ms: number[], tz: string): number[][] {
+  const out = Array.from({ length: 7 }, () => Array.from({ length: 24 }, () => 0));
+  for (const m of ms) {
+    const { dow, hour } = localParts(m, tz);
+    if (dow >= 0) out[dow]![hour]! += 1;
+  }
+  return out;
+}
+
+/** Display name from the exporter's `user` label. Never an email. */
+export function displayName(label: string | undefined): string {
+  const s = (label ?? '').trim();
+  if (!s) return 'Unnamed user';
+  return s.includes('@') ? s.slice(0, s.indexOf('@')) : s;
+}
+
+export interface UsersInput {
+  now: number; tz: string;
+  /** notivelo_active_users{env="prod"} */
+  active: Got<Sample[]>;
+  /** notivelo_users_total{env="prod"} */
+  total: Got<Sample[]>;
+  /** notivelo_user_created_seconds{env="prod"} */
+  created: Got<Sample[]>;
+  /** notivelo_user_last_active_seconds{env="prod"} */
+  lastActive: Got<Sample[]>;
+  /** notivelo_user_activity_7d{env="prod"} */
+  events7d: Got<Sample[]>;
+  /** notivelo_collector_up{env="prod"} */
+  collectors: Got<Sample[]>;
+  /** notivelo_user_last_active_seconds{env="prod"} over 30 days */
+  history: Got<Series[]>;
+}
+
+export function buildUsers(i: UsersInput): UsersBlock {
+  const bad = failed(i.active, i.total, i.created, i.lastActive, i.events7d, i.collectors);
+  if (bad) return { error: `Prometheus did not answer (${bad.message})` };
+  const sqlite = (i.collectors as Sample[]).find((s) => s.metric.collector === 'sqlite');
+  if (!sqlite) return { error: 'The Notivelo exporter is not reporting — no word from its database collector' };
+  if (Number(sqlite.value[1]) !== 1) return { error: "The exporter cannot read production's database" };
+
+  const win = index(i.active, 'window');
+  const total = first(i.total);
+  if (total == null || !['24h', '7d', '30d'].every((w) => win.has(w))) {
+    return { error: 'The exporter answered without user counts' };
+  }
+
+  // People: everyone with an account, keyed by name. The service account is
+  // already excluded by the exporter (NOTIVELO_SERVICE_ACCOUNTS).
+  const byName = new Map<string, { created?: number; last?: number; ev?: number }>();
+  const put = (rows: Sample[], k: 'created' | 'last' | 'ev') => {
+    for (const s of rows) {
+      const v = Number(s.value[1]);
+      if (!Number.isFinite(v)) continue;
+      const n = displayName(s.metric.user);
+      byName.set(n, { ...byName.get(n), [k]: v });
+    }
+  };
+  put(i.created as Sample[], 'created');
+  put(i.lastActive as Sample[], 'last');
+  put(i.events7d as Sample[], 'ev');
+  if (byName.size === 0 && total > 0) {
+    return { error: `The exporter reports ${n0(total)} users but listed none of them` };
+  }
+
+  const now = i.now;
+  const days = lastDays(now, i.tz, 14);
+  const since30 = now - 30 * 86400;
+  let heat: number[][] | null = null;
+  let historyError: string | undefined;
+  let historySince: string | undefined;
+  const hist = new Map<string, number[]>();
+  if (i.history instanceof Error) {
+    historyError = `Activity history unavailable (${i.history.message})`;
+  } else {
+    const all: number[] = [];
+    let earliest = Infinity;
+    for (const s of i.history) {
+      const ms = moments(s.points, since30);
+      const n = displayName(s.metric.user);
+      hist.set(n, [...(hist.get(n) ?? []), ...ms]);
+      all.push(...ms);
+      if (s.points[0]) earliest = Math.min(earliest, s.points[0].t);
+    }
+    heat = heatmap(all, i.tz);
+    if (earliest > since30 + 86400 && Number.isFinite(earliest)) historySince = shortDate(earliest, i.tz);
+  }
+
+  // Most recently active first; people who have never edited anything last.
+  const ordered = [...byName.entries()].sort(([an, a], [bn, b]) =>
+    (b.last ?? -1) - (a.last ?? -1) || an.localeCompare(bn));
+  const people: Person[] = ordered.map(([name, u]) => {
+    const age = u.last == null ? Infinity : now - u.last;
+    const bits = [
+      u.ev != null ? `${n0(u.ev)} edit${u.ev === 1 ? '' : 's'} this week` : null,
+      u.created != null ? `joined ${shortDate(u.created, i.tz)}` : null,
+    ].filter(Boolean);
+    return {
+      name,
+      last: u.last == null ? 'no edits yet' : ago(u.last, now),
+      sub: bits.join(' · '),
+      days: i.history instanceof Error ? null : perDay(hist.get(name) ?? [], days, i.tz),
+      when: age < 86400 ? 'today' : age < 7 * 86400 ? 'week' : age < 30 * 86400 ? 'month'
+        : u.last == null ? 'never' : 'older',
+      state: age < 7 * 86400 ? 'ok' : 'idle',
+      isNew: u.created != null && now - u.created < 7 * 86400,
+    };
+  });
+
+  const createdAt = [...byName.values()].map((u) => u.created).filter((v): v is number => v != null);
+  return {
+    active: { day: win.get('24h')!, week: win.get('7d')!, month: win.get('30d')! },
+    total,
+    signups: {
+      week: createdAt.filter((c) => now - c < 7 * 86400).length,
+      month: createdAt.filter((c) => now - c < 30 * 86400).length,
+    },
+    people, days, heat, historyError, historySince,
+  };
+}
+
+export interface UptimeInput {
+  now: number; tz: string;
+  /** PUBLIC_PROD, instant */
+  probe: Got<Sample[]>;
+  /** notivelo_health_ok{env="prod"} */
+  local: Got<Sample[]>;
+  /** avg_over_time(notivelo_health_ok{env="prod"}[24h]) — the app's own view, from CT115 */
+  local24?: Got<Sample[]>;
+  /** avg_over_time(PUBLIC_PROD[w]) per window, in WINDOWS order */
+  ratios: Got<Sample[]>[];
+  /** avg_over_time(PUBLIC_PROD[5m]) over 30 days at a 5-minute step */
+  fine: Got<Series[]>;
+}
+
+const FINE_STEP = 300;
+
+export function buildUptime(i: UptimeInput): UptimeBlock {
+  const bad = failed(i.probe, i.fine, ...i.ratios);
+  if (bad) return { error: `Prometheus did not answer (${bad.message})` };
+  const up = first(i.probe);
+  if (up == null) return { error: 'No public probe result for production — the blackbox probe is not reporting' };
+  const localV = first(i.local instanceof Error ? [] : i.local);
+  const pts = (i.fine as Series[])[0]?.points ?? [];
+
+  const windows: UptimeWindow[] = WINDOWS.map(([label, secs], k) => {
+    const r = first(i.ratios[k] as Sample[]);
+    const inWin = pts.filter((p) => p.t > i.now - secs);
+    const downSec = inWin.reduce((a, p) => a + (1 - p.v) * FINE_STEP, 0);
+    const covered = inWin.length * FINE_STEP;
+    return {
+      label,
+      pct: r == null ? null : pct(r),
+      down: r == null ? null : downSec < 60 ? 'no downtime' : `${dur(downSec)} down`,
+      partial: covered && covered < secs * 0.95 && inWin[0]
+        ? `since ${shortDate(inWin[0].t, i.tz)}` : undefined,
+      state: r == null ? 'idle' : r >= 0.999 ? 'ok' : r >= 0.99 ? 'warn' : 'bad',
+    };
+  });
+
+  // Daily strip. Each fine point is a 5-minute availability; a day is their mean.
+  const days = lastDays(i.now, i.tz, 30);
+  const sum = new Map<string, [number, number]>();
+  for (const p of pts) {
+    const d = localParts(p.t, i.tz).day;
+    const [a, n] = sum.get(d) ?? [0, 0];
+    sum.set(d, [a + p.v, n + 1]);
+  }
+  const strip = days.map((day) => {
+    const s = sum.get(day);
+    const v = s ? s[0] / s[1] : null;
+    return { day, pct: v, state: (v == null ? 'idle' : v >= 0.999 ? 'ok' : v >= 0.99 ? 'warn' : 'bad') as State };
+  });
+
+  // The most recent run of failing 5-minute buckets.
+  let lastOutage: string | null = null;
+  for (let k = pts.length - 1; k >= 0; k -= 1) {
+    if (pts[k]!.v < 1) {
+      let j = k;
+      let down = 0;
+      while (j >= 0 && pts[j]!.v < 1) { down += (1 - pts[j]!.v) * FINE_STEP; j -= 1; }
+      lastOutage = `Last outage ${ago(pts[k]!.t, i.now)}, about ${dur(Math.max(60, down))}`;
+      break;
+    }
+  }
+
+  const l24 = i.local24 == null || i.local24 instanceof Error ? null : first(i.local24);
+  return { up: up === 1, local: localV == null ? null : localV === 1, localDay: l24, windows, strip, lastOutage };
+}
+
+export interface CapacityInput {
+  /** {id=GUEST} for pve_up, pve_cpu_usage_ratio, pve_cpu_usage_limit, pve_memory_*, pve_disk_* */
+  now: Got<Sample[]>;
+  /** max_over_time(pve_cpu_usage_ratio{id=GUEST}[24h]) */
+  cpuPeak: Got<Sample[]>;
+  /** max_over_time(pve_memory_usage_bytes{id=GUEST}[24h]) */
+  memPeak: Got<Sample[]>;
+}
+
+function gib(v: number): string {
+  return v >= 1024 ** 3 ? `${(v / 1024 ** 3).toFixed(1)} GB` : `${Math.round(v / 1024 ** 2)} MB`;
+}
+
+export function buildCapacity(i: CapacityInput): CapacityBlock {
+  const bad = failed(i.now, i.cpuPeak, i.memPeak);
+  if (bad) return { error: `Prometheus did not answer (${bad.message})` };
+  const m = new Map<string, number>();
+  for (const s of i.now as Sample[]) {
+    const v = Number(s.value[1]);
+    if (s.metric.__name__ && Number.isFinite(v)) m.set(s.metric.__name__, v);
+  }
+  const need = ['pve_cpu_usage_ratio', 'pve_memory_usage_bytes', 'pve_memory_size_bytes',
+                'pve_disk_usage_bytes', 'pve_disk_size_bytes'];
+  const missing = need.filter((k) => !m.has(k));
+  if (missing.length) return { error: `The Proxmox exporter has no ${missing.join(', ')} for CT115` };
+  if (m.get('pve_up') === 0) return { error: 'Proxmox reports CT115 as stopped' };
+
+  const cpu = m.get('pve_cpu_usage_ratio')! * 100;
+  const cores = m.get('pve_cpu_usage_limit');
+  const cpuPeak = first(i.cpuPeak);
+  const mem = m.get('pve_memory_usage_bytes')!;
+  const memSize = m.get('pve_memory_size_bytes')!;
+  const memPeak = first(i.memPeak);
+  const disk = m.get('pve_disk_usage_bytes')!;
+  const diskSize = m.get('pve_disk_size_bytes')!;
+  const memPct = memSize ? (mem / memSize) * 100 : 0;
+  const diskPct = diskSize ? (disk / diskSize) * 100 : 0;
+  return {
+    meters: [
+      {
+        label: 'CPU', pct: cpu, value: `${n1(cpu)}%`,
+        sub: [cores ? `of ${n0(cores)} cores` : null,
+              cpuPeak != null ? `peak ${n1(cpuPeak * 100)}% today` : null].filter(Boolean).join(' · '),
+        state: level(cpu, 70, 90),
+      },
+      {
+        label: 'Memory', pct: memPct, value: `${gib(mem)}`,
+        sub: `of ${gib(memSize)} · ${gib(memSize - mem)} free`
+          + (memPeak != null ? ` · peak ${gib(memPeak)}` : ''),
+        state: level(memPct, 80, 90),
+      },
+      {
+        label: 'Disk', pct: diskPct, value: `${gib(disk)}`,
+        sub: `of ${gib(diskSize)} · ${gib(diskSize - disk)} free`,
+        state: level(diskPct, 80, 90),
+      },
+    ],
+  };
+}
+
+export interface FaultInput {
+  users: UsersBlock; uptime: UptimeBlock; capacity: CapacityBlock;
+  health: Map<string, number>;
+  containers: Got<Sample[]>;
+  collectors: Got<Sample[]>;
+  backupAt: number | null;
+  errors24h: number | null;
+  p95: number | null;
+  now: number;
+}
+
+export function faultsOf(i: FaultInput): Fault[] {
+  const out: Fault[] = [];
+  const f = (text: string, state: State, detail = false) => out.push({ text, state, detail });
+
+  if (i.uptime.error) f(`Uptime unavailable: ${i.uptime.error}`, 'bad');
+  else if (i.uptime.up === false) {
+    f(i.uptime.local
+      ? 'Production is not answering from the internet, but it answers on CT115 — the tunnel or the connection is the likely break'
+      : 'Production is not answering', 'bad', true);
+  } else if (i.uptime.local === false) {
+    f("Production's own health check on CT115 is failing", 'bad', true);
+  }
+  const day = i.uptime.windows?.[0];
+  if (day && day.state !== 'ok' && day.pct != null) {
+    f(`Production was unreachable from the internet for ${day.down?.replace(' down', '')} in the last 24 hours`
+      + (i.uptime.localDay === 1 ? ' — the app stayed healthy on CT115 throughout, so the break was the tunnel or the connection'
+        : ''), day.state);
+  }
+  if (i.users.error) f(`User data unavailable: ${i.users.error}`, 'bad', true);
+  else if (i.users.historyError) f(i.users.historyError, 'warn');
+  if (i.capacity.error) f(`Capacity unavailable: ${i.capacity.error}`, 'warn');
+  for (const m of i.capacity.meters ?? []) {
+    if (m.state === 'warn' || m.state === 'bad') f(`${m.label} on CT115 is at ${Math.round(m.pct)}%`, m.state);
+  }
+
+  if (!i.health.has('staging')) f('Staging is not reporting', 'warn', true);
+  else if (i.health.get('staging') !== 1) f('Staging is down', 'warn', true);
+  if (!(i.containers instanceof Error)) {
+    for (const c of i.containers) {
+      if (Number(c.value[1]) !== 1) f(`Container ${c.metric.container ?? '?'} is stopped`, 'warn', true);
+    }
+  }
+  if (!(i.collectors instanceof Error)) {
+    const down = i.collectors.filter((c) => Number(c.value[1]) !== 1);
+    if (down.length) {
+      f(`Exporter collector${down.length > 1 ? 's' : ''} failing: `
+        + down.map((c) => `${c.metric.env}/${c.metric.collector}`).join(', '), 'warn', true);
+    }
+  }
+  if (i.backupAt == null) f('No production backup is being reported', 'warn', true);
+  else if (i.now - i.backupAt > 172800) f(`Last production backup was ${ago(i.backupAt, i.now)}`, 'warn', true);
+  if (i.errors24h != null && i.errors24h > 0) {
+    f(`${n0(i.errors24h)} server error${i.errors24h === 1 ? '' : 's'} (5xx) in the last day`, 'warn', true);
+  }
+  if (i.p95 != null && i.p95 >= 1000) f(`Slow responses: p95 is ${n0(i.p95)} ms`, 'warn', true);
+  return out;
+}
 
 const REQ_RATE = 'sum(rate(notivelo_requests_total{env="prod"}[10m])) * 60';
 
 async function notiveloCard(): Promise<AppCard> {
-  const [health, users, pages, version, spark] = await Promise.all([
-    byLabel('notivelo_health_ok'),
-    byLabel('notivelo_users_total'),
-    byLabel('notivelo_pages_total'),
-    instant('notivelo_build_info{env="prod"}'),
-    range(REQ_RATE, 24, 900).catch(() => [] as Point[]),
+  const [probe, week, active, total, collectors, version, spark] = await Promise.all([
+    settle(instant(PUBLIC_PROD)),
+    settle(instant(`avg_over_time(${PUBLIC_PROD}[7d])`)),
+    settle(instant('notivelo_active_users{env="prod"}')),
+    settle(instant('notivelo_users_total{env="prod"}')),
+    settle(instant('notivelo_collector_up{env="prod",collector="sqlite"}')),
+    settle(instant('notivelo_build_info{env="prod"}')),
+    settle(range(REQ_RATE, 24, 900)),
   ]);
-  const prodUp = health.get('prod') === 1;
-  const stagingUp = health.get('staging') === 1;
+  const up = first(probe);
+  const w = first(week);
+  const win = index(active, 'window');
+  const t = first(total);
+  const usersOk = !failed(active, total, collectors) && first(collectors) === 1
+    && t != null && win.has('24h') && win.has('7d');
+  const ver = version instanceof Error ? undefined : version[0]?.metric.version;
   return {
     key: 'notivelo', name: 'Notivelo', icon: 'description',
-    value: prodUp ? 'Up' : 'Down',
-    unit: version[0]?.metric.version ? `on ${version[0].metric.version}` : undefined,
-    state: prodUp ? (stagingUp ? 'ok' : 'warn') : 'bad',
-    sub: [`${n0(users.get('prod') ?? 0)} users`,
-          `${n0(pages.get('prod') ?? 0)} pages`,
-          stagingUp ? 'staging up' : 'staging down'].join(' · '),
-    spark: thin(spark),
+    value: up == null ? 'Unknown' : up === 1 ? 'Up' : 'Down',
+    unit: w != null ? `${pct(w)}% this week` : (ver ? `on ${ver}` : undefined),
+    state: up == null ? 'bad' : up !== 1 ? 'bad' : !usersOk ? 'warn' : 'ok',
+    sub: usersOk
+      ? `${n0(win.get('24h')!)} active today · ${n0(win.get('7d')!)} this week · ${n0(t!)} users`
+      : 'User data unavailable',
+    spark: spark instanceof Error ? undefined : thin(spark),
   };
 }
 
 async function notiveloDetail(): Promise<AppDetail> {
+  const now = Date.now() / 1000;
+  const tz = env.tz;
+  const q = (query: string) => settle(instant(query));
   const [
-    health, users, verified, sessions, active, pages, notebooks, trashed,
-    tasks, comments, tags, templates, teams, workspaces, versions,
-    dbBytes, filesBytes, filesTotal, uploadsBytes, backupBytes, backupAge, backupCount,
-    lastEdit, latency, sockets, uptime, build, collectors, containers,
-    reqSeries, userSeries, dbSeries, latSeries, statuses,
+    [active, total, created, lastActive, events7d, prodCollectors, history],
+    [probe, localHealth, local24, r24, r7, r30, fine],
+    [guest, cpuPeak, memPeak],
+    [health, users, verified, sessions, pages, notebooks, trashed, tasks, comments,
+      workspaces, teams, versions, dbBytes, filesBytes, filesTotal, backupBytes, backupAge,
+      backupCount, latency, sockets, uptimeSec, build, collectors, containers, statuses],
+    [reqSeries, latSeries, dbSeries],
   ] = await Promise.all([
-    byLabel('notivelo_health_ok'), byLabel('notivelo_users_total'),
-    byLabel('notivelo_users_verified_total'), byLabel('notivelo_sessions_active'),
-    byLabel('notivelo_active_users{window="24h"}'), byLabel('notivelo_pages_total'),
-    byLabel('notivelo_notebooks_total'), byLabel('notivelo_pages_trashed'),
-    byPair('notivelo_tasks', 'env', 'status'), byLabel('notivelo_comments_total'),
-    byLabel('notivelo_tags_total'), byLabel('notivelo_templates_total'),
-    byLabel('notivelo_teams_total'), byLabel('notivelo_workspaces_total'),
-    byLabel('notivelo_page_versions_total'),
-    byLabel('sum by (env) (notivelo_db_file_bytes)'), byLabel('notivelo_files_bytes'),
-    byLabel('notivelo_files_total'), byLabel('notivelo_uploads_bytes'),
-    byLabel('notivelo_backup_last_bytes'), byLabel('notivelo_backup_last_seconds'),
-    byLabel('notivelo_backup_count'), byLabel('notivelo_last_page_edit_seconds'),
-    byPair('notivelo_request_latency_ms', 'env', 'stat'), byPair('notivelo_sockets', 'env', 'stat'),
-    byLabel('notivelo_process_uptime_seconds'), instant('notivelo_build_info'),
-    instant('notivelo_collector_up'), instant('notivelo_container_running'),
-    range(REQ_RATE, 24, 900).catch(() => [] as Point[]),
-    range('notivelo_active_users{env="prod",window="24h"}', 24 * 7, 3600).catch(() => [] as Point[]),
-    range('sum by (env) (notivelo_db_file_bytes{env="prod"})', 24 * 30, 21600).catch(() => [] as Point[]),
-    range('notivelo_request_latency_ms{env="prod",stat="p95"}', 24, 900).catch(() => [] as Point[]),
-    instant('sum by (status) (increase(notivelo_requests_by_status_total{env="prod"}[24h]))')
-      .catch(() => [] as Sample[]),
+    Promise.all([
+      q('notivelo_active_users{env="prod"}'),
+      q('notivelo_users_total{env="prod"}'),
+      q('notivelo_user_created_seconds{env="prod"}'),
+      q('notivelo_user_last_active_seconds{env="prod"}'),
+      q('notivelo_user_activity_7d{env="prod"}'),
+      q('notivelo_collector_up{env="prod"}'),
+      settle(rangeAll('notivelo_user_last_active_seconds{env="prod"}', 30 * 86400, 300)),
+    ] as const),
+    Promise.all([
+      q(PUBLIC_PROD),
+      q('notivelo_health_ok{env="prod"}'),
+      q('avg_over_time(notivelo_health_ok{env="prod"}[24h])'),
+      q(`avg_over_time(${PUBLIC_PROD}[${WINDOWS[0]![1]}s])`),
+      q(`avg_over_time(${PUBLIC_PROD}[${WINDOWS[1]![1]}s])`),
+      q(`avg_over_time(${PUBLIC_PROD}[${WINDOWS[2]![1]}s])`),
+      settle(rangeAll(`avg_over_time(${PUBLIC_PROD}[5m])`, 30 * 86400, FINE_STEP)),
+    ] as const),
+    Promise.all([
+      q(`{job="pve",id="${GUEST}",__name__=~"pve_up|pve_cpu_usage_ratio|pve_cpu_usage_limit`
+        + `|pve_memory_usage_bytes|pve_memory_size_bytes|pve_disk_usage_bytes|pve_disk_size_bytes"}`),
+      q(`max_over_time(pve_cpu_usage_ratio{id="${GUEST}"}[24h])`),
+      q(`max_over_time(pve_memory_usage_bytes{id="${GUEST}"}[24h])`),
+    ] as const),
+    Promise.all([
+      'notivelo_health_ok', 'notivelo_users_total', 'notivelo_users_verified_total',
+      'notivelo_sessions_active', 'notivelo_pages_total', 'notivelo_notebooks_total',
+      'notivelo_pages_trashed', 'notivelo_tasks', 'notivelo_comments_total',
+      'notivelo_workspaces_total', 'notivelo_teams_total', 'notivelo_page_versions_total',
+      'sum by (env) (notivelo_db_file_bytes)', 'notivelo_files_bytes', 'notivelo_files_total',
+      'notivelo_backup_last_bytes', 'notivelo_backup_last_seconds', 'notivelo_backup_count',
+      'notivelo_request_latency_ms', 'notivelo_sockets', 'notivelo_process_uptime_seconds',
+      'notivelo_build_info', 'notivelo_collector_up', 'notivelo_container_running',
+      'sum by (status) (increase(notivelo_requests_by_status_total{env="prod"}[24h]))',
+    ].map(q)),
+    Promise.all([
+      settle(range(REQ_RATE, 24, 900)),
+      settle(range('notivelo_request_latency_ms{env="prod",stat="p95"}', 24, 900)),
+      settle(range('sum by (env) (notivelo_db_file_bytes{env="prod"})', 24 * 30, 21600)),
+    ] as const),
   ]);
+  const pts = (x: Got<Point[]>): Point[] => (x instanceof Error ? [] : x);
 
-  const ver = (e: string) => instantVersion(build, e);
-  const prodUp = health.get('prod') === 1;
-  const p95 = latency.get('prod|p95');
-  const errors = statuses
-    .filter((s) => (s.metric.status ?? '').startsWith('5'))
-    .reduce((a, s) => a + Number(s.value[1] || 0), 0);
-  const allReq = statuses.reduce((a, s) => a + Number(s.value[1] || 0), 0);
+  const usersB = buildUsers({
+    now, tz, active, total, created, lastActive, events7d, collectors: prodCollectors, history,
+  });
+  const uptimeB = buildUptime({ now, tz, probe, local: localHealth, local24, ratios: [r24, r7, r30], fine });
+  const capacityB = buildCapacity({ now: guest, cpuPeak, memPeak });
 
-  const envRows: Row[] = [];
-  for (const e of ['prod', 'staging']) {
-    const up = health.get(e) === 1;
-    envRows.push({
+  const H = index(health!);
+  const U = index(users!);
+  const lat = index2(latency!, 'env', 'stat');
+  const sock = index2(sockets!, 'env', 'stat');
+  const T = index2(tasks!, 'env', 'status');
+  const g = (rows: Got<Sample[]> | undefined, e = 'prod') => index(rows ?? []).get(e) ?? null;
+  const st = statuses!;
+  const errors24h = st instanceof Error ? null
+    : st.filter((s) => (s.metric.status ?? '').startsWith('5')).reduce((a, s) => a + Number(s.value[1] || 0), 0);
+  const allReq = st instanceof Error ? null : st.reduce((a, s) => a + Number(s.value[1] || 0), 0);
+  const p95 = lat.get('prod|p95') ?? null;
+  const backupAt = g(backupAge);
+
+  const faults = faultsOf({
+    users: usersB, uptime: uptimeB, capacity: capacityB, health: H,
+    containers: containers!, collectors: collectors!,
+    backupAt, errors24h, p95, now,
+  });
+
+  const ver = (e: string) => (build instanceof Error || !build ? null
+    : build!.find((r) => r.metric.env === e)?.metric.version ?? null);
+
+  // ---- the "more" section: environments and the deeper metrics ----
+  const envRows: Row[] = ['prod', 'staging'].map((e) => {
+    const h = H.get(e);
+    const u = index(uptimeSec!).get(e);
+    return {
       name: e === 'prod' ? 'Production' : 'Staging',
-      value: up ? 'up' : 'down',
-      sub: [ver(e) ? `build ${ver(e)}` : null,
-            uptime.get(e) != null ? `up ${dur(uptime.get(e) as number)}` : null,
-            `${n0(users.get(e) ?? 0)} users`].filter(Boolean).join(' · '),
-      state: up ? 'ok' : 'bad',
-    });
+      value: h == null ? 'not reporting' : h === 1 ? 'up' : 'down',
+      sub: [ver(e) ? `build ${ver(e)}` : null, u != null ? `up ${dur(u)}` : null,
+            U.has(e) ? `${n0(U.get(e)!)} users` : null].filter(Boolean).join(' · '),
+      state: h === 1 ? 'ok' : h == null ? 'warn' : 'bad',
+    };
+  });
+  if (containers && !(containers instanceof Error)) {
+    for (const c of containers) {
+      const ok = Number(c.value[1]) === 1;
+      envRows.push({ name: c.metric.container ?? '?', value: ok ? 'running' : 'stopped',
+        sub: 'container', state: ok ? 'ok' : 'bad' });
+    }
   }
-  for (const c of containers) {
-    const name = c.metric.container ?? '?';
-    envRows.push({
-      name, value: Number(c.value[1]) === 1 ? 'running' : 'stopped',
-      sub: 'container', state: Number(c.value[1]) === 1 ? 'ok' : 'bad',
-    });
-  }
+  const down = collectors instanceof Error || !collectors ? [] : collectors.filter((c) => Number(c.value[1]) !== 1);
+  const nColl = collectors instanceof Error || !collectors ? null : collectors.length;
 
-  const down = collectors.filter((c) => Number(c.value[1]) !== 1);
+  const stats: Stat[] = [
+    { label: 'Sessions', value: c0(g(sessions)), sub: `${c0(g(verified))} verified users` },
+    { label: 'Pages', value: c0(g(pages)), sub: `${c0(g(notebooks))} notebooks` },
+    { label: 'p95 latency', value: p95 == null ? dash : n0(p95), unit: 'ms', state: level(p95, 300, 1000) },
+    { label: '5xx today', value: c0(errors24h), sub: allReq ? `of ${n0(allReq)} requests` : undefined,
+      state: errors24h == null ? 'idle' : errors24h > 0 ? 'warn' : 'ok' },
+  ];
+  const charts: Chart[] = [
+    { label: 'Requests', unit: '/min', points: pts(reqSeries) },
+    { label: 'p95 latency', unit: 'ms', points: pts(latSeries), state: level(p95, 300, 1000) },
+    { label: 'Database', unit: 'MB', points: pts(dbSeries).map((p) => ({ t: p.t, v: p.v / 1e6 })) },
+  ];
+  const rows: Row[] = [
+    { name: 'Environments', value: '', head: true },
+    ...envRows,
+    { name: 'Content', value: '', head: true },
+    { name: 'Pages', value: c0(g(pages)),
+      sub: `${c0(g(trashed))} in the trash · ${c0(g(versions))} versions` },
+    { name: 'Tasks', value: c0(T.get('prod|open')), sub: `open · ${c0(T.get('prod|done'))} done` },
+    { name: 'Workspaces', value: c0(g(workspaces)), sub: `${c0(g(teams))} teams` },
+    { name: 'Comments', value: c0(g(comments)) },
+    { name: 'Storage', value: '', head: true },
+    { name: 'Database', value: g(dbBytes) == null ? dash : bytes(g(dbBytes)!),
+      sub: g(dbBytes, 'staging') != null ? `staging ${bytes(g(dbBytes, 'staging')!)}` : undefined },
+    { name: 'Uploads', value: g(filesBytes) == null ? dash : bytes(g(filesBytes)!),
+      sub: `${c0(g(filesTotal))} files` },
+    {
+      name: 'Last backup', value: backupAt == null ? dash : ago(backupAt, now),
+      sub: [g(backupBytes) != null ? bytes(g(backupBytes)!) : null,
+            g(backupCount) != null ? `${n0(g(backupCount)!)} kept` : null].filter(Boolean).join(' · '),
+      state: backupAt == null ? 'warn' : now - backupAt > 172800 ? 'warn' : 'ok',
+    },
+    { name: 'Live now', value: '', head: true },
+    { name: 'Collaboration sockets', value: c0(sock.get('prod|connections')),
+      sub: `${c0(sock.get('prod|openPages'))} pages open` },
+    { name: 'Exporter collectors',
+      value: nColl == null ? dash : `${nColl - down.length}/${nColl}`,
+      sub: nColl == null ? 'unavailable'
+        : down.length ? down.map((c) => `${c.metric.env}/${c.metric.collector}`).join(', ') : 'all reporting',
+      state: nColl == null || down.length ? 'warn' : 'ok' },
+    ...(lat.get('prod|p50') != null
+      ? [{ name: 'Latency', value: `${n1(lat.get('prod|p50')!)} ms`,
+           sub: `p50 · p95 ${c0(lat.get('prod|p95'))} · p99 ${c0(lat.get('prod|p99'))}` }]
+      : []),
+  ];
 
   return {
     key: 'notivelo',
     title: 'Notivelo',
-    subtitle: prodUp
-      ? `Production is up on ${ver('prod') ?? 'an unknown build'}`
-      : 'Production is not answering',
-    stats: [
-      { label: 'Users', value: n0(users.get('prod') ?? 0),
-        sub: `${n0(verified.get('prod') ?? 0)} verified` },
-      { label: 'Active today', value: n0(active.get('prod') ?? 0) },
-      { label: 'Sessions', value: n0(sessions.get('prod') ?? 0) },
-      { label: 'Pages', value: n0(pages.get('prod') ?? 0),
-        sub: `${n0(notebooks.get('prod') ?? 0)} notebooks` },
-      { label: 'p95 latency', value: p95 == null ? dash : `${n0(p95)}`, unit: 'ms',
-        state: level(p95 ?? null, 300, 1000) },
-      { label: '5xx today', value: n0(errors),
-        sub: allReq ? `of ${n0(allReq)} requests` : undefined,
-        state: errors > 0 ? 'bad' : 'ok' },
-    ],
-    charts: [
-      { label: 'Requests', unit: '/min', points: reqSeries },
-      { label: 'p95 latency', unit: 'ms', points: latSeries, state: level(p95 ?? null, 300, 1000) },
-      { label: 'Active users, 7 days', unit: '', points: userSeries },
-      { label: 'Database', unit: 'MB', points: dbSeries.map((p) => ({ t: p.t, v: p.v / 1e6 })) },
-    ],
-    rows: [
-      { name: 'Environments', value: '', head: true },
-      ...envRows,
-
-      { name: 'Content', value: '', head: true },
-      { name: 'Pages', value: n0(pages.get('prod') ?? 0),
-        sub: `${n0(trashed.get('prod') ?? 0)} in the trash · ${n0(versions.get('prod') ?? 0)} versions` },
-      { name: 'Tasks', value: n0(tasks.get('prod|open') ?? 0),
-        sub: `open · ${n0(tasks.get('prod|done') ?? 0)} done` },
-      { name: 'Notebooks', value: n0(notebooks.get('prod') ?? 0) },
-      { name: 'Workspaces', value: n0(workspaces.get('prod') ?? 0),
-        sub: `${n0(teams.get('prod') ?? 0)} teams` },
-      { name: 'Comments', value: n0(comments.get('prod') ?? 0) },
-      { name: 'Tags', value: n0(tags.get('prod') ?? 0),
-        sub: `${n0(templates.get('prod') ?? 0)} templates` },
-      ...(lastEdit.get('prod')
-        ? [{ name: 'Last page edit', value: ago(lastEdit.get('prod') as number) }] : []),
-
-      { name: 'Storage', value: '', head: true },
-      { name: 'Database', value: dbBytes.get('prod') == null ? dash : bytes(dbBytes.get('prod') as number),
-        sub: dbBytes.get('staging') != null ? `staging ${bytes(dbBytes.get('staging') as number)}` : undefined },
-      { name: 'Uploads', value: filesBytes.get('prod') == null ? dash : bytes(filesBytes.get('prod') as number),
-        sub: `${n0(filesTotal.get('prod') ?? 0)} files`
-          + (uploadsBytes.get('prod') !== filesBytes.get('prod') ? ' on disk' : '') },
-      {
-        name: 'Last backup',
-        value: backupAge.get('prod') == null ? dash : ago(backupAge.get('prod') as number),
-        sub: [backupBytes.get('prod') != null ? bytes(backupBytes.get('prod') as number) : null,
-              backupCount.get('prod') != null ? `${n0(backupCount.get('prod') as number)} kept` : null]
-          .filter(Boolean).join(' · '),
-        // A backup that has not run in two days is the whole point of watching.
-        state: backupAge.get('prod') == null ? 'idle'
-          : (Date.now() / 1000 - (backupAge.get('prod') as number)) > 172800 ? 'warn' : 'ok',
-      },
-
-      { name: 'Live now', value: '', head: true },
-      { name: 'Collaboration sockets', value: n0(sockets.get('prod|connections') ?? 0),
-        sub: `${n0(sockets.get('prod|openPages') ?? 0)} pages open` },
-      { name: 'Event sockets', value: n0(sockets.get('prod|sockets') ?? 0),
-        sub: `${n0(sockets.get('prod|users') ?? 0)} users` },
-      { name: 'Exporter collectors',
-        value: `${collectors.length - down.length}/${collectors.length}`,
-        sub: down.length
-          ? down.map((c) => `${c.metric.env}/${c.metric.collector}`).join(', ')
-          : 'all reporting',
-        state: down.length ? 'warn' : 'ok' },
-      ...(latency.get('prod|p50') != null
-        ? [{ name: 'Latency', value: `${n1(latency.get('prod|p50') as number)} ms`,
-             sub: `p50 · p95 ${n0(latency.get('prod|p95') ?? 0)} · p99 ${n0(latency.get('prod|p99') ?? 0)}` }]
-        : []),
-    ],
-    note: 'notivelo_exporter on CT115 → Prometheus on CT116. Replaces the /notivelo-monitor '
-      + 'dashboard, whose Grafana iframes only resolve on the LAN or over Tailscale.',
+    subtitle: uptimeB.up === false ? 'Production is not answering'
+      : uptimeB.up ? `Production is up on ${ver('prod') ?? 'an unknown build'}`
+        : 'Production state unknown',
+    stats, charts, rows,
+    notivelo: { users: usersB, uptime: uptimeB, capacity: capacityB, faults,
+      open: faults.some((x) => x.detail) },
+    note: 'Active means created or edited something; opening the app without editing is not counted. '
+      + 'Uptime is the public health probe from CT116, capacity is CT115 as Proxmox sees it, and every '
+      + 'figure comes from Prometheus.',
   };
-}
-
-/** `notivelo_build_info` carries the git sha in a label, not a value. */
-function instantVersion(rows: Sample[], envName: string): string | null {
-  return rows.find((r) => r.metric.env === envName)?.metric.version ?? null;
 }
 
 // ------------------------------------------------------------------ build ---

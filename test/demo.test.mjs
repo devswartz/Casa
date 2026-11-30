@@ -112,8 +112,12 @@ test('the demo is in fixture mode and the live api is not', () => {
   // CT105. Its absence is the ONLY thing keeping that control off the public
   // reviewer instance — `enabled()` is false without it and the whole surface
   // 404s — so its absence is asserted, not assumed.
+  //
+  // CASA_PROMETHEUS_URL is not a secret, but Prometheus holds the names of
+  // Notivelo's real users, and the Apps page shows them. src/apps.ts also
+  // refuses in fixture mode; this is the other half.
   for (const secret of ['CASA_HA_TOKEN', 'CASA_SURE_KEY', 'ANTHROPIC_API_KEY', 'CASA_SIGNING_SECRET',
-                        'CASA_RELOGIN_URL', 'CASA_RELOGIN_TOKEN']) {
+                        'CASA_RELOGIN_URL', 'CASA_RELOGIN_TOKEN', 'CASA_PROMETHEUS_URL']) {
     assert.equal(demoEnv[secret], undefined, `demo: must not set ${secret}`);
   }
 });

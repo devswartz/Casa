@@ -1,0 +1,319 @@
+/*
+ * The Notivelo page: who is using it, whether it is up, whether it has room.
+ *
+ * The property most of these defend is the house rule: a source that did not
+ * answer is SHOWN as unavailable, never as a zero. "0 active users" from a
+ * dead exporter reads exactly like a quiet week, and the page exists to be
+ * believed. So every failure shape — a Prometheus error, an empty answer, a
+ * collector reporting itself down — is fed through the real builders and the
+ * real view, and the output is checked for the error AND for the absence of
+ * the zero that would otherwise stand in for it.
+ *
+ * All names here are invented. The repo is public and the real ones belong
+ * to people who use the app, not to this test suite.
+ */
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  appsAvailableFor, buildCapacity, buildUptime, buildUsers, displayName, faultsOf,
+  heatmap, lastDays, localParts, moments, pct, perDay,
+} from '../dist/apps.js';
+import { appDetailHtml } from '../web/assets/apps-view.js';
+
+const TZ = 'America/Chicago';
+// 2026-06-10 18:00 UTC = 13:00 in Chicago (CDT), a Wednesday.
+const NOW = Date.UTC(2026, 5, 10, 18, 0, 0) / 1000;
+const H = 3600;
+const D = 86400;
+
+const s = (metric, v) => ({ metric, value: [NOW, String(v)] });
+const prod = (extra, v) => s({ env: 'prod', ...extra }, v);
+
+function healthyUsersInput() {
+  return {
+    now: NOW, tz: TZ,
+    active: [prod({ window: '1h' }, 1), prod({ window: '24h' }, 1),
+             prod({ window: '7d' }, 2), prod({ window: '30d' }, 3)],
+    total: [prod({}, 3)],
+    created: [prod({ user: 'Ada Example', email: 'ada@example.com' }, NOW - 20 * D),
+              prod({ user: 'Grace Example', email: 'grace@example.com' }, NOW - 3 * D),
+              prod({ user: 'Linus Example', email: 'linus@example.com' }, NOW - 25 * D)],
+    lastActive: [prod({ user: 'Ada Example', email: 'ada@example.com' }, NOW - 2 * H),
+                 prod({ user: 'Grace Example', email: 'grace@example.com' }, NOW - 4 * D),
+                 prod({ user: 'Linus Example', email: 'linus@example.com' }, NOW - 12 * D)],
+    events7d: [prod({ user: 'Ada Example' }, 14), prod({ user: 'Grace Example' }, 1),
+               prod({ user: 'Linus Example' }, 0)],
+    collectors: [prod({ collector: 'sqlite' }, 1), prod({ collector: 'health' }, 1)],
+    history: [
+      // Ada edited at three distinct moments, each held for several samples.
+      { metric: { env: 'prod', user: 'Ada Example' }, points: [
+        { t: NOW - 3 * D, v: NOW - 3 * D }, { t: NOW - 3 * D + 300, v: NOW - 3 * D },
+        { t: NOW - D, v: NOW - D }, { t: NOW - 2 * H, v: NOW - 2 * H }, { t: NOW, v: NOW - 2 * H },
+      ] },
+      { metric: { env: 'prod', user: 'Grace Example' }, points: [
+        { t: NOW - 4 * D, v: NOW - 4 * D }, { t: NOW, v: NOW - 4 * D },
+      ] },
+    ],
+  };
+}
+
+console.log('      synthetic users only · tz ' + TZ);
+
+// ------------------------------------------------------------------ users ---
+
+test('users: counts, names and order come out of a healthy exporter', () => {
+  const u = buildUsers(healthyUsersInput());
+  assert.equal(u.error, undefined);
+  assert.deepEqual(u.active, { day: 1, week: 2, month: 3 });
+  assert.equal(u.total, 3);
+  assert.deepEqual(u.signups, { week: 1, month: 3 });
+  assert.deepEqual(u.people.map((p) => p.name), ['Ada Example', 'Grace Example', 'Linus Example']);
+  assert.deepEqual(u.people.map((p) => p.when), ['today', 'week', 'month']);
+  assert.equal(u.people[0].last, '2h ago');
+  assert.match(u.people[0].sub, /14 edits this week/);
+  assert.equal(u.people[1].isNew, true);
+  assert.equal(u.days.length, 14);
+  assert.equal(u.days.at(-1), '2026-06-10');
+  // Three distinct moments for Ada, one for Grace: four in the heatmap.
+  assert.equal(u.heat.flat().reduce((a, b) => a + b, 0), 4);
+  assert.deepEqual(u.people[0].days.slice(-4), [1, 0, 1, 1]);
+});
+
+test('users: no email ever reaches the payload', () => {
+  const u = buildUsers(healthyUsersInput());
+  assert.doesNotMatch(JSON.stringify(u), /@/);
+  assert.equal(displayName('someone@example.com'), 'someone');
+  assert.equal(displayName(''), 'Unnamed user');
+});
+
+test('users: Prometheus failing is an error, not zeros', () => {
+  for (const key of ['active', 'total', 'created', 'lastActive', 'events7d', 'collectors']) {
+    const u = buildUsers({ ...healthyUsersInput(), [key]: new Error('prometheus 503') });
+    assert.match(u.error ?? '', /did not answer.*503/, key);
+    assert.equal(u.active, undefined, `${key}: counts must be absent, not zero`);
+    assert.equal(u.people, undefined, key);
+  }
+});
+
+test('users: an exporter that answers nothing is an error, not zeros', () => {
+  // The scrape fails → Prometheus marks every notivelo_* series stale → every
+  // query returns an empty vector. That is the shape of "exporter down".
+  const empty = { ...healthyUsersInput(), active: [], total: [], created: [], lastActive: [],
+                  events7d: [], collectors: [] };
+  const u = buildUsers(empty);
+  assert.match(u.error ?? '', /not reporting/);
+  assert.equal(u.active, undefined);
+});
+
+test("users: the database collector reporting itself down is an error", () => {
+  const u = buildUsers({ ...healthyUsersInput(), collectors: [prod({ collector: 'sqlite' }, 0)] });
+  assert.match(u.error ?? '', /cannot read/);
+  assert.equal(u.active, undefined);
+});
+
+test('users: a missing window is an error, not a zero for that window', () => {
+  const i = healthyUsersInput();
+  const u = buildUsers({ ...i, active: i.active.filter((x) => x.metric.window !== '7d') });
+  assert.ok(u.error);
+  assert.equal(u.active, undefined);
+});
+
+test('users: a user count with nobody listed is an error', () => {
+  const u = buildUsers({ ...healthyUsersInput(), created: [], lastActive: [], events7d: [] });
+  assert.match(u.error ?? '', /reports 3 users but listed none/);
+});
+
+test('users: a genuinely empty instance is not an error', () => {
+  const u = buildUsers({
+    ...healthyUsersInput(),
+    active: ['1h', '24h', '7d', '30d'].map((w) => prod({ window: w }, 0)),
+    total: [prod({}, 0)], created: [], lastActive: [], events7d: [], history: [],
+  });
+  assert.equal(u.error, undefined);
+  assert.deepEqual(u.active, { day: 0, week: 0, month: 0 });
+  assert.deepEqual(u.people, []);
+});
+
+test('users: history failing keeps the counts and the names, and says so', () => {
+  const u = buildUsers({ ...healthyUsersInput(), history: new Error('prometheus timeout') });
+  assert.equal(u.error, undefined);
+  assert.equal(u.people.length, 3);
+  assert.match(u.historyError, /timeout/);
+  assert.equal(u.heat, null);
+  assert.ok(u.people.every((p) => p.days === null), 'no all-zero strips standing in for unknown');
+});
+
+test('moments: one per distinct timestamp, inside the window', () => {
+  const pts = [{ t: 1, v: 100 }, { t: 2, v: 100 }, { t: 3, v: 50 }, { t: 4, v: 200 }];
+  assert.deepEqual(moments(pts, 60), [100, 200]);
+});
+
+test('local time: days, hours and weekdays are the house clock', () => {
+  assert.deepEqual(localParts(NOW, TZ), { day: '2026-06-10', hour: 13, dow: 2 });
+  // 02:00 UTC on the 11th is still the 10th in Chicago.
+  assert.equal(localParts(Date.UTC(2026, 5, 11, 2) / 1000, TZ).day, '2026-06-10');
+  const days = lastDays(NOW, TZ, 3);
+  assert.deepEqual(days, ['2026-06-08', '2026-06-09', '2026-06-10']);
+  assert.deepEqual(perDay([NOW, NOW - D, NOW - 40 * D], days, TZ), [0, 1, 1]);
+  const h = heatmap([NOW, NOW + 60], TZ);
+  assert.equal(h[2][13], 2);
+});
+
+// ----------------------------------------------------------------- uptime ---
+
+function uptimeInput(over = {}) {
+  // 30 days of 5-minute buckets; one bucket fully down 3 hours ago.
+  const points = [];
+  for (let t = NOW - 30 * D + 300; t <= NOW; t += 300) points.push({ t, v: 1 });
+  points[points.length - 37].v = 0;
+  return {
+    now: NOW, tz: TZ,
+    probe: [s({ probe: 'public' }, 1)], local: [prod({}, 1)], local24: [prod({}, 1)],
+    ratios: [[s({}, 0.9965)], [s({}, 0.9995)], [s({}, 0.99988)]],
+    fine: [{ metric: {}, points }],
+    ...over,
+  };
+}
+
+test('uptime: windows, downtime, the daily strip and the last outage', () => {
+  const u = buildUptime(uptimeInput());
+  assert.equal(u.error, undefined);
+  assert.equal(u.up, true);
+  assert.deepEqual(u.windows.map((w) => w.pct), ['99.6', '99.95', '99.98']);
+  assert.deepEqual(u.windows.map((w) => w.state), ['warn', 'ok', 'ok']);
+  assert.equal(u.windows[0].down, '5m down');
+  assert.equal(u.strip.length, 30);
+  assert.equal(u.strip.filter((x) => x.pct != null && x.pct < 1).length, 1);
+  assert.match(u.lastOutage, /^Last outage 3h ago, about 5m$/);
+});
+
+test('uptime: availability is never rounded up to look perfect', () => {
+  assert.equal(pct(0.99999), '99.99');
+  assert.equal(pct(0.99949), '99.94');
+  assert.equal(pct(0.9886), '98.8');
+  assert.equal(pct(1), '100');
+});
+
+test('uptime: no probe result is an error, not "down" and not 100%', () => {
+  const u = buildUptime(uptimeInput({ probe: [] }));
+  assert.match(u.error, /not reporting/);
+  assert.equal(u.windows, undefined);
+  const e = buildUptime(uptimeInput({ fine: new Error('prometheus 500') }));
+  assert.match(e.error, /did not answer/);
+});
+
+test('uptime: a short history is labelled, not passed off as 30 days', () => {
+  const i = uptimeInput();
+  i.fine[0].points = i.fine[0].points.filter((p) => p.t > NOW - 10 * D);
+  const u = buildUptime(i);
+  assert.match(u.windows[2].partial, /^since /);
+  assert.equal(u.windows[0].partial, undefined);
+});
+
+// --------------------------------------------------------------- capacity ---
+
+const guest = (v = {}) => Object.entries({
+  pve_up: 1, pve_cpu_usage_ratio: 0.05, pve_cpu_usage_limit: 4,
+  pve_memory_usage_bytes: 512 * 1024 ** 2, pve_memory_size_bytes: 4 * 1024 ** 3,
+  pve_disk_usage_bytes: 9 * 1024 ** 3, pve_disk_size_bytes: 10 * 1024 ** 3, ...v,
+}).filter(([, x]) => x != null).map(([k, x]) => s({ __name__: k, id: 'lxc/0' }, x));
+
+test('capacity: meters, headroom and thresholds', () => {
+  const c = buildCapacity({ now: guest(), cpuPeak: [s({}, 0.2)], memPeak: [s({}, 1024 ** 3)] });
+  assert.deepEqual(c.meters.map((m) => m.label), ['CPU', 'Memory', 'Disk']);
+  assert.equal(c.meters[0].value, '5.0%');
+  assert.match(c.meters[0].sub, /of 4 cores · peak 20.0% today/);
+  assert.match(c.meters[1].sub, /3.5 GB free/);
+  assert.equal(c.meters[2].state, 'bad');   // 90% disk
+  assert.equal(c.meters[0].state, 'ok');
+});
+
+test('capacity: a missing gauge is an error, not an empty bar', () => {
+  const c = buildCapacity({ now: guest({ pve_disk_usage_bytes: null }), cpuPeak: [], memPeak: [] });
+  assert.match(c.error, /pve_disk_usage_bytes/);
+  assert.equal(c.meters, undefined);
+  assert.match(buildCapacity({ now: new Error('x'), cpuPeak: [], memPeak: [] }).error, /did not answer/);
+});
+
+// ----------------------------------------------------------------- faults ---
+
+const quiet = () => ({
+  users: buildUsers(healthyUsersInput()),
+  uptime: buildUptime(uptimeInput({ ratios: [[s({}, 1)], [s({}, 1)], [s({}, 1)]] })),
+  capacity: buildCapacity({ now: guest({ pve_disk_usage_bytes: 1024 ** 3 }), cpuPeak: [], memPeak: [] }),
+  health: new Map([['prod', 1], ['staging', 1]]),
+  containers: [s({ container: 'app-prod' }, 1)],
+  collectors: [prod({ collector: 'sqlite' }, 1)],
+  backupAt: NOW - 3 * H, errors24h: 0, p95: 40, now: NOW,
+});
+
+test('faults: a quiet system has none, and the detail stays folded', () => {
+  assert.deepEqual(faultsOf(quiet()), []);
+});
+
+test('faults: per-environment trouble opens the detail section', () => {
+  for (const [over, re] of [
+    [{ health: new Map([['prod', 1], ['staging', 0]]) }, /Staging is down/],
+    [{ health: new Map([['prod', 1]]) }, /Staging is not reporting/],
+    [{ containers: [s({ container: 'app-staging' }, 0)] }, /app-staging is stopped/],
+    [{ collectors: [prod({ collector: 'files' }, 0)] }, /prod\/files/],
+    [{ backupAt: NOW - 3 * D }, /backup was 3d ago/],
+    [{ backupAt: null }, /No production backup/],
+    [{ errors24h: 4 }, /4 server errors/],
+  ]) {
+    const f = faultsOf({ ...quiet(), ...over });
+    assert.equal(f.length, 1, `${re}: ${JSON.stringify(f)}`);
+    assert.match(f[0].text, re);
+    assert.equal(f[0].detail, true, `${re} should open the detail`);
+  }
+});
+
+test('faults: a missing source is itself a fault', () => {
+  const users = buildUsers({ ...healthyUsersInput(), collectors: [] });
+  const f = faultsOf({ ...quiet(), users });
+  assert.equal(f[0].state, 'bad');
+  assert.match(f[0].text, /User data unavailable/);
+});
+
+test('faults: an internet-side blip names the tunnel when the app stayed healthy', () => {
+  const uptime = buildUptime(uptimeInput({ ratios: [[s({}, 0.988)], [s({}, 0.996)], [s({}, 0.996)]] }));
+  const f = faultsOf({ ...quiet(), uptime });
+  assert.equal(f.length, 1);
+  assert.match(f[0].text, /stayed healthy on CT115/);
+  assert.equal(f[0].detail, false);
+});
+
+// ------------------------------------------------------------------- view ---
+
+function page(users) {
+  return appDetailHtml({
+    key: 'notivelo', title: 'Notivelo', subtitle: 'x', stats: [], charts: [], rows: [],
+    notivelo: { users, uptime: buildUptime(uptimeInput()),
+      capacity: buildCapacity({ now: guest(), cpuPeak: [], memPeak: [] }), faults: [], open: false },
+  });
+}
+
+test('view: an unavailable user source draws the reason and no counts', () => {
+  const html = page(buildUsers({ ...healthyUsersInput(), active: new Error('prometheus 503') }));
+  assert.match(html, /User data unavailable/);
+  assert.match(html, /prometheus 503/);
+  assert.doesNotMatch(html, /Accounts|active<\/s>/, 'no count tiles at all');
+});
+
+test('view: healthy users draw names, counts and a folded detail', () => {
+  const html = page(buildUsers(healthyUsersInput()));
+  for (const name of ['Ada Example', 'Grace Example', 'Linus Example']) assert.match(html, new RegExp(name));
+  assert.match(html, /<details class="nmore">/);
+  assert.doesNotMatch(html, /<details class="nmore" open>/);
+  assert.match(html, /When people edit/);
+});
+
+// ------------------------------------------------------------------- demo ---
+
+test('apps never answer on a fixture-mode instance, Prometheus or not', () => {
+  const look = (o) => (k) => o[k];
+  assert.equal(appsAvailableFor(look({ CASA_PROMETHEUS_URL: 'http://p:9090' })), true);
+  assert.equal(appsAvailableFor(look({})), false);
+  assert.equal(appsAvailableFor(look({ CASA_PROMETHEUS_URL: 'http://p:9090',
+    CASA_FIXTURE_FILE: '/app/config/fixture-states.json' })), false);
+});
