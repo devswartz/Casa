@@ -7,8 +7,8 @@ half of it and the only thing that needs handing to a person.
 
 **Status: compiles, archives and validates, as of CI run 26 (build 26) on
 `main`. Never run on a device.** The cadence and burst-lifetime work of
-2026-11-30 (§7) has not been through a compiler at all — it was written where
-Swift cannot be built. See
+2026-11-30 (§7), and the wifi work of the same day (§7.6), have not been
+through a compiler at all — they were written where Swift cannot be built. See
 *What is proven, and what is not* at the end before trusting anything here —
 the distinction matters, because "it builds" and "it works" are very different
 claims for a collector whose whole job happens while nobody is looking.
@@ -273,6 +273,14 @@ These are not preferences; each one has a specific failure behind it.
 
   **It used to be ≥60 s AND ≥60 m for everything, which capped the whole
   collector at one point a minute.** See *The five-minute commute* below.
+- **Wifi is a tiebreaker and never a verdict.** Being on wifi may only ever
+  stop a burst from STARTING, only on a phone that has reported a **valid**
+  speed below 1.5 m/s, and only outside every saved place. It may not make a
+  travelling phone look stationary, may not suppress an edge, and may not
+  shorten or end a burst that is already running. **Cars have wifi hotspots**,
+  so any rule that let "on wifi" mean "stationary" would reinstate the
+  five-minute commute with the cause moved somewhere nobody would look. §7.6,
+  and `CollectorNetworkTests.testCarWifiCannotSuppressADrive`.
 - **429 means keep the points and wait.** Never drop a batch. 401 discards the
   credential and keeps the queue. 404 means the server will not take these
   points from this credential (member not switched on, or the user maps to no
@@ -488,6 +496,13 @@ the shape of exactly the drive the burst exists for.
   used to drain between geofence edges and significant changes, so a drive with
   neither arrived in one lump when the car stopped. A dense trail that lands
   all at once is not live tracking either.
+- **Wifi became a tiebreaker** on the burst-start decision, and nothing more:
+  `shouldStartBurst` gained an `onWifi` argument that is read only after
+  `travelling(speed:)` has already said no, and only for a phone reporting a
+  **valid** speed below walking pace. The network's name is read on the device,
+  hashed, matched against networks learned inside saved places, and reported as
+  one boolean — it is deliberately NOT a decision input. §7.6 is the whole of
+  it, including why ending a running burst on wifi was considered and declined.
 - **`liveUpdates(.automotiveNavigation)`** when the phone is already moving at
   ≥5 m/s, instead of the implicit `.default`. **This is the one change here
   whose effect nobody on the Linux side can measure**, and it is the one that
@@ -525,6 +540,9 @@ is written against:
 | `spine` | bool — is significant-location-change armed |
 | `launches` | integer — `CollectorGuards.launchesInWindow()` |
 | `last_trigger` | `"burst"` \| `"slc"` \| `"place"`, or null |
+| `network` | `"wifi"` \| `"cellular"` \| `"other"` \| `"none"`, or null |
+| `network_known` | bool — has `NWPathMonitor` produced a path yet |
+| `network_at_place` | bool, or null — is this wifi network one learned inside a saved place |
 
 Two mechanical notes for anyone editing this:
 
@@ -621,7 +639,10 @@ that the next commute is decidable, and Devon drives one every weekday.
 ### 7.5 What these changes do NOT prove
 
 The cadence rule and the burst lifetime are arithmetic and are pinned by
-`ios/CasaTests/CollectorCadenceTests.swift` (17 tests). They were written on a
+`ios/CasaTests/CollectorCadenceTests.swift` (17 tests); the wifi rule, the
+envelope's null handling and the place-network store are pinned by
+`ios/CasaTests/CollectorNetworkTests.swift` (18 tests, two of which SKIP
+rather than fail where there is no usable keychain). They were written on a
 box with **no Swift toolchain**, so they have never been executed anywhere but
 CI, and the "watch it fail, then watch it pass" step was done **by
 construction** rather than by running it: `CollectorCadence.beforeTheCadenceFix`
@@ -635,6 +656,159 @@ Nothing here has been on a phone. Specifically unproven: the delivery rate of
 `liveUpdates()`, whether `.automotiveNavigation` changes it, whether
 `CLLocationUpdate.Updates` honours task cancellation, and whether the watchdog
 ever fires. All four need a device.
+
+### 7.6 Wifi — and why cars are the whole problem
+
+> *"Does it know when it's on wifi, to save battery?… I think wifi may be
+> useful - let's add it."* — Devon, 2026-11-30
+
+**The gap it fills is not "am I home".** The saved-place geofences answer that
+already, and they answer it for work too — `insideAKnownPlace` is the existing
+half of `shouldStartBurst`. The hole left open on purpose was *a slow fix in
+open country still earns a burst*, because that is usually a phone iOS
+relaunched mid-journey. The phone **parked somewhere that is not a saved
+place** — a shop, a friend's house, a trailhead — falls into the same branch
+and gets 45 minutes of GPS for nothing. "On wifi and reporting itself at rest"
+is a good proxy for exactly that case.
+
+#### The trap, which is the whole risk of this change
+
+**Cars have wifi hotspots.** So do buses, trains, and the passenger's phone in
+the next seat. A phone on a car's hotspot is *on wifi at 25 m/s*. If "on wifi"
+were ever allowed to mean "stationary", the five-minute commute of this very
+morning comes straight back — and the next report of it would look identical
+to the one that was just fixed, while the cause had moved somewhere nobody
+would look. That is a worse outcome than not having the feature.
+
+So the rule, in order, and the order **is** the design:
+
+1. `travelling(speed:)` returns **first**. A travelling phone earns its burst
+   before wifi is read at all. The speed/displacement test wins outright.
+2. A saved place still declines, exactly as before. Wifi changes nothing there.
+3. Wifi may decline only for a phone that has **positively reported itself at
+   rest** — a *valid* speed below 1.5 m/s. An absent or invalid speed is an
+   **absence of evidence**, not a judgement of "not travelling", and that is
+   where the trap lives: the fix iOS hands a relaunched app mid-drive carries
+   no usable speed and may well be on the car's hotspot. **That case behaves
+   exactly as it did before wifi existed.**
+4. Wifi never suppresses an edge (arrivals, departures and significant changes
+   are `forced: true` and never consult it), and never ends, shortens or
+   prevents a **running** burst.
+
+`CollectorNetworkTests` pins all four, headed by
+`testCarWifiCannotSuppressADrive`: "on wifi, 25 m/s" through the real decision
+function, asserting the burst is still armed inside and outside a place, that
+the answer is identical with and without wifi at every travelling speed, and
+that the dense ≥10 s / ≥25 m branch still applies. Two siblings cover the
+nastier shapes — a *learned* place network at 25 m/s, and a speedless fix on
+wifi in open country.
+
+#### Should a running burst end when the phone goes stationary-on-wifi? No.
+
+Three reasons, in order of weight, and the decision is recorded in a comment
+on `noteStationary` so it is not re-litigated by accident.
+
+1. **That is the one path where a moving phone is already inside a burst**, so
+   it is the one path where "on wifi" could end a drive. A car at a long red
+   light on its own hotspot, a train in a tunnel, a bus in traffic — each
+   reports itself stationary for a while, on wifi, mid-journey. The asymmetry
+   decides it: declining to *start* a burst saves up to 45 minutes and risks
+   nothing, because the departure geofence and the next significant change
+   both still start one. Ending one early saves only the remainder and risks
+   the rest of a drive.
+2. **The path it would hang off looks dead.** `stationarySince` needs
+   `update.isStationary` true twice, 300 s apart, with no intervening
+   non-stationary update — and on 2026-11-29 a burst survived **38 minutes** in
+   a driveway and was ended by the 45-minute cap, not by this. Whether iOS
+   never set the flag or the grace kept being reset **is not established and
+   cannot be established here**. Nothing was built on it. If it is revisited
+   with a device, prove first that `log show --predicate 'process == "Casa"'`
+   contains `burst N ended (stationary)` for a phone parked outside a saved
+   place; until that line has been seen, that path is not a foundation.
+3. There is no battery left to win: the 45-minute cap already bounds a leaked
+   burst and only rolls over while `travellingNow()` is true.
+
+#### The network NAME — the entitlement, and why the name never leaves the phone
+
+Interface type needs nothing. The network's **name** needs
+`com.apple.developer.networking.wifi-info` (ACCESS_WIFI_INFORMATION on the App
+ID in Apple's portal) plus location authorization, which the collector holds as
+Always. It is declared in `ios/project.yml` under
+`targets.Casa.entitlements.properties`, because XcodeGen **generates**
+`Casa/Casa.entitlements` from that block and there is no checked-in file to
+edit. Read with `NEHotspotNetwork.fetchCurrent`; `CNCopyCurrentNetworkInfo` is
+deprecated and returns nil on current iOS even with the entitlement.
+
+**A build signed without the capability does not fail.** `fetchCurrent` simply
+answers nil, which the collector already treats as "cannot say" — never as
+"not home". Same for the simulator, and for a phone that has not yet been
+re-provisioned.
+
+**There is no new permission prompt, so nothing is added to §1.** iOS gates the
+network name on the entitlement plus the location authorization the collector
+already holds; it does not ask the user again. If Devon sees a new prompt after
+this build, that is a finding and not an expectation.
+
+**casa never learns the household's network names, and neither does this
+repo** (which is public). The design is **on-device learning, per place**:
+
+- When the phone is inside a saved place's geofence, on wifi, and not
+  positively travelling, it records that network against that place as
+  `SHA256(salt ‖ ssid)` truncated to 128 bits. The salt is 32 random bytes
+  generated once and kept in the Keychain beside the collector credential,
+  with the same `kSecAttrAccessibleAfterFirstUnlock` accessibility — a geofence
+  wake happens with the phone locked in a pocket, and a salt that could not be
+  read then would silently stop all matching.
+- Seeing that hash again later is evidence of being at that place. Up to four
+  networks per place (a 2.4 and a 5 GHz name, a guest network), newest first,
+  so a router swap pushes the dead one out by itself.
+- **Only a boolean ever goes on the wire**: `network_at_place`. No name, no
+  hash, no place id.
+- `apply(enabled: false)` forgets all of it, salt included. A deleted place
+  takes its networks with it.
+
+Chosen over a configured home SSID on the server because that needs a config
+edit, puts a network name in reach of a public repo, only ever covers home, and
+breaks the day Devon changes his router. **How much the hash is worth, said
+honestly:** SSIDs are low-entropy, so anyone holding *both* the salt and the
+hash can confirm a guess. It is not protection against the owner of the device
+and does not pretend to be. What it buys is that the artefact in `UserDefaults`
+— the thing that lands in a backup or a container dump — is not a readable list
+of the household's networks. The real protection is architectural: the name
+never goes on the wire at all.
+
+#### `network_at_place` is reported and is NOT a decision input
+
+Deliberate, and the reason is the trap again. **A car parked in Devon's
+driveway is inside the home geofence**; with its hotspot on and the phone
+joined, the store learns the car's hotspot as a "home" network, and no hash can
+tell it from the house router. Letting that suppress a speedless mid-drive fix
+would reinstate the 2026-11-30 bug exactly.
+
+It could not help anyway: a learned place network is a strict **subset** of "on
+wifi", so every case it would decline is declined already by rule 3 above; and
+*requiring* it would narrow the suppression to uselessness, since a shop's wifi
+is not a learned place network and the shop car park is the whole gap.
+
+So **the geofence wins wherever the two disagree, by construction rather than
+by a tiebreak** — the geofence is the only one of the two wired into a decision
+at all. A learned network cannot create an edge, cannot suppress one, and
+cannot claim a place the geometry denies. Promoting it to a decision input needs
+evidence from the server data first: a week in which `network_at_place` is
+never true on a `trigger = 'burst'` row during a drive. That would be a
+signature change on `shouldStartBurst`, which is visible in review.
+
+#### What §7.6 does not prove
+
+Nothing here has been on a phone, and nothing here has been through a Swift
+compiler. Specifically unproven and needing a device: that `NWPathMonitor`
+delivers a path early enough in a background launch to be useful at all (the
+collector may live ~135 ms, and "no path yet" is the designed answer when it
+does not); that `NEHotspotNetwork.fetchCurrent` answers at all once the
+capability is live; that the Keychain salt is readable on a locked-phone
+geofence wake; and whether a learned network ever turns out to be a car's
+hotspot in practice. The envelope keys are what make all four answerable from
+the database rather than from a Mac.
 
 ---
 

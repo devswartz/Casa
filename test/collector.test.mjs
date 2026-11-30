@@ -85,7 +85,8 @@ const {
   INGEST_ROUTINE, FUTURE_TOLERANCE_MS, collectsForCasa,
 } = await import('../dist/people.js');
 const {
-  COLLECTOR_NAME, DeviceEnvelopes, ENVELOPE_KEYS, collectorReport, parseEnvelope,
+  COLLECTOR_NAME, DeviceEnvelopes, ENVELOPE_KEYS, collectorReport, networkRead,
+  parseEnvelope,
 } = await import('../dist/collector.js');
 const { labDetail, labOverview } = await import('../dist/lab.js');
 const { registerRoutes } = await import('../dist/routes.js');
@@ -1042,6 +1043,20 @@ const FULL_ENVELOPE = {
   last_trigger: 'burst',
 };
 
+/**
+ * The same app one release later, when it learned about interfaces.
+ *
+ * Kept SEPARATE from FULL_ENVELOPE rather than folded into it, and that is
+ * deliberate: every test above sends what it sent before the key existed, so
+ * "an app that does not mention its network" stays covered by twenty tests
+ * instead of by one that remembers to check.
+ *
+ * There is no network NAME in here and there must never be one. The phone
+ * decides on its own, against a salted hash in its Keychain, whether the wifi
+ * it sees is one it has seen inside a saved place, and uploads the yes or no.
+ */
+const NET_ENVELOPE = { ...FULL_ENVELOPE, network: 'wifi', network_known: true, network_at_place: true };
+
 test('the whole contract is read, and every field lands where it is named', () => {
   const e = parseEnvelope(FULL_ENVELOPE);
   assert.equal(e.collector, 'casa:ios');
@@ -1063,7 +1078,22 @@ test('the whole contract is read, and every field lands where it is named', () =
   for (const k of Object.keys(FULL_ENVELOPE)) {
     assert.ok(ENVELOPE_KEYS.includes(k), `${k} is not in the known-key list`);
   }
-  assert.equal(ENVELOPE_KEYS.length, 11);
+  assert.equal(ENVELOPE_KEYS.length, 14);
+
+  /* And the three keys added later the same day, through the identical call.
+     An app that does not mention them reads as null, not as false. */
+  assert.equal(e.network, null);
+  assert.equal(e.network_known, null);
+  assert.equal(e.network_at_place, null);
+  const n = parseEnvelope(NET_ENVELOPE);
+  assert.equal(n.network, 'wifi');
+  assert.equal(n.network_known, true);
+  assert.equal(n.network_at_place, true);
+  // Recognised, so NOT reported as something this server does not read.
+  assert.deepEqual(n.unknown_keys, []);
+  for (const k of Object.keys(NET_ENVELOPE)) {
+    assert.ok(ENVELOPE_KEYS.includes(k), `${k} is not in the known-key list`);
+  }
 });
 
 test('a malformed envelope is null, never a throw and never a half-read row', () => {
@@ -1090,11 +1120,14 @@ test('a malformed envelope is null, never a throw and never a half-read row', ()
     collector: 7, authorization: {}, precise: 'yes', battery_state: [],
     queued: 'lots', bursting: 1, burst_started_ts: 'soon', burst_reason: null,
     spine: 'on', launches: -4, last_trigger: 99,
+    network: 5, network_known: 'yes', network_at_place: 'no',
   });
   assert.deepEqual(junk, {
     collector: null, authorization: null, precise: null, battery_state: null,
     queued: null, bursting: null, burst_started_ms: null, burst_reason: null,
-    spine: null, launches: null, last_trigger: null, unknown_keys: [],
+    spine: null, launches: null, last_trigger: null,
+    network: null, network_known: null, network_at_place: null,
+    unknown_keys: [],
   });
 });
 
@@ -1835,6 +1868,425 @@ test('a point older than the window is not counted as today', () => {
   assert.equal(week.total, 2);
   assert.deepEqual(week.triggers.map((t) => t.trigger).sort(), ['burst', 'slc']);
   people.close();
+});
+
+/* ==================================== what it is connected over ===
+ *
+ * `network`, `network_known` and `network_at_place`, added 2026-11-30 after
+ * Devon asked whether the app knows it is on wifi so it can save battery.
+ *
+ * WHY THE SERVER HALF OF THIS IS WORTH A SECTION. Cars have wifi hotspots. The
+ * iOS side only ever uses "on wifi" as a tiebreaker on a phone it has ALREADY
+ * judged stationary — but if that constraint slipped, a phone joining a car's
+ * hotspot would be read as parked, the collector would drop to the spine's
+ * ~300 s floor, and the morning of 2026-11-30 would come back with its cause
+ * moved somewhere harder to find. Its signature is a commute that reads as a
+ * wall of `slc` WHILE the envelope said `wifi`, so this is the half that makes
+ * that combination legible without anybody opening SQL.
+ *
+ * FOUR RULES, three of them inherited and one new:
+ *
+ *  1. Tri-state, like every other boolean here: `network_known: false` means
+ *     the path monitor has not answered yet, which is NOT the same fact as
+ *     `network: 'none'`. Nothing may read the first as the second.
+ *  2. An unrecognised `network` string is kept as itself, like `last_trigger`.
+ *  3. A malformed envelope still costs no points.
+ *  4. NO NETWORK NAME EXISTS ANYWHERE IN CASA. The phone keeps a salted hash
+ *     in its Keychain and uploads a boolean. If a future build ever sends an
+ *     SSID it must show up in `unknown_keys` as a visible surprise — never be
+ *     absorbed by a field that was quietly waiting for it. This repo is public.
+ *
+ * And the honest limit, asserted below as words on the screen: the network
+ * comes from the in-memory envelope ledger (one batch) and the mix comes from
+ * `location_points` (one day). They are printed side by side. Neither surface
+ * claims they were simultaneous, because casa does not store a network per
+ * point and this page may not imply a join it is not doing.
+ */
+
+test('the network trio is tri-state, and an unknown value is kept as itself', () => {
+  /* Rule 1 and rule 2, enumerated. The pairs are [sent, expected]. */
+  for (const [sent, expected] of [
+    ['wifi', 'wifi'], ['cellular', 'cellular'], ['other', 'other'], ['none', 'none'],
+    // A word a newer build invented: a hole here would make the next question
+    // unanswerable for as long as this server is older than the app.
+    ['ethernet', 'ethernet'], ['WIFI', 'WIFI'], ['  wifi  ', 'wifi'],
+    // Not a string is not an interface.
+    [7, null], [true, null], [false, null], [{}, null], [['wifi'], null], ['', null],
+  ]) {
+    assert.equal(parseEnvelope({ network: sent }).network, expected,
+      `network ${JSON.stringify(sent)} was read as something else`);
+  }
+  for (const key of ['network_known', 'network_at_place']) {
+    assert.equal(parseEnvelope({ [key]: true })[key], true);
+    assert.equal(parseEnvelope({ [key]: false })[key], false);
+    // "Did not say" is its own answer, and the falsy lookalikes are not `false`.
+    assert.equal(parseEnvelope({})[key], null);
+    for (const v of [0, '', 'false', 'true', 1, null, undefined, [], {}]) {
+      assert.equal(parseEnvelope({ [key]: v })[key], null,
+        `${key}: ${JSON.stringify(v)} was coerced to a boolean`);
+    }
+  }
+});
+
+test('network_known: false is "not worked out yet", never "no network"', () => {
+  /*
+   * The distinction this key exists for. A monitor that has not produced a path
+   * knows NOTHING; a path with no interface on it is an observation. Reading
+   * the first as the second is how a phone with a working connection gets
+   * diagnosed as offline.
+   */
+  const read = (over) => networkRead(parseEnvelope({ ...NET_ENVELOPE, ...over }), null);
+
+  const pending = read({ network: null, network_known: false, network_at_place: null });
+  assert.equal(pending.value, null);
+  assert.equal(pending.known, false);
+  assert.equal(pending.word, 'not worked out yet');
+  assert.equal(pending.wifi, false);
+  assert.match(pending.why, /not "no network"/);
+
+  // ...and the OTHER fact, through the identical call: an observed 'none'.
+  const none = read({ network: 'none' });
+  assert.equal(none.word, 'none');
+  assert.equal(none.wifi, false);
+  assert.match(none.why, /no network at all/);
+  assert.notEqual(none.word, pending.word);
+
+  // Nothing said at all is a third answer, and it is not either of those.
+  const silent = networkRead(parseEnvelope({}), null);
+  assert.equal(silent.word, null);
+  assert.equal(silent.why, null);
+  assert.equal(silent.wifi, false);
+
+  // POSITIVE CONTROL through the identical call: wifi really does read as wifi,
+  // or every `false` above would pass over a function that always says no.
+  const wifi = read({});
+  assert.equal(wifi.word, 'wifi');
+  assert.equal(wifi.wifi, true);
+  assert.match(wifi.why, /seen at a saved place/);
+  assert.equal(read({ network_at_place: false }).why, 'not one it has seen at a saved place');
+  assert.equal(read({ network_at_place: null }).why, null);
+});
+
+test('the network changes no state, no colour and no severity', () => {
+  /*
+   * It is DIAGNOSTIC. The card's colour comes from the permission, the silence
+   * and the degradations — never from an interface, because a phone at home on
+   * house wifi all day produces the same reading as the regression this is for
+   * and an amber on an ordinary Tuesday is how a lamp stops meaning anything.
+   */
+  const now = 1_764_600_000_000;
+  const state = (over) => collectorReport({
+    roster: [{ key: 'person_one', name: 'Person One', casa: true }],
+    rows: [{ person: 'person_one', device: 'device:aaaa', at_ms: now - 60_000,
+      envelope: parseEnvelope({ ...NET_ENVELOPE, ...over }) }],
+    quietMs: 45 * 60_000, nowMs: now,
+  }).people[0];
+
+  for (const over of [
+    {}, { network: 'cellular' }, { network: 'none' }, { network: 'ethernet' },
+    { network: null, network_known: false }, { network_at_place: false },
+    { network: null, network_known: null, network_at_place: null },
+  ]) {
+    const p = state(over);
+    assert.equal(p.state, 'bursting', `${JSON.stringify(over)} changed the state`);
+    assert.equal(p.severity, 'ok', `${JSON.stringify(over)} changed the colour`);
+    assert.deepEqual(p.notes, [], `${JSON.stringify(over)} manufactured a note`);
+  }
+  // POSITIVE CONTROL through the identical call: something that IS supposed to
+  // move the state still moves it, so the seven passes above are not a report
+  // that has stopped reading its input.
+  assert.equal(state({ precise: false }).state, 'degraded');
+  assert.equal(state({ precise: false }).severity, 'warn');
+});
+
+test('no network NAME exists in the contract, and one that arrives is a surprise', () => {
+  /*
+   * Rule 4, mechanically. casa holding the household's network names is exactly
+   * what the on-phone hashing design avoids, and this repo is public — so the
+   * check is not "we did not add one", it is that an SSID arriving on the wire
+   * lands in `unknown_keys` where a person can see it.
+   */
+  for (const k of ENVELOPE_KEYS) {
+    assert.ok(!/ssid|name|hash/i.test(k), `${k} looks like it carries a network name`);
+  }
+  // POSITIVE CONTROL for that scan: the trio really is in the list, so the
+  // loop above is not passing over an empty array.
+  for (const k of ['network', 'network_known', 'network_at_place']) {
+    assert.ok(ENVELOPE_KEYS.includes(k), `${k} is missing from the contract`);
+  }
+
+  const e = parseEnvelope({
+    ...NET_ENVELOPE, ssid: 'HomeNet-5G', bssid: 'aa:bb:cc:dd:ee:ff',
+    network_name: 'HomeNet-5G', network_hash: 'deadbeef',
+  });
+  // Named, so a maintainer sees it — and the four VALUES are nowhere.
+  assert.deepEqual(e.unknown_keys.sort(),
+    ['bssid', 'network_hash', 'network_name', 'ssid']);
+  assert.ok(!JSON.stringify(e).includes('HomeNet-5G'),
+    'a network name was absorbed into the envelope');
+  assert.ok(!JSON.stringify(e).includes('aa:bb:cc'));
+  // And the parsed shape is exactly the contract: no field was waiting for it.
+  assert.deepEqual(Object.keys(e).sort(), [
+    'authorization', 'battery_state', 'burst_reason', 'burst_started_ms',
+    'bursting', 'collector', 'last_trigger', 'launches', 'network',
+    'network_at_place', 'network_known', 'precise', 'queued', 'spine',
+    'unknown_keys',
+  ]);
+});
+
+test('an envelope whose network fields are junk still stores every point', async () => {
+  /*
+   * Rule 3. The points are the payload and this is a footnote on them. The
+   * envelope here is the worst case: the new keys are the wrong types AND it
+   * carries a name the server has never heard of.
+   */
+  const h = await harness();
+  const secret = (await enrol(h)).body.collector.credential;
+  const base = Date.now() - 5 * 3_600_000;
+  const r = await post(h, secret, {
+    points: [0, 1, 2, 3, 4].map((i) => ({
+      lat: WORK.lat, lon: WORK.lon + i * 0.004, ts_ms: base + i * 10 * MIN, trigger: 'slc',
+    })),
+    device: {
+      ...FULL_ENVELOPE, network: { kind: 'wifi' }, network_known: 'yes',
+      network_at_place: [], ssid: 'HomeNet-5G',
+    },
+  });
+  assert.equal(r.statusCode, 200);
+  // The COUNT first: this assertion is the whole test.
+  assert.equal(r.json().stored, 5, JSON.stringify(r.json().results));
+  assert.equal(pointCount(h.db, 'person_one'), 5);
+
+  const page = (await h.app.inject({ method: 'GET', url: '/api/v1/lab/collector' })).json();
+  const row = page.rows.find((x) => x.name === 'Network');
+  assert.ok(row, page.rows.map((x) => x.name).join(' | '));
+  // Junk is "did not say", which is a dash — not a guess at an interface.
+  assert.equal(row.value, '—');
+  // The unknown key is NAMED, and its value is nowhere on the page.
+  const unknown = page.rows.find((x) => x.name === 'Fields this version does not read');
+  assert.ok(unknown, 'an unknown key was swallowed');
+  assert.match(unknown.sub, /\bssid\b/);
+  assert.ok(!JSON.stringify(page).includes('HomeNet-5G'),
+    'a network name reached the Lab page');
+});
+
+test('the network and the day reach a human on the card and its page', async () => {
+  const h = await harness();
+  const secret = (await enrol(h)).body.collector.credential;
+  const base = Date.now() - 4 * 3_600_000;
+  /* A duty-cycled burst: mostly `burst`, still sparse. */
+  const mix = ['burst', 'burst', 'burst', 'slc', 'place'];
+  const r = await post(h, secret, {
+    points: mix.map((trigger, i) => ({
+      lat: WORK.lat, lon: WORK.lon + i * 0.004, ts_ms: base + i * 10 * MIN, trigger,
+    })),
+    device: NET_ENVELOPE,
+  });
+  assert.equal(r.json().stored, 5, JSON.stringify(r.json().results));
+
+  const card = (await h.app.inject({ method: 'GET', url: '/api/v1/lab' }))
+    .json().panels.find((x) => x.key === 'collector');
+  assert.ok(card, 'the collector card is missing');
+  /* The card's sub line is ALL last-report: the state, the age, the interface.
+     The bars beside it are the day. */
+  assert.match(card.sub, /on wifi$/);
+  assert.deepEqual(card.dots, [{ label: 'Person One', ok: true, sub: 'Bursting · on wifi' }]);
+  assert.deepEqual(card.bars.map((b) => b.label), ['burst', 'place', 'slc']);
+
+  const page = (await h.app.inject({ method: 'GET', url: '/api/v1/lab/collector' })).json();
+  const byName = (n) => page.rows.find((x) => x.name === n);
+  assert.equal(byName('Network').value, 'wifi');
+  assert.match(byName('Network').sub, /seen at a saved place/);
+  // The pairing, as one phrase: the phone's last word and the day's biggest
+  // share of wake-ups. 3 of 5 is 60%.
+  assert.equal(byName('Network beside the day').value, 'wifi · 60% burst');
+  /* AND THE CAVEAT IS ON SCREEN. Two measurements, printed side by side; casa
+     does not store a network per point and must not imply that it does. */
+  assert.match(byName('Network beside the day').sub, /not joined/);
+  /* And HOW OLD the left half is, inline: the one way this row could mislead is
+     a reader taking a network reported hours later as the network during the
+     drive, so the row carries its own age rather than leaving it two rows up. */
+  assert.match(byName('Network beside the day').sub, /last batch, \d+\s?\S* ago,/);
+  assert.match(page.note, /not the same measurement/);
+  // The household figure, which only exists because something answered.
+  const wifiStat = page.stats.find((x) => x.label === 'On wifi');
+  assert.ok(wifiStat, page.stats.map((x) => x.label).join(' | '));
+  assert.equal(wifiStat.value, '1');
+
+  /*
+   * POSITIVE CONTROL, through the identical two routes: an app that says
+   * nothing about its network reads as a dash and the household figure is
+   * OMITTED rather than drawn as a 0 — "nobody is on wifi" is a measurement
+   * casa has not made. Without this half, every assertion above would pass
+   * over a page that prints the same thing whatever the phone sends.
+   */
+  const q = await harness();
+  const qsecret = (await enrol(q)).body.collector.credential;
+  await post(q, qsecret, {
+    points: mix.map((trigger, i) => ({
+      lat: WORK.lat, lon: WORK.lon + i * 0.004, ts_ms: base + i * 10 * MIN, trigger,
+    })),
+    device: FULL_ENVELOPE,
+  });
+  const qcard = (await q.app.inject({ method: 'GET', url: '/api/v1/lab' }))
+    .json().panels.find((x) => x.key === 'collector');
+  assert.deepEqual(qcard.dots, [{ label: 'Person One', ok: true, sub: 'Bursting' }]);
+  assert.ok(!/wifi/.test(qcard.sub), qcard.sub);
+  const qpage = (await q.app.inject({ method: 'GET', url: '/api/v1/lab/collector' })).json();
+  assert.equal(qpage.rows.find((x) => x.name === 'Network').value, '—');
+  assert.equal(qpage.stats.find((x) => x.label === 'On wifi'), undefined);
+  // The day is still there, so the dash above is about the network and not
+  // about a page that lost its data.
+  assert.equal(qpage.rows.find((x) => x.name === 'Network beside the day').value,
+    'network not reported · 60% burst');
+  assert.ok(qpage.rows.some((x) => x.name === 'Woken by burst' && x.value === '3'));
+});
+
+test('two phones say two different things, and the card counts them', async () => {
+  /*
+   * The household case, which the single-member harness above cannot show: the
+   * per-phone answer rides on each dot and the card's own line carries the
+   * count. `1 on wifi` sits with `0 bursting` rather than after the worst
+   * phone's name, so it cannot be misread as a fact about that one phone.
+   */
+  const ctx = {
+    collector: collectorReport({
+      roster: [
+        { key: 'person_one', name: 'Person One', casa: true },
+        { key: 'person_two', name: 'Person Two', casa: true },
+      ],
+      rows: [
+        { person: 'person_one', device: 'device:aaaa', at_ms: Date.now() - 60_000,
+          envelope: parseEnvelope({ ...NET_ENVELOPE, bursting: false }) },
+        /* The other phone's monitor has not answered yet — which is NOT 'none',
+           and the card has to say the difference in the words it has room for. */
+        { person: 'person_two', device: 'device:bbbb', at_ms: Date.now() - 120_000,
+          envelope: parseEnvelope({ ...NET_ENVELOPE, bursting: false, network: null, network_known: false }) },
+      ],
+      quietMs: 45 * 60_000,
+    }),
+  };
+  const card = (await labOverview(() => true, { prometheus: false }, ctx)).panels
+    .find((x) => x.key === 'collector');
+  assert.equal(card.sub, '0 bursting, 1 on wifi · worst: Person One, reporting');
+  assert.deepEqual(card.dots, [
+    { label: 'Person One', ok: true, sub: 'Reporting · on wifi' },
+    { label: 'Person Two', ok: true, sub: 'Reporting · network not worked out yet' },
+  ]);
+  const page = await labDetail('collector', ctx);
+  assert.equal(page.stats.find((x) => x.label === 'On wifi').value, '1');
+
+  /* POSITIVE CONTROL through the identical call: with neither phone mentioning
+     a network the clause and the figure both disappear, rather than reading as
+     "0 on wifi" over a question nobody answered. */
+  const old = {
+    collector: collectorReport({
+      roster: [{ key: 'person_one', name: 'Person One', casa: true }],
+      rows: [{ person: 'person_one', device: 'device:aaaa', at_ms: Date.now() - 60_000,
+        envelope: parseEnvelope({ ...FULL_ENVELOPE, bursting: false }) }],
+      quietMs: 45 * 60_000,
+    }),
+  };
+  const oldCard = (await labOverview(() => true, { prometheus: false }, old)).panels
+    .find((x) => x.key === 'collector');
+  assert.ok(!/wifi/.test(oldCard.sub), oldCard.sub);
+  assert.equal((await labDetail('collector', old)).stats.find((x) => x.label === 'On wifi'), undefined);
+});
+
+test('a wall of slc while the envelope said wifi is legible on the card', async () => {
+  /*
+   * THE REGRESSION THIS WAS BUILT TO CATCH, as it would actually arrive: a
+   * commute's worth of points, every one of them woken by the significant-
+   * location-change monitor, from a phone reporting wifi. That is a car
+   * hotspot being read as "parked" — and the point of this test is that it
+   * reads off the card in words rather than needing a query.
+   *
+   * It is deliberately NOT a fault light. The same reading comes from a phone
+   * parked at home on house wifi, because a stationary phone's fixes are
+   * throttled; colouring it would colour an ordinary Tuesday.
+   */
+  const h = await harness();
+  const secret = (await enrol(h)).body.collector.credential;
+  const base = Date.now() - 3 * 3_600_000;
+  const r = await post(h, secret, {
+    points: Array.from({ length: 10 }, (_, i) => ({
+      lat: WORK.lat, lon: WORK.lon + i * 0.004, ts_ms: base + i * 5 * MIN, trigger: 'slc',
+    })),
+    device: { ...NET_ENVELOPE, bursting: false, burst_started_ts: null, burst_reason: null },
+  });
+  assert.equal(r.json().stored, 10, JSON.stringify(r.json().results));
+
+  const page = (await h.app.inject({ method: 'GET', url: '/api/v1/lab/collector' })).json();
+  const row = page.rows.find((x) => x.name === 'Network beside the day');
+  assert.equal(row.value, 'wifi · 100% slc');
+  // Uncoloured, on purpose, and the state is still decided by the permission
+  // and the silence rather than by an interface.
+  assert.equal(row.state, undefined);
+  assert.equal(page.rows.find((x) => x.name === 'Status').value, 'Reporting');
+
+  const card = (await h.app.inject({ method: 'GET', url: '/api/v1/lab' }))
+    .json().panels.find((x) => x.key === 'collector');
+  assert.match(card.sub, /on wifi$/);
+  assert.deepEqual(card.bars.map((b) => `${b.label} ${b.sub}`), ['slc 10 · 100%']);
+
+  /*
+   * POSITIVE CONTROL through the identical route: the same wall of `slc` from a
+   * phone on CELLULAR reads as cellular. Without it, "wifi · 100% slc" above
+   * would pass over a row that says wifi whatever arrived.
+   */
+  const c = await harness();
+  const csecret = (await enrol(c)).body.collector.credential;
+  await post(c, csecret, {
+    points: Array.from({ length: 10 }, (_, i) => ({
+      lat: WORK.lat, lon: WORK.lon + i * 0.004, ts_ms: base + i * 5 * MIN, trigger: 'slc',
+    })),
+    device: { ...NET_ENVELOPE, network: 'cellular', network_at_place: false },
+  });
+  const cpage = (await c.app.inject({ method: 'GET', url: '/api/v1/lab/collector' })).json();
+  assert.equal(cpage.rows.find((x) => x.name === 'Network beside the day').value,
+    'cellular · 100% slc');
+  assert.equal(cpage.stats.find((x) => x.label === 'On wifi').value, '0');
+});
+
+test('nothing load-bearing reads the network, and no column holds one', () => {
+  /*
+   * The same scan the trigger and the envelope got, for the same reason: the
+   * network is client-supplied, so the day something gates on it a build of the
+   * app can widen its own access — and the day it reaches `shouldStore` the
+   * measurement starts perturbing the measured.
+   */
+  const people = readFileSync(join(root, 'src', 'people.ts'), 'utf8');
+  for (const [name, needle] of [
+    ['shouldStore', 'export function shouldStore('],
+    ['placeFor', 'private placeFor('],
+    ['deriveVisit', 'private deriveVisit('],
+    ['timeline', '  timeline('],
+    ['track', '  track(key: string'],
+    ['triggers', '  triggers(windowMs'],
+  ]) {
+    const at = people.indexOf(needle);
+    assert.ok(at > 0, `the scan missed ${name}`);
+    assert.ok(!/\bnetwork/i.test(people.slice(at, people.indexOf('\n  }', at))),
+      `${name}() now reads the network`);
+  }
+  /* POSITIVE CONTROL for that slicing: it does find the thing it is shaped to
+     find. Six clean function bodies and a regex that never matches look the
+     same from here. */
+  const counter = people.indexOf('  triggers(windowMs');
+  assert.match(people.slice(counter, people.indexOf('\n  }', counter)), /\btrigger\b/);
+
+  // No store, no schema and no migration mentions it: there is no per-point
+  // network column, by decision — the pairing on the Lab page is the honest
+  // shape, and a column would be a live migration for a diagnostic.
+  assert.ok(!/\bnetwork\b/i.test(people), 'src/people.ts now mentions the network');
+  for (const f of ['policy.ts', 'auth.ts', 'devicecreds.ts', 'session.ts']) {
+    assert.ok(!/\bnetwork\b/i.test(readFileSync(join(root, 'src', f), 'utf8')),
+      `src/${f} now reads the network`);
+  }
+  // POSITIVE CONTROL: the two files that ARE allowed to know about it do.
+  for (const f of ['collector.ts', 'lab.ts']) {
+    assert.match(readFileSync(join(root, 'src', f), 'utf8'), /\bnetwork\b/);
+  }
 });
 
 // ------------------------------------- one batch, one nudge to an open Map ---

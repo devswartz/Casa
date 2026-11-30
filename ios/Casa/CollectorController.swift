@@ -341,6 +341,10 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
         attach()
         refreshDeviceState()
         rearm(reason: "foreground")
+        /* After `rearm`, which is what starts the network observer. A person
+           holding the phone at home, on the house wifi, is the most reliable
+           learning moment there is. */
+        learnPlaceNetworkIfParked()
         CollectorUploader.shared.drain()
     }
 
@@ -374,6 +378,10 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
             CollectorStore.shared.clearQueue()
             CollectorStore.shared.setPlaces([])
             CollectorDefaults.reset()
+            /* Including the learned wifi networks and their salt. A collector
+               that has been switched off must not keep a record of the
+               household's networks, salted or not. */
+            CollectorPlaceNetworks.forget()
             stop(reason: "disabled by the server")
             publishStatus()
             return
@@ -399,7 +407,10 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
                 guard abs(lat) <= 90, abs(lon) <= 180, radius >= 20, radius <= 20_000 else { return nil }
                 return CollectorPlace(id: id, lat: lat, lon: lon, radius: radius)
             }
-            CollectorStore.shared.setPlaces(Array(parsed.prefix(maxGeofences)))
+            let kept = Array(parsed.prefix(maxGeofences))
+            CollectorStore.shared.setPlaces(kept)
+            /* A deleted place must not leave its learned networks behind. */
+            CollectorPlaceNetworks.prune(toPlaces: Set(kept.map { $0.id }))
             if parsed.count > maxGeofences {
                 NSLog("%@", "casa collector: \(parsed.count) places, keeping the first \(maxGeofences) (Apple's budget)")
             }
@@ -562,6 +573,26 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
             NSLog("%@", "casa collector: armed (\(reason))")
         }
         startMonitorLoop()
+        /*
+         * THE NETWORK OBSERVER STARTS HERE, NOT IN `attach()`.
+         *
+         * `attach()` runs on every launch that did not stand down, including
+         * one with no credential — and this collector ships dark: "no prompts,
+         * no monitoring, no network, no retries" on a phone where nothing has
+         * been switched on. An NWPathMonitor is monitoring. By this line the
+         * credential is held and the authorization is Always, which is exactly
+         * the state in which the collector is allowed to observe anything.
+         *
+         * Idempotent, because `rearm` runs on launch, on foreground, on a
+         * bridge message and on an authorization change.
+         */
+        CollectorNetworkObserver.shared.start()
+        /* The first path and the first network name arrive AFTER this method
+           returns, so learning has to be told rather than asked. Idempotent:
+           it is the same closure every time, capturing nothing. */
+        CollectorNetworkObserver.shared.onNetworkIdentified = {
+            CollectorController.shared.learnPlaceNetworkIfParked()
+        }
         refreshDeviceState()
         publishStatus()
     }
@@ -582,6 +613,12 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
         manager.stopMonitoringSignificantLocationChanges()
         spineRunning = false
         endBurst(reason: "stopped")
+        /* The system resource and its queue, released where everything else is
+           released. NOT in `endBurst`: the network state is read when no burst
+           is running, to decide whether to start one, so tearing it down per
+           burst would leave it unknown — and therefore inert — for the rest of
+           the process. */
+        CollectorNetworkObserver.shared.cancel()
         if let monitor {
             Task { for id in await monitor.identifiers { await monitor.remove(id) } }
         }
@@ -707,6 +744,12 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
             NSLog("%@", "casa collector: arrived at \(event.identifier)")
             captureCurrent(trigger: "place")
             endBurst(reason: "arrived at " + event.identifier)
+            /* The arrival instant is the most certain "inside this place" this
+               app ever gets, so it is the best moment to learn the network —
+               though joining a wifi network takes seconds and this will often
+               be too early. The foreground and significant-change paths pick
+               up whatever this misses. */
+            learnPlaceNetworkIfParked()
         case .unsatisfied:
             NSLog("%@", "casa collector: left \(event.identifier)")
             captureCurrent(trigger: "place")
@@ -751,9 +794,18 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
         // answer to a one-shot request for an edge we already handled.
         if !answeringRequest, !burst.running, last.horizontalAccuracy >= 0,
            cadence.shouldStartBurst(speed: last.speed >= 0 ? last.speed : nil,
-                                    insideAKnownPlace: insideAKnownPlace(last)) {
+                                    insideAKnownPlace: insideAKnownPlace(last),
+                                    /* A TIEBREAKER AND NOTHING MORE. False
+                                       whenever the path is still unknown, and
+                                       ignored entirely unless the fix carries
+                                       a VALID speed below walking pace — see
+                                       CollectorCadence.shouldStartBurst for
+                                       the car-hotspot trap this ordering
+                                       exists to close. */
+                                    onWifi: CollectorNetworkObserver.shared.state.onWifi) {
             startBurst(reason: "significant change")
         }
+        learnPlaceNetworkIfParked(from: last)
         CollectorUploader.shared.drain()
         publishStatus()
     }
@@ -883,6 +935,43 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
         burst.noteUpdate(at: Date())
     }
 
+    /*
+     * SHOULD A RUNNING BURST END WHEN THE PHONE GOES STATIONARY-ON-WIFI?
+     * DECIDED 2026-11-30: NO, AND NOTHING WIFI-DRIVEN WAS ADDED HERE.
+     *
+     * Three reasons, in order of weight.
+     *
+     *  1. THIS IS THE ONE PATH WHERE A MOVING PHONE IS ALREADY IN A BURST, so
+     *     it is the one path where "on wifi" could end a drive. A car at a long
+     *     red light on its own hotspot, a train in a tunnel, a bus in traffic:
+     *     each reports itself stationary for a while, on wifi, mid-journey. End
+     *     the burst there and the rest of the journey is the spine alone —
+     *     five-minute dots, which IS the bug of 2026-11-30 with the cause moved
+     *     somewhere nobody would look. The asymmetry decides it: declining to
+     *     START a burst saves up to 45 minutes of GPS and risks nothing,
+     *     because the departure geofence and the next significant change both
+     *     still start one. Ending one early saves only the remainder and risks
+     *     the whole rest of a drive.
+     *  2. THE PATH IT WOULD HAVE TO HANG OFF LOOKS DEAD. `stationarySince`
+     *     needs `update.isStationary` true twice, `stationaryGrace` (300 s)
+     *     apart, with no intervening non-stationary update to reset it — and on
+     *     2026-11-29 a burst survived 38 minutes in a driveway and was ended by
+     *     the 45-minute cap, not by this. Whether iOS never set the flag or the
+     *     grace kept being reset is NOT ESTABLISHED and cannot be established
+     *     without a device. Hanging new behaviour off a path that has never
+     *     been observed to execute would be a change that cannot be shown to
+     *     work or to fail.
+     *  3. There is no battery left to win. The 45-minute cap already bounds a
+     *     leaked burst, and `burstCapReached` only rolls over while
+     *     `travellingNow()` is true, so a burst on a genuinely parked phone
+     *     already ends at the cap rather than continuing.
+     *
+     * If this is revisited with a device in hand, the thing to prove FIRST is
+     * that `noteStationary` executes at all: `log show --predicate
+     * 'process == "Casa"'` should show "burst N ended (stationary)" for a phone
+     * parked outside a saved place. Until that line has been seen, this path is
+     * not a foundation.
+     */
     private func noteStationary(_ stationary: Bool, generation: Int) {
         guard generation == burst.generation, burst.running else { return }
         guard stationary else { stationarySince = nil; return }
@@ -948,9 +1037,51 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
     /// the CLMonitor having been built, because this has to be answerable on a
     /// launch whose monitor stood down.
     private func insideAKnownPlace(_ location: CLLocation) -> Bool {
-        CollectorStore.shared.places().contains { place in
+        placeContaining(location) != nil
+    }
+
+    /// Which place, for the one caller that needs its id: the wifi learner.
+    private func placeContaining(_ location: CLLocation) -> CollectorPlace? {
+        CollectorStore.shared.places().first { place in
             location.distance(from: CLLocation(latitude: place.lat, longitude: place.lon)) <= place.radius
         }
+    }
+
+    /*
+     * LEARNING WHICH WIFI NETWORK BELONGS TO WHICH OF CASA'S PLACES.
+     *
+     * The network name is never uploaded and never stored; what is stored is a
+     * salted hash, on this phone, under the place's id. See
+     * CollectorPlaceNetworks for the shape and for what that is and is not
+     * worth. The server only ever sees the boolean `network_at_place`.
+     *
+     * WHY THE GUARD IS "NOT POSITIVELY TRAVELLING" RATHER THAN "POSITIVELY AT
+     * REST". The stricter guard would almost never fire: a cached fix inside
+     * the home geofence routinely carries an invalid speed, and learning would
+     * then depend on catching the phone with a fresh GPS fix while parked,
+     * which is the one state this collector works hard not to be in.
+     *
+     * The cost of the looser guard is admitted rather than argued away: a car
+     * driven slowly through its own driveway, phone on the car's hotspot, can
+     * teach this store that the hotspot is a "home" network. That is survivable
+     * for exactly one reason — a learned network is NOT an input to any burst
+     * decision. It is observed and reported so that the question "would this
+     * signal have been safe?" can be answered from the server data instead of
+     * from an argument here.
+     *
+     * The geofence is the authority wherever the two disagree, by construction:
+     * a learned network cannot create an edge, cannot suppress one, and cannot
+     * claim a place the geometry denies.
+     */
+    private func learnPlaceNetworkIfParked(from fix: CLLocation? = nil) {
+        guard CollectorNetworkObserver.shared.state.onWifi else { return }
+        guard let fix = fix ?? manager.location,
+              fix.horizontalAccuracy >= 0,
+              Date().timeIntervalSince(fix.timestamp) <= 300
+        else { return }
+        guard !travellingNow() else { return }
+        guard let place = placeContaining(fix) else { return }
+        CollectorNetworkObserver.shared.learn(placeId: place.id)
     }
 
     /// Our best belief about whether the phone is travelling right now, from
@@ -1122,6 +1253,28 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
         }
         if let reason = burst.reason { envelope["burst_reason"] = reason }
         if let trigger = lastTrigger { envelope["last_trigger"] = trigger }
+        /*
+         * THE NETWORK, AS DIAGNOSTICS AND NOTHING ELSE.
+         *
+         *   network           the interface TYPE, or absent -> null when no
+         *                     path has arrived yet. Absent and `false` are
+         *                     different facts here, as everywhere in this
+         *                     envelope.
+         *   network_known     whether a path has arrived. Always written, like
+         *                     `bursting` and `spine`, so absence can only mean
+         *                     an envelope an older build left behind.
+         *   network_at_place  whether this wifi network is one learned inside
+         *                     a saved place. Absent -> null means "on wifi and
+         *                     could not identify it"; `false` means "positively
+         *                     not one of ours". NEVER the network's name, and
+         *                     never its hash: the name is turned into a salted
+         *                     hash on arrival and only this boolean leaves the
+         *                     phone.
+         */
+        let net = CollectorNetworkObserver.shared.state
+        envelope["network_known"] = net.known
+        if let kind = net.kind { envelope["network"] = kind.rawValue }
+        if let atPlace = net.atPlace { envelope["network_at_place"] = atPlace }
         CollectorDefaults.deviceEnvelope = envelope
     }
 

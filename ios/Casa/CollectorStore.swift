@@ -316,8 +316,26 @@ enum CollectorDefaults {
         set { d.set(newValue, forKey: "casa.collector.device") }
     }
 
+    /*
+     * The wifi networks learned inside casa's own places: place id -> salted
+     * hashes, newest first. See CollectorPlaceNetworks, which owns the shape
+     * and the salt; this is only where it is kept.
+     *
+     * PLIST-SAFE BY CONSTRUCTION. Strings in arrays in a dictionary, which is
+     * the whole of it — no optionals, no NSNull, nothing that could make the
+     * `set` fail silently the way the device envelope can.
+     *
+     * NEVER THE NETWORK NAME. The name is hashed on the main actor the moment
+     * NEHotspotNetwork answers and is not kept anywhere, here or in memory.
+     */
+    static var placeNetworks: [String: [String]] {
+        get { d.dictionary(forKey: "casa.collector.placeNetworks") as? [String: [String]] ?? [:] }
+        set { d.set(newValue, forKey: "casa.collector.placeNetworks") }
+    }
+
     static func reset() {
-        for k in ["origin", "lastTs", "pending", "backoffUntil", "failures", "lastUploadAt", "lastError", "device"] {
+        for k in ["origin", "lastTs", "pending", "backoffUntil", "failures", "lastUploadAt",
+                  "lastError", "device", "placeNetworks"] {
             d.removeObject(forKey: "casa.collector." + k)
         }
     }

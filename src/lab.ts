@@ -22,7 +22,8 @@ import { jellyfin } from './upstreams.js';
 import * as agentLogin from './agentlogin.js';
 import { signedPath } from './sign.js';
 import {
-  COLLECTOR_NAME, type CollectorPerson, type CollectorReport, type TriggerShare,
+  COLLECTOR_NAME, NO_TRIGGER, type CollectorPerson, type CollectorReport,
+  type NetworkRead, type TriggerShare,
 } from './collector.js';
 
 const TIMEOUT = 12_000;
@@ -902,6 +903,25 @@ function age(ms: number | null): string {
   return h < 48 ? `${h} h` : `${Math.round(h / 24)} d`;
 }
 
+/**
+ * The network as a clause small enough for a card, or null when the phone has
+ * said nothing about it.
+ *
+ * It is the phone's LAST WORD and nothing else — the card's bars are the last
+ * day, out of the database, and the two are not a join. The detail page says
+ * that in a sentence; here there is only room to keep this clause inside the
+ * same "at its last report" phrase as the age beside it.
+ *
+ * `network_known: false` is "not worked out yet", which is NOT 'none'. That
+ * distinction is the reason the key is on the wire.
+ */
+function networkClause(n: NetworkRead): string | null {
+  if (n.value === 'none') return 'no network';
+  if (n.value !== null) return `on ${n.value}`;
+  if (n.known === false) return 'network not worked out yet';
+  return null;
+}
+
 /** The headline for one person, in words a maintainer reads at a glance. */
 const COLLECTOR_WORD: Record<CollectorPerson['state'], string> = {
   never: 'Not started',
@@ -938,10 +958,19 @@ function collectorPanel(ctx: LabContext): Promise<Panel> {
        words below it are the answer to "and are they well". */
     value: `${r.reporting}/${r.expected || r.people.length}`,
     unit: 'reporting',
+    /* All of this line is the LAST REPORT — the state, how long ago, and what
+       it was connected over. The bars underneath are the last day. Keeping the
+       network inside this clause rather than next to the bars is what stops the
+       card implying a join it is not doing. `0 on wifi` is never drawn: with
+       nothing reported the figure is left off, because a zero there would read
+       as "nobody is on wifi" rather than "the question was not answered". */
     sub: r.people.length === 1
       ? `${worst.name}: ${COLLECTOR_WORD[worst.state].toLowerCase()}${
-        worst.age_ms === null ? '' : `, ${age(worst.age_ms)} ago`}`
-      : `${r.bursting} bursting · worst: ${worst.name}, ${COLLECTOR_WORD[worst.state].toLowerCase()}`,
+        worst.age_ms === null ? '' : `, ${age(worst.age_ms)} ago`}${
+        networkClause(worst.network) === null ? '' : `, ${networkClause(worst.network)}`}`
+      : `${r.bursting} bursting${
+        r.network_reported === 0 ? '' : `, ${r.on_wifi} on wifi`} · worst: ${
+        worst.name}, ${COLLECTOR_WORD[worst.state].toLowerCase()}`,
     state: r.worst,
     /* One dot per phone. `ok` is the dot's only vocabulary, so a warn and a bad
        both read as not-ok here and the words below carry the difference —
@@ -949,7 +978,11 @@ function collectorPanel(ctx: LabContext): Promise<Panel> {
     dots: r.people.map((x) => ({
       label: x.name,
       ok: x.severity === 'ok',
-      sub: COLLECTOR_WORD[x.state],
+      /* The network rides along here too, so a per-phone answer exists on the
+         card itself and not only on the page behind it. Appended, so a phone
+         that has said nothing reads exactly as it did before the key existed. */
+      sub: `${COLLECTOR_WORD[x.state]}${
+        networkClause(x.network) === null ? '' : ` · ${networkClause(x.network)}`}`,
     })),
     /*
      * AND THE LAST DAY'S CADENCE, as a bar per trigger.
@@ -980,7 +1013,7 @@ function triggerBars(trail: TriggerShare | null): Bar[] | undefined {
   }));
   if (trail.untagged > 0) {
     bars.push({
-      label: 'no trigger', pct: share(trail.untagged),
+      label: NO_TRIGGER, pct: share(trail.untagged),
       sub: `${n0(trail.untagged)} · ${pct(share(trail.untagged))}`,
       /* Idle, not warn: an older app is not a fault, and the whole point of
          this card is that it does not manufacture one out of a gap. */
@@ -1074,6 +1107,34 @@ function collectorDetail(ctx: LabContext): Promise<Detail> {
       state: e.spine === false ? 'warn' : undefined,
     });
     rows.push({ name: 'Last thing that woke it', value: e.last_trigger ?? dash });
+    /*
+     * WHAT IT IS CONNECTED OVER, and the day's mix beside it.
+     *
+     * Uncoloured on purpose. A phone at home on house wifi all day also reads
+     * as "wifi, mostly slc" — a stationary phone's fixes are throttled — so a
+     * colour here would be amber on an ordinary Tuesday. What this is for is
+     * the combination a car hotspot would produce: a COMMUTE that comes back as
+     * a wall of `slc` while the envelope said `wifi`. Shown, labelled, and left
+     * for a reader to judge.
+     *
+     * No network NAME is on this page, or anywhere else in casa: the phone
+     * uploads a boolean about a hash it keeps to itself. See src/collector.ts.
+     */
+    rows.push({
+      name: 'Network', value: x.network.word ?? dash,
+      sub: x.network.why ?? undefined,
+    });
+    if (x.network.paired !== null) {
+      rows.push({
+        name: 'Network beside the day', value: x.network.paired,
+        /* The caveat is ON SCREEN rather than in a commit message: the left
+           half is one batch's word and the right half is a day of rows, and
+           casa cannot say the two happened at the same time. */
+        sub: `the network as of this phone\u2019s last batch${
+          x.age_ms === null ? '' : `, ${age(x.age_ms)} ago`}, beside the stored `
+          + 'day\u2019s biggest share of wake-ups \u2014 read side by side, not joined',
+      });
+    }
     rows.push({
       name: 'Waiting to send', value: e.queued === null ? dash : n0(e.queued),
       state: e.queued !== null && e.queued > 0 ? 'warn' : undefined,
@@ -1109,12 +1170,23 @@ function collectorDetail(ctx: LabContext): Promise<Detail> {
       { label: 'Ever reported', value: n0(r?.reporting ?? 0),
         state: (r?.expected ?? 0) > 0 && (r?.reporting ?? 0) === 0 ? 'idle' : 'ok' },
       { label: 'Bursting', value: n0(bursting), state: bursting > 0 ? 'ok' : 'idle' },
+      /* Omitted entirely when no phone has said anything about its network: a
+         `0` here would be read as "nobody is on wifi", which is a measurement
+         casa has not made. Same rule as the grey card over a household that
+         has never reported. */
+      ...((r?.network_reported ?? 0) > 0
+        ? [{ label: 'On wifi', value: n0(r?.on_wifi ?? 0), sub: 'at their last report' }]
+        : []),
     ],
     charts: [],
     rows,
     note: 'Everything here is what the phone says about itself, so it is only as '
-      + 'honest as the app is. Nothing on this page is used to decide what anyone '
-      + 'is allowed to see — that is config/policy.yaml and nothing else.',
+      + 'honest as the app is. The network is its last word, in the batch it '
+      + 'last posted; the wake-up mix is the last day of stored points. They are '
+      + 'printed side by side and are not the same measurement, so neither one '
+      + 'proves anything about the other. No network name ever reaches casa — the '
+      + 'phone sends a yes or a no. Nothing on this page is used to decide what '
+      + 'anyone is allowed to see — that is config/policy.yaml and nothing else.',
   });
 }
 

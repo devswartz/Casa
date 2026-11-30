@@ -141,10 +141,79 @@ struct CollectorCadence {
      * still earns one, because that is a phone with no speed reading that may
      * well be in a car, and the cost of being wrong there is one bounded
      * session rather than a lost drive.
+     *
+     * =================================================================
+     * WIFI, ADDED 2026-11-30, AND WHY IT IS A TIEBREAKER AND NOTHING MORE
+     * =================================================================
+     *
+     * THE GAP IT FILLS. Not "am I home" — `insideAKnownPlace` already answers
+     * that, for work too. The hole left open above is the phone PARKED
+     * SOMEWHERE THAT IS NOT A SAVED PLACE: a shop, a friend's house, a
+     * trailhead. "A slow fix in open country still earns a burst" is what
+     * spends 45 minutes of GPS there, and being on wifi is good evidence that
+     * open country is in fact somebody's car park.
+     *
+     * THE TRAP, WHICH IS THE WHOLE RISK OF THIS PARAMETER: CARS HAVE WIFI
+     * HOTSPOTS. A phone on a car's hotspot, a bus's, a train's or a
+     * passenger's tether is on wifi at 25 m/s. If wifi could make a
+     * travelling phone look stationary, the five-minute commute of
+     * 2026-11-30 comes straight back, and the next report of it looks
+     * identical while the cause has moved somewhere nobody would look.
+     *
+     * So, in order, and the order is the design:
+     *
+     *  1. `travelling(speed:)` returns FIRST. A travelling phone earns its
+     *     burst before `onWifi` is read at all. The speed test wins outright.
+     *  2. A known place still declines, exactly as before. Wifi changes
+     *     nothing about that branch.
+     *  3. Wifi may decline only for a phone that has POSITIVELY REPORTED
+     *     ITSELF AT REST — a VALID speed below `movingSpeed`. An absent or
+     *     invalid speed is an absence of evidence, not a judgement of "not
+     *     travelling", and this is where the trap lives: the phone iOS
+     *     relaunches mid-journey hands us a fix with no usable speed and may
+     *     well be on the car's hotspot. That case behaves exactly as it did
+     *     before wifi existed — it gets its burst.
+     *
+     * WHAT IS DELIBERATELY NOT HERE: `network_at_place`, the "this is a
+     * network learned inside one of casa's places" boolean from
+     * CollectorPlaceNetworks. It is observed, reported in the device
+     * envelope, and NOT an input to this decision, for three reasons:
+     *
+     *   - It could not widen the suppression anyway. A learned place network
+     *     is a strict subset of "on wifi", so every case it would decline is
+     *     already declined by clause 3.
+     *   - Requiring it would NARROW the suppression to the point of
+     *     uselessness: a shop's wifi is not a learned place network, and the
+     *     shop car park is the whole gap this exists for.
+     *   - The only thing left for it to do is override clause 3's refusal to
+     *     act on an unknown speed — and that is the trap in its purest form.
+     *     A car parked in Devon's driveway, inside the home geofence, with
+     *     its hotspot on, teaches the store that the car's hotspot is a
+     *     "home" network; no hash can tell it from the house router. Letting
+     *     that suppress a speedless mid-drive fix would reinstate the exact
+     *     bug of 2026-11-30.
+     *
+     * So the geofence wins over the learned network wherever they disagree,
+     * by construction rather than by a tiebreak: the geofence is the only one
+     * of the two that is wired into a decision. Promoting the learned network
+     * to an input needs evidence from the server data first — a week in which
+     * `network_at_place` is never true on a `trigger = 'burst'` row during a
+     * drive — and it would be a signature change here, which is visible.
      */
-    func shouldStartBurst(speed: CLLocationSpeed?, insideAKnownPlace: Bool) -> Bool {
+    func shouldStartBurst(speed: CLLocationSpeed?, insideAKnownPlace: Bool,
+                          onWifi: Bool = false) -> Bool {
+        /* FIRST, and before `onWifi` is read at all. */
         if travelling(speed: speed) { return true }
-        return !insideAKnownPlace
+        if insideAKnownPlace { return false }
+        /* A VALID, NON-NEGATIVE speed that `travelling` already rejected is
+           the phone saying it is at rest. Only then may wifi break the tie.
+           `>= 0` is belt and braces: the controller converts Core Location's
+           -1 to nil before it gets here, but -1 means "I do not know" and a
+           caller that forgot the conversion must not be read as "stopped" —
+           that single mistake would suppress a whole drive on a car hotspot.
+           A nil speed falls through and earns its burst, as it always has. */
+        if onWifi, let speed, speed >= 0 { return false }
+        return true
     }
 
     /// Whether a fix that is NOT an edge is worth keeping.

@@ -58,6 +58,22 @@ export const ENVELOPE_KEYS = [
   // Added 2026-11-30 so a burst can be seen from the server.
   'collector', 'bursting', 'burst_started_ts', 'burst_reason', 'spine',
   'launches', 'last_trigger',
+  /*
+   * Added later the same day, when Devon asked whether the app knows it is on
+   * wifi — a stationary phone on a known network can be judged stationary more
+   * cheaply than one that has to keep asking the GPS.
+   *
+   * THE NETWORK'S NAME IS NOT IN THIS CONTRACT AND MUST NEVER BE ADDED.
+   *
+   * The phone learns on its own which wifi it sees inside each saved place and
+   * keeps a salted hash of it in the Keychain; what it uploads is a boolean.
+   * casa does not want the household's network names, this repo is public, and
+   * there is no column, field or display here for an SSID, a BSSID or a hash.
+   * Nor is one added "in case it arrives later": if a future build ever sends
+   * one it must land in `unknown_keys` as a visible surprise rather than be
+   * absorbed by a field that was quietly waiting for it. There is a test.
+   */
+  'network', 'network_known', 'network_at_place',
 ] as const;
 
 export interface DeviceEnvelope {
@@ -86,6 +102,27 @@ export interface DeviceEnvelope {
    *  unrecognised value is KEPT as a string rather than flattened to null, so a
    *  new trigger name shows up as itself instead of as a hole. */
   last_trigger: string | null;
+  /**
+   * WHAT THE PHONE IS CONNECTED OVER: 'wifi', 'cellular', 'other', 'none', or
+   * whatever a newer build calls it — an unrecognised value is KEPT as a string
+   * for the same reason `last_trigger` is. Null is "the phone did not say".
+   *
+   * 'none' is an OBSERVATION (the monitor produced a path with no interface on
+   * it) and is not the same fact as null.
+   */
+  network: string | null;
+  /**
+   * False means `NWPathMonitor` has not produced a path yet — so `network` is
+   * UNKNOWN, not 'none'. Conflating those two is the whole reason this key is
+   * on the wire, and nothing here is allowed to read a false as "no network".
+   */
+  network_known: boolean | null;
+  /**
+   * Whether this network is one the phone learned inside a saved place's
+   * geofence. A BOOLEAN, decided on the phone against a salted hash it keeps to
+   * itself: see the note on ENVELOPE_KEYS. casa never learns which network.
+   */
+  network_at_place: boolean | null;
   /** Keys this build does not know, by name. Bounded; see rule 3 above. */
   unknown_keys: string[];
 }
@@ -159,6 +196,9 @@ export function parseEnvelope(raw: unknown): DeviceEnvelope | null {
     spine: bool(o.spine),
     launches: count(o.launches),
     last_trigger: str(o.last_trigger),
+    network: str(o.network),
+    network_known: bool(o.network_known),
+    network_at_place: bool(o.network_at_place),
     unknown_keys: unknown,
   };
 }
@@ -264,6 +304,108 @@ export interface TriggerShare {
   triggers: Array<{ trigger: string; count: number }>;
 }
 
+/** The word for points that carried no trigger. One spelling, used by the
+ *  bars, the rows and the pairing below, so the three cannot disagree. */
+export const NO_TRIGGER = 'no trigger';
+
+/**
+ * THE NETWORK THE PHONE LAST REPORTED, BESIDE THE DAY IT ACTUALLY HAD.
+ *
+ * This exists to make one specific regression legible without SQL. Cars have
+ * wifi hotspots. The iOS side uses "on wifi" only as a tiebreaker on a phone it
+ * has already judged stationary — but if that constraint ever slipped, a phone
+ * joining a car's hotspot would be read as parked and the collector would fall
+ * back to the spine's ~300 s floor. That is exactly the "a point every five
+ * minutes" bug Devon reported on the morning of 2026-11-30, except with the
+ * cause moved somewhere harder to look. Its signature is a commute that comes
+ * back as a wall of `slc` rows WHILE the envelope said `wifi`, so the two halves
+ * are put next to each other here.
+ *
+ * TWO MEASUREMENTS, NOT A JOIN — and this is the honest part. `word` comes from
+ * the in-memory envelope ledger and is the LAST BATCH's word, seconds or hours
+ * old. `mix` comes from `location_points` over the last day. casa does not
+ * store a network per point (deliberately: see the report), so it cannot claim
+ * the network above was the network during those points. Every surface that
+ * draws `paired` says so in the line underneath it; nothing may present it as
+ * one fact.
+ *
+ * NOTHING HERE IS A COLOUR. A phone sitting at home on house wifi all day also
+ * reads as "wifi, mostly slc", because a stationary phone's fixes are
+ * throttled; an amber on that pattern would be amber every day, which is how a
+ * lamp stops meaning anything. The combination is shown and the reader judges.
+ */
+export interface NetworkRead {
+  /** Exactly what the phone said, kept as itself. Null: it did not say. */
+  value: string | null;
+  /** `network_known`, tri-state. False means "not worked out yet". */
+  known: boolean | null;
+  /** `network_at_place`, tri-state. A boolean about a hash casa never sees. */
+  at_place: boolean | null;
+  /** One phrase for a human, or null when the phone said nothing at all. */
+  word: string | null;
+  /** Why that phrase, when it needs saying. Goes under the word, never in it. */
+  why: string | null;
+  /** True ONLY when the phone named wifi. A `network_known: false` is not this,
+   *  and neither is an unrecognised string. */
+  wifi: boolean;
+  /** The day's largest share, from the DATABASE. Null when there are no points. */
+  mix: { trigger: string; pct: number } | null;
+  /** The two, side by side: "wifi · 83% slc". Null when there is neither. */
+  paired: string | null;
+}
+
+/** Shaped here rather than in src/lab.ts, like the rest of this report: the
+ *  words are decided once so the card and its page cannot disagree. */
+export function networkRead(
+  e: DeviceEnvelope | null, trail: TriggerShare | null,
+): NetworkRead {
+  const value = e?.network ?? null;
+  const known = e?.network_known ?? null;
+  const at_place = e?.network_at_place ?? null;
+
+  /* An observed value is printed verbatim — 'wifi', 'none', or a word a newer
+     build invented. Only the ABSENCE of one needs a phrase, and there are two
+     different absences. */
+  const word = value !== null
+    ? value
+    : known === false
+      ? 'not worked out yet'
+      : known === true
+        ? 'not named'
+        : null;
+
+  const why = [
+    value === 'none' ? 'the phone says it had no network at all' : null,
+    value === null && known === false
+      ? 'the monitor has not produced a path yet — which is not "no network"'
+      : null,
+    value === null && known === true
+      ? 'the app says it knows, but named no interface'
+      : null,
+    at_place === true ? 'a network it has seen at a saved place' : null,
+    at_place === false ? 'not one it has seen at a saved place' : null,
+  ].filter((x): x is string => x !== null).join(' · ') || null;
+
+  /* Untagged counts as a share of its own: a day that is mostly "no trigger" is
+     an older app, and reading that as "no bursts" would be a conclusion drawn
+     from an absence. */
+  const shares = trail === null || trail.total === 0 ? [] : [
+    ...trail.triggers.map((t) => ({ trigger: t.trigger, count: t.count })),
+    ...(trail.untagged > 0 ? [{ trigger: NO_TRIGGER, count: trail.untagged }] : []),
+  ].sort((a, b) => b.count - a.count || a.trigger.localeCompare(b.trigger));
+  const top = shares[0];
+  const mix = top && trail
+    ? { trigger: top.trigger, pct: (top.count / trail.total) * 100 }
+    : null;
+
+  const paired = word === null && mix === null ? null : [
+    word ?? 'network not reported',
+    mix === null ? 'no points today' : `${Math.round(mix.pct)}% ${mix.trigger}`,
+  ].join(' · ');
+
+  return { value, known, at_place, word, why, wifi: value === 'wifi', mix, paired };
+}
+
 export interface CollectorPerson {
   key: string;
   name: string;
@@ -289,6 +431,11 @@ export interface CollectorPerson {
    */
   trail: TriggerShare | null;
   /**
+   * What it last said it was connected over, beside what the day looked like.
+   * Diagnostic, uncoloured, and NOT a join — see `NetworkRead` above.
+   */
+  network: NetworkRead;
+  /**
    * Plain facts worth saying out loud, already in words. Not a mechanism and
    * not a metric name — these are read by a maintainer on the Lab tab, which is
    * admin-only, but there is no reason for them to be jargon even there.
@@ -309,6 +456,17 @@ export interface CollectorReport {
   reporting: number;
   /** How many were bursting at their last report. */
   bursting: number;
+  /**
+   * How many NAMED wifi at their last report. The other half of the pairing,
+   * at household scale.
+   */
+  on_wifi: number;
+  /**
+   * How many said anything at all about their network. ZERO IS NOT "NOBODY IS
+   * ON WIFI" — it is an app too old to have been asked, so the surfaces omit
+   * the figure entirely rather than drawing a 0 that reads as a measurement.
+   */
+  network_reported: number;
   /** The worst state on the page, for the card's colour. */
   worst: Severity;
   people: CollectorPerson[];
@@ -360,6 +518,7 @@ export function collectorReport(args: {
 
   const people: CollectorPerson[] = keys.map((key) => {
     const cfg = args.roster.find((p) => p.key === key);
+    const trail = args.triggers?.[key] ?? null;
     const devices = byPerson.get(key) ?? [];
     const latest = devices[0] ?? null;
     const age = latest ? Math.max(0, now - latest.at_ms) : null;
@@ -407,7 +566,8 @@ export function collectorReport(args: {
       age_ms: age,
       latest,
       devices,
-      trail: args.triggers?.[key] ?? null,
+      trail,
+      network: networkRead(e, trail),
       notes,
     };
   });
@@ -456,6 +616,10 @@ export function collectorReport(args: {
     expected: args.roster.filter((p) => p.casa).length,
     reporting,
     bursting: people.filter((p) => p.state === 'bursting').length,
+    on_wifi: people.filter((p) => p.network.wifi).length,
+    network_reported: people.filter(
+      (p) => p.network.value !== null || p.network.known !== null,
+    ).length,
     worst,
     trail,
     people,
