@@ -496,6 +496,86 @@ body[data-view="apps"]{--ground:248 72%}
 .acard .spark{height:28px}
 @media (min-width:520px){.agrid{grid-template-columns:repeat(2, 1fr)}}
 
+/* --- Notivelo: people, uptime, capacity; the rest folded away ----------
+   Same instrument as the rest of Apps. The heat cells and day squares are one
+   hue, light to dark (--k is the cell's share of the busiest cell), so a busy
+   hour reads as darker violet, never as a different colour. */
+.nv .nsec{margin:0 0 16px}
+.nv .nsec > h3{display:flex;align-items:baseline;gap:8px;margin:0 2px 8px;font-size:11px;
+  font-weight:700;letter-spacing:.09em;text-transform:uppercase;color:var(--ink-2)}
+.nv .nsec > h3 s{text-decoration:none;font-size:10.5px;font-weight:600;letter-spacing:.02em;
+  text-transform:none;color:var(--mute)}
+.nv .stats{margin-bottom:10px}
+.nv .nsec .stats.n4{grid-template-columns:repeat(4, 1fr)}
+@media (max-width:370px){.nv .nsec .stats.n4{grid-template-columns:repeat(2, 1fr)}}
+
+.nfaults{list-style:none;margin:0 0 14px;padding:4px;border-radius:var(--r-sm, 14px);
+  background:rgba(17,22,31,.82);box-shadow:inset 0 0 0 .75px hsl(var(--s) 60% / .4)}
+.nfaults li{display:flex;align-items:flex-start;gap:9px;padding:8px 9px;font-size:12.5px;
+  line-height:1.4;color:var(--ink-2)}
+.nfaults li + li{box-shadow:inset 0 .75px 0 rgba(255,255,255,.055)}
+.nfaults li i,.nerr i,.nnow i{width:7px;height:7px;border-radius:50%;flex:none;margin-top:5px;
+  background:hsl(var(--s) 58%);box-shadow:0 0 0 3px hsl(var(--s) 58% / .2)}
+
+.nerr{display:flex;gap:10px;padding:12px 13px;border-radius:var(--r-sm, 14px);
+  background:hsl(var(--s) 60% / .1);box-shadow:inset 0 0 0 .75px hsl(var(--s) 60% / .45)}
+.nerr span{display:flex;flex-direction:column;gap:3px}
+.nerr b{font-size:13.5px;font-weight:650;color:hsl(var(--s) 78%)}
+.nerr s{text-decoration:none;font-size:12px;line-height:1.4;color:var(--ink-2)}
+.nv .nsec .nerr + *{margin-top:10px}
+.nempty{margin:0 0 12px;font-size:12.5px;color:var(--mute)}
+
+.npeople li.nperson{grid-template-columns:minmax(0, 1fr) auto}
+.npeople .nnew{font-style:normal;margin-left:7px;padding:1px 6px;border-radius:6px;font-size:10px;
+  font-weight:700;letter-spacing:.04em;vertical-align:1px;color:hsl(var(--a) 80%);
+  background:hsl(var(--a) 60% / .18)}
+.npeople .nright{display:flex;flex-direction:column;align-items:flex-end;gap:6px}
+.npeople li.idle .rv{color:var(--mute)}
+.nstrip{display:grid;grid-template-columns:repeat(14, 7px);gap:2px}
+.nstrip i{width:7px;height:7px;border-radius:2px;background:rgba(255,255,255,.07)}
+.nstrip i[style]{background:hsl(var(--a) 62% / var(--k))}
+
+.nheatbox .nheat{margin-top:10px;display:grid;gap:2px}
+.nhrow,.nhaxis{display:grid;grid-template-columns:28px repeat(24, 1fr);gap:2px;align-items:center}
+.nhrow em,.nhaxis em{font-style:normal;font-size:9.5px;color:var(--mute)}
+.nhrow i{aspect-ratio:1;border-radius:2px;background:rgba(255,255,255,.05)}
+.nhrow i[style]{background:hsl(var(--a) 62% / var(--k))}
+.nhaxis s{text-decoration:none;font-size:9.5px;color:var(--mute);grid-row:1}
+
+.nupbox{display:flex;align-items:baseline;justify-content:space-between;gap:10px;margin:0 2px 9px}
+.nnow{display:inline-flex;align-items:center;gap:8px;font-size:15px;font-weight:680;color:var(--ink)}
+.nnow i{margin-top:0}
+.nupbox s{text-decoration:none;font-size:11.5px;color:var(--mute);text-align:right}
+.nupstrip{display:grid;grid-template-columns:repeat(30, 1fr);gap:2px;height:26px;
+  padding:0 1px}
+.nupstrip i{border-radius:2px;background:hsl(var(--s) 52% / .85)}
+.nupstrip i.idle{background:rgba(255,255,255,.07)}
+.naxis{display:flex;justify-content:space-between;margin:6px 2px 0;font-size:10px;color:var(--mute)}
+.naxis em{font-style:normal}
+
+.nmeters{display:grid;gap:12px;padding:12px 13px;border-radius:var(--r-sm, 14px);
+  background:rgba(17,22,31,.82);box-shadow:inset 0 0 0 .75px rgba(255,255,255,.07)}
+.nmeter{display:grid;gap:6px}
+.nmh{display:flex;align-items:baseline;justify-content:space-between}
+.nmh em{font-style:normal;font-size:10.5px;font-weight:700;letter-spacing:.07em;
+  text-transform:uppercase;color:var(--mute)}
+.nmh b{font-size:15px;font-weight:670;color:var(--ink)}
+.nmeter.warn .nmh b,.nmeter.bad .nmh b{color:hsl(var(--s) 72%)}
+.nmeter .track{height:7px}
+.nmeter > s{text-decoration:none;font-size:11.5px;color:var(--mute)}
+
+.nmore{margin:0 0 12px}
+.nmore > summary{list-style:none;display:flex;align-items:center;justify-content:space-between;gap:10px;
+  padding:12px 13px;border-radius:var(--r-sm, 14px);cursor:pointer;
+  background:rgba(17,22,31,.6);box-shadow:inset 0 0 0 .75px rgba(255,255,255,.07)}
+.nmore > summary::-webkit-details-marker{display:none}
+.nmore > summary span{display:flex;flex-direction:column;gap:3px;min-width:0}
+.nmore > summary b{font-size:13.5px;font-weight:640;color:var(--ink-2)}
+.nmore > summary s{text-decoration:none;font-size:11.5px;color:var(--mute);line-height:1.4}
+.nmore > summary svg{width:18px;height:18px;flex:none;color:var(--mute);transition:transform .15s ease}
+.nmore[open] > summary{margin-bottom:12px}
+.nmore[open] > summary svg{transform:rotate(90deg)}
+
 /* ================================================= a thing's own page ===
    The page behind a Home tile. It stays on the photograph — this is still
    the half of the app that guests see — so it is built from Home's glass,

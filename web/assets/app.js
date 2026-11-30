@@ -1360,15 +1360,25 @@ async function renderMoney(sub) {
  * no tab, because in three weeks of running it answered nothing but my own
  * verification script.
  */
-const APPS = { list: null, detail: null, key: null, at: 0, timer: 0, err: null };
+const APPS = { list: null, detail: null, key: null, at: 0, timer: 0, err: null, more: null };
 
 async function renderApps(key = null) {
   const el = $('view-apps');
   APPS.key = key;
   const paint = () => {
     if (APPS.err) { el.innerHTML = `<p class="empty">${esc(APPS.err)}</p>`; return; }
-    if (key) el.innerHTML = APPS.detail ? appDetailHtml(APPS.detail) : '<p class="empty">loading…</p>';
-    else el.innerHTML = APPS.list ? appsHtml(APPS.list, APPS.at) : '<p class="empty">loading…</p>';
+    if (key) {
+      el.innerHTML = APPS.detail ? appDetailHtml(APPS.detail) : '<p class="empty">loading…</p>';
+      // The 60-second refresh repaints the page. A "more" section the person
+      // opened or closed by hand stays that way; untouched, the server decides.
+      const more = el.querySelector('details.nmore');
+      if (more) {
+        if (APPS.more != null) more.open = APPS.more;
+        // A click, not `toggle`: a <details> parsed with `open` fires toggle by
+        // itself, which would latch the server's choice as if it were the person's.
+        more.querySelector('summary').onclick = () => { APPS.more = !more.open; };
+      }
+    } else el.innerHTML = APPS.list ? appsHtml(APPS.list, APPS.at) : '<p class="empty">loading…</p>';
   };
 
   el.onclick = (ev) => {
@@ -1377,7 +1387,7 @@ async function renderApps(key = null) {
     if (card) location.hash = 'apps/' + card.dataset.app;
   };
 
-  if (key && APPS.detail?.key !== key) APPS.detail = null;
+  if (key && APPS.detail?.key !== key) { APPS.detail = null; APPS.more = null; }
   APPS.err = null;
   paint();
 
