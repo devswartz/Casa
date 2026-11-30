@@ -257,6 +257,12 @@ export interface UsersBlock {
   /** Why the history parts are missing, when only they are. */
   historyError?: string;
   historySince?: string;
+  /** How many EXCLUDED_USERS were present in the data and left out. */
+  excluded?: number;
+  /** "2 reviewer accounts not counted" — set only when `excluded` > 0. */
+  excludedNote?: string;
+  /** Set when the exporter's own account total disagrees with the accounts listed. */
+  countMismatch?: string;
 }
 
 export interface Outage {
@@ -361,6 +367,27 @@ export function displayName(label: string | undefined): string {
   return s.includes('@') ? s.slice(0, s.indexOf('@')) : s;
 }
 
+/**
+ * Accounts that exist only so app-store reviewers can sign in (Apple's App
+ * Review, and the one made for the ChatGPT app review). They are not people
+ * using Notivelo, so counting them inflates every number on the page and puts
+ * them in the people list. Matched by the exporter's `user` label, exactly.
+ *
+ * They are left out of everything built from the per-user series — the
+ * today/7d/30d counts, accounts, new signups, the people list, the activity
+ * strips and the weekday × hour chart — and the page says how many were left
+ * out, so the exclusion is visible rather than silent.
+ */
+export const EXCLUDED_USERS: readonly string[] = ['App Review', 'ChatGPT Review'];
+
+export const isExcludedUser = (label: string | undefined): boolean =>
+  EXCLUDED_USERS.includes(displayName(label));
+
+/** "2 reviewer accounts not counted", or undefined when none were present. */
+export function excludedNote(n: number): string | undefined {
+  return n > 0 ? `${n} reviewer account${n === 1 ? '' : 's'} not counted` : undefined;
+}
+
 export interface UsersInput {
   now: number; tz: string;
   /** notivelo_active_users{env="prod"} */
@@ -410,9 +437,29 @@ const later = (a: number | undefined, b: number | undefined) =>
 export const SEEN_ABSENT_NOTE = "Readers aren't counted yet: the exporter doesn't publish last-seen data, "
   + 'so active still means created or edited something.';
 
-export function buildUsers(i: UsersInput): UsersBlock {
-  const bad = failed(i.active, i.total, i.created, i.lastActive, i.events7d, i.collectors, i.lastSeen);
+export function buildUsers(input: UsersInput): UsersBlock {
+  const bad = failed(input.active, input.total, input.created, input.lastActive, input.events7d,
+    input.collectors, input.lastSeen);
   if (bad) return { error: `Prometheus did not answer (${bad.message})` };
+  // Reviewer accounts leave here, before anything is counted, listed or drawn.
+  // Every number below is computed from these filtered per-user series; none
+  // comes from an exporter aggregate, which would still include them.
+  // `gone` counts only accounts that exist now (the instant series), so a
+  // reviewer seen only in the 30-day history is not reported as left out.
+  const gone = new Set<string>();
+  type Labelled = { metric: Record<string, string> };
+  const keep = <T extends Labelled>(x: Got<T[]> | undefined, count = true): Got<T[]> | undefined =>
+    x == null || x instanceof Error ? x : x.filter((r) => {
+      if (!isExcludedUser(r.metric.user)) return true;
+      if (count) gone.add(displayName(r.metric.user));
+      return false;
+    });
+  const i: UsersInput = {
+    ...input,
+    created: keep(input.created)!, lastActive: keep(input.lastActive)!, events7d: keep(input.events7d)!,
+    lastSeen: keep(input.lastSeen),
+    history: keep(input.history, false)!, seenHistory: keep(input.seenHistory, false),
+  };
   // Present = at least one user has a last-seen value. Absent is expected until
   // the exporter ships it, and is said on the page rather than raised as a fault.
   const seenRows = ((i.lastSeen ?? []) as Sample[]).filter((s) => Number.isFinite(Number(s.value[1])));
@@ -421,6 +468,8 @@ export function buildUsers(i: UsersInput): UsersBlock {
   if (!sqlite) return { error: 'The Notivelo exporter is not reporting — no word from its database collector' };
   if (Number(sqlite.value[1]) !== 1) return { error: "The exporter cannot read production's database" };
 
+  // The exporter's aggregates are checked for presence (on the edit basis its
+  // windows are the sign it answered at all) but no number is taken from them.
   const win = index(i.active, 'window');
   const total = first(i.total);
   if (total == null || (basis === 'edits' && !['24h', '7d', '30d'].every((w) => win.has(w)))) {
@@ -446,8 +495,8 @@ export function buildUsers(i: UsersInput): UsersBlock {
   // refresh and their last edit — an edit is presence too, and a user the
   // exporter has no last-seen value for still counts by their edits.
   const at = (u: { last?: number; seen?: number }) => (basis === 'seen' ? later(u.seen, u.last) : u.last);
-  if (byName.size === 0 && total > 0) {
-    return { error: `The exporter reports ${n0(total)} users but listed none of them` };
+  if (byName.size === 0 && total - gone.size > 0) {
+    return { error: `The exporter reports ${n0(total - gone.size)} users but listed none of them` };
   }
 
   const now = i.now;
@@ -506,18 +555,25 @@ export function buildUsers(i: UsersInput): UsersBlock {
   });
 
   const createdAt = [...byName.values()].map((u) => u.created).filter((v): v is number => v != null);
+  // The exporter's total still includes the excluded accounts. Accounts on the
+  // page is the list itself; the exporter's figure is only a cross-check.
+  const expected = total - gone.size;
   return {
     basis,
     seenNote: basis === 'edits' ? SEEN_ABSENT_NOTE : undefined,
-    active: basis === 'seen'
-      ? activeCounts([...byName.values()].map(at), now)
-      : { day: win.get('24h')!, week: win.get('7d')!, month: win.get('30d')! },
-    total,
+    // Per person on both bases, so the counts and the list cannot disagree.
+    active: activeCounts([...byName.values()].map(at), now),
+    total: byName.size,
     signups: {
       week: createdAt.filter((c) => now - c < 7 * 86400).length,
       month: createdAt.filter((c) => now - c < 30 * 86400).length,
     },
     people, days, heat, historyError, historySince,
+    excluded: gone.size,
+    excludedNote: excludedNote(gone.size),
+    countMismatch: expected === byName.size ? undefined
+      : `The exporter counts ${n0(expected)} account${expected === 1 ? '' : 's'}`
+        + `${gone.size ? ' (after reviewers)' : ''} but lists ${n0(byName.size)}`,
   };
 }
 
@@ -757,6 +813,7 @@ export function faultsOf(i: FaultInput): Fault[] {
   }
   if (i.users.error) f(`User data unavailable: ${i.users.error}`, 'bad', true);
   else if (i.users.historyError) f(i.users.historyError, 'warn');
+  if (i.users.countMismatch) f(i.users.countMismatch, 'warn');
   if (i.capacity.error) f(`Capacity unavailable: ${i.capacity.error}`, 'warn');
   for (const m of i.capacity.meters ?? []) {
     if (m.state === 'warn' || m.state === 'bad') f(`${m.label} on CT115 is at ${Math.round(m.pct)}%`, m.state);
@@ -800,36 +857,30 @@ export function notiveloNote(basis: UsersBlock['basis']): string {
 const REQ_RATE = 'sum(rate(notivelo_requests_total{env="prod"}[10m])) * 60';
 
 async function notiveloCard(): Promise<AppCard> {
-  const [probe, week, active, total, collectors, version, spark, seen, lastActive] = await Promise.all([
-    settle(instant(PUBLIC_PROD)),
-    settle(instant(`avg_over_time(${PUBLIC_PROD}[7d])`)),
-    settle(instant('notivelo_active_users{env="prod"}')),
-    settle(instant('notivelo_users_total{env="prod"}')),
-    settle(instant('notivelo_collector_up{env="prod",collector="sqlite"}')),
-    settle(instant('notivelo_build_info{env="prod"}')),
-    settle(range(REQ_RATE, 24, 900)),
-    settle(instant('notivelo_user_last_seen_seconds{env="prod"}')),
-    settle(instant('notivelo_user_last_active_seconds{env="prod"}')),
-  ]);
+  const [probe, week, active, total, created, lastActive, events7d, collectors, version, spark, lastSeen] =
+    await Promise.all([
+      settle(instant(PUBLIC_PROD)),
+      settle(instant(`avg_over_time(${PUBLIC_PROD}[7d])`)),
+      settle(instant('notivelo_active_users{env="prod"}')),
+      settle(instant('notivelo_users_total{env="prod"}')),
+      settle(instant('notivelo_user_created_seconds{env="prod"}')),
+      settle(instant('notivelo_user_last_active_seconds{env="prod"}')),
+      settle(instant('notivelo_user_activity_7d{env="prod"}')),
+      settle(instant('notivelo_collector_up{env="prod"}')),
+      settle(instant('notivelo_build_info{env="prod"}')),
+      settle(range(REQ_RATE, 24, 900)),
+      settle(instant('notivelo_user_last_seen_seconds{env="prod"}')),
+    ]);
   const up = first(probe);
   const w = first(week);
-  const win = index(active, 'window');
-  const t = first(total);
-  // The same counts as the detail page: computed per person from last seen when
-  // the exporter publishes it, otherwise the exporter's edit-based windows.
-  const now = Date.now() / 1000;
-  const counts = seen instanceof Error || lastActive instanceof Error || !seen.length ? null : (() => {
-    const by = new Map<string, number>();
-    for (const s of [...seen, ...lastActive]) {
-      const v = Number(s.value[1]);
-      const k = displayName(s.metric.user);
-      if (Number.isFinite(v)) by.set(k, Math.max(by.get(k) ?? -Infinity, v));
-    }
-    return activeCounts([...by.values()], now);
-  })();
-  if (counts) { win.set('24h', counts.day); win.set('7d', counts.week); }
-  const usersOk = !failed(active, total, collectors, seen, lastActive) && first(collectors) === 1
-    && t != null && win.has('24h') && win.has('7d');
+  // The same builder as the detail page, without the 30-day history the card
+  // does not draw — so the card's counts are the page's counts, reviewer
+  // accounts excluded, by construction.
+  const u = buildUsers({
+    now: Date.now() / 1000, tz: env.tz, active, total, created, lastActive, events7d, collectors,
+    history: [], lastSeen, seenHistory: [],
+  });
+  const usersOk = !u.error && u.active != null && u.total != null;
   const ver = version instanceof Error ? undefined : version[0]?.metric.version;
   return {
     key: 'notivelo', name: 'Notivelo', icon: 'description',
@@ -837,7 +888,7 @@ async function notiveloCard(): Promise<AppCard> {
     unit: w != null ? `${pct(w)}% this week` : (ver ? `on ${ver}` : undefined),
     state: up == null ? 'bad' : up !== 1 ? 'bad' : !usersOk ? 'warn' : 'ok',
     sub: usersOk
-      ? `${n0(win.get('24h')!)} active today · ${n0(win.get('7d')!)} this week · ${n0(t!)} users`
+      ? `${n0(u.active!.day)} active today · ${n0(u.active!.week)} this week · ${n0(u.total!)} users`
       : 'User data unavailable',
     spark: spark instanceof Error ? undefined : thin(spark),
   };
@@ -934,6 +985,15 @@ async function notiveloDetail(): Promise<AppDetail> {
     : build!.find((r) => r.metric.env === e)?.metric.version ?? null);
 
   // ---- the "more" section: environments and the deeper metrics ----
+  // Production's user count is the People list's, reviewers excluded; the
+  // exporter's notivelo_users_total would still include them. Staging has no
+  // per-user series here, so it keeps the exporter's figure.
+  const userCount = (e: string): number | null =>
+    e === 'prod' ? (usersB.error ? null : usersB.total ?? null) : U.get(e) ?? null;
+  // Sessions and verified users exist only as exporter aggregates, with no
+  // per-user series to subtract from, so they still include reviewer accounts
+  // and say so rather than pass as the same population as People.
+  const incl = usersB.excluded ? ' (incl. reviewers)' : '';
   const envRows: Row[] = ['prod', 'staging'].map((e) => {
     const h = H.get(e);
     const u = index(uptimeSec!).get(e);
@@ -941,7 +1001,7 @@ async function notiveloDetail(): Promise<AppDetail> {
       name: e === 'prod' ? 'Production' : 'Staging',
       value: h == null ? 'not reporting' : h === 1 ? 'up' : 'down',
       sub: [ver(e) ? `build ${ver(e)}` : null, u != null ? `up ${dur(u)}` : null,
-            U.has(e) ? `${n0(U.get(e)!)} users` : null].filter(Boolean).join(' · '),
+            userCount(e) != null ? `${n0(userCount(e)!)} users` : null].filter(Boolean).join(' · '),
       state: h === 1 ? 'ok' : h == null ? 'warn' : 'bad',
     };
   });
@@ -956,7 +1016,7 @@ async function notiveloDetail(): Promise<AppDetail> {
   const nColl = collectors instanceof Error || !collectors ? null : collectors.length;
 
   const stats: Stat[] = [
-    { label: 'Sessions', value: c0(g(sessions)), sub: `${c0(g(verified))} verified users` },
+    { label: 'Sessions', value: c0(g(sessions)), sub: `${c0(g(verified))} verified users${incl}` },
     { label: 'Pages', value: c0(g(pages)), sub: `${c0(g(notebooks))} notebooks` },
     { label: 'p95 latency', value: p95 == null ? dash : n0(p95), unit: 'ms', state: level(p95, 300, 1000) },
     { label: '5xx today', value: c0(errors24h), sub: allReq ? `of ${n0(allReq)} requests` : undefined,

@@ -127,8 +127,10 @@ function usersHtml(u) {
         u.historySince ? `, since ${esc(u.historySince)}` : ''}</i></b></figcaption>${heatHtml(u.heat)}</figure>`
       : '';
   const note = u.seenNote ? `<p class="nnote">${esc(u.seenNote)}</p>` : '';
+  // Reviewer accounts are left out server-side; this line keeps that visible.
+  const excluded = u.excludedNote ? `<p class="nnote nexcl">${esc(u.excludedNote)}</p>` : '';
   return sec('People', u.basis === 'seen' ? 'active = opened the app' : 'active = created or edited something',
-    stats + note + peopleHtml(u) + hist);
+    stats + note + peopleHtml(u) + excluded + hist);
 }
 
 const CAUSE = {
