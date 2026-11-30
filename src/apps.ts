@@ -70,8 +70,15 @@ async function instant(query: string): Promise<Sample[]> {
   return d.data?.result ?? [];
 }
 
-async function rangeAll(query: string, seconds: number, step: number): Promise<Series[]> {
-  const end = Math.floor(Date.now() / 1000);
+/**
+ * `aligned` pins the range to multiples of `step`, so a 5-minute bucket covers
+ * the same five minutes on every refresh. Unaligned, the buckets slide with
+ * the clock and anything derived from their edges (where an outage starts,
+ * whether two runs touch) changes from one refresh to the next.
+ */
+async function rangeAll(query: string, seconds: number, step: number, aligned = false): Promise<Series[]> {
+  const now = Math.floor(Date.now() / 1000);
+  const end = aligned ? now - (now % step) : now;
   const res = await fetch(
     `${env.prometheusUrl}/api/v1/query_range?query=${encodeURIComponent(query)}`
       + `&start=${end - seconds}&end=${end}&step=${step}`,
@@ -217,10 +224,11 @@ const shortDate = (epoch: number, tz: string) =>
 
 export interface Person {
   name: string;
-  /** "3h ago", or "no edits yet" */
+  /** "seen 3h ago" / "3h ago", or "not seen yet" / "no edits yet" */
   last: string;
   sub: string;
-  /** Edits per day, oldest first, aligned with `UsersBlock.days`. Null = no history. */
+  /** Moments of presence (or edits, on the edit basis) per day, oldest first, aligned
+   *  with `UsersBlock.days`. Null = no history. */
   days: number[] | null;
   /** Which "active" window this person falls in — the same windows as the counts. */
   when: 'today' | 'week' | 'month' | 'older' | 'never';
@@ -230,17 +238,41 @@ export interface Person {
 
 export interface UsersBlock {
   error?: string;
+  /**
+   * What "active" means on this payload. `seen` = opened the app (latest session
+   * refresh or latest edit, whichever is later); `edits` = created or edited
+   * something, the fallback while the exporter publishes no last-seen gauge.
+   */
+  basis?: 'seen' | 'edits';
+  /** Set on the edit basis: why readers are not counted. A note, not a fault. */
+  seenNote?: string;
   active?: { day: number; week: number; month: number };
   total?: number;
   signups?: { week: number; month: number };
   people?: Person[];
   /** Local day keys for the per-person strips. */
   days?: string[];
-  /** 7 rows (Mon..Sun) × 24 hours of edit moments, last 30 days, all users. */
+  /** 7 rows (Mon..Sun) × 24 hours of moments (presence or edits, per `basis`), last 30 days. */
   heat?: number[][] | null;
   /** Why the history parts are missing, when only they are. */
   historyError?: string;
   historySince?: string;
+}
+
+export interface Outage {
+  /** Estimated start, unix seconds. */
+  start: number;
+  /** "Sun Nov 29, 2:08 PM", house time. */
+  when: string;
+  /** Failed time inside the run, e.g. "16m". */
+  duration: string;
+  /** Set when the failures were intermittent across a longer span: "over 30m". */
+  span?: string;
+  /** `tunnel`: the app's own health check on CT115 stayed up, so the break was the
+   *  tunnel or the internet. `app`: it went down too. `unknown`: no health data. */
+  cause: 'tunnel' | 'app' | 'unknown';
+  /** Still failing at the latest bucket. */
+  ongoing: boolean;
 }
 
 export interface UptimeWindow { label: string; pct: string | null; down: string | null; partial?: string; state: State }
@@ -254,6 +286,16 @@ export interface UptimeBlock {
   /** One cell per local day, oldest first, last 30 days. */
   strip?: { day: string; pct: number | null; state: State }[];
   lastOutage?: string | null;
+  /** Outages in the probe history, newest first, at most OUTAGE_LIST long. */
+  outages?: Outage[];
+  /** How many more outages the history holds beyond `outages`. */
+  outagesMore?: number;
+  /** Runs of failed checks too brief to count as an outage (see OUTAGE_MIN_SEC). */
+  blips?: number;
+  /** The date the probe history starts, for "No outages since …". */
+  outagesSince?: string;
+  /** Why the app-vs-tunnel split is missing, when only it is. */
+  outageCauseError?: string;
   /** Production's own health check over the last day (0..1), null when unknown. Separates
    *  "the app was down" from "the tunnel or the connection was". */
   localDay?: number | null;
@@ -335,25 +377,60 @@ export interface UsersInput {
   collectors: Got<Sample[]>;
   /** notivelo_user_last_active_seconds{env="prod"} over 30 days */
   history: Got<Series[]>;
+  /**
+   * notivelo_user_last_seen_seconds{env="prod"}: each user's latest session
+   * refresh. An empty answer means the exporter does not publish it (yet) and
+   * the page falls back to edits, saying so. A FAILED query is an error like
+   * every other source. Omitted = treated as absent.
+   */
+  lastSeen?: Got<Sample[]>;
+  /** notivelo_user_last_seen_seconds{env="prod"} over 30 days */
+  seenHistory?: Got<Series[]>;
 }
 
+const DAY = 86400;
+
+/** Which "active" window an instant falls in, against the same thresholds as the counts. */
+function bucketOf(at: number | undefined, now: number): Person['when'] {
+  if (at == null) return 'never';
+  const age = now - at;
+  return age < DAY ? 'today' : age < 7 * DAY ? 'week' : age < 30 * DAY ? 'month' : 'older';
+}
+
+/** today/7d/30d counts from per-person instants, so the counts and the list cannot disagree. */
+export function activeCounts(at: (number | undefined)[], now: number): { day: number; week: number; month: number } {
+  const n = (secs: number) => at.filter((t) => t != null && now - t < secs).length;
+  return { day: n(DAY), week: n(7 * DAY), month: n(30 * DAY) };
+}
+
+/** Latest of two optional instants. */
+const later = (a: number | undefined, b: number | undefined) =>
+  a == null ? b : b == null ? a : Math.max(a, b);
+
+export const SEEN_ABSENT_NOTE = "Readers aren't counted yet: the exporter doesn't publish last-seen data, "
+  + 'so active still means created or edited something.';
+
 export function buildUsers(i: UsersInput): UsersBlock {
-  const bad = failed(i.active, i.total, i.created, i.lastActive, i.events7d, i.collectors);
+  const bad = failed(i.active, i.total, i.created, i.lastActive, i.events7d, i.collectors, i.lastSeen);
   if (bad) return { error: `Prometheus did not answer (${bad.message})` };
+  // Present = at least one user has a last-seen value. Absent is expected until
+  // the exporter ships it, and is said on the page rather than raised as a fault.
+  const seenRows = ((i.lastSeen ?? []) as Sample[]).filter((s) => Number.isFinite(Number(s.value[1])));
+  const basis: 'seen' | 'edits' = seenRows.length ? 'seen' : 'edits';
   const sqlite = (i.collectors as Sample[]).find((s) => s.metric.collector === 'sqlite');
   if (!sqlite) return { error: 'The Notivelo exporter is not reporting — no word from its database collector' };
   if (Number(sqlite.value[1]) !== 1) return { error: "The exporter cannot read production's database" };
 
   const win = index(i.active, 'window');
   const total = first(i.total);
-  if (total == null || !['24h', '7d', '30d'].every((w) => win.has(w))) {
+  if (total == null || (basis === 'edits' && !['24h', '7d', '30d'].every((w) => win.has(w)))) {
     return { error: 'The exporter answered without user counts' };
   }
 
   // People: everyone with an account, keyed by name. The service account is
   // already excluded by the exporter (NOTIVELO_SERVICE_ACCOUNTS).
-  const byName = new Map<string, { created?: number; last?: number; ev?: number }>();
-  const put = (rows: Sample[], k: 'created' | 'last' | 'ev') => {
+  const byName = new Map<string, { created?: number; last?: number; ev?: number; seen?: number }>();
+  const put = (rows: Sample[], k: 'created' | 'last' | 'ev' | 'seen') => {
     for (const s of rows) {
       const v = Number(s.value[1]);
       if (!Number.isFinite(v)) continue;
@@ -364,6 +441,11 @@ export function buildUsers(i: UsersInput): UsersBlock {
   put(i.created as Sample[], 'created');
   put(i.lastActive as Sample[], 'last');
   put(i.events7d as Sample[], 'ev');
+  put(seenRows, 'seen');
+  // On the seen basis a person's presence is the later of their last session
+  // refresh and their last edit — an edit is presence too, and a user the
+  // exporter has no last-seen value for still counts by their edits.
+  const at = (u: { last?: number; seen?: number }) => (basis === 'seen' ? later(u.seen, u.last) : u.last);
   if (byName.size === 0 && total > 0) {
     return { error: `The exporter reports ${n0(total)} users but listed none of them` };
   }
@@ -375,46 +457,61 @@ export function buildUsers(i: UsersInput): UsersBlock {
   let historyError: string | undefined;
   let historySince: string | undefined;
   const hist = new Map<string, number[]>();
-  if (i.history instanceof Error) {
-    historyError = `Activity history unavailable (${i.history.message})`;
+  const histFail = failed(i.history, basis === 'seen' ? i.seenHistory : undefined);
+  if (histFail) {
+    historyError = `Activity history unavailable (${histFail.message})`;
   } else {
     const all: number[] = [];
     let earliest = Infinity;
-    for (const s of i.history) {
-      const ms = moments(s.points, since30);
+    // Presence history only exists from the moment the exporter began
+    // publishing last-seen. Before that, edits are the only record of presence
+    // there is, so each person's moments are edits up to that point and
+    // session refreshes after it.
+    const seenSeries = basis === 'seen' ? (i.seenHistory as Series[] | undefined) ?? [] : [];
+    const seenFrom = Math.min(Infinity, ...seenSeries.map((s) => s.points[0]?.t ?? Infinity));
+    const add = (s: Series, keep: (m: number) => boolean) => {
+      const ms = moments(s.points, since30).filter(keep);
       const n = displayName(s.metric.user);
       hist.set(n, [...(hist.get(n) ?? []), ...ms]);
       all.push(...ms);
       if (s.points[0]) earliest = Math.min(earliest, s.points[0].t);
-    }
+    };
+    for (const s of seenSeries) add(s, () => true);
+    for (const s of i.history as Series[]) add(s, (m) => m < seenFrom);
     heat = heatmap(all, i.tz);
     if (earliest > since30 + 86400 && Number.isFinite(earliest)) historySince = shortDate(earliest, i.tz);
   }
 
-  // Most recently active first; people who have never edited anything last.
+  // Most recently active first; people never active at all last.
   const ordered = [...byName.entries()].sort(([an, a], [bn, b]) =>
-    (b.last ?? -1) - (a.last ?? -1) || an.localeCompare(bn));
+    (at(b) ?? -1) - (at(a) ?? -1) || an.localeCompare(bn));
   const people: Person[] = ordered.map(([name, u]) => {
-    const age = u.last == null ? Infinity : now - u.last;
+    const t = at(u);
+    const age = t == null ? Infinity : now - t;
     const bits = [
+      basis === 'seen' ? (u.last != null ? `last edit ${ago(u.last, now)}` : 'no edits yet') : null,
       u.ev != null ? `${n0(u.ev)} edit${u.ev === 1 ? '' : 's'} this week` : null,
       u.created != null ? `joined ${shortDate(u.created, i.tz)}` : null,
     ].filter(Boolean);
     return {
       name,
-      last: u.last == null ? 'no edits yet' : ago(u.last, now),
+      last: basis === 'seen' ? (t == null ? 'not seen yet' : `seen ${ago(t, now)}`)
+        : (t == null ? 'no edits yet' : ago(t, now)),
       sub: bits.join(' · '),
-      days: i.history instanceof Error ? null : perDay(hist.get(name) ?? [], days, i.tz),
-      when: age < 86400 ? 'today' : age < 7 * 86400 ? 'week' : age < 30 * 86400 ? 'month'
-        : u.last == null ? 'never' : 'older',
-      state: age < 7 * 86400 ? 'ok' : 'idle',
-      isNew: u.created != null && now - u.created < 7 * 86400,
+      days: historyError ? null : perDay(hist.get(name) ?? [], days, i.tz),
+      when: bucketOf(t, now),
+      state: age < 7 * DAY ? 'ok' : 'idle',
+      isNew: u.created != null && now - u.created < 7 * DAY,
     };
   });
 
   const createdAt = [...byName.values()].map((u) => u.created).filter((v): v is number => v != null);
   return {
-    active: { day: win.get('24h')!, week: win.get('7d')!, month: win.get('30d')! },
+    basis,
+    seenNote: basis === 'edits' ? SEEN_ABSENT_NOTE : undefined,
+    active: basis === 'seen'
+      ? activeCounts([...byName.values()].map(at), now)
+      : { day: win.get('24h')!, week: win.get('7d')!, month: win.get('30d')! },
     total,
     signups: {
       week: createdAt.filter((c) => now - c < 7 * 86400).length,
@@ -436,9 +533,83 @@ export interface UptimeInput {
   ratios: Got<Sample[]>[];
   /** avg_over_time(PUBLIC_PROD[5m]) over 30 days at a 5-minute step */
   fine: Got<Series[]>;
+  /** avg_over_time(notivelo_health_ok{env="prod"}[5m]) over the same range and step */
+  localFine?: Got<Series[]>;
 }
 
 const FINE_STEP = 300;
+/**
+ * The least failed time a run of failing buckets needs before it is listed as
+ * an outage. The probe runs every 30s, so a 5-minute bucket holds ~10 checks
+ * and its availability moves in steps of 0.1 (30s). Measured over the first 17
+ * days of history (2026-11-13 → 11-30): 26 of 36 runs were one or two failed
+ * checks (≤60s) with the app healthy throughout — a single timed-out request
+ * through Cloudflare, not something a person would notice. Every run with three
+ * or more failures (≥90s) was a real stretch. 75s sits between two and three
+ * failed checks, clear of float noise on either side.
+ *
+ * The availability percentages still count every failed check; only the list
+ * filters, and it says how many blips it left out.
+ */
+export const OUTAGE_MIN_SEC = 75;
+/**
+ * Failing runs separated by at most this many clean buckets are one outage. A
+ * flapping tunnel (the 2026-11-29 incident: out, back for a few minutes, out
+ * again) is one incident to the people using it, and whether its clean minutes
+ * happen to fill a whole bucket is an accident of where the buckets fall.
+ */
+export const OUTAGE_BRIDGE = 1;
+export const OUTAGE_LIST = 10;
+
+const whenLocal = (epoch: number, tz: string) =>
+  new Intl.DateTimeFormat('en-US', {
+    timeZone: tz, weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit',
+  }).format(new Date(epoch * 1000));
+
+/**
+ * Outages from 5-minute availability buckets. Adjacent failing buckets (< 1)
+ * merge into one run, as do runs separated by up to OUTAGE_BRIDGE clean
+ * buckets. A gap in the data (no probe results at all) ends a run rather than
+ * bridging it, since nothing is known about the gap. Runs with less than
+ * OUTAGE_MIN_SEC of failed time are blips. Newest first.
+ */
+export function outagesOf(pts: Point[], local: Point[] | null, now: number, tz: string):
+  { list: Outage[]; blips: number } {
+  const runs: Point[][] = [];
+  let cur: Point[] | null = null;
+  let clean = 0;
+  let prev: Point | null = null;
+  for (const p of pts) {
+    if (prev && p.t - prev.t > FINE_STEP) cur = null;   // a hole in the data
+    prev = p;
+    if (p.v < 1) {
+      if (cur) cur.push(p);
+      else { cur = [p]; runs.push(cur); }
+      clean = 0;
+    } else if (cur && ++clean > OUTAGE_BRIDGE) cur = null;
+  }
+  const at = new Map((local ?? []).map((p) => [p.t, p.v]));
+  const last = pts[pts.length - 1];
+  const list: Outage[] = [];
+  let blips = 0;
+  for (const r of runs) {
+    const down = r.reduce((a, p) => a + (1 - p.v) * FINE_STEP, 0);
+    if (down < OUTAGE_MIN_SEC) { blips += 1; continue; }
+    // A bucket at t covers (t-300, t]. Failures in a partly-failed first
+    // bucket are most likely at its end, so start that far back from t.
+    const start = r[0]!.t - (1 - r[0]!.v) * FINE_STEP;
+    const span = r[r.length - 1]!.t - start;
+    const hs = r.map((p) => at.get(p.t));
+    const cause = local == null || hs.some((v) => v == null) ? 'unknown'
+      : hs.every((v) => v === 1) ? 'tunnel' : 'app';
+    list.push({
+      start, when: whenLocal(start, tz), duration: dur(Math.max(60, down)),
+      span: span - down >= FINE_STEP ? `over ${dur(span)}` : undefined,
+      cause, ongoing: r[r.length - 1] === last && now - last!.t < 2 * FINE_STEP,
+    });
+  }
+  return { list: list.reverse(), blips };
+}
 
 export function buildUptime(i: UptimeInput): UptimeBlock {
   const bad = failed(i.probe, i.fine, ...i.ratios);
@@ -477,20 +648,22 @@ export function buildUptime(i: UptimeInput): UptimeBlock {
     return { day, pct: v, state: (v == null ? 'idle' : v >= 0.999 ? 'ok' : v >= 0.99 ? 'warn' : 'bad') as State };
   });
 
-  // The most recent run of failing 5-minute buckets.
-  let lastOutage: string | null = null;
-  for (let k = pts.length - 1; k >= 0; k -= 1) {
-    if (pts[k]!.v < 1) {
-      let j = k;
-      let down = 0;
-      while (j >= 0 && pts[j]!.v < 1) { down += (1 - pts[j]!.v) * FINE_STEP; j -= 1; }
-      lastOutage = `Last outage ${ago(pts[k]!.t, i.now)}, about ${dur(Math.max(60, down))}`;
-      break;
-    }
-  }
 
+  const lf = i.localFine;
+  const localPts = lf == null || lf instanceof Error ? null : (lf[0]?.points ?? []);
+  const { list, blips } = outagesOf(pts, localPts, i.now, i.tz);
+  // Same definition as the list, so the summary never names a blip the list left out.
+  const lastOutage = list[0]
+    ? (list[0].ongoing ? `Outage ongoing since ${ago(list[0].start, i.now).replace(' ago', '')}`
+      : `Last outage ${ago(list[0].start, i.now)}, about ${list[0].duration}`)
+    : null;
   const l24 = i.local24 == null || i.local24 instanceof Error ? null : first(i.local24);
-  return { up: up === 1, local: localV == null ? null : localV === 1, localDay: l24, windows, strip, lastOutage };
+  return {
+    up: up === 1, local: localV == null ? null : localV === 1, localDay: l24, windows, strip, lastOutage,
+    outages: list.slice(0, OUTAGE_LIST), outagesMore: Math.max(0, list.length - OUTAGE_LIST), blips,
+    outagesSince: pts[0] ? shortDate(pts[0].t, i.tz) : undefined,
+    outageCauseError: lf instanceof Error ? `App health history unavailable (${lf.message})` : undefined,
+  };
 }
 
 export interface CapacityInput {
@@ -612,10 +785,22 @@ export function faultsOf(i: FaultInput): Fault[] {
   return out;
 }
 
+/** The page's footnote: what "active" means on this payload, and where uptime comes from. */
+export function notiveloNote(basis: UsersBlock['basis']): string {
+  return (basis === 'seen'
+    ? 'Active means opened the app: the later of the last session refresh (about every 15 minutes '
+      + 'while it is open) and the last edit. '
+    : 'Active means created or edited something; opening the app without editing is not counted yet. ')
+    + 'Uptime is the public health probe from CT116 through Cloudflare, so tunnel and internet outages '
+    + `count. A listed outage is ${Math.ceil(OUTAGE_MIN_SEC / 30)} or more failed checks (30 seconds apart) `
+    + 'close together; shorter blips count toward the percentages but are not listed. '
+    + 'Capacity is CT115 as Proxmox sees it, and every figure comes from Prometheus.';
+}
+
 const REQ_RATE = 'sum(rate(notivelo_requests_total{env="prod"}[10m])) * 60';
 
 async function notiveloCard(): Promise<AppCard> {
-  const [probe, week, active, total, collectors, version, spark] = await Promise.all([
+  const [probe, week, active, total, collectors, version, spark, seen, lastActive] = await Promise.all([
     settle(instant(PUBLIC_PROD)),
     settle(instant(`avg_over_time(${PUBLIC_PROD}[7d])`)),
     settle(instant('notivelo_active_users{env="prod"}')),
@@ -623,12 +808,27 @@ async function notiveloCard(): Promise<AppCard> {
     settle(instant('notivelo_collector_up{env="prod",collector="sqlite"}')),
     settle(instant('notivelo_build_info{env="prod"}')),
     settle(range(REQ_RATE, 24, 900)),
+    settle(instant('notivelo_user_last_seen_seconds{env="prod"}')),
+    settle(instant('notivelo_user_last_active_seconds{env="prod"}')),
   ]);
   const up = first(probe);
   const w = first(week);
   const win = index(active, 'window');
   const t = first(total);
-  const usersOk = !failed(active, total, collectors) && first(collectors) === 1
+  // The same counts as the detail page: computed per person from last seen when
+  // the exporter publishes it, otherwise the exporter's edit-based windows.
+  const now = Date.now() / 1000;
+  const counts = seen instanceof Error || lastActive instanceof Error || !seen.length ? null : (() => {
+    const by = new Map<string, number>();
+    for (const s of [...seen, ...lastActive]) {
+      const v = Number(s.value[1]);
+      const k = displayName(s.metric.user);
+      if (Number.isFinite(v)) by.set(k, Math.max(by.get(k) ?? -Infinity, v));
+    }
+    return activeCounts([...by.values()], now);
+  })();
+  if (counts) { win.set('24h', counts.day); win.set('7d', counts.week); }
+  const usersOk = !failed(active, total, collectors, seen, lastActive) && first(collectors) === 1
     && t != null && win.has('24h') && win.has('7d');
   const ver = version instanceof Error ? undefined : version[0]?.metric.version;
   return {
@@ -648,8 +848,8 @@ async function notiveloDetail(): Promise<AppDetail> {
   const tz = env.tz;
   const q = (query: string) => settle(instant(query));
   const [
-    [active, total, created, lastActive, events7d, prodCollectors, history],
-    [probe, localHealth, local24, r24, r7, r30, fine],
+    [active, total, created, lastActive, events7d, prodCollectors, history, lastSeen, seenHistory],
+    [probe, localHealth, local24, r24, r7, r30, fine, localFine],
     [guest, cpuPeak, memPeak],
     [health, users, verified, sessions, pages, notebooks, trashed, tasks, comments,
       workspaces, teams, versions, dbBytes, filesBytes, filesTotal, backupBytes, backupAge,
@@ -664,6 +864,8 @@ async function notiveloDetail(): Promise<AppDetail> {
       q('notivelo_user_activity_7d{env="prod"}'),
       q('notivelo_collector_up{env="prod"}'),
       settle(rangeAll('notivelo_user_last_active_seconds{env="prod"}', 30 * 86400, 300)),
+      q('notivelo_user_last_seen_seconds{env="prod"}'),
+      settle(rangeAll('notivelo_user_last_seen_seconds{env="prod"}', 30 * 86400, 300)),
     ] as const),
     Promise.all([
       q(PUBLIC_PROD),
@@ -672,7 +874,8 @@ async function notiveloDetail(): Promise<AppDetail> {
       q(`avg_over_time(${PUBLIC_PROD}[${WINDOWS[0]![1]}s])`),
       q(`avg_over_time(${PUBLIC_PROD}[${WINDOWS[1]![1]}s])`),
       q(`avg_over_time(${PUBLIC_PROD}[${WINDOWS[2]![1]}s])`),
-      settle(rangeAll(`avg_over_time(${PUBLIC_PROD}[5m])`, 30 * 86400, FINE_STEP)),
+      settle(rangeAll(`avg_over_time(${PUBLIC_PROD}[5m])`, 30 * 86400, FINE_STEP, true)),
+      settle(rangeAll('avg_over_time(notivelo_health_ok{env="prod"}[5m])', 30 * 86400, FINE_STEP, true)),
     ] as const),
     Promise.all([
       q(`{job="pve",id="${GUEST}",__name__=~"pve_up|pve_cpu_usage_ratio|pve_cpu_usage_limit`
@@ -701,8 +904,11 @@ async function notiveloDetail(): Promise<AppDetail> {
 
   const usersB = buildUsers({
     now, tz, active, total, created, lastActive, events7d, collectors: prodCollectors, history,
+    lastSeen, seenHistory,
   });
-  const uptimeB = buildUptime({ now, tz, probe, local: localHealth, local24, ratios: [r24, r7, r30], fine });
+  const uptimeB = buildUptime({
+    now, tz, probe, local: localHealth, local24, ratios: [r24, r7, r30], fine, localFine,
+  });
   const capacityB = buildCapacity({ now: guest, cpuPeak, memPeak });
 
   const H = index(health!);
@@ -804,9 +1010,7 @@ async function notiveloDetail(): Promise<AppDetail> {
     stats, charts, rows,
     notivelo: { users: usersB, uptime: uptimeB, capacity: capacityB, faults,
       open: faults.some((x) => x.detail) },
-    note: 'Active means created or edited something; opening the app without editing is not counted. '
-      + 'Uptime is the public health probe from CT116, capacity is CT115 as Proxmox sees it, and every '
-      + 'figure comes from Prometheus.',
+    note: notiveloNote(usersB.basis),
   };
 }
 
