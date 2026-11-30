@@ -590,6 +590,9 @@ body[data-view="apps"]{--ground:248 72%}
 /* Wraps rather than ellipsing: the one line it carries explains what the
    button actually starts, which is worth two lines on a narrow phone. */
 .pact s{text-decoration:none;font-size:11.5px;line-height:1.35;color:var(--mute)}
+/* A goto action opens a page rather than doing something, so it says so the
+   way every other row in this app does: a chevron, pushed to the right. */
+.pact .pgo{margin-left:auto;width:16px;height:16px;color:var(--mute)}
 
 /* ================================================== the agent's own login ===
    Rare, mildly urgent, probably one-handed: three steps laid out as steps, so

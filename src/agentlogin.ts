@@ -74,7 +74,17 @@ export const startFlow = () => call<FlowState>('/flow/start', {});
 export const submitCode = (code: string) =>
   call<{ flow: FlowState; login: LoginState }>('/flow/code', { code });
 export const cancelFlow = () => call<{ cancelled: boolean }>('/flow/cancel', {});
-export const restartAgent = () => call<{ rc: number; err: string }>('/agent/restart', {});
+
+/*
+ * `POST /agent/restart` on the service is deliberately NOT wired up here.
+ *
+ * It was, briefly. Then two restarts of `claude-agent.service` on 2026-11-29
+ * each handed `main` a brand-new Remote Control link and disconnected Devon's
+ * phone — which is precisely the connection this whole control exists to get
+ * back. A new credential is picked up from `~/.claude/.credentials.json`
+ * without a restart, so the button had no upside and one expensive downside.
+ * Do not re-add it as a convenience.
+ */
 
 /**
  * How a login is described in one line, and how worried to look about it.

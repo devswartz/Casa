@@ -688,24 +688,6 @@ async function agentFlowClick(ev, paint) {
     return true;
   }
 
-  const restart = ev.target.closest('[data-arestart]');
-  if (restart) {
-    confirmSheet({
-      title: 'Restart the agent?',
-      body: 'This ends whatever Claude Code session is running on claude-agent, '
-          + 'so it picks up the new login. Any work in progress there stops.',
-      yes: 'Restart',
-      onYes: async () => {
-        const d = await run(restart, '/api/v1/agent/restart');
-        if (d) {
-          msg(d.rc === 0 ? 'Agent restarted.' : `Restart returned ${d.rc}: ${d.err || 'no detail'}`,
-              d.rc === 0 ? 'ok' : 'bad');
-          if (d.rc === 0) banner('Agent restarted.', 'ok');
-        }
-      },
-    });
-    return true;
-  }
   return false;
 }
 
@@ -728,6 +710,10 @@ async function renderLab(key = null) {
     // session on CT105, so the button says what happened and then goes quiet:
     // the script returns nothing to report, and the session is connected to
     // from the Claude app, not from here.
+    // A `goto` action just opens a panel. Checked before the service action so
+    // a button carrying neither id cannot fall through to `act(undefined)`.
+    const go = ev.target.closest('[data-labgoto]');
+    if (go) { location.hash = 'lab/' + go.dataset.labgoto; return; }
     const run = ev.target.closest('[data-labact]');
     if (run) {
       run.disabled = true;

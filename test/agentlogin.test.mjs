@@ -94,3 +94,41 @@ test('describe() says the number in words a phone can show', () => {
     subscription: 'max', remote_control_capable: true,
   }).value, 'expired');
 });
+
+/* ------------------------------------------------------- the actions row --- */
+
+const view = await import('../web/assets/lab-view.js?v=21');
+
+test('the two kinds of Lab action render as their own kind', () => {
+  const html = view.labActionsHtml([
+    { entity_id: 'script.summon', service: 'turn_on', label: 'Start an agent', icon: 'bolt', sub: 'a' },
+    { goto: 'agent', surface: 'agent', label: 'Renew the Claude login', icon: 'update', sub: 'b' },
+  ]);
+  // A goto action must carry NO entity id: app.js checks data-labgoto first,
+  // but a button carrying both would be one refactor away from calling
+  // act(undefined) and reporting "that did not start" on a page that works.
+  const buttons = html.split('<button').slice(1);
+  assert.equal(buttons.length, 2);
+  assert.match(buttons[0], /data-labact="script\.summon"/);
+  assert.ok(!buttons[0].includes('data-labgoto'), 'a service action must not look like a link');
+  assert.match(buttons[1], /data-labgoto="agent"/);
+  assert.ok(!buttons[1].includes('data-labact'), 'a goto action must not carry an entity id');
+  assert.ok(!buttons[1].includes('data-service'), 'a goto action must not carry a service');
+  assert.match(buttons[1], /Renew the Claude login/);
+});
+
+test('an empty action list renders nothing at all, not an empty bar', () => {
+  assert.equal(view.labActionsHtml([]), '');
+  assert.equal(view.labActionsHtml(undefined), '');
+});
+
+test('the flow no longer offers to restart the agent', () => {
+  // Two restarts on 2026-11-29 each handed `main` a new Remote Control link
+  // and disconnected Devon's phone — the exact connection this page exists to
+  // restore. The button is gone and must stay gone.
+  const html = view.agentFlowHtml({ flowState: null });
+  assert.ok(!/data-arestart/.test(html), 'the restart button must not come back');
+  assert.ok(!/Restart the agent/.test(html));
+  assert.match(html, /data-astart/);
+  assert.match(html, /data-acode/);
+});

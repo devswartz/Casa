@@ -137,7 +137,9 @@ function render(d) {
         `id="map-sheet" class="people-sheet"${sheet ? '' : ' hidden'}>${sheet}`),
     `data-detent="${detent}" data-tall="${peek > 420 ? '1' : ''}" style="--peek:${peek}px"`];
   }
-  if (d.panels) return ['lab', labOverviewHtml(d.panels, d.generated)];
+  // `actions` too, or the row of verbs above the cards is invisible to the
+  // design loop — which is how a new button gets shipped unlooked-at.
+  if (d.panels) return ['lab', labOverviewHtml(d.panels, d.generated, d.actions)];
   // One spending category, as opened from the Money list. The capture is the
   // whole Money payload plus `__cat`, the slug its row links to.
   if (d.net && d.__cat) return ['money', moneyCategoryHtml(

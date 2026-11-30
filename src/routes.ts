@@ -405,7 +405,20 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
    */
   /** The one entity id code has to name. Private; see config/critical.yaml. */
   const HOUSE = loadHouse() as { agent_script?: string };
-  const LAB_ACTIONS = [
+  interface LabAction {
+    label: string;
+    icon: string;
+    sub: string;
+    /** Fires an HA service on an entity. */
+    entity_id?: string;
+    service?: string;
+    /** Opens a Lab panel instead of doing anything. */
+    goto?: string;
+    /** The surface a `goto` action belongs to, checked before it is offered. */
+    surface?: string;
+  }
+
+  const LAB_ACTIONS: LabAction[] = [
     {
       entity_id: HOUSE.agent_script ?? '',
       service: 'turn_on',
@@ -415,14 +428,32 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
       // Claude Code session on CT105 that then waits to be connected to.
       sub: 'Opens a Claude Code session on claude-agent, ready for remote control',
     },
+    {
+      // Beside it on Devon's instruction, for the exact case it exists for:
+      // the login has lapsed, Remote Control is down, and casa is the only
+      // way he can still reach the box. A button, not just a panel you have
+      // to know to tap — if this is needed at all, it is needed in a hurry.
+      goto: 'agent',
+      surface: 'agent',
+      label: 'Renew the Claude login',
+      icon: 'update',
+      sub: "Sign in again when the agent's login has expired and Remote Control is down",
+    },
   ];
 
   app.get('/api/v1/lab', async (req, reply) => {
     const p = gate(req, reply, 'metrics');
     if (!p) return;
-    const actions = LAB_ACTIONS.filter(
-      (a) => ha.states.has(a.entity_id) && canWrite(policy, p.role, a.entity_id).allow,
-    );
+    // An action a person cannot perform must never appear as a button that
+    // 404s when tapped — so each kind is checked against its own gate: an
+    // entity action against the entity, a `goto` against its surface (and
+    // against whether that thing is configured on this instance at all, which
+    // is what keeps the login control off the public demo).
+    const actions = LAB_ACTIONS.filter((a) => (a.goto
+      ? canSurface(policy, p.role, a.surface ?? 'metrics').allow
+        && (a.goto !== 'agent' || agentLogin.enabled())
+      : Boolean(a.entity_id) && ha.states.has(a.entity_id!)
+        && canWrite(policy, p.role, a.entity_id!).allow));
     // The Jellyfin panel rides on the `media` surface, so someone with metrics
     // but not media simply does not get that card. And a dead Prometheus drops
     // the Prometheus panels without taking the others — the agent-login expiry
@@ -503,24 +534,6 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
     agentAudit(p, req, 'agent.flow.cancel');
     try {
       return await agentLogin.cancelFlow();
-    } catch (e) {
-      return reply.code(502).send({ error: 'relogin_unreachable', detail: (e as Error).message });
-    }
-  });
-
-  /**
-   * Restart the agent so it picks up a new credential.
-   *
-   * This ends whatever Claude Code session is running on CT105 — which is
-   * exactly what you want once the login had already expired, since Remote
-   * Control was dead anyway, and is why the UI says so before it asks.
-   */
-  app.post('/api/v1/agent/restart', async (req, reply) => {
-    const p = agentGate(req, reply);
-    if (!p) return;
-    agentAudit(p, req, 'agent.restart', 'restart claude-agent.service');
-    try {
-      return await agentLogin.restartAgent();
     } catch (e) {
       return reply.code(502).send({ error: 'relogin_unreachable', detail: (e as Error).message });
     }

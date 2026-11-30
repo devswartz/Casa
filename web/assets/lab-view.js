@@ -27,9 +27,15 @@ export function labCard(p) {
  */
 export function labActionsHtml(actions) {
   if (!actions || !actions.length) return '';
+  // Two kinds: one fires an HA service, one opens a Lab panel. They look the
+  // same on purpose — from the outside both are "a thing Lab can do" — but a
+  // `goto` carries no entity id, so it must not render one.
   return `<div class="pacts">${actions.map((a) => `
-    <button class="pact" data-labact="${esc(a.entity_id)}" data-service="${esc(a.service)}" type="button">
+    <button class="pact" type="button" ${a.goto
+      ? `data-labgoto="${esc(a.goto)}"`
+      : `data-labact="${esc(a.entity_id)}" data-service="${esc(a.service)}"`}>
       ${svg(a.icon || 'bolt')}<span><b>${esc(a.label)}</b>${a.sub ? `<s>${esc(a.sub)}</s>` : ''}</span>
+      ${a.goto ? svg('chevron_right', 'pgo') : ''}
     </button>`).join('')}</div>`;
 }
 
@@ -85,11 +91,11 @@ export function agentFlowHtml(d) {
     <p class="amsg" data-amsg aria-live="polite"></p>
     <div class="afoot">
       <button class="abtn ghost" data-acancel type="button">Cancel the flow</button>
-      <button class="abtn warn" data-arestart type="button">Restart the agent</button>
     </div>
-    <p class="note">Restarting ends whatever session is running on claude-agent.
-      That is fine once the login had already lapsed — Remote Control was down
-      anyway — but it is not something to tap idly.</p>
+    <p class="note">Nothing needs restarting afterwards: the agent picks the new
+      login up from the credential file on its own. Restarting the service is
+      the one thing to avoid — it hands <code>main</code> a brand-new Remote
+      Control link, which is exactly the connection you are trying to get back.</p>
   </div>`;
 }
 
