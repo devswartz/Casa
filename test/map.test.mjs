@@ -33,7 +33,7 @@ import {
   mapHandleHtml, mapShellHtml, memberRow, peopleInitials, personActsHtml, pinHtml,
   placesSheetHtml, routeRuns, runMetres, tripRows, whenWord, whereLine,
   collectorActsHtml, collectorPlaces, collectorStepFor, enrolCollector,
-  standDownIfRevoked,
+  standDownIfRevoked, tripCardHtml, tripKey, tripNav, tripTitle,
 } from '../web/assets/map-view.js';
 import { PLACE_KINDS, placeGlyph } from '../web/assets/places.js';
 import { thinTrack } from '../dist/people.js';
@@ -524,7 +524,7 @@ test('the day is stays, journeys and holes on one rail, with three figures', () 
   const html = dayHtml(st);
   assert.ok(html.includes('>Stops<') && html.includes('>Trips<') && html.includes('>Travelled<'));
   assert.ok(!html.includes('>Away<'), 'Away is replaced by Trips');
-  assert.ok(html.includes('To Work'), 'the journey is named by where it ended');
+  assert.ok(html.includes('Home → Work'), 'the journey is named by where it began and ended');
   assert.ok(html.includes('class="trip'), 'the journey has no rail treatment');
   assert.ok(html.includes('class="hole"'), 'the hole has no rail treatment');
   // A hole is "No location", once, with the one fact the interval contains.
@@ -533,11 +533,18 @@ test('the day is stays, journeys and holes on one rail, with three figures', () 
   assert.ok(html.includes('last seen at Work'));
   // `rough route` only on the SELECTED trip.
   assert.ok(!html.includes('rough route'));
-  const sel = dayHtml({ ...st, trip: 1 });
+  // A trip is selected by its departure time, which is what the row carries.
+  assert.ok(html.includes(`data-map-trip="${T0 + 60 * MIN}"`));
+  const sel = dayHtml({ ...st, trip: T0 + 60 * MIN });
   assert.ok(sel.includes('rough route'));
-  // And a selected trip collapses the dock to that one row.
-  assert.equal((sel.match(/<li /g) || []).length, 1);
+  // And a selected trip replaces the day with that trip's own card.
+  assert.equal((sel.match(/<li /g) || []).length, 0);
+  assert.ok(sel.includes('map-tripcard') && sel.includes('Home → Work'));
+  assert.ok(sel.includes('The only trip'));
+  assert.ok(sel.includes('Whole day'));
   assert.ok(!sel.includes('>Stops<'), 'the figures stayed behind the route');
+  // A key that names no trip that day is no selection, never a neighbour.
+  assert.ok(dayHtml({ ...st, trip: 12345 }).includes('>Stops<'));
 });
 
 test('a day with nothing in it says so, and names the day it means', () => {
@@ -705,7 +712,7 @@ test('every word §12 kept is still rendered', () => {
     mapHandleHtml(day),
     personActsHtml(DEVON, day, false),
     dayHtml(day),
-    dayHtml({ ...day, trip: 1 }),
+    dayHtml({ ...day, trip: T0 + 60 * MIN }),
     placesSheetHtml(stateOf({ places, meHasFix: true })),
     editorSheetHtml({ id: 'gym', name: 'Gym', icon: 'gym' }),
     editorSheetHtml({ id: null, name: '', icon: null }),
@@ -724,7 +731,8 @@ test('every word §12 kept is still rendered', () => {
     // a person's card
     'Name this spot', 'Today',
     // the day
-    'Stops', 'Trips', 'Travelled', 'The day', 'To Work', 'rough route',
+    'Stops', 'Trips', 'Travelled', 'The day', 'Home → Work', 'rough route',
+    'Whole day', 'The only trip', 'Previous trip', 'Next trip', 'Choose a day',
     // places and the editor
     'Save where I am', 'Press and hold the map to add a place anywhere.', 'Done',
     'New place', 'Edit place', 'Name', 'Work, Gym, School',
@@ -1240,4 +1248,63 @@ test('the page half and the bridge contract still name the same things', () => {
   for (const key of ['want_collector', 'has_credential', 'collectorStatus', 'collectorPermission']) {
     assert.ok(doc.includes(key), `${key} is not in the contract document`);
   }
+});
+
+/* ======================================================= switching trips */
+
+const DAY3 = () => [
+  visit({ place_id: 'home', place_name: 'Home', arrived_ms: T0 - 60 * MIN, left_ms: T0, minutes: 60 }),
+  visit({ id: 2, arrived_ms: T0, left_ms: T0 + 20 * MIN, minutes: 20 }),
+  visit({ id: 3, place_id: 'work', place_name: 'Work', arrived_ms: T0 + 20 * MIN, left_ms: T0 + 200 * MIN, minutes: 180 }),
+  visit({ id: 4, arrived_ms: T0 + 200 * MIN, left_ms: T0 + 215 * MIN, minutes: 15 }),
+  visit({ id: 5, place_id: 'gym', place_name: 'Gym', arrived_ms: T0 + 215 * MIN, left_ms: T0 + 260 * MIN, minutes: 45 }),
+  visit({ id: 6, arrived_ms: T0 + 260 * MIN, left_ms: T0 + 280 * MIN, minutes: 20 }),
+  visit({ id: 7, place_id: 'home', place_name: 'Home', arrived_ms: T0 + 280 * MIN, left_ms: null, minutes: 20 }),
+];
+const TRACK3 = [fix(0, 0), fix(1, 800), fix(20, 4000), fix(200, 4000), fix(201, 3500), fix(215, 2000),
+  fix(260, 2000), fix(261, 1500), fix(280, 0)];
+
+test('a trip is named from where it began to where it ended', () => {
+  const rows = tripRows(DAY3(), TRACK3, T0 + 300 * MIN);
+  const trips = rows.filter((r) => r.kind === 'journey');
+  assert.deepEqual(trips.map(tripTitle), ['Home → Work', 'Work → Gym', 'Gym → Home']);
+  // An unnamed end is left unnamed rather than called "Away".
+  assert.equal(tripTitle({ from: null, to: 'Work' }), 'To Work');
+  assert.equal(tripTitle({ from: 'Home', to: null }), 'From Home');
+  assert.equal(tripTitle({ from: null, to: null }), 'On the move');
+  assert.equal(tripTitle({ from: 'Home', to: 'Home' }), 'Around Home');
+});
+
+test('prev and next walk the day’s trips and stop at both ends', () => {
+  const rows = tripRows(DAY3(), TRACK3, T0 + 300 * MIN);
+  const first = tripNav(rows, T0);
+  assert.equal(first.at, 0);
+  assert.equal(first.prev, null);
+  assert.equal(first.next.key, T0 + 200 * MIN);
+  const mid = tripNav(rows, T0 + 200 * MIN);
+  assert.deepEqual([mid.prev.key, mid.next.key], [T0, T0 + 260 * MIN]);
+  const last = tripNav(rows, T0 + 260 * MIN);
+  assert.equal(last.next, null);
+  // A stay's start is not a trip, and nothing is no selection.
+  assert.equal(tripNav(rows, T0 + 20 * MIN).at, -1);
+  assert.equal(tripNav(rows, null).at, -1);
+  // The card names its place in the day, and both ways out of it.
+  const card = tripCardHtml(mid, T0 + 300 * MIN);
+  assert.ok(card.includes('Trip 2 of 3'));
+  assert.ok(card.includes(`data-map-trip="${T0}"`) && card.includes(`data-map-trip="${T0 + 260 * MIN}"`));
+  assert.ok(tripCardHtml(first).includes('aria-label="Previous trip" disabled'));
+});
+
+test('THE SELECTION STAYS ON ITS TRIP when the day grows underneath it', () => {
+  /* The bug this replaced: selection was the row's INDEX, and today's list
+     grows while you look at it. A row arriving ahead of the selected trip
+     (here: the overnight stay finally loading) shifted every index by one and
+     the highlight jumped to a different row with nothing tapped. */
+  const key = T0 + 200 * MIN;                     // Work → Gym
+  const before = tripRows(DAY3().slice(1), TRACK3, T0 + 300 * MIN);
+  const after = tripRows(DAY3(), TRACK3, T0 + 300 * MIN);
+  const a = tripNav(before, key), b = tripNav(after, key);
+  assert.equal(a.list[a.at].v.id, 4);
+  assert.equal(b.list[b.at].v.id, 4, 'the selection moved to another trip');
+  assert.equal(tripKey({ arrived_ms: null }), null);
 });

@@ -43,6 +43,9 @@ import { svg } from './icons.js?v=22';
    module must never map a kind to a glyph itself. */
 import { PLACE_KINDS, placeGlyph } from './places.js?v=22';
 import { esc, statsHtml } from './parts.js?v=22';
+/* The line itself: loose readings dropped, split at silences, thinned and
+   curved. Pure arithmetic, kept in its own module so it is testable alone. */
+import { GAP_MS, goodFixes, routeLine } from './route-line.js?v=22';
 
 /* One hue per person, so the dot on the map and the row in the dock are
    plainly the same object. Red and amber are left out on purpose: in this app
@@ -81,7 +84,7 @@ export const peopleHue = (i) => HUES[i % HUES.length];
  *                        from where you started than a place is wide.
  */
 export const SILENT_MS = 24 * 60 * 60 * 1000;
-export const COARSE_MS = 2 * 60 * 1000;
+export const COARSE_MS = GAP_MS;     // defined, and argued for, in route-line.js
 export const PLACE_RADIUS_M = 150;
 
 /* ---------------------------------------------------------------- clocks */
@@ -295,16 +298,61 @@ export function tripRows(visits, track, now = Date.now()) {
     return {
       v, pts, kind,
       metres: kind === 'journey' ? runMetres(pts) : 0,
-      rough: kind === 'journey' ? isRough(pts) : false,
+      /* Judged on the readings the line is actually drawn through, so the
+         word under a trip and the dashes on the map can never disagree. */
+      rough: kind === 'journey' ? isRough(goodFixes(pts)) : false,
+      key: kind === 'journey' ? tripKey(v) : null,
+      from: null,
       to: null,
     };
   });
+  /* Named places only, on both ends. An unnamed stay is "Away", which is not
+     somewhere you can travel from, and a hole is nowhere at all. */
+  const named = (r) => (r && r.kind === 'stay' && r.v.place_id && r.v.place_name ? r.v.place_name : null);
   for (let i = 0; i < out.length; i++) {
     if (out[i].kind !== 'journey') continue;
-    const next = out[i + 1];
-    out[i].to = next && next.kind === 'stay' && next.v.place_name ? next.v.place_name : null;
+    out[i].from = named(out[i - 1]);
+    out[i].to = named(out[i + 1]);
   }
   return out;
+}
+
+/**
+ * WHICH TRIP IS SELECTED, by something that does not move.
+ *
+ * It used to be the row's index in the day. On today's page the list grows
+ * while you look at it (a new stay arrives on the next refresh, or the open
+ * row is cut in two when the phone goes quiet) and every index after the
+ * change shifts by one: the highlight jumped to a different trip, or onto a
+ * stay, with nothing tapped. A trip's departure time does not change when a
+ * row is added after it.
+ */
+export const tripKey = (v) => (num(v && v.arrived_ms) == null ? null : Number(v.arrived_ms));
+
+/** "Home → Work", "From Home", "To Work", or nothing to name. */
+export function tripTitle(r) {
+  if (r.from && r.to) return r.from === r.to ? `Around ${r.to}` : `${r.from} → ${r.to}`;
+  if (r.to) return `To ${r.to}`;
+  if (r.from) return `From ${r.from}`;
+  return 'On the move';
+}
+
+/**
+ * The day's trips in order, and where the selected one sits among them.
+ *
+ * `{ list, at, prev, next }`: `at` is -1 when the key names no trip on this
+ * day — a trip that has since been rewritten, or a key from another day —
+ * and the caller treats that as no selection rather than guessing a
+ * neighbour.
+ */
+export function tripNav(rows, key) {
+  const list = (rows || []).filter((r) => r.kind === 'journey');
+  const at = key == null ? -1 : list.findIndex((r) => r.key === Number(key));
+  return {
+    list, at,
+    prev: at > 0 ? list[at - 1] : null,
+    next: at >= 0 && at < list.length - 1 ? list[at + 1] : null,
+  };
 }
 
 /* ---------------------------------------------------------------- people */
@@ -717,14 +765,24 @@ export function mapShellHtml() {
     <div id="map-sheet" class="people-sheet" hidden></div>`;
 }
 
-/** Prev, next, and today always one tap away. */
+/**
+ * Prev, next, and today always one tap away — and any other day two taps
+ * away, because the day's name IS the date picker.
+ *
+ * The native one, deliberately: a transparent `<input type="date">` laid over
+ * the label, so the phone opens its own wheel and there is no calendar of
+ * ours to learn. Going back a week used to be seven taps, each waiting on a
+ * fetch.
+ */
 function scrubHtml(day) {
   const today = peopleToday();
   const atToday = day === today;
   return `<div class="people-scrub">
     <button class="people-mapbtn" data-map-day="${esc(dayShift(day, -1))}" type="button"
       aria-label="Previous day">${svg('chevron_left')}</button>
-    <b>${esc(peopleDayWord(day))}</b>
+    <label class="map-daypick"><b>${esc(peopleDayWord(day))}</b>
+      <input type="date" data-map-date="1" value="${esc(day)}" max="${esc(today)}"
+        aria-label="Choose a day"></label>
     <button class="people-mapbtn" data-map-day="${esc(dayShift(day, 1))}" type="button"
       aria-label="Next day"${atToday ? ' disabled' : ''}>${svg('chevron_right')}</button>
     ${atToday ? '' : `<button class="pill" data-map-day="${esc(today)}" type="button">Today</button>`}
@@ -984,6 +1042,39 @@ export function peopleSplitTail(visits, person, dayISO, now = Date.now()) {
     hole];
 }
 
+/**
+ * ONE TRIP, ON ITS OWN CARD: where from and to, when, how far, and the way
+ * to the trip before and after it.
+ *
+ * "rough route" rides here and only here — on the trip somebody is looking
+ * at the line of, which is exactly when the dashes on the map need a word.
+ * Printed on every row it would be wallpaper.
+ *
+ * The card swipes (wired in the controller) and the chevrons are the same
+ * move for anyone who does not. "Trip 2 of 4" is what makes the chevrons read
+ * as "the day's trips" rather than "the days", which the handle's own
+ * chevrons already are.
+ */
+export function tripCardHtml(nav, now = Date.now()) {
+  const r = nav.list[nav.at];
+  const dur = peopleDur((r.v.left_ms == null ? now : Number(r.v.left_ms)) - Number(r.v.arrived_ms));
+  const facts = [clockSpan(r.v), peopleDist(r.metres), dur].filter(Boolean).join(' · ');
+  const btn = (to, dir, label) => (to
+    ? `<button class="people-mapbtn" data-map-trip="${to.key}" type="button" aria-label="${label}">${svg(dir)}</button>`
+    : `<button class="people-mapbtn" type="button" aria-label="${label}" disabled>${svg(dir)}</button>`);
+  const count = nav.list.length > 1 ? `Trip ${nav.at + 1} of ${nav.list.length}` : 'The only trip';
+  return `<div class="map-tripcard${r.rough ? ' rough' : ''}" data-map-tripcard="1">
+    ${btn(nav.prev, 'chevron_left', 'Previous trip')}
+    <span class="map-tripwhat">
+      <b>${esc(tripTitle(r))}</b>
+      <s>${esc(facts)}</s>
+      <em>${esc(count)}${r.rough ? ' · rough route' : ''}</em>
+    </span>
+    ${btn(nav.next, 'chevron_right', 'Next trip')}
+  </div>
+  <button class="map-close map-alltrips" data-map-trip="" type="button">Whole day</button>`;
+}
+
 /** "7:53 AM – 8:18 AM", or "– now" while it is still going. */
 const clockSpan = (v) => `${peopleClock(v.arrived_ms)} – ${v.left_ms == null ? 'now' : peopleClock(v.left_ms)}`;
 
@@ -1031,13 +1122,16 @@ export function dayHtml(st) {
    * A SELECTED TRIP HANDS THE SCREEN TO THE MAP.
    *
    * The dock is content-sized, so "show less" is the entire mechanism: with
-   * one row in it the sheet is about 190 px and the route has the rest of the
-   * phone. Tapping the row again puts the day back. This is why the design
-   * needs no third dock position and no full-screen route page.
+   * the trip card in it the sheet is short and the route has the rest of the
+   * phone. The card carries its own way to the trip before and after, so
+   * moving through a day is one tap (or one swipe) per trip, and the map
+   * re-frames on each — rather than closing the trip, scrolling the day back
+   * into view and opening the next one.
    */
-  const open = st.trip != null && rows[st.trip] ? rows[st.trip] : null;
-  const shown = open ? [{ r: open, i: st.trip }] : rows.map((r, i) => ({ r, i }));
-  const items = shown.map(({ r, i }) => {
+  const nav = tripNav(rows, st.trip);
+  if (nav.at >= 0) return tripCardHtml(nav, now);
+
+  const items = rows.map((r) => {
     const base = visitRow(r.v, from);
     let name = base.name;
     let sub = base.sub;
@@ -1047,25 +1141,18 @@ export function dayHtml(st) {
       cls = 'hole';
       paint = GAP_PAINT;
     } else if (r.kind === 'journey') {
-      name = r.to ? `To ${r.to}` : 'On the move';
-      cls = `trip${r.rough ? ' rough' : ''}${st.trip === i ? ' sel' : ''}`;
-      /* The caveat rides on the SELECTED trip only — which is exactly when
-         somebody is looking at the line and could form the wrong impression.
-         Printed on every row it would be wallpaper: until casa's own
-         collector ships, nearly every trip is rough. */
-      sub = `${clockSpan(r.v)} · ${peopleDist(r.metres)}`
-        + (st.trip === i && r.rough ? ' · rough route' : '');
+      name = tripTitle(r);
+      cls = `trip${r.rough ? ' rough' : ''}`;
+      sub = `${clockSpan(r.v)} · ${peopleDist(r.metres)}`;
     }
-    return `<li class="${cls}"${r.kind === 'journey' ? ` data-map-trip="${i}"` : ''}${
+    return `<li class="${cls}"${r.kind === 'journey' ? ` data-map-trip="${r.key}" role="button" tabindex="0"` : ''}${
       paint ? ` style="${paint}"` : ''}>
       <span class="rn"><b>${esc(name)}</b>${sub ? `<s>${esc(sub)}</s>` : ''}</span>
       <span class="rv">${esc(base.value)}</span></li>`;
   }).join('');
 
-  const head = `<section class="block">${open ? ''
-    : `<h3>The day<span>${esc(peopleDayWord(st.day))}</span></h3>`}
+  const head = `<section class="block"><h3>The day<span>${esc(peopleDayWord(st.day))}</span></h3>
     <ul class="rows map-tl">${items}</ul></section>`;
-  if (open) return head;
 
   /* Mostly hole: the three figures would be arithmetic on almost nothing, so
      they are replaced by the one sentence that is actually true of the day.
@@ -1234,6 +1321,8 @@ export function createMapTab(deps) {
        a byte-identical payload and clear on the first success. */
     offline: false,
     key: null, day: peopleToday(), tl: null, tlFor: null, tlErr: null,
+    /* The selected trip's KEY (its departure time), never its index — see
+       tripKey(). Null is the whole day. */
     trip: null,
     detent: 'rest', peek: 0,
     /* Follow is only ever entered by an explicit tap and is cancelled by any
@@ -1248,7 +1337,7 @@ export function createMapTab(deps) {
     built: false, timer: 0, bump: 0, fitFor: null, hasView: false,
     L: null, map: null, tiles: null, mapErr: null,
     marks: new Map(), circles: new Map(), labels: new Map(),
-    routes: [], fixes: [], routeSig: '', dots: [],
+    routes: [], routeSig: '', dots: [],
     editMark: null, editCircle: null, press: null, ro: null, drag: null,
   };
 
@@ -1469,6 +1558,7 @@ export function createMapTab(deps) {
 
     const sel = (st.people || []).find((p) => p.key === st.key) || null;
     handle.innerHTML = mapHandleHtml(v);
+    let onTrip = false;
     if (sel) {
       const rows = st.tl
         ? tripRows(peopleSplitTail(st.tl.visits || [], sel, st.day, st.now),
@@ -1476,7 +1566,11 @@ export function createMapTab(deps) {
         : [];
       const open = rows[rows.length - 1];
       const moving = !!open && open.kind === 'journey' && open.v.left_ms == null;
-      scroll.innerHTML = personActsHtml(sel, v, moving) + dayHtml(v);
+      /* A trip on screen is the whole subject: the person's own buttons wait
+         behind "Whole day" so the card stays short and the route gets the
+         phone. */
+      onTrip = tripNav(rows, st.trip).at >= 0;
+      scroll.innerHTML = (onTrip ? '' : personActsHtml(sel, v, moving)) + dayHtml(v);
     } else if (st.err) {
       scroll.innerHTML = `<p class="empty">${esc(st.err)}</p>`;
     } else if (!st.people) {
@@ -1498,10 +1592,12 @@ export function createMapTab(deps) {
       bar.hidden = !fault;
       if (fault) bar.innerHTML = `<i></i><s>${esc(fault)}</s>`;
     }
+    /* Nor while a trip is open: the map is showing where they WERE, and a
+       "Following" label over a finished trip would be claiming the opposite. */
     const pill = $id('map-follow');
     if (pill) {
-      pill.hidden = !sel || !!fault;
-      if (sel && !fault) {
+      pill.hidden = !sel || !!fault || onTrip;
+      if (sel && !fault && !onTrip) {
         pill.style.setProperty('--h', peopleHue((st.people || []).findIndex((p) => p.key === sel.key)));
         pill.innerHTML = `<i></i>Following ${esc(firstName(sel))}`
           + '<button data-map-unfollow="1" type="button" aria-label="Stop following">×</button>';
@@ -1759,33 +1855,41 @@ export function createMapTab(deps) {
       .forEach((c) => c.bringToFront());
   }
 
-  const selectedTrip = () => {
-    if (!st.key || !st.tl || st.trip == null) return null;
+  /** The day's rows, exactly as the dock derives them. */
+  const dayRows = () => {
+    if (!st.key || !st.tl) return [];
     const person = (st.people || []).find((p) => p.key === st.key);
-    const visits = peopleSplitTail(st.tl.visits || [], person, st.day, st.now);
-    const track = (st.tl.track || []).filter((t) => num(t.lat) != null);
-    return tripRows(visits, track, st.now)[st.trip] || null;
+    return tripRows(peopleSplitTail(st.tl.visits || [], person, st.day, st.now),
+      (st.tl.track || []).filter((t) => num(t.lat) != null), st.now);
+  };
+  const selectedTrip = () => {
+    if (st.trip == null) return null;
+    const nav = tripNav(dayRows(), st.trip);
+    return nav.at >= 0 ? nav.list[nav.at] : null;
   };
 
   /**
    * THE DAY'S JOURNEYS, drawn as what they are.
    *
-   * One polyline per RUN of segments of the same confidence, not one per pair
-   * of fixes: a 500-fix day drawn as 499 Leaflet paths would not be pleasant,
-   * and grouped it costs a handful.
+   * Each journey is one smooth line through the readings that were good
+   * enough to draw through, broken where the phone went quiet: the quiet
+   * stretch is a straight, faded, dotted line between the last reading before
+   * it and the first after, so a hole in coverage never reads as a road. See
+   * route-line.js for the method and the numbers.
    *
-   * A selected trip is drawn in full with a dot on EVERY ACTUAL FIX — the
-   * dots are the evidence, the line between them is the drawing — and the
-   * rest of the day goes grey behind it. Nothing is snapped to a road and
-   * nothing is interpolated.
+   * There are no dots on the readings any more. With casa's own app reporting
+   * every few seconds on a drive they had become a bead necklace that hid the
+   * road; the honesty they carried now lives in the dashes, which mark
+   * exactly the stretches where the line is a guess.
+   *
+   * A selected trip is drawn bright, with a ring where it started and a dot
+   * where it ended, and the rest of the day goes grey behind it. Every
+   * journey — dim or not — can be tapped on the map to select it, through a
+   * wide invisible line laid over it, because a 2.5 px grey line is not
+   * something a thumb can hit.
    */
   function syncRoutes(L) {
-    const rows = st.key && st.tl
-      ? tripRows(
-        peopleSplitTail(st.tl.visits || [], (st.people || []).find((p) => p.key === st.key), st.day, st.now),
-        (st.tl.track || []).filter((t) => num(t.lat) != null), st.now,
-      )
-      : [];
+    const rows = dayRows();
     // Rebuilding the vectors on every 20-second poll would flicker them, so
     // the day's identity, its length and the selection are the signature.
     const sig = `${st.key || ''}@${st.tlFor || ''}@${rows.length}@${
@@ -1793,30 +1897,37 @@ export function createMapTab(deps) {
     if (st.routeSig === sig) return;
     st.routeSig = sig;
     for (const r of st.routes) r.remove();
-    for (const f of st.fixes) f.remove();
     for (const d of st.dots) d.remove();
-    st.routes = []; st.fixes = []; st.dots = [];
+    st.routes = []; st.dots = [];
 
-    const open = st.trip != null ? rows[st.trip] : null;
+    const open = selectedTrip();
+    const add = (layer) => { st.routes.push(layer.addTo(st.map)); return layer; };
     const draw = (r, dim) => {
-      for (const run of routeRuns(r.pts)) {
-        st.routes.push(L.polyline(run.line, {
-          className: `map-route${run.rough ? ' rough' : ''}${dim ? ' dim' : ''}`,
+      const line = routeLine(r.pts);
+      if (!line) return null;
+      for (const piece of line.pieces) {
+        add(L.polyline(piece.line, {
+          className: `map-route${piece.gap ? ' rough' : ''}${dim ? ' dim' : ''}`,
           interactive: false, smoothFactor: 1,
-        }).addTo(st.map));
+        }));
       }
+      const hit = add(L.polyline(line.pieces.flatMap((p, i) => (i ? p.line.slice(1) : p.line)), {
+        className: 'map-hit', interactive: true, smoothFactor: 2, bubblingMouseEvents: false,
+      }));
+      hit.on('click', () => pickTrip(st.trip === r.key ? null : r.key));
+      return line;
     };
-    for (const r of rows) {
-      if (r.kind !== 'journey') continue;
-      if (open && r !== open) draw(r, true);
-      else if (!open) draw(r, false);
-    }
+    const journeys = rows.filter((r) => r.kind === 'journey');
+    for (const r of journeys) if (!open || r.key !== open.key) draw(r, !!open);
     if (open) {
-      draw(open, false);
-      for (const q of open.pts) {
-        st.fixes.push(L.circleMarker([q.lat, q.lon], {
-          radius: 3.5, className: 'map-fix', interactive: false,
-        }).addTo(st.map));
+      const line = draw(open, false);
+      if (line) {
+        add(L.circleMarker(line.start, { radius: 5.5, className: 'map-end start', interactive: false }));
+        /* A trip still going ends at the person's own pin, which is already
+           on the map; a second mark under it would be noise. */
+        if (open.v.left_ms != null) {
+          add(L.circleMarker(line.end, { radius: 6, className: 'map-end', interactive: false }));
+        }
       }
       return;
     }
@@ -1909,6 +2020,64 @@ export function createMapTab(deps) {
     if (st.key === key) { go('map'); return; }
     st.follow = true;
     go(`map/${key}`);
+  }
+
+  /**
+   * Show one trip, or the whole day with null.
+   *
+   * Picking a trip stops follow: the reader has asked to look at the past,
+   * and a map that panned back to the live dot every 20 seconds would take
+   * the route away from them.
+   */
+  function pickTrip(key) {
+    const k = key == null || key === '' ? null : Number(key);
+    st.trip = Number.isFinite(k) ? k : null;
+    if (st.trip != null) st.follow = false;
+    st.fitFor = null;
+    remember();
+    paint();
+  }
+
+  /**
+   * THE SELECTION SURVIVES A RELOAD — the person, the day and the trip.
+   *
+   * Session storage, not local: it is "where was I", for this app session
+   * only. Restored only when the same person's page is opened again within
+   * half an hour, so an old trip is not waiting on the screen the next
+   * morning. Every access is guarded, because private browsing and a
+   * cleared WebView both make storage throw, and the tab must work without
+   * it.
+   */
+  const SEL_KEY = 'casa.map.selection';
+  function remember() {
+    try {
+      if (!st.key) return;
+      sessionStorage.setItem(SEL_KEY, JSON.stringify({ key: st.key, day: st.day, trip: st.trip, at: Date.now() }));
+    } catch { /* storage is a convenience */ }
+  }
+  function recall(key) {
+    try {
+      const s = JSON.parse(sessionStorage.getItem(SEL_KEY) || 'null');
+      if (!s || s.key !== key || !(Date.now() - Number(s.at) < 30 * 60_000)) return null;
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(String(s.day)) || s.day > peopleToday()) return null;
+      return { day: s.day, trip: Number.isFinite(Number(s.trip)) && s.trip !== null ? Number(s.trip) : null };
+    } catch { return null; }
+  }
+
+  function setDay(day) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(String(day)) || day > peopleToday() || day === st.day) return;
+    st.day = day;
+    st.tl = null; st.tlFor = null; st.tlErr = null; st.fitFor = null; st.trip = null;
+    remember();
+    paint();
+    loadTimeline().then(paint);
+  }
+
+  /** The trip before or after the selected one; nothing at either end. */
+  function stepTrip(by) {
+    const nav = tripNav(dayRows(), st.trip);
+    const to = by < 0 ? nav.prev : nav.next;
+    if (to) pickTrip(to.key);
   }
 
   /* ------------------------------------------------------- the editor -- */
@@ -2127,10 +2296,7 @@ export function createMapTab(deps) {
       const day = ev.target.closest('[data-map-day]');
       if (day) {
         if (day.disabled) return;
-        st.day = day.dataset.mapDay;
-        st.tl = null; st.tlFor = null; st.tlErr = null; st.fitFor = null; st.trip = null;
-        paint();
-        loadTimeline().then(paint);
+        setDay(day.dataset.mapDay);
         return;
       }
 
@@ -2152,10 +2318,8 @@ export function createMapTab(deps) {
 
       const trip = ev.target.closest('[data-map-trip]');
       if (trip) {
-        const i = Number(trip.dataset.mapTrip);
-        st.trip = st.trip === i ? null : i;
-        st.fitFor = null;
-        paint();
+        if (trip.disabled) return;
+        pickTrip(trip.dataset.mapTrip);
         return;
       }
 
@@ -2180,9 +2344,54 @@ export function createMapTab(deps) {
         ev.preventDefault();
         select(row.dataset.mapPerson);
       }
+      const tripLi = ev.target.closest?.('li[data-map-trip]');
+      if (tripLi && (ev.key === 'Enter' || ev.key === ' ')) {
+        ev.preventDefault();
+        pickTrip(tripLi.dataset.mapTrip);
+      }
+      if (st.trip != null && !ev.target.closest?.('input')) {
+        if (ev.key === 'ArrowLeft') stepTrip(-1);
+        else if (ev.key === 'ArrowRight') stepTrip(1);
+        else if (ev.key === 'Escape') pickTrip(null);
+      }
     });
 
+    /* The day's name is a native date input. `change` fires once the wheel
+       settles on iOS, and on every pick elsewhere. */
+    el.addEventListener('change', (ev) => {
+      if (ev.target.matches?.('[data-map-date]') && ev.target.value) setDay(ev.target.value);
+    });
+
+    wireSwipe();
+
     wireDrag();
+  }
+
+  /**
+   * SWIPE THE TRIP CARD for the trip before or after.
+   *
+   * Horizontal only, on the card only: `touch-action: pan-y` on the card in
+   * styles.css leaves vertical movement to the list, and the dock's own drag
+   * lives on the handle, so the two gestures cannot be confused. A swipe
+   * must be mostly sideways and at least 44 px, which is a thumb meaning it.
+   */
+  function wireSwipe() {
+    const el = host();
+    let from = null;
+    el.addEventListener('pointerdown', (ev) => {
+      if (!ev.isPrimary || !ev.target.closest?.('[data-map-tripcard]')) return;
+      if (ev.target.closest('button')) return;
+      from = { x: ev.clientX, y: ev.clientY };
+    });
+    const end = (ev) => {
+      if (!from) return;
+      const dx = ev.clientX - from.x, dy = ev.clientY - from.y;
+      from = null;
+      if (Math.abs(dx) < 44 || Math.abs(dx) < Math.abs(dy) * 1.5) return;
+      stepTrip(dx < 0 ? 1 : -1);
+    };
+    el.addEventListener('pointerup', end);
+    el.addEventListener('pointercancel', () => { from = null; });
   }
 
   /**
@@ -2211,8 +2420,8 @@ export function createMapTab(deps) {
     const dock = $id('map-dock');
     if (!handle || !dock) return;
     handle.addEventListener('pointerdown', (ev) => {
-      /* Not the scrubber's buttons, which live in the handle. */
-      if (ev.target.closest('button')) return;
+      /* Not the scrubber's buttons or its day picker, which live in the handle. */
+      if (ev.target.closest('button, label, input')) return;
       st.drag = { y: ev.clientY, from: st.detent };
       dock.classList.add('dragging');
       handle.setPointerCapture?.(ev.pointerId);
@@ -2252,8 +2461,9 @@ export function createMapTab(deps) {
       if (st.key !== k) {
         st.key = k;
         st.tl = null; st.tlFor = null; st.tlErr = null;
-        st.day = peopleToday();
-        st.fitFor = null; st.trip = null;
+        const back = k ? recall(k) : null;
+        st.day = back ? back.day : peopleToday();
+        st.fitFor = null; st.trip = back ? back.trip : null;
         /* Leaving the person page leaves follow behind with it. */
         if (!k) st.follow = false;
         if (st.edit || st.sheet) closeSheets();

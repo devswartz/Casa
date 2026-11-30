@@ -1118,19 +1118,26 @@ body[data-view="map"]{background:#090c12}
 .people-editring{stroke:hsl(var(--lab) 72%);stroke-opacity:.95;stroke-width:2;stroke-dasharray:none;
   fill:hsl(var(--lab) 66%);fill-opacity:.16}
 /* --- A ROUTE ON THE MAP ------------------------------------------------- */
-/* Solid where the fixes are close together in time, dashed where they are
-   not. The dash is not decoration and not a legend entry: a dashed segment is
-   a straight line drawn between two places the phone actually was, with no
-   evidence at all about anything in between. casa does not snap to roads and
-   does not interpolate, so the line must not pretend to be a path. */
+/* A smooth line where the phone was heard from often, and a faded dotted
+   straight line where it went quiet (route-line.js says how and why). The
+   dots are not decoration and not a legend entry: a dotted stretch is a
+   straight line between two places the phone actually was, with no evidence
+   at all about anything in between, so it must not look like a road. Faded
+   AND dotted, so it reads as different even at a glance in sunlight. */
 .map-route{fill:none;stroke:hsl(var(--lab) 72%);stroke-width:4.5;stroke-linecap:round;
   stroke-linejoin:round;filter:drop-shadow(0 2px 4px rgba(0,0,0,.6))}
-.map-route.rough{stroke-width:3;stroke-dasharray:1 8;opacity:.85}
-/* Each actual fix, on a selected trip. The dots are the evidence; everything
-   between them is the drawing. */
-.map-fix{fill:#0b0e15;stroke:hsl(var(--lab) 78%);stroke-width:2.5}
+.map-route.rough{stroke-width:3.5;stroke-dasharray:.5 9;opacity:.6;filter:none}
 /* The rest of the day, behind the selected trip. */
-.map-route.dim{stroke:rgba(255,255,255,.22);stroke-width:2.5;filter:none}
+.map-route.dim{stroke:rgba(255,255,255,.26);stroke-width:2.5;filter:none}
+.map-route.dim.rough{stroke-width:2.5;opacity:.7}
+/* The thumb-sized target laid over every route, so a thin grey line can be
+   tapped to open its trip. Painted (so SVG hit-testing counts it) but never
+   visible. */
+.map-hit{fill:none;stroke:#000;stroke-opacity:0;stroke-width:24;stroke-linecap:round;
+  stroke-linejoin:round;cursor:pointer}
+/* Where the selected trip began (a ring) and ended (a dot). */
+.map-end{fill:hsl(var(--lab) 72%);fill-opacity:1;stroke:#fff;stroke-width:2.5;stroke-opacity:.95}
+.map-end.start{fill:#0b0e15;stroke:hsl(var(--lab) 78%);stroke-width:3}
 .people-stop{stroke:#fff;stroke-opacity:.85;stroke-width:2;fill:hsl(var(--lab) 58%);fill-opacity:1}
 
 /* A place's name, centred on its middle. Leaflet transforms the icon's root
@@ -1162,7 +1169,7 @@ body[data-view="map"]{background:#090c12}
    which is why this file opens with `[hidden]{display:none!important}`, and
    that is a trap this project has fallen into twice. */
 .map-dock{position:absolute;left:0;right:0;bottom:var(--tabh);z-index:2;
-  height:auto;max-height:min(76vh,580px);display:flex;flex-direction:column;
+  height:auto;max-height:min(64vh,560px);display:flex;flex-direction:column;
   border-radius:20px 20px 0 0;background:rgba(10,13,19,.8);
   backdrop-filter:blur(20px) saturate(1.4);-webkit-backdrop-filter:blur(20px) saturate(1.4);
   box-shadow:inset 0 .75px 0 rgba(255,255,255,.14), 0 -20px 44px -26px #000;
@@ -1270,9 +1277,24 @@ body[data-view="map"]{background:#090c12}
 .map-tl li.hole::before{left:16.5px;top:14px;bottom:14px;width:3px;height:auto;margin:0;
   border-radius:2px;background:repeating-linear-gradient(
   to bottom, rgba(255,255,255,.22) 0 3px, transparent 3px 7px)}
-.map-tl li.trip{cursor:pointer}
-.map-tl li.trip.sel{background:hsl(var(--lab) 60% / .16);
-  box-shadow:inset 0 0 0 1px hsl(var(--lab) 62% / .4)}
+.map-tl li.trip{cursor:pointer;border-radius:10px}
+.map-tl li.trip:active{background:hsl(var(--lab) 60% / .12)}
+.map-tl li.trip .rn b{color:hsl(var(--lab) 84%)}
+
+/* --- ONE TRIP, ON ITS OWN CARD ----------------------------------------- */
+/* Prev and next sit either side of what the trip was, so moving through the
+   day is a tap or a sideways swipe — the card leaves vertical movement to
+   the page (pan-y), and the dock's own drag lives on the handle. */
+.map-tripcard{display:grid;grid-template-columns:34px minmax(0,1fr) 34px;align-items:center;gap:10px;
+  padding:12px 10px;border-radius:15px;touch-action:pan-y;user-select:none;-webkit-user-select:none;
+  background:hsl(var(--lab) 60% / .13);box-shadow:inset 0 0 0 1px hsl(var(--lab) 62% / .38)}
+.map-tripwhat{min-width:0;display:flex;flex-direction:column;align-items:center;gap:4px;text-align:center}
+.map-tripwhat b{max-width:100%;font-size:15.5px;font-weight:680;letter-spacing:-.012em;color:var(--ink);
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.map-tripwhat s{text-decoration:none;font-size:12.5px;font-weight:560;color:var(--ink-2);
+  font-variant-numeric:tabular-nums}
+.map-tripwhat em{font-style:normal;font-size:11px;font-weight:620;color:var(--mute)}
+.map-alltrips{margin-top:10px;height:42px;font-size:14px}
 .map-tl li.hole .rn b{color:var(--ink-2)}
 
 /* --- THE PLACES LIST ---------------------------------------------------- */
@@ -1330,6 +1352,15 @@ body[data-view="map"]{background:#090c12}
 /* --- the day scrubber -------------------------------------------------- */
 .people-scrub{display:flex;align-items:center;gap:8px;margin:0 2px 12px}
 .people-scrub>b{flex:1;text-align:center;font-size:13px;font-weight:650;color:var(--ink-2)}
+/* The day's name is the phone's own date picker: a transparent date input
+   over the label, so a tap anywhere on the word opens the native wheel. The
+   underline is the only hint, because the word already says what it does. */
+.map-daypick{position:relative;flex:1;display:flex;justify-content:center;min-height:34px;
+  align-items:center;cursor:pointer}
+.map-daypick b{font-size:13px;font-weight:650;color:var(--ink);
+  text-decoration:underline dotted rgba(255,255,255,.35);text-underline-offset:4px}
+.map-daypick input{position:absolute;inset:0;width:100%;height:100%;margin:0;padding:0;border:0;
+  opacity:0;cursor:pointer;font-size:16px;-webkit-appearance:none;appearance:none}
 
 /* --- the two sheets ---------------------------------------------------- */
 /* A sheet at the bottom, so the map above it stays in view: the pin on the
