@@ -578,13 +578,28 @@ body[data-view="apps"]{--ground:248 72%}
 #view-home .note{margin:0 2px;font-size:13px;color:var(--ink-2);line-height:1.5}
 
 /* --- the one row of verbs on an instrument page ------------------------ */
-.pacts{display:grid;gap:8px;margin:0 0 10px}
-.pact{display:flex;align-items:center;gap:10px;padding:12px 13px;border-radius:var(--r-sm, 14px);
+/* Two across, on Devon's instruction 2026-11-29. At 390px that is ~187px a
+   button, which is too narrow to put the icon beside the words — so inside,
+   each one stacks: icon, label, then the line that says what it does. Falls
+   back to one column below 320px, where two would be unreadable. */
+.pacts{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:0 0 10px;align-items:stretch}
+.pact{display:flex;flex-direction:column;align-items:flex-start;gap:7px;
+  padding:12px 13px;border-radius:var(--r-sm, 14px);
   cursor:pointer;text-align:left;background:rgba(17,22,31,.82);
   box-shadow:inset 0 0 0 .75px hsl(var(--a) 60% / .35);transition:transform .08s ease}
+@media (max-width:319px){ .pacts{grid-template-columns:1fr} }
 .pact:active{transform:scale(.995)}
 .pact[disabled]{opacity:.55;cursor:default}
 .pact svg{width:19px;height:19px;flex:none;color:hsl(var(--a) 62%)}
+/* The head row: the icon, and the chevron that says this one opens a page
+   rather than doing something. Together so the chevron has a baseline to sit
+   on now that the icon is no longer beside the words. */
+/* `flex-direction:row` is not redundant: `.pact span` below sets `column` and
+   this is a span, so without it the chevron stacks under the icon and
+   space-between spreads them down the card instead of across it. Looked at,
+   got it wrong, looked again. */
+.pact .phead{display:flex;flex-direction:row;align-items:center;
+  justify-content:space-between;width:100%}
 .pact span{display:flex;flex-direction:column;gap:2px;min-width:0}
 .pact b{font-size:13.5px;font-weight:650;letter-spacing:-.01em;color:var(--ink)}
 /* Wraps rather than ellipsing: the one line it carries explains what the
@@ -592,7 +607,7 @@ body[data-view="apps"]{--ground:248 72%}
 .pact s{text-decoration:none;font-size:11.5px;line-height:1.35;color:var(--mute)}
 /* A goto action opens a page rather than doing something, so it says so the
    way every other row in this app does: a chevron, pushed to the right. */
-.pact .pgo{margin-left:auto;width:16px;height:16px;color:var(--mute)}
+.pact .pgo{width:16px;height:16px;color:var(--mute)}
 
 /* ================================================== the agent's own login ===
    Rare, mildly urgent, probably one-handed: three steps laid out as steps, so

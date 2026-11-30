@@ -426,7 +426,8 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
       icon: 'bolt',
       // What actually happens, in one line, because the button fires a real
       // Claude Code session on CT105 that then waits to be connected to.
-      sub: 'Opens a Claude Code session on claude-agent, ready for remote control',
+      // Short because the two actions sit side by side: half a phone each.
+      sub: 'A new Claude Code session, ready to connect',
     },
     {
       // Beside it on Devon's instruction, for the exact case it exists for:
@@ -437,7 +438,7 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
       surface: 'agent',
       label: 'Renew the Claude login',
       icon: 'update',
-      sub: "Sign in again when the agent's login has expired and Remote Control is down",
+      sub: 'Sign in again when this one has expired',
     },
   ];
 

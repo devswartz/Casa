@@ -34,8 +34,8 @@ export function labActionsHtml(actions) {
     <button class="pact" type="button" ${a.goto
       ? `data-labgoto="${esc(a.goto)}"`
       : `data-labact="${esc(a.entity_id)}" data-service="${esc(a.service)}"`}>
-      ${svg(a.icon || 'bolt')}<span><b>${esc(a.label)}</b>${a.sub ? `<s>${esc(a.sub)}</s>` : ''}</span>
-      ${a.goto ? svg('chevron_right', 'pgo') : ''}
+      <span class="phead">${svg(a.icon || 'bolt')}${a.goto ? svg('chevron_right', 'pgo') : ''}</span>
+      <span><b>${esc(a.label)}</b>${a.sub ? `<s>${esc(a.sub)}</s>` : ''}</span>
     </button>`).join('')}</div>`;
 }
 
