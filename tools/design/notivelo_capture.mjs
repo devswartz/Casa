@@ -24,7 +24,7 @@ writeFileSync(out, JSON.stringify(d, null, 2));
 const u = v.users;
 console.log(JSON.stringify({
   users: u.error ? { error: u.error } : {
-    active: u.active, total: u.total, signups: u.signups, people: u.people.length,
+    basis: u.basis, seenNote: u.seenNote ?? null, active: u.active, total: u.total, signups: u.signups, people: u.people.length,
     withHistory: u.people.filter((p) => p.days && p.days.some((n) => n > 0)).length,
     heatTotal: u.heat ? u.heat.flat().reduce((a, b) => a + b, 0) : null,
     historyError: u.historyError ?? null, historySince: u.historySince ?? null,
@@ -32,6 +32,9 @@ console.log(JSON.stringify({
   uptime: v.uptime.error ? { error: v.uptime.error } : {
     up: v.uptime.up, local: v.uptime.local, windows: v.uptime.windows,
     stripDays: v.uptime.strip.filter((s) => s.pct != null).length, lastOutage: v.uptime.lastOutage,
+    outages: v.uptime.outages.length + v.uptime.outagesMore, listed: v.uptime.outages.length,
+    blips: v.uptime.blips, since: v.uptime.outagesSince, causeError: v.uptime.outageCauseError ?? null,
+    causes: v.uptime.outages.reduce((a, o) => ({ ...a, [o.cause]: (a[o.cause] ?? 0) + 1 }), {}),
   },
   capacity: v.capacity.error ? { error: v.capacity.error }
     : v.capacity.meters.map((m) => `${m.label} ${m.value} (${Math.round(m.pct)}%) ${m.sub}`),

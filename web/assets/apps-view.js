@@ -64,28 +64,31 @@ function faultsHtml(faults) {
     .join('')}</ul>`;
 }
 
-/** A row of small squares, one per day; darker = more edits. */
-function stripHtml(counts, dayKeys) {
+/** A row of small squares, one per day; darker = more activity. */
+function stripHtml(counts, dayKeys, unit) {
   if (!counts) return '';
   const max = Math.max(1, ...counts);
   return `<span class="nstrip" aria-hidden="true">${counts.map((n, i) => {
     const a = n ? 0.28 + 0.72 * (n / max) : 0;
-    return `<i${n ? ` style="--k:${a.toFixed(2)}"` : ''} title="${esc(dayKeys?.[i] || '')}: ${n} edit${n === 1 ? '' : 's'}"></i>`;
+    return `<i${n ? ` style="--k:${a.toFixed(2)}"` : ''} title="${esc(dayKeys?.[i] || '')}: ${n} ${unit}${n === 1 ? '' : 's'}"></i>`;
   }).join('')}</span>`;
 }
 
 const WHEN = { today: 'Active today', week: 'This week', month: 'This month', older: 'Earlier', never: 'Never edited' };
+const WHEN_SEEN = { ...WHEN, never: 'Not seen yet' };
 
 function peopleHtml(u) {
+  const seen = u.basis === 'seen';
+  const when = seen ? WHEN_SEEN : WHEN;
   if (!u.people.length) return '<p class="nempty">No accounts yet.</p>';
   let last = null;
   const items = u.people.map((p) => {
-    const head = p.when !== last ? `<li class="head">${esc(WHEN[p.when] || '')}</li>` : '';
+    const head = p.when !== last ? `<li class="head">${esc(when[p.when] || '')}</li>` : '';
     last = p.when;
     return `${head}<li class="nperson ${p.state}">
       <span class="rn"><b>${esc(p.name)}${p.isNew ? '<em class="nnew">new</em>' : ''}</b>
         ${p.sub ? `<s>${esc(p.sub)}</s>` : ''}</span>
-      <span class="nright"><span class="rv">${esc(p.last)}</span>${stripHtml(p.days, u.days)}</span>
+      <span class="nright"><span class="rv">${esc(p.last)}</span>${stripHtml(p.days, u.days, seen ? 'visit' : 'edit')}</span>
     </li>`;
   }).join('');
   return `<ul class="rows npeople">${items}</ul>`;
@@ -120,10 +123,42 @@ function usersHtml(u) {
   const hist = u.historyError
     ? `<div class="nerr warn"><i></i><span><b>Activity history unavailable</b><s>${esc(u.historyError)}</s></span></div>`
     : u.heat
-      ? `<figure class="chart nheatbox"><figcaption>When people edit<b><i>last 30 days${
+      ? `<figure class="chart nheatbox"><figcaption>${u.basis === 'seen' ? 'When people use it' : 'When people edit'}<b><i>last 30 days${
         u.historySince ? `, since ${esc(u.historySince)}` : ''}</i></b></figcaption>${heatHtml(u.heat)}</figure>`
       : '';
-  return sec('People', 'active = created or edited something', stats + peopleHtml(u) + hist);
+  const note = u.seenNote ? `<p class="nnote">${esc(u.seenNote)}</p>` : '';
+  return sec('People', u.basis === 'seen' ? 'active = opened the app' : 'active = created or edited something',
+    stats + note + peopleHtml(u) + hist);
+}
+
+const CAUSE = {
+  tunnel: ['Tunnel or internet', 'app stayed up'],
+  app: ['App down', 'health check failed too'],
+  unknown: ['Cause unknown', 'no app health data'],
+};
+
+/** Outages people would have hit, newest first. Same 5-minute buckets as the strip. */
+function outagesHtml(up) {
+  const list = up.outages || [];
+  const blips = up.blips ? ` · ${up.blips} brief blip${up.blips === 1 ? '' : 's'} not listed` : '';
+  const head = `<li class="head">Outages${up.outagesSince ? ` since ${esc(up.outagesSince)}` : ''}${esc(blips)}</li>`;
+  const cause = up.outageCauseError
+    ? `<div class="nerr warn"><i></i><span><b>App-or-tunnel split unavailable</b><s>${esc(up.outageCauseError)}</s></span></div>`
+    : '';
+  if (!list.length) {
+    return `${cause}<ul class="rows nouts">${head}<li class="nout ok"><span class="rn"><b>No outages since ${
+      esc(up.outagesSince || 'records began')}</b></span></li></ul>`;
+  }
+  const items = list.map((o) => {
+    const [what, why] = CAUSE[o.cause] || CAUSE.unknown;
+    return `<li class="nout ${o.cause === 'app' || o.ongoing ? 'bad' : 'warn'}">
+      <span class="rn"><b>${esc(o.when)}${o.ongoing ? '<em class="nnew">now</em>' : ''}</b>
+        <s>${esc(what)} — ${esc(why)}</s></span>
+      <span class="rv">${esc(o.duration)}${o.span ? `<s>${esc(o.span)}</s>` : ''}</span></li>`;
+  }).join('');
+  const more = up.outagesMore ? `<li class="nout more"><span class="rn"><s>${up.outagesMore} earlier outage${
+    up.outagesMore === 1 ? '' : 's'} not shown</s></span></li>` : '';
+  return `${cause}<ul class="rows nouts">${head}${items}${more}</ul>`;
 }
 
 function uptimeHtml(up) {
@@ -140,7 +175,7 @@ function uptimeHtml(up) {
     : '<span class="nnow bad"><i></i>Down now</span>';
   return sec('Uptime', 'production, from the internet',
     `<div class="nupbox">${now}${up.lastOutage ? `<s>${esc(up.lastOutage)}</s>` : '<s>No outage in 30 days</s>'}</div>`
-      + stats + strip);
+      + stats + strip + outagesHtml(up));
 }
 
 function capacityHtml(c) {

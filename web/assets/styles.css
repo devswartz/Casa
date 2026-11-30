@@ -529,6 +529,7 @@ body[data-view="apps"]{--ground:248 72%}
 .npeople .nnew{font-style:normal;margin-left:7px;padding:1px 6px;border-radius:6px;font-size:10px;
   font-weight:700;letter-spacing:.04em;vertical-align:1px;color:hsl(var(--a) 80%);
   background:hsl(var(--a) 60% / .18)}
+.npeople .rn s{white-space:normal}
 .npeople .nright{display:flex;flex-direction:column;align-items:flex-end;gap:6px}
 .npeople li.idle .rv{color:var(--mute)}
 .nstrip{display:grid;grid-template-columns:repeat(14, 7px);gap:2px}
@@ -552,6 +553,13 @@ body[data-view="apps"]{--ground:248 72%}
 .nupstrip i.idle{background:rgba(255,255,255,.07)}
 .naxis{display:flex;justify-content:space-between;margin:6px 2px 0;font-size:10px;color:var(--mute)}
 .naxis em{font-style:normal}
+.nnote{margin:0 2px 10px;font-size:11.5px;line-height:1.45;color:var(--mute)}
+.nouts{margin-top:12px}
+.nouts li.nout{grid-template-columns:minmax(0, 1fr) auto}
+.nouts .nout .rv{display:flex;flex-direction:column;align-items:flex-end;gap:2px}
+.nouts .nout .rv s{text-decoration:none;font-size:11px;font-weight:500;color:var(--mute)}
+.nouts .nout.warn .rv,.nouts .nout.bad .rv{color:hsl(var(--s) 72%)}
+.nouts .nout.more s{font-size:11.5px;color:var(--mute)}
 
 .nmeters{display:grid;gap:12px;padding:12px 13px;border-radius:var(--r-sm, 14px);
   background:rgba(17,22,31,.82);box-shadow:inset 0 0 0 .75px rgba(255,255,255,.07)}
