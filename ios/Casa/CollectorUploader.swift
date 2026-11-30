@@ -28,6 +28,8 @@ final class CollectorUploader: NSObject, URLSessionDataDelegate {
     /// The route answers 413 above 200 points rather than truncating, so this
     /// is a hard ceiling, not a preference.
     private let chunkSize = 200
+    /// Telemetry per request. The server keeps at most 200 per batch.
+    private let eventChunkSize = 100
     /// Ten chunks is 2000 points per pass, and with the 60-second gap below it
     /// keeps the client an order of magnitude inside the 60-requests-per-five-
     /// minutes bucket the ingest route is getting. A day offline is eight
@@ -101,10 +103,13 @@ final class CollectorUploader: NSObject, URLSessionDataDelegate {
         q.async { [weak self] in
             guard let self else { return }
             guard !self.inFlight else { return }
-            guard CollectorDefaults.pendingUpload == 0 else { return }
+            guard !CollectorDefaults.uploadInFlight else { return }
             guard Date().timeIntervalSince1970 >= CollectorDefaults.backoffUntil else { return }
             guard CollectorCredential.isHeld else { return }
-            guard CollectorStore.shared.count > 0 else { return }
+            /* Points OR telemetry. A drive whose burst never started may
+               have no new points at all — and its refusal events are exactly
+               what has to reach the server. */
+            guard CollectorStore.shared.count > 0 || CollectorStore.shared.eventCount > 0 else { return }
             self.inFlight = true
             Task { await self.pass() }
         }
@@ -134,20 +139,22 @@ final class CollectorUploader: NSObject, URLSessionDataDelegate {
         var chunks = 0
         while chunks < maxChunksPerPass {
             let chunk = CollectorStore.shared.head(chunkSize)
-            if chunk.isEmpty { return }
+            let events = CollectorStore.shared.eventsHead(eventChunkSize)
+            if chunk.isEmpty && events.isEmpty { return }
 
             // A wake can be a few seconds long. The assertion is what makes
             // the difference between an upload that completes and one iOS
             // suspends halfway through — and it has to be taken on the main
             // actor, which is where UIApplication lives.
             let task = await beginBackgroundTask()
-            let outcome = await post(chunk, credential: credential, url: url)
+            let outcome = await post(chunk, events: events, credential: credential, url: url)
             if task != .invalid { await endBackgroundTask(task) }
             chunks += 1
 
             switch outcome {
             case .ok(let stored):
                 CollectorStore.shared.drop(chunk.count)
+                CollectorStore.shared.dropEvents(events.count)
                 CollectorDefaults.failures = 0
                 CollectorDefaults.backoffUntil = 0
                 CollectorDefaults.lastUploadAt = Date().timeIntervalSince1970
@@ -183,29 +190,34 @@ final class CollectorUploader: NSObject, URLSessionDataDelegate {
 
             case .permanent(let why):
                 CollectorStore.shared.drop(chunk.count)
+                /* An events-only body sent to a server older than the
+                   telemetry change is a 400. Dropping is the only way out of
+                   that loop; the server is meant to be deployed first. */
+                CollectorStore.shared.dropEvents(events.count)
                 CollectorDefaults.lastError = "rejected: " + why
                 NSLog("%@", "casa collector: server refused \(chunk.count) points permanently (\(why)); dropped them")
 
             case .transport(let why):
                 CollectorDefaults.lastError = why
-                handOff(chunk, credential: credential, url: url)
+                handOff(chunk, events: events, credential: credential, url: url)
                 return
             }
         }
 
         // More to go. Come back on a clock rather than spinning, so a long
         // catch-up cannot turn into a burst of requests.
-        if CollectorStore.shared.count > 0 {
+        if CollectorStore.shared.count > 0 || CollectorStore.shared.eventCount > 0 {
             q.asyncAfter(deadline: .now() + passGap) { [weak self] in self?.drain() }
         }
     }
 
-    private func post(_ chunk: [CollectorFix], credential: String, url: URL) async -> Outcome {
+    private func post(_ chunk: [CollectorFix], events: [CollectorEvent],
+                      credential: String, url: URL) async -> Outcome {
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("Bearer " + credential, forHTTPHeaderField: "Authorization")
-        req.httpBody = try? JSONSerialization.data(withJSONObject: body(for: chunk))
+        req.httpBody = try? JSONSerialization.data(withJSONObject: body(for: chunk, events: events))
         guard req.httpBody != nil else { return .permanent("unencodable") }
 
         do {
@@ -236,12 +248,16 @@ final class CollectorUploader: NSObject, URLSessionDataDelegate {
     /// silent-downgrade trap. It is read from the thread-safe store rather
     /// than off UIDevice and CLLocationManager, which are main-actor types
     /// and are not reachable from here.
-    private func body(for chunk: [CollectorFix]) -> [String: Any] {
-        [
+    private func body(for chunk: [CollectorFix], events: [CollectorEvent]) -> [String: Any] {
+        var out: [String: Any] = [
             "points": chunk.map { $0.wire },
             "device": Self.completedDeviceEnvelope(CollectorDefaults.deviceEnvelope,
                                                    queued: CollectorStore.shared.count),
         ]
+        /* Omitted when empty, so a points-only batch is byte-for-byte the
+           shape every older server already accepts. */
+        if !events.isEmpty { out["events"] = events.map { $0.wire } }
+        return out
     }
 
     /*
@@ -262,6 +278,9 @@ final class CollectorUploader: NSObject, URLSessionDataDelegate {
      */
     static let nullableDeviceKeys = [
         "burst_started_ts", "burst_reason", "last_trigger", "network", "network_at_place",
+        /* drive-detection, 2026-11-30: null when there is no activity to
+           name, or no departure geofence armed. */
+        "motion_activity", "departure_radius",
     ]
 
     /*
@@ -335,10 +354,10 @@ final class CollectorUploader: NSObject, URLSessionDataDelegate {
 
     // MARK: - the background session
 
-    private func handOff(_ chunk: [CollectorFix], credential: String, url: URL) {
+    private func handOff(_ chunk: [CollectorFix], events: [CollectorEvent], credential: String, url: URL) {
         prepare()
-        guard CollectorDefaults.pendingUpload == 0 else { return }
-        guard let file = CollectorStore.shared.writeOutbox(body(for: chunk)) else { return }
+        guard !CollectorDefaults.uploadInFlight else { return }
+        guard let file = CollectorStore.shared.writeOutbox(body(for: chunk, events: events)) else { return }
 
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -346,6 +365,7 @@ final class CollectorUploader: NSObject, URLSessionDataDelegate {
         req.setValue("Bearer " + credential, forHTTPHeaderField: "Authorization")
 
         CollectorDefaults.pendingUpload = chunk.count
+        CollectorDefaults.pendingEvents = events.count
         CollectorDefaults.backoffUntil = Date().timeIntervalSince1970 + backoffSeconds()
         background.uploadTask(with: req, fromFile: file).resume()
         NSLog("%@", "casa collector: handed \(chunk.count) points to the background session")
@@ -353,7 +373,9 @@ final class CollectorUploader: NSObject, URLSessionDataDelegate {
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         let pending = CollectorDefaults.pendingUpload
+        let pendingEvents = CollectorDefaults.pendingEvents
         CollectorDefaults.pendingUpload = 0
+        CollectorDefaults.pendingEvents = 0
 
         if let error {
             CollectorDefaults.lastError = error.localizedDescription
@@ -364,6 +386,7 @@ final class CollectorUploader: NSObject, URLSessionDataDelegate {
         switch http.statusCode {
         case 200...299:
             CollectorStore.shared.drop(pending)
+            CollectorStore.shared.dropEvents(pendingEvents)
             CollectorDefaults.failures = 0
             CollectorDefaults.backoffUntil = 0
             CollectorDefaults.lastUploadAt = Date().timeIntervalSince1970
@@ -384,6 +407,7 @@ final class CollectorUploader: NSObject, URLSessionDataDelegate {
             CollectorDefaults.lastError = "refused: http 404"
         case 400, 413, 422:
             CollectorStore.shared.drop(pending)
+            CollectorStore.shared.dropEvents(pendingEvents)
             CollectorDefaults.lastError = "rejected: http \(http.statusCode)"
         default:
             CollectorDefaults.lastError = "http \(http.statusCode)"

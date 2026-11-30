@@ -1531,3 +1531,112 @@ file caught five appends or six.
 The CI assertion is therefore a **floor** (at least 5), not an exact count. An
 exact number that is wrong is worse than a floor that is right, and a run that
 launched nothing still cannot satisfy it.
+
+## 8. Drive detection — 2026-11-30 (branch `drive-detection`)
+
+Three changes Devon approved, after a day in which bursts failed to start on
+three of five drives, one burst sat parked at Work for 94 minutes past a
+45-minute cap, three geofence edges left no row, and the server could not say
+why about any of it. Decisions live in `CollectorBurstPolicy.swift` (pure,
+pinned by `CasaTests/CollectorBurstPolicyTests.swift`); the controller gathers
+inputs, applies the answer, and records it.
+
+### 8.1 What the data showed (read-only, `casa.db`, local = UTC-6)
+
+- **The 94 minutes at Work were the stationary end being unreachable.**
+  Apple's live updates send ONE `isStationary == true` update when they pause
+  and then nothing until the device moves (WWDC23 session 10180, quoted in the
+  controller). `noteStationary` needed a SECOND one 300 s later, so it never
+  fired. The silence then tripped the watchdog's stall path, which restarted
+  the burst — and every `startBurst` armed a fresh 45-minute cap, so the cap
+  never bound. And all three timers were `Task.sleep`s, which do not run while
+  the app is suspended. The burst rows at Work are 5–31 min apart with no
+  speed: a session repeatedly resumed and paused, not a GPS left on.
+- **The missing edges were dropped ON THE PHONE.** `captureCurrent` used the
+  cached `manager.location`, which right after a significant change is the fix
+  just enqueued; `CollectorStore.append` drops any fix whose second is not
+  newer than the last one enqueued. Home exit (SLC 15:32:51), YMCA (SLC
+  15:37:52) and Home arrival (SLC 16:22:55) each coincide with an SLC row and
+  have no `place` row. The server's `UNIQUE(person, ts, source)` collision is
+  real in principle (the client rounds to whole seconds) but the client
+  watermark drops the duplicate first, so it is never reached. Fixed by
+  recording every edge as a telemetry event first, and by using a cached fix
+  only when it is fresh and newer than the watermark, otherwise requesting one.
+- **Every place was re-added with `assuming: .unsatisfied` on every rearm**,
+  which resets it, so a phone sitting inside Work got a fresh "arrival" on each
+  foreground (12:44:53 at Work has that shape). Unchanged conditions are now
+  left alone.
+- **The missed bursts (14:19, 15:32, 16:17) are NOT explained by the decision**
+  — the policy test `testTheThreeMissedWakesWouldAllHaveStarted` says start on
+  each. What the rows do show: during each dead window the SLC fixes are
+  GPS-grade (2.0 m, valid speed), so a GPS session existed while nothing
+  reached the app; and the burst that finally ran at 14:30:02 is ~10 min after
+  14:19:01, i.e. the stall RESTART. Apple says a new `CLBackgroundActivitySession`
+  can only be STARTED in the foreground; from the background only a running one
+  can be continued (WWDC23 10180; Apple engineer, developer forums thread
+  767460). That fits, and is unproven. The telemetry below is built to settle
+  it: iOS 18's `insufficientlyInUse` is recorded per burst as `burst_diag`.
+
+### 8.2 The departure geofence
+
+A circle around wherever the phone settles: a burst ending stationary /
+motion-stationary / at the cap / on arrival, a refusal that judges the phone at
+rest, an arrival, a foreground. Exiting it starts a burst at once. One
+condition under the fixed identifier `casadeparture` (plain lowercase, the only
+character class proven safe for CLMonitor), replaced at each resting spot.
+
+- **Radius 150 m**, widened to twice the anchor's accuracy, capped at 400 m; no
+  anchor from a fix worse than 200 m. 150 m matches casa's one place radius,
+  stays clear of the ~100 m floor below which region monitoring is unreliable
+  and a parked phone's jitter makes false exits (each one a GPS session), and
+  still fires well before the significant-change spine's ~500 m.
+- **Region budget 20**: one reserved for departure, the saved places get 19,
+  nearest the phone first when there are more. `insideAKnownPlace` still uses
+  every saved place (geometry has no budget).
+
+### 8.3 Motion
+
+`CMMotionActivityManager.queryActivityStarting` on every wake (the coprocessor
+log is readable from a background wake; live activity updates are not),
+summarised by the pure `CollectorMotionSummary`:
+
+- **automotive**: an automotive activity at medium/high confidence in effect at
+  any moment in the last 120 s. Starts a burst; outranks a saved place and
+  outranks wifi. A stopped car (`automotive && stationary`) is automotive.
+- **sustained stationary**: an unbroken medium/high, non-automotive,
+  non-moving run reaching now, at least 300 s long. Refuses a start; ends a
+  burst — but never in a session's first 300 s (the classifier lags the car),
+  and never against a valid travelling speed.
+- Prompting only in the foreground. Denied / restricted / unavailable /
+  undetermined degrades to exactly the pre-motion rule (a test enumerates the
+  equivalence) and is reported as `motion` on the envelope, on every event, and
+  as a note on the Lab card. `NSMotionUsageDescription` is in Info.plist and a
+  unit test reads it from the BUILT bundle.
+- **The car-hotspot rule is unchanged**: speed is read first and wins; wifi is
+  read last and only on a valid resting speed.
+
+### 8.4 Telemetry: `collector_events`
+
+Every decision goes to the server as `events` beside the points (an
+events-only batch is now accepted; nothing-at-all is still 400). Kinds:
+`burst_start` (reason: departure_exit, left_place, speed, motion_automotive,
+speed_unknown, slow_outside_places, restart_*, foreground_*), `burst_refused`
+(already_running with `age` = seconds since its last live update,
+inside_place, motion_stationary, wifi_at_rest, not_always, invalid_fix,
+answering_request), `burst_end` (stationary, motion_stationary, cap,
+cap_rollover, stall, no_first_update, stalled_out, arrived, stream_ended,
+stopped), `burst_error`, `burst_diag`, `burst_paused`/`burst_resumed`, `edge`
+(arrive/exit/departure_exit/unmonitored), `departure_armed`/`departure_unarmed`,
+`location_error`. Points carry `burst` (the burst's start, epoch seconds).
+
+```sql
+-- Why didn't a burst start at T? (ts is phone ms)
+SELECT datetime(ts/1000,'unixepoch','-6 hours') t, kind, reason, burst,
+       round(speed,1) spd, age_sec, motion, motion_access, place
+  FROM collector_events
+ WHERE person = 'devon' AND ts BETWEEN :T_ms - 600000 AND :T_ms + 600000
+ ORDER BY ts, id;
+```
+
+Deploy order: **server first.** An events-only body sent to an older server is
+a 400, which the client treats as permanent and drops.

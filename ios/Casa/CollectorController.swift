@@ -86,19 +86,16 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
     // and gain nothing from this. So the client sends roughly what the server
     // would keep, and the server's throttle stays the backstop it is.
 
-    /// A burst is capped rather than trusted to end. Something has to stop it
-    /// if neither an arrival nor a stationary phone does — but a cap that
-    /// fires while the phone is still moving ROLLS OVER into a fresh burst
-    /// rather than stranding the rest of the journey on the spine. The cap
-    /// exists to bound a leaked session, not to stop a real drive.
-    private let burstCap: TimeInterval = 45 * 60
+    /// When a burst starts and ends, and why: pure, and pinned by
+    /// CollectorBurstPolicyTests. The cap (45 min, from the start of the
+    /// CHAIN), the stall (10 min), the stationary grace (5 min) and the
+    /// departure radius all live there now, judged by wall clock on every
+    /// wake rather than by `Task.sleep` timers that a suspended app never runs.
+    private let policy = CollectorBurstPolicy.standard
     /// How dense the trail is. See CollectorCadence — the rule used to be
     /// "≥ 60 s AND ≥ 60 m" for everything, which made one point a minute the
     /// densest trail this collector could draw even when nothing was wrong.
     private let cadence = CollectorCadence.standard
-    /// How long the phone has to report itself stationary before the burst is
-    /// ended. One stationary update is a red light, not an arrival.
-    private let stationaryGrace: TimeInterval = 300
     /*
      * THE WATCHDOG, AND WHY ITS THRESHOLD IS SO LONG.
      *
@@ -122,7 +119,6 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
      * and a stream that is genuinely dead stops being retried instead of
      * being retried forever.
      */
-    private let burstStall: TimeInterval = 600
     private let watchdogTick: TimeInterval = 60
     private let maxStallRestarts = 2
     /// How often a running burst may hand its points to the uploader. Without
@@ -134,9 +130,10 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
     /// At or above this the burst asks Core Location for the automotive
     /// delivery rate rather than the default one. See `liveConfiguration`.
     private let automotiveSpeed: CLLocationSpeed = 5
-    /// Apple's budget is 20 regions per app. Home comes first; today it is the
-    /// only place that exists.
-    private let maxGeofences = 20
+    /// Saved places kept from the bridge. Not the region budget — that is
+    /// CollectorBurstPolicy.regionBudget, and it is applied when the monitor
+    /// is synced, nearest first. This only bounds a nonsensical list.
+    private let maxPlaces = 100
     /*
      * THE MONITOR'S NAME, AND WHY IT HAS NO PUNCTUATION IN IT.
      *
@@ -177,11 +174,19 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
     /// already over from ending the one that replaced it.
     private var burst = CollectorBurstState()
     private var burstWatchdog: Task<Void, Never>?
-    /// A Task rather than a DispatchWorkItem: its body inherits this object's
-    /// isolation, so it can simply end the burst. A DispatchWorkItem's block is
-    /// not isolated and could not.
-    private var burstTimeout: Task<Void, Never>?
-    private var stationarySince: Date?
+    /// When this burst CHAIN began. A stall restart keeps it, so a restart
+    /// can no longer re-arm the 45-minute cap; only a rollover resets it.
+    private var burstChainStartedAt: Date?
+    /// Set by the stream's one `isStationary` update (Apple's pause notice).
+    private var burstStationarySince: Date?
+    /// When the stream last yielded; nil until it has yielded ONCE, which is
+    /// how a session that never delivered anything is told apart.
+    private var burstLastLiveUpdate: Date?
+    /// iOS 18 diagnostics already recorded for this burst.
+    private var burstDiagnostics: Set<String> = []
+    /// What the monitor is watching, for the envelope.
+    private var monitoredPlaceCount = 0
+    private var monitoredRegions = 0
     private var lastKept: CLLocation?
     /// Why the last KEPT point was kept. Diagnostic only: it rides out in the
     /// device envelope, alongside the per-point `trigger` on each fix. This
@@ -201,11 +206,13 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
     /// previous one died while constructing the monitor. The spine and the
     /// bursts still work, so the collector degrades rather than looping.
     private var monitorStoodDown = false
-    /// Set while a one-shot `requestLocation()` is outstanding, because its
-    /// answer arrives through the same delegate method as a significant
-    /// change — and an arrival must not be mistaken for setting off on a
-    /// journey and start a burst.
-    private var pendingSingleFix = false
+    /// Set while a one-shot `requestLocation()` is outstanding — to the
+    /// trigger its answer should carry — because that answer arrives through
+    /// the same delegate method as a significant change, and an arrival must
+    /// not be mistaken for setting off on a journey and start a burst.
+    private var pendingFix: String?
+    /// The outstanding fix is also wanted as the departure geofence's anchor.
+    private var pendingAnchorFix = false
 
     // Use `shared`. One instance per process is not a style preference here:
     // CLMonitor crashes if a second monitor with the same name is created, and
@@ -345,6 +352,17 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
            holding the phone at home, on the house wifi, is the most reliable
            learning moment there is. */
         learnPlaceNetworkIfParked()
+        /* A person is here: the one moment motion may PROMPT (the query on an
+           undecided phone is what raises iOS's dialog), the one moment a NEW
+           background session may legitimately begin, and a good moment to
+           review a running burst and re-anchor the departure geofence. */
+        if spineRunning, CollectorCredential.isHeld, manager.authorizationStatus == .authorizedAlways {
+            CollectorMotion.shared.sample(mayPrompt: true) { [self] motion in
+                decide(.foreground, fix: manager.location, motion: motion)
+                refreshDeviceState()
+                publishStatus()
+            }
+        }
         CollectorUploader.shared.drain()
     }
 
@@ -407,12 +425,12 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
                 guard abs(lat) <= 90, abs(lon) <= 180, radius >= 20, radius <= 20_000 else { return nil }
                 return CollectorPlace(id: id, lat: lat, lon: lon, radius: radius)
             }
-            let kept = Array(parsed.prefix(maxGeofences))
+            let kept = Array(parsed.filter { $0.id != Self.departureId }.prefix(maxPlaces))
             CollectorStore.shared.setPlaces(kept)
             /* A deleted place must not leave its learned networks behind. */
             CollectorPlaceNetworks.prune(toPlaces: Set(kept.map { $0.id }))
-            if parsed.count > maxGeofences {
-                NSLog("%@", "casa collector: \(parsed.count) places, keeping the first \(maxGeofences) (Apple's budget)")
+            if kept.count > CollectorBurstPolicy.placeBudget {
+                NSLog("%@", "casa collector: \(kept.count) places; geofencing the nearest \(CollectorBurstPolicy.placeBudget) (Apple's budget, one region kept for departure)")
             }
         }
 
@@ -499,6 +517,12 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
              * is assigned, which is the signal the UI test waits for.
              */
             "monitor_live": monitor != nil,
+            /* drive-detection: whether motion can help, whether a departure
+               geofence is armed, and how much telemetry is waiting. */
+            "motion": CollectorMotion.access.rawValue,
+            "departure": CollectorDefaults.departureAnchor != nil,
+            "regions": monitoredRegions,
+            "events_queued": CollectorStore.shared.eventCount,
         ]
         if let started = burst.startedAt {
             out["burst_started_ts"] = Int(started.timeIntervalSince1970)
@@ -622,6 +646,9 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
         if let monitor {
             Task { for id in await monitor.identifiers { await monitor.remove(id) } }
         }
+        CollectorDefaults.departureAnchor = nil
+        monitoredRegions = 0
+        monitoredPlaceCount = 0
     }
 
     /// 401/403 from the server. The credential is gone; the queue is not. The
@@ -704,12 +731,45 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
     /// removed, the rest are added (adding over an existing identifier
     /// replaces it, which is how a moved place is handled).
     private func syncConditions(_ monitor: CLMonitor) async {
-        let places = CollectorStore.shared.places()
-        let wanted = Set(places.map { $0.id })
-        for id in await monitor.identifiers where !wanted.contains(id) {
+        /* THE REGION BUDGET. 20 per app; one is reserved for the departure
+           geofence, and the saved places get the rest, nearest the phone
+           first. See CollectorBurstPolicy.monitoredPlaces. */
+        let all = CollectorStore.shared.places().filter { $0.id != Self.departureId }
+        let places = CollectorBurstPolicy.monitoredPlaces(all, near: manager.location?.coordinate)
+        let anchor = CollectorDefaults.departureAnchor
+        var wanted = Set(places.map { $0.id })
+        if anchor != nil { wanted.insert(Self.departureId) }
+        let existing = await monitor.identifiers
+        for id in existing where !wanted.contains(id) {
             await monitor.remove(id)
         }
+        /* The departure condition is persisted by the system like the rest,
+           so it is only re-added when the monitor does not already hold it —
+           re-adding would reset its state and could swallow an exit. */
+        if let anchor, !existing.contains(Self.departureId) {
+            let condition = CLMonitor.CircularGeographicCondition(
+                center: CLLocationCoordinate2D(latitude: anchor.lat, longitude: anchor.lon),
+                radius: anchor.radius)
+            await monitor.add(condition, identifier: Self.departureId, assuming: .satisfied)
+        }
+        monitoredPlaceCount = places.count
+        monitoredRegions = places.count + (anchor != nil ? 1 : 0)
         for place in places {
+            /*
+             * Only add what is new or moved. Every rearm (every foreground,
+             * every bridge message) used to re-add every place with
+             * `assuming: .unsatisfied`, which resets the condition — so a
+             * phone sitting inside Work got a fresh `satisfied` "arrival"
+             * each time, which ended any burst and wrote a `place` point for
+             * an edge that never happened (12:44:53 at Work on 2026-11-30 has
+             * that shape). An unchanged condition is left alone now.
+             */
+            if existing.contains(place.id),
+               let held = await monitor.record(for: place.id)?.condition as? CLMonitor.CircularGeographicCondition,
+               held.center.latitude == place.lat, held.center.longitude == place.lon,
+               held.radius == place.radius {
+                continue
+            }
             let condition = CLMonitor.CircularGeographicCondition(
                 center: CLLocationCoordinate2D(latitude: place.lat, longitude: place.lon),
                 radius: place.radius
@@ -736,14 +796,37 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
          * one, because it sits in the queue looking like data.
          */
         guard spineRunning else { return }
+        if event.identifier == Self.departureId {
+            /* The departure geofence. Only its EXIT means anything: it was
+               armed around the phone, so `.satisfied` is just its resting
+               state. Spent on exit; re-armed at the next resting spot. */
+            if case .unsatisfied = event.state {
+                NSLog("casa collector: left the departure geofence")
+                record("edge", "departure_exit", radius: CollectorDefaults.departureAnchor?.radius)
+                CollectorDefaults.departureAnchor = nil
+                captureCurrent(trigger: "departure")
+                considerBurst(.departureExit, fix: nil)
+            }
+            CollectorUploader.shared.drain()
+            publishStatus()
+            return
+        }
         switch event.state {
         case .satisfied:
             // An arrival. The edge itself is the point the timeline is built
             // from, so it is never throttled away — and the drive is over, so
             // the burst ends.
             NSLog("%@", "casa collector: arrived at \(event.identifier)")
+            /* The edge is RECORDED as an event before anything else, because
+               its point can be lost (see captureCurrent) and the edge must
+               not be. */
+            record("edge", "arrive", place: event.identifier)
             captureCurrent(trigger: "place")
-            endBurst(reason: "arrived at " + event.identifier)
+            endBurst(reason: "arrived")
+            /* Also when no burst was running, so an arrival on the spine alone
+               still moves the departure geofence here. A no-op if endBurst
+               already armed it at this spot. */
+            armDeparture(from: nil, why: "arrived")
             /* The arrival instant is the most certain "inside this place" this
                app ever gets, so it is the best moment to learn the network —
                though joining a wifi network takes seconds and this will often
@@ -752,12 +835,14 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
             learnPlaceNetworkIfParked()
         case .unsatisfied:
             NSLog("%@", "casa collector: left \(event.identifier)")
+            record("edge", "exit", place: event.identifier)
             captureCurrent(trigger: "place")
-            startBurst(reason: "left " + event.identifier)
+            considerBurst(.placeExit(event.identifier), fix: nil)
         case .unknown:
             break
         case .unmonitored:
             NSLog("%@", "casa collector: \(event.identifier) is not being monitored (over the region budget?)")
+            record("edge", "unmonitored", place: event.identifier)
         @unknown default:
             break
         }
@@ -784,26 +869,28 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
     private func didUpdate(_ locations: [CLLocation]) {
         guard spineRunning else { return }
         guard let last = locations.last else { return }
-        let answeringRequest = pendingSingleFix
-        pendingSingleFix = false
+        let answering = pendingFix
+        let anchoring = pendingAnchorFix
+        pendingFix = nil
+        pendingAnchorFix = false
         for location in locations {
-            capture(location, trigger: answeringRequest ? "place" : "slc", forced: true)
+            capture(location, trigger: answering ?? "slc", forced: true)
         }
-        // Real movement, and the app may well have just been relaunched for
-        // it. Give the next stretch its shape — but not when this fix is the
-        // answer to a one-shot request for an edge we already handled.
-        if !answeringRequest, !burst.running, last.horizontalAccuracy >= 0,
-           cadence.shouldStartBurst(speed: last.speed >= 0 ? last.speed : nil,
-                                    insideAKnownPlace: insideAKnownPlace(last),
-                                    /* A TIEBREAKER AND NOTHING MORE. False
-                                       whenever the path is still unknown, and
-                                       ignored entirely unless the fix carries
-                                       a VALID speed below walking pace — see
-                                       CollectorCadence.shouldStartBurst for
-                                       the car-hotspot trap this ordering
-                                       exists to close. */
-                                    onWifi: CollectorNetworkObserver.shared.state.onWifi) {
-            startBurst(reason: "significant change")
+        if answering != nil {
+            /* The answer to our own one-shot request — an edge's point or a
+               departure anchor — is not evidence of setting off. It is
+               recorded, because a real significant change landing while a
+               request is outstanding is swallowed here, and that is exactly
+               the kind of quiet refusal the server has to be able to see. */
+            if anchoring { armDeparture(from: last, why: "requested_fix") }
+            record("burst_refused", "answering_request", fix: last)
+        } else if last.horizontalAccuracy < 0 {
+            record("burst_refused", "invalid_fix")
+        } else {
+            // Real movement, and the app may well have just been relaunched
+            // for it. Every decision is now CollectorBurstPolicy's, reached
+            // through `considerBurst`, which also reviews a running burst.
+            considerBurst(.significantChange, fix: last)
         }
         learnPlaceNetworkIfParked(from: last)
         CollectorUploader.shared.drain()
@@ -829,41 +916,223 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
         // start indoors) and retrying it by hand is how a collector turns into
         // a battery drain. The one-shot flag is cleared, or the next real
         // significant change would be mistaken for its answer.
-        pendingSingleFix = false
+        let wasPending = pendingFix != nil
+        pendingFix = nil
+        pendingAnchorFix = false
         NSLog("%@", "casa collector: location error: \(error.localizedDescription)")
+        if wasPending { record("location_error", String(error.localizedDescription.prefix(120))) }
     }
 
     // MARK: - shape (bounded bursts)
 
-    private func startBurst(reason: String) {
-        guard burstTask == nil, burstSession == nil, !burst.running else { return }
-        guard CollectorCredential.isHeld, manager.authorizationStatus == .authorizedAlways else { return }
+    /*
+     * THE ONE DOOR INTO A BURST DECISION (drive-detection, 2026-11-30).
+     *
+     * Every wake that might mean "a drive is starting" comes through here: a
+     * significant change, a saved place's exit, the departure geofence's exit,
+     * a foreground. It asks CoreMotion for the recent activity log first (two
+     * seconds at most — CollectorMotion answers without it after that), then
+     * reviews any running burst BY WALL CLOCK, then asks the pure policy, then
+     * does what it says and RECORDS what it said. See CollectorBurstPolicy for
+     * the order and why it is the order.
+     *
+     * Before this, the start decision lived inline in `didUpdate` behind
+     * `!burst.running`, so a burst that had died without anything noticing
+     * (its timers are `Task.sleep`s and do not run while the app is suspended)
+     * silently swallowed every later wake, and nothing anywhere said so. Now
+     * that case is a review that ends the dead burst, or an `already_running`
+     * refusal on the server carrying how long the running burst has been quiet.
+     */
+    private func considerBurst(_ trigger: CollectorBurstPolicy.Trigger, fix: CLLocation?) {
+        /* Ships dark: with no credential there is nowhere to send a record. */
+        guard CollectorCredential.isHeld else { return }
+        guard manager.authorizationStatus == .authorizedAlways else {
+            record("burst_refused", "not_always", fix: fix)
+            return
+        }
+        CollectorMotion.shared.sample { [self] motion in
+            decide(trigger, fix: fix, motion: motion)
+        }
+    }
 
+    private func decide(_ trigger: CollectorBurstPolicy.Trigger, fix: CLLocation?,
+                        motion: CollectorMotionSummary) {
+        guard spineRunning else { return }
+        if burst.running { reviewBurst(fix: fix, motion: motion) }
+        if burst.running {
+            record("burst_refused", "already_running", fix: fix, motion: motion,
+                   age: burstLastLiveUpdate.map { Int(Date().timeIntervalSince($0)) })
+            return
+        }
+        let answer = policy.shouldStart(trigger, evidence(fix: fix, motion: motion,
+                                                          requireFresh: fix == nil || trigger == .foreground))
+        if trigger == .foreground {
+            /* A foreground starts a burst only on POSITIVE evidence of travel.
+               Opening the app in a café is not a journey, and before this
+               change a foreground never started one at all. It is also the
+               one moment Apple allows a NEW background session to begin. */
+            if answer == .start("speed") || answer == .start("motion_automotive") {
+                startBurst(reason: "foreground_" + answer.reason, fix: fix, motion: motion)
+            } else {
+                armDeparture(from: fix, why: "foreground")
+            }
+            return
+        }
+        switch answer {
+        case .start(let why):
+            startBurst(reason: why, fix: fix, motion: motion)
+        case .refuse(let why):
+            record("burst_refused", why, fix: fix, motion: motion)
+            /* The policy just called this phone at rest. That is a resting
+               spot, so the departure geofence moves here. */
+            armDeparture(from: fix, why: why)
+        }
+    }
+
+    private func evidence(fix: CLLocation?, motion: CollectorMotionSummary,
+                          requireFresh: Bool) -> CollectorBurstPolicy.Evidence {
+        let f = fix ?? manager.location
+        return CollectorBurstPolicy.Evidence(
+            now: Date(),
+            speed: validSpeed(f, requireFresh: requireFresh || fix == nil),
+            insideAKnownPlace: f.map { insideAKnownPlace($0) } ?? false,
+            /* A TIEBREAKER AND NOTHING MORE — the policy reads it last, and
+               only for a phone whose valid speed already says it is at rest. */
+            onWifi: CollectorNetworkObserver.shared.state.onWifi,
+            motion: motion
+        )
+    }
+
+    /// A VALID speed, or nil. -1 is "I do not know", never "stopped". The fix
+    /// that woke us is evidence whatever its age, exactly as before; a cached
+    /// fix we reached for must be fresh to speak for now.
+    private func validSpeed(_ fix: CLLocation?, requireFresh: Bool) -> CLLocationSpeed? {
+        guard let fix, fix.horizontalAccuracy >= 0, fix.speed >= 0 else { return nil }
+        if requireFresh, Date().timeIntervalSince(fix.timestamp) > policy.freshFix { return nil }
+        return fix.speed
+    }
+
+    /// The burst's id on the wire: its start, in epoch seconds. Equal to the
+    /// envelope's `burst_started_ts`, and stamped on every point it captured.
+    private var currentBurstId: Int? {
+        guard burst.running, let started = burst.startedAt else { return nil }
+        return Int(started.timeIntervalSince1970)
+    }
+
+    /*
+     * REVIEW A RUNNING BURST. Wall clock, every wake, every tick, every live
+     * update. The decisions are CollectorBurstPolicy.review; this applies them.
+     */
+    private func reviewBurst(fix: CLLocation?, motion: CollectorMotionSummary) {
+        guard burst.running, let started = burst.startedAt else { return }
+        let running = CollectorBurstPolicy.Running(
+            chainStartedAt: burstChainStartedAt ?? started,
+            startedAt: started,
+            lastUpdateAt: burstLastLiveUpdate,
+            stationarySince: burstStationarySince
+        )
+        switch policy.review(running, evidence(fix: fix, motion: motion, requireFresh: true)) {
+        case .keep:
+            return
+        case .end(let why):
+            endBurst(reason: why)
+        case .restart(let why, let resetsCap):
+            if !resetsCap {
+                /* A stall or a never-yielded stream spends the budget; ANY
+                   live update buys it back. Past it, stop retrying — a stream
+                   that is really dead is not revived by asking a fourth time. */
+                burst.noteStall()
+                if burst.consecutiveStalls > maxStallRestarts {
+                    endBurst(reason: "stalled_out")
+                    refreshDeviceState()
+                    publishStatus()
+                    return
+                }
+            }
+            restartBurst(reason: why, keepChain: !resetsCap)
+        }
+        refreshDeviceState()
+        publishStatus()
+    }
+
+    private func startBurst(reason: String, fix: CLLocation? = nil, motion: CollectorMotionSummary? = nil) {
+        guard burstTask == nil, burstSession == nil, !burst.running else {
+            record("burst_refused", "already_running", fix: fix, motion: motion)
+            return
+        }
+        guard CollectorCredential.isHeld else { return }
+        guard manager.authorizationStatus == .authorizedAlways else {
+            record("burst_refused", "not_always", fix: fix, motion: motion)
+            return
+        }
+        /* A NEW chain gets a fresh stall budget. Before this the budget only
+           reset on a live update, so one dead stream poisoned every later one. */
+        burst.resetStallBudget()
         /*
          * CLBackgroundActivitySession is what keeps live updates coming in the
          * background — and it is also what puts the blue indicator in the
          * status bar while it runs. That is honest: something IS using
          * location continuously for these minutes.
+         *
+         * READ THIS BEFORE TRUSTING IT FROM A BACKGROUND WAKE. Apple, WWDC23
+         * session 10180: "If you don't have an outstanding session, then you
+         * must start the new session from the foreground, but you can only
+         * rejoin an existing one from the background." And an Apple engineer,
+         * developer forums thread 767460: "A new CLBackgroundActivitySession
+         * can only be started from Foreground. From background only an
+         * existing running CLBAS session can be continued." Most bursts here
+         * are started from background wakes. The `burst_diag` events below
+         * (`insufficiently_in_use` on iOS 18+) are how a device will say
+         * whether this is what happened; the classic-API switch waits on them.
          */
+        beginBurst(reason: reason, session: CLBackgroundActivitySession(),
+                   chainStartedAt: Date(), fix: fix, motion: motion)
+    }
+
+    /*
+     * A RESTART CREATES THE NEW SESSION BEFORE IT INVALIDATES THE OLD ONE.
+     *
+     * Per the Apple quotes on `startBurst`, a background process may only
+     * continue a session that is still running. Ending first and then
+     * creating would be a cold start from the background; creating first
+     * means there is never a moment with no live session. Whether iOS counts
+     * that as a rejoin is unverified — it is the cheapest arrangement that
+     * does not rule it out, and the per-burst diagnostics will say.
+     */
+    private func restartBurst(reason: String, keepChain: Bool) {
+        let chain = keepChain ? (burstChainStartedAt ?? Date()) : Date()
+        let replacement = CLBackgroundActivitySession()
+        endBurst(reason: reason, armAtRest: false)
+        beginBurst(reason: "restart_" + reason, session: replacement, chainStartedAt: chain)
+    }
+
+    private func beginBurst(reason: String, session: CLBackgroundActivitySession, chainStartedAt: Date,
+                            fix: CLLocation? = nil, motion: CollectorMotionSummary? = nil) {
         let generation = burst.begin(reason: reason, at: Date())
-        burstSession = CLBackgroundActivitySession()
-        stationarySince = nil
+        burstSession = session
+        burstChainStartedAt = chainStartedAt
+        burstStationarySince = nil
+        burstLastLiveUpdate = nil
+        burstDiagnostics = []
+        record("burst_start", reason, fix: fix, motion: motion)
         NSLog("%@", "casa collector: burst \(generation) started (\(reason))")
 
-        let cap = burstCap
-        burstTimeout = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: UInt64(cap) * 1_000_000_000)
-            guard !Task.isCancelled else { return }
-            self?.burstCapReached(generation: generation)
-        }
-
+        /* The watchdog is now a REVIEW TICK. It no longer owns the cap or the
+           stall; it just gives the wall-clock review a chance to run while the
+           process is alive, with a fresh motion reading each time. When the
+           process is suspended it does not run — which is why every wake
+           reviews too. */
         let tick = watchdogTick
         burstWatchdog = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: UInt64(tick) * 1_000_000_000)
                 if Task.isCancelled { return }
                 guard let self else { return }
-                self.checkBurstProgress(generation: generation)
+                guard generation == self.burst.generation, self.burst.running else { return }
+                CollectorMotion.shared.sample { [self] motion in
+                    guard generation == self.burst.generation else { return }
+                    self.reviewBurst(fix: nil, motion: motion)
+                }
             }
         }
 
@@ -875,24 +1144,23 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
                 for try await update in CLLocationUpdate.liveUpdates(configuration) {
                     if Task.isCancelled { break }
                     /* FIRST, before anything can `return` or `continue`: the
-                       watchdog's whole job is to tell a stream that has gone
+                       review's whole job is to tell a stream that has gone
                        quiet apart from one that is delivering updates we
                        happen to throw away. */
-                    self.noteLiveUpdate(generation: generation)
-                    // `isStationary` rather than `stationary`: Apple renamed it
-                    // in iOS 18 and deprecated this spelling, but the new one
-                    // is 18.0-only and the deployment target is 17.0. An
-                    // availability guard cannot silence a deprecation, so the
-                    // warning is the correct cost of the 17.0 floor.
-                    let stationary = update.isStationary
+                    self.noteLiveUpdate(update, generation: generation)
                     if let location = update.location {
                         self.capture(location, trigger: "burst", forced: false)
                         self.drainIfDue()
                     }
-                    self.noteStationary(stationary, generation: generation)
+                    if generation == self.burst.generation {
+                        self.reviewBurst(fix: update.location, motion: CollectorMotion.shared.last)
+                    }
                 }
             } catch {
                 NSLog("%@", "casa collector: live updates ended: \(error.localizedDescription)")
+                if generation == self.burst.generation {
+                    self.record("burst_error", String(error.localizedDescription.prefix(120)))
+                }
             }
             self.burstFinished(generation: generation)
         }
@@ -927,110 +1195,79 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
         return .automotiveNavigation
     }
 
-    /// The stream yielded something. Not necessarily a location — an
-    /// authorization signal or a stationary flag counts, because what the
-    /// watchdog needs to know is whether the STREAM is alive.
-    private func noteLiveUpdate(generation: Int) {
-        guard generation == burst.generation else { return }
-        burst.noteUpdate(at: Date())
+    /*
+     * THE STREAM YIELDED SOMETHING.
+     *
+     * The stationary flag is now read the way Apple sends it. WWDC23 10180:
+     * "When pause is triggered, we will send an update with a non-nil location
+     * and isStationary flag marked as True" — ONE such update, and then
+     * nothing until the device moves, when "we will send isStationary marked
+     * as False". The old `noteStationary` waited for a SECOND stationary
+     * update 300 s after the first, which by that description never comes; it
+     * was unreachable, which is why a burst sat parked at Work for 94 minutes.
+     * Now the first stationary update starts the grace clock, the wall-clock
+     * review ends the burst when it runs out, and the silence that follows is
+     * understood as the pause rather than restarted as a stall.
+     *
+     * (`isStationary` rather than `stationary`: Apple renamed it in iOS 18 and
+     * deprecated this spelling, but the new one is 18.0-only and the
+     * deployment target is 17.0. The warning is the cost of the 17.0 floor.)
+     */
+    private func noteLiveUpdate(_ update: CLLocationUpdate, generation: Int) {
+        guard generation == burst.generation, burst.running else { return }
+        let now = Date()
+        burst.noteUpdate(at: now)
+        burstLastLiveUpdate = now
+        if update.isStationary {
+            if burstStationarySince == nil {
+                burstStationarySince = now
+                record("burst_paused", "stationary", fix: update.location)
+            }
+        } else if burstStationarySince != nil {
+            burstStationarySince = nil
+            record("burst_resumed", nil, fix: update.location)
+        }
+        if #available(iOS 18.0, *) { noteDiagnostics(update) }
+    }
+
+    /*
+     * iOS 18's OWN WORD ON WHY A STREAM IS NOT DELIVERING.
+     *
+     * These flags ride on CLLocationUpdate from iOS 18. `insufficientlyInUse`
+     * is the one that matters: it is how iOS says an app is not entitled to
+     * background updates right now — exactly the "a session started from a
+     * background wake gets no powers" question. Each is recorded once per
+     * burst, so a dead burst says WHY on the server.
+     */
+    @available(iOS 18.0, *)
+    private func noteDiagnostics(_ u: CLLocationUpdate) {
+        let flags: [(Bool, String)] = [
+            (u.insufficientlyInUse, "insufficiently_in_use"),
+            (u.serviceSessionRequired, "service_session_required"),
+            (u.locationUnavailable, "location_unavailable"),
+            (u.authorizationDenied, "authorization_denied"),
+            (u.authorizationDeniedGlobally, "authorization_denied_globally"),
+            (u.authorizationRestricted, "authorization_restricted"),
+            (u.authorizationRequestInProgress, "authorization_request_in_progress"),
+            (u.accuracyLimited, "accuracy_limited"),
+        ]
+        for (on, name) in flags where on && !burstDiagnostics.contains(name) {
+            burstDiagnostics.insert(name)
+            record("burst_diag", name, fix: u.location)
+        }
     }
 
     /*
      * SHOULD A RUNNING BURST END WHEN THE PHONE GOES STATIONARY-ON-WIFI?
-     * DECIDED 2026-11-30: NO, AND NOTHING WIFI-DRIVEN WAS ADDED HERE.
+     * STILL NO (decided 2026-11-30, unchanged by drive-detection).
      *
-     * Three reasons, in order of weight.
-     *
-     *  1. THIS IS THE ONE PATH WHERE A MOVING PHONE IS ALREADY IN A BURST, so
-     *     it is the one path where "on wifi" could end a drive. A car at a long
-     *     red light on its own hotspot, a train in a tunnel, a bus in traffic:
-     *     each reports itself stationary for a while, on wifi, mid-journey. End
-     *     the burst there and the rest of the journey is the spine alone —
-     *     five-minute dots, which IS the bug of 2026-11-30 with the cause moved
-     *     somewhere nobody would look. The asymmetry decides it: declining to
-     *     START a burst saves up to 45 minutes of GPS and risks nothing,
-     *     because the departure geofence and the next significant change both
-     *     still start one. Ending one early saves only the remainder and risks
-     *     the whole rest of a drive.
-     *  2. THE PATH IT WOULD HAVE TO HANG OFF LOOKS DEAD. `stationarySince`
-     *     needs `update.isStationary` true twice, `stationaryGrace` (300 s)
-     *     apart, with no intervening non-stationary update to reset it — and on
-     *     2026-11-29 a burst survived 38 minutes in a driveway and was ended by
-     *     the 45-minute cap, not by this. Whether iOS never set the flag or the
-     *     grace kept being reset is NOT ESTABLISHED and cannot be established
-     *     without a device. Hanging new behaviour off a path that has never
-     *     been observed to execute would be a change that cannot be shown to
-     *     work or to fail.
-     *  3. There is no battery left to win. The 45-minute cap already bounds a
-     *     leaked burst, and `burstCapReached` only rolls over while
-     *     `travellingNow()` is true, so a burst on a genuinely parked phone
-     *     already ends at the cap rather than continuing.
-     *
-     * If this is revisited with a device in hand, the thing to prove FIRST is
-     * that `noteStationary` executes at all: `log show --predicate
-     * 'process == "Casa"'` should show "burst N ended (stationary)" for a phone
-     * parked outside a saved place. Until that line has been seen, this path is
-     * not a foundation.
+     * Wifi is not an input to `CollectorBurstPolicy.review` at all. A car at a
+     * long red light on its own hotspot reports itself stationary, on wifi,
+     * mid-journey; ending there drops the rest of the drive to the spine. The
+     * stationary ends that now exist come from the stream's own pause notice
+     * and from CoreMotion — and CoreMotion reports a stopped car as
+     * `automotive`, which the summary refuses to count as rest.
      */
-    private func noteStationary(_ stationary: Bool, generation: Int) {
-        guard generation == burst.generation, burst.running else { return }
-        guard stationary else { stationarySince = nil; return }
-        if let since = stationarySince {
-            if Date().timeIntervalSince(since) >= stationaryGrace {
-                endBurst(reason: "stationary")
-            }
-        } else {
-            stationarySince = Date()
-        }
-    }
-
-    /*
-     * THE 45-MINUTE CAP, WHICH NOW ROLLS OVER INSTEAD OF STRANDING A DRIVE.
-     *
-     * The cap used to just stop. Nothing restarted the burst until the next
-     * significant change or geofence edge, so a journey longer than 45 minutes
-     * finished on the spine alone — five-minute dots, which is precisely the
-     * symptom being fixed here.
-     *
-     * Ending and immediately starting is only safe because of the generation:
-     * before it, the burst just ended could wake up at any later moment and
-     * call `burstFinished()`, which would have ended the replacement.
-     */
-    private func burstCapReached(generation: Int) {
-        guard generation == burst.generation, burst.running else { return }
-        let stillTravelling = travellingNow()
-        endBurst(reason: "45 minute cap")
-        if stillTravelling {
-            startBurst(reason: "45 minute cap, still moving")
-        }
-        publishStatus()
-    }
-
-    /*
-     * THE SELF-HEAL. A burst that has stopped delivering is not a burst.
-     *
-     * Note what this does NOT do: it does not ask whether the phone is moving
-     * before restarting. During a stall there is by definition no fresh fix to
-     * ask, so a movement test here would answer "parked" for a stalled drive
-     * — the exact case that has to recover. What bounds it instead is
-     * `maxStallRestarts`, and a single live update clearing the budget.
-     */
-    private func checkBurstProgress(generation: Int) {
-        guard generation == burst.generation, burst.running else { return }
-        guard burst.stalled(now: Date(), after: burstStall) else { return }
-        burst.noteStall()
-        let quiet = Int(burstStall)
-        if burst.consecutiveStalls > maxStallRestarts {
-            NSLog("%@", "casa collector: burst \(generation) has delivered nothing for \(quiet)s and \(burst.consecutiveStalls) restarts have not helped — ending it and leaving the spine to it")
-            endBurst(reason: "stalled, and restarting did not help")
-        } else {
-            NSLog("%@", "casa collector: burst \(generation) has delivered nothing for \(quiet)s — restarting it (stall \(burst.stalls))")
-            endBurst(reason: "stalled")
-            startBurst(reason: "restarted after a stall")
-        }
-        refreshDeviceState()
-        publishStatus()
-    }
 
     /// Whether a fix sits inside one of casa's own places. Geometry against
     /// the list the web layer handed down — no API call, and no dependence on
@@ -1092,22 +1329,35 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
         return cadence.travelling(speed: fix.speed >= 0 ? fix.speed : nil)
     }
 
-    /// Ends whatever burst is running. Safe when none is.
-    private func endBurst(reason: String) {
+    /// Ends whatever burst is running. Safe when none is. Records why, and —
+    /// when the reason means the phone is at rest — re-arms the departure
+    /// geofence where it stopped.
+    private func endBurst(reason: String, armAtRest: Bool = true) {
         guard burst.running || burstTask != nil || burstSession != nil else { return }
+        let id = currentBurstId
+        let age = burst.startedAt.map { Int(Date().timeIntervalSince($0)) }
         NSLog("%@", "casa collector: burst \(burst.generation) ended (\(reason))")
         burst.endCurrent()
-        burstTimeout?.cancel()
-        burstTimeout = nil
         burstWatchdog?.cancel()
         burstWatchdog = nil
         burstTask?.cancel()
         burstTask = nil
         burstSession?.invalidate()
         burstSession = nil
-        stationarySince = nil
+        burstStationarySince = nil
+        burstLastLiveUpdate = nil
+        burstChainStartedAt = nil
+        record("burst_end", reason, burstId: id, age: age)
         refreshDeviceState()
         CollectorUploader.shared.drain()
+        if armAtRest, Self.endsAtRest(reason) {
+            armDeparture(from: nil, why: "burst_end_" + reason)
+        }
+    }
+
+    /// The end reasons that mean "the phone has stopped here".
+    static func endsAtRest(_ reason: String) -> Bool {
+        ["stationary", "motion_stationary", "cap", "arrived"].contains(reason)
     }
 
     /*
@@ -1128,7 +1378,105 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
             return
         }
         guard burst.running else { return }
-        endBurst(reason: "the update stream ended")
+        endBurst(reason: "stream_ended")
+    }
+
+    // MARK: - the departure geofence
+
+    /*
+     * A CIRCLE AROUND WHEREVER THE PHONE LAST SETTLED (drive-detection).
+     *
+     * Saved places have had exit geofences since build 28, and the data says
+     * those exits do start bursts. Everywhere else — a shop, a friend's house,
+     * work before Work was saved — the only signal of setting off was the
+     * significant-change spine, ~500 m and minutes into the drive. So whenever
+     * the phone is judged at rest (a burst ends stationary, a refusal calls it
+     * at rest, an arrival, a foreground) a circle is drawn around it, and
+     * leaving the circle starts a burst at once. Re-armed at each resting
+     * spot by replacing the one condition under a fixed identifier.
+     *
+     * Radius and region budget: CollectorBurstPolicy. Identifier: plain
+     * lowercase letters only, for the same reason the monitor's name is —
+     * a dot crashed the phone, and nothing else has been proven safe. A place
+     * slug can only ever be lowercase-and-hyphens, and a place that somehow
+     * had this id is filtered out of the place set rather than allowed to
+     * collide.
+     */
+    static let departureId = "casadeparture"
+
+    private func armDeparture(from fix: CLLocation?, why: String) {
+        guard spineRunning, CollectorCredential.isHeld else { return }
+        guard let monitor else {
+            /* Geofences stood down after a crash, or the monitor is still
+               being built. Visible rather than silent. */
+            record("departure_unarmed", "no_monitor", fix: fix)
+            return
+        }
+        guard let f = fix ?? manager.location, f.horizontalAccuracy >= 0,
+              Date().timeIntervalSince(f.timestamp) <= 300
+        else {
+            /* Nothing recent enough to anchor at. Ask for one fix; the answer
+               comes back through `didUpdate`, which arms it. One request at a
+               time — an edge's request answers this too. */
+            if pendingFix == nil {
+                pendingFix = "anchor"
+                manager.requestLocation()
+            }
+            pendingAnchorFix = true
+            return
+        }
+        guard let radius = policy.departureRadius(forAccuracy: f.horizontalAccuracy) else {
+            record("departure_unarmed", "anchor_inaccurate", fix: f)
+            return
+        }
+        if let a = CollectorDefaults.departureAnchor, a.radius == radius,
+           f.distance(from: CLLocation(latitude: a.lat, longitude: a.lon)) < 25 {
+            return   // already armed here
+        }
+        CollectorDefaults.departureAnchor = CollectorAnchor(
+            lat: f.coordinate.latitude, lon: f.coordinate.longitude,
+            radius: radius, ts: Int(Date().timeIntervalSince1970))
+        let condition = CLMonitor.CircularGeographicCondition(center: f.coordinate, radius: radius)
+        let id = Self.departureId
+        /* `assuming: .satisfied` — the phone is inside the circle it was just
+           drawn around, so the first real event is the exit. */
+        Task { await monitor.add(condition, identifier: id, assuming: .satisfied) }
+        monitoredRegions = min(CollectorBurstPolicy.regionBudget, monitoredPlaceCount + 1)
+        record("departure_armed", why, fix: f, radius: radius)
+        refreshDeviceState()
+    }
+
+    // MARK: - telemetry
+
+    /*
+     * Record one decision for the server. See CollectorEvent. Local-only work
+     * (a file append); the uploader carries it with the next batch. Nothing
+     * reads these back to decide anything — they are the explanation, not an
+     * input.
+     */
+    private func record(_ kind: String, _ reason: String? = nil, fix: CLLocation? = nil,
+                        motion: CollectorMotionSummary? = nil, place: String? = nil,
+                        radius: Double? = nil, burstId: Int? = nil, age: Int? = nil) {
+        guard CollectorCredential.isHeld else { return }
+        let m = motion ?? CollectorMotion.shared.last
+        var e = CollectorEvent(id: UUID().uuidString,
+                               ts: Int((Date().timeIntervalSince1970 * 1000).rounded()),
+                               kind: kind)
+        e.reason = reason
+        e.burst = burstId ?? currentBurstId
+        if let fix, fix.horizontalAccuracy >= 0 {
+            e.accuracy = fix.horizontalAccuracy
+            e.lat = fix.coordinate.latitude
+            e.lon = fix.coordinate.longitude
+            if fix.speed >= 0 { e.speed = fix.speed }
+        }
+        e.place = place
+        e.radius = radius
+        e.age = age
+        e.motion = m.current
+        e.motionAccess = CollectorMotion.access.rawValue
+        CollectorStore.shared.appendEvent(e)
+        NSLog("%@", "casa collector: event \(kind) \(reason ?? "")")
     }
 
     /// Hands a running burst's points to the uploader, at most once every
@@ -1175,7 +1523,8 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
             speed: location.speed >= 0 ? location.speed : nil,
             course: location.course >= 0 ? location.course : nil,
             battery: battery,
-            trigger: trigger
+            trigger: trigger,
+            burst: currentBurstId
         )
         if CollectorStore.shared.append(fix) {
             lastKept = location
@@ -1185,14 +1534,32 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
 
     /// A fix for right now, for an edge that arrived without one.
     private func captureCurrent(trigger: String) {
-        if let location = manager.location {
+        /*
+         * THE EDGE THAT VANISHED (2026-11-30). This used to capture
+         * `manager.location` unconditionally — the CACHED fix, which during a
+         * burst or right after a significant change is the very fix that was
+         * just enqueued. CollectorStore.append drops any fix whose second is
+         * not newer than the last one enqueued, so the edge's point was
+         * silently discarded on the phone, before the server's
+         * UNIQUE(person, ts, source) was ever reached. Home exit 15:32 (SLC at
+         * 15:32:51), YMCA 15:37 and Home 16:22 all line up with an SLC fix at
+         * the same moment and no `place` row.
+         *
+         * Now: a cached fix is used only if it is fresh AND newer than the
+         * queue's watermark; otherwise one fresh fix is requested. And the
+         * edge itself is recorded as a telemetry event by the caller first,
+         * which no watermark can drop.
+         */
+        if let location = manager.location,
+           Date().timeIntervalSince(location.timestamp) <= 30,
+           Int(location.timestamp.timeIntervalSince1970.rounded()) > CollectorDefaults.lastEnqueuedTs {
             capture(location, trigger: trigger, forced: true)
             return
         }
-        // No cached fix. requestLocation() delivers exactly one through the
-        // delegate and then stops by itself, which is the cheapest way to turn
-        // an edge into a point.
-        pendingSingleFix = true
+        // requestLocation() delivers exactly one through the delegate and
+        // then stops by itself, which is the cheapest way to turn an edge
+        // into a point.
+        pendingFix = trigger
         manager.requestLocation()
     }
 
@@ -1275,6 +1642,30 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
         envelope["network_known"] = net.known
         if let kind = net.kind { envelope["network"] = kind.rawValue }
         if let atPlace = net.atPlace { envelope["network_at_place"] = atPlace }
+        /*
+         * DRIVE DETECTION, AS DIAGNOSTICS (2026-11-30).
+         *
+         *   motion            CoreMotion ACCESS: authorized / denied /
+         *                     restricted / notDetermined / unavailable. Not
+         *                     `authorized` means motion is not a decision
+         *                     input and the policy is the pre-motion one —
+         *                     reported so that is visible, not inferred.
+         *   motion_activity   the activity in effect at the last reading, or
+         *                     absent -> null.
+         *   departure         whether a departure geofence is armed.
+         *   departure_radius  its radius in metres, or absent -> null.
+         *   regions           conditions the monitor is watching (budget 20).
+         *   events_queued     telemetry events still on the phone.
+         *   events_dropped    telemetry events ever trimmed from a full queue.
+         */
+        envelope["motion"] = CollectorMotion.access.rawValue
+        if let activity = CollectorMotion.shared.last.current { envelope["motion_activity"] = activity }
+        let anchor = CollectorDefaults.departureAnchor
+        envelope["departure"] = anchor != nil
+        if let anchor { envelope["departure_radius"] = Int(anchor.radius.rounded()) }
+        envelope["regions"] = monitoredRegions
+        envelope["events_queued"] = CollectorStore.shared.eventCount
+        envelope["events_dropped"] = CollectorDefaults.eventsDropped
         CollectorDefaults.deviceEnvelope = envelope
     }
 

@@ -320,6 +320,13 @@ struct CollectorBurstState {
         consecutiveStalls = 0
     }
 
+    /// A NEW chain (not a restart) starts with the whole stall budget. Before
+    /// this the budget was only bought back by a live update, so one stream
+    /// that never yielded left every later burst one stall from giving up.
+    mutating func resetStallBudget() {
+        consecutiveStalls = 0
+    }
+
     mutating func noteStall() {
         stalls += 1
         consecutiveStalls += 1

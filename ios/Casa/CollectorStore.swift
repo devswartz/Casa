@@ -54,6 +54,14 @@ struct CollectorFix: Codable {
      * the diagnostics page would behave identically.
      */
     let trigger: String
+    /*
+     * Which burst this fix was captured during: the burst's start time in
+     * epoch seconds, which is also the envelope's `burst_started_ts`, so a
+     * point, its burst and the burst's telemetry events join on one integer.
+     * Optional and absent-by-default, so a queue written by an older build
+     * still decodes and an older server simply never reads it.
+     */
+    var burst: Int? = nil
 
     /// The wire shape. Built by hand rather than encoded from this struct so
     /// that adding a local field here can never start sending it — which is
@@ -65,6 +73,7 @@ struct CollectorFix: Codable {
         if let speed { out["speed"] = speed }
         if let course { out["course"] = course }
         if let battery { out["battery"] = battery }
+        if let burst { out["burst"] = burst }
         return out
     }
 }
@@ -72,6 +81,68 @@ struct CollectorFix: Codable {
 /// A place to put a geofence around. Comes from the web layer over the bridge,
 /// never from an API call: that is what keeps the device credential
 /// single-purpose — it never needs read access to `places`.
+/*
+ * ONE THING THE COLLECTOR DECIDED, OR WAS TOLD — FOR THE SERVER TO KEEP.
+ *
+ * Added 2026-11-30 (drive-detection). Every burst start, every refusal and
+ * which guard said no, every end and why, every live-update error or iOS
+ * diagnostic, every geofence edge and every departure geofence armed. The
+ * server persists these in `collector_events`, so "why didn't a burst start at
+ * 15:32" is one query instead of an argument from the gaps.
+ *
+ * Built by hand on the wire like CollectorFix, so a local field can never
+ * start being sent by accident. NO network name, BSSID or hash is ever a field
+ * here: the server has no column for one, and a key it does not know lands in
+ * that row's `unknown_keys` as a visible surprise.
+ */
+struct CollectorEvent: Codable {
+    /// Random, so a re-sent batch is idempotent server-side.
+    let id: String
+    /// Epoch MILLISECONDS on the phone's clock. Milliseconds because a refusal
+    /// and the start that follows it can land in the same second.
+    let ts: Int
+    let kind: String
+    var reason: String? = nil
+    var burst: Int? = nil
+    var speed: Double? = nil
+    var accuracy: Double? = nil
+    var lat: Double? = nil
+    var lon: Double? = nil
+    var radius: Double? = nil
+    var place: String? = nil
+    var motion: String? = nil
+    var motionAccess: String? = nil
+    /// Seconds. What it measures depends on `kind`, e.g. for an
+    /// `already_running` refusal: since the running burst's last live update.
+    var age: Int? = nil
+
+    var wire: [String: Any] {
+        var out: [String: Any] = ["id": id, "ts": ts, "kind": kind]
+        if let reason { out["reason"] = reason }
+        if let burst { out["burst"] = burst }
+        if let speed { out["speed"] = speed }
+        if let accuracy { out["accuracy"] = accuracy }
+        if let lat { out["lat"] = lat }
+        if let lon { out["lon"] = lon }
+        if let radius { out["radius"] = radius }
+        if let place { out["place"] = place }
+        if let motion { out["motion"] = motion }
+        if let motionAccess { out["motion_access"] = motionAccess }
+        if let age { out["age"] = age }
+        return out
+    }
+}
+
+/// Where the dynamic departure geofence is armed. Persisted, because CLMonitor
+/// persists the condition itself across launches and the envelope should be
+/// able to say so after a relaunch.
+struct CollectorAnchor: Codable, Equatable {
+    let lat: Double
+    let lon: Double
+    let radius: Double
+    let ts: Int
+}
+
 struct CollectorPlace: Codable, Equatable {
     let id: String
     let lat: Double
@@ -118,6 +189,9 @@ final class CollectorStore {
     /// The outbox a background URLSession uploads from. A background session
     /// cannot take a data body, only a file.
     let outboxURL: URL
+    private let eventsURL: URL
+    /// Telemetry is a footnote on the trail and must not crowd it out.
+    private let maxEvents = 2_000
 
     private init() {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -126,6 +200,7 @@ final class CollectorStore {
         queueURL = dir.appendingPathComponent("queue.json")
         placesURL = dir.appendingPathComponent("places.json")
         outboxURL = dir.appendingPathComponent("outbox.json")
+        eventsURL = dir.appendingPathComponent("events.json")
         var d = dir
         try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
         var values = URLResourceValues()
@@ -196,6 +271,8 @@ final class CollectorStore {
             try? FileManager.default.removeItem(at: outboxURL)
             CollectorDefaults.lastEnqueuedTs = 0
             CollectorDefaults.pendingUpload = 0
+            try? FileManager.default.removeItem(at: eventsURL)
+            CollectorDefaults.pendingEvents = 0
         }
     }
 
@@ -224,6 +301,49 @@ final class CollectorStore {
                 return nil
             }
         }
+    }
+
+    // MARK: - telemetry events
+
+    /// Appends, trimming the OLDEST past the cap and counting what was trimmed
+    /// — a silent trim would be a hole in exactly the record that exists to
+    /// explain holes. The count rides on the envelope as `events_dropped`.
+    func appendEvent(_ event: CollectorEvent) {
+        io.sync { () -> Void in
+            var all = loadEventsLocked()
+            all.append(event)
+            if all.count > maxEvents {
+                let dropped = all.count - maxEvents
+                all.removeFirst(dropped)
+                CollectorDefaults.eventsDropped = CollectorDefaults.eventsDropped + dropped
+            }
+            writeEventsLocked(all)
+        }
+    }
+
+    func eventsHead(_ n: Int) -> [CollectorEvent] {
+        io.sync { Array(loadEventsLocked().prefix(n)) }
+    }
+
+    func dropEvents(_ n: Int) {
+        io.sync { () -> Void in
+            var all = loadEventsLocked()
+            guard n > 0, !all.isEmpty else { return }
+            all.removeFirst(min(n, all.count))
+            writeEventsLocked(all)
+        }
+    }
+
+    var eventCount: Int { io.sync { loadEventsLocked().count } }
+
+    private func loadEventsLocked() -> [CollectorEvent] {
+        guard let data = try? Data(contentsOf: eventsURL) else { return [] }
+        return (try? JSONDecoder().decode([CollectorEvent].self, from: data)) ?? []
+    }
+
+    private func writeEventsLocked(_ all: [CollectorEvent]) {
+        guard let data = try? JSONEncoder().encode(all) else { return }
+        try? data.write(to: eventsURL, options: .atomic)
     }
 
     // MARK: - places
@@ -333,9 +453,42 @@ enum CollectorDefaults {
         set { d.set(newValue, forKey: "casa.collector.placeNetworks") }
     }
 
+    /// Events a background upload task is carrying. Like `pendingUpload`, for
+    /// the telemetry half of the same body.
+    static var pendingEvents: Int {
+        get { d.integer(forKey: "casa.collector.pendingEvents") }
+        set { d.set(newValue, forKey: "casa.collector.pendingEvents") }
+    }
+
+    /// Whether ANY upload is in flight. An events-only body has
+    /// `pendingUpload == 0`, so that alone is no longer the answer.
+    static var uploadInFlight: Bool { pendingUpload > 0 || pendingEvents > 0 }
+
+    /// Telemetry events trimmed from the head of a full queue, ever.
+    static var eventsDropped: Int {
+        get { d.integer(forKey: "casa.collector.eventsDropped") }
+        set { d.set(newValue, forKey: "casa.collector.eventsDropped") }
+    }
+
+    /// The departure geofence, if armed. See CollectorAnchor.
+    static var departureAnchor: CollectorAnchor? {
+        get {
+            guard let data = d.data(forKey: "casa.collector.departureAnchor") else { return nil }
+            return try? JSONDecoder().decode(CollectorAnchor.self, from: data)
+        }
+        set {
+            if let newValue, let data = try? JSONEncoder().encode(newValue) {
+                d.set(data, forKey: "casa.collector.departureAnchor")
+            } else {
+                d.removeObject(forKey: "casa.collector.departureAnchor")
+            }
+        }
+    }
+
     static func reset() {
         for k in ["origin", "lastTs", "pending", "backoffUntil", "failures", "lastUploadAt",
-                  "lastError", "device", "placeNetworks"] {
+                  "lastError", "device", "placeNetworks", "pendingEvents", "eventsDropped",
+                  "departureAnchor"] {
             d.removeObject(forKey: "casa.collector." + k)
         }
     }
