@@ -11,7 +11,9 @@ settings:
     # Must match the App Store Connect version this build is for. A binary
     # declaring 0.1.0 lands under a pre-release version of that name and
     # cannot be attached to store version 1.0.
-    MARKETING_VERSION: "1.0"
+    # Once a version is released its TestFlight train closes, so every
+    # TestFlight upload after an App Store release needs this bumped.
+    MARKETING_VERSION: "1.0.1"
     CURRENT_PROJECT_VERSION: "1"
     SWIFT_VERSION: "5.10"
     # Set DEVELOPMENT_TEAM in CI (or locally) rather than committing it.
