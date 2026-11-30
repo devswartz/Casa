@@ -129,14 +129,18 @@ export const frigate = {
    *
    * Measured from CT117: ~1.4 Mbit/s at the default, ~4.8 at 10fps/720p.
    *
-   * **`h` is ignored here too since 0.18** (it is `height` now), so the page's
-   * quality knob does nothing and every viewer gets the default 640x360 at
-   * ~2 Mbit/s. Left as it is on purpose: honouring it measured 5.7 Mbit/s,
-   * which is a bandwidth-for-sharpness trade to make deliberately and not as
-   * a side effect of a thumbnail fix.
+   * `height`, not `h` — 0.18 renamed it here too, so for two weeks every
+   * viewer silently got the 640x360 default however much the page asked for.
+   * Measured on back_door, 5 s samples: the default and `height=360` are both
+   * 1.7 Mbit/s, 540 is 3.2, 720 is 4.7. **`quality` does nothing on this
+   * route** (720 at quality 55, 70 and unset are all 4.7): MJPEG here is
+   * height and fps, and nothing else.
+   *
+   * 4.7 Mbit/s is 21% of this house's 22.1 Mbit/s upload, so the route picks
+   * the default by where the viewer is — see `live` in routes.ts.
    */
   liveUrl: (camera: string, fps = 6, height = 720) =>
-    `${env.frigateUrl}/api/${encodeURIComponent(camera)}?fps=${fps}&h=${height}&bbox=0&timestamp=0&zones=0&motion=0&regions=0`,
+    `${env.frigateUrl}/api/${encodeURIComponent(camera)}?fps=${fps}&height=${height}&bbox=0&timestamp=0&zones=0&motion=0&regions=0`,
   /**
    * The still frame for one event.
    *

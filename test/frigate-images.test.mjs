@@ -72,3 +72,35 @@ test('a thumbnail is two orders of magnitude smaller than the frame it came from
       console.log(`      ${camera}: thumbnail ${(thumb / 1024).toFixed(0)} KB vs ${(full / 1024).toFixed(0)} KB unresized`);
     }
   });
+
+/*
+ * The live stream's height default, which the server decides and not the page.
+ *
+ * MJPEG has no inter-frame compression: measured on back_door in 5 s samples,
+ * the Frigate default and `height=360` are both 1.7 Mbit/s, 540 is 3.2 and 720
+ * is 4.7 — and `quality` changes nothing at all on this route (720 at 55, 70
+ * and unset were 4.72, 4.70, 4.68). 4.7 Mbit/s is 21% of the house's
+ * 22.1 Mbit/s upload, so 720p is for viewers who are not paying for it.
+ */
+const { onLan } = await import('../dist/net.js');
+
+test('the house is on the LAN and the rest of the world is not', () => {
+  for (const ip of ['192.168.12.5', '192.168.12.151', '10.0.0.4', '172.16.3.9',
+                    '172.31.255.254', '127.0.0.1', '::1', '::ffff:192.168.12.5']) {
+    assert.equal(onLan(ip), true, `${ip} should count as the LAN`);
+  }
+  for (const ip of ['71.94.120.113', '8.8.8.8', '172.15.0.1', '172.32.0.1',
+                    '192.169.0.1', '193.168.0.1', undefined, '', 'not-an-ip']) {
+    assert.equal(onLan(ip), false, `${ip} should NOT count as the LAN`);
+  }
+});
+
+test('Tailscale is remote: its traffic leaves through the same upload', () => {
+  // 100.64/10 is CGNAT space, not RFC1918. A phone on Tailscale is away from
+  // home even though the address looks private-ish.
+  for (const ip of ['100.64.0.1', '100.100.100.100', '100.127.255.254']) {
+    assert.equal(onLan(ip), false, `${ip} is Tailscale, which is not the LAN`);
+  }
+  // …but 100.x outside that /10 is ordinary public space, also not the LAN.
+  assert.equal(onLan('100.200.0.1'), false);
+});

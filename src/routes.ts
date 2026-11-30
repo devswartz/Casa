@@ -22,6 +22,7 @@ import {
 import { DEVICE_SCOPE, type DeviceCreds } from './devicecreds.js';
 import { getTile, parseTile } from './tiles.js';
 import { iconFor } from './icons.js';
+import { onLan } from './net.js';
 
 export interface Deps {
   policy: Policy;
@@ -230,11 +231,26 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
       switch (kind) {
         case 'cam': upstream = frigate.snapshotUrl(id); break;
         case 'live': {
-          // Endless by nature, so it is piped rather than buffered, and the
-          // quality is a query the page asks for: a phone on cellular wants
-          // fewer, smaller frames than a laptop on the LAN.
+          /*
+           * Endless by nature, so it is piped rather than buffered.
+           *
+           * The height default is decided HERE rather than by the page,
+           * because the server is the only side that knows where the viewer
+           * is. MJPEG has no inter-frame compression, so 720p costs
+           * 4.7 Mbit/s — 21% of this house's 22.1 Mbit/s upload, and two
+           * viewers would be 43%. On the LAN that number is free, and a
+           * full-screen camera has no business being 360p at home; off-LAN it
+           * is the whole upload budget, so the default stays where it has
+           * actually been for the last two weeks.
+           *
+           * The page may still ask: `?h=` overrides either way, clamped. It
+           * was a dead knob until 2026-11-29 (see `liveUrl` — 0.18 renamed
+           * the parameter and ignored the old one), so nothing downstream has
+           * ever depended on a particular answer.
+           */
           const fps = Math.min(Math.max(Number(req.query.fps ?? 6) || 6, 1), 15);
-          const h = Math.min(Math.max(Number(req.query.h ?? 720) || 720, 240), 1080);
+          const asked = Number(req.query.h);
+          const h = Math.min(Math.max(asked || (onLan(req.ip) ? 720 : 360), 240), 1080);
           const live = await proxyStream(frigate.liveUrl(id, fps, h), reply as never);
           if (!live.body) return reply.code(live.status).send();
           return reply
