@@ -267,7 +267,7 @@ final class CollectorNetworkObserver {
     /// Wired ethernet (an iPhone on a dock) lands in `other` for the same
     /// reason: it is a strong stationary hint, and acting on a hint this code
     /// has never seen in the wild is not how the car-hotspot trap gets closed.
-    private func record(_ path: NWPath) {
+    private func record(_ path: Network.NWPath) {
         let kind = Self.kind(of: path)
         let changed = state.kind != kind
         state.kind = kind
@@ -328,7 +328,12 @@ final class CollectorNetworkObserver {
     /// Pure. `NWPath` cannot be constructed by hand, which is exactly why
     /// every DECISION downstream takes `CollectorNetworkState` or a plain
     /// `Bool` and never an `NWPath`.
-    private static func kind(of path: NWPath) -> CollectorNetworkKind {
+    ///
+    /// `Network.NWPath`, spelled in full: NetworkExtension exports an `NWPath`
+    /// of its own, and this file imports both frameworks (the other one for
+    /// `NEHotspotNetwork`), so the bare name is ambiguous and does not compile.
+    /// `NWPathMonitor` needs no prefix -- only `Network` declares that one.
+    private static func kind(of path: Network.NWPath) -> CollectorNetworkKind {
         guard path.status == .satisfied else { return .offline }
         if path.usesInterfaceType(.cellular) { return .cellular }
         if path.usesInterfaceType(.wifi) { return .wifi }
