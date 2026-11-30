@@ -1078,7 +1078,10 @@ test('the whole contract is read, and every field lands where it is named', () =
   for (const k of Object.keys(FULL_ENVELOPE)) {
     assert.ok(ENVELOPE_KEYS.includes(k), `${k} is not in the known-key list`);
   }
-  assert.equal(ENVELOPE_KEYS.length, 14);
+  /* 14 through 2026-11-30, then seven drive-detection keys (motion,
+     motion_activity, departure, departure_radius, regions, events_queued,
+     events_dropped). Pinned, so a key quietly added or dropped is a decision. */
+  assert.equal(ENVELOPE_KEYS.length, 21);
 
   /* And the three keys added later the same day, through the identical call.
      An app that does not mention them reads as null, not as false. */
@@ -1121,12 +1124,16 @@ test('a malformed envelope is null, never a throw and never a half-read row', ()
     queued: 'lots', bursting: 1, burst_started_ts: 'soon', burst_reason: null,
     spine: 'on', launches: -4, last_trigger: 99,
     network: 5, network_known: 'yes', network_at_place: 'no',
+    motion: 3, motion_activity: [], departure: 'armed', departure_radius: -150,
+    regions: 'four', events_queued: {}, events_dropped: -1,
   });
   assert.deepEqual(junk, {
     collector: null, authorization: null, precise: null, battery_state: null,
     queued: null, bursting: null, burst_started_ms: null, burst_reason: null,
     spine: null, launches: null, last_trigger: null,
     network: null, network_known: null, network_at_place: null,
+    motion: null, motion_activity: null, departure: null, departure_radius: null,
+    regions: null, events_queued: null, events_dropped: null,
     unknown_keys: [],
   });
 });
@@ -2028,9 +2035,10 @@ test('no network NAME exists in the contract, and one that arrives is a surprise
   // And the parsed shape is exactly the contract: no field was waiting for it.
   assert.deepEqual(Object.keys(e).sort(), [
     'authorization', 'battery_state', 'burst_reason', 'burst_started_ms',
-    'bursting', 'collector', 'last_trigger', 'launches', 'network',
-    'network_at_place', 'network_known', 'precise', 'queued', 'spine',
-    'unknown_keys',
+    'bursting', 'collector', 'departure', 'departure_radius', 'events_dropped',
+    'events_queued', 'last_trigger', 'launches', 'motion', 'motion_activity',
+    'network', 'network_at_place', 'network_known', 'precise', 'queued',
+    'regions', 'spine', 'unknown_keys',
   ]);
 });
 
@@ -2418,4 +2426,264 @@ test('src/server.ts wires the same three pieces this file tested', () => {
   assert.ok(!upgrade.includes('principalFor'), 'the upgrade handler now uses principalFor');
   assert.ok(!upgrade.includes('devicePrincipal'));
   assert.ok(upgrade.includes('verifyToken'));
+});
+
+// ------------------------------------------ drive detection: the decisions ---
+/*
+ * Added 2026-11-30 (branch drive-detection). On that day bursts failed to
+ * start on three of five drives and the server could not say why: the device
+ * envelope is a snapshot held in memory. The phone now sends each DECISION —
+ * every burst start, every refusal and which guard said no, every end and
+ * why, every live-update error — as `events` beside the points, and the server
+ * keeps them in `collector_events`. These tests are the contract for that.
+ *
+ * Every coordinate and timestamp below is a fixture's. The questions asked of
+ * the table are the ones the next drive's analysis will ask.
+ */
+const { parseEvents, EVENT_KEYS, MAX_EVENTS, burstIdOf } = await import('../dist/collector.js');
+
+let evSeq = 0;
+/** One event, as the phone builds it: ms on the phone's clock, a random id. */
+const ev = (over = {}) => ({
+  id: `ev-${++evSeq}-${Math.random().toString(36).slice(2, 8)}`,
+  ts: Date.now() - 10 * MIN,
+  kind: 'burst_refused',
+  reason: 'inside_place',
+  motion_access: 'authorized',
+  ...over,
+});
+
+const eventRows = (db, person) => db
+  .prepare('SELECT * FROM collector_events WHERE person=? ORDER BY ts, id').all(person);
+
+test('decisions are persisted, and "why no burst at T" is one query', async () => {
+  const h = await harness();
+  const secret = (await enrol(h)).body.collector.credential;
+  const T = Date.now() - 2 * 3_600_000;
+  const burstId = Math.floor((T + 30_000) / 1000);
+  const r = await post(h, secret, {
+    points: [{ lat: WORK.lat, lon: WORK.lon, ts_ms: T, trigger: 'slc', speed: 10.6 }],
+    events: [
+      ev({ ts: T, kind: 'burst_refused', reason: 'already_running', speed: 10.6, age: 2400,
+        burst: burstId - 3600 }),
+      ev({ ts: T + 30_000, kind: 'burst_start', reason: 'speed', burst: burstId, speed: 10.6,
+        motion: 'automotive' }),
+      ev({ ts: T + 31_000, kind: 'burst_diag', reason: 'insufficiently_in_use', burst: burstId }),
+      ev({ ts: T + 40 * MIN, kind: 'burst_end', reason: 'stationary', burst: burstId, age: 2370 }),
+    ],
+    device: { ...FULL_ENVELOPE, motion: 'authorized', departure: true, departure_radius: 150 },
+  });
+  assert.equal(r.statusCode, 200, r.payload);
+  assert.deepEqual(r.json().events, { received: 4, stored: 4, refused: 0 });
+
+  // The query the report hands to the next analysis, verbatim in shape.
+  const why = h.db.prepare(
+    `SELECT kind, reason, burst, speed, age_sec, motion FROM collector_events
+      WHERE person = ? AND ts BETWEEN ? AND ? ORDER BY ts, id`,
+  ).all('person_one', T - 5 * MIN, T + 5 * MIN);
+  assert.equal(why.length, 3, JSON.stringify(why));
+  assert.deepEqual(why[0], { kind: 'burst_refused', reason: 'already_running',
+    burst: burstId - 3600, speed: 10.6, age_sec: 2400, motion: null });
+  assert.equal(why[1].kind, 'burst_start');
+  assert.equal(why[2].reason, 'insufficiently_in_use');
+  // The same answer through the store's own reader.
+  assert.equal(h.people.collectorEvents('person_one', T - 5 * MIN, T + 5 * MIN).length, 3);
+
+  // Keyed by the CREDENTIAL, with the server's own receipt time.
+  const rows = eventRows(h.db, 'person_one');
+  assert.equal(rows.length, 4);
+  assert.ok(rows.every((x) => typeof x.device === 'string' && x.device.startsWith('device:')),
+    JSON.stringify(rows.map((x) => x.device)));
+  assert.ok(rows.every((x) => Math.abs(x.received_ms - Date.now()) < 60_000));
+});
+
+test('a batch of ONLY events is accepted; a batch of nothing is still 400', async () => {
+  const h = await harness();
+  const secret = (await enrol(h)).body.collector.credential;
+  // The drive whose burst never started: no new points, only its refusals.
+  const r = await post(h, secret, { points: [], events: [ev()], device: FULL_ENVELOPE });
+  assert.equal(r.statusCode, 200, r.payload);
+  assert.equal(r.json().received, 0);
+  assert.equal(r.json().events.stored, 1);
+  assert.equal(eventRows(h.db, 'person_one').length, 1);
+  assert.equal(pointCount(h.db, 'person_one'), 0);
+  // Without `points` at all, too.
+  const bare = await post(h, secret, { events: [ev()] });
+  assert.equal(bare.statusCode, 200, bare.payload);
+  // POSITIVE CONTROL for the 400: the old malformed shapes are unchanged.
+  for (const body of [{}, { points: [] }, { points: [], events: [] }, { events: 'x' }]) {
+    const bad = await post(h, secret, body);
+    assert.equal(bad.statusCode, 400, `${JSON.stringify(body)} was accepted`);
+  }
+});
+
+test('a replayed batch writes no decision twice', async () => {
+  const h = await harness();
+  const secret = (await enrol(h)).body.collector.credential;
+  const batch = { points: [], events: [ev(), ev({ kind: 'burst_start', reason: 'speed' })] };
+  assert.equal((await post(h, secret, batch)).json().events.stored, 2);
+  const again = await post(h, secret, batch);
+  assert.equal(again.statusCode, 200);
+  assert.deepEqual(again.json().events, { received: 2, stored: 0, refused: 0 });
+  assert.equal(eventRows(h.db, 'person_one').length, 2);
+});
+
+test('an older app is untouched: no events key in, no events key out', async () => {
+  const h = await harness();
+  const secret = (await enrol(h)).body.collector.credential;
+  const r = await post(h, secret, {
+    points: [{ lat: HOME.lat, lon: HOME.lon, ts_ms: Date.now() - MIN, trigger: 'slc' }],
+    device: FULL_ENVELOPE,
+  });
+  assert.equal(r.statusCode, 200);
+  assert.deepEqual(Object.keys(r.json()).sort(), ['person', 'received', 'refused', 'results', 'stored']);
+  assert.equal(eventRows(h.db, 'person_one').length, 0);
+  // And its point simply has no burst.
+  assert.equal(h.db.prepare('SELECT burst FROM location_points WHERE person=?').get('person_one').burst, null);
+});
+
+test('garbage events cost no point and are counted, not stored', async () => {
+  const h = await harness();
+  const secret = (await enrol(h)).body.collector.credential;
+  const now = Date.now();
+  const r = await post(h, secret, {
+    points: [{ lat: HOME.lat, lon: HOME.lon, ts_ms: now - MIN }],
+    events: [
+      null, 5, 'burst_start', [], {},
+      { id: 'no-kind', ts: now },
+      { kind: 'no-id', ts: now },
+      { id: 'no-ts', kind: 'burst_start' },
+      ev({ ts: now + 3_600_000 }),          // from the future
+      ev({ ts: now - 40 * 86_400_000 }),    // older than any point may be
+      ev({ speed: 'fast', lat: 999, age: -3 }), // usable, with its junk nulled
+    ],
+  });
+  assert.equal(r.statusCode, 200, r.payload);
+  assert.equal(r.json().stored, 1, 'a garbage event cost a point');
+  assert.deepEqual(r.json().events, { received: 11, stored: 1, refused: 10 });
+  const [row] = eventRows(h.db, 'person_one');
+  assert.equal(row.speed, null);
+  assert.equal(row.lat, null);
+  assert.equal(row.age_sec, null);
+  assert.equal(row.reason, 'inside_place');
+});
+
+test('past MAX_EVENTS the rest are counted, and a non-array is nothing', () => {
+  const now = Date.now();
+  const many = Array.from({ length: MAX_EVENTS + 7 }, () => ev({ ts: now - MIN }));
+  const p = parseEvents(many, now, 5 * MIN, 30 * 86_400_000);
+  assert.equal(p.events.length, MAX_EVENTS);
+  assert.equal(p.truncated, 7);
+  for (const notArray of [undefined, null, {}, 'x', 7]) {
+    assert.deepEqual(parseEvents(notArray, now, 0, 0), { events: [], refused: 0, truncated: 0 });
+  }
+});
+
+test('an unknown event field is NAMED, and no wifi name has anywhere to land', async () => {
+  for (const k of EVENT_KEYS) {
+    assert.ok(!/ssid|name|hash|network/i.test(k), `${k} looks like it carries a network name`);
+  }
+  // POSITIVE CONTROL for that scan: the list is the real one, not empty.
+  assert.ok(EVENT_KEYS.includes('reason') && EVENT_KEYS.includes('burst'));
+
+  const h = await harness();
+  const secret = (await enrol(h)).body.collector.credential;
+  await post(h, secret, { events: [ev({ ssid: 'HomeNet-5G', bssid: 'aa:bb:cc:dd:ee:ff', future_field: 1 })] });
+  const [row] = eventRows(h.db, 'person_one');
+  assert.deepEqual(row.unknown_keys.split(',').sort(), ['bssid', 'future_field', 'ssid']);
+  assert.ok(!JSON.stringify(row).includes('HomeNet-5G'), 'a network name was stored');
+  assert.ok(!JSON.stringify(row).includes('aa:bb:cc'));
+  const cols = h.db.prepare('PRAGMA table_info(collector_events)').all().map((c) => c.name);
+  assert.ok(cols.length > 10, 'read the wrong table');
+  assert.ok(!cols.some((c) => /ssid|network|hash/i.test(c)), `a column waits for a network: ${cols}`);
+});
+
+test('a point carries its burst id, and it joins to the burst\'s decisions', async () => {
+  const h = await harness();
+  const secret = (await enrol(h)).body.collector.credential;
+  const t = Date.now() - 30 * MIN;
+  const id = Math.floor(t / 1000);
+  await post(h, secret, {
+    points: [
+      { lat: WORK.lat, lon: WORK.lon, ts_ms: t + 10_000, trigger: 'burst', burst: id },
+      { lat: WORK.lat, lon: WORK.lon + 0.01, ts_ms: t + 120_000, trigger: 'burst', burst: id * 1000 },
+      { lat: WORK.lat, lon: WORK.lon + 0.02, ts_ms: t + 240_000, trigger: 'slc', burst: 'nope' },
+    ],
+    events: [ev({ ts: t, kind: 'burst_start', reason: 'departure_exit', burst: id })],
+  });
+  const joined = h.db.prepare(
+    `SELECT p.trigger, e.reason FROM location_points p
+       LEFT JOIN collector_events e ON e.person = p.person AND e.burst = p.burst AND e.kind = 'burst_start'
+      WHERE p.person = ? ORDER BY p.ts`,
+  ).all('person_one');
+  assert.deepEqual(joined, [
+    { trigger: 'burst', reason: 'departure_exit' },
+    // milliseconds are normalised to the same seconds
+    { trigger: 'burst', reason: 'departure_exit' },
+    { trigger: 'slc', reason: null },
+  ]);
+  assert.equal(burstIdOf(id * 1000), id);
+  assert.equal(burstIdOf(-1), null);
+});
+
+test('the burst column and the events table arrive on a LIVE database without touching a row', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'casa-migrate-burst-'));
+  dirs.push(dir);
+  // A database from 2026-11-30 morning: trigger exists, burst and the events table do not.
+  const seed = new Database(join(dir, 'casa.db'));
+  seed.exec(PRE_TRIGGER_SCHEMA);
+  seed.exec('ALTER TABLE location_points ADD COLUMN trigger TEXT');
+  const ins = seed.prepare(
+    `INSERT INTO location_points (person, ts, lat, lon, accuracy, source, trigger)
+     VALUES (?,?,?,?,?,?,?)`,
+  );
+  for (let j = 0; j < 9; j++) {
+    ins.run('person_one', 1_700_000_000_000 + j * 1000, 41.5 + j * 0.001, -93.6, 8, 'casa:ios',
+      j % 3 ? 'burst' : 'slc');
+  }
+  const cols = (db) => db.prepare('PRAGMA table_info(location_points)').all().map((c) => c.name);
+  assert.ok(!cols(seed).includes('burst'), 'the seed already had the column — this proves nothing');
+  assert.equal(seed.prepare(
+    "SELECT COUNT(*) n FROM sqlite_master WHERE name='collector_events'").get().n, 0);
+  const before = seed.prepare('SELECT * FROM location_points ORDER BY id').all();
+  seed.close();
+
+  for (let pass = 0; pass < 2; pass++) {
+    const p = new People(dir, ROSTER.map((x) => ({ ...x })), fakeHa(), () => {});
+    p.close();
+  }
+  const after = new Database(join(dir, 'casa.db'));
+  assert.ok(cols(after).includes('burst'));
+  const rows = after.prepare('SELECT * FROM location_points ORDER BY id').all();
+  assert.equal(rows.length, before.length);
+  rows.forEach((r, i) => {
+    const { burst, ...rest } = r;
+    assert.equal(burst, null);
+    assert.deepEqual(rest, before[i]);
+  });
+  assert.equal(after.prepare(
+    "SELECT COUNT(*) n FROM sqlite_master WHERE name='collector_events'").get().n, 1);
+  after.close();
+});
+
+test('motion off is said in words on the Lab card, and changes no colour', () => {
+  const roster = [{ key: 'person_one', name: 'Person One', casa: true }];
+  const now = 10_000_000;
+  const report = (over) => collectorReport({
+    roster,
+    rows: [{ person: 'person_one', device: 'device:aaaa', at_ms: now - 60_000,
+      envelope: parseEnvelope({ ...FULL_ENVELOPE, bursting: false, ...over }) }],
+    quietMs: 45 * 60_000, nowMs: now,
+  }).people[0];
+  const denied = report({ motion: 'denied' });
+  assert.ok(denied.notes.includes('Motion is off, so drives are detected from speed alone'),
+    denied.notes.join('|'));
+  assert.equal(denied.state, 'idle');
+  assert.equal(denied.severity, 'ok');
+  assert.ok(report({ motion: 'unavailable' }).notes.includes('This phone cannot report motion'));
+  assert.ok(report({ events_dropped: 3 }).notes.includes('3 burst decisions were lost on the phone'));
+  // POSITIVE CONTROL: authorized, and an older app that never says, add nothing.
+  for (const quiet of [report({ motion: 'authorized' }), report({})]) {
+    assert.ok(!quiet.notes.some((n) => /motion|decision/i.test(n)), quiet.notes.join('|'));
+  }
 });

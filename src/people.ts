@@ -259,6 +259,43 @@ export interface IngestPoint {
    * The HA-sourced path never sets it and never will.
    */
   trigger?: string | null;
+  /**
+   * Which burst this fix was captured during — the burst's start, epoch
+   * SECONDS — or absent. Joins a point to its `collector_events` rows.
+   * Provenance like `trigger`: stored, never read by anything that decides.
+   */
+  burst?: number | null;
+}
+
+/** One persisted collector decision. See `collector_events` below. */
+export interface CollectorEventRow {
+  id: number;
+  person: string;
+  device: string | null;
+  event_id: string;
+  ts: number;
+  received_ms: number;
+  kind: string;
+  reason: string | null;
+  burst: number | null;
+  speed: number | null;
+  accuracy: number | null;
+  lat: number | null;
+  lon: number | null;
+  radius: number | null;
+  place: string | null;
+  motion: string | null;
+  motion_access: string | null;
+  age_sec: number | null;
+  unknown_keys: string | null;
+}
+
+/** What `recordCollectorEvents` is handed: the parsed wire shape. */
+export interface CollectorEventWrite {
+  id: string; ts_ms: number; kind: string; reason: string | null; burst: number | null;
+  speed: number | null; accuracy: number | null; lat: number | null; lon: number | null;
+  radius: number | null; place: string | null; motion: string | null;
+  motion_access: string | null; age_sec: number | null; unknown_keys: string[];
 }
 
 /**
@@ -1074,6 +1111,9 @@ export class People {
         -- shouldStore, not place resolution, not the visit machine, not the
         -- timeline. See the migration below and src/collector.ts.
         trigger   TEXT,
+        -- Which burst captured this fix: its start, epoch SECONDS, or NULL.
+        -- Joins to collector_events.burst. Diagnostic only, like trigger.
+        burst     INTEGER,
         UNIQUE(person, ts, source)
       );
       CREATE INDEX IF NOT EXISTS location_points_person_ts ON location_points(person, ts DESC);
@@ -1111,6 +1151,45 @@ export class People {
       );
 
       CREATE TABLE IF NOT EXISTS people_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+
+      -- WHY A BURST DID OR DID NOT START, AND WHY IT ENDED (2026-11-30).
+      -- One row per decision the iOS collector reports: burst_start,
+      -- burst_refused (reason = which guard said no), burst_end (reason =
+      -- stationary / motion_stationary / cap / arrived / stalled_out / ...),
+      -- burst_error, burst_diag (iOS 18's own flags), burst_paused/resumed,
+      -- edge (place/departure geofence), departure_armed/unarmed,
+      -- location_error. DIAGNOSTIC ONLY: nothing reads this to decide
+      -- anything. No wifi SSID, BSSID or hash has a column here, by design;
+      -- an unknown field is named in unknown_keys instead.
+      CREATE TABLE IF NOT EXISTS collector_events (
+        id            INTEGER PRIMARY KEY,
+        person        TEXT    NOT NULL,
+        -- the credential subject (device:<id>), never a body field
+        device        TEXT,
+        -- the phone's own event id; with person, makes a replay free
+        event_id      TEXT    NOT NULL,
+        -- phone clock, epoch ms
+        ts            INTEGER NOT NULL,
+        -- server clock, epoch ms: the one clock that is not a client's
+        received_ms   INTEGER NOT NULL,
+        kind          TEXT    NOT NULL,
+        reason        TEXT,
+        -- the burst's start, epoch SECONDS (= location_points.burst)
+        burst         INTEGER,
+        speed         REAL,
+        accuracy      REAL,
+        lat           REAL,
+        lon           REAL,
+        radius        REAL,
+        place         TEXT,
+        motion        TEXT,
+        motion_access TEXT,
+        age_sec       INTEGER,
+        -- comma-joined names of fields this server does not read
+        unknown_keys  TEXT,
+        UNIQUE(person, event_id)
+      );
+      CREATE INDEX IF NOT EXISTS collector_events_person_ts ON collector_events(person, ts);
     `);
     // The schema is unreleased, but a dev database from an earlier run of this
     // branch already exists on CT117 and an INSERT naming a missing column
@@ -1143,6 +1222,17 @@ export class People {
       .all() as Array<{ name: string }>;
     if (!pointCols.some((c) => c.name === 'trigger')) {
       this.db.exec('ALTER TABLE location_points ADD COLUMN trigger TEXT');
+    }
+    /*
+     * THE BURST COLUMN (drive-detection, 2026-11-30). Same shape as the
+     * trigger migration above, for the same reasons: ADD COLUMN only, metadata
+     * only, every existing row keeps NULL, the UNIQUE is untouched, and it is
+     * guarded on PRAGMA rather than on a swallowed exception. The
+     * `collector_events` table needs no migration: CREATE TABLE IF NOT EXISTS
+     * above is the whole of it on a live database.
+     */
+    if (!pointCols.some((c) => c.name === 'burst')) {
+      this.db.exec('ALTER TABLE location_points ADD COLUMN burst INTEGER');
     }
   }
 
@@ -1778,15 +1868,16 @@ export class People {
       // free instead of a duplicate trail.
       const res = this.db.prepare(
         `INSERT OR IGNORE INTO location_points
-           (person, ts, lat, lon, accuracy, speed, course, battery, place_id, source, trigger)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+           (person, ts, lat, lon, accuracy, speed, course, battery, place_id, source, trigger, burst)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
       ).run(p.person, ts, p.lat, p.lon, p.accuracy ?? null, p.speed ?? null,
         p.course ?? null, p.battery ?? null, placeId, p.source,
         /* OR IGNORE means a replayed point keeps the trigger it was first
            stored with. That is the right way round: the first delivery is the
            one that happened, and a re-send must not be able to rewrite
            provenance. */
-        typeof p.trigger === 'string' && p.trigger !== '' ? p.trigger : null);
+        typeof p.trigger === 'string' && p.trigger !== '' ? p.trigger : null,
+        typeof p.burst === 'number' && Number.isInteger(p.burst) && p.burst > 0 ? p.burst : null);
       /*
        * Derivation runs whether or not the row was new.
        *
@@ -2336,6 +2427,8 @@ export class People {
     if (!keepDays || keepDays <= 0) return { points: 0, visits: 0 };
     const cutoff = Date.now() - keepDays * 86_400_000;
     const points = this.db.prepare('DELETE FROM location_points WHERE ts < ?').run(cutoff).changes;
+    /* The decisions about a trail go when the trail goes. */
+    this.db.prepare('DELETE FROM collector_events WHERE ts < ?').run(cutoff);
     /*
      * Keyed on `left_ms`, never on `arrived_ms`, and that matters twice:
      *
@@ -2649,6 +2742,46 @@ export class People {
       b.triggers.sort((a, c) => c.count - a.count || a.trigger.localeCompare(c.trigger));
     }
     return { since_ms: since, people: Object.fromEntries(byPerson) };
+  }
+
+  /**
+   * Persist the collector's decision events. Idempotent per (person, event_id):
+   * the phone re-sends a batch it never saw the reply to, and a replay must
+   * write nothing twice. Returns how many rows are new.
+   *
+   * `device` is the credential's subject, from the ROUTE — never from the body.
+   */
+  recordCollectorEvents(person: string, device: string | null,
+    events: readonly CollectorEventWrite[], receivedMs = Date.now()): number {
+    if (!this.byKey.has(person) || events.length === 0) return 0;
+    const ins = this.db.prepare(
+      `INSERT OR IGNORE INTO collector_events
+         (person, device, event_id, ts, received_ms, kind, reason, burst, speed, accuracy,
+          lat, lon, radius, place, motion, motion_access, age_sec, unknown_keys)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+    );
+    const run = this.db.transaction((): number => {
+      let n = 0;
+      for (const e of events) {
+        n += ins.run(person, device, e.id, Math.round(e.ts_ms), receivedMs, e.kind, e.reason,
+          e.burst, e.speed, e.accuracy, e.lat, e.lon, e.radius, e.place, e.motion,
+          e.motion_access, e.age_sec,
+          e.unknown_keys.length > 0 ? e.unknown_keys.join(',') : null).changes;
+      }
+      return n;
+    });
+    return run();
+  }
+
+  /**
+   * One person's decision events in [fromMs, toMs] on the PHONE's clock,
+   * oldest first. READ-ONLY; for diagnostics and tests. The question it
+   * answers is "why didn't a burst start at T": ask for T ± a few minutes.
+   */
+  collectorEvents(person: string, fromMs: number, toMs: number): CollectorEventRow[] {
+    return this.db.prepare(
+      `SELECT * FROM collector_events WHERE person=? AND ts BETWEEN ? AND ? ORDER BY ts, id`,
+    ).all(person, fromMs, toMs) as CollectorEventRow[];
   }
 
   stats(): { points: number; visits: number; oldest_ms: number | null; backfilled: boolean } {

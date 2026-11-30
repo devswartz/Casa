@@ -10,7 +10,9 @@ import type { Chat } from './chat.js';
 import { frigate, jellyfin, prometheus, proxyBytes, proxyRange, proxyStream, sure } from './upstreams.js';
 import { footageDay, footageDays, knownCamera, previewUrl, validDay } from './footage.js';
 import { PANEL_SURFACE, labDetail, labOverview, panelNeedsProm, type LabContext } from './lab.js';
-import { DeviceEnvelopes, collectorReport, parseEnvelope } from './collector.js';
+import {
+  DeviceEnvelopes, burstIdOf, collectorReport, parseEnvelope, parseEvents,
+} from './collector.js';
 import { moneyOverview } from './money.js';
 import { appDetail, appsAvailable, appsOverview } from './apps.js';
 import { signedPath, signedUrl, verify } from './sign.js';
@@ -1696,12 +1698,21 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
     // `{points:[...]}` is what the app will send after a period offline; a
     // bare point is the convenient shape for a single live fix and for a
     // one-line curl during the native build.
-    const raw: any[] | null = Array.isArray(body.points)
+    const given: any[] | null = Array.isArray(body.points)
       ? body.points
       : (body && typeof body === 'object' && body.lat !== undefined ? [body] : null);
-    if (!raw || raw.length === 0) {
+    /*
+     * A batch may now carry ONLY decision events (drive-detection,
+     * 2026-11-30): a drive whose burst never started can have no new points
+     * at all, and its refusals are exactly what has to arrive. Everything
+     * else about the 400 is unchanged — no points AND no events is still a
+     * malformed body, so an older client sees byte-identical behaviour.
+     */
+    const hasEvents = Array.isArray(body.events) && body.events.length > 0;
+    if ((!given || given.length === 0) && !hasEvents) {
       return reply.code(400).send({ error: 'points[] or a single point with lat and lon is required' });
     }
+    const raw: any[] = given ?? [];
     if (raw.length > INGEST_MAX_POINTS) {
       // 413 rather than a silent truncation: the app has to know the batch did
       // not land, or it will drop the tail of a day's trail and never retry.
@@ -1771,6 +1782,9 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
            trigger changes what gets kept, the measurement is perturbing the
            thing it is measuring. */
         trigger: ingestTrigger(pt?.trigger),
+        /* Which burst captured it, epoch seconds. Provenance, like trigger:
+           not part of plausibility, the throttle, or anything downstream. */
+        burst: burstIdOf(pt?.burst),
       });
       // Only a point that is now IN the store becomes the next predecessor.
       // A throttled fix is a real reading that was simply not worth a row, so
@@ -1823,6 +1837,33 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
       envelopes.note(me.key, scoped ? p.sub : p.device ?? null, parseEnvelope(body.device), now);
     } catch { /* unreachable by construction; see src/collector.ts rule 2 */ }
     /*
+     * AND THE DECISIONS, PERSISTED — also after the points, for the same
+     * reason. Unlike the envelope these are kept in `collector_events`, because
+     * the question they answer ("why did no burst start at 15:32?") is asked
+     * the next morning, not within the hour. Keyed by the credential like the
+     * envelope; held to the same clock bounds as a point. A batch with no
+     * `events` key gets no `events` key back, so an older client's response is
+     * unchanged.
+     */
+    let eventsOut: { received: number; stored: number; refused: number } | null = null;
+    if (body.events !== undefined) {
+      try {
+        const parsed = parseEvents(body.events, now, FUTURE_TOLERANCE_MS, INGEST_PAST_MS);
+        const stored = people.recordCollectorEvents(
+          me.key, scoped ? p.sub : p.device ?? null, parsed.events, now);
+        eventsOut = {
+          received: Array.isArray(body.events) ? body.events.length : 0,
+          stored,
+          refused: parsed.refused + parsed.truncated,
+        };
+      } catch (err) {
+        /* A diagnostic must never cost a point — but it must not vanish
+           either. Logged, and the response says nothing was stored. */
+        req.log.warn({ err: String(err) }, 'collector events not recorded');
+        eventsOut = { received: Array.isArray(body.events) ? body.events.length : 0, stored: 0, refused: 0 };
+      }
+    }
+    /*
      * Routine ingest is NOT audited.
      *
      * A phone reporting every few minutes is roughly five hundred rows a day,
@@ -1849,7 +1890,9 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
         reason: `${refused} of ${results.length} points refused`,
       });
     }
-    return { person: me.key, received: results.length, stored, refused, results };
+    return eventsOut === null
+      ? { person: me.key, received: results.length, stored, refused, results }
+      : { person: me.key, received: results.length, stored, refused, results, events: eventsOut };
   });
 
   // -------------------------------------------------------------- tiles ----

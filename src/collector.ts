@@ -74,6 +74,27 @@ export const ENVELOPE_KEYS = [
    * absorbed by a field that was quietly waiting for it. There is a test.
    */
   'network', 'network_known', 'network_at_place',
+  /*
+   * Added with drive detection (branch drive-detection, 2026-11-30). Every one
+   * is diagnostic, like the rest: the burst DECISIONS themselves arrive as
+   * `events` beside the points and are persisted (see `parseEvents` below and
+   * `collector_events` in src/people.ts); these say what state the machinery
+   * was in when the batch was posted.
+   *
+   *   motion            CoreMotion ACCESS, as the phone names it:
+   *                     authorized / denied / restricted / notDetermined /
+   *                     unavailable. Not `authorized` means motion was not a
+   *                     decision input and the phone ran the pre-motion rule —
+   *                     which is exactly the fact that has to be visible.
+   *   motion_activity   the activity in effect at the last reading.
+   *   departure         whether the dynamic departure geofence is armed.
+   *   departure_radius  its radius in metres.
+   *   regions           how many geofence conditions are being watched (of 20).
+   *   events_queued     decision events still waiting on the phone.
+   *   events_dropped    decision events the phone ever had to trim.
+   */
+  'motion', 'motion_activity', 'departure', 'departure_radius', 'regions',
+  'events_queued', 'events_dropped',
 ] as const;
 
 export interface DeviceEnvelope {
@@ -123,6 +144,15 @@ export interface DeviceEnvelope {
    * itself: see the note on ENVELOPE_KEYS. casa never learns which network.
    */
   network_at_place: boolean | null;
+  /** CoreMotion access on the phone. Kept as itself, like `network`. */
+  motion: string | null;
+  motion_activity: string | null;
+  /** Whether a departure geofence is armed. Tri-state. */
+  departure: boolean | null;
+  departure_radius: number | null;
+  regions: number | null;
+  events_queued: number | null;
+  events_dropped: number | null;
   /** Keys this build does not know, by name. Bounded; see rule 3 above. */
   unknown_keys: string[];
 }
@@ -199,8 +229,141 @@ export function parseEnvelope(raw: unknown): DeviceEnvelope | null {
     network: str(o.network),
     network_known: bool(o.network_known),
     network_at_place: bool(o.network_at_place),
+    motion: str(o.motion),
+    motion_activity: str(o.motion_activity),
+    departure: bool(o.departure),
+    departure_radius: count(o.departure_radius),
+    regions: count(o.regions),
+    events_queued: count(o.events_queued),
+    events_dropped: count(o.events_dropped),
     unknown_keys: unknown,
   };
+}
+
+/* ------------------------------------------------------- decision events ---
+ *
+ * WHY A BURST DID OR DID NOT START, AND WHY IT ENDED — PERSISTED.
+ *
+ * Added 2026-11-30 after a day on which bursts failed to start on three of
+ * five drives and nothing on the server could say why: the envelope above is
+ * a snapshot of the machinery at the moment a batch is posted, and it lives in
+ * memory. These are the decisions themselves, one row each, kept in
+ * `collector_events` (src/people.ts) so the next drive's analysis is a query.
+ *
+ * Same rules as the envelope, and for the same reasons:
+ *  - DIAGNOSTIC ONLY. Nothing reads these to authorize, accept or derive
+ *    anything. They are the phone's account of itself.
+ *  - A GARBAGE EVENT COSTS NOTHING BUT ITSELF. `parseEvents` cannot throw, and
+ *    the route calls it after every point has been offered to the store.
+ *  - UNKNOWN KEYS ARE KEPT BY NAME, per row, so a field a newer build invents
+ *    shows up as itself instead of vanishing.
+ *  - THERE IS NO FIELD FOR A NETWORK NAME, A BSSID OR A HASH. One that arrives
+ *    lands in `unknown_keys` as a visible surprise, exactly like the envelope.
+ */
+
+/** The event fields this server reads. Anything else is an unknown key. */
+export const EVENT_KEYS = [
+  'id', 'ts', 'kind', 'reason', 'burst', 'speed', 'accuracy', 'lat', 'lon',
+  'radius', 'place', 'motion', 'motion_access', 'age',
+] as const;
+
+/** At most this many events are read from one batch; the rest are counted. */
+export const MAX_EVENTS = 200;
+/** A reason can carry an error string from iOS; a little longer than MAX_STR. */
+const MAX_REASON = 120;
+
+export interface CollectorEventIn {
+  /** The phone's own id for the event, so a re-sent batch writes nothing twice. */
+  id: string;
+  /** Phone clock, epoch MILLISECONDS. */
+  ts_ms: number;
+  /** burst_start | burst_refused | burst_end | burst_error | burst_diag |
+   *  burst_paused | burst_resumed | edge | departure_armed |
+   *  departure_unarmed | location_error — or whatever a newer build sends,
+   *  kept as itself. */
+  kind: string;
+  reason: string | null;
+  /** The burst's id: its start in epoch SECONDS, as the points carry it. */
+  burst: number | null;
+  speed: number | null;
+  accuracy: number | null;
+  lat: number | null;
+  lon: number | null;
+  radius: number | null;
+  place: string | null;
+  motion: string | null;
+  motion_access: string | null;
+  age_sec: number | null;
+  unknown_keys: string[];
+}
+
+export interface ParsedEvents {
+  events: CollectorEventIn[];
+  /** Read but unusable — not an object, no id/kind/ts, a timestamp out of range. */
+  refused: number;
+  /** Past MAX_EVENTS. Counted, not read. */
+  truncated: number;
+}
+
+/** A finite number within bounds, or null. */
+const num = (v: unknown, lo = -Infinity, hi = Infinity): number | null => {
+  const n = typeof v === 'number' ? v : typeof v === 'string' && v.trim() !== '' ? Number(v) : NaN;
+  return Number.isFinite(n) && n >= lo && n <= hi ? n : null;
+};
+
+/** A burst id is epoch SECONDS on the wire; milliseconds are tolerated. */
+export const burstIdOf = (v: unknown): number | null => {
+  const n = count(v);
+  if (n === null || n === 0) return null;
+  return n < SECONDS_CEILING ? n : Math.round(n / 1000);
+};
+
+/**
+ * Read the `events` array of an ingest body. Never throws. `nowMs` and the two
+ * bounds are the route's, so an event is held to the same clock as a point.
+ */
+export function parseEvents(raw: unknown, nowMs: number, futureMs: number, pastMs: number): ParsedEvents {
+  const out: ParsedEvents = { events: [], refused: 0, truncated: 0 };
+  if (!Array.isArray(raw)) return out;
+  out.truncated = Math.max(0, raw.length - MAX_EVENTS);
+  const known = new Set<string>(EVENT_KEYS);
+  for (const e of raw.slice(0, MAX_EVENTS)) {
+    if (e === null || typeof e !== 'object' || Array.isArray(e)) { out.refused++; continue; }
+    const o = e as Record<string, unknown>;
+    const id = str(o.id);
+    const kind = str(o.kind);
+    const ts = stamp(o.ts);
+    if (!id || !kind || ts === null || ts > nowMs + futureMs || ts < nowMs - pastMs) {
+      out.refused++;
+      continue;
+    }
+    const unknown: string[] = [];
+    for (const k of Object.keys(o)) {
+      if (known.has(k)) continue;
+      if (unknown.length >= MAX_UNKNOWN) break;
+      unknown.push(k.slice(0, MAX_KEY));
+    }
+    const reason = typeof o.reason === 'string' && o.reason.trim() !== ''
+      ? o.reason.trim().slice(0, MAX_REASON) : null;
+    out.events.push({
+      id,
+      ts_ms: ts,
+      kind,
+      reason,
+      burst: burstIdOf(o.burst),
+      speed: num(o.speed, 0, 200),
+      accuracy: num(o.accuracy, 0, 100_000),
+      lat: num(o.lat, -90, 90),
+      lon: num(o.lon, -180, 180),
+      radius: num(o.radius, 0, 100_000),
+      place: str(o.place),
+      motion: str(o.motion),
+      motion_access: str(o.motion_access),
+      age_sec: count(o.age),
+      unknown_keys: unknown,
+    });
+  }
+  return out;
 }
 
 /** One phone's last word, with the time the SERVER received it. */
@@ -533,6 +696,19 @@ export function collectorReport(args: {
       }
       if (e.collector !== null && e.collector !== COLLECTOR_NAME) {
         notes.push(`Reported by ${e.collector}, not ${COLLECTOR_NAME}`);
+      }
+      /* Motion is the one drive-detection input the phone can be without, and
+         without it the phone quietly runs the older rule. Said in words; no
+         colour, because a household that declined the prompt is not broken. */
+      if (e.motion === 'denied' || e.motion === 'restricted') {
+        notes.push('Motion is off, so drives are detected from speed alone');
+      } else if (e.motion === 'unavailable') {
+        notes.push('This phone cannot report motion');
+      } else if (e.motion === 'notDetermined') {
+        notes.push('Motion has not been allowed yet');
+      }
+      if (e.events_dropped !== null && e.events_dropped > 0) {
+        notes.push(`${e.events_dropped} burst decision${e.events_dropped === 1 ? ' was' : 's were'} lost on the phone`);
       }
       if (e.unknown_keys.length > 0) {
         notes.push(`The app is sending ${e.unknown_keys.length} field${
