@@ -682,7 +682,7 @@ export class ClaudeHub {
    * prompt was recorded, the log says so right under it.
    */
   async send(row: SessionRow, o: { text: string; images?: ImageIn[]; files?: FileIn[]; by: string }): Promise<void> {
-    if (row.status === 'fault') throw new Error('this session stopped at a billing gate; start a new one');
+    if (row.status === 'fault') throw new Error('this session was stopped by the billing guard; start a new one');
     if (!this.online(row.runner)) throw new OfflineError(row.runner);
     const paths = await this.uploadFiles(row.runner, row.cwd, o.files ?? []);
     const { blocks, fids } = this.content(row.id, o.text, o.images ?? [], paths);

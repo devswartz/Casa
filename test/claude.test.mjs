@@ -242,7 +242,7 @@ test('FORCED FAULT relayed: the session is marked fault, audited, pushed, and re
   assert.match(h.store.get(row.id).fault, /^api_key_in_use: .*ANTHROPIC_API_KEY/);
   assert.ok(h.audits.some((a) => a.method === 'claude.fault' && a.decision === 'deny'));
   assert.match(h.push.sent.at(-1).aps.alert.title, /billing guard/);
-  await assert.rejects(() => h.hub.send(h.store.get(row.id), { text: 'again', by: 'devon' }), /billing gate/);
+  await assert.rejects(() => h.hub.send(h.store.get(row.id), { text: 'again', by: 'devon' }), /billing guard/);
   r.ws.close(); h.close();
 });
 

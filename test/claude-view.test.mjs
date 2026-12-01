@@ -90,6 +90,30 @@ test('TodoWrite becomes a checklist; Edit a diff; show_user an inline image; Rea
   assert.match(html, /the page/);
 });
 
+test('a call waiting on Devon is drawn once: placeholder above, the card below', () => {
+  const events = ev([
+    { k: 'tool', id: 'tu1', name: 'Bash', input: { command: 'make deploy' } },
+    { k: 'ask', rid: 'r1', tool: 'Bash', input: { command: 'make deploy' }, tool_use_id: 'tu1' },
+  ]);
+  const html = logHtml(events);
+  assert.match(html, /ctool wait/);
+  assert.match(html, /waiting for you/);
+  assert.doesNotMatch(html, /make deploy/, 'the command lives in the approval card only');
+  const after = logHtml(ev([...events.map((x) => x.e), { k: 'answered', rid: 'r1', behavior: 'allow' }, { k: 'result', id: 'tu1', text: 'ok' }]));
+  assert.match(after, /<code>make deploy<\/code>/);
+});
+
+test('a call a later turn passed by reads "did not finish", never "running…" forever', () => {
+  const html = logHtml(ev([
+    { k: 'tool', id: 'x', name: 'Bash', input: { command: 'sleep 99' } },
+    { k: 'status', status: 'lost' },
+    { k: 'user', text: 'carry on' },
+    { k: 'tool', id: 'y', name: 'Bash', input: { command: 'ls' } },
+  ]));
+  assert.equal((html.match(/did not finish/g) || []).length, 1);
+  assert.equal((html.match(/running…/g) || []).length, 1, 'the call still in flight is still running');
+});
+
 test('HTML a session shows is sandboxed without same-origin', () => {
   const html = mediaHtml({ name: 'r.html', mime: 'text/html', size: 1, url: '/u' });
   assert.match(html, /<iframe src="\/u" sandbox="allow-scripts"/);

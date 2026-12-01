@@ -258,6 +258,7 @@ export class RunnerSession {
       title: opts.title ?? null, reason: opts.decisionReason ?? null,
       blockedPath: opts.blockedPath ?? null, canAlways: Array.isArray(opts.suggestions) && opts.suggestions.length > 0,
       parent: opts.agentID ?? null,
+      tool_use_id: opts.toolUseID ?? null,
     };
     return new Promise((resolveAsk) => {
       this.asks.set(rid, { resolve: resolveAsk, tool: name, input, suggestions: opts.suggestions ?? [], ask });

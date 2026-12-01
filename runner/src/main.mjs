@@ -44,7 +44,11 @@ const sdk = await import('@anthropic-ai/claude-agent-sdk');
 const { z } = await import('zod');
 const require = createRequire(import.meta.url);
 let sdkVersion = null;
-try { sdkVersion = require('@anthropic-ai/claude-agent-sdk/package.json').version; } catch { /* exports may hide it */ }
+// The package's `exports` hide package.json, so find it beside the entry point.
+try {
+  const { dirname, join } = await import('node:path');
+  sdkVersion = JSON.parse(readFileSync(join(dirname(require.resolve('@anthropic-ai/claude-agent-sdk')), 'package.json'), 'utf8')).version;
+} catch { /* shown as unknown on the page */ }
 
 let runner;
 const link = new Link({ url: config.casa, runnerId: config.runner, secret, hello: () => runner.hello() });

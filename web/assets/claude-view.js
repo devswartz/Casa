@@ -168,6 +168,7 @@ function oneLine(name, input) {
 
 function outputHtml(res, open = false) {
   if (!res) return '<div class="tpend">running…</div>';
+  if (res.stopped) return '<div class="tpend">did not finish</div>';
   const imgs = (res.files_meta || []).filter(Boolean).map((f) => mediaHtml(f)).join('');
   const text = String(res.text || '').trim();
   if (!text && !imgs) return '';
@@ -214,13 +215,18 @@ function toolBody(name, input, res, children) {
   }
 }
 
-function toolCard(t, res, children) {
+function toolCard(t, res, children, asked) {
+  // A call waiting on Devon is drawn once, in the approval card below the
+  // transcript; here it is only a one-line placeholder that says so.
+  if (asked && !res) {
+    return `<div class="ctool wait" data-key="t-${esc(t.id)}"><div class="thd">${svg(TOOL_ICON[t.name] || 'deployed_code')}<b>${esc(t.name)}</b><s>waiting for you</s><i class="tdot"></i></div></div>`;
+  }
   const name = t.name || 'tool';
   const pretty = name.startsWith('mcp__') ? name.split('__').slice(1).join(' · ') : name;
   const title = name === 'Task' || name === 'Agent' ? `Subagent${t.input?.subagent_type ? ` · ${t.input.subagent_type}` : ''}`
     : name === 'TodoWrite' ? 'Updated the plan' : name === 'ExitPlanMode' ? 'Plan' : pretty;
   const sub = name === 'Task' || name === 'Agent' ? t.input?.description : oneLine(name, t.input);
-  const state = !res ? 'run' : res.error ? 'bad' : 'ok';
+  const state = !res ? (asked === false ? 'bad' : 'run') : res.stopped ? 'idle' : res.error ? 'bad' : 'ok';
   return `<div class="ctool ${state}" data-key="t-${esc(t.id)}"><div class="thd">${svg(TOOL_ICON[name] || 'deployed_code')}<b>${esc(title)}</b>${sub ? `<s>${esc(sub)}</s>` : ''}<i class="tdot"></i></div>${toolBody(name, t.input, res, children)}</div>`;
 }
 
@@ -234,7 +240,10 @@ export function buildLog(events) {
   const results = new Map();
   const kids = new Map();
   let todos = null;
+  const asked = new Map();     // tool_use_id -> true while waiting, false once answered
   for (const { e } of events) {
+    if (e.k === 'ask' && e.tool_use_id) asked.set(e.tool_use_id, e.rid);
+    if (e.k === 'answered') for (const [id, rid] of asked) if (rid === e.rid) asked.set(id, null);
     if (e.k === 'tool') { tools.set(e.id, e); if (e.name === 'TodoWrite') todos = e.input?.todos ?? todos; }
     if (e.k === 'result') results.set(e.id, e);
   }
@@ -246,7 +255,18 @@ export function buildLog(events) {
     if (parent) { if (!kids.has(parent)) kids.set(parent, []); kids.get(parent).push(ev); continue; }
     top.push(ev);
   }
-  return { top, tools, results, kids, todos };
+  // A call with no result that a LATER turn, prompt or stop has passed by
+  // never finished (interrupted, denied, or lost to a runner restart). Saying
+  // "running…" forever would be a confident lie.
+  const stale = new Set();
+  const pos = new Map(events.map((x, i) => [x.e.k === 'tool' ? x.e.id : null, i]));
+  const ends = events.map((x, i) => ((x.e.k === 'turn' || x.e.k === 'user' || (x.e.k === 'status' && ['lost', 'error', 'fault', 'done'].includes(x.e.status))) ? i : -1)).filter((i) => i >= 0);
+  for (const [id, t] of tools) {
+    if (results.has(id)) continue;
+    const at = pos.get(id);
+    if (ends.some((i) => i > at)) stale.add(t.id);
+  }
+  return { top, tools, results, kids, todos, asked, stale };
 }
 
 function itemHtml(ev, log, now) {
@@ -262,7 +282,9 @@ function itemHtml(ev, log, now) {
     case 'tool': {
       if (e.name === 'mcp__casa__show_user') return '';
       const children = (log.kids.get(e.id) || []).map((c) => itemHtml(c, log, now)).filter(Boolean);
-      return toolCard(e, log.results.get(e.id), children);
+      const a = log.asked.get(e.id);
+      if (log.stale.has(e.id)) return toolCard(e, { text: '', stopped: true }, children);
+      return toolCard(e, log.results.get(e.id), children, typeof a === 'string' ? true : undefined);
     }
     case 'show': return `<div class="cshow">${mediaHtml(e.file, e.caption)}</div>`;
     case 'answered':
@@ -374,7 +396,7 @@ export function listHtml(ov, ext = {}, now = Date.now()) {
   const running = sessions.filter((s) => ['running', 'starting'].includes(s.status)).length;
   const faulted = (ov.runners || []).filter((r) => r.fault).length + sessions.filter((s) => s.status === 'fault').length;
   const offline = (ov.runners || []).filter((r) => !r.online).length;
-  const head = faulted ? ['bad', `${faulted} billing-gate fault${faulted === 1 ? '' : 's'}`]
+  const head = faulted ? ['bad', `${faulted} billing-guard fault${faulted === 1 ? '' : 's'}`]
     : waiting ? ['warn', `${waiting} waiting for you`]
     : running ? ['ok', `${running} running`]
     : offline === (ov.runners || []).length ? ['bad', 'No runner is online']
