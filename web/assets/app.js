@@ -6,24 +6,24 @@
  * it renders whatever /api/v1/rooms returns, so the curated list and the
  * policy decide what exists, never this file.
  */
-import './shell.js?v=23';   // desktop sidebar furniture, keyboard, service worker — see shell.js
-import { hueOf, svg } from './icons.js?v=23';
-import { labDetailHtml, labOverviewHtml } from './lab-view.js?v=23';
-import { cameraDetailHtml, camerasHtml, liveHtml, olderHtml, playerHtml } from './cameras-view.js?v=23';
-import { SPEEDS, clockOf } from './timeline-view.js?v=23';
-import { moneyCategoryHtml, moneyHtml, moneyLockedHtml } from './money-view.js?v=23';
-import { appDetailHtml, appsHtml } from './apps-view.js?v=23';
-import { detailHtml } from './thing-view.js?v=23';
-import { createMapTab, standDownIfRevoked } from './map-view.js?v=23';
+import './shell.js?v=24';   // desktop sidebar furniture, keyboard, service worker — see shell.js
+import { hueOf, svg } from './icons.js?v=24';
+import { labDetailHtml, labOverviewHtml } from './lab-view.js?v=24';
+import { cameraDetailHtml, camerasHtml, liveHtml, olderHtml, playerHtml } from './cameras-view.js?v=24';
+import { SPEEDS, clockOf } from './timeline-view.js?v=24';
+import { moneyCategoryHtml, moneyHtml, moneyLockedHtml } from './money-view.js?v=24';
+import { appDetailHtml, appsHtml } from './apps-view.js?v=24';
+import { detailHtml } from './thing-view.js?v=24';
+import { createMapTab, standDownIfRevoked } from './map-view.js?v=24';
 import {
   ago, askHtml, attachVerdict, composerHtml, isHeic, extComposer, extHeadHtml, extViewState, latestTodos, limitNote, listHtml, logHtml, machineName, md, mergeSessions,
   newHtml, sessionHeadHtml, todoHtml,
-} from './claude-view.js?v=23';
-import { archivedHtml, handoffDocHtml, handoffSheetHtml, handoffTarget, movedHtml, selectBarHtml } from './handoff-view.js?v=23';
-import { defaultsHtml, teamPanelHtml, workerBarHtml, workerHeadHtml } from './team-view.js?v=23';
-import { followDom } from './claude-scroll.js?v=23';
-import { goBack, goTo, replaceWith } from './claude-nav.js?v=23';
-import { meterHtml, settingsHtml, usageHtml } from './usage-view.js?v=23';
+} from './claude-view.js?v=24';
+import { archivedHtml, handoffDocHtml, handoffSheetHtml, handoffTarget, movedHtml, selectBarHtml } from './handoff-view.js?v=24';
+import { defaultsHtml, teamPanelHtml, workerBarHtml, workerHeadHtml } from './team-view.js?v=24';
+import { followDom } from './claude-scroll.js?v=24';
+import { goBack, goTo, replaceWith } from './claude-nav.js?v=24';
+import { meterHtml, settingsHtml, usageHtml } from './usage-view.js?v=24';
 
 const S = { me: null, data: null, states: new Map(), ws: null, view: 'home', route: 'home' };
 

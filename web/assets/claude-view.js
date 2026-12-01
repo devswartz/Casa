@@ -9,11 +9,11 @@
  * a live checklist pinned above the conversation, subagents as one folded
  * group with their own steps inside, ExitPlanMode as a plan to approve.
  */
-import { svg } from './icons.js?v=23';
-import { esc } from './parts.js?v=23';
-import { chipUsageHtml, popoverUsageRows } from './usage-view.js?v=23';
-import { teamCardHtml, teamEventHtml, teamToolLine, teamsOf } from './team-view.js?v=23';
-import { handoffCardHtml } from './handoff-view.js?v=23';
+import { svg } from './icons.js?v=24';
+import { esc } from './parts.js?v=24';
+import { chipUsageHtml, popoverUsageRows } from './usage-view.js?v=24';
+import { teamCardHtml, teamEventHtml, teamToolLine, teamsOf } from './team-view.js?v=24';
+import { handoffCardHtml } from './handoff-view.js?v=24';
 
 export const MODES = [
   ['default', 'Ask'], ['acceptEdits', 'Accept edits'], ['plan', 'Plan'], ['bypassPermissions', 'Bypass'],
@@ -660,10 +660,13 @@ export function listHtml(ov, ext = {}, now = Date.now(), closed = {}, ui = {}) {
   const items = applyFilter(mergeSessions(ov, ext, now), filter);
   // Teams first: one pinned card per manager, its workers folded under it.
   const teams = teamsOf(sessions).sort((a, b) => (b.manager.last_activity || 0) - (a.manager.last_activity || 0));
+  // Two live managers on one project: the older keeps the plain name, the next are "· 2", "· 3".
+  const rank = (m) => teams.filter((x) => x.manager.runner === m.runner && x.manager.project === m.project && (x.manager.created_at || 0) < (m.created_at || 0)).length + 1;
   const teamsBody = teams.map((t) => {
     const r = runnerOf(ov, t.manager.runner);
     return teamCardHtml(t, {
       open: !!ui.teams?.[t.manager.id],
+      suffix: rank(t.manager) > 1 ? `· ${rank(t.manager)}` : '',
       badge: QUIET.has(t.manager.status) ? '' : badge(t.manager.status, !!r?.online),
       when: `<span>${esc(whenLabel(t.manager.last_activity || t.manager.created_at || 0, now))}</span>`,
       where: multi ? `<span>${esc(machineOf(ov, t.manager.runner))}</span>` : '',

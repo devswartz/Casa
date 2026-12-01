@@ -119,3 +119,8 @@
 .crow.cwk .crow-s > span::before{content:none}
 .cwof span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .cwof > .cbadge{flex:none}
+/* Manager card: the project name is the title; one quiet status line under it. */
+.cmgr-n{font-size:16px;font-weight:700;letter-spacing:-.01em}
+.cmgr-n s{text-decoration:none;color:var(--mute);font-weight:600;margin-left:6px}
+.cteam > .crow.cmgr .crow-s{padding-left:30px}
+.crow-s .cneed{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;color:hsl(38 95% 68%);font-weight:700}

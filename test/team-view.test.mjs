@@ -168,3 +168,27 @@ test('usage: workers by model, with the managers\' reasons', () => {
   assert.match(workersByModelHtml([]), /No manager has started a worker/);
   assert.equal(workersByModelHtml(undefined), '');
 });
+
+test('manager card: project name as title, no chip, no seed prompt; needs-you first, else summary', () => {
+  const seed = 'You are this project\'s manager. Read docs';
+  const m = { ...MGR, title: 'proj' };
+  const html = teamCardHtml({ manager: m, members: [w('w-1', { team_state: 'done' }), w('w-2', { team_state: 'stopped' })] }, {});
+  assert.match(html, /<b class="cmgr-n">proj<\/b>/);
+  assert.doesNotMatch(html, /cproj/);
+  assert.doesNotMatch(html, new RegExp(seed.slice(0, 20)));
+  assert.match(html, /1 done · 1 stopped/);
+  assert.doesNotMatch(html, /cneed/);
+  assert.equal(teamCardHtml({ manager: m, members: [] }, {}).includes('No workers yet'), true);
+  const need = teamCardHtml({ manager: { ...m, pending: 1 }, members: [w('w-1')] }, {});
+  assert.match(need, /class="cneed">Needs your answer/);
+  assert.match(need, /class="cteam wait"/);
+  assert.doesNotMatch(need, /csum/);
+  assert.match(teamCardHtml({ manager: m, members: [] }, { suffix: '· 2' }), /proj<s>· 2<\/s>/);
+});
+
+test('two live managers on one project: the newer is numbered', () => {
+  const ov = { ...OV, sessions: [MGR, { ...MGR, id: 'm-9', root_id: 'm-9', created_at: NOW - 1000 }] };
+  const html = listHtml(ov, {}, NOW, {}, {});
+  assert.match(html, /Ship the thing<s>· 2<\/s>/);
+  assert.equal((html.match(/<s>· 2<\/s>/g) || []).length, 1);
+});

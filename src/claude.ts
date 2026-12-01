@@ -115,6 +115,7 @@ export interface SessionRow {
   team_state: string | null; team_wait: number; report: string | null; rotated_to: string | null;
   /** 1 once Devon CHOSE this session's mode (picker, or a start that differs from the default). */
   mode_pinned?: number;
+  title_custom?: number;
 }
 
 export type TeamRole = 'manager' | 'worker' | 'deploy';
@@ -136,6 +137,8 @@ const TEAM_COLUMNS: [string, string][] = [
   ['team_wait', 'INTEGER NOT NULL DEFAULT 0'], ['report', 'TEXT'], ['rotated_to', 'TEXT'],
   // Hand off (src/handoff.ts): the session it moved to.
   ['moved_to', 'TEXT'],
+  // 1 once Devon renamed a manager: until then a manager shows its PROJECT NAME, not its first prompt.
+  ['title_custom', 'INTEGER NOT NULL DEFAULT 0'],
 ];
 
 export interface EventRow { seq: number; ts: number; e: Record<string, unknown> }
@@ -301,18 +304,18 @@ export class ClaudeStore {
   }
 
   get(id: string): SessionRow | null {
-    return (this.db.prepare(`SELECT s.*, (SELECT COUNT(*) FROM claude_pending p WHERE p.session_id = s.id) AS pending
+    return (this.db.prepare(`SELECT s.*, CASE WHEN s.role = 'manager' AND s.parent_id IS NULL AND s.title_custom = 0 THEN s.project ELSE s.title END AS title, (SELECT COUNT(*) FROM claude_pending p WHERE p.session_id = s.id) AS pending
       FROM claude_sessions s WHERE s.id = ?`).get(id) as SessionRow | undefined) ?? null;
   }
 
   list(limit = 200): SessionRow[] {
-    return this.db.prepare(`SELECT s.*, (SELECT COUNT(*) FROM claude_pending p WHERE p.session_id = s.id) AS pending
+    return this.db.prepare(`SELECT s.*, CASE WHEN s.role = 'manager' AND s.parent_id IS NULL AND s.title_custom = 0 THEN s.project ELSE s.title END AS title, (SELECT COUNT(*) FROM claude_pending p WHERE p.session_id = s.id) AS pending
       FROM claude_sessions s WHERE archived = 0 ORDER BY last_activity DESC LIMIT ?`).all(limit) as SessionRow[];
   }
 
   /** Archived sessions (the list's Archived filter), newest first. Writers are bookkeeping, not history. */
   archivedList(limit = 200): SessionRow[] {
-    return this.db.prepare(`SELECT s.*, 0 AS pending FROM claude_sessions s WHERE archived = 1 AND kind != 'handoff_writer'
+    return this.db.prepare(`SELECT s.*, CASE WHEN s.role = 'manager' AND s.parent_id IS NULL AND s.title_custom = 0 THEN s.project ELSE s.title END AS title, 0 AS pending FROM claude_sessions s WHERE archived = 1 AND kind != 'handoff_writer'
       AND parent_id IS NULL ORDER BY last_activity DESC LIMIT ?`).all(limit) as SessionRow[];
   }
 
@@ -683,7 +686,7 @@ export class ClaudeHub {
         id: sid, runner: old.runner, account: old.account, machine: old.machine, project: old.project, cwd: old.cwd,
         title: old.title, status: 'starting', mode: old.mode, model: old.model, owner: old.owner, created_at: now, last_activity: now,
         fault: null, detail: null, tokens_in: 0, tokens_out: 0, origin: 'casa', api_key_source: null, archived: 0,
-        role: 'manager', root_id: sid, ask_deploy: old.ask_deploy, team_state: 'working',
+        role: 'manager', root_id: sid, ask_deploy: old.ask_deploy, team_state: 'working', title_custom: old.title_custom ?? 0,
       });
       this.store.db.prepare('UPDATE claude_sessions SET parent_id = ? WHERE parent_id = ?').run(sid, old.id);
       this.store.db.prepare('UPDATE claude_sessions SET root_id = ? WHERE root_id = ? AND id != ?').run(sid, old.id, old.id);

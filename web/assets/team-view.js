@@ -12,9 +12,9 @@
  *     deploy" toggle and the team's total;
  *   - a worker's view is read-only: no composer, one Stop button.
  */
-import { svg } from './icons.js?v=23';
-import { esc } from './parts.js?v=23';
-import { ktok, wu as wu0 } from './usage-view.js?v=23';
+import { svg } from './icons.js?v=24';
+import { esc } from './parts.js?v=24';
+import { ktok, wu as wu0 } from './usage-view.js?v=24';
 
 /** Weighted use; a small non-zero amount must not read as zero. */
 const wu = (x) => (x != null && x > 0 && x < 0.01 ? '&lt;0.01' : wu0(x)); // HTML: it is inserted as markup
@@ -88,9 +88,11 @@ const parseScope = (s) => { if (Array.isArray(s)) return s; try { return JSON.pa
  * the row's own badge and time markup, from claude-view (so the list keeps one
  * look). Workers fold under it in tree order; a tap opens one read-only.
  */
-export function teamCardHtml({ manager, members }, { open = false, badge = '', when = '', where = '' } = {}) {
+export function teamCardHtml({ manager, members }, { open = false, badge = '', when = '', where = '', suffix = '' } = {}) {
   const c = summarize(members);
-  const tone = c.waiting ? 'wait' : c.failed ? 'bad' : c.working ? 'run' : '';
+  // What needs Devon comes first; the team summary is the quiet default. The seed prompt never shows here.
+  const need = manager.pending > 0 ? (manager.pending === 1 ? 'Needs your answer' : `${manager.pending} need your answer`) : '';
+  const tone = need || c.waiting ? 'wait' : c.failed ? 'bad' : c.working ? 'run' : '';
   const rows = open ? treeOrder(manager.id, members).map(({ m, d }) => {
     const st = stateOf(m);
     return `<button class="crow cwk ${esc(st)}" data-sid="${esc(m.id)}" type="button" style="--d:${d - 1}">
@@ -99,8 +101,8 @@ export function teamCardHtml({ manager, members }, { open = false, badge = '', w
   }).join('') : '';
   return `<div class="cteam${tone ? ` ${tone}` : ''}">
     <button class="crow cmgr ${esc(manager.status)}" data-sid="${esc(manager.id)}" type="button">
-      <span class="crow-t"><i class="cmgr-ic" title="Manager">${svg('account_tree')}</i><b>${esc(manager.title)}</b>${badge}</span>
-      <span class="crow-s"><span class="cproj">${esc(manager.project)}</span><span class="csum">${esc(summaryLine(c))}</span>${where}${when}${manager.pending ? `<em>${manager.pending} for you</em>` : ''}</span>
+      <span class="crow-t"><i class="cmgr-ic" title="Manager">${svg('account_tree')}</i><b class="cmgr-n">${esc(manager.title)}${suffix ? `<s>${esc(suffix)}</s>` : ''}</b>${badge}</span>
+      <span class="crow-s">${need ? `<span class="cneed">${esc(need)}</span>` : `<span class="csum">${esc(summaryLine(c))}</span>`}${where}${when}</span>
     </button>
     ${members.length ? `<button class="cfold" type="button" data-team-fold="${esc(manager.id)}" aria-expanded="${open}">${open ? 'Hide' : 'Show'} the team<s>${members.length}</s><i class="cchev">${svg('chevron_right')}</i></button>` : ''}
     ${open ? `<div class="cwks">${rows}</div>` : ''}

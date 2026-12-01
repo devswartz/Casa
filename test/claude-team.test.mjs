@@ -336,3 +336,24 @@ test('routes: workers are read-only (Stop aside), the deploy toggle, project def
   assert.ok(Array.isArray(usage.teams));
   r.ws.close(); await app.close(); close();
 });
+
+test('a manager is titled by its project, not its first prompt; a rename sticks; plain sessions and workers keep theirs', async () => {
+  const { hub, store, r, mgr, close } = await withManager();
+  assert.equal(store.get(mgr.id).title, 'proj');
+  assert.equal(store.list().find((s) => s.id === mgr.id).title, 'proj');
+  const plain = await hub.start({ runner: 'ct105', project: 'proj', text: 'fix the bug\nmore', owner: 'devon' }).catch(() => null);
+  if (plain) assert.equal(store.get(plain.id).title, 'fix the bug');
+  await r.acked(spawn(r, W1, { parent: mgr.id, title: 'Do a thing' }));
+  assert.equal(store.get(W1).title, 'Do a thing');
+  store.update(mgr.id, { title: 'My name', title_custom: 1 });
+  assert.equal(store.get(mgr.id).title, 'My name');
+  r.ws.close(); close();
+});
+
+test('push for a manager names the project, not the seed prompt', async () => {
+  const { push, r, mgr, close } = await withManager();
+  await r.acked(r.ev(mgr.id, { k: 'ask', rid: 'm9', tool: 'AskUserQuestion', input: { questions: [] } }));
+  await until(() => push.sent.length === 1);
+  assert.match(push.sent[0].aps.alert.body, /^proj — /);
+  r.ws.close(); close();
+});
