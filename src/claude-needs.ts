@@ -1,0 +1,146 @@
+/**
+ * "Needs you" on the Claude page (redesign chunk 2, Devon 2026-12-01).
+ *
+ * The overview carries `needs[]`: everything that is waiting on Devon, with
+ * its real text, so the page can show the question itself and let him answer
+ * in place instead of opening each project to find out.
+ *
+ *   question   a manager's AskUserQuestion (pending, answerable)
+ *   plan       a manager's ExitPlanMode (pending, answerable)
+ *   approval   a tool the manager wants to use (pending, answerable)
+ *   fault      a session stopped by a fault or an error, until Devon has seen it
+ *   team       a manager whose workers have all finished, until Devon has seen it
+ *
+ * Pending items come from claude_pending (the same rows the chat's approval
+ * card reads) and are answered through the existing
+ * POST /api/v1/claude/sessions/:id/answer. Fault and team items are cleared by
+ * `seen_at`: the hub stamps it when Devon focuses the session (and while he
+ * is looking at it), so an item is "unseen" while last_activity > seen_at.
+ * Workers never appear: they answer to their manager. Archived sessions and
+ * hidden projects never appear.
+ */
+import type Database from 'better-sqlite3';
+import { hiddenProjects } from './claude-archive.js';
+import { TEAM_ACTIVE, teamSummary, type SessionRow } from './claude.js';
+
+export type NeedKind = 'question' | 'plan' | 'approval' | 'fault' | 'team';
+
+export interface NeedAsk {
+  tool: string;
+  input: Record<string, unknown>;
+}
+
+export interface Need {
+  id: string;
+  kind: NeedKind;
+  sid: string;
+  runner: string;
+  machine: string;
+  project: string;
+  /** The session's title (a manager shows its project name). */
+  title: string;
+  at: number;
+  headline: string;
+  body: string;
+  /** Present for question, plan and approval: what the Answer button posts for. */
+  rid?: string;
+  ask?: NeedAsk;
+}
+
+/** Fault and team-finished cards drop off after this long even if never opened. */
+export const NEEDS_STALE_MS = 24 * 3_600_000;
+const KIND_ORDER: Record<NeedKind, number> = { question: 0, plan: 0, approval: 0, fault: 1, team: 2 };
+
+const clip = (v: unknown, n: number): string => {
+  const s = String(v ?? '').replace(/\s+/g, ' ').trim();
+  return s.length > n ? `${s.slice(0, n - 1)}…` : s;
+};
+const parse = (s: string | null): any => { try { return s ? JSON.parse(s) : null; } catch { return null; } };
+
+interface Pend { rid?: unknown; tool?: unknown; input?: any; ts?: number }
+
+/** One pending ask as a card: the real text, and just the input the Answer UI needs. */
+export function pendingNeed(row: SessionRow, p: Pend, at: number): Need | null {
+  const rid = String(p.rid ?? '');
+  if (!rid) return null;
+  const tool = String(p.tool ?? '');
+  const input = (p.input ?? {}) as Record<string, any>;
+  const base = { sid: row.id, runner: row.runner, machine: row.machine, project: row.project, title: row.title, at, rid };
+  if (tool === 'AskUserQuestion') {
+    const qs = (Array.isArray(input.questions) ? input.questions : []) as Record<string, any>[];
+    const first = qs[0] ?? {};
+    const opts = (Array.isArray(first.options) ? first.options : []) as { label?: unknown }[];
+    return {
+      ...base, id: `question:${row.id}:${rid}`, kind: 'question',
+      headline: clip(first.question, 160) || 'Claude has a question',
+      body: qs.length > 1 ? `${qs.length} questions` : opts.map((o) => clip(o.label, 40)).filter(Boolean).slice(0, 4).join(' · '),
+      ask: {
+        tool,
+        input: {
+          questions: qs.slice(0, 6).map((q) => ({
+            question: clip(q.question, 600), header: q.header ? clip(q.header, 60) : undefined, multiSelect: !!q.multiSelect,
+            options: (Array.isArray(q.options) ? q.options : []).slice(0, 8).map((o: any) => ({ label: clip(o.label, 120), description: o.description ? clip(o.description, 300) : undefined })),
+          })),
+        },
+      },
+    };
+  }
+  if (tool === 'ExitPlanMode') {
+    const plan = String(input.plan ?? '');
+    const lines = plan.split('\n').map((l) => l.replace(/^[#>*\-\s\d.]+/, '').trim()).filter(Boolean);
+    return {
+      ...base, id: `plan:${row.id}:${rid}`, kind: 'plan',
+      headline: clip(lines[0], 140) || 'Claude has a plan',
+      body: clip(lines.slice(1, 3).join(' · '), 220),
+      ask: { tool, input: { plan: plan.slice(0, 6000) } },
+    };
+  }
+  const what = typeof input.command === 'string' ? input.command
+    : typeof input.file_path === 'string' ? input.file_path
+    : typeof input.description === 'string' ? input.description : '';
+  return {
+    ...base, id: `approval:${row.id}:${rid}`, kind: 'approval',
+    headline: `Wants to use ${tool || 'a tool'}`,
+    body: clip(what, 220),
+    ask: { tool, input: { command: input.command ? clip(input.command, 1500) : undefined, file_path: input.file_path ? clip(input.file_path, 300) : undefined, description: input.description ? clip(input.description, 300) : undefined } },
+  };
+}
+
+/** Everything waiting on Devon, most urgent first (answerable, then faults, then finished teams). */
+export function needsView(db: Database.Database, now = Date.now()): Need[] {
+  const hidden = new Set(hiddenProjects(db).map((h) => `${h.runner}\u0000${h.project}`));
+  const rows = db.prepare(`SELECT s.*, CASE WHEN s.role = 'manager' AND s.parent_id IS NULL AND s.title_custom = 0 THEN s.project ELSE s.title END AS title
+    FROM claude_sessions s WHERE s.archived = 0 AND s.parent_id IS NULL AND s.kind != 'handoff_writer' AND s.moved_to IS NULL`).all() as SessionRow[];
+  const out: Need[] = [];
+  const pendQ = db.prepare('SELECT body, ts FROM claude_pending WHERE session_id = ? ORDER BY ts');
+  const teamQ = db.prepare('SELECT team_state, team_wait FROM claude_sessions WHERE root_id = ? AND parent_id IS NOT NULL');
+  for (const row of rows) {
+    if (hidden.has(`${row.runner}\u0000${row.project}`)) continue;
+    const seen = row.seen_at ?? 0;
+    for (const p of pendQ.all(row.id) as { body: string; ts: number }[]) {
+      const n = pendingNeed(row, parse(p.body) ?? {}, p.ts);
+      if (n) out.push(n);
+    }
+    const fresh = row.last_activity > seen && now - row.last_activity < NEEDS_STALE_MS;
+    if (!fresh) continue;
+    if (row.status === 'fault' || row.status === 'error') {
+      const why = String(row.fault ?? row.detail ?? '');
+      out.push({
+        id: `fault:${row.id}`, kind: 'fault', sid: row.id, runner: row.runner, machine: row.machine, project: row.project, title: row.title,
+        at: row.last_activity, headline: row.status === 'fault' ? 'Stopped by a fault' : 'Stopped with an error',
+        body: clip(why, 220) || 'Open the chat to see why.',
+      });
+    } else if (row.role === 'manager' && (row.status === 'idle' || row.status === 'done') && !pendQ.all(row.id).length) {
+      const members = teamQ.all(row.id) as Pick<SessionRow, 'team_state' | 'team_wait'>[];
+      if (!members.length || members.some((m) => (TEAM_ACTIVE as readonly string[]).includes(String(m.team_state)))) continue;
+      const c = teamSummary(members);
+      const bits = [c.done ? `${c.done} done` : '', c.failed ? `${c.failed} failed` : '', c.stopped ? `${c.stopped} stopped` : ''].filter(Boolean);
+      out.push({
+        id: `team:${row.id}`, kind: 'team', sid: row.id, runner: row.runner, machine: row.machine, project: row.project, title: row.title,
+        at: row.last_activity, headline: 'Team finished',
+        body: `${members.length} ${members.length === 1 ? 'worker' : 'workers'}: ${bits.join(' · ') || 'all finished'}`,
+      });
+    }
+  }
+  return out.sort((a, b) => KIND_ORDER[a.kind] - KIND_ORDER[b.kind] || b.at - a.at);
+}

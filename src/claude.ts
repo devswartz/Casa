@@ -40,6 +40,7 @@ import { UsageService, UsageStore } from './usage.js';
 import { Handoffs, type HandoffTimeouts } from './handoff.js';
 import { deletedIds, migrateArchive, withHiddenProjects } from './claude-archive.js';
 import { accountsView, ACCOUNT_STALE_MS } from './account-view.js';
+import { needsView } from './claude-needs.js';
 
 // ------------------------------------------------------------ runner auth ---
 
@@ -133,6 +134,8 @@ export interface SessionRow {
   /** 1 once Devon CHOSE this session's mode (picker, or a start that differs from the default). */
   mode_pinned?: number;
   title_custom?: number;
+  /** When Devon last focused this session (claude-needs.ts); fault and team-finished cards are unseen until then. */
+  seen_at?: number | null;
 }
 
 export type TeamRole = 'manager' | 'worker' | 'deploy';
@@ -237,6 +240,18 @@ export class ClaudeStore {
     for (const [n, t] of [['repo_url', 'TEXT'], ['repo_branch', 'TEXT'], ['repo_seen_at', 'INTEGER']]) if (!pc.has(n!)) this.db.exec(`ALTER TABLE claude_projects ADD COLUMN ${n} ${t}`);
     // Migration: hidden projects and deleted-session tombstones (src/claude-archive.ts).
     migrateArchive(this.db);
+    // Migration: when Devon last looked at a session (the Needs-you cards).
+    if (!new Set((this.db.prepare('PRAGMA table_info(claude_sessions)').all() as { name: string }[]).map((c) => c.name)).has('seen_at')) this.db.exec('ALTER TABLE claude_sessions ADD COLUMN seen_at INTEGER');
+  }
+
+  /** Stamps a session (and, for a worker, its top manager) as seen; true when anything changed. */
+  markSeen(id: string, now = Date.now()): boolean {
+    const r = this.db.prepare('SELECT id, root_id FROM claude_sessions WHERE id = ?').get(id) as { id: string; root_id: string | null } | undefined;
+    if (!r) return false;
+    const ids = [r.id, ...(r.root_id && r.root_id !== r.id ? [r.root_id] : [])];
+    let n = 0;
+    for (const x of ids) n += this.db.prepare('UPDATE claude_sessions SET seen_at = ? WHERE id = ? AND (seen_at IS NULL OR seen_at < ?)').run(now, x, now).changes;
+    return n > 0;
   }
 
   projectSettings(runner: string, project: string): ProjectSettings {
@@ -928,6 +943,8 @@ export class ClaudeHub {
   ingest(row: SessionRow, eid: string | null, ts: number, e: Record<string, unknown>): number {
     const seq = this.store.append(row.id, eid, ts, e);
     const patch: Partial<SessionRow> = { last_activity: ts };
+    // Devon is looking at this session: what it does now is already seen.
+    for (const p of this.phones) if (p.focus === row.id && p.visible && p.ws.readyState === 1) { patch.seen_at = ts; break; }
     const k = e.k;
     let notify: 'waiting' | 'done' | 'error' | 'fault' | null = null;
     let accountNote: Record<string, unknown> | null = null;
@@ -1037,7 +1054,10 @@ export class ClaudeHub {
     ws.on('message', (buf) => {
       try {
         const f = JSON.parse(String(buf));
-        if (f.type === 'focus') { p.focus = typeof f.sid === 'string' ? f.sid : null; p.visible = f.visible !== false; }
+        if (f.type === 'focus') {
+          p.focus = typeof f.sid === 'string' ? f.sid : null; p.visible = f.visible !== false;
+          if (p.focus && p.visible && this.store.markSeen(p.focus)) this.broadcastOverview();
+        }
       } catch { /* ignore */ }
     });
     const gone = () => this.phones.delete(p);
@@ -1101,6 +1121,7 @@ export class ClaudeHub {
         accounts: r.accounts.map((a) => ({ ...a, limits: limitsOf(a.name) })),
       })),
       accounts,
+      needs: needsView(this.store.db, now),
       account_stale_ms: ACCOUNT_STALE_MS,
       sessions: this.store.list(),
       projects: this.store.allProjectSettings(),
