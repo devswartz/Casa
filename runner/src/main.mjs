@@ -55,7 +55,7 @@ const link = new Link({ url: config.casa, runnerId: config.runner, secret, hello
 runner = new Runner({ config, sdk, z, link, readToken, parentEnv: process.env, sdkVersion });
 
 link.on('ready', () => console.log(`[runner] connected to casa as ${config.runner} (${config.account} on ${config.machine})`));
-link.on('down', () => console.log(`[runner] link down${link.lastError ? `: ${link.lastError}` : ''}; reconnecting`));
+link.on('down', (c) => console.log(`[runner] link down (close ${c?.code ?? '?'}${c?.reason ? ` ${c.reason}` : ''})${link.lastError ? `: ${link.lastError}` : ''}; reconnecting`));
 link.on('refused', (code) => console.error(`[runner] casa REFUSED this runner (HTTP ${code}). Check the runner id and secret on both sides.`));
 link.on('rejected', (why) => console.error(`[runner] casa rejected the hello: ${why}`));
 link.on('overflow', () => console.error('[runner] outbox full; the oldest undelivered event was dropped'));

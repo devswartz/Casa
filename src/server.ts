@@ -19,6 +19,7 @@ import { serveStatic } from './static.js';
 import { MapNudge, fanOut } from './nudge.js';
 import { ClaudeHub, ClaudeStore, authenticateRunner, claudeAvailableFor, parseRunners } from './claude.js';
 import { registerClaudeRoutes } from './claude-routes.js';
+import { heartbeat } from './heartbeat.js';
 
 const policy = loadPolicy();
 const users = loadUsers();
@@ -713,6 +714,13 @@ people.onChange((person) => nudge.touch(person));
 
 const claudeWss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 * 1024 });
 
+/* Both servers' sockets cross Cloudflare, which cuts an idle one (the runner
+   link dropped every ~125 s). See src/heartbeat.ts. */
+const stopHeartbeats = [
+  heartbeat(wss),
+  heartbeat(claudeWss, { onDead: () => app.log.warn('claude: a socket missed two pongs; terminated') }),
+];
+
 /** The Claude page's two sockets: runners dialling in, and the phone. */
 async function claudeUpgrade(request: any, socket: any, head: any, url: string): Promise<void> {
   const path = url.split('?')[0];
@@ -730,6 +738,7 @@ async function claudeUpgrade(request: any, socket: any, head: any, url: string):
     claudeWss.handleUpgrade(request, socket, head, (ws) => {
       audit.log({ user: `runner:${a.entry.id}`, role: 'runner', source: 'system', method: 'WS /api/v1/claude/runner', target: a.entry.account, decision: 'allow', params: { ip } });
       claude.attachRunner(ws, a.entry, ip);
+      ws.on('close', (code, reason) => app.log.info(`claude: runner ${a.entry.id} link closed (code ${code}${reason.length ? `, ${reason}` : ''})`));
     });
     return;
   }
@@ -798,6 +807,7 @@ const shutdown = async () => {
   app.log.info('shutting down');
   /* Before people.stop(): a flush firing into closing sockets is noise, and the
      browser's poll is the floor under all of this anyway. */
+  for (const stop of stopHeartbeats) stop();
   nudge.stop();
   people.stop();
   ha.stop();

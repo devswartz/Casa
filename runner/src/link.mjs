@@ -21,6 +21,16 @@ import WebSocket from 'ws';
 
 export const PROTOCOL = 1;
 
+/*
+ * Heartbeat. An idle link is cut on the proxy path (Cloudflare): on
+ * 2026-12-01 it dropped every ~125 s while no session ran. casa pings every
+ * 25 s too (src/heartbeat.ts); this side pings as well so a dead path is
+ * noticed from here — two unanswered pings and the socket is terminated,
+ * which runs the normal close-and-reconnect.
+ */
+export const HEARTBEAT_MS = 25_000;
+export const MISSED_LIMIT = 2;
+
 export function authHeader(runnerId, secret) {
   if (!/^[a-z0-9][a-z0-9-]{0,40}$/.test(runnerId)) throw new Error('runner id must be lowercase letters, digits and dashes');
   if (!secret || secret.length < 32) throw new Error('runner secret is missing or shorter than 32 characters');
@@ -35,6 +45,7 @@ export class Link extends EventEmitter {
    * @param {string} o.secret
    * @param {() => object} o.hello  builds the hello frame at each (re)connect
    * @param {number} [o.maxOutbox]
+   * @param {number} [o.heartbeatMs]
    * @param {typeof WebSocket} [o.WebSocketImpl]
    */
   constructor(o) {
@@ -55,8 +66,22 @@ export class Link extends EventEmitter {
     const WS = this.o.WebSocketImpl ?? WebSocket;
     const ws = new WS(this.o.url, { headers: { Authorization: authHeader(this.o.runnerId, this.o.secret) }, handshakeTimeout: 15_000 });
     this.ws = ws;
+    let missed = 0;
+    let beat = null;
+    const alive = () => { missed = 0; };
+    ws.on('pong', alive);
     ws.on('open', () => {
       this.backoff = 1000;
+      this.lastError = null; // a reason from an earlier connection would mislabel this one's close
+      beat = setInterval(() => {
+        if (missed >= MISSED_LIMIT) {
+          this.lastError = `no pong from casa for ${missed} heartbeats`;
+          ws.terminate();
+          return;
+        }
+        missed++;
+        try { ws.ping(); } catch { /* closing */ }
+      }, this.o.heartbeatMs ?? HEARTBEAT_MS);
       ws.send(JSON.stringify({ type: 'hello', v: PROTOCOL, ...this.o.hello() }));
     });
     ws.on('unexpected-response', (_req, res) => {
@@ -67,6 +92,7 @@ export class Link extends EventEmitter {
       this.backoff = Math.max(this.backoff, 60_000);
     });
     ws.on('message', (buf) => {
+      alive();
       let f;
       try { f = JSON.parse(String(buf)); } catch { return; }
       if (f.type === 'welcome') {
@@ -79,9 +105,11 @@ export class Link extends EventEmitter {
       if (f.type === 'reject') { this.lastError = `casa rejected hello: ${f.reason}`; this.emit('rejected', f.reason); return; }
       this.emit('frame', f);
     });
-    ws.on('close', () => {
+    ws.on('close', (code, reason) => {
+      clearInterval(beat);
       this.ready = false;
-      this.emit('down');
+      this.lastClose = { code, reason: String(reason ?? '') };
+      this.emit('down', this.lastClose);
       if (this.stopped) return;
       const wait = this.backoff;
       this.backoff = Math.min(this.backoff * 2, 60_000);
