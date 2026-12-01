@@ -16,9 +16,10 @@ import { appDetailHtml, appsHtml } from './apps-view.js?v=22';
 import { detailHtml } from './thing-view.js?v=22';
 import { createMapTab, standDownIfRevoked } from './map-view.js?v=22';
 import {
-  askHtml, composerHtml, extComposer, extHeadHtml, extViewState, latestTodos, listHtml, logHtml, machineName, mergeSessions,
+  ago, askHtml, composerHtml, extComposer, extHeadHtml, extViewState, latestTodos, listHtml, logHtml, machineName, md, mergeSessions,
   newHtml, sessionHeadHtml, todoHtml,
 } from './claude-view.js?v=22';
+import { archivedHtml, handoffDocHtml, handoffSheetHtml, handoffTarget, movedHtml, selectBarHtml } from './handoff-view.js?v=22';
 import { defaultsHtml, teamPanelHtml, workerBarHtml, workerHeadHtml } from './team-view.js?v=22';
 import { followDom } from './claude-scroll.js?v=22';
 import { goBack, goTo, replaceWith } from './claude-nav.js?v=22';
@@ -1477,7 +1478,7 @@ function claudeTeamOpenSaved() {
 }
 
 function claudeFilterSaved() {
-  try { return localStorage.getItem('casa.claude.filter') === 'casa' ? 'casa' : 'all'; } catch { return 'all'; }
+  try { const f = localStorage.getItem('casa.claude.filter'); return f === 'casa' || f === 'archived' ? f : 'all'; } catch { return 'all'; }
 }
 
 async function probeClaude() {
@@ -1527,7 +1528,7 @@ function claudeFrame(f) {
       CL.ov.sessions.sort((a, b) => b.last_activity - a.last_activity);
     }
     if (f.session.id === CL.sid) {
-      const changed = CL.session?.status !== f.session.status || CL.session?.mode !== f.session.mode || CL.session?.title !== f.session.title;
+      const changed = CL.session?.status !== f.session.status || CL.session?.mode !== f.session.mode || CL.session?.title !== f.session.title || CL.session?.moved_to !== f.session.moved_to;
       CL.session = f.session;
       if (changed) { claudePaintHead(); claudePaintComposer(); }
     }
@@ -1590,13 +1591,22 @@ const wide = () => matchMedia('(min-width:1024px)').matches;
 
 function claudePaintSide() {
   const side = $('cl-side');
-  if (side) side.innerHTML = listHtml(CL.ov, CL.ext, Date.now(), CL.closed, { ...CL.ui, tools: USAGE_BUTTON });
+  if (side) side.innerHTML = listHtml(CL.ov, CL.ext, Date.now(), CL.closed, claudeListUi());
+}
+
+/** What the list draws beyond the overview: the Usage button, the Archived filter, the bulk-archive bar. */
+function claudeListUi() {
+  return {
+    ...CL.ui, tools: USAGE_BUTTON,
+    archived: CL.ui.filter === 'archived' ? archivedHtml(CL.archived, Date.now(), ago) : '',
+    selectBar: CL.ui.select ? selectBarHtml(CL.ui.select.size) : '',
+  };
 }
 
 function claudePaintList() {
   const el = $('view-claude');
   el.classList.remove('split');
-  el.innerHTML = listHtml(CL.ov, CL.ext, Date.now(), CL.closed, { ...CL.ui, tools: USAGE_BUTTON });
+  el.innerHTML = listHtml(CL.ov, CL.ext, Date.now(), CL.closed, claudeListUi());
 }
 
 function claudeRepaintLists() {
@@ -1615,8 +1625,9 @@ function claudeLoadExt(force = false) {
     const cur = CL.ext[r.id] || {};
     if (cur.loading || (!force && cur.at && now - cur.at < 30_000)) continue;
     CL.ext[r.id] = { ...cur, loading: true };
-    apiJson(`/api/v1/claude/external?runner=${encodeURIComponent(r.id)}`)
-      .then((d) => { CL.ext[r.id] = { sessions: d.sessions || [], at: Date.now() }; })
+    const pages = cur.pages || 1;
+    apiJson(`/api/v1/claude/external?runner=${encodeURIComponent(r.id)}&offset=0&limit=${60 * pages}`)
+      .then((d) => { CL.ext[r.id] = { sessions: d.sessions || [], at: Date.now(), older: !!d.older, next: 60 * pages, pages }; })
       .catch((err) => { CL.ext[r.id] = { ...cur, loading: false, error: err.message, at: Date.now() }; })
       .finally(() => { claudeRepaintLists(); if (CL.extView) claudePaintExt(); });
   }
@@ -1778,6 +1789,10 @@ function claudePaintComposer() {
   const isNew = CL.route === 'claude/new';
   // A worker is read-only: no input at all, one solid line saying why.
   if (!isNew && !CL.extView && CL.session?.parent_id) { c.innerHTML = workerBarHtml(); return; }
+  if (!isNew && !CL.extView && CL.session?.moved_to) {
+    c.innerHTML = movedHtml(CL.session, (CL.ov?.sessions || []).find((x) => x.id === CL.session.moved_to)?.title);
+    return;
+  }
   let ext = null;
   if (CL.extView) {
     const { r, state } = claudeExtState();
@@ -1787,7 +1802,8 @@ function claudePaintComposer() {
     online: isNew ? true : ext ? ext.online : CL.online,
     status: isNew || ext ? 'idle' : CL.session?.status,
     draft: CL.draft, commands: claudeCommands(), slash: CL.slash,
-    notice: ext?.notice || null, lock: ext?.lock || null,
+    notice: ext?.notice || null,
+    lock: ext?.lock || (!isNew && CL.session?.kind === 'handoff_writer' ? 'A handoff writer: read-only. Its card shows how the hand off went.' : null),
   });
   const t2 = c.querySelector('textarea');
   if (t2) {
@@ -1935,12 +1951,15 @@ function claudeWire(el) {
     }
     const flt = t.closest('[data-filter]');
     if (flt) {
-      CL.ui.filter = flt.dataset.filter === 'casa' ? 'casa' : 'all';
+      CL.ui.filter = ['casa', 'archived'].includes(flt.dataset.filter) ? flt.dataset.filter : 'all';
+      CL.ui.select = null;
       try { localStorage.setItem('casa.claude.filter', CL.ui.filter); } catch { /* a convenience only */ }
+      if (CL.ui.filter === 'archived') { CL.archived = null; claudeLoadArchived(); }
       claudeRepaintLists();
       return;
     }
     if (t.closest('[data-latest]')) { CL.follow?.latest(); return; }
+    if (handoffClick(t)) return;
     if (usageClick(t)) return;
     const fold = t.closest('[data-team-fold]');
     if (fold) {
@@ -2023,6 +2042,11 @@ function claudeWire(el) {
   el.onchange = (ev) => {
     const t = ev.target;
     if (t.matches('[data-attach]')) { claudeAttach(t); return; }
+    if (t.matches('[data-sel]') && CL.ui.select) {
+      if (t.checked) CL.ui.select.add(t.dataset.sel); else CL.ui.select.delete(t.dataset.sel);
+      claudeRepaintLists();
+      return;
+    }
     if (t.matches('[data-askdeploy]')) {
       const want = t.checked;
       api(`/api/v1/claude/sessions/${CL.sid}/team`, { method: 'POST', body: JSON.stringify({ ask_deploy: want }) }).then(async (r) => {
@@ -2098,6 +2122,13 @@ async function renderClaude(route) {
     if (parts[2] === 'settings') { main('<div id="cl-usage"></div>'); await usageLoadSettings(); return; }
     main('<div id="cl-usage"></div>');
     await usageLoad();
+    return;
+  }
+  if (sub === 'handoff') {
+    CL.sid = null; CL.session = null;
+    claudeFocus();
+    main('<div id="cl-hdoc" class="hdocwrap"></div>');
+    await renderHandoffDoc(parts[2]);
     return;
   }
   if (sub === 'new') {
@@ -2221,11 +2252,172 @@ function usageClick(t) {
     confirmSheet({ title: 'Compact this session?', body: 'Claude Code summarises the conversation so far and continues from the summary. It runs in this session, on its subscription.', yes: 'Compact', onYes: async () => { if (await claudePost('compact')) usageLoadMeter(CL.sid); } });
     return true;
   }
-  if (t.closest('[data-ufresh]')) {
-    confirmSheet({ title: 'Fresh start?', body: 'This session writes a handoff, then a new session in the same project starts from it. Both stay linked.', yes: 'Fresh start', onYes: async () => { if (await claudePost('fresh')) usageLoadMeter(CL.sid); } });
+  return false;
+}
+
+/* ------------------------------------------------------------- hand off */
+/*
+ * The Hand off sheet, the document view, the Archived filter and bulk
+ * archive (rendering in handoff-view.js; the procedure is src/handoff.ts).
+ * The sheet is its own element: it holds a form, not a yes/no.
+ */
+CL.hs = null; CL.archived = null;
+
+function hsheetEl() {
+  let el = $('hsheet');
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'hsheet';
+    el.className = 'sheet hsheetwrap';
+    el.hidden = true;
+    el.innerHTML = '<div class="card"></div>';
+    document.body.appendChild(el);
+    el.addEventListener('click', (ev) => {
+      if (ev.target === el || ev.target.closest('[data-hcancel]')) { el.hidden = true; CL.hs = null; }
+    });
+    el.addEventListener('change', (ev) => {
+      if (!CL.hs) return;
+      const fd = new FormData(ev.target.closest('form'));
+      const before = `${CL.hs.form.kind}|${CL.hs.form.runner}`;
+      CL.hs.form = { kind: fd.get('kind') || 'same', project: fd.get('project'), runner: fd.get('runner'), mproject: ev.target.name === 'runner' ? null : fd.get('mproject'), commit_push: fd.get('commit_push') === 'on' };
+      if (before !== `${CL.hs.form.kind}|${CL.hs.form.runner}`) handoffCheck();
+      handoffPaint();
+    });
+    el.addEventListener('submit', (ev) => { ev.preventDefault(); handoffGo(); });
+  }
+  return el;
+}
+
+function handoffPaint() {
+  const el = hsheetEl();
+  if (!CL.hs) { el.hidden = true; return; }
+  el.querySelector('.card').innerHTML = handoffSheetHtml({ ov: CL.ov, src: CL.hs.src, form: CL.hs.form, check: CL.hs.check, busy: CL.hs.busy });
+  el.hidden = false;
+}
+
+/** For a move to another machine: what would be left behind. Asked fresh each time the target changes. */
+async function handoffCheck() {
+  const hs = CL.hs;
+  if (!hs || hs.form.kind !== 'machine') { if (hs) hs.check = null; return; }
+  const target = handoffTarget(hs.form, hs.src, CL.ov);
+  hs.check = { loading: true };
+  handoffPaint();
+  const source = hs.src.kind === 'casa' ? { kind: 'casa', id: hs.src.id } : { kind: 'terminal', runner: hs.src.runner, cwd: hs.src.cwd };
+  try {
+    const r = await api('/api/v1/claude/handoff/check', { method: 'POST', body: JSON.stringify({ source, target }) });
+    const d = await r.json().catch(() => ({}));
+    if (CL.hs !== hs) return;
+    hs.check = r.ok ? d : { error: d.detail || d.error || String(r.status) };
+  } catch (err) { if (CL.hs === hs) hs.check = { error: err.message }; }
+  handoffPaint();
+}
+
+function handoffOpen(src) {
+  CL.hs = { src, form: { kind: 'same' }, check: null, busy: false };
+  handoffPaint();
+}
+
+async function handoffGo() {
+  const hs = CL.hs;
+  if (!hs || hs.busy) return;
+  hs.busy = true;
+  handoffPaint();
+  const target = handoffTarget(hs.form, hs.src, CL.ov);
+  const url = hs.src.kind === 'casa'
+    ? `/api/v1/claude/sessions/${hs.src.id}/handoff`
+    : `/api/v1/claude/external/${encodeURIComponent(hs.src.runner)}/${encodeURIComponent(hs.src.id)}/handoff`;
+  const body = hs.src.kind === 'casa' ? { target, commit_push: !!hs.form.commit_push } : { target, cwd: hs.src.cwd, title: hs.src.title };
+  const r = await api(url, { method: 'POST', body: JSON.stringify(body) });
+  const d = await r.json().catch(() => ({}));
+  CL.hs = null;
+  handoffPaint();
+  if (!r.ok) { banner(`Not handed off: ${d.detail || d.error || r.status}`); return; }
+  // The progress card lives in the session doing the work: this one, or the terminal session's writer.
+  if (d.card && d.card !== CL.sid) claudeGo(`claude/${d.card}`);
+}
+
+/** The Archived filter's contents. */
+async function claudeLoadArchived() {
+  try { CL.archived = await apiJson('/api/v1/claude/archived'); } catch (err) { CL.archived = { error: err.message }; }
+  claudeRepaintLists();
+}
+
+async function claudeArchiveExt(list, archived = true) {
+  let failed = 0;
+  for (const { runner, id, cwd, title } of list) {
+    const r = await api(`/api/v1/claude/external/${encodeURIComponent(runner)}/${encodeURIComponent(id)}/archive`, { method: 'POST', body: JSON.stringify({ archived, cwd, title }) });
+    if (!r.ok) failed += 1;
+  }
+  if (failed) banner(`${failed} of ${list.length} not ${archived ? 'archived' : 'brought back'}`);
+  for (const k of Object.keys(CL.ext)) CL.ext[k] = { ...CL.ext[k], at: 0 };
+  claudeLoadExt(true);
+  if (CL.ui.filter === 'archived') claudeLoadArchived();
+}
+
+/** Clicks the hand off pieces own. True when handled. */
+function handoffClick(t) {
+  if (t.closest('[data-handoff]') || (t.closest('[data-ufresh]') && CL.session)) {
+    const s = CL.session;
+    handoffOpen({ kind: 'casa', id: s.id, runner: s.runner, project: s.project, title: s.title, manager: s.role === 'manager' && !s.parent_id });
     return true;
   }
+  if (t.closest('[data-ext-handoff]') && CL.extView) {
+    const it = claudeExtItem();
+    handoffOpen({ kind: 'terminal', id: CL.extView.id, runner: CL.extView.runner, project: it?.project, cwd: it?.cwd || CL.extView.cwd, title: it?.title || 'Terminal session' });
+    return true;
+  }
+  if (t.closest('[data-ext-archive]') && CL.extView) {
+    const it = claudeExtItem();
+    confirmSheet({ title: 'Archive this terminal session?', body: 'It leaves the list (Archived shows it, and can bring it back). The transcript on the machine is not touched.', yes: 'Archive', onYes: async () => {
+      await claudeArchiveExt([{ runner: CL.extView.runner, id: CL.extView.id, cwd: it?.cwd, title: it?.title }]);
+      goBack(CLNAV);
+    } });
+    return true;
+  }
+  const hd = t.closest('[data-hdoc]');
+  if (hd) { claudeGo(`claude/handoff/${hd.dataset.hdoc}`); return true; }
+  if (t.closest('[data-select]')) { CL.ui.select = new Set(); claudeRepaintLists(); return true; }
+  if (t.closest('[data-sel-cancel]')) { CL.ui.select = null; claudeRepaintLists(); return true; }
+  if (t.closest('[data-bulk-archive]') && CL.ui.select?.size) {
+    const items = mergeSessions(CL.ov, CL.ext).filter((i) => i.kind === 'ext' && CL.ui.select.has(`${i.runner}/${i.id}`));
+    confirmSheet({ title: `Archive ${items.length} terminal session${items.length === 1 ? '' : 's'}?`, body: 'They leave the list; Archived shows them and can bring each back. No transcript is touched.', yes: 'Archive', onYes: async () => {
+      CL.ui.select = null;
+      await claudeArchiveExt(items.map((i) => ({ runner: i.runner, id: i.id, cwd: i.cwd, title: i.title })));
+    } });
+    return true;
+  }
+  const un = t.closest('[data-unarchive]');
+  if (un) {
+    const [runner, id] = un.dataset.unarchive.split('/');
+    claudeArchiveExt([{ runner, id }], false);
+    return true;
+  }
+  const older = t.closest('[data-older]');
+  if (older) { claudeLoadExtPage(older.dataset.older); return true; }
   return false;
+}
+
+/** The next page of a machine's terminal sessions. */
+async function claudeLoadExtPage(runner) {
+  const cur = CL.ext[runner] || {};
+  if (cur.loading) return;
+  CL.ext[runner] = { ...cur, loading: true };
+  claudeRepaintLists();
+  try {
+    const d = await apiJson(`/api/v1/claude/external?runner=${encodeURIComponent(runner)}&offset=${cur.next || 0}&limit=60`);
+    const have = new Set((cur.sessions || []).map((s) => s.id));
+    CL.ext[runner] = { ...cur, loading: false, sessions: [...(cur.sessions || []), ...(d.sessions || []).filter((s) => !have.has(s.id))], older: !!d.older, next: (d.offset || 0) + 60, pages: (cur.pages || 1) + 1 };
+  } catch (err) { CL.ext[runner] = { ...cur, loading: false, error: err.message }; }
+  claudeRepaintLists();
+}
+
+async function renderHandoffDoc(hid) {
+  const el = $('cl-hdoc');
+  if (!el) return;
+  el.innerHTML = handoffDocHtml(null, md);
+  let d;
+  try { d = await apiJson(`/api/v1/claude/handoffs/${encodeURIComponent(hid)}`); } catch (err) { d = { error: err.message }; }
+  if ($('cl-hdoc')) $('cl-hdoc').innerHTML = handoffDocHtml(d, md);
 }
 
 /* ----------------------------------------------------------------- shell */

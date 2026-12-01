@@ -28,7 +28,7 @@ const SOURCE = { casa: 'casa', interactive: 'Interactive', cron: 'Cron / scripts
 
 /** Each waste kind, and the nudge that fixes it. */
 export const FIXES = {
-  rereads: { label: 'Long-context rereads', fix: 'Compact or Fresh start when the context nudge appears', href: '#claude/usage/settings' },
+  rereads: { label: 'Long-context rereads', fix: 'Compact or Hand off when the context nudge appears', href: '#claude/usage/settings' },
   restores: { label: 'Re-stores after the cache expired', fix: '“Compact first” when resuming an idle session', href: '#claude/usage/settings' },
 };
 
@@ -313,7 +313,7 @@ export function meterHtml(m, { controllable = false, busy = false, now = Date.no
   const s = m.settings;
   const links = [];
   if (m.handoffs?.from) links.push(`<a href="#claude/${esc(m.handoffs.from)}">↖ continued from an earlier session</a>`);
-  for (const id of m.handoffs?.to || []) links.push(`<a href="#claude/${esc(id)}">↘ continued in a fresh session</a>`);
+  for (const id of m.handoffs?.to || []) links.push(`<a href="#claude/${esc(id)}">↘ moved to a new session</a>`);
   const hot = m.ctx != null && m.ctx > s.nudge_ctx;
   const strip = `<div class="umeter${hot ? ' hot' : ''}">
     <span><s>Context</s><b>${ktok(m.ctx)}</b></span>
@@ -323,12 +323,12 @@ export function meterHtml(m, { controllable = false, busy = false, now = Date.no
     <span><s>Score</s><b>${pct(m.score)}</b></span>
     ${curveSvg(m.curve, { cap: s.cap, nudge: s.nudge_ctx, w: 300, h: 26 })}
   </div>`;
-  const acts = (compactFirst) => (controllable ? `<div class="cacts"><button type="button" class="yes" data-ucompact${busy ? ' disabled' : ''}>${compactFirst ? 'Compact now' : 'Compact'}</button><button type="button" class="no" data-ufresh${busy || m.handoffs?.writing ? ' disabled' : ''}>Fresh start</button></div>` : '<p class="usrc">Read-only: casa did not start this session, so it cannot compact it.</p>');
+  const acts = (compactFirst) => (controllable ? `<div class="cacts"><button type="button" class="yes" data-ucompact${busy ? ' disabled' : ''}>${compactFirst ? 'Compact now' : 'Compact'}</button><button type="button" class="no" data-ufresh${busy || m.handoffs?.writing ? ' disabled' : ''}>Hand off</button></div>` : '<p class="usrc">Read-only: casa did not start this session, so it cannot compact it.</p>');
   const nudge = m.nudge?.on ? `<div class="unudge-card"><b>This session is getting expensive</b><p>${esc(m.nudge.why)}. Every response rereads the whole context.</p>${acts(false)}
     <p class="usrc">Threshold: over ${ktok(s.nudge_ctx)} and active within ${s.nudge_active_min} min · <a href="#claude/usage/settings">change</a></p></div>` : '';
   const resume = !m.nudge?.on && m.resume?.on ? `<div class="unudge-card idle"><b>Compact before resuming?</b><p>${esc(m.resume.why)}.</p>${acts(true)}
     <p class="usrc">Threshold: idle over ${s.resume_idle_min} min with over ${ktok(s.resume_ctx)} · <a href="#claude/usage/settings">change</a></p></div>` : '';
-  const writing = m.handoffs?.writing ? '<div class="usrc">Fresh start: waiting for the handoff…</div>' : '';
+  const writing = m.handoffs?.writing ? '<div class="usrc">Hand off in progress: its card is in the session below.</div>' : '';
   return `${strip}${links.length ? `<p class="ulinks">${links.join(' ')}</p>` : ''}${writing}${nudge}${resume}
     <p class="usrc">Transcripts, as of ${when(m.last_ts, now)} · weighted, not money${m.unknown_models?.length ? ` · <span class="uerr">${m.unknown_models.map((u) => `${u.n} on ${esc(u.model)} unweighted`).join(', ')}</span>` : ''}</p>`;
 }

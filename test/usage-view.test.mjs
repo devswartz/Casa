@@ -39,7 +39,7 @@ test('a populated view: shares, scores, fix links for each kind of waste, source
   };
   const html = usageHtml(d, NOW);
   assert.doesNotMatch(html, /<img src=x/);
-  assert.match(html, /Fix: Compact or Fresh start/);
+  assert.match(html, /Fix: Compact or Hand off/);
   assert.match(html, /Fix: “Compact first”/);
   assert.match(html, /href="#claude\/ext\/ct105\/11111111/, 'a session casa did not start opens read-only');
   assert.match(html, /60\.0% of use · score 40%/);

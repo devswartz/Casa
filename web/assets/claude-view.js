@@ -13,6 +13,7 @@ import { svg } from './icons.js?v=22';
 import { esc } from './parts.js?v=22';
 import { chipUsageHtml, popoverUsageRows } from './usage-view.js?v=22';
 import { teamCardHtml, teamEventHtml, teamToolLine, teamsOf } from './team-view.js?v=22';
+import { handoffCardHtml } from './handoff-view.js?v=22';
 
 export const MODES = [
   ['default', 'Ask'], ['acceptEdits', 'Accept edits'], ['plan', 'Plan'], ['bypassPermissions', 'Bypass'],
@@ -243,6 +244,8 @@ export function buildLog(events) {
   const kids = new Map();
   let todos = null;
   const asked = new Map();     // tool_use_id -> true while waiting, false once answered
+  const handoffs = new Map();  // hid -> the latest progress event (only that one is drawn)
+  for (const ev of events) if (ev.e.k === 'handoff') handoffs.set(ev.e.hid, ev);
   for (const { e } of events) {
     if (e.k === 'ask' && e.tool_use_id) asked.set(e.tool_use_id, e.rid);
     if (e.k === 'answered') for (const [id, rid] of asked) if (rid === e.rid) asked.set(id, null);
@@ -268,7 +271,7 @@ export function buildLog(events) {
     const at = pos.get(id);
     if (ends.some((i) => i > at)) stale.add(t.id);
   }
-  return { top, tools, results, kids, todos, asked, stale };
+  return { top, tools, results, kids, todos, asked, stale, handoffs };
 }
 
 function itemHtml(ev, log, now) {
@@ -306,7 +309,8 @@ function itemHtml(ev, log, now) {
     }
     case 'fault':
       return `<div class="cfault"><b>Stopped by the billing guard</b><p>${esc(e.code)}: ${esc(e.detail)}</p></div>`;
-    case 'note': return `<div class="cline${e.level === 'error' ? ' bad' : e.level === 'warn' ? ' warn' : ''}">${e.link ? `<a href="#claude/${esc(e.link)}" data-sid="${esc(e.link)}">${esc(e.text)}</a>` : esc(e.text)}</div>`;
+    case 'note': return `<div class="cline${e.level === 'error' ? ' bad' : e.level === 'warn' ? ' warn' : ''}">${e.link ? `<a href="#claude/${esc(e.link)}" data-sid="${esc(e.link)}">${esc(e.text)}</a>` : esc(e.text)}${e.doc ? ` · <a href="#claude/handoff/${esc(e.doc)}" data-hdoc="${esc(e.doc)}">Read the handoff</a>` : ''}</div>`;
+    case 'handoff': return log.handoffs?.get(e.hid) === ev ? handoffCardHtml(e) : '';
     default: return teamEventHtml(e) ?? '';
   }
 }
@@ -458,8 +462,8 @@ export function mergeSessions(ov, ext = {}, now = Date.now()) {
   return items.sort((a, b) => b.last - a.last || (a.id < b.id ? -1 : 1));
 }
 
-export const FILTERS = [['all', 'All'], ['casa', 'Started in casa']];
-export const applyFilter = (items, filter) => (filter === 'casa' ? items.filter((i) => i.kind === 'casa') : items);
+export const FILTERS = [['all', 'All'], ['casa', 'Started in casa'], ['archived', 'Archived']];
+export const applyFilter = (items, filter) => (filter === 'casa' ? items.filter((i) => i.kind === 'casa') : filter === 'archived' ? [] : items);
 
 const BUCKETS = [['today', 'Today'], ['yesterday', 'Yesterday'], ['week', 'Earlier this week'], ['older', 'Older']];
 export function bucketOf(ms, now = Date.now()) {
@@ -489,11 +493,19 @@ export function whenLabel(ms, now = Date.now()) {
 /** Quiet states carry no badge in the list: only what needs a look does. */
 const QUIET = new Set(['idle', 'done']);
 
-export function itemRowHtml(it, ov, now = Date.now(), multi = false) {
+export function itemRowHtml(it, ov, now = Date.now(), multi = false, sel = null) {
   const r = runnerOf(ov, it.runner);
   const where = multi ? `<span>${esc(machineOf(ov, it.runner))}</span>` : '';
   const when = `<span>${esc(whenLabel(it.last, now))}</span>`;
   const proj = it.project ? `<span class="cproj">${esc(it.project)}</span>` : '';
+  if (it.kind === 'ext' && sel) {
+    // Picking terminal sessions to archive in bulk. A live one cannot be picked.
+    const key = `${it.runner}/${it.id}`;
+    const on = sel.has(key);
+    return `<label class="crow ext sel${on ? ' on' : ''}${it.state === 'live' ? ' off' : ''}"><input type="checkbox" data-sel="${esc(key)}"${on ? ' checked' : ''}${it.state === 'live' ? ' disabled' : ''}>
+    <span class="crow-t"><b>${esc(it.title)}</b>${it.state === 'live' ? '<span class="cbadge run">In terminal</span>' : ''}</span>
+    <span class="crow-s"><i class="corg">${svg('terminal')}</i>${proj}${where}${when}</span></label>`;
+  }
   if (it.kind === 'ext') {
     const tag = it.state === 'live' ? '<span class="cbadge run" title="Running in a terminal">In terminal</span>' : '';
     return `<button class="crow ext ${it.state}" data-ext-open="${esc(it.runner)}/${esc(it.id)}" type="button">
@@ -575,7 +587,7 @@ export function indicatorHtml(ov, open = null, ext = {}, now = Date.now()) {
  */
 export function listHtml(ov, ext = {}, now = Date.now(), closed = {}, ui = {}) {
   if (!ov) return '<p class="empty">loading…</p>';
-  const filter = ui.filter === 'casa' ? 'casa' : 'all';
+  const filter = ui.filter === 'casa' || ui.filter === 'archived' ? ui.filter : 'all';
   const runners = ov.runners || [];
   const sessions = ov.sessions || [];
   // Workers never wait on Devon, and their running is the manager's business.
@@ -618,20 +630,26 @@ export function listHtml(ov, ext = {}, now = Date.now(), closed = {}, ui = {}) {
   }
   const body = BUCKETS.filter(([k]) => buckets.has(k)).map(([k, label]) => groupHtml({
     key: `t:${k}`, title: label, note: buckets.get(k).length, open: !closed[`t:${k}`],
-    body: buckets.get(k).map((it) => itemRowHtml(it, ov, now, multi)).join(''),
+    body: buckets.get(k).map((it) => itemRowHtml(it, ov, now, multi, ui.select || null)).join(''),
   })).join('');
+  // Every transcript is reachable: a machine with more than one page says so.
+  const older = filter === 'all' ? runners.filter((r) => ext[r.id]?.older).map((r) => `<button type="button" class="colder" data-older="${esc(r.id)}"${ext[r.id]?.loading ? ' disabled' : ''}>${ext[r.id]?.loading ? 'Loading…' : `Older sessions on ${esc(machineName(r, ov))}`}</button>`).join('') : '';
+  const hasExt = items.some((i) => i.kind === 'ext');
 
   const looking = filter === 'all' ? runners.filter((r) => r.online && !ext[r.id]?.sessions && !ext[r.id]?.error).map((r) => machineName(r, ov)) : [];
-  const empty = teamsBody ? '' : filter === 'casa' ? 'No sessions started in casa yet.' : looking.length ? '' : 'No sessions yet.';
+  const empty = filter === 'archived' ? '' : teamsBody ? '' : filter === 'casa' ? 'No sessions started in casa yet.' : looking.length ? '' : 'No sessions yet.';
 
   return `<div class="labhd chd ${head[0]}"><i></i><b>${esc(head[1])}${head[2] ? `<span class="cfull">${head[2]}</span>` : ''}</b>${ui.tools ? `<span class="ctools">${ui.tools}</span>` : ''}${indicatorHtml(ov, ui.pop, ext, now)}</div>
     ${warn.map((w) => `<div class="cwarn">${w}</div>`).join('')}
-    ${teamsBody ? `<div class="cteams">${teamsBody}</div>` : ''}
+    ${teamsBody && filter !== 'archived' ? `<div class="cteams">${teamsBody}</div>` : ''}
     <div class="cbar">
       <button class="cnew" data-new type="button"${runners.some((r) => r.online && !r.fault) ? '' : ' disabled'}>${svg('add')}New session</button>
       <div class="cseg" role="group" aria-label="Show">${FILTERS.map(([k, l]) => `<button type="button" data-filter="${k}" aria-pressed="${k === filter}">${l}</button>`).join('')}</div>
     </div>
+    ${ui.select ? ui.selectBar || '' : filter === 'all' && hasExt ? '<p class="cselhint"><button type="button" data-select>Select terminal sessions to archive</button></p>' : ''}
+    ${filter === 'archived' ? ui.archived || '' : ''}
     ${body || (empty ? `<p class="empty">${empty}</p>` : '')}
+    ${older}
     ${looking.length ? `<p class="cline">Looking for terminal sessions on ${esc(looking.join(' and '))}…</p>` : ''}`;
 }
 
@@ -668,6 +686,9 @@ export function newHtml(ov, form = {}) {
     </form>`;
 }
 
+/** A session Devon can hand off from its page: not a worker, not a writer, not already moved. */
+export const handoffable = (s) => !!s && !s.parent_id && !s.moved_to && s.kind !== 'handoff_writer' && s.status !== 'fault';
+
 export function sessionHeadHtml(s, ov, online) {
   const r = runnerOf(ov, s.runner);
   const models = r?.models || [];
@@ -677,6 +698,7 @@ export function sessionHeadHtml(s, ov, online) {
       <select data-ctl="mode" aria-label="Permission mode">${MODES.map(([k, l]) => `<option value="${k}"${k === s.mode ? ' selected' : ''}>${l}</option>`).join('')}</select>
       <select data-ctl="model" aria-label="Model"${online ? '' : ' disabled'}><option value="">${esc(s.model || 'Default model')}</option>${models.filter((m) => m.value !== 'default' && m.value !== s.model).map((m) => `<option value="${esc(m.value)}">${esc(m.label)}</option>`).join('')}</select>
       <span class="cusage">${s.tokens_out ? `${tokens(s.tokens_in)} in · ${tokens(s.tokens_out)} out` : ''}</span>
+      ${handoffable(s) ? `<button type="button" class="chand" data-handoff${online ? '' : ' disabled'}>${svg('update')}Hand off</button>` : ''}
     </div>`}
     ${s.status === 'fault' ? `<div class="cfault"><b>Stopped by the billing guard</b><p>${esc(s.fault || '')}</p></div>` : ''}
     ${usageLine(r?.usage) ? `<div class="cline meta">${usageLine(r.usage)}</div>` : ''}
@@ -726,5 +748,9 @@ export function extComposer(state, machine, x = null) {
 export function extHeadHtml({ runner, item = null, state, ov }) {
   const sub = [item?.project, machineOf(ov, runner)].filter(Boolean).map(esc).join(' · ');
   const tag = state === 'live' ? '<span class="cbadge run">In terminal</span>' : state === 'offline' ? '<span class="cbadge off">Offline</span>' : '';
-  return `<div class="chead"><button class="back" data-back type="button" aria-label="Back to sessions">${svg('chevron_left')}<span>Sessions</span></button><span class="chead-t"><b>${esc(item?.title || 'Terminal session')}</b><s>${sub}</s></span>${tag}</div>`;
+  const r = runnerOf(ov, runner);
+  const acts = state === 'resumable'
+    ? `<div class="cctl"><span class="cusage"></span>${(r?.features || []).includes('handoff1') ? `<button type="button" class="chand" data-ext-handoff>${svg('update')}Hand off</button>` : ''}<button type="button" class="chand quiet" data-ext-archive>Archive</button></div>`
+    : '';
+  return `<div class="chead"><button class="back" data-back type="button" aria-label="Back to sessions">${svg('chevron_left')}<span>Sessions</span></button><span class="chead-t"><b>${esc(item?.title || 'Terminal session')}</b><s>${sub}</s></span>${tag}</div>${acts}`;
 }

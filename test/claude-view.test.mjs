@@ -309,7 +309,8 @@ test('every list group toggles: a header button with aria-expanded and a chevron
 
 test('app.js keeps the collapsed set, the filter and the popover across repaints; a send to a terminal session takes it over first', () => {
   const app = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '../web/assets/app.js'), 'utf8');
-  assert.equal((app.match(/listHtml\(CL\.ov, CL\.ext, Date\.now\(\), CL\.closed, \{ \.\.\.CL\.ui, tools: USAGE_BUTTON \}\)/g) || []).length, 2, 'both the list and the sidebar, Usage in the header of each');
+  assert.equal((app.match(/listHtml\(CL\.ov, CL\.ext, Date\.now\(\), CL\.closed, claudeListUi\(\)\)/g) || []).length, 2, 'both the list and the sidebar draw the same list ui');
+  assert.match(app, /function claudeListUi\(\) \{\n  return \{\n    \.\.\.CL\.ui, tools: USAGE_BUTTON,/, 'Usage in the header of each');
   assert.match(app, /const USAGE_BUTTON = `<button class="cusagebtn" data-usage type="button" aria-label="Usage and efficiency"/);
   assert.match(app, /t\.closest\('\[data-group\]'\)/);
   assert.match(app, /setAttribute\('aria-expanded', String\(open\)\)/);
