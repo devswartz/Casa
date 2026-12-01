@@ -455,10 +455,10 @@ export function listHtml(ov, ext = {}, now = Date.now(), closed = {}) {
 
 export function newHtml(ov, form = {}) {
   const runners = (ov?.runners || []).filter((r) => r.online && !r.fault);
-  if (!runners.length) return `<div class="chead"><button class="back" data-back type="button">${svg('chevron_left')}</button><b>New session</b></div><p class="empty">No runner is online.</p>`;
+  if (!runners.length) return `<div class="chead"><button class="back" data-back type="button" aria-label="Back to sessions">${svg('chevron_left')}<span>Sessions</span></button><b>New session</b></div><p class="empty">No runner is online.</p>`;
   const r = runners.find((x) => x.id === form.runner) || runners[0];
   const project = form.project && r.projects.some((p) => p.name === form.project) ? form.project : r.projects[0]?.name;
-  return `<div class="chead"><button class="back" data-back type="button">${svg('chevron_left')}</button><b>New session</b></div>
+  return `<div class="chead"><button class="back" data-back type="button" aria-label="Back to sessions">${svg('chevron_left')}<span>Sessions</span></button><b>New session</b></div>
     <form class="cform" data-form="new">
       ${runners.length > 1 ? `<label>Machine<select name="runner">${runners.map((x) => `<option value="${esc(x.id)}"${x.id === r.id ? ' selected' : ''}>${esc(x.machine)} · ${esc(x.account)}</option>`).join('')}</select></label>` : `<input type="hidden" name="runner" value="${esc(r.id)}">`}
       <div class="cfl">Project</div>
@@ -474,7 +474,7 @@ export function newHtml(ov, form = {}) {
 export function sessionHeadHtml(s, ov, online) {
   const r = runnerOf(ov, s.runner);
   const models = r?.models || [];
-  return `<div class="chead"><button class="back" data-back type="button">${svg('chevron_left')}</button>
+  return `<div class="chead"><button class="back" data-back type="button" aria-label="Back to sessions">${svg('chevron_left')}<span>Sessions</span></button>
       <span class="chead-t"><b data-rename>${esc(s.title)}</b><s>${esc(s.project)} · ${esc(s.machine)} · ${esc(s.account)}</s></span>${badge(s.status, online)}</div>
     <div class="cctl">
       <select data-ctl="mode" aria-label="Permission mode">${MODES.map(([k, l]) => `<option value="${k}"${k === s.mode ? ' selected' : ''}>${l}</option>`).join('')}</select>
@@ -505,7 +505,7 @@ export function composerHtml({ online, status, draft = {}, commands = [], slash 
 }
 
 export function extHtml(runner, id, x) {
-  const head = `<div class="chead"><button class="back" data-back type="button">${svg('chevron_left')}</button><span class="chead-t"><b>Not started here</b><s>${esc(runner)} · read-only</s></span></div>`;
+  const head = `<div class="chead"><button class="back" data-back type="button" aria-label="Back to sessions">${svg('chevron_left')}<span>Sessions</span></button><span class="chead-t"><b>Not started here</b><s>${esc(runner)} · read-only</s></span></div>`;
   if (!x) return `${head}<p class="empty">loading…</p>`;
   if (x.error) return `${head}<div class="cwarn">${esc(x.error)}</div>`;
   const take = x.live

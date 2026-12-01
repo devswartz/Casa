@@ -18,6 +18,8 @@ import { createMapTab, standDownIfRevoked } from './map-view.js?v=22';
 import {
   askHtml, composerHtml, extHtml, latestTodos, listHtml, logHtml, newHtml, sessionHeadHtml, todoHtml,
 } from './claude-view.js?v=22';
+import { followDom } from './claude-scroll.js?v=22';
+import { goBack, goTo, replaceWith } from './claude-nav.js?v=22';
 
 const S = { me: null, data: null, states: new Map(), ws: null, view: 'home', route: 'home' };
 
@@ -1459,6 +1461,7 @@ const CL = {
   draft: { text: '', images: [], files: [] }, slash: null, ext: {}, extCwd: {}, extView: null,
   form: {}, sending: false, commands: [],
   closed: {}, // list groups the viewer collapsed, by key; outlives every repaint
+  follow: null, listY: null, sideY: 0, // see claude-scroll.js / claude-nav.js
 };
 
 async function probeClaude() {
@@ -1516,7 +1519,7 @@ function claudeFrame(f) {
   if (f.type === 'delta' && f.sid === CL.sid) {
     CL.delta += f.text;
     const live = $('cl-live');
-    if (live) { const near = nearBottom(); live.hidden = false; live.textContent = CL.delta; if (near) scrollTo(0, document.body.scrollHeight); }
+    if (live) { live.hidden = false; live.textContent = CL.delta; CL.follow?.changed(); }
     return;
   }
   if (f.type === 'ev' && f.sid === CL.sid) {
@@ -1525,8 +1528,6 @@ function claudeFrame(f) {
     claudeAccept([{ seq: f.seq, ts: f.ts, e: f.e }]);
   }
 }
-
-const nearBottom = () => innerHeight + scrollY >= document.body.scrollHeight - 180;
 
 function claudeAccept(list) {
   for (const x of list) {
@@ -1555,7 +1556,7 @@ async function claudeSync() {
     claudePaintHead();
     claudePaintComposer();
   } catch (err) {
-    if (/404/.test(err.message)) { location.hash = 'claude'; return; }
+    if (/404/.test(err.message)) { history.replaceState({}, '', '#claude'); show_('claude', false); return; } // gone: the list, without a dead entry behind it
     banner(`Could not load the session: ${err.message}`);
   }
 }
@@ -1587,7 +1588,6 @@ function claudePaintHead() {
 function claudePaintLog() {
   const log = $('cl-log');
   if (!log) return;
-  const near = nearBottom();
   const open = [...log.querySelectorAll('details')].map((d) => d.open);
   log.innerHTML = logHtml(CL.events);
   log.querySelectorAll('details').forEach((d, i) => { if (i < open.length) d.open = open[i]; });
@@ -1603,7 +1603,7 @@ function claudePaintLog() {
     // Rebuild only when the set of questions changed: a half-typed answer survives every repaint.
     if (want.join() !== [...keep.keys()].join()) pend.innerHTML = CL.pending.map(askHtml).join('');
   }
-  if (near) scrollTo(0, document.body.scrollHeight);
+  CL.follow?.changed(); // follows only while the reader is at the bottom
 }
 
 function claudePaintComposer() {
@@ -1685,7 +1685,7 @@ async function claudeSend() {
       const d = await r.json().catch(() => ({}));
       if (!r.ok) { banner(`Not started: ${d.detail || d.error || r.status}`); return; }
       CL.draft = { text: '', images: [], files: [] };
-      location.hash = `claude/${d.id}`;
+      claudeReplace(`claude/${d.id}`);
       return;
     }
     const r = await api(`/api/v1/claude/sessions/${CL.sid}/message`, { method: 'POST', body: JSON.stringify({ text, images, files }) });
@@ -1733,13 +1733,24 @@ async function claudePost(path, body) {
   return r.ok;
 }
 
+/* Into and out of a session: claude-nav.js. The list's scroll (page, and the
+   split view's sidebar) is kept so back lands where the reader left it. */
+const CLNAV = { history, show: (route) => show_(route, false) };
+function claudeKeepScroll() {
+  if (CL.route === 'claude') CL.listY = scrollY;
+  CL.sideY = $('cl-side')?.scrollTop ?? CL.sideY;
+}
+function claudeGo(route) { claudeKeepScroll(); goTo(route, CLNAV); }
+function claudeReplace(route) { claudeKeepScroll(); replaceWith(route, CLNAV); }
+
 function claudeWire(el) {
   el.onclick = async (ev) => {
     const t = ev.target;
-    if (t.closest('[data-back]')) { location.hash = 'claude'; return; }
+    if (t.closest('[data-back]')) { goBack(CLNAV); return; }
+    if (t.closest('[data-latest]')) { CL.follow?.latest(); return; }
     const row = t.closest('[data-sid]');
-    if (row) { location.hash = `claude/${row.dataset.sid}`; return; }
-    if (t.closest('[data-new]')) { location.hash = 'claude/new'; return; }
+    if (row) { claudeGo(`claude/${row.dataset.sid}`); return; }
+    if (t.closest('[data-new]')) { claudeGo('claude/new'); return; }
     const grp = t.closest('[data-group]');
     if (grp) {
       // Toggled in place, not repainted: the list may be in the sidebar or the main view.
@@ -1762,7 +1773,7 @@ function claudeWire(el) {
       return;
     }
     const ext = t.closest('[data-ext-open]');
-    if (ext) { CL.extCwd[ext.dataset.extOpen] = ext.dataset.cwd; CL.extTitle = ext.querySelector('b')?.textContent; location.hash = `claude/ext/${ext.dataset.extOpen}`; return; }
+    if (ext) { CL.extCwd[ext.dataset.extOpen] = ext.dataset.cwd; CL.extTitle = ext.querySelector('b')?.textContent; claudeGo(`claude/ext/${ext.dataset.extOpen}`); return; }
     if (t.closest('[data-takeover]')) {
       const [runner, id] = CL.route.split('/').slice(2);
       confirmSheet({
@@ -1773,7 +1784,7 @@ function claudeWire(el) {
           const r = await api(`/api/v1/claude/external/${runner}/${id}/takeover`, { method: 'POST', body: JSON.stringify({ confirm: true, cwd: CL.extCwd[`${runner}/${id}`] || '', title: CL.extTitle || 'Taken over' }) });
           const d = await r.json().catch(() => ({}));
           if (!r.ok) { banner(`Not taken over: ${d.detail || d.error || r.status}`); return; }
-          location.hash = `claude/${d.id}`;
+          claudeReplace(`claude/${d.id}`);
         },
       });
       return;
@@ -1850,6 +1861,7 @@ async function renderClaude(route) {
   const parts = route.split('/');
   const sub = parts[1] || null;
   const isSession = !!sub && sub !== 'new' && sub !== 'ext';
+  if (CL.follow) { CL.follow.stop(); CL.follow = null; }
   document.body.classList.toggle('csess', !!sub);
   if (!CL.ov) { try { CL.ov = await apiJson('/api/v1/claude'); } catch (err) { el.innerHTML = `<p class="empty">${esc(err.message)}</p>`; return; } }
 
@@ -1857,12 +1869,19 @@ async function renderClaude(route) {
     CL.sid = null; CL.session = null;
     claudeFocus();
     claudePaintList();
+    // Back from a session: where the reader left the list.
+    if (CL.listY != null) { scrollTo(0, CL.listY); CL.listY = null; }
     return;
   }
 
   const split = wide();
   el.classList.toggle('split', split);
-  const main = (html) => { el.innerHTML = split ? `<div class="cside" id="cl-side"></div><div class="cmain">${html}</div>` : html; claudePaintSide(); };
+  const main = (html) => {
+    el.innerHTML = split ? `<div class="cside" id="cl-side"></div><div class="cmain">${html}</div>` : html;
+    claudePaintSide();
+    const side = $('cl-side');
+    if (side) side.scrollTop = CL.sideY;
+  };
 
   if (sub === 'new') {
     CL.sid = null; CL.session = null; CL.commands = [];
@@ -1887,11 +1906,13 @@ async function renderClaude(route) {
       CL.sid = sub; CL.session = null; CL.events = []; CL.lastSeq = 0; CL.pending = []; CL.delta = '';
       CL.draft = { text: '', images: [], files: [] }; CL.slash = null; CL.commands = [];
     }
-    main(`<div id="cl-head"></div><div id="cl-todo"></div><div class="clog" id="cl-log"></div><div class="clive" id="cl-live" hidden></div><div class="cpending" id="cl-pend"></div><div id="cl-comp"></div>`);
+    main(`<div id="cl-head"></div><div id="cl-todo"></div><div class="clog" id="cl-log"></div><div class="clive" id="cl-live" hidden></div><div class="cpending" id="cl-pend"></div><button class="clatest" data-latest type="button" hidden>↓ Latest</button><div id="cl-comp"></div>`);
+    // Opens on the latest message (or the open approval), and follows only while the reader is at the bottom.
+    CL.follow = followDom({ watch: [$('cl-log'), $('cl-live'), $('cl-pend')], pend: $('cl-pend'), pill: el.querySelector('[data-latest]'), root: el });
     claudeFocus();
     CL.events = []; CL.lastSeq = 0;
     await claudeSync();
-    scrollTo(0, document.body.scrollHeight);
+    if (CL.route === route) CL.follow?.open();
   }
 }
 
@@ -1939,7 +1960,7 @@ function show_(route, push = true) {
   else if (view === 'apps') renderApps(sub || null);
   else if (view === 'map') MAP.show(sub || null);
   else if (view === 'claude') renderClaude(route);
-  if (view !== 'claude') { document.body.classList.remove('csess'); if (CL.sid || CL.route) { CL.sid = null; CL.route = null; claudeFocus(); } }
+  if (view !== 'claude') { document.body.classList.remove('csess'); if (CL.follow) { CL.follow.stop(); CL.follow = null; } if (CL.sid || CL.route) { CL.sid = null; CL.route = null; claudeFocus(); } }
   if (view !== 'cameras') { clearInterval(CAM.timer); closePlayer(); closeLive(); }
   if (view !== 'apps') clearInterval(APPS.timer);
   if (view !== 'map') MAP.hide();

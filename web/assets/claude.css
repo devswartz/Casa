@@ -76,9 +76,18 @@ body.csess{padding-bottom:calc(96px + env(safe-area-inset-bottom))}
 
 /* --- a session ------------------------------------------------------------ */
 .chead{display:flex;align-items:center;gap:8px;margin:0 0 8px}
-.chead .back{width:36px;height:36px;display:grid;place-items:center;border-radius:12px;flex:none;
-  background:rgba(255,255,255,.06);cursor:pointer}
-.chead .back svg{width:22px;height:22px}
+/* The back control is casa's detail-page one (.dhd .back): chevron + where it goes. */
+.chead .back{display:inline-flex;align-items:center;gap:2px;height:36px;padding:0 10px 0 4px;border-radius:12px;flex:none;
+  color:hsl(var(--lab) 70%);font-size:13.5px;font-weight:620;background:rgba(255,255,255,.06);cursor:pointer}
+.chead .back svg{width:20px;height:20px}
+/* A session opens at its latest message, so its header must stay reachable: pinned to the top. */
+#cl-head{display:contents} /* so the sticky .chead below sticks to the whole page, not to this wrapper */
+#cl-head .chead{position:sticky;top:0;z-index:5;margin:0 -14px 8px;padding:calc(env(safe-area-inset-top) + 6px) 14px 6px;
+  background:rgba(13,16,22,.82);backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px)}
+.clatest{position:fixed;z-index:8;left:50%;transform:translateX(-50%);bottom:calc(92px + env(safe-area-inset-bottom));
+  padding:7px 14px;border-radius:999px;font:inherit;font-size:13px;font-weight:650;color:#06131c;
+  background:hsl(var(--lab) 66%);box-shadow:0 4px 16px rgba(0,0,0,.4);cursor:pointer}
+.clatest[hidden]{display:none}
 .chead > b{font-size:18px;font-weight:700}
 .chead-t{flex:1;min-width:0;display:flex;flex-direction:column}
 .chead-t b{font-size:16px;font-weight:700;letter-spacing:-.01em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:text}
@@ -91,7 +100,7 @@ body.csess{padding-bottom:calc(96px + env(safe-area-inset-bottom))}
 
 .ctodo{margin:0 0 10px;padding:10px 12px;border-radius:var(--r-sm);background:rgba(17,22,31,.82);
   box-shadow:inset 0 0 0 .75px hsl(var(--lab) 60% / .3)}
-.ctodo.live{position:sticky;top:calc(env(safe-area-inset-top) + 6px);z-index:3;backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px)}
+.ctodo.live{position:sticky;top:calc(env(safe-area-inset-top) + 54px);z-index:3;backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px)}
 .ctodo-h{display:flex;align-items:center;gap:7px;color:hsl(var(--lab) 66%);font-size:13px}
 .ctodo-h svg{width:16px;height:16px}
 .ctodo-h s{margin-left:auto;text-decoration:none;color:var(--mute);font-size:12px}
@@ -264,4 +273,5 @@ pre.code{margin:6px 0;padding:9px 10px;border-radius:10px;background:rgba(0,0,0,
   #view-claude.split{display:grid;grid-template-columns:340px minmax(0,1fr);gap:18px;align-items:start;max-width:1280px;margin:0 auto}
   #view-claude.split .cside{position:sticky;top:12px;max-height:calc(100vh - 24px);overflow:auto}
   body.csess .ccomp{left:calc(max(0px, (100vw - 1280px) / 2) + 372px);right:max(14px, (100vw - 1280px) / 2 + 14px);border-radius:16px 16px 0 0}
+  body.csess .clatest{left:calc(max(0px, (100vw - 1280px) / 2) + 372px + (min(100vw, 1280px) - 386px) / 2)}
 }
