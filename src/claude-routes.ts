@@ -35,6 +35,27 @@ export function fileHeaders(mime: string, name: string): Record<string, string> 
   return h;
 }
 
+/**
+ * A terminal session's history, copied into casa's log when it is taken over.
+ * Only what is drawn — prompts, replies, tool calls and results, notes — and
+ * stored without ingest(): nothing in it may change the session's status,
+ * mode, usage or pending approvals, or push. File references are dropped,
+ * since those ids belong to no file casa holds.
+ */
+export const HISTORY_KINDS: ReadonlySet<string> = new Set(['user', 'text', 'thinking', 'tool', 'result', 'note']);
+export function importHistory(hub: Pick<ClaudeHub, 'store'>, sid: string, events: unknown[], ts: number): number {
+  let n = 0;
+  for (const raw of events) {
+    if (!raw || typeof raw !== 'object') continue;
+    const e = raw as Record<string, unknown>;
+    if (!HISTORY_KINDS.has(String(e.k))) continue;
+    const { images: _i, files: _f, ...rest } = e;
+    hub.store.append(sid, null, ts, e.k === 'result' ? { ...rest, files: [] } : rest);
+    n += 1;
+  }
+  return n;
+}
+
 export function registerClaudeRoutes(app: FastifyInstance, deps: {
   hub: ClaudeHub | null; policy: Policy; audit: Audit; signingSecret: string;
 }): void {
@@ -302,6 +323,9 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
       if (!project) return reply.code(400).send({ error: 'not_in_a_project', detail: `${cwd} is not inside any of ${runner}'s projects` });
       log(p, req, id, { runner, cwd });
       try { await hub!.request(runner, 'takeover_check', { id }); } catch (err) { return fail(reply, err); }
+      // The history comes along, so the conversation reads as one. Best effort:
+      // without it the session still resumes, and the note says where it lives.
+      const hist = await hub!.request<{ events?: unknown[] }>(runner, 'external_read', { id, cwd }, 30_000).catch(() => null);
       const now = Date.now();
       hub!.store.create({
         id, runner, account: entry.account, machine: hello.machine ?? runner, project: project.name, cwd,
@@ -309,7 +333,10 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
         created_at: now, last_activity: now, fault: null, detail: null, tokens_in: 0, tokens_out: 0,
         origin: 'takeover', api_key_source: null, archived: 0,
       });
-      hub!.ingest(hub!.store.get(id)!, null, now, { k: 'note', text: `Taken over from ${hello.machine ?? runner}. Earlier history lives in the transcript; send a message to resume.` });
+      const kept = importHistory(hub!, id, hist?.events ?? [], now);
+      hub!.ingest(hub!.store.get(id)!, null, now, { k: 'note', text: kept
+        ? `Continued here from a terminal on ${hello.machine ?? runner}.`
+        : `Taken over from ${hello.machine ?? runner}. Earlier history lives in the transcript; send a message to resume.` });
       hub!.broadcastOverview();
       return hub!.store.get(id);
     });

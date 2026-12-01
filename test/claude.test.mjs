@@ -379,3 +379,57 @@ test('usage: windows from hello and usage frames; a row per rate-limit event and
   for (const c of ['kind', 'name', 'description']) assert.ok(scols.includes(c), `claude_sessions.${c} reserved for named agents`);
   r.ws.close(); h.close();
 });
+
+test('take-over over HTTP: re-checked on the runner, history copied in without side effects, then resumable', async () => {
+  const { default: Fastify } = await import('fastify');
+  const { registerClaudeRoutes, HISTORY_KINDS } = await import('../dist/claude-routes.js');
+  const { hub, store, close, url } = await setup();
+  const TID = '44444444-4444-4444-8444-444444444444';
+  const asked = [];
+  let live = false;
+  const r = await fakeRunner(url, { onReq: (f) => {
+    asked.push(f.op);
+    if (f.op === 'takeover_check') return live ? new Error('refused: that session may still be live elsewhere (running as pid 7)') : { ok: true };
+    if (f.op === 'external_read') return { live: false, events: [
+      { k: 'user', text: 'fix the lights' }, { k: 'text', text: 'On it.' },
+      { k: 'tool', id: 't1', name: 'Bash', input: { command: 'ls' } }, { k: 'result', id: 't1', text: 'ok', files: ['not-ours'] },
+      { k: 'ask', rid: 'old', tool: 'Bash' }, { k: 'status', status: 'running' }, { k: 'turn', subtype: 'success', usage: { output: 9 } }, { k: 'init', model: 'x' },
+    ] };
+    return { ok: true };
+  } });
+  const app = Fastify();
+  app.addHook('preHandler', async (req) => { req.principal = { user: 'devon', role: 'admin', device: 'test' }; });
+  registerClaudeRoutes(app, { hub, policy: { surfaces: { claude: { roles: ['admin'] } } }, audit: { log: () => {} }, signingSecret: 's3cret' });
+  const take = (body) => app.inject({ method: 'POST', url: `/api/v1/claude/external/ct105/${TID}/takeover`, payload: body });
+
+  assert.equal((await take({ cwd: '/srv/proj' })).statusCode, 400, 'never without an explicit confirm');
+  assert.equal((await take({ confirm: true, cwd: '/elsewhere' })).statusCode, 400, 'only inside a project');
+  live = true;
+  const refused = await take({ confirm: true, cwd: '/srv/proj/sub', title: 'Lights' });
+  assert.equal(refused.statusCode, 502);
+  assert.match(refused.json().detail, /may still be live/);
+  assert.ok(!store.get(TID), 'a live one is never adopted');
+
+  live = false;
+  const ok = await take({ confirm: true, cwd: '/srv/proj/sub', title: 'Lights' });
+  assert.equal(ok.statusCode, 200);
+  const row = store.get(TID);
+  assert.equal(row.origin, 'takeover');
+  assert.equal(row.project, 'proj');
+  assert.equal(row.status, 'done', 'history changed nothing about the session');
+  assert.equal(row.tokens_out, 0);
+  assert.deepEqual(store.pending(TID), []);
+  const kinds = store.events(TID).map((x) => x.e.k);
+  assert.deepEqual(kinds, ['user', 'text', 'tool', 'result', 'note']);
+  assert.ok(kinds.every((k) => HISTORY_KINDS.has(k)));
+  assert.deepEqual(store.events(TID)[3].e.files, [], 'file ids from elsewhere are dropped');
+  assert.match(store.events(TID)[4].e.text, /from a terminal on TESTBOX/);
+  assert.deepEqual(asked.filter((o) => o !== 'takeover_check'), ['external_read']);
+  assert.equal((await take({ confirm: true, cwd: '/srv/proj' })).statusCode, 409, 'once only');
+
+  // The first send still asks the runner to re-check: the take-over flag rides along.
+  await hub.send(store.get(TID), { text: 'carry on', by: 'devon' });
+  await until(() => r.got.some((f) => f.type === 'req' && f.op === 'send'));
+  assert.equal(r.got.find((f) => f.op === 'send').args.takeover, true);
+  r.ws.close(); await app.close(); close();
+});
