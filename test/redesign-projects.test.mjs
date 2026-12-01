@@ -4,7 +4,7 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { activityLine, crewBarHtml, hueOf, projectRowHtml, teamPageHtml, teamStripHtml, toneOf, workerLine } from '../web/assets/team-view.js';
+import { activityLine, crewBarHtml, currentCrew, hueOf, projectRowHtml, teamPageHtml, teamStripHtml, toneOf, workerLine } from '../web/assets/team-view.js';
 import { accountUsageCardsHtml, newWorkersLine, runsOutLine, usageHtml } from '../web/assets/usage-view.js';
 import { machinesSectionHtml } from '../web/assets/machines-view.js';
 
@@ -49,7 +49,7 @@ test('project row: no workers draws no crew bar, and text is escaped', () => {
   assert.doesNotMatch(html, /<img src=x/);
   assert.doesNotMatch(html, /pcrew/);
   assert.equal(crewBarHtml([]), '');
-  assert.match(crewBarHtml(Array.from({ length: 15 }, (_, i) => w(`w${i}`, 'working'))), /<em>\+3<\/em>/);
+  assert.match(crewBarHtml(Array.from({ length: 15 }, (_, i) => w(`w${i}`, 'working'))), /<em>\+7<\/em>/);
 });
 
 test('toneOf maps every state to one of the five tones', () => {
@@ -190,4 +190,21 @@ test('Usage heading: one dot per machine and online/total, compact', async () =>
   assert.match(h, /<i class="on"><\/i><i class="off"><\/i><b>1\/2<\/b>/);
   assert.match(h, /HomeLab: online, Work PC: offline/);
   assert.equal(machinesDotsHtml([]), '');
+});
+
+test('home row: only the current crew, so a long-running project does not grow a bar of every worker it ever ran', () => {
+  const T = Date.now();
+  const old = (id, state) => ({ id, title: id, state, last_activity: T - 5 * 3600_000, created_at: T - 6 * 3600_000 });
+  const fresh = (id, state) => ({ id, title: id, state, last_activity: T - 60_000, created_at: T - 120_000 });
+  const members = [...Array.from({ length: 9 }, (_, i) => old(`s${i}`, 'stopped')), old('d0', 'done'), fresh('run', 'working'), fresh('new', 'done')];
+  const seen = T - 3600_000; // Devon opened the project an hour ago
+  assert.deepEqual(currentCrew(members, seen).map((m) => m.id), ['run', 'new'], 'running + finished since he looked');
+  assert.equal(currentCrew(members, null).length, 12, 'no mark = everything (the team page)');
+  const row = projectRowHtml({ manager: { id: 'm', project: 'Notivelo', title: 'Notivelo', status: 'idle', seen_at: seen }, members });
+  assert.match(row, /aria-label="1 working · 1 done"/);
+  assert.doesNotMatch(row, /stopped/);
+  // Nothing current: no bar at all, and the row says it is ready rather than "9 stopped".
+  const quiet = projectRowHtml({ manager: { id: 'm', project: 'Notivelo', title: 'Notivelo', status: 'idle', seen_at: seen }, members: members.filter((m) => m.last_activity < seen) });
+  assert.doesNotMatch(quiet, /pcrew/);
+  assert.match(quiet, /Ready for you/);
 });

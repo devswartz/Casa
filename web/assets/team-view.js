@@ -174,7 +174,9 @@ export function toneOf(m) {
   return 'idle';
 }
 
-const CREW_MAX = 12;
+const CREW_MAX = 8;
+/** With no "last looked" mark yet, finished workers count as current for this long. */
+const CREW_RECENT_MS = 12 * 3_600_000;
 /** "2 working · 1 asking · 3 done": short, for under the crew bar. */
 export function crewWords(c) {
   const parts = [];
@@ -184,6 +186,18 @@ export function crewWords(c) {
   if (c.failed) parts.push(`${c.failed} failed`);
   if (c.stopped) parts.push(`${c.stopped} stopped`);
   return parts.join(' · ');
+}
+
+/**
+ * The workers that belong on the home row: everyone still running or asking,
+ * plus those that finished, failed or stopped since Devon last opened the
+ * project (`since`, the manager's seen_at). Managers rotate through many
+ * workers; the full history lives on the team page, never on the home.
+ * `since` null = everything (the team page's view).
+ */
+export function currentCrew(members, since = null) {
+  if (since == null) return members;
+  return members.filter((m) => ['working', 'asking'].includes(stateOf(m)) || (m.last_activity ?? m.updated ?? 0) > since);
 }
 
 /** One segment per worker, in the order they started; past CREW_MAX the rest are counted. */
@@ -222,7 +236,9 @@ export function activityLine(manager, members = []) {
  */
 export function projectRowHtml({ manager, members = [] }, { where = '', when = '', suffix = '', account = '' } = {}) {
   const name = manager.title || manager.project || 'Project';
-  const [line, tone] = activityLine(manager, members);
+  // Only the current crew: the row must not grow with every worker a project ever ran.
+  const crew = currentCrew(members, manager.seen_at ?? Date.now() - CREW_RECENT_MS);
+  const [line, tone] = activityLine(manager, crew);
   const working = tone === 'run';
   const state = tone === 'wait' ? 'Needs you' : tone === 'bad' ? 'Fault' : working ? 'Working' : '';
   const dot = tone || 'idle';
@@ -231,7 +247,7 @@ export function projectRowHtml({ manager, members = [] }, { where = '', when = '
     <span class="pname"><b>${esc(name)}</b>${suffix ? `<s>${esc(suffix)}</s>` : ''}</span>
     <span class="pst"><i class="pdot ${dot}"></i>${esc(state || when)}</span>
     <span class="pln"><em class="${tone}">${esc(line)}</em>${where ? ` · ${esc(where)}` : ''}${account ? ` · ${esc(account)}` : ''}</span>
-    ${crewBarHtml(members)}
+    ${crewBarHtml(crew)}
   </button>`;
 }
 
