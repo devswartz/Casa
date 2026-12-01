@@ -115,16 +115,67 @@ JSON frames over one WebSocket, each typed by `type`; an unknown type is
 ignored on both sides. `hello` carries `v` (currently 1), and casa refuses
 other versions by name. Runner to casa: `hello`, `ev` (durable, acked),
 `file` (durable, acked), `scan` (durable, acked; see below), `delta` and `usage`
-(ephemeral), `reply`. casa's `welcome` carries `features` (today `["scan1"]`);
+(ephemeral), `reply`. casa's `welcome` carries `features` (today `["scan1", "team1"]`);
 a runner sends a `scan` frame only to a casa that lists `scan1`, so either side
-can be deployed first. Casa to
+can be deployed first. Teams (`team1`, still protocol v1): the runner's hello
+lists `features: ["team1"]` and casa offers manager mode only to a runner that
+does; `start`/`send` for a top manager carry `team: {role, ask_deploy, models}`;
+the runner sends a durable `spawn` frame (a worker, or a manager's rotation)
+before any of that session's events, and only to a casa that welcomed with
+`team1`. New event kinds: `team` (worker state and report), `wask` / `wanswer`
+(a worker's question to its manager and the answer). Casa to
 runner: `welcome`, `ack`, `reject`, `req` (`start`, `send`, `answer`,
 `interrupt`, `mode`, `model`, `close`, `rename`, `upload`, `external_list`,
-`external_read`, `takeover_check`).
+`external_read`, `takeover_check`, `stop_worker`, `team_settings`).
 
 Tool approvals are answered ONLY by `req answer`, which casa sends ONLY from
 the phone's cookie-authenticated `POST …/answer`. No tool and no other session
 has a path to it.
+
+## Teams (manager/worker, feature `team1`)
+
+Devon talks to one MANAGER per project; it does no hands-on work and
+delegates to WORKERS, which are ordinary sessions of this runner (`src/team.mjs`,
+git in `src/worktree.mjs`).
+
+- **Manager:** built-in tools limited to `Read`, `Grep`, `Glob`,
+  `AskUserQuestion` (the SDK `tools` option); its approvals stay on the phone.
+  Orchestration tools on the in-process casa MCP server: `start_worker`,
+  `list_workers`, `message_worker`, `wait_for_workers`, `get_result`,
+  `stop_worker`, `merge_worker`, `compact_self`, `rotate_self` (top manager
+  only; a thin wrapper over `Team.handOver()`, which the coming Hand off
+  procedure replaces). Its system prompt carries "ask before deploy" and the
+  project's light/standard/heavy model tiers.
+- **Workers** run in `bypassPermissions`. The billing guards are unchanged
+  (same env builder, preflight and init gate; the init gate checks the mode is
+  really bypass), and `settingSources` still loads `~/.claude`, so the guard
+  hook fires (verified with a real worker on 2026-12-01). Disallowed:
+  `PushNotification`, `SendMessage`, `ListAgents`, `RemoteTrigger`,
+  `SendToProject*`, `Cron*`, `ScheduleWakeup`, `Enter/ExitWorktree`. No
+  `show_user`. A worker's `AskUserQuestion` (or any approval) goes to its
+  DIRECT parent as a `[team]` message and is answered with `message_worker`.
+  It never enters the phone's approval table, and casa's `answer`, `send`,
+  `mode`, `model`, `interrupt` and `close` refuse worker sessions. Workers get
+  `report` and `ask_manager` tools.
+- **Isolation:** each worker in a git project gets a worktree and branch
+  `casa/<id>-<slug>` under `worktreeRoot`. That defaults to `worktrees/`
+  beside this config file, never inside a project; if it sits inside a
+  project's repository, teams are turned off at start-up. Scope locks: a
+  start whose `scope.paths` overlap a live worker's in the same repo is
+  refused with the holder named, and a lock is held until merged or stopped.
+  Non-git projects get no worktree, only the lock, and a warning.
+- **Merge:** dry-run with `git merge-tree` first. It refuses, listing the
+  files, on conflict, on a dirty target checkout, on a target on another
+  branch, or on a worker with uncommitted files. Fast-forward when possible.
+  Cleanup removes the worktree only if clean, and the branch only when it
+  holds nothing unmerged (`discard` on `stop_worker` overrides). Nothing
+  rewrites history.
+- **Limits** (`teamLimits` in config): depth 2 below the top manager, 6 active
+  workers per tree, 90 min and 4M usage units per worker (units: input 1,
+  cache write 1.25, cache read 0.1, output 5, a relative weight only). Over
+  budget means stopped, and the manager is told.
+- **State** persists in `team-state.json` beside the config. After a restart,
+  in-flight workers are `lost`, with their branches kept.
 
 ## Usage scanner
 
@@ -149,6 +200,6 @@ from the repo root.
 `src/safety.mjs` (the guards), `src/session.mjs` (one SDK session),
 `src/normalize.mjs` (SDK message to casa event), `src/runner.mjs` (requests),
 `src/link.mjs` (the socket), `src/external.mjs` (sessions not started here),
-`src/config.mjs`, `src/main.mjs`. In-process MCP tools (`show_user` today) are
+`src/config.mjs`, `src/main.mjs`, `src/team.mjs` (teams), `src/worktree.mjs` (their git). In-process MCP tools (`show_user` today) are
 built in `RunnerSession.options()`. The usage scanner is `src/scanner.mjs`; agent-to-agent
 tools belong in modules of their own beside these.

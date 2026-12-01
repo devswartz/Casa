@@ -49,4 +49,9 @@
   "scanIntervalSec": 15
   // Offsets persist in scan-state.json beside this file unless
   // "scanStateFile" names another path.
+
+  // Manager/worker teams: on unless "teams": false. Worker worktrees go in
+  // "worktreeRoot" (default: worktrees/ beside this file; never inside a
+  // project), team state in "teamStateFile" (default: team-state.json here).
+  // "teamLimits": { "maxDepth": 2, "maxWorkers": 6, "budgetMinutes": 90, "budgetUnits": 4000000 }
 }
