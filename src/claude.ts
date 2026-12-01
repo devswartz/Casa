@@ -702,7 +702,7 @@ export class ClaudeHub {
     this.store.create({
       id: sid, runner: conn.entry.id, account: conn.entry.account, machine: parent.machine, project: parent.project,
       cwd: String(f.cwd ?? parent.cwd).slice(0, 1000), title: String(f.title ?? 'Worker').slice(0, 120), status: 'starting',
-      mode: role === 'manager' ? 'default' : 'bypassPermissions', model: f.model ? String(f.model).slice(0, 80) : null, owner: parent.owner,
+      mode: 'bypassPermissions', model: f.model ? String(f.model).slice(0, 80) : null, owner: parent.owner,
       created_at: now, last_activity: now, fault: null, detail: null, tokens_in: 0, tokens_out: 0, origin: 'casa', api_key_source: null, archived: 0,
       role, parent_id: parent.id, root_id: root.id, depth: Math.max(1, Math.min(9, Number(f.depth) || parent.depth + 1)),
       task: f.task ? String(f.task).slice(0, 8000) : null, scope: j(f.scope, 4000), branch: f.branch ? String(f.branch).slice(0, 200) : null,
@@ -770,7 +770,7 @@ export class ClaudeHub {
     if (to === 'default') return;
     const liveIds = new Set(live.map((l) => l.sid));
     const rows = this.store.db.prepare(`SELECT id FROM claude_sessions WHERE runner = ? AND mode = 'default'
-      AND mode_pinned = 0 AND parent_id IS NULL AND status != 'fault'`).all(runnerId) as { id: string }[];
+      AND (mode_pinned = 0 OR role = 'manager') AND parent_id IS NULL AND status != 'fault'`).all(runnerId) as { id: string }[];
     for (const { id } of rows) {
       if (liveIds.has(id)) {
         try { await this.request(runnerId, 'mode', { sid: id, mode: to }); } catch (e) {

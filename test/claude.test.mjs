@@ -466,6 +466,8 @@ test('existing sessions on the OLD default move to the new one at hello; pinned,
   const PIN = '10000000-0000-4000-8000-000000000003', WORKER = '10000000-0000-4000-8000-000000000004';
   const FAULT = '10000000-0000-4000-8000-000000000005', OTHER = '10000000-0000-4000-8000-000000000006';
   mk(OLD); mk(LIVE, { status: 'idle' }); mk(PIN); h.store.update(PIN, { mode_pinned: 1 });
+  const MGR = '10000000-0000-4000-8000-000000000007';
+  mk(MGR, { role: 'manager', root_id: MGR }); h.store.update(MGR, { mode_pinned: 1 });
   mk(WORKER, { parent_id: OLD, root_id: OLD, role: 'worker' }); mk(FAULT, { status: 'fault' }); mk(OTHER, { runner: 'workpc' });
   const r = await fakeRunner(h.url, { hello: { live: [{ sid: LIVE, status: 'idle', mode: 'default' }] } });
   await until(() => h.store.get(OLD).mode === 'bypassPermissions' && r.got.some((f) => f.op === 'mode'));
@@ -475,6 +477,8 @@ test('existing sessions on the OLD default move to the new one at hello; pinned,
   await until(() => h.store.get(LIVE).mode === 'bypassPermissions');
   assert.equal(r.got.filter((f) => f.op === 'mode').length, 1, 'only the live one needs the runner');
   assert.equal(h.store.get(PIN).mode, 'default', 'Devon chose Ask: left alone');
+  await until(() => h.store.get(MGR).mode === 'bypassPermissions');
+  assert.equal(h.store.get(MGR).mode, 'bypassPermissions', 'a manager never prompts: moved even when pinned');
   assert.equal(h.store.get(WORKER).mode, 'default', 'team members below the top are not touched');
   assert.equal(h.store.get(FAULT).mode, 'default');
   assert.equal(h.store.get(OTHER).mode, 'default', "another runner's sessions wait for that runner's hello");

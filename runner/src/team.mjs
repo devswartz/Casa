@@ -48,6 +48,16 @@ export const TEAM_DEFAULTS = Object.freeze({
 export const MANAGER_BUILTINS = Object.freeze(['Read', 'Grep', 'Glob', 'AskUserQuestion']);
 
 /**
+ * A manager never prompts (Devon, 2026-12-01: only AskUserQuestion and Plan
+ * approvals reach the phone). It is limited by which tools EXIST, not by
+ * prompts: in `default` mode a Read outside its cwd became a phone approval.
+ */
+export const MANAGER_MODE = 'bypassPermissions';
+
+/** Belt and braces behind `tools`: every state-changing built-in, refused by name even if one slipped in. */
+export const MANAGER_DISALLOWED = Object.freeze(['Edit', 'Write', 'MultiEdit', 'NotebookEdit', 'Bash', 'BashOutput', 'KillShell', 'Monitor', 'PowerShell']);
+
+/**
  * Built-in tools a worker must not have. Each one is a path to Devon or out of
  * the worker's lane — all present in CLI 2.1.332's bypass tool list (probed
  * 2026-12-01): a push to his phone, messages to other agents on the box,
@@ -325,7 +335,7 @@ export class Team {
       tools,
       allowedTools: tools.map((t) => `mcp__casa__${t.name}`),
       builtins: isMgr ? [...MANAGER_BUILTINS] : null,
-      disallowedTools: n.parent ? [...WORKER_DISALLOWED] : [],
+      disallowedTools: isMgr ? [...MANAGER_DISALLOWED] : n.parent ? [...WORKER_DISALLOWED] : [],
       systemAppend: isMgr ? managerPrompt(n, { ...this.o, ...this.L }) : workerPrompt(n, this.o),
       keepBase: !n.parent, // the top manager is on Devon's phone; a worker is not
       // Only a worker's questions are re-routed. A TOP manager's approvals stay

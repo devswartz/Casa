@@ -191,7 +191,9 @@ test('a manager session: read-only built-ins, the team tools, its prompt, phone 
   assert.ok(o.allowedTools.includes('mcp__casa__show_user'), 'the top manager can still show Devon things');
   assert.match(o.systemPrompt.append, /driven from Devon's phone/);
   assert.match(o.systemPrompt.append, /ASK BEFORE DEPLOY IS ON/);
-  assert.equal(o.permissionMode, 'default');
+  assert.equal(o.permissionMode, 'bypassPermissions', 'casa asked for default; a manager never prompts');
+  for (const t of ['Edit', 'Write', 'MultiEdit', 'NotebookEdit', 'Bash']) { assert.ok(!o.tools.includes(t) && o.disallowedTools.includes(t), t); }
+  assert.deepEqual(MANAGER_BUILTINS, ['Read', 'Grep', 'Glob', 'AskUserQuestion']);
   assert.equal(h.r.hello().features.includes('team1'), true);
 });
 
@@ -289,7 +291,8 @@ test('caps: concurrent workers per tree, and depth', async () => {
   assert.deepEqual(so.tools, [...MANAGER_BUILTINS]);
   assert.ok(so.allowedTools.includes('mcp__casa__start_worker') && so.allowedTools.includes('mcp__casa__report'));
   assert.ok(!so.allowedTools.includes('mcp__casa__rotate_self'));
-  assert.equal(so.permissionMode, 'default');
+  assert.equal(so.permissionMode, 'bypassPermissions');
+  assert.ok(so.disallowedTools.includes('Bash') && so.disallowedTools.includes('Edit'));
   assert.match((await h.call(sub.data.sid, 'start_worker', { task: 'x', scope: { paths: ['two/a'] } })).error, /concurrency cap/);
   h.team().L.maxWorkers = 6;
   // Its workers must stay inside its scope, and cannot be managers at depth 2.
@@ -498,7 +501,7 @@ test('FORCED FAULT: a worker whose preflight reports an API key never sends a pr
 });
 
 test('FORCED FAULT: a worker that does not come up in bypassPermissions is aborted', async () => {
-  const h = setup({ sdkOpts: { initMode: (o) => (o.permissionMode === 'bypassPermissions' ? 'default' : undefined) } });
+  const h = setup({ sdkOpts: { initMode: (o) => (o.permissionMode === 'bypassPermissions' && role(o) === 'worker' ? 'default' : undefined) } });
   await h.startManager();
   const w = await h.call(MGR, 'start_worker', { task: 'write a.txt x', scope: { paths: ['a.txt'] } });
   await until(() => h.events(w.data.sid, 'fault').length, 4000, 'fault');

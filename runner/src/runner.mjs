@@ -13,7 +13,7 @@ import { MODES, RunnerSession } from './session.mjs';
 import { classify, liveRegistry } from './external.mjs';
 import { normalizeStored } from './normalize.mjs';
 import { withinProjects } from './config.mjs';
-import { Team } from './team.mjs';
+import { MANAGER_MODE, Team } from './team.mjs';
 import { Worktrees } from './worktree.mjs';
 import { digest, gitState, saveDoc } from './handoff.mjs';
 
@@ -102,14 +102,14 @@ export class Runner {
   }
 
   /**
-   * A team node's session: a manager in the mode casa asked for (its tools are
-   * read-only anyway), a worker in bypassPermissions. Either way it is an
+   * A team node's session: a manager in MANAGER_MODE whatever casa's row says (its
+   * tools are read-only, so it never needs a prompt), a worker in bypassPermissions. Either way it is an
    * ordinary RunnerSession: the same env builder, the same two gates.
    */
   launch(node, content, resume) {
     const prev = this.live(node.sid);
     if (prev) { prev.push(content); return prev; }
-    const mode = node.parent ? (node.role === 'manager' ? 'default' : 'bypassPermissions') : (MODES.includes(node.mode) ? node.mode : this.fallbackMode());
+    const mode = node.role === 'manager' ? MANAGER_MODE : node.parent ? 'bypassPermissions' : (MODES.includes(node.mode) ? node.mode : this.fallbackMode());
     const s = this.newSession({ sid: node.sid, cwd: node.cwd, mode, model: node.model, title: resume ? undefined : node.title ?? undefined, resume });
     s.push(content);
     return s;
@@ -279,7 +279,7 @@ export class Runner {
         if (t && a.bare) throw new Error('a bare session cannot be a manager');
         if (t) await this.team.addManager({ sid: a.sid, project: p.name, cwd: p.path, ...t });
         if (a.bare) this.bare.add(a.sid);
-        const s = this.newSession({ sid: a.sid, cwd: p.path, mode: a.mode, model: a.model, title: a.title, resume: false, extras: a.bare ? WRITER_EXTRAS : undefined });
+        const s = this.newSession({ sid: a.sid, cwd: p.path, mode: t ? MANAGER_MODE : a.mode, model: a.model, title: a.title, resume: false, extras: a.bare ? WRITER_EXTRAS : undefined });
         s.push(a.content);
         const node = t ? this.team.get(a.sid) : null;
         return { cwd: p.path, ...(node ? { team: { repo: !!node.repo, branch: node.branch } } : {}) };
@@ -298,7 +298,7 @@ export class Runner {
             const p = this.c.projects.find((x) => withinProjects(a.cwd, [x]));
             await this.team.addManager({ sid: a.sid, project: p?.name ?? a.project ?? '', cwd: a.cwd, ...t });
           }
-          s = this.newSession({ sid: a.sid, cwd: a.cwd, mode: MODES.includes(a.mode) ? a.mode : this.fallbackMode(), model: a.model, resume: true, extras: this.bare.has(a.sid) || a.bare ? WRITER_EXTRAS : undefined });
+          s = this.newSession({ sid: a.sid, cwd: a.cwd, mode: t ? MANAGER_MODE : MODES.includes(a.mode) ? a.mode : this.fallbackMode(), model: a.model, resume: true, extras: this.bare.has(a.sid) || a.bare ? WRITER_EXTRAS : undefined });
         } else if (t) this.team.setSettings(a.sid, t);
         // A setting Devon changed while the manager was busy rides his next message.
         const note = this.team?.takeNotices(a.sid);
