@@ -12,7 +12,10 @@ import type { Principal } from './auth.js';
 import type { Audit } from './audit.js';
 import { verify } from './sign.js';
 import { validateSettings, type Weight } from './usage.js';
-import { MODES, OfflineError, type ClaudeHub, type FileIn, type ImageIn, type Mode, type SessionRow } from './claude.js';
+import {
+  MODES, ManagerExistsError, OfflineError, WorkerReadOnlyError, teamView, teamUsage,
+  type ClaudeHub, type FileIn, type ImageIn, type Mode, type SessionRow,
+} from './claude.js';
 
 const notFound = (reply: any) => reply.code(404).send({ error: 'not_found' });
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -81,6 +84,8 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
   /** Runner-side failures are the user's business: shown, not swallowed. */
   const fail = (reply: any, err: unknown) => {
     if (err instanceof OfflineError) return reply.code(409).send({ error: 'runner_offline', detail: err.message });
+    if (err instanceof WorkerReadOnlyError) return reply.code(403).send({ error: 'worker_read_only', detail: err.message });
+    if (err instanceof ManagerExistsError) return reply.code(409).send({ error: 'manager_exists', detail: err.message, id: err.existing.id });
     return reply.code(502).send({ error: 'runner_error', detail: (err as Error).message });
   };
 
@@ -91,12 +96,24 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
     return row;
   };
 
+  /**
+   * Worker sessions are read-only for Devon (Stop aside): they take input only
+   * from their manager. Every route that types into, answers for, or steers a
+   * session goes through this.
+   */
+  const writable = (req: any, reply: any): SessionRow | null => {
+    const row = session(req, reply);
+    if (!row) return null;
+    if (row.parent_id) { reply.code(403).send({ error: 'worker_read_only', detail: 'worker sessions answer only to their manager' }); return null; }
+    return row;
+  };
+
   app.get('/api/v1/claude', async (req, reply) => {
     if (!gate(req, reply)) return;
     return hub!.overview();
   });
 
-  app.post<{ Body: { runner?: string; project?: string; text?: string; images?: ImageIn[]; files?: FileIn[]; model?: string; mode?: Mode } }>(
+  app.post<{ Body: { runner?: string; project?: string; text?: string; images?: ImageIn[]; files?: FileIn[]; model?: string; mode?: Mode; manager?: boolean } }>(
     '/api/v1/claude/sessions', { bodyLimit: BODY_LIMIT }, async (req, reply) => {
       const p = gate(req, reply);
       if (!p) return;
@@ -106,9 +123,9 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
       if (b.mode && !(MODES as readonly string[]).includes(b.mode)) return reply.code(400).send({ error: 'bad_mode' });
       const bad = hub!.validateAttachments(b.images, b.files);
       if (bad) return reply.code(400).send({ error: 'bad_attachment', detail: bad });
-      log(p, req, `${b.runner}/${b.project}`, { mode: b.mode ?? 'default', model: b.model ?? null, images: (b.images ?? []).length, files: (b.files ?? []).length });
+      log(p, req, `${b.runner}/${b.project}`, { mode: b.mode ?? 'default', model: b.model ?? null, images: (b.images ?? []).length, files: (b.files ?? []).length, manager: b.manager === true });
       try {
-        return await hub!.start({ runner: String(b.runner ?? ''), project: String(b.project ?? ''), text, images: b.images, files: b.files, model: b.model ?? null, mode: b.mode, owner: p.user });
+        return await hub!.start({ runner: String(b.runner ?? ''), project: String(b.project ?? ''), text, images: b.images, files: b.files, model: b.model ?? null, mode: b.mode, owner: p.user, manager: b.manager === true });
       } catch (err) { return fail(reply, err); }
     });
 
@@ -122,14 +139,80 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
       online: hub!.online(row.runner),
       events: hub!.store.events(row.id, after).map((x) => ({ ...x, e: hub!.decorate(x.e) })),
       pending: hub!.store.pending(row.id),
+      ...(row.role === 'manager' || row.parent_id ? { team: teamView(hub!, row) } : {}),
     };
   });
+
+  /** The team panel: the whole tree around a session, with each member's meter digest. */
+  app.get<{ Params: { id: string } }>('/api/v1/claude/sessions/:id/team', async (req, reply) => {
+    if (!gate(req, reply)) return;
+    const row = session(req, reply);
+    if (!row) return;
+    if (row.role !== 'manager' && !row.parent_id) return reply.code(400).send({ error: 'not_in_a_team' });
+    return teamView(hub!, row);
+  });
+
+  /** Devon's one control over a worker: Stop (it, and its sub-workers). Its manager is told. */
+  app.post<{ Params: { id: string } }>('/api/v1/claude/sessions/:id/stop', async (req, reply) => {
+    const p = gate(req, reply);
+    if (!p) return;
+    const row = session(req, reply);
+    if (!row) return;
+    if (!row.parent_id) return reply.code(400).send({ error: 'not_a_worker' });
+    log(p, req, row.id);
+    try { return { ok: true, result: await hub!.stopWorker(row) }; } catch (err) { return fail(reply, err); }
+  });
+
+  /** A manager's "ask before deploy" toggle. */
+  app.post<{ Params: { id: string }; Body: { ask_deploy?: boolean } }>('/api/v1/claude/sessions/:id/team', async (req, reply) => {
+    const p = gate(req, reply);
+    if (!p) return;
+    const row = writable(req, reply);
+    if (!row) return;
+    if (row.role !== 'manager') return reply.code(400).send({ error: 'not_a_manager' });
+    if (typeof req.body?.ask_deploy !== 'boolean') return reply.code(400).send({ error: 'ask_deploy_required' });
+    log(p, req, row.id, { ask_deploy: req.body.ask_deploy });
+    try { return await hub!.setTeam(row, { ask_deploy: req.body.ask_deploy }); } catch (err) { return fail(reply, err); }
+  });
+
+  /** Per-project team defaults: manager mode by default, ask before deploy, and the three model tiers. */
+  app.get<{ Params: { runner: string; project: string } }>('/api/v1/claude/projects/:runner/:project', async (req, reply) => {
+    if (!gate(req, reply)) return;
+    return hub!.store.projectSettings(req.params.runner, req.params.project);
+  });
+
+  app.put<{ Params: { runner: string; project: string }; Body: { manager_default?: boolean; ask_deploy?: boolean; models?: Record<string, unknown> } }>(
+    '/api/v1/claude/projects/:runner/:project', async (req, reply) => {
+      const p = gate(req, reply);
+      if (!p) return;
+      const { runner, project } = req.params;
+      const known = hub!.runnerList().find((r) => r.id === runner)?.projects.some((x) => x.name === project);
+      if (!known) return notFound(reply);
+      const b = req.body ?? {};
+      const patch: Record<string, unknown> = {};
+      if (typeof b.manager_default === 'boolean') patch.manager_default = b.manager_default;
+      if (typeof b.ask_deploy === 'boolean') patch.ask_deploy = b.ask_deploy;
+      if (b.models && typeof b.models === 'object') {
+        const m: Record<string, string> = {};
+        for (const k of ['light', 'standard', 'heavy']) {
+          const v = (b.models as Record<string, unknown>)[k];
+          if (v === undefined) continue;
+          if (typeof v !== 'string' || !/^[\w.:\[\]-]{2,80}$/.test(v)) return reply.code(400).send({ error: 'bad_model', detail: `${k}: ${String(v).slice(0, 40)}` });
+          m[k] = v;
+        }
+        patch.models = m;
+      }
+      log(p, req, `${runner}/${project}`, patch);
+      const out = hub!.store.setProjectSettings(runner, project, patch, p.user);
+      hub!.broadcastOverview();
+      return out;
+    });
 
   app.post<{ Params: { id: string }; Body: { text?: string; images?: ImageIn[]; files?: FileIn[]; compact_first?: boolean } }>(
     '/api/v1/claude/sessions/:id/message', { bodyLimit: BODY_LIMIT }, async (req, reply) => {
       const p = gate(req, reply);
       if (!p) return;
-      const row = session(req, reply);
+      const row = writable(req, reply);
       if (!row) return;
       const b = req.body ?? {};
       const text = String(b.text ?? '').trim();
@@ -150,7 +233,7 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
     '/api/v1/claude/sessions/:id/answer', async (req, reply) => {
       const p = gate(req, reply);
       if (!p) return;
-      const row = session(req, reply);
+      const row = writable(req, reply);
       if (!row) return;
       const b = req.body ?? {};
       if (b.behavior !== 'allow' && b.behavior !== 'deny') return reply.code(400).send({ error: 'bad_behavior' });
@@ -169,7 +252,7 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
     app.post<{ Params: { id: string }; Body: any }>(`/api/v1/claude/sessions/:id/${path}`, async (req, reply) => {
       const p = gate(req, reply);
       if (!p) return;
-      const row = session(req, reply);
+      const row = writable(req, reply);
       if (!row) return;
       const a = args(req.body ?? {}, row);
       if (typeof a === 'string') return reply.code(400).send({ error: a });
@@ -185,7 +268,7 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
   app.post<{ Params: { id: string }; Body: { mode?: string } }>('/api/v1/claude/sessions/:id/mode', async (req, reply) => {
     const p = gate(req, reply);
     if (!p) return;
-    const row = session(req, reply);
+    const row = writable(req, reply);
     if (!row) return;
     const mode = String(req.body?.mode ?? '');
     if (!(MODES as readonly string[]).includes(mode)) return reply.code(400).send({ error: 'bad_mode' });
@@ -200,7 +283,7 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
   app.post<{ Params: { id: string }; Body: { title?: string } }>('/api/v1/claude/sessions/:id/rename', async (req, reply) => {
     const p = gate(req, reply);
     if (!p) return;
-    const row = session(req, reply);
+    const row = writable(req, reply);
     if (!row) return;
     const title = String(req.body?.title ?? '').trim().slice(0, 120);
     if (!title) return reply.code(400).send({ error: 'empty_title' });
@@ -229,7 +312,7 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
   app.post<{ Params: { id: string } }>('/api/v1/claude/sessions/:id/compact', async (req, reply) => {
     const p = gate(req, reply);
     if (!p) return;
-    const row = session(req, reply);
+    const row = writable(req, reply);
     if (!row) return;
     log(p, req, row.id);
     try { await hub!.compact(row, p.user); return { ok: true }; } catch (err) { return fail(reply, err); }
@@ -238,7 +321,7 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
   app.post<{ Params: { id: string } }>('/api/v1/claude/sessions/:id/fresh', async (req, reply) => {
     const p = gate(req, reply);
     if (!p) return;
-    const row = session(req, reply);
+    const row = writable(req, reply);
     if (!row) return;
     log(p, req, row.id);
     try { return { ok: true, ...(await hub!.fresh(row, p.user)) }; } catch (err) { return fail(reply, err); }
@@ -248,7 +331,8 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
   /** The Usage view. Read-only arithmetic over stored rows; no model is asked. */
   app.get<{ Querystring: { days?: string } }>('/api/v1/claude/usage', async (req, reply) => {
     if (!gate(req, reply)) return;
-    return hub!.use.overview({ days: Number(req.query.days) || 7 });
+    const days = Number(req.query.days) || 7;
+    return { ...hub!.use.overview({ days }), teams: teamUsage(hub!, days) };
   });
 
   /** One session's live meter. Works for any session id the scanner has seen, casa's or not. */

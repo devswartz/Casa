@@ -728,6 +728,29 @@ export class UsageService {
   }
 
   /**
+   * A cheap digest per session for the team panel: context now, weighted use,
+   * last activity. One replay per session, not the account-wide meter.
+   */
+  brief(ids: string[]): Record<string, { ctx: number | null; weighted: number; responses: number; last_ts: number } | null> {
+    const settings = this.store.settings();
+    const weights = this.store.weights();
+    const out: Record<string, { ctx: number | null; weighted: number; responses: number; last_ts: number } | null> = {};
+    for (const id of ids) {
+      const rows = this.store.rowsSince(0, id);
+      if (!rows.length) { out[id] = null; continue; }
+      const { scored } = replay(rows, settings.cap, weights);
+      const main = scored.filter((s) => !s.r.agent_id);
+      out[id] = {
+        ctx: main.at(-1)?.ctx ?? null,
+        weighted: scored.reduce((a, s) => a + s.actual, 0),
+        responses: rows.length,
+        last_ts: Math.max(...rows.map((r) => r.ts)),
+      };
+    }
+    return out;
+  }
+
+  /**
    * The live meter for one session: context, weighted use per hour, its share
    * of today and of the last 7 days (its account's), its own score, and the
    * nudge and resume-after-idle states against the stored thresholds.

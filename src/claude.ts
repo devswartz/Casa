@@ -101,9 +101,38 @@ export interface SessionRow {
    * read) beside today's ad-hoc sessions. Nullable, so nothing breaks.
    */
   kind: 'session' | 'agent'; name: string | null; description: string | null;
+  /**
+   * Manager/worker teams (runner feature `team1`). A top manager has role
+   * 'manager' and no parent; a worker has a parent (its DIRECT manager) and a
+   * root (the top manager). JSON columns are stored as text.
+   */
+  role: TeamRole | null; parent_id: string | null; root_id: string | null; depth: number;
+  task: string | null; scope: string | null; branch: string | null; worktree: string | null;
+  model_reason: string | null; budget: string | null; ask_deploy: number;
+  team_state: string | null; team_wait: number; report: string | null; rotated_to: string | null;
 }
 
+export type TeamRole = 'manager' | 'worker' | 'deploy';
+/** Worker states that are still running, and those that hold work for a merge. */
+export const TEAM_ACTIVE = ['working', 'asking'] as const;
+export const DEFAULT_MODELS = { light: 'haiku', standard: 'sonnet', heavy: 'opus' } as const;
+export interface ProjectSettings { runner: string; project: string; manager_default: boolean; ask_deploy: boolean; models: { light: string; standard: string; heavy: string }; updated_at: number | null; updated_by: string | null }
+
+/** Columns added after the table first shipped: [name, SQL type + default]. */
+const TEAM_COLUMNS: [string, string][] = [
+  ['role', 'TEXT'], ['parent_id', 'TEXT'], ['root_id', 'TEXT'], ['depth', 'INTEGER NOT NULL DEFAULT 0'],
+  ['task', 'TEXT'], ['scope', 'TEXT'], ['branch', 'TEXT'], ['worktree', 'TEXT'], ['model_reason', 'TEXT'],
+  ['budget', 'TEXT'], ['ask_deploy', 'INTEGER NOT NULL DEFAULT 0'], ['team_state', 'TEXT'],
+  ['team_wait', 'INTEGER NOT NULL DEFAULT 0'], ['report', 'TEXT'], ['rotated_to', 'TEXT'],
+];
+
 export interface EventRow { seq: number; ts: number; e: Record<string, unknown> }
+
+type TeamField = 'role' | 'parent_id' | 'root_id' | 'depth' | 'task' | 'scope' | 'branch' | 'worktree' | 'model_reason' | 'budget' | 'ask_deploy' | 'team_state' | 'team_wait' | 'report' | 'rotated_to';
+const TEAM_BLANK: Pick<SessionRow, TeamField> = {
+  role: null, parent_id: null, root_id: null, depth: 0, task: null, scope: null, branch: null, worktree: null,
+  model_reason: null, budget: null, ask_deploy: 0, team_state: null, team_wait: 0, report: null, rotated_to: null,
+};
 
 export class ClaudeStore {
   db: Database.Database;
@@ -157,15 +186,66 @@ export class ClaudeStore {
         id TEXT PRIMARY KEY, session_id TEXT NOT NULL, name TEXT NOT NULL, mime TEXT NOT NULL,
         size INTEGER NOT NULL, created_at INTEGER NOT NULL
       );
+      -- Per-project team defaults Devon edits on the page.
+      CREATE TABLE IF NOT EXISTS claude_projects (
+        runner TEXT NOT NULL, project TEXT NOT NULL, manager_default INTEGER NOT NULL DEFAULT 0,
+        ask_deploy INTEGER NOT NULL DEFAULT 0, models TEXT, updated_at INTEGER, updated_by TEXT,
+        PRIMARY KEY (runner, project)
+      );
     `);
+    // Migration: the team columns, added in place to an existing table.
+    const have = new Set((this.db.prepare('PRAGMA table_info(claude_sessions)').all() as { name: string }[]).map((c) => c.name));
+    for (const [name, type] of TEAM_COLUMNS) if (!have.has(name)) this.db.exec(`ALTER TABLE claude_sessions ADD COLUMN ${name} ${type}`);
+    this.db.exec('CREATE INDEX IF NOT EXISTS claude_sessions_root ON claude_sessions (root_id)');
   }
 
-  create(row: Omit<SessionRow, 'pending' | 'kind' | 'name' | 'description'> & Partial<Pick<SessionRow, 'kind' | 'name' | 'description'>>): void {
+  projectSettings(runner: string, project: string): ProjectSettings {
+    const r = this.db.prepare('SELECT * FROM claude_projects WHERE runner = ? AND project = ?').get(runner, project) as any;
+    let models: Record<string, unknown> = {};
+    try { models = r?.models ? JSON.parse(r.models) : {}; } catch { /* defaults */ }
+    const pick = (k: keyof typeof DEFAULT_MODELS) => (typeof models[k] === 'string' && models[k] ? String(models[k]) : DEFAULT_MODELS[k]);
+    return {
+      runner, project, manager_default: !!r?.manager_default, ask_deploy: !!r?.ask_deploy,
+      models: { light: pick('light'), standard: pick('standard'), heavy: pick('heavy') },
+      updated_at: r?.updated_at ?? null, updated_by: r?.updated_by ?? null,
+    };
+  }
+
+  allProjectSettings(): ProjectSettings[] {
+    return (this.db.prepare('SELECT runner, project FROM claude_projects').all() as { runner: string; project: string }[]).map((r) => this.projectSettings(r.runner, r.project));
+  }
+
+  setProjectSettings(runner: string, project: string, patch: Partial<Pick<ProjectSettings, 'manager_default' | 'ask_deploy' | 'models'>>, by: string): ProjectSettings {
+    const cur = this.projectSettings(runner, project);
+    const next = { ...cur, ...patch, models: { ...cur.models, ...(patch.models ?? {}) } };
+    this.db.prepare(`INSERT INTO claude_projects (runner, project, manager_default, ask_deploy, models, updated_at, updated_by)
+      VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (runner, project) DO UPDATE SET manager_default = excluded.manager_default,
+      ask_deploy = excluded.ask_deploy, models = excluded.models, updated_at = excluded.updated_at, updated_by = excluded.updated_by`)
+      .run(runner, project, next.manager_default ? 1 : 0, next.ask_deploy ? 1 : 0, JSON.stringify(next.models), Date.now(), by);
+    return this.projectSettings(runner, project);
+  }
+
+  /** The project's one live manager (not archived, not faulted, not rotated away), if any. */
+  activeManager(runner: string, project: string): SessionRow | null {
+    const r = this.db.prepare(`SELECT id FROM claude_sessions WHERE runner = ? AND project = ? AND role = 'manager'
+      AND parent_id IS NULL AND archived = 0 AND status != 'fault' AND rotated_to IS NULL ORDER BY created_at DESC LIMIT 1`).get(runner, project) as { id: string } | undefined;
+    return r ? this.get(r.id) : null;
+  }
+
+  /** Every session in a team: the top manager's whole tree. */
+  team(rootId: string): SessionRow[] {
+    return this.db.prepare(`SELECT s.*, (SELECT COUNT(*) FROM claude_pending p WHERE p.session_id = s.id) AS pending
+      FROM claude_sessions s WHERE s.root_id = ? AND s.parent_id IS NOT NULL ORDER BY s.created_at`).all(rootId) as SessionRow[];
+  }
+
+  create(row: Omit<SessionRow, 'pending' | 'kind' | 'name' | 'description' | TeamField> & Partial<Pick<SessionRow, 'kind' | 'name' | 'description' | TeamField>>): void {
     this.db.prepare(`INSERT INTO claude_sessions (id, runner, account, machine, project, cwd, title, status, mode, model, owner,
-      created_at, last_activity, fault, detail, tokens_in, tokens_out, origin, api_key_source, archived, kind, name, description)
+      created_at, last_activity, fault, detail, tokens_in, tokens_out, origin, api_key_source, archived, kind, name, description,
+      role, parent_id, root_id, depth, task, scope, branch, worktree, model_reason, budget, ask_deploy, team_state, team_wait, report, rotated_to)
       VALUES (@id, @runner, @account, @machine, @project, @cwd, @title, @status, @mode, @model, @owner,
       @created_at, @last_activity, @fault, @detail, @tokens_in, @tokens_out, @origin, @api_key_source, @archived,
-      @kind, @name, @description)`).run({ kind: 'session', name: null, description: null, ...row });
+      @kind, @name, @description, @role, @parent_id, @root_id, @depth, @task, @scope, @branch, @worktree, @model_reason,
+      @budget, @ask_deploy, @team_state, @team_wait, @report, @rotated_to)`).run({ ...TEAM_BLANK, kind: 'session', name: null, description: null, ...row });
   }
 
   addRateLimit(r: { runner: string; account: string; session_id: string | null; ts: number; info: Record<string, any>; windows: Record<string, any> | null }): void {
@@ -255,6 +335,90 @@ export class ClaudeStore {
 
 // ---------------------------------------------------------------- the hub ---
 
+/** How long the prompt cache stays warm, for the team panel's warm/cold. */
+export const CACHE_WARM_MS = 60 * 60_000;
+
+const parseJson = (s: string | null): any => { if (!s) return null; try { return JSON.parse(s); } catch { return null; } };
+
+/**
+ * The team around a session: its top manager, and every member with the
+ * fields the panel draws (state, model and why, scope, branch, report) and a
+ * meter digest from the usage scanner (context, weighted use, warm/cold).
+ */
+export function teamView(hub: Pick<ClaudeHub, 'store' | 'use'>, row: SessionRow, now = Date.now()) {
+  const rootId = row.root_id ?? row.id;
+  const root = hub.store.get(rootId);
+  const members = hub.store.team(rootId);
+  const ids = [rootId, ...members.map((m) => m.id)];
+  const brief = hub.use.brief(ids);
+  const member = (m: SessionRow) => {
+    const b = brief[m.id] ?? null;
+    return {
+      id: m.id, parent: m.parent_id, depth: m.depth, role: m.role, title: m.title, status: m.status, state: m.team_state,
+      waiting: m.team_wait, model: m.model, model_reason: m.model_reason, scope: parseJson(m.scope) ?? [], branch: m.branch,
+      report: parseJson(m.report), budget: parseJson(m.budget), created_at: m.created_at, last_activity: m.last_activity,
+      ctx: b?.ctx ?? null, weighted: b?.weighted ?? null, responses: b?.responses ?? 0,
+      cache: b ? (now - b.last_ts < CACHE_WARM_MS ? 'warm' : 'cold') : null,
+    };
+  };
+  const totals = { weighted: 0, members: members.length };
+  for (const id of ids) totals.weighted += brief[id]?.weighted ?? 0;
+  return {
+    root: root ? { ...member(root), ask_deploy: !!root.ask_deploy, rotated_to: root.rotated_to } : null,
+    members: members.map(member),
+    summary: teamSummary(members),
+    totals,
+  };
+}
+
+/** "3 working · 1 waiting on manager · 2 done": counts the list card shows. */
+export function teamSummary(members: Pick<SessionRow, 'team_state' | 'team_wait'>[]) {
+  const c = { working: 0, waiting: 0, done: 0, stopped: 0, failed: 0 };
+  for (const m of members) {
+    const st = String(m.team_state ?? '');
+    if (m.team_wait > 0 || st === 'asking') c.waiting += 1;
+    else if (st === 'working') c.working += 1;
+    else if (st === 'done' || st === 'merged') c.done += 1;
+    else if (st === 'failed' || st === 'blocked' || st === 'lost') c.failed += 1;
+    else if (st === 'stopped') c.stopped += 1;
+  }
+  return c;
+}
+
+/**
+ * Worker use by model, for the Usage page's "workers by model" comparison:
+ * how many, how much weighted use each took on average, how many finished
+ * cleanly, and the reasons the managers gave for the choice.
+ */
+export function teamUsage(hub: Pick<ClaudeHub, 'store' | 'use'>, days: number, now = Date.now()) {
+  const since = now - Math.min(90, Math.max(1, days)) * 86_400_000;
+  const rows = hub.store.db.prepare(`SELECT * FROM claude_sessions WHERE parent_id IS NOT NULL AND created_at >= ?`).all(since) as SessionRow[];
+  const brief = hub.use.brief(rows.map((r) => r.id));
+  const by = new Map<string, { model: string; workers: number; weighted: number; done: number; failed: number; reasons: string[] }>();
+  for (const r of rows) {
+    const model = r.model ?? '(default)';
+    const g = by.get(model) ?? { model, workers: 0, weighted: 0, done: 0, failed: 0, reasons: [] };
+    g.workers += 1;
+    g.weighted += brief[r.id]?.weighted ?? 0;
+    if (r.team_state === 'done' || r.team_state === 'merged') g.done += 1;
+    if (r.team_state === 'failed' || r.team_state === 'blocked') g.failed += 1;
+    if (r.model_reason && g.reasons.length < 5 && !g.reasons.includes(r.model_reason)) g.reasons.push(r.model_reason);
+    by.set(model, g);
+  }
+  return [...by.values()].map((g) => ({ ...g, avg_weighted: g.workers ? g.weighted / g.workers : 0 })).sort((a, b) => b.weighted - a.weighted);
+}
+
+/** Sent to a manager by casa's Fresh start: its rotation is the hand-over. */
+export const ROTATE_PROMPT = 'Fresh start requested from casa. Call mcp__casa__rotate_self now with a complete handoff (goal, decisions, every worker\'s state, next steps), then end your turn.';
+
+export class WorkerReadOnlyError extends Error {
+  constructor() { super('worker sessions are read-only here: they answer only to their manager'); }
+}
+
+export class ManagerExistsError extends Error {
+  constructor(readonly existing: SessionRow) { super(`project ${existing.project} already has a manager: “${existing.title}”`); }
+}
+
 export class OfflineError extends Error {
   constructor(readonly runner: string) { super(`runner ${runner} is offline — nothing was sent`); }
 }
@@ -269,7 +433,7 @@ export interface Usage { windows: Record<string, { utilization: number; resetsAt
  */
 export const PROTOCOL = 1;
 /** Frame kinds this casa accepts beyond v1's originals; sent in `welcome`. */
-export const FEATURES = ['scan1'] as const;
+export const FEATURES = ['scan1', 'team1'] as const;
 
 export interface RunnerHello {
   runner: string; account: string; machine: string; platform?: string; version?: string; sdk?: string | null;
@@ -279,6 +443,8 @@ export interface RunnerHello {
   fault?: { code: string; detail: string } | null;
   usage?: Usage | null;
   v?: number;
+  /** Feature flags the runner speaks (`team1` = manager/worker teams). */
+  features?: string[];
   live?: { sid: string; status: Status; mode?: string; model?: string | null; asks?: Record<string, unknown>[] }[];
 }
 
@@ -409,6 +575,13 @@ export class ClaudeHub {
         }
         return this.ack(conn, f.id);
       }
+      case 'spawn': {
+        // A team session the runner started (a worker, or a manager's
+        // rotation). Durable and idempotent: a replay finds the row and acks.
+        if (!conn.hello) return;
+        try { this.onSpawn(conn, f); } catch (e) { this.deps.log(`claude: spawn from ${conn.entry.id} refused: ${(e as Error).message}`); }
+        return this.ack(conn, f.id);
+      }
       case 'usage': {
         if (!conn.hello || !f.windows || typeof f.windows !== 'object') return;
         this.usage.set(conn.entry.id, { windows: f.windows, at: Number(f.at) || Date.now() });
@@ -440,6 +613,65 @@ export class ClaudeHub {
         return;
       }
     }
+  }
+
+  /**
+   * A row for a session the RUNNER started. The parent (and root) must be
+   * sessions this same runner already owns, so a runner cannot graft rows onto
+   * another machine's team, and a worker is owned by its parent's owner.
+   */
+  onSpawn(conn: RunnerConn, f: any): void {
+    const sid = String(f.sid ?? '');
+    if (!/^[0-9a-f-]{36}$/.test(sid)) throw new Error('bad sid');
+    if (this.store.get(sid)) return;
+    const now = Number(f.ts) || Date.now();
+    const owned = (id: unknown) => {
+      const r = typeof id === 'string' ? this.store.get(id) : null;
+      if (!r || r.runner !== conn.entry.id) throw new Error(`session ${String(id).slice(0, 8)} is not one of ${conn.entry.id}'s`);
+      return r;
+    };
+    if (f.rotate_of) {
+      const old = owned(f.rotate_of);
+      if (old.role !== 'manager' || old.parent_id) throw new Error('only a top manager rotates');
+      this.store.create({
+        id: sid, runner: old.runner, account: old.account, machine: old.machine, project: old.project, cwd: old.cwd,
+        title: old.title, status: 'starting', mode: old.mode, model: old.model, owner: old.owner, created_at: now, last_activity: now,
+        fault: null, detail: null, tokens_in: 0, tokens_out: 0, origin: 'casa', api_key_source: null, archived: 0,
+        role: 'manager', root_id: sid, ask_deploy: old.ask_deploy, team_state: 'working',
+      });
+      this.store.db.prepare('UPDATE claude_sessions SET parent_id = ? WHERE parent_id = ?').run(sid, old.id);
+      this.store.db.prepare('UPDATE claude_sessions SET root_id = ? WHERE root_id = ? AND id != ?').run(sid, old.id, old.id);
+      this.store.update(old.id, { rotated_to: sid });
+      const h = this.useStore.addHandoff(old.id, 0, old.owner);
+      this.useStore.setHandoff(h, { state: 'started', new_id: sid });
+      this.ingest(this.store.get(old.id)!, null, now, { k: 'note', text: 'Rotated: the team continues in a fresh manager session', link: sid });
+      this.ingest(this.store.get(sid)!, null, now, { k: 'note', text: `Continued from “${old.title}”`, link: old.id });
+      this.broadcastOverview();
+      return;
+    }
+    const parent = owned(f.parent);
+    const root = owned(f.root);
+    if (parent.role !== 'manager') throw new Error('the parent is not a manager');
+    if (root.id !== (parent.root_id ?? parent.id)) throw new Error('root does not match the parent\'s team');
+    const role: TeamRole = f.role === 'manager' || f.role === 'deploy' ? f.role : 'worker';
+    const j = (v: unknown, n: number) => (v == null ? null : JSON.stringify(v).slice(0, n));
+    this.store.create({
+      id: sid, runner: conn.entry.id, account: conn.entry.account, machine: parent.machine, project: parent.project,
+      cwd: String(f.cwd ?? parent.cwd).slice(0, 1000), title: String(f.title ?? 'Worker').slice(0, 120), status: 'starting',
+      mode: role === 'manager' ? 'default' : 'bypassPermissions', model: f.model ? String(f.model).slice(0, 80) : null, owner: parent.owner,
+      created_at: now, last_activity: now, fault: null, detail: null, tokens_in: 0, tokens_out: 0, origin: 'casa', api_key_source: null, archived: 0,
+      role, parent_id: parent.id, root_id: root.id, depth: Math.max(1, Math.min(9, Number(f.depth) || parent.depth + 1)),
+      task: f.task ? String(f.task).slice(0, 8000) : null, scope: j(f.scope, 4000), branch: f.branch ? String(f.branch).slice(0, 200) : null,
+      worktree: f.worktree ? String(f.worktree).slice(0, 1000) : null, model_reason: f.model_reason ? String(f.model_reason).slice(0, 300) : null,
+      budget: j(f.budget, 500), team_state: 'working',
+    });
+    this.broadcastOverview();
+  }
+
+  /** What a top manager's runner must be told at every start and resume. */
+  teamArg(row: SessionRow): { role: 'manager'; ask_deploy: boolean; models: ProjectSettings['models'] } | undefined {
+    if (row.role !== 'manager' || row.parent_id) return undefined;
+    return { role: 'manager', ask_deploy: !!row.ask_deploy, models: this.store.projectSettings(row.runner, row.project).models };
   }
 
   private ack(conn: RunnerConn, id: unknown): void {
@@ -547,8 +779,24 @@ export class ClaudeHub {
       const h = this.useStore.pendingHandoff(row.id);
       if (h) queueMicrotask(() => { void this.finishHandoff(h, e); });
     } else if (k === 'ask') {
-      this.store.addPending(row.id, String(e.rid), e, ts);
-      notify = 'waiting';
+      if (row.parent_id) {
+        // A worker never has a phone approval: its questions go to its manager
+        // (the runner routes them). If one arrives anyway it is NOT made
+        // answerable here and pushes nothing; the log line makes it visible.
+        this.deps.log(`claude: ignored a phone approval from worker session ${row.id}`);
+      } else {
+        this.store.addPending(row.id, String(e.rid), e, ts);
+        notify = 'waiting';
+      }
+    } else if (k === 'team') {
+      patch.team_state = String(e.state ?? '').slice(0, 20) || null;
+      if (e.report) patch.report = JSON.stringify(e.report).slice(0, 20_000);
+      if (!(TEAM_ACTIVE as readonly string[]).includes(String(e.state))) patch.team_wait = 0;
+      if (typeof e.next === 'string') patch.rotated_to = e.next;
+    } else if (k === 'wask') {
+      patch.team_wait = row.team_wait + 1;
+    } else if (k === 'wanswer') {
+      patch.team_wait = Math.max(0, row.team_wait - 1);
     } else if (k === 'answered') {
       this.store.dropPending(row.id, String(e.rid));
     }
@@ -629,6 +877,7 @@ export class ClaudeHub {
     return {
       runners: this.runnerList().map((r) => ({ ...r, limits: windowsOf(this.store.rateLimitSnaps(r.account, now - 8 * 86_400_000), now, settings) })),
       sessions: this.store.list(),
+      projects: this.store.allProjectSettings(),
       rejected: this.rejected.slice(0, 5),
       push: { configured: this.deps.push?.configured() ?? false, ...this.pushStats },
       files: this.deps.signingSecret !== '',
@@ -640,9 +889,18 @@ export class ClaudeHub {
   async notify(row: SessionRow, why: 'waiting' | 'done' | 'error' | 'fault', e: Record<string, unknown>): Promise<void> {
     const push = this.deps.push;
     if (!push?.configured()) return;
+    // Workers never reach Devon: no pushes, whatever happens to them.
+    if (row.parent_id) return;
+    // A manager's turn often ends while its workers still run: that is not
+    // "finished". It pushes when it needs Devon, or when the batch is done.
+    let batch = false;
+    if (row.role === 'manager' && why === 'done') {
+      if (this.store.team(row.id).some((w) => (TEAM_ACTIVE as readonly string[]).includes(String(w.team_state)))) return;
+      batch = this.store.team(row.id).length > 0;
+    }
     // Devon is looking at this session right now: the page already shows it.
     for (const p of this.phones) if (p.focus === row.id && p.visible && p.ws.readyState === 1) return;
-    const title = why === 'waiting' ? 'Claude is waiting for you' : why === 'done' ? 'Claude finished'
+    const title = why === 'waiting' ? 'Claude is waiting for you' : why === 'done' ? (batch ? 'Your team finished' : 'Claude finished')
       : why === 'fault' ? 'Claude session stopped (billing guard)' : 'Claude session stopped';
     let body = row.title;
     if (why === 'waiting') {
@@ -705,12 +963,18 @@ export class ClaudeHub {
     return out;
   }
 
-  async start(o: { runner: string; project: string; text: string; images?: ImageIn[]; files?: FileIn[]; model?: string | null; mode?: Mode; owner: string }): Promise<SessionRow> {
+  async start(o: { runner: string; project: string; text: string; images?: ImageIn[]; files?: FileIn[]; model?: string | null; mode?: Mode; owner: string; manager?: boolean }): Promise<SessionRow> {
     const conn = this.runners.get(o.runner);
     if (!conn?.hello) throw new OfflineError(o.runner);
     if (conn.hello.fault) throw new Error(`runner ${o.runner} has a preflight fault: ${conn.hello.fault.code}`);
     const project = conn.hello.projects.find((p) => p.name === o.project);
     if (!project) throw new Error(`runner ${o.runner} has no project ${o.project}`);
+    const settings = this.store.projectSettings(o.runner, project.name);
+    if (o.manager) {
+      if (!(conn.hello.features ?? []).includes('team1')) throw new Error(`runner ${o.runner} is too old for manager mode; update it first`);
+      const existing = this.store.activeManager(o.runner, project.name);
+      if (existing) throw new ManagerExistsError(existing);
+    }
     const mode: Mode = o.mode && (MODES as readonly string[]).includes(o.mode) ? o.mode : 'default';
     const id = randomUUID();
     const now = Date.now();
@@ -719,12 +983,14 @@ export class ClaudeHub {
       id, runner: o.runner, account: conn.entry.account, machine: conn.hello.machine, project: project.name, cwd: project.path,
       title, status: 'starting', mode, model: o.model || null, owner: o.owner, created_at: now, last_activity: now,
       fault: null, detail: null, tokens_in: 0, tokens_out: 0, origin: 'casa', api_key_source: null, archived: 0,
+      ...(o.manager ? { role: 'manager' as const, root_id: id, ask_deploy: settings.ask_deploy ? 1 : 0, team_state: 'working' } : {}),
     });
     try {
       const paths = await this.uploadFiles(o.runner, project.path, o.files ?? []);
       const { blocks, fids } = this.content(id, o.text, o.images ?? [], paths);
       this.ingest(this.store.get(id)!, null, now, { k: 'user', text: o.text, images: fids, files: paths, by: o.owner });
-      await this.request(o.runner, 'start', { sid: id, project: project.name, content: blocks, model: o.model || null, mode, title });
+      const team = this.teamArg(this.store.get(id)!);
+      await this.request(o.runner, 'start', { sid: id, project: project.name, content: blocks, model: o.model || null, mode, title, ...(team ? { team } : {}) });
     } catch (err) {
       this.ingest(this.store.get(id)!, null, Date.now(), { k: 'status', status: 'error', detail: (err as Error).message });
       throw err;
@@ -746,6 +1012,7 @@ export class ClaudeHub {
    * prompt was recorded, the log says so right under it.
    */
   async send(row: SessionRow, o: { text: string; images?: ImageIn[]; files?: FileIn[]; by: string }): Promise<void> {
+    if (row.parent_id) throw new WorkerReadOnlyError();
     if (row.status === 'fault') throw new Error('this session was stopped by the billing guard; start a new one');
     if (!this.online(row.runner)) throw new OfflineError(row.runner);
     const paths = await this.uploadFiles(row.runner, row.cwd, o.files ?? []);
@@ -753,7 +1020,8 @@ export class ClaudeHub {
     this.ingest(row, null, Date.now(), { k: 'user', text: o.text, images: fids, files: paths, by: o.by });
     const takeover = row.origin === 'takeover' && !this.store.events(row.id).some((x) => x.e.k === 'init');
     try {
-      await this.request(row.runner, 'send', { sid: row.id, cwd: row.cwd, mode: row.mode, model: row.model, content: blocks, takeover });
+      const team = this.teamArg(row);
+      await this.request(row.runner, 'send', { sid: row.id, cwd: row.cwd, mode: row.mode, model: row.model, content: blocks, takeover, ...(team ? { team } : {}) });
     } catch (err) {
       this.ingest(this.store.get(row.id)!, null, Date.now(), { k: 'note', level: 'error', text: `Not delivered: ${(err as Error).message}` });
       throw err;
@@ -762,6 +1030,7 @@ export class ClaudeHub {
 
   /** casa-started (or taken-over) sessions are the only ones casa may type into. */
   controllable(row: SessionRow): string | null {
+    if (row.parent_id) return 'worker sessions answer only to their manager';
     if (row.status === 'fault') return 'this session was stopped by the billing guard; start a new one';
     if (!this.online(row.runner)) return `runner ${row.runner} is offline — nothing was sent`;
     return null;
@@ -778,10 +1047,11 @@ export class ClaudeHub {
    */
   async compact(row: SessionRow, by: string): Promise<void> {
     const why = this.controllable(row);
-    if (why) throw row.status === 'fault' ? new Error(why) : new OfflineError(row.runner);
+    if (why) throw row.status === 'fault' || row.parent_id ? new Error(why) : new OfflineError(row.runner);
     this.ingest(row, null, Date.now(), { k: 'user', text: '/compact', by, command: true });
     try {
-      await this.request(row.runner, 'send', { sid: row.id, cwd: row.cwd, mode: row.mode, model: row.model, content: '/compact', takeover: false });
+      const team = this.teamArg(row);
+      await this.request(row.runner, 'send', { sid: row.id, cwd: row.cwd, mode: row.mode, model: row.model, content: '/compact', takeover: false, ...(team ? { team } : {}) });
     } catch (err) {
       this.ingest(this.store.get(row.id)!, null, Date.now(), { k: 'note', level: 'error', text: `Compact not delivered: ${(err as Error).message}` });
       throw err;
@@ -796,8 +1066,14 @@ export class ClaudeHub {
    */
   async fresh(row: SessionRow, by: string): Promise<{ handoff: number }> {
     const why = this.controllable(row);
-    if (why) throw row.status === 'fault' ? new Error(why) : new OfflineError(row.runner);
+    if (why) throw row.status === 'fault' || row.parent_id ? new Error(why) : new OfflineError(row.runner);
     if (['starting', 'running', 'waiting'].includes(row.status)) throw new Error('Claude is mid-turn; let it finish or interrupt it first');
+    if (this.teamArg(row)) {
+      // A manager's Fresh start is its own rotation: only it can hand the
+      // team over (rotate_self re-parents the workers in the runner).
+      await this.send(row, { text: ROTATE_PROMPT, by });
+      return { handoff: 0 };
+    }
     if (this.useStore.pendingHandoff(row.id)) throw new Error('a handoff is already being written');
     const conn = this.runners.get(row.runner);
     if (!conn?.hello?.projects.some((p) => p.name === row.project)) throw new Error(`runner ${row.runner} no longer offers project ${row.project}`);
@@ -841,7 +1117,29 @@ export class ClaudeHub {
   }
 
   async answer(row: SessionRow, rid: string, a: Record<string, unknown>): Promise<void> {
+    if (row.parent_id) throw new WorkerReadOnlyError();
     if (!this.store.pendingRids(row.id).includes(rid)) throw new Error('that request is no longer waiting');
     await this.request(row.runner, 'answer', { sid: row.id, rid, answer: a });
+  }
+
+  // -------------------------------------------------------------- teams ---
+  /** Devon's Stop button on a worker: the runner stops it (and its sub-workers) and tells its manager. */
+  async stopWorker(row: SessionRow): Promise<unknown> {
+    if (!row.parent_id) throw new Error('not a worker session');
+    if (!this.online(row.runner)) throw new OfflineError(row.runner);
+    return this.request(row.runner, 'stop_worker', { sid: row.id });
+  }
+
+  /** The manager's "ask before deploy" toggle: stored, and told to the live runner. */
+  async setTeam(row: SessionRow, o: { ask_deploy: boolean }): Promise<{ ask_deploy: boolean; live: boolean }> {
+    if (row.role !== 'manager' || row.parent_id) throw new Error('not a top manager');
+    this.store.update(row.id, { ask_deploy: o.ask_deploy ? 1 : 0 });
+    this.ingest(this.store.get(row.id)!, null, Date.now(), { k: 'note', text: o.ask_deploy ? 'Ask before deploy: on' : 'Ask before deploy: off' });
+    let live = false;
+    if (this.online(row.runner)) {
+      try { await this.request(row.runner, 'team_settings', { sid: row.id, ask_deploy: o.ask_deploy }); live = true; } catch { /* applied at its next resume */ }
+    }
+    this.broadcastOverview();
+    return { ask_deploy: o.ask_deploy, live };
   }
 }
