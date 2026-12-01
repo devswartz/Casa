@@ -121,7 +121,12 @@ export type TeamRole = 'manager' | 'worker' | 'deploy';
 /** Worker states that are still running, and those that hold work for a merge. */
 export const TEAM_ACTIVE = ['working', 'asking'] as const;
 export const DEFAULT_MODELS = { light: 'haiku', standard: 'sonnet', heavy: 'opus' } as const;
-export interface ProjectSettings { runner: string; project: string; manager_default: boolean; ask_deploy: boolean; models: { light: string; standard: string; heavy: string }; updated_at: number | null; updated_by: string | null }
+export interface ProjectSettings {
+  runner: string; project: string; manager_default: boolean; ask_deploy: boolean; models: { light: string; standard: string; heavy: string };
+  updated_at: number | null; updated_by: string | null;
+  /** The project's git remote and branch, as last measured on its machine (Hand off records it; "Move project" builds on it). */
+  repo: { url: string; branch: string | null; seen_at: number | null } | null;
+}
 
 /** Columns added after the table first shipped: [name, SQL type + default]. */
 const TEAM_COLUMNS: [string, string][] = [
@@ -204,6 +209,9 @@ export class ClaudeStore {
     const have = new Set((this.db.prepare('PRAGMA table_info(claude_sessions)').all() as { name: string }[]).map((c) => c.name));
     for (const [name, type] of [...TEAM_COLUMNS, ['mode_pinned', 'INTEGER NOT NULL DEFAULT 0'] as [string, string]]) if (!have.has(name)) this.db.exec(`ALTER TABLE claude_sessions ADD COLUMN ${name} ${type}`);
     this.db.exec('CREATE INDEX IF NOT EXISTS claude_sessions_root ON claude_sessions (root_id)');
+    // Migration: the project's repository (every project is a GitHub repo; Devon, 2026-12-01).
+    const pc = new Set((this.db.prepare('PRAGMA table_info(claude_projects)').all() as { name: string }[]).map((c) => c.name));
+    for (const [n, t] of [['repo_url', 'TEXT'], ['repo_branch', 'TEXT'], ['repo_seen_at', 'INTEGER']]) if (!pc.has(n!)) this.db.exec(`ALTER TABLE claude_projects ADD COLUMN ${n} ${t}`);
   }
 
   projectSettings(runner: string, project: string): ProjectSettings {
@@ -215,7 +223,15 @@ export class ClaudeStore {
       runner, project, manager_default: !!r?.manager_default, ask_deploy: !!r?.ask_deploy,
       models: { light: pick('light'), standard: pick('standard'), heavy: pick('heavy') },
       updated_at: r?.updated_at ?? null, updated_by: r?.updated_by ?? null,
+      repo: r?.repo_url ? { url: String(r.repo_url), branch: r.repo_branch ?? null, seen_at: r.repo_seen_at ?? null } : null,
     };
+  }
+
+  /** Records where a project's code lives. Never touches its other settings. */
+  setProjectRepo(runner: string, project: string, repo: { url: string; branch: string | null }): void {
+    this.db.prepare(`INSERT INTO claude_projects (runner, project, repo_url, repo_branch, repo_seen_at) VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT (runner, project) DO UPDATE SET repo_url = excluded.repo_url, repo_branch = excluded.repo_branch, repo_seen_at = excluded.repo_seen_at`)
+      .run(runner, project, repo.url, repo.branch, Date.now());
   }
 
   allProjectSettings(): ProjectSettings[] {

@@ -166,11 +166,21 @@ export function writerPrompt(digest: string, meta: { title: string; machine: str
 export const WRITER_CHECK_PROMPT = CHECK_PROMPT.replace('against this whole conversation', 'against the transcript above');
 
 /** The new session's first prompt. Its first reply confirms the key points back. */
-export function firstPrompt(o: { doc: string; oldTitle: string; oldId: string; machine: string; path: string | null; manager?: boolean; crossFrom?: string | null }): string {
+/** Where a project's code lives: every project is a GitHub repository (Devon's rule, 2026-12-01). */
+export interface RepoRef { url: string | null; branch: string | null; head: string | null }
+
+export function firstPrompt(o: { doc: string; oldTitle: string; oldId: string; machine: string; path: string | null; manager?: boolean; crossFrom?: string | null; repo?: RepoRef | null; targetPath?: string | null }): string {
+  // Moving machines = push on the old one, pull on the new one; the handoff carries the context.
+  const bring = o.crossFrom
+    ? (o.repo?.url
+      ? `FIRST, before anything else: bring the code over. If ${o.targetPath ?? 'the project directory'} is not yet a checkout of ${o.repo.url}, clone it there; otherwise fetch. Then check out ${o.repo.branch ?? 'the branch named in Key references'} and pull${o.repo.head ? ` (it should include commit ${o.repo.head})` : ''}. If that fails, or the tree has changes of its own, stop and tell Devon.`
+      : `FIRST: casa found no git remote for this work on ${o.crossFrom}. Check Key references for where the code is; if it cannot be fetched, stop and tell Devon.`)
+    : '';
   return [
     `[Hand off] You are continuing work from an earlier session, "${o.oldTitle}" (${o.oldId.slice(0, 8)} on ${o.machine}), which Devon handed off to you. That session is archived and read-only; do not try to resume it.`,
     `The handoff below is your whole context${o.path ? ` (also saved at ${o.path})` : ''}.${o.crossFrom ? ` It was written on ${o.crossFrom}; check Key references for what must be fetched or pushed before you start.` : ''}`,
-    'Your FIRST reply, before using any tool: confirm the key points back to Devon in at most 8 short bullets: the goal, where it stands, what is in flight, the very next step you will take, and any open questions.',
+    bring,
+    `Your ${bring ? 'first reply, once the code is in place' : 'FIRST reply, before using any tool'}: confirm the key points back to Devon in at most 8 short bullets: the goal, where it stands, what is in flight, the very next step you will take, and any open questions.`,
     o.manager
       ? 'Then carry on as the manager: list_workers shows your team, which carried over. Save any "Memory: to save" items through a worker.'
       : 'If it lists "Memory: to save" items, save them. Then stop and wait for Devon\'s go-ahead.',
@@ -180,10 +190,11 @@ export function firstPrompt(o: { doc: string; oldTitle: string; oldId: string; m
 }
 
 /** The document as stored: a two-line provenance header, then the handoff itself. */
-export function renderDoc(body: string, m: { at: number; oldTitle: string; oldId: string; from: string; newId: string; to: string; warnings?: string[] }): string {
+export function renderDoc(body: string, m: { at: number; oldTitle: string; oldId: string; from: string; newId: string; to: string; warnings?: string[]; repo?: RepoRef | null }): string {
   const when = new Date(m.at).toISOString().replace('T', ' ').slice(0, 16);
   const lines = [
     `> casa hand off · ${when} UTC · from “${m.oldTitle}” (${m.oldId.slice(0, 8)}, ${m.from}) → ${m.newId.slice(0, 8)} (${m.to})`,
+    ...(m.repo?.url ? [`> Repo: ${m.repo.url} · branch ${m.repo.branch ?? '(detached)'}${m.repo.head ? ` · ${m.repo.head}` : ''}`] : []),
     ...(m.warnings ?? []).map((w) => `> ⚠ ${w}`),
     '',
     body.trim(),
@@ -273,14 +284,14 @@ export interface HandoffRow {
   id: number; old_id: string; new_id: string | null; state: string; requested_at: number; by: string | null; detail: string | null;
   kind: string | null; src_runner: string | null; src_kind: string | null; src_title: string | null; target: string | null;
   steps: string | null; doc: string | null; doc_path: string | null; writer_id: string | null; card_id: string | null;
-  warnings: string | null; updated_at: number | null;
+  warnings: string | null; updated_at: number | null; repo: string | null;
 }
 
 /** Columns added to the usage phase's claude_handoffs table, in place. */
 const HANDOFF_COLUMNS: [string, string][] = [
   ['kind', "TEXT NOT NULL DEFAULT 'fresh'"], ['src_runner', 'TEXT'], ['src_kind', 'TEXT'], ['src_title', 'TEXT'],
   ['target', 'TEXT'], ['steps', 'TEXT'], ['doc', 'TEXT'], ['doc_path', 'TEXT'], ['writer_id', 'TEXT'],
-  ['card_id', 'TEXT'], ['warnings', 'TEXT'], ['updated_at', 'INTEGER'],
+  ['card_id', 'TEXT'], ['warnings', 'TEXT'], ['updated_at', 'INTEGER'], ['repo', 'TEXT'],
 ];
 
 export interface HiddenRow { runner: string; tid: string; archived_at: number; by: string; moved_to: string | null; title: string | null; cwd: string | null }
@@ -453,10 +464,13 @@ export class Handoffs {
   }
 
   /** Git facts on the OLD machine and what they would leave behind. Only for a move to another machine. */
-  async localOnly(runner: string, cwd: string, machine: string): Promise<{ git: GitState | null; warnings: string[] }> {
+  async localOnly(runner: string, cwd: string, machine: string, project?: string | null): Promise<{ git: GitState | null; warnings: string[]; repo: RepoRef | null }> {
     let g: GitState | null = null;
     try { g = await this.hub.request<GitState>(runner, 'git_state', { cwd }, 30_000); } catch { g = null; }
-    return { git: g, warnings: gitWarnings(g, machine, cwd) };
+    const repo = g?.repo ? { url: g.remote, branch: g.branch, head: g.head } : null;
+    // The project -> repository mapping, kept with the project's defaults for the coming "Move project" flow.
+    if (project && repo?.url) this.hub.store.setProjectRepo(runner, project, { url: repo.url, branch: repo.branch });
+    return { git: g, warnings: gitWarnings(g, machine, cwd), repo };
   }
 
   // ---------------------------------------------------------- begin ---
@@ -520,7 +534,8 @@ export class Handoffs {
     } catch (err) {
       throw new HandoffError('quiesce', (err as Error).message);
     }
-    const warnings = cross ? (await this.localOnly(src.runner, src.cwd, srcMachine)).warnings : [];
+    const lo = cross ? await this.localOnly(src.runner, src.cwd, srcMachine, srcProject.name) : null;
+    const warnings = lo?.warnings ?? [];
     // The throwaway writer: an ordinary casa session (same billing gates),
     // archived from the start, with no tools, on the project's light tier.
     const light = this.hub.store.projectSettings(src.runner, srcProject.name).models.light;
@@ -529,7 +544,7 @@ export class Handoffs {
       old_id: src.id, by: o.by, src_runner: src.runner, src_kind: 'terminal', src_title: title, new_id: newId, card_id: writerId,
       target: { runner: target.runner, project: target.project, model: target.model ?? null, machine: dst.machine ?? dst.id, account: dst.account, cross: !!cross },
     });
-    this.store.patch(hid, { writer_id: writerId, warnings: JSON.stringify(warnings) });
+    this.store.patch(hid, { writer_id: writerId, warnings: JSON.stringify(warnings), repo: lo?.repo ? JSON.stringify(lo.repo) : null });
     steps[0]!.state = 'ok';
     steps[0]!.detail = `not running in a terminal; read ${d.messages} messages${d.omitted ? ` (${d.omitted} lines left out to fit)` : ''}`;
     const prompt = writerPrompt(d.text, { title, machine: srcMachine, cwd: src.cwd, omitted: d.omitted }, { cross, warnings });
@@ -591,15 +606,16 @@ export class Handoffs {
         await this.nextTurn(row.id, this.t.busyMs, 'the turn in progress');
       }
       let warnings: string[] = [];
-      if (c.cross) warnings = (await this.localOnly(row.runner, row.cwd, c.srcMachine)).warnings;
+      if (c.cross) warnings = (await this.localOnly(row.runner, row.cwd, c.srcMachine, row.project)).warnings;
       const reply = await this.turn(this.hub.store.get(row.id)!, quiescePrompt({ manager: c.manager, cross: c.cross, commitPush: c.commitPush && warnings.length > 0 }), 'the quiesce turn');
       const q = parseQuiesce(reply);
       if (!q) throw new HandoffError('quiesce', 'it did not confirm it is at a clean point (no <quiesce> line)');
       if (!q.ok) throw new HandoffError('quiesce', `it cannot reach a clean point: ${q.detail}`);
       if (c.cross) {
         // Measured again AFTER quiescing (and any commit and push it did).
-        warnings = (await this.localOnly(row.runner, row.cwd, c.srcMachine)).warnings;
-        this.store.patch(hid, { warnings: JSON.stringify(warnings) });
+        const lo = await this.localOnly(row.runner, row.cwd, c.srcMachine, row.project);
+        warnings = lo.warnings;
+        this.store.patch(hid, { warnings: JSON.stringify(warnings), repo: lo.repo ? JSON.stringify(lo.repo) : null });
       }
       set(0, warnings.length ? 'warn' : 'ok', [q.detail, ...warnings.map((w) => `⚠ ${w}`)].filter(Boolean).join(' · ').slice(0, 600));
     } catch (err) {
@@ -662,8 +678,9 @@ export class Handoffs {
     const hits = scanSecrets(doc);
     if (hits.length) { set(3, 'fail', secretWhy(hits)); return this.fail(hid, steps, `refused: ${secretWhy(hits)}`, 'refused'); }
     const now = Date.now();
+    const repo: RepoRef | null = h.repo ? JSON.parse(h.repo) : (this.store.get(hid)!.repo ? JSON.parse(this.store.get(hid)!.repo!) : null);
     const full = renderDoc(doc, {
-      at: now, oldTitle: c.oldTitle, oldId: c.oldId, from: `${c.srcMachine}`, newId, to: `${target.machine}/${target.project}`, warnings: c.warnings,
+      at: now, oldTitle: c.oldTitle, oldId: c.oldId, from: `${c.srcMachine}`, newId, to: `${target.machine}/${target.project}`, warnings: c.warnings, repo,
     });
     this.store.patch(hid, { doc: full });
     let path: string | null = null;
@@ -684,7 +701,8 @@ export class Handoffs {
 
     // 6 START.
     set(5, 'run');
-    const prompt = firstPrompt({ doc: full, oldTitle: c.oldTitle, oldId: c.oldId, machine: c.srcMachine, path, manager: c.manager, crossFrom: c.cross ? c.srcMachine : null });
+    const targetPath = this.hub.runnerList().find((r) => r.id === target.runner)?.projects.find((p) => p.name === target.project)?.path ?? null;
+    const prompt = firstPrompt({ doc: full, oldTitle: c.oldTitle, oldId: c.oldId, machine: c.srcMachine, path, manager: c.manager, crossFrom: c.cross ? c.srcMachine : null, repo, targetPath });
     let fresh: SessionRow;
     try {
       if (c.manager) fresh = await this.startManager(c.closeOld!, newId, prompt, h.by ?? 'devon');

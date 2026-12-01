@@ -341,7 +341,7 @@ test('a session that faults during the hand off stops it with the reason', async
 // --------------------------------------------------------- cross-account ---
 
 test('cross-account: local-only work is warned about before (check), during (card) and after (document, first prompt)', async () => {
-  const dirty = { repo: '/srv/proj', branch: 'feat', head: 'abc', upstream: null, remote: null, ahead: null, dirty: ['src/a.ts', 'src/b.ts'] };
+  const dirty = { repo: '/srv/proj', branch: 'feat', head: 'abc', upstream: null, remote: 'https://github.com/example/proj.git', ahead: null, dirty: ['src/a.ts', 'src/b.ts'] };
   assert.deepEqual(gitWarnings(dirty, 'HOMELAB', '/srv/proj'), ['2 uncommitted files on HOMELAB (src/a.ts, src/b.ts)', 'branch feat has no upstream: its commits exist only on HOMELAB']);
   assert.deepEqual(gitWarnings({ ...dirty, upstream: 'origin/feat', ahead: 3, dirty: [] }, 'H', '/p'), ['3 commits on feat not pushed to origin/feat']);
   assert.deepEqual(gitWarnings({ ...dirty, upstream: 'origin/feat', ahead: 0, dirty: [] }, 'H', '/p'), [], 'pushed and clean: nothing to warn about');
@@ -376,6 +376,11 @@ test('cross-account: local-only work is warned about before (check), during (car
   assert.equal(start.args.project, 'repo');
   assert.match(start.args.content.at(-1).text, /written on HOMELAB; check Key references/);
   assert.equal(h.store.get(res.json().new_id).account, 'work');
+  // Every project is a repo: the remote and branch ride in the doc, the project record and the first instruction.
+  assert.match(row.doc, /^> Repo: https:\/\/github.com\/example\/proj.git · branch feat · abc$/m);
+  assert.match(start.args.content.at(-1).text, /FIRST, before anything else: bring the code over. If C:\\code\\repo is not yet a checkout of https:\/\/github.com\/example\/proj.git, clone it there[\s\S]*check out feat and pull \(it should include commit abc\)/);
+  assert.deepEqual(h.store.projectSettings('ct105', 'proj').repo?.url, 'https://github.com/example/proj.git');
+  assert.equal(h.store.projectSettings('ct105', 'proj').repo.branch, 'feat');
   work.ws.close();
   h.close();
 });
