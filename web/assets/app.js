@@ -19,7 +19,7 @@ import {
   askHtml, composerHtml, extComposer, extHeadHtml, extViewState, latestTodos, listHtml, logHtml, machineName, mergeSessions,
   newHtml, sessionHeadHtml, todoHtml,
 } from './claude-view.js?v=22';
-import { WORKER_LOCK, defaultsHtml, teamPanelHtml, workerHeadHtml } from './team-view.js?v=22';
+import { defaultsHtml, teamPanelHtml, workerBarHtml, workerHeadHtml } from './team-view.js?v=22';
 import { followDom } from './claude-scroll.js?v=22';
 import { goBack, goTo, replaceWith } from './claude-nav.js?v=22';
 import { meterHtml, settingsHtml, usageHtml } from './usage-view.js?v=22';
@@ -1776,6 +1776,8 @@ function claudePaintComposer() {
   const pos = focused ? ta.selectionStart : null;
   if (ta) CL.draft.text = ta.value;
   const isNew = CL.route === 'claude/new';
+  // A worker is read-only: no input at all, one solid line saying why.
+  if (!isNew && !CL.extView && CL.session?.parent_id) { c.innerHTML = workerBarHtml(); return; }
   let ext = null;
   if (CL.extView) {
     const { r, state } = claudeExtState();
@@ -1785,7 +1787,7 @@ function claudePaintComposer() {
     online: isNew ? true : ext ? ext.online : CL.online,
     status: isNew || ext ? 'idle' : CL.session?.status,
     draft: CL.draft, commands: claudeCommands(), slash: CL.slash,
-    notice: ext?.notice || null, lock: ext?.lock || (CL.session?.parent_id && !isNew ? WORKER_LOCK : null),
+    notice: ext?.notice || null, lock: ext?.lock || null,
   });
   const t2 = c.querySelector('textarea');
   if (t2) {

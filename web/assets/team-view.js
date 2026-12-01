@@ -14,7 +14,10 @@
  */
 import { svg } from './icons.js?v=22';
 import { esc } from './parts.js?v=22';
-import { ktok, wu } from './usage-view.js?v=22';
+import { ktok, wu as wu0 } from './usage-view.js?v=22';
+
+/** Weighted use; a small non-zero amount must not read as zero. */
+const wu = (x) => (x != null && x > 0 && x < 0.01 ? '&lt;0.01' : wu0(x)); // HTML: it is inserted as markup
 
 /** Worker states, as words and a tone. `asking` reads from the manager's side. */
 export const STATE = {
@@ -181,6 +184,11 @@ export function workerHeadHtml(s, team) {
 
 /** The read-only notice that takes the composer's place in a worker's view. */
 export const WORKER_LOCK = 'Workers answer only to their manager. Tell the manager instead.';
+
+/** What a worker's view has where the composer would be: a note, no input. */
+export function workerBarHtml() {
+  return `<div class="ccomp cwlock"><p class="cnote lock">${svg('visibility')}<span>${esc(WORKER_LOCK)}</span></p></div>`;
+}
 
 // ------------------------------------------------------- log event kinds ---
 /** The team's own events in a transcript (a worker's question, its answer, a state change). */

@@ -6,7 +6,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  WORKER_LOCK, defaultsHtml, stateOf, summarize, summaryLine, teamCardHtml, teamEventHtml, teamPanelHtml, teamToolLine, teamsOf, treeOrder, workerHeadHtml,
+  WORKER_LOCK, defaultsHtml, workerBarHtml, stateOf, summarize, summaryLine, teamCardHtml, teamEventHtml, teamPanelHtml, teamToolLine, teamsOf, treeOrder, workerHeadHtml,
 } from '../web/assets/team-view.js';
 import { composerHtml, listHtml, logHtml, mergeSessions, newHtml, sessionHeadHtml, teamToggle } from '../web/assets/claude-view.js';
 import { workersByModelHtml } from '../web/assets/usage-view.js';
@@ -80,6 +80,7 @@ test('the manager\'s team panel: tree, state, model and why, scope, branch, cont
   assert.match(html, /Sub-manager/);
   assert.match(html, /<span class="cmodel">haiku<\/span><span class="cscope">api\/tests<\/span><span class="cbranch">casa\/w-2-tests<\/span>/);
   assert.match(html, /120K context · warm · 50\.0 wu/);
+  assert.match(teamPanelHtml({ ...TEAM, members: [{ ...TEAM.members[0], weighted: 0.004 }] }, { self: 'm-1', open: true }), /&lt;0\.01 wu/, 'small is not zero');
   assert.match(html, /30K context · cold/);
   assert.match(html, /no usage yet/);
   assert.match(html, /mechanical/);
@@ -110,6 +111,9 @@ test('a worker\'s view: the same tree without the toggle, its manager linked, St
   assert.match(comp, /textarea[^>]*disabled/);
   assert.match(comp, /answer only to their manager/);
   assert.doesNotMatch(comp, /data-stop/, 'no interrupt for a worker either');
+  const bar = workerBarHtml();
+  assert.doesNotMatch(bar, /textarea|data-send|data-attach/, 'a worker\'s view has no input at all');
+  assert.match(bar, /answer only to their manager/);
   // A manager keeps its controls.
   assert.match(sessionHeadHtml({ ...MGR, status: 'idle' }, OV, true), /data-ctl="mode"/);
 });
