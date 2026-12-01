@@ -1,0 +1,298 @@
+/*
+ * Usage analytics: the efficiency maths against a hand-computed fixture, the
+ * nudge thresholds, the burn rate, scan-frame storage, and that missing data
+ * is a visible error rather than a zero. Then the runner protocol end to end:
+ * `welcome.features`, the scan frame's ack, Compact and Fresh start.
+ * Synthetic data only.
+ */
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import Database from 'better-sqlite3';
+import { WebSocketServer, WebSocket } from 'ws';
+import {
+  DEFAULT_SETTINGS, UsageService, UsageStore, burnRate, extractHandoff, nudgeFor, replay, resumeWarnFor, sumEff, validateSettings, weightFor, weighted,
+} from '../dist/usage.js';
+import { ClaudeHub, ClaudeStore, FEATURES, authenticateRunner, parseRunners, secretHash } from '../dist/claude.js';
+
+const close = (a, b, eps = 1e-12) => assert.ok(Math.abs(a - b) < eps, `${a} != ${b}`);
+const W = [{ model: 'm', input: 1, output: 10, cache_read: 0.1, write_5m: 1.25, write_1h: 2 }];
+let n = 0;
+const resp = (o) => ({
+  msg_id: `msg-${++n}`, runner: 'r', account: 'personal', session_id: 's1', agent_id: null, sidechain: 0, agent_type: null,
+  ts: 1000 + n, model: 'm', input: 10, output: 1000, cache_read: 0, cache_write: 0, cw_1h: null, cw_5m: null, tools: [], cwd: '/p', entrypoint: 'cli', ...o,
+});
+
+// ------------------------------------------------------------ the maths ---
+
+test('EFFICIENCY, hand-computed: growth-only writes, reads capped at CAP, input/output fixed', () => {
+  const CAP = 100_000;
+  const rows = [
+    // 1. first turn: everything is new.                      actual = ideal = 10 + 10,000 + 100,000          = 110,010
+    resp({ cache_write: 50_000 }),
+    // 2. grows by 100K; the 50K read fits under CAP only after the write: ideal read = max(0, 100K-100K-10) = 0
+    //    actual = 10 + 10,000 + 5,000 + 200,000 = 215,010   ideal = 210,010   rereads 5,000
+    resp({ cache_read: 50_000, cache_write: 100_000 }),
+    // 3. cache expired: 150K RE-STORED at the 5m rate, no growth.  ideal write 0, ideal read clamped to actual (0)
+    //    actual = 10 + 10,000 + 187,500 = 197,510   ideal = 10,010   re-stores 187,500
+    resp({ cache_write: 150_000, cw_5m: 150_000, cw_1h: 0 }),
+    // 4. 160K context: 10K growth written, reads capped at 100K-10K-10 = 89,990
+    //    actual = 10 + 0 + 15,000 + 20,000 = 35,010   ideal = 10 + 8,999 + 20,000 = 29,009   rereads 6,001
+    resp({ output: 0, cache_read: 150_000, cache_write: 10_000 }),
+  ];
+  const { scored, unknown } = replay([...rows].reverse(), CAP, W);   // input order must not matter
+  assert.equal(unknown.size, 0);
+  const by = Object.fromEntries(scored.map((s) => [s.r.msg_id, s]));
+  const [a, b, c, d] = rows.map((r) => by[r.msg_id]);
+  close(a.actual, 110_010 / 1e6); close(a.ideal, 110_010 / 1e6);
+  close(b.actual, 215_010 / 1e6); close(b.ideal, 210_010 / 1e6); close(b.rereads, 5_000 / 1e6);
+  close(c.actual, 197_510 / 1e6); close(c.ideal, 10_010 / 1e6); close(c.restores, 187_500 / 1e6);
+  close(d.actual, 35_010 / 1e6); close(d.ideal, 29_009 / 1e6); close(d.rereads, 6_001 / 1e6);
+  const e = sumEff(scored);
+  close(e.actual, 557_540 / 1e6); close(e.ideal, 359_039 / 1e6);
+  close(e.rereads, 11_001 / 1e6); close(e.restores, 187_500 / 1e6);
+  close(e.score, 359_039 / 557_540);
+  close(e.actual - e.ideal, e.rereads + e.restores, 1e-12);
+  assert.equal([a, b, c, d].map((x) => x.ctx).join(), '50010,150010,150010,160010');
+});
+
+test('streams replay separately: a subagent does not inherit its parent\'s context', () => {
+  const main = resp({ cache_write: 100_000 });
+  const sub = resp({ agent_id: 'abc', sidechain: 1, cache_write: 20_000 });
+  const { scored } = replay([main, sub], 1e9, W);
+  for (const s of scored) close(s.ideal, s.actual);   // both are pure growth from 0
+});
+
+test('weights: longest prefix wins; an unknown model is COUNTED, never zero-weighted silently', () => {
+  const t = [{ ...W[0], model: 'claude-opus-5' }, { ...W[0], model: 'claude-opus-5-5', input: 4 }];
+  assert.equal(weightFor('claude-opus-5-5', t).input, 4);
+  assert.equal(weightFor('claude-opus-5-20260101', t).input, 1);
+  assert.equal(weightFor('gpt-x', t), null);
+  const { scored, unknown } = replay([resp({ model: 'zzz-unknown', cache_write: 5 }), resp({ cache_write: 5 })], 1e6, W);
+  assert.equal(scored.length, 1);
+  assert.deepEqual([...unknown], [['zzz-unknown', 1]]);
+  // Unbroken-down writes count at the 1h rate.
+  close(weighted({ input: 0, output: 0, cache_read: 0, cache_write: 10, cw_1h: null, cw_5m: null }, W[0]).cache_write, 20 / 1e6);
+});
+
+// --------------------------------------------------------------- nudges ---
+
+test('NUDGE: context over the threshold AND active recently; both thresholds are the stored ones', () => {
+  const s = { ...DEFAULT_SETTINGS };
+  const now = 10_000_000;
+  assert.equal(nudgeFor({ ctx: 250_000, last_ts: now - 5 * 60_000 }, s, now).on, true);
+  assert.equal(nudgeFor({ ctx: 250_000, last_ts: now - 16 * 60_000 }, s, now).on, false, 'not active in 15 min');
+  assert.equal(nudgeFor({ ctx: 200_000, last_ts: now }, s, now).on, false, 'strictly over');
+  assert.equal(nudgeFor({ ctx: 150_000, last_ts: now }, { ...s, nudge_ctx: 100_000 }, now).on, true, 'tunable');
+  assert.equal(nudgeFor({ ctx: null, last_ts: null }, s, now).on, false);
+  assert.match(nudgeFor({ ctx: 250_000, last_ts: now }, s, now).why, /250K is over 200K/);
+});
+
+test('RESUME-AFTER-IDLE: idle past the cache TTL with a large context offers compact-first', () => {
+  const s = { ...DEFAULT_SETTINGS };
+  const now = 100_000_000;
+  const w = resumeWarnFor({ ctx: 300_000, last_ts: now - 61 * 60_000 }, s, now);
+  assert.deepEqual([w.on, w.idle_min], [true, 61]);
+  assert.match(w.why, /re-stores all of it/);
+  assert.equal(resumeWarnFor({ ctx: 300_000, last_ts: now - 59 * 60_000 }, s, now).on, false);
+  assert.equal(resumeWarnFor({ ctx: 50_000, last_ts: now - 600 * 60_000 }, s, now).on, false, 'small context: nothing to save');
+});
+
+test('settings: only known keys inside bounds; problems named', () => {
+  assert.deepEqual(validateSettings({ cap: '250000', nudge_ctx: 180000 }), { ok: { cap: 250000, nudge_ctx: 180000 }, problems: [] });
+  const bad = validateSettings({ cap: 5, nope: 1, nudge_active_min: 'x' });
+  assert.equal(bad.problems.length, 3);
+  assert.deepEqual(bad.ok, {});
+});
+
+test('burn rate: from two+ snapshots in the CURRENT window; otherwise it says why', () => {
+  const h = 3_600_000;
+  const now = 50 * h;
+  const resets = (now + 1 * h) / 1000;
+  const r = burnRate([{ ts: now - 2 * h, util: 0.2, resets }, { ts: now - h, util: 0.4, resets }], now);
+  close(r.per_hour, 0.2);
+  assert.equal(r.limited_by, 'reset', '0.6 left at 0.2/h = 3h after the last snapshot, but the window resets in 1h');
+  assert.equal(r.eta, null);
+  const r2 = burnRate([{ ts: now - 2 * h, util: 0.2, resets: (now + 10 * h) / 1000 }, { ts: now - h, util: 0.6, resets: (now + 10 * h) / 1000 }], now);
+  assert.equal(r2.limited_by, 'limit');
+  assert.equal(r2.eta, now - h + h);   // 0.4 left at 0.4/h
+  assert.match(burnRate([], now).error, /no utilization snapshot/);
+  assert.match(burnRate([{ ts: now - h, util: 0.5, resets }], now).error, /needs two/);
+  assert.match(burnRate([{ ts: now - 9 * h, util: 0.5, resets: (now - h) / 1000 }], now).error, /reset since/);
+  // A snapshot from the previous window does not pair with the current one.
+  assert.match(burnRate([{ ts: now - 2 * h, util: 0.9, resets: (now - h) / 1000 }, { ts: now - 0.5 * h, util: 0.1, resets }], now).error, /needs two/);
+});
+
+test('handoff extraction', () => {
+  assert.equal(extractHandoff('ok\n<handoff>\n# Goal\nship it\n</handoff>\nbye'), '# Goal\nship it');
+  assert.equal(extractHandoff('no block'), null);
+  assert.equal(extractHandoff('<handoff>  </handoff>'), null);
+});
+
+// ---------------------------------------------------------------- store ---
+
+const row = (id, o = {}) => ({ id, sid: 's1', ts: 1_000, model: 'claude-opus-5-5', in: 1, out: 1, cr: 0, cw: 100, w1h: 100, w5m: 0, tools: [], cwd: '/p', ent: 'cli', ...o });
+
+test('ingest: idempotent by message.id, per-field max and tools union across frames', () => {
+  const st = new UsageStore(new Database(':memory:'));
+  st.ingestScan('ct105', 'personal', { rows: [row('m1', { out: 1, tools: ['Read'] })] });
+  st.ingestScan('ct105', 'personal', { rows: [row('m1', { out: 338, tools: ['Bash'] }), row('m2')] });
+  st.ingestScan('ct105', 'personal', { rows: [row('m1', { out: 2 })] });     // a stale copy re-sent
+  const rows = st.rowsSince(0);
+  assert.equal(rows.length, 2);
+  const m1 = rows.find((r) => r.msg_id === 'm1');
+  assert.equal(m1.output, 338);
+  assert.deepEqual(m1.tools.sort(), ['Bash', 'Read']);
+  assert.equal(st.scans()[0].frames, 3);
+  // Garbage is ignored, not stored as zeros.
+  st.ingestScan('ct105', 'personal', { rows: [{ nope: 1 }, null, 'x'] });
+  assert.equal(st.rowsSince(0).length, 2);
+});
+
+function service(st, { casa = new Set(), runners = [{ id: 'ct105', account: 'personal', machine: 'CT105', online: true }], snaps = [] } = {}) {
+  return new UsageService(st, { tz: 'America/Chicago', casaIds: () => casa, runners: () => runners, snaps: () => snaps });
+}
+
+test('SOURCE: casa\'s own index overrides the runner\'s tag; cron and interactive from the scan', () => {
+  const st = new UsageStore(new Database(':memory:'));
+  const now = Date.now();
+  st.ingestScan('ct105', 'personal', {
+    rows: [row('a', { sid: 'casa-1', ts: now - 1000 }), row('b', { sid: 'cron-1', ts: now - 1000 }), row('c', { sid: 'tty-1', ts: now - 1000 })],
+    sessions: [{ sid: 'casa-1', ent: 'sdk-ts', source: 'cron' }, { sid: 'cron-1', ent: 'sdk-cli', source: 'cron' }, { sid: 'tty-1', ent: 'cli', source: 'interactive' }],
+  });
+  const o = service(st, { casa: new Set(['casa-1']) }).overview({ now });
+  assert.deepEqual(Object.fromEntries(o.sources.map((s) => [s.key, s.responses])), { casa: 1, cron: 1, interactive: 1 });
+  assert.equal(o.sessions.find((s) => s.id === 'casa-1').in_casa, true);
+});
+
+test('MISSING DATA IS A VISIBLE ERROR: no scan from a runner, a stale scanner, no snapshot, an unseen session', () => {
+  const st = new UsageStore(new Database(':memory:'));
+  const now = Date.now();
+  let o = service(st).overview({ now });
+  assert.equal(o.totals.responses, 0);
+  assert.ok(o.problems.some((p) => p.level === 'error' && /never sent usage/.test(p.text)), 'zero responses is never presented as "no use"');
+  assert.match(o.accounts[0].five_hour.error, /no utilization snapshot/);
+
+  st.ingestScan('ct105', 'personal', { rows: [row('m1', { ts: now - 1000 })], stats: { files: 1 } });
+  o = service(st).overview({ now });
+  assert.equal(o.problems.filter((p) => p.level === 'error').length, 0, 'positive control: a fresh scanner shows no error');
+  o = service(st).overview({ now: now + 30 * 60_000 });
+  assert.ok(o.problems.some((p) => /last reported 30 min ago/.test(p.text)));
+
+  st.ingestScan('ct105', 'personal', { rows: [row('m9', { model: 'claude-mystery-9', ts: now - 500 })] });
+  o = service(st).overview({ now });
+  assert.ok(o.problems.some((p) => /claude-mystery-9 have no relative weight/.test(p.text)));
+
+  const m = service(st).meter('never-seen', now);
+  assert.equal(m.ok, false);
+  assert.match(m.error, /No usage recorded/);
+});
+
+test('meter: context, per-hour, shares of today and the week, score, nudge', () => {
+  const st = new UsageStore(new Database(':memory:'));
+  const now = Date.now();
+  st.ingestScan('ct105', 'personal', {
+    rows: [
+      row('a', { sid: 'big', ts: now - 5 * 60_000, cr: 0, cw: 240_000, w1h: 240_000 }),
+      row('b', { sid: 'other', ts: now - 6 * 60_000, cw: 240_000, w1h: 240_000 }),
+      row('c', { sid: 'big', ts: now - 4 * 60_000, agent: 'sub1', side: 1, cw: 5_000, w1h: 5_000 }),
+    ],
+  });
+  const m = service(st).meter('big', now);
+  assert.equal(m.ok, true);
+  assert.equal(m.ctx, 240_001, 'the MAIN thread\'s context, not a subagent\'s');
+  assert.equal(m.nudge.on, true);
+  assert.ok(m.share_today > 0.5 && m.share_today < 0.52, `share_today ${m.share_today}`);
+  assert.ok(m.per_hour > 0);
+  st.setSettings({ nudge_ctx: 300_000 }, 'devon');
+  assert.equal(service(st).meter('big', now).nudge.on, false, 'the stored threshold is the one used');
+});
+
+// ------------------------------------------------- the protocol, end to end ---
+
+const SECRET = 'u'.repeat(48);
+const until = async (p, ms = 3000) => { const t = Date.now(); while (!p()) { if (Date.now() - t > ms) throw new Error('timed out'); await new Promise((r) => setTimeout(r, 5)); } };
+
+async function setup() {
+  const store = new ClaudeStore(mkdtempSync(join(tmpdir(), 'casa-usage-')));
+  const { entries } = parseRunners(`ct105:personal:${secretHash(SECRET)}`);
+  const hub = new ClaudeHub(store, entries, { push: null, audit: { log: () => {} }, log: () => {}, signingSecret: 's' });
+  const wss = new WebSocketServer({ port: 0 });
+  wss.on('connection', (ws, req) => { const a = authenticateRunner(req.headers.authorization, entries); if (a.ok) hub.attachRunner(ws, a.entry, '127.0.0.1'); });
+  await new Promise((r) => wss.on('listening', r));
+  const ws = new WebSocket(`ws://127.0.0.1:${wss.address().port}`, { headers: { Authorization: `Bearer casarun1.ct105.${SECRET}` } });
+  const got = [];
+  ws.on('message', (b) => {
+    const f = JSON.parse(String(b));
+    got.push(f);
+    if (f.type === 'req') ws.send(JSON.stringify({ type: 'reply', rid: f.rid, ok: true, data: {} }));
+  });
+  await new Promise((r) => ws.on('open', r));
+  ws.send(JSON.stringify({ type: 'hello', v: 1, runner: 'ct105', account: 'personal', machine: 'T', projects: [{ name: 'proj', path: '/srv/proj' }], live: [] }));
+  await until(() => got.some((f) => f.type === 'welcome'));
+  const ev = (sid, e) => ws.send(JSON.stringify({ type: 'ev', id: `e-${Math.random()}`, sid, ts: Date.now(), e }));
+  return { hub, store, ws, got, ev, close: () => { ws.close(); wss.close(); } };
+}
+
+test('protocol: welcome advertises scan1; a scan frame is stored, acked, and still v1', async () => {
+  const h = await setup();
+  const welcome = h.got.find((f) => f.type === 'welcome');
+  assert.deepEqual(welcome.features, [...FEATURES]);
+  assert.ok(welcome.features.includes('scan1'));
+  h.ws.send(JSON.stringify({ type: 'scan', id: 'scan-1', v: 1, account: 'personal', rows: [row('m1', { ts: Date.now() })], sessions: [{ sid: 's1', ent: 'cli', source: 'interactive' }], stats: { files: 3 } }));
+  await until(() => h.got.some((f) => f.type === 'ack' && f.ids.includes('scan-1')));
+  assert.equal(h.hub.useStore.rowsSince(0).length, 1);
+  assert.equal(h.hub.useStore.rowsSince(0)[0].account, 'personal', 'the account is casa\'s pinned one, not the frame\'s');
+  // A replay of the same frame (outbox after a reconnect) lands once.
+  h.ws.send(JSON.stringify({ type: 'scan', id: 'scan-1', v: 1, rows: [row('m1', { ts: Date.now() })] }));
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(h.hub.useStore.rowsSince(0).length, 1);
+  h.close();
+});
+
+test('Compact: sends /compact as a plain-string prompt through send, logged as a command', async () => {
+  const h = await setup();
+  const s = await h.hub.start({ runner: 'ct105', project: 'proj', text: 'x', owner: 'devon' });
+  await h.hub.compact(h.store.get(s.id), 'devon');
+  const req = h.got.filter((f) => f.type === 'req' && f.op === 'send').at(-1);
+  assert.equal(req.args.content, '/compact');
+  assert.ok(h.store.events(s.id).some((x) => x.e.k === 'user' && x.e.text === '/compact' && x.e.command));
+  h.close();
+});
+
+test('Fresh start: the handoff reply starts a linked session; no handoff block is a visible failure', async () => {
+  const h = await setup();
+  const s = await h.hub.start({ runner: 'ct105', project: 'proj', text: 'build the thing', owner: 'devon' });
+  h.ev(s.id, { k: 'status', status: 'idle' });
+  await until(() => h.store.get(s.id).status === 'idle');
+  await h.hub.fresh(h.store.get(s.id), 'devon');
+  await assert.rejects(() => h.hub.fresh(h.store.get(s.id), 'devon'), /already being written/);
+  h.ev(s.id, { k: 'text', text: 'Here:\n<handoff>Goal: build the thing. Next: test it.</handoff>' });
+  h.ev(s.id, { k: 'turn', subtype: 'success', usage: {} });
+  await until(() => h.hub.useStore.handoffsOf(s.id).to.length === 1);
+  const fresh = h.hub.useStore.handoffsOf(s.id).to[0];
+  const first = h.got.filter((f) => f.op === 'start').at(-1);
+  assert.equal(first.args.sid, fresh);
+  assert.match(first.args.content.at(-1).text, /Goal: build the thing\. Next: test it\./);
+  assert.equal(h.store.get(fresh).project, 'proj');
+  assert.equal(h.hub.useStore.handoffsOf(fresh).from, s.id);
+  assert.ok(h.store.events(s.id).some((x) => x.e.link === fresh));
+
+  // Second session: the reply has no block → nothing starts, and it says so.
+  const t = await h.hub.start({ runner: 'ct105', project: 'proj', text: 'y', owner: 'devon' });
+  h.ev(t.id, { k: 'status', status: 'idle' });
+  await until(() => h.store.get(t.id).status === 'idle');
+  const starts = h.got.filter((f) => f.op === 'start').length;
+  await h.hub.fresh(h.store.get(t.id), 'devon');
+  h.ev(t.id, { k: 'text', text: 'I would rather not.' });
+  h.ev(t.id, { k: 'turn', subtype: 'success', usage: {} });
+  await until(() => h.store.events(t.id).some((x) => x.e.k === 'note' && /Fresh start stopped/.test(x.e.text)));
+  assert.equal(h.got.filter((f) => f.op === 'start').length, starts);
+  // And it is refused mid-turn.
+  h.ev(t.id, { k: 'status', status: 'running' });
+  await until(() => h.store.get(t.id).status === 'running');
+  await assert.rejects(() => h.hub.fresh(h.store.get(t.id), 'devon'), /mid-turn/);
+  h.close();
+});

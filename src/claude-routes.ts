@@ -11,6 +11,7 @@ import { canSurface } from './policy.js';
 import type { Principal } from './auth.js';
 import type { Audit } from './audit.js';
 import { verify } from './sign.js';
+import { validateSettings, type Weight } from './usage.js';
 import { MODES, OfflineError, type ClaudeHub, type FileIn, type ImageIn, type Mode, type SessionRow } from './claude.js';
 
 const notFound = (reply: any) => reply.code(404).send({ error: 'not_found' });
@@ -103,7 +104,7 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
     };
   });
 
-  app.post<{ Params: { id: string }; Body: { text?: string; images?: ImageIn[]; files?: FileIn[] } }>(
+  app.post<{ Params: { id: string }; Body: { text?: string; images?: ImageIn[]; files?: FileIn[]; compact_first?: boolean } }>(
     '/api/v1/claude/sessions/:id/message', { bodyLimit: BODY_LIMIT }, async (req, reply) => {
       const p = gate(req, reply);
       if (!p) return;
@@ -114,8 +115,14 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
       if (!text && !(b.images ?? []).length) return reply.code(400).send({ error: 'empty_prompt' });
       const bad = hub!.validateAttachments(b.images, b.files);
       if (bad) return reply.code(400).send({ error: 'bad_attachment', detail: bad });
-      log(p, req, row.id, { images: (b.images ?? []).length, files: (b.files ?? []).length });
-      try { await hub!.send(row, { text, images: b.images, files: b.files, by: p.user }); return { ok: true }; } catch (err) { return fail(reply, err); }
+      log(p, req, row.id, { images: (b.images ?? []).length, files: (b.files ?? []).length, compact_first: !!b.compact_first });
+      try {
+        // Resume-after-idle: "Compact first" queues /compact ahead of the
+        // message; the session's streaming input runs them in order.
+        if (b.compact_first === true) await hub!.compact(row, p.user);
+        await hub!.send(hub!.store.get(row.id)!, { text, images: b.images, files: b.files, by: p.user });
+        return { ok: true };
+      } catch (err) { return fail(reply, err); }
     });
 
   app.post<{ Params: { id: string }; Body: { rid?: string; behavior?: string; always?: boolean; message?: string; answers?: Record<string, string>; then_mode?: string } }>(
@@ -193,6 +200,70 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
     hub!.store.update(row.id, { archived: req.body?.archived === false ? 0 : 1 });
     hub!.broadcastOverview();
     return { ok: true };
+  });
+
+  // ------------------------------------------------- compact / fresh start ---
+  // The only two usage features that cause a model call, and only because
+  // Devon tapped them, inside his own session on his own subscription.
+  app.post<{ Params: { id: string } }>('/api/v1/claude/sessions/:id/compact', async (req, reply) => {
+    const p = gate(req, reply);
+    if (!p) return;
+    const row = session(req, reply);
+    if (!row) return;
+    log(p, req, row.id);
+    try { await hub!.compact(row, p.user); return { ok: true }; } catch (err) { return fail(reply, err); }
+  });
+
+  app.post<{ Params: { id: string } }>('/api/v1/claude/sessions/:id/fresh', async (req, reply) => {
+    const p = gate(req, reply);
+    if (!p) return;
+    const row = session(req, reply);
+    if (!row) return;
+    log(p, req, row.id);
+    try { return { ok: true, ...(await hub!.fresh(row, p.user)) }; } catch (err) { return fail(reply, err); }
+  });
+
+  // ----------------------------------------------------------------- usage ---
+  /** The Usage view. Read-only arithmetic over stored rows; no model is asked. */
+  app.get<{ Querystring: { days?: string } }>('/api/v1/claude/usage', async (req, reply) => {
+    if (!gate(req, reply)) return;
+    return hub!.use.overview({ days: Number(req.query.days) || 7 });
+  });
+
+  /** One session's live meter. Works for any session id the scanner has seen, casa's or not. */
+  app.get<{ Params: { id: string } }>('/api/v1/claude/usage/session/:id', async (req, reply) => {
+    if (!gate(req, reply)) return;
+    if (!UUID.test(req.params.id)) return notFound(reply);
+    const row = hub!.store.get(req.params.id);
+    return {
+      ...hub!.use.meter(req.params.id),
+      controllable: !!row,
+      handoffs: hub!.useStore.handoffsOf(req.params.id),
+    };
+  });
+
+  app.get('/api/v1/claude/usage/settings', async (req, reply) => {
+    if (!gate(req, reply)) return;
+    return { settings: hub!.useStore.settings(), weights: hub!.useStore.weights() };
+  });
+
+  /** Thresholds and CAP, stored server-side so every device sees the same ones. Audited. */
+  app.put<{ Body: { settings?: Record<string, unknown>; weights?: Weight[] } }>('/api/v1/claude/usage/settings', async (req, reply) => {
+    const p = gate(req, reply);
+    if (!p) return;
+    const b = req.body ?? {};
+    const { ok, problems } = validateSettings(b.settings ?? {});
+    const weights: Weight[] = [];
+    for (const w of Array.isArray(b.weights) ? b.weights : []) {
+      const nums = ['input', 'output', 'cache_read', 'write_5m', 'write_1h'].map((k) => Number((w as any)?.[k]));
+      if (typeof w?.model !== 'string' || !/^[\w.:-]{2,80}$/.test(w.model) || nums.some((x) => !Number.isFinite(x) || x < 0 || x > 1000)) { problems.push(`bad weight row ${String((w as any)?.model).slice(0, 40)}`); continue; }
+      weights.push({ model: w.model, input: nums[0]!, output: nums[1]!, cache_read: nums[2]!, write_5m: nums[3]!, write_1h: nums[4]! });
+    }
+    if (problems.length) return reply.code(400).send({ error: 'bad_settings', detail: problems.join('; ') });
+    log(p, req, 'usage-settings', { settings: ok, weights: weights.map((w) => w.model) });
+    hub!.useStore.setSettings(ok, p.user);
+    for (const w of weights) hub!.useStore.setWeight(w);
+    return { settings: hub!.useStore.settings(), weights: hub!.useStore.weights() };
   });
 
   // ------------------------------------------- sessions casa did not start ---

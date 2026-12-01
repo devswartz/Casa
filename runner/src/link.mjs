@@ -101,7 +101,7 @@ export class Link extends EventEmitter {
         for (const frame of this.outbox.values()) ws.send(JSON.stringify(frame));
         return;
       }
-      if (f.type === 'ack') { for (const id of [].concat(f.ids ?? f.id ?? [])) this.outbox.delete(id); return; }
+      if (f.type === 'ack') { for (const id of [].concat(f.ids ?? f.id ?? [])) { this.outbox.delete(id); this.emit('acked', id); } return; }
       if (f.type === 'reject') { this.lastError = `casa rejected hello: ${f.reason}`; this.emit('rejected', f.reason); return; }
       this.emit('frame', f);
     });

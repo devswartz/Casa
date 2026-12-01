@@ -128,6 +128,7 @@ export class Runner {
       account: this.c.account, machine: this.c.machine,
     });
     this.sessions.set(sid, s);
+    this.o.onSession?.(sid);
     s.start(null).finally(() => { if (this.sessions.get(sid) === s) this.sessions.delete(sid); });
     return s;
   }

@@ -29,6 +29,7 @@ import type { Principal } from './auth.js';
 import type { Push } from './push.js';
 import type { Audit } from './audit.js';
 import { signedPath } from './sign.js';
+import { HANDOFF_PROMPT, UsageService, UsageStore, extractHandoff } from './usage.js';
 
 // ------------------------------------------------------------ runner auth ---
 
@@ -177,6 +178,16 @@ export class ClaudeStore {
       w.seven_day?.utilization ?? null, w.seven_day?.resetsAt ?? null, w.seven_day?.status ?? null);
   }
 
+  /** Utilization snapshots for one account, oldest first (the burn rate's input). */
+  rateLimitSnaps(account: string, since: number): { ts: number; five_hour_util: number | null; five_hour_resets: number | null; seven_day_util: number | null; seven_day_resets: number | null }[] {
+    return this.db.prepare(`SELECT ts, five_hour_util, five_hour_resets, seven_day_util, seven_day_resets FROM claude_ratelimits
+      WHERE account = ? AND ts >= ? ORDER BY ts`).all(account, since) as any[];
+  }
+
+  lastRateLimitTs(account: string): number {
+    return (this.db.prepare('SELECT MAX(ts) AS t FROM claude_ratelimits WHERE account = ?').get(account) as { t: number | null }).t ?? 0;
+  }
+
   addTurn(row: SessionRow, ts: number, e: Record<string, any>): void {
     const u = e.usage ?? {};
     this.db.prepare(`INSERT INTO claude_turns (session_id, runner, account, ts, subtype, models, input_tokens, output_tokens,
@@ -257,6 +268,8 @@ export interface Usage { windows: Record<string, { utilization: number; resetsAt
  * bump; a breaking change bumps this and casa refuses the old one by name.
  */
 export const PROTOCOL = 1;
+/** Frame kinds this casa accepts beyond v1's originals; sent in `welcome`. */
+export const FEATURES = ['scan1'] as const;
 
 export interface RunnerHello {
   runner: string; account: string; machine: string; platform?: string; version?: string; sdk?: string | null;
@@ -300,12 +313,43 @@ export class ClaudeHub {
   private lastHello = new Map<string, RunnerHello & { seen: number }>();
   /** Latest usage per runner (= per account). Survives the runner going offline. */
   readonly usage = new Map<string, Usage>();
+  /** Usage analytics over every transcript the runners scan (src/usage.ts). */
+  readonly useStore: UsageStore;
+  readonly use: UsageService;
 
   constructor(
     readonly store: ClaudeStore,
     readonly entries: RunnerEntry[],
-    readonly deps: { push: Push | null; audit: Audit | null; log: (m: string) => void; signingSecret: string; urlTtlSec?: number },
-  ) {}
+    readonly deps: { push: Push | null; audit: Audit | null; log: (m: string) => void; signingSecret: string; urlTtlSec?: number; tz?: string },
+  ) {
+    this.useStore = new UsageStore(store.db);
+    this.use = new UsageService(this.useStore, {
+      tz: deps.tz ?? 'America/Chicago',
+      casaIds: () => new Set(store.ids()),
+      runners: () => this.runnerList().map((r) => ({ id: r.id, account: r.account, machine: r.machine, online: r.online })),
+      snaps: (account, since) => store.rateLimitSnaps(account, since),
+    });
+  }
+
+  /**
+   * A usage snapshot that did not come with a session event (the runner's
+   * `usage` frame, or its hello) is still a data point for the burn rate.
+   * Stored unless a row for the account already landed within the minute —
+   * the same rate_limit_event usually arrives both ways.
+   */
+  private persistWindows(conn: RunnerConn, u: Usage): void {
+    if (!u?.windows || !Number.isFinite(u.at)) return;
+    if (Math.abs(this.store.lastRateLimitTs(conn.entry.account) - u.at) < 60_000 || this.store.lastRateLimitTs(conn.entry.account) >= u.at) return;
+    this.store.addRateLimit({ runner: conn.entry.id, account: conn.entry.account, session_id: null, ts: u.at, info: { status: 'snapshot' }, windows: u.windows });
+  }
+
+  /** Live meters to every phone looking at one of these sessions. */
+  private pushMeters(sids: Set<string>): void {
+    for (const p of this.phones) {
+      if (!p.focus || !sids.has(p.focus) || p.ws.readyState !== 1) continue;
+      try { p.ws.send(JSON.stringify({ type: 'meter', sid: p.focus, meter: this.use.meter(p.focus) })); } catch { /* next frame */ }
+    }
+  }
 
   // ----------------------------------------------------------- runners ---
   private rejectAudited = new Map<string, number>();
@@ -368,7 +412,19 @@ export class ClaudeHub {
       case 'usage': {
         if (!conn.hello || !f.windows || typeof f.windows !== 'object') return;
         this.usage.set(conn.entry.id, { windows: f.windows, at: Number(f.at) || Date.now() });
+        this.persistWindows(conn, this.usage.get(conn.entry.id)!);
         return this.broadcastOverview();
+      }
+      case 'scan': {
+        // Usage rows from the runner's transcript scanner. Stored (idempotent
+        // by message.id), acked so the runner commits its offsets, and any
+        // phone watching a touched session gets a fresh meter.
+        if (!conn.hello) return;
+        let touched = new Set<string>();
+        try { touched = this.useStore.ingestScan(conn.entry.id, conn.entry.account, f); } catch (e) { this.deps.log(`claude: scan frame from ${conn.entry.id} not stored: ${(e as Error).message}`); return; }
+        this.ack(conn, f.id);
+        this.pushMeters(touched);
+        return;
       }
       case 'delta': {
         const sid = String(f.sid);
@@ -409,9 +465,11 @@ export class ClaudeHub {
     }
     conn.hello = h;
     this.lastHello.set(conn.entry.id, { ...h, seen: Date.now() });
-    if (h.usage?.windows) this.usage.set(conn.entry.id, h.usage);
+    if (h.usage?.windows) { this.usage.set(conn.entry.id, h.usage); this.persistWindows(conn, h.usage); }
     this.reconcile(conn.entry.id, h.live ?? []);
-    conn.ws.send(JSON.stringify({ type: 'welcome' }));
+    // `features` lets a runner tell what this casa can store, so a newer
+    // runner never sends a kind an older casa would silently drop.
+    conn.ws.send(JSON.stringify({ type: 'welcome', features: FEATURES }));
     this.deps.log(`claude: runner ${h.runner} (${h.account} on ${h.machine}) connected${h.fault ? ` WITH A PREFLIGHT FAULT ${h.fault.code}` : ''}`);
     this.broadcastOverview();
   }
@@ -486,6 +544,8 @@ export class ClaudeHub {
       patch.tokens_in = row.tokens_in + (u.input ?? 0) + (u.cache_read ?? 0) + (u.cache_write ?? 0);
       patch.tokens_out = row.tokens_out + (u.output ?? 0);
       if (!this.store.pendingRids(row.id).length) notify = e.subtype === 'success' ? 'done' : 'error';
+      const h = this.useStore.pendingHandoff(row.id);
+      if (h) queueMicrotask(() => { void this.finishHandoff(h, e); });
     } else if (k === 'ask') {
       this.store.addPending(row.id, String(e.rid), e, ts);
       notify = 'waiting';
@@ -693,6 +753,86 @@ export class ClaudeHub {
     } catch (err) {
       this.ingest(this.store.get(row.id)!, null, Date.now(), { k: 'note', level: 'error', text: `Not delivered: ${(err as Error).message}` });
       throw err;
+    }
+  }
+
+  /** casa-started (or taken-over) sessions are the only ones casa may type into. */
+  controllable(row: SessionRow): string | null {
+    if (row.status === 'fault') return 'this session was stopped by the billing guard; start a new one';
+    if (!this.online(row.runner)) return `runner ${row.runner} is offline — nothing was sent`;
+    return null;
+  }
+
+  /**
+   * One-tap Compact: Claude Code's own `/compact`, sent as a plain-string
+   * prompt through the session's streaming input. Verified 2026-12-01 (with
+   * the local-only `/context`, zero tokens) that streaming input parses a
+   * slash command in a string AND in a text block; a string is what the SDK
+   * documents. The compaction runs inside Devon's own session, on his
+   * subscription, because he tapped it — the only model call this feature
+   * makes, besides Fresh start.
+   */
+  async compact(row: SessionRow, by: string): Promise<void> {
+    const why = this.controllable(row);
+    if (why) throw row.status === 'fault' ? new Error(why) : new OfflineError(row.runner);
+    this.ingest(row, null, Date.now(), { k: 'user', text: '/compact', by, command: true });
+    try {
+      await this.request(row.runner, 'send', { sid: row.id, cwd: row.cwd, mode: row.mode, model: row.model, content: '/compact', takeover: false });
+    } catch (err) {
+      this.ingest(this.store.get(row.id)!, null, Date.now(), { k: 'note', level: 'error', text: `Compact not delivered: ${(err as Error).message}` });
+      throw err;
+    }
+  }
+
+  /**
+   * One-tap Fresh start, step 1: ask THIS session for a handoff. Step 2 runs
+   * when its turn ends (finishHandoff): a new session in the same project
+   * starts from the handoff, and the two are linked both ways. Refused while
+   * a turn is running, so the handoff is the very next reply.
+   */
+  async fresh(row: SessionRow, by: string): Promise<{ handoff: number }> {
+    const why = this.controllable(row);
+    if (why) throw row.status === 'fault' ? new Error(why) : new OfflineError(row.runner);
+    if (['starting', 'running', 'waiting'].includes(row.status)) throw new Error('Claude is mid-turn; let it finish or interrupt it first');
+    if (this.useStore.pendingHandoff(row.id)) throw new Error('a handoff is already being written');
+    const conn = this.runners.get(row.runner);
+    if (!conn?.hello?.projects.some((p) => p.name === row.project)) throw new Error(`runner ${row.runner} no longer offers project ${row.project}`);
+    const seq = this.ingest(row, null, Date.now(), { k: 'user', text: HANDOFF_PROMPT, by, command: true });
+    const id = this.useStore.addHandoff(row.id, seq, by);
+    this.ingest(this.store.get(row.id)!, null, Date.now(), { k: 'note', text: 'Fresh start: writing a handoff, then a new session starts from it' });
+    try {
+      await this.request(row.runner, 'send', { sid: row.id, cwd: row.cwd, mode: row.mode, model: row.model, content: [{ type: 'text', text: HANDOFF_PROMPT }], takeover: false });
+    } catch (err) {
+      this.useStore.setHandoff(id, { state: 'failed', detail: (err as Error).message });
+      this.ingest(this.store.get(row.id)!, null, Date.now(), { k: 'note', level: 'error', text: `Fresh start not delivered: ${(err as Error).message}` });
+      throw err;
+    }
+    return { handoff: id };
+  }
+
+  /** Fresh start, step 2. Any failure is a visible note in the old session, never a silent stop. */
+  async finishHandoff(h: { id: number; old_id: string; after_seq: number; by: string }, turn: Record<string, unknown>): Promise<void> {
+    const old = this.store.get(h.old_id);
+    if (!old) return;
+    const fail = (why: string) => {
+      this.useStore.setHandoff(h.id, { state: 'failed', detail: why });
+      this.ingest(this.store.get(old.id)!, null, Date.now(), { k: 'note', level: 'error', text: `Fresh start stopped: ${why}` });
+    };
+    if (turn.subtype !== 'success') return fail(`the handoff turn ended with ${String(turn.subtype)}`);
+    const text = this.store.events(old.id, h.after_seq).filter((x) => x.e.k === 'text' && !x.e.parent).map((x) => String(x.e.text ?? '')).join('\n');
+    const handoff = extractHandoff(text);
+    if (!handoff) return fail('the reply had no <handoff>…</handoff> block, so nothing was started');
+    try {
+      const fresh = await this.start({
+        runner: old.runner, project: old.project, model: old.model, mode: old.mode, owner: h.by,
+        text: `Continuing: ${old.title}\n\nThis is a fresh session picking up from an earlier one (${old.id}). Its handoff:\n\n${handoff}`,
+      });
+      this.useStore.setHandoff(h.id, { state: 'started', new_id: fresh.id });
+      this.ingest(this.store.get(old.id)!, null, Date.now(), { k: 'note', text: 'Fresh start: continued in a new session', link: fresh.id });
+      this.ingest(this.store.get(fresh.id)!, null, Date.now(), { k: 'note', text: `Continued from “${old.title}”`, link: old.id });
+      this.broadcastOverview();
+    } catch (err) {
+      fail(`the new session did not start: ${(err as Error).message}`);
     }
   }
 

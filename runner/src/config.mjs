@@ -39,6 +39,11 @@ export function parseConfig(text) {
     maxFileMB: Number.isFinite(c.maxFileMB) ? c.maxFileMB : 25,
     uploadDir: c.uploadDir ? String(c.uploadDir) : '.casa-uploads',
     extraEnv: c.extraEnv && typeof c.extraEnv === 'object' ? c.extraEnv : {},
+    // The usage scanner (src/scanner.mjs): on unless turned off. Its offsets
+    // persist beside the config file unless scanStateFile says otherwise.
+    scan: c.scan !== false,
+    scanStateFile: c.scanStateFile ? String(c.scanStateFile) : null,
+    scanIntervalSec: Number.isFinite(c.scanIntervalSec) && c.scanIntervalSec >= 2 ? c.scanIntervalSec : 15,
   };
 }
 

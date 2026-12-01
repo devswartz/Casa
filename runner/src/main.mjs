@@ -16,6 +16,7 @@ import { forbiddenInParent, parseTokenFile } from './safety.mjs';
 import { loadConfig, readSecret } from './config.mjs';
 import { Link } from './link.mjs';
 import { Runner } from './runner.mjs';
+import { Scanner, ScanPublisher } from './scanner.mjs';
 
 // LOCK 1. Before anything else is even loaded: an Anthropic credential in
 // this process's own environment is a misconfiguration we refuse to run with,
@@ -52,7 +53,20 @@ try {
 
 let runner;
 const link = new Link({ url: config.casa, runnerId: config.runner, secret, hello: () => runner.hello() });
-runner = new Runner({ config, sdk, z, link, readToken, parentEnv: process.env, sdkVersion });
+// The usage scanner reads every transcript under the Claude config dir (not
+// only casa's sessions) and publishes per-response usage to casa. Read-only;
+// it never calls a model. See src/scanner.mjs.
+const { dirname: dn, join: jn } = await import('node:path');
+const { homedir } = await import('node:os');
+const scanner = config.scan ? new Scanner({
+  root: jn(config.configDir ?? jn(process.env.HOME ?? homedir(), '.claude'), 'projects'),
+  statePath: config.scanStateFile ?? jn(dn(configPath), 'scan-state.json'),
+}) : null;
+runner = new Runner({ config, sdk, z, link, readToken, parentEnv: process.env, sdkVersion, onSession: (sid) => scanner?.noteCasa(sid) });
+const publisher = scanner ? new ScanPublisher({
+  scanner, link, account: config.account, intervalMs: config.scanIntervalSec * 1000,
+  log: (m) => console.log(`[runner] ${m}`),
+}) : null;
 
 link.on('ready', () => console.log(`[runner] connected to casa as ${config.runner} (${config.account} on ${config.machine})`));
 link.on('down', (c) => console.log(`[runner] link down (close ${c?.code ?? '?'}${c?.reason ? ` ${c.reason}` : ''})${link.lastError ? `: ${link.lastError}` : ''}; reconnecting`));
@@ -65,6 +79,7 @@ link.start();
 
 const stop = () => {
   console.log('[runner] stopping');
+  publisher?.stop();
   for (const s of runner.sessions.values()) s.close('closed');
   link.stop();
   setTimeout(() => process.exit(0), 1500).unref();
