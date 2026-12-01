@@ -1,0 +1,22 @@
+{
+  "name": "casa-runner",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Drives Claude Code sessions for casa on one machine, under that machine's subscription.",
+  "engines": {
+    "node": ">=22"
+  },
+  "bin": {
+    "casa-runner": "src/main.mjs"
+  },
+  "scripts": {
+    "start": "node src/main.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "@anthropic-ai/claude-agent-sdk": "0.3.333",
+    "ws": "^8.18.0",
+    "zod": "^4.0.0"
+  }
+}

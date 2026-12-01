@@ -1,0 +1,111 @@
+/*
+ * The runner's one connection to casa: dialled OUT, authenticated, resilient.
+ *
+ * Out, because the work PC sits behind NAT and a corporate network, and the
+ * homelab runner cannot reach casa's port directly either (CT117's DOCKER-USER
+ * chain drops CT105). Both go to the public hostname over TLS; one code path.
+ *
+ * Authentication is a bearer header on the upgrade request:
+ *     Authorization: Bearer casarun1.<runner-id>.<secret>
+ * casa holds only the SHA-256 of each runner's secret, so its config cannot be
+ * used to impersonate a runner. An unknown or wrong secret is refused before
+ * the upgrade completes, and casa shows the refusal on the Claude page.
+ *
+ * Delivery: every persisted frame (events, files) carries an id and sits in an
+ * outbox until casa acks it, so a dropped link loses nothing — the outbox is
+ * replayed in order after the next hello. Ephemeral frames (live text deltas)
+ * are sent best-effort and never queued.
+ */
+import { EventEmitter } from 'node:events';
+import WebSocket from 'ws';
+
+export const PROTOCOL = 1;
+
+export function authHeader(runnerId, secret) {
+  if (!/^[a-z0-9][a-z0-9-]{0,40}$/.test(runnerId)) throw new Error('runner id must be lowercase letters, digits and dashes');
+  if (!secret || secret.length < 32) throw new Error('runner secret is missing or shorter than 32 characters');
+  return `Bearer casarun1.${runnerId}.${secret}`;
+}
+
+export class Link extends EventEmitter {
+  /**
+   * @param {object} o
+   * @param {string} o.url        wss://…/api/v1/claude/runner
+   * @param {string} o.runnerId
+   * @param {string} o.secret
+   * @param {() => object} o.hello  builds the hello frame at each (re)connect
+   * @param {number} [o.maxOutbox]
+   * @param {typeof WebSocket} [o.WebSocketImpl]
+   */
+  constructor(o) {
+    super();
+    this.o = o;
+    this.ws = null;
+    this.ready = false;
+    this.outbox = new Map();
+    this.backoff = 1000;
+    this.stopped = false;
+    this.lastError = null;
+  }
+
+  start() { this.connect(); }
+
+  connect() {
+    if (this.stopped) return;
+    const WS = this.o.WebSocketImpl ?? WebSocket;
+    const ws = new WS(this.o.url, { headers: { Authorization: authHeader(this.o.runnerId, this.o.secret) }, handshakeTimeout: 15_000 });
+    this.ws = ws;
+    ws.on('open', () => {
+      this.backoff = 1000;
+      ws.send(JSON.stringify({ type: 'hello', v: PROTOCOL, ...this.o.hello() }));
+    });
+    ws.on('unexpected-response', (_req, res) => {
+      // 401 = casa does not know this runner (or the secret is wrong). Logged
+      // loudly; retried slowly so a fixed config is picked up without a restart.
+      this.lastError = `casa refused the connection: HTTP ${res.statusCode}`;
+      this.emit('refused', res.statusCode);
+      this.backoff = Math.max(this.backoff, 60_000);
+    });
+    ws.on('message', (buf) => {
+      let f;
+      try { f = JSON.parse(String(buf)); } catch { return; }
+      if (f.type === 'welcome') {
+        this.ready = true;
+        this.emit('ready', f);
+        for (const frame of this.outbox.values()) ws.send(JSON.stringify(frame));
+        return;
+      }
+      if (f.type === 'ack') { for (const id of [].concat(f.ids ?? f.id ?? [])) this.outbox.delete(id); return; }
+      if (f.type === 'reject') { this.lastError = `casa rejected hello: ${f.reason}`; this.emit('rejected', f.reason); return; }
+      this.emit('frame', f);
+    });
+    ws.on('close', () => {
+      this.ready = false;
+      this.emit('down');
+      if (this.stopped) return;
+      const wait = this.backoff;
+      this.backoff = Math.min(this.backoff * 2, 60_000);
+      setTimeout(() => this.connect(), wait).unref?.();
+    });
+    ws.on('error', (e) => { this.lastError = String(e?.message ?? e); });
+  }
+
+  /** A frame that must arrive: queued until acked. */
+  sendDurable(frame) {
+    const max = this.o.maxOutbox ?? 5000;
+    if (this.outbox.size >= max) {
+      const oldest = this.outbox.keys().next().value;
+      this.outbox.delete(oldest);
+      this.emit('overflow', oldest);
+    }
+    this.outbox.set(frame.id, frame);
+    if (this.ready) this.ws.send(JSON.stringify(frame));
+  }
+
+  /** Best effort. */
+  send(frame) {
+    if (this.ready && this.ws?.readyState === 1) this.ws.send(JSON.stringify(frame));
+  }
+
+  stop() { this.stopped = true; try { this.ws?.close(); } catch { /* gone */ } }
+}

@@ -1,0 +1,69 @@
+#!/usr/bin/env node
+/*
+ * casa-runner — drives Claude Code sessions for casa on THIS machine, under
+ * THIS machine's subscription token, which never leaves it.
+ *
+ *   node runner/src/main.mjs --config /path/to/runner.config.jsonc
+ *   (or CASA_RUNNER_CONFIG=/path/to/runner.config.jsonc)
+ *
+ * Plain cross-platform Node: no shell, no systemd assumptions. On CT105 a
+ * systemd unit runs it (runner/casa-runner.service); on Windows, a scheduled
+ * task or a terminal does.
+ */
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { forbiddenInParent, parseTokenFile } from './safety.mjs';
+import { loadConfig, readSecret } from './config.mjs';
+import { Link } from './link.mjs';
+import { Runner } from './runner.mjs';
+
+// LOCK 1. Before anything else is even loaded: an Anthropic credential in
+// this process's own environment is a misconfiguration we refuse to run with,
+// whatever buildSdkEnv() would have done with it.
+const bad = forbiddenInParent(process.env);
+if (bad.length) {
+  console.error(`casa-runner: REFUSING TO START — the environment carries ${bad.join(', ')}.`);
+  console.error('This runner bills a subscription only. Remove those variables from its environment.');
+  process.exit(78);
+}
+
+const argi = process.argv.indexOf('--config');
+const configPath = argi > -1 ? process.argv[argi + 1] : process.env.CASA_RUNNER_CONFIG;
+if (!configPath) {
+  console.error('casa-runner: pass --config <file> or set CASA_RUNNER_CONFIG');
+  process.exit(64);
+}
+const config = loadConfig(configPath);
+const secret = readSecret(config.secretFile);
+// Read once now so a missing or wrong token fails at start-up, then re-read at
+// every session start so a renewed token file is picked up without a restart.
+const readToken = () => parseTokenFile(readFileSync(config.tokenFile, 'utf8'));
+readToken();
+
+const sdk = await import('@anthropic-ai/claude-agent-sdk');
+const { z } = await import('zod');
+const require = createRequire(import.meta.url);
+let sdkVersion = null;
+try { sdkVersion = require('@anthropic-ai/claude-agent-sdk/package.json').version; } catch { /* exports may hide it */ }
+
+let runner;
+const link = new Link({ url: config.casa, runnerId: config.runner, secret, hello: () => runner.hello() });
+runner = new Runner({ config, sdk, z, link, readToken, parentEnv: process.env, sdkVersion });
+
+link.on('ready', () => console.log(`[runner] connected to casa as ${config.runner} (${config.account} on ${config.machine})`));
+link.on('down', () => console.log(`[runner] link down${link.lastError ? `: ${link.lastError}` : ''}; reconnecting`));
+link.on('refused', (code) => console.error(`[runner] casa REFUSED this runner (HTTP ${code}). Check the runner id and secret on both sides.`));
+link.on('rejected', (why) => console.error(`[runner] casa rejected the hello: ${why}`));
+link.on('overflow', () => console.error('[runner] outbox full; the oldest undelivered event was dropped'));
+
+await runner.probe();
+link.start();
+
+const stop = () => {
+  console.log('[runner] stopping');
+  for (const s of runner.sessions.values()) s.close('closed');
+  link.stop();
+  setTimeout(() => process.exit(0), 1500).unref();
+};
+process.on('SIGTERM', stop);
+process.on('SIGINT', stop);

@@ -1,0 +1,83 @@
+/*
+ * A scripted stand-in for @anthropic-ai/claude-agent-sdk. Spends nothing.
+ *
+ * It behaves like the real thing where the runner depends on it: `options.env`
+ * is what decides `apiKeySource` (a planted ANTHROPIC_API_KEY wins, exactly as
+ * verified against the real CLI on 2026-12-01), `accountInfo()` answers before
+ * any prompt, and nothing is "sent" until the prompt iterable yields.
+ */
+export function fakeSdk({ script, initMode, accountOverride } = {}) {
+  const calls = { queries: [], prompts: [], interrupts: 0, modes: [], models: [], renamed: [] };
+
+  function query({ prompt, options }) {
+    const env = options.env ?? {};
+    const apiKeySource = env.ANTHROPIC_API_KEY ? 'ANTHROPIC_API_KEY' : 'none';
+    calls.queries.push({ options });
+    let interrupted = false;
+    const it = prompt[Symbol.asyncIterator]();
+    const gen = (async function* () {
+      let first = true;
+      while (true) {
+        const { value, done } = await it.next();
+        if (done) return;
+        calls.prompts.push(value);
+        if (first) {
+          first = false;
+          yield {
+            type: 'system', subtype: 'init', apiKeySource, permissionMode: initMode ?? options.permissionMode,
+            model: options.model ?? 'claude-test', cwd: options.cwd, claude_code_version: '0.0.0-fake',
+            tools: ['Bash', 'Read'], session_id: options.sessionId ?? options.resume,
+          };
+        }
+        for await (const m of (script ?? defaultScript)(value, options, () => interrupted)) yield m;
+      }
+    })();
+    return Object.assign(gen, {
+      accountInfo: async () => accountOverride ?? ({
+        tokenSource: env.CLAUDE_CODE_OAUTH_TOKEN ? 'CLAUDE_CODE_OAUTH_TOKEN' : undefined,
+        ...(env.ANTHROPIC_API_KEY ? { apiKeySource: 'ANTHROPIC_API_KEY' } : {}),
+        apiProvider: 'firstParty',
+      }),
+      supportedModels: async () => [{ value: 'default', displayName: 'Default' }, { value: 'haiku', displayName: 'Haiku' }],
+      supportedCommands: async () => [{ name: 'review', description: 'Review', argumentHint: '' }],
+      interrupt: async () => { interrupted = true; calls.interrupts += 1; },
+      setPermissionMode: async (mode) => { calls.modes.push(mode); return { mode }; },
+      setModel: async (m) => { calls.models.push(m); },
+    });
+  }
+
+  return {
+    calls,
+    query,
+    tool: (name, description, shape, handler) => ({ name, description, shape, handler }),
+    createSdkMcpServer: ({ name, tools }) => ({ type: 'sdk', name, tools }),
+    renameSession: async (sid, title) => { calls.renamed.push([sid, title]); },
+    listSessions: async () => [],
+    getSessionMessages: async () => [],
+    getSessionInfo: async () => undefined,
+  };
+}
+
+/** Say hi, then finish. */
+export async function* defaultScript() {
+  yield { type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'Hi' } } };
+  yield { type: 'assistant', parent_tool_use_id: null, message: { content: [{ type: 'text', text: 'Hi there' }] } };
+  yield { type: 'result', subtype: 'success', total_cost_usd: 0.0012, usage: { input_tokens: 10, output_tokens: 3 }, duration_ms: 900, num_turns: 1 };
+}
+
+/** Ask to run a tool, and report what the answer was. */
+export function askScript(tool = 'Bash', input = { command: 'touch x' }) {
+  return async function* (_msg, options) {
+    yield { type: 'assistant', parent_tool_use_id: null, message: { content: [{ type: 'tool_use', id: 'tu1', name: tool, input }] } };
+    const ac = new AbortController();
+    const r = await options.canUseTool(tool, input, { signal: ac.signal, suggestions: [{ type: 'addRules', rules: [{ toolName: tool }], behavior: 'allow', destination: 'localSettings' }] });
+    yield { type: 'user', parent_tool_use_id: null, message: { content: [{ type: 'tool_result', tool_use_id: 'tu1', content: `answer:${r.behavior}:${JSON.stringify(r.updatedInput ?? r.message)}` }] } };
+    yield { type: 'result', subtype: 'success', total_cost_usd: 0.002, usage: { input_tokens: 5, output_tokens: 5 }, duration_ms: 10, num_turns: 2, _answer: r };
+  };
+}
+
+export const fakeZ = {
+  string: () => ({ describe() { return this; }, optional() { return this; } }),
+};
+
+export const TOKEN = 'sk-ant-oat01-' + 'A'.repeat(40);

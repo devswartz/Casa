@@ -1,0 +1,358 @@
+/*
+ * One Claude Code session, driven from the phone.
+ *
+ * Wraps the Agent SDK's `query()` in STREAMING INPUT mode, which is what makes
+ * follow-ups, interrupts, permission-mode and model changes possible while it
+ * runs. The SDK module is injected, so the tests drive this with a scripted
+ * fake and spend nothing.
+ *
+ * Lifecycle and status (what the phone's badge shows):
+ *   starting -> running -> idle (turn done, process kept warm)
+ *            -> waiting  (a tool call or a question is waiting for Devon)
+ *            -> done     (closed after `idleMs`, or by request; resumable)
+ *            -> error    (Claude Code ended badly; resumable)
+ *            -> fault    (a BILLING GATE tripped; never auto-resumed)
+ *
+ * A pending approval keeps the process alive for as long as it takes. The
+ * canUseTool promise simply stays unresolved; there is no timeout, because the
+ * phone being in a pocket for an hour is the normal case.
+ */
+import { randomUUID } from 'node:crypto';
+import { readFile, stat } from 'node:fs/promises';
+import { basename, extname, isAbsolute, resolve } from 'node:path';
+import { checkAccount, checkInit } from './safety.mjs';
+import { clipInput, deltaText, normalize } from './normalize.mjs';
+
+export const MODES = Object.freeze(['default', 'acceptEdits', 'plan', 'bypassPermissions']);
+
+const MIME = {
+  '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif',
+  '.webp': 'image/webp', '.svg': 'image/svg+xml', '.html': 'text/html', '.htm': 'text/html',
+  '.pdf': 'application/pdf', '.txt': 'text/plain', '.md': 'text/markdown', '.json': 'application/json',
+  '.csv': 'text/csv', '.log': 'text/plain',
+};
+export const mimeOf = (name) => MIME[extname(String(name)).toLowerCase()] ?? 'application/octet-stream';
+
+/** Appended to Claude Code's own system prompt for every phone session. */
+export function systemAppend(account, machine) {
+  return [
+    `This session is being driven from Devon's phone through casa (his home app), not a terminal.`,
+    `It runs on ${machine} under his ${account} Claude subscription.`,
+    `Devon sees your text, tool calls and results rendered on a small screen; keep replies tight.`,
+    `To SHOW Devon something — a screenshot, a rendered page, a chart, an image, a PDF, an HTML file —`,
+    `call the mcp__casa__show_user tool with the file's path (and a short caption). It appears inline on`,
+    `his phone. Prefer it over describing a visual result in words. Files are uploaded from this machine.`,
+    `Files Devon attaches from his phone land under .casa-uploads/ in the working directory.`,
+  ].join(' ');
+}
+
+/**
+ * @param {object} o
+ * @param {string} o.sid                    session id (casa-assigned UUID; also the SDK session id)
+ * @param {string} o.cwd
+ * @param {string} [o.model]
+ * @param {string} o.mode                   one of MODES
+ * @param {string} [o.title]                new sessions only; skips Claude Code's own (LLM) title
+ * @param {boolean} [o.resume]              resume an existing transcript
+ * @param {object} o.sdk                    { query, createSdkMcpServer, tool }
+ * @param {object} o.z                      zod
+ * @param {() => Record<string,string>} o.makeEnv  builds the child env (safety.buildSdkEnv)
+ * @param {(e:object) => void} o.emit       a persisted event
+ * @param {(t:string) => void} o.delta      ephemeral live text
+ * @param {(f:{name,mime,data:Buffer}) => string} o.upload  returns a file id
+ * @param {number} [o.idleMs]
+ * @param {number} [o.maxFileBytes]
+ * @param {string} o.account
+ * @param {string} o.machine
+ */
+export class RunnerSession {
+  constructor(o) {
+    if (!MODES.includes(o.mode)) throw new Error(`unknown permission mode ${o.mode}`);
+    this.o = o;
+    this.sid = o.sid;
+    this.mode = o.mode;
+    this.model = o.model || null;
+    this.status = 'starting';
+    this.asks = new Map();          // rid -> { resolve, tool, input, suggestions, ask }
+    this.queue = [];                // pending user messages
+    this.wake = null;               // resolves the input generator's wait
+    this.closed = false;
+    this.faulted = null;
+    this.q = null;
+    this.idleTimer = null;
+    this.gateOpen = null;
+    this.gate = new Promise((res, rej) => { this.gateOpen = res; this.gateShut = rej; });
+    this.gate.catch(() => {});
+    this.initSeen = false;
+    this.done = null;
+  }
+
+  // ------------------------------------------------------------- status ---
+  setStatus(status, detail = null) {
+    if (this.status === status && !detail) return;
+    if (this.status === 'fault' && status !== 'fault') return;   // a fault is final
+    this.status = status;
+    this.o.emit({ k: 'status', status, detail });
+  }
+
+  /** Abort with a visible, final fault. Used by the billing gates. */
+  fault(f) {
+    if (this.faulted) return;
+    this.faulted = f;
+    this.o.emit({ k: 'fault', code: f.code, detail: f.detail });
+    this.setStatus('fault', f.detail);
+    this.gateShut(new Error(f.code));
+    this.shutdown();
+  }
+
+  // -------------------------------------------------------------- input ---
+  async *input() {
+    // NOTHING is yielded until gate 1 has passed. Holding the generator here
+    // is what makes the preflight free: no prompt exists to bill.
+    await this.gate;
+    while (!this.closed) {
+      if (this.queue.length) { yield this.queue.shift(); continue; }
+      await new Promise((r) => { this.wake = r; });
+      this.wake = null;
+    }
+  }
+
+  push(content) {
+    const msg = {
+      type: 'user',
+      message: { role: 'user', content },
+      parent_tool_use_id: null,
+      session_id: this.sid,
+    };
+    this.queue.push(msg);
+    clearTimeout(this.idleTimer);
+    this.setStatus(this.asks.size ? 'waiting' : 'running');
+    this.wake?.();
+  }
+
+  // ------------------------------------------------------------ the run ---
+  start(firstContent) {
+    if (firstContent) this.push(firstContent);
+    this.done = this.run().catch((e) => {
+      if (!this.faulted) {
+        this.o.emit({ k: 'note', level: 'error', text: `Claude Code stopped: ${String(e?.message ?? e).slice(0, 400)}` });
+        this.setStatus('error', String(e?.message ?? e).slice(0, 200));
+      }
+    }).finally(() => this.cleanup());
+    return this.done;
+  }
+
+  options() {
+    const { sdk, z } = this.o;
+    const show = sdk.tool(
+      'show_user',
+      'Show a file to Devon on his phone, inline in this session: images (png/jpg/gif/webp/svg), HTML ' +
+        '(rendered in a sandbox), PDF, or anything else as a download. Use it for screenshots, renderings ' +
+        'and anything visual. Path may be absolute or relative to the working directory.',
+      { path: z.string().describe('File to show'), caption: z.string().optional().describe('One short line') },
+      (args) => this.showUser(args),
+    );
+    const casaMcp = sdk.createSdkMcpServer({ name: 'casa', version: '0.1.0', tools: [show] });
+    return {
+      cwd: this.o.cwd,
+      env: this.o.makeEnv(),
+      ...(this.model ? { model: this.model } : {}),
+      permissionMode: this.mode,
+      // Required for the phone's "bypass" option to be selectable mid-session.
+      // The init gate verifies the mode actually in effect, so this cannot
+      // silently inherit this box's settings-file default.
+      allowDangerouslySkipPermissions: true,
+      // The real ~/.claude: the guard hook, CLAUDE.md and skills apply to a
+      // session started from the phone exactly as to one started in tmux.
+      settingSources: ['user', 'project', 'local'],
+      includePartialMessages: true,
+      canUseTool: (name, input, opts) => this.canUseTool(name, input, opts),
+      mcpServers: { casa: casaMcp },
+      allowedTools: ['mcp__casa__show_user'],
+      systemPrompt: { type: 'preset', preset: 'claude_code', append: systemAppend(this.o.account, this.o.machine) },
+      ...(this.o.resume ? { resume: this.sid } : { sessionId: this.sid, ...(this.o.title ? { title: this.o.title } : {}) }),
+    };
+  }
+
+  async run() {
+    const q = this.o.sdk.query({ prompt: this.input(), options: this.options() });
+    this.q = q;
+
+    // GATE 1 — free, before any prompt leaves.
+    let info;
+    try {
+      info = await q.accountInfo();
+    } catch (e) {
+      return this.fault({ code: 'preflight_failed', detail: `could not read Claude Code's account state: ${String(e?.message ?? e).slice(0, 200)}` });
+    }
+    const f1 = checkAccount(info);
+    if (f1) return this.fault(f1);
+    this.o.emit({ k: 'account', tokenSource: info.tokenSource, apiKeySource: info.apiKeySource ?? 'none', provider: info.apiProvider ?? null, subscription: info.subscriptionType ?? null });
+    this.gateOpen();
+
+    for await (const m of q) {
+      if (this.faulted) break;
+      await this.handle(m);
+    }
+    if (!this.faulted && this.status !== 'error') this.setStatus('done');
+  }
+
+  async handle(m) {
+    if (m.type === 'system' && m.subtype === 'init') {
+      // GATE 2 — what Claude Code says it is actually using.
+      const f2 = checkInit(m, this.initSeen ? null : this.mode);
+      this.initSeen = true;
+      if (f2) return this.fault(f2);
+      this.o.emit({
+        k: 'init', model: m.model, mode: m.permissionMode, apiKeySource: m.apiKeySource,
+        cwd: m.cwd, version: m.claude_code_version, tools: (m.tools ?? []).length,
+      });
+      this.model = m.model;
+      this.loadCommands();
+      return;
+    }
+    const d = deltaText(m);
+    if (d) { this.o.delta(d); return; }
+    const events = await normalize(m, (img, hint) => this.o.upload({
+      name: `${hint || 'image'}${img.mime === 'image/jpeg' ? '.jpg' : '.png'}`,
+      mime: img.mime, data: Buffer.from(img.data, 'base64'),
+    }));
+    for (const e of events) this.o.emit(e);
+    if (m.type === 'result') {
+      if (!this.asks.size && !this.queue.length) this.setStatus(m.subtype === 'success' ? 'idle' : 'error', m.subtype === 'success' ? null : m.subtype);
+      this.armIdle();
+    }
+  }
+
+  async loadCommands() {
+    try {
+      const list = await this.q.supportedCommands();
+      this.o.emit({ k: 'commands', list: list.map((c) => ({ name: c.name, description: String(c.description ?? '').slice(0, 200), hint: c.argumentHint ?? '' })) });
+    } catch { /* optional */ }
+  }
+
+  armIdle() {
+    clearTimeout(this.idleTimer);
+    const ms = this.o.idleMs ?? 20 * 60_000;
+    this.idleTimer = setTimeout(() => {
+      if (!this.asks.size && !this.queue.length) this.close('idle');
+    }, ms);
+    this.idleTimer.unref?.();
+  }
+
+  // ------------------------------------------------------- permissions ---
+  canUseTool(name, input, opts = {}) {
+    const rid = randomUUID();
+    const ask = {
+      k: 'ask', rid, tool: name, input: clipInput(input),
+      title: opts.title ?? null, reason: opts.decisionReason ?? null,
+      blockedPath: opts.blockedPath ?? null, canAlways: Array.isArray(opts.suggestions) && opts.suggestions.length > 0,
+      parent: opts.agentID ?? null,
+    };
+    return new Promise((resolveAsk) => {
+      this.asks.set(rid, { resolve: resolveAsk, tool: name, input, suggestions: opts.suggestions ?? [], ask });
+      this.o.emit(ask);
+      this.setStatus('waiting');
+      opts.signal?.addEventListener?.('abort', () => {
+        if (!this.asks.has(rid)) return;
+        this.asks.delete(rid);
+        this.o.emit({ k: 'answered', rid, behavior: 'deny', by: 'aborted' });
+        resolveAsk({ behavior: 'deny', message: 'Interrupted.' });
+        if (!this.asks.size && this.status === 'waiting') this.setStatus('running');
+      }, { once: true });
+    });
+  }
+
+  /**
+   * Devon's answer.
+   *  { behavior: 'allow'|'deny', always?, message?, answers?, then_mode? }
+   * `answers` is AskUserQuestion's: question text -> chosen label(s).
+   */
+  answer(rid, a) {
+    const p = this.asks.get(rid);
+    if (!p) return false;
+    this.asks.delete(rid);
+    let result;
+    if (a.behavior === 'allow') {
+      result = { behavior: 'allow', updatedInput: p.input };
+      if (p.tool === 'AskUserQuestion' && a.answers && typeof a.answers === 'object') {
+        result.updatedInput = { ...p.input, answers: a.answers };
+      }
+      if (a.always && p.suggestions.length) {
+        // Session-scoped only. A phone tap must not write a rule into a
+        // settings file on disk that outlives the session.
+        result.updatedPermissions = p.suggestions.map((s) => ({ ...s, destination: 'session' }));
+      }
+    } else {
+      result = { behavior: 'deny', message: String(a.message || 'Devon declined this from his phone.').slice(0, 2000) };
+    }
+    p.resolve(result);
+    this.o.emit({ k: 'answered', rid, behavior: result.behavior, by: 'phone', always: !!a.always, message: a.behavior === 'allow' ? null : result.message, answers: a.answers ?? null });
+    if (a.behavior === 'allow' && a.then_mode && MODES.includes(a.then_mode)) this.setMode(a.then_mode).catch(() => {});
+    if (!this.asks.size) this.setStatus('running');
+    return true;
+  }
+
+  pendingAsks() { return [...this.asks.values()].map((p) => p.ask); }
+
+  // ---------------------------------------------------------- controls ---
+  async interrupt() {
+    for (const [rid, p] of this.asks) {
+      p.resolve({ behavior: 'deny', message: 'Interrupted from the phone.', interrupt: true });
+      this.o.emit({ k: 'answered', rid, behavior: 'deny', by: 'interrupt' });
+    }
+    this.asks.clear();
+    this.queue.length = 0;
+    try { await this.q?.interrupt(); } catch { /* not running */ }
+    this.o.emit({ k: 'note', text: 'Interrupted' });
+    if (this.status !== 'fault') this.setStatus('idle');
+    this.armIdle();
+  }
+
+  async setMode(mode) {
+    if (!MODES.includes(mode)) throw new Error(`unknown permission mode ${mode}`);
+    const r = await this.q.setPermissionMode(mode);
+    this.mode = r?.mode ?? mode;
+    this.o.emit({ k: 'mode', mode: this.mode });
+    return this.mode;
+  }
+
+  async setModel(model) {
+    await this.q.setModel(model || undefined);
+    this.model = model || null;
+    this.o.emit({ k: 'model', model: this.model });
+  }
+
+  close(why = 'closed') {
+    if (this.closed) return;
+    this.o.emit({ k: 'note', text: why === 'idle' ? 'Closed after being idle; send a message to resume' : 'Closed' });
+    this.shutdown();
+  }
+
+  shutdown() {
+    this.closed = true;
+    clearTimeout(this.idleTimer);
+    for (const [, p] of this.asks) p.resolve({ behavior: 'deny', message: 'Session closed.' });
+    this.asks.clear();
+    this.wake?.();
+    // Ends the CLI process. interrupt() first so a mid-flight turn stops now.
+    Promise.resolve(this.q?.interrupt?.()).catch(() => {}).finally(() => { try { this.q?.return?.(); } catch { /* gone */ } });
+  }
+
+  cleanup() { clearTimeout(this.idleTimer); this.closed = true; }
+
+  // --------------------------------------------------------- show_user ---
+  async showUser({ path, caption }) {
+    const abs = isAbsolute(path) ? path : resolve(this.o.cwd, path);
+    let st;
+    try { st = await stat(abs); } catch { return { content: [{ type: 'text', text: `No such file: ${abs}` }], isError: true }; }
+    if (!st.isFile()) return { content: [{ type: 'text', text: `Not a file: ${abs}` }], isError: true };
+    const max = this.o.maxFileBytes ?? 25 * 1024 * 1024;
+    if (st.size > max) return { content: [{ type: 'text', text: `Too large to show (${st.size} bytes, limit ${max})` }], isError: true };
+    const data = await readFile(abs);
+    const name = basename(abs);
+    const fid = this.o.upload({ name, mime: mimeOf(name), data });
+    this.o.emit({ k: 'show', fid, name, mime: mimeOf(name), size: st.size, caption: caption ? String(caption).slice(0, 300) : null });
+    return { content: [{ type: 'text', text: `Shown to Devon on his phone: ${name}` }] };
+  }
+}

@@ -1,0 +1,44 @@
+// casa-runner config — THE EXAMPLE. Copy it somewhere box-only (it is never
+// committed), e.g. ~/.config/casa-runner/config.jsonc on CT105, and point the
+// runner at it with --config or CASA_RUNNER_CONFIG.
+//
+// Only `//` whole-line comments are allowed.
+{
+  // Who this runner is. casa knows each runner by this id and holds the
+  // SHA-256 of its secret (CASA_CLAUDE_RUNNERS in casa's .env).
+  "runner": "ct105",
+  // The account this machine's token belongs to. casa refuses a hello whose
+  // account does not match what it has on file for this runner id.
+  "account": "personal",
+  // A display name for the machine.
+  "machine": "CT105",
+
+  // casa's runner endpoint. Always the public hostname: the runner dials OUT.
+  "casa": "wss://home.devswartz.com/api/v1/claude/runner",
+
+  // The runner's shared secret (>= 32 chars), one line. Mode 0600.
+  "secretFile": "/home/agent/.config/casa-runner/secret",
+  // The subscription token from `claude setup-token`. Either a bare token or a
+  // CLAUDE_CODE_OAUTH_TOKEN=... line. Re-read at every session start, so a
+  // renewed file is picked up with no restart. An API key here is REFUSED.
+  "tokenFile": "/home/agent/.claude-token.env",
+
+  // Leave unset to use the real ~/.claude, so the guard hook, CLAUDE.md and
+  // skills apply to sessions started from the phone.
+  // "configDir": "/home/agent/.claude",
+
+  // The directories the phone may start a session in. Nothing else.
+  // (casa itself is deliberately not listed on CT105: casa has one owning
+  // agent, and a phone session in that checkout would be a second one.)
+  "projects": [
+    { "name": "home", "path": "/home/agent" },
+    { "name": "thymble", "path": "/home/agent/thymble" }
+  ],
+
+  // Close a session's process after this long idle (it stays resumable).
+  "idleMinutes": 20,
+  // Largest file show_user or a phone upload may move.
+  "maxFileMB": 25,
+  // Where phone uploads land, relative to the session's working directory.
+  "uploadDir": ".casa-uploads"
+}
