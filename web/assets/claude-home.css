@@ -1,0 +1,58 @@
+/* ============================================================ claude home ===
+   The redesigned Claude home column (REVIEW.md section 3): Needs you now,
+   Projects/Usage/Terminals as their chunks land. Its own file so the parallel
+   chunks never collide with claude.css. One colour per meaning: amber =
+   needs Devon, cyan = working, green = done, red = a fault; terracotta
+   (--lab) only for Claude's own actions.
+   [hidden]{display:none!important} is at the top of styles.css; the explicit
+   [hidden] rules below are for elements that set display themselves. */
+
+#view-claude{--c-wait:38 95%;--c-run:196 90%;--c-ok:152 55%;--c-bad:6 85%}
+
+.cn-sec{margin:6px 0 4px}
+.cn-h{display:flex;align-items:baseline;gap:8px;margin:14px 4px 8px;font-size:12px;font-weight:750;letter-spacing:.08em;text-transform:uppercase;color:var(--mute)}
+.cn-h b{color:var(--ink-2)}
+
+.cn{position:relative;border-radius:var(--r-sm);padding:12px 13px;margin-bottom:8px;
+  background:linear-gradient(180deg,hsl(var(--c-wait) 50% / .12),rgba(20,24,32,.7));
+  box-shadow:inset 0 0 0 1px hsl(var(--c-wait) 60% / .55),0 10px 28px -14px #000;transition:opacity .15s ease}
+.cn.bad{background:linear-gradient(180deg,hsl(var(--c-bad) 50% / .13),rgba(20,24,32,.7));box-shadow:inset 0 0 0 1px hsl(var(--c-bad) 60% / .6),0 10px 28px -14px #000}
+.cn.done{background:linear-gradient(180deg,hsl(var(--c-ok) 50% / .10),rgba(20,24,32,.7));box-shadow:inset 0 0 0 1px hsl(var(--c-ok) 50% / .45),0 10px 28px -14px #000}
+.cn.busy{opacity:.55;pointer-events:none}
+
+.cn-k{display:flex;align-items:center;gap:7px;min-width:0;font-size:12px;font-weight:700;color:hsl(var(--c-wait) 70%)}
+.cn.bad .cn-k{color:hsl(var(--c-bad) 74%)}
+.cn.done .cn-k{color:hsl(var(--c-ok) 66%)}
+.cn-k span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cn-k s{margin-left:auto;flex:none;text-decoration:none;color:var(--mute);font-weight:600}
+.cn-dot{flex:none;width:9px;height:9px;border-radius:50%;background:currentColor;box-shadow:0 0 0 3px color-mix(in srgb,currentColor 25%,transparent)}
+.cn h3{margin:5px 0 3px;font-size:16px;font-weight:720;line-height:1.25;overflow-wrap:anywhere}
+.cn p{margin:0;color:var(--ink-2);font-size:13.5px;overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+
+.cn-acts{display:flex;gap:8px;margin-top:10px}
+.cn-acts[hidden]{display:none}
+.cn-b{flex:1;min-height:44px;padding:0 10px;border-radius:12px;border:0;font:inherit;font-weight:700;font-size:14.5px;text-align:center;
+  color:var(--ink);background:rgba(255,255,255,.09);cursor:pointer}
+.cn-b.p{background:hsl(var(--lab) 62%);color:#1a0d07}
+.cn-b.wide{width:100%;flex:none;margin-top:8px}
+.cn-b:disabled{opacity:.5}
+.cn-b:focus-visible{outline:2px solid hsl(var(--lab) 72%);outline-offset:2px}
+
+.cn-form{margin-top:10px;padding-top:10px;border-top:.75px solid rgba(255,255,255,.1)}
+.cn-form[hidden]{display:none}
+.cn-form fieldset{border:0;margin:0 0 10px;padding:0}
+.cn-form legend{font-size:14px;font-weight:650;margin-bottom:6px;padding:0;color:var(--ink)}
+.cn-form legend em{display:block;font-style:normal;font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:var(--mute);margin-bottom:2px}
+.cn-opt{display:flex;gap:10px;align-items:flex-start;min-height:44px;padding:8px 10px;margin-bottom:6px;border-radius:12px;background:rgba(255,255,255,.06);cursor:pointer}
+.cn-opt input{margin-top:3px;accent-color:hsl(var(--lab) 62%);width:18px;height:18px;flex:none}
+.cn-opt b{display:block;font-size:14.5px}
+.cn-opt s{display:block;text-decoration:none;color:var(--mute);font-size:12.5px;margin-top:1px}
+.cn-opt:has(input:checked){background:hsl(var(--lab) 50% / .2);box-shadow:inset 0 0 0 1px hsl(var(--lab) 62% / .6)}
+.cn-other{width:100%;height:42px;padding:0 12px;border-radius:12px;border:0;font:inherit;font-size:14.5px;color:var(--ink);
+  background:rgba(255,255,255,.07);box-shadow:inset 0 0 0 .75px rgba(255,255,255,.12)}
+.cn-other::placeholder{color:var(--mute)}
+.cn-plan{max-height:220px;overflow:auto;white-space:pre-wrap;font-size:13px;line-height:1.45;color:var(--ink-2);padding:10px 12px;margin-bottom:10px;border-radius:12px;background:rgba(0,0,0,.28)}
+
+/* The Claude tab's badge (the assembly wires tabBadgeHtml into the tab). */
+.tabbadge{position:absolute;top:2px;right:calc(50% - 22px);min-width:17px;height:17px;padding:0 4px;border-radius:9px;display:grid;place-items:center;
+  font-style:normal;font-size:11px;font-weight:800;line-height:1;color:#1a0d07;background:hsl(38 95% 60%)}
