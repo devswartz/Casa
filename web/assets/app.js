@@ -16,14 +16,15 @@ import { appDetailHtml, appsHtml } from './apps-view.js?v=25';
 import { detailHtml } from './thing-view.js?v=25';
 import { createMapTab, standDownIfRevoked } from './map-view.js?v=25';
 import {
-  ago, askHtml, attachVerdict, composerHtml, isHeic, extComposer, extHeadHtml, extViewState, latestTodos, limitNote, listHtml, logHtml, machineName, md, mergeSessions,
+  ago, askHtml, attachVerdict, composerHtml, isHeic, extComposer, extHeadHtml, extViewState, latestTodos, listHtml, logHtml, machineName, md, mergeSessions,
   newHtml, sessionHeadHtml, todoHtml,
 } from './claude-view.js?v=25';
 import { archiveConfirm, archivedHtml, deleteConfirm, handoffDocHtml, handoffSheetHtml, handoffTarget, movedHtml, selectBarHtml } from './handoff-view.js?v=25';
-import { defaultsHtml, teamPageHtml, teamPanelHtml, teamStripHtml, workerBarHtml, workerHeadHtml } from './team-view.js?v=25';
+import { defaultsHtml, teamPageHtml, teamPanelHtml, teamStripHtml, workerHeadHtml } from './team-view.js?v=25';
 import { machinesSectionHtml } from './machines-view.js?v=25';
 import { followDom } from './claude-scroll.js?v=25';
 import { goBack, goTo, replaceWith } from './claude-nav.js?v=25';
+import { askManagerDraft, composerChipsHtml, limitBanner, readAlongHtml, sessionSheetHtml } from './session-sheet.js?v=25';
 import { meterHtml, settingsHtml, usageHtml } from './usage-view.js?v=25';
 
 const S = { me: null, data: null, states: new Map(), ws: null, view: 'home', route: 'home' };
@@ -1709,6 +1710,7 @@ function claudeCommands() {
 function claudePaintHead() {
   const h = $('cl-head');
   if (h && CL.session) h.innerHTML = sessionHeadHtml(CL.session, CL.ov, CL.online);
+  sessionSheetPaint();
 }
 
 /* ---- teams: the panel in a manager's (or worker's) view ---- */
@@ -1769,7 +1771,7 @@ function claudePaintLog() {
   log.querySelectorAll('details:not(.csteps)').forEach((d, i) => { if (i < open.length) d.open = open[i]; });
   log.querySelectorAll('details.csteps').forEach((d) => { if (openSteps.has(d.dataset.key)) d.open = true; });
   const lim = $('cl-limit');
-  if (lim) lim.innerHTML = limitNote(CL.events);
+  if (lim) lim.innerHTML = limitBanner(CL.events);
   const todos = latestTodos(CL.events);
   const t = $('cl-todo');
   if (t) { t.innerHTML = todos && todos.length ? todoHtml(todos, true) : ''; }
@@ -1794,7 +1796,7 @@ function claudePaintComposer() {
   if (ta) CL.draft.text = ta.value;
   const isNew = CL.route === 'claude/new';
   // A worker is read-only: no input at all, one solid line saying why.
-  if (!isNew && !CL.extView && CL.session?.parent_id) { c.innerHTML = workerBarHtml(); return; }
+  if (!isNew && !CL.extView && CL.session?.parent_id) { c.innerHTML = readAlongHtml(claudeManagerOf(CL.session)?.title); return; }
   if (!isNew && !CL.extView && CL.session?.moved_to) {
     c.innerHTML = movedHtml(CL.session, (CL.ov?.sessions || []).find((x) => x.id === CL.session.moved_to)?.title);
     return;
@@ -1810,11 +1812,13 @@ function claudePaintComposer() {
     draft: CL.draft, commands: claudeCommands(), slash: CL.slash,
     notice: ext?.notice || null,
     lock: ext?.lock || (!isNew && CL.session?.kind === 'handoff_writer' ? 'A handoff writer: read-only. Its card shows how the hand off went.' : null),
+    chips: isNew ? '' : composerChipsHtml({ s: CL.extView ? null : CL.session, ov: CL.ov, meter: CL.meter, ext: !!CL.extView }),
   });
   const t2 = c.querySelector('textarea');
   if (t2) {
     autosize(t2);
     if (focused) { t2.focus(); t2.setSelectionRange(pos, pos); }
+    else if (CL.focusDraft && !t2.disabled) { CL.focusDraft = false; t2.focus(); t2.setSelectionRange(t2.value.length, t2.value.length); }
   }
 }
 
@@ -2007,6 +2011,7 @@ function claudeWire(el) {
     }
     if (t.closest('[data-latest]')) { CL.follow?.latest(); return; }
     if (archiveClick(t)) return;
+    if (sessionSheetClick(t)) return;
     if (handoffClick(t)) return;
     if (usageClick(t)) return;
     const fold = t.closest('[data-team-fold]');
@@ -2113,16 +2118,7 @@ function claudeWire(el) {
       claudeRepaintLists();
       return;
     }
-    if (t.matches('[data-askdeploy]')) {
-      const want = t.checked;
-      api(`/api/v1/claude/sessions/${CL.sid}/team`, { method: 'POST', body: JSON.stringify({ ask_deploy: want }) }).then(async (r) => {
-        if (!r.ok) { const d = await r.json().catch(() => ({})); banner(`Not changed: ${d.detail || d.error || r.status}`); t.checked = !want; return; }
-        if (CL.team?.root) CL.team.root.ask_deploy = want;
-        if (CL.session) CL.session.ask_deploy = want ? 1 : 0;
-        claudePaintTeam();
-      });
-      return;
-    }
+    if (t.matches('[data-askdeploy]')) { claudeAskDeploy(t.checked).then((ok) => { if (!ok) t.checked = !t.checked; }); return; }
     if (t.matches('[data-ctl="mode"]')) { claudePost('mode', { mode: t.value }); return; }
     if (t.matches('[data-ctl="model"]')) { if (t.value) claudePost('model', { model: t.value }); return; }
     if (t.closest('form[data-form="new"]')) {
@@ -2148,6 +2144,7 @@ function claudeWire(el) {
 
 async function renderClaude(route) {
   const el = $('view-claude');
+  if (CL.route !== route) closeSheets(); // a sheet belongs to the page it was opened on
   CL.route = route;
   claudeSocket();
   claudeWire(el);
@@ -2213,7 +2210,7 @@ async function renderClaude(route) {
     }
     CL.extView.cwd = claudeExtItem()?.cwd || CL.extView.cwd;
     CL.meter = null;
-    main(`<div id="cl-head"></div><div id="cl-meter"></div><div class="clog" id="cl-log"></div><button class="clatest" data-latest type="button" hidden>↓ Latest</button><div id="cl-comp"></div>`);
+    main(`<div id="cl-head"></div><div class="clog" id="cl-log"></div><button class="clatest" data-latest type="button" hidden>↓ Latest</button><div id="cl-comp"></div>`);
     CL.follow = followDom({ watch: [$('cl-log')], pend: null, pill: el.querySelector('[data-latest]'), root: el });
     claudePaintExt();
     usageLoadMeter(id, true); // read-only: casa does not run it (yet)
@@ -2243,10 +2240,12 @@ async function renderClaude(route) {
     if (CL.sid !== sub) {
       CL.sid = sub; CL.session = null; CL.events = []; CL.lastSeq = 0; CL.pending = []; CL.delta = '';
       CL.draft = { text: '', images: [], files: [] }; CL.slash = null; CL.commands = [];
+      if (CL.prefill?.sid === sub) { CL.draft.text = CL.prefill.text; CL.focusDraft = true; }
+      CL.prefill = null;
     }
     if (CL.meter?.session_id !== sub) CL.meter = null;
     if (CL.team && CL.team.root?.id !== sub && !(CL.team.members || []).some((m) => m.id === sub)) CL.team = null;
-    main(`<div id="cl-head"></div><div id="cl-limit"></div><div id="cl-team"></div><div id="cl-meter"></div><div id="cl-todo"></div><div class="clog" id="cl-log"></div><div class="clive" id="cl-live" hidden></div><div class="cpending" id="cl-pend"></div><button class="clatest" data-latest type="button" hidden>↓ Latest</button><div id="cl-comp"></div>`);
+    main(`<div id="cl-head"></div><div id="cl-limit"></div><div id="cl-team"></div><div id="cl-todo"></div><div class="clog" id="cl-log"></div><div class="clive" id="cl-live" hidden></div><div class="cpending" id="cl-pend"></div><button class="clatest" data-latest type="button" hidden>↓ Latest</button><div id="cl-comp"></div>`);
     // Opens on the latest message (or the open approval), and follows only while the reader is at the bottom.
     CL.follow = followDom({ watch: [$('cl-log'), $('cl-live'), $('cl-pend')], pend: $('cl-pend'), pill: el.querySelector('[data-latest]'), root: el });
     claudeFocus();
@@ -2305,11 +2304,10 @@ async function usageLoadMeter(sid, readOnly = false) {
   usagePaintMeter();
 }
 
+/** The meter now lives in the composer's chips and the ⋯ sheet, not in a block above the log. */
 function usagePaintMeter() {
-  const el = $('cl-meter');
-  if (!el) return;
-  const busy = ['starting', 'running', 'waiting'].includes(CL.session?.status) || !CL.online;
-  el.innerHTML = meterHtml(CL.meter, { controllable: !!CL.meter?.controllable && !!CL.sid && CL.session?.status !== 'fault', busy });
+  claudePaintComposer();
+  sessionSheetPaint();
 }
 // The meter's "active N min ago" and idle timers move with the clock.
 setInterval(() => { if (S.view === 'claude' && CL.sid && !document.hidden) usageLoadMeter(CL.sid); }, 60_000);
@@ -2401,8 +2399,9 @@ async function handoffCheck() {
   handoffPaint();
 }
 
-function handoffOpen(src) {
-  CL.hs = { src, form: { kind: 'same' }, check: null, busy: false };
+function handoffOpen(src, kind = 'same') {
+  CL.hs = { src, form: { kind: kind || 'same' }, check: null, busy: false };
+  if (CL.hs.form.kind === 'machine') handoffCheck();
   handoffPaint();
 }
 
@@ -2503,11 +2502,102 @@ function archiveClick(t) {
   return false;
 }
 
+/* ------------------------------------------------------- the ⋯ sheet --- */
+/*
+ * Model, permissions, ask-before-deploy, the context numbers, Hand off, Move
+ * machine and Archive (rendering in session-sheet.js). Its own element, like
+ * the hand-off sheet, and closed by the same rule: leaving the page closes it.
+ */
+CL.ss = false;
+
+/** Every sheet that belongs to a page: closed whenever the route changes, so none can act on a session that is no longer on screen. */
+function closeSheets() {
+  if (CL.hs) { CL.hs = null; handoffPaint(); }
+  if (CL.ss) { CL.ss = false; const el = $('ssheet'); if (el) el.hidden = true; }
+}
+
+function sessionSheetEl() {
+  let el = $('ssheet');
+  if (el) return el;
+  el = document.createElement('div');
+  el.id = 'ssheet';
+  el.className = 'sheet hsheetwrap ssheetwrap';
+  el.hidden = true;
+  el.setAttribute('role', 'dialog');
+  el.setAttribute('aria-label', 'Session options');
+  el.innerHTML = '<div class="card"></div>';
+  document.body.appendChild(el);
+  el.onclick = (ev) => {
+    const t = ev.target;
+    if (ev.target === el) { closeSheets(); return; }
+    const set = t.closest('[data-ss-set]');
+    if (set) {
+      if (set.disabled || set.getAttribute('aria-checked') === 'true') return;
+      const name = set.dataset.ssSet;
+      const v = set.dataset.v;
+      if (CL.session) CL.session[name] = v; // optimistic; the next frame confirms
+      sessionSheetPaint();
+      claudePost(name, { [name]: v }).then((ok) => { if (!ok) claudeSync(); });
+      return;
+    }
+    const b = t.closest('button');
+    if (!b || b.disabled) return;
+    closeSheets();
+    if (archiveClick(t) || handoffClick(t) || usageClick(t)) return;
+  };
+  el.onchange = (ev) => {
+    if (ev.target.matches('[data-ss-askdeploy]')) claudeAskDeploy(ev.target.checked).then((ok) => { if (!ok) ev.target.checked = !ev.target.checked; sessionSheetPaint(); });
+  };
+  return el;
+}
+
+function sessionSheetPaint() {
+  if (!CL.ss) return;
+  const el = sessionSheetEl();
+  const ext = CL.extView ? { runner: CL.extView.runner, item: claudeExtItem(), state: claudeExtState().state } : null;
+  if (!ext && !CL.session) { closeSheets(); return; }
+  const open = el.querySelector('.card details')?.open;
+  el.querySelector('.card').innerHTML = sessionSheetHtml({ s: CL.session, ov: CL.ov, online: ext ? !!claudeExtState().r?.online : CL.online, meter: CL.meter, events: CL.events, team: CL.team, ext });
+  if (open) el.querySelector('.card details')?.setAttribute('open', '');
+  el.hidden = false;
+}
+
+function sessionSheetOpen() { CL.ss = true; sessionSheetPaint(); }
+
+/** Ask before deploy, for the manager on screen. Resolves true when the server took it. */
+async function claudeAskDeploy(want) {
+  const r = await api(`/api/v1/claude/sessions/${CL.sid}/team`, { method: 'POST', body: JSON.stringify({ ask_deploy: want }) });
+  if (!r.ok) { const d = await r.json().catch(() => ({})); banner(`Not changed: ${d.detail || d.error || r.status}`); return false; }
+  if (CL.team?.root) CL.team.root.ask_deploy = want;
+  if (CL.session) CL.session.ask_deploy = want ? 1 : 0;
+  claudePaintTeam();
+  return true;
+}
+
+/** The manager a worker answers to: its parent, named from whatever list has it. */
+function claudeManagerOf(s) {
+  if (!s?.parent_id) return null;
+  const pool = [CL.team?.root, ...(CL.team?.members || []), ...(CL.ov?.sessions || [])].filter(Boolean);
+  return pool.find((x) => x.id === s.parent_id) || { id: s.parent_id, title: '' };
+}
+
+/** Clicks the chat's own furniture owns (view level). True when handled. */
+function sessionSheetClick(t) {
+  if (t.closest('[data-ssheet]')) { sessionSheetOpen(); return true; }
+  if (t.closest('[data-ask-manager]') && CL.session?.parent_id) {
+    // The manager's composer opens with "About <worker>: " already in it and the cursor after.
+    CL.prefill = { sid: CL.session.parent_id, text: askManagerDraft(CL.session.title) };
+    claudeGo(`claude/${CL.session.parent_id}`);
+    return true;
+  }
+  return false;
+}
+
 /** Clicks the hand off pieces own. True when handled. */
 function handoffClick(t) {
   if (t.closest('[data-handoff]') || (t.closest('[data-ufresh]') && CL.session)) {
     const s = CL.session;
-    handoffOpen({ kind: 'casa', id: s.id, runner: s.runner, project: s.project, title: s.title, manager: s.role === 'manager' && !s.parent_id });
+    handoffOpen({ kind: 'casa', id: s.id, runner: s.runner, project: s.project, title: s.title, manager: s.role === 'manager' && !s.parent_id }, t.closest('[data-handoff]')?.dataset.kind);
     return true;
   }
   if (t.closest('[data-ext-handoff]') && CL.extView) {
@@ -2613,7 +2703,7 @@ function show_(route, push = true) {
   else if (view === 'apps') renderApps(sub || null);
   else if (view === 'map') MAP.show(sub || null);
   else if (view === 'claude') renderClaude(route);
-  if (view !== 'claude') { document.body.classList.remove('csess'); if (CL.follow) { CL.follow.stop(); CL.follow = null; } if (CL.sid || CL.route) { CL.sid = null; CL.route = null; claudeFocus(); } }
+  if (view !== 'claude') { closeSheets(); document.body.classList.remove('csess'); if (CL.follow) { CL.follow.stop(); CL.follow = null; } if (CL.sid || CL.route) { CL.sid = null; CL.route = null; claudeFocus(); } }
   if (view !== 'cameras') { clearInterval(CAM.timer); closePlayer(); closeLive(); }
   if (view !== 'apps') clearInterval(APPS.timer);
   if (view !== 'map') MAP.hide();

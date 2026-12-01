@@ -166,7 +166,7 @@ test('new session -> its session: replaced, so back skips the empty form', () =>
 
 test('the session header has a labelled back control', () => {
   const head = sessionHeadHtml({ id: 'x', runner: 'r', project: 'p', machine: 'M', account: 'a', title: 't', status: 'idle', mode: 'default' }, { runners: [] }, true);
-  assert.match(head, /<button class="back" data-back type="button" aria-label="Back to sessions">.*<span>Sessions<\/span><\/button>/);
+  assert.match(head, /<button class="back" data-back type="button" aria-label="Back to sessions">.*<\/button>/);
 });
 
 test('app.js is wired to all of it', () => {

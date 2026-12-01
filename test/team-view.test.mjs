@@ -10,6 +10,7 @@ import {
 } from '../web/assets/team-view.js';
 import { composerHtml, listHtml, logHtml, mergeSessions, newHtml, sessionHeadHtml, teamToggle } from '../web/assets/claude-view.js';
 import { workersByModelHtml } from '../web/assets/usage-view.js';
+import { sessionSheetHtml } from '../web/assets/session-sheet.js';
 
 const NOW = Date.now();
 const base = { runner: 'ct105', account: 'personal', machine: 'HomeLab', project: 'proj', cwd: '/p', status: 'idle', mode: 'default', model: null, owner: 'devon', created_at: NOW - 60_000, last_activity: NOW - 30_000, pending: 0, archived: 0, team_wait: 0, ask_deploy: 0, depth: 0 };
@@ -115,7 +116,9 @@ test('a worker\'s view: the same tree without the toggle, its manager linked, St
   assert.doesNotMatch(bar, /textarea|data-send|data-attach/, 'a worker\'s view has no input at all');
   assert.match(bar, /answer only to their manager/);
   // A manager keeps its controls.
-  assert.match(sessionHeadHtml({ ...MGR, status: 'idle' }, OV, true), /data-ctl="mode"/);
+  assert.match(sessionHeadHtml({ ...MGR, status: 'idle' }, OV, true), /data-ssheet/);
+  assert.match(sessionSheetHtml({ s: { ...MGR, status: 'idle' }, ov: OV, online: true }), /data-ss-set="mode"/);
+  assert.doesNotMatch(sessionHeadHtml({ ...MGR, parent_id: 'm', status: 'idle' }, OV, true), /data-ssheet/, 'a worker has no options sheet');
 });
 
 test('the transcript draws a worker\'s question, the manager\'s answer, and team state changes', () => {

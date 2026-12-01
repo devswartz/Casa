@@ -267,7 +267,7 @@ test('machine names everywhere: what the runner reports, never a stored id like 
   const all = listHtml(ov, {}, NOW) + sessionHeadHtml(ov.sessions[0], ov, true) + sessionHeadHtml(ov.sessions[0], ov, false)
     + newHtml({ runners: [HL, { ...WP, online: true }] });
   assert.doesNotMatch(all, /CT105/);
-  assert.match(sessionHeadHtml(ov.sessions[0], ov, true), /<s>home · HomeLab<\/s>/);
+  assert.match(sessionHeadHtml(ov.sessions[0], ov, true), /<s><i class="cst \w+"><\/i>Needs you · HomeLab/);
   assert.doesNotMatch(listHtml(ov, {}, NOW), /personal/, 'no account in the list');
   assert.match(listHtml(ov, {}, NOW), /1 waiting<span class="cfull"> for you<\/span>/);
 });
