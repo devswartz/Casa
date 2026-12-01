@@ -20,7 +20,8 @@ import {
   newHtml, sessionHeadHtml, todoHtml,
 } from './claude-view.js?v=25';
 import { archiveConfirm, archivedHtml, deleteConfirm, handoffDocHtml, handoffSheetHtml, handoffTarget, movedHtml, selectBarHtml } from './handoff-view.js?v=25';
-import { defaultsHtml, teamPanelHtml, workerBarHtml, workerHeadHtml } from './team-view.js?v=25';
+import { defaultsHtml, teamPageHtml, teamPanelHtml, teamStripHtml, workerBarHtml, workerHeadHtml } from './team-view.js?v=25';
+import { machinesSectionHtml } from './machines-view.js?v=25';
 import { followDom } from './claude-scroll.js?v=25';
 import { goBack, goTo, replaceWith } from './claude-nav.js?v=25';
 import { meterHtml, settingsHtml, usageHtml } from './usage-view.js?v=25';
@@ -1611,6 +1612,7 @@ function claudePaintList() {
 
 function claudeRepaintLists() {
   claudePaintSide();
+  usagePaintMachines();
   if (!CL.sid && CL.route === 'claude') claudePaintList();
 }
 
@@ -1720,7 +1722,7 @@ function claudePaintTeam() {
   const defs = claudeIsManager() ? ((CL.ov?.projects || []).find((p) => p.runner === s.runner && p.project === s.project)
     || { runner: s.runner, project: s.project, manager_default: false, ask_deploy: false, models: { light: 'haiku', standard: 'sonnet', heavy: 'opus' } }) : null;
   const keepDefs = el.querySelector('details.cdefs')?.open;
-  el.innerHTML = `${s.parent_id ? workerHeadHtml(s, CL.team) : ''}${teamPanelHtml(CL.team, { self: s.id, open: CL.teamOpen, defaults: defs, isManager: claudeIsManager() })}`;
+  el.innerHTML = `${s.parent_id ? workerHeadHtml(s, CL.team) : ''}${teamStripHtml(CL.team, { self: s.id, max: wide() ? 6 : 2 })}${teamPanelHtml(CL.team, { self: s.id, open: CL.teamOpen, defaults: defs, isManager: claudeIsManager() })}`;
   if (CL.teamSaved && defs) {
     const d = el.querySelector('details.cdefs');
     if (d) d.outerHTML = defaultsHtml(defs, CL.teamSaved).replace('<details class="cdefs">', '<details class="cdefs" open>');
@@ -2029,6 +2031,8 @@ function claudeWire(el) {
       return;
     }
     if (t.matches('[data-askdeploy]') || t.closest('form[data-form="tdefs"]') || t.closest('details.cdefs > summary')) return; // handled on change / submit; no navigation
+    const tp = t.closest('[data-team-page]');
+    if (tp) { claudeGo(`claude/${tp.dataset.teamPage}/team`); return; }
     const row = t.closest('[data-sid]');
     if (row?.tagName === 'A') ev.preventDefault(); // a link to a team member: one history entry, not two
     if (row) { claudeGo(`claude/${row.dataset.sid}`); return; }
@@ -2218,6 +2222,23 @@ async function renderClaude(route) {
     if (CL.route === route) CL.follow?.open();
     return;
   }
+  if (isSession && parts[2] === 'team') {
+    // The team page: every worker, grouped, with its latest line. Reads only; refreshed while it is open.
+    CL.sid = null; CL.session = null;
+    document.body.classList.remove('csess');
+    claudeFocus();
+    main('<div id="cl-teampage"><p class="empty">loading…</p></div>');
+    const load = async () => {
+      if (CL.route !== route) return;
+      try { const t = await apiJson(`/api/v1/claude/sessions/${encodeURIComponent(sub)}/team`); if (CL.route === route && $('cl-teampage')) $('cl-teampage').innerHTML = teamPageHtml(t); }
+      catch (err) { if ($('cl-teampage')) $('cl-teampage').innerHTML = `<p class="empty">Could not load the team: ${esc(err.message)}</p>`; }
+      clearTimeout(CL.teamPageTimer);
+      CL.teamPageTimer = setTimeout(load, 5000);
+    };
+    clearTimeout(CL.teamPageTimer);
+    await load();
+    return;
+  }
   if (isSession) {
     if (CL.sid !== sub) {
       CL.sid = sub; CL.session = null; CL.events = []; CL.lastSeq = 0; CL.pending = []; CL.delta = '';
@@ -2250,7 +2271,13 @@ async function usageLoad() {
   if (!el) return;
   if (!CL.usage) el.innerHTML = usageHtml(null);
   try { CL.usage = await apiJson(`/api/v1/claude/usage?days=${CL.usageDays}`); } catch (err) { CL.usage = { error: err.message }; }
-  if ($('cl-usage')) $('cl-usage').innerHTML = usageHtml(CL.usage);
+  if ($('cl-usage')) $('cl-usage').innerHTML = `${usageHtml(CL.usage)}<div id="cl-machines">${CL.usage?.error ? '' : machinesSectionHtml(CL.ov, CL.ext)}</div>`;
+}
+
+/** The Usage page's Machines section follows the overview (a machine going offline, Auto/Personal/Work). */
+function usagePaintMachines() {
+  const m = $('cl-machines');
+  if (m && CL.ov) m.innerHTML = machinesSectionHtml(CL.ov, CL.ext);
 }
 
 async function usageLoadSettings() {

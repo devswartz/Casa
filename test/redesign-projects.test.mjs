@@ -1,0 +1,182 @@
+/*
+ * Redesign chunks 4, 5 and 8: project rows, account usage cards, the Machines
+ * section, the team strip and the team page. Synthetic data only.
+ */
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { activityLine, crewBarHtml, hueOf, projectRowHtml, teamPageHtml, teamStripHtml, toneOf, workerLine } from '../web/assets/team-view.js';
+import { accountUsageCardsHtml, newWorkersLine, runsOutLine, usageHtml } from '../web/assets/usage-view.js';
+import { machinesSectionHtml } from '../web/assets/machines-view.js';
+
+const NOW = Date.parse('2026-12-01T16:00:00Z');
+const mgr = { id: 'm1', title: 'Notivelo', project: 'Notivelo', role: 'manager', status: 'running', pending: 0, runner: 'workpc' };
+const w = (id, state, o = {}) => ({ id, title: `W ${id}`, team_state: state, created_at: NOW - 100_000 + 1000 * Number(id.slice(1)), last_activity: NOW - 120_000, ...o });
+
+test('hue: stable per name, in range, differs between projects', () => {
+  assert.equal(hueOf('Notivelo'), hueOf('Notivelo'));
+  assert.notEqual(hueOf('Notivelo'), hueOf('Home Assistant'));
+  for (const n of ['', 'x', 'Petersen app', '🦊']) assert.ok(hueOf(n) >= 0 && hueOf(n) < 360);
+});
+
+test('project row: tile letter, name, one activity line, one crew segment per worker coloured by state', () => {
+  const members = [w('w1', 'working'), w('w2', 'working'), w('w3', 'merged'), w('w4', 'done'), w('w5', 'failed'), w('w6', 'stopped')];
+  const html = projectRowHtml({ manager: mgr, members }, { where: 'Work PC' });
+  assert.match(html, /data-sid="m1"/);
+  assert.match(html, /class="ptile"[^>]*>N</);
+  assert.match(html, new RegExp(`--h:${hueOf('Notivelo')}`));
+  assert.match(html, /1 worker failed/, 'a failure outranks running workers');
+  assert.match(html, /· Work PC/);
+  assert.match(projectRowHtml({ manager: mgr, members: members.slice(0, 3) }), /W w1 and 1 more/);
+  assert.equal((html.match(/<i class="(run|wait|ok|bad|idle)"/g) || []).length, 6);
+  assert.equal((html.match(/<i class="run"/g) || []).length, 2);
+  assert.equal((html.match(/<i class="ok"/g) || []).length, 2);
+  assert.equal((html.match(/<i class="bad"/g) || []).length, 1);
+  assert.match(html, /2 working · 2 done · 1 failed · 1 stopped/);
+});
+
+test('activity line: a question beats everything, then a fault, then running workers, then ready', () => {
+  assert.deepEqual(activityLine({ ...mgr, pending: 1 }, [w('w1', 'working')]), ['Needs your answer', 'wait']);
+  assert.equal(activityLine({ ...mgr, pending: 2 }, [])[0], '2 need your answer');
+  assert.equal(activityLine({ ...mgr, status: 'fault', pending: 0 }, [])[1], 'bad');
+  assert.deepEqual(activityLine({ ...mgr, status: 'idle' }, [w('w1', 'asking')]), ['1 worker waiting on the manager', 'wait']);
+  assert.deepEqual(activityLine({ ...mgr, status: 'idle' }, [w('w1', 'done')]), ['Team finished: 1 worker done', 'ok']);
+  assert.deepEqual(activityLine({ ...mgr, status: 'idle' }, []), ['Ready for you', '']);
+  assert.deepEqual(activityLine({ ...mgr, activity: 'Drafting brief' }, []), ['Drafting brief', 'run']);
+});
+
+test('project row: no workers draws no crew bar, and text is escaped', () => {
+  const html = projectRowHtml({ manager: { ...mgr, title: '<img src=x onerror=1>', project: 'p' }, members: [] });
+  assert.doesNotMatch(html, /<img src=x/);
+  assert.doesNotMatch(html, /pcrew/);
+  assert.equal(crewBarHtml([]), '');
+  assert.match(crewBarHtml(Array.from({ length: 15 }, (_, i) => w(`w${i}`, 'working'))), /<em>\+3<\/em>/);
+});
+
+test('toneOf maps every state to one of the five tones', () => {
+  const t = (s) => toneOf({ team_state: s });
+  assert.deepEqual(['working', 'done', 'merged', 'failed', 'blocked', 'lost', 'stopped', 'rotated'].map(t), ['run', 'ok', 'ok', 'bad', 'bad', 'bad', 'idle', 'idle']);
+  assert.equal(toneOf({ waiting: 1, state: 'working' }), 'wait');
+});
+
+// ------------------------------------------------------------ team strip ---
+const TEAM = { root: { ...mgr }, members: ['working', 'done', 'asking', 'stopped', 'working', 'merged'].map((s, i) => ({ ...w(`w${i + 1}`, s), state: s })) };
+
+test('team strip: needs-you and working first, capped, "+N" opens the team page; empty without a team', () => {
+  const html = teamStripHtml(TEAM, { self: 'm1' });
+  assert.match(html, /class="tstrip"/);
+  const chips = [...html.matchAll(/data-sid="(w\d)"/g)].map((x) => x[1]);
+  assert.equal(chips.length, 2);
+  assert.deepEqual(chips, ['w1', 'w5'], 'working first');
+  assert.deepEqual([...teamStripHtml(TEAM, { self: 'm1', max: 4 }).matchAll(/data-sid="(w\d)"/g)].map((x) => x[1]), ['w1', 'w5', 'w3', 'w2'], 'then asking, then done');
+  assert.match(html, /data-team-page="m1">\+4</);
+  assert.doesNotMatch(html, />Manager</, 'the manager does not list itself');
+  assert.equal(teamStripHtml({ root: mgr, members: [] }), '');
+  assert.equal(teamStripHtml(null), '');
+  const fromWorker = teamStripHtml(TEAM, { self: 'w1' });
+  assert.match(fromWorker, /tchip mgr[^>]*data-sid="m1"|data-sid="m1"[^>]*>.*Manager/s);
+  assert.match(fromWorker, /tchip run self/);
+  assert.match(teamStripHtml({ root: mgr, members: [TEAM.members[0]] }), /data-team-page="m1">Team</);
+});
+
+test('team page: grouped Working / Done / Stopped with each worker\'s latest line', () => {
+  const t = { ...TEAM, members: [
+    { ...TEAM.members[0], report: null },
+    { ...TEAM.members[1], report: { summary: 'Merged the Tuya fix.\nTests green.' } },
+    { ...TEAM.members[2] },
+    { ...TEAM.members[3], state: 'failed', team_state: 'failed' },
+    { ...TEAM.members[4], latest: 'Reading the config' },
+  ] };
+  const html = teamPageHtml(t, { now: NOW });
+  const order = [...html.matchAll(/<h3>(Working|Done|Stopped)</g)].map((x) => x[1]);
+  assert.deepEqual(order, ['Working', 'Done', 'Stopped']);
+  assert.match(html, /Merged the Tuya fix\./);
+  assert.doesNotMatch(html, /Tests green/, 'first line only');
+  assert.match(html, /Reading the config/);
+  assert.match(html, /Active 2 min ago|Active 2m ago|Active/);
+  assert.match(html, /Waiting for the manager to answer/);
+  assert.match(html, /<span class="tw bad">Failed/);
+  assert.match(html, /data-sid="w4"/);
+  assert.match(html, /data-back/);
+  assert.match(teamPageHtml({ root: mgr, members: [] }), /No workers yet/);
+  assert.doesNotMatch(teamPageHtml({ root: mgr, members: [{ ...w('w1', 'working'), title: '<b onclick=1>' }] }), /<b onclick/);
+  assert.equal(workerLine({ team_state: 'stopped' }, NOW), '');
+});
+
+// --------------------------------------------------------- account cards ---
+const win = (util, f, resets = (NOW + 86_400_000) / 1000) => ({ util, resets, as_of: NOW - 60_000, forecast: f });
+const OV = {
+  account_stale_ms: 1_800_000,
+  runners: [
+    { id: 'ct105', machine: 'HomeLab', online: true, account: 'personal', worker_account: 'auto', accounts: [{ name: 'personal', default: true }, { name: 'work' }], projects: [{ name: 'home' }], features: ['accounts1'] },
+    { id: 'workpc', machine: 'Work PC', online: true, account: 'work', accounts: [{ name: 'work', default: true }], projects: [] },
+  ],
+  accounts: [
+    { name: 'personal', online: true, as_of: NOW - 60_000, problems: [], machines: [{ runner: 'ct105', machine: 'HomeLab', online: true, multi: true }],
+      limits: { five_hour: win(0.05, { judged: true, early: 0, tone: 'neutral' }), seven_day: win(0.84, { judged: true, early: 1, early_ms: 3600_000, runout: NOW + 3600_000, tone: 'red' }) } },
+    { name: 'work', online: true, as_of: NOW - 60_000, problems: [], machines: [{ runner: 'ct105', machine: 'HomeLab', online: true, multi: true }, { runner: 'workpc', machine: 'Work PC', online: true, multi: false }],
+      limits: { five_hour: win(0.16, { judged: false }), seven_day: win(0.23, { judged: false }) } },
+  ],
+};
+
+test('account cards: Personal and Work, both bars, a plain forecast, never a stale reading passed off as fresh', () => {
+  const html = accountUsageCardsHtml(OV, NOW);
+  assert.equal((html.match(/class="uhcard /g) || []).length, 2);
+  assert.match(html, /<h4><i><\/i>Personal/);
+  assert.match(html, /<h4><i><\/i>Work/);
+  assert.match(html, /<b>84%<\/b>/);
+  assert.match(html, /uhbar bad/, 'a red forecast makes that bar red');
+  assert.match(html, /Runs out /);
+  assert.match(html, /New workers: whichever has more room/);
+  assert.match(html, /data-usage/);
+  const stale = accountUsageCardsHtml({ ...OV, accounts: [{ ...OV.accounts[0], as_of: NOW - 3 * 3600_000 }] }, NOW);
+  assert.match(stale, /As of 3 h ago|As of 3 hours ago|As of/);
+  assert.doesNotMatch(stale, /Runs out/);
+  const none = accountUsageCardsHtml({ ...OV, accounts: [{ ...OV.accounts[1], as_of: null, limits: { five_hour: null, seven_day: null } }] }, NOW);
+  assert.match(none, /No reading yet/);
+  assert.match(none, /<b>—<\/b>/);
+  assert.doesNotMatch(none, />0%</);
+  assert.equal(accountUsageCardsHtml({ accounts: [] }, NOW), '');
+});
+
+test('account cards: pinned workers read "New workers go here"; a problem is stated', () => {
+  const pinned = { ...OV, runners: [{ ...OV.runners[0], worker_account: 'work' }, OV.runners[1]] };
+  assert.equal(newWorkersLine(OV.accounts[1], pinned.runners), 'New workers go here');
+  assert.equal(newWorkersLine(OV.accounts[0], pinned.runners), '');
+  assert.equal(runsOutLine(OV.accounts[1].limits.five_hour, NOW), '');
+  const bad = accountUsageCardsHtml({ ...OV, accounts: [{ ...OV.accounts[0], problems: ['HomeLab: token expired'] }] }, NOW);
+  assert.match(bad, /uhcard bad/);
+  assert.match(bad, /Needs a look/);
+});
+
+// -------------------------------------------------------------- machines ---
+test('machines section: per machine, plain words, no developer copy, a problem only when there is one', () => {
+  const html = machinesSectionHtml({ ...OV, rejected: [] }, {}, NOW);
+  assert.match(html, /<h2 class="msec">Machines<\/h2>/);
+  assert.equal((html.match(/<section class="mcard /g) || []).length, 2);
+  assert.match(html, /HomeLab/);
+  assert.match(html, /data-wacct="auto"/, 'the Auto/Personal/Work control moved here');
+  assert.match(html, /most room/);
+  assert.doesNotMatch(html, /Last error|<dt>Problem/);
+  assert.doesNotMatch(html, /Managers stay on|projected use/);
+  const faulty = machinesSectionHtml({ ...OV, rejected: [], runners: [{ ...OV.runners[1], fault: { code: 'billing', detail: 'API key in env' } }] }, {}, NOW);
+  assert.match(faulty, /mcard bad/);
+  assert.match(faulty, /billing: API key in env/);
+  assert.equal(machinesSectionHtml({ runners: [] }, {}, NOW), '');
+  const many = machinesSectionHtml({ ...OV, rejected: [], runners: [{ ...OV.runners[1], projects: Array.from({ length: 11 }, (_, i) => ({ name: `p${i}` })) }] }, {}, NOW);
+  assert.match(many, /\+3/);
+});
+
+test('usage page: no developer copy, faults stay visible, notes fold', () => {
+  const d = {
+    days: 7, tz: 'UTC', generated: NOW, scans: [], settings: {}, session_count: 0,
+    problems: [{ level: 'error', text: 'HomeLab has never sent usage' }, { level: 'warn', text: '4 responses on model x have no relative weight' }],
+    totals: { responses: 0, weighted: { input: 0, output: 0, cache_read: 0, cache_write: 0, total: 0 }, tokens: {} },
+    efficiency: { cap: 150000, score: null, by_day: [] },
+    accounts: [{ account: 'personal', machines: ['HomeLab'], online: true, five_hour: { util: 0.1 }, seven_day: { util: 0.2 }, weighted_today: 0, weighted_week: 0, weighted_last_hour: 0, efficiency: { score: null } }],
+    sessions: [], projects: [], sources: [], models: [], tools: [], agent_types: [], heatmap: Array.from({ length: 7 }, () => Array(24).fill(0)),
+  };
+  const html = usageHtml(d, NOW);
+  assert.doesNotMatch(html, /rate_limit_event/);
+  assert.match(html, /<b>Missing data<\/b> HomeLab has never sent usage/);
+  assert.match(html, /<details class="unotes"><summary>1 note<\/summary>/);
+});

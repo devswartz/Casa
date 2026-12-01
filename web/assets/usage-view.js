@@ -102,9 +102,12 @@ export function popoverUsageRows(limits, now = Date.now(), staleMs = STALE_MS) {
   return rows;
 }
 
+/** Faults stay in the open; housekeeping notes (weights, backfill) fold under one line. */
 function problemsHtml(list = []) {
   if (!list.length) return '';
-  return `<div class="uprobs">${list.map((p) => `<div class="uprob ${p.level === 'error' ? 'bad' : 'warn'}"><b>${p.level === 'error' ? 'Missing data' : 'Note'}</b> ${esc(p.text)}</div>`).join('')}</div>`;
+  const errs = list.filter((p) => p.level === 'error');
+  const notes = list.filter((p) => p.level !== 'error');
+  return `<div class="uprobs">${errs.map((p) => `<div class="uprob bad"><b>Missing data</b> ${esc(p.text)}</div>`).join('')}${notes.length ? `<details class="unotes"><summary>${notes.length} note${notes.length === 1 ? '' : 's'}</summary>${notes.map((p) => `<div class="uprob warn">${esc(p.text)}</div>`).join('')}</details>` : ''}</div>`;
 }
 
 function windowHtml(label, w, now) {
@@ -125,7 +128,6 @@ export function accountCardHtml(a, now = Date.now()) {
     <h3><b>${esc(String(a.account).charAt(0).toUpperCase() + String(a.account).slice(1))}</b><s>${a.machines.length ? `used by ${esc(a.machines.join(', '))}` : 'no runner'}${a.online ? '' : ' · offline'}</s></h3>
     <div class="uwins">${windowHtml('5-hour', a.five_hour, now)}${windowHtml('7-day', a.seven_day, now)}</div>
     <div class="ukv">${a.reported === false ? '<span class="uerr">No transcripts reported for this account yet</span>' : `<span>Weighted today <b>${wu(a.weighted_today)} wu</b></span><span>Last hour <b>${wu(a.weighted_last_hour)} wu</b></span><span>7 days <b>${wu(a.weighted_week)} wu</b></span>`}<span>Efficiency <b>${pct(a.efficiency?.score)}</b></span></div>
-    ${src('Utilization: the subscription\'s own rate_limit_event snapshots (they arrive only while a casa session runs). Burn rate: the change between snapshots in the current window. Weighted use: transcripts.')}
   </section>`;
 }
 
@@ -220,7 +222,7 @@ export function usageHtml(d, now = Date.now()) {
   const split = (k) => (T ? t[k] / T : null);
   const days = [1, 7, 30].map((n) => `<button type="button" data-udays="${n}" class="${n === d.days ? 'sel' : ''}">${n === 1 ? '24 h' : `${n} d`}</button>`).join('');
   return `<div class="chead"><button class="back" data-back type="button" aria-label="Back"><svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2"/></svg></button>
-      <span class="chead-t"><b>Usage</b><s>Both accounts · weighted, never money</s></span><button class="ulink" data-usettings type="button">Settings</button></div>
+      <span class="chead-t"><b>Usage</b><s>Personal and Work</s></span><button class="ulink" data-usettings type="button">Settings</button></div>
     <div class="useg-ctl">${days}</div>
     ${problemsHtml(d.problems)}
     <div class="ugrid">
@@ -331,4 +333,58 @@ export function meterHtml(m, { controllable = false, busy = false, now = Date.no
   const writing = m.handoffs?.writing ? '<div class="usrc">Hand off in progress: its card is in the session below.</div>' : '';
   return `${strip}${links.length ? `<p class="ulinks">${links.join(' ')}</p>` : ''}${writing}${nudge}${resume}
     <p class="usrc">Transcripts, as of ${when(m.last_ts, now)} · weighted, not money${m.unknown_models?.length ? ` · <span class="uerr">${m.unknown_models.map((u) => `${u.n} on ${esc(u.model)} unweighted`).join(', ')}</span>` : ''}</p>`;
+}
+
+// ------------------------------------------- the list's account cards ---
+const capital = (x) => String(x || '').charAt(0).toUpperCase() + String(x || '').slice(1);
+
+/** One plain line: when it runs out, or that it will last. '' when there is nothing honest to say. */
+export function runsOutLine(w, now = Date.now()) {
+  const v = windowView(w, now);
+  const f = w?.forecast;
+  if (v.state !== 'ok' || !f?.judged) return '';
+  return f.early > 0 ? `Runs out ${dayTime(f.runout, now)}` : 'Lasts until reset';
+}
+
+/** Where this account's NEW workers go, from the machines that can choose (several accounts). '' when none can. */
+export function newWorkersLine(a, runners = []) {
+  const routed = (a.machines || []).filter((m) => m.multi).map((m) => runners.find((r) => r.id === m.runner)).filter(Boolean);
+  if (!routed.length) return '';
+  if (routed.some((r) => r.worker_account === a.name)) return 'New workers go here';
+  if (routed.some((r) => !r.worker_account || r.worker_account === 'auto')) return 'New workers: whichever has more room';
+  return '';
+}
+
+function acctBar(label, w, now, staleMs) {
+  const v = windowView(w, now, staleMs);
+  const hot = v.tone === 'red' ? ' bad' : v.tone === 'amber' ? ' warn' : '';
+  return `<div class="uhbar${hot}${v.stale ? ' stale' : ''}"><span>${label}</span><u style="--p:${v.u != null ? Math.min(100, v.u * 100).toFixed(0) : 0}%"></u><b>${v.text}</b></div>`;
+}
+
+/**
+ * The list's usage section: one card per SUBSCRIPTION (Personal, Work), from
+ * overview.accounts. Each is a link to the Usage page. A reading older than
+ * `staleMs` is dated, never passed off as current; no reading is a dash.
+ */
+export function accountUsageCardsHtml(ov, now = Date.now()) {
+  const accts = ov?.accounts || [];
+  if (!accts.length) return '';
+  const staleMs = ov.account_stale_ms || 30 * 60_000;
+  return `<div class="uhome">${accts.map((a) => {
+    const stale = a.as_of != null && now - a.as_of > staleMs;
+    const bad = (a.problems || []).length;
+    const tone = bad ? 'bad' : a.online ? 'on' : 'off';
+    const lim = a.limits || {};
+    const runout = stale ? '' : [runsOutLine(lim.seven_day, now), runsOutLine(lim.five_hour, now)].find((x) => x && x !== 'Lasts until reset') || runsOutLine(lim.seven_day, now);
+    const hot = /^Runs out/.test(runout);
+    const where = (a.machines || []).filter((m) => m.online).map((m) => m.machine);
+    const lines = [
+      a.as_of == null ? '<p class="uhl">No reading yet</p>' : stale ? `<p class="uhl">As of ${esc(ago(a.as_of, now))}; refreshes when a session runs</p>` : runout ? `<p class="uhl${hot ? ' w' : ''}">${esc(runout)}</p>` : '',
+      bad ? '<p class="uhl w">Needs a look: open Usage</p>' : '',
+      newWorkersLine(a, ov.runners || []) ? `<p class="uhl">${esc(newWorkersLine(a, ov.runners || []))}</p>` : '',
+    ].join('');
+    return `<button class="uhcard ${tone}${stale ? ' stale' : ''}" type="button" data-usage aria-label="${esc(capital(a.name))} usage, details">
+      <h4><i></i>${esc(capital(a.name))}<s>${esc(where.length > 1 ? `${where.length} machines` : where[0] || (a.online ? '' : 'offline'))}</s></h4>
+      ${acctBar('5h', lim.five_hour, now, staleMs)}${acctBar('7d', lim.seven_day, now, staleMs)}${lines}</button>`;
+  }).join('')}</div>`;
 }

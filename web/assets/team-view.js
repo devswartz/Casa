@@ -14,7 +14,7 @@
  */
 import { svg } from './icons.js?v=25';
 import { esc } from './parts.js?v=25';
-import { ktok, wu as wu0 } from './usage-view.js?v=25';
+import { ago, ktok, wu as wu0 } from './usage-view.js?v=25';
 
 /** Weighted use; a small non-zero amount must not read as zero. */
 const wu = (x) => (x != null && x > 0 && x < 0.01 ? '&lt;0.01' : wu0(x)); // HTML: it is inserted as markup
@@ -225,4 +225,151 @@ export function teamToolLine(name, i = {}) {
     case 'mcp__casa__wait_for_workers': return i.ids?.length ? i.ids.join(', ') : `all · ${i.mode || 'any'}`;
     default: return '';
   }
+}
+
+// ============================================================ project rows ===
+/*
+ * The redesigned list (REVIEW.md section 3): one row per manager. A lettered
+ * tile in the project's own hue, a state dot, ONE line of what it is doing now,
+ * and a crew bar: a segment per worker, coloured by state.
+ * One colour per meaning: amber = needs you, cyan = working, green = done,
+ * red = fault. Grey = stopped or not started.
+ */
+
+/** A stable hue (0-359) from a name: the same project is the same colour on every device. */
+export function hueOf(name) {
+  let h = 2166136261;
+  for (const ch of String(name || '')) { h ^= ch.codePointAt(0); h = Math.imul(h, 16777619); }
+  return (h >>> 0) % 360;
+}
+const letterOf = (name) => (String(name || '').trim().match(/[\p{L}\p{N}]/u)?.[0] || '?').toUpperCase();
+
+/** A worker's state as the one of five tones the crew bar and chips use. */
+export function toneOf(m) {
+  const st = stateOf(m);
+  if (st === 'asking') return 'wait';
+  if (st === 'working') return 'run';
+  if (st === 'done' || st === 'merged') return 'ok';
+  if (st === 'failed' || st === 'blocked' || st === 'lost') return 'bad';
+  return 'idle';
+}
+
+const CREW_MAX = 12;
+/** "2 working · 1 asking · 3 done": short, for under the crew bar. */
+export function crewWords(c) {
+  const parts = [];
+  if (c.working) parts.push(`${c.working} working`);
+  if (c.waiting) parts.push(`${c.waiting} asking`);
+  if (c.done) parts.push(`${c.done} done`);
+  if (c.failed) parts.push(`${c.failed} failed`);
+  if (c.stopped) parts.push(`${c.stopped} stopped`);
+  return parts.join(' · ');
+}
+
+/** One segment per worker, in the order they started; past CREW_MAX the rest are counted. */
+export function crewBarHtml(members) {
+  if (!members.length) return '';
+  const ms = [...members].sort((a, b) => (a.created_at ?? 0) - (b.created_at ?? 0));
+  const shown = ms.slice(0, CREW_MAX);
+  const segs = shown.map((m) => `<i class="${toneOf(m)}" title="${esc(`${m.title}: ${(STATE[stateOf(m)] || [stateOf(m)])[0]}`)}"></i>`).join('');
+  const more = ms.length > shown.length ? `<em>+${ms.length - shown.length}</em>` : '';
+  return `<span class="pcrew" role="img" aria-label="${esc(crewWords(summarize(members)))}">${segs}${more}<span>${esc(crewWords(summarize(members)))}</span></span>`;
+}
+
+/**
+ * What the project is doing right now, as [text, tone]. Order = what matters
+ * to Devon: a question, a fault, workers running, a finished team, ready.
+ * `manager.activity` (a latest line from the runner) wins over the guess.
+ */
+export function activityLine(manager, members = []) {
+  const c = summarize(members);
+  const live = members.filter((m) => stateOf(m) === 'working');
+  if (manager.pending > 0) return [manager.pending === 1 ? 'Needs your answer' : `${manager.pending} need your answer`, 'wait'];
+  if (manager.status === 'fault') return ['Stopped by the billing guard', 'bad'];
+  if (manager.activity) return [String(manager.activity), live.length || ['running', 'starting'].includes(manager.status) ? 'run' : ''];
+  if (c.waiting) return [`${c.waiting} worker${c.waiting === 1 ? '' : 's'} waiting on the manager`, 'wait'];
+  if (c.failed) return [`${c.failed} worker${c.failed === 1 ? '' : 's'} failed`, 'bad'];
+  if (live.length) return [`${live[0].title}${live.length > 1 ? ` and ${live.length - 1} more` : ''}`, 'run'];
+  if (['running', 'starting'].includes(manager.status)) return ['Working', 'run'];
+  if (c.done) return [`Team finished: ${c.done} worker${c.done === 1 ? '' : 's'} done`, 'ok'];
+  return ['Ready for you', ''];
+}
+
+/**
+ * The project row. `where` = the machine's name (only when there is more than
+ * one), `when` = the last-activity label ("32m"), `suffix` = "· 2" for a second
+ * live manager on a project. The whole row is one button to the manager's chat.
+ */
+export function projectRowHtml({ manager, members = [] }, { where = '', when = '', suffix = '', account = '' } = {}) {
+  const name = manager.title || manager.project || 'Project';
+  const [line, tone] = activityLine(manager, members);
+  const working = tone === 'run';
+  const state = tone === 'wait' ? 'Needs you' : tone === 'bad' ? 'Fault' : working ? 'Working' : '';
+  const dot = tone || 'idle';
+  return `<button class="prow ${tone}" type="button" data-sid="${esc(manager.id)}" style="--h:${hueOf(manager.project || name)}">
+    <span class="ptile" aria-hidden="true">${esc(letterOf(name))}</span>
+    <span class="pname"><b>${esc(name)}</b>${suffix ? `<s>${esc(suffix)}</s>` : ''}</span>
+    <span class="pst"><i class="pdot ${dot}"></i>${esc(state || when)}</span>
+    <span class="pln"><em class="${tone}">${esc(line)}</em>${where ? ` · ${esc(where)}` : ''}${account ? ` · ${esc(account)}` : ''}</span>
+    ${crewBarHtml(members)}
+  </button>`;
+}
+
+// ============================================================= team strip ===
+/** Working first, then asking, failed, done, stopped. */
+const ORDER = { run: 0, wait: 1, bad: 2, ok: 3, idle: 4 };
+const byNeed = (a, b) => ORDER[toneOf(a)] - ORDER[toneOf(b)] || (a.created_at ?? 0) - (b.created_at ?? 0);
+
+/**
+ * The chips under the chat header: the manager (from a worker's view), then
+ * workers that matter first. Past `max`, "+N" opens the team page. Empty when
+ * there is no team, so a plain chat shows nothing.
+ */
+export function teamStripHtml(team, { self = '', max = 2 } = {}) {
+  const members = team?.members || [];
+  const root = team?.root;
+  if (!members.length || !root) return '';
+  const rootId = root.id;
+  const sorted = [...members].sort(byNeed);
+  const shown = sorted.slice(0, max);
+  const hidden = sorted.length - shown.length;
+  const chip = (m, label) => `<button class="tchip ${toneOf(m)}${m.id === self ? ' self' : ''}" type="button" data-sid="${esc(m.id)}" title="${esc(`${m.title}: ${(STATE[stateOf(m)] || [stateOf(m)])[0]}`)}"><i></i><span>${esc(label ?? m.title)}</span></button>`;
+  const mgr = rootId !== self ? chip({ ...root, state: 'idle' }, 'Manager').replace(/class="tchip idle/, 'class="tchip mgr') : '';
+  return `<nav class="tstrip" aria-label="Team">${mgr}${shown.map((m) => chip(m)).join('')}<button class="tchip more" type="button" data-team-page="${esc(rootId)}">${hidden > 0 ? `+${hidden}` : 'Team'}</button></nav>`;
+}
+
+// ============================================================== team page ===
+/** The first line of a worker's report, or how long since it did anything. */
+export function workerLine(m, now = Date.now()) {
+  if (m.latest) return String(m.latest).split('\n')[0].slice(0, 160);
+  const sum = m.report?.summary;
+  if (sum) return String(sum).split('\n').find((l) => l.trim())?.slice(0, 160) || '';
+  const st = stateOf(m);
+  if (st === 'working' && m.last_activity) return `Active ${ago(m.last_activity, now)}`;
+  if (st === 'asking') return 'Waiting for the manager to answer';
+  if (m.last_activity) return `${(STATE[st] || [st])[0]} ${ago(m.last_activity, now)}`;
+  return '';
+}
+
+const GROUPS = [['working', 'Working', ['run', 'wait']], ['done', 'Done', ['ok']], ['stopped', 'Stopped', ['bad', 'idle']]];
+
+/** `#claude/<id>/team`: every worker, grouped Working / Done / Stopped, each with its latest line. */
+export function teamPageHtml(team, { self = '', now = Date.now() } = {}) {
+  const root = team?.root;
+  const members = team?.members || [];
+  const c = team?.summary ? { ...team.summary } : summarize(members);
+  const head = `<div class="chead"><button class="back" data-back type="button" aria-label="Back">${svg('chevron_left')}<span>Back</span></button>
+    <span class="chead-t"><b>Team</b><s>${esc(root?.title || '')}${members.length ? ` · ${esc(summaryLine(c))}` : ''}</s></span></div>`;
+  if (!members.length) return `${head}<p class="cline">No workers yet. The manager starts them as it splits the work.</p>`;
+  const groups = GROUPS.map(([key, label, tones]) => {
+    const list = members.filter((m) => tones.includes(toneOf(m))).sort(byNeed);
+    if (!list.length) return '';
+    return `<section class="tgrp ${key}"><h3>${label}<s>${list.length}</s></h3>${list.map((m) => {
+      const tone = toneOf(m);
+      const st = stateOf(m);
+      const word = ['asking', 'failed', 'blocked', 'lost', 'rotated'].includes(st) ? `<span class="tw ${tone}">${esc(STATE[st][0])}</span>` : '';
+      return `<button class="tw-row ${tone}${m.id === self ? ' self' : ''}" type="button" data-sid="${esc(m.id)}"><i class="pdot ${tone}"></i><span class="tw-b"><b>${esc(m.title)}</b>${word}</span><span class="tw-l">${esc(workerLine(m, now))}</span></button>`;
+    }).join('')}</section>`;
+  }).join('');
+  return `${head}${root && root.id !== self ? `<button class="tw-row mgr" type="button" data-sid="${esc(root.id)}"><span class="tw-b"><b>${esc(root.title)}</b><span class="tw idle">Manager</span></span></button>` : ''}${groups}`;
 }
