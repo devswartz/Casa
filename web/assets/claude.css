@@ -465,3 +465,10 @@ pre.code{margin:6px 0;padding:9px 10px;border-radius:10px;background:rgba(0,0,0,
 .csteps .stepsb{display:flex;flex-direction:column;gap:6px;margin:4px 0 6px 6px;padding-left:8px;border-left:1px solid rgba(255,255,255,.1)}
 #cl-limit:empty{display:none}
 #cl-limit .cline{margin:0 0 8px}
+.cwacct{display:inline-flex;gap:0;border-radius:8px;overflow:hidden;border:.75px solid rgba(255,255,255,.14)}
+.cwacct button{appearance:none;border:0;background:transparent;color:var(--ink-2);font:inherit;font-size:12px;font-weight:600;padding:4px 10px;cursor:pointer}
+.cwacct button+button{border-left:.75px solid rgba(255,255,255,.14)}
+.cwacct button[aria-pressed="true"]{background:hsl(210 80% 60% / .22);color:var(--ink)}
+.cwacct button:disabled{opacity:.5;cursor:default}
+.cpacct{color:var(--ink);font-weight:700}
+.cdot .cwa{font-style:normal;font-size:10.5px;font-weight:650;color:var(--mute);margin-left:4px}

@@ -178,6 +178,17 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
     try { return await hub!.setTeam(row, { ask_deploy: req.body.ask_deploy }); } catch (err) { return fail(reply, err); }
   });
 
+  /** Which account NEW workers on a machine run on: 'auto' (routed by projected usage) or one account (runner/src/accounts.mjs). */
+  app.post<{ Params: { runner: string }; Body: { mode?: string } }>('/api/v1/claude/runners/:runner/worker-account', async (req, reply) => {
+    const p = gate(req, reply);
+    if (!p) return;
+    const mode = req.body?.mode;
+    if (typeof mode !== 'string' || !/^[a-z0-9][a-z0-9-]{0,30}$/.test(mode)) return reply.code(400).send({ error: 'mode_required' });
+    if (!hub!.entries.some((e) => e.id === req.params.runner)) return notFound(reply);
+    log(p, req, req.params.runner, { worker_account: mode });
+    try { return await hub!.setWorkerAccount(req.params.runner, mode); } catch (err) { return fail(reply, err); }
+  });
+
   /** Per-project team defaults: manager mode by default, ask before deploy, and the three model tiers. */
   app.get<{ Params: { runner: string; project: string } }>('/api/v1/claude/projects/:runner/:project', async (req, reply) => {
     if (!gate(req, reply)) return;

@@ -370,7 +370,12 @@ export class UsageStore {
    * file or the same response split across two batches all land once.
    * Returns the session ids touched.
    */
-  ingestScan(runner: string, account: string, f: { rows?: unknown[]; sessions?: unknown[]; stats?: Record<string, any> }): Set<string> {
+  /**
+   * `account` is the runner's default; `accountOf(sid)` names the account a
+   * casa session actually ran on (a worker may be on another one,
+   * runner/src/accounts.mjs), so its rows are counted against THAT account.
+   */
+  ingestScan(runner: string, account: string, f: { rows?: unknown[]; sessions?: unknown[]; stats?: Record<string, any> }, accountOf: (sid: string) => string | null = () => null): Set<string> {
     const touched = new Set<string>();
     const get = this.db.prepare('SELECT * FROM claude_usage WHERE msg_id = ?');
     const ins = this.db.prepare(`INSERT INTO claude_usage (msg_id, runner, account, session_id, agent_id, sidechain, agent_type, ts, model,
@@ -402,7 +407,7 @@ export class UsageStore {
         const x = raw as Record<string, any>;
         if (!x || typeof x.id !== 'string' || typeof x.sid !== 'string' || !x.sid) continue;
         const r = {
-          msg_id: x.id.slice(0, 120), runner, account, session_id: x.sid.slice(0, 80),
+          msg_id: x.id.slice(0, 120), runner, account: accountOf(x.sid.slice(0, 80)) ?? account, session_id: x.sid.slice(0, 80),
           agent_id: str(x.agent, 80), sidechain: x.side ? 1 : 0, agent_type: str(x.atype, 80),
           ts: num(x.ts), model: String(x.model ?? '').slice(0, 80),
           input: num(x.in), output: num(x.out), cache_read: num(x.cr), cache_write: num(x.cw),
@@ -518,7 +523,8 @@ export class UsageService {
     tz: string;
     /** casa's own session index: id -> true for sessions casa started or took over. */
     casaIds: () => Set<string>;
-    runners: () => { id: string; account: string; machine: string | null; online: boolean }[];
+    /** `accounts`: every account the runner may use (default first); absent = just `account`. */
+    runners: () => { id: string; account: string; accounts?: string[]; machine: string | null; online: boolean }[];
     snaps: (account: string, since: number) => SnapRow[];
   }) {}
 
@@ -672,8 +678,9 @@ export class UsageService {
 
     // ---------------------------------------------------- accounts
     const allWeek = all.filter((s) => s.r.ts >= weekSince);
-    const accounts = [...new Set([...runners.map((r) => r.account), ...byAccount.keys()])].map((account) => {
-      const rs = runners.filter((r) => r.account === account);
+    const acctsOf = (r: { account: string; accounts?: string[] }) => r.accounts ?? [r.account];
+    const accounts = [...new Set([...runners.flatMap(acctsOf), ...byAccount.keys()])].map((account) => {
+      const rs = runners.filter((r) => acctsOf(r).includes(account));
       const wins = windowsOf(this.deps.snaps(account, now - 8 * 86_400_000), now, settings);
       const mine = allWeek.filter((s) => s.r.account === account);
       const wToday = mine.filter((s) => this.bucket(s.r.ts).day === today).reduce((a, s) => a + s.actual, 0);

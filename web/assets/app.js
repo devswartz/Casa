@@ -6,24 +6,24 @@
  * it renders whatever /api/v1/rooms returns, so the curated list and the
  * policy decide what exists, never this file.
  */
-import './shell.js?v=24';   // desktop sidebar furniture, keyboard, service worker — see shell.js
-import { hueOf, svg } from './icons.js?v=24';
-import { labDetailHtml, labOverviewHtml } from './lab-view.js?v=24';
-import { cameraDetailHtml, camerasHtml, liveHtml, olderHtml, playerHtml } from './cameras-view.js?v=24';
-import { SPEEDS, clockOf } from './timeline-view.js?v=24';
-import { moneyCategoryHtml, moneyHtml, moneyLockedHtml } from './money-view.js?v=24';
-import { appDetailHtml, appsHtml } from './apps-view.js?v=24';
-import { detailHtml } from './thing-view.js?v=24';
-import { createMapTab, standDownIfRevoked } from './map-view.js?v=24';
+import './shell.js?v=25';   // desktop sidebar furniture, keyboard, service worker — see shell.js
+import { hueOf, svg } from './icons.js?v=25';
+import { labDetailHtml, labOverviewHtml } from './lab-view.js?v=25';
+import { cameraDetailHtml, camerasHtml, liveHtml, olderHtml, playerHtml } from './cameras-view.js?v=25';
+import { SPEEDS, clockOf } from './timeline-view.js?v=25';
+import { moneyCategoryHtml, moneyHtml, moneyLockedHtml } from './money-view.js?v=25';
+import { appDetailHtml, appsHtml } from './apps-view.js?v=25';
+import { detailHtml } from './thing-view.js?v=25';
+import { createMapTab, standDownIfRevoked } from './map-view.js?v=25';
 import {
   ago, askHtml, attachVerdict, composerHtml, isHeic, extComposer, extHeadHtml, extViewState, latestTodos, limitNote, listHtml, logHtml, machineName, md, mergeSessions,
   newHtml, sessionHeadHtml, todoHtml,
-} from './claude-view.js?v=24';
-import { archivedHtml, handoffDocHtml, handoffSheetHtml, handoffTarget, movedHtml, selectBarHtml } from './handoff-view.js?v=24';
-import { defaultsHtml, teamPanelHtml, workerBarHtml, workerHeadHtml } from './team-view.js?v=24';
-import { followDom } from './claude-scroll.js?v=24';
-import { goBack, goTo, replaceWith } from './claude-nav.js?v=24';
-import { meterHtml, settingsHtml, usageHtml } from './usage-view.js?v=24';
+} from './claude-view.js?v=25';
+import { archivedHtml, handoffDocHtml, handoffSheetHtml, handoffTarget, movedHtml, selectBarHtml } from './handoff-view.js?v=25';
+import { defaultsHtml, teamPanelHtml, workerBarHtml, workerHeadHtml } from './team-view.js?v=25';
+import { followDom } from './claude-scroll.js?v=25';
+import { goBack, goTo, replaceWith } from './claude-nav.js?v=25';
+import { meterHtml, settingsHtml, usageHtml } from './usage-view.js?v=25';
 
 const S = { me: null, data: null, states: new Map(), ws: null, view: 'home', route: 'home' };
 
@@ -1980,6 +1980,19 @@ function claudeWire(el) {
       CL.ui.pop = dot && CL.ui.pop !== dot.dataset.runner ? dot.dataset.runner : null;
       claudeRepaintLists();
       if (dot) return;
+    }
+    const wa = t.closest('[data-wacct]');
+    if (wa) {
+      // Auto / <account> for new workers on that machine (runner/src/accounts.mjs).
+      if (wa.disabled || wa.getAttribute('aria-pressed') === 'true') return;
+      wa.disabled = true;
+      try {
+        const r = await api(`/api/v1/claude/runners/${encodeURIComponent(wa.dataset.wacctRunner)}/worker-account`, { method: 'POST', body: JSON.stringify({ mode: wa.dataset.wacct }) });
+        if (!r.ok) { const d = await r.json().catch(() => ({})); banner(`New workers not switched: ${d.detail || d.error || r.status}`); }
+      } catch (err) { banner(`New workers not switched: ${err?.message || 'network error'}`); }
+      // The overview broadcast repaints with the runner's confirmed choice.
+      claudeRepaintLists();
+      return;
     }
     const flt = t.closest('[data-filter]');
     if (flt) {

@@ -8,6 +8,7 @@
 import { readFileSync } from 'node:fs';
 import { isAbsolute, normalize, relative } from 'node:path';
 import { MODES } from './session.mjs';
+import { ACCOUNT_NAME } from './accounts.mjs';
 
 export function stripComments(text) {
   return String(text).split(/\r?\n/).filter((l) => !/^\s*\/\//.test(l)).join('\n');
@@ -16,7 +17,8 @@ export function stripComments(text) {
 export function parseConfig(text) {
   const c = JSON.parse(stripComments(text));
   const need = (k) => { if (!c[k]) throw new Error(`runner config: "${k}" is required`); return c[k]; };
-  need('runner'); need('account'); need('machine'); need('casa'); need('secretFile'); need('tokenFile');
+  need('runner'); need('machine'); need('casa'); need('secretFile');
+  const accounts = parseAccounts(c);
   if (!/^wss?:\/\//.test(c.casa)) throw new Error('runner config: "casa" must be a ws:// or wss:// URL');
   if (!Array.isArray(c.projects) || c.projects.length === 0) throw new Error('runner config: list at least one project');
   const seen = new Set();
@@ -32,11 +34,17 @@ export function parseConfig(text) {
   if (c.worktreeRoot && !isAbsolute(String(c.worktreeRoot))) throw new Error('runner config: "worktreeRoot" must be absolute');
   return {
     runner: String(c.runner),
-    account: String(c.account),
+    // The DEFAULT account: managers and phone sessions run on it, and casa
+    // pins it per runner. `accounts` lists every account this machine has a
+    // token for (the default first); workers are routed among them.
+    account: accounts[0].name,
+    accounts,
     machine: String(c.machine),
     casa: String(c.casa),
     secretFile: String(c.secretFile),
-    tokenFile: String(c.tokenFile),
+    tokenFile: accounts[0].tokenFile,
+    accountStateFile: c.accountStateFile ? String(c.accountStateFile) : null,
+    tz: c.tz ? String(c.tz) : 'America/Chicago',
     configDir: c.configDir ? String(c.configDir) : null,
     projects,
     idleMinutes: Number.isFinite(c.idleMinutes) ? c.idleMinutes : 20,
@@ -61,6 +69,49 @@ export function parseConfig(text) {
     // machine a session is handed TO. Default: ~/handoffs (main.mjs).
     handoffDir: c.handoffDir ? normalize(String(c.handoffDir)) : null,
   };
+}
+
+/**
+ * The accounts, default first. The old single-account form
+ * (`account` + `tokenFile`) is a one-entry list. With `accounts`, `account`
+ * names the default (else the first entry is), and a top-level `tokenFile`
+ * is not needed.
+ */
+export function parseAccounts(c) {
+  let list;
+  if (c.accounts != null) {
+    if (!Array.isArray(c.accounts) || !c.accounts.length) throw new Error('runner config: "accounts" must be a non-empty list');
+    list = c.accounts.map((a) => {
+      if (!a?.name || !a?.tokenFile) throw new Error('runner config: each account needs a name and a tokenFile');
+      return { name: String(a.name), tokenFile: String(a.tokenFile), ...(a.allowSharedReset === true ? { allowSharedReset: true } : {}) };
+    });
+    if (c.account != null && !list.some((a) => a.name === String(c.account))) throw new Error(`runner config: the default "account" ${c.account} is not in "accounts"`);
+    checkAccounts(list);
+    if (c.tokenFile != null && c.account == null) throw new Error('runner config: with "accounts", give each account its own tokenFile (and "account" for the default), not a top-level "tokenFile"');
+    if (c.tokenFile != null) {
+      const d = list.find((a) => a.name === String(c.account));
+      if (d.tokenFile !== String(c.tokenFile)) throw new Error(`runner config: top-level "tokenFile" disagrees with account ${d.name}'s`);
+    }
+    checkAccounts(list);
+    const def = c.account != null ? String(c.account) : list[0].name;
+    return [list.find((a) => a.name === def), ...list.filter((a) => a.name !== def)];
+  }
+  if (!c.account) throw new Error('runner config: "account" is required');
+  if (!c.tokenFile) throw new Error('runner config: "tokenFile" is required');
+  list = [{ name: String(c.account), tokenFile: String(c.tokenFile) }];
+  checkAccounts(list);
+  return list;
+}
+
+function checkAccounts(list) {
+  const names = new Set();
+  const files = new Set();
+  for (const a of list) {
+    if (!ACCOUNT_NAME.test(a.name)) throw new Error(`runner config: account name ${a.name} must be lowercase letters, digits and dashes`);
+    if (names.has(a.name)) throw new Error(`runner config: duplicate account ${a.name}`);
+    if (files.has(a.tokenFile)) throw new Error(`runner config: two accounts share the token file ${a.tokenFile}`);
+    names.add(a.name); files.add(a.tokenFile);
+  }
 }
 
 /** Only known, positive, finite numbers; anything else falls back to the default. */

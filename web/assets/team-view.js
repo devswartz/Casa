@@ -12,9 +12,9 @@
  *     deploy" toggle and the team's total;
  *   - a worker's view is read-only: no composer, one Stop button.
  */
-import { svg } from './icons.js?v=24';
-import { esc } from './parts.js?v=24';
-import { ktok, wu as wu0 } from './usage-view.js?v=24';
+import { svg } from './icons.js?v=25';
+import { esc } from './parts.js?v=25';
+import { ktok, wu as wu0 } from './usage-view.js?v=25';
 
 /** Weighted use; a small non-zero amount must not read as zero. */
 const wu = (x) => (x != null && x > 0 && x < 0.01 ? '&lt;0.01' : wu0(x)); // HTML: it is inserted as markup
@@ -116,15 +116,21 @@ function meterBar(ctx, cap = 200_000) {
   return `<i class="ubar${ctx > cap ? ' over' : ''}"><i style="width:${(k * 100).toFixed(1)}%"></i></i>`;
 }
 
+/** The account chip on a worker: only when the runner CHOSE one (it has several), so a one-account machine shows nothing new. */
+export function acctChip(m) {
+  return m?.account_reason && m.account ? `<span class="cacct">${esc(m.account)}</span>` : '';
+}
+
 function memberHtml(m, d, self) {
   const st = stateOf(m);
   const scope = scopeText(m.scope);
   const report = m.report?.summary ? `<p class="cmrep">${esc(String(m.report.summary).slice(0, 240))}</p>` : '';
   return `<button class="cmem ${esc(st)}${m.id === self ? ' self' : ''}" type="button" data-sid="${esc(m.id)}" style="--d:${d - 1}">
     <span class="cmem-t"><b>${esc(m.title)}</b>${stateBadge(m)}</span>
-    <span class="cmem-s">${m.role !== 'worker' ? `<span class="cwrole">${esc(roleWord(m.role))}</span>` : ''}<span class="cmodel">${esc(m.model || 'default')}</span>${scope ? `<span class="cscope">${esc(scope)}</span>` : ''}${m.branch ? `<span class="cbranch">${esc(m.branch)}</span>` : ''}</span>
+    <span class="cmem-s">${m.role !== 'worker' ? `<span class="cwrole">${esc(roleWord(m.role))}</span>` : ''}<span class="cmodel">${esc(m.model || 'default')}</span>${acctChip(m)}${scope ? `<span class="cscope">${esc(scope)}</span>` : ''}${m.branch ? `<span class="cbranch">${esc(m.branch)}</span>` : ''}</span>
     <span class="cmem-m">${meterBar(m.ctx)}<span>${m.ctx != null ? `${ktok(m.ctx)} context` : 'no usage yet'}${m.cache ? ` · ${m.cache === 'warm' ? 'warm' : 'cold'}` : ''}${m.weighted != null ? ` · ${wu(m.weighted)} wu` : ''}</span></span>
     ${m.model_reason ? `<span class="cmem-r">${esc(m.model_reason)}</span>` : ''}
+    ${m.account_reason ? `<span class="cmem-r">Account: ${esc(m.account_reason)}</span>` : ''}
     ${report}
   </button>`;
 }
@@ -176,8 +182,9 @@ export function workerHeadHtml(s, team) {
   try { report = typeof s.report === 'string' ? JSON.parse(s.report) : s.report; } catch { /* none */ }
   return `<div class="cwhead">
     <p class="cwof">${svg('account_tree')}<span>${esc(roleWord(s.role))} for <a href="#claude/${esc(s.parent_id)}" data-sid="${esc(s.parent_id)}">${esc(parent?.title || 'its manager')}</a></span>${stateBadge(me)}</p>
-    <div class="cwmeta">${s.model ? `<span class="cmodel">${esc(s.model)}</span>` : ''}${scopeText(parseScope(s.scope)) ? `<span class="cscope">${esc(scopeText(parseScope(s.scope)))}</span>` : ''}${s.branch ? `<span class="cbranch">${esc(s.branch)}</span>` : ''}</div>
+    <div class="cwmeta">${s.model ? `<span class="cmodel">${esc(s.model)}</span>` : ''}${acctChip(s)}${scopeText(parseScope(s.scope)) ? `<span class="cscope">${esc(scopeText(parseScope(s.scope)))}</span>` : ''}${s.branch ? `<span class="cbranch">${esc(s.branch)}</span>` : ''}</div>
     ${s.model_reason ? `<p class="cmem-r">Model: ${esc(s.model_reason)}</p>` : ''}
+    ${s.account_reason ? `<p class="cmem-r">Account: ${esc(s.account_reason)}</p>` : ''}
     ${s.task ? `<details class="tout"><summary>Task</summary><pre>${esc(s.task)}</pre></details>` : ''}
     ${report ? `<div class="cwrep ${esc(report.status)}"><b>Report · ${esc(report.status)}</b><p>${esc(report.summary)}</p>${report.tests ? `<p class="tdesc">Tests: ${esc(report.tests)}</p>` : ''}</div>` : ''}
     ${live ? '<button class="cwstop" type="button" data-wstop>Stop this worker</button>' : ''}

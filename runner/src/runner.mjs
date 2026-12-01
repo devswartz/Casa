@@ -8,7 +8,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { homedir } from 'node:os';
-import { buildSdkEnv, checkAccount } from './safety.mjs';
+import { buildSdkEnv, checkAccount, checkInit } from './safety.mjs';
 import { MODES, RunnerSession } from './session.mjs';
 import { classify, liveRegistry } from './external.mjs';
 import { normalizeStored } from './normalize.mjs';
@@ -16,14 +16,22 @@ import { withinProjects } from './config.mjs';
 import { MANAGER_MODE, Team } from './team.mjs';
 import { Worktrees } from './worktree.mjs';
 import { digest, gitState, saveDoc } from './handoff.mjs';
+import { AccountBook } from './accounts.mjs';
+import { overageOf, windowsOf } from './normalize.mjs';
 
 /**
  * Feature flags this runner speaks beyond protocol v1 (sent in hello).
  * `team1` only while teams are on; `handoff1` always (the Hand off procedure's
  * ops: git_state, handoff_save, transcript_digest, handoff_team, and `bare`
- * on start).
+ * on start). `accounts1`: several accounts on one machine (src/accounts.mjs):
+ * the `accounts` frame and op `worker_account`, and `usage` frames for any of
+ * them — sent only to a casa that welcomed `accounts1`.
  */
-export const RUNNER_FEATURES = Object.freeze(['team1', 'handoff1']);
+export const RUNNER_FEATURES = Object.freeze(['team1', 'handoff1', 'accounts1']);
+
+/** The usage check's whole session: one Haiku turn, no tools, no settings, not persisted. */
+export const PROBE_PROMPT = 'Reply with the single word OK.';
+export const PROBE_TIMEOUT_MS = 90_000;
 
 /**
  * The throwaway session that writes a terminal session's handoff from its
@@ -58,7 +66,7 @@ export class Runner {
    * @param {object} o.sdk         the Agent SDK module (or a fake)
    * @param {object} o.z           zod
    * @param {object} o.link        a Link (or a fake with sendDurable/send/on)
-   * @param {() => string} o.readToken
+   * @param {(account?: string) => string} o.readToken   the account's token (default account when omitted)
    * @param {Record<string,string|undefined>} o.parentEnv   the runner's own env, read-only
    * @param {string} [o.sdkVersion]
    * @param {(m:string) => void} [o.log]
@@ -75,8 +83,19 @@ export class Runner {
     this.configDir = this.c.configDir ?? join(o.parentEnv.HOME ?? homedir(), '.claude');
     this.casaFeatures = [];
     this.bare = new Set();   // writer sessions: no tools, now and at every resume
+    this.book = new AccountBook({
+      accounts: this.c.accounts ?? [{ name: this.c.account, tokenFile: this.c.tokenFile }],
+      def: this.c.account,
+      readToken: (name) => this.o.readToken(name),
+      statePath: this.c.accountStateFile ?? null,
+      probe: (name) => (this.o.probeAccount ?? ((n) => this.probeAccount(n)))(name),
+      now: this.o.now,
+      tz: this.c.tz,
+      log: this.log,
+      changed: () => this.sendAccounts(),
+    });
     o.link.on('frame', (f) => { if (f.type === 'req') this.onRequest(f); });
-    o.link.on('ready', (w) => { this.casaFeatures = Array.isArray(w?.features) ? w.features.map(String) : []; });
+    o.link.on('ready', (w) => { this.casaFeatures = Array.isArray(w?.features) ? w.features.map(String) : []; this.sendAccounts(); });
     this.team = this.c.teams !== false ? this.makeTeam() : null;
   }
 
@@ -92,7 +111,11 @@ export class Runner {
       sendDurable: (f) => this.o.link.sendDurable(f),
       emit: (sid, e) => this.emitFor(sid)(e),
       casaFeatures: () => this.casaFeatures,
-      accountUsage: () => this.usage,
+      accountUsage: () => this.book.summary(),
+      // Only a casa that speaks accounts1 can record a worker on another
+      // account; an older one would file it under the default, so until then
+      // every worker stays on the default.
+      pickAccount: async () => (this.casaFeatures.includes('accounts1') ? this.book.choose() : { account: this.c.account, reason: null }),
       limits: this.c.teamLimits,
       statePath: this.c.teamStateFile ?? null,
       account: this.c.account, machine: this.c.machine,
@@ -110,7 +133,7 @@ export class Runner {
     const prev = this.live(node.sid);
     if (prev) { prev.push(content); return prev; }
     const mode = node.role === 'manager' ? MANAGER_MODE : node.parent ? 'bypassPermissions' : (MODES.includes(node.mode) ? node.mode : this.fallbackMode());
-    const s = this.newSession({ sid: node.sid, cwd: node.cwd, mode, model: node.model, title: resume ? undefined : node.title ?? undefined, resume });
+    const s = this.newSession({ sid: node.sid, cwd: node.cwd, mode, model: node.model, title: resume ? undefined : node.title ?? undefined, resume, account: node.account ?? undefined });
     s.push(content);
     return s;
   }
@@ -118,10 +141,10 @@ export class Runner {
   /** Only if casa sent no valid mode: this machine's default, else casa's. */
   fallbackMode() { return this.c.defaultMode ?? 'bypassPermissions'; }
 
-  makeEnv() {
+  makeEnv(account = this.c.account) {
     return buildSdkEnv({
       parent: this.o.parentEnv,
-      token: this.o.readToken(),
+      token: this.o.readToken(account),
       configDir: this.c.configDir ?? undefined,
       extra: this.c.extraEnv,
     });
@@ -135,6 +158,7 @@ export class Runner {
       fault: this.fault,
       defaultMode: this.c.defaultMode ?? null,
       usage: this.usage ?? null,
+      accounts: this.book.summary(),
       features: RUNNER_FEATURES.filter((f) => f !== 'team1' || this.team),
       live: [...this.sessions.values()].filter((s) => !s.closed).map((s) => ({
         sid: s.sid, status: s.status, mode: s.mode, model: s.model, asks: s.pendingAsks(),
@@ -204,19 +228,24 @@ export class Runner {
     };
   }
 
-  newSession({ sid, cwd, mode, model, title, resume, extras }) {
+  newSession({ sid, cwd, mode, model, title, resume, extras, account }) {
+    const acct = account && this.book.names.includes(account) ? account : this.c.account;
+    // A worker resumed after its account left this machine's config runs on
+    // the default — said on its stream, not done quietly.
+    if (account && acct !== account) this.emitFor(sid)({ k: 'note', level: 'warn', text: `Account ${account} is no longer configured on this machine; this session now runs on ${acct}.` });
     const s = new RunnerSession({
       sid, cwd, mode, model, title, resume,
       extras: extras ?? this.team?.extrasFor(sid) ?? null,
       sdk: this.o.sdk, z: this.o.z,
-      makeEnv: () => this.makeEnv(),
+      makeEnv: () => this.makeEnv(acct),
       emit: this.emitFor(sid),
-      usage: (windows) => this.noteUsage(windows),
+      usage: (windows) => this.noteUsage(windows, acct, sid),
+      onFault: (f) => this.accountFault(acct, f),
       delta: (text) => this.o.link.send({ type: 'delta', sid, text }),
       upload: this.upload(sid),
       idleMs: this.c.idleMinutes * 60_000,
       maxFileBytes: this.c.maxFileMB * 1024 * 1024,
-      account: this.c.account, machine: this.c.machine,
+      account: acct, machine: this.c.machine,
     });
     this.sessions.set(sid, s);
     this.o.onSession?.(sid);
@@ -228,13 +257,90 @@ export class Runner {
   }
 
   /**
-   * The account's latest usage windows, cached per runner (one account each)
-   * and published to casa — ephemerally now, and in every hello so a casa
-   * restart shows it without waiting for the next turn.
+   * A usage reading for one account, from a session's rate_limit_event (or a
+   * probe). The book checks it against the other accounts' fingerprints
+   * first: a reading that carries another account's weekly reset faults the
+   * session that produced it and is not recorded (src/accounts.mjs).
+   * Published to casa ephemerally now; the default account's also rides every
+   * hello so a casa restart shows it without waiting for the next turn.
    */
-  noteUsage(windows) {
-    this.usage = { windows, at: Date.now() };
-    this.o.link.send({ type: 'usage', account: this.c.account, ...this.usage });
+  noteUsage(windows, account = this.c.account, sid = null) {
+    const r = this.book.note(account, windows);
+    if (r.mismatch) {
+      const s = sid ? this.live(sid) : null;
+      s?.fault({ code: 'account_mismatch', detail: r.detail });
+      return;
+    }
+    const u = { windows, at: Date.now() };
+    if (account === this.c.account) this.usage = u;
+    // An older casa stores every usage frame as the runner's (default) account.
+    if (account === this.c.account || this.casaFeatures.includes('accounts1')) this.o.link.send({ type: 'usage', account, ...u });
+  }
+
+  /** A session's billing fault says something about its ACCOUNT too: overage keeps workers off it for a while. */
+  accountFault(account, f) {
+    if (f.code !== 'overage_in_use') return;
+    const r5 = this.book.usage.get(account)?.windows?.five_hour?.resetsAt;
+    const until = Number.isFinite(r5) && r5 * 1000 > Date.now() ? r5 * 1000 : Date.now() + 3_600_000;
+    this.book.fault(account, 'overage', f.detail, { until });
+  }
+
+  /** Every account's state to casa (only one that understands it). */
+  sendAccounts() {
+    if (!this.casaFeatures.includes('accounts1')) return;
+    try { this.o.link.send({ type: 'accounts', ...this.book.summary() }); } catch { /* the next hello carries it */ }
+  }
+
+  /**
+   * The usage check (src/accounts.mjs): the smallest turn Claude Code can
+   * make on `account` — Haiku, no tools, no settings, one turn, not
+   * persisted — through the same three billing gates as every session.
+   * Resolves with the windows from its rate_limit_event; throws otherwise.
+   */
+  async probeAccount(account) {
+    let release;
+    const hold = new Promise((r) => { release = r; });
+    let opened = false;
+    async function* input() {
+      await hold;
+      opened = true;
+      yield { type: 'user', message: { role: 'user', content: PROBE_PROMPT }, parent_tool_use_id: null, session_id: '' };
+    }
+    const q = this.o.sdk.query({
+      prompt: input(),
+      options: {
+        cwd: this.c.projects[0].path, env: this.makeEnv(account), model: 'haiku', maxTurns: 1,
+        tools: [], allowedTools: [], settingSources: [], persistSession: false, permissionMode: 'default',
+        systemPrompt: 'You are a usage check. Reply with OK.',
+      },
+    });
+    let timer;
+    const work = (async () => {
+      const f1 = checkAccount(await q.accountInfo());
+      if (f1) throw new Error(`${f1.code}: ${f1.detail}`);
+      release();
+      let windows = null;
+      for await (const m of q) {
+        if (m.type === 'system' && m.subtype === 'init') {
+          const f2 = checkInit(m, null);
+          if (f2) throw new Error(`${f2.code}: ${f2.detail}`);
+        } else if (m.type === 'rate_limit_event') {
+          if (overageOf(m.rate_limit_info)) throw new Error('the subscription reports paid overage in use');
+          windows = windowsOf(m.rate_limit_info) ?? windows;
+        } else if (m.type === 'result') break;
+      }
+      if (!windows) throw new Error('the check finished without usage numbers');
+      return windows;
+    })();
+    try {
+      return await Promise.race([work, new Promise((_, rej) => { timer = setTimeout(() => rej(new Error(`no answer in ${PROBE_TIMEOUT_MS / 1000}s`)), PROBE_TIMEOUT_MS); })]);
+    } finally {
+      clearTimeout(timer);
+      if (!opened) release();
+      try { await q.interrupt?.(); } catch { /* finished */ }
+      try { q.return?.(); } catch { /* gone */ }
+      work.catch(() => {});
+    }
   }
 
   live(sid) {
@@ -304,6 +410,10 @@ export class Runner {
         const note = this.team?.takeNotices(a.sid);
         s.push(note ? [{ type: 'text', text: note }, ...(typeof a.content === 'string' ? [{ type: 'text', text: a.content }] : a.content)] : a.content);
         return { resumed };
+      }
+      case 'worker_account': {
+        // Devon's Auto / <account> choice for NEW workers on this machine.
+        return this.book.setMode(String(a.mode ?? ''));
       }
       case 'stop_worker': {
         const n = this.team?.get(a.sid);

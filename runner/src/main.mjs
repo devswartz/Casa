@@ -43,11 +43,19 @@ const config = loadConfig(configPath);
   config.teamStateFile ??= j(d(configPath), 'team-state.json');
   const { homedir: hd } = await import('node:os');
   config.handoffDir ??= j(process.env.HOME ?? hd(), 'handoffs');
+  config.accountStateFile ??= j(d(configPath), 'accounts-state.json');
 }
 const secret = readSecret(config.secretFile);
-// Read once now so a missing or wrong token fails at start-up, then re-read at
-// every session start so a renewed token file is picked up without a restart.
-const readToken = () => parseTokenFile(readFileSync(config.tokenFile, 'utf8'));
+// Read the DEFAULT account's token once now so a missing or wrong token fails
+// at start-up; every token is re-read at each session start so a renewed file
+// is picked up without a restart. Another account's missing token does not
+// stop the runner: that account is excluded from routing, visibly.
+const tokenFiles = new Map(config.accounts.map((a) => [a.name, a.tokenFile]));
+const readToken = (name = config.account) => {
+  const f = tokenFiles.get(name);
+  if (!f) throw new Error(`unknown account ${name}`);
+  return parseTokenFile(readFileSync(f, 'utf8'));
+};
 readToken();
 
 const sdk = await import('@anthropic-ai/claude-agent-sdk');
@@ -77,7 +85,7 @@ const publisher = scanner ? new ScanPublisher({
   log: (m) => console.log(`[runner] ${m}`),
 }) : null;
 
-link.on('ready', () => console.log(`[runner] connected to casa as ${config.runner} (${config.account} on ${config.machine})`));
+link.on('ready', () => console.log(`[runner] connected to casa as ${config.runner} (${config.account} on ${config.machine}${config.accounts.length > 1 ? `; workers may also use ${config.accounts.slice(1).map((a) => a.name).join(', ')}` : ''})`));
 link.on('down', (c) => console.log(`[runner] link down (close ${c?.code ?? '?'}${c?.reason ? ` ${c.reason}` : ''})${link.lastError ? `: ${link.lastError}` : ''}; reconnecting`));
 link.on('refused', (code) => console.error(`[runner] casa REFUSED this runner (HTTP ${code}). Check the runner id and secret on both sides.`));
 link.on('rejected', (why) => console.error(`[runner] casa rejected the hello: ${why}`));

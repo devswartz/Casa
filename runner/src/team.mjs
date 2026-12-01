@@ -174,7 +174,8 @@ export class Team {
    * @param {(frame) => void} o.sendDurable
    * @param {(sid, e) => void} o.emit               a persisted event on a session's stream
    * @param {() => string[]} o.casaFeatures
-   * @param {() => object|null} [o.accountUsage]
+   * @param {() => object|null} [o.accountUsage]   every account's state (AccountBook.summary)
+   * @param {() => Promise<{account:string, reason:string|null}>} [o.pickAccount]   the account a NEW worker runs on; throws with the reason when none can
    * @param {object} [o.limits]                     overrides TEAM_DEFAULTS
    * @param {string|null} [o.statePath]
    * @param {string} o.account, o.machine
@@ -570,6 +571,13 @@ export class Team {
       }
     }
 
+    // Which subscription this worker runs on (src/accounts.mjs). Chosen
+    // before anything is created, so a refusal leaves no worktree behind.
+    let acct = { account: this.o.account, reason: null };
+    if (this.o.pickAccount) {
+      try { acct = await this.o.pickAccount(); } catch (e) { throw new Error(`no account can run this worker: ${e.message}`); }
+    }
+
     const sid = randomUUID();
     const id = sid.slice(0, 8);
     const title = clipText(a.title || task.split(/\r?\n/)[0], 80);
@@ -592,6 +600,7 @@ export class Team {
       repo: caller.repo, sub: caller.sub ?? '', checkout: worktree, branch, base, worktree, lockCwd: caller.repo ? null : caller.cwd,
       target: caller.branch ?? null, targetCheckout: caller.checkout ?? null,
       scope, task, title, model, modelReason: clipText(a.model_reason ?? '', 300) || null, budget,
+      account: acct.account, accountReason: acct.reason ? clipText(acct.reason, 300) : null,
       state: 'working', detail: null, report: null, lastText: null, askDeploy: false, models: null,
       usage: { input: 0, output: 0, cache_read: 0, cache_write: 0, units: 0 }, ctx: null, lastTs: this.now(),
       started: this.now(), updated: this.now(),
@@ -601,7 +610,7 @@ export class Team {
     this.o.sendDurable({
       type: 'spawn', id: randomUUID(), sid, parent: caller.sid, root: caller.root, depth, role,
       project: n.project, cwd, title, task: clipText(task, 8000), model, model_reason: n.modelReason,
-      scope, branch, worktree, base, budget, ts: this.now(),
+      scope, branch, worktree, base, budget, account: n.account, account_reason: n.accountReason, ts: this.now(),
     });
     const timer = setTimeout(() => { if (ACTIVE.has(n.state)) this.stopNode(n, { why: `over its time budget (${budget.minutes} min)`, by: 'budget' }); }, budget.minutes * 60_000);
     timer.unref?.();
@@ -612,8 +621,8 @@ export class Team {
       this.setState(n, 'failed', `did not start: ${e.message}`);
       throw new Error(`the worker did not start: ${e.message}`);
     }
-    this.o.emit(caller.sid, { k: 'note', text: `Started ${role === 'manager' ? 'sub-manager' : role} ${id} on ${model}: ${title}`, link: sid });
-    return { id, sid, branch, worktree, base, scope, model, budget, warnings };
+    this.o.emit(caller.sid, { k: 'note', text: `Started ${role === 'manager' ? 'sub-manager' : role} ${id} on ${model}${n.account !== this.o.account ? ` (${n.account} account)` : ''}: ${title}`, link: sid });
+    return { id, sid, branch, worktree, base, scope, model, budget, account: n.account, account_reason: n.accountReason, warnings };
   }
 
   /** stop_worker / Devon's Stop / a blown budget. Children first. */
@@ -668,6 +677,7 @@ export class Team {
     return {
       id: n.sid.slice(0, 8), parent: n.parent?.slice(0, 8) ?? null, role: n.role, title: n.title, state: n.state, detail: n.detail ?? null,
       process: s ? s.status : 'closed', model: n.model, model_reason: n.modelReason, scope: n.scope, branch: n.branch,
+      account: n.account ?? this.o.account, account_reason: n.accountReason ?? null,
       context_tokens: n.ctx, cache: idle == null ? null : idle < CACHE_WARM_MS ? 'warm' : 'cold',
       usage_units: n.usage.units, budget: n.budget, last_activity_min_ago: idle == null ? null : Math.round(idle / 60_000),
       question: this.asksOf(n.sid)[0]?.text ?? null,
@@ -799,14 +809,14 @@ export class Team {
         },
         wrap(async (a) => updates(await this.startWorker(self(), a))),
       ),
-      sdk.tool('list_workers', 'Your whole team (tree), with each worker\'s state, model, scope, branch, context size, cache warmth, usage and last activity; plus your own context ("self") and the account\'s usage.',
+      sdk.tool('list_workers', 'Your whole team (tree), with each worker\'s state, model, account, scope, branch, context size, cache warmth, usage and last activity; plus your own context ("self") and every account\'s usage, including which account new workers go to (casa picks it per worker).',
         {},
         wrap(async () => {
           const me = self();
           const all = mine();
           return updates({
             self: { context_tokens: me.ctx, usage_units: me.usage.units },
-            account: this.o.accountUsage?.() ?? null,
+            accounts: this.o.accountUsage?.() ?? null,
             caps: { max_active: this.L.maxWorkers, active: this.activeInTree(me.root).length, max_depth: this.L.maxDepth },
             workers: all.map((w) => this.describe(w)),
           });

@@ -1,0 +1,216 @@
+/*
+ * Several accounts on one machine — casa's half (runner/src/accounts.mjs is
+ * the runner's): the CASA_CLAUDE_RUNNERS `+` form, hellos and frames checked
+ * against the configured set, usage kept per ACCOUNT, workers recorded on
+ * their own account, scanned rows counted against it, the worker-account
+ * route, and the page's selector and worker chips.
+ *
+ * Driven by a FAKE RUNNER over a real WebSocket. Synthetic data only.
+ */
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { WebSocketServer, WebSocket } from 'ws';
+import { ClaudeHub, ClaudeStore, authenticateRunner, parseRunners, secretHash, teamView } from '../dist/claude.js';
+import { popoverHtml, indicatorHtml, workerAccountHtml } from '../web/assets/claude-view.js';
+import { acctChip, workerHeadHtml } from '../web/assets/team-view.js';
+
+const SECRET = 'r'.repeat(48);
+const ENTRY = `ct105:personal+work:${secretHash(SECRET)}`;
+const until = async (p, ms = 3000) => { const t = Date.now(); while (!p()) { if (Date.now() - t > ms) throw new Error('timed out'); await new Promise((r) => setTimeout(r, 5)); } };
+const W1 = '11111111-bbbb-4bbb-8bbb-111111111111';
+const W2 = '22222222-bbbb-4bbb-8bbb-222222222222';
+const R_PERSONAL = Date.UTC(2026, 11, 4, 10) / 1000;
+const R_WORK = Date.UTC(2026, 11, 2, 12) / 1000;
+const win = (u7, r7) => ({ five_hour: { utilization: 0.1, resetsAt: r7 - 86_400, status: 'allowed' }, seven_day: { utilization: u7, resetsAt: r7, status: 'allowed' } });
+const summary = (o = {}) => ({
+  mode: 'auto', default: 'personal',
+  accounts: [
+    { name: 'personal', default: true, token: 'ok', usage: null, checked: true, fault: null },
+    { name: 'work', default: false, token: 'ok', usage: { windows: win(0.3, R_WORK), at: Date.now() - 1000 }, checked: true, fault: null },
+  ],
+  ...o,
+});
+
+async function setup(spec = ENTRY) {
+  const dir = mkdtempSync(join(tmpdir(), 'casa-acct-'));
+  const store = new ClaudeStore(dir);
+  const logs = [];
+  const { entries } = parseRunners(spec);
+  const hub = new ClaudeHub(store, entries, { push: null, audit: { log: () => {} }, log: (m) => logs.push(m), signingSecret: 's3cret' });
+  const wss = new WebSocketServer({ port: 0 });
+  wss.on('connection', (ws, req) => {
+    const a = authenticateRunner(req.headers.authorization, entries);
+    if (!a.ok) { ws.close(); return; }
+    hub.attachRunner(ws, a.entry, '127.0.0.1');
+  });
+  await new Promise((r) => wss.on('listening', r));
+  return { hub, store, logs, url: `ws://127.0.0.1:${wss.address().port}`, close: () => wss.close() };
+}
+
+async function fakeRunner(url, { accounts = summary(), features = ['team1', 'handoff1', 'accounts1'], onReq } = {}) {
+  const ws = new WebSocket(url, { headers: { Authorization: `Bearer casarun1.ct105.${SECRET}` } });
+  const got = [];
+  ws.on('message', (b) => {
+    const f = JSON.parse(String(b));
+    got.push(f);
+    if (f.type === 'req') {
+      const data = onReq ? onReq(f) : { ok: true };
+      ws.send(JSON.stringify({ type: 'reply', rid: f.rid, ok: !(data instanceof Error), ...(data instanceof Error ? { error: data.message } : { data }) }));
+    }
+  });
+  await new Promise((r) => ws.on('open', r));
+  ws.send(JSON.stringify({ type: 'hello', v: 1, runner: 'ct105', account: 'personal', machine: 'HomeLab', projects: [{ name: 'proj', path: '/srv/proj' }], models: [], commands: [], live: [], features, ...(accounts ? { accounts } : {}) }));
+  await until(() => got.some((f) => f.type === 'welcome' || f.type === 'reject'));
+  let n = 0;
+  const send = (f) => { const fid = `f-${++n}-${Math.random()}`; ws.send(JSON.stringify({ id: fid, ...f })); return fid; };
+  const acked = (fid) => until(() => got.some((f) => f.type === 'ack' && f.ids.includes(fid)));
+  return { ws, got, send, acked };
+}
+
+test('CASA_CLAUDE_RUNNERS: id:default+other:hash; the single form is unchanged; bad lists are reported', () => {
+  const h = secretHash(SECRET);
+  const { entries, problems } = parseRunners(`ct105:personal+work:${h},workpc:work:${h}`);
+  assert.deepEqual(problems, []);
+  assert.deepEqual(entries.map((e) => [e.id, e.account, e.accounts]), [['ct105', 'personal', ['personal', 'work']], ['workpc', 'work', ['work']]]);
+  assert.match(parseRunners(`a:personal+personal:${h}`).problems[0], /listed twice/);
+  assert.match(parseRunners(`a:personal+Work PC:${h}`).problems[0], /lowercase/);
+});
+
+test('hello: accounts within the configured set are accepted; a stray account or a different default is refused', async () => {
+  const h = await setup();
+  const r = await fakeRunner(h.url);
+  assert.ok(r.got.some((f) => f.type === 'welcome' && f.features.includes('accounts1')));
+  const rl = h.hub.runnerList()[0];
+  assert.deepEqual(rl.accounts.map((a) => [a.name, a.default]), [['personal', true], ['work', false]]);
+  assert.equal(rl.worker_account, 'auto');
+  // work's reading rode the hello summary: casa has it at once.
+  assert.equal(h.hub.usage.get('work').windows.seven_day.utilization, 0.3);
+  r.ws.close();
+
+  const stray = await fakeRunner(h.url, { accounts: summary({ accounts: [...summary().accounts, { name: 'other', default: false, token: 'ok', usage: null, checked: false, fault: null }] }) });
+  const rej = stray.got.find((f) => f.type === 'reject');
+  assert.ok(rej, 'refused');
+  assert.match(rej.reason, /accounts casa does not allow for ct105: other.*ct105:personal\+other/);
+  const def = await fakeRunner(h.url, { accounts: summary({ default: 'work' }) });
+  assert.match(def.got.find((f) => f.type === 'reject').reason, /default account is work, configured personal/);
+  h.close();
+});
+
+test('usage frames are kept per ACCOUNT; one for an account the runner is not configured for is ignored', async () => {
+  const h = await setup();
+  const r = await fakeRunner(h.url);
+  // Two minutes on: casa keeps one burn-rate snapshot per account per minute.
+  const at = Date.now() + 120_000;
+  r.send({ type: 'usage', account: 'work', windows: win(0.42, R_WORK), at });
+  r.send({ type: 'usage', account: 'personal', windows: win(0.84, R_PERSONAL), at });
+  r.send({ type: 'usage', account: 'stranger', windows: win(0.01, R_WORK), at });
+  r.send({ type: 'usage', windows: win(0.85, R_PERSONAL), at: at + 240_000 });   // an older runner names none: the default
+  await until(() => h.hub.usage.get('personal')?.windows.seven_day.utilization === 0.85);
+  assert.equal(h.hub.usage.get('work').windows.seven_day.utilization, 0.42);
+  assert.equal(h.hub.usage.get('stranger'), undefined);
+  assert.ok(h.logs.some((l) => /account stranger, which it is not configured for/.test(l)));
+  assert.equal(h.hub.usage.get('ct105'), undefined, 'nothing is keyed by runner id any more');
+  // The burn-rate snapshots land under the right account.
+  assert.equal(h.store.rateLimitSnaps('work', 0).at(-1).seven_day_util, 0.42);
+  assert.equal(h.store.rateLimitSnaps('personal', 0).at(-1).seven_day_util, 0.85);
+  // The overview gives each account its own windows.
+  const ov = h.hub.overview();
+  const accts = ov.runners[0].accounts;
+  assert.equal(accts.find((a) => a.name === 'work').limits.seven_day.util, 0.42);
+  assert.equal(accts.find((a) => a.name === 'personal').limits.seven_day.util, 0.85);
+  // An accounts frame updates the summary (Devon pinned work on the runner).
+  r.send({ type: 'accounts', ...summary({ mode: 'work' }) });
+  await until(() => h.hub.runnerList()[0].worker_account === 'work');
+  r.ws.close(); h.close();
+});
+
+test('a worker spawned on another account is recorded on it, with the reason; its scanned rows count against it', async () => {
+  const h = await setup();
+  const r = await fakeRunner(h.url);
+  const mgr = await h.hub.start({ runner: 'ct105', project: 'proj', text: 'lead', owner: 'devon', manager: true });
+  const reason = 'work: 61% projected at Fri reset vs personal 88%';
+  const sp = (sid, extra) => r.send({ type: 'spawn', sid, parent: mgr.id, root: mgr.id, depth: 1, role: 'worker', project: 'proj', cwd: '/wt/x', title: 't', task: 'do', model: 'haiku', scope: ['src'], branch: 'b', worktree: '/wt/x', budget: { minutes: 90, units: 4e6 }, ts: Date.now(), ...extra });
+  await r.acked(sp(W1, { account: 'work', account_reason: reason }));
+  const w = h.store.get(W1);
+  assert.equal(w.account, 'work');
+  assert.equal(w.account_reason, reason);
+  assert.equal(h.store.get(mgr.id).account, 'personal', 'the manager stays on the default');
+  const tv = teamView(h.hub, h.store.get(mgr.id));
+  const m = tv.members.find((x) => x.id === W1);
+  assert.deepEqual([m.account, m.account_reason], ['work', reason]);
+  // A worker on an account casa does not allow for this runner is refused.
+  await r.acked(sp(W2, { account: 'stranger' }));
+  assert.equal(h.store.get(W2), null);
+  assert.ok(h.logs.some((l) => /account stranger is not one ct105 is configured for/.test(l)));
+  // Scanned usage: the worker's rows are work's, the manager's personal's.
+  const fid = r.send({ type: 'scan', v: 1, account: 'personal', rows: [
+    { id: 'msg-w1', sid: W1, ts: Date.now(), model: 'claude-haiku', in: 10, out: 5, cr: 100, cw: 10 },
+    { id: 'msg-m1', sid: mgr.id, ts: Date.now(), model: 'claude-opus', in: 10, out: 5, cr: 100, cw: 10 },
+    { id: 'msg-t1', sid: 'terminal-session-not-casa', ts: Date.now(), model: 'claude-opus', in: 1, out: 1, cr: 1, cw: 1 },
+  ], sessions: [], stats: { files: 1 } });
+  await r.acked(fid);
+  const acct = (id) => h.store.db.prepare('SELECT account FROM claude_usage WHERE msg_id = ?').get(id).account;
+  assert.deepEqual([acct('msg-w1'), acct('msg-m1'), acct('msg-t1')], ['work', 'personal', 'personal']);
+  r.ws.close(); h.close();
+});
+
+test('worker-account: sent to the runner, its answer checked and kept; refused for an unknown account or an old runner', async () => {
+  const h = await setup();
+  const asked = [];
+  const r = await fakeRunner(h.url, { onReq: (f) => { asked.push(f); return f.op === 'worker_account' ? summary({ mode: f.args.mode }) : { ok: true }; } });
+  const s = await h.hub.setWorkerAccount('ct105', 'work');
+  assert.equal(s.mode, 'work');
+  assert.deepEqual(asked.map((f) => [f.op, f.args.mode]), [['worker_account', 'work']]);
+  assert.equal(h.hub.runnerList()[0].worker_account, 'work');
+  await assert.rejects(h.hub.setWorkerAccount('ct105', 'stranger'), /unknown account stranger/);
+  r.ws.close();
+  await until(() => !h.hub.runnerList()[0].online);
+  await assert.rejects(h.hub.setWorkerAccount('ct105', 'auto'), /offline/);
+  const old = await fakeRunner(h.url, { accounts: null, features: ['team1', 'handoff1'] });
+  await assert.rejects(h.hub.setWorkerAccount('ct105', 'auto'), /predates several accounts/);
+  old.ws.close();
+  h.close();
+});
+
+// ------------------------------------------------------------------ page ---
+
+const NOW = Date.now();
+const runner = (o = {}) => ({
+  id: 'ct105', account: 'personal', machine: 'HomeLab', online: true, features: ['team1', 'handoff1', 'accounts1'], projects: [{ name: 'proj', path: '/p' }],
+  worker_account: 'auto', limits: null,
+  accounts: [
+    { name: 'personal', default: true, token: 'ok', checked: true, fault: null, usage: null, limits: { five_hour: { util: 0.1, resets: R_PERSONAL - 86_400, as_of: NOW }, seven_day: { util: 0.84, resets: R_PERSONAL, as_of: NOW } } },
+    { name: 'work', default: false, token: 'has no usable token (ENOENT)', checked: false, fault: null, usage: null, limits: null },
+  ],
+  ...o,
+});
+
+test('page: the machine popover has the Auto/Personal/Work choice and each account\'s state; one account looks as before', () => {
+  const r = runner();
+  const pop = popoverHtml(r, { runners: [r] }, {}, NOW);
+  assert.match(pop, /New workers/);
+  for (const o of ['auto', 'personal', 'work']) assert.match(pop, new RegExp(`data-wacct="${o}"`));
+  assert.match(pop, /data-wacct="auto"[^>]*aria-pressed="true"/);
+  assert.match(pop, /Managers stay on personal/);
+  assert.match(pop, /has no usable token \(ENOENT\)/, 'a missing token is shown, not hidden');
+  assert.match(indicatorHtml({ runners: [r] }, null, {}, NOW), /class="cwa">Auto</);
+  assert.match(indicatorHtml({ runners: [runner({ worker_account: 'work' })] }, null, {}, NOW), /→ work/);
+  // Offline or an old runner: the buttons are there but disabled.
+  assert.match(workerAccountHtml(runner({ online: false })), /disabled/);
+  // One account: no selector, the old Account row.
+  const one = runner({ accounts: [runner().accounts[0]], limits: runner().accounts[0].limits });
+  const p1 = popoverHtml(one, { runners: [one] }, {}, NOW);
+  assert.doesNotMatch(p1, /data-wacct|New workers/);
+  assert.match(p1, /<dt>Account<\/dt><dd>personal<\/dd>/);
+});
+
+test('page: a worker chosen onto an account shows it and why; a one-account worker shows nothing new', () => {
+  assert.equal(acctChip({ account: 'personal', account_reason: null }), '');
+  assert.match(acctChip({ account: 'work', account_reason: 'work: 61% projected' }), /class="cacct">work</);
+  const head = workerHeadHtml({ id: W1, parent_id: 'm', role: 'worker', model: 'haiku', account: 'work', account_reason: 'work: 61% projected at Fri reset vs personal 88%', team_state: 'working', scope: '["src"]' }, { root: { id: 'm', title: 'Casa' }, members: [] });
+  assert.match(head, /class="cacct">work</);
+  assert.match(head, /Account: work: 61% projected at Fri reset vs personal 88%/);
+});

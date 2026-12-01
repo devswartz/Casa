@@ -102,6 +102,7 @@ export class RunnerSession {
   fault(f) {
     if (this.faulted) return;
     this.faulted = f;
+    this.o.onFault?.(f);
     this.o.emit({ k: 'fault', code: f.code, detail: f.detail });
     this.setStatus('fault', f.detail);
     this.gateShut(new Error(f.code));

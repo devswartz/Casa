@@ -9,11 +9,11 @@
  * a live checklist pinned above the conversation, subagents as one folded
  * group with their own steps inside, ExitPlanMode as a plan to approve.
  */
-import { svg } from './icons.js?v=24';
-import { esc } from './parts.js?v=24';
-import { chipUsageHtml, popoverUsageRows } from './usage-view.js?v=24';
-import { teamCardHtml, teamEventHtml, teamToolLine, teamsOf } from './team-view.js?v=24';
-import { handoffCardHtml } from './handoff-view.js?v=24';
+import { svg } from './icons.js?v=25';
+import { esc } from './parts.js?v=25';
+import { chipUsageHtml, popoverUsageRows } from './usage-view.js?v=25';
+import { teamCardHtml, teamEventHtml, teamToolLine, teamsOf } from './team-view.js?v=25';
+import { handoffCardHtml } from './handoff-view.js?v=25';
 
 export const MODES = [
   ['default', 'Ask'], ['acceptEdits', 'Accept edits'], ['plan', 'Plan'], ['bypassPermissions', 'Bypass'],
@@ -597,16 +597,42 @@ export function lastError(r, ov, ext = {}, now = Date.now()) {
   return null;
 }
 
+/** Several accounts on one machine (runner feature accounts1): where new workers go. */
+export const multiAccount = (r) => (r?.accounts || []).length > 1;
+const capital = (s) => String(s).charAt(0).toUpperCase() + String(s).slice(1);
+
+/** The header's Auto / <account> choice for NEW workers on this machine. */
+export function workerAccountHtml(r) {
+  if (!multiAccount(r)) return '';
+  const cur = r.worker_account || 'auto';
+  const can = r.online && (r.features || []).includes('accounts1');
+  const opts = ['auto', ...r.accounts.map((a) => a.name)];
+  return `<span class="cwacct" role="group" aria-label="New workers run on">${opts.map((o) => `<button type="button" data-wacct="${esc(o)}" data-wacct-runner="${esc(r.id)}" aria-pressed="${o === cur}"${can ? '' : ' disabled'}>${esc(capital(o))}</button>`).join('')}</span>`;
+}
+
+/** One account's rows in the machine popover: its state, then its two windows. */
+export function accountRows(a, now = Date.now()) {
+  const tags = [a.default ? 'default' : null, a.token && a.token !== 'ok' ? `<span class="cerr">${esc(a.token)}</span>` : null,
+    a.fault ? `<span class="cerr">${esc(a.fault.detail)}</span>` : null, a.checked === false && !a.default ? 'not checked yet' : null].filter(Boolean);
+  const rows = [[`<b class="cpacct">${esc(capital(a.name))}</b>`, tags.join(' · ') || 'ready']];
+  if (a.limits) rows.push(...popoverUsageRows(a.limits, now));
+  return rows;
+}
+
 export function popoverHtml(r, ov, ext = {}, now = Date.now()) {
   const st = runnerState(r, ov);
   const status = r.online
     ? `Online since ${clock(r.since || now, now)}`
     : r.last_seen ? `Offline · last seen ${ago(r.last_seen, now)}` : 'Offline · not seen since casa started';
+  const multi = multiAccount(r);
   const rows = [
-    ['Account', esc(r.account)],
+    ...(multi ? [] : [['Account', esc(r.account)]]),
     ['Projects', (r.projects || []).length ? r.projects.map((p) => esc(p.name)).join(', ') : '—'],
   ];
-  if (r.limits) rows.push(...popoverUsageRows(r.limits, now));
+  if (multi) {
+    rows.push(['New workers', `${workerAccountHtml(r)}<br><s class="cfc">${r.worker_account && r.worker_account !== 'auto' ? `Every new worker runs on ${esc(r.worker_account)}.` : 'Each new worker runs on the account with the lowest projected use at its reset.'} Managers stay on ${esc(r.account)}.</s>`]);
+    for (const a of r.accounts) rows.push(...accountRows(a, now));
+  } else if (r.limits) rows.push(...popoverUsageRows(r.limits, now));
   else if (usageLine(r.usage, now)) rows.push(['Usage', usageLine(r.usage, now)]);
   const err = lastError(r, ov, ext, now);
   rows.push(['Last error', err ? `<span class="cerr">${esc(err)}</span>` : 'None']);
@@ -622,7 +648,7 @@ export function indicatorHtml(ov, open = null, ext = {}, now = Date.now()) {
   const shown = rs.find((r) => r.id === open);
   return `<span class="cind">${rs.map((r) => {
     const st = runnerState(r, ov);
-    return `<button type="button" class="cdot ${st}" data-runner="${esc(r.id)}" aria-expanded="${r.id === open}" aria-label="${esc(machineName(r, ov))}: ${STATE_WORD[st]}"><i></i><span class="cname">${esc(machineName(r, ov))}</span>${chipUsageHtml(r.limits, now)}</button>`;
+    return `<button type="button" class="cdot ${st}" data-runner="${esc(r.id)}" aria-expanded="${r.id === open}" aria-label="${esc(machineName(r, ov))}: ${STATE_WORD[st]}"><i></i><span class="cname">${esc(machineName(r, ov))}</span>${chipUsageHtml(r.limits, now)}${multiAccount(r) ? `<em class="cwa">${esc(r.worker_account && r.worker_account !== 'auto' ? `→ ${r.worker_account}` : 'Auto')}</em>` : ''}</button>`;
   }).join('')}${shown ? popoverHtml(shown, ov, ext, now) : ''}</span>`;
 }
 

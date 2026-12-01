@@ -122,6 +122,8 @@ CASA_CLAUDE_RUNNERS=ct105:personal:<HASH>
 ```
 
 More runners go in the same variable, comma-separated (`id:account:sha256`).
+A machine with tokens for several accounts lists them joined by `+`, its
+DEFAULT first: `ct105:personal+work:<HASH>`. See "Several accounts" below.
 In `/opt/casa/config/policy.yaml`, under `surfaces:`:
 
 ```
@@ -138,7 +140,7 @@ JSON frames over one WebSocket, each typed by `type`; an unknown type is
 ignored on both sides. `hello` carries `v` (currently 1), and casa refuses
 other versions by name. Runner to casa: `hello`, `ev` (durable, acked),
 `file` (durable, acked), `scan` (durable, acked; see below), `delta` and `usage`
-(ephemeral), `reply`. casa's `welcome` carries `features` (today `["scan1", "team1"]`);
+(ephemeral), `reply`. casa's `welcome` carries `features` (today `["scan1", "team1", "handoff1", "accounts1"]`);
 a runner sends a `scan` frame only to a casa that lists `scan1`, so either side
 can be deployed first. Teams (`team1`, still protocol v1): the runner's hello
 lists `features: ["team1"]` and casa offers manager mode only to a runner that
@@ -219,6 +221,58 @@ git in `src/worktree.mjs`).
   budget means stopped, and the manager is told.
 - **State** persists in `team-state.json` beside the config. After a restart,
   in-flight workers are `lost`, with their branches kept.
+
+## Several accounts (feature `accounts1`)
+
+A machine may hold a subscription token for more than one account. Managers
+and phone sessions always run on the runner's DEFAULT account; each new
+**worker** is routed by `src/accounts.mjs`:
+
+- **Auto** (the default): the account with the lowest *projected* 7-day use at
+  its own reset, `use now + burn rate × time to reset`. Not the lowest use now:
+  the accounts reset on different days, and quota left at a reset is lost.
+- **Pinned** (`worker_account {mode: "<account>"}` from casa's machine popover):
+  every new worker on that account, refused (never swapped) if it cannot run.
+
+An account is excluded, with the reason on the worker card and in the
+manager's `list_workers`, when its token file is missing or duplicates another
+account's, its 5-hour window is above 90%, its week is used up, paid overage
+was seen on it, or a check failed. Numbers older than 30 minutes are freshened
+first with the smallest turn Claude Code can make (Haiku, no tools, no settings,
+one turn, `persistSession: false`, through all three billing gates), at most
+twice an hour per account. If nothing fresh is left, the worker runs on the
+default and the card says why. Running workers never move.
+
+**Identity is a heuristic.** A setup-token's `accountInfo()` has no email or
+organization, and `/api/oauth/usage` (429) and `/api/oauth/profile` (403) refuse
+it. What separates two accounts is when their 7-day window resets: fixed per
+account, rolling by exactly a week. Each account's reset is recorded the first
+time it is seen; a later reading for account A that lands on account B's
+(modulo whole weeks, ±5 min) faults that session as `account_mismatch` and
+keeps workers off A until A's token file changes. Two real accounts can share a
+reset by coincidence; `"allowSharedReset": true` on the account turns the check
+off for it, deliberately.
+
+Config (old single-account configs keep working unchanged):
+
+```jsonc
+"account": "personal",          // the default
+"accounts": [
+  { "name": "personal", "tokenFile": "/home/agent/.claude-token.env" },
+  { "name": "work", "tokenFile": "/home/agent/.claude-token-work.env" }
+],
+// optional: "accountStateFile" (default accounts-state.json beside this file), "tz"
+```
+
+The state file holds the Auto/pinned choice, each account's reset fingerprint,
+recent readings and faults (never a token). Protocol: the hello carries
+`accounts` (a summary per account, never a token); `usage` frames name their
+`account`; a new ephemeral `accounts` frame carries the summary when it
+changes; `spawn` carries `account` and `account_reason`; casa-to-runner op
+`worker_account {mode}`. All of it only to a casa that welcomed `accounts1`;
+an older casa still gets the default account's usage as before. casa refuses a
+hello whose accounts are not all in its `CASA_CLAUDE_RUNNERS` entry, so
+**update casa's `.env` before adding an account to a runner.**
 
 ## Usage scanner
 

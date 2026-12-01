@@ -82,9 +82,9 @@ function setup({ features = ['scan1', 'team1', 'handoff1'], sdkOpts = {} } = {})
   return { base, repo, r, sdk, link, req, call, optsOf, startManager, team: () => r.team };
 }
 
-test('hello advertises handoff1 (and team1 while teams are on)', () => {
+test('hello advertises handoff1 and accounts1 (and team1 while teams are on)', () => {
   const h = setup();
-  assert.deepEqual(h.r.hello().features, ['team1', 'handoff1']);
+  assert.deepEqual(h.r.hello().features, ['team1', 'handoff1', 'accounts1']);
 });
 
 test('a manager handoff re-parents its workers: locks, questions and reports carry over, nothing is orphaned', async () => {

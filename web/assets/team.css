@@ -124,3 +124,4 @@
 .cmgr-n s{text-decoration:none;color:var(--mute);font-weight:600;margin-left:6px}
 .cteam > .crow.cmgr .crow-s{padding-left:30px}
 .crow-s .cneed{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;color:hsl(38 95% 68%);font-weight:700}
+.cacct{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:1px 7px;border-radius:6px;font-size:11.5px;font-weight:600;color:hsl(38 85% 72%);background:hsl(38 70% 50% / .14)}

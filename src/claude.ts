@@ -17,6 +17,13 @@
  * that is unknown, or whose secret or account does not match, is refused and
  * the refusal is shown on the page and written to the audit log.
  *
+ * A machine with tokens for SEVERAL accounts (workers are routed among them;
+ * runner/src/accounts.mjs) lists them joined by `+`, the DEFAULT first:
+ *     CASA_CLAUDE_RUNNERS=ct105:personal+work:<sha256>,workpc:work+personal:<sha256>
+ * The single-account form is unchanged. The runner's hello must name the
+ * first as its default and may only list accounts from this set; a usage
+ * frame or worker for any other account is refused.
+ *
  * Absent on the demo instance — no runners configured, and fixture mode
  * refuses on top — so the surface does not exist there at all.
  */
@@ -34,13 +41,16 @@ import { Handoffs, type HandoffTimeouts } from './handoff.js';
 
 // ------------------------------------------------------------ runner auth ---
 
-export interface RunnerEntry { id: string; account: string; hash: string }
+/** `account` is the default (managers, phone sessions); `accounts` every account workers may use, default first. */
+export interface RunnerEntry { id: string; account: string; accounts: string[]; hash: string }
+
+const ACCOUNT = /^[a-z0-9][a-z0-9-]{0,30}$/;
 
 const RUNNER_ID = /^[a-z0-9][a-z0-9-]{0,40}$/;
 
 export const secretHash = (s: string): string => createHash('sha256').update(s).digest('hex');
 
-/** `id:account:sha256hex` entries, comma separated. Bad entries are reported, not guessed. */
+/** `id:account[+account…]:sha256hex` entries, comma separated. Bad entries are reported, not guessed. */
 export function parseRunners(spec: string): { entries: RunnerEntry[]; problems: string[] } {
   const entries: RunnerEntry[] = [];
   const problems: string[] = [];
@@ -50,7 +60,10 @@ export function parseRunners(spec: string): { entries: RunnerEntry[]; problems: 
     if (!RUNNER_ID.test(id)) { problems.push(`bad runner id ${id}`); continue; }
     if (!/^[0-9a-f]{64}$/.test(hash)) { problems.push(`runner ${id}: the third field must be the SHA-256 (64 hex) of its secret, never the secret`); continue; }
     if (entries.some((e) => e.id === id)) { problems.push(`duplicate runner id ${id}`); continue; }
-    entries.push({ id, account, hash });
+    const accounts = account.split('+');
+    if (accounts.length > 1 && accounts.some((a) => !ACCOUNT.test(a))) { problems.push(`runner ${id}: account names joined by + must be lowercase letters, digits and dashes`); continue; }
+    if (new Set(accounts).size !== accounts.length) { problems.push(`runner ${id}: an account is listed twice`); continue; }
+    entries.push({ id, account: accounts[0]!, accounts, hash });
   }
   return { entries, problems };
 }
@@ -112,6 +125,8 @@ export interface SessionRow {
   role: TeamRole | null; parent_id: string | null; root_id: string | null; depth: number;
   task: string | null; scope: string | null; branch: string | null; worktree: string | null;
   model_reason: string | null; budget: string | null; ask_deploy: number;
+  /** Why the runner put this worker on its account (runner/src/accounts.mjs); null for the default. */
+  account_reason?: string | null;
   team_state: string | null; team_wait: number; report: string | null; rotated_to: string | null;
   /** 1 once Devon CHOSE this session's mode (picker, or a start that differs from the default). */
   mode_pinned?: number;
@@ -139,14 +154,17 @@ const TEAM_COLUMNS: [string, string][] = [
   ['moved_to', 'TEXT'],
   // 1 once Devon renamed a manager: until then a manager shows its PROJECT NAME, not its first prompt.
   ['title_custom', 'INTEGER NOT NULL DEFAULT 0'],
+  // Why the runner put this worker on its account (runner/src/accounts.mjs).
+  ['account_reason', 'TEXT'],
 ];
 
 export interface EventRow { seq: number; ts: number; e: Record<string, unknown> }
 
-type TeamField = 'role' | 'parent_id' | 'root_id' | 'depth' | 'task' | 'scope' | 'branch' | 'worktree' | 'model_reason' | 'budget' | 'ask_deploy' | 'team_state' | 'team_wait' | 'report' | 'rotated_to' | 'moved_to';
+type TeamField = 'role' | 'parent_id' | 'root_id' | 'depth' | 'task' | 'scope' | 'branch' | 'worktree' | 'model_reason' | 'budget' | 'ask_deploy' | 'team_state' | 'team_wait' | 'report' | 'rotated_to' | 'moved_to' | 'account_reason';
 const TEAM_BLANK: Pick<SessionRow, TeamField> = {
   role: null, parent_id: null, root_id: null, depth: 0, task: null, scope: null, branch: null, worktree: null,
   model_reason: null, budget: null, ask_deploy: 0, team_state: null, team_wait: 0, report: null, rotated_to: null, moved_to: null,
+  account_reason: null,
 };
 
 export class ClaudeStore {
@@ -267,11 +285,11 @@ export class ClaudeStore {
   create(row: Omit<SessionRow, 'pending' | 'kind' | 'name' | 'description' | TeamField> & Partial<Pick<SessionRow, 'kind' | 'name' | 'description' | TeamField>>): void {
     this.db.prepare(`INSERT INTO claude_sessions (id, runner, account, machine, project, cwd, title, status, mode, model, owner,
       created_at, last_activity, fault, detail, tokens_in, tokens_out, origin, api_key_source, archived, kind, name, description,
-      role, parent_id, root_id, depth, task, scope, branch, worktree, model_reason, budget, ask_deploy, team_state, team_wait, report, rotated_to, moved_to)
+      role, parent_id, root_id, depth, task, scope, branch, worktree, model_reason, budget, ask_deploy, team_state, team_wait, report, rotated_to, moved_to, account_reason)
       VALUES (@id, @runner, @account, @machine, @project, @cwd, @title, @status, @mode, @model, @owner,
       @created_at, @last_activity, @fault, @detail, @tokens_in, @tokens_out, @origin, @api_key_source, @archived,
       @kind, @name, @description, @role, @parent_id, @root_id, @depth, @task, @scope, @branch, @worktree, @model_reason,
-      @budget, @ask_deploy, @team_state, @team_wait, @report, @rotated_to, @moved_to)`).run({ ...TEAM_BLANK, kind: 'session', name: null, description: null, ...row });
+      @budget, @ask_deploy, @team_state, @team_wait, @report, @rotated_to, @moved_to, @account_reason)`).run({ ...TEAM_BLANK, kind: 'session', name: null, description: null, ...row });
   }
 
   addRateLimit(r: { runner: string; account: string; session_id: string | null; ts: number; info: Record<string, any>; windows: Record<string, any> | null }): void {
@@ -388,6 +406,7 @@ export function teamView(hub: Pick<ClaudeHub, 'store' | 'use'>, row: SessionRow,
     return {
       id: m.id, parent: m.parent_id, depth: m.depth, role: m.role, title: m.title, status: m.status, state: m.team_state,
       waiting: m.team_wait, model: m.model, model_reason: m.model_reason, scope: parseJson(m.scope) ?? [], branch: m.branch,
+      account: m.account, account_reason: m.account_reason ?? null,
       report: parseJson(m.report), budget: parseJson(m.budget), created_at: m.created_at, last_activity: m.last_activity,
       ctx: b?.ctx ?? null, weighted: b?.weighted ?? null, responses: b?.responses ?? 0,
       cache: b ? (now - b.last_ts < CACHE_WARM_MS ? 'warm' : 'cold') : null,
@@ -465,7 +484,13 @@ export interface Usage { windows: Record<string, { utilization: number; resetsAt
  */
 export const PROTOCOL = 1;
 /** Frame kinds this casa accepts beyond v1's originals; sent in `welcome`. */
-export const FEATURES = ['scan1', 'team1', 'handoff1'] as const;
+export const FEATURES = ['scan1', 'team1', 'handoff1', 'accounts1'] as const;
+
+/** A runner's accounts (runner/src/accounts.mjs summary()): never a token. */
+export interface AccountsSummary {
+  mode: string; default: string;
+  accounts: { name: string; default: boolean; token: string; usage: Usage | null; checked: boolean; fault: { code: string; detail: string; at: number } | null }[];
+}
 
 export interface RunnerHello {
   runner: string; account: string; machine: string; platform?: string; version?: string; sdk?: string | null;
@@ -480,6 +505,8 @@ export interface RunnerHello {
   live?: { sid: string; status: Status; mode?: string; model?: string | null; asks?: Record<string, unknown>[] }[];
   /** This machine's override of casa's default permission mode (runner config `defaultMode`). */
   defaultMode?: string | null;
+  /** `accounts1`: every account on this machine and where new workers go. */
+  accounts?: AccountsSummary | null;
 }
 
 interface RunnerConn {
@@ -511,7 +538,7 @@ export class ClaudeHub {
   readonly phones = new Set<Phone>();
   readonly pushStats = { sent: 0, failed: 0, pruned: 0, last_error: null as string | null };
   private lastHello = new Map<string, RunnerHello & { seen: number }>();
-  /** Latest usage per runner (= per account). Survives the runner going offline. */
+  /** Latest usage per ACCOUNT (a runner may have several). Survives the runner going offline. */
   readonly usage = new Map<string, Usage>();
   /** Usage analytics over every transcript the runners scan (src/usage.ts). */
   readonly useStore: UsageStore;
@@ -528,7 +555,7 @@ export class ClaudeHub {
     this.use = new UsageService(this.useStore, {
       tz: deps.tz ?? 'America/Chicago',
       casaIds: () => new Set(store.ids()),
-      runners: () => this.runnerList().map((r) => ({ id: r.id, account: r.account, machine: r.machine, online: r.online })),
+      runners: () => this.runnerList().map((r) => ({ id: r.id, account: r.account, accounts: r.accounts.map((a) => a.name), machine: r.machine, online: r.online })),
       snaps: (account, since) => store.rateLimitSnaps(account, since),
     });
     this.handoff = new Handoffs(this, deps.handoff ?? {});
@@ -540,10 +567,10 @@ export class ClaudeHub {
    * Stored unless a row for the account already landed within the minute —
    * the same rate_limit_event usually arrives both ways.
    */
-  private persistWindows(conn: RunnerConn, u: Usage): void {
+  private persistWindows(conn: RunnerConn, u: Usage, account = conn.entry.account): void {
     if (!u?.windows || !Number.isFinite(u.at)) return;
-    if (Math.abs(this.store.lastRateLimitTs(conn.entry.account) - u.at) < 60_000 || this.store.lastRateLimitTs(conn.entry.account) >= u.at) return;
-    this.store.addRateLimit({ runner: conn.entry.id, account: conn.entry.account, session_id: null, ts: u.at, info: { status: 'snapshot' }, windows: u.windows });
+    if (Math.abs(this.store.lastRateLimitTs(account) - u.at) < 60_000 || this.store.lastRateLimitTs(account) >= u.at) return;
+    this.store.addRateLimit({ runner: conn.entry.id, account, session_id: null, ts: u.at, info: { status: 'snapshot' }, windows: u.windows });
   }
 
   /** Live meters to every phone looking at one of these sessions. */
@@ -621,8 +648,23 @@ export class ClaudeHub {
       }
       case 'usage': {
         if (!conn.hello || !f.windows || typeof f.windows !== 'object') return;
-        this.usage.set(conn.entry.id, { windows: f.windows, at: Number(f.at) || Date.now() });
-        this.persistWindows(conn, this.usage.get(conn.entry.id)!);
+        // Keyed by the ACCOUNT the frame names (default when an older runner
+        // names none), and only one this runner is configured for.
+        const account = typeof f.account === 'string' ? f.account : conn.entry.account;
+        if (!conn.entry.accounts.includes(account)) { this.deps.log(`claude: usage frame from ${conn.entry.id} for account ${account.slice(0, 40)}, which it is not configured for; ignored`); return; }
+        const u = { windows: f.windows, at: Number(f.at) || Date.now() };
+        this.usage.set(account, u);
+        this.persistWindows(conn, u, account);
+        return this.broadcastOverview();
+      }
+      case 'accounts': {
+        // The runner's account summary changed (a reading, a fault, Devon's Auto/pin).
+        if (!conn.hello) return;
+        const a = this.checkAccounts(conn, f);
+        if (!a.ok) { this.deps.log(`claude: accounts frame from ${conn.entry.id} refused: ${a.why}`); return; }
+        conn.hello.accounts = a.summary;
+        const last = this.lastHello.get(conn.entry.id);
+        if (last) last.accounts = a.summary;
         return this.broadcastOverview();
       }
       case 'scan': {
@@ -631,7 +673,7 @@ export class ClaudeHub {
         // phone watching a touched session gets a fresh meter.
         if (!conn.hello) return;
         let touched = new Set<string>();
-        try { touched = this.useStore.ingestScan(conn.entry.id, conn.entry.account, f); } catch (e) { this.deps.log(`claude: scan frame from ${conn.entry.id} not stored: ${(e as Error).message}`); return; }
+        try { touched = this.useStore.ingestScan(conn.entry.id, conn.entry.account, f, (sid) => this.store.get(sid)?.account ?? null); } catch (e) { this.deps.log(`claude: scan frame from ${conn.entry.id} not stored: ${(e as Error).message}`); return; }
         this.ack(conn, f.id);
         this.pushMeters(touched);
         return;
@@ -702,8 +744,11 @@ export class ClaudeHub {
     if (root.id !== (parent.root_id ?? parent.id)) throw new Error('root does not match the parent\'s team');
     const role: TeamRole = f.role === 'manager' || f.role === 'deploy' ? f.role : 'worker';
     const j = (v: unknown, n: number) => (v == null ? null : JSON.stringify(v).slice(0, n));
+    // A worker may run on another of this runner's accounts (runner/src/accounts.mjs).
+    const account = typeof f.account === 'string' ? f.account : conn.entry.account;
+    if (!conn.entry.accounts.includes(account)) throw new Error(`account ${account.slice(0, 40)} is not one ${conn.entry.id} is configured for`);
     this.store.create({
-      id: sid, runner: conn.entry.id, account: conn.entry.account, machine: parent.machine, project: parent.project,
+      id: sid, runner: conn.entry.id, account, machine: parent.machine, project: parent.project,
       cwd: String(f.cwd ?? parent.cwd).slice(0, 1000), title: String(f.title ?? 'Worker').slice(0, 120), status: 'starting',
       mode: 'bypassPermissions', model: f.model ? String(f.model).slice(0, 80) : null, owner: parent.owner,
       created_at: now, last_activity: now, fault: null, detail: null, tokens_in: 0, tokens_out: 0, origin: 'casa', api_key_source: null, archived: 0,
@@ -711,8 +756,48 @@ export class ClaudeHub {
       task: f.task ? String(f.task).slice(0, 8000) : null, scope: j(f.scope, 4000), branch: f.branch ? String(f.branch).slice(0, 200) : null,
       worktree: f.worktree ? String(f.worktree).slice(0, 1000) : null, model_reason: f.model_reason ? String(f.model_reason).slice(0, 300) : null,
       budget: j(f.budget, 500), team_state: 'working',
+      account_reason: f.account_reason ? String(f.account_reason).slice(0, 300) : null,
     });
     this.broadcastOverview();
+  }
+
+  /** A runner's account summary, checked against what casa allows it. Never trusts a name it was not configured with. */
+  checkAccounts(conn: RunnerConn, a: any): { ok: true; summary: AccountsSummary } | { ok: false; why: string } {
+    if (!a || !Array.isArray(a.accounts)) return { ok: false, why: 'no account list' };
+    const names = a.accounts.map((x: any) => String(x?.name ?? ''));
+    const stray = names.filter((n: string) => !conn.entry.accounts.includes(n));
+    if (stray.length) return { ok: false, why: `it has accounts casa does not allow for ${conn.entry.id}: ${stray.join(', ').slice(0, 80)} (add them to CASA_CLAUDE_RUNNERS as ${conn.entry.id}:${[conn.entry.account, ...stray].join('+')}:<sha256>)` };
+    if (a.default !== conn.entry.account) return { ok: false, why: `its default account is ${String(a.default).slice(0, 40)}, configured ${conn.entry.account}` };
+    const u = (x: any): Usage | null => (x && typeof x.windows === 'object' && Number.isFinite(x.at) ? { windows: x.windows, at: x.at } : null);
+    return {
+      ok: true,
+      summary: {
+        mode: a.mode === 'auto' || names.includes(a.mode) ? String(a.mode) : 'auto',
+        default: conn.entry.account,
+        accounts: a.accounts.map((x: any) => ({
+          name: String(x.name), default: x.name === conn.entry.account, token: String(x.token ?? '').slice(0, 200), usage: u(x.usage), checked: !!x.checked,
+          fault: x.fault ? { code: String(x.fault.code).slice(0, 40), detail: String(x.fault.detail).slice(0, 300), at: Number(x.fault.at) || 0 } : null,
+        })),
+      },
+    };
+  }
+
+  /** Devon's Auto / <account> for NEW workers on one runner. */
+  async setWorkerAccount(runnerId: string, mode: string): Promise<AccountsSummary> {
+    const en = this.entries.find((e) => e.id === runnerId);
+    if (!en) throw new Error('unknown runner');
+    if (mode !== 'auto' && !en.accounts.includes(mode)) throw new Error(`unknown account ${mode.slice(0, 40)}`);
+    const conn = this.runners.get(runnerId);
+    if (!conn?.hello) throw new Error(`${runnerId} is offline`);
+    if (!(conn.hello.features ?? []).includes('accounts1')) throw new Error(`${runnerId}'s runner predates several accounts; update it first`);
+    const res = await this.request(runnerId, 'worker_account', { mode });
+    const a = this.checkAccounts(conn, res);
+    if (!a.ok) throw new Error(a.why);
+    conn.hello.accounts = a.summary;
+    const last = this.lastHello.get(runnerId);
+    if (last) last.accounts = a.summary;
+    this.broadcastOverview();
+    return a.summary;
   }
 
   /** What a top manager's runner must be told at every start and resume. */
@@ -735,16 +820,23 @@ export class ClaudeHub {
     }
     // The runner proves WHO it is with its secret; it does not get to say
     // which account it speaks for. That is pinned in casa's config.
-    if (h.runner !== conn.entry.id || h.account !== conn.entry.account) {
-      const why = h.runner !== conn.entry.id ? `hello names runner ${h.runner}` : `hello claims account ${h.account}, configured ${conn.entry.account}`;
+    const acc = h.accounts ? this.checkAccounts(conn, h.accounts) : null;
+    if (h.runner !== conn.entry.id || h.account !== conn.entry.account || (acc && !acc.ok)) {
+      const why = h.runner !== conn.entry.id ? `hello names runner ${h.runner}` : h.account !== conn.entry.account ? `hello claims account ${h.account}, configured ${conn.entry.account}` : `hello refused: ${(acc as { why: string }).why}`;
       this.noteRejected(conn.entry.id, why, conn.ip);
       conn.ws.send(JSON.stringify({ type: 'reject', reason: why }));
       conn.ws.close(4003, 'rejected');
       return;
     }
+    if (acc?.ok) h.accounts = acc.summary;
     conn.hello = h;
     this.lastHello.set(conn.entry.id, { ...h, seen: Date.now() });
-    if (h.usage?.windows) { this.usage.set(conn.entry.id, h.usage); this.persistWindows(conn, h.usage); }
+    if (h.usage?.windows) { this.usage.set(conn.entry.account, h.usage); this.persistWindows(conn, h.usage); }
+    // Every other account's last reading rides the summary: a casa restart shows them at once.
+    for (const a of acc?.ok ? acc.summary.accounts : []) {
+      if (a.default || !a.usage) continue;
+      if ((this.usage.get(a.name)?.at ?? 0) < a.usage.at) { this.usage.set(a.name, a.usage); this.persistWindows(conn, a.usage, a.name); }
+    }
     this.reconcile(conn.entry.id, h.live ?? []);
     // `features` lets a runner tell what this casa can store, so a newer
     // runner never sends a kind an older casa would silently drop.
@@ -849,7 +941,7 @@ export class ClaudeHub {
       patch.model = (e.model as string) ?? null;
     } else if (k === 'limit') {
       this.store.addRateLimit({ runner: row.runner, account: row.account, session_id: row.id, ts, info: (e.info ?? {}) as Record<string, any>, windows: (e.windows ?? null) as Record<string, any> | null });
-      if (e.windows) this.usage.set(row.runner, { windows: e.windows as Usage['windows'], at: ts });
+      if (e.windows) this.usage.set(row.account, { windows: e.windows as Usage['windows'], at: ts });
     } else if (k === 'turn') {
       const u = (e.usage ?? {}) as Record<string, number>;
       this.store.addTurn(row, ts, e as Record<string, any>);
@@ -945,7 +1037,15 @@ export class ClaudeHub {
         since: c?.since ?? null, last_seen: (this.lastHello.get(en.id)?.seen) ?? null,
         projects: h?.projects ?? [], models: h?.models ?? [], commands: h?.commands ?? [],
         fault: h?.fault ?? null, features: h?.features ?? [], default_mode: this.defaultModeFor(en.id),
-        usage: this.usage.get(en.id) ?? null,
+        usage: this.usage.get(en.account) ?? null,
+        // Every account workers may use here (the default first), and Devon's
+        // Auto / <account> choice. A runner that predates accounts1 shows its
+        // configured accounts with what casa itself knows.
+        worker_account: h?.accounts?.mode ?? 'auto',
+        accounts: en.accounts.map((name) => {
+          const s = h?.accounts?.accounts.find((x) => x.name === name);
+          return { name, default: name === en.account, token: s?.token ?? null, checked: s?.checked ?? null, fault: s?.fault ?? null, usage: this.usage.get(name) ?? s?.usage ?? null };
+        }),
       };
     });
   }
@@ -956,7 +1056,11 @@ export class ClaudeHub {
     const now = Date.now();
     const settings = this.useStore.settings();
     return {
-      runners: this.runnerList().map((r) => ({ ...r, limits: windowsOf(this.store.rateLimitSnaps(r.account, now - 8 * 86_400_000), now, settings) })),
+      runners: this.runnerList().map((r) => ({
+        ...r,
+        limits: windowsOf(this.store.rateLimitSnaps(r.account, now - 8 * 86_400_000), now, settings),
+        accounts: r.accounts.map((a) => ({ ...a, limits: windowsOf(this.store.rateLimitSnaps(a.name, now - 8 * 86_400_000), now, settings) })),
+      })),
       sessions: this.store.list(),
       projects: this.store.allProjectSettings(),
       rejected: this.rejected.slice(0, 5),
