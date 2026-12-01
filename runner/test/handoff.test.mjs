@@ -291,3 +291,34 @@ test('external_list pages through EVERY transcript; owned and archived ids take 
   // An older casa (no `page`) still gets a plain array.
   assert.ok(Array.isArray((await h.req('external_list', { owned: [] })).data));
 });
+
+test('external_list tags each transcript: headless (entrypoint sdk-*), entrypoint, continued_from; unreadable stays unknown', async () => {
+  const { mkdirSync: mk, writeFileSync: wf } = await import('node:fs');
+  const { projectDirName, parseHead } = await import('../src/external.mjs');
+  const h = setup();
+  const old = Date.now() - 3_600_000;
+  const ids = { cli: 'aaaaaaaa-0000-4000-8000-000000000001', p: 'bbbbbbbb-0000-4000-8000-000000000002', cont: 'cccccccc-0000-4000-8000-000000000003', gone: 'dddddddd-0000-4000-8000-000000000004' };
+  const dir = join(h.repo, '..', 'cfg', 'projects', projectDirName(h.repo));
+  mk(dir, { recursive: true });
+  const rec = (o) => `${JSON.stringify(o)}\n`;
+  wf(join(dir, `${ids.cli}.jsonl`), rec({ type: 'mode', mode: 'default' }) + rec({ type: 'user', entrypoint: 'cli', message: { content: 'hello from a terminal' } }));
+  wf(join(dir, `${ids.p}.jsonl`), rec({ type: 'queue-operation' }) + rec({ type: 'user', entrypoint: 'sdk-cli', message: { content: 'Reply with exactly: ok' } }));
+  wf(join(dir, `${ids.cont}.jsonl`), rec({ type: 'user', entrypoint: 'cli', message: { content: [{ type: 'text', text: `[Hand off] You are continuing work from an earlier session, "Casa" (${ids.cli.slice(0, 8)} on HomeLab), which Devon handed off to you.` }] } }));
+  h.sdk.listSessions = async () => [ids.cli, ids.p, ids.cont, ids.gone].map((id, i) => ({ sessionId: id, summary: id.slice(0, 4), lastModified: old - i, cwd: h.repo }));
+  const out = (await h.req('external_list', { owned: [], page: true })).data.sessions;
+  const by = Object.fromEntries(out.map((s) => [s.id, s]));
+  assert.deepEqual([by[ids.cli].headless, by[ids.cli].entrypoint, by[ids.cli].continued_from], [false, 'cli', null]);
+  assert.deepEqual([by[ids.p].headless, by[ids.p].entrypoint], [true, 'sdk-cli']);
+  assert.equal(by[ids.cont].continued_from, ids.cli, 'the hand-off prompt names its source by 8-char prefix');
+  assert.deepEqual([by[ids.gone].headless, by[ids.gone].entrypoint], [null, null], 'no file: unknown, not "interactive"');
+  // The cut last line of a long head is ignored, not misparsed.
+  assert.equal(parseHead('{"type":"user","entrypoint":"cli","message":{"content":"x"}}\n{"type":"us').entrypoint, 'cli');
+  assert.equal(parseHead('{"type":"user","entrypoint":"cli"').entrypoint, null);
+});
+
+test('external_info gives title and cwd for ids casa holds no body for; unknown ids are absent', async () => {
+  const h = setup();
+  h.sdk.getSessionInfo = async (id) => (id === 'known' ? { sessionId: 'known', summary: 'A chat', cwd: '/p', lastModified: 5 } : undefined);
+  const r = (await h.req('external_info', { items: [{ id: 'known' }, { id: 'nope' }] })).data;
+  assert.deepEqual(r.items, [{ id: 'known', title: 'A chat', cwd: '/p', last: 5 }]);
+});

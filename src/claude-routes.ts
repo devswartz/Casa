@@ -93,6 +93,23 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
     return reply.code(502).send({ error: 'runner_error', detail: (err as Error).message });
   };
 
+  /**
+   * Hidden rows archived with no body have no title or cwd, so the Archived list
+   * shows bare ids. Ask the machine that holds the transcript, once per call,
+   * best-effort: an offline runner or an unknown id leaves the row as it was.
+   */
+  const backfillHidden = async (only?: string) => {
+    const rows = hub!.handoff.store.untitled(only);
+    const byRunner = new Map<string, { id: string; cwd?: string }[]>();
+    for (const r of rows) byRunner.set(r.runner, [...(byRunner.get(r.runner) ?? []), { id: r.tid, ...(r.cwd ? { cwd: r.cwd } : {}) }]);
+    await Promise.all([...byRunner].map(async ([runner, items]) => {
+      try {
+        const res = await hub!.request<{ items?: { id: string; title?: string; cwd?: string | null }[] }>(runner, 'external_info', { items: items.slice(0, 100) }, 8_000);
+        for (const it of res?.items ?? []) if (it?.id && it.title) hub!.handoff.store.fillHidden(runner, it.id, String(it.title).slice(0, 120), it.cwd ? String(it.cwd).slice(0, 1000) : null);
+      } catch { /* offline, or a runner that predates external_info */ }
+    }));
+  };
+
   const session = (req: any, reply: any): SessionRow | null => {
     const id = String(req.params.id ?? '');
     const row = UUID.test(id) ? hub!.store.get(id) : null;
@@ -523,6 +540,7 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
   /** The Archived filter: casa's archived sessions and the terminal sessions casa has hidden. */
   app.get('/api/v1/claude/archived', async (req, reply) => {
     if (!gate(req, reply)) return;
+    await backfillHidden();
     const title = (id: string | null) => (id ? hub!.store.get(id)?.title ?? null : null);
     return {
       sessions: hub!.store.archivedList().map((s) => ({ ...s, moved_title: title(s.moved_to), members: treeOf(hub!.store.db, s).length - 1 })),
@@ -541,11 +559,75 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
     const { runner, id } = req.params;
     if (!UUID.test(id) || !hub!.entries.some((e) => e.id === runner)) return notFound(reply);
     const on = req.body?.archived !== false;
+    // A row with no title is unreadable in the Archived list: refuse it here.
+    if (on && !String(req.body?.title ?? '').trim()) return reply.code(400).send({ error: 'title_required', detail: 'archive a terminal session with its title (and cwd), so the Archived list can name it' });
     log(p, req, id, { runner, archived: on });
-    if (on) hub!.handoff.store.hide({ runner, tid: id, by: p.user, title: req.body?.title ? String(req.body.title).slice(0, 120) : null, cwd: req.body?.cwd ? String(req.body.cwd).slice(0, 1000) : null });
+    if (on) hub!.handoff.store.hide({ runner, tid: id, by: p.user, title: String(req.body!.title).trim().slice(0, 120), cwd: req.body?.cwd ? String(req.body.cwd).slice(0, 1000) : null });
     else hub!.handoff.store.unhide(runner, id);
     hub!.broadcastOverview();
     return { ok: true, archived: on };
+  });
+
+  /** Archive many terminal sessions in one call: `items` carry the id, title and cwd the list row showed. */
+  app.post<{ Params: { runner: string }; Body: { items?: { id?: string; title?: string; cwd?: string }[] } }>('/api/v1/claude/external/:runner/archive-many', async (req, reply) => {
+    const p = gate(req, reply);
+    if (!p) return;
+    const { runner } = req.params;
+    if (!hub!.entries.some((e) => e.id === runner)) return notFound(reply);
+    const items = Array.isArray(req.body?.items) ? req.body!.items!.slice(0, 500) : [];
+    if (!items.length) return reply.code(400).send({ error: 'items_required' });
+    const ok: string[] = [];
+    const rejected: string[] = [];
+    for (const it of items) {
+      const id = String(it?.id ?? '');
+      const title = String(it?.title ?? '').trim();
+      if (!UUID.test(id) || !title) { rejected.push(id.slice(0, 8)); continue; }
+      hub!.handoff.store.hide({ runner, tid: id, by: p.user, title: title.slice(0, 120), cwd: it?.cwd ? String(it.cwd).slice(0, 1000) : null });
+      ok.push(id);
+    }
+    log(p, req, `${runner}/archive-many`, { runner, archived: ok.length, rejected: rejected.length });
+    hub!.broadcastOverview();
+    return { ok: true, archived: ok.length, rejected, ids: ok };
+  });
+
+  /**
+   * "Archive everything older than…" for one machine. Mirrors a clean-up Devon
+   * did in the Claude app (casa cannot read that flag). Live sessions and those
+   * written after `before` stay; `headless` limits it to scripts and probes;
+   * `dry` only counts.
+   */
+  app.post<{ Params: { runner: string }; Body: { before?: number | string; headless?: boolean; dry?: boolean } }>('/api/v1/claude/external/:runner/archive-before', async (req, reply) => {
+    const p = gate(req, reply);
+    if (!p) return;
+    const { runner } = req.params;
+    if (!hub!.entries.some((e) => e.id === runner)) return notFound(reply);
+    const raw = req.body?.before;
+    const before = typeof raw === 'number' ? raw : Date.parse(String(raw ?? ''));
+    if (!Number.isFinite(before) || before <= 0 || before > Date.now() + 86_400_000) return reply.code(400).send({ error: 'bad_before', detail: '`before` must be a time (ms or ISO) no later than now' });
+    try {
+      const hiddenIds = hub!.handoff.store.hidden(runner).map((h) => h.tid);
+      const hidden = new Set(hiddenIds);
+      const picked: any[] = [];
+      let skippedLive = 0;
+      for (let offset = 0; offset < 5000; offset += 500) {
+        const r = await hub!.request<any>(runner, 'external_list', { owned: [...hub!.store.ids(), ...deletedIds(hub!.store.db)], hidden: hiddenIds, page: true, offset, limit: 500 }, 30_000);
+        if (Array.isArray(r)) return reply.code(502).send({ error: 'runner_too_old', detail: 'this runner cannot page its sessions; update it first' });
+        for (const x of r.sessions ?? []) {
+          if (!x?.id || hidden.has(x.id) || !UUID.test(x.id) || typeof x.last !== 'number' || x.last >= before) continue;
+          if (x.live) { skippedLive++; continue; }
+          if (req.body?.headless && x.headless !== true) continue;
+          picked.push(x);
+        }
+        if (!r.older) break;
+      }
+      const dry = req.body?.dry === true;
+      log(p, req, `${runner}/archive-before`, { runner, before: new Date(before).toISOString(), headless: !!req.body?.headless, dry, count: picked.length });
+      if (!dry) {
+        for (const x of picked) hub!.handoff.store.hide({ runner, tid: x.id, by: p.user, title: String(x.title ?? '(untitled)').slice(0, 120), cwd: x.cwd ? String(x.cwd).slice(0, 1000) : null });
+        if (picked.length) hub!.broadcastOverview();
+      }
+      return { ok: true, dry, archived: dry ? 0 : picked.length, would_archive: picked.length, skipped_live: skippedLive };
+    } catch (err) { return fail(reply, err); }
   });
 
   // ----------------------------------------------------------------- usage ---
@@ -606,6 +688,7 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
     const offset = Math.max(0, Number(req.query.offset) || 0);
     const limit = Math.min(200, Math.max(1, Number(req.query.limit) || 60));
     try {
+      if (offset === 0 && hub!.handoff.store.untitled(runner).length) void backfillHidden(runner);
       const hiddenIds = hub!.handoff.store.hidden(runner).map((h) => h.tid);
       const hidden = new Set(hiddenIds);
       const r = await hub!.request<any>(runner, 'external_list', { owned: [...hub!.store.ids(), ...deletedIds(hub!.store.db)], hidden: hiddenIds, page: true, offset, limit }, 20_000);

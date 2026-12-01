@@ -10,7 +10,7 @@ import { basename, join } from 'node:path';
 import { homedir } from 'node:os';
 import { buildSdkEnv, checkAccount, checkInit } from './safety.mjs';
 import { MODES, RunnerSession } from './session.mjs';
-import { classify, liveRegistry } from './external.mjs';
+import { classify, liveRegistry, tagTranscripts } from './external.mjs';
 import { normalizeStored } from './normalize.mjs';
 import { withinProjects } from './config.mjs';
 import { MANAGER_MODE, Team } from './team.mjs';
@@ -488,10 +488,27 @@ export class Runner {
         }
         const uniq = [...new Map(infos.map((s) => [s.sessionId, s])).values()];
         const all = classify(uniq, await liveRegistry(this.configDir), owned);
-        if (a.page === undefined) return all.slice(0, Math.min(500, Number(a.limit) || 60));
+        // headless / entrypoint / continued_from are read from the transcript's
+        // head, for the page being returned only (a few KB each, cached).
+        const known = uniq.map((s) => s.sessionId);
+        if (a.page === undefined) return await tagTranscripts(all.slice(0, Math.min(500, Number(a.limit) || 60)), known, this.configDir);
         const limit = Math.min(500, Math.max(1, Number(a.limit) || 60));
         const offset = Math.max(0, Number(a.offset) || 0);
-        return { sessions: all.slice(offset, offset + limit), total: all.length, offset, older: offset + limit < all.length };
+        return { sessions: await tagTranscripts(all.slice(offset, offset + limit), known, this.configDir), total: all.length, offset, older: offset + limit < all.length };
+      }
+      case 'external_info': {
+        // Title and cwd for transcripts casa holds only an id for (rows archived
+        // without a body). Unknown ids are simply absent from the answer.
+        const out = [];
+        for (const e of (Array.isArray(a.items) ? a.items : []).slice(0, 100)) {
+          const id = String(e?.id ?? '');
+          if (!id) continue;
+          try {
+            const info = await this.o.sdk.getSessionInfo?.(id, e.cwd ? { dir: e.cwd } : undefined);
+            if (info?.sessionId) out.push({ id, title: String(info.customTitle || info.summary || info.firstPrompt || '(untitled)').slice(0, 120), cwd: info.cwd ?? null, last: info.lastModified ?? null });
+          } catch { /* not on this machine */ }
+        }
+        return { items: out };
       }
       case 'external_read': {
         const msgs = await this.o.sdk.getSessionMessages(a.id, a.cwd ? { dir: a.cwd } : undefined);
