@@ -75,7 +75,7 @@ test('heatmap and curve are safe on empty input', () => {
   assert.match(curveSvg([]), /<svg/);
 });
 
-// ----------------------------------------------- the list header's machine chips ---
+// ----------------------------------------------- the list header's account chips ---
 const win = (o) => ({ util: 0.5, as_of: NOW - 60_000, resets: Math.round(NOW / 1000) + 3600, forecast: { tone: 'neutral', judged: true, runout: null, early: -0.1, early_ms: -1 }, ...o });
 
 test('header window: a fresh snapshot shows its number, ungreyed', () => {
@@ -129,10 +129,19 @@ test('header window: the colour is the server forecast; neutral, amber and red, 
   assert.equal(span(40 * 60_000), '40 min');
 });
 
-test('the machine indicator and popover carry both windows; no limits keeps the old line', () => {
-  const ov = { runners: [{ id: 'ct105', account: 'personal', online: true, machine: 'HomeLab', limits: { five_hour: win({ util: 0.12 }), seven_day: win({ util: 0.75 }) } }], sessions: [] };
-  const ind = indicatorHtml(ov, 'ct105', {}, NOW);
-  assert.match(ind, /<span class="cname">HomeLab<\/span><span class="cuse">/);
+test('the account chip and its popover carry both windows', () => {
+  const limits = { five_hour: win({ util: 0.12 }), seven_day: win({ util: 0.75 }) };
+  const ov = { runners: [{ id: 'ct105', account: 'personal', online: true, machine: 'HomeLab', limits }], sessions: [],
+    accounts: [{ name: 'personal', limits, as_of: NOW - 60_000, from: 'HomeLab', online: true, problems: [], machines: [{ runner: 'ct105', machine: 'HomeLab', online: true, default: true, multi: false }] }] };
+  const ind = indicatorHtml(ov, 'acct:personal', {}, NOW);
+  assert.match(ind, /<span class="cname">Personal<\/span><span class="cuse">/);
   assert.match(ind, /<dt>5-hour<\/dt><dd><b class="cpv neutral">12%<\/b> · resets /);
   assert.match(ind, /<dt>7-day<\/dt>/);
+});
+
+test('header window: the account chip passes its own stale threshold (30 min), not the 15-min default', () => {
+  const w = win({ as_of: NOW - 20 * 60_000 });
+  assert.equal(windowView(w, NOW).stale, true);
+  assert.equal(windowView(w, NOW, 30 * 60_000).stale, false);
+  assert.doesNotMatch(chipUsageHtml({ five_hour: w, seven_day: w }, NOW, 30 * 60_000), /stale/);
 });

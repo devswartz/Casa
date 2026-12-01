@@ -36,9 +36,10 @@ import type { Principal } from './auth.js';
 import type { Push } from './push.js';
 import type { Audit } from './audit.js';
 import { signedPath } from './sign.js';
-import { UsageService, UsageStore, windowsOf } from './usage.js';
+import { UsageService, UsageStore } from './usage.js';
 import { Handoffs, type HandoffTimeouts } from './handoff.js';
 import { deletedIds, migrateArchive, withHiddenProjects } from './claude-archive.js';
+import { accountsView, ACCOUNT_STALE_MS } from './account-view.js';
 
 // ------------------------------------------------------------ runner auth ---
 
@@ -306,8 +307,8 @@ export class ClaudeStore {
   }
 
   /** Utilization snapshots for one account, oldest first (the burn rate's input). */
-  rateLimitSnaps(account: string, since: number): { ts: number; five_hour_util: number | null; five_hour_resets: number | null; seven_day_util: number | null; seven_day_resets: number | null }[] {
-    return this.db.prepare(`SELECT ts, five_hour_util, five_hour_resets, seven_day_util, seven_day_resets FROM claude_ratelimits
+  rateLimitSnaps(account: string, since: number): { ts: number; runner: string | null; five_hour_util: number | null; five_hour_resets: number | null; seven_day_util: number | null; seven_day_resets: number | null }[] {
+    return this.db.prepare(`SELECT ts, runner, five_hour_util, five_hour_resets, seven_day_util, seven_day_resets FROM claude_ratelimits
       WHERE account = ? AND ts >= ? ORDER BY ts`).all(account, since) as any[];
   }
 
@@ -1058,12 +1059,19 @@ export class ClaudeHub {
     // view uses, so the list header refreshes them with everything else.
     const now = Date.now();
     const settings = this.useStore.settings();
+    const runners = this.runnerList();
+    // One entry per SUBSCRIPTION: the freshest reading across every runner
+    // that uses it (src/account-view.ts). The header's chips are these.
+    const accounts = accountsView(runners, (name) => this.store.rateLimitSnaps(name, now - 8 * 86_400_000), now, settings);
+    const limitsOf = (name: string) => accounts.find((a) => a.name === name)?.limits ?? null;
     return withHiddenProjects(this.store.db, {
-      runners: this.runnerList().map((r) => ({
+      runners: runners.map((r) => ({
         ...r,
-        limits: windowsOf(this.store.rateLimitSnaps(r.account, now - 8 * 86_400_000), now, settings),
-        accounts: r.accounts.map((a) => ({ ...a, limits: windowsOf(this.store.rateLimitSnaps(a.name, now - 8 * 86_400_000), now, settings) })),
+        limits: limitsOf(r.account),
+        accounts: r.accounts.map((a) => ({ ...a, limits: limitsOf(a.name) })),
       })),
+      accounts,
+      account_stale_ms: ACCOUNT_STALE_MS,
       sessions: this.store.list(),
       projects: this.store.allProjectSettings(),
       rejected: this.rejected.slice(0, 5),

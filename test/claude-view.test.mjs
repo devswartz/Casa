@@ -220,7 +220,7 @@ test('live vs resumable: a live pid or a write in the last 2 min is watch-only; 
   assert.match(head, /<b>busy<\/b><s>home · HomeLab<\/s>.*In terminal/);
 });
 
-test('the indicator: a dot and a machine name per runner, its state, and a popover with the details', () => {
+test('the indicator: one compact machines chip (a dot per machine), and a popover with each machine\'s details', () => {
   const ov = { runners: [HL, WP, { ...HL, id: 'x', machine: 'Broken', fault: { code: 'api_key_in_use', detail: 'apiKeySource=ANTHROPIC_API_KEY' } }],
     sessions: [], rejected: [{ at: NOW - 60_000, claimed: 'workpc', reason: 'bad secret' }, { at: NOW, claimed: 'ghost', reason: 'unknown runner' }] };
   assert.equal(runnerState(HL, ov), 'on');
@@ -228,15 +228,18 @@ test('the indicator: a dot and a machine name per runner, its state, and a popov
   assert.equal(runnerState(WP, ov), 'bad', 'offline AND being refused: something is wrong, not just off');
   assert.equal(runnerState(ov.runners[2], ov), 'bad');
   const ind = indicatorHtml(ov, null, {}, NOW);
-  assert.match(ind, /class="cdot on" data-runner="ct105" aria-expanded="false" aria-label="HomeLab: Online"><i><\/i><span class="cname">HomeLab</);
-  assert.match(ind, /class="cdot bad" data-runner="workpc"[^>]*><i><\/i><span class="cname">Work PC</);
+  assert.match(ind, /class="cdot cmach bad" data-pop="machines" aria-expanded="false" aria-label="Machines, 2 of 3 online. HomeLab: Online, Work PC: Needs a look, Broken: Needs a look"/);
+  assert.match(ind, /<i class="cmd on"><\/i><i class="cmd bad"><\/i><i class="cmd bad"><\/i><span class="cname">2\/3<\/span>/);
+  assert.doesNotMatch(ind, /cname">(HomeLab|Work PC)/, 'machine names do not dominate the header');
   assert.doesNotMatch(ind, /cpop/, 'closed until tapped');
-  assert.doesNotMatch(ind, /personal|work</, 'no account in the indicator itself');
+  assert.match(indicatorHtml({ runners: [HL] }, null, {}, NOW), /cmach on"[^]*cname">Online</);
+  assert.match(indicatorHtml({ runners: [WP] }, null, {}, NOW), /cmach off"[^]*cname">Offline</);
 
-  const pop = indicatorHtml(ov, 'ct105', {}, NOW);
-  assert.match(pop, /data-runner="ct105" aria-expanded="true"/);
+  const pop = indicatorHtml(ov, 'machines', {}, NOW);
+  assert.match(pop, /data-pop="machines" aria-expanded="true"/);
+  assert.match(pop, /class="cpop cpops"[^]*<b>HomeLab<\/b>[^]*<b>Work PC<\/b>[^]*<b>Broken<\/b>/);
   assert.match(pop, /Online since/);
-  assert.match(pop, /<dt>Account<\/dt><dd>personal<\/dd>/);
+  assert.match(pop, /<dt>Account<\/dt><dd>Personal<\/dd>/);
   assert.match(pop, /<dt>Projects<\/dt><dd>home, thymble<\/dd>/);
   assert.match(pop, /<dt>Last error<\/dt><dd>None<\/dd>/);
   assert.match(popoverHtml(WP, ov, {}, NOW), /Offline · last seen 10m ago[^]*Refused a connection: bad secret/);
@@ -314,7 +317,7 @@ test('app.js keeps the collapsed set, the filter and the popover across repaints
   assert.match(app, /const USAGE_BUTTON = `<button class="cusagebtn" data-usage type="button" aria-label="Usage and efficiency"/);
   assert.match(app, /t\.closest\('\[data-group\]'\)/);
   assert.match(app, /setAttribute\('aria-expanded', String\(open\)\)/);
-  assert.match(app, /t\.closest\('\[data-runner\]'\)/);
+  assert.match(app, /t\.closest\('\[data-pop\]'\)/);
   assert.match(app, /t\.closest\('\[data-filter\]'\)/);
   // Belt and braces: even if the composer were enabled, only a resumable session is sent to.
   assert.match(app, /if \(extViewState\(CL\.extView\.x, true\) !== 'resumable'\) return;/);

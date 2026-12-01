@@ -1468,7 +1468,7 @@ const CL = {
   ext: {}, extView: null, extPoll: 0, extTick: 0,
   form: {}, sending: false,
   closed: {}, // list groups the viewer collapsed, by key; outlives every repaint
-  ui: { filter: claudeFilterSaved(), pop: null, teams: {} }, // All / Started in casa, the open machine popover, unfolded teams
+  ui: { filter: claudeFilterSaved(), pop: null, teams: {} }, // All / Started in casa, the open account/machines popover, unfolded teams
   team: null, teamOpen: claudeTeamOpenSaved(), teamTimer: 0, teamDefs: null, teamSaved: null, // the open session's team panel
   follow: null, listY: null, sideY: 0, // see claude-scroll.js / claude-nav.js
 };
@@ -1974,10 +1974,10 @@ function claudeWire(el) {
   el.onclick = async (ev) => {
     const t = ev.target;
     if (t.closest('[data-back]')) { goBack(CLNAV); return; }
-    const dot = t.closest('[data-runner]');
+    const dot = t.closest('[data-pop]');
     if (dot || (CL.ui.pop && !t.closest('.cpop'))) {
-      // The machine popover: its dot toggles it, a tap anywhere else closes it.
-      CL.ui.pop = dot && CL.ui.pop !== dot.dataset.runner ? dot.dataset.runner : null;
+      // An account's or the machines' popover: its chip toggles it, a tap anywhere else closes it.
+      CL.ui.pop = dot && CL.ui.pop !== dot.dataset.pop ? dot.dataset.pop : null;
       claudeRepaintLists();
       if (dot) return;
     }

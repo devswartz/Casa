@@ -194,17 +194,16 @@ test('page: the machine popover has the Auto/Personal/Work choice and each accou
   assert.match(pop, /New workers/);
   for (const o of ['auto', 'personal', 'work']) assert.match(pop, new RegExp(`data-wacct="${o}"`));
   assert.match(pop, /data-wacct="auto"[^>]*aria-pressed="true"/);
-  assert.match(pop, /Managers stay on personal/);
+  assert.match(pop, /Managers stay on Personal/);
   assert.match(pop, /has no usable token \(ENOENT\)/, 'a missing token is shown, not hidden');
-  assert.match(indicatorHtml({ runners: [r] }, null, {}, NOW), /class="cwa">Auto</);
-  assert.match(indicatorHtml({ runners: [runner({ worker_account: 'work' })] }, null, {}, NOW), /→ work/);
+  assert.doesNotMatch(pop, /5-hour|7-day/, 'windows live on the account chips, not the machine');
   // Offline or an old runner: the buttons are there but disabled.
   assert.match(workerAccountHtml(runner({ online: false })), /disabled/);
   // One account: no selector, the old Account row.
   const one = runner({ accounts: [runner().accounts[0]], limits: runner().accounts[0].limits });
   const p1 = popoverHtml(one, { runners: [one] }, {}, NOW);
   assert.doesNotMatch(p1, /data-wacct|New workers/);
-  assert.match(p1, /<dt>Account<\/dt><dd>personal<\/dd>/);
+  assert.match(p1, /<dt>Account<\/dt><dd>Personal<\/dd>/);
 });
 
 test('page: a worker chosen onto an account shows it and why; a one-account worker shows nothing new', () => {

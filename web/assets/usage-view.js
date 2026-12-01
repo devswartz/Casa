@@ -60,11 +60,11 @@ export const ago = (ms, now = Date.now()) => (now - ms < 60_000 ? 'just now' : `
  * `stale` greys the number. Judged against the viewer's clock, since the page
  * can sit open past a reset.
  */
-export function windowView(w, now = Date.now()) {
+export function windowView(w, now = Date.now(), staleMs = STALE_MS) {
   if (!w || w.util == null) return { state: 'none', text: '—', u: null, tone: 'neutral', stale: false };
   if (w.resets != null && w.resets * 1000 <= now) return { state: 'reset', text: '—', u: null, tone: 'neutral', stale: false };
   const u = w.util <= 1 ? w.util : w.util / 100;
-  return { state: 'ok', text: pct(u), u, tone: w.forecast?.tone || 'neutral', stale: w.as_of != null && now - w.as_of > STALE_MS };
+  return { state: 'ok', text: pct(u), u, tone: w.forecast?.tone || 'neutral', stale: w.as_of != null && now - w.as_of > staleMs };
 }
 
 /** The forecast in words: "On pace to run out Thu 2:10 PM, about 1 day 14 h before reset". */
@@ -78,27 +78,27 @@ export function forecastWords(w, now = Date.now()) {
   return f.early > 0 ? `On pace to run out ${dayTime(f.runout, now)}, about ${span(f.early_ms)} before reset` : 'On pace to last until reset';
 }
 
-/** The machine chip's numbers: "5h ▮ 12% 7d ▮ 75%". */
-export function chipUsageHtml(limits, now = Date.now()) {
+/** An account chip's numbers: "5h ▮ 12% 7d ▮ 75%". */
+export function chipUsageHtml(limits, now = Date.now(), staleMs = STALE_MS) {
   if (!limits) return '';
   const one = (label, w) => {
-    const v = windowView(w, now);
+    const v = windowView(w, now, staleMs);
     return `<span class="cw ${v.tone}${v.stale ? ' stale' : ''}" data-state="${v.state}"><s>${label}</s>${v.u != null ? `<i class="ubar"><i style="width:${Math.min(100, v.u * 100).toFixed(0)}%"></i></i>` : ''}<b>${v.text}</b></span>`;
   };
   return `<span class="cuse">${one('5h', limits.five_hour)}${one('7d', limits.seven_day)}</span>`;
 }
 
-/** The machine popover's rows: each window with its reset and forecast, then the snapshot's age. */
-export function popoverUsageRows(limits, now = Date.now()) {
+/** An account popover's rows: each window with its reset and forecast, then the snapshot's age. */
+export function popoverUsageRows(limits, now = Date.now(), staleMs = STALE_MS) {
   if (!limits) return [];
   const one = (w) => {
-    const v = windowView(w, now);
+    const v = windowView(w, now, staleMs);
     const head = v.state === 'ok' ? `<b class="cpv ${v.tone}${v.stale ? ' stale' : ''}">${v.text}</b>${w.resets ? ` · resets ${esc(dayTime(w.resets * 1000, now))}` : ''}` : '<b class="cpv">—</b>';
     return `${head}<br><s class="cfc">${esc(forecastWords(w, now))}</s>`;
   };
   const rows = [['5-hour', one(limits.five_hour)], ['7-day', one(limits.seven_day)]];
   const at = Math.max(limits.five_hour?.as_of ?? 0, limits.seven_day?.as_of ?? 0);
-  if (at) rows.push(['As of', `<span class="${now - at > STALE_MS ? 'cstale' : ''}">${esc(ago(at, now))}</span>`]);
+  if (at) rows.push(['As of', `<span class="${now - at > staleMs ? 'cstale' : ''}">${esc(ago(at, now))}</span>`]);
   return rows;
 }
 
@@ -122,7 +122,7 @@ function windowHtml(label, w, now) {
 
 export function accountCardHtml(a, now = Date.now()) {
   return `<section class="ucard uacct">
-    <h3><b>${esc(a.account)}</b><s>${esc(a.machines.join(', ') || 'no runner')}${a.online ? '' : ' · offline'}</s></h3>
+    <h3><b>${esc(String(a.account).charAt(0).toUpperCase() + String(a.account).slice(1))}</b><s>${a.machines.length ? `used by ${esc(a.machines.join(', '))}` : 'no runner'}${a.online ? '' : ' · offline'}</s></h3>
     <div class="uwins">${windowHtml('5-hour', a.five_hour, now)}${windowHtml('7-day', a.seven_day, now)}</div>
     <div class="ukv">${a.reported === false ? '<span class="uerr">No transcripts reported for this account yet</span>' : `<span>Weighted today <b>${wu(a.weighted_today)} wu</b></span><span>Last hour <b>${wu(a.weighted_last_hour)} wu</b></span><span>7 days <b>${wu(a.weighted_week)} wu</b></span>`}<span>Efficiency <b>${pct(a.efficiency?.score)}</b></span></div>
     ${src('Utilization: the subscription\'s own rate_limit_event snapshots (they arrive only while a casa session runs). Burn rate: the change between snapshots in the current window. Weighted use: transcripts.')}

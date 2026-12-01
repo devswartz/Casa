@@ -432,6 +432,25 @@ export function usageLine(u, now = Date.now()) {
   return esc(`${parts.join(' · ')} · as of ${when}`);
 }
 
+/**
+ * The session page's line: the windows of the account THIS session runs on
+ * ("Work · 5h 7% · 7d 74% · as of 2:14 PM"), not its machine's default.
+ */
+export function accountUsageLine(s, ov, now = Date.now()) {
+  const name = s?.account || runnerOf(ov, s?.runner)?.account;
+  const a = (ov?.accounts || []).find((x) => x.name === name);
+  if (!a?.limits || a.as_of == null) return '';
+  const w = (k) => a.limits[k]?.util;
+  const pct = (x) => `${Math.round(x <= 1 ? x * 100 : x)}%`;
+  const parts = [];
+  if (w('five_hour') != null) parts.push(`5h ${pct(w('five_hour'))}`);
+  if (w('seven_day') != null) parts.push(`7d ${pct(w('seven_day'))}`);
+  if (!parts.length) return '';
+  const at = new Date(a.as_of);
+  const when = now - a.as_of < 86_400_000 ? at.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : at.toLocaleDateString([], { month: 'short', day: 'numeric' });
+  return esc(`${accountLabel(name)} · ${parts.join(' · ')} · as of ${when}`);
+}
+
 // ------------------------------------------------------------------- pages ---
 const runnerOf = (ov, id) => (ov?.runners || []).find((r) => r.id === id) || null;
 
@@ -626,14 +645,13 @@ export function popoverHtml(r, ov, ext = {}, now = Date.now()) {
     : r.last_seen ? `Offline · last seen ${ago(r.last_seen, now)}` : 'Offline · not seen since casa started';
   const multi = multiAccount(r);
   const rows = [
-    ...(multi ? [] : [['Account', esc(r.account)]]),
+    ...(multi ? [] : [['Account', esc(capital(r.account))]]),
     ['Projects', (r.projects || []).length ? r.projects.map((p) => esc(p.name)).join(', ') : '—'],
   ];
   if (multi) {
-    rows.push(['New workers', `${workerAccountHtml(r)}<br><s class="cfc">${r.worker_account && r.worker_account !== 'auto' ? `Every new worker runs on ${esc(r.worker_account)}.` : 'Each new worker runs on the account with the lowest projected use at its reset.'} Managers stay on ${esc(r.account)}.</s>`]);
-    for (const a of r.accounts) rows.push(...accountRows(a, now));
-  } else if (r.limits) rows.push(...popoverUsageRows(r.limits, now));
-  else if (usageLine(r.usage, now)) rows.push(['Usage', usageLine(r.usage, now)]);
+    rows.push(['New workers', `${workerAccountHtml(r)}<br><s class="cfc">${r.worker_account && r.worker_account !== 'auto' ? `Every new worker runs on ${esc(capital(r.worker_account))}.` : 'Each new worker runs on the account with the lowest projected use at its reset.'} Managers stay on ${esc(capital(r.account))}.</s>`]);
+    for (const a of r.accounts) rows.push(...accountRows({ ...a, limits: null }, now));
+  }
   const err = lastError(r, ov, ext, now);
   rows.push(['Last error', err ? `<span class="cerr">${esc(err)}</span>` : 'None']);
   return `<div class="cpop" role="dialog" aria-label="${esc(machineName(r, ov))}">
@@ -641,15 +659,76 @@ export function popoverHtml(r, ov, ext = {}, now = Date.now()) {
     <dl>${rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('')}</dl></div>`;
 }
 
-/** One dot + name per runner; `open` is the runner id whose popover shows. */
+/** Older than this, an account's numbers are stale (the server sends its own value). */
+export const ACCOUNT_STALE_MS = 30 * 60_000;
+const staleMs = (ov) => ov?.account_stale_ms || ACCOUNT_STALE_MS;
+
+/** An account's chip state: bad = a fault or token problem, off = no machine using it is online. */
+export function accountState(a) {
+  if ((a.problems || []).length) return 'bad';
+  return a.online ? 'on' : 'off';
+}
+
+/** "Personal", "Work". */
+export const accountLabel = (name) => capital(name || '');
+
+/** The account popover: its windows, the machines that use it, problems, and where new workers go. */
+export function accountPopoverHtml(a, ov, now = Date.now()) {
+  const st = accountState(a);
+  const ms = a.machines || [];
+  const on = ms.filter((m) => m.online).length;
+  const stale = a.as_of == null || now - a.as_of > staleMs(ov);
+  const rows = [];
+  if (a.limits) rows.push(...popoverUsageRows(a.limits, now, staleMs(ov)));
+  if (a.as_of != null) rows.push(['Read on', `${esc(a.from || '—')}${stale ? ` · <span class="cstale">stale (over ${Math.round(staleMs(ov) / 60_000)} min old); it refreshes when a session runs on ${esc(accountLabel(a.name))}</span>` : ''}`]);
+  else rows.push(['Usage', `<span class="cstale">no reading yet: one arrives when a session runs on ${esc(accountLabel(a.name))}</span>`]);
+  rows.push(['Machines', ms.map((m) => `<span class="cmrow ${m.runner_fault ? 'bad' : m.online ? 'on' : 'off'}"><i></i><span>${esc(m.machine)} · ${m.online ? 'online' : 'offline'}${m.default ? ' <s class="cfc">· default</s>' : m.multi ? ' <s class="cfc">· workers only</s>' : ''}</span></span>`).join('') || '—']);
+  rows.push(['Problems', (a.problems || []).length ? a.problems.map((p) => `<span class="cerr">${esc(p)}</span>`).join('<br>') : 'None']);
+  // Routing is per MACHINE: only one with several accounts has a choice.
+  const routed = ms.filter((m) => m.multi).map((m) => runnerOf(ov, m.runner)).filter(Boolean);
+  for (const r of routed) {
+    rows.push(['New workers', `${ms.length > 1 ? `<b class="cpacct">${esc(machineName(r, ov))}</b><br>` : ''}${workerAccountHtml(r)}<br><s class="cfc">${r.worker_account && r.worker_account !== 'auto' ? `Every new worker runs on ${esc(accountLabel(r.worker_account))}.` : 'Each new worker runs on the account with the lowest projected use at its reset.'} Managers stay on ${esc(accountLabel(r.account))}.</s>`]);
+  }
+  const sub = ms.length ? `${on} of ${ms.length} machine${ms.length === 1 ? '' : 's'} online` : 'no machine uses it';
+  return `<div class="cpop" role="dialog" aria-label="${esc(accountLabel(a.name))} subscription">
+    <div class="cpop-h ${st}"><i></i><b>${esc(accountLabel(a.name))}</b><s>${esc(sub)}</s></div>
+    <dl>${rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('')}</dl></div>`;
+}
+
+/** Every machine's popover, one after another (the machines chip). */
+export function machinesPopoverHtml(ov, ext = {}, now = Date.now()) {
+  return `<div class="cpop cpops" role="dialog" aria-label="Machines">${(ov?.runners || []).map((r) => popoverHtml(r, ov, ext, now).replace(/^<div class="cpop" role="dialog"/, '<div class="cpopm" role="group"')).join('')}</div>`;
+}
+
+/** The machines chip: one small dot per machine and "2 online". */
+function machinesChipHtml(ov, open) {
+  const rs = ov.runners;
+  const sts = rs.map((r) => runnerState(r, ov));
+  const on = rs.filter((r) => r.online).length;
+  const worst = sts.includes('bad') ? 'bad' : on ? 'on' : 'off';
+  const words = rs.length === 1 ? (on ? 'Online' : 'Offline') : `${on}/${rs.length}`;
+  const label = rs.map((r, i) => `${machineName(r, ov)}: ${STATE_WORD[sts[i]]}`).join(', ');
+  return `<button type="button" class="cdot cmach ${worst}" data-pop="machines" aria-expanded="${open === 'machines'}" aria-label="Machines, ${on} of ${rs.length} online. ${esc(label)}" title="${esc(label)}">${sts.map((st) => `<i class="cmd ${st}"></i>`).join('')}<span class="cname">${esc(words)}</span></button>`;
+}
+
+/**
+ * The header's right side: one chip per subscription ("Personal", "Work")
+ * with its two windows, then one compact chip for the machines. `open` is
+ * the popover showing: `acct:<name>`, `machines`, or null.
+ */
 export function indicatorHtml(ov, open = null, ext = {}, now = Date.now()) {
   const rs = ov?.runners || [];
   if (!rs.length) return '';
-  const shown = rs.find((r) => r.id === open);
-  return `<span class="cind">${rs.map((r) => {
-    const st = runnerState(r, ov);
-    return `<button type="button" class="cdot ${st}" data-runner="${esc(r.id)}" aria-expanded="${r.id === open}" aria-label="${esc(machineName(r, ov))}: ${STATE_WORD[st]}"><i></i><span class="cname">${esc(machineName(r, ov))}</span>${chipUsageHtml(r.limits, now)}${multiAccount(r) ? `<em class="cwa">${esc(r.worker_account && r.worker_account !== 'auto' ? `→ ${r.worker_account}` : 'Auto')}</em>` : ''}</button>`;
-  }).join('')}${shown ? popoverHtml(shown, ov, ext, now) : ''}</span>`;
+  const accts = ov.accounts || [];
+  const chips = accts.map((a) => {
+    const st = accountState(a);
+    const stale = a.as_of != null && now - a.as_of > staleMs(ov);
+    const key = `acct:${a.name}`;
+    return `<button type="button" class="cdot cacc ${st}${stale ? ' stale' : ''}" data-pop="${esc(key)}" aria-expanded="${open === key}" aria-label="${esc(accountLabel(a.name))} subscription${stale ? `, last read ${esc(ago(a.as_of, now))}` : ''}"><i></i><span class="cname">${esc(accountLabel(a.name))}</span>${chipUsageHtml(a.limits, now, staleMs(ov))}${stale ? `<em class="cage" title="Last reading ${esc(ago(a.as_of, now))}">${esc(ago(a.as_of, now).replace(/ ago$/, ''))}</em>` : ''}</button>`;
+  }).join('');
+  const shownAcct = accts.find((a) => `acct:${a.name}` === open);
+  const pop = shownAcct ? accountPopoverHtml(shownAcct, ov, now) : open === 'machines' ? machinesPopoverHtml(ov, ext, now) : '';
+  return `<span class="cind">${chips}${machinesChipHtml(ov, open)}${pop}</span>`;
 }
 
 /**
@@ -758,7 +837,7 @@ export function newHtml(ov, form = {}) {
         <label>Model<select name="model"><option value="">Default</option>${(r.models || []).filter((m) => m.value !== 'default').map((m) => `<option value="${esc(m.value)}"${m.value === form.model ? ' selected' : ''}>${esc(m.label)}</option>`).join('')}</select></label>
         <label>Permissions<select name="mode">${MODES.map(([k, l]) => `<option value="${k}"${k === (form.mode || r.default_mode || 'bypassPermissions') ? ' selected' : ''}>${l}</option>`).join('')}</select></label>
       </div>
-      <p class="cfoot">${esc(machineName(r, ov))} · ${esc(r.account)} subscription</p>
+      <p class="cfoot">${esc(machineName(r, ov))} · ${esc(accountLabel(r.account))} subscription</p>
       ${project ? `<p class="cfoot chidep"><button type="button" class="hunarch" data-hide-project="${esc(project)}" data-hide-runner="${esc(r.id)}">Hide ${esc(project)}</button><s>from this list; Archived can bring it back</s></p>` : ''}
     </form>`;
 }
@@ -782,7 +861,7 @@ export function sessionHeadHtml(s, ov, online) {
       ${archivable(s) ? `<button type="button" class="chand quiet" data-archive="${esc(s.id)}">Archive</button>` : ''}
     </div>`}
     ${s.status === 'fault' ? `<div class="cfault"><b>Stopped by the billing guard</b><p>${esc(s.fault || '')}</p></div>` : ''}
-    ${usageLine(r?.usage) ? `<div class="cline meta">${usageLine(r.usage)}</div>` : ''}
+    ${accountUsageLine(s, ov) ? `<div class="cline meta">${accountUsageLine(s, ov)}</div>` : ''}
     ${!online ? `<div class="cwarn">${esc(machineOf(ov, s.runner, s.machine))} is offline. The history is here; nothing can be sent until it is back.</div>` : ''}`;
 }
 

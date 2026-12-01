@@ -35,7 +35,7 @@ body.csess{padding-bottom:calc(96px + env(safe-area-inset-bottom))}
 /* The header: the verdict on the left, one dot per machine on the right. */
 .chd{position:relative;flex-wrap:nowrap;min-height:34px}
 .chd > b{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-/* A phone's header holds the verdict, Usage and two machines: the verdict says the short form there. */
+/* A phone's header holds the verdict, Usage and the account chips: the verdict says the short form there. */
 @media (max-width:419px){ .chd .cfull{display:none} }
 .ctools{display:flex;margin-left:auto;flex:none}
 .cind{display:flex;gap:6px;margin-left:auto;flex:none}
@@ -59,7 +59,7 @@ body.csess{padding-bottom:calc(96px + env(safe-area-inset-bottom))}
 .cpop dd{margin:0;font-size:12.5px;color:var(--ink-2);word-break:break-word;font-variant-numeric:tabular-nums}
 .cpop .cerr{color:hsl(6 90% 74%)}
 
-/* Each account's 5-hour and 7-day windows, inside its machine chip. Colour is
+/* Each account's 5-hour and 7-day windows, inside its account chip. Colour is
    the pace forecast (usage-view.js windowView); grey = a stale snapshot. */
 .cuse{display:inline-flex;align-items:center;gap:8px;margin-left:3px;padding-left:8px;border-left:.75px solid rgba(255,255,255,.12)}
 .cw{display:inline-flex;align-items:center;gap:4px;font-variant-numeric:tabular-nums;white-space:nowrap}
@@ -75,23 +75,40 @@ body.csess{padding-bottom:calc(96px + env(safe-area-inset-bottom))}
 .cw.stale b,.cpv.stale,.cpop .cstale{color:var(--mute)}
 .cdot .cw.stale .ubar > i{opacity:.45}
 .cpv{font-weight:700;color:var(--ink)}
+/* An account chip whose newest reading is old says how old, in place of a guess. */
+.cdot .cage{font-style:normal;font-size:10.5px;font-weight:650;color:var(--mute);white-space:nowrap}
+/* The machines chip: one small dot per machine, coloured by its own state. */
+.cmach{gap:4px}
+.cmach .cname{margin-left:3px;font-weight:600}
+.cdot.cmach i.cmd{width:6px;height:6px;box-shadow:none;background:hsl(210 8% 48%)}
+.cdot.cmach i.cmd.on{background:hsl(152 60% 52%)}
+.cdot.cmach i.cmd.bad{background:hsl(6 85% 60%)}
+.cpop .cmrow{display:flex;align-items:baseline;gap:6px}
+.cpop .cmrow + .cmrow{margin-top:3px}
+.cpop .cmrow i{width:6px;height:6px;border-radius:50%;flex:none;align-self:center;background:hsl(210 8% 48%)}
+.cpop .cmrow.on i{background:hsl(152 60% 52%)}
+.cpop .cmrow.bad i{background:hsl(6 85% 60%)}
+.cpops{max-height:min(70vh, 560px);overflow:auto}
+.cpopm + .cpopm{margin-top:12px;padding-top:12px;border-top:.75px solid rgba(255,255,255,.14)}
 .cpop .cfc{text-decoration:none;font-size:11.5px;color:var(--mute)}
-/* A phone, or the desktop's 340px session column: the machines take their own
-   row under the verdict, side by side, name above numbers, so neither the
+/* A phone, or the desktop's 340px session column: the account chips take their
+   own row under the verdict, side by side, name above numbers, so neither the
    names nor any percentage is cut. (A container query on #view-claude would
    turn it into the containing block of the fixed composer, hence the two.) */
 @media (max-width:419px){
   .chd{flex-wrap:wrap;row-gap:8px}
-  .chd .cind{order:9;flex-basis:100%;margin-left:0;display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr))}
+  .chd .cind{order:9;flex-basis:100%;margin-left:0;display:flex;flex-wrap:wrap}
   .chd .cind .cdot{height:auto;min-height:30px;padding:6px 10px 6px 9px;flex-wrap:wrap;row-gap:3px;border-radius:12px}
+  .chd .cind .cacc{flex:1 1 140px}
   .chd .cind .cuse{flex-basis:100%;margin-left:0;padding-left:0;border-left:0;justify-content:flex-start}
   .chd .cind .cpop{right:0}
 }
 #cl-side{container-type:inline-size}
 @container (max-width:419px){
   .chd{flex-wrap:wrap;row-gap:8px}
-  .chd .cind{order:9;flex-basis:100%;margin-left:0;display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr))}
+  .chd .cind{order:9;flex-basis:100%;margin-left:0;display:flex;flex-wrap:wrap}
   .chd .cind .cdot{height:auto;min-height:30px;padding:6px 10px 6px 9px;flex-wrap:wrap;row-gap:3px;border-radius:12px}
+  .chd .cind .cacc{flex:1 1 140px}
   .chd .cind .cuse{flex-basis:100%;margin-left:0;padding-left:0;border-left:0;justify-content:flex-start}
   .chd .cind .cpop{right:0}
 }
@@ -470,8 +487,8 @@ pre.code{margin:6px 0;padding:9px 10px;border-radius:10px;background:rgba(0,0,0,
 .cwacct button+button{border-left:.75px solid rgba(255,255,255,.14)}
 .cwacct button[aria-pressed="true"]{background:hsl(210 80% 60% / .22);color:var(--ink)}
 .cwacct button:disabled{opacity:.5;cursor:default}
+.cwacct button{white-space:nowrap;word-break:normal}
 .cpacct{color:var(--ink);font-weight:700}
-.cdot .cwa{font-style:normal;font-size:10.5px;font-weight:650;color:var(--mute);margin-left:4px}
 /* Archived filter: Unarchive / Delete on casa sessions; hiding a project from the picker. */
 .hacts{display:inline-flex;gap:14px;flex:none}
 .hacts .hunarch,.crow.arch .hunarch{min-height:32px;padding:0 2px}
