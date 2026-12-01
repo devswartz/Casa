@@ -40,5 +40,13 @@
   // Largest file show_user or a phone upload may move.
   "maxFileMB": 25,
   // Where phone uploads land, relative to the session's working directory.
-  "uploadDir": ".casa-uploads"
+  "uploadDir": ".casa-uploads",
+
+  // The usage scanner: reads every transcript under the Claude config dir and
+  // sends per-response usage to casa. Read-only. On unless false.
+  "scan": true,
+  // How often to look for new transcript lines, in seconds.
+  "scanIntervalSec": 15
+  // Offsets persist in scan-state.json beside this file unless
+  // "scanStateFile" names another path.
 }

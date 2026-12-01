@@ -596,10 +596,14 @@ export class UsageService {
       const wToday = mine.filter((s) => this.bucket(s.r.ts).day === today).reduce((a, s) => a + s.actual, 0);
       const wWeek = mine.reduce((a, s) => a + s.actual, 0);
       const wHour = mine.filter((s) => s.r.ts >= now - 3_600_000).reduce((a, s) => a + s.actual, 0);
+      // An account none of whose runners has ever reported has NO data, which
+      // is not the same as zero use: null, so the page draws a dash and the
+      // problem above it says why.
+      const reported = rs.some((r) => scans.some((x) => x.runner === r.id)) || mine.length > 0;
       return {
-        account, machines: rs.map((r) => r.machine ?? r.id), online: rs.some((r) => r.online),
+        account, machines: rs.map((r) => r.machine ?? r.id), online: rs.some((r) => r.online), reported,
         five_hour: burnRate(s5, now), seven_day: burnRate(s7, now),
-        weighted_today: wToday, weighted_week: wWeek, weighted_last_hour: wHour,
+        weighted_today: reported ? wToday : null, weighted_week: reported ? wWeek : null, weighted_last_hour: reported ? wHour : null,
         efficiency: (() => { const e = sumEff(mine); return { score: e.score, rereads: e.actual ? e.rereads / e.actual : null, restores: e.actual ? e.restores / e.actual : null }; })(),
       };
     });

@@ -20,6 +20,7 @@ import {
 } from './claude-view.js?v=22';
 import { followDom } from './claude-scroll.js?v=22';
 import { goBack, goTo, replaceWith } from './claude-nav.js?v=22';
+import { meterHtml, settingsHtml, usageHtml } from './usage-view.js?v=22';
 
 const S = { me: null, data: null, states: new Map(), ws: null, view: 'home', route: 'home' };
 
@@ -1494,6 +1495,7 @@ function claudeFocus() {
 addEventListener('visibilitychange', () => { claudeFocus(); if (!document.hidden && S.view === 'claude' && CL.sid) claudeSync(); });
 
 function claudeFrame(f) {
+  if (f.type === 'meter') { if (f.sid === CL.sid) { CL.meter = { ...(CL.meter || {}), ...f.meter }; usagePaintMeter(); } return; }
   if (f.type === 'overview') {
     CL.ov = f;
     if (CL.sid) { CL.online = !!(f.runners || []).find((r) => r.id === CL.session?.runner)?.online; claudePaintHead(); claudePaintComposer(); }
@@ -1555,6 +1557,7 @@ async function claudeSync() {
     if (fresh.length) claudeAccept(fresh); else claudePaintLog();
     claudePaintHead();
     claudePaintComposer();
+    usageLoadMeter(sid);
   } catch (err) {
     if (/404/.test(err.message)) { history.replaceState({}, '', '#claude'); show_('claude', false); return; } // gone: the list, without a dead entry behind it
     banner(`Could not load the session: ${err.message}`);
@@ -1571,7 +1574,7 @@ function claudePaintSide() {
 function claudePaintList() {
   const el = $('view-claude');
   el.classList.remove('split');
-  el.innerHTML = listHtml(CL.ov, CL.ext, Date.now(), CL.closed);
+  el.innerHTML = listHtml(CL.ov, CL.ext, Date.now(), CL.closed).replace('<button class="cnew"', `${USAGE_BUTTON}<button class="cnew"`);
 }
 
 function claudeCommands() {
@@ -1668,13 +1671,17 @@ async function claudeAttach(input) {
   claudePaintComposer();
 }
 
-async function claudeSend() {
+async function claudeSend(compactFirst) {
   if (CL.sending) return;
   const ta = $('cl-comp')?.querySelector('textarea');
   const text = (ta?.value ?? CL.draft.text).trim();
   if (!text && !CL.draft.images.length) return;
   const images = CL.draft.images.map(({ mime, data }) => ({ mime, data }));
   const files = CL.draft.files;
+  if (CL.route !== 'claude/new' && compactFirst === undefined && CL.meter?.resume?.on && CL.meter?.controllable) {
+    usageResumeSheet(() => claudeSend(true), () => claudeSend(false));
+    return;
+  }
   CL.sending = true;
   try {
     if (CL.route === 'claude/new') {
@@ -1688,7 +1695,7 @@ async function claudeSend() {
       claudeReplace(`claude/${d.id}`);
       return;
     }
-    const r = await api(`/api/v1/claude/sessions/${CL.sid}/message`, { method: 'POST', body: JSON.stringify({ text, images, files }) });
+    const r = await api(`/api/v1/claude/sessions/${CL.sid}/message`, { method: 'POST', body: JSON.stringify({ text, images, files, compact_first: compactFirst === true }) });
     const d = await r.json().catch(() => ({}));
     if (!r.ok) { banner(r.status === 409 ? `Not sent — ${d.detail || 'the machine is offline'}` : `Not sent: ${d.detail || d.error || r.status}`); return; }
     CL.draft = { text: '', images: [], files: [] };
@@ -1748,6 +1755,7 @@ function claudeWire(el) {
     const t = ev.target;
     if (t.closest('[data-back]')) { goBack(CLNAV); return; }
     if (t.closest('[data-latest]')) { CL.follow?.latest(); return; }
+    if (usageClick(t)) return;
     const row = t.closest('[data-sid]');
     if (row) { claudeGo(`claude/${row.dataset.sid}`); return; }
     if (t.closest('[data-new]')) { claudeGo('claude/new'); return; }
@@ -1824,6 +1832,7 @@ function claudeWire(el) {
   };
   el.onsubmit = (ev) => {
     ev.preventDefault();
+    if (ev.target.matches('form[data-form="usettings"]')) { usageSaveSettings(ev.target); return; }
     const f = ev.target.closest('form[data-rid]');
     if (f) claudeAnswer(f, 'answer');
   };
@@ -1883,6 +1892,15 @@ async function renderClaude(route) {
     if (side) side.scrollTop = CL.sideY;
   };
 
+  if (sub === 'usage') {
+    CL.sid = null; CL.session = null;
+    document.body.classList.remove('csess');
+    claudeFocus();
+    if (parts[2] === 'settings') { main('<div id="cl-usage"></div>'); await usageLoadSettings(); return; }
+    main('<div id="cl-usage"></div>');
+    await usageLoad();
+    return;
+  }
   if (sub === 'new') {
     CL.sid = null; CL.session = null; CL.commands = [];
     main(`${newHtml(CL.ov, CL.form)}<div id="cl-comp"></div>`);
@@ -1893,11 +1911,13 @@ async function renderClaude(route) {
   if (sub === 'ext') {
     CL.sid = null;
     const [runner, id] = parts.slice(2);
-    main(extHtml(runner, id, null));
+    CL.meter = null;
+    main(`<div id="cl-meter"></div>${extHtml(runner, id, null)}`);
+    usageLoadMeter(id, true);
     try {
       const cwd = CL.extCwd[`${runner}/${id}`];
       const x = await apiJson(`/api/v1/claude/external/${encodeURIComponent(runner)}/${encodeURIComponent(id)}${cwd ? `?cwd=${encodeURIComponent(cwd)}` : ''}`);
-      if (CL.route === route) main(extHtml(runner, id, x));
+      if (CL.route === route) { main(`<div id="cl-meter"></div>${extHtml(runner, id, x)}`); usagePaintMeter(); }
     } catch (err) { if (CL.route === route) main(extHtml(runner, id, { error: err.message })); }
     return;
   }
@@ -1906,7 +1926,8 @@ async function renderClaude(route) {
       CL.sid = sub; CL.session = null; CL.events = []; CL.lastSeq = 0; CL.pending = []; CL.delta = '';
       CL.draft = { text: '', images: [], files: [] }; CL.slash = null; CL.commands = [];
     }
-    main(`<div id="cl-head"></div><div id="cl-todo"></div><div class="clog" id="cl-log"></div><div class="clive" id="cl-live" hidden></div><div class="cpending" id="cl-pend"></div><button class="clatest" data-latest type="button" hidden>↓ Latest</button><div id="cl-comp"></div>`);
+    if (CL.meter?.session_id !== sub) CL.meter = null;
+    main(`<div id="cl-head"></div><div id="cl-meter"></div><div id="cl-todo"></div><div class="clog" id="cl-log"></div><div class="clive" id="cl-live" hidden></div><div class="cpending" id="cl-pend"></div><button class="clatest" data-latest type="button" hidden>↓ Latest</button><div id="cl-comp"></div>`);
     // Opens on the latest message (or the open approval), and follows only while the reader is at the bottom.
     CL.follow = followDom({ watch: [$('cl-log'), $('cl-live'), $('cl-pend')], pend: $('cl-pend'), pill: el.querySelector('[data-latest]'), root: el });
     claudeFocus();
@@ -1914,6 +1935,91 @@ async function renderClaude(route) {
     await claudeSync();
     if (CL.route === route) CL.follow?.open();
   }
+}
+
+/* ----------------------------------------------------------------- usage */
+/*
+ * The Usage view, the session meter and its nudges (rendering in
+ * usage-view.js). Reads only; the two buttons that act — Compact and Fresh
+ * start — go to the session's own runner, and only for sessions casa runs.
+ */
+const USAGE_BUTTON = '<button class="cusagebtn" data-usage type="button">Usage and efficiency</button>';
+CL.usage = null; CL.usageDays = 7; CL.meter = null; CL.usageSettings = null; CL.usageSaved = null;
+
+async function usageLoad() {
+  const el = $('cl-usage');
+  if (!el) return;
+  if (!CL.usage) el.innerHTML = usageHtml(null);
+  try { CL.usage = await apiJson(`/api/v1/claude/usage?days=${CL.usageDays}`); } catch (err) { CL.usage = { error: err.message }; }
+  if ($('cl-usage')) $('cl-usage').innerHTML = usageHtml(CL.usage);
+}
+
+async function usageLoadSettings() {
+  try { CL.usageSettings = await apiJson('/api/v1/claude/usage/settings'); } catch (err) { CL.usageSettings = { error: err.message }; }
+  if ($('cl-usage')) $('cl-usage').innerHTML = settingsHtml(CL.usageSettings, CL.usageSaved);
+  CL.usageSaved = null;
+}
+
+async function usageSaveSettings(form) {
+  const fd = new FormData(form);
+  const settings = Object.fromEntries([...fd.entries()].map(([k, v]) => [k, Number(v)]));
+  const r = await api('/api/v1/claude/usage/settings', { method: 'PUT', body: JSON.stringify({ settings }) });
+  const d = await r.json().catch(() => ({}));
+  CL.usageSaved = r.ok ? { ok: true, text: 'Saved. Every device uses these now.' } : { ok: false, text: `Not saved: ${d.detail || d.error || r.status}` };
+  if (r.ok) { CL.usageSettings = d; CL.usage = null; }
+  if ($('cl-usage')) $('cl-usage').innerHTML = settingsHtml(CL.usageSettings, CL.usageSaved);
+}
+
+async function usageLoadMeter(sid, readOnly = false) {
+  try {
+    const m = await apiJson(`/api/v1/claude/usage/session/${encodeURIComponent(sid)}`);
+    if (sid !== CL.sid && !CL.route?.endsWith(sid)) return;
+    CL.meter = readOnly ? { ...m, controllable: false } : m;
+  } catch (err) { CL.meter = { ok: false, error: `Usage unavailable: ${err.message}` }; }
+  usagePaintMeter();
+}
+
+function usagePaintMeter() {
+  const el = $('cl-meter');
+  if (!el) return;
+  const busy = ['starting', 'running', 'waiting'].includes(CL.session?.status) || !CL.online;
+  el.innerHTML = meterHtml(CL.meter, { controllable: !!CL.meter?.controllable && !!CL.sid && CL.session?.status !== 'fault', busy });
+}
+// The meter's "active N min ago" and idle timers move with the clock.
+setInterval(() => { if (S.view === 'claude' && CL.sid && !document.hidden) usageLoadMeter(CL.sid); }, 60_000);
+
+function usageResumeSheet(compactFirst, sendAnyway) {
+  const m = CL.meter;
+  confirmSheet({
+    title: 'Compact first?',
+    body: `${m.resume.why}. Compacting first sends /compact and then your message.`,
+    yes: 'Compact first',
+    onYes: compactFirst,
+  });
+  const no = $('sheet-no');
+  no.textContent = 'Send anyway';
+  no.onclick = () => { $('sheet').hidden = true; no.textContent = 'Cancel'; sendAnyway(); };
+  const yes = $('sheet-yes');
+  const y = yes.onclick;
+  yes.onclick = () => { no.textContent = 'Cancel'; y(); };
+}
+
+/** Clicks the usage pieces own. True when handled. */
+function usageClick(t) {
+  if (t.closest('[data-usage]')) { claudeGo('claude/usage'); return true; }
+  if (t.closest('[data-usettings]')) { claudeGo('claude/usage/settings'); return true; }
+  if (t.closest('[data-uback]')) { goBack(CLNAV); return true; }
+  const d = t.closest('[data-udays]');
+  if (d) { CL.usageDays = Number(d.dataset.udays); usageLoad(); return true; }
+  if (t.closest('[data-ucompact]')) {
+    confirmSheet({ title: 'Compact this session?', body: 'Claude Code summarises the conversation so far and continues from the summary. It runs in this session, on its subscription.', yes: 'Compact', onYes: async () => { if (await claudePost('compact')) usageLoadMeter(CL.sid); } });
+    return true;
+  }
+  if (t.closest('[data-ufresh]')) {
+    confirmSheet({ title: 'Fresh start?', body: 'This session writes a handoff, then a new session in the same project starts from it. Both stay linked.', yes: 'Fresh start', onYes: async () => { if (await claudePost('fresh')) usageLoadMeter(CL.sid); } });
+    return true;
+  }
+  return false;
 }
 
 /* ----------------------------------------------------------------- shell */

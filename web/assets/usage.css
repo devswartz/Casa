@@ -1,0 +1,128 @@
+/* ================================================================ usage ===
+   The Claude page's Usage view, the session meter and nudges, the settings
+   panel. Its own file so it never collides with claude.css edits. Same
+   instrument as the rest of the Claude page: glass cards, tabular figures,
+   terracotta (--lab) for single-series marks.
+
+   The waste split's three colours are the first three categorical slots,
+   dark-mode steps, validated against this page's #11161f card surface
+   (dataviz validate_palette.js: all checks pass, worst CVD ΔE 12.8). */
+:root{--u-ideal:#338ced;--u-rereads:#e76624;--u-restores:#00a888}
+
+.ugrid{display:grid;gap:10px;grid-template-columns:minmax(0,1fr);align-items:start}
+.ucard{padding:12px 13px;border-radius:var(--r-sm);background:rgba(17,22,31,.86);box-shadow:inset 0 0 0 .75px rgba(255,255,255,.08);min-width:0}
+.ucard h3{display:flex;align-items:baseline;gap:8px;margin:0 0 9px;font-size:13px;font-weight:700}
+.ucard h3 b{color:var(--ink)}
+.ucard h3 s{margin-left:auto;text-decoration:none;font-weight:550;font-size:11.5px;color:var(--mute);text-align:right}
+.usrc{margin:8px 0 0;font-size:11px;line-height:1.4;color:var(--mute)}
+.usrc a,.ulinks a,.ulegend a{color:hsl(var(--lab) 72%)}
+.uerr{color:hsl(6 90% 72%)!important;font-size:12.5px}
+.ulink{margin-left:auto;font-size:13px;font-weight:650;color:hsl(var(--lab) 72%);text-decoration:none;padding:7px 10px;border-radius:10px;background:rgba(255,255,255,.06)}
+.useg-ctl{display:inline-flex;gap:2px;padding:2px;margin:0 0 10px;border-radius:10px;background:rgba(255,255,255,.06)}
+.useg-ctl button{padding:6px 12px;border-radius:8px;font-size:12.5px;font-weight:650;color:var(--ink-2);cursor:pointer}
+.useg-ctl button.sel{background:rgba(255,255,255,.14);color:var(--ink)}
+
+.uprobs{display:grid;gap:6px;margin:0 0 10px}
+.uprob{padding:9px 12px;border-radius:12px;font-size:12.5px;line-height:1.45;color:var(--ink-2)}
+.uprob b{margin-right:4px;color:var(--ink)}
+.uprob.bad{background:hsl(6 80% 50% / .16);box-shadow:inset 0 0 0 .75px hsl(6 80% 60% / .55)}
+.uprob.bad b::before{content:"⚠ "}
+.uprob.warn{background:hsl(38 92% 50% / .12);box-shadow:inset 0 0 0 .75px hsl(38 92% 60% / .35)}
+
+.uwins{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.uwin{display:flex;flex-direction:column;gap:3px;padding:9px 10px;border-radius:10px;background:rgba(255,255,255,.04);min-width:0}
+.uwin span{font-size:11px;font-weight:700;letter-spacing:.05em;text-transform:uppercase;color:var(--mute)}
+.uwin b{font-size:24px;font-weight:720;font-variant-numeric:tabular-nums;letter-spacing:-.02em}
+.uwin s{text-decoration:none;font-size:11.5px;color:var(--mute);line-height:1.35}
+.uwin s em{font-style:normal;color:hsl(38 95% 66%);font-weight:650}
+.uwin .ubar{flex:none;margin:2px 0}
+.uwin.warn .ubar > i{background:hsl(38 92% 55%)}
+.uwin.bad .ubar > i{background:hsl(6 80% 58%)}
+.uwin.bad b{color:var(--mute)}
+.ubar{display:block;height:5px;border-radius:3px;background:rgba(255,255,255,.08);overflow:hidden;flex:1;min-width:30px}
+.ubar > i{display:block;height:100%;border-radius:3px;background:hsl(var(--lab) 62%)}
+
+.ukv{display:flex;flex-wrap:wrap;gap:4px 14px;margin-top:9px;font-size:12px;color:var(--mute)}
+.ukv b{color:var(--ink);font-weight:680;font-variant-numeric:tabular-nums;margin-left:3px}
+.ubig{font-size:38px;font-weight:740;letter-spacing:-.03em;font-variant-numeric:tabular-nums;margin:-2px 0 6px}
+
+.uchart{margin:0}
+.uchart svg{display:block;width:100%;height:120px}
+.uchart figcaption{display:flex;justify-content:space-between;font-size:10.5px;color:var(--mute);margin-top:3px}
+.useg.ideal{fill:var(--u-ideal)}.useg.rereads{fill:var(--u-rereads)}.useg.restores{fill:var(--u-restores)}
+.uhit{fill:transparent}
+.uchart g:hover .useg{opacity:.8}
+.ulegend{list-style:none;margin:9px 0 0;padding:0;display:grid;gap:6px}
+.ulegend li{display:grid;grid-template-columns:12px 1fr;gap:2px 8px;align-items:center;font-size:12.5px;color:var(--ink-2)}
+.ulegend li i{width:12px;height:12px;border-radius:3px}
+.ulegend li i.ideal{background:var(--u-ideal)}.ulegend li i.rereads{background:var(--u-rereads)}.ulegend li i.restores{background:var(--u-restores)}
+.ulegend li b{color:var(--ink);font-variant-numeric:tabular-nums;margin-right:4px}
+.ulegend li a{grid-column:2;font-size:11.5px;text-decoration:none}
+
+.usplit{display:flex;gap:2px;height:10px;border-radius:5px;overflow:hidden}
+.usplit i{min-width:2px}
+.usplit .s1{background:hsl(var(--lab) 62%)}.usplit .s2{background:hsl(var(--lab) 45%)}.usplit .s3{background:hsl(var(--lab) 78%)}
+
+.urank{list-style:none;margin:0;padding:0;display:grid;gap:4px}
+.urank a{display:grid;gap:3px;padding:8px 9px;border-radius:10px;color:inherit;text-decoration:none;background:rgba(255,255,255,.03)}
+.urank a:hover{background:rgba(255,255,255,.07)}
+.urt{display:flex;align-items:center;gap:7px;min-width:0}
+.urt b{flex:1;min-width:0;font-size:13.5px;font-weight:650;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.usrc-b{font-style:normal;flex:none;font-size:10px;font-weight:700;padding:1px 6px;border-radius:999px;background:rgba(255,255,255,.08);color:var(--ink-2)}
+.usrc-b.casa{background:hsl(var(--lab) 60% / .25);color:hsl(var(--lab) 78%)}
+.urs{font-size:11.5px;color:var(--ink-2);font-variant-numeric:tabular-nums}
+.urs.dim{color:var(--mute);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.urb{display:flex;align-items:center;gap:10px}
+.ucurve{width:120px;height:30px;flex:none;overflow:visible}
+.ucurve path{fill:none;stroke:hsl(var(--lab) 66%);stroke-width:1.5;vector-effect:non-scaling-stroke}
+.ucurve .ucap{stroke:rgba(255,255,255,.35);stroke-width:1;stroke-dasharray:4 3;vector-effect:non-scaling-stroke}
+.ucurve .unudge{stroke:hsl(38 92% 60% / .7);stroke-width:1;stroke-dasharray:1 3;vector-effect:non-scaling-stroke}
+
+.ubars{list-style:none;margin:0;padding:0;display:grid;gap:6px}
+.ubars li{display:grid;grid-template-columns:minmax(0,9.5em) 1fr 3.4em auto;align-items:center;gap:8px;font-size:12.5px}
+.ubars li > span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink-2)}
+.ubars li > b{text-align:right;font-variant-numeric:tabular-nums;font-weight:650}
+.ubars li > s{text-decoration:none;font-size:11px;color:var(--mute);font-variant-numeric:tabular-nums;min-width:2.6em;text-align:right}
+
+.uheat{display:grid;grid-template-columns:2.4em repeat(24,minmax(0,1fr));gap:2px;font-size:10px;color:var(--mute)}
+.uheat i{aspect-ratio:1;border-radius:2px;background:hsl(var(--lab) 62% / calc(.06 + .94 * var(--k)))}
+.uheat .uhl{align-self:center}
+.uheat b{font-weight:500;text-align:left}
+
+.utable{width:100%;border-collapse:collapse;font-size:12px;font-variant-numeric:tabular-nums}
+.utable th{text-align:left;font-weight:650;color:var(--mute);padding:4px 4px;border-bottom:.75px solid rgba(255,255,255,.1)}
+.utable td{padding:4px;border-bottom:.75px solid rgba(255,255,255,.05);color:var(--ink-2)}
+.usettings input{font:inherit;font-size:15px;color:var(--ink);padding:9px 11px;border-radius:10px;border:0;background:rgba(255,255,255,.08)}
+.usettings label s{text-decoration:none;font-weight:500;color:var(--mute)}
+.usettings + .ucard{margin-top:14px}
+
+/* --- the session meter -------------------------------------------------- */
+.umeter{display:flex;flex-wrap:wrap;align-items:center;gap:4px 14px;margin:0 0 8px;padding:8px 11px;border-radius:12px;
+  background:rgba(17,22,31,.82);box-shadow:inset 0 0 0 .75px rgba(255,255,255,.08)}
+.umeter > span{display:flex;flex-direction:column}
+.umeter > span s{text-decoration:none;font-size:10px;font-weight:700;letter-spacing:.05em;text-transform:uppercase;color:var(--mute)}
+.umeter > span b{font-size:15px;font-weight:700;font-variant-numeric:tabular-nums}
+.umeter .ucurve{flex:1 1 100%;width:100%;height:26px}
+.umeter.hot{box-shadow:inset 0 0 0 .75px hsl(38 92% 60% / .55)}
+.umeter.hot > span:first-child b{color:hsl(38 95% 66%)}
+.umeter.bad{font-size:12.5px;color:var(--ink-2);box-shadow:inset 0 0 0 .75px hsl(6 80% 60% / .5)}
+.umeter.bad b{margin-right:6px;color:hsl(6 90% 72%)}
+.unudge-card{margin:0 0 10px;padding:11px 13px;border-radius:var(--r-sm);background:rgba(30,22,12,.92);box-shadow:inset 0 0 0 1px hsl(38 92% 60% / .55)}
+.unudge-card.idle{background:rgba(12,22,30,.92);box-shadow:inset 0 0 0 1px hsl(196 80% 60% / .5)}
+.unudge-card > b{font-size:14px}
+.unudge-card p{margin:4px 0 0;font-size:12.5px;line-height:1.45;color:var(--ink-2)}
+.unudge-card .cacts{margin-top:9px}
+.ulinks{margin:0 0 8px;display:flex;gap:12px;flex-wrap:wrap;font-size:12.5px}
+.ulinks a{text-decoration:none}
+.cusagebtn{display:flex;align-items:center;justify-content:center;gap:8px;width:100%;height:42px;margin:-6px 0 14px;border-radius:14px;
+  font-weight:650;font-size:14px;color:var(--ink);background:rgba(255,255,255,.07);box-shadow:inset 0 0 0 .75px rgba(255,255,255,.1);cursor:pointer}
+
+@media (min-width:760px){
+  .ugrid{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .ucard.uwide{grid-column:1/-1}
+}
+@media (min-width:1180px){
+  .ugrid{grid-template-columns:repeat(3,minmax(0,1fr))}
+  .ucard.uwide{grid-column:span 2}
+  .urank{grid-template-columns:1fr 1fr}
+}

@@ -174,6 +174,7 @@ test('MISSING DATA IS A VISIBLE ERROR: no scan from a runner, a stale scanner, n
   assert.equal(o.totals.responses, 0);
   assert.ok(o.problems.some((p) => p.level === 'error' && /never sent usage/.test(p.text)), 'zero responses is never presented as "no use"');
   assert.match(o.accounts[0].five_hour.error, /no utilization snapshot/);
+  assert.equal(o.accounts[0].weighted_today, null, 'an account that never reported has no number, not 0');
 
   st.ingestScan('ct105', 'personal', { rows: [row('m1', { ts: now - 1000 })], stats: { files: 1 } });
   o = service(st).overview({ now });

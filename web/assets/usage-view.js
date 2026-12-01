@@ -1,0 +1,240 @@
+/*
+ * Claude usage: the Usage view, the per-session meter and nudges, and the
+ * settings panel. Rendering only — pure functions from API data to HTML, so
+ * the live page, the self-tests and tools/design/shot.mjs draw the same thing.
+ *
+ * Rules this file keeps:
+ *   - Every figure says where it came from (the small `.usrc` line under it).
+ *   - Missing data is an ERROR the reader sees, never a zero or a blank.
+ *   - Nothing is money. Weighted use is a ratio built from API list prices; it
+ *     is shown as a share, or in "wu" (weighted units), and never with a $.
+ *   - Colour: the waste split uses the first three validated categorical
+ *     slots (blue ideal, orange rereads, aqua re-stores; dark-mode steps,
+ *     checked against the page surface); every other bar is one hue, and
+ *     identity is always also a label.
+ */
+import { esc } from './parts.js?v=22';
+
+export const pct = (x, d = 0) => (x == null || !Number.isFinite(x) ? '—' : `${(100 * x).toFixed(d)}%`);
+export const ktok = (n) => (n == null ? '—' : n >= 1e6 ? `${(n / 1e6).toFixed(2)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}K` : String(Math.round(n)));
+export const wu = (x) => (x == null ? '—' : x >= 100 ? x.toFixed(0) : x >= 10 ? x.toFixed(1) : x.toFixed(2));
+const when = (ms, now = Date.now()) => {
+  if (!ms) return '—';
+  const d = new Date(ms);
+  return now - ms < 86_400_000 ? d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : d.toLocaleDateString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+};
+const dur = (ms) => {
+  if (ms == null) return '—';
+  const m = Math.round(ms / 60_000);
+  return m < 90 ? `${m} min` : m < 48 * 60 ? `${(m / 60).toFixed(1)} h` : `${(m / 1440).toFixed(1)} d`;
+};
+const src = (t) => `<p class="usrc">${esc(t)}</p>`;
+const SOURCE = { casa: 'casa', interactive: 'Interactive', cron: 'Cron / scripts' };
+
+/** Each waste kind, and the nudge that fixes it. */
+export const FIXES = {
+  rereads: { label: 'Long-context rereads', fix: 'Compact or Fresh start when the context nudge appears', href: '#claude/usage/settings' },
+  restores: { label: 'Re-stores after the cache expired', fix: '“Compact first” when resuming an idle session', href: '#claude/usage/settings' },
+};
+
+function problemsHtml(list = []) {
+  if (!list.length) return '';
+  return `<div class="uprobs">${list.map((p) => `<div class="uprob ${p.level === 'error' ? 'bad' : 'warn'}"><b>${p.level === 'error' ? 'Missing data' : 'Note'}</b> ${esc(p.text)}</div>`).join('')}</div>`;
+}
+
+function windowHtml(label, w, now) {
+  if (!w || w.util == null) return `<div class="uwin bad"><span>${label}</span><b>—</b><s>${esc(w?.error || 'no data')}</s></div>`;
+  const u = w.util <= 1 ? w.util : w.util / 100;
+  const tone = u >= 0.9 ? 'bad' : u >= 0.75 ? 'warn' : 'ok';
+  let proj;
+  if (w.error) proj = `<s class="uerr">${esc(w.error)}</s>`;
+  else if (w.limited_by === 'limit') proj = `<s>${pct(w.per_hour, 1)}/h · <em>limit in ${dur(w.eta - now)}</em></s>`;
+  else proj = `<s>${pct(w.per_hour, 1)}/h · lasts until the reset${w.resets ? ` (${when(w.resets * 1000, now)})` : ''}</s>`;
+  return `<div class="uwin ${tone}"><span>${label}</span><b>${pct(u)}</b><i class="ubar"><i style="width:${Math.min(100, u * 100).toFixed(1)}%"></i></i>
+    <s>as of ${when(w.as_of, now)}${w.resets ? ` · resets ${when(w.resets * 1000, now)}` : ''}</s>${proj}</div>`;
+}
+
+export function accountCardHtml(a, now = Date.now()) {
+  return `<section class="ucard uacct">
+    <h3><b>${esc(a.account)}</b><s>${esc(a.machines.join(', ') || 'no runner')}${a.online ? '' : ' · offline'}</s></h3>
+    <div class="uwins">${windowHtml('5-hour', a.five_hour, now)}${windowHtml('7-day', a.seven_day, now)}</div>
+    <div class="ukv">${a.reported === false ? '<span class="uerr">No transcripts reported for this account yet</span>' : `<span>Weighted today <b>${wu(a.weighted_today)} wu</b></span><span>Last hour <b>${wu(a.weighted_last_hour)} wu</b></span><span>7 days <b>${wu(a.weighted_week)} wu</b></span>`}<span>Efficiency <b>${pct(a.efficiency?.score)}</b></span></div>
+    ${src('Utilization: the subscription\'s own rate_limit_event snapshots (they arrive only while a casa session runs). Burn rate: the change between snapshots in the current window. Weighted use: transcripts.')}
+  </section>`;
+}
+
+/** Score per day as a 100% bar: ideal (the score) + rereads + re-stores. */
+export function effChartHtml(days) {
+  if (!days?.length) return '<p class="uerr">No responses in this period.</p>';
+  const W = 320, H = 120, pad = 2, gap = 2;
+  const bw = Math.max(4, (W - gap * (days.length - 1)) / days.length);
+  const bars = days.map((d, i) => {
+    const x = i * (bw + gap);
+    if (d.score == null) return '';
+    const parts = [['ideal', d.score], ['rereads', d.rereads ?? 0], ['restores', d.restores ?? 0]];
+    let y = H;
+    const segs = parts.map(([k, v]) => {
+      const h = Math.max(0, v * (H - pad));
+      y -= h;
+      return h > 0.5 ? `<rect class="useg ${k}" x="${x.toFixed(1)}" y="${(y + (k === 'ideal' ? 0 : 1)).toFixed(1)}" width="${bw.toFixed(1)}" height="${Math.max(0, h - (k === 'ideal' ? 0 : 1)).toFixed(1)}" rx="2"/>` : '';
+    }).join('');
+    return `<g><title>${esc(d.day)}: score ${pct(d.score)} · rereads ${pct(d.rereads)} · re-stores ${pct(d.restores)} · ${wu(d.weighted)} wu over ${d.responses} responses</title>${segs}<rect class="uhit" x="${x}" y="0" width="${bw + gap}" height="${H}"/></g>`;
+  }).join('');
+  const lbl = (i) => esc(days[i].day.slice(5));
+  return `<figure class="uchart"><svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="Efficiency per day">${bars}</svg>
+    <figcaption><span>${lbl(0)}</span><span>${lbl(days.length - 1)}</span></figcaption></figure>`;
+}
+
+function legendHtml(eff) {
+  return `<ul class="ulegend">
+    <li><i class="ideal"></i><span><b>Score ${pct(eff.score)}</b> ideal ÷ actual</span></li>
+    <li><i class="rereads"></i><span><b>${pct(eff.rereads)}</b> ${FIXES.rereads.label}</span><a href="${FIXES.rereads.href}">Fix: ${esc(FIXES.rereads.fix)}</a></li>
+    <li><i class="restores"></i><span><b>${pct(eff.restores)}</b> ${FIXES.restores.label}</span><a href="${FIXES.restores.href}">Fix: ${esc(FIXES.restores.fix)}</a></li>
+  </ul>`;
+}
+
+/** Context over time, with CAP (dashed) and the nudge threshold (dotted). */
+export function curveSvg(curve, { cap, nudge, w = 120, h = 30 } = {}) {
+  if (!curve?.length) return '<svg class="ucurve" viewBox="0 0 120 30"></svg>';
+  const t0 = curve[0][0], t1 = curve.at(-1)[0] || t0 + 1;
+  const ymax = Math.max(...curve.map((p) => p[1]), cap || 0, nudge || 0, 1) * 1.05;
+  const X = (t) => (t1 === t0 ? w / 2 : ((t - t0) / (t1 - t0)) * (w - 2) + 1);
+  const Y = (v) => h - 1 - (v / ymax) * (h - 2);
+  const d = curve.map((p, i) => `${i ? 'L' : 'M'}${X(p[0]).toFixed(1)},${Y(p[1]).toFixed(1)}`).join('');
+  const line = (v, cls) => (v ? `<line class="${cls}" x1="0" x2="${w}" y1="${Y(v).toFixed(1)}" y2="${Y(v).toFixed(1)}"/>` : '');
+  return `<svg class="ucurve" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" aria-hidden="true">${line(cap, 'ucap')}${line(nudge, 'unudge')}<path d="${d}"/></svg>`;
+}
+
+function sessionLink(s) {
+  if (s.in_casa) return `#claude/${esc(s.id)}`;
+  return `#claude/ext/${esc(s.runner)}/${esc(s.id)}`;
+}
+
+function rankHtml(list, settings) {
+  if (!list?.length) return '<p class="uerr">No sessions in this period.</p>';
+  return `<ol class="urank">${list.map((s) => `<li><a href="${sessionLink(s)}">
+    <span class="urt"><b>${esc(s.title || s.id.slice(0, 8))}</b><em class="usrc-b ${esc(s.source)}">${esc(SOURCE[s.source] || s.source)}</em></span>
+    <span class="urs">${pct(s.share, 1)} of use · score ${pct(s.score)} · peak ${ktok(s.peak_ctx)} · median ${ktok(s.median_ctx)}${s.sub_share > 0.05 ? ` · ${pct(s.sub_share)} subagents` : ''}</span>
+    <span class="urb"><i class="ubar"><i style="width:${Math.min(100, (s.share ?? 0) * 100).toFixed(1)}%"></i></i>${curveSvg(s.curve, { cap: settings.cap, nudge: settings.nudge_ctx })}</span>
+    <span class="urs dim">${esc(s.project || '')}</span></a></li>`).join('')}</ol>`;
+}
+
+function barsHtml(list, label = (x) => x.key, extra = () => '') {
+  if (!list?.length) return '<p class="uerr">Nothing recorded.</p>';
+  const max = Math.max(...list.map((x) => x.share ?? 0), 0.0001);
+  return `<ul class="ubars">${list.map((x) => `<li><span>${esc(label(x))}</span><i class="ubar"><i style="width:${(100 * (x.share ?? 0) / max).toFixed(1)}%"></i></i><b>${pct(x.share, 1)}</b>${extra(x)}</li>`).join('')}</ul>`;
+}
+
+const DOW = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+export function heatHtml(grid) {
+  const max = Math.max(...grid.flat(), 0);
+  if (!max) return '<p class="uerr">No use in this period.</p>';
+  const cells = grid.map((row, d) => `<span class="uhl">${DOW[d]}</span>${row.map((v, h) => {
+    const k = v / max;
+    return `<i style="--k:${k.toFixed(3)}" title="${DOW[d]} ${String(h).padStart(2, '0')}:00 · ${wu(v)} wu"></i>`;
+  }).join('')}`).join('');
+  return `<div class="uheat">${cells}<span></span>${Array.from({ length: 24 }, (_, h) => `<b>${h % 6 === 0 ? h : ''}</b>`).join('')}</div>`;
+}
+
+export function usageHtml(d, now = Date.now()) {
+  if (!d) return '<p class="empty">loading…</p>';
+  if (d.error) return `<div class="uprob bad"><b>Could not load usage</b> ${esc(d.error)}</div>`;
+  const t = d.totals.weighted;
+  const T = t.total || 0;
+  const split = (k) => (T ? t[k] / T : null);
+  const days = [1, 7, 30].map((n) => `<button type="button" data-udays="${n}" class="${n === d.days ? 'sel' : ''}">${n === 1 ? '24 h' : `${n} d`}</button>`).join('');
+  return `<div class="chead"><button class="back" data-back type="button" aria-label="Back"><svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2"/></svg></button>
+      <span class="chead-t"><b>Usage</b><s>Both accounts · weighted, never money</s></span><button class="ulink" data-usettings type="button">Settings</button></div>
+    <div class="useg-ctl">${days}</div>
+    ${problemsHtml(d.problems)}
+    <div class="ugrid">
+      ${(d.accounts || []).map((a) => accountCardHtml(a, now)).join('') || '<div class="uprob bad"><b>Missing data</b> No account has a runner configured.</div>'}
+      <section class="ucard ueff">
+        <h3><b>Efficiency</b><s>CAP ${ktok(d.efficiency.cap)} · ${d.days === 1 ? 'last 24 h' : `last ${d.days} days`}</s></h3>
+        <div class="ubig">${pct(d.efficiency.score)}</div>
+        ${effChartHtml(d.efficiency.by_day)}
+        ${legendHtml(d.efficiency)}
+        ${src('Ideal ÷ actual weighted use, input and output held fixed, each context stream replayed in order: writes only for growth, reads capped at CAP. 100% is unreachable; watch the trend with CAP fixed.')}
+      </section>
+      <section class="ucard">
+        <h3><b>Where it went</b><s>${d.totals.responses.toLocaleString()} responses · ${d.session_count} sessions</s></h3>
+        <div class="usplit"><i style="flex:${(split('cache_read') ?? 0).toFixed(4)}" class="s1"></i><i style="flex:${(split('cache_write') ?? 0).toFixed(4)}" class="s2"></i><i style="flex:${(split('output') ?? 0).toFixed(4)}" class="s3"></i></div>
+        <div class="ukv"><span>Cache reads <b>${pct(split('cache_read'))}</b></span><span>Cache writes <b>${pct(split('cache_write'))}</b></span><span>Output <b>${pct(split('output'))}</b></span><span>Input <b>${pct(split('input'))}</b></span></div>
+        <div class="ukv"><span>Top 10 sessions <b>${pct(d.top10_share)}</b></span><span>Top 1 <b>${pct(d.top1_share)}</b></span><span>Subagents <b>${pct(d.subagent_share)}</b></span></div>
+        ${src(`Transcripts scanned by each runner, deduped by message.id. Weighted with relative per-model weights (settings); ${T ? `${wu(T)} wu total` : 'no use'}.`)}
+      </section>
+      <section class="ucard uwide">
+        <h3><b>Sessions by weighted use</b><s>context curve: dashed = CAP, dotted = nudge</s></h3>
+        ${rankHtml(d.sessions?.slice(0, 12), d.settings)}
+        ${src('A session includes its subagents. Score is that session\'s own ideal ÷ actual.')}
+      </section>
+      <section class="ucard"><h3><b>By source</b></h3>${barsHtml(d.sources, (x) => SOURCE[x.key] || x.key, (x) => `<s>${pct(x.score)}</s>`)}
+        ${src('casa = in casa\'s session index; cron = a non-interactive entrypoint (claude -p, Agent SDK scripts); interactive = the terminal UI (tmux, Remote Control).')}</section>
+      <section class="ucard"><h3><b>By project</b></h3>${barsHtml(d.projects, (x) => String(x.key).replace(/^.*[\\/]([^\\/]+[\\/][^\\/]+)$/, '$1'), (x) => `<s>${pct(x.score)}</s>`)}
+        ${src('The session\'s working directory. Right column: efficiency score.')}</section>
+      <section class="ucard"><h3><b>By model</b></h3>${barsHtml(d.models)}${src('Per-response model id from the transcript.')}</section>
+      <section class="ucard"><h3><b>By tool</b></h3>${barsHtml(d.tools)}
+        ${src('Weighted use of the responses that CALLED each tool (split evenly when one response called several). The tool\'s output is paid for by the next response.')}</section>
+      <section class="ucard"><h3><b>Subagents</b><s>${pct(d.subagent_share)} of all use</s></h3>${barsHtml(d.agent_types, (x) => x.key, (x) => `<s>${pct(x.score)}</s>`)}
+        ${src('Sidechain responses, by the subagent type Claude Code recorded.')}</section>
+      <section class="ucard uwide"><h3><b>When</b><s>${esc(d.tz)}</s></h3>${heatHtml(d.heatmap)}${src('Weighted use by weekday and hour, house time. Darker = more.')}</section>
+    </div>
+    <p class="usrc">Generated ${when(d.generated, now)}. ${(d.scans || []).map((s) => `${esc(s.runner)}: ${s.rows.toLocaleString()} rows, last report ${when(s.last_at, now)}${s.more ? ' (backfilling)' : ''}`).join(' · ')}</p>`;
+}
+
+// ------------------------------------------------------------ settings ---
+const FIELDS = [
+  ['cap', 'Efficiency CAP (tokens)', 'Keep it fixed when comparing over time.'],
+  ['nudge_ctx', 'Nudge above this context (tokens)', 'With “active within” below.'],
+  ['nudge_active_min', 'Active within (minutes)', ''],
+  ['resume_idle_min', 'Resume warning after idle (minutes)', 'The prompt cache lasts at most 60.'],
+  ['resume_ctx', 'Resume warning above this context (tokens)', ''],
+];
+
+export function settingsHtml(s, saved = null) {
+  if (!s) return '<p class="empty">loading…</p>';
+  if (s.error) return `<div class="uprob bad"><b>Could not load settings</b> ${esc(s.error)}</div>`;
+  return `<div class="chead"><button class="back" data-uback type="button" aria-label="Back"><svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2"/></svg></button>
+      <span class="chead-t"><b>Usage settings</b><s>Stored in casa, the same on every device</s></span></div>
+    <form class="cform usettings" data-form="usettings">
+      ${FIELDS.map(([k, label, hint]) => `<label>${esc(label)}<input name="${k}" type="number" inputmode="numeric" value="${esc(s.settings[k])}">${hint ? `<s>${esc(hint)}</s>` : ''}</label>`).join('')}
+      <button class="cnew" type="submit">Save</button>
+      ${saved ? `<p class="usrc ${saved.ok ? '' : 'uerr'}">${esc(saved.text)}</p>` : ''}
+    </form>
+    <section class="ucard"><h3><b>Relative weights</b><s>ratios only, never money</s></h3>
+      <table class="utable"><thead><tr><th>model prefix</th><th>in</th><th>out</th><th>read</th><th>write 5m</th><th>write 1h</th></tr></thead>
+      <tbody>${(s.weights || []).map((w) => `<tr><td>${esc(w.model)}</td><td>${w.input}</td><td>${w.output}</td><td>${w.cache_read}</td><td>×${w.write_5m}</td><td>×${w.write_1h}</td></tr>`).join('')}</tbody></table>
+      ${src('API list prices per million tokens, used only as ratios. Writes are multiples of input. The longest matching prefix applies; a model with none is listed as missing on the Usage page. Change them with PUT /api/v1/claude/usage/settings.')}
+    </section>`;
+}
+
+// -------------------------------------------------- the session meter ---
+/**
+ * The strip above a session's transcript. `controllable` is false for
+ * sessions casa did not start: they get the numbers, read-only, no buttons.
+ */
+export function meterHtml(m, { controllable = false, busy = false, now = Date.now() } = {}) {
+  if (!m) return '';
+  if (m.ok === false || m.error) return `<div class="umeter bad"><b>Usage</b><span>${esc(m.error || 'unavailable')}</span></div>`;
+  const s = m.settings;
+  const links = [];
+  if (m.handoffs?.from) links.push(`<a href="#claude/${esc(m.handoffs.from)}">↖ continued from an earlier session</a>`);
+  for (const id of m.handoffs?.to || []) links.push(`<a href="#claude/${esc(id)}">↘ continued in a fresh session</a>`);
+  const hot = m.ctx != null && m.ctx > s.nudge_ctx;
+  const strip = `<div class="umeter${hot ? ' hot' : ''}">
+    <span><s>Context</s><b>${ktok(m.ctx)}</b></span>
+    <span><s>Last hour</s><b>${wu(m.per_hour)} wu</b></span>
+    <span><s>Today</s><b>${pct(m.share_today)}</b></span>
+    <span><s>7 days</s><b>${pct(m.share_week)}</b></span>
+    <span><s>Score</s><b>${pct(m.score)}</b></span>
+    ${curveSvg(m.curve, { cap: s.cap, nudge: s.nudge_ctx, w: 300, h: 26 })}
+  </div>`;
+  const acts = (compactFirst) => (controllable ? `<div class="cacts"><button type="button" class="yes" data-ucompact${busy ? ' disabled' : ''}>${compactFirst ? 'Compact now' : 'Compact'}</button><button type="button" class="no" data-ufresh${busy || m.handoffs?.writing ? ' disabled' : ''}>Fresh start</button></div>` : '<p class="usrc">Read-only: casa did not start this session, so it cannot compact it.</p>');
+  const nudge = m.nudge?.on ? `<div class="unudge-card"><b>This session is getting expensive</b><p>${esc(m.nudge.why)}. Every response rereads the whole context.</p>${acts(false)}
+    <p class="usrc">Threshold: over ${ktok(s.nudge_ctx)} and active within ${s.nudge_active_min} min · <a href="#claude/usage/settings">change</a></p></div>` : '';
+  const resume = !m.nudge?.on && m.resume?.on ? `<div class="unudge-card idle"><b>Compact before resuming?</b><p>${esc(m.resume.why)}.</p>${acts(true)}
+    <p class="usrc">Threshold: idle over ${s.resume_idle_min} min with over ${ktok(s.resume_ctx)} · <a href="#claude/usage/settings">change</a></p></div>` : '';
+  const writing = m.handoffs?.writing ? '<div class="usrc">Fresh start: waiting for the handoff…</div>' : '';
+  return `${strip}${links.length ? `<p class="ulinks">${links.join(' ')}</p>` : ''}${writing}${nudge}${resume}
+    <p class="usrc">Transcripts, as of ${when(m.last_ts, now)} · weighted, not money${m.unknown_models?.length ? ` · <span class="uerr">${m.unknown_models.map((u) => `${u.n} on ${esc(u.model)} unweighted`).join(', ')}</span>` : ''}</p>`;
+}

@@ -114,7 +114,10 @@ configuration.
 JSON frames over one WebSocket, each typed by `type`; an unknown type is
 ignored on both sides. `hello` carries `v` (currently 1), and casa refuses
 other versions by name. Runner to casa: `hello`, `ev` (durable, acked),
-`file` (durable, acked), `delta` and `usage` (ephemeral), `reply`. Casa to
+`file` (durable, acked), `scan` (durable, acked; see below), `delta` and `usage`
+(ephemeral), `reply`. casa's `welcome` carries `features` (today `["scan1"]`);
+a runner sends a `scan` frame only to a casa that lists `scan1`, so either side
+can be deployed first. Casa to
 runner: `welcome`, `ack`, `reject`, `req` (`start`, `send`, `answer`,
 `interrupt`, `mode`, `model`, `close`, `rename`, `upload`, `external_list`,
 `external_read`, `takeover_check`).
@@ -123,11 +126,29 @@ Tool approvals are answered ONLY by `req answer`, which casa sends ONLY from
 the phone's cookie-authenticated `POST …/answer`. No tool and no other session
 has a path to it.
 
+## Usage scanner
+
+`src/scanner.mjs` reads EVERY transcript under `<configDir>/projects` (not
+only phone sessions: the tmux fleet, Remote Control and `claude -p` share the
+subscription) and sends one row per model response, deduped by `message.id`,
+in `scan` frames of up to 2000 rows (`v: 1`). Read-only; it never calls a
+model. It keeps byte offsets in `scan-state.json` beside the config
+(`scanStateFile` overrides), committed only after casa acks, so a crash
+re-sends rather than loses, and the first run backfills everything on disk.
+Source tag: `casa` for sessions this runner started (casa's own index
+overrides), `cron` for any non-`cli` entrypoint (`sdk-cli` = `claude -p`,
+`sdk-ts`/`sdk-py` = SDK programs), else `interactive`. `"scan": false` in the
+config turns it off; `scanIntervalSec` (default 15) sets the poll.
+
+A read-only dry run over this machine's transcripts, through casa's real
+aggregation, connecting to nothing: `npm run build && node tools/usage-dryrun.mjs`
+from the repo root.
+
 ## Layout
 
 `src/safety.mjs` (the guards), `src/session.mjs` (one SDK session),
 `src/normalize.mjs` (SDK message to casa event), `src/runner.mjs` (requests),
 `src/link.mjs` (the socket), `src/external.mjs` (sessions not started here),
 `src/config.mjs`, `src/main.mjs`. In-process MCP tools (`show_user` today) are
-built in `RunnerSession.options()`. A later usage scanner, or agent-to-agent
-tools, belong in modules of their own beside these.
+built in `RunnerSession.options()`. The usage scanner is `src/scanner.mjs`; agent-to-agent
+tools belong in modules of their own beside these.
