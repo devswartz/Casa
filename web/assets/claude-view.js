@@ -12,6 +12,7 @@
 import { svg } from './icons.js?v=22';
 import { esc } from './parts.js?v=22';
 import { chipUsageHtml, popoverUsageRows } from './usage-view.js?v=22';
+import { teamCardHtml, teamEventHtml, teamToolLine, teamsOf } from './team-view.js?v=22';
 
 export const MODES = [
   ['default', 'Ask'], ['acceptEdits', 'Accept edits'], ['plan', 'Plan'], ['bypassPermissions', 'Bypass'],
@@ -163,7 +164,7 @@ function oneLine(name, input) {
     case 'WebFetch': return i.url;
     case 'WebSearch': return i.query;
     case 'Skill': return i.skill || i.command;
-    default: return '';
+    default: return name.startsWith('mcp__casa__') ? teamToolLine(name, i) : '';
   }
 }
 
@@ -305,8 +306,8 @@ function itemHtml(ev, log, now) {
     }
     case 'fault':
       return `<div class="cfault"><b>Stopped by the billing guard</b><p>${esc(e.code)}: ${esc(e.detail)}</p></div>`;
-    case 'note': return `<div class="cline${e.level === 'error' ? ' bad' : e.level === 'warn' ? ' warn' : ''}">${esc(e.text)}</div>`;
-    default: return '';
+    case 'note': return `<div class="cline${e.level === 'error' ? ' bad' : e.level === 'warn' ? ' warn' : ''}">${e.link ? `<a href="#claude/${esc(e.link)}" data-sid="${esc(e.link)}">${esc(e.text)}</a>` : esc(e.text)}</div>`;
+    default: return teamEventHtml(e) ?? '';
   }
 }
 
@@ -325,6 +326,7 @@ function askInputHtml(a) {
     case 'Edit': return `<div class="tpath">${esc(i.file_path)}</div>${diffHtml(i.old_string, i.new_string)}`;
     case 'MultiEdit': return `<div class="tpath">${esc(i.file_path)}</div>${(i.edits || []).map((e) => diffHtml(e.old_string, e.new_string)).join('')}`;
     case 'Write': return `<div class="tpath">${esc(i.file_path)}</div>${diffHtml('', i.content, 2, 60)}`;
+    case 'casa_deploy': return `<div class="cplan">${md(i.task)}</div>${i.model ? `<p class="tdesc">on ${esc(i.model)}</p>` : ''}`;
     default: {
       const line = oneLine(a.tool, i);
       return line ? `<div class="tpath">${esc(line)}</div>` : `<pre class="cjson">${esc(JSON.stringify(i, null, 2))}</pre>`;
@@ -435,7 +437,9 @@ export function extState(x, online = true, now = Date.now()) {
  * owned ids out; the id check here covers a list fetched before the take-over).
  */
 export function mergeSessions(ov, ext = {}, now = Date.now()) {
-  const items = (ov?.sessions || []).map((s) => ({
+  // Workers live under their manager's card, never in the main list; a
+  // manager is pinned at the top (teamsOf), and a rotated-away one is history.
+  const items = (ov?.sessions || []).filter((s) => !s.parent_id && !(s.role === 'manager' && !s.rotated_to)).map((s) => ({
     kind: 'casa', id: s.id, runner: s.runner, title: s.title, project: s.project,
     last: s.last_activity || s.created_at || 0, status: s.status, pending: s.pending || 0,
   }));
@@ -574,8 +578,9 @@ export function listHtml(ov, ext = {}, now = Date.now(), closed = {}, ui = {}) {
   const filter = ui.filter === 'casa' ? 'casa' : 'all';
   const runners = ov.runners || [];
   const sessions = ov.sessions || [];
-  const waiting = sessions.filter((s) => s.status === 'waiting').length;
-  const running = sessions.filter((s) => ['running', 'starting'].includes(s.status)).length;
+  // Workers never wait on Devon, and their running is the manager's business.
+  const waiting = sessions.filter((s) => s.status === 'waiting' && !s.parent_id).length;
+  const running = sessions.filter((s) => ['running', 'starting'].includes(s.status) && !s.parent_id).length;
   const faulted = runners.filter((r) => r.fault).length + sessions.filter((s) => s.status === 'fault').length;
   const offline = runners.filter((r) => !r.online).length;
   const head = faulted ? ['bad', `${faulted} billing-guard fault${faulted === 1 ? '' : 's'}`]
@@ -594,6 +599,17 @@ export function listHtml(ov, ext = {}, now = Date.now(), closed = {}, ui = {}) {
 
   const multi = runners.length > 1;
   const items = applyFilter(mergeSessions(ov, ext, now), filter);
+  // Teams first: one pinned card per manager, its workers folded under it.
+  const teams = teamsOf(sessions).sort((a, b) => (b.manager.last_activity || 0) - (a.manager.last_activity || 0));
+  const teamsBody = teams.map((t) => {
+    const r = runnerOf(ov, t.manager.runner);
+    return teamCardHtml(t, {
+      open: !!ui.teams?.[t.manager.id],
+      badge: QUIET.has(t.manager.status) ? '' : badge(t.manager.status, !!r?.online),
+      when: `<span>${esc(whenLabel(t.manager.last_activity || t.manager.created_at || 0, now))}</span>`,
+      where: multi ? `<span>${esc(machineOf(ov, t.manager.runner))}</span>` : '',
+    });
+  }).join('');
   const buckets = new Map();
   for (const it of items) {
     const b = bucketOf(it.last, now);
@@ -606,16 +622,31 @@ export function listHtml(ov, ext = {}, now = Date.now(), closed = {}, ui = {}) {
   })).join('');
 
   const looking = filter === 'all' ? runners.filter((r) => r.online && !ext[r.id]?.sessions && !ext[r.id]?.error).map((r) => machineName(r, ov)) : [];
-  const empty = filter === 'casa' ? 'No sessions started in casa yet.' : looking.length ? '' : 'No sessions yet.';
+  const empty = teamsBody ? '' : filter === 'casa' ? 'No sessions started in casa yet.' : looking.length ? '' : 'No sessions yet.';
 
   return `<div class="labhd chd ${head[0]}"><i></i><b>${esc(head[1])}${head[2] ? `<span class="cfull">${head[2]}</span>` : ''}</b>${ui.tools ? `<span class="ctools">${ui.tools}</span>` : ''}${indicatorHtml(ov, ui.pop, ext, now)}</div>
     ${warn.map((w) => `<div class="cwarn">${w}</div>`).join('')}
+    ${teamsBody ? `<div class="cteams">${teamsBody}</div>` : ''}
     <div class="cbar">
       <button class="cnew" data-new type="button"${runners.some((r) => r.online && !r.fault) ? '' : ' disabled'}>${svg('add')}New session</button>
       <div class="cseg" role="group" aria-label="Show">${FILTERS.map(([k, l]) => `<button type="button" data-filter="${k}" aria-pressed="${k === filter}">${l}</button>`).join('')}</div>
     </div>
     ${body || (empty ? `<p class="empty">${empty}</p>` : '')}
     ${looking.length ? `<p class="cline">Looking for terminal sessions on ${esc(looking.join(' and '))}…</p>` : ''}`;
+}
+
+/**
+ * "Manager" when starting: a project's manager takes the team role (one per
+ * project). Its default comes from the project's settings; a project that
+ * already has a manager says so and links to it instead.
+ */
+export function teamToggle(r, project, ov, form = {}) {
+  if (!(r?.features || []).includes('team1')) return '';
+  const existing = (ov?.sessions || []).find((s) => s.role === 'manager' && !s.parent_id && !s.rotated_to && !s.archived && s.status !== 'fault' && s.runner === r.id && s.project === project);
+  if (existing) return `<p class="cfoot cmgr-has">${svg('account_tree')}<span>${esc(project)} has a manager: <a href="#claude/${esc(existing.id)}" data-sid="${esc(existing.id)}">${esc(existing.title)}</a>. Talk to it, or start a plain session here.</span></p>`;
+  const def = (ov?.projects || []).find((p) => p.runner === r.id && p.project === project)?.manager_default === true;
+  const on = form.manager === undefined || form.manager === null ? def : form.manager === true || form.manager === 'on';
+  return `<label class="ctoggle"><input type="checkbox" name="manager"${on ? ' checked' : ''}><span><b>Manager</b><s>Plans and delegates to workers; you talk only to it.</s></span></label>`;
 }
 
 export function newHtml(ov, form = {}) {
@@ -628,6 +659,7 @@ export function newHtml(ov, form = {}) {
       ${runners.length > 1 ? `<label>Machine<select name="runner">${runners.map((x) => `<option value="${esc(x.id)}"${x.id === r.id ? ' selected' : ''}>${esc(machineName(x, ov))}</option>`).join('')}</select></label>` : `<input type="hidden" name="runner" value="${esc(r.id)}">`}
       <div class="cfl">Project</div>
       <div class="cchips">${r.projects.map((p) => `<label class="cchip"><input type="radio" name="project" value="${esc(p.name)}"${p.name === project ? ' checked' : ''}><span><b>${esc(p.name)}</b><s>${esc(p.path)}</s></span></label>`).join('')}</div>
+      ${teamToggle(r, project, ov, form)}
       <div class="cpair">
         <label>Model<select name="model"><option value="">Default</option>${(r.models || []).filter((m) => m.value !== 'default').map((m) => `<option value="${esc(m.value)}"${m.value === form.model ? ' selected' : ''}>${esc(m.label)}</option>`).join('')}</select></label>
         <label>Permissions<select name="mode">${MODES.map(([k, l]) => `<option value="${k}"${k === (form.mode || 'default') ? ' selected' : ''}>${l}</option>`).join('')}</select></label>
@@ -640,12 +672,12 @@ export function sessionHeadHtml(s, ov, online) {
   const r = runnerOf(ov, s.runner);
   const models = r?.models || [];
   return `<div class="chead"><button class="back" data-back type="button" aria-label="Back to sessions">${svg('chevron_left')}<span>Sessions</span></button>
-      <span class="chead-t"><b data-rename>${esc(s.title)}</b><s>${esc(s.project)} · ${esc(machineOf(ov, s.runner, s.machine))}</s></span>${badge(s.status, online)}</div>
-    <div class="cctl">
+      <span class="chead-t"><b${s.parent_id ? '' : ' data-rename'}>${esc(s.title)}</b><s>${esc(s.project)} · ${esc(machineOf(ov, s.runner, s.machine))}</s></span>${badge(s.status, online)}</div>
+    ${s.parent_id ? '' : `<div class="cctl">
       <select data-ctl="mode" aria-label="Permission mode">${MODES.map(([k, l]) => `<option value="${k}"${k === s.mode ? ' selected' : ''}>${l}</option>`).join('')}</select>
       <select data-ctl="model" aria-label="Model"${online ? '' : ' disabled'}><option value="">${esc(s.model || 'Default model')}</option>${models.filter((m) => m.value !== 'default' && m.value !== s.model).map((m) => `<option value="${esc(m.value)}">${esc(m.label)}</option>`).join('')}</select>
       <span class="cusage">${s.tokens_out ? `${tokens(s.tokens_in)} in · ${tokens(s.tokens_out)} out` : ''}</span>
-    </div>
+    </div>`}
     ${s.status === 'fault' ? `<div class="cfault"><b>Stopped by the billing guard</b><p>${esc(s.fault || '')}</p></div>` : ''}
     ${usageLine(r?.usage) ? `<div class="cline meta">${usageLine(r.usage)}</div>` : ''}
     ${!online ? `<div class="cwarn">${esc(machineOf(ov, s.runner, s.machine))} is offline. The history is here; nothing can be sent until it is back.</div>` : ''}`;

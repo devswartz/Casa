@@ -863,7 +863,7 @@ export class ClaudeHub {
         machine: h?.machine ?? null, platform: h?.platform ?? null, version: h?.version ?? null, sdk: h?.sdk ?? null,
         since: c?.since ?? null, last_seen: (this.lastHello.get(en.id)?.seen) ?? null,
         projects: h?.projects ?? [], models: h?.models ?? [], commands: h?.commands ?? [],
-        fault: h?.fault ?? null,
+        fault: h?.fault ?? null, features: h?.features ?? [],
         usage: this.usage.get(en.id) ?? null,
       };
     });

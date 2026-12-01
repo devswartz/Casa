@@ -19,6 +19,7 @@ import {
   askHtml, composerHtml, extComposer, extHeadHtml, extViewState, latestTodos, listHtml, logHtml, machineName, mergeSessions,
   newHtml, sessionHeadHtml, todoHtml,
 } from './claude-view.js?v=22';
+import { WORKER_LOCK, defaultsHtml, teamPanelHtml, workerHeadHtml } from './team-view.js?v=22';
 import { followDom } from './claude-scroll.js?v=22';
 import { goBack, goTo, replaceWith } from './claude-nav.js?v=22';
 import { meterHtml, settingsHtml, usageHtml } from './usage-view.js?v=22';
@@ -1466,9 +1467,14 @@ const CL = {
   ext: {}, extView: null, extPoll: 0, extTick: 0,
   form: {}, sending: false,
   closed: {}, // list groups the viewer collapsed, by key; outlives every repaint
-  ui: { filter: claudeFilterSaved(), pop: null }, // All / Started in casa, and the open machine popover
+  ui: { filter: claudeFilterSaved(), pop: null, teams: {} }, // All / Started in casa, the open machine popover, unfolded teams
+  team: null, teamOpen: claudeTeamOpenSaved(), teamTimer: 0, teamDefs: null, teamSaved: null, // the open session's team panel
   follow: null, listY: null, sideY: 0, // see claude-scroll.js / claude-nav.js
 };
+
+function claudeTeamOpenSaved() {
+  try { return localStorage.getItem('casa.claude.teamOpen') !== '0'; } catch { return true; }
+}
 
 function claudeFilterSaved() {
   try { return localStorage.getItem('casa.claude.filter') === 'casa' ? 'casa' : 'all'; } catch { return 'all'; }
@@ -1525,6 +1531,9 @@ function claudeFrame(f) {
       CL.session = f.session;
       if (changed) { claudePaintHead(); claudePaintComposer(); }
     }
+    // A member of the open team moved: refresh the panel (throttled).
+    const rootId = CL.team?.root?.id;
+    if (rootId && (f.session.root_id === rootId || f.session.id === rootId)) claudeLoadTeam(false);
     claudePaintSide();
     if (!CL.sid && CL.route === 'claude') claudePaintList();
     return;
@@ -1564,6 +1573,8 @@ async function claudeSync() {
     CL.session = d.session;
     CL.online = d.online;
     CL.pending = d.pending;
+    CL.team = d.team || null;
+    claudePaintTeam();
     const fresh = d.events.filter((x) => x.seq > CL.lastSeq);
     if (fresh.length) claudeAccept(fresh); else claudePaintLog();
     claudePaintHead();
@@ -1687,6 +1698,55 @@ function claudePaintHead() {
   if (h && CL.session) h.innerHTML = sessionHeadHtml(CL.session, CL.ov, CL.online);
 }
 
+/* ---- teams: the panel in a manager's (or worker's) view ---- */
+const claudeIsManager = () => CL.session?.role === 'manager' && !CL.session?.parent_id;
+
+function claudePaintTeam() {
+  const el = $('cl-team');
+  if (!el) return;
+  const s = CL.session;
+  if (!s || (!s.parent_id && s.role !== 'manager')) { el.innerHTML = ''; return; }
+  const defs = claudeIsManager() ? ((CL.ov?.projects || []).find((p) => p.runner === s.runner && p.project === s.project)
+    || { runner: s.runner, project: s.project, manager_default: false, ask_deploy: false, models: { light: 'haiku', standard: 'sonnet', heavy: 'opus' } }) : null;
+  const keepDefs = el.querySelector('details.cdefs')?.open;
+  el.innerHTML = `${s.parent_id ? workerHeadHtml(s, CL.team) : ''}${teamPanelHtml(CL.team, { self: s.id, open: CL.teamOpen, defaults: defs, isManager: claudeIsManager() })}`;
+  if (CL.teamSaved && defs) {
+    const d = el.querySelector('details.cdefs');
+    if (d) d.outerHTML = defaultsHtml(defs, CL.teamSaved).replace('<details class="cdefs">', '<details class="cdefs" open>');
+    CL.teamSaved = null;
+  } else if (keepDefs) el.querySelector('details.cdefs')?.setAttribute('open', '');
+}
+
+/** The team digest (meters come from the scanner, so it is fetched, not pushed). At most every 3 s. */
+function claudeLoadTeam(now = true) {
+  const sid = CL.sid;
+  if (!sid || !CL.session || (!CL.session.parent_id && CL.session.role !== 'manager')) return;
+  clearTimeout(CL.teamTimer);
+  CL.teamTimer = setTimeout(async () => {
+    try {
+      const t = await apiJson(`/api/v1/claude/sessions/${sid}/team`);
+      if (sid !== CL.sid) return;
+      CL.team = t;
+      claudePaintTeam();
+    } catch { /* the last good panel stays; the next frame retries */ }
+  }, now ? 0 : 3000);
+}
+
+async function claudeTeamDefaults(form) {
+  const fd = new FormData(form);
+  const body = {
+    manager_default: fd.get('manager_default') === 'on', ask_deploy: fd.get('ask_deploy') === 'on',
+    models: Object.fromEntries(['light', 'standard', 'heavy'].map((k) => [k, String(fd.get(k) || '').trim()]).filter(([, v]) => v)),
+  };
+  const r = await api(`/api/v1/claude/projects/${encodeURIComponent(form.dataset.runner)}/${encodeURIComponent(form.dataset.project)}`, { method: 'PUT', body: JSON.stringify(body) });
+  const d = await r.json().catch(() => ({}));
+  if (r.ok && CL.ov) {
+    CL.ov.projects = [...(CL.ov.projects || []).filter((p) => !(p.runner === d.runner && p.project === d.project)), d];
+  }
+  CL.teamSaved = r.ok ? { ok: true, text: 'Saved. New workers and managers use these.' } : { ok: false, text: `Not saved: ${d.detail || d.error || r.status}` };
+  claudePaintTeam();
+}
+
 function claudePaintLog() {
   const log = $('cl-log');
   if (!log) return;
@@ -1725,7 +1785,7 @@ function claudePaintComposer() {
     online: isNew ? true : ext ? ext.online : CL.online,
     status: isNew || ext ? 'idle' : CL.session?.status,
     draft: CL.draft, commands: claudeCommands(), slash: CL.slash,
-    notice: ext?.notice || null, lock: ext?.lock || null,
+    notice: ext?.notice || null, lock: ext?.lock || (CL.session?.parent_id && !isNew ? WORKER_LOCK : null),
   });
   const t2 = c.querySelector('textarea');
   if (t2) {
@@ -1797,7 +1857,7 @@ async function claudeSend(compactFirst) {
     if (CL.route === 'claude/new') {
       const form = $('view-claude').querySelector('form[data-form="new"]');
       const fd = new FormData(form);
-      const body = { runner: fd.get('runner'), project: fd.get('project'), model: fd.get('model') || null, mode: fd.get('mode'), text, images, files };
+      const body = { runner: fd.get('runner'), project: fd.get('project'), model: fd.get('model') || null, mode: fd.get('mode'), text, images, files, manager: fd.get('manager') === 'on' };
       const r = await api('/api/v1/claude/sessions', { method: 'POST', body: JSON.stringify(body) });
       const d = await r.json().catch(() => ({}));
       if (!r.ok) { banner(`Not started: ${d.detail || d.error || r.status}`); return; }
@@ -1880,7 +1940,30 @@ function claudeWire(el) {
     }
     if (t.closest('[data-latest]')) { CL.follow?.latest(); return; }
     if (usageClick(t)) return;
+    const fold = t.closest('[data-team-fold]');
+    if (fold) {
+      const id = fold.dataset.teamFold;
+      if (CL.ui.teams[id]) delete CL.ui.teams[id]; else CL.ui.teams[id] = true;
+      claudeRepaintLists();
+      return;
+    }
+    if (t.closest('[data-panel]')) {
+      CL.teamOpen = !CL.teamOpen;
+      try { localStorage.setItem('casa.claude.teamOpen', CL.teamOpen ? '1' : '0'); } catch { /* a convenience only */ }
+      claudePaintTeam();
+      return;
+    }
+    if (t.closest('[data-wstop]')) {
+      confirmSheet({ title: 'Stop this worker?', body: 'It stops now, and so do any workers under it. Its manager is told. Committed work stays on its branch.', yes: 'Stop', onYes: async () => {
+        const r = await api(`/api/v1/claude/sessions/${CL.sid}/stop`, { method: 'POST', body: '{}' });
+        if (!r.ok) { const d = await r.json().catch(() => ({})); banner(`Not stopped: ${d.detail || d.error || r.status}`); }
+        claudeLoadTeam();
+      } });
+      return;
+    }
+    if (t.matches('[data-askdeploy]') || t.closest('form[data-form="tdefs"]') || t.closest('details.cdefs > summary')) return; // handled on change / submit; no navigation
     const row = t.closest('[data-sid]');
+    if (row?.tagName === 'A') ev.preventDefault(); // a link to a team member: one history entry, not two
     if (row) { claudeGo(`claude/${row.dataset.sid}`); return; }
     if (t.closest('[data-new]')) { claudeGo('claude/new'); return; }
     const grp = t.closest('[data-group]');
@@ -1931,18 +2014,29 @@ function claudeWire(el) {
   el.onsubmit = (ev) => {
     ev.preventDefault();
     if (ev.target.matches('form[data-form="usettings"]')) { usageSaveSettings(ev.target); return; }
+    if (ev.target.matches('form[data-form="tdefs"]')) { claudeTeamDefaults(ev.target); return; }
     const f = ev.target.closest('form[data-rid]');
     if (f) claudeAnswer(f, 'answer');
   };
   el.onchange = (ev) => {
     const t = ev.target;
     if (t.matches('[data-attach]')) { claudeAttach(t); return; }
+    if (t.matches('[data-askdeploy]')) {
+      const want = t.checked;
+      api(`/api/v1/claude/sessions/${CL.sid}/team`, { method: 'POST', body: JSON.stringify({ ask_deploy: want }) }).then(async (r) => {
+        if (!r.ok) { const d = await r.json().catch(() => ({})); banner(`Not changed: ${d.detail || d.error || r.status}`); t.checked = !want; return; }
+        if (CL.team?.root) CL.team.root.ask_deploy = want;
+        if (CL.session) CL.session.ask_deploy = want ? 1 : 0;
+        claudePaintTeam();
+      });
+      return;
+    }
     if (t.matches('[data-ctl="mode"]')) { claudePost('mode', { mode: t.value }); return; }
     if (t.matches('[data-ctl="model"]')) { if (t.value) claudePost('model', { model: t.value }); return; }
     if (t.closest('form[data-form="new"]')) {
       const fd = new FormData(t.closest('form'));
-      CL.form = { runner: fd.get('runner'), project: fd.get('project'), model: fd.get('model'), mode: fd.get('mode') };
-      if (t.name === 'runner') renderClaude(CL.route);
+      CL.form = { runner: fd.get('runner'), project: fd.get('project'), model: fd.get('model'), mode: fd.get('mode'), manager: t.name === 'project' || t.name === 'runner' ? undefined : fd.get('manager') === 'on' };
+      if (t.name === 'runner' || t.name === 'project') renderClaude(CL.route);
     }
   };
   el.oninput = (ev) => {
@@ -2035,7 +2129,8 @@ async function renderClaude(route) {
       CL.draft = { text: '', images: [], files: [] }; CL.slash = null; CL.commands = [];
     }
     if (CL.meter?.session_id !== sub) CL.meter = null;
-    main(`<div id="cl-head"></div><div id="cl-meter"></div><div id="cl-todo"></div><div class="clog" id="cl-log"></div><div class="clive" id="cl-live" hidden></div><div class="cpending" id="cl-pend"></div><button class="clatest" data-latest type="button" hidden>↓ Latest</button><div id="cl-comp"></div>`);
+    if (CL.team && CL.team.root?.id !== sub && !(CL.team.members || []).some((m) => m.id === sub)) CL.team = null;
+    main(`<div id="cl-head"></div><div id="cl-team"></div><div id="cl-meter"></div><div id="cl-todo"></div><div class="clog" id="cl-log"></div><div class="clive" id="cl-live" hidden></div><div class="cpending" id="cl-pend"></div><button class="clatest" data-latest type="button" hidden>↓ Latest</button><div id="cl-comp"></div>`);
     // Opens on the latest message (or the open approval), and follows only while the reader is at the bottom.
     CL.follow = followDom({ watch: [$('cl-log'), $('cl-live'), $('cl-pend')], pend: $('cl-pend'), pill: el.querySelector('[data-latest]'), root: el });
     claudeFocus();

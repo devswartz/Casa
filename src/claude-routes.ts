@@ -342,7 +342,8 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
     const row = hub!.store.get(req.params.id);
     return {
       ...hub!.use.meter(req.params.id),
-      controllable: !!row,
+      // A worker's meter is for reading: Compact and Fresh start are its manager's.
+      controllable: !!row && !row.parent_id,
       handoffs: hub!.useStore.handoffsOf(req.params.id),
     };
   });

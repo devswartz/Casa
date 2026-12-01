@@ -256,9 +256,22 @@ export function usageHtml(d, now = Date.now()) {
         <p class="usub">By model</p>${barsHtml(d.agent_models, (x) => x.key, (x) => `<s>${pct(x.score)}</s>`)}
         ${src('Sidechain responses, by the subagent type Claude Code recorded, and by model. Shares are of ALL use.')}</section>
       ${idleHtml(d.idle_wakes)}
+      ${workersByModelHtml(d.teams)}
       <section class="ucard uwide"><h3><b>When</b><s>${esc(d.tz)}</s></h3>${heatHtml(d.heatmap)}${src('Weighted use by weekday and hour, house time. Darker = more.')}</section>
     </div>
     <p class="usrc">Generated ${when(d.generated, now)}. ${(d.scans || []).map((s) => `${esc(s.runner)}: ${s.rows.toLocaleString()} rows, last report ${when(s.last_at, now)}${s.more ? ' (backfilling)' : ''}`).join(' · ')}</p>`;
+}
+
+// ------------------------------------------------- workers by model ---
+/** "Workers by model": how many, average weighted use each, how many finished, and the reasons given. */
+export function workersByModelHtml(list) {
+  if (!Array.isArray(list)) return '';
+  if (!list.length) return '<section class="ucard"><h3><b>Workers by model</b></h3><p class="usrc">No manager has started a worker in this period.</p></section>';
+  const max = Math.max(...list.map((g) => g.avg_weighted), 0.0001);
+  return `<section class="ucard"><h3><b>Workers by model</b><s>average weighted use per worker</s></h3>
+    <ul class="ubars">${list.map((g) => `<li><span>${esc(g.model)}</span><i class="ubar"><i style="width:${(100 * g.avg_weighted / max).toFixed(1)}%"></i></i><b>${wu(g.avg_weighted)}</b><s>${g.workers} · ${g.done} done${g.failed ? ` · ${g.failed} failed` : ''}</s></li>`).join('')}</ul>
+    ${list.filter((g) => g.reasons?.length).map((g) => `<p class="usrc"><b>${esc(g.model)}</b>: ${g.reasons.map(esc).join(' · ')}</p>`).join('')}
+    <p class="usrc">Each worker's model, the reason its manager gave, and its weighted use from the transcripts.</p></section>`;
 }
 
 // ------------------------------------------------------------ settings ---
