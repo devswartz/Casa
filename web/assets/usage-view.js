@@ -136,6 +136,16 @@ export function heatHtml(grid) {
   return `<div class="uheat">${cells}<span></span>${Array.from({ length: 24 }, (_, h) => `<b>${h % 6 === 0 ? h : ''}</b>`).join('')}</div>`;
 }
 
+/** Sessions woken after the cache expired with a big context: the "compact before resume" lever. */
+function idleHtml(w) {
+  if (!w) return '';
+  return `<section class="ucard"><h3><b>Idle wakes</b><s>idle > ${w.idle_min} min, context > ${ktok(w.ctx)}</s></h3>
+    <div class="ukv"><span>Wakes <b>${w.wakes}</b></span><span>Sessions <b>${w.sessions}</b></span></div>
+    <div class="ukv"><span>The waking responses <b>${pct(w.wake_share, 1)}</b> of use</span><span>Those sessions <b>${pct(w.session_share)}</b> of use</span></div>
+    <p class="usrc"><a href="${FIXES.restores.href}">Fix: ${esc(FIXES.restores.fix)}</a></p>
+    ${src('A main-thread response after the gap, while the previous context was over the threshold (the resume-warning settings). Its whole context was re-stored.')}</section>`;
+}
+
 export function usageHtml(d, now = Date.now()) {
   if (!d) return '<p class="empty">loading…</p>';
   if (d.error) return `<div class="uprob bad"><b>Could not load usage</b> ${esc(d.error)}</div>`;
@@ -161,6 +171,7 @@ export function usageHtml(d, now = Date.now()) {
         <div class="usplit"><i style="flex:${(split('cache_read') ?? 0).toFixed(4)}" class="s1"></i><i style="flex:${(split('cache_write') ?? 0).toFixed(4)}" class="s2"></i><i style="flex:${(split('output') ?? 0).toFixed(4)}" class="s3"></i></div>
         <div class="ukv"><span>Cache reads <b>${pct(split('cache_read'))}</b></span><span>Cache writes <b>${pct(split('cache_write'))}</b></span><span>Output <b>${pct(split('output'))}</b></span><span>Input <b>${pct(split('input'))}</b></span></div>
         <div class="ukv"><span>Top 10 sessions <b>${pct(d.top10_share)}</b></span><span>Top 1 <b>${pct(d.top1_share)}</b></span><span>Subagents <b>${pct(d.subagent_share)}</b></span></div>
+        <div class="ukv"><span>Fresh-session overhead <b>${d.fresh_overhead?.n ? `${ktok(d.fresh_overhead.median)} median` : '—'}</b></span>${d.fresh_overhead?.n ? `<span>p90 <b>${ktok(d.fresh_overhead.p90)}</b></span><span>over <b>${d.fresh_overhead.n}</b> sessions</span>` : '<span class="uerr">no session began in this period</span>'}</div>
         ${src(`Transcripts scanned by each runner, deduped by message.id. Weighted with relative per-model weights (settings); ${T ? `${wu(T)} wu total` : 'no use'}.`)}
       </section>
       <section class="ucard uwide">
@@ -176,7 +187,9 @@ export function usageHtml(d, now = Date.now()) {
       <section class="ucard"><h3><b>By tool</b></h3>${barsHtml(d.tools)}
         ${src('Weighted use of the responses that CALLED each tool (split evenly when one response called several). The tool\'s output is paid for by the next response.')}</section>
       <section class="ucard"><h3><b>Subagents</b><s>${pct(d.subagent_share)} of all use</s></h3>${barsHtml(d.agent_types, (x) => x.key, (x) => `<s>${pct(x.score)}</s>`)}
-        ${src('Sidechain responses, by the subagent type Claude Code recorded.')}</section>
+        <p class="usub">By model</p>${barsHtml(d.agent_models, (x) => x.key, (x) => `<s>${pct(x.score)}</s>`)}
+        ${src('Sidechain responses, by the subagent type Claude Code recorded, and by model. Shares are of ALL use.')}</section>
+      ${idleHtml(d.idle_wakes)}
       <section class="ucard uwide"><h3><b>When</b><s>${esc(d.tz)}</s></h3>${heatHtml(d.heatmap)}${src('Weighted use by weekday and hour, house time. Darker = more.')}</section>
     </div>
     <p class="usrc">Generated ${when(d.generated, now)}. ${(d.scans || []).map((s) => `${esc(s.runner)}: ${s.rows.toLocaleString()} rows, last report ${when(s.last_at, now)}${s.more ? ' (backfilling)' : ''}`).join(' · ')}</p>`;

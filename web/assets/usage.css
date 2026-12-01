@@ -78,6 +78,7 @@
 .ucurve .ucap{stroke:rgba(255,255,255,.35);stroke-width:1;stroke-dasharray:4 3;vector-effect:non-scaling-stroke}
 .ucurve .unudge{stroke:hsl(38 92% 60% / .7);stroke-width:1;stroke-dasharray:1 3;vector-effect:non-scaling-stroke}
 
+.usub{margin:10px 0 6px;font-size:11px;font-weight:700;letter-spacing:.05em;text-transform:uppercase;color:var(--mute)}
 .ubars{list-style:none;margin:0;padding:0;display:grid;gap:6px}
 .ubars li{display:grid;grid-template-columns:minmax(0,9.5em) 1fr 3.4em auto;align-items:center;gap:8px;font-size:12.5px}
 .ubars li > span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink-2)}

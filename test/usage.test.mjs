@@ -297,3 +297,33 @@ test('Fresh start: the handoff reply starts a linked session; no handoff block i
   await assert.rejects(() => h.hub.fresh(h.store.get(t.id), 'devon'), /mid-turn/);
   h.close();
 });
+
+test('audit additions: fresh-session overhead, idle wakes, subagent share by model', () => {
+  const st = new UsageStore(new Database(':memory:'));
+  const now = Date.now();
+  const H = 3_600_000;
+  st.ingestScan('ct105', 'personal', {
+    rows: [
+      // s1: starts at 30K, grows to 300K, goes idle 2 h, wakes (re-stores 300K).
+      row('a1', { sid: 's1', ts: now - 5 * H, cw: 30_000, w1h: 30_000 }),
+      row('a2', { sid: 's1', ts: now - 4.9 * H, cr: 30_000, cw: 270_000, w1h: 270_000 }),
+      row('a3', { sid: 's1', ts: now - 2.9 * H, cw: 300_000, w1h: 300_000 }),
+      // s2: starts at 50K, idle 3 h but small: not a wake.
+      row('b1', { sid: 's2', ts: now - 6 * H, cw: 50_000, w1h: 50_000 }),
+      row('b2', { sid: 's2', ts: now - 3 * H, cw: 50_000, w1h: 50_000 }),
+      // s3: started 9 days ago; its in-window response is NOT a fresh start.
+      row('c1', { sid: 's3', ts: now - H, cr: 900_000 }),
+      // subagents on two models
+      row('d1', { sid: 's1', ts: now - 4.8 * H, agent: 'x', side: 1, atype: 'Explore', cw: 10_000, w1h: 10_000, model: 'claude-haiku-5-5' }),
+      row('d2', { sid: 's1', ts: now - 4.7 * H, agent: 'y', side: 1, atype: 'Explore', cw: 10_000, w1h: 10_000 }),
+    ],
+    sessions: [{ sid: 's1', first: now - 5 * H }, { sid: 's2', first: now - 6 * H }, { sid: 's3', first: now - 9 * 24 * H }],
+  });
+  const o = service(st).overview({ now });
+  assert.deepEqual([o.fresh_overhead.n, o.fresh_overhead.median], [2, 40_001], 'median of 30,001 and 50,001; s3 excluded');
+  assert.deepEqual([o.idle_wakes.wakes, o.idle_wakes.sessions], [1, 1]);
+  const a3 = replay(st.rowsSince(0), st.settings().cap, st.weights()).scored.find((x) => x.r.msg_id === 'a3').actual;
+  close(o.idle_wakes.wake_share, a3 / o.totals.weighted.total, 1e-9);
+  assert.deepEqual(o.agent_models.map((m) => m.key).sort(), ['claude-haiku-5-5', 'claude-opus-5-5']);
+  close(o.agent_models.reduce((a, m) => a + m.share, 0), o.subagent_share, 1e-9);
+});

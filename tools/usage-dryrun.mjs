@@ -63,6 +63,9 @@ for (const cap of [150_000, 250_000]) {
     console.log(`sources: ${o.sources.map((s) => `${s.key} ${pct(s.share)} (${s.responses} resp)`).join(', ')}`);
     console.log(`models: ${o.models.map((s) => `${s.key} ${pct(s.share)}`).join(', ')}`);
     console.log(`subagent share ${pct(o.subagent_share)}`);
+    console.log(`subagents by model: ${o.agent_models.map((m) => `${m.key} ${pct(m.share)}`).join(', ')}`);
+    console.log(`fresh-session overhead: median ${o.fresh_overhead.median} tokens, p90 ${o.fresh_overhead.p90}, n=${o.fresh_overhead.n}`);
+    console.log(`idle wakes (>${o.idle_wakes.idle_min} min, >${o.idle_wakes.ctx}): ${o.idle_wakes.wakes} wakes in ${o.idle_wakes.sessions} sessions; waking responses ${pct(o.idle_wakes.wake_share)} of use, those sessions ${pct(o.idle_wakes.session_share)}`);
     console.log(`tools (by the response that called them): ${o.tools.slice(0, 6).map((t) => `${t.key} ${pct(t.share)}`).join(', ')}`);
     console.log(`problems shown: ${o.problems.map((p) => `[${p.level}] ${p.text}`).join(' | ') || 'none'}`);
     console.log('top sessions:');

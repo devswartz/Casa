@@ -400,10 +400,10 @@ export class UsageStore {
     return (q as any[]).map((r) => ({ ...r, tools: JSON.parse(r.tools || '[]') }));
   }
 
-  sessionsMeta(): Map<string, { runner: string; entrypoint: string | null; source: Source; cwd: string | null; title: string | null }> {
+  sessionsMeta(): Map<string, { runner: string; entrypoint: string | null; source: Source; cwd: string | null; title: string | null; first_ts: number | null }> {
     const out = new Map();
     for (const r of this.db.prepare('SELECT * FROM claude_usage_sessions').all() as any[]) {
-      out.set(r.session_id, { runner: r.runner, entrypoint: r.entrypoint, source: r.source, cwd: r.cwd, title: r.custom_title ?? r.agent_name ?? r.ai_title ?? null });
+      out.set(r.session_id, { runner: r.runner, entrypoint: r.entrypoint, source: r.source, cwd: r.cwd, title: r.custom_title ?? r.agent_name ?? r.ai_title ?? null, first_ts: r.first_ts ?? null });
     }
     return out;
   }
@@ -537,6 +537,7 @@ export class UsageService {
     const byDay = new Map<string, any>();
     const byAccount = new Map<string, any>();
     const byAgentType = new Map<string, any>();
+    const byAgentModel = new Map<string, any>();
     const heat = Array.from({ length: 7 }, () => Array(24).fill(0) as number[]);
     let sideW = 0;
     for (const s of scored) {
@@ -565,8 +566,32 @@ export class UsageService {
       add(byDay, b.day, s);
       if (b.dow >= 0) heat[b.dow]![b.hour]! += s.actual;
       add(byAccount, r.account, s);
-      if (r.sidechain) { sideW += s.actual; add(byAgentType, r.agent_type ?? '(unnamed)', s); }
+      if (r.sidechain) { sideW += s.actual; add(byAgentType, r.agent_type ?? '(unnamed)', s); add(byAgentModel, r.model, s); }
     }
+
+    // Fixed overhead of a fresh session: the context of its FIRST main-thread
+    // response (system prompt, tools, CLAUDE.md, memory). Only sessions that
+    // began inside the window, so a long-running one is not misread.
+    const firstCtx = new Map<string, { ts: number; ctx: number }>();
+    // Idle wakes: a main-thread response after more than resume_idle_min of
+    // silence with the previous context above resume_ctx — the cache had
+    // expired, so it re-stored everything. "Compact first" is the lever.
+    const lastMain = new Map<string, { ts: number; ctx: number }>();
+    const wakeSessions = new Set<string>();
+    let wakes = 0;
+    let wakeW = 0;
+    for (const s of [...scored].sort((a, b) => a.r.ts - b.r.ts)) {
+      if (s.r.agent_id) continue;
+      const sid = s.r.session_id;
+      if (!firstCtx.has(sid)) firstCtx.set(sid, { ts: s.r.ts, ctx: s.ctx });
+      const prev = lastMain.get(sid);
+      if (prev && s.r.ts - prev.ts > settings.resume_idle_min * 60_000 && prev.ctx > settings.resume_ctx) {
+        wakes += 1; wakeW += s.actual; wakeSessions.add(sid);
+      }
+      lastMain.set(sid, { ts: s.r.ts, ctx: s.ctx });
+    }
+    const fresh = [...firstCtx.entries()].filter(([sid, f]) => (meta.get(sid)?.first_ts ?? f.ts) >= since).map(([, f]) => f.ctx);
+    const wakeSessW = scored.filter((s) => wakeSessions.has(s.r.session_id)).reduce((a, s) => a + s.actual, 0);
     const T = total.total || 0;
     const share = (x: number) => (T > 0 ? x / T : null);
     const finish = (g: any) => ({ ...g, share: share(g.weighted), score: g.actual > 0 ? g.ideal / g.actual : null, sessions: g.sessions instanceof Set ? g.sessions.size : g.sessions });
@@ -633,6 +658,12 @@ export class UsageService {
       models: sortW(byModel),
       tools: [...byTool.values()].sort((a, b) => b.weighted - a.weighted).slice(0, 15).map((g) => ({ ...g, share: share(g.weighted) })),
       agent_types: sortW(byAgentType).slice(0, 10),
+      agent_models: sortW(byAgentModel),
+      fresh_overhead: { median: median(fresh), n: fresh.length, p90: fresh.length ? [...fresh].sort((a, b) => a - b)[Math.floor(0.9 * (fresh.length - 1))] : null },
+      idle_wakes: {
+        idle_min: settings.resume_idle_min, ctx: settings.resume_ctx,
+        wakes, sessions: wakeSessions.size, wake_share: share(wakeW), session_share: share(wakeSessW),
+      },
       subagent_share: share(sideW),
       heatmap: heat,
     };
