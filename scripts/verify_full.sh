@@ -79,8 +79,11 @@ chk "manifest"                             200 "$(code $API/app.webmanifest)"
 # outranks the UA's [hidden] rule. Without this line `el.hidden = true` does
 # nothing and the boot overlay sits on top of a working app.
 chk "[hidden] override is present"         1   "$(curl -s $API/assets/styles.css | grep -c '^\[hidden\]{display:none!important}')"
-# Three: styles.css, desktop.css (the desktop layout, behind a media query) and app.js.
-chk "index busts the asset cache"          3   "$(curl -s $API/ | grep -cE '/assets/[a-z.]+\?v=')"
+# Every stylesheet and script index.html names must carry the stamp. Counted
+# as "unstamped = 0" plus a floor, rather than an exact total, because the
+# total changes whenever a page brings its own stylesheet (desktop.css did).
+chk "index busts the asset cache"          0   "$(curl -s $API/ | grep -E '(href|src)="/assets/[a-z.]+(\?|")' | grep -vc '?v=')"
+chk "index links its stamped assets"       yes "$([ "$(curl -s $API/ | grep -cE '/assets/[a-z.]+\?v=')" -ge 3 ] && echo yes || echo no)"
 # The installable app. The worker is registered as /sw.js?v=<the same hash>, so
 # a deploy that did not stamp shell.js would leave installed copies on old code.
 chk "service worker"                       200 "$(code $API/sw.js)"
@@ -491,7 +494,7 @@ print('store:', d.get('points'), 'points,', d.get('visits'), 'visits, backfilled
 # not. Adding checks never breaks this; losing them always does. Raise the
 # floor when a section is merged in — and if someone forgets, the run still
 # passes rather than blocking on a stale constant.
-CHECKS_EXPECTED=107
+CHECKS_EXPECTED=108
 TOTAL=$((PASS + FAIL))
 
 echo

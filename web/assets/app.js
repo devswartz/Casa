@@ -6,6 +6,7 @@
  * it renders whatever /api/v1/rooms returns, so the curated list and the
  * policy decide what exists, never this file.
  */
+import './shell.js?v=22';   // desktop sidebar furniture, keyboard, service worker — see shell.js
 import { hueOf, svg } from './icons.js?v=22';
 import { labDetailHtml, labOverviewHtml } from './lab-view.js?v=22';
 import { cameraDetailHtml, camerasHtml, liveHtml, olderHtml, playerHtml } from './cameras-view.js?v=22';
@@ -14,7 +15,6 @@ import { moneyCategoryHtml, moneyHtml, moneyLockedHtml } from './money-view.js?v
 import { appDetailHtml, appsHtml } from './apps-view.js?v=22';
 import { detailHtml } from './thing-view.js?v=22';
 import { createMapTab, standDownIfRevoked } from './map-view.js?v=22';
-import './shell.js?v=22';   // desktop sidebar furniture, keyboard, service worker — see shell.js
 
 const S = { me: null, data: null, states: new Map(), ws: null, view: 'home', route: 'home' };
 
