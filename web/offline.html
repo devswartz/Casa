@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0d1016">
+<meta name="color-scheme" content="dark">
+<title>Casa — offline</title>
+<!-- Served by the service worker when a page load cannot reach the network.
+     Self-contained on purpose: whatever else is or is not in the cache, this
+     page needs nothing but itself. It says one thing and offers one door. -->
+<style>
+  :root{color-scheme:dark}
+  html,body{margin:0;height:100%}
+  body{display:grid;place-items:center;background:#0d1016;color:#e8eaef;
+    font:15px/1.45 ui-rounded,"SF Pro Rounded",system-ui,-apple-system,sans-serif;
+    -webkit-font-smoothing:antialiased}
+  main{display:grid;gap:10px;place-items:center;text-align:center;padding:24px}
+  b{font-size:15px;font-weight:650;letter-spacing:.18em;text-transform:uppercase;color:#7fb4d8}
+  h1{margin:6px 0 0;font-size:22px;font-weight:680;letter-spacing:-.02em}
+  p{margin:0;color:#a8aeb8;font-size:14px}
+  a{margin-top:12px;padding:11px 20px;border-radius:12px;background:rgba(255,255,255,.1);
+    color:#e8eaef;font-weight:620;text-decoration:none}
+  a:hover{background:rgba(255,255,255,.16)}
+  a:focus-visible{outline:2px solid #7fb4d8;outline-offset:2px}
+</style>
+</head>
+<body>
+<main>
+  <b>casa</b>
+  <h1>You’re offline</h1>
+  <p>Casa will be back when the connection is.</p>
+  <a href="/">Try again</a>
+</main>
+<script>addEventListener('online', () => location.reload());</script>
+</body>
+</html>

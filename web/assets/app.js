@@ -14,6 +14,7 @@ import { moneyCategoryHtml, moneyHtml, moneyLockedHtml } from './money-view.js?v
 import { appDetailHtml, appsHtml } from './apps-view.js?v=22';
 import { detailHtml } from './thing-view.js?v=22';
 import { createMapTab, standDownIfRevoked } from './map-view.js?v=22';
+import './shell.js?v=22';   // desktop sidebar furniture, keyboard, service worker — see shell.js
 
 const S = { me: null, data: null, states: new Map(), ws: null, view: 'home', route: 'home' };
 

@@ -1636,6 +1636,15 @@ export function createMapTab(deps) {
     const dock = $id('map-dock');
     const root = host();
     if (!dock || !root) return 0;
+    /* On a desktop the dock is a column BESIDE the map (desktop.css sets
+       --dock-beside), so it covers none of it: nothing to ride over, nothing
+       to pad the framing for. */
+    if (getComputedStyle(root).getPropertyValue('--dock-beside').trim() === '1') {
+      st.peek = 0;
+      root.style.setProperty('--peek', '0px');
+      root.dataset.tall = '';
+      return 0;
+    }
     const h = st.detent === 'tuck' ? TUCK_PX : Math.round(dock.getBoundingClientRect().height);
     if (!h) return st.peek;
     st.peek = h;

@@ -1,0 +1,165 @@
+/* casa on a computer — a browser window or the installed app.
+
+   LOADED ONLY AT (min-width: 1024px), by the <link media> in index.html, so
+   nothing in this file can reach a phone: below the breakpoint the browser
+   never applies it, and the phone layout is styles.css alone, unchanged.
+   That is why there is no @media wrapper here — the link IS the wrapper —
+   and why the breakpoint must agree with DESKTOP in shell.js (a test checks).
+
+   The design language is Home's and stays Home's: locked dark, the photograph
+   behind glass, the same radii, type and hues. What changes is only where
+   things sit when there is room:
+
+     - the bottom tab bar becomes a left sidebar. It is the SAME #tabs element,
+       rendered from the same TABS list in app.js, so a new page appears here
+       without an edit;
+     - Home, Lab, Apps and Cameras spread into columns; Money splits into two;
+     - the Map's dock stops being a sheet over the map and becomes a column
+       beside it (map-view.js reads --dock-beside to stop padding for it);
+     - hover and keyboard focus get states, which a phone has no use for.
+
+   Placed after styles.css in the document, so at equal specificity a rule
+   here wins without needing !important. */
+
+:root{--side:228px}
+
+body{padding:0 0 0 var(--side)}
+html{scrollbar-color:rgba(255,255,255,.22) transparent}
+
+/* ---------------------------------------------------------------- sidebar */
+.tabs{top:0;right:auto;bottom:0;left:0;width:var(--side);height:auto;
+  flex-direction:column;align-items:stretch;justify-content:flex-start;gap:3px;
+  padding:82px 14px 84px;
+  background:rgba(11,14,20,.74);
+  backdrop-filter:blur(26px) saturate(1.5);-webkit-backdrop-filter:blur(26px) saturate(1.5);
+  border-top:0;box-shadow:inset -.75px 0 0 rgba(255,255,255,.11)}
+.tabs button{flex:none;flex-direction:row;align-items:center;gap:13px;padding:10px 13px;
+  border-radius:12px;font-size:14px;font-weight:620;letter-spacing:-.005em;color:var(--ink-2);
+  transition:background .12s ease,color .12s ease}
+.tabs svg{font-size:20px;flex:none}
+.tabs .sel{color:hsl(205 100% 80%);background:hsl(205 100% 70% / .15);
+  box-shadow:inset 0 0 0 .75px hsl(205 100% 72% / .28)}
+
+/* The name at the top and the install button at the foot. Their own layer,
+   because renderTabs() rewrites #tabs wholesale on every tab change. */
+.side{position:fixed;top:0;bottom:0;left:0;z-index:10;width:var(--side);
+  display:flex;flex-direction:column;justify-content:space-between;
+  padding:30px 27px 22px;pointer-events:none}
+.side>*{pointer-events:auto}
+.side-name{font-size:15px;font-weight:650;letter-spacing:.2em;text-transform:uppercase;color:#7fb4d8}
+.side-install{align-self:stretch;padding:10px 12px;border-radius:12px;text-align:center;
+  font-size:13px;font-weight:640;color:var(--ink);cursor:pointer;
+  background:rgba(255,255,255,.08);box-shadow:inset 0 0 0 .75px rgba(255,255,255,.12)}
+
+/* ------------------------------------------------------------ overlays -- */
+/* A sheet is a dialog in the middle of the window, not a drawer from the
+   bottom edge of a phone. */
+.sheet{align-items:center;justify-content:center;padding:24px}
+.sheet .card{max-width:440px}
+.sheet.pick .card{max-width:480px;max-height:72vh}
+.player .pwrap{max-width:min(1100px,92vw)}
+.player .pwrap video{max-height:80vh}
+
+/* -------------------------------------------------------------------- home */
+/* The overview only — `home/<entity>` (a thing's own page) renders into the
+   same section and stays one column. The house card and climate share the top
+   row; the rooms fill the columns under them. */
+#view-home.on:has(> .house){display:grid;align-items:start;
+  grid-template-columns:repeat(auto-fill,minmax(330px,1fr));gap:24px 20px;
+  max-width:1500px;margin:0 auto;padding:30px 36px 36px}
+#view-home > .house{grid-column:span 2;margin:0}
+#view-home > .climate{margin:0;align-self:stretch}
+#view-home > .room{margin:0}
+#view-home > .banner,
+#view-home > .whoami{grid-column:1/-1;margin:0}
+#view-home > .whoami{margin-top:8px}
+.hc{padding:16px 16px 17px}
+/* Two columns (a window narrower than ~1330px): the house card already fills
+   the first row, so climate gets the whole second one instead of stretching
+   beside a room to that room's height. */
+@media (max-width:1329px){
+  #view-home > .climate{grid-column:1/-1;align-self:start}
+}
+#view-home.on:not(:has(> .house)){max-width:760px;margin:0 auto;padding:14px 8px 36px}
+
+/* ------------------------------------------------------------ panel pages */
+.panelui{max-width:1240px;margin:0 auto;padding:30px 36px 48px}
+
+/* Lab and Apps: as many cards across as fit. */
+.pgrid{grid-template-columns:repeat(auto-fill,minmax(232px,1fr));gap:12px}
+.agrid{grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:12px}
+.chart .plot{height:132px}
+/* A detail page reads better as a column than as a 1200px-wide strip. */
+#view-lab.on:not(:has(.pgrid)),
+#view-apps.on:not(:has(.agrid)){max-width:980px}
+
+/* Money: the verdict across the top, then the evidence in two columns. */
+#view-money.on:has(> .hero){display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);
+  gap:0 24px;align-items:start}
+#view-money.on:has(> .hero) > :not(.block){grid-column:1/-1}
+#view-money .hero b{font-size:48px}
+#view-money.on:has(> .hero) > .block:only-of-type{grid-column:1/-1}
+.stats.n4{grid-template-columns:repeat(4,1fr)}
+#view-money .block{margin-top:18px}
+#view-money.on:not(:has(> .hero)){max-width:920px}
+
+/* Cameras: the stills side by side, the events in two columns under them. */
+#view-cameras .cams{grid-template-columns:repeat(auto-fit,minmax(380px,1fr));gap:14px}
+#view-cameras .cams:has(> .cam:only-child){max-width:1000px}
+#view-cameras .rows.clips{columns:2 360px;column-gap:6px}
+#view-cameras .rows.clips li{break-inside:avoid}
+#view-cameras .rows.clips li.head{break-after:avoid}
+#view-cameras .olderlink{max-width:560px}
+#view-cameras .arcgrid{grid-template-columns:repeat(auto-fill,minmax(170px,1fr))}
+.tldays{margin-left:0;margin-right:0;padding-left:0;padding-right:0}
+#view-cameras .tlview{max-width:1000px}
+
+/* --------------------------------------------------------------------- map */
+/* The dock is a column BESIDE the map, full height, never over it. It has no
+   detents here: the transform the phone uses to tuck it (and the inline one a
+   drag writes) is overruled, and the grabber is gone. `--dock-beside` tells
+   map-view.js that nothing covers the bottom of the map, so it stops padding
+   the framing for a sheet that is not there. */
+.mapui{left:var(--side);--tabh:0px;--dockw:clamp(320px,28vw,400px);--dock-beside:1}
+.map-stage{right:var(--dockw)}
+.map-dock{top:0;right:0;bottom:0;left:auto;width:var(--dockw);max-height:none;
+  border-radius:0;transform:none!important;transition:none;
+  background:rgba(10,13,19,.9);box-shadow:inset .75px 0 0 rgba(255,255,255,.12)}
+.map-handle{padding:22px 18px 0;cursor:auto;touch-action:auto}
+.map-grab{display:none}
+.map-scroll{padding:0 18px 22px}
+.map-top{right:calc(var(--dockw) + 12px);top:14px}
+.map-acts{right:calc(var(--dockw) + 12px);bottom:14px}
+.mapui[data-tall="1"] .map-acts{opacity:1;pointer-events:auto}
+.mapui .people-attr{bottom:12px}
+.mapui .people-mapnote{bottom:48px}
+/* The Places list and the place editor take the dock's column, so the pin
+   they are editing stays in view on the map beside them. */
+.mapui .people-sheet{top:0;right:0;bottom:0;left:auto;width:var(--dockw);padding:16px;
+  background:rgba(8,10,15,.72);display:flex;flex-direction:column;justify-content:flex-start}
+.mapui .people-card-sheet{max-height:none}
+.people-icons{grid-template-columns:repeat(4,1fr)}
+
+/* ---------------------------------------------------------- hover, focus -- */
+/* A ring rather than a colour change: it reads on glass, on an "on" tile and
+   on a blueprint card alike, and it never fights the box-shadows those use. */
+@media (hover:hover){
+  .tabs button:not(.sel):hover{background:rgba(255,255,255,.065);color:var(--ink)}
+  .side-install:hover,.whoami button:hover,.pill:not(.on):hover,.people-mapbtn:not([disabled]):hover,
+  .livebtn:hover,.map-close:hover{background:rgba(255,255,255,.14)}
+  .tile:hover,.hc:hover,.climate[data-thing]:hover,.pcard:hover,.acard:hover,.stat[data-go]:hover,
+  .olderlink:hover,.dayrow:hover,.arcclip:hover,.map-row:hover,.cam:hover,
+  .map-plrow:hover{outline:1px solid rgba(255,255,255,.26);outline-offset:-1px}
+  .rows li[data-go]:hover,.rows li[data-txn]:hover,.rows li[data-clip]:hover,
+  .rows li[data-map-trip]:hover,.sheet.pick #pick-list li:hover{background:rgba(255,255,255,.055)}
+  .climate .stp em:hover{background:rgba(255,255,255,.2)}
+  .dhd .back:hover{color:var(--ink)}
+  .cam img{transition:transform .25s ease}
+  .cam:hover img{transform:scale(1.015)}
+  .hero [data-go]:hover b{text-decoration:underline;text-decoration-thickness:1px;text-underline-offset:6px}
+}
+/* Keyboard focus, everywhere, in the sidebar's blue. After the hover ring so
+   a focused, hovered card shows focus. */
+:focus-visible{outline:2px solid hsl(205 100% 72%)!important;outline-offset:2px!important}
+.tile:focus-visible,.hc:focus-visible,.pcard:focus-visible,.acard:focus-visible,
+.cam:focus-visible{outline-offset:-2px!important}

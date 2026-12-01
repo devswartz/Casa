@@ -185,6 +185,8 @@ h1{text-shadow:0 1px 18px rgba(0,0,0,.5)}
 .sheet.pick .acts{margin-top:12px}
 .view{display:none}
 .view.on{display:block}
+/* The desktop sidebar's name and install button (shell.js); desktop.css shows them. */
+.side{display:none}
 .empty{margin:30px 16px;text-align:center;color:var(--mute);font-size:13.5px}
 
 /* ================================================================== lab ===
