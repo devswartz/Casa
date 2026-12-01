@@ -18,7 +18,7 @@ import { loadConfig, readSecret } from './config.mjs';
 import { Link } from './link.mjs';
 import { Runner } from './runner.mjs';
 import { Scanner, ScanPublisher } from './scanner.mjs';
-import { Updater, makeRun } from './update.mjs';
+import { Updater, makeRun, updateEnv } from './update.mjs';
 import { gitEnv } from './runner.mjs';
 
 // LOCK 1. Before anything else is even loaded: an Anthropic credential in
@@ -72,8 +72,9 @@ try {
 } catch { /* shown as unknown on the page */ }
 
 // This checkout's commit rides every hello, and casa's Update button moves it
-// to origin/main (src/update.mjs). git and npm get the same no-secrets env.
-const updater = new Updater({ run: makeRun({ env: gitEnv(process.env) }), configPath });
+// to origin/main (src/update.mjs). git and npm get the no-secrets git env plus
+// proxy/CA settings (a corporate network), nothing else.
+const updater = new Updater({ run: makeRun({ env: updateEnv(gitEnv(process.env), process.env) }), configPath });
 const code = await updater.version();
 console.log(`[runner] code ${code.commit ? `${code.short} on ${code.branch}${code.dirty ? ' (MODIFIED)' : ''}` : `unknown: ${code.error}`}`);
 

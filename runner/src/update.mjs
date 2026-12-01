@@ -48,6 +48,21 @@ console.log('smoke ok');
 
 export class UpdateRefused extends Error {}
 
+/**
+ * The environment for git and npm during an update: the runner's no-secrets
+ * git env, plus what a corporate network needs to reach GitHub and the npm
+ * registry (the Work PC): proxies, extra CAs, and npm's own settings. Never
+ * an Anthropic variable; main.mjs refuses to start with one anyway.
+ */
+export const PASS = /^(https?_proxy|no_proxy|all_proxy|node_extra_ca_certs|ssl_cert_file|ssl_cert_dir|git_ssl_cainfo|npm_config_[a-z0-9_]+|programdata|programfiles|programfiles\(x86\)|windir|systemdrive)$/i;
+export function updateEnv(base, parent) {
+  const env = { ...base };
+  for (const [k, v] of Object.entries(parent ?? {})) {
+    if (v != null && PASS.test(k) && !/^anthropic_/i.test(k)) env[k] = String(v);
+  }
+  return env;
+}
+
 /** The last few lines of whatever a failed command said. */
 function tail(s, n = 6) {
   const lines = String(s ?? '').split(/\r?\n/).map((l) => l.trimEnd())

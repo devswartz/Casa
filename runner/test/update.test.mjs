@@ -16,7 +16,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Runner } from '../src/runner.mjs';
 import { parseConfig } from '../src/config.mjs';
-import { EXIT_UPDATED, SMOKE, Updater, UpdateRefused, makeRun } from '../src/update.mjs';
+import { EXIT_UPDATED, SMOKE, Updater, UpdateRefused, makeRun, updateEnv } from '../src/update.mjs';
+import { gitEnv } from '../src/runner.mjs';
 import { TOKEN, fakeSdk, fakeZ } from './fake-sdk.mjs';
 import { GIT_ENV, git } from './git-repo.mjs';
 
@@ -329,4 +330,15 @@ test('real git: fast-forwards a checkout to its origin\'s main; refuses a diverg
   assert.equal(div.changed, false);
   assert.match(div.error, /not a fast-forward/);
   assert.equal(git(box, 'rev-parse', 'HEAD'), mine, 'nothing moved');
+});
+
+test('updateEnv: proxies, CAs and npm settings pass; secrets and everything else do not', () => {
+  const parent = {
+    PATH: '/bin', HOME: '/h', HTTPS_PROXY: 'http://proxy:8080', no_proxy: 'localhost', NODE_EXTRA_CA_CERTS: '/ca.pem', npm_config_registry: 'https://r.example',
+    ProgramFiles: 'C:\\Program Files', ANTHROPIC_API_KEY: 'sk-ant-api-x', CLAUDE_CODE_OAUTH_TOKEN: 'tok', AWS_SECRET_ACCESS_KEY: 'k', RANDOM: '1',
+  };
+  const env = updateEnv(gitEnv(parent), parent);
+  for (const k of ['PATH', 'HOME', 'HTTPS_PROXY', 'no_proxy', 'NODE_EXTRA_CA_CERTS', 'npm_config_registry', 'ProgramFiles']) assert.equal(env[k], parent[k], k);
+  for (const k of ['ANTHROPIC_API_KEY', 'CLAUDE_CODE_OAUTH_TOKEN', 'AWS_SECRET_ACCESS_KEY', 'RANDOM']) assert.equal(env[k], undefined, k);
+  assert.equal(env.GIT_TERMINAL_PROMPT, '0');
 });
