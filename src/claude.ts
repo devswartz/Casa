@@ -29,7 +29,7 @@ import type { Principal } from './auth.js';
 import type { Push } from './push.js';
 import type { Audit } from './audit.js';
 import { signedPath } from './sign.js';
-import { HANDOFF_PROMPT, UsageService, UsageStore, extractHandoff } from './usage.js';
+import { HANDOFF_PROMPT, UsageService, UsageStore, extractHandoff, windowsOf } from './usage.js';
 
 // ------------------------------------------------------------ runner auth ---
 
@@ -622,8 +622,12 @@ export class ClaudeHub {
   }
 
   overview() {
+    // Each account's 5-hour and 7-day windows, the same arithmetic the Usage
+    // view uses, so the list header refreshes them with everything else.
+    const now = Date.now();
+    const settings = this.useStore.settings();
     return {
-      runners: this.runnerList(),
+      runners: this.runnerList().map((r) => ({ ...r, limits: windowsOf(this.store.rateLimitSnaps(r.account, now - 8 * 86_400_000), now, settings) })),
       sessions: this.store.list(),
       rejected: this.rejected.slice(0, 5),
       push: { configured: this.deps.push?.configured() ?? false, ...this.pushStats },

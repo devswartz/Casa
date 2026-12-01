@@ -13,7 +13,7 @@ import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { WebSocketServer, WebSocket } from 'ws';
 import {
-  DEFAULT_SETTINGS, UsageService, UsageStore, burnRate, extractHandoff, nudgeFor, replay, resumeWarnFor, sumEff, validateSettings, weightFor, weighted,
+  DEFAULT_SETTINGS, PACE_MIN_ELAPSED, UsageService, WINDOW_MS, paceForecast, windowsOf, UsageStore, burnRate, extractHandoff, nudgeFor, replay, resumeWarnFor, sumEff, validateSettings, weightFor, weighted,
 } from '../dist/usage.js';
 import { ClaudeHub, ClaudeStore, FEATURES, authenticateRunner, parseRunners, secretHash } from '../dist/claude.js';
 
@@ -326,4 +326,93 @@ test('audit additions: fresh-session overhead, idle wakes, subagent share by mod
   close(o.idle_wakes.wake_share, a3 / o.totals.weighted.total, 1e-9);
   assert.deepEqual(o.agent_models.map((m) => m.key).sort(), ['claude-haiku-5-5', 'claude-opus-5-5']);
   close(o.agent_models.reduce((a, m) => a + m.share, 0), o.subagent_share, 1e-9);
+});
+
+// ------------------------------------------------- plan-window pace forecast ---
+// Fixed clocks: a 7-day window resetting at R, measured `f` of the way through.
+const W7 = WINDOW_MS.seven_day;
+const R = Date.UTC(2026, 11, 4, 10) / 1000;
+const at7 = (f) => R * 1000 - W7 + f * W7;
+
+test('pace: exactly on pace (util = elapsed) stays neutral and lasts until the reset', () => {
+  const f = paceForecast(0.5, R, W7, at7(0.5));
+  assert.equal(f.tone, 'neutral');
+  assert.equal(f.judged, true);
+  assert.ok(Math.abs(f.early) < 1e-9);
+  assert.equal(paceForecast(0.4, R, W7, at7(0.6)).tone, 'neutral', 'behind pace is neutral');
+});
+
+test('pace: slightly ahead is amber, way ahead is red, at the 0.25 margin', () => {
+  const amber = paceForecast(0.55, R, W7, at7(0.5));   // runs out at 0.909 of the window: 9% early
+  assert.equal(amber.tone, 'amber');
+  assert.ok(amber.early > 0 && amber.early < 0.25);
+  assert.ok(Math.abs(amber.runout - (at7(0.5) + (0.45 * 0.5 / 0.55) * W7)) < 1);
+  assert.ok(Math.abs(amber.early_ms - amber.early * W7) < 1);
+  const red = paceForecast(0.75, R, W7, at7(0.4));     // runs out at 0.533: 47% early
+  assert.equal(red.tone, 'red');
+  assert.ok(red.early >= 0.25);
+  assert.equal(paceForecast(0.5, R, W7, at7(0.3)).tone, 'red', 'runs out at 0.6: 40% early');
+  assert.equal(paceForecast(0.3, R, W7, at7(0.24)).tone, 'amber', 'runs out at 0.8: 20% early');
+  assert.equal(paceForecast(1, R, W7, at7(0.9)).tone, 'amber', 'already at the limit: runs out now');
+  assert.equal(paceForecast(0.55, R, W7, at7(0.5), { floor: 0.25, red: 0.05 }).tone, 'red', 'the red margin is a setting');
+});
+
+test('pace: under the 25% floor is neutral, whatever the pace', () => {
+  const f = paceForecast(0.2, R, W7, at7(0.1));        // would run out at half-time
+  assert.equal(f.tone, 'neutral');
+  assert.equal(f.judged, false);
+  assert.match(f.why, /under 25%/);
+  assert.equal(paceForecast(0.2, R, W7, at7(0.1), { floor: 0.1, red: 0.25 }).tone, 'red', 'the floor is a setting');
+});
+
+test('pace: very early in the window is neutral even far ahead of pace', () => {
+  assert.equal(PACE_MIN_ELAPSED, 0.05);
+  const f = paceForecast(0.3, R, W7, at7(0.04));
+  assert.equal(f.tone, 'neutral');
+  assert.match(f.why, /too early/);
+  assert.equal(paceForecast(0.3, R, W7, at7(0.06)).tone, 'red');
+});
+
+test('pace settings: defaults and bounds', () => {
+  assert.equal(DEFAULT_SETTINGS.pace_floor_pct, 25);
+  assert.equal(DEFAULT_SETTINGS.pace_red_pct, 25);
+  assert.deepEqual(validateSettings({ pace_floor_pct: 30, pace_red_pct: 10 }).ok, { pace_floor_pct: 30, pace_red_pct: 10 });
+  assert.equal(validateSettings({ pace_red_pct: 0 }).problems.length, 1);
+});
+
+test('windowsOf: latest snapshot per window, forecast from its own instant, none after a reset or never', () => {
+  const now = at7(0.5);
+  const r5 = Math.round((now + 3_600_000) / 1000);     // 5h window: 4 h in, 1 h to go
+  const rows = [
+    { ts: now - 120_000, five_hour_util: 0.5, five_hour_resets: r5, seven_day_util: 0.70, seven_day_resets: R },
+    { ts: now - 60_000, five_hour_util: 0.7, five_hour_resets: r5, seven_day_util: null, seven_day_resets: null },
+  ];
+  const w = windowsOf(rows, now);
+  assert.equal(w.five_hour.util, 0.7);
+  assert.equal(w.five_hour.forecast.tone, 'neutral', '70% at 80% of the window: lasts until the reset');
+  assert.equal(w.seven_day.util, 0.70, 'a row without the 7-day window does not hide the earlier one');
+  assert.equal(w.seven_day.forecast.tone, 'red');
+  const after = windowsOf(rows, R * 1000 + 1000);
+  assert.equal(after.seven_day.forecast, null, 'the window reset since the snapshot: no forecast, no colour');
+  assert.match(after.seven_day.error, /reset/);
+  const none = windowsOf([], now);
+  assert.equal(none.five_hour.util, null);
+  assert.equal(none.five_hour.forecast, null);
+});
+
+test('overview: each runner carries its account\'s windows (the list header refreshes them)', async () => {
+  const store = new ClaudeStore(mkdtempSync(join(tmpdir(), 'casa-usage-')));
+  const { entries } = parseRunners(`ct105:personal:${secretHash(SECRET)},workpc:work:${secretHash('w'.repeat(48))}`);
+  const hub = new ClaudeHub(store, entries, { push: null, audit: { log: () => {} }, log: () => {}, signingSecret: 's' });
+  const resets = Math.round(Date.now() / 1000) + 3600;
+  store.addRateLimit({ runner: 'ct105', account: 'personal', session_id: null, ts: Date.now() - 1000, info: {},
+    windows: { five_hour: { utilization: 0.12, resetsAt: resets }, seven_day: { utilization: 0.75, resetsAt: resets + 6 * 86_400 - 3600 } } });   // 1 day into 7
+  const [p, w] = hub.overview().runners;
+  assert.equal(p.limits.five_hour.util, 0.12);
+  assert.equal(p.limits.seven_day.util, 0.75);
+  assert.equal(p.limits.seven_day.forecast.tone, 'red');
+  assert.equal(p.limits.five_hour.forecast.judged, false, '12% is under the floor');
+  assert.equal(w.limits.five_hour.util, null, 'the work account has never reported: no number, not zero');
+  hub.useStore.setSettings({ pace_floor_pct: 0 }, 't');
+  assert.equal(hub.overview().runners[0].limits.five_hour.forecast.judged, true, 'the floor setting reaches the header');
 });

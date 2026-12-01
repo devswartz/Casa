@@ -11,6 +11,7 @@
  */
 import { svg } from './icons.js?v=22';
 import { esc } from './parts.js?v=22';
+import { chipUsageHtml, popoverUsageRows } from './usage-view.js?v=22';
 
 export const MODES = [
   ['default', 'Ask'], ['acceptEdits', 'Accept edits'], ['plan', 'Plan'], ['bypassPermissions', 'Bypass'],
@@ -542,7 +543,8 @@ export function popoverHtml(r, ov, ext = {}, now = Date.now()) {
     ['Account', esc(r.account)],
     ['Projects', (r.projects || []).length ? r.projects.map((p) => esc(p.name)).join(', ') : '—'],
   ];
-  if (usageLine(r.usage, now)) rows.push(['Usage', usageLine(r.usage, now)]);
+  if (r.limits) rows.push(...popoverUsageRows(r.limits, now));
+  else if (usageLine(r.usage, now)) rows.push(['Usage', usageLine(r.usage, now)]);
   const err = lastError(r, ov, ext, now);
   rows.push(['Last error', err ? `<span class="cerr">${esc(err)}</span>` : 'None']);
   return `<div class="cpop" role="dialog" aria-label="${esc(machineName(r, ov))}">
@@ -557,7 +559,7 @@ export function indicatorHtml(ov, open = null, ext = {}, now = Date.now()) {
   const shown = rs.find((r) => r.id === open);
   return `<span class="cind">${rs.map((r) => {
     const st = runnerState(r, ov);
-    return `<button type="button" class="cdot ${st}" data-runner="${esc(r.id)}" aria-expanded="${r.id === open}" aria-label="${esc(machineName(r, ov))}: ${STATE_WORD[st]}"><i></i>${esc(machineName(r, ov))}</button>`;
+    return `<button type="button" class="cdot ${st}" data-runner="${esc(r.id)}" aria-expanded="${r.id === open}" aria-label="${esc(machineName(r, ov))}: ${STATE_WORD[st]}"><i></i><span class="cname">${esc(machineName(r, ov))}</span>${chipUsageHtml(r.limits, now)}</button>`;
   }).join('')}${shown ? popoverHtml(shown, ov, ext, now) : ''}</span>`;
 }
 

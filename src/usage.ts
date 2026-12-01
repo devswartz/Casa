@@ -149,15 +149,19 @@ export interface UsageSettings {
   nudge_active_min: number;   // …and it was active within this many minutes
   resume_idle_min: number;    // resume-after-idle: idle longer than this (cache TTL is 1h)…
   resume_ctx: number;         // …with a context above this
+  pace_floor_pct: number;     // plan-window forecast: no colour below this utilization (%)…
+  pace_red_pct: number;       // …red when the projected run-out is this share of the window early (%)
 }
 
 export const DEFAULT_SETTINGS: Readonly<UsageSettings> = Object.freeze({
   cap: 150_000, nudge_ctx: 200_000, nudge_active_min: 15, resume_idle_min: 60, resume_ctx: 100_000,
+  pace_floor_pct: 25, pace_red_pct: 25,
 });
 
 const LIMITS: Record<keyof UsageSettings, [number, number]> = {
   cap: [10_000, 2_000_000], nudge_ctx: [10_000, 2_000_000], nudge_active_min: [1, 24 * 60],
   resume_idle_min: [5, 7 * 24 * 60], resume_ctx: [0, 2_000_000],
+  pace_floor_pct: [0, 100], pace_red_pct: [1, 100],
 };
 
 /** Only known keys, only finite numbers inside sane bounds. Returns problems, not guesses. */
@@ -230,6 +234,62 @@ export function burnRate(snaps: Snap[], now = Date.now()): {
   return etaLimit < reset
     ? { ...base, per_hour: perHour, eta: etaLimit, limited_by: 'limit', error: null }
     : { ...base, per_hour: perHour, eta: null, limited_by: 'reset', error: null };
+}
+
+// ------------------------------------------------------- pace forecast ---
+
+/** Each plan window's length. */
+export const WINDOW_MS = { five_hour: 5 * 3_600_000, seven_day: 7 * 86_400_000 } as const;
+/** Before this share of the window has passed, the average pace is noise: never coloured. */
+export const PACE_MIN_ELAPSED = 0.05;
+
+export interface Forecast {
+  tone: 'neutral' | 'amber' | 'red';
+  /** false = too little use, or too early in the window, to say anything; `why` says which. */
+  judged: boolean;
+  why: string | null;
+  /** When the window's average pace so far would hit 100% (ms), and how far before the reset (share of the window, and ms). */
+  runout: number | null; early: number | null; early_ms: number | null;
+}
+
+/**
+ * The pace forecast for one window: the average burn since the window opened
+ * (util / elapsed), projected forward. Amber when that pace runs out before
+ * the reset, red when it runs out `red` (share of the window) or more early;
+ * neutral below `floor` utilization, before PACE_MIN_ELAPSED of the window, or
+ * on pace to last. `at` is when `util` was measured, so pace and elapsed come
+ * from the same instant. util is 0..1 (or 0..100), resets in epoch seconds.
+ * The Usage view and the Claude list header both colour from this.
+ */
+export function paceForecast(util: number, resetsSec: number, windowMs: number, at: number,
+  cfg: { floor: number; red: number } = { floor: DEFAULT_SETTINGS.pace_floor_pct / 100, red: DEFAULT_SETTINGS.pace_red_pct / 100 }): Forecast {
+  const u = util <= 1 ? util : util / 100;
+  const reset = resetsSec * 1000;
+  const elapsed = Math.min(1, Math.max(0, (at - (reset - windowMs)) / windowMs));
+  const quiet = (why: string): Forecast => ({ tone: 'neutral', judged: false, why, runout: null, early: null, early_ms: null });
+  if (elapsed < PACE_MIN_ELAPSED) return quiet('too early in the window to forecast');
+  if (u < cfg.floor) return quiet(`under ${Math.round(cfg.floor * 100)}% used, too little to forecast`);
+  const runout = u >= 1 ? at : at + ((1 - u) * elapsed / u) * windowMs;
+  const early = (reset - runout) / windowMs;
+  const tone = early >= cfg.red ? 'red' : early > 0 ? 'amber' : 'neutral';
+  return { tone, judged: true, why: null, runout, early, early_ms: early * windowMs };
+}
+
+export interface SnapRow { ts: number; five_hour_util: number | null; five_hour_resets: number | null; seven_day_util: number | null; seven_day_resets: number | null }
+
+/**
+ * Both windows of one account from its raw claude_ratelimits rows: what the
+ * Usage view's account card and the Claude list header's machine chips show.
+ */
+type Win = ReturnType<typeof burnRate> & { forecast: Forecast | null };
+export function windowsOf(rows: SnapRow[], now = Date.now(), s: Pick<UsageSettings, 'pace_floor_pct' | 'pace_red_pct'> = DEFAULT_SETTINGS): { five_hour: Win; seven_day: Win } {
+  const one = (k: 'five_hour' | 'seven_day'): Win => {
+    const w = burnRate(rows.filter((x) => x[`${k}_util`] != null).map((x) => ({ ts: x.ts, util: x[`${k}_util`]!, resets: x[`${k}_resets`] })), now);
+    // A snapshot from before the reset says nothing about the window now: no forecast, no colour.
+    const live = w.util != null && w.as_of != null && w.resets != null && w.resets * 1000 > now;
+    return { ...w, forecast: live ? paceForecast(w.util!, w.resets!, WINDOW_MS[k], w.as_of!, { floor: s.pace_floor_pct / 100, red: s.pace_red_pct / 100 }) : null };
+  };
+  return { five_hour: one('five_hour'), seven_day: one('seven_day') };
 }
 
 // ------------------------------------------------------------- store ---
@@ -459,7 +519,7 @@ export class UsageService {
     /** casa's own session index: id -> true for sessions casa started or took over. */
     casaIds: () => Set<string>;
     runners: () => { id: string; account: string; machine: string | null; online: boolean }[];
-    snaps: (account: string, since: number) => { ts: number; five_hour_util: number | null; five_hour_resets: number | null; seven_day_util: number | null; seven_day_resets: number | null }[];
+    snaps: (account: string, since: number) => SnapRow[];
   }) {}
 
   private parts(ts: number): { day: string; dow: number; hour: number } {
@@ -614,9 +674,7 @@ export class UsageService {
     const allWeek = all.filter((s) => s.r.ts >= weekSince);
     const accounts = [...new Set([...runners.map((r) => r.account), ...byAccount.keys()])].map((account) => {
       const rs = runners.filter((r) => r.account === account);
-      const snapsRaw = this.deps.snaps(account, now - 8 * 86_400_000);
-      const s5 = snapsRaw.filter((x) => x.five_hour_util != null).map((x) => ({ ts: x.ts, util: x.five_hour_util!, resets: x.five_hour_resets }));
-      const s7 = snapsRaw.filter((x) => x.seven_day_util != null).map((x) => ({ ts: x.ts, util: x.seven_day_util!, resets: x.seven_day_resets }));
+      const wins = windowsOf(this.deps.snaps(account, now - 8 * 86_400_000), now, settings);
       const mine = allWeek.filter((s) => s.r.account === account);
       const wToday = mine.filter((s) => this.bucket(s.r.ts).day === today).reduce((a, s) => a + s.actual, 0);
       const wWeek = mine.reduce((a, s) => a + s.actual, 0);
@@ -627,7 +685,7 @@ export class UsageService {
       const reported = rs.some((r) => scans.some((x) => x.runner === r.id)) || mine.length > 0;
       return {
         account, machines: rs.map((r) => r.machine ?? r.id), online: rs.some((r) => r.online), reported,
-        five_hour: burnRate(s5, now), seven_day: burnRate(s7, now),
+        ...wins,
         weighted_today: reported ? wToday : null, weighted_week: reported ? wWeek : null, weighted_last_hour: reported ? wHour : null,
         efficiency: (() => { const e = sumEff(mine); return { score: e.score, rereads: e.actual ? e.rereads / e.actual : null, restores: e.actual ? e.restores / e.actual : null }; })(),
       };

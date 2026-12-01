@@ -229,8 +229,8 @@ test('the indicator: a dot and a machine name per runner, its state, and a popov
   assert.equal(runnerState(WP, ov), 'bad', 'offline AND being refused: something is wrong, not just off');
   assert.equal(runnerState(ov.runners[2], ov), 'bad');
   const ind = indicatorHtml(ov, null, {}, NOW);
-  assert.match(ind, /class="cdot on" data-runner="ct105" aria-expanded="false" aria-label="HomeLab: Online"><i><\/i>HomeLab</);
-  assert.match(ind, /class="cdot bad" data-runner="workpc"[^>]*><i><\/i>Work PC</);
+  assert.match(ind, /class="cdot on" data-runner="ct105" aria-expanded="false" aria-label="HomeLab: Online"><i><\/i><span class="cname">HomeLab</);
+  assert.match(ind, /class="cdot bad" data-runner="workpc"[^>]*><i><\/i><span class="cname">Work PC</);
   assert.doesNotMatch(ind, /cpop/, 'closed until tapped');
   assert.doesNotMatch(ind, /personal|work</, 'no account in the indicator itself');
 

@@ -23,11 +23,6 @@ const when = (ms, now = Date.now()) => {
   const d = new Date(ms);
   return now - ms < 86_400_000 ? d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : d.toLocaleDateString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
 };
-const dur = (ms) => {
-  if (ms == null) return '—';
-  const m = Math.round(ms / 60_000);
-  return m < 90 ? `${m} min` : m < 48 * 60 ? `${(m / 60).toFixed(1)} h` : `${(m / 1440).toFixed(1)} d`;
-};
 const src = (t) => `<p class="usrc">${esc(t)}</p>`;
 const SOURCE = { casa: 'casa', interactive: 'Interactive', cron: 'Cron / scripts' };
 
@@ -37,6 +32,76 @@ export const FIXES = {
   restores: { label: 'Re-stores after the cache expired', fix: '“Compact first” when resuming an idle session', href: '#claude/usage/settings' },
 };
 
+// ------------------------------------------- plan windows, at a glance ---
+/** A snapshot older than this is shown greyed, with its age. */
+export const STALE_MS = 15 * 60_000;
+
+/** "Fri 4:00 AM"; today's times drop the weekday. */
+export const dayTime = (ms, now = Date.now()) => {
+  const d = new Date(ms);
+  const t = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  return d.toDateString() === new Date(now).toDateString() ? t : `${d.toLocaleDateString([], { weekday: 'short' })} ${t}`;
+};
+/** "1 day 14 h", "3 h 20 min", "40 min". */
+export const span = (ms) => {
+  const m = Math.max(0, Math.round(ms / 60_000));
+  if (m < 60) return `${m} min`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return m % 60 ? `${h} h ${m % 60} min` : `${h} h`;
+  const d = Math.floor(h / 24);
+  return `${d} day${d === 1 ? '' : 's'}${h % 24 ? ` ${h % 24} h` : ''}`;
+};
+export const ago = (ms, now = Date.now()) => (now - ms < 60_000 ? 'just now' : `${span(now - ms)} ago`);
+
+/**
+ * One plan window (a burnRate + forecast from the server) as it is shown at a
+ * glance. Never a guess: no snapshot ever, or one from before the window
+ * reset, is "—" and uncoloured. The colour is the server's pace forecast;
+ * `stale` greys the number. Judged against the viewer's clock, since the page
+ * can sit open past a reset.
+ */
+export function windowView(w, now = Date.now()) {
+  if (!w || w.util == null) return { state: 'none', text: '—', u: null, tone: 'neutral', stale: false };
+  if (w.resets != null && w.resets * 1000 <= now) return { state: 'reset', text: '—', u: null, tone: 'neutral', stale: false };
+  const u = w.util <= 1 ? w.util : w.util / 100;
+  return { state: 'ok', text: pct(u), u, tone: w.forecast?.tone || 'neutral', stale: w.as_of != null && now - w.as_of > STALE_MS };
+}
+
+/** The forecast in words: "On pace to run out Thu 2:10 PM, about 1 day 14 h before reset". */
+export function forecastWords(w, now = Date.now()) {
+  const v = windowView(w, now);
+  if (v.state === 'none') return 'no snapshot yet: one arrives when a session runs on this account';
+  if (v.state === 'reset') return `reset at ${dayTime(w.resets * 1000, now)}; no snapshot since`;
+  const f = w.forecast;
+  if (!f) return '';
+  if (!f.judged) return f.why || '';
+  return f.early > 0 ? `On pace to run out ${dayTime(f.runout, now)}, about ${span(f.early_ms)} before reset` : 'On pace to last until reset';
+}
+
+/** The machine chip's numbers: "5h ▮ 12% 7d ▮ 75%". */
+export function chipUsageHtml(limits, now = Date.now()) {
+  if (!limits) return '';
+  const one = (label, w) => {
+    const v = windowView(w, now);
+    return `<span class="cw ${v.tone}${v.stale ? ' stale' : ''}" data-state="${v.state}"><s>${label}</s>${v.u != null ? `<i class="ubar"><i style="width:${Math.min(100, v.u * 100).toFixed(0)}%"></i></i>` : ''}<b>${v.text}</b></span>`;
+  };
+  return `<span class="cuse">${one('5h', limits.five_hour)}${one('7d', limits.seven_day)}</span>`;
+}
+
+/** The machine popover's rows: each window with its reset and forecast, then the snapshot's age. */
+export function popoverUsageRows(limits, now = Date.now()) {
+  if (!limits) return [];
+  const one = (w) => {
+    const v = windowView(w, now);
+    const head = v.state === 'ok' ? `<b class="cpv ${v.tone}${v.stale ? ' stale' : ''}">${v.text}</b>${w.resets ? ` · resets ${esc(dayTime(w.resets * 1000, now))}` : ''}` : '<b class="cpv">—</b>';
+    return `${head}<br><s class="cfc">${esc(forecastWords(w, now))}</s>`;
+  };
+  const rows = [['5-hour', one(limits.five_hour)], ['7-day', one(limits.seven_day)]];
+  const at = Math.max(limits.five_hour?.as_of ?? 0, limits.seven_day?.as_of ?? 0);
+  if (at) rows.push(['As of', `<span class="${now - at > STALE_MS ? 'cstale' : ''}">${esc(ago(at, now))}</span>`]);
+  return rows;
+}
+
 function problemsHtml(list = []) {
   if (!list.length) return '';
   return `<div class="uprobs">${list.map((p) => `<div class="uprob ${p.level === 'error' ? 'bad' : 'warn'}"><b>${p.level === 'error' ? 'Missing data' : 'Note'}</b> ${esc(p.text)}</div>`).join('')}</div>`;
@@ -45,11 +110,12 @@ function problemsHtml(list = []) {
 function windowHtml(label, w, now) {
   if (!w || w.util == null) return `<div class="uwin bad"><span>${label}</span><b>—</b><s>${esc(w?.error || 'no data')}</s></div>`;
   const u = w.util <= 1 ? w.util : w.util / 100;
-  const tone = u >= 0.9 ? 'bad' : u >= 0.75 ? 'warn' : 'ok';
+  // The colour and the words are the pace forecast, the same one the list header uses.
+  const tone = { red: 'bad', amber: 'warn' }[w.forecast?.tone] || 'ok';
+  const words = forecastWords(w, now);
   let proj;
-  if (w.error) proj = `<s class="uerr">${esc(w.error)}</s>`;
-  else if (w.limited_by === 'limit') proj = `<s>${pct(w.per_hour, 1)}/h · <em>limit in ${dur(w.eta - now)}</em></s>`;
-  else proj = `<s>${pct(w.per_hour, 1)}/h · lasts until the reset${w.resets ? ` (${when(w.resets * 1000, now)})` : ''}</s>`;
+  if (w.error) proj = `<s class="uerr">${esc(w.error)}</s>${words ? `<s>${esc(words)}</s>` : ''}`;
+  else proj = `<s>${words ? `${w.forecast?.judged && w.forecast.early > 0 ? `<em>${esc(words)}</em>` : esc(words)} · ` : ''}${pct(w.per_hour, 1)}/h lately</s>`;
   return `<div class="uwin ${tone}"><span>${label}</span><b>${pct(u)}</b><i class="ubar"><i style="width:${Math.min(100, u * 100).toFixed(1)}%"></i></i>
     <s>as of ${when(w.as_of, now)}${w.resets ? ` · resets ${when(w.resets * 1000, now)}` : ''}</s>${proj}</div>`;
 }
@@ -202,6 +268,8 @@ const FIELDS = [
   ['nudge_active_min', 'Active within (minutes)', ''],
   ['resume_idle_min', 'Resume warning after idle (minutes)', 'The prompt cache lasts at most 60.'],
   ['resume_ctx', 'Resume warning above this context (tokens)', ''],
+  ['pace_floor_pct', 'Plan forecast: colour from this use (%)', 'Below it the 5-hour and 7-day numbers stay neutral.'],
+  ['pace_red_pct', 'Plan forecast: red when this early (% of window)', 'Amber when the pace runs out before the reset at all.'],
 ];
 
 export function settingsHtml(s, saved = null) {

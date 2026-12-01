@@ -59,6 +59,43 @@ body.csess{padding-bottom:calc(96px + env(safe-area-inset-bottom))}
 .cpop dd{margin:0;font-size:12.5px;color:var(--ink-2);word-break:break-word;font-variant-numeric:tabular-nums}
 .cpop .cerr{color:hsl(6 90% 74%)}
 
+/* Each account's 5-hour and 7-day windows, inside its machine chip. Colour is
+   the pace forecast (usage-view.js windowView); grey = a stale snapshot. */
+.cuse{display:inline-flex;align-items:center;gap:8px;margin-left:3px;padding-left:8px;border-left:.75px solid rgba(255,255,255,.12)}
+.cw{display:inline-flex;align-items:center;gap:4px;font-variant-numeric:tabular-nums;white-space:nowrap}
+.cw s{text-decoration:none;font-size:10.5px;font-weight:650;color:var(--mute)}
+.cw b{font-weight:680;color:var(--ink)}
+/* (.cdot i is the status dot: the bar's <i>s opt out of it.) */
+.cdot .cw .ubar{flex:none;width:16px;min-width:16px;height:4px;border-radius:2px;background:rgba(255,255,255,.14);box-shadow:none}
+.cdot .cw .ubar > i{width:auto;height:100%;border-radius:2px;box-shadow:none;background:hsl(210 10% 72%)}
+.cw.amber b,.cpv.amber{color:hsl(38 95% 66%)}
+.cdot .cw.amber .ubar > i{background:hsl(38 92% 55%)}
+.cw.red b,.cpv.red{color:hsl(6 90% 70%)}
+.cdot .cw.red .ubar > i{background:hsl(6 80% 58%)}
+.cw.stale b,.cpv.stale,.cpop .cstale{color:var(--mute)}
+.cdot .cw.stale .ubar > i{opacity:.45}
+.cpv{font-weight:700;color:var(--ink)}
+.cpop .cfc{text-decoration:none;font-size:11.5px;color:var(--mute)}
+/* A phone, or the desktop's 340px session column: the machines take their own
+   row under the verdict, side by side, name above numbers, so neither the
+   names nor any percentage is cut. (A container query on #view-claude would
+   turn it into the containing block of the fixed composer, hence the two.) */
+@media (max-width:419px){
+  .chd{flex-wrap:wrap;row-gap:8px}
+  .chd .cind{order:9;flex-basis:100%;margin-left:0;display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr))}
+  .chd .cind .cdot{height:auto;min-height:30px;padding:6px 10px 6px 9px;flex-wrap:wrap;row-gap:3px;border-radius:12px}
+  .chd .cind .cuse{flex-basis:100%;margin-left:0;padding-left:0;border-left:0;justify-content:flex-start}
+  .chd .cind .cpop{right:0}
+}
+#cl-side{container-type:inline-size}
+@container (max-width:419px){
+  .chd{flex-wrap:wrap;row-gap:8px}
+  .chd .cind{order:9;flex-basis:100%;margin-left:0;display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr))}
+  .chd .cind .cdot{height:auto;min-height:30px;padding:6px 10px 6px 9px;flex-wrap:wrap;row-gap:3px;border-radius:12px}
+  .chd .cind .cuse{flex-basis:100%;margin-left:0;padding-left:0;border-left:0;justify-content:flex-start}
+  .chd .cind .cpop{right:0}
+}
+
 /* New session, and the All / Started in casa switch beside it. */
 .cbar{display:flex;gap:8px;align-items:center;margin:2px 0 14px}
 .cbar .cnew{flex:1;min-width:0;margin:0;height:42px;font-size:14.5px}

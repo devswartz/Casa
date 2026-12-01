@@ -5,7 +5,8 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { curveSvg, heatHtml, meterHtml, settingsHtml, usageHtml } from '../web/assets/usage-view.js';
+import { STALE_MS, chipUsageHtml, curveSvg, forecastWords, heatHtml, meterHtml, popoverUsageRows, settingsHtml, span, usageHtml, windowView } from '../web/assets/usage-view.js';
+import { indicatorHtml } from '../web/assets/claude-view.js';
 
 const S = { cap: 150000, nudge_ctx: 200000, nudge_active_min: 15, resume_idle_min: 60, resume_ctx: 100000 };
 const NOW = 1_800_000_000_000;
@@ -72,4 +73,66 @@ test('settings panel shows the stored values and the weights as ratios', () => {
 test('heatmap and curve are safe on empty input', () => {
   assert.match(heatHtml(Array.from({ length: 7 }, () => Array(24).fill(0))), /No use/);
   assert.match(curveSvg([]), /<svg/);
+});
+
+// ----------------------------------------------- the list header's machine chips ---
+const win = (o) => ({ util: 0.5, as_of: NOW - 60_000, resets: Math.round(NOW / 1000) + 3600, forecast: { tone: 'neutral', judged: true, runout: null, early: -0.1, early_ms: -1 }, ...o });
+
+test('header window: a fresh snapshot shows its number, ungreyed', () => {
+  const v = windowView(win({ util: 0.12 }), NOW);
+  assert.deepEqual([v.state, v.text, v.stale], ['ok', '12%', false]);
+  assert.match(chipUsageHtml({ five_hour: win({ util: 0.12 }), seven_day: win({ util: 0.75 }) }, NOW), /<s>5h<\/s>.*<b>12%<\/b>.*<s>7d<\/s>.*<b>75%<\/b>/);
+});
+
+test('header window: older than 15 min greys the number and the popover says how old', () => {
+  const old = win({ as_of: NOW - 2 * 3_600_000 });
+  assert.equal(STALE_MS, 15 * 60_000);
+  assert.equal(windowView(old, NOW).stale, true);
+  assert.equal(windowView(win({ as_of: NOW - 14 * 60_000 }), NOW).stale, false);
+  assert.match(chipUsageHtml({ five_hour: old, seven_day: old }, NOW), /class="cw neutral stale"/);
+  const rows = popoverUsageRows({ five_hour: old, seven_day: old }, NOW);
+  assert.deepEqual(rows.map((r) => r[0]), ['5-hour', '7-day', 'As of']);
+  assert.match(rows[2][1], /class="cstale">2 h ago/);
+  assert.match(rows[0][1], /cpv neutral stale/);
+});
+
+test('header window: a reset that has passed shows "—", never the old number, and no colour', () => {
+  const passed = win({ util: 0.95, resets: Math.round(NOW / 1000) - 60, forecast: { tone: 'red', judged: true } });
+  const v = windowView(passed, NOW);
+  assert.deepEqual([v.state, v.text, v.tone], ['reset', '—', 'neutral']);
+  const html = chipUsageHtml({ five_hour: passed, seven_day: passed }, NOW);
+  assert.doesNotMatch(html, /95%|red|ubar/);
+  assert.match(forecastWords(passed, NOW), /^reset at .*no snapshot since/);
+});
+
+test('header window: never seen is "—", never 0%', () => {
+  const never = { util: null, as_of: null, resets: null, forecast: null, error: 'no utilization snapshot yet' };
+  assert.equal(windowView(never, NOW).text, '—');
+  assert.equal(windowView(undefined, NOW).text, '—');
+  const html = chipUsageHtml({ five_hour: never, seven_day: never }, NOW);
+  assert.doesNotMatch(html, /0%/);
+  assert.equal((html.match(/<b>—<\/b>/g) || []).length, 2);
+  assert.match(forecastWords(never, NOW), /no snapshot yet/);
+  assert.equal(popoverUsageRows({ five_hour: never, seven_day: never }, NOW).length, 2, 'no "As of" row without a snapshot');
+});
+
+test('header window: the colour is the server forecast; neutral, amber and red, with words', () => {
+  for (const tone of ['neutral', 'amber', 'red']) {
+    assert.equal(windowView(win({ forecast: { tone, judged: true } }), NOW).tone, tone);
+    assert.match(chipUsageHtml({ five_hour: win({ forecast: { tone, judged: true } }) }, NOW), new RegExp(`class="cw ${tone}"`));
+  }
+  const ahead = win({ forecast: { tone: 'red', judged: true, runout: NOW + 3_600_000, early: 0.4, early_ms: 38 * 3_600_000 } });
+  assert.match(forecastWords(ahead, NOW), /^On pace to run out .+, about 1 day 14 h before reset$/);
+  assert.equal(forecastWords(win(), NOW), 'On pace to last until reset');
+  assert.equal(forecastWords(win({ forecast: { tone: 'neutral', judged: false, why: 'too early in the window to forecast' } }), NOW), 'too early in the window to forecast');
+  assert.equal(span(200 * 60_000), '3 h 20 min');
+  assert.equal(span(40 * 60_000), '40 min');
+});
+
+test('the machine indicator and popover carry both windows; no limits keeps the old line', () => {
+  const ov = { runners: [{ id: 'ct105', account: 'personal', online: true, machine: 'HomeLab', limits: { five_hour: win({ util: 0.12 }), seven_day: win({ util: 0.75 }) } }], sessions: [] };
+  const ind = indicatorHtml(ov, 'ct105', {}, NOW);
+  assert.match(ind, /<span class="cname">HomeLab<\/span><span class="cuse">/);
+  assert.match(ind, /<dt>5-hour<\/dt><dd><b class="cpv neutral">12%<\/b> · resets /);
+  assert.match(ind, /<dt>7-day<\/dt>/);
 });
