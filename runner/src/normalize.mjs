@@ -91,7 +91,8 @@ export async function normalize(m, takeImage) {
     return [{
       k: 'turn',
       subtype: m.subtype,
-      cost: typeof m.total_cost_usd === 'number' ? m.total_cost_usd : null,
+      // total_cost_usd is deliberately NOT carried. On a subscription it is a
+      // notional API-equivalent price, and shown anywhere it reads as spend.
       usage: m.usage ? {
         input: m.usage.input_tokens ?? 0,
         output: m.usage.output_tokens ?? 0,
@@ -99,7 +100,12 @@ export async function normalize(m, takeImage) {
         cache_write: m.usage.cache_creation_input_tokens ?? 0,
       } : null,
       ms: m.duration_ms ?? null,
+      api_ms: m.duration_api_ms ?? null,
       turns: m.num_turns ?? null,
+      models: m.modelUsage && typeof m.modelUsage === 'object' ? Object.keys(m.modelUsage) : [],
+      // For later usage analytics ONLY, as a relative weight between turns.
+      // It is total_cost_usd, and it is never to be shown or labelled as money.
+      relative_weight: typeof m.total_cost_usd === 'number' ? m.total_cost_usd : null,
       error: m.subtype === 'success' ? null : clip((m.errors ?? []).join('\n') || m.subtype, 2000),
     }];
   }
@@ -109,8 +115,9 @@ export async function normalize(m, takeImage) {
       k: 'limit',
       info: {
         status: i.status, type: i.rateLimitType ?? null, resetsAt: i.resetsAt ?? null,
-        utilization: i.utilization ?? null, overage: i.isUsingOverage === true,
+        utilization: i.utilization ?? null, overage: overageOf(i),
       },
+      windows: windowsOf(i),
     }];
   }
   if (m?.type === 'system' && m.subtype === 'compact_boundary') {
@@ -120,6 +127,28 @@ export async function normalize(m, takeImage) {
     return [{ k: 'note', level: 'warn', text: `Retrying after an API error${m.error ? `: ${String(m.error).slice(0, 200)}` : ''}` }];
   }
   return [];
+}
+
+/** Is this rate-limit report saying the session is now on paid overage? */
+export const overageOf = (i) => i?.isUsingOverage === true || i?.overageInUse === true;
+
+/**
+ * The subscription's own usage windows, from a rate_limit_event:
+ * `rate_limit_info.unifiedWindows.{five_hour,seven_day}.{utilization,resetsAt,status}`.
+ * Present at runtime in CLI 2.1.332 although the SDK's typings omit it, so it
+ * is read defensively and anything malformed is dropped rather than guessed.
+ */
+export function windowsOf(i) {
+  const w = i?.unifiedWindows;
+  if (!w || typeof w !== 'object') return null;
+  const out = {};
+  for (const key of ['five_hour', 'seven_day']) {
+    const x = w[key];
+    if (x && Number.isFinite(x.utilization)) {
+      out[key] = { utilization: x.utilization, resetsAt: Number.isFinite(x.resetsAt) ? x.resetsAt : null, status: x.status ?? null };
+    }
+  }
+  return Object.keys(out).length ? out : null;
 }
 
 /** The live text of a partial-message stream event, or null. */

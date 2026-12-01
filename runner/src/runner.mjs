@@ -39,6 +39,7 @@ export class Runner {
     this.c = o.config;
     this.sessions = new Map();
     this.fault = null;
+    this.usage = null;
     this.models = [];
     this.commands = [];
     this.log = o.log ?? ((m) => console.log(`[runner] ${m}`));
@@ -61,6 +62,7 @@ export class Runner {
       platform: process.platform, version: VERSION, sdk: this.o.sdkVersion ?? null,
       projects: this.c.projects, models: this.models, commands: this.commands,
       fault: this.fault,
+      usage: this.usage ?? null,
       live: [...this.sessions.values()].filter((s) => !s.closed).map((s) => ({
         sid: s.sid, status: s.status, mode: s.mode, model: s.model, asks: s.pendingAsks(),
       })),
@@ -118,6 +120,7 @@ export class Runner {
       sdk: this.o.sdk, z: this.o.z,
       makeEnv: () => this.makeEnv(),
       emit: this.emitFor(sid),
+      usage: (windows) => this.noteUsage(windows),
       delta: (text) => this.o.link.send({ type: 'delta', sid, text }),
       upload: this.upload(sid),
       idleMs: this.c.idleMinutes * 60_000,
@@ -127,6 +130,16 @@ export class Runner {
     this.sessions.set(sid, s);
     s.start(null).finally(() => { if (this.sessions.get(sid) === s) this.sessions.delete(sid); });
     return s;
+  }
+
+  /**
+   * The account's latest usage windows, cached per runner (one account each)
+   * and published to casa — ephemerally now, and in every hello so a casa
+   * restart shows it without waiting for the next turn.
+   */
+  noteUsage(windows) {
+    this.usage = { windows, at: Date.now() };
+    this.o.link.send({ type: 'usage', account: this.c.account, ...this.usage });
   }
 
   live(sid) {

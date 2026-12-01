@@ -21,7 +21,7 @@ import { randomUUID } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
 import { basename, extname, isAbsolute, resolve } from 'node:path';
 import { checkAccount, checkInit } from './safety.mjs';
-import { clipInput, deltaText, normalize } from './normalize.mjs';
+import { clipInput, deltaText, normalize, overageOf, windowsOf } from './normalize.mjs';
 
 export const MODES = Object.freeze(['default', 'acceptEdits', 'plan', 'bypassPermissions']);
 
@@ -211,6 +211,16 @@ export class RunnerSession {
       this.loadCommands();
       return;
     }
+    if (m.type === 'rate_limit_event') {
+      // GATE 3 — overage. A subscription session that has spilled onto paid
+      // overage is billing money, which is exactly what this runner exists
+      // not to do. Same treatment as an API key: stop now, visibly.
+      if (overageOf(m.rate_limit_info)) {
+        return this.fault({ code: 'overage_in_use', detail: `the subscription reports paid overage in use${m.rate_limit_info?.rateLimitType ? ` (${m.rate_limit_info.rateLimitType} limit)` : ''}; stopped` });
+      }
+      const w = windowsOf(m.rate_limit_info);
+      if (w) this.o.usage?.(w);
+    }
     const d = deltaText(m);
     if (d) { this.o.delta(d); return; }
     const events = await normalize(m, (img, hint) => this.o.upload({
@@ -264,7 +274,11 @@ export class RunnerSession {
   }
 
   /**
-   * Devon's answer.
+   * Devon's answer. The ONLY caller is the runner's `answer` request, which
+   * only casa can send, and casa only sends it from POST
+   * /api/v1/claude/sessions/:id/answer — a cookie-authenticated admin request
+   * from the phone. No tool, and no message from another session, has a path
+   * here; keep it that way when agent-to-agent messaging arrives.
    *  { behavior: 'allow'|'deny', always?, message?, answers?, then_mode? }
    * `answers` is AskUserQuestion's: question text -> chosen label(s).
    */

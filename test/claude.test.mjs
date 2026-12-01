@@ -198,7 +198,7 @@ test('a session end to end: start, events, index, approval, answer, turn, push',
   await until(() => h.store.get(row.id).status === 'idle');
   s = h.store.get(row.id);
   assert.equal(s.pending, 0);
-  assert.equal(s.cost_usd, 0.01);
+  assert.equal(s.cost_usd, undefined, 'no cost in the index: on a subscription it is not spend');
   assert.equal(s.tokens_out, 20);
   assert.equal(h.push.sent.length, 2, 'and one when it finished');
   assert.equal(h.push.sent[1].aps.alert.title, 'Claude finished');
@@ -241,7 +241,7 @@ test('FORCED FAULT relayed: the session is marked fault, audited, pushed, and re
   await until(() => h.store.get(row.id).status === 'fault');
   assert.match(h.store.get(row.id).fault, /^api_key_in_use: .*ANTHROPIC_API_KEY/);
   assert.ok(h.audits.some((a) => a.method === 'claude.fault' && a.decision === 'deny'));
-  assert.match(h.push.sent.at(-1).aps.alert.title, /billing gate/);
+  assert.match(h.push.sent.at(-1).aps.alert.title, /billing guard/);
   await assert.rejects(() => h.hub.send(h.store.get(row.id), { text: 'again', by: 'devon' }), /billing gate/);
   r.ws.close(); h.close();
 });
@@ -339,9 +339,43 @@ test('attachments are bounded', () => {
 test('a runner may only write events into its own sessions', async () => {
   const h = await setup();
   const r = await fakeRunner(h.url);
-  h.store.create({ id: '55555555-5555-4555-8555-555555555555', runner: 'work-pc', account: 'work', machine: 'W', project: 'p', cwd: '/p', title: 't', status: 'idle', mode: 'default', model: null, owner: 'devon', created_at: 1, last_activity: 1, fault: null, detail: null, cost_usd: 0, tokens_in: 0, tokens_out: 0, origin: 'casa', api_key_source: null, archived: 0 });
+  h.store.create({ id: '55555555-5555-4555-8555-555555555555', runner: 'work-pc', account: 'work', machine: 'W', project: 'p', cwd: '/p', title: 't', status: 'idle', mode: 'default', model: null, owner: 'devon', created_at: 1, last_activity: 1, fault: null, detail: null, tokens_in: 0, tokens_out: 0, origin: 'casa', api_key_source: null, archived: 0 });
   r.ev('55555555-5555-4555-8555-555555555555', { k: 'text', text: 'injected' });
   await new Promise((x) => setTimeout(x, 50));
   assert.equal(h.store.events('55555555-5555-4555-8555-555555555555').length, 0);
+  r.ws.close(); h.close();
+});
+
+test('handshake: an unknown protocol version is refused by name', async () => {
+  const h = await setup();
+  const r = await fakeRunner(h.url, { hello: { v: 2 } });
+  assert.ok(r.got.some((f) => f.type === 'reject' && /protocol v2/.test(f.reason)));
+  assert.equal(h.hub.overview().runners[0].online, false);
+  r.ws.close(); h.close();
+});
+
+test('usage: windows from hello and usage frames; a row per rate-limit event and per turn, none of it money', async () => {
+  const h = await setup();
+  const w1 = { five_hour: { utilization: 0.07, resetsAt: 1, status: 'allowed' }, seven_day: { utilization: 0.74, resetsAt: 2, status: 'allowed' } };
+  const r = await fakeRunner(h.url, { hello: { usage: { windows: w1, at: 1000 } } });
+  assert.deepEqual(h.hub.overview().runners[0].usage, { windows: w1, at: 1000 });
+  r.ws.send(JSON.stringify({ type: 'usage', account: 'personal', windows: { five_hour: { utilization: 0.1, resetsAt: 3, status: 'allowed' } }, at: 2000 }));
+  await until(() => h.hub.overview().runners[0].usage.at === 2000);
+  const row = await h.hub.start({ runner: 'ct105', project: 'proj', text: 'x', owner: 'devon' });
+  r.ev(row.id, { k: 'limit', info: { status: 'allowed', overage: false }, windows: w1 });
+  r.ev(row.id, { k: 'limit', info: { status: 'allowed_warning', overage: false }, windows: w1 });
+  r.ev(row.id, { k: 'turn', subtype: 'success', usage: { input: 1, output: 2, cache_read: 3, cache_write: 4 }, turns: 2, ms: 9, api_ms: 8, models: ['m1'], relative_weight: 0.25 });
+  await until(() => h.store.db.prepare('SELECT COUNT(*) n FROM claude_turns').get().n === 1);
+  const rl = h.store.db.prepare('SELECT * FROM claude_ratelimits ORDER BY id').all();
+  assert.equal(rl.length, 2, 'every snapshot is a row, not just the latest');
+  assert.equal(rl[0].seven_day_util, 0.74);
+  assert.equal(rl[1].status, 'allowed_warning');
+  const t = h.store.db.prepare('SELECT * FROM claude_turns').get();
+  assert.deepEqual([t.account, t.models, t.input_tokens, t.cache_creation_tokens, t.duration_api_ms, t.relative_weight], ['personal', '["m1"]', 1, 4, 8, 0.25]);
+  const cols = h.store.db.prepare("SELECT name FROM pragma_table_info('claude_turns')").all().map((c) => c.name);
+  assert.equal(cols.some((c) => /usd|cost|price/i.test(c)), false, 'nothing that reads as money');
+  const scols = h.store.db.prepare("SELECT name FROM pragma_table_info('claude_sessions')").all().map((c) => c.name);
+  assert.equal(scols.some((c) => /usd|cost/i.test(c)), false);
+  for (const c of ['kind', 'name', 'description']) assert.ok(scols.includes(c), `claude_sessions.${c} reserved for named agents`);
   r.ws.close(); h.close();
 });

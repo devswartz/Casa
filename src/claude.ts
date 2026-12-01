@@ -92,8 +92,14 @@ export interface SessionRow {
   id: string; runner: string; account: string; machine: string; project: string; cwd: string;
   title: string; status: Status; mode: Mode; model: string | null; owner: string;
   created_at: number; last_activity: number; fault: string | null;
-  cost_usd: number; tokens_in: number; tokens_out: number; origin: 'casa' | 'takeover';
+  tokens_in: number; tokens_out: number; origin: 'casa' | 'takeover';
   api_key_source: string | null; archived: number; pending: number; detail: string | null;
+  /**
+   * Room for the next phase, deliberately unused now: persistent NAMED agents
+   * (kind 'agent', resumed each time, with a description other agents can
+   * read) beside today's ad-hoc sessions. Nullable, so nothing breaks.
+   */
+  kind: 'session' | 'agent'; name: string | null; description: string | null;
 }
 
 export interface EventRow { seq: number; ts: number; e: Record<string, unknown> }
@@ -114,8 +120,9 @@ export class ClaudeStore {
         project TEXT NOT NULL, cwd TEXT NOT NULL, title TEXT NOT NULL, status TEXT NOT NULL,
         mode TEXT NOT NULL DEFAULT 'default', model TEXT, owner TEXT NOT NULL,
         created_at INTEGER NOT NULL, last_activity INTEGER NOT NULL, fault TEXT, detail TEXT,
-        cost_usd REAL NOT NULL DEFAULT 0, tokens_in INTEGER NOT NULL DEFAULT 0, tokens_out INTEGER NOT NULL DEFAULT 0,
-        origin TEXT NOT NULL DEFAULT 'casa', api_key_source TEXT, archived INTEGER NOT NULL DEFAULT 0
+        tokens_in INTEGER NOT NULL DEFAULT 0, tokens_out INTEGER NOT NULL DEFAULT 0,
+        origin TEXT NOT NULL DEFAULT 'casa', api_key_source TEXT, archived INTEGER NOT NULL DEFAULT 0,
+        kind TEXT NOT NULL DEFAULT 'session', name TEXT, description TEXT
       );
       CREATE INDEX IF NOT EXISTS claude_sessions_act ON claude_sessions (last_activity DESC);
       CREATE TABLE IF NOT EXISTS claude_events (
@@ -127,6 +134,24 @@ export class ClaudeStore {
         session_id TEXT NOT NULL, rid TEXT NOT NULL, body TEXT NOT NULL, ts INTEGER NOT NULL,
         PRIMARY KEY (session_id, rid)
       );
+      -- Raw material for the usage-analytics view (a later task). One row per
+      -- rate_limit_event and one per finished turn; nothing reads them yet.
+      CREATE TABLE IF NOT EXISTS claude_ratelimits (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, runner TEXT NOT NULL, account TEXT NOT NULL, session_id TEXT,
+        ts INTEGER NOT NULL, status TEXT, type TEXT, overage INTEGER NOT NULL DEFAULT 0,
+        five_hour_util REAL, five_hour_resets INTEGER, five_hour_status TEXT,
+        seven_day_util REAL, seven_day_resets INTEGER, seven_day_status TEXT
+      );
+      CREATE INDEX IF NOT EXISTS claude_ratelimits_ts ON claude_ratelimits (account, ts);
+      -- relative_weight is the SDK's total_cost_usd. On a subscription it is a
+      -- notional API price: usable to compare turns, never to be shown as money.
+      CREATE TABLE IF NOT EXISTS claude_turns (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, runner TEXT NOT NULL, account TEXT NOT NULL,
+        ts INTEGER NOT NULL, subtype TEXT, models TEXT NOT NULL DEFAULT '[]',
+        input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER, cache_creation_tokens INTEGER,
+        num_turns INTEGER, duration_ms INTEGER, duration_api_ms INTEGER, relative_weight REAL
+      );
+      CREATE INDEX IF NOT EXISTS claude_turns_ts ON claude_turns (account, ts);
       CREATE TABLE IF NOT EXISTS claude_files (
         id TEXT PRIMARY KEY, session_id TEXT NOT NULL, name TEXT NOT NULL, mime TEXT NOT NULL,
         size INTEGER NOT NULL, created_at INTEGER NOT NULL
@@ -134,11 +159,31 @@ export class ClaudeStore {
     `);
   }
 
-  create(row: Omit<SessionRow, 'pending'>): void {
+  create(row: Omit<SessionRow, 'pending' | 'kind' | 'name' | 'description'> & Partial<Pick<SessionRow, 'kind' | 'name' | 'description'>>): void {
     this.db.prepare(`INSERT INTO claude_sessions (id, runner, account, machine, project, cwd, title, status, mode, model, owner,
-      created_at, last_activity, fault, detail, cost_usd, tokens_in, tokens_out, origin, api_key_source, archived)
+      created_at, last_activity, fault, detail, tokens_in, tokens_out, origin, api_key_source, archived, kind, name, description)
       VALUES (@id, @runner, @account, @machine, @project, @cwd, @title, @status, @mode, @model, @owner,
-      @created_at, @last_activity, @fault, @detail, @cost_usd, @tokens_in, @tokens_out, @origin, @api_key_source, @archived)`).run(row);
+      @created_at, @last_activity, @fault, @detail, @tokens_in, @tokens_out, @origin, @api_key_source, @archived,
+      @kind, @name, @description)`).run({ kind: 'session', name: null, description: null, ...row });
+  }
+
+  addRateLimit(r: { runner: string; account: string; session_id: string | null; ts: number; info: Record<string, any>; windows: Record<string, any> | null }): void {
+    const w = r.windows ?? {};
+    this.db.prepare(`INSERT INTO claude_ratelimits (runner, account, session_id, ts, status, type, overage,
+      five_hour_util, five_hour_resets, five_hour_status, seven_day_util, seven_day_resets, seven_day_status)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(r.runner, r.account, r.session_id, r.ts,
+      r.info.status ?? null, r.info.type ?? null, r.info.overage ? 1 : 0,
+      w.five_hour?.utilization ?? null, w.five_hour?.resetsAt ?? null, w.five_hour?.status ?? null,
+      w.seven_day?.utilization ?? null, w.seven_day?.resetsAt ?? null, w.seven_day?.status ?? null);
+  }
+
+  addTurn(row: SessionRow, ts: number, e: Record<string, any>): void {
+    const u = e.usage ?? {};
+    this.db.prepare(`INSERT INTO claude_turns (session_id, runner, account, ts, subtype, models, input_tokens, output_tokens,
+      cache_read_tokens, cache_creation_tokens, num_turns, duration_ms, duration_api_ms, relative_weight)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(row.id, row.runner, row.account, ts, e.subtype ?? null,
+      JSON.stringify(Array.isArray(e.models) ? e.models : []), u.input ?? null, u.output ?? null, u.cache_read ?? null, u.cache_write ?? null,
+      e.turns ?? null, e.ms ?? null, e.api_ms ?? null, typeof e.relative_weight === 'number' ? e.relative_weight : null);
   }
 
   get(id: string): SessionRow | null {
@@ -203,12 +248,24 @@ export class OfflineError extends Error {
   constructor(readonly runner: string) { super(`runner ${runner} is offline — nothing was sent`); }
 }
 
+/** The subscription's usage windows as the runner last saw them. */
+export interface Usage { windows: Record<string, { utilization: number; resetsAt: number | null; status: string | null }>; at: number }
+
+/**
+ * The runner<->casa protocol version. Frames are typed (`type`), and an
+ * unknown type is ignored on both sides, so new kinds can be added without a
+ * bump; a breaking change bumps this and casa refuses the old one by name.
+ */
+export const PROTOCOL = 1;
+
 export interface RunnerHello {
   runner: string; account: string; machine: string; platform?: string; version?: string; sdk?: string | null;
   projects: { name: string; path: string }[];
   models?: { value: string; label: string; description?: string }[];
   commands?: { name: string; description: string; hint?: string }[];
   fault?: { code: string; detail: string } | null;
+  usage?: Usage | null;
+  v?: number;
   live?: { sid: string; status: Status; mode?: string; model?: string | null; asks?: Record<string, unknown>[] }[];
 }
 
@@ -241,6 +298,8 @@ export class ClaudeHub {
   readonly phones = new Set<Phone>();
   readonly pushStats = { sent: 0, failed: 0, last_error: null as string | null };
   private lastHello = new Map<string, RunnerHello & { seen: number }>();
+  /** Latest usage per runner (= per account). Survives the runner going offline. */
+  readonly usage = new Map<string, Usage>();
 
   constructor(
     readonly store: ClaudeStore,
@@ -306,6 +365,11 @@ export class ClaudeHub {
         }
         return this.ack(conn, f.id);
       }
+      case 'usage': {
+        if (!conn.hello || !f.windows || typeof f.windows !== 'object') return;
+        this.usage.set(conn.entry.id, { windows: f.windows, at: Number(f.at) || Date.now() });
+        return this.broadcastOverview();
+      }
       case 'delta': {
         const sid = String(f.sid);
         for (const p of this.phones) if (p.focus === sid && p.ws.readyState === 1) p.ws.send(JSON.stringify({ type: 'delta', sid, text: String(f.text ?? '') }));
@@ -327,6 +391,13 @@ export class ClaudeHub {
   }
 
   private onHello(conn: RunnerConn, h: RunnerHello): void {
+    if (h.v !== PROTOCOL) {
+      const why = `runner speaks protocol v${h.v ?? '?'}, casa speaks v${PROTOCOL}`;
+      this.noteRejected(conn.entry.id, why, conn.ip);
+      conn.ws.send(JSON.stringify({ type: 'reject', reason: why }));
+      conn.ws.close(4003, 'rejected');
+      return;
+    }
     // The runner proves WHO it is with its secret; it does not get to say
     // which account it speaks for. That is pinned in casa's config.
     if (h.runner !== conn.entry.id || h.account !== conn.entry.account) {
@@ -338,6 +409,7 @@ export class ClaudeHub {
     }
     conn.hello = h;
     this.lastHello.set(conn.entry.id, { ...h, seen: Date.now() });
+    if (h.usage?.windows) this.usage.set(conn.entry.id, h.usage);
     this.reconcile(conn.entry.id, h.live ?? []);
     conn.ws.send(JSON.stringify({ type: 'welcome' }));
     this.deps.log(`claude: runner ${h.runner} (${h.account} on ${h.machine}) connected${h.fault ? ` WITH A PREFLIGHT FAULT ${h.fault.code}` : ''}`);
@@ -405,9 +477,12 @@ export class ClaudeHub {
       patch.mode = e.mode as Mode;
     } else if (k === 'model') {
       patch.model = (e.model as string) ?? null;
+    } else if (k === 'limit') {
+      this.store.addRateLimit({ runner: row.runner, account: row.account, session_id: row.id, ts, info: (e.info ?? {}) as Record<string, any>, windows: (e.windows ?? null) as Record<string, any> | null });
+      if (e.windows) this.usage.set(row.runner, { windows: e.windows as Usage['windows'], at: ts });
     } else if (k === 'turn') {
       const u = (e.usage ?? {}) as Record<string, number>;
-      patch.cost_usd = row.cost_usd + (typeof e.cost === 'number' ? e.cost : 0);
+      this.store.addTurn(row, ts, e as Record<string, any>);
       patch.tokens_in = row.tokens_in + (u.input ?? 0) + (u.cache_read ?? 0) + (u.cache_write ?? 0);
       patch.tokens_out = row.tokens_out + (u.output ?? 0);
       if (!this.store.pendingRids(row.id).length) notify = e.subtype === 'success' ? 'done' : 'error';
@@ -481,6 +556,7 @@ export class ClaudeHub {
         since: c?.since ?? null, last_seen: (this.lastHello.get(en.id)?.seen) ?? null,
         projects: h?.projects ?? [], models: h?.models ?? [], commands: h?.commands ?? [],
         fault: h?.fault ?? null,
+        usage: this.usage.get(en.id) ?? null,
       };
     });
   }
@@ -503,7 +579,7 @@ export class ClaudeHub {
     // Devon is looking at this session right now: the page already shows it.
     for (const p of this.phones) if (p.focus === row.id && p.visible && p.ws.readyState === 1) return;
     const title = why === 'waiting' ? 'Claude is waiting for you' : why === 'done' ? 'Claude finished'
-      : why === 'fault' ? 'Claude session stopped (billing gate)' : 'Claude session stopped';
+      : why === 'fault' ? 'Claude session stopped (billing guard)' : 'Claude session stopped';
     let body = row.title;
     if (why === 'waiting') {
       const input = (e.input ?? {}) as Record<string, unknown>;
@@ -578,7 +654,7 @@ export class ClaudeHub {
     this.store.create({
       id, runner: o.runner, account: conn.entry.account, machine: conn.hello.machine, project: project.name, cwd: project.path,
       title, status: 'starting', mode, model: o.model || null, owner: o.owner, created_at: now, last_activity: now,
-      fault: null, detail: null, cost_usd: 0, tokens_in: 0, tokens_out: 0, origin: 'casa', api_key_source: null, archived: 0,
+      fault: null, detail: null, tokens_in: 0, tokens_out: 0, origin: 'casa', api_key_source: null, archived: 0,
     });
     try {
       const paths = await this.uploadFiles(o.runner, project.path, o.files ?? []);

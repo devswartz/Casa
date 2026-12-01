@@ -62,7 +62,7 @@ export function fakeSdk({ script, initMode, accountOverride } = {}) {
 export async function* defaultScript() {
   yield { type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'Hi' } } };
   yield { type: 'assistant', parent_tool_use_id: null, message: { content: [{ type: 'text', text: 'Hi there' }] } };
-  yield { type: 'result', subtype: 'success', total_cost_usd: 0.0012, usage: { input_tokens: 10, output_tokens: 3 }, duration_ms: 900, num_turns: 1 };
+  yield { type: 'result', subtype: 'success', usage: { input_tokens: 10, output_tokens: 3 }, duration_ms: 900, num_turns: 1 };
 }
 
 /** Ask to run a tool, and report what the answer was. */
@@ -72,7 +72,7 @@ export function askScript(tool = 'Bash', input = { command: 'touch x' }) {
     const ac = new AbortController();
     const r = await options.canUseTool(tool, input, { signal: ac.signal, suggestions: [{ type: 'addRules', rules: [{ toolName: tool }], behavior: 'allow', destination: 'localSettings' }] });
     yield { type: 'user', parent_tool_use_id: null, message: { content: [{ type: 'tool_result', tool_use_id: 'tu1', content: `answer:${r.behavior}:${JSON.stringify(r.updatedInput ?? r.message)}` }] } };
-    yield { type: 'result', subtype: 'success', total_cost_usd: 0.002, usage: { input_tokens: 5, output_tokens: 5 }, duration_ms: 10, num_turns: 2, _answer: r };
+    yield { type: 'result', subtype: 'success', usage: { input_tokens: 5, output_tokens: 5 }, duration_ms: 10, num_turns: 2, _answer: r };
   };
 }
 

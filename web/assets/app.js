@@ -14,6 +14,9 @@ import { moneyCategoryHtml, moneyHtml, moneyLockedHtml } from './money-view.js?v
 import { appDetailHtml, appsHtml } from './apps-view.js?v=22';
 import { detailHtml } from './thing-view.js?v=22';
 import { createMapTab, standDownIfRevoked } from './map-view.js?v=22';
+import {
+  askHtml, composerHtml, extHtml, latestTodos, listHtml, logHtml, newHtml, sessionHeadHtml, todoHtml,
+} from './claude-view.js?v=22';
 
 const S = { me: null, data: null, states: new Map(), ws: null, view: 'home', route: 'home' };
 
@@ -1439,9 +1442,449 @@ const MAP = createMapTab({
   onDenied: () => { renderTabs(); if (S.view === 'map') show_('home'); },
 });
 
+/* ---------------------------------------------------------------- claude */
+/*
+ * Claude Code from the phone. Rendering lives in claude-view.js; this is the
+ * wiring: one WebSocket for live frames, a fetch for replay, and the forms.
+ *
+ * Replay is by sequence number. Every event the server stores has a `seq`; a
+ * live frame that is not exactly the next one (a dropped socket, a phone that
+ * slept) triggers a fetch of everything after the last one we have, so a
+ * reconnect loses nothing and a pending approval reappears on its own.
+ */
+const CL = {
+  available: null, ov: null, route: null, sid: null, session: null, online: true,
+  events: [], lastSeq: 0, pending: [], delta: '', ws: null, wsTimer: 0,
+  draft: { text: '', images: [], files: [] }, slash: null, ext: {}, extCwd: {}, extView: null,
+  form: {}, sending: false, commands: [],
+};
+
+async function probeClaude() {
+  if (!(S.me.surfaces || []).some((s) => s.name === 'claude')) { CL.available = false; return; }
+  try {
+    const r = await api('/api/v1/claude');
+    CL.available = r.ok;
+    if (r.ok) CL.ov = await r.json();
+  } catch { CL.available = false; }
+  renderTabs();
+}
+
+function claudeSocket() {
+  if (CL.ws && CL.ws.readyState <= 1) return;
+  const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/api/v1/claude/stream`);
+  CL.ws = ws;
+  ws.onopen = () => { claudeFocus(); if (CL.sid) claudeSync(); };
+  ws.onmessage = (m) => { try { claudeFrame(JSON.parse(m.data)); } catch (err) { console.warn('claude frame', err); } };
+  ws.onclose = () => {
+    CL.ws = null;
+    clearTimeout(CL.wsTimer);
+    // Only while the page is in use; the next visit reopens it.
+    if (S.view === 'claude') CL.wsTimer = setTimeout(claudeSocket, 2000);
+  };
+}
+
+function claudeFocus() {
+  if (CL.ws?.readyState === 1) CL.ws.send(JSON.stringify({ type: 'focus', sid: S.view === 'claude' ? CL.sid : null, visible: !document.hidden }));
+}
+addEventListener('visibilitychange', () => { claudeFocus(); if (!document.hidden && S.view === 'claude' && CL.sid) claudeSync(); });
+
+function claudeFrame(f) {
+  if (f.type === 'overview') {
+    CL.ov = f;
+    if (CL.sid) { CL.online = !!(f.runners || []).find((r) => r.id === CL.session?.runner)?.online; claudePaintHead(); claudePaintComposer(); }
+    claudePaintSide();
+    if (!CL.sid && CL.route === 'claude') claudePaintList();
+    return;
+  }
+  if (f.type === 'session') {
+    if (CL.ov) {
+      const i = CL.ov.sessions.findIndex((s) => s.id === f.session.id);
+      if (i >= 0) CL.ov.sessions[i] = f.session; else CL.ov.sessions.unshift(f.session);
+      CL.ov.sessions.sort((a, b) => b.last_activity - a.last_activity);
+    }
+    if (f.session.id === CL.sid) {
+      const changed = CL.session?.status !== f.session.status || CL.session?.mode !== f.session.mode || CL.session?.title !== f.session.title;
+      CL.session = f.session;
+      if (changed) { claudePaintHead(); claudePaintComposer(); }
+    }
+    claudePaintSide();
+    if (!CL.sid && CL.route === 'claude') claudePaintList();
+    return;
+  }
+  if (f.type === 'delta' && f.sid === CL.sid) {
+    CL.delta += f.text;
+    const live = $('cl-live');
+    if (live) { const near = nearBottom(); live.hidden = false; live.textContent = CL.delta; if (near) scrollTo(0, document.body.scrollHeight); }
+    return;
+  }
+  if (f.type === 'ev' && f.sid === CL.sid) {
+    if (f.seq <= CL.lastSeq) return;
+    if (f.seq !== CL.lastSeq + 1) { claudeSync(); return; }
+    claudeAccept([{ seq: f.seq, ts: f.ts, e: f.e }]);
+  }
+}
+
+const nearBottom = () => innerHeight + scrollY >= document.body.scrollHeight - 180;
+
+function claudeAccept(list) {
+  for (const x of list) {
+    CL.events.push(x);
+    CL.lastSeq = x.seq;
+    const e = x.e;
+    if (e.k === 'ask' && !CL.pending.some((a) => a.rid === e.rid)) CL.pending.push(e);
+    if (e.k === 'answered') CL.pending = CL.pending.filter((a) => a.rid !== e.rid);
+    if (e.k === 'text' || e.k === 'tool' || e.k === 'turn') CL.delta = '';
+    if (e.k === 'commands') CL.commands = e.list || [];
+  }
+  claudePaintLog();
+}
+
+async function claudeSync() {
+  const sid = CL.sid;
+  if (!sid) return;
+  try {
+    const d = await apiJson(`/api/v1/claude/sessions/${sid}?after=${CL.lastSeq}`);
+    if (sid !== CL.sid) return;
+    CL.session = d.session;
+    CL.online = d.online;
+    CL.pending = d.pending;
+    const fresh = d.events.filter((x) => x.seq > CL.lastSeq);
+    if (fresh.length) claudeAccept(fresh); else claudePaintLog();
+    claudePaintHead();
+    claudePaintComposer();
+  } catch (err) {
+    if (/404/.test(err.message)) { location.hash = 'claude'; return; }
+    banner(`Could not load the session: ${err.message}`);
+  }
+}
+
+const wide = () => matchMedia('(min-width:1024px)').matches;
+
+function claudePaintSide() {
+  const side = $('cl-side');
+  if (side) side.innerHTML = listHtml(CL.ov, CL.ext);
+}
+
+function claudePaintList() {
+  const el = $('view-claude');
+  el.classList.remove('split');
+  el.innerHTML = listHtml(CL.ov, CL.ext);
+}
+
+function claudeCommands() {
+  if (CL.commands.length) return CL.commands;
+  return (CL.ov?.runners || []).find((r) => r.id === (CL.session?.runner || CL.form.runner))?.commands
+    || (CL.ov?.runners || [])[0]?.commands || [];
+}
+
+function claudePaintHead() {
+  const h = $('cl-head');
+  if (h && CL.session) h.innerHTML = sessionHeadHtml(CL.session, CL.ov, CL.online);
+}
+
+function claudePaintLog() {
+  const log = $('cl-log');
+  if (!log) return;
+  const near = nearBottom();
+  const open = [...log.querySelectorAll('details')].map((d) => d.open);
+  log.innerHTML = logHtml(CL.events);
+  log.querySelectorAll('details').forEach((d, i) => { if (i < open.length) d.open = open[i]; });
+  const todos = latestTodos(CL.events);
+  const t = $('cl-todo');
+  if (t) { t.innerHTML = todos && todos.length ? todoHtml(todos, true) : ''; }
+  const live = $('cl-live');
+  if (live) { live.hidden = !CL.delta; live.textContent = CL.delta; }
+  const pend = $('cl-pend');
+  if (pend) {
+    const keep = new Map([...pend.querySelectorAll('form[data-rid]')].map((f) => [f.dataset.rid, f]));
+    const want = CL.pending.map((a) => a.rid);
+    // Rebuild only when the set of questions changed: a half-typed answer survives every repaint.
+    if (want.join() !== [...keep.keys()].join()) pend.innerHTML = CL.pending.map(askHtml).join('');
+  }
+  if (near) scrollTo(0, document.body.scrollHeight);
+}
+
+function claudePaintComposer() {
+  const c = $('cl-comp');
+  if (!c) return;
+  const ta = c.querySelector('textarea');
+  const focused = ta && document.activeElement === ta;
+  const pos = focused ? ta.selectionStart : null;
+  if (ta) CL.draft.text = ta.value;
+  const isNew = CL.route === 'claude/new';
+  c.innerHTML = composerHtml({
+    online: isNew ? true : CL.online,
+    status: isNew ? 'idle' : CL.session?.status,
+    draft: CL.draft, commands: claudeCommands(), slash: CL.slash,
+  });
+  const t2 = c.querySelector('textarea');
+  if (t2) {
+    autosize(t2);
+    if (focused) { t2.focus(); t2.setSelectionRange(pos, pos); }
+  }
+}
+
+function autosize(t) { t.style.height = 'auto'; t.style.height = `${Math.min(t.scrollHeight, innerHeight * 0.38)}px`; }
+
+/** Phone photos: downscaled and re-encoded before they leave, so a 12 MP
+ *  photo is ~300 KB and inside the API's 5 MB-per-image limit. */
+function shrinkImage(file) {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      const k = Math.min(1, 1568 / Math.max(img.width, img.height));
+      const cv = document.createElement('canvas');
+      cv.width = Math.round(img.width * k); cv.height = Math.round(img.height * k);
+      cv.getContext('2d').drawImage(img, 0, 0, cv.width, cv.height);
+      URL.revokeObjectURL(url);
+      const dataUrl = cv.toDataURL('image/jpeg', 0.86);
+      resolve({ mime: 'image/jpeg', data: dataUrl.split(',')[1], preview: dataUrl });
+    };
+    img.onerror = () => { URL.revokeObjectURL(url); reject(new Error(`${file.name} is not an image this browser can read`)); };
+    img.src = url;
+  });
+}
+
+const readB64 = (file) => new Promise((resolve, reject) => {
+  const r = new FileReader();
+  r.onload = () => resolve(String(r.result).split(',')[1] || '');
+  r.onerror = () => reject(r.error);
+  r.readAsDataURL(file);
+});
+
+async function claudeAttach(input) {
+  for (const f of [...input.files]) {
+    try {
+      if (/^image\/(png|jpeg|webp|heic|heif)$/.test(f.type)) CL.draft.images.push(await shrinkImage(f));
+      else if (f.type === 'image/gif' && f.size < 4.5e6) { const data = await readB64(f); CL.draft.images.push({ mime: 'image/gif', data, preview: `data:image/gif;base64,${data}` }); }
+      else if (f.size > 25 * 1024 * 1024) banner(`${f.name} is over 25 MB`);
+      else CL.draft.files.push({ name: f.name, data: await readB64(f) });
+    } catch (err) { banner(err.message); }
+  }
+  input.value = '';
+  claudePaintComposer();
+}
+
+async function claudeSend() {
+  if (CL.sending) return;
+  const ta = $('cl-comp')?.querySelector('textarea');
+  const text = (ta?.value ?? CL.draft.text).trim();
+  if (!text && !CL.draft.images.length) return;
+  const images = CL.draft.images.map(({ mime, data }) => ({ mime, data }));
+  const files = CL.draft.files;
+  CL.sending = true;
+  try {
+    if (CL.route === 'claude/new') {
+      const form = $('view-claude').querySelector('form[data-form="new"]');
+      const fd = new FormData(form);
+      const body = { runner: fd.get('runner'), project: fd.get('project'), model: fd.get('model') || null, mode: fd.get('mode'), text, images, files };
+      const r = await api('/api/v1/claude/sessions', { method: 'POST', body: JSON.stringify(body) });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) { banner(`Not started: ${d.detail || d.error || r.status}`); return; }
+      CL.draft = { text: '', images: [], files: [] };
+      location.hash = `claude/${d.id}`;
+      return;
+    }
+    const r = await api(`/api/v1/claude/sessions/${CL.sid}/message`, { method: 'POST', body: JSON.stringify({ text, images, files }) });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) { banner(r.status === 409 ? `Not sent — ${d.detail || 'the machine is offline'}` : `Not sent: ${d.detail || d.error || r.status}`); return; }
+    CL.draft = { text: '', images: [], files: [] };
+    CL.slash = null;
+    if (ta) ta.value = '';
+    claudePaintComposer();
+  } finally { CL.sending = false; }
+}
+
+async function claudeAnswer(form, act) {
+  const rid = form.dataset.rid;
+  const kind = form.dataset.kind;
+  const msg = form.querySelector('.cmsg')?.value.trim() || '';
+  let body;
+  if (act === 'deny') body = { rid, behavior: 'deny', message: msg || (kind === 'question' ? 'Devon skipped the question.' : undefined) };
+  else if (kind === 'question') {
+    const answers = {};
+    const qs = CL.pending.find((a) => a.rid === rid)?.input?.questions || [];
+    form.querySelectorAll('fieldset[data-q]').forEach((fs) => {
+      const q = qs[Number(fs.dataset.q)];
+      if (!q) return;
+      const picked = [...fs.querySelectorAll('input:checked')].map((i) => i.value);
+      const other = fs.querySelector('.cother')?.value.trim();
+      if (other) picked.push(other);
+      answers[q.question] = picked.join(', ') || '[No preference]';
+    });
+    body = { rid, behavior: 'allow', answers };
+  } else if (kind === 'plan' && msg && act !== 'allow' && act !== 'allow-edits') body = { rid, behavior: 'deny', message: msg };
+  else body = { rid, behavior: 'allow', always: act === 'allow-always', then_mode: act === 'allow-edits' ? 'acceptEdits' : undefined };
+  form.querySelectorAll('button').forEach((b) => { b.disabled = true; });
+  const r = await api(`/api/v1/claude/sessions/${CL.sid}/answer`, { method: 'POST', body: JSON.stringify(body) });
+  if (!r.ok) {
+    const d = await r.json().catch(() => ({}));
+    banner(`Not answered: ${d.detail || d.error || r.status}`);
+    form.querySelectorAll('button').forEach((b) => { b.disabled = false; });
+  }
+}
+
+async function claudePost(path, body) {
+  const r = await api(`/api/v1/claude/sessions/${CL.sid}/${path}`, { method: 'POST', body: JSON.stringify(body || {}) });
+  if (!r.ok) { const d = await r.json().catch(() => ({})); banner(`${path}: ${d.detail || d.error || r.status}`); }
+  return r.ok;
+}
+
+function claudeWire(el) {
+  el.onclick = async (ev) => {
+    const t = ev.target;
+    if (t.closest('[data-back]')) { location.hash = 'claude'; return; }
+    const row = t.closest('[data-sid]');
+    if (row) { location.hash = `claude/${row.dataset.sid}`; return; }
+    if (t.closest('[data-new]')) { location.hash = 'claude/new'; return; }
+    const ld = t.closest('[data-ext]');
+    if (ld) {
+      const id = ld.dataset.ext;
+      CL.ext[id] = { loading: true };
+      claudePaintList();
+      try { CL.ext[id] = await apiJson(`/api/v1/claude/external?runner=${encodeURIComponent(id)}`); }
+      catch (err) { CL.ext[id] = { error: `Could not list them: ${err.message}` }; }
+      if (CL.route === 'claude') claudePaintList(); else claudePaintSide();
+      return;
+    }
+    const ext = t.closest('[data-ext-open]');
+    if (ext) { CL.extCwd[ext.dataset.extOpen] = ext.dataset.cwd; CL.extTitle = ext.querySelector('b')?.textContent; location.hash = `claude/ext/${ext.dataset.extOpen}`; return; }
+    if (t.closest('[data-takeover]')) {
+      const [runner, id] = CL.route.split('/').slice(2);
+      confirmSheet({
+        title: 'Take over this session?',
+        body: 'It will be resumed from here. Only do this if nothing else is still using it.',
+        yes: 'Take over',
+        onYes: async () => {
+          const r = await api(`/api/v1/claude/external/${runner}/${id}/takeover`, { method: 'POST', body: JSON.stringify({ confirm: true, cwd: CL.extCwd[`${runner}/${id}`] || '', title: CL.extTitle || 'Taken over' }) });
+          const d = await r.json().catch(() => ({}));
+          if (!r.ok) { banner(`Not taken over: ${d.detail || d.error || r.status}`); return; }
+          location.hash = `claude/${d.id}`;
+        },
+      });
+      return;
+    }
+    const cmd = t.closest('[data-cmd]');
+    if (cmd) {
+      CL.draft.text = `/${cmd.dataset.cmd} `;
+      CL.slash = null;
+      const ta = $('cl-comp').querySelector('textarea');
+      if (ta) ta.value = CL.draft.text;
+      claudePaintComposer();
+      $('cl-comp').querySelector('textarea')?.focus();
+      return;
+    }
+    const rmi = t.closest('[data-rm-img]');
+    if (rmi) { CL.draft.images.splice(Number(rmi.dataset.rmImg), 1); claudePaintComposer(); return; }
+    const rmf = t.closest('[data-rm-file]');
+    if (rmf) { CL.draft.files.splice(Number(rmf.dataset.rmFile), 1); claudePaintComposer(); return; }
+    if (t.closest('[data-send]')) { claudeSend(); return; }
+    if (t.closest('[data-stop]')) { claudePost('interrupt'); return; }
+    const act = t.closest('[data-act]');
+    if (act && act.type === 'button') { claudeAnswer(act.closest('form'), act.dataset.act); return; }
+    const title = t.closest('[data-rename]');
+    if (title && !title.isContentEditable) {
+      title.contentEditable = 'true';
+      title.focus();
+      document.getSelection()?.selectAllChildren(title);
+      const done = async () => {
+        title.contentEditable = 'false';
+        const v = title.textContent.trim();
+        if (v && v !== CL.session.title) await claudePost('rename', { title: v });
+        else title.textContent = CL.session.title;
+      };
+      title.addEventListener('blur', done, { once: true });
+      title.addEventListener('keydown', (k) => { if (k.key === 'Enter') { k.preventDefault(); title.blur(); } });
+    }
+  };
+  el.onsubmit = (ev) => {
+    ev.preventDefault();
+    const f = ev.target.closest('form[data-rid]');
+    if (f) claudeAnswer(f, 'answer');
+  };
+  el.onchange = (ev) => {
+    const t = ev.target;
+    if (t.matches('[data-attach]')) { claudeAttach(t); return; }
+    if (t.matches('[data-ctl="mode"]')) { claudePost('mode', { mode: t.value }); return; }
+    if (t.matches('[data-ctl="model"]')) { if (t.value) claudePost('model', { model: t.value }); return; }
+    if (t.closest('form[data-form="new"]')) {
+      const fd = new FormData(t.closest('form'));
+      CL.form = { runner: fd.get('runner'), project: fd.get('project'), model: fd.get('model'), mode: fd.get('mode') };
+      if (t.name === 'runner') renderClaude(CL.route);
+    }
+  };
+  el.oninput = (ev) => {
+    const t = ev.target;
+    if (!t.matches('[data-input]')) return;
+    autosize(t);
+    CL.draft.text = t.value;
+    const m = /^\/(\S*)$/.exec(t.value);
+    const slash = m ? m[1] : null;
+    if (slash !== CL.slash) { CL.slash = slash; claudePaintComposer(); }
+  };
+  el.onkeydown = (ev) => {
+    // Enter sends on a hardware keyboard; on a phone, the send button does.
+    if (ev.target.matches?.('[data-input]') && ev.key === 'Enter' && !ev.shiftKey && matchMedia('(hover:hover)').matches) { ev.preventDefault(); claudeSend(); }
+  };
+}
+
+async function renderClaude(route) {
+  const el = $('view-claude');
+  CL.route = route;
+  claudeSocket();
+  claudeWire(el);
+  const parts = route.split('/');
+  const sub = parts[1] || null;
+  const isSession = !!sub && sub !== 'new' && sub !== 'ext';
+  document.body.classList.toggle('csess', !!sub);
+  if (!CL.ov) { try { CL.ov = await apiJson('/api/v1/claude'); } catch (err) { el.innerHTML = `<p class="empty">${esc(err.message)}</p>`; return; } }
+
+  if (!sub) {
+    CL.sid = null; CL.session = null;
+    claudeFocus();
+    claudePaintList();
+    return;
+  }
+
+  const split = wide();
+  el.classList.toggle('split', split);
+  const main = (html) => { el.innerHTML = split ? `<div class="cside" id="cl-side"></div><div class="cmain">${html}</div>` : html; claudePaintSide(); };
+
+  if (sub === 'new') {
+    CL.sid = null; CL.session = null; CL.commands = [];
+    main(`${newHtml(CL.ov, CL.form)}<div id="cl-comp"></div>`);
+    claudePaintComposer();
+    claudeFocus();
+    return;
+  }
+  if (sub === 'ext') {
+    CL.sid = null;
+    const [runner, id] = parts.slice(2);
+    main(extHtml(runner, id, null));
+    try {
+      const cwd = CL.extCwd[`${runner}/${id}`];
+      const x = await apiJson(`/api/v1/claude/external/${encodeURIComponent(runner)}/${encodeURIComponent(id)}${cwd ? `?cwd=${encodeURIComponent(cwd)}` : ''}`);
+      if (CL.route === route) main(extHtml(runner, id, x));
+    } catch (err) { if (CL.route === route) main(extHtml(runner, id, { error: err.message })); }
+    return;
+  }
+  if (isSession) {
+    if (CL.sid !== sub) {
+      CL.sid = sub; CL.session = null; CL.events = []; CL.lastSeq = 0; CL.pending = []; CL.delta = '';
+      CL.draft = { text: '', images: [], files: [] }; CL.slash = null; CL.commands = [];
+    }
+    main(`<div id="cl-head"></div><div id="cl-todo"></div><div class="clog" id="cl-log"></div><div class="clive" id="cl-live" hidden></div><div class="cpending" id="cl-pend"></div><div id="cl-comp"></div>`);
+    claudeFocus();
+    CL.events = []; CL.lastSeq = 0;
+    await claudeSync();
+    scrollTo(0, document.body.scrollHeight);
+  }
+}
+
 /* ----------------------------------------------------------------- shell */
 const TABS = [['home', 'Home', 'home'], ['map', 'Map', 'place'], ['cameras', 'Cameras', 'videocam'], ['lab', 'Lab', 'monitoring'],
-              ['money', 'Money', 'account_balance_wallet'], ['apps', 'Apps', 'grid_view']];
+              ['money', 'Money', 'account_balance_wallet'], ['apps', 'Apps', 'grid_view'], ['claude', 'Claude', 'terminal']];
 
 function renderTabs() {
   const allowed = new Set((S.me.surfaces || []).map((s) => s.name));
@@ -1449,7 +1892,10 @@ function renderTabs() {
     // 'map' the tab key, 'people' the surface — see the MAP block above.
     || (k === 'map' && allowed.has('people') && !MAP.denied())
     || (k === 'cameras' && allowed.has('cameras')) || (k === 'lab' && allowed.has('metrics'))
-    || (k === 'money' && allowed.has('finance')) || (k === 'apps' && allowed.has('apps')));
+    || (k === 'money' && allowed.has('finance')) || (k === 'apps' && allowed.has('apps'))
+    // The surface AND a 200 from the API: absent (404) on an instance with no
+    // runners, which is every instance but the house's own.
+    || (k === 'claude' && allowed.has('claude') && CL.available === true));
   $('tabs').innerHTML = show.map(([k, label, ic]) =>
     `<button class="${k === S.view ? 'sel' : ''}" data-view="${k}" type="button">${svg(ic)}<span>${label}</span></button>`).join('');
   $('tabs').onclick = (ev) => {
@@ -1479,6 +1925,8 @@ function show_(route, push = true) {
   else if (view === 'money') renderMoney(sub || null);
   else if (view === 'apps') renderApps(sub || null);
   else if (view === 'map') MAP.show(sub || null);
+  else if (view === 'claude') renderClaude(route);
+  if (view !== 'claude') { document.body.classList.remove('csess'); if (CL.sid || CL.route) { CL.sid = null; CL.route = null; claudeFocus(); } }
   if (view !== 'cameras') { clearInterval(CAM.timer); closePlayer(); closeLive(); }
   if (view !== 'apps') clearInterval(APPS.timer);
   if (view !== 'map') MAP.hide();
@@ -1654,6 +2102,9 @@ async function bootUi() {
   renderTabs();
   wire();
   openStream();
+  // A push lands on /claude/<id> (casa://claude/<id> through the native
+  // shell's router); the app itself routes by hash.
+  if (!location.hash && /^\/claude(\/|$)/.test(location.pathname)) history.replaceState({}, '', '/#' + location.pathname.slice(1));
   const want = (location.hash.slice(1) || '').toLowerCase();
   if (want && want !== 'home') show_(want, false);
   // Back closes the live picture first, and only then leaves the tab.
@@ -1666,6 +2117,7 @@ async function bootUi() {
   $('app').hidden = false;
   // After the UI is up: it must never delay the house appearing.
   registerDevice();
+  probeClaude();
 }
 
 start().catch((err) => {

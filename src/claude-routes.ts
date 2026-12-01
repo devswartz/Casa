@@ -235,7 +235,7 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
       hub!.store.create({
         id, runner, account: entry.account, machine: hello.machine ?? runner, project: project.name, cwd,
         title: String(req.body?.title ?? 'Taken over').slice(0, 120), status: 'done', mode: 'default', model: null, owner: p.user,
-        created_at: now, last_activity: now, fault: null, detail: null, cost_usd: 0, tokens_in: 0, tokens_out: 0,
+        created_at: now, last_activity: now, fault: null, detail: null, tokens_in: 0, tokens_out: 0,
         origin: 'takeover', api_key_source: null, archived: 0,
       });
       hub!.ingest(hub!.store.get(id)!, null, now, { k: 'note', text: `Taken over from ${hello.machine ?? runner}. Earlier history lives in the transcript; send a message to resume.` });

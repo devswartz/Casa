@@ -47,7 +47,9 @@ test('a clean session: preflight passes, init is gated, text streams, the turn r
   assert.equal(init.mode, 'default');
   assert.equal(h.events.find((e) => e.k === 'text').text, 'Hi there');
   assert.deepEqual(h.deltas, ['Hi']);
-  assert.equal(h.events.find((e) => e.k === 'turn').cost, 0.0012);
+  const turn = h.events.find((e) => e.k === 'turn');
+  assert.equal(turn.cost, undefined, 'no cost field: on a subscription it is not spend');
+  assert.deepEqual(turn.usage, { input: 10, output: 3, cache_read: 0, cache_write: 0 });
   assert.equal(h.s.status, 'idle');
   // New sessions carry their own id and a title, so Claude Code makes no
   // model call to invent one.
@@ -241,4 +243,38 @@ test('resume passes `resume`, not a new id or a title', async () => {
   assert.equal(opts.sessionId, undefined);
   assert.equal(opts.title, undefined);
   s.close();
+});
+
+test('FORCED FAULT: a rate_limit_event reporting paid overage stops the session', async () => {
+  const sdk = fakeSdk({ script: async function* () {
+    yield { type: 'rate_limit_event', rate_limit_info: { status: 'allowed_warning', rateLimitType: 'five_hour', isUsingOverage: true } };
+    yield { type: 'assistant', parent_tool_use_id: null, message: { content: [{ type: 'text', text: 'should never be relayed' }] } };
+    yield { type: 'result', subtype: 'success', num_turns: 1 };
+  } });
+  const h = harness({ sdk });
+  h.s.start(text('x'));
+  await h.until(() => h.s.status === 'fault');
+  assert.equal(h.events.find((e) => e.k === 'fault').code, 'overage_in_use');
+  assert.equal(h.events.some((e) => e.k === 'text'), false);
+  assert.ok(sdk.calls.interrupts >= 1);
+});
+
+test('usage windows are read from unifiedWindows and handed up; turns keep only a relative weight', async () => {
+  const seen = [];
+  const sdk = fakeSdk({ script: async function* () {
+    yield { type: 'rate_limit_event', rate_limit_info: { status: 'allowed', unifiedWindows: { five_hour: { utilization: 0.07, resetsAt: 1800000000, status: 'allowed' }, seven_day: { utilization: 0.74, resetsAt: 1800500000 }, bogus: { utilization: 'x' } } } };
+    yield { type: 'result', subtype: 'success', num_turns: 2, duration_ms: 50, duration_api_ms: 40, total_cost_usd: 0.5, modelUsage: { 'claude-a': {}, 'claude-b': {} }, usage: { input_tokens: 1, output_tokens: 2, cache_read_input_tokens: 3, cache_creation_input_tokens: 4 } };
+  } });
+  const h = harness({ sdk });
+  h.s.o.usage = (w) => seen.push(w);
+  h.s.start(text('x'));
+  await h.until(() => h.events.some((e) => e.k === 'turn'));
+  assert.deepEqual(seen[0], { five_hour: { utilization: 0.07, resetsAt: 1800000000, status: 'allowed' }, seven_day: { utilization: 0.74, resetsAt: 1800500000, status: null } });
+  assert.deepEqual(h.events.find((e) => e.k === 'limit').windows.seven_day.utilization, 0.74);
+  const t = h.events.find((e) => e.k === 'turn');
+  assert.equal(t.relative_weight, 0.5);
+  assert.deepEqual(t.models, ['claude-a', 'claude-b']);
+  assert.equal(t.api_ms, 40);
+  assert.deepEqual(t.usage, { input: 1, output: 2, cache_read: 3, cache_write: 4 });
+  h.s.close();
 });
