@@ -11,7 +11,7 @@
  */
 import { svg } from './icons.js?v=25';
 import { esc } from './parts.js?v=25';
-import { accountUsageCardsHtml } from './usage-view.js?v=25';
+import { accountUsageCardsHtml, machinesDotsHtml } from './usage-view.js?v=25';
 import { activityLine, projectRowHtml, teamEventHtml, teamToolLine, teamsOf } from './team-view.js?v=25';
 import { agoShort, needsHtml } from './needs-view.js?v=25';
 import { terminalsModel } from './terminals-view.js?v=25';
@@ -674,7 +674,7 @@ export function listHtml(ov, ext = {}, now = Date.now(), closed = {}, ui = {}) {
     ${projRows ? `<div class="hprojs">${projRows}</div>` : '<p class="hempty">No projects yet. + starts one.</p>'}`;
 
   const usage = accountUsageCardsHtml(ov, now);
-  const usageSec = usage ? `${sec('Usage', '', '<button type="button" class="hact" data-usage>Details</button>')}${usage}` : '';
+  const usageSec = usage ? `${sec('Usage', machinesDotsHtml(runners), '<button type="button" class="hact" data-usage>Details</button>')}${usage}` : '';
 
   // In terminals: compact one-line rows; the Terminals page has the rest.
   const term = homeTerminals(ov, ext, now);

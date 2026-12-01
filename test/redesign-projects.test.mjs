@@ -129,7 +129,10 @@ test('account cards: Personal and Work, both bars, a plain forecast, never a sta
   assert.match(html, /New workers: whichever has more room/);
   assert.match(html, /data-usage/);
   const stale = accountUsageCardsHtml({ ...OV, accounts: [{ ...OV.accounts[0], as_of: NOW - 3 * 3600_000 }] }, NOW);
-  assert.match(stale, /As of 3 h ago|As of 3 hours ago|As of/);
+  assert.match(stale, /<em class="uhage"[^>]*>3h<\/em>/);
+  assert.match(stale, /class="uhcard on stale"/);
+  // Machines live in the Usage heading now, not inside each card.
+  assert.doesNotMatch(stale, /HomeLab|machines/);
   assert.doesNotMatch(stale, /Runs out/);
   const none = accountUsageCardsHtml({ ...OV, accounts: [{ ...OV.accounts[1], as_of: null, limits: { five_hour: null, seven_day: null } }] }, NOW);
   assert.match(none, /No reading yet/);
@@ -179,4 +182,12 @@ test('usage page: no developer copy, faults stay visible, notes fold', () => {
   assert.doesNotMatch(html, /rate_limit_event/);
   assert.match(html, /<b>Missing data<\/b> HomeLab has never sent usage/);
   assert.match(html, /<details class="unotes"><summary>1 note<\/summary>/);
+});
+
+test('Usage heading: one dot per machine and online/total, compact', async () => {
+  const { machinesDotsHtml } = await import('../web/assets/usage-view.js');
+  const h = machinesDotsHtml([{ id: 'ct105', machine: 'HomeLab', online: true }, { id: 'workpc', machine: 'Work PC', online: false }]);
+  assert.match(h, /<i class="on"><\/i><i class="off"><\/i><b>1\/2<\/b>/);
+  assert.match(h, /HomeLab: online, Work PC: offline/);
+  assert.equal(machinesDotsHtml([]), '');
 });

@@ -101,7 +101,7 @@ const ov = () => ({
 test('page: the home has one Usage card per account, "Personal" and "Work"; a stale one is dated; no chips, no popover', () => {
   const html = listHtml(ov(), {}, NOW);
   assert.match(html, /class="hsec"><b>Usage<\/b>[^]*data-usage>Details</);
-  assert.match(html, /class="uhcard on stale"[^>]*aria-label="Personal usage, details"[^]*84%[^]*As of 45 min ago/);
+  assert.match(html, /class="uhcard on stale"[^>]*aria-label="Personal usage, details"[^]*Personal<em class="uhage"[^>]*>45m<\/em>[^]*84%/);
   assert.match(html, /class="uhcard on"[^>]*aria-label="Work usage, details"[^]*30%/);
   assert.doesNotMatch(html, /data-pop=|class="cpop|cdot cacc|cmach/, 'the header chips and their popovers are gone (machines live on the Usage page)');
   // A problem shows on the card, never hidden.

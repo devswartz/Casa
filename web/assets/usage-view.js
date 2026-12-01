@@ -366,6 +366,17 @@ function acctBar(label, w, now, staleMs) {
  * overview.accounts. Each is a link to the Usage page. A reading older than
  * `staleMs` is dated, never passed off as current; no reading is a dash.
  */
+/** "37m", "3h", "2d": a reading's age, short enough to sit beside the account name. */
+const ageShort = (ts, now) => { const m = Math.max(0, Math.round((now - ts) / 60_000)); return m < 60 ? `${m}m` : m < 2880 ? `${Math.round(m / 60)}h` : `${Math.round(m / 1440)}d`; };
+
+/** The Usage heading's machine status: one dot per machine (green online, grey offline) and "online/total". */
+export function machinesDotsHtml(runners = []) {
+  if (!runners.length) return '';
+  const on = runners.filter((r) => r.online).length;
+  const tip = runners.map((r) => `${r.machine || r.id}: ${r.online ? 'online' : 'offline'}`).join(', ');
+  return `<button type="button" class="umach" data-usage title="${esc(tip)}" aria-label="Machines: ${esc(tip)}">${runners.map((r) => `<i class="${r.online ? 'on' : 'off'}"></i>`).join('')}<b>${on}/${runners.length}</b></button>`;
+}
+
 export function accountUsageCardsHtml(ov, now = Date.now()) {
   const accts = ov?.accounts || [];
   if (!accts.length) return '';
@@ -377,14 +388,13 @@ export function accountUsageCardsHtml(ov, now = Date.now()) {
     const lim = a.limits || {};
     const runout = stale ? '' : [runsOutLine(lim.seven_day, now), runsOutLine(lim.five_hour, now)].find((x) => x && x !== 'Lasts until reset') || runsOutLine(lim.seven_day, now);
     const hot = /^Runs out/.test(runout);
-    const where = (a.machines || []).filter((m) => m.online).map((m) => m.machine);
     const lines = [
-      a.as_of == null ? '<p class="uhl">No reading yet</p>' : stale ? `<p class="uhl">As of ${esc(ago(a.as_of, now))}; refreshes when a session runs</p>` : runout ? `<p class="uhl${hot ? ' w' : ''}">${esc(runout)}</p>` : '',
+      a.as_of == null ? '<p class="uhl">No reading yet</p>' : !stale && runout ? `<p class="uhl${hot ? ' w' : ''}">${esc(runout)}</p>` : '',
       bad ? '<p class="uhl w">Needs a look: open Usage</p>' : '',
       newWorkersLine(a, ov.runners || []) ? `<p class="uhl">${esc(newWorkersLine(a, ov.runners || []))}</p>` : '',
     ].join('');
     return `<button class="uhcard ${tone}${stale ? ' stale' : ''}" type="button" data-usage aria-label="${esc(capital(a.name))} usage, details">
-      <h4><i></i>${esc(capital(a.name))}<s>${esc(where.length > 1 ? `${where.length} machines` : where[0] || (a.online ? '' : 'offline'))}</s></h4>
+      <h4><i></i>${esc(capital(a.name))}${stale ? `<em class="uhage" title="Last reading ${esc(ago(a.as_of, now))}; it refreshes when a session runs">${esc(ageShort(a.as_of, now))}</em>` : ''}${a.online ? '' : '<s>offline</s>'}</h4>
       ${acctBar('5h', lim.five_hour, now, staleMs)}${acctBar('7d', lim.seven_day, now, staleMs)}${lines}</button>`;
   }).join('')}</div>`;
 }

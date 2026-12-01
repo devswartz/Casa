@@ -178,3 +178,11 @@
 .mupd.run{color:var(--ink-2)!important}
 .mupd.ok{color:hsl(152 50% 66%)!important}
 @media (min-width:760px){ .mgrid{grid-template-columns:repeat(2,minmax(0,1fr))} }
+
+/* The reading's age beside the account name, and the machines' dots in the Usage heading. */
+.uhcard h4 .uhage{font-style:normal;font-size:11px;font-weight:600;color:var(--mute)}
+.uhcard h4 s{margin-left:auto}
+.umach{display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border:0;border-radius:999px;background:rgba(255,255,255,.06);font:inherit;font-size:11px;font-weight:650;letter-spacing:0;color:var(--ink-2);cursor:pointer;text-transform:none}
+.umach i{width:6px;height:6px;border-radius:50%;background:hsl(210 8% 48%)}
+.umach i.on{background:hsl(152 55% 52%)}
+.umach b{margin-left:2px;font-weight:650}
