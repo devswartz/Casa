@@ -17,6 +17,7 @@ import {
   MODES, ManagerExistsError, OfflineError, ReadOnlyError, WorkerReadOnlyError, teamView, teamUsage,
   type ClaudeHub, type FileIn, type ImageIn, type Mode, type SessionRow,
 } from './claude.js';
+import { archivePlan, deleteTree, treeOf, deletedIds, hiddenProjects, setArchived, setProjectHidden, stopTree, watchForWake } from './claude-archive.js';
 
 const notFound = (reply: any) => reply.code(404).send({ error: 'not_found' });
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -311,15 +312,89 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
     return { ok: true, title };
   });
 
-  app.post<{ Params: { id: string }; Body: { archived?: boolean } }>('/api/v1/claude/sessions/:id/archive', async (req, reply) => {
+  // --------------------------------------------- archive / delete (src/claude-archive.ts) ---
+  /** A top session (or manager tree), for archive and delete. A worker goes with its manager. */
+  const topSession = (req: any, reply: any): SessionRow | null => {
+    const row = session(req, reply);
+    if (!row) return null;
+    if (row.parent_id) { reply.code(400).send({ error: 'archive_the_manager', detail: 'a worker is archived and deleted with its manager' }); return null; }
+    return row;
+  };
+
+  /** What Archive would do: the confirmation's numbers (members, workers still working, open process). */
+  app.get<{ Params: { id: string } }>('/api/v1/claude/sessions/:id/archive', async (req, reply) => {
+    if (!gate(req, reply)) return;
+    const row = topSession(req, reply);
+    if (!row) return;
+    return { ...archivePlan(hub!.store.db, row), online: hub!.online(row.runner), archived: !!row.archived };
+  });
+
+  /**
+   * Archive (or bring back) a session and, for a manager, its whole tree.
+   * Anything still running is stopped first; if that cannot happen (runner
+   * offline, a stop refused) nothing is archived unless `force` says to
+   * archive without stopping.
+   */
+  app.post<{ Params: { id: string }; Body: { archived?: boolean; force?: boolean } }>('/api/v1/claude/sessions/:id/archive', async (req, reply) => {
     const p = gate(req, reply);
     if (!p) return;
-    const row = session(req, reply);
+    const row = topSession(req, reply);
     if (!row) return;
-    log(p, req, row.id, { archived: req.body?.archived !== false });
-    hub!.store.update(row.id, { archived: req.body?.archived === false ? 0 : 1 });
+    const on = req.body?.archived !== false;
+    const plan = archivePlan(hub!.store.db, row);
+    if (!on) {
+      log(p, req, row.id, { archived: false, ids: plan.ids.length });
+      setArchived(hub!.store.db, plan.ids, false);
+      hub!.broadcastOverview();
+      return { ok: true, archived: false, ids: plan.ids.length };
+    }
+    if (hub!.handoff.busy(row.id)) return reply.code(409).send({ error: 'read_only', detail: 'a hand off is running on this session; wait for it to finish' });
+    const needsStop = plan.live || plan.workers.length > 0;
+    let r = { stopped: 0, closed: false, mark: 0 };
+    if (needsStop && !hub!.online(row.runner)) {
+      if (req.body?.force !== true) {
+        return reply.code(409).send({ error: 'runner_offline', detail: `runner ${row.runner} is offline, so ${plan.workers.length ? `${plan.workers.length} working worker${plan.workers.length === 1 ? '' : 's'} and ` : ''}this session cannot be stopped from here`, plan });
+      }
+    } else if (needsStop) {
+      try { r = await stopTree(hub!, row, plan); } catch (err) { return fail(reply, err); }
+    }
+    log(p, req, row.id, { archived: true, ids: plan.ids.length, stopped: r.stopped, closed: r.closed, force: req.body?.force === true });
+    setArchived(hub!.store.db, plan.ids, true);
     hub!.broadcastOverview();
-    return { ok: true };
+    // Stopping a worker makes the runner wake its manager; catch that (see watchForWake).
+    if (r.stopped) void watchForWake(hub!, row, r.mark);
+    return { ok: true, archived: true, ids: plan.ids.length, stopped: r.stopped, closed: r.closed, forced: needsStop && !r.closed && !r.stopped };
+  });
+
+  /**
+   * Delete: only an ARCHIVED session or tree. Removes casa's own records of it;
+   * transcripts on the machines are never touched, and turn/rate-limit usage
+   * history stays (unlinked). See src/claude-archive.ts for the table list.
+   */
+  app.delete<{ Params: { id: string } }>('/api/v1/claude/sessions/:id', async (req, reply) => {
+    const p = gate(req, reply);
+    if (!p) return;
+    const row = topSession(req, reply);
+    if (!row) return;
+    if (!row.archived) return reply.code(409).send({ error: 'not_archived', detail: 'archive it first; delete is only offered from Archived' });
+    if (hub!.handoff.busy(row.id)) return reply.code(409).send({ error: 'read_only', detail: 'a hand off is running on this session' });
+    const r = deleteTree(hub!.store.db, hub!.store.filesDir, row, p.user);
+    log(p, req, row.id, { deleted: r.ids.length, events: r.events, turns_unlinked: r.turns_unlinked });
+    hub!.broadcastOverview();
+    return { ok: true, ...r };
+  });
+
+  /** Hide a project from casa's lists (or bring it back). The runner's config still decides what exists. */
+  app.post<{ Params: { runner: string; project: string }; Body: { hidden?: boolean } }>('/api/v1/claude/projects/:runner/:project/hide', async (req, reply) => {
+    const p = gate(req, reply);
+    if (!p) return;
+    const { runner, project } = req.params;
+    if (!hub!.entries.some((e) => e.id === runner) || !project || project.length > 200) return notFound(reply);
+    const hidden = req.body?.hidden !== false;
+    log(p, req, `${runner}/${project}`, { hidden });
+    setProjectHidden(hub!.store.db, runner, project, hidden, p.user);
+    hub!.broadcastOverview();
+    return { ok: true, hidden };
   });
 
   // ------------------------------------------------- compact / fresh start ---
@@ -439,8 +514,9 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
     if (!gate(req, reply)) return;
     const title = (id: string | null) => (id ? hub!.store.get(id)?.title ?? null : null);
     return {
-      sessions: hub!.store.archivedList().map((s) => ({ ...s, moved_title: title(s.moved_to) })),
+      sessions: hub!.store.archivedList().map((s) => ({ ...s, moved_title: title(s.moved_to), members: treeOf(hub!.store.db, s).length - 1 })),
       terminal: hub!.handoff.store.hidden().map((h) => ({ ...h, moved_title: title(h.moved_to) })),
+      projects: hiddenProjects(hub!.store.db),
     };
   });
 
@@ -521,7 +597,7 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
     try {
       const hiddenIds = hub!.handoff.store.hidden(runner).map((h) => h.tid);
       const hidden = new Set(hiddenIds);
-      const r = await hub!.request<any>(runner, 'external_list', { owned: hub!.store.ids(), hidden: hiddenIds, page: true, offset, limit }, 20_000);
+      const r = await hub!.request<any>(runner, 'external_list', { owned: [...hub!.store.ids(), ...deletedIds(hub!.store.db)], hidden: hiddenIds, page: true, offset, limit }, 20_000);
       const page = Array.isArray(r) ? { sessions: r, total: r.length, offset: 0, older: false } : r;
       return { runner, sessions: (page.sessions ?? []).filter((x: any) => !hidden.has(x?.id)), total: page.total ?? null, offset: page.offset ?? offset, older: !!page.older, archived: hidden.size };
     } catch (err) { return fail(reply, err); }

@@ -115,17 +115,47 @@ export function handoffDocHtml(d, md) {
     ${d.doc ? `<article class="hdoc">${md(body)}</article>` : `<p class="empty">No document${d.detail ? `: ${esc(d.detail)}` : ''}.</p>`}`;
 }
 
-/** The Archived filter: casa sessions (moved or archived) and archived terminal sessions. */
+/**
+ * The Archived filter: casa sessions (moved or archived; a manager stands for
+ * its whole team), archived terminal sessions, and hidden projects. casa
+ * sessions can be brought back or deleted; delete asks first (app.js).
+ */
 export function archivedHtml(a, now = Date.now(), ago = () => '') {
   if (!a) return '<p class="empty">loading…</p>';
   if (a.error) return `<p class="cwarn">Could not load the archive: ${esc(a.error)}</p>`;
   const moved = (id, title) => (id ? `<span class="hmoved">→ moved to <a href="#claude/${esc(id)}" data-sid="${esc(id)}">${esc(title || short(id))}</a></span>` : '');
-  const casa = (a.sessions || []).map((s) => `<div class="crow arch"><span class="crow-t"><a href="#claude/${esc(s.id)}" data-sid="${esc(s.id)}"><b>${esc(s.title)}</b></a></span>
-    <span class="crow-s"><span class="cproj">${esc(s.project)}</span><span>${esc(ago(s.last_activity, now))}</span></span>${moved(s.moved_to, s.moved_title)}</div>`).join('');
+  const team = (s) => (s.members ? `<span>Manager, ${s.members} in its team</span>` : '');
+  const casa = (a.sessions || []).map((s) => `<div class="crow arch"><span class="crow-t"><a href="#claude/${esc(s.id)}" data-sid="${esc(s.id)}"><b>${esc(s.title)}</b></a>
+      <span class="hacts">${s.moved_to ? '' : `<button type="button" class="hunarch" data-unarchive-sid="${esc(s.id)}">Unarchive</button>`}<button type="button" class="hunarch hdel" data-delete-sid="${esc(s.id)}">Delete</button></span></span>
+    <span class="crow-s"><span class="cproj">${esc(s.project)}</span><span>${esc(ago(s.last_activity, now))}</span>${team(s)}</span>${moved(s.moved_to, s.moved_title)}</div>`).join('');
   const term = (a.terminal || []).map((h) => `<div class="crow arch ext"><span class="crow-t"><b>${esc(h.title || short(h.tid))}</b>${h.moved_to ? '' : `<button type="button" class="hunarch" data-unarchive="${esc(h.runner)}/${esc(h.tid)}">Unarchive</button>`}</span>
     <span class="crow-s"><i class="corg" title="Started in a terminal">${svg('terminal')}</i><span>${esc(h.runner)}</span><span>${esc(ago(h.archived_at, now))}</span></span>${moved(h.moved_to, h.moved_title)}</div>`).join('');
-  if (!casa && !term) return '<p class="empty">Nothing archived.</p>';
-  return `${casa ? `<h4 class="hgrp">Sessions</h4>${casa}` : ''}${term ? `<h4 class="hgrp">Terminal sessions</h4>${term}` : ''}`;
+  const projects = (a.projects || []).map((p) => `<div class="crow arch"><span class="crow-t"><b>${esc(p.project)}</b><button type="button" class="hunarch" data-unhide-project="${esc(p.project)}" data-hide-runner="${esc(p.runner)}">Show again</button></span>
+    <span class="crow-s"><span>${esc(p.runner)}</span>${p.hidden_at ? `<span>hidden ${esc(ago(p.hidden_at, now))}</span>` : ''}</span></div>`).join('');
+  if (!casa && !term && !projects) return '<p class="empty">Nothing archived.</p>';
+  return `${casa ? `<h4 class="hgrp">Sessions</h4>${casa}` : ''}${term ? `<h4 class="hgrp">Terminal sessions</h4>${term}` : ''}${projects ? `<h4 class="hgrp">Hidden projects</h4>${projects}` : ''}`;
+}
+
+/** The Archive confirmation's words, from GET …/archive's plan. */
+export function archiveConfirm(s, plan) {
+  const w = plan?.workers?.length || 0;
+  const n = plan?.members || 0;
+  const stops = [w ? `${w} working worker${w === 1 ? '' : 's'} will be stopped` : '', plan?.live ? `the ${n ? 'manager' : 'session'} will be closed` : ''].filter(Boolean);
+  return {
+    title: `Archive “${s?.title || 'this session'}”${n ? ' and its team' : ''}?`,
+    body: `${n ? `It and the ${n} session${n === 1 ? '' : 's'} in its team leave the list; Archived shows them as one and can bring them back.` : 'It leaves the list; Archived shows it and can bring it back.'}${stops.length ? ` First, ${stops.join(' and ')}.` : ''} No transcript is touched.`,
+    yes: stops.length ? 'Stop and archive' : 'Archive',
+  };
+}
+
+/** The Delete confirmation's words. */
+export function deleteConfirm(s) {
+  const team = s?.members ? ` and the ${s.members} session${s.members === 1 ? '' : 's'} in its team` : '';
+  return {
+    title: `Delete “${s?.title || 'this session'}”${team ? ' and its team' : ''}?`,
+    body: `casa forgets it${team}: its log here, its pending questions and the images casa stored for it. This cannot be undone. The transcripts on the machines are NOT touched (Claude Code keeps them), and usage history stays in the totals.`,
+    yes: 'Delete',
+  };
 }
 
 /** Above a moved session's (empty) composer: where the work went. */

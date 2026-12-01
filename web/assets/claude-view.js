@@ -759,11 +759,15 @@ export function newHtml(ov, form = {}) {
         <label>Permissions<select name="mode">${MODES.map(([k, l]) => `<option value="${k}"${k === (form.mode || r.default_mode || 'bypassPermissions') ? ' selected' : ''}>${l}</option>`).join('')}</select></label>
       </div>
       <p class="cfoot">${esc(machineName(r, ov))} · ${esc(r.account)} subscription</p>
+      ${project ? `<p class="cfoot chidep"><button type="button" class="hunarch" data-hide-project="${esc(project)}" data-hide-runner="${esc(r.id)}">Hide ${esc(project)}</button><s>from this list; Archived can bring it back</s></p>` : ''}
     </form>`;
 }
 
 /** A session Devon can hand off from its page: not a worker, not a writer, not already moved. */
 export const handoffable = (s) => !!s && !s.parent_id && !s.moved_to && s.kind !== 'handoff_writer' && s.status !== 'fault';
+
+/** A session Devon can archive from its page: a top session (a worker goes with its manager), not already archived, not a writer. */
+export const archivable = (s) => !!s && !s.parent_id && !s.archived && s.kind !== 'handoff_writer';
 
 export function sessionHeadHtml(s, ov, online) {
   const r = runnerOf(ov, s.runner);
@@ -775,6 +779,7 @@ export function sessionHeadHtml(s, ov, online) {
       <select data-ctl="model" aria-label="Model"${online ? '' : ' disabled'}><option value="">${esc(s.model || 'Default model')}</option>${models.filter((m) => m.value !== 'default' && m.value !== s.model).map((m) => `<option value="${esc(m.value)}">${esc(m.label)}</option>`).join('')}</select>
       <span class="cusage">${s.tokens_out ? `${tokens(s.tokens_in)} in · ${tokens(s.tokens_out)} out` : ''}</span>
       ${handoffable(s) ? `<button type="button" class="chand" data-handoff${online ? '' : ' disabled'}>${svg('update')}Hand off</button>` : ''}
+      ${archivable(s) ? `<button type="button" class="chand quiet" data-archive="${esc(s.id)}">Archive</button>` : ''}
     </div>`}
     ${s.status === 'fault' ? `<div class="cfault"><b>Stopped by the billing guard</b><p>${esc(s.fault || '')}</p></div>` : ''}
     ${usageLine(r?.usage) ? `<div class="cline meta">${usageLine(r.usage)}</div>` : ''}

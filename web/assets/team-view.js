@@ -104,7 +104,7 @@ export function teamCardHtml({ manager, members }, { open = false, badge = '', w
       <span class="crow-t"><i class="cmgr-ic" title="Manager">${svg('account_tree')}</i><b class="cmgr-n">${esc(manager.title)}${suffix ? `<s>${esc(suffix)}</s>` : ''}</b>${badge}</span>
       <span class="crow-s">${need ? `<span class="cneed">${esc(need)}</span>` : `<span class="csum">${esc(summaryLine(c))}</span>`}${where}${when}</span>
     </button>
-    ${members.length ? `<button class="cfold" type="button" data-team-fold="${esc(manager.id)}" aria-expanded="${open}">${open ? 'Hide' : 'Show'} the team<s>${members.length}</s><i class="cchev">${svg('chevron_right')}</i></button>` : ''}
+    <div class="cteam-f">${members.length ? `<button class="cfold" type="button" data-team-fold="${esc(manager.id)}" aria-expanded="${open}">${open ? 'Hide' : 'Show'} the team<s>${members.length}</s><i class="cchev">${svg('chevron_right')}</i></button>` : '<span class="cfold-sp"></span>'}<button class="carch" type="button" data-archive="${esc(manager.id)}" aria-label="Archive ${esc(manager.title)}${members.length ? ' and its team' : ''}">Archive</button></div>
     ${open ? `<div class="cwks">${rows}</div>` : ''}
   </div>`;
 }

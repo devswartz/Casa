@@ -19,7 +19,7 @@ import {
   ago, askHtml, attachVerdict, composerHtml, isHeic, extComposer, extHeadHtml, extViewState, latestTodos, limitNote, listHtml, logHtml, machineName, md, mergeSessions,
   newHtml, sessionHeadHtml, todoHtml,
 } from './claude-view.js?v=25';
-import { archivedHtml, handoffDocHtml, handoffSheetHtml, handoffTarget, movedHtml, selectBarHtml } from './handoff-view.js?v=25';
+import { archiveConfirm, archivedHtml, deleteConfirm, handoffDocHtml, handoffSheetHtml, handoffTarget, movedHtml, selectBarHtml } from './handoff-view.js?v=25';
 import { defaultsHtml, teamPanelHtml, workerBarHtml, workerHeadHtml } from './team-view.js?v=25';
 import { followDom } from './claude-scroll.js?v=25';
 import { goBack, goTo, replaceWith } from './claude-nav.js?v=25';
@@ -2004,6 +2004,7 @@ function claudeWire(el) {
       return;
     }
     if (t.closest('[data-latest]')) { CL.follow?.latest(); return; }
+    if (archiveClick(t)) return;
     if (handoffClick(t)) return;
     if (usageClick(t)) return;
     const fold = t.closest('[data-team-fold]');
@@ -2413,6 +2414,66 @@ async function claudeArchiveExt(list, archived = true) {
   for (const k of Object.keys(CL.ext)) CL.ext[k] = { ...CL.ext[k], at: 0 };
   claudeLoadExt(true);
   if (CL.ui.filter === 'archived') claudeLoadArchived();
+}
+
+/*
+ * Archive, delete, hide (src/claude-archive.ts). Archive asks the server what
+ * it would stop first, so the confirmation's numbers are the server's.
+ */
+async function claudeArchive(id) {
+  let plan;
+  try { plan = await apiJson(`/api/v1/claude/sessions/${id}/archive`); } catch (err) { banner(`Not archived: ${err.message}`); return; }
+  const s = (CL.session?.id === id ? CL.session : null) || (CL.ov?.sessions || []).find((x) => x.id === id) || { title: '' };
+  const go = async (force) => {
+    const r = await api(`/api/v1/claude/sessions/${id}/archive`, { method: 'POST', body: JSON.stringify({ archived: true, force }) });
+    const d = await r.json().catch(() => ({}));
+    if (r.status === 409 && d.error === 'runner_offline' && !force) {
+      confirmSheet({ title: 'Archive without stopping?', body: `${d.detail}. Archive anyway? Whatever is still running there keeps running until that machine is back and it is stopped.`, yes: 'Archive anyway', onYes: () => go(true) });
+      return;
+    }
+    if (!r.ok) { banner(`Not archived: ${d.detail || d.error || r.status}`); return; }
+    banner(`Archived${d.ids > 1 ? ` ${d.ids} sessions` : ''}${d.stopped ? ` · ${d.stopped} worker${d.stopped === 1 ? '' : 's'} stopped` : ''}.`, 'ok');
+    if (CL.sid === id || (CL.session && CL.session.root_id === id)) goBack(CLNAV);
+  };
+  confirmSheet({ ...archiveConfirm(s, plan), onYes: () => go(false) });
+}
+
+async function claudeArchivedAct(path, opts, what) {
+  const r = await api(path, opts);
+  if (!r.ok) { const d = await r.json().catch(() => ({})); banner(`Not ${what}: ${d.detail || d.error || r.status}`); }
+  claudeLoadArchived();
+  return r.ok;
+}
+
+async function claudeHideProject(runner, project, hidden) {
+  const r = await api(`/api/v1/claude/projects/${encodeURIComponent(runner)}/${encodeURIComponent(project)}/hide`, { method: 'POST', body: JSON.stringify({ hidden }) });
+  if (!r.ok) { const d = await r.json().catch(() => ({})); banner(`Not ${hidden ? 'hidden' : 'shown'}: ${d.detail || d.error || r.status}`); return; }
+  try { CL.ov = await apiJson('/api/v1/claude'); } catch { /* the overview frame follows */ }
+  if (CL.route === 'claude/new') { CL.form = { ...CL.form, project: null }; renderClaude(CL.route); }
+  if (CL.ui.filter === 'archived') claudeLoadArchived();
+}
+
+/** Clicks the archive pieces own. True when handled. */
+function archiveClick(t) {
+  const ar = t.closest('[data-archive]');
+  if (ar) { claudeArchive(ar.dataset.archive); return true; }
+  const un = t.closest('[data-unarchive-sid]');
+  if (un) { claudeArchivedAct(`/api/v1/claude/sessions/${un.dataset.unarchiveSid}/archive`, { method: 'POST', body: JSON.stringify({ archived: false }) }, 'brought back'); return true; }
+  const del = t.closest('[data-delete-sid]');
+  if (del) {
+    const s = (CL.archived?.sessions || []).find((x) => x.id === del.dataset.deleteSid);
+    confirmSheet({ ...deleteConfirm(s), onYes: () => claudeArchivedAct(`/api/v1/claude/sessions/${del.dataset.deleteSid}`, { method: 'DELETE' }, 'deleted') });
+    return true;
+  }
+  const hide = t.closest('[data-hide-project]');
+  if (hide) {
+    const { hideRunner: runner, hideProject: project } = hide.dataset;
+    confirmSheet({ title: `Hide ${project}?`, body: `It leaves the new-session picker and casa's project lists. Its sessions stay where they are, and its folder and its runner config are not touched. Archived → Hidden projects brings it back.`, yes: 'Hide', onYes: () => claudeHideProject(runner, project, true) });
+    return true;
+  }
+  const unhide = t.closest('[data-unhide-project]');
+  if (unhide) { claudeHideProject(unhide.dataset.hideRunner, unhide.dataset.unhideProject, false); return true; }
+  return false;
 }
 
 /** Clicks the hand off pieces own. True when handled. */

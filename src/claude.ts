@@ -38,6 +38,7 @@ import type { Audit } from './audit.js';
 import { signedPath } from './sign.js';
 import { UsageService, UsageStore, windowsOf } from './usage.js';
 import { Handoffs, type HandoffTimeouts } from './handoff.js';
+import { deletedIds, migrateArchive, withHiddenProjects } from './claude-archive.js';
 
 // ------------------------------------------------------------ runner auth ---
 
@@ -233,6 +234,8 @@ export class ClaudeStore {
     // Migration: the project's repository (every project is a GitHub repo; Devon, 2026-12-01).
     const pc = new Set((this.db.prepare('PRAGMA table_info(claude_projects)').all() as { name: string }[]).map((c) => c.name));
     for (const [n, t] of [['repo_url', 'TEXT'], ['repo_branch', 'TEXT'], ['repo_seen_at', 'INTEGER']]) if (!pc.has(n!)) this.db.exec(`ALTER TABLE claude_projects ADD COLUMN ${n} ${t}`);
+    // Migration: hidden projects and deleted-session tombstones (src/claude-archive.ts).
+    migrateArchive(this.db);
   }
 
   projectSettings(runner: string, project: string): ProjectSettings {
@@ -554,7 +557,7 @@ export class ClaudeHub {
     this.useStore = new UsageStore(store.db);
     this.use = new UsageService(this.useStore, {
       tz: deps.tz ?? 'America/Chicago',
-      casaIds: () => new Set(store.ids()),
+      casaIds: () => new Set([...store.ids(), ...deletedIds(store.db)]),
       runners: () => this.runnerList().map((r) => ({ id: r.id, account: r.account, accounts: r.accounts.map((a) => a.name), machine: r.machine, online: r.online })),
       snaps: (account, since) => store.rateLimitSnaps(account, since),
     });
@@ -1055,7 +1058,7 @@ export class ClaudeHub {
     // view uses, so the list header refreshes them with everything else.
     const now = Date.now();
     const settings = this.useStore.settings();
-    return {
+    return withHiddenProjects(this.store.db, {
       runners: this.runnerList().map((r) => ({
         ...r,
         limits: windowsOf(this.store.rateLimitSnaps(r.account, now - 8 * 86_400_000), now, settings),
@@ -1067,7 +1070,7 @@ export class ClaudeHub {
       push: { configured: this.deps.push?.configured() ?? false, ...this.pushStats },
       files: this.deps.signingSecret !== '',
       generated: Date.now(),
-    };
+    });
   }
 
   // -------------------------------------------------------------- push ---
