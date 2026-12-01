@@ -43,10 +43,12 @@ import Foundation
  *   b. motion says sustained stationary and speed does not say travelling: end.
  *   c. the stream sent `isStationary` (Apple's Automatic Pause) and nothing
  *      non-stationary since, for the grace period: end.
- *   d. the stream has gone quiet. After a stationary update that silence IS
- *      the pause, so end. Otherwise it is a stall: restart, bounded.
- *   e. a fresh burst whose stream has never yielded once inside
- *      `firstUpdateDeadline`: restart once, early. See below.
+ *   d. the stream has gone quiet after a stationary update: that silence IS
+ *      the pause, so keep, and (c) ends it when the grace runs out.
+ *   e. a fresh burst whose stream has never yielded a LOCATION inside
+ *      `firstUpdateDeadline`: restart, early. See below.
+ *   f. otherwise, no location for `stall` (90 s): it is not running. Restart,
+ *      bounded by the controller's stall budget, which ends it `stalled_out`.
  *
  * ================================================== WHY "WALL CLOCK" ===
  *
@@ -66,6 +68,36 @@ import Foundation
  *
  * So the review is a function of timestamps, run on every wake, and its
  * deadlines are compared against `Date()` rather than waited for.
+ *
+ * ========================================= A BURST THAT IS NOT RUNNING ===
+ *
+ * 2026-12-01, the first drive on build 61. From 05:39 to 05:54 the burst
+ * delivered no location at all, and at every significant-change wake (05:44,
+ * 05:49, 05:54, at 26–28 m/s) the server was told `already_running` with
+ * `age` 0. Both halves were true and the sum was a lie: the app WAS woken and
+ * the review DID run by wall clock, but on each wake the stream had just
+ * yielded an update with NO location, and any yield counted as liveness. So a
+ * stream that delivered nothing for fifteen minutes looked one second old
+ * every time anybody asked. (Inferred, not observed directly: `age` 0 with no
+ * burst-tagged point means a location-less yield, and the one diagnostic the
+ * burst recorded was `service_session_required`, at 05:39:06. At 07:28:32 a
+ * location-less yield is on record outright: `burst_resumed` with no fix.)
+ *
+ * Liveness is now a LOCATION (the controller only notes one with a fix), and
+ * silence past `stall` = 90 s on a burst that is not paused is a restart on
+ * whatever wake comes next — a significant change, an edge, a tick, a
+ * foreground. Timers still do not run while the app is suspended; they do not
+ * need to, because every wake runs this review against `Date()`. A burst with
+ * no location in 90 s is therefore never reported as running.
+ *
+ * ====================================================== THE STALE WAKE ===
+ *
+ * A relaunched app is handed CLLocationManager's cached fix the moment the
+ * spine is armed, through the same delegate call as a real significant
+ * change. On 2026-12-01 that fix was 05:54's (15.1 m/s on the motorway); it
+ * arrived at Work at 06:55 and again at 07:22, and each time `speed` started a
+ * burst in a parked car. A significant change whose fix is older than
+ * `freshFix` is now refused as `stale_fix`, not judged on.
  *
  * ======================================== THE EARLY FIRST-UPDATE RESTART ===
  *
@@ -193,8 +225,11 @@ struct CollectorBurstPolicy {
     var cadence = CollectorCadence.standard
     /// Bounds a leaked session. From the start of the chain; see the header.
     var cap: TimeInterval = 45 * 60
-    /// Silence from a stream that last said it was MOVING, before a restart.
-    var stall: TimeInterval = 600
+    /// Silence from a stream that last said it was MOVING, before it stops
+    /// counting as running and is restarted. Was 600 s; see "A BURST THAT IS
+    /// NOT RUNNING" in the header (2026-12-01). Silence after the stream's
+    /// own pause notice is not a stall and is judged by `stationaryGrace`.
+    var stall: TimeInterval = 90
     /// How long "stationary" must hold — from motion, or from the stream's own
     /// pause notice — before a burst is ended. One stationary reading is a red
     /// light, not an arrival.
@@ -203,6 +238,12 @@ struct CollectorBurstPolicy {
     var firstUpdateDeadline: TimeInterval = 90
     /// A fix older than this says nothing about speed now.
     var freshFix: TimeInterval = 120
+    /// How fresh a fix must be to overrule a geofence ARRIVAL. Tighter than
+    /// `freshFix`: it is being asked where the phone is at this second.
+    var edgeFixFresh: TimeInterval = 60
+    /// A valid speed above this at an arrival edge is a car still driving, not
+    /// one that has arrived. Same figure as the controller's automotive rate.
+    var arriveMovingSpeed: CLLocationSpeed = 5
 
     /// What woke the decision. Edges are their own reasons; everything else is
     /// judged on the evidence.
@@ -221,6 +262,9 @@ struct CollectorBurstPolicy {
         var insideAKnownPlace: Bool
         var onWifi: Bool
         var motion: CollectorMotionSummary
+        /// How old the fix that WOKE us is, for a significant change. Nil when
+        /// nothing woke us with a fix. See "THE STALE WAKE" in the header.
+        var wakeFixAge: TimeInterval? = nil
     }
 
     enum Start: Equatable {
@@ -238,6 +282,14 @@ struct CollectorBurstPolicy {
         case .departureExit: return .start("departure_exit")
         case .placeExit: return .start("left_place")
         default: break
+        }
+        /* 1b. A significant change whose fix is old is not news. iOS hands a
+               relaunched app its last CACHED location the moment the spine is
+               armed; on 2026-12-01 that was the 05:54 motorway fix, delivered
+               at Work at 06:55 and again at 07:22, and both times its 15 m/s
+               started a burst in a parked car. Refused, and recorded as such. */
+        if trigger == .significantChange, let age = e.wakeFixAge, age > freshFix {
+            return .refuse("stale_fix")
         }
         /* 2. Speed first, and it wins outright. */
         if cadence.travelling(speed: e.speed) { return .start("speed") }
@@ -297,20 +349,67 @@ struct CollectorBurstPolicy {
         if let since = b.stationarySince, e.now.timeIntervalSince(since) >= stationaryGrace, !moving {
             return .end("stationary")
         }
-        /* d. Silence. */
-        let last = b.lastUpdateAt ?? b.startedAt
-        if e.now.timeIntervalSince(last) >= stall {
-            /* After a stationary notice the silence is Apple's Automatic
-               Pause, not a dead stream — restarting it is what kept a parked
-               phone's GPS session alive for 94 minutes. */
-            if b.stationarySince != nil, !moving { return .end("stationary") }
+        /* d. Silence. After a stationary notice the silence is Apple's
+              Automatic Pause, not a dead stream — restarting it is what kept a
+              parked phone's GPS session alive for 94 minutes — so a paused,
+              not-moving burst is kept here and (c) ends it when the grace
+              runs out. */
+        if b.stationarySince != nil, !moving { return .keep }
+        /* e. A stream that never yielded a location once. */
+        if b.lastUpdateAt == nil {
+            return e.now.timeIntervalSince(b.startedAt) >= firstUpdateDeadline
+                ? .restart("no_first_update", resetsCap: false) : .keep
+        }
+        /* f. A stream that has gone quiet is not running. */
+        if let last = b.lastUpdateAt, e.now.timeIntervalSince(last) >= stall {
             return .restart("stall", resetsCap: false)
         }
-        /* e. A stream that never yielded once. */
-        if b.lastUpdateAt == nil, e.now.timeIntervalSince(b.startedAt) >= firstUpdateDeadline {
-            return .restart("no_first_update", resetsCap: false)
-        }
         return .keep
+    }
+
+    // MARK: - a late arrival edge
+
+    /// The freshest fix the phone holds when a place says "arrived", as plain
+    /// numbers. `distance` is from the place's centre.
+    struct EdgeFix: Equatable {
+        var age: TimeInterval
+        var accuracy: CLLocationAccuracy
+        /// VALID speed (>= 0) or nil.
+        var speed: CLLocationSpeed?
+        var distance: CLLocationDistance
+    }
+
+    enum Arrival: Equatable {
+        case honour
+        case ignore(String)
+    }
+
+    /*
+     * AN ARRIVAL THAT THE PHONE CAN SEE IS NOT ONE (2026-12-01).
+     *
+     * 05:39:06, 13.4 m/s, ~350 m from home: CLMonitor delivered `home
+     * satisfied` in the same second as the burst it ended. A stale state, not
+     * an edge. The rule:
+     *
+     *   - no fix, or none fresher than `edgeFixFresh`, or an invalid one:
+     *     HONOUR. With no evidence the edge is the best there is — exactly the
+     *     behaviour before this rule existed.
+     *   - a valid speed above `arriveMovingSpeed`: ignore, `ignored_moving`.
+     *   - a fix confidently outside the place (distance minus its own
+     *     accuracy still past the radius): ignore, `ignored_outside`.
+     *   - otherwise HONOUR — including a late edge delivered to a phone that
+     *     is genuinely stopped inside the place (06:55 at Work).
+     *
+     * Motion `automotive` is deliberately NOT a reason to ignore: a car
+     * rolling up the driveway is automotive at the moment it arrives. And an
+     * arrival ignored at speed costs only minutes: the burst then ends on the
+     * stream's own pause or on motion once the car is parked.
+     */
+    func arrival(placeRadius: CLLocationDistance, fix: EdgeFix?) -> Arrival {
+        guard let f = fix, f.accuracy >= 0, f.age >= 0, f.age <= edgeFixFresh else { return .honour }
+        if let s = f.speed, s > arriveMovingSpeed { return .ignore("ignored_moving") }
+        if f.distance - f.accuracy > placeRadius { return .ignore("ignored_outside") }
+        return .honour
     }
 
     // MARK: - the departure geofence

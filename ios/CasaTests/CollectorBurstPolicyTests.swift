@@ -26,10 +26,11 @@ final class CollectorBurstPolicyTests: XCTestCase {
     }
 
     private func evidence(speed: Double?, inside: Bool = false, wifi: Bool = false,
-                          motion m: CollectorMotionSummary? = nil, at now: Date? = nil) -> CollectorBurstPolicy.Evidence {
+                          motion m: CollectorMotionSummary? = nil, at now: Date? = nil,
+                          wakeFixAge: TimeInterval? = nil) -> CollectorBurstPolicy.Evidence {
         let n = now ?? t0
         return .init(now: n, speed: speed, insideAKnownPlace: inside, onWifi: wifi,
-                     motion: m ?? .unavailable(.denied))
+                     motion: m ?? .unavailable(.denied), wakeFixAge: wakeFixAge)
     }
 
     // MARK: - degrade, never invent
@@ -220,6 +221,116 @@ final class CollectorBurstPolicyTests: XCTestCase {
         let b = running(chain: 0, started: 0, last: 1190)
         XCTAssertEqual(policy.review(b, evidence(speed: 25, motion: motion(automotive: true, at: t0),
                                                  at: t0.addingTimeInterval(1200))), .keep)
+    }
+
+    // MARK: - 2026-12-01: the first drive on build 61
+
+    /*
+     * 05:39:06, all in one second, 13.4 m/s, ~350 m from home: `burst_start
+     * speed`, then CLMonitor's `edge arrive home`, which ended the burst at
+     * age 0. Replayed: the start stands, the arrival is ignored and recorded,
+     * and the review keeps the burst it would have killed.
+     */
+    func testTheMorningCommuteMovingArrivalDoesNotEndTheBurst() {
+        let automotive = motion(automotive: true, at: t0)
+        XCTAssertEqual(policy.shouldStart(.significantChange,
+                                          evidence(speed: 13.4, motion: automotive, wakeFixAge: 0)),
+                       .start("speed"))
+        let fix = CollectorBurstPolicy.EdgeFix(age: 0, accuracy: 2, speed: 13.4, distance: 350)
+        XCTAssertEqual(policy.arrival(placeRadius: 150, fix: fix), .ignore("ignored_moving"),
+                       "a moving phone's late `arrive home` ended the burst at age 0")
+        // The burst the arrival would have ended is still judged healthy.
+        let b = running(chain: 0, started: 0, last: nil)
+        XCTAssertEqual(policy.review(b, evidence(speed: 13.4, motion: automotive, at: t0.addingTimeInterval(1))), .keep)
+    }
+
+    func testAnArrivalFromOutsideThePlaceIsIgnoredEvenWhenStopped() {
+        // A red light 350 m from home: speed 0, but plainly not home.
+        let fix = CollectorBurstPolicy.EdgeFix(age: 3, accuracy: 5, speed: 0, distance: 350)
+        XCTAssertEqual(policy.arrival(placeRadius: 150, fix: fix), .ignore("ignored_outside"))
+        // An inaccurate fix is not "plainly" outside: 400 m ± 300 m could be home.
+        let vague = CollectorBurstPolicy.EdgeFix(age: 3, accuracy: 300, speed: nil, distance: 400)
+        XCTAssertEqual(policy.arrival(placeRadius: 150, fix: vague), .honour)
+    }
+
+    /// 06:55 at Work: the arrival came an hour late, to a phone genuinely
+    /// stopped inside the place. It must still end a burst.
+    func testALateArrivalAtAStoppedPhoneStillWorks() {
+        let atWork = CollectorBurstPolicy.EdgeFix(age: 1, accuracy: 17, speed: nil, distance: 30)
+        XCTAssertEqual(policy.arrival(placeRadius: 150, fix: atWork), .honour)
+        let parked = CollectorBurstPolicy.EdgeFix(age: 1, accuracy: 5, speed: 0, distance: 30)
+        XCTAssertEqual(policy.arrival(placeRadius: 150, fix: parked), .honour)
+        // Rolling up the driveway, inside the place, below the moving speed.
+        let driveway = CollectorBurstPolicy.EdgeFix(age: 0, accuracy: 5, speed: 3, distance: 120)
+        XCTAssertEqual(policy.arrival(placeRadius: 150, fix: driveway), .honour)
+    }
+
+    /// No fresh evidence means the edge is the best there is: the old rule.
+    func testWithoutAFreshFixTheArrivalIsHonoured() {
+        XCTAssertEqual(policy.arrival(placeRadius: 150, fix: nil), .honour)
+        // The 05:54 motorway fix, still cached at 06:55. An hour old.
+        let stale = CollectorBurstPolicy.EdgeFix(age: 3660, accuracy: 3, speed: 15.1, distance: 440)
+        XCTAssertEqual(policy.arrival(placeRadius: 150, fix: stale), .honour,
+                       "an hour-old motorway fix vetoed a real arrival")
+        let invalid = CollectorBurstPolicy.EdgeFix(age: 1, accuracy: -1, speed: 20, distance: 900)
+        XCTAssertEqual(policy.arrival(placeRadius: 150, fix: invalid), .honour)
+    }
+
+    func testTheMovingThresholdIsStrict() {
+        let at = { (s: Double) in CollectorBurstPolicy.EdgeFix(age: 0, accuracy: 5, speed: s, distance: 50) }
+        XCTAssertEqual(policy.arrival(placeRadius: 150, fix: at(5)), .honour)
+        XCTAssertEqual(policy.arrival(placeRadius: 150, fix: at(5.1)), .ignore("ignored_moving"))
+    }
+
+    /*
+     * 05:44, 05:49, 05:54: significant-change wakes at 26–28 m/s each found
+     * the burst "running" with `age` 0 although it had delivered no location
+     * since 05:39:06. Liveness is now a location, so on the next wake the
+     * review sees the silence and restarts — `already_running` is never
+     * recorded for it.
+     */
+    func testAStaleRunningBurstIsRestartedOnTheNextWake() {
+        let moving = evidence(speed: 26.1, motion: motion(automotive: true, at: t0.addingTimeInterval(300)),
+                              at: t0.addingTimeInterval(300))
+        // Never a location: the 05:39 burst, reviewed at 05:44.
+        let never = running(chain: 0, started: 0, last: nil)
+        XCTAssertEqual(policy.review(never, moving), .restart("no_first_update", resetsCap: false))
+        // Located once, then silent for 290 s.
+        let quiet = running(chain: 0, started: 0, last: 10)
+        XCTAssertEqual(policy.review(quiet, moving), .restart("stall", resetsCap: false))
+    }
+
+    func testRunningMeansALocationInTheLastNinetySeconds() {
+        let b = running(chain: 0, started: 0, last: 100)
+        XCTAssertEqual(policy.review(b, evidence(speed: nil, at: t0.addingTimeInterval(189))), .keep)
+        XCTAssertEqual(policy.review(b, evidence(speed: nil, at: t0.addingTimeInterval(190))),
+                       .restart("stall", resetsCap: false))
+    }
+
+    /// The exception: after Apple's pause notice, silence is the pause.
+    func testAPausedBurstIsNotAStallInsideItsGrace() {
+        let b = running(chain: 0, started: 0, last: 100, stationary: 100)
+        XCTAssertEqual(policy.review(b, evidence(speed: nil, at: t0.addingTimeInterval(300))), .keep)
+        XCTAssertEqual(policy.review(b, evidence(speed: nil, at: t0.addingTimeInterval(400))), .end("stationary"))
+        // Paused, but a fresh fix says it is driving again and nothing came: restart.
+        XCTAssertEqual(policy.review(b, evidence(speed: 20, at: t0.addingTimeInterval(300))),
+                       .restart("stall", resetsCap: false))
+    }
+
+    /// 06:55 and 07:22 at Work: a relaunch was handed the cached 05:54 fix
+    /// (15.1 m/s) and started a burst in a parked car.
+    func testAStaleWakeFixStartsNothing() {
+        XCTAssertEqual(policy.shouldStart(.significantChange, evidence(speed: 15.1, wakeFixAge: 3657)),
+                       .refuse("stale_fix"))
+        XCTAssertEqual(policy.shouldStart(.significantChange, evidence(speed: nil, wakeFixAge: 3657)),
+                       .refuse("stale_fix"), "a stale fix fell through to speed_unknown")
+        XCTAssertEqual(policy.shouldStart(.significantChange, evidence(speed: 15.1, wakeFixAge: 2)),
+                       .start("speed"), "control: a fresh one still starts")
+        XCTAssertEqual(policy.shouldStart(.significantChange, evidence(speed: 15.1, wakeFixAge: nil)),
+                       .start("speed"))
+        // Only the significant-change wake is judged on its fix's age.
+        XCTAssertEqual(policy.shouldStart(.departureExit, evidence(speed: nil, wakeFixAge: 3657)),
+                       .start("departure_exit"))
     }
 
     // MARK: - the departure geofence

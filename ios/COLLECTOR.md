@@ -1640,3 +1640,76 @@ SELECT datetime(ts/1000,'unixepoch','-6 hours') t, kind, reason, burst,
 
 Deploy order: **server first.** An events-only body sent to an older server is
 a 400, which the client treats as permanent and drops.
+
+## 9. The first drive on build 61 — 2026-12-01 (branch `burst-service-session`)
+
+Read-only from `collector_events` / `location_points` on CT117, local = UTC-6.
+
+### 9.1 What the data showed
+
+- **05:39:06, 13.4 m/s, ~350 m from home, one second:** `burst_start speed`,
+  then CLMonitor's `edge arrive home` ended it at age 0, `burst_start
+  left_place` began another under the same id (ids are start-seconds), and the
+  stream's first update said `burst_diag service_session_required`.
+- **05:44 / 05:49 / 05:54:** significant-change wakes at 26–28 m/s each logged
+  `already_running` with **`age` 0**, and no point carried the burst's
+  `burst` trigger. Each wake did run the wall-clock review. It found nothing
+  wrong because liveness was *any* yield, and a location-less update evidently
+  arrived on each wake. At 07:28:32 a location-less yield is on record outright:
+  `burst_resumed` with no fix, which also cancelled a pause at Work. So the
+  watchdog did not "fail to fire". It ran, and it was lied to. Its 60 s tick
+  does not run in a suspended app, but every wake reviews regardless.
+- **06:55:04 (app opened at Work), and again at 07:22:32:** `burst_start
+  speed` at **15.1 m/s, at 05:54's coordinates**. That was the cached 05:54
+  motorway fix, which iOS hands a relaunched app when the spine is armed. The
+  woken fix counted "whatever its age". Burst 1796129704 then ended on a
+  genuine late `arrive work`. In the same second, an hour-late `exit home` and
+  the old departure circle's exit started **burst 1796129705**.
+- **Burst 1796129705 never ended in the data.** There is no `burst_end` and
+  no point is tagged with it. The next event, at 07:22:32, is a fresh
+  `burst_start` with no `already_running`, which needs `burst.running == false`.
+  `endBurst` always records, so the process died between 06:55 and 07:22 and
+  took the burst with it. This build cannot prove that, and the next one can:
+  `session_held` is recorded once per process launch. The burst at 07:22
+  (1796131352) paused at 07:24:19. A location-less yield un-paused it at
+  07:28:32. As of 07:29 it was still open at Work.
+
+### 9.2 What changed
+
+1. **A long-lived `CLServiceSession(authorization: .always)`, held whenever
+   the collector is armed**, plus a per-burst one layered on it. Sources and
+   reasoning are in `CollectorController.holdServiceSession`. In short, WWDC24
+   10212 says Always "will only be effective when you hold one of these, and
+   you can only start holding one when your app is in the foreground", and
+   that without one "liveUpdates and CLMonitor.events won't yield results when
+   it is not in use". Apple's "Handling location updates in the background"
+   says to "recreate the CLServiceSession immediately upon launch in the
+   background". So the session is taken in `rearm`, which runs synchronously
+   from `didFinishLaunching`. A per-burst session alone could not work, because
+   bursts begin in background wakes. Its diagnostics are recorded as
+   `session_diag`. `session_held` and `session_released` mark its life.
+2. **A stale arrival is ignored while the phone is plainly not arriving**
+   (`CollectorBurstPolicy.arrival`). The edge is ignored when the freshest fix
+   is no more than 60 s old and either has a valid speed above 5 m/s
+   (`edge ignored_moving`) or lies outside the place by more than its own
+   accuracy (`edge ignored_outside`). An ignored edge does not end the burst,
+   move the departure circle or teach a network. With no fresh fix the edge is
+   honoured as before, so a late edge at a stopped phone still ends a burst.
+   Motion `automotive` is deliberately not an input, because a car in the
+   driveway is automotive.
+3. **Only a location is liveness**, and the stall threshold is 90 s (was
+   600 s). A burst with no location for 90 s that is not paused is restarted
+   on the next wake, bounded by the stall budget and then `stalled_out`. So
+   `already_running` is now only recorded for a burst that has delivered a
+   location in the last 90 s, or one that is inside its pause grace. A
+   location-less update can no longer clear a pause.
+4. **A stale wake fix starts nothing.** A significant change whose fix is
+   more than 120 s old is refused as `stale_fix`, and does not arm the
+   departure circle. Every speed the policy reads must now be fresh. "Where is
+   the phone" reads the newest fix seen from any source, because the live
+   stream does not update `manager.location`.
+
+Not changed, still open: a stale **exit** edge, like 06:55's `exit home`,
+still starts a burst. Exits are rule 1 and nothing approved demotes them. The
+review then ends such a burst on its own evidence, provided the process lives.
+No classic `startUpdatingLocation` anywhere.

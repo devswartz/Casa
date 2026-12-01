@@ -97,7 +97,7 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
     /// densest trail this collector could draw even when nothing was wrong.
     private let cadence = CollectorCadence.standard
     /*
-     * THE WATCHDOG, AND WHY ITS THRESHOLD IS SO LONG.
+     * THE WATCHDOG, AND WHAT COUNTS AS ALIVE.
      *
      * A burst whose `liveUpdates()` stream has silently stopped yielding is
      * indistinguishable from a healthy one: the task is alive, the session is
@@ -106,16 +106,18 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
      * mode this house treats as a defect in its own right — so something has
      * to notice, and it must not need an iOS relaunch to do it.
      *
-     * Ten minutes, not one. `liveUpdates()` is ALLOWED to be sparse: the
-     * system duty-cycles it, and the 2026-11-30 evidence is consistent with
-     * five-minute delivery in the background. A watchdog that fires inside
-     * that window would tear down and rebuild a working session all day,
-     * which costs battery and the blue indicator and fixes nothing. Ten
-     * minutes is past any delivery interval observed and still well inside a
-     * commute.
+     * Ninety seconds since 2026-12-01 (it was ten minutes). The threshold
+     * now lives in CollectorBurstPolicy.stall, and it is measured from the
+     * last LOCATION, not the last yield of any kind. The ten minutes were set
+     * for a stream thought to be duty-cycled to five-minute delivery; the
+     * 2026-12-01 data says those five-minute fixes were the significant-change
+     * spine, and the burst itself delivered nothing — while location-less
+     * yields kept it looking alive. A healthy stream delivers within seconds,
+     * and its one legitimate silence, Apple's pause after `isStationary`, is
+     * exempt and judged by the stationary grace instead.
      *
      * `maxStallRestarts` bounds the answer to two fresh sessions, and ANY
-     * live update clears the budget — so a restart that works costs nothing,
+     * live LOCATION clears the budget — so a restart that works costs nothing,
      * and a stream that is genuinely dead stops being retried instead of
      * being retried forever.
      */
@@ -169,6 +171,19 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
     private var monitorTask: Task<Void, Never>?
     private var burstTask: Task<Void, Never>?
     private var burstSession: CLBackgroundActivitySession?
+    /// The burst's own CLServiceSession (iOS 18+), layered on the collector's.
+    /// `AnyObject` only because the deployment target is 17.0 and the type is
+    /// 18.0-only. See `holdServiceSession`.
+    private var burstServiceSession: AnyObject?
+    /// The collector's long-lived CLServiceSession(authorization: .always),
+    /// held for as long as the collector is armed. See `holdServiceSession`.
+    private var serviceSession: AnyObject?
+    private var serviceSessionTask: Task<Void, Never>?
+    /// The newest location this process has SEEN, from any source. The live
+    /// stream does not update `manager.location` — at 07:28 on 2026-12-01 the
+    /// manager's cached fix was still 05:54's while the stream had delivered
+    /// 07:22's — so anything that asks "where is the phone now" reads this.
+    private var lastSeenFix: CLLocation?
     /// The burst's lifetime, generation and liveness. See CollectorBurstState:
     /// the generation is what stops a LATE completion from a burst that is
     /// already over from ending the one that replaced it.
@@ -566,7 +581,7 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
             return
         }
         guard CollectorCredential.isHeld else {
-            if spineRunning { stop(reason: "no credential") }
+            if spineRunning { stop(reason: "no credential") } else { releaseServiceSession() }
             NSLog("%@", "casa collector: no credential (\(reason)) — nothing to do")
             publishStatus()
             return
@@ -581,11 +596,15 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
          * inside unless somebody reports it.
          */
         guard manager.authorizationStatus == .authorizedAlways else {
-            if spineRunning { stop(reason: "authorization is \(Self.label(manager.authorizationStatus))") }
+            if spineRunning { stop(reason: "authorization is \(Self.label(manager.authorizationStatus))") } else { releaseServiceSession() }
             publishStatus()
             return
         }
 
+        /* BEFORE the spine, the monitor and anything else: Apple says to
+           re-take the session "immediately upon launch in the background",
+           and Core Location only remembers the old one for a few seconds. */
+        holdServiceSession()
         if !spineRunning {
             guard CLLocationManager.significantLocationChangeMonitoringAvailable() else {
                 NSLog("casa collector: significant-location-change is unavailable on this device")
@@ -649,6 +668,109 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
         CollectorDefaults.departureAnchor = nil
         monitoredRegions = 0
         monitoredPlaceCount = 0
+        releaseServiceSession()
+    }
+
+    // MARK: - the service session (iOS 18+)
+
+    /*
+     * WHY A LONG-LIVED CLServiceSession(authorization: .always), HELD WHENEVER
+     * THE COLLECTOR IS ARMED (2026-12-01).
+     *
+     * The first drive on build 61 recorded `burst_diag service_session_required`
+     * at 05:39:06 and then fifteen minutes of a burst with no location in it.
+     * Apple, WWDC24 session 10212 "What's new in location authorization":
+     *
+     *   "Core Location does not assume your app will need always
+     *    authorization. So if you really do, you'll need to take an explicit
+     *    CLServiceSession with .always as its goal whenever you may wish to use
+     *    the extra access it grants. Note that starting this year, Always
+     *    authorization will only be effective when you hold one of these, and
+     *    you can only start holding one when your app is in the foreground."
+     *
+     *   "if your app is Always authorized, liveUpdates and CLMonitor.events
+     *    won't yield results when it is not in use, unless a session which was
+     *    started in the foreground, or while another one was in effect asserts
+     *    that continued interest."
+     *
+     *   "[Core Location] does so for only a few seconds after the app is
+     *    launched again ... make sure that your process launch logic ...
+     *    re-takes session objects ... as soon as it can."
+     *
+     * And the documentation, "Handling location updates in the background":
+     * "Create a CLServiceSession requiring the relevant form of authorization
+     * (whenInUse or always). Create the session while your app is in the
+     * foreground. If your app terminates, you must recreate the
+     * CLServiceSession immediately upon launch in the background."
+     *
+     * So a per-burst session ALONE cannot work: most bursts start from a
+     * background wake, where a new session may only be taken "while another
+     * one was in effect". The collector's feature span is "armed with Always",
+     * so that is the session's span — WWDC24: "Tie session life directly to
+     * feature span". It is taken in `rearm`, which runs synchronously from
+     * didFinishLaunching on every launch (background relaunches included), on
+     * every foreground and on every authorization change; and released in
+     * `stop`. It is a declaration, not a location service: it turns nothing
+     * on, costs no power and shows no indicator, and because it is only taken
+     * when Always is ALREADY granted it has nothing to prompt for.
+     *
+     * Each burst also holds its own, layered on top (WWDC24: "think about
+     * layering them, not replacing them"), created before `liveUpdates()` is
+     * iterated and released with the burst. Legal from the background because
+     * this one is already in effect.
+     *
+     * The CLMonitor half of the same quote may also be why the 06:55 geofence
+     * edges (Work arrival, Home exit) reached the app only when it was opened,
+     * an hour late. Unproven; the edge events will show it.
+     */
+    private func holdServiceSession() {
+        guard #available(iOS 18.0, *) else { return }
+        guard serviceSession == nil else { return }
+        let session = CLServiceSession(authorization: .always)
+        serviceSession = session
+        record("session_held", "always")
+        /* Its diagnostics, recorded when one turns on, so "Always is not in
+           effect" is a row on the server and not an inference from gaps. */
+        serviceSessionTask = Task { [weak self] in
+            var seen: Set<String> = []
+            do {
+                for try await d in session.diagnostics {
+                    guard let self else { return }
+                    let flags: [(Bool, String)] = [
+                        (d.alwaysAuthorizationDenied, "always_authorization_denied"),
+                        (d.insufficientlyInUse, "insufficiently_in_use"),
+                        (d.authorizationDenied, "authorization_denied"),
+                        (d.serviceSessionRequired, "service_session_required"),
+                    ]
+                    for (on, name) in flags {
+                        if on, !seen.contains(name) {
+                            seen.insert(name)
+                            self.record("session_diag", name)
+                        } else if !on {
+                            seen.remove(name)
+                        }
+                    }
+                }
+            } catch {
+                self?.record("session_diag", "ended: " + String(error.localizedDescription.prefix(100)))
+            }
+        }
+    }
+
+    private func releaseServiceSession() {
+        serviceSessionTask?.cancel()
+        serviceSessionTask = nil
+        if #available(iOS 18.0, *), let s = serviceSession as? CLServiceSession {
+            s.invalidate()
+            record("session_released", nil)
+        }
+        serviceSession = nil
+    }
+
+    /// A burst's own layered session, or nil before iOS 18.
+    private func makeBurstServiceSession() -> AnyObject? {
+        guard #available(iOS 18.0, *) else { return nil }
+        return CLServiceSession(authorization: .always)
     }
 
     /// 401/403 from the server. The credential is gone; the queue is not. The
@@ -813,6 +935,16 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
         }
         switch event.state {
         case .satisfied:
+            /* A STALE ARRIVAL, ignored but recorded (2026-12-01). See
+               CollectorBurstPolicy.arrival: a fresh fix that says the phone
+               is still driving, or is plainly outside the place, overrules a
+               `satisfied` that CLMonitor delivered late. It does not end the
+               burst, move the departure geofence or teach a network. */
+            if case .ignore(let why) = arrivalVerdict(for: event.identifier) {
+                NSLog("%@", "casa collector: ignored an arrival at \(event.identifier) (\(why))")
+                record("edge", why, fix: freshestFix(), place: event.identifier)
+                break
+            }
             // An arrival. The edge itself is the point the timeline is built
             // from, so it is never throttled away — and the drive is over, so
             // the burst ends.
@@ -869,6 +1001,7 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
     private func didUpdate(_ locations: [CLLocation]) {
         guard spineRunning else { return }
         guard let last = locations.last else { return }
+        noteSeen(last)
         let answering = pendingFix
         let anchoring = pendingAnchorFix
         pendingFix = nil
@@ -964,8 +1097,9 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
                    age: burstLastLiveUpdate.map { Int(Date().timeIntervalSince($0)) })
             return
         }
-        let answer = policy.shouldStart(trigger, evidence(fix: fix, motion: motion,
-                                                          requireFresh: fix == nil || trigger == .foreground))
+        var e = evidence(fix: fix, motion: motion)
+        if trigger == .significantChange, let fix { e.wakeFixAge = Date().timeIntervalSince(fix.timestamp) }
+        let answer = policy.shouldStart(trigger, e)
         if trigger == .foreground {
             /* A foreground starts a burst only on POSITIVE evidence of travel.
                Opening the app in a café is not a journey, and before this
@@ -983,18 +1117,23 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
             startBurst(reason: why, fix: fix, motion: motion)
         case .refuse(let why):
             record("burst_refused", why, fix: fix, motion: motion)
+            /* A stale fix says nothing about where the phone is now, so it
+               is not a resting spot either. */
+            if why == "stale_fix" { return }
             /* The policy just called this phone at rest. That is a resting
                spot, so the departure geofence moves here. */
             armDeparture(from: fix, why: why)
         }
     }
 
-    private func evidence(fix: CLLocation?, motion: CollectorMotionSummary,
-                          requireFresh: Bool) -> CollectorBurstPolicy.Evidence {
-        let f = fix ?? manager.location
+    /// What the policy reads. Every fix must now be FRESH to speak for speed,
+    /// the one that woke us included — the cached fix a relaunch is handed is
+    /// an hour old as easily as a second (2026-12-01, 06:55 and 07:22).
+    private func evidence(fix: CLLocation?, motion: CollectorMotionSummary) -> CollectorBurstPolicy.Evidence {
+        let f = fix ?? freshestFix()
         return CollectorBurstPolicy.Evidence(
             now: Date(),
-            speed: validSpeed(f, requireFresh: requireFresh || fix == nil),
+            speed: validSpeed(f),
             insideAKnownPlace: f.map { insideAKnownPlace($0) } ?? false,
             /* A TIEBREAKER AND NOTHING MORE — the policy reads it last, and
                only for a phone whose valid speed already says it is at rest. */
@@ -1003,12 +1142,13 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
         )
     }
 
-    /// A VALID speed, or nil. -1 is "I do not know", never "stopped". The fix
-    /// that woke us is evidence whatever its age, exactly as before; a cached
-    /// fix we reached for must be fresh to speak for now.
-    private func validSpeed(_ fix: CLLocation?, requireFresh: Bool) -> CLLocationSpeed? {
+    /// A VALID speed, or nil. -1 is "I do not know", never "stopped". Any fix
+    /// must be fresh to speak for now — the one that woke us included, since
+    /// 2026-12-01 (it used to count whatever its age; see THE STALE WAKE in
+    /// CollectorBurstPolicy).
+    private func validSpeed(_ fix: CLLocation?) -> CLLocationSpeed? {
         guard let fix, fix.horizontalAccuracy >= 0, fix.speed >= 0 else { return nil }
-        if requireFresh, Date().timeIntervalSince(fix.timestamp) > policy.freshFix { return nil }
+        if Date().timeIntervalSince(fix.timestamp) > policy.freshFix { return nil }
         return fix.speed
     }
 
@@ -1031,7 +1171,7 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
             lastUpdateAt: burstLastLiveUpdate,
             stationarySince: burstStationarySince
         )
-        switch policy.review(running, evidence(fix: fix, motion: motion, requireFresh: true)) {
+        switch policy.review(running, evidence(fix: fix, motion: motion)) {
         case .keep:
             return
         case .end(let why):
@@ -1085,7 +1225,10 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
          * (`insufficiently_in_use` on iOS 18+) are how a device will say
          * whether this is what happened; the classic-API switch waits on them.
          */
-        beginBurst(reason: reason, session: CLBackgroundActivitySession(),
+        /* The layered service session FIRST, then the activity session, then
+           the stream. */
+        let service = makeBurstServiceSession()
+        beginBurst(reason: reason, session: CLBackgroundActivitySession(), service: service,
                    chainStartedAt: Date(), fix: fix, motion: motion)
     }
 
@@ -1101,15 +1244,18 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
      */
     private func restartBurst(reason: String, keepChain: Bool) {
         let chain = keepChain ? (burstChainStartedAt ?? Date()) : Date()
+        let service = makeBurstServiceSession()
         let replacement = CLBackgroundActivitySession()
         endBurst(reason: reason, armAtRest: false)
-        beginBurst(reason: "restart_" + reason, session: replacement, chainStartedAt: chain)
+        beginBurst(reason: "restart_" + reason, session: replacement, service: service, chainStartedAt: chain)
     }
 
-    private func beginBurst(reason: String, session: CLBackgroundActivitySession, chainStartedAt: Date,
+    private func beginBurst(reason: String, session: CLBackgroundActivitySession, service: AnyObject?,
+                            chainStartedAt: Date,
                             fix: CLLocation? = nil, motion: CollectorMotionSummary? = nil) {
         let generation = burst.begin(reason: reason, at: Date())
         burstSession = session
+        burstServiceSession = service
         burstChainStartedAt = chainStartedAt
         burstStationarySince = nil
         burstLastLiveUpdate = nil
@@ -1213,21 +1359,61 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
      * deprecated this spelling, but the new one is 18.0-only and the
      * deployment target is 17.0. The warning is the cost of the 17.0 floor.)
      */
+    /*
+     * ONLY A LOCATION IS LIVENESS (2026-12-01). An update with no location is
+     * iOS saying why it has nothing to give, and counting it as liveness is
+     * what told the server `already_running` with `age` 0 at three wakes
+     * across fifteen minutes of a burst that delivered nothing. Its
+     * diagnostics are still recorded. And it may not end a pause either: at
+     * 07:28:32 one did exactly that (`burst_resumed` with no fix) and kept a
+     * parked burst alive at Work.
+     */
     private func noteLiveUpdate(_ update: CLLocationUpdate, generation: Int) {
         guard generation == burst.generation, burst.running else { return }
+        if #available(iOS 18.0, *) { noteDiagnostics(update) }
+        guard let location = update.location else { return }
         let now = Date()
+        noteSeen(location)
         burst.noteUpdate(at: now)
         burstLastLiveUpdate = now
         if update.isStationary {
             if burstStationarySince == nil {
                 burstStationarySince = now
-                record("burst_paused", "stationary", fix: update.location)
+                record("burst_paused", "stationary", fix: location)
             }
         } else if burstStationarySince != nil {
             burstStationarySince = nil
-            record("burst_resumed", nil, fix: update.location)
+            record("burst_resumed", nil, fix: location)
         }
-        if #available(iOS 18.0, *) { noteDiagnostics(update) }
+    }
+
+    /// Remembers the newest valid fix this process has seen, from any source.
+    private func noteSeen(_ location: CLLocation) {
+        guard location.horizontalAccuracy >= 0 else { return }
+        if let seen = lastSeenFix, seen.timestamp >= location.timestamp { return }
+        lastSeenFix = location
+    }
+
+    /// The newest fix we hold: the stream's, the spine's, or the manager's cache.
+    private func freshestFix() -> CLLocation? {
+        switch (lastSeenFix, manager.location) {
+        case let (a?, b?): return a.timestamp >= b.timestamp ? a : b
+        case let (a?, nil): return a
+        case let (nil, b): return b
+        }
+    }
+
+    /// The policy's verdict on a `satisfied` edge for one of casa's places.
+    private func arrivalVerdict(for placeId: String) -> CollectorBurstPolicy.Arrival {
+        guard let place = CollectorStore.shared.places().first(where: { $0.id == placeId }) else { return .honour }
+        let edgeFix = freshestFix().map { f in
+            CollectorBurstPolicy.EdgeFix(
+                age: Date().timeIntervalSince(f.timestamp),
+                accuracy: f.horizontalAccuracy,
+                speed: f.speed >= 0 ? f.speed : nil,
+                distance: f.distance(from: CLLocation(latitude: place.lat, longitude: place.lon)))
+        }
+        return policy.arrival(placeRadius: place.radius, fix: edgeFix)
     }
 
     /*
@@ -1325,7 +1511,7 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
     /// whatever fix we already hold. Deliberately conservative: an absent or
     /// stale fix answers "no".
     private func travellingNow() -> Bool {
-        guard let fix = manager.location, Date().timeIntervalSince(fix.timestamp) <= 120 else { return false }
+        guard let fix = freshestFix(), Date().timeIntervalSince(fix.timestamp) <= 120 else { return false }
         return cadence.travelling(speed: fix.speed >= 0 ? fix.speed : nil)
     }
 
@@ -1333,7 +1519,7 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
     /// when the reason means the phone is at rest — re-arms the departure
     /// geofence where it stopped.
     private func endBurst(reason: String, armAtRest: Bool = true) {
-        guard burst.running || burstTask != nil || burstSession != nil else { return }
+        guard burst.running || burstTask != nil || burstSession != nil || burstServiceSession != nil else { return }
         let id = currentBurstId
         let age = burst.startedAt.map { Int(Date().timeIntervalSince($0)) }
         NSLog("%@", "casa collector: burst \(burst.generation) ended (\(reason))")
@@ -1344,6 +1530,8 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
         burstTask = nil
         burstSession?.invalidate()
         burstSession = nil
+        if #available(iOS 18.0, *), let s = burstServiceSession as? CLServiceSession { s.invalidate() }
+        burstServiceSession = nil
         burstStationarySince = nil
         burstLastLiveUpdate = nil
         burstChainStartedAt = nil
@@ -1412,7 +1600,7 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
             record("departure_unarmed", "no_monitor", fix: fix)
             return
         }
-        guard let f = fix ?? manager.location, f.horizontalAccuracy >= 0,
+        guard let f = fix ?? freshestFix(), f.horizontalAccuracy >= 0,
               Date().timeIntervalSince(f.timestamp) <= 300
         else {
             /* Nothing recent enough to anchor at. Ask for one fix; the answer
