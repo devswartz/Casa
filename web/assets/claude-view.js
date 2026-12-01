@@ -381,76 +381,239 @@ export function usageLine(u, now = Date.now()) {
 // ------------------------------------------------------------------- pages ---
 const runnerOf = (ov, id) => (ov?.runners || []).find((r) => r.id === id) || null;
 
-export function sessionRowHtml(s, ov, now = Date.now()) {
-  const r = runnerOf(ov, s.runner);
-  return `<button class="crow ${esc(s.status)}" data-sid="${esc(s.id)}" type="button">
-    <span class="crow-t"><b>${esc(s.title)}</b>${badge(s.status, !!r?.online)}</span>
-    <span class="crow-s">${esc(s.machine)} · ${esc(s.account)}${s.model ? ` · ${esc(s.model)}` : ''} · ${esc(ago(s.last_activity, now))}${s.pending ? ` · <em>${s.pending} waiting</em>` : ''}</span>
-  </button>`;
+/** Mirrors runner/src/external.mjs: a transcript written this recently may still have a writer. */
+export const LIVE_MS = 2 * 60_000;
+
+/**
+ * What a machine is called: the name its runner reports ("HomeLab", "Work PC").
+ * Before a runner has said hello since casa started, the newest session row's
+ * stored name stands in; the runner's id is the last resort.
+ */
+export function machineName(r, ov) {
+  if (r?.machine) return r.machine;
+  const s = (ov?.sessions || []).find((x) => x.runner === r?.id && x.machine);
+  return s?.machine || r?.id || '';
+}
+const machineOf = (ov, runnerId, fallback) => {
+  const r = runnerOf(ov, runnerId);
+  return r ? machineName(r, ov) : fallback || runnerId || '';
+};
+
+/** The runner project a directory sits in: the longest path that contains it. */
+export function projectFor(projects, cwd) {
+  const norm = (p) => {
+    const x = String(p ?? '').replace(/\\/g, '/').replace(/\/+$/, '');
+    return /^[a-z]:/i.test(x) ? x.toLowerCase() : x; // Windows paths compare without case
+  };
+  const c = norm(cwd);
+  if (!c) return null;
+  let best = null;
+  for (const p of projects || []) {
+    const q = norm(p.path);
+    if ((c === q || c.startsWith(`${q}/`)) && (!best || q.length > norm(best.path).length)) best = p;
+  }
+  return best;
+}
+
+/**
+ * A session found on a machine (not started by casa):
+ *   live       a pid still runs it, or its transcript moved in the last 2 min.
+ *              Watch only — never a second writer.
+ *   offline    its machine is not connected, so nothing can be sent.
+ *   resumable  sending a message continues it here (the runner re-checks).
+ */
+export function extState(x, online = true, now = Date.now()) {
+  if (x?.live || (typeof x?.last === 'number' && now - x.last < LIVE_MS)) return 'live';
+  if (!online) return 'offline';
+  return 'resumable';
+}
+
+/**
+ * casa's own sessions and the ones found on each machine, as one list, newest
+ * first. A session casa has taken over is casa's (the runner already leaves
+ * owned ids out; the id check here covers a list fetched before the take-over).
+ */
+export function mergeSessions(ov, ext = {}, now = Date.now()) {
+  const items = (ov?.sessions || []).map((s) => ({
+    kind: 'casa', id: s.id, runner: s.runner, title: s.title, project: s.project,
+    last: s.last_activity || s.created_at || 0, status: s.status, pending: s.pending || 0,
+  }));
+  const seen = new Set(items.map((i) => i.id));
+  for (const r of ov?.runners || []) {
+    for (const x of ext[r.id]?.sessions || []) {
+      if (!x?.id || seen.has(x.id)) continue;
+      seen.add(x.id);
+      items.push({
+        kind: 'ext', id: x.id, runner: r.id, title: x.title, cwd: x.cwd || '',
+        project: projectFor(r.projects, x.cwd)?.name || base(x.cwd) || '',
+        last: x.last || 0, state: extState(x, !!r.online, now), why: x.why || null,
+      });
+    }
+  }
+  return items.sort((a, b) => b.last - a.last || (a.id < b.id ? -1 : 1));
+}
+
+export const FILTERS = [['all', 'All'], ['casa', 'Started in casa']];
+export const applyFilter = (items, filter) => (filter === 'casa' ? items.filter((i) => i.kind === 'casa') : items);
+
+const BUCKETS = [['today', 'Today'], ['yesterday', 'Yesterday'], ['week', 'Earlier this week'], ['older', 'Older']];
+export function bucketOf(ms, now = Date.now()) {
+  const d = new Date(now);
+  d.setHours(0, 0, 0, 0);
+  const t = d.getTime();
+  if (ms >= t) return 'today';
+  if (ms >= t - 86_400_000) return 'yesterday';
+  if (ms >= t - 6 * 86_400_000) return 'week';
+  return 'older';
+}
+
+/**
+ * The time on a row, read with its group header: relative today ("4m ago"),
+ * the clock under Yesterday, the weekday this week, the date before that.
+ */
+export function whenLabel(ms, now = Date.now()) {
+  const b = bucketOf(ms, now);
+  if (b === 'today') return ago(ms, now);
+  const d = new Date(ms);
+  const t = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  if (b === 'yesterday') return t;
+  if (b === 'week') return `${d.toLocaleDateString([], { weekday: 'short' })} ${t}`;
+  return d.toLocaleDateString([], { month: 'short', day: 'numeric' });
+}
+
+/** Quiet states carry no badge in the list: only what needs a look does. */
+const QUIET = new Set(['idle', 'done']);
+
+export function itemRowHtml(it, ov, now = Date.now(), multi = false) {
+  const r = runnerOf(ov, it.runner);
+  const where = multi ? `<span>${esc(machineOf(ov, it.runner))}</span>` : '';
+  const when = `<span>${esc(whenLabel(it.last, now))}</span>`;
+  const proj = it.project ? `<span class="cproj">${esc(it.project)}</span>` : '';
+  if (it.kind === 'ext') {
+    const tag = it.state === 'live' ? '<span class="cbadge run" title="Running in a terminal">In terminal</span>' : '';
+    return `<button class="crow ext ${it.state}" data-ext-open="${esc(it.runner)}/${esc(it.id)}" type="button">
+    <span class="crow-t"><b>${esc(it.title)}</b>${tag}</span>
+    <span class="crow-s"><i class="corg" title="Started in a terminal">${svg('terminal')}</i>${proj}${where}${when}</span></button>`;
+  }
+  const b = QUIET.has(it.status) ? '' : badge(it.status, !!r?.online);
+  return `<button class="crow ${esc(it.status)}" data-sid="${esc(it.id)}" type="button">
+    <span class="crow-t"><b>${esc(it.title)}</b>${b}</span>
+    <span class="crow-s">${proj}${where}${when}${it.pending ? `<em>${it.pending} waiting</em>` : ''}</span></button>`;
 }
 
 /**
  * A collapsible group on the list page. The header is a real <button>, so a tap,
  * Enter or Space toggles it; `aria-expanded` and the chevron show the state.
- * `load` makes the header fetch first (Elsewhere, before its first open).
  */
-export function groupHtml({ key, icon, title, note = '', body = '', open = true, cls = '', load = null }) {
-  const act = load ? `data-ext="${esc(load)}"` : `data-group="${esc(key)}"`;
-  return `<section class="cgroup${cls ? ` ${cls}` : ''}${open ? '' : ' shut'}"><h3><button class="cgh" type="button" ${act} aria-expanded="${open}">${svg(icon)}${title}<s>${note}</s><i class="cchev">${svg('chevron_right')}</i></button></h3><div class="cgb"${open ? '' : ' hidden'}>${body}</div></section>`;
+export function groupHtml({ key, icon = null, title, note = '', body = '', open = true, cls = '' }) {
+  return `<section class="cgroup${cls ? ` ${cls}` : ''}${open ? '' : ' shut'}"><h3><button class="cgh" type="button" data-group="${esc(key)}" aria-expanded="${open}">${icon ? svg(icon) : ''}${title}<s>${note}</s><i class="cchev">${svg('chevron_right')}</i></button></h3><div class="cgb"${open ? '' : ' hidden'}>${body}</div></section>`;
 }
 
-/** `closed[key]` = the viewer collapsed that group; app.js keeps it across the 20 s refresh. */
-export function listHtml(ov, ext = {}, now = Date.now(), closed = {}) {
+// --- the connection indicator ---
+/** on = connected, bad = connected but refusing work, or being refused; off = not connected. */
+export function runnerState(r, ov) {
+  if (r.fault) return 'bad';
+  if (r.online) return 'on';
+  return (ov?.rejected || []).some((x) => x.claimed === r.id) ? 'bad' : 'off';
+}
+const STATE_WORD = { on: 'Online', off: 'Offline', bad: 'Needs a look' };
+
+function clock(ms, now) {
+  const d = new Date(ms);
+  const t = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  return new Date(now).toDateString() === d.toDateString() ? t : `${d.toLocaleDateString([], { month: 'short', day: 'numeric' })}, ${t}`;
+}
+
+/** The newest thing that went wrong with this runner, or null. */
+export function lastError(r, ov, ext = {}, now = Date.now()) {
+  if (r.fault) return `${r.fault.code}: ${r.fault.detail}`;
+  const rej = (ov?.rejected || []).find((x) => x.claimed === r.id);
+  if (rej) return `Refused a connection: ${rej.reason} · ${ago(rej.at, now)}`;
+  if (ext[r.id]?.error) return `Could not list its terminal sessions: ${ext[r.id].error}`;
+  return null;
+}
+
+export function popoverHtml(r, ov, ext = {}, now = Date.now()) {
+  const st = runnerState(r, ov);
+  const status = r.online
+    ? `Online since ${clock(r.since || now, now)}`
+    : r.last_seen ? `Offline · last seen ${ago(r.last_seen, now)}` : 'Offline · not seen since casa started';
+  const rows = [
+    ['Account', esc(r.account)],
+    ['Projects', (r.projects || []).length ? r.projects.map((p) => esc(p.name)).join(', ') : '—'],
+  ];
+  if (usageLine(r.usage, now)) rows.push(['Usage', usageLine(r.usage, now)]);
+  const err = lastError(r, ov, ext, now);
+  rows.push(['Last error', err ? `<span class="cerr">${esc(err)}</span>` : 'None']);
+  return `<div class="cpop" role="dialog" aria-label="${esc(machineName(r, ov))}">
+    <div class="cpop-h ${st}"><i></i><b>${esc(machineName(r, ov))}</b><s>${esc(status)}</s></div>
+    <dl>${rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('')}</dl></div>`;
+}
+
+/** One dot + name per runner; `open` is the runner id whose popover shows. */
+export function indicatorHtml(ov, open = null, ext = {}, now = Date.now()) {
+  const rs = ov?.runners || [];
+  if (!rs.length) return '';
+  const shown = rs.find((r) => r.id === open);
+  return `<span class="cind">${rs.map((r) => {
+    const st = runnerState(r, ov);
+    return `<button type="button" class="cdot ${st}" data-runner="${esc(r.id)}" aria-expanded="${r.id === open}" aria-label="${esc(machineName(r, ov))}: ${STATE_WORD[st]}"><i></i>${esc(machineName(r, ov))}</button>`;
+  }).join('')}${shown ? popoverHtml(shown, ov, ext, now) : ''}</span>`;
+}
+
+/**
+ * The list page. `closed[key]` = the viewer collapsed that group; `ui` holds
+ * the filter ('all' | 'casa') and the open popover. app.js keeps all three
+ * across repaints. `ui.tools` is markup for the header's right side, before
+ * the machines (the Usage button, which usage-view owns).
+ */
+export function listHtml(ov, ext = {}, now = Date.now(), closed = {}, ui = {}) {
   if (!ov) return '<p class="empty">loading…</p>';
+  const filter = ui.filter === 'casa' ? 'casa' : 'all';
+  const runners = ov.runners || [];
   const sessions = ov.sessions || [];
   const waiting = sessions.filter((s) => s.status === 'waiting').length;
   const running = sessions.filter((s) => ['running', 'starting'].includes(s.status)).length;
-  const faulted = (ov.runners || []).filter((r) => r.fault).length + sessions.filter((s) => s.status === 'fault').length;
-  const offline = (ov.runners || []).filter((r) => !r.online).length;
+  const faulted = runners.filter((r) => r.fault).length + sessions.filter((s) => s.status === 'fault').length;
+  const offline = runners.filter((r) => !r.online).length;
   const head = faulted ? ['bad', `${faulted} billing-guard fault${faulted === 1 ? '' : 's'}`]
-    : waiting ? ['warn', `${waiting} waiting for you`]
+    : waiting ? ['warn', `${waiting} waiting`, ' for you']
     : running ? ['ok', `${running} running`]
-    : offline === (ov.runners || []).length ? ['bad', 'No runner is online']
+    : !runners.length ? ['bad', 'No runners configured']
+    : offline === runners.length ? ['bad', 'No machine is online']
     : ['ok', 'Ready'];
 
-  const runners = (ov.runners || []).map((r) => `<div class="crun ${r.fault ? 'bad' : r.online ? 'ok' : 'idle'}"><i class="pdot"></i>
-    <span><b>${esc(r.machine || r.id)}</b><s>${esc(r.account)}${r.online ? '' : ` · offline${r.last_seen ? ` since ${esc(ago(r.last_seen, now))}` : ''}`}</s>
-    ${usageLine(r.usage, now) ? `<s class="cuse">${usageLine(r.usage, now)}</s>` : ''}
-    ${r.fault ? `<em>${esc(r.fault.code)}: ${esc(r.fault.detail)}</em>` : ''}</span></div>`).join('');
-
   const warn = [];
-  for (const x of ov.rejected || []) warn.push(`Refused a runner${x.claimed ? ` claiming to be <b>${esc(x.claimed)}</b>` : ''}: ${esc(x.reason)} · ${esc(ago(x.at, now))}`);
+  // A refusal that names a configured runner lives in that runner's popover.
+  for (const x of ov.rejected || []) if (!runners.some((r) => r.id === x.claimed)) warn.push(`Refused a runner${x.claimed ? ` claiming to be <b>${esc(x.claimed)}</b>` : ''}: ${esc(x.reason)} · ${esc(ago(x.at, now))}`);
   if (ov.push && !ov.push.configured) warn.push('Push is not configured, so you will not be told when a session needs you.');
   if (ov.push?.last_error) warn.push(`Last push failed: ${esc(ov.push.last_error)}`);
   if (ov.files === false) warn.push('CASA_SIGNING_SECRET is unset, so images and files cannot be shown.');
 
-  const groups = new Map();
-  for (const s of sessions) {
-    if (!groups.has(s.project)) groups.set(s.project, []);
-    groups.get(s.project).push(s);
+  const multi = runners.length > 1;
+  const items = applyFilter(mergeSessions(ov, ext, now), filter);
+  const buckets = new Map();
+  for (const it of items) {
+    const b = bucketOf(it.last, now);
+    if (!buckets.has(b)) buckets.set(b, []);
+    buckets.get(b).push(it);
   }
-  const grouped = [...groups.entries()].map(([p, list]) => groupHtml({
-    key: `p:${p}`, icon: 'deployed_code', title: esc(p), note: list.length, open: !closed[`p:${p}`],
-    body: list.map((s) => sessionRowHtml(s, ov, now)).join(''),
+  const body = BUCKETS.filter(([k]) => buckets.has(k)).map(([k, label]) => groupHtml({
+    key: `t:${k}`, title: label, note: buckets.get(k).length, open: !closed[`t:${k}`],
+    body: buckets.get(k).map((it) => itemRowHtml(it, ov, now, multi)).join(''),
   })).join('');
 
-  const extHtml = (ov.runners || []).filter((r) => r.online).map((r) => {
-    const x = ext[r.id];
-    const g = { key: `ext:${r.id}`, icon: 'terminal', title: `Elsewhere on ${esc(r.machine || r.id)}`, note: 'read-only', cls: 'ext' };
-    if (!x) return groupHtml({ ...g, open: false, load: r.id });
-    if (x.error) return groupHtml({ ...g, open: !closed[g.key], body: `<p class="cline bad">${esc(x.error)}</p>` });
-    if (x.loading) return groupHtml({ ...g, body: '<p class="empty">looking…</p>' });
-    return groupHtml({ ...g, open: !closed[g.key], body: x.sessions.length ? x.sessions.map((s) =>
-      `<button class="crow ext" data-ext-open="${esc(r.id)}/${esc(s.id)}" data-cwd="${esc(s.cwd || '')}" type="button"><span class="crow-t"><b>${esc(s.title)}</b>${s.live ? '<span class="cbadge run">Live elsewhere</span>' : '<span class="cbadge idle">Not controllable</span>'}</span>
-      <span class="crow-s">${esc(s.cwd || '')} · ${esc(ago(s.last, now))}${s.where ? ` · ${esc(s.where)}` : ''}</span></button>`).join('') : '<p class="empty">None.</p>' });
-  }).join('');
+  const looking = filter === 'all' ? runners.filter((r) => r.online && !ext[r.id]?.sessions && !ext[r.id]?.error).map((r) => machineName(r, ov)) : [];
+  const empty = filter === 'casa' ? 'No sessions started in casa yet.' : looking.length ? '' : 'No sessions yet.';
 
-  return `<div class="labhd ${head[0]}"><i></i><b>${esc(head[1])}</b><s>Claude Code</s></div>
-    <div class="cruns">${runners || '<p class="empty">No runners configured.</p>'}</div>
+  return `<div class="labhd chd ${head[0]}"><i></i><b>${esc(head[1])}${head[2] ? `<span class="cfull">${head[2]}</span>` : ''}</b>${ui.tools ? `<span class="ctools">${ui.tools}</span>` : ''}${indicatorHtml(ov, ui.pop, ext, now)}</div>
     ${warn.map((w) => `<div class="cwarn">${w}</div>`).join('')}
-    <button class="cnew" data-new type="button"${(ov.runners || []).some((r) => r.online && !r.fault) ? '' : ' disabled'}>${svg('add')}New session</button>
-    ${grouped || '<p class="empty">No sessions yet.</p>'}
-    ${extHtml}`;
+    <div class="cbar">
+      <button class="cnew" data-new type="button"${runners.some((r) => r.online && !r.fault) ? '' : ' disabled'}>${svg('add')}New session</button>
+      <div class="cseg" role="group" aria-label="Show">${FILTERS.map(([k, l]) => `<button type="button" data-filter="${k}" aria-pressed="${k === filter}">${l}</button>`).join('')}</div>
+    </div>
+    ${body || (empty ? `<p class="empty">${empty}</p>` : '')}
+    ${looking.length ? `<p class="cline">Looking for terminal sessions on ${esc(looking.join(' and '))}…</p>` : ''}`;
 }
 
 export function newHtml(ov, form = {}) {
@@ -460,14 +623,14 @@ export function newHtml(ov, form = {}) {
   const project = form.project && r.projects.some((p) => p.name === form.project) ? form.project : r.projects[0]?.name;
   return `<div class="chead"><button class="back" data-back type="button" aria-label="Back to sessions">${svg('chevron_left')}<span>Sessions</span></button><b>New session</b></div>
     <form class="cform" data-form="new">
-      ${runners.length > 1 ? `<label>Machine<select name="runner">${runners.map((x) => `<option value="${esc(x.id)}"${x.id === r.id ? ' selected' : ''}>${esc(x.machine)} · ${esc(x.account)}</option>`).join('')}</select></label>` : `<input type="hidden" name="runner" value="${esc(r.id)}">`}
+      ${runners.length > 1 ? `<label>Machine<select name="runner">${runners.map((x) => `<option value="${esc(x.id)}"${x.id === r.id ? ' selected' : ''}>${esc(machineName(x, ov))}</option>`).join('')}</select></label>` : `<input type="hidden" name="runner" value="${esc(r.id)}">`}
       <div class="cfl">Project</div>
       <div class="cchips">${r.projects.map((p) => `<label class="cchip"><input type="radio" name="project" value="${esc(p.name)}"${p.name === project ? ' checked' : ''}><span><b>${esc(p.name)}</b><s>${esc(p.path)}</s></span></label>`).join('')}</div>
       <div class="cpair">
         <label>Model<select name="model"><option value="">Default</option>${(r.models || []).filter((m) => m.value !== 'default').map((m) => `<option value="${esc(m.value)}"${m.value === form.model ? ' selected' : ''}>${esc(m.label)}</option>`).join('')}</select></label>
         <label>Permissions<select name="mode">${MODES.map(([k, l]) => `<option value="${k}"${k === (form.mode || 'default') ? ' selected' : ''}>${l}</option>`).join('')}</select></label>
       </div>
-      <p class="cfoot">${esc(r.machine)} · ${esc(r.account)} subscription</p>
+      <p class="cfoot">${esc(machineName(r, ov))} · ${esc(r.account)} subscription</p>
     </form>`;
 }
 
@@ -475,7 +638,7 @@ export function sessionHeadHtml(s, ov, online) {
   const r = runnerOf(ov, s.runner);
   const models = r?.models || [];
   return `<div class="chead"><button class="back" data-back type="button" aria-label="Back to sessions">${svg('chevron_left')}<span>Sessions</span></button>
-      <span class="chead-t"><b data-rename>${esc(s.title)}</b><s>${esc(s.project)} · ${esc(s.machine)} · ${esc(s.account)}</s></span>${badge(s.status, online)}</div>
+      <span class="chead-t"><b data-rename>${esc(s.title)}</b><s>${esc(s.project)} · ${esc(machineOf(ov, s.runner, s.machine))}</s></span>${badge(s.status, online)}</div>
     <div class="cctl">
       <select data-ctl="mode" aria-label="Permission mode">${MODES.map(([k, l]) => `<option value="${k}"${k === s.mode ? ' selected' : ''}>${l}</option>`).join('')}</select>
       <select data-ctl="model" aria-label="Model"${online ? '' : ' disabled'}><option value="">${esc(s.model || 'Default model')}</option>${models.filter((m) => m.value !== 'default' && m.value !== s.model).map((m) => `<option value="${esc(m.value)}">${esc(m.label)}</option>`).join('')}</select>
@@ -483,33 +646,51 @@ export function sessionHeadHtml(s, ov, online) {
     </div>
     ${s.status === 'fault' ? `<div class="cfault"><b>Stopped by the billing guard</b><p>${esc(s.fault || '')}</p></div>` : ''}
     ${usageLine(r?.usage) ? `<div class="cline meta">${usageLine(r.usage)}</div>` : ''}
-    ${!online ? `<div class="cwarn">${esc(s.machine)} is offline. The history is here; nothing can be sent until it is back.</div>` : ''}`;
+    ${!online ? `<div class="cwarn">${esc(machineOf(ov, s.runner, s.machine))} is offline. The history is here; nothing can be sent until it is back.</div>` : ''}`;
 }
 
-export function composerHtml({ online, status, draft = {}, commands = [], slash = null } = {}) {
+/**
+ * `notice`: one quiet line above the input (a terminal session about to be
+ * continued). `lock`: the input is off, and this line says why (watch-only).
+ */
+export function composerHtml({ online, status, draft = {}, commands = [], slash = null, notice = null, lock = null } = {}) {
   const busy = ['running', 'starting', 'waiting'].includes(status);
-  const blocked = !online || status === 'fault';
+  const blocked = !online || status === 'fault' || !!lock;
   const chips = [...(draft.images || []).map((im, n) => `<span class="chipf img" data-rm-img="${n}"><img src="${esc(im.preview)}" alt="">${svg('close')}</span>`),
     ...(draft.files || []).map((f, n) => `<span class="chipf" data-rm-file="${n}">${svg('attach_file')}${esc(f.name)}${svg('close')}</span>`)].join('');
   const menu = slash != null ? commands.filter((c) => c.name.toLowerCase().startsWith(slash.toLowerCase())).slice(0, 8) : [];
   return `<div class="ccomp${blocked ? ' off' : ''}">
     ${menu.length ? `<div class="cslash">${menu.map((c) => `<button type="button" data-cmd="${esc(c.name)}"><b>/${esc(c.name)}</b><s>${esc(c.description)}</s></button>`).join('')}</div>` : ''}
+    ${lock ? `<p class="cnote lock">${svg('visibility')}<span>${esc(lock)}</span></p>` : notice ? `<p class="cnote">${svg('terminal')}<span>${esc(notice)}</span></p>` : ''}
     ${chips ? `<div class="cchipsrow">${chips}</div>` : ''}
     <div class="crowin">
       <label class="cattach${blocked ? ' off' : ''}">${svg('attach_file')}<input type="file" multiple data-attach${blocked ? ' disabled' : ''}></label>
-      <textarea rows="1" data-input placeholder="${blocked ? (status === 'fault' ? 'Start a new session' : 'Offline') : busy ? 'Queue a follow-up…' : 'Reply to Claude…'}"${blocked ? ' disabled' : ''}>${esc(draft.text || '')}</textarea>
+      <textarea rows="1" data-input placeholder="${blocked ? (status === 'fault' ? 'Start a new session' : lock && online ? 'Watch only' : 'Offline') : busy ? 'Queue a follow-up…' : 'Reply to Claude…'}"${blocked ? ' disabled' : ''}>${esc(draft.text || '')}</textarea>
       ${busy && !blocked ? `<button type="button" class="cstop" data-stop aria-label="Interrupt">${svg('stop')}</button>` : ''}
       <button type="button" class="csend" data-send aria-label="Send"${blocked ? ' disabled' : ''}>${svg('arrow_upward')}</button>
     </div>
   </div>`;
 }
 
-export function extHtml(runner, id, x) {
-  const head = `<div class="chead"><button class="back" data-back type="button" aria-label="Back to sessions">${svg('chevron_left')}<span>Sessions</span></button><span class="chead-t"><b>Not started here</b><s>${esc(runner)} · read-only</s></span></div>`;
-  if (!x) return `${head}<p class="empty">loading…</p>`;
-  if (x.error) return `${head}<div class="cwarn">${esc(x.error)}</div>`;
-  const take = x.live
-    ? `<div class="cwarn">This session may still be live elsewhere (${esc(x.why || 'recent activity')}). It can only be watched, not taken over.</div>`
-    : '<button class="cnew" data-takeover type="button">Take over this session</button>';
-  return `${head}${take}<div class="clog">${logHtml((x.events || []).map((e, n) => ({ seq: n + 1, e })))}</div>`;
+/** A session found on a machine, as the page shows it: before its read, failed, live, offline or resumable. */
+export function extViewState(x, online = true) {
+  if (!x) return 'loading';
+  if (x.error) return 'error';
+  if (x.live) return 'live';
+  return online ? 'resumable' : 'offline';
+}
+
+/** What the composer says and allows for each of those. Fails closed until the read is in. */
+export function extComposer(state, machine, x = null) {
+  if (state === 'resumable') return { notice: 'Continuing a session started in the terminal' };
+  if (state === 'live') return { lock: `Still running in a terminal on ${machine}, so this is watch-only. Reply there, or here once it stops.` };
+  if (state === 'offline') return { lock: `${machine} is offline. Nothing can be sent until it is back.` };
+  if (state === 'error') return { lock: `Could not read it: ${x?.error || 'unknown error'}` };
+  return { lock: 'Checking whether it is still running…' };
+}
+
+export function extHeadHtml({ runner, item = null, state, ov }) {
+  const sub = [item?.project, machineOf(ov, runner)].filter(Boolean).map(esc).join(' · ');
+  const tag = state === 'live' ? '<span class="cbadge run">In terminal</span>' : state === 'offline' ? '<span class="cbadge off">Offline</span>' : '';
+  return `<div class="chead"><button class="back" data-back type="button" aria-label="Back to sessions">${svg('chevron_left')}<span>Sessions</span></button><span class="chead-t"><b>${esc(item?.title || 'Terminal session')}</b><s>${sub}</s></span>${tag}</div>`;
 }

@@ -9,7 +9,9 @@ import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  askHtml, badge, buildLog, composerHtml, diffHtml, diffLines, listHtml, logHtml, md, mediaHtml, sessionHeadHtml, usageLine,
+  LIVE_MS, applyFilter, askHtml, badge, bucketOf, buildLog, composerHtml, diffHtml, diffLines, extComposer, extHeadHtml, extState,
+  extViewState, indicatorHtml, listHtml, logHtml, machineName, md, mediaHtml, mergeSessions, newHtml, popoverHtml, runnerState,
+  sessionHeadHtml, usageLine, whenLabel,
 } from '../web/assets/claude-view.js';
 
 const ev = (list) => list.map((e, i) => ({ seq: i + 1, ts: 0, e }));
@@ -139,54 +141,187 @@ test('approval cards: a tool, a question with its options, a plan', () => {
   assert.match(plan, /Keep planning/);
 });
 
-test('the list: grouped by project, waiting first in the verdict, offline badge, refusals shown', () => {
-  const ov = {
-    runners: [{ id: 'ct105', account: 'personal', machine: 'CT105', online: false, last_seen: Date.now() - 600_000, projects: [], usage: null }],
-    sessions: [
-      { id: 'a', runner: 'ct105', project: 'home', title: 'One', status: 'waiting', machine: 'CT105', account: 'personal', last_activity: Date.now(), pending: 1 },
-      { id: 'b', runner: 'ct105', project: 'thymble', title: 'Two', status: 'idle', machine: 'CT105', account: 'personal', last_activity: Date.now() },
-    ],
-    rejected: [{ at: Date.now(), claimed: 'ghost', reason: 'unknown runner' }],
-    push: { configured: false },
-  };
-  const html = listHtml(ov);
-  assert.match(html, /1 waiting for you/);
-  assert.match(html, /home<s>1/);
-  assert.match(html, /thymble<s>1/);
-  assert.equal((html.match(/cbadge off">Offline/g) || []).length, 2);
-  assert.match(html, /claiming to be <b>ghost<\/b>/);
-  assert.match(html, /Push is not configured/);
-  assert.match(html, /data-new type="button" disabled/, 'no online runner, no new session');
+const NOW = new Date(2026, 11, 1, 15, 0).getTime(); // 3 PM local, so "today" and "yesterday" are fixed
+const HL = { id: 'ct105', account: 'personal', machine: 'HomeLab', online: true, since: NOW - 3600_000,
+  projects: [{ name: 'home', path: '/home/agent' }, { name: 'thymble', path: '/home/agent/thymble' }], usage: null };
+const WP = { id: 'workpc', account: 'work', machine: 'Work PC', online: false, last_seen: NOW - 600_000,
+  projects: [{ name: 'site', path: 'C:\\Users\\dev\\site' }], usage: null };
+const casaRow = (o) => ({ runner: 'ct105', project: 'home', status: 'idle', machine: 'CT105', account: 'personal', ...o });
+
+test('the list is ONE list: casa\'s sessions and the machines\' own, interleaved newest first', () => {
+  const ov = { runners: [HL, WP], sessions: [
+    casaRow({ id: 'c1', title: 'casa new', last_activity: NOW - 60_000 }),
+    casaRow({ id: 'c2', title: 'casa old', last_activity: NOW - 5 * 3600_000 }),
+  ] };
+  const ext = { ct105: { sessions: [
+    { id: 'e1', title: 'terminal newest', cwd: '/home/agent/thymble/app', last: NOW - 10_000, live: true },
+    { id: 'e2', title: 'terminal middle', cwd: '/home/agent', last: NOW - 3600_000, live: false },
+    { id: 'c1', title: 'a stale copy of a taken-over one', cwd: '/home/agent', last: NOW, live: false },
+  ] }, workpc: { sessions: [{ id: 'w1', title: 'work', cwd: 'c:/users/dev/site/src', last: NOW - 7200_000, live: false }] } };
+  const items = mergeSessions(ov, ext, NOW);
+  assert.deepEqual(items.map((i) => i.id), ['e1', 'c1', 'e2', 'w1', 'c2']);
+  assert.equal(items.filter((i) => i.id === 'c1').length, 1, 'casa owns a taken-over session; never listed twice');
+  assert.equal(items.find((i) => i.id === 'c1').kind, 'casa');
+  assert.equal(items.find((i) => i.id === 'e1').project, 'thymble', 'the deepest project wins');
+  assert.equal(items.find((i) => i.id === 'w1').project, 'site', 'Windows paths match without case or slash direction');
+  assert.deepEqual(applyFilter(items, 'casa').map((i) => i.id), ['c1', 'c2']);
+  assert.equal(applyFilter(items, 'all').length, 5);
+
+  const html = listHtml(ov, ext, NOW);
+  assert.ok(html.indexOf('terminal newest') < html.indexOf('casa new') && html.indexOf('casa new') < html.indexOf('terminal middle'));
+  assert.doesNotMatch(html, /Elsewhere on/);
+  assert.match(html, /data-group="t:today" aria-expanded="true">Today<s>5/);
+  assert.match(html, /data-filter="all" aria-pressed="true">All/);
+  const casaOnly = listHtml(ov, ext, NOW, {}, { filter: 'casa' });
+  assert.match(casaOnly, /data-filter="casa" aria-pressed="true">Started in casa/);
+  assert.doesNotMatch(casaOnly, /terminal newest/);
+});
+
+test('live vs resumable: a live pid or a write in the last 2 min is watch-only; else resumable if its machine is up', () => {
+  assert.equal(LIVE_MS, 120_000, 'the same window as the runner');
+  assert.equal(extState({ live: true, last: NOW - 86_400_000 }, true, NOW), 'live', 'a running pid, however quiet');
+  assert.equal(extState({ live: false, last: NOW - 90_000 }, true, NOW), 'live', 'written 90 s ago: still live here even if the snapshot said not');
+  assert.equal(extState({ live: false, last: NOW - 3 * 60_000 }, true, NOW), 'resumable');
+  assert.equal(extState({ live: false, last: NOW - 3 * 60_000 }, false, NOW), 'offline');
+  assert.equal(extState({ live: true }, false, NOW), 'live', 'live wins over offline: it is still someone else\'s');
+
+  // The session page fails closed until the runner has answered.
+  assert.equal(extViewState(null, true), 'loading');
+  assert.equal(extViewState({ error: 'boom' }, true), 'error');
+  assert.equal(extViewState({ live: true, events: [] }, true), 'live');
+  assert.equal(extViewState({ live: false, events: [] }, false), 'offline');
+  assert.equal(extViewState({ live: false, events: [] }, true), 'resumable');
+  for (const st of ['loading', 'error', 'live', 'offline']) {
+    const c = extComposer(st, 'HomeLab', { error: 'boom' });
+    assert.ok(c.lock && !c.notice, `${st} locks the composer`);
+    const html = composerHtml({ online: st !== 'offline', status: 'idle', ...c });
+    assert.match(html, /<textarea[^>]* disabled>/);
+    assert.match(html, /csend" data-send aria-label="Send" disabled/);
+    assert.match(html, /class="cnote lock"/);
+  }
+  assert.match(extComposer('live', 'HomeLab').lock, /running in a terminal on HomeLab.*watch-only/);
+  const go = extComposer('resumable', 'HomeLab');
+  assert.equal(go.lock, undefined);
+  assert.equal(go.notice, 'Continuing a session started in the terminal');
+  const open = composerHtml({ online: true, status: 'idle', ...go });
+  assert.doesNotMatch(open, / disabled/);
+  assert.match(open, /class="cnote"><svg[^]*Continuing a session started in the terminal/);
+
+  // The rows say the same thing.
+  const ov = { runners: [HL], sessions: [] };
+  const ext = { ct105: { sessions: [
+    { id: 'l', title: 'busy', cwd: '/home/agent', last: NOW - 20_000, live: false },
+    { id: 'r', title: 'quiet', cwd: '/home/agent', last: NOW - 3600_000, live: false },
+  ] } };
+  const html = listHtml(ov, ext, NOW);
+  assert.match(html, /class="crow ext live" data-ext-open="ct105\/l"[^]*In terminal/);
+  assert.match(html, /class="crow ext resumable" data-ext-open="ct105\/r"/);
+  assert.equal((html.match(/In terminal/g) || []).length, 1);
+  const head = extHeadHtml({ runner: 'ct105', item: mergeSessions(ov, ext, NOW)[0], state: 'live', ov });
+  assert.match(head, /<b>busy<\/b><s>home · HomeLab<\/s>.*In terminal/);
+});
+
+test('the indicator: a dot and a machine name per runner, its state, and a popover with the details', () => {
+  const ov = { runners: [HL, WP, { ...HL, id: 'x', machine: 'Broken', fault: { code: 'api_key_in_use', detail: 'apiKeySource=ANTHROPIC_API_KEY' } }],
+    sessions: [], rejected: [{ at: NOW - 60_000, claimed: 'workpc', reason: 'bad secret' }, { at: NOW, claimed: 'ghost', reason: 'unknown runner' }] };
+  assert.equal(runnerState(HL, ov), 'on');
+  assert.equal(runnerState(WP, { rejected: [] }), 'off');
+  assert.equal(runnerState(WP, ov), 'bad', 'offline AND being refused: something is wrong, not just off');
+  assert.equal(runnerState(ov.runners[2], ov), 'bad');
+  const ind = indicatorHtml(ov, null, {}, NOW);
+  assert.match(ind, /class="cdot on" data-runner="ct105" aria-expanded="false" aria-label="HomeLab: Online"><i><\/i>HomeLab</);
+  assert.match(ind, /class="cdot bad" data-runner="workpc"[^>]*><i><\/i>Work PC</);
+  assert.doesNotMatch(ind, /cpop/, 'closed until tapped');
+  assert.doesNotMatch(ind, /personal|work</, 'no account in the indicator itself');
+
+  const pop = indicatorHtml(ov, 'ct105', {}, NOW);
+  assert.match(pop, /data-runner="ct105" aria-expanded="true"/);
+  assert.match(pop, /Online since/);
+  assert.match(pop, /<dt>Account<\/dt><dd>personal<\/dd>/);
+  assert.match(pop, /<dt>Projects<\/dt><dd>home, thymble<\/dd>/);
+  assert.match(pop, /<dt>Last error<\/dt><dd>None<\/dd>/);
+  assert.match(popoverHtml(WP, ov, {}, NOW), /Offline · last seen 10m ago[^]*Refused a connection: bad secret/);
+  assert.match(popoverHtml(ov.runners[2], ov, {}, NOW), /api_key_in_use: apiKeySource=ANTHROPIC_API_KEY/);
+  assert.match(popoverHtml(HL, ov, { ct105: { error: 'runner ct105 did not answer external_list' } }, NOW), /Could not list its terminal sessions/);
+  assert.match(popoverHtml({ ...WP, last_seen: null }, { rejected: [] }, {}, NOW), /not seen since casa started/);
+
+  // The header's tool slot (Usage) sits right before the machines, never above New session.
+  const withTools = listHtml(ov, {}, NOW, {}, { tools: '<button data-usage>U</button>' });
+  assert.match(withTools, /<span class="ctools"><button data-usage>U<\/button><\/span><span class="cind">/);
+  assert.ok(withTools.indexOf('data-usage') < withTools.indexOf('class="cbar"'));
+  assert.doesNotMatch(listHtml(ov, {}, NOW), /ctools/);
+
+  // In the list: the old runner cards are gone, refusals for a known runner moved into its popover.
+  const list = listHtml(ov, {}, NOW);
+  assert.doesNotMatch(list, /class="crun/);
+  assert.match(list, /claiming to be <b>ghost<\/b>/);
+  assert.doesNotMatch(list, /claiming to be <b>workpc<\/b>/);
+});
+
+test('machine names everywhere: what the runner reports, never a stored id like CT105', () => {
+  const ov = { runners: [HL], sessions: [casaRow({ id: 'a', title: 'One', last_activity: NOW, mode: 'default', status: 'waiting', pending: 1 })] };
+  assert.equal(machineName(HL, ov), 'HomeLab');
+  assert.equal(machineName({ id: 'ct105', machine: null }, { sessions: [{ runner: 'ct105', machine: 'HomeLab' }] }), 'HomeLab', 'before its hello: the stored name');
+  const all = listHtml(ov, {}, NOW) + sessionHeadHtml(ov.sessions[0], ov, true) + sessionHeadHtml(ov.sessions[0], ov, false)
+    + newHtml({ runners: [HL, { ...WP, online: true }] });
+  assert.doesNotMatch(all, /CT105/);
+  assert.match(sessionHeadHtml(ov.sessions[0], ov, true), /<s>home · HomeLab<\/s>/);
+  assert.doesNotMatch(listHtml(ov, {}, NOW), /personal/, 'no account in the list');
+  assert.match(listHtml(ov, {}, NOW), /1 waiting<span class="cfull"> for you<\/span>/);
+});
+
+test('rows: title, project chip, time read with its group, a badge only when it needs a look', () => {
+  const ov = { runners: [HL], sessions: [
+    casaRow({ id: 'a', title: 'Quiet one', status: 'done', last_activity: NOW - 120_000 }),
+    casaRow({ id: 'b', title: 'Asks', status: 'waiting', pending: 2, last_activity: NOW - 60_000 }),
+    casaRow({ id: 'c', title: 'Last night', status: 'idle', last_activity: NOW - 20 * 3600_000 }),
+  ] };
+  const html = listHtml(ov, {}, NOW);
+  assert.match(html, /<b>Quiet one<\/b><\/span>/, 'done carries no badge');
+  assert.match(html, /<b>Asks<\/b><span class="cbadge wait">Waiting for you/);
+  assert.match(html, /<em>2 waiting<\/em>/);
+  assert.match(html, /<span class="cproj">home<\/span>/);
+  assert.doesNotMatch(html, /HomeLab<\/span><span>/, 'one machine: its name is not repeated on every row');
+  assert.match(html, /data-group="t:yesterday"/);
+  assert.equal(bucketOf(NOW - 60_000, NOW), 'today');
+  assert.equal(bucketOf(NOW - 20 * 3600_000, NOW), 'yesterday');
+  assert.equal(bucketOf(NOW - 3 * 86_400_000, NOW), 'week');
+  assert.equal(bucketOf(NOW - 30 * 86_400_000, NOW), 'older');
+  assert.equal(whenLabel(NOW - 4 * 60_000, NOW), '4m ago');
+  assert.doesNotMatch(whenLabel(NOW - 20 * 3600_000, NOW), /ago/, 'under Yesterday, the clock');
 });
 
 test('every list group toggles: a header button with aria-expanded and a chevron, state from `closed`', () => {
-  const ov = {
-    runners: [{ id: 'ct105', account: 'personal', machine: 'CT105', online: true, projects: [], usage: null }],
-    sessions: [{ id: 'a', runner: 'ct105', project: 'home', title: 'One', status: 'idle', machine: 'CT105', account: 'personal', last_activity: Date.now() }],
-  };
-  const ext = { ct105: { sessions: [{ id: 'z', title: 'Over there', cwd: '/home/agent', last: Date.now(), live: true }] } };
-  const open = listHtml(ov, ext);
-  assert.match(open, /<button class="cgh" type="button" data-group="p:home" aria-expanded="true">/);
-  assert.match(open, /<button class="cgh" type="button" data-group="ext:ct105" aria-expanded="true">.*Elsewhere on CT105/);
+  const ov = { runners: [HL], sessions: [casaRow({ id: 'a', title: 'One', last_activity: NOW })] };
+  const ext = { ct105: { sessions: [{ id: 'z', title: 'Older', cwd: '/home/agent', last: NOW - 20 * 3600_000, live: false }] } };
+  const open = listHtml(ov, ext, NOW);
+  assert.match(open, /<button class="cgh" type="button" data-group="t:today" aria-expanded="true">/);
+  assert.match(open, /<button class="cgh" type="button" data-group="t:yesterday" aria-expanded="true">/);
   assert.equal((open.match(/class="cchev"/g) || []).length, 2, 'a chevron on every group');
-  assert.match(open, /data-ext-open="ct105\/z"/);
   assert.doesNotMatch(open, / hidden>/);
-
-  const shut = listHtml(ov, ext, Date.now(), { 'ext:ct105': true, 'p:home': true });
-  assert.match(shut, /class="cgroup shut"><h3><button class="cgh" type="button" data-group="p:home" aria-expanded="false">/);
-  assert.match(shut, /class="cgroup ext shut"><h3><button class="cgh" type="button" data-group="ext:ct105" aria-expanded="false">/);
+  const shut = listHtml(ov, ext, NOW, { 't:today': true, 't:yesterday': true });
+  assert.match(shut, /class="cgroup shut"><h3><button class="cgh" type="button" data-group="t:today" aria-expanded="false">/);
   assert.equal((shut.match(/<div class="cgb" hidden>/g) || []).length, 2, 'bodies stay in the DOM, hidden, so a tap can reopen without a repaint');
-
-  // Not loaded yet: the same header, collapsed, and a tap fetches.
-  const unloaded = listHtml(ov, {});
-  assert.match(unloaded, /class="cgroup ext shut"><h3><button class="cgh" type="button" data-ext="ct105" aria-expanded="false">/);
+  // A machine still being asked says so, rather than "No sessions yet".
+  const looking = listHtml({ runners: [HL], sessions: [] }, {}, NOW);
+  assert.match(looking, /Looking for terminal sessions on HomeLab/);
+  assert.doesNotMatch(looking, /No sessions yet/);
 });
 
-test('app.js keeps the collapsed set across repaints and toggles the header in place', () => {
+test('app.js keeps the collapsed set, the filter and the popover across repaints; a send to a terminal session takes it over first', () => {
   const app = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '../web/assets/app.js'), 'utf8');
-  assert.equal((app.match(/listHtml\(CL\.ov, CL\.ext, Date\.now\(\), CL\.closed\)/g) || []).length, 2, 'both the list and the sidebar');
+  assert.equal((app.match(/listHtml\(CL\.ov, CL\.ext, Date\.now\(\), CL\.closed, \{ \.\.\.CL\.ui, tools: USAGE_BUTTON \}\)/g) || []).length, 2, 'both the list and the sidebar, Usage in the header of each');
+  assert.match(app, /const USAGE_BUTTON = `<button class="cusagebtn" data-usage type="button" aria-label="Usage and efficiency"/);
   assert.match(app, /t\.closest\('\[data-group\]'\)/);
   assert.match(app, /setAttribute\('aria-expanded', String\(open\)\)/);
+  assert.match(app, /t\.closest\('\[data-runner\]'\)/);
+  assert.match(app, /t\.closest\('\[data-filter\]'\)/);
+  // Belt and braces: even if the composer were enabled, only a resumable session is sent to.
+  assert.match(app, /if \(extViewState\(CL\.extView\.x, true\) !== 'resumable'\) return;/);
+  const sendExt = app.slice(app.indexOf('async function claudeSendExt'), app.indexOf('async function claudeSendExt') + 1500);
+  assert.ok(sendExt.indexOf('/takeover') > 0 && sendExt.indexOf('/takeover') < sendExt.indexOf('/message'), 'take-over, then the message');
+  assert.match(sendExt, /confirm: true/);
+  assert.doesNotMatch(app, /data-takeover|confirmSheet\(\{\s*title: 'Take over/, 'no modal');
 });
 
 test('no dollar figure anywhere; usage reads as the subscription windows', () => {

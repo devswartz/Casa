@@ -32,17 +32,39 @@ body.csess{padding-bottom:calc(96px + env(safe-area-inset-bottom))}
 .cbadge.off{background:hsl(210 8% 40% / .3);color:var(--mute);margin-left:5px}
 
 /* --- the list ------------------------------------------------------------ */
-.cruns{display:grid;gap:8px;margin-bottom:10px}
-.crun{display:flex;gap:10px;align-items:flex-start;padding:11px 13px;border-radius:var(--r-sm);
-  background:rgba(17,22,31,.82);box-shadow:inset 0 0 0 .75px rgba(255,255,255,.08)}
-.crun .pdot{width:8px;height:8px;border-radius:50%;margin-top:6px;flex:none;background:hsl(var(--s) 55%);
-  box-shadow:0 0 0 4px hsl(var(--s) 55% / .16)}
-.crun.idle .pdot{background:hsl(210 8% 42%);box-shadow:none}
-.crun span{display:flex;flex-direction:column;gap:2px;min-width:0}
-.crun b{font-size:14px;font-weight:680}
-.crun s,.crun .cuse{text-decoration:none;font-size:12px;color:var(--mute)}
-.crun .cuse{color:var(--ink-2)}
-.crun em{font-style:normal;font-size:12px;color:hsl(6 90% 72%)}
+/* The header: the verdict on the left, one dot per machine on the right. */
+.chd{position:relative;flex-wrap:nowrap;min-height:34px}
+.chd > b{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+/* A phone's header holds the verdict, Usage and two machines: the verdict says the short form there. */
+@media (max-width:419px){ .chd .cfull{display:none} }
+.ctools{display:flex;margin-left:auto;flex:none}
+.cind{display:flex;gap:6px;margin-left:auto;flex:none}
+.ctools + .cind{margin-left:6px}
+.cdot{display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 10px 0 9px;border-radius:999px;font:inherit;
+  font-size:12px;font-weight:640;color:var(--ink-2);background:rgba(255,255,255,.06);cursor:pointer;
+  box-shadow:inset 0 0 0 .75px rgba(255,255,255,.08)}
+.cdot[aria-expanded="true"]{background:rgba(255,255,255,.12);color:var(--ink)}
+.cdot i,.cpop-h i{width:7px;height:7px;border-radius:50%;flex:none;background:hsl(210 8% 48%)}
+.cdot.on i,.cpop-h.on i{background:hsl(152 60% 52%);box-shadow:0 0 0 3px hsl(152 60% 52% / .18)}
+.cdot.bad i,.cpop-h.bad i{background:hsl(6 85% 60%);box-shadow:0 0 0 3px hsl(6 85% 60% / .2)}
+.cdot.off{color:var(--mute)}
+.cpop{position:absolute;z-index:20;top:calc(100% + 6px);right:0;width:min(300px, calc(100vw - 28px));padding:12px 13px;
+  border-radius:14px;background:rgba(22,26,35,.97);backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);
+  box-shadow:inset 0 0 0 .75px rgba(255,255,255,.14), 0 14px 34px -10px #000;cursor:default;text-align:left}
+.cpop-h{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.cpop-h b{font-size:14.5px;font-weight:700;color:var(--ink)}
+.cpop-h s{flex-basis:100%;margin:2px 0 0 15px;text-decoration:none;font-size:12px;color:var(--mute)}
+.cpop dl{display:grid;grid-template-columns:auto 1fr;gap:6px 12px;margin:10px 0 0;padding-top:10px;border-top:.75px solid rgba(255,255,255,.08)}
+.cpop dt{font-size:11.5px;font-weight:650;color:var(--mute)}
+.cpop dd{margin:0;font-size:12.5px;color:var(--ink-2);word-break:break-word;font-variant-numeric:tabular-nums}
+.cpop .cerr{color:hsl(6 90% 74%)}
+
+/* New session, and the All / Started in casa switch beside it. */
+.cbar{display:flex;gap:8px;align-items:center;margin:2px 0 14px}
+.cbar .cnew{flex:1;min-width:0;margin:0;height:42px;font-size:14.5px}
+.cseg{display:flex;flex:none;padding:3px;border-radius:12px;background:rgba(255,255,255,.06);box-shadow:inset 0 0 0 .75px rgba(255,255,255,.08)}
+.cseg button{height:36px;padding:0 11px;border-radius:9px;font:inherit;font-size:12.5px;font-weight:650;color:var(--mute);cursor:pointer;white-space:nowrap}
+.cseg button[aria-pressed="true"]{background:rgba(255,255,255,.13);color:var(--ink)}
 .cwarn{margin:0 0 10px;padding:10px 12px;border-radius:12px;font-size:13px;line-height:1.45;
   background:hsl(38 92% 50% / .13);box-shadow:inset 0 0 0 .75px hsl(38 92% 60% / .4);color:var(--ink-2)}
 .cwarn b{color:var(--ink)}
@@ -63,16 +85,23 @@ body.csess{padding-bottom:calc(96px + env(safe-area-inset-bottom))}
 .cgroup.shut .cchev{transform:none}
 .cgroup.shut h3{margin-bottom:0}
 .cgroup.shut .cgh{padding:6px 11px;min-height:44px;border-radius:var(--r-sm);box-shadow:inset 0 0 0 .75px rgba(255,255,255,.12)}
-.crow{display:flex;flex-direction:column;gap:4px;width:100%;padding:11px 13px;margin-bottom:6px;border-radius:var(--r-sm);
-  background:rgba(17,22,31,.82);box-shadow:inset 0 0 0 .75px rgba(255,255,255,.08);cursor:pointer}
+.crow{display:flex;flex-direction:column;gap:3px;width:100%;padding:9px 12px;margin-bottom:5px;border-radius:var(--r-sm);
+  background:rgba(17,22,31,.82);box-shadow:inset 0 0 0 .75px rgba(255,255,255,.08);cursor:pointer;text-align:left}
 .crow:active{transform:scale(.995)}
 .crow.waiting{box-shadow:inset 0 0 0 .75px hsl(38 92% 60% / .5)}
 .crow.fault,.crow.lost,.crow.error{box-shadow:inset 0 0 0 .75px hsl(6 80% 60% / .5)}
-.crow-t{display:flex;align-items:center;gap:8px}
-.crow-t b{flex:1;min-width:0;font-size:14.5px;font-weight:650;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.crow-s{font-size:12px;color:var(--mute);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.crow.ext.live{box-shadow:inset 0 0 0 .75px hsl(196 90% 60% / .32)}
+.crow-t{display:flex;align-items:center;gap:8px;min-width:0}
+.crow-t b{flex:1;min-width:0;font-size:14px;font-weight:640;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.crow-s{display:flex;align-items:center;min-width:0;font-size:12px;color:var(--mute);white-space:nowrap;overflow:hidden}
+.crow-s > span{flex:none}
+.crow-s > span:not(.cproj) + span::before,.crow-s em::before{content:"·";margin:0 6px;color:var(--mute);font-weight:400}
+.crow-s .cproj{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;margin-right:7px;padding:1px 7px;border-radius:6px;
+  font-size:11.5px;font-weight:640;background:hsl(var(--lab) 50% / .14);color:hsl(var(--lab) 76%)}
 .crow-s em{font-style:normal;color:hsl(38 95% 66%);font-weight:650}
-.crow.ext{opacity:.86}
+.crow-s .corg{display:grid;place-items:center;flex:none;margin-right:6px;color:var(--mute)}
+.crow-s .corg svg{width:14px;height:14px}
+.cgroup > .cgb > .cline{margin:6px 0}
 
 /* --- a session ------------------------------------------------------------ */
 .chead{display:flex;align-items:center;gap:8px;margin:0 0 8px}
@@ -244,6 +273,9 @@ pre.code{margin:6px 0;padding:9px 10px;border-radius:10px;background:rgba(0,0,0,
 .csend{background:hsl(var(--lab) 62%);color:#1a0d07}
 .csend:disabled{opacity:.35}
 .cstop{background:hsl(6 70% 50%);color:#fff}
+.cnote{display:flex;align-items:flex-start;gap:7px;margin:0 4px 8px;font-size:12.5px;line-height:1.4;color:var(--ink-2)}
+.cnote svg{width:16px;height:16px;flex:none;color:hsl(var(--lab) 66%)}
+.cnote.lock svg{color:hsl(196 90% 66%)}
 .cchipsrow{display:flex;gap:6px;flex-wrap:wrap;margin:0 0 7px}
 .cchipsrow .chipf{cursor:pointer}
 .cslash{max-height:40vh;overflow:auto;margin:0 0 7px;border-radius:12px;background:rgba(24,28,36,.96);
@@ -270,6 +302,9 @@ pre.code{margin:6px 0;padding:9px 10px;border-radius:10px;background:rgba(0,0,0,
 
 /* Wide screens: the list beside the conversation. */
 @media (min-width:1024px){
+  .crow{padding:10px 13px}
+  /* The list alone (no session open) reads as a column, not a 1280 px banner. */
+  #view-claude:not(.split){max-width:760px;margin-left:auto;margin-right:auto}
   #view-claude.split{display:grid;grid-template-columns:340px minmax(0,1fr);gap:18px;align-items:start;max-width:1280px;margin:0 auto}
   #view-claude.split .cside{position:sticky;top:12px;max-height:calc(100vh - 24px);overflow:auto}
   body.csess .ccomp{left:calc(max(0px, (100vw - 1280px) / 2) + 372px);right:max(14px, (100vw - 1280px) / 2 + 14px);border-radius:16px 16px 0 0}

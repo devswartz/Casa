@@ -1,6 +1,7 @@
 /*
  * Sessions on this machine that the runner did NOT start — tmux `agent-*`
- * sessions on CT105, a terminal on the work PC. Listed read-only.
+ * sessions on CT105, a terminal on the work PC. casa lists them beside its own;
+ * a live one is watch-only, a quiet one is continued by sending it a message.
  *
  * THE RULE: never resume a transcript whose session might still be live
  * somewhere else. Two writers on one transcript corrupt it, and the live one
@@ -13,8 +14,8 @@
  *      sit for hours without touching its transcript.)
  *   2. The transcript was written in the last LIVE_MS. Covers a process this
  *      registry does not know about.
- * Neither is proof of death, so even a session that passes both needs an
- * explicit "take over" confirmation on the phone.
+ * Neither is proof of death, so the check runs again, fresh, at the take-over
+ * (an explicit send from the phone, `confirm: true`) and at the first send.
  */
 import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';

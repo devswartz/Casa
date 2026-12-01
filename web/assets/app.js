@@ -16,7 +16,8 @@ import { appDetailHtml, appsHtml } from './apps-view.js?v=22';
 import { detailHtml } from './thing-view.js?v=22';
 import { createMapTab, standDownIfRevoked } from './map-view.js?v=22';
 import {
-  askHtml, composerHtml, extHtml, latestTodos, listHtml, logHtml, newHtml, sessionHeadHtml, todoHtml,
+  askHtml, composerHtml, extComposer, extHeadHtml, extViewState, latestTodos, listHtml, logHtml, machineName, mergeSessions,
+  newHtml, sessionHeadHtml, todoHtml,
 } from './claude-view.js?v=22';
 import { followDom } from './claude-scroll.js?v=22';
 import { goBack, goTo, replaceWith } from './claude-nav.js?v=22';
@@ -1459,11 +1460,19 @@ const MAP = createMapTab({
 const CL = {
   available: null, ov: null, route: null, sid: null, session: null, online: true,
   events: [], lastSeq: 0, pending: [], delta: '', ws: null, wsTimer: 0,
-  draft: { text: '', images: [], files: [] }, slash: null, ext: {}, extCwd: {}, extView: null,
-  form: {}, sending: false, commands: [],
+  draft: { text: '', images: [], files: [] }, slash: null, commands: [],
+  // Sessions found on each machine, by runner id: { sessions, at, loading, error }.
+  // The list merges them with casa's own; the open one is `extView`.
+  ext: {}, extView: null, extPoll: 0, extTick: 0,
+  form: {}, sending: false,
   closed: {}, // list groups the viewer collapsed, by key; outlives every repaint
+  ui: { filter: claudeFilterSaved(), pop: null }, // All / Started in casa, and the open machine popover
   follow: null, listY: null, sideY: 0, // see claude-scroll.js / claude-nav.js
 };
+
+function claudeFilterSaved() {
+  try { return localStorage.getItem('casa.claude.filter') === 'casa' ? 'casa' : 'all'; } catch { return 'all'; }
+}
 
 async function probeClaude() {
   if (!(S.me.surfaces || []).some((s) => s.name === 'claude')) { CL.available = false; return; }
@@ -1499,8 +1508,10 @@ function claudeFrame(f) {
   if (f.type === 'overview') {
     CL.ov = f;
     if (CL.sid) { CL.online = !!(f.runners || []).find((r) => r.id === CL.session?.runner)?.online; claudePaintHead(); claudePaintComposer(); }
+    if (CL.extView) claudePaintExt();
     claudePaintSide();
     if (!CL.sid && CL.route === 'claude') claudePaintList();
+    if (S.view === 'claude') claudeLoadExt();
     return;
   }
   if (f.type === 'session') {
@@ -1568,13 +1579,101 @@ const wide = () => matchMedia('(min-width:1024px)').matches;
 
 function claudePaintSide() {
   const side = $('cl-side');
-  if (side) side.innerHTML = listHtml(CL.ov, CL.ext, Date.now(), CL.closed);
+  if (side) side.innerHTML = listHtml(CL.ov, CL.ext, Date.now(), CL.closed, { ...CL.ui, tools: USAGE_BUTTON });
 }
 
 function claudePaintList() {
   const el = $('view-claude');
   el.classList.remove('split');
-  el.innerHTML = listHtml(CL.ov, CL.ext, Date.now(), CL.closed).replace('<button class="cnew"', `${USAGE_BUTTON}<button class="cnew"`);
+  el.innerHTML = listHtml(CL.ov, CL.ext, Date.now(), CL.closed, { ...CL.ui, tools: USAGE_BUTTON });
+}
+
+function claudeRepaintLists() {
+  claudePaintSide();
+  if (!CL.sid && CL.route === 'claude') claudePaintList();
+}
+
+/**
+ * The sessions each online machine has that casa did not start. Fetched when
+ * the list shows and every 30 s while it does; a failed fetch keeps the last
+ * good list and says so in that machine's popover.
+ */
+function claudeLoadExt(force = false) {
+  const now = Date.now();
+  for (const r of (CL.ov?.runners || []).filter((x) => x.online)) {
+    const cur = CL.ext[r.id] || {};
+    if (cur.loading || (!force && cur.at && now - cur.at < 30_000)) continue;
+    CL.ext[r.id] = { ...cur, loading: true };
+    apiJson(`/api/v1/claude/external?runner=${encodeURIComponent(r.id)}`)
+      .then((d) => { CL.ext[r.id] = { sessions: d.sessions || [], at: Date.now() }; })
+      .catch((err) => { CL.ext[r.id] = { ...cur, loading: false, error: err.message, at: Date.now() }; })
+      .finally(() => { claudeRepaintLists(); if (CL.extView) claudePaintExt(); });
+  }
+}
+
+/** The list's entry for the open terminal session: its title, project and cwd. */
+function claudeExtItem() {
+  const v = CL.extView;
+  return v ? mergeSessions(CL.ov, CL.ext).find((i) => i.kind === 'ext' && i.id === v.id && i.runner === v.runner) || null : null;
+}
+
+function claudeExtState() {
+  const v = CL.extView;
+  const r = (CL.ov?.runners || []).find((x) => x.id === v.runner);
+  return { r, state: extViewState(v.x, !!r?.online) };
+}
+
+function claudePaintExt() {
+  const v = CL.extView;
+  if (!v) return;
+  const { state } = claudeExtState();
+  const h = $('cl-head');
+  if (h) h.innerHTML = extHeadHtml({ runner: v.runner, item: claudeExtItem(), state, ov: CL.ov });
+  const log = $('cl-log');
+  const events = v.x?.events || [];
+  if (log && log.dataset.n !== String(events.length)) {
+    log.dataset.n = String(events.length);
+    log.innerHTML = events.length ? logHtml(events.map((e, n) => ({ seq: n + 1, e }))) : v.x ? '<p class="empty">Nothing to show yet.</p>' : '<p class="empty">loading…</p>';
+    CL.follow?.changed();
+  }
+  claudePaintComposer();
+}
+
+/** Read it (history + is it live). While live, read again every 10 s: watching is the point. */
+async function claudeReadExt(route) {
+  const v = CL.extView;
+  if (!v) return;
+  clearTimeout(CL.extPoll);
+  const cwd = claudeExtItem()?.cwd || v.cwd;
+  try {
+    v.x = await apiJson(`/api/v1/claude/external/${encodeURIComponent(v.runner)}/${encodeURIComponent(v.id)}${cwd ? `?cwd=${encodeURIComponent(cwd)}` : ''}`);
+  } catch (err) { v.x = { ...(v.x || {}), error: err.message }; }
+  if (CL.route !== route) return;
+  claudePaintExt();
+  if (v.x?.live || v.x?.error) CL.extPoll = setTimeout(() => { if (CL.route === route && !document.hidden) claudeReadExt(route); }, 10_000);
+}
+
+/** The first message to a terminal session takes it over, then sends: one tap, no modal. */
+async function claudeSendExt(text, images, files) {
+  const v = CL.extView;
+  const item = claudeExtItem();
+  const cwd = item?.cwd || v.cwd || '';
+  const r = await api(`/api/v1/claude/external/${encodeURIComponent(v.runner)}/${encodeURIComponent(v.id)}/takeover`, {
+    method: 'POST', body: JSON.stringify({ confirm: true, cwd, title: item?.title || 'Terminal session' }),
+  });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok && d.error !== 'already_in_casa') {
+    banner(`Not sent: ${d.detail || d.error || r.status}`);
+    claudeReadExt(CL.route); // it may have turned out to be live: show that
+    return;
+  }
+  const sid = d.id || v.id;
+  const m = await api(`/api/v1/claude/sessions/${sid}/message`, { method: 'POST', body: JSON.stringify({ text, images, files }) });
+  if (!m.ok) { const e = await m.json().catch(() => ({})); banner(`Not sent: ${e.detail || e.error || m.status}`); } else CL.draft = { text: '', images: [], files: [] };
+  // It is casa's now: drop it from the machine's list until the next fetch says so too.
+  const x = CL.ext[v.runner];
+  if (x?.sessions) x.sessions = x.sessions.filter((s) => s.id !== v.id);
+  claudeReplace(`claude/${sid}`);
 }
 
 function claudeCommands() {
@@ -1617,10 +1716,16 @@ function claudePaintComposer() {
   const pos = focused ? ta.selectionStart : null;
   if (ta) CL.draft.text = ta.value;
   const isNew = CL.route === 'claude/new';
+  let ext = null;
+  if (CL.extView) {
+    const { r, state } = claudeExtState();
+    ext = { online: !!r?.online, ...extComposer(state, machineName(r, CL.ov) || CL.extView.runner, CL.extView.x) };
+  }
   c.innerHTML = composerHtml({
-    online: isNew ? true : CL.online,
-    status: isNew ? 'idle' : CL.session?.status,
+    online: isNew ? true : ext ? ext.online : CL.online,
+    status: isNew || ext ? 'idle' : CL.session?.status,
     draft: CL.draft, commands: claudeCommands(), slash: CL.slash,
+    notice: ext?.notice || null, lock: ext?.lock || null,
   });
   const t2 = c.querySelector('textarea');
   if (t2) {
@@ -1684,6 +1789,11 @@ async function claudeSend(compactFirst) {
   }
   CL.sending = true;
   try {
+    if (CL.extView) {
+      if (extViewState(CL.extView.x, true) !== 'resumable') return; // the composer is off; this is the belt to its braces
+      await claudeSendExt(text, images, files);
+      return;
+    }
     if (CL.route === 'claude/new') {
       const form = $('view-claude').querySelector('form[data-form="new"]');
       const fd = new FormData(form);
@@ -1754,6 +1864,20 @@ function claudeWire(el) {
   el.onclick = async (ev) => {
     const t = ev.target;
     if (t.closest('[data-back]')) { goBack(CLNAV); return; }
+    const dot = t.closest('[data-runner]');
+    if (dot || (CL.ui.pop && !t.closest('.cpop'))) {
+      // The machine popover: its dot toggles it, a tap anywhere else closes it.
+      CL.ui.pop = dot && CL.ui.pop !== dot.dataset.runner ? dot.dataset.runner : null;
+      claudeRepaintLists();
+      if (dot) return;
+    }
+    const flt = t.closest('[data-filter]');
+    if (flt) {
+      CL.ui.filter = flt.dataset.filter === 'casa' ? 'casa' : 'all';
+      try { localStorage.setItem('casa.claude.filter', CL.ui.filter); } catch { /* a convenience only */ }
+      claudeRepaintLists();
+      return;
+    }
     if (t.closest('[data-latest]')) { CL.follow?.latest(); return; }
     if (usageClick(t)) return;
     const row = t.closest('[data-sid]');
@@ -1769,34 +1893,8 @@ function claudeWire(el) {
       grp.closest('.cgroup').querySelector('.cgb').hidden = !open;
       return;
     }
-    const ld = t.closest('[data-ext]');
-    if (ld) {
-      const id = ld.dataset.ext;
-      delete CL.closed[`ext:${id}`];
-      CL.ext[id] = { loading: true };
-      claudePaintList();
-      try { CL.ext[id] = await apiJson(`/api/v1/claude/external?runner=${encodeURIComponent(id)}`); }
-      catch (err) { CL.ext[id] = { error: `Could not list them: ${err.message}` }; }
-      if (CL.route === 'claude') claudePaintList(); else claudePaintSide();
-      return;
-    }
     const ext = t.closest('[data-ext-open]');
-    if (ext) { CL.extCwd[ext.dataset.extOpen] = ext.dataset.cwd; CL.extTitle = ext.querySelector('b')?.textContent; claudeGo(`claude/ext/${ext.dataset.extOpen}`); return; }
-    if (t.closest('[data-takeover]')) {
-      const [runner, id] = CL.route.split('/').slice(2);
-      confirmSheet({
-        title: 'Take over this session?',
-        body: 'It will be resumed from here. Only do this if nothing else is still using it.',
-        yes: 'Take over',
-        onYes: async () => {
-          const r = await api(`/api/v1/claude/external/${runner}/${id}/takeover`, { method: 'POST', body: JSON.stringify({ confirm: true, cwd: CL.extCwd[`${runner}/${id}`] || '', title: CL.extTitle || 'Taken over' }) });
-          const d = await r.json().catch(() => ({}));
-          if (!r.ok) { banner(`Not taken over: ${d.detail || d.error || r.status}`); return; }
-          claudeReplace(`claude/${d.id}`);
-        },
-      });
-      return;
-    }
+    if (ext) { claudeGo(`claude/ext/${ext.dataset.extOpen}`); return; }
     const cmd = t.closest('[data-cmd]');
     if (cmd) {
       CL.draft.text = `/${cmd.dataset.cmd} `;
@@ -1871,13 +1969,17 @@ async function renderClaude(route) {
   const sub = parts[1] || null;
   const isSession = !!sub && sub !== 'new' && sub !== 'ext';
   if (CL.follow) { CL.follow.stop(); CL.follow = null; }
+  clearTimeout(CL.extPoll);
+  if (sub !== 'ext') CL.extView = null;
   document.body.classList.toggle('csess', !!sub);
+  if (!CL.extTick) CL.extTick = setInterval(() => { if (S.view === 'claude' && !document.hidden) claudeLoadExt(); }, 30_000);
   if (!CL.ov) { try { CL.ov = await apiJson('/api/v1/claude'); } catch (err) { el.innerHTML = `<p class="empty">${esc(err.message)}</p>`; return; } }
 
   if (!sub) {
     CL.sid = null; CL.session = null;
     claudeFocus();
     claudePaintList();
+    claudeLoadExt();
     // Back from a session: where the reader left the list.
     if (CL.listY != null) { scrollTo(0, CL.listY); CL.listY = null; }
     return;
@@ -1890,6 +1992,7 @@ async function renderClaude(route) {
     claudePaintSide();
     const side = $('cl-side');
     if (side) side.scrollTop = CL.sideY;
+    if (split) claudeLoadExt();
   };
 
   if (sub === 'usage') {
@@ -1909,16 +2012,21 @@ async function renderClaude(route) {
     return;
   }
   if (sub === 'ext') {
-    CL.sid = null;
+    CL.sid = null; CL.session = null; CL.commands = [];
     const [runner, id] = parts.slice(2);
+    if (CL.extView?.runner !== runner || CL.extView?.id !== id) {
+      CL.extView = { runner, id, x: null, cwd: '' };
+      CL.draft = { text: '', images: [], files: [] }; CL.slash = null;
+    }
+    CL.extView.cwd = claudeExtItem()?.cwd || CL.extView.cwd;
     CL.meter = null;
-    main(`<div id="cl-meter"></div>${extHtml(runner, id, null)}`);
-    usageLoadMeter(id, true);
-    try {
-      const cwd = CL.extCwd[`${runner}/${id}`];
-      const x = await apiJson(`/api/v1/claude/external/${encodeURIComponent(runner)}/${encodeURIComponent(id)}${cwd ? `?cwd=${encodeURIComponent(cwd)}` : ''}`);
-      if (CL.route === route) { main(`<div id="cl-meter"></div>${extHtml(runner, id, x)}`); usagePaintMeter(); }
-    } catch (err) { if (CL.route === route) main(extHtml(runner, id, { error: err.message })); }
+    main(`<div id="cl-head"></div><div id="cl-meter"></div><div class="clog" id="cl-log"></div><button class="clatest" data-latest type="button" hidden>↓ Latest</button><div id="cl-comp"></div>`);
+    CL.follow = followDom({ watch: [$('cl-log')], pend: null, pill: el.querySelector('[data-latest]'), root: el });
+    claudePaintExt();
+    usageLoadMeter(id, true); // read-only: casa does not run it (yet)
+    claudeLoadExt(); // a reload lands here with no list: its cwd and title come from it
+    await claudeReadExt(route);
+    if (CL.route === route) CL.follow?.open();
     return;
   }
   if (isSession) {
@@ -1943,7 +2051,8 @@ async function renderClaude(route) {
  * usage-view.js). Reads only; the two buttons that act — Compact and Fresh
  * start — go to the session's own runner, and only for sessions casa runs.
  */
-const USAGE_BUTTON = '<button class="cusagebtn" data-usage type="button">Usage and efficiency</button>';
+// In the list's header, beside the machine indicator: an icon on a phone, labelled where there is room.
+const USAGE_BUTTON = `<button class="cusagebtn" data-usage type="button" aria-label="Usage and efficiency" title="Usage and efficiency">${svg('monitoring')}<span>Usage</span></button>`;
 CL.usage = null; CL.usageDays = 7; CL.meter = null; CL.usageSettings = null; CL.usageSaved = null;
 
 async function usageLoad() {
