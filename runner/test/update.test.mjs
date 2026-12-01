@@ -107,6 +107,7 @@ test('hello: the checkout\'s commit (full and short), branch and dirtiness, and 
   assert.equal(h.code.dirty, true);
   assert.deepEqual(h.code.dirtyFiles, ['runner/src/x.mjs']);
   assert.equal(h.code.date, 1700000000);
+  assert.equal(h.updating, null);
   // No updater wired in: no update1, and the op says so.
   const plain = new Runner({ config, sdk: fakeSdk(), z: fakeZ, link: fakeLink(), readToken: () => TOKEN, parentEnv: { PATH: '/bin', HOME: root }, log: () => {} });
   assert.ok(!plain.hello().features.includes('update1'));
@@ -148,8 +149,9 @@ test('self_update success: fetch, ff-only merge to origin/main, npm ci, smoke; o
   assert.equal(last.to, NEW);
   assert.equal(last.commits, 3);
   assert.match(f.find((x) => x.step === 'merge').text, /aaaaaaa → bbbbbbb \(3 commits\)/);
-  // While it ran, nothing new could start.
+  // While it ran, nothing new could start, and a reconnect's hello says it is still at it.
   assert.ok(r.updating);
+  assert.equal(r.hello().updating, res.data.id);
   const blocked = await req('start', { sid: '44444444-4444-4444-8444-444444444444', project: 'proj', mode: 'default', content: 'hi' });
   assert.equal(blocked.ok, false);
   assert.match(blocked.error, /updating/);

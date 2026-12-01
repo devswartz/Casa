@@ -7,8 +7,9 @@
  *   (or CASA_RUNNER_CONFIG=/path/to/runner.config.jsonc)
  *
  * Plain cross-platform Node: no shell, no systemd assumptions. On CT105 a
- * systemd unit runs it (runner/casa-runner.service); on Windows, a scheduled
- * task or a terminal does.
+ * systemd unit runs it (runner/casa-runner.service); on Windows, the
+ * supervisor runner/windows/casa-runner.ps1 under a logon task does. Both
+ * start it again after it exits 42 following a self-update (src/update.mjs).
  */
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';

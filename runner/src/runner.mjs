@@ -176,6 +176,7 @@ export class Runner {
       accounts: this.book.summary(),
       features: RUNNER_FEATURES.filter((f) => (f !== 'team1' || this.team) && (f !== 'update1' || this.o.updater)),
       code: this.code,
+      updating: this.updating,
       live: [...this.sessions.values()].filter((s) => !s.closed).map((s) => ({
         sid: s.sid, status: s.status, mode: s.mode, model: s.model, asks: s.pendingAsks(),
       })),

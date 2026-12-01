@@ -1,0 +1,58 @@
+/*
+ * The Windows supervisor and its task cannot run on this box, so this checks
+ * what can be checked statically: the settings Devon asked for are the ones
+ * registered, the restart code agrees with the runner's, and the files are
+ * plain ASCII (Windows PowerShell 5.1 reads a BOM-less file as ANSI).
+ */
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { EXIT_UPDATED } from '../src/update.mjs';
+
+const read = (f) => readFileSync(new URL(`../windows/${f}`, import.meta.url), 'utf8');
+const sup = read('casa-runner.ps1');
+const inst = read('install-task.ps1');
+const sw = read('switch-over.ps1');
+const boot = read('BOOTSTRAP.md');
+
+test('windows: the scripts are ASCII', () => {
+  for (const [name, s] of [['casa-runner.ps1', sup], ['install-task.ps1', inst], ['switch-over.ps1', sw]]) {
+    assert.ok(![...s].some((c) => c.charCodeAt(0) > 127), `${name} has a non-ASCII character`);
+  }
+});
+
+test('windows: the supervisor restarts at once on the runner\'s update exit code, logs under LOCALAPPDATA, rotates, installs when stale', () => {
+  assert.match(sup, new RegExp(`\\$ExitUpdated = ${EXIT_UPDATED}\\b`));
+  assert.match(sup, /Join-Path \$env:LOCALAPPDATA 'casa-runner'/);
+  assert.match(sup, /function Invoke-Rotate/);
+  assert.match(sup, /ci --omit=dev/);
+  assert.match(sup, /node_modules\\\.package-lock\.json/);
+  assert.match(sup, /Local\\casa-runner-supervisor/, 'one supervisor per session');
+  assert.match(sup, /while \(\$true\)/);
+});
+
+test('windows: the task is hidden, at logon, the user\'s own rights (never SYSTEM), no time limit, restarts on failure', () => {
+  assert.match(inst, /New-ScheduledTaskTrigger -AtLogOn -User \$user/);
+  assert.match(inst, /-LogonType Interactive -RunLevel Limited/);
+  assert.match(inst, /-ExecutionTimeLimit \(\[TimeSpan\]::Zero\)/);
+  assert.match(inst, /-RestartCount 999 -RestartInterval/);
+  assert.match(inst, /-Hidden\b/);
+  assert.match(inst, /-WindowStyle Hidden/);
+  assert.match(inst, /-MultipleInstances IgnoreNew/);
+  assert.match(inst, /IsSystem/);
+  assert.doesNotMatch(inst, /-UserId ['"]?(NT AUTHORITY\\)?SYSTEM/i);
+  assert.match(inst, /Register-ScheduledTask -TaskName \$TaskName[^\n]*`\r?\n[^\n]*-Force/, 're-registers');
+  assert.match(inst, /Disable-ScheduledTask/, 'an old running task is disabled, not ended');
+  assert.doesNotMatch(inst, /Stop-ScheduledTask/, 'installing never stops the runner it runs on');
+});
+
+test('windows: BOOTSTRAP is pull, npm ci (deferred), install-task, then a detached restart, in that order', () => {
+  const at = (re) => { const i = boot.search(re); assert.ok(i >= 0, String(re)); return i; };
+  const order = [at(/## 1\. Pull/), at(/## 2\. npm ci/), at(/## 3\. Install/), at(/## 4\. Restart/)];
+  assert.deepEqual([...order].sort((a, b) => a - b), order);
+  assert.match(boot, /git -C \$Repo merge --ff-only origin\/main/);
+  assert.match(boot, /install-task\.ps1" -Config \$Config/);
+  assert.match(boot, /switch-over\.ps1" -Schedule/);
+  assert.match(sw, /New-ScheduledTaskTrigger -Once/, 'the restart runs from its own scheduled task, outside the session');
+  assert.match(sw, /Enable-ScheduledTask/, 'and puts the old task back if the supervisor never came up');
+});

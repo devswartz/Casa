@@ -108,10 +108,87 @@ sudo systemctl enable --now casa-runner.service
 journalctl -u casa-runner -f
 ```
 
-**Update** with `git -C /opt/casa-runner pull && (cd /opt/casa-runner/runner && npm ci --omit=dev) && sudo systemctl restart casa-runner`.
+**Update** from casa: the Usage page's **Machines** section shows each
+runner's commit against casa's build ("up to date" / "N commits behind") and
+an **Update** button (see "Remote update" below). systemd's `Restart=always`
+starts the new code when the runner exits 42. By hand, the same thing is
+`git -C /opt/casa-runner pull && (cd /opt/casa-runner/runner && npm ci --omit=dev) && sudo systemctl restart casa-runner`.
 A restart ends only the phone-started sessions. casa shows any that were
 mid-turn as `lost`, and they resume from the phone. **This is not
 `claude-agent.service`, and nothing here touches it.**
+
+## Install on Windows (the Work PC)
+
+The same checkout and config as CT105, under `C:\casa-runner`. Windows has no
+systemd, so a small supervisor does its job: `runner\windows\casa-runner.ps1`
+starts node, starts it again whenever it exits (at once after an update's exit
+42; otherwise after 5 s, doubling while it keeps dying within a minute, up to
+5 min), runs `npm ci --omit=dev` first whenever `node_modules` is missing or
+older than `package-lock.json`, and stops any runner left over from before it
+started. A Task Scheduler task runs it at logon.
+
+**Install** (PowerShell, as Devon, not elevated):
+
+```
+git clone https://github.com/devswartz/Casa C:\casa-runner
+cd C:\casa-runner\runner; npm ci --omit=dev
+# secret and config as for CT105, e.g. C:\Users\Devon\.config\casa-runner\config.jsonc
+powershell -NoProfile -ExecutionPolicy Bypass -File C:\casa-runner\runner\windows\install-task.ps1 -Config C:\Users\Devon\.config\casa-runner\config.jsonc -Start
+```
+
+`install-task.ps1` (re)registers the task `casa-runner-supervisor`: at logon,
+hidden (`-WindowStyle Hidden`, so a console may flash for an instant at
+logon), **Devon's own rights** (Interactive, Limited, never SYSTEM, so `R:`
+and his credentials work), no execution time limit (`PT0S`), restarted by Task
+Scheduler if the supervisor itself dies (999 times, every minute), one
+instance. Running it again replaces the task. Any older task that started the
+runner is removed, or only disabled while it is still running. `-Start`
+starts the new task now.
+
+**Update**: casa's Update button, as on CT105. The runner exits 42 and the
+supervisor starts the new code. By hand: `git -C C:\casa-runner pull`, then
+`Stop-ScheduledTask casa-runner-supervisor; Start-ScheduledTask casa-runner-supervisor`.
+The supervisor runs `npm ci` itself when the lockfile changed, and stops the
+old node at its start. **The first update of a runner that predates `update1`**
+is a one-off: [windows/BOOTSTRAP.md](windows/BOOTSTRAP.md).
+
+**Logs**: `%LOCALAPPDATA%\casa-runner\runner.log` (the runner's output and
+the supervisor's own lines), rotated at 5 MB into `runner.log.1` … `.5`.
+`Get-Content $env:LOCALAPPDATA\casa-runner\runner.log -Tail 50 -Wait` follows
+it. The bootstrap's switch-over writes `switch-over.log` beside it.
+
+## Remote update (feature `update1`)
+
+The hello carries `code: {commit, short, branch, date, dirty, dirtyFiles}`
+(`git` in the runner's own checkout; dirty = a tracked file differs) and
+`updating` (the id of an update in flight, so a dropped link is not mistaken
+for a restart). casa compares `commit` with its own build: `scripts/deploy.sh`
+passes the commit it pulled and the 500 before it to the image, which writes
+`/app/build-info.json` (`src/build-info.ts` explains why the image and not a
+checkout). The page shows "up to date", "N commits behind", "newer than casa's
+build", or "not on main".
+
+`POST /api/v1/claude/runners/:runner/update {force?}` (admin, audited) sends
+op `self_update {force?}`. The runner answers at once:
+
+- **Refused** (an error) if its checkout is dirty, not on `main`, or not a
+  checkout, or if an update is already running.
+- `{started: false, refused: "live", live: [...]}` if any session, manager or
+  worker is live. casa returns 409 `sessions_live` with their titles, and the
+  confirm offers **Update anyway** (`force: true`). That ends them just before
+  the tree changes, and they can be resumed afterwards.
+- `{started: true, id, from}`. Then: `git fetch origin main`,
+  `git merge --ff-only <origin/main's sha>`, `npm ci --omit=dev`,
+  `node --check src/main.mjs`, and a smoke run of the NEW code that imports
+  every module and the three dependencies and parses the live config. Each
+  step is an ephemeral `update` frame (`{id, state, step, text, from, to}`)
+  that casa shows on the machine's card. **Any failure** resets the checkout
+  to the old commit and runs `npm ci` again, and the runner stays up on the
+  code it has in memory: "Update failed: … Still on <old>". **Success** sends
+  `state: done` with `from → to`, and the process exits **42**. systemd, or
+  the Windows supervisor, starts the new code, and its hello confirms the new
+  commit. While an update runs, the runner refuses new sessions and usage
+  probes.
 
 ## On casa (CT117)
 
@@ -140,7 +217,7 @@ JSON frames over one WebSocket, each typed by `type`; an unknown type is
 ignored on both sides. `hello` carries `v` (currently 1), and casa refuses
 other versions by name. Runner to casa: `hello`, `ev` (durable, acked),
 `file` (durable, acked), `scan` (durable, acked; see below), `delta` and `usage`
-(ephemeral), `reply`. casa's `welcome` carries `features` (today `["scan1", "team1", "handoff1", "accounts1"]`);
+(ephemeral), `reply`. casa's `welcome` carries `features` (today `["scan1", "team1", "handoff1", "accounts1", "update1"]`);
 a runner sends a `scan` frame only to a casa that lists `scan1`, so either side
 can be deployed first. Teams (`team1`, still protocol v1): the runner's hello
 lists `features: ["team1"]` and casa offers manager mode only to a runner that
