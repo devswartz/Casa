@@ -39,3 +39,6 @@ demo-data/
 *.bak
 *.bak.*
 *.bak-*
+
+# Claude Code agent worktrees and local state (never commit: public repo)
+.claude/
