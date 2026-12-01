@@ -13,7 +13,7 @@ import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { WebSocketServer, WebSocket } from 'ws';
 import {
-  ClaudeHub, ClaudeStore, ManagerExistsError, ROTATE_PROMPT, WorkerReadOnlyError, authenticateRunner, parseRunners, secretHash,
+  ClaudeHub, ClaudeStore, ManagerExistsError, WorkerReadOnlyError, authenticateRunner, parseRunners, secretHash,
   teamSummary, teamUsage, teamView,
 } from '../dist/claude.js';
 
@@ -101,7 +101,7 @@ test('migration: an existing claude_sessions table gains the team columns in pla
 test('casa advertises team1 in its welcome', async () => {
   const h = await setup();
   const r = await fakeRunner(h.url);
-  assert.deepEqual(r.got.find((f) => f.type === 'welcome').features, ['scan1', 'team1']);
+  assert.deepEqual(r.got.find((f) => f.type === 'welcome').features, ['scan1', 'team1', 'handoff1']);
   r.ws.close(); h.close();
 });
 
@@ -139,11 +139,10 @@ test('every message, compact and fresh to a manager carries its team argument', 
   const sends = r.got.filter((f) => f.op === 'send');
   assert.equal(sends.length, 2);
   for (const s of sends) assert.equal(s.args.team.role, 'manager');
-  // Fresh start on a manager asks IT to rotate (only it can hand the team over).
+  // Fresh start is the Hand off procedure now; a runner without handoff1 is refused by name, nothing sent.
   store.update(mgr.id, { status: 'idle' });
-  assert.deepEqual(await hub.fresh(store.get(mgr.id), 'devon'), { handoff: 0 });
-  await until(() => r.got.filter((f) => f.op === 'send').length === 3);
-  assert.equal(r.got.filter((f) => f.op === 'send').at(-1).args.content.at(-1).text, ROTATE_PROMPT);
+  await assert.rejects(() => hub.fresh(store.get(mgr.id), 'devon'), /too old for Hand off/);
+  assert.equal(r.got.filter((f) => f.op === 'send').length, 2);
   r.ws.close(); close();
 });
 

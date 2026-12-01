@@ -12,8 +12,9 @@ import type { Principal } from './auth.js';
 import type { Audit } from './audit.js';
 import { verify } from './sign.js';
 import { validateSettings, type Weight } from './usage.js';
+import { HandoffError, type Source, type Target } from './handoff.js';
 import {
-  MODES, ManagerExistsError, OfflineError, WorkerReadOnlyError, teamView, teamUsage,
+  MODES, ManagerExistsError, OfflineError, ReadOnlyError, WorkerReadOnlyError, teamView, teamUsage,
   type ClaudeHub, type FileIn, type ImageIn, type Mode, type SessionRow,
 } from './claude.js';
 
@@ -86,6 +87,8 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
     if (err instanceof OfflineError) return reply.code(409).send({ error: 'runner_offline', detail: err.message });
     if (err instanceof WorkerReadOnlyError) return reply.code(403).send({ error: 'worker_read_only', detail: err.message });
     if (err instanceof ManagerExistsError) return reply.code(409).send({ error: 'manager_exists', detail: err.message, id: err.existing.id });
+    if (err instanceof ReadOnlyError) return reply.code(409).send({ error: 'read_only', detail: err.message });
+    if (err instanceof HandoffError) return reply.code(err.code === 'not_found' ? 404 : 409).send({ error: `handoff_${err.code}`, detail: err.message });
     return reply.code(502).send({ error: 'runner_error', detail: (err as Error).message });
   };
 
@@ -320,6 +323,7 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
     try { await hub!.compact(row, p.user); return { ok: true }; } catch (err) { return fail(reply, err); }
   });
 
+  /** The usage phase's Fresh start: Hand off to the same project. Kept for older pages. */
   app.post<{ Params: { id: string } }>('/api/v1/claude/sessions/:id/fresh', async (req, reply) => {
     const p = gate(req, reply);
     if (!p) return;
@@ -327,6 +331,123 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
     if (!row) return;
     log(p, req, row.id);
     try { return { ok: true, ...(await hub!.fresh(row, p.user)) }; } catch (err) { return fail(reply, err); }
+  });
+
+  // -------------------------------------------------------------- hand off ---
+  /** A target from a request body: a machine (runner) and a project on it, optionally a model. */
+  const targetOf = (b: any, dflt: { runner: string; project: string }): Target | string => {
+    const t = b?.target ?? {};
+    const runner = String(t.runner ?? dflt.runner);
+    const project = String(t.project ?? dflt.project);
+    if (!/^[a-z0-9][a-z0-9-]{0,40}$/.test(runner) || !project || project.length > 120) return 'bad_target';
+    const model = t.model ? String(t.model).slice(0, 80) : null;
+    if (model && !/^[\w.:\[\]-]{2,80}$/.test(model)) return 'bad_model';
+    return { runner, project, model };
+  };
+
+  /**
+   * Hand off a casa session. Every step's turn runs in THIS session on its
+   * own subscription, because Devon tapped it. The progress card is in its log.
+   */
+  app.post<{ Params: { id: string }; Body: { target?: Target; commit_push?: boolean } }>('/api/v1/claude/sessions/:id/handoff', async (req, reply) => {
+    const p = gate(req, reply);
+    if (!p) return;
+    const row = writable(req, reply);
+    if (!row) return;
+    const t = targetOf(req.body, row);
+    if (typeof t === 'string') return reply.code(400).send({ error: t });
+    log(p, req, row.id, { target: t, commit_push: req.body?.commit_push === true });
+    try { return { ok: true, ...(await hub!.handoff.begin({ kind: 'casa', id: row.id }, t, { by: p.user, commitPush: req.body?.commit_push === true })) }; } catch (err) { return fail(reply, err); }
+  });
+
+  /**
+   * Hand off a terminal session that is not running: a short throwaway
+   * session (light model, no tools) writes the handoff from its transcript.
+   */
+  app.post<{ Params: { runner: string; id: string }; Body: { cwd?: string; title?: string; target?: Target } }>('/api/v1/claude/external/:runner/:id/handoff', async (req, reply) => {
+    const p = gate(req, reply);
+    if (!p) return;
+    const { runner, id } = req.params;
+    if (!UUID.test(id)) return notFound(reply);
+    const cwd = String(req.body?.cwd ?? '');
+    if (!cwd) return reply.code(400).send({ error: 'cwd_required' });
+    const rr = hub!.runnerList().find((r) => r.id === runner);
+    if (!rr) return notFound(reply);
+    const proj = rr.projects.filter((x) => cwd === x.path || cwd.startsWith(x.path.endsWith('/') ? x.path : `${x.path}/`)).sort((a, b) => b.path.length - a.path.length)[0];
+    const t = targetOf(req.body, { runner, project: proj?.name ?? '' });
+    if (typeof t === 'string') return reply.code(400).send({ error: t });
+    log(p, req, id, { runner, cwd, target: t });
+    const src: Source = { kind: 'terminal', runner, id, cwd, title: req.body?.title ? String(req.body.title).slice(0, 120) : null };
+    try { return { ok: true, ...(await hub!.handoff.begin(src, t, { by: p.user })) }; } catch (err) { return fail(reply, err); }
+  });
+
+  /**
+   * Before the sheet commits to another machine or account: what exists only
+   * on the old machine (uncommitted files, unpushed commits, no upstream).
+   */
+  app.post<{ Body: { source?: { kind?: string; id?: string; runner?: string; cwd?: string }; target?: Target } }>('/api/v1/claude/handoff/check', async (req, reply) => {
+    if (!gate(req, reply)) return;
+    const s = req.body?.source ?? {};
+    let runner: string; let cwd: string;
+    if (s.kind === 'casa') {
+      const row = UUID.test(String(s.id)) ? hub!.store.get(String(s.id)) : null;
+      if (!row) return notFound(reply);
+      runner = row.runner; cwd = row.cwd;
+    } else {
+      runner = String(s.runner ?? ''); cwd = String(s.cwd ?? '');
+      if (!hub!.runnerList().some((r) => r.id === runner) || !cwd) return reply.code(400).send({ error: 'bad_source' });
+    }
+    const target = String(req.body?.target?.runner ?? runner);
+    const list = hub!.runnerList();
+    const src = list.find((r) => r.id === runner);
+    const dst = list.find((r) => r.id === target);
+    if (!dst) return reply.code(400).send({ error: 'bad_target' });
+    const cross = target !== runner;
+    if (!cross) return { cross: false, other_account: false, warnings: [], git: null };
+    if (!hub!.online(runner)) return { cross, other_account: dst.account !== src?.account, warnings: [`${src?.machine ?? runner} is offline: casa cannot check what exists only there`], git: null };
+    const r = await hub!.handoff.localOnly(runner, cwd, src?.machine ?? runner);
+    return { cross, other_account: dst.account !== src?.account, ...r };
+  });
+
+  /** One handoff: its document, provenance and where it is stored. The document view reads this. */
+  app.get<{ Params: { hid: string } }>('/api/v1/claude/handoffs/:hid', async (req, reply) => {
+    if (!gate(req, reply)) return;
+    const h = hub!.handoff.store.get(Number(req.params.hid));
+    if (!h || h.kind !== 'handoff') return notFound(reply);
+    const parse = (x: string | null) => { try { return x ? JSON.parse(x) : null; } catch { return null; } };
+    return {
+      id: h.id, state: h.state, detail: h.detail, requested_at: h.requested_at, by: h.by,
+      source: { kind: h.src_kind, id: h.old_id, runner: h.src_runner, title: h.src_title, in_casa: !!hub!.store.get(h.old_id) },
+      target: parse(h.target), new_id: h.new_id, writer_id: h.writer_id, steps: parse(h.steps), warnings: parse(h.warnings) ?? [],
+      doc: h.doc, doc_path: h.doc_path,
+    };
+  });
+
+  /** The Archived filter: casa's archived sessions and the terminal sessions casa has hidden. */
+  app.get('/api/v1/claude/archived', async (req, reply) => {
+    if (!gate(req, reply)) return;
+    const title = (id: string | null) => (id ? hub!.store.get(id)?.title ?? null : null);
+    return {
+      sessions: hub!.store.archivedList().map((s) => ({ ...s, moved_title: title(s.moved_to) })),
+      terminal: hub!.handoff.store.hidden().map((h) => ({ ...h, moved_title: title(h.moved_to) })),
+    };
+  });
+
+  /**
+   * Archive (or bring back) a terminal session: a casa-side flag keyed by
+   * runner + transcript id. The transcript file is never moved or deleted.
+   */
+  app.post<{ Params: { runner: string; id: string }; Body: { archived?: boolean; cwd?: string; title?: string } }>('/api/v1/claude/external/:runner/:id/archive', async (req, reply) => {
+    const p = gate(req, reply);
+    if (!p) return;
+    const { runner, id } = req.params;
+    if (!UUID.test(id) || !hub!.entries.some((e) => e.id === runner)) return notFound(reply);
+    const on = req.body?.archived !== false;
+    log(p, req, id, { runner, archived: on });
+    if (on) hub!.handoff.store.hide({ runner, tid: id, by: p.user, title: req.body?.title ? String(req.body.title).slice(0, 120) : null, cwd: req.body?.cwd ? String(req.body.cwd).slice(0, 1000) : null });
+    else hub!.handoff.store.unhide(runner, id);
+    hub!.broadcastOverview();
+    return { ok: true, archived: on };
   });
 
   // ----------------------------------------------------------------- usage ---
@@ -375,10 +496,24 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
   });
 
   // ------------------------------------------- sessions casa did not start ---
-  app.get<{ Querystring: { runner?: string } }>('/api/v1/claude/external', async (req, reply) => {
+  /**
+   * A machine's terminal sessions, newest first, a page at a time (`offset`,
+   * `limit`; `older` says whether more exist). Archived ones leave the list and
+   * take no place on a page (the Archived filter shows them). A runner older
+   * than the paging returns one array; it is filtered here the same way.
+   */
+  app.get<{ Querystring: { runner?: string; offset?: string; limit?: string } }>('/api/v1/claude/external', async (req, reply) => {
     if (!gate(req, reply)) return;
     const runner = String(req.query.runner ?? '');
-    try { return { runner, sessions: await hub!.request(runner, 'external_list', { owned: hub!.store.ids() }, 20_000) }; } catch (err) { return fail(reply, err); }
+    const offset = Math.max(0, Number(req.query.offset) || 0);
+    const limit = Math.min(200, Math.max(1, Number(req.query.limit) || 60));
+    try {
+      const hiddenIds = hub!.handoff.store.hidden(runner).map((h) => h.tid);
+      const hidden = new Set(hiddenIds);
+      const r = await hub!.request<any>(runner, 'external_list', { owned: hub!.store.ids(), hidden: hiddenIds, page: true, offset, limit }, 20_000);
+      const page = Array.isArray(r) ? { sessions: r, total: r.length, offset: 0, older: false } : r;
+      return { runner, sessions: (page.sessions ?? []).filter((x: any) => !hidden.has(x?.id)), total: page.total ?? null, offset: page.offset ?? offset, older: !!page.older, archived: hidden.size };
+    } catch (err) { return fail(reply, err); }
   });
 
   app.get<{ Params: { runner: string; id: string }; Querystring: { cwd?: string } }>('/api/v1/claude/external/:runner/:id', async (req, reply) => {
@@ -402,6 +537,8 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
       if (!UUID.test(id)) return notFound(reply);
       if (req.body?.confirm !== true) return reply.code(400).send({ error: 'confirm_required' });
       if (hub!.store.get(id)) return reply.code(409).send({ error: 'already_in_casa' });
+      const hid = hub!.handoff.store.isHidden(runner, id);
+      if (hid?.moved_to) return reply.code(409).send({ error: 'moved', detail: 'that session was handed off; continue in the new one', id: hid.moved_to });
       const entry = hub!.entries.find((e) => e.id === runner);
       const hello = hub!.runnerList().find((r) => r.id === runner);
       if (!entry || !hello) return notFound(reply);

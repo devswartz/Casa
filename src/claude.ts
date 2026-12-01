@@ -29,7 +29,8 @@ import type { Principal } from './auth.js';
 import type { Push } from './push.js';
 import type { Audit } from './audit.js';
 import { signedPath } from './sign.js';
-import { HANDOFF_PROMPT, UsageService, UsageStore, extractHandoff, windowsOf } from './usage.js';
+import { UsageService, UsageStore, windowsOf } from './usage.js';
+import { Handoffs, type HandoffTimeouts } from './handoff.js';
 
 // ------------------------------------------------------------ runner auth ---
 
@@ -100,7 +101,9 @@ export interface SessionRow {
    * (kind 'agent', resumed each time, with a description other agents can
    * read) beside today's ad-hoc sessions. Nullable, so nothing breaks.
    */
-  kind: 'session' | 'agent'; name: string | null; description: string | null;
+  kind: 'session' | 'agent' | 'handoff_writer'; name: string | null; description: string | null;
+  /** Set when the Hand off procedure moved this session on: it is read-only history from then on. */
+  moved_to: string | null;
   /**
    * Manager/worker teams (runner feature `team1`). A top manager has role
    * 'manager' and no parent; a worker has a parent (its DIRECT manager) and a
@@ -126,14 +129,16 @@ const TEAM_COLUMNS: [string, string][] = [
   ['task', 'TEXT'], ['scope', 'TEXT'], ['branch', 'TEXT'], ['worktree', 'TEXT'], ['model_reason', 'TEXT'],
   ['budget', 'TEXT'], ['ask_deploy', 'INTEGER NOT NULL DEFAULT 0'], ['team_state', 'TEXT'],
   ['team_wait', 'INTEGER NOT NULL DEFAULT 0'], ['report', 'TEXT'], ['rotated_to', 'TEXT'],
+  // Hand off (src/handoff.ts): the session it moved to.
+  ['moved_to', 'TEXT'],
 ];
 
 export interface EventRow { seq: number; ts: number; e: Record<string, unknown> }
 
-type TeamField = 'role' | 'parent_id' | 'root_id' | 'depth' | 'task' | 'scope' | 'branch' | 'worktree' | 'model_reason' | 'budget' | 'ask_deploy' | 'team_state' | 'team_wait' | 'report' | 'rotated_to';
+type TeamField = 'role' | 'parent_id' | 'root_id' | 'depth' | 'task' | 'scope' | 'branch' | 'worktree' | 'model_reason' | 'budget' | 'ask_deploy' | 'team_state' | 'team_wait' | 'report' | 'rotated_to' | 'moved_to';
 const TEAM_BLANK: Pick<SessionRow, TeamField> = {
   role: null, parent_id: null, root_id: null, depth: 0, task: null, scope: null, branch: null, worktree: null,
-  model_reason: null, budget: null, ask_deploy: 0, team_state: null, team_wait: 0, report: null, rotated_to: null,
+  model_reason: null, budget: null, ask_deploy: 0, team_state: null, team_wait: 0, report: null, rotated_to: null, moved_to: null,
 };
 
 export class ClaudeStore {
@@ -243,11 +248,11 @@ export class ClaudeStore {
   create(row: Omit<SessionRow, 'pending' | 'kind' | 'name' | 'description' | TeamField> & Partial<Pick<SessionRow, 'kind' | 'name' | 'description' | TeamField>>): void {
     this.db.prepare(`INSERT INTO claude_sessions (id, runner, account, machine, project, cwd, title, status, mode, model, owner,
       created_at, last_activity, fault, detail, tokens_in, tokens_out, origin, api_key_source, archived, kind, name, description,
-      role, parent_id, root_id, depth, task, scope, branch, worktree, model_reason, budget, ask_deploy, team_state, team_wait, report, rotated_to)
+      role, parent_id, root_id, depth, task, scope, branch, worktree, model_reason, budget, ask_deploy, team_state, team_wait, report, rotated_to, moved_to)
       VALUES (@id, @runner, @account, @machine, @project, @cwd, @title, @status, @mode, @model, @owner,
       @created_at, @last_activity, @fault, @detail, @tokens_in, @tokens_out, @origin, @api_key_source, @archived,
       @kind, @name, @description, @role, @parent_id, @root_id, @depth, @task, @scope, @branch, @worktree, @model_reason,
-      @budget, @ask_deploy, @team_state, @team_wait, @report, @rotated_to)`).run({ ...TEAM_BLANK, kind: 'session', name: null, description: null, ...row });
+      @budget, @ask_deploy, @team_state, @team_wait, @report, @rotated_to, @moved_to)`).run({ ...TEAM_BLANK, kind: 'session', name: null, description: null, ...row });
   }
 
   addRateLimit(r: { runner: string; account: string; session_id: string | null; ts: number; info: Record<string, any>; windows: Record<string, any> | null }): void {
@@ -287,6 +292,12 @@ export class ClaudeStore {
   list(limit = 200): SessionRow[] {
     return this.db.prepare(`SELECT s.*, (SELECT COUNT(*) FROM claude_pending p WHERE p.session_id = s.id) AS pending
       FROM claude_sessions s WHERE archived = 0 ORDER BY last_activity DESC LIMIT ?`).all(limit) as SessionRow[];
+  }
+
+  /** Archived sessions (the list's Archived filter), newest first. Writers are bookkeeping, not history. */
+  archivedList(limit = 200): SessionRow[] {
+    return this.db.prepare(`SELECT s.*, 0 AS pending FROM claude_sessions s WHERE archived = 1 AND kind != 'handoff_writer'
+      AND parent_id IS NULL ORDER BY last_activity DESC LIMIT ?`).all(limit) as SessionRow[];
   }
 
   ids(): string[] { return (this.db.prepare('SELECT id FROM claude_sessions').all() as { id: string }[]).map((r) => r.id); }
@@ -410,8 +421,6 @@ export function teamUsage(hub: Pick<ClaudeHub, 'store' | 'use'>, days: number, n
   return [...by.values()].map((g) => ({ ...g, avg_weighted: g.workers ? g.weighted / g.workers : 0 })).sort((a, b) => b.weighted - a.weighted);
 }
 
-/** Sent to a manager by casa's Fresh start: its rotation is the hand-over. */
-export const ROTATE_PROMPT = 'Fresh start requested from casa. Call mcp__casa__rotate_self now with a complete handoff (goal, decisions, every worker\'s state, next steps), then end your turn.';
 
 export class WorkerReadOnlyError extends Error {
   constructor() { super('worker sessions are read-only here: they answer only to their manager'); }
@@ -420,6 +429,8 @@ export class WorkerReadOnlyError extends Error {
 export class ManagerExistsError extends Error {
   constructor(readonly existing: SessionRow) { super(`project ${existing.project} already has a manager: “${existing.title}”`); }
 }
+
+export class ReadOnlyError extends Error {}
 
 export class OfflineError extends Error {
   constructor(readonly runner: string) { super(`runner ${runner} is offline — nothing was sent`); }
@@ -435,7 +446,7 @@ export interface Usage { windows: Record<string, { utilization: number; resetsAt
  */
 export const PROTOCOL = 1;
 /** Frame kinds this casa accepts beyond v1's originals; sent in `welcome`. */
-export const FEATURES = ['scan1', 'team1'] as const;
+export const FEATURES = ['scan1', 'team1', 'handoff1'] as const;
 
 export interface RunnerHello {
   runner: string; account: string; machine: string; platform?: string; version?: string; sdk?: string | null;
@@ -486,11 +497,13 @@ export class ClaudeHub {
   /** Usage analytics over every transcript the runners scan (src/usage.ts). */
   readonly useStore: UsageStore;
   readonly use: UsageService;
+  /** The Hand off procedure (src/handoff.ts). */
+  readonly handoff: Handoffs;
 
   constructor(
     readonly store: ClaudeStore,
     readonly entries: RunnerEntry[],
-    readonly deps: { push: Push | null; audit: Audit | null; log: (m: string) => void; signingSecret: string; urlTtlSec?: number; tz?: string; defaultMode?: string },
+    readonly deps: { push: Push | null; audit: Audit | null; log: (m: string) => void; signingSecret: string; urlTtlSec?: number; tz?: string; defaultMode?: string; handoff?: Partial<HandoffTimeouts> },
   ) {
     this.useStore = new UsageStore(store.db);
     this.use = new UsageService(this.useStore, {
@@ -499,6 +512,7 @@ export class ClaudeHub {
       runners: () => this.runnerList().map((r) => ({ id: r.id, account: r.account, machine: r.machine, online: r.online })),
       snaps: (account, since) => store.rateLimitSnaps(account, since),
     });
+    this.handoff = new Handoffs(this, deps.handoff ?? {});
   }
 
   /**
@@ -602,6 +616,18 @@ export class ClaudeHub {
         this.ack(conn, f.id);
         this.pushMeters(touched);
         return;
+      }
+      case 'handoff_req': {
+        // A manager's rotate_self: run the Hand off procedure on it, within its project.
+        if (!conn.hello) return;
+        const row = this.store.get(String(f.sid ?? ''));
+        if (row && row.runner === conn.entry.id && row.role === 'manager' && !row.parent_id) {
+          if (!this.handoff.busy(row.id) && !row.moved_to) {
+            this.handoff.begin({ kind: 'casa', id: row.id }, { runner: row.runner, project: row.project }, { by: row.owner, why: String(f.note ?? '') || 'rotate_self' })
+              .catch((e) => this.ingest(this.store.get(row.id)!, null, Date.now(), { k: 'note', level: 'error', text: `Hand off not started: ${(e as Error).message}` }));
+          }
+        } else this.deps.log(`claude: handoff_req from ${conn.entry.id} for a session that is not its top manager`);
+        return this.ack(conn, f.id);
       }
       case 'delta': {
         const sid = String(f.sid);
@@ -811,8 +837,8 @@ export class ClaudeHub {
       patch.tokens_in = row.tokens_in + (u.input ?? 0) + (u.cache_read ?? 0) + (u.cache_write ?? 0);
       patch.tokens_out = row.tokens_out + (u.output ?? 0);
       if (!this.store.pendingRids(row.id).length) notify = e.subtype === 'success' ? 'done' : 'error';
-      const h = this.useStore.pendingHandoff(row.id);
-      if (h) queueMicrotask(() => { void this.finishHandoff(h, e); });
+      // The Hand off procedure's own turns, and the writer's, are not "Claude finished".
+      if (row.kind === 'handoff_writer' || this.handoff.busy(row.id)) notify = null;
     } else if (k === 'ask') {
       if (row.parent_id) {
         // A worker never has a phone approval: its questions go to its manager
@@ -837,6 +863,7 @@ export class ClaudeHub {
     }
     this.store.update(row.id, patch);
     const fresh = this.store.get(row.id)!;
+    this.handoff?.onEvent(fresh, e);
     this.fanOut(fresh, seq, ts, e);
     if (notify) void this.notify(fresh, notify, e);
     return seq;
@@ -926,6 +953,8 @@ export class ClaudeHub {
     if (!push?.configured()) return;
     // Workers never reach Devon: no pushes, whatever happens to them.
     if (row.parent_id) return;
+    // A handoff writer is bookkeeping: its card shows everything, except a billing fault.
+    if (row.kind === 'handoff_writer' && why !== 'fault') return;
     // A manager's turn often ends while its workers still run: that is not
     // "finished". It pushes when it needs Devon, or when the batch is done.
     let batch = false;
@@ -998,7 +1027,15 @@ export class ClaudeHub {
     return out;
   }
 
-  async start(o: { runner: string; project: string; text: string; images?: ImageIn[]; files?: FileIn[]; model?: string | null; mode?: Mode; owner: string; manager?: boolean }): Promise<SessionRow> {
+  /**
+   * `id`, `title`, `kind`, `archived`, `bare` and `firstEvent` are the Hand off
+   * procedure's: a pre-allocated id (the old session is archived as "moved to"
+   * it before it starts), the old title, and the tool-less writer session.
+   */
+  async start(o: {
+    runner: string; project: string; text: string; images?: ImageIn[]; files?: FileIn[]; model?: string | null; mode?: Mode; owner: string; manager?: boolean;
+    id?: string; title?: string; kind?: SessionRow['kind']; archived?: boolean; bare?: boolean; firstEvent?: Record<string, unknown>;
+  }): Promise<SessionRow> {
     const conn = this.runners.get(o.runner);
     if (!conn?.hello) throw new OfflineError(o.runner);
     if (conn.hello.fault) throw new Error(`runner ${o.runner} has a preflight fault: ${conn.hello.fault.code}`);
@@ -1010,24 +1047,28 @@ export class ClaudeHub {
       const existing = this.store.activeManager(o.runner, project.name);
       if (existing) throw new ManagerExistsError(existing);
     }
+    if (o.bare && !(conn.hello.features ?? []).includes('handoff1')) throw new Error(`runner ${o.runner} is too old for Hand off; update it first`);
     const def = this.defaultModeFor(o.runner);
     const mode: Mode = o.mode && (MODES as readonly string[]).includes(o.mode) ? o.mode : def;
-    const id = randomUUID();
+    const id = o.id ?? randomUUID();
+    if (this.store.get(id)) throw new Error('session id already in use');
     const now = Date.now();
-    const title = titleFrom(o.text);
+    const title = o.title ? String(o.title).slice(0, 120) : titleFrom(o.text);
     this.store.create({
       id, runner: o.runner, account: conn.entry.account, machine: conn.hello.machine, project: project.name, cwd: project.path,
       title, status: 'starting', mode, model: o.model || null, owner: o.owner, created_at: now, last_activity: now,
-      fault: null, detail: null, tokens_in: 0, tokens_out: 0, origin: 'casa', api_key_source: null, archived: 0,
+      fault: null, detail: null, tokens_in: 0, tokens_out: 0, origin: 'casa', api_key_source: null, archived: o.archived ? 1 : 0,
+      kind: o.kind ?? 'session',
       ...(o.manager ? { role: 'manager' as const, root_id: id, ask_deploy: settings.ask_deploy ? 1 : 0, team_state: 'working' } : {}),
     });
     if (mode !== def) this.store.update(id, { mode_pinned: 1 });
+    if (o.firstEvent) this.ingest(this.store.get(id)!, null, now, o.firstEvent);
     try {
       const paths = await this.uploadFiles(o.runner, project.path, o.files ?? []);
       const { blocks, fids } = this.content(id, o.text, o.images ?? [], paths);
       this.ingest(this.store.get(id)!, null, now, { k: 'user', text: o.text, images: fids, files: paths, by: o.owner });
       const team = this.teamArg(this.store.get(id)!);
-      await this.request(o.runner, 'start', { sid: id, project: project.name, content: blocks, model: o.model || null, mode, title, ...(team ? { team } : {}) });
+      await this.request(o.runner, 'start', { sid: id, project: project.name, content: blocks, model: o.model || null, mode, title, ...(team ? { team } : {}), ...(o.bare ? { bare: true } : {}) });
     } catch (err) {
       this.ingest(this.store.get(id)!, null, Date.now(), { k: 'status', status: 'error', detail: (err as Error).message });
       throw err;
@@ -1051,6 +1092,8 @@ export class ClaudeHub {
   async send(row: SessionRow, o: { text: string; images?: ImageIn[]; files?: FileIn[]; by: string }): Promise<void> {
     if (row.parent_id) throw new WorkerReadOnlyError();
     if (row.status === 'fault') throw new Error('this session was stopped by the billing guard; start a new one');
+    const ro = this.readOnly(row);
+    if (ro) throw new ReadOnlyError(ro);
     if (!this.online(row.runner)) throw new OfflineError(row.runner);
     const paths = await this.uploadFiles(row.runner, row.cwd, o.files ?? []);
     const { blocks, fids } = this.content(row.id, o.text, o.images ?? [], paths);
@@ -1065,9 +1108,23 @@ export class ClaudeHub {
     }
   }
 
+  /**
+   * Why Devon cannot type into a session that is otherwise fine: it was
+   * handed off (history now), it is a handoff writer, or a hand off is running
+   * on it (the procedure's own turns are the only input until it ends).
+   */
+  readOnly(row: SessionRow): string | null {
+    if (row.moved_to) return 'this session was handed off and is read-only; continue in the new one';
+    if (row.kind === 'handoff_writer') return 'a handoff writer is read-only';
+    if (this.handoff.busy(row.id)) return 'a hand off is running on this session; wait for it to finish';
+    return null;
+  }
+
   /** casa-started (or taken-over) sessions are the only ones casa may type into. */
   controllable(row: SessionRow): string | null {
     if (row.parent_id) return 'worker sessions answer only to their manager';
+    const ro = this.readOnly(row);
+    if (ro) return ro;
     if (row.status === 'fault') return 'this session was stopped by the billing guard; start a new one';
     if (!this.online(row.runner)) return `runner ${row.runner} is offline — nothing was sent`;
     return null;
@@ -1084,7 +1141,7 @@ export class ClaudeHub {
    */
   async compact(row: SessionRow, by: string): Promise<void> {
     const why = this.controllable(row);
-    if (why) throw row.status === 'fault' || row.parent_id ? new Error(why) : new OfflineError(row.runner);
+    if (why) throw row.status === 'fault' || row.parent_id ? new Error(why) : this.readOnly(row) ? new ReadOnlyError(why) : new OfflineError(row.runner);
     this.ingest(row, null, Date.now(), { k: 'user', text: '/compact', by, command: true });
     try {
       const team = this.teamArg(row);
@@ -1096,64 +1153,21 @@ export class ClaudeHub {
   }
 
   /**
-   * One-tap Fresh start, step 1: ask THIS session for a handoff. Step 2 runs
-   * when its turn ends (finishHandoff): a new session in the same project
-   * starts from the handoff, and the two are linked both ways. Refused while
-   * a turn is running, so the handoff is the very next reply.
+   * Fresh start, as the usage phase named it: now the Hand off procedure to
+   * the same project with a fresh context (src/handoff.ts). A manager's team
+   * carries over to the new manager.
    */
-  async fresh(row: SessionRow, by: string): Promise<{ handoff: number }> {
-    const why = this.controllable(row);
-    if (why) throw row.status === 'fault' || row.parent_id ? new Error(why) : new OfflineError(row.runner);
-    if (['starting', 'running', 'waiting'].includes(row.status)) throw new Error('Claude is mid-turn; let it finish or interrupt it first');
-    if (this.teamArg(row)) {
-      // A manager's Fresh start is its own rotation: only it can hand the
-      // team over (rotate_self re-parents the workers in the runner).
-      await this.send(row, { text: ROTATE_PROMPT, by });
-      return { handoff: 0 };
-    }
-    if (this.useStore.pendingHandoff(row.id)) throw new Error('a handoff is already being written');
-    const conn = this.runners.get(row.runner);
-    if (!conn?.hello?.projects.some((p) => p.name === row.project)) throw new Error(`runner ${row.runner} no longer offers project ${row.project}`);
-    const seq = this.ingest(row, null, Date.now(), { k: 'user', text: HANDOFF_PROMPT, by, command: true });
-    const id = this.useStore.addHandoff(row.id, seq, by);
-    this.ingest(this.store.get(row.id)!, null, Date.now(), { k: 'note', text: 'Fresh start: writing a handoff, then a new session starts from it' });
-    try {
-      await this.request(row.runner, 'send', { sid: row.id, cwd: row.cwd, mode: row.mode, model: row.model, content: [{ type: 'text', text: HANDOFF_PROMPT }], takeover: false });
-    } catch (err) {
-      this.useStore.setHandoff(id, { state: 'failed', detail: (err as Error).message });
-      this.ingest(this.store.get(row.id)!, null, Date.now(), { k: 'note', level: 'error', text: `Fresh start not delivered: ${(err as Error).message}` });
-      throw err;
-    }
-    return { handoff: id };
-  }
-
-  /** Fresh start, step 2. Any failure is a visible note in the old session, never a silent stop. */
-  async finishHandoff(h: { id: number; old_id: string; after_seq: number; by: string }, turn: Record<string, unknown>): Promise<void> {
-    const old = this.store.get(h.old_id);
-    if (!old) return;
-    const fail = (why: string) => {
-      this.useStore.setHandoff(h.id, { state: 'failed', detail: why });
-      this.ingest(this.store.get(old.id)!, null, Date.now(), { k: 'note', level: 'error', text: `Fresh start stopped: ${why}` });
-    };
-    if (turn.subtype !== 'success') return fail(`the handoff turn ended with ${String(turn.subtype)}`);
-    const text = this.store.events(old.id, h.after_seq).filter((x) => x.e.k === 'text' && !x.e.parent).map((x) => String(x.e.text ?? '')).join('\n');
-    const handoff = extractHandoff(text);
-    if (!handoff) return fail('the reply had no <handoff>…</handoff> block, so nothing was started');
-    try {
-      const fresh = await this.start({
-        runner: old.runner, project: old.project, model: old.model, mode: old.mode, owner: h.by,
-        text: `Continuing: ${old.title}\n\nThis is a fresh session picking up from an earlier one (${old.id}). Its handoff:\n\n${handoff}`,
-      });
-      this.linkHandoff(old, fresh, h.id, 'Fresh start: continued in a new session');
-    } catch (err) {
-      fail(`the new session did not start: ${(err as Error).message}`);
-    }
+  async fresh(row: SessionRow, by: string): Promise<{ handoff: number; card: string | null; new_id: string }> {
+    if (row.parent_id) throw new WorkerReadOnlyError();
+    const r = await this.handoff.begin({ kind: 'casa', id: row.id }, { runner: row.runner, project: row.project }, { by });
+    return { handoff: r.hid, card: r.card, new_id: r.new_id };
   }
 
   /**
    * A session continued in another: the handoff row is marked started and
-   * both logs link to each other. The ONE place Fresh start and a manager's
-   * rotation record a hand-over (the Hand off procedure will replace this).
+   * both logs link to each other. Only the LEGACY rotation uses it now (a
+   * runner without `handoff1` rotating on its own); the Hand off procedure
+   * links its own sessions (src/handoff.ts).
    */
   linkHandoff(old: SessionRow, fresh: SessionRow, handoffId: number, note: string): void {
     this.useStore.setHandoff(handoffId, { state: 'started', new_id: fresh.id });

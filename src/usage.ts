@@ -474,7 +474,7 @@ export class UsageStore {
       .run(oldId, Date.now(), afterSeq, by).lastInsertRowid);
   }
   pendingHandoff(oldId: string): { id: number; old_id: string; after_seq: number; by: string } | null {
-    return (this.db.prepare("SELECT * FROM claude_handoffs WHERE old_id = ? AND state = 'writing' ORDER BY id DESC LIMIT 1").get(oldId) as any) ?? null;
+    return (this.db.prepare("SELECT * FROM claude_handoffs WHERE old_id = ? AND state IN ('writing', 'running') ORDER BY id DESC LIMIT 1").get(oldId) as any) ?? null;
   }
   setHandoff(id: number, patch: { state: string; new_id?: string | null; detail?: string | null }): void {
     this.db.prepare('UPDATE claude_handoffs SET state = ?, new_id = COALESCE(?, new_id), detail = ? WHERE id = ?').run(patch.state, patch.new_id ?? null, patch.detail ?? null, id);

@@ -263,40 +263,7 @@ test('Compact: sends /compact as a plain-string prompt through send, logged as a
   h.close();
 });
 
-test('Fresh start: the handoff reply starts a linked session; no handoff block is a visible failure', async () => {
-  const h = await setup();
-  const s = await h.hub.start({ runner: 'ct105', project: 'proj', text: 'build the thing', owner: 'devon' });
-  h.ev(s.id, { k: 'status', status: 'idle' });
-  await until(() => h.store.get(s.id).status === 'idle');
-  await h.hub.fresh(h.store.get(s.id), 'devon');
-  await assert.rejects(() => h.hub.fresh(h.store.get(s.id), 'devon'), /already being written/);
-  h.ev(s.id, { k: 'text', text: 'Here:\n<handoff>Goal: build the thing. Next: test it.</handoff>' });
-  h.ev(s.id, { k: 'turn', subtype: 'success', usage: {} });
-  await until(() => h.hub.useStore.handoffsOf(s.id).to.length === 1);
-  const fresh = h.hub.useStore.handoffsOf(s.id).to[0];
-  const first = h.got.filter((f) => f.op === 'start').at(-1);
-  assert.equal(first.args.sid, fresh);
-  assert.match(first.args.content.at(-1).text, /Goal: build the thing\. Next: test it\./);
-  assert.equal(h.store.get(fresh).project, 'proj');
-  assert.equal(h.hub.useStore.handoffsOf(fresh).from, s.id);
-  assert.ok(h.store.events(s.id).some((x) => x.e.link === fresh));
-
-  // Second session: the reply has no block → nothing starts, and it says so.
-  const t = await h.hub.start({ runner: 'ct105', project: 'proj', text: 'y', owner: 'devon' });
-  h.ev(t.id, { k: 'status', status: 'idle' });
-  await until(() => h.store.get(t.id).status === 'idle');
-  const starts = h.got.filter((f) => f.op === 'start').length;
-  await h.hub.fresh(h.store.get(t.id), 'devon');
-  h.ev(t.id, { k: 'text', text: 'I would rather not.' });
-  h.ev(t.id, { k: 'turn', subtype: 'success', usage: {} });
-  await until(() => h.store.events(t.id).some((x) => x.e.k === 'note' && /Fresh start stopped/.test(x.e.text)));
-  assert.equal(h.got.filter((f) => f.op === 'start').length, starts);
-  // And it is refused mid-turn.
-  h.ev(t.id, { k: 'status', status: 'running' });
-  await until(() => h.store.get(t.id).status === 'running');
-  await assert.rejects(() => h.hub.fresh(h.store.get(t.id), 'devon'), /mid-turn/);
-  h.close();
-});
+// Fresh start is the Hand off procedure now: test/handoff.test.mjs.
 
 test('audit additions: fresh-session overhead, idle wakes, subagent share by model', () => {
   const st = new UsageStore(new Database(':memory:'));
