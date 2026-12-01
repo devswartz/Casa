@@ -1458,6 +1458,7 @@ const CL = {
   events: [], lastSeq: 0, pending: [], delta: '', ws: null, wsTimer: 0,
   draft: { text: '', images: [], files: [] }, slash: null, ext: {}, extCwd: {}, extView: null,
   form: {}, sending: false, commands: [],
+  closed: {}, // list groups the viewer collapsed, by key; outlives every repaint
 };
 
 async function probeClaude() {
@@ -1563,13 +1564,13 @@ const wide = () => matchMedia('(min-width:1024px)').matches;
 
 function claudePaintSide() {
   const side = $('cl-side');
-  if (side) side.innerHTML = listHtml(CL.ov, CL.ext);
+  if (side) side.innerHTML = listHtml(CL.ov, CL.ext, Date.now(), CL.closed);
 }
 
 function claudePaintList() {
   const el = $('view-claude');
   el.classList.remove('split');
-  el.innerHTML = listHtml(CL.ov, CL.ext);
+  el.innerHTML = listHtml(CL.ov, CL.ext, Date.now(), CL.closed);
 }
 
 function claudeCommands() {
@@ -1739,9 +1740,20 @@ function claudeWire(el) {
     const row = t.closest('[data-sid]');
     if (row) { location.hash = `claude/${row.dataset.sid}`; return; }
     if (t.closest('[data-new]')) { location.hash = 'claude/new'; return; }
+    const grp = t.closest('[data-group]');
+    if (grp) {
+      // Toggled in place, not repainted: the list may be in the sidebar or the main view.
+      const open = grp.getAttribute('aria-expanded') !== 'true';
+      if (open) delete CL.closed[grp.dataset.group]; else CL.closed[grp.dataset.group] = true;
+      grp.setAttribute('aria-expanded', String(open));
+      grp.closest('.cgroup').classList.toggle('shut', !open);
+      grp.closest('.cgroup').querySelector('.cgb').hidden = !open;
+      return;
+    }
     const ld = t.closest('[data-ext]');
     if (ld) {
       const id = ld.dataset.ext;
+      delete CL.closed[`ext:${id}`];
       CL.ext[id] = { loading: true };
       claudePaintList();
       try { CL.ext[id] = await apiJson(`/api/v1/claude/external?runner=${encodeURIComponent(id)}`); }

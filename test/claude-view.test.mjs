@@ -5,6 +5,9 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   askHtml, badge, buildLog, composerHtml, diffHtml, diffLines, listHtml, logHtml, md, mediaHtml, sessionHeadHtml, usageLine,
 } from '../web/assets/claude-view.js';
@@ -154,6 +157,36 @@ test('the list: grouped by project, waiting first in the verdict, offline badge,
   assert.match(html, /claiming to be <b>ghost<\/b>/);
   assert.match(html, /Push is not configured/);
   assert.match(html, /data-new type="button" disabled/, 'no online runner, no new session');
+});
+
+test('every list group toggles: a header button with aria-expanded and a chevron, state from `closed`', () => {
+  const ov = {
+    runners: [{ id: 'ct105', account: 'personal', machine: 'CT105', online: true, projects: [], usage: null }],
+    sessions: [{ id: 'a', runner: 'ct105', project: 'home', title: 'One', status: 'idle', machine: 'CT105', account: 'personal', last_activity: Date.now() }],
+  };
+  const ext = { ct105: { sessions: [{ id: 'z', title: 'Over there', cwd: '/home/agent', last: Date.now(), live: true }] } };
+  const open = listHtml(ov, ext);
+  assert.match(open, /<button class="cgh" type="button" data-group="p:home" aria-expanded="true">/);
+  assert.match(open, /<button class="cgh" type="button" data-group="ext:ct105" aria-expanded="true">.*Elsewhere on CT105/);
+  assert.equal((open.match(/class="cchev"/g) || []).length, 2, 'a chevron on every group');
+  assert.match(open, /data-ext-open="ct105\/z"/);
+  assert.doesNotMatch(open, / hidden>/);
+
+  const shut = listHtml(ov, ext, Date.now(), { 'ext:ct105': true, 'p:home': true });
+  assert.match(shut, /class="cgroup shut"><h3><button class="cgh" type="button" data-group="p:home" aria-expanded="false">/);
+  assert.match(shut, /class="cgroup ext shut"><h3><button class="cgh" type="button" data-group="ext:ct105" aria-expanded="false">/);
+  assert.equal((shut.match(/<div class="cgb" hidden>/g) || []).length, 2, 'bodies stay in the DOM, hidden, so a tap can reopen without a repaint');
+
+  // Not loaded yet: the same header, collapsed, and a tap fetches.
+  const unloaded = listHtml(ov, {});
+  assert.match(unloaded, /class="cgroup ext shut"><h3><button class="cgh" type="button" data-ext="ct105" aria-expanded="false">/);
+});
+
+test('app.js keeps the collapsed set across repaints and toggles the header in place', () => {
+  const app = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '../web/assets/app.js'), 'utf8');
+  assert.equal((app.match(/listHtml\(CL\.ov, CL\.ext, Date\.now\(\), CL\.closed\)/g) || []).length, 2, 'both the list and the sidebar');
+  assert.match(app, /t\.closest\('\[data-group\]'\)/);
+  assert.match(app, /setAttribute\('aria-expanded', String\(open\)\)/);
 });
 
 test('no dollar figure anywhere; usage reads as the subscription windows', () => {

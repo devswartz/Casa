@@ -389,7 +389,18 @@ export function sessionRowHtml(s, ov, now = Date.now()) {
   </button>`;
 }
 
-export function listHtml(ov, ext = {}, now = Date.now()) {
+/**
+ * A collapsible group on the list page. The header is a real <button>, so a tap,
+ * Enter or Space toggles it; `aria-expanded` and the chevron show the state.
+ * `load` makes the header fetch first (Elsewhere, before its first open).
+ */
+export function groupHtml({ key, icon, title, note = '', body = '', open = true, cls = '', load = null }) {
+  const act = load ? `data-ext="${esc(load)}"` : `data-group="${esc(key)}"`;
+  return `<section class="cgroup${cls ? ` ${cls}` : ''}${open ? '' : ' shut'}"><h3><button class="cgh" type="button" ${act} aria-expanded="${open}">${svg(icon)}${title}<s>${note}</s><i class="cchev">${svg('chevron_right')}</i></button></h3><div class="cgb"${open ? '' : ' hidden'}>${body}</div></section>`;
+}
+
+/** `closed[key]` = the viewer collapsed that group; app.js keeps it across the 20 s refresh. */
+export function listHtml(ov, ext = {}, now = Date.now(), closed = {}) {
   if (!ov) return '<p class="empty">loading…</p>';
   const sessions = ov.sessions || [];
   const waiting = sessions.filter((s) => s.status === 'waiting').length;
@@ -418,16 +429,20 @@ export function listHtml(ov, ext = {}, now = Date.now()) {
     if (!groups.has(s.project)) groups.set(s.project, []);
     groups.get(s.project).push(s);
   }
-  const grouped = [...groups.entries()].map(([p, list]) => `<section class="cgroup"><h3>${svg('deployed_code')}${esc(p)}<s>${list.length}</s></h3>${list.map((s) => sessionRowHtml(s, ov, now)).join('')}</section>`).join('');
+  const grouped = [...groups.entries()].map(([p, list]) => groupHtml({
+    key: `p:${p}`, icon: 'deployed_code', title: esc(p), note: list.length, open: !closed[`p:${p}`],
+    body: list.map((s) => sessionRowHtml(s, ov, now)).join(''),
+  })).join('');
 
   const extHtml = (ov.runners || []).filter((r) => r.online).map((r) => {
     const x = ext[r.id];
-    if (!x) return `<button class="cext-load" data-ext="${esc(r.id)}" type="button">${svg('terminal')}Other sessions on ${esc(r.machine || r.id)}</button>`;
-    if (x.error) return `<p class="cline bad">${esc(x.error)}</p>`;
-    if (x.loading) return '<p class="empty">looking…</p>';
-    return `<section class="cgroup ext"><h3>${svg('terminal')}Elsewhere on ${esc(r.machine || r.id)}<s>read-only</s></h3>${x.sessions.length ? x.sessions.map((s) =>
+    const g = { key: `ext:${r.id}`, icon: 'terminal', title: `Elsewhere on ${esc(r.machine || r.id)}`, note: 'read-only', cls: 'ext' };
+    if (!x) return groupHtml({ ...g, open: false, load: r.id });
+    if (x.error) return groupHtml({ ...g, open: !closed[g.key], body: `<p class="cline bad">${esc(x.error)}</p>` });
+    if (x.loading) return groupHtml({ ...g, body: '<p class="empty">looking…</p>' });
+    return groupHtml({ ...g, open: !closed[g.key], body: x.sessions.length ? x.sessions.map((s) =>
       `<button class="crow ext" data-ext-open="${esc(r.id)}/${esc(s.id)}" data-cwd="${esc(s.cwd || '')}" type="button"><span class="crow-t"><b>${esc(s.title)}</b>${s.live ? '<span class="cbadge run">Live elsewhere</span>' : '<span class="cbadge idle">Not controllable</span>'}</span>
-      <span class="crow-s">${esc(s.cwd || '')} · ${esc(ago(s.last, now))}${s.where ? ` · ${esc(s.where)}` : ''}</span></button>`).join('') : '<p class="empty">None.</p>'}</section>`;
+      <span class="crow-s">${esc(s.cwd || '')} · ${esc(ago(s.last, now))}${s.where ? ` · ${esc(s.where)}` : ''}</span></button>`).join('') : '<p class="empty">None.</p>' });
   }).join('');
 
   return `<div class="labhd ${head[0]}"><i></i><b>${esc(head[1])}</b><s>Claude Code</s></div>
