@@ -1506,6 +1506,25 @@ function claudeFocus() {
   if (CL.ws?.readyState === 1) CL.ws.send(JSON.stringify({ type: 'focus', sid: S.view === 'claude' ? CL.sid : null, visible: !document.hidden }));
 }
 addEventListener('visibilitychange', () => { claudeFocus(); if (!document.hidden && S.view === 'claude' && CL.sid) claudeSync(); });
+// A new deploy while the app sat in the background. The iOS shell (WKWebView) has
+// no service worker and iOS resumes the suspended page as it was, so without this
+// Devon keeps running yesterday's code until he force-quits. On return to the
+// foreground, at most once a minute: if the server's index names a different
+// asset version than the one this page loaded, reload, unless something typed
+// would be lost (any non-empty textarea or text input); then wait for the next return.
+const LOADED_V = new URL(import.meta.url).searchParams.get('v');
+let versionCheckedAt = 0;
+addEventListener('visibilitychange', async () => {
+  if (document.hidden || !LOADED_V || Date.now() - versionCheckedAt < 60_000) return;
+  versionCheckedAt = Date.now();
+  try {
+    const html = await (await fetch('/', { cache: 'no-store', credentials: 'same-origin' })).text();
+    const live = /app\.js\?v=([0-9a-z]+)/.exec(html)?.[1];
+    if (!live || live === LOADED_V) return;
+    const typing = [...document.querySelectorAll('textarea, input[type="text"], input:not([type])')].some((el) => el.value && el.value.trim());
+    if (!typing) location.reload();
+  } catch { /* offline: try again on the next return */ }
+});
 // The Claude tab's badge, seen from another tab: the socket only lives while Claude is open, so re-read on return.
 addEventListener('visibilitychange', async () => {
   if (document.hidden || S.view === 'claude' || CL.available !== true) return;
