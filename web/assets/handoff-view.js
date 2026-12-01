@@ -162,8 +162,3 @@ export function deleteConfirm(s) {
 export function movedHtml(s, title) {
   return `<p class="cnote lock hmovedbar">${svg('update')}<span>Handed off: this session is read-only history. Continue in <a href="#claude/${esc(s.moved_to)}" data-sid="${esc(s.moved_to)}">${esc(title || 'the new session')}</a>.</span></p>`;
 }
-
-/** The bulk-archive bar while terminal sessions are being picked. */
-export function selectBarHtml(n) {
-  return `<div class="hselbar"><span>${n} selected</span><button type="button" class="no" data-sel-cancel>Cancel</button><button type="button" class="yes" data-bulk-archive${n ? '' : ' disabled'}>Archive ${n || ''}</button></div>`;
-}

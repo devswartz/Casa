@@ -14,7 +14,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { WebSocketServer, WebSocket } from 'ws';
 import { ClaudeHub, ClaudeStore, authenticateRunner, parseRunners, secretHash, teamView } from '../dist/claude.js';
-import { popoverHtml, indicatorHtml, workerAccountHtml } from '../web/assets/claude-view.js';
+import { workerAccountHtml } from '../web/assets/claude-view.js';
+import { machineCardHtml } from '../web/assets/machines-view.js';
 import { acctChip, workerHeadHtml } from '../web/assets/team-view.js';
 
 const SECRET = 'r'.repeat(48);
@@ -188,22 +189,21 @@ const runner = (o = {}) => ({
   ...o,
 });
 
-test('page: the machine popover has the Auto/Personal/Work choice and each account\'s state; one account looks as before', () => {
+test('page: the Usage page\'s machine card has the Auto/Personal/Work choice; one account looks as before', () => {
   const r = runner();
-  const pop = popoverHtml(r, { runners: [r] }, {}, NOW);
-  assert.match(pop, /New workers/);
-  for (const o of ['auto', 'personal', 'work']) assert.match(pop, new RegExp(`data-wacct="${o}"`));
-  assert.match(pop, /data-wacct="auto"[^>]*aria-pressed="true"/);
-  assert.match(pop, /Managers stay on Personal/);
-  assert.match(pop, /has no usable token \(ENOENT\)/, 'a missing token is shown, not hidden');
-  assert.doesNotMatch(pop, /5-hour|7-day/, 'windows live on the account chips, not the machine');
+  const card = machineCardHtml(r, { runners: [r] }, {}, NOW);
+  assert.match(card, /New workers/);
+  for (const o of ['auto', 'personal', 'work']) assert.match(card, new RegExp(`data-wacct="${o}"`));
+  assert.match(card, /data-wacct="auto"[^>]*aria-pressed="true"/);
+  assert.match(card, /Personal <s>manager<\/s> · Work/);
+  assert.doesNotMatch(card, /5-hour|7-day|5h|7d/, 'windows live on the account cards, not the machine');
   // Offline or an old runner: the buttons are there but disabled.
   assert.match(workerAccountHtml(runner({ online: false })), /disabled/);
-  // One account: no selector, the old Account row.
+  // One account: no selector, the plain Account row.
   const one = runner({ accounts: [runner().accounts[0]], limits: runner().accounts[0].limits });
-  const p1 = popoverHtml(one, { runners: [one] }, {}, NOW);
-  assert.doesNotMatch(p1, /data-wacct|New workers/);
-  assert.match(p1, /<dt>Account<\/dt><dd>Personal<\/dd>/);
+  const c1 = machineCardHtml(one, { runners: [one] }, {}, NOW);
+  assert.doesNotMatch(c1, /data-wacct|New workers/);
+  assert.match(c1, /<dt>Account<\/dt><dd>Personal<\/dd>/);
 });
 
 test('page: a worker chosen onto an account shows it and why; a one-account worker shows nothing new', () => {

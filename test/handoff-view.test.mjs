@@ -5,9 +5,9 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { archivedHtml, handoffCardHtml, handoffDocHtml, handoffSheetHtml, handoffTarget, movedHtml, selectBarHtml, targetsOf } from '../web/assets/handoff-view.js';
+import { archivedHtml, handoffCardHtml, handoffDocHtml, handoffSheetHtml, handoffTarget, movedHtml, targetsOf } from '../web/assets/handoff-view.js';
 import { sessionSheetHtml } from '../web/assets/session-sheet.js';
-import { FILTERS, handoffable, listHtml, logHtml, md, sessionHeadHtml, extHeadHtml } from '../web/assets/claude-view.js';
+import { handoffable, listHtml, logHtml, md, sessionHeadHtml, extHeadHtml } from '../web/assets/claude-view.js';
 
 const R = (id, o = {}) => ({ id, account: 'personal', machine: id.toUpperCase(), online: true, features: ['team1', 'handoff1'], projects: [{ name: 'home', path: '/h' }, { name: 'app', path: '/h/app' }], models: [], ...o });
 const OV = { runners: [R('lab'), R('work', { account: 'work', projects: [{ name: 'repo', path: 'C:\\r' }] }), R('old', { features: ['team1'] })], sessions: [] };
@@ -73,8 +73,7 @@ test('document view: provenance as a header, the body as markdown, the saved pat
   assert.match(html, /⚠ 1 commit not pushed/);
 });
 
-test('Archived: a filter; moved sessions link where they went; terminal ones can come back; bulk-archive rows are checkboxes', () => {
-  assert.deepEqual(FILTERS.map(([k]) => k), ['all', 'casa', 'archived']);
+test('Archive: its own page off the home; moved sessions link where they went; terminal ones can come back', () => {
   const a = { sessions: [{ id: 's1', title: 'Old work', project: 'home', moved_to: 'n1', moved_title: 'Old work' }], terminal: [{ runner: 'lab', tid: 't1', title: 'tmux junk', archived_at: 1 }, { runner: 'lab', tid: 't2', title: 'moved', moved_to: 'n2', archived_at: 1 }] };
   const html = archivedHtml(a);
   assert.match(html, /moved to <a href="#claude\/n1"/);
@@ -83,13 +82,10 @@ test('Archived: a filter; moved sessions link where they went; terminal ones can
   assert.match(archivedHtml({ sessions: [], terminal: [] }), /Nothing archived/);
   const ov = { runners: [R('lab')], sessions: [] };
   const ext = { lab: { sessions: [{ id: 't3', title: 'quiet', cwd: '/h', last: Date.now() - 600_000 }, { id: 't4', title: 'busy', cwd: '/h', last: Date.now(), live: true }], older: true } };
-  const list = listHtml(ov, ext, Date.now(), {}, { select: new Set(['lab/t3']), selectBar: selectBarHtml(1) });
-  assert.match(list, /data-sel="lab\/t3" checked/);
-  assert.match(list, /data-sel="lab\/t4" disabled/, 'a live one cannot be picked');
-  assert.match(list, /Archive 1/);
-  assert.match(list, /data-older="lab"/, 'older sessions are reachable');
-  assert.match(listHtml(ov, ext, Date.now(), {}, {}), /data-select/);
-  assert.match(listHtml(ov, ext, Date.now(), {}, { filter: 'archived', archived: '<i>ARCH</i>' }), /<i>ARCH<\/i>/);
+  const list = listHtml(ov, ext, Date.now());
+  assert.match(list, /data-archive-page/, 'the home ends in an Archive row');
+  assert.match(list, /data-terminals>All 2</, 'the Terminals page has the rest, and older pages');
+  assert.doesNotMatch(list, /data-sel=|data-select|data-filter/, 'no select mode or filter on the home: swipe and Archive all live on the Terminals page');
 });
 
 test('Hand off is offered on casa sessions (not workers, writers or moved ones), and on quiet terminal sessions', () => {

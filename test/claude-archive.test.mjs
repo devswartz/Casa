@@ -350,8 +350,8 @@ const views = async () => ({
   ...(await import('../web/assets/team-view.js')),
 });
 
-test('views: Archive sits beside Hand off on a top session only; the manager card has its own Archive', async () => {
-  const { sessionHeadHtml, teamCardHtml } = await views();
+test('views: Archive sits beside Hand off on a top session only; the home\'s Projects Edit offers Archive and Hide project', async () => {
+  const { sessionHeadHtml, listHtml } = await views();
   const base = { id: 'aaaaaaaa-0000-4000-8000-000000000000', title: 'T', project: 'proj', runner: 'ct105', status: 'idle', mode: 'default', archived: 0, kind: 'session' };
   const { sessionSheetHtml } = await import('../web/assets/session-sheet.js');
   const sheet = (s) => sessionSheetHtml({ s, ov: { runners: [] }, online: true });
@@ -359,11 +359,13 @@ test('views: Archive sits beside Hand off on a top session only; the manager car
   assert.doesNotMatch(sessionHeadHtml(base, { runners: [] }, true), /data-archive/, 'not in the header any more');
   assert.doesNotMatch(sheet({ ...base, parent_id: 'p' }), /data-archive/, 'a worker goes with its manager');
   assert.doesNotMatch(sheet({ ...base, archived: 1 }), /data-archive/, 'already archived: Archived brings it back');
-  const card = teamCardHtml({ manager: { ...base, role: 'manager', pending: 0 }, members: [{ id: W1, team_state: 'working' }] });
-  assert.match(card, /data-archive="aaaaaaaa-0000-4000-8000-000000000000"/);
-  assert.match(card, /aria-label="Archive T and its team"/);
-  assert.match(card.split('data-archive')[0], /data-team-fold/, 'the fold stays, Archive beside it');
-  assert.doesNotMatch(card, /<button[^>]*data-sid[^>]*>(?:(?!<\/button>)[\s\S])*data-archive/, 'never nested inside the card\'s open button');
+  const ov = { runners: [{ id: 'ct105', online: true, projects: [] }], sessions: [{ ...base, role: 'manager', pending: 0 }, { id: W1, parent_id: base.id, root_id: base.id, team_state: 'working', title: 'w' }] };
+  assert.doesNotMatch(listHtml(ov, {}, 1), /data-archive=|data-hide-project/, 'not until Edit');
+  const edit = listHtml(ov, {}, 1, {}, { edit: true });
+  assert.match(edit, /data-proj-edit aria-pressed="true">Done/);
+  assert.match(edit, /data-archive="aaaaaaaa-0000-4000-8000-000000000000">Archive</);
+  assert.match(edit, /data-hide-project="proj" data-hide-runner="ct105">Hide project</);
+  assert.doesNotMatch(edit, /<button[^>]*data-sid[^>]*>(?:(?!<\/button>)[\s\S])*data-archive/, 'never nested inside the row\'s open button');
 });
 
 test('views: the Archived filter offers Unarchive and Delete for casa sessions, and Show again for hidden projects', async () => {

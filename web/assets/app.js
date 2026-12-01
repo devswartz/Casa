@@ -19,8 +19,9 @@ import {
   ago, askHtml, attachVerdict, composerHtml, isHeic, extComposer, extHeadHtml, extViewState, latestTodos, listHtml, logHtml, machineName, md, mergeSessions,
   newHtml, sessionHeadHtml, todoHtml,
 } from './claude-view.js?v=25';
-import { archiveConfirm, archivedHtml, deleteConfirm, handoffDocHtml, handoffSheetHtml, handoffTarget, movedHtml, selectBarHtml } from './handoff-view.js?v=25';
-import { defaultsHtml, teamPageHtml, teamPanelHtml, teamStripHtml, workerHeadHtml } from './team-view.js?v=25';
+import { archiveConfirm, archivedHtml, deleteConfirm, handoffDocHtml, handoffSheetHtml, handoffTarget, movedHtml } from './handoff-view.js?v=25';
+import { needsCount, tabBadgeHtml, wireNeeds } from './needs-view.js?v=25';
+import { defaultsHtml, teamPageHtml, teamStripHtml, workerHeadHtml } from './team-view.js?v=25';
 import { machinesSectionHtml } from './machines-view.js?v=25';
 import { followDom } from './claude-scroll.js?v=25';
 import { goBack, goTo, replaceWith } from './claude-nav.js?v=25';
@@ -1472,18 +1473,10 @@ const CL = {
   term: { machine: 'all', open: new Set(), unwire: null }, // the Terminals page (terminals-view.js)
   form: {}, sending: false,
   closed: {}, // list groups the viewer collapsed, by key; outlives every repaint
-  ui: { filter: claudeFilterSaved(), pop: null, teams: {} }, // All / Started in casa, the open account/machines popover, unfolded teams
-  team: null, teamOpen: claudeTeamOpenSaved(), teamTimer: 0, teamDefs: null, teamSaved: null, // the open session's team panel
+  ui: { edit: false }, // the home's Projects section in Edit (Archive / Hide project on each row)
+  team: null, teamTimer: 0, teamSaved: null, // the open session's team (strip, worker head)
   follow: null, listY: null, sideY: 0, // see claude-scroll.js / claude-nav.js
 };
-
-function claudeTeamOpenSaved() {
-  try { return localStorage.getItem('casa.claude.teamOpen') !== '0'; } catch { return true; }
-}
-
-function claudeFilterSaved() {
-  try { const f = localStorage.getItem('casa.claude.filter'); return f === 'casa' || f === 'archived' ? f : 'all'; } catch { return 'all'; }
-}
 
 async function probeClaude() {
   if (!(S.me.surfaces || []).some((s) => s.name === 'claude')) { CL.available = false; return; }
@@ -1513,11 +1506,17 @@ function claudeFocus() {
   if (CL.ws?.readyState === 1) CL.ws.send(JSON.stringify({ type: 'focus', sid: S.view === 'claude' ? CL.sid : null, visible: !document.hidden }));
 }
 addEventListener('visibilitychange', () => { claudeFocus(); if (!document.hidden && S.view === 'claude' && CL.sid) claudeSync(); });
+// The Claude tab's badge, seen from another tab: the socket only lives while Claude is open, so re-read on return.
+addEventListener('visibilitychange', async () => {
+  if (document.hidden || S.view === 'claude' || CL.available !== true) return;
+  try { CL.ov = await apiJson('/api/v1/claude'); claudeBadge(); } catch { /* the badge keeps its last count */ }
+});
 
 function claudeFrame(f) {
   if (f.type === 'meter') { if (f.sid === CL.sid) { CL.meter = { ...(CL.meter || {}), ...f.meter }; usagePaintMeter(); } return; }
   if (f.type === 'overview') {
     CL.ov = f;
+    claudeBadge();
     if (CL.sid) { CL.online = !!(f.runners || []).find((r) => r.id === CL.session?.runner)?.online; claudePaintHead(); claudePaintComposer(); }
     if (CL.extView) claudePaintExt();
     claudePaintSide();
@@ -1595,29 +1594,78 @@ const wide = () => matchMedia('(min-width:1024px)').matches;
 
 function claudePaintSide() {
   const side = $('cl-side');
+  if (side && claudeListBusy()) { CL.listDirty = true; return; }
   if (side) side.innerHTML = listHtml(CL.ov, CL.ext, Date.now(), CL.closed, claudeListUi());
 }
 
-/** What the list draws beyond the overview: the Usage button, the Archived filter, the bulk-archive bar. */
+/** What the home draws beyond the overview: whether Projects is in Edit. */
 function claudeListUi() {
-  return {
-    ...CL.ui, tools: USAGE_BUTTON,
-    archived: CL.ui.filter === 'archived' ? archivedHtml(CL.archived, Date.now(), ago) : '',
-    selectBar: CL.ui.select ? selectBarHtml(CL.ui.select.size) : '',
-  };
+  return { edit: CL.ui.edit };
 }
 
+/**
+ * The home on its own (a phone), or, on a computer, the three columns of
+ * mockup 07: the nav, the home column (#cl-side) and an empty chat column
+ * until a project is picked. A reader typing an answer into a Needs-you card
+ * is never repainted under their fingers: the repaint waits for focusout.
+ */
 function claudePaintList() {
   const el = $('view-claude');
+  if (claudeListBusy()) { CL.listDirty = true; return; }
+  if (wide()) {
+    if (!el.classList.contains('split') || !$('cl-side') || !$('cl-pick')) {
+      el.classList.add('split');
+      el.innerHTML = `<div class="cside" id="cl-side"></div><div class="cmain"><div class="cpick" id="cl-pick"><b>Pick a project</b><span>Its conversation opens here.</span></div></div>`;
+    }
+    claudePaintSide();
+    return;
+  }
   el.classList.remove('split');
   el.innerHTML = listHtml(CL.ov, CL.ext, Date.now(), CL.closed, claudeListUi());
 }
 
+/** Focus in a Needs-you card's form: a repaint now would drop the caret. */
+function claudeListBusy() {
+  const a = document.activeElement;
+  return !!(a && a.closest?.('.cn') && a.matches('input, textarea'));
+}
+
+/** The Needs-you cards' clicks (needs-view.js), wired once on the page that holds them. */
+function claudeWireNeeds(el) {
+  if (CL.needsWired === el) return;
+  CL.needsWired = el;
+  wireNeeds(el, {
+    needs: () => CL.ov?.needs || [],
+    post: async (sid, body) => {
+      const r = await api(`/api/v1/claude/sessions/${encodeURIComponent(sid)}/answer`, { method: 'POST', body: JSON.stringify(body) });
+      const d = await r.json().catch(() => ({}));
+      return { ok: r.ok, detail: d.detail || d.error || (r.ok ? '' : String(r.status)) };
+    },
+    open: (sid) => claudeGo(`claude/${sid}`),
+    repaint: () => claudeRepaintLists(),
+    error: (text) => banner(text),
+  });
+  el.addEventListener('focusout', () => setTimeout(() => {
+    if (CL.listDirty && !claudeListBusy()) { CL.listDirty = false; claudeRepaintLists(); }
+  }, 0));
+}
+
+/** The Claude tab's badge: how many things need Devon (overview.needs). */
+function claudeBadge() {
+  const b = document.querySelector('#tabs [data-view="claude"]');
+  if (!b) return;
+  b.querySelector('.tabbadge')?.remove();
+  b.insertAdjacentHTML('beforeend', tabBadgeHtml(needsCount(CL.ov)));
+}
+
 function claudeRepaintLists() {
+  claudeBadge();
+  if (claudeListBusy()) { CL.listDirty = true; return; }
   claudePaintSide();
   usagePaintMachines();
   if (!CL.sid && CL.route === 'claude') claudePaintList();
   if (CL.route === 'claude/terminals') claudePaintTerminals();
+  if (CL.route === 'claude/archive') claudePaintArchive();
 }
 
 /**
@@ -1724,15 +1772,25 @@ function claudePaintTeam() {
   if (!el) return;
   const s = CL.session;
   if (!s || (!s.parent_id && s.role !== 'manager')) { el.innerHTML = ''; return; }
-  const defs = claudeIsManager() ? ((CL.ov?.projects || []).find((p) => p.runner === s.runner && p.project === s.project)
-    || { runner: s.runner, project: s.project, manager_default: false, ask_deploy: false, models: { light: 'haiku', standard: 'sonnet', heavy: 'opus' } }) : null;
-  const keepDefs = el.querySelector('details.cdefs')?.open;
-  el.innerHTML = `${s.parent_id ? workerHeadHtml(s, CL.team) : ''}${teamStripHtml(CL.team, { self: s.id, max: wide() ? 6 : 2 })}${teamPanelHtml(CL.team, { self: s.id, open: CL.teamOpen, defaults: defs, isManager: claudeIsManager() })}`;
-  if (CL.teamSaved && defs) {
-    const d = el.querySelector('details.cdefs');
-    if (d) d.outerHTML = defaultsHtml(defs, CL.teamSaved).replace('<details class="cdefs">', '<details class="cdefs" open>');
-    CL.teamSaved = null;
-  } else if (keepDefs) el.querySelector('details.cdefs')?.setAttribute('open', '');
+  // The strip replaced the in-chat Team panel (redesign chunk 8/10): the team page has every worker and the project defaults.
+  el.innerHTML = `${s.parent_id ? workerHeadHtml(s, CL.team) : ''}${teamStripHtml(CL.team, { self: s.id, max: wide() ? 6 : 2 })}`;
+}
+
+/** A project's team defaults (manager mode, ask before deploy, model tiers), as the team page edits them. */
+function claudeProjectDefs(runner, project) {
+  return (CL.ov?.projects || []).find((p) => p.runner === runner && p.project === project)
+    || { runner, project, manager_default: false, ask_deploy: false, models: { light: 'haiku', standard: 'sonnet', heavy: 'opus' } };
+}
+
+/** The team page's body: the workers, then (for a top manager) the project's defaults, open after a save. */
+function claudeTeamPageHtml(t) {
+  const root = t?.root;
+  const defs = root && root.role === 'manager' && !root.parent_id && root.runner && root.project ? claudeProjectDefs(root.runner, root.project) : null;
+  const saved = CL.teamSaved;
+  CL.teamSaved = null;
+  const keep = $('cl-teampage')?.querySelector('details.cdefs')?.open;
+  const d = defs ? defaultsHtml(defs, saved) : '';
+  return `${teamPageHtml(t)}${saved || keep ? d.replace('<details class="cdefs">', '<details class="cdefs" open>') : d}`;
 }
 
 /** The team digest (meters come from the scanner, so it is fetched, not pushed). At most every 3 s. */
@@ -1762,7 +1820,7 @@ async function claudeTeamDefaults(form) {
     CL.ov.projects = [...(CL.ov.projects || []).filter((p) => !(p.runner === d.runner && p.project === d.project)), d];
   }
   CL.teamSaved = r.ok ? { ok: true, text: 'Saved. New workers and managers use these.' } : { ok: false, text: `Not saved: ${d.detail || d.error || r.status}` };
-  claudePaintTeam();
+  if ($('cl-teampage') && CL.teamPage) $('cl-teampage').innerHTML = claudeTeamPageHtml(CL.teamPage);
 }
 
 function claudePaintLog() {
@@ -1983,13 +2041,7 @@ function claudeWire(el) {
   el.onclick = async (ev) => {
     const t = ev.target;
     if (t.closest('[data-back]')) { goBack(CLNAV); return; }
-    const dot = t.closest('[data-pop]');
-    if (dot || (CL.ui.pop && !t.closest('.cpop'))) {
-      // An account's or the machines' popover: its chip toggles it, a tap anywhere else closes it.
-      CL.ui.pop = dot && CL.ui.pop !== dot.dataset.pop ? dot.dataset.pop : null;
-      claudeRepaintLists();
-      if (dot) return;
-    }
+    if (t.closest('.cn')) return; // a Needs-you card: needs-view.js owns its clicks (claudeWireNeeds)
     const wa = t.closest('[data-wacct]');
     if (wa) {
       // Auto / <account> for new workers on that machine (runner/src/accounts.mjs).
@@ -2003,34 +2055,15 @@ function claudeWire(el) {
       claudeRepaintLists();
       return;
     }
-    const flt = t.closest('[data-filter]');
-    if (flt) {
-      CL.ui.filter = ['casa', 'archived'].includes(flt.dataset.filter) ? flt.dataset.filter : 'all';
-      CL.ui.select = null;
-      try { localStorage.setItem('casa.claude.filter', CL.ui.filter); } catch { /* a convenience only */ }
-      if (CL.ui.filter === 'archived') { CL.archived = null; claudeLoadArchived(); }
-      claudeRepaintLists();
-      return;
-    }
+    if (t.closest('[data-proj-edit]')) { CL.ui.edit = !CL.ui.edit; claudeRepaintLists(); return; }
+    if (t.closest('[data-terminals]')) { claudeGo('claude/terminals'); return; }
+    if (t.closest('[data-archive-page]')) { claudeGo('claude/archive'); return; }
     if (t.closest('[data-latest]')) { CL.follow?.latest(); return; }
     if (archiveClick(t)) return;
     if (sessionSheetClick(t)) return;
     if (handoffClick(t)) return;
     if (usageClick(t)) return;
     if (terminalsClick(t)) return;
-    const fold = t.closest('[data-team-fold]');
-    if (fold) {
-      const id = fold.dataset.teamFold;
-      if (CL.ui.teams[id]) delete CL.ui.teams[id]; else CL.ui.teams[id] = true;
-      claudeRepaintLists();
-      return;
-    }
-    if (t.closest('[data-panel]')) {
-      CL.teamOpen = !CL.teamOpen;
-      try { localStorage.setItem('casa.claude.teamOpen', CL.teamOpen ? '1' : '0'); } catch { /* a convenience only */ }
-      claudePaintTeam();
-      return;
-    }
     if (t.closest('[data-wstop]')) {
       confirmSheet({ title: 'Stop this worker?', body: 'It stops now, and so do any workers under it. Its manager is told. Committed work stays on its branch.', yes: 'Stop', onYes: async () => {
         const r = await api(`/api/v1/claude/sessions/${CL.sid}/stop`, { method: 'POST', body: '{}' });
@@ -2117,11 +2150,6 @@ function claudeWire(el) {
   el.onchange = (ev) => {
     const t = ev.target;
     if (t.matches('[data-attach]')) { claudeAttach(t); return; }
-    if (t.matches('[data-sel]') && CL.ui.select) {
-      if (t.checked) CL.ui.select.add(t.dataset.sel); else CL.ui.select.delete(t.dataset.sel);
-      claudeRepaintLists();
-      return;
-    }
     if (t.matches('[data-askdeploy]')) { claudeAskDeploy(t.checked).then((ok) => { if (!ok) t.checked = !t.checked; }); return; }
     if (t.matches('[data-ctl="mode"]')) { claudePost('mode', { mode: t.value }); return; }
     if (t.matches('[data-ctl="model"]')) { if (t.value) claudePost('model', { model: t.value }); return; }
@@ -2149,12 +2177,14 @@ function claudeWire(el) {
 async function renderClaude(route) {
   const el = $('view-claude');
   if (CL.route !== route) closeSheets(); // a sheet belongs to the page it was opened on
+  const moved = CL.route !== route;
   CL.route = route;
   claudeSocket();
   claudeWire(el);
+  claudeWireNeeds(el);
   const parts = route.split('/');
   const sub = parts[1] || null;
-  const isSession = !!sub && sub !== 'new' && sub !== 'ext' && sub !== 'terminals';
+  const isSession = !!sub && sub !== 'new' && sub !== 'ext' && sub !== 'terminals' && sub !== 'archive';
   if (CL.follow) { CL.follow.stop(); CL.follow = null; }
   clearTimeout(CL.extPoll);
   if (sub !== 'ext') CL.extView = null;
@@ -2176,12 +2206,23 @@ async function renderClaude(route) {
   el.classList.toggle('split', split);
   const main = (html) => {
     el.innerHTML = split ? `<div class="cside" id="cl-side"></div><div class="cmain">${html}</div>` : html;
+    if (moved) scrollTo(0, 0); // a new page starts at its top (a chat then follows its log to the latest)
     claudePaintSide();
     const side = $('cl-side');
     if (side) side.scrollTop = CL.sideY;
     if (split) claudeLoadExt();
   };
 
+  if (sub === 'archive') {
+    CL.sid = null; CL.session = null;
+    document.body.classList.remove('csess');
+    claudeFocus();
+    main('<div id="cl-archive"></div>');
+    CL.archived = null;
+    claudePaintArchive();
+    claudeLoadArchived();
+    return;
+  }
   if (sub === 'terminals') {
     CL.sid = null; CL.session = null;
     document.body.classList.remove('csess');
@@ -2242,7 +2283,11 @@ async function renderClaude(route) {
     main('<div id="cl-teampage"><p class="empty">loading…</p></div>');
     const load = async () => {
       if (CL.route !== route) return;
-      try { const t = await apiJson(`/api/v1/claude/sessions/${encodeURIComponent(sub)}/team`); if (CL.route === route && $('cl-teampage')) $('cl-teampage').innerHTML = teamPageHtml(t); }
+      try {
+        const t = await apiJson(`/api/v1/claude/sessions/${encodeURIComponent(sub)}/team`);
+        // A repaint must not close the defaults form, nor drop what is being typed into it.
+        if (CL.route === route && $('cl-teampage') && !$('cl-teampage').querySelector('form[data-form="tdefs"]')?.contains(document.activeElement)) { CL.teamPage = t; $('cl-teampage').innerHTML = claudeTeamPageHtml(t); }
+      }
       catch (err) { if ($('cl-teampage')) $('cl-teampage').innerHTML = `<p class="empty">Could not load the team: ${esc(err.message)}</p>`; }
       clearTimeout(CL.teamPageTimer);
       CL.teamPageTimer = setTimeout(load, 5000);
@@ -2276,8 +2321,6 @@ async function renderClaude(route) {
  * usage-view.js). Reads only; the two buttons that act — Compact and Fresh
  * start — go to the session's own runner, and only for sessions casa runs.
  */
-// In the list's header, beside the machine indicator: an icon on a phone, labelled where there is room.
-const USAGE_BUTTON = `<button class="cusagebtn" data-usage type="button" aria-label="Usage and efficiency" title="Usage and efficiency">${svg('monitoring')}<span>Usage</span></button>`;
 CL.usage = null; CL.usageDays = 7; CL.meter = null; CL.usageSettings = null; CL.usageSaved = null;
 
 async function usageLoad() {
@@ -2439,7 +2482,13 @@ async function handoffGo() {
   if (d.card && d.card !== CL.sid) claudeGo(`claude/${d.card}`);
 }
 
-/** The Archived filter's contents. */
+/** The Archive page (#claude/archive): archived chats and teams, terminal sessions, hidden projects. */
+function claudePaintArchive() {
+  const el = $('cl-archive');
+  if (!el) return;
+  el.innerHTML = `<div class="chead"><button class="back" data-back type="button" aria-label="Back">${svg('chevron_left')}<span>Back</span></button><span class="chead-t"><b>Archive</b><s>Nothing here is deleted; each can come back</s></span></div>${archivedHtml(CL.archived, Date.now(), ago)}`;
+}
+
 async function claudeLoadArchived() {
   try { CL.archived = await apiJson('/api/v1/claude/archived'); } catch (err) { CL.archived = { error: err.message }; }
   claudeRepaintLists();
@@ -2454,7 +2503,7 @@ async function claudeArchiveExt(list, archived = true) {
   if (failed) banner(`${failed} of ${list.length} not ${archived ? 'archived' : 'brought back'}`);
   for (const k of Object.keys(CL.ext)) CL.ext[k] = { ...CL.ext[k], at: 0 };
   claudeLoadExt(true);
-  if (CL.ui.filter === 'archived') claudeLoadArchived();
+  if (CL.route === 'claude/archive') claudeLoadArchived();
 }
 
 /*
@@ -2491,7 +2540,7 @@ async function claudeHideProject(runner, project, hidden) {
   if (!r.ok) { const d = await r.json().catch(() => ({})); banner(`Not ${hidden ? 'hidden' : 'shown'}: ${d.detail || d.error || r.status}`); return; }
   try { CL.ov = await apiJson('/api/v1/claude'); } catch { /* the overview frame follows */ }
   if (CL.route === 'claude/new') { CL.form = { ...CL.form, project: null }; renderClaude(CL.route); }
-  if (CL.ui.filter === 'archived') claudeLoadArchived();
+  if (CL.route === 'claude/archive') claudeLoadArchived();
 }
 
 /** Clicks the archive pieces own. True when handled. */
@@ -2630,24 +2679,12 @@ function handoffClick(t) {
   }
   const hd = t.closest('[data-hdoc]');
   if (hd) { claudeGo(`claude/handoff/${hd.dataset.hdoc}`); return true; }
-  if (t.closest('[data-select]')) { CL.ui.select = new Set(); claudeRepaintLists(); return true; }
-  if (t.closest('[data-sel-cancel]')) { CL.ui.select = null; claudeRepaintLists(); return true; }
-  if (t.closest('[data-bulk-archive]') && CL.ui.select?.size) {
-    const items = mergeSessions(CL.ov, CL.ext).filter((i) => i.kind === 'ext' && CL.ui.select.has(`${i.runner}/${i.id}`));
-    confirmSheet({ title: `Archive ${items.length} terminal session${items.length === 1 ? '' : 's'}?`, body: 'They leave the list; Archived shows them and can bring each back. No transcript is touched.', yes: 'Archive', onYes: async () => {
-      CL.ui.select = null;
-      await claudeArchiveExt(items.map((i) => ({ runner: i.runner, id: i.id, cwd: i.cwd, title: i.title })));
-    } });
-    return true;
-  }
   const un = t.closest('[data-unarchive]');
   if (un) {
     const [runner, id] = un.dataset.unarchive.split('/');
     claudeArchiveExt([{ runner, id }], false);
     return true;
   }
-  const older = t.closest('[data-older]');
-  if (older) { claudeLoadExtPage(older.dataset.older); return true; }
   return false;
 }
 
@@ -2765,7 +2802,7 @@ function renderTabs() {
     // runners, which is every instance but the house's own.
     || (k === 'claude' && allowed.has('claude') && CL.available === true));
   $('tabs').innerHTML = show.map(([k, label, ic]) =>
-    `<button class="${k === S.view ? 'sel' : ''}" data-view="${k}" type="button">${svg(ic)}<span>${label}</span></button>`).join('');
+    `<button class="${k === S.view ? 'sel' : ''}" data-view="${k}" type="button">${svg(ic)}<span>${label}</span>${k === 'claude' ? tabBadgeHtml(needsCount(CL.ov)) : ''}</button>`).join('');
   $('tabs').onclick = (ev) => {
     const b = ev.target.closest('[data-view]');
     if (b) show_(b.dataset.view);   // always the tab's root, never its last detail

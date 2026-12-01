@@ -1,6 +1,6 @@
 /*
  * The list header's per-ACCOUNT view (src/account-view.ts, rendered by
- * claude-view.js indicatorHtml): readings merged across every runner that
+ * claude-view.js listHtml → usage-view.js accountUsageCardsHtml): readings merged across every runner that
  * uses an account, newest wins; old readings marked stale; machines,
  * problems and worker routing per account. Synthetic data only.
  */
@@ -11,7 +11,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { accountsView, ACCOUNT_STALE_MS } from '../dist/account-view.js';
 import { ClaudeHub, ClaudeStore, parseRunners, secretHash } from '../dist/claude.js';
-import { accountPopoverHtml, accountState, accountUsageLine, indicatorHtml, listHtml } from '../web/assets/claude-view.js';
+import { accountUsageLine, listHtml } from '../web/assets/claude-view.js';
 
 const NOW = Date.UTC(2026, 11, 1, 18);
 const R5 = Math.round(NOW / 1000) + 3 * 3600;
@@ -65,7 +65,6 @@ test('a runner offline: the account is online while any machine using it is; pro
   const bad = { ...CT105, accounts: [acct('work', { default: true }), acct('personal', { token: 'has no usable token (ENOENT)', fault: { code: 'account_mismatch', detail: 'reset differs', at: NOW } })] };
   const p = accountsView([bad], () => [], NOW).find((a) => a.name === 'personal');
   assert.deepEqual(p.problems, ['HomeLab: token has no usable token (ENOENT)', 'HomeLab: account_mismatch: reset differs']);
-  assert.equal(accountState(p), 'bad');
 });
 
 test('hub overview: accounts merged from claude_ratelimits across two runners, both offline', () => {
@@ -99,44 +98,20 @@ const ov = () => ({
   ],
 });
 
-test('page: one chip per account, "Personal" and "Work", with both windows; a stale one says how old', () => {
-  const ind = indicatorHtml(ov(), null, {}, NOW);
-  assert.match(ind, /class="cdot cacc on stale" data-pop="acct:personal"[^>]*><i><\/i><span class="cname">Personal<\/span><span class="cuse">[^]*84%[^]*<em class="cage"[^>]*>45m<\/em>/);
-  assert.match(ind, /class="cdot cacc on" data-pop="acct:work"[^>]*><i><\/i><span class="cname">Work<\/span><span class="cuse">[^]*30%/);
-  assert.doesNotMatch(ind.split('data-pop="acct:work"')[1].split('</button>')[0], /cage|stale/);
-  assert.match(ind, /data-pop="machines"[^>]*aria-label="Machines, 1 of 2 online. HomeLab: Online, Work PC: Offline"[^]*cname">1\/2</);
-  assert.doesNotMatch(ind, /cname">(HomeLab|Work PC)/);
-});
-
-test('page: the account popover has windows and resets, machines and their state, problems, and per-machine routing', () => {
-  const o = ov();
-  const pop = accountPopoverHtml(o.accounts[1], o, NOW);
-  assert.match(pop, /<b>Work<\/b><s>1 of 2 machines online<\/s>/);
-  assert.match(pop, /<dt>5-hour<\/dt><dd><b class="cpv neutral">12%<\/b> · resets /);
-  assert.match(pop, /<dt>7-day<\/dt><dd><b class="cpv neutral">30%<\/b> · resets /);
-  assert.match(pop, /<dt>Read on<\/dt><dd>Work PC<\/dd>/);
-  assert.match(pop, /cmrow on"><i><\/i><span>HomeLab · online <s class="cfc">· default[^]*cmrow off"><i><\/i><span>Work PC · offline/);
-  assert.match(pop, /<dt>Problems<\/dt><dd>None<\/dd>/);
-  // Routing only for the machine with several accounts, named because two machines use Work.
-  assert.match(pop, /<dt>New workers<\/dt><dd><b class="cpacct">HomeLab<\/b><br><span class="cwacct"[^]*data-wacct="auto" data-wacct-runner="ct105" aria-pressed="true"/);
-  assert.doesNotMatch(pop, /data-wacct-runner="workpc"/);
-  // Stale: said in words.
-  assert.match(accountPopoverHtml(o.accounts[0], o, NOW), /class="cstale">stale \(over 30 min old\); it refreshes when a session runs on Personal/);
-  // Never read: said, not drawn as zero.
-  const none = { ...o.accounts[0], limits: null, as_of: null, from: null };
-  assert.match(accountPopoverHtml(none, o, NOW), /no reading yet/);
-  // A problem shows, and the chip goes red.
-  const bad = { ...o.accounts[0], problems: ['HomeLab: token missing'] };
-  assert.match(accountPopoverHtml(bad, o, NOW), /<dt>Problems<\/dt><dd><span class="cerr">HomeLab: token missing<\/span>/);
-  assert.match(indicatorHtml({ ...o, accounts: [bad] }, null, {}, NOW), /class="cdot cacc bad stale"/);
-  // Opened from the header.
-  assert.match(indicatorHtml(o, 'acct:work', {}, NOW), /data-pop="acct:work" aria-expanded="true"[^]*class="cpop" role="dialog" aria-label="Work subscription"/);
+test('page: the home has one Usage card per account, "Personal" and "Work"; a stale one is dated; no chips, no popover', () => {
+  const html = listHtml(ov(), {}, NOW);
+  assert.match(html, /class="hsec"><b>Usage<\/b>[^]*data-usage>Details</);
+  assert.match(html, /class="uhcard on stale"[^>]*aria-label="Personal usage, details"[^]*84%[^]*As of 45 min ago/);
+  assert.match(html, /class="uhcard on"[^>]*aria-label="Work usage, details"[^]*30%/);
+  assert.doesNotMatch(html, /data-pop=|class="cpop|cdot cacc|cmach/, 'the header chips and their popovers are gone (machines live on the Usage page)');
+  // A problem shows on the card, never hidden.
+  const bad = { ...ov().accounts[0], problems: ['HomeLab: token missing'] };
+  assert.match(listHtml({ ...ov(), accounts: [bad] }, {}, NOW), /class="uhcard bad stale"[^]*Needs a look: open Usage/);
 });
 
 test('page: "No machine is online" still comes from the runners, whatever the accounts say', () => {
   const o = { ...ov(), runners: [{ ...CT105, online: false }, WORKPC] };
-  assert.match(listHtml(o, {}, NOW), /No machine is online/);
-  assert.match(indicatorHtml(o, null, {}, NOW), /cmach off"[^>]*0 of 2 online[^]*cname">0\/2</);
+  assert.match(listHtml(o, {}, NOW), /class="hverdict bad"[^]*No machine is online/);
 });
 
 test('page: a session\'s usage line is its OWN account\'s, by name', () => {

@@ -56,3 +56,80 @@
 /* The Claude tab's badge (the assembly wires tabBadgeHtml into the tab). */
 .tabbadge{position:absolute;top:2px;right:calc(50% - 22px);min-width:17px;height:17px;padding:0 4px;border-radius:9px;display:grid;place-items:center;
   font-style:normal;font-size:11px;font-weight:800;line-height:1;color:#1a0d07;background:hsl(38 95% 60%)}
+
+/* ===================================================== the home's frame ===
+   listHtml (claude-view.js): "Claude" and "+", then Needs you · Projects ·
+   Usage · In terminals · Archive. The section heads share one look with the
+   Needs-you head (.cn-h) and the Terminals page's (.tsec). */
+.hhead{display:flex;align-items:center;gap:10px;margin:2px 2px 6px;min-height:44px}
+.hhead h1{margin:0;flex:1;min-width:0;font-size:30px;font-weight:750;letter-spacing:-.03em;line-height:1.1}
+/* Only what is wrong. Never squeezed: it wraps under the title before it truncates. */
+.hverdict{display:inline-flex;align-items:center;gap:6px;flex:0 1 auto;min-width:0;max-width:60%;padding:6px 10px;border-radius:999px;font:inherit;font-size:12.5px;font-weight:680;
+  color:hsl(6 90% 76%);background:hsl(6 80% 50% / .14);box-shadow:inset 0 0 0 .75px hsl(6 80% 60% / .45);cursor:pointer}
+.hverdict.off{color:var(--ink-2);background:rgba(255,255,255,.07);box-shadow:inset 0 0 0 .75px rgba(255,255,255,.12)}
+.hverdict i{width:7px;height:7px;border-radius:50%;flex:none;background:currentColor}
+.hverdict.off i{background:hsl(210 8% 50%)}
+.hverdict span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hplus{display:grid;place-items:center;flex:none;width:44px;height:44px;border-radius:50%;font:inherit;cursor:pointer;
+  color:#1a0d07;background:hsl(var(--lab) 62%);box-shadow:0 8px 22px -10px hsl(var(--lab) 60% / .8)}
+.hplus svg{width:26px;height:26px}
+.hplus:focus-visible,.hact:focus-visible,.harch:focus-visible{outline:2px solid hsl(var(--lab) 72%);outline-offset:2px}
+
+.hsec{display:flex;align-items:baseline;gap:8px;margin:20px 4px 8px;font-size:12px;font-weight:750;letter-spacing:.08em;text-transform:uppercase;color:var(--mute)}
+.hsec b{color:var(--ink-2);font-weight:750}
+.hact{margin-left:auto;padding:6px 2px;font:inherit;font-size:13px;font-weight:650;letter-spacing:0;text-transform:none;color:hsl(var(--lab) 72%);cursor:pointer}
+.cn-h{margin-top:14px}
+.hempty{margin:0 4px;font-size:13px;color:var(--mute)}
+
+/* Projects in Edit: each row keeps its tap, and gains two quiet actions under it. */
+.hpw{margin:0 0 8px}
+.hpw .prow{margin-bottom:0;border-radius:var(--r-sm) var(--r-sm) 0 0}
+.hpedit{display:flex;border-radius:0 0 var(--r-sm) var(--r-sm);background:rgba(255,255,255,.04);box-shadow:inset 0 0 0 .75px rgba(255,255,255,.1)}
+.hpe{flex:1;min-height:40px;font:inherit;font-size:13px;font-weight:650;text-align:center;color:var(--ink-2);cursor:pointer}
+.hpe + .hpe{border-left:.75px solid rgba(255,255,255,.08)}
+
+/* In terminals on the home: the Terminals page's compact rows, without swipe. */
+.hterm .tbody{min-height:44px}
+.hterm .tbody s{margin-left:auto;flex:none;text-decoration:none;font-size:12.5px;color:var(--mute)}
+.hterm .tbody b{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:650}
+
+.harch{display:flex;align-items:center;gap:10px;width:100%;margin:22px 0 8px;padding:12px 13px;border-radius:var(--r-sm);font:inherit;text-align:left;color:var(--ink-2);cursor:pointer;
+  background:rgba(255,255,255,.035);box-shadow:inset 0 0 0 .75px rgba(255,255,255,.08)}
+.harch span{font-size:14.5px;font-weight:650}
+.harch s{flex:1;min-width:0;text-decoration:none;font-size:12px;color:var(--mute);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.harch i{display:grid;place-items:center;flex:none;width:18px;height:18px;color:var(--mute)}
+.harch i svg{width:18px;height:18px}
+
+/* Every page's back control is the chat header's: a chevron in a 36 px box
+   (session-sheet.css). The word beside it overflowed that box; aria-label says it. */
+.chead .back > span{display:none}
+
+/* The Claude tab's badge needs its button as the anchor. */
+.tabs [data-view="claude"]{position:relative}
+
+/* ======================================== a computer: three columns ===
+   Mockup 07: the nav (the sidebar) · the home column · the chat. The home
+   column is #cl-side; with no chat open the third column says so. */
+@media (min-width:1024px){
+  .tabs [data-view="claude"] .tabbadge{position:static;margin-left:auto}
+  #view-claude.split{grid-template-columns:350px minmax(0,1fr);gap:22px;max-width:1440px}
+  #view-claude.split .cside{padding:4px 4px 24px 0}
+  #view-claude.split .cside .hhead h1{font-size:24px}
+  #view-claude.split .cside .uhome{grid-template-columns:1fr 1fr}
+  .cpick{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;min-height:60vh;color:var(--mute);font-size:13.5px;text-align:center}
+  .cpick b{font-size:16px;color:var(--ink-2)}
+  /* A chat keeps the nav on a computer: only a phone gives the tab bar's place to the composer. */
+  body.csess .tabs{display:flex}
+  /* The composer belongs to the chat column only (it used to be fixed to the
+     window at a hard-coded 372 px, which ran it under the home column once the
+     sidebar existed). It sits at the foot of the column and stays in view. */
+  body.csess{padding-bottom:0}
+  #view-claude.split .cmain{display:flex;flex-direction:column;min-width:0;min-height:calc(100vh - 24px)}
+  #view-claude.split #cl-comp{margin-top:auto;position:sticky;bottom:0;z-index:9}
+  #view-claude.split .ccomp{position:static;border-radius:16px 16px 0 0}
+  #view-claude.split .clatest{position:sticky;bottom:104px;align-self:center;left:auto;transform:none}
+  /* A manager's team strip stays under the chat header while the log scrolls (a worker's head is too tall to pin). */
+  #view-claude.split .tstrip{flex-wrap:nowrap;overflow-x:auto}
+  #view-claude.split .tchip{max-width:220px}
+  #view-claude.split #cl-team:has(.tstrip):not(:has(.cwhead)){position:sticky;top:52px;z-index:6;background:linear-gradient(#0b0e14 85%,transparent)}
+}

@@ -14,10 +14,7 @@
  */
 import { svg } from './icons.js?v=25';
 import { esc } from './parts.js?v=25';
-import { ago, ktok, wu as wu0 } from './usage-view.js?v=25';
-
-/** Weighted use; a small non-zero amount must not read as zero. */
-const wu = (x) => (x != null && x > 0 && x < 0.01 ? '&lt;0.01' : wu0(x)); // HTML: it is inserted as markup
+import { ago } from './usage-view.js?v=25';
 
 /** Worker states, as words and a tone. `asking` reads from the manager's side. */
 export const STATE = {
@@ -82,79 +79,10 @@ const roleWord = (r) => (r === 'manager' ? 'Sub-manager' : r === 'deploy' ? 'Dep
 const scopeText = (scope) => (Array.isArray(scope) && scope.length ? scope.map((p) => p || 'everything').join(', ') : '');
 const parseScope = (s) => { if (Array.isArray(s)) return s; try { return JSON.parse(s || '[]'); } catch { return []; } };
 
-// ---------------------------------------------------------------- the list ---
-/**
- * One pinned card per manager. `open` = its workers are unfolded. `meta` is
- * the row's own badge and time markup, from claude-view (so the list keeps one
- * look). Workers fold under it in tree order; a tap opens one read-only.
- */
-export function teamCardHtml({ manager, members }, { open = false, badge = '', when = '', where = '', suffix = '' } = {}) {
-  const c = summarize(members);
-  // What needs Devon comes first; the team summary is the quiet default. The seed prompt never shows here.
-  const need = manager.pending > 0 ? (manager.pending === 1 ? 'Needs your answer' : `${manager.pending} need your answer`) : '';
-  const tone = need || c.waiting ? 'wait' : c.failed ? 'bad' : c.working ? 'run' : '';
-  const rows = open ? treeOrder(manager.id, members).map(({ m, d }) => {
-    const st = stateOf(m);
-    return `<button class="crow cwk ${esc(st)}" data-sid="${esc(m.id)}" type="button" style="--d:${d - 1}">
-      <span class="crow-t"><b>${esc(m.title)}</b>${stateBadge(m)}</span>
-      <span class="crow-s">${m.role !== 'worker' ? `<span class="cwrole">${esc(roleWord(m.role))}</span>` : ''}${m.model ? `<span class="cmodel">${esc(m.model)}</span>` : ''}${scopeText(parseScope(m.scope)) ? `<span class="cscope">${esc(scopeText(parseScope(m.scope)))}</span>` : ''}</span></button>`;
-  }).join('') : '';
-  return `<div class="cteam${tone ? ` ${tone}` : ''}">
-    <button class="crow cmgr ${esc(manager.status)}" data-sid="${esc(manager.id)}" type="button">
-      <span class="crow-t"><i class="cmgr-ic" title="Manager">${svg('account_tree')}</i><b class="cmgr-n">${esc(manager.title)}${suffix ? `<s>${esc(suffix)}</s>` : ''}</b>${badge}</span>
-      <span class="crow-s">${need ? `<span class="cneed">${esc(need)}</span>` : `<span class="csum">${esc(summaryLine(c))}</span>`}${where}${when}</span>
-    </button>
-    <div class="cteam-f">${members.length ? `<button class="cfold" type="button" data-team-fold="${esc(manager.id)}" aria-expanded="${open}">${open ? 'Hide' : 'Show'} the team<s>${members.length}</s><i class="cchev">${svg('chevron_right')}</i></button>` : '<span class="cfold-sp"></span>'}<button class="carch" type="button" data-archive="${esc(manager.id)}" aria-label="Archive ${esc(manager.title)}${members.length ? ' and its team' : ''}">Archive</button></div>
-    ${open ? `<div class="cwks">${rows}</div>` : ''}
-  </div>`;
-}
-
 // -------------------------------------------------------------- the panel ---
-function meterBar(ctx, cap = 200_000) {
-  if (ctx == null) return '<i class="ubar"><i style="width:0"></i></i>';
-  const k = Math.min(1, ctx / cap);
-  return `<i class="ubar${ctx > cap ? ' over' : ''}"><i style="width:${(k * 100).toFixed(1)}%"></i></i>`;
-}
-
 /** The account chip on a worker: only when the runner CHOSE one (it has several), so a one-account machine shows nothing new. */
 export function acctChip(m) {
   return m?.account_reason && m.account ? `<span class="cacct">${esc(m.account)}</span>` : '';
-}
-
-function memberHtml(m, d, self) {
-  const st = stateOf(m);
-  const scope = scopeText(m.scope);
-  const report = m.report?.summary ? `<p class="cmrep">${esc(String(m.report.summary).slice(0, 240))}</p>` : '';
-  return `<button class="cmem ${esc(st)}${m.id === self ? ' self' : ''}" type="button" data-sid="${esc(m.id)}" style="--d:${d - 1}">
-    <span class="cmem-t"><b>${esc(m.title)}</b>${stateBadge(m)}</span>
-    <span class="cmem-s">${m.role !== 'worker' ? `<span class="cwrole">${esc(roleWord(m.role))}</span>` : ''}<span class="cmodel">${esc(m.model || 'default')}</span>${acctChip(m)}${scope ? `<span class="cscope">${esc(scope)}</span>` : ''}${m.branch ? `<span class="cbranch">${esc(m.branch)}</span>` : ''}</span>
-    <span class="cmem-m">${meterBar(m.ctx)}<span>${m.ctx != null ? `${ktok(m.ctx)} context` : 'no usage yet'}${m.cache ? ` · ${m.cache === 'warm' ? 'warm' : 'cold'}` : ''}${m.weighted != null ? ` · ${wu(m.weighted)} wu` : ''}</span></span>
-    ${m.model_reason ? `<span class="cmem-r">${esc(m.model_reason)}</span>` : ''}
-    ${m.account_reason ? `<span class="cmem-r">Account: ${esc(m.account_reason)}</span>` : ''}
-    ${report}
-  </button>`;
-}
-
-/**
- * The team panel, for a manager's view and (read-only, with Stop) a worker's.
- *   team   GET …/sessions/:id/team (or the `team` field of a session read)
- *   self   the session being viewed
- *   open   expanded
- *   defaults  the project's settings (managers only: the editable defaults)
- */
-export function teamPanelHtml(team, { self, open = true, defaults = null, isManager = false } = {}) {
-  if (!team) return '';
-  const root = team.root;
-  const tree = treeOrder(root?.id, team.members || []);
-  const c = team.summary ? { ...team.summary } : summarize(team.members || []);
-  const share = root && team.totals?.weighted ? (root.weighted ?? 0) / team.totals.weighted : null;
-  const head = `<button class="cpanel-h" type="button" data-panel aria-expanded="${open}">${svg('account_tree')}<b>Team</b><s>${esc(summaryLine(c))}</s><i class="cchev">${svg('chevron_right')}</i></button>`;
-  if (!open) return `<section class="cpanel shut">${head}</section>`;
-  const toggle = isManager && root ? `<label class="ctoggle"><input type="checkbox" data-askdeploy${root.ask_deploy ? ' checked' : ''}><span><b>Ask before deploy</b><s>${root.ask_deploy ? 'A deploy waits for your OK on this phone.' : 'The manager deploys on its own.'}</s></span></label>` : '';
-  const mgrRow = root && root.id !== self ? `<button class="cmem mgr" type="button" data-sid="${esc(root.id)}"><span class="cmem-t"><i class="cmgr-ic">${svg('account_tree')}</i><b>${esc(root.title)}</b><span class="cbadge idle">Manager</span></span></button>` : '';
-  const body = tree.length ? tree.map(({ m, d }) => memberHtml(m, d, self)).join('') : '<p class="cline">No workers yet. The manager starts them as it splits the work.</p>';
-  const totals = `<p class="cteam-tot">Team use <b>${wu(team.totals?.weighted ?? null)} wu</b>${share != null ? ` · manager ${Math.round(share * 100)}%` : ''}${root?.ctx != null ? ` · manager context ${ktok(root.ctx)}` : ''}</p>`;
-  return `<section class="cpanel">${head}<div class="cpanel-b">${toggle}${mgrRow}<div class="cmems">${body}</div>${totals}${isManager && defaults ? defaultsHtml(defaults) : ''}</div></section>`;
 }
 
 /** Per-project team defaults: manager mode by default, ask before deploy, the three model tiers. */
@@ -189,14 +117,6 @@ export function workerHeadHtml(s, team) {
     ${report ? `<div class="cwrep ${esc(report.status)}"><b>Report · ${esc(report.status)}</b><p>${esc(report.summary)}</p>${report.tests ? `<p class="tdesc">Tests: ${esc(report.tests)}</p>` : ''}</div>` : ''}
     ${live ? '<button class="cwstop" type="button" data-wstop>Stop this worker</button>' : ''}
   </div>`;
-}
-
-/** The read-only notice that takes the composer's place in a worker's view. */
-export const WORKER_LOCK = 'Workers answer only to their manager. Tell the manager instead.';
-
-/** What a worker's view has where the composer would be: a note, no input. */
-export function workerBarHtml() {
-  return `<div class="ccomp cwlock"><p class="cnote lock">${svg('visibility')}<span>${esc(WORKER_LOCK)}</span></p></div>`;
 }
 
 // ------------------------------------------------------- log event kinds ---

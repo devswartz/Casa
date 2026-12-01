@@ -6,7 +6,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { STALE_MS, chipUsageHtml, curveSvg, forecastWords, heatHtml, meterHtml, popoverUsageRows, settingsHtml, span, usageHtml, windowView } from '../web/assets/usage-view.js';
-import { indicatorHtml } from '../web/assets/claude-view.js';
 
 const S = { cap: 150000, nudge_ctx: 200000, nudge_active_min: 15, resume_idle_min: 60, resume_ctx: 100000 };
 const NOW = 1_800_000_000_000;
@@ -127,16 +126,6 @@ test('header window: the colour is the server forecast; neutral, amber and red, 
   assert.equal(forecastWords(win({ forecast: { tone: 'neutral', judged: false, why: 'too early in the window to forecast' } }), NOW), 'too early in the window to forecast');
   assert.equal(span(200 * 60_000), '3 h 20 min');
   assert.equal(span(40 * 60_000), '40 min');
-});
-
-test('the account chip and its popover carry both windows', () => {
-  const limits = { five_hour: win({ util: 0.12 }), seven_day: win({ util: 0.75 }) };
-  const ov = { runners: [{ id: 'ct105', account: 'personal', online: true, machine: 'HomeLab', limits }], sessions: [],
-    accounts: [{ name: 'personal', limits, as_of: NOW - 60_000, from: 'HomeLab', online: true, problems: [], machines: [{ runner: 'ct105', machine: 'HomeLab', online: true, default: true, multi: false }] }] };
-  const ind = indicatorHtml(ov, 'acct:personal', {}, NOW);
-  assert.match(ind, /<span class="cname">Personal<\/span><span class="cuse">/);
-  assert.match(ind, /<dt>5-hour<\/dt><dd><b class="cpv neutral">12%<\/b> · resets /);
-  assert.match(ind, /<dt>7-day<\/dt>/);
 });
 
 test('header window: the account chip passes its own stale threshold (30 min), not the 15-min default', () => {

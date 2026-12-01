@@ -6,65 +6,17 @@
 
    [hidden]{display:none!important} lives at the top of styles.css. */
 
-/* --- the list: one pinned card per manager -------------------------------- */
-.cteams{display:grid;gap:8px;margin:0 0 14px;grid-template-columns:minmax(0,1fr)}
-.cteam{border-radius:var(--r-sm);background:rgba(17,22,31,.82);box-shadow:inset 0 0 0 .75px hsl(var(--lab) 60% / .35);overflow:hidden}
-.cteam.wait{box-shadow:inset 0 0 0 .75px hsl(38 92% 60% / .55)}
-.cteam.bad{box-shadow:inset 0 0 0 .75px hsl(6 80% 60% / .5)}
-.cteam > .crow.cmgr{margin:0;background:transparent;box-shadow:none;padding:11px 12px 8px}
-.cmgr-ic{display:grid;place-items:center;flex:none;width:22px;height:22px;border-radius:7px;color:hsl(var(--lab) 70%);background:hsl(var(--lab) 50% / .16)}
-.cmgr-ic svg{width:15px;height:15px}
-.crow-s .csum{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;color:var(--ink-2);font-weight:600}
-.cteam.wait .csum{color:hsl(38 95% 68%)}
-.cfold{display:flex;align-items:center;gap:6px;width:100%;min-height:36px;padding:0 12px;font:inherit;font-size:12.5px;font-weight:650;
-  color:hsl(var(--lab) 72%);background:rgba(255,255,255,.03);border-top:.75px solid rgba(255,255,255,.06);cursor:pointer;text-align:left}
-.cfold s{text-decoration:none;color:var(--mute);font-weight:600}
-.cfold .cchev{display:grid;place-items:center;margin-left:auto;width:18px;height:18px;color:var(--ink-2);transition:transform .15s ease}
-.cfold .cchev svg{width:18px;height:18px}
-.cfold[aria-expanded="true"] .cchev{transform:rotate(90deg)}
-.cwks{padding:4px 8px 8px}
-.crow.cwk{margin:4px 0 0 calc(var(--d, 0) * 14px);width:calc(100% - var(--d, 0) * 14px);padding:8px 11px;background:rgba(255,255,255,.035);
-  border-left:2px solid hsl(var(--lab) 60% / .4)}
-.crow.cwk.asking{border-left-color:hsl(38 92% 60%)}
-.crow.cwk.failed,.crow.cwk.blocked,.crow.cwk.lost{border-left-color:hsl(6 80% 60%)}
-.crow.cwk.done,.crow.cwk.merged{border-left-color:hsl(152 52% 50%)}
-.crow.cwk.stopped{border-left-color:hsl(210 8% 45%)}
-.crow.cwk .crow-t b{font-size:13.5px}
-
 /* the small facts: role, model, scope, branch */
-.cwrole,.cmodel,.cscope,.cbranch{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+.cmodel,.cscope,.cbranch{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
   padding:1px 7px;border-radius:6px;font-size:11.5px;font-weight:620;margin-right:6px;background:rgba(255,255,255,.07);color:var(--ink-2)}
 .cmodel{color:hsl(var(--lab) 78%);background:hsl(var(--lab) 50% / .14)}
 .cscope,.cbranch{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;font-weight:500}
 .cbadge.idle{background:hsl(210 10% 50% / .2);color:var(--ink-2)}
 
-/* --- a manager's (or worker's) team panel --------------------------------- */
-.cpanel{min-width:0;max-width:100%;overflow:hidden;margin:0 0 10px;border-radius:var(--r-sm);background:rgba(17,22,31,.86);box-shadow:inset 0 0 0 .75px hsl(var(--lab) 60% / .3)}
-.cpanel-h{display:flex;align-items:center;gap:8px;width:100%;min-height:44px;padding:0 12px;font:inherit;color:hsl(var(--lab) 68%);cursor:pointer;text-align:left}
-.cpanel-h svg{width:17px;height:17px;flex:none}
-.cpanel-h b{font-size:13.5px;font-weight:700;color:var(--ink)}
-.cpanel-h s{flex:1;min-width:0;text-decoration:none;font-size:12.5px;color:var(--mute);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.cpanel-h .cchev{display:grid;place-items:center;width:18px;height:18px;color:var(--ink-2);transform:rotate(90deg);transition:transform .15s ease}
-.cpanel.shut .cpanel-h .cchev{transform:none}
-.cpanel-b{padding:0 10px 10px}
-.cmems{display:grid;gap:6px;grid-template-columns:minmax(0,1fr)}
-.cmem{display:flex;flex-direction:column;gap:5px;min-width:0;max-width:100%;width:calc(100% - var(--d, 0) * 14px);margin-left:calc(var(--d, 0) * 14px);padding:9px 11px;
-  border-radius:12px;background:rgba(255,255,255,.04);box-shadow:inset 0 0 0 .75px rgba(255,255,255,.07);text-align:left;cursor:pointer;font:inherit;color:inherit}
-.cmem.self{box-shadow:inset 0 0 0 1px hsl(var(--lab) 66% / .7)}
-.cmem.asking{box-shadow:inset 0 0 0 .75px hsl(38 92% 60% / .55)}
-.cmem.mgr{margin-bottom:6px}
-.cmem-t{display:flex;align-items:center;gap:8px;min-width:0}
-.cmem-t b{flex:1;min-width:0;font-size:13.5px;font-weight:650;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.cmem-s{display:flex;flex-wrap:wrap;gap:4px 0;min-width:0;max-width:100%}
-.cmem-s > span{max-width:100%}
-.cmem-m{display:flex;align-items:center;gap:8px;font-size:11.5px;color:var(--mute);font-variant-numeric:tabular-nums}
-.cmem-m .ubar{max-width:90px}
-.cmem-m span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+/* --- a worker's head and the team defaults ------------------------------- */
+
 .ubar.over > i{background:hsl(38 92% 55%)}
 .cmem-r{margin:0;font-size:11.5px;color:var(--mute);font-style:italic}
-.cmrep{margin:0;font-size:12px;line-height:1.4;color:var(--ink-2)}
-.cteam-tot{margin:9px 2px 0;font-size:12px;color:var(--mute);font-variant-numeric:tabular-nums}
-.cteam-tot b{color:var(--ink);font-weight:680}
 
 /* the toggles: ask before deploy, and the new-session "Manager" switch */
 .ctoggle{display:flex!important;flex-direction:row!important;align-items:flex-start;gap:10px!important;padding:10px 11px;margin:0 0 8px;
@@ -113,23 +65,14 @@
 .cwask b{font-size:12px;color:var(--ink)}
 .cline a{color:inherit;text-decoration:underline;text-decoration-color:hsl(var(--lab) 60% / .6)}
 
-/* A worker's view: a solid bar instead of the composer (no input to dim). */
+/* A worker's read-along bar (session-sheet.js readAlongHtml): solid, nothing to dim. */
 .ccomp.cwlock{opacity:1}
 .ccomp.cwlock .cnote{margin:6px 4px}
-.crow.cwk .crow-s > span::before{content:none}
+
 .cwof span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .cwof > .cbadge{flex:none}
-/* Manager card: the project name is the title; one quiet status line under it. */
-.cmgr-n{font-size:16px;font-weight:700;letter-spacing:-.01em}
-.cmgr-n s{text-decoration:none;color:var(--mute);font-weight:600;margin-left:6px}
-.cteam > .crow.cmgr .crow-s{padding-left:30px}
-.crow-s .cneed{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;color:hsl(38 95% 68%);font-weight:700}
+
 .cacct{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:1px 7px;border-radius:6px;font-size:11.5px;font-weight:600;color:hsl(38 85% 72%);background:hsl(38 70% 50% / .14)}
-/* The manager card's footer: the team fold, and Archive (src/claude-archive.ts). */
-.cteam-f{display:flex;align-items:stretch;border-top:.75px solid rgba(255,255,255,.06);background:rgba(255,255,255,.03)}
-.cteam-f .cfold{flex:1;width:auto;border-top:0;background:transparent}
-.cteam-f .cfold-sp{flex:1}
-.carch{flex:none;min-height:36px;min-width:44px;padding:0 12px;font:inherit;font-size:12.5px;font-weight:650;color:var(--ink-2);background:transparent;cursor:pointer;border-left:.75px solid rgba(255,255,255,.06)}
 
 /* === project rows (projectRowHtml): tile, state, one live line, crew bar === */
 .prow{display:grid;grid-template-columns:38px minmax(0,1fr) auto;gap:0 11px;align-items:center;width:100%;margin:0 0 8px;padding:12px 13px;text-align:left;font:inherit;color:var(--ink);

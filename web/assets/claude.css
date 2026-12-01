@@ -31,33 +31,7 @@ body.csess{padding-bottom:calc(96px + env(safe-area-inset-bottom))}
 .cbadge.bad{background:hsl(6 80% 55% / .22);color:hsl(6 90% 72%)}
 .cbadge.off{background:hsl(210 8% 40% / .3);color:var(--mute);margin-left:5px}
 
-/* --- the list ------------------------------------------------------------ */
-/* The header: the verdict on the left, one dot per machine on the right. */
-.chd{position:relative;flex-wrap:nowrap;min-height:34px}
-.chd > b{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-/* A phone's header holds the verdict, Usage and the account chips: the verdict says the short form there. */
-@media (max-width:419px){ .chd .cfull{display:none} }
-.ctools{display:flex;margin-left:auto;flex:none}
-.cind{display:flex;gap:6px;margin-left:auto;flex:none}
-.ctools + .cind{margin-left:6px}
-.cdot{display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 10px 0 9px;border-radius:999px;font:inherit;
-  font-size:12px;font-weight:640;color:var(--ink-2);background:rgba(255,255,255,.06);cursor:pointer;
-  box-shadow:inset 0 0 0 .75px rgba(255,255,255,.08)}
-.cdot[aria-expanded="true"]{background:rgba(255,255,255,.12);color:var(--ink)}
-.cdot i,.cpop-h i{width:7px;height:7px;border-radius:50%;flex:none;background:hsl(210 8% 48%)}
-.cdot.on i,.cpop-h.on i{background:hsl(152 60% 52%);box-shadow:0 0 0 3px hsl(152 60% 52% / .18)}
-.cdot.bad i,.cpop-h.bad i{background:hsl(6 85% 60%);box-shadow:0 0 0 3px hsl(6 85% 60% / .2)}
-.cdot.off{color:var(--mute)}
-.cpop{position:absolute;z-index:20;top:calc(100% + 6px);right:0;width:min(300px, calc(100vw - 28px));padding:12px 13px;
-  border-radius:14px;background:rgba(22,26,35,.97);backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);
-  box-shadow:inset 0 0 0 .75px rgba(255,255,255,.14), 0 14px 34px -10px #000;cursor:default;text-align:left}
-.cpop-h{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
-.cpop-h b{font-size:14.5px;font-weight:700;color:var(--ink)}
-.cpop-h s{flex-basis:100%;margin:2px 0 0 15px;text-decoration:none;font-size:12px;color:var(--mute)}
-.cpop dl{display:grid;grid-template-columns:auto 1fr;gap:6px 12px;margin:10px 0 0;padding-top:10px;border-top:.75px solid rgba(255,255,255,.08)}
-.cpop dt{font-size:11.5px;font-weight:650;color:var(--mute)}
-.cpop dd{margin:0;font-size:12.5px;color:var(--ink-2);word-break:break-word;font-variant-numeric:tabular-nums}
-.cpop .cerr{color:hsl(6 90% 74%)}
+/* --- the list (the home's own layout is claude-home.css) ------------------- */
 
 /* Each account's 5-hour and 7-day windows, inside its account chip. Colour is
    the pace forecast (usage-view.js windowView); grey = a stale snapshot. */
@@ -65,57 +39,15 @@ body.csess{padding-bottom:calc(96px + env(safe-area-inset-bottom))}
 .cw{display:inline-flex;align-items:center;gap:4px;font-variant-numeric:tabular-nums;white-space:nowrap}
 .cw s{text-decoration:none;font-size:10.5px;font-weight:650;color:var(--mute)}
 .cw b{font-weight:680;color:var(--ink)}
-/* (.cdot i is the status dot: the bar's <i>s opt out of it.) */
-.cdot .cw .ubar{flex:none;width:16px;min-width:16px;height:4px;border-radius:2px;background:rgba(255,255,255,.14);box-shadow:none}
-.cdot .cw .ubar > i{width:auto;height:100%;border-radius:2px;box-shadow:none;background:hsl(210 10% 72%)}
-.cw.amber b,.cpv.amber{color:hsl(38 95% 66%)}
-.cdot .cw.amber .ubar > i{background:hsl(38 92% 55%)}
-.cw.red b,.cpv.red{color:hsl(6 90% 70%)}
-.cdot .cw.red .ubar > i{background:hsl(6 80% 58%)}
-.cw.stale b,.cpv.stale,.cpop .cstale{color:var(--mute)}
-.cdot .cw.stale .ubar > i{opacity:.45}
-.cpv{font-weight:700;color:var(--ink)}
-/* An account chip whose newest reading is old says how old, in place of a guess. */
-.cdot .cage{font-style:normal;font-size:10.5px;font-weight:650;color:var(--mute);white-space:nowrap}
-/* The machines chip: one small dot per machine, coloured by its own state. */
-.cmach{gap:4px}
-.cmach .cname{margin-left:3px;font-weight:600}
-.cdot.cmach i.cmd{width:6px;height:6px;box-shadow:none;background:hsl(210 8% 48%)}
-.cdot.cmach i.cmd.on{background:hsl(152 60% 52%)}
-.cdot.cmach i.cmd.bad{background:hsl(6 85% 60%)}
-.cpop .cmrow{display:flex;align-items:baseline;gap:6px}
-.cpop .cmrow + .cmrow{margin-top:3px}
-.cpop .cmrow i{width:6px;height:6px;border-radius:50%;flex:none;align-self:center;background:hsl(210 8% 48%)}
-.cpop .cmrow.on i{background:hsl(152 60% 52%)}
-.cpop .cmrow.bad i{background:hsl(6 85% 60%)}
-.cpops{max-height:min(70vh, 560px);overflow:auto}
-.cpopm + .cpopm{margin-top:12px;padding-top:12px;border-top:.75px solid rgba(255,255,255,.14)}
-.cpop .cfc{text-decoration:none;font-size:11.5px;color:var(--mute)}
-/* A phone, or the desktop's 340px session column: the account chips take their
-   own row under the verdict, side by side, name above numbers, so neither the
-   names nor any percentage is cut. (A container query on #view-claude would
-   turn it into the containing block of the fixed composer, hence the two.) */
-@media (max-width:419px){
-  .chd{flex-wrap:wrap;row-gap:8px}
-  .chd .cind{order:9;flex-basis:100%;margin-left:0;display:flex;flex-wrap:wrap}
-  .chd .cind .cdot{height:auto;min-height:30px;padding:6px 10px 6px 9px;flex-wrap:wrap;row-gap:3px;border-radius:12px}
-  .chd .cind .cacc{flex:1 1 140px}
-  .chd .cind .cuse{flex-basis:100%;margin-left:0;padding-left:0;border-left:0;justify-content:flex-start}
-  .chd .cind .cpop{right:0}
-}
-#cl-side{container-type:inline-size}
-@container (max-width:419px){
-  .chd{flex-wrap:wrap;row-gap:8px}
-  .chd .cind{order:9;flex-basis:100%;margin-left:0;display:flex;flex-wrap:wrap}
-  .chd .cind .cdot{height:auto;min-height:30px;padding:6px 10px 6px 9px;flex-wrap:wrap;row-gap:3px;border-radius:12px}
-  .chd .cind .cacc{flex:1 1 140px}
-  .chd .cind .cuse{flex-basis:100%;margin-left:0;padding-left:0;border-left:0;justify-content:flex-start}
-  .chd .cind .cpop{right:0}
-}
 
-/* New session, and the All / Started in casa switch beside it. */
-.cbar{display:flex;gap:8px;align-items:center;margin:2px 0 14px}
-.cbar .cnew{flex:1;min-width:0;margin:0;height:42px;font-size:14.5px}
+.cw.amber b,.cpv.amber{color:hsl(38 95% 66%)}
+
+.cw.red b,.cpv.red{color:hsl(6 90% 70%)}
+
+.cw.stale b,.cpv.stale{color:var(--mute)}
+
+.cpv{font-weight:700;color:var(--ink)}
+
 .cseg{display:flex;flex:none;padding:3px;border-radius:12px;background:rgba(255,255,255,.06);box-shadow:inset 0 0 0 .75px rgba(255,255,255,.08)}
 .cseg button{height:36px;padding:0 11px;border-radius:9px;font:inherit;font-size:12.5px;font-weight:650;color:var(--mute);cursor:pointer;white-space:nowrap}
 .cseg button[aria-pressed="true"]{background:rgba(255,255,255,.13);color:var(--ink)}
@@ -131,14 +63,9 @@ body.csess{padding-bottom:calc(96px + env(safe-area-inset-bottom))}
   letter-spacing:.08em;text-transform:uppercase;color:hsl(var(--lab) 66%)}
 .cgroup h3 svg{width:15px;height:15px}
 .cgroup h3 s{text-decoration:none;color:var(--mute);margin-left:auto;letter-spacing:.02em;text-transform:none;font-weight:600}
-.cgh{display:flex;align-items:center;gap:7px;width:100%;min-height:34px;padding:0;margin:0;background:none;border:0;
-  font:inherit;letter-spacing:inherit;text-transform:inherit;color:inherit;text-align:left;cursor:pointer;border-radius:8px}
-.cgh:focus-visible{outline:2px solid hsl(var(--lab) 66%);outline-offset:2px}
-.cgh .cchev{display:grid;place-items:center;width:18px;height:18px;color:var(--ink-2);transition:transform .15s ease;transform:rotate(90deg)}
-.cgh .cchev svg{width:18px;height:18px}
-.cgroup.shut .cchev{transform:none}
+
 .cgroup.shut h3{margin-bottom:0}
-.cgroup.shut .cgh{padding:6px 11px;min-height:44px;border-radius:var(--r-sm);box-shadow:inset 0 0 0 .75px rgba(255,255,255,.12)}
+
 .crow{display:flex;flex-direction:column;gap:3px;width:100%;padding:9px 12px;margin-bottom:5px;border-radius:var(--r-sm);
   background:rgba(17,22,31,.82);box-shadow:inset 0 0 0 .75px rgba(255,255,255,.08);cursor:pointer;text-align:left}
 .crow:active{transform:scale(.995)}
@@ -175,11 +102,10 @@ body.csess{padding-bottom:calc(96px + env(safe-area-inset-bottom))}
 .chead-t{flex:1;min-width:0;display:flex;flex-direction:column}
 .chead-t b{font-size:16px;font-weight:700;letter-spacing:-.01em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:text}
 .chead-t s{text-decoration:none;font-size:12px;color:var(--mute);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.cctl{display:flex;align-items:center;gap:7px;margin:0 0 10px;flex-wrap:wrap}
-.cctl select,.cform select{appearance:none;-webkit-appearance:none;font:inherit;font-size:13px;font-weight:620;color:var(--ink);
+
+.cform select{appearance:none;-webkit-appearance:none;font:inherit;font-size:13px;font-weight:620;color:var(--ink);
   padding:7px 26px 7px 11px;border-radius:10px;border:0;max-width:52vw;
   background:rgba(255,255,255,.08) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%23a8aeb8' stroke-width='1.6'/%3E%3C/svg%3E") no-repeat right 9px center/10px 6px}
-.cusage{margin-left:auto;font-size:11.5px;color:var(--mute)}
 
 .ctodo{margin:0 0 10px;padding:10px 12px;border-radius:var(--r-sm);background:rgba(17,22,31,.82);
   box-shadow:inset 0 0 0 .75px hsl(var(--lab) 60% / .3)}
@@ -368,13 +294,7 @@ pre.code{margin:6px 0;padding:9px 10px;border-radius:10px;background:rgba(0,0,0,
 /* ============================================================== hand off ===
    The sheet (where to), the progress card (six steps), the document view,
    the Archived filter and bulk archive. handoff-view.js draws them. */
-.chand{display:inline-flex;align-items:center;gap:5px;height:34px;padding:0 11px;margin-left:auto;border-radius:10px;font:inherit;
-  font-size:12.5px;font-weight:680;color:hsl(var(--lab) 78%);background:hsl(var(--lab) 50% / .16);
-  box-shadow:inset 0 0 0 .75px hsl(var(--lab) 60% / .35);cursor:pointer}
-.chand + .chand{margin-left:0}
-.chand svg{width:15px;height:15px}
-.chand.quiet{color:var(--ink-2);background:rgba(255,255,255,.07);box-shadow:inset 0 0 0 .75px rgba(255,255,255,.12)}
-.chand:disabled{opacity:.45}
+
 .hsheetwrap .card{max-height:86vh;overflow-y:auto}
 .hsheet h3{margin:0}
 .hsheet .hsub{margin:6px 0 12px}
@@ -436,19 +356,7 @@ pre.code{margin:6px 0;padding:9px 10px;border-radius:10px;background:rgba(0,0,0,
 .hdoc h4{margin:16px 0 4px;font-size:14px;color:hsl(18 72% 72%)}
 .hdoc ul,.hdoc ol{margin:4px 0;padding-left:20px}
 .hdoc p{margin:6px 0}
-.cbar{flex-wrap:wrap}
-.cbar .cnew{white-space:nowrap;flex:1 0 auto}
-.cselhint{margin:-6px 0 10px;text-align:right}
-.cselhint button,.colder{font:inherit;font-size:12.5px;font-weight:650;color:hsl(18 80% 72%);cursor:pointer}
-.colder{display:block;width:100%;margin:6px 0 14px;padding:10px;border-radius:12px;background:rgba(255,255,255,.05);
-  box-shadow:inset 0 0 0 .75px rgba(255,255,255,.1)}
-.hselbar{position:sticky;top:6px;z-index:5;display:flex;align-items:center;gap:8px;margin:0 0 10px;padding:8px 8px 8px 12px;
-  border-radius:14px;background:rgba(24,28,36,.92);backdrop-filter:blur(18px);box-shadow:inset 0 0 0 .75px hsl(18 72% 60% / .45)}
-.hselbar span{flex:1;font-size:13.5px;font-weight:650}
-.hselbar button{height:36px;padding:0 13px;border-radius:10px;font:inherit;font-size:13px;font-weight:680;cursor:pointer}
-.hselbar .no{background:rgba(255,255,255,.1);color:var(--ink)}
-.hselbar .yes{background:#c0392b;color:#fff}
-.hselbar .yes:disabled{opacity:.4}
+
 .crow.sel{display:grid;grid-template-columns:auto 1fr;column-gap:10px;cursor:pointer}
 .crow.sel input{grid-row:1 / span 2;align-self:center;width:18px;height:18px;accent-color:hsl(18 72% 58%)}
 .crow.sel.on{box-shadow:inset 0 0 0 1px hsl(18 72% 60% / .6)}
@@ -488,8 +396,8 @@ pre.code{margin:6px 0;padding:9px 10px;border-radius:10px;background:rgba(0,0,0,
 .cwacct button[aria-pressed="true"]{background:hsl(210 80% 60% / .22);color:var(--ink)}
 .cwacct button:disabled{opacity:.5;cursor:default}
 .cwacct button{white-space:nowrap;word-break:normal}
-.cpacct{color:var(--ink);font-weight:700}
-/* Archived filter: Unarchive / Delete on casa sessions; hiding a project from the picker. */
+
+/* The Archive page: Unarchive / Delete on casa sessions; hiding a project from the picker. */
 .hacts{display:inline-flex;gap:14px;flex:none}
 .hacts .hunarch,.crow.arch .hunarch{min-height:32px;padding:0 2px}
 .hdel{color:hsl(6 80% 68%)}

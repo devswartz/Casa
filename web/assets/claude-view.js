@@ -11,8 +11,10 @@
  */
 import { svg } from './icons.js?v=25';
 import { esc } from './parts.js?v=25';
-import { chipUsageHtml, popoverUsageRows } from './usage-view.js?v=25';
-import { teamCardHtml, teamEventHtml, teamToolLine, teamsOf } from './team-view.js?v=25';
+import { accountUsageCardsHtml } from './usage-view.js?v=25';
+import { activityLine, projectRowHtml, teamEventHtml, teamToolLine, teamsOf } from './team-view.js?v=25';
+import { agoShort, needsHtml } from './needs-view.js?v=25';
+import { terminalsModel } from './terminals-view.js?v=25';
 import { handoffCardHtml } from './handoff-view.js?v=25';
 
 export const MODES = [
@@ -529,10 +531,6 @@ export function mergeSessions(ov, ext = {}, now = Date.now()) {
   return items.sort((a, b) => b.last - a.last || (a.id < b.id ? -1 : 1));
 }
 
-export const FILTERS = [['all', 'All'], ['casa', 'Started in casa'], ['archived', 'Archived']];
-export const applyFilter = (items, filter) => (filter === 'casa' ? items.filter((i) => i.kind === 'casa') : filter === 'archived' ? [] : items);
-
-const BUCKETS = [['today', 'Today'], ['yesterday', 'Yesterday'], ['week', 'Earlier this week'], ['older', 'Older']];
 export function bucketOf(ms, now = Date.now()) {
   const d = new Date(now);
   d.setHours(0, 0, 0, 0);
@@ -557,42 +555,6 @@ export function whenLabel(ms, now = Date.now()) {
   return d.toLocaleDateString([], { month: 'short', day: 'numeric' });
 }
 
-/** Quiet states carry no badge in the list: only what needs a look does. */
-const QUIET = new Set(['idle', 'done']);
-
-export function itemRowHtml(it, ov, now = Date.now(), multi = false, sel = null) {
-  const r = runnerOf(ov, it.runner);
-  const where = multi ? `<span>${esc(machineOf(ov, it.runner))}</span>` : '';
-  const when = `<span>${esc(whenLabel(it.last, now))}</span>`;
-  const proj = it.project ? `<span class="cproj">${esc(it.project)}</span>` : '';
-  if (it.kind === 'ext' && sel) {
-    // Picking terminal sessions to archive in bulk. A live one cannot be picked.
-    const key = `${it.runner}/${it.id}`;
-    const on = sel.has(key);
-    return `<label class="crow ext sel${on ? ' on' : ''}${it.state === 'live' ? ' off' : ''}"><input type="checkbox" data-sel="${esc(key)}"${on ? ' checked' : ''}${it.state === 'live' ? ' disabled' : ''}>
-    <span class="crow-t"><b>${esc(it.title)}</b>${it.state === 'live' ? '<span class="cbadge run">In terminal</span>' : ''}</span>
-    <span class="crow-s"><i class="corg">${svg('terminal')}</i>${proj}${where}${when}</span></label>`;
-  }
-  if (it.kind === 'ext') {
-    const tag = it.state === 'live' ? '<span class="cbadge run" title="Running in a terminal">In terminal</span>' : '';
-    return `<button class="crow ext ${it.state}" data-ext-open="${esc(it.runner)}/${esc(it.id)}" type="button">
-    <span class="crow-t"><b>${esc(it.title)}</b>${tag}</span>
-    <span class="crow-s"><i class="corg" title="Started in a terminal">${svg('terminal')}</i>${proj}${where}${when}</span></button>`;
-  }
-  const b = QUIET.has(it.status) ? '' : badge(it.status, !!r?.online);
-  return `<button class="crow ${esc(it.status)}" data-sid="${esc(it.id)}" type="button">
-    <span class="crow-t"><b>${esc(it.title)}</b>${b}</span>
-    <span class="crow-s">${proj}${where}${when}${it.pending ? `<em>${it.pending} waiting</em>` : ''}</span></button>`;
-}
-
-/**
- * A collapsible group on the list page. The header is a real <button>, so a tap,
- * Enter or Space toggles it; `aria-expanded` and the chevron show the state.
- */
-export function groupHtml({ key, icon = null, title, note = '', body = '', open = true, cls = '' }) {
-  return `<section class="cgroup${cls ? ` ${cls}` : ''}${open ? '' : ' shut'}"><h3><button class="cgh" type="button" data-group="${esc(key)}" aria-expanded="${open}">${icon ? svg(icon) : ''}${title}<s>${note}</s><i class="cchev">${svg('chevron_right')}</i></button></h3><div class="cgb"${open ? '' : ' hidden'}>${body}</div></section>`;
-}
-
 // --- the connection indicator ---
 /** on = connected, bad = connected but refusing work, or being refused; off = not connected. */
 export function runnerState(r, ov) {
@@ -600,14 +562,6 @@ export function runnerState(r, ov) {
   if (r.online) return 'on';
   return (ov?.rejected || []).some((x) => x.claimed === r.id) ? 'bad' : 'off';
 }
-const STATE_WORD = { on: 'Online', off: 'Offline', bad: 'Needs a look' };
-
-function clock(ms, now) {
-  const d = new Date(ms);
-  const t = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
-  return new Date(now).toDateString() === d.toDateString() ? t : `${d.toLocaleDateString([], { month: 'short', day: 'numeric' })}, ${t}`;
-}
-
 /** The newest thing that went wrong with this runner, or null. */
 export function lastError(r, ov, ext = {}, now = Date.now()) {
   if (r.fault) return `${r.fault.code}: ${r.fault.detail}`;
@@ -630,183 +584,116 @@ export function workerAccountHtml(r) {
   return `<span class="cwacct" role="group" aria-label="New workers run on">${opts.map((o) => `<button type="button" data-wacct="${esc(o)}" data-wacct-runner="${esc(r.id)}" aria-pressed="${o === cur}"${can ? '' : ' disabled'}>${esc(capital(o))}</button>`).join('')}</span>`;
 }
 
-/** One account's rows in the machine popover: its state, then its two windows. */
-export function accountRows(a, now = Date.now()) {
-  const tags = [a.default ? 'default' : null, a.token && a.token !== 'ok' ? `<span class="cerr">${esc(a.token)}</span>` : null,
-    a.fault ? `<span class="cerr">${esc(a.fault.detail)}</span>` : null, a.checked === false && !a.default ? 'not checked yet' : null].filter(Boolean);
-  const rows = [[`<b class="cpacct">${esc(capital(a.name))}</b>`, tags.join(' · ') || 'ready']];
-  if (a.limits) rows.push(...popoverUsageRows(a.limits, now));
-  return rows;
-}
-
-export function popoverHtml(r, ov, ext = {}, now = Date.now()) {
-  const st = runnerState(r, ov);
-  const status = r.online
-    ? `Online since ${clock(r.since || now, now)}`
-    : r.last_seen ? `Offline · last seen ${ago(r.last_seen, now)}` : 'Offline · not seen since casa started';
-  const multi = multiAccount(r);
-  const rows = [
-    ...(multi ? [] : [['Account', esc(capital(r.account))]]),
-    ['Projects', (r.projects || []).length ? r.projects.map((p) => esc(p.name)).join(', ') : '—'],
-  ];
-  if (multi) {
-    rows.push(['New workers', `${workerAccountHtml(r)}<br><s class="cfc">${r.worker_account && r.worker_account !== 'auto' ? `Every new worker runs on ${esc(capital(r.worker_account))}.` : 'Each new worker runs on the account with the lowest projected use at its reset.'} Managers stay on ${esc(capital(r.account))}.</s>`]);
-    for (const a of r.accounts) rows.push(...accountRows({ ...a, limits: null }, now));
-  }
-  const err = lastError(r, ov, ext, now);
-  rows.push(['Last error', err ? `<span class="cerr">${esc(err)}</span>` : 'None']);
-  return `<div class="cpop" role="dialog" aria-label="${esc(machineName(r, ov))}">
-    <div class="cpop-h ${st}"><i></i><b>${esc(machineName(r, ov))}</b><s>${esc(status)}</s></div>
-    <dl>${rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('')}</dl></div>`;
-}
-
-/** Older than this, an account's numbers are stale (the server sends its own value). */
-export const ACCOUNT_STALE_MS = 30 * 60_000;
-const staleMs = (ov) => ov?.account_stale_ms || ACCOUNT_STALE_MS;
-
-/** An account's chip state: bad = a fault or token problem, off = no machine using it is online. */
-export function accountState(a) {
-  if ((a.problems || []).length) return 'bad';
-  return a.online ? 'on' : 'off';
-}
-
 /** "Personal", "Work". */
 export const accountLabel = (name) => capital(name || '');
 
-/** The account popover: its windows, the machines that use it, problems, and where new workers go. */
-export function accountPopoverHtml(a, ov, now = Date.now()) {
-  const st = accountState(a);
-  const ms = a.machines || [];
-  const on = ms.filter((m) => m.online).length;
-  const stale = a.as_of == null || now - a.as_of > staleMs(ov);
-  const rows = [];
-  if (a.limits) rows.push(...popoverUsageRows(a.limits, now, staleMs(ov)));
-  if (a.as_of != null) rows.push(['Read on', `${esc(a.from || '—')}${stale ? ` · <span class="cstale">stale (over ${Math.round(staleMs(ov) / 60_000)} min old); it refreshes when a session runs on ${esc(accountLabel(a.name))}</span>` : ''}`]);
-  else rows.push(['Usage', `<span class="cstale">no reading yet: one arrives when a session runs on ${esc(accountLabel(a.name))}</span>`]);
-  rows.push(['Machines', ms.map((m) => `<span class="cmrow ${m.runner_fault ? 'bad' : m.online ? 'on' : 'off'}"><i></i><span>${esc(m.machine)} · ${m.online ? 'online' : 'offline'}${m.default ? ' <s class="cfc">· default</s>' : m.multi ? ' <s class="cfc">· workers only</s>' : ''}</span></span>`).join('') || '—']);
-  rows.push(['Problems', (a.problems || []).length ? a.problems.map((p) => `<span class="cerr">${esc(p)}</span>`).join('<br>') : 'None']);
-  // Routing is per MACHINE: only one with several accounts has a choice.
-  const routed = ms.filter((m) => m.multi).map((m) => runnerOf(ov, m.runner)).filter(Boolean);
-  for (const r of routed) {
-    rows.push(['New workers', `${ms.length > 1 ? `<b class="cpacct">${esc(machineName(r, ov))}</b><br>` : ''}${workerAccountHtml(r)}<br><s class="cfc">${r.worker_account && r.worker_account !== 'auto' ? `Every new worker runs on ${esc(accountLabel(r.worker_account))}.` : 'Each new worker runs on the account with the lowest projected use at its reset.'} Managers stay on ${esc(accountLabel(r.account))}.</s>`]);
-  }
-  const sub = ms.length ? `${on} of ${ms.length} machine${ms.length === 1 ? '' : 's'} online` : 'no machine uses it';
-  return `<div class="cpop" role="dialog" aria-label="${esc(accountLabel(a.name))} subscription">
-    <div class="cpop-h ${st}"><i></i><b>${esc(accountLabel(a.name))}</b><s>${esc(sub)}</s></div>
-    <dl>${rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('')}</dl></div>`;
-}
-
-/** Every machine's popover, one after another (the machines chip). */
-export function machinesPopoverHtml(ov, ext = {}, now = Date.now()) {
-  return `<div class="cpop cpops" role="dialog" aria-label="Machines">${(ov?.runners || []).map((r) => popoverHtml(r, ov, ext, now).replace(/^<div class="cpop" role="dialog"/, '<div class="cpopm" role="group"')).join('')}</div>`;
-}
-
-/** The machines chip: one small dot per machine and "2 online". */
-function machinesChipHtml(ov, open) {
-  const rs = ov.runners;
-  const sts = rs.map((r) => runnerState(r, ov));
-  const on = rs.filter((r) => r.online).length;
-  const worst = sts.includes('bad') ? 'bad' : on ? 'on' : 'off';
-  const words = rs.length === 1 ? (on ? 'Online' : 'Offline') : `${on}/${rs.length}`;
-  const label = rs.map((r, i) => `${machineName(r, ov)}: ${STATE_WORD[sts[i]]}`).join(', ');
-  return `<button type="button" class="cdot cmach ${worst}" data-pop="machines" aria-expanded="${open === 'machines'}" aria-label="Machines, ${on} of ${rs.length} online. ${esc(label)}" title="${esc(label)}">${sts.map((st) => `<i class="cmd ${st}"></i>`).join('')}<span class="cname">${esc(words)}</span></button>`;
-}
-
+// ------------------------------------------------------------ the home ---
 /**
- * The header's right side: one chip per subscription ("Personal", "Work")
- * with its two windows, then one compact chip for the machines. `open` is
- * the popover showing: `acct:<name>`, `machines`, or null.
+ * The Claude home (REVIEW.md section 3, mockup 01-home), in Devon's order:
+ *
+ *   Needs you   overview.needs[] as cards with the answer inline (needs-view.js)
+ *   Projects    one row per manager, and per plain casa chat (team-view.js)
+ *   Usage       one card per subscription, a tap to the Usage page (usage-view.js)
+ *   In terminals  the live ones and the newest few, "All N" to #claude/terminals
+ *   Archive     a row to #claude/archive
+ *
+ * The header says only what is WRONG (a billing-guard fault, no machine
+ * online, a machine offline); a healthy page has no verdict, the sections are
+ * the verdict. "+" opens New. `ui.edit` = the Projects section is in Edit
+ * (each row offers Archive and archive-ui's Hide project).
  */
-export function indicatorHtml(ov, open = null, ext = {}, now = Date.now()) {
-  const rs = ov?.runners || [];
-  if (!rs.length) return '';
-  const accts = ov.accounts || [];
-  const chips = accts.map((a) => {
-    const st = accountState(a);
-    const stale = a.as_of != null && now - a.as_of > staleMs(ov);
-    const key = `acct:${a.name}`;
-    return `<button type="button" class="cdot cacc ${st}${stale ? ' stale' : ''}" data-pop="${esc(key)}" aria-expanded="${open === key}" aria-label="${esc(accountLabel(a.name))} subscription${stale ? `, last read ${esc(ago(a.as_of, now))}` : ''}"><i></i><span class="cname">${esc(accountLabel(a.name))}</span>${chipUsageHtml(a.limits, now, staleMs(ov))}${stale ? `<em class="cage" title="Last reading ${esc(ago(a.as_of, now))}">${esc(ago(a.as_of, now).replace(/ ago$/, ''))}</em>` : ''}</button>`;
-  }).join('');
-  const shownAcct = accts.find((a) => `acct:${a.name}` === open);
-  const pop = shownAcct ? accountPopoverHtml(shownAcct, ov, now) : open === 'machines' ? machinesPopoverHtml(ov, ext, now) : '';
-  return `<span class="cind">${chips}${machinesChipHtml(ov, open)}${pop}</span>`;
+export const HOME_TERMINALS = 3;
+
+/** What is wrong, worst first, as [tone, words]; null when nothing is. */
+export function homeVerdict(ov) {
+  const runners = ov?.runners || [];
+  const sessions = ov?.sessions || [];
+  const faulted = runners.filter((r) => r.fault).length + sessions.filter((s) => s.status === 'fault' && !s.parent_id).length;
+  const offline = runners.filter((r) => !r.online);
+  if (faulted) return ['bad', `${faulted} billing-guard fault${faulted === 1 ? '' : 's'}`];
+  if (!runners.length) return ['bad', 'No runners configured'];
+  if (offline.length === runners.length) return ['bad', 'No machine is online'];
+  if (offline.length) return ['off', `${offline.map((r) => machineName(r, ov)).join(' and ')} offline`];
+  return null;
 }
 
-/**
- * The list page. `closed[key]` = the viewer collapsed that group; `ui` holds
- * the filter ('all' | 'casa') and the open popover. app.js keeps all three
- * across repaints. `ui.tools` is markup for the header's right side, before
- * the machines (the Usage button, which usage-view owns).
- */
+const TONE_ORDER = { wait: 0, bad: 1, run: 2, ok: 3, '': 4 };
+
+/** The Projects rows' data: managers with their teams, and plain casa chats (no team), needing-you first, then newest. */
+export function homeProjects(ov) {
+  const sessions = ov?.sessions || [];
+  const rows = [
+    ...teamsOf(sessions),
+    ...sessions.filter((s) => !s.parent_id && s.role !== 'manager' && !s.archived).map((s) => ({ manager: s, members: [] })),
+  ];
+  const tone = (t) => activityLine(t.manager, t.members)[1] || '';
+  const at = (t) => t.manager.last_activity || t.manager.created_at || 0;
+  return rows.sort((a, b) => TONE_ORDER[tone(a)] - TONE_ORDER[tone(b)] || at(b) - at(a));
+}
+
+/** The In terminals rows: every live one, then the newest HOME_TERMINALS of the rest (not scripts). */
+export function homeTerminals(ov, ext = {}, now = Date.now()) {
+  const m = terminalsModel(mergeSessions(ov, ext, now), { now });
+  const recent = [...m.today, ...m.earlierAll].slice(0, HOME_TERMINALS);
+  return { rows: [...m.live, ...recent], live: m.live.length, total: m.total };
+}
+
+const sec = (title, note = '', action = '') => `<div class="hsec"><b>${title}</b>${note !== '' ? `<span>${note}</span>` : ''}${action}</div>`;
+
 export function listHtml(ov, ext = {}, now = Date.now(), closed = {}, ui = {}) {
   if (!ov) return '<p class="empty">loading…</p>';
-  const filter = ui.filter === 'casa' || ui.filter === 'archived' ? ui.filter : 'all';
   const runners = ov.runners || [];
-  const sessions = ov.sessions || [];
-  // Workers never wait on Devon, and their running is the manager's business.
-  const waiting = sessions.filter((s) => s.status === 'waiting' && !s.parent_id).length;
-  const running = sessions.filter((s) => ['running', 'starting'].includes(s.status) && !s.parent_id).length;
-  const faulted = runners.filter((r) => r.fault).length + sessions.filter((s) => s.status === 'fault').length;
-  const offline = runners.filter((r) => !r.online).length;
-  const head = faulted ? ['bad', `${faulted} billing-guard fault${faulted === 1 ? '' : 's'}`]
-    : waiting ? ['warn', `${waiting} waiting`, ' for you']
-    : running ? ['ok', `${running} running`]
-    : !runners.length ? ['bad', 'No runners configured']
-    : offline === runners.length ? ['bad', 'No machine is online']
-    : ['ok', 'Ready'];
+  const multi = runners.length > 1;
+  const v = homeVerdict(ov);
 
   const warn = [];
-  // A refusal that names a configured runner lives in that runner's popover.
+  // A refusal that names a configured runner shows on that machine's card (Usage → Machines).
   for (const x of ov.rejected || []) if (!runners.some((r) => r.id === x.claimed)) warn.push(`Refused a runner${x.claimed ? ` claiming to be <b>${esc(x.claimed)}</b>` : ''}: ${esc(x.reason)} · ${esc(ago(x.at, now))}`);
   if (ov.push && !ov.push.configured) warn.push('Push is not configured, so you will not be told when a session needs you.');
   if (ov.push?.last_error) warn.push(`Last push failed: ${esc(ov.push.last_error)}`);
   if (ov.files === false) warn.push('CASA_SIGNING_SECRET is unset, so images and files cannot be shown.');
 
-  const multi = runners.length > 1;
-  const items = applyFilter(mergeSessions(ov, ext, now), filter);
-  // Teams first: one pinned card per manager, its workers folded under it.
-  const teams = teamsOf(sessions).sort((a, b) => (b.manager.last_activity || 0) - (a.manager.last_activity || 0));
-  // Two live managers on one project: the older keeps the plain name, the next are "· 2", "· 3".
-  const rank = (m) => teams.filter((x) => x.manager.runner === m.runner && x.manager.project === m.project && (x.manager.created_at || 0) < (m.created_at || 0)).length + 1;
-  const teamsBody = teams.map((t) => {
-    const r = runnerOf(ov, t.manager.runner);
-    return teamCardHtml(t, {
-      open: !!ui.teams?.[t.manager.id],
-      suffix: rank(t.manager) > 1 ? `· ${rank(t.manager)}` : '',
-      badge: QUIET.has(t.manager.status) ? '' : badge(t.manager.status, !!r?.online),
-      when: `<span>${esc(whenLabel(t.manager.last_activity || t.manager.created_at || 0, now))}</span>`,
-      where: multi ? `<span>${esc(machineOf(ov, t.manager.runner))}</span>` : '',
+  const head = `<div class="hhead"><h1>Claude</h1>${v ? `<button type="button" class="hverdict ${v[0]}" data-usage title="Machines and usage"><i></i><span>${esc(v[1])}</span></button>` : ''}<button class="hplus" data-new type="button" aria-label="New session" title="New session">${svg('add')}</button></div>`;
+
+  // Projects. Two live managers on one project: the older keeps the plain name, the next are "· 2", "· 3".
+  const projects = homeProjects(ov);
+  const mgrs = projects.filter((t) => t.manager.role === 'manager');
+  const rank = (m) => mgrs.filter((x) => x.manager.runner === m.runner && x.manager.project === m.project && (x.manager.created_at || 0) < (m.created_at || 0)).length + 1;
+  const projRows = projects.map((t) => {
+    const m = t.manager;
+    const row = projectRowHtml(t, {
+      where: multi ? machineOf(ov, m.runner) : '',
+      when: agoShort(m.last_activity || m.created_at || now, now),
+      suffix: m.role === 'manager' && rank(m) > 1 ? `· ${rank(m)}` : '',
     });
+    if (!ui.edit) return row;
+    const hide = m.project ? `<button type="button" class="hpe" data-hide-project="${esc(m.project)}" data-hide-runner="${esc(m.runner)}">Hide project</button>` : '';
+    return `<div class="hpw">${row}<div class="hpedit"><button type="button" class="hpe" data-archive="${esc(m.id)}">Archive</button>${hide}</div></div>`;
   }).join('');
-  const buckets = new Map();
-  for (const it of items) {
-    const b = bucketOf(it.last, now);
-    if (!buckets.has(b)) buckets.set(b, []);
-    buckets.get(b).push(it);
-  }
-  const body = BUCKETS.filter(([k]) => buckets.has(k)).map(([k, label]) => groupHtml({
-    key: `t:${k}`, title: label, note: buckets.get(k).length, open: !closed[`t:${k}`],
-    body: buckets.get(k).map((it) => itemRowHtml(it, ov, now, multi, ui.select || null)).join(''),
-  })).join('');
-  // Every transcript is reachable: a machine with more than one page says so.
-  const older = filter === 'all' ? runners.filter((r) => ext[r.id]?.older).map((r) => `<button type="button" class="colder" data-older="${esc(r.id)}"${ext[r.id]?.loading ? ' disabled' : ''}>${ext[r.id]?.loading ? 'Loading…' : `Older sessions on ${esc(machineName(r, ov))}`}</button>`).join('') : '';
-  const hasExt = items.some((i) => i.kind === 'ext');
+  const projSec = `${sec('Projects', projects.length || '', projects.length ? `<button type="button" class="hact" data-proj-edit aria-pressed="${!!ui.edit}">${ui.edit ? 'Done' : 'Edit'}</button>` : '')}
+    ${projRows ? `<div class="hprojs">${projRows}</div>` : '<p class="hempty">No projects yet. + starts one.</p>'}`;
 
-  const looking = filter === 'all' ? runners.filter((r) => r.online && !ext[r.id]?.sessions && !ext[r.id]?.error).map((r) => machineName(r, ov)) : [];
-  const empty = filter === 'archived' ? '' : teamsBody ? '' : filter === 'casa' ? 'No sessions started in casa yet.' : looking.length ? '' : 'No sessions yet.';
+  const usage = accountUsageCardsHtml(ov, now);
+  const usageSec = usage ? `${sec('Usage', '', '<button type="button" class="hact" data-usage>Details</button>')}${usage}` : '';
 
-  return `<div class="labhd chd ${head[0]}"><i></i><b>${esc(head[1])}${head[2] ? `<span class="cfull">${head[2]}</span>` : ''}</b>${ui.tools ? `<span class="ctools">${ui.tools}</span>` : ''}${indicatorHtml(ov, ui.pop, ext, now)}</div>
+  // In terminals: compact one-line rows; the Terminals page has the rest.
+  const term = homeTerminals(ov, ext, now);
+  const looking = runners.filter((r) => r.online && !ext[r.id]?.sessions && !ext[r.id]?.error).map((r) => machineName(r, ov));
+  const failed = runners.filter((r) => ext[r.id]?.error).map((r) => `${machineName(r, ov)}: ${ext[r.id].error}`);
+  const trow = (r) => `<div class="trow${r.state === 'live' ? ' live' : ''}"><button class="tbody" type="button" data-ext-open="${esc(r.runner)}/${esc(r.id)}"><span class="tdot${r.state === 'live' ? ' run' : ''}"></span><b>${esc(r.title || 'Untitled')}</b><s>${esc([multi ? machineOf(ov, r.runner) : null, r.state === 'live' ? 'now' : agoShort(r.last, now)].filter(Boolean).join(' · '))}</s></button></div>`;
+  const termSec = term.total || looking.length || failed.length
+    ? `${sec('In terminals', term.live ? `${term.live} live` : '', term.total ? `<button type="button" class="hact" data-terminals>All ${term.total}</button>` : '')}
+    ${term.rows.length ? `<div class="term glass hterm">${term.rows.map(trow).join('')}</div>` : ''}
+    ${failed.map((f) => `<p class="terr">Could not list terminal sessions on ${esc(f)}</p>`).join('')}
+    ${looking.length ? `<p class="cline">Looking for terminal sessions on ${esc(looking.join(' and '))}…</p>` : ''}` : '';
+
+  return `${head}
     ${warn.map((w) => `<div class="cwarn">${w}</div>`).join('')}
-    ${teamsBody && filter !== 'archived' ? `<div class="cteams">${teamsBody}</div>` : ''}
-    <div class="cbar">
-      <button class="cnew" data-new type="button"${runners.some((r) => r.online && !r.fault) ? '' : ' disabled'}>${svg('add')}New session</button>
-      <div class="cseg" role="group" aria-label="Show">${FILTERS.map(([k, l]) => `<button type="button" data-filter="${k}" aria-pressed="${k === filter}">${l}</button>`).join('')}</div>
-    </div>
-    ${ui.select ? ui.selectBar || '' : filter === 'all' && hasExt ? '<p class="cselhint"><button type="button" data-select>Select terminal sessions to archive</button></p>' : ''}
-    ${filter === 'archived' ? ui.archived || '' : ''}
-    ${body || (empty ? `<p class="empty">${empty}</p>` : '')}
-    ${older}
-    ${looking.length ? `<p class="cline">Looking for terminal sessions on ${esc(looking.join(' and '))}…</p>` : ''}`;
+    ${needsHtml(ov.needs, now)}
+    ${projSec}
+    ${usageSec}
+    ${termSec}
+    <button type="button" class="harch" data-archive-page><span>Archive</span><s>archived chats, terminal sessions, hidden projects</s><i>${svg('chevron_right')}</i></button>`;
 }
 
 /**
