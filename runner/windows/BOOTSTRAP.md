@@ -35,7 +35,7 @@ $Repo = 'C:\casa-runner'
 # The running runner and its --config: you need that path in step 3.
 Get-CimInstance Win32_Process -Filter "Name = 'node.exe'" | Where-Object { $_.CommandLine -match 'main\.mjs' } | Format-List ProcessId, CommandLine
 # The task that starts it today.
-Get-ScheduledTask | Where-Object { @($_.Actions | Where-Object { ('{0} {1} {2}' -f $_.Execute, $_.Arguments, $_.WorkingDirectory) -match 'casa-runner|main\.mjs' }).Count } | Format-Table TaskPath, TaskName, State
+Get-ScheduledTask | Where-Object { @($_.Actions | Where-Object { ('{0} {1}' -f $_.PSObject.Properties['Execute'].Value, $_.PSObject.Properties['Arguments'].Value) -match 'casa-runner|main\.mjs' }).Count } | Format-Table TaskPath, TaskName, State
 git -C $Repo log -1 --oneline
 # STOP if MachinePolicy or UserPolicy says AllSigned or Restricted: a Group
 # Policy overrides -ExecutionPolicy Bypass and the supervisor would never run.

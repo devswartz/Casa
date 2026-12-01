@@ -56,3 +56,12 @@ test('windows: BOOTSTRAP is pull, npm ci (deferred), install-task, then a detach
   assert.match(sw, /New-ScheduledTaskTrigger -Once/, 'the restart runs from its own scheduled task, outside the session');
   assert.match(sw, /Enable-ScheduledTask/, 'and puts the old task back if the supervisor never came up');
 });
+
+test('windows scripts never read a task action property that may not exist (strict mode throws; the Work PC has COM-handler actions)', async () => {
+  const { readFileSync } = await import('node:fs');
+  for (const name of ['install-task.ps1', 'switch-over.ps1']) {
+    const src = readFileSync(new URL(`../windows/${name}`, import.meta.url), 'utf8');
+    assert.doesNotMatch(src, /\$_\.(Execute|Arguments|WorkingDirectory)\b/, `${name} reads an action property directly`);
+    assert.match(src, /function Get-ActionText\(\$a\)[^]*PSObject\.Properties\[\$_\]/, `${name} has the safe reader`);
+  }
+});

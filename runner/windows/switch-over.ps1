@@ -29,6 +29,14 @@ param(
   [int]$CheckAfterSec = 120
 )
 Set-StrictMode -Version 2
+
+# A task action's command text. Not every action is an exec action (COM-handler
+# actions have no Execute/Arguments/WorkingDirectory), and under strict mode
+# reading a missing property throws, so read only the ones that exist.
+# Found on the Work PC on 2026-12-01: the old scan died on another task's action.
+function Get-ActionText($a) {
+  (@('Execute', 'Arguments', 'WorkingDirectory') | ForEach-Object { $p = $a.PSObject.Properties[$_]; if ($p -and $p.Value) { [string]$p.Value } }) -join ' '
+}
 $Self = 'casa-runner-switch-over'
 $LogDir = Join-Path $env:LOCALAPPDATA 'casa-runner'
 New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
@@ -71,7 +79,7 @@ if ($sup.Count) {
   try { Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue; Disable-ScheduledTask -TaskName $TaskName -ErrorAction Stop | Out-Null } catch { Say "could not disable '$TaskName': $_" }
   $old = @(Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object {
     $_.TaskName -ne $TaskName -and $_.TaskName -ne $Self -and $_.State -eq 'Disabled' -and
-    @($_.Actions | Where-Object { ('{0} {1} {2}' -f $_.Execute, $_.Arguments, $_.WorkingDirectory) -match $oldMatch }).Count -gt 0 })
+    @($_.Actions | Where-Object { (Get-ActionText $_) -match $oldMatch }).Count -gt 0 })
   foreach ($o in $old) {
     try {
       Enable-ScheduledTask -TaskName $o.TaskName -TaskPath $o.TaskPath -ErrorAction Stop | Out-Null

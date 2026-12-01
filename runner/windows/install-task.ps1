@@ -30,6 +30,14 @@ param(
   [switch]$Start
 )
 Set-StrictMode -Version 2
+
+# A task action's command text. Not every action is an exec action (COM-handler
+# actions have no Execute/Arguments/WorkingDirectory), and under strict mode
+# reading a missing property throws, so read only the ones that exist.
+# Found on the Work PC on 2026-12-01: the old scan died on another task's action.
+function Get-ActionText($a) {
+  (@('Execute', 'Arguments', 'WorkingDirectory') | ForEach-Object { $p = $a.PSObject.Properties[$_]; if ($p -and $p.Value) { [string]$p.Value } }) -join ' '
+}
 $ErrorActionPreference = 'Stop'
 
 $Supervisor = Join-Path $PSScriptRoot 'casa-runner.ps1'
@@ -81,7 +89,7 @@ if ($t.Settings.ExecutionTimeLimit -notin @('PT0S', '')) { Write-Warning "the ti
 $old = @(Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object {
   $_.TaskName -ne $TaskName -and (
     ($ReplaceTask -contains $_.TaskName) -or
-    @($_.Actions | Where-Object { ('{0} {1} {2}' -f $_.Execute, $_.Arguments, $_.WorkingDirectory) -match 'casa-runner|main\.mjs' }).Count -gt 0)
+    @($_.Actions | Where-Object { (Get-ActionText $_) -match 'casa-runner|main\.mjs' }).Count -gt 0)
 })
 foreach ($o in $old) {
   if ($o.State -eq 'Running') {
