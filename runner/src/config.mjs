@@ -26,6 +26,7 @@ export function parseConfig(text) {
     seen.add(p.name);
     return { name: String(p.name), path: normalize(p.path) };
   });
+  if (c.worktreeRoot && !isAbsolute(String(c.worktreeRoot))) throw new Error('runner config: "worktreeRoot" must be absolute');
   return {
     runner: String(c.runner),
     account: String(c.account),
@@ -44,7 +45,23 @@ export function parseConfig(text) {
     scan: c.scan !== false,
     scanStateFile: c.scanStateFile ? String(c.scanStateFile) : null,
     scanIntervalSec: Number.isFinite(c.scanIntervalSec) && c.scanIntervalSec >= 2 ? c.scanIntervalSec : 15,
+    // Manager/worker teams (src/team.mjs). Worktrees live in a runner-owned
+    // directory, never inside a project; both default beside the config file.
+    teams: c.teams !== false,
+    worktreeRoot: c.worktreeRoot ? normalize(String(c.worktreeRoot)) : null,
+    teamStateFile: c.teamStateFile ? String(c.teamStateFile) : null,
+    teamLimits: teamLimits(c.teamLimits),
   };
+}
+
+/** Only known, positive, finite numbers; anything else falls back to the default. */
+function teamLimits(t) {
+  const out = {};
+  for (const k of ['maxDepth', 'maxWorkers', 'budgetMinutes', 'budgetUnits']) {
+    const v = t?.[k];
+    if (Number.isFinite(v) && v > 0) out[k] = v;
+  }
+  return out;
 }
 
 export function loadConfig(path) {

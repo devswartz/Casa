@@ -1,0 +1,129 @@
+/*
+ * Worktrees and merges against REAL git, in throwaway repositories under the
+ * OS temp dir. Synthetic content only.
+ */
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { slug } from '../src/worktree.mjs';
+
+import { GIT_ENV, git, makeRepo } from './git-repo.mjs';
+
+const commitIn = (dir, file, text, msg) => { writeFileSync(join(dir, file), text); git(dir, 'add', file); git(dir, 'commit', '-q', '-m', msg); };
+
+test('slug: short, branch-safe', () => {
+  assert.equal(slug('Fix the LOGIN page!! now'), 'fix-the-login-page-now');
+  assert.equal(slug(''), 'task');
+  assert.equal(slug('x'.repeat(80)).length, 32);
+});
+
+test('repoOf / branchOf, and a non-git directory is null', async () => {
+  const { repo, wt, base } = makeRepo();
+  mkdirSync(join(repo, 'sub'));
+  assert.deepEqual(await wt.repoOf(join(repo, 'sub')), { top: repo, sub: 'sub' });
+  assert.equal(await wt.branchOf(repo), 'main');
+  const plain = join(base, 'plain');
+  mkdirSync(plain);
+  assert.equal(await wt.repoOf(plain), null);
+});
+
+test('create: a worktree on its own branch, outside the project, from the branch tip', async () => {
+  const { repo, wt, base } = makeRepo();
+  const w = await wt.create({ top: repo, project: 'proj', id: 'abcd1234', task: 'Edit a', fromBranch: 'main' });
+  assert.equal(w.branch, 'casa/abcd1234-edit-a');
+  assert.equal(w.path, join(base, 'worktrees', 'proj', 'abcd1234'));
+  assert.ok(!w.path.startsWith(repo), 'never inside the project');
+  assert.equal(await wt.branchOf(w.path), w.branch);
+  assert.equal(w.base, git(repo, 'rev-parse', 'HEAD'));
+  assert.ok((await wt.list(repo)).some((x) => x.path === w.path && x.branch === w.branch));
+});
+
+test('merge: fast-forward when possible, then cleanup removes worktree and branch', async () => {
+  const { repo, wt } = makeRepo();
+  const w = await wt.create({ top: repo, project: 'p', id: 'ff000001', task: 'ff', fromBranch: 'main' });
+  commitIn(w.path, 'a.txt', 'ONE\ntwo\nthree\n', 'cap one');
+  assert.deepEqual((await wt.ahead(repo, 'main', w.branch)).length, 1);
+  assert.deepEqual(await wt.changed(repo, w.base, w.branch), ['a.txt']);
+  const r = await wt.merge({ checkout: repo, target: 'main', branch: w.branch });
+  assert.equal(r.ok, true);
+  assert.equal(r.how, 'fast-forward');
+  assert.equal(readFileSync(join(repo, 'a.txt'), 'utf8'), 'ONE\ntwo\nthree\n');
+  const c = await wt.cleanup({ top: repo, path: w.path, branch: w.branch, keepIfAhead: 'main' });
+  assert.deepEqual(c, { removed: true, kept: [], branchDeleted: true });
+  assert.equal(existsSync(w.path), false);
+  assert.match(git(repo, 'branch', '--list', w.branch), /^$/);
+});
+
+test('merge: two workers on different files both land (second is a real merge)', async () => {
+  const { repo, wt } = makeRepo();
+  const w1 = await wt.create({ top: repo, project: 'p', id: 'aaaa0001', task: 'a', fromBranch: 'main' });
+  const w2 = await wt.create({ top: repo, project: 'p', id: 'bbbb0002', task: 'b', fromBranch: 'main' });
+  commitIn(w1.path, 'a.txt', 'A\n', 'a');
+  commitIn(w2.path, 'b.txt', 'B\n', 'b');
+  assert.equal((await wt.merge({ checkout: repo, target: 'main', branch: w1.branch })).how, 'fast-forward');
+  const r2 = await wt.merge({ checkout: repo, target: 'main', branch: w2.branch, message: 'Merge b' });
+  assert.equal(r2.ok, true);
+  assert.equal(r2.how, 'merge');
+  assert.equal(readFileSync(join(repo, 'a.txt'), 'utf8'), 'A\n');
+  assert.equal(readFileSync(join(repo, 'b.txt'), 'utf8'), 'B\n');
+});
+
+test('merge REFUSES on conflict, lists the file, and leaves the checkout untouched', async () => {
+  const { repo, wt } = makeRepo();
+  const w1 = await wt.create({ top: repo, project: 'p', id: 'cccc0001', task: 'x', fromBranch: 'main' });
+  const w2 = await wt.create({ top: repo, project: 'p', id: 'cccc0002', task: 'y', fromBranch: 'main' });
+  commitIn(w1.path, 'a.txt', 'one\nTWO-from-1\nthree\n', 'x');
+  commitIn(w2.path, 'a.txt', 'one\nTWO-from-2\nthree\n', 'y');
+  assert.equal((await wt.merge({ checkout: repo, target: 'main', branch: w1.branch })).ok, true);
+  const head = git(repo, 'rev-parse', 'HEAD');
+  const r = await wt.merge({ checkout: repo, target: 'main', branch: w2.branch });
+  assert.equal(r.ok, false);
+  assert.match(r.reason, /conflicts/);
+  assert.deepEqual(r.conflicts, ['a.txt']);
+  assert.equal(git(repo, 'rev-parse', 'HEAD'), head, 'nothing moved');
+  assert.equal(git(repo, 'status', '--porcelain'), '', 'no half-merge left behind');
+  assert.equal(existsSync(join(repo, '.git', 'MERGE_HEAD')), false);
+});
+
+test('merge refuses over uncommitted tracked changes, or a checkout on another branch', async () => {
+  const { repo, wt } = makeRepo();
+  const w = await wt.create({ top: repo, project: 'p', id: 'dddd0001', task: 'd', fromBranch: 'main' });
+  commitIn(w.path, 'b.txt', 'BEE\n', 'd');
+  writeFileSync(join(repo, 'a.txt'), 'someone is editing\n');
+  const r = await wt.merge({ checkout: repo, target: 'main', branch: w.branch });
+  assert.equal(r.ok, false);
+  assert.match(r.reason, /uncommitted changes.*a\.txt/);
+  git(repo, 'checkout', '-q', '--', 'a.txt');
+  git(repo, 'checkout', '-q', '-b', 'elsewhere');
+  assert.match((await wt.merge({ checkout: repo, target: 'main', branch: w.branch })).reason, /on elsewhere, not main/);
+});
+
+test('cleanup never loses work: dirty worktree kept, unmerged branch kept, discard removes both', async () => {
+  const { repo, wt } = makeRepo();
+  const w = await wt.create({ top: repo, project: 'p', id: 'eeee0001', task: 'e', fromBranch: 'main' });
+  commitIn(w.path, 'a.txt', 'committed\n', 'work');
+  writeFileSync(join(w.path, 'new.txt'), 'uncommitted\n');
+  const c1 = await wt.cleanup({ top: repo, path: w.path, branch: w.branch, keepIfAhead: 'main' });
+  assert.equal(c1.removed, false);
+  assert.match(c1.kept.join(' '), /uncommitted/);
+  assert.match(c1.kept.join(' '), /checked out at/);
+  assert.ok(existsSync(join(w.path, 'new.txt')));
+
+  git(w.path, 'clean', '-fdq');
+  const c2 = await wt.cleanup({ top: repo, path: w.path, branch: w.branch, keepIfAhead: 'main' });
+  assert.equal(c2.removed, true);
+  assert.equal(c2.branchDeleted, false);
+  assert.match(c2.kept.join(' '), /1 commit\(s\) not in main/);
+  assert.match(git(repo, 'branch', '--list', w.branch), /eeee0001/);
+
+  const c3 = await wt.cleanup({ top: repo, path: w.path, branch: w.branch, keepIfAhead: 'main', discard: true });
+  assert.equal(c3.branchDeleted, true);
+});
+
+test('a branch with no new commits is deleted on cleanup', async () => {
+  const { repo, wt } = makeRepo();
+  const w = await wt.create({ top: repo, project: 'p', id: 'ffff0001', task: 'f', fromBranch: 'main' });
+  const c = await wt.cleanup({ top: repo, path: w.path, branch: w.branch, keepIfAhead: 'main' });
+  assert.deepEqual(c, { removed: true, kept: [], branchDeleted: true });
+});

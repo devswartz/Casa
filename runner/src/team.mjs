@@ -1,0 +1,882 @@
+/*
+ * Manager/worker teams (Devon's spec, 2026-12-01; memory
+ * project_casa_manager_worker.md).
+ *
+ *   Devon ──phone──▶ MANAGER ──start_worker──▶ WORKER (own worktree + branch)
+ *                       ▲   ◀──questions, reports──┘
+ *                       └── a worker may itself be a manager (role "manager"),
+ *                           down to `maxDepth` levels below the top.
+ *
+ * THE RULES THIS FILE ENFORCES
+ *   - A manager does no hands-on work: its built-in tools are read-only
+ *     (Read/Grep/Glob, AskUserQuestion), and it acts through the tools here.
+ *   - Workers act freely (bypassPermissions) and NEVER reach Devon. A worker's
+ *     AskUserQuestion, or any approval it triggers, becomes a question to its
+ *     DIRECT parent, answered with message_worker. Worker asks never enter the
+ *     session's phone-approval table (`RunnerSession.asks`), so the phone's
+ *     `answer` path cannot see them, and nothing here can reach a manager's
+ *     own phone approvals: only `RunnerSession.answer()` resolves those, and
+ *     only casa's `answer` request calls it.
+ *   - Scope locks: an active worker owns its `scope.paths`; a start whose paths
+ *     overlap another live worker's (in the same repository) is refused with a
+ *     reason. A sub-worker's scope must sit inside its manager's.
+ *   - Caps: depth (default 2 below the top manager), active workers per tree
+ *     (default 6), and a per-worker time and usage budget.
+ *   - The billing guards are not here and need not be: every worker is an
+ *     ordinary RunnerSession, built by the runner with the same env builder
+ *     and the same two gates. test/team.test.mjs proves a worker cannot escape.
+ *
+ * Everything with a side effect (sessions, git, frames, the clock) is injected.
+ */
+import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { writeFile, rename, mkdir } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
+
+export const TEAM_DEFAULTS = Object.freeze({
+  maxDepth: 2,
+  maxWorkers: 6,
+  budgetMinutes: 90,
+  // Input-token equivalents: input 1, cache write 1.25, cache read 0.1, output 5
+  // (API list-price RATIOS, used as a relative weight only, never as money).
+  budgetUnits: 4_000_000,
+  waitDefaultSec: 300,
+  waitMaxSec: 1800,
+});
+
+/** What a manager may use itself. Everything hands-on is delegated. */
+export const MANAGER_BUILTINS = Object.freeze(['Read', 'Grep', 'Glob', 'AskUserQuestion']);
+
+/**
+ * Built-in tools a worker must not have. Each one is a path to Devon or out of
+ * the worker's lane — all present in CLI 2.1.332's bypass tool list (probed
+ * 2026-12-01): a push to his phone, messages to other agents on the box,
+ * remote triggers, cron jobs that outlive the worker, and leaving its worktree.
+ */
+export const WORKER_DISALLOWED = Object.freeze([
+  'PushNotification', 'RemoteTrigger', 'SendMessage', 'ListAgents', 'SendToProject', 'SendToProjectContext',
+  'CronCreate', 'CronDelete', 'ScheduleWakeup', 'EnterWorktree', 'ExitWorktree',
+]);
+
+export const DEFAULT_MODELS = Object.freeze({ light: 'haiku', standard: 'sonnet', heavy: 'opus' });
+
+/** States: which hold a scope lock, and which are running right now. */
+export const ACTIVE = new Set(['working', 'asking']);
+const RELEASED = new Set(['merged', 'stopped', 'rotated']);
+const SETTLED = new Set(['done', 'blocked', 'failed', 'stopped', 'merged', 'lost', 'rotated']);
+
+export const CACHE_WARM_MS = 60 * 60_000;
+
+// ------------------------------------------------------------- scopes ---
+
+/** Repo-relative, forward-slash, no `..`, no absolute paths. '' = the whole tree. */
+export function normScope(paths) {
+  if (!Array.isArray(paths) || paths.length === 0) throw new Error('scope.paths must list at least one path (use "." for the whole tree)');
+  if (paths.length > 40) throw new Error('scope.paths: at most 40 paths');
+  const out = [];
+  for (const raw of paths) {
+    let p = String(raw ?? '').trim().replace(/\\/g, '/');
+    if (/^([a-z]:)?\//i.test(p)) throw new Error(`scope path ${p} must be relative to the project`);
+    p = p.replace(/\/\*\*?$/, '').replace(/\/+$/, '').replace(/^(\.\/)+/, '');
+    if (p === '.' || p === '*' || p === '**') p = '';
+    if (p.split('/').some((seg) => seg === '..')) throw new Error(`scope path ${raw} climbs out of the project`);
+    if (/[*?[\]]/.test(p)) throw new Error(`scope path ${raw}: name files or directories, not glob patterns`);
+    out.push(p.replace(/\/{2,}/g, '/'));
+  }
+  return [...new Set(out)];
+}
+
+const covers = (a, b) => a === '' || a === b || b.startsWith(`${a}/`);
+/** Two scopes collide when any path of one is, contains, or sits inside a path of the other. */
+export function overlaps(a, b) {
+  for (const p of a) for (const q of b) if (covers(p, q) || covers(q, p)) return [p, q];
+  return null;
+}
+/** Every path of `child` sits inside some path of `parent`. */
+export const within = (child, parent) => child.every((c) => parent.some((p) => covers(p, c)));
+
+export const showScope = (s) => (s.length ? s.map((p) => p || '(whole tree)').join(', ') : '(none)');
+
+// --------------------------------------------------------------- units ---
+export function unitsOf(u) {
+  return (u.input ?? 0) + 1.25 * (u.cache_write ?? 0) + 0.1 * (u.cache_read ?? 0) + 5 * (u.output ?? 0);
+}
+
+const clipText = (s, n) => { const t = String(s ?? ''); return t.length > n ? `${t.slice(0, n)}…` : t; };
+const ok = (data) => ({ content: [{ type: 'text', text: typeof data === 'string' ? data : JSON.stringify(data, null, 1) }] });
+const err = (text) => ({ content: [{ type: 'text', text }], isError: true });
+
+// -------------------------------------------------------------- prompts ---
+
+export function managerPrompt(n, o) {
+  const m = { ...DEFAULT_MODELS, ...(n.models ?? {}) };
+  const sub = n.depth > 0;
+  return [
+    sub
+      ? `You are a SUB-MANAGER in a casa team, started by your manager (${n.parent.slice(0, 8)}). You never talk to Devon; nothing you write reaches him. Your questions go to your manager (AskUserQuestion or mcp__casa__ask_manager), who answers.`
+      : `You are the MANAGER for project "${n.project}" (${n.cwd}), driven from Devon's phone through casa (his home app) on ${o.machine} under his ${o.account} subscription. Devon talks only to you.`,
+    'You do no hands-on work: you cannot edit files or run commands. You plan, split the work and delegate it to WORKERS with the mcp__casa__ tools,',
+    'and you may read files (Read/Grep/Glob) to plan and to review what workers did.',
+    'Each worker is a separate Claude Code session with full permissions, in its own git worktree and branch when the project is a git repository. It sees NONE of this conversation:',
+    'give each one a complete, self-contained task, and non-overlapping scope.paths (repo-relative files or directories it may change).',
+    'The runner refuses a worker whose paths overlap an active one. Run independent work in parallel.',
+    'Workers never talk to Devon. Their questions come to you as "[team]" messages; answer with message_worker (pass decision allow/deny for a tool approval).',
+    'Use wait_for_workers to block until workers finish or ask; when one reports, use get_result, review, then merge_worker into ' + (sub ? `your branch ${n.branch}` : 'the project\'s main branch') + '.',
+    'A refused merge names the conflicting files: start a worker to resolve them, or have the worker rebase.',
+    `Models: choose per task and give model_reason. Light "${m.light}": search, reading, mechanical edits, running tests or deploys from clear instructions.`,
+    `Standard "${m.standard}": ordinary implementation. Heavy "${m.heavy}": hard design, subtle debugging, anything where a wrong answer is expensive.`,
+    sub ? '' : `Deploying: instructions are project-specific (the project's CLAUDE.md, README and skills). A deploy is done by a worker you start with role "deploy". ${n.askDeploy
+      ? 'ASK BEFORE DEPLOY IS ON: Devon wants to approve every deploy. Starting a deploy worker asks him on his phone first; do not deploy any other way.'
+      : 'Ask before deploy is OFF: you may deploy on your own once the work is merged and verified.'}`,
+    `Limits: at most ${o.maxWorkers} active workers in this team, ${o.maxDepth} levels below the top manager; each worker has a time and usage budget.`,
+    sub
+      ? 'When your part is finished, merged into your branch, and verified, call mcp__casa__report once (status, summary, what changed), then stop.'
+      : 'Keep your own context small: list_workers shows yours ("self"). compact_self past ~150K tokens; rotate_self with a complete handoff at the end of a phase.',
+    'Messages that begin with "[team]" come from casa, not from Devon.',
+    sub ? '' : 'Devon reads on a phone: keep replies short.',
+  ].filter(Boolean).join(' ');
+}
+
+export function workerPrompt(n, o) {
+  return [
+    `You are a WORKER in a casa team, started by your manager (${n.parent.slice(0, 8)}). You never talk to Devon: nothing you write reaches him, and nobody is watching live. Work autonomously.`,
+    n.role === 'deploy' ? 'Your task is a DEPLOY: follow the project\'s own deploy instructions exactly, and verify the result.' : '',
+    `Your scope: ${showScope(n.scope)}. Change files only there; other workers own the rest.`,
+    n.branch
+      ? `You are in your own git worktree (${n.cwd}) on branch ${n.branch}. Commit your work on this branch with clear messages. Do not push, merge, rebase, or touch other worktrees or branches.`
+      : `This project is not a git repository: you share ${n.cwd} with other workers, so stay strictly inside your scope.`,
+    'If you are blocked or need a decision you cannot make yourself, ask your manager with AskUserQuestion or mcp__casa__ask_manager and wait for the answer.',
+    'When you are finished, or stuck, call mcp__casa__report exactly once: status done|blocked|failed, a summary, files changed, tests you ran and their result, and anything your manager must know. Then stop.',
+    `Budget: about ${n.budget.minutes} minutes and ${Math.round(n.budget.units / 1000)}K usage units; past either you are stopped.`,
+    o.machine ? `Machine: ${o.machine}.` : '',
+  ].filter(Boolean).join(' ');
+}
+
+// ----------------------------------------------------------------- team ---
+
+export class Team {
+  /**
+   * @param {object} o
+   * @param {object} o.sdk, o.z                     for building the MCP tools
+   * @param {import('./worktree.mjs').Worktrees} o.wt
+   * @param {(node, content) => object} o.launch    start (or resume) a node's session; returns the RunnerSession
+   * @param {(sid) => object|null} o.live           the live RunnerSession for a sid
+   * @param {(frame) => void} o.sendDurable
+   * @param {(sid, e) => void} o.emit               a persisted event on a session's stream
+   * @param {() => string[]} o.casaFeatures
+   * @param {() => object|null} [o.accountUsage]
+   * @param {object} [o.limits]                     overrides TEAM_DEFAULTS
+   * @param {string|null} [o.statePath]
+   * @param {string} o.account, o.machine
+   * @param {() => number} [o.now]
+   * @param {(m:string) => void} [o.log]
+   */
+  constructor(o) {
+    this.o = o;
+    this.L = { ...TEAM_DEFAULTS, ...(o.limits ?? {}) };
+    this.nodes = new Map();       // sid -> node (plain data, persisted)
+    this.asks = new Map();        // qid -> { qid, sid, tool, input, text, resolve, kind, at }
+    this.inbox = new Map();       // manager sid -> [item]
+    this.waiters = new Map();     // manager sid -> { check, resolve, timer }
+    this.wakeTimers = new Map();
+    this.timers = new Map();      // worker sid -> time-budget timer
+    this.notices = new Map();     // manager sid -> [text]  (setting changes, delivered on its next input)
+    this.seenMsg = new Map();     // sid -> Set(message.id) for usage dedupe
+    this.nudged = new Set();
+    this.now = o.now ?? Date.now;
+    this.log = o.log ?? (() => {});
+    this.load();
+  }
+
+  // ------------------------------------------------------------ state ---
+  load() {
+    if (!this.o.statePath) return;
+    let j;
+    try { j = JSON.parse(readFileSync(this.o.statePath, 'utf8')); } catch { return; }
+    for (const n of j.nodes ?? []) {
+      // The runner restarted: no session survived it. Anything mid-flight is
+      // LOST, visibly; its branch and worktree are still on disk for the manager.
+      if (ACTIVE.has(n.state)) { n.state = 'lost'; n.detail = 'the runner restarted while this was running'; }
+      this.nodes.set(n.sid, n);
+    }
+  }
+
+  save() {
+    if (!this.o.statePath || this.saving) { if (this.saving) this.dirty = true; return; }
+    this.saving = true;
+    const path = this.o.statePath;
+    const body = JSON.stringify({ v: 1, nodes: [...this.nodes.values()] }, null, 1);
+    (async () => {
+      await mkdir(dirname(path), { recursive: true });
+      await writeFile(`${path}.tmp`, body, { mode: 0o600 });
+      await rename(`${path}.tmp`, path);
+    })().catch((e) => this.log(`team state not saved: ${e.message}`)).finally(() => {
+      this.saving = false;
+      if (this.dirty) { this.dirty = false; this.save(); }
+    });
+  }
+
+  get(sid) { return this.nodes.get(sid) ?? null; }
+  isWorker(sid) { const n = this.get(sid); return !!n && n.parent !== null; }
+
+  /** Accepts a full sid or its first 8 characters, within `scopeOf`'s subtree. */
+  resolveId(id, among) {
+    const s = String(id ?? '').trim();
+    const list = among ?? [...this.nodes.values()];
+    return list.find((n) => n.sid === s) ?? list.find((n) => s.length >= 4 && n.sid.startsWith(s)) ?? null;
+  }
+
+  children(sid) { return [...this.nodes.values()].filter((n) => n.parent === sid && n.state !== 'rotated'); }
+  subtree(sid) {
+    const out = [];
+    const walk = (p) => { for (const c of this.children(p)) { out.push(c); walk(c.sid); } };
+    walk(sid);
+    return out;
+  }
+  ancestors(n) {
+    const out = [];
+    let cur = n;
+    while (cur?.parent) { cur = this.get(cur.parent); if (cur) out.push(cur); }
+    return out;
+  }
+  activeInTree(root) { return [...this.nodes.values()].filter((n) => n.root === root && n.parent && ACTIVE.has(n.state)); }
+
+  emitTeam(n, extra = {}) {
+    this.o.emit(n.sid, { k: 'team', state: n.state, detail: n.detail ?? null, ...extra });
+  }
+
+  setState(n, state, detail = null, extra = {}) {
+    n.state = state;
+    n.detail = detail;
+    n.updated = this.now();
+    this.emitTeam(n, extra);
+    this.save();
+  }
+
+  // ---------------------------------------------------------- managers ---
+  /**
+   * The top manager of a session casa started (or resumed) in manager mode.
+   * casa is authoritative for its settings; the repository is looked up here.
+   */
+  async addManager({ sid, project, cwd, askDeploy = false, models = null }) {
+    let n = this.get(sid);
+    const repo = await this.o.wt.repoOf(cwd).catch(() => null);
+    const branch = repo ? await this.o.wt.branchOf(repo.top).catch(() => null) : null;
+    if (!n) {
+      n = {
+        sid, parent: null, root: sid, depth: 0, role: 'manager', project, cwd, title: null,
+        repo: repo?.top ?? null, sub: repo?.sub ?? '', checkout: repo?.top ?? null, branch, base: null, worktree: null,
+        scope: [''], task: null, model: null, modelReason: null, budget: null,
+        state: 'working', detail: null, report: null, lastText: null, askDeploy: !!askDeploy, models: models ?? null,
+        usage: { input: 0, output: 0, cache_read: 0, cache_write: 0, units: 0 }, ctx: null, lastTs: this.now(),
+        started: this.now(), updated: this.now(),
+      };
+      this.nodes.set(sid, n);
+    } else {
+      // Resumed. The checkout's branch is re-read: it is where merges land.
+      Object.assign(n, { askDeploy: !!askDeploy, models: models ?? n.models, repo: repo?.top ?? n.repo, checkout: repo?.top ?? n.checkout, branch: branch ?? n.branch });
+      if (n.state !== 'rotated') n.state = 'working';
+    }
+    this.save();
+    return n;
+  }
+
+  /** casa's "ask before deploy" toggle (and model defaults) for a live or idle manager. */
+  setSettings(sid, { askDeploy, models }) {
+    const n = this.get(sid);
+    if (!n || n.parent) throw new Error('not a top manager');
+    const was = n.askDeploy;
+    if (typeof askDeploy === 'boolean') n.askDeploy = askDeploy;
+    if (models && typeof models === 'object') n.models = { ...DEFAULT_MODELS, ...models };
+    if (typeof askDeploy === 'boolean' && askDeploy !== was) {
+      this.notice(sid, askDeploy
+        ? 'Devon turned ASK BEFORE DEPLOY ON: starting a deploy worker now asks him on his phone first; do not deploy any other way.'
+        : 'Devon turned ask before deploy OFF: you may deploy on your own once work is merged and verified.');
+    }
+    this.save();
+    return { askDeploy: n.askDeploy, models: n.models };
+  }
+
+  notice(sid, text) {
+    if (!this.notices.has(sid)) this.notices.set(sid, []);
+    this.notices.get(sid).push(text);
+  }
+
+  /** Pending notices as a "[team]" text block, for the manager's next input. Drains them. */
+  takeNotices(sid) {
+    const list = this.notices.get(sid) ?? [];
+    this.notices.delete(sid);
+    return list.length ? `[team] ${list.join(' ')}` : null;
+  }
+
+  // ------------------------------------------------------ session hooks ---
+  /**
+   * What the runner must add to a node's session: extra MCP tools, the
+   * built-in tool set, the system prompt and the question router.
+   */
+  extrasFor(sid) {
+    const n = this.get(sid);
+    if (!n) return null;
+    const isMgr = n.role === 'manager';
+    const tools = [];
+    if (isMgr) tools.push(...this.managerTools(n));
+    if (n.parent) tools.push(...this.workerTools(n));
+    return {
+      tools,
+      allowedTools: tools.map((t) => `mcp__casa__${t.name}`),
+      builtins: isMgr ? [...MANAGER_BUILTINS] : null,
+      disallowedTools: n.parent ? [...WORKER_DISALLOWED] : [],
+      systemAppend: isMgr ? managerPrompt(n, { ...this.o, ...this.L }) : workerPrompt(n, this.o),
+      keepBase: !n.parent, // the top manager is on Devon's phone; a worker is not
+      // Only a worker's questions are re-routed. A TOP manager's approvals stay
+      // on the phone path (RunnerSession.asks, answered only by casa).
+      routeAsk: n.parent ? (name, input, opts) => this.routeAsk(n, name, input, opts) : null,
+      observe: (m) => this.observe(n, m),
+      hidesShowUser: !!n.parent,
+    };
+  }
+
+  /** Every SDK message of a team session passes here (usage, context, turn ends). */
+  observe(n, m) {
+    if (m?.type === 'assistant' && !m.parent_tool_use_id) {
+      const text = (m.message?.content ?? []).filter((b) => b.type === 'text').map((b) => b.text).join('\n').trim();
+      if (text) n.lastText = clipText(text, 4000);
+      n.lastTs = this.now();
+    }
+    if (m?.type === 'assistant' && m.message?.usage) {
+      const id = m.message.id;
+      let seen = this.seenMsg.get(n.sid);
+      if (!seen) { seen = new Set(); this.seenMsg.set(n.sid, seen); }
+      const u = m.message.usage;
+      if (!id || !seen.has(id)) {
+        if (id) seen.add(id);
+        const add = { input: u.input_tokens ?? 0, output: u.output_tokens ?? 0, cache_read: u.cache_read_input_tokens ?? 0, cache_write: u.cache_creation_input_tokens ?? 0 };
+        for (const k of Object.keys(add)) n.usage[k] += add[k];
+        n.usage.units = Math.round(unitsOf(n.usage));
+        if (!m.parent_tool_use_id) n.ctx = add.input + add.cache_read + add.cache_write;
+        n.lastTs = this.now();
+        if (n.parent && n.budget?.units && n.usage.units > n.budget.units && ACTIVE.has(n.state)) {
+          queueMicrotask(() => this.stopNode(n, { why: `over its usage budget (${Math.round(n.usage.units / 1000)}K of ${Math.round(n.budget.units / 1000)}K units)`, by: 'budget' }));
+        }
+      }
+    }
+    if (m?.type === 'result') queueMicrotask(() => this.turnEnded(n, m));
+  }
+
+  turnEnded(n, m) {
+    n.lastTs = this.now();
+    const s = this.o.live(n.sid);
+    const more = s && (s.queue.length > 0);
+    if (n.role === 'manager') {
+      if (n.state === 'rotating') { this.finishRotation(n); return; }
+      // A manager's turn is over: deliver anything its workers sent meanwhile.
+      if (!more) this.kick(n.sid);
+      this.save();
+      return;
+    }
+    if (!ACTIVE.has(n.state) || more) { this.save(); return; }
+    if ([...this.asks.values()].some((a) => a.sid === n.sid)) return;
+    if (m.subtype !== 'success') {
+      this.setState(n, 'failed', `its turn ended with ${m.subtype}`);
+      this.tell(n, { kind: 'failed', text: `failed: its turn ended with ${m.subtype}${n.lastText ? `. Last words: ${clipText(n.lastText, 300)}` : ''}` });
+      return;
+    }
+    if (n.report) {
+      const state = n.report.status === 'blocked' ? 'blocked' : n.report.status === 'failed' ? 'failed' : 'done';
+      this.setState(n, state, null, { report: n.report });
+      this.tell(n, { kind: 'report', text: `reported ${n.report.status}: ${clipText(n.report.summary, 400)}` });
+      return;
+    }
+    // Ended without a report: one reminder, then take its last words as the report.
+    if (!this.nudged.has(n.sid) && s && !s.closed) {
+      this.nudged.add(n.sid);
+      const text = '[team] You ended your turn without calling mcp__casa__report. If you are finished or stuck, call it now (once); otherwise carry on.';
+      this.o.emit(n.sid, { k: 'user', text, by: 'team' });
+      s.push([{ type: 'text', text }]);
+      return;
+    }
+    n.report = { status: 'done', summary: n.lastText ?? '(no report and no final text)', synthetic: true };
+    this.setState(n, 'done', 'ended without a report; its last message stands in', { report: n.report });
+    this.tell(n, { kind: 'report', text: `finished without a report. Its last message: ${clipText(n.lastText ?? '(none)', 400)}` });
+  }
+
+  /** A session ended (closed, error, fault). */
+  sessionEnded(sid, status) {
+    const n = this.get(sid);
+    if (!n || !n.parent) return;
+    this.releaseAsks(n, 'Session closed.');
+    if (n.state === 'asking') n.state = 'working';
+    if (ACTIVE.has(n.state) && (status === 'fault' || status === 'error')) {
+      this.setState(n, 'failed', `its session stopped (${status})`);
+      this.tell(n, { kind: 'failed', text: `failed: its Claude Code session stopped (${status})` });
+    }
+  }
+
+  // ------------------------------------------------------ notifications ---
+  /** Something happened to a worker that its DIRECT parent must hear about. */
+  tell(n, item) {
+    if (!n.parent) return;
+    const full = { ...item, id: n.sid.slice(0, 8), sid: n.sid, title: n.title, at: this.now() };
+    if (!this.inbox.has(n.parent)) this.inbox.set(n.parent, []);
+    this.inbox.get(n.parent).push(full);
+    this.kick(n.parent);
+  }
+
+  /** Wake whatever is waiting on a manager: a wait_for_workers call, or its idle session. */
+  kick(msid) {
+    const w = this.waiters.get(msid);
+    if (w && w.check()) { this.waiters.delete(msid); clearTimeout(w.timer); w.resolve('ready'); return; }
+    if (w) return; // it is waiting for something more specific; the updates ride its result
+    if (!(this.inbox.get(msid) ?? []).length) return;
+    clearTimeout(this.wakeTimers.get(msid));
+    const t = setTimeout(() => { this.wakeTimers.delete(msid); this.wake(msid); }, this.o.wakeDebounceMs ?? 1500);
+    t.unref?.();
+    this.wakeTimers.set(msid, t);
+  }
+
+  drain(msid, sids = null) {
+    const all = this.inbox.get(msid) ?? [];
+    const take = sids ? all.filter((i) => sids.has(i.sid)) : all;
+    this.inbox.set(msid, sids ? all.filter((i) => !sids.has(i.sid)) : []);
+    return take.map(({ sid: _s, at: _a, ...rest }) => rest);
+  }
+
+  /** Deliver a manager's inbox as a "[team]" message, resuming it if its process was closed. */
+  wake(msid) {
+    const m = this.get(msid);
+    if (!m || m.state === 'stopped' || m.state === 'rotated' || m.state === 'lost' && m.parent) return;
+    const s = this.o.live(msid);
+    if (s && ['running', 'starting', 'waiting'].includes(s.status)) return; // its turn end kicks again
+    if (s?.faulted) return;
+    const items = this.drain(msid);
+    if (!items.length) return;
+    const notes = this.takeNotices(msid);
+    const lines = items.map((i) => `- ${i.id}${i.title ? ` (${clipText(i.title, 50)})` : ''} ${i.text}`);
+    const text = `[team] Updates from your workers:\n${lines.join('\n')}${notes ? `\n${notes}` : ''}`;
+    this.o.emit(msid, { k: 'user', text, by: 'team' });
+    if (s && !s.closed) s.push([{ type: 'text', text }]);
+    else this.o.launch(m, [{ type: 'text', text }], { resume: true });
+  }
+
+  // ---------------------------------------------------------- questions ---
+  /** A worker's question or approval, routed to its direct parent. Never to the phone. */
+  routeAsk(n, tool, input, opts = {}) {
+    const qid = randomUUID();
+    let text;
+    if (tool === 'AskUserQuestion') {
+      text = (input?.questions ?? []).map((q) => `${q.question}${Array.isArray(q.options) && q.options.length ? ` (options: ${q.options.map((x) => x.label).join(' / ')})` : ''}`).join(' | ');
+    } else if (tool === 'ask_manager') text = String(input?.question ?? '');
+    else text = `wants to use ${tool}: ${clipText(JSON.stringify(input ?? {}), 600)}`;
+    return new Promise((resolve) => {
+      this.asks.set(qid, { qid, sid: n.sid, tool, input, text, resolve, at: this.now() });
+      this.o.emit(n.sid, { k: 'wask', qid, tool, text: clipText(text, 4000) });
+      if (n.state === 'working') this.setState(n, 'asking');
+      this.tell(n, { kind: 'question', qid, text: tool === 'AskUserQuestion' || tool === 'ask_manager'
+        ? `asks: ${clipText(text, 1500)} — answer with message_worker`
+        : `${clipText(text, 1500)} — answer with message_worker and decision allow or deny` });
+      opts.signal?.addEventListener?.('abort', () => {
+        if (!this.asks.has(qid)) return;
+        this.asks.delete(qid);
+        this.o.emit(n.sid, { k: 'wanswer', qid, by: 'aborted' });
+        resolve(tool === 'ask_manager' ? 'The question was withdrawn.' : { behavior: 'deny', message: 'Interrupted.' });
+        if (n.state === 'asking' && !this.asksOf(n.sid).length) this.setState(n, 'working');
+      }, { once: true });
+    });
+  }
+
+  asksOf(sid) { return [...this.asks.values()].filter((a) => a.sid === sid); }
+
+  /** The parent's answer to the oldest open question of worker `n`. */
+  answerAsk(n, text, decision) {
+    const a = this.asksOf(n.sid).sort((x, y) => x.at - y.at)[0];
+    if (!a) return null;
+    let result;
+    if (a.tool === 'ask_manager') result = text;
+    else if (a.tool === 'AskUserQuestion') {
+      const answers = Object.fromEntries((a.input?.questions ?? []).map((q) => [q.question, text]));
+      result = { behavior: 'allow', updatedInput: { ...a.input, answers } };
+    } else {
+      if (decision !== 'allow' && decision !== 'deny') throw new Error(`${n.sid.slice(0, 8)} is waiting on a tool approval (${a.tool}); pass decision "allow" or "deny"`);
+      result = decision === 'allow' ? { behavior: 'allow', updatedInput: a.input } : { behavior: 'deny', message: String(text || 'Your manager declined this.').slice(0, 2000) };
+    }
+    this.asks.delete(a.qid);
+    a.resolve(result);
+    this.o.emit(n.sid, { k: 'wanswer', qid: a.qid, text: clipText(text, 4000), decision: decision ?? null, by: 'manager' });
+    if (!this.asksOf(n.sid).length && n.state === 'asking') this.setState(n, 'working');
+    return a;
+  }
+
+  releaseAsks(n, message) {
+    for (const a of this.asksOf(n.sid)) {
+      this.asks.delete(a.qid);
+      a.resolve(a.tool === 'ask_manager' ? message : { behavior: 'deny', message });
+      this.o.emit(n.sid, { k: 'wanswer', qid: a.qid, by: 'stopped' });
+    }
+  }
+
+  // ---------------------------------------------------------- operations ---
+  /** start_worker. Every refusal is an Error whose message goes to the manager verbatim. */
+  async startWorker(caller, a) {
+    if (caller.role !== 'manager') throw new Error('only a manager can start workers');
+    if (!['working', 'asking'].includes(caller.state)) throw new Error(`this manager is ${caller.state}`);
+    if (!(this.o.casaFeatures() ?? []).includes('team1')) throw new Error('casa has not confirmed it supports teams (feature team1); nothing was started');
+    const role = a.role ?? 'worker';
+    if (!['worker', 'manager', 'deploy'].includes(role)) throw new Error(`role must be worker, manager or deploy, not ${role}`);
+    const depth = caller.depth + 1;
+    if (depth > this.L.maxDepth) throw new Error(`depth cap: a worker here would be ${depth} levels below the top manager (cap ${this.L.maxDepth})`);
+    if (role === 'manager' && depth >= this.L.maxDepth) throw new Error(`depth cap: a manager at level ${depth} could not start workers of its own (cap ${this.L.maxDepth})`);
+    const active = this.activeInTree(caller.root);
+    if (active.length >= this.L.maxWorkers) throw new Error(`concurrency cap: ${active.length} workers are already active in this team (cap ${this.L.maxWorkers}); wait for one to finish or stop one`);
+    const task = String(a.task ?? '').trim();
+    if (!task) throw new Error('task is required');
+    const scope = normScope(a.scope?.paths);
+    if (caller.depth > 0 && !within(scope, caller.scope)) throw new Error(`scope ${showScope(scope)} is outside this sub-manager's own scope ${showScope(caller.scope)}`);
+    const lockKey = caller.repo ?? caller.cwd;
+    const mine = new Set([caller.sid, ...this.ancestors(caller).map((x) => x.sid)]);
+    for (const other of this.nodes.values()) {
+      if (!other.parent || RELEASED.has(other.state) || mine.has(other.sid)) continue;
+      if ((other.repo ?? other.lockCwd) !== lockKey) continue;
+      const hit = overlaps(scope, other.scope);
+      if (hit) {
+        throw new Error(`scope lock: ${showScope([hit[0]])} overlaps ${showScope([hit[1]])}, held by ${other.sid.slice(0, 8)} "${clipText(other.title, 60)}" (${other.state}). Wait for it to be merged or stopped, or pick paths that do not overlap.`);
+      }
+    }
+    const m = { ...DEFAULT_MODELS, ...(this.get(caller.root)?.models ?? {}) };
+    const model = String(a.model || m.standard).slice(0, 80);
+    const budget = {
+      minutes: clampNum(a.budget?.minutes, 1, 24 * 60, this.L.budgetMinutes),
+      units: clampNum(a.budget?.units, 10_000, 100_000_000, this.L.budgetUnits),
+    };
+    if (role === 'deploy') {
+      const top = this.get(caller.root);
+      if (top?.askDeploy) {
+        if (caller.parent) throw new Error('ask before deploy is ON: only the top manager may start a deploy worker, after Devon approves it');
+        const s = this.o.live(caller.sid);
+        if (!s) throw new Error('ask before deploy is ON and the manager session is not live to ask Devon');
+        // The manager's OWN approval path: an `ask` on its stream, answered
+        // only from Devon's phone (the same table every approval uses).
+        const r = await s.canUseTool('casa_deploy', { task: clipText(task, 2000), model }, { title: 'Start a deploy worker?' });
+        if (r?.behavior !== 'allow') throw new Error(`Devon declined the deploy${r?.message ? `: ${r.message}` : ''}`);
+      }
+    }
+
+    const sid = randomUUID();
+    const id = sid.slice(0, 8);
+    const title = clipText(a.title || task.split(/\r?\n/)[0], 80);
+    const warnings = [];
+    let worktree = null;
+    let branch = null;
+    let base = null;
+    let cwd = caller.cwd;
+    if (caller.repo) {
+      const fromBranch = caller.branch;
+      if (!fromBranch) throw new Error(`${caller.checkout} is on a detached HEAD; there is no branch to start a worker from or merge into`);
+      const w = await this.o.wt.create({ top: caller.repo, project: caller.project, id, task: title, fromBranch });
+      worktree = w.path; branch = w.branch; base = w.base;
+      cwd = caller.sub ? join(w.path, caller.sub) : w.path;
+    } else {
+      warnings.push('this project is not a git repository: the worker works in the shared directory with no worktree or branch; scope locks are the only protection');
+    }
+    const n = {
+      sid, parent: caller.sid, root: caller.root, depth, role, project: caller.project, cwd,
+      repo: caller.repo, sub: caller.sub ?? '', checkout: worktree, branch, base, worktree, lockCwd: caller.repo ? null : caller.cwd,
+      target: caller.branch ?? null, targetCheckout: caller.checkout ?? null,
+      scope, task, title, model, modelReason: clipText(a.model_reason ?? '', 300) || null, budget,
+      state: 'working', detail: null, report: null, lastText: null, askDeploy: false, models: null,
+      usage: { input: 0, output: 0, cache_read: 0, cache_write: 0, units: 0 }, ctx: null, lastTs: this.now(),
+      started: this.now(), updated: this.now(),
+    };
+    this.nodes.set(sid, n);
+    this.save();
+    this.o.sendDurable({
+      type: 'spawn', id: randomUUID(), sid, parent: caller.sid, root: caller.root, depth, role,
+      project: n.project, cwd, title, task: clipText(task, 8000), model, model_reason: n.modelReason,
+      scope, branch, worktree, base, budget, ts: this.now(),
+    });
+    const timer = setTimeout(() => { if (ACTIVE.has(n.state)) this.stopNode(n, { why: `over its time budget (${budget.minutes} min)`, by: 'budget' }); }, budget.minutes * 60_000);
+    timer.unref?.();
+    this.timers.set(sid, timer);
+    try {
+      this.o.launch(n, [{ type: 'text', text: task }], { resume: false });
+    } catch (e) {
+      this.setState(n, 'failed', `did not start: ${e.message}`);
+      throw new Error(`the worker did not start: ${e.message}`);
+    }
+    this.o.emit(caller.sid, { k: 'note', text: `Started ${role === 'manager' ? 'sub-manager' : role} ${id} on ${model}: ${title}`, link: sid });
+    return { id, sid, branch, worktree, base, scope, model, budget, warnings };
+  }
+
+  /** stop_worker / Devon's Stop / a blown budget. Children first. */
+  async stopNode(n, { why, by, discard = false }) {
+    if (RELEASED.has(n.state)) return { already: n.state };
+    for (const c of this.children(n.sid)) if (!RELEASED.has(c.state)) await this.stopNode(c, { why: `its manager ${n.sid.slice(0, 8)} was stopped`, by: 'parent', discard });
+    clearTimeout(this.timers.get(n.sid));
+    this.releaseAsks(n, 'Stopped.');
+    const s = this.o.live(n.sid);
+    if (s) s.close('closed');
+    let cleanup = null;
+    if (n.worktree && n.repo) {
+      try { cleanup = await this.o.wt.cleanup({ top: n.repo, path: n.worktree, branch: n.branch, keepIfAhead: n.target, discard }); } catch (e) { cleanup = { kept: [`cleanup failed: ${e.message}`] }; }
+      if (cleanup.removed) n.worktreeGone = true;
+    }
+    const detail = `${why}${cleanup?.kept?.length ? `; ${cleanup.kept.join('; ')}` : ''}`;
+    this.setState(n, 'stopped', detail);
+    // The manager asked for it, or its own manager is going: nobody to tell.
+    // A budget or Devon's Stop button: its manager must hear.
+    if (by !== 'manager' && by !== 'parent') this.tell(n, { kind: 'stopped', text: `was stopped: ${detail}` });
+    return { stopped: true, cleanup };
+  }
+
+  async merge(caller, n) {
+    if (n.parent !== caller.sid) throw new Error(`${n.sid.slice(0, 8)} is not your worker`);
+    if (!n.branch) throw new Error('this worker has no branch (not a git project): its changes are already in the shared directory');
+    if (n.state === 'merged') throw new Error('already merged');
+    if (ACTIVE.has(n.state)) throw new Error(`${n.sid.slice(0, 8)} is still ${n.state}; wait for its report (or stop it) before merging`);
+    if (n.worktree && !n.worktreeGone) {
+      const dirty = await this.o.wt.dirtyAll(n.worktree).catch(() => []);
+      if (dirty.length) throw new Error(`${n.sid.slice(0, 8)} has ${dirty.length} uncommitted file(s) in its worktree (${dirty.slice(0, 5).join(', ')}); ask it to commit or discard them first`);
+    }
+    const outside = n.base ? (await this.o.wt.changed(n.repo, n.base, n.branch).catch(() => [])).map((f) => (n.sub && f.startsWith(`${n.sub}/`) ? f.slice(n.sub.length + 1) : f)).filter((f) => !n.scope.some((p) => covers(p, f))) : [];
+    const r = await this.o.wt.merge({ checkout: caller.checkout, target: caller.branch, branch: n.branch, message: `Merge ${n.sid.slice(0, 8)}: ${n.title}` });
+    if (!r.ok) {
+      this.o.emit(caller.sid, { k: 'note', level: 'warn', text: `Merge of ${n.sid.slice(0, 8)} refused: ${r.reason}${r.conflicts?.length ? ` (${r.conflicts.join(', ')})` : ''}` });
+      return { merged: false, reason: r.reason, conflicts: r.conflicts ?? [] };
+    }
+    let cleanup = null;
+    try { cleanup = await this.o.wt.cleanup({ top: n.repo, path: n.worktree, branch: n.branch, keepIfAhead: caller.branch }); } catch (e) { cleanup = { kept: [`cleanup failed: ${e.message}`] }; }
+    if (cleanup?.removed) n.worktreeGone = true;
+    n.merged = { how: r.how, head: r.head, into: caller.branch, at: this.now() };
+    this.setState(n, 'merged', `${r.how} into ${caller.branch} at ${String(r.head).slice(0, 10)}`, { merged: n.merged });
+    this.o.emit(caller.sid, { k: 'note', text: `Merged ${n.sid.slice(0, 8)} into ${caller.branch} (${r.how})`, link: n.sid });
+    return { merged: true, how: r.how, head: r.head, into: caller.branch, outside_scope: outside, cleanup };
+  }
+
+  /** Everything a manager is told about one worker. */
+  describe(n) {
+    const s = this.o.live(n.sid);
+    const idle = n.lastTs ? this.now() - n.lastTs : null;
+    return {
+      id: n.sid.slice(0, 8), parent: n.parent?.slice(0, 8) ?? null, role: n.role, title: n.title, state: n.state, detail: n.detail ?? null,
+      process: s ? s.status : 'closed', model: n.model, model_reason: n.modelReason, scope: n.scope, branch: n.branch,
+      context_tokens: n.ctx, cache: idle == null ? null : idle < CACHE_WARM_MS ? 'warm' : 'cold',
+      usage_units: n.usage.units, budget: n.budget, last_activity_min_ago: idle == null ? null : Math.round(idle / 60_000),
+      question: this.asksOf(n.sid)[0]?.text ?? null,
+    };
+  }
+
+  // -------------------------------------------------------- self-care ---
+  rotate(caller, handoff) {
+    if (caller.parent) throw new Error('only the top manager rotates; a sub-manager reports and is replaced by its manager');
+    const text = String(handoff ?? '').trim();
+    if (text.length < 40) throw new Error('rotate_self needs a complete handoff (goal, state of every worker, next steps)');
+    if (!(this.o.casaFeatures() ?? []).includes('team1')) throw new Error('casa has not confirmed it supports teams');
+    const sid = randomUUID();
+    const n = { ...caller, sid, root: sid, state: 'working', detail: null, usage: { input: 0, output: 0, cache_read: 0, cache_write: 0, units: 0 }, ctx: null, started: this.now(), updated: this.now(), prev: caller.sid };
+    this.nodes.set(sid, n);
+    for (const c of this.children(caller.sid)) c.parent = sid;
+    for (const x of this.nodes.values()) if (x.root === caller.root && x.sid !== caller.sid) x.root = sid;
+    this.inbox.set(sid, this.drain(caller.sid));
+    caller.state = 'rotating';
+    caller.next = sid;
+    this.save();
+    this.o.sendDurable({ type: 'spawn', id: randomUUID(), sid, parent: null, root: sid, depth: 0, role: 'manager', rotate_of: caller.sid, project: n.project, cwd: n.cwd, ts: this.now() });
+    caller.handoff = text;
+    // The new session starts when this turn ends (finishRotation), so the two
+    // never run at once on one team.
+    return { new_manager: sid.slice(0, 8) };
+  }
+
+  finishRotation(old) {
+    const n = this.get(old.next);
+    old.state = 'rotated';
+    old.detail = `continued in ${old.next.slice(0, 8)}`;
+    this.emitTeam(old, { next: old.next });
+    this.save();
+    this.o.live(old.sid)?.close('closed');
+    if (!n) return;
+    const intro = `[team] You are continuing as the manager of project "${n.project}" from an earlier manager session (${old.sid.slice(0, 8)}), which rotated to keep context small. Its handoff:\n\n${old.handoff}\n\nYour workers carried over; list_workers shows them.`;
+    this.o.emit(n.sid, { k: 'user', text: intro, by: 'team' });
+    this.o.launch(n, [{ type: 'text', text: intro }], { resume: false });
+  }
+
+  // -------------------------------------------------------------- tools ---
+  managerTools(n) {
+    const { sdk, z } = this.o;
+    const self = () => this.get(n.sid);
+    const updates = (res, sids = null) => {
+      const u = this.drain(n.sid, sids);
+      const notes = this.takeNotices(n.sid);
+      return { ...res, ...(u.length ? { updates: u } : {}), ...(notes ? { notice: notes } : {}) };
+    };
+    const mine = () => this.subtree(n.sid);
+    const pick = (id) => {
+      const t = this.resolveId(id, mine());
+      if (!t) throw new Error(`no worker ${id} in your team`);
+      return t;
+    };
+    const wrap = (fn) => async (args) => {
+      try { return ok(await fn(args ?? {})); } catch (e) { return err(e.message); }
+    };
+    const tools = [
+      sdk.tool('start_worker',
+        'Start a worker: a separate Claude Code session, in its own git worktree and branch, that does one self-contained task and reports back. ' +
+        'Refused (with the reason) if scope.paths overlap an active worker, or a team cap is reached.',
+        {
+          task: z.string().describe('The complete, self-contained task. The worker sees none of your conversation.'),
+          title: z.string().optional().describe('A short label'),
+          model: z.string().optional().describe('Model alias: light/standard/heavy defaults are in your instructions'),
+          model_reason: z.string().optional().describe('Why this model, in a few words (recorded for usage comparison)'),
+          scope: z.object({ paths: z.array(z.string()) }).describe('Repo-relative files/directories this worker may change; "." = everything'),
+          budget: z.object({ minutes: z.number().optional(), units: z.number().optional() }).optional().describe('Optional time/usage budget'),
+          role: z.enum(['worker', 'manager', 'deploy']).optional().describe('"manager" = it gets these tools for its own sub-workers; "deploy" = a deploy task'),
+        },
+        wrap(async (a) => updates(await this.startWorker(self(), a))),
+      ),
+      sdk.tool('list_workers', 'Your whole team (tree), with each worker\'s state, model, scope, branch, context size, cache warmth, usage and last activity; plus your own context ("self") and the account\'s usage.',
+        {},
+        wrap(async () => {
+          const me = self();
+          const all = mine();
+          return updates({
+            self: { context_tokens: me.ctx, usage_units: me.usage.units },
+            account: this.o.accountUsage?.() ?? null,
+            caps: { max_active: this.L.maxWorkers, active: this.activeInTree(me.root).length, max_depth: this.L.maxDepth },
+            workers: all.map((w) => this.describe(w)),
+          });
+        }),
+      ),
+      sdk.tool('message_worker', 'Send a worker a message. If it is waiting on a question, this answers it; for a tool approval pass decision allow or deny. Otherwise the text is its next instruction (a finished worker resumes).',
+        { id: z.string(), text: z.string(), decision: z.enum(['allow', 'deny']).optional() },
+        wrap(async ({ id, text, decision }) => {
+          const t = pick(id);
+          if (t.parent !== n.sid) throw new Error(`${t.sid.slice(0, 8)} belongs to sub-manager ${t.parent.slice(0, 8)}; message that manager instead`);
+          const answered = this.answerAsk(t, String(text ?? ''), decision);
+          if (answered) return updates({ answered: answered.text.slice(0, 200) });
+          if (['stopped', 'merged', 'rotated'].includes(t.state)) throw new Error(`${t.sid.slice(0, 8)} is ${t.state}; start a new worker instead`);
+          const body = `[team] From your manager: ${String(text ?? '')}`;
+          this.o.emit(t.sid, { k: 'user', text: body, by: 'manager' });
+          t.report = null;
+          this.nudged.delete(t.sid);
+          this.setState(t, 'working');
+          const s = this.o.live(t.sid);
+          if (s && !s.closed) s.push([{ type: 'text', text: body }]);
+          else this.o.launch(t, [{ type: 'text', text: body }], { resume: true });
+          return updates({ delivered: true, resumed: !s || s.closed });
+        }),
+      ),
+      sdk.tool('wait_for_workers', 'Block until workers need you: "any" returns when one finishes, fails or asks; "all" when every one has settled or asks. Returns their states and any updates.',
+        { ids: z.array(z.string()).optional().describe('Default: all your active workers'), mode: z.enum(['any', 'all']).optional(), timeout_sec: z.number().optional() },
+        wrap(async ({ ids, mode = 'any', timeout_sec }) => {
+          // Default: every worker that is running, or whose news has not been read yet.
+          const unread = new Set((this.inbox.get(n.sid) ?? []).map((i) => i.sid));
+          const targets = ids?.length ? ids.map(pick) : this.children(n.sid).filter((c) => ACTIVE.has(c.state) || unread.has(c.sid));
+          if (!targets.length) return updates({ workers: [], note: 'no active workers' });
+          const set = new Set(targets.map((t) => t.sid));
+          const pending = () => (this.inbox.get(n.sid) ?? []).filter((i) => set.has(i.sid));
+          const check = () => mode === 'all'
+            ? targets.every((t) => SETTLED.has(t.state) || t.state === 'asking')
+            : pending().length > 0 || targets.some((t) => SETTLED.has(t.state) || t.state === 'asking');
+          let why = 'ready';
+          if (!check()) {
+            const secs = clampNum(timeout_sec, 5, this.L.waitMaxSec, this.L.waitDefaultSec);
+            why = await new Promise((resolve) => {
+              const timer = setTimeout(() => { this.waiters.delete(n.sid); resolve('timeout'); }, secs * 1000);
+              timer.unref?.();
+              this.waiters.set(n.sid, { check, resolve, timer });
+            });
+          }
+          return updates({ result: why, workers: targets.map((t) => this.describe(t)) });
+        }),
+      ),
+      sdk.tool('get_result', 'A worker\'s structured report, plus its commits and changed files.',
+        { id: z.string() },
+        wrap(async ({ id }) => {
+          const t = pick(id);
+          let commits = null;
+          let files = null;
+          if (t.branch && t.repo) {
+            commits = await this.o.wt.ahead(t.repo, t.target, t.branch).catch(() => null);
+            files = t.base ? await this.o.wt.changed(t.repo, t.base, t.branch).catch(() => null) : null;
+          }
+          return updates({ ...this.describe(t), report: t.report, last_text: t.report ? undefined : t.lastText, commits, files, worktree: t.worktreeGone ? null : t.worktree, merged: t.merged ?? null }, new Set([t.sid]));
+        }),
+      ),
+      sdk.tool('stop_worker', 'Stop a worker (and its sub-workers). Its worktree is removed if clean; a branch with unmerged commits is kept unless discard is true.',
+        { id: z.string(), discard: z.boolean().optional() },
+        wrap(async ({ id, discard }) => {
+          const t = pick(id);
+          if (t.parent !== n.sid) throw new Error(`${t.sid.slice(0, 8)} belongs to sub-manager ${t.parent.slice(0, 8)}`);
+          return updates(await this.stopNode(t, { why: 'stopped by its manager', by: 'manager', discard: discard === true }));
+        }),
+      ),
+      sdk.tool('merge_worker', 'Merge a finished worker\'s branch into ' + (n.depth ? 'your branch' : 'the project\'s main branch') + ' (fast-forward when possible). Refuses on conflict and lists the files; then cleans up its worktree and branch.',
+        { id: z.string() },
+        wrap(async ({ id }) => updates(await this.merge(self(), pick(id)))),
+      ),
+      sdk.tool('compact_self', 'Compact your own conversation (Claude Code\'s /compact). It runs when your current turn ends.',
+        {},
+        wrap(async () => {
+          const s = this.o.live(n.sid);
+          if (!s) throw new Error('your session is not live');
+          this.o.emit(n.sid, { k: 'user', text: '/compact', by: 'team', command: true });
+          s.push('/compact');
+          return 'Queued /compact; it runs when this turn ends.';
+        }),
+      ),
+    ];
+    if (!n.parent) {
+      tools.push(sdk.tool('rotate_self', 'Hand over to a fresh manager session (your workers carry over), to keep context small. Write a COMPLETE handoff: goal, decisions, every worker\'s state, next steps. End your turn right after.',
+        { handoff: z.string() },
+        wrap(async ({ handoff }) => {
+          const r = this.rotate(self(), handoff);
+          return `Rotating: a new manager session (${r.new_manager}) starts from your handoff when this turn ends. End your turn now with one short line for Devon.`;
+        }),
+      ));
+    }
+    return tools;
+  }
+
+  workerTools(n) {
+    const { sdk, z } = this.o;
+    return [
+      sdk.tool('report', 'Your final, structured report to your manager. Call once when finished or stuck, then stop.',
+        {
+          status: z.enum(['done', 'blocked', 'failed']),
+          summary: z.string(),
+          files_changed: z.array(z.string()).optional(),
+          tests: z.string().optional().describe('What you ran and the result'),
+          notes: z.string().optional().describe('Anything your manager must know'),
+        },
+        async (a) => {
+          const me = this.get(n.sid);
+          me.report = {
+            status: a.status, summary: clipText(a.summary, 6000), files_changed: (a.files_changed ?? []).slice(0, 200).map(String),
+            tests: a.tests ? clipText(a.tests, 2000) : null, notes: a.notes ? clipText(a.notes, 4000) : null, at: this.now(),
+          };
+          this.save();
+          return ok('Report recorded. Your manager gets it when this turn ends. Stop now.');
+        },
+      ),
+      sdk.tool('ask_manager', 'Ask your manager a question and wait for the answer. Only for decisions you cannot make yourself.',
+        { question: z.string() },
+        async ({ question }, extra) => {
+          const answer = await this.routeAsk(this.get(n.sid), 'ask_manager', { question }, { signal: extra?.signal });
+          return ok(`Your manager answered: ${answer}`);
+        },
+      ),
+    ];
+  }
+
+  stopAll() {
+    for (const t of this.timers.values()) clearTimeout(t);
+    for (const t of this.wakeTimers.values()) clearTimeout(t);
+    for (const w of this.waiters.values()) { clearTimeout(w.timer); w.resolve('shutdown'); }
+    this.waiters.clear();
+  }
+}
+
+function clampNum(v, lo, hi, dflt) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return dflt;
+  return Math.min(hi, Math.max(lo, n));
+}

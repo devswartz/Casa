@@ -64,6 +64,9 @@ export function systemAppend(account, machine) {
  * @param {number} [o.maxFileBytes]
  * @param {string} o.account
  * @param {string} o.machine
+ * @param {object} [o.extras]   a team session's additions (src/team.mjs extrasFor):
+ *        { tools, allowedTools, builtins, disallowedTools, systemAppend, keepBase,
+ *          routeAsk, observe, hidesShowUser }
  */
 export class RunnerSession {
   constructor(o) {
@@ -152,7 +155,11 @@ export class RunnerSession {
       { path: z.string().describe('File to show'), caption: z.string().optional().describe('One short line') },
       (args) => this.showUser(args),
     );
-    const casaMcp = sdk.createSdkMcpServer({ name: 'casa', version: '0.1.0', tools: [show] });
+    const x = this.o.extras ?? null;
+    const tools = [...(x?.hidesShowUser ? [] : [show]), ...(x?.tools ?? [])];
+    const casaMcp = sdk.createSdkMcpServer({ name: 'casa', version: '0.1.0', tools });
+    const base = systemAppend(this.o.account, this.o.machine);
+    const append = x?.systemAppend ? (x.keepBase ? `${base} ${x.systemAppend}` : x.systemAppend) : base;
     return {
       cwd: this.o.cwd,
       env: this.o.makeEnv(),
@@ -168,8 +175,12 @@ export class RunnerSession {
       includePartialMessages: true,
       canUseTool: (name, input, opts) => this.canUseTool(name, input, opts),
       mcpServers: { casa: casaMcp },
-      allowedTools: ['mcp__casa__show_user'],
-      systemPrompt: { type: 'preset', preset: 'claude_code', append: systemAppend(this.o.account, this.o.machine) },
+      allowedTools: [...(x?.hidesShowUser ? [] : ['mcp__casa__show_user']), ...(x?.allowedTools ?? [])],
+      // A manager's built-in tools are read-only; a worker's exclude every
+      // route to Devon (see team.mjs WORKER_DISALLOWED).
+      ...(x?.builtins ? { tools: x.builtins } : {}),
+      ...(x?.disallowedTools?.length ? { disallowedTools: x.disallowedTools } : {}),
+      systemPrompt: { type: 'preset', preset: 'claude_code', append },
       ...(this.o.resume ? { resume: this.sid } : { sessionId: this.sid, ...(this.o.title ? { title: this.o.title } : {}) }),
     };
   }
@@ -198,6 +209,13 @@ export class RunnerSession {
   }
 
   async handle(m) {
+    await this.handleOne(m);
+    // A team session's bookkeeping (usage, context, turn ends) sees every
+    // message, after the session's own status has been updated.
+    if (!this.faulted) this.o.extras?.observe?.(m);
+  }
+
+  async handleOne(m) {
     if (m.type === 'system' && m.subtype === 'init') {
       // GATE 2 — what Claude Code says it is actually using.
       const f2 = checkInit(m, this.initSeen ? null : this.mode);
@@ -252,6 +270,9 @@ export class RunnerSession {
 
   // ------------------------------------------------------- permissions ---
   canUseTool(name, input, opts = {}) {
+    // A WORKER's questions and approvals go to its manager, never to the
+    // phone: they are not entered in `asks`, so `answer()` cannot reach them.
+    if (this.o.extras?.routeAsk) return this.o.extras.routeAsk(name, input, opts);
     const rid = randomUUID();
     const ask = {
       k: 'ask', rid, tool: name, input: clipInput(input),

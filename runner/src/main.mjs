@@ -35,6 +35,13 @@ if (!configPath) {
   process.exit(64);
 }
 const config = loadConfig(configPath);
+{
+  // Team worktrees and state live beside the runner's own config: a
+  // runner-owned directory, never inside a project's committed tree.
+  const { dirname: d, join: j } = await import('node:path');
+  config.worktreeRoot ??= j(d(configPath), 'worktrees');
+  config.teamStateFile ??= j(d(configPath), 'team-state.json');
+}
 const secret = readSecret(config.secretFile);
 // Read once now so a missing or wrong token fails at start-up, then re-read at
 // every session start so a renewed token file is picked up without a restart.

@@ -13,6 +13,21 @@ import { MODES, RunnerSession } from './session.mjs';
 import { classify, liveRegistry } from './external.mjs';
 import { normalizeStored } from './normalize.mjs';
 import { withinProjects } from './config.mjs';
+import { Team } from './team.mjs';
+import { Worktrees } from './worktree.mjs';
+
+/** Feature flags this runner speaks beyond protocol v1 (sent in hello). */
+export const RUNNER_FEATURES = Object.freeze(['team1']);
+
+/** git's environment: a locale, a home for its config, a PATH. No secrets. */
+export function gitEnv(parent) {
+  const env = {};
+  for (const k of ['PATH', 'Path', 'HOME', 'LANG', 'LC_ALL', 'USER', 'LOGNAME', 'TMPDIR', 'SystemRoot', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'TEMP', 'TMP', 'ComSpec', 'PATHEXT', 'HOMEDRIVE', 'HOMEPATH']) {
+    if (parent[k]) env[k] = String(parent[k]);
+  }
+  env.GIT_TERMINAL_PROMPT = '0';
+  return env;
+}
 
 export const VERSION = '0.1.0';
 
@@ -44,7 +59,45 @@ export class Runner {
     this.commands = [];
     this.log = o.log ?? ((m) => console.log(`[runner] ${m}`));
     this.configDir = this.c.configDir ?? join(o.parentEnv.HOME ?? homedir(), '.claude');
+    this.casaFeatures = [];
     o.link.on('frame', (f) => { if (f.type === 'req') this.onRequest(f); });
+    o.link.on('ready', (w) => { this.casaFeatures = Array.isArray(w?.features) ? w.features.map(String) : []; });
+    this.team = this.c.teams !== false ? this.makeTeam() : null;
+  }
+
+  makeTeam() {
+    // main.mjs defaults this to `worktrees/` beside the runner's config file.
+    const root = this.c.worktreeRoot ?? join(this.o.parentEnv.HOME ?? homedir(), '.casa-runner', 'worktrees');
+    this.worktreeRoot = root;
+    return new Team({
+      sdk: this.o.sdk, z: this.o.z,
+      wt: this.o.worktrees ?? new Worktrees({ root, env: gitEnv(this.o.parentEnv) }),
+      launch: (node, content, { resume }) => this.launch(node, content, resume),
+      live: (sid) => this.live(sid),
+      sendDurable: (f) => this.o.link.sendDurable(f),
+      emit: (sid, e) => this.emitFor(sid)(e),
+      casaFeatures: () => this.casaFeatures,
+      accountUsage: () => this.usage,
+      limits: this.c.teamLimits,
+      statePath: this.c.teamStateFile ?? null,
+      account: this.c.account, machine: this.c.machine,
+      log: this.log,
+      wakeDebounceMs: this.o.wakeDebounceMs,
+    });
+  }
+
+  /**
+   * A team node's session: a manager in the mode casa asked for (its tools are
+   * read-only anyway), a worker in bypassPermissions. Either way it is an
+   * ordinary RunnerSession: the same env builder, the same two gates.
+   */
+  launch(node, content, resume) {
+    const prev = this.live(node.sid);
+    if (prev) { prev.push(content); return prev; }
+    const mode = node.parent ? (node.role === 'manager' ? 'default' : 'bypassPermissions') : (MODES.includes(node.mode) ? node.mode : 'default');
+    const s = this.newSession({ sid: node.sid, cwd: node.cwd, mode, model: node.model, title: resume ? undefined : node.title ?? undefined, resume });
+    s.push(content);
+    return s;
   }
 
   makeEnv() {
@@ -63,6 +116,7 @@ export class Runner {
       projects: this.c.projects, models: this.models, commands: this.commands,
       fault: this.fault,
       usage: this.usage ?? null,
+      features: this.team ? [...RUNNER_FEATURES] : [],
       live: [...this.sessions.values()].filter((s) => !s.closed).map((s) => ({
         sid: s.sid, status: s.status, mode: s.mode, model: s.model, asks: s.pendingAsks(),
       })),
@@ -96,9 +150,26 @@ export class Runner {
       try { await q?.interrupt?.(); } catch { /* not started */ }
       try { q?.return?.(); } catch { /* gone */ }
     }
+    await this.checkTeams();
     if (this.fault) this.log(`PREFLIGHT FAULT ${this.fault.code}: ${this.fault.detail}`);
     else this.log(`preflight ok: ${this.models.length} models, ${this.commands.length} commands`);
     return this.fault;
+  }
+
+  /**
+   * Worktrees must never land inside a committed tree: if the worktree root
+   * sits inside any project's repository, teams are turned off, loudly.
+   */
+  async checkTeams() {
+    if (!this.team) return;
+    for (const p of this.c.projects) {
+      const repo = await this.team.o.wt.repoOf(p.path).catch(() => null);
+      if (repo && withinProjects(this.worktreeRoot, [{ name: p.name, path: repo.top }])) {
+        this.log(`TEAMS OFF: worktreeRoot ${this.worktreeRoot} is inside the git repository ${repo.top} (project ${p.name}); set "worktreeRoot" elsewhere`);
+        this.team = null;
+        return;
+      }
+    }
   }
 
   // ------------------------------------------------------------ frames ---
@@ -117,6 +188,7 @@ export class Runner {
   newSession({ sid, cwd, mode, model, title, resume }) {
     const s = new RunnerSession({
       sid, cwd, mode, model, title, resume,
+      extras: this.team?.extrasFor(sid) ?? null,
       sdk: this.o.sdk, z: this.o.z,
       makeEnv: () => this.makeEnv(),
       emit: this.emitFor(sid),
@@ -129,7 +201,10 @@ export class Runner {
     });
     this.sessions.set(sid, s);
     this.o.onSession?.(sid);
-    s.start(null).finally(() => { if (this.sessions.get(sid) === s) this.sessions.delete(sid); });
+    s.start(null).finally(() => {
+      if (this.sessions.get(sid) === s) this.sessions.delete(sid);
+      this.team?.sessionEnded(sid, s.status);
+    });
     return s;
   }
 
@@ -155,7 +230,22 @@ export class Runner {
   }
 
   checkCwd(cwd) {
-    if (!withinProjects(cwd, this.c.projects)) throw new Error(`${cwd} is not one of this runner's projects`);
+    const roots = this.worktreeRoot ? [...this.c.projects, { name: '(worktrees)', path: this.worktreeRoot }] : this.c.projects;
+    if (!withinProjects(cwd, roots)) throw new Error(`${cwd} is not one of this runner's projects`);
+  }
+
+  /** casa's `team` argument on start/send, checked. Only a top manager comes from casa. */
+  teamArg(a) {
+    const t = a.team;
+    if (!t) return null;
+    if (!this.team) throw new Error('this runner has teams turned off');
+    if (t.role !== 'manager') throw new Error('casa can only start or resume a top manager');
+    return { askDeploy: t.ask_deploy === true, models: t.models && typeof t.models === 'object' ? t.models : null };
+  }
+
+  /** Worker sessions take input only from their manager, never from casa. */
+  refuseWorker(sid, what) {
+    if (this.team?.isWorker(sid)) throw new Error(`${what} refused: worker sessions answer only to their manager`);
   }
 
   async handle(op, a) {
@@ -166,11 +256,16 @@ export class Runner {
         if (!p) throw new Error(`unknown project ${a.project}`);
         if (!MODES.includes(a.mode)) throw new Error(`unknown mode ${a.mode}`);
         if (this.sessions.has(a.sid)) throw new Error('session already running');
+        const t = this.teamArg(a);
+        if (t) await this.team.addManager({ sid: a.sid, project: p.name, cwd: p.path, ...t });
         const s = this.newSession({ sid: a.sid, cwd: p.path, mode: a.mode, model: a.model, title: a.title, resume: false });
         s.push(a.content);
-        return { cwd: p.path };
+        const node = t ? this.team.get(a.sid) : null;
+        return { cwd: p.path, ...(node ? { team: { repo: !!node.repo, branch: node.branch } } : {}) };
       }
       case 'send': {
+        this.refuseWorker(a.sid, 'a message from casa');
+        const t = this.teamArg(a);
         let s = this.live(a.sid);
         const resumed = !s;
         if (!s) {
@@ -178,24 +273,41 @@ export class Runner {
           if (this.fault) throw new Error(`runner preflight fault: ${this.fault.code}`);
           this.checkCwd(a.cwd);
           if (a.takeover) await this.assertNotLive(a.sid);
+          if (t) {
+            const p = this.c.projects.find((x) => withinProjects(a.cwd, [x]));
+            await this.team.addManager({ sid: a.sid, project: p?.name ?? a.project ?? '', cwd: a.cwd, ...t });
+          }
           s = this.newSession({ sid: a.sid, cwd: a.cwd, mode: MODES.includes(a.mode) ? a.mode : 'default', model: a.model, resume: true });
-        }
-        s.push(a.content);
+        } else if (t) this.team.setSettings(a.sid, t);
+        // A setting Devon changed while the manager was busy rides his next message.
+        const note = this.team?.takeNotices(a.sid);
+        s.push(note ? [{ type: 'text', text: note }, ...(typeof a.content === 'string' ? [{ type: 'text', text: a.content }] : a.content)] : a.content);
         return { resumed };
       }
+      case 'stop_worker': {
+        const n = this.team?.get(a.sid);
+        if (!n || !n.parent) throw new Error('not a worker session');
+        return await this.team.stopNode(n, { why: 'Devon stopped it from his phone', by: 'devon' });
+      }
+      case 'team_settings': {
+        if (!this.team) throw new Error('this runner has teams turned off');
+        return this.team.setSettings(a.sid, { askDeploy: typeof a.ask_deploy === 'boolean' ? a.ask_deploy : undefined, models: a.models });
+      }
       case 'answer': {
+        this.refuseWorker(a.sid, 'an approval answer from casa');
         const s = this.live(a.sid);
         if (!s || !s.answer(a.rid, a.answer ?? {})) throw new Error('that request is no longer waiting');
         return { ok: true };
       }
-      case 'interrupt': { const s = this.live(a.sid); if (s) await s.interrupt(); return { live: !!s }; }
+      case 'interrupt': { this.refuseWorker(a.sid, 'an interrupt from casa'); const s = this.live(a.sid); if (s) await s.interrupt(); return { live: !!s }; }
       case 'mode': {
+        this.refuseWorker(a.sid, 'a mode change from casa');
         if (!MODES.includes(a.mode)) throw new Error(`unknown mode ${a.mode}`);
         const s = this.live(a.sid);
         return { mode: s ? await s.setMode(a.mode) : a.mode, live: !!s };
       }
-      case 'model': { const s = this.live(a.sid); if (s) await s.setModel(a.model); return { live: !!s }; }
-      case 'close': { const s = this.live(a.sid); if (s) s.close('closed'); return { live: !!s }; }
+      case 'model': { this.refuseWorker(a.sid, 'a model change from casa'); const s = this.live(a.sid); if (s) await s.setModel(a.model); return { live: !!s }; }
+      case 'close': { this.refuseWorker(a.sid, 'a close from casa (use stop_worker)'); const s = this.live(a.sid); if (s) s.close('closed'); return { live: !!s }; }
       case 'rename': {
         try { await this.o.sdk.renameSession?.(a.sid, String(a.title).slice(0, 200), { dir: a.cwd }); } catch { /* casa's title is authoritative */ }
         return { ok: true };

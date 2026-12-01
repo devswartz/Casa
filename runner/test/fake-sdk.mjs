@@ -24,7 +24,7 @@ export function fakeSdk({ script, initMode, accountOverride } = {}) {
         if (first) {
           first = false;
           yield {
-            type: 'system', subtype: 'init', apiKeySource, permissionMode: initMode ?? options.permissionMode,
+            type: 'system', subtype: 'init', apiKeySource, permissionMode: (typeof initMode === 'function' ? initMode(options) : initMode) ?? options.permissionMode,
             model: options.model ?? 'claude-test', cwd: options.cwd, claude_code_version: '0.0.0-fake',
             tools: ['Bash', 'Read'], session_id: options.sessionId ?? options.resume,
           };
@@ -33,7 +33,7 @@ export function fakeSdk({ script, initMode, accountOverride } = {}) {
       }
     })();
     return Object.assign(gen, {
-      accountInfo: async () => accountOverride ?? ({
+      accountInfo: async () => (typeof accountOverride === 'function' ? accountOverride(options) : accountOverride) ?? ({
         tokenSource: env.CLAUDE_CODE_OAUTH_TOKEN ? 'CLAUDE_CODE_OAUTH_TOKEN' : undefined,
         ...(env.ANTHROPIC_API_KEY ? { apiKeySource: 'ANTHROPIC_API_KEY' } : {}),
         apiProvider: 'firstParty',
@@ -76,8 +76,8 @@ export function askScript(tool = 'Bash', input = { command: 'touch x' }) {
   };
 }
 
-export const fakeZ = {
-  string: () => ({ describe() { return this; }, optional() { return this; } }),
-};
+/** Any zod chain (z.object({...}).describe(...).optional(), z.enum([...]) …) is accepted and ignored. */
+const chain = () => new Proxy(() => {}, { get: (_t, k) => (k === 'then' ? undefined : () => chain()), apply: () => chain() });
+export const fakeZ = new Proxy({}, { get: () => () => chain() });
 
 export const TOKEN = 'sk-ant-oat01-' + 'A'.repeat(40);

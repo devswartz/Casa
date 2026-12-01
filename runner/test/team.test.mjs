@@ -1,0 +1,649 @@
+/*
+ * Manager/worker teams, end to end inside the runner: a real Runner, the
+ * scripted SDK (spends nothing), and REAL git in a throwaway repository.
+ *
+ * The manager's tools are called directly (the way Claude Code would call
+ * them); workers are scripted sessions that edit, commit, ask and report.
+ */
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { Runner, gitEnv } from '../src/runner.mjs';
+import { parseConfig } from '../src/config.mjs';
+import {
+  MANAGER_BUILTINS, Team, WORKER_DISALLOWED, managerPrompt, normScope, overlaps, unitsOf, within, workerPrompt,
+} from '../src/team.mjs';
+import { isForbidden } from '../src/safety.mjs';
+import { GIT_ENV, git, makeRepo } from './git-repo.mjs';
+import { TOKEN, fakeSdk, fakeZ } from './fake-sdk.mjs';
+
+const until = async (p, ms = 4000, what = 'condition') => { const t = Date.now(); while (!p()) { if (Date.now() - t > ms) throw new Error(`timed out waiting for ${what}`); await new Promise((r) => setTimeout(r, 5)); } };
+const MGR = 'aaaaaaaa-1111-4111-8111-111111111111';
+
+function fakeLink() {
+  const l = new EventEmitter();
+  l.durable = []; l.sent = [];
+  l.sendDurable = (f) => l.durable.push(f);
+  l.send = (f) => l.sent.push(f);
+  return l;
+}
+
+const role = (options) => (/You are a WORKER/.test(options.systemPrompt?.append ?? '') ? 'worker' : /SUB-MANAGER/.test(options.systemPrompt?.append ?? '') ? 'sub' : /MANAGER/.test(options.systemPrompt?.append ?? '') ? 'manager' : 'plain');
+const textOf = (msg) => (typeof msg.message.content === 'string' ? msg.message.content : msg.message.content.filter((b) => b.type === 'text').map((b) => b.text).join('\n'));
+const toolIn = (options, name) => options.mcpServers.casa.tools.find((t) => t.name === name)?.handler;
+
+/**
+ * Workers act on their task text:
+ *   "write F TEXT"  edit file F, commit, report done
+ *   "ask"           AskUserQuestion, then report what the manager said
+ *   "askm"          the ask_manager tool, then report
+ *   "burn"          one huge response (for the budget)
+ *   "silent"        end without a report
+ */
+async function* teamScript(msg, options) {
+  const r = role(options);
+  const text = textOf(msg);
+  if (r === 'manager' || r === 'sub' || r === 'plain') {
+    yield { type: 'assistant', parent_tool_use_id: null, message: { id: `m-${Math.random()}`, content: [{ type: 'text', text: `ok: ${text.slice(0, 40)}` }], usage: { input_tokens: 10, output_tokens: 5, cache_read_input_tokens: 1000, cache_creation_input_tokens: 100 } } };
+    yield { type: 'result', subtype: 'success', num_turns: 1, usage: { input_tokens: 10, output_tokens: 5 } };
+    return;
+  }
+  if (/^\[team\] From your manager/.test(text)) {
+    yield { type: 'assistant', parent_tool_use_id: null, message: { id: `m-${Math.random()}`, content: [{ type: 'text', text: `follow-up done: ${text.slice(30, 80)}` }] } };
+    await toolIn(options, 'report')({ status: 'done', summary: `follow-up: ${text.slice(30, 80)}` });
+    yield { type: 'result', subtype: 'success', num_turns: 1 };
+    return;
+  }
+  const w = /^write (\S+) (.+)$/s.exec(text);
+  if (w) {
+    writeFileSync(join(options.cwd, w[1]), `${w[2]}\n`);
+    execFileSync('git', ['add', w[1]], { cwd: options.cwd, env: GIT_ENV });
+    execFileSync('git', ['commit', '-q', '-m', `edit ${w[1]}`], { cwd: options.cwd, env: GIT_ENV });
+    await toolIn(options, 'report')({ status: 'done', summary: `wrote ${w[1]}`, files_changed: [w[1]], tests: 'none' });
+    yield { type: 'assistant', parent_tool_use_id: null, message: { id: `m-${Math.random()}`, content: [{ type: 'text', text: 'done' }], usage: { input_tokens: 5, output_tokens: 5 } } };
+    yield { type: 'result', subtype: 'success', num_turns: 2 };
+    return;
+  }
+  if (text === 'ask') {
+    const q = { questions: [{ question: 'Which colour?', header: 'Colour', multiSelect: false, options: [{ label: 'Red', description: '' }, { label: 'Blue', description: '' }] }] };
+    const a = await options.canUseTool('AskUserQuestion', q, { signal: new AbortController().signal });
+    await toolIn(options, 'report')({ status: 'done', summary: `answers: ${JSON.stringify(a.updatedInput?.answers ?? a.message)}` });
+    yield { type: 'result', subtype: 'success', num_turns: 2 };
+    return;
+  }
+  if (text === 'askm') {
+    const res = await toolIn(options, 'ask_manager')({ question: 'May I delete tmp/?' }, {});
+    await toolIn(options, 'report')({ status: 'done', summary: res.content[0].text });
+    yield { type: 'result', subtype: 'success', num_turns: 2 };
+    return;
+  }
+  if (text === 'burn') {
+    yield { type: 'assistant', parent_tool_use_id: null, message: { id: 'big', content: [{ type: 'text', text: 'thinking hard' }], usage: { input_tokens: 0, output_tokens: 100_000, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } } };
+    await new Promise((r) => setTimeout(r, 200));
+    yield { type: 'result', subtype: 'success', num_turns: 1 };
+    return;
+  }
+  if (text === 'hang') { await new Promise((r) => setTimeout(r, 3000)); return; }
+  yield { type: 'assistant', parent_tool_use_id: null, message: { id: `m-${Math.random()}`, content: [{ type: 'text', text: 'my last words' }] } };
+  yield { type: 'result', subtype: 'success', num_turns: 1 };
+}
+
+function setup({ limits = {}, sdkOpts = {}, parentEnv = null, features = ['scan1', 'team1'] } = {}) {
+  const { base, repo } = makeRepo();
+  const config = parseConfig(JSON.stringify({
+    runner: 'testrun', account: 'personal', machine: 'TEST', casa: 'wss://example.invalid/api/v1/claude/runner',
+    secretFile: '/dev/null', tokenFile: '/dev/null', configDir: join(base, 'cfg'),
+    projects: [{ name: 'proj', path: repo }], worktreeRoot: join(base, 'worktrees'), teamLimits: limits,
+  }));
+  const sdk = fakeSdk({ script: teamScript, ...sdkOpts });
+  const link = fakeLink();
+  const r = new Runner({
+    config, sdk, z: fakeZ, link, readToken: () => TOKEN, log: () => {}, wakeDebounceMs: 5,
+    parentEnv: parentEnv ?? { PATH: process.env.PATH, HOME: tmpdir() },
+  });
+  link.emit('ready', { type: 'welcome', features });
+  const req = async (op, args) => {
+    const rid = Math.random().toString(36).slice(2);
+    link.emit('frame', { type: 'req', rid, op, args });
+    await until(() => link.sent.find((f) => f.rid === rid), 4000, `reply to ${op}`);
+    return link.sent.find((f) => f.rid === rid);
+  };
+  const optsOf = (sid) => [...sdk.calls.queries].reverse().find((q) => (q.options.sessionId ?? q.options.resume) === sid)?.options;
+  const call = async (sid, name, args = {}) => {
+    const h = toolIn(optsOf(sid), name);
+    assert.ok(h, `${name} is not one of ${sid.slice(0, 8)}'s tools`);
+    const res = await h(args);
+    const t = res.content[0].text;
+    let data;
+    try { data = JSON.parse(t); } catch { data = t; }
+    return { error: res.isError ? t : null, data };
+  };
+  const events = (sid, k) => link.durable.filter((f) => f.type === 'ev' && f.sid === sid && (!k || f.e.k === k)).map((f) => f.e);
+  const startManager = async (extra = {}) => {
+    const res = await req('start', { sid: MGR, project: 'proj', mode: 'default', content: [{ type: 'text', text: 'lead the team' }], title: 'lead', team: { role: 'manager', ask_deploy: false, ...extra } });
+    assert.equal(res.ok, true, res.error);
+    await until(() => r.live(MGR)?.status === 'idle', 4000, 'manager idle');
+    return res;
+  };
+  return { base, repo, r, sdk, link, req, call, optsOf, events, startManager, team: () => r.team };
+}
+
+// ---------------------------------------------------------------- scopes ---
+
+test('scope paths: normalised, relative only, no climbing, no globs', () => {
+  assert.deepEqual(normScope(['./src/', 'docs/**', '.', 'a\\b']), ['src', 'docs', '', 'a/b']);
+  assert.throws(() => normScope([]), /at least one/);
+  assert.throws(() => normScope(['/etc']), /relative/);
+  assert.throws(() => normScope(['src/../..']), /climbs out/);
+  assert.throws(() => normScope(['src/*.js']), /not glob/);
+});
+
+test('overlap: same path, parent/child and the whole tree collide; siblings and prefixes do not', () => {
+  assert.ok(overlaps(['src/a'], ['src/a']));
+  assert.ok(overlaps(['src'], ['src/a/b.js']));
+  assert.ok(overlaps(['src/a/b.js'], ['src']));
+  assert.ok(overlaps([''], ['anything']));
+  assert.equal(overlaps(['src/a'], ['src/ab']), null, 'a name prefix is not a path prefix');
+  assert.equal(overlaps(['a.txt'], ['b.txt']), null);
+  assert.ok(within(['src/a/x'], ['src/a']));
+  assert.ok(!within(['src/b'], ['src/a']));
+  assert.ok(within(['x'], ['']));
+});
+
+test('usage units weight output and cache writes above reads', () => {
+  assert.equal(unitsOf({ input: 100, output: 10, cache_read: 1000, cache_write: 40 }), 100 + 50 + 100 + 50);
+});
+
+// --------------------------------------------------------------- prompts ---
+
+test('the deploy flag is in the manager prompt, both ways; worker prompts carry scope and branch', () => {
+  const n = { sid: MGR, parent: null, depth: 0, project: 'proj', cwd: '/p', askDeploy: true, models: { light: 'haiku' } };
+  const on = managerPrompt(n, { machine: 'TEST', account: 'personal', maxWorkers: 6, maxDepth: 2 });
+  assert.match(on, /ASK BEFORE DEPLOY IS ON/);
+  assert.match(on, /Light "haiku"/);
+  assert.match(on, /Devon talks only to you/);
+  assert.match(managerPrompt({ ...n, askDeploy: false }, {}), /Ask before deploy is OFF: you may deploy on your own/);
+  const sub = managerPrompt({ ...n, parent: MGR, depth: 1, branch: 'casa/x' }, {});
+  assert.match(sub, /SUB-MANAGER/);
+  assert.match(sub, /never talk to Devon/);
+  assert.doesNotMatch(sub, /DEPLOY IS ON/, 'only the top manager is told about deploys');
+  const w = workerPrompt({ parent: MGR, scope: ['src', ''], branch: 'casa/w', cwd: '/wt', budget: { minutes: 30, units: 500_000 }, role: 'worker' }, {});
+  assert.match(w, /never talk to Devon/);
+  assert.match(w, /src, \(whole tree\)/);
+  assert.match(w, /branch casa\/w/);
+  assert.match(w, /mcp__casa__report/);
+});
+
+test('a manager session: read-only built-ins, the team tools, its prompt, phone approvals untouched', async () => {
+  const h = setup();
+  const res = await h.startManager({ ask_deploy: true });
+  assert.deepEqual(res.data.team, { repo: true, branch: 'main' });
+  const o = h.optsOf(MGR);
+  assert.deepEqual(o.tools, [...MANAGER_BUILTINS]);
+  assert.ok(!o.tools.includes('Bash') && !o.tools.includes('Edit') && !o.tools.includes('Write'));
+  for (const t of ['start_worker', 'list_workers', 'message_worker', 'wait_for_workers', 'get_result', 'stop_worker', 'merge_worker', 'compact_self', 'rotate_self']) {
+    assert.ok(o.allowedTools.includes(`mcp__casa__${t}`), t);
+  }
+  assert.ok(o.allowedTools.includes('mcp__casa__show_user'), 'the top manager can still show Devon things');
+  assert.match(o.systemPrompt.append, /driven from Devon's phone/);
+  assert.match(o.systemPrompt.append, /ASK BEFORE DEPLOY IS ON/);
+  assert.equal(o.permissionMode, 'default');
+  assert.equal(h.r.hello().features.includes('team1'), true);
+});
+
+// ------------------------------------------------------ the happy path ---
+
+test('two workers on separate files edit and commit in their own worktrees; the manager merges both', async () => {
+  const h = setup();
+  await h.startManager();
+  const w1 = await h.call(MGR, 'start_worker', { task: 'write a.txt AAA', scope: { paths: ['a.txt'] }, model: 'haiku', model_reason: 'mechanical edit' });
+  const w2 = await h.call(MGR, 'start_worker', { task: 'write b.txt BBB', scope: { paths: ['b.txt'] }, model: 'haiku', model_reason: 'mechanical edit' });
+  assert.equal(w1.error, null, w1.error);
+  assert.equal(w2.error, null, w2.error);
+  assert.notEqual(w1.data.worktree, w2.data.worktree);
+  assert.ok(w1.data.worktree.startsWith(join(h.base, 'worktrees')), 'worktrees live in the runner-owned root');
+  assert.ok(!w1.data.worktree.startsWith(h.repo));
+
+  // casa learns of each worker BEFORE any of its events.
+  const spawnAt = h.link.durable.findIndex((f) => f.type === 'spawn' && f.sid === w1.data.sid);
+  const firstEv = h.link.durable.findIndex((f) => f.type === 'ev' && f.sid === w1.data.sid);
+  assert.ok(spawnAt > -1 && spawnAt < firstEv, 'spawn precedes the worker\'s events');
+  const spawn = h.link.durable[spawnAt];
+  assert.deepEqual([spawn.parent, spawn.root, spawn.depth, spawn.role, spawn.model, spawn.model_reason], [MGR, MGR, 1, 'worker', 'haiku', 'mechanical edit']);
+  assert.deepEqual(spawn.scope, ['a.txt']);
+
+  // Workers run free, in their worktree, without the routes to Devon.
+  const wo = h.optsOf(w1.data.sid);
+  assert.equal(wo.permissionMode, 'bypassPermissions');
+  assert.equal(wo.cwd, w1.data.worktree);
+  assert.equal(wo.model, 'haiku');
+  assert.deepEqual(wo.settingSources, ['user', 'project', 'local'], 'the guard hook still loads');
+  for (const t of ['PushNotification', 'SendMessage', 'RemoteTrigger']) assert.ok(wo.disallowedTools.includes(t), t);
+  assert.ok(!wo.allowedTools.includes('mcp__casa__show_user'), 'nothing a worker does is shown to Devon');
+  assert.ok(wo.allowedTools.includes('mcp__casa__report'));
+
+  // (The test's manager is idle between tool calls, so an early report may
+  // already have woken it; name both workers.)
+  const wait = await h.call(MGR, 'wait_for_workers', { ids: [w1.data.id, w2.data.id], mode: 'all', timeout_sec: 5 });
+  assert.equal(wait.data.result, 'ready');
+  assert.deepEqual(wait.data.workers.map((w) => w.state).sort(), ['done', 'done']);
+
+  const g1 = await h.call(MGR, 'get_result', { id: w1.data.id });
+  assert.equal(g1.data.report.status, 'done');
+  assert.deepEqual(g1.data.files, ['a.txt']);
+  assert.equal(g1.data.commits.length, 1);
+
+  const m1 = await h.call(MGR, 'merge_worker', { id: w1.data.id });
+  const m2 = await h.call(MGR, 'merge_worker', { id: w2.data.id });
+  assert.equal(m1.data.merged, true, JSON.stringify(m1));
+  assert.equal(m2.data.merged, true, JSON.stringify(m2));
+  assert.deepEqual([m1.data.how, m2.data.how], ['fast-forward', 'merge']);
+  assert.equal(readFileSync(join(h.repo, 'a.txt'), 'utf8'), 'AAA\n');
+  assert.equal(readFileSync(join(h.repo, 'b.txt'), 'utf8'), 'BBB\n');
+  // Cleaned up: no worktree on disk, no branch left.
+  assert.equal(existsSync(w1.data.worktree), false);
+  assert.equal(git(h.repo, 'branch', '--list', 'casa/*'), '');
+  assert.equal(git(h.repo, 'worktree', 'list').split('\n').length, 1);
+  assert.deepEqual(h.events(w1.data.sid, 'team').map((e) => e.state), ['done', 'merged']);
+  h.r.live(MGR)?.close();
+});
+
+// -------------------------------------------------------------- locks ---
+
+test('scope lock: an overlapping worker is REFUSED with the holder named; free again after merge', async () => {
+  const h = setup();
+  await h.startManager();
+  const w1 = await h.call(MGR, 'start_worker', { task: 'write src.txt one', scope: { paths: ['src'] } });
+  assert.equal(w1.error, null);
+  const clash = await h.call(MGR, 'start_worker', { task: 'write x.txt two', scope: { paths: ['src/deep/file.js'] } });
+  assert.match(clash.error, /scope lock: src\/deep\/file\.js overlaps src, held by/);
+  assert.ok(clash.error.includes(w1.data.id));
+  const whole = await h.call(MGR, 'start_worker', { task: 'write y.txt', scope: { paths: ['.'] } });
+  assert.match(whole.error, /scope lock/);
+  assert.equal(h.link.durable.filter((f) => f.type === 'spawn').length, 1, 'nothing started for the refused ones');
+  const fine = await h.call(MGR, 'start_worker', { task: 'write b.txt BBB', scope: { paths: ['b.txt'] } });
+  assert.equal(fine.error, null);
+
+  await h.call(MGR, 'wait_for_workers', { mode: 'all', timeout_sec: 5 });
+  // Done but unmerged still holds the lock: its branch carries those paths.
+  assert.match((await h.call(MGR, 'start_worker', { task: 'x', scope: { paths: ['src'] } })).error, /scope lock/);
+  assert.equal((await h.call(MGR, 'merge_worker', { id: w1.data.id })).data.merged, true);
+  assert.equal((await h.call(MGR, 'start_worker', { task: 'write src.txt again', scope: { paths: ['src'] } })).error, null);
+  h.r.live(MGR)?.close();
+});
+
+test('caps: concurrent workers per tree, and depth', async () => {
+  const h = setup({ limits: { maxWorkers: 2, maxDepth: 2 } });
+  await h.startManager();
+  assert.equal((await h.call(MGR, 'start_worker', { task: 'hang', scope: { paths: ['one'] } })).error, null);
+  const sub = await h.call(MGR, 'start_worker', { task: 'lead part two', role: 'manager', scope: { paths: ['two'] } });
+  assert.equal(sub.error, null, sub.error);
+  assert.match((await h.call(MGR, 'start_worker', { task: 'hang', scope: { paths: ['three'] } })).error, /concurrency cap: 2 workers are already active/);
+
+  // The sub-manager (depth 1) gets the manager tools, read-only built-ins, and the cap counts its workers too.
+  const so = h.optsOf(sub.data.sid);
+  assert.deepEqual(so.tools, [...MANAGER_BUILTINS]);
+  assert.ok(so.allowedTools.includes('mcp__casa__start_worker') && so.allowedTools.includes('mcp__casa__report'));
+  assert.ok(!so.allowedTools.includes('mcp__casa__rotate_self'));
+  assert.equal(so.permissionMode, 'default');
+  assert.match((await h.call(sub.data.sid, 'start_worker', { task: 'x', scope: { paths: ['two/a'] } })).error, /concurrency cap/);
+  h.team().L.maxWorkers = 6;
+  // Its workers must stay inside its scope, and cannot be managers at depth 2.
+  assert.match((await h.call(sub.data.sid, 'start_worker', { task: 'x', scope: { paths: ['one'] } })).error, /outside this sub-manager's own scope/);
+  assert.match((await h.call(sub.data.sid, 'start_worker', { task: 'x', role: 'manager', scope: { paths: ['two/a'] } })).error, /depth cap: a manager at level 2/);
+  const leaf = await h.call(sub.data.sid, 'start_worker', { task: 'hang', scope: { paths: ['two/a'] } });
+  assert.equal(leaf.error, null, 'a sub-worker inside its manager\'s scope does not collide with that manager');
+  assert.equal(h.link.durable.find((f) => f.type === 'spawn' && f.sid === leaf.data.sid).depth, 2);
+  // Branches off the sub-manager's branch, not main.
+  assert.equal(git(leaf.data.worktree, 'merge-base', '--is-ancestor', h.team().get(sub.data.sid).branch, 'HEAD'), '');
+  h.team().L.maxDepth = 1;
+  assert.match((await h.call(sub.data.sid, 'start_worker', { task: 'x', scope: { paths: ['two/b'] } })).error, /depth cap/);
+  for (const s of h.r.sessions.values()) s.close();
+});
+
+test('a plain worker has no manager tools', async () => {
+  const h = setup();
+  await h.startManager();
+  const w = await h.call(MGR, 'start_worker', { task: 'hang', scope: { paths: ['a'] } });
+  const o = h.optsOf(w.data.sid);
+  assert.equal(o.tools, undefined, 'a worker keeps the full built-in set, minus the disallowed ones');
+  assert.ok(!o.allowedTools.includes('mcp__casa__start_worker'));
+  assert.ok(!o.allowedTools.includes('mcp__casa__message_worker'));
+  assert.deepEqual(o.disallowedTools, [...WORKER_DISALLOWED]);
+  for (const s of h.r.sessions.values()) s.close();
+});
+
+// --------------------------------------------------------- questions ---
+
+test('a worker\'s question reaches its MANAGER, never the phone; message_worker answers it', async () => {
+  const h = setup();
+  await h.startManager();
+  const before = h.sdk.calls.prompts.length;
+  const w = await h.call(MGR, 'start_worker', { task: 'ask', scope: { paths: ['c'] } });
+  await until(() => h.events(w.data.sid, 'wask').length === 1, 4000, 'the question');
+  // Nothing that casa would show as an approval card or push.
+  assert.equal(h.link.durable.filter((f) => f.type === 'ev' && f.e.k === 'ask').length, 0, 'no phone approval exists anywhere');
+  assert.equal(h.r.live(w.data.sid).pendingAsks().length, 0);
+  assert.match(h.events(w.data.sid, 'wask')[0].text, /Which colour\? \(options: Red \/ Blue\)/);
+  // The idle manager is woken with a [team] message carrying the question.
+  await until(() => h.sdk.calls.prompts.length > before + 1 && h.events(MGR, 'user').some((e) => e.by === 'team'), 4000, 'manager wake');
+  const wake = h.events(MGR, 'user').find((e) => e.by === 'team');
+  assert.match(wake.text, /asks: Which colour\?/);
+  assert.match(wake.text, /message_worker/);
+  // casa cannot answer it: the phone path refuses worker sessions outright.
+  assert.match((await h.req('answer', { sid: w.data.sid, rid: 'x', answer: { behavior: 'allow' } })).error, /worker sessions answer only to their manager/);
+  assert.match((await h.req('send', { sid: w.data.sid, cwd: w.data.worktree, content: 'hi' })).error, /answer only to their manager/);
+
+  const ans = await h.call(MGR, 'message_worker', { id: w.data.id, text: 'Blue' });
+  assert.equal(ans.error, null);
+  await h.call(MGR, 'wait_for_workers', { ids: [w.data.id], timeout_sec: 5 });
+  const g = await h.call(MGR, 'get_result', { id: w.data.id });
+  assert.match(g.data.report.summary, /"Which colour\?":"Blue"/);
+  assert.deepEqual(h.events(w.data.sid, 'wanswer').map((e) => [e.by, e.text]), [['manager', 'Blue']]);
+  h.r.live(MGR)?.close();
+});
+
+test('ask_manager blocks the worker until its manager answers', async () => {
+  const h = setup();
+  await h.startManager();
+  const w = await h.call(MGR, 'start_worker', { task: 'askm', scope: { paths: ['d'] } });
+  const wait = await h.call(MGR, 'wait_for_workers', { timeout_sec: 5 });
+  assert.equal(wait.data.workers[0].state, 'asking');
+  assert.match(wait.data.workers[0].question, /May I delete tmp/);
+  await h.call(MGR, 'message_worker', { id: w.data.id, text: 'yes, only tmp/' });
+  await h.call(MGR, 'wait_for_workers', { ids: [w.data.id], timeout_sec: 5 });
+  assert.match((await h.call(MGR, 'get_result', { id: w.data.id })).data.report.summary, /Your manager answered: yes, only tmp\//);
+  h.r.live(MGR)?.close();
+});
+
+test('questions bubble to the DIRECT parent only, and nobody below can answer a manager\'s own phone approval', async () => {
+  const h = setup();
+  await h.startManager();
+  const sub = await h.call(MGR, 'start_worker', { task: 'lead', role: 'manager', scope: { paths: ['s'] } });
+  const leaf = await h.call(sub.data.sid, 'start_worker', { task: 'ask', scope: { paths: ['s/x'] } });
+  await until(() => h.events(leaf.data.sid, 'wask').length === 1);
+  await until(() => h.events(sub.data.sid, 'user').some((e) => e.by === 'team'), 4000, 'sub-manager wake');
+  assert.equal(h.events(MGR, 'user').filter((e) => e.by === 'team' && /asks/.test(e.text)).length, 0, 'the top manager is not asked');
+  // The top manager cannot answer its grandchild directly.
+  assert.match((await h.call(MGR, 'message_worker', { id: leaf.data.id, text: 'Red' })).error, /belongs to sub-manager/);
+
+  // A phone approval pending on the TOP manager…
+  const mgr = h.r.live(MGR);
+  const pending = mgr.canUseTool('AskUserQuestion', { questions: [{ question: 'Ship it?', options: [] }] }, {});
+  const ask = h.events(MGR, 'ask')[0];
+  assert.ok(ask, 'the manager\'s own question is a phone approval');
+  // …cannot be reached by the sub-manager (not its worker) …
+  assert.match((await h.call(sub.data.sid, 'message_worker', { id: MGR.slice(0, 8), text: 'yes' })).error, /no worker/);
+  assert.match((await h.call(sub.data.sid, 'message_worker', { id: MGR, text: 'yes' })).error, /no worker/);
+  // …nor by the top manager messaging itself.
+  assert.match((await h.call(MGR, 'message_worker', { id: MGR, text: 'yes' })).error, /no worker/);
+  assert.equal(mgr.pendingAsks().length, 1, 'still waiting for Devon');
+  // Only the phone's `answer` resolves it.
+  assert.equal((await h.req('answer', { sid: MGR, rid: ask.rid, answer: { behavior: 'allow', answers: { 'Ship it?': 'yes' } } })).ok, true);
+  assert.equal((await pending).behavior, 'allow');
+  await h.call(sub.data.sid, 'message_worker', { id: leaf.data.id, text: 'Red' });
+  for (const s of h.r.sessions.values()) s.close();
+});
+
+// ------------------------------------------------------------ merges ---
+
+test('merge_worker REFUSES on conflict, names the file, leaves main alone and keeps the worker\'s branch', async () => {
+  const h = setup();
+  await h.startManager();
+  const w1 = await h.call(MGR, 'start_worker', { task: 'write a.txt from-one', scope: { paths: ['a.txt'] } });
+  await h.call(MGR, 'wait_for_workers', { timeout_sec: 5 });
+  assert.equal((await h.call(MGR, 'merge_worker', { id: w1.data.id })).data.merged, true);
+  // A second worker branched BEFORE that merge would conflict; simulate with a commit on main.
+  const w2 = await h.call(MGR, 'start_worker', { task: 'write a.txt from-two', scope: { paths: ['a.txt'] } });
+  await h.call(MGR, 'wait_for_workers', { timeout_sec: 5 });
+  writeFileSync(join(h.repo, 'a.txt'), 'main moved on\n');
+  git(h.repo, 'commit', '-qam', 'main moved');
+  const head = git(h.repo, 'rev-parse', 'HEAD');
+  const m = await h.call(MGR, 'merge_worker', { id: w2.data.id });
+  assert.equal(m.data.merged, false);
+  assert.deepEqual(m.data.conflicts, ['a.txt']);
+  assert.equal(git(h.repo, 'rev-parse', 'HEAD'), head);
+  assert.equal(git(h.repo, 'status', '--porcelain'), '');
+  assert.ok(existsSync(w2.data.worktree), 'the worker and its branch are kept for a fix');
+  assert.equal(h.team().get(w2.data.sid).state, 'done');
+  assert.ok(h.events(MGR, 'note').some((e) => /Merge of .* refused/.test(e.text)));
+  h.r.live(MGR)?.close();
+});
+
+test('merge refuses a worker that is still working, or has uncommitted files', async () => {
+  const h = setup();
+  await h.startManager();
+  const w = await h.call(MGR, 'start_worker', { task: 'hang', scope: { paths: ['z'] } });
+  assert.match((await h.call(MGR, 'merge_worker', { id: w.data.id })).error, /still working/);
+  h.team().get(w.data.sid).state = 'done';
+  writeFileSync(join(w.data.worktree, 'loose.txt'), 'x');
+  assert.match((await h.call(MGR, 'merge_worker', { id: w.data.id })).error, /uncommitted file/);
+  for (const s of h.r.sessions.values()) s.close();
+});
+
+// --------------------------------------------------------- stop / budget ---
+
+test('stop: the worktree goes, a branch with commits stays; Devon\'s Stop reaches the manager', async () => {
+  const h = setup();
+  await h.startManager();
+  const w = await h.call(MGR, 'start_worker', { task: 'write a.txt kept', scope: { paths: ['a.txt'] } });
+  await h.call(MGR, 'wait_for_workers', { timeout_sec: 5 });
+  const s = await h.call(MGR, 'stop_worker', { id: w.data.id });
+  assert.equal(s.data.stopped, true);
+  assert.equal(existsSync(w.data.worktree), false);
+  assert.match(git(h.repo, 'branch', '--list', 'casa/*'), /casa\//, 'unmerged commits are not thrown away');
+  assert.match(s.data.cleanup.kept.join(), /1 commit\(s\) not in main/);
+
+  const w2 = await h.call(MGR, 'start_worker', { task: 'hang', scope: { paths: ['q'] } });
+  assert.match((await h.req('stop_worker', { sid: MGR })).error, /not a worker/);
+  assert.equal((await h.req('stop_worker', { sid: w2.data.sid })).ok, true);
+  assert.equal(h.team().get(w2.data.sid).state, 'stopped');
+  await until(() => h.events(MGR, 'user').some((e) => e.by === 'team' && /Devon stopped it/.test(e.text)), 4000, 'manager told');
+  // Discard removes the kept branch too.
+  h.r.live(MGR)?.close();
+});
+
+test('a worker over its usage budget is stopped and its manager told', async () => {
+  const h = setup();
+  await h.startManager();
+  const w = await h.call(MGR, 'start_worker', { task: 'burn', scope: { paths: ['b'] }, budget: { units: 10_000 } });
+  await until(() => h.team().get(w.data.sid).state === 'stopped', 4000, 'budget stop');
+  assert.match(h.team().get(w.data.sid).detail, /usage budget/);
+  await until(() => h.events(MGR, 'user').some((e) => e.by === 'team' && /usage budget/.test(e.text)), 4000, 'manager told');
+  h.r.live(MGR)?.close();
+});
+
+test('a worker that ends without a report is reminded once, then its last words stand in', async () => {
+  const h = setup();
+  await h.startManager();
+  const w = await h.call(MGR, 'start_worker', { task: 'silent', scope: { paths: ['s'] } });
+  await until(() => h.team().get(w.data.sid).state === 'done', 4000, 'settled');
+  assert.equal(h.events(w.data.sid, 'user').filter((e) => e.by === 'team' && /without calling mcp__casa__report/.test(e.text)).length, 1);
+  const g = await h.call(MGR, 'get_result', { id: w.data.id });
+  assert.equal(g.data.report.synthetic, true);
+  assert.match(g.data.report.summary, /my last words/);
+  h.r.live(MGR)?.close();
+});
+
+// ------------------------------------------------------------- guards ---
+
+test('BILLING GUARDS apply to every worker: env from scratch, preflight, init mode', async () => {
+  // A dirty parent env: nothing of it may reach a worker.
+  const dirty = { PATH: process.env.PATH, HOME: tmpdir(), ANTHROPIC_API_KEY: 'sk-ant-api03-synthetic', CASA_SECRET: 'x', CLAUDE_CODE_USE_BEDROCK: '1' };
+  const h = setup({ parentEnv: dirty });
+  await h.startManager();
+  const w = await h.call(MGR, 'start_worker', { task: 'write a.txt x', scope: { paths: ['a.txt'] } });
+  const env = h.optsOf(w.data.sid).env;
+  assert.equal(env.CLAUDE_CODE_OAUTH_TOKEN, TOKEN);
+  for (const k of Object.keys(env)) assert.ok(!isForbidden(k), `${k} leaked into a worker`);
+  assert.equal(env.CASA_SECRET, undefined);
+  assert.equal(h.events(w.data.sid, 'init')[0]?.apiKeySource ?? (await until(() => h.events(w.data.sid, 'init').length), h.events(w.data.sid, 'init')[0].apiKeySource), 'none');
+  h.r.live(MGR)?.close();
+});
+
+test('FORCED FAULT: a worker whose preflight reports an API key never sends a prompt, and its manager hears', async () => {
+  const h = setup({ sdkOpts: { accountOverride: (o) => (/You are a WORKER/.test(o.systemPrompt?.append ?? '') ? { tokenSource: 'CLAUDE_CODE_OAUTH_TOKEN', apiKeySource: 'ANTHROPIC_API_KEY' } : null) } });
+  await h.startManager();
+  const prompts = h.sdk.calls.prompts.length;
+  const w = await h.call(MGR, 'start_worker', { task: 'write a.txt x', scope: { paths: ['a.txt'] } });
+  await until(() => h.team().get(w.data.sid).state === 'failed', 4000, 'worker failed');
+  assert.equal(h.events(w.data.sid, 'fault')[0].code, 'api_key_in_use');
+  assert.equal(h.sdk.calls.prompts.length, prompts, 'the worker\'s task was never released to Claude Code');
+  await until(() => h.events(MGR, 'user').some((e) => e.by === 'team' && /session stopped \(fault\)/.test(e.text)), 4000, 'manager told');
+  h.r.live(MGR)?.close();
+});
+
+test('FORCED FAULT: a worker that does not come up in bypassPermissions is aborted', async () => {
+  const h = setup({ sdkOpts: { initMode: (o) => (o.permissionMode === 'bypassPermissions' ? 'default' : undefined) } });
+  await h.startManager();
+  const w = await h.call(MGR, 'start_worker', { task: 'write a.txt x', scope: { paths: ['a.txt'] } });
+  await until(() => h.events(w.data.sid, 'fault').length, 4000, 'fault');
+  assert.equal(h.events(w.data.sid, 'fault')[0].code, 'permission_mode_mismatch');
+  assert.ok(!existsSync(join(w.data.worktree, 'x')));
+  h.r.live(MGR)?.close();
+});
+
+// --------------------------------------------------------- deploy flag ---
+
+test('ask before deploy ON: a deploy worker needs Devon\'s phone approval; declined means not started', async () => {
+  const h = setup();
+  await h.startManager({ ask_deploy: true });
+  const p = h.call(MGR, 'start_worker', { task: 'deploy it', role: 'deploy', scope: { paths: ['.'] }, model: 'haiku' });
+  await until(() => h.events(MGR, 'ask').length === 1, 4000, 'phone approval');
+  const ask = h.events(MGR, 'ask')[0];
+  assert.equal(ask.tool, 'casa_deploy');
+  assert.match(ask.input.task, /deploy it/);
+  await h.req('answer', { sid: MGR, rid: ask.rid, answer: { behavior: 'deny', message: 'not today' } });
+  assert.match((await p).error, /Devon declined the deploy: not today/);
+  assert.equal(h.link.durable.filter((f) => f.type === 'spawn').length, 0);
+
+  // Turned OFF from the phone: the manager is told on its next input, and deploys freely.
+  assert.equal((await h.req('team_settings', { sid: MGR, ask_deploy: false })).ok, true);
+  const d = await h.call(MGR, 'start_worker', { task: 'write deploy.log ok', role: 'deploy', scope: { paths: ['deploy.log'] } });
+  assert.equal(d.error, null);
+  assert.match(d.data.notice, /ask before deploy OFF/);
+  assert.match(h.optsOf(d.data.sid).systemPrompt.append, /Your task is a DEPLOY/);
+  h.r.live(MGR)?.close();
+});
+
+test('a setting changed while idle rides Devon\'s next message', async () => {
+  const h = setup();
+  await h.startManager();
+  await h.req('team_settings', { sid: MGR, ask_deploy: true });
+  const n = h.sdk.calls.prompts.length;
+  await h.req('send', { sid: MGR, cwd: h.repo, content: [{ type: 'text', text: 'carry on' }], team: { role: 'manager', ask_deploy: true } });
+  await until(() => h.sdk.calls.prompts.length > n);
+  const sent = h.sdk.calls.prompts.at(-1).message.content;
+  assert.match(sent[0].text, /^\[team\] Devon turned ASK BEFORE DEPLOY ON/);
+  assert.equal(sent[1].text, 'carry on');
+  h.r.live(MGR)?.close();
+});
+
+// ------------------------------------------------------- rotate / misc ---
+
+test('rotate_self: a new manager starts from the handoff when the turn ends, and inherits the team', async () => {
+  const h = setup();
+  await h.startManager();
+  const w = await h.call(MGR, 'start_worker', { task: 'hang', scope: { paths: ['r'] } });
+  assert.match((await h.call(MGR, 'rotate_self', { handoff: 'short' })).error, /complete handoff/);
+  const r = await h.call(MGR, 'rotate_self', { handoff: 'Goal: ship r. Worker on r is running; merge it when it reports. Next: deploy.' });
+  assert.equal(r.error, null);
+  const spawn = h.link.durable.find((f) => f.type === 'spawn' && f.rotate_of === MGR);
+  assert.ok(spawn);
+  assert.equal(h.team().get(w.data.sid).parent, spawn.sid, 'workers re-parented');
+  // The old manager's turn ends -> the new one starts with the handoff.
+  h.team().turnEnded(h.team().get(MGR), { subtype: 'success' });
+  await until(() => h.r.live(spawn.sid), 4000, 'new manager');
+  assert.equal(h.team().get(MGR).state, 'rotated');
+  await until(() => h.sdk.calls.prompts.some((p) => /Its handoff:\n\nGoal: ship r/.test(textOf(p))));
+  const o = h.optsOf(spawn.sid);
+  assert.equal(o.sessionId, spawn.sid);
+  assert.ok(o.allowedTools.includes('mcp__casa__merge_worker'));
+  const list = await h.call(spawn.sid, 'list_workers');
+  assert.deepEqual(list.data.workers.map((x) => x.id), [w.data.id]);
+  for (const s of h.r.sessions.values()) s.close();
+});
+
+test('list_workers reports context, cache, usage and the caps; compact_self queues /compact', async () => {
+  const h = setup();
+  await h.startManager();
+  const w = await h.call(MGR, 'start_worker', { task: 'write a.txt x', scope: { paths: ['a.txt'] }, model: 'haiku', model_reason: 'cheap' });
+  await h.call(MGR, 'wait_for_workers', { timeout_sec: 5 });
+  const l = await h.call(MGR, 'list_workers');
+  assert.equal(l.data.self.context_tokens, 1110);
+  assert.deepEqual(l.data.caps, { max_active: 6, active: 0, max_depth: 2 });
+  const x = l.data.workers[0];
+  assert.deepEqual([x.id, x.state, x.model, x.model_reason, x.cache, x.branch.startsWith('casa/')], [w.data.id, 'done', 'haiku', 'cheap', 'warm', true]);
+  assert.ok(x.usage_units > 0);
+  const c = await h.call(MGR, 'compact_self');
+  assert.match(c.data, /Queued \/compact/);
+  await until(() => h.sdk.calls.prompts.some((p) => p.message.content === '/compact'));
+  h.r.live(MGR)?.close();
+});
+
+test('start_worker is refused while casa has not confirmed team support', async () => {
+  const h = setup({ features: ['scan1'] });
+  await h.startManager();
+  assert.match((await h.call(MGR, 'start_worker', { task: 'x', scope: { paths: ['a'] } })).error, /feature team1/);
+  h.r.live(MGR)?.close();
+});
+
+test('a non-git project: no worktree, scope locks still apply, and the manager is warned', async () => {
+  const base = mkdtempSync(join(tmpdir(), 'casa-plain-'));
+  const proj = join(base, 'plain');
+  mkdirSync(proj);
+  const config = parseConfig(JSON.stringify({
+    runner: 'testrun', account: 'personal', machine: 'TEST', casa: 'wss://x.invalid/', secretFile: '/dev/null', tokenFile: '/dev/null',
+    configDir: join(base, 'cfg'), projects: [{ name: 'plain', path: proj }], worktreeRoot: join(base, 'wt'),
+  }));
+  const sdk = fakeSdk({ script: teamScript });
+  const link = fakeLink();
+  const r = new Runner({ config, sdk, z: fakeZ, link, readToken: () => TOKEN, log: () => {}, parentEnv: { PATH: process.env.PATH, HOME: tmpdir() } });
+  link.emit('ready', { features: ['team1'] });
+  link.emit('frame', { type: 'req', rid: 's', op: 'start', args: { sid: MGR, project: 'plain', mode: 'default', content: 'go', team: { role: 'manager' } } });
+  await until(() => r.live(MGR));
+  const start = toolIn(sdk.calls.queries[0].options, 'start_worker');
+  const a = JSON.parse((await start({ task: 'hang', scope: { paths: ['x'] } })).content[0].text);
+  assert.equal(a.branch, null);
+  assert.match(a.warnings[0], /not a git repository/);
+  assert.equal(sdk.calls.queries[1].options.cwd, proj);
+  assert.match((await start({ task: 'hang', scope: { paths: ['x/y'] } })).content[0].text, /scope lock/);
+  for (const s of r.sessions.values()) s.close();
+});
+
+test('team state persists; after a runner restart, in-flight workers are LOST, not silently fine', async () => {
+  const base = mkdtempSync(join(tmpdir(), 'casa-state-'));
+  const path = join(base, 'team-state.json');
+  const mk = () => new Team({ sdk: fakeSdk(), z: fakeZ, wt: {}, launch: () => {}, live: () => null, sendDurable: () => {}, emit: () => {}, casaFeatures: () => ['team1'], statePath: path });
+  const t = mk();
+  t.nodes.set('w', { sid: 'w', parent: 'm', state: 'working', scope: ['a'] });
+  t.nodes.set('d', { sid: 'd', parent: 'm', state: 'done', scope: ['b'] });
+  t.save();
+  await until(() => existsSync(path) && !t.saving);
+  const t2 = mk();
+  assert.equal(t2.get('w').state, 'lost');
+  assert.match(t2.get('w').detail, /runner restarted/);
+  assert.equal(t2.get('d').state, 'done');
+});
+
+test('a worktree root inside a project\'s repository turns teams off at probe', async () => {
+  const { repo, base } = makeRepo();
+  const config = parseConfig(JSON.stringify({
+    runner: 'testrun', account: 'personal', machine: 'TEST', casa: 'wss://x.invalid/', secretFile: '/dev/null', tokenFile: '/dev/null',
+    configDir: join(base, 'cfg'), projects: [{ name: 'p', path: repo }], worktreeRoot: join(repo, '.casa-worktrees'),
+  }));
+  const r = new Runner({ config, sdk: fakeSdk(), z: fakeZ, link: fakeLink(), readToken: () => TOKEN, log: () => {}, parentEnv: { PATH: process.env.PATH, HOME: tmpdir() } });
+  assert.ok(r.team);
+  await r.probe();
+  assert.equal(r.team, null);
+  assert.deepEqual(r.hello().features, []);
+});
+
+test('gitEnv carries no secrets', () => {
+  const e = gitEnv({ PATH: '/bin', HOME: '/h', ANTHROPIC_API_KEY: 'x', GITHUB_TOKEN: 'y', CLAUDE_CODE_OAUTH_TOKEN: 'z' });
+  assert.deepEqual(Object.keys(e).sort(), ['GIT_TERMINAL_PROMPT', 'HOME', 'PATH']);
+});
