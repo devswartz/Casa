@@ -353,10 +353,12 @@ const views = async () => ({
 test('views: Archive sits beside Hand off on a top session only; the manager card has its own Archive', async () => {
   const { sessionHeadHtml, teamCardHtml } = await views();
   const base = { id: 'aaaaaaaa-0000-4000-8000-000000000000', title: 'T', project: 'proj', runner: 'ct105', status: 'idle', mode: 'default', archived: 0, kind: 'session' };
-  const head = sessionHeadHtml(base, { runners: [] }, true);
-  assert.match(head, /data-handoff[\s\S]*data-archive="aaaaaaaa-0000-4000-8000-000000000000"/, 'Archive comes after Hand off');
-  assert.doesNotMatch(sessionHeadHtml({ ...base, parent_id: 'p' }, { runners: [] }, true), /data-archive/, 'a worker goes with its manager');
-  assert.doesNotMatch(sessionHeadHtml({ ...base, archived: 1 }, { runners: [] }, true), /data-archive/, 'already archived: Archived brings it back');
+  const { sessionSheetHtml } = await import('../web/assets/session-sheet.js');
+  const sheet = (s) => sessionSheetHtml({ s, ov: { runners: [] }, online: true });
+  assert.match(sheet(base), /data-handoff[\s\S]*data-archive="aaaaaaaa-0000-4000-8000-000000000000"/, 'Archive comes after Hand off, in the sheet');
+  assert.doesNotMatch(sessionHeadHtml(base, { runners: [] }, true), /data-archive/, 'not in the header any more');
+  assert.doesNotMatch(sheet({ ...base, parent_id: 'p' }), /data-archive/, 'a worker goes with its manager');
+  assert.doesNotMatch(sheet({ ...base, archived: 1 }), /data-archive/, 'already archived: Archived brings it back');
   const card = teamCardHtml({ manager: { ...base, role: 'manager', pending: 0 }, members: [{ id: W1, team_state: 'working' }] });
   assert.match(card, /data-archive="aaaaaaaa-0000-4000-8000-000000000000"/);
   assert.match(card, /aria-label="Archive T and its team"/);

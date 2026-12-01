@@ -1,0 +1,66 @@
+/* The chat's slim header, the ⋯ sheet, the composer chips and a worker's read-along bar (session-sheet.js).
+   One colour per meaning: amber = needs you, cyan = working, green = done, red = fault. */
+#ssheet[hidden]{display:none!important}
+
+/* header: status dot + one line, ⋯ on the right */
+.chead-t s{display:flex;align-items:center;gap:6px}
+.cst{flex:none;width:9px;height:9px;border-radius:50%;background:hsl(210 10% 55%)}
+.cst.run{background:hsl(196 90% 56%);box-shadow:0 0 0 3px hsl(196 90% 50% / .22)}
+.cst.wait{background:hsl(38 95% 56%);box-shadow:0 0 0 3px hsl(38 92% 50% / .25)}
+.cst.ok{background:hsl(152 52% 52%)}
+.cst.bad{background:hsl(6 80% 60%);box-shadow:0 0 0 3px hsl(6 80% 55% / .25)}
+.coff{font-style:normal;color:hsl(6 90% 72%)}
+.chead .back{width:36px;padding:0;justify-content:center}
+.cmore{flex:none;width:44px;height:36px;border-radius:999px;font:inherit;font-size:20px;font-weight:700;line-height:1;letter-spacing:.04em;
+  color:var(--ink-2);background:rgba(255,255,255,.06);box-shadow:inset 0 0 0 .75px rgba(255,255,255,.12);cursor:pointer}
+
+/* the sheet */
+.ssheetwrap{padding:0}
+.ssheetwrap .card{max-height:88vh;overflow-y:auto;padding:8px 18px calc(22px + env(safe-area-inset-bottom));border-radius:22px 22px 0 0;background:rgba(22,26,35,.97)}
+.sggrab{width:38px;height:5px;border-radius:3px;background:rgba(255,255,255,.25);margin:0 auto 14px}
+.ssheetwrap h3{font-size:19px}
+.sgsub{margin:2px 0 12px!important;font-size:13px!important;color:var(--mute)!important}
+.sgrow,.sgact{display:flex;align-items:center;justify-content:space-between;gap:12px;width:100%;min-height:52px;padding:8px 2px;
+  border-top:.75px solid rgba(255,255,255,.09);font-size:15.5px;color:var(--ink);text-align:left}
+.sgrow > span{flex:none}
+.sgact{font:inherit;font-size:15.5px;cursor:pointer;background:none}
+.sgact i{display:grid;place-items:center;color:var(--mute)}.sgact i svg{width:18px;height:18px}
+.sgact.danger{color:hsl(6 90% 72%)}
+.sgact:disabled{opacity:.4}
+.sgseg{display:flex;flex-wrap:nowrap;min-width:0;overflow-x:auto;scrollbar-width:none;justify-content:flex-end;gap:2px;padding:3px;border-radius:12px;background:rgba(255,255,255,.07)}
+.sgseg button{flex:none;padding:7px 10px;border-radius:9px;font:inherit;font-size:13px;font-weight:650;color:var(--mute);cursor:pointer}
+.sgseg button.on{background:rgba(255,255,255,.16);color:var(--ink)}
+.sgseg button:disabled{opacity:.45}
+.sgsw{display:flex;align-items:center;gap:9px;cursor:pointer}
+.sgsw input{position:absolute;opacity:0;width:1px;height:1px}
+.sgsw i{width:44px;height:26px;border-radius:999px;background:rgba(255,255,255,.14);position:relative;transition:background .15s}
+.sgsw i::after{content:"";position:absolute;top:3px;left:3px;width:20px;height:20px;border-radius:50%;background:#fff;transition:transform .15s}
+.sgsw input:checked + i{background:hsl(38 92% 50%)}
+.sgsw input:checked + i::after{transform:translateX(18px)}
+.sgsw input:focus-visible + i{outline:2px solid hsl(var(--lab) 66%);outline-offset:2px}
+.sgsw s{text-decoration:none;font-size:13px;color:var(--mute);min-width:22px}
+.sgval{font-size:13.5px;color:var(--mute);text-align:right}
+.sgval.hot{color:hsl(38 95% 68%)}
+.sgmore{border-top:.75px solid rgba(255,255,255,.09);padding:12px 2px 0}
+.sgmore summary{font-size:13px;font-weight:620;color:var(--mute);cursor:pointer;list-style:none}
+.sgmore summary::before{content:"\203a ";display:inline-block;margin-right:4px;transition:transform .15s}
+.sgmore[open] summary::before{transform:rotate(90deg)}
+.sgnum{margin:4px 0 0!important;font-size:13px!important;color:var(--mute)!important}
+.sgnote{font-size:13px!important;color:var(--mute)!important}
+.sgctx .umeter{margin-top:10px}
+
+/* composer chips: quiet, and amber when it is time to hand off */
+.cchipsq{display:flex;gap:5px;overflow-x:auto;margin:0 0 7px;scrollbar-width:none}
+.cchipsq::-webkit-scrollbar{display:none}
+.cchipq{flex:none;padding:5px 10px;border-radius:999px;font:inherit;font-size:12px;font-weight:560;color:var(--mute);cursor:pointer;
+  background:rgba(255,255,255,.06);box-shadow:inset 0 0 0 .75px rgba(255,255,255,.08)}
+.cchipq.hot{color:hsl(38 95% 68%);background:hsl(38 92% 50% / .14);box-shadow:inset 0 0 0 1px hsl(38 92% 55% / .55)}
+
+/* a worker: reading along, with the way to its manager */
+.ccomp.cread{display:flex;align-items:center;gap:10px}
+.ccomp.cread .cnote{flex:1;min-width:0;margin:6px 4px}
+.ccomp.cread .cnote b{font-weight:650;color:var(--ink)}
+.casktomgr{flex:none;height:44px;padding:0 16px;border-radius:14px;font:inherit;font-size:14.5px;font-weight:720;color:#1a0d07;
+  background:hsl(var(--lab) 62%);cursor:pointer}
+
+@media (min-width:1024px){ .ssheetwrap .card{border-radius:22px} }

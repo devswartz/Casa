@@ -848,20 +848,18 @@ export const handoffable = (s) => !!s && !s.parent_id && !s.moved_to && s.kind !
 /** A session Devon can archive from its page: a top session (a worker goes with its manager), not already archived, not a writer. */
 export const archivable = (s) => !!s && !s.parent_id && !s.archived && s.kind !== 'handoff_writer';
 
+/** The header's status word. Running is "Working": it is what Devon sees it doing. */
+const HEAD_WORD = { starting: 'Starting', running: 'Working', waiting: 'Needs you', idle: 'Ready', done: 'Done', error: 'Error', fault: 'Stopped', lost: 'Lost' };
+
+/** A slim header: back, the title, one status line, and ⋯ (model, mode, context, Hand off, Archive: session-sheet.js). */
 export function sessionHeadHtml(s, ov, online) {
-  const r = runnerOf(ov, s.runner);
-  const models = r?.models || [];
-  return `<div class="chead"><button class="back" data-back type="button" aria-label="Back to sessions">${svg('chevron_left')}<span>Sessions</span></button>
-      <span class="chead-t"><b${s.parent_id ? '' : ' data-rename'}>${esc(s.title)}</b><s>${esc(s.project)} · ${esc(machineOf(ov, s.runner, s.machine))}</s></span>${badge(s.status, online)}</div>
-    ${s.parent_id ? '' : `<div class="cctl">
-      <select data-ctl="mode" aria-label="Permission mode">${MODES.map(([k, l]) => `<option value="${k}"${k === s.mode ? ' selected' : ''}>${l}</option>`).join('')}</select>
-      <select data-ctl="model" aria-label="Model"${online ? '' : ' disabled'}><option value="">${esc(s.model || 'Default model')}</option>${models.filter((m) => m.value !== 'default' && m.value !== s.model).map((m) => `<option value="${esc(m.value)}">${esc(m.label)}</option>`).join('')}</select>
-      <span class="cusage">${s.tokens_out ? `${tokens(s.tokens_in)} in · ${tokens(s.tokens_out)} out` : ''}</span>
-      ${handoffable(s) ? `<button type="button" class="chand" data-handoff${online ? '' : ' disabled'}>${svg('update')}Hand off</button>` : ''}
-      ${archivable(s) ? `<button type="button" class="chand quiet" data-archive="${esc(s.id)}">Archive</button>` : ''}
-    </div>`}
+  const [, cls] = STATUS[s.status] || [s.status, 'idle'];
+  const acct = s.account || runnerOf(ov, s.runner)?.account;
+  const line = [HEAD_WORD[s.status] || s.status, machineOf(ov, s.runner, s.machine), s.parent_id ? `${s.project} team` : acct ? accountLabel(acct) : ''].filter(Boolean).map(esc).join(' · ');
+  return `<div class="chead"><button class="back" data-back type="button" aria-label="Back to sessions">${svg('chevron_left')}</button>
+      <span class="chead-t"><b${s.parent_id ? '' : ' data-rename'}>${esc(s.title)}</b><s><i class="cst ${cls}"></i>${line}${online ? '' : ' · <em class="coff">Offline</em>'}</s></span>
+      ${s.parent_id ? '' : '<button class="cmore" data-ssheet type="button" aria-label="Session options" aria-haspopup="dialog">\u22ef</button>'}</div>
     ${s.status === 'fault' ? `<div class="cfault"><b>Stopped by the billing guard</b><p>${esc(s.fault || '')}</p></div>` : ''}
-    ${accountUsageLine(s, ov) ? `<div class="cline meta">${accountUsageLine(s, ov)}</div>` : ''}
     ${!online ? `<div class="cwarn">${esc(machineOf(ov, s.runner, s.machine))} is offline. The history is here; nothing can be sent until it is back.</div>` : ''}`;
 }
 
@@ -887,7 +885,7 @@ export const isHeic = (f) => /^image\/hei[cf]$/.test(f.type || '') || HEIC_RE.te
  * `notice`: one quiet line above the input (a terminal session about to be
  * continued). `lock`: the input is off, and this line says why (watch-only).
  */
-export function composerHtml({ online, status, draft = {}, commands = [], slash = null, notice = null, lock = null } = {}) {
+export function composerHtml({ online, status, draft = {}, commands = [], slash = null, notice = null, lock = null, chips: qchips = '' } = {}) {
   const busy = ['running', 'starting', 'waiting'].includes(status);
   const blocked = !online || status === 'fault' || !!lock;
   const imgs = draft.images || [];
@@ -900,6 +898,7 @@ export function composerHtml({ online, status, draft = {}, commands = [], slash 
     ${menu.length ? `<div class="cslash">${menu.map((c) => `<button type="button" data-cmd="${esc(c.name)}"><b>/${esc(c.name)}</b><s>${esc(c.description)}</s></button>`).join('')}</div>` : ''}
     ${lock ? `<p class="cnote lock">${svg('visibility')}<span>${esc(lock)}</span></p>` : notice ? `<p class="cnote">${svg('terminal')}<span>${esc(notice)}</span></p>` : ''}
     ${draft.note ? `<p class="cnote warn" role="alert">${svg('error')}<span>${esc(draft.note)}</span></p>` : ''}
+    ${qchips}
     ${strip}
     ${chips ? `<div class="cchipsrow">${chips}</div>` : ''}
     <div class="crowin">
@@ -931,9 +930,5 @@ export function extComposer(state, machine, x = null) {
 export function extHeadHtml({ runner, item = null, state, ov }) {
   const sub = [item?.project, machineOf(ov, runner)].filter(Boolean).map(esc).join(' · ');
   const tag = state === 'live' ? '<span class="cbadge run">In terminal</span>' : state === 'offline' ? '<span class="cbadge off">Offline</span>' : '';
-  const r = runnerOf(ov, runner);
-  const acts = state === 'resumable'
-    ? `<div class="cctl"><span class="cusage"></span>${(r?.features || []).includes('handoff1') ? `<button type="button" class="chand" data-ext-handoff>${svg('update')}Hand off</button>` : ''}<button type="button" class="chand quiet" data-ext-archive>Archive</button></div>`
-    : '';
-  return `<div class="chead"><button class="back" data-back type="button" aria-label="Back to sessions">${svg('chevron_left')}<span>Sessions</span></button><span class="chead-t"><b>${esc(item?.title || 'Terminal session')}</b><s>${sub}</s></span>${tag}</div>${acts}`;
+  return `<div class="chead"><button class="back" data-back type="button" aria-label="Back to sessions">${svg('chevron_left')}</button><span class="chead-t"><b>${esc(item?.title || 'Terminal session')}</b><s>${sub}</s></span>${tag}<button class="cmore" data-ssheet type="button" aria-label="Session options" aria-haspopup="dialog">\u22ef</button></div>`;
 }

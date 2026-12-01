@@ -6,6 +6,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { archivedHtml, handoffCardHtml, handoffDocHtml, handoffSheetHtml, handoffTarget, movedHtml, selectBarHtml, targetsOf } from '../web/assets/handoff-view.js';
+import { sessionSheetHtml } from '../web/assets/session-sheet.js';
 import { FILTERS, handoffable, listHtml, logHtml, md, sessionHeadHtml, extHeadHtml } from '../web/assets/claude-view.js';
 
 const R = (id, o = {}) => ({ id, account: 'personal', machine: id.toUpperCase(), online: true, features: ['team1', 'handoff1'], projects: [{ name: 'home', path: '/h' }, { name: 'app', path: '/h/app' }], models: [], ...o });
@@ -93,10 +94,12 @@ test('Archived: a filter; moved sessions link where they went; terminal ones can
 
 test('Hand off is offered on casa sessions (not workers, writers or moved ones), and on quiet terminal sessions', () => {
   const s = { id: 'x', runner: 'lab', project: 'home', title: 't', status: 'idle', mode: 'default', kind: 'session' };
-  assert.match(sessionHeadHtml(s, OV, true), /data-handoff/);
+  assert.match(sessionSheetHtml({ s, ov: OV, online: true }), /data-handoff/);
+  assert.doesNotMatch(sessionHeadHtml(s, OV, true), /data-handoff/, 'the header is slim: Hand off lives in the sheet');
   for (const bad of [{ parent_id: 'm' }, { kind: 'handoff_writer' }, { moved_to: 'n' }, { status: 'fault' }]) assert.equal(handoffable({ ...s, ...bad }), false);
-  assert.match(extHeadHtml({ runner: 'lab', state: 'resumable', ov: OV }), /data-ext-handoff[\s\S]*data-ext-archive/);
-  assert.doesNotMatch(extHeadHtml({ runner: 'lab', state: 'live', ov: OV }), /data-ext-handoff/);
-  assert.doesNotMatch(extHeadHtml({ runner: 'old', state: 'resumable', ov: OV }), /data-ext-handoff/, 'an old runner cannot');
+  const ext = (runner, state) => sessionSheetHtml({ ov: OV, ext: { runner, state, item: { title: 'x' } } });
+  assert.match(ext('lab', 'resumable'), /data-ext-handoff[\s\S]*data-ext-archive/);
+  assert.doesNotMatch(ext('lab', 'live'), /data-ext-handoff/);
+  assert.doesNotMatch(ext('old', 'resumable'), /data-ext-handoff/, 'an old runner cannot');
   assert.match(movedHtml({ moved_to: 'n1' }, 'New'), /Continue in <a href="#claude\/n1"/);
 });
