@@ -18,6 +18,7 @@ import { Worktrees } from './worktree.mjs';
 import { digest, gitState, saveDoc } from './handoff.mjs';
 import { AccountBook } from './accounts.mjs';
 import { overageOf, windowsOf } from './normalize.mjs';
+import { EXIT_UPDATED, UpdateRefused } from './update.mjs';
 
 /**
  * Feature flags this runner speaks beyond protocol v1 (sent in hello).
@@ -31,8 +32,12 @@ import { overageOf, windowsOf } from './normalize.mjs';
  * mark the team retired so nothing resumes it) and `unretire`; the `account`
  * event names the account a session runs on (`name`); and a message from casa
  * ends the manager's in-flight wait_for_workers at once.
+ *
+ * `update1` (only when an Updater is wired in, src/update.mjs): op
+ * `self_update {force?}` and ephemeral `update` progress frames; the hello's
+ * `code` names this checkout's commit.
  */
-export const RUNNER_FEATURES = Object.freeze(['team1', 'handoff1', 'accounts1', 'retire1']);
+export const RUNNER_FEATURES = Object.freeze(['team1', 'handoff1', 'accounts1', 'retire1', 'update1']);
 
 /** The usage check's whole session: one Haiku turn, no tools, no settings, not persisted. */
 export const PROBE_PROMPT = 'Reply with the single word OK.';
@@ -75,6 +80,9 @@ export class Runner {
    * @param {Record<string,string|undefined>} o.parentEnv   the runner's own env, read-only
    * @param {string} [o.sdkVersion]
    * @param {(m:string) => void} [o.log]
+   * @param {import('./update.mjs').Updater} [o.updater]   remote self-update (feature update1)
+   * @param {object} [o.code]       this checkout's commit (Updater.version()), for the hello
+   * @param {(code:number) => void} [o.exit]   ends the process after an update; the supervisor restarts it
    */
   constructor(o) {
     this.o = o;
@@ -88,6 +96,8 @@ export class Runner {
     this.configDir = this.c.configDir ?? join(o.parentEnv.HOME ?? homedir(), '.claude');
     this.casaFeatures = [];
     this.bare = new Set();   // writer sessions: no tools, now and at every resume
+    this.code = o.code ?? null;
+    this.updating = null;    // the self_update in flight: nothing new starts meanwhile
     this.book = new AccountBook({
       accounts: this.c.accounts ?? [{ name: this.c.account, tokenFile: this.c.tokenFile }],
       def: this.c.account,
@@ -164,7 +174,8 @@ export class Runner {
       defaultMode: this.c.defaultMode ?? null,
       usage: this.usage ?? null,
       accounts: this.book.summary(),
-      features: RUNNER_FEATURES.filter((f) => f !== 'team1' || this.team),
+      features: RUNNER_FEATURES.filter((f) => (f !== 'team1' || this.team) && (f !== 'update1' || this.o.updater)),
+      code: this.code,
       live: [...this.sessions.values()].filter((s) => !s.closed).map((s) => ({
         sid: s.sid, status: s.status, mode: s.mode, model: s.model, asks: s.pendingAsks(),
       })),
@@ -234,6 +245,8 @@ export class Runner {
   }
 
   newSession({ sid, cwd, mode, model, title, resume, extras, account }) {
+    // An update swaps node_modules (and, on Windows, a live claude.exe would lock it).
+    if (this.updating) throw new Error('this runner is updating itself; try again in a minute');
     const acct = account && this.book.names.includes(account) ? account : this.c.account;
     // A worker resumed after its account left this machine's config runs on
     // the default — said on its stream, not done quietly.
@@ -303,6 +316,7 @@ export class Runner {
    * Resolves with the windows from its rate_limit_event; throws otherwise.
    */
   async probeAccount(account) {
+    if (this.updating) throw new Error('the runner is updating itself');
     let release;
     const hold = new Promise((r) => { release = r; });
     let opened = false;
@@ -381,6 +395,7 @@ export class Runner {
   async handle(op, a) {
     switch (op) {
       case 'start': {
+        if (this.updating) throw new Error('this runner is updating itself; try again in a minute');
         if (this.fault) throw new Error(`runner preflight fault: ${this.fault.code} — ${this.fault.detail}`);
         const p = this.c.projects.find((x) => x.name === a.project);
         if (!p) throw new Error(`unknown project ${a.project}`);
@@ -550,8 +565,75 @@ export class Runner {
         const t = this.teamArg({ team: a.team ?? { role: 'manager' } });
         return this.team.transfer(n, { sid: String(a.new_sid), content: a.content, settings: t, title: a.title ?? null, model: a.model ?? null });
       }
+      case 'self_update': return await this.selfUpdate(a);
       default: throw new Error(`unknown op ${op}`);
     }
+  }
+
+  // ------------------------------------------------ update (update1) ---
+  /** Every process this runner holds open: phone sessions, managers and workers. */
+  liveList() {
+    return [...this.sessions.values()].filter((s) => !s.closed).map((s) => {
+      const n = this.team?.get(s.sid);
+      return { sid: s.sid, status: s.status, role: n ? (n.parent ? 'worker' : 'manager') : 'session' };
+    });
+  }
+
+  /**
+   * casa's Update button (src/update.mjs). Answers at once — refused, or
+   * started — and streams the rest as ephemeral `update` frames; an update
+   * takes minutes and casa's request would time out. Refused while anything
+   * is live unless `force`, which ends those sessions just before the tree
+   * changes. On success the process exits EXIT_UPDATED for its supervisor.
+   */
+  async selfUpdate(a) {
+    const up = this.o.updater;
+    if (!up) throw new Error('this runner cannot update itself (no updater configured)');
+    if (this.updating) throw new Error('an update is already running on this runner');
+    const live = this.liveList();
+    const force = a.force === true;
+    if (live.length && !force) return { started: false, refused: 'live', live };
+    const id = randomUUID();
+    this.updating = id;
+    let v;
+    try { v = await up.check(); } catch (e) {
+      this.updating = null;
+      throw e instanceof UpdateRefused ? e : new Error(`update check failed: ${e?.message ?? e}`);
+    }
+    this.code = v;
+    const send = (f) => { try { this.o.link.send({ type: 'update', id, at: Date.now(), ...f }); } catch { /* casa re-reads the commit at the next hello */ } };
+    const work = async () => {
+      const r = await up.apply({
+        from: v.commit,
+        progress: (p) => send({ state: 'running', ...p, from: v.commit }),
+        beforeChange: async () => {
+          if (!force) return;
+          const open = [...this.sessions.values()].filter((s) => !s.closed);
+          if (!open.length) return;
+          send({ state: 'running', step: 'stop', text: `Ending ${open.length} live session${open.length === 1 ? '' : 's'} (Update anyway)`, from: v.commit });
+          for (const s of open) s.close('closed');
+          // Their claude processes must be gone before npm replaces node_modules (Windows locks a running .exe).
+          const t0 = Date.now();
+          while ([...this.sessions.values()].some((s) => !s.closed) && Date.now() - t0 < 15_000) await new Promise((res) => setTimeout(res, 100));
+        },
+      });
+      if (r.ok && r.changed) {
+        send({ state: 'done', step: 'restart', text: 'Restarting on the new code', from: r.from, to: r.to, commits: r.commits ?? null });
+        this.log(`updated ${r.from.slice(0, 7)} -> ${r.to.slice(0, 7)}; exiting ${EXIT_UPDATED} for the supervisor to restart`);
+        // Let the frame and the reply leave before the socket closes.
+        setTimeout(() => (this.o.exit ?? ((c) => process.exit(c)))(EXIT_UPDATED), this.o.exitDelayMs ?? 1500);
+        return;
+      }
+      this.updating = null;
+      if (r.ok) send({ state: 'done', step: 'current', text: 'Already up to date', from: r.from, to: r.to, commits: 0 });
+      else {
+        this.log(`update FAILED (${r.rolledBack ? 'rolled back' : r.rollbackError ? 'ROLLBACK FAILED' : 'nothing changed'}): ${r.error}`);
+        this.code = await up.version();
+        send({ state: 'failed', step: 'failed', text: r.error, error: String(r.error).slice(0, 1500), from: r.from, to: r.from, rolled_back: r.rolledBack, rollback_error: r.rollbackError });
+      }
+    };
+    work().catch((e) => { this.updating = null; send({ state: 'failed', step: 'failed', text: String(e?.message ?? e), error: String(e?.message ?? e), from: v.commit, to: v.commit }); });
+    return { started: true, id, from: v.commit, short: v.short, ended: force ? live.length : 0 };
   }
 
   /** Fresh evidence every time: the registry, and the transcript's own mtime. */

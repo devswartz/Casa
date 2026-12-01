@@ -17,6 +17,8 @@ import { loadConfig, readSecret } from './config.mjs';
 import { Link } from './link.mjs';
 import { Runner } from './runner.mjs';
 import { Scanner, ScanPublisher } from './scanner.mjs';
+import { Updater, makeRun } from './update.mjs';
+import { gitEnv } from './runner.mjs';
 
 // LOCK 1. Before anything else is even loaded: an Anthropic credential in
 // this process's own environment is a misconfiguration we refuse to run with,
@@ -68,6 +70,12 @@ try {
   sdkVersion = JSON.parse(readFileSync(join(dirname(require.resolve('@anthropic-ai/claude-agent-sdk')), 'package.json'), 'utf8')).version;
 } catch { /* shown as unknown on the page */ }
 
+// This checkout's commit rides every hello, and casa's Update button moves it
+// to origin/main (src/update.mjs). git and npm get the same no-secrets env.
+const updater = new Updater({ run: makeRun({ env: gitEnv(process.env) }), configPath });
+const code = await updater.version();
+console.log(`[runner] code ${code.commit ? `${code.short} on ${code.branch}${code.dirty ? ' (MODIFIED)' : ''}` : `unknown: ${code.error}`}`);
+
 let runner;
 const link = new Link({ url: config.casa, runnerId: config.runner, secret, hello: () => runner.hello() });
 // The usage scanner reads every transcript under the Claude config dir (not
@@ -79,7 +87,10 @@ const scanner = config.scan ? new Scanner({
   root: jn(config.configDir ?? jn(process.env.HOME ?? homedir(), '.claude'), 'projects'),
   statePath: config.scanStateFile ?? jn(dn(configPath), 'scan-state.json'),
 }) : null;
-runner = new Runner({ config, sdk, z, link, readToken, parentEnv: process.env, sdkVersion, onSession: (sid) => scanner?.noteCasa(sid) });
+runner = new Runner({
+  config, sdk, z, link, readToken, parentEnv: process.env, sdkVersion, onSession: (sid) => scanner?.noteCasa(sid),
+  updater, code, exit: (c) => stop(c),
+});
 const publisher = scanner ? new ScanPublisher({
   scanner, link, account: config.account, intervalMs: config.scanIntervalSec * 1000,
   log: (m) => console.log(`[runner] ${m}`),
@@ -94,12 +105,15 @@ link.on('overflow', () => console.error('[runner] outbox full; the oldest undeli
 await runner.probe();
 link.start();
 
-const stop = () => {
-  console.log('[runner] stopping');
+// After a self-update the code is EXIT_UPDATED (42): systemd's Restart=always
+// and runner/windows/casa-runner.ps1 both start the new code.
+function stop(code = 0) {
+  console.log(`[runner] stopping${code ? ` (exit ${code})` : ''}`);
+  process.exitCode = code;
   publisher?.stop();
   for (const s of runner.sessions.values()) s.close('closed');
   link.stop();
-  setTimeout(() => process.exit(0), 1500).unref();
-};
-process.on('SIGTERM', stop);
-process.on('SIGINT', stop);
+  setTimeout(() => process.exit(code), 1500);
+}
+process.on('SIGTERM', () => stop(0));
+process.on('SIGINT', () => stop(0));

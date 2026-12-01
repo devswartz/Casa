@@ -1,0 +1,330 @@
+/*
+ * Remote self-update (src/update.mjs, op self_update, feature update1).
+ *
+ * A FAKE git and npm script every path: success, the refusals (dirty, not on
+ * main, live sessions), and rollback when npm or the smoke check fails. One
+ * test runs the REAL git against a local bare "origin" (npm and node still
+ * faked), so the git commands themselves are proven, not just their order.
+ * Nothing here touches the network or this checkout.
+ */
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { Runner } from '../src/runner.mjs';
+import { parseConfig } from '../src/config.mjs';
+import { EXIT_UPDATED, SMOKE, Updater, UpdateRefused, makeRun } from '../src/update.mjs';
+import { TOKEN, fakeSdk, fakeZ } from './fake-sdk.mjs';
+import { GIT_ENV, git } from './git-repo.mjs';
+
+const OLD = 'a'.repeat(40);
+const NEW = 'b'.repeat(40);
+const until = async (p, ms = 3000) => { const t = Date.now(); while (!p()) { if (Date.now() - t > ms) throw new Error('timeout'); await new Promise((r) => setTimeout(r, 5)); } };
+
+/**
+ * A scripted git + npm + node. `fail` names a step that fails: 'npm' (the
+ * first npm ci only), 'npm-always', 'smoke', 'check', 'fetch'.
+ */
+function fakeRun({ dirty = [], branch = 'main', origin = NEW, fail = null } = {}) {
+  const st = { head: OLD, calls: [], npm: 0 };
+  const run = async (cmd, args) => {
+    const line = `${cmd === process.execPath ? 'node' : cmd} ${args.join(' ')}`;
+    st.calls.push(line);
+    const out = (stdout = '') => ({ stdout, stderr: '' });
+    const boom = (m) => { throw new Error(`${line.slice(0, 60)}: ${m}`); };
+    if (cmd === 'git') {
+      const [a, b] = args;
+      if (a === 'rev-parse' && b === '--show-toplevel') return out('/srv/casa-runner\n');
+      if (a === 'rev-parse' && b === 'HEAD') return out(`${st.head}\n`);
+      if (a === 'rev-parse' && b === '--abbrev-ref') return out(`${branch}\n`);
+      if (a === 'rev-parse' && b === 'refs/remotes/origin/main') return out(`${origin}\n`);
+      if (a === 'log') return out(st.head === OLD ? '1700000000\n' : '1800000000\n');
+      if (a === 'status') return out(dirty.map((f) => ` M ${f}`).join('\n'));
+      if (a === 'fetch') return fail === 'fetch' ? boom('could not resolve host') : out();
+      if (a === 'merge-base') return args[2] === OLD ? out() : boom('not ancestor');
+      if (a === 'rev-list') return out('3\n');
+      if (a === 'merge') { st.head = args.at(-1); return out(); }
+      if (a === 'reset') { st.head = args.at(-1); return out(); }
+      return boom('unscripted git');
+    }
+    if (cmd === 'npm') {
+      st.npm += 1;
+      if (fail === 'npm-always' || (fail === 'npm' && st.npm === 1)) return boom('npm ERR! code EBUSY');
+      return out();
+    }
+    if (cmd === process.execPath) {
+      if (args[0] === '--check') return out();
+      if (args[0] === '--input-type=module') return fail === 'smoke' ? boom('SyntaxError: Unexpected token') : out('smoke ok\n');
+    }
+    return boom('unscripted command');
+  };
+  return { st, run };
+}
+
+function fakeLink() {
+  const l = new EventEmitter();
+  l.durable = []; l.sent = [];
+  l.sendDurable = (f) => l.durable.push(f);
+  l.send = (f) => l.sent.push(f);
+  return l;
+}
+
+const root = mkdtempSync(join(tmpdir(), 'casa-update-'));
+const proj = join(root, 'proj');
+mkdirSync(proj);
+const config = parseConfig(JSON.stringify({
+  runner: 'ct105', account: 'personal', machine: 'TEST', casa: 'wss://example.invalid/api/v1/claude/runner',
+  secretFile: '/dev/null', tokenFile: '/dev/null', configDir: join(root, 'cfg'), teams: false,
+  projects: [{ name: 'proj', path: proj }],
+}));
+
+async function makeRunner(fr) {
+  const link = fakeLink();
+  const exits = [];
+  const updater = new Updater({ run: fr.run, runnerDir: '/srv/casa-runner/runner', configPath: '/cfg/config.jsonc', node: process.execPath });
+  const code = await updater.version();
+  const r = new Runner({ config, sdk: fakeSdk(), z: fakeZ, link, readToken: () => TOKEN, parentEnv: { PATH: '/bin', HOME: root }, log: () => {}, updater, code, exit: (c) => exits.push(c), exitDelayMs: 5 });
+  const req = async (op, args = {}) => {
+    const rid = Math.random().toString(36).slice(2);
+    link.emit('frame', { type: 'req', rid, op, args });
+    await until(() => link.sent.find((f) => f.rid === rid));
+    return link.sent.find((f) => f.rid === rid);
+  };
+  const frames = () => link.sent.filter((f) => f.type === 'update');
+  return { r, link, req, exits, frames };
+}
+
+test('hello: the checkout\'s commit (full and short), branch and dirtiness, and update1', async () => {
+  const { r } = await makeRunner(fakeRun({ dirty: ['runner/src/x.mjs'] }));
+  const h = r.hello();
+  assert.ok(h.features.includes('update1'));
+  assert.equal(h.code.commit, OLD);
+  assert.equal(h.code.short, OLD.slice(0, 7));
+  assert.equal(h.code.branch, 'main');
+  assert.equal(h.code.dirty, true);
+  assert.deepEqual(h.code.dirtyFiles, ['runner/src/x.mjs']);
+  assert.equal(h.code.date, 1700000000);
+  // No updater wired in: no update1, and the op says so.
+  const plain = new Runner({ config, sdk: fakeSdk(), z: fakeZ, link: fakeLink(), readToken: () => TOKEN, parentEnv: { PATH: '/bin', HOME: root }, log: () => {} });
+  assert.ok(!plain.hello().features.includes('update1'));
+  assert.equal(plain.hello().code, null);
+});
+
+test('version(): not a checkout is reported, not thrown', async () => {
+  const u = new Updater({ run: async () => { throw new Error('fatal: not a git repository'); }, runnerDir: '/x' });
+  const v = await u.version();
+  assert.equal(v.commit, null);
+  assert.match(v.error, /not a git repository/);
+  await assert.rejects(u.check(), UpdateRefused);
+});
+
+test('self_update success: fetch, ff-only merge to origin/main, npm ci, smoke; old → new; exits 42', async () => {
+  const fr = fakeRun();
+  const { r, req, exits, frames } = await makeRunner(fr);
+  const res = await req('self_update', {});
+  assert.equal(res.ok, true, res.error);
+  assert.equal(res.data.started, true);
+  assert.equal(res.data.from, OLD);
+  await until(() => exits.length);
+  assert.deepEqual(exits, [EXIT_UPDATED]);
+  assert.equal(EXIT_UPDATED, 42);
+  const seq = fr.st.calls.filter((c) => !/rev-parse|status|^git log|merge-base|rev-list/.test(c));
+  assert.deepEqual(seq, [
+    'git fetch --quiet origin main',
+    `git merge --ff-only --quiet ${NEW}`,
+    'npm ci --omit=dev --no-audit --no-fund',
+    'node --check src/main.mjs',
+    `node --input-type=module -e ${SMOKE} /cfg/config.jsonc`,
+  ]);
+  const f = frames();
+  assert.deepEqual(f.map((x) => x.step), ['fetch', 'merge', 'npm', 'smoke', 'done', 'restart']);
+  assert.ok(f.every((x) => x.id === res.data.id));
+  const last = f.at(-1);
+  assert.equal(last.state, 'done');
+  assert.equal(last.from, OLD);
+  assert.equal(last.to, NEW);
+  assert.equal(last.commits, 3);
+  assert.match(f.find((x) => x.step === 'merge').text, /aaaaaaa → bbbbbbb \(3 commits\)/);
+  // While it ran, nothing new could start.
+  assert.ok(r.updating);
+  const blocked = await req('start', { sid: '44444444-4444-4444-8444-444444444444', project: 'proj', mode: 'default', content: 'hi' });
+  assert.equal(blocked.ok, false);
+  assert.match(blocked.error, /updating/);
+});
+
+test('self_update: already on origin/main is a no-op, no restart', async () => {
+  const fr = fakeRun({ origin: OLD });
+  const { r, req, exits, frames } = await makeRunner(fr);
+  assert.equal((await req('self_update')).data.started, true);
+  await until(() => frames().some((f) => f.state === 'done'));
+  await new Promise((res) => setTimeout(res, 30));
+  assert.deepEqual(exits, []);
+  assert.equal(r.updating, null);
+  assert.ok(!fr.st.calls.some((c) => c.startsWith('npm') || c.includes('merge --ff-only')));
+  assert.equal(frames().at(-1).step, 'current');
+});
+
+test('self_update refuses a dirty checkout, naming the files; nothing runs', async () => {
+  const fr = fakeRun({ dirty: ['runner/src/runner.mjs', 'README.md'] });
+  const { r, req, exits } = await makeRunner(fr);
+  const res = await req('self_update', { force: true });
+  assert.equal(res.ok, false);
+  assert.match(res.error, /uncommitted changes \(runner\/src\/runner\.mjs, README\.md\)/);
+  assert.ok(!fr.st.calls.some((c) => /fetch|merge|npm/.test(c)));
+  assert.equal(r.updating, null, 'a refusal leaves the runner usable');
+  assert.deepEqual(exits, []);
+});
+
+test('self_update refuses a checkout that is not on main', async () => {
+  const { req } = await makeRunner(fakeRun({ branch: 'runner-update' }));
+  const res = await req('self_update');
+  assert.equal(res.ok, false);
+  assert.match(res.error, /on branch runner-update, not main/);
+  const det = await (await makeRunner(fakeRun({ branch: 'HEAD' }))).req('self_update');
+  assert.match(det.error, /detached HEAD/);
+});
+
+test('self_update refuses while sessions are live and names them; force ends them and goes ahead', async () => {
+  const fr = fakeRun();
+  const { r, req, exits, frames } = await makeRunner(fr);
+  const SID = '55555555-5555-4555-8555-555555555555';
+  const st = await req('start', { sid: SID, project: 'proj', mode: 'default', content: 'say hi' });
+  assert.equal(st.ok, true, st.error);
+  await until(() => r.live(SID)?.status === 'idle');
+  const res = await req('self_update', {});
+  assert.equal(res.ok, true);
+  assert.deepEqual(res.data, { started: false, refused: 'live', live: [{ sid: SID, status: 'idle', role: 'session' }] });
+  assert.ok(!fr.st.calls.some((c) => /fetch/.test(c)), 'nothing ran');
+  assert.equal(r.updating, null);
+
+  const forced = await req('self_update', { force: true });
+  assert.equal(forced.data.started, true);
+  assert.equal(forced.data.ended, 1);
+  await until(() => exits.length);
+  assert.ok(!r.live(SID), 'the live session was ended before the tree changed');
+  const steps = frames().map((f) => f.step);
+  assert.ok(steps.indexOf('stop') > steps.indexOf('fetch') && steps.indexOf('stop') < steps.indexOf('merge'), steps.join(','));
+});
+
+test('self_update: npm ci fails → reset --hard to the old commit, npm ci again, stays up, reports', async () => {
+  const fr = fakeRun({ fail: 'npm' });
+  const { r, req, exits, frames } = await makeRunner(fr);
+  assert.equal((await req('self_update')).data.started, true);
+  await until(() => frames().some((f) => f.state === 'failed'));
+  const tail = fr.st.calls.slice(fr.st.calls.indexOf('npm ci --omit=dev --no-audit --no-fund'));
+  assert.deepEqual(tail.slice(0, 3), ['npm ci --omit=dev --no-audit --no-fund', `git reset --hard --quiet ${OLD}`, 'npm ci --omit=dev --no-audit --no-fund']);
+  assert.equal(fr.st.head, OLD);
+  const f = frames().at(-1);
+  assert.equal(f.state, 'failed');
+  assert.match(f.error, /EBUSY/);
+  assert.equal(f.rolled_back, true);
+  assert.equal(f.to, OLD);
+  assert.deepEqual(exits, [], 'no restart: still on the old code');
+  assert.equal(r.updating, null);
+  assert.equal(r.hello().code.commit, OLD);
+  assert.ok(frames().some((x) => x.step === 'rollback'));
+});
+
+test('self_update: the smoke check fails → rolled back, no restart', async () => {
+  const fr = fakeRun({ fail: 'smoke' });
+  const { req, exits, frames } = await makeRunner(fr);
+  await req('self_update');
+  await until(() => frames().some((f) => f.state === 'failed'));
+  assert.ok(fr.st.calls.includes(`git reset --hard --quiet ${OLD}`));
+  assert.equal(fr.st.calls.filter((c) => c.startsWith('npm ci')).length, 2);
+  assert.equal(fr.st.head, OLD);
+  assert.match(frames().at(-1).error, /SyntaxError/);
+  assert.equal(frames().at(-1).rolled_back, true);
+  assert.deepEqual(exits, []);
+});
+
+test('self_update: a failed rollback is said loudly; a failed fetch changes nothing', async () => {
+  const fr = fakeRun({ fail: 'npm-always' });
+  const { req, frames, exits } = await makeRunner(fr);
+  await req('self_update');
+  await until(() => frames().some((f) => f.state === 'failed'));
+  const f = frames().at(-1);
+  assert.equal(f.rolled_back, false);
+  assert.match(f.rollback_error, /EBUSY/);
+  assert.ok(frames().some((x) => /ROLLBACK FAILED/.test(x.text)));
+  assert.deepEqual(exits, []);
+
+  const nf = fakeRun({ fail: 'fetch' });
+  const h = await makeRunner(nf);
+  await h.req('self_update');
+  await until(() => h.frames().some((x) => x.state === 'failed'));
+  assert.ok(!nf.st.calls.some((c) => /merge --ff-only|reset|npm/.test(c)));
+  assert.match(h.frames().at(-1).error, /could not resolve host/);
+});
+
+test('self_update: a second request while one runs is refused', async () => {
+  const fr = fakeRun();
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const slow = async (cmd, args, o) => { if (cmd === 'npm') await gate; return fr.run(cmd, args, o); };
+  const { req, exits } = await makeRunner({ run: slow });
+  assert.equal((await req('self_update')).data.started, true);
+  const again = await req('self_update');
+  assert.equal(again.ok, false);
+  assert.match(again.error, /already running/);
+  release();
+  await until(() => exits.length);
+});
+
+test('real git: fast-forwards a checkout to its origin\'s main; refuses a diverged one', async () => {
+  const base = mkdtempSync(join(tmpdir(), 'casa-upd-git-'));
+  const origin = join(base, 'origin.git');
+  const seed = join(base, 'seed');
+  git(base, 'init', '-q', '--bare', '-b', 'main', origin);
+  mkdirSync(seed);
+  git(seed, 'init', '-q', '-b', 'main');
+  git(seed, 'config', 'user.name', 'Test'); git(seed, 'config', 'user.email', 'test@example.invalid');
+  mkdirSync(join(seed, 'runner'));
+  writeFileSync(join(seed, 'runner', 'package.json'), '{}\n');
+  git(seed, 'add', '.'); git(seed, 'commit', '-q', '-m', 'one');
+  git(seed, 'remote', 'add', 'origin', origin); git(seed, 'push', '-q', 'origin', 'main');
+  const box = join(base, 'box');
+  execFileSync('git', ['clone', '-q', origin, box], { env: GIT_ENV });
+  const old = git(box, 'rev-parse', 'HEAD');
+  writeFileSync(join(seed, 'runner', 'new.txt'), 'x\n');
+  git(seed, 'add', '.'); git(seed, 'commit', '-q', '-m', 'two'); git(seed, 'push', '-q', 'origin', 'main');
+  const head = git(seed, 'rev-parse', 'HEAD');
+
+  const real = makeRun({ env: GIT_ENV });
+  const calls = [];
+  const run = (cmd, args, o) => { calls.push(cmd); return cmd === 'git' ? real(cmd, args, o) : Promise.resolve({ stdout: '', stderr: '' }); };
+  const u = new Updater({ run, runnerDir: join(box, 'runner') });
+  const v = await u.check();
+  assert.equal(v.commit, old);
+  const res = await u.apply({ from: v.commit });
+  assert.equal(res.ok, true, res.error);
+  assert.equal(res.changed, true);
+  assert.equal(res.to, head);
+  assert.equal(res.commits, 1);
+  assert.equal(git(box, 'rev-parse', 'HEAD'), head);
+  assert.ok(calls.includes('npm'));
+
+  // A tracked edit: refused by the real `git status`.
+  writeFileSync(join(box, 'runner', 'package.json'), '{"x":1}\n');
+  await assert.rejects(u.check(), /uncommitted changes \(runner\/package\.json\)/);
+  git(box, 'checkout', '--', '.');
+  // An untracked file does not count as dirty.
+  writeFileSync(join(box, 'runner', 'runner.log'), 'log\n');
+  assert.equal((await u.check()).dirty, false);
+
+  // A local commit the origin does not have, and an origin that moved on: not a fast-forward.
+  git(box, 'config', 'user.name', 'Test'); git(box, 'config', 'user.email', 'test@example.invalid');
+  writeFileSync(join(box, 'runner', 'local.txt'), 'l\n');
+  git(box, 'add', 'runner/local.txt'); git(box, 'commit', '-q', '-m', 'local');
+  writeFileSync(join(seed, 'runner', 'three.txt'), '3\n');
+  git(seed, 'add', '.'); git(seed, 'commit', '-q', '-m', 'three'); git(seed, 'push', '-q', 'origin', 'main');
+  const mine = git(box, 'rev-parse', 'HEAD');
+  const div = await u.apply({ from: mine });
+  assert.equal(div.ok, false);
+  assert.equal(div.changed, false);
+  assert.match(div.error, /not a fast-forward/);
+  assert.equal(git(box, 'rev-parse', 'HEAD'), mine, 'nothing moved');
+});
