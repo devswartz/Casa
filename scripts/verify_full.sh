@@ -79,7 +79,16 @@ chk "manifest"                             200 "$(code $API/app.webmanifest)"
 # outranks the UA's [hidden] rule. Without this line `el.hidden = true` does
 # nothing and the boot overlay sits on top of a working app.
 chk "[hidden] override is present"         1   "$(curl -s $API/assets/styles.css | grep -c '^\[hidden\]{display:none!important}')"
-chk "index busts the asset cache"          2   "$(curl -s $API/ | grep -cE '/assets/[a-z.]+\?v=')"
+# Every stylesheet and script index.html names must carry the stamp. Counted
+# as "unstamped = 0" plus a floor, rather than an exact total, because the
+# total changes whenever a page brings its own stylesheet (desktop.css did).
+chk "index busts the asset cache"          0   "$(curl -s $API/ | grep -E '(href|src)="/assets/[a-z.]+(\?|")' | grep -vc '?v=')"
+chk "index links its stamped assets"       yes "$([ "$(curl -s $API/ | grep -cE '/assets/[a-z.]+\?v=')" -ge 3 ] && echo yes || echo no)"
+# The installable app. The worker is registered as /sw.js?v=<the same hash>, so
+# a deploy that did not stamp shell.js would leave installed copies on old code.
+chk "service worker"                       200 "$(code $API/sw.js)"
+chk "offline page"                         200 "$(code $API/offline.html)"
+chk "the worker URL carries the asset hash" yes "$(V=$(curl -s $API/ | grep -oE 'app\.js\?v=[0-9a-f]+' | cut -d= -f2); curl -s "$API/assets/shell.js?v=$V" | grep -qE "sw\.js\?v=$V" && echo yes || echo no)"
 # The version is a hash of the assets, stamped at build time. It used to be a
 # number bumped by hand, and the live camera view shipped behind a stale one —
 # Cloudflare hands browsers max-age=14400 whatever the origin says, so a
@@ -485,7 +494,7 @@ print('store:', d.get('points'), 'points,', d.get('visits'), 'visits, backfilled
 # not. Adding checks never breaks this; losing them always does. Raise the
 # floor when a section is merged in — and if someone forgets, the run still
 # passes rather than blocking on a stale constant.
-CHECKS_EXPECTED=104
+CHECKS_EXPECTED=108
 TOTAL=$((PASS + FAIL))
 
 echo

@@ -67,12 +67,21 @@ COPY web ./web
 # reviewer loads, which makes them the worst place in the app to serve a
 # stale file from. Anything else referenced from an HTML file must be added
 # here and live under web/assets/, or it is in that same position.
-RUN V=$(find web/assets -type f \( -name '*.js' -o -name '*.css' \) | sort | xargs cat | md5sum | cut -c1-8) \
+#
+# The service worker and its offline page are in the hash too, and the worker
+# is registered as `/sw.js?v=<hash>` (web/assets/shell.js): its cache is named
+# after that version and `activate` drops every other one, so a deploy is
+# what invalidates the installed app's cache. The last check below fails the
+# build if that URL ever stops being stamped.
+RUN V=$(find web/assets web/sw.js web/offline.html -type f \( -name '*.js' -o -name '*.css' -o -name '*.html' \) | sort | xargs cat | md5sum | cut -c1-8) \
  && sed -i "s/?v=[0-9a-f]\+/?v=$V/g" web/index.html web/privacy.html web/support.html web/assets/*.js \
  && echo "asset version: $V" \
  && grep -q "legal.css?v=$V" web/privacy.html \
  && grep -q "legal.css?v=$V" web/support.html \
- && echo "legal.css stamped on both Apple-facing pages"
+ && echo "legal.css stamped on both Apple-facing pages" \
+ && grep -q "sw.js?v=$V" web/assets/shell.js \
+ && grep -q "desktop.css?v=$V" web/index.html \
+ && echo "service worker and desktop stylesheet stamped"
 USER node
 EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \

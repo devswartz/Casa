@@ -6,6 +6,7 @@
  * it renders whatever /api/v1/rooms returns, so the curated list and the
  * policy decide what exists, never this file.
  */
+import './shell.js?v=22';   // desktop sidebar furniture, keyboard, service worker — see shell.js
 import { hueOf, svg } from './icons.js?v=22';
 import { labDetailHtml, labOverviewHtml } from './lab-view.js?v=22';
 import { cameraDetailHtml, camerasHtml, liveHtml, olderHtml, playerHtml } from './cameras-view.js?v=22';
