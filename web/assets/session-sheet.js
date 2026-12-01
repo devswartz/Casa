@@ -19,7 +19,22 @@ export function modelWord(s, ov) {
   const ms = runnerOf(ov, s?.runner)?.models || [];
   const hit = ms.find((m) => m.value === s?.model);
   if (hit?.label) return hit.label;
-  return s?.model ? String(s.model).replace(/^claude-/, '') : 'Default model';
+  return s?.model ? prettyModel(s.model) : 'Default model';
+}
+
+/** "claude-sonnet-5-5" -> "Sonnet 5.5"; anything unrecognised loses only its vendor prefix. */
+export function prettyModel(id) {
+  const t = String(id).replace(/^claude-/, '');
+  const m = /^([a-z]+)-(\d+)(?:-(\d+))?(?:[-@].*)?$/.exec(t);
+  return m ? `${m[1][0].toUpperCase()}${m[1].slice(1)} ${m[2]}${m[3] ? `.${m[3]}` : ''}` : t;
+}
+
+/** The runner option a full model id belongs to: an exact value, else its family alias ("sonnet"). */
+export function modelOption(models, id) {
+  if (!id) return '';
+  if (models.some((m) => m.value === id)) return id;
+  const fam = /^(?:claude-)?([a-z]+)-\d/.exec(String(id))?.[1];
+  return fam && models.some((m) => m.value === fam) ? fam : id;
 }
 
 /**
@@ -72,9 +87,9 @@ export function sessionSheetHtml({ s = null, ov = null, online = true, meter = n
   const manager = s.role === 'manager' && !s.parent_id;
   const worker = !!s.parent_id;
   const models = (r?.models || []).filter((m) => m.value !== 'default');
-  const curModel = s.model || '';
+  const curModel = modelOption(models, s.model || '');
   const modelOpts = models.length ? models.map((m) => [m.value, m.label]) : [['', modelWord(s, ov)]];
-  if (curModel && !models.some((m) => m.value === curModel)) modelOpts.unshift([curModel, modelWord(s, ov)]);
+  if (curModel && !models.some((m) => m.value === curModel)) modelOpts.unshift([curModel, prettyModel(curModel)]);
   const acct = s.account || r?.account;
   const kind = manager ? 'Manager' : worker ? 'Worker' : 'Session';
   const usage = accountUsageLine(s, ov);

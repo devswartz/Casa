@@ -80,9 +80,9 @@ test('composerHtml carries the chips above the input', () => {
   assert.doesNotMatch(c, /cl-meter|cl-limit/);
 });
 
-test('modelWord: the runner label, else the id without the vendor prefix', () => {
+test('modelWord: the runner label, else the id as a person says it', () => {
   assert.equal(modelWord(MGR, OV), 'Sonnet');
-  assert.equal(modelWord({ runner: 'wp', model: 'claude-opus-5-5' }, OV), 'opus-5-5');
+  assert.equal(modelWord({ runner: 'wp', model: 'claude-opus-5-5' }, OV), 'Opus 5.5');
   assert.equal(modelWord({ runner: 'wp' }, OV), 'Default model');
 });
 
