@@ -224,8 +224,10 @@ export class Runner {
         const msgs = await this.o.sdk.getSessionMessages(a.id, a.cwd ? { dir: a.cwd } : undefined);
         const events = [];
         for (const m of msgs.slice(-600)) events.push(...await normalizeStored(m));
-        const [cls] = classify([{ sessionId: a.id, lastModified: a.last ?? 0 }], await liveRegistry(this.configDir), new Set());
-        return { events: events.slice(-400), live: cls?.live ?? false, why: cls?.why ?? null };
+        // Same evidence as a take-over: the registry AND the transcript's mtime
+        // (fetched here; casa does not know it), so "watch only" is accurate.
+        const cls = await this.liveness(a.id, a.cwd);
+        return { events: events.slice(-400), live: cls?.live ?? true, why: cls?.why ?? null };
       }
       case 'takeover_check': { await this.assertNotLive(a.id); return { ok: true }; }
       default: throw new Error(`unknown op ${op}`);
@@ -234,10 +236,15 @@ export class Runner {
 
   /** Fresh evidence every time: the registry, and the transcript's own mtime. */
   async assertNotLive(id) {
+    const cls = await this.liveness(id);
+    if (cls?.live) throw new Error(`refused: that session may still be live elsewhere (${cls.why})`);
+  }
+
+  async liveness(id, dir) {
     const reg = await liveRegistry(this.configDir);
     let last = Date.now();   // unknown mtime counts as recent: fail closed
-    try { const info = await this.o.sdk.getSessionInfo?.(id); if (typeof info?.lastModified === 'number') last = info.lastModified; } catch { /* keep fail-closed */ }
+    try { const info = await this.o.sdk.getSessionInfo?.(id, dir ? { dir } : undefined); if (typeof info?.lastModified === 'number') last = info.lastModified; } catch { /* keep fail-closed */ }
     const [cls] = classify([{ sessionId: id, lastModified: last }], reg, new Set());
-    if (cls?.live) throw new Error(`refused: that session may still be live elsewhere (${cls.why})`);
+    return cls;
   }
 }

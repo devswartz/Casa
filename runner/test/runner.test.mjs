@@ -178,3 +178,21 @@ test('take-over is refused for a session the registry says is running', async ()
   const { req: req2 } = makeRunner(sdk);
   assert.equal((await req2('takeover_check', { id: 'quiet-and-dead' })).ok, true);
 });
+
+test('reading an external session reports live from the transcript\'s mtime, which casa does not know', async () => {
+  const fresh = fakeSdk();
+  fresh.getSessionMessages = async () => [{ type: 'user', message: { content: 'hello' } }];
+  const asked = [];
+  fresh.getSessionInfo = async (id, o) => { asked.push(o?.dir); return { lastModified: Date.now() - 20_000 }; };
+  const a = (await makeRunner(fresh).req('external_read', { id: 'written-just-now', cwd: '/home/x' })).data;
+  assert.equal(a.live, true, 'written 20 s ago: watch only');
+  assert.match(a.why, /last 2 minutes/);
+  assert.deepEqual(asked, ['/home/x'], 'looked up in the session\'s own directory');
+  assert.deepEqual(a.events.map((e) => e.k), ['user']);
+
+  const quiet = fakeSdk();
+  quiet.getSessionInfo = async () => ({ lastModified: Date.now() - 3600_000 });
+  assert.equal((await makeRunner(quiet).req('external_read', { id: 'quiet' })).data.live, false, 'an hour quiet, no pid: resumable');
+  // Unknown mtime fails closed, exactly like a take-over.
+  assert.equal((await makeRunner(fakeSdk()).req('external_read', { id: 'unknown' })).data.live, true);
+});
