@@ -234,7 +234,11 @@ export class Runner {
 
   // ------------------------------------------------------------ frames ---
   emitFor(sid) {
-    return (e) => this.o.link.sendDurable({ type: 'ev', id: randomUUID(), sid, ts: Date.now(), e });
+    return (e) => {
+      // Text from a manager answers Devon (team.mjs replied / reply_first).
+      if (e?.k === 'text' && String(e.text ?? '').trim()) this.team?.replied(sid);
+      this.o.link.sendDurable({ type: 'ev', id: randomUUID(), sid, ts: Date.now(), e });
+    };
   }
 
   upload(sid) {

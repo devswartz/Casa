@@ -193,6 +193,7 @@ export class Team {
     this.asks = new Map();        // qid -> { qid, sid, tool, input, text, resolve, kind, at }
     this.inbox = new Map();       // manager sid -> [item]
     this.waiters = new Map();     // manager sid -> { check, resolve, timer }
+    this.devonOwed = new Map();   // manager sid -> when Devon wrote, until the manager writes text back
     this.wakeTimers = new Map();
     this.timers = new Map();      // worker sid -> time-budget timer
     this.notices = new Map();     // manager sid -> [text]  (setting changes, delivered on its next input)
@@ -574,6 +575,11 @@ export class Team {
    * the wait (up to waitMaxSec later).
    */
   userArrived(sid) {
+    // He is owed a reply until the manager writes text (replied()); until then
+    // wait_for_workers refuses (2026-12-01: a manager told "reply first" went
+    // straight back into an hour-long wait without a word, twice).
+    if (!this.devonOwed) this.devonOwed = new Map();
+    if (this.get(sid) && !this.get(sid).parent) this.devonOwed.set(sid, this.now());
     const w = this.waiters.get(sid);
     if (!w) return false;
     this.waiters.delete(sid);
@@ -581,6 +587,9 @@ export class Team {
     w.resolve('message_from_devon');
     return true;
   }
+
+  /** The manager wrote text: whatever Devon was owed has been answered. */
+  replied(sid) { this.devonOwed?.delete(sid); }
 
   releaseAsks(n, message) {
     for (const a of this.asksOf(n.sid)) {
@@ -914,6 +923,9 @@ export class Team {
           const unread = new Set((this.inbox.get(n.sid) ?? []).map((i) => i.sid));
           const targets = ids?.length ? ids.map(pick) : this.children(n.sid).filter((c) => ACTIVE.has(c.state) || unread.has(c.sid));
           if (!targets.length) return updates({ workers: [], note: 'no active workers' });
+          if (this.devonOwed?.has(n.sid)) {
+            return updates({ result: 'reply_first', devon: 'Devon wrote to you and has had no reply. Write your reply to him now, as plain text in this turn (one or two lines is enough), then call wait_for_workers again if you still need to. This wait did not start.', workers: targets.map((t) => this.describe(t)) });
+          }
           const set = new Set(targets.map((t) => t.sid));
           const pending = () => (this.inbox.get(n.sid) ?? []).filter((i) => set.has(i.sid));
           const check = () => mode === 'all'

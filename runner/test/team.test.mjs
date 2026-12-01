@@ -806,3 +806,29 @@ test('the retired mark persists across a runner restart', async () => {
   await new Promise((r) => setTimeout(r, 30));
   assert.deepEqual(launched, []);
 });
+
+test('reply first: after Devon writes, wait_for_workers refuses until the manager has written text back', async () => {
+  const h = setup();
+  await h.startManager();
+  const w = await h.call(MGR, 'start_worker', { task: 'hang', scope: { paths: ['r'] } });
+  assert.equal(w.error, null);
+  // Devon writes (the runner's send op calls userArrived), and no text has come back yet.
+  h.team().userArrived(MGR);
+  // The observed failure: the manager goes straight into a wait without a word.
+  const t0 = Date.now();
+  const again = await h.call(MGR, 'wait_for_workers', { mode: 'all', timeout_sec: 1800 });
+  assert.equal(again.data.result, 'reply_first');
+  assert.match(again.data.devon, /Write your reply to him now/);
+  assert.ok(Date.now() - t0 < 1500, 'refused at once; no wait started');
+  assert.equal(h.team().waiters.size, 0);
+  // It writes to Devon (a text event from its session): the next wait is allowed.
+  h.r.emitFor(MGR)({ k: 'text', text: 'Still on the display bring-up; about 10 more minutes.' });
+  assert.equal(h.team().devonOwed.has(MGR), false);
+  const later = await h.call(MGR, 'wait_for_workers', { mode: 'all', timeout_sec: 5 });
+  assert.notEqual(later.data.result, 'reply_first');
+  // A worker's own text never counts as answering Devon, and a worker is never owed.
+  h.team().userArrived(MGR);
+  h.r.emitFor('someone-else')({ k: 'text', text: 'not the manager' });
+  assert.equal(h.team().devonOwed.has(MGR), true);
+  for (const s of h.r.sessions.values()) s.close();
+});
