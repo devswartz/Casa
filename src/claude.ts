@@ -642,11 +642,9 @@ export class ClaudeHub {
       this.store.db.prepare('UPDATE claude_sessions SET parent_id = ? WHERE parent_id = ?').run(sid, old.id);
       this.store.db.prepare('UPDATE claude_sessions SET root_id = ? WHERE root_id = ? AND id != ?').run(sid, old.id, old.id);
       this.store.update(old.id, { rotated_to: sid });
-      const h = this.useStore.addHandoff(old.id, 0, old.owner);
-      this.useStore.setHandoff(h, { state: 'started', new_id: sid });
-      this.ingest(this.store.get(old.id)!, null, now, { k: 'note', text: 'Rotated: the team continues in a fresh manager session', link: sid });
-      this.ingest(this.store.get(sid)!, null, now, { k: 'note', text: `Continued from “${old.title}”`, link: old.id });
-      this.broadcastOverview();
+      // Recorded and linked exactly as a Fresh start is (one helper, one
+      // handoffs table), so the coming Hand off procedure replaces both at once.
+      this.linkHandoff(old, this.store.get(sid)!, this.useStore.addHandoff(old.id, 0, old.owner), 'Rotated: the team continues in a fresh manager session');
       return;
     }
     const parent = owned(f.parent);
@@ -1107,13 +1105,22 @@ export class ClaudeHub {
         runner: old.runner, project: old.project, model: old.model, mode: old.mode, owner: h.by,
         text: `Continuing: ${old.title}\n\nThis is a fresh session picking up from an earlier one (${old.id}). Its handoff:\n\n${handoff}`,
       });
-      this.useStore.setHandoff(h.id, { state: 'started', new_id: fresh.id });
-      this.ingest(this.store.get(old.id)!, null, Date.now(), { k: 'note', text: 'Fresh start: continued in a new session', link: fresh.id });
-      this.ingest(this.store.get(fresh.id)!, null, Date.now(), { k: 'note', text: `Continued from “${old.title}”`, link: old.id });
-      this.broadcastOverview();
+      this.linkHandoff(old, fresh, h.id, 'Fresh start: continued in a new session');
     } catch (err) {
       fail(`the new session did not start: ${(err as Error).message}`);
     }
+  }
+
+  /**
+   * A session continued in another: the handoff row is marked started and
+   * both logs link to each other. The ONE place Fresh start and a manager's
+   * rotation record a hand-over (the Hand off procedure will replace this).
+   */
+  linkHandoff(old: SessionRow, fresh: SessionRow, handoffId: number, note: string): void {
+    this.useStore.setHandoff(handoffId, { state: 'started', new_id: fresh.id });
+    this.ingest(this.store.get(old.id)!, null, Date.now(), { k: 'note', text: note, link: fresh.id });
+    this.ingest(this.store.get(fresh.id)!, null, Date.now(), { k: 'note', text: `Continued from “${old.title}”`, link: old.id });
+    this.broadcastOverview();
   }
 
   async answer(row: SessionRow, rid: string, a: Record<string, unknown>): Promise<void> {

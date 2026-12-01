@@ -665,6 +665,15 @@ export class Team {
   }
 
   // -------------------------------------------------------- self-care ---
+  /**
+   * THE hand-over for a manager, and the only one: rotate_self calls this and
+   * nothing else, so the coming Hand off procedure (memory
+   * project_casa_handoff_procedure.md) swaps this one function. casa records
+   * it through the same handoffs table and links as its Fresh start (casa's
+   * Fresh start on a manager just asks the manager to call rotate_self).
+   */
+  handOver(caller, handoff) { return this.rotate(caller, handoff); }
+
   rotate(caller, handoff) {
     if (caller.parent) throw new Error('only the top manager rotates; a sub-manager reports and is replaced by its manager');
     const text = String(handoff ?? '').trim();
@@ -828,7 +837,7 @@ export class Team {
       tools.push(sdk.tool('rotate_self', 'Hand over to a fresh manager session (your workers carry over), to keep context small. Write a COMPLETE handoff: goal, decisions, every worker\'s state, next steps. End your turn right after.',
         { handoff: z.string() },
         wrap(async ({ handoff }) => {
-          const r = this.rotate(self(), handoff);
+          const r = this.handOver(self(), handoff);
           return `Rotating: a new manager session (${r.new_manager}) starts from your handoff when this turn ends. End your turn now with one short line for Devon.`;
         }),
       ));
