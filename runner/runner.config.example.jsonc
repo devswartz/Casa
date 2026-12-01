@@ -35,6 +35,11 @@
     { "name": "thymble", "path": "/home/agent/thymble" }
   ],
 
+  // Permission mode for NEW sessions on this machine. Unset = casa's
+  // CASA_CLAUDE_DEFAULT_MODE (itself bypassPermissions). The phone's picker
+  // still sets any one session to Ask or Plan.
+  // "defaultMode": "bypassPermissions",
+
   // Close a session's process after this long idle (it stays resumable).
   "idleMinutes": 20,
   // Largest file show_user or a phone upload may move.

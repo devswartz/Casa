@@ -219,6 +219,13 @@ export const env = {
    * refusal in src/claude.ts keeps the whole surface off the public instance.
    */
   claudeRunners: process.env.CASA_CLAUDE_RUNNERS ?? '',
+  /*
+   * Permission mode for NEW phone sessions: full access, the same as this
+   * box's own Claude Code (Devon, 2026-12-01: "it should be assumed claude
+   * has basic permissions like this"). A runner's own `defaultMode` overrides
+   * it for that machine; the per-session picker still chooses Ask or Plan.
+   */
+  claudeDefaultMode: process.env.CASA_CLAUDE_DEFAULT_MODE ?? 'bypassPermissions',
 
   // Assistant
   anthropicKey: process.env.ANTHROPIC_API_KEY ?? '',

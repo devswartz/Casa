@@ -76,7 +76,7 @@ export class RunnerSession {
     this.mode = o.mode;
     this.model = o.model || null;
     this.status = 'starting';
-    this.asks = new Map();          // rid -> { resolve, tool, input, suggestions, ask }
+    this.asks = new Map();          // rid -> { resolve, tool, input, ask }
     this.queue = [];                // pending user messages
     this.wake = null;               // resolves the input generator's wait
     this.closed = false;
@@ -277,12 +277,12 @@ export class RunnerSession {
     const ask = {
       k: 'ask', rid, tool: name, input: clipInput(input),
       title: opts.title ?? null, reason: opts.decisionReason ?? null,
-      blockedPath: opts.blockedPath ?? null, canAlways: Array.isArray(opts.suggestions) && opts.suggestions.length > 0,
+      blockedPath: opts.blockedPath ?? null,
       parent: opts.agentID ?? null,
       tool_use_id: opts.toolUseID ?? null,
     };
     return new Promise((resolveAsk) => {
-      this.asks.set(rid, { resolve: resolveAsk, tool: name, input, suggestions: opts.suggestions ?? [], ask });
+      this.asks.set(rid, { resolve: resolveAsk, tool: name, input, ask });
       this.o.emit(ask);
       this.setStatus('waiting');
       opts.signal?.addEventListener?.('abort', () => {
@@ -301,7 +301,10 @@ export class RunnerSession {
    * /api/v1/claude/sessions/:id/answer — a cookie-authenticated admin request
    * from the phone. No tool, and no message from another session, has a path
    * here; keep it that way when agent-to-agent messaging arrives.
-   *  { behavior: 'allow'|'deny', always?, message?, answers?, then_mode? }
+   *  { behavior: 'allow'|'deny', message?, answers?, then_mode? }
+   * There is no "always": the SDK's suggested rules are exact commands
+   * (`Bash(python3 -)`), so a session rule from them never matched the next,
+   * different command. Sessions default to bypassPermissions instead.
    * `answers` is AskUserQuestion's: question text -> chosen label(s).
    */
   answer(rid, a) {
@@ -314,16 +317,11 @@ export class RunnerSession {
       if (p.tool === 'AskUserQuestion' && a.answers && typeof a.answers === 'object') {
         result.updatedInput = { ...p.input, answers: a.answers };
       }
-      if (a.always && p.suggestions.length) {
-        // Session-scoped only. A phone tap must not write a rule into a
-        // settings file on disk that outlives the session.
-        result.updatedPermissions = p.suggestions.map((s) => ({ ...s, destination: 'session' }));
-      }
     } else {
       result = { behavior: 'deny', message: String(a.message || 'Devon declined this from his phone.').slice(0, 2000) };
     }
     p.resolve(result);
-    this.o.emit({ k: 'answered', rid, behavior: result.behavior, by: 'phone', always: !!a.always, message: a.behavior === 'allow' ? null : result.message, answers: a.answers ?? null });
+    this.o.emit({ k: 'answered', rid, behavior: result.behavior, by: 'phone', message: a.behavior === 'allow' ? null : result.message, answers: a.answers ?? null });
     if (a.behavior === 'allow' && a.then_mode && MODES.includes(a.then_mode)) this.setMode(a.then_mode).catch(() => {});
     if (!this.asks.size) this.setStatus('running');
     return true;

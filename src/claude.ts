@@ -110,6 +110,8 @@ export interface SessionRow {
   task: string | null; scope: string | null; branch: string | null; worktree: string | null;
   model_reason: string | null; budget: string | null; ask_deploy: number;
   team_state: string | null; team_wait: number; report: string | null; rotated_to: string | null;
+  /** 1 once Devon CHOSE this session's mode (picker, or a start that differs from the default). */
+  mode_pinned?: number;
 }
 
 export type TeamRole = 'manager' | 'worker' | 'deploy';
@@ -195,7 +197,7 @@ export class ClaudeStore {
     `);
     // Migration: the team columns, added in place to an existing table.
     const have = new Set((this.db.prepare('PRAGMA table_info(claude_sessions)').all() as { name: string }[]).map((c) => c.name));
-    for (const [name, type] of TEAM_COLUMNS) if (!have.has(name)) this.db.exec(`ALTER TABLE claude_sessions ADD COLUMN ${name} ${type}`);
+    for (const [name, type] of [...TEAM_COLUMNS, ['mode_pinned', 'INTEGER NOT NULL DEFAULT 0'] as [string, string]]) if (!have.has(name)) this.db.exec(`ALTER TABLE claude_sessions ADD COLUMN ${name} ${type}`);
     this.db.exec('CREATE INDEX IF NOT EXISTS claude_sessions_root ON claude_sessions (root_id)');
   }
 
@@ -446,6 +448,8 @@ export interface RunnerHello {
   /** Feature flags the runner speaks (`team1` = manager/worker teams). */
   features?: string[];
   live?: { sid: string; status: Status; mode?: string; model?: string | null; asks?: Record<string, unknown>[] }[];
+  /** This machine's override of casa's default permission mode (runner config `defaultMode`). */
+  defaultMode?: string | null;
 }
 
 interface RunnerConn {
@@ -486,7 +490,7 @@ export class ClaudeHub {
   constructor(
     readonly store: ClaudeStore,
     readonly entries: RunnerEntry[],
-    readonly deps: { push: Push | null; audit: Audit | null; log: (m: string) => void; signingSecret: string; urlTtlSec?: number; tz?: string },
+    readonly deps: { push: Push | null; audit: Audit | null; log: (m: string) => void; signingSecret: string; urlTtlSec?: number; tz?: string; defaultMode?: string },
   ) {
     this.useStore = new UsageStore(store.db);
     this.use = new UsageService(this.useStore, {
@@ -700,8 +704,41 @@ export class ClaudeHub {
     // `features` lets a runner tell what this casa can store, so a newer
     // runner never sends a kind an older casa would silently drop.
     conn.ws.send(JSON.stringify({ type: 'welcome', features: FEATURES }));
+    this.adoptDefaultMode(conn.entry.id, h.live ?? []).catch((e) => this.deps.log(`claude: default mode not applied on ${conn.entry.id}: ${(e as Error).message}`));
     this.deps.log(`claude: runner ${h.runner} (${h.account} on ${h.machine}) connected${h.fault ? ` WITH A PREFLIGHT FAULT ${h.fault.code}` : ''}`);
     this.broadcastOverview();
+  }
+
+  /** The permission mode a new session on this runner gets unless Devon picks another. */
+  defaultModeFor(runnerId: string): Mode {
+    const ok = (m: unknown): m is Mode => typeof m === 'string' && (MODES as readonly string[]).includes(m);
+    const h = this.runners.get(runnerId)?.hello ?? this.lastHello.get(runnerId);
+    return ok(h?.defaultMode) ? h!.defaultMode as Mode : ok(this.deps.defaultMode) ? this.deps.defaultMode : 'bypassPermissions';
+  }
+
+  /**
+   * Sessions still on Ask only because Ask WAS the default move to today's
+   * default: in casa's index (it applies at their next resume) and, if the
+   * runner has the process, live. One Devon pinned is left alone, and so is
+   * every team member below the top (workers have their own fixed modes).
+   * Runs at each hello, so a changed default reaches every runner it covers.
+   */
+  async adoptDefaultMode(runnerId: string, live: NonNullable<RunnerHello['live']>): Promise<void> {
+    const to = this.defaultModeFor(runnerId);
+    if (to === 'default') return;
+    const liveIds = new Set(live.map((l) => l.sid));
+    const rows = this.store.db.prepare(`SELECT id FROM claude_sessions WHERE runner = ? AND mode = 'default'
+      AND mode_pinned = 0 AND parent_id IS NULL AND status != 'fault'`).all(runnerId) as { id: string }[];
+    for (const { id } of rows) {
+      if (liveIds.has(id)) {
+        try { await this.request(runnerId, 'mode', { sid: id, mode: to }); } catch (e) {
+          this.ingest(this.store.get(id)!, null, Date.now(), { k: 'note', level: 'error', text: `Could not switch to the new default permission mode: ${(e as Error).message}` });
+          continue;
+        }
+      } else this.ingest(this.store.get(id)!, null, Date.now(), { k: 'mode', mode: to });
+      this.ingest(this.store.get(id)!, null, Date.now(), { k: 'note', text: `Permissions: ${to === 'bypassPermissions' ? 'Bypass' : to}, the new default. Pick Ask in the header to be asked again.` });
+    }
+    if (rows.length) this.broadcastOverview();
   }
 
   /**
@@ -861,7 +898,7 @@ export class ClaudeHub {
         machine: h?.machine ?? null, platform: h?.platform ?? null, version: h?.version ?? null, sdk: h?.sdk ?? null,
         since: c?.since ?? null, last_seen: (this.lastHello.get(en.id)?.seen) ?? null,
         projects: h?.projects ?? [], models: h?.models ?? [], commands: h?.commands ?? [],
-        fault: h?.fault ?? null, features: h?.features ?? [],
+        fault: h?.fault ?? null, features: h?.features ?? [], default_mode: this.defaultModeFor(en.id),
         usage: this.usage.get(en.id) ?? null,
       };
     });
@@ -973,7 +1010,8 @@ export class ClaudeHub {
       const existing = this.store.activeManager(o.runner, project.name);
       if (existing) throw new ManagerExistsError(existing);
     }
-    const mode: Mode = o.mode && (MODES as readonly string[]).includes(o.mode) ? o.mode : 'default';
+    const def = this.defaultModeFor(o.runner);
+    const mode: Mode = o.mode && (MODES as readonly string[]).includes(o.mode) ? o.mode : def;
     const id = randomUUID();
     const now = Date.now();
     const title = titleFrom(o.text);
@@ -983,6 +1021,7 @@ export class ClaudeHub {
       fault: null, detail: null, tokens_in: 0, tokens_out: 0, origin: 'casa', api_key_source: null, archived: 0,
       ...(o.manager ? { role: 'manager' as const, root_id: id, ask_deploy: settings.ask_deploy ? 1 : 0, team_state: 'working' } : {}),
     });
+    if (mode !== def) this.store.update(id, { mode_pinned: 1 });
     try {
       const paths = await this.uploadFiles(o.runner, project.path, o.files ?? []);
       const { blocks, fids } = this.content(id, o.text, o.images ?? [], paths);

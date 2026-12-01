@@ -35,10 +35,33 @@ Sessions use the **real `~/.claude`**: `CLAUDE_CONFIG_DIR` is unset, and
 `settingSources` is `user`, `project` and `local`. So the guard hook,
 `CLAUDE.md` and skills apply to a phone session exactly as they do to one in
 tmux. The env token still wins over `~/.claude/.credentials.json`; the
-preflight gate checks `tokenSource` on every session. This box's
-`settings.json` defaults to `bypassPermissions`, so the runner always passes
-an explicit `permissionMode`, and the init gate verifies the mode that is
-actually in effect.
+preflight gate checks `tokenSource` on every session. The runner always
+passes an explicit `permissionMode`, and the init gate verifies the mode that
+is actually in effect.
+
+**Permission mode.** New sessions run in `bypassPermissions`, the same default
+as this box's own Claude Code (Devon, 2026-12-01: no approval prompts for
+ordinary tool use). That is casa's `CASA_CLAUDE_DEFAULT_MODE`, and a runner's
+config `defaultMode` overrides it for that machine. The per-session picker
+still sets a session to Ask, Accept edits or Plan, and a mode Devon picks is
+*pinned* (`mode_pinned`): a later change of the default never touches it. At
+each runner hello, casa moves that runner's unpinned top-level sessions still
+on `default` to the current default. It does this in its index, and live via a
+`mode` request if the runner holds the process. Each one gets a note saying so.
+
+Under bypass, only two things still reach the phone, both verified against the
+real SDK on 2026-12-01: `AskUserQuestion` (`canUseTool` still fires for it in
+bypass) and, in Plan mode, `ExitPlanMode`'s plan approval. **Bypass skips only
+the prompt.** The guard hook still runs and blocks (a bypass session's
+`grep -r` was refused by `guard.py`), and the billing gates are unchanged.
+Managers stay limited to their read-only built-ins plus orchestration (the
+`tools` option, whatever the mode), and workers are unchanged.
+
+There is no "Always allow" on an approval. It used to send the SDK's
+`suggestions` back as session rules, but those are exact-command rules
+(`Bash(touch /x/a.txt)`, `Bash(python3 -)`), so the next, different command
+asked again. They could also carry a `setMode` that silently changed the
+session's mode.
 
 ## Install on CT105
 

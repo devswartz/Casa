@@ -1896,7 +1896,7 @@ async function claudeAnswer(form, act) {
     });
     body = { rid, behavior: 'allow', answers };
   } else if (kind === 'plan' && msg && act !== 'allow' && act !== 'allow-edits') body = { rid, behavior: 'deny', message: msg };
-  else body = { rid, behavior: 'allow', always: act === 'allow-always', then_mode: act === 'allow-edits' ? 'acceptEdits' : undefined };
+  else body = { rid, behavior: 'allow', then_mode: act === 'allow-edits' ? 'acceptEdits' : undefined };
   form.querySelectorAll('button').forEach((b) => { b.disabled = true; });
   const r = await api(`/api/v1/claude/sessions/${CL.sid}/answer`, { method: 'POST', body: JSON.stringify(body) });
   if (!r.ok) {

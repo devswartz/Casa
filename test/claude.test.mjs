@@ -433,3 +433,72 @@ test('take-over over HTTP: re-checked on the runner, history copied in without s
   assert.equal(r.got.find((f) => f.op === 'send').args.takeover, true);
   r.ws.close(); await app.close(); close();
 });
+
+test('default permission mode: bypass unless Devon picks; a runner may override; pinned when chosen', async () => {
+  const h = await setup();
+  const r = await fakeRunner(h.url);
+  const a = await h.hub.start({ runner: 'ct105', project: 'proj', text: 'x', owner: 'devon' });
+  assert.equal(a.mode, 'bypassPermissions');
+  assert.equal(h.store.get(a.id).mode_pinned, 0);
+  assert.equal(r.got.find((f) => f.op === 'start' && f.args.sid === a.id).args.mode, 'bypassPermissions');
+  const b = await h.hub.start({ runner: 'ct105', project: 'proj', text: 'y', owner: 'devon', mode: 'default' });
+  assert.equal(b.mode, 'default');
+  assert.equal(h.store.get(b.id).mode_pinned, 1, 'Ask picked on purpose is pinned');
+  const c = await h.hub.start({ runner: 'ct105', project: 'proj', text: 'z', owner: 'devon', mode: 'bypassPermissions' });
+  assert.equal(h.store.get(c.id).mode_pinned, 0, 'picking the default is not a pin');
+  assert.equal(h.hub.overview().runners[0].default_mode, 'bypassPermissions');
+  r.ws.close();
+  await until(() => !h.hub.online('ct105'));
+  const r2 = await fakeRunner(h.url, { hello: { defaultMode: 'plan' } });
+  assert.equal(h.hub.defaultModeFor('ct105'), 'plan', "the runner's own config wins over casa's");
+  const d = await h.hub.start({ runner: 'ct105', project: 'proj', text: 'w', owner: 'devon' });
+  assert.equal(d.mode, 'plan');
+  r2.ws.close(); h.close();
+});
+
+test('existing sessions on the OLD default move to the new one at hello; pinned, workers and faults stay', async () => {
+  const h = await setup();
+  const now = Date.now();
+  const mk = (id, extra = {}) => h.store.create({ id, runner: 'ct105', account: 'personal', machine: 'T', project: 'proj', cwd: '/srv/proj',
+    title: id, status: 'done', mode: 'default', model: null, owner: 'devon', created_at: now, last_activity: now, fault: null, detail: null,
+    tokens_in: 0, tokens_out: 0, origin: 'casa', api_key_source: null, archived: 0, ...extra });
+  const OLD = '10000000-0000-4000-8000-000000000001', LIVE = '10000000-0000-4000-8000-000000000002';
+  const PIN = '10000000-0000-4000-8000-000000000003', WORKER = '10000000-0000-4000-8000-000000000004';
+  const FAULT = '10000000-0000-4000-8000-000000000005', OTHER = '10000000-0000-4000-8000-000000000006';
+  mk(OLD); mk(LIVE, { status: 'idle' }); mk(PIN); h.store.update(PIN, { mode_pinned: 1 });
+  mk(WORKER, { parent_id: OLD, root_id: OLD, role: 'worker' }); mk(FAULT, { status: 'fault' }); mk(OTHER, { runner: 'workpc' });
+  const r = await fakeRunner(h.url, { hello: { live: [{ sid: LIVE, status: 'idle', mode: 'default' }] } });
+  await until(() => h.store.get(OLD).mode === 'bypassPermissions' && r.got.some((f) => f.op === 'mode'));
+  const m = r.got.find((f) => f.op === 'mode');
+  assert.deepEqual([m.args.sid, m.args.mode], [LIVE, 'bypassPermissions'], 'the live process is switched now, not at its next resume');
+  r.ev(LIVE, { k: 'mode', mode: 'bypassPermissions' });
+  await until(() => h.store.get(LIVE).mode === 'bypassPermissions');
+  assert.equal(r.got.filter((f) => f.op === 'mode').length, 1, 'only the live one needs the runner');
+  assert.equal(h.store.get(PIN).mode, 'default', 'Devon chose Ask: left alone');
+  assert.equal(h.store.get(WORKER).mode, 'default', 'team members below the top are not touched');
+  assert.equal(h.store.get(FAULT).mode, 'default');
+  assert.equal(h.store.get(OTHER).mode, 'default', "another runner's sessions wait for that runner's hello");
+  assert.ok(h.store.events(OLD).some((x) => x.e.k === 'note' && /new default/.test(String(x.e.text))), 'the switch is visible in the session');
+  r.ws.close(); h.close();
+});
+
+test('the mode picker pins a session; "always" is no longer passed through', async () => {
+  const { default: Fastify } = await import('fastify');
+  const { registerClaudeRoutes } = await import('../dist/claude-routes.js');
+  const { hub, store, close, url } = await setup();
+  const r = await fakeRunner(url, { onReq: (f) => (f.op === 'mode' ? { live: true, mode: f.args.mode } : { ok: true }) });
+  const app = Fastify();
+  app.addHook('preHandler', async (req) => { req.principal = { user: 'devon', role: 'admin', device: 'test' }; });
+  registerClaudeRoutes(app, { hub, policy: { surfaces: { claude: { roles: ['admin'] } } }, audit: { log: () => {} }, signingSecret: 's3cret' });
+  const row = await hub.start({ runner: 'ct105', project: 'proj', text: 'x', owner: 'devon' });
+  assert.equal(store.get(row.id).mode_pinned, 0);
+  const res = await app.inject({ method: 'POST', url: `/api/v1/claude/sessions/${row.id}/mode`, payload: { mode: 'default' } });
+  assert.equal(res.statusCode, 200);
+  assert.equal(store.get(row.id).mode_pinned, 1);
+  r.ev(row.id, { k: 'ask', rid: 'rid-9', tool: 'AskUserQuestion', input: { questions: [] } });
+  await until(() => store.pendingRids(row.id).includes('rid-9'));
+  await app.inject({ method: 'POST', url: `/api/v1/claude/sessions/${row.id}/answer`, payload: { rid: 'rid-9', behavior: 'allow', always: true } });
+  const ans = r.got.find((f) => f.op === 'answer');
+  assert.equal(ans.args.answer.always, undefined);
+  r.ws.close(); await app.close(); close();
+});

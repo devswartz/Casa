@@ -229,7 +229,7 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
       } catch (err) { return fail(reply, err); }
     });
 
-  app.post<{ Params: { id: string }; Body: { rid?: string; behavior?: string; always?: boolean; message?: string; answers?: Record<string, string>; then_mode?: string } }>(
+  app.post<{ Params: { id: string }; Body: { rid?: string; behavior?: string; message?: string; answers?: Record<string, string>; then_mode?: string } }>(
     '/api/v1/claude/sessions/:id/answer', async (req, reply) => {
       const p = gate(req, reply);
       if (!p) return;
@@ -237,10 +237,10 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
       if (!row) return;
       const b = req.body ?? {};
       if (b.behavior !== 'allow' && b.behavior !== 'deny') return reply.code(400).send({ error: 'bad_behavior' });
-      log(p, req, row.id, { rid: b.rid, behavior: b.behavior, always: !!b.always });
+      log(p, req, row.id, { rid: b.rid, behavior: b.behavior });
       try {
         await hub!.answer(row, String(b.rid ?? ''), {
-          behavior: b.behavior, always: !!b.always, message: b.message ? String(b.message).slice(0, 2000) : undefined,
+          behavior: b.behavior, message: b.message ? String(b.message).slice(0, 2000) : undefined,
           answers: b.answers && typeof b.answers === 'object' ? b.answers : undefined,
           then_mode: b.then_mode && (MODES as readonly string[]).includes(b.then_mode) ? b.then_mode : undefined,
         });
@@ -273,6 +273,8 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
     const mode = String(req.body?.mode ?? '');
     if (!(MODES as readonly string[]).includes(mode)) return reply.code(400).send({ error: 'bad_mode' });
     log(p, req, row.id, { mode });
+    // Devon chose it: a later change of the default never overrides it.
+    hub!.store.update(row.id, { mode_pinned: 1 });
     try {
       const r = hub!.online(row.runner) ? await hub!.request<{ live: boolean; mode: Mode }>(row.runner, 'mode', { sid: row.id, mode }) : { live: false, mode };
       if (!r.live) hub!.ingest(row, null, Date.now(), { k: 'mode', mode });
@@ -414,7 +416,7 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
       const now = Date.now();
       hub!.store.create({
         id, runner, account: entry.account, machine: hello.machine ?? runner, project: project.name, cwd,
-        title: String(req.body?.title ?? 'Taken over').slice(0, 120), status: 'done', mode: 'default', model: null, owner: p.user,
+        title: String(req.body?.title ?? 'Taken over').slice(0, 120), status: 'done', mode: hub!.defaultModeFor(runner), model: null, owner: p.user,
         created_at: now, last_activity: now, fault: null, detail: null, tokens_in: 0, tokens_out: 0,
         origin: 'takeover', api_key_source: null, archived: 0,
       });

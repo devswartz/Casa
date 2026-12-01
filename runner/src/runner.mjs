@@ -94,11 +94,14 @@ export class Runner {
   launch(node, content, resume) {
     const prev = this.live(node.sid);
     if (prev) { prev.push(content); return prev; }
-    const mode = node.parent ? (node.role === 'manager' ? 'default' : 'bypassPermissions') : (MODES.includes(node.mode) ? node.mode : 'default');
+    const mode = node.parent ? (node.role === 'manager' ? 'default' : 'bypassPermissions') : (MODES.includes(node.mode) ? node.mode : this.fallbackMode());
     const s = this.newSession({ sid: node.sid, cwd: node.cwd, mode, model: node.model, title: resume ? undefined : node.title ?? undefined, resume });
     s.push(content);
     return s;
   }
+
+  /** Only if casa sent no valid mode: this machine's default, else casa's. */
+  fallbackMode() { return this.c.defaultMode ?? 'bypassPermissions'; }
 
   makeEnv() {
     return buildSdkEnv({
@@ -115,6 +118,7 @@ export class Runner {
       platform: process.platform, version: VERSION, sdk: this.o.sdkVersion ?? null,
       projects: this.c.projects, models: this.models, commands: this.commands,
       fault: this.fault,
+      defaultMode: this.c.defaultMode ?? null,
       usage: this.usage ?? null,
       features: this.team ? [...RUNNER_FEATURES] : [],
       live: [...this.sessions.values()].filter((s) => !s.closed).map((s) => ({
@@ -277,7 +281,7 @@ export class Runner {
             const p = this.c.projects.find((x) => withinProjects(a.cwd, [x]));
             await this.team.addManager({ sid: a.sid, project: p?.name ?? a.project ?? '', cwd: a.cwd, ...t });
           }
-          s = this.newSession({ sid: a.sid, cwd: a.cwd, mode: MODES.includes(a.mode) ? a.mode : 'default', model: a.model, resume: true });
+          s = this.newSession({ sid: a.sid, cwd: a.cwd, mode: MODES.includes(a.mode) ? a.mode : this.fallbackMode(), model: a.model, resume: true });
         } else if (t) this.team.setSettings(a.sid, t);
         // A setting Devon changed while the manager was busy rides his next message.
         const note = this.team?.takeNotices(a.sid);

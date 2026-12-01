@@ -7,6 +7,7 @@
  */
 import { readFileSync } from 'node:fs';
 import { isAbsolute, normalize, relative } from 'node:path';
+import { MODES } from './session.mjs';
 
 export function stripComments(text) {
   return String(text).split(/\r?\n/).filter((l) => !/^\s*\/\//.test(l)).join('\n');
@@ -26,6 +27,7 @@ export function parseConfig(text) {
     seen.add(p.name);
     return { name: String(p.name), path: normalize(p.path) };
   });
+  if (c.defaultMode != null && !MODES.includes(c.defaultMode)) throw new Error(`runner config: "defaultMode" must be one of ${MODES.join(', ')}`);
   if (c.worktreeRoot && !isAbsolute(String(c.worktreeRoot))) throw new Error('runner config: "worktreeRoot" must be absolute');
   return {
     runner: String(c.runner),
@@ -39,6 +41,9 @@ export function parseConfig(text) {
     idleMinutes: Number.isFinite(c.idleMinutes) ? c.idleMinutes : 20,
     maxFileMB: Number.isFinite(c.maxFileMB) ? c.maxFileMB : 25,
     uploadDir: c.uploadDir ? String(c.uploadDir) : '.casa-uploads',
+    // Overrides casa's own default permission mode (CASA_CLAUDE_DEFAULT_MODE,
+    // itself bypassPermissions) for NEW sessions on this machine. null = casa's.
+    defaultMode: c.defaultMode ?? null,
     extraEnv: c.extraEnv && typeof c.extraEnv === 'object' ? c.extraEnv : {},
     // The usage scanner (src/scanner.mjs): on unless turned off. Its offsets
     // persist beside the config file unless scanStateFile says otherwise.

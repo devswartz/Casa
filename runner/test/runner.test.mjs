@@ -57,6 +57,20 @@ test('config: JSONC comments, required fields, absolute project paths', () => {
   assert.equal(parseConfig(JSON.stringify({ ...base, projects: [{ name: 'p', path: '/p' }] })).idleMinutes, 20);
 });
 
+test('config: an optional per-machine defaultMode, validated, sent in the hello', () => {
+  const base = { runner: 'r', account: 'a', machine: 'm', casa: 'wss://x', secretFile: 's', tokenFile: 't', projects: [{ name: 'p', path: '/p' }] };
+  assert.equal(parseConfig(JSON.stringify(base)).defaultMode, null, 'unset = casa decides');
+  assert.equal(parseConfig(JSON.stringify({ ...base, defaultMode: 'default' })).defaultMode, 'default');
+  assert.throws(() => parseConfig(JSON.stringify({ ...base, defaultMode: 'yolo' })), /defaultMode/);
+  const { r } = makeRunner();
+  assert.equal(r.hello().defaultMode, null);
+  r.c = { ...r.c, defaultMode: 'plan' };
+  assert.equal(r.hello().defaultMode, 'plan');
+  assert.equal(r.fallbackMode(), 'plan');
+  r.c = { ...r.c, defaultMode: null };
+  assert.equal(r.fallbackMode(), 'bypassPermissions', 'with no valid mode from casa, never fall back to prompting');
+});
+
 test('the committed example config parses', () => {
   const ex = readFileSync(new URL('../runner.config.example.jsonc', import.meta.url), 'utf8');
   const c = parseConfig(ex);

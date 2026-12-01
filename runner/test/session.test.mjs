@@ -113,24 +113,24 @@ test('an approval waits, shows as waiting, and an allow reaches the tool', async
   const ask = h.events.find((e) => e.k === 'ask');
   assert.equal(ask.tool, 'Bash');
   assert.equal(ask.input.command, 'touch x');
-  assert.equal(ask.canAlways, true);
+  assert.equal(ask.canAlways, undefined, 'no "always" offer: the SDK suggests exact-command rules');
   assert.equal(h.s.status, 'waiting');
   assert.equal(h.s.pendingAsks().length, 1);
   // Nothing happens while the phone is away.
   await new Promise((r) => setTimeout(r, 50));
   assert.equal(h.s.status, 'waiting');
-  assert.equal(h.s.answer(ask.rid, { behavior: 'allow', always: true }), true);
+  assert.equal(h.s.answer(ask.rid, { behavior: 'allow' }), true);
   await h.until(() => h.events.some((e) => e.k === 'turn'));
   const res = h.events.find((e) => e.k === 'result');
   assert.match(res.text, /^answer:allow:/);
   const answered = h.events.find((e) => e.k === 'answered');
   assert.equal(answered.behavior, 'allow');
-  assert.equal(answered.always, true);
+  assert.equal(answered.always, undefined);
   assert.equal(h.s.answer(ask.rid, { behavior: 'allow' }), false, 'answering twice is refused');
   h.s.close();
 });
 
-test('"always" from the phone is SESSION-scoped, never written to a settings file', async () => {
+test('an allow never adds a permission rule, even if an old phone still sends "always"', async () => {
   let captured;
   const sdk = fakeSdk({ script: async function* (m, options) {
     const r = await options.canUseTool('Bash', { command: 'ls' }, { signal: new AbortController().signal, suggestions: [{ type: 'addRules', rules: [{ toolName: 'Bash' }], behavior: 'allow', destination: 'localSettings' }] });
@@ -142,7 +142,8 @@ test('"always" from the phone is SESSION-scoped, never written to a settings fil
   await h.until(() => h.events.some((e) => e.k === 'ask'));
   h.s.answer(h.events.find((e) => e.k === 'ask').rid, { behavior: 'allow', always: true });
   await h.until(() => captured);
-  assert.deepEqual(captured.updatedPermissions.map((p) => p.destination), ['session']);
+  assert.equal(captured.behavior, 'allow');
+  assert.equal(captured.updatedPermissions, undefined, 'the SDK suggestion (an exact-command rule, plus setMode) is not applied');
   h.s.close();
 });
 

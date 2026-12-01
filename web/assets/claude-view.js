@@ -359,7 +359,7 @@ export function askHtml(a) {
     ${a.reason ? `<p class="tdesc">${esc(a.reason)}</p>` : ''}
     ${askInputHtml(a)}
     <input class="cmsg" name="msg" placeholder="Or tell Claude what to do instead…" autocomplete="off">
-    <div class="cacts${a.canAlways ? ' three' : ''}"><button type="button" class="no" data-act="deny">Deny</button><button type="button" class="yes" data-act="allow">Allow</button>${a.canAlways ? '<button type="button" class="yes alt" data-act="allow-always">Always this session</button>' : ''}</div>
+    <div class="cacts"><button type="button" class="no" data-act="deny">Deny</button><button type="button" class="yes" data-act="allow">Allow</button></div>
   </form>`;
 }
 
@@ -662,7 +662,7 @@ export function newHtml(ov, form = {}) {
       ${teamToggle(r, project, ov, form)}
       <div class="cpair">
         <label>Model<select name="model"><option value="">Default</option>${(r.models || []).filter((m) => m.value !== 'default').map((m) => `<option value="${esc(m.value)}"${m.value === form.model ? ' selected' : ''}>${esc(m.label)}</option>`).join('')}</select></label>
-        <label>Permissions<select name="mode">${MODES.map(([k, l]) => `<option value="${k}"${k === (form.mode || 'default') ? ' selected' : ''}>${l}</option>`).join('')}</select></label>
+        <label>Permissions<select name="mode">${MODES.map(([k, l]) => `<option value="${k}"${k === (form.mode || r.default_mode || 'bypassPermissions') ? ' selected' : ''}>${l}</option>`).join('')}</select></label>
       </div>
       <p class="cfoot">${esc(machineName(r, ov))} · ${esc(r.account)} subscription</p>
     </form>`;

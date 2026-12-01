@@ -131,8 +131,7 @@ test('approval cards: a tool, a question with its options, a plan', () => {
   const tool = askHtml({ rid: 'r1', tool: 'Bash', input: { command: 'rm -rf build' }, canAlways: true });
   assert.match(tool, /data-act="deny"/);
   assert.match(tool, /data-act="allow"/);
-  assert.match(tool, /Always this session/);
-  assert.doesNotMatch(askHtml({ rid: 'r', tool: 'Bash', input: {} }), /allow-always/);
+  assert.doesNotMatch(tool, /allow-always|Always this session/, 'no "always": it never covered the next command');
   const q = askHtml({ rid: 'r2', tool: 'AskUserQuestion', input: { questions: [{ question: 'Which?', header: 'Pick', multiSelect: true, options: [{ label: 'A', description: 'first' }, { label: 'B', description: '' }] }] } });
   assert.match(q, /type="checkbox" name="q0" value="A"/);
   assert.match(q, /Something else/);

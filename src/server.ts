@@ -647,6 +647,7 @@ for (const prob of claudeRunners.problems) app.log.error(`CASA_CLAUDE_RUNNERS: $
 const claude = claudeAvailableFor((k) => (k === 'CASA_FIXTURE_FILE' ? env.fixtureFile : k === 'CASA_CLAUDE_RUNNERS' ? env.claudeRunners : undefined))
   ? new ClaudeHub(new ClaudeStore(env.dataDir), claudeRunners.entries, {
       push, audit, log: (m) => app.log.info(m), signingSecret: env.signingSecret, urlTtlSec: env.assetUrlTtlSec, tz: env.tz,
+      defaultMode: env.claudeDefaultMode,
     })
   : null;
 if (claude) app.log.info(`claude: ${claudeRunners.entries.length} runner(s) configured: ${claudeRunners.entries.map((e) => `${e.id}/${e.account}`).join(', ')}`);
