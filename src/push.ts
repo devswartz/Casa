@@ -49,6 +49,11 @@ export class Push {
       .map((r) => (r as { token: string }).token);
   }
 
+  /** Drop a token APNs says is dead (BadDeviceToken / Unregistered). */
+  forget(token: string): boolean {
+    return this.db.prepare('DELETE FROM devices WHERE token = ?').run(token).changes > 0;
+  }
+
   private async providerToken(): Promise<string> {
     const now = Math.floor(Date.now() / 1000);
     if (this.tokenCache && this.tokenCache.exp > now + 60) return this.tokenCache.jwt;

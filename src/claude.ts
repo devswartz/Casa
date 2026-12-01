@@ -506,7 +506,7 @@ export class ClaudeHub {
   readonly runners = new Map<string, RunnerConn>();
   readonly rejected: { at: number; claimed: string | null; reason: string; ip: string }[] = [];
   readonly phones = new Set<Phone>();
-  readonly pushStats = { sent: 0, failed: 0, last_error: null as string | null };
+  readonly pushStats = { sent: 0, failed: 0, pruned: 0, last_error: null as string | null };
   private lastHello = new Map<string, RunnerHello & { seen: number }>();
   /** Latest usage per runner (= per account). Survives the runner going offline. */
   readonly usage = new Map<string, Usage>();
@@ -996,7 +996,18 @@ export class ClaudeHub {
     for (const token of push.devicesFor(row.owner)) {
       try {
         const r = await push.send(token, payload);
-        if (r.status >= 400) { this.pushStats.failed += 1; this.pushStats.last_error = `APNs ${r.status}: ${r.body.slice(0, 120)}`; } else this.pushStats.sent += 1;
+        if (r.status < 400) { this.pushStats.sent += 1; this.pushStats.last_error = null; continue; }
+        let reason = '';
+        try { reason = String((JSON.parse(r.body) as { reason?: unknown }).reason ?? ''); } catch { /* not JSON */ }
+        // Only a token APNs calls dead is pruned; auth/topic/other errors stay visible.
+        if ((r.status === 400 && reason === 'BadDeviceToken') || r.status === 410) {
+          push.forget(token);
+          this.pushStats.pruned += 1;
+          this.deps.log(`push: pruned dead device token ${token.slice(0, 8)}… (APNs ${r.status} ${reason || 'Unregistered'})`);
+        } else {
+          this.pushStats.failed += 1;
+          this.pushStats.last_error = `APNs ${r.status} for token ${token.slice(0, 8)}… at ${new Date().toISOString()}: ${r.body.slice(0, 120)}`;
+        }
       } catch (err) {
         this.pushStats.failed += 1;
         this.pushStats.last_error = (err as Error).message.slice(0, 160);

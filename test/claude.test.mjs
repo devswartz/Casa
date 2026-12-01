@@ -506,3 +506,35 @@ test('the mode picker pins a session; "always" is no longer passed through', asy
   assert.equal(ans.args.answer.always, undefined);
   r.ws.close(); await app.close(); close();
 });
+
+// ---------------------------------------------------------- push pruning ---
+
+async function pushOutcome(results) {
+  const forgotten = [];
+  const push = { configured: () => true, devicesFor: () => Object.keys(results), forget: (t) => { forgotten.push(t); return true; }, send: async (t) => results[t] };
+  const hub = new ClaudeHub(new ClaudeStore(mkdtempSync(join(tmpdir(), 'casa-c-'))), [], { push, audit: null, log: () => {}, signingSecret: '' });
+  await hub.notify({ id: 'x', owner: 'devon', title: 't', role: null, parent_id: null, kind: 'session' }, 'done', {});
+  return { forgotten, stats: hub.pushStats };
+}
+
+test('push: BadDeviceToken is pruned and leaves no sticky error', async () => {
+  const { forgotten, stats } = await pushOutcome({ dead: { status: 400, body: '{"reason":"BadDeviceToken"}' }, good: { status: 200, body: '' } });
+  assert.deepEqual(forgotten, ['dead']);
+  assert.equal(stats.pruned, 1);
+  assert.equal(stats.failed, 0);
+  assert.equal(stats.last_error, null);
+});
+
+test('push: 410 Unregistered is pruned', async () => {
+  const { forgotten, stats } = await pushOutcome({ gone: { status: 410, body: '{"reason":"Unregistered"}' } });
+  assert.deepEqual(forgotten, ['gone']);
+  assert.equal(stats.pruned, 1);
+  assert.equal(stats.last_error, null);
+});
+
+test('push: 403 and TopicDisallowed are kept and stay visible', async () => {
+  const { forgotten, stats } = await pushOutcome({ a: { status: 403, body: '{"reason":"InvalidProviderToken"}' }, b: { status: 400, body: '{"reason":"TopicDisallowed"}' } });
+  assert.deepEqual(forgotten, []);
+  assert.equal(stats.failed, 2);
+  assert.match(stats.last_error, /TopicDisallowed/);
+});
