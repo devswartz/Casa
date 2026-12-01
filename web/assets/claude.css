@@ -441,3 +441,14 @@ pre.code{margin:6px 0;padding:9px 10px;border-radius:10px;background:rgba(0,0,0,
 .hmoved{font-size:12px;color:var(--mute)}
 .hunarch{flex:none;font:inherit;font-size:12px;font-weight:650;color:hsl(18 80% 72%);cursor:pointer}
 .hgrp{margin:14px 2px 6px;font-size:12px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;color:var(--mute)}
+
+.cthumbs{display:flex;gap:6px;align-items:center;margin:0 0 7px;overflow-x:auto;padding:4px 4px 0 0}
+.cthumb{position:relative;flex:none;width:56px;height:56px}
+.cthumb img{width:56px;height:56px;border-radius:10px;object-fit:cover;display:block}
+.cthumb.busy{display:grid;place-items:center;border-radius:10px;background:rgba(255,255,255,.08);color:var(--ink-2)}
+.cthumb .cx{position:absolute;top:-5px;right:-5px;width:22px;height:22px;border-radius:50%;display:grid;place-items:center;
+  background:rgba(20,24,30,.92);color:#fff;box-shadow:0 0 0 1px rgba(255,255,255,.3);cursor:pointer;padding:0}
+.cthumb .cx svg{width:13px;height:13px}
+.cthumbn{flex:none;font-size:12px;color:var(--ink-2);margin-left:2px}
+.cnote.warn svg{color:hsl(38 95% 62%)}
+.cnote.warn{color:hsl(38 90% 78%)}

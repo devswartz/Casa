@@ -705,6 +705,24 @@ export function sessionHeadHtml(s, ov, online) {
     ${!online ? `<div class="cwarn">${esc(machineOf(ov, s.runner, s.machine))} is offline. The history is here; nothing can be sent until it is back.</div>` : ''}`;
 }
 
+export const MAX_IMAGES = 6;
+export const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+const HEIC_RE = /\.(heic|heif)$/i;
+const IMG_EXT_RE = /\.(png|jpe?g|webp|gif|heic|heif)$/i;
+
+/** What to do with one picked/pasted/dropped file: 'image' (re-encode to JPEG),
+ *  'gif' (sent as is), 'file' (any other attachment) or {error} (say why). */
+export function attachVerdict(f, imagesSoFar = 0) {
+  const type = f.type || '';
+  const isImg = /^image\//.test(type) || (!type && IMG_EXT_RE.test(f.name || ''));
+  if (!isImg) return 'file';
+  if (imagesSoFar >= MAX_IMAGES) return { error: `Only ${MAX_IMAGES} images per message; skipped ${f.name || 'an image'}.` };
+  if (type === 'image/gif') return f.size > 4.5e6 ? { error: `${f.name || 'That GIF'} is over 4.5 MB, so it was not attached.` } : 'gif';
+  if (/^image\/(png|jpeg|webp|heic|heif)$/.test(type) || (!type && IMG_EXT_RE.test(f.name || ''))) return 'image';
+  return { error: `${f.name || 'That image'} is a ${type.replace('image/', '').toUpperCase()} image, which Claude cannot read. Use PNG, JPEG, WebP or GIF.` };
+}
+export const isHeic = (f) => /^image\/hei[cf]$/.test(f.type || '') || HEIC_RE.test(f.name || '');
+
 /**
  * `notice`: one quiet line above the input (a terminal session about to be
  * continued). `lock`: the input is off, and this line says why (watch-only).
@@ -712,12 +730,17 @@ export function sessionHeadHtml(s, ov, online) {
 export function composerHtml({ online, status, draft = {}, commands = [], slash = null, notice = null, lock = null } = {}) {
   const busy = ['running', 'starting', 'waiting'].includes(status);
   const blocked = !online || status === 'fault' || !!lock;
-  const chips = [...(draft.images || []).map((im, n) => `<span class="chipf img" data-rm-img="${n}"><img src="${esc(im.preview)}" alt="">${svg('close')}</span>`),
-    ...(draft.files || []).map((f, n) => `<span class="chipf" data-rm-file="${n}">${svg('attach_file')}${esc(f.name)}${svg('close')}</span>`)].join('');
+  const imgs = draft.images || [];
+  const strip = imgs.length || draft.busy
+    ? `<div class="cthumbs" aria-label="Pending images">${imgs.map((im, n) => `<span class="cthumb" data-rm-img="${n}"><img src="${esc(im.preview)}" alt="Image ${n + 1}"><button type="button" class="cx" aria-label="Remove image ${n + 1}">${svg('close')}</button></span>`).join('')}${draft.busy ? '<span class="cthumb busy" aria-label="Reading image">…</span>' : ''}<span class="cthumbn">${imgs.length}/${MAX_IMAGES}</span></div>`
+    : '';
+  const chips = (draft.files || []).map((f, n) => `<span class="chipf" data-rm-file="${n}">${svg('attach_file')}${esc(f.name)}${svg('close')}</span>`).join('');
   const menu = slash != null ? commands.filter((c) => c.name.toLowerCase().startsWith(slash.toLowerCase())).slice(0, 8) : [];
   return `<div class="ccomp${blocked ? ' off' : ''}">
     ${menu.length ? `<div class="cslash">${menu.map((c) => `<button type="button" data-cmd="${esc(c.name)}"><b>/${esc(c.name)}</b><s>${esc(c.description)}</s></button>`).join('')}</div>` : ''}
     ${lock ? `<p class="cnote lock">${svg('visibility')}<span>${esc(lock)}</span></p>` : notice ? `<p class="cnote">${svg('terminal')}<span>${esc(notice)}</span></p>` : ''}
+    ${draft.note ? `<p class="cnote warn" role="alert">${svg('error')}<span>${esc(draft.note)}</span></p>` : ''}
+    ${strip}
     ${chips ? `<div class="cchipsrow">${chips}</div>` : ''}
     <div class="crowin">
       <label class="cattach${blocked ? ' off' : ''}">${svg('attach_file')}<input type="file" multiple data-attach${blocked ? ' disabled' : ''}></label>

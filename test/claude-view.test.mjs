@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import {
   LIVE_MS, applyFilter, askHtml, badge, bucketOf, buildLog, composerHtml, diffHtml, diffLines, extComposer, extHeadHtml, extState,
   extViewState, indicatorHtml, listHtml, logHtml, machineName, md, mediaHtml, mergeSessions, newHtml, popoverHtml, runnerState,
-  sessionHeadHtml, usageLine, whenLabel,
+  attachVerdict, isHeic, sessionHeadHtml, usageLine, whenLabel,
 } from '../web/assets/claude-view.js';
 
 const ev = (list) => list.map((e, i) => ({ seq: i + 1, ts: 0, e }));
@@ -347,4 +347,25 @@ test('the fault and offline states are loud, and the composer stands down', () =
   const slash = composerHtml({ online: true, status: 'idle', commands: [{ name: 'review', description: 'Review' }, { name: 'compact', description: 'c' }], slash: 'rev' });
   assert.match(slash, /\/review/);
   assert.doesNotMatch(slash, /\/compact/);
+});
+
+test('pending images: thumbnail strip with remove buttons, count and a visible rejection note', () => {
+  const html = composerHtml({ online: true, status: 'idle', draft: { images: [{ preview: 'data:image/jpeg;base64,AA' }, { preview: 'data:image/jpeg;base64,BB' }], note: 'x.bmp is a BMP image' } });
+  assert.equal((html.match(/data-rm-img=/g) || []).length, 2);
+  assert.match(html, /aria-label="Remove image 2"/);
+  assert.match(html, /2\/6/);
+  assert.match(html, /role="alert".*x\.bmp/s);
+  assert.doesNotMatch(composerHtml({ online: true, status: 'idle', draft: {} }), /cthumbs/);
+});
+
+test('attachVerdict: images re-encoded, limits and odd types explained, never silent', () => {
+  assert.equal(attachVerdict({ name: 'a.jpg', type: 'image/jpeg', size: 20e6 }, 0), 'image'); // big photo: shrunk, not rejected
+  assert.equal(attachVerdict({ name: 'IMG.HEIC', type: 'image/heic', size: 1 }, 0), 'image');
+  assert.equal(attachVerdict({ name: 'IMG.HEIC', type: '', size: 1 }, 0), 'image');
+  assert.equal(attachVerdict({ name: 'a.gif', type: 'image/gif', size: 1e6 }, 0), 'gif');
+  assert.match(attachVerdict({ name: 'a.gif', type: 'image/gif', size: 9e6 }, 0).error, /4\.5 MB/);
+  assert.match(attachVerdict({ name: 'a.png', type: 'image/png', size: 1 }, 6).error, /Only 6 images/);
+  assert.match(attachVerdict({ name: 'a.bmp', type: 'image/bmp', size: 1 }, 0).error, /BMP/);
+  assert.equal(attachVerdict({ name: 'a.pdf', type: 'application/pdf', size: 1 }, 0), 'file');
+  assert.equal(isHeic({ name: 'x.heif', type: '' }), true);
 });

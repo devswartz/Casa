@@ -16,7 +16,7 @@ import { appDetailHtml, appsHtml } from './apps-view.js?v=22';
 import { detailHtml } from './thing-view.js?v=22';
 import { createMapTab, standDownIfRevoked } from './map-view.js?v=22';
 import {
-  ago, askHtml, composerHtml, extComposer, extHeadHtml, extViewState, latestTodos, listHtml, logHtml, machineName, md, mergeSessions,
+  ago, askHtml, attachVerdict, composerHtml, isHeic, extComposer, extHeadHtml, extViewState, latestTodos, listHtml, logHtml, machineName, md, mergeSessions,
   newHtml, sessionHeadHtml, todoHtml,
 } from './claude-view.js?v=22';
 import { archivedHtml, handoffDocHtml, handoffSheetHtml, handoffTarget, movedHtml, selectBarHtml } from './handoff-view.js?v=22';
@@ -1824,7 +1824,8 @@ function shrinkImage(file) {
       const k = Math.min(1, 1568 / Math.max(img.width, img.height));
       const cv = document.createElement('canvas');
       cv.width = Math.round(img.width * k); cv.height = Math.round(img.height * k);
-      cv.getContext('2d').drawImage(img, 0, 0, cv.width, cv.height);
+      const cx = cv.getContext('2d'); cx.fillStyle = '#fff'; cx.fillRect(0, 0, cv.width, cv.height);
+      cx.drawImage(img, 0, 0, cv.width, cv.height);
       URL.revokeObjectURL(url);
       const dataUrl = cv.toDataURL('image/jpeg', 0.86);
       resolve({ mime: 'image/jpeg', data: dataUrl.split(',')[1], preview: dataUrl });
@@ -1841,24 +1842,40 @@ const readB64 = (file) => new Promise((resolve, reject) => {
   r.readAsDataURL(file);
 });
 
-async function claudeAttach(input) {
-  for (const f of [...input.files]) {
-    try {
-      if (/^image\/(png|jpeg|webp|heic|heif)$/.test(f.type)) CL.draft.images.push(await shrinkImage(f));
-      else if (f.type === 'image/gif' && f.size < 4.5e6) { const data = await readB64(f); CL.draft.images.push({ mime: 'image/gif', data, preview: `data:image/gif;base64,${data}` }); }
-      else if (f.size > 25 * 1024 * 1024) banner(`${f.name} is over 25 MB`);
-      else CL.draft.files.push({ name: f.name, data: await readB64(f) });
-    } catch (err) { banner(err.message); }
-  }
-  input.value = '';
+/** Picked, pasted or dropped files -> pending attachments. Never silent: every
+ *  rejection lands in CL.draft.note, shown above the input. */
+async function claudeAddFiles(list) {
+  const notes = [];
+  CL.draft.busy = true; CL.draft.note = '';
   claudePaintComposer();
+  for (const f of list) {
+    const v = attachVerdict(f, CL.draft.images.length);
+    try {
+      if (v === 'image') CL.draft.images.push(await shrinkImage(f));
+      else if (v === 'gif') { const data = await readB64(f); CL.draft.images.push({ mime: 'image/gif', data, preview: `data:image/gif;base64,${data}` }); }
+      else if (v === 'file') {
+        if (f.size > 25 * 1024 * 1024) notes.push(`${f.name} is over 25 MB, so it was not attached.`);
+        else CL.draft.files.push({ name: f.name || 'file', data: await readB64(f) });
+      } else notes.push(v.error);
+    } catch (err) {
+      notes.push(isHeic(f) ? `${f.name || 'That photo'} is a HEIC image this browser cannot convert. Choose it again from Photos (not Files), or share it as JPEG.` : (err.message || `Could not read ${f.name || 'a file'}.`));
+    }
+  }
+  CL.draft.busy = false; CL.draft.note = notes.join(' ');
+  claudePaintComposer();
+}
+
+function claudeAttach(input) {
+  const list = [...input.files];
+  input.value = '';
+  return claudeAddFiles(list);
 }
 
 async function claudeSend(compactFirst) {
   if (CL.sending) return;
   const ta = $('cl-comp')?.querySelector('textarea');
   const text = (ta?.value ?? CL.draft.text).trim();
-  if (!text && !CL.draft.images.length) return;
+  if (!text && !CL.draft.images.length && !CL.draft.files.length) return;
   const images = CL.draft.images.map(({ mime, data }) => ({ mime, data }));
   const files = CL.draft.files;
   if (CL.route !== 'claude/new' && compactFirst === undefined && CL.meter?.resume?.on && CL.meter?.controllable) {
@@ -2010,7 +2027,7 @@ function claudeWire(el) {
       return;
     }
     const rmi = t.closest('[data-rm-img]');
-    if (rmi) { CL.draft.images.splice(Number(rmi.dataset.rmImg), 1); claudePaintComposer(); return; }
+    if (rmi) { CL.draft.images.splice(Number(rmi.dataset.rmImg), 1); CL.draft.note = ''; claudePaintComposer(); return; }
     const rmf = t.closest('[data-rm-file]');
     if (rmf) { CL.draft.files.splice(Number(rmf.dataset.rmFile), 1); claudePaintComposer(); return; }
     if (t.closest('[data-send]')) { claudeSend(); return; }
@@ -2038,6 +2055,22 @@ function claudeWire(el) {
     if (ev.target.matches('form[data-form="tdefs"]')) { claudeTeamDefaults(ev.target); return; }
     const f = ev.target.closest('form[data-rid]');
     if (f) claudeAnswer(f, 'answer');
+  };
+  const pasted = (ev) => [...(ev.clipboardData?.items || [])].filter((i) => i.kind === 'file' && /^image\//.test(i.type)).map((i) => i.getAsFile()).filter(Boolean);
+  el.onpaste = (ev) => {
+    if (!ev.target.matches?.('[data-input]')) return;
+    const fs = pasted(ev);
+    if (!fs.length) return; // plain text: leave the default paste alone
+    ev.preventDefault();
+    claudeAddFiles(fs.map((f, n) => (f.name && f.name !== 'image.png') || f.type !== 'image/png' ? f : new File([f], `pasted-${Date.now()}-${n}.png`, { type: f.type })));
+  };
+  el.ondragover = (ev) => { if (ev.target.closest?.('#cl-comp') && [...(ev.dataTransfer?.types || [])].includes('Files')) ev.preventDefault(); };
+  el.ondrop = (ev) => {
+    if (!ev.target.closest?.('#cl-comp') || ev.target.closest('.ccomp.off')) return;
+    const fs = [...(ev.dataTransfer?.files || [])];
+    if (!fs.length) return;
+    ev.preventDefault();
+    claudeAddFiles(fs);
   };
   el.onchange = (ev) => {
     const t = ev.target;
