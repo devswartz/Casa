@@ -14,6 +14,9 @@ COPY config ./config
 # .gitignore to assert no real household config is committable to this public
 # repo. Copied into the BUILD stage only; neither ships in the runtime image.
 COPY docker-compose.yml .gitignore ./
+# test/pwa.test.mjs reads this Dockerfile to assert its asset-stamp sed still
+# covers every module import. Build stage only, like the two files above.
+COPY Dockerfile ./
 # The icon self-test reads web/assets/icons.js and web/assets/places.js: the
 # server names a glyph, the browser owns the SVG and the hue, and nothing but
 # a test spanning both files can catch them drifting apart. Copied into the
