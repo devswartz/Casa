@@ -130,3 +130,71 @@
 .cteam-f .cfold{flex:1;width:auto;border-top:0;background:transparent}
 .cteam-f .cfold-sp{flex:1}
 .carch{flex:none;min-height:36px;min-width:44px;padding:0 12px;font:inherit;font-size:12.5px;font-weight:650;color:var(--ink-2);background:transparent;cursor:pointer;border-left:.75px solid rgba(255,255,255,.06)}
+
+/* === project rows (projectRowHtml): tile, state, one live line, crew bar === */
+.prow{display:grid;grid-template-columns:38px minmax(0,1fr) auto;gap:0 11px;align-items:center;width:100%;margin:0 0 8px;padding:12px 13px;text-align:left;font:inherit;color:var(--ink);
+  border-radius:var(--r-sm);cursor:pointer;background:rgba(20,24,32,.62);backdrop-filter:blur(22px) saturate(1.6);-webkit-backdrop-filter:blur(22px) saturate(1.6);
+  box-shadow:inset 0 0 0 .75px rgba(255,255,255,.14),inset 0 1px 0 rgba(255,255,255,.08),0 10px 28px -14px rgba(0,0,0,.5)}
+.prow.wait{box-shadow:inset 0 0 0 1px hsl(38 95% 60% / .55),0 10px 28px -14px rgba(0,0,0,.5)}
+.prow.bad{box-shadow:inset 0 0 0 1px hsl(6 85% 60% / .55),0 10px 28px -14px rgba(0,0,0,.5)}
+.ptile{grid-row:span 2;width:38px;height:38px;border-radius:12px;display:grid;place-items:center;font-weight:800;font-size:16px;
+  color:hsl(var(--h) 80% 78%);background:hsl(var(--h) 60% 45% / .22);box-shadow:inset 0 0 0 .75px hsl(var(--h) 60% 60% / .3)}
+.pname{display:flex;align-items:baseline;gap:6px;min-width:0}
+.pname b{font-size:15.5px;font-weight:720;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pname s{text-decoration:none;color:var(--mute);font-weight:600;font-size:13px}
+.pst{display:flex;align-items:center;gap:5px;justify-self:end;font-size:11.5px;font-weight:700;color:var(--mute);white-space:nowrap}
+.pdot{width:7px;height:7px;border-radius:50%;flex:none;display:inline-block;background:hsl(210 8% 50%)}
+.pdot.run{background:hsl(196 90% 60%);box-shadow:0 0 0 3px hsl(196 90% 60% / .2)}
+.pdot.wait{background:hsl(38 95% 60%);box-shadow:0 0 0 3px hsl(38 95% 60% / .22)}
+.pdot.ok{background:hsl(152 55% 52%)}
+.pdot.bad{background:hsl(6 85% 60%)}
+.prow.wait .pst{color:hsl(38 95% 68%)}
+.prow.bad .pst{color:hsl(6 90% 72%)}
+.pln{grid-column:2 / span 2;margin-top:2px;font-size:13px;color:var(--mute);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pln em{font-style:normal;color:var(--ink-2)}
+.pln em.wait{color:hsl(38 95% 68%);font-weight:650}
+.pln em.bad{color:hsl(6 90% 72%)}
+.pcrew{grid-column:2 / span 2;display:flex;align-items:center;gap:4px;margin-top:8px;font-size:11.5px;color:var(--mute);min-width:0}
+.pcrew i{width:16px;height:5px;border-radius:3px;flex:none;background:rgba(255,255,255,.12)}
+.pcrew i.run{background:hsl(196 90% 60%)}
+.pcrew i.wait{background:hsl(38 95% 60%)}
+.pcrew i.ok{background:hsl(152 55% 50%)}
+.pcrew i.bad{background:hsl(6 85% 60%)}
+.pcrew em{font-style:normal;font-weight:650}
+.pcrew > span{margin-left:6px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+
+/* === team strip under the chat header === */
+.tstrip{display:flex;gap:6px;overflow-x:auto;padding:2px 0 10px;margin:0 0 8px;border-bottom:.75px solid rgba(255,255,255,.07);scrollbar-width:none}
+.tstrip::-webkit-scrollbar{display:none}
+.tchip{display:flex;align-items:center;gap:6px;flex:none;max-width:38%;padding:6px 10px;border-radius:999px;font:inherit;font-size:12.5px;font-weight:650;color:var(--ink);cursor:pointer;white-space:nowrap;
+  background:rgba(255,255,255,.06);box-shadow:inset 0 0 0 .75px rgba(255,255,255,.08)}
+.tchip span{overflow:hidden;text-overflow:ellipsis}
+.tchip i{width:7px;height:7px;border-radius:50%;flex:none;background:hsl(210 8% 50%)}
+.tchip.run i{background:hsl(196 90% 60%);box-shadow:0 0 0 3px hsl(196 90% 60% / .2)}
+.tchip.wait{box-shadow:inset 0 0 0 1px hsl(38 95% 60% / .6)}
+.tchip.wait i{background:hsl(38 95% 60%)}
+.tchip.ok i{background:hsl(152 55% 52%)}
+.tchip.bad{box-shadow:inset 0 0 0 1px hsl(6 85% 60% / .6)}
+.tchip.bad i{background:hsl(6 85% 60%)}
+.tchip.self{background:rgba(255,255,255,.14)}
+.tchip.mgr i{background:hsl(var(--lab) 62%)}
+.tchip.more{color:hsl(var(--lab) 72%);position:sticky;right:0;margin-left:auto;background:#161b25}
+
+/* === team page: Working / Done / Stopped === */
+.tgrp{margin:0 0 14px}
+.tgrp h3{display:flex;align-items:baseline;gap:8px;margin:16px 4px 8px;font-size:12px;font-weight:750;letter-spacing:.08em;text-transform:uppercase;color:var(--mute)}
+.tgrp h3 s{text-decoration:none;color:var(--ink-2)}
+.tw-row{display:grid;grid-template-columns:auto minmax(0,1fr);gap:2px 10px;align-items:center;width:100%;margin:0 0 7px;padding:11px 13px;text-align:left;font:inherit;color:var(--ink);cursor:pointer;
+  border-radius:var(--r-sm);background:rgba(20,24,32,.62);box-shadow:inset 0 0 0 .75px rgba(255,255,255,.12)}
+.tw-row.wait{box-shadow:inset 0 0 0 1px hsl(38 95% 60% / .5)}
+.tw-row.bad{box-shadow:inset 0 0 0 1px hsl(6 85% 60% / .5)}
+.tw-row.self{background:rgba(255,255,255,.1)}
+.tw-row.mgr{grid-template-columns:minmax(0,1fr)}
+.tw-b{display:flex;align-items:baseline;gap:8px;min-width:0}
+.tw-b b{font-size:14.5px;font-weight:680;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tw{flex:none;font-size:11px;font-weight:700;padding:1px 7px;border-radius:999px;background:rgba(255,255,255,.08);color:var(--ink-2)}
+.tw.wait{background:hsl(38 95% 55% / .16);color:hsl(38 95% 70%)}
+.tw.bad{background:hsl(6 85% 55% / .18);color:hsl(6 90% 76%)}
+.tw-l{grid-column:2;font-size:12.5px;color:var(--mute);overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}
+.tw-row.mgr .tw-l{grid-column:1}
+@media (min-width:1024px){ .tstrip{flex-wrap:wrap;overflow:visible} }
