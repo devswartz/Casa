@@ -23,7 +23,7 @@ Environment=HOME=/home/agent
 Environment=PATH=/usr/local/bin:/usr/bin:/bin
 Environment=LANG=C.UTF-8
 ExecStart=/usr/bin/node src/main.mjs --config /home/agent/.config/casa-runner/config.jsonc
-Restart=on-failure
+Restart=always
 RestartSec=10
 # Exit 78 = refused to start because of a credential in the environment, and
 # 64 = no config. Retrying cannot fix either; stay down and visible.

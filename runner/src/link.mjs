@@ -85,7 +85,7 @@ export class Link extends EventEmitter {
       if (this.stopped) return;
       const wait = this.backoff;
       this.backoff = Math.min(this.backoff * 2, 60_000);
-      setTimeout(() => this.connect(), wait).unref?.();
+      setTimeout(() => this.connect(), wait); // NOT unref: this timer is what keeps the process alive while the link is down
     });
     ws.on('error', (e) => { this.lastError = String(e?.message ?? e); });
   }
