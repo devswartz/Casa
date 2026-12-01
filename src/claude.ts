@@ -1,0 +1,627 @@
+/**
+ * Claude Code from the phone: casa's half.
+ *
+ * casa is the CONTROL PLANE. It owns the session index, the event log that
+ * lets a phone replay a session after a reconnect, the fan-out to the phone,
+ * and push. It holds NO Claude credential and never runs the SDK: each
+ * machine's runner (`runner/` in this repo) does that under its own token,
+ * which never leaves that machine, and dials OUT to casa over an
+ * authenticated WebSocket.
+ *
+ *     phone ──cookie──▶ casa-api ◀──wss + runner secret── casa-runner (CT105)
+ *                                ◀──wss + runner secret── casa-runner (work PC, later)
+ *
+ * Runners are configured in casa's box-only `.env`:
+ *     CASA_CLAUDE_RUNNERS=ct105:personal:<sha256 of the secret>[,<id>:<account>:<sha256>]
+ * casa keeps only the hash, so its config cannot impersonate a runner. A runner
+ * that is unknown, or whose secret or account does not match, is refused and
+ * the refusal is shown on the page and written to the audit log.
+ *
+ * Absent on the demo instance — no runners configured, and fixture mode
+ * refuses on top — so the surface does not exist there at all.
+ */
+import Database from 'better-sqlite3';
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import type { WebSocket as WS } from 'ws';
+import type { Principal } from './auth.js';
+import type { Push } from './push.js';
+import type { Audit } from './audit.js';
+import { signedPath } from './sign.js';
+
+// ------------------------------------------------------------ runner auth ---
+
+export interface RunnerEntry { id: string; account: string; hash: string }
+
+const RUNNER_ID = /^[a-z0-9][a-z0-9-]{0,40}$/;
+
+export const secretHash = (s: string): string => createHash('sha256').update(s).digest('hex');
+
+/** `id:account:sha256hex` entries, comma separated. Bad entries are reported, not guessed. */
+export function parseRunners(spec: string): { entries: RunnerEntry[]; problems: string[] } {
+  const entries: RunnerEntry[] = [];
+  const problems: string[] = [];
+  for (const raw of String(spec ?? '').split(',').map((s) => s.trim()).filter(Boolean)) {
+    const [id, account, hash, ...rest] = raw.split(':');
+    if (rest.length || !id || !account || !hash) { problems.push(`malformed runner entry (want id:account:sha256): ${raw.slice(0, 20)}…`); continue; }
+    if (!RUNNER_ID.test(id)) { problems.push(`bad runner id ${id}`); continue; }
+    if (!/^[0-9a-f]{64}$/.test(hash)) { problems.push(`runner ${id}: the third field must be the SHA-256 (64 hex) of its secret, never the secret`); continue; }
+    if (entries.some((e) => e.id === id)) { problems.push(`duplicate runner id ${id}`); continue; }
+    entries.push({ id, account, hash });
+  }
+  return { entries, problems };
+}
+
+export type RunnerAuth = { ok: true; entry: RunnerEntry } | { ok: false; reason: string; claimed: string | null };
+
+/** `Authorization: Bearer casarun1.<id>.<secret>` against the configured hashes. */
+export function authenticateRunner(header: string | undefined, entries: RunnerEntry[]): RunnerAuth {
+  const m = /^Bearer casarun1\.([a-z0-9][a-z0-9-]{0,40})\.(\S{32,})$/.exec(String(header ?? ''));
+  if (!m) return { ok: false, reason: 'no runner credential', claimed: null };
+  const [, id, secret] = m as unknown as [string, string, string];
+  const entry = entries.find((e) => e.id === id);
+  const given = Buffer.from(secretHash(secret), 'hex');
+  // Compare against SOMETHING even for an unknown id, so timing does not
+  // reveal which ids exist.
+  const want = Buffer.from(entry?.hash ?? '0'.repeat(64), 'hex');
+  const match = timingSafeEqual(given, want);
+  if (!entry) return { ok: false, reason: 'unknown runner', claimed: id };
+  if (!match) return { ok: false, reason: 'wrong secret', claimed: id };
+  return { ok: true, entry };
+}
+
+/**
+ * Whether the Claude surface may exist in this process at all. Fixture mode
+ * (the App Store reviewer demo) never; otherwise only once a runner is
+ * configured. The same belt-and-braces as Apps: absence of config, AND a
+ * refusal in fixture mode in case config is ever added to `.env.demo`.
+ */
+export function claudeAvailableFor(lookup: (k: string) => string | undefined): boolean {
+  if ((lookup('CASA_FIXTURE_FILE') ?? '') !== '') return false;
+  return parseRunners(lookup('CASA_CLAUDE_RUNNERS') ?? '').entries.length > 0;
+}
+
+// -------------------------------------------------------------- the store ---
+
+export type Status = 'starting' | 'running' | 'waiting' | 'idle' | 'done' | 'error' | 'fault' | 'lost';
+export const MODES = ['default', 'acceptEdits', 'plan', 'bypassPermissions'] as const;
+export type Mode = typeof MODES[number];
+
+export interface SessionRow {
+  id: string; runner: string; account: string; machine: string; project: string; cwd: string;
+  title: string; status: Status; mode: Mode; model: string | null; owner: string;
+  created_at: number; last_activity: number; fault: string | null;
+  cost_usd: number; tokens_in: number; tokens_out: number; origin: 'casa' | 'takeover';
+  api_key_source: string | null; archived: number; pending: number; detail: string | null;
+}
+
+export interface EventRow { seq: number; ts: number; e: Record<string, unknown> }
+
+export class ClaudeStore {
+  db: Database.Database;
+  readonly filesDir: string;
+
+  constructor(dataDir: string) {
+    mkdirSync(dataDir, { recursive: true });
+    this.filesDir = join(dataDir, 'claude-files');
+    mkdirSync(this.filesDir, { recursive: true });
+    this.db = new Database(join(dataDir, 'casa.db'));
+    this.db.pragma('journal_mode = WAL');
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS claude_sessions (
+        id TEXT PRIMARY KEY, runner TEXT NOT NULL, account TEXT NOT NULL, machine TEXT NOT NULL,
+        project TEXT NOT NULL, cwd TEXT NOT NULL, title TEXT NOT NULL, status TEXT NOT NULL,
+        mode TEXT NOT NULL DEFAULT 'default', model TEXT, owner TEXT NOT NULL,
+        created_at INTEGER NOT NULL, last_activity INTEGER NOT NULL, fault TEXT, detail TEXT,
+        cost_usd REAL NOT NULL DEFAULT 0, tokens_in INTEGER NOT NULL DEFAULT 0, tokens_out INTEGER NOT NULL DEFAULT 0,
+        origin TEXT NOT NULL DEFAULT 'casa', api_key_source TEXT, archived INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE INDEX IF NOT EXISTS claude_sessions_act ON claude_sessions (last_activity DESC);
+      CREATE TABLE IF NOT EXISTS claude_events (
+        session_id TEXT NOT NULL, seq INTEGER NOT NULL, eid TEXT, ts INTEGER NOT NULL,
+        kind TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (session_id, seq)
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS claude_events_eid ON claude_events (eid) WHERE eid IS NOT NULL;
+      CREATE TABLE IF NOT EXISTS claude_pending (
+        session_id TEXT NOT NULL, rid TEXT NOT NULL, body TEXT NOT NULL, ts INTEGER NOT NULL,
+        PRIMARY KEY (session_id, rid)
+      );
+      CREATE TABLE IF NOT EXISTS claude_files (
+        id TEXT PRIMARY KEY, session_id TEXT NOT NULL, name TEXT NOT NULL, mime TEXT NOT NULL,
+        size INTEGER NOT NULL, created_at INTEGER NOT NULL
+      );
+    `);
+  }
+
+  create(row: Omit<SessionRow, 'pending'>): void {
+    this.db.prepare(`INSERT INTO claude_sessions (id, runner, account, machine, project, cwd, title, status, mode, model, owner,
+      created_at, last_activity, fault, detail, cost_usd, tokens_in, tokens_out, origin, api_key_source, archived)
+      VALUES (@id, @runner, @account, @machine, @project, @cwd, @title, @status, @mode, @model, @owner,
+      @created_at, @last_activity, @fault, @detail, @cost_usd, @tokens_in, @tokens_out, @origin, @api_key_source, @archived)`).run(row);
+  }
+
+  get(id: string): SessionRow | null {
+    return (this.db.prepare(`SELECT s.*, (SELECT COUNT(*) FROM claude_pending p WHERE p.session_id = s.id) AS pending
+      FROM claude_sessions s WHERE s.id = ?`).get(id) as SessionRow | undefined) ?? null;
+  }
+
+  list(limit = 200): SessionRow[] {
+    return this.db.prepare(`SELECT s.*, (SELECT COUNT(*) FROM claude_pending p WHERE p.session_id = s.id) AS pending
+      FROM claude_sessions s WHERE archived = 0 ORDER BY last_activity DESC LIMIT ?`).all(limit) as SessionRow[];
+  }
+
+  ids(): string[] { return (this.db.prepare('SELECT id FROM claude_sessions').all() as { id: string }[]).map((r) => r.id); }
+
+  update(id: string, patch: Partial<SessionRow>): void {
+    const keys = Object.keys(patch).filter((k) => k !== 'id' && k !== 'pending');
+    if (!keys.length) return;
+    this.db.prepare(`UPDATE claude_sessions SET ${keys.map((k) => `${k} = @${k}`).join(', ')} WHERE id = @id`).run({ ...patch, id });
+  }
+
+  hasEvent(eid: string): boolean { return !!this.db.prepare('SELECT 1 FROM claude_events WHERE eid = ?').get(eid); }
+
+  append(sid: string, eid: string | null, ts: number, e: Record<string, unknown>): number {
+    const tx = this.db.transaction(() => {
+      const r = this.db.prepare('SELECT COALESCE(MAX(seq), 0) + 1 AS n FROM claude_events WHERE session_id = ?').get(sid) as { n: number };
+      this.db.prepare('INSERT INTO claude_events (session_id, seq, eid, ts, kind, body) VALUES (?, ?, ?, ?, ?, ?)')
+        .run(sid, r.n, eid, ts, String(e.k ?? '?'), JSON.stringify(e));
+      return r.n;
+    });
+    return tx();
+  }
+
+  events(sid: string, after = 0, limit = 2000): EventRow[] {
+    return (this.db.prepare('SELECT seq, ts, body FROM claude_events WHERE session_id = ? AND seq > ? ORDER BY seq LIMIT ?')
+      .all(sid, after, limit) as { seq: number; ts: number; body: string }[]).map((r) => ({ seq: r.seq, ts: r.ts, e: JSON.parse(r.body) }));
+  }
+
+  addPending(sid: string, rid: string, body: unknown, ts: number): void {
+    this.db.prepare('INSERT OR REPLACE INTO claude_pending (session_id, rid, body, ts) VALUES (?, ?, ?, ?)').run(sid, rid, JSON.stringify(body), ts);
+  }
+  dropPending(sid: string, rid: string): void { this.db.prepare('DELETE FROM claude_pending WHERE session_id = ? AND rid = ?').run(sid, rid); }
+  pending(sid: string): Record<string, unknown>[] {
+    return (this.db.prepare('SELECT body FROM claude_pending WHERE session_id = ? ORDER BY ts').all(sid) as { body: string }[]).map((r) => JSON.parse(r.body));
+  }
+  pendingRids(sid: string): string[] {
+    return (this.db.prepare('SELECT rid FROM claude_pending WHERE session_id = ?').all(sid) as { rid: string }[]).map((r) => r.rid);
+  }
+
+  addFile(id: string, sid: string, name: string, mime: string, data: Buffer): void {
+    writeFileSync(join(this.filesDir, id), data, { mode: 0o600 });
+    this.db.prepare('INSERT OR IGNORE INTO claude_files (id, session_id, name, mime, size, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+      .run(id, sid, name, mime, data.length, Date.now());
+  }
+  file(id: string): { id: string; session_id: string; name: string; mime: string; size: number } | null {
+    return (this.db.prepare('SELECT * FROM claude_files WHERE id = ?').get(id) as any) ?? null;
+  }
+}
+
+// ---------------------------------------------------------------- the hub ---
+
+export class OfflineError extends Error {
+  constructor(readonly runner: string) { super(`runner ${runner} is offline — nothing was sent`); }
+}
+
+export interface RunnerHello {
+  runner: string; account: string; machine: string; platform?: string; version?: string; sdk?: string | null;
+  projects: { name: string; path: string }[];
+  models?: { value: string; label: string; description?: string }[];
+  commands?: { name: string; description: string; hint?: string }[];
+  fault?: { code: string; detail: string } | null;
+  live?: { sid: string; status: Status; mode?: string; model?: string | null; asks?: Record<string, unknown>[] }[];
+}
+
+interface RunnerConn {
+  entry: RunnerEntry; ws: WS; hello: RunnerHello | null; since: number; ip: string;
+  calls: Map<string, { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>;
+}
+
+interface Phone { ws: WS; principal: Principal; focus: string | null; visible: boolean }
+
+export interface ImageIn { mime: string; data: string }
+export interface FileIn { name: string; data: string }
+
+const LIVE: Status[] = ['starting', 'running', 'waiting', 'idle'];
+const IMAGE_MIME = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
+export const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+export const MAX_FILE_BYTES = 25 * 1024 * 1024;
+
+/** The first line of the first prompt, as the title. No model is asked. */
+export function titleFrom(text: string): string {
+  const line = String(text ?? '').split(/\r?\n/).map((l) => l.trim()).find(Boolean) ?? 'New session';
+  return line.length > 60 ? `${line.slice(0, 57).trimEnd()}…` : line;
+}
+
+export const b64len = (s: string): number => Math.floor((String(s).replace(/=+$/, '').length * 3) / 4);
+
+export class ClaudeHub {
+  readonly runners = new Map<string, RunnerConn>();
+  readonly rejected: { at: number; claimed: string | null; reason: string; ip: string }[] = [];
+  readonly phones = new Set<Phone>();
+  readonly pushStats = { sent: 0, failed: 0, last_error: null as string | null };
+  private lastHello = new Map<string, RunnerHello & { seen: number }>();
+
+  constructor(
+    readonly store: ClaudeStore,
+    readonly entries: RunnerEntry[],
+    readonly deps: { push: Push | null; audit: Audit | null; log: (m: string) => void; signingSecret: string; urlTtlSec?: number },
+  ) {}
+
+  // ----------------------------------------------------------- runners ---
+  private rejectAudited = new Map<string, number>();
+
+  /**
+   * A refused runner is SHOWN (the page lists the last few) and audited —
+   * once per id/reason/address per ten minutes, so something hammering the
+   * public endpoint cannot push real events out of the audit view.
+   */
+  noteRejected(claimed: string | null, reason: string, ip: string): void {
+    this.rejected.unshift({ at: Date.now(), claimed, reason, ip });
+    this.rejected.length = Math.min(this.rejected.length, 20);
+    this.deps.log(`claude: REFUSED a runner (${claimed ?? 'no id'}): ${reason} from ${ip}`);
+    const key = `${claimed}|${reason}|${ip}`;
+    if (Date.now() - (this.rejectAudited.get(key) ?? 0) < 600_000) return;
+    this.rejectAudited.set(key, Date.now());
+    this.deps.audit?.log({ user: 'runner', role: 'none', source: 'system', method: 'WS /api/v1/claude/runner', target: claimed, decision: 'deny', reason });
+  }
+
+  attachRunner(ws: WS, entry: RunnerEntry, ip: string): void {
+    const prev = this.runners.get(entry.id);
+    if (prev) { try { prev.ws.close(4000, 'replaced by a newer connection'); } catch { /* gone */ } }
+    const conn: RunnerConn = { entry, ws, hello: null, since: Date.now(), ip, calls: new Map() };
+    this.runners.set(entry.id, conn);
+    ws.on('message', (buf) => {
+      let f: any;
+      try { f = JSON.parse(String(buf)); } catch { return; }
+      try { this.onRunnerFrame(conn, f); } catch (e) { this.deps.log(`claude: bad frame from ${entry.id}: ${(e as Error).message}`); }
+    });
+    const gone = () => {
+      if (this.runners.get(entry.id) !== conn) return;
+      this.runners.delete(entry.id);
+      for (const c of conn.calls.values()) { clearTimeout(c.timer); c.reject(new Error('runner disconnected')); }
+      this.broadcastOverview();
+    };
+    ws.on('close', gone);
+    ws.on('error', gone);
+  }
+
+  onRunnerFrame(conn: RunnerConn, f: any): void {
+    switch (f.type) {
+      case 'hello': return this.onHello(conn, f as RunnerHello);
+      case 'ev': {
+        if (!conn.hello) return;
+        if (typeof f.id === 'string' && this.store.hasEvent(f.id)) return this.ack(conn, f.id);
+        const row = this.store.get(String(f.sid));
+        if (!row || row.runner !== conn.entry.id) { this.deps.log(`claude: event for a session ${conn.entry.id} does not own`); return this.ack(conn, f.id); }
+        this.ingest(row, f.id ?? null, Number(f.ts) || Date.now(), f.e ?? {});
+        return this.ack(conn, f.id);
+      }
+      case 'file': {
+        if (!conn.hello) return;
+        const row = this.store.get(String(f.sid));
+        if (row && row.runner === conn.entry.id && /^[0-9a-f-]{36}$/.test(String(f.fid))) {
+          const data = Buffer.from(String(f.data ?? ''), 'base64');
+          if (data.length <= MAX_FILE_BYTES) this.store.addFile(f.fid, row.id, String(f.name ?? 'file').slice(0, 120), String(f.mime ?? 'application/octet-stream').slice(0, 100), data);
+        }
+        return this.ack(conn, f.id);
+      }
+      case 'delta': {
+        const sid = String(f.sid);
+        for (const p of this.phones) if (p.focus === sid && p.ws.readyState === 1) p.ws.send(JSON.stringify({ type: 'delta', sid, text: String(f.text ?? '') }));
+        return;
+      }
+      case 'reply': {
+        const c = conn.calls.get(String(f.rid));
+        if (!c) return;
+        conn.calls.delete(String(f.rid));
+        clearTimeout(c.timer);
+        if (f.ok) c.resolve(f.data); else c.reject(new Error(String(f.error ?? 'runner refused')));
+        return;
+      }
+    }
+  }
+
+  private ack(conn: RunnerConn, id: unknown): void {
+    if (typeof id === 'string' && conn.ws.readyState === 1) conn.ws.send(JSON.stringify({ type: 'ack', ids: [id] }));
+  }
+
+  private onHello(conn: RunnerConn, h: RunnerHello): void {
+    // The runner proves WHO it is with its secret; it does not get to say
+    // which account it speaks for. That is pinned in casa's config.
+    if (h.runner !== conn.entry.id || h.account !== conn.entry.account) {
+      const why = h.runner !== conn.entry.id ? `hello names runner ${h.runner}` : `hello claims account ${h.account}, configured ${conn.entry.account}`;
+      this.noteRejected(conn.entry.id, why, conn.ip);
+      conn.ws.send(JSON.stringify({ type: 'reject', reason: why }));
+      conn.ws.close(4003, 'rejected');
+      return;
+    }
+    conn.hello = h;
+    this.lastHello.set(conn.entry.id, { ...h, seen: Date.now() });
+    this.reconcile(conn.entry.id, h.live ?? []);
+    conn.ws.send(JSON.stringify({ type: 'welcome' }));
+    this.deps.log(`claude: runner ${h.runner} (${h.account} on ${h.machine}) connected${h.fault ? ` WITH A PREFLIGHT FAULT ${h.fault.code}` : ''}`);
+    this.broadcastOverview();
+  }
+
+  /**
+   * After a runner (re)connects: anything casa believed was live that the
+   * runner no longer has is marked, never silently kept. A session that was
+   * mid-turn or waiting on Devon when the runner went away is `lost` — the
+   * badge says so — and its pending approvals are closed out as expired.
+   */
+  reconcile(runnerId: string, live: NonNullable<RunnerHello['live']>): void {
+    const liveIds = new Map(live.map((l) => [l.sid, l]));
+    for (const row of this.store.list(1000).filter((r) => r.runner === runnerId && LIVE.includes(r.status))) {
+      const l = liveIds.get(row.id);
+      const now = Date.now();
+      if (!l) {
+        const st: Status = row.status === 'idle' ? 'done' : 'lost';
+        for (const rid of this.store.pendingRids(row.id)) this.ingest(row, null, now, { k: 'answered', rid, behavior: 'deny', by: 'lost' });
+        this.ingest(this.store.get(row.id)!, null, now, { k: 'status', status: st, detail: st === 'lost' ? 'the runner restarted while this was running' : null });
+        continue;
+      }
+      const stillAsked = new Set((l.asks ?? []).map((a) => String(a.rid)));
+      for (const rid of this.store.pendingRids(row.id)) {
+        if (!stillAsked.has(rid)) this.ingest(row, null, now, { k: 'answered', rid, behavior: 'deny', by: 'lost' });
+      }
+    }
+  }
+
+  request<T = any>(runnerId: string, op: string, args: Record<string, unknown>, timeoutMs = 30_000): Promise<T> {
+    const conn = this.runners.get(runnerId);
+    if (!conn?.hello || conn.ws.readyState !== 1) return Promise.reject(new Error(`runner ${runnerId} is offline`));
+    const rid = randomUUID();
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => { conn.calls.delete(rid); reject(new Error(`runner ${runnerId} did not answer ${op}`)); }, timeoutMs);
+      conn.calls.set(rid, { resolve: resolve as (v: unknown) => void, reject, timer });
+      conn.ws.send(JSON.stringify({ type: 'req', rid, op, args }));
+    });
+  }
+
+  // ------------------------------------------------------------ events ---
+  /** Store an event, update the index from it, fan it out, push if it matters. */
+  ingest(row: SessionRow, eid: string | null, ts: number, e: Record<string, unknown>): number {
+    const seq = this.store.append(row.id, eid, ts, e);
+    const patch: Partial<SessionRow> = { last_activity: ts };
+    const k = e.k;
+    let notify: 'waiting' | 'done' | 'error' | 'fault' | null = null;
+    if (k === 'status') {
+      patch.status = String(e.status) as Status;
+      patch.detail = (e.detail as string) ?? null;
+      if (e.status === 'error' || e.status === 'lost') notify = 'error';
+    } else if (k === 'fault') {
+      patch.status = 'fault';
+      patch.fault = `${e.code}: ${e.detail}`;
+      notify = 'fault';
+      this.deps.audit?.log({ user: row.owner, role: 'admin', source: 'system', method: 'claude.fault', target: row.id, decision: 'deny', reason: String(patch.fault).slice(0, 300) });
+    } else if (k === 'init') {
+      patch.model = (e.model as string) ?? row.model;
+      patch.mode = (e.mode as Mode) ?? row.mode;
+      patch.api_key_source = (e.apiKeySource as string) ?? null;
+    } else if (k === 'account') {
+      patch.api_key_source = (e.apiKeySource as string) ?? null;
+    } else if (k === 'mode') {
+      patch.mode = e.mode as Mode;
+    } else if (k === 'model') {
+      patch.model = (e.model as string) ?? null;
+    } else if (k === 'turn') {
+      const u = (e.usage ?? {}) as Record<string, number>;
+      patch.cost_usd = row.cost_usd + (typeof e.cost === 'number' ? e.cost : 0);
+      patch.tokens_in = row.tokens_in + (u.input ?? 0) + (u.cache_read ?? 0) + (u.cache_write ?? 0);
+      patch.tokens_out = row.tokens_out + (u.output ?? 0);
+      if (!this.store.pendingRids(row.id).length) notify = e.subtype === 'success' ? 'done' : 'error';
+    } else if (k === 'ask') {
+      this.store.addPending(row.id, String(e.rid), e, ts);
+      notify = 'waiting';
+    } else if (k === 'answered') {
+      this.store.dropPending(row.id, String(e.rid));
+    }
+    this.store.update(row.id, patch);
+    const fresh = this.store.get(row.id)!;
+    this.fanOut(fresh, seq, ts, e);
+    if (notify) void this.notify(fresh, notify, e);
+    return seq;
+  }
+
+  /** File ids in an event, as signed same-origin URLs the page can use in <img>/<iframe>. */
+  decorate(e: Record<string, unknown>): Record<string, unknown> {
+    const url = (fid: unknown) => {
+      if (typeof fid !== 'string' || !this.deps.signingSecret) return null;
+      const f = this.store.file(fid);
+      if (!f) return null;
+      return { fid, name: f.name, mime: f.mime, size: f.size, url: signedPath(this.deps.signingSecret, `/api/v1/s/cfile/${fid}`, this.deps.urlTtlSec ?? 1800) };
+    };
+    if (e.k === 'show') return { ...e, file: url(e.fid) };
+    if ((e.k === 'result' || e.k === 'user') && Array.isArray(e.files ?? e.images)) {
+      const key = e.k === 'user' ? 'images' : 'files';
+      return { ...e, [`${key}_meta`]: (e[key] as unknown[] ?? []).map(url) };
+    }
+    return e;
+  }
+
+  // ------------------------------------------------------------ phones ---
+  attachPhone(ws: WS, principal: Principal): void {
+    const p: Phone = { ws, principal, focus: null, visible: true };
+    this.phones.add(p);
+    ws.on('message', (buf) => {
+      try {
+        const f = JSON.parse(String(buf));
+        if (f.type === 'focus') { p.focus = typeof f.sid === 'string' ? f.sid : null; p.visible = f.visible !== false; }
+      } catch { /* ignore */ }
+    });
+    const gone = () => this.phones.delete(p);
+    ws.on('close', gone);
+    ws.on('error', gone);
+    ws.send(JSON.stringify({ type: 'overview', ...this.overview() }));
+  }
+
+  private fanOut(row: SessionRow, seq: number, ts: number, e: Record<string, unknown>): void {
+    const ev = JSON.stringify({ type: 'ev', sid: row.id, seq, ts, e: this.decorate(e) });
+    const rowFrame = JSON.stringify({ type: 'session', session: row });
+    for (const p of this.phones) {
+      if (p.ws.readyState !== 1) continue;
+      p.ws.send(rowFrame);
+      if (p.focus === row.id) p.ws.send(ev);
+    }
+  }
+
+  broadcastOverview(): void {
+    const f = JSON.stringify({ type: 'overview', ...this.overview() });
+    for (const p of this.phones) if (p.ws.readyState === 1) p.ws.send(f);
+  }
+
+  runnerList() {
+    return this.entries.map((en) => {
+      const c = this.runners.get(en.id);
+      const h = c?.hello ?? this.lastHello.get(en.id) ?? null;
+      return {
+        id: en.id, account: en.account, online: !!c?.hello,
+        machine: h?.machine ?? null, platform: h?.platform ?? null, version: h?.version ?? null, sdk: h?.sdk ?? null,
+        since: c?.since ?? null, last_seen: (this.lastHello.get(en.id)?.seen) ?? null,
+        projects: h?.projects ?? [], models: h?.models ?? [], commands: h?.commands ?? [],
+        fault: h?.fault ?? null,
+      };
+    });
+  }
+
+  overview() {
+    return {
+      runners: this.runnerList(),
+      sessions: this.store.list(),
+      rejected: this.rejected.slice(0, 5),
+      push: { configured: this.deps.push?.configured() ?? false, ...this.pushStats },
+      files: this.deps.signingSecret !== '',
+      generated: Date.now(),
+    };
+  }
+
+  // -------------------------------------------------------------- push ---
+  async notify(row: SessionRow, why: 'waiting' | 'done' | 'error' | 'fault', e: Record<string, unknown>): Promise<void> {
+    const push = this.deps.push;
+    if (!push?.configured()) return;
+    // Devon is looking at this session right now: the page already shows it.
+    for (const p of this.phones) if (p.focus === row.id && p.visible && p.ws.readyState === 1) return;
+    const title = why === 'waiting' ? 'Claude is waiting for you' : why === 'done' ? 'Claude finished'
+      : why === 'fault' ? 'Claude session stopped (billing gate)' : 'Claude session stopped';
+    let body = row.title;
+    if (why === 'waiting') {
+      const input = (e.input ?? {}) as Record<string, unknown>;
+      const what = e.tool === 'AskUserQuestion' ? 'has a question'
+        : e.tool === 'ExitPlanMode' ? 'has a plan for you'
+        : `wants to use ${e.tool}${typeof input.command === 'string' ? `: ${String(input.command).slice(0, 80)}` : typeof input.file_path === 'string' ? ` on ${String(input.file_path).split(/[\\/]/).pop()}` : ''}`;
+      body = `${row.title} — ${what}`;
+    } else if (why === 'fault' || why === 'error') {
+      body = `${row.title} — ${String(row.fault ?? row.detail ?? 'see the session').slice(0, 120)}`;
+    }
+    const payload = { aps: { alert: { title, body }, sound: 'default', 'thread-id': `claude-${row.id}` }, casa_url: `casa://claude/${row.id}` };
+    for (const token of push.devicesFor(row.owner)) {
+      try {
+        const r = await push.send(token, payload);
+        if (r.status >= 400) { this.pushStats.failed += 1; this.pushStats.last_error = `APNs ${r.status}: ${r.body.slice(0, 120)}`; } else this.pushStats.sent += 1;
+      } catch (err) {
+        this.pushStats.failed += 1;
+        this.pushStats.last_error = (err as Error).message.slice(0, 160);
+      }
+    }
+  }
+
+  // --------------------------------------------------------- operations ---
+  /** Phone images become stored files (for replay) AND image blocks (for Claude). */
+  private content(sid: string, text: string, images: ImageIn[], filePaths: string[]): { blocks: unknown[]; fids: string[] } {
+    const blocks: unknown[] = [];
+    const fids: string[] = [];
+    for (const im of images) {
+      const fid = randomUUID();
+      this.store.addFile(fid, sid, `photo.${im.mime.split('/')[1]}`, im.mime, Buffer.from(im.data, 'base64'));
+      fids.push(fid);
+      blocks.push({ type: 'image', source: { type: 'base64', media_type: im.mime, data: im.data } });
+    }
+    const note = filePaths.length ? `\n\n[Devon attached ${filePaths.length === 1 ? 'a file' : 'files'}: ${filePaths.join(', ')}]` : '';
+    blocks.push({ type: 'text', text: `${text}${note}`.trim() || '(see attached)' });
+    return { blocks, fids };
+  }
+
+  validateAttachments(images: ImageIn[] = [], files: FileIn[] = []): string | null {
+    if (images.length > 6) return 'at most 6 images';
+    for (const im of images) {
+      if (!IMAGE_MIME.has(im?.mime)) return `unsupported image type ${String(im?.mime).slice(0, 30)}`;
+      if (typeof im.data !== 'string' || b64len(im.data) > MAX_IMAGE_BYTES) return 'an image is over 5 MB';
+    }
+    if (files.length > 5) return 'at most 5 files';
+    for (const f of files) {
+      if (typeof f?.name !== 'string' || typeof f.data !== 'string') return 'malformed file';
+      if (b64len(f.data) > MAX_FILE_BYTES) return `${f.name.slice(0, 40)} is over 25 MB`;
+    }
+    return null;
+  }
+
+  private async uploadFiles(runner: string, cwd: string, files: FileIn[]): Promise<string[]> {
+    const out: string[] = [];
+    for (const f of files) {
+      const r = await this.request<{ path: string }>(runner, 'upload', { cwd, name: f.name, data: f.data }, 120_000);
+      out.push(r.path);
+    }
+    return out;
+  }
+
+  async start(o: { runner: string; project: string; text: string; images?: ImageIn[]; files?: FileIn[]; model?: string | null; mode?: Mode; owner: string }): Promise<SessionRow> {
+    const conn = this.runners.get(o.runner);
+    if (!conn?.hello) throw new OfflineError(o.runner);
+    if (conn.hello.fault) throw new Error(`runner ${o.runner} has a preflight fault: ${conn.hello.fault.code}`);
+    const project = conn.hello.projects.find((p) => p.name === o.project);
+    if (!project) throw new Error(`runner ${o.runner} has no project ${o.project}`);
+    const mode: Mode = o.mode && (MODES as readonly string[]).includes(o.mode) ? o.mode : 'default';
+    const id = randomUUID();
+    const now = Date.now();
+    const title = titleFrom(o.text);
+    this.store.create({
+      id, runner: o.runner, account: conn.entry.account, machine: conn.hello.machine, project: project.name, cwd: project.path,
+      title, status: 'starting', mode, model: o.model || null, owner: o.owner, created_at: now, last_activity: now,
+      fault: null, detail: null, cost_usd: 0, tokens_in: 0, tokens_out: 0, origin: 'casa', api_key_source: null, archived: 0,
+    });
+    try {
+      const paths = await this.uploadFiles(o.runner, project.path, o.files ?? []);
+      const { blocks, fids } = this.content(id, o.text, o.images ?? [], paths);
+      this.ingest(this.store.get(id)!, null, now, { k: 'user', text: o.text, images: fids, files: paths, by: o.owner });
+      await this.request(o.runner, 'start', { sid: id, project: project.name, content: blocks, model: o.model || null, mode, title });
+    } catch (err) {
+      this.ingest(this.store.get(id)!, null, Date.now(), { k: 'status', status: 'error', detail: (err as Error).message });
+      throw err;
+    }
+    return this.store.get(id)!;
+  }
+
+  online(runnerId: string): boolean {
+    const c = this.runners.get(runnerId);
+    return !!c?.hello && c.ws.readyState === 1;
+  }
+
+  /**
+   * A follow-up. Refused OUTRIGHT while the session's runner is offline — the
+   * history stays readable, but a prompt is never recorded as sent when there
+   * is nobody to send it to. (Devon, 2026-12-01: queue or refuse visibly, never
+   * drop silently. Refusing is the honest one: a queued prompt would run hours
+   * later against a tree that has moved on.) If delivery fails after the
+   * prompt was recorded, the log says so right under it.
+   */
+  async send(row: SessionRow, o: { text: string; images?: ImageIn[]; files?: FileIn[]; by: string }): Promise<void> {
+    if (row.status === 'fault') throw new Error('this session stopped at a billing gate; start a new one');
+    if (!this.online(row.runner)) throw new OfflineError(row.runner);
+    const paths = await this.uploadFiles(row.runner, row.cwd, o.files ?? []);
+    const { blocks, fids } = this.content(row.id, o.text, o.images ?? [], paths);
+    this.ingest(row, null, Date.now(), { k: 'user', text: o.text, images: fids, files: paths, by: o.by });
+    const takeover = row.origin === 'takeover' && !this.store.events(row.id).some((x) => x.e.k === 'init');
+    try {
+      await this.request(row.runner, 'send', { sid: row.id, cwd: row.cwd, mode: row.mode, model: row.model, content: blocks, takeover });
+    } catch (err) {
+      this.ingest(this.store.get(row.id)!, null, Date.now(), { k: 'note', level: 'error', text: `Not delivered: ${(err as Error).message}` });
+      throw err;
+    }
+  }
+
+  async answer(row: SessionRow, rid: string, a: Record<string, unknown>): Promise<void> {
+    if (!this.store.pendingRids(row.id).includes(rid)) throw new Error('that request is no longer waiting');
+    await this.request(row.runner, 'answer', { sid: row.id, rid, answer: a });
+  }
+}

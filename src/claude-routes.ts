@@ -1,0 +1,264 @@
+/**
+ * HTTP routes for the Claude page. Admin-only (`claude` surface), audited, and
+ * absent — 404 for everything — unless this process has runners configured and
+ * is not the fixture-mode demo. See src/claude.ts for the design.
+ */
+import type { FastifyInstance } from 'fastify';
+import { createReadStream, existsSync } from 'node:fs';
+import { join } from 'node:path';
+import type { Policy } from './policy.js';
+import { canSurface } from './policy.js';
+import type { Principal } from './auth.js';
+import type { Audit } from './audit.js';
+import { verify } from './sign.js';
+import { MODES, OfflineError, type ClaudeHub, type FileIn, type ImageIn, type Mode, type SessionRow } from './claude.js';
+
+const notFound = (reply: any) => reply.code(404).send({ error: 'not_found' });
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+/** Phone photos and file uploads ride in JSON as base64. */
+const BODY_LIMIT = 64 * 1024 * 1024;
+
+/** How a stored file is served. Anything that can run script is sandboxed. */
+export function fileHeaders(mime: string, name: string): Record<string, string> {
+  const safe = name.replace(/[^\w.\- ()]+/g, '_');
+  const h: Record<string, string> = {
+    'content-type': mime,
+    'x-content-type-options': 'nosniff',
+    'cache-control': 'private, max-age=600',
+    // An opaque origin for every file: an HTML page Claude made, or an SVG,
+    // can run its own script but can never read casa's cookie or call its API.
+    'content-security-policy': "sandbox allow-scripts allow-popups; default-src 'self' data: blob: 'unsafe-inline' 'unsafe-eval'; img-src * data: blob:",
+  };
+  const inline = /^(image\/(png|jpeg|gif|webp|svg\+xml)|text\/(html|plain|markdown|csv)|application\/(pdf|json))$/.test(mime);
+  h['content-disposition'] = `${inline ? 'inline' : 'attachment'}; filename="${safe}"`;
+  return h;
+}
+
+export function registerClaudeRoutes(app: FastifyInstance, deps: {
+  hub: ClaudeHub | null; policy: Policy; audit: Audit; signingSecret: string;
+}): void {
+  const { hub, policy, audit } = deps;
+
+  const gate = (req: any, reply: any): Principal | null => {
+    if (!hub) { notFound(reply); return null; }
+    const p = req.principal as Principal;
+    const d = canSurface(policy, p.role, 'claude');
+    if (!d.allow) {
+      audit.log({ user: p.user, role: p.role, device: p.device, source: 'ui', method: `${req.method} ${req.url.split('?')[0]}`, target: 'claude', decision: 'deny', reason: d.reason });
+      notFound(reply);
+      return null;
+    }
+    return p;
+  };
+
+  const log = (p: Principal, req: any, target: string, params?: unknown) => audit.log({
+    user: p.user, role: p.role, device: p.device, source: 'ui',
+    method: `${req.method} ${req.routeOptions?.url ?? req.url.split('?')[0]}`, target, params, decision: 'allow',
+  });
+
+  /** Runner-side failures are the user's business: shown, not swallowed. */
+  const fail = (reply: any, err: unknown) => {
+    if (err instanceof OfflineError) return reply.code(409).send({ error: 'runner_offline', detail: err.message });
+    return reply.code(502).send({ error: 'runner_error', detail: (err as Error).message });
+  };
+
+  const session = (req: any, reply: any): SessionRow | null => {
+    const id = String(req.params.id ?? '');
+    const row = UUID.test(id) ? hub!.store.get(id) : null;
+    if (!row) { notFound(reply); return null; }
+    return row;
+  };
+
+  app.get('/api/v1/claude', async (req, reply) => {
+    if (!gate(req, reply)) return;
+    return hub!.overview();
+  });
+
+  app.post<{ Body: { runner?: string; project?: string; text?: string; images?: ImageIn[]; files?: FileIn[]; model?: string; mode?: Mode } }>(
+    '/api/v1/claude/sessions', { bodyLimit: BODY_LIMIT }, async (req, reply) => {
+      const p = gate(req, reply);
+      if (!p) return;
+      const b = req.body ?? {};
+      const text = String(b.text ?? '').trim();
+      if (!text && !(b.images ?? []).length) return reply.code(400).send({ error: 'empty_prompt' });
+      if (b.mode && !(MODES as readonly string[]).includes(b.mode)) return reply.code(400).send({ error: 'bad_mode' });
+      const bad = hub!.validateAttachments(b.images, b.files);
+      if (bad) return reply.code(400).send({ error: 'bad_attachment', detail: bad });
+      log(p, req, `${b.runner}/${b.project}`, { mode: b.mode ?? 'default', model: b.model ?? null, images: (b.images ?? []).length, files: (b.files ?? []).length });
+      try {
+        return await hub!.start({ runner: String(b.runner ?? ''), project: String(b.project ?? ''), text, images: b.images, files: b.files, model: b.model ?? null, mode: b.mode, owner: p.user });
+      } catch (err) { return fail(reply, err); }
+    });
+
+  app.get<{ Params: { id: string }; Querystring: { after?: string } }>('/api/v1/claude/sessions/:id', async (req, reply) => {
+    if (!gate(req, reply)) return;
+    const row = session(req, reply);
+    if (!row) return;
+    const after = Math.max(0, Number(req.query.after) || 0);
+    return {
+      session: row,
+      online: hub!.online(row.runner),
+      events: hub!.store.events(row.id, after).map((x) => ({ ...x, e: hub!.decorate(x.e) })),
+      pending: hub!.store.pending(row.id),
+    };
+  });
+
+  app.post<{ Params: { id: string }; Body: { text?: string; images?: ImageIn[]; files?: FileIn[] } }>(
+    '/api/v1/claude/sessions/:id/message', { bodyLimit: BODY_LIMIT }, async (req, reply) => {
+      const p = gate(req, reply);
+      if (!p) return;
+      const row = session(req, reply);
+      if (!row) return;
+      const b = req.body ?? {};
+      const text = String(b.text ?? '').trim();
+      if (!text && !(b.images ?? []).length) return reply.code(400).send({ error: 'empty_prompt' });
+      const bad = hub!.validateAttachments(b.images, b.files);
+      if (bad) return reply.code(400).send({ error: 'bad_attachment', detail: bad });
+      log(p, req, row.id, { images: (b.images ?? []).length, files: (b.files ?? []).length });
+      try { await hub!.send(row, { text, images: b.images, files: b.files, by: p.user }); return { ok: true }; } catch (err) { return fail(reply, err); }
+    });
+
+  app.post<{ Params: { id: string }; Body: { rid?: string; behavior?: string; always?: boolean; message?: string; answers?: Record<string, string>; then_mode?: string } }>(
+    '/api/v1/claude/sessions/:id/answer', async (req, reply) => {
+      const p = gate(req, reply);
+      if (!p) return;
+      const row = session(req, reply);
+      if (!row) return;
+      const b = req.body ?? {};
+      if (b.behavior !== 'allow' && b.behavior !== 'deny') return reply.code(400).send({ error: 'bad_behavior' });
+      log(p, req, row.id, { rid: b.rid, behavior: b.behavior, always: !!b.always });
+      try {
+        await hub!.answer(row, String(b.rid ?? ''), {
+          behavior: b.behavior, always: !!b.always, message: b.message ? String(b.message).slice(0, 2000) : undefined,
+          answers: b.answers && typeof b.answers === 'object' ? b.answers : undefined,
+          then_mode: b.then_mode && (MODES as readonly string[]).includes(b.then_mode) ? b.then_mode : undefined,
+        });
+        return { ok: true };
+      } catch (err) { return fail(reply, err); }
+    });
+
+  const control = (path: string, op: string, args: (b: any, row: SessionRow) => Record<string, unknown> | string) =>
+    app.post<{ Params: { id: string }; Body: any }>(`/api/v1/claude/sessions/:id/${path}`, async (req, reply) => {
+      const p = gate(req, reply);
+      if (!p) return;
+      const row = session(req, reply);
+      if (!row) return;
+      const a = args(req.body ?? {}, row);
+      if (typeof a === 'string') return reply.code(400).send({ error: a });
+      log(p, req, row.id, a);
+      try { return await hub!.request(row.runner, op, { sid: row.id, ...a }); } catch (err) { return fail(reply, err); }
+    });
+
+  control('interrupt', 'interrupt', () => ({}));
+  control('close', 'close', () => ({}));
+  control('model', 'model', (b) => ({ model: b.model ? String(b.model).slice(0, 80) : null }));
+
+  // Mode is recorded even while the process is closed: it applies at resume.
+  app.post<{ Params: { id: string }; Body: { mode?: string } }>('/api/v1/claude/sessions/:id/mode', async (req, reply) => {
+    const p = gate(req, reply);
+    if (!p) return;
+    const row = session(req, reply);
+    if (!row) return;
+    const mode = String(req.body?.mode ?? '');
+    if (!(MODES as readonly string[]).includes(mode)) return reply.code(400).send({ error: 'bad_mode' });
+    log(p, req, row.id, { mode });
+    try {
+      const r = hub!.online(row.runner) ? await hub!.request<{ live: boolean; mode: Mode }>(row.runner, 'mode', { sid: row.id, mode }) : { live: false, mode };
+      if (!r.live) hub!.ingest(row, null, Date.now(), { k: 'mode', mode });
+      return r;
+    } catch (err) { return fail(reply, err); }
+  });
+
+  app.post<{ Params: { id: string }; Body: { title?: string } }>('/api/v1/claude/sessions/:id/rename', async (req, reply) => {
+    const p = gate(req, reply);
+    if (!p) return;
+    const row = session(req, reply);
+    if (!row) return;
+    const title = String(req.body?.title ?? '').trim().slice(0, 120);
+    if (!title) return reply.code(400).send({ error: 'empty_title' });
+    log(p, req, row.id, { title });
+    hub!.store.update(row.id, { title });
+    hub!.broadcastOverview();
+    // Best effort: casa's index is the authority on the title.
+    if (hub!.online(row.runner)) hub!.request(row.runner, 'rename', { sid: row.id, cwd: row.cwd, title }).catch(() => {});
+    return { ok: true, title };
+  });
+
+  app.post<{ Params: { id: string }; Body: { archived?: boolean } }>('/api/v1/claude/sessions/:id/archive', async (req, reply) => {
+    const p = gate(req, reply);
+    if (!p) return;
+    const row = session(req, reply);
+    if (!row) return;
+    log(p, req, row.id, { archived: req.body?.archived !== false });
+    hub!.store.update(row.id, { archived: req.body?.archived === false ? 0 : 1 });
+    hub!.broadcastOverview();
+    return { ok: true };
+  });
+
+  // ------------------------------------------- sessions casa did not start ---
+  app.get<{ Querystring: { runner?: string } }>('/api/v1/claude/external', async (req, reply) => {
+    if (!gate(req, reply)) return;
+    const runner = String(req.query.runner ?? '');
+    try { return { runner, sessions: await hub!.request(runner, 'external_list', { owned: hub!.store.ids() }, 20_000) }; } catch (err) { return fail(reply, err); }
+  });
+
+  app.get<{ Params: { runner: string; id: string }; Querystring: { cwd?: string } }>('/api/v1/claude/external/:runner/:id', async (req, reply) => {
+    if (!gate(req, reply)) return;
+    if (!UUID.test(req.params.id)) return notFound(reply);
+    try {
+      return await hub!.request(req.params.runner, 'external_read', { id: req.params.id, cwd: req.query.cwd || undefined }, 30_000);
+    } catch (err) { return fail(reply, err); }
+  });
+
+  /**
+   * Adopt a transcript into casa's index so it can be resumed from the phone.
+   * Needs `confirm: true` from an explicit tap, and the RUNNER re-checks that
+   * the session is not live elsewhere — now, and again at the first send.
+   */
+  app.post<{ Params: { runner: string; id: string }; Body: { confirm?: boolean; cwd?: string; title?: string } }>(
+    '/api/v1/claude/external/:runner/:id/takeover', async (req, reply) => {
+      const p = gate(req, reply);
+      if (!p) return;
+      const { runner, id } = req.params;
+      if (!UUID.test(id)) return notFound(reply);
+      if (req.body?.confirm !== true) return reply.code(400).send({ error: 'confirm_required' });
+      if (hub!.store.get(id)) return reply.code(409).send({ error: 'already_in_casa' });
+      const entry = hub!.entries.find((e) => e.id === runner);
+      const hello = hub!.runnerList().find((r) => r.id === runner);
+      if (!entry || !hello) return notFound(reply);
+      const cwd = String(req.body?.cwd ?? '');
+      const project = hello.projects.find((x) => cwd === x.path || cwd.startsWith(x.path.endsWith('/') ? x.path : `${x.path}/`));
+      if (!project) return reply.code(400).send({ error: 'not_in_a_project', detail: `${cwd} is not inside any of ${runner}'s projects` });
+      log(p, req, id, { runner, cwd });
+      try { await hub!.request(runner, 'takeover_check', { id }); } catch (err) { return fail(reply, err); }
+      const now = Date.now();
+      hub!.store.create({
+        id, runner, account: entry.account, machine: hello.machine ?? runner, project: project.name, cwd,
+        title: String(req.body?.title ?? 'Taken over').slice(0, 120), status: 'done', mode: 'default', model: null, owner: p.user,
+        created_at: now, last_activity: now, fault: null, detail: null, cost_usd: 0, tokens_in: 0, tokens_out: 0,
+        origin: 'takeover', api_key_source: null, archived: 0,
+      });
+      hub!.ingest(hub!.store.get(id)!, null, now, { k: 'note', text: `Taken over from ${hello.machine ?? runner}. Earlier history lives in the transcript; send a message to resume.` });
+      hub!.broadcastOverview();
+      return hub!.store.get(id);
+    });
+
+  // ------------------------------------------------------------- files ---
+  /**
+   * The signed-URL pattern, like every other <img>/<iframe> asset in casa: the
+   * signature is minted only by routes that already passed the admin gate.
+   */
+  app.get<{ Params: { id: string }; Querystring: { exp?: string; sig?: string } }>('/api/v1/s/cfile/:id', async (req, reply) => {
+    if (!hub) return notFound(reply);
+    const id = req.params.id;
+    if (!UUID.test(id)) return notFound(reply);
+    if (!verify(deps.signingSecret, `/api/v1/s/cfile/${id}`, Number(req.query.exp), String(req.query.sig ?? ''))) {
+      return reply.code(403).send({ error: 'bad_signature' });
+    }
+    const f = hub.store.file(id);
+    const path = join(hub.store.filesDir, id);
+    if (!f || !existsSync(path)) return notFound(reply);
+    reply.headers(fileHeaders(f.mime, f.name));
+    return reply.send(createReadStream(path));
+  });
+}

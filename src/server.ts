@@ -17,6 +17,8 @@ import { People, loadPeople } from './people.js';
 import { CRED_PREFIX, DeviceCreds, denyScoped, devicePrincipal } from './devicecreds.js';
 import { serveStatic } from './static.js';
 import { MapNudge, fanOut } from './nudge.js';
+import { ClaudeHub, ClaudeStore, authenticateRunner, claudeAvailableFor, parseRunners } from './claude.js';
+import { registerClaudeRoutes } from './claude-routes.js';
 
 const policy = loadPolicy();
 const users = loadUsers();
@@ -634,6 +636,21 @@ app.get<{ Querystring: { limit?: string; user?: string; decision?: string } }>(
 
 registerRoutes(app, { policy, audit, ha, push, chat, people, creds });
 
+/*
+ * Claude Code from the phone. Built only when this process may have it: never
+ * in fixture mode, and only with runners configured. Otherwise `claude` is
+ * null and every route under it answers 404, the WebSocket paths included.
+ */
+const claudeRunners = parseRunners(env.claudeRunners);
+for (const prob of claudeRunners.problems) app.log.error(`CASA_CLAUDE_RUNNERS: ${prob}`);
+const claude = claudeAvailableFor((k) => (k === 'CASA_FIXTURE_FILE' ? env.fixtureFile : k === 'CASA_CLAUDE_RUNNERS' ? env.claudeRunners : undefined))
+  ? new ClaudeHub(new ClaudeStore(env.dataDir), claudeRunners.entries, {
+      push, audit, log: (m) => app.log.info(m), signingSecret: env.signingSecret, urlTtlSec: env.assetUrlTtlSec,
+    })
+  : null;
+if (claude) app.log.info(`claude: ${claudeRunners.entries.length} runner(s) configured: ${claudeRunners.entries.map((e) => `${e.id}/${e.account}`).join(', ')}`);
+registerClaudeRoutes(app, { hub: claude, policy, audit, signingSecret: env.signingSecret });
+
 // The web UI is served from this same origin: one origin means no CORS, and
 // the browser's token never has to cross one.
 app.setNotFoundHandler(async (req, reply) => {
@@ -694,8 +711,50 @@ nudge.onFlush((keys) => {
 });
 people.onChange((person) => nudge.touch(person));
 
+const claudeWss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 * 1024 });
+
+/** The Claude page's two sockets: runners dialling in, and the phone. */
+async function claudeUpgrade(request: any, socket: any, head: any, url: string): Promise<void> {
+  const path = url.split('?')[0];
+  const ip = String(request.headers['cf-connecting-ip'] ?? request.socket?.remoteAddress ?? '?');
+  if (!claude) { socket.write('HTTP/1.1 404 Not Found\r\n\r\n'); socket.destroy(); return; }
+  if (path === '/api/v1/claude/runner') {
+    const a = authenticateRunner(request.headers.authorization, claude.entries);
+    if (!a.ok) {
+      claude.noteRejected(a.claimed, a.reason, ip);
+      claude.broadcastOverview();
+      socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    claudeWss.handleUpgrade(request, socket, head, (ws) => {
+      audit.log({ user: `runner:${a.entry.id}`, role: 'runner', source: 'system', method: 'WS /api/v1/claude/runner', target: a.entry.account, decision: 'allow', params: { ip } });
+      claude.attachRunner(ws, a.entry, ip);
+    });
+    return;
+  }
+  if (path === '/api/v1/claude/stream') {
+    // Cookie sessions only: this is the page's own socket.
+    const sid = readCookie(request.headers.cookie, SID);
+    const row = sid ? sessions.get(sid) : null;
+    if (!row || !canSurface(policy, row.role, 'claude').allow) {
+      socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    const principal: Principal = { sub: row.sub, user: row.user, role: row.role, device: row.device, stepUpAt: row.auth_time, amr: [], via: 'oidc' };
+    claudeWss.handleUpgrade(request, socket, head, (ws) => claude.attachPhone(ws, principal));
+    return;
+  }
+  socket.destroy();
+}
+
 app.server.on('upgrade', async (request, socket, head) => {
   const url = request.url ?? '';
+  if (url.startsWith('/api/v1/claude/')) {
+    await claudeUpgrade(request, socket, head, url);
+    return;
+  }
   if (!url.startsWith('/api/v1/stream')) {
     socket.destroy();
     return;

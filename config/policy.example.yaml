@@ -37,6 +37,11 @@ surfaces:
   # the whole group is absent unless CASA_RELOGIN_URL is set — which it is not
   # on the demo. See src/agentlogin.ts.
   agent:    { roles: [admin] }
+  # Claude Code from the phone: start, watch and steer coding sessions on the
+  # machines that run a casa-runner. Admin only. The whole surface is absent
+  # unless CASA_CLAUDE_RUNNERS is set, and always absent in fixture mode (the
+  # demo), whatever this line says. See src/claude.ts.
+  claude:   { roles: [admin] }
 
 # Entities the in-app assistant may NEVER call, whatever the person's own
 # policy says. Its only move for these is `request_confirmation`, which hands

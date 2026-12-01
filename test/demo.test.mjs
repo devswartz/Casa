@@ -117,7 +117,10 @@ test('the demo is in fixture mode and the live api is not', () => {
   // Notivelo's real users, and the Apps page shows them. src/apps.ts also
   // refuses in fixture mode; this is the other half.
   for (const secret of ['CASA_HA_TOKEN', 'CASA_SURE_KEY', 'ANTHROPIC_API_KEY', 'CASA_SIGNING_SECRET',
-                        'CASA_RELOGIN_URL', 'CASA_RELOGIN_TOKEN', 'CASA_PROMETHEUS_URL']) {
+                        'CASA_RELOGIN_URL', 'CASA_RELOGIN_TOKEN', 'CASA_PROMETHEUS_URL',
+                        // Claude Code from the phone. src/claude.ts refuses in
+                        // fixture mode too; this is the other half.
+                        'CASA_CLAUDE_RUNNERS']) {
     assert.equal(demoEnv[secret], undefined, `demo: must not set ${secret}`);
   }
 });

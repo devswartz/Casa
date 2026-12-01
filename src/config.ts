@@ -212,6 +212,14 @@ export const env = {
   reloginUrl: (process.env.CASA_RELOGIN_URL ?? '').replace(/\/+$/, ''),
   reloginToken: process.env.CASA_RELOGIN_TOKEN ?? '',
 
+  /*
+   * Claude Code from the phone: the runners allowed to dial in, as
+   * `id:account:sha256-of-secret[,…]`. casa holds hashes only and no Claude
+   * credential of any kind. Empty on the demo, which with the fixture-mode
+   * refusal in src/claude.ts keeps the whole surface off the public instance.
+   */
+  claudeRunners: process.env.CASA_CLAUDE_RUNNERS ?? '',
+
   // Assistant
   anthropicKey: process.env.ANTHROPIC_API_KEY ?? '',
   chatModel: process.env.CASA_CHAT_MODEL ?? 'claude-opus-5',
