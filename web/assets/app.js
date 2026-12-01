@@ -6,24 +6,24 @@
  * it renders whatever /api/v1/rooms returns, so the curated list and the
  * policy decide what exists, never this file.
  */
-import './shell.js?v=22';   // desktop sidebar furniture, keyboard, service worker — see shell.js
-import { hueOf, svg } from './icons.js?v=22';
-import { labDetailHtml, labOverviewHtml } from './lab-view.js?v=22';
-import { cameraDetailHtml, camerasHtml, liveHtml, olderHtml, playerHtml } from './cameras-view.js?v=22';
-import { SPEEDS, clockOf } from './timeline-view.js?v=22';
-import { moneyCategoryHtml, moneyHtml, moneyLockedHtml } from './money-view.js?v=22';
-import { appDetailHtml, appsHtml } from './apps-view.js?v=22';
-import { detailHtml } from './thing-view.js?v=22';
-import { createMapTab, standDownIfRevoked } from './map-view.js?v=22';
+import './shell.js?v=23';   // desktop sidebar furniture, keyboard, service worker — see shell.js
+import { hueOf, svg } from './icons.js?v=23';
+import { labDetailHtml, labOverviewHtml } from './lab-view.js?v=23';
+import { cameraDetailHtml, camerasHtml, liveHtml, olderHtml, playerHtml } from './cameras-view.js?v=23';
+import { SPEEDS, clockOf } from './timeline-view.js?v=23';
+import { moneyCategoryHtml, moneyHtml, moneyLockedHtml } from './money-view.js?v=23';
+import { appDetailHtml, appsHtml } from './apps-view.js?v=23';
+import { detailHtml } from './thing-view.js?v=23';
+import { createMapTab, standDownIfRevoked } from './map-view.js?v=23';
 import {
-  ago, askHtml, attachVerdict, composerHtml, isHeic, extComposer, extHeadHtml, extViewState, latestTodos, listHtml, logHtml, machineName, md, mergeSessions,
+  ago, askHtml, attachVerdict, composerHtml, isHeic, extComposer, extHeadHtml, extViewState, latestTodos, limitNote, listHtml, logHtml, machineName, md, mergeSessions,
   newHtml, sessionHeadHtml, todoHtml,
-} from './claude-view.js?v=22';
-import { archivedHtml, handoffDocHtml, handoffSheetHtml, handoffTarget, movedHtml, selectBarHtml } from './handoff-view.js?v=22';
-import { defaultsHtml, teamPanelHtml, workerBarHtml, workerHeadHtml } from './team-view.js?v=22';
-import { followDom } from './claude-scroll.js?v=22';
-import { goBack, goTo, replaceWith } from './claude-nav.js?v=22';
-import { meterHtml, settingsHtml, usageHtml } from './usage-view.js?v=22';
+} from './claude-view.js?v=23';
+import { archivedHtml, handoffDocHtml, handoffSheetHtml, handoffTarget, movedHtml, selectBarHtml } from './handoff-view.js?v=23';
+import { defaultsHtml, teamPanelHtml, workerBarHtml, workerHeadHtml } from './team-view.js?v=23';
+import { followDom } from './claude-scroll.js?v=23';
+import { goBack, goTo, replaceWith } from './claude-nav.js?v=23';
+import { meterHtml, settingsHtml, usageHtml } from './usage-view.js?v=23';
 
 const S = { me: null, data: null, states: new Map(), ws: null, view: 'home', route: 'home' };
 
@@ -1691,7 +1691,7 @@ async function claudeSendExt(text, images, files) {
   }
   const sid = d.id || v.id;
   const m = await api(`/api/v1/claude/sessions/${sid}/message`, { method: 'POST', body: JSON.stringify({ text, images, files }) });
-  if (!m.ok) { const e = await m.json().catch(() => ({})); banner(`Not sent: ${e.detail || e.error || m.status}`); } else CL.draft = { text: '', images: [], files: [] };
+  if (!m.ok) { const e = await m.json().catch(() => ({})); banner(`Not sent: ${e.detail || e.error || m.status}`); } else claudeClearDraft();
   // It is casa's now: drop it from the machine's list until the next fetch says so too.
   const x = CL.ext[v.runner];
   if (x?.sessions) x.sessions = x.sessions.filter((s) => s.id !== v.id);
@@ -1761,9 +1761,13 @@ async function claudeTeamDefaults(form) {
 function claudePaintLog() {
   const log = $('cl-log');
   if (!log) return;
-  const open = [...log.querySelectorAll('details')].map((d) => d.open);
+  const open = [...log.querySelectorAll('details:not(.csteps)')].map((d) => d.open);
+  const openSteps = new Set([...log.querySelectorAll('details.csteps[open]')].map((d) => d.dataset.key));
   log.innerHTML = logHtml(CL.events);
-  log.querySelectorAll('details').forEach((d, i) => { if (i < open.length) d.open = open[i]; });
+  log.querySelectorAll('details:not(.csteps)').forEach((d, i) => { if (i < open.length) d.open = open[i]; });
+  log.querySelectorAll('details.csteps').forEach((d) => { if (openSteps.has(d.dataset.key)) d.open = true; });
+  const lim = $('cl-limit');
+  if (lim) lim.innerHTML = limitNote(CL.events);
   const todos = latestTodos(CL.events);
   const t = $('cl-todo');
   if (t) { t.innerHTML = todos && todos.length ? todoHtml(todos, true) : ''; }
@@ -1871,6 +1875,17 @@ function claudeAttach(input) {
   return claudeAddFiles(list);
 }
 
+/** A successful send always empties the input and the pending attachments. The
+ *  textarea is looked up NOW: a repaint during the request replaces it, and the
+ *  old reference (or the repaint's read-back of the live value) used to bring
+ *  the sent text back. */
+function claudeClearDraft() {
+  CL.draft = { text: '', images: [], files: [] };
+  CL.slash = null;
+  const ta = $('cl-comp')?.querySelector('textarea');
+  if (ta) { ta.value = ''; autosize(ta); }
+}
+
 async function claudeSend(compactFirst) {
   if (CL.sending) return;
   const ta = $('cl-comp')?.querySelector('textarea');
@@ -1896,17 +1911,17 @@ async function claudeSend(compactFirst) {
       const r = await api('/api/v1/claude/sessions', { method: 'POST', body: JSON.stringify(body) });
       const d = await r.json().catch(() => ({}));
       if (!r.ok) { banner(`Not started: ${d.detail || d.error || r.status}`); return; }
-      CL.draft = { text: '', images: [], files: [] };
+      claudeClearDraft();
       claudeReplace(`claude/${d.id}`);
       return;
     }
     const r = await api(`/api/v1/claude/sessions/${CL.sid}/message`, { method: 'POST', body: JSON.stringify({ text, images, files, compact_first: compactFirst === true }) });
     const d = await r.json().catch(() => ({}));
     if (!r.ok) { banner(r.status === 409 ? `Not sent — ${d.detail || 'the machine is offline'}` : `Not sent: ${d.detail || d.error || r.status}`); return; }
-    CL.draft = { text: '', images: [], files: [] };
-    CL.slash = null;
-    if (ta) ta.value = '';
+    claudeClearDraft();
     claudePaintComposer();
+  } catch (err) {
+    banner(`Not sent: ${err?.message || 'network error'}. Your message is still in the box.`);
   } finally { CL.sending = false; }
 }
 
@@ -2196,7 +2211,7 @@ async function renderClaude(route) {
     }
     if (CL.meter?.session_id !== sub) CL.meter = null;
     if (CL.team && CL.team.root?.id !== sub && !(CL.team.members || []).some((m) => m.id === sub)) CL.team = null;
-    main(`<div id="cl-head"></div><div id="cl-team"></div><div id="cl-meter"></div><div id="cl-todo"></div><div class="clog" id="cl-log"></div><div class="clive" id="cl-live" hidden></div><div class="cpending" id="cl-pend"></div><button class="clatest" data-latest type="button" hidden>↓ Latest</button><div id="cl-comp"></div>`);
+    main(`<div id="cl-head"></div><div id="cl-limit"></div><div id="cl-team"></div><div id="cl-meter"></div><div id="cl-todo"></div><div class="clog" id="cl-log"></div><div class="clive" id="cl-live" hidden></div><div class="cpending" id="cl-pend"></div><button class="clatest" data-latest type="button" hidden>↓ Latest</button><div id="cl-comp"></div>`);
     // Opens on the latest message (or the open approval), and follows only while the reader is at the bottom.
     CL.follow = followDom({ watch: [$('cl-log'), $('cl-live'), $('cl-pend')], pend: $('cl-pend'), pill: el.querySelector('[data-latest]'), root: el });
     claudeFocus();

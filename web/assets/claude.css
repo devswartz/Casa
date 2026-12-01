@@ -452,3 +452,16 @@ pre.code{margin:6px 0;padding:9px 10px;border-radius:10px;background:rgba(0,0,0,
 .cthumbn{flex:none;font-size:12px;color:var(--ink-2);margin-left:2px}
 .cnote.warn svg{color:hsl(38 95% 62%)}
 .cnote.warn{color:hsl(38 90% 78%)}
+/* folded steps between messages */
+.csteps{margin:2px 0}
+.csteps>summary{display:flex;align-items:center;gap:4px;list-style:none;cursor:pointer;font-size:12px;color:var(--mute);padding:3px 2px;min-width:0}
+.csteps>summary::-webkit-details-marker{display:none}
+.csteps>summary svg{width:15px;height:15px;flex:none;transition:transform .15s}
+.csteps[open]>summary svg{transform:rotate(90deg)}
+.csteps>summary span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.csteps>summary .sbad{width:6px;height:6px;border-radius:50%;background:hsl(6 80% 60%);flex:none;margin-left:2px}
+.csteps>summary em{display:inline-flex;align-items:center;gap:4px;margin-left:auto;font-style:normal;color:hsl(196 90% 66%);flex:none;max-width:45%;overflow:hidden;white-space:nowrap}
+.csteps>summary em .tdot{width:6px;height:6px;border-radius:50%;background:hsl(196 90% 60%);animation:cpulse 1.2s ease-in-out infinite}
+.csteps .stepsb{display:flex;flex-direction:column;gap:6px;margin:4px 0 6px 6px;padding-left:8px;border-left:1px solid rgba(255,255,255,.1)}
+#cl-limit:empty{display:none}
+#cl-limit .cline{margin:0 0 8px}

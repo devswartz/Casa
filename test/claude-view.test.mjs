@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import {
   LIVE_MS, applyFilter, askHtml, badge, bucketOf, buildLog, composerHtml, diffHtml, diffLines, extComposer, extHeadHtml, extState,
   extViewState, indicatorHtml, listHtml, logHtml, machineName, md, mediaHtml, mergeSessions, newHtml, popoverHtml, runnerState,
-  attachVerdict, isHeic, sessionHeadHtml, usageLine, whenLabel,
+  attachVerdict, isHeic, limitNote, sessionHeadHtml, usageLine, whenLabel,
 } from '../web/assets/claude-view.js';
 
 const ev = (list) => list.map((e, i) => ({ seq: i + 1, ts: 0, e }));
@@ -368,4 +368,34 @@ test('attachVerdict: images re-encoded, limits and odd types explained, never si
   assert.match(attachVerdict({ name: 'a.bmp', type: 'image/bmp', size: 1 }, 0).error, /BMP/);
   assert.equal(attachVerdict({ name: 'a.pdf', type: 'application/pdf', size: 1 }, 0), 'file');
   assert.equal(isHeic({ name: 'x.heif', type: '' }), true);
+});
+
+test('transcript folds steps between messages into one row; asks, replies and limits stay out of it', () => {
+  const ev = (e, n) => ({ seq: n, e });
+  const events = [
+    ev({ k: 'user', text: 'go' }, 1),
+    ev({ k: 'thinking', text: 'hm' }, 2),
+    ev({ k: 'tool', id: 'a', name: 'mcp__casa__start_worker', input: {} }, 3),
+    ev({ k: 'result', id: 'a', text: 'ok' }, 4),
+    ev({ k: 'tool', id: 'b', name: 'mcp__casa__merge_worker', input: {} }, 5),
+    ev({ k: 'result', id: 'b', text: 'x', error: true }, 6),
+    ev({ k: 'note', text: 'Started worker w1' }, 7),
+    ev({ k: 'limit', info: { status: 'allowed_warning', utilization: 0.9, type: 'five_hour' } }, 8),
+    ev({ k: 'tool', id: 'c', name: 'Grep', input: {} }, 9),
+    ev({ k: 'text', text: 'All done' }, 10),
+  ];
+  const html = logHtml(events);
+  assert.equal((html.match(/class="csteps/g) || []).length, 1);
+  assert.match(html, /4 steps · started 1 worker · merged 1/);
+  assert.match(html, /csteps live bad/);
+  assert.match(html, /class="cuser"/);
+  assert.match(html, /All done/);
+  assert.ok(html.indexOf('csteps') > html.indexOf('cuser') && html.indexOf('csteps') < html.indexOf('All done'));
+  assert.doesNotMatch(html.replace(/<details class="csteps[\s\S]*?<\/details>/, ''), /Subscription limit/);
+  assert.match(limitNote(events), /Subscription limit.*allowed_warning/);
+  assert.equal(limitNote([ev({ k: 'limit', info: { status: 'allowed', utilization: 0.1 } }, 1)]), '');
+  // a call waiting on the user is never folded
+  const waiting = logHtml([ev({ k: 'tool', id: 'q', name: 'AskUserQuestion', input: {} }, 1), ev({ k: 'ask', rid: 'r1', tool_use_id: 'q', tool: 'AskUserQuestion' }, 2)]);
+  assert.match(waiting, /ctool wait/);
+  assert.doesNotMatch(waiting, /csteps/);
 });

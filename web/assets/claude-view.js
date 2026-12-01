@@ -9,11 +9,11 @@
  * a live checklist pinned above the conversation, subagents as one folded
  * group with their own steps inside, ExitPlanMode as a plan to approve.
  */
-import { svg } from './icons.js?v=22';
-import { esc } from './parts.js?v=22';
-import { chipUsageHtml, popoverUsageRows } from './usage-view.js?v=22';
-import { teamCardHtml, teamEventHtml, teamToolLine, teamsOf } from './team-view.js?v=22';
-import { handoffCardHtml } from './handoff-view.js?v=22';
+import { svg } from './icons.js?v=23';
+import { esc } from './parts.js?v=23';
+import { chipUsageHtml, popoverUsageRows } from './usage-view.js?v=23';
+import { teamCardHtml, teamEventHtml, teamToolLine, teamsOf } from './team-view.js?v=23';
+import { handoffCardHtml } from './handoff-view.js?v=23';
 
 export const MODES = [
   ['default', 'Ask'], ['acceptEdits', 'Accept edits'], ['plan', 'Plan'], ['bypassPermissions', 'Bypass'],
@@ -302,11 +302,7 @@ function itemHtml(ev, log, now) {
       const u = e.usage || {};
       return `<div class="cline meta${e.subtype === 'success' ? '' : ' bad'}">${e.subtype === 'success' ? 'Turn done' : esc(e.error || e.subtype)}${e.ms ? ` · ${(e.ms / 1000).toFixed(1)}s` : ''}${u.output != null ? ` · ${tokens((u.input || 0) + (u.cache_read || 0) + (u.cache_write || 0))} in / ${tokens(u.output)} out` : ''}</div>`;
     }
-    case 'limit': {
-      const i = e.info || {};
-      if (i.status === 'allowed' && !(i.utilization >= 0.75)) return '';
-      return `<div class="cline ${i.status === 'rejected' ? 'bad' : 'warn'}">Subscription limit${i.type ? ` (${esc(String(i.type).replace(/_/g, ' '))})` : ''}: ${esc(i.status)}${i.utilization != null ? ` · ${Math.round(i.utilization * 100)}% used` : ''}${i.resetsAt ? ` · resets ${new Date(i.resetsAt * 1000).toLocaleString([], { weekday: 'short', hour: 'numeric', minute: '2-digit' })}` : ''}</div>`;
-    }
+    case 'limit': return ''; // shown once, under the header (limitNote)
     case 'fault':
       return `<div class="cfault"><b>Stopped by the billing guard</b><p>${esc(e.code)}: ${esc(e.detail)}</p></div>`;
     case 'note': return `<div class="cline${e.level === 'error' ? ' bad' : e.level === 'warn' ? ' warn' : ''}">${e.link ? `<a href="#claude/${esc(e.link)}" data-sid="${esc(e.link)}">${esc(e.text)}</a>` : esc(e.text)}${e.doc ? ` · <a href="#claude/handoff/${esc(e.doc)}" data-hdoc="${esc(e.doc)}">Read the handoff</a>` : ''}</div>`;
@@ -315,9 +311,60 @@ function itemHtml(ev, log, now) {
   }
 }
 
+/** The one subscription warning, from the latest limit event: for the header, not the transcript. */
+export function limitNote(events) {
+  let e = null;
+  for (const x of events || []) if (x.e.k === 'limit') e = x.e;
+  const i = e?.info || {};
+  if (!e || (i.status === 'allowed' && !(i.utilization >= 0.75))) return '';
+  return `<div class="cline ${i.status === 'rejected' ? 'bad' : 'warn'}">Subscription limit${i.type ? ` (${esc(String(i.type).replace(/_/g, ' '))})` : ''}: ${esc(i.status)}${i.utilization != null ? ` · ${Math.round(i.utilization * 100)}% used` : ''}${i.resetsAt ? ` · resets ${new Date(i.resetsAt * 1000).toLocaleString([], { weekday: 'short', hour: 'numeric', minute: '2-digit' })}` : ''}</div>`;
+}
+
+// Everything between a person's message and the reply is folded into one muted
+// row. Messages, replies, shown media, faults, handoff cards and anything
+// waiting on the user stay in the open.
+const FOLDED = new Set(['thinking', 'tool', 'note', 'limit', 'answered', 'init', 'turn', 'team', 'wask', 'wanswer']);
+const isFolded = (ev, log) => FOLDED.has(ev.e.k) && !(ev.e.k === 'tool' && typeof log.asked.get(ev.e.id) === 'string' && !log.results.has(ev.e.id));
+const shortTool = (n) => String(n || 'tool').replace(/^mcp__/, '').split('__').pop();
+
+function stepsHtml(run, log, now) {
+  const cards = run.map((ev) => itemHtml(ev, log, now)).filter(Boolean);
+  if (!cards.length) return '';
+  let steps = 0; let started = 0; let merged = 0; let bad = false; let live = null;
+  for (const { e } of run) {
+    if (e.k === 'thinking') steps++;
+    if (e.k === 'tool') {
+      if (e.name === 'mcp__casa__show_user') continue;
+      steps++;
+      if (/start_worker$/.test(e.name)) started++;
+      if (/merge_worker$/.test(e.name)) merged++;
+      const res = log.results.get(e.id);
+      if (res?.error) bad = true;
+      if (!res && !log.stale.has(e.id)) live = e;
+    }
+    if ((e.k === 'turn' && e.subtype !== 'success') || (e.k === 'note' && e.level === 'error') || (e.k === 'team' && ['failed', 'blocked', 'lost'].includes(e.state))) bad = true;
+  }
+  const bits = [steps ? `${steps} step${steps === 1 ? '' : 's'}` : `${cards.length} event${cards.length === 1 ? '' : 's'}`];
+  if (started) bits.push(`started ${started} worker${started === 1 ? '' : 's'}`);
+  if (merged) bits.push(`merged ${merged}`);
+  const key = `g-${run[0].seq ?? run[0].e.id ?? ''}`;
+  return `<details class="csteps${live ? ' live' : ''}${bad ? ' bad' : ''}" data-key="${esc(key)}"><summary>${svg('chevron_right')}<span>${esc(bits.join(' · '))}</span>${bad ? '<i class="sbad" title="Something failed"></i>' : ''}${live ? `<em><i class="tdot"></i>${esc(shortTool(live.name))}</em>` : ''}</summary><div class="stepsb">${cards.join('')}</div></details>`;
+}
+
 export function logHtml(events, now = Date.now()) {
   const log = buildLog(events);
-  return log.top.map((ev) => itemHtml(ev, log, now)).filter(Boolean).join('');
+  const out = [];
+  let run = [];
+  const flush = () => { if (run.length) out.push(stepsHtml(run, log, now)); run = []; };
+  for (const ev of log.top) {
+    if (isFolded(ev, log)) { run.push(ev); continue; }
+    const h = itemHtml(ev, log, now);
+    if (!h) continue; // invisible items do not break a run
+    flush();
+    out.push(h);
+  }
+  flush();
+  return out.filter(Boolean).join('');
 }
 
 export const latestTodos = (events) => buildLog(events).todos;

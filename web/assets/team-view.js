@@ -12,9 +12,9 @@
  *     deploy" toggle and the team's total;
  *   - a worker's view is read-only: no composer, one Stop button.
  */
-import { svg } from './icons.js?v=22';
-import { esc } from './parts.js?v=22';
-import { ktok, wu as wu0 } from './usage-view.js?v=22';
+import { svg } from './icons.js?v=23';
+import { esc } from './parts.js?v=23';
+import { ktok, wu as wu0 } from './usage-view.js?v=23';
 
 /** Weighted use; a small non-zero amount must not read as zero. */
 const wu = (x) => (x != null && x > 0 && x < 0.01 ? '&lt;0.01' : wu0(x)); // HTML: it is inserted as markup
