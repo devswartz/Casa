@@ -522,6 +522,7 @@ export function mergeSessions(ov, ext = {}, now = Date.now()) {
         kind: 'ext', id: x.id, runner: r.id, title: x.title, cwd: x.cwd || '',
         project: projectFor(r.projects, x.cwd)?.name || base(x.cwd) || '',
         last: x.last || 0, state: extState(x, !!r.online, now), why: x.why || null,
+        headless: x.headless ?? null, continued_from: x.continued_from || null, // the runner's reading of the transcript (terminals-view.js)
       });
     }
   }

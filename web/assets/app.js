@@ -26,6 +26,7 @@ import { followDom } from './claude-scroll.js?v=25';
 import { goBack, goTo, replaceWith } from './claude-nav.js?v=25';
 import { askManagerDraft, composerChipsHtml, limitBanner, readAlongHtml, sessionSheetHtml } from './session-sheet.js?v=25';
 import { meterHtml, settingsHtml, usageHtml } from './usage-view.js?v=25';
+import { archiveAllCopy, archiveItems, terminalsHtml, terminalsModel, wireSwipe } from './terminals-view.js?v=25';
 
 const S = { me: null, data: null, states: new Map(), ws: null, view: 'home', route: 'home' };
 
@@ -1468,6 +1469,7 @@ const CL = {
   // Sessions found on each machine, by runner id: { sessions, at, loading, error }.
   // The list merges them with casa's own; the open one is `extView`.
   ext: {}, extView: null, extPoll: 0, extTick: 0,
+  term: { machine: 'all', open: new Set(), unwire: null }, // the Terminals page (terminals-view.js)
   form: {}, sending: false,
   closed: {}, // list groups the viewer collapsed, by key; outlives every repaint
   ui: { filter: claudeFilterSaved(), pop: null, teams: {} }, // All / Started in casa, the open account/machines popover, unfolded teams
@@ -1615,6 +1617,7 @@ function claudeRepaintLists() {
   claudePaintSide();
   usagePaintMachines();
   if (!CL.sid && CL.route === 'claude') claudePaintList();
+  if (CL.route === 'claude/terminals') claudePaintTerminals();
 }
 
 /**
@@ -2014,6 +2017,7 @@ function claudeWire(el) {
     if (sessionSheetClick(t)) return;
     if (handoffClick(t)) return;
     if (usageClick(t)) return;
+    if (terminalsClick(t)) return;
     const fold = t.closest('[data-team-fold]');
     if (fold) {
       const id = fold.dataset.teamFold;
@@ -2150,7 +2154,7 @@ async function renderClaude(route) {
   claudeWire(el);
   const parts = route.split('/');
   const sub = parts[1] || null;
-  const isSession = !!sub && sub !== 'new' && sub !== 'ext';
+  const isSession = !!sub && sub !== 'new' && sub !== 'ext' && sub !== 'terminals';
   if (CL.follow) { CL.follow.stop(); CL.follow = null; }
   clearTimeout(CL.extPoll);
   if (sub !== 'ext') CL.extView = null;
@@ -2178,6 +2182,17 @@ async function renderClaude(route) {
     if (split) claudeLoadExt();
   };
 
+  if (sub === 'terminals') {
+    CL.sid = null; CL.session = null;
+    document.body.classList.remove('csess');
+    claudeFocus();
+    main('<div id="cl-terms"></div>');
+    CL.term.unwire?.();
+    CL.term.unwire = wireSwipe($('cl-terms'), (key) => terminalsArchive([key]));
+    claudePaintTerminals();
+    claudeLoadExt();
+    return;
+  }
   if (sub === 'usage') {
     CL.sid = null; CL.session = null;
     document.body.classList.remove('csess');
@@ -2633,6 +2648,82 @@ function handoffClick(t) {
   }
   const older = t.closest('[data-older]');
   if (older) { claudeLoadExtPage(older.dataset.older); return true; }
+  return false;
+}
+
+/* ------------------------------------------------- the Terminals page --- */
+const termRunner = (id) => (CL.ov?.runners || []).find((r) => r.id === id);
+
+function claudePaintTerminals() {
+  const el = $('cl-terms');
+  if (!el) return;
+  const items = mergeSessions(CL.ov, CL.ext);
+  const runners = (CL.ov?.runners || []).filter((r) => r.online || CL.ext[r.id]?.sessions?.length);
+  const machine = runners.some((r) => r.id === CL.term.machine) ? CL.term.machine : 'all';
+  const exts = Object.values(CL.ext);
+  el.innerHTML = terminalsHtml(terminalsModel(items, { machine }), {
+    open: CL.term.open, machine, machines: runners.map((r) => ({ id: r.id, name: machineName(r, CL.ov) })),
+    machineName: (id) => machineName(termRunner(id), CL.ov) || id, ago,
+    loading: exts.some((x) => x.loading) && !items.some((i) => i.kind === 'ext'),
+    older: runners.some((r) => (machine === 'all' || r.id === machine) && CL.ext[r.id]?.older),
+    error: exts.find((x) => x.error)?.error ?? null,
+  });
+}
+
+/** Rows to archive for a group or a swipe. The model decides what a row stands for (a folded chain, never a live one). */
+function terminalsRows(group) {
+  const m = terminalsModel(mergeSessions(CL.ov, CL.ext), { machine: CL.term.machine });
+  return { today: m.today, scripts: m.scripts, earlier: m.earlierAll }[group] || [];
+}
+
+async function terminalsArchive(keys) {
+  const m = terminalsModel(mergeSessions(CL.ov, CL.ext), { machine: CL.term.machine });
+  const rows = [...m.today, ...m.scripts, ...m.earlierAll].filter((r) => keys.includes(`${r.runner}/${r.id}`));
+  await terminalsArchiveRows(rows);
+}
+
+async function terminalsArchiveRows(rows) {
+  const items = archiveItems(rows);
+  if (!items.length) { claudePaintTerminals(); return; }
+  // Gone from the page at once; a failure reloads the truth below.
+  const gone = new Set(items.map((i) => `${i.runner}/${i.id}`));
+  for (const k of Object.keys(CL.ext)) if (CL.ext[k]?.sessions) CL.ext[k] = { ...CL.ext[k], sessions: CL.ext[k].sessions.filter((x) => !gone.has(`${k}/${x.id}`)) };
+  claudePaintTerminals();
+  let failed = 0;
+  for (const runner of new Set(items.map((i) => i.runner))) {
+    const mine = items.filter((i) => i.runner === runner);
+    try {
+      const r = await api(`/api/v1/claude/external/${encodeURIComponent(runner)}/archive-many`, { method: 'POST', body: JSON.stringify({ items: mine.map(({ id, title, cwd }) => ({ id, title, cwd })) }) });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) failed += mine.length; else failed += d.rejected?.length || 0;
+    } catch { failed += mine.length; }
+  }
+  if (failed) banner(`${failed} of ${items.length} not archived`);
+  for (const k of Object.keys(CL.ext)) CL.ext[k] = { ...CL.ext[k], at: 0 };
+  claudeLoadExt(true);
+}
+
+/** Clicks the Terminals page owns. True when handled. */
+function terminalsClick(t) {
+  if (CL.route !== 'claude/terminals') return false;
+  const mach = t.closest('[data-term-machine]');
+  if (mach) { CL.term.machine = mach.dataset.termMachine; claudePaintTerminals(); return true; }
+  const mr = t.closest('[data-term-more]');
+  if (mr) { const k = mr.dataset.termMore; if (CL.term.open.has(k)) CL.term.open.delete(k); else CL.term.open.add(k); claudePaintTerminals(); return true; }
+  const fold = t.closest('[data-term-fold]');
+  if (fold) { claudeGo(`claude/ext/${fold.dataset.termFold}`); return true; }
+  const x = t.closest('[data-term-archive]');
+  if (x) { terminalsArchive([x.dataset.termArchive]); return true; }
+  const all = t.closest('[data-term-all]');
+  if (all) {
+    const group = all.dataset.termAll;
+    const rows = terminalsRows(group);
+    const label = { today: 'sessions from today', scripts: 'scripts and probes', earlier: 'earlier sessions' }[group];
+    const mname = CL.term.machine === 'all' ? 'all' : machineName(termRunner(CL.term.machine), CL.ov);
+    confirmSheet({ ...archiveAllCopy(label, rows, mname), yes: 'Archive all', onYes: () => terminalsArchiveRows(rows) });
+    return true;
+  }
+  if (t.closest('[data-term-older]')) { for (const r of CL.ov?.runners || []) if (CL.ext[r.id]?.older && (CL.term.machine === 'all' || CL.term.machine === r.id)) claudeLoadExtPage(r.id); return true; }
   return false;
 }
 

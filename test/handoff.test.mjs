@@ -542,3 +542,79 @@ test('a casa restart mid-procedure fails it visibly instead of leaving it runnin
   assert.ok(h.store.events(s.id).some((x) => x.e.k === 'note' && /casa restarted/.test(x.e.text)));
   h.close();
 });
+
+// ------------------------------------------------ terminal archive hygiene ---
+
+const T1 = 'aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa';
+const T2 = 'bbbbbbbb-2222-4222-8222-bbbbbbbbbbbb';
+const T3 = 'cccccccc-3333-4333-8333-cccccccccccc';
+const T4 = 'dddddddd-4444-4444-8444-dddddddddddd';
+const NOW = Date.now();
+const day = 86_400_000;
+const EXT = [
+  { id: T1, title: 'old chat', cwd: '/srv/proj', last: NOW - 10 * day, live: false, headless: false },
+  { id: T2, title: 'old probe', cwd: '/srv/proj', last: NOW - 9 * day, live: false, headless: true },
+  { id: T3, title: 'running now', cwd: '/srv/proj', last: NOW - 20 * day, live: true, headless: false },
+  { id: T4, title: 'today', cwd: '/srv/proj', last: NOW - 1000, live: false, headless: false },
+];
+
+test('archive route REQUIRES a title; the archived list then has a name for every row', async () => {
+  const h = await setup({ runner: { onReq: () => undefined } });
+  const bad = await h.post(`/api/v1/claude/external/ct105/${T1}/archive`, {});
+  assert.equal(bad.statusCode, 400);
+  assert.equal(bad.json().error, 'title_required');
+  assert.equal((await h.post(`/api/v1/claude/external/ct105/${T1}/archive`, { title: '   ' })).statusCode, 400);
+  assert.equal(h.hub.handoff.store.isHidden('ct105', T1), null, 'nothing was written');
+  assert.equal((await h.post(`/api/v1/claude/external/ct105/${T1}/archive`, { title: 'old chat', cwd: '/srv/proj' })).statusCode, 200);
+  // Un-archiving needs no title.
+  assert.equal((await h.post(`/api/v1/claude/external/ct105/${T1}/archive`, { archived: false })).statusCode, 200);
+  h.close();
+});
+
+test('hidden rows with no title/cwd are backfilled from the runner when the Archived list is read', async () => {
+  const asked = [];
+  const h = await setup({ runner: { onReq: (f) => { if (f.op === 'external_info') { asked.push(f.args); return { items: [{ id: T1, title: 'Casa app manager agent', cwd: '/srv/proj' }] }; } return undefined; } } });
+  h.hub.handoff.store.hide({ runner: 'ct105', tid: T1, by: 'agent' });
+  h.hub.handoff.store.hide({ runner: 'ct105', tid: T2, by: 'agent' });
+  const arch = (await h.get('/api/v1/claude/archived')).json();
+  assert.deepEqual(asked[0].items.map((i) => i.id).sort(), [T1, T2]);
+  const by = Object.fromEntries(arch.terminal.map((x) => [x.tid, x]));
+  assert.deepEqual([by[T1].title, by[T1].cwd], ['Casa app manager agent', '/srv/proj']);
+  assert.equal(by[T2].title, null, 'a transcript the runner does not know stays untitled, not invented');
+  // A title already there is never overwritten.
+  h.hub.handoff.store.hide({ runner: 'ct105', tid: T1, by: 'devon', title: 'Devon renamed' });
+  h.hub.handoff.store.fillHidden('ct105', T1, 'other', '/x');
+  assert.equal(h.hub.handoff.store.isHidden('ct105', T1).title, 'Devon renamed');
+  h.close();
+});
+
+test('archive-before: one machine, older than a time; live and newer stay; headless-only; dry run writes nothing', async () => {
+  const h = await setup({ runner: { onReq: (f) => (f.op === 'external_list' ? { sessions: EXT.filter((x) => !(f.args.hidden ?? []).includes(x.id)), total: EXT.length, offset: 0, older: false } : undefined) } });
+  const before = NOW - 2 * day;
+  const dry = (await h.post('/api/v1/claude/external/ct105/archive-before', { before, dry: true })).json();
+  assert.deepEqual([dry.dry, dry.would_archive, dry.archived, dry.skipped_live], [true, 2, 0, 1]);
+  assert.equal(h.hub.handoff.store.hidden('ct105').length, 0);
+  const only = (await h.post('/api/v1/claude/external/ct105/archive-before', { before: new Date(before).toISOString(), headless: true })).json();
+  assert.equal(only.archived, 1);
+  assert.deepEqual(h.hub.handoff.store.hidden('ct105').map((x) => [x.tid, x.title, x.cwd]), [[T2, 'old probe', '/srv/proj']]);
+  const all = (await h.post('/api/v1/claude/external/ct105/archive-before', { before })).json();
+  assert.equal(all.archived, 1, 'T2 is already archived; T1 joins it');
+  assert.deepEqual(h.hub.handoff.store.hidden('ct105').map((x) => x.tid).sort(), [T1, T2]);
+  assert.equal(h.hub.handoff.store.isHidden('ct105', T3), null, 'live: never');
+  assert.equal(h.hub.handoff.store.isHidden('ct105', T4), null, 'newer than the cut-off: never');
+  assert.equal(h.hub.handoff.store.isHidden('workpc', T1), null, 'another machine is untouched');
+  // A bad cut-off is refused, not read as "everything".
+  assert.equal((await h.post('/api/v1/claude/external/ct105/archive-before', {})).statusCode, 400);
+  assert.equal((await h.post('/api/v1/claude/external/ct105/archive-before', { before: 'soon' })).statusCode, 400);
+  assert.equal((await h.post('/api/v1/claude/external/nope/archive-before', { before })).statusCode, 404);
+  h.close();
+});
+
+test('archive-many: each item needs a uuid and a title; the rest are archived and the bad ones named', async () => {
+  const h = await setup({ runner: { onReq: () => undefined } });
+  const r = (await h.post('/api/v1/claude/external/ct105/archive-many', { items: [{ id: T1, title: 'a', cwd: '/p' }, { id: T2 }, { id: 'nope', title: 'x' }] })).json();
+  assert.deepEqual([r.archived, r.rejected.length], [1, 2]);
+  assert.deepEqual(h.hub.handoff.store.hidden('ct105').map((x) => x.tid), [T1]);
+  assert.equal((await h.post('/api/v1/claude/external/ct105/archive-many', { items: [] })).statusCode, 400);
+  h.close();
+});

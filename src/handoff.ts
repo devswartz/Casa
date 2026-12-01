@@ -339,6 +339,15 @@ export class HandoffStore {
       ON CONFLICT (runner, tid) DO UPDATE SET archived_at = excluded.archived_at, by = excluded.by, moved_to = COALESCE(excluded.moved_to, moved_to),
       title = COALESCE(excluded.title, title), cwd = COALESCE(excluded.cwd, cwd)`).run(r.runner, r.tid, Date.now(), r.by, r.moved_to ?? null, r.title ?? null, r.cwd ?? null);
   }
+  /** Fills a hidden row's missing title/cwd. Never overwrites what is already there. */
+  fillHidden(runner: string, tid: string, title: string | null, cwd: string | null): void {
+    this.db.prepare('UPDATE claude_hidden SET title = COALESCE(title, ?), cwd = COALESCE(cwd, ?) WHERE runner = ? AND tid = ?').run(title, cwd, runner, tid);
+  }
+  /** Hidden rows still lacking a title (archived by an API call with no body). */
+  untitled(runner?: string): HiddenRow[] {
+    return (runner ? this.db.prepare('SELECT * FROM claude_hidden WHERE runner = ? AND title IS NULL').all(runner)
+      : this.db.prepare('SELECT * FROM claude_hidden WHERE title IS NULL').all()) as HiddenRow[];
+  }
   unhide(runner: string, tid: string): boolean { return this.db.prepare('DELETE FROM claude_hidden WHERE runner = ? AND tid = ?').run(runner, tid).changes > 0; }
   hidden(runner?: string): HiddenRow[] {
     return (runner ? this.db.prepare('SELECT * FROM claude_hidden WHERE runner = ? ORDER BY archived_at DESC').all(runner)
