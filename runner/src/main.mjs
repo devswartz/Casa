@@ -41,6 +41,8 @@ const config = loadConfig(configPath);
   const { dirname: d, join: j } = await import('node:path');
   config.worktreeRoot ??= j(d(configPath), 'worktrees');
   config.teamStateFile ??= j(d(configPath), 'team-state.json');
+  const { homedir: hd } = await import('node:os');
+  config.handoffDir ??= j(process.env.HOME ?? hd(), 'handoffs');
 }
 const secret = readSecret(config.secretFile);
 // Read once now so a missing or wrong token fails at start-up, then re-read at

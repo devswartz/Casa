@@ -131,7 +131,7 @@ export function managerPrompt(n, o) {
     `Limits: at most ${o.maxWorkers} active workers in this team, ${o.maxDepth} levels below the top manager; each worker has a time and usage budget.`,
     sub
       ? 'When your part is finished, merged into your branch, and verified, call mcp__casa__report once (status, summary, what changed), then stop.'
-      : 'Keep your own context small: list_workers shows yours ("self"). compact_self past ~150K tokens; rotate_self with a complete handoff at the end of a phase.',
+      : 'Keep your own context small: list_workers shows yours ("self"). compact_self past ~150K tokens; rotate_self (the Hand off procedure) at the end of a phase.',
     'Messages that begin with "[team]" come from casa, not from Devon.',
     sub ? '' : 'Devon reads on a phone: keep replies short.',
   ].filter(Boolean).join(' ');
@@ -667,12 +667,60 @@ export class Team {
   // -------------------------------------------------------- self-care ---
   /**
    * THE hand-over for a manager, and the only one: rotate_self calls this and
-   * nothing else, so the coming Hand off procedure (memory
-   * project_casa_handoff_procedure.md) swaps this one function. casa records
-   * it through the same handoffs table and links as its Fresh start (casa's
-   * Fresh start on a manager just asks the manager to call rotate_self).
+   * nothing else. With a casa that speaks `handoff1` it asks casa to run the
+   * Hand off procedure on this session (quiesce, write from the template,
+   * self-check, store, archive, start), which ends in `transfer()` below. An
+   * older casa gets the original rotation, so either side can deploy first.
    */
-  handOver(caller, handoff) { return this.rotate(caller, handoff); }
+  handOver(caller, handoff) {
+    if (caller.parent) throw new Error('only the top manager hands off; a sub-manager reports and is replaced by its manager');
+    if ((this.o.casaFeatures() ?? []).includes('handoff1')) {
+      if (caller.state === 'rotating' || caller.state === 'rotated') throw new Error(`this manager is already ${caller.state}`);
+      this.o.sendDurable({ type: 'handoff_req', id: randomUUID(), sid: caller.sid, note: clipText(handoff ?? '', 4000), ts: this.now() });
+      return { procedure: true };
+    }
+    return this.rotate(caller, handoff);
+  }
+
+  /**
+   * The Hand off procedure's last step for a top manager: the team moves to a
+   * NEW manager session that casa has already recorded (`sid`). Workers are
+   * re-parented (their scope locks, branches, pending questions and unread
+   * reports go with them; nothing is orphaned), the old manager is closed and
+   * marked rotated, and the new one starts with `content` as its first prompt.
+   * The old session must be quiet: casa quiesced it first.
+   */
+  transfer(old, { sid, content, settings = null, title = null, model = null }) {
+    if (old.parent) throw new Error('only a top manager is handed off this way');
+    if (old.state === 'rotated' || old.state === 'rotating') throw new Error(`this manager is already ${old.state}`);
+    if (!/^[0-9a-f-]{36}$/.test(String(sid))) throw new Error('bad session id');
+    const live = this.o.live(old.sid);
+    if (live && ['running', 'starting', 'waiting'].includes(live.status)) throw new Error(`the manager is ${live.status}; it must be quiet before its team moves`);
+    const n = {
+      ...old, sid, root: sid, state: 'working', detail: null, title: title ?? old.title, model: model ?? old.model,
+      askDeploy: settings?.askDeploy ?? old.askDeploy, models: settings?.models ?? old.models,
+      usage: { input: 0, output: 0, cache_read: 0, cache_write: 0, units: 0 }, ctx: null,
+      started: this.now(), updated: this.now(), lastTs: this.now(), prev: old.sid,
+    };
+    delete n.next; delete n.handoff;
+    this.nodes.set(sid, n);
+    const moved = this.children(old.sid);
+    for (const c of moved) c.parent = sid;
+    for (const x of this.nodes.values()) if (x.root === old.root && x.sid !== old.sid) x.root = sid;
+    this.inbox.set(sid, [...(this.inbox.get(sid) ?? []), ...this.drain(old.sid)]);
+    for (const t of this.notices.get(old.sid) ?? []) this.notice(sid, t);
+    this.notices.delete(old.sid);
+    const w = this.waiters.get(old.sid);
+    if (w) { clearTimeout(w.timer); this.waiters.delete(old.sid); w.resolve('handed off'); }
+    old.state = 'rotated';
+    old.next = sid;
+    old.detail = `handed off to ${sid.slice(0, 8)}`;
+    this.emitTeam(old, { next: sid });
+    this.save();
+    live?.close('closed');
+    this.o.launch(n, content, { resume: false });
+    return { new_sid: sid, workers: moved.map((c) => c.sid) };
+  }
 
   rotate(caller, handoff) {
     if (caller.parent) throw new Error('only the top manager rotates; a sub-manager reports and is replaced by its manager');
@@ -834,10 +882,11 @@ export class Team {
       ),
     ];
     if (!n.parent) {
-      tools.push(sdk.tool('rotate_self', 'Hand over to a fresh manager session (your workers carry over), to keep context small. Write a COMPLETE handoff: goal, decisions, every worker\'s state, next steps. End your turn right after.',
-        { handoff: z.string() },
+      tools.push(sdk.tool('rotate_self', 'Hand off to a fresh manager session (your workers carry over), to keep context small. casa runs its Hand off procedure: when this turn ends it asks you to finish up, then to write the handoff from its template, then to check it. End your turn right after calling this.',
+        { handoff: z.string().optional().describe('Optional: a note on why, or (older casa only) the complete handoff') },
         wrap(async ({ handoff }) => {
           const r = this.handOver(self(), handoff);
+          if (r.procedure) return 'Hand off requested: casa starts the procedure when this turn ends. End your turn now with one short line for Devon.';
           return `Rotating: a new manager session (${r.new_manager}) starts from your handoff when this turn ends. End your turn now with one short line for Devon.`;
         }),
       ));

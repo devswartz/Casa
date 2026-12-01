@@ -15,9 +15,23 @@ import { normalizeStored } from './normalize.mjs';
 import { withinProjects } from './config.mjs';
 import { Team } from './team.mjs';
 import { Worktrees } from './worktree.mjs';
+import { digest, gitState, saveDoc } from './handoff.mjs';
 
-/** Feature flags this runner speaks beyond protocol v1 (sent in hello). */
-export const RUNNER_FEATURES = Object.freeze(['team1']);
+/**
+ * Feature flags this runner speaks beyond protocol v1 (sent in hello).
+ * `team1` only while teams are on; `handoff1` always (the Hand off procedure's
+ * ops: git_state, handoff_save, transcript_digest, handoff_team, and `bare`
+ * on start).
+ */
+export const RUNNER_FEATURES = Object.freeze(['team1', 'handoff1']);
+
+/**
+ * The throwaway session that writes a terminal session's handoff from its
+ * transcript: no tools at all (the SDK's `tools: []`), no show_user, nothing
+ * to approve. Its whole input is the prompt casa sends.
+ */
+export const WRITER_APPEND = 'You are a short-lived helper started by casa (Devon\'s home app) to write a handoff document from another session\'s transcript, which is in the prompt. You have no tools. Answer only from the transcript; never invent facts; mark anything uncertain as unverified.';
+export const WRITER_EXTRAS = Object.freeze({ tools: [], allowedTools: [], builtins: [], disallowedTools: [], systemAppend: WRITER_APPEND, keepBase: false, hidesShowUser: true });
 
 /** git's environment: a locale, a home for its config, a PATH. No secrets. */
 export function gitEnv(parent) {
@@ -60,6 +74,7 @@ export class Runner {
     this.log = o.log ?? ((m) => console.log(`[runner] ${m}`));
     this.configDir = this.c.configDir ?? join(o.parentEnv.HOME ?? homedir(), '.claude');
     this.casaFeatures = [];
+    this.bare = new Set();   // writer sessions: no tools, now and at every resume
     o.link.on('frame', (f) => { if (f.type === 'req') this.onRequest(f); });
     o.link.on('ready', (w) => { this.casaFeatures = Array.isArray(w?.features) ? w.features.map(String) : []; });
     this.team = this.c.teams !== false ? this.makeTeam() : null;
@@ -120,7 +135,7 @@ export class Runner {
       fault: this.fault,
       defaultMode: this.c.defaultMode ?? null,
       usage: this.usage ?? null,
-      features: this.team ? [...RUNNER_FEATURES] : [],
+      features: RUNNER_FEATURES.filter((f) => f !== 'team1' || this.team),
       live: [...this.sessions.values()].filter((s) => !s.closed).map((s) => ({
         sid: s.sid, status: s.status, mode: s.mode, model: s.model, asks: s.pendingAsks(),
       })),
@@ -189,10 +204,10 @@ export class Runner {
     };
   }
 
-  newSession({ sid, cwd, mode, model, title, resume }) {
+  newSession({ sid, cwd, mode, model, title, resume, extras }) {
     const s = new RunnerSession({
       sid, cwd, mode, model, title, resume,
-      extras: this.team?.extrasFor(sid) ?? null,
+      extras: extras ?? this.team?.extrasFor(sid) ?? null,
       sdk: this.o.sdk, z: this.o.z,
       makeEnv: () => this.makeEnv(),
       emit: this.emitFor(sid),
@@ -261,8 +276,10 @@ export class Runner {
         if (!MODES.includes(a.mode)) throw new Error(`unknown mode ${a.mode}`);
         if (this.sessions.has(a.sid)) throw new Error('session already running');
         const t = this.teamArg(a);
+        if (t && a.bare) throw new Error('a bare session cannot be a manager');
         if (t) await this.team.addManager({ sid: a.sid, project: p.name, cwd: p.path, ...t });
-        const s = this.newSession({ sid: a.sid, cwd: p.path, mode: a.mode, model: a.model, title: a.title, resume: false });
+        if (a.bare) this.bare.add(a.sid);
+        const s = this.newSession({ sid: a.sid, cwd: p.path, mode: a.mode, model: a.model, title: a.title, resume: false, extras: a.bare ? WRITER_EXTRAS : undefined });
         s.push(a.content);
         const node = t ? this.team.get(a.sid) : null;
         return { cwd: p.path, ...(node ? { team: { repo: !!node.repo, branch: node.branch } } : {}) };
@@ -281,7 +298,7 @@ export class Runner {
             const p = this.c.projects.find((x) => withinProjects(a.cwd, [x]));
             await this.team.addManager({ sid: a.sid, project: p?.name ?? a.project ?? '', cwd: a.cwd, ...t });
           }
-          s = this.newSession({ sid: a.sid, cwd: a.cwd, mode: MODES.includes(a.mode) ? a.mode : this.fallbackMode(), model: a.model, resume: true });
+          s = this.newSession({ sid: a.sid, cwd: a.cwd, mode: MODES.includes(a.mode) ? a.mode : this.fallbackMode(), model: a.model, resume: true, extras: this.bare.has(a.sid) || a.bare ? WRITER_EXTRAS : undefined });
         } else if (t) this.team.setSettings(a.sid, t);
         // A setting Devon changed while the manager was busy rides his next message.
         const note = this.team?.takeNotices(a.sid);
@@ -328,13 +345,21 @@ export class Runner {
         return { path: `${this.c.uploadDir}/${name}`, size: data.length };
       }
       case 'external_list': {
-        const owned = new Set([...(a.owned ?? []), ...this.sessions.keys()]);
+        // EVERY transcript in every project, then paged here: a per-project
+        // limit hid older sessions (11 on HomeLab), and probe sessions ate the
+        // slots. casa passes the ids it owns AND the ones it archived, so
+        // neither takes a place on a page; `older` says whether more exist.
+        const owned = new Set([...(a.owned ?? []), ...(a.hidden ?? []), ...this.sessions.keys()]);
         const infos = [];
         for (const p of this.c.projects) {
-          try { infos.push(...await this.o.sdk.listSessions({ dir: p.path, limit: 30 })); } catch { /* no transcripts */ }
+          try { infos.push(...await this.o.sdk.listSessions({ dir: p.path })); } catch { /* no transcripts */ }
         }
         const uniq = [...new Map(infos.map((s) => [s.sessionId, s])).values()];
-        return classify(uniq, await liveRegistry(this.configDir), owned);
+        const all = classify(uniq, await liveRegistry(this.configDir), owned);
+        if (a.page === undefined) return all.slice(0, Math.min(500, Number(a.limit) || 60));
+        const limit = Math.min(500, Math.max(1, Number(a.limit) || 60));
+        const offset = Math.max(0, Number(a.offset) || 0);
+        return { sessions: all.slice(offset, offset + limit), total: all.length, offset, older: offset + limit < all.length };
       }
       case 'external_read': {
         const msgs = await this.o.sdk.getSessionMessages(a.id, a.cwd ? { dir: a.cwd } : undefined);
@@ -346,6 +371,36 @@ export class Runner {
         return { events: events.slice(-400), live: cls?.live ?? true, why: cls?.why ?? null };
       }
       case 'takeover_check': { await this.assertNotLive(a.id); return { ok: true }; }
+      // ------------------------------------------- Hand off (handoff1) ---
+      case 'git_state': {
+        this.checkCwd(a.cwd);
+        return await gitState(a.cwd, { env: gitEnv(this.o.parentEnv), git: this.o.git });
+      }
+      case 'handoff_save': {
+        const text = String(a.text ?? '');
+        if (!text.trim() || text.length > 200_000) throw new Error('a handoff document must be 1 to 200000 characters');
+        const dir = this.c.handoffDir ?? join(this.o.parentEnv.HOME ?? homedir(), 'handoffs');
+        return { path: await saveDoc(dir, a.name, text) };
+      }
+      case 'transcript_digest': {
+        // A terminal session: refused while anything may still be writing it.
+        const cls = await this.liveness(a.id, a.cwd);
+        if (cls?.live) throw new Error(`refused: that session may still be live (${cls.why}); stop it there first`);
+        const msgs = await this.o.sdk.getSessionMessages(a.id, a.cwd ? { dir: a.cwd } : undefined);
+        if (!msgs?.length) throw new Error('that transcript has no messages to hand off');
+        const d = digest(msgs, Math.min(400_000, Math.max(10_000, Number(a.max) || 150_000)));
+        return { ...d, messages: msgs.length };
+      }
+      case 'handoff_team': {
+        // A top manager handed off by casa's procedure: the team moves to the
+        // new session (casa already holds its row), which starts now.
+        if (!this.team) throw new Error('this runner has teams turned off');
+        const n = this.team.get(a.sid);
+        if (!n || n.parent) throw new Error('not a top manager on this runner');
+        if (this.live(a.new_sid) || this.team.get(a.new_sid)) throw new Error('the new session id is already in use');
+        const t = this.teamArg({ team: a.team ?? { role: 'manager' } });
+        return this.team.transfer(n, { sid: String(a.new_sid), content: a.content, settings: t, title: a.title ?? null, model: a.model ?? null });
+      }
       default: throw new Error(`unknown op ${op}`);
     }
   }

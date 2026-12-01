@@ -28,6 +28,7 @@ export function parseConfig(text) {
     return { name: String(p.name), path: normalize(p.path) };
   });
   if (c.defaultMode != null && !MODES.includes(c.defaultMode)) throw new Error(`runner config: "defaultMode" must be one of ${MODES.join(', ')}`);
+  if (c.handoffDir && !isAbsolute(String(c.handoffDir))) throw new Error('runner config: "handoffDir" must be absolute');
   if (c.worktreeRoot && !isAbsolute(String(c.worktreeRoot))) throw new Error('runner config: "worktreeRoot" must be absolute');
   return {
     runner: String(c.runner),
@@ -56,6 +57,9 @@ export function parseConfig(text) {
     worktreeRoot: c.worktreeRoot ? normalize(String(c.worktreeRoot)) : null,
     teamStateFile: c.teamStateFile ? String(c.teamStateFile) : null,
     teamLimits: teamLimits(c.teamLimits),
+    // The Hand off procedure (src/handoff.mjs): documents land here, on the
+    // machine a session is handed TO. Default: ~/handoffs (main.mjs).
+    handoffDir: c.handoffDir ? normalize(String(c.handoffDir)) : null,
   };
 }
 

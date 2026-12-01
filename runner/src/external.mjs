@@ -17,7 +17,7 @@
  * Neither is proof of death, so the check runs again, fresh, at the take-over
  * (an explicit send from the phone, `confirm: true`) and at the first send.
  */
-import { readdir, readFile } from 'node:fs/promises';
+import { readdir, readFile as fsReadFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 export const LIVE_MS = 2 * 60_000;
@@ -27,8 +27,35 @@ export function pidAlive(pid) {
   try { process.kill(pid, 0); return true; } catch (e) { return e?.code === 'EPERM'; }
 }
 
+/**
+ * Is `pid` STILL the Claude Code process that registered it? A pid that merely
+ * exists is not enough: pids are reused, and on 2026-12-01 a registry entry
+ * claiming tmux `main` (pid 144) belonged to `ollama serve`, which held its
+ * session "live" for ever. On Linux the entry's `procStart` must equal the
+ * process's start time (field 22 of /proc/<pid>/stat), and its command line
+ * must name Claude. Elsewhere (Windows, macOS) there is no cheap equivalent,
+ * so a live pid still counts: that fails CLOSED (watch-only), never open.
+ */
+export async function claudeAlive(pid, entry = {}, { readFile = fsReadFile, platform = process.platform, alive = pidAlive } = {}) {
+  if (!alive(pid)) return false;
+  if (platform !== 'linux') return true;
+  let stat;
+  let cmd;
+  try {
+    stat = await readFile(`/proc/${pid}/stat`, 'utf8');
+    cmd = String(await readFile(`/proc/${pid}/cmdline`, 'utf8')).replace(/\0/g, ' ');
+  } catch {
+    return true; // cannot look (another pid namespace, hidepid): fail closed
+  }
+  if (entry.procStart != null) {
+    const fields = String(stat).slice(String(stat).lastIndexOf(')') + 2).split(' ');
+    if (fields[19] !== String(entry.procStart)) return false;
+  }
+  return /claude/i.test(cmd);
+}
+
 /** sessionId -> { pid, name, tmux } for every registered, still-running process. */
-export async function liveRegistry(configDir, alive = pidAlive) {
+export async function liveRegistry(configDir, alive = claudeAlive) {
   const dir = join(configDir, 'sessions');
   const out = new Map();
   let names = [];
@@ -36,9 +63,9 @@ export async function liveRegistry(configDir, alive = pidAlive) {
   for (const n of names) {
     if (!n.endsWith('.json')) continue;
     try {
-      const j = JSON.parse(await readFile(join(dir, n), 'utf8'));
+      const j = JSON.parse(await fsReadFile(join(dir, n), 'utf8'));
       const pid = Number(j.pid);
-      if (j.sessionId && alive(pid)) out.set(j.sessionId, { pid, name: j.name ?? null, tmux: j.tmux ?? null });
+      if (j.sessionId && await alive(pid, j)) out.set(j.sessionId, { pid, name: j.name ?? null, tmux: j.tmux ?? null });
     } catch { /* a half-written file is not evidence of anything */ }
   }
   return out;
