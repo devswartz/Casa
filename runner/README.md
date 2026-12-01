@@ -151,6 +151,26 @@ runner: `welcome`, `ack`, `reject`, `req` (`start`, `send`, `answer`,
 `interrupt`, `mode`, `model`, `close`, `rename`, `upload`, `external_list`,
 `external_read`, `takeover_check`, `stop_worker`, `team_settings`).
 
+Hand off (`handoff1`, still protocol v1; casa's `src/handoff.ts` drives it):
+the runner always lists `handoff1` in its hello, and casa lists it in `welcome`.
+New casa-to-runner ops: `git_state {cwd}` (repo, branch, upstream, unpushed
+count, dirty files; credentials stripped from the remote URL), `handoff_save
+{name, text}` (writes `<handoffDir>/<name>.md`, default `~/handoffs`, and never
+overwrites), `transcript_digest {id, cwd}` (a terminal transcript as bounded
+text, refused while live), and `handoff_team {sid, new_sid, content, team}` (a
+top manager's team moves to a new session casa already recorded: workers
+re-parented, locks and unread reports kept, the old manager closed). `start` and
+`send` take `bare: true` for the tool-less handoff writer (SDK `tools: []`, no
+MCP tools). Runner to casa: a durable `handoff_req {sid, note}`, which is
+`rotate_self` asking casa for the procedure; it is sent only to a casa that
+welcomed with `handoff1`, and an older casa still gets the original rotation.
+`external_list` now takes `{owned, hidden, page: true, offset, limit}` and
+returns `{sessions, total, offset, older}`: every transcript, paged, and
+archived ids take no slot. Without `page` it returns a plain array for older
+casas. A registry pid counts as live only if it is still Claude Code: on Linux
+its `procStart` must match `/proc/<pid>/stat` and its cmdline must name claude.
+Elsewhere a live pid fails closed.
+
 Tool approvals are answered ONLY by `req answer`, which casa sends ONLY from
 the phone's cookie-authenticated `POST …/answer`. No tool and no other session
 has a path to it.
@@ -166,8 +186,8 @@ git in `src/worktree.mjs`).
   Orchestration tools on the in-process casa MCP server: `start_worker`,
   `list_workers`, `message_worker`, `wait_for_workers`, `get_result`,
   `stop_worker`, `merge_worker`, `compact_self`, `rotate_self` (top manager
-  only; a thin wrapper over `Team.handOver()`, which the coming Hand off
-  procedure replaces). Its system prompt carries "ask before deploy" and the
+  only; it calls `Team.handOver()`, which asks casa to run the Hand off procedure.
+  The team then moves with `Team.transfer()`). Its system prompt carries "ask before deploy" and the
   project's light/standard/heavy model tiers.
 - **Workers** run in `bypassPermissions`. The billing guards are unchanged
   (same env builder, preflight and init gate; the init gate checks the mode is

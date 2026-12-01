@@ -420,6 +420,7 @@ pre.code{margin:6px 0;padding:9px 10px;border-radius:10px;background:rgba(0,0,0,
 .hdoc ul,.hdoc ol{margin:4px 0;padding-left:20px}
 .hdoc p{margin:6px 0}
 .cbar{flex-wrap:wrap}
+.cbar .cnew{white-space:nowrap;flex:1 0 auto}
 .cselhint{margin:-6px 0 10px;text-align:right}
 .cselhint button,.colder{font:inherit;font-size:12.5px;font-weight:650;color:hsl(18 80% 72%);cursor:pointer}
 .colder{display:block;width:100%;margin:6px 0 14px;padding:10px;border-radius:12px;background:rgba(255,255,255,.05);
