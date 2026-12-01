@@ -210,3 +210,39 @@ test('reading an external session reports live from the transcript\'s mtime, whi
   // Unknown mtime fails closed, exactly like a take-over.
   assert.equal((await makeRunner(fakeSdk()).req('external_read', { id: 'unknown' })).data.live, true);
 });
+
+// ------------------------------------------- the account a session runs on ---
+test('the account event names the account a session ACTUALLY runs on, at start and at every resume (default changed in between)', async () => {
+  const mk = (def) => {
+    const c = parseConfig(JSON.stringify({
+      runner: 'ct105', account: def, machine: 'TEST', casa: 'wss://example.invalid/api/v1/claude/runner',
+      secretFile: '/dev/null', configDir: join(root, 'cfg'), projects: [{ name: 'proj', path: proj }],
+      accounts: [{ name: 'personal', tokenFile: '/p' }, { name: 'work', tokenFile: '/w' }],
+    }));
+    const link = fakeLink();
+    const sdk = fakeSdk();
+    const r = new Runner({ config: c, sdk, z: fakeZ, link, readToken: () => TOKEN, parentEnv: { PATH: '/bin', HOME: root }, log: () => {} });
+    const req = async (op, args) => {
+      const rid = Math.random().toString(36).slice(2);
+      link.emit('frame', { type: 'req', rid, op, args });
+      await until(() => link.sent.find((f) => f.rid === rid));
+      return link.sent.find((f) => f.rid === rid);
+    };
+    return { r, link, req };
+  };
+  const accountEvs = (link) => link.durable.filter((f) => f.type === 'ev' && f.sid === SID && f.e.k === 'account').map((f) => f.e);
+  // Started while this machine's default was personal.
+  const a = mk('personal');
+  assert.equal((await a.req('start', { sid: SID, project: 'proj', mode: 'default', content })).ok, true);
+  await until(() => a.r.live(SID)?.status === 'idle');
+  assert.equal(accountEvs(a.link)[0].name, 'personal');
+  a.r.live(SID).close();
+  // The default changed to work (runner restarted with a new config); the resume runs on work, and says so.
+  const b = mk('work');
+  const res = await b.req('send', { sid: SID, cwd: proj, mode: 'default', content });
+  assert.equal(res.data.resumed, true);
+  await until(() => accountEvs(b.link).length === 1);
+  assert.equal(accountEvs(b.link)[0].name, 'work', 'the resume reports work, not the personal the row was created with');
+  await until(() => b.r.live(SID)?.status === 'idle');
+  b.r.live(SID).close();
+});

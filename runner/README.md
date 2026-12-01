@@ -153,6 +153,21 @@ runner: `welcome`, `ack`, `reject`, `req` (`start`, `send`, `answer`,
 `interrupt`, `mode`, `model`, `close`, `rename`, `upload`, `external_list`,
 `external_read`, `takeover_check`, `stop_worker`, `team_settings`).
 
+Retire (`retire1`, always in the runner's hello; casa uses it only when the
+hello lists it, so either side can deploy first):
+- `stop_manager {sid, why?}` is casa's Archive of a top manager. It stops the
+  manager's active workers children-first without telling anyone, closes every
+  open process in the tree, drops its wait and pending wake-ups, and marks the
+  team `retired` (persisted in `team-state.json`). After that, `kick()` and
+  `wake()` never resume it. `unretire {sid}` (Unarchive) clears the mark. So
+  does casa resuming the manager with `send`.
+- The `account` event carries `name`, the account the session actually runs on
+  at every launch and resume. casa moves the session's row to that account and
+  notes the change on the session.
+- casa's `send` to a manager ends any `wait_for_workers` in flight at once
+  (result `message_from_devon`). An interrupted wait (the MCP call's abort
+  signal) removes its own waiter and timer, and only its own.
+
 Hand off (`handoff1`, still protocol v1; casa's `src/handoff.ts` drives it):
 the runner always lists `handoff1` in its hello, and casa lists it in `welcome`.
 New casa-to-runner ops: `git_state {cwd}` (repo, branch, upstream, unpushed

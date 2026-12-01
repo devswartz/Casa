@@ -643,10 +643,166 @@ test('a worktree root inside a project\'s repository turns teams off at probe', 
   assert.ok(r.team);
   await r.probe();
   assert.equal(r.team, null);
-  assert.deepEqual(r.hello().features, ['handoff1', 'accounts1']); // teams off; Hand off and accounts stay
+  assert.deepEqual(r.hello().features, ['handoff1', 'accounts1', 'retire1']); // teams off; Hand off and accounts stay
 });
 
 test('gitEnv carries no secrets', () => {
   const e = gitEnv({ PATH: '/bin', HOME: '/h', ANTHROPIC_API_KEY: 'x', GITHUB_TOKEN: 'y', CLAUDE_CODE_OAUTH_TOKEN: 'z' });
   assert.deepEqual(Object.keys(e).sort(), ['GIT_TERMINAL_PROMPT', 'HOME', 'PATH']);
+});
+
+// ------------------------------------------- Devon outranks a wait (fix A) ---
+test('the manager prompt: Devon outranks everything, and waiting is a choice; a sub-manager is not told about Devon', () => {
+  const n = { sid: MGR, parent: null, depth: 0, project: 'proj', cwd: '/p', askDeploy: false };
+  const top = managerPrompt(n, { machine: 'TEST', account: 'personal', maxWorkers: 6, maxDepth: 2 });
+  assert.match(top, /A message from Devon outranks everything: as soon as one appears, reply to him in one or two lines before any further tool call\. Never start a new wait after reading his message without answering it\./);
+  assert.match(top, /Waiting is a choice, not the default/);
+  assert.doesNotMatch(top, /Use wait_for_workers to block/);
+  const sub = managerPrompt({ ...n, parent: MGR, depth: 1, branch: 'casa/x' }, {});
+  assert.doesNotMatch(sub, /outranks everything/);
+  assert.match(sub, /Waiting is a choice/);
+});
+
+test('a message from Devon ends the manager\'s wait_for_workers at once with message_from_devon', async () => {
+  const h = setup();
+  await h.startManager();
+  const w = await h.call(MGR, 'start_worker', { task: 'hang', scope: { paths: ['h'] } });
+  assert.equal(w.error, null);
+  const t0 = Date.now();
+  const waiting = h.call(MGR, 'wait_for_workers', { mode: 'all', timeout_sec: 1800 });
+  await until(() => h.team().waiters.has(MGR), 2000, 'the wait to start');
+  const sent = await h.req('send', { sid: MGR, cwd: h.repo, mode: 'default', content: [{ type: 'text', text: 'why is this taking so long?' }], team: { role: 'manager' } });
+  assert.equal(sent.ok, true, sent.error);
+  const r = await waiting;
+  assert.equal(r.data.result, 'message_from_devon');
+  assert.match(r.data.devon, /Reply to him/);
+  assert.ok(Date.now() - t0 < 1500, 'returned at once, not after the 1800 s cap');
+  assert.equal(h.team().waiters.size, 0, 'the waiter and its timer are gone');
+  assert.equal(h.team().userArrived(MGR), false, 'nothing left to end');
+  for (const s of h.r.sessions.values()) s.close();
+});
+
+test('wait_for_workers honours the MCP abort signal: an interrupted wait leaves no waiter, so a worker report still wakes the idle manager', async () => {
+  const h = setup();
+  await h.startManager();
+  const w = await h.call(MGR, 'start_worker', { task: 'hang', scope: { paths: ['i'] } });
+  const handler = toolIn(h.optsOf(MGR), 'wait_for_workers');
+  const ac = new AbortController();
+  const p = handler({ timeout_sec: 1800 }, { signal: ac.signal });
+  await until(() => h.team().waiters.has(MGR), 2000, 'the wait');
+  ac.abort();
+  assert.equal(JSON.parse((await p).content[0].text).result, 'interrupted');
+  assert.equal(h.team().waiters.size, 0, 'no stale waiter after an interrupt');
+  // Before the fix, kick() saw the stale waiter and returned early: no wake for up to 30 min.
+  const before = h.events(MGR, 'user').length;
+  h.team().tell(h.team().get(w.data.sid), { kind: 'report', text: 'reported done: all good' });
+  await until(() => h.events(MGR, 'user').length > before, 2000, 'the [team] wake');
+  assert.match(h.events(MGR, 'user').at(-1).text, /reported done: all good/);
+  // An already-aborted signal does not even register a waiter.
+  const ac2 = new AbortController(); ac2.abort();
+  assert.equal(JSON.parse((await handler({ ids: [w.data.id], timeout_sec: 1800 }, { signal: ac2.signal })).content[0].text).result, 'interrupted');
+  assert.equal(h.team().waiters.size, 0);
+  for (const s of h.r.sessions.values()) s.close();
+});
+
+test('a newer wait replaces an older one; the older one\'s end never deletes the newer entry', async () => {
+  const h = setup();
+  await h.startManager();
+  await h.call(MGR, 'start_worker', { task: 'hang', scope: { paths: ['j'] } });
+  const handler = toolIn(h.optsOf(MGR), 'wait_for_workers');
+  const ac1 = new AbortController();
+  const first = handler({ timeout_sec: 1800 }, { signal: ac1.signal });
+  await until(() => h.team().waiters.has(MGR));
+  const e1 = h.team().waiters.get(MGR);
+  const second = handler({ timeout_sec: 1800 }, {});
+  await until(() => h.team().waiters.get(MGR) && h.team().waiters.get(MGR) !== e1);
+  assert.equal(JSON.parse((await first).content[0].text).result, 'replaced');
+  const e2 = h.team().waiters.get(MGR);
+  ac1.abort(); // the old call's late abort must not touch the new wait
+  e1.resolve('timeout'); // nor its (cleared) timer, if it had fired anyway
+  assert.equal(h.team().waiters.get(MGR), e2, 'the newer wait survives');
+  assert.equal(h.team().userArrived(MGR), true);
+  assert.equal(JSON.parse((await second).content[0].text).result, 'message_from_devon');
+  for (const s of h.r.sessions.values()) s.close();
+});
+
+// ------------------------------------------------ an archived manager stays down ---
+test('stop_manager: stops the active workers and the manager, marks it retired; reports and wakes never resume it; unretire clears it', async () => {
+  const h = setup();
+  await h.startManager();
+  const done = await h.call(MGR, 'start_worker', { task: 'write k.txt done', scope: { paths: ['k.txt'] } });
+  await h.call(MGR, 'wait_for_workers', { ids: [done.data.id], timeout_sec: 5 });
+  const a = await h.call(MGR, 'start_worker', { task: 'hang', scope: { paths: ['l'] } });
+  const b = await h.call(MGR, 'start_worker', { task: 'hang', scope: { paths: ['m'] } });
+  const waiting = h.call(MGR, 'wait_for_workers', { ids: [a.data.id, b.data.id], mode: 'all', timeout_sec: 1800 });
+  await until(() => h.team().waiters.has(MGR));
+
+  assert.match((await h.req('stop_manager', { sid: a.data.sid })).error, /worker sessions answer only to their manager/);
+  const res = await h.req('stop_manager', { sid: MGR });
+  assert.equal(res.ok, true, res.error);
+  assert.equal(res.data.retired, true);
+  assert.equal(res.data.stopped, 2, 'the two working workers; the finished one is left as it was');
+  assert.equal((await waiting).data.result, 'retired');
+  assert.equal(h.team().get(a.data.sid).state, 'stopped');
+  assert.equal(h.team().get(b.data.sid).state, 'stopped');
+  assert.equal(h.team().get(done.data.sid).state, 'done');
+  const m = h.team().get(MGR);
+  assert.ok(m.retired);
+  assert.equal(m.state, 'stopped');
+  await until(() => !h.r.live(MGR), 2000, 'the manager closed');
+  assert.ok(h.events(MGR, 'team').some((e) => e.retired === true));
+
+  // A late report (the old archive path's race) must not resume it.
+  const queries = () => h.sdk.calls.queries.filter((q) => (q.options.sessionId ?? q.options.resume) === MGR).length;
+  const q0 = queries();
+  h.team().tell(h.team().get(done.data.sid), { kind: 'report', text: 'late news' });
+  h.team().wake(MGR);
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(queries(), q0, 'never resumed');
+  assert.equal(h.events(MGR, 'user').filter((e) => e.by === 'team').length, 0);
+
+  // Unarchive: the mark goes; the next report resumes it as before.
+  const un = await h.req('unretire', { sid: MGR });
+  assert.deepEqual(un.data, { unretired: true });
+  assert.equal(h.team().get(MGR).retired, undefined);
+  assert.equal(h.team().get(MGR).state, 'working');
+  h.team().tell(h.team().get(done.data.sid), { kind: 'report', text: 'news after unarchive' });
+  await until(() => queries() > q0, 2000, 'resumed by the wake');
+  for (const s of h.r.sessions.values()) s.close();
+});
+
+test('stop_manager on a session the team does not know just closes it; Devon resuming a retired manager through casa clears the mark', async () => {
+  const h = setup();
+  const PLAIN = 'bbbbbbbb-2222-4222-8222-222222222222';
+  assert.equal((await h.req('start', { sid: PLAIN, project: 'proj', mode: 'default', content: [{ type: 'text', text: 'hi' }] })).ok, true);
+  await until(() => h.r.live(PLAIN)?.status === 'idle');
+  assert.deepEqual((await h.req('stop_manager', { sid: PLAIN })).data, { known: false, stopped: 0, closed: true });
+
+  await h.startManager();
+  await h.req('stop_manager', { sid: MGR });
+  await until(() => !h.r.live(MGR));
+  const sent = await h.req('send', { sid: MGR, cwd: h.repo, mode: 'default', content: [{ type: 'text', text: 'back to work' }], team: { role: 'manager' } });
+  assert.equal(sent.ok, true, sent.error);
+  assert.equal(h.team().get(MGR).retired, undefined);
+  assert.equal(h.team().get(MGR).state, 'working');
+  assert.deepEqual(h.events(MGR, 'team').map((e) => [e.state, e.retired]).slice(-2), [['stopped', true], ['working', false]], 'casa sees it working again');
+  await until(() => h.r.live(MGR)?.status === 'idle');
+  for (const s of h.r.sessions.values()) s.close();
+});
+
+test('the retired mark persists across a runner restart', async () => {
+  const base = mkdtempSync(join(tmpdir(), 'casa-retired-'));
+  const path = join(base, 'team-state.json');
+  const launched = [];
+  const mk = () => new Team({ sdk: fakeSdk(), z: fakeZ, wt: {}, launch: (n) => launched.push(n.sid), live: () => null, sendDurable: () => {}, emit: () => {}, casaFeatures: () => ['team1'], statePath: path, wakeDebounceMs: 1 });
+  const t = mk();
+  t.nodes.set('m', { sid: 'm', parent: null, root: 'm', role: 'manager', state: 'working', scope: [''] });
+  t.nodes.set('w', { sid: 'w', parent: 'm', root: 'm', role: 'worker', state: 'done', scope: ['a'] });
+  await t.retire('m');
+  await until(() => existsSync(path) && !t.saving);
+  const t2 = mk();
+  assert.ok(t2.get('m').retired);
+  t2.tell(t2.get('w'), { kind: 'report', text: 'x' });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.deepEqual(launched, []);
 });

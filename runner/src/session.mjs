@@ -199,7 +199,10 @@ export class RunnerSession {
     }
     const f1 = checkAccount(info);
     if (f1) return this.fault(f1);
-    this.o.emit({ k: 'account', tokenSource: info.tokenSource, apiKeySource: info.apiKeySource ?? 'none', provider: info.apiProvider ?? null, subscription: info.subscriptionType ?? null });
+    // `name`: the account this session ACTUALLY runs on, at every launch and
+    // resume. casa files the session's usage under it, and corrects its row
+    // when it differs (a resume after this machine's default changed).
+    this.o.emit({ k: 'account', name: this.o.account ?? null, tokenSource: info.tokenSource, apiKeySource: info.apiKeySource ?? 'none', provider: info.apiProvider ?? null, subscription: info.subscriptionType ?? null });
     this.gateOpen();
 
     for await (const m of q) {

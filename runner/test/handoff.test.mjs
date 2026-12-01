@@ -84,7 +84,7 @@ function setup({ features = ['scan1', 'team1', 'handoff1'], sdkOpts = {} } = {})
 
 test('hello advertises handoff1 and accounts1 (and team1 while teams are on)', () => {
   const h = setup();
-  assert.deepEqual(h.r.hello().features, ['team1', 'handoff1', 'accounts1']);
+  assert.deepEqual(h.r.hello().features, ['team1', 'handoff1', 'accounts1', 'retire1']);
 });
 
 test('a manager handoff re-parents its workers: locks, questions and reports carry over, nothing is orphaned', async () => {

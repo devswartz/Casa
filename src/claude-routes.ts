@@ -17,7 +17,7 @@ import {
   MODES, ManagerExistsError, OfflineError, ReadOnlyError, WorkerReadOnlyError, teamView, teamUsage,
   type ClaudeHub, type FileIn, type ImageIn, type Mode, type SessionRow,
 } from './claude.js';
-import { archivePlan, deleteTree, treeOf, deletedIds, hiddenProjects, setArchived, setProjectHidden, stopTree, watchForWake } from './claude-archive.js';
+import { archivePlan, canRetire, deleteTree, treeOf, deletedIds, hiddenProjects, setArchived, setProjectHidden, stopTree, watchForWake } from './claude-archive.js';
 
 const notFound = (reply: any) => reply.code(404).send({ error: 'not_found' });
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -345,25 +345,36 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
     if (!on) {
       log(p, req, row.id, { archived: false, ids: plan.ids.length });
       setArchived(hub!.store.db, plan.ids, false);
+      // A retired manager (stop_manager) loses the mark. Best effort: if the
+      // runner is offline or refuses, Devon's next message to it clears the
+      // mark anyway (the runner's addManager), and this note says so.
+      let unretired = false;
+      if (canRetire(hub!, row)) {
+        try { await hub!.request(row.runner, 'unretire', { sid: row.id }); unretired = true; } catch (err) {
+          hub!.ingest(hub!.store.get(row.id) ?? row, null, Date.now(), { k: 'note', level: 'warn', text: `Unarchived, but the runner did not clear its retired mark (${(err as Error).message}); worker reports will not wake this manager until you send it a message.` });
+        }
+      }
       hub!.broadcastOverview();
-      return { ok: true, archived: false, ids: plan.ids.length };
+      return { ok: true, archived: false, ids: plan.ids.length, unretired };
     }
     if (hub!.handoff.busy(row.id)) return reply.code(409).send({ error: 'read_only', detail: 'a hand off is running on this session; wait for it to finish' });
     const needsStop = plan.live || plan.workers.length > 0;
-    let r = { stopped: 0, closed: false, mark: 0 };
+    // A manager on a runner with retire1 is retired even when nothing runs, so no late report can wake it.
+    const retire = canRetire(hub!, row);
+    let r = { stopped: 0, closed: false, mark: 0, retired: false };
     if (needsStop && !hub!.online(row.runner)) {
       if (req.body?.force !== true) {
         return reply.code(409).send({ error: 'runner_offline', detail: `runner ${row.runner} is offline, so ${plan.workers.length ? `${plan.workers.length} working worker${plan.workers.length === 1 ? '' : 's'} and ` : ''}this session cannot be stopped from here`, plan });
       }
-    } else if (needsStop) {
+    } else if (needsStop || retire) {
       try { r = await stopTree(hub!, row, plan); } catch (err) { return fail(reply, err); }
     }
-    log(p, req, row.id, { archived: true, ids: plan.ids.length, stopped: r.stopped, closed: r.closed, force: req.body?.force === true });
+    log(p, req, row.id, { archived: true, ids: plan.ids.length, stopped: r.stopped, closed: r.closed, retired: r.retired, force: req.body?.force === true });
     setArchived(hub!.store.db, plan.ids, true);
     hub!.broadcastOverview();
-    // Stopping a worker makes the runner wake its manager; catch that (see watchForWake).
-    if (r.stopped) void watchForWake(hub!, row, r.mark);
-    return { ok: true, archived: true, ids: plan.ids.length, stopped: r.stopped, closed: r.closed, forced: needsStop && !r.closed && !r.stopped };
+    // An older runner wakes the manager to report its stopped workers; catch that (see watchForWake).
+    if (r.stopped && !r.retired) void watchForWake(hub!, row, r.mark);
+    return { ok: true, archived: true, ids: plan.ids.length, stopped: r.stopped, closed: r.closed, retired: r.retired, forced: needsStop && !r.closed && !r.stopped && !r.retired };
   });
 
   /**

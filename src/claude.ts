@@ -549,6 +549,12 @@ export class ClaudeHub {
   readonly use: UsageService;
   /** The Hand off procedure (src/handoff.ts). */
   readonly handoff: Handoffs;
+  /**
+   * Sessions whose runner named an account casa does not allow it: their
+   * rate-limit readings and turns are NOT filed under any account until a
+   * valid `account` event arrives (never act on bad data; the note says so).
+   */
+  private readonly accountUnknown = new Set<string>();
 
   constructor(
     readonly store: ClaudeStore,
@@ -924,6 +930,7 @@ export class ClaudeHub {
     const patch: Partial<SessionRow> = { last_activity: ts };
     const k = e.k;
     let notify: 'waiting' | 'done' | 'error' | 'fault' | null = null;
+    let accountNote: Record<string, unknown> | null = null;
     if (k === 'status') {
       patch.status = String(e.status) as Status;
       patch.detail = (e.detail as string) ?? null;
@@ -939,16 +946,38 @@ export class ClaudeHub {
       patch.api_key_source = (e.apiKeySource as string) ?? null;
     } else if (k === 'account') {
       patch.api_key_source = (e.apiKeySource as string) ?? null;
+      // The account the session ACTUALLY runs on, stated by the runner at
+      // every launch and resume (feature retire1; older runners omit it). A
+      // manager or phone session runs on the machine's default, so after the
+      // default changes a resume lands on another account than its row says;
+      // its readings and turns follow the row, so the row follows the runner.
+      if (typeof e.name === 'string' && e.name) {
+        const name = e.name.slice(0, 40);
+        const allowed = this.entries.find((x) => x.id === row.runner)?.accounts ?? [];
+        if (!allowed.includes(name)) {
+          this.accountUnknown.add(row.id);
+          accountNote = { k: 'note', level: 'error', text: `The runner says this session runs on account ${name}, which casa does not allow for ${row.runner}. Its usage is not being recorded under any account.` };
+        } else {
+          this.accountUnknown.delete(row.id);
+          if (name !== row.account) {
+            patch.account = name;
+            accountNote = { k: 'note', level: 'warn', text: `Now running on ${name} (this session was on ${row.account}); its usage is counted under ${name} from here on.` };
+          }
+        }
+      }
     } else if (k === 'mode') {
       patch.mode = e.mode as Mode;
     } else if (k === 'model') {
       patch.model = (e.model as string) ?? null;
     } else if (k === 'limit') {
-      this.store.addRateLimit({ runner: row.runner, account: row.account, session_id: row.id, ts, info: (e.info ?? {}) as Record<string, any>, windows: (e.windows ?? null) as Record<string, any> | null });
-      if (e.windows) this.usage.set(row.account, { windows: e.windows as Usage['windows'], at: ts });
+      // Filed under the account the session runs on NOW (the row follows the runner's `account` event).
+      if (!this.accountUnknown.has(row.id)) {
+        this.store.addRateLimit({ runner: row.runner, account: row.account, session_id: row.id, ts, info: (e.info ?? {}) as Record<string, any>, windows: (e.windows ?? null) as Record<string, any> | null });
+        if (e.windows) this.usage.set(row.account, { windows: e.windows as Usage['windows'], at: ts });
+      }
     } else if (k === 'turn') {
       const u = (e.usage ?? {}) as Record<string, number>;
-      this.store.addTurn(row, ts, e as Record<string, any>);
+      if (!this.accountUnknown.has(row.id)) this.store.addTurn(row, ts, e as Record<string, any>);
       patch.tokens_in = row.tokens_in + (u.input ?? 0) + (u.cache_read ?? 0) + (u.cache_write ?? 0);
       patch.tokens_out = row.tokens_out + (u.output ?? 0);
       if (!this.store.pendingRids(row.id).length) notify = e.subtype === 'success' ? 'done' : 'error';
@@ -981,6 +1010,7 @@ export class ClaudeHub {
     this.handoff?.onEvent(fresh, e);
     this.fanOut(fresh, seq, ts, e);
     if (notify) void this.notify(fresh, notify, e);
+    if (accountNote) { this.ingest(fresh, null, ts, accountNote); this.broadcastOverview(); }
     return seq;
   }
 
@@ -1224,6 +1254,11 @@ export class ClaudeHub {
   online(runnerId: string): boolean {
     const c = this.runners.get(runnerId);
     return !!c?.hello && c.ws.readyState === 1;
+  }
+
+  /** The feature flags the runner's hello advertised ([] while it is offline). */
+  features(runnerId: string): string[] {
+    return this.online(runnerId) ? [...(this.runners.get(runnerId)!.hello!.features ?? [])] : [];
   }
 
   /**

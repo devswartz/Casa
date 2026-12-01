@@ -213,3 +213,68 @@ test('page: a worker chosen onto an account shows it and why; a one-account work
   assert.match(head, /class="cacct">work</);
   assert.match(head, /Account: work: 61% projected at Fri reset vs personal 88%/);
 });
+
+// ------------------------------------- the account a session ACTUALLY runs on ---
+test('resume on a different default: the runner\'s account event moves the row, says so, and readings and turns follow it', async () => {
+  // CT105's default changed from personal to work; the manager's row still says personal.
+  const h = await setup(`ct105:work+personal:${secretHash(SECRET)}`);
+  const ws = new WebSocket(h.url, { headers: { Authorization: `Bearer casarun1.ct105.${SECRET}` } });
+  const got = [];
+  ws.on('message', (b) => {
+    const f = JSON.parse(String(b));
+    got.push(f);
+    if (f.type === 'req') ws.send(JSON.stringify({ type: 'reply', rid: f.rid, ok: true, data: { resumed: true } }));
+  });
+  await new Promise((r) => ws.on('open', r));
+  ws.send(JSON.stringify({ type: 'hello', v: 1, runner: 'ct105', account: 'work', machine: 'HomeLab', projects: [{ name: 'proj', path: '/srv/proj' }], models: [], commands: [], live: [], features: ['team1', 'handoff1', 'accounts1', 'retire1'] }));
+  await until(() => got.some((f) => f.type === 'welcome'));
+  let n = 0;
+  const ev = async (sid, e) => { const id = `a-${++n}-${Math.random()}`; ws.send(JSON.stringify({ type: 'ev', id, sid, ts: Date.now(), e })); await until(() => got.some((f) => f.type === 'ack' && f.ids.includes(id))); };
+
+  const row = await h.hub.start({ runner: 'ct105', project: 'proj', text: 'lead', owner: 'devon', manager: true });
+  h.store.update(row.id, { account: 'personal' }); // created before the default changed
+  await ev(row.id, { k: 'status', status: 'done' });
+  await h.hub.send(h.store.get(row.id), { text: 'carry on', by: 'devon' });
+  assert.ok(got.some((f) => f.type === 'req' && f.op === 'send'));
+
+  // An older runner's account event (no name) changes nothing.
+  await ev(row.id, { k: 'account', tokenSource: 'CLAUDE_CODE_OAUTH_TOKEN', apiKeySource: 'none' });
+  assert.equal(h.store.get(row.id).account, 'personal');
+
+  // The resume ran on work: the row follows, with a visible note.
+  await ev(row.id, { k: 'account', name: 'work', tokenSource: 'CLAUDE_CODE_OAUTH_TOKEN', apiKeySource: 'none' });
+  assert.equal(h.store.get(row.id).account, 'work');
+  const notes = h.store.events(row.id).filter((x) => x.e.k === 'note').map((x) => String(x.e.text));
+  assert.ok(notes.some((t) => /Now running on work \(this session was on personal\)/.test(t)), notes.join(' | '));
+
+  // Its readings and turns are filed under work, never the stale personal.
+  const windows = win(0.42, R_WORK);
+  await ev(row.id, { k: 'limit', info: { status: 'allowed' }, windows });
+  await ev(row.id, { k: 'turn', subtype: 'success', usage: { input: 10, output: 5, cache_read: 0, cache_write: 0 }, models: ['claude-test'] });
+  const rl = h.store.db.prepare('SELECT account FROM claude_ratelimits WHERE session_id = ?').all(row.id).map((x) => x.account);
+  assert.deepEqual(rl, ['work']);
+  const turns = h.store.db.prepare('SELECT account FROM claude_turns WHERE session_id = ?').all(row.id).map((x) => x.account);
+  assert.deepEqual(turns, ['work']);
+  assert.equal(h.hub.usage.get('work').windows.seven_day.utilization, 0.42);
+  assert.equal(h.hub.usage.get('personal'), undefined, 'personal got none of work\'s readings');
+
+  // The same account again: no second note.
+  await ev(row.id, { k: 'account', name: 'work', tokenSource: 'CLAUDE_CODE_OAUTH_TOKEN', apiKeySource: 'none' });
+  assert.equal(h.store.events(row.id).filter((x) => x.e.k === 'note' && /Now running on/.test(String(x.e.text))).length, 1);
+
+  // An account casa does not allow this runner: the row is not moved, and nothing is filed under any account.
+  await ev(row.id, { k: 'account', name: 'stranger', tokenSource: 'CLAUDE_CODE_OAUTH_TOKEN', apiKeySource: 'none' });
+  assert.equal(h.store.get(row.id).account, 'work');
+  assert.ok(h.store.events(row.id).some((x) => x.e.k === 'note' && x.e.level === 'error' && /stranger/.test(String(x.e.text))));
+  await ev(row.id, { k: 'limit', info: { status: 'allowed' }, windows: win(0.9, R_WORK) });
+  await ev(row.id, { k: 'turn', subtype: 'success', usage: { input: 1, output: 1 } });
+  assert.equal(h.store.db.prepare('SELECT COUNT(*) AS n FROM claude_ratelimits WHERE session_id = ?').get(row.id).n, 1);
+  assert.equal(h.store.db.prepare('SELECT COUNT(*) AS n FROM claude_turns WHERE session_id = ?').get(row.id).n, 1);
+  // A valid account event clears it again.
+  await ev(row.id, { k: 'account', name: 'personal', tokenSource: 'CLAUDE_CODE_OAUTH_TOKEN', apiKeySource: 'none' });
+  assert.equal(h.store.get(row.id).account, 'personal');
+  await ev(row.id, { k: 'turn', subtype: 'success', usage: { input: 1, output: 1 } });
+  assert.deepEqual(h.store.db.prepare('SELECT account FROM claude_turns WHERE session_id = ? ORDER BY id').all(row.id).map((x) => x.account), ['work', 'personal']);
+  ws.terminate();
+  h.close();
+});

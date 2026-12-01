@@ -26,8 +26,13 @@ import { overageOf, windowsOf } from './normalize.mjs';
  * on start). `accounts1`: several accounts on one machine (src/accounts.mjs):
  * the `accounts` frame and op `worker_account`, and `usage` frames for any of
  * them — sent only to a casa that welcomed `accounts1`.
+ *
+ * `retire1`: ops `stop_manager` (stop a top manager, its active workers, and
+ * mark the team retired so nothing resumes it) and `unretire`; the `account`
+ * event names the account a session runs on (`name`); and a message from casa
+ * ends the manager's in-flight wait_for_workers at once.
  */
-export const RUNNER_FEATURES = Object.freeze(['team1', 'handoff1', 'accounts1']);
+export const RUNNER_FEATURES = Object.freeze(['team1', 'handoff1', 'accounts1', 'retire1']);
 
 /** The usage check's whole session: one Haiku turn, no tools, no settings, not persisted. */
 export const PROBE_PROMPT = 'Reply with the single word OK.';
@@ -409,6 +414,9 @@ export class Runner {
         // A setting Devon changed while the manager was busy rides his next message.
         const note = this.team?.takeNotices(a.sid);
         s.push(note ? [{ type: 'text', text: note }, ...(typeof a.content === 'string' ? [{ type: 'text', text: a.content }] : a.content)] : a.content);
+        // Devon outranks a wait: the CLI only attaches his message at the next
+        // tool-result boundary, so end the manager's wait_for_workers now.
+        this.team?.userArrived(a.sid);
         return { resumed };
       }
       case 'worker_account': {
@@ -419,6 +427,20 @@ export class Runner {
         const n = this.team?.get(a.sid);
         if (!n || !n.parent) throw new Error('not a worker session');
         return await this.team.stopNode(n, { why: 'Devon stopped it from his phone', by: 'devon' });
+      }
+      case 'stop_manager': {
+        // Archive: the top manager, its active workers, and a retired mark so
+        // wake()/kick() never resume it. A manager the team does not know
+        // (teams off, state lost) is just closed.
+        this.refuseWorker(a.sid, 'stop_manager');
+        if (this.team?.get(a.sid)) return await this.team.retire(a.sid, { why: String(a.why ?? 'archived by Devon').slice(0, 200) });
+        const s = this.live(a.sid);
+        if (s) s.close('closed');
+        return { known: false, stopped: 0, closed: !!s };
+      }
+      case 'unretire': {
+        this.refuseWorker(a.sid, 'unretire');
+        return this.team?.get(a.sid) ? this.team.unretire(a.sid) : { known: false };
       }
       case 'team_settings': {
         if (!this.team) throw new Error('this runner has teams turned off');

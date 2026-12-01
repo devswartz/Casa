@@ -54,7 +54,7 @@ async function setup() {
   return { dir, hub, store, app, call, url: `ws://127.0.0.1:${wss.address().port}`, close };
 }
 
-async function fakeRunner(url, { onReq } = {}) {
+async function fakeRunner(url, { onReq, features = ['team1'] } = {}) {
   const ws = new WebSocket(url, { headers: { Authorization: `Bearer casarun1.ct105.${SECRET}` } });
   const got = [];
   ws.on('message', (b) => {
@@ -66,7 +66,7 @@ async function fakeRunner(url, { onReq } = {}) {
     }
   });
   await new Promise((r) => ws.on('open', r));
-  ws.send(JSON.stringify({ type: 'hello', v: 1, runner: 'ct105', account: 'personal', machine: 'TESTBOX', projects: [{ name: 'proj', path: '/srv/proj' }, { name: 'other', path: '/srv/other' }], models: [], commands: [], live: [], features: ['team1'] }));
+  ws.send(JSON.stringify({ type: 'hello', v: 1, runner: 'ct105', account: 'personal', machine: 'TESTBOX', projects: [{ name: 'proj', path: '/srv/proj' }, { name: 'other', path: '/srv/other' }], models: [], commands: [], live: [], features }));
   await until(() => got.some((f) => f.type === 'welcome' || f.type === 'reject'));
   let n = 0;
   const send = (f) => { const fid = `f-${++n}-${Math.random()}`; ws.send(JSON.stringify({ id: fid, ...f })); return fid; };
@@ -401,4 +401,64 @@ test('views: the new-session picker drops hidden projects (server-filtered) and 
   const html = newHtml(ov, {});
   assert.match(html, /data-hide-project="proj" data-hide-runner="ct105"/);
   assert.doesNotMatch(html, /other/);
+});
+
+// ------------------------------------------ retire1: stop_manager, no race ---
+test('retire1: archiving a manager is ONE stop_manager (no stop_worker, no close, no wake guard); unarchive sends unretire', async () => {
+  const { store, call, r, mgr, close } = await withTree({ features: ['team1', 'retire1'], onReq: (f) => (f.op === 'stop_manager' ? { retired: true, stopped: 2, closed: true } : { ok: true }) });
+  const tree = [mgr.id, W1, SUBW, W2];
+  const res = await call('POST', `/api/v1/claude/sessions/${mgr.id}/archive`, {});
+  assert.equal(res.statusCode, 200, res.body);
+  assert.deepEqual({ stopped: res.json().stopped, closed: res.json().closed, retired: res.json().retired, forced: res.json().forced }, { stopped: 2, closed: true, retired: true, forced: false });
+  assert.deepEqual(r.reqs('stop_manager').map((f) => f.args.sid), [mgr.id]);
+  assert.equal(r.reqs('stop_worker').length, 0);
+  assert.equal(r.reqs('close').length, 0);
+  assert.deepEqual(archivedFlags(store, tree), [1, 1, 1, 1]);
+  // Even if an event like the old wake shows up, casa does not race to close it: the runner retired it.
+  await r.ev(mgr.id, { k: 'status', status: 'running' });
+  await new Promise((x) => setTimeout(x, 200));
+  assert.equal(r.reqs('close').length, 0);
+
+  const un = await call('POST', `/api/v1/claude/sessions/${mgr.id}/archive`, { archived: false });
+  assert.equal(un.json().unretired, true);
+  assert.deepEqual(r.reqs('unretire').map((f) => f.args.sid), [mgr.id]);
+  assert.deepEqual(archivedFlags(store, tree), [0, 0, 0, 0]);
+  close();
+});
+
+test('retire1: an idle manager is still retired; a refused stop_manager archives nothing; a refused unretire leaves a note', async () => {
+  let fail = true;
+  const { store, call, r, mgr, close } = await withTree({ features: ['team1', 'retire1'], onReq: (f) => (f.op === 'stop_manager' && fail ? new Error('git busy') : f.op === 'unretire' ? new Error('gone') : { retired: true, stopped: 0, closed: false }) });
+  const tree = [mgr.id, W1, SUBW, W2];
+  const bad = await call('POST', `/api/v1/claude/sessions/${mgr.id}/archive`, {});
+  assert.equal(bad.statusCode, 502);
+  assert.deepEqual(archivedFlags(store, tree), [0, 0, 0, 0]);
+
+  // Nothing running at all: the manager is retired anyway, so no late report can wake it.
+  for (const id of [W1, SUBW]) { await r.ev(id, { k: 'team', state: 'done' }); await r.ev(id, { k: 'status', status: 'done' }); }
+  await r.ev(mgr.id, { k: 'status', status: 'done' });
+  fail = false;
+  const ok = await call('POST', `/api/v1/claude/sessions/${mgr.id}/archive`, {});
+  assert.equal(ok.statusCode, 200);
+  assert.equal(ok.json().retired, true);
+  assert.equal(ok.json().forced, false);
+  assert.equal(r.reqs('stop_manager').length, 2);
+
+  const un = await call('POST', `/api/v1/claude/sessions/${mgr.id}/archive`, { archived: false });
+  assert.equal(un.statusCode, 200);
+  assert.equal(un.json().unretired, false);
+  assert.ok(store.events(mgr.id).some((x) => x.e.k === 'note' && /did not clear its retired mark/.test(String(x.e.text))));
+  close();
+});
+
+test('retire1 only applies to a manager: a plain live session is still closed with close', async () => {
+  const h = await setup();
+  const r = await fakeRunner(h.url, { features: ['team1', 'retire1'] });
+  const s = await h.hub.start({ runner: 'ct105', project: 'proj', text: 'hi', owner: 'devon' });
+  await r.ev(s.id, { k: 'status', status: 'idle' });
+  const res = await h.call('POST', `/api/v1/claude/sessions/${s.id}/archive`, {});
+  assert.equal(res.json().closed, true);
+  assert.equal(r.reqs('close').length, 1);
+  assert.equal(r.reqs('stop_manager').length, 0);
+  h.close();
 });

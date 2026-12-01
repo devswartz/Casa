@@ -131,7 +131,11 @@ export function managerPrompt(n, o) {
     'give each one a complete, self-contained task, and non-overlapping scope.paths (repo-relative files or directories it may change).',
     'The runner refuses a worker whose paths overlap an active one. Run independent work in parallel.',
     'Workers never talk to Devon. Their questions come to you as "[team]" messages; answer with message_worker (pass decision allow/deny for a tool approval).',
-    'Use wait_for_workers to block until workers finish or ask; when one reports, use get_result, review, then merge_worker into ' + (sub ? `your branch ${n.branch}` : 'the project\'s main branch') + '.',
+    sub
+      ? 'Worker reports and questions reach you by themselves as "[team]" messages once your turn is over, so after delegating you may simply end your turn.'
+      : 'Worker reports and questions reach you by themselves as "[team]" messages once your turn is over, so after delegating you may reply to Devon in a line and end your turn.',
+    'Waiting is a choice, not the default: call wait_for_workers only when the very next step depends on a worker that should finish soon. When a worker reports, use get_result, review, then merge_worker into ' + (sub ? `your branch ${n.branch}` : 'the project\'s main branch') + '.',
+    sub ? '' : 'A message from Devon outranks everything: as soon as one appears, reply to him in one or two lines before any further tool call. Never start a new wait after reading his message without answering it. (A wait_for_workers that returns "message_from_devon" was ended by his message.)',
     'A refused merge names the conflicting files: start a worker to resolve them, or have the worker rebase.',
     `Models: choose per task and give model_reason. Light "${m.light}": search, reading, mechanical edits, running tests or deploys from clear instructions.`,
     `Standard "${m.standard}": ordinary implementation. Heavy "${m.heavy}": hard design, subtle debugging, anything where a wrong answer is expensive.`,
@@ -287,6 +291,8 @@ export class Team {
       // Resumed. The checkout's branch is re-read: it is where merges land.
       Object.assign(n, { askDeploy: !!askDeploy, models: models ?? n.models, repo: repo?.top ?? n.repo, checkout: repo?.top ?? n.checkout, branch: branch ?? n.branch });
       if (n.state !== 'rotated') n.state = 'working';
+      // casa only resumes a manager Devon is using: it is not archived any more.
+      if (n.retired) { delete n.retired; this.emitTeam(n, { retired: false }); }
     }
     this.save();
     return n;
@@ -435,6 +441,7 @@ export class Team {
 
   /** Wake whatever is waiting on a manager: a wait_for_workers call, or its idle session. */
   kick(msid) {
+    if (this.get(msid)?.retired) return; // archived: nothing resumes it (retire())
     const w = this.waiters.get(msid);
     if (w && w.check()) { this.waiters.delete(msid); clearTimeout(w.timer); w.resolve('ready'); return; }
     if (w) return; // it is waiting for something more specific; the updates ride its result
@@ -455,7 +462,7 @@ export class Team {
   /** Deliver a manager's inbox as a "[team]" message, resuming it if its process was closed. */
   wake(msid) {
     const m = this.get(msid);
-    if (!m || m.state === 'stopped' || m.state === 'rotated' || m.state === 'lost' && m.parent) return;
+    if (!m || m.retired || m.state === 'stopped' || m.state === 'rotated' || m.state === 'lost' && m.parent) return;
     const s = this.o.live(msid);
     if (s && ['running', 'starting', 'waiting'].includes(s.status)) return; // its turn end kicks again
     if (s?.faulted) return;
@@ -515,6 +522,64 @@ export class Team {
     this.o.emit(n.sid, { k: 'wanswer', qid: a.qid, text: clipText(text, 4000), decision: decision ?? null, by: 'manager' });
     if (!this.asksOf(n.sid).length && n.state === 'asking') this.setState(n, 'working');
     return a;
+  }
+
+  /**
+   * Archive of a top manager (runner op `stop_manager`): its active workers
+   * are stopped children-first and tell nobody, every open process in the
+   * tree is closed, its wait and pending wake-ups are dropped, and it is
+   * marked RETIRED, persisted, so kick()/wake() never resume it. Only
+   * unretire() or casa resuming it (addManager) clears the mark.
+   */
+  async retire(sid, { why = 'archived by Devon' } = {}) {
+    const n = this.get(sid);
+    if (!n || n.parent) throw new Error('not a top manager');
+    n.retired = { at: this.now(), why };
+    this.save();
+    let stopped = 0;
+    for (const c of this.subtree(sid)) {
+      if (!ACTIVE.has(c.state)) continue;
+      const r = await this.stopNode(c, { why: `its manager was archived (${why})`, by: 'parent' });
+      if (r?.stopped) stopped += 1;
+    }
+    for (const c of this.subtree(sid)) this.o.live(c.sid)?.close('closed');
+    const w = this.waiters.get(sid);
+    if (w) { this.waiters.delete(sid); clearTimeout(w.timer); w.resolve('retired'); }
+    clearTimeout(this.wakeTimers.get(sid));
+    this.wakeTimers.delete(sid);
+    this.inbox.delete(sid);
+    this.notices.delete(sid);
+    const s = this.o.live(sid);
+    if (s) s.close('closed');
+    if (n.state !== 'rotated' && n.state !== 'rotating') this.setState(n, 'stopped', `retired: ${why}`, { retired: true });
+    else this.save();
+    return { retired: true, stopped, closed: !!s };
+  }
+
+  /** Unarchive: the retired mark goes; the manager resumes only when Devon next writes to it. */
+  unretire(sid) {
+    const n = this.get(sid);
+    if (!n || n.parent) throw new Error('not a top manager');
+    const was = !!n.retired;
+    delete n.retired;
+    if (was && n.state === 'stopped') this.setState(n, 'working', null, { retired: false });
+    else this.save();
+    return { unretired: was };
+  }
+
+  /**
+   * A message from Devon reached manager `sid` (the runner's `send` op): any
+   * wait_for_workers in flight returns now with 'message_from_devon', so the
+   * CLI attaches his message at that tool-result boundary instead of after
+   * the wait (up to waitMaxSec later).
+   */
+  userArrived(sid) {
+    const w = this.waiters.get(sid);
+    if (!w) return false;
+    this.waiters.delete(sid);
+    clearTimeout(w.timer);
+    w.resolve('message_from_devon');
+    return true;
   }
 
   releaseAsks(n, message) {
@@ -791,8 +856,9 @@ export class Team {
       if (!t) throw new Error(`no worker ${id} in your team`);
       return t;
     };
-    const wrap = (fn) => async (args) => {
-      try { return ok(await fn(args ?? {})); } catch (e) { return err(e.message); }
+    // `extra` is the MCP call's context; its `signal` aborts when the turn is interrupted.
+    const wrap = (fn) => async (args, extra) => {
+      try { return ok(await fn(args ?? {}, extra ?? {})); } catch (e) { return err(e.message); }
     };
     const tools = [
       sdk.tool('start_worker',
@@ -843,7 +909,7 @@ export class Team {
       ),
       sdk.tool('wait_for_workers', 'Block until workers need you: "any" returns when one finishes, fails or asks; "all" when every one has settled or asks. Returns their states and any updates.',
         { ids: z.array(z.string()).optional().describe('Default: all your active workers'), mode: z.enum(['any', 'all']).optional(), timeout_sec: z.number().optional() },
-        wrap(async ({ ids, mode = 'any', timeout_sec }) => {
+        wrap(async ({ ids, mode = 'any', timeout_sec }, { signal } = {}) => {
           // Default: every worker that is running, or whose news has not been read yet.
           const unread = new Set((this.inbox.get(n.sid) ?? []).map((i) => i.sid));
           const targets = ids?.length ? ids.map(pick) : this.children(n.sid).filter((c) => ACTIVE.has(c.state) || unread.has(c.sid));
@@ -854,15 +920,30 @@ export class Team {
             ? targets.every((t) => SETTLED.has(t.state) || t.state === 'asking')
             : pending().length > 0 || targets.some((t) => SETTLED.has(t.state) || t.state === 'asking');
           let why = 'ready';
-          if (!check()) {
+          if (signal?.aborted) why = 'interrupted';
+          else if (!check()) {
             const secs = clampNum(timeout_sec, 5, this.L.waitMaxSec, this.L.waitDefaultSec);
             why = await new Promise((resolve) => {
-              const timer = setTimeout(() => { this.waiters.delete(n.sid); resolve('timeout'); }, secs * 1000);
-              timer.unref?.();
-              this.waiters.set(n.sid, { check, resolve, timer });
+              // Only ever removes ITS OWN entry: a stale timer or an interrupt
+              // must not delete a newer wait (or leave kick() thinking one is live).
+              const entry = { check, resolve: null, timer: null };
+              const onAbort = () => entry.resolve('interrupted');
+              entry.resolve = (r) => {
+                if (this.waiters.get(n.sid) === entry) this.waiters.delete(n.sid);
+                clearTimeout(entry.timer);
+                signal?.removeEventListener?.('abort', onAbort);
+                resolve(r);
+              };
+              const prev = this.waiters.get(n.sid);
+              if (prev) prev.resolve('replaced');
+              entry.timer = setTimeout(() => entry.resolve('timeout'), secs * 1000);
+              entry.timer.unref?.();
+              signal?.addEventListener?.('abort', onAbort, { once: true });
+              this.waiters.set(n.sid, entry);
             });
           }
-          return updates({ result: why, workers: targets.map((t) => this.describe(t)) });
+          const devon = why === 'message_from_devon' ? { devon: 'Devon has sent you a message. Reply to him in one or two lines before any other tool call.' } : {};
+          return updates({ result: why, ...devon, workers: targets.map((t) => this.describe(t)) });
         }),
       ),
       sdk.tool('get_result', 'A worker\'s structured report, plus its commits and changed files.',

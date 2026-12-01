@@ -160,19 +160,33 @@ export function withHiddenProjects<T extends { runners: { id: string; projects: 
 export interface StopHub {
   store: { get(id: string): SessionRow | null; events(sid: string, after?: number): { seq: number; e: Record<string, unknown> }[] };
   online(runner: string): boolean;
+  /** The runner's advertised feature flags ([] while offline). */
+  features(runner: string): string[];
   request<T = unknown>(runner: string, op: string, args: Record<string, unknown>): Promise<T>;
   stopWorker(row: SessionRow): Promise<unknown>;
   ingest(row: SessionRow, eid: string | null, ts: number, e: Record<string, unknown>): number;
 }
 
+/** A top manager on a runner that can retire it outright (op `stop_manager`, feature `retire1`). */
+export const canRetire = (hub: Pick<StopHub, 'features'>, row: SessionRow): boolean =>
+  row.role === 'manager' && !row.parent_id && hub.features(row.runner).includes('retire1');
+
 /**
- * Stops what archiving `row` would leave running: each still-working worker
- * through `stop_worker` (Devon's own Stop: the runner stops its sub-workers
- * children-first; a worker already stopped by its parent answers "already"),
- * then the top session through `close`. Throws on the first failure, so
- * nothing is archived on a half-known state.
+ * Stops what archiving `row` would leave running. A top manager on a runner
+ * with `retire1` gets ONE op, `stop_manager`: the runner stops its active
+ * workers (telling nobody), closes it, and marks its team retired so no
+ * worker report can resume it. Otherwise, the older path: each still-working
+ * worker through `stop_worker` (Devon's own Stop: the runner stops its
+ * sub-workers children-first; a worker already stopped by its parent answers
+ * "already"), then the top session through `close` (and the caller runs
+ * watchForWake). Throws on the first failure, so nothing is archived on a
+ * half-known state.
  */
-export async function stopTree(hub: StopHub, row: SessionRow, plan: ReturnType<typeof archivePlan>): Promise<{ stopped: number; closed: boolean; mark: number }> {
+export async function stopTree(hub: StopHub, row: SessionRow, plan: ReturnType<typeof archivePlan>): Promise<{ stopped: number; closed: boolean; mark: number; retired: boolean }> {
+  if (canRetire(hub, row)) {
+    const r = await hub.request<{ stopped?: number; closed?: boolean }>(row.runner, 'stop_manager', { sid: row.id, why: 'archived by Devon' });
+    return { stopped: Number(r?.stopped) || 0, closed: !!r?.closed, mark: 0, retired: true };
+  }
   let stopped = 0;
   for (const w of plan.workers) {
     const cur = hub.store.get(w.id);
@@ -186,17 +200,16 @@ export async function stopTree(hub: StopHub, row: SessionRow, plan: ReturnType<t
     await hub.request(row.runner, 'close', { sid: row.id });
     closed = true;
   }
-  return { stopped, closed, mark };
+  return { stopped, closed, mark, retired: false };
 }
 
 /**
- * The runner (team.mjs) tells a manager "worker X was stopped" when Devon
- * stops a worker, and wake() RESUMES a closed manager to deliver it, ~1.5 s
- * later (wakeDebounceMs). No runner op stops a top manager outright, and this
- * change does not touch runner code, so casa watches for that wake on a
- * manager it has just archived and closes it again on sight, with a note in
- * its log saying so. See the final report: a runner-side `stop_manager` op is
- * the real fix.
+ * ONLY for a runner without `retire1`. The runner (team.mjs) tells a manager
+ * "worker X was stopped" when Devon stops a worker, and wake() RESUMES a
+ * closed manager to deliver it, ~1.5 s later (wakeDebounceMs). An older
+ * runner has no op that stops a top manager outright, so casa watches for
+ * that wake on a manager it has just archived and closes it again on sight,
+ * with a note in its log saying so. Racy by nature; `stop_manager` replaces it.
  */
 export function watchForWake(hub: StopHub, row: SessionRow, mark: number, o: { ms?: number; every?: number } = {}): Promise<boolean> {
   const until = Date.now() + (o.ms ?? 10_000);
