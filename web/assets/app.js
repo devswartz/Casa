@@ -22,7 +22,7 @@ import {
 import { archiveConfirm, archivedHtml, deleteConfirm, handoffDocHtml, handoffSheetHtml, handoffTarget, movedHtml } from './handoff-view.js?v=25';
 import { needsCount, tabBadgeHtml, wireNeeds } from './needs-view.js?v=25';
 import { defaultsHtml, teamPageHtml, teamStripHtml, workerHeadHtml } from './team-view.js?v=25';
-import { machinesSectionHtml } from './machines-view.js?v=25';
+import { machinesSectionHtml, updateConfirm } from './machines-view.js?v=25';
 import { followDom } from './claude-scroll.js?v=25';
 import { goBack, goTo, replaceWith } from './claude-nav.js?v=25';
 import { askManagerDraft, composerChipsHtml, limitBanner, readAlongHtml, sessionSheetHtml } from './session-sheet.js?v=25';
@@ -1521,6 +1521,7 @@ function claudeFrame(f) {
     if (CL.extView) claudePaintExt();
     claudePaintSide();
     if (!CL.sid && CL.route === 'claude') claudePaintList();
+    usagePaintMachines();
     if (S.view === 'claude') claudeLoadExt();
     return;
   }
@@ -2055,6 +2056,8 @@ function claudeWire(el) {
       claudeRepaintLists();
       return;
     }
+    const ru = t.closest('[data-rupdate]');
+    if (ru) { if (!ru.disabled) runnerUpdateAsk(ru.dataset.rupdate); return; }
     if (t.closest('[data-proj-edit]')) { CL.ui.edit = !CL.ui.edit; claudeRepaintLists(); return; }
     if (t.closest('[data-terminals]')) { claudeGo('claude/terminals'); return; }
     if (t.closest('[data-archive-page]')) { claudeGo('claude/archive'); return; }
@@ -2335,6 +2338,29 @@ async function usageLoad() {
 function usagePaintMachines() {
   const m = $('cl-machines');
   if (m && CL.ov) m.innerHTML = machinesSectionHtml(CL.ov, CL.ext);
+}
+
+/*
+ * A machine's Update (machines-view.js, runner/src/update.mjs). Confirm first,
+ * naming any live session there; a 409 from the runner's own count asks again
+ * with its list. Progress and the result arrive with the overview.
+ */
+function runnerUpdateAsk(id, live) {
+  const r = (CL.ov?.runners || []).find((x) => x.id === id);
+  if (!r) return;
+  const c = updateConfirm(r, CL.ov, live);
+  confirmSheet({ title: c.title, body: c.body, yes: c.yes, onYes: () => runnerUpdateGo(id, c.force) });
+}
+
+async function runnerUpdateGo(id, force) {
+  try {
+    const r = await api(`/api/v1/claude/runners/${encodeURIComponent(id)}/update`, { method: 'POST', body: JSON.stringify({ force }) });
+    const d = await r.json().catch(() => ({}));
+    if (r.status === 409 && d.error === 'sessions_live' && !force) { runnerUpdateAsk(id, d.live || []); return; }
+    if (!r.ok) banner(`Update not started: ${d.detail || d.error || r.status}`);
+    else { const x = (CL.ov?.runners || []).find((y) => y.id === id); if (x) x.update = d; }
+  } catch (err) { banner(`Update not started: ${err?.message || 'network error'}`); }
+  usagePaintMachines();
 }
 
 async function usageLoadSettings() {

@@ -14,7 +14,7 @@ import { verify } from './sign.js';
 import { validateSettings, type Weight } from './usage.js';
 import { HandoffError, type Source, type Target } from './handoff.js';
 import {
-  MODES, ManagerExistsError, OfflineError, ReadOnlyError, WorkerReadOnlyError, teamView, teamUsage,
+  LiveSessionsError, MODES, ManagerExistsError, OfflineError, ReadOnlyError, UpdateUnavailableError, WorkerReadOnlyError, teamView, teamUsage,
   type ClaudeHub, type FileIn, type ImageIn, type Mode, type SessionRow,
 } from './claude.js';
 import { archivePlan, canRetire, deleteTree, treeOf, deletedIds, hiddenProjects, setArchived, setProjectHidden, stopTree, watchForWake } from './claude-archive.js';
@@ -89,6 +89,8 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
     if (err instanceof WorkerReadOnlyError) return reply.code(403).send({ error: 'worker_read_only', detail: err.message });
     if (err instanceof ManagerExistsError) return reply.code(409).send({ error: 'manager_exists', detail: err.message, id: err.existing.id });
     if (err instanceof ReadOnlyError) return reply.code(409).send({ error: 'read_only', detail: err.message });
+    if (err instanceof LiveSessionsError) return reply.code(409).send({ error: 'sessions_live', detail: err.message, live: err.live });
+    if (err instanceof UpdateUnavailableError) return reply.code(409).send({ error: 'update_unavailable', detail: err.message });
     if (err instanceof HandoffError) return reply.code(err.code === 'not_found' ? 404 : 409).send({ error: `handoff_${err.code}`, detail: err.message });
     return reply.code(502).send({ error: 'runner_error', detail: (err as Error).message });
   };
@@ -205,6 +207,22 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
     if (!hub!.entries.some((e) => e.id === req.params.runner)) return notFound(reply);
     log(p, req, req.params.runner, { worker_account: mode });
     try { return await hub!.setWorkerAccount(req.params.runner, mode); } catch (err) { return fail(reply, err); }
+  });
+
+  /**
+   * Update a machine's runner to origin/main (runner/src/update.mjs). Answers
+   * 202 as soon as the runner has started; progress and the result ride the
+   * overview (`runners[].update`). 409 sessions_live lists what is running
+   * there, and `force: true` is Devon's "Update anyway". Audited here, and
+   * again with the outcome (claude.runner_update).
+   */
+  app.post<{ Params: { runner: string }; Body: { force?: boolean } }>('/api/v1/claude/runners/:runner/update', async (req, reply) => {
+    const p = gate(req, reply);
+    if (!p) return;
+    if (!hub!.entries.some((e) => e.id === req.params.runner)) return notFound(reply);
+    const force = req.body?.force === true;
+    log(p, req, req.params.runner, { update: true, force });
+    try { return reply.code(202).send(await hub!.updateRunner(req.params.runner, { force, by: p.user })); } catch (err) { return fail(reply, err); }
   });
 
   /** Per-project team defaults: manager mode by default, ask before deploy, and the three model tiers. */

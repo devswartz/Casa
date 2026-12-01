@@ -41,6 +41,7 @@ import { Handoffs, type HandoffTimeouts } from './handoff.js';
 import { deletedIds, migrateArchive, withHiddenProjects } from './claude-archive.js';
 import { accountsView, ACCOUNT_STALE_MS } from './account-view.js';
 import { needsView } from './claude-needs.js';
+import { codeStatus, type BuildInfo, type RunnerCode } from './build-info.js';
 
 // ------------------------------------------------------------ runner auth ---
 
@@ -503,7 +504,7 @@ export interface Usage { windows: Record<string, { utilization: number; resetsAt
  */
 export const PROTOCOL = 1;
 /** Frame kinds this casa accepts beyond v1's originals; sent in `welcome`. */
-export const FEATURES = ['scan1', 'team1', 'handoff1', 'accounts1'] as const;
+export const FEATURES = ['scan1', 'team1', 'handoff1', 'accounts1', 'update1'] as const;
 
 /** A runner's accounts (runner/src/accounts.mjs summary()): never a token. */
 export interface AccountsSummary {
@@ -526,7 +527,38 @@ export interface RunnerHello {
   defaultMode?: string | null;
   /** `accounts1`: every account on this machine and where new workers go. */
   accounts?: AccountsSummary | null;
+  /** `update1`: the runner's own checkout (runner/src/update.mjs version()). */
+  code?: RunnerCode | null;
+  /** `update1`: the id of a self_update still in flight (a link drop is not a restart). */
+  updating?: string | null;
 }
+
+/**
+ * A runner's self-update as casa saw it (Update on the Machines section).
+ * running: the runner is working through its steps. restarting: it reported
+ * success and is coming back on `to`. done / failed: the end, kept for the
+ * page until the next update. The runner's own process holds the truth; this
+ * is what its `update` frames and its next hello said.
+ */
+export interface RunnerUpdate {
+  id: string | null; state: 'running' | 'restarting' | 'done' | 'failed';
+  from: string | null; to: string | null; commits: number | null;
+  steps: { at: number; step: string; text: string }[];
+  error: string | null; rolled_back: boolean | null;
+  by: string; force: boolean; started: number; ended: number | null;
+}
+
+/** The update was refused because sessions are live on that runner: the page lists them and offers Update anyway. */
+export class LiveSessionsError extends Error {
+  constructor(readonly runner: string, readonly live: { sid: string; status: string; role: string; title: string | null; project: string | null }[]) {
+    super(`${live.length} session${live.length === 1 ? ' is' : 's are'} live on ${runner}`);
+  }
+}
+/** The runner cannot do it at all (too old, busy): a 409 with the reason. */
+export class UpdateUnavailableError extends Error {}
+
+/** An update with no word from the runner for this long is shown as failed. */
+export const UPDATE_SILENT_MS = 20 * 60_000;
 
 interface RunnerConn {
   entry: RunnerEntry; ws: WS; hello: RunnerHello | null; since: number; ip: string;
@@ -559,6 +591,8 @@ export class ClaudeHub {
   private lastHello = new Map<string, RunnerHello & { seen: number }>();
   /** Latest usage per ACCOUNT (a runner may have several). Survives the runner going offline. */
   readonly usage = new Map<string, Usage>();
+  /** Each runner's latest self-update (in memory: a casa restart forgets a finished one). */
+  readonly updates = new Map<string, RunnerUpdate>();
   /** Usage analytics over every transcript the runners scan (src/usage.ts). */
   readonly useStore: UsageStore;
   readonly use: UsageService;
@@ -574,7 +608,7 @@ export class ClaudeHub {
   constructor(
     readonly store: ClaudeStore,
     readonly entries: RunnerEntry[],
-    readonly deps: { push: Push | null; audit: Audit | null; log: (m: string) => void; signingSecret: string; urlTtlSec?: number; tz?: string; defaultMode?: string; handoff?: Partial<HandoffTimeouts> },
+    readonly deps: { push: Push | null; audit: Audit | null; log: (m: string) => void; signingSecret: string; urlTtlSec?: number; tz?: string; defaultMode?: string; handoff?: Partial<HandoffTimeouts>; build?: BuildInfo },
   ) {
     this.useStore = new UsageStore(store.db);
     this.use = new UsageService(this.useStore, {
@@ -714,6 +748,11 @@ export class ClaudeHub {
           }
         } else this.deps.log(`claude: handoff_req from ${conn.entry.id} for a session that is not its top manager`);
         return this.ack(conn, f.id);
+      }
+      case 'update': {
+        // Ephemeral progress of a self_update (runner/src/update.mjs).
+        if (!conn.hello) return;
+        return this.onUpdateFrame(conn.entry.id, f);
       }
       case 'delta': {
         const sid = String(f.sid);
@@ -863,12 +902,115 @@ export class ClaudeHub {
       if ((this.usage.get(a.name)?.at ?? 0) < a.usage.at) { this.usage.set(a.name, a.usage); this.persistWindows(conn, a.usage, a.name); }
     }
     this.reconcile(conn.entry.id, h.live ?? []);
+    this.updateOnHello(conn.entry.id, h.code ?? null, typeof h.updating === 'string' ? h.updating : null);
     // `features` lets a runner tell what this casa can store, so a newer
     // runner never sends a kind an older casa would silently drop.
     conn.ws.send(JSON.stringify({ type: 'welcome', features: FEATURES }));
     this.adoptDefaultMode(conn.entry.id, h.live ?? []).catch((e) => this.deps.log(`claude: default mode not applied on ${conn.entry.id}: ${(e as Error).message}`));
     this.deps.log(`claude: runner ${h.runner} (${h.account} on ${h.machine}) connected${h.fault ? ` WITH A PREFLIGHT FAULT ${h.fault.code}` : ''}`);
     this.broadcastOverview();
+  }
+
+  // ----------------------------------------------------------- update ---
+  get build(): BuildInfo { return this.deps.build ?? { commit: null, history: [] }; }
+
+  /**
+   * Devon's Update button: ask the runner to move its checkout to origin/main.
+   * The runner answers at once (refused, or started) and streams the rest;
+   * casa never waits minutes inside one HTTP request (Cloudflare cuts at 100 s).
+   */
+  async updateRunner(runnerId: string, o: { force: boolean; by: string }): Promise<RunnerUpdate> {
+    if (!this.entries.some((e) => e.id === runnerId)) throw new Error('unknown runner');
+    const conn = this.runners.get(runnerId);
+    if (!conn?.hello || conn.ws.readyState !== 1) throw new OfflineError(runnerId);
+    if (!(conn.hello.features ?? []).includes('update1')) throw new UpdateUnavailableError(`${runnerId}'s runner predates remote update; update it once by hand (runner/windows/BOOTSTRAP.md on Windows)`);
+    const cur = this.updates.get(runnerId);
+    if (cur && (cur.state === 'running' || cur.state === 'restarting') && Date.now() - this.lastUpdateWord(cur) < UPDATE_SILENT_MS) throw new UpdateUnavailableError(`an update is already ${cur.state} on ${runnerId}`);
+    const res = await this.request<any>(runnerId, 'self_update', o.force ? { force: true } : {}, 60_000);
+    if (res?.started === false && res?.refused === 'live') {
+      const live = (Array.isArray(res.live) ? res.live : []).slice(0, 50).map((l: any) => {
+        const row = this.store.get(String(l?.sid ?? ''));
+        return { sid: String(l?.sid ?? ''), status: String(l?.status ?? ''), role: String(l?.role ?? 'session'), title: row?.title ?? null, project: row?.project ?? null };
+      });
+      throw new LiveSessionsError(runnerId, live);
+    }
+    if (res?.started !== true) throw new Error(`${runnerId} did not start the update`);
+    const now = Date.now();
+    const u: RunnerUpdate = {
+      id: typeof res.id === 'string' ? res.id : null, state: 'running', from: typeof res.from === 'string' ? res.from : conn.hello.code?.commit ?? null, to: null, commits: null,
+      steps: [{ at: now, step: 'start', text: `Update started by ${o.by}${o.force ? `, ending ${Number(res.ended) || 0} live session${Number(res.ended) === 1 ? '' : 's'}` : ''}` }],
+      error: null, rolled_back: null, by: o.by, force: o.force, started: now, ended: null,
+    };
+    this.updates.set(runnerId, u);
+    this.broadcastOverview();
+    return u;
+  }
+
+  private lastUpdateWord(u: RunnerUpdate): number { return u.steps.at(-1)?.at ?? u.started; }
+
+  onUpdateFrame(runnerId: string, f: any): void {
+    const u = this.updates.get(runnerId);
+    // A frame for an update casa did not start (or forgot in a restart) is still shown.
+    const cur: RunnerUpdate = u && (!f.id || !u.id || u.id === f.id) ? u : {
+      id: typeof f.id === 'string' ? f.id : null, state: 'running', from: typeof f.from === 'string' ? f.from : null, to: null, commits: null,
+      steps: [], error: null, rolled_back: null, by: 'unknown', force: false, started: Date.now(), ended: null,
+    };
+    const sha = (x: unknown) => (typeof x === 'string' && /^[0-9a-f]{7,40}$/.test(x) ? x : null);
+    cur.steps.push({ at: Date.now(), step: String(f.step ?? '').slice(0, 20), text: String(f.text ?? '').slice(0, 500) });
+    if (cur.steps.length > 40) cur.steps.splice(1, cur.steps.length - 40);
+    if (f.state === 'done') {
+      cur.to = sha(f.to) ?? cur.from;
+      cur.commits = Number.isFinite(f.commits) ? Number(f.commits) : null;
+      cur.state = cur.to && cur.from && cur.to !== cur.from ? 'restarting' : 'done';
+      if (cur.state === 'done') { cur.ended = Date.now(); this.auditUpdate(runnerId, cur); }
+    } else if (f.state === 'failed') {
+      cur.state = 'failed';
+      cur.error = String(f.error ?? f.text ?? 'failed').slice(0, 1500);
+      cur.rolled_back = typeof f.rolled_back === 'boolean' ? f.rolled_back : null;
+      cur.to = sha(f.to) ?? cur.from;
+      cur.ended = Date.now();
+      this.auditUpdate(runnerId, cur);
+    }
+    this.updates.set(runnerId, cur);
+    this.broadcastOverview();
+  }
+
+  /** A runner coming back after "restarting" proves (or disproves) the update by the commit its hello names. */
+  private updateOnHello(runnerId: string, code: RunnerCode | null, updating: string | null): void {
+    const u = this.updates.get(runnerId);
+    if (!u || (u.state !== 'restarting' && u.state !== 'running')) return;
+    // Only the link dropped (Cloudflare cuts idle ones): the same process, still at it.
+    if (updating && (updating === u.id || !u.id)) return;
+    const now = code?.commit ?? null;
+    if (u.state === 'restarting' && now && u.to && now === u.to) {
+      u.state = 'done';
+      u.steps.push({ at: Date.now(), step: 'back', text: `Back online on ${now.slice(0, 7)}` });
+    } else {
+      // Restarted mid-update, or came back on something other than what it reported.
+      const at = now ? now.slice(0, 7) : 'an unknown commit';
+      u.error = u.state === 'restarting' && u.to ? `the runner came back on ${at}, not ${u.to.slice(0, 7)}` : `the runner restarted during the update; it is on ${at}`;
+      u.state = 'failed';
+      u.steps.push({ at: Date.now(), step: 'failed', text: u.error });
+    }
+    u.ended = Date.now();
+    this.auditUpdate(runnerId, u);
+  }
+
+  private auditUpdate(runnerId: string, u: RunnerUpdate): void {
+    const ok = u.state === 'done';
+    const what = ok ? `${u.from?.slice(0, 7) ?? '?'} -> ${u.to?.slice(0, 7) ?? '?'}` : `still on ${u.from?.slice(0, 7) ?? '?'}: ${u.error ?? 'failed'}`;
+    this.deps.log(`claude: runner ${runnerId} update ${ok ? 'done' : 'FAILED'}: ${what}`);
+    this.deps.audit?.log({ user: u.by, role: 'admin', source: 'system', method: 'claude.runner_update', target: runnerId, params: { from: u.from, to: u.to, force: u.force }, decision: ok ? 'allow' : 'deny', reason: what.slice(0, 300) });
+  }
+
+  /** The update as the page sees it: an update with no word for UPDATE_SILENT_MS reads as failed. */
+  private updateView(runnerId: string): RunnerUpdate | null {
+    const u = this.updates.get(runnerId);
+    if (!u) return null;
+    if ((u.state === 'running' || u.state === 'restarting') && Date.now() - this.lastUpdateWord(u) > UPDATE_SILENT_MS) {
+      return { ...u, state: 'failed', error: `no word from the runner for ${Math.round(UPDATE_SILENT_MS / 60_000)} minutes` };
+    }
+    return u;
   }
 
   /** The permission mode a new session on this runner gets unless Devon picks another. */
@@ -1091,6 +1233,8 @@ export class ClaudeHub {
         since: c?.since ?? null, last_seen: (this.lastHello.get(en.id)?.seen) ?? null,
         projects: h?.projects ?? [], models: h?.models ?? [], commands: h?.commands ?? [],
         fault: h?.fault ?? null, features: h?.features ?? [], default_mode: this.defaultModeFor(en.id),
+        // The runner's checkout against casa's build (src/build-info.ts), and its latest self-update.
+        code: h?.code ?? null, code_status: codeStatus(h?.code ?? null, this.build), update: this.updateView(en.id),
         usage: this.usage.get(en.account) ?? null,
         // Every account workers may use here (the default first), and Devon's
         // Auto / <account> choice. A runner that predates accounts1 shows its
@@ -1128,6 +1272,8 @@ export class ClaudeHub {
       rejected: this.rejected.slice(0, 5),
       push: { configured: this.deps.push?.configured() ?? false, ...this.pushStats },
       files: this.deps.signingSecret !== '',
+      // origin/main's head as of casa's own deploy (src/build-info.ts).
+      head: this.build.commit ? { commit: this.build.commit, short: this.build.commit.slice(0, 7), date: this.build.history[0]?.t || null } : null,
       generated: Date.now(),
     });
   }

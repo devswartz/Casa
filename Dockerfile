@@ -17,6 +17,10 @@ COPY docker-compose.yml .gitignore ./
 # test/pwa.test.mjs reads this Dockerfile to assert its asset-stamp sed still
 # covers every module import. Build stage only, like the two files above.
 COPY Dockerfile ./
+# test/runner-update.test.mjs reads deploy.sh to assert it still hands this
+# build the CASA_COMMIT/CASA_HISTORY args, in the format src/build-info.ts
+# parses. Build stage only.
+COPY scripts/deploy.sh ./scripts/
 # The icon self-test reads web/assets/icons.js and web/assets/places.js: the
 # server names a glyph, the browser owns the SVG and the hue, and nothing but
 # a test spanning both files can catch them drifting apart. Copied into the
@@ -85,6 +89,15 @@ RUN V=$(find web/assets web/sw.js web/offline.html -type f \( -name '*.js' -o -n
  && grep -q "sw.js?v=$V" web/assets/shell.js \
  && grep -q "desktop.css?v=$V" web/index.html \
  && echo "service worker and desktop stylesheet stamped"
+# The commit this image was built from and the ones before it, newest first,
+# for the Machines section's "N commits behind" (src/build-info.ts explains
+# why the image and not a checkout). scripts/deploy.sh passes both; a build
+# without them writes nulls and the page says it does not know main's head.
+# Last, so a new commit rebuilds only this one small layer.
+ARG CASA_COMMIT=
+ARG CASA_HISTORY=
+RUN node -e "require('fs').writeFileSync('build-info.json', JSON.stringify({ commit: process.env.CASA_COMMIT || null, history: process.env.CASA_HISTORY || '' }))" \
+ && echo "build-info: ${CASA_COMMIT:-unknown commit}"
 USER node
 EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \

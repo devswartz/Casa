@@ -1,14 +1,83 @@
 /*
  * The Usage page's "Machines" section: what the header's machine popover used
  * to hold, in plain words. One card per machine: is it online, which accounts
- * it runs, where its NEW workers go, its projects, and a fault only when there
- * is one. Pure functions from the overview to HTML.
+ * it runs, where its NEW workers go, its projects, its runner's commit against
+ * casa's build with an Update button (runner/src/update.mjs), and a fault only
+ * when there is one. Pure functions from the overview to HTML.
  */
 import { esc } from './parts.js?v=25';
 import { accountLabel, ago, lastError, machineName, multiAccount, runnerState, workerAccountHtml } from './claude-view.js?v=25';
 
 const STATE = { on: 'Online', off: 'Offline', bad: 'Needs a look' };
 const MAX_PROJECTS = 8;
+const LIVE = new Set(['starting', 'running', 'waiting', 'idle']);
+const short = (c) => (c ? String(c).slice(0, 7) : '');
+const code = (c) => `<code>${esc(short(c))}</code>`;
+const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
+
+/** The runner's checkout against casa's build (src/build-info.ts codeStatus). HTML. */
+export function codeWords(r, ov) {
+  const cs = r.code_status || {};
+  const head = ov?.head?.commit || cs.head;
+  switch (cs.state) {
+    case 'current': return 'up to date';
+    case 'behind': return `${plural(cs.behind, 'commit')} behind ${code(head)}`;
+    case 'ahead': return `newer than casa's build ${code(head)}`;
+    case 'far': return `more than ${plural(cs.known, 'commit')} behind ${code(head)}`;
+    case 'off_main': return `not on main (casa's build is ${code(head)})`;
+    case 'no_head': return 'casa does not know main\'s head (built without build info)';
+    default: return 'this runner does not report its commit';
+  }
+}
+
+/** The sessions casa believes are live on this runner, for the confirm. */
+export function liveOn(r, ov) {
+  return (ov?.sessions || []).filter((x) => x.runner === r.id && LIVE.has(x.status)).map((x) => ({ sid: x.id, title: x.title || null, status: x.status, role: x.parent_id ? 'worker' : x.role === 'manager' ? 'manager' : 'session' }));
+}
+
+/**
+ * The Update confirm. `live` defaults to what casa knows; after a 409 it is
+ * the runner's own list. Any live session makes it "Update anyway" (force).
+ */
+export function updateConfirm(r, ov, live = liveOn(r, ov)) {
+  const name = machineName(r, ov);
+  const from = r.code?.short || short(r.code?.commit) || 'its current commit';
+  const head = ov?.head?.short;
+  let body = `${name}'s runner moves from ${from} to origin/main${head ? ` (casa's build is ${head})` : ''}, reinstalls, checks the new code loads, and restarts. If any step fails it rolls back and stays on ${from}.`;
+  if (live.length) {
+    const names = live.slice(0, 6).map((l) => `${l.title || String(l.sid).slice(0, 8)}${l.role === 'worker' ? ' (worker)' : l.role === 'manager' ? ' (manager)' : ''}`);
+    body += ` Live there now: ${names.join(', ')}${live.length > 6 ? ` and ${live.length - 6} more` : ''}. Updating ends ${live.length === 1 ? 'it' : 'them'}; resume afterwards.`;
+  }
+  return { title: `Update ${name}?`, body, yes: live.length ? 'Update anyway' : 'Update', force: live.length > 0 };
+}
+
+/** The latest update's progress or result. '' when there has been none. */
+export function updateStateHtml(u, now = Date.now()) {
+  if (!u) return '';
+  const last = u.steps?.at(-1);
+  if (u.state === 'running') return `<p class="mupd run">Updating… ${esc(last?.text || '')}</p>`;
+  if (u.state === 'restarting') return `<p class="mupd run">Updated ${code(u.from)} → ${code(u.to)}; restarting…</p>`;
+  if (u.state === 'done') {
+    return u.to && u.from && u.to !== u.from
+      ? `<p class="mupd ok">Updated ${code(u.from)} → ${code(u.to)}${u.commits ? ` (${plural(u.commits, 'commit')})` : ''} · ${esc(ago(u.ended, now))}</p>`
+      : `<p class="mupd ok">Already up to date · ${esc(ago(u.ended, now))}</p>`;
+  }
+  const still = u.rolled_back === false && u.from && u.to === u.from
+    ? `Rollback failed: the checkout needs a hand before its next restart. It is still running ${code(u.from)}.`
+    : `Still on ${code(u.from)}.`;
+  return `<p class="mupd merr">Update failed: ${esc(String(u.error || 'unknown error').split('\n')[0].slice(0, 300))} ${still}</p>`;
+}
+
+/** The Runner row: commit, how it compares, and Update. */
+export function runnerCodeHtml(r, ov, now = Date.now()) {
+  const c = r.code;
+  const busy = r.update && (r.update.state === 'running' || r.update.state === 'restarting');
+  const can = r.online && (r.features || []).includes('update1');
+  const flags = c?.commit ? [c.dirty ? 'modified' : '', c.branch && c.branch !== 'main' ? `on ${c.branch}` : ''].filter(Boolean) : [];
+  const btn = can ? `<button type="button" class="mupdbtn" data-rupdate="${esc(r.id)}"${busy ? ' disabled' : ''}>${busy ? 'Updating…' : 'Update'}</button>` : '';
+  const hand = r.online && !can ? '<p>This runner predates remote update; update it once by hand (runner/windows/BOOTSTRAP.md on Windows).</p>' : '';
+  return `<dt>Runner</dt><dd class="mcode">${c?.commit ? `${code(c.commit)} · ` : ''}${codeWords(r, ov)}${flags.length ? ` <s>${esc(flags.join(' · '))}</s>` : ''}${btn}${updateStateHtml(r.update, now)}${hand}</dd>`;
+}
 
 /** The one-line meaning of a machine's worker routing. */
 export function routingWords(r) {
@@ -30,6 +99,7 @@ export function machineCardHtml(r, ov, ext = {}, now = Date.now()) {
       <dt>${accts.length > 1 ? 'Accounts' : 'Account'}</dt><dd>${accts.map((a) => `${esc(accountLabel(a.name))}${accts.length > 1 && a.default ? ' <s>manager</s>' : ''}`).join(' · ')}</dd>
       ${multiAccount(r) ? `<dt>New workers</dt><dd>${workerAccountHtml(r)}<p>${esc(routingWords(r))}</p></dd>` : ''}
       ${projs.length ? `<dt>Projects</dt><dd class="mchips">${shown.map((n) => `<span>${esc(n)}</span>`).join('')}${projs.length > shown.length ? `<span class="more">+${projs.length - shown.length}</span>` : ''}</dd>` : ''}
+      ${runnerCodeHtml(r, ov, now)}
       ${err ? `<dt>Problem</dt><dd class="merr">${esc(err)}</dd>` : ''}
     </dl></section>`;
 }

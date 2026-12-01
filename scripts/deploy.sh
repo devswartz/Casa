@@ -63,11 +63,22 @@ else
   git --no-pager log --oneline "$before..$after" | sed 's/^/    /'
 fi
 
+# A pull that changed this very script is still running the OLD copy (bash
+# keeps reading the file it opened). Run the new one; its own pull is a no-op.
+if [ "$before" != "$after" ] && [ -z "${CASA_DEPLOY_REEXEC:-}" ] && ! git diff --quiet "$before" "$after" -- scripts/deploy.sh; then
+  say "deploy.sh itself changed; running the new copy"
+  CASA_DEPLOY_REEXEC=1 exec bash "$0" "$@"
+fi
+
 # ------------------------------------------------------------------ build ---
 # The image build runs tsc and the policy self-tests against the REAL policy,
 # so a bad build fails here rather than reaching the family.
 say "Building"
-docker compose build api
+# The commit being built, and the 500 before it, so the Machines section can
+# say how far behind each runner is without git in the image (src/build-info.ts).
+commit=$(git rev-parse HEAD)
+history=$(git log -n 500 --format='%H:%ct' HEAD | tr '\n' ' ')
+docker compose build --build-arg CASA_COMMIT="$commit" --build-arg CASA_HISTORY="$history" api
 
 say "Restarting"
 docker compose up -d api
@@ -81,5 +92,6 @@ for i in $(seq 1 20); do
 done
 echo "  healthz: $(curl -fsS localhost:3200/healthz)"
 echo "  assets:  $(curl -fsS localhost:3200/ | grep -o 'app.js?v=[0-9a-f]*' | head -1)"
+echo "  build:   $(docker exec casa-api node -e "const b=require('/app/build-info.json');console.log(b.commit?b.commit.slice(0,7):'UNKNOWN (built without CASA_COMMIT)')" 2>/dev/null || echo 'build-info.json missing')"
 echo
 echo "Deployed $(git rev-parse --short HEAD). Run scripts/verify_full.sh (needs the Pocket ID admin API key) for the full 104."

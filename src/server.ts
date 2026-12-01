@@ -19,6 +19,7 @@ import { serveStatic } from './static.js';
 import { MapNudge, fanOut } from './nudge.js';
 import { ClaudeHub, ClaudeStore, authenticateRunner, claudeAvailableFor, parseRunners } from './claude.js';
 import { registerClaudeRoutes } from './claude-routes.js';
+import { loadBuildInfo } from './build-info.js';
 import { heartbeat } from './heartbeat.js';
 
 const policy = loadPolicy();
@@ -647,9 +648,10 @@ for (const prob of claudeRunners.problems) app.log.error(`CASA_CLAUDE_RUNNERS: $
 const claude = claudeAvailableFor((k) => (k === 'CASA_FIXTURE_FILE' ? env.fixtureFile : k === 'CASA_CLAUDE_RUNNERS' ? env.claudeRunners : undefined))
   ? new ClaudeHub(new ClaudeStore(env.dataDir), claudeRunners.entries, {
       push, audit, log: (m) => app.log.info(m), signingSecret: env.signingSecret, urlTtlSec: env.assetUrlTtlSec, tz: env.tz,
-      defaultMode: env.claudeDefaultMode,
+      defaultMode: env.claudeDefaultMode, build: loadBuildInfo(),
     })
   : null;
+if (claude) app.log.info(`claude: built from ${claude.build.commit ? claude.build.commit.slice(0, 7) : 'an unknown commit (no build-info.json; runner versions are shown without a head)'}`);
 if (claude) app.log.info(`claude: ${claudeRunners.entries.length} runner(s) configured: ${claudeRunners.entries.map((e) => `${e.id}/${e.account}`).join(', ')}`);
 registerClaudeRoutes(app, { hub: claude, policy, audit, signingSecret: env.signingSecret });
 
