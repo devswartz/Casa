@@ -303,7 +303,7 @@ test('app.js: the home is wired (badge, needs, edit, terminals, archive); a send
   for (const k of ['data-proj-edit', 'data-terminals', 'data-archive-page']) assert.match(app, new RegExp(`t\\.closest\\('\\[${k}\\]'\\)`));
   assert.doesNotMatch(app, /CL\.ui\.filter|data-pop|USAGE_BUTTON|selectBarHtml|teamPanelHtml/, 'the old filter, popover, select mode and team panel are gone');
   // Belt and braces: even if the composer were enabled, only a resumable session is sent to.
-  assert.match(app, /if \(extViewState\(CL\.extView\.x, true\) !== 'resumable'\) return;/);
+  assert.match(app, /if \(extViewState\(CL\.extView\.x, true\) !== 'resumable'\) \{ banner\(/, 'a send to a session still live in its terminal is refused, and says so');
   const sendExt = app.slice(app.indexOf('async function claudeSendExt'), app.indexOf('async function claudeSendExt') + 1500);
   assert.ok(sendExt.indexOf('/takeover') > 0 && sendExt.indexOf('/takeover') < sendExt.indexOf('/message'), 'take-over, then the message');
   assert.match(sendExt, /confirm: true/);

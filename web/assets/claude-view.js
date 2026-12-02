@@ -809,10 +809,17 @@ export const isHeic = (f) => /^image\/hei[cf]$/.test(f.type || '') || HEIC_RE.te
  * `queue`: a casa session whose machine is offline still takes a message
  * (held by casa and delivered when it is back); attachments stay off.
  */
-export function composerHtml({ online, status, draft = {}, commands = [], slash = null, notice = null, lock = null, chips: qchips = '', queue = false } = {}) {
+export function composerModel({ online, status, lock = null, queue = false } = {}) {
   const busy = ['running', 'starting', 'waiting'].includes(status);
   const blocked = (!online && !queue) || status === 'fault' || !!lock;
   const noAttach = blocked || !online;
+  const placeholder = blocked ? (status === 'fault' ? 'Start a new session' : lock && online ? 'Watch only' : 'Offline') : !online ? 'Offline: queued until it is back…' : busy ? 'Queue a follow-up…' : 'Reply to Claude…';
+  return { busy, blocked, noAttach, placeholder };
+}
+
+/** `sending`: a send is in flight; the button says so instead of looking dead. */
+export function composerHtml({ online, status, draft = {}, commands = [], slash = null, notice = null, lock = null, chips: qchips = '', queue = false, sending = false } = {}) {
+  const { busy, blocked, noAttach, placeholder } = composerModel({ online, status, lock, queue });
   const imgs = draft.images || [];
   const strip = imgs.length || draft.busy
     ? `<div class="cthumbs" aria-label="Pending images">${imgs.map((im, n) => `<span class="cthumb" data-rm-img="${n}"><img src="${esc(im.preview)}" alt="Image ${n + 1}"><button type="button" class="cx" aria-label="Remove image ${n + 1}">${svg('close')}</button></span>`).join('')}${draft.busy ? '<span class="cthumb busy" aria-label="Reading image">…</span>' : ''}<span class="cthumbn">${imgs.length}/${MAX_IMAGES}</span></div>`
@@ -828,9 +835,9 @@ export function composerHtml({ online, status, draft = {}, commands = [], slash 
     ${chips ? `<div class="cchipsrow">${chips}</div>` : ''}
     <div class="crowin">
       <label class="cattach${noAttach ? ' off' : ''}">${svg('attach_file')}<input type="file" multiple data-attach${noAttach ? ' disabled' : ''}></label>
-      <textarea rows="1" data-input placeholder="${blocked ? (status === 'fault' ? 'Start a new session' : lock && online ? 'Watch only' : 'Offline') : !online ? 'Offline: queued until it is back…' : busy ? 'Queue a follow-up…' : 'Reply to Claude…'}"${blocked ? ' disabled' : ''}>${esc(draft.text || '')}</textarea>
+      <textarea rows="1" data-input placeholder="${placeholder}"${blocked ? ' disabled' : ''}>${esc(draft.text || '')}</textarea>
       ${busy && !blocked ? `<button type="button" class="cstop" data-stop aria-label="Interrupt">${svg('stop')}</button>` : ''}
-      <button type="button" class="csend" data-send aria-label="Send"${blocked ? ' disabled' : ''}>${svg('arrow_upward')}</button>
+      <button type="button" class="csend${sending ? ' sending' : ''}" data-send aria-label="${sending ? 'Sending' : 'Send'}"${sending ? ' aria-busy="true"' : ''}${blocked ? ' disabled' : ''}>${svg('arrow_upward')}</button>
     </div>
   </div>`;
 }

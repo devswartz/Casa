@@ -16,7 +16,7 @@ import { appDetailHtml, appsHtml } from './apps-view.js?v=25';
 import { detailHtml } from './thing-view.js?v=25';
 import { createMapTab, standDownIfRevoked } from './map-view.js?v=25';
 import {
-  ago, askHtml, attachVerdict, composerHtml, isHeic, extComposer, extHeadHtml, extViewState, latestTodos, listHtml, logHtml, machineName, md, mergeSessions, wakeButtonHtml, wakeResultHtml,
+  ago, askHtml, attachVerdict, composerHtml, composerModel, isHeic, MAX_IMAGES, extComposer, extHeadHtml, extViewState, latestTodos, listHtml, logHtml, machineName, md, mergeSessions, wakeButtonHtml, wakeResultHtml,
   newHtml, sessionHeadHtml, todoHtml,
 } from './claude-view.js?v=25';
 import { archiveConfirm, archivedHtml, deleteConfirm, handoffDocHtml, handoffSheetHtml, handoffTarget, movedHtml } from './handoff-view.js?v=25';
@@ -24,6 +24,7 @@ import { needsCount, tabBadgeHtml, wireNeeds } from './needs-view.js?v=25';
 import { defaultsHtml, teamPageHtml, teamStripHtml, workerHeadHtml } from './team-view.js?v=25';
 import { machinesSectionHtml, updateConfirm } from './machines-view.js?v=25';
 import { followDom } from './claude-scroll.js?v=25';
+import { DraftStore, draftKey, patchComposer, restoreText } from './composer.js?v=25';
 import { goBack, goTo, replaceWith } from './claude-nav.js?v=25';
 import { askManagerDraft, composerChipsHtml, limitBanner, readAlongHtml, sessionSheetHtml } from './session-sheet.js?v=25';
 import { meterHtml, settingsHtml, usageHtml } from './usage-view.js?v=25';
@@ -1466,7 +1467,7 @@ const MAP = createMapTab({
 const CL = {
   available: null, ov: null, route: null, sid: null, session: null, online: true,
   events: [], lastSeq: 0, pending: [], delta: '', ws: null, wsTimer: 0,
-  draft: { text: '', images: [], files: [] }, slash: null, commands: [],
+  draft: { text: '', images: [], files: [] }, dkey: null, slash: null, commands: [], // the draft is DRAFTS.get(dkey): see composer.js
   // Sessions found on each machine, by runner id: { sessions, at, loading, error }.
   // The list merges them with casa's own; the open one is `extView`.
   ext: {}, extView: null, extPoll: 0, extTick: 0,
@@ -1477,6 +1478,78 @@ const CL = {
   team: null, teamTimer: 0, teamSaved: null, // the open session's team (strip, worker head)
   follow: null, listY: null, sideY: 0, // see claude-scroll.js / claude-nav.js
 };
+const DRAFTS = new DraftStore((() => { try { return localStorage; } catch { return null; } })());
+/** Point the composer at the draft for `key`: each session keeps its own, through navigation and reloads. */
+function claudeUseDraft(key) {
+  CL.dkey = key;
+  CL.draft = DRAFTS.get(key);
+  CL.slash = null;
+}
+
+/*
+ * THE iOS SHELL'S NATIVE COMPOSER (ios/Casa/Composer*.swift).
+ *
+ * Inside CasaHub the input row is a native SwiftUI bar: the real keyboard,
+ * dictation, autocorrect, paste, photos and camera. This page keeps drawing
+ * the conversation and everything above the row (notes, chips, the slash
+ * menu); the row itself is hidden (body.ncomp). The two halves talk through
+ * one message handler and one small API:
+ *
+ *   page -> shell  casaComposer.postMessage({ type: 'state', open: false })
+ *                  casaComposer.postMessage({ type: 'state', open: true, key,
+ *                    placeholder, enabled, canAttach, busy, sending, draft,
+ *                    prefill, maxImages })
+ *   shell -> page  window.casaComposer.send({ key, text, images: [{mime,data}] }) -> Promise<bool>
+ *                  window.casaComposer.input({ key, text })   (every edit: slash menu, reload guard)
+ *                  window.casaComposer.stop()
+ *
+ * send() goes through claudeSend, the same path as the web Send. The shell
+ * holds the draft per session; `draft` is only adopted for a session it has
+ * none for, or when `prefill` says the page put it there (Ask manager, a
+ * slash command). Detected by the handler's presence, so Safari, a desktop
+ * browser and an older CasaHub build all keep the web composer.
+ */
+const NATIVE_BRIDGE = window.webkit?.messageHandlers?.casaComposer || null;
+const NATIVE_COMPOSER = !!NATIVE_BRIDGE;
+if (NATIVE_COMPOSER) document.documentElement.classList.add('ncomp');
+let nativeLast = '';
+function nativeComposerSync(force = false) {
+  if (!NATIVE_COMPOSER) return;
+  const c = S.view === 'claude' ? $('cl-comp') : null;
+  // An empty #cl-comp is a chat still loading: keep the bar as it is rather than flicker.
+  if (c && !c.firstElementChild) return;
+  const ta = c?.querySelector('textarea[data-input]');
+  const m = CL.compModel;
+  const msg = ta && m ? {
+    type: 'state', open: true, key: CL.dkey, placeholder: m.placeholder,
+    enabled: !m.blocked, canAttach: !m.noAttach, busy: m.busy && !m.blocked, sending: CL.sending,
+    draft: CL.draft.text || '', prefill: !!CL.nativePrefill, maxImages: MAX_IMAGES,
+  } : { type: 'state', open: false };
+  CL.nativePrefill = false;
+  const json = JSON.stringify(msg);
+  if (!force && json === nativeLast) return;
+  nativeLast = json;
+  try { NATIVE_BRIDGE.postMessage(msg); } catch { /* the shell went away: nothing to tell */ }
+}
+if (NATIVE_COMPOSER) {
+  window.casaComposer = {
+    async send({ key, text = '', images = [] } = {}) {
+      if (key !== CL.dkey) { banner('Not sent: that chat is no longer open.'); return false; }
+      const imgs = (Array.isArray(images) ? images : []).filter((i) => i && typeof i.data === 'string' && /^image\/(jpeg|png|gif|webp)$/.test(i.mime)).slice(0, MAX_IMAGES);
+      return claudeSend(undefined, { text: String(text), images: imgs, files: [] });
+    },
+    input({ key, text = '' } = {}) {
+      const d = DRAFTS.get(key);
+      d.text = String(text);
+      DRAFTS.save(key);
+      if (key !== CL.dkey) return;
+      const m = /^\/(\S*)$/.exec(d.text);
+      const slash = m ? m[1] : null;
+      if (slash !== CL.slash) { CL.slash = slash; claudePaintComposer(); }
+    },
+    stop() { if (CL.sid) claudePost('interrupt'); },
+  };
+}
 
 async function probeClaude() {
   if (!(S.me.surfaces || []).some((s) => s.name === 'claude')) { CL.available = false; return; }
@@ -1521,8 +1594,11 @@ addEventListener('visibilitychange', async () => {
     const html = await (await fetch('/', { cache: 'no-store', credentials: 'same-origin' })).text();
     const live = /app\.js\?v=([0-9a-z]+)/.exec(html)?.[1];
     if (!live || live === LOADED_V) return;
-    const typing = [...document.querySelectorAll('textarea, input[type="text"], input:not([type])')].some((el) => el.value && el.value.trim());
-    if (!typing) location.reload();
+    // A chat draft's text is kept across the reload (composer.js) and, in the
+    // iOS shell, lives natively; only its attachments are memory-only.
+    const typing = [...document.querySelectorAll('textarea, input[type="text"], input:not([type])')]
+      .some((el) => el.value && el.value.trim() && !el.matches('[data-input]'));
+    if (!typing && !DRAFTS.unsavedAttachments() && !CL.sending) location.reload();
   } catch { /* offline: try again on the next return */ }
 });
 // The Claude tab's badge, seen from another tab: the socket only lives while Claude is open, so re-read on return.
@@ -1751,26 +1827,27 @@ async function claudeReadExt(route) {
 }
 
 /** The first message to a terminal session takes it over, then sends: one tap, no modal. */
-async function claudeSendExt(text, images, files) {
+async function claudeSendExt(text, images, files, post) {
   const v = CL.extView;
   const item = claudeExtItem();
   const cwd = item?.cwd || v.cwd || '';
-  const r = await api(`/api/v1/claude/external/${encodeURIComponent(v.runner)}/${encodeURIComponent(v.id)}/takeover`, {
-    method: 'POST', body: JSON.stringify({ confirm: true, cwd, title: item?.title || 'Terminal session' }),
-  });
+  const r = await post(`/api/v1/claude/external/${encodeURIComponent(v.runner)}/${encodeURIComponent(v.id)}/takeover`,
+    { confirm: true, cwd, title: item?.title || 'Terminal session' });
   const d = await r.json().catch(() => ({}));
   if (!r.ok && d.error !== 'already_in_casa') {
     banner(`Not sent: ${d.detail || d.error || r.status}`);
     claudeReadExt(CL.route); // it may have turned out to be live: show that
-    return;
+    return false;
   }
   const sid = d.id || v.id;
-  const m = await api(`/api/v1/claude/sessions/${sid}/message`, { method: 'POST', body: JSON.stringify({ text, images, files }) });
-  if (!m.ok) { const e = await m.json().catch(() => ({})); banner(`Not sent: ${e.detail || e.error || m.status}`); } else claudeClearDraft();
+  const m = await post(`/api/v1/claude/sessions/${sid}/message`, { text, images, files });
+  const ok = m.ok;
+  if (!ok) { const e = await m.json().catch(() => ({})); banner(`Not sent: ${e.detail || e.error || m.status}`); }
   // It is casa's now: drop it from the machine's list until the next fetch says so too.
   const x = CL.ext[v.runner];
   if (x?.sessions) x.sessions = x.sessions.filter((s) => s.id !== v.id);
   claudeReplace(`claude/${sid}`);
+  return ok;
 }
 
 function claudeCommands() {
@@ -1874,11 +1951,12 @@ const claudeNewAsleep = () => $('view-claude')?.querySelector('form[data-form="n
 
 function claudePaintComposer() {
   const c = $('cl-comp');
-  if (!c) return;
-  const ta = c.querySelector('textarea');
-  const focused = ta && document.activeElement === ta;
-  const pos = focused ? ta.selectionStart : null;
-  if (ta) CL.draft.text = ta.value;
+  if (!c) { nativeComposerSync(); return; }
+  claudePaintComposer_(c);
+  claudeWatchComposer(c);
+  nativeComposerSync();
+}
+function claudePaintComposer_(c) {
   const isNew = CL.route === 'claude/new';
   // A worker is read-only: no input at all, one solid line saying why.
   if (!isNew && !CL.extView && CL.session?.parent_id) { c.innerHTML = readAlongHtml(claudeManagerOf(CL.session)?.title); return; }
@@ -1891,22 +1969,43 @@ function claudePaintComposer() {
     const { r, state } = claudeExtState();
     ext = { online: !!r?.online, ...extComposer(state, machineName(r, CL.ov) || CL.extView.runner, CL.extView.x) };
   }
-  c.innerHTML = composerHtml({
+  const opts = {
     online: isNew ? !claudeNewAsleep() : ext ? ext.online : CL.online,
     // A casa session's message is held while its machine is offline (src/claude.ts send).
     queue: !isNew && !ext && !CL.session?.parent_id,
     status: isNew || ext ? 'idle' : CL.session?.status,
-    draft: CL.draft, commands: claudeCommands(), slash: CL.slash,
-    notice: ext?.notice || null,
     lock: ext?.lock || (!isNew && CL.session?.kind === 'handoff_writer' ? 'A handoff writer: read-only. Its card shows how the hand off went.' : null),
+  };
+  CL.compModel = composerModel(opts);
+  // Patched, never replaced: the textarea and the buttons under a finger keep
+  // their identity through every live update (composer.js says why).
+  const { ta, fresh } = patchComposer(c, composerHtml({
+    ...opts,
+    draft: CL.draft, commands: claudeCommands(), slash: CL.slash, sending: CL.sending,
+    notice: ext?.notice || null,
     chips: isNew ? '' : composerChipsHtml({ s: CL.extView ? null : CL.session, ov: CL.ov, meter: CL.meter, ext: !!CL.extView }),
-  });
-  const t2 = c.querySelector('textarea');
-  if (t2) {
-    autosize(t2);
-    if (focused) { t2.focus(); t2.setSelectionRange(pos, pos); }
-    else if (CL.focusDraft && !t2.disabled) { CL.focusDraft = false; t2.focus(); t2.setSelectionRange(t2.value.length, t2.value.length); }
+  }));
+  if (ta) {
+    if (fresh) { ta.value = CL.draft.text || ''; autosize(ta); }
+    if (CL.focusDraft != null && !ta.disabled && !NATIVE_COMPOSER) {
+      const at = typeof CL.focusDraft === 'number' ? CL.focusDraft : ta.value.length;
+      CL.focusDraft = null;
+      ta.focus(); ta.setSelectionRange(at, at);
+    }
   }
+}
+
+/** The page keeps room for the composer, however tall it grows (images, notes, a long draft). */
+function claudeWatchComposer(c) {
+  const el = c.firstElementChild;
+  if (CL.compWatched === el) return;
+  CL.compWatched = el;
+  CL.compRO?.disconnect();
+  CL.compRO = new ResizeObserver(() => {
+    const h = el.isConnected ? el.getBoundingClientRect().height : 0;
+    if (h) document.body.style.setProperty('--ccomp-h', `${Math.ceil(h)}px`);
+  });
+  if (el) CL.compRO.observe(el);
 }
 
 function autosize(t) { t.style.height = 'auto'; t.style.height = `${Math.min(t.scrollHeight, innerHeight * 0.38)}px`; }
@@ -1941,25 +2040,31 @@ const readB64 = (file) => new Promise((resolve, reject) => {
 
 /** Picked, pasted or dropped files -> pending attachments. Never silent: every
  *  rejection lands in CL.draft.note, shown above the input. */
-async function claudeAddFiles(list) {
+function claudeAddFiles(list) {
+  const draft = CL.draft;
+  const prev = draft.reading || Promise.resolve();
+  draft.reading = prev.then(() => claudeReadFiles(draft, list));
+  return draft.reading;
+}
+async function claudeReadFiles(draft, list) {
   const notes = [];
-  CL.draft.busy = true; CL.draft.note = '';
+  draft.busy = true; draft.note = '';
   claudePaintComposer();
   for (const f of list) {
-    const v = attachVerdict(f, CL.draft.images.length);
+    const v = attachVerdict(f, draft.images.length);
     try {
-      if (v === 'image') CL.draft.images.push(await shrinkImage(f));
-      else if (v === 'gif') { const data = await readB64(f); CL.draft.images.push({ mime: 'image/gif', data, preview: `data:image/gif;base64,${data}` }); }
+      if (v === 'image') draft.images.push(await shrinkImage(f));
+      else if (v === 'gif') { const data = await readB64(f); draft.images.push({ mime: 'image/gif', data, preview: `data:image/gif;base64,${data}` }); }
       else if (v === 'file') {
         if (f.size > 25 * 1024 * 1024) notes.push(`${f.name} is over 25 MB, so it was not attached.`);
-        else CL.draft.files.push({ name: f.name || 'file', data: await readB64(f) });
+        else draft.files.push({ name: f.name || 'file', data: await readB64(f) });
       } else notes.push(v.error);
     } catch (err) {
       notes.push(isHeic(f) ? `${f.name || 'That photo'} is a HEIC image this browser cannot convert. Choose it again from Photos (not Files), or share it as JPEG.` : (err.message || `Could not read ${f.name || 'a file'}.`));
     }
   }
-  CL.draft.busy = false; CL.draft.note = notes.join(' ');
-  claudePaintComposer();
+  draft.busy = false; draft.note = notes.join(' ');
+  if (draft === CL.draft) claudePaintComposer();
 }
 
 function claudeAttach(input) {
@@ -1968,55 +2073,97 @@ function claudeAttach(input) {
   return claudeAddFiles(list);
 }
 
-/** A successful send always empties the input and the pending attachments. The
- *  textarea is looked up NOW: a repaint during the request replaces it, and the
- *  old reference (or the repaint's read-back of the live value) used to bring
- *  the sent text back. */
-function claudeClearDraft() {
-  CL.draft = { text: '', images: [], files: [] };
-  CL.slash = null;
-  const ta = $('cl-comp')?.querySelector('textarea');
-  if (ta) { ta.value = ''; autosize(ta); }
+/*
+ * Send. The draft is cleared the moment Send is tapped, like any chat app, and
+ * comes back (merged with anything typed since) if the send fails, with a
+ * banner saying why. It used to be cleared only on success, by wiping the
+ * textarea, which also wiped the next message if Devon had started typing it
+ * while the first was in flight.
+ *
+ * `input` is {text, images, files}; the web composer reads its own, and the
+ * iOS shell's native composer passes its own (window.casaComposer.send). One
+ * implementation for both. Resolves true when the message was accepted.
+ */
+const SEND_TIMEOUT_MS = 120_000;
+
+function claudeTakeDraft(draft) {
+  const taken = { text: draft.text, images: draft.images, files: draft.files };
+  draft.text = ''; draft.images = []; draft.files = []; draft.note = '';
+  return taken;
+}
+function claudeGiveBack(key, draft, taken) {
+  draft.text = restoreText(taken.text, draft.text);
+  draft.images = [...taken.images, ...draft.images];
+  draft.files = [...taken.files, ...draft.files];
+  DRAFTS.save(key);
+  if (draft === CL.draft) {
+    const ta = $('cl-comp')?.querySelector('textarea[data-input]');
+    if (ta) { ta.value = draft.text; autosize(ta); }
+    nativeComposerSync(true);
+  }
 }
 
-async function claudeSend(compactFirst) {
-  if (CL.sending) return;
-  const ta = $('cl-comp')?.querySelector('textarea');
-  const text = (ta?.value ?? CL.draft.text).trim();
-  if (!text && !CL.draft.images.length && !CL.draft.files.length) return;
-  const images = CL.draft.images.map(({ mime, data }) => ({ mime, data }));
-  const files = CL.draft.files;
+async function claudeSend(compactFirst, input = null) {
+  if (CL.sending) return false; // the button shows it is busy
+  const key = CL.dkey;
+  const draft = CL.draft;
+  const ta = $('cl-comp')?.querySelector('textarea[data-input]');
+  if (!input && ta) draft.text = ta.value;
+  // A photo still being read is part of this message: wait for it rather than send without it.
+  if (!input && draft.busy) {
+    CL.sending = true; claudePaintComposer();
+    try { await draft.reading; } finally { CL.sending = false; }
+  }
+  const msg = input || { text: draft.text, images: draft.images, files: draft.files };
+  const text = (msg.text || '').trim();
+  if (!text && !msg.images?.length && !msg.files?.length) { if (!input && ta && !NATIVE_COMPOSER) ta.focus(); return false; }
   if (CL.route !== 'claude/new' && compactFirst === undefined && CL.meter?.resume?.on && CL.meter?.controllable) {
-    usageResumeSheet(() => claudeSend(true), () => claudeSend(false));
-    return;
+    return new Promise((resolve) => usageResumeSheet(() => resolve(claudeSend(true, input)), () => resolve(claudeSend(false, input))));
+  }
+  const images = (msg.images || []).map(({ mime, data }) => ({ mime, data }));
+  const files = msg.files || [];
+  const taken = input ? null : claudeTakeDraft(draft);
+  if (taken) {
+    DRAFTS.save(key);
+    CL.slash = null;
+    if (ta) { ta.value = ''; autosize(ta); }
   }
   CL.sending = true;
+  claudePaintComposer();
+  let ok = false;
+  const post = (path, body) => api(path, { method: 'POST', body: JSON.stringify(body), signal: AbortSignal.timeout(SEND_TIMEOUT_MS) });
   try {
     if (CL.extView) {
-      if (extViewState(CL.extView.x, true) !== 'resumable') return; // the composer is off; this is the belt to its braces
-      await claudeSendExt(text, images, files);
-      return;
+      if (extViewState(CL.extView.x, true) !== 'resumable') { banner('Not sent: this session is still running in its terminal.'); return false; }
+      ok = await claudeSendExt(text, images, files, post);
+      return ok;
     }
     if (CL.route === 'claude/new') {
       const form = $('view-claude').querySelector('form[data-form="new"]');
-      if (form.dataset.asleep) { banner(`Not started: ${machineName((CL.ov?.runners || []).find((x) => x.id === form.dataset.asleep) || {}, CL.ov) || 'that machine'} is asleep. Wake it first.`); return; }
+      if (form.dataset.asleep) { banner(`Not started: ${machineName((CL.ov?.runners || []).find((x) => x.id === form.dataset.asleep) || {}, CL.ov) || 'that machine'} is asleep. Wake it first.`); return false; }
       const fd = new FormData(form);
       const body = { runner: fd.get('runner'), project: fd.get('project'), model: fd.get('model') || null, mode: fd.get('mode'), text, images, files, manager: fd.get('manager') === 'on' };
-      const r = await api('/api/v1/claude/sessions', { method: 'POST', body: JSON.stringify(body) });
+      const r = await post('/api/v1/claude/sessions', body);
       const d = await r.json().catch(() => ({}));
-      if (!r.ok) { banner(`Not started: ${d.detail || d.error || r.status}`); return; }
-      claudeClearDraft();
+      if (!r.ok) { banner(`Not started: ${d.detail || d.error || r.status}`); return false; }
+      ok = true;
       claudeReplace(`claude/${d.id}`);
-      return;
+      return true;
     }
-    const r = await api(`/api/v1/claude/sessions/${CL.sid}/message`, { method: 'POST', body: JSON.stringify({ text, images, files, compact_first: compactFirst === true }) });
+    const r = await post(`/api/v1/claude/sessions/${CL.sid}/message`, { text, images, files, compact_first: compactFirst === true });
     const d = await r.json().catch(() => ({}));
-    if (!r.ok) { banner(r.status === 409 ? `Not sent — ${d.detail || 'the machine is offline'}` : `Not sent: ${d.detail || d.error || r.status}`); return; }
-    claudeClearDraft();
-    claudePaintComposer();
+    if (!r.ok) { banner(r.status === 409 ? `Not sent — ${d.detail || 'the machine is offline'}` : `Not sent: ${d.detail || d.error || r.status}`); return false; }
+    ok = true;
+    return true;
   } catch (err) {
-    banner(`Not sent: ${err?.message || 'network error'}. Your message is still in the box.`);
-  } finally { CL.sending = false; }
+    const why = err?.name === 'TimeoutError' ? 'no answer from casa' : err?.message || 'network error';
+    banner(`Not sent: ${why}. Your message is still in the box.`);
+    return false;
+  } finally {
+    CL.sending = false;
+    if (!ok && taken) claudeGiveBack(key, draft, taken);
+    claudePaintComposer();
+  }
 }
 
 async function claudeAnswer(form, act) {
@@ -2125,11 +2272,12 @@ function claudeWire(el) {
     const cmd = t.closest('[data-cmd]');
     if (cmd) {
       CL.draft.text = `/${cmd.dataset.cmd} `;
+      DRAFTS.save(CL.dkey);
       CL.slash = null;
       const ta = $('cl-comp').querySelector('textarea');
       if (ta) ta.value = CL.draft.text;
+      if (NATIVE_COMPOSER) CL.nativePrefill = true; else CL.focusDraft = CL.draft.text.length;
       claudePaintComposer();
-      $('cl-comp').querySelector('textarea')?.focus();
       return;
     }
     const rmi = t.closest('[data-rm-img]');
@@ -2195,14 +2343,18 @@ function claudeWire(el) {
     if (!t.matches('[data-input]')) return;
     autosize(t);
     CL.draft.text = t.value;
+    DRAFTS.save(CL.dkey);
     const m = /^\/(\S*)$/.exec(t.value);
     const slash = m ? m[1] : null;
     if (slash !== CL.slash) { CL.slash = slash; claudePaintComposer(); }
   };
   el.onkeydown = (ev) => {
-    // Enter sends on a hardware keyboard; on a phone, the send button does.
-    if (ev.target.matches?.('[data-input]') && ev.key === 'Enter' && !ev.shiftKey && matchMedia('(hover:hover)').matches) { ev.preventDefault(); claudeSend(); }
+    // Enter sends on a hardware keyboard; on a phone, the send button does. Never mid-composition (an IME's Enter commits the word).
+    if (ev.target.matches?.('[data-input]') && ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing && matchMedia('(hover:hover)').matches) { ev.preventDefault(); claudeSend(); }
   };
+  // Send and Stop must not take focus from the input: on a phone that drops the
+  // keyboard, the page jumps under the finger and the click lands elsewhere.
+  el.onmousedown = (ev) => { if (ev.target.closest?.('#cl-comp [data-send], #cl-comp [data-stop]')) ev.preventDefault(); };
 }
 
 async function renderClaude(route) {
@@ -2227,6 +2379,7 @@ async function renderClaude(route) {
     CL.sid = null; CL.session = null;
     claudeFocus();
     claudePaintList();
+    nativeComposerSync();
     claudeLoadExt();
     // Back from a session: where the reader left the list.
     if (CL.listY != null) { scrollTo(0, CL.listY); CL.listY = null; }
@@ -2237,6 +2390,7 @@ async function renderClaude(route) {
   el.classList.toggle('split', split);
   const main = (html) => {
     el.innerHTML = split ? `<div class="cside" id="cl-side"></div><div class="cmain">${html}</div>` : html;
+    nativeComposerSync(); // a page with no composer closes the native bar
     if (moved) scrollTo(0, 0); // a new page starts at its top (a chat then follows its log to the latest)
     claudePaintSide();
     const side = $('cl-side');
@@ -2283,6 +2437,7 @@ async function renderClaude(route) {
   }
   if (sub === 'new') {
     CL.sid = null; CL.session = null; CL.commands = [];
+    claudeUseDraft('new');
     main(`${newHtml(CL.ov, CL.form)}<div id="cl-comp"></div>`);
     claudePaintComposer();
     claudeFocus();
@@ -2293,8 +2448,8 @@ async function renderClaude(route) {
     const [runner, id] = parts.slice(2);
     if (CL.extView?.runner !== runner || CL.extView?.id !== id) {
       CL.extView = { runner, id, x: null, cwd: '' };
-      CL.draft = { text: '', images: [], files: [] }; CL.slash = null;
     }
+    if (CL.dkey !== draftKey(route, CL.extView)) claudeUseDraft(draftKey(route, CL.extView));
     CL.extView.cwd = claudeExtItem()?.cwd || CL.extView.cwd;
     CL.meter = null;
     main(`<div id="cl-head"></div><div class="clog" id="cl-log"></div><button class="clatest" data-latest type="button" hidden>↓ Latest</button><div id="cl-comp"></div>`);
@@ -2330,8 +2485,16 @@ async function renderClaude(route) {
   if (isSession) {
     if (CL.sid !== sub) {
       CL.sid = sub; CL.session = null; CL.events = []; CL.lastSeq = 0; CL.pending = []; CL.delta = '';
-      CL.draft = { text: '', images: [], files: [] }; CL.slash = null; CL.commands = [];
-      if (CL.prefill?.sid === sub) { CL.draft.text = CL.prefill.text; CL.focusDraft = true; }
+      CL.commands = [];
+      claudeUseDraft(sub);
+      if (CL.prefill?.sid === sub) {
+        // "Ask manager": its line goes first, the cursor after it; a draft already there is kept below.
+        const had = CL.draft.text;
+        CL.draft.text = had.trim() ? `${CL.prefill.text}\n${had}` : CL.prefill.text;
+        DRAFTS.save(sub);
+        CL.focusDraft = CL.prefill.text.length;
+        CL.nativePrefill = true;
+      }
       CL.prefill = null;
     }
     if (CL.meter?.session_id !== sub) CL.meter = null;
@@ -2913,7 +3076,7 @@ function show_(route, push = true) {
   else if (view === 'apps') renderApps(sub || null);
   else if (view === 'map') MAP.show(sub || null);
   else if (view === 'claude') renderClaude(route);
-  if (view !== 'claude') { closeSheets(); document.body.classList.remove('csess'); if (CL.follow) { CL.follow.stop(); CL.follow = null; } if (CL.sid || CL.route) { CL.sid = null; CL.route = null; claudeFocus(); } }
+  if (view !== 'claude') { closeSheets(); document.body.classList.remove('csess'); if (CL.follow) { CL.follow.stop(); CL.follow = null; } if (CL.sid || CL.route) { CL.sid = null; CL.route = null; claudeFocus(); } nativeComposerSync(); }
   if (view !== 'cameras') { clearInterval(CAM.timer); closePlayer(); closeLive(); }
   if (view !== 'apps') clearInterval(APPS.timer);
   if (view !== 'map') MAP.hide();

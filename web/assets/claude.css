@@ -21,7 +21,8 @@ body[data-view="claude"]{
 /* A session is a full-screen conversation: the composer takes the place of
    the tab bar, and the back chevron leaves. */
 body.csess .tabs{display:none}
-body.csess{padding-bottom:calc(96px + env(safe-area-inset-bottom))}
+/* room for the composer: its measured height (app.js claudeWatchComposer), 96px until measured */
+body.csess{padding-bottom:var(--ccomp-h,calc(96px + env(safe-area-inset-bottom)))}
 
 .cbadge{display:inline-block;flex:none;padding:2px 7px;border-radius:999px;font-size:10.5px;font-weight:700;
   letter-spacing:.02em;white-space:nowrap;background:hsl(210 10% 50% / .2);color:var(--ink-2)}
@@ -254,6 +255,12 @@ pre.code{margin:6px 0;padding:9px 10px;border-radius:10px;background:rgba(0,0,0,
 .cattach svg,.csend svg,.cstop svg{width:21px;height:21px}
 .csend{background:hsl(var(--lab) 62%);color:#1a0d07}
 .csend:disabled{opacity:.35}
+.csend.sending{animation:csending 1s ease-in-out infinite alternate}
+@keyframes csending{from{opacity:1}to{opacity:.45}}
+/* CasaHub draws the input row natively (app.js NATIVE_COMPOSER): the page keeps what sits above it */
+.ncomp .ccomp .crowin,.ncomp .ccomp .cthumbs,.ncomp .ccomp .cchipsrow{display:none}
+.ncomp .ccomp{padding-bottom:2px}
+.ncomp .ccomp:not(:has(> :not(.crowin,.cthumbs,.cchipsrow))){display:none}
 .cstop{background:hsl(6 70% 50%);color:#fff}
 .cnote{display:flex;align-items:flex-start;gap:7px;margin:0 4px 8px;font-size:12.5px;line-height:1.4;color:var(--ink-2)}
 .cnote svg{width:16px;height:16px;flex:none;color:hsl(var(--lab) 66%)}

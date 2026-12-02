@@ -107,6 +107,10 @@ export function followDom({ watch, pend, pill, root }) {
   });
   const onScroll = () => f.scrolled();
   addEventListener('scroll', onScroll, { passive: true });
+  // The window itself changing height (a keyboard, CasaHub's native composer
+  // growing a line) is a size change too: a pinned reader stays at the latest.
+  const onResize = () => f.changed();
+  addEventListener('resize', onResize);
   // Size changes of anything that can grow under the reader: images loading,
   // streamed text, approval cards, a repaint.
   const ro = new ResizeObserver(() => f.changed());
@@ -124,6 +128,7 @@ export function followDom({ watch, pend, pill, root }) {
   root.addEventListener('load', onLoad, true);
   f.stop = () => {
     removeEventListener('scroll', onScroll);
+    removeEventListener('resize', onResize);
     ro.disconnect();
     root.removeEventListener('click', onToggleIntent, true);
     root.removeEventListener('load', onLoad, true);
