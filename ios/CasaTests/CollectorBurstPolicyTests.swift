@@ -371,6 +371,17 @@ final class CollectorBurstPolicyTests: XCTestCase {
                        "this read is not looking at the app's Info.plist")
     }
 
+    /// The Claude page's attach button offers "Take Photo or Video". Without
+    /// these keys iOS terminates the app the moment the camera opens (seen
+    /// 2026-12-01). Read from the built app, like the motion key above.
+    func testTheCameraAndMicrophonePurposeStringsShipped() {
+        for key in ["NSCameraUsageDescription", "NSMicrophoneUsageDescription"] {
+            let s = Bundle.main.object(forInfoDictionaryKey: key) as? String
+            XCTAssertNotNil(s, "\(key) is missing from the built app")
+            XCTAssertGreaterThan(s?.count ?? 0, 20)
+        }
+    }
+
     // MARK: - wire
 
     func testAnEventGoesOutWithOnlyTheFieldsItHas() {

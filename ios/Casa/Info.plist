@@ -77,6 +77,16 @@
        and drop this key). -->
   <key>NSMotionUsageDescription</key>
   <string>Casa uses motion to tell when you start or finish a drive, so your trip is recorded from the start and your phone stops tracking once you have parked. It stays on your own home server.</string>
+  <!-- Camera and microphone, for the Claude page's attach button (2026-12-01).
+       It is a plain <input type="file">, so WKWebView offers "Take Photo or
+       Video"; without NSCameraUsageDescription iOS TERMINATES the app the
+       moment the camera opens (Devon hit exactly that), and recording a video
+       also needs the microphone key. Photo Library picking needs no key (the
+       system picker runs out of process). -->
+  <key>NSCameraUsageDescription</key>
+  <string>Casa uses the camera when you take a photo or video to attach in a chat. It goes only to your own home server.</string>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Casa uses the microphone when you record a video to attach in a chat. It goes only to your own home server.</string>
   <key>CFBundleURLTypes</key>
   <array>
     <dict>
