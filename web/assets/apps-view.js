@@ -33,7 +33,7 @@ export function appsHtml(apps, at) {
 
 export function appDetailHtml(d) {
   if (d.notivelo) return notiveloHtml(d);
-  return detailHead(d.title, d.subtitle, 'Apps')
+  return detailHead(d.title, d.subtitle, 'More')
     + statsHtml(d.stats)
     + d.charts.map(chartBox).join('')
     + rowsHtml(d.rows)
@@ -197,7 +197,7 @@ function notiveloHtml(d) {
       : 'Staging, containers, requests, storage, backups — all quiet')}</s></span>${svg('chevron_right')}</summary>
     ${statsHtml(d.stats)}${d.charts.map(chartBox).join('')}${rowsHtml(d.rows)}
   </details>`;
-  return `<div class="nv">${detailHead(d.title, d.subtitle, 'Apps')}
+  return `<div class="nv">${detailHead(d.title, d.subtitle, 'More')}
     ${faultsHtml(v.faults)}
     ${usersHtml(v.users)}
     ${uptimeHtml(v.uptime)}

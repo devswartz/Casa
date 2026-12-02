@@ -508,6 +508,11 @@ body[data-view="apps"]{--ground:248 72%}
 .acard .pspark{height:28px}
 .acard .spark{height:28px}
 @media (min-width:520px){.agrid{grid-template-columns:repeat(2, 1fr)}}
+/* More: Cameras and Money on top of the app dashboards. */
+.mlinks{margin-bottom:6px}
+.mlinks .ahd > svg:last-child{margin-left:auto;width:18px;height:18px;color:var(--mute)}
+.mlinks .psub{margin-top:6px}
+.mhd{margin:18px 2px 10px;font-size:13px;font-weight:620;color:var(--ink-2);letter-spacing:-.01em}
 
 /* --- Notivelo: people, uptime, capacity; the rest folded away ----------
    Same instrument as the rest of Apps. The heat cells and day squares are one

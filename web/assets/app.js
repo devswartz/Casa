@@ -1396,11 +1396,20 @@ async function renderApps(key = null) {
         // itself, which would latch the server's choice as if it were the person's.
         more.querySelector('summary').onclick = () => { APPS.more = !more.open; };
       }
-    } else el.innerHTML = APPS.list ? appsHtml(APPS.list, APPS.at) : '<p class="empty">loading…</p>';
+    } else {
+      const allowed = new Set((S.me.surfaces || []).map((x) => x.name));
+      const links = MORE_LINKS.filter(([, , , surf]) => allowed.has(surf));
+      const top = links.length ? `<div class="agrid mlinks">${links.map(([route, label, ic, , sub]) =>
+        `<button class="acard idle" data-go="${route}" type="button"><span class="ahd">${svg(ic)}<em>${esc(label)}</em>${svg('chevron_right')}</span><span class="psub">${esc(sub)}</span></button>`).join('')}</div>` : '';
+      const apps = !allowed.has('apps') ? '' : APPS.list ? appsHtml(APPS.list, APPS.at) : '<p class="empty">loading…</p>';
+      el.innerHTML = top + (top && apps ? '<h3 class="mhd">Apps</h3>' : '') + apps;
+    }
   };
 
   el.onclick = (ev) => {
     if (ev.target.closest('[data-back]')) { history.back(); return; }
+    const go = ev.target.closest('[data-go]');
+    if (go) { location.hash = go.dataset.go; return; }
     const card = ev.target.closest('[data-app]');
     if (card) location.hash = 'apps/' + card.dataset.app;
   };
@@ -1411,6 +1420,7 @@ async function renderApps(key = null) {
 
   try {
     if (key) APPS.detail = await apiJson('/api/v1/apps/' + encodeURIComponent(key));
+    else if (!(S.me.surfaces || []).some((x) => x.name === 'apps')) { /* More with no app dashboards: links only */ }
     else {
       const d = await apiJson('/api/v1/apps');
       APPS.list = d.apps;
@@ -3054,21 +3064,28 @@ async function renderHandoffDoc(hid) {
 }
 
 /* ----------------------------------------------------------------- shell */
-const TABS = [['home', 'Home', 'home'], ['map', 'Map', 'place'], ['cameras', 'Cameras', 'videocam'], ['lab', 'Lab', 'monitoring'],
-              ['money', 'Money', 'account_balance_wallet'], ['apps', 'Apps', 'grid_view'], ['claude', 'Claude', 'terminal']];
+// Five tabs. Cameras and Money live under More (Devon, 2026-12-02: condense the
+// tabs). More is the old Apps page with their entries on top; its route is
+// still `apps`, so app deep links (#apps/<key>) are unchanged, and #cameras and
+// #money are still routes of their own: they light the More tab.
+const TABS = [['home', 'Home', 'home'], ['map', 'Map', 'place'], ['lab', 'Lab', 'monitoring'],
+              ['apps', 'More', 'grid_view'], ['claude', 'Claude', 'terminal']];
+const UNDER_MORE = new Set(['apps', 'cameras', 'money']);
+const MORE_LINKS = [['cameras', 'Cameras', 'videocam', 'cameras', 'Live, clips and timeline'],
+                    ['money', 'Money', 'account_balance_wallet', 'finance', 'Balances and spending']];
 
 function renderTabs() {
   const allowed = new Set((S.me.surfaces || []).map((s) => s.name));
   const show = TABS.filter(([k]) => k === 'home'
     // 'map' the tab key, 'people' the surface — see the MAP block above.
     || (k === 'map' && allowed.has('people') && !MAP.denied())
-    || (k === 'cameras' && allowed.has('cameras')) || (k === 'lab' && allowed.has('metrics'))
-    || (k === 'money' && allowed.has('finance')) || (k === 'apps' && allowed.has('apps'))
+    || (k === 'lab' && allowed.has('metrics'))
+    || (k === 'apps' && (allowed.has('apps') || MORE_LINKS.some(([, , , surf]) => allowed.has(surf))))
     // The surface AND a 200 from the API: absent (404) on an instance with no
     // runners, which is every instance but the house's own.
     || (k === 'claude' && allowed.has('claude') && CL.available === true));
   $('tabs').innerHTML = show.map(([k, label, ic]) =>
-    `<button class="${k === S.view ? 'sel' : ''}" data-view="${k}" type="button">${svg(ic)}<span>${label}</span>${k === 'claude' ? tabBadgeHtml(needsCount(CL.ov)) : ''}</button>`).join('');
+    `<button class="${k === S.view || (k === 'apps' && UNDER_MORE.has(S.view)) ? 'sel' : ''}" data-view="${k}" type="button">${svg(ic)}<span>${label}</span>${k === 'claude' ? tabBadgeHtml(needsCount(CL.ov)) : ''}</button>`).join('');
   $('tabs').onclick = (ev) => {
     const b = ev.target.closest('[data-view]');
     if (b) show_(b.dataset.view);   // always the tab's root, never its last detail
