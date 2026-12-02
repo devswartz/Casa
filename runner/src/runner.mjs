@@ -168,6 +168,7 @@ export class Runner {
       log: this.log,
       wakeDebounceMs: this.o.wakeDebounceMs,
       gateSettleMs: this.o.gateSettleMs,
+      gateGraceMs: this.o.gateGraceMs,
     });
   }
 
