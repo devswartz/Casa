@@ -14,7 +14,7 @@ import { verify } from './sign.js';
 import { validateSettings, type Weight } from './usage.js';
 import { HandoffError, type Source, type Target } from './handoff.js';
 import {
-  AGENT_NAME, LiveSessionsError, MODES, ManagerExistsError, OfflineError, ReadOnlyError, RunnerBusyError, UpdateUnavailableError, WakeUnavailableError, WorkerReadOnlyError, teamView, teamUsage,
+  AGENT_NAME, emptyPrompt, LiveSessionsError, MODES, ManagerExistsError, OfflineError, ReadOnlyError, RunnerBusyError, UpdateUnavailableError, WakeUnavailableError, WorkerReadOnlyError, teamView, teamUsage,
   type ClaudeHub, type FileIn, type ImageIn, type Mode, type SessionRow,
 } from './claude.js';
 import { archivePlan, canRetire, deleteTree, treeOf, deletedIds, hiddenProjects, setArchived, setProjectHidden, stopTree, watchForWake } from './claude-archive.js';
@@ -170,7 +170,7 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
       if (!p) return;
       const b = req.body ?? {};
       const text = String(b.text ?? '').trim();
-      if (!text && !(b.images ?? []).length) return reply.code(400).send({ error: 'empty_prompt' });
+      if (emptyPrompt(b)) return reply.code(400).send({ error: 'empty_prompt', detail: 'type a message or attach an image or file' });
       if (b.mode && !(MODES as readonly string[]).includes(b.mode)) return reply.code(400).send({ error: 'bad_mode' });
       const bad = hub!.validateAttachments(b.images, b.files);
       if (bad) return reply.code(400).send({ error: 'bad_attachment', detail: bad });
@@ -323,7 +323,7 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
       if (!row) return;
       const b = req.body ?? {};
       const text = String(b.text ?? '').trim();
-      if (!text && !(b.images ?? []).length) return reply.code(400).send({ error: 'empty_prompt' });
+      if (emptyPrompt(b)) return reply.code(400).send({ error: 'empty_prompt', detail: 'type a message or attach an image or file' });
       const bad = hub!.validateAttachments(b.images, b.files);
       if (bad) return reply.code(400).send({ error: 'bad_attachment', detail: bad });
       const who = agentOf(p, b, reply);

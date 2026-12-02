@@ -166,6 +166,12 @@ h1{text-shadow:0 1px 18px rgba(0,0,0,.5)}
 .banner{margin:10px 16px 0;padding:10px 13px;border-radius:14px;font-size:13.5px;
   background:rgba(192,57,43,.22);box-shadow:inset 0 0 0 .75px rgba(255,138,116,.5)}
 .banner.ok{background:rgba(46,125,88,.22);box-shadow:inset 0 0 0 .75px rgba(95,211,155,.45)}
+/* banner() PREPENDS into the view in front. A view laid out as a grid would
+   take it as its first cell: on the wide Claude page it filled the 340px
+   projects column, pushing the projects list into the chat's column and the
+   chat onto a second row — the panes "swapped" on every failed send. A banner
+   is always a full-width row of its own. */
+.view > .banner{grid-column:1/-1}
 .tile,.hc,.climate .stp em,.tabs button{cursor:pointer}
 .tile:active{transform:scale(.985)}
 .tile{transition:transform .08s ease}

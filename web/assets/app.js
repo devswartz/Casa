@@ -91,9 +91,11 @@ async function api(path, opts = {}) {
 }
 const apiJson = async (p, o) => { const r = await api(p, o); if (!r.ok) throw new Error(`${p} → ${r.status}`); return r.json(); };
 
+let LAST_BANNER = null; // the newest problem banner, so a failed send can repeat it beside the composer
 function banner(msg, kind) {
   document.querySelectorAll('.banner').forEach((b) => b.remove());
   if (!msg) return;
+  if (kind !== 'ok') LAST_BANNER = { msg };
   const b = document.createElement('div');
   b.className = 'banner' + (kind ? ' ' + kind : '');
   b.textContent = msg;
@@ -2135,6 +2137,7 @@ async function claudeSend(compactFirst, input = null) {
   const images = (msg.images || []).map(({ mime, data }) => ({ mime, data }));
   const files = msg.files || [];
   const taken = input ? null : claudeTakeDraft(draft);
+  const bannerBefore = LAST_BANNER;
   if (taken) {
     DRAFTS.save(key);
     CL.slash = null;
@@ -2172,7 +2175,12 @@ async function claudeSend(compactFirst, input = null) {
     return false;
   } finally {
     CL.sending = false;
-    if (!ok && taken) claudeGiveBack(key, draft, taken);
+    if (!ok && taken) {
+      claudeGiveBack(key, draft, taken);
+      // The banner sits at the top of the page, out of sight under a long
+      // chat: say why beside the Send that was pressed, too.
+      if (LAST_BANNER !== bannerBefore) draft.note = LAST_BANNER.msg;
+    }
     claudePaintComposer();
   }
 }

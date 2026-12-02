@@ -538,3 +538,42 @@ test('push: 403 and TopicDisallowed are kept and stay visible', async () => {
   assert.equal(stats.failed, 2);
   assert.match(stats.last_error, /TopicDisallowed/);
 });
+
+test('an attachment alone is a message: a file with no text starts and sends; nothing at all is refused, saying why', async () => {
+  const { default: Fastify } = await import('fastify');
+  const { registerClaudeRoutes } = await import('../dist/claude-routes.js');
+  const { hub, close, url } = await setup();
+  const r = await fakeRunner(url, { onReq: (f) => (f.op === 'upload' ? { path: `/srv/proj/.casa-uploads/${f.args.name}` } : { ok: true }) });
+  const app = Fastify();
+  app.addHook('preHandler', async (req) => { req.principal = { user: 'devon', role: 'admin', device: 'test' }; });
+  registerClaudeRoutes(app, { hub, policy: { surfaces: { claude: { roles: ['admin'] } } }, audit: { log: () => {} }, signingSecret: 's3cret' });
+  try {
+  const post = (u, payload) => app.inject({ method: 'POST', url: u, payload });
+  const csv = { name: 'back-pressure.csv', data: Buffer.from('a,b\n1,2\n').toString('base64') };
+
+  const none = await post('/api/v1/claude/sessions', { runner: 'ct105', project: 'proj', text: '  ' });
+  assert.equal(none.statusCode, 400);
+  assert.equal(none.json().error, 'empty_prompt');
+  assert.ok(none.json().detail, 'the refusal says why, for the banner');
+
+  const started = await post('/api/v1/claude/sessions', { runner: 'ct105', project: 'proj', text: '', files: [csv] });
+  assert.equal(started.statusCode, 200, started.body);
+  const sid = started.json().id;
+  assert.equal(started.json().title, 'back-pressure.csv', 'named after the file, not "New session"');
+  const start = r.got.find((f) => f.op === 'start' && f.args.sid === sid);
+  const txt = start.args.content.filter((b) => b.type === 'text').map((b) => b.text).join('');
+  assert.match(txt, /attached a file: \/srv\/proj\/\.casa-uploads\/back-pressure\.csv/, 'Claude is told where the file is');
+
+  hub.store.update(sid, { status: 'idle' });
+  const n = r.got.length;
+  const sent = await post(`/api/v1/claude/sessions/${sid}/message`, { text: '', files: [csv] });
+  assert.equal(sent.statusCode, 200, sent.body);
+  const ups = r.got.slice(n).filter((f) => f.op === 'upload');
+  assert.equal(ups.length, 1, 'the file went to the machine');
+  const emptyMsg = await post(`/api/v1/claude/sessions/${sid}/message`, { text: '' });
+  assert.equal(emptyMsg.statusCode, 400);
+  assert.equal(emptyMsg.json().error, 'empty_prompt');
+  const imgOnly = await post(`/api/v1/claude/sessions/${sid}/message`, { images: [{ mime: 'image/png', data: Buffer.from('png').toString('base64') }] });
+  assert.equal(imgOnly.statusCode, 200, imgOnly.body);
+  } finally { await app.close(); r.ws.close(); close(); }
+});

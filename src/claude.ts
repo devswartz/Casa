@@ -739,6 +739,16 @@ export function titleFrom(text: string): string {
   return line.length > 60 ? `${line.slice(0, 57).trimEnd()}…` : line;
 }
 
+/**
+ * A message needs SOMETHING: text, an image or a file. An attachment alone is a
+ * whole message (content() then gives Claude a text block naming it). Both
+ * routes that take a message ask this; it used to ignore files, so a CSV sent
+ * on its own was refused as `empty_prompt`.
+ */
+export function emptyPrompt(b: { text?: unknown; images?: unknown[]; files?: unknown[] }): boolean {
+  return !String(b.text ?? '').trim() && !(b.images ?? []).length && !(b.files ?? []).length;
+}
+
 export const b64len = (s: string): number => Math.floor((String(s).replace(/=+$/, '').length * 3) / 4);
 
 export class ClaudeHub {
@@ -1826,7 +1836,8 @@ export class ClaudeHub {
     const id = o.id ?? randomUUID();
     if (this.store.get(id)) throw new Error('session id already in use');
     const now = Date.now();
-    const title = o.title ? String(o.title).slice(0, 120) : titleFrom(o.text);
+    // An attachment-only first message is named after its first file.
+    const title = o.title ? String(o.title).slice(0, 120) : titleFrom(o.text || o.files?.[0]?.name || '');
     this.store.create({
       id, runner: o.runner, account: conn?.entry.account ?? this.entries.find((e) => e.id === o.runner)!.account, machine: hello.machine, project: project.name, cwd: project.path,
       title, status: 'starting', mode, model: o.model || null, owner: o.owner, created_at: now, last_activity: now,

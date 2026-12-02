@@ -4,7 +4,8 @@ import { readFile } from 'node:fs/promises';
 import { join, extname } from 'node:path';
 import { WebSocketServer } from 'ws';
 
-export function startMock(webroot, { port = 0, sendDelay = 300, sendFail = 0, surfaces = ['claude'], rooms = [], runners = [], api = {} } = {}) {
+// `validate(body)`: casa's own refusal for a message body, or null (attach-split.mjs passes the server's real rule).
+export function startMock(webroot, { port = 0, sendDelay = 300, sendFail = 0, surfaces = ['claude'], rooms = [], runners = [], api = {}, validate = null } = {}) {
   const T = { sends: [], sockets: new Set(), sendDelay, sendFail, hits: [] };
   const runner = { id: 'r1', machine: 'Work PC', online: true, account: 'work', commands: [{ name: 'compact', description: 'Compact' }, { name: 'review', description: 'Review' }], models: [], features: [] };
   const sess = (status = 'running') => ({ id: 's1', runner: 'r1', project: 'casa', title: 'Casa app', role: 'manager', status, mode: 'default', model: 'sonnet', account: 'work', kind: 'session', last_activity: Date.now(), tokens_in: 1, tokens_out: 1 });
@@ -29,7 +30,9 @@ export function startMock(webroot, { port = 0, sendDelay = 300, sendFail = 0, su
     }
     if (/\/message$/.test(p) && req.method === 'POST') {
       const b = JSON.parse(body || '{}');
-      T.sends.push({ path: p, text: b.text, images: (b.images || []).length });
+      const refused = validate?.(b);
+      if (refused) return json(res, 400, refused);
+      T.sends.push({ path: p, text: b.text, images: (b.images || []).length, files: (b.files || []).map((f) => f.name) });
       await new Promise((r) => setTimeout(r, T.sendDelay));
       if (T.sendFail > 0) { T.sendFail--; return json(res, 500, { error: 'boom' }); }
       return json(res, 200, { ok: true });
