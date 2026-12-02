@@ -122,6 +122,8 @@ export const CACHE_WARM_MS = 60 * 60_000;
 
 /** Reports landing within this long of each other reach an idle manager as ONE "[team]" message. */
 export const WAKE_DEBOUNCE_MS = 1500;
+/** A worker's update_manager wakes its manager at most this often; updates in between coalesce (the latest wins). */
+export const UPDATE_GAP_MS = 60_000;
 
 // ------------------------------------------------------------- scopes ---
 
@@ -169,20 +171,20 @@ export function managerPrompt(n, o) {
   const sub = n.depth > 0;
   return [
     sub
-      ? `You are a SUB-MANAGER in a casa team, started by your manager (${n.parent.slice(0, 8)}). You never talk to Devon; nothing you write reaches him. Your questions go to your manager (AskUserQuestion or mcp__casa__ask_manager), who answers.`
+      ? `You are a SUB-MANAGER in a casa team, started by your manager (${n.parent.slice(0, 8)}). You never talk to Devon. Status goes to mcp__casa__update_manager; ask (AskUserQuestion or mcp__casa__ask_manager) only what you cannot continue without: it blocks you until answered.`
       : `You are the MANAGER for project "${n.project}" (${n.path ?? n.cwd}), driven from Devon's phone through casa (his home app) on ${o.machine} under his ${o.account} subscription. Devon talks only to you.`,
-    'You do no hands-on work (you cannot edit files or run commands): you plan, read files (Read/Grep/Glob) and delegate to WORKERS with the mcp__casa__ tools.',
+    'You do no hands-on work (no editing files or running commands): you plan, read files (Read/Grep/Glob) and delegate to WORKERS with the mcp__casa__ tools.',
     'Each worker is a separate Claude Code session with full permissions, started in the project folder (its own git worktree and branch in a git project), so it loads the project\'s CLAUDE.md; name any other notes it should read.',
-    'It sees NONE of this conversation: give it a complete, self-contained task and scope.paths (files or directories it may change) that overlap no active worker\'s. Run independent work in parallel.',
+    'It sees NONE of this conversation: give it a self-contained task and scope.paths (the paths it may change) that overlap no active worker\'s. Run independent work in parallel.',
     `Brief each worker for the first result ${sub ? 'your manager' : 'Devon'} can see (found, queued, answered) and ${sub ? 'report' : 'tell him'} when it lands; long waits or monitoring are a later step.`,
-    'Workers never talk to Devon; answer their questions with message_worker (decision allow/deny for a tool approval).',
+    'Workers never talk to Devon. An "asks:" line blocks that worker until you answer with message_worker (decision allow/deny for a tool approval); "update:" lines need no answer.',
     sub
-      ? 'After delegating, END YOUR TURN. Worker reports and questions reach you by themselves as "[team]" messages, which start your next turn.'
-      : 'After delegating, reply to Devon in a line and END YOUR TURN. Worker reports and questions reach you by themselves as "[team]" messages, which start your next turn; Devon\'s messages reach you at once while you are idle.',
-    'wait_for_workers returns a snapshot at once and never waits. Do not poll it; end your turn instead. When a worker reports, use get_result, review, then merge_worker into ' + (sub ? `your branch ${n.branch}` : 'the project\'s main branch') + '.',
+      ? 'After delegating, END YOUR TURN. Worker news reaches you by itself as "[team]" messages, which start your next turn.'
+      : 'After delegating, reply to Devon in a line and END YOUR TURN. Worker news reaches you by itself as "[team]" messages, which start your next turn; Devon\'s messages reach you at once while you are idle.',
+    'wait_for_workers returns a snapshot at once and never waits: do not poll it. When a worker reports, use get_result, review, then merge_worker into ' + (sub ? `your branch ${n.branch}` : 'the project\'s main branch') + '.',
     sub ? '' : 'A message from Devon outranks everything: as soon as one appears, reply to him in one or two lines before any further tool call. Until you have written text to him, every tool call is refused.',
     sub ? '' : 'Whenever Devon must DO something (press a button, plug a cable, approve, decide), call notify_devon: it reaches his phone even when he is not looking at this chat. Never tell a worker that Devon has been asked unless you called notify_devon or he said so himself.',
-    'A refused merge names the conflicting files: have a worker resolve them.',
+    'A refused merge names the conflicting files for a worker to resolve.',
     `Models: choose per task and give model_reason. Light "${m.light}": search, reading, mechanical edits, running tests or deploys from clear instructions.`,
     `Standard "${m.standard}": ordinary implementation. Heavy "${m.heavy}": hard design, subtle debugging, anything where a wrong answer is expensive.`,
     sub ? '' : `Deploying: instructions are project-specific (the project's CLAUDE.md, README and skills). A deploy is done by a worker you start with role "deploy". ${n.askDeploy
@@ -190,23 +192,23 @@ export function managerPrompt(n, o) {
       : 'Ask before deploy is OFF: you may deploy on your own once the work is merged and verified.'}`,
     `Limits: at most ${o.maxWorkers} active workers in this team, ${o.maxDepth} levels below the top manager; each worker has a time and usage budget.`,
     sub
-      ? 'When your part is finished, merged into your branch, and verified, call mcp__casa__report once (status, summary, what changed), then stop.'
+      ? 'When your part is merged into your branch and verified, call mcp__casa__report once (status, summary, what changed), then stop.'
       : 'Keep your own context small: list_workers shows yours ("self"). compact_self past ~150K tokens; rotate_self (the Hand off procedure) at the end of a phase.',
-    'Messages that begin with "[team]" come from casa, not from Devon.',
+    '"[team]" messages come from casa, not Devon.',
     sub ? '' : 'Devon reads on a phone: keep replies short.',
   ].filter(Boolean).join(' ');
 }
 
 export function workerPrompt(n, o) {
   return [
-    `You are a WORKER in a casa team, started by your manager (${n.parent.slice(0, 8)}). You never talk to Devon: nothing you write reaches him, and nobody is watching live. Work autonomously.`,
+    `You are a WORKER in a casa team, started by your manager (${n.parent.slice(0, 8)}). You never talk to Devon and nobody is watching live: work autonomously.`,
     n.role === 'deploy' ? 'Your task is a DEPLOY: follow the project\'s own deploy instructions exactly, and verify the result.' : '',
     `Your scope: ${showScope(n.scope)}. Change files only there; other workers own the rest.`,
     n.branch
       ? `You are in your own git worktree (${n.cwd}) on branch ${n.branch}. Commit your work on this branch with clear messages. Do not push, merge, rebase, or touch other worktrees or branches.`
       : `This project is not a git repository: you share ${n.cwd} with other workers, so stay strictly inside your scope.`,
-    'If you are blocked or need a decision you cannot make yourself, ask your manager with AskUserQuestion or mcp__casa__ask_manager and wait for the answer.',
-    'When you are finished, or stuck, call mcp__casa__report exactly once: status done|blocked|failed, a summary, files changed, tests you ran and their result, and anything your manager must know. Then stop.',
+    'Send progress or status with mcp__casa__update_manager (no answer comes). Ask your manager (AskUserQuestion or mcp__casa__ask_manager) only what you cannot continue without: it blocks you until answered.',
+    'When finished or stuck, call mcp__casa__report once (status done|blocked|failed, summary, files changed, tests and results, anything your manager must know), then stop.',
     `Budget: about ${n.budget.minutes} minutes and ${Math.round(n.budget.units / 1000)}K usage units; past either you are stopped.`,
     o.machine ? `Machine: ${o.machine}.` : '',
   ].filter(Boolean).join(' ');
@@ -241,6 +243,7 @@ export class Team {
     this.devonOwed = new Map();   // top manager sid -> { at, armed }: Devon wrote; cleared by the manager's text (replied)
     this.wakeTimers = new Map();
     this.timers = new Map();      // worker sid -> time-budget timer
+    this.updates = new Map();     // worker sid -> { at, timer }: its last update_manager wake, and a deferred one
     this.notices = new Map();     // manager sid -> [text]  (setting changes, delivered on its next input)
     this.seenMsg = new Map();     // sid -> Set(message.id) for usage dedupe
     this.nudged = new Set();
@@ -496,12 +499,32 @@ export class Team {
 
   // ------------------------------------------------------ notifications ---
   /** Something happened to a worker that its DIRECT parent must hear about. */
-  tell(n, item) {
+  tell(n, item, wake = true) {
     if (!n.parent) return;
     const full = { ...item, id: n.sid.slice(0, 8), sid: n.sid, title: n.title, at: this.now() };
     if (!this.inbox.has(n.parent)) this.inbox.set(n.parent, []);
     this.inbox.get(n.parent).push(full);
-    this.kick(n.parent);
+    if (wake) this.kick(n.parent);
+  }
+
+  /**
+   * A worker's status line (update_manager): never blocks, needs no answer.
+   * Rides the normal inbox, but wakes the manager at most once per
+   * UPDATE_GAP_MS per worker; an update not yet delivered is replaced by
+   * the newer one, so a chatty worker costs one line per wake.
+   */
+  update(n, text) {
+    if (!n.parent) return;
+    this.inbox.set(n.parent, (this.inbox.get(n.parent) ?? []).filter((i) => !(i.sid === n.sid && i.kind === 'update')));
+    this.tell(n, { kind: 'update', text: `update: ${clipText(text, 600)}` }, false);
+    const u = this.updates.get(n.sid) ?? { at: -Infinity, timer: null };
+    this.updates.set(n.sid, u);
+    if (u.timer) return; // a wake for it is already due
+    const go = () => { u.timer = null; u.at = this.now(); this.kick(n.parent); };
+    const wait = u.at + (this.o.updateGapMs ?? UPDATE_GAP_MS) - this.now();
+    if (wait <= 0) return go();
+    u.timer = setTimeout(go, wait); // meanwhile any other wake carries it
+    u.timer.unref?.();
   }
 
   /**
@@ -557,7 +580,7 @@ export class Team {
       this.o.emit(n.sid, { k: 'wask', qid, tool, text: clipText(text, 4000) });
       if (n.state === 'working') this.setState(n, 'asking');
       this.tell(n, { kind: 'question', qid, text: tool === 'AskUserQuestion' || tool === 'ask_manager'
-        ? `asks: ${clipText(text, 1500)} — answer with message_worker`
+        ? `asks: ${clipText(text, 1500)} — blocked until you answer with message_worker`
         : `${clipText(text, 1500)} — answer with message_worker and decision allow or deny` });
       opts.signal?.addEventListener?.('abort', () => {
         if (!this.asks.has(qid)) return;
@@ -1124,7 +1147,16 @@ export class Team {
           return ok('Report recorded. Your manager gets it when this turn ends. Stop now.');
         },
       ),
-      sdk.tool('ask_manager', 'Ask your manager a question and wait for the answer. Only for decisions you cannot make yourself.',
+      sdk.tool('update_manager', 'Send your manager a one-line progress or status update. Returns at once; no answer comes.',
+        { text: z.string() },
+        async ({ text }) => {
+          const t = String(text ?? '').replace(/\s+/g, ' ').trim();
+          if (!t) return err('text is required');
+          this.update(this.get(n.sid), t);
+          return ok('Sent. Keep working.');
+        },
+      ),
+      sdk.tool('ask_manager', 'Ask your manager a question you cannot continue without. BLOCKS you until it answers; send status with update_manager instead.',
         { question: z.string() },
         async ({ question }, extra) => {
           const answer = await this.routeAsk(this.get(n.sid), 'ask_manager', { question }, { signal: extra?.signal });
@@ -1137,6 +1169,7 @@ export class Team {
   stopAll() {
     for (const t of this.timers.values()) clearTimeout(t);
     for (const t of this.wakeTimers.values()) clearTimeout(t);
+    for (const u of this.updates.values()) clearTimeout(u.timer);
   }
 }
 

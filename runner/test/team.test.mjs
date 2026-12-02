@@ -15,7 +15,7 @@ import { join } from 'node:path';
 import { Runner, fromDevon, gitEnv } from '../src/runner.mjs';
 import { parseConfig } from '../src/config.mjs';
 import {
-  MANAGER_BUILTINS, Team, WAKE_DEBOUNCE_MS, WORKER_DISALLOWED, managerPrompt, normScope, overlaps, unitsOf, within, workerPrompt,
+  MANAGER_BUILTINS, Team, UPDATE_GAP_MS, WAKE_DEBOUNCE_MS, WORKER_DISALLOWED, managerPrompt, normScope, overlaps, unitsOf, within, workerPrompt,
 } from '../src/team.mjs';
 import { isForbidden } from '../src/safety.mjs';
 import { GIT_ENV, git, makeRepo } from './git-repo.mjs';
@@ -41,6 +41,7 @@ const toolIn = (options, name) => options.mcpServers.casa.tools.find((t) => t.na
  *   "write F TEXT"  edit file F, commit, report done
  *   "ask"           AskUserQuestion, then report what the manager said
  *   "askm"          the ask_manager tool, then report
+ *   "upd"           update_manager (timed into options.updTook), work a bit, then report
  *   "burn"          one huge response (for the budget)
  *   "silent"        end without a report
  */
@@ -78,6 +79,15 @@ async function* teamScript(msg, options) {
   if (text === 'askm') {
     const res = await toolIn(options, 'ask_manager')({ question: 'May I delete tmp/?' }, {});
     await toolIn(options, 'report')({ status: 'done', summary: res.content[0].text });
+    yield { type: 'result', subtype: 'success', num_turns: 2 };
+    return;
+  }
+  if (text === 'upd') {
+    const t0 = Date.now();
+    const res = await toolIn(options, 'update_manager')({ text: 'all 8 queued' }, {});
+    options.updTook = { ms: Date.now() - t0, text: res.content[0].text };
+    await new Promise((r) => setTimeout(r, 300));
+    await toolIn(options, 'report')({ status: 'done', summary: 'queued' });
     yield { type: 'result', subtype: 'success', num_turns: 2 };
     return;
   }
@@ -182,6 +192,12 @@ test('the deploy flag is in the manager prompt, both ways; worker prompts carry 
   assert.match(w, /src, \(whole tree\)/);
   assert.match(w, /branch casa\/w/);
   assert.match(w, /mcp__casa__report/);
+  assert.match(w, /progress or status with mcp__casa__update_manager/);
+  assert.match(w, /mcp__casa__ask_manager\) only what you cannot continue without: it blocks you until answered/);
+  assert.match(sub, /Status goes to mcp__casa__update_manager/);
+  assert.match(sub, /only what you cannot continue without: it blocks you until answered/);
+  assert.match(on, /An "asks:" line blocks that worker until you answer with message_worker/);
+  assert.match(on, /"update:" lines need no answer/);
 });
 
 test('a manager session: read-only built-ins, the team tools, its prompt, phone approvals untouched', async () => {
@@ -344,7 +360,7 @@ test('a worker\'s question reaches its MANAGER, never the phone; message_worker 
   await until(() => h.sdk.calls.prompts.length > before + 1 && h.events(MGR, 'user').some((e) => e.by === 'team'), 4000, 'manager wake');
   const wake = h.events(MGR, 'user').find((e) => e.by === 'team');
   assert.match(wake.text, /asks: Which colour\?/);
-  assert.match(wake.text, /message_worker/);
+  assert.match(wake.text, /blocked until you answer with message_worker/);
   // casa cannot answer it: the phone path refuses worker sessions outright.
   assert.match((await h.req('answer', { sid: w.data.sid, rid: 'x', answer: { behavior: 'allow' } })).error, /worker sessions answer only to their manager/);
   assert.match((await h.req('send', { sid: w.data.sid, cwd: w.data.worktree, content: 'hi' })).error, /answer only to their manager/);
@@ -370,6 +386,58 @@ test('ask_manager blocks the worker until its manager answers', async () => {
   await h.settle([w.data.sid]);
   assert.match((await h.call(MGR, 'get_result', { id: w.data.id })).data.report.summary, /Your manager answered: yes, only tmp\//);
   h.r.live(MGR)?.close();
+});
+
+test('update_manager returns at once, reaches the idle manager as a [team] update line, and never blocks the worker', async () => {
+  const h = setup();
+  await h.startManager();
+  const w = await h.call(MGR, 'start_worker', { task: 'upd', scope: { paths: ['u'] } });
+  const states = [];
+  const node = h.team().get(w.data.sid);
+  const set = h.team().setState.bind(h.team());
+  h.team().setState = (n, st, ...rest) => { if (n.sid === node.sid) states.push(st); return set(n, st, ...rest); };
+  await until(() => h.events(MGR, 'user').some((e) => e.by === 'team' && /update:/.test(e.text)), 4000, 'the update wake');
+  const wake = h.events(MGR, 'user').find((e) => e.by === 'team' && /update:/.test(e.text));
+  assert.match(wake.text, new RegExp(`^\\[team\\] Updates from your workers:\\n- ${w.data.id} .*update: all 8 queued`));
+  assert.doesNotMatch(wake.text, /reported/, 'it arrived mid-task, before the report');
+  assert.equal(node.state, 'working');
+  await h.settle([w.data.sid]);
+  const took = h.optsOf(w.data.sid).updTook;
+  assert.ok(took.ms < 100, `returned in ${took.ms}ms`);
+  assert.match(took.text, /Sent/);
+  assert.ok(!states.includes('asking'), `states: ${states}`);
+  assert.equal(h.team().asksOf(w.data.sid).length, 0);
+  assert.equal(h.events(w.data.sid, 'wask').length, 0);
+  assert.ok(h.optsOf(w.data.sid).allowedTools.includes('mcp__casa__update_manager'));
+  h.r.live(MGR)?.close();
+});
+
+test('update_manager is throttled per worker: one wake per gap, the latest update wins, nothing is lost; sub-managers have it too', async () => {
+  const launched = [];
+  const team = new Team({ sdk: fakeSdk(), z: fakeZ, wt: {}, launch: (m, c) => launched.push(c[0].text), live: () => null, sendDurable: () => {}, emit: () => {}, casaFeatures: () => ['team1'], wakeDebounceMs: 1, updateGapMs: 200 });
+  team.nodes.set('m', { sid: 'm', parent: null, role: 'manager', state: 'idle' });
+  const n = { sid: 'w1234567', parent: 'm', role: 'worker', state: 'working', title: 'books' };
+  team.nodes.set(n.sid, n);
+  const upd = team.workerTools(n).find((t) => t.name === 'update_manager').handler;
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  await upd({ text: 'queued 1 of 8' });
+  await sleep(30);
+  assert.equal(launched.length, 1, 'the first update wakes the manager');
+  assert.match(launched[0], /- w1234567 \(books\) update: queued 1 of 8/);
+  for (const k of [2, 3, 4, 5]) await upd({ text: `queued ${k} of 8` });
+  await sleep(60);
+  assert.equal(launched.length, 1, 'inside the gap: no further wake');
+  await sleep(200);
+  assert.equal(launched.length, 2, 'one wake when the gap ends');
+  assert.match(launched[1], /update: queued 5 of 8/);
+  assert.doesNotMatch(launched[1], /of 8[\s\S]*of 8/, 'coalesced to the latest line');
+  assert.equal(n.state, 'working', 'never asking');
+  assert.equal((await upd({ text: '  ' })).isError, true);
+  assert.equal(UPDATE_GAP_MS, 60_000, 'the production gap');
+  const sub = { sid: 's1234567', parent: 'm', role: 'manager', depth: 1, state: 'working' };
+  team.nodes.set(sub.sid, sub);
+  assert.ok(team.extrasFor(sub.sid).tools.some((t) => t.name === 'update_manager'));
+  team.stopAll();
 });
 
 test('questions bubble to the DIRECT parent only, and nobody below can answer a manager\'s own phone approval', async () => {
