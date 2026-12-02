@@ -27,6 +27,8 @@ import { getTile, parseTile } from './tiles.js';
 import { iconFor } from './icons.js';
 import { onLan } from './net.js';
 import * as agentLogin from './agentlogin.js';
+import { Media, mediaConfigFromEnv } from './movies.js';
+import { registerMoviesRoutes } from './movies-routes.js';
 
 export interface Deps {
   policy: Policy;
@@ -36,6 +38,8 @@ export interface Deps {
   chat: Chat;
   people: People;
   creds: DeviceCreds;
+  /** Movies & TV. Built from the environment when not handed one (tests do). */
+  media?: Media;
 }
 
 /** How far back the Lab card's cadence breakdown looks. A day, because the
@@ -409,6 +413,14 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
       .header('content-type', r.contentType)
       .header('cache-control', 'private, max-age=3600')
       .send(r.body);
+  });
+
+  // ------------------------------------------------------- movies & tv ---
+  // Per-person library, playback and requests. See src/movies.ts and
+  // docs/movies-tv-api.md.
+  registerMoviesRoutes(app, {
+    media: deps.media ?? new Media(mediaConfigFromEnv()),
+    audit, gate, signingSecret: env.signingSecret,
   });
 
   // ------------------------------------------------------------- metrics ---

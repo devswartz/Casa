@@ -1,0 +1,181 @@
+# Movies & TV — server API contract
+
+Backend for the Movies & TV section (replacing the Jellyfin and Jellyseerr
+apps). Code: `src/movies.ts` (upstream clients, shaping, status),
+`src/media-profile.ts` (the iPhone DeviceProfile), `src/movies-routes.ts`
+(routes). Tests: `test/movies.test.mjs` (mocked upstreams).
+
+## Conventions
+
+- Every route except the signed image route needs a casa session and the
+  **`media` surface** (admin and member). A refused surface is `404 {error:"not_found"}`.
+- Every route acts as **the signed-in person**: their own Jellyfin user (watch
+  history, resume, Next Up) and their own Jellyseerr user (requests, permissions).
+- **Errors are never empty lists.** Any failure is
+  `{ "error": code, "service": "jellyfin"|"jellyseerr"|"radarr"|"sonarr"|"casa", "reason": "human sentence" }`:
+
+  | HTTP | error | meaning |
+  |---|---|---|
+  | 400 | `bad_request` | bad id / missing field (checked before any upstream call) |
+  | 403 | `no_media_user` | this casa user has no Jellyfin (or Jellyseerr) user mapped |
+  | 404 | `not_found` | upstream has no such item |
+  | 502 | `upstream_unreachable` | connection refused / timeout (reason says which) |
+  | 502 | `upstream_error` | upstream answered non-2xx or refused casa's credential |
+  | 503 | `not_configured` | the env for that upstream is empty |
+
+  Show `reason` to the person.
+- Times are seconds (`*_sec`), not Jellyfin ticks.
+
+## Shapes
+
+```ts
+Images = { poster: string|null, backdrop: string|null, thumb: string|null }
+  // same-origin signed paths: /api/v1/s/movies/img/<id>/<Primary|Backdrop|Thumb>/<tag>?exp=&sig=
+  // append &w=<px> (snapped up to 160|320|480|780|1280|1920; default 480).
+  // Stable for a UTC day, served `cache-control: private, max-age=86400, immutable`.
+  // Episode: poster = the series poster, thumb = the episode still.
+
+Item = {
+  id, type: "Movie"|"Series"|"Season"|"Episode"|"Video"|"BoxSet"|...,
+  name, series_id, series_name, season, episode, year,
+  runtime_sec, rating, community_rating, overview,
+  played: bool, progress_pct: number|null, position_sec: number|null,
+  unplayed_count: number|null, favorite: bool, tmdb_id: string|null,
+  images: Images
+}
+
+ItemDetail = Item & {
+  genres: string[], tagline, status, people: [{name, role, kind}],
+  media: null | {
+    source_id, container, size_bytes, bitrate,
+    video: {codec, width, height, bit_depth, range} | null,
+    audio:     Track[],
+    subtitles: Track[]          // Track.image = true for PGS/VobSub (burned in if shown)
+  }
+}
+
+Track = { index, title, codec, language, default: bool, forced: bool,
+          channels?: number, image?: bool, external?: bool }
+
+TitleStatus = {
+  state: "available"|"partial"|"downloading"|"requested"|"not_available",
+  label: "Available" | "Partly available" | "Downloading 42%" | "Downloaded, importing"
+       | "Requested" | "Requested (awaiting approval)" | "Not available yet",
+  percent: number|null, eta: string|null,
+  request: { id, state: "pending"|"approved"|"declined"|"failed"|"completed", by: string|null, mine: bool } | null,
+  library_item_id: string|null   // Jellyfin item to play when it is in the library
+}
+
+DiscoverTitle = { type: "movie"|"tv", tmdb_id, title, year, overview,
+                  poster, backdrop /* TMDB https URLs */, vote, status: TitleStatus }
+```
+
+## Library (Jellyfin)
+
+| Method & path | Query / body | Response |
+|---|---|---|
+| `GET /api/v1/movies/status` | | `{ jellyfin, jellyseerr, downloads: "arr"\|"jellyseerr"\|"none", mapped, own_token, network: "lan"\|"away", playback_reporting: "own_token"\|"server_user"\|"server_key"\|"withheld"\|null, reason? }` |
+| `GET /api/v1/movies/home` | | `{ libraries, resume: Item[], next_up: Item[], latest: Item[] }` (one call for the landing screen) |
+| `GET /api/v1/movies/libraries` | | `{ libraries: [{ id, name, kind: "movies"\|"tvshows"\|"homevideos"\|"boxsets"\|..., images }] }` |
+| `GET /api/v1/movies/resume` | `limit` (20) | `{ items: Item[] }` Continue Watching |
+| `GET /api/v1/movies/next-up` | `limit`, `series_id` | `{ items: Item[] }` (episodes) |
+| `GET /api/v1/movies/latest` | `library_id`, `limit` | `{ items: Item[] }` |
+| `GET /api/v1/movies/libraries/:id/items` | `start` (0), `limit` (60, max 200), `sort` = `name`\|`added`\|`year`\|`rating`\|`played`, `played` = `true`\|`false` | `{ total, start, items: Item[] }` |
+| `GET /api/v1/movies/search` | `q` (required), `limit` | `{ items: Item[] }` movies, series, episodes, videos |
+| `GET /api/v1/movies/items/:id` | | `ItemDetail` |
+| `GET /api/v1/movies/series/:id/seasons` | | `{ items: Item[] }` (type Season) |
+| `GET /api/v1/movies/series/:id/episodes` | `season_id` | `{ items: Item[] }` |
+| `GET /api/v1/s/movies/img/:id/:type/:tag` | `exp`, `sig`, `w` | image bytes. Use the URLs in `images`; never build them. |
+
+## Playback
+
+### `POST /api/v1/movies/items/:id/play`
+
+Body (all optional):
+
+```json
+{ "audio_index": 3, "subtitle_index": 5, "start_sec": 1234,
+  "media_source_id": "…", "quality": "auto" | "original", "network": "lan" | "away" }
+```
+
+- Send `audio_index` / `subtitle_index` **only when the person picked a track**.
+  Omitted = the file's own defaults and the person's Jellyfin preferences.
+- `start_sec`: resume point (use `Item.position_sec`).
+- `network`: override casa's guess (from the request address) when the app knows
+  better. Home = the LAN Jellyfin, no bitrate cap. Away = `media.puravidahome.net`,
+  capped at `CASA_MEDIA_AWAY_MAX_BITRATE` (14 Mbit/s), which means **4K
+  remuxes are video-transcoded when away**. `quality: "original"` lifts the cap
+  (the person accepts buffering instead).
+
+Response `PlaySession`:
+
+```ts
+{
+  item_id, play_session_id, media_source_id,
+  method: "direct" | "remux" | "audio_transcode" | "transcode",
+  video_transcoded: bool, audio_transcoded: bool, burn_in: bool, reasons: string[],
+  kind: "file" | "hls",      // file = progressive MP4 (range requests); hls = m3u8 (fMP4)
+  url: string,               // absolute, straight to Jellyfin; carries its own credential
+  alt_url: string|null,      // same stream via the other network (LAN <-> public)
+  network: "lan" | "away", max_bitrate,
+  start_sec, runtime_sec,
+  audio: Track[], subtitles: (Track & { delivery: "Hls"|"External"|"Encode"|"Embed"|null, url: string|null })[],
+  audio_index: number|null, subtitle_index: number|null   // what will actually play
+}
+```
+
+Video bytes go phone ↔ Jellyfin directly, never through casa. In both kinds
+the player seeks to `start_sec` itself after the stream loads. Text subtitles arrive inside the HLS manifest
+(`delivery: "Hls"`) or as a sidecar `url` (`"External"`, direct play). Image
+subtitles are burned in only when that track is the one shown (`burn_in`).
+
+What the live library got (2026-12-02, 10.11.11, at home): MKV HEVC + EAC3/AC3/AAC → `remux`;
+TrueHD/DTS/Opus default audio → `audio_transcode` (video copied); MP4 → `direct`;
+AV1 and Dolby Vision profile 7 (dual layer) → `transcode`.
+
+### Reporting: `POST /api/v1/movies/playback/{playing|progress|stopped}`
+
+```json
+{ "item_id": "…", "play_session_id": "…", "media_source_id": "…",
+  "position_sec": 1234.5, "paused": false,
+  "audio_index": 1, "subtitle_index": null, "method": "remux" }
+```
+
+Send `playing` once playback starts, `progress` every ~10 s and on
+pause/resume/seek, and **always** `stopped` (page hide, close, end) — it ends
+Jellyfin's ffmpeg and saves the resume point. Reports also keep the DAS drive
+watchdog from flagging the drives.
+
+Response:
+
+```ts
+{ ok: true, session_reported: bool, resume_kept_by: "jellyfin" | "casa",
+  mode: "own_token" | "server_user" | "server_key" | "withheld", warning?: string }
+```
+
+When casa reports under a server API key, Jellyfin does not tie the session to
+a person, so casa writes the person's resume point itself (Jellyfin's rules:
+under 5% not kept, 90%+ marks it watched). `withheld` means casa's server token
+belongs to a *different* person; the report is skipped so it cannot land in
+their history (the transcode is still stopped, resume still saved). Show
+`warning` if present.
+
+## Discover and requests (Jellyseerr)
+
+| Method & path | Query / body | Response |
+|---|---|---|
+| `GET /api/v1/movies/discover` | `kind` = `trending` (default) \| `movies` \| `tv` \| `upcoming_movies` \| `upcoming_tv`, `page` | `{ page, total_pages, results: DiscoverTitle[] }` |
+| `GET /api/v1/movies/discover/search` | `q`, `page` | same |
+| `GET /api/v1/movies/discover/:type/:tmdb` | type `movie`\|`tv` | `DiscoverTitle & { runtime_min, genres: string[], seasons?: [{ season, name, episodes, status: "available"\|"partial"\|"requested"\|"not_available" }] }` |
+| `GET /api/v1/movies/requests` | `take` (30) | `{ requests: [{ id, type, tmdb_id, title, requested_at, status: TitleStatus }] }` this person's own |
+| `POST /api/v1/movies/requests` | `{ type: "movie"\|"tv", tmdb_id, seasons?: number[] \| "all" }` (tv default `"all"`) | `{ id, state, status: TitleStatus }`. Filed as the person, so Jellyseerr applies their own approval rules. Audited. |
+
+"Downloading N%" comes from the live Radarr/Sonarr queue when casa has their
+keys, otherwise from Jellyseerr's copy of it. When `status.library_item_id` is
+set, the title can be played: `POST /api/v1/movies/items/<library_item_id>/play`.
+
+## Configuration (casa `.env`)
+
+See `.env.example`, section "movies & tv". Per-person mapping is
+`CASA_MEDIA_PEOPLE=devon:<jellyfin user id>[:<jellyseerr id>],vida:…`; the
+Jellyseerr id is found from the Jellyfin id when omitted.

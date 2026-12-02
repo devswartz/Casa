@@ -1,0 +1,298 @@
+/**
+ * Movies & TV routes. Contract: docs/movies-tv-api.md.
+ *
+ * Every route is behind the `media` surface (the same gate the old media tab
+ * used), and every route acts as the signed-in casa person, never as a
+ * shared account — see src/movies.ts.
+ */
+import type { FastifyInstance, FastifyReply } from 'fastify';
+import type { Principal } from './auth.js';
+import type { Audit } from './audit.js';
+import { verify } from './sign.js';
+import { proxyBytes } from './upstreams.js';
+import { onLan } from './net.js';
+import { IMAGE_TYPES, IMAGE_WIDTHS, Media, MediaError, type PlayRequest, type ProgressReport } from './movies.js';
+
+export interface MoviesDeps {
+  media: Media;
+  audit: Audit;
+  /** routes.ts's surface gate: replies 404/403 itself and returns null. */
+  gate: (req: any, reply: any, surface: string) => Principal | null;
+  signingSecret: string;
+}
+
+const P = '/api/v1/movies';
+
+/** Upstream failures become `{ error, service, reason }`, never an empty list. */
+async function answer(reply: FastifyReply, fn: () => Promise<unknown>): Promise<unknown> {
+  try {
+    return await fn();
+  } catch (e) {
+    if (e instanceof MediaError) return reply.code(e.status).send(e.toJSON());
+    throw e;
+  }
+}
+
+const int = (v: unknown, d: number, min = 0, max = Number.MAX_SAFE_INTEGER) => {
+  const n = Number(v);
+  return Number.isFinite(n) ? Math.min(Math.max(Math.trunc(n), min), max) : d;
+};
+const optInt = (v: unknown): number | undefined =>
+  v === undefined || v === null || v === '' || !Number.isInteger(Number(v)) ? undefined : Number(v);
+
+/** Jellyfin ids are 32 hex characters (dashes optional). Refused early so
+ *  nothing else is ever spliced into an upstream path. */
+const ID = /^[0-9a-f]{32}$|^[0-9a-f-]{36}$/i;
+const badId = (reply: FastifyReply) => reply.code(400).send({ error: 'bad_request', service: 'casa', reason: 'not a Jellyfin item id' });
+
+/** At home or away: the request's address, unless the client says otherwise
+ *  (`network=lan|away`, for the app that knows its Wi-Fi better than we do). */
+function lanFor(req: any, hint: unknown): boolean {
+  if (hint === 'lan') return true;
+  if (hint === 'away') return false;
+  return onLan(req.ip);
+}
+
+export function registerMoviesRoutes(app: FastifyInstance, deps: MoviesDeps): void {
+  const { media, audit, gate } = deps;
+
+  // -------------------------------------------------------------- status ---
+  app.get(`${P}/status`, async (req, reply) => {
+    const p = gate(req, reply, 'media');
+    if (!p) return;
+    const person = media.cfg.people[p.user];
+    let playback_reporting: string | null = null;
+    let reason: string | null = null;
+    if (person && media.jellyfinEnabled()) {
+      try { playback_reporting = await media.reportMode(p.user); } catch (e) { reason = e instanceof MediaError ? e.reason : String(e); }
+    }
+    return {
+      playback_reporting,
+      ...(reason ? { reason } : {}),
+      jellyfin: media.jellyfinEnabled(),
+      jellyseerr: media.seerrEnabled(),
+      downloads: media.cfg.radarrUrl !== '' || media.cfg.sonarrUrl !== '' ? 'arr' : media.seerrEnabled() ? 'jellyseerr' : 'none',
+      mapped: Boolean(person),
+      own_token: Boolean(person?.token),
+      network: onLan(req.ip) ? 'lan' : 'away',
+    };
+  });
+
+  // ------------------------------------------------------------- library ---
+  app.get(`${P}/home`, async (req, reply) => {
+    const p = gate(req, reply, 'media');
+    if (!p) return;
+    return answer(reply, async () => {
+      const [libraries, resume, next_up, latest] = await Promise.all([
+        media.libraries(p.user), media.resume(p.user, 20), media.nextUp(p.user, 20), media.latest(p.user, undefined, 20),
+      ]);
+      return { libraries, resume, next_up, latest };
+    });
+  });
+
+  app.get(`${P}/libraries`, async (req, reply) => {
+    const p = gate(req, reply, 'media');
+    if (!p) return;
+    return answer(reply, async () => ({ libraries: await media.libraries(p.user) }));
+  });
+
+  app.get<{ Querystring: { limit?: string } }>(`${P}/resume`, async (req, reply) => {
+    const p = gate(req, reply, 'media');
+    if (!p) return;
+    return answer(reply, async () => ({ items: await media.resume(p.user, int(req.query.limit, 20, 1, 100)) }));
+  });
+
+  app.get<{ Querystring: { limit?: string; series_id?: string } }>(`${P}/next-up`, async (req, reply) => {
+    const p = gate(req, reply, 'media');
+    if (!p) return;
+    const sid = req.query.series_id;
+    if (sid && !ID.test(sid)) return badId(reply);
+    return answer(reply, async () => ({ items: await media.nextUp(p.user, int(req.query.limit, 20, 1, 100), sid) }));
+  });
+
+  app.get<{ Querystring: { limit?: string; library_id?: string } }>(`${P}/latest`, async (req, reply) => {
+    const p = gate(req, reply, 'media');
+    if (!p) return;
+    const lib = req.query.library_id;
+    if (lib && !ID.test(lib)) return badId(reply);
+    return answer(reply, async () => ({ items: await media.latest(p.user, lib, int(req.query.limit, 20, 1, 100)) }));
+  });
+
+  app.get<{ Params: { id: string }; Querystring: { start?: string; limit?: string; sort?: string; played?: string } }>(
+    `${P}/libraries/:id/items`, async (req, reply) => {
+      const p = gate(req, reply, 'media');
+      if (!p) return;
+      if (!ID.test(req.params.id)) return badId(reply);
+      const played = req.query.played === 'true' ? true : req.query.played === 'false' ? false : undefined;
+      return answer(reply, () => media.libraryItems(p.user, req.params.id, {
+        start: int(req.query.start, 0), limit: int(req.query.limit, 60, 1, 200), sort: req.query.sort, played,
+      }));
+    });
+
+  app.get<{ Querystring: { q?: string; limit?: string } }>(`${P}/search`, async (req, reply) => {
+    const p = gate(req, reply, 'media');
+    if (!p) return;
+    const q = String(req.query.q ?? '').trim().slice(0, 100);
+    if (!q) return reply.code(400).send({ error: 'bad_request', service: 'casa', reason: 'q is required' });
+    return answer(reply, async () => ({ items: await media.search(p.user, q, int(req.query.limit, 30, 1, 100)) }));
+  });
+
+  app.get<{ Params: { id: string } }>(`${P}/items/:id`, async (req, reply) => {
+    const p = gate(req, reply, 'media');
+    if (!p) return;
+    if (!ID.test(req.params.id)) return badId(reply);
+    return answer(reply, () => media.itemDetail(p.user, req.params.id));
+  });
+
+  app.get<{ Params: { id: string } }>(`${P}/series/:id/seasons`, async (req, reply) => {
+    const p = gate(req, reply, 'media');
+    if (!p) return;
+    if (!ID.test(req.params.id)) return badId(reply);
+    return answer(reply, async () => ({ items: await media.seasons(p.user, req.params.id) }));
+  });
+
+  app.get<{ Params: { id: string }; Querystring: { season_id?: string } }>(`${P}/series/:id/episodes`, async (req, reply) => {
+    const p = gate(req, reply, 'media');
+    if (!p) return;
+    const season = req.query.season_id;
+    if (!ID.test(req.params.id) || (season && !ID.test(season))) return badId(reply);
+    return answer(reply, async () => ({ items: await media.episodes(p.user, req.params.id, season) }));
+  });
+
+  /**
+   * Posters and backdrops. Signed (an <img> cannot send a bearer), with the
+   * expiry bucketed to the day and Jellyfin's image tag in the path, so the
+   * URL is stable and the bytes behind it never change: cache forever.
+   */
+  app.get<{ Params: { id: string; type: string; tag: string }; Querystring: { exp?: string; sig?: string; w?: string } }>(
+    '/api/v1/s/movies/img/:id/:type/:tag', async (req, reply) => {
+      const { id, type, tag } = req.params;
+      const path = `/api/v1/s/movies/img/${encodeURIComponent(id)}/${type}/${encodeURIComponent(tag)}`;
+      if (!verify(deps.signingSecret, path, Number(req.query.exp ?? 0), String(req.query.sig ?? ''))) {
+        return reply.code(403).send({ error: 'bad_or_expired_signature' });
+      }
+      if (!ID.test(id) || !IMAGE_TYPES.includes(type) || !/^[0-9a-f]{1,64}$/i.test(tag)) return reply.code(404).send({ error: 'not_found' });
+      const want = int(req.query.w, 480);
+      const w = IMAGE_WIDTHS.find((x) => x >= want) ?? IMAGE_WIDTHS[IMAGE_WIDTHS.length - 1]!;
+      return answer(reply, async () => {
+        let r;
+        try {
+          r = await proxyBytes(media.imageUpstream(id, type, tag, w));
+        } catch (e) {
+          throw new MediaError(502, 'upstream_unreachable', 'jellyfin', `Jellyfin is unreachable (${(e as Error).message})`);
+        }
+        if (r.status >= 400) return reply.code(r.status === 404 ? 404 : 502).header('cache-control', 'no-store').send({ error: 'image_unavailable', service: 'jellyfin', reason: `Jellyfin answered HTTP ${r.status}` });
+        return reply.code(200)
+          .header('content-type', r.contentType)
+          .header('cache-control', 'private, max-age=86400, immutable')
+          .send(r.body);
+      });
+    });
+
+  // ------------------------------------------------------------ playback ---
+  app.post<{ Params: { id: string }; Body: PlayRequest & { network?: string } }>(`${P}/items/:id/play`, async (req, reply) => {
+    const p = gate(req, reply, 'media');
+    if (!p) return;
+    if (!ID.test(req.params.id)) return badId(reply);
+    const b = req.body ?? {};
+    const pr: PlayRequest = {
+      audio_index: optInt(b.audio_index),
+      subtitle_index: optInt(b.subtitle_index),
+      start_sec: b.start_sec !== undefined ? Math.max(0, Number(b.start_sec) || 0) : undefined,
+      media_source_id: typeof b.media_source_id === 'string' && ID.test(b.media_source_id) ? b.media_source_id : undefined,
+      quality: b.quality === 'original' ? 'original' : 'auto',
+    };
+    return answer(reply, async () => {
+      const s = await media.play(p.user, req.params.id, pr, lanFor(req, b.network));
+      audit.log({
+        user: p.user, role: p.role, device: p.device, source: 'ui',
+        method: `POST ${P}/items/:id/play`, target: req.params.id,
+        params: { method: s.method, network: s.network }, decision: 'allow',
+      });
+      return s;
+    });
+  });
+
+  const report = (kind: 'playing' | 'progress' | 'stopped') =>
+    app.post<{ Body: Partial<ProgressReport> }>(`${P}/playback/${kind}`, async (req, reply) => {
+      const p = gate(req, reply, 'media');
+      if (!p) return;
+      const b = req.body ?? {};
+      const item = String(b.item_id ?? '');
+      const session = String(b.play_session_id ?? '');
+      if (!ID.test(item) || !/^[0-9a-zA-Z-]{1,64}$/.test(session) || !Number.isFinite(Number(b.position_sec))) {
+        return reply.code(400).send({ error: 'bad_request', service: 'casa', reason: 'item_id, play_session_id and position_sec are required' });
+      }
+      const r: ProgressReport = {
+        item_id: item,
+        play_session_id: session,
+        media_source_id: typeof b.media_source_id === 'string' && ID.test(b.media_source_id) ? b.media_source_id : undefined,
+        position_sec: Math.max(0, Number(b.position_sec)),
+        paused: Boolean(b.paused),
+        audio_index: optInt(b.audio_index) ?? null,
+        subtitle_index: optInt(b.subtitle_index) ?? null,
+        method: b.method,
+      };
+      return answer(reply, async () => {
+        if (kind === 'playing') return media.reportStart(p.user, r);
+        if (kind === 'progress') return media.reportProgress(p.user, r);
+        return media.reportStopped(p.user, r);
+      });
+    });
+  report('playing');
+  report('progress');
+  report('stopped');
+
+  // ------------------------------------------------------------ discover ---
+  app.get<{ Querystring: { kind?: string; page?: string } }>(`${P}/discover`, async (req, reply) => {
+    const p = gate(req, reply, 'media');
+    if (!p) return;
+    return answer(reply, () => media.discover(p.user, req.query.kind ?? 'trending', int(req.query.page, 1, 1, 500)));
+  });
+
+  app.get<{ Querystring: { q?: string; page?: string } }>(`${P}/discover/search`, async (req, reply) => {
+    const p = gate(req, reply, 'media');
+    if (!p) return;
+    const q = String(req.query.q ?? '').trim().slice(0, 100);
+    if (!q) return reply.code(400).send({ error: 'bad_request', service: 'casa', reason: 'q is required' });
+    return answer(reply, () => media.discoverSearch(p.user, q, int(req.query.page, 1, 1, 500)));
+  });
+
+  app.get<{ Params: { type: string; tmdb: string } }>(`${P}/discover/:type/:tmdb`, async (req, reply) => {
+    const p = gate(req, reply, 'media');
+    if (!p) return;
+    const { type } = req.params;
+    const tmdb = Number(req.params.tmdb);
+    if ((type !== 'movie' && type !== 'tv') || !Number.isInteger(tmdb) || tmdb <= 0) {
+      return reply.code(400).send({ error: 'bad_request', service: 'casa', reason: 'type must be movie or tv, and tmdb a TMDB id' });
+    }
+    return answer(reply, () => media.title(p.user, type, tmdb));
+  });
+
+  app.get<{ Querystring: { take?: string } }>(`${P}/requests`, async (req, reply) => {
+    const p = gate(req, reply, 'media');
+    if (!p) return;
+    return answer(reply, async () => ({ requests: await media.myRequests(p.user, int(req.query.take, 30, 1, 100)) }));
+  });
+
+  app.post<{ Body: { type?: string; tmdb_id?: number; seasons?: number[] | 'all' } }>(`${P}/requests`, async (req, reply) => {
+    const p = gate(req, reply, 'media');
+    if (!p) return;
+    const b = req.body ?? {};
+    const tmdb = Number(b.tmdb_id);
+    const type = b.type;
+    const seasons = Array.isArray(b.seasons) ? b.seasons.map(Number).filter((n) => Number.isInteger(n) && n > 0) : 'all';
+    if ((type !== 'movie' && type !== 'tv') || !Number.isInteger(tmdb) || tmdb <= 0) {
+      return reply.code(400).send({ error: 'bad_request', service: 'casa', reason: 'type (movie|tv) and tmdb_id are required' });
+    }
+    return answer(reply, async () => {
+      const r = await media.request(p.user, type, tmdb, seasons);
+      audit.log({
+        user: p.user, role: p.role, device: p.device, source: 'ui',
+        method: `POST ${P}/requests`, target: `${type}:${tmdb}`,
+        params: { seasons }, decision: 'allow',
+      });
+      return r;
+    });
+  });
+}
