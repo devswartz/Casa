@@ -151,7 +151,7 @@ test('route: refused with the live sessions named (409 sessions_live); force goe
   assert.deepEqual(reqs.at(-1).args, { force: true });
   assert.equal(yes.json().state, 'running');
   assert.equal(yes.json().from, HIST[2].c);
-  assert.match(yes.json().steps[0].text, /started by devon, ending 1 live session/);
+  assert.match(yes.json().steps[0].text, /started by devon, ending 1 idle session/);
   const audited = h.audits.filter((a) => a.method === 'POST /api/v1/claude/runners/:runner/update');
   assert.equal(audited.length, 2);
   assert.deepEqual(audited.map((a) => a.params), [{ update: true, force: false }, { update: true, force: true }]);
@@ -302,4 +302,35 @@ test('page: the confirm names live sessions and offers "Update anyway" (force); 
   // After a 409, the runner's own list.
   const told = updateConfirm(r, OV, [{ sid: SID, title: null, role: 'manager' }]);
   assert.match(told.body, /Live there now: 77777777 \(manager\)\. Updating ends it/);
+});
+
+test('drain: Update anyway on a busy runner is draining; the status names the turns it waits for (casa titles), one line kept current, overdue said; cleared when it moves on', async () => {
+  const h = await setup();
+  const r = await fakeRunner(h.url, { onReq: (f) => (f.op === 'self_update' ? { started: true, id: 'u-d', from: HIST[2].c, ended: 1, draining: [{ sid: SID, status: 'running', role: 'worker', title: null }] } : { ok: true }) });
+  h.store.create({ id: SID, runner: 'ct105', account: 'personal', machine: 'HomeLab', project: 'proj', cwd: '/srv/proj', title: 'Notivelo CI', status: 'running', mode: 'default', model: null, owner: 'devon', created_at: 1, last_activity: 1, fault: null, detail: null, tokens_in: 0, tokens_out: 0, origin: 'casa', api_key_source: null, archived: 0 });
+  const res = await h.post('/api/v1/claude/runners/ct105/update', { force: true });
+  assert.equal(res.statusCode, 202);
+  assert.match(res.json().steps[0].text, /ending 1 idle session; waiting for 1 turn to end/);
+  assert.deepEqual(res.json().draining.sessions, [{ sid: SID, title: 'Notivelo CI', status: 'running', role: 'worker' }]);
+  for (let i = 0; i < 3; i++) r.send({ type: 'update', id: 'u-d', state: 'running', step: 'drain', text: `Draining: waiting for ${SID.slice(0, 8)} (${i})`, waiting: [{ sid: SID, status: 'running', role: 'worker' }], overdue: i === 2, since: 5, from: HIST[2].c });
+  await until(() => h.hub.updates.get('ct105').steps.at(-1).text.endsWith('(2)'));
+  const u = h.hub.overview().runners[0].update;
+  assert.equal(u.steps.filter((s) => s.step === 'drain').length, 1, 'heartbeats replace the drain line');
+  assert.equal(u.draining.overdue, true);
+  assert.equal(u.draining.sessions[0].title, 'Notivelo CI');
+  assert.match(updateStateHtml(u), /Draining: waiting for Notivelo CI.*past the limit; not interrupting/);
+  r.send({ type: 'update', id: 'u-d', state: 'running', step: 'drained', text: 'Every turn has ended', waiting: [], from: HIST[2].c });
+  r.send({ type: 'update', id: 'u-d', state: 'running', step: 'fetch', text: 'Fetching origin/main', from: HIST[2].c });
+  await until(() => h.hub.updates.get('ct105').steps.at(-1).step === 'fetch');
+  assert.equal(h.hub.updates.get('ct105').draining, null);
+  assert.match(updateStateHtml(h.hub.overview().runners[0].update), /Updating… Fetching origin\/main/);
+  r.ws.close();
+});
+
+test('page: draining reads "Draining: waiting for <title>"; the confirm says mid-turn sessions finish first', () => {
+  const u = { state: 'running', from: HIST[3].c, steps: [{ at: 1, step: 'drain', text: 'x' }], draining: { sessions: [{ sid: SID, title: 'Port the build', status: 'running' }], overdue: false, since: 1000 } };
+  assert.match(updateStateHtml(u, 1000 + 5 * 60_000), /<p class="mupd run">Draining: waiting for Port the build · 5m<\/p>/);
+  const ov = { ...OV, sessions: [{ id: SID, runner: 'workpc', status: 'running', title: 'Port the build', role: null, parent_id: null }] };
+  assert.match(updateConfirm(runner(), ov).body, /One is mid-turn: the update waits for it to finish \(never interrupted\)/);
+  assert.doesNotMatch(updateConfirm(runner(), OV, [{ sid: SID, status: 'idle', role: 'session' }]).body, /mid-turn/);
 });

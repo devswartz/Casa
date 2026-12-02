@@ -656,6 +656,12 @@ export interface RunnerUpdate {
   steps: { at: number; step: string; text: string }[];
   error: string | null; rolled_back: boolean | null;
   by: string; force: boolean; started: number; ended: number | null;
+  /**
+   * Draining (runner selfUpdate with force while turns run): the sessions it
+   * still waits for, titled from casa's rows, and whether the wait has passed
+   * the runner's cap (it never interrupts a turn; it keeps waiting). null otherwise.
+   */
+  draining?: { sessions: { sid: string; title: string | null; status: string; role: string }[]; overdue: boolean; since: number | null } | null;
 }
 
 /** The update was refused because sessions are live on that runner: the page lists them and offers Update anyway. */
@@ -1131,8 +1137,9 @@ export class ClaudeHub {
     const now = Date.now();
     const u: RunnerUpdate = {
       id: typeof res.id === 'string' ? res.id : null, state: 'running', from: typeof res.from === 'string' ? res.from : conn.hello.code?.commit ?? null, to: null, commits: null,
-      steps: [{ at: now, step: 'start', text: `Update started by ${o.by}${o.force ? `, ending ${Number(res.ended) || 0} live session${Number(res.ended) === 1 ? '' : 's'}` : ''}` }],
+      steps: [{ at: now, step: 'start', text: `Update started by ${o.by}${o.force ? `, ending ${Number(res.ended) || 0} idle session${Number(res.ended) === 1 ? '' : 's'}` : ''}${Array.isArray(res.draining) && res.draining.length ? `; waiting for ${res.draining.length} turn${res.draining.length === 1 ? '' : 's'} to end` : ''}` }],
       error: null, rolled_back: null, by: o.by, force: o.force, started: now, ended: null,
+      draining: Array.isArray(res.draining) && res.draining.length ? { sessions: this.drainList(res.draining), overdue: false, since: now } : null,
     };
     this.updates.set(runnerId, u);
     this.broadcastOverview();
@@ -1251,7 +1258,13 @@ export class ClaudeHub {
       steps: [], error: null, rolled_back: null, by: 'unknown', force: false, started: Date.now(), ended: null,
     };
     const sha = (x: unknown) => (typeof x === 'string' && /^[0-9a-f]{7,40}$/.test(x) ? x : null);
-    cur.steps.push({ at: Date.now(), step: String(f.step ?? '').slice(0, 20), text: String(f.text ?? '').slice(0, 500) });
+    const step = { at: Date.now(), step: String(f.step ?? '').slice(0, 20), text: String(f.text ?? '').slice(0, 500) };
+    // A drain can last hours with a heartbeat every few minutes: one line, kept current, not forty.
+    if (step.step === 'drain' && cur.steps.at(-1)?.step === 'drain') cur.steps[cur.steps.length - 1] = step;
+    else cur.steps.push(step);
+    cur.draining = step.step === 'drain' && Array.isArray(f.waiting)
+      ? { sessions: this.drainList(f.waiting), overdue: f.overdue === true, since: Number.isFinite(f.since) ? Number(f.since) : cur.draining?.since ?? null }
+      : null;
     if (cur.steps.length > 40) cur.steps.splice(1, cur.steps.length - 40);
     if (f.state === 'done') {
       cur.to = sha(f.to) ?? cur.from;
@@ -1270,6 +1283,15 @@ export class ClaudeHub {
     this.broadcastOverview();
     // Up to date or failed: the same process carries on and stops refusing sends.
     if (cur.state === 'done' || cur.state === 'failed') this.kickQueue(runnerId);
+  }
+
+  /** The runner's waiting list, titled from casa's own rows (the runner knows few titles). */
+  private drainList(list: any[]): { sid: string; title: string | null; status: string; role: string }[] {
+    return list.slice(0, 50).map((l: any) => {
+      const sid = String(l?.sid ?? '');
+      const row = this.store.get(sid);
+      return { sid, title: row?.title ?? (typeof l?.title === 'string' ? l.title : null), status: String(l?.status ?? ''), role: String(l?.role ?? 'session') };
+    });
   }
 
   /** A runner coming back after "restarting" proves (or disproves) the update by the commit its hello names. */
