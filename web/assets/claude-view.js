@@ -742,6 +742,9 @@ export function teamToggle(r, project, ov, form = {}) {
 /** The machines a new session can go to: the online ones, then the sleeping ones that can be woken. */
 export const newRunners = (ov) => [...(ov?.runners || []).filter((r) => r.online && !r.fault), ...(ov?.runners || []).filter(asleep)];
 
+/** New on a sleeping machine: starting is allowed; casa wakes it and holds the first message (src/claude.ts start). */
+export const asleepNewText = (r, ov) => `${esc(machineName(r, ov))} is asleep. Starting wakes it; the chat begins when it is back (no attachments until then).`;
+
 export function newHtml(ov, form = {}) {
   const runners = newRunners(ov);
   if (!runners.length) return `<div class="chead"><button class="back" data-back type="button" aria-label="Back to sessions">${svg('chevron_left')}<span>Sessions</span></button><b>New session</b></div><p class="empty">No runner is online.</p>`;
@@ -749,7 +752,7 @@ export function newHtml(ov, form = {}) {
   const project = form.project && r.projects.some((p) => p.name === form.project) ? form.project : r.projects[0]?.name;
   return `<div class="chead"><button class="back" data-back type="button" aria-label="Back to sessions">${svg('chevron_left')}<span>Sessions</span></button><b>New session</b></div>
     <form class="cform" data-form="new" data-asleep="${asleep(r) ? r.id : ''}">
-      ${asleep(r) ? `<div class="cwarn" data-wakebox>${esc(machineName(r, ov))} is asleep, so a session cannot start there yet. ${wakeButtonHtml(r, `Wake ${machineName(r, ov)} first`)}${wakeResultHtml(r)}${wakeNote(r)}</div>` : ''}
+      ${asleep(r) ? `<div class="cwarn" data-wakebox>${asleepNewText(r, ov)}${wakeResultHtml(r)}${wakeNote(r)}</div>` : ''}
       ${runners.length > 1 ? `<label>Machine<select name="runner">${runners.map((x) => `<option value="${esc(x.id)}"${x.id === r.id ? ' selected' : ''}>${esc(machineName(x, ov))}${x.online ? '' : ' (asleep)'}</option>`).join('')}</select></label>` : `<input type="hidden" name="runner" value="${esc(r.id)}">`}
       <div class="cfl">Project</div>
       <div class="cchips">${r.projects.map((p) => `<label class="cchip"><input type="radio" name="project" value="${esc(p.name)}"${p.name === project ? ' checked' : ''}><span><b>${esc(p.name)}</b><s>${esc(p.path)}</s></span></label>`).join('')}</div>

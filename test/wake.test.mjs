@@ -210,18 +210,18 @@ test('UI: Home says asleep, in the verdict, the Projects rows and the In termina
   assert.doesNotMatch(listHtml(ov(lab, sleeper({}, { wake: null })), ext, NOW), /asleep/);
 });
 
-test('UI: New session offers the sleeping machine with "Wake Home PC first"; an online machine is unchanged', () => {
+test('UI: New session offers the sleeping machine; starting there wakes it (no button to press first); an online machine is unchanged', () => {
   const o = ov(lab, sleeper());
   assert.deepEqual(newRunners(o).map((r) => r.id), ['ct105', 'homepc']);
   const form = { runner: 'homepc' };
   const html = newHtml(o, form);
   assert.match(html, /data-asleep="homepc"/);
-  assert.match(html, /Home PC is asleep/);
-  assert.match(html, /data-wake="homepc"[^>]*>Wake Home PC first</);
+  assert.match(html, /Home PC is asleep\. Starting wakes it; the chat begins when it is back/);
+  assert.doesNotMatch(html, /data-wake=/, 'no Wake-first button: the start wakes it');
   assert.match(html, /<option value="homepc" selected>Home PC \(asleep\)<\/option>/);
   assert.match(newHtml(o, { runner: 'ct105' }), /data-asleep=""/);
   assert.doesNotMatch(newHtml(o, { runner: 'ct105' }), /data-wake=/);
-  // Only a sleeper (nothing online) still opens the page, so the wake can be pressed.
-  assert.match(newHtml(ov(sleeper()), {}), /Wake Home PC first/);
+  // Only a sleeper (nothing online) still opens the page, and can start there.
+  assert.match(newHtml(ov(sleeper()), {}), /Starting wakes it/);
   assert.match(newHtml(ov({ ...sleeper({}, { wake: null }) }), {}), /No runner is online/);
 });

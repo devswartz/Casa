@@ -295,6 +295,8 @@ export class ClaudeStore {
     // Migration: a manager's notify_devon card (claude-needs.ts).
     const sc = new Set((this.db.prepare('PRAGMA table_info(claude_sessions)').all() as { name: string }[]).map((c) => c.name));
     for (const [n, t] of [['notify_text', 'TEXT'], ['notify_at', 'INTEGER'], ['notify_urgent', 'INTEGER NOT NULL DEFAULT 0']]) if (!sc.has(n!)) this.db.exec(`ALTER TABLE claude_sessions ADD COLUMN ${n} ${t}`);
+    // Migration: a held message may be a new session's FIRST message (op 'start'), held for a sleeping machine.
+    if (!new Set((this.db.prepare('PRAGMA table_info(claude_queue)').all() as { name: string }[]).map((c) => c.name)).has('op')) this.db.exec("ALTER TABLE claude_queue ADD COLUMN op TEXT NOT NULL DEFAULT 'send'");
   }
 
   /** Stamps a session (and, for a worker, its top manager) as seen; true when anything changed. */
@@ -446,10 +448,12 @@ export class ClaudeStore {
   }
 
   // ------------------------------------------------- held messages ---
-  enqueue(r: { session_id: string; runner: string; ts: number; by: string; origin: SendFrom; blocks: unknown[] }): number {
-    return Number(this.db.prepare('INSERT INTO claude_queue (session_id, runner, ts, by, origin, blocks) VALUES (?, ?, ?, ?, ?, ?)')
-      .run(r.session_id, r.runner, r.ts, r.by, r.origin, JSON.stringify(r.blocks)).lastInsertRowid);
+  enqueue(r: { session_id: string; runner: string; ts: number; by: string; origin: SendFrom; blocks: unknown[]; op?: QueueOp }): number {
+    return Number(this.db.prepare('INSERT INTO claude_queue (session_id, runner, ts, by, origin, blocks, op) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run(r.session_id, r.runner, r.ts, r.by, r.origin, JSON.stringify(r.blocks), r.op ?? 'send').lastInsertRowid);
   }
+  /** A session whose start is still held (it does not exist on its runner yet). */
+  heldStart(sid: string): boolean { return !!this.db.prepare("SELECT 1 FROM claude_queue WHERE session_id = ? AND op = 'start' AND state IN ('queued', 'sending')").get(sid); }
   /** Held messages still waiting, oldest first (all runners, or one). */
   queued(runner?: string): QueuedMessage[] {
     const rows = (runner
@@ -479,7 +483,9 @@ export class ClaudeStore {
 export type SendFrom = 'devon' | 'agent';
 
 /** A message held for an offline or updating runner (claude_queue). */
-export interface QueuedMessage { id: number; session_id: string; runner: string; ts: number; by: string; origin: SendFrom; blocks: unknown[]; state: string }
+export interface QueuedMessage { id: number; session_id: string; runner: string; ts: number; by: string; origin: SendFrom; blocks: unknown[]; state: string; op: QueueOp }
+/** `start`: a new session's first message, held while its machine sleeps; `send`: a follow-up. */
+export type QueueOp = 'send' | 'start';
 
 /**
  * How long a held message waits for its runner. Past it the message is
@@ -714,6 +720,8 @@ export class ClaudeHub {
   /** Each wakeable machine's latest wake (in memory), and the timers that fail one that never comes back. */
   readonly wakes = new Map<string, RunnerWake>();
   private readonly wakeTimers = new Map<string, NodeJS.Timeout>();
+  /** A wake whose packet request is still in flight: a second one joins it. */
+  private readonly wakeSending = new Map<string, Promise<{ already_online: boolean; wake: RunnerWake | null }>>();
   /** Usage analytics over every transcript the runners scan (src/usage.ts). */
   readonly useStore: UsageStore;
   readonly use: UsageService;
@@ -1129,7 +1137,15 @@ export class ClaudeHub {
    * send the magic packet, then track whether the machine's own runner comes
    * online. Wake works only from sleep, so "did not come back" says so.
    */
-  async wakeRunner(runnerId: string, by: string): Promise<{ already_online: boolean; wake: RunnerWake | null }> {
+  wakeRunner(runnerId: string, by: string): Promise<{ already_online: boolean; wake: RunnerWake | null }> {
+    const cur = this.wakeSending.get(runnerId);
+    if (cur) return cur;
+    const p = this.wakeSend(runnerId, by).finally(() => this.wakeSending.delete(runnerId));
+    this.wakeSending.set(runnerId, p);
+    return p;
+  }
+
+  private async wakeSend(runnerId: string, by: string): Promise<{ already_online: boolean; wake: RunnerWake | null }> {
     if (!this.entries.some((e) => e.id === runnerId)) throw new Error('unknown runner');
     const w = this.wakeEntry(runnerId);
     if (!w) throw new WakeUnavailableError(`${runnerId} has no wake entry; add it to CASA_CLAUDE_WAKE`);
@@ -1153,6 +1169,34 @@ export class ClaudeHub {
     return { already_online: false, wake };
   }
 
+  /**
+   * A message (or a new chat) was queued for a machine that is offline: when
+   * it can be woken, wake it too, through the same path as the button (and
+   * its de-dupe). True when a wake is underway, so the chat can say so; an
+   * attempt that fails says why under the message.
+   */
+  private autoWake(row: SessionRow, by: string): boolean {
+    const w = this.wakeEntry(row.runner);
+    if (!w || this.online(row.runner)) return false;
+    const cur = this.wakes.get(row.runner);
+    if (cur?.state === 'waiting' || this.wakeSending.has(row.runner)) return true;
+    const waker = this.runners.get(w.waker);
+    if (!waker?.hello || waker.ws.readyState !== 1 || !(waker.hello.features ?? []).includes('wake1')) return false;
+    const who = `${by} (auto)`;
+    this.deps.audit?.log({ user: who, role: 'admin', source: 'system', method: 'claude.runner_wake', target: row.runner, params: { auto: true, session: row.id }, decision: 'allow', reason: 'a message was queued for it while it was offline' });
+    this.wakeRunner(row.runner, who).catch((e) => {
+      const machine = this.machineOf(row);
+      this.deps.log(`claude: auto wake of ${row.runner} FAILED: ${(e as Error).message}`);
+      const r = this.store.get(row.id);
+      if (r) this.ingest(r, null, Date.now(), { k: 'note', level: 'error', text: `Could not wake ${machine}: ${(e as Error).message}. The message stays queued until it reconnects.` });
+    });
+    return true;
+  }
+
+  private machineOf(row: SessionRow): string {
+    return this.runners.get(row.runner)?.hello?.machine ?? this.lastHello.get(row.runner)?.machine ?? row.machine ?? row.runner;
+  }
+
   private wakeOnHello(runnerId: string): void {
     const wake = this.wakes.get(runnerId);
     if (wake?.state === 'waiting') this.wakeFinish(runnerId, wake, 'done');
@@ -1168,6 +1212,13 @@ export class ClaudeHub {
     const secs = Math.round((wake.ended - wake.started) / 1000);
     this.deps.log(`claude: wake of ${runnerId} ${state === 'done' ? `done, online after ${secs} s` : 'FAILED: it did not come back'}`);
     this.deps.audit?.log({ user: wake.by, role: 'admin', source: 'system', method: 'claude.runner_wake', target: runnerId, params: { sent: wake.sent, seconds: secs }, decision: state === 'done' ? 'allow' : 'deny', reason: state === 'done' ? `online after ${secs} s` : wake.error!.slice(0, 300) });
+    // Whatever is waiting on it is told plainly, once per chat.
+    if (state === 'failed') {
+      for (const sid of new Set(this.store.queued(runnerId).map((q) => q.session_id))) {
+        const row = this.store.get(sid);
+        if (row) this.ingest(row, null, Date.now(), { k: 'note', level: 'error', text: `${this.machineOf(row)} didn't wake (it may be shut down or hibernating). The message stays queued and delivers if it comes back.` });
+      }
+    }
     this.broadcastOverview();
   }
 
@@ -1292,6 +1343,8 @@ export class ClaudeHub {
     for (const row of this.store.list(1000).filter((r) => r.runner === runnerId && LIVE.includes(r.status))) {
       const l = liveIds.get(row.id);
       const now = Date.now();
+      // Its first message is still held: it has not started there yet.
+      if (!l && this.store.heldStart(row.id)) continue;
       if (!l) {
         const st: Status = row.status === 'idle' ? 'done' : 'lost';
         for (const rid of this.store.pendingRids(row.id)) this.ingest(row, null, now, { k: 'answered', rid, behavior: 'deny', by: 'lost' });
@@ -1676,17 +1729,23 @@ export class ClaudeHub {
     from?: 'devon' | 'handoff' | 'casa';
   }): Promise<SessionRow> {
     const conn = this.runners.get(o.runner);
-    if (!conn?.hello) throw new OfflineError(o.runner);
-    if (conn.hello.fault) throw new Error(`runner ${o.runner} has a preflight fault: ${conn.hello.fault.code}`);
-    const project = conn.hello.projects.find((p) => p.name === o.project);
+    // A sleeping machine that can be woken: Devon's new chat is created now,
+    // its first message HELD (claude_queue op 'start'), and the machine woken;
+    // it starts at the runner's hello like any held message. Checked against
+    // its last hello. Files, Hand off and casa's own starts still need it online.
+    const held = !conn?.hello && !!this.wakeEntry(o.runner) && !(o.files ?? []).length && !o.bare && !o.id && (o.from ?? 'devon') === 'devon';
+    const hello = conn?.hello ?? (held ? this.lastHello.get(o.runner) : undefined);
+    if (!hello) throw new OfflineError(o.runner);
+    if (hello.fault) throw new Error(`runner ${o.runner} has a preflight fault: ${hello.fault.code}`);
+    const project = hello.projects.find((p) => p.name === o.project);
     if (!project) throw new Error(`runner ${o.runner} has no project ${o.project}`);
     const settings = this.store.projectSettings(o.runner, project.name);
     if (o.manager) {
-      if (!(conn.hello.features ?? []).includes('team1')) throw new Error(`runner ${o.runner} is too old for manager mode; update it first`);
+      if (!(hello.features ?? []).includes('team1')) throw new Error(`runner ${o.runner} is too old for manager mode; update it first`);
       const existing = this.store.activeManager(o.runner, project.name);
       if (existing) throw new ManagerExistsError(existing);
     }
-    if (o.bare && !(conn.hello.features ?? []).includes('handoff1')) throw new Error(`runner ${o.runner} is too old for Hand off; update it first`);
+    if (o.bare && !(hello.features ?? []).includes('handoff1')) throw new Error(`runner ${o.runner} is too old for Hand off; update it first`);
     const def = this.defaultModeFor(o.runner);
     const mode: Mode = o.mode && (MODES as readonly string[]).includes(o.mode) ? o.mode : def;
     const id = o.id ?? randomUUID();
@@ -1694,7 +1753,7 @@ export class ClaudeHub {
     const now = Date.now();
     const title = o.title ? String(o.title).slice(0, 120) : titleFrom(o.text);
     this.store.create({
-      id, runner: o.runner, account: conn.entry.account, machine: conn.hello.machine, project: project.name, cwd: project.path,
+      id, runner: o.runner, account: conn?.entry.account ?? this.entries.find((e) => e.id === o.runner)!.account, machine: hello.machine, project: project.name, cwd: project.path,
       title, status: 'starting', mode, model: o.model || null, owner: o.owner, created_at: now, last_activity: now,
       fault: null, detail: null, tokens_in: 0, tokens_out: 0, origin: 'casa', api_key_source: null, archived: o.archived ? 1 : 0,
       kind: o.kind ?? 'session',
@@ -1702,6 +1761,12 @@ export class ClaudeHub {
     });
     if (mode !== def) this.store.update(id, { mode_pinned: 1 });
     if (o.firstEvent) this.ingest(this.store.get(id)!, null, now, o.firstEvent);
+    if (!conn?.hello) {
+      const { blocks, fids } = this.content(id, o.text, o.images ?? [], []);
+      this.ingest(this.store.get(id)!, null, now, { k: 'user', text: o.text, images: fids, files: [], by: o.owner });
+      this.hold(this.store.get(id)!, { session_id: id, runner: o.runner, ts: now, by: o.owner, origin: 'devon', blocks }, 'start');
+      return this.store.get(id)!;
+    }
     try {
       const paths = await this.uploadFiles(o.runner, project.path, o.files ?? []);
       const { blocks, fids } = this.content(id, o.text, o.images ?? [], paths);
@@ -1736,7 +1801,9 @@ export class ClaudeHub {
    * (2026-12-02 03:05:39: a one-second gap between a 1006 drop and the
    * reconnect refused Devon's message, which he never saw arrive.) Files
    * cannot be held — they are uploaded to the runner first — so a message
-   * with files is still refused while offline, visibly.
+   * with files is still refused while offline, visibly. An offline machine
+   * with a wake entry is also woken (autoWake, 2026-12-02: Home PC slept
+   * mid-chat and the message waited until Wake was pressed by hand).
    *
    * `from: 'agent'` (with the agent's name as `by`): a nudge from an agent
    * through the admin API. It is labelled as that agent in the chat and does
@@ -1772,7 +1839,14 @@ export class ClaudeHub {
   }
 
   /** The one way a chat message reaches a runner, live or held. */
-  private async deliver(row: SessionRow, m: { blocks: unknown[]; origin: SendFrom }): Promise<void> {
+  private async deliver(row: SessionRow, m: { blocks: unknown[]; origin: SendFrom; op?: QueueOp }): Promise<void> {
+    if (m.op === 'start') {
+      // A new chat held while its machine slept: started now, as start() would have.
+      if (m.origin === 'devon' && row.role === 'manager' && !row.parent_id) this.owedFrom(row.id, false);
+      const team = this.teamArg(row);
+      await this.request(row.runner, 'start', { sid: row.id, project: row.project, content: m.blocks, model: row.model, mode: row.mode, title: row.title, from: m.origin, ...(team ? { team } : {}) });
+      return;
+    }
     // A turn already running only reads him at its next tool result: text
     // before that was not written to him (armed on the next result/turn).
     const busy = ['running', 'starting', 'waiting'].includes(row.status);
@@ -1782,12 +1856,15 @@ export class ClaudeHub {
     await this.request(row.runner, 'send', { sid: row.id, project: row.project, cwd: row.cwd, mode: row.mode, model: row.model, content: m.blocks, takeover, from: m.origin, ...(team ? { team } : {}) });
   }
 
-  private hold(row: SessionRow, m: { session_id: string; runner: string; ts: number; by: string; origin: SendFrom; blocks: unknown[] }): void {
-    const qid = this.store.enqueue(m);
-    const machine = this.runners.get(row.runner)?.hello?.machine ?? this.lastHello.get(row.runner)?.machine ?? row.machine ?? row.runner;
+  private hold(row: SessionRow, m: { session_id: string; runner: string; ts: number; by: string; origin: SendFrom; blocks: unknown[] }, op: QueueOp = 'send'): void {
+    const qid = this.store.enqueue({ ...m, op });
+    const machine = this.machineOf(row);
     const why = this.online(row.runner) ? `${machine} is updating its runner` : `${machine} is offline`;
-    this.ingest(row, null, Date.now(), { k: 'note', level: 'warn', text: `Queued: delivers when ${machine} reconnects (${why})`, queued: qid });
-    this.deps.log(`claude: held message ${qid} for ${row.id.slice(0, 8)} on ${row.runner} (${why})`);
+    // Offline and wakeable: woken now, so the message does not wait for Devon to notice.
+    const waking = !this.online(row.runner) && this.autoWake(row, m.by);
+    const text = waking ? `Queued: waking ${machine}… ${op === 'start' ? 'The chat starts' : 'It delivers'} when ${machine} is back.` : `Queued: delivers when ${machine} reconnects (${why})`;
+    this.ingest(this.store.get(row.id)!, null, Date.now(), { k: 'note', level: 'warn', text, queued: qid });
+    this.deps.log(`claude: held ${op === 'start' ? 'start' : 'message'} ${qid} for ${row.id.slice(0, 8)} on ${row.runner} (${why}${waking ? '; waking it' : ''})`);
   }
 
   /** Start a delivery pass for `runnerId` unless one is running. */
@@ -1820,6 +1897,7 @@ export class ClaudeHub {
         if (retryableSend(err)) { this.store.queueState(q.id, 'sending', 'queued'); return; }
         this.store.queueState(q.id, 'sending', 'failed', (err as Error).message.slice(0, 500));
         this.ingest(this.store.get(row.id)!, null, Date.now(), { k: 'note', level: 'error', text: `Not delivered (queued message): ${(err as Error).message}` });
+        if (q.op === 'start') this.ingest(this.store.get(row.id)!, null, Date.now(), { k: 'status', status: 'error', detail: (err as Error).message });
       }
     }
   }
@@ -1835,6 +1913,7 @@ export class ClaudeHub {
       const row = this.store.get(q.session_id);
       const machine = this.lastHello.get(q.runner)?.machine ?? row?.machine ?? q.runner;
       if (row) this.ingest(row, null, now, { k: 'note', level: 'error', text: `Not delivered: ${machine} was not back within ${Math.round(ttl / 60_000)} min, so the message queued at ${new Date(q.ts).toISOString().slice(11, 16)} UTC expired. Send it again if it still matters.`, expired: q.id });
+      if (row && q.op === 'start') this.ingest(this.store.get(row.id)!, null, now, { k: 'status', status: 'error', detail: `${machine} was not back, so this chat never started` });
       this.deps.log(`claude: held message ${q.id} for ${q.session_id.slice(0, 8)} EXPIRED (${q.runner} offline)`);
     }
     return n;

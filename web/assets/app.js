@@ -1958,7 +1958,7 @@ function claudePaintLog() {
   CL.follow?.changed(); // follows only while the reader is at the bottom
 }
 
-/** The machine chosen in New, when it is asleep: nothing can start there until it is woken. */
+/** The machine chosen in New, when it is asleep: starting wakes it and holds the first message (no attachments). */
 const claudeNewAsleep = () => $('view-claude')?.querySelector('form[data-form="new"]')?.dataset.asleep || '';
 
 function claudePaintComposer() {
@@ -1984,7 +1984,7 @@ function claudePaintComposer_(c) {
   const opts = {
     online: isNew ? !claudeNewAsleep() : ext ? ext.online : CL.online,
     // A casa session's message is held while its machine is offline (src/claude.ts send).
-    queue: !isNew && !ext && !CL.session?.parent_id,
+    queue: isNew || (!ext && !CL.session?.parent_id),
     status: isNew || ext ? 'idle' : CL.session?.status,
     lock: ext?.lock || (!isNew && CL.session?.kind === 'handoff_writer' ? 'A handoff writer: read-only. Its card shows how the hand off went.' : null),
   };
@@ -2152,7 +2152,6 @@ async function claudeSend(compactFirst, input = null) {
     }
     if (CL.route === 'claude/new') {
       const form = $('view-claude').querySelector('form[data-form="new"]');
-      if (form.dataset.asleep) { banner(`Not started: ${machineName((CL.ov?.runners || []).find((x) => x.id === form.dataset.asleep) || {}, CL.ov) || 'that machine'} is asleep. Wake it first.`); return false; }
       const fd = new FormData(form);
       const body = { runner: fd.get('runner'), project: fd.get('project'), model: fd.get('model') || null, mode: fd.get('mode'), text, images, files, manager: fd.get('manager') === 'on' };
       const r = await post('/api/v1/claude/sessions', body);
@@ -2590,7 +2589,8 @@ function claudeWakePaint() {
   // It came online (or the form's choice changed): the page is rebuilt for an online machine.
   if (!r || r.online) { renderClaude(CL.route); return; }
   const box = form.querySelector('[data-wakebox]');
-  if (box) box.innerHTML = `${machineName(r, CL.ov)} is asleep, so a session cannot start there yet. ${wakeButtonHtml(r, `Wake ${machineName(r, CL.ov)} first`)}${wakeResultHtml(r)}`;
+  // (Same words as claude-view.js asleepNewText; not imported, so a cached claude-view.js cannot break this page.)
+  if (box) box.innerHTML = `${esc(machineName(r, CL.ov))} is asleep. Starting wakes it; the chat begins when it is back (no attachments until then).${wakeResultHtml(r)}`;
 }
 // "Waking… 12 s" counts up between overviews.
 setInterval(() => { if (S.view === 'claude' && !document.hidden && (CL.ov?.runners || []).some((r) => r.wake?.state === 'waiting')) claudeWakePaint(); }, 1000);
