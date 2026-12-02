@@ -241,9 +241,23 @@ hello lists it, so either side can deploy first):
 - The `account` event carries `name`, the account the session actually runs on
   at every launch and resume. casa moves the session's row to that account and
   notes the change on the session.
-- casa's `send` to a manager ends any `wait_for_workers` in flight at once
-  (result `message_from_devon`). An interrupted wait (the MCP call's abort
-  signal) removes its own waiter and timer, and only its own.
+- `start` and `send` carry `from` (`devon`, `handoff`, `casa`). A top
+  manager that gets Devon's words owes him a reply: until it writes text, a
+  PreToolUse hook refuses EVERY tool call it makes ("Devon wrote to you and has
+  had no reply. Write your reply to him now, as plain text, then continue.").
+  A hook, because canUseTool is never consulted under bypassPermissions
+  (verified against CLI 2.1.333 on 2026-12-01: the hook fired for an MCP tool
+  and for `Read`, its deny won, and canUseTool was never called). Text the
+  model wrote before it could have read him (mid-turn, before the next tool
+  result) does not count. Sub-managers and workers are never gated. Without
+  `from` (an older casa), everything but a slash command counts as his.
+- There is no blocking wait. `wait_for_workers` returns a snapshot at once; a
+  manager ends its turn after delegating and is woken by `[team]` messages
+  (reports landing within 1.5 s of each other are one message). A manager
+  closed after being idle is resumed by the wake; a retired one never is.
+- `notify_devon {text, urgent?}` (top manager only) puts a `notify` event on
+  its stream; casa pushes it and shows a Needs-you card until Devon opens the
+  chat.
 
 Hand off (`handoff1`, still protocol v1; casa's `src/handoff.ts` drives it):
 the runner always lists `handoff1` in its hello, and casa lists it in `welcome`.
@@ -278,9 +292,10 @@ git in `src/worktree.mjs`).
 - **Manager:** built-in tools limited to `Read`, `Grep`, `Glob`,
   `AskUserQuestion` (the SDK `tools` option); its approvals stay on the phone.
   Orchestration tools on the in-process casa MCP server: `start_worker`,
-  `list_workers`, `message_worker`, `wait_for_workers`, `get_result`,
-  `stop_worker`, `merge_worker`, `compact_self`, `rotate_self` (top manager
-  only; it calls `Team.handOver()`, which asks casa to run the Hand off procedure.
+  `list_workers`, `message_worker`, `wait_for_workers` (a snapshot; it never
+  blocks), `get_result`, `stop_worker`, `merge_worker`, `compact_self`,
+  `notify_devon` and `rotate_self` (both top manager
+  only; `rotate_self` calls `Team.handOver()`, which asks casa to run the Hand off procedure.
   The team then moves with `Team.transfer()`). Its system prompt carries "ask before deploy" and the
   project's light/standard/heavy model tiers.
 - **Workers** run in `bypassPermissions`. The billing guards are unchanged

@@ -431,7 +431,7 @@ export class Handoffs {
     const team = this.hub.teamArg(row);
     try {
       await this.hub.request(row.runner, 'send', {
-        sid: row.id, cwd: row.cwd, mode: row.mode, model: row.model, content: [{ type: 'text', text }], takeover: false,
+        sid: row.id, cwd: row.cwd, mode: row.mode, model: row.model, content: [{ type: 'text', text }], takeover: false, from: 'handoff',
         ...(team ? { team } : {}), ...(row.kind === 'handoff_writer' ? { bare: true } : {}),
       });
     } catch (err) {
@@ -563,7 +563,7 @@ export class Handoffs {
         const wait = this.nextTurn(writerId, this.t.turnMs, 'the handoff writer');
         writer = await this.hub.start({
           id: writerId, runner: src.runner, project: srcProject.name, text: prompt, model: light, mode: 'default', owner: o.by,
-          title: `Handoff writer: ${title}`.slice(0, 120), kind: 'handoff_writer', archived: true, bare: true,
+          title: `Handoff writer: ${title}`.slice(0, 120), kind: 'handoff_writer', archived: true, bare: true, from: 'handoff',
           firstEvent: { k: 'note', text: `Writing a handoff for the terminal session “${title}” (${src.id.slice(0, 8)} on ${srcMachine}).` },
         });
         steps[1]!.state = 'run';
@@ -719,7 +719,7 @@ export class Handoffs {
         fresh = await this.hub.start({
           id: newId, runner: target.runner, project: target.project, text: prompt, owner: h.by ?? 'devon',
           model: target.model ?? (target.runner === c.srcRunner ? c.model : null), mode: (target.runner === c.srcRunner ? c.mode : 'default') as any,
-          title: c.oldTitle,
+          title: c.oldTitle, from: 'handoff',
         });
       }
     } catch (err) {

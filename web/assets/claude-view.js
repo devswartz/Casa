@@ -12,7 +12,7 @@
 import { svg } from './icons.js?v=25';
 import { esc } from './parts.js?v=25';
 import { accountUsageCardsHtml, machinesDotsHtml } from './usage-view.js?v=25';
-import { activityLine, projectRowHtml, teamEventHtml, teamToolLine, teamsOf } from './team-view.js?v=25';
+import { activityLine, idleCrewLine, projectRowHtml, teamEventHtml, teamToolLine, teamsOf } from './team-view.js?v=25';
 import { agoShort, needsHtml } from './needs-view.js?v=25';
 import { terminalsModel } from './terminals-view.js?v=25';
 import { handoffCardHtml } from './handoff-view.js?v=25';
@@ -743,7 +743,8 @@ const HEAD_WORD = { starting: 'Starting', running: 'Working', waiting: 'Needs yo
 export function sessionHeadHtml(s, ov, online) {
   const [, cls] = STATUS[s.status] || [s.status, 'idle'];
   const acct = s.account || runnerOf(ov, s.runner)?.account;
-  const line = [HEAD_WORD[s.status] || s.status, machineOf(ov, s.runner, s.machine), s.parent_id ? `${s.project} team` : acct ? accountLabel(acct) : ''].filter(Boolean).map(esc).join(' · ');
+  const crew = s.role === 'manager' && !s.parent_id ? (ov?.sessions || []).filter((x) => x.parent_id && x.root_id === s.id) : [];
+  const line = [idleCrewLine(s, crew) || HEAD_WORD[s.status] || s.status, machineOf(ov, s.runner, s.machine), s.parent_id ? `${s.project} team` : acct ? accountLabel(acct) : ''].filter(Boolean).map(esc).join(' · ');
   return `<div class="chead"><button class="back" data-back type="button" aria-label="Back to sessions">${svg('chevron_left')}</button>
       <span class="chead-t"><b${s.parent_id ? '' : ' data-rename'}>${esc(s.title)}</b><s><i class="cst ${cls}"></i>${line}${online ? '' : ' · <em class="coff">Offline</em>'}</s></span>
       ${s.parent_id ? '' : '<button class="cmore" data-ssheet type="button" aria-label="Session options" aria-haspopup="dialog">\u22ef</button>'}</div>

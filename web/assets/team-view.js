@@ -223,6 +223,19 @@ export function crewBarHtml(members) {
  * to Devon: a question, a fault, workers running, a finished team, ready.
  * `manager.activity` (a latest line from the runner) wins over the guess.
  */
+/**
+ * A manager whose OWN turn has ended while its workers still run: "Idle · 2
+ * workers running", never "Working" (2026-12-02: managers end their turn
+ * after delegating and are woken by reports, so this is the normal state).
+ * null when the manager itself is busy, or nothing is running.
+ */
+export function idleCrewLine(manager, members = []) {
+  if (!manager || manager.role !== 'manager' || manager.parent_id) return null;
+  if (['running', 'starting', 'waiting'].includes(manager.status)) return null;
+  const n = members.filter((m) => stateOf(m) === 'working').length;
+  return n ? `Idle · ${n} worker${n === 1 ? '' : 's'} running` : null;
+}
+
 export function activityLine(manager, members = []) {
   const c = summarize(members);
   const live = members.filter((m) => stateOf(m) === 'working');
@@ -231,6 +244,8 @@ export function activityLine(manager, members = []) {
   if (manager.activity) return [String(manager.activity), live.length || ['running', 'starting'].includes(manager.status) ? 'run' : ''];
   if (c.waiting) return [`${c.waiting} worker${c.waiting === 1 ? '' : 's'} waiting on the manager`, 'wait'];
   if (c.failed) return [`${c.failed} worker${c.failed === 1 ? '' : 's'} failed`, 'bad'];
+  const idle = idleCrewLine(manager, members);
+  if (idle) return [idle, 'run'];
   if (live.length) return [`${live[0].title}${live.length > 1 ? ` and ${live.length - 1} more` : ''}`, 'run'];
   if (['running', 'starting'].includes(manager.status)) return ['Working', 'run'];
   if (c.done) return [`Team finished: ${c.done} worker${c.done === 1 ? '' : 's'} done`, 'ok'];
@@ -247,7 +262,8 @@ export function projectRowHtml({ manager, members = [] }, { where = '', when = '
   // Only the current crew: the row must not grow with every worker a project ever ran.
   const crew = currentCrew(members, manager.seen_at ?? Date.now() - CREW_RECENT_MS);
   const [line, tone] = activityLine(manager, crew);
-  const working = tone === 'run';
+  // Its workers run, but the manager itself is idle: the line says so, the badge does not claim "Working".
+  const working = tone === 'run' && !idleCrewLine(manager, crew);
   const state = tone === 'wait' ? 'Needs you' : tone === 'bad' ? 'Fault' : working ? 'Working' : '';
   const dot = tone || 'idle';
   return `<button class="prow ${tone}" type="button" data-sid="${esc(manager.id)}" style="--h:${hueOf(manager.project || name)}">

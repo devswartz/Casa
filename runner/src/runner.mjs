@@ -30,8 +30,8 @@ import { EXIT_UPDATED, UpdateRefused } from './update.mjs';
  *
  * `retire1`: ops `stop_manager` (stop a top manager, its active workers, and
  * mark the team retired so nothing resumes it) and `unretire`; the `account`
- * event names the account a session runs on (`name`); and a message from casa
- * ends the manager's in-flight wait_for_workers at once.
+ * event names the account a session runs on (`name`). (A message from casa
+ * once ended an in-flight wait_for_workers; there is no blocking wait now.)
  *
  * `update1` (only when an Updater is wired in, src/update.mjs): op
  * `self_update {force?}` and ephemeral `update` progress frames; the hello's
@@ -136,6 +136,7 @@ export class Runner {
       account: this.c.account, machine: this.c.machine,
       log: this.log,
       wakeDebounceMs: this.o.wakeDebounceMs,
+      gateSettleMs: this.o.gateSettleMs,
     });
   }
 
@@ -412,6 +413,8 @@ export class Runner {
         if (a.bare) this.bare.add(a.sid);
         const s = this.newSession({ sid: a.sid, cwd: p.path, mode: t ? MANAGER_MODE : a.mode, model: a.model, title: a.title, resume: false, extras: a.bare ? WRITER_EXTRAS : undefined });
         s.push(a.content);
+        // Devon's first message: he is owed a reply before any tool call.
+        if (t && fromDevon(a)) this.team.userArrived(a.sid, { busy: false });
         const node = t ? this.team.get(a.sid) : null;
         return { cwd: p.path, ...(node ? { team: { repo: !!node.repo, branch: node.branch } } : {}) };
       }
@@ -420,6 +423,8 @@ export class Runner {
         const t = this.teamArg(a);
         let s = this.live(a.sid);
         const resumed = !s;
+        // Mid-turn, the model only sees this at its next tool result.
+        const busy = !!s && !s.closed && ['running', 'starting', 'waiting'].includes(s.status);
         if (!s) {
           // Resume. casa passes what it knows; the runner re-checks the cwd.
           if (this.fault) throw new Error(`runner preflight fault: ${this.fault.code}`);
@@ -434,9 +439,10 @@ export class Runner {
         // A setting Devon changed while the manager was busy rides his next message.
         const note = this.team?.takeNotices(a.sid);
         s.push(note ? [{ type: 'text', text: note }, ...(typeof a.content === 'string' ? [{ type: 'text', text: a.content }] : a.content)] : a.content);
-        // Devon outranks a wait: the CLI only attaches his message at the next
-        // tool-result boundary, so end the manager's wait_for_workers now.
-        this.team?.userArrived(a.sid);
+        // Devon is owed a reply: until the manager writes text, every tool
+        // call it makes is refused (team.mjs gate). Not for casa's own
+        // prompts (the Hand off procedure, /compact).
+        if (fromDevon(a)) this.team?.userArrived(a.sid, { busy });
         return { resumed };
       }
       case 'worker_account': {
@@ -654,4 +660,14 @@ export class Runner {
     const [cls] = classify([{ sessionId: id, lastModified: last }], reg, new Set());
     return cls;
   }
+}
+
+/**
+ * Whether a start/send carries Devon's own words. casa marks every request
+ * (`from`: 'devon', 'handoff', 'casa'); an older casa marks none, and then
+ * only a slash command (its /compact) is taken as not his.
+ */
+export function fromDevon(a) {
+  if (a?.from != null) return a.from === 'devon';
+  return !(typeof a?.content === 'string' && a.content.startsWith('/'));
 }

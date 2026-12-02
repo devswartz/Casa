@@ -10,6 +10,8 @@
  *   approval   a tool the manager wants to use (pending, answerable)
  *   fault      a session stopped by a fault or an error, until Devon has seen it
  *   team       a manager whose workers have all finished, until Devon has seen it
+ *   notify     a manager's notify_devon (something Devon must DO), until he
+ *              opens that chat; it does not go stale, he has to act on it
  *
  * Pending items come from claude_pending (the same rows the chat's approval
  * card reads) and are answered through the existing
@@ -23,7 +25,7 @@ import type Database from 'better-sqlite3';
 import { hiddenProjects } from './claude-archive.js';
 import { TEAM_ACTIVE, teamSummary, type SessionRow } from './claude.js';
 
-export type NeedKind = 'question' | 'plan' | 'approval' | 'fault' | 'team';
+export type NeedKind = 'question' | 'plan' | 'approval' | 'notify' | 'fault' | 'team';
 
 export interface NeedAsk {
   tool: string;
@@ -45,11 +47,13 @@ export interface Need {
   /** Present for question, plan and approval: what the Answer button posts for. */
   rid?: string;
   ask?: NeedAsk;
+  /** notify only: the manager marked it urgent. */
+  urgent?: boolean;
 }
 
 /** Fault and team-finished cards drop off after this long even if never opened. */
 export const NEEDS_STALE_MS = 24 * 3_600_000;
-const KIND_ORDER: Record<NeedKind, number> = { question: 0, plan: 0, approval: 0, fault: 1, team: 2 };
+const KIND_ORDER: Record<NeedKind, number> = { question: 0, plan: 0, approval: 0, notify: 0, fault: 1, team: 2 };
 
 const clip = (v: unknown, n: number): string => {
   const s = String(v ?? '').replace(/\s+/g, ' ').trim();
@@ -120,6 +124,12 @@ export function needsView(db: Database.Database, now = Date.now()): Need[] {
     for (const p of pendQ.all(row.id) as { body: string; ts: number }[]) {
       const n = pendingNeed(row, parse(p.body) ?? {}, p.ts);
       if (n) out.push(n);
+    }
+    if (row.notify_at && row.notify_at > seen && row.notify_text) {
+      out.push({
+        id: `notify:${row.id}:${row.notify_at}`, kind: 'notify', sid: row.id, runner: row.runner, machine: row.machine, project: row.project, title: row.title,
+        at: row.notify_at, headline: clip(row.notify_text, 160), body: row.notify_text.length > 160 ? clip(row.notify_text, 600) : '', urgent: !!row.notify_urgent,
+      });
     }
     const fresh = row.last_activity > seen && now - row.last_activity < NEEDS_STALE_MS;
     if (!fresh) continue;

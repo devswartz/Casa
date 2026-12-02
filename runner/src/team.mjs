@@ -40,9 +40,24 @@ export const TEAM_DEFAULTS = Object.freeze({
   // Input-token equivalents: input 1, cache write 1.25, cache read 0.1, output 5
   // (API list-price RATIOS, used as a relative weight only, never as money).
   budgetUnits: 4_000_000,
-  waitDefaultSec: 300,
-  waitMaxSec: 1800,
 });
+
+/**
+ * What a top manager is told when it tries ANY tool while Devon is owed a
+ * reply (the PreToolUse gate, Team.gate). Devon, 2026-12-02: a manager read his
+ * message and went straight into start_worker and a 50-minute wait, then told
+ * its workers he had "been asked" when it had never written a word to him.
+ */
+export const REPLY_FIRST = 'Devon wrote to you and has had no reply. Write your reply to him now, as plain text, then continue.';
+
+/**
+ * How long the gate gives the runner's message loop to catch up with text the
+ * model already wrote. The CLI sends the assistant text before the hook
+ * callback, but the runner consumes messages on its own loop (uploads, events),
+ * so the callback can land first; without this a reply that is already on its
+ * way would be refused and the model asked to say it twice.
+ */
+export const GATE_SETTLE_MS = 1500;
 
 /** What a manager may use itself. Everything hands-on is delegated. */
 export const MANAGER_BUILTINS = Object.freeze(['Read', 'Grep', 'Glob', 'AskUserQuestion']);
@@ -73,9 +88,11 @@ export const DEFAULT_MODELS = Object.freeze({ light: 'haiku', standard: 'sonnet'
 /** States: which hold a scope lock, and which are running right now. */
 export const ACTIVE = new Set(['working', 'asking']);
 const RELEASED = new Set(['merged', 'stopped', 'rotated']);
-const SETTLED = new Set(['done', 'blocked', 'failed', 'stopped', 'merged', 'lost', 'rotated']);
 
 export const CACHE_WARM_MS = 60 * 60_000;
+
+/** Reports landing within this long of each other reach an idle manager as ONE "[team]" message. */
+export const WAKE_DEBOUNCE_MS = 1500;
 
 // ------------------------------------------------------------- scopes ---
 
@@ -132,10 +149,11 @@ export function managerPrompt(n, o) {
     'The runner refuses a worker whose paths overlap an active one. Run independent work in parallel.',
     'Workers never talk to Devon. Their questions come to you as "[team]" messages; answer with message_worker (pass decision allow/deny for a tool approval).',
     sub
-      ? 'Worker reports and questions reach you by themselves as "[team]" messages once your turn is over, so after delegating you may simply end your turn.'
-      : 'Worker reports and questions reach you by themselves as "[team]" messages once your turn is over, so after delegating you may reply to Devon in a line and end your turn.',
-    'Waiting is a choice, not the default: call wait_for_workers only when the very next step depends on a worker that should finish soon. When a worker reports, use get_result, review, then merge_worker into ' + (sub ? `your branch ${n.branch}` : 'the project\'s main branch') + '.',
-    sub ? '' : 'A message from Devon outranks everything: as soon as one appears, reply to him in one or two lines before any further tool call. Never start a new wait after reading his message without answering it. (A wait_for_workers that returns "message_from_devon" was ended by his message.)',
+      ? 'After delegating, END YOUR TURN. Worker reports and questions reach you by themselves as "[team]" messages, which start your next turn.'
+      : 'After delegating, reply to Devon in a line and END YOUR TURN. Worker reports and questions reach you by themselves as "[team]" messages, which start your next turn; Devon\'s messages reach you at once while you are idle.',
+    'There is no blocking wait: wait_for_workers returns a snapshot at once and never waits. Do not poll it in a loop; end your turn instead. When a worker reports, use get_result, review, then merge_worker into ' + (sub ? `your branch ${n.branch}` : 'the project\'s main branch') + '.',
+    sub ? '' : 'A message from Devon outranks everything: as soon as one appears, reply to him in one or two lines before any further tool call. Until you have written text to him, every tool call is refused.',
+    sub ? '' : 'Whenever Devon must DO something (press a button, plug a cable, approve, decide), call notify_devon: it reaches his phone even when he is not looking at this chat. Never tell a worker that Devon has been asked unless you called notify_devon or he said so himself.',
     'A refused merge names the conflicting files: start a worker to resolve them, or have the worker rebase.',
     `Models: choose per task and give model_reason. Light "${m.light}": search, reading, mechanical edits, running tests or deploys from clear instructions.`,
     `Standard "${m.standard}": ordinary implementation. Heavy "${m.heavy}": hard design, subtle debugging, anything where a wrong answer is expensive.`,
@@ -192,8 +210,7 @@ export class Team {
     this.nodes = new Map();       // sid -> node (plain data, persisted)
     this.asks = new Map();        // qid -> { qid, sid, tool, input, text, resolve, kind, at }
     this.inbox = new Map();       // manager sid -> [item]
-    this.waiters = new Map();     // manager sid -> { check, resolve, timer }
-    this.devonOwed = new Map();   // manager sid -> when Devon wrote, until the manager writes text back
+    this.devonOwed = new Map();   // top manager sid -> { at, armed }: Devon wrote; cleared by the manager's text (replied)
     this.wakeTimers = new Map();
     this.timers = new Map();      // worker sid -> time-budget timer
     this.notices = new Map();     // manager sid -> [text]  (setting changes, delivered on its next input)
@@ -350,12 +367,22 @@ export class Team {
       // on the phone path (RunnerSession.asks, answered only by casa).
       routeAsk: n.parent ? (name, input, opts) => this.routeAsk(n, name, input, opts) : null,
       observe: (m) => this.observe(n, m),
+      // The reply-first gate: ONLY the top manager, the one Devon talks to.
+      // Sub-managers and workers never talk to him and are never gated.
+      preToolUse: isMgr && !n.parent ? (input, opts) => this.gate(n.sid, input, opts) : null,
       hidesShowUser: !!n.parent,
     };
   }
 
   /** Every SDK message of a team session passes here (usage, context, turn ends). */
   observe(n, m) {
+    // Devon's mid-turn message reaches the model at the next tool result (the
+    // CLI attaches it there) or as the next turn. Text written before that was
+    // written without having read him, so only text after it answers him.
+    if ((m?.type === 'user' && !m.parent_tool_use_id) || m?.type === 'result') {
+      const d = this.devonOwed.get(n.sid);
+      if (d) d.armed = true;
+    }
     if (m?.type === 'assistant' && !m.parent_tool_use_id) {
       const text = (m.message?.content ?? []).filter((b) => b.type === 'text').map((b) => b.text).join('\n').trim();
       if (text) n.lastText = clipText(text, 4000);
@@ -440,15 +467,17 @@ export class Team {
     this.kick(n.parent);
   }
 
-  /** Wake whatever is waiting on a manager: a wait_for_workers call, or its idle session. */
+  /**
+   * A manager has news: deliver it as a "[team]" message once it is idle
+   * (debounced, so reports landing together are one message). There is no
+   * blocking wait to resolve any more (fix B): a busy manager gets it when
+   * its turn ends (turnEnded kicks again).
+   */
   kick(msid) {
     if (this.get(msid)?.retired) return; // archived: nothing resumes it (retire())
-    const w = this.waiters.get(msid);
-    if (w && w.check()) { this.waiters.delete(msid); clearTimeout(w.timer); w.resolve('ready'); return; }
-    if (w) return; // it is waiting for something more specific; the updates ride its result
     if (!(this.inbox.get(msid) ?? []).length) return;
     clearTimeout(this.wakeTimers.get(msid));
-    const t = setTimeout(() => { this.wakeTimers.delete(msid); this.wake(msid); }, this.o.wakeDebounceMs ?? 1500);
+    const t = setTimeout(() => { this.wakeTimers.delete(msid); this.wake(msid); }, this.o.wakeDebounceMs ?? WAKE_DEBOUNCE_MS);
     t.unref?.();
     this.wakeTimers.set(msid, t);
   }
@@ -544,8 +573,7 @@ export class Team {
       if (r?.stopped) stopped += 1;
     }
     for (const c of this.subtree(sid)) this.o.live(c.sid)?.close('closed');
-    const w = this.waiters.get(sid);
-    if (w) { this.waiters.delete(sid); clearTimeout(w.timer); w.resolve('retired'); }
+    this.devonOwed.delete(sid);
     clearTimeout(this.wakeTimers.get(sid));
     this.wakeTimers.delete(sid);
     this.inbox.delete(sid);
@@ -569,27 +597,51 @@ export class Team {
   }
 
   /**
-   * A message from Devon reached manager `sid` (the runner's `send` op): any
-   * wait_for_workers in flight returns now with 'message_from_devon', so the
-   * CLI attaches his message at that tool-result boundary instead of after
-   * the wait (up to waitMaxSec later).
+   * A message from Devon reached top manager `sid` (the runner's `start` and
+   * `send` ops). He is owed a reply until the manager writes text (replied());
+   * until then the PreToolUse gate refuses every tool call (gate()).
+   * `busy`: a turn was running when it arrived, so the model only sees it at
+   * the next tool result; text before that does not count (observe arms it).
+   * Returns whether a debt was recorded (never for a worker or sub-manager).
    */
-  userArrived(sid) {
-    // He is owed a reply until the manager writes text (replied()); until then
-    // wait_for_workers refuses (2026-12-01: a manager told "reply first" went
-    // straight back into an hour-long wait without a word, twice).
-    if (!this.devonOwed) this.devonOwed = new Map();
-    if (this.get(sid) && !this.get(sid).parent) this.devonOwed.set(sid, this.now());
-    const w = this.waiters.get(sid);
-    if (!w) return false;
-    this.waiters.delete(sid);
-    clearTimeout(w.timer);
-    w.resolve('message_from_devon');
+  userArrived(sid, { busy = false } = {}) {
+    const n = this.get(sid);
+    if (!n || n.parent || n.role !== 'manager') return false;
+    const had = this.devonOwed.get(sid);
+    // A second message while the first is still unanswered keeps the older
+    // debt (and its arming): one reply answers both.
+    this.devonOwed.set(sid, { at: had?.at ?? this.now(), armed: had ? had.armed && !busy : !busy });
     return true;
   }
 
-  /** The manager wrote text: whatever Devon was owed has been answered. */
-  replied(sid) { this.devonOwed?.delete(sid); }
+  /** The manager wrote text: whatever Devon was owed has been answered, if it could have read him. */
+  replied(sid) {
+    const d = this.devonOwed.get(sid);
+    if (d?.armed) this.devonOwed.delete(sid);
+  }
+
+  /**
+   * The reply-first gate, a PreToolUse hook on the top manager's session.
+   * A hook, not canUseTool: under bypassPermissions (MANAGER_MODE) the CLI
+   * never asks canUseTool, but PreToolUse hooks run for every tool call in
+   * every permission mode, and a hook's deny beats the mode.
+   */
+  async gate(sid, input = {}, { signal } = {}) {
+    const allow = { continue: true };
+    if (!this.devonOwed.has(sid)) return allow;
+    // Give the runner's message loop a moment to see text already on its way.
+    const t0 = this.now();
+    for (let waited = 0; waited < (this.o.gateSettleMs ?? GATE_SETTLE_MS) && this.devonOwed.has(sid); waited += 25) {
+      if (signal?.aborted) break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    if (!this.devonOwed.has(sid)) return allow;
+    this.o.emit(sid, { k: 'note', level: 'warn', text: `Refused ${String(input?.tool_name ?? 'a tool call')}: Devon has not had a reply yet` });
+    this.log?.(`gate: refused ${input?.tool_name} for ${sid.slice(0, 8)} (owed since ${new Date(this.devonOwed.get(sid)?.at ?? t0).toISOString()})`);
+    return {
+      hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: REPLY_FIRST },
+    };
+  }
 
   releaseAsks(n, message) {
     for (const a of this.asksOf(n.sid)) {
@@ -804,8 +856,7 @@ export class Team {
     this.inbox.set(sid, [...(this.inbox.get(sid) ?? []), ...this.drain(old.sid)]);
     for (const t of this.notices.get(old.sid) ?? []) this.notice(sid, t);
     this.notices.delete(old.sid);
-    const w = this.waiters.get(old.sid);
-    if (w) { clearTimeout(w.timer); this.waiters.delete(old.sid); w.resolve('handed off'); }
+    this.devonOwed.delete(old.sid);
     old.state = 'rotated';
     old.next = sid;
     old.detail = `handed off to ${sid.slice(0, 8)}`;
@@ -916,46 +967,23 @@ export class Team {
           return updates({ delivered: true, resumed: !s || s.closed });
         }),
       ),
-      sdk.tool('wait_for_workers', 'Block until workers need you: "any" returns when one finishes, fails or asks; "all" when every one has settled or asks. Returns their states and any updates.',
-        { ids: z.array(z.string()).optional().describe('Default: all your active workers'), mode: z.enum(['any', 'all']).optional(), timeout_sec: z.number().optional() },
-        wrap(async ({ ids, mode = 'any', timeout_sec }, { signal } = {}) => {
-          // Default: every worker that is running, or whose news has not been read yet.
+      // Fix B (2026-12-02): this never blocks. A blocking wait held Devon's
+      // messages behind it for up to 30 minutes (the CLI only attaches them
+      // at a tool-result boundary). The manager ends its turn instead and is
+      // woken by "[team]" messages (kick -> wake).
+      sdk.tool('wait_for_workers', 'A snapshot of your workers, returned AT ONCE: it never waits. Their states, which are still running, and any updates (reports, questions) not yet delivered. To wait for workers, END YOUR TURN: their reports reach you as "[team]" messages.',
+        { ids: z.array(z.string()).optional().describe('Default: all your active workers, and any with unread news'), mode: z.enum(['any', 'all']).optional().describe('Ignored (kept for older prompts)'), timeout_sec: z.number().optional().describe('Ignored: this never waits') },
+        wrap(async ({ ids }) => {
           const unread = new Set((this.inbox.get(n.sid) ?? []).map((i) => i.sid));
           const targets = ids?.length ? ids.map(pick) : this.children(n.sid).filter((c) => ACTIVE.has(c.state) || unread.has(c.sid));
-          if (!targets.length) return updates({ workers: [], note: 'no active workers' });
-          if (this.devonOwed?.has(n.sid)) {
-            return updates({ result: 'reply_first', devon: 'Devon wrote to you and has had no reply. Write your reply to him now, as plain text in this turn (one or two lines is enough), then call wait_for_workers again if you still need to. This wait did not start.', workers: targets.map((t) => this.describe(t)) });
-          }
-          const set = new Set(targets.map((t) => t.sid));
-          const pending = () => (this.inbox.get(n.sid) ?? []).filter((i) => set.has(i.sid));
-          const check = () => mode === 'all'
-            ? targets.every((t) => SETTLED.has(t.state) || t.state === 'asking')
-            : pending().length > 0 || targets.some((t) => SETTLED.has(t.state) || t.state === 'asking');
-          let why = 'ready';
-          if (signal?.aborted) why = 'interrupted';
-          else if (!check()) {
-            const secs = clampNum(timeout_sec, 5, this.L.waitMaxSec, this.L.waitDefaultSec);
-            why = await new Promise((resolve) => {
-              // Only ever removes ITS OWN entry: a stale timer or an interrupt
-              // must not delete a newer wait (or leave kick() thinking one is live).
-              const entry = { check, resolve: null, timer: null };
-              const onAbort = () => entry.resolve('interrupted');
-              entry.resolve = (r) => {
-                if (this.waiters.get(n.sid) === entry) this.waiters.delete(n.sid);
-                clearTimeout(entry.timer);
-                signal?.removeEventListener?.('abort', onAbort);
-                resolve(r);
-              };
-              const prev = this.waiters.get(n.sid);
-              if (prev) prev.resolve('replaced');
-              entry.timer = setTimeout(() => entry.resolve('timeout'), secs * 1000);
-              entry.timer.unref?.();
-              signal?.addEventListener?.('abort', onAbort, { once: true });
-              this.waiters.set(n.sid, entry);
-            });
-          }
-          const devon = why === 'message_from_devon' ? { devon: 'Devon has sent you a message. Reply to him in one or two lines before any other tool call.' } : {};
-          return updates({ result: why, ...devon, workers: targets.map((t) => this.describe(t)) });
+          if (!targets.length) return updates({ result: 'snapshot', workers: [], running: 0, note: 'no active workers' });
+          const running = targets.filter((t) => t.state === 'working').length;
+          const devon = this.devonOwed.has(n.sid) ? { devon: 'Devon wrote to you and has had no reply. Write your reply to him now, as plain text.' } : {};
+          return updates({
+            result: 'snapshot', ...devon, running,
+            next: running ? 'Workers are still running. End your turn now (one line to Devon if he is waiting): their reports reach you as [team] messages.' : 'Every listed worker has settled.',
+            workers: targets.map((t) => this.describe(t)),
+          });
         }),
       ),
       sdk.tool('get_result', 'A worker\'s structured report, plus its commits and changed files.',
@@ -995,6 +1023,19 @@ export class Team {
       ),
     ];
     if (!n.parent) {
+      tools.push(sdk.tool('notify_devon', 'Reach Devon on his phone: a push notification and a Needs-you card that stays until he opens this chat. Use it whenever Devon must DO something (press a button, plug a cable, approve, decide). Plain text in the chat only reaches him if he is looking.',
+        {
+          text: z.string().describe('What Devon must do or know, in one or two short sentences'),
+          urgent: z.boolean().optional().describe('true when something is blocked or broken until he acts'),
+        },
+        wrap(async ({ text, urgent }) => {
+          const t = String(text ?? '').replace(/\s+/g, ' ').trim();
+          if (!t) throw new Error('text is required');
+          // casa (src/claude.ts) turns this event into the push and the card.
+          this.o.emit(n.sid, { k: 'notify', text: clipText(t, 1000), urgent: urgent === true });
+          return 'Sent to Devon\'s phone, with a Needs-you card that stays until he opens this chat.';
+        }),
+      ));
       tools.push(sdk.tool('rotate_self', 'Hand off to a fresh manager session (your workers carry over), to keep context small. casa runs its Hand off procedure: when this turn ends it asks you to finish up, then to write the handoff from its template, then to check it. End your turn right after calling this.',
         { handoff: z.string().optional().describe('Optional: a note on why, or (older casa only) the complete handoff') },
         wrap(async ({ handoff }) => {
@@ -1041,8 +1082,6 @@ export class Team {
   stopAll() {
     for (const t of this.timers.values()) clearTimeout(t);
     for (const t of this.wakeTimers.values()) clearTimeout(t);
-    for (const w of this.waiters.values()) { clearTimeout(w.timer); w.resolve('shutdown'); }
-    this.waiters.clear();
   }
 }
 

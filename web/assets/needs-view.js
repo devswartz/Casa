@@ -8,7 +8,8 @@
  * Data: overview.needs[] (src/claude-needs.ts). Answers go to the existing
  * POST /api/v1/claude/sessions/:id/answer, the same body the chat card posts.
  *
- * Colours: amber = waiting on Devon (question, plan, approval), red = a fault,
+ * Colours: amber = waiting on Devon (question, plan, approval, a manager's
+ * notify_devon), red = a fault or an urgent notify_devon,
  * green = a team finished. The terracotta button is Claude's own action
  * (Answer / Approve), as everywhere on the page.
  *
@@ -22,7 +23,7 @@ import { esc } from './parts.js?v=25';
 
 const KIND = {
   question: ['Question', 'wait'], plan: ['Plan to approve', 'wait'], approval: ['Approval', 'wait'],
-  fault: ['Fault', 'bad'], team: ['Done', 'done'],
+  fault: ['Fault', 'bad'], team: ['Done', 'done'], notify: ['Needs you', 'wait'],
 };
 
 export const needsCount = (ov) => (Array.isArray(ov?.needs) ? ov.needs.length : 0);
@@ -70,7 +71,7 @@ function formHtml(n) {
 
 /** One card. Approvals have no hidden form: Allow and Deny are right on it. */
 export function needHtml(n, now = Date.now()) {
-  const [label, tone] = KIND[n.kind] || [n.kind, 'wait'];
+  const [label, tone] = n.kind === 'notify' && n.urgent ? ['Urgent', 'bad'] : KIND[n.kind] || [n.kind, 'wait'];
   const open = OPEN.has(n.id);
   const answerable = n.kind === 'question' || n.kind === 'plan';
   let acts;

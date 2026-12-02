@@ -66,7 +66,7 @@ export function systemAppend(account, machine) {
  * @param {string} o.machine
  * @param {object} [o.extras]   a team session's additions (src/team.mjs extrasFor):
  *        { tools, allowedTools, builtins, disallowedTools, systemAppend, keepBase,
- *          routeAsk, observe, hidesShowUser }
+ *          routeAsk, observe, preToolUse, hidesShowUser }
  */
 export class RunnerSession {
   constructor(o) {
@@ -182,6 +182,12 @@ export class RunnerSession {
       ...(x?.builtins ? { tools: x.builtins } : {}),
       ...(x?.disallowedTools?.length ? { disallowedTools: x.disallowedTools } : {}),
       systemPrompt: { type: 'preset', preset: 'claude_code', append },
+      // A top manager's reply-first gate (team.mjs Team.gate). A PreToolUse
+      // hook because canUseTool is never consulted under bypassPermissions;
+      // hooks run before the permission mode is applied, and a deny wins.
+      // (Not onFailure 'block': on a CLI without it the whole query would
+      // fail at startup. The gate does not throw.)
+      ...(x?.preToolUse ? { hooks: { PreToolUse: [{ hooks: [(input, _id, opts) => x.preToolUse(input, opts)] }] } } : {}),
       ...(this.o.resume ? { resume: this.sid } : { sessionId: this.sid, ...(this.o.title ? { title: this.o.title } : {}) }),
     };
   }

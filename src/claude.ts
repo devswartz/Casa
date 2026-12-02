@@ -137,9 +137,18 @@ export interface SessionRow {
   title_custom?: number;
   /** When Devon last focused this session (claude-needs.ts); fault and team-finished cards are unseen until then. */
   seen_at?: number | null;
+  /** A top manager's latest notify_devon (runner team.mjs): a Needs-you card until Devon opens the chat (seen_at). */
+  notify_text?: string | null; notify_at?: number | null; notify_urgent?: number;
 }
 
 export type TeamRole = 'manager' | 'worker' | 'deploy';
+
+/** A push body: one line, at most this long (APNs shows about two lines on a lock screen). */
+export const PUSH_BODY_MAX = 180;
+export function pushClip(v: unknown, n = PUSH_BODY_MAX): string {
+  const t = String(v ?? '').replace(/\s+/g, ' ').trim();
+  return t.length > n ? `${t.slice(0, n - 1)}…` : t;
+}
 /** Worker states that are still running, and those that hold work for a merge. */
 export const TEAM_ACTIVE = ['working', 'asking'] as const;
 export const DEFAULT_MODELS = { light: 'haiku', standard: 'sonnet', heavy: 'opus' } as const;
@@ -243,6 +252,9 @@ export class ClaudeStore {
     migrateArchive(this.db);
     // Migration: when Devon last looked at a session (the Needs-you cards).
     if (!new Set((this.db.prepare('PRAGMA table_info(claude_sessions)').all() as { name: string }[]).map((c) => c.name)).has('seen_at')) this.db.exec('ALTER TABLE claude_sessions ADD COLUMN seen_at INTEGER');
+    // Migration: a manager's notify_devon card (claude-needs.ts).
+    const sc = new Set((this.db.prepare('PRAGMA table_info(claude_sessions)').all() as { name: string }[]).map((c) => c.name));
+    for (const [n, t] of [['notify_text', 'TEXT'], ['notify_at', 'INTEGER'], ['notify_urgent', 'INTEGER NOT NULL DEFAULT 0']]) if (!sc.has(n!)) this.db.exec(`ALTER TABLE claude_sessions ADD COLUMN ${n} ${t}`);
   }
 
   /** Stamps a session (and, for a worker, its top manager) as seen; true when anything changed. */
@@ -595,6 +607,10 @@ export class ClaudeHub {
   readonly rejected: { at: number; claimed: string | null; reason: string; ip: string }[] = [];
   readonly phones = new Set<Phone>();
   readonly pushStats = { sent: 0, failed: 0, pruned: 0, last_error: null as string | null };
+  /** Top managers Devon is owed a reply by (owedFrom); `armed` once the model can have read him. */
+  private readonly owed = new Map<string, { at: number; armed: boolean }>();
+  /** Top managers whose reply was pushed this turn: their "finished" push is not sent too. */
+  private readonly replyPushed = new Set<string>();
   private lastHello = new Map<string, RunnerHello & { seen: number }>();
   /** Latest usage per ACCOUNT (a runner may have several). Survives the runner going offline. */
   readonly usage = new Map<string, Usage>();
@@ -1135,6 +1151,8 @@ export class ClaudeHub {
     const k = e.k;
     let notify: 'waiting' | 'done' | 'error' | 'fault' | null = null;
     let accountNote: Record<string, unknown> | null = null;
+    let phone: { title: string; body: string } | null = null;
+    const topManager = row.role === 'manager' && !row.parent_id;
     if (k === 'status') {
       patch.status = String(e.status) as Status;
       patch.detail = (e.detail as string) ?? null;
@@ -1185,6 +1203,8 @@ export class ClaudeHub {
       patch.tokens_in = row.tokens_in + (u.input ?? 0) + (u.cache_read ?? 0) + (u.cache_write ?? 0);
       patch.tokens_out = row.tokens_out + (u.output ?? 0);
       if (!this.store.pendingRids(row.id).length) notify = e.subtype === 'success' ? 'done' : 'error';
+      const o = this.owed.get(row.id);
+      if (o) o.armed = true; // a turn ended: whatever comes next was written after reading him
       // The Hand off procedure's own turns, and the writer's, are not "Claude finished".
       if (row.kind === 'handoff_writer' || this.handoff.busy(row.id)) notify = null;
     } else if (k === 'ask') {
@@ -1208,12 +1228,41 @@ export class ClaudeHub {
       patch.team_wait = Math.max(0, row.team_wait - 1);
     } else if (k === 'answered') {
       this.store.dropPending(row.id, String(e.rid));
+    } else if (k === 'user' && topManager) {
+      // A new message: the next reply may push again.
+      this.replyPushed.delete(row.id);
+    } else if (k === 'result' && !e.parent) {
+      // The model has read Devon's message by now (it is attached at a tool
+      // result, or it starts the next turn): text from here on answers him.
+      const o = this.owed.get(row.id);
+      if (o) o.armed = true;
+    } else if (k === 'text' && topManager && !e.parent && String(e.text ?? '').trim()) {
+      // The manager's FIRST words after Devon wrote: on his phone, unless he
+      // is looking at this chat. One reply, one push (the rest of the turn,
+      // and its "finished" push, stay quiet).
+      const o = this.owed.get(row.id);
+      if (o?.armed) {
+        this.owed.delete(row.id);
+        if (!this.watching(row.id)) {
+          phone = { title: row.title, body: pushClip(e.text, PUSH_BODY_MAX) };
+          this.replyPushed.add(row.id);
+        }
+      }
+    } else if (k === 'notify' && topManager) {
+      // notify_devon: a push, and a Needs-you card until he opens this chat.
+      patch.notify_text = String(e.text ?? '').slice(0, 1000);
+      patch.notify_at = ts;
+      patch.notify_urgent = e.urgent === true ? 1 : 0;
+      if (!this.watching(row.id)) phone = { title: e.urgent === true ? `Urgent: ${row.title}` : `${row.title} needs you`, body: pushClip(e.text, PUSH_BODY_MAX) };
     }
+    if (notify === 'done' && topManager && this.replyPushed.has(row.id)) { notify = null; this.replyPushed.delete(row.id); }
     this.store.update(row.id, patch);
     const fresh = this.store.get(row.id)!;
     this.handoff?.onEvent(fresh, e);
     this.fanOut(fresh, seq, ts, e);
     if (notify) void this.notify(fresh, notify, e);
+    if (phone) void this.pushAll(fresh, phone.title, phone.body);
+    if (k === 'notify' && topManager) this.broadcastOverview(); // the Needs-you card
     if (accountNote) { this.ingest(fresh, null, ts, accountNote); this.broadcastOverview(); }
     return seq;
   }
@@ -1339,7 +1388,7 @@ export class ClaudeHub {
       batch = this.store.team(row.id).length > 0;
     }
     // Devon is looking at this session right now: the page already shows it.
-    for (const p of this.phones) if (p.focus === row.id && p.visible && p.ws.readyState === 1) return;
+    if (this.watching(row.id)) return;
     const title = why === 'waiting' ? 'Claude is waiting for you' : why === 'done' ? (batch ? 'Your team finished' : 'Claude finished')
       : why === 'fault' ? 'Claude session stopped (billing guard)' : 'Claude session stopped';
     let body = row.title;
@@ -1352,6 +1401,31 @@ export class ClaudeHub {
     } else if (why === 'fault' || why === 'error') {
       body = `${row.title} — ${String(row.fault ?? row.detail ?? 'see the session').slice(0, 120)}`;
     }
+    await this.pushAll(row, title, body);
+  }
+
+  /**
+   * Devon wrote to top manager `sid`: its first text after he could have read
+   * it is pushed to his phone (ingest). A second message while the first is
+   * unanswered keeps the older debt.
+   */
+  owedFrom(sid: string, busy: boolean): void {
+    const had = this.owed.get(sid);
+    this.owed.set(sid, { at: had?.at ?? Date.now(), armed: had ? had.armed && !busy : !busy });
+    this.replyPushed.delete(sid);
+  }
+
+  /** Devon has this session open on a visible page right now. */
+  watching(sid: string): boolean {
+    for (const p of this.phones) if (p.focus === sid && p.visible && p.ws.readyState === 1) return true;
+    return false;
+  }
+
+  /** One push to each of the owner's devices; a dead token is pruned, any other failure stays visible. */
+  async pushAll(row: SessionRow, title: string, body: string): Promise<void> {
+    const push = this.deps.push;
+    if (!push?.configured()) return;
+    if (row.parent_id) return; // workers never reach Devon
     const payload = { aps: { alert: { title, body }, sound: 'default', 'thread-id': `claude-${row.id}` }, casa_url: `casa://claude/${row.id}` };
     for (const token of push.devicesFor(row.owner)) {
       try {
@@ -1422,6 +1496,8 @@ export class ClaudeHub {
   async start(o: {
     runner: string; project: string; text: string; images?: ImageIn[]; files?: FileIn[]; model?: string | null; mode?: Mode; owner: string; manager?: boolean;
     id?: string; title?: string; kind?: SessionRow['kind']; archived?: boolean; bare?: boolean; firstEvent?: Record<string, unknown>;
+    /** Whose words `text` is: Devon's (the default), or the Hand off procedure's. Only Devon is owed a reply. */
+    from?: 'devon' | 'handoff' | 'casa';
   }): Promise<SessionRow> {
     const conn = this.runners.get(o.runner);
     if (!conn?.hello) throw new OfflineError(o.runner);
@@ -1454,8 +1530,10 @@ export class ClaudeHub {
       const paths = await this.uploadFiles(o.runner, project.path, o.files ?? []);
       const { blocks, fids } = this.content(id, o.text, o.images ?? [], paths);
       this.ingest(this.store.get(id)!, null, now, { k: 'user', text: o.text, images: fids, files: paths, by: o.owner });
+      const from = o.from ?? 'devon';
+      if (o.manager && from === 'devon') this.owedFrom(id, false);
       const team = this.teamArg(this.store.get(id)!);
-      await this.request(o.runner, 'start', { sid: id, project: project.name, content: blocks, model: o.model || null, mode, title, ...(team ? { team } : {}), ...(o.bare ? { bare: true } : {}) });
+      await this.request(o.runner, 'start', { sid: id, project: project.name, content: blocks, model: o.model || null, mode, title, from, ...(team ? { team } : {}), ...(o.bare ? { bare: true } : {}) });
     } catch (err) {
       this.ingest(this.store.get(id)!, null, Date.now(), { k: 'status', status: 'error', detail: (err as Error).message });
       throw err;
@@ -1489,11 +1567,15 @@ export class ClaudeHub {
     if (!this.online(row.runner)) throw new OfflineError(row.runner);
     const paths = await this.uploadFiles(row.runner, row.cwd, o.files ?? []);
     const { blocks, fids } = this.content(row.id, o.text, o.images ?? [], paths);
+    // A turn already running only reads him at its next tool result: text
+    // before that was not written to him (armed on the next result/turn).
+    const busy = ['running', 'starting', 'waiting'].includes(row.status);
     this.ingest(row, null, Date.now(), { k: 'user', text: o.text, images: fids, files: paths, by: o.by });
+    if (row.role === 'manager' && !row.parent_id) this.owedFrom(row.id, busy);
     const takeover = row.origin === 'takeover' && !this.store.events(row.id).some((x) => x.e.k === 'init');
     try {
       const team = this.teamArg(row);
-      await this.request(row.runner, 'send', { sid: row.id, cwd: row.cwd, mode: row.mode, model: row.model, content: blocks, takeover, ...(team ? { team } : {}) });
+      await this.request(row.runner, 'send', { sid: row.id, cwd: row.cwd, mode: row.mode, model: row.model, content: blocks, takeover, from: 'devon', ...(team ? { team } : {}) });
     } catch (err) {
       this.ingest(this.store.get(row.id)!, null, Date.now(), { k: 'note', level: 'error', text: `Not delivered: ${(err as Error).message}` });
       throw err;
@@ -1537,7 +1619,7 @@ export class ClaudeHub {
     this.ingest(row, null, Date.now(), { k: 'user', text: '/compact', by, command: true });
     try {
       const team = this.teamArg(row);
-      await this.request(row.runner, 'send', { sid: row.id, cwd: row.cwd, mode: row.mode, model: row.model, content: '/compact', takeover: false, ...(team ? { team } : {}) });
+      await this.request(row.runner, 'send', { sid: row.id, cwd: row.cwd, mode: row.mode, model: row.model, content: '/compact', takeover: false, from: 'casa', ...(team ? { team } : {}) });
     } catch (err) {
       this.ingest(this.store.get(row.id)!, null, Date.now(), { k: 'note', level: 'error', text: `Compact not delivered: ${(err as Error).message}` });
       throw err;

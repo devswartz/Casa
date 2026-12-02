@@ -12,10 +12,10 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Runner, gitEnv } from '../src/runner.mjs';
+import { Runner, fromDevon, gitEnv } from '../src/runner.mjs';
 import { parseConfig } from '../src/config.mjs';
 import {
-  MANAGER_BUILTINS, Team, WORKER_DISALLOWED, managerPrompt, normScope, overlaps, unitsOf, within, workerPrompt,
+  MANAGER_BUILTINS, Team, WAKE_DEBOUNCE_MS, WORKER_DISALLOWED, managerPrompt, normScope, overlaps, unitsOf, within, workerPrompt,
 } from '../src/team.mjs';
 import { isForbidden } from '../src/safety.mjs';
 import { GIT_ENV, git, makeRepo } from './git-repo.mjs';
@@ -92,7 +92,7 @@ async function* teamScript(msg, options) {
   yield { type: 'result', subtype: 'success', num_turns: 1 };
 }
 
-function setup({ limits = {}, sdkOpts = {}, parentEnv = null, features = ['scan1', 'team1'] } = {}) {
+function setup({ limits = {}, sdkOpts = {}, parentEnv = null, features = ['scan1', 'team1'], runnerOpts = {} } = {}) {
   const { base, repo } = makeRepo();
   const config = parseConfig(JSON.stringify({
     runner: 'testrun', account: 'personal', machine: 'TEST', casa: 'wss://example.invalid/api/v1/claude/runner',
@@ -102,7 +102,7 @@ function setup({ limits = {}, sdkOpts = {}, parentEnv = null, features = ['scan1
   const sdk = fakeSdk({ script: teamScript, ...sdkOpts });
   const link = fakeLink();
   const r = new Runner({
-    config, sdk, z: fakeZ, link, readToken: () => TOKEN, log: () => {}, wakeDebounceMs: 5,
+    config, sdk, z: fakeZ, link, readToken: () => TOKEN, log: () => {}, wakeDebounceMs: 5, gateSettleMs: 50, ...runnerOpts,
     parentEnv: parentEnv ?? { PATH: process.env.PATH, HOME: tmpdir() },
   });
   link.emit('ready', { type: 'welcome', features });
@@ -129,7 +129,13 @@ function setup({ limits = {}, sdkOpts = {}, parentEnv = null, features = ['scan1
     await until(() => r.live(MGR)?.status === 'idle', 4000, 'manager idle');
     return res;
   };
-  return { base, repo, r, sdk, link, req, call, optsOf, events, startManager, team: () => r.team };
+  // What the old blocking wait_for_workers was used for in these tests: until
+  // the named workers (default: every worker in the team) are no longer working.
+  const settle = async (sids = null, ms = 4000) => {
+    const list = () => (sids ?? [...r.team.nodes.values()].filter((n) => n.parent).map((n) => n.sid)).map((x) => r.team.get(x));
+    await until(() => list().every((n) => n && n.state !== 'working'), ms, 'workers to settle');
+  };
+  return { base, repo, r, sdk, link, req, call, optsOf, events, startManager, settle, team: () => r.team };
 }
 
 // ---------------------------------------------------------------- scopes ---
@@ -185,7 +191,7 @@ test('a manager session: read-only built-ins, the team tools, its prompt, phone 
   const o = h.optsOf(MGR);
   assert.deepEqual(o.tools, [...MANAGER_BUILTINS]);
   assert.ok(!o.tools.includes('Bash') && !o.tools.includes('Edit') && !o.tools.includes('Write'));
-  for (const t of ['start_worker', 'list_workers', 'message_worker', 'wait_for_workers', 'get_result', 'stop_worker', 'merge_worker', 'compact_self', 'rotate_self']) {
+  for (const t of ['start_worker', 'list_workers', 'message_worker', 'wait_for_workers', 'get_result', 'stop_worker', 'merge_worker', 'compact_self', 'rotate_self', 'notify_devon']) {
     assert.ok(o.allowedTools.includes(`mcp__casa__${t}`), t);
   }
   assert.ok(o.allowedTools.includes('mcp__casa__show_user'), 'the top manager can still show Devon things');
@@ -230,8 +236,10 @@ test('two workers on separate files edit and commit in their own worktrees; the 
 
   // (The test's manager is idle between tool calls, so an early report may
   // already have woken it; name both workers.)
+  await h.settle([w1.data.sid, w2.data.sid]);
   const wait = await h.call(MGR, 'wait_for_workers', { ids: [w1.data.id, w2.data.id], mode: 'all', timeout_sec: 5 });
-  assert.equal(wait.data.result, 'ready');
+  assert.equal(wait.data.result, 'snapshot');
+  assert.equal(wait.data.running, 0);
   assert.deepEqual(wait.data.workers.map((w) => w.state).sort(), ['done', 'done']);
 
   const g1 = await h.call(MGR, 'get_result', { id: w1.data.id });
@@ -270,7 +278,7 @@ test('scope lock: an overlapping worker is REFUSED with the holder named; free a
   const fine = await h.call(MGR, 'start_worker', { task: 'write b.txt BBB', scope: { paths: ['b.txt'] } });
   assert.equal(fine.error, null);
 
-  await h.call(MGR, 'wait_for_workers', { mode: 'all', timeout_sec: 5 });
+  await h.settle();
   // Done but unmerged still holds the lock: its branch carries those paths.
   assert.match((await h.call(MGR, 'start_worker', { task: 'x', scope: { paths: ['src'] } })).error, /scope lock/);
   assert.equal((await h.call(MGR, 'merge_worker', { id: w1.data.id })).data.merged, true);
@@ -343,7 +351,7 @@ test('a worker\'s question reaches its MANAGER, never the phone; message_worker 
 
   const ans = await h.call(MGR, 'message_worker', { id: w.data.id, text: 'Blue' });
   assert.equal(ans.error, null);
-  await h.call(MGR, 'wait_for_workers', { ids: [w.data.id], timeout_sec: 5 });
+  await h.settle([w.data.sid]);
   const g = await h.call(MGR, 'get_result', { id: w.data.id });
   assert.match(g.data.report.summary, /"Which colour\?":"Blue"/);
   assert.deepEqual(h.events(w.data.sid, 'wanswer').map((e) => [e.by, e.text]), [['manager', 'Blue']]);
@@ -354,11 +362,12 @@ test('ask_manager blocks the worker until its manager answers', async () => {
   const h = setup();
   await h.startManager();
   const w = await h.call(MGR, 'start_worker', { task: 'askm', scope: { paths: ['d'] } });
+  await h.settle([w.data.sid]);
   const wait = await h.call(MGR, 'wait_for_workers', { timeout_sec: 5 });
   assert.equal(wait.data.workers[0].state, 'asking');
   assert.match(wait.data.workers[0].question, /May I delete tmp/);
   await h.call(MGR, 'message_worker', { id: w.data.id, text: 'yes, only tmp/' });
-  await h.call(MGR, 'wait_for_workers', { ids: [w.data.id], timeout_sec: 5 });
+  await h.settle([w.data.sid]);
   assert.match((await h.call(MGR, 'get_result', { id: w.data.id })).data.report.summary, /Your manager answered: yes, only tmp\//);
   h.r.live(MGR)?.close();
 });
@@ -398,11 +407,11 @@ test('merge_worker REFUSES on conflict, names the file, leaves main alone and ke
   const h = setup();
   await h.startManager();
   const w1 = await h.call(MGR, 'start_worker', { task: 'write a.txt from-one', scope: { paths: ['a.txt'] } });
-  await h.call(MGR, 'wait_for_workers', { timeout_sec: 5 });
+  await h.settle();
   assert.equal((await h.call(MGR, 'merge_worker', { id: w1.data.id })).data.merged, true);
   // A second worker branched BEFORE that merge would conflict; simulate with a commit on main.
   const w2 = await h.call(MGR, 'start_worker', { task: 'write a.txt from-two', scope: { paths: ['a.txt'] } });
-  await h.call(MGR, 'wait_for_workers', { timeout_sec: 5 });
+  await h.settle();
   writeFileSync(join(h.repo, 'a.txt'), 'main moved on\n');
   git(h.repo, 'commit', '-qam', 'main moved');
   const head = git(h.repo, 'rev-parse', 'HEAD');
@@ -434,7 +443,7 @@ test('stop: the worktree goes, a branch with commits stays; Devon\'s Stop reache
   const h = setup();
   await h.startManager();
   const w = await h.call(MGR, 'start_worker', { task: 'write a.txt kept', scope: { paths: ['a.txt'] } });
-  await h.call(MGR, 'wait_for_workers', { timeout_sec: 5 });
+  await h.settle();
   const s = await h.call(MGR, 'stop_worker', { id: w.data.id });
   assert.equal(s.data.stopped, true);
   assert.equal(existsSync(w.data.worktree), false);
@@ -575,7 +584,7 @@ test('list_workers reports context, cache, usage and the caps; compact_self queu
   const h = setup();
   await h.startManager();
   const w = await h.call(MGR, 'start_worker', { task: 'write a.txt x', scope: { paths: ['a.txt'] }, model: 'haiku', model_reason: 'cheap' });
-  await h.call(MGR, 'wait_for_workers', { timeout_sec: 5 });
+  await h.settle();
   const l = await h.call(MGR, 'list_workers');
   assert.equal(l.data.self.context_tokens, 1110);
   assert.deepEqual(l.data.caps, { max_active: 6, active: 0, max_depth: 2 });
@@ -651,78 +660,349 @@ test('gitEnv carries no secrets', () => {
   assert.deepEqual(Object.keys(e).sort(), ['GIT_TERMINAL_PROMPT', 'HOME', 'PATH']);
 });
 
-// ------------------------------------------- Devon outranks a wait (fix A) ---
-test('the manager prompt: Devon outranks everything, and waiting is a choice; a sub-manager is not told about Devon', () => {
+// ------------------------------- the 2026-12-02 TV-box incident, replayed ---
+//
+// Session 19309b3b, seq 262-321: Devon wrote at 02:01; the manager started a
+// worker and called wait_for_workers(3000 s) without a word. He wrote again at
+// 02:08; the wait ended ("message_from_devon"), and the manager went straight
+// back into start_worker and another 3000 s wait. It told its workers he had
+// "been asked to look at the TV" (he had not), and its first words to him came
+// at 02:28, after another agent intervened.
+//
+// `cli()` below does what Claude Code does before every tool call: PreToolUse
+// hooks first, in every permission mode, and canUseTool only when the mode
+// asks (never under bypassPermissions, the manager's mode).
+
+async function cli(options, name, input) {
+  for (const m of options.hooks?.PreToolUse ?? []) {
+    for (const hook of m.hooks) {
+      const out = await hook({ hook_event_name: 'PreToolUse', tool_name: name, tool_input: input, tool_use_id: 'tu' }, 'tu', { signal: new AbortController().signal });
+      const o = out?.hookSpecificOutput;
+      if (o?.permissionDecision === 'deny') return { denied: o.permissionDecisionReason };
+    }
+  }
+  if (options.permissionMode !== 'bypassPermissions') {
+    const r = await options.canUseTool(name, input, { signal: new AbortController().signal });
+    if (r.behavior !== 'allow') return { denied: r.message };
+  }
+  const h = toolIn(options, name.replace(/^mcp__casa__/, ''));
+  if (!h) return { ran: name };
+  const res = await h(input, {});
+  const t = res.content[0].text;
+  let data;
+  try { data = JSON.parse(t); } catch { data = t; }
+  return { error: res.isError ? t : null, data };
+}
+
+const say = (text) => ({ type: 'assistant', parent_tool_use_id: null, message: { id: `m-${Math.random()}`, content: [{ type: 'text', text }] } });
+const useMsg = (name, input) => ({ type: 'assistant', parent_tool_use_id: null, message: { id: `m-${Math.random()}`, content: [{ type: 'tool_use', id: 'tu', name, input }] } });
+const resultOf = (r) => ({ type: 'user', parent_tool_use_id: null, message: { content: [{ type: 'tool_result', tool_use_id: 'tu', content: JSON.stringify(r) }] } });
+const turnDone = { type: 'result', subtype: 'success', num_turns: 1, usage: { input_tokens: 1, output_tokens: 1 } };
+let scopeN = 0;
+
+/**
+ * A manager that behaves the way the incident's did: on "devon: start TASK" it
+ * goes straight for start_worker without a word, then wait_for_workers(3000 s).
+ * Refused, it does what the refusal says. On a "[team]" report it reviews and
+ * merges each worker. Anything else from Devon gets a one-line answer.
+ */
+function incidentScript(log = []) {
+  return async function* (msg, options) {
+    if (role(options) !== 'manager') { yield* teamScript(msg, options); return; }
+    const text = textOf(msg);
+    log.push(text);
+    const tool = async function* (name, input) {
+      yield useMsg(name, input);
+      const r = await cli(options, name, input);
+      log.push(`${name.replace('mcp__casa__', '')}:${r.denied ? 'DENIED' : 'ran'}`);
+      if (r.denied) (log.denials ??= []).push(r.denied);
+      yield resultOf(r);
+      return r;
+    };
+    const st = /devon: start (.+)$/s.exec(text);
+    if (st) {
+      const input = { task: st[1], scope: { paths: [`tv${++scopeN}`] }, model: 'haiku' };
+      let r = yield* tool('mcp__casa__start_worker', input);
+      if (r.denied) {
+        yield say('On it: I am starting a worker to check the TV box now.');
+        r = yield* tool('mcp__casa__start_worker', input);
+      }
+      const w = yield* tool('mcp__casa__wait_for_workers', { mode: 'all', timeout_sec: 3000 });
+      log.push(`wait:${w.data?.result}:running=${w.data?.running}`);
+      yield say(`Started ${r.data?.id}; I will tell you when it reports.`);
+      yield turnDone;
+      return;
+    }
+    if (text.startsWith('[team] Updates')) {
+      for (const [, id] of text.matchAll(/^- (\w{8})/gm)) {
+        yield* tool('mcp__casa__get_result', { id });
+        const m = yield* tool('mcp__casa__merge_worker', { id });
+        log.push(`merged:${id}:${m.data?.merged}`);
+      }
+      yield say('Merged what came in.');
+      yield turnDone;
+      return;
+    }
+    yield say(`ok: ${text.slice(0, 40)}`);
+    yield turnDone;
+  };
+}
+
+/** A worker whose task is "held NAME" commits NAME.txt and reports only when the test releases it. */
+const holds = new Map();
+const release = (name) => holds.get(name)?.();
+function heldScript(inner) {
+  return async function* (msg, options) {
+    const t = role(options) === 'worker' ? textOf(msg) : '';
+    const m = /^held (\S+)$/.exec(t);
+    if (m) {
+      await new Promise((r) => holds.set(m[1], r));
+      yield* teamScript({ message: { content: `write ${m[1]}.txt ${m[1]}` } }, options);
+      return;
+    }
+    yield* inner(msg, options);
+  };
+}
+
+const prompts = (h, sid = MGR) => h.sdk.calls.prompts.filter((p) => p.session_id === sid).map(textOf);
+const devon = (h, text, extra = {}) => h.req('send', { sid: MGR, cwd: h.repo, mode: 'default', content: [{ type: 'text', text }], team: { role: 'manager' }, from: 'devon', ...extra });
+
+test('the manager prompt: reply first, end the turn after delegating, notify_devon for anything Devon must do; a sub-manager hears none of the Devon rules', () => {
   const n = { sid: MGR, parent: null, depth: 0, project: 'proj', cwd: '/p', askDeploy: false };
   const top = managerPrompt(n, { machine: 'TEST', account: 'personal', maxWorkers: 6, maxDepth: 2 });
-  assert.match(top, /A message from Devon outranks everything: as soon as one appears, reply to him in one or two lines before any further tool call\. Never start a new wait after reading his message without answering it\./);
-  assert.match(top, /Waiting is a choice, not the default/);
-  assert.doesNotMatch(top, /Use wait_for_workers to block/);
+  assert.match(top, /A message from Devon outranks everything: as soon as one appears, reply to him in one or two lines before any further tool call\. Until you have written text to him, every tool call is refused\./);
+  assert.match(top, /After delegating, reply to Devon in a line and END YOUR TURN\./);
+  assert.match(top, /wait_for_workers returns a snapshot at once and never waits/);
+  assert.match(top, /Whenever Devon must DO something \(press a button, plug a cable, approve, decide\), call notify_devon/);
+  assert.match(top, /Never tell a worker that Devon has been asked unless you called notify_devon or he said so himself\./);
+  assert.doesNotMatch(top, /Use wait_for_workers to block|Waiting is a choice/);
   const sub = managerPrompt({ ...n, parent: MGR, depth: 1, branch: 'casa/x' }, {});
-  assert.doesNotMatch(sub, /outranks everything/);
-  assert.match(sub, /Waiting is a choice/);
+  assert.doesNotMatch(sub, /outranks everything|notify_devon/);
+  assert.match(sub, /After delegating, END YOUR TURN/);
 });
 
-test('a message from Devon ends the manager\'s wait_for_workers at once with message_from_devon', async () => {
-  const h = setup();
+test('HARD GATE (replay of 02:01): the manager goes for start_worker without a word; the PreToolUse hook refuses it until it has written to Devon', async () => {
+  const log = [];
+  const h = setup({ sdkOpts: { script: incidentScript(log) } });
   await h.startManager();
-  const w = await h.call(MGR, 'start_worker', { task: 'hang', scope: { paths: ['h'] } });
-  assert.equal(w.error, null);
-  const t0 = Date.now();
-  const waiting = h.call(MGR, 'wait_for_workers', { mode: 'all', timeout_sec: 1800 });
-  await until(() => h.team().waiters.has(MGR), 2000, 'the wait to start');
-  const sent = await h.req('send', { sid: MGR, cwd: h.repo, mode: 'default', content: [{ type: 'text', text: 'why is this taking so long?' }], team: { role: 'manager' } });
+  const o = h.optsOf(MGR);
+  assert.equal(o.permissionMode, 'bypassPermissions', 'the mode under which canUseTool is never consulted');
+  assert.equal(o.hooks.PreToolUse.length, 1, 'the gate is a PreToolUse hook');
+  assert.equal(o.hooks.PreToolUse[0].matcher, undefined, 'every tool, not just wait_for_workers');
+  const spawns0 = h.link.durable.filter((f) => f.type === 'spawn').length;
+
+  const sent = await devon(h, 'devon: start hang');
   assert.equal(sent.ok, true, sent.error);
-  const r = await waiting;
-  assert.equal(r.data.result, 'message_from_devon');
-  assert.match(r.data.devon, /Reply to him/);
-  assert.ok(Date.now() - t0 < 1500, 'returned at once, not after the 1800 s cap');
-  assert.equal(h.team().waiters.size, 0, 'the waiter and its timer are gone');
-  assert.equal(h.team().userArrived(MGR), false, 'nothing left to end');
+  await until(() => log.some((l) => l.startsWith('wait:')), 4000, 'the turn');
+  assert.deepEqual(log.slice(-5), ['devon: start hang', 'start_worker:DENIED', 'start_worker:ran', 'wait_for_workers:ran', 'wait:snapshot:running=1']);
+  // The refusal the model saw, word for word.
+  assert.deepEqual(log.denials, ['Devon wrote to you and has had no reply. Write your reply to him now, as plain text, then continue.']);
+  assert.ok(h.events(MGR, 'note').some((e) => /Refused mcp__casa__start_worker: Devon has not had a reply yet/.test(e.text)), 'the refusal is visible on the stream');
+  // His reply reached the stream BEFORE anything was started.
+  const d = h.link.durable;
+  const replyAt = d.findIndex((f) => f.type === 'ev' && f.sid === MGR && f.e.k === 'text' && /On it/.test(f.e.text));
+  const spawnAt = d.indexOf(d.filter((f) => f.type === 'spawn')[spawns0]);
+  assert.ok(replyAt >= 0 && spawnAt > replyAt, 'his reply first, then the worker');
+  assert.equal(d.filter((f) => f.type === 'spawn').length, spawns0 + 1, 'one worker, started after the reply');
+  assert.equal(h.team().devonOwed.has(MGR), false);
   for (const s of h.r.sessions.values()) s.close();
 });
 
-test('wait_for_workers honours the MCP abort signal: an interrupted wait leaves no waiter, so a worker report still wakes the idle manager', async () => {
-  const h = setup();
+test('HARD GATE: the deny message is exact; every tool (MCP or built-in) is refused while owed; text clears it; it is never canUseTool', async () => {
+  const h = setup({ runnerOpts: { gateSettleMs: 20 } });
   await h.startManager();
-  const w = await h.call(MGR, 'start_worker', { task: 'hang', scope: { paths: ['i'] } });
-  const handler = toolIn(h.optsOf(MGR), 'wait_for_workers');
-  const ac = new AbortController();
-  const p = handler({ timeout_sec: 1800 }, { signal: ac.signal });
-  await until(() => h.team().waiters.has(MGR), 2000, 'the wait');
-  ac.abort();
-  assert.equal(JSON.parse((await p).content[0].text).result, 'interrupted');
-  assert.equal(h.team().waiters.size, 0, 'no stale waiter after an interrupt');
-  // Before the fix, kick() saw the stale waiter and returned early: no wake for up to 30 min.
-  const before = h.events(MGR, 'user').length;
-  h.team().tell(h.team().get(w.data.sid), { kind: 'report', text: 'reported done: all good' });
-  await until(() => h.events(MGR, 'user').length > before, 2000, 'the [team] wake');
-  assert.match(h.events(MGR, 'user').at(-1).text, /reported done: all good/);
-  // An already-aborted signal does not even register a waiter.
-  const ac2 = new AbortController(); ac2.abort();
-  assert.equal(JSON.parse((await handler({ ids: [w.data.id], timeout_sec: 1800 }, { signal: ac2.signal })).content[0].text).result, 'interrupted');
-  assert.equal(h.team().waiters.size, 0);
+  const o = h.optsOf(MGR);
+  h.team().userArrived(MGR);
+  for (const name of ['Read', 'Grep', 'mcp__casa__start_worker', 'mcp__casa__wait_for_workers', 'mcp__casa__notify_devon', 'mcp__casa__list_workers']) {
+    const r = await cli(o, name, { file_path: '/etc/hostname' });
+    assert.equal(r.denied, 'Devon wrote to you and has had no reply. Write your reply to him now, as plain text, then continue.', name);
+  }
+  // canUseTool is not the mechanism: under bypassPermissions the CLI never calls it.
+  assert.equal(h.events(MGR, 'ask').length, 0);
+  h.r.emitFor(MGR)({ k: 'text', text: 'Looking at it now.' });
+  assert.equal((await cli(o, 'Read', { file_path: '/etc/hostname' })).denied, undefined);
+  assert.equal((await cli(o, 'mcp__casa__list_workers', {})).error, null);
   for (const s of h.r.sessions.values()) s.close();
 });
 
-test('a newer wait replaces an older one; the older one\'s end never deletes the newer entry', async () => {
+test('HARD GATE: text already on its way when the hook fires is waited for, not refused', async () => {
+  const h = setup({ runnerOpts: { gateSettleMs: 1000 } });
+  await h.startManager();
+  h.team().userArrived(MGR);
+  setTimeout(() => h.r.emitFor(MGR)({ k: 'text', text: 'On it.' }), 60);
+  const t0 = Date.now();
+  const out = await h.team().gate(MGR, { tool_name: 'Read' });
+  assert.deepEqual(out, { continue: true });
+  assert.ok(Date.now() - t0 < 900);
+  for (const s of h.r.sessions.values()) s.close();
+});
+
+test('HARD GATE: mid-turn, text written before the model could read Devon does not count; text after the next tool result does', () => {
+  const h = setup();
+  const t = h.team();
+  t.nodes.set(MGR, { sid: MGR, parent: null, root: MGR, depth: 0, role: 'manager', state: 'working', scope: [''], usage: { input: 0, output: 0, cache_read: 0, cache_write: 0, units: 0 } });
+  const n = t.get(MGR);
+  t.userArrived(MGR, { busy: true });
+  t.replied(MGR); // "Starting the worker now" - streamed before his message was attached
+  assert.equal(t.devonOwed.has(MGR), true);
+  t.observe(n, { type: 'user', parent_tool_use_id: null, message: { content: [{ type: 'tool_result' }] } });
+  t.replied(MGR);
+  assert.equal(t.devonOwed.has(MGR), false);
+  // A second message while the first is unanswered keeps the older debt.
+  t.userArrived(MGR, { busy: false });
+  const at = t.devonOwed.get(MGR).at;
+  t.userArrived(MGR, { busy: true });
+  assert.equal(t.devonOwed.get(MGR).at, at);
+});
+
+test('HARD GATE: sub-managers and workers are never gated; casa\'s own prompts (Hand off, /compact) owe Devon nothing', async () => {
   const h = setup();
   await h.startManager();
-  await h.call(MGR, 'start_worker', { task: 'hang', scope: { paths: ['j'] } });
-  const handler = toolIn(h.optsOf(MGR), 'wait_for_workers');
-  const ac1 = new AbortController();
-  const first = handler({ timeout_sec: 1800 }, { signal: ac1.signal });
-  await until(() => h.team().waiters.has(MGR));
-  const e1 = h.team().waiters.get(MGR);
-  const second = handler({ timeout_sec: 1800 }, {});
-  await until(() => h.team().waiters.get(MGR) && h.team().waiters.get(MGR) !== e1);
-  assert.equal(JSON.parse((await first).content[0].text).result, 'replaced');
-  const e2 = h.team().waiters.get(MGR);
-  ac1.abort(); // the old call's late abort must not touch the new wait
-  e1.resolve('timeout'); // nor its (cleared) timer, if it had fired anyway
-  assert.equal(h.team().waiters.get(MGR), e2, 'the newer wait survives');
-  assert.equal(h.team().userArrived(MGR), true);
-  assert.equal(JSON.parse((await second).content[0].text).result, 'message_from_devon');
+  const sub = await h.call(MGR, 'start_worker', { task: 'lead', role: 'manager', scope: { paths: ['s'] } });
+  const w = await h.call(MGR, 'start_worker', { task: 'hang', scope: { paths: ['w'] } });
+  await until(() => h.optsOf(sub.data.sid) && h.optsOf(w.data.sid));
+  assert.equal(h.optsOf(sub.data.sid).hooks, undefined, 'a sub-manager has no gate');
+  assert.equal(h.optsOf(w.data.sid).hooks, undefined, 'a worker has no gate');
+  assert.equal(h.team().userArrived(sub.data.sid), false);
+  assert.equal(h.team().userArrived(w.data.sid), false);
+  assert.equal(h.team().devonOwed.size, 0);
+  await until(() => h.r.live(MGR)?.status === 'idle');
+  assert.equal((await devon(h, 'Write the handoff now.', { from: 'handoff' })).ok, true);
+  assert.equal(h.team().devonOwed.has(MGR), false, 'the Hand off procedure is not Devon');
+  await until(() => h.r.live(MGR)?.status === 'idle');
+  assert.equal((await h.req('send', { sid: MGR, cwd: h.repo, content: '/compact', team: { role: 'manager' } })).ok, true);
+  assert.equal(h.team().devonOwed.has(MGR), false, 'an older casa\'s /compact is not Devon either');
+  assert.equal(fromDevon({ content: [{ type: 'text', text: 'hi' }] }), true, 'an older casa: his message');
+  assert.equal(fromDevon({ from: 'casa', content: [] }), false);
+  for (const s of h.r.sessions.values()) s.close();
+});
+
+test('notify_devon: only the top manager has it; it puts a notify event on the stream for casa to push and card', async () => {
+  const h = setup();
+  await h.startManager();
+  const r = await h.call(MGR, 'notify_devon', { text: '  Please power-cycle the   TV box. ', urgent: true });
+  assert.equal(r.error, null);
+  assert.match(r.data, /Sent to Devon's phone/);
+  assert.deepEqual(h.events(MGR, 'notify').at(-1), { k: 'notify', text: 'Please power-cycle the TV box.', urgent: true });
+  assert.match((await h.call(MGR, 'notify_devon', { text: '   ' })).error, /text is required/);
+  const sub = await h.call(MGR, 'start_worker', { task: 'lead', role: 'manager', scope: { paths: ['s'] } });
+  const w = await h.call(MGR, 'start_worker', { task: 'hang', scope: { paths: ['w'] } });
+  await until(() => h.optsOf(sub.data.sid) && h.optsOf(w.data.sid));
+  assert.equal(toolIn(h.optsOf(sub.data.sid), 'notify_devon'), undefined);
+  assert.equal(toolIn(h.optsOf(w.data.sid), 'notify_devon'), undefined);
+  for (const s of h.r.sessions.values()) s.close();
+});
+
+// --------------------------------------------- fix B: no blocking waits ---
+
+test('FIX B: wait_for_workers is a snapshot that returns at once; the manager ends its turn after start_worker while the worker runs', async () => {
+  const log = [];
+  const h = setup({ sdkOpts: { script: incidentScript(log) } });
+  await h.startManager();
+  const t0 = Date.now();
+  await devon(h, 'devon: start hang');
+  await until(() => log.some((l) => l.startsWith('wait:')), 4000);
+  await until(() => h.r.live(MGR)?.status === 'idle', 4000, 'the manager\'s turn to end');
+  assert.ok(Date.now() - t0 < 2500, 'not held for the 3000 s it asked for');
+  assert.equal(log.find((l) => l.startsWith('wait:')), 'wait:snapshot:running=1');
+  const w = [...h.team().nodes.values()].find((n) => n.parent === MGR);
+  assert.equal(w.state, 'working', 'the worker is still running while its manager is idle');
+  assert.equal(h.team().waiters, undefined, 'there is no wait machinery left to hang on');
+  for (const s of h.r.sessions.values()) s.close();
+});
+
+test('FIX B: a worker finishing wakes the idle manager with a [team] message, and it merges', async () => {
+  const log = [];
+  const h = setup({ sdkOpts: { script: heldScript(incidentScript(log)) } });
+  await h.startManager();
+  await devon(h, 'devon: start held fixb1');
+  await until(() => h.r.live(MGR)?.status === 'idle' && holds.has('fixb1'), 4000);
+  release('fixb1');
+  await until(() => log.some((l) => /^merged:\w{8}:true$/.test(l)), 4000, 'the merge');
+  assert.ok(prompts(h).some((p) => /^\[team\] Updates from your workers:\n- \w{8} .*reported done: wrote fixb1\.txt/.test(p)));
+  assert.equal(readFileSync(join(h.repo, 'fixb1.txt'), 'utf8'), 'fixb1\n');
+  for (const s of h.r.sessions.values()) s.close();
+});
+
+test('FIX B: two workers finishing together are ONE wake (the debounce batches them)', async () => {
+  const log = [];
+  const h = setup({ sdkOpts: { script: heldScript(incidentScript(log)) }, runnerOpts: { wakeDebounceMs: 150 } });
+  await h.startManager();
+  await devon(h, 'devon: start held twoa');
+  await until(() => h.r.live(MGR)?.status === 'idle' && holds.has('twoa'));
+  await devon(h, 'devon: start held twob');
+  await until(() => h.r.live(MGR)?.status === 'idle' && holds.has('twob'));
+  release('twoa'); release('twob');
+  await until(() => log.filter((l) => /^merged:/.test(l)).length === 2, 4000, 'both merged');
+  const wakes = h.events(MGR, 'user').filter((e) => e.by === 'team');
+  assert.equal(wakes.length, 1, 'one [team] message, not two');
+  assert.match(wakes[0].text, /twoa\.txt[\s\S]*twob\.txt|twob\.txt[\s\S]*twoa\.txt/);
+  assert.equal(WAKE_DEBOUNCE_MS, 1500, 'the production debounce');
+  for (const s of h.r.sessions.values()) s.close();
+});
+
+test('FIX B (replay of 02:08): Devon writing while the manager is idle with workers running starts a turn at once, and he is answered', async () => {
+  const log = [];
+  const h = setup({ sdkOpts: { script: incidentScript(log) } });
+  await h.startManager();
+  await devon(h, 'devon: start hang');
+  await until(() => h.r.live(MGR)?.status === 'idle');
+  const t0 = Date.now();
+  await devon(h, 'devon: is the TV box back?');
+  await until(() => h.events(MGR, 'text').some((e) => /ok: devon: is the TV box back/.test(e.text)), 2000, 'his answer');
+  assert.ok(Date.now() - t0 < 1000, 'answered at once, not after a wait');
+  assert.equal(h.team().devonOwed.has(MGR), false);
+  for (const s of h.r.sessions.values()) s.close();
+});
+
+test('FIX B: a [team] wake and a Devon message arriving together are both handled', async () => {
+  const log = [];
+  const h = setup({ sdkOpts: { script: heldScript(incidentScript(log)) } });
+  await h.startManager();
+  await devon(h, 'devon: start held both1');
+  await until(() => h.r.live(MGR)?.status === 'idle' && holds.has('both1'));
+  release('both1');
+  await until(() => h.team().get([...h.team().nodes.values()].find((n) => n.parent === MGR).sid).state === 'done');
+  // The report's wake is pending (debounced) as Devon's message lands.
+  await devon(h, 'devon: what happened?');
+  await until(() => log.some((l) => /^merged:\w{8}:true$/.test(l)) && h.events(MGR, 'text').some((e) => /ok: devon: what happened/.test(e.text)), 4000, 'both handled');
+  assert.equal((h.team().inbox.get(MGR) ?? []).length, 0, 'nothing left undelivered');
+  await until(() => h.r.live(MGR)?.status === 'idle');
+  for (const s of h.r.sessions.values()) s.close();
+});
+
+test('FIX B: a manager closed after being idle is resumed by a worker\'s report', async () => {
+  const log = [];
+  const h = setup({ sdkOpts: { script: heldScript(incidentScript(log)) } });
+  await h.startManager();
+  await devon(h, 'devon: start held closed1');
+  await until(() => h.r.live(MGR)?.status === 'idle' && holds.has('closed1'));
+  h.r.live(MGR).close('idle');
+  await until(() => !h.r.live(MGR), 2000, 'the idle close');
+  const q0 = h.sdk.calls.queries.length;
+  release('closed1');
+  await until(() => log.some((l) => /^merged:\w{8}:true$/.test(l)), 4000, 'resumed and merged');
+  const resumed = h.sdk.calls.queries.slice(q0).find((q) => q.options.resume === MGR);
+  assert.ok(resumed, 'a new process resuming the manager\'s transcript');
+  assert.ok(resumed.options.hooks?.PreToolUse, 'the resumed manager is gated too');
+  for (const s of h.r.sessions.values()) s.close();
+});
+
+test('FIX B: a retired manager is never woken by a report', async () => {
+  const log = [];
+  const h = setup({ sdkOpts: { script: heldScript(incidentScript(log)) } });
+  await h.startManager();
+  await devon(h, 'devon: start held retired1');
+  await until(() => h.r.live(MGR)?.status === 'idle' && holds.has('retired1'));
+  const w = [...h.team().nodes.values()].find((n) => n.parent === MGR);
+  const q0 = h.sdk.calls.queries.filter((q) => (q.options.sessionId ?? q.options.resume) === MGR).length;
+  await h.req('stop_manager', { sid: MGR });
+  await until(() => !h.r.live(MGR));
+  h.team().tell(w, { kind: 'report', text: 'reported done: late' });
+  release('retired1');
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal(h.sdk.calls.queries.filter((q) => (q.options.sessionId ?? q.options.resume) === MGR).length, q0, 'never resumed');
+  assert.equal(h.events(MGR, 'user').filter((e) => e.by === 'team').length, 0);
   for (const s of h.r.sessions.values()) s.close();
 });
 
@@ -731,18 +1011,18 @@ test('stop_manager: stops the active workers and the manager, marks it retired; 
   const h = setup();
   await h.startManager();
   const done = await h.call(MGR, 'start_worker', { task: 'write k.txt done', scope: { paths: ['k.txt'] } });
-  await h.call(MGR, 'wait_for_workers', { ids: [done.data.id], timeout_sec: 5 });
+  await h.settle([done.data.sid]);
   const a = await h.call(MGR, 'start_worker', { task: 'hang', scope: { paths: ['l'] } });
   const b = await h.call(MGR, 'start_worker', { task: 'hang', scope: { paths: ['m'] } });
-  const waiting = h.call(MGR, 'wait_for_workers', { ids: [a.data.id, b.data.id], mode: 'all', timeout_sec: 1800 });
-  await until(() => h.team().waiters.has(MGR));
 
   assert.match((await h.req('stop_manager', { sid: a.data.sid })).error, /worker sessions answer only to their manager/);
+  // The finished worker's report woke the (idle) manager before the archive; only later wakes count.
+  await until(() => h.r.live(MGR)?.status === 'idle');
+  const wakesBefore = h.events(MGR, 'user').filter((e) => e.by === 'team').length;
   const res = await h.req('stop_manager', { sid: MGR });
   assert.equal(res.ok, true, res.error);
   assert.equal(res.data.retired, true);
   assert.equal(res.data.stopped, 2, 'the two working workers; the finished one is left as it was');
-  assert.equal((await waiting).data.result, 'retired');
   assert.equal(h.team().get(a.data.sid).state, 'stopped');
   assert.equal(h.team().get(b.data.sid).state, 'stopped');
   assert.equal(h.team().get(done.data.sid).state, 'done');
@@ -759,7 +1039,7 @@ test('stop_manager: stops the active workers and the manager, marks it retired; 
   h.team().wake(MGR);
   await new Promise((r) => setTimeout(r, 100));
   assert.equal(queries(), q0, 'never resumed');
-  assert.equal(h.events(MGR, 'user').filter((e) => e.by === 'team').length, 0);
+  assert.equal(h.events(MGR, 'user').filter((e) => e.by === 'team').length, wakesBefore);
 
   // Unarchive: the mark goes; the next report resumes it as before.
   const un = await h.req('unretire', { sid: MGR });
@@ -807,26 +1087,18 @@ test('the retired mark persists across a runner restart', async () => {
   assert.deepEqual(launched, []);
 });
 
-test('reply first: after Devon writes, wait_for_workers refuses until the manager has written text back', async () => {
+test('reply first: while Devon is owed, the wait_for_workers snapshot says so; the manager\'s text clears it, a worker\'s never does', async () => {
   const h = setup();
   await h.startManager();
   const w = await h.call(MGR, 'start_worker', { task: 'hang', scope: { paths: ['r'] } });
   assert.equal(w.error, null);
-  // Devon writes (the runner's send op calls userArrived), and no text has come back yet.
   h.team().userArrived(MGR);
-  // The observed failure: the manager goes straight into a wait without a word.
-  const t0 = Date.now();
   const again = await h.call(MGR, 'wait_for_workers', { mode: 'all', timeout_sec: 1800 });
-  assert.equal(again.data.result, 'reply_first');
+  assert.equal(again.data.result, 'snapshot');
   assert.match(again.data.devon, /Write your reply to him now/);
-  assert.ok(Date.now() - t0 < 1500, 'refused at once; no wait started');
-  assert.equal(h.team().waiters.size, 0);
-  // It writes to Devon (a text event from its session): the next wait is allowed.
   h.r.emitFor(MGR)({ k: 'text', text: 'Still on the display bring-up; about 10 more minutes.' });
   assert.equal(h.team().devonOwed.has(MGR), false);
-  const later = await h.call(MGR, 'wait_for_workers', { mode: 'all', timeout_sec: 5 });
-  assert.notEqual(later.data.result, 'reply_first');
-  // A worker's own text never counts as answering Devon, and a worker is never owed.
+  assert.equal((await h.call(MGR, 'wait_for_workers', {})).data.devon, undefined);
   h.team().userArrived(MGR);
   h.r.emitFor('someone-else')({ k: 'text', text: 'not the manager' });
   assert.equal(h.team().devonOwed.has(MGR), true);
