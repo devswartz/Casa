@@ -237,10 +237,11 @@ function renderHome() {
   const cTemp = climate ? live(climate).attributes : {};
   const now = cTemp.current_temperature;
 
+  // Plain text: document.title shows markup literally (it read "Casa — <b>1 on</b> · …").
   const bits = [
-    lit.length ? `<b>${lit.length} on</b>` : 'Nothing on',
-    unlocked.length ? `<em>${esc(shortName(unlocked[0].name, 'Outside').toLowerCase())} unlocked</em>` : 'everything locked',
-    gOpen ? '<em>garage open</em>' : 'garage closed',
+    lit.length ? `${lit.length} on` : 'Nothing on',
+    unlocked.length ? `${shortName(unlocked[0].name, 'Outside').toLowerCase()} unlocked` : 'everything locked',
+    gOpen ? 'garage open' : 'garage closed',
     now != null ? `${Math.round(now)}°` : '',
   ].filter(Boolean);
 
@@ -1607,7 +1608,22 @@ addEventListener('visibilitychange', async () => {
   try { CL.ov = await apiJson('/api/v1/claude'); claudeBadge(); } catch { /* the badge keeps its last count */ }
 });
 
+/** A session frame into the overview the home is drawn from. */
+function claudeMergeSession(s) {
+  if (!CL.ov) return;
+  const i = CL.ov.sessions.findIndex((x) => x.id === s.id);
+  if (i >= 0) CL.ov.sessions[i] = s; else CL.ov.sessions.unshift(s);
+  CL.ov.sessions.sort((a, b) => b.last_activity - a.last_activity);
+}
+
 function claudeFrame(f) {
+  // Another tab is up: the socket stays open for the tab's badge, so keep what
+  // it says, and paint and fetch nothing. renderClaude repaints from CL.ov on return.
+  if (S.view !== 'claude') {
+    if (f.type === 'overview') { CL.ov = f; claudeBadge(); }
+    if (f.type === 'session') claudeMergeSession(f.session);
+    return;
+  }
   if (f.type === 'meter') { if (f.sid === CL.sid) { CL.meter = { ...(CL.meter || {}), ...f.meter }; usagePaintMeter(); } return; }
   if (f.type === 'overview') {
     CL.ov = f;
@@ -1622,11 +1638,7 @@ function claudeFrame(f) {
     return;
   }
   if (f.type === 'session') {
-    if (CL.ov) {
-      const i = CL.ov.sessions.findIndex((s) => s.id === f.session.id);
-      if (i >= 0) CL.ov.sessions[i] = f.session; else CL.ov.sessions.unshift(f.session);
-      CL.ov.sessions.sort((a, b) => b.last_activity - a.last_activity);
-    }
+    claudeMergeSession(f.session);
     if (f.session.id === CL.sid) {
       const changed = CL.session?.status !== f.session.status || CL.session?.mode !== f.session.mode || CL.session?.title !== f.session.title || CL.session?.moved_to !== f.session.moved_to;
       CL.session = f.session;
@@ -2374,6 +2386,7 @@ async function renderClaude(route) {
   document.body.classList.toggle('csess', !!sub);
   if (!CL.extTick) CL.extTick = setInterval(() => { if (S.view === 'claude' && !document.hidden) claudeLoadExt(); }, 30_000);
   if (!CL.ov) { try { CL.ov = await apiJson('/api/v1/claude'); } catch (err) { el.innerHTML = `<p class="empty">${esc(err.message)}</p>`; return; } }
+  if (CL.route !== route) return; // left (or moved on) while the overview loaded
 
   if (!sub) {
     CL.sid = null; CL.session = null;

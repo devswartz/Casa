@@ -4,13 +4,13 @@ import { readFile } from 'node:fs/promises';
 import { join, extname } from 'node:path';
 import { WebSocketServer } from 'ws';
 
-export function startMock(webroot, { port = 0, sendDelay = 300, sendFail = 0 } = {}) {
-  const T = { sends: [], sockets: new Set(), sendDelay, sendFail };
+export function startMock(webroot, { port = 0, sendDelay = 300, sendFail = 0, surfaces = ['claude'], rooms = [], runners = [], api = {} } = {}) {
+  const T = { sends: [], sockets: new Set(), sendDelay, sendFail, hits: [] };
   const runner = { id: 'r1', machine: 'Work PC', online: true, account: 'work', commands: [{ name: 'compact', description: 'Compact' }, { name: 'review', description: 'Review' }], models: [], features: [] };
   const sess = (status = 'running') => ({ id: 's1', runner: 'r1', project: 'casa', title: 'Casa app', role: 'manager', status, mode: 'default', model: 'sonnet', account: 'work', kind: 'session', last_activity: Date.now(), tokens_in: 1, tokens_out: 1 });
   const sess2 = { ...sess('idle'), id: 's2', title: 'Other' };
   T.session = sess();
-  const ov = () => ({ type: 'overview', runners: [runner], sessions: [T.session, sess2], accounts: [], projects: [] });
+  const ov = () => ({ type: 'overview', runners: [runner, ...runners], sessions: [T.session, sess2], accounts: [], projects: [] });
   const MIME = { '.js': 'text/javascript', '.css': 'text/css', '.html': 'text/html', '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.json': 'application/json', '.webmanifest': 'application/json' };
   const json = (res, code, body) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(body)); };
   const srv = http.createServer(async (req, res) => {
@@ -18,8 +18,10 @@ export function startMock(webroot, { port = 0, sendDelay = 300, sendFail = 0 } =
     const p = u.pathname;
     let body = '';
     for await (const ch of req) body += ch;
-    if (p === '/api/v1/me') return json(res, 200, { name: 'Devon', surfaces: [{ name: 'claude' }] });
-    if (p === '/api/v1/rooms') return json(res, 200, { rooms: [] });
+    if (p.startsWith('/api/')) T.hits.push(p);
+    if (p === '/api/v1/me') return json(res, 200, { name: 'Devon', surfaces: surfaces.map((name) => ({ name })) });
+    if (p === '/api/v1/rooms') return json(res, 200, { rooms });
+    if (p in api) return json(res, 200, typeof api[p] === 'function' ? api[p]() : api[p]);
     if (p === '/api/v1/claude') return json(res, 200, ov());
     if (/^\/api\/v1\/claude\/sessions\/s[12]$/.test(p)) {
       const s = p.endsWith('s1') ? T.session : sess2;

@@ -115,6 +115,9 @@
   #view-claude.split{grid-template-columns:350px minmax(0,1fr);gap:22px;max-width:1440px}
   #view-claude.split .cside{padding:4px 4px 24px 0}
   #view-claude.split .cside .hhead h1{font-size:24px}
+  /* Pinned while the column scrolls: scrolled, it slid under the column's top
+     edge and the + showed as a clipped half-circle jammed against the pill. */
+  #view-claude.split .cside .hhead{position:sticky;top:0;z-index:3;margin:0;padding:4px 2px 12px;-webkit-backdrop-filter:blur(18px);backdrop-filter:blur(18px);-webkit-mask-image:linear-gradient(#000 calc(100% - 12px),transparent);mask-image:linear-gradient(#000 calc(100% - 12px),transparent)}
   #view-claude.split .cside .uhome{grid-template-columns:1fr 1fr}
   .cpick{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;min-height:60vh;color:var(--mute);font-size:13.5px;text-align:center}
   .cpick b{font-size:16px;color:var(--ink-2)}

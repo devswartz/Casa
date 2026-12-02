@@ -20,6 +20,11 @@
    twice: once in the first UI, once when this stylesheet was regenerated
    from the design file. It belongs at the top of every stylesheet here. */
 [hidden]{display:none!important}
+/* Same trap, one level up: a view's own layout rule is an id selector
+   (#view-claude.split{display:grid}) and outranks .view{display:none}, so the
+   Claude page stayed on screen under every other tab on a computer. Only .on
+   decides whether a view shows; its own rules decide only how it lays out. */
+.view:not(.on){display:none!important}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
 html,body{margin:0;min-height:100%}
 body{
