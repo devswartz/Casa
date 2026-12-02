@@ -353,6 +353,21 @@ export class ClaudeStore {
     return this.projectSettings(runner, project);
   }
 
+  /** Every project's live top manager (as activeManager), newest first. */
+  managers(): SessionRow[] {
+    const rows = this.db.prepare(`SELECT id FROM claude_sessions WHERE role = 'manager' AND parent_id IS NULL AND archived = 0
+      AND status != 'fault' AND rotated_to IS NULL ORDER BY created_at DESC`).all() as { id: string }[];
+    const seen = new Set<string>();
+    const out: SessionRow[] = [];
+    for (const { id } of rows) {
+      const r = this.get(id);
+      if (!r || seen.has(`${r.runner}\0${r.project}`)) continue;
+      seen.add(`${r.runner}\0${r.project}`);
+      out.push(r);
+    }
+    return out;
+  }
+
   /** The project's one live manager (not archived, not faulted, not rotated away), if any. */
   activeManager(runner: string, project: string): SessionRow | null {
     const r = this.db.prepare(`SELECT id FROM claude_sessions WHERE runner = ? AND project = ? AND role = 'manager'
@@ -502,6 +517,13 @@ export type QueueOp = 'send' | 'start';
  * EXPIRED, with an error note under it in the chat — never dropped silently.
  */
 export const QUEUE_TTL_MS = 30 * 60_000;
+/**
+ * Project-to-project messages (a top manager's message_project) allowed
+ * between one pair of projects, both directions together, before Devon writes
+ * to either manager again. The count lives in memory: it is a runaway guard,
+ * not a record (the audit log is the record).
+ */
+export const XP_PAIR_MAX = 6;
 /** How often held messages are retried and expired (besides hello and the end of an update). */
 export const QUEUE_TICK_MS = 30_000;
 
@@ -614,7 +636,7 @@ export interface Usage { windows: Record<string, { utilization: number; resetsAt
  */
 export const PROTOCOL = 1;
 /** Frame kinds this casa accepts beyond v1's originals; sent in `welcome`. */
-export const FEATURES = ['scan1', 'team1', 'handoff1', 'accounts1', 'update1'] as const;
+export const FEATURES = ['scan1', 'team1', 'handoff1', 'accounts1', 'update1', 'xproj1'] as const;
 
 /** A runner's accounts (runner/src/accounts.mjs summary()): never a token. */
 export interface AccountsSummary {
@@ -720,6 +742,12 @@ export class ClaudeHub {
   readonly pushStats = { sent: 0, failed: 0, pruned: 0, last_error: null as string | null };
   /** Top managers Devon is owed a reply by (owedFrom); `armed` once the model can have read him. */
   private readonly owed = new Map<string, { at: number; armed: boolean }>();
+  /** Project pairs ("runner/project|runner/project") -> messages since Devon last wrote to either (XP_PAIR_MAX). */
+  private readonly xpPairs = new Map<string, number>();
+  /** Recent project_msg frames by id (in flight or done), so a replayed frame is answered, not delivered twice. */
+  private readonly xpDone = new Map<string, Promise<Record<string, unknown>>>();
+  /** Top managers whose latest input is another project's message: that turn's "finished" pushes nothing. */
+  private readonly xpQuiet = new Set<string>();
   /** Top managers whose reply was pushed this turn: their "finished" push is not sent too. */
   private readonly replyPushed = new Set<string>();
   private lastHello = new Map<string, RunnerHello & { seen: number }>();
@@ -931,6 +959,12 @@ export class ClaudeHub {
           }
         } else this.deps.log(`claude: handoff_req from ${conn.entry.id} for a session that is not its top manager`);
         return this.ack(conn, f.id);
+      }
+      case 'project_msg': {
+        // A top manager's message_project: answered with project_msg_result, acked after.
+        if (!conn.hello) return;
+        void this.projectMessage(conn, f);
+        return;
       }
       case 'update': {
         // Ephemeral progress of a self_update (runner/src/update.mjs).
@@ -1469,6 +1503,7 @@ export class ClaudeHub {
     } else if (k === 'user' && topManager) {
       // A new message: the next reply may push again.
       this.replyPushed.delete(row.id);
+      if (e.xp) this.xpQuiet.add(row.id); else this.xpQuiet.delete(row.id);
     }
     // An agent's job working again (a follow-up, or a worker's report waking
     // its manager) comes back out of the Archive until sweepAgentJobs files it again.
@@ -1497,6 +1532,7 @@ export class ClaudeHub {
       if (!this.watching(row.id)) phone = { title: e.urgent === true ? `Urgent: ${row.title}` : `${row.title} needs you`, body: pushClip(e.text, PUSH_BODY_MAX) };
     }
     if (notify === 'done' && topManager && this.replyPushed.has(row.id)) { notify = null; this.replyPushed.delete(row.id); }
+    if (notify === 'done' && topManager && this.xpQuiet.has(row.id)) notify = null; // another manager's question, not Devon's
     this.store.update(row.id, patch);
     const fresh = this.store.get(row.id)!;
     this.handoff?.onEvent(fresh, e);
@@ -1790,7 +1826,7 @@ export class ClaudeHub {
       const { blocks, fids } = this.content(id, o.text, o.images ?? [], paths);
       this.ingest(this.store.get(id)!, null, now, { k: 'user', text: o.text, images: fids, files: paths, by: o.spawnedBy ?? o.owner, ...(o.spawnedBy ? { agent: o.spawnedBy } : {}) });
       const from = o.spawnedBy ? 'agent' : o.from ?? 'devon';
-      if (o.manager && from === 'devon') this.owedFrom(id, false);
+      if (o.manager && from === 'devon') { this.owedFrom(id, false); this.devonWrote(this.store.get(id)!); }
       const team = this.teamArg(this.store.get(id)!);
       await this.request(o.runner, 'start', { sid: id, project: project.name, content: blocks, model: o.model || null, mode, title, from, ...(team ? { team } : {}), ...(o.bare ? { bare: true } : {}) });
     } catch (err) {
@@ -1810,6 +1846,76 @@ export class ClaudeHub {
     return this.online(runnerId) ? [...(this.runners.get(runnerId)!.hello!.features ?? [])] : [];
   }
 
+  /** Devon wrote to a manager: its project's message counts (XP_PAIR_MAX) start again. */
+  private devonWrote(row: SessionRow): void {
+    const me = `${row.runner}/${row.project}`;
+    for (const k of this.xpPairs.keys()) if (k.split('|').includes(me)) this.xpPairs.delete(k);
+  }
+
+  /**
+   * A top manager's message_project (runner team.mjs): delivered into the
+   * named project's manager chat exactly as an agent's send (labelled "From
+   * <project> manager", no reply owed, no push), queued and the machine woken
+   * when it is offline. Names match case-insensitively across every runner;
+   * "name@machine" picks one when a name is on several machines. A project
+   * without a live manager is an error listing those that have one: managers
+   * are never created here. Answered with `project_msg_result`, then acked.
+   */
+  async projectMessage(conn: RunnerConn, f: any): Promise<void> {
+    const id = String(f.id ?? '');
+    const answer = (r: Record<string, unknown>) => {
+      if (conn.ws.readyState === 1) conn.ws.send(JSON.stringify({ type: 'project_msg_result', id, ...r }));
+      this.ack(conn, id);
+    };
+    let r = this.xpDone.get(id);
+    if (!r) {
+      r = this.xpDeliver(conn, f).then((data) => ({ ok: true, data }), (e: Error) => ({ ok: false, error: e.message }));
+      this.xpDone.set(id, r);
+      if (this.xpDone.size > 200) this.xpDone.delete(this.xpDone.keys().next().value!);
+    }
+    answer(await r);
+  }
+
+  private async xpDeliver(conn: RunnerConn, f: any): Promise<Record<string, unknown>> {
+    const from = this.store.get(String(f.sid ?? ''));
+    if (!from || from.runner !== conn.entry.id || from.role !== 'manager' || from.parent_id) throw new Error('only a top manager can message another project');
+    const text = String(f.text ?? '').trim();
+    if (!text) throw new Error('text is required');
+    const all = this.store.managers();
+    const label = (r: SessionRow) => `${r.project}@${this.machineOf(r)}`;
+    const nameOf = (r: SessionRow) => (all.filter((m) => m.project.toLowerCase() === r.project.toLowerCase()).length > 1 ? label(r) : r.project);
+    const others = all.filter((m) => m.id !== from.id);
+    const listed = others.length ? `Projects with a manager: ${others.map(nameOf).sort().join(', ')}.` : 'No other project has a manager.';
+    const want = String(f.project ?? '').trim().toLowerCase();
+    const at = want.lastIndexOf('@');
+    const [name, where] = at > 0 ? [want.slice(0, at).trim(), want.slice(at + 1).trim()] : [want, ''];
+    const hits = others.filter((m) => m.project.toLowerCase() === name && (!where || m.runner.toLowerCase() === where || this.machineOf(m).toLowerCase() === where));
+    const audit = (decision: 'allow' | 'deny', reason: string, to?: SessionRow) => this.deps.audit?.log({ user: `${from.project} manager`, role: 'admin', source: 'system', method: 'claude.project_message', target: to?.id ?? String(f.project ?? '').slice(0, 120), params: { from: from.id, runner: from.runner, chars: text.length }, decision, reason: reason.slice(0, 300) });
+    if (hits.length !== 1) {
+      const why = hits.length ? `"${f.project}" is on several machines; name one: ${hits.map(label).sort().join(', ')}.` : `No project "${f.project}" with a manager. ${listed}`;
+      audit('deny', why);
+      throw new Error(why);
+    }
+    const to = hits[0]!;
+    const pair = [`${from.runner}/${from.project}`, `${to.runner}/${to.project}`].sort().join('|');
+    const n = this.xpPairs.get(pair) ?? 0;
+    if (n >= XP_PAIR_MAX) {
+      const why = `Refused: ${n} messages between ${from.project} and ${to.project} since Devon last wrote to either. Stop here and tell Devon what you need; the count starts again when he writes to either manager.`;
+      audit('deny', why, to);
+      throw new Error(why);
+    }
+    const me = nameOf(from);
+    const body = `[From the ${from.project} manager (${this.machineOf(from)}); answer with message_project({project: ${JSON.stringify(me)}}) if it needs one.]\n\n${text.slice(0, 20_000)}`;
+    let res: { queued: boolean };
+    try { res = await this.send(to, { text: body, by: `${from.project} manager`, from: 'agent', xp: true }); } catch (e) { audit('deny', (e as Error).message, to); throw e; }
+    this.xpPairs.set(pair, n + 1);
+    audit('allow', res.queued ? 'queued' : 'delivered', to);
+    const where_ = `${to.project} (${this.machineOf(to)})`;
+    return res.queued
+      ? { queued: true, to: where_, note: `${this.machineOf(to)} is offline: the message is queued and delivers when it is back (it is woken if it can be).` }
+      : { delivered: true, to: where_ };
+  }
+
   /**
    * A follow-up. While the session's runner is offline, reconnecting, or
    * updating itself, the message is HELD (claude_queue), shown in the chat as
@@ -1827,7 +1933,7 @@ export class ClaudeHub {
    * through the admin API. It is labelled as that agent in the chat and does
    * not make the manager owe a reply; the default is Devon's.
    */
-  async send(row: SessionRow, o: { text: string; images?: ImageIn[]; files?: FileIn[]; by: string; from?: SendFrom }): Promise<{ queued: boolean }> {
+  async send(row: SessionRow, o: { text: string; images?: ImageIn[]; files?: FileIn[]; by: string; from?: SendFrom; xp?: boolean }): Promise<{ queued: boolean }> {
     if (row.parent_id) throw new WorkerReadOnlyError();
     if (row.status === 'fault') throw new Error('this session was stopped by the billing guard; start a new one');
     const ro = this.readOnly(row);
@@ -1838,7 +1944,8 @@ export class ClaudeHub {
     const paths = online ? await this.uploadFiles(row.runner, row.cwd, o.files ?? []) : [];
     const { blocks, fids } = this.content(row.id, o.text, o.images ?? [], paths);
     const now = Date.now();
-    this.ingest(row, null, now, { k: 'user', text: o.text, images: fids, files: paths, by: o.by, ...(from === 'agent' ? { agent: o.by } : {}) });
+    this.ingest(row, null, now, { k: 'user', text: o.text, images: fids, files: paths, by: o.by, ...(from === 'agent' ? { agent: o.by } : {}), ...(o.xp ? { xp: true } : {}) });
+    if (from === 'devon') this.devonWrote(row);
     const msg = { session_id: row.id, runner: row.runner, ts: now, by: o.by, origin: from, blocks };
     // Behind anything already held for this session: order is kept.
     if (!online || this.store.hasQueued(row.id)) {

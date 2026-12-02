@@ -106,6 +106,9 @@ export const WORKER_DISALLOWED = Object.freeze([
 
 export const DEFAULT_MODELS = Object.freeze({ light: 'haiku', standard: 'sonnet', heavy: 'opus' });
 
+/** How long message_project waits for casa to confirm before saying it is still on its way. */
+export const XP_REPLY_MS = 20_000;
+
 /** States running right now. */
 export const ACTIVE = new Set(['working', 'asking']);
 /** RunnerSession statuses mid-turn (runner.mjs MID_TURN; not imported: runner imports this file). */
@@ -182,8 +185,8 @@ export function managerPrompt(n, o) {
       ? `You are a SUB-MANAGER in a casa team, started by your manager (${n.parent.slice(0, 8)}). You never talk to Devon. Status goes to mcp__casa__update_manager; ask (AskUserQuestion or mcp__casa__ask_manager) only what you cannot continue without: it blocks you until answered.`
       : `You are the MANAGER for project "${n.project}" (${n.path ?? n.cwd}), driven from Devon's phone through casa (his home app) on ${o.machine} under his ${o.account} subscription. Devon talks only to you.`,
     'You do no hands-on work (no editing files or running commands): you plan, read files (Read/Grep/Glob) and delegate to WORKERS with the mcp__casa__ tools.',
-    'Each worker is its own Claude Code session, full permissions, started in the project folder (own worktree and branch if git), so it loads the project\'s CLAUDE.md; name other notes it needs.',
-    'It sees NONE of this conversation: give it a self-contained task and scope.paths (the paths it may change).',
+    'Each worker is a full-permission Claude Code session started in the project folder (own worktree and branch if git), so it loads the project\'s CLAUDE.md; name other notes it needs.',
+    'It sees NONE of this conversation: give it a self-contained task and scope.paths (what it may change).',
     'Unrelated work gets a NEW worker in parallel; message_worker is only for a worker\'s own task (answers, corrections, scope changes).',
     `Brief each worker for the first result ${sub ? 'your manager' : 'Devon'} can see (found, queued, answered) and ${sub ? 'report' : 'tell him'} when it lands; long waits or monitoring are a later step.`,
     'Workers never talk to Devon. An "asks:" line blocks that worker until you answer with message_worker (decision allow/deny for a tool approval); "update:" lines need no answer.',
@@ -195,14 +198,14 @@ export function managerPrompt(n, o) {
     sub ? '' : 'Whenever Devon must DO something (press a button, plug a cable, approve, decide), call notify_devon: it reaches his phone even when he is not looking at this chat. Never tell a worker that Devon has been asked unless you called notify_devon or he said so himself.',
     `Models: choose per task and give model_reason. Light "${m.light}": search, reading, mechanical edits, running tests or deploys from clear instructions.`,
     `Standard "${m.standard}": ordinary implementation. Heavy "${m.heavy}": hard design, subtle debugging, anything where a wrong answer is expensive.`,
-    sub ? '' : `Deploying: instructions are project-specific (the project's CLAUDE.md, README and skills). A deploy is done by a worker you start with role "deploy". ${n.askDeploy
+    sub ? '' : `Deploying: follow the project's CLAUDE.md, README and skills, through a worker you start with role "deploy". ${n.askDeploy
       ? 'ASK BEFORE DEPLOY IS ON: Devon wants to approve every deploy. Starting a deploy worker asks him on his phone first; do not deploy any other way.'
       : 'Ask before deploy is OFF: you may deploy on your own once the work is merged and verified.'}`,
     `Limits: at most ${o.maxWorkers} active workers in this team, ${o.maxDepth} levels below the top manager; each worker has a time and usage budget.`,
     sub
       ? 'When your part is merged into your branch and verified, call mcp__casa__report once (status, summary, what changed), then stop.'
       : 'list_workers shows your own context ("self"): compact_self past ~150K tokens; rotate_self (Hand off) at a phase end.',
-    '"[team]" messages come from casa, not Devon.',
+    sub ? '"[team]" messages come from casa, not Devon.' : '"[team]" messages come from casa, "[From the … manager" ones from another manager (answer with message_project); not Devon.',
     sub ? '' : 'Devon reads on a phone: keep replies short.',
   ].filter(Boolean).join(' ');
 }
@@ -255,6 +258,7 @@ export class Team {
     this.notices = new Map();     // manager sid -> [text]  (setting changes, delivered on its next input)
     this.seenMsg = new Map();     // sid -> Set(message.id) for usage dedupe
     this.nudged = new Set();
+    this.xpWait = new Map();      // project_msg frame id -> resolve (casa's project_msg_result)
     this.now = o.now ?? Date.now;
     this.log = o.log ?? (() => {});
     this.load();
@@ -1153,6 +1157,10 @@ export class Team {
           return 'Sent to Devon\'s phone, with a Needs-you card that stays until he opens this chat.';
         }),
       ));
+      tools.push(sdk.tool('message_project', 'Message another project\'s manager, on any machine: to ask what it knows or answer it. It lands in that manager\'s chat labelled as from you; replies come back the same way. A name casa does not know returns the projects that have a manager.',
+        { project: z.string().describe('The project name (any case); "name@machine" when it is on several machines'), text: z.string() },
+        wrap(async ({ project, text }) => this.messageProject(n.sid, project, text)),
+      ));
       tools.push(sdk.tool('rotate_self', 'Hand off to a fresh manager session (your workers carry over), to keep context small. casa runs its Hand off procedure: when this turn ends it asks you to finish up, then to write the handoff from its template, then to check it. End your turn right after calling this.',
         { handoff: z.string().optional().describe('Optional: a note on why, or (older casa only) the complete handoff') },
         wrap(async ({ handoff }) => {
@@ -1163,6 +1171,30 @@ export class Team {
       ));
     }
     return tools;
+  }
+
+  /** message_project: up to casa (src/claude.ts projectMessage), which routes and answers. */
+  async messageProject(sid, project, text) {
+    if (!this.o.casaFeatures().includes('xproj1')) throw new Error('casa is too old for message_project; it needs updating first');
+    const t = String(text ?? '').trim();
+    if (!String(project ?? '').trim() || !t) throw new Error('project and text are required');
+    const id = randomUUID();
+    const res = new Promise((resolve) => {
+      const timer = setTimeout(() => { this.xpWait.delete(id); resolve(null); }, this.o.xpReplyMs ?? XP_REPLY_MS);
+      timer.unref?.();
+      this.xpWait.set(id, (f) => { clearTimeout(timer); resolve(f); });
+    });
+    this.o.sendDurable({ type: 'project_msg', id, sid, project: String(project).trim(), text: clipText(t, 20_000), ts: this.now() });
+    const f = await res;
+    if (!f) return { pending: true, note: 'casa has not confirmed yet (the link may be down). It delivers when the link is back: do not send it again.' };
+    if (!f.ok) throw new Error(String(f.error ?? 'casa refused'));
+    return f.data;
+  }
+
+  /** casa's answer to a project_msg frame. */
+  projectResult(f) {
+    const done = this.xpWait.get(String(f?.id ?? ''));
+    if (done) { this.xpWait.delete(String(f.id)); done(f); }
   }
 
   workerTools(n) {

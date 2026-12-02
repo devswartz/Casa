@@ -1446,3 +1446,49 @@ test('list_workers / wait_for_workers show each worker\'s latest line and its cu
   assert.equal(d.tool, 'Bash sleep 90 && curl -s http://shelfarr/requests (finished 30s ago)');
   assert.match(d.said, /\(2m ago\)$/);
 });
+
+// ------------------------------------------------------ message_project ---
+
+test('message_project: a top manager sends project_msg up to casa and returns its answer (delivered, queued, refused); never a worker\'s tool', async () => {
+  const h = setup({ features: ['scan1', 'team1', 'xproj1'] });
+  await h.startManager();
+  assert.ok(h.optsOf(MGR).allowedTools.includes('mcp__casa__message_project'));
+  assert.match(h.optsOf(MGR).systemPrompt.append, /"\[From the … manager" ones from another manager \(answer with message_project\)/);
+  // casa's side, faked: answer each frame by its id.
+  const answer = (data) => { const f = h.link.durable.filter((x) => x.type === 'project_msg').at(-1); h.link.emit('frame', { type: 'project_msg_result', id: f.id, ...data }); return f; };
+  const call = (args) => h.call(MGR, 'message_project', args);
+
+  let p = call({ project: 'drawing automation', text: 'How does the SolidWorks engine export DXF?' });
+  await until(() => h.link.durable.some((x) => x.type === 'project_msg'));
+  const f = answer({ ok: true, data: { delivered: true, to: 'Drawing Automation (Work PC)' } });
+  assert.deepEqual([f.sid, f.project, f.text], [MGR, 'drawing automation', 'How does the SolidWorks engine export DXF?']);
+  assert.deepEqual((await p).data, { delivered: true, to: 'Drawing Automation (Work PC)' });
+
+  p = call({ project: 'Sleepy', text: 'hi' });
+  await until(() => h.link.durable.filter((x) => x.type === 'project_msg').length === 2);
+  answer({ ok: true, data: { queued: true, to: 'Sleepy (Home PC)' } });
+  assert.equal((await p).data.queued, true);
+
+  p = call({ project: 'nope', text: 'hi' });
+  await until(() => h.link.durable.filter((x) => x.type === 'project_msg').length === 3);
+  answer({ ok: false, error: 'No project "nope" with a manager. Projects with a manager: Drawing Automation.' });
+  assert.match((await p).error, /Projects with a manager: Drawing Automation/);
+
+  const w = await h.call(MGR, 'start_worker', { task: 'write a.txt A', scope: { paths: ['a.txt'] }, model: 'haiku', model_reason: 't' });
+  await h.settle();
+  assert.ok(!h.optsOf(w.data.sid).allowedTools.includes('mcp__casa__message_project'), 'workers have no message_project');
+});
+
+test('message_project: an older casa is named, not silently dropped; no answer within the wait says it is still on its way', async () => {
+  const old = setup();
+  await old.startManager();
+  assert.match((await old.call(MGR, 'message_project', { project: 'x', text: 'hi' })).error, /casa is too old for message_project/);
+  assert.equal(old.link.durable.filter((x) => x.type === 'project_msg').length, 0);
+
+  const h = setup({ features: ['team1', 'xproj1'] });
+  await h.startManager();
+  h.r.team.o.xpReplyMs = 30;
+  const r = await h.call(MGR, 'message_project', { project: 'x', text: 'hi' });
+  assert.equal(r.data.pending, true);
+  assert.match(r.data.note, /do not send it again/);
+});

@@ -131,7 +131,7 @@ export class Runner {
       log: this.log,
       changed: () => this.sendAccounts(),
     });
-    o.link.on('frame', (f) => { if (f.type === 'req') this.onRequest(f); });
+    o.link.on('frame', (f) => { if (f.type === 'req') this.onRequest(f); else if (f.type === 'project_msg_result') this.team?.projectResult(f); });
     o.link.on('ready', (w) => { this.casaFeatures = Array.isArray(w?.features) ? w.features.map(String) : []; this.sendAccounts(); });
     this.team = this.c.teams !== false ? this.makeTeam() : null;
   }
