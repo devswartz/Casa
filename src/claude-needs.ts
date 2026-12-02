@@ -19,7 +19,8 @@
  * `seen_at`: the hub stamps it when Devon focuses the session (and while he
  * is looking at it), so an item is "unseen" while last_activity > seen_at.
  * Workers never appear: they answer to their manager. Archived sessions and
- * hidden projects never appear.
+ * hidden projects never appear. An agent's job (spawned_by) shows only its
+ * pending asks and notify_devon, never a fault or a finished team.
  */
 import type Database from 'better-sqlite3';
 import { hiddenProjects } from './claude-archive.js';
@@ -131,8 +132,9 @@ export function needsView(db: Database.Database, now = Date.now()): Need[] {
         at: row.notify_at, headline: clip(row.notify_text, 160), body: row.notify_text.length > 160 ? clip(row.notify_text, 600) : '', urgent: !!row.notify_urgent,
       });
     }
+    // An agent's job (spawned_by) is its agent's to read: only what needs Devon himself shows.
     const fresh = row.last_activity > seen && now - row.last_activity < NEEDS_STALE_MS;
-    if (!fresh) continue;
+    if (!fresh || row.spawned_by) continue;
     if (row.status === 'fault' || row.status === 'error') {
       const why = String(row.fault ?? row.detail ?? '');
       out.push({

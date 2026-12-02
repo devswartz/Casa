@@ -44,7 +44,7 @@ import type { Audit } from './audit.js';
 import { signedPath } from './sign.js';
 import { UsageService, UsageStore } from './usage.js';
 import { Handoffs, type HandoffTimeouts } from './handoff.js';
-import { deletedIds, migrateArchive, withHiddenProjects } from './claude-archive.js';
+import { agentJobsDone, deletedIds, migrateArchive, setArchived, treeOf, withHiddenProjects } from './claude-archive.js';
 import { accountsView, ACCOUNT_STALE_MS } from './account-view.js';
 import { needsView } from './claude-needs.js';
 import { codeStatus, type BuildInfo, type RunnerCode } from './build-info.js';
@@ -171,6 +171,14 @@ export interface SessionRow {
   seen_at?: number | null;
   /** A top manager's latest notify_devon (runner team.mjs): a Needs-you card until Devon opens the chat (seen_at). */
   notify_text?: string | null; notify_at?: number | null; notify_urgent?: number;
+  /**
+   * The agent that started this session through the admin API (`from: 'agent',
+   * as: '<name>'` on POST /sessions), or null for Devon's own. An agent's job
+   * is not one of Devon's projects: it is left out of the Projects list, never
+   * pushes, shows in Needs-you only when it really needs him (a pending ask or
+   * notify_devon), and archives itself once finished (sweepAgentJobs).
+   */
+  spawned_by?: string | null;
 }
 
 export type TeamRole = 'manager' | 'worker' | 'deploy';
@@ -296,6 +304,8 @@ export class ClaudeStore {
     const sc = new Set((this.db.prepare('PRAGMA table_info(claude_sessions)').all() as { name: string }[]).map((c) => c.name));
     for (const [n, t] of [['notify_text', 'TEXT'], ['notify_at', 'INTEGER'], ['notify_urgent', 'INTEGER NOT NULL DEFAULT 0']]) if (!sc.has(n!)) this.db.exec(`ALTER TABLE claude_sessions ADD COLUMN ${n} ${t}`);
     // Migration: a held message may be a new session's FIRST message (op 'start'), held for a sleeping machine.
+    // Migration: sessions an agent started (SessionRow.spawned_by).
+    if (!sc.has('spawned_by')) this.db.exec('ALTER TABLE claude_sessions ADD COLUMN spawned_by TEXT');
     if (!new Set((this.db.prepare('PRAGMA table_info(claude_queue)').all() as { name: string }[]).map((c) => c.name)).has('op')) this.db.exec("ALTER TABLE claude_queue ADD COLUMN op TEXT NOT NULL DEFAULT 'send'");
   }
 
@@ -1459,7 +1469,10 @@ export class ClaudeHub {
     } else if (k === 'user' && topManager) {
       // A new message: the next reply may push again.
       this.replyPushed.delete(row.id);
-    } else if (k === 'result' && !e.parent) {
+    }
+    // An agent's job working again (a follow-up, or a worker's report waking
+    // its manager) comes back out of the Archive until sweepAgentJobs files it again.
+    if (k === 'user' && row.spawned_by && row.archived && !row.parent_id) patch.archived = 0; else if (k === 'result' && !e.parent) {
       // The model has read Devon's message by now (it is attached at a tool
       // result, or it starts the next turn): text from here on answers him.
       const o = this.owed.get(row.id);
@@ -1654,6 +1667,8 @@ export class ClaudeHub {
   async pushAll(row: SessionRow, title: string, body: string): Promise<void> {
     const push = this.deps.push;
     if (!push?.configured()) return;
+    // An agent's job never reaches Devon's phone; what needs him is a Needs-you card.
+    if (row.spawned_by) return;
     if (row.parent_id) return; // workers never reach Devon
     const payload = { aps: { alert: { title, body }, sound: 'default', 'thread-id': `claude-${row.id}` }, casa_url: `casa://claude/${row.id}` };
     for (const token of push.devicesFor(row.owner)) {
@@ -1727,13 +1742,15 @@ export class ClaudeHub {
     id?: string; title?: string; kind?: SessionRow['kind']; archived?: boolean; bare?: boolean; firstEvent?: Record<string, unknown>;
     /** Whose words `text` is: Devon's (the default), or the Hand off procedure's. Only Devon is owed a reply. */
     from?: 'devon' | 'handoff' | 'casa';
+    /** The agent starting it (route: `from: 'agent', as`): an agent's job, see SessionRow.spawned_by. */
+    spawnedBy?: string;
   }): Promise<SessionRow> {
     const conn = this.runners.get(o.runner);
     // A sleeping machine that can be woken: Devon's new chat is created now,
     // its first message HELD (claude_queue op 'start'), and the machine woken;
     // it starts at the runner's hello like any held message. Checked against
     // its last hello. Files, Hand off and casa's own starts still need it online.
-    const held = !conn?.hello && !!this.wakeEntry(o.runner) && !(o.files ?? []).length && !o.bare && !o.id && (o.from ?? 'devon') === 'devon';
+    const held = !conn?.hello && !!this.wakeEntry(o.runner) && !(o.files ?? []).length && !o.bare && !o.id && (o.from ?? 'devon') === 'devon' && !o.spawnedBy;
     const hello = conn?.hello ?? (held ? this.lastHello.get(o.runner) : undefined);
     if (!hello) throw new OfflineError(o.runner);
     if (hello.fault) throw new Error(`runner ${o.runner} has a preflight fault: ${hello.fault.code}`);
@@ -1760,6 +1777,7 @@ export class ClaudeHub {
       ...(o.manager ? { role: 'manager' as const, root_id: id, ask_deploy: settings.ask_deploy ? 1 : 0, team_state: 'working' } : {}),
     });
     if (mode !== def) this.store.update(id, { mode_pinned: 1 });
+    if (o.spawnedBy) this.store.update(id, { spawned_by: o.spawnedBy });
     if (o.firstEvent) this.ingest(this.store.get(id)!, null, now, o.firstEvent);
     if (!conn?.hello) {
       const { blocks, fids } = this.content(id, o.text, o.images ?? [], []);
@@ -1770,8 +1788,8 @@ export class ClaudeHub {
     try {
       const paths = await this.uploadFiles(o.runner, project.path, o.files ?? []);
       const { blocks, fids } = this.content(id, o.text, o.images ?? [], paths);
-      this.ingest(this.store.get(id)!, null, now, { k: 'user', text: o.text, images: fids, files: paths, by: o.owner });
-      const from = o.from ?? 'devon';
+      this.ingest(this.store.get(id)!, null, now, { k: 'user', text: o.text, images: fids, files: paths, by: o.spawnedBy ?? o.owner, ...(o.spawnedBy ? { agent: o.spawnedBy } : {}) });
+      const from = o.spawnedBy ? 'agent' : o.from ?? 'devon';
       if (o.manager && from === 'devon') this.owedFrom(id, false);
       const team = this.teamArg(this.store.get(id)!);
       await this.request(o.runner, 'start', { sid: id, project: project.name, content: blocks, model: o.model || null, mode, title, from, ...(team ? { team } : {}), ...(o.bare ? { bare: true } : {}) });
@@ -1924,6 +1942,21 @@ export class ClaudeHub {
       this.expireQueue();
       for (const r of new Set(this.store.queued().map((q) => q.runner))) if (this.online(r)) this.kickQueue(r);
     } catch (e) { this.deps.log(`claude: queue tick: ${(e as Error).message}`); }
+    try { this.sweepAgentJobs(); } catch (e) { this.deps.log(`claude: agent-job sweep: ${(e as Error).message}`); }
+  }
+
+  /**
+   * Files finished agent jobs in the Archive (agentJobsDone): no timers per
+   * session, just this pass on the queue tick. Not closed: the process stays
+   * as any idle chat's does, so a follow-up resumes it (and un-archives it, ingest).
+   */
+  sweepAgentJobs(now = Date.now()): string[] {
+    const ids = agentJobsDone(this.store.db, now);
+    if (!ids.length) return ids;
+    for (const id of ids) setArchived(this.store.db, treeOf(this.store.db, this.store.get(id)!).map((s) => s.id), true);
+    this.deps.log(`claude: archived ${ids.length} finished agent job${ids.length === 1 ? '' : 's'} (${ids.map((i) => i.slice(0, 8)).join(', ')})`);
+    this.broadcastOverview();
+    return ids;
   }
 
   /**

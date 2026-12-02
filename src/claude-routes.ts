@@ -133,12 +133,38 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
     return row;
   };
 
+  /**
+   * `from: 'agent'` and/or `as: '<agent name>'`: the caller declares itself an
+   * agent (casa-api.sh signs in as Devon, so its credentials cannot say so).
+   * Returns the agent's name, null for Devon's own, or false once it has
+   * replied with the refusal. A device credential cannot use it.
+   */
+  const agentOf = (p: Principal, b: { from?: string; as?: string }, reply: any): string | null | false => {
+    if (b.from !== undefined && b.from !== 'agent' && b.from !== 'devon') { reply.code(400).send({ error: 'bad_from', detail: "from must be 'devon' or 'agent'" }); return false; }
+    if (b.from !== 'agent' && b.as === undefined) return null;
+    if (b.from === 'devon') { reply.code(400).send({ error: 'bad_from', detail: "'as' names an agent; it cannot be combined with from: 'devon'" }); return false; }
+    const name = String(b.as ?? 'agent');
+    if (!AGENT_NAME.test(name)) { reply.code(400).send({ error: 'bad_agent_name', detail: 'as: letters, digits and dashes, at most 41' }); return false; }
+    if (p.via === 'device') { reply.code(403).send({ error: 'agent_send_refused', detail: 'a device credential cannot send as an agent' }); return false; }
+    return name;
+  };
+  /** Audited under the agent's name, with the signed-in user beside it. */
+  const logAgent = (p: Principal, req: any, name: string, target: string, params: Record<string, unknown>) => audit.log({
+    user: name, role: p.role, device: p.device, source: 'ui', method: `${req.method} ${req.routeOptions?.url ?? req.url.split('?')[0]}`, target,
+    params: { from: 'agent', signed_in_as: p.user, ...params }, decision: 'allow' });
+
   app.get('/api/v1/claude', async (req, reply) => {
     if (!gate(req, reply)) return;
     return hub!.overview();
   });
 
-  app.post<{ Body: { runner?: string; project?: string; text?: string; images?: ImageIn[]; files?: FileIn[]; model?: string; mode?: Mode; manager?: boolean } }>(
+  /**
+   * A new session. `from: 'agent', as: '<name>'` (agentOf) makes it that
+   * agent's JOB, not one of Devon's projects: kept out of the Projects list,
+   * no pushes, a Needs-you card only for a pending ask or notify_devon, and
+   * archived by itself once finished (SessionRow.spawned_by, sweepAgentJobs).
+   */
+  app.post<{ Body: { runner?: string; project?: string; text?: string; images?: ImageIn[]; files?: FileIn[]; model?: string; mode?: Mode; manager?: boolean; from?: string; as?: string } }>(
     '/api/v1/claude/sessions', { bodyLimit: BODY_LIMIT }, async (req, reply) => {
       const p = gate(req, reply);
       if (!p) return;
@@ -148,9 +174,12 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
       if (b.mode && !(MODES as readonly string[]).includes(b.mode)) return reply.code(400).send({ error: 'bad_mode' });
       const bad = hub!.validateAttachments(b.images, b.files);
       if (bad) return reply.code(400).send({ error: 'bad_attachment', detail: bad });
-      log(p, req, `${b.runner}/${b.project}`, { mode: b.mode ?? 'default', model: b.model ?? null, images: (b.images ?? []).length, files: (b.files ?? []).length, manager: b.manager === true });
+      const agent = agentOf(p, b, reply);
+      if (agent === false) return;
+      const params = { mode: b.mode ?? 'default', model: b.model ?? null, images: (b.images ?? []).length, files: (b.files ?? []).length, manager: b.manager === true };
+      if (agent) logAgent(p, req, agent, `${b.runner}/${b.project}`, params); else log(p, req, `${b.runner}/${b.project}`, params);
       try {
-        return await hub!.start({ runner: String(b.runner ?? ''), project: String(b.project ?? ''), text, images: b.images, files: b.files, model: b.model ?? null, mode: b.mode, owner: p.user, manager: b.manager === true });
+        return await hub!.start({ runner: String(b.runner ?? ''), project: String(b.project ?? ''), text, images: b.images, files: b.files, model: b.model ?? null, mode: b.mode, owner: p.user, manager: b.manager === true, ...(agent ? { spawnedBy: agent } : {}) });
       } catch (err) { return fail(reply, err); }
     });
 
@@ -297,16 +326,12 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
       if (!text && !(b.images ?? []).length) return reply.code(400).send({ error: 'empty_prompt' });
       const bad = hub!.validateAttachments(b.images, b.files);
       if (bad) return reply.code(400).send({ error: 'bad_attachment', detail: bad });
-      const agent = b.from === 'agent' || b.as !== undefined;
-      if (b.from !== undefined && b.from !== 'agent' && b.from !== 'devon') return reply.code(400).send({ error: 'bad_from', detail: "from must be 'devon' or 'agent'" });
-      if (agent && b.from === 'devon') return reply.code(400).send({ error: 'bad_from', detail: "'as' names an agent; it cannot be combined with from: 'devon'" });
-      const name = agent ? String(b.as ?? 'agent') : p.user;
-      if (agent && !AGENT_NAME.test(name)) return reply.code(400).send({ error: 'bad_agent_name', detail: 'as: letters, digits and dashes, at most 41' });
-      if (agent && p.via === 'device') return reply.code(403).send({ error: 'agent_send_refused', detail: 'a device credential cannot send as an agent' });
-      if (agent) {
-        audit.log({ user: name, role: p.role, device: p.device, source: 'ui', method: `${req.method} ${req.routeOptions?.url ?? req.url.split('?')[0]}`, target: row.id,
-          params: { from: 'agent', signed_in_as: p.user, images: (b.images ?? []).length, files: (b.files ?? []).length, compact_first: !!b.compact_first }, decision: 'allow' });
-      } else log(p, req, row.id, { images: (b.images ?? []).length, files: (b.files ?? []).length, compact_first: !!b.compact_first });
+      const who = agentOf(p, b, reply);
+      if (who === false) return;
+      const agent = who !== null;
+      const name = who ?? p.user;
+      const params = { images: (b.images ?? []).length, files: (b.files ?? []).length, compact_first: !!b.compact_first };
+      if (agent) logAgent(p, req, name, row.id, params); else log(p, req, row.id, params);
       try {
         // Resume-after-idle: "Compact first" queues /compact ahead of the
         // message; the session's streaming input runs them in order.

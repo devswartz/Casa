@@ -122,6 +122,23 @@ export function deleteTree(db: Database.Database, filesDir: string, row: Session
   return { ids, ...counts };
 }
 
+/** How long a finished agent job stays out of the Archive, so its agent can read the result first. */
+export const AGENT_JOB_GRACE_MS = 2 * 60_000;
+
+/**
+ * Agent jobs (SessionRow.spawned_by) to archive now: top sessions that are
+ * idle or done, quiet for AGENT_JOB_GRACE_MS, with nothing pending (an ask
+ * waits for Devon in Needs-you) and no worker still working.
+ */
+export function agentJobsDone(db: Database.Database, now = Date.now()): string[] {
+  return (db.prepare(`SELECT s.id FROM claude_sessions s WHERE s.spawned_by IS NOT NULL AND s.archived = 0 AND s.parent_id IS NULL
+    AND s.status IN ('idle', 'done') AND s.last_activity <= ?
+    AND NOT EXISTS (SELECT 1 FROM claude_pending p WHERE p.session_id = s.id)
+    AND NOT EXISTS (SELECT 1 FROM claude_sessions w WHERE w.root_id = s.id AND w.parent_id IS NOT NULL
+      AND (w.team_state IN (${TEAM_ACTIVE.map(() => '?').join(', ')}) OR w.status IN ('starting', 'running', 'waiting')))`)
+    .all(now - AGENT_JOB_GRACE_MS, ...TEAM_ACTIVE) as { id: string }[]).map((r) => r.id);
+}
+
 // ------------------------------------------------------------- projects ---
 
 export interface HiddenProject { runner: string; project: string; hidden_at: number | null; hidden_by: string | null }

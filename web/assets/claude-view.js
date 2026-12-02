@@ -648,7 +648,8 @@ export function homeVerdict(ov) {
 
 /** The Projects rows' data: managers with their teams, and plain casa chats (no team), most recent first (Devon's choice, 2026-12-02). */
 export function homeProjects(ov) {
-  const sessions = ov?.sessions || [];
+  // An agent's job (spawned_by) is not a project: Needs-you shows it if it needs Devon, the Archive keeps it.
+  const sessions = (ov?.sessions || []).filter((s) => !s.spawned_by);
   const rows = [
     ...teamsOf(sessions),
     ...sessions.filter((s) => !s.parent_id && s.role !== 'manager' && !s.archived).map((s) => ({ manager: s, members: [] })),
