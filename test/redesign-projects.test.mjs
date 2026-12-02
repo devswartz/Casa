@@ -9,7 +9,7 @@ import { accountUsageCardsHtml, newWorkersLine, runsOutLine, usageHtml } from '.
 import { machinesSectionHtml } from '../web/assets/machines-view.js';
 
 const NOW = Date.parse('2026-12-01T16:00:00Z');
-const mgr = { id: 'm1', title: 'Notivelo', project: 'Notivelo', role: 'manager', status: 'running', pending: 0, runner: 'workpc' };
+const mgr = { id: 'm1', title: 'Notivelo', project: 'Notivelo', role: 'manager', status: 'running', pending: 0, runner: 'workpc', seen_at: NOW - 3_600_000 };   // pinned: the default 'since' is the real clock
 const w = (id, state, o = {}) => ({ id, title: `W ${id}`, team_state: state, created_at: NOW - 100_000 + 1000 * Number(id.slice(1)), last_activity: NOW - 120_000, ...o });
 
 test('hue: stable per name, in range, differs between projects', () => {
