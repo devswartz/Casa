@@ -455,8 +455,11 @@ export class Runner {
           this.checkCwd(a.cwd);
           if (a.takeover) await this.assertNotLive(a.sid);
           if (t) {
-            const p = this.c.projects.find((x) => withinProjects(a.cwd, [x]));
-            await this.team.addManager({ sid: a.sid, project: p?.name ?? a.project ?? '', cwd: a.cwd, ...t });
+            // casa's project for this session wins when its folder sits inside
+            // the session's cwd (a session moved to a project after it started).
+            const named = this.c.projects.find((x) => x.name === a.project && withinProjects(x.path, [{ path: a.cwd }]));
+            const p = named ?? this.c.projects.find((x) => withinProjects(a.cwd, [x]));
+            await this.team.addManager({ sid: a.sid, project: p?.name ?? a.project ?? '', cwd: a.cwd, path: named?.path ?? null, ...t });
           }
           s = this.newSession({ sid: a.sid, cwd: a.cwd, mode: t ? MANAGER_MODE : MODES.includes(a.mode) ? a.mode : this.fallbackMode(), model: a.model, resume: true, extras: this.bare.has(a.sid) || a.bare ? WRITER_EXTRAS : undefined });
         } else if (t) this.team.setSettings(a.sid, t);

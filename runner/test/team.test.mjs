@@ -776,6 +776,8 @@ test('the manager prompt: reply first, end the turn after delegating, notify_dev
   assert.match(top, /Whenever Devon must DO something \(press a button, plug a cable, approve, decide\), call notify_devon/);
   assert.match(top, /Never tell a worker that Devon has been asked unless you called notify_devon or he said so himself\./);
   assert.doesNotMatch(top, /Use wait_for_workers to block|Waiting is a choice/);
+  assert.match(top, /Brief each worker for the first result Devon can see \(found, queued, answered\) and tell him when it lands; long waits or monitoring are a later step\./);
+  assert.match(top, /started in the project folder .*so it loads the project's CLAUDE\.md/);
   const sub = managerPrompt({ ...n, parent: MGR, depth: 1, branch: 'casa/x' }, {});
   assert.doesNotMatch(sub, /outranks everything|notify_devon/);
   assert.match(sub, /After delegating, END YOUR TURN/);
@@ -1137,4 +1139,103 @@ test('reply first: while Devon is owed, the wait_for_workers snapshot says so; t
   h.r.emitFor('someone-else')({ k: 'text', text: 'not the manager' });
   assert.equal(h.team().devonOwed.has(MGR), true);
   for (const s of h.r.sessions.values()) s.close();
+});
+
+// ------------------------------------------- non-git locks, project dir ---
+
+/** A runner over plain (non-git) directories: `projects` = [[name, dir relative to a fresh base ('' = the base)]], in config order. */
+function plainSetup(projects) {
+  const base = mkdtempSync(join(tmpdir(), 'casa-plain-'));
+  const list = projects.map(([name, rel]) => { const path = rel ? join(base, rel) : base; mkdirSync(path, { recursive: true }); return { name, path }; });
+  const config = parseConfig(JSON.stringify({
+    runner: 'testrun', account: 'personal', machine: 'TEST', casa: 'wss://x.invalid/', secretFile: '/dev/null', tokenFile: '/dev/null',
+    configDir: join(base, 'cfg'), projects: list, worktreeRoot: join(base, 'wt'),
+  }));
+  const sdk = fakeSdk({ script: teamScript });
+  const link = fakeLink();
+  const r = new Runner({ config, sdk, z: fakeZ, link, readToken: () => TOKEN, log: () => {}, wakeDebounceMs: 5, parentEnv: { PATH: process.env.PATH, HOME: tmpdir() } });
+  link.emit('ready', { features: ['team1'] });
+  const req = async (op, args) => {
+    const rid = Math.random().toString(36).slice(2);
+    link.emit('frame', { type: 'req', rid, op, args });
+    await until(() => link.sent.find((f) => f.rid === rid), 4000, `reply to ${op}`);
+    return link.sent.find((f) => f.rid === rid);
+  };
+  const call = async (name, args = {}) => {
+    const q = [...sdk.calls.queries].reverse().find((x) => (x.options.sessionId ?? x.options.resume) === MGR);
+    const t = (await toolIn(q.options, name)(args)).content[0];
+    try { return JSON.parse(t.text); } catch { return t.text; }
+  };
+  return { base, list, r, sdk, req, call };
+}
+
+test('non-git: a finished worker releases its scope lock; messaging it back to work re-checks the lock', async () => {
+  const h = plainSetup([['plain', '']]);
+  assert.equal((await h.req('start', { sid: MGR, project: 'plain', mode: 'default', content: 'go', team: { role: 'manager' } })).ok, true);
+  const a = await h.call('start_worker', { task: 'map the services', scope: { paths: ['.'] } });
+  await until(() => h.r.team.get(a.sid).state === 'done', 4000, 'mapper done');
+  // The AudioBooks refusal (2026-12-02): a done read-only mapper held the whole tree.
+  const b = await h.call('start_worker', { task: 'hang', scope: { paths: ['books'] } });
+  assert.equal(typeof b, 'object', b);
+  // The finished mapper resuming would overlap the new worker: refused, with the holder named.
+  const back = await h.call('message_worker', { id: a.id, text: 'one more thing' });
+  assert.match(back, new RegExp(`scope lock: \\(whole tree\\) overlaps books, held by ${b.id}`));
+  assert.equal(h.r.team.get(a.sid).state, 'done', 'not resumed');
+  for (const s of h.r.sessions.values()) s.close();
+});
+
+test('a done git worker keeps its lock, and the refusal says to merge or stop it (not wait)', async () => {
+  const h = setup();
+  await h.startManager();
+  const w = await h.call(MGR, 'start_worker', { task: 'write a.txt x', scope: { paths: ['a.txt'] } });
+  await h.settle();
+  assert.match((await h.call(MGR, 'start_worker', { task: 'x', scope: { paths: ['a.txt'] } })).error, new RegExp(`held by ${w.data.id} .*\\(done\\)\\. Merge or stop it first`));
+  h.r.live(MGR)?.close();
+});
+
+test('a manager whose session runs in an ancestor of its project folder starts workers in the project folder', async () => {
+  // AudioBooks: the session started in /home/agent ("home") and was moved to the AudioBooks project.
+  const h = plainSetup([['Books', 'books'], ['home', '']]);
+  const books = h.list.find((p) => p.name === 'Books').path;
+  const res = await h.req('send', { sid: MGR, project: 'Books', cwd: h.base, mode: 'default', content: [{ type: 'text', text: 'resume' }], team: { role: 'manager' } });
+  assert.equal(res.ok, true, res.error);
+  const n = h.r.team.get(MGR);
+  assert.deepEqual([n.project, n.cwd, n.path], ['Books', h.base, books]);
+  assert.match(managerPrompt(n, {}), new RegExp(`project "Books" \\(${books}\\)`));
+  const w = await h.call('start_worker', { task: 'hang', scope: { paths: ['x'] } });
+  assert.equal(h.r.team.get(w.sid).cwd, books);
+  assert.equal(h.sdk.calls.queries.at(-1).options.cwd, books, 'the project CLAUDE.md loads from here');
+  // An unrelated or absent project name changes nothing.
+  await h.r.team.addManager({ sid: 'other', project: 'home', cwd: h.base });
+  assert.equal(h.r.team.get('other').path, null);
+  for (const s of h.r.sessions.values()) s.close();
+});
+
+// ------------------------------------------------------------- progress ---
+
+test('list_workers / wait_for_workers show each worker\'s latest line and its current or last tool call, with ages', () => {
+  let t = 1_000_000;
+  const team = new Team({ sdk: fakeSdk(), z: fakeZ, wt: {}, launch: () => {}, live: () => null, sendDurable: () => {}, emit: () => {}, casaFeatures: () => ['team1'], now: () => t });
+  const n = { sid: 'w1234567', parent: 'm', role: 'worker', state: 'working', scope: [''], usage: { input: 0, output: 0, cache_read: 0, cache_write: 0, units: 0 }, lastTs: t };
+  team.nodes.set(n.sid, n);
+  assert.deepEqual([team.describe(n).said, team.describe(n).tool], [null, null]);
+  const long = 'x'.repeat(300);
+  team.observe(n, { type: 'assistant', parent_tool_use_id: null, message: { content: [
+    { type: 'text', text: `Logged in.\n\n7 requests exist; waiting for the search queue ${long}` },
+    { type: 'tool_use', id: 'tu1', name: 'Bash', input: { command: 'sleep 90 &&\n  curl -s http://shelfarr/requests', description: 'wait' } },
+  ] } });
+  t += 95_000;
+  let d = team.describe(n);
+  assert.ok(d.said.startsWith('7 requests exist; waiting for the search queue xxx'));
+  assert.ok(d.said.length < 180, 'about 160 characters');
+  assert.match(d.said, /… \(1m ago\)$/);
+  assert.equal(d.tool, 'Bash sleep 90 && curl -s http://shelfarr/requests (running for 1m)');
+  // A subagent's tool result does not end the main thread's call; its own result does.
+  team.observe(n, { type: 'user', parent_tool_use_id: 'task', message: { content: [{ type: 'tool_result', tool_use_id: 'tu1' }] } });
+  assert.match(team.describe(n).tool, /running for/);
+  team.observe(n, { type: 'user', parent_tool_use_id: null, message: { content: [{ type: 'tool_result', tool_use_id: 'tu1' }] } });
+  t += 30_000;
+  d = team.describe(n);
+  assert.equal(d.tool, 'Bash sleep 90 && curl -s http://shelfarr/requests (finished 30s ago)');
+  assert.match(d.said, /\(2m ago\)$/);
 });

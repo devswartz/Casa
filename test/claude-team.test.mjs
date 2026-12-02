@@ -139,6 +139,8 @@ test('every message, compact and fresh to a manager carries its team argument', 
   const sends = r.got.filter((f) => f.op === 'send');
   assert.equal(sends.length, 2);
   for (const s of sends) assert.equal(s.args.team.role, 'manager');
+  // And its project: the runner starts workers in that project's folder when the session runs in an ancestor of it.
+  for (const s of sends) assert.equal(s.args.project, store.get(mgr.id).project);
   // Fresh start is the Hand off procedure now; a runner without handoff1 is refused by name, nothing sent.
   store.update(mgr.id, { status: 'idle' });
   await assert.rejects(() => hub.fresh(store.get(mgr.id), 'devon'), /too old for Hand off/);

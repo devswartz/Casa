@@ -1779,7 +1779,7 @@ export class ClaudeHub {
     if (m.origin === 'devon' && row.role === 'manager' && !row.parent_id) this.owedFrom(row.id, busy);
     const takeover = row.origin === 'takeover' && !this.store.events(row.id).some((x) => x.e.k === 'init');
     const team = this.teamArg(row);
-    await this.request(row.runner, 'send', { sid: row.id, cwd: row.cwd, mode: row.mode, model: row.model, content: m.blocks, takeover, from: m.origin, ...(team ? { team } : {}) });
+    await this.request(row.runner, 'send', { sid: row.id, project: row.project, cwd: row.cwd, mode: row.mode, model: row.model, content: m.blocks, takeover, from: m.origin, ...(team ? { team } : {}) });
   }
 
   private hold(row: SessionRow, m: { session_id: string; runner: string; ts: number; by: string; origin: SendFrom; blocks: unknown[] }): void {
@@ -1884,7 +1884,7 @@ export class ClaudeHub {
     this.ingest(row, null, Date.now(), { k: 'user', text: '/compact', by, command: true });
     try {
       const team = this.teamArg(row);
-      await this.request(row.runner, 'send', { sid: row.id, cwd: row.cwd, mode: row.mode, model: row.model, content: '/compact', takeover: false, from: 'casa', ...(team ? { team } : {}) });
+      await this.request(row.runner, 'send', { sid: row.id, project: row.project, cwd: row.cwd, mode: row.mode, model: row.model, content: '/compact', takeover: false, from: 'casa', ...(team ? { team } : {}) });
     } catch (err) {
       this.ingest(this.store.get(row.id)!, null, Date.now(), { k: 'note', level: 'error', text: `Compact not delivered: ${(err as Error).message}` });
       throw err;

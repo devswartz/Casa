@@ -257,6 +257,8 @@ function runnerSetup({ workerReset = R_WORK, probe } = {}) {
   const link = fakeLink();
   const r = new Runner({
     config, sdk, z: fakeZ, link, readToken: (n = 'personal') => TOKENS[n], log: () => {}, wakeDebounceMs: 5,
+    // The account book's clock: the fixture's resets are fixed dates (R_WORK passed on 2026-12-02).
+    now: () => T0,
     parentEnv: { PATH: process.env.PATH, HOME: tmpdir() },
     probeAccount: probe ?? (async (n) => (n === 'work' ? win(0.30, R_WORK) : win(0.85, R_PERSONAL))),
   });
