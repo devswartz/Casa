@@ -201,6 +201,22 @@ CASA_CLAUDE_RUNNERS=ct105:personal:<HASH>
 More runners go in the same variable, comma-separated (`id:account:sha256`).
 A machine with tokens for several accounts lists them joined by `+`, its
 DEFAULT first: `ct105:personal+work:<HASH>`. See "Several accounts" below.
+
+### Waking a sleeping machine (`wake1`)
+
+casa's Wake button wakes a machine from SLEEP (not hibernate or shutdown) with
+a Wake-on-LAN magic packet. casa runs in Docker on another box, so an
+always-on runner on the same LAN sends it (op `wake`, `src/wake.mjs`: node
+dgram to the broadcast, 255.255.255.255 and the machine's address, UDP 9 and
+7). In `/opt/casa/.env`:
+
+```
+CASA_CLAUDE_WAKE=homepc:08B4D2EC4F28:192.168.12.255:192.168.12.179:ct105
+```
+
+`<runner>:<mac, 12 hex>:<broadcast>:<directed ip>:<waker runner>`, comma
+separated. Bad entries are logged and shown on Usage → Machines. **Update the
+waker's runner first** (it must advertise `wake1`), then casa.
 In `/opt/casa/config/policy.yaml`, under `surfaces:`:
 
 ```

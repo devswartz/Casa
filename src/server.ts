@@ -17,7 +17,7 @@ import { People, loadPeople } from './people.js';
 import { CRED_PREFIX, DeviceCreds, denyScoped, devicePrincipal } from './devicecreds.js';
 import { serveStatic } from './static.js';
 import { MapNudge, fanOut } from './nudge.js';
-import { ClaudeHub, ClaudeStore, authenticateRunner, claudeAvailableFor, parseRunners } from './claude.js';
+import { ClaudeHub, ClaudeStore, authenticateRunner, claudeAvailableFor, parseRunners, parseWake } from './claude.js';
 import { registerClaudeRoutes } from './claude-routes.js';
 import { loadBuildInfo } from './build-info.js';
 import { heartbeat } from './heartbeat.js';
@@ -645,10 +645,12 @@ registerRoutes(app, { policy, audit, ha, push, chat, people, creds });
  */
 const claudeRunners = parseRunners(env.claudeRunners);
 for (const prob of claudeRunners.problems) app.log.error(`CASA_CLAUDE_RUNNERS: ${prob}`);
+const claudeWake = parseWake(env.claudeWake, claudeRunners.entries.map((e) => e.id));
+for (const prob of claudeWake.problems) app.log.error(`CASA_CLAUDE_WAKE: ${prob}`);
 const claude = claudeAvailableFor((k) => (k === 'CASA_FIXTURE_FILE' ? env.fixtureFile : k === 'CASA_CLAUDE_RUNNERS' ? env.claudeRunners : undefined))
   ? new ClaudeHub(new ClaudeStore(env.dataDir), claudeRunners.entries, {
       push, audit, log: (m) => app.log.info(m), signingSecret: env.signingSecret, urlTtlSec: env.assetUrlTtlSec, tz: env.tz,
-      defaultMode: env.claudeDefaultMode, build: loadBuildInfo(),
+      defaultMode: env.claudeDefaultMode, build: loadBuildInfo(), wake: claudeWake.entries, wakeProblems: claudeWake.problems,
     })
   : null;
 if (claude) app.log.info(`claude: built from ${claude.build.commit ? claude.build.commit.slice(0, 7) : 'an unknown commit (no build-info.json; runner versions are shown without a head)'}`);

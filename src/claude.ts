@@ -24,6 +24,12 @@
  * first as its default and may only list accounts from this set; a usage
  * frame or worker for any other account is refused.
  *
+ * A sleeping machine can be woken from casa's Wake button (Wake-on-LAN). The
+ * packet must come from the LAN, so another, always-on runner sends it:
+ *     CASA_CLAUDE_WAKE=homepc:08B4D2EC4F28:192.168.12.255:192.168.12.179:ct105
+ * i.e. <runner>:<mac, 12 hex>:<broadcast>:<directed ip>:<waker runner>, comma
+ * separated. Bad entries are logged and ignored, never guessed at.
+ *
  * Absent on the demo instance — no runners configured, and fixture mode
  * refuses on top — so the surface does not exist there at all.
  */
@@ -68,6 +74,32 @@ export function parseRunners(spec: string): { entries: RunnerEntry[]; problems: 
     if (accounts.length > 1 && accounts.some((a) => !ACCOUNT.test(a))) { problems.push(`runner ${id}: account names joined by + must be lowercase letters, digits and dashes`); continue; }
     if (new Set(accounts).size !== accounts.length) { problems.push(`runner ${id}: an account is listed twice`); continue; }
     entries.push({ id, account: accounts[0]!, accounts, hash });
+  }
+  return { entries, problems };
+}
+
+/** A machine casa can wake, and the runner that sends the packet for it. */
+export interface WakeEntry { runner: string; mac: string; broadcast: string; ip: string; waker: string }
+
+const IPV4 = /^(25[0-5]|2[0-4]\d|1?\d?\d)(\.(25[0-5]|2[0-4]\d|1?\d?\d)){3}$/;
+
+/** `runner:mac:broadcast:ip:waker` entries, comma separated. `known` (the configured runner ids) is checked when given. */
+export function parseWake(spec: string, known?: string[]): { entries: WakeEntry[]; problems: string[] } {
+  const entries: WakeEntry[] = [];
+  const problems: string[] = [];
+  for (const raw of String(spec ?? '').split(',').map((x) => x.trim()).filter(Boolean)) {
+    const f = raw.split(':');
+    if (f.length !== 5 || f.some((x) => !x)) { problems.push(`malformed wake entry (want runner:mac:broadcast:ip:waker): ${raw.slice(0, 40)}`); continue; }
+    const [runner, mac, broadcast, ip, waker] = f as [string, string, string, string, string];
+    if (!RUNNER_ID.test(runner)) { problems.push(`bad wake runner id ${runner}`); continue; }
+    if (!/^[0-9a-fA-F]{12}$/.test(mac)) { problems.push(`wake ${runner}: the MAC must be 12 hex digits without separators`); continue; }
+    if (!IPV4.test(broadcast) || !IPV4.test(ip)) { problems.push(`wake ${runner}: the broadcast and directed addresses must be IPv4`); continue; }
+    if (!RUNNER_ID.test(waker)) { problems.push(`wake ${runner}: bad waker runner id ${waker}`); continue; }
+    if (known && !known.includes(runner)) { problems.push(`wake ${runner}: not a configured runner`); continue; }
+    if (known && !known.includes(waker)) { problems.push(`wake ${runner}: waker ${waker} is not a configured runner`); continue; }
+    if (waker === runner) { problems.push(`wake ${runner}: a machine cannot wake itself`); continue; }
+    if (entries.some((e) => e.runner === runner)) { problems.push(`duplicate wake entry for ${runner}`); continue; }
+    entries.push({ runner, mac: mac.toUpperCase(), broadcast, ip, waker });
   }
   return { entries, problems };
 }
@@ -569,6 +601,13 @@ export class LiveSessionsError extends Error {
 /** The runner cannot do it at all (too old, busy): a 409 with the reason. */
 export class UpdateUnavailableError extends Error {}
 
+/** A wake casa cannot even attempt (no entry, waker offline or too old): a 409 with the reason. */
+export class WakeUnavailableError extends Error {}
+
+/** A wake as the page sees it. `waiting` until the machine's runner says hello. */
+export interface RunnerWake { state: 'waiting' | 'done' | 'failed'; by: string; started: number; ended: number | null; error: string | null; sent: number }
+export const WAKE_TIMEOUT_MS = 3 * 60_000;
+
 /** An update with no word from the runner for this long is shown as failed. */
 export const UPDATE_SILENT_MS = 20 * 60_000;
 
@@ -616,6 +655,9 @@ export class ClaudeHub {
   readonly usage = new Map<string, Usage>();
   /** Each runner's latest self-update (in memory: a casa restart forgets a finished one). */
   readonly updates = new Map<string, RunnerUpdate>();
+  /** Each wakeable machine's latest wake (in memory), and the timers that fail one that never comes back. */
+  readonly wakes = new Map<string, RunnerWake>();
+  private readonly wakeTimers = new Map<string, NodeJS.Timeout>();
   /** Usage analytics over every transcript the runners scan (src/usage.ts). */
   readonly useStore: UsageStore;
   readonly use: UsageService;
@@ -631,7 +673,7 @@ export class ClaudeHub {
   constructor(
     readonly store: ClaudeStore,
     readonly entries: RunnerEntry[],
-    readonly deps: { push: Push | null; audit: Audit | null; log: (m: string) => void; signingSecret: string; urlTtlSec?: number; tz?: string; defaultMode?: string; handoff?: Partial<HandoffTimeouts>; build?: BuildInfo; duplicateProbeMs?: number },
+    readonly deps: { push: Push | null; audit: Audit | null; log: (m: string) => void; signingSecret: string; urlTtlSec?: number; tz?: string; defaultMode?: string; handoff?: Partial<HandoffTimeouts>; build?: BuildInfo; duplicateProbeMs?: number; wake?: WakeEntry[]; wakeProblems?: string[]; wakeTimeoutMs?: number },
   ) {
     this.useStore = new UsageStore(store.db);
     this.use = new UsageService(this.useStore, {
@@ -964,6 +1006,7 @@ export class ClaudeHub {
     }
     this.reconcile(conn.entry.id, h.live ?? []);
     this.updateOnHello(conn.entry.id, h.code ?? null, typeof h.updating === 'string' ? h.updating : null);
+    this.wakeOnHello(conn.entry.id);
     // `features` lets a runner tell what this casa can store, so a newer
     // runner never sends a kind an older casa would silently drop.
     conn.ws.send(JSON.stringify({ type: 'welcome', features: FEATURES }));
@@ -1005,6 +1048,65 @@ export class ClaudeHub {
     this.updates.set(runnerId, u);
     this.broadcastOverview();
     return u;
+  }
+
+  // ------------------------------------------------------------- wake ---
+  wakeEntry(runnerId: string): WakeEntry | null { return (this.deps.wake ?? []).find((w) => w.runner === runnerId) ?? null; }
+
+  /**
+   * Devon's Wake button: ask the machine's waker runner (one on the LAN) to
+   * send the magic packet, then track whether the machine's own runner comes
+   * online. Wake works only from sleep, so "did not come back" says so.
+   */
+  async wakeRunner(runnerId: string, by: string): Promise<{ already_online: boolean; wake: RunnerWake | null }> {
+    if (!this.entries.some((e) => e.id === runnerId)) throw new Error('unknown runner');
+    const w = this.wakeEntry(runnerId);
+    if (!w) throw new WakeUnavailableError(`${runnerId} has no wake entry; add it to CASA_CLAUDE_WAKE`);
+    if (this.online(runnerId)) return { already_online: true, wake: null };
+    const cur = this.wakes.get(runnerId);
+    // A second tap right after the first is the same wake, not another packet.
+    if (cur?.state === 'waiting' && Date.now() - cur.started < 10_000) return { already_online: false, wake: cur };
+    const waker = this.runners.get(w.waker);
+    if (!waker?.hello || waker.ws.readyState !== 1) throw new WakeUnavailableError(`${w.waker}, which sends the wake packet for ${runnerId}, is offline; nothing was sent`);
+    if (!(waker.hello.features ?? []).includes('wake1')) throw new WakeUnavailableError(`${w.waker}'s runner predates wake; update it first`);
+    const res = await this.request<any>(w.waker, 'wake', { mac: w.mac, broadcast: w.broadcast, ip: w.ip }, 20_000);
+    const sent = Array.isArray(res?.sent) ? res.sent.length : 0;
+    if (!sent) throw new Error(`${w.waker} reported no packet sent`);
+    const wake: RunnerWake = { state: 'waiting', by, started: Date.now(), ended: null, error: null, sent };
+    this.wakes.set(runnerId, wake);
+    clearTimeout(this.wakeTimers.get(runnerId));
+    const t = setTimeout(() => this.wakeFinish(runnerId, wake, 'failed'), this.deps.wakeTimeoutMs ?? WAKE_TIMEOUT_MS);
+    t.unref?.();
+    this.wakeTimers.set(runnerId, t);
+    this.broadcastOverview();
+    return { already_online: false, wake };
+  }
+
+  private wakeOnHello(runnerId: string): void {
+    const wake = this.wakes.get(runnerId);
+    if (wake?.state === 'waiting') this.wakeFinish(runnerId, wake, 'done');
+  }
+
+  private wakeFinish(runnerId: string, wake: RunnerWake, state: 'done' | 'failed'): void {
+    if (this.wakes.get(runnerId) !== wake || wake.state !== 'waiting') return;
+    clearTimeout(this.wakeTimers.get(runnerId));
+    this.wakeTimers.delete(runnerId);
+    wake.state = state;
+    wake.ended = Date.now();
+    if (state === 'failed') wake.error = `${runnerId} did not come back within ${Math.round((this.deps.wakeTimeoutMs ?? WAKE_TIMEOUT_MS) / 60_000)} min. Wake works only from sleep, not hibernate or shutdown`;
+    const secs = Math.round((wake.ended - wake.started) / 1000);
+    this.deps.log(`claude: wake of ${runnerId} ${state === 'done' ? `done, online after ${secs} s` : 'FAILED: it did not come back'}`);
+    this.deps.audit?.log({ user: wake.by, role: 'admin', source: 'system', method: 'claude.runner_wake', target: runnerId, params: { sent: wake.sent, seconds: secs }, decision: state === 'done' ? 'allow' : 'deny', reason: state === 'done' ? `online after ${secs} s` : wake.error!.slice(0, 300) });
+    this.broadcastOverview();
+  }
+
+  /** What the page needs about waking this runner; null when it has no wake entry. */
+  private wakeView(runnerId: string) {
+    const w = this.wakeEntry(runnerId);
+    if (!w) return null;
+    const waker = this.runners.get(w.waker);
+    const ready = !!waker?.hello && waker.ws.readyState === 1 && (waker.hello.features ?? []).includes('wake1');
+    return { waker: w.waker, ready, ...(this.wakes.get(runnerId) ?? { state: null, by: null, started: null, ended: null, error: null, sent: 0 }) };
   }
 
   private lastUpdateWord(u: RunnerUpdate): number { return u.steps.at(-1)?.at ?? u.started; }
@@ -1328,7 +1430,7 @@ export class ClaudeHub {
         projects: h?.projects ?? [], models: h?.models ?? [], commands: h?.commands ?? [],
         fault: h?.fault ?? null, features: h?.features ?? [], default_mode: this.defaultModeFor(en.id),
         // The runner's checkout against casa's build (src/build-info.ts), and its latest self-update.
-        code: h?.code ?? null, code_status: codeStatus(h?.code ?? null, this.build), update: this.updateView(en.id),
+        code: h?.code ?? null, code_status: codeStatus(h?.code ?? null, this.build), update: this.updateView(en.id), wake: this.wakeView(en.id),
         usage: this.usage.get(en.account) ?? null,
         // Every account workers may use here (the default first), and Devon's
         // Auto / <account> choice. A runner that predates accounts1 shows its
@@ -1364,6 +1466,7 @@ export class ClaudeHub {
       sessions: this.store.list(),
       projects: this.store.allProjectSettings(),
       rejected: this.rejected.slice(0, 5),
+      wake_problems: this.deps.wakeProblems ?? [],
       push: { configured: this.deps.push?.configured() ?? false, ...this.pushStats },
       files: this.deps.signingSecret !== '',
       // origin/main's head as of casa's own deploy (src/build-info.ts).

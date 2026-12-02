@@ -6,9 +6,9 @@
  * when there is one. Pure functions from the overview to HTML.
  */
 import { esc } from './parts.js?v=25';
-import { accountLabel, ago, lastError, machineName, multiAccount, runnerState, workerAccountHtml } from './claude-view.js?v=25';
+import { accountLabel, ago, asleep, lastError, machineName, multiAccount, runnerState, wakeButtonHtml, wakeNote, wakeResultHtml, workerAccountHtml } from './claude-view.js?v=25';
 
-const STATE = { on: 'Online', off: 'Offline', bad: 'Needs a look' };
+const STATE = { on: 'Online', off: 'Offline', bad: 'Needs a look', asleep: 'Asleep' };
 const MAX_PROJECTS = 8;
 const LIVE = new Set(['starting', 'running', 'waiting', 'idle']);
 const short = (c) => (c ? String(c).slice(0, 7) : '');
@@ -93,8 +93,10 @@ export function machineCardHtml(r, ov, ext = {}, now = Date.now()) {
   const err = lastError(r, ov, ext, now);
   const projs = (r.projects || []).map((p) => p.name);
   const shown = projs.slice(0, MAX_PROJECTS);
+  const word = st === 'off' && asleep(r) ? 'asleep' : st;
   return `<section class="mcard ${st}">
-    <h4><i></i><b>${esc(machineName(r, ov))}</b><s>${esc(STATE[st])}${since ? ` · ${esc(since)}` : ''}</s></h4>
+    <h4><i></i><b>${esc(machineName(r, ov))}</b><s>${esc(STATE[word])}${since ? ` · ${esc(since)}` : ''}</s>${wakeButtonHtml(r)}</h4>
+    ${wakeResultHtml(r, now)}${wakeNote(r)}
     <dl>
       <dt>${accts.length > 1 ? 'Accounts' : 'Account'}</dt><dd>${accts.map((a) => `${esc(accountLabel(a.name))}${accts.length > 1 && a.default ? ' <s>manager</s>' : ''}`).join(' · ')}</dd>
       ${multiAccount(r) ? `<dt>New workers</dt><dd>${workerAccountHtml(r)}<p>${esc(routingWords(r))}</p></dd>` : ''}
@@ -108,5 +110,6 @@ export function machineCardHtml(r, ov, ext = {}, now = Date.now()) {
 export function machinesSectionHtml(ov, ext = {}, now = Date.now()) {
   const rs = ov?.runners || [];
   if (!rs.length) return '';
-  return `<h2 class="msec">Machines</h2><div class="mgrid">${rs.map((r) => machineCardHtml(r, ov, ext, now)).join('')}</div>`;
+  const bad = (ov?.wake_problems || []).map((x) => `<p class="mupd merr">CASA_CLAUDE_WAKE: ${esc(x)}</p>`).join('');
+  return `<h2 class="msec">Machines</h2>${bad}<div class="mgrid">${rs.map((r) => machineCardHtml(r, ov, ext, now)).join('')}</div>`;
 }

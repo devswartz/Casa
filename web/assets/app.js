@@ -16,7 +16,7 @@ import { appDetailHtml, appsHtml } from './apps-view.js?v=25';
 import { detailHtml } from './thing-view.js?v=25';
 import { createMapTab, standDownIfRevoked } from './map-view.js?v=25';
 import {
-  ago, askHtml, attachVerdict, composerHtml, isHeic, extComposer, extHeadHtml, extViewState, latestTodos, listHtml, logHtml, machineName, md, mergeSessions,
+  ago, askHtml, attachVerdict, composerHtml, isHeic, extComposer, extHeadHtml, extViewState, latestTodos, listHtml, logHtml, machineName, md, mergeSessions, wakeButtonHtml, wakeResultHtml,
   newHtml, sessionHeadHtml, todoHtml,
 } from './claude-view.js?v=25';
 import { archiveConfirm, archivedHtml, deleteConfirm, handoffDocHtml, handoffSheetHtml, handoffTarget, movedHtml } from './handoff-view.js?v=25';
@@ -1541,6 +1541,7 @@ function claudeFrame(f) {
     claudePaintSide();
     if (!CL.sid && CL.route === 'claude') claudePaintList();
     usagePaintMachines();
+    if (CL.route === 'claude/new') claudeWakePaint();
     if (S.view === 'claude') claudeLoadExt();
     return;
   }
@@ -1868,6 +1869,9 @@ function claudePaintLog() {
   CL.follow?.changed(); // follows only while the reader is at the bottom
 }
 
+/** The machine chosen in New, when it is asleep: nothing can start there until it is woken. */
+const claudeNewAsleep = () => $('view-claude')?.querySelector('form[data-form="new"]')?.dataset.asleep || '';
+
 function claudePaintComposer() {
   const c = $('cl-comp');
   if (!c) return;
@@ -1888,7 +1892,7 @@ function claudePaintComposer() {
     ext = { online: !!r?.online, ...extComposer(state, machineName(r, CL.ov) || CL.extView.runner, CL.extView.x) };
   }
   c.innerHTML = composerHtml({
-    online: isNew ? true : ext ? ext.online : CL.online,
+    online: isNew ? !claudeNewAsleep() : ext ? ext.online : CL.online,
     status: isNew || ext ? 'idle' : CL.session?.status,
     draft: CL.draft, commands: claudeCommands(), slash: CL.slash,
     notice: ext?.notice || null,
@@ -1993,6 +1997,7 @@ async function claudeSend(compactFirst) {
     }
     if (CL.route === 'claude/new') {
       const form = $('view-claude').querySelector('form[data-form="new"]');
+      if (form.dataset.asleep) { banner(`Not started: ${machineName((CL.ov?.runners || []).find((x) => x.id === form.dataset.asleep) || {}, CL.ov) || 'that machine'} is asleep. Wake it first.`); return; }
       const fd = new FormData(form);
       const body = { runner: fd.get('runner'), project: fd.get('project'), model: fd.get('model') || null, mode: fd.get('mode'), text, images, files, manager: fd.get('manager') === 'on' };
       const r = await api('/api/v1/claude/sessions', { method: 'POST', body: JSON.stringify(body) });
@@ -2075,6 +2080,8 @@ function claudeWire(el) {
       claudeRepaintLists();
       return;
     }
+    const wk = t.closest('[data-wake]');
+    if (wk) { if (!wk.disabled) runnerWake(wk.dataset.wake); return; }
     const ru = t.closest('[data-rupdate]');
     if (ru) { if (!ru.disabled) runnerUpdateAsk(ru.dataset.rupdate); return; }
     if (t.closest('[data-proj-edit]')) { CL.ui.edit = !CL.ui.edit; claudeRepaintLists(); return; }
@@ -2381,6 +2388,34 @@ async function runnerUpdateGo(id, force) {
   } catch (err) { banner(`Update not started: ${err?.message || 'network error'}`); }
   usagePaintMachines();
 }
+
+/** Wake a sleeping machine (Wake-on-LAN, sent by another runner). Progress and the result arrive with the overview. */
+async function runnerWake(id) {
+  const name = machineName((CL.ov?.runners || []).find((x) => x.id === id) || { id }, CL.ov);
+  try {
+    const r = await api(`/api/v1/claude/runners/${encodeURIComponent(id)}/wake`, { method: 'POST', body: '{}' });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) banner(`${name} not woken: ${d.detail || d.error || r.status}`);
+    else if (d.already_online) banner(`${name} is already online.`);
+    else { const x = (CL.ov?.runners || []).find((y) => y.id === id); if (x && d.wake) x.wake = { ...(x.wake || {}), ...d.wake }; }
+  } catch (err) { banner(`${name} not woken: ${err?.message || 'network error'}`); }
+  claudeWakePaint();
+}
+
+/** Repaint what shows a wake: Machines, the Home bar, and New's notice (in place: the form keeps what was typed). */
+function claudeWakePaint() {
+  usagePaintMachines();
+  if (CL.route === 'claude') claudePaintList();
+  const form = CL.route === 'claude/new' ? $('view-claude').querySelector('form[data-form="new"]') : null;
+  if (!form?.dataset.asleep) return;
+  const r = (CL.ov?.runners || []).find((x) => x.id === form.dataset.asleep);
+  // It came online (or the form's choice changed): the page is rebuilt for an online machine.
+  if (!r || r.online) { renderClaude(CL.route); return; }
+  const box = form.querySelector('[data-wakebox]');
+  if (box) box.innerHTML = `${machineName(r, CL.ov)} is asleep, so a session cannot start there yet. ${wakeButtonHtml(r, `Wake ${machineName(r, CL.ov)} first`)}${wakeResultHtml(r)}`;
+}
+// "Waking… 12 s" counts up between overviews.
+setInterval(() => { if (S.view === 'claude' && !document.hidden && (CL.ov?.runners || []).some((r) => r.wake?.state === 'waiting')) claudeWakePaint(); }, 1000);
 
 async function usageLoadSettings() {
   try { CL.usageSettings = await apiJson('/api/v1/claude/usage/settings'); } catch (err) { CL.usageSettings = { error: err.message }; }

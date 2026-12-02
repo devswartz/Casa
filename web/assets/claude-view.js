@@ -562,6 +562,33 @@ export function runnerState(r, ov) {
   if (r.online) return 'on';
   return (ov?.rejected || []).some((x) => x.claimed === r.id) ? 'bad' : 'off';
 }
+
+// --- waking a sleeping machine (Wake-on-LAN, sent by another runner; src/claude.ts wakeRunner) ---
+/** Offline with a wake entry: casa calls it asleep. Wake works only from sleep, so this is the one case the button is offered. */
+export const asleep = (r) => !!r && !r.online && !!r.wake;
+/** The Wake button's words: progress while waiting, and the retry after a failure. */
+export function wakeLabel(r, now = Date.now()) {
+  const w = r?.wake;
+  if (w?.state === 'waiting') return `Waking… ${Math.max(0, Math.round((now - w.started) / 1000))} s`;
+  return w?.state === 'failed' ? 'Wake again' : 'Wake';
+}
+/** The button (a disabled one says why), or '' when the machine is not asleep. `text` overrides the label. */
+export function wakeButtonHtml(r, text = '') {
+  if (!asleep(r)) return '';
+  const waiting = r.wake.state === 'waiting';
+  const off = waiting || !r.wake.ready;
+  return `<button type="button" class="mupdbtn" data-wake="${esc(r.id)}"${off ? ' disabled' : ''}${!r.wake.ready && !waiting ? ` title="${esc(`${r.wake.waker} is offline or too old to send the wake packet`)}"` : ''}>${esc(waiting || !text ? wakeLabel(r) : text)}</button>`;
+}
+/** The latest wake's result line; '' when there has been none or it is still going. */
+export function wakeResultHtml(r, now = Date.now()) {
+  const w = r?.wake;
+  if (!w || w.state === 'waiting' || !w.state) return '';
+  if (w.state === 'done') return `<p class="mupd ok">Woke in ${Math.round((w.ended - w.started) / 1000)} s · ${esc(ago(w.ended, now))}</p>`;
+  return `<p class="mupd merr">${esc(w.error || 'It did not come back')}</p>`;
+}
+const wakeNote = (r) => (asleep(r) && !r.wake.ready ? `<p class="mupd merr">${esc(r.wake.waker)} sends the wake packet and is offline (or needs an update), so Wake is unavailable.</p>` : '');
+export { wakeNote };
+
 /** The newest thing that went wrong with this runner, or null. */
 export function lastError(r, ov, ext = {}, now = Date.now()) {
   if (r.fault) return `${r.fault.code}: ${r.fault.detail}`;
@@ -613,7 +640,7 @@ export function homeVerdict(ov) {
   if (faulted) return ['bad', `${faulted} billing-guard fault${faulted === 1 ? '' : 's'}`];
   if (!runners.length) return ['bad', 'No runners configured'];
   if (offline.length === runners.length) return ['bad', 'No machine is online'];
-  if (offline.length) return ['off', `${offline.map((r) => machineName(r, ov)).join(' and ')} offline`];
+  if (offline.length) return ['off', offline.map((r) => `${machineName(r, ov)} ${asleep(r) ? 'asleep' : 'offline'}`).join(' and ')];
   return null;
 }
 
@@ -662,7 +689,7 @@ export function listHtml(ov, ext = {}, now = Date.now(), closed = {}, ui = {}) {
   const projRows = projects.map((t) => {
     const m = t.manager;
     const row = projectRowHtml(t, {
-      where: multi ? machineOf(ov, m.runner) : '',
+      where: [multi ? machineOf(ov, m.runner) : '', asleep(runners.find((r) => r.id === m.runner)) ? 'asleep' : ''].filter(Boolean).join(' · '),
       when: agoShort(m.last_activity || m.created_at || now, now),
       suffix: m.role === 'manager' && rank(m) > 1 ? `· ${rank(m)}` : '',
     });
@@ -680,7 +707,7 @@ export function listHtml(ov, ext = {}, now = Date.now(), closed = {}, ui = {}) {
   const term = homeTerminals(ov, ext, now);
   const looking = runners.filter((r) => r.online && !ext[r.id]?.sessions && !ext[r.id]?.error).map((r) => machineName(r, ov));
   const failed = runners.filter((r) => ext[r.id]?.error).map((r) => `${machineName(r, ov)}: ${ext[r.id].error}`);
-  const trow = (r) => `<div class="trow${r.state === 'live' ? ' live' : ''}"><button class="tbody" type="button" data-ext-open="${esc(r.runner)}/${esc(r.id)}"><span class="tdot${r.state === 'live' ? ' run' : ''}"></span><b>${esc(r.title || 'Untitled')}</b><s>${esc([multi ? machineOf(ov, r.runner) : null, r.state === 'live' ? 'now' : agoShort(r.last, now)].filter(Boolean).join(' · '))}</s></button></div>`;
+  const trow = (r) => `<div class="trow${r.state === 'live' ? ' live' : ''}"><button class="tbody" type="button" data-ext-open="${esc(r.runner)}/${esc(r.id)}"><span class="tdot${r.state === 'live' ? ' run' : ''}"></span><b>${esc(r.title || 'Untitled')}</b><s>${esc([multi ? machineOf(ov, r.runner) : null, r.state === 'live' ? 'now' : agoShort(r.last, now), asleep(runners.find((x) => x.id === r.runner)) ? 'asleep' : null].filter(Boolean).join(' · '))}</s></button></div>`;
   const termSec = term.total || looking.length || failed.length
     ? `${sec('In terminals', term.live ? `${term.live} live` : '', term.total ? `<button type="button" class="hact" data-terminals>All ${term.total}</button>` : '')}
     ${term.rows.length ? `<div class="term glass hterm">${term.rows.map(trow).join('')}</div>` : ''}
@@ -710,14 +737,18 @@ export function teamToggle(r, project, ov, form = {}) {
   return `<label class="ctoggle"><input type="checkbox" name="manager"${on ? ' checked' : ''}><span><b>Manager</b><s>Plans and delegates to workers; you talk only to it.</s></span></label>`;
 }
 
+/** The machines a new session can go to: the online ones, then the sleeping ones that can be woken. */
+export const newRunners = (ov) => [...(ov?.runners || []).filter((r) => r.online && !r.fault), ...(ov?.runners || []).filter(asleep)];
+
 export function newHtml(ov, form = {}) {
-  const runners = (ov?.runners || []).filter((r) => r.online && !r.fault);
+  const runners = newRunners(ov);
   if (!runners.length) return `<div class="chead"><button class="back" data-back type="button" aria-label="Back to sessions">${svg('chevron_left')}<span>Sessions</span></button><b>New session</b></div><p class="empty">No runner is online.</p>`;
   const r = runners.find((x) => x.id === form.runner) || runners[0];
   const project = form.project && r.projects.some((p) => p.name === form.project) ? form.project : r.projects[0]?.name;
   return `<div class="chead"><button class="back" data-back type="button" aria-label="Back to sessions">${svg('chevron_left')}<span>Sessions</span></button><b>New session</b></div>
-    <form class="cform" data-form="new">
-      ${runners.length > 1 ? `<label>Machine<select name="runner">${runners.map((x) => `<option value="${esc(x.id)}"${x.id === r.id ? ' selected' : ''}>${esc(machineName(x, ov))}</option>`).join('')}</select></label>` : `<input type="hidden" name="runner" value="${esc(r.id)}">`}
+    <form class="cform" data-form="new" data-asleep="${asleep(r) ? r.id : ''}">
+      ${asleep(r) ? `<div class="cwarn" data-wakebox>${esc(machineName(r, ov))} is asleep, so a session cannot start there yet. ${wakeButtonHtml(r, `Wake ${machineName(r, ov)} first`)}${wakeResultHtml(r)}${wakeNote(r)}</div>` : ''}
+      ${runners.length > 1 ? `<label>Machine<select name="runner">${runners.map((x) => `<option value="${esc(x.id)}"${x.id === r.id ? ' selected' : ''}>${esc(machineName(x, ov))}${x.online ? '' : ' (asleep)'}</option>`).join('')}</select></label>` : `<input type="hidden" name="runner" value="${esc(r.id)}">`}
       <div class="cfl">Project</div>
       <div class="cchips">${r.projects.map((p) => `<label class="cchip"><input type="radio" name="project" value="${esc(p.name)}"${p.name === project ? ' checked' : ''}><span><b>${esc(p.name)}</b><s>${esc(p.path)}</s></span></label>`).join('')}</div>
       ${teamToggle(r, project, ov, form)}

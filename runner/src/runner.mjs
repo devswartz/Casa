@@ -19,6 +19,7 @@ import { digest, gitState, saveDoc } from './handoff.mjs';
 import { AccountBook } from './accounts.mjs';
 import { overageOf, windowsOf } from './normalize.mjs';
 import { EXIT_UPDATED, UpdateRefused } from './update.mjs';
+import { sendWake } from './wake.mjs';
 
 /**
  * Feature flags this runner speaks beyond protocol v1 (sent in hello).
@@ -36,8 +37,11 @@ import { EXIT_UPDATED, UpdateRefused } from './update.mjs';
  * `update1` (only when an Updater is wired in, src/update.mjs): op
  * `self_update {force?}` and ephemeral `update` progress frames; the hello's
  * `code` names this checkout's commit.
+ *
+ * `wake1`: op `wake {mac, broadcast, ip?}` sends a Wake-on-LAN magic packet
+ * for a sleeping machine casa cannot reach (src/wake.mjs).
  */
-export const RUNNER_FEATURES = Object.freeze(['team1', 'handoff1', 'accounts1', 'retire1', 'update1']);
+export const RUNNER_FEATURES = Object.freeze(['team1', 'handoff1', 'accounts1', 'retire1', 'update1', 'wake1']);
 
 /** The usage check's whole session: one Haiku turn, no tools, no settings, not persisted. */
 export const PROBE_PROMPT = 'Reply with the single word OK.';
@@ -577,6 +581,7 @@ export class Runner {
         return this.team.transfer(n, { sid: String(a.new_sid), content: a.content, settings: t, title: a.title ?? null, model: a.model ?? null });
       }
       case 'self_update': return await this.selfUpdate(a);
+      case 'wake': return await (this.o.wake ?? sendWake)({ mac: a.mac, broadcast: a.broadcast, ip: a.ip });
       default: throw new Error(`unknown op ${op}`);
     }
   }
