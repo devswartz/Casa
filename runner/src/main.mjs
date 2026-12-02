@@ -20,6 +20,7 @@ import { Runner } from './runner.mjs';
 import { Scanner, ScanPublisher } from './scanner.mjs';
 import { Updater, makeRun, updateEnv } from './update.mjs';
 import { gitEnv } from './runner.mjs';
+import { keepAwakeFor } from './awake.mjs';
 
 // LOCK 1. Before anything else is even loaded: an Anthropic credential in
 // this process's own environment is a misconfiguration we refuse to run with,
@@ -89,9 +90,11 @@ const scanner = config.scan ? new Scanner({
   root: jn(config.configDir ?? jn(process.env.HOME ?? homedir(), '.claude'), 'projects'),
   statePath: config.scanStateFile ?? jn(dn(configPath), 'scan-state.json'),
 }) : null;
+// Windows only: no idle sleep while a session works (src/awake.mjs).
+const awake = keepAwakeFor(process.platform);
 runner = new Runner({
   config, sdk, z, link, readToken, parentEnv: process.env, sdkVersion, onSession: (sid) => scanner?.noteCasa(sid),
-  updater, code, exit: (c) => stop(c),
+  updater, code, exit: (c) => stop(c), awake,
 });
 const publisher = scanner ? new ScanPublisher({
   scanner, link, account: config.account, intervalMs: config.scanIntervalSec * 1000,
@@ -114,6 +117,7 @@ function stop(code = 0) {
   process.exitCode = code;
   publisher?.stop();
   for (const s of runner.sessions.values()) s.close('closed');
+  awake?.stop();
   link.stop();
   setTimeout(() => process.exit(code), 1500);
 }

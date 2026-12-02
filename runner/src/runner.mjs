@@ -104,6 +104,7 @@ export class Runner {
    * @param {import('./update.mjs').Updater} [o.updater]   remote self-update (feature update1)
    * @param {object} [o.code]       this checkout's commit (Updater.version()), for the hello
    * @param {(code:number) => void} [o.exit]   ends the process after an update; the supervisor restarts it
+   * @param {{update: (busy: boolean) => void}} [o.awake]   keeps the PC awake while a session works (src/awake.mjs; Windows only)
    */
   constructor(o) {
     this.o = o;
@@ -255,10 +256,17 @@ export class Runner {
   }
 
   // ------------------------------------------------------------ frames ---
+  /** Tells the keep-awake whether any session here is mid-turn. */
+  noteBusy() {
+    if (!this.o.awake) return;
+    this.o.awake.update([...this.sessions.values()].some((s) => !s.closed && MID_TURN.includes(s.status)));
+  }
+
   emitFor(sid) {
     return (e) => {
       // Text from a manager answers Devon (team.mjs replied / reply_first).
       if (e?.k === 'text' && String(e.text ?? '').trim()) this.team?.replied(sid);
+      if (e?.k === 'status') this.noteBusy();
       this.o.link.sendDurable({ type: 'ev', id: randomUUID(), sid, ts: Date.now(), e });
     };
   }
@@ -293,9 +301,11 @@ export class Runner {
       account: acct, machine: this.c.machine,
     });
     this.sessions.set(sid, s);
+    this.noteBusy();   // 'starting' is set without a status event
     this.o.onSession?.(sid);
     s.start(null).finally(() => {
       if (this.sessions.get(sid) === s) this.sessions.delete(sid);
+      this.noteBusy();
       this.team?.sessionEnded(sid, s.status);
     });
     return s;

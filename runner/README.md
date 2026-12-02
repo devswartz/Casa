@@ -157,6 +157,15 @@ the supervisor's own lines), rotated at 5 MB into `runner.log.1` … `.5`.
 `Get-Content $env:LOCALAPPDATA\casa-runner\runner.log -Tail 50 -Wait` follows
 it. The bootstrap's switch-over writes `switch-over.log` beside it.
 
+**Keep-awake** (`src/awake.mjs`): while any session is mid-turn (starting,
+running or waiting on Devon), and for 2 min after, the runner holds the PC out
+of idle sleep through one hidden `powershell` child calling
+`SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)`. No admin, and
+the display may still sleep. The child exits when its stdin closes or the
+runner's process exits, so a crashed runner never leaves the PC held. Each
+transition is one `keep-awake:` line in the log; `powercfg /requests` shows
+the hold under SYSTEM while it is on. Other platforms do nothing.
+
 ## Remote update (feature `update1`)
 
 The hello carries `code: {commit, short, branch, date, dirty, dirtyFiles}`
@@ -228,6 +237,11 @@ CASA_CLAUDE_WAKE=homepc:08B4D2EC4F28:192.168.12.255:192.168.12.179:ct105
 `<runner>:<mac, 12 hex>:<broadcast>:<directed ip>:<waker runner>`, comma
 separated. Bad entries are logged and shown on Usage → Machines. **Update the
 waker's runner first** (it must advertise `wake1`), then casa.
+
+A message sent or a chat started while the machine is offline is queued AND
+wakes it automatically (audited as `<user> (auto)`; the same 10 s de-dupe as
+the button). The chat says "Queued: waking Home PC…", and says plainly if it
+did not come back.
 In `/opt/casa/config/policy.yaml`, under `surfaces:`:
 
 ```
