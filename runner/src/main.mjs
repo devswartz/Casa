@@ -109,6 +109,8 @@ link.on('overflow', () => console.error('[runner] outbox full; the oldest undeli
 
 await runner.probe();
 link.start();
+// A manager's "[team]" message that arrived while the last process drained for an update.
+runner.deliverHeld();
 
 // After a self-update the code is EXIT_UPDATED (42): systemd's Restart=always
 // and runner/windows/casa-runner.ps1 both start the new code.

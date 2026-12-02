@@ -6,6 +6,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import { mkdir, writeFile } from 'node:fs/promises';
+import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { homedir } from 'node:os';
 import { buildSdkEnv, checkAccount, checkInit } from './safety.mjs';
@@ -84,6 +85,11 @@ export class UpdatingError extends Error { constructor() { super(UPDATING_ERROR)
 /** How long an update waits for casa to ack every queued event before the tree changes, and before it exits. */
 export const FLUSH_MS = 10_000;
 
+/** While draining, a heartbeat `update` frame this often: casa reads 20 min of silence as a failed update. */
+export const DRAIN_TICK_MS = 5 * 60_000;
+/** A turn still running after this is named as overdue in the update status. It is never interrupted. */
+export const DRAIN_WARN_MS = 45 * 60_000;
+
 /** A file name safe to write: no separators, no leading dots, bounded. */
 export function safeName(name) {
   const base = basename(String(name ?? '')).replace(/[^\w.\- ()]+/g, '_').replace(/^\.+/, '').slice(0, 120);
@@ -120,6 +126,9 @@ export class Runner {
     this.bare = new Set();   // writer sessions: no tools, now and at every resume
     this.code = o.code ?? null;
     this.updating = null;    // the self_update in flight: nothing new starts meanwhile
+    this.draining = null;    // {since}: the update waits for turns to end; each session closes as its turn ends
+    // A manager's "[team]" delivery that arrived while updating: kept on disk, delivered by the next process (deliverHeld).
+    this.heldPath = this.c.teamStateFile ? `${String(this.c.teamStateFile).replace(/\.json$/, '')}-held.json` : null;
     this.book = new AccountBook({
       accounts: this.c.accounts ?? [{ name: this.c.account, tokenFile: this.c.tokenFile }],
       def: this.c.account,
@@ -170,6 +179,11 @@ export class Runner {
   launch(node, content, resume) {
     const prev = this.live(node.sid);
     if (prev) { prev.push(content); return prev; }
+    // Updating: a WORKER refuses (its caller is a manager's tool, which reports
+    // runner_updating). A MANAGER's start comes from a timer or a turn end
+    // (wake, rotation), where a throw would crash this process and lose the
+    // message; it is held instead and delivered after the restart.
+    if (this.updating && !node.parent) return this.hold(node, content, resume);
     const mode = node.role === 'manager' ? MANAGER_MODE : node.parent ? 'bypassPermissions' : (MODES.includes(node.mode) ? node.mode : this.fallbackMode());
     const s = this.newSession({ sid: node.sid, cwd: node.cwd, mode, model: node.model, title: resume ? undefined : node.title ?? undefined, resume, account: node.account ?? undefined });
     s.push(content);
@@ -268,6 +282,11 @@ export class Runner {
       if (e?.k === 'text' && String(e.text ?? '').trim()) this.team?.replied(sid);
       if (e?.k === 'status') this.noteBusy();
       this.o.link.sendDurable({ type: 'ev', id: randomUUID(), sid, ts: Date.now(), e });
+      // Draining: the turn is over, so the session closes NOW, before anything
+      // (a team nudge, a background task's self-resume) can start another one.
+      // Its events are already in the outbox, ahead of the close; the update
+      // flushes the outbox before the tree changes and before the exit.
+      if (e?.k === 'status' && this.draining && !MID_TURN.includes(e.status)) this.live(sid)?.close('closed');
     };
   }
 
@@ -607,6 +626,7 @@ export class Runner {
         // A top manager handed off by casa's procedure: the team moves to the
         // new session (casa already holds its row), which starts now.
         if (!this.team) throw new Error('this runner has teams turned off');
+        if (this.updating) throw new UpdatingError();
         const n = this.team.get(a.sid);
         if (!n || n.parent) throw new Error('not a top manager on this runner');
         if (this.live(a.new_sid) || this.team.get(a.new_sid)) throw new Error('the new session id is already in use');
@@ -638,13 +658,21 @@ export class Runner {
    * sessions looked idle" landed 4 s after Devon wrote, and closing the
    * session cut off the reply the manager was writing. So, in ONE synchronous
    * step with no await anywhere in it:
-   *   1. any session mid-turn (MID_TURN)  -> refused, `busy`, force or not;
-   *   2. open idle sessions without force -> refused, `live` (casa offers Update anyway);
-   *   3. otherwise `updating` is set (start/send/resume now answer
-   *      runner_updating, which casa holds and retries) and, with force, the
-   *      idle sessions are closed right there.
-   * Their events are already in the link's outbox; it is drained (acked by
-   * casa) before the tree changes and again before the exit.
+   *   1. any open session without force -> refused, `live` (casa offers
+   *      Update anyway). Mid-turn ones are listed too: draining holds every
+   *      message to this machine until they finish, Devon's call to make;
+   *   2. otherwise `updating` is set (start/send/resume now answer
+   *      runner_updating, which casa holds and delivers after the restart),
+   *      the idle sessions are closed right there, and any mid-turn ones are
+   *      DRAINED: each finishes its turn and is closed the moment it ends
+   *      (emitFor), then the tree changes. A turn still running after
+   *      DRAIN_WARN_MS is named as overdue in the status, and still waited for.
+   * Events are already in the link's outbox; it is drained (acked by casa)
+   * before the tree changes and again before the exit.
+   *
+   * Busy machines are the norm with parallel workers (2026-12-02: a worker
+   * watched CI for 1.5 h and no update went in for hours); refusing `busy`
+   * kept fixes off the runners, so force drains instead.
    */
   async selfUpdate(a) {
     const up = this.o.updater;
@@ -653,28 +681,27 @@ export class Runner {
     const force = a.force === true;
     // ---- atomic: check, mark, close. No await until `updating` is set. ----
     const live = this.liveList();
-    const busy = live.filter((l) => MID_TURN.includes(l.status));
-    if (busy.length) {
-      const e = new Error(`busy: ${busy.length} session${busy.length === 1 ? '' : 's'} mid-turn on ${this.c.machine}, try again shortly (an update never interrupts a turn, even with Update anyway)`);
-      e.busy = busy;
-      throw e;
-    }
     if (live.length && !force) return { started: false, refused: 'live', live };
     const id = randomUUID();
     this.updating = id;
     const send = (f) => { try { this.o.link.send({ type: 'update', id, at: Date.now(), ...f }); } catch { /* casa re-reads the commit at the next hello */ } };
     const open = [...this.sessions.values()].filter((s) => !s.closed);
-    for (const s of open) s.close('closed');
+    const idle = open.filter((s) => !MID_TURN.includes(s.status));
+    for (const s of idle) s.close('closed');
+    if (open.length > idle.length) this.draining = { since: Date.now() };
     // ---- end of the atomic part ----
-    if (open.length) this.log(`update: closed ${open.length} idle session${open.length === 1 ? '' : 's'} (Update anyway)`);
+    if (idle.length) this.log(`update: closed ${idle.length} idle session${idle.length === 1 ? '' : 's'} (Update anyway)`);
+    const waiting = this.waitingList();
+    if (waiting.length) this.log(`update: draining, waiting for ${waiting.length} turn${waiting.length === 1 ? '' : 's'} to end`);
     let v;
     try { v = await up.check(); } catch (e) {
-      this.updating = null;
+      this.endUpdate();
       throw e instanceof UpdateRefused ? e : new Error(`update check failed: ${e?.message ?? e}`);
     }
     this.code = v;
-    if (open.length) send({ state: 'running', step: 'stop', text: `Ended ${open.length} idle session${open.length === 1 ? '' : 's'} (Update anyway); none was mid-turn`, from: v.commit });
+    if (idle.length) send({ state: 'running', step: 'stop', text: `Ended ${idle.length} idle session${idle.length === 1 ? '' : 's'} (Update anyway)${waiting.length ? '' : '; none was mid-turn'}`, from: v.commit });
     const work = async () => {
+      if (this.draining) await this.drainTurns(send, v.commit);
       const r = await up.apply({
         from: v.commit,
         progress: (p) => send({ state: 'running', ...p, from: v.commit }),
@@ -693,7 +720,7 @@ export class Runner {
         setTimeout(() => (this.o.exit ?? ((c) => process.exit(c)))(EXIT_UPDATED), this.o.exitDelayMs ?? 1500);
         return;
       }
-      this.updating = null;
+      this.endUpdate();
       if (r.ok) send({ state: 'done', step: 'current', text: 'Already up to date', from: r.from, to: r.to, commits: 0 });
       else {
         this.log(`update FAILED (${r.rolledBack ? 'rolled back' : r.rollbackError ? 'ROLLBACK FAILED' : 'nothing changed'}): ${r.error}`);
@@ -701,8 +728,99 @@ export class Runner {
         send({ state: 'failed', step: 'failed', text: r.error, error: String(r.error).slice(0, 1500), from: r.from, to: r.from, rolled_back: r.rolledBack, rollback_error: r.rollbackError });
       }
     };
-    work().catch((e) => { this.updating = null; send({ state: 'failed', step: 'failed', text: String(e?.message ?? e), error: String(e?.message ?? e), from: v.commit, to: v.commit }); });
-    return { started: true, id, from: v.commit, short: v.short, ended: open.length };
+    work().catch((e) => { this.endUpdate(); send({ state: 'failed', step: 'failed', text: String(e?.message ?? e), error: String(e?.message ?? e), from: v.commit, to: v.commit }); });
+    return { started: true, id, from: v.commit, short: v.short, ended: idle.length, draining: waiting };
+  }
+
+  /** The sessions an update is still waiting on: open and mid-turn. */
+  waitingList() {
+    return [...this.sessions.values()].filter((s) => !s.closed && MID_TURN.includes(s.status)).map((s) => {
+      const n = this.team?.get(s.sid);
+      return { sid: s.sid, status: s.status, role: n ? (n.parent ? 'worker' : 'manager') : 'session', title: n?.title ?? s.o.title ?? null };
+    });
+  }
+
+  /**
+   * Wait for every mid-turn session to end its turn (each is closed as it
+   * ends, in emitFor; this loop closes any that went quiet without a status
+   * event). Never interrupts. Says who it waits for whenever that changes,
+   * every DRAIN_TICK_MS (casa reads silence as failure), and once a turn
+   * has run past DRAIN_WARN_MS, as overdue.
+   */
+  async drainTurns(send, from) {
+    const since = this.draining.since;
+    const tick = this.o.drainTickMs ?? DRAIN_TICK_MS;
+    const cap = this.o.drainWarnMs ?? DRAIN_WARN_MS;
+    let said = null;
+    let at = 0;
+    for (;;) {
+      for (const s of this.sessions.values()) if (!s.closed && !MID_TURN.includes(s.status)) s.close('closed');
+      const waiting = this.waitingList();
+      if (!waiting.length) break;
+      const overdue = Date.now() - since >= cap;
+      const key = `${overdue}|${waiting.map((w) => w.sid).join(',')}`;
+      if (key !== said || Date.now() - at >= tick) {
+        const names = waiting.slice(0, 4).map((w) => w.title || w.sid.slice(0, 8)).join(', ') + (waiting.length > 4 ? ` and ${waiting.length - 4} more` : '');
+        const mins = Math.round((Date.now() - since) / 60_000);
+        const text = overdue
+          ? `Draining: still waiting for ${names} after ${mins} min; not interrupting, still waiting`
+          : `Draining: waiting for ${names} to finish ${waiting.length === 1 ? 'its turn' : 'their turns'}`;
+        if (key !== said) this.log(`update: ${text}`);
+        send({ state: 'running', step: 'drain', text, waiting, overdue, since, from });
+        said = key;
+        at = Date.now();
+      }
+      await new Promise((r) => setTimeout(r, this.o.drainPollMs ?? 1000));
+    }
+    this.draining = null;
+    send({ state: 'running', step: 'drained', text: `Every turn has ended (${Math.max(1, Math.round((Date.now() - since) / 60_000))} min); updating`, waiting: [], from });
+  }
+
+  /** The update is over and this process carries on: take requests again, deliver what was held. */
+  endUpdate() {
+    this.updating = null;
+    this.draining = null;
+    this.deliverHeld();
+  }
+
+  /** A manager's start while updating: on disk (synchronously, an exit follows), and said on its stream. */
+  hold(node, content, resume) {
+    const held = this.readHeld();
+    held.push({ sid: node.sid, content, resume: !!resume, at: Date.now() });
+    if (this.heldPath) {
+      try {
+        writeFileSync(`${this.heldPath}.tmp`, JSON.stringify(held), { mode: 0o600 });
+        renameSync(`${this.heldPath}.tmp`, this.heldPath);
+      } catch (e) { this.log(`held delivery NOT saved: ${e.message}`); }
+    } else this.memHeld = held;
+    this.log(`update: held a start for manager ${node.sid.slice(0, 8)} until the runner is back`);
+    this.emitFor(node.sid)({ k: 'note', level: 'warn', text: 'This runner is updating; this message is held and delivered when it is back.' });
+    return null;
+  }
+
+  readHeld() {
+    if (!this.heldPath) return this.memHeld ?? [];
+    try { const j = JSON.parse(readFileSync(this.heldPath, 'utf8')); return Array.isArray(j) ? j : []; } catch { return []; }
+  }
+
+  /**
+   * Starts what hold() kept: at start-up (main.mjs, after the preflight) and
+   * when an update ends without a restart. A manager since retired or gone
+   * is skipped; a failure is logged, not retried.
+   */
+  deliverHeld() {
+    if (this.updating || this.fault || !this.team) return 0;
+    const held = this.readHeld();
+    if (!held.length) return 0;
+    if (this.heldPath) { try { rmSync(this.heldPath, { force: true }); } catch { /* delivered once either way */ } } else this.memHeld = [];
+    let n = 0;
+    for (const h of held) {
+      const node = this.team.get(h.sid);
+      if (!node || node.parent || node.retired || ['stopped', 'rotated'].includes(node.state)) continue;
+      try { this.launch(node, h.content, h.resume); n += 1; } catch (e) { this.log(`held delivery to ${String(h.sid).slice(0, 8)} failed: ${e.message}`); }
+    }
+    if (n) this.log(`delivered ${n} held manager start${n === 1 ? '' : 's'}`);
+    return n;
   }
 
   /**

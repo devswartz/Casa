@@ -11,6 +11,7 @@ import { accountLabel, ago, asleep, lastError, machineName, multiAccount, runner
 const STATE = { on: 'Online', off: 'Offline', bad: 'Needs a look', asleep: 'Asleep' };
 const MAX_PROJECTS = 8;
 const LIVE = new Set(['starting', 'running', 'waiting', 'idle']);
+const MID_TURN = new Set(['starting', 'running', 'waiting']);
 const short = (c) => (c ? String(c).slice(0, 7) : '');
 const code = (c) => `<code>${esc(short(c))}</code>`;
 const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
@@ -47,6 +48,8 @@ export function updateConfirm(r, ov, live = liveOn(r, ov)) {
   if (live.length) {
     const names = live.slice(0, 6).map((l) => `${l.title || String(l.sid).slice(0, 8)}${l.role === 'worker' ? ' (worker)' : l.role === 'manager' ? ' (manager)' : ''}`);
     body += ` Live there now: ${names.join(', ')}${live.length > 6 ? ` and ${live.length - 6} more` : ''}. Updating ends ${live.length === 1 ? 'it' : 'them'}; resume afterwards.`;
+    const mid = live.filter((l) => MID_TURN.has(l.status)).length;
+    if (mid) body += ` ${mid === 1 ? 'One is' : `${mid} are`} mid-turn: the update waits for ${mid === 1 ? 'it' : 'each'} to finish (never interrupted), and messages to this machine are held until it is back.`;
   }
   return { title: `Update ${name}?`, body, yes: live.length ? 'Update anyway' : 'Update', force: live.length > 0 };
 }
@@ -55,6 +58,11 @@ export function updateConfirm(r, ov, live = liveOn(r, ov)) {
 export function updateStateHtml(u, now = Date.now()) {
   if (!u) return '';
   const last = u.steps?.at(-1);
+  const dr = u.state === 'running' && u.draining?.sessions?.length ? u.draining : null;
+  if (dr) {
+    const names = dr.sessions.slice(0, 3).map((s) => s.title || String(s.sid).slice(0, 8)).join(', ') + (dr.sessions.length > 3 ? ` and ${dr.sessions.length - 3} more` : '');
+    return `<p class="mupd ${dr.overdue ? 'merr' : 'run'}">Draining: waiting for ${esc(names)}${dr.since ? ` · ${esc(ago(dr.since, now).replace(/ ago$/, ''))}` : ''}${dr.overdue ? ' (past the limit; not interrupting)' : ''}</p>`;
+  }
   if (u.state === 'running') return `<p class="mupd run">Updating… ${esc(last?.text || '')}</p>`;
   if (u.state === 'restarting') return `<p class="mupd run">Updated ${code(u.from)} → ${code(u.to)}; restarting…</p>`;
   if (u.state === 'done') {

@@ -82,11 +82,11 @@ const config = parseConfig(JSON.stringify({
   projects: [{ name: 'proj', path: proj }],
 }));
 
-async function makeRunner(fr, { sdk = fakeSdk(), link = fakeLink(), flushMs } = {}) {
+async function makeRunner(fr, { sdk = fakeSdk(), link = fakeLink(), flushMs, ...extra } = {}) {
   const exits = [];
   const updater = new Updater({ run: fr.run, runnerDir: '/srv/casa-runner/runner', configPath: '/cfg/config.jsonc', node: process.execPath });
   const code = await updater.version();
-  const r = new Runner({ config, sdk, z: fakeZ, link, readToken: () => TOKEN, parentEnv: { PATH: '/bin', HOME: root }, log: () => {}, updater, code, exit: (c) => exits.push(c), exitDelayMs: 5, flushMs });
+  const r = new Runner({ config, sdk, z: fakeZ, link, readToken: () => TOKEN, parentEnv: { PATH: '/bin', HOME: root }, log: () => {}, updater, code, exit: (c) => exits.push(c), exitDelayMs: 5, flushMs, ...extra });
   const req = async (op, args = {}) => {
     const rid = Math.random().toString(36).slice(2);
     link.emit('frame', { type: 'req', rid, op, args });
@@ -108,7 +108,7 @@ async function makeRunner(fr, { sdk = fakeSdk(), link = fakeLink(), flushMs } = 
 /** A turn that writes its reply only when released: a manager mid-reply. */
 function slowTurn() {
   const t = { release: null, started: 0 };
-  t.script = async function* (msg) {
+  t.script = async function* (msg, _o, isInterrupted) {
     const text = typeof msg.message.content === 'string' ? msg.message.content : msg.message.content.map((b) => b.text).join('');
     if (text === 'say hi') {
       yield { type: 'assistant', parent_tool_use_id: null, message: { content: [{ type: 'text', text: 'Hi' }] } };
@@ -117,6 +117,7 @@ function slowTurn() {
     }
     t.started += 1;
     await new Promise((r) => { t.release = r; });
+    t.interruptedAtEnd = isInterrupted();
     yield { type: 'assistant', parent_tool_use_id: null, message: { content: [{ type: 'text', text: `Reply to: ${text}` }] } };
     yield { type: 'result', subtype: 'success', num_turns: 1 };
   };
@@ -239,41 +240,111 @@ test('self_update refuses while sessions are live and names them; force ends the
   assert.ok(steps.includes('stop') && steps.indexOf('stop') < steps.indexOf('fetch') && steps.indexOf('stop') < steps.indexOf('merge'), steps.join(','));
 });
 
-test('MID-TURN (replay of 2026-12-02): Update anyway is refused as busy while a turn runs; nothing is interrupted and the reply reaches casa', async () => {
+test('DRAIN: Update anyway while a turn runs → draining; sends refused runner_updating; the turn ends untouched; the session closes; the update proceeds', async () => {
   const fr = fakeRun();
   const turn = slowTurn();
-  const { r, req, link, sdk } = await makeRunner(fr, { sdk: fakeSdk({ script: turn.script }) });
+  const { r, req, link, sdk, exits, frames } = await makeRunner(fr, { sdk: fakeSdk({ script: turn.script }), drainPollMs: 10 });
   assert.equal((await req('start', { sid: SID2, project: 'proj', mode: 'default', content: 'say hi' })).ok, true);
   await until(() => r.live(SID2)?.status === 'idle');
   assert.equal((await req('send', { sid: SID2, cwd: proj, mode: 'default', content: 'Plugged in' })).ok, true);
   await until(() => turn.started === 1);
   const res = await req('self_update', { force: true });
-  assert.equal(res.ok, false);
-  assert.match(res.error, /^busy: 1 session mid-turn on TEST, try again shortly/);
-  assert.equal(r.updating, null, 'nothing started');
-  assert.ok(!fr.st.calls.some((c) => /fetch/.test(c)), 'nothing ran');
-  assert.equal(sdk.calls.interrupts, 0, 'the turn was not interrupted');
+  assert.equal(res.ok, true, res.error);
+  assert.equal(res.data.started, true);
+  assert.equal(res.data.ended, 0, 'nothing was closed: the only session is mid-turn');
+  assert.deepEqual(res.data.draining.map((w) => [w.sid, w.status]), [[SID2, 'running']]);
+  assert.ok(r.draining && r.updating);
+  // The status names what it waits for.
+  await until(() => frames().some((f) => f.step === 'drain'));
+  const d = frames().find((f) => f.step === 'drain');
+  assert.deepEqual(d.waiting.map((w) => w.sid), [SID2]);
+  assert.equal(d.overdue, false);
+  assert.match(d.text, /^Draining: waiting for 66666666 to finish its turn/);
+  // Nothing new starts meanwhile, not even into the live session; casa holds these.
+  assert.match((await req('send', { sid: SID2, cwd: proj, mode: 'default', content: 'again' })).error, /^runner_updating: /);
+  assert.match((await req('start', { sid: '77777777-7777-4777-8777-777777777777', project: 'proj', mode: 'default', content: 'x' })).error, /^runner_updating: /);
+  await new Promise((res) => setTimeout(res, 50));
+  assert.ok(!fr.st.calls.some((c) => /fetch/.test(c)), 'nothing changes while the turn runs');
+  assert.ok(r.live(SID2), 'the session is still open mid-turn');
+  assert.equal(sdk.calls.interrupts, 0);
   turn.release();
-  await until(() => link.durable.some((f) => f.sid === SID2 && f.e?.k === 'text' && f.e.text === 'Reply to: Plugged in'));
-  for (const s of r.sessions.values()) s.close();
+  await until(() => exits.length);
+  assert.equal(turn.interruptedAtEnd, false, 'the turn ran to its end');
+  const evs = link.durable.filter((f) => f.sid === SID2).map((f) => f.e);
+  const reply = evs.findIndex((e) => e.k === 'text' && e.text === 'Reply to: Plugged in');
+  const idle = evs.findIndex((e, i) => i > reply && e.k === 'status' && e.status === 'idle');
+  const closed = evs.findIndex((e) => e.k === 'note' && e.text === 'Closed');
+  assert.ok(reply >= 0 && idle > reply && closed > idle, 'reply, then turn end, then close');
+  assert.ok(!sdk.calls.prompts.some((p) => p.message.content === 'again'), 'the refused send never reached the model');
+  const steps = frames().map((f) => f.step);
+  assert.ok(steps.indexOf('drain') < steps.indexOf('drained') && steps.indexOf('drained') < steps.indexOf('fetch') && steps.indexOf('fetch') < steps.indexOf('merge'), steps.join(','));
+  assert.equal(exits[0], EXIT_UPDATED);
 });
 
-test('MID-TURN: a message and Update anyway crossing in the same tick: the message wins, the update is refused busy', async () => {
+test('DRAIN: each session closes as ITS turn ends, not when all are idle together; the status lists only those still running', async () => {
+  const fr = fakeRun();
+  const turns = new Map();
+  const script = async function* (msg, _o, isInt) {
+    const text = typeof msg.message.content === 'string' ? msg.message.content : msg.message.content.map((b) => b.text).join('');
+    await new Promise((res) => turns.set(text, res));
+    yield { type: 'assistant', parent_tool_use_id: null, message: { content: [{ type: 'text', text: `done ${text}${isInt() ? ' (interrupted)' : ''}` }] } };
+    yield { type: 'result', subtype: 'success', num_turns: 1 };
+  };
+  const A = '88888888-8888-4888-8888-888888888888';
+  const { r, req, link, sdk, exits, frames } = await makeRunner(fr, { sdk: fakeSdk({ script }), drainPollMs: 10 });
+  assert.equal((await req('start', { sid: A, project: 'proj', mode: 'default', content: 'a' })).ok, true);
+  assert.equal((await req('start', { sid: SID2, project: 'proj', mode: 'default', content: 'b' })).ok, true);
+  await until(() => turns.has('a') && turns.has('b'));
+  assert.equal((await req('self_update', { force: true })).data.draining.length, 2);
+  turns.get('a')();
+  await until(() => !r.live(A));
+  assert.ok(r.live(SID2), 'B is still mid-turn and open');
+  await until(() => frames().some((f) => f.step === 'drain' && f.waiting.length === 1));
+  assert.deepEqual(frames().filter((f) => f.step === 'drain').at(-1).waiting.map((w) => w.sid), [SID2]);
+  assert.ok(!fr.st.calls.some((c) => /fetch/.test(c)));
+  turns.get('b')();
+  await until(() => exits.length);
+  for (const t of ['done a', 'done b']) assert.ok(link.durable.some((f) => f.e?.k === 'text' && f.e.text === t), `${t} arrived whole, not interrupted`);
+});
+
+test('DRAIN: a turn past the cap is named as overdue, never interrupted, and still waited for', async () => {
   const fr = fakeRun();
   const turn = slowTurn();
-  const { r, both, sdk, link } = await makeRunner(fr, { sdk: fakeSdk({ script: turn.script }) });
+  const { r, req, sdk, exits, frames } = await makeRunner(fr, { sdk: fakeSdk({ script: turn.script }), drainPollMs: 5, drainWarnMs: 40, drainTickMs: 20 });
+  assert.equal((await req('start', { sid: SID2, project: 'proj', mode: 'default', content: 'watch CI', title: 'Notivelo CI' })).ok, true);
+  await until(() => turn.started === 1);
+  assert.equal((await req('self_update', { force: true })).ok, true);
+  await until(() => frames().some((f) => f.step === 'drain' && f.overdue));
+  const o = frames().filter((f) => f.step === 'drain' && f.overdue).at(-1);
+  assert.match(o.text, /^Draining: still waiting for Notivelo CI after \d+ min; not interrupting/);
+  assert.deepEqual(o.waiting.map((w) => [w.sid, w.title]), [[SID2, 'Notivelo CI']]);
+  // Heartbeats keep casa from reading the wait as a silent, failed update.
+  await until(() => frames().filter((f) => f.step === 'drain').length >= 3);
+  assert.equal(sdk.calls.interrupts, 0);
+  assert.ok(r.live(SID2));
+  assert.ok(!fr.st.calls.some((c) => /fetch/.test(c)));
+  turn.release();
+  await until(() => exits.length);
+  assert.equal(turn.interruptedAtEnd, false);
+});
+
+test('DRAIN: a message and Update anyway crossing in the same tick: the message wins, its turn runs whole, then the update goes in', async () => {
+  const fr = fakeRun();
+  const turn = slowTurn();
+  const { r, both, link, exits } = await makeRunner(fr, { sdk: fakeSdk({ script: turn.script }), drainPollMs: 10 });
   const st = await both(['start', { sid: SID2, project: 'proj', mode: 'default', content: 'say hi' }], ['noop', {}]);
   assert.equal(st[0].ok, true);
   await until(() => r.live(SID2)?.status === 'idle');
   const [sent, upd] = await both(['send', { sid: SID2, cwd: proj, mode: 'default', content: 'Plugged in' }], ['self_update', { force: true }]);
   assert.equal(sent.ok, true, sent.error);
-  assert.equal(upd.ok, false);
-  assert.match(upd.error, /^busy: /);
-  assert.equal(sdk.calls.interrupts, 0);
+  assert.equal(upd.ok, true, upd.error);
+  assert.equal(upd.data.ended, 0, 'the session was mid-turn, so not closed');
+  assert.equal(upd.data.draining.length, 1);
   await until(() => turn.started === 1);
   turn.release();
-  await until(() => link.durable.some((f) => f.sid === SID2 && f.e?.k === 'text' && /Plugged in/.test(f.e.text)));
-  for (const s of r.sessions.values()) s.close();
+  await until(() => exits.length);
+  assert.equal(turn.interruptedAtEnd, false);
+  assert.ok(link.durable.some((f) => f.sid === SID2 && f.e?.k === 'text' && /Plugged in/.test(f.e.text)));
 });
 
 test('MID-TURN: Update anyway first, message second (same tick): the idle session is closed, the message is refused as retryable runner_updating', async () => {
@@ -299,7 +370,7 @@ test('MID-TURN: Update anyway first, message second (same tick): the idle sessio
   await until(() => exits.length);
 });
 
-test('MID-TURN: without force, idle open sessions are still refused as live (Update anyway offered); a busy one is refused busy first', async () => {
+test('MID-TURN: without force, any open session (mid-turn or idle) is refused as live and listed, so casa offers Update anyway', async () => {
   const fr = fakeRun();
   const { r, req } = await makeRunner(fr);
   assert.equal((await req('start', { sid: SID2, project: 'proj', mode: 'default', content: 'say hi' })).ok, true);
@@ -307,7 +378,27 @@ test('MID-TURN: without force, idle open sessions are still refused as live (Upd
   assert.equal((await req('self_update', {})).data.refused, 'live');
   r.live(SID2).setStatus('waiting');
   const res = await req('self_update', {});
-  assert.match(res.error, /^busy: 1 session mid-turn/);
+  assert.deepEqual(res.data, { started: false, refused: 'live', live: [{ sid: SID2, status: 'waiting', role: 'session' }] });
+  assert.equal(r.updating, null);
+  for (const s of r.sessions.values()) s.close();
+});
+
+test('HELD: while updating, a manager start (a team wake from a timer) is held on disk, not thrown; delivered when the update ends; a worker start refuses', async () => {
+  const fr = fakeRun();
+  const { r } = await makeRunner(fr);
+  const M = '99999999-9999-4999-8999-999999999999';
+  const node = { sid: M, cwd: proj, role: 'manager', parent: null, title: 'Mgr', state: 'idle' };
+  r.team = { get: (sid) => (sid === M ? node : null), extrasFor: () => null, sessionEnded: () => {}, replied: () => {}, isWorker: () => false };
+  r.heldPath = join(mkdtempSync(join(tmpdir(), 'casa-held-')), 'team-state-held.json');
+  r.updating = 'u1';
+  assert.equal(r.launch(node, [{ type: 'text', text: '[team] worker done' }], true), null);
+  assert.ok(!r.live(M));
+  assert.equal(r.readHeld().length, 1, 'on disk, so a restart delivers it');
+  assert.throws(() => r.launch({ sid: SID2, cwd: proj, role: 'worker', parent: M }, 'x', false), /^Error: runner_updating: /);
+  r.endUpdate();
+  await until(() => r.live(M));
+  assert.equal(r.readHeld().length, 0);
+  assert.equal(r.deliverHeld(), 0, 'delivered once');
   for (const s of r.sessions.values()) s.close();
 });
 
