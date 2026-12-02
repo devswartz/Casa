@@ -12,13 +12,24 @@ export function fakeSdk({ script, initMode, accountOverride } = {}) {
   function query({ prompt, options }) {
     const env = options.env ?? {};
     const apiKeySource = env.ANTHROPIC_API_KEY ? 'ANTHROPIC_API_KEY' : 'none';
-    calls.queries.push({ options });
+    // inject(messages): a turn nobody prompted, the way the real SDK resumes a
+    // session when one of its background tasks finishes.
+    const injected = [];
+    let poke = null;
+    const inject = (msgs) => { injected.push(msgs); poke?.(); };
+    calls.queries.push({ options, inject });
     let interrupted = false;
     const it = prompt[Symbol.asyncIterator]();
     const gen = (async function* () {
       let first = true;
+      let next = null;
       while (true) {
-        const { value, done } = await it.next();
+        next ??= it.next().then((r) => ({ r }));
+        const got = await Promise.race([next, new Promise((res) => { poke = res; if (injected.length) res(); })]);
+        poke = null;
+        if (!got) { for (const m of injected.shift()) yield m; continue; }
+        next = null;
+        const { value, done } = got.r;
         if (done) return;
         calls.prompts.push(value);
         if (first) {

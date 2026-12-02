@@ -44,6 +44,7 @@ const toolIn = (options, name) => options.mcpServers.casa.tools.find((t) => t.na
  *   "upd"           update_manager (timed into options.updTook), work a bit, then report
  *   "burn"          one huge response (for the budget)
  *   "silent"        end without a report
+ *   "bg T1 T2"      start background jobs T1, T2 and end its turn waiting on them
  *   "held TASK"     wait until releaseHeld(), then do TASK (holdWorkers() re-arms it per test)
  *   follow-up "rebase B onto T, resolve F[, G]"  rebase, settle conflicts as "resolved", report
  */
@@ -116,17 +117,24 @@ async function* teamScript(msg, options) {
     yield { type: 'result', subtype: 'success', num_turns: 1 };
     return;
   }
+  const bg = /^bg (.+)$/.exec(text);
+  if (bg) {
+    yield bgChanged(...bg[1].split(' '));
+    yield said('Started the jobs; I will continue when they finish');
+    yield turnDone;
+    return;
+  }
   if (text === 'hang') { await new Promise((r) => setTimeout(r, 3000)); return; }
   yield { type: 'assistant', parent_tool_use_id: null, message: { id: `m-${Math.random()}`, content: [{ type: 'text', text: 'my last words' }] } };
   yield { type: 'result', subtype: 'success', num_turns: 1 };
 }
 
-function setup({ limits = {}, sdkOpts = {}, parentEnv = null, features = ['scan1', 'team1'], runnerOpts = {} } = {}) {
+function setup({ limits = {}, sdkOpts = {}, parentEnv = null, features = ['scan1', 'team1'], runnerOpts = {}, idleMinutes = 20 } = {}) {
   const { base, repo } = makeRepo();
   const config = parseConfig(JSON.stringify({
     runner: 'testrun', account: 'personal', machine: 'TEST', casa: 'wss://example.invalid/api/v1/claude/runner',
     secretFile: '/dev/null', tokenFile: '/dev/null', configDir: join(base, 'cfg'),
-    projects: [{ name: 'proj', path: repo }], worktreeRoot: join(base, 'worktrees'), teamLimits: limits,
+    projects: [{ name: 'proj', path: repo }], worktreeRoot: join(base, 'worktrees'), teamLimits: limits, idleMinutes,
   }));
   const sdk = fakeSdk({ script: teamScript, ...sdkOpts });
   const link = fakeLink();
@@ -595,16 +603,82 @@ test('a worker over its usage budget is stopped and its manager told', async () 
   h.r.live(MGR)?.close();
 });
 
-test('a worker that ends without a report is reminded once, then its last words stand in', async () => {
+// A worker's pause is not its end (AudioBooks, 2026-12-02): it ends turns to
+// wait on background jobs, and the SDK resumes it when one finishes.
+const bgChanged = (...ids) => ({ type: 'system', subtype: 'background_tasks_changed', tasks: ids.map((task_id) => ({ task_id, task_type: 'local_bash', description: 'download' })) });
+const said = (text) => ({ type: 'assistant', parent_tool_use_id: null, message: { id: `m-${Math.random()}`, content: [{ type: 'text', text }] } });
+const teamWakes = (h) => h.events(MGR, 'user').filter((e) => e.by === 'team');
+const injectInto = (h, sid, msgs) => [...h.sdk.calls.queries].reverse().find((q) => q.options.sessionId === sid || q.options.resume === sid).inject(msgs);
+
+test('a worker that ends a turn without a report is paused, still active, and its manager is not woken', async () => {
   const h = setup();
   await h.startManager();
   const w = await h.call(MGR, 'start_worker', { task: 'silent', scope: { paths: ['s'] } });
-  await until(() => h.team().get(w.data.sid).state === 'done', 4000, 'settled');
-  assert.equal(h.events(w.data.sid, 'user').filter((e) => e.by === 'team' && /without calling mcp__casa__report/.test(e.text)).length, 1);
-  const g = await h.call(MGR, 'get_result', { id: w.data.id });
-  assert.equal(g.data.report.synthetic, true);
-  assert.match(g.data.report.summary, /my last words/);
-  h.r.live(MGR)?.close();
+  await until(() => h.team().get(w.data.sid).paused, 4000, 'paused');
+  const n = h.team().get(w.data.sid);
+  assert.equal(n.state, 'working');
+  assert.equal(n.detail, 'paused without a report');
+  assert.equal(h.events(w.data.sid, 'user').filter((e) => e.by === 'team' && /without calling mcp__casa__report/.test(e.text)).length, 1, 'reminded once');
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(teamWakes(h).length, 0, 'no "finished without a report" wake');
+  assert.equal(h.r.live(w.data.sid).closed, false);
+  for (const s of h.r.sessions.values()) s.close();
+});
+
+test('a paused worker waiting on background jobs resumes itself to working, and its later report delivers with what it said', async () => {
+  const h = setup();
+  await h.startManager();
+  // The worker backgrounds two jobs and ends its turn while they run.
+  const w = await h.call(MGR, 'start_worker', { task: 'bg t1 t2', scope: { paths: ['s'] } });
+  await until(() => h.team().get(w.data.sid).paused, 4000, 'paused');
+  assert.equal(h.events(w.data.sid, 'user').filter((e) => e.by === 'team').length, 0, 'no reminder while its jobs run');
+  assert.match(h.team().get(w.data.sid).detail, /waiting on its background jobs/);
+  // A job finishes: the SDK resumes the session by itself.
+  injectInto(h, w.data.sid, [bgChanged('t2'), said('VPN region fixed: 1.2 to 4.9 MB/s')]);
+  await until(() => !h.team().get(w.data.sid).paused, 4000, 'working again');
+  assert.equal(h.team().get(w.data.sid).detail, null);
+  assert.equal(h.r.live(w.data.sid).status, 'running');
+  await toolIn(h.optsOf(w.data.sid), 'report')({ status: 'done', summary: 'VPN fixed, downloads at 4.9 MB/s' });
+  injectInto(h, w.data.sid, [bgChanged(), turnDone]);
+  await until(() => h.team().get(w.data.sid).state === 'done', 4000, 'reported');
+  assert.notEqual(h.team().get(w.data.sid).report.synthetic, true);
+  await until(() => teamWakes(h).length === 1, 4000, 'manager woken');
+  const wake = teamWakes(h)[0].text;
+  assert.match(wake, /reported done: VPN fixed/);
+  assert.match(wake, /\(said\) Started the jobs; I will continue when they finish/, 'its words from the pause ride the same wake');
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(teamWakes(h).length, 1, 'one wake');
+  for (const s of h.r.sessions.values()) s.close();
+});
+
+test('background jobs keep a paused worker open past its idle time; once they end and it stays silent, its manager hears ONCE', async () => {
+  const h = setup({ idleMinutes: 0.003 }); // ~180 ms
+  await h.startManager();
+  const w = await h.call(MGR, 'start_worker', { task: 'bg t1', scope: { paths: ['s'] } });
+  await until(() => h.team().get(w.data.sid).paused, 4000, 'paused');
+  await new Promise((r) => setTimeout(r, 500));
+  assert.equal(h.r.live(w.data.sid)?.closed, false, 'not closed while its job runs');
+  assert.equal(teamWakes(h).length, 0);
+  injectInto(h, w.data.sid, [bgChanged()]);
+  await until(() => h.team().get(w.data.sid).state === 'done', 4000, 'closed idle, then done');
+  assert.equal(h.team().get(w.data.sid).report.synthetic, true);
+  await until(() => teamWakes(h).length === 1, 4000, 'manager told');
+  assert.match(teamWakes(h)[0].text, /stopped without a report.*I will continue when they finish/s);
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(teamWakes(h).length, 1, 'told once');
+  for (const s of h.r.sessions.values()) s.close();
+});
+
+test('control: a worker that reports in its first turn is done at once, with no pause', async () => {
+  const h = setup();
+  await h.startManager();
+  const w = await h.call(MGR, 'start_worker', { task: 'write c.txt hi', scope: { paths: ['c.txt'] } });
+  await until(() => h.team().get(w.data.sid).state === 'done', 4000, 'done');
+  assert.ok(!h.team().get(w.data.sid).paused);
+  await until(() => teamWakes(h).length === 1, 4000, 'manager woken');
+  assert.match(teamWakes(h)[0].text, /reported done: wrote c.txt/);
+  assert.doesNotMatch(teamWakes(h)[0].text, /\(said\)|without a report/);
+  for (const s of h.r.sessions.values()) s.close();
 });
 
 // ------------------------------------------------------------- guards ---
@@ -1307,7 +1381,7 @@ test('non-git: a running whole-folder worker never blocks a parallel one, and a 
   assert.deepEqual(b.warnings, ['this project is not a git repository: the worker works in the shared directory with no worktree or branch']);
   await until(() => [a, b].every((w) => h.r.live(w.sid)?.status === 'running'), 4000, 'both running');
   const c = await h.call('start_worker', { task: 'map the services', scope: { paths: ['.'] } });
-  await until(() => h.r.team.get(c.sid).state === 'done', 4000, 'mapper done');
+  await until(() => h.r.team.get(c.sid).paused, 4000, 'mapper paused');
   const back = await h.call('message_worker', { id: c.id, text: 'one more thing' });
   assert.equal(back.delivered, true, JSON.stringify(back));
   for (const s of h.r.sessions.values()) s.close();

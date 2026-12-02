@@ -426,6 +426,10 @@ export class Team {
       const d = this.devonOwed.get(n.sid);
       if (d) d.armed = true;
     }
+    if (n.paused && n.state === 'working') {
+      if (m?.type === 'assistant') { n.paused = false; this.setState(n, 'working'); }
+      else if (m?.type === 'system' && m.subtype === 'background_tasks_changed') this.setState(n, 'working', pausedDetail(this.o.live(n.sid)));
+    }
     if (m?.type === 'assistant' && !m.parent_tool_use_id) {
       const blocks = m.message?.content ?? [];
       const text = blocks.filter((b) => b.type === 'text').map((b) => b.text).join('\n').trim();
@@ -480,17 +484,27 @@ export class Team {
       this.tell(n, { kind: 'report', text: `reported ${n.report.status}: ${clipText(n.report.summary, 400)}` });
       return;
     }
-    // Ended without a report: one reminder, then take its last words as the report.
-    if (!this.nudged.has(n.sid) && s && !s.closed) {
+    // Ended without a report. That is a PAUSE, not the end: a worker waiting
+    // on background jobs is resumed by the SDK when one finishes (AudioBooks,
+    // 2026-12-02: one marked done at its first pause, its real report later
+    // went nowhere). It stays active; its words ride the manager's next wake
+    // without waking it, and only its session closing idle (sessionEnded)
+    // says it stopped without a report. One reminder first, unless it is
+    // plainly waiting on its jobs.
+    if (!this.nudged.has(n.sid) && s && !s.closed && !s.bg?.size) {
       this.nudged.add(n.sid);
       const text = '[team] You ended your turn without calling mcp__casa__report. If you are finished or stuck, call it now (once); otherwise carry on.';
       this.o.emit(n.sid, { k: 'user', text, by: 'team' });
       s.push([{ type: 'text', text }]);
       return;
     }
-    n.report = { status: 'done', summary: n.lastText ?? '(no report and no final text)', synthetic: true };
-    this.setState(n, 'done', 'ended without a report; its last message stands in', { report: n.report });
-    this.tell(n, { kind: 'report', text: `finished without a report. Its last message: ${clipText(n.lastText ?? '(none)', 400)}` });
+    if (n.lastText && n.lastTextAt !== n.saidAt) {
+      n.saidAt = n.lastTextAt;
+      this.inbox.set(n.parent, (this.inbox.get(n.parent) ?? []).filter((i) => !(i.sid === n.sid && i.kind === 'said')));
+      this.tell(n, { kind: 'said', text: `(said) ${clipText(n.lastText, 600)}` }, false);
+    }
+    n.paused = true;
+    this.setState(n, 'working', pausedDetail(s));
   }
 
   /** A session ended (closed, error, fault). */
@@ -502,6 +516,12 @@ export class Team {
     if (ACTIVE.has(n.state) && (status === 'fault' || status === 'error')) {
       this.setState(n, 'failed', `its session stopped (${status})`);
       this.tell(n, { kind: 'failed', text: `failed: its Claude Code session stopped (${status})` });
+    } else if (n.state === 'working' && n.paused) {
+      // Closed idle after a pause: nothing can resume it now but its manager.
+      n.paused = false;
+      n.report = { status: 'done', summary: n.lastText ?? '(no report and no final text)', synthetic: true };
+      this.setState(n, 'done', 'stopped without a report; its last message stands in', { report: n.report });
+      this.tell(n, { kind: 'report', text: `stopped without a report (idle, no background jobs). Its last message: ${clipText(n.lastText ?? '(none)', 400)}` });
     }
   }
 
@@ -1191,6 +1211,9 @@ export class Team {
     for (const u of this.updates.values()) clearTimeout(u.timer);
   }
 }
+
+/** A paused worker's line: what it is waiting on, if the runner can tell. */
+const pausedDetail = (s) => (s?.bg?.size ? `waiting on its background jobs (${s.bg.size})` : 'paused without a report');
 
 /** "45s", "12m", "2h05m". */
 function ago_(ms) {

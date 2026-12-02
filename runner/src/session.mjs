@@ -10,6 +10,8 @@
  *   starting -> running -> idle (turn done, process kept warm)
  *            -> waiting  (a tool call or a question is waiting for Devon)
  *            -> done     (closed after `idleMs`, or by request; resumable)
+ *                        never while background tasks it started still run:
+ *                        the SDK resumes the session itself when one ends.
  *            -> error    (Claude Code ended badly; resumable)
  *            -> fault    (a BILLING GATE tripped; never auto-resumed)
  *
@@ -88,6 +90,7 @@ export class RunnerSession {
     this.gate.catch(() => {});
     this.initSeen = false;
     this.done = null;
+    this.bg = new Set();            // live background task ids (SDK background_tasks_changed)
   }
 
   // ------------------------------------------------------------- status ---
@@ -249,6 +252,18 @@ export class RunnerSession {
       const w = windowsOf(m.rate_limit_info);
       if (w) this.o.usage?.(w);
     }
+    if (m.type === 'system' && m.subtype === 'background_tasks_changed') {
+      // A level signal: replace the set. Ambient tasks (watchers) are not work.
+      this.bg = new Set((m.tasks ?? []).filter((t) => !t.ambient).map((t) => t.task_id));
+      if (!this.bg.size && this.status === 'idle') this.armIdle();
+      return;
+    }
+    // A turn nobody pushed: the SDK resumed the session itself (a background
+    // task finished). It is running again, and must not be idle-closed.
+    if (this.status === 'idle' && ['assistant', 'stream_event', 'user'].includes(m.type)) {
+      clearTimeout(this.idleTimer);
+      this.setStatus('running');
+    }
     const d = deltaText(m);
     if (d) { this.o.delta(d); return; }
     const events = await normalize(m, (img, hint) => this.o.upload({
@@ -273,7 +288,7 @@ export class RunnerSession {
     clearTimeout(this.idleTimer);
     const ms = this.o.idleMs ?? 20 * 60_000;
     this.idleTimer = setTimeout(() => {
-      if (!this.asks.size && !this.queue.length) this.close('idle');
+      if (!this.asks.size && !this.queue.length && !this.bg.size) this.close('idle');
     }, ms);
     this.idleTimer.unref?.();
   }
