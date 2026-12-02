@@ -44,12 +44,12 @@ export const TEAM_DEFAULTS = Object.freeze({
 });
 
 /**
- * What a top manager is told when it tries ANY tool while Devon is owed a
- * reply (the PreToolUse gate, Team.gate). Devon, 2026-12-02: a manager read his
+ * What a top manager is told when it tries a tool while Devon is owed a reply
+ * and the grace (GATE_GRACE_MS) has passed (the PreToolUse gate, Team.gate). Devon, 2026-12-02: a manager read his
  * message and went straight into start_worker and a 50-minute wait, then told
  * its workers he had "been asked" when it had never written a word to him.
  */
-export const REPLY_FIRST_MAX = 300;
+export const REPLY_FIRST_MAX = 160;
 
 /**
  * The refusal QUOTES Devon's latest message. The old wording ("Devon wrote to
@@ -58,10 +58,11 @@ export const REPLY_FIRST_MAX = 300;
  * can't see your latest message, please resend" when the message was the
  * one that started its turn ("Plugged in", 03:15:14).
  */
-export function replyFirst(text) {
+export function replyFirst(text, waitedMs = 0) {
   const t = String(text ?? '').replace(/\s+/g, ' ').trim();
-  const q = !t ? '(no text: he sent an attachment)' : `"${t.length > REPLY_FIRST_MAX ? `${t.slice(0, REPLY_FIRST_MAX)}…` : t}"`;
-  return `Reply to Devon before using tools. His latest message (the one you just read; there is no other) is: ${q}. Acknowledge it in a line of plain text, then carry on.`;
+  const q = !t ? '(an attachment, no text)' : `"${t.length > REPLY_FIRST_MAX ? `${t.slice(0, REPLY_FIRST_MAX)}…` : t}"`;
+  const s = Math.max(0, Math.round(waitedMs / 1000));
+  return `You haven't replied to Devon yet and he's been waiting ${s}s. His message (the one you just read): ${q}. Write him a one-line reply now, then continue.`;
 }
 
 /** The text blocks of a start/send `content` (a string, or content blocks). */
@@ -79,6 +80,16 @@ export function textOfContent(content) {
  * way would be refused and the model asked to say it twice.
  */
 export const GATE_SETTLE_MS = 1500;
+
+/**
+ * How long after Devon's message (from when the model could read it) a top
+ * manager may use tools freely before replying. Quick lookups before answering
+ * are natural: the old gate refused the first Glob of every turn, and on
+ * 2026-12-02 (Drawing Automation, 16:41) a manager retried it, was refused
+ * twice, then complained to Devon. The gate exists so he never waits long in
+ * silence; 20 s of tool use is not that.
+ */
+export const GATE_GRACE_MS = 20_000;
 
 /** What a manager may use itself. Everything hands-on is delegated. */
 export const MANAGER_BUILTINS = Object.freeze(['Read', 'Grep', 'Glob', 'AskUserQuestion']);
@@ -194,7 +205,7 @@ export function managerPrompt(n, o) {
       ? 'After delegating, END YOUR TURN. Worker news reaches you by itself as "[team]" messages, which start your next turn.'
       : 'After delegating, reply to Devon in a line and END YOUR TURN. Worker news reaches you by itself as "[team]" messages, which start your next turn; Devon\'s messages reach you at once while you are idle.',
     'wait_for_workers returns a snapshot at once and never waits: do not poll it. When a worker reports, get_result and review its branch before every merge_worker into ' + (sub ? `your branch ${n.branch}` : 'the project\'s main branch') + '.',
-    sub ? '' : 'A message from Devon outranks everything: as soon as one appears, reply to him in one or two lines before any further tool call. Until you have written text to him, every tool call is refused.',
+    sub ? '' : 'A message from Devon outranks everything: reply to him in one or two lines straight away. A quick lookup first is fine, but about 20 seconds after his message, tool calls are refused until you have written to him.',
     sub ? '' : 'Whenever Devon must DO something (press a button, plug a cable, approve, decide), call notify_devon: it reaches his phone even when he is not looking at this chat. Never tell a worker that Devon has been asked unless you called notify_devon or he said so himself.',
     `Models: choose per task and give model_reason. Light "${m.light}": search, reading, mechanical edits, running tests or deploys from clear instructions.`,
     `Standard "${m.standard}": ordinary implementation. Heavy "${m.heavy}": hard design, subtle debugging, anything where a wrong answer is expensive.`,
@@ -251,7 +262,7 @@ export class Team {
     this.nodes = new Map();       // sid -> node (plain data, persisted)
     this.asks = new Map();        // qid -> { qid, sid, tool, input, text, resolve, kind, at }
     this.inbox = new Map();       // manager sid -> [item]
-    this.devonOwed = new Map();   // top manager sid -> { at, armed }: Devon wrote; cleared by the manager's text (replied)
+    this.devonOwed = new Map();   // top manager sid -> { at, seen, armed, text }: Devon wrote; cleared by the manager's text (replied)
     this.wakeTimers = new Map();
     this.timers = new Map();      // worker sid -> time-budget timer
     this.updates = new Map();     // worker sid -> { at, timer }: its last update_manager wake, and a deferred one
@@ -428,7 +439,7 @@ export class Team {
     // written without having read him, so only text after it answers him.
     if ((m?.type === 'user' && !m.parent_tool_use_id) || m?.type === 'result') {
       const d = this.devonOwed.get(n.sid);
-      if (d) d.armed = true;
+      if (d) { d.armed = true; d.seen ??= this.now(); }
     }
     if (n.paused && n.state === 'working') {
       if (m?.type === 'assistant') { n.paused = false; this.setState(n, 'working'); }
@@ -691,7 +702,8 @@ export class Team {
   /**
    * A message from Devon reached top manager `sid` (the runner's `start` and
    * `send` ops). He is owed a reply until the manager writes text (replied());
-   * until then the PreToolUse gate refuses every tool call (gate()).
+   * once the grace (GATE_GRACE_MS) has passed without one, the PreToolUse gate
+   * refuses tool calls (gate()).
    * `busy`: a turn was running when it arrived, so the model only sees it at
    * the next tool result; text before that does not count (observe arms it).
    * Returns whether a debt was recorded (never for a worker or sub-manager).
@@ -703,7 +715,9 @@ export class Team {
     // A second message while the first is still unanswered keeps the older
     // debt (and its arming): one reply answers both. The refusal quotes the
     // LATEST one (replyFirst).
-    this.devonOwed.set(sid, { at: had?.at ?? this.now(), armed: had ? had.armed && !busy : !busy, text: String(text ?? '') });
+    // `seen`: when the model could first read him; the grace counts from it.
+    const now = this.now();
+    this.devonOwed.set(sid, { at: had?.at ?? now, seen: had?.seen ?? (busy ? null : now), armed: had ? had.armed && !busy : !busy, text: String(text ?? '') });
     return true;
   }
 
@@ -721,7 +735,10 @@ export class Team {
    */
   async gate(sid, input = {}, { signal } = {}) {
     const allow = { continue: true };
-    if (!this.devonOwed.has(sid)) return allow;
+    const owed = this.devonOwed.get(sid);
+    if (!owed) return allow;
+    // Quick lookups before answering are fine: only silence past the grace is refused.
+    if (this.now() - (owed.seen ?? owed.at) < (this.o.gateGraceMs ?? GATE_GRACE_MS)) return allow;
     // Give the runner's message loop a moment to see text already on its way.
     const t0 = this.now();
     for (let waited = 0; waited < (this.o.gateSettleMs ?? GATE_SETTLE_MS) && this.devonOwed.has(sid); waited += 25) {
@@ -729,10 +746,11 @@ export class Team {
       await new Promise((r) => setTimeout(r, 25));
     }
     if (!this.devonOwed.has(sid)) return allow;
+    const d = this.devonOwed.get(sid);
     this.o.emit(sid, { k: 'note', level: 'warn', text: `Refused ${String(input?.tool_name ?? 'a tool call')}: Devon has not had a reply yet` });
-    this.log?.(`gate: refused ${input?.tool_name} for ${sid.slice(0, 8)} (owed since ${new Date(this.devonOwed.get(sid)?.at ?? t0).toISOString()})`);
+    this.log?.(`gate: refused ${input?.tool_name} for ${sid.slice(0, 8)} (owed since ${new Date(d.at).toISOString()})`);
     return {
-      hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: replyFirst(this.devonOwed.get(sid)?.text) },
+      hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: replyFirst(d.text, t0 - d.at) },
     };
   }
 
@@ -1099,7 +1117,8 @@ export class Team {
           const targets = ids?.length ? ids.map(pick) : this.children(n.sid).filter((c) => ACTIVE.has(c.state) || unread.has(c.sid));
           if (!targets.length) return updates({ result: 'snapshot', workers: [], running: 0, note: 'no active workers' });
           const running = targets.filter((t) => t.state === 'working').length;
-          const devon = this.devonOwed.has(n.sid) ? { devon: replyFirst(this.devonOwed.get(n.sid)?.text) } : {};
+          const owed = this.devonOwed.get(n.sid);
+          const devon = owed ? { devon: replyFirst(owed.text, this.now() - owed.at) } : {};
           return updates({
             result: 'snapshot', ...devon, running,
             next: running ? 'Workers are still running. End your turn now (one line to Devon if he is waiting): their reports reach you as [team] messages.' : 'Every listed worker has settled.',

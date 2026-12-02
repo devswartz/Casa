@@ -972,7 +972,7 @@ const devon = (h, text, extra = {}) => h.req('send', { sid: MGR, cwd: h.repo, mo
 test('the manager prompt: reply first, end the turn after delegating, notify_devon for anything Devon must do; a sub-manager hears none of the Devon rules', () => {
   const n = { sid: MGR, parent: null, depth: 0, project: 'proj', cwd: '/p', askDeploy: false };
   const top = managerPrompt(n, { machine: 'TEST', account: 'personal', maxWorkers: 6, maxDepth: 2 });
-  assert.match(top, /A message from Devon outranks everything: as soon as one appears, reply to him in one or two lines before any further tool call\. Until you have written text to him, every tool call is refused\./);
+  assert.match(top, /A message from Devon outranks everything: reply to him in one or two lines straight away\. A quick lookup first is fine, but about 20 seconds after his message, tool calls are refused until you have written to him\./);
   assert.match(top, /After delegating, reply to Devon in a line and END YOUR TURN\./);
   assert.match(top, /wait_for_workers returns a snapshot at once and never waits/);
   assert.match(top, /Whenever Devon must DO something \(press a button, plug a cable, approve, decide\), call notify_devon/);
@@ -985,9 +985,9 @@ test('the manager prompt: reply first, end the turn after delegating, notify_dev
   assert.match(sub, /After delegating, END YOUR TURN/);
 });
 
-test('HARD GATE (replay of 02:01): the manager goes for start_worker without a word; the PreToolUse hook refuses it until it has written to Devon', async () => {
+test('HARD GATE (replay of 02:01, past the grace): the manager goes for start_worker without a word; the PreToolUse hook refuses it until it has written to Devon', async () => {
   const log = [];
-  const h = setup({ sdkOpts: { script: incidentScript(log) } });
+  const h = setup({ sdkOpts: { script: incidentScript(log) }, runnerOpts: { gateGraceMs: 0 } });
   await h.startManager();
   const o = h.optsOf(MGR);
   assert.equal(o.permissionMode, 'bypassPermissions', 'the mode under which canUseTool is never consulted');
@@ -1000,7 +1000,8 @@ test('HARD GATE (replay of 02:01): the manager goes for start_worker without a w
   await until(() => log.some((l) => l.startsWith('wait:')), 4000, 'the turn');
   assert.deepEqual(log.slice(-5), ['devon: start hang', 'start_worker:DENIED', 'start_worker:ran', 'wait_for_workers:ran', 'wait:snapshot:running=1']);
   // The refusal the model saw, word for word.
-  assert.deepEqual(log.denials, ['Reply to Devon before using tools. His latest message (the one you just read; there is no other) is: "devon: start hang". Acknowledge it in a line of plain text, then carry on.']);
+  assert.equal(log.denials.length, 1);
+  assert.match(log.denials[0], /^You haven't replied to Devon yet and he's been waiting \d+s\. His message \(the one you just read\): "devon: start hang"\. Write him a one-line reply now, then continue\.$/);
   assert.ok(h.events(MGR, 'note').some((e) => /Refused mcp__casa__start_worker: Devon has not had a reply yet/.test(e.text)), 'the refusal is visible on the stream');
   // His reply reached the stream BEFORE anything was started.
   const d = h.link.durable;
@@ -1012,14 +1013,17 @@ test('HARD GATE (replay of 02:01): the manager goes for start_worker without a w
   for (const s of h.r.sessions.values()) s.close();
 });
 
-test('HARD GATE: the deny message is exact; every tool (MCP or built-in) is refused while owed; text clears it; it is never canUseTool', async () => {
+test('HARD GATE: past the grace the deny message is exact; every tool (MCP or built-in) is refused while owed; text clears it; it is never canUseTool', async () => {
   const h = setup({ runnerOpts: { gateSettleMs: 20 } });
   await h.startManager();
   const o = h.optsOf(MGR);
+  let clock = 1_000_000;
+  h.team().now = () => clock;
   h.team().userArrived(MGR, { text: 'Plugged in' });
+  clock += 25_000;
   for (const name of ['Read', 'Grep', 'mcp__casa__start_worker', 'mcp__casa__wait_for_workers', 'mcp__casa__notify_devon', 'mcp__casa__list_workers']) {
     const r = await cli(o, name, { file_path: '/etc/hostname' });
-    assert.equal(r.denied, 'Reply to Devon before using tools. His latest message (the one you just read; there is no other) is: "Plugged in". Acknowledge it in a line of plain text, then carry on.', name);
+    assert.equal(r.denied, 'You haven\'t replied to Devon yet and he\'s been waiting 25s. His message (the one you just read): "Plugged in". Write him a one-line reply now, then continue.', name);
   }
   // canUseTool is not the mechanism: under bypassPermissions the CLI never calls it.
   assert.equal(h.events(MGR, 'ask').length, 0);
@@ -1029,9 +1033,9 @@ test('HARD GATE: the deny message is exact; every tool (MCP or built-in) is refu
   for (const s of h.r.sessions.values()) s.close();
 });
 
-test('GATE WORDING (replay of 03:15:14): the refusal quotes Devon\'s actual latest message, says there is no other, and asks for a one-line acknowledgement', async () => {
+test('GATE WORDING (replay of 03:15:14, past the grace): the refusal quotes Devon\'s actual latest message, says it is the one just read, and asks for a one-line reply', async () => {
   const log = [];
-  const h = setup({ sdkOpts: { script: incidentScript(log) } });
+  const h = setup({ sdkOpts: { script: incidentScript(log) }, runnerOpts: { gateGraceMs: 0 } });
   await h.startManager();
   const sent = await devon(h, 'devon: start Plugged in');
   assert.equal(sent.ok, true, sent.error);
@@ -1039,14 +1043,14 @@ test('GATE WORDING (replay of 03:15:14): the refusal quotes Devon\'s actual late
   assert.equal(log.denials.length, 1);
   const d = log.denials[0];
   assert.match(d, /"devon: start Plugged in"/, 'his words, quoted');
-  assert.match(d, /the one you just read; there is no other/);
-  assert.match(d, /Acknowledge it in a line of plain text/);
+  assert.match(d, /the one you just read/);
+  assert.match(d, /Write him a one-line reply now, then continue\./);
   assert.doesNotMatch(d, /has had no reply/, 'never the wording the model took for a hidden second message');
   for (const s of h.r.sessions.values()) s.close();
 });
 
-test('GATE WORDING: the quote is Devon\'s LATEST message, truncated near 300 characters; an attachment-only message says so', async () => {
-  const h = setup({ runnerOpts: { gateSettleMs: 20 } });
+test('GATE WORDING: the quote is Devon\'s LATEST message, compact (cut near 160 characters); an attachment-only message says so', async () => {
+  const h = setup({ runnerOpts: { gateSettleMs: 20, gateGraceMs: 0 } });
   await h.startManager();
   const t = h.team();
   t.userArrived(MGR, { text: 'first one' });
@@ -1055,15 +1059,15 @@ test('GATE WORDING: the quote is Devon\'s LATEST message, truncated near 300 cha
   const why = r.hookSpecificOutput.permissionDecisionReason;
   assert.match(why, /"second x+…"/);
   assert.doesNotMatch(why, /first one/);
-  assert.ok(why.length < 300 + 250, `bounded (${why.length})`);
+  assert.ok(why.length < 160 + 150, `bounded (${why.length})`);
   t.devonOwed.delete(MGR);
   t.userArrived(MGR, { text: '' });
-  assert.match((await t.gate(MGR, { tool_name: 'Read' })).hookSpecificOutput.permissionDecisionReason, /\(no text: he sent an attachment\)/);
+  assert.match((await t.gate(MGR, { tool_name: 'Read' })).hookSpecificOutput.permissionDecisionReason, /\(an attachment, no text\)/);
   for (const s of h.r.sessions.values()) s.close();
 });
 
 test('HARD GATE: text already on its way when the hook fires is waited for, not refused', async () => {
-  const h = setup({ runnerOpts: { gateSettleMs: 1000 } });
+  const h = setup({ runnerOpts: { gateSettleMs: 1000, gateGraceMs: 0 } });
   await h.startManager();
   h.team().userArrived(MGR);
   setTimeout(() => h.r.emitFor(MGR)({ k: 'text', text: 'On it.' }), 60);
@@ -1090,6 +1094,64 @@ test('HARD GATE: mid-turn, text written before the model could read Devon does n
   const at = t.devonOwed.get(MGR).at;
   t.userArrived(MGR, { busy: true });
   assert.equal(t.devonOwed.get(MGR).at, at);
+});
+
+test('GATE GRACE (replay of Drawing Automation 16:41): a quick tool right after Devon\'s message runs; nothing is refused', async () => {
+  const log = [];
+  const h = setup({ sdkOpts: { script: incidentScript(log) } });
+  await h.startManager();
+  assert.equal((await devon(h, 'devon: start draw the plan')).ok, true);
+  await until(() => log.some((l) => l.startsWith('wait:')), 4000, 'the turn');
+  assert.deepEqual(log.slice(-4), ['devon: start draw the plan', 'start_worker:ran', 'wait_for_workers:ran', 'wait:snapshot:running=1']);
+  assert.equal(log.denials, undefined, 'no refusal inside the grace');
+  assert.equal(h.events(MGR, 'note').filter((e) => /^Refused/.test(e.text)).length, 0);
+  for (const s of h.r.sessions.values()) s.close();
+});
+
+test('GATE GRACE: quick tools within ~20 s pass; past it they are refused, the same short refusal every retry; text clears it; a fresh message restarts the grace (control: no debt, no refusal)', async () => {
+  const h = setup({ runnerOpts: { gateSettleMs: 20 } });
+  await h.startManager();
+  const o = h.optsOf(MGR);
+  const t = h.team();
+  let clock = 5_000_000;
+  t.now = () => clock;
+  // Control: nothing owed, nothing refused, even long after anything.
+  clock += 3_600_000;
+  assert.equal((await cli(o, 'Glob', { pattern: '*' })).denied, undefined, 'control: no debt');
+  t.userArrived(MGR, { text: 'Use the new layout' });
+  for (const dt of [0, 2_000, 8_000, 19_000]) {
+    clock = 5_000_000 + 3_600_000 + dt;
+    assert.equal((await cli(o, 'Glob', { pattern: '*' })).denied, undefined, `within the grace (+${dt} ms)`);
+  }
+  assert.equal(t.devonOwed.has(MGR), true, 'still owed: the grace allows tools, it does not clear the debt');
+  clock = 5_000_000 + 3_600_000 + 21_000;
+  const first = (await cli(o, 'Glob', { pattern: '*' })).denied;
+  assert.equal(first, 'You haven\'t replied to Devon yet and he\'s been waiting 21s. His message (the one you just read): "Use the new layout". Write him a one-line reply now, then continue.');
+  const again = (await cli(o, 'Glob', { pattern: '*' })).denied;
+  assert.equal(again, first, 'a retry gets the same short refusal');
+  h.r.emitFor(MGR)({ k: 'text', text: 'On it: switching to the new layout.' });
+  assert.equal((await cli(o, 'Glob', { pattern: '*' })).denied, undefined, 'text clears it');
+  // "Go ahead": a new message gets a new grace.
+  t.userArrived(MGR, { text: 'Go ahead' });
+  clock += 5_000;
+  assert.equal((await cli(o, 'Read', { file_path: '/etc/hostname' })).denied, undefined, 'a quick tool after "Go ahead"');
+  clock += 20_000;
+  assert.match((await cli(o, 'Read', { file_path: '/etc/hostname' })).denied, /waiting 25s.*"Go ahead"/);
+  for (const s of h.r.sessions.values()) s.close();
+});
+
+test('GATE GRACE: a message that lands mid-turn starts its grace when the model can read it (the next tool result), not on arrival', () => {
+  const h = setup();
+  const t = h.team();
+  let clock = 0;
+  t.now = () => clock;
+  t.nodes.set(MGR, { sid: MGR, parent: null, root: MGR, depth: 0, role: 'manager', state: 'working', scope: [''], usage: { input: 0, output: 0, cache_read: 0, cache_write: 0, units: 0 } });
+  t.userArrived(MGR, { busy: true, text: 'also check the porch' });
+  assert.equal(t.devonOwed.get(MGR).seen, null);
+  clock = 60_000; // a long tool call finishes; the CLI attaches his message to its result
+  t.observe(t.get(MGR), { type: 'user', parent_tool_use_id: null, message: { content: [{ type: 'tool_result' }] } });
+  assert.equal(t.devonOwed.get(MGR).seen, 60_000);
+  assert.equal(t.devonOwed.get(MGR).at, 0, 'the wait he is told about still counts from arrival');
 });
 
 test('HARD GATE: sub-managers and workers are never gated; casa\'s own prompts (Hand off, /compact) owe Devon nothing', async () => {
@@ -1333,7 +1395,7 @@ test('reply first: while Devon is owed, the wait_for_workers snapshot says so; t
   const again = await h.call(MGR, 'wait_for_workers', { mode: 'all', timeout_sec: 1800 });
   assert.equal(again.data.result, 'snapshot');
   // The c26474e path quotes his message too (GATE WORDING): never "has had no reply".
-  assert.equal(again.data.devon, 'Reply to Devon before using tools. His latest message (the one you just read; there is no other) is: "Plugged in". Acknowledge it in a line of plain text, then carry on.');
+  assert.match(again.data.devon, /^You haven't replied to Devon yet and he's been waiting \d+s\. His message \(the one you just read\): "Plugged in"\. Write him a one-line reply now, then continue\.$/);
   h.r.emitFor(MGR)({ k: 'text', text: 'Still on the display bring-up; about 10 more minutes.' });
   assert.equal(h.team().devonOwed.has(MGR), false);
   assert.equal((await h.call(MGR, 'wait_for_workers', {})).data.devon, undefined);
