@@ -34,8 +34,10 @@ let casaOrigin = "https://home.devswartz.com"
 
 struct WebShellView: UIViewRepresentable {
     @ObservedObject var router: Router
+    /// The Claude chat's native input bar (ComposerModel); not observed here, the web view never redraws for it.
+    let composer: ComposerModel
 
-    func makeCoordinator() -> Coordinator { Coordinator(router: router) }
+    func makeCoordinator() -> Coordinator { Coordinator(router: router, composer: composer) }
 
     func makeUIView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()
@@ -46,6 +48,9 @@ struct WebShellView: UIViewRepresentable {
         // Bridge: the page asks for the APNs token, the shell answers.
         let controller = WKUserContentController()
         controller.add(context.coordinator, name: "casa")
+        // The Claude chat's composer; its presence is what tells the page to
+        // hide its own input row (web/assets/app.js NATIVE_BRIDGE).
+        controller.add(context.coordinator, name: "casaComposer")
         config.userContentController = controller
 
         let web = WKWebView(frame: .zero, configuration: config)
@@ -54,6 +59,7 @@ struct WebShellView: UIViewRepresentable {
         web.isOpaque = false
         web.navigationDelegate = context.coordinator
         context.coordinator.web = web
+        composer.web = web
         web.load(URLRequest(url: URL(string: casaOrigin)!))
         return web
     }
@@ -65,10 +71,12 @@ struct WebShellView: UIViewRepresentable {
     final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
         weak var web: WKWebView?
         private let router: Router
+        private let composer: ComposerModel
         private var lastPath = "/"
 
-        init(router: Router) {
+        init(router: Router, composer: ComposerModel) {
             self.router = router
+            self.composer = composer
             super.init()
             NotificationCenter.default.addObserver(
                 forName: .casaOpenURL, object: nil, queue: .main
@@ -125,6 +133,12 @@ struct WebShellView: UIViewRepresentable {
             decisionHandler(.allow)
         }
 
+        /// A new document (a reload after a deploy, a navigation) has no chat
+        /// open until it says so. The drafts stay; only the bar goes.
+        func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+            composer.apply(.closed)
+        }
+
         /// Hands the APNs token to the web layer, which owns the session and
         /// so is the only side that can register it. An empty token is
         /// delivered too: the page reads that as "not yet" and waits for the
@@ -157,6 +171,16 @@ struct WebShellView: UIViewRepresentable {
             _ userContentController: WKUserContentController,
             didReceive message: WKScriptMessage
         ) {
+            if message.name == "casaComposer" {
+                // Only from our own origin's top frame: a message that is not a
+                // well-formed state leaves the bar as it was.
+                let host = message.frameInfo.securityOrigin.host
+                guard message.frameInfo.isMainFrame,
+                      host == URL(string: casaOrigin)?.host || host == "demo.devswartz.com",
+                      let state = ComposerPageState.parse(message.body) else { return }
+                composer.apply(state)
+                return
+            }
             guard let body = message.body as? [String: Any],
                   let kind = body["type"] as? String else { return }
             switch kind {

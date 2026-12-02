@@ -11,6 +11,7 @@ import Combine
 struct CasaApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
     @StateObject private var router = Router()
+    @StateObject private var composer = ComposerModel()
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some Scene {
@@ -41,14 +42,43 @@ struct CasaApp: App {
     /// Split out only so the debug probe can be added without a conditional
     /// inside a modifier chain.
     private var shell: some View {
-        let base = WebShellView(router: router)
-            .ignoresSafeArea()
+        let base = ShellLayout(router: router, composer: composer)
             .onOpenURL { url in router.handle(url) }
         #if DEBUG
         return AnyView(base.overlay(alignment: .topLeading) { CollectorProbe() })
         #else
         return AnyView(base)
         #endif
+    }
+}
+
+/*
+ * The web view, and under it the Claude chat's native input bar while a chat
+ * is open (ComposerBar).
+ *
+ * With no bar the web view fills the screen and ignores the keyboard, as it
+ * always has: the page handles its own inputs. With the bar, the web view ends
+ * at the bar's top edge and the pair respects the keyboard, so the bar rides
+ * on it and the page simply becomes shorter, which claude-scroll.js treats as
+ * a resize (a reader at the latest message stays there). Frame, not scroll
+ * insets: position:fixed elements on the page (its chips row, the Latest
+ * pill, sheets) ignore a scroll view's insets and would sit under the bar.
+ */
+private struct ShellLayout: View {
+    @ObservedObject var router: Router
+    @ObservedObject var composer: ComposerModel
+
+    var body: some View {
+        let open = composer.page.open
+        VStack(spacing: 0) {
+            WebShellView(router: router, composer: composer)
+                .ignoresSafeArea(open ? .container : .all, edges: open ? .top : .all)
+            if open {
+                ComposerBar(model: composer, dictation: composer.dictation)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .animation(.easeOut(duration: 0.2), value: open)
     }
 }
 

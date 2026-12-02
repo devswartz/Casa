@@ -86,7 +86,14 @@
   <key>NSCameraUsageDescription</key>
   <string>Casa uses the camera when you take a photo or video to attach in a chat. It goes only to your own home server.</string>
   <key>NSMicrophoneUsageDescription</key>
-  <string>Casa uses the microphone when you record a video to attach in a chat. It goes only to your own home server.</string>
+  <string>Casa uses the microphone when you dictate a chat message, and when you record a video to attach in a chat.</string>
+  <!-- Speech recognition, for the Claude chat's mic button (2026-12-02,
+       ios/Casa/Dictation.swift). Like the camera key, a MISSING purpose string
+       here is a crash the moment SFSpeechRecognizer asks, not an error.
+       Recognition runs on the phone when it supports the language; otherwise
+       Apple's speech service hears the audio, and the text says so. -->
+  <key>NSSpeechRecognitionUsageDescription</key>
+  <string>Casa turns what you say into text when you dictate a chat message. It is recognised on your iPhone when possible, otherwise by Apple's speech service.</string>
   <key>CFBundleURLTypes</key>
   <array>
     <dict>

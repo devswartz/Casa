@@ -1,0 +1,139 @@
+import Foundation
+
+/*
+ * THE NATIVE COMPOSER'S PURE HALF: what the page says, the drafts, and how
+ * dictation lands in a draft. No UIKit, no WebKit, so CasaTests can pin it.
+ *
+ * The bridge, end to end, is described once, in web/assets/app.js above
+ * `NATIVE_BRIDGE`. In short: the page posts `casaComposer` state messages
+ * (open/closed, which chat, what the placeholder says, whether it can send),
+ * the shell owns the input row and its draft, and Send calls back into the
+ * page's own send path, so there is exactly one send implementation.
+ */
+
+/// One `casaComposer` message from the page.
+struct ComposerPageState: Equatable {
+    var open: Bool
+    var key: String = ""
+    var placeholder: String = ""
+    var enabled: Bool = false
+    var canAttach: Bool = false
+    /// Claude is working: the bar shows Stop.
+    var busy: Bool = false
+    /// The page is sending a message right now.
+    var sending: Bool = false
+    /// The page's copy of this chat's draft (localStorage, or what it just put there).
+    var draft: String = ""
+    /// The page put `draft` there on purpose (Ask manager, a slash command): it replaces ours.
+    var prefill: Bool = false
+    var maxImages: Int = 6
+
+    static let closed = ComposerPageState(open: false)
+
+    /// nil for anything that is not a well-formed state message; the bar then stays as it was.
+    static func parse(_ body: Any) -> ComposerPageState? {
+        guard let d = body as? [String: Any], d["type"] as? String == "state",
+              let open = d["open"] as? Bool else { return nil }
+        guard open else { return .closed }
+        guard let key = d["key"] as? String, !key.isEmpty, key.count <= 200 else { return nil }
+        func flag(_ k: String) -> Bool { d[k] as? Bool ?? false }
+        let maxImages = (d["maxImages"] as? Int).map { min(max($0, 0), 20) } ?? 6
+        return ComposerPageState(
+            open: true, key: key,
+            placeholder: String((d["placeholder"] as? String ?? "").prefix(120)),
+            enabled: flag("enabled"), canAttach: flag("canAttach"), busy: flag("busy"),
+            sending: flag("sending"), draft: d["draft"] as? String ?? "",
+            prefill: flag("prefill"), maxImages: maxImages)
+    }
+}
+
+/// The shell's drafts, one per chat, kept across launches (UserDefaults) — text only.
+struct DraftBook: Codable, Equatable {
+    struct Entry: Codable, Equatable {
+        var text: String
+        var at: Date
+    }
+
+    static let maxAge: TimeInterval = 30 * 24 * 3600
+    static let maxEntries = 60
+
+    private(set) var entries: [String: Entry] = [:]
+
+    func text(for key: String) -> String { entries[key]?.text ?? "" }
+
+    /// Empty (or blank) text forgets the draft. Old and excess drafts age out.
+    mutating func set(_ text: String, for key: String, now: Date = Date()) {
+        if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            entries[key] = nil
+        } else {
+            entries[key] = Entry(text: text, at: now)
+        }
+        let cut = now.addingTimeInterval(-Self.maxAge)
+        entries = entries.filter { $0.value.at > cut }
+        if entries.count > Self.maxEntries {
+            let keep = entries.sorted { $0.value.at > $1.value.at }.prefix(Self.maxEntries)
+            entries = Dictionary(uniqueKeysWithValues: keep.map { ($0.key, $0.value) })
+        }
+    }
+
+    /// What the box shows when `state`'s chat opens: the page's prefill if it
+    /// made one, else our own draft, else the page's (typed in a browser, or
+    /// before this build).
+    func opening(_ state: ComposerPageState) -> String {
+        if state.prefill { return state.draft }
+        let ours = text(for: state.key)
+        return ours.isEmpty ? state.draft : ours
+    }
+
+    /// A failed send: the sent text comes back, and anything typed since stays below it.
+    /// Same rule as web/assets/composer.js `restoreText`.
+    static func restore(sent: String, typedSince: String) -> String {
+        let blank = { (s: String) in s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        if blank(typedSince) { return sent }
+        if blank(sent) { return typedSince }
+        return sent + "\n" + typedSince
+    }
+
+    static func load(_ defaults: UserDefaults, key: String = "casa.composer.drafts") -> DraftBook {
+        guard let data = defaults.data(forKey: key),
+              let book = try? JSONDecoder().decode(DraftBook.self, from: data) else { return DraftBook() }
+        return book
+    }
+
+    func save(_ defaults: UserDefaults, key: String = "casa.composer.drafts") {
+        if let data = try? JSONEncoder().encode(self) { defaults.set(data, forKey: key) }
+    }
+}
+
+/*
+ * Dictation into an existing draft.
+ *
+ * The recogniser reports the WHOLE transcript so far on every partial result,
+ * not the new words, so each result replaces the previous one between a fixed
+ * prefix (the draft before the cursor when dictation began) and a fixed suffix
+ * (the draft after it). The draft is never replaced; words land at the cursor.
+ * Offsets are UTF-16, the unit UITextView's selectedRange uses.
+ */
+struct DictationInsert: Equatable {
+    let prefix: String
+    let suffix: String
+
+    init(text: String, cursor: Int) {
+        let ns = text as NSString
+        let at = min(max(cursor, 0), ns.length)
+        prefix = ns.substring(to: at)
+        suffix = ns.substring(from: at)
+    }
+
+    /// The draft with `transcript` in place, and the cursor just after it.
+    func apply(_ transcript: String) -> (text: String, cursor: Int) {
+        let words = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !words.isEmpty else {
+            return (prefix + suffix, (prefix as NSString).length)
+        }
+        let lead = prefix.last.map { !$0.isWhitespace } ?? false ? " " : ""
+        let trail = suffix.first.map { !$0.isWhitespace && !".,;:!?)".contains($0) } ?? false ? " " : ""
+        let head = prefix + lead + words
+        return (head + trail + suffix, (head as NSString).length)
+    }
+}
