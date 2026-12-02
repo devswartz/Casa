@@ -254,7 +254,7 @@ test('a runner preflight fault in its hello refuses new sessions', async () => {
   r.ws.close(); h.close();
 });
 
-test('offline: history stays readable, a follow-up is REFUSED and nothing is recorded as sent', async () => {
+test('offline: history stays readable, a follow-up is HELD (queued, shown as such; test/held-messages.test.mjs), a new session is refused', async () => {
   const h = await setup();
   const r = await fakeRunner(h.url);
   const row = await h.hub.start({ runner: 'ct105', project: 'proj', text: 'x', owner: 'devon' });
@@ -263,8 +263,8 @@ test('offline: history stays readable, a follow-up is REFUSED and nothing is rec
   r.ws.close();
   await until(() => !h.hub.online('ct105'));
   const before = h.store.events(row.id).length;
-  await assert.rejects(() => h.hub.send(h.store.get(row.id), { text: 'are you there', by: 'devon' }), (e) => e instanceof OfflineError);
-  assert.equal(h.store.events(row.id).length, before, 'no phantom user message');
+  assert.deepEqual(await h.hub.send(h.store.get(row.id), { text: 'are you there', by: 'devon' }), { queued: true });
+  assert.deepEqual(h.store.events(row.id).slice(before).map((x) => [x.e.k, x.e.text]), [['user', 'are you there'], ['note', 'Queued: delivers when TESTBOX reconnects (TESTBOX is offline)']], 'recorded as queued, not as sent');
   assert.equal(h.store.events(row.id)[1].e.text, 'hello', 'history still served');
   await assert.rejects(() => h.hub.start({ runner: 'ct105', project: 'proj', text: 'x', owner: 'devon' }), /offline/);
   h.close();

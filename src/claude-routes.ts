@@ -14,7 +14,7 @@ import { verify } from './sign.js';
 import { validateSettings, type Weight } from './usage.js';
 import { HandoffError, type Source, type Target } from './handoff.js';
 import {
-  LiveSessionsError, MODES, ManagerExistsError, OfflineError, ReadOnlyError, UpdateUnavailableError, WakeUnavailableError, WorkerReadOnlyError, teamView, teamUsage,
+  AGENT_NAME, LiveSessionsError, MODES, ManagerExistsError, OfflineError, ReadOnlyError, RunnerBusyError, UpdateUnavailableError, WakeUnavailableError, WorkerReadOnlyError, teamView, teamUsage,
   type ClaudeHub, type FileIn, type ImageIn, type Mode, type SessionRow,
 } from './claude.js';
 import { archivePlan, canRetire, deleteTree, treeOf, deletedIds, hiddenProjects, setArchived, setProjectHidden, stopTree, watchForWake } from './claude-archive.js';
@@ -92,6 +92,7 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
     if (err instanceof LiveSessionsError) return reply.code(409).send({ error: 'sessions_live', detail: err.message, live: err.live });
     if (err instanceof WakeUnavailableError) return reply.code(409).send({ error: 'wake_unavailable', detail: err.message });
     if (err instanceof UpdateUnavailableError) return reply.code(409).send({ error: 'update_unavailable', detail: err.message });
+    if (err instanceof RunnerBusyError) return reply.code(409).send({ error: 'runner_busy', detail: err.message });
     if (err instanceof HandoffError) return reply.code(err.code === 'not_found' ? 404 : 409).send({ error: `handoff_${err.code}`, detail: err.message });
     return reply.code(502).send({ error: 'runner_error', detail: (err as Error).message });
   };
@@ -276,7 +277,16 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
       return out;
     });
 
-  app.post<{ Params: { id: string }; Body: { text?: string; images?: ImageIn[]; files?: FileIn[]; compact_first?: boolean } }>(
+  /**
+   * A chat message. `from: 'agent'` and/or `as: '<agent name>'` mark it as an
+   * AGENT's (agent-c6's nudges through casa-api.sh): labelled with that name
+   * in the chat, audited under it (with the signed-in user beside it), and
+   * it does not make a manager owe a reply. It cannot be told apart from the
+   * phone by its credentials — casa-api.sh signs in as Devon through the IdP
+   * — so the caller declares it; the label only ever lowers a message's
+   * weight. A device credential cannot use it. Default: Devon's.
+   */
+  app.post<{ Params: { id: string }; Body: { text?: string; images?: ImageIn[]; files?: FileIn[]; compact_first?: boolean; from?: string; as?: string } }>(
     '/api/v1/claude/sessions/:id/message', { bodyLimit: BODY_LIMIT }, async (req, reply) => {
       const p = gate(req, reply);
       if (!p) return;
@@ -287,13 +297,22 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
       if (!text && !(b.images ?? []).length) return reply.code(400).send({ error: 'empty_prompt' });
       const bad = hub!.validateAttachments(b.images, b.files);
       if (bad) return reply.code(400).send({ error: 'bad_attachment', detail: bad });
-      log(p, req, row.id, { images: (b.images ?? []).length, files: (b.files ?? []).length, compact_first: !!b.compact_first });
+      const agent = b.from === 'agent' || b.as !== undefined;
+      if (b.from !== undefined && b.from !== 'agent' && b.from !== 'devon') return reply.code(400).send({ error: 'bad_from', detail: "from must be 'devon' or 'agent'" });
+      if (agent && b.from === 'devon') return reply.code(400).send({ error: 'bad_from', detail: "'as' names an agent; it cannot be combined with from: 'devon'" });
+      const name = agent ? String(b.as ?? 'agent') : p.user;
+      if (agent && !AGENT_NAME.test(name)) return reply.code(400).send({ error: 'bad_agent_name', detail: 'as: letters, digits and dashes, at most 41' });
+      if (agent && p.via === 'device') return reply.code(403).send({ error: 'agent_send_refused', detail: 'a device credential cannot send as an agent' });
+      if (agent) {
+        audit.log({ user: name, role: p.role, device: p.device, source: 'ui', method: `${req.method} ${req.routeOptions?.url ?? req.url.split('?')[0]}`, target: row.id,
+          params: { from: 'agent', signed_in_as: p.user, images: (b.images ?? []).length, files: (b.files ?? []).length, compact_first: !!b.compact_first }, decision: 'allow' });
+      } else log(p, req, row.id, { images: (b.images ?? []).length, files: (b.files ?? []).length, compact_first: !!b.compact_first });
       try {
         // Resume-after-idle: "Compact first" queues /compact ahead of the
         // message; the session's streaming input runs them in order.
-        if (b.compact_first === true) await hub!.compact(row, p.user);
-        await hub!.send(hub!.store.get(row.id)!, { text, images: b.images, files: b.files, by: p.user });
-        return { ok: true };
+        if (b.compact_first === true) await hub!.compact(row, name);
+        const r = await hub!.send(hub!.store.get(row.id)!, { text, images: b.images, files: b.files, by: name, from: agent ? 'agent' : 'devon' });
+        return { ok: true, queued: r.queued };
       } catch (err) { return fail(reply, err); }
     });
 

@@ -1893,6 +1893,8 @@ function claudePaintComposer() {
   }
   c.innerHTML = composerHtml({
     online: isNew ? !claudeNewAsleep() : ext ? ext.online : CL.online,
+    // A casa session's message is held while its machine is offline (src/claude.ts send).
+    queue: !isNew && !ext && !CL.session?.parent_id,
     status: isNew || ext ? 'idle' : CL.session?.status,
     draft: CL.draft, commands: claudeCommands(), slash: CL.slash,
     notice: ext?.notice || null,

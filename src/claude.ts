@@ -266,6 +266,14 @@ export class ClaudeStore {
         id TEXT PRIMARY KEY, session_id TEXT NOT NULL, name TEXT NOT NULL, mime TEXT NOT NULL,
         size INTEGER NOT NULL, created_at INTEGER NOT NULL
       );
+      -- Messages held while their runner was offline or updating (ClaudeHub.send):
+      -- delivered in order at its next hello, or expired with a visible note.
+      CREATE TABLE IF NOT EXISTS claude_queue (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, runner TEXT NOT NULL, ts INTEGER NOT NULL,
+        by TEXT NOT NULL, origin TEXT NOT NULL DEFAULT 'devon', blocks TEXT NOT NULL,
+        state TEXT NOT NULL DEFAULT 'queued', done_at INTEGER, detail TEXT
+      );
+      CREATE INDEX IF NOT EXISTS claude_queue_state ON claude_queue (state, runner, id);
       -- Per-project team defaults Devon edits on the page.
       CREATE TABLE IF NOT EXISTS claude_projects (
         runner TEXT NOT NULL, project TEXT NOT NULL, manager_default INTEGER NOT NULL DEFAULT 0,
@@ -437,6 +445,24 @@ export class ClaudeStore {
     return (this.db.prepare('SELECT rid FROM claude_pending WHERE session_id = ?').all(sid) as { rid: string }[]).map((r) => r.rid);
   }
 
+  // ------------------------------------------------- held messages ---
+  enqueue(r: { session_id: string; runner: string; ts: number; by: string; origin: SendFrom; blocks: unknown[] }): number {
+    return Number(this.db.prepare('INSERT INTO claude_queue (session_id, runner, ts, by, origin, blocks) VALUES (?, ?, ?, ?, ?, ?)')
+      .run(r.session_id, r.runner, r.ts, r.by, r.origin, JSON.stringify(r.blocks)).lastInsertRowid);
+  }
+  /** Held messages still waiting, oldest first (all runners, or one). */
+  queued(runner?: string): QueuedMessage[] {
+    const rows = (runner
+      ? this.db.prepare("SELECT * FROM claude_queue WHERE state = 'queued' AND runner = ? ORDER BY id").all(runner)
+      : this.db.prepare("SELECT * FROM claude_queue WHERE state = 'queued' ORDER BY id").all()) as any[];
+    return rows.map((r) => ({ ...r, blocks: JSON.parse(r.blocks) }));
+  }
+  hasQueued(sid: string): boolean { return !!this.db.prepare("SELECT 1 FROM claude_queue WHERE session_id = ? AND state IN ('queued', 'sending')").get(sid); }
+  /** A guarded transition: false when another path already moved it (no double delivery). */
+  queueState(id: number, from: string, to: string, detail: string | null = null): boolean {
+    return this.db.prepare('UPDATE claude_queue SET state = ?, done_at = ?, detail = ? WHERE id = ? AND state = ?').run(to, Date.now(), detail, id, from).changes === 1;
+  }
+
   addFile(id: string, sid: string, name: string, mime: string, data: Buffer): void {
     writeFileSync(join(this.filesDir, id), data, { mode: 0o600 });
     this.db.prepare('INSERT OR IGNORE INTO claude_files (id, session_id, name, mime, size, created_at) VALUES (?, ?, ?, ?, ?, ?)')
@@ -448,6 +474,30 @@ export class ClaudeStore {
 }
 
 // ---------------------------------------------------------------- the hub ---
+
+/** Whose words a chat message is (the runner's `from`): only Devon's owe a reply. */
+export type SendFrom = 'devon' | 'agent';
+
+/** A message held for an offline or updating runner (claude_queue). */
+export interface QueuedMessage { id: number; session_id: string; runner: string; ts: number; by: string; origin: SendFrom; blocks: unknown[]; state: string }
+
+/**
+ * How long a held message waits for its runner. Past it the message is
+ * EXPIRED, with an error note under it in the chat — never dropped silently.
+ */
+export const QUEUE_TTL_MS = 30 * 60_000;
+/** How often held messages are retried and expired (besides hello and the end of an update). */
+export const QUEUE_TICK_MS = 30_000;
+
+/**
+ * A runner refusal that means "not now, nothing was done": it is updating
+ * (runner_updating, or an older runner's "updating itself"). The message is
+ * held, not lost. A plain "offline" before anything left casa is the same.
+ */
+export const retryableSend = (err: unknown): boolean => /^runner_updating:|updating itself|^runner \S+ is offline$/.test(String((err as Error)?.message ?? err));
+
+/** A name an agent may send under (the message route's `as`). */
+export const AGENT_NAME = /^[a-z0-9][a-z0-9-]{0,40}$/i;
 
 /** How long the prompt cache stays warm, for the team panel's warm/cold. */
 export const CACHE_WARM_MS = 60 * 60_000;
@@ -601,6 +651,12 @@ export class LiveSessionsError extends Error {
 /** The runner cannot do it at all (too old, busy): a 409 with the reason. */
 export class UpdateUnavailableError extends Error {}
 
+/**
+ * The runner refused because a session is mid-turn (runner/src/runner.mjs
+ * selfUpdate): an update never interrupts a turn, even with Update anyway.
+ */
+export class RunnerBusyError extends Error {}
+
 /** A wake casa cannot even attempt (no entry, waker offline or too old): a 409 with the reason. */
 export class WakeUnavailableError extends Error {}
 
@@ -673,7 +729,7 @@ export class ClaudeHub {
   constructor(
     readonly store: ClaudeStore,
     readonly entries: RunnerEntry[],
-    readonly deps: { push: Push | null; audit: Audit | null; log: (m: string) => void; signingSecret: string; urlTtlSec?: number; tz?: string; defaultMode?: string; handoff?: Partial<HandoffTimeouts>; build?: BuildInfo; duplicateProbeMs?: number; wake?: WakeEntry[]; wakeProblems?: string[]; wakeTimeoutMs?: number },
+    readonly deps: { push: Push | null; audit: Audit | null; log: (m: string) => void; signingSecret: string; urlTtlSec?: number; tz?: string; defaultMode?: string; handoff?: Partial<HandoffTimeouts>; build?: BuildInfo; duplicateProbeMs?: number; wake?: WakeEntry[]; wakeProblems?: string[]; wakeTimeoutMs?: number; queueTtlMs?: number; queueTickMs?: number },
   ) {
     this.useStore = new UsageStore(store.db);
     this.use = new UsageService(this.useStore, {
@@ -683,7 +739,13 @@ export class ClaudeHub {
       snaps: (account, since) => store.rateLimitSnaps(account, since),
     });
     this.handoff = new Handoffs(this, deps.handoff ?? {});
+    this.queueTimer = setInterval(() => this.tickQueue(), deps.queueTickMs ?? QUEUE_TICK_MS);
+    this.queueTimer.unref?.();
   }
+
+  private readonly queueTimer: NodeJS.Timeout;
+  /** One delivery pass per runner at a time: two hellos never deliver a message twice. */
+  private readonly flushing = new Map<string, Promise<void>>();
 
   /**
    * A usage snapshot that did not come with a session event (the runner's
@@ -1010,6 +1072,8 @@ export class ClaudeHub {
     // `features` lets a runner tell what this casa can store, so a newer
     // runner never sends a kind an older casa would silently drop.
     conn.ws.send(JSON.stringify({ type: 'welcome', features: FEATURES }));
+    // Messages held while it was away, in order, through the same path as a live send.
+    this.kickQueue(conn.entry.id);
     this.adoptDefaultMode(conn.entry.id, h.live ?? []).catch((e) => this.deps.log(`claude: default mode not applied on ${conn.entry.id}: ${(e as Error).message}`));
     this.deps.log(`claude: runner ${h.runner} (${h.account} on ${h.machine}) connected${h.fault ? ` WITH A PREFLIGHT FAULT ${h.fault.code}` : ''}`);
     this.broadcastOverview();
@@ -1030,7 +1094,14 @@ export class ClaudeHub {
     if (!(conn.hello.features ?? []).includes('update1')) throw new UpdateUnavailableError(`${runnerId}'s runner predates remote update; update it once by hand (runner/windows/BOOTSTRAP.md on Windows)`);
     const cur = this.updates.get(runnerId);
     if (cur && (cur.state === 'running' || cur.state === 'restarting') && Date.now() - this.lastUpdateWord(cur) < UPDATE_SILENT_MS) throw new UpdateUnavailableError(`an update is already ${cur.state} on ${runnerId}`);
-    const res = await this.request<any>(runnerId, 'self_update', o.force ? { force: true } : {}, 60_000);
+    let res: any;
+    try {
+      res = await this.request<any>(runnerId, 'self_update', o.force ? { force: true } : {}, 60_000);
+    } catch (err) {
+      // "busy: N sessions mid-turn on <machine>, try again shortly"
+      if (/^busy: /.test((err as Error).message)) throw new RunnerBusyError((err as Error).message);
+      throw err;
+    }
     if (res?.started === false && res?.refused === 'live') {
       const live = (Array.isArray(res.live) ? res.live : []).slice(0, 50).map((l: any) => {
         const row = this.store.get(String(l?.sid ?? ''));
@@ -1136,6 +1207,8 @@ export class ClaudeHub {
     }
     this.updates.set(runnerId, cur);
     this.broadcastOverview();
+    // Up to date or failed: the same process carries on and stops refusing sends.
+    if (cur.state === 'done' || cur.state === 'failed') this.kickQueue(runnerId);
   }
 
   /** A runner coming back after "restarting" proves (or disproves) the update by the commit its hello names. */
@@ -1655,34 +1728,123 @@ export class ClaudeHub {
   }
 
   /**
-   * A follow-up. Refused OUTRIGHT while the session's runner is offline — the
-   * history stays readable, but a prompt is never recorded as sent when there
-   * is nobody to send it to. (Devon, 2026-12-01: queue or refuse visibly, never
-   * drop silently. Refusing is the honest one: a queued prompt would run hours
-   * later against a tree that has moved on.) If delivery fails after the
-   * prompt was recorded, the log says so right under it.
+   * A follow-up. While the session's runner is offline, reconnecting, or
+   * updating itself, the message is HELD (claude_queue), shown in the chat as
+   * "Queued: delivers when <machine> reconnects", and delivered in order at
+   * the runner's next hello through the same `send` request as a live one.
+   * One still held after QUEUE_TTL_MS expires with an error note under it.
+   * (2026-12-02 03:05:39: a one-second gap between a 1006 drop and the
+   * reconnect refused Devon's message, which he never saw arrive.) Files
+   * cannot be held — they are uploaded to the runner first — so a message
+   * with files is still refused while offline, visibly.
+   *
+   * `from: 'agent'` (with the agent's name as `by`): a nudge from an agent
+   * through the admin API. It is labelled as that agent in the chat and does
+   * not make the manager owe a reply; the default is Devon's.
    */
-  async send(row: SessionRow, o: { text: string; images?: ImageIn[]; files?: FileIn[]; by: string }): Promise<void> {
+  async send(row: SessionRow, o: { text: string; images?: ImageIn[]; files?: FileIn[]; by: string; from?: SendFrom }): Promise<{ queued: boolean }> {
     if (row.parent_id) throw new WorkerReadOnlyError();
     if (row.status === 'fault') throw new Error('this session was stopped by the billing guard; start a new one');
     const ro = this.readOnly(row);
     if (ro) throw new ReadOnlyError(ro);
-    if (!this.online(row.runner)) throw new OfflineError(row.runner);
-    const paths = await this.uploadFiles(row.runner, row.cwd, o.files ?? []);
+    const from: SendFrom = o.from === 'agent' ? 'agent' : 'devon';
+    const online = this.online(row.runner);
+    if (!online && (o.files ?? []).length) throw new OfflineError(row.runner);
+    const paths = online ? await this.uploadFiles(row.runner, row.cwd, o.files ?? []) : [];
     const { blocks, fids } = this.content(row.id, o.text, o.images ?? [], paths);
-    // A turn already running only reads him at its next tool result: text
-    // before that was not written to him (armed on the next result/turn).
-    const busy = ['running', 'starting', 'waiting'].includes(row.status);
-    this.ingest(row, null, Date.now(), { k: 'user', text: o.text, images: fids, files: paths, by: o.by });
-    if (row.role === 'manager' && !row.parent_id) this.owedFrom(row.id, busy);
-    const takeover = row.origin === 'takeover' && !this.store.events(row.id).some((x) => x.e.k === 'init');
+    const now = Date.now();
+    this.ingest(row, null, now, { k: 'user', text: o.text, images: fids, files: paths, by: o.by, ...(from === 'agent' ? { agent: o.by } : {}) });
+    const msg = { session_id: row.id, runner: row.runner, ts: now, by: o.by, origin: from, blocks };
+    // Behind anything already held for this session: order is kept.
+    if (!online || this.store.hasQueued(row.id)) {
+      this.hold(row, msg);
+      if (online) this.kickQueue(row.runner);
+      return { queued: true };
+    }
     try {
-      const team = this.teamArg(row);
-      await this.request(row.runner, 'send', { sid: row.id, cwd: row.cwd, mode: row.mode, model: row.model, content: blocks, takeover, from: 'devon', ...(team ? { team } : {}) });
+      await this.deliver(this.store.get(row.id)!, msg);
+      return { queued: false };
     } catch (err) {
+      if (retryableSend(err)) { this.hold(this.store.get(row.id)!, msg); return { queued: true }; }
       this.ingest(this.store.get(row.id)!, null, Date.now(), { k: 'note', level: 'error', text: `Not delivered: ${(err as Error).message}` });
       throw err;
     }
+  }
+
+  /** The one way a chat message reaches a runner, live or held. */
+  private async deliver(row: SessionRow, m: { blocks: unknown[]; origin: SendFrom }): Promise<void> {
+    // A turn already running only reads him at its next tool result: text
+    // before that was not written to him (armed on the next result/turn).
+    const busy = ['running', 'starting', 'waiting'].includes(row.status);
+    if (m.origin === 'devon' && row.role === 'manager' && !row.parent_id) this.owedFrom(row.id, busy);
+    const takeover = row.origin === 'takeover' && !this.store.events(row.id).some((x) => x.e.k === 'init');
+    const team = this.teamArg(row);
+    await this.request(row.runner, 'send', { sid: row.id, cwd: row.cwd, mode: row.mode, model: row.model, content: m.blocks, takeover, from: m.origin, ...(team ? { team } : {}) });
+  }
+
+  private hold(row: SessionRow, m: { session_id: string; runner: string; ts: number; by: string; origin: SendFrom; blocks: unknown[] }): void {
+    const qid = this.store.enqueue(m);
+    const machine = this.runners.get(row.runner)?.hello?.machine ?? this.lastHello.get(row.runner)?.machine ?? row.machine ?? row.runner;
+    const why = this.online(row.runner) ? `${machine} is updating its runner` : `${machine} is offline`;
+    this.ingest(row, null, Date.now(), { k: 'note', level: 'warn', text: `Queued: delivers when ${machine} reconnects (${why})`, queued: qid });
+    this.deps.log(`claude: held message ${qid} for ${row.id.slice(0, 8)} on ${row.runner} (${why})`);
+  }
+
+  /** Start a delivery pass for `runnerId` unless one is running. */
+  kickQueue(runnerId: string): Promise<void> {
+    const cur = this.flushing.get(runnerId);
+    if (cur) return cur;
+    const p = this.flushQueue(runnerId).catch((e) => this.deps.log(`claude: held messages for ${runnerId}: ${(e as Error).message}`)).finally(() => this.flushing.delete(runnerId));
+    this.flushing.set(runnerId, p);
+    return p;
+  }
+
+  /**
+   * Held messages to a runner that is back, oldest first, one at a time. A
+   * retryable refusal (still updating, gone again) stops the pass with the
+   * rest still held, so nothing overtakes. Each state change is guarded
+   * (queued -> sending -> delivered), so no message is delivered twice.
+   */
+  private async flushQueue(runnerId: string): Promise<void> {
+    this.expireQueue();
+    for (const q of this.store.queued(runnerId)) {
+      if (!this.online(runnerId)) return;
+      const row = this.store.get(q.session_id);
+      if (!row) { this.store.queueState(q.id, 'queued', 'failed', 'session deleted'); continue; }
+      if (!this.store.queueState(q.id, 'queued', 'sending')) continue;
+      try {
+        await this.deliver(row, q);
+        this.store.queueState(q.id, 'sending', 'delivered');
+        this.ingest(this.store.get(row.id)!, null, Date.now(), { k: 'note', text: `Delivered the message queued at ${new Date(q.ts).toISOString().slice(11, 16)} UTC`, delivered: q.id });
+      } catch (err) {
+        if (retryableSend(err)) { this.store.queueState(q.id, 'sending', 'queued'); return; }
+        this.store.queueState(q.id, 'sending', 'failed', (err as Error).message.slice(0, 500));
+        this.ingest(this.store.get(row.id)!, null, Date.now(), { k: 'note', level: 'error', text: `Not delivered (queued message): ${(err as Error).message}` });
+      }
+    }
+  }
+
+  /** Held past QUEUE_TTL_MS: expired, with an error note in the chat. Never silent. */
+  expireQueue(now = Date.now()): number {
+    const ttl = this.deps.queueTtlMs ?? QUEUE_TTL_MS;
+    let n = 0;
+    for (const q of this.store.queued()) {
+      if (now - q.ts < ttl) continue;
+      if (!this.store.queueState(q.id, 'queued', 'expired')) continue;
+      n += 1;
+      const row = this.store.get(q.session_id);
+      const machine = this.lastHello.get(q.runner)?.machine ?? row?.machine ?? q.runner;
+      if (row) this.ingest(row, null, now, { k: 'note', level: 'error', text: `Not delivered: ${machine} was not back within ${Math.round(ttl / 60_000)} min, so the message queued at ${new Date(q.ts).toISOString().slice(11, 16)} UTC expired. Send it again if it still matters.`, expired: q.id });
+      this.deps.log(`claude: held message ${q.id} for ${q.session_id.slice(0, 8)} EXPIRED (${q.runner} offline)`);
+    }
+    return n;
+  }
+
+  private tickQueue(): void {
+    try {
+      this.expireQueue();
+      for (const r of new Set(this.store.queued().map((q) => q.runner))) if (this.online(r)) this.kickQueue(r);
+    } catch (e) { this.deps.log(`claude: queue tick: ${(e as Error).message}`); }
   }
 
   /**

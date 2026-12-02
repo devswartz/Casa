@@ -282,7 +282,9 @@ function itemHtml(ev, log, now) {
     case 'user': {
       const imgs = (e.images_meta || []).filter(Boolean).map((f) => `<img src="${esc(f.url)}" alt="">`).join('');
       const files = (e.files || []).map((p) => `<span class="chipf">${svg('attach_file')}${esc(base(p))}</span>`).join('');
-      return `<div class="cuser">${imgs ? `<div class="cimgs">${imgs}</div>` : ''}${e.text ? `<div class="cbub">${esc(e.text)}</div>` : ''}${files ? `<div class="cfiles">${files}</div>` : ''}</div>`;
+      // An agent's nudge (agent-c6 through the admin API) is labelled, never passed off as Devon's.
+      const who = e.agent ? `<div class="cfrom">From ${esc(e.agent)}</div>` : '';
+      return `<div class="cuser${e.agent ? ' agent' : ''}">${who}${imgs ? `<div class="cimgs">${imgs}</div>` : ''}${e.text ? `<div class="cbub">${esc(e.text)}</div>` : ''}${files ? `<div class="cfiles">${files}</div>` : ''}</div>`;
     }
     case 'text': return `<div class="ctext">${md(e.text)}</div>`;
     case 'thinking': return `<details class="cthink"><summary>Thinking</summary><div>${md(e.text)}</div></details>`;
@@ -780,7 +782,7 @@ export function sessionHeadHtml(s, ov, online) {
       <span class="chead-t"><b${s.parent_id ? '' : ' data-rename'}>${esc(s.title)}</b><s><i class="cst ${cls}"></i>${line}${online ? '' : ' · <em class="coff">Offline</em>'}</s></span>
       ${s.parent_id ? '' : '<button class="cmore" data-ssheet type="button" aria-label="Session options" aria-haspopup="dialog">\u22ef</button>'}</div>
     ${s.status === 'fault' ? `<div class="cfault"><b>Stopped by the billing guard</b><p>${esc(s.fault || '')}</p></div>` : ''}
-    ${!online ? `<div class="cwarn">${esc(machineOf(ov, s.runner, s.machine))} is offline. The history is here; nothing can be sent until it is back.</div>` : ''}`;
+    ${!online ? `<div class="cwarn">${esc(machineOf(ov, s.runner, s.machine))} is offline. The history is here; a message sent now is queued and delivered when it is back.</div>` : ''}`;
 }
 
 export const MAX_IMAGES = 6;
@@ -804,10 +806,13 @@ export const isHeic = (f) => /^image\/hei[cf]$/.test(f.type || '') || HEIC_RE.te
 /**
  * `notice`: one quiet line above the input (a terminal session about to be
  * continued). `lock`: the input is off, and this line says why (watch-only).
+ * `queue`: a casa session whose machine is offline still takes a message
+ * (held by casa and delivered when it is back); attachments stay off.
  */
-export function composerHtml({ online, status, draft = {}, commands = [], slash = null, notice = null, lock = null, chips: qchips = '' } = {}) {
+export function composerHtml({ online, status, draft = {}, commands = [], slash = null, notice = null, lock = null, chips: qchips = '', queue = false } = {}) {
   const busy = ['running', 'starting', 'waiting'].includes(status);
-  const blocked = !online || status === 'fault' || !!lock;
+  const blocked = (!online && !queue) || status === 'fault' || !!lock;
+  const noAttach = blocked || !online;
   const imgs = draft.images || [];
   const strip = imgs.length || draft.busy
     ? `<div class="cthumbs" aria-label="Pending images">${imgs.map((im, n) => `<span class="cthumb" data-rm-img="${n}"><img src="${esc(im.preview)}" alt="Image ${n + 1}"><button type="button" class="cx" aria-label="Remove image ${n + 1}">${svg('close')}</button></span>`).join('')}${draft.busy ? '<span class="cthumb busy" aria-label="Reading image">…</span>' : ''}<span class="cthumbn">${imgs.length}/${MAX_IMAGES}</span></div>`
@@ -822,8 +827,8 @@ export function composerHtml({ online, status, draft = {}, commands = [], slash 
     ${strip}
     ${chips ? `<div class="cchipsrow">${chips}</div>` : ''}
     <div class="crowin">
-      <label class="cattach${blocked ? ' off' : ''}">${svg('attach_file')}<input type="file" multiple data-attach${blocked ? ' disabled' : ''}></label>
-      <textarea rows="1" data-input placeholder="${blocked ? (status === 'fault' ? 'Start a new session' : lock && online ? 'Watch only' : 'Offline') : busy ? 'Queue a follow-up…' : 'Reply to Claude…'}"${blocked ? ' disabled' : ''}>${esc(draft.text || '')}</textarea>
+      <label class="cattach${noAttach ? ' off' : ''}">${svg('attach_file')}<input type="file" multiple data-attach${noAttach ? ' disabled' : ''}></label>
+      <textarea rows="1" data-input placeholder="${blocked ? (status === 'fault' ? 'Start a new session' : lock && online ? 'Watch only' : 'Offline') : !online ? 'Offline: queued until it is back…' : busy ? 'Queue a follow-up…' : 'Reply to Claude…'}"${blocked ? ' disabled' : ''}>${esc(draft.text || '')}</textarea>
       ${busy && !blocked ? `<button type="button" class="cstop" data-stop aria-label="Interrupt">${svg('stop')}</button>` : ''}
       <button type="button" class="csend" data-send aria-label="Send"${blocked ? ' disabled' : ''}>${svg('arrow_upward')}</button>
     </div>
