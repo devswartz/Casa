@@ -283,7 +283,14 @@ export class Team {
     for (const n of j.nodes ?? []) {
       // The runner restarted: no session survived it. Anything mid-flight is
       // LOST, visibly; its branch and worktree are still on disk for the manager.
-      if (ACTIVE.has(n.state)) { n.state = 'lost'; n.detail = 'the runner restarted while this was running'; }
+      // A top manager is not: it is "working" for as long as it exists, and
+      // the restart only closed its process. Every way back in (casa resuming
+      // it, a held start, a [team] wake) relaunches it, so it stays working;
+      // marked lost, start_worker refused it with "this manager is lost" until
+      // casa happened to resume it (2026-12-02, TV box). A manager an older
+      // runner saved as lost is put back.
+      if (!n.parent) { if (n.state === 'lost') { n.state = 'working'; n.detail = null; } }
+      else if (ACTIVE.has(n.state)) { n.state = 'lost'; n.detail = 'the runner restarted while this was running'; }
       this.nodes.set(n.sid, n);
     }
   }

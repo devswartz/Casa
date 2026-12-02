@@ -844,6 +844,25 @@ test('team state persists; after a runner restart, in-flight workers are LOST, n
   assert.equal(t2.get('d').state, 'done');
 });
 
+test('after a runner restart a top manager is still working, and can start workers; one an older runner saved as lost is put back', async () => {
+  const base = mkdtempSync(join(tmpdir(), 'casa-state-'));
+  const path = join(base, 'team-state.json');
+  const mk = () => new Team({ sdk: fakeSdk(), z: fakeZ, wt: {}, launch: () => {}, live: () => null, sendDurable: () => {}, emit: () => {}, casaFeatures: () => ['team1'], statePath: path });
+  const t = mk();
+  t.nodes.set('m', { sid: 'm', parent: null, root: 'm', depth: 0, role: 'manager', state: 'working', scope: [''] });
+  t.nodes.set('old', { sid: 'old', parent: null, root: 'old', depth: 0, role: 'manager', state: 'lost', detail: 'the runner restarted while this was running', scope: [''] });
+  t.nodes.set('gone', { sid: 'gone', parent: null, root: 'gone', depth: 0, role: 'manager', state: 'rotated', scope: [''] });
+  t.save();
+  await until(() => existsSync(path) && !t.saving);
+  const t2 = mk();
+  assert.equal(t2.get('m').state, 'working');
+  assert.equal(t2.get('old').state, 'working');
+  assert.equal(t2.get('old').detail, null);
+  assert.equal(t2.get('gone').state, 'rotated');
+  // The refusal Devon saw on the TV box manager is not what stops it now.
+  await assert.rejects(t2.startWorker(t2.get('old'), { task: '' }), (e) => !/this manager is/.test(e.message));
+});
+
 test('a worktree root inside a project\'s repository turns teams off at probe', async () => {
   const { repo, base } = makeRepo();
   const config = parseConfig(JSON.stringify({
