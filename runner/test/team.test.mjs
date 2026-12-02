@@ -796,7 +796,7 @@ test('HARD GATE (replay of 02:01): the manager goes for start_worker without a w
   await until(() => log.some((l) => l.startsWith('wait:')), 4000, 'the turn');
   assert.deepEqual(log.slice(-5), ['devon: start hang', 'start_worker:DENIED', 'start_worker:ran', 'wait_for_workers:ran', 'wait:snapshot:running=1']);
   // The refusal the model saw, word for word.
-  assert.deepEqual(log.denials, ['Devon wrote to you and has had no reply. Write your reply to him now, as plain text, then continue.']);
+  assert.deepEqual(log.denials, ['Reply to Devon before using tools. His latest message (the one you just read; there is no other) is: "devon: start hang". Acknowledge it in a line of plain text, then carry on.']);
   assert.ok(h.events(MGR, 'note').some((e) => /Refused mcp__casa__start_worker: Devon has not had a reply yet/.test(e.text)), 'the refusal is visible on the stream');
   // His reply reached the stream BEFORE anything was started.
   const d = h.link.durable;
@@ -812,16 +812,49 @@ test('HARD GATE: the deny message is exact; every tool (MCP or built-in) is refu
   const h = setup({ runnerOpts: { gateSettleMs: 20 } });
   await h.startManager();
   const o = h.optsOf(MGR);
-  h.team().userArrived(MGR);
+  h.team().userArrived(MGR, { text: 'Plugged in' });
   for (const name of ['Read', 'Grep', 'mcp__casa__start_worker', 'mcp__casa__wait_for_workers', 'mcp__casa__notify_devon', 'mcp__casa__list_workers']) {
     const r = await cli(o, name, { file_path: '/etc/hostname' });
-    assert.equal(r.denied, 'Devon wrote to you and has had no reply. Write your reply to him now, as plain text, then continue.', name);
+    assert.equal(r.denied, 'Reply to Devon before using tools. His latest message (the one you just read; there is no other) is: "Plugged in". Acknowledge it in a line of plain text, then carry on.', name);
   }
   // canUseTool is not the mechanism: under bypassPermissions the CLI never calls it.
   assert.equal(h.events(MGR, 'ask').length, 0);
   h.r.emitFor(MGR)({ k: 'text', text: 'Looking at it now.' });
   assert.equal((await cli(o, 'Read', { file_path: '/etc/hostname' })).denied, undefined);
   assert.equal((await cli(o, 'mcp__casa__list_workers', {})).error, null);
+  for (const s of h.r.sessions.values()) s.close();
+});
+
+test('GATE WORDING (replay of 03:15:14): the refusal quotes Devon\'s actual latest message, says there is no other, and asks for a one-line acknowledgement', async () => {
+  const log = [];
+  const h = setup({ sdkOpts: { script: incidentScript(log) } });
+  await h.startManager();
+  const sent = await devon(h, 'devon: start Plugged in');
+  assert.equal(sent.ok, true, sent.error);
+  await until(() => log.some((l) => l.startsWith('wait:')), 4000, 'the turn');
+  assert.equal(log.denials.length, 1);
+  const d = log.denials[0];
+  assert.match(d, /"devon: start Plugged in"/, 'his words, quoted');
+  assert.match(d, /the one you just read; there is no other/);
+  assert.match(d, /Acknowledge it in a line of plain text/);
+  assert.doesNotMatch(d, /has had no reply/, 'never the wording the model took for a hidden second message');
+  for (const s of h.r.sessions.values()) s.close();
+});
+
+test('GATE WORDING: the quote is Devon\'s LATEST message, truncated near 300 characters; an attachment-only message says so', async () => {
+  const h = setup({ runnerOpts: { gateSettleMs: 20 } });
+  await h.startManager();
+  const t = h.team();
+  t.userArrived(MGR, { text: 'first one' });
+  t.userArrived(MGR, { text: `second ${'x'.repeat(600)}` });
+  const r = await t.gate(MGR, { tool_name: 'Read' });
+  const why = r.hookSpecificOutput.permissionDecisionReason;
+  assert.match(why, /"second x+…"/);
+  assert.doesNotMatch(why, /first one/);
+  assert.ok(why.length < 300 + 250, `bounded (${why.length})`);
+  t.devonOwed.delete(MGR);
+  t.userArrived(MGR, { text: '' });
+  assert.match((await t.gate(MGR, { tool_name: 'Read' })).hookSpecificOutput.permissionDecisionReason, /\(no text: he sent an attachment\)/);
   for (const s of h.r.sessions.values()) s.close();
 });
 
@@ -1092,10 +1125,11 @@ test('reply first: while Devon is owed, the wait_for_workers snapshot says so; t
   await h.startManager();
   const w = await h.call(MGR, 'start_worker', { task: 'hang', scope: { paths: ['r'] } });
   assert.equal(w.error, null);
-  h.team().userArrived(MGR);
+  h.team().userArrived(MGR, { text: 'Plugged in' });
   const again = await h.call(MGR, 'wait_for_workers', { mode: 'all', timeout_sec: 1800 });
   assert.equal(again.data.result, 'snapshot');
-  assert.match(again.data.devon, /Write your reply to him now/);
+  // The c26474e path quotes his message too (GATE WORDING): never "has had no reply".
+  assert.equal(again.data.devon, 'Reply to Devon before using tools. His latest message (the one you just read; there is no other) is: "Plugged in". Acknowledge it in a line of plain text, then carry on.');
   h.r.emitFor(MGR)({ k: 'text', text: 'Still on the display bring-up; about 10 more minutes.' });
   assert.equal(h.team().devonOwed.has(MGR), false);
   assert.equal((await h.call(MGR, 'wait_for_workers', {})).data.devon, undefined);

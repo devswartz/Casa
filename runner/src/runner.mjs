@@ -13,7 +13,7 @@ import { MODES, RunnerSession } from './session.mjs';
 import { classify, liveRegistry, tagTranscripts } from './external.mjs';
 import { normalizeStored } from './normalize.mjs';
 import { withinProjects } from './config.mjs';
-import { MANAGER_MODE, Team } from './team.mjs';
+import { MANAGER_MODE, Team, textOfContent } from './team.mjs';
 import { Worktrees } from './worktree.mjs';
 import { digest, gitState, saveDoc } from './handoff.mjs';
 import { AccountBook } from './accounts.mjs';
@@ -418,7 +418,7 @@ export class Runner {
         const s = this.newSession({ sid: a.sid, cwd: p.path, mode: t ? MANAGER_MODE : a.mode, model: a.model, title: a.title, resume: false, extras: a.bare ? WRITER_EXTRAS : undefined });
         s.push(a.content);
         // Devon's first message: he is owed a reply before any tool call.
-        if (t && fromDevon(a)) this.team.userArrived(a.sid, { busy: false });
+        if (t && fromDevon(a)) this.team.userArrived(a.sid, { busy: false, text: textOfContent(a.content) });
         const node = t ? this.team.get(a.sid) : null;
         return { cwd: p.path, ...(node ? { team: { repo: !!node.repo, branch: node.branch } } : {}) };
       }
@@ -446,7 +446,7 @@ export class Runner {
         // Devon is owed a reply: until the manager writes text, every tool
         // call it makes is refused (team.mjs gate). Not for casa's own
         // prompts (the Hand off procedure, /compact).
-        if (fromDevon(a)) this.team?.userArrived(a.sid, { busy });
+        if (fromDevon(a)) this.team?.userArrived(a.sid, { busy, text: textOfContent(a.content) });
         return { resumed };
       }
       case 'worker_account': {

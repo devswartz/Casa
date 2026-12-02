@@ -48,7 +48,27 @@ export const TEAM_DEFAULTS = Object.freeze({
  * message and went straight into start_worker and a 50-minute wait, then told
  * its workers he had "been asked" when it had never written a word to him.
  */
-export const REPLY_FIRST = 'Devon wrote to you and has had no reply. Write your reply to him now, as plain text, then continue.';
+export const REPLY_FIRST_MAX = 300;
+
+/**
+ * The refusal QUOTES Devon's latest message. The old wording ("Devon wrote to
+ * you and has had no reply") was read by the model as a second, hidden
+ * message: on 2026-12-02 (TV box, 19309b3b) it told Devon three times "I
+ * can't see your latest message, please resend" when the message was the
+ * one that started its turn ("Plugged in", 03:15:14).
+ */
+export function replyFirst(text) {
+  const t = String(text ?? '').replace(/\s+/g, ' ').trim();
+  const q = !t ? '(no text: he sent an attachment)' : `"${t.length > REPLY_FIRST_MAX ? `${t.slice(0, REPLY_FIRST_MAX)}…` : t}"`;
+  return `Reply to Devon before using tools. His latest message (the one you just read; there is no other) is: ${q}. Acknowledge it in a line of plain text, then carry on.`;
+}
+
+/** The text blocks of a start/send `content` (a string, or content blocks). */
+export function textOfContent(content) {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content.filter((b) => b?.type === 'text' && typeof b.text === 'string').map((b) => b.text).join('\n');
+}
 
 /**
  * How long the gate gives the runner's message loop to catch up with text the
@@ -604,13 +624,14 @@ export class Team {
    * the next tool result; text before that does not count (observe arms it).
    * Returns whether a debt was recorded (never for a worker or sub-manager).
    */
-  userArrived(sid, { busy = false } = {}) {
+  userArrived(sid, { busy = false, text = '' } = {}) {
     const n = this.get(sid);
     if (!n || n.parent || n.role !== 'manager') return false;
     const had = this.devonOwed.get(sid);
     // A second message while the first is still unanswered keeps the older
-    // debt (and its arming): one reply answers both.
-    this.devonOwed.set(sid, { at: had?.at ?? this.now(), armed: had ? had.armed && !busy : !busy });
+    // debt (and its arming): one reply answers both. The refusal quotes the
+    // LATEST one (replyFirst).
+    this.devonOwed.set(sid, { at: had?.at ?? this.now(), armed: had ? had.armed && !busy : !busy, text: String(text ?? '') });
     return true;
   }
 
@@ -639,7 +660,7 @@ export class Team {
     this.o.emit(sid, { k: 'note', level: 'warn', text: `Refused ${String(input?.tool_name ?? 'a tool call')}: Devon has not had a reply yet` });
     this.log?.(`gate: refused ${input?.tool_name} for ${sid.slice(0, 8)} (owed since ${new Date(this.devonOwed.get(sid)?.at ?? t0).toISOString()})`);
     return {
-      hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: REPLY_FIRST },
+      hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: replyFirst(this.devonOwed.get(sid)?.text) },
     };
   }
 
@@ -978,7 +999,7 @@ export class Team {
           const targets = ids?.length ? ids.map(pick) : this.children(n.sid).filter((c) => ACTIVE.has(c.state) || unread.has(c.sid));
           if (!targets.length) return updates({ result: 'snapshot', workers: [], running: 0, note: 'no active workers' });
           const running = targets.filter((t) => t.state === 'working').length;
-          const devon = this.devonOwed.has(n.sid) ? { devon: 'Devon wrote to you and has had no reply. Write your reply to him now, as plain text.' } : {};
+          const devon = this.devonOwed.has(n.sid) ? { devon: replyFirst(this.devonOwed.get(n.sid)?.text) } : {};
           return updates({
             result: 'snapshot', ...devon, running,
             next: running ? 'Workers are still running. End your turn now (one line to Devon if he is waiting): their reports reach you as [team] messages.' : 'Every listed worker has settled.',
