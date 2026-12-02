@@ -253,7 +253,7 @@ test('machine names everywhere: what the runner reports, never a stored id like 
   assert.match(listHtml(ov, {}, NOW), /class="prow wait"[^]*Needs your answer/);
 });
 
-test('Projects rows: needing you first, then working, then newest; a tile per project; the day buckets still read right', () => {
+test('Projects rows: most recent first (needing you does not jump); a tile per project; the day buckets still read right', () => {
   const ov = { runners: [HL], sessions: [
     casaRow({ id: 'a', title: 'Quiet one', status: 'done', last_activity: NOW - 120_000 }),
     casaRow({ id: 'b', title: 'Asks', status: 'waiting', pending: 2, last_activity: NOW - 60 * 60_000 }),
@@ -261,7 +261,7 @@ test('Projects rows: needing you first, then working, then newest; a tile per pr
     casaRow({ id: 'd', title: 'Busy', status: 'running', last_activity: NOW - 30 * 60_000 }),
   ] };
   const html = listHtml(ov, {}, NOW);
-  const order = ['Asks', 'Busy', 'Quiet one', 'Last night'].map((t) => html.indexOf(`<b>${t}</b>`));
+  const order = ['Quiet one', 'Busy', 'Asks', 'Last night'].map((t) => html.indexOf(`<b>${t}</b>`));
   assert.deepEqual([...order].sort((x, y) => x - y), order);
   assert.match(html, /<span class="hsec"|<div class="hsec"><b>Projects<\/b><span>4<\/span>/);
   assert.match(html, /class="prow wait"[^]*class="ptile"[^]*2 need your answer/);

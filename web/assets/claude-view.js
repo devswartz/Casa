@@ -646,18 +646,15 @@ export function homeVerdict(ov) {
   return null;
 }
 
-const TONE_ORDER = { wait: 0, bad: 1, run: 2, ok: 3, '': 4 };
-
-/** The Projects rows' data: managers with their teams, and plain casa chats (no team), needing-you first, then newest. */
+/** The Projects rows' data: managers with their teams, and plain casa chats (no team), most recent first (Devon's choice, 2026-12-02). */
 export function homeProjects(ov) {
   const sessions = ov?.sessions || [];
   const rows = [
     ...teamsOf(sessions),
     ...sessions.filter((s) => !s.parent_id && s.role !== 'manager' && !s.archived).map((s) => ({ manager: s, members: [] })),
   ];
-  const tone = (t) => activityLine(t.manager, t.members)[1] || '';
-  const at = (t) => t.manager.last_activity || t.manager.created_at || 0;
-  return rows.sort((a, b) => TONE_ORDER[tone(a)] - TONE_ORDER[tone(b)] || at(b) - at(a));
+  const at = (t) => t.manager.last_activity || t.manager.created_at || 0;   // the time the row shows
+  return rows.sort((a, b) => at(b) - at(a));
 }
 
 /** The In terminals rows: every live one, then the newest HOME_TERMINALS of the rest (not scripts). */
