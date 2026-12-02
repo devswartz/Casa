@@ -41,12 +41,13 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.devswartz.casa
         INFOPLIST_FILE: Casa/Info.plist
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-        # iPhone only. "1,2" would claim iPad support, and App Store
-        # Connect then requires a full set of iPad screenshots for a layout
-        # that was never designed for one — the web UI is a phone UI. Claiming
-        # a device family you have not designed for is also a review risk in
-        # itself.
-        TARGETED_DEVICE_FAMILY: "1"
+        # iPhone and iPad (2026-12-02, Devon). It was iPhone-only while the
+        # web UI was a phone UI; an iPhone-only app on an iPad runs in a
+        # scaled-up phone window, which is what Devon saw on TestFlight. The
+        # web UI now has wide layouts at 760/1024 px, which is what an iPad
+        # gets. Cost: every App Store submission from here needs iPad
+        # screenshots (13" iPad), as well as the iPhone ones.
+        TARGETED_DEVICE_FAMILY: "1,2"
     entitlements:
       path: Casa/Casa.entitlements
       properties:
