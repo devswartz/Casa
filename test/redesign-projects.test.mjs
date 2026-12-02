@@ -27,11 +27,11 @@ test('project row: tile letter, name, one activity line, one crew segment per wo
   assert.match(html, /1 worker failed/, 'a failure outranks running workers');
   assert.match(html, /· Work PC/);
   assert.match(projectRowHtml({ manager: mgr, members: members.slice(0, 3) }), /W w1 and 1 more/);
-  assert.equal((html.match(/<i class="(run|wait|ok|bad|idle)"/g) || []).length, 6);
+  assert.equal((html.match(/<i class="(run|wait|ok|bad|idle)"/g) || []).length, 5, 'the stopped worker is not on the home row');
   assert.equal((html.match(/<i class="run"/g) || []).length, 2);
   assert.equal((html.match(/<i class="ok"/g) || []).length, 2);
   assert.equal((html.match(/<i class="bad"/g) || []).length, 1);
-  assert.match(html, /2 working · 2 done · 1 failed · 1 stopped/);
+  assert.match(html, /2 working · 2 done · 1 failed"/);
 });
 
 test('activity line: a question beats everything, then a fault, then running workers, then ready', () => {
@@ -207,4 +207,19 @@ test('home row: only the current crew, so a long-running project does not grow a
   const quiet = projectRowHtml({ manager: { id: 'm', project: 'Notivelo', title: 'Notivelo', status: 'idle', seen_at: seen }, members: members.filter((m) => m.last_activity < seen) });
   assert.doesNotMatch(quiet, /pcrew/);
   assert.match(quiet, /Ready for you/);
+});
+
+test('home crew: stopped and lost workers never show; live ones lead even past the cap', () => {
+  const T = Date.now();
+  const m = (id, state, ago = 60_000) => ({ id, title: id, state, last_activity: T - ago, created_at: T - 3600_000 + Number(id.replace(/\D/g, '') || 0) });
+  const members = [...Array.from({ length: 12 }, (_, i) => m(`s${i}`, 'stopped')), m('l1', 'lost'), m('w1', 'working'), m('w2', 'working'), m('w3', 'working')];
+  const seen = T - 6 * 3600_000;
+  assert.deepEqual(currentCrew(members, seen).map((x) => x.id), ['w1', 'w2', 'w3'], 'the 12 recent stops are not news');
+  const row = projectRowHtml({ manager: { id: 'm', project: 'Notivelo', title: 'Notivelo', status: 'running', seen_at: seen }, members });
+  assert.match(row, /aria-label="3 working"/);
+  assert.doesNotMatch(row, /stopped|\+\d/);
+  // Past the cap, live work comes first: 10 done + 2 working shows the working ones in the first segments.
+  const many = [...Array.from({ length: 10 }, (_, i) => m(`d${i}`, 'done')), m('w8', 'working'), m('w9', 'working')];
+  const bar = crewBarHtml(many);
+  assert.match(bar, /^<span class="pcrew"[^>]*><i class="run"[^>]*><\/i><i class="run"/);
 });

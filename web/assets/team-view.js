@@ -197,13 +197,21 @@ export function crewWords(c) {
  */
 export function currentCrew(members, since = null) {
   if (since == null) return members;
-  return members.filter((m) => ['working', 'asking'].includes(stateOf(m)) || (m.last_activity ?? m.updated ?? 0) > since);
+  return members.filter((m) => {
+    const st = stateOf(m);
+    if (st === 'working' || st === 'asking') return true;
+    // Stopped and lost are deliberate stops and runner restarts: never news for Devon.
+    if (st === 'stopped' || st === 'lost') return false;
+    return (m.last_activity ?? m.updated ?? 0) > since;   // done, merged, failed, blocked: only if new since he looked
+  });
 }
 
 /** One segment per worker, in the order they started; past CREW_MAX the rest are counted. */
 export function crewBarHtml(members) {
   if (!members.length) return '';
-  const ms = [...members].sort((a, b) => (a.created_at ?? 0) - (b.created_at ?? 0));
+  // What matters first (asking, working, failed, done), so a capped bar never hides live work behind finished work.
+  const rank = { wait: 0, run: 1, bad: 2, ok: 3, idle: 4 };
+  const ms = [...members].sort((a, b) => (rank[toneOf(a)] ?? 5) - (rank[toneOf(b)] ?? 5) || (a.created_at ?? 0) - (b.created_at ?? 0));
   const shown = ms.slice(0, CREW_MAX);
   const segs = shown.map((m) => `<i class="${toneOf(m)}" title="${esc(`${m.title}: ${(STATE[stateOf(m)] || [stateOf(m)])[0]}`)}"></i>`).join('');
   const more = ms.length > shown.length ? `<em>+${ms.length - shown.length}</em>` : '';
