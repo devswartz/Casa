@@ -17,9 +17,10 @@
  *     `answer` path cannot see them, and nothing here can reach a manager's
  *     own phone approvals: only `RunnerSession.answer()` resolves those, and
  *     only casa's `answer` request calls it.
- *   - Scope locks: an active worker owns its `scope.paths`; a start whose paths
- *     overlap another live worker's (in the same repository) is refused with a
- *     reason. A sub-worker's scope must sit inside its manager's.
+ *   - No scope locks: workers run in parallel (Devon, 2026-12-02). A start
+ *     whose named paths overlap a live worker's gets a hint, never a refusal;
+ *     git overlap meets at merge_worker, which the manager resolves. A
+ *     sub-worker's scope must still sit inside its manager's.
  *   - Caps: depth (default 2 below the top manager), active workers per tree
  *     (default 6), and a per-worker time and usage budget.
  *   - The billing guards are not here and need not be: every worker is an
@@ -105,18 +106,25 @@ export const WORKER_DISALLOWED = Object.freeze([
 
 export const DEFAULT_MODELS = Object.freeze({ light: 'haiku', standard: 'sonnet', heavy: 'opus' });
 
-/** States: which hold a scope lock, and which are running right now. */
+/** States running right now. */
 export const ACTIVE = new Set(['working', 'asking']);
+/** RunnerSession statuses mid-turn (runner.mjs MID_TURN; not imported: runner imports this file). */
+const MID_TURN = new Set(['starting', 'running', 'waiting']);
 const RELEASED = new Set(['merged', 'stopped', 'rotated']);
 /**
- * Whether a worker's scope lock still stands. A finished worker WITHOUT a
- * branch (non-git work) holds nothing: its changes are already in the shared
- * directory, so its lock would only block the next start (AudioBooks,
- * 2026-12-02: a done read-only mapper refused the next worker). A finished
- * git worker keeps it until merged or stopped: its unmerged branch carries
- * those paths, and a new worker would start from a tree without them.
+ * Whether a worker's declared paths still matter to a new start: while it
+ * runs, and for a git worker until its branch is merged or stopped. A finished
+ * non-git worker's changes are already in the shared folder.
+ *
+ * Declared paths are only ever a HINT. A refusal protected nothing: a git
+ * worker has its own branch and overlap surfaces at merge, and in a non-git
+ * folder the paths are the manager's own guess, not enforced on the worker.
+ * What refusals did was teach managers to queue unrelated work on a busy
+ * worker (AudioBooks, 2026-12-02: a running "." worker refused a parallel
+ * Percy Jackson search, so it was folded into the busy worker; later a remote
+ * desktop setup sat queued the same way).
  */
-export const holdsLock = (n) => !RELEASED.has(n.state) && !(n.state === 'done' && !n.branch);
+export const pathsLive = (n) => !RELEASED.has(n.state) && !(n.state === 'done' && !n.branch);
 
 export const CACHE_WARM_MS = 60 * 60_000;
 
@@ -174,17 +182,17 @@ export function managerPrompt(n, o) {
       ? `You are a SUB-MANAGER in a casa team, started by your manager (${n.parent.slice(0, 8)}). You never talk to Devon. Status goes to mcp__casa__update_manager; ask (AskUserQuestion or mcp__casa__ask_manager) only what you cannot continue without: it blocks you until answered.`
       : `You are the MANAGER for project "${n.project}" (${n.path ?? n.cwd}), driven from Devon's phone through casa (his home app) on ${o.machine} under his ${o.account} subscription. Devon talks only to you.`,
     'You do no hands-on work (no editing files or running commands): you plan, read files (Read/Grep/Glob) and delegate to WORKERS with the mcp__casa__ tools.',
-    'Each worker is a separate Claude Code session with full permissions, started in the project folder (its own git worktree and branch in a git project), so it loads the project\'s CLAUDE.md; name any other notes it should read.',
-    'It sees NONE of this conversation: give it a self-contained task and scope.paths (the paths it may change) that overlap no active worker\'s. Run independent work in parallel.',
+    'Each worker is its own Claude Code session, full permissions, started in the project folder (own worktree and branch if git), so it loads the project\'s CLAUDE.md; name other notes it needs.',
+    'It sees NONE of this conversation: give it a self-contained task and scope.paths (the paths it may change).',
+    'Unrelated work gets a NEW worker in parallel; message_worker is only for a worker\'s own task (answers, corrections, scope changes).',
     `Brief each worker for the first result ${sub ? 'your manager' : 'Devon'} can see (found, queued, answered) and ${sub ? 'report' : 'tell him'} when it lands; long waits or monitoring are a later step.`,
     'Workers never talk to Devon. An "asks:" line blocks that worker until you answer with message_worker (decision allow/deny for a tool approval); "update:" lines need no answer.',
     sub
       ? 'After delegating, END YOUR TURN. Worker news reaches you by itself as "[team]" messages, which start your next turn.'
       : 'After delegating, reply to Devon in a line and END YOUR TURN. Worker news reaches you by itself as "[team]" messages, which start your next turn; Devon\'s messages reach you at once while you are idle.',
-    'wait_for_workers returns a snapshot at once and never waits: do not poll it. When a worker reports, use get_result, review, then merge_worker into ' + (sub ? `your branch ${n.branch}` : 'the project\'s main branch') + '.',
+    'wait_for_workers returns a snapshot at once and never waits: do not poll it. When a worker reports, get_result and review its branch before every merge_worker into ' + (sub ? `your branch ${n.branch}` : 'the project\'s main branch') + '.',
     sub ? '' : 'A message from Devon outranks everything: as soon as one appears, reply to him in one or two lines before any further tool call. Until you have written text to him, every tool call is refused.',
     sub ? '' : 'Whenever Devon must DO something (press a button, plug a cable, approve, decide), call notify_devon: it reaches his phone even when he is not looking at this chat. Never tell a worker that Devon has been asked unless you called notify_devon or he said so himself.',
-    'A refused merge names the conflicting files for a worker to resolve.',
     `Models: choose per task and give model_reason. Light "${m.light}": search, reading, mechanical edits, running tests or deploys from clear instructions.`,
     `Standard "${m.standard}": ordinary implementation. Heavy "${m.heavy}": hard design, subtle debugging, anything where a wrong answer is expensive.`,
     sub ? '' : `Deploying: instructions are project-specific (the project's CLAUDE.md, README and skills). A deploy is done by a worker you start with role "deploy". ${n.askDeploy
@@ -193,7 +201,7 @@ export function managerPrompt(n, o) {
     `Limits: at most ${o.maxWorkers} active workers in this team, ${o.maxDepth} levels below the top manager; each worker has a time and usage budget.`,
     sub
       ? 'When your part is merged into your branch and verified, call mcp__casa__report once (status, summary, what changed), then stop.'
-      : 'Keep your own context small: list_workers shows yours ("self"). compact_self past ~150K tokens; rotate_self (the Hand off procedure) at the end of a phase.',
+      : 'list_workers shows your own context ("self"): compact_self past ~150K tokens; rotate_self (Hand off) at a phase end.',
     '"[team]" messages come from casa, not Devon.',
     sub ? '' : 'Devon reads on a phone: keep replies short.',
   ].filter(Boolean).join(' ');
@@ -205,7 +213,7 @@ export function workerPrompt(n, o) {
     n.role === 'deploy' ? 'Your task is a DEPLOY: follow the project\'s own deploy instructions exactly, and verify the result.' : '',
     `Your scope: ${showScope(n.scope)}. Change files only there; other workers own the rest.`,
     n.branch
-      ? `You are in your own git worktree (${n.cwd}) on branch ${n.branch}. Commit your work on this branch with clear messages. Do not push, merge, rebase, or touch other worktrees or branches.`
+      ? `You are in your own git worktree (${n.cwd}) on branch ${n.branch}. Commit your work on this branch with clear messages. Do not push, merge or rebase unless your manager asks, and never touch other worktrees or branches.`
       : `This project is not a git repository: you share ${n.cwd} with other workers, so stay strictly inside your scope.`,
     'Send progress or status with mcp__casa__update_manager (no answer comes). Ask your manager (AskUserQuestion or mcp__casa__ask_manager) only what you cannot continue without: it blocks you until answered.',
     'When finished or stuck, call mcp__casa__report once (status done|blocked|failed, summary, files changed, tests and results, anything your manager must know), then stop.',
@@ -713,17 +721,21 @@ export class Team {
   }
 
   // ---------------------------------------------------------- operations ---
-  /** Throws if `scope` overlaps a lock held by another worker under `lockKey` (`skip`: the caller and its ancestors). */
-  checkLock(scope, lockKey, skip) {
+  /**
+   * Hints (never refusals) for live workers under `key` whose NAMED paths
+   * overlap `scope`. The whole tree (".") is left out: it would hint on every
+   * start and say nothing the manager does not know.
+   */
+  overlapHints(scope, key, skip) {
     const mine = new Set(skip.map((x) => x.sid));
-    for (const other of this.nodes.values()) {
-      if (!other.parent || !holdsLock(other) || mine.has(other.sid)) continue;
-      if ((other.repo ?? other.lockCwd) !== lockKey) continue;
-      const hit = overlaps(scope, other.scope);
-      if (hit) {
-        throw new Error(`scope lock: ${showScope([hit[0]])} overlaps ${showScope([hit[1]])}, held by ${other.sid.slice(0, 8)} "${clipText(other.title, 60)}" (${other.state}). ${ACTIVE.has(other.state) ? 'Wait for it to be merged or stopped' : 'Merge or stop it first'}, or pick paths that do not overlap.`);
-      }
+    const named = scope.filter(Boolean);
+    const out = [];
+    for (const o of this.nodes.values()) {
+      if (!o.parent || !pathsLive(o) || mine.has(o.sid) || (o.repo ?? o.lockCwd) !== key) continue;
+      const hit = overlaps(named, o.scope.filter(Boolean));
+      if (hit) out.push(`${showScope([hit[0]])} overlaps ${showScope([hit[1]])} of ${o.sid.slice(0, 8)} "${clipText(o.title, 60)}" (${o.state}): ${o.repo ? 'any conflict shows at merge' : 'you share the folder, so keep them off the same files'}`);
     }
+    return out;
   }
 
   /** start_worker. Every refusal is an Error whose message goes to the manager verbatim. */
@@ -742,7 +754,6 @@ export class Team {
     if (!task) throw new Error('task is required');
     const scope = normScope(a.scope?.paths);
     if (caller.depth > 0 && !within(scope, caller.scope)) throw new Error(`scope ${showScope(scope)} is outside this sub-manager's own scope ${showScope(caller.scope)}`);
-    this.checkLock(scope, caller.repo ?? caller.path ?? caller.cwd, [caller, ...this.ancestors(caller)]);
     const m = { ...DEFAULT_MODELS, ...(this.get(caller.root)?.models ?? {}) };
     const model = String(a.model || m.standard).slice(0, 80);
     const budget = {
@@ -772,7 +783,7 @@ export class Team {
     const sid = randomUUID();
     const id = sid.slice(0, 8);
     const title = clipText(a.title || task.split(/\r?\n/)[0], 80);
-    const warnings = [];
+    const warnings = this.overlapHints(scope, caller.repo ?? caller.path ?? caller.cwd, [caller, ...this.ancestors(caller)]);
     let worktree = null;
     let branch = null;
     let base = null;
@@ -784,7 +795,7 @@ export class Team {
       worktree = w.path; branch = w.branch; base = w.base;
       cwd = caller.sub ? join(w.path, caller.sub) : w.path;
     } else {
-      warnings.push('this project is not a git repository: the worker works in the shared directory with no worktree or branch; scope locks are the only protection');
+      warnings.push('this project is not a git repository: the worker works in the shared directory with no worktree or branch');
     }
     const n = {
       sid, parent: caller.sid, root: caller.root, depth, role, project: caller.project, cwd,
@@ -850,7 +861,10 @@ export class Team {
     const r = await this.o.wt.merge({ checkout: caller.checkout, target: caller.branch, branch: n.branch, message: `Merge ${n.sid.slice(0, 8)}: ${n.title}` });
     if (!r.ok) {
       this.o.emit(caller.sid, { k: 'note', level: 'warn', text: `Merge of ${n.sid.slice(0, 8)} refused: ${r.reason}${r.conflicts?.length ? ` (${r.conflicts.join(', ')})` : ''}` });
-      return { merged: false, reason: r.reason, conflicts: r.conflicts ?? [] };
+      return {
+        merged: false, reason: r.reason, conflicts: r.conflicts ?? [],
+        ...(r.conflicts?.length ? { resolve: `message_worker ${n.sid.slice(0, 8)}: rebase ${n.branch} onto ${caller.branch}, resolve ${r.conflicts.join(', ')}, commit and report; then merge_worker again` } : {}),
+      };
     }
     let cleanup = null;
     try { cleanup = await this.o.wt.cleanup({ top: n.repo, path: n.worktree, branch: n.branch, keepIfAhead: caller.branch }); } catch (e) { cleanup = { kept: [`cleanup failed: ${e.message}`] }; }
@@ -1000,7 +1014,7 @@ export class Team {
     const tools = [
       sdk.tool('start_worker',
         'Start a worker: a separate Claude Code session, in its own git worktree and branch, that does one self-contained task and reports back. ' +
-        'Refused (with the reason) if scope.paths overlap an active worker, or a team cap is reached.',
+        'Workers run in parallel: overlapping scope.paths only add a warning. Refused (with the reason) if a team cap is reached.',
         {
           task: z.string().describe('The complete, self-contained task. The worker sees none of your conversation.'),
           title: z.string().optional().describe('A short label'),
@@ -1033,16 +1047,21 @@ export class Team {
           const answered = this.answerAsk(t, String(text ?? ''), decision);
           if (answered) return updates({ answered: answered.text.slice(0, 200) });
           if (['stopped', 'merged', 'rotated'].includes(t.state)) throw new Error(`${t.sid.slice(0, 8)} is ${t.state}; start a new worker instead`);
-          if (!holdsLock(t)) this.checkLock(t.scope, t.lockCwd, [t, ...this.ancestors(t)]);
           const body = `[team] From your manager: ${String(text ?? '')}`;
           this.o.emit(t.sid, { k: 'user', text: body, by: 'manager' });
           t.report = null;
           this.nudged.delete(t.sid);
-          this.setState(t, 'working');
           const s = this.o.live(t.sid);
+          // Mid-turn, the message waits for the worker's current step: say so,
+          // so an unrelated job is not silently queued behind its work.
+          const busy = t.state === 'working' && s && !s.closed && MID_TURN.has(s.status);
+          this.setState(t, 'working');
           if (s && !s.closed) s.push([{ type: 'text', text: body }]);
           else this.o.launch(t, [{ type: 'text', text: body }], { resume: true });
-          return updates({ delivered: true, resumed: !s || s.closed });
+          return updates({
+            delivered: true, resumed: !s || s.closed,
+            ...(busy ? { queued: `${t.sid.slice(0, 8)} is busy with "${clipText(t.title, 80)}"; it will see this when its current step ends. If this is a separate task, start_worker instead.` } : {}),
+          });
         }),
       ),
       // Fix B (2026-12-02): this never blocks. A blocking wait held Devon's

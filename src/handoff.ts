@@ -113,7 +113,7 @@ export function quiescePrompt(c: PromptCtx = {}): string {
     '[Hand off · step 1 of 6: quiesce] Devon is handing this session off to a fresh one. Before anything is written:',
     '1. Finish the step you are on only if it takes a moment; otherwise stop at a clean point. Start nothing new.',
     c.manager
-      ? '2. Your workers keep running and move to the new manager with their branches and scope locks: do NOT stop, merge or message them now.'
+      ? '2. Your workers keep running and move to the new manager with their branches: do NOT stop, merge or message them now.'
       : '2. Stop every background process, watcher or loop YOU started in this session (not services that belong to the machine).',
     '3. Make sure nothing is half-applied: no edit, migration or deploy left mid-way. Finish or revert it.',
     c.commitPush

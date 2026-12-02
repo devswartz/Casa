@@ -87,7 +87,7 @@ test('hello advertises handoff1 and accounts1 (and team1 while teams are on)', (
   assert.deepEqual(h.r.hello().features, ['team1', 'handoff1', 'accounts1', 'retire1', 'wake1']);
 });
 
-test('a manager handoff re-parents its workers: locks, questions and reports carry over, nothing is orphaned', async () => {
+test('a manager handoff re-parents its workers: declared paths, questions and reports carry over, nothing is orphaned', async () => {
   const h = setup();
   await h.startManager();
   const busy = await h.call(MGR, 'start_worker', { task: 'hang', scope: { paths: ['r'] } });
@@ -111,11 +111,11 @@ test('a manager handoff re-parents its workers: locks, questions and reports car
   assert.equal(h.optsOf(NEW).sessionId, NEW);
   assert.match(h.optsOf(NEW).systemPrompt.append, /MANAGER for project "proj"/);
 
-  // The new manager sees and drives the same team; the lock still holds.
+  // The new manager sees and drives the same team; the busy worker's paths still hint.
   const list = await h.call(NEW, 'list_workers');
   assert.deepEqual(list.data.workers.map((x) => x.id).sort(), [busy.data.id, done.data.id].sort());
   const clash = await h.call(NEW, 'start_worker', { task: 'x', scope: { paths: ['r/inner'] } });
-  assert.match(clash.error, /scope lock: .*held by/);
+  assert.match(clash.data.warnings[0], new RegExp(`r/inner overlaps r of ${busy.data.id}`));
   const merged = await h.call(NEW, 'merge_worker', { id: done.data.id });
   assert.equal(merged.data.merged, true, JSON.stringify(merged));
   assert.ok(existsSync(join(h.repo, 'a.txt')));

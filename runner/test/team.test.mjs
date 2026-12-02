@@ -44,13 +44,30 @@ const toolIn = (options, name) => options.mcpServers.casa.tools.find((t) => t.na
  *   "upd"           update_manager (timed into options.updTook), work a bit, then report
  *   "burn"          one huge response (for the budget)
  *   "silent"        end without a report
+ *   "held TASK"     wait until releaseHeld(), then do TASK (holdWorkers() re-arms it per test)
+ *   follow-up "rebase B onto T, resolve F[, G]"  rebase, settle conflicts as "resolved", report
  */
+let held;
+const holdWorkers = () => { held = Promise.withResolvers(); };
+const releaseHeld = () => held.resolve();
+holdWorkers();
 async function* teamScript(msg, options) {
   const r = role(options);
-  const text = textOf(msg);
+  let text = textOf(msg);
   if (r === 'manager' || r === 'sub' || r === 'plain') {
     yield { type: 'assistant', parent_tool_use_id: null, message: { id: `m-${Math.random()}`, content: [{ type: 'text', text: `ok: ${text.slice(0, 40)}` }], usage: { input_tokens: 10, output_tokens: 5, cache_read_input_tokens: 1000, cache_creation_input_tokens: 100 } } };
     yield { type: 'result', subtype: 'success', num_turns: 1, usage: { input_tokens: 10, output_tokens: 5 } };
+    return;
+  }
+  const rb = /^\[team\] From your manager: .*?rebase \S+ onto (\S+), resolve (.+?), commit/.exec(text);
+  if (rb) {
+    const g = (...a) => execFileSync('git', a, { cwd: options.cwd, env: GIT_ENV, encoding: 'utf8', stdio: 'pipe' });
+    try { g('rebase', rb[1]); } catch {
+      for (const f of rb[2].split(', ')) { writeFileSync(join(options.cwd, f), 'resolved\n'); g('add', f); }
+      g('-c', 'core.editor=true', 'rebase', '--continue');
+    }
+    await toolIn(options, 'report')({ status: 'done', summary: `rebased onto ${rb[1]}` });
+    yield { type: 'result', subtype: 'success', num_turns: 1 };
     return;
   }
   if (/^\[team\] From your manager/.test(text)) {
@@ -59,6 +76,8 @@ async function* teamScript(msg, options) {
     yield { type: 'result', subtype: 'success', num_turns: 1 };
     return;
   }
+  const hd = /^held (.+)$/s.exec(text);
+  if (hd) { await held.promise; text = hd[1]; }
   const w = /^write (\S+) (.+)$/s.exec(text);
   if (w) {
     writeFileSync(join(options.cwd, w[1]), `${w[2]}\n`);
@@ -198,6 +217,12 @@ test('the deploy flag is in the manager prompt, both ways; worker prompts carry 
   assert.match(sub, /only what you cannot continue without: it blocks you until answered/);
   assert.match(on, /An "asks:" line blocks that worker until you answer with message_worker/);
   assert.match(on, /"update:" lines need no answer/);
+  // Parallel by default (Devon, 2026-12-02): one clause each, no lock talk.
+  assert.match(on, /Unrelated work gets a NEW worker in parallel; message_worker is only for a worker's own task/);
+  assert.match(on, /review its branch before every merge_worker into the project's main branch/);
+  assert.doesNotMatch(on, /overlap no active worker/);
+  assert.match(sub, /review its branch before every merge_worker into your branch casa\/x/);
+  assert.match(w, /Do not push, merge or rebase unless your manager asks/);
 });
 
 test('a manager session: read-only built-ins, the team tools, its prompt, phone approvals untouched', async () => {
@@ -280,26 +305,59 @@ test('two workers on separate files edit and commit in their own worktrees; the 
 
 // -------------------------------------------------------------- locks ---
 
-test('scope lock: an overlapping worker is REFUSED with the holder named; free again after merge', async () => {
+test('git: overlapping workers run AT ONCE (a hint, never a refusal); both branches merge; a conflict is routed back and resolves', async () => {
+  holdWorkers();
   const h = setup();
   await h.startManager();
-  const w1 = await h.call(MGR, 'start_worker', { task: 'write src.txt one', scope: { paths: ['src'] } });
-  assert.equal(w1.error, null);
-  const clash = await h.call(MGR, 'start_worker', { task: 'write x.txt two', scope: { paths: ['src/deep/file.js'] } });
-  assert.match(clash.error, /scope lock: src\/deep\/file\.js overlaps src, held by/);
-  assert.ok(clash.error.includes(w1.data.id));
-  const whole = await h.call(MGR, 'start_worker', { task: 'write y.txt', scope: { paths: ['.'] } });
-  assert.match(whole.error, /scope lock/);
-  assert.equal(h.link.durable.filter((f) => f.type === 'spawn').length, 1, 'nothing started for the refused ones');
-  const fine = await h.call(MGR, 'start_worker', { task: 'write b.txt BBB', scope: { paths: ['b.txt'] } });
-  assert.equal(fine.error, null);
-
+  const w1 = await h.call(MGR, 'start_worker', { task: 'held write a.txt from one', scope: { paths: ['a.txt'] } });
+  const w2 = await h.call(MGR, 'start_worker', { task: 'held write a.txt from two', scope: { paths: ['a.txt'] } });
+  const w3 = await h.call(MGR, 'start_worker', { task: 'held write c.txt sea', scope: { paths: ['.'] } });
+  for (const w of [w1, w2, w3]) assert.equal(w.error, null, w.error);
+  assert.match(w2.data.warnings[0], new RegExp(`a\\.txt overlaps a\\.txt of ${w1.data.id} .*any conflict shows at merge`));
+  assert.equal(w3.data.warnings.length, 0, 'the whole tree (".") hints nothing');
+  // All three mid-turn at the same moment, each on its own branch.
+  await until(() => [w1, w2, w3].every((w) => h.r.live(w.data.sid)?.status === 'running'), 4000, 'three workers running');
+  assert.equal(new Set([w1, w2, w3].map((w) => w.data.branch)).size, 3);
+  releaseHeld();
   await h.settle();
-  // Done but unmerged still holds the lock: its branch carries those paths.
-  assert.match((await h.call(MGR, 'start_worker', { task: 'x', scope: { paths: ['src'] } })).error, /scope lock/);
-  assert.equal((await h.call(MGR, 'merge_worker', { id: w1.data.id })).data.merged, true);
-  assert.equal((await h.call(MGR, 'start_worker', { task: 'write src.txt again', scope: { paths: ['src'] } })).error, null);
+
+  const m1 = await h.call(MGR, 'merge_worker', { id: w1.data.id });
+  const m3 = await h.call(MGR, 'merge_worker', { id: w3.data.id });
+  assert.deepEqual([m1.data.how, m3.data.how], ['fast-forward', 'merge'], 'w3 left an older main and still merges clean');
+  const m2 = await h.call(MGR, 'merge_worker', { id: w2.data.id });
+  assert.equal(m2.data.merged, false);
+  assert.deepEqual(m2.data.conflicts, ['a.txt']);
+  assert.equal(m2.data.resolve, `message_worker ${w2.data.id}: rebase ${w2.data.branch} onto main, resolve a.txt, commit and report; then merge_worker again`);
+  assert.equal(git(h.repo, 'status', '--porcelain'), '', 'main is never left mid-merge');
+
+  // The manager does what the result says.
+  const sent = await h.call(MGR, 'message_worker', { id: w2.data.id, text: m2.data.resolve });
+  assert.equal(sent.error, null, sent.error);
+  await h.settle([w2.data.sid]);
+  const again = await h.call(MGR, 'merge_worker', { id: w2.data.id });
+  assert.equal(again.data.merged, true, JSON.stringify(again));
+  assert.equal(again.data.how, 'fast-forward', 'rebased onto the merged main');
+  assert.equal(readFileSync(join(h.repo, 'a.txt'), 'utf8'), 'resolved\n');
+  assert.equal(readFileSync(join(h.repo, 'c.txt'), 'utf8'), 'sea\n');
   h.r.live(MGR)?.close();
+});
+
+test('message_worker to a worker mid-turn says it is queued and points at start_worker; an idle one gets no hint', async () => {
+  holdWorkers();
+  const h = setup();
+  await h.startManager();
+  const busy = await h.call(MGR, 'start_worker', { task: 'held write a.txt x', title: 'fetch audiobooks', scope: { paths: ['a.txt'] } });
+  await until(() => h.r.live(busy.data.sid)?.status === 'running', 4000, 'worker running');
+  const q = await h.call(MGR, 'message_worker', { id: busy.data.id, text: 'set up remote desktop' });
+  assert.equal(q.data.delivered, true);
+  assert.equal(q.data.queued, `${busy.data.id} is busy with "fetch audiobooks"; it will see this when its current step ends. If this is a separate task, start_worker instead.`);
+  releaseHeld();
+  await h.settle();
+  await until(() => h.r.live(busy.data.sid)?.status !== 'running', 4000, 'worker idle');
+  const idle = await h.call(MGR, 'message_worker', { id: busy.data.id, text: 'one correction' });
+  assert.equal(idle.data.delivered, true);
+  assert.equal(idle.data.queued, undefined);
+  for (const s of h.r.sessions.values()) s.close();
 });
 
 test('caps: concurrent workers per tree, and depth', async () => {
@@ -672,7 +730,7 @@ test('start_worker is refused while casa has not confirmed team support', async 
   h.r.live(MGR)?.close();
 });
 
-test('a non-git project: no worktree, scope locks still apply, and the manager is warned', async () => {
+test('a non-git project: no worktree, workers run at once, an overlapping named path only warns', async () => {
   const base = mkdtempSync(join(tmpdir(), 'casa-plain-'));
   const proj = join(base, 'plain');
   mkdirSync(proj);
@@ -691,7 +749,9 @@ test('a non-git project: no worktree, scope locks still apply, and the manager i
   assert.equal(a.branch, null);
   assert.match(a.warnings[0], /not a git repository/);
   assert.equal(sdk.calls.queries[1].options.cwd, proj);
-  assert.match((await start({ task: 'hang', scope: { paths: ['x/y'] } })).content[0].text, /scope lock/);
+  const b = JSON.parse((await start({ task: 'hang', scope: { paths: ['x/y'] } })).content[0].text);
+  assert.match(b.warnings[0], new RegExp(`x/y overlaps x of ${a.id} .*you share the folder`));
+  await until(() => [a, b].every((w) => r.live(w.sid)?.status === 'running'), 4000, 'both running');
   for (const s of r.sessions.values()) s.close();
 });
 
@@ -1237,28 +1297,33 @@ function plainSetup(projects) {
   return { base, list, r, sdk, req, call };
 }
 
-test('non-git: a finished worker releases its scope lock; messaging it back to work re-checks the lock', async () => {
+test('non-git: a running whole-folder worker never blocks a parallel one, and a finished one can be messaged back while another runs', async () => {
   const h = plainSetup([['plain', '']]);
   assert.equal((await h.req('start', { sid: MGR, project: 'plain', mode: 'default', content: 'go', team: { role: 'manager' } })).ok, true);
-  const a = await h.call('start_worker', { task: 'map the services', scope: { paths: ['.'] } });
-  await until(() => h.r.team.get(a.sid).state === 'done', 4000, 'mapper done');
-  // The AudioBooks refusal (2026-12-02): a done read-only mapper held the whole tree.
-  const b = await h.call('start_worker', { task: 'hang', scope: { paths: ['books'] } });
+  // The AudioBooks refusal (2026-12-02): a RUNNING "." worker refused a parallel search.
+  const a = await h.call('start_worker', { task: 'hang', title: 'fetch audiobooks', scope: { paths: ['.'] } });
+  const b = await h.call('start_worker', { task: 'hang', title: 'Percy Jackson search', scope: { paths: ['.'] } });
   assert.equal(typeof b, 'object', b);
-  // The finished mapper resuming would overlap the new worker: refused, with the holder named.
-  const back = await h.call('message_worker', { id: a.id, text: 'one more thing' });
-  assert.match(back, new RegExp(`scope lock: \\(whole tree\\) overlaps books, held by ${b.id}`));
-  assert.equal(h.r.team.get(a.sid).state, 'done', 'not resumed');
+  assert.deepEqual(b.warnings, ['this project is not a git repository: the worker works in the shared directory with no worktree or branch']);
+  await until(() => [a, b].every((w) => h.r.live(w.sid)?.status === 'running'), 4000, 'both running');
+  const c = await h.call('start_worker', { task: 'map the services', scope: { paths: ['.'] } });
+  await until(() => h.r.team.get(c.sid).state === 'done', 4000, 'mapper done');
+  const back = await h.call('message_worker', { id: c.id, text: 'one more thing' });
+  assert.equal(back.delivered, true, JSON.stringify(back));
   for (const s of h.r.sessions.values()) s.close();
 });
 
-test('a done git worker keeps its lock, and the refusal says to merge or stop it (not wait)', async () => {
+test('a done but unmerged git worker\'s paths still hint (its branch carries them); a merged one\'s do not', async () => {
   const h = setup();
   await h.startManager();
   const w = await h.call(MGR, 'start_worker', { task: 'write a.txt x', scope: { paths: ['a.txt'] } });
   await h.settle();
-  assert.match((await h.call(MGR, 'start_worker', { task: 'x', scope: { paths: ['a.txt'] } })).error, new RegExp(`held by ${w.data.id} .*\\(done\\)\\. Merge or stop it first`));
-  h.r.live(MGR)?.close();
+  const next = await h.call(MGR, 'start_worker', { task: 'write b.txt y', scope: { paths: ['a.txt', 'b.txt'] } });
+  assert.equal(next.error, null);
+  assert.match(next.data.warnings[0], new RegExp(`of ${w.data.id} .*\\(done\\)`));
+  assert.equal((await h.call(MGR, 'merge_worker', { id: w.data.id })).data.merged, true);
+  assert.deepEqual((await h.call(MGR, 'start_worker', { task: 'write a.txt z', scope: { paths: ['a.txt'] } })).data.warnings.filter((x) => x.includes(w.data.id)), []);
+  for (const s of h.r.sessions.values()) s.close();
 });
 
 test('a manager whose session runs in an ancestor of its project folder starts workers in the project folder', async () => {
