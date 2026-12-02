@@ -294,7 +294,7 @@ pre.code{margin:6px 0;padding:9px 10px;border-radius:10px;background:rgba(0,0,0,
   .crow{padding:10px 13px}
   /* The list alone (no session open) reads as a column, not a 1280 px banner. */
   #view-claude:not(.split){max-width:760px;margin-left:auto;margin-right:auto}
-  #view-claude.split{display:grid;grid-template-columns:340px minmax(0,1fr);gap:18px;align-items:start;max-width:1280px;margin:0 auto}
+  #view-claude.split{display:grid;grid-template-columns:340px minmax(0,1fr);gap:18px;align-items:start;max-width:none;margin:0}
   #view-claude.split .cside{position:sticky;top:12px;max-height:calc(100vh - 24px);overflow:auto}
   body.csess .ccomp{left:calc(max(0px, (100vw - 1280px) / 2) + 372px);right:max(14px, (100vw - 1280px) / 2 + 14px);border-radius:16px 16px 0 0}
   body.csess .clatest{left:calc(max(0px, (100vw - 1280px) / 2) + 372px + (min(100vw, 1280px) - 386px) / 2)}

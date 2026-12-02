@@ -112,7 +112,16 @@
    column is #cl-side; with no chat open the third column says so. */
 @media (min-width:1024px){
   .tabs [data-view="claude"] .tabbadge{position:static;margin-left:auto}
-  #view-claude.split{grid-template-columns:350px minmax(0,1fr);gap:22px;max-width:1440px}
+  /* The split fills the window beside the nav: projects a fixed 350 px, the chat
+     everything else. It used to stop at 1440 px and centre, which on a wide
+     screen left a band of nothing left of the projects (Devon, 2026-12-02). */
+  #view-claude.split{grid-template-columns:350px minmax(0,1fr);gap:22px;max-width:none;margin:0}
+  /* Only prose gets a measure, and only where a line would otherwise run past
+     ~150 characters; images, drawings, code, tool cards and the composer keep
+     the full chat width. */
+  @media (min-width:2000px){
+    #view-claude.split .ctext > :is(p,ul,ol,h4,blockquote){max-width:150ch}
+  }
   #view-claude.split .cside{padding:4px 4px 24px 0}
   #view-claude.split .cside .hhead h1{font-size:24px}
   /* Pinned while the column scrolls: scrolled, it slid under the column's top
