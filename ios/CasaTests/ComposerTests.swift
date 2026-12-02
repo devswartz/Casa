@@ -148,6 +148,139 @@ final class ComposerTests: XCTestCase {
         XCTAssertEqual(clamped.apply("c").text, "ab c")
     }
 
+    // MARK: dictation's fallback and failure lines
+
+    func testOnDeviceFailureBeforeAnyWordsRetriesOnTheServerOnce() {
+        var budget = DictationWatchdog.Budget()
+        XCTAssertTrue(DictationWatchdog.retryOnServer(onDevice: true, heardWords: false, userStopped: false, budget: budget))
+        XCTAssertFalse(DictationWatchdog.retryOnServer(onDevice: true, heardWords: false, userStopped: true, budget: budget),
+                       "after a tap on stop, no retry")
+        XCTAssertFalse(DictationWatchdog.retryOnServer(onDevice: true, heardWords: true, userStopped: false, budget: budget),
+                       "words already landed")
+        XCTAssertFalse(DictationWatchdog.retryOnServer(onDevice: false, heardWords: false, userStopped: false, budget: budget),
+                       "server already")
+        XCTAssertTrue(budget.take(.useServer))
+        XCTAssertFalse(budget.take(.useServer), "never a second retry")
+        XCTAssertFalse(DictationWatchdog.retryOnServer(onDevice: true, heardWords: false, userStopped: false, budget: budget))
+    }
+
+    /// Build 71, "lights up, no words": every silent shape gets one remedy, then a visible reason.
+    func testTheNoWordsWatchdog() {
+        typealias W = DictationWatchdog
+        var budget = W.Budget()
+        // Quiet room, nobody has spoken: keep listening.
+        XCTAssertEqual(W.verdict(buffers: 190, live: 190, loud: 3, onDevice: true, budget: budget), .wait)
+        // No buffers at all, or nothing but digital zero: a fresh engine, once.
+        XCTAssertEqual(W.verdict(buffers: 0, live: 0, loud: 0, onDevice: true, budget: budget), .restartAudio)
+        XCTAssertEqual(W.verdict(buffers: 190, live: 0, loud: 0, onDevice: false, budget: budget), .restartAudio)
+        // Speech heard, no words, on-device: the server, once.
+        XCTAssertEqual(W.verdict(buffers: 190, live: 190, loud: W.loudEnough, onDevice: true, budget: budget), .useServer)
+        _ = budget.take(.restartAudio)
+        _ = budget.take(.useServer)
+        guard case .give = W.verdict(buffers: 0, live: 0, loud: 0, onDevice: true, budget: budget) else {
+            return XCTFail("a second dead engine must be reported, not restarted")
+        }
+        guard case .give = W.verdict(buffers: 190, live: 190, loud: 80, onDevice: true, budget: budget) else {
+            return XCTFail("speech with no words after the server retry must be reported")
+        }
+        guard case .give = W.verdict(buffers: 190, live: 190, loud: 80, onDevice: false, budget: W.Budget()) else {
+            return XCTFail("the server hearing speech and returning nothing has no further remedy")
+        }
+    }
+
+    func testRerouteBudgetRunsOut() {
+        var budget = DictationWatchdog.Budget()
+        XCTAssertTrue(budget.take(.reroute))
+        XCTAssertTrue(budget.take(.reroute))
+        XCTAssertTrue(budget.take(.reroute))
+        XCTAssertFalse(budget.take(.reroute))
+    }
+
+    func testFailureLinesNameTheReason() {
+        XCTAssertEqual(DictationProblem.reason(domain: "kAFAssistantErrorDomain", code: 1110, description: "x"),
+                       "no speech detected")
+        let other = DictationProblem.reason(domain: "kAFAssistantErrorDomain", code: 1700, description: " Siri and Dictation are disabled ")
+        XCTAssertEqual(other, "Siri and Dictation are disabled (kAFAssistantErrorDomain 1700)")
+        XCTAssertEqual(DictationProblem.reason(domain: "D", code: 3, description: ""), "error (D 3)")
+        XCTAssertEqual(DictationProblem.line("no speech detected"), "Dictation unavailable: no speech detected")
+        XCTAssertEqual(DictationProblem.line(DictationProblem.denied), DictationProblem.denied)
+    }
+
+    // MARK: dictation into the model (the path from onText to the text box)
+
+    private func openModel(_ text: String) -> ComposerModel {
+        let defaults = UserDefaults(suiteName: "ComposerTests.\(UUID().uuidString)")!
+        let m = ComposerModel(defaults: defaults)
+        m.apply(ComposerPageState(open: true, key: "chat-1", enabled: true))
+        m.userEdited(text, cursor: (text as NSString).length)
+        return m
+    }
+
+    func testPartialsAndTheFinalResultLandInTheBox() {
+        let m = openModel("Check the logs.")
+        let run = m.beginDictationInsert()
+        m.dictated("and the", run: run)
+        XCTAssertEqual(m.text, "Check the logs. and the")
+        m.dictated("And the deploy", run: run)
+        XCTAssertEqual(m.text, "Check the logs. And the deploy")
+        XCTAssertEqual(m.takePendingCursor(), ("Check the logs. And the deploy" as NSString).length)
+        // A tap on stop does not abandon the run: the final result still lands.
+        m.dictated("And the deploy.", run: run)
+        XCTAssertEqual(m.text, "Check the logs. And the deploy.")
+        m.dictationEnded(nil, run: run)
+        m.dictated("late", run: run)
+        XCTAssertEqual(m.text, "Check the logs. And the deploy.", "nothing after the run ended")
+    }
+
+    /// Build 71: the permission alerts on a first tap resign the app active,
+    /// and that cleared the insert, so every transcript was dropped.
+    func testResigningActiveDoesNotDropTheDictation() {
+        let m = openModel("")
+        let run = m.beginDictationInsert()
+        NotificationCenter.default.post(name: UIApplication.willResignActiveNotification, object: nil)
+        NotificationCenter.default.post(name: UIApplication.didBecomeActiveNotification, object: nil)
+        m.dictated("hello there", run: run)
+        XCTAssertEqual(m.text, "hello there")
+    }
+
+    func testTypingAbandonsTheDictation() {
+        let m = openModel("Hi")
+        let run = m.beginDictationInsert()
+        m.dictated("there", run: run)
+        XCTAssertEqual(m.text, "Hi there")
+        m.userEdited("Hi there!", cursor: 9)
+        m.dictated("there friend", run: run)
+        XCTAssertEqual(m.text, "Hi there!", "a result after hands-on editing lands nowhere")
+        // A newer run is unaffected by the older one's late results.
+        let next = m.beginDictationInsert()
+        m.dictated("stale", run: run)
+        m.dictated("Bye", run: next)
+        XCTAssertEqual(m.text, "Hi there! Bye")
+    }
+
+    /// A second attempt (fresh engine, or the server) starts its transcript
+    /// from nothing: the words already placed stay, the new ones follow them.
+    func testASecondAttemptAddsAfterTheWordsAlreadyPlaced() {
+        let m = openModel("Note:")
+        let run = m.beginDictationInsert()
+        m.dictationListening(run: run)
+        m.dictated("buy milk", run: run)
+        XCTAssertEqual(m.text, "Note: buy milk")
+        m.dictationListening(run: run)
+        m.dictated("and eggs", run: run)
+        XCTAssertEqual(m.text, "Note: buy milk and eggs")
+        m.dictationListening(run: run - 1)
+        m.dictated("and bread", run: run)
+        XCTAssertEqual(m.text, "Note: buy milk and bread", "a stale run's start re-anchors nothing")
+    }
+
+    func testAFailureShowsOneLine() {
+        let m = openModel("")
+        let run = m.beginDictationInsert()
+        m.dictationEnded("no speech detected", run: run)
+        XCTAssertEqual(m.hint, "Dictation unavailable: no speech detected")
+    }
+
     // MARK: the plist
 
     /// The mic button asks SFSpeechRecognizer for permission; without this key

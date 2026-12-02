@@ -1,4 +1,5 @@
 import Foundation
+import CoreGraphics
 
 /*
  * THE NATIVE COMPOSER'S PURE HALF: what the page says, the drafts, and how
@@ -161,5 +162,82 @@ struct DictationInsert: Equatable {
         let trail = suffix.first.map { !$0.isWhitespace && !".,;:!?)".contains($0) } ?? false ? " " : ""
         let head = prefix + lead + words
         return (head + trail + suffix, (head as NSString).length)
+    }
+}
+
+/*
+ * What dictation does about a recognition attempt that has produced no words.
+ * Pure, for tests; Dictation.swift asks it and carries out the answer.
+ *
+ * "Lights up, no words" (build 71) is an attempt that is alive and silent:
+ *  - no audio reaches the request, or only digital silence does (a stale
+ *    engine, or the web view taking the shared audio session back) — start a
+ *    fresh engine, once;
+ *  - sound is heard but no words come (an on-device model that never answers)
+ *    — retry once through Apple's server;
+ *  - only quiet is heard — the person has not spoken yet; keep listening.
+ * Each remedy has a budget, so it can never loop; when one is spent the
+ * failure is shown instead.
+ */
+enum DictationWatchdog {
+    /// Seconds an attempt may go without a result before it is judged.
+    static let patience: Double = 4
+    /// The level (0...1, Dictation.level) that counts as someone speaking.
+    static let loudLevel: CGFloat = 0.35
+    /// Loud buffers (~21 ms each) that count as "spoke": about half a second.
+    static let loudEnough = 24
+
+    enum Remedy: Hashable { case restartAudio, useServer, reroute }
+
+    struct Budget: Equatable {
+        private var left: [Remedy: Int] = [.restartAudio: 1, .useServer: 1, .reroute: 3]
+        init() {}
+        func has(_ r: Remedy) -> Bool { (left[r] ?? 0) > 0 }
+        /// Spends one; false when none was left.
+        mutating func take(_ r: Remedy) -> Bool {
+            guard has(r) else { return false }
+            left[r, default: 0] -= 1
+            return true
+        }
+    }
+
+    enum Verdict: Equatable { case wait, restartAudio, useServer, give(String) }
+
+    /// `buffers`: buffers that reached the request; `live`: those not pure
+    /// digital zero; `loud`: those at or above `loudLevel`.
+    static func verdict(buffers: Int, live: Int, loud: Int, onDevice: Bool, budget: Budget) -> Verdict {
+        if buffers == 0 || live == 0 {
+            if budget.has(.restartAudio) { return .restartAudio }
+            return .give(buffers == 0 ? "no audio is reaching it from the microphone"
+                                      : "the microphone is sending only silence")
+        }
+        guard loud >= loudEnough else { return .wait }
+        if onDevice && budget.has(.useServer) { return .useServer }
+        return .give("it heard you but recognised no words")
+    }
+
+    /// An attempt's task failed before any words: retry on the server?
+    static func retryOnServer(onDevice: Bool, heardWords: Bool, userStopped: Bool, budget: Budget) -> Bool {
+        onDevice && !heardWords && !userStopped && budget.has(.useServer)
+    }
+}
+
+/// The one line the bar shows when dictation cannot work. Pure, for tests.
+enum DictationProblem {
+    static let denied = "Dictation needs Microphone and Speech Recognition for Casa in Settings."
+
+    static func line(_ reason: String) -> String {
+        reason == denied ? reason : "Dictation unavailable: \(reason)"
+    }
+
+    /// A recognition task's error, as a reason. kAFAssistantErrorDomain codes
+    /// are not public API, so only the one whose meaning is certain is named;
+    /// the rest show the system's own description with domain and code, which
+    /// is what a bug report needs.
+    static func reason(domain: String, code: Int, description: String) -> String {
+        if domain == "kAFAssistantErrorDomain" && code == 1110 { return "no speech detected" }
+        let text = description.trimmingCharacters(in: .whitespacesAndNewlines)
+        let shown = text.isEmpty ? "error" : String(text.prefix(100))
+        return "\(shown) (\(domain) \(code))"
     }
 }

@@ -105,7 +105,8 @@ struct ComposerBar: View {
                         .animation(.easeOut(duration: 0.12), value: dictation.level)
                 )
         }
-        .disabled(denied || !model.page.enabled)
+        // Dimmed, not disabled, when refused: a tap says why (DictationProblem.denied).
+        .disabled(!model.page.enabled)
         .opacity(denied ? 0.35 : 1)
         .accessibilityLabel(on ? "Stop dictation" : "Dictate")
     }

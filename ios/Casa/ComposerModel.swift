@@ -41,7 +41,7 @@ final class ComposerModel: ObservableObject {
     @Published private(set) var text = ""
     @Published private(set) var images: [ComposerImage] = []
     @Published private(set) var inFlight = false
-    /// A one-line note above the bar (the dictation permission hint), shown once.
+    /// A one-line note above the bar (dictation's permission or failure), shown briefly.
     @Published private(set) var hint: String?
     /// Bumped to ask the text view to take focus, or to move its cursor.
     @Published private(set) var focusTick = 0
@@ -55,15 +55,30 @@ final class ComposerModel: ObservableObject {
     private let defaults: UserDefaults
     private var imagesByKey: [String: [ComposerImage]] = [:]
     private var insert: DictationInsert?
+    /// Which mic dictation the transcripts belong to. Bumped when one is
+    /// abandoned (hands on the text, another chat, a send), so a late result
+    /// from it lands nowhere. A tap on stop does NOT bump it: the final
+    /// result, which can add the last words and punctuation, still lands.
+    private var dictationRun = 0
+    private var hintTick = 0
     /// The text view's cursor, as it last reported it.
     var cursor = 0
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         book = DraftBook.load(defaults)
-        NotificationCenter.default.addObserver(
-            forName: UIApplication.willResignActiveNotification, object: nil, queue: .main
-        ) { [weak self] _ in self?.stopDictation() }
+        // didEnterBackground, NOT willResignActive: the permission alerts on a
+        // first tap make the app resign active, and stopping there threw the
+        // whole first dictation away (build 71: the mic did nothing).
+        let nc = NotificationCenter.default
+        nc.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.dictation.stop()
+        }
+        // Settings may have granted (or revoked) the permissions meanwhile.
+        nc.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self, self.page.open, !self.dictation.busy else { return }
+            self.dictation.refresh()
+        }
     }
 
     var hasContent: Bool { !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !images.isEmpty }
@@ -75,14 +90,14 @@ final class ComposerModel: ObservableObject {
     func apply(_ state: ComposerPageState) {
         let old = page
         guard state.open else {
-            stopDictation()
+            cancelDictation()
             page = state
             web?.scrollView.keyboardDismissMode = .none
             return
         }
         let switched = !old.open || old.key != state.key
         if switched {
-            stopDictation()
+            cancelDictation()
             if old.open { imagesByKey[old.key] = images }
             images = imagesByKey[state.key] ?? []
         }
@@ -106,7 +121,7 @@ final class ComposerModel: ObservableObject {
         self.cursor = cursor
         guard newText != text else { return }
         // Hands on the text end a mic dictation: its prefix/suffix no longer describe the draft.
-        if insert != nil { stopDictation() }
+        if insert != nil { cancelDictation() }
         text = newText
         saveDraft()
     }
@@ -158,31 +173,68 @@ final class ComposerModel: ObservableObject {
     // MARK: dictation
 
     func toggleDictation() {
-        if dictation.recording { stopDictation(); return }
+        if dictation.busy { dictation.stop(); return }
         guard page.enabled else { return }
+        let run = beginDictationInsert()
+        dictation.start(.init(
+            began: { [weak self] in self?.dictationListening(run: run) },
+            text: { [weak self] transcript in self?.dictated(transcript, run: run) },
+            ended: { [weak self] problem in self?.dictationEnded(problem, run: run) }))
+    }
+
+    /// Fixes where this dictation's words go: at the cursor, as of now.
+    func beginDictationInsert() -> Int {
+        dictationRun += 1
         insert = DictationInsert(text: text, cursor: cursor)
-        dictation.start(onText: { [weak self] transcript in
-            guard let self, let insert = self.insert else { return }
-            let (t, c) = insert.apply(transcript)
-            self.setText(t, cursor: c)
-            self.saveDraft()
-        }, denied: { [weak self] in
-            self?.insert = nil
-            self?.showDeniedHintOnce()
-        })
+        return dictationRun
     }
 
-    func stopDictation() {
-        dictation.stop()
+    /// An attempt is listening. Its transcript starts from nothing, so a
+    /// second attempt (a fresh engine after a route change, the server after
+    /// a mute on-device model) re-anchors after any words already placed,
+    /// rather than replacing them.
+    func dictationListening(run: Int) {
+        guard run == dictationRun, insert != nil else { return }
+        insert = DictationInsert(text: text, cursor: cursor)
+    }
+
+    /// One (partial or final) transcript, the whole of it so far.
+    func dictated(_ transcript: String, run: Int) {
+        guard run == dictationRun, let insert else { return }
+        let (t, c) = insert.apply(transcript)
+        setText(t, cursor: c)
+        saveDraft()
+    }
+
+    func dictationEnded(_ problem: String?, run: Int) {
+        if run == dictationRun { insert = nil }
+        if let problem { flash(DictationProblem.line(problem)) }
+    }
+
+    /// Abandon a dictation: stop listening, and drop anything it still says.
+    func cancelDictation() {
+        dictationRun += 1
         insert = nil
+        dictation.stop()
     }
 
+    /// A brief, non-modal line above the bar.
+    func flash(_ line: String, seconds: Double = 5) {
+        hintTick += 1
+        let tick = hintTick
+        hint = line
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in
+            if self?.hintTick == tick { self?.hint = nil }
+        }
+    }
+
+    /// When a chat opens with the permissions refused: said once ever, since
+    /// the dimmed mic says it from then on (and a tap on it says it again).
     private func showDeniedHintOnce() {
         let flag = "casa.composer.dictationHintShown"
         guard !defaults.bool(forKey: flag) else { return }
         defaults.set(true, forKey: flag)
-        hint = "Dictation needs Microphone and Speech Recognition for Casa in Settings."
-        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in self?.hint = nil }
+        flash(DictationProblem.denied)
     }
 
     // MARK: send and stop
@@ -201,7 +253,7 @@ final class ComposerModel: ObservableObject {
 
     func send() {
         guard page.open, page.enabled, !sending, hasContent, let web else { return }
-        stopDictation()
+        cancelDictation()
         let id = UUID().uuidString
         let sent = PendingSend(key: page.key, text: text, images: images)
         setText("", cursor: 0)
