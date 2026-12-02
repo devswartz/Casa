@@ -173,10 +173,21 @@ op `self_update {force?}`. The runner answers at once:
 
 - **Refused** (an error) if its checkout is dirty, not on `main`, or not a
   checkout, or if an update is already running.
+- **Refused** with `busy: N sessions mid-turn on <machine>, try again shortly`
+  if any session is starting, running or waiting — with or without `force`.
+  An update never interrupts a turn (2026-12-02: a forced update cut off a
+  manager's reply to a message Devon had sent 4 s earlier). casa returns 409
+  `runner_busy` with those words.
 - `{started: false, refused: "live", live: [...]}` if any session, manager or
-  worker is live. casa returns 409 `sessions_live` with their titles, and the
-  confirm offers **Update anyway** (`force: true`). That ends them just before
-  the tree changes, and they can be resumed afterwards.
+  worker is open but idle. casa returns 409 `sessions_live` with their titles,
+  and the confirm offers **Update anyway** (`force: true`), which closes those
+  idle sessions; they can be resumed afterwards. The mid-turn check, marking
+  the update and closing the idle sessions are one synchronous step (no await
+  between them), so a message cannot slip in between check and act. While the
+  update runs, `start` and `send` (even into a live session) answer
+  `runner_updating: …`, which casa treats as retryable: it holds the message
+  and delivers it at the next hello. The link's outbox is drained (acked by
+  casa) before the tree changes and before the exit.
 - `{started: true, id, from}`. Then: `git fetch origin main`,
   `git merge --ff-only <origin/main's sha>`, `npm ci --omit=dev`,
   `node --check src/main.mjs`, and a smoke run of the NEW code that imports

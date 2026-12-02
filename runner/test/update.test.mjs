@@ -82,12 +82,11 @@ const config = parseConfig(JSON.stringify({
   projects: [{ name: 'proj', path: proj }],
 }));
 
-async function makeRunner(fr) {
-  const link = fakeLink();
+async function makeRunner(fr, { sdk = fakeSdk(), link = fakeLink(), flushMs } = {}) {
   const exits = [];
   const updater = new Updater({ run: fr.run, runnerDir: '/srv/casa-runner/runner', configPath: '/cfg/config.jsonc', node: process.execPath });
   const code = await updater.version();
-  const r = new Runner({ config, sdk: fakeSdk(), z: fakeZ, link, readToken: () => TOKEN, parentEnv: { PATH: '/bin', HOME: root }, log: () => {}, updater, code, exit: (c) => exits.push(c), exitDelayMs: 5 });
+  const r = new Runner({ config, sdk, z: fakeZ, link, readToken: () => TOKEN, parentEnv: { PATH: '/bin', HOME: root }, log: () => {}, updater, code, exit: (c) => exits.push(c), exitDelayMs: 5, flushMs });
   const req = async (op, args = {}) => {
     const rid = Math.random().toString(36).slice(2);
     link.emit('frame', { type: 'req', rid, op, args });
@@ -95,8 +94,35 @@ async function makeRunner(fr) {
     return link.sent.find((f) => f.rid === rid);
   };
   const frames = () => link.sent.filter((f) => f.type === 'update');
-  return { r, link, req, exits, frames };
+  // Two requests in the same tick, the way a message and an update can cross.
+  const both = async (a, b) => {
+    const ids = [a, b].map(() => Math.random().toString(36).slice(2));
+    link.emit('frame', { type: 'req', rid: ids[0], op: a[0], args: a[1] });
+    link.emit('frame', { type: 'req', rid: ids[1], op: b[0], args: b[1] });
+    await until(() => ids.every((id) => link.sent.find((f) => f.rid === id)));
+    return ids.map((id) => link.sent.find((f) => f.rid === id));
+  };
+  return { r, link, req, exits, frames, both, sdk };
 }
+
+/** A turn that writes its reply only when released: a manager mid-reply. */
+function slowTurn() {
+  const t = { release: null, started: 0 };
+  t.script = async function* (msg) {
+    const text = typeof msg.message.content === 'string' ? msg.message.content : msg.message.content.map((b) => b.text).join('');
+    if (text === 'say hi') {
+      yield { type: 'assistant', parent_tool_use_id: null, message: { content: [{ type: 'text', text: 'Hi' }] } };
+      yield { type: 'result', subtype: 'success', num_turns: 1 };
+      return;
+    }
+    t.started += 1;
+    await new Promise((r) => { t.release = r; });
+    yield { type: 'assistant', parent_tool_use_id: null, message: { content: [{ type: 'text', text: `Reply to: ${text}` }] } };
+    yield { type: 'result', subtype: 'success', num_turns: 1 };
+  };
+  return t;
+}
+const SID2 = '66666666-6666-4666-8666-666666666666';
 
 test('hello: the checkout\'s commit (full and short), branch and dirtiness, and update1', async () => {
   const { r } = await makeRunner(fakeRun({ dirty: ['runner/src/x.mjs'] }));
@@ -207,9 +233,100 @@ test('self_update refuses while sessions are live and names them; force ends the
   assert.equal(forced.data.started, true);
   assert.equal(forced.data.ended, 1);
   await until(() => exits.length);
-  assert.ok(!r.live(SID), 'the live session was ended before the tree changed');
+  assert.ok(!r.live(SID), 'the idle session was ended before the tree changed');
   const steps = frames().map((f) => f.step);
-  assert.ok(steps.indexOf('stop') > steps.indexOf('fetch') && steps.indexOf('stop') < steps.indexOf('merge'), steps.join(','));
+  // Closed at the request itself, atomically with the mid-turn check (MID-TURN tests below).
+  assert.ok(steps.includes('stop') && steps.indexOf('stop') < steps.indexOf('fetch') && steps.indexOf('stop') < steps.indexOf('merge'), steps.join(','));
+});
+
+test('MID-TURN (replay of 2026-12-02): Update anyway is refused as busy while a turn runs; nothing is interrupted and the reply reaches casa', async () => {
+  const fr = fakeRun();
+  const turn = slowTurn();
+  const { r, req, link, sdk } = await makeRunner(fr, { sdk: fakeSdk({ script: turn.script }) });
+  assert.equal((await req('start', { sid: SID2, project: 'proj', mode: 'default', content: 'say hi' })).ok, true);
+  await until(() => r.live(SID2)?.status === 'idle');
+  assert.equal((await req('send', { sid: SID2, cwd: proj, mode: 'default', content: 'Plugged in' })).ok, true);
+  await until(() => turn.started === 1);
+  const res = await req('self_update', { force: true });
+  assert.equal(res.ok, false);
+  assert.match(res.error, /^busy: 1 session mid-turn on TEST, try again shortly/);
+  assert.equal(r.updating, null, 'nothing started');
+  assert.ok(!fr.st.calls.some((c) => /fetch/.test(c)), 'nothing ran');
+  assert.equal(sdk.calls.interrupts, 0, 'the turn was not interrupted');
+  turn.release();
+  await until(() => link.durable.some((f) => f.sid === SID2 && f.e?.k === 'text' && f.e.text === 'Reply to: Plugged in'));
+  for (const s of r.sessions.values()) s.close();
+});
+
+test('MID-TURN: a message and Update anyway crossing in the same tick: the message wins, the update is refused busy', async () => {
+  const fr = fakeRun();
+  const turn = slowTurn();
+  const { r, both, sdk, link } = await makeRunner(fr, { sdk: fakeSdk({ script: turn.script }) });
+  const st = await both(['start', { sid: SID2, project: 'proj', mode: 'default', content: 'say hi' }], ['noop', {}]);
+  assert.equal(st[0].ok, true);
+  await until(() => r.live(SID2)?.status === 'idle');
+  const [sent, upd] = await both(['send', { sid: SID2, cwd: proj, mode: 'default', content: 'Plugged in' }], ['self_update', { force: true }]);
+  assert.equal(sent.ok, true, sent.error);
+  assert.equal(upd.ok, false);
+  assert.match(upd.error, /^busy: /);
+  assert.equal(sdk.calls.interrupts, 0);
+  await until(() => turn.started === 1);
+  turn.release();
+  await until(() => link.durable.some((f) => f.sid === SID2 && f.e?.k === 'text' && /Plugged in/.test(f.e.text)));
+  for (const s of r.sessions.values()) s.close();
+});
+
+test('MID-TURN: Update anyway first, message second (same tick): the idle session is closed, the message is refused as retryable runner_updating', async () => {
+  const fr = fakeRun();
+  let release;
+  const gate = new Promise((res) => { release = res; });
+  const slow = async (cmd, args, o) => { if (cmd === 'npm') await gate; return fr.run(cmd, args, o); };
+  const { r, req, both, exits, sdk } = await makeRunner({ run: slow });
+  assert.equal((await req('start', { sid: SID2, project: 'proj', mode: 'default', content: 'say hi' })).ok, true);
+  await until(() => r.live(SID2)?.status === 'idle');
+  const [upd, sent] = await both(['self_update', { force: true }], ['send', { sid: SID2, cwd: proj, mode: 'default', content: 'Plugged in' }]);
+  assert.equal(upd.ok, true, upd.error);
+  assert.equal(upd.data.ended, 1);
+  assert.equal(sent.ok, false);
+  assert.match(sent.error, /^runner_updating: /);
+  assert.ok(!sdk.calls.prompts.some((p) => p.message.content === 'Plugged in'), 'never reached the model');
+  // While the update runs: no start, no resume, no send.
+  const st = await req('start', { sid: '77777777-7777-4777-8777-777777777777', project: 'proj', mode: 'default', content: 'x' });
+  assert.match(st.error, /^runner_updating: /);
+  const rs = await req('send', { sid: SID2, cwd: proj, mode: 'default', content: 'again' });
+  assert.match(rs.error, /^runner_updating: /);
+  release();
+  await until(() => exits.length);
+});
+
+test('MID-TURN: without force, idle open sessions are still refused as live (Update anyway offered); a busy one is refused busy first', async () => {
+  const fr = fakeRun();
+  const { r, req } = await makeRunner(fr);
+  assert.equal((await req('start', { sid: SID2, project: 'proj', mode: 'default', content: 'say hi' })).ok, true);
+  await until(() => r.live(SID2)?.status === 'idle');
+  assert.equal((await req('self_update', {})).data.refused, 'live');
+  r.live(SID2).setStatus('waiting');
+  const res = await req('self_update', {});
+  assert.match(res.error, /^busy: 1 session mid-turn/);
+  for (const s of r.sessions.values()) s.close();
+});
+
+test('FLUSH: the update waits for casa to ack every queued event before the tree changes and before it exits', async () => {
+  const fr = fakeRun();
+  const link = fakeLink();
+  link.outbox = new Map();
+  link.sendDurable = (f) => { link.durable.push(f); link.outbox.set(f.id, f); };
+  const { r, req, exits } = await makeRunner(fr, { link, flushMs: 5000 });
+  assert.equal((await req('start', { sid: SID2, project: 'proj', mode: 'default', content: 'say hi' })).ok, true);
+  await until(() => r.live(SID2)?.status === 'idle');
+  assert.ok(link.outbox.size > 0, 'events not yet acked by casa');
+  assert.equal((await req('self_update', { force: true })).ok, true);
+  await new Promise((res) => setTimeout(res, 150));
+  assert.ok(!fr.st.calls.some((c) => /^git merge --ff-only/.test(c)), 'the tree has not changed while events are unacked');
+  assert.equal(exits.length, 0);
+  link.outbox.clear();
+  await until(() => exits.length);
+  assert.ok(link.durable.some((f) => f.sid === SID2 && f.e?.k === 'text' && f.e.text === 'Hi there'), 'the reply was queued before the close');
 });
 
 test('self_update: npm ci fails → reset --hard to the old commit, npm ci again, stays up, reports', async () => {

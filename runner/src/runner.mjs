@@ -67,6 +67,23 @@ export function gitEnv(parent) {
 
 export const VERSION = '0.1.0';
 
+/**
+ * A session in one of these is in the middle of a turn: closing it would cut
+ * off a reply the model is writing. An update never does (see selfUpdate).
+ */
+export const MID_TURN = Object.freeze(['starting', 'running', 'waiting']);
+
+/**
+ * The refusal while an update is in flight. casa recognises it (and an older
+ * runner's "updating itself") as RETRYABLE: it holds the message and delivers
+ * it when this runner says hello again.
+ */
+export const UPDATING_ERROR = 'runner_updating: this runner is updating itself; casa will deliver this when it is back';
+export class UpdatingError extends Error { constructor() { super(UPDATING_ERROR); this.code = 'runner_updating'; } }
+
+/** How long an update waits for casa to ack every queued event before the tree changes, and before it exits. */
+export const FLUSH_MS = 10_000;
+
 /** A file name safe to write: no separators, no leading dots, bounded. */
 export function safeName(name) {
   const base = basename(String(name ?? '')).replace(/[^\w.\- ()]+/g, '_').replace(/^\.+/, '').slice(0, 120);
@@ -256,7 +273,7 @@ export class Runner {
 
   newSession({ sid, cwd, mode, model, title, resume, extras, account }) {
     // An update swaps node_modules (and, on Windows, a live claude.exe would lock it).
-    if (this.updating) throw new Error('this runner is updating itself; try again in a minute');
+    if (this.updating) throw new UpdatingError();
     const acct = account && this.book.names.includes(account) ? account : this.c.account;
     // A worker resumed after its account left this machine's config runs on
     // the default — said on its stream, not done quietly.
@@ -405,7 +422,7 @@ export class Runner {
   async handle(op, a) {
     switch (op) {
       case 'start': {
-        if (this.updating) throw new Error('this runner is updating itself; try again in a minute');
+        if (this.updating) throw new UpdatingError();
         if (this.fault) throw new Error(`runner preflight fault: ${this.fault.code} — ${this.fault.detail}`);
         const p = this.c.projects.find((x) => x.name === a.project);
         if (!p) throw new Error(`unknown project ${a.project}`);
@@ -423,6 +440,9 @@ export class Runner {
         return { cwd: p.path, ...(node ? { team: { repo: !!node.repo, branch: node.branch } } : {}) };
       }
       case 'send': {
+        // Not even into a live session: nothing may start a turn while the
+        // tree is about to change. casa holds the message (retryable).
+        if (this.updating) throw new UpdatingError();
         this.refuseWorker(a.sid, 'a message from casa');
         const t = this.teamArg(a);
         let s = this.live(a.sid);
@@ -598,36 +618,55 @@ export class Runner {
   /**
    * casa's Update button (src/update.mjs). Answers at once — refused, or
    * started — and streams the rest as ephemeral `update` frames; an update
-   * takes minutes and casa's request would time out. Refused while anything
-   * is live unless `force`, which ends those sessions just before the tree
-   * changes. On success the process exits EXIT_UPDATED for its supervisor.
+   * takes minutes and casa's request would time out. On success the process
+   * exits EXIT_UPDATED for its supervisor.
+   *
+   * NEVER interrupts a turn. 2026-12-02 03:xx: an update forced "while
+   * sessions looked idle" landed 4 s after Devon wrote, and closing the
+   * session cut off the reply the manager was writing. So, in ONE synchronous
+   * step with no await anywhere in it:
+   *   1. any session mid-turn (MID_TURN)  -> refused, `busy`, force or not;
+   *   2. open idle sessions without force -> refused, `live` (casa offers Update anyway);
+   *   3. otherwise `updating` is set (start/send/resume now answer
+   *      runner_updating, which casa holds and retries) and, with force, the
+   *      idle sessions are closed right there.
+   * Their events are already in the link's outbox; it is drained (acked by
+   * casa) before the tree changes and again before the exit.
    */
   async selfUpdate(a) {
     const up = this.o.updater;
     if (!up) throw new Error('this runner cannot update itself (no updater configured)');
     if (this.updating) throw new Error('an update is already running on this runner');
-    const live = this.liveList();
     const force = a.force === true;
+    // ---- atomic: check, mark, close. No await until `updating` is set. ----
+    const live = this.liveList();
+    const busy = live.filter((l) => MID_TURN.includes(l.status));
+    if (busy.length) {
+      const e = new Error(`busy: ${busy.length} session${busy.length === 1 ? '' : 's'} mid-turn on ${this.c.machine}, try again shortly (an update never interrupts a turn, even with Update anyway)`);
+      e.busy = busy;
+      throw e;
+    }
     if (live.length && !force) return { started: false, refused: 'live', live };
     const id = randomUUID();
     this.updating = id;
+    const send = (f) => { try { this.o.link.send({ type: 'update', id, at: Date.now(), ...f }); } catch { /* casa re-reads the commit at the next hello */ } };
+    const open = [...this.sessions.values()].filter((s) => !s.closed);
+    for (const s of open) s.close('closed');
+    // ---- end of the atomic part ----
+    if (open.length) this.log(`update: closed ${open.length} idle session${open.length === 1 ? '' : 's'} (Update anyway)`);
     let v;
     try { v = await up.check(); } catch (e) {
       this.updating = null;
       throw e instanceof UpdateRefused ? e : new Error(`update check failed: ${e?.message ?? e}`);
     }
     this.code = v;
-    const send = (f) => { try { this.o.link.send({ type: 'update', id, at: Date.now(), ...f }); } catch { /* casa re-reads the commit at the next hello */ } };
+    if (open.length) send({ state: 'running', step: 'stop', text: `Ended ${open.length} idle session${open.length === 1 ? '' : 's'} (Update anyway); none was mid-turn`, from: v.commit });
     const work = async () => {
       const r = await up.apply({
         from: v.commit,
         progress: (p) => send({ state: 'running', ...p, from: v.commit }),
         beforeChange: async () => {
-          if (!force) return;
-          const open = [...this.sessions.values()].filter((s) => !s.closed);
-          if (!open.length) return;
-          send({ state: 'running', step: 'stop', text: `Ending ${open.length} live session${open.length === 1 ? '' : 's'} (Update anyway)`, from: v.commit });
-          for (const s of open) s.close('closed');
+          await this.flush();
           // Their claude processes must be gone before npm replaces node_modules (Windows locks a running .exe).
           const t0 = Date.now();
           while ([...this.sessions.values()].some((s) => !s.closed) && Date.now() - t0 < 15_000) await new Promise((res) => setTimeout(res, 100));
@@ -636,6 +675,7 @@ export class Runner {
       if (r.ok && r.changed) {
         send({ state: 'done', step: 'restart', text: 'Restarting on the new code', from: r.from, to: r.to, commits: r.commits ?? null });
         this.log(`updated ${r.from.slice(0, 7)} -> ${r.to.slice(0, 7)}; exiting ${EXIT_UPDATED} for the supervisor to restart`);
+        await this.flush();
         // Let the frame and the reply leave before the socket closes.
         setTimeout(() => (this.o.exit ?? ((c) => process.exit(c)))(EXIT_UPDATED), this.o.exitDelayMs ?? 1500);
         return;
@@ -649,7 +689,21 @@ export class Runner {
       }
     };
     work().catch((e) => { this.updating = null; send({ state: 'failed', step: 'failed', text: String(e?.message ?? e), error: String(e?.message ?? e), from: v.commit, to: v.commit }); });
-    return { started: true, id, from: v.commit, short: v.short, ended: force ? live.length : 0 };
+    return { started: true, id, from: v.commit, short: v.short, ended: open.length };
+  }
+
+  /**
+   * Wait (bounded) until casa has acked every durable frame: the events of
+   * the sessions just closed, and anything else in the outbox. An exit with
+   * frames still queued would lose them (the outbox lives in this process).
+   */
+  async flush(ms = this.o.flushMs ?? FLUSH_MS) {
+    const box = this.o.link.outbox;
+    if (!box || !box.size) return true;
+    const t0 = Date.now();
+    while (box.size && Date.now() - t0 < ms) await new Promise((r) => setTimeout(r, 25));
+    if (box.size) this.log(`update: ${box.size} event${box.size === 1 ? '' : 's'} still unacked by casa after ${ms} ms`);
+    return !box.size;
   }
 
   /** Fresh evidence every time: the registry, and the transcript's own mtime. */
