@@ -47,6 +47,32 @@ struct ComposerPageState: Equatable {
     }
 }
 
+/// The page's answer to one native send: `{ type: "sent", id, ok }`.
+struct ComposerSendResult: Equatable {
+    let id: String
+    let ok: Bool
+
+    static func parse(_ body: Any) -> ComposerSendResult? {
+        guard let d = body as? [String: Any], d["type"] as? String == "sent",
+              let id = d["id"] as? String, !id.isEmpty else { return nil }
+        return ComposerSendResult(id: id, ok: d["ok"] as? Bool ?? false)
+    }
+}
+
+/// A value as a JavaScript literal (JSON is one), for evaluateJavaScript.
+///
+/// NOT callAsyncJavaScript: its Swift signature lives in the libswiftWebKit
+/// overlay, which an iOS 18 runtime does not have, and the app then dies in
+/// dyld at launch ("Library not loaded: libswiftWebKit.dylib"; CI run
+/// 46874295223). evaluateJavaScript(_:completionHandler:) is plain Objective-C.
+func jsLiteral(_ value: Any) -> String? {
+    guard JSONSerialization.isValidJSONObject([value]),
+          let data = try? JSONSerialization.data(withJSONObject: [value]),
+          let array = String(data: data, encoding: .utf8) else { return nil }
+    // Unwrap the one-element array: fragments are not valid top-level JSON objects for the serializer.
+    return String(array.dropFirst().dropLast())
+}
+
 /// The shell's drafts, one per chat, kept across launches (UserDefaults) — text only.
 struct DraftBook: Codable, Equatable {
     struct Entry: Codable, Equatable {

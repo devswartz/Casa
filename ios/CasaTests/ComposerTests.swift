@@ -38,6 +38,21 @@ final class ComposerTests: XCTestCase {
         XCTAssertEqual(s?.maxImages, 6)
     }
 
+    func testSendResultParses() {
+        XCTAssertEqual(ComposerSendResult.parse(["type": "sent", "id": "a", "ok": true] as [String: Any]),
+                       ComposerSendResult(id: "a", ok: true))
+        XCTAssertEqual(ComposerSendResult.parse(["type": "sent", "id": "a"] as [String: Any])?.ok, false, "no ok is a failure")
+        XCTAssertNil(ComposerSendResult.parse(["type": "state", "open": false] as [String: Any]))
+        XCTAssertNil(ComposerSendResult.parse(["type": "sent"] as [String: Any]))
+    }
+
+    func testJSLiteralIsValidJSONForAnyText() throws {
+        let lit = try XCTUnwrap(jsLiteral(["key": "s1", "text": "quote \" back\\slash </script> \u{2028} 👍"]))
+        let back = try JSONSerialization.jsonObject(with: Data(lit.utf8)) as? [String: String]
+        XCTAssertEqual(back?["text"], "quote \" back\\slash </script> \u{2028} 👍")
+        XCTAssertEqual(jsLiteral("plain"), "\"plain\"")
+    }
+
     // MARK: drafts
 
     func testDraftsArePerChatAndBlankForgets() {

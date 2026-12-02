@@ -131,10 +131,8 @@ final class ComposerModel: ObservableObject {
 
     /// The page mirrors the draft (its slash menu, its own copy for a browser).
     private func tellPage() {
-        guard page.open else { return }
-        web?.callAsyncJavaScript(
-            "if (window.casaComposer) window.casaComposer.input({ key, text });",
-            arguments: ["key": page.key, "text": text], in: nil, in: .page, completionHandler: nil)
+        guard page.open, let arg = jsLiteral(["key": page.key, "text": text]) else { return }
+        web?.evaluateJavaScript("window.casaComposer && window.casaComposer.input(\(arg)); true")
     }
 
     // MARK: photos
@@ -194,39 +192,62 @@ final class ComposerModel: ObservableObject {
      * (window.casaComposer.send), which shows a banner on failure; and on
      * failure the text and photos come back, with anything typed since kept.
      */
+    private struct PendingSend {
+        let key: String
+        let text: String
+        let images: [ComposerImage]
+    }
+    private var pendingSends: [String: PendingSend] = [:]
+
     func send() {
         guard page.open, page.enabled, !sending, hasContent, let web else { return }
         stopDictation()
-        let key = page.key
-        let sentText = text
-        let sentImages = images
+        let id = UUID().uuidString
+        let sent = PendingSend(key: page.key, text: text, images: images)
         setText("", cursor: 0)
         images = []
         saveDraft()
         inFlight = true
+        pendingSends[id] = sent
         let payload: [String: Any] = [
-            "key": key,
-            "text": sentText,
-            "images": sentImages.map { ["mime": "image/jpeg", "data": $0.jpeg.base64EncodedString()] },
+            "key": sent.key,
+            "text": sent.text,
+            "images": sent.images.map { ["mime": "image/jpeg", "data": $0.jpeg.base64EncodedString()] },
         ]
-        web.callAsyncJavaScript(
-            "return window.casaComposer ? await window.casaComposer.send(p) : false;",
-            arguments: ["p": payload], in: nil, in: .page
-        ) { [weak self] result in
-            guard let self else { return }
-            self.inFlight = false
-            let ok = (try? result.get()) as? Bool ?? false
-            guard !ok else { return }
-            if self.page.key == key {
-                self.setText(DraftBook.restore(sent: sentText, typedSince: self.text), cursor: nil)
-                self.images = sentImages + self.images
-                self.saveDraft()
-            } else {
-                self.book.set(DraftBook.restore(sent: sentText, typedSince: self.book.text(for: key)), for: key)
-                self.book.save(self.defaults)
-                self.imagesByKey[key] = sentImages + (self.imagesByKey[key] ?? [])
-            }
+        guard let arg = jsLiteral(payload) else { finishSend(.init(id: id, ok: false)); return }
+        // The page's promise answers through the message handler (ComposerSendResult).
+        let js = """
+        (function () {
+          var h = window.webkit.messageHandlers.casaComposer;
+          var done = function (ok) { h.postMessage({ type: 'sent', id: '\(id)', ok: ok === true }); };
+          Promise.resolve(window.casaComposer ? window.casaComposer.send(\(arg)) : false).then(done, function () { done(false); });
+        })(); true
+        """
+        web.evaluateJavaScript(js) { [weak self] _, error in
+            if error != nil { self?.finishSend(.init(id: id, ok: false)) }
         }
+    }
+
+    /// The page's answer. On failure the text and photos come back, with anything typed since kept below.
+    func finishSend(_ result: ComposerSendResult) {
+        guard let sent = pendingSends.removeValue(forKey: result.id) else { return }
+        inFlight = !pendingSends.isEmpty
+        guard !result.ok else { return }
+        if page.open && page.key == sent.key {
+            setText(DraftBook.restore(sent: sent.text, typedSince: text), cursor: nil)
+            images = sent.images + images
+            saveDraft()
+        } else {
+            book.set(DraftBook.restore(sent: sent.text, typedSince: book.text(for: sent.key)), for: sent.key)
+            book.save(defaults)
+            imagesByKey[sent.key] = sent.images + (imagesByKey[sent.key] ?? [])
+        }
+    }
+
+    /// The page went away (a reload) with sends unanswered: give them back rather than lose them.
+    func pageReplaced() {
+        for id in Array(pendingSends.keys) { finishSend(.init(id: id, ok: false)) }
+        apply(.closed)
     }
 
     func interrupt() {

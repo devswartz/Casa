@@ -136,7 +136,7 @@ struct WebShellView: UIViewRepresentable {
         /// A new document (a reload after a deploy, a navigation) has no chat
         /// open until it says so. The drafts stay; only the bar goes.
         func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
-            composer.apply(.closed)
+            composer.pageReplaced()
         }
 
         /// Hands the APNs token to the web layer, which owns the session and
@@ -176,9 +176,9 @@ struct WebShellView: UIViewRepresentable {
                 // well-formed state leaves the bar as it was.
                 let host = message.frameInfo.securityOrigin.host
                 guard message.frameInfo.isMainFrame,
-                      host == URL(string: casaOrigin)?.host || host == "demo.devswartz.com",
-                      let state = ComposerPageState.parse(message.body) else { return }
-                composer.apply(state)
+                      host == URL(string: casaOrigin)?.host || host == "demo.devswartz.com" else { return }
+                if let result = ComposerSendResult.parse(message.body) { composer.finishSend(result); return }
+                if let state = ComposerPageState.parse(message.body) { composer.apply(state) }
                 return
             }
             guard let body = message.body as? [String: Any],
