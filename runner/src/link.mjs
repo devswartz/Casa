@@ -111,8 +111,15 @@ export class Link extends EventEmitter {
       this.lastClose = { code, reason: String(reason ?? '') };
       this.emit('down', this.lastClose);
       if (this.stopped) return;
+      // casa keeps a live first instance and refuses a second (src/claude.ts
+      // attachRunner): this process is the duplicate. Retry rarely, so the
+      // working one is left alone and the fault stays visible on casa's page.
+      if (code === 4009) {
+        this.lastError = 'another instance of this runner is already connected to casa; this one is a duplicate (retrying every 5 min)';
+        this.backoff = 300_000;
+      }
       const wait = this.backoff;
-      this.backoff = Math.min(this.backoff * 2, 60_000);
+      this.backoff = code === 4009 ? 300_000 : Math.min(this.backoff * 2, 60_000);
       setTimeout(() => this.connect(), wait); // NOT unref: this timer is what keeps the process alive while the link is down
     });
     ws.on('error', (e) => { this.lastError = String(e?.message ?? e); });

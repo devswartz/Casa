@@ -65,3 +65,10 @@ test('windows scripts never read a task action property that may not exist (stri
     assert.match(src, /function Get-ActionText\(\$a\)[^]*PSObject\.Properties\[\$_\]/, `${name} has the safe reader`);
   }
 });
+
+test('link: a 4009 close (casa says another instance is connected) backs off for 5 minutes, not 1 s', async () => {
+  const { readFileSync } = await import('node:fs');
+  const src = readFileSync(new URL('../src/link.mjs', import.meta.url), 'utf8');
+  assert.match(src, /code === 4009[^]*this\.backoff = 300_000/);
+  assert.match(src, /this\.backoff = code === 4009 \? 300_000 :/);
+});

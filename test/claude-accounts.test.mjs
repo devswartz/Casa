@@ -90,6 +90,9 @@ test('hello: accounts within the configured set are accepted; a stray account or
   // work's reading rode the hello summary: casa has it at once.
   assert.equal(h.hub.usage.get('work').windows.seven_day.utilization, 0.3);
   r.ws.close();
+  // casa keeps a live first instance and probes before letting a second one in;
+  // a closed one is gone once casa has seen the close.
+  await until(() => !h.hub.runners.get('ct105'));
 
   const stray = await fakeRunner(h.url, { accounts: summary({ accounts: [...summary().accounts, { name: 'other', default: false, token: 'ok', usage: null, checked: false, fault: null }] }) });
   const rej = stray.got.find((f) => f.type === 'reject');

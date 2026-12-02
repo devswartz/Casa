@@ -560,8 +560,15 @@ export class UpdateUnavailableError extends Error {}
 /** An update with no word from the runner for this long is shown as failed. */
 export const UPDATE_SILENT_MS = 20 * 60_000;
 
+/** A runner connection heard from this recently is alive; a second one under its id is a duplicate. */
+export const DUPLICATE_MS = 60_000;
+/** How long the old connection gets to answer a ping before a newcomer replaces it. */
+export const DUPLICATE_PROBE_MS = 3_000;
+
 interface RunnerConn {
   entry: RunnerEntry; ws: WS; hello: RunnerHello | null; since: number; ip: string;
+  /** Last time anything arrived on this socket (a frame, a ping or a pong): both sides ping every 25 s. */
+  heard: number;
   calls: Map<string, { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>;
 }
 
@@ -608,7 +615,7 @@ export class ClaudeHub {
   constructor(
     readonly store: ClaudeStore,
     readonly entries: RunnerEntry[],
-    readonly deps: { push: Push | null; audit: Audit | null; log: (m: string) => void; signingSecret: string; urlTtlSec?: number; tz?: string; defaultMode?: string; handoff?: Partial<HandoffTimeouts>; build?: BuildInfo },
+    readonly deps: { push: Push | null; audit: Audit | null; log: (m: string) => void; signingSecret: string; urlTtlSec?: number; tz?: string; defaultMode?: string; handoff?: Partial<HandoffTimeouts>; build?: BuildInfo; duplicateProbeMs?: number },
   ) {
     this.useStore = new UsageStore(store.db);
     this.use = new UsageService(this.useStore, {
@@ -660,14 +667,52 @@ export class ClaudeHub {
 
   attachRunner(ws: WS, entry: RunnerEntry, ip: string): void {
     const prev = this.runners.get(entry.id);
+    // Two processes with one runner's secret (2026-12-01: an old launcher loop
+    // on the Work PC kept a second runner alive after the switch to the
+    // supervisor) used to replace each other every second, and every session
+    // went "lost" in between. So before a newcomer replaces a connection that
+    // was heard from recently, the old one is PINGED: a pong within
+    // DUPLICATE_PROBE_MS means it is alive and the newcomer is the duplicate
+    // (refused with 4009, visibly); silence means it is a dead socket and the
+    // newcomer takes over as before. The newcomer's frames are held meanwhile.
+    if (prev && Date.now() - prev.heard < DUPLICATE_MS && prev.ws.readyState === 1) {
+      const held: unknown[] = [];
+      const hold = (buf: unknown) => { held.push(buf); };
+      ws.on('message', hold);
+      const t0 = Date.now();
+      try { prev.ws.ping(); } catch { /* closing */ }
+      setTimeout(() => {
+        ws.off('message', hold);
+        if (ws.readyState !== 1) return;                       // the newcomer left meanwhile
+        const alive = this.runners.get(entry.id) === prev && prev.heard >= t0 && prev.ws.readyState === 1;
+        if (alive) {
+          this.noteRejected(entry.id, `a second instance of runner ${entry.id} tried to connect while the first is alive (from ${ip}); something on that machine is starting two runners`, ip);
+          try { ws.close(4009, 'another instance of this runner is connected'); } catch { /* gone */ }
+          return;
+        }
+        this.acceptRunner(ws, entry, ip, held);
+      }, this.deps.duplicateProbeMs ?? DUPLICATE_PROBE_MS).unref?.();
+      return;
+    }
+    this.acceptRunner(ws, entry, ip, []);
+  }
+
+  private acceptRunner(ws: WS, entry: RunnerEntry, ip: string, held: unknown[]): void {
+    const prev = this.runners.get(entry.id);
     if (prev) { try { prev.ws.close(4000, 'replaced by a newer connection'); } catch { /* gone */ } }
-    const conn: RunnerConn = { entry, ws, hello: null, since: Date.now(), ip, calls: new Map() };
+    const conn: RunnerConn = { entry, ws, hello: null, since: Date.now(), ip, calls: new Map(), heard: Date.now() };
     this.runners.set(entry.id, conn);
-    ws.on('message', (buf) => {
+    const heard = () => { conn.heard = Date.now(); };
+    ws.on('ping', heard);
+    ws.on('pong', heard);
+    const onMessage = (buf: unknown) => {
+      heard();
       let f: any;
       try { f = JSON.parse(String(buf)); } catch { return; }
       try { this.onRunnerFrame(conn, f); } catch (e) { this.deps.log(`claude: bad frame from ${entry.id}: ${(e as Error).message}`); }
-    });
+    };
+    ws.on('message', onMessage);
+    for (const buf of held) onMessage(buf);
     const gone = () => {
       if (this.runners.get(entry.id) !== conn) return;
       this.runners.delete(entry.id);
