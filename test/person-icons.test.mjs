@@ -398,9 +398,18 @@ test('chooser: every icon, the current one picked, filters by search and categor
 
 test('overlap: people at the same spot fan out side by side; loners stay put', () => {
   const f = MI.fanOffsets([{ key: 'a', x: 100, y: 100 }, { key: 'b', x: 104, y: 98 }, { key: 'c', x: 400, y: 100 }, { key: 'd', x: 102, y: 101 }]);
-  assert.equal(f.get('c'), 0);
-  assert.deepEqual([f.get('a'), f.get('b'), f.get('d')], [-26, 0, 26]);
+  assert.deepEqual(f.get('c'), { dx: 0, n: 1 });
+  assert.deepEqual(['a', 'b', 'd'].map((k) => f.get(k)), [{ dx: -36, n: 3 }, { dx: 0, n: 3 }, { dx: 36, n: 3 }]);
   const two = MI.fanOffsets([{ key: 'a', x: 0, y: 0 }, { key: 'b', x: 0, y: 0 }]);
-  assert.deepEqual([two.get('a'), two.get('b')], [-13, 13]);
+  assert.deepEqual([two.get('a').dx, two.get('b').dx], [-18, 18]);
   assert.equal(MI.fanOffsets([]).size, 0);
+});
+
+test('a fanned pin carries the short age, so side-by-side cuffs do not collide', () => {
+  assert.deepEqual(['now', '4 min ago', '5h ago', 'Yesterday', '3 days ago'].map(MI.shortAgo), ['now', '4m', '5h', '1d', '3d']);
+  const st = { people: [], now: T0 };
+  const p = P({ icon: FOX, last_ms: T0 - 4 * MIN });
+  assert.ok(MV.pinHtml(p, '200 85%', 'V', T0, st).includes('>4 min ago<'));
+  const tight = MV.pinHtml(p, '200 85%', 'V', T0, st, true);
+  assert.ok(tight.includes('>4m<') && tight.includes('title="4 min ago"'), tight);
 });

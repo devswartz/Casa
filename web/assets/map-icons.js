@@ -47,9 +47,10 @@ export function filterIcons(icons, q, cat) {
  * out side by side, centred on the group, so a household at Home shows every
  * face instead of one pin on top of the rest. Greedy and order-stable (the
  * order is the list's), so the same people at the same spot always land in
- * the same slots. Returns key → horizontal pixel offset; 0 for a loner.
+ * the same slots. Returns key → { dx: horizontal pixel offset, n: how many
+ * share the spot } — `n === 1` is a loner, drawn exactly where it is.
  */
-export function fanOffsets(points, radius = 28, spacing = 26) {
+export function fanOffsets(points, radius = 34, spacing = 36) {
   const out = new Map();
   const groups = [];
   for (const pt of points || []) {
@@ -58,9 +59,21 @@ export function fanOffsets(points, radius = 28, spacing = 26) {
   }
   for (const g of groups) {
     const n = g.keys.length;
-    g.keys.forEach((k, i) => out.set(k, n > 1 ? Math.round((i - (n - 1) / 2) * spacing) : 0));
+    g.keys.forEach((k, i) => out.set(k, { dx: n > 1 ? Math.round((i - (n - 1) / 2) * spacing) : 0, n }));
   }
   return out;
+}
+
+/**
+ * The age, short enough for a fanned-out pin: "4 min ago" → "4m", "5h ago" →
+ * "5h", "Yesterday" → "1d", "3 days ago" → "3d". "now" stays "now".
+ */
+export function shortAgo(s) {
+  const t = String(s || '');
+  if (t === 'Yesterday') return '1d';
+  const m = /^(\d+)\s*(min|h|days?)\b/.exec(t);
+  if (!m) return t;
+  return `${m[1]}${m[2] === 'min' ? 'm' : m[2] === 'h' ? 'h' : 'd'}`;
 }
 
 /**

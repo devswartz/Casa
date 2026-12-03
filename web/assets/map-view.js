@@ -46,7 +46,7 @@ import { esc, statsHtml } from './parts.js?v=29';
 /* The line itself: loose readings dropped, split at silences, thinned and
    curved. Pure arithmetic, kept in its own module so it is testable alone. */
 import { GAP_MS, goodFixes, routeLine } from './route-line.js?v=29';
-import { emojiOf, fanOffsets, filterIcons, glyphHtml, iconSheetHtml, previewHtml, ringHue } from './map-icons.js?v=29';
+import { emojiOf, fanOffsets, filterIcons, glyphHtml, iconSheetHtml, previewHtml, ringHue, shortAgo } from './map-icons.js?v=29';
 
 /* One hue per person, so the dot on the map and the row in the dock are
    plainly the same object. Red and amber are left out on purpose: in this app
@@ -1093,18 +1093,21 @@ export function dockListHtml(st) {
  * coordinate it is claiming, and no pin on this map can be read as current
  * without saying how old it is.
  */
-export function pinHtml(p, hue, initials, now, st) {
+export function pinHtml(p, hue, initials, now, st, tight = false) {
   const hollow = isRecent(p) ? ''
     : ';background:transparent;opacity:.66;color:hsl(var(--h) 74%);box-shadow:inset 0 0 0 2px hsl(var(--h) 52%)';
   const cls = ['people-mk', isPet(p) ? 'pet' : '', st.asking === p.key ? 'asking' : '',
     st.key === p.key ? 'sel' : '', emojiOf(p) ? 'emo' : '', isRecent(p) ? '' : 'old'].filter(Boolean).join(' ');
-  const age = num(p.last_ms) == null ? '' : ago(now - Number(p.last_ms));
+  const long = num(p.last_ms) == null ? '' : ago(now - Number(p.last_ms));
+  /* Fanned out beside somebody at the same spot (`tight`), the age is the
+     short form so two cuffs side by side do not run into each other. */
+  const age = tight ? shortAgo(long) : long;
   /* Moving at driving speed: the speed rides in the cuff beside the age, so
      the pin itself says "on the road" without opening the card. */
   const mps = age ? liveSpeedMps(p, now) : null;
   const cuff = mps == null ? age : `${peopleMph(mps)} · ${age}`;
   return `<i class="${cls}" style="--h:${esc(hue)}${hollow}">${glyphHtml(p, initials)}</i>`
-    + (cuff ? `<s class="map-cuff${mps == null ? '' : ' go'}">${esc(cuff)}</s>` : '');
+    + (cuff ? `<s class="map-cuff${mps == null ? '' : ' go'}" title="${esc(long)}">${esc(cuff)}</s>` : '');
 }
 
 /** The person card's own actions. Two words of button, at most. */
@@ -2047,8 +2050,9 @@ export function createMapTab(deps) {
     const fan = offsetsFor(people);
     for (const p of people) {
       want.add(p.key);
-      const html = pinHtml(p, hues.get(p.key) || HUES[0], ini.get(p.key) || '?', st.now, st);
-      const dx = fan.get(p.key) || 0;
+      const f = fan.get(p.key) || { dx: 0, n: 1 };
+      const dx = f.dx;
+      const html = pinHtml(p, hues.get(p.key) || HUES[0], ini.get(p.key) || '?', st.now, st, f.n > 1);
       let m = st.marks.get(p.key);
       if (!m) {
         m = L.marker([p.lat, p.lon], { icon: divIcon(L, html, dx), keyboard: false, zIndexOffset: 600 });
