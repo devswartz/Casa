@@ -318,12 +318,20 @@ test('settings page: every toggle starts off, "You" is listed last, problems are
   assert.doesNotMatch(h, /Last delivery failed|Dry run|no phone registered/);
 });
 
-test('the web app wires the page: a More link on the people surface, a view, and the push deep links', () => {
+test('the web app wires the page inside the Map tab: bell + Places row, #map/alerts, no More link, old deep links kept', () => {
   const app = readFileSync(join(here, '..', 'web', 'assets', 'app.js'), 'utf8');
-  assert.match(app, /\['alerts', 'Place alerts', 'notifications', 'people'/);
-  assert.match(app, /else if \(view === 'alerts'\) renderAlerts\(\)/);
-  assert.match(app, /\/\^\\\/\(claude\|map\|alerts\)/);
+  const map = readFileSync(join(here, '..', 'web', 'assets', 'map-view.js'), 'utf8');
+  assert.doesNotMatch(app, /\['alerts', 'Place alerts'/, 'the More link is gone');
+  assert.doesNotMatch(app, /UNDER_MORE = new Set\(\[[^\]]*'alerts'/);
+  assert.match(app, /if \(route === 'alerts'\) \{ route = 'map\/alerts'/, '#alerts and casa://alerts redirect into the Map tab');
+  assert.match(app, /panel === 'alerts'\) renderAlerts\(\)/);
+  assert.match(app, /\/\^\\\/\(claude\|map\|alerts\)/, 'a path deep link still lands');
+  assert.equal((map.match(/data-map-alerts="1"/g) || []).length, 2, 'the bell and the Places-sheet row');
+  assert.match(map, /go\('map\/alerts'\)/);
   assert.match(readFileSync(join(here, '..', 'web', 'index.html'), 'utf8'), /id="view-alerts"/);
+  // Nothing but the people surface is needed: the Map tab is gated by it, and so is the API.
+  assert.match(app, /k === 'map' && allowed\.has\('people'\)/);
+  assert.equal(readFileSync(join(here, '..', 'src', 'place-alerts-routes.ts'), 'utf8').includes("'apps'"), false);
 });
 
 test('store: prefs and quiet hours round-trip; all-off deletes the row; the engine uses the stored quiet hours', async () => {

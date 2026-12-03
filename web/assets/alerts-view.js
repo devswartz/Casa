@@ -1,5 +1,5 @@
 /*
- * More → Place alerts: arrival/departure pushes for saved places.
+ * Map → Place alerts: arrival/departure pushes for saved places.
  *
  * Pure HTML from GET /api/v1/place-alerts (src/place-alerts-routes.ts); the
  * wiring is renderAlerts() in app.js. Everything here is the signed-in

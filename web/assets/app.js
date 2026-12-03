@@ -1510,7 +1510,7 @@ const MAP = createMapTab({
   banner,
   confirmSheet,
   me: () => S.me,
-  visible: () => S.view === 'map' && !document.hidden,
+  visible: () => S.view === 'map' && S.route !== 'map/alerts' && !document.hidden,
   go: (route) => { location.hash = route; },
   onDenied: () => { renderTabs(); if (S.view === 'map') show_('home'); },
 });
@@ -3118,7 +3118,7 @@ async function renderHandoffDoc(hid) {
 }
 
 /* ---------------------------------------------------------- place alerts --
- * More → Place alerts. The signed-in person's own arrival/departure push
+ * Map → Place alerts (the bell on the map, or a row in its Places sheet). The signed-in person's own arrival/departure push
  * settings; see web/assets/alerts-view.js and src/place-alerts-routes.ts.
  * A toggle writes immediately and repaints from the server's answer, so the
  * page never shows a setting the server did not store. */
@@ -3133,7 +3133,7 @@ async function renderAlerts() {
     return d;
   };
   el.onclick = async (ev) => {
-    if (ev.target.closest('[data-back]')) { history.back(); return; }
+    if (ev.target.closest('[data-back]')) { show_('map'); return; }
     if (ev.target.closest('[data-ptest]')) {
       const d = await send('/api/v1/place-alerts/test', 'POST', {});
       if (!d) return;
@@ -3167,7 +3167,7 @@ async function renderAlerts() {
   };
   paint();
   try { ALERTS.data = await apiJson('/api/v1/place-alerts'); } catch (err) { ALERTS.data = { error: err.message }; }
-  if (S.view === 'alerts') paint();
+  if (S.route === 'map/alerts') paint();
 }
 
 /* ----------------------------------------------------------------- shell */
@@ -3180,12 +3180,12 @@ async function renderAlerts() {
 // opens the section this device used last.
 const TABS = [['home', 'Home', 'home'], ['map', 'Map', 'place'], ['media', 'Media', 'headphones'], ['lab', 'Lab', 'monitoring'],
               ['apps', 'More', 'grid_view'], ['claude', 'Claude', 'terminal']];
-const UNDER_MORE = new Set(['apps', 'cameras', 'money', 'alerts']);
+const UNDER_MORE = new Set(['apps', 'cameras', 'money']);
 const UNDER_MEDIA = new Set(['media', 'books', 'movies']);
 const MORE_LINKS = [['cameras', 'Cameras', 'videocam', 'cameras', 'Live, clips and timeline'],
-                    ['money', 'Money', 'account_balance_wallet', 'finance', 'Balances and spending'],
-                    // Arrival/departure pushes; the people surface, like the Map.
-                    ['alerts', 'Place alerts', 'notifications', 'people', 'When someone arrives or leaves']];
+                    ['money', 'Money', 'account_balance_wallet', 'finance', 'Balances and spending']];
+// Place alerts (Devon, 2026-12-03) live inside the Map tab: #map/alerts, opened
+// from the bell on the map. The old #alerts and casa://alerts land there too.
 
 function renderTabs() {
   const allowed = new Set((S.me.surfaces || []).map((s) => s.name));
@@ -3211,16 +3211,19 @@ function show_(route, push = true) {
   // the phone's back gesture leaves a detail page the way you would expect.
   // #media is not a screen: it is whichever section this device used last.
   if (String(route).split('/')[0] === 'media') { route = mediaSection(); push = true; }
+  if (route === 'alerts') { route = 'map/alerts'; push = true; }
   const [view, sub] = String(route).split('/');
+  // Map → Place alerts is a screen of its own inside the Map tab.
+  const panel = view === 'map' && sub === 'alerts' ? 'alerts' : view;
   S.route = route;
   S.view = view;
   // Deep links: the native shell turns casa://camera/front_door into a path,
   // and a plain #lab has to work too.
   if (push && location.hash.slice(1) !== route) history.replaceState({}, '', '#' + route);
-  if (!$('view-' + view)) { S.view = 'home'; S.route = 'home'; return show_('home', push); }
-  for (const s of document.querySelectorAll('.view')) s.classList.toggle('on', s.id === 'view-' + view);
+  if (!$('view-' + panel)) { S.view = 'home'; S.route = 'home'; return show_('home', push); }
+  for (const s of document.querySelectorAll('.view')) s.classList.toggle('on', s.id === 'view-' + panel);
   // Lab turns the photograph off — see the lab block in styles.css.
-  document.body.dataset.view = view;
+  document.body.dataset.view = panel;
   renderTabs();
   if (view !== 'home' || !sub) { clearInterval(THING.timer); THING.id = null; THING.data = null; THING.sel = []; }
   if (view === 'home') { if (sub) renderThing(sub); else renderHome(); }
@@ -3230,7 +3233,7 @@ function show_(route, push = true) {
   else if (view === 'movies') MOVIES.show(route);
   else if (view === 'books') BOOKS.show(route);
   else if (view === 'apps') renderApps(sub || null);
-  else if (view === 'alerts') renderAlerts();
+  else if (panel === 'alerts') renderAlerts();
   else if (view === 'map') MAP.show(sub || null);
   else if (view === 'claude') renderClaude(route);
   if (view !== 'claude') { closeSheets(); document.body.classList.remove('csess'); if (CL.follow) { CL.follow.stop(); CL.follow = null; } if (CL.sid || CL.route) { CL.sid = null; CL.route = null; claudeFocus(); } nativeComposerSync(); }
@@ -3239,7 +3242,7 @@ function show_(route, push = true) {
   if (view !== 'movies') { MOVIES.closePlayer(); MOVIES.hide(); }
   if (view !== 'books') BOOKS.hide();
   mediaChrome(view);
-  if (view !== 'map') MAP.hide();
+  if (panel !== 'map') MAP.hide();
 }
 
 /**

@@ -921,6 +921,8 @@ export function mapShellHtml() {
       <div id="map-follow" class="map-follow" hidden></div>
     </div>
     <div class="map-acts">
+      <button class="people-mapbtn" data-map-alerts="1" type="button"
+        aria-label="Place alerts">${svg('notifications')}</button>
       <button id="map-layer" class="people-mapbtn" data-map-layer="1" type="button"
         aria-label="Switch to satellite view" aria-pressed="false">${LAYERS_SVG}</button>
       <button class="people-mapbtn" data-map-fit="1" type="button"
@@ -1372,6 +1374,10 @@ export function placesSheetHtml(st) {
   return `<div class="people-card-sheet map-set">
     <h3>Places</h3>
     ${rows ? `<ul class="map-places-list">${rows}</ul>` : '<p class="empty">No places yet.</p>'}
+    <ul class="map-places-list"><li><button class="map-plrow" data-map-alerts="1" type="button">
+      <span class="people-plg">${svg('notifications')}</span>
+      <b>Place alerts</b>
+      <span class="people-go">${svg('chevron_right')}</span></button></li></ul>
     ${st.meHasFix ? `<div class="pacts">
       <button class="pact" data-map-here="1" type="button">${svg('place')}
         <span><b>Save where I am</b></span></button></div>` : ''}
@@ -2504,6 +2510,7 @@ export function createMapTab(deps) {
         return;
       }
 
+      if (ev.target.closest('[data-map-alerts]')) { closeSheets(); go('map/alerts'); return; }
       if (ev.target.closest('[data-map-layer]')) { setBase((st.base || readBase()) === 'sat' ? 'map' : 'sat'); return; }
       if (ev.target.closest('[data-map-fit]')) { st.fitFor = null; syncMap(); return; }
       if (ev.target.closest('[data-map-raise]')) { st.detent = 'rest'; paint(); return; }
