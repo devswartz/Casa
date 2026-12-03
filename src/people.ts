@@ -162,6 +162,8 @@ export interface TrackPoint {
   lat: number;
   lon: number;
   accuracy: number | null;
+  /** The phone's own reading in m/s (CoreLocation), or null: absent on the HA path, negative = invalid. */
+  speed?: number | null;
 }
 
 export interface PersonLive {
@@ -180,6 +182,16 @@ export interface PersonLive {
   battery_state: string | null;
   geocode: string | null;
   last_ms: number | null;
+  /**
+   * How fast this person is moving right now, in m/s, or null.
+   *
+   * Null is the answer whenever the data cannot support a number: the newest
+   * fix is old, the phone reported no usable speed and two fixes cannot be
+   * trusted to derive one, or the figure is not physically plausible. It is
+   * NEVER 0 as a stand-in for "unknown". `speed_src` says where it came from.
+   */
+  speed_mps: number | null;
+  speed_src: 'reported' | 'derived' | null;
   stale: boolean;
   /**
    * True when the open row is really a SILENCE rather than a whereabouts: the
@@ -371,6 +383,67 @@ export function haversineM(aLat: number, aLon: number, bLat: number, bLon: numbe
   const s = Math.sin(dLat / 2) ** 2
     + Math.cos(rad(aLat)) * Math.cos(rad(bLat)) * Math.sin(dLon / 2) ** 2;
   return 2 * R_EARTH_M * Math.asin(Math.min(1, Math.sqrt(s)));
+}
+
+/* ----------------------------------------------------------------- speed --- */
+
+/** Faster than this is not a person in a car; ~250 mph. Rejects teleports and bad speed fields. */
+export const MAX_PLAUSIBLE_MPS = 112;
+/** A live speed needs a fix this fresh; older and the person may have stopped. */
+export const SPEED_FRESH_MS = 150_000;
+/** Two fixes closer in time than this say nothing about speed (GPS jitter / 100 ms apart). */
+export const SPEED_MIN_DT_MS = 4_000;
+/** ...and further apart than this are a guess, not a measurement. */
+export const SPEED_MAX_DT_MS = 120_000;
+
+export interface SpeedFix {
+  ts: number; lat: number; lon: number;
+  accuracy?: number | null; speed?: number | null;
+}
+
+/**
+ * SPEED BETWEEN TWO FIXES in m/s, or null when the pair cannot support one.
+ *
+ * Refused: out of order, too close or too far apart in time, a displacement
+ * inside the fixes' own error radii (that is jitter, and dividing it by a few
+ * seconds invents a drive), or a result no vehicle reaches.
+ */
+export function pairSpeedMps(a: SpeedFix, b: SpeedFix): number | null {
+  const dt = b.ts - a.ts;
+  if (!(dt >= SPEED_MIN_DT_MS && dt <= SPEED_MAX_DT_MS)) return null;
+  const m = haversineM(a.lat, a.lon, b.lat, b.lon);
+  const acc = (f: SpeedFix) => (typeof f.accuracy === 'number' && Number.isFinite(f.accuracy) && f.accuracy > 0 ? f.accuracy : 0);
+  if (m <= acc(a) + acc(b)) return null;
+  const v = m / (dt / 1000);
+  return v <= MAX_PLAUSIBLE_MPS ? v : null;
+}
+
+/** The phone's own speed, or null: absent, negative (CoreLocation's "invalid"), NaN or implausible. */
+export function reportedSpeedMps(f: { speed?: number | null }): number | null {
+  const v = f.speed;
+  if (typeof v !== 'number' || !Number.isFinite(v) || v < 0 || v > MAX_PLAUSIBLE_MPS) return null;
+  return v;
+}
+
+/**
+ * HOW FAST SOMEONE IS MOVING NOW. `fixes` newest first.
+ *
+ * Reported speed (Doppler, from the phone) wins when the newest fix carries
+ * it. Otherwise it is derived from the newest fix and the nearest older one
+ * that forms a trustworthy pair; an older fix that produces an implausible
+ * jump is skipped as an outlier, up to two of them. A newest fix older than
+ * SPEED_FRESH_MS yields null whatever it says: the person may have stopped.
+ */
+export function liveSpeed(fixes: SpeedFix[], now: number): { mps: number; src: 'reported' | 'derived' } | null {
+  const cur = fixes[0];
+  if (!cur || cur.ts > now + FUTURE_TOLERANCE_MS || now - cur.ts > SPEED_FRESH_MS) return null;
+  const rep = reportedSpeedMps(cur);
+  if (rep !== null) return { mps: rep, src: 'reported' };
+  for (const older of fixes.slice(1, 4)) {
+    const v = pairSpeedMps(older, cur);
+    if (v !== null) return { mps: v, src: 'derived' };
+  }
+  return null;
 }
 
 /** Initial compass bearing from a→b, as a 16-point label: 'NW'. */
@@ -2471,6 +2544,12 @@ export class People {
     const visit = this.db.prepare(
       'SELECT * FROM place_visits WHERE person=? AND left_ms IS NULL ORDER BY arrived_ms DESC LIMIT 1',
     ).get(key) as VisitRow | undefined;
+    const nowMs = Date.now();
+    const recent = last ? this.db.prepare(
+      `SELECT ts,lat,lon,accuracy,speed FROM location_points
+        WHERE person=? AND ts<=? AND ts>=? ORDER BY ts DESC LIMIT 4`,
+    ).all(key, nowMs + FUTURE_TOLERANCE_MS, last.ts - SPEED_MAX_DT_MS * 3) as SpeedFix[] : [];
+    const speed = liveSpeed(recent, nowMs);
 
     const placeId = visit ? visit.place_id : (last?.place_id ?? null);
     const place = placeId ? this.places().find((q) => q.id === placeId) ?? null : null;
@@ -2530,6 +2609,8 @@ export class People {
       battery_state: this.batteryState(cfg),
       geocode: this.entityState(cfg.geocode),
       last_ms: last?.ts ?? null,
+      speed_mps: speed ? Math.round(speed.mps * 100) / 100 : null,
+      speed_src: speed ? speed.src : null,
       // max(0, …) because a point stamped slightly ahead of this container's
       // clock would otherwise produce a negative age and read as fresh — the
       // exact pairing that made a future-stamped fix look live forever.
@@ -2680,7 +2761,7 @@ export class People {
     if (!this.byKey.has(key)) return { track: [], truncated: false };
     const cap = Math.max(2, Math.min(Math.round(max) || TRACK_MAX, TRACK_MAX));
     const rows = this.db.prepare(
-      `SELECT ts,lat,lon,accuracy FROM location_points
+      `SELECT ts,lat,lon,accuracy,speed FROM location_points
         WHERE person=? AND ts>=? AND ts<? ORDER BY ts ASC`,
     ).all(key, fromMs, toMs) as TrackPoint[];
     if (rows.length <= cap) return { track: rows, truncated: false };

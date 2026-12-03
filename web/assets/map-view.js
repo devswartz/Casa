@@ -193,6 +193,153 @@ function haversineM(aLat, aLon, bLat, bLon) {
   return 2 * 6371008.8 * Math.asin(Math.min(1, Math.sqrt(s)));
 }
 
+/* ---------------------------------------------------------------- speeds */
+/*
+ * "Never act on bad data; the fault must be visible." Every function here
+ * returns null rather than a number it cannot stand behind, and the page then
+ * shows nothing for that figure. The server half (liveSpeed in src/people.ts)
+ * follows the same limits for a person's speed right now.
+ */
+
+export const MAX_PLAUSIBLE_MPS = 112;   // ~250 mph: a bad fix or a bad speed field, not a car
+export const SPEED_FRESH_MS = 150_000;  // a live speed older than this may be a person who has since stopped
+export const SPEED_MIN_DT_MS = 4_000;   // closer in time than this says nothing about speed
+export const SPEED_MAX_DT_MS = 120_000; // further apart than this is a guess
+export const DRIVING_MPH = 10;          // below this nothing is shown as "speed"
+const MPS_TO_MPH = 2.2369363;
+const COVERAGE_MIN = 0.8;               // share of a trip's time that must be measured for an average
+
+/** Whole mph, as a person says it. */
+export const peopleMph = (mps) => (num(mps) == null ? '' : `${Math.round(Number(mps) * MPS_TO_MPH)} mph`);
+
+const accOf = (f) => { const a = num(f.accuracy); return a != null && a > 0 ? a : 0; };
+
+/** Speed between two fixes in m/s, or null when the pair cannot support one. */
+export function pairSpeedMps(a, b) {
+  const dt = Number(b.ts) - Number(a.ts);
+  if (!(dt >= SPEED_MIN_DT_MS && dt <= SPEED_MAX_DT_MS)) return null;
+  const m = haversineM(a.lat, a.lon, b.lat, b.lon);
+  if (m <= accOf(a) + accOf(b)) return null;          // inside the error radii: jitter, not travel
+  const v = m / (dt / 1000);
+  return v <= MAX_PLAUSIBLE_MPS ? v : null;
+}
+
+/** The phone's own reading, or null (absent, negative = invalid, implausible). */
+export function reportedSpeed(f) {
+  const v = num(f && f.speed);
+  return v == null || v < 0 || v > MAX_PLAUSIBLE_MPS ? null : v;
+}
+
+/** Remove a fix that is off on its own: both legs long, and the way round it much shorter. */
+export function dropSpikes(pts) {
+  if (pts.length < 3) return pts;
+  const out = [pts[0]];
+  for (let i = 1; i < pts.length - 1; i++) {
+    const a = out[out.length - 1], b = pts[i], c = pts[i + 1];
+    const ab = haversineM(a.lat, a.lon, b.lat, b.lon), bc = haversineM(b.lat, b.lon, c.lat, c.lon);
+    const ac = haversineM(a.lat, a.lon, c.lat, c.lon);
+    const spike = ab > 100 && bc > 100 && ab + bc > 2 * ac + 100;
+    if (!spike) out.push(b);
+  }
+  out.push(pts[pts.length - 1]);
+  return out;
+}
+
+/**
+ * A person's speed RIGHT NOW in mph-worthy m/s, or null: only at driving
+ * speed, only from a recent reading, and only if the server vouched for one.
+ */
+export function liveSpeedMps(p, now = Date.now()) {
+  const v = num(p && p.speed_mps);
+  if (v == null || v < 0 || v > MAX_PLAUSIBLE_MPS) return null;
+  const last = num(p.last_ms);
+  if (last == null || p.stale || now - last > SPEED_FRESH_MS) return null;
+  return v * MPS_TO_MPH >= DRIVING_MPH ? v : null;
+}
+
+/**
+ * AVERAGE AND TOP SPEED OF ONE TRIP, from the fixes it is drawn through.
+ *
+ * Returns `{ avg, top }` in m/s, each possibly null, or null when neither
+ * stands up. Average is distance over time across the measured stretches,
+ * and it needs at least 80% of the trip's time measured: a route that is
+ * mostly dashes has no average worth printing. Top prefers the phone's own
+ * reading and falls back to the fastest trustworthy pair. A thinned track
+ * (`truncated`) keeps only the phone's readings, because a thinned pair
+ * spans more road than its two points show.
+ */
+export function tripSpeeds(pts, opts = {}) {
+  const fixes = dropSpikes((pts || []).filter((q) => q && num(q.lat) != null && num(q.lon) != null
+    && num(q.ts) != null).slice().sort((a, b) => a.ts - b.ts));
+  if (fixes.length < 2) return null;
+  const span = fixes[fixes.length - 1].ts - fixes[0].ts;
+  let dist = 0, time = 0, top = null, segs = 0;
+  for (let i = 1; i < fixes.length; i++) {
+    const dt = fixes[i].ts - fixes[i - 1].ts;
+    if (dt < SPEED_MIN_DT_MS || dt > SPEED_MAX_DT_MS) continue;
+    const m = haversineM(fixes[i - 1].lat, fixes[i - 1].lon, fixes[i].lat, fixes[i].lon);
+    if (m / (dt / 1000) > MAX_PLAUSIBLE_MPS) continue;
+    dist += m; time += dt; segs++;
+    const v = pairSpeedMps(fixes[i - 1], fixes[i]);
+    if (v != null && (top == null || v > top)) top = v;
+  }
+  const reported = fixes.map(reportedSpeed).filter((v) => v != null);
+  const repTop = reported.length ? Math.max(...reported) : null;
+  if (repTop != null) top = repTop; else if (opts.truncated) top = null;
+  const avg = !opts.truncated && segs >= 2 && span > 0 && time / span >= COVERAGE_MIN ? dist / (time / 1000) : null;
+  return avg == null && top == null ? null : { avg, top };
+}
+
+/** "avg 34 mph · top 61 mph", or '' when the data cannot say. */
+export function speedFacts(sp) {
+  if (!sp) return '';
+  return [sp.avg != null ? `avg ${peopleMph(sp.avg)}` : '', sp.top != null ? `top ${peopleMph(sp.top)}` : '']
+    .filter(Boolean).join(' · ');
+}
+
+/* ------------------------------------------- how far apart the household is */
+
+/**
+ * "Vida is 4.2 mi away", from what the viewer is allowed to see.
+ *
+ * Works on the people the server already filtered for this viewer
+ * (`visible_to`): somebody the viewer may not see is not in the list, so no
+ * line is drawn at all — a "no recent location" line would confirm they exist.
+ * Exactly two people (not trackers) make a pair. The straight-line distance is
+ * only drawn when BOTH positions are recent; otherwise the line says whose is
+ * missing, never a distance computed from an old position.
+ *
+ * Returns `{ text, sub, ok }` or null when there is no pair to talk about.
+ */
+export function apartLine(people, now = Date.now()) {
+  const two = (people || []).filter((p) => !isPet(p));
+  if (two.length !== 2) return null;
+  const me = two.find((p) => p.is_me) || null;
+  const other = me ? two.find((p) => p !== me) : null;
+  const old = two.filter((p) => !(isRecent(p) && hasFix(p)));
+  if (old.length) {
+    const names = old.map(firstName);
+    const who = names.length === 2 ? `${names[0]} or ${names[1]}` : names[0];
+    const heard = old.map((p) => (num(p.last_ms) == null ? '' : `${firstName(p)} ${ago(now - Number(p.last_ms))}`))
+      .filter(Boolean).join(' · ');
+    return { ok: false, text: `No recent location for ${who}`, sub: heard };
+  }
+  const [a, b] = two;
+  const m = haversineM(Number(a.lat), Number(a.lon), Number(b.lat), Number(b.lon));
+  const age = Math.max(...two.map((p) => now - Number(p.last_ms)));
+  const dist = peopleDist(m);
+  const text = other ? `${firstName(other)} is ${dist} away` : `${firstName(a)} and ${firstName(b)} are ${dist} apart`;
+  return { ok: true, text, sub: `straight line · ${ago(age) === 'now' ? 'just now' : ago(age)}` };
+}
+
+/** The line as markup. */
+export function apartHtml(people, now = Date.now()) {
+  const l = apartLine(people, now);
+  if (!l) return '';
+  return `<p class="map-apart${l.ok ? '' : ' none'}" data-map-apart="1"><b>${esc(l.text)}</b>`
+    + `${l.sub ? `<s>${esc(l.sub)}</s>` : ''}</p>`;
+}
+
 /* ------------------------------------------------------- stays & journeys */
 /*
  * A day is an alternating sequence of stays and journeys on one rail, and a
@@ -291,13 +438,14 @@ export function routeRuns(pts) {
  * journey that ends in a hole, or one that is still going, has no destination
  * and says so by not naming one.
  */
-export function tripRows(visits, track, now = Date.now()) {
+export function tripRows(visits, track, now = Date.now(), opts = {}) {
   const out = (visits || []).map((v) => {
     const pts = fixesIn(track, v, now);
     const kind = kindOf(v, pts);
     return {
       v, pts, kind,
       metres: kind === 'journey' ? runMetres(pts) : 0,
+      speed: kind === 'journey' ? tripSpeeds(pts, opts) : null,
       /* Judged on the readings the line is actually drawn through, so the
          word under a trip and the dashes on the map can never disagree. */
       rough: kind === 'journey' ? isRough(goodFixes(pts)) : false,
@@ -818,6 +966,12 @@ function scrubHtml(day) {
  * Name, where, and how long ago: the same three facts the row carried, in the
  * same order, so nothing has to be re-learned on the way in.
  */
+/** "54 mph" for somebody at driving speed right now; nothing otherwise. */
+const speedChip = (p, now) => {
+  const v = liveSpeedMps(p, now);
+  return v == null ? '' : `<span class="map-speed" data-map-speed="1">${esc(peopleMph(v))}</span>`;
+};
+
 export function mapHandleHtml(st) {
   const sel = (st.people || []).find((p) => p.key === st.key) || null;
   if (!sel) return '<i class="map-grab"></i>';
@@ -825,8 +979,9 @@ export function mapHandleHtml(st) {
   const age = num(sel.last_ms) == null ? '' : ago((st.now || Date.now()) - Number(sel.last_ms));
   return `<i class="map-grab"></i>
     <div class="map-head"><b>${esc(sel.name)}</b>
-      <s>${esc(whereLine(sel))}</s>
+      <s>${esc(whereLine(sel))}</s>${speedChip(sel, st.now || Date.now())}
       <span class="map-age${recent && age === 'now' ? ' now' : ''}">${esc(age)}</span></div>
+    ${apartHtml(st.people, st.now || Date.now())}
     ${scrubHtml(st.day)}`;
 }
 
@@ -862,7 +1017,7 @@ export function memberRow(p, hue, initials, now, st) {
       <b>${esc(p.name)}${p.is_me ? '<s class="map-you">you</s>' : ''}</b>
       <s class="people-at">${esc(whereLine(p))}</s>
     </span>
-    <span class="map-fresh">
+    <span class="map-fresh">${speedChip(p, now)}
       <span class="map-age${recent && age === 'now' ? ' now' : ''}">${esc(age)}</span>
       ${batteryHtml(p)}
     </span>
@@ -911,7 +1066,7 @@ export function dockListHtml(st) {
       ? '<button class="map-pill" data-map-ask="*" type="button">Ask the phones</button>' : ''}</p>`;
   }
 
-  return `${say}<div class="map-rows">${ps.map((p) =>
+  return `${say}${apartHtml(ps, now)}<div class="map-rows">${ps.map((p) =>
     memberRow(p, hues.get(p.key), ini.get(p.key) || '?', now, st)).join('')}</div>`;
 }
 
@@ -1080,7 +1235,7 @@ export function peopleSplitTail(visits, person, dayISO, now = Date.now()) {
 export function tripCardHtml(nav, now = Date.now()) {
   const r = nav.list[nav.at];
   const dur = peopleDur((r.v.left_ms == null ? now : Number(r.v.left_ms)) - Number(r.v.arrived_ms));
-  const facts = [clockSpan(r.v), peopleDist(r.metres), dur].filter(Boolean).join(' · ');
+  const facts = [clockSpan(r.v), peopleDist(r.metres), dur, speedFacts(r.speed)].filter(Boolean).join(' · ');
   const btn = (to, dir, label) => (to
     ? `<button class="people-mapbtn" data-map-trip="${to.key}" type="button" aria-label="${label}">${svg(dir)}</button>`
     : `<button class="people-mapbtn" type="button" aria-label="${label}" disabled>${svg(dir)}</button>`);
@@ -1134,7 +1289,7 @@ export function dayHtml(st) {
     return `<p class="empty">No location ${esc(when)}.</p>`;
   }
   const from = peopleDayStart(st.day);
-  const rows = tripRows(visits, track, now);
+  const rows = tripRows(visits, track, now, { truncated: !!tl.truncated });
   const real = visits.filter((v) => !v.gap);
   const mins = (vs) => vs.reduce((a, v) => a + (num(v.minutes) || 0), 0);
   const gapMin = mins(visits.filter((v) => v.gap));
@@ -1165,7 +1320,7 @@ export function dayHtml(st) {
     } else if (r.kind === 'journey') {
       name = tripTitle(r);
       cls = `trip${r.rough ? ' rough' : ''}`;
-      sub = `${clockSpan(r.v)} · ${peopleDist(r.metres)}`;
+      sub = [clockSpan(r.v), peopleDist(r.metres), speedFacts(r.speed)].filter(Boolean).join(' · ');
     }
     return `<li class="${cls}"${r.kind === 'journey' ? ` data-map-trip="${r.key}" role="button" tabindex="0"` : ''}${
       paint ? ` style="${paint}"` : ''}>
@@ -1584,7 +1739,7 @@ export function createMapTab(deps) {
     if (sel) {
       const rows = st.tl
         ? tripRows(peopleSplitTail(st.tl.visits || [], sel, st.day, st.now),
-          (st.tl.track || []).filter((t) => num(t.lat) != null), st.now)
+          (st.tl.track || []).filter((t) => num(t.lat) != null), st.now, { truncated: !!st.tl.truncated })
         : [];
       const open = rows[rows.length - 1];
       const moving = !!open && open.kind === 'journey' && open.v.left_ms == null;
@@ -1920,7 +2075,7 @@ export function createMapTab(deps) {
     if (!st.key || !st.tl) return [];
     const person = (st.people || []).find((p) => p.key === st.key);
     return tripRows(peopleSplitTail(st.tl.visits || [], person, st.day, st.now),
-      (st.tl.track || []).filter((t) => num(t.lat) != null), st.now);
+      (st.tl.track || []).filter((t) => num(t.lat) != null), st.now, { truncated: !!st.tl.truncated });
   };
   const selectedTrip = () => {
     if (st.trip == null) return null;
