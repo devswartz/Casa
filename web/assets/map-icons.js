@@ -10,7 +10,7 @@
  *
  * Pure functions only — createMapTab in map-view.js owns the state.
  */
-import { esc } from './parts.js?v=33';
+import { esc } from './parts.js?v=34';
 
 /** The member's ring hue if they chose one, else the positional `fallback`. */
 export const ringHue = (p, fallback) => (p && p.ring && typeof p.ring.hue === 'string' ? p.ring.hue : fallback);
