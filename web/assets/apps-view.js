@@ -5,8 +5,8 @@
  * row lists — because they are the same kind of page. What changes is the
  * accent and the fact that each card is a product, not a subsystem.
  */
-import { svg } from './icons.js?v=26';
-import { chartBox, detailHead, esc, rowsHtml, sparkline, statsHtml } from './parts.js?v=26';
+import { svg } from './icons.js?v=27';
+import { chartBox, detailHead, esc, rowsHtml, sparkline, statsHtml } from './parts.js?v=27';
 
 function appCard(a) {
   return `<button class="acard ${a.state || 'ok'}" data-app="${esc(a.key)}" type="button">
