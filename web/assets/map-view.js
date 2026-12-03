@@ -36,17 +36,17 @@
  * Times are 12-hour, explicitly (`hour12: true`) — a 24-hour browser locale
  * does not get to make this the one page in the house that reads 17:04.
  */
-import { svg } from './icons.js?v=29';
+import { svg } from './icons.js?v=31';
 /* Places are their own vocabulary — a kind key, not a glyph name. See
    places.js for why the two are kept apart, and why Gym draws `exercise`
    rather than a dumbbell that collapses to a slash at picker size. This
    module must never map a kind to a glyph itself. */
-import { PLACE_KINDS, placeGlyph } from './places.js?v=29';
-import { esc, statsHtml } from './parts.js?v=29';
+import { PLACE_KINDS, placeGlyph } from './places.js?v=31';
+import { esc, statsHtml } from './parts.js?v=31';
 /* The line itself: loose readings dropped, split at silences, thinned and
    curved. Pure arithmetic, kept in its own module so it is testable alone. */
-import { GAP_MS, goodFixes, routeLine } from './route-line.js?v=29';
-import { emojiOf, fanOffsets, filterIcons, glyphHtml, iconSheetHtml, previewHtml, ringHue, shortAgo } from './map-icons.js?v=29';
+import { GAP_MS, goodFixes, routeLine } from './route-line.js?v=31';
+import { emojiOf, fanOffsets, filterIcons, glyphHtml, iconSheetHtml, previewHtml, ringHue, shortAgo } from './map-icons.js?v=31';
 
 /* One hue per person, so the dot on the map and the row in the dock are
    plainly the same object. Red and amber are left out on purpose: in this app
@@ -1475,9 +1475,9 @@ function loadLeaflet() {
   leafletLoading = new Promise((resolve, reject) => {
     const css = document.createElement('link');
     css.rel = 'stylesheet';
-    css.href = '/assets/vendor/leaflet.css?v=29';
+    css.href = '/assets/vendor/leaflet.css?v=31';
     const js = document.createElement('script');
-    js.src = '/assets/vendor/leaflet.js?v=29';
+    js.src = '/assets/vendor/leaflet.js?v=31';
     let pending = 2;
     const done = () => { if (--pending === 0) (window.L ? resolve(window.L) : reject(new Error('leaflet defined no L'))); };
     css.onload = done;
