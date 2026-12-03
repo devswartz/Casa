@@ -38,6 +38,10 @@ const states = entityIds.map((id) => ({ entity_id: id, state: 'unknown', attribu
 const GARAGE = critical.garage;
 const LOCKS = critical.locks;
 const CAMERAS = critical.cameras;
+// The cameras member may read: her allowlist, which can be narrower than the
+// house's cameras (Devon, 2026-12-02: Vida gets Home, Media and Map only, so
+// none). Absent means all of them, as before that.
+const MEMBER_CAMERAS = critical.member_cameras ?? CAMERAS;
 const RACK = critical.rack_power;
 const ALARM = critical.alarm;
 
@@ -147,9 +151,9 @@ test('rack power is the last thing standing behind a fresh ceremony', () => {
   assert.equal(stepUpRequired(policy, RACK), true);
 });
 
-test('member sees both exterior cameras and nothing else camera-shaped', () => {
+test('member sees exactly her allowed cameras and nothing else camera-shaped', () => {
   for (const id of CAMERAS) {
-    assert.equal(canRead(policy, 'member', id).allow, true, id);
+    assert.equal(canRead(policy, 'member', id).allow, MEMBER_CAMERAS.includes(id), id);
   }
   assert.equal(canRead(policy, 'member', critical.camera_absent).allow, false);
   assert.equal(canRead(policy, 'member', 'camera.invented_' + 'later').allow, false,
@@ -179,7 +183,7 @@ test('filtering the whole entity inventory leaks nothing', () => {
   assert.ok(!memberVisible.includes(GARAGE));
   for (const id of memberVisible) {
     assert.equal(canRead(policy, 'member', id).allow, true, `${id} leaked into the member view`);
-    if (domainOf(id) === 'camera') assert.ok(CAMERAS.includes(id), `unexpected camera ${id}`);
+    if (domainOf(id) === 'camera') assert.ok(MEMBER_CAMERAS.includes(id), `unexpected camera ${id}`);
   }
   // Her view must be a strict subset of admin's, and meaningfully smaller.
   for (const id of memberVisible) assert.ok(adminVisible.includes(id), `${id} not in admin view`);

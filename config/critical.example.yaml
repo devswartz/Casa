@@ -16,6 +16,9 @@ alarm: alarm_control_panel.house
 cameras:
   - camera.porch
   - camera.yard
+# The cameras member may read. Absent means all of `cameras` above; the real
+# house sets [] (member has no camera surface or camera entities).
+# member_cameras: []
 # A camera id that does not exist and must still be refused to member.
 camera_absent: camera.bedroom
 
