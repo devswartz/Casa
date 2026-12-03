@@ -24,8 +24,8 @@ export function alertsHtml(d, note = null) {
   const person = (p) => `<section class="ucard palerts"><h3><b>${esc(p.self ? 'You' : p.name)}</b>${p.self ? '<s>only if you want your own arrivals too</s>' : ''}</h3>
     ${(d.places || []).length ? (d.places || []).map((q) => {
       const pr = on.get(`${p.key}|${q.id}`) || { arrive: false, leave: false };
-      const box = (kind, label) => `<label class="ptog"><input type="checkbox" data-palert="${esc(p.key)}" data-place="${esc(q.id)}" data-kind="${kind}"${pr[kind] ? ' checked' : ''}><span>${label}</span></label>`;
-      return `<div class="prow"><span class="pname">${esc(q.name)}</span>${box('arrive', 'Arrives')}${box('leave', 'Leaves')}</div>`;
+      const box = (kind, label) => `<label class="pa-tog"><input type="checkbox" data-palert="${esc(p.key)}" data-place="${esc(q.id)}" data-kind="${kind}"${pr[kind] ? ' checked' : ''}><span>${label}</span></label>`;
+      return `<div class="pa-row"><span class="pa-name">${esc(q.name)}</span>${box('arrive', 'Arrives')}${box('leave', 'Leaves')}</div>`;
     }).join('') : '<p class="usrc">No saved places yet. Add one on the Map.</p>'}
   </section>`;
   const q = d.quiet;
