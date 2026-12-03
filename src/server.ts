@@ -19,6 +19,7 @@ import { serveStatic } from './static.js';
 import { MapNudge, fanOut } from './nudge.js';
 import { PlaceAlerts, alertConfig } from './place-alerts.js';
 import { registerPlaceAlertRoutes } from './place-alerts-routes.js';
+import { PersonIcons } from './person-icons.js';
 import { ClaudeHub, ClaudeStore, authenticateRunner, claudeAvailableFor, parseRunners, parseWake } from './claude.js';
 import { registerClaudeRoutes } from './claude-routes.js';
 import { loadBuildInfo } from './build-info.js';
@@ -67,6 +68,9 @@ const creds = new DeviceCreds(env.dataDir);
  * for presence and casa keeps only the history HA throws away after 10 days.
  */
 const people = new People(env.dataDir, loadPeople(env.peoplePath), ha, (m) => app.log.info(m));
+/* Each member's map icon and ring colour (src/person-icons.ts): one row per
+   person in casa.db, shared by every device and by the place-alert pushes. */
+const personIcons = new PersonIcons(env.dataDir);
 /*
  * Arrival/departure pushes for saved places. Reads the visit machine above
  * through People.alertView() and sends through the one APNs channel. Every
@@ -78,6 +82,7 @@ const placeAlerts = new PlaceAlerts({
   tz: env.tz,
   cfg: alertConfig(env.locationMinDwellSec),
   people,
+  emojiOf: (person) => personIcons.emojiOf(person),
   viewers: () => users.map((u) => ({ user: u.user, role: u.role, surfaceAllowed: canSurface(policy, u.role, 'people').allow })),
   push,
   log: (m) => app.log.info(m),
@@ -655,7 +660,7 @@ app.get<{ Querystring: { limit?: string; user?: string; decision?: string } }>(
   },
 );
 
-registerRoutes(app, { policy, audit, ha, push, chat, people, creds });
+registerRoutes(app, { policy, audit, ha, push, chat, people, creds, icons: personIcons });
 registerPlaceAlertRoutes(app, {
   alerts: placeAlerts, people, audit,
   surfaceAllowed: (role) => canSurface(policy, role, 'people').allow,

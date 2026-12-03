@@ -193,14 +193,17 @@ const HOME = { lat: 41.5000, lon: -93.6000 };
 const WORK = { lat: 41.5500, lon: -93.6500 };
 const MID = { lat: 41.5250, lon: -93.6250 };
 const ROSTER = [
-  { key: 'devon', name: 'Devon', trackers: ['device_tracker.devon_phone'], visible_to: ['admin', 'member'] },
-  { key: 'vida', name: 'Vida', trackers: ['device_tracker.vida_phone'], visible_to: ['admin', 'member'] },
+  { key: 'devon', name: 'Devon', ha_person: 'person.devon', trackers: ['device_tracker.devon_phone'], visible_to: ['admin', 'member'] },
+  { key: 'vida', name: 'Vida', ha_person: 'person.vida', trackers: ['device_tracker.vida_phone'], visible_to: ['admin', 'member'] },
 ];
 const fakeHa = () => ({ states: new Map(), onState: () => () => {}, areaOf: () => null, callService() { throw new Error('no HA service may be called'); } });
 const dirs = [];
 process.on('exit', () => { for (const d of dirs) { try { rmSync(d, { recursive: true, force: true }); } catch { /* temp */ } } });
 
-function rig(mode) {
+/* The words are picked by `pick`; `() => 0` always takes a pool's first line
+   (the no-repeat rule only bites on the SAME pool twice), so these titles are
+   fixed: see src/place-alert-text.ts TEMPLATES. */
+function rig(mode, extra = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'casa-alerts-'));
   dirs.push(dir);
   const people = new People(dir, ROSTER.map((p) => ({ ...p })), fakeHa(), () => {});
@@ -215,6 +218,8 @@ function rig(mode) {
     push: { configured: () => true, sendToUser: async (user, payload) => { sent.push({ user, payload }); return { sent: 1, failed: 0, pruned: 0, errors: [] }; } },
     log: (m) => logs.push(m),
     now: () => clock.now,
+    pick: () => 0,
+    ...extra,
   });
   const fix = (person, at, p) => people.ingest({ person, ts_ms: at, lat: p.lat, lon: p.lon, accuracy: 10, source: 'casa:ios' });
   return { people, alerts, sent, logs, clock, fix };
@@ -238,8 +243,8 @@ test('end to end, DRY RUN: derives "Vida left Home" and "Vida arrived at Work", 
   assert.equal(r.sent.length, 0, 'dry run never reaches the push channel');
   const would = r.logs.filter((m) => m.includes('DRY RUN'));
   assert.deepEqual(would, [
-    'place-alerts DRY RUN: would push to devon: "Vida left Home" (' + would[0].split('(')[1],
-    'place-alerts DRY RUN: would push to devon: "Vida arrived at Work" (' + would[1].split('(')[1],
+    'place-alerts DRY RUN: would push to devon: "Vida left Home — safe travels 🚗" (' + would[0].split('" (')[1],
+    'place-alerts DRY RUN: would push to devon: "Vida clocked in at Work 💼" (' + would[1].split('" (')[1],
   ]);
   assert.equal(r.alerts.counts.would_send, 2);
   // Vida did not opt in about herself: not in either.
@@ -251,7 +256,7 @@ test('end to end, LIVE (mock push): payload names person and place, never coordi
   r.alerts.setPref('devon', 'vida', 'work', true, true);
   r.alerts.setPref('vida', 'vida', 'work', true, false); // explicit self opt-in
   await commute(r, Date.now() - 30 * MIN);
-  assert.deepEqual(r.sent.map((s) => [s.user, s.payload.aps.alert.title]), [['devon', 'Vida arrived at Work'], ['vida', 'You arrived at Work']]);
+  assert.deepEqual(r.sent.map((s) => [s.user, s.payload.aps.alert.title]), [['devon', 'Vida clocked in at Work 💼'], ['vida', 'You made it to Work 🎉']]);
   const wire = JSON.stringify(r.sent);
   for (const n of [HOME.lat, HOME.lon, WORK.lat, WORK.lon, MID.lat, MID.lon]) assert.ok(!wire.includes(String(n)), `coordinate ${n} leaked into a push`);
   assert.equal(r.alerts.stats().sent, 2);
@@ -276,7 +281,7 @@ test('end to end: a caught-up backlog (an hour old) sends NOTHING and leaves the
   r.clock.now = T1; r.fix('vida', T1, MID); await r.alerts.observe('vida');
   r.clock.now = T1 + 4 * MIN; r.fix('vida', T1 + 4 * MIN, HOME); await r.alerts.observe('vida');
   r.clock.now = T1 + 8 * MIN; await r.alerts.observe('vida');
-  assert.deepEqual(r.sent.map((s) => s.payload.aps.alert.title), ['Vida left Work', 'Vida arrived at Home']);
+  assert.deepEqual(r.sent.map((s) => s.payload.aps.alert.title), ['Vida wrapped up at Work 🎉', 'Home sweet home! Vida is at Home 🏠']);
 });
 
 test('end to end: a delivery failure is counted and surfaced, not swallowed', async () => {
