@@ -14,6 +14,7 @@ import { SPEEDS, clockOf } from './timeline-view.js?v=25';
 import { moneyCategoryHtml, moneyHtml, moneyLockedHtml } from './money-view.js?v=25';
 import { appDetailHtml, appsHtml } from './apps-view.js?v=25';
 import { detailHtml } from './thing-view.js?v=25';
+import { createMoviesTab } from './movies-tab.js?v=25';
 import { createMapTab, standDownIfRevoked } from './map-view.js?v=25';
 import {
   ago, askHtml, attachVerdict, composerHtml, composerModel, isHeic, MAX_IMAGES, extComposer, extHeadHtml, extViewState, latestTodos, listHtml, logHtml, machineName, md, mergeSessions, wakeButtonHtml, wakeResultHtml,
@@ -1368,6 +1369,11 @@ async function renderMoney(sub) {
   }
   if (S.view === 'money') paint();
 }
+
+/* ---------------------------------------------------------------- movies */
+// Movies & TV (docs/movies-tv-api.md). Gated on the `media` surface; its screens and
+// player live in movies-tab.js, movies-view.js and movies-player.js.
+const MOVIES = createMoviesTab({ $, api });
 
 /* ------------------------------------------------------------------ apps */
 /*
@@ -3070,8 +3076,9 @@ async function renderHandoffDoc(hid) {
 // #money are still routes of their own: they light the More tab.
 const TABS = [['home', 'Home', 'home'], ['map', 'Map', 'place'], ['lab', 'Lab', 'monitoring'],
               ['apps', 'More', 'grid_view'], ['claude', 'Claude', 'terminal']];
-const UNDER_MORE = new Set(['apps', 'cameras', 'money']);
+const UNDER_MORE = new Set(['apps', 'cameras', 'money', 'movies']);
 const MORE_LINKS = [['cameras', 'Cameras', 'videocam', 'cameras', 'Live, clips and timeline'],
+                    ['movies', 'Movies & TV', 'movie', 'media', 'Library, discover and requests'],
                     ['money', 'Money', 'account_balance_wallet', 'finance', 'Balances and spending']];
 
 function renderTabs() {
@@ -3111,12 +3118,14 @@ function show_(route, push = true) {
   else if (view === 'lab') renderLab(sub || null);
   else if (view === 'cameras') renderCameras(sub || null);
   else if (view === 'money') renderMoney(sub || null);
+  else if (view === 'movies') MOVIES.show(route);
   else if (view === 'apps') renderApps(sub || null);
   else if (view === 'map') MAP.show(sub || null);
   else if (view === 'claude') renderClaude(route);
   if (view !== 'claude') { closeSheets(); document.body.classList.remove('csess'); if (CL.follow) { CL.follow.stop(); CL.follow = null; } if (CL.sid || CL.route) { CL.sid = null; CL.route = null; claudeFocus(); } nativeComposerSync(); }
   if (view !== 'cameras') { clearInterval(CAM.timer); closePlayer(); closeLive(); }
   if (view !== 'apps') clearInterval(APPS.timer);
+  if (view !== 'movies') { MOVIES.closePlayer(); MOVIES.hide(); }
   if (view !== 'map') MAP.hide();
 }
 
