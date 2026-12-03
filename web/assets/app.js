@@ -1750,7 +1750,8 @@ function claudeFrame(f) {
   if (f.type === 'session') {
     claudeMergeSession(f.session);
     if (f.session.id === CL.sid) {
-      const changed = CL.session?.status !== f.session.status || CL.session?.mode !== f.session.mode || CL.session?.title !== f.session.title || CL.session?.moved_to !== f.session.moved_to;
+      const changed = CL.session?.status !== f.session.status || CL.session?.mode !== f.session.mode || CL.session?.title !== f.session.title || CL.session?.moved_to !== f.session.moved_to
+        || CL.session?.resume_state !== f.session.resume_state || CL.session?.resume_at !== f.session.resume_at;
       CL.session = f.session;
       if (changed) { claudePaintHead(); claudePaintComposer(); }
     }
@@ -2442,6 +2443,14 @@ function claudeWire(el) {
     if (handoffClick(t)) return;
     if (usageClick(t)) return;
     if (terminalsClick(t)) return;
+    if (t.closest('[data-resume-cancel]')) {
+      // Devon's "Don't resume": the runner turns it off; its event repaints the row and the header.
+      void (async () => {
+        const r = await api(`/api/v1/claude/sessions/${CL.sid}/autoresume/cancel`, { method: 'POST', body: '{}' });
+        if (!r.ok) { const d = await r.json().catch(() => ({})); banner(`Auto-resume not cancelled: ${d.detail || d.error || r.status}`); }
+      })();
+      return;
+    }
     if (t.closest('[data-wstop]')) {
       confirmSheet({ title: 'Stop this worker?', body: 'It stops now, and so do any workers under it. Its manager is told. Committed work stays on its branch.', yes: 'Stop', onYes: async () => {
         const r = await api(`/api/v1/claude/sessions/${CL.sid}/stop`, { method: 'POST', body: '{}' });

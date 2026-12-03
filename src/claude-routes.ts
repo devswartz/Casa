@@ -235,6 +235,16 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
     try { return { ok: true, result: await hub!.stopWorker(row) }; } catch (err) { return fail(reply, err); }
   });
 
+  /** Devon's "Don't resume": turn off a session's auto-resume after a usage limit (runner feature resume1). Any session, worker included. */
+  app.post<{ Params: { id: string } }>('/api/v1/claude/sessions/:id/autoresume/cancel', async (req, reply) => {
+    const p = gate(req, reply);
+    if (!p) return;
+    const row = session(req, reply);
+    if (!row) return;
+    log(p, req, row.id);
+    try { return { ok: true, ...(await hub!.cancelResume(row)) }; } catch (err) { return fail(reply, err); }
+  });
+
   /** A manager's "ask before deploy" toggle. */
   app.post<{ Params: { id: string }; Body: { ask_deploy?: boolean } }>('/api/v1/claude/sessions/:id/team', async (req, reply) => {
     const p = gate(req, reply);
@@ -529,6 +539,8 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
     log(p, req, row.id, { archived: true, ids: plan.ids.length, stopped: r.stopped, closed: r.closed, retired: r.retired, force: req.body?.force === true });
     setArchived(hub!.store.db, plan.ids, true);
     hub!.broadcastOverview();
+    // Nothing archived wakes up by itself after a usage limit resets.
+    void hub!.cancelArchivedResumes(row.runner);
     // An older runner wakes the manager to report its stopped workers; catch that (see watchForWake).
     if (r.stopped && !r.retired) void watchForWake(hub!, row, r.mark);
     return { ok: true, archived: true, ids: plan.ids.length, stopped: r.stopped, closed: r.closed, retired: r.retired, forced: needsStop && !r.closed && !r.stopped && !r.retired };

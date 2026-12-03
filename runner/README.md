@@ -480,6 +480,34 @@ an older casa still gets the default account's usage as before. casa refuses a
 hello whose accounts are not all in its `CASA_CLAUDE_RUNNERS` entry, so
 **update casa's `.env` before adding an account to a runner.**
 
+## Auto-resume after a usage limit (feature `resume1`)
+
+Every session the runner hosts (phone session, manager, worker; no opt-in)
+whose turn ended on the subscription's usage limit is sent a short
+"[auto-resume] … pick up where you left off, check state first" message once
+the limit resets (`src/autoresume.mjs`). Detection: the CLI's synthetic
+assistant message with `error: 'rate_limit'`, and the reset from that turn's
+rejected `rate_limit_event` (`resetsAt`).
+
+- Due at the reset + 60 s + up to 60 s jitter. At that time the runner checks
+  the session is still wanted (not archived/retired, not a stopped, rotated or
+  finished worker, not already running again) and that its account's own
+  readings show no window still at its limit (else it moves to that reset).
+  Accounts are never switched.
+- No reset time with the limit: shown as "reset time unknown"; never guessed,
+  never scheduled. More than `autoResumeCap` (default 3) auto-resumes in 24 h:
+  shown as capped, not scheduled. A resume that hits the limit again is
+  rescheduled to the new reset and counts toward the cap.
+- Off when Devon writes to it, closes, interrupts, stops or archives it, or
+  taps "Don't resume" (op `autoresume_cancel {sid}`); also when its next turn
+  finishes normally. A limited worker is neither nudged, failed nor marked
+  done; a manager waiting for its reset is not woken by worker news.
+- State (schedule and 24 h counts) in `resumeStateFile` (default
+  `resume-state.json` beside the config file), so a restart keeps it.
+- Each change rides the session's stream as `{k:'autoresume', state:
+  scheduled|unknown|capped|resumed|off, at, due, count, cap, why}`; casa files
+  it on the session row (`resume_state`, `resume_at`, `resume_note`).
+
 ## Usage scanner
 
 `src/scanner.mjs` reads EVERY transcript under `<configDir>/projects` (not

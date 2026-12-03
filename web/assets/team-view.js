@@ -99,6 +99,30 @@ export function defaultsHtml(d, saved = null) {
     </form></details>`;
 }
 
+// ---------------------------------------------------------- auto-resume ---
+/** "14:31", or "Fri 04:00" when it is not within the next 20 hours: in the phone's own time zone. */
+export function resumeClock(ms, now = Date.now()) {
+  const t = new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+  return ms - now > 20 * 3_600_000 ? `${new Date(ms).toLocaleDateString([], { weekday: 'short' })} ${t}` : t;
+}
+
+/** A session's auto-resume after a usage limit (SessionRow.resume_state), in a few words; '' when none. */
+export function resumeWords(s, now = Date.now()) {
+  if (s?.resume_state === 'scheduled' && s.resume_at) return `Usage limit · resumes at ${resumeClock(s.resume_at, now)}`;
+  if (s?.resume_state === 'unknown') return 'Limit hit, reset time unknown';
+  if (s?.resume_state === 'capped') return 'Limit hit · auto-resume cap reached';
+  return '';
+}
+
+/** Under the chat header: when it resumes (with "Don't resume"), or why it will not by itself. */
+export function resumeBannerHtml(s, now = Date.now()) {
+  const w = resumeWords(s, now);
+  if (!w) return '';
+  const on = s.resume_state === 'scheduled';
+  const why = on ? s.resume_note : (s.resume_note || 'It will not resume by itself. Send a message to continue.');
+  return `<div class="cresume cline ${on ? 'warn' : 'bad'}"><span><b>${esc(on ? `Resumes at ${resumeClock(s.resume_at, now)}` : w)}</b>${on ? ' · after the usage limit resets' : ''}${why ? `<br><s>${esc(why)}</s>` : ''}</span>${on ? '<button type="button" class="hact" data-resume-cancel>Don\'t resume</button>' : ''}</div>`;
+}
+
 // ------------------------------------------------------------ a worker ---
 /** The top of a worker's view: who it answers to, its task, its report, and Stop. */
 export function workerHeadHtml(s, team) {
@@ -241,6 +265,7 @@ export function activityLine(manager, members = []) {
   const live = members.filter((m) => stateOf(m) === 'working');
   if (manager.pending > 0) return [manager.pending === 1 ? 'Needs your answer' : `${manager.pending} need your answer`, 'wait'];
   if (manager.status === 'fault') return ['Stopped by the billing guard', 'bad'];
+  if (manager.resume_state) return [resumeWords(manager), manager.resume_state === 'scheduled' ? '' : 'bad'];
   if (manager.activity) return [String(manager.activity), live.length || ['running', 'starting'].includes(manager.status) ? 'run' : ''];
   if (c.waiting) return [`${c.waiting} worker${c.waiting === 1 ? '' : 's'} waiting on the manager`, 'wait'];
   if (c.failed) return [`${c.failed} worker${c.failed === 1 ? '' : 's'} failed`, 'bad'];
@@ -264,7 +289,7 @@ export function projectRowHtml({ manager, members = [] }, { where = '', when = '
   const [line, tone] = activityLine(manager, crew);
   // Its workers run, but the manager itself is idle: the line says so, the badge does not claim "Working".
   const working = tone === 'run' && !idleCrewLine(manager, crew);
-  const state = tone === 'wait' ? 'Needs you' : tone === 'bad' ? 'Fault' : working ? 'Working' : '';
+  const state = tone === 'wait' ? 'Needs you' : tone === 'bad' ? (manager.resume_state ? 'Limit' : 'Fault') : working ? 'Working' : '';
   const dot = tone || 'idle';
   return `<button class="prow ${tone}" type="button" data-sid="${esc(manager.id)}" style="--h:${hueOf(manager.project || name)}">
     <span class="ptile" aria-hidden="true">${esc(letterOf(name))}</span>
@@ -301,6 +326,7 @@ export function teamStripHtml(team, { self = '', max = 2 } = {}) {
 // ============================================================== team page ===
 /** The first line of a worker's report, or how long since it did anything. */
 export function workerLine(m, now = Date.now()) {
+  if (m.resume_state) return resumeWords(m, now);
   if (m.latest) return String(m.latest).split('\n')[0].slice(0, 160);
   const sum = m.report?.summary;
   if (sum) return String(sum).split('\n').find((l) => l.trim())?.slice(0, 160) || '';

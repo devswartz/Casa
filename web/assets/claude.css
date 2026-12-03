@@ -434,3 +434,4 @@ pre.code{margin:6px 0;padding:9px 10px;border-radius:10px;background:rgba(0,0,0,
 .chidep s{text-decoration:none;color:var(--mute)}
 /* A chat never opened before, while its newest page loads (app.js renderClaude). */
 .cloading{margin:28px 0;text-align:center;color:var(--mute);font-size:13.5px}
+.cresume{display:flex;align-items:center;justify-content:space-between;gap:10px;margin:4px 12px}.cresume s{text-decoration:none;opacity:.8}.cresume .hact{flex:none}

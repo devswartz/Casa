@@ -12,7 +12,7 @@
 import { svg } from './icons.js?v=27';
 import { esc } from './parts.js?v=27';
 import { accountUsageCardsHtml, machinesDotsHtml } from './usage-view.js?v=27';
-import { activityLine, idleCrewLine, projectRowHtml, teamEventHtml, teamToolLine, teamsOf } from './team-view.js?v=27';
+import { activityLine, idleCrewLine, projectRowHtml, resumeBannerHtml, resumeClock, teamEventHtml, teamToolLine, teamsOf } from './team-view.js?v=27';
 import { agoShort, needsHtml } from './needs-view.js?v=27';
 import { terminalsModel } from './terminals-view.js?v=27';
 import { handoffCardHtml } from './handoff-view.js?v=27';
@@ -307,12 +307,24 @@ function itemHtml(ev, log, now) {
       return `<div class="cline meta${e.subtype === 'success' ? '' : ' bad'}">${e.subtype === 'success' ? 'Turn done' : esc(e.error || e.subtype)}${e.ms ? ` · ${(e.ms / 1000).toFixed(1)}s` : ''}${u.output != null ? ` · ${tokens((u.input || 0) + (u.cache_read || 0) + (u.cache_write || 0))} in / ${tokens(u.output)} out` : ''}</div>`;
     }
     case 'limit': return ''; // shown once, under the header (limitNote)
+    case 'autoresume': return autoResumeLine(e);
     case 'fault':
       return `<div class="cfault"><b>Stopped by the billing guard</b><p>${esc(e.code)}: ${esc(e.detail)}</p></div>`;
     case 'note': return `<div class="cline${e.level === 'error' ? ' bad' : e.level === 'warn' ? ' warn' : ''}">${e.link ? `<a href="#claude/${esc(e.link)}" data-sid="${esc(e.link)}">${esc(e.text)}</a>` : esc(e.text)}${e.doc ? ` · <a href="#claude/handoff/${esc(e.doc)}" data-hdoc="${esc(e.doc)}">Read the handoff</a>` : ''}</div>`;
     case 'handoff': return log.handoffs?.get(e.hid) === ev ? handoffCardHtml(e) : '';
     default: return teamEventHtml(e) ?? '';
   }
+}
+
+/** The runner's auto-resume, as a line in the transcript (runner/src/autoresume.mjs). */
+export function autoResumeLine(e) {
+  const of = e.cap != null ? ` (${e.count || 0} of ${e.cap} in 24 h)` : '';
+  if (e.state === 'scheduled') return `<div class="cline warn">Usage limit hit · resumes by itself at ${esc(resumeClock(e.due || e.at))}${e.why ? ` · ${esc(e.why)}` : ''}</div>`;
+  if (e.state === 'unknown') return `<div class="cline bad">Usage limit hit, reset time unknown: it will not resume by itself</div>`;
+  if (e.state === 'capped') return `<div class="cline bad">Usage limit hit again; not resuming by itself${esc(of)}</div>`;
+  if (e.state === 'resumed') return `<div class="cline">Resumed after the usage limit reset${esc(of)}</div>`;
+  if (e.state === 'off') return `<div class="cline">Auto-resume off${e.why ? `: ${esc(e.why)}` : ''}</div>`;
+  return '';
 }
 
 /** The one subscription warning, from the latest limit event: for the header, not the transcript. */
@@ -861,6 +873,7 @@ export function sessionHeadHtml(s, ov, online) {
   return `<div class="chead"><button class="back" data-back type="button" aria-label="Back to sessions">${svg('chevron_left')}</button>
       <span class="chead-t"><b${s.parent_id ? '' : ' data-rename'}>${esc(s.title)}</b><s><i class="cst ${cls}"></i>${line}${online ? '' : ' · <em class="coff">Offline</em>'}</s></span>
       ${s.parent_id ? '' : '<button class="cmore" data-ssheet type="button" aria-label="Session options" aria-haspopup="dialog">\u22ef</button>'}</div>
+    ${resumeBannerHtml(s)}
     ${s.status === 'fault' ? `<div class="cfault"><b>Stopped by the billing guard</b><p>${esc(s.fault || '')}</p></div>` : ''}
     ${!online ? `<div class="cwarn">${esc(machineOf(ov, s.runner, s.machine))} is offline. The history is here; a message sent now is queued and delivered when it is back.</div>` : ''}`;
 }

@@ -179,6 +179,13 @@ export interface SessionRow {
    * notify_devon), and archives itself once finished (sweepAgentJobs).
    */
   spawned_by?: string | null;
+  /**
+   * Auto-resume after a usage limit (runner feature `resume1`, its
+   * `autoresume` events): 'scheduled' (resumes at `resume_at`), 'unknown' (the
+   * limit came with no reset time) or 'capped' (the per-day cap is used);
+   * null when nothing is pending. `resume_note` is the runner's reason.
+   */
+  resume_state?: 'scheduled' | 'unknown' | 'capped' | null; resume_at?: number | null; resume_note?: string | null;
 }
 
 export type TeamRole = 'manager' | 'worker' | 'deploy';
@@ -308,6 +315,8 @@ export class ClaudeStore {
     // Migration: a held message may be a new session's FIRST message (op 'start'), held for a sleeping machine.
     // Migration: sessions an agent started (SessionRow.spawned_by).
     if (!sc.has('spawned_by')) this.db.exec('ALTER TABLE claude_sessions ADD COLUMN spawned_by TEXT');
+    // Migration: auto-resume after a usage limit (SessionRow.resume_state).
+    for (const [n, t] of [['resume_state', 'TEXT'], ['resume_at', 'INTEGER'], ['resume_note', 'TEXT']]) if (!sc.has(n!)) this.db.exec(`ALTER TABLE claude_sessions ADD COLUMN ${n} ${t}`);
     if (!new Set((this.db.prepare('PRAGMA table_info(claude_queue)').all() as { name: string }[]).map((c) => c.name)).has('op')) this.db.exec("ALTER TABLE claude_queue ADD COLUMN op TEXT NOT NULL DEFAULT 'send'");
   }
 
@@ -612,6 +621,7 @@ export function teamView(hub: Pick<ClaudeHub, 'store' | 'use'>, row: SessionRow,
       id: m.id, parent: m.parent_id, depth: m.depth, role: m.role, title: m.title, status: m.status, state: m.team_state,
       waiting: m.team_wait, model: m.model, model_reason: m.model_reason, scope: parseJson(m.scope) ?? [], branch: m.branch,
       account: m.account, account_reason: m.account_reason ?? null,
+      resume_state: m.resume_state ?? null, resume_at: m.resume_at ?? null,
       report: parseJson(m.report), budget: parseJson(m.budget), created_at: m.created_at, last_activity: m.last_activity,
       ctx: b?.ctx ?? null, weighted: b?.weighted ?? null, responses: b?.responses ?? 0,
       cache: b ? (now - b.last_ts < CACHE_WARM_MS ? 'warm' : 'cold') : null,
@@ -689,7 +699,7 @@ export interface Usage { windows: Record<string, { utilization: number; resetsAt
  */
 export const PROTOCOL = 1;
 /** Frame kinds this casa accepts beyond v1's originals; sent in `welcome`. */
-export const FEATURES = ['scan1', 'team1', 'handoff1', 'accounts1', 'update1', 'xproj1', 'projects1', 'browse1'] as const;
+export const FEATURES = ['scan1', 'team1', 'handoff1', 'accounts1', 'update1', 'xproj1', 'projects1', 'browse1', 'resume1'] as const;
 
 /** A runner's accounts (runner/src/accounts.mjs summary()): never a token. */
 export interface AccountsSummary {
@@ -1251,6 +1261,8 @@ export class ClaudeHub {
       if ((this.usage.get(a.name)?.at ?? 0) < a.usage.at) { this.usage.set(a.name, a.usage); this.persistWindows(conn, a.usage, a.name); }
     }
     this.reconcile(conn.entry.id, h.live ?? []);
+    // An archive made while it was away: its pending auto-resumes are turned off now.
+    void this.cancelArchivedResumes(conn.entry.id);
     this.updateOnHello(conn.entry.id, h.code ?? null, typeof h.updating === 'string' ? h.updating : null);
     this.wakeOnHello(conn.entry.id);
     // `features` lets a runner tell what this casa can store, so a newer
@@ -1617,6 +1629,13 @@ export class ClaudeHub {
         this.store.addRateLimit({ runner: row.runner, account: row.account, session_id: row.id, ts, info: (e.info ?? {}) as Record<string, any>, windows: (e.windows ?? null) as Record<string, any> | null });
         if (e.windows) this.usage.set(row.account, { windows: e.windows as Usage['windows'], at: ts });
       }
+    } else if (k === 'autoresume') {
+      // The runner's auto-resume state for this session (runner/src/autoresume.mjs).
+      const st = String(e.state ?? '');
+      const pending = st === 'scheduled' || st === 'unknown' || st === 'capped';
+      patch.resume_state = pending ? st as SessionRow['resume_state'] : null;
+      patch.resume_at = st === 'scheduled' && Number.isFinite(e.due) ? Number(e.due) : null;
+      patch.resume_note = pending && typeof e.why === 'string' ? e.why.slice(0, 300) : null;
     } else if (k === 'turn') {
       const u = (e.usage ?? {}) as Record<string, number>;
       if (!this.accountUnknown.has(row.id)) this.store.addTurn(row, ts, e as Record<string, any>);
@@ -1687,7 +1706,7 @@ export class ClaudeHub {
     this.fanOut(fresh, seq, ts, e);
     if (notify) void this.notify(fresh, notify, e);
     if (phone) void this.pushAll(fresh, phone.title, phone.body);
-    if (k === 'notify' && topManager) this.broadcastOverview(); // the Needs-you card
+    if ((k === 'notify' && topManager) || k === 'autoresume') this.broadcastOverview(); // the Needs-you card; "Resumes at" on the rows
     if (accountNote) { this.ingest(fresh, null, ts, accountNote); this.broadcastOverview(); }
     return seq;
   }
@@ -2291,6 +2310,41 @@ export class ClaudeHub {
     if (row.parent_id) throw new WorkerReadOnlyError();
     if (!this.store.pendingRids(row.id).includes(rid)) throw new Error('that request is no longer waiting');
     await this.request(row.runner, 'answer', { sid: row.id, rid, answer: a });
+  }
+
+  // -------------------------------------------------------- auto-resume ---
+  /**
+   * Devon's "Don't resume": the runner turns the session's auto-resume off
+   * and says so on its stream (an `autoresume` event clears the row). If the
+   * runner has nothing pending (already resumed, or a runner restart lost
+   * it), the row's stale state is cleared here, with a note.
+   */
+  async cancelResume(row: SessionRow): Promise<{ cancelled: boolean }> {
+    if (!row.resume_state) return { cancelled: false };
+    if (!this.online(row.runner)) throw new OfflineError(row.runner);
+    const r = await this.request<{ cancelled?: boolean }>(row.runner, 'autoresume_cancel', { sid: row.id });
+    if (!r?.cancelled) this.ingest(this.store.get(row.id) ?? row, null, Date.now(), { k: 'autoresume', state: 'off', why: 'nothing was pending on the runner', by: 'casa' });
+    return { cancelled: !!r?.cancelled };
+  }
+
+  /**
+   * Archived sessions must never wake up by themselves: every archived row
+   * that still shows a pending auto-resume is cancelled on its runner. Run
+   * after an archive and at each runner hello (an archive made while it was
+   * offline). A failure is a visible note, retried at the next hello.
+   */
+  async cancelArchivedResumes(runnerId?: string): Promise<number> {
+    const rows = this.store.db.prepare(`SELECT id FROM claude_sessions WHERE archived = 1 AND resume_state IS NOT NULL${runnerId ? ' AND runner = ?' : ''}`)
+      .all(...(runnerId ? [runnerId] : [])) as { id: string }[];
+    let n = 0;
+    for (const { id } of rows) {
+      const row = this.store.get(id);
+      if (!row || !this.online(row.runner)) continue;
+      try { await this.cancelResume(row); n += 1; } catch (e) {
+        this.ingest(this.store.get(id) ?? row, null, Date.now(), { k: 'note', level: 'warn', text: `Archived, but the runner did not turn off this session's auto-resume yet (${(e as Error).message}); casa retries when the runner reconnects.` });
+      }
+    }
+    return n;
   }
 
   // -------------------------------------------------------------- teams ---
