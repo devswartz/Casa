@@ -325,3 +325,64 @@ test('the web app wires the page: a More link on the people surface, a view, and
   assert.match(app, /\/\^\\\/\(claude\|map\|alerts\)/);
   assert.match(readFileSync(join(here, '..', 'web', 'index.html'), 'utf8'), /id="view-alerts"/);
 });
+
+test('store: prefs and quiet hours round-trip; all-off deletes the row; the engine uses the stored quiet hours', async () => {
+  const r = rig('live');
+  assert.deepEqual(r.alerts.prefs('devon'), []);
+  r.alerts.setPref('devon', 'vida', 'work', true, false);
+  assert.deepEqual(r.alerts.prefs('devon'), [{ viewer: 'devon', person: 'vida', place_id: 'work', arrive: true, leave: false }]);
+  r.alerts.setPref('devon', 'vida', 'work', false, false);
+  assert.deepEqual(r.alerts.prefs('devon'), []);
+  assert.equal(r.alerts.quiet('devon'), null);
+  // Quiet for the four hours around the run (house time), so this cannot flake at midnight.
+  const hm = (ms) => new Intl.DateTimeFormat('en-GB', { timeZone: 'America/Chicago', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(new Date(ms));
+  const q = { start: hm(Date.now() - 120 * MIN), end: hm(Date.now() + 120 * MIN) };
+  r.alerts.setQuiet('devon', q);
+  assert.deepEqual(r.alerts.quiet('devon'), q);
+  // Inside quiet hours: the event is derived, Devon is skipped as quiet_hours, nothing is sent.
+  r.alerts.setPref('devon', 'vida', 'work', true, false);
+  await commute(r, Date.now() - 30 * MIN);
+  assert.equal(r.sent.length, 0);
+  assert.ok(r.alerts.recent.some((e) => e.skipped.some((s) => s.user === 'devon' && s.why === 'quiet_hours')));
+  r.alerts.setQuiet('devon', null);
+  assert.equal(r.alerts.quiet('devon'), null);
+});
+
+test('API: own settings only; a person the role cannot see is a 404; bad bodies are 400; closed surface is 404', async () => {
+  const { default: Fastify } = await import('fastify');
+  const { registerPlaceAlertRoutes } = await import('../dist/place-alerts-routes.js');
+  const r = rig('dry-run');
+  // vida is visible only to admin in this roster variant.
+  const people = { visibleTo: (role) => ROSTER.filter((c) => (c.key === 'vida' ? role === 'admin' : true)).map((c) => ({ ...c })), places: () => r.people.places() };
+  const audited = [];
+  const mk = (principal, open = true) => {
+    const app = Fastify();
+    app.addHook('preHandler', (req, _rep, done) => { req.principal = principal; done(); });
+    registerPlaceAlertRoutes(app, { alerts: r.alerts, people, audit: { log: (e) => audited.push(e) }, surfaceAllowed: () => open, devicesFor: () => 0 });
+    return app;
+  };
+  const member = mk({ user: 'devon2', role: 'member', device: null });
+  const admin = mk({ user: 'devon', role: 'admin', device: null });
+  let res = await member.inject({ method: 'PUT', url: '/api/v1/place-alerts/prefs', payload: { person: 'vida', place_id: 'work', arrive: true, leave: false } });
+  assert.equal(res.statusCode, 404, 'member cannot subscribe to a person they cannot see');
+  res = await admin.inject({ method: 'PUT', url: '/api/v1/place-alerts/prefs', payload: { person: 'vida', place_id: 'work', arrive: true, leave: false } });
+  assert.equal(res.statusCode, 200);
+  assert.deepEqual(res.json().prefs, [{ person: 'vida', place_id: 'work', arrive: true, leave: false }]);
+  assert.equal(audited.length, 1);
+  res = await admin.inject({ method: 'PUT', url: '/api/v1/place-alerts/prefs', payload: { person: 'vida', place_id: 'nowhere', arrive: true, leave: false } });
+  assert.equal(res.statusCode, 404);
+  res = await admin.inject({ method: 'PUT', url: '/api/v1/place-alerts/prefs', payload: { person: 'vida', place_id: 'work', arrive: 'yes', leave: false } });
+  assert.equal(res.statusCode, 400);
+  res = await admin.inject({ method: 'PUT', url: '/api/v1/place-alerts/quiet', payload: { start: '22:00', end: '7am' } });
+  assert.equal(res.statusCode, 400);
+  res = await admin.inject({ method: 'PUT', url: '/api/v1/place-alerts/quiet', payload: { start: '22:00', end: '07:00' } });
+  assert.deepEqual(res.json().quiet, { start: '22:00', end: '07:00' });
+  res = await member.inject({ method: 'GET', url: '/api/v1/place-alerts' });
+  assert.deepEqual(res.json().people.map((p) => p.key), ['devon'], 'the member is offered only who they can see');
+  assert.deepEqual(res.json().prefs, [], 'and never sees the admin\'s preferences');
+  res = await admin.inject({ method: 'POST', url: '/api/v1/place-alerts/test' });
+  assert.equal(res.json().dry_run, true, 'dry run: the test push is logged, not sent');
+  assert.equal(r.sent.length, 0);
+  const closed = mk({ user: 'devon', role: 'admin', device: null }, false);
+  assert.equal((await closed.inject({ method: 'GET', url: '/api/v1/place-alerts' })).statusCode, 404);
+});
