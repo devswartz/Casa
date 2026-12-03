@@ -34,6 +34,7 @@ export function alertsHtml(d, note = null) {
     ${note ? `<p class="usrc ${note.ok ? '' : 'uerr'}">${esc(note.text)}</p>` : ''}
     ${others.map(person).join('')}
     ${me.map(person).join('')}
+    <section class="ucard palerts"><button class="pa-row sa-link" data-smart type="button"><span class="pa-name">Smart alerts</span><s>Arriving soon, hasn’t left, somewhere new, phone gone quiet, late</s><i aria-hidden="true">›</i></button></section>
     <section class="ucard palerts"><h3><b>Quiet hours</b><s>${q ? `on, ${esc(q.start)} to ${esc(q.end)}` : 'off'}</s></h3>
       <form class="cform" data-form="pquiet">
         <label>From<input name="start" type="time" value="${esc(q?.start || '22:00')}"></label>

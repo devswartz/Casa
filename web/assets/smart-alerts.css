@@ -1,0 +1,24 @@
+/* Map → Place alerts → Smart alerts (smart-alerts-view.js). The card, row and
+   toggle look are alerts.css's .palerts/.pa-row/.pa-tog; this adds only the
+   page frame and the threshold pickers. 44px tap targets throughout. */
+#view-smart{max-width:720px;margin-inline:auto;padding-inline:max(16px,env(safe-area-inset-left)) max(16px,env(safe-area-inset-right));padding-bottom:calc(env(safe-area-inset-bottom) + 32px)}
+@media (min-width:900px){#view-smart{padding-top:32px}}
+#view-smart .chead{margin-bottom:16px}
+#view-smart .chead-t s{white-space:normal;overflow:visible}
+.sa-opts{display:flex;flex-wrap:wrap;gap:8px 16px;margin:0 0 8px;padding:4px 2px}
+.sa-opt{display:inline-flex;align-items:center;gap:8px;min-height:44px;font-size:13px;color:var(--ink);min-width:0}
+.sa-opt span:empty{display:none}
+.sa-opt select,.sa-opt input[type="time"]{min-height:44px;padding:0 10px;border-radius:10px;font:inherit;font-size:14px;color:var(--ink);
+  background:rgba(255,255,255,.06);border:0;box-shadow:inset 0 0 0 .75px rgba(255,255,255,.14);max-width:100%}
+.sa-opt select{padding-right:6px}
+.palerts .sa-row{justify-content:space-between;flex-wrap:wrap}
+.palerts .sa-row .pa-tog{flex:1 1 auto}
+.sa-link{width:100%;cursor:pointer;text-align:left;font:inherit;color:var(--ink);border:0}
+.sa-link s{flex:1 1 auto;min-width:0;text-decoration:none;font-size:13px;opacity:.7;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sa-link .pa-name{flex:none}
+.sa-link i{font-style:normal;font-size:20px;opacity:.6;flex:none}
+#view-smart .usrc b{font-weight:600}
+@media (max-width:420px){
+  .sa-opts{flex-direction:column;align-items:stretch;gap:4px}
+  .sa-opts .sa-opt{justify-content:space-between}
+}

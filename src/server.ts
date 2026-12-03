@@ -25,6 +25,8 @@ import { registerClaudeRoutes } from './claude-routes.js';
 import { loadBuildInfo } from './build-info.js';
 import { DriveSummaries } from './drive-summary.js';
 import { registerDriveSummaryRoutes } from './drive-summary-routes.js';
+import { SmartAlerts } from './smart-alerts.js';
+import { registerSmartAlertRoutes } from './smart-alerts-routes.js';
 import { heartbeat } from './heartbeat.js';
 
 const policy = loadPolicy();
@@ -96,6 +98,22 @@ const driveSummaries = new DriveSummaries({
   mode: env.placeAlerts,
   tz: env.tz,
   people,
+  viewers: () => users.map((u) => ({ user: u.user, role: u.role, surfaceAllowed: canSurface(policy, u.role, 'people').allow })),
+  quietOf: (v) => placeAlerts.quiet(v),
+  push,
+  log: (m) => app.log.info(m),
+});
+/* Smart alerts (arriving soon, hasn't left, somewhere new, phone gone quiet,
+   late): opt-in, default off, same mode/quiet hours/permission as place
+   alerts. A paused person has no location. See src/smart-alerts.ts. */
+const smartAlerts = new SmartAlerts({
+  dataDir: env.dataDir,
+  mode: env.placeAlerts,
+  tz: env.tz,
+  cfg: { staleMs: env.locationStaleSec * 1000 },
+  people,
+  isPaused: (person) => (people as unknown as { isPaused?: (k: string) => boolean }).isPaused?.(person) === true,
+  emojiOf: (person) => personIcons.emojiOf(person),
   viewers: () => users.map((u) => ({ user: u.user, role: u.role, surfaceAllowed: canSurface(policy, u.role, 'people').allow })),
   quietOf: (v) => placeAlerts.quiet(v),
   push,
@@ -188,6 +206,7 @@ app.get('/api/v1/health', async (req, reply) => {
     // Arrival/departure alerts: mode, delivery counts and the last failure.
     place_alerts: placeAlerts.stats(),
     drive_summaries: driveSummaries.stats(),
+    smart_alerts: smartAlerts.stats(),
     signed_urls: env.signingSecret !== '',
   };
 });
@@ -686,6 +705,12 @@ registerDriveSummaryRoutes(app, {
   surfaceAllowed: (role) => canSurface(policy, role, 'people').allow,
   quietOf: (v) => placeAlerts.quiet(v),
 });
+registerSmartAlertRoutes(app, {
+  smart: smartAlerts, people, audit,
+  surfaceAllowed: (role) => canSurface(policy, role, 'people').allow,
+  quietOf: (v) => placeAlerts.quiet(v),
+  devicesFor: (user) => push.devicesFor(user).length,
+});
 
 /*
  * Claude Code from the phone. Built only when this process may have it: never
@@ -768,6 +793,7 @@ people.onChange((person) => nudge.touch(person));
 // Judged on every stored point; the 30 s tick in start() completes a dwell
 // when the phone has gone quiet on arrival. Never throws into ingest().
 people.onChange((person) => { void driveSummaries.observe(person).catch((err) => app.log.error(`drive-summary: ${(err as Error).message}`)); });
+people.onChange((person) => { void smartAlerts.observe(person).catch((err) => app.log.error(`smart-alerts: ${(err as Error).message}`)); });
 people.onChange((person) => { void placeAlerts.observe(person).catch((err) => app.log.error(`place-alerts: ${(err as Error).message}`)); });
 
 const claudeWss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 * 1024 });
@@ -868,6 +894,7 @@ const shutdown = async () => {
   for (const stop of stopHeartbeats) stop();
   placeAlerts.stop();
   driveSummaries.stop();
+  smartAlerts.stop();
   nudge.stop();
   people.stop();
   ha.stop();
@@ -888,6 +915,7 @@ ha.start();
 people.start();
 placeAlerts.start();
 driveSummaries.start();
+smartAlerts.start();
 if (env.placeAlerts !== 'live') app.log.warn(`place-alerts: mode is ${env.placeAlerts} (CASA_PLACE_ALERTS=${process.env.CASA_PLACE_ALERTS ?? ''}); nothing will be pushed`);
 await app.listen({ port: env.port, host: env.host });
 app.log.info(`casa-api listening on ${env.host}:${env.port}, policy v${policy.version}`);
