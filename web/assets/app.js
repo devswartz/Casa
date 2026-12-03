@@ -1546,7 +1546,7 @@ const CL = {
   form: {}, sending: false,
   np: { form: {}, st: {}, browse: null }, // New project: the form's values and {busy, error}
   closed: {}, // list groups the viewer collapsed, by key; outlives every repaint
-  ui: { edit: false }, // the home's Projects section in Edit (Archive / Hide project on each row)
+  ui: { edit: false, older: false }, // the home's Projects section in Edit (Archive / Hide project on each row)
   team: null, teamTimer: 0, teamSaved: null, // the open session's team (strip, worker head)
   follow: null, listY: null, sideY: 0, // see claude-scroll.js / claude-nav.js
 };
@@ -1875,9 +1875,9 @@ function claudePaintSide() {
   if (side) side.innerHTML = listHtml(CL.ov, CL.ext, Date.now(), CL.closed, claudeListUi());
 }
 
-/** What the home draws beyond the overview: whether Projects is in Edit. */
+/** What the home draws beyond the overview: whether Projects is in Edit, and whether its older rows are open. */
 function claudeListUi() {
-  return { edit: CL.ui.edit };
+  return { edit: CL.ui.edit, older: CL.ui.older };
 }
 
 /**

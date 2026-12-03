@@ -399,3 +399,10 @@ test('Projects: managers quiet for 24 h+ sit behind "See older (N)" and are all 
   assert.ok(!listHtml({ ...ov, sessions: [ov.sessions[0]] }, {}, NOW).includes('See older'));
   assert.match(listHtml({ ...ov, sessions_truncated: 3 }, {}, NOW), /3 older worker sessions not shown/);
 });
+
+test('"See older" toggles: every UI flag the click handler flips is handed to listHtml by claudeListUi', () => {
+  const app = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '../web/assets/app.js'), 'utf8');
+  const ui = app.match(/function claudeListUi\(\) \{\s*return \{([^}]*)\}/)[1];
+  for (const k of ['edit', 'older']) assert.match(ui, new RegExp(`\\b${k}: CL\\.ui\\.${k}\\b`), `claudeListUi drops ${k}`);
+  assert.match(app, /ui: \{ edit: false, older: false \}/);
+});
