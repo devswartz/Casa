@@ -1624,6 +1624,21 @@ export class People {
     return this.pauseOf(person, nowMs) !== null;
   }
 
+  /**
+   * Every pause that overlaps [fromMs, toMs), clipped to it, oldest first.
+   * For read-side aggregates (the Map's weekly recap and streaks) that must
+   * leave a paused stretch out rather than bridge it.
+   */
+  pauseWindows(person: string, fromMs: number, toMs: number): Array<[number, number]> {
+    const out: Array<[number, number]> = [];
+    for (const r of this.pauses.get(person) ?? []) {
+      const a = Math.max(fromMs, r.start_ms);
+      const b = Math.min(toMs, People.pauseEnd(r));
+      if (b > a) out.push([a, b]);
+    }
+    return out.sort((x, y) => x[0] - y[0]);
+  }
+
   /** Was a fix taken at `ts` inside any pause, current or past? */
   private pausedAt(person: string, ts: number): boolean {
     return (this.pauses.get(person) ?? []).some((r) => r.start_ms <= ts && ts < People.pauseEnd(r));

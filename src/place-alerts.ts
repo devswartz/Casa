@@ -236,6 +236,12 @@ export interface AlertsDeps {
   emojiOf?: (person: string) => string;
   /** Template picker, `n` → [0, n). Math.random when absent; tests pass seededPicker(). */
   pick?: (n: number) => number;
+  /**
+   * An extra line for an ARRIVAL push body ("Back from a 120-mile adventure
+   * 🎉"), per viewer, or null. The Map's fun set (src/fun.ts `cheer`): only
+   * for Home after a long trip, and only for a viewer who opted in.
+   */
+  cheer?: (person: string, placeId: string, arrivedMs: number, viewer: string) => string | null;
   /** Every casa user who could be told anything, with their role. */
   viewers: () => Viewer[];
   push: {
@@ -431,7 +437,11 @@ export class PlaceAlerts {
     const errors: string[] = [];
     const flair = this.flairFor(e, pc);
     for (const viewer of send) {
-      const { title, body } = alertText(e, pc?.name ?? e.person, viewer, this.timeLabel(e.at_ms), flair);
+      const words = alertText(e, pc?.name ?? e.person, viewer, this.timeLabel(e.at_ms), flair);
+      let cheer: string | null = null;
+      if (e.kind === 'arrive') { try { cheer = this.deps.cheer?.(e.person, e.place_id, e.at_ms, viewer) ?? null; } catch { /* a cheer is decoration */ } }
+      const { title } = words;
+      const body = cheer ? `${words.body} · ${cheer}` : words.body;
       if (this.deps.mode === 'dry-run') {
         this.counts.would_send += 1;
         this.deps.log(`place-alerts DRY RUN: would push to ${viewer}: "${title}" (${body})`);

@@ -42,6 +42,7 @@ import { svg } from './icons.js?v=32';
    rather than a dumbbell that collapses to a slash at picker size. This
    module must never map a kind to a glyph itself. */
 import { PLACE_KINDS, placeGlyph } from './places.js?v=32';
+import { badgeGlyph, burst, cheersDue, funCardHtml, loadSeen, moodBadgeHtml, moodOf, saveSeen, statusBubbleHtml, statusChipHtml, toastText } from './fun-view.js?v=32';
 import { esc, statsHtml } from './parts.js?v=32';
 /* The line itself: loose readings dropped, split at silences, thinned and
    curved. Pure arithmetic, kept in its own module so it is testable alone. */
@@ -955,6 +956,8 @@ export function mapShellHtml() {
         aria-label="My map icon" hidden></button>
       <button class="people-mapbtn" data-map-alerts="1" type="button"
         aria-label="Place alerts">${svg('notifications')}</button>
+      <button class="people-mapbtn" data-map-fun="1" type="button"
+        aria-label="Fun: status, streaks and week in review">${svg('auto_awesome')}</button>
       <button class="people-mapbtn" data-map-history="1" type="button"
         aria-label="History">${svg('replay')}</button>
       <button id="map-layer" class="people-mapbtn" data-map-layer="1" type="button"
@@ -1050,7 +1053,7 @@ export function memberRow(p, hue, initials, now, st) {
       role="button" tabindex="0" data-map-person="${esc(p.key)}" style="--h:${esc(hue)}">
     <span class="people-av${isPet(p) ? ' pet' : ''}${emojiOf(p) ? ' emo' : ''}">${glyphHtml(p, initials)}</span>
     <span class="people-who">
-      <b>${esc(p.name)}${p.is_me ? '<s class="map-you">you</s>' : ''}</b>
+      <b>${esc(p.name)}${p.is_me ? '<s class="map-you">you</s>' : ''}${statusChipHtml(p)}</b>
       <s class="people-at">${p.paused ? '<span class="map-pausemark" aria-hidden="true">⏸</span>' : ''}${esc(whereLine(p))}</s>
     </span>
     <span class="map-fresh">${speedChip(p, now)}
@@ -1126,10 +1129,15 @@ export function pinHtml(p, hue, initials, now, st, tight = false) {
   const hollow = isRecent(p) ? ''
     : ';background:transparent;opacity:.66;color:hsl(var(--h) 74%);box-shadow:inset 0 0 0 2px hsl(var(--h) 52%)';
   const cls = ['people-mk', isPet(p) ? 'pet' : '', st.asking === p.key ? 'asking' : '',
-    st.key === p.key ? 'sel' : '', emojiOf(p) ? 'emo' : '', isRecent(p) ? '' : 'old', p.paused ? 'paused' : ''].filter(Boolean).join(' ');
+    st.key === p.key ? 'sel' : '', emojiOf(p) ? 'emo' : '', isRecent(p) ? '' : 'old', p.paused ? 'paused' : '',
+    /* The fun set's moods (fun-view.js): driving, asleep at Home, just arrived. CSS only. */
+    ...moodOf(p, now)].filter(Boolean).join(' ');
+  const mood = moodOf(p, now);
+  const fun = (mood.includes('fun-arrive') ? `<em class="fun-ring" style="--h:${esc(hue)}" aria-hidden="true"></em>` : '')
+    + moodBadgeHtml(mood) + statusBubbleHtml(p, tight);
   if (p.paused) {
     const word = pausedLine(p, now);
-    return `<i class="${cls}" style="--h:${esc(hue)}${hollow}">${glyphHtml(p, initials)}</i>`
+    return `${fun}<i class="${cls}" style="--h:${esc(hue)}${hollow}">${glyphHtml(p, initials)}</i>`
       + `<s class="map-cuff paused" title="${esc(word)}">⏸ ${esc(tight ? 'Paused' : word)}</s>`;
   }
   const long = num(p.last_ms) == null ? '' : ago(now - Number(p.last_ms));
@@ -1140,7 +1148,7 @@ export function pinHtml(p, hue, initials, now, st, tight = false) {
      the pin itself says "on the road" without opening the card. */
   const mps = age ? liveSpeedMps(p, now) : null;
   const cuff = mps == null ? age : `${peopleMph(mps)} · ${age}`;
-  return `<i class="${cls}" style="--h:${esc(hue)}${hollow}">${glyphHtml(p, initials)}</i>`
+  return `${fun}<i class="${cls}" style="--h:${esc(hue)}${hollow}">${glyphHtml(p, initials)}</i>`
     + (cuff ? `<s class="map-cuff${mps == null ? '' : ' go'}" title="${esc(long)}">${esc(cuff)}</s>` : '');
 }
 
@@ -1458,7 +1466,7 @@ export function dayHtml(st) {
 export function placesSheetHtml(st) {
   const rows = (st.places || []).map((pl) =>
     `<button class="map-plrow" data-map-place="${esc(pl.id)}" type="button">
-      <span class="people-plg">${svg(placeGlyph(pl.icon))}</span>
+      <span class="people-plg">${svg(badgeGlyph(pl, placeGlyph))}</span>
       <b>${esc(pl.name)}</b>
       <span class="people-go">${svg('chevron_right')}</span></button>`).join('');
   return `<div class="people-card-sheet map-set">
@@ -1659,6 +1667,7 @@ export function createMapTab(deps) {
       st.staleSec = d.stale_sec || st.staleSec;
       st.refused = d.refused || null;
       st.presenceFault = d.presence_fault || null;
+      st.funPrefs = d.fun_prefs || null;
       st.err = null;
       st.offline = false;
     } catch (err) {
@@ -1678,7 +1687,31 @@ export function createMapTab(deps) {
     }
     if (st.key) await loadTimeline();
     paint();
+    cheer();
     askOnOpen();
+  }
+
+  /* HOMECOMINGS: a burst and a toast, once per arrival per browser, while
+     the map is on screen and only if this viewer has them on (fun-view.js). */
+  function cheer() {
+    if (!visible() || !st.people) return;
+    const seen = loadSeen();
+    const due = cheersDue(st.people, st.funPrefs, seen);
+    if (!due.length) return;
+    due.forEach((p, i) => {
+      seen.add(`${p.key}@${p.fun.homecoming.at_ms}`);
+      setTimeout(() => burst(host(), toastText(p, Number(p.fun.homecoming.at_ms) % 3)), i * 1600);
+    });
+    saveSeen(seen);
+  }
+
+  /* Clear somebody's status: yourself, or anybody for an admin (`can_clear_status`). */
+  async function clearStatus(key) {
+    const r = await api(`/api/v1/people/${encodeURIComponent(key)}/status`, { method: 'DELETE' });
+    if (!r.ok) { banner(r.status === 403 ? 'Only they or an admin can clear that.' : 'Couldn’t clear the status.'); return; }
+    st.people = (st.people || []).map((p) => (p.key === key && p.fun ? { ...p, fun: { ...p.fun, status: null } } : p));
+    paint();
+    banner('Status cleared.', 'ok');
   }
 
   async function loadTimeline() {
@@ -1852,7 +1885,7 @@ export function createMapTab(deps) {
          behind "Whole day" so the card stays short and the route gets the
          phone. */
       onTrip = tripNav(rows, st.trip).at >= 0;
-      scroll.innerHTML = (onTrip ? '' : personActsHtml(sel, v, moving)) + dayHtml(v);
+      scroll.innerHTML = (onTrip ? '' : funCardHtml(sel) + personActsHtml(sel, v, moving)) + dayHtml(v);
     } else if (st.err) {
       scroll.innerHTML = `<p class="empty">${esc(st.err)}</p>`;
     } else if (!st.people) {
@@ -2170,7 +2203,7 @@ export function createMapTab(deps) {
          only in the editor and the list — if it changed a row and nothing
          else it would not be worth having. */
       const html = `<i class="people-pl${editing ? ' editing' : ''}"><span class="people-plg">${
-        svg(placeGlyph(pl.icon))}</span><b>${esc(pl.name)}</b></i>`;
+        svg(badgeGlyph(pl, placeGlyph))}</span><b>${esc(pl.name)}</b></i>`;
       let lab = st.labels.get(pl.id);
       if (!lab) {
         lab = L.marker(ll, {
@@ -2768,6 +2801,10 @@ export function createMapTab(deps) {
       }
 
       if (ev.target.closest('[data-map-alerts]')) { closeSheets(); go('map/alerts'); return; }
+      if (ev.target.closest('[data-map-fun]')) { closeSheets(); go('map/fun'); return; }
+      if (ev.target.closest('[data-fun-open]')) { closeSheets(); go('map/fun/status'); return; }
+      const fc = ev.target.closest('[data-fun-clear]');
+      if (fc) { clearStatus(fc.dataset.funClear); return; }
       if (ev.target.closest('[data-map-history]')) { closeSheets(); go(st.key ? `map/history/${st.key}/${st.day || peopleToday()}` : 'map/history'); return; }
       if (ev.target.closest('[data-map-layer]')) { setBase((st.base || readBase()) === 'sat' ? 'map' : 'sat'); return; }
       if (ev.target.closest('[data-map-fit]')) { st.fitFor = null; syncMap(); return; }

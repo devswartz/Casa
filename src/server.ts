@@ -27,6 +27,8 @@ import { loadBuildInfo } from './build-info.js';
 import { DriveSummaries } from './drive-summary.js';
 import { registerDriveSummaryRoutes } from './drive-summary-routes.js';
 import { SmartAlerts } from './smart-alerts.js';
+import { Fun } from './fun.js';
+import { registerFunRoutes } from './fun-routes.js';
 import { registerSmartAlertRoutes } from './smart-alerts-routes.js';
 import { heartbeat } from './heartbeat.js';
 
@@ -88,6 +90,18 @@ const haMqtt = new HaMqttPublisher(haMqttConfigFromEnv(), people, (m) => app.log
  * through People.alertView() and sends through the one APNs channel. Every
  * preference defaults off; see src/place-alerts.ts for the four gates.
  */
+/* The Map's fun set (status, streaks, weekly recap, homecomings): see
+   src/fun.ts. Opt-in pushes use the place-alerts mode and quiet hours. */
+const fun: Fun = new Fun({
+  dataDir: env.dataDir,
+  tz: env.tz,
+  mode: env.placeAlerts,
+  people,
+  viewers: () => users.map((u) => ({ user: u.user, role: u.role, surfaceAllowed: canSurface(policy, u.role, 'people').allow })),
+  quietOf: (v) => placeAlerts.quiet(v),
+  push,
+  log: (m) => app.log.info(m),
+});
 const placeAlerts = new PlaceAlerts({
   dataDir: env.dataDir,
   mode: env.placeAlerts,
@@ -95,6 +109,7 @@ const placeAlerts = new PlaceAlerts({
   cfg: alertConfig(env.locationMinDwellSec),
   people,
   emojiOf: (person) => personIcons.emojiOf(person),
+  cheer: (person, placeId, arrivedMs, viewer): string | null => fun.cheer(person, placeId, arrivedMs, viewer),
   viewers: () => users.map((u) => ({ user: u.user, role: u.role, surfaceAllowed: canSurface(policy, u.role, 'people').allow })),
   push,
   log: (m) => app.log.info(m),
@@ -221,6 +236,7 @@ app.get('/api/v1/health', async (req, reply) => {
     place_alerts: placeAlerts.stats(),
     drive_summaries: driveSummaries.stats(),
     smart_alerts: smartAlerts.stats(),
+    fun: fun.stats(),
     signed_urls: env.signingSecret !== '',
   };
 });
@@ -718,7 +734,7 @@ const presenceFault = (): string | null => {
   if (!d.ok && d.casa_radius_m !== null && d.ha_radius_m !== null) return d.reason;
   return null;
 };
-registerRoutes(app, { policy, audit, ha, push, chat, people, creds, icons: personIcons, presenceFault });
+registerRoutes(app, { policy, audit, ha, push, chat, people, creds, icons: personIcons, fun, presenceFault });
 registerPlaceAlertRoutes(app, {
   alerts: placeAlerts, people, audit,
   surfaceAllowed: (role) => canSurface(policy, role, 'people').allow,
@@ -728,6 +744,12 @@ registerDriveSummaryRoutes(app, {
   drives: driveSummaries, people, audit,
   surfaceAllowed: (role) => canSurface(policy, role, 'people').allow,
   quietOf: (v) => placeAlerts.quiet(v),
+});
+registerFunRoutes(app, {
+  fun, people, audit,
+  surfaceAllowed: (role) => canSurface(policy, role, 'people').allow,
+  quietOf: (v) => placeAlerts.quiet(v),
+  devicesFor: (user) => push.devicesFor(user).length,
 });
 registerSmartAlertRoutes(app, {
   smart: smartAlerts, people, audit,
@@ -933,6 +955,7 @@ const shutdown = async () => {
   placeAlerts.stop();
   driveSummaries.stop();
   smartAlerts.stop();
+  fun.stop();
   await haMqtt.stop();
   nudge.stop();
   people.stop();
@@ -956,6 +979,7 @@ haMqtt.start();
 placeAlerts.start();
 driveSummaries.start();
 smartAlerts.start();
+fun.start();
 if (env.placeAlerts !== 'live') app.log.warn(`place-alerts: mode is ${env.placeAlerts} (CASA_PLACE_ALERTS=${process.env.CASA_PLACE_ALERTS ?? ''}); nothing will be pushed`);
 await app.listen({ port: env.port, host: env.host });
 app.log.info(`casa-api listening on ${env.host}:${env.port}, policy v${policy.version}`);

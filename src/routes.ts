@@ -33,6 +33,7 @@ import { Media, mediaConfigFromEnv } from './movies.js';
 import { registerMoviesRoutes } from './movies-routes.js';
 import { Books, booksConfigFromEnv } from './books.js';
 import { registerBooksRoutes } from './books-routes.js';
+import { badgeOf, type Fun } from './fun.js';
 import { catalog as iconCatalog, iconDef, mayEditIcon, ringDef, type PersonIcons, type ResolvedIcon } from './person-icons.js';
 import { DemoMedia, mediaBackends, registerMediaDemoRoutes } from './media-demo.js';
 
@@ -50,6 +51,8 @@ export interface Deps {
   books?: Books;
   /** Map icons. Absent (older tests): every row is served with no icon. */
   icons?: PersonIcons;
+  /** The Map's fun set (src/fun.ts). Absent (older tests): rows carry no status, streak or homecoming. */
+  fun?: Fun;
   /**
    * One sentence when Casa's link to Home Assistant's presence is broken
    * (MQTT publisher enabled but not connected, Home radius drifted from
@@ -1280,6 +1283,9 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
    * first name — a guess that silently picks the wrong person's coordinates
    * the day a name changes. The session already knows; say so.
    */
+  const funOf = (x: PersonLive) => {
+    try { return deps.fun!.rowFun(x); } catch (err) { app.log.error(`fun: row for ${x.key} failed: ${(err as Error).message}`); return null; }
+  };
   const peopleFor = (p: Principal, rows: PersonLive[]): Array<PersonLive & ResolvedIcon & { is_me: boolean; can_icon: boolean; can_pause: boolean }> => {
     const allowed = new Set(people.visibleTo(p.role).map((c) => c.key));
     const mine = people.list().find((c) => c.key === p.user)?.key ?? null;
@@ -1292,6 +1298,10 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
       /* Pausing is the same rule: yourself, or an admin. A tracker (the
          dog's collar) has nobody to ask for privacy, so it is not offered. */
       can_pause: x.kind === 'person' && mayEditIcon(p, x.key),
+      /* The fun set: status (set by the person only, cleared by them or an
+         admin), the automatic driving status, streaks and a fresh homecoming.
+         All derived for a row the caller may already see. */
+      ...(deps.fun ? { fun: funOf(x), can_status: x.key === p.user, can_clear_status: mayEditIcon(p, x.key) } : {}),
     }));
   };
 
@@ -1403,6 +1413,8 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
       asof_ms: Date.now(),
       stale_sec: env.locationStaleSec,
       people: rows,
+      /* The caller's own "celebrate homecomings on the map" switch (default on). */
+      ...(deps.fun ? { fun_prefs: { celebrate: deps.fun.viewerPrefs(p.user).celebrate } } : {}),
       presence_fault: deps.presenceFault?.() ?? null,
       refused: {
         since_ms: all.since_ms,
@@ -1559,7 +1571,9 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
   app.get('/api/v1/places', async (req, reply) => {
     const p = gate(req, reply, 'people');
     if (!p) return;
-    return { places: people.places() };
+    /* `badge`: the kind the map draws for it — the editor's kind, else a
+       guess from the name (src/fun.ts badgeOf), else null. */
+    return { places: people.places().map((q) => ({ ...q, badge: badgeOf(q) })) };
   });
 
   /*

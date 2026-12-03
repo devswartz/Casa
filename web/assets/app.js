@@ -36,6 +36,7 @@ import { askManagerDraft, composerChipsHtml, limitBanner, readAlongHtml, session
 import { meterHtml, settingsHtml, usageHtml } from './usage-view.js?v=32';
 import { alertsHtml } from './alerts-view.js?v=32';
 import { mountSmart } from './smart-alerts-view.js?v=32';
+import { mountFun } from './fun-view.js?v=32';
 import { createHistory } from './history-view.js?v=32';
 import { archiveAllCopy, archiveItems, terminalsHtml, terminalsModel, wireSwipe } from './terminals-view.js?v=32';
 
@@ -1514,7 +1515,7 @@ const MAP = createMapTab({
   banner,
   confirmSheet,
   me: () => S.me,
-  visible: () => S.view === 'map' && S.route !== 'map/alerts' && S.route !== 'map/smart' && !String(S.route).startsWith('map/history') && !document.hidden,
+  visible: () => S.view === 'map' && S.route !== 'map/alerts' && S.route !== 'map/smart' && !String(S.route).startsWith('map/fun') && !String(S.route).startsWith('map/history') && !document.hidden,
   go: (route) => { location.hash = route; },
   onDenied: () => { renderTabs(); if (S.view === 'map') show_('home'); },
 });
@@ -3455,6 +3456,7 @@ async function renderAlerts() {
   el.onclick = async (ev) => {
     if (ev.target.closest('[data-back]')) { show_('map'); return; }
     if (ev.target.closest('[data-smart]')) { show_('map/smart'); return; }
+    if (ev.target.closest('[data-fun-link]')) { show_('map/fun'); return; }
     if (ev.target.closest('[data-ptest]')) {
       const d = await send('/api/v1/place-alerts/test', 'POST', {});
       if (!d) return;
@@ -3535,7 +3537,7 @@ function show_(route, push = true) {
   if (route === 'alerts') { route = 'map/alerts'; push = true; }
   const [view, sub] = String(route).split('/');
   // Map → Place alerts is a screen of its own inside the Map tab.
-  const panel = view === 'map' && sub === 'alerts' ? 'alerts' : view === 'map' && sub === 'smart' ? 'smart' : view === 'map' && sub === 'history' ? 'history' : view;
+  const panel = view === 'map' && sub === 'alerts' ? 'alerts' : view === 'map' && sub === 'smart' ? 'smart' : view === 'map' && sub === 'fun' ? 'fun' : view === 'map' && sub === 'history' ? 'history' : view;
   S.route = route;
   S.view = view;
   // Deep links: the native shell turns casa://camera/front_door into a path,
@@ -3557,6 +3559,8 @@ function show_(route, push = true) {
   else if (panel === 'alerts') renderAlerts();
   // Map → Place alerts → Smart alerts: web/assets/smart-alerts-view.js wires itself.
   else if (panel === 'smart') mountSmart($('view-smart'), { api, apiJson, back: () => show_('map/alerts'), current: () => S.route === 'map/smart' });
+  // Map → Fun (status, streaks, week in review): web/assets/fun-view.js wires itself.
+  else if (panel === 'fun') mountFun($('view-fun'), { api, apiJson, back: () => show_('map'), current: () => String(S.route).startsWith('map/fun'), focus: () => S.route });
   else if (panel === 'history') HISTORY.show(route);
   else if (view === 'map') MAP.show(sub || null);
   else if (view === 'claude') renderClaude(route);
