@@ -22,6 +22,7 @@ import {
   FUTURE_TOLERANCE_MS, IngestLimiter, RejectedFixes, TRACK_MAX, collectsForCasa,
   implausibleFix, isIngestFault, type People, type PersonLive, type Place,
 } from './people.js';
+import { historyDay } from './history.js';
 import { DEVICE_SCOPE, type DeviceCreds } from './devicecreds.js';
 import { getTile, parseTile, type TileLayer } from './tiles.js';
 import { iconFor } from './icons.js';
@@ -1371,6 +1372,24 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
       // must say so rather than quietly flattening someone's afternoon.
       const { visits, track, truncated } = people.timeline(req.params.key, day, env.tz);
       return { person: req.params.key, day, tz: env.tz, visits, track, truncated };
+    },
+  );
+
+  /*
+   * HISTORY: one person's day as stops and trips (src/history.ts). Gated
+   * exactly like /timeline — the `people` surface, then `maySeePerson()`, a
+   * malformed day is a 404 — because it is the same data, segmented.
+   */
+  app.get<{ Params: { key: string }; Querystring: { day?: string } }>(
+    '/api/v1/people/:key/history',
+    async (req, reply) => {
+      const p = gate(req, reply, 'people');
+      if (!p) return;
+      if (!maySeePerson(p, req.params.key)) return notFound(reply);
+      const day = req.query.day ?? peopleLocalDay(Date.now());
+      if (!peopleIsDay(day)) return notFound(reply);
+      const h = historyDay(people, req.params.key, day, env.tz);
+      return { person: req.params.key, day, tz: env.tz, today: peopleLocalDay(Date.now()), keep_days: env.locationKeepDays, ...h };
     },
   );
 

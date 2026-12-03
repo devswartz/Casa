@@ -928,6 +928,8 @@ export function mapShellHtml() {
         aria-label="My map icon" hidden></button>
       <button class="people-mapbtn" data-map-alerts="1" type="button"
         aria-label="Place alerts">${svg('notifications')}</button>
+      <button class="people-mapbtn" data-map-history="1" type="button"
+        aria-label="History">${svg('replay')}</button>
       <button id="map-layer" class="people-mapbtn" data-map-layer="1" type="button"
         aria-label="Switch to satellite view" aria-pressed="false">${LAYERS_SVG}</button>
       <button class="people-mapbtn" data-map-fit="1" type="button"
@@ -2669,6 +2671,7 @@ export function createMapTab(deps) {
       }
 
       if (ev.target.closest('[data-map-alerts]')) { closeSheets(); go('map/alerts'); return; }
+      if (ev.target.closest('[data-map-history]')) { closeSheets(); go(st.key ? `map/history/${st.key}/${st.day || peopleToday()}` : 'map/history'); return; }
       if (ev.target.closest('[data-map-layer]')) { setBase((st.base || readBase()) === 'sat' ? 'map' : 'sat'); return; }
       if (ev.target.closest('[data-map-fit]')) { st.fitFor = null; syncMap(); return; }
       if (ev.target.closest('[data-map-raise]')) { st.detent = 'rest'; paint(); return; }
