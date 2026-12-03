@@ -19,11 +19,11 @@ import { serveStatic } from './static.js';
 import { MapNudge, fanOut } from './nudge.js';
 import { PlaceAlerts, alertConfig } from './place-alerts.js';
 import { registerPlaceAlertRoutes } from './place-alerts-routes.js';
-import { DriveSummaries } from './drive-summary.js';
-import { registerDriveSummaryRoutes } from './drive-summary-routes.js';
 import { ClaudeHub, ClaudeStore, authenticateRunner, claudeAvailableFor, parseRunners, parseWake } from './claude.js';
 import { registerClaudeRoutes } from './claude-routes.js';
 import { loadBuildInfo } from './build-info.js';
+import { DriveSummaries } from './drive-summary.js';
+import { registerDriveSummaryRoutes } from './drive-summary-routes.js';
 import { heartbeat } from './heartbeat.js';
 
 const policy = loadPolicy();
