@@ -202,3 +202,22 @@ test('runner: browse1 is advertised; list_dirs answers under home only and never
   assert.equal(sub.data.parent, home);
   assert.match((await req('list_dirs', { path: '/etc' })).error, /outside the folders/);
 });
+
+test('runner: mkdir1 is advertised; make_dir creates one folder under home, never in the worktree or config folder, never outside', async () => {
+  const { r, req, home } = makeRunner();
+  assert.ok(r.hello().features.includes('mkdir1'));
+  const ok = await req('make_dir', { parent: `${home}/new`, name: 'garden' });
+  assert.equal(ok.ok, true, ok.error);
+  assert.equal(ok.data.path, join(home, 'new', 'garden'));
+  assert.equal(ok.data.created, 'garden');
+  assert.deepEqual((await req('list_dirs', { path: `${home}/new` })).data.dirs, ['garden', 'sub']);
+  assert.match((await req('make_dir', { parent: `${home}/new`, name: 'garden' })).error, /already exists/);
+  assert.match((await req('make_dir', { parent: join(home, 'cfg'), name: 'x' })).error, /runner's own folder/);
+  assert.match((await req('make_dir', { parent: '/etc', name: 'x' })).error, /outside the folders/);
+  assert.match((await req('make_dir', { parent: home, name: '../x' })).error, /one level at a time/);
+  assert.match((await req('make_dir', { name: 'x' })).error, /needs the folder/);
+  // A runner without a config path still creates (only the config folder is out of bounds then).
+  const np = makeRunner({ noPath: true });
+  assert.ok(np.r.hello().features.includes('mkdir1'));
+  assert.equal((await np.req('make_dir', { parent: np.home, name: 'fresh' })).ok, true);
+});

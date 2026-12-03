@@ -15,7 +15,7 @@ import { classify, liveRegistry, tagTranscripts } from './external.mjs';
 import { normalizeStored } from './normalize.mjs';
 import { withinProjects } from './config.mjs';
 import { addProject, checkProject } from './projects.mjs';
-import { listDirs } from './browse.mjs';
+import { listDirs, makeDir } from './browse.mjs';
 import { MANAGER_MODE, Team, textOfContent } from './team.mjs';
 import { Worktrees } from './worktree.mjs';
 import { digest, gitState, saveDoc } from './handoff.mjs';
@@ -54,11 +54,15 @@ import { AutoResume, CONTINUE_TEXT } from './autoresume.mjs';
  * the user's home (or a configured projectRoot), for the New project folder
  * picker (src/browse.mjs).
  *
+ * `mkdir1`: op `make_dir {parent, name}` creates one empty folder inside a
+ * folder list_dirs may show (same roots, never inside the runner's own
+ * folders, never over anything that exists) and answers with its listing.
+ *
  * `resume1`: a session whose turn ended on the usage limit is resumed by
  * itself after the reset (src/autoresume.mjs); its stream carries
  * `autoresume` events, and op `autoresume_cancel {sid}` turns it off.
  */
-export const RUNNER_FEATURES = Object.freeze(['team1', 'handoff1', 'accounts1', 'retire1', 'update1', 'wake1', 'projects1', 'browse1', 'resume1']);
+export const RUNNER_FEATURES = Object.freeze(['team1', 'handoff1', 'accounts1', 'retire1', 'update1', 'wake1', 'projects1', 'browse1', 'resume1', 'mkdir1']);
 
 /** A team node in one of these is finished or put away: an auto-resume never wakes it. */
 export const NO_RESUME_STATES = Object.freeze(['stopped', 'rotated', 'rotating', 'done', 'failed', 'blocked']);
@@ -537,6 +541,11 @@ export class Runner {
     return r;
   }
 
+  /** Where New project's folder picker may look and create: the user's home, then config "projectRoots". */
+  browseRoots() {
+    return [this.o.parentEnv.HOME ?? this.o.parentEnv.USERPROFILE ?? homedir(), ...(this.c.projectRoots ?? [])];
+  }
+
   // ---------------------------------------------------------- requests ---
   async onRequest(f) {
     const reply = (ok, data) => this.o.link.send({ type: 'reply', rid: f.rid, ok, ...(ok ? { data } : { error: String(data) }) });
@@ -756,7 +765,12 @@ export class Runner {
         return this.team.transfer(n, { sid: String(a.new_sid), content: a.content, settings: t, title: a.title ?? null, model: a.model ?? null });
       }
       case 'add_project': return this.addProject(a);
-      case 'list_dirs': return listDirs(a.path, { roots: [this.o.parentEnv.HOME ?? this.o.parentEnv.USERPROFILE ?? homedir(), ...(this.c.projectRoots ?? [])] });
+      case 'list_dirs': return listDirs(a.path, { roots: this.browseRoots() });
+      case 'make_dir': {
+        const r = makeDir(a.parent, a.name, { roots: this.browseRoots(), avoid: [this.worktreeRoot, this.o.configPath ? dirname(this.o.configPath) : null].filter(Boolean) });
+        this.log(`folder created for New project: ${r.path}`);
+        return r;
+      }
       case 'self_update': return await this.selfUpdate(a);
       case 'wake': return await (this.o.wake ?? sendWake)({ mac: a.mac, broadcast: a.broadcast, ip: a.ip });
       default: throw new Error(`unknown op ${op}`);
