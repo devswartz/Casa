@@ -19,6 +19,7 @@ import { CRED_PREFIX, DeviceCreds, denyScoped, devicePrincipal } from './devicec
 import { serveStatic } from './static.js';
 import { MapNudge, fanOut } from './nudge.js';
 import { PlaceAlerts, alertConfig } from './place-alerts.js';
+import { HaNotify, NOTIFY_PATH } from './ha-notify.js';
 import { registerPlaceAlertRoutes } from './place-alerts-routes.js';
 import { PersonIcons } from './person-icons.js';
 import { ClaudeHub, ClaudeStore, authenticateRunner, claudeAvailableFor, parseRunners, parseWake } from './claude.js';
@@ -221,6 +222,7 @@ app.get('/api/v1/health', async (req, reply) => {
     place_alerts: placeAlerts.stats(),
     drive_summaries: driveSummaries.stats(),
     smart_alerts: smartAlerts.stats(),
+    ha_notify: haNotify.stats(),
     signed_urls: env.signingSecret !== '',
   };
 });
@@ -498,6 +500,9 @@ app.addHook('preHandler', async (req, reply) => {
   // The signature is only ever minted for an asset the policy already allowed.
   if (req.url.startsWith('/api/v1/s/')) return;
   if (req.url.startsWith('/api/v1/public/')) return;
+  // HA's push endpoint carries its own static bearer (src/ha-notify.ts). Exact
+  // method+path match, never a prefix: it is a credential for this ONE route.
+  if (req.method === 'POST' && req.url.split('?')[0] === NOTIFY_PATH) return;
   try {
     req.principal = await principalFor(req);
     /*
@@ -719,6 +724,12 @@ const presenceFault = (): string | null => {
   return null;
 };
 registerRoutes(app, { policy, audit, ha, push, chat, people, creds, icons: personIcons, presenceFault });
+/* Home Assistant -> phone push (src/ha-notify.ts, docs/ha-notify.md). */
+const haNotify = new HaNotify({
+  dataDir: env.dataDir, audit, token: () => process.env.CASA_HA_NOTIFY_TOKEN ?? '',
+  users: () => users.map((u) => u.user), defaultTo: process.env.CASA_HA_NOTIFY_TO ?? 'devon', push,
+});
+haNotify.register(app);
 registerPlaceAlertRoutes(app, {
   alerts: placeAlerts, people, audit,
   surfaceAllowed: (role) => canSurface(policy, role, 'people').allow,
