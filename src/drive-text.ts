@@ -9,8 +9,8 @@
  * are deterministic).
  */
 import type { MoveSeg } from './trips.js';
+import { fmtSpeed } from './units.js';
 
-const MPS_TO_MPH = 2.2369363;
 const M_PER_MI = 1609.344;
 
 /** 12.4 mi under 100, whole miles above. */
@@ -27,7 +27,7 @@ export function minutes(ms: number): string {
   return r ? `${h} h ${r} min` : `${h} h`;
 }
 
-export const mph = (mps: number): string => `${Math.round(mps * MPS_TO_MPH)} mph`;
+export const mph = (mps: number): string => fmtSpeed(mps);
 
 /* {who} is "Vida" or "You"; {whose} is "Vida's" or "Your"; {to} a saved place. */
 const TITLES_TO_PLACE = [

@@ -33,6 +33,7 @@ import { mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import YAML from 'yaml';
 import { env } from './config.js';
+import { fmtDistance } from './units.js';
 import type { HaClient, HaState } from './ha.js';
 
 export interface PersonConfig {
@@ -422,6 +423,15 @@ const numOrNull = (v: unknown): number | null => {
 };
 
 // ------------------------------------------------------------------ pure ---
+
+/** What the fault bar says when Casa's Home and zone.home disagree: only the
+ *  fields that differ (radius beyond 1 m, centres beyond 10 m), in feet. */
+export function homeDriftReason(casaRadiusM: number, haRadiusM: number, centreM: number): string {
+  const bits: string[] = [];
+  if (Math.abs(casaRadiusM - haRadiusM) > 1) bits.push(`radius ${fmtDistance(casaRadiusM)} vs ${fmtDistance(haRadiusM)}`);
+  if (centreM > 10) bits.push(`centres ${fmtDistance(centreM)} apart`);
+  return `Home differs from zone.home: ${bits.join(', ')}`;
+}
 
 /** Great-circle distance in metres. */
 export function haversineM(aLat: number, aLon: number, bLat: number, bLon: number): number {
@@ -1800,7 +1810,7 @@ export class People {
     const ok = centre <= 10 && Math.abs(home.radius_m - zr) <= 1;
     return {
       ok,
-      reason: ok ? null : `Home differs from zone.home: radius ${home.radius_m} m vs ${zr} m, centres ${centre} m apart`,
+      reason: ok ? null : homeDriftReason(home.radius_m, zr, centre),
       casa_radius_m: home.radius_m, ha_radius_m: zr, centre_m: centre,
     };
   }

@@ -44,6 +44,7 @@ import { svg } from './icons.js?v=33';
 import { PLACE_KINDS, placeGlyph } from './places.js?v=33';
 import { badgeGlyph, burst, cheersDue, funCardHtml, loadSeen, moodBadgeHtml, moodOf, saveSeen, statusBubbleHtml, statusChipHtml, toastText } from './fun-view.js?v=33';
 import { esc, statsHtml } from './parts.js?v=33';
+import { fmtShortDistance, fmtSpeed } from './units.js?v=33';
 /* The line itself: loose readings dropped, split at silences, thinned and
    curved. Pure arithmetic, kept in its own module so it is testable alone. */
 import { GAP_MS, goodFixes, routeLine } from './route-line.js?v=33';
@@ -180,14 +181,7 @@ export function whenWord(ms, now = Date.now()) {
 /* ------------------------------------------------------------- distances */
 
 /** Miles and feet, because this is the household with the °F thermostat. */
-export function peopleDist(m) {
-  const n = num(m);
-  if (n == null) return '';
-  const mi = n / 1609.344;
-  if (mi < 0.1) return `${Math.max(10, Math.round((n * 3.28084) / 10) * 10)} ft`;
-  if (mi < 10) return `${mi.toFixed(1)} mi`;
-  return `${Math.round(mi)} mi`;
-}
+export const peopleDist = fmtShortDistance;
 
 function haversineM(aLat, aLon, bLat, bLon) {
   const r = Math.PI / 180;
@@ -214,7 +208,7 @@ const MPS_TO_MPH = 2.2369363;
 const COVERAGE_MIN = 0.8;               // share of a trip's time that must be measured for an average
 
 /** Whole mph, as a person says it. */
-export const peopleMph = (mps) => (num(mps) == null ? '' : `${Math.round(Number(mps) * MPS_TO_MPH)} mph`);
+export const peopleMph = (mps) => (num(mps) == null ? '' : fmtSpeed(mps));
 
 const accOf = (f) => { const a = num(f.accuracy); return a != null && a > 0 ? a : 0; };
 

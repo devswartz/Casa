@@ -12,6 +12,7 @@
  * Roborock dock is a different device from its vacuum.
  */
 import type { HaClient, HaState } from './ha.js';
+import { fmtArea } from './units.js';
 
 export interface DetailRoom {
   area_id: string;
@@ -221,7 +222,7 @@ export async function vacuumDetail(ha: HaClient, s: HaState): Promise<VacuumDeta
      second and third time — the page read as a stutter. */
   const time = minutes(numberOf('cleaning_time'));
   const area = numberOf('cleaning_area');
-  const runSoFar = [time, area != null ? `${Math.round(area)} m²` : null].filter(Boolean).join(' · ');
+  const runSoFar = [time, area != null ? fmtArea(area) : null].filter(Boolean).join(' · ');
   let sub: string;
   if (busy) sub = runSoFar ? `${runSoFar} so far` : 'On its way';
   else {
@@ -233,7 +234,7 @@ export async function vacuumDetail(ha: HaClient, s: HaState): Promise<VacuumDeta
   const total = numberOf('total_cleaning_count');
   const totalArea = numberOf('total_cleaning_area');
   const lifetime = total != null
-    ? `${Math.round(total)} cleans${totalArea != null ? ` · ${Math.round(totalArea).toLocaleString('en-US')} m² all told` : ''}`
+    ? `${Math.round(total)} cleans${totalArea != null ? ` · ${fmtArea(totalArea)} all told` : ''}`
     : null;
 
   const care: CareRow[] = [];

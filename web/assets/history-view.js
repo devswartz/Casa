@@ -20,9 +20,9 @@
  * edit it) only grows a button. Leaflet itself is the same vendored bundle.
  */
 import { esc } from './parts.js?v=33';
+import { fmtSpeed } from './units.js?v=33';
 import { peopleClock, peopleDayWord, peopleHue, peopleToday } from './map-view.js?v=33';
 
-const MPH = 2.2369363;
 const M_PER_MI = 1609.344;
 /** A silence this long splits the drawn line: a hole is never drawn as a road. */
 export const HIST_GAP_MS = 20 * 60_000;
@@ -36,7 +36,7 @@ export const histMiles = (m) => {
   const mi = Math.round((m / M_PER_MI) * 10) / 10;
   return mi >= 100 ? `${Math.round(mi)} mi` : `${mi.toFixed(1)} mi`;
 };
-export const histMph = (mps) => (Number.isFinite(mps) && mps !== null ? `${Math.round(mps * MPH)} mph` : '');
+export const histMph = (mps) => (mps === null ? '' : fmtSpeed(mps));
 export function histDur(ms) {
   if (!Number.isFinite(ms)) return '';
   const m = Math.max(1, Math.round(ms / 60_000));
