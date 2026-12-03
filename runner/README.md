@@ -141,7 +141,31 @@ hidden (`-WindowStyle Hidden`, so a console may flash for an instant at
 logon), **Devon's own rights** (Interactive, Limited, never SYSTEM, so `R:`
 and his credentials work), no execution time limit (`PT0S`), restarted by Task
 Scheduler if the supervisor itself dies (999 times, every minute), one
-instance. Running it again replaces the task. Any older task that started the
+instance. Running it again replaces the task.
+
+**Restart after an outside kill.** The task has a second trigger that launches
+it every 5 minutes (for 3650 days: a literal "indefinite" is rejected on some
+Windows/PowerShell 5.1 builds). Task Scheduler's own restart settings do not
+fire when the supervisor's powershell is killed from outside (`LastTaskResult`
+`0xC000013A`), which left homepc's runner down from 2026-12-02 16:22 until a
+manual start on 2026-12-03 16:19. While a supervisor is alive the extra
+launches do nothing (`MultipleInstances IgnoreNew`, plus the supervisor's mutex).
+This only restarts our own runner; it does not hide from or get around
+endpoint security. If a PC's security keeps killing the runner, that is a block
+to report, not something to work around.
+
+**Nothing changes on a PC until Devon re-runs the installer on it** (homepc and
+the Work PC), as himself, not elevated:
+
+```
+powershell -NoProfile -ExecutionPolicy Bypass -File C:\casa-runner\runner\windows\install-task.ps1 -Config C:\Users\Devon\.config\casa-runner\config.jsonc
+```
+
+(`git -C C:\casa-runner pull` first so the new script is there; adjust the
+paths to that PC. With no `-Config` it reads the one from the running runner.
+It prints `triggers: 2 (1 repeating, every PT5M ...)`; a warning means the
+repeating trigger is missing. Add `-Start` only if the runner is not running:
+starting stops the old runner.) Any older task that started the
 runner is removed, or only disabled while it is still running. `-Start`
 starts the new task now.
 
@@ -153,7 +177,9 @@ old node at its start. **The first update of a runner that predates `update1`**
 is a one-off: [windows/BOOTSTRAP.md](windows/BOOTSTRAP.md).
 
 **Logs**: `%LOCALAPPDATA%\casa-runner\runner.log` (the runner's output and
-the supervisor's own lines), rotated at 5 MB into `runner.log.1` … `.5`.
+the supervisor's own lines, including a `supervisor: heartbeat` line every
+minute, and at each start the previous supervisor's last heartbeat plus the
+task's last result, so time of death is pinned to within a minute), rotated at 5 MB into `runner.log.1` … `.5`.
 `Get-Content $env:LOCALAPPDATA\casa-runner\runner.log -Tail 50 -Wait` follows
 it. The bootstrap's switch-over writes `switch-over.log` beside it.
 

@@ -22,6 +22,14 @@
     of the task, or the switch from an older task, never leaves two runners
     fighting over one casa connection.
   * One supervisor per logon session (a named mutex): a second copy exits.
+    The task also launches it every 5 minutes; those launches are the restart
+    path after an outside kill, and exit here (or are ignored by Task
+    Scheduler) while a supervisor lives.
+  * Heartbeat: a `supervisor: heartbeat` line every minute (HeartbeatSec), also
+    stamped into heartbeat.txt, written from a separate runspace so it keeps
+    beating while node runs. At start the supervisor logs the last stamp of the
+    supervisor before it and the task's last result (0xC000013A = killed from
+    outside), which pins the time of death to within a minute.
 
   Logs: runner.log, rotated at -MaxLogMB into runner.log.1 ... runner.log.N.
 #>
@@ -31,7 +39,8 @@ param(
   [string]$Node = '',
   [string]$LogDir = (Join-Path $env:LOCALAPPDATA 'casa-runner'),
   [int]$MaxLogMB = 5,
-  [int]$KeepLogs = 5
+  [int]$KeepLogs = 5,
+  [int]$HeartbeatSec = 60
 )
 Set-StrictMode -Version 2
 $ErrorActionPreference = 'Continue'
@@ -69,10 +78,17 @@ function Invoke-Rotate {
   } catch { }
 }
 
+# Read the previous supervisor's last heartbeat BEFORE the mutex check, but log
+# only once we know we are the supervisor (a 5-minute launch that loses the
+# mutex must neither log nor overwrite the stamp).
+$HeartbeatFile = Join-Path $LogDir 'heartbeat.txt'
+$prevBeat = $null
+try { if (Test-Path -LiteralPath $HeartbeatFile) { $prevBeat = (Get-Content -LiteralPath $HeartbeatFile -Raw).Trim() } } catch { }
+
 # One supervisor per logon session.
 $created = $false
 $script:mutex = [System.Threading.Mutex]::new($true, 'Local\casa-runner-supervisor', [ref]$created)
-if (-not $created) { Write-Log 'supervisor: another supervisor already runs in this session; exiting'; exit 0 }
+if (-not $created) { exit 0 }   # the 5-minute launch while one lives: silent, or the log fills with noise
 
 if (-not $Node) {
   $cmd = Get-Command node.exe -ErrorAction SilentlyContinue
@@ -107,6 +123,28 @@ function Install-DepsIfStale {
 }
 
 Write-Log ("supervisor: up (pid {0}); runner {1}; config {2}; node {3}" -f $PID, $RunnerDir, $Config, $Node)
+Write-Log ("supervisor: previous supervisor's last heartbeat: {0}" -f $(if ($prevBeat) { $prevBeat } else { 'none recorded' }))
+try {
+  $ti = Get-ScheduledTaskInfo -TaskName 'casa-runner-supervisor' -ErrorAction Stop
+  Write-Log ("supervisor: task info: last run {0:yyyy-MM-ddTHH:mm:ss}, last result 0x{1:X8} (0xC000013A = killed from outside; 0x41301 = a run in progress), next run {2:yyyy-MM-ddTHH:mm:ss}" -f $ti.LastRunTime, [uint32]$ti.LastTaskResult, $ti.NextRunTime)
+} catch { Write-Log ("supervisor: task info unavailable: {0}" -f $_.Exception.Message) }
+# Heartbeat from its own runspace: the main thread is blocked on node's output.
+# Plain file appends, no shared state; dies with this process.
+$script:hbPs = $null
+try {
+  $rs = [runspacefactory]::CreateRunspace(); $rs.Open()
+  $script:hbPs = [powershell]::Create(); $script:hbPs.Runspace = $rs
+  [void]$script:hbPs.AddScript({
+    param($Log, $Stamp, $Sec, $SupPid)
+    while ($true) {
+      $now = Get-Date -Format 'yyyy-MM-ddTHH:mm:ss.fffzzz'
+      try { Add-Content -LiteralPath $Log -Value ('{0} supervisor: heartbeat (pid {1})' -f $now, $SupPid) -Encoding UTF8 } catch { }
+      try { Set-Content -LiteralPath $Stamp -Value $now -Encoding UTF8 } catch { }
+      Start-Sleep -Seconds $Sec
+    }
+  }).AddArgument($Log).AddArgument($HeartbeatFile).AddArgument($HeartbeatSec).AddArgument($PID)
+  [void]$script:hbPs.BeginInvoke()
+} catch { Write-Log ("supervisor: heartbeat could not start: {0}" -f $_.Exception.Message) }
 Stop-OldRunners
 $quick = 0
 while ($true) {

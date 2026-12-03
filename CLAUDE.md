@@ -112,4 +112,5 @@ README "Adding a project live"). Never hand-edit a runner's config.jsonc for it.
 - homepc asleep and behind; updates when it wakes. iPad layout unchecked by Devon.
 - **Play on TV** and the "it's ready" push are not built.
 - Nits: "1 chapters" pluralisation; place-alerts subtitle clipped.
+- Windows runner task needs re-install on homepc and work PC to get the 5-minute restart trigger (Devon's step); homepc runner was dead 2026-12-02 16:22 to 2026-12-03 16:19 (killed externally, 0xC000013A).
 - Unverified: Windows stay-awake never checked on a real PC (`powercfg /requests`).

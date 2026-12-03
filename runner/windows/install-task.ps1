@@ -1,9 +1,11 @@
 <#
 .SYNOPSIS
-  (Re)registers the Task Scheduler task that runs casa-runner.ps1 at logon.
+  (Re)registers the Task Scheduler task that runs casa-runner.ps1 at logon and every 5 minutes.
 
 .DESCRIPTION
-  The task: at Devon's logon, hidden, his own rights (Interactive, Limited;
+  The task: at Devon's logon AND every 5 minutes after (so a supervisor killed
+  from outside is started again within 5 minutes; while it lives the extra
+  launches do nothing), hidden, his own rights (Interactive, Limited;
   never SYSTEM, so mapped drives such as R: and his git credentials work), no
   execution time limit, restarted by Task Scheduler if the supervisor itself
   dies, one instance at a time. Safe to run again: it replaces its own task.
@@ -68,7 +70,20 @@ if (-not (Test-Path -LiteralPath $Node)) { throw "node not found: $Node" }
 
 $argList = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -Config "{1}" -Node "{2}"' -f $Supervisor, $Config, $Node
 $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $argList -WorkingDirectory $RunnerDir
-$trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
+# Two triggers. AtLogOn starts the supervisor at logon. The repeating one launches
+# it every 5 minutes: RestartCount/RestartInterval only cover a task that FAILS,
+# not one whose powershell was killed from outside (LastTaskResult 0xC000013A,
+# homepc 2026-12-02 16:22), so without it a kill left the runner down until the
+# next logon. While the supervisor lives, each extra launch is a no-op
+# (MultipleInstances IgnoreNew, and the supervisor's own mutex).
+# The repetition runs 3650 days from now rather than "indefinitely": omitting
+# -RepetitionDuration is an error on some PowerShell 5.1 builds, and
+# [TimeSpan]::MaxValue is rejected by Task Scheduler on some Windows versions.
+# Run this script again within 10 years.
+$logonTrigger = New-ScheduledTaskTrigger -AtLogOn -User $user
+$repeatTrigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) `
+  -RepetitionInterval (New-TimeSpan -Minutes 5) -RepetitionDuration (New-TimeSpan -Days 3650)
+$trigger = @($logonTrigger, $repeatTrigger)
 $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
 $settings = New-ScheduledTaskSettingsSet `
   -ExecutionTimeLimit ([TimeSpan]::Zero) `
@@ -80,6 +95,9 @@ Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Pr
   -Description 'casa-runner supervisor (runner/windows/casa-runner.ps1): runs the casa runner, restarts it, logs to %LOCALAPPDATA%\casa-runner' -Force | Out-Null
 
 $t = Get-ScheduledTask -TaskName $TaskName
+$rep = @($t.Triggers | Where-Object { $_.Repetition -and $_.Repetition.Interval })
+Write-Host ("triggers: {0} ({1} repeating{2})" -f @($t.Triggers).Count, $rep.Count, $(if ($rep.Count) { ", every $($rep[0].Repetition.Interval) for $($rep[0].Repetition.Duration)" } else { '' }))
+if (@($t.Triggers).Count -lt 2 -or -not $rep.Count) { Write-Warning 'the repeating (every 5 minutes) trigger is missing: a killed supervisor will stay down until the next logon' }
 Write-Host ("registered '{0}': user {1}, logon {2}, run level {3}, time limit {4}, restart {5}x every {6}, hidden {7}" -f `
   $TaskName, $t.Principal.UserId, $t.Principal.LogonType, $t.Principal.RunLevel, $t.Settings.ExecutionTimeLimit, `
   $t.Settings.RestartCount, $t.Settings.RestartInterval, $t.Settings.Hidden)
