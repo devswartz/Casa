@@ -345,6 +345,15 @@ hello lists it, so either side can deploy first):
   its stream; casa pushes it and shows a Needs-you card until Devon opens the
   chat.
 
+**Push policy** (casa `src/claude-push-policy.ts`; the runner sends no pushes,
+it only emits events). Devon's phone is pushed ONLY when something needs him:
+a pending approval/question/plan (`ask`), `notify_devon`, or a billing-guard
+fault. A finished turn, a manager's reply, an error/limit stop, auto-resume
+scheduling and a worker's report to its manager are NOT pushed (they stay as
+unread/Needs badges and notes in the UI), unless the user turned on "Also
+notify when a chat finishes" (`PUT /api/v1/claude/push-prefs {chat_done}`,
+default off, per user).
+
 Hand off (`handoff1`, still protocol v1; casa's `src/handoff.ts` drives it):
 the runner always lists `handoff1` in its hello, and casa lists it in `welcome`.
 New casa-to-runner ops: `git_state {cwd}` (repo, branch, upstream, unpushed

@@ -33,7 +33,7 @@ after(() => { for (const c of closers) c(); });
 async function setup() {
   const store = new ClaudeStore(mkdtempSync(join(tmpdir(), 'casa-reach-')));
   const sent = [];
-  const push = { sent, configured: () => true, devicesFor: () => ['tok1'], send: async (_t, p) => { sent.push(p); return { status: 200, body: '' }; } };
+  const push = { sent, configured: () => true, chatDonePref: () => true, devicesFor: () => ['tok1'], send: async (_t, p) => { sent.push(p); return { status: 200, body: '' }; } };
   const { entries } = parseRunners(ENTRY);
   const hub = new ClaudeHub(store, entries, { push, audit: { log: () => {} }, log: () => {}, signingSecret: 's3cret' });
   const wss = new WebSocketServer({ port: 0 });

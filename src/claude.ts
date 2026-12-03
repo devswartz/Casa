@@ -40,6 +40,7 @@ import { join } from 'node:path';
 import type { WebSocket as WS } from 'ws';
 import type { Principal } from './auth.js';
 import type { Push } from './push.js';
+import { claudePushAllowed, type ClaudePushKind } from './claude-push-policy.js';
 import type { Audit } from './audit.js';
 import { signedPath } from './sign.js';
 import { UsageService, UsageStore } from './usage.js';
@@ -1583,7 +1584,7 @@ export class ClaudeHub {
     const k = e.k;
     let notify: 'waiting' | 'done' | 'error' | 'fault' | null = null;
     let accountNote: Record<string, unknown> | null = null;
-    let phone: { title: string; body: string } | null = null;
+    let phone: { title: string; body: string; kind: ClaudePushKind } | null = null;
     const topManager = row.role === 'manager' && !row.parent_id;
     if (k === 'status') {
       patch.status = String(e.status) as Status;
@@ -1687,7 +1688,7 @@ export class ClaudeHub {
       if (o?.armed) {
         this.owed.delete(row.id);
         if (!this.watching(row.id)) {
-          phone = { title: row.title, body: pushClip(e.text, PUSH_BODY_MAX) };
+          phone = { title: row.title, body: pushClip(e.text, PUSH_BODY_MAX), kind: 'reply' };
           this.replyPushed.add(row.id);
         }
       }
@@ -1696,7 +1697,7 @@ export class ClaudeHub {
       patch.notify_text = String(e.text ?? '').slice(0, 1000);
       patch.notify_at = ts;
       patch.notify_urgent = e.urgent === true ? 1 : 0;
-      if (!this.watching(row.id)) phone = { title: e.urgent === true ? `Urgent: ${row.title}` : `${row.title} needs you`, body: pushClip(e.text, PUSH_BODY_MAX) };
+      if (!this.watching(row.id)) phone = { title: e.urgent === true ? `Urgent: ${row.title}` : `${row.title} needs you`, body: pushClip(e.text, PUSH_BODY_MAX), kind: 'notify' };
     }
     if (notify === 'done' && topManager && this.replyPushed.has(row.id)) { notify = null; this.replyPushed.delete(row.id); }
     if (notify === 'done' && topManager && this.xpQuiet.has(row.id)) notify = null; // another manager's question, not Devon's
@@ -1705,7 +1706,7 @@ export class ClaudeHub {
     this.handoff?.onEvent(fresh, e);
     this.fanOut(fresh, seq, ts, e);
     if (notify) void this.notify(fresh, notify, e);
-    if (phone) void this.pushAll(fresh, phone.title, phone.body);
+    if (phone) void this.pushAll(fresh, phone.title, phone.body, phone.kind);
     if ((k === 'notify' && topManager) || k === 'autoresume') this.broadcastOverview(); // the Needs-you card; "Resumes at" on the rows
     if (accountNote) { this.ingest(fresh, null, ts, accountNote); this.broadcastOverview(); }
     return seq;
@@ -1850,7 +1851,7 @@ export class ClaudeHub {
     } else if (why === 'fault' || why === 'error') {
       body = `${row.title} — ${String(row.fault ?? row.detail ?? 'see the session').slice(0, 120)}`;
     }
-    await this.pushAll(row, title, body);
+    await this.pushAll(row, title, body, why === 'waiting' ? 'ask' : why === 'done' ? 'done' : why);
   }
 
   /**
@@ -1871,9 +1872,11 @@ export class ClaudeHub {
   }
 
   /** One push to each of the owner's devices; a dead token is pruned, any other failure stays visible. */
-  async pushAll(row: SessionRow, title: string, body: string): Promise<void> {
+  async pushAll(row: SessionRow, title: string, body: string, kind: ClaudePushKind): Promise<void> {
     const push = this.deps.push;
     if (!push?.configured()) return;
+    // The one policy (claude-push-policy.ts): only what needs Devon, unless he opted in.
+    if (!claudePushAllowed(kind, push.chatDonePref?.(row.owner) ?? false)) return;
     // An agent's job never reaches Devon's phone; what needs him is a Needs-you card.
     if (row.spawned_by) return;
     if (row.parent_id) return; // workers never reach Devon

@@ -24,6 +24,10 @@ export class Push {
         created_at TEXT NOT NULL,
         last_seen  TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS push_prefs (
+        user      TEXT PRIMARY KEY,
+        chat_done INTEGER NOT NULL DEFAULT 0
+      );
     `);
   }
 
@@ -40,6 +44,15 @@ export class Push {
          ON CONFLICT(token) DO UPDATE SET user=excluded.user, name=excluded.name, last_seen=excluded.last_seen`,
       )
       .run(token, user, name ?? null, now, now);
+  }
+
+  /** "Also notify when a chat finishes" (src/claude-push-policy.ts); default OFF. */
+  chatDonePref(user: string): boolean {
+    return (this.db.prepare('SELECT chat_done FROM push_prefs WHERE user = ?').get(user) as { chat_done: number } | undefined)?.chat_done === 1;
+  }
+
+  setChatDonePref(user: string, on: boolean): void {
+    this.db.prepare('INSERT INTO push_prefs (user, chat_done) VALUES (?, ?) ON CONFLICT(user) DO UPDATE SET chat_done=excluded.chat_done').run(user, on ? 1 : 0);
   }
 
   devicesFor(user: string): string[] {

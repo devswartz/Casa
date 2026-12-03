@@ -200,8 +200,7 @@ test('a session end to end: start, events, index, approval, answer, turn, push',
   assert.equal(s.pending, 0);
   assert.equal(s.cost_usd, undefined, 'no cost in the index: on a subscription it is not spend');
   assert.equal(s.tokens_out, 20);
-  assert.equal(h.push.sent.length, 2, 'and one when it finished');
-  assert.equal(h.push.sent[1].aps.alert.title, 'Claude finished');
+  assert.equal(h.push.sent.length, 1, 'finishing a turn pushes nothing (claude-push-policy.ts)');
 
   // Replay: everything, in order, from seq 0 — and from a midpoint.
   const all = h.store.events(row.id);
@@ -513,7 +512,7 @@ async function pushOutcome(results) {
   const forgotten = [];
   const push = { configured: () => true, devicesFor: () => Object.keys(results), forget: (t) => { forgotten.push(t); return true; }, send: async (t) => results[t] };
   const hub = new ClaudeHub(new ClaudeStore(mkdtempSync(join(tmpdir(), 'casa-c-'))), [], { push, audit: null, log: () => {}, signingSecret: '' });
-  await hub.notify({ id: 'x', owner: 'devon', title: 't', role: null, parent_id: null, kind: 'session' }, 'done', {});
+  await hub.notify({ id: 'x', owner: 'devon', title: 't', role: null, parent_id: null, kind: 'session' }, 'waiting', {});
   return { forgotten, stats: hub.pushStats };
 }
 

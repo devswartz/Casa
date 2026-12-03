@@ -31,7 +31,7 @@ async function setup(deps = {}) {
   const store = new ClaudeStore(mkdtempSync(join(tmpdir(), 'casa-agentjobs-')));
   const audits = [];
   const sent = [];
-  const push = { sent, configured: () => true, devicesFor: () => ['tok1'], send: async (_t, p) => { sent.push(p); return { status: 200, body: '' }; } };
+  const push = { sent, configured: () => true, chatDonePref: () => true, devicesFor: () => ['tok1'], send: async (_t, p) => { sent.push(p); return { status: 200, body: '' }; } };
   const { entries } = parseRunners(ENTRY);
   const hub = new ClaudeHub(store, entries, { push, audit: { log: (e) => audits.push(e) }, log: () => {}, signingSecret: 's3cret', ...deps });
   const wss = new WebSocketServer({ port: 0 });
