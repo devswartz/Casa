@@ -224,6 +224,53 @@ export interface PersonLive {
    * what HA calls anybody's phone.
    */
   locate: boolean;
+  /**
+   * Sharing paused by the person themself (or an admin), or null.
+   *
+   * While this is set casa refuses every new fix for this person at
+   * `ingest()` — not merely hides it — so nothing downstream (the trail,
+   * place alerts, drive summaries, Home Assistant) ever sees one. The
+   * position on this row is the last one from BEFORE the pause, and the map
+   * says so. `until_ms` null means "until I resume".
+   */
+  paused: PauseInfo | null;
+}
+
+/** An active pause. */
+export interface PauseInfo {
+  since_ms: number;
+  /** When it ends by itself, or null for "until I resume". */
+  until_ms: number | null;
+  /** Who paused it (a casa user name). */
+  by: string;
+}
+
+/** What `presence()` answers: the newest stored fix plus where the visit machine has them. */
+export interface Presence {
+  fix_ts: number;
+  lat: number;
+  lon: number;
+  accuracy: number | null;
+  speed: number | null;
+  course: number | null;
+  battery: number | null;
+  source: string;
+  place_id: string | null;
+  place_name: string | null;
+  /** At Casa's Home place, through the visit machine's hysteresis. */
+  home: boolean;
+  /** The open visit is a silence, not a whereabouts. */
+  gap: boolean;
+}
+
+/** Casa's Home against HA's `zone.home`. See `People.homeDrift()`. */
+export interface HomeDrift {
+  /** True when both exist and agree within 10 m of centre and 1 m of radius. */
+  ok: boolean;
+  reason: string | null;
+  casa_radius_m: number | null;
+  ha_radius_m: number | null;
+  centre_m: number | null;
 }
 
 /** One trigger and how many points carried it. */
@@ -801,7 +848,11 @@ export function implausibleFix(
  * default, including a reason added later: a new refusal nobody counted is
  * exactly the silent filter this counter exists to prevent.
  */
-export const INGEST_ROUTINE: ReadonlySet<string> = new Set(['throttled', 'duplicate']);
+export const INGEST_ROUTINE: ReadonlySet<string> = new Set(['throttled', 'duplicate',
+  /* The person paused sharing. Their phone keeps sending (no native change)
+     and every one of those is refused on purpose — counting them would put
+     an amber "couldn't be used" bar on the map for the whole pause. */
+  'paused']);
 
 /** True when this refusal means a reading was WRONG, not merely redundant. */
 export const isIngestFault = (reason: string | undefined | null): boolean =>
@@ -974,6 +1025,33 @@ function offsetMs(utcMs: number, tz: string): number {
  * for: on a spring-forward day the first guess lands in the wrong offset and a
  * single pass would start the day an hour early.
  */
+/** The three choices the Map tab offers. */
+export const PAUSE_CHOICES = ['1h', 'morning', 'resume'] as const;
+export type PauseChoice = (typeof PAUSE_CHOICES)[number];
+
+/**
+ * When a pause chosen at `nowMs` ends, or null for "until I resume".
+ *
+ * "Until tomorrow morning" is 07:00 house time: the NEXT 07:00, except that
+ * between midnight and 04:00 it is this morning's (at 1 am nobody means 31
+ * hours). DST-correct through `dayRange()`.
+ */
+export function pauseUntil(choice: PauseChoice, nowMs: number, tz: string): number | null {
+  if (choice === '1h') return nowMs + 3_600_000;
+  if (choice === 'resume') return null;
+  const f = new Intl.DateTimeFormat('en-CA', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', hourCycle: 'h23' });
+  const parts = f.formatToParts(new Date(nowMs));
+  const get = (t: string) => parts.find((x) => x.type === t)?.value ?? '';
+  const today = `${get('year')}-${get('month')}-${get('day')}`;
+  const hour = Number(get('hour'));
+  const base = dayRange(today, tz);
+  const day = hour < 4 ? base : dayRange(new Date(base.end + 12 * 3_600_000).toISOString().slice(0, 10), tz);
+  /* 07:00 wall clock: the day's start plus 7 h, corrected if a DST change
+     falls in between (offset at 07:00 differs from the offset at midnight). */
+  const guess = day.start + 7 * 3_600_000;
+  return guess - (offsetMs(guess, tz) - offsetMs(day.start, tz));
+}
+
 export function dayRange(dayISO: string, tz: string): { start: number; end: number } {
   const solve = (guess: number): number => {
     const once = guess - offsetMs(guess, tz);
@@ -1075,6 +1153,17 @@ interface VisitRow {
   last_place: string | null;
 }
 /** Forward-only derivation state, one per person. Loaded lazily from the DB. */
+/** One row of `location_pauses`. */
+interface PauseRow {
+  id: number;
+  person: string;
+  start_ms: number;
+  until_ms: number | null;
+  ended_ms: number | null;
+  by: string;
+  ended_by: string | null;
+}
+
 interface PersonState {
   last: { ts: number; lat: number; lon: number; place: string | null } | null;
   visit: { id: number; place_id: string | null; arrived_ms: number } | null;
@@ -1151,6 +1240,22 @@ export class People {
 
   /** The three locate limits. In memory; see LocateLimiter. */
   private readonly locateLimit = new LocateLimiter();
+
+  /**
+   * Every pause, past and present, per person — mirrored from
+   * `location_pauses`. Small (a handful of rows a week) and read on the
+   * ingest hot path, so it lives in memory and every write refreshes it.
+   */
+  private pauses = new Map<string, PauseRow[]>();
+  /** Told when a pause starts, changes or ends (including by expiry). */
+  private pauseListeners = new Set<(person: string, paused: PauseInfo | null) => void>();
+  /**
+   * Last time each person's phone was HEARD FROM — any accepted fix, stored
+   * or throttled, or a collector batch — epoch ms. Staleness for Home
+   * Assistant is measured on this and not on the last stored point, or a
+   * phone parked overnight at home would go `unknown` every night.
+   */
+  private contact = new Map<string, number>();
 
   constructor(
     dataDir: string,
@@ -1263,7 +1368,24 @@ export class People {
         UNIQUE(person, event_id)
       );
       CREATE INDEX IF NOT EXISTS collector_events_person_ts ON collector_events(person, ts);
+
+      -- PAUSE SHARING (2026-12-03). One row per pause, kept after it ends:
+      -- a phone that was offline during a pause uploads its backlog later,
+      -- and a fix TAKEN during a pause is refused whenever it arrives. A
+      -- pause ends at ended_ms (resumed) or at until_ms (expired), whichever
+      -- is first; both NULL means "until I resume" and still running.
+      CREATE TABLE IF NOT EXISTS location_pauses (
+        id        INTEGER PRIMARY KEY,
+        person    TEXT    NOT NULL,
+        start_ms  INTEGER NOT NULL,
+        until_ms  INTEGER,
+        ended_ms  INTEGER,
+        by        TEXT    NOT NULL,
+        ended_by  TEXT
+      );
+      CREATE INDEX IF NOT EXISTS location_pauses_person ON location_pauses(person, start_ms);
     `);
+    this.loadPauses();
     // The schema is unreleased, but a dev database from an earlier run of this
     // branch already exists on CT117 and an INSERT naming a missing column
     // fails at runtime rather than at boot. Cheaper to add it than to debug it.
@@ -1334,6 +1456,13 @@ export class People {
     const t = setInterval(() => this.purge(), 86_400_000);
     t.unref?.();
     this.timers.push(t);
+    // Auto-resume. Enforcement does not wait for this — `pauseOf()` honours
+    // `until_ms` to the millisecond — it only tells the listeners (Home
+    // Assistant, the audit log) that the pause is over.
+    this.expirePauses();
+    const e = setInterval(() => this.expirePauses(), 15_000);
+    e.unref?.();
+    this.timers.push(e);
 
     void this.begin();
   }
@@ -1357,6 +1486,7 @@ export class People {
   private async begin(): Promise<void> {
     await this.primed();
     this.seedPlaces();
+    this.alignHomeRadius();
 
     // Prime from the cache HA handed us at connect. Without this, a person
     // whose phone happens not to move for an hour after a restart has no
@@ -1402,6 +1532,7 @@ export class People {
     for (const t of this.timers) clearInterval(t);
     this.timers = [];
     this.changed.clear();
+    this.pauseListeners.clear();
   }
 
   /**
@@ -1453,6 +1584,229 @@ export class People {
 
   visibleTo(role: string): PersonConfig[] {
     return this.cfg.filter((p) => p.visible_to.includes(role));
+  }
+
+  // -------------------------------------------------------------- pausing ---
+
+  private loadPauses(): void {
+    const rows = this.db.prepare(
+      'SELECT id,person,start_ms,until_ms,ended_ms,by,ended_by FROM location_pauses ORDER BY start_ms ASC',
+    ).all() as PauseRow[];
+    this.pauses = new Map();
+    for (const r of rows) {
+      const list = this.pauses.get(r.person) ?? [];
+      list.push(r);
+      this.pauses.set(r.person, list);
+    }
+  }
+
+  /** When a pause row stops covering fixes: resumed, or expired, or never. */
+  private static pauseEnd(r: PauseRow): number {
+    const ends = [r.ended_ms, r.until_ms].filter((x): x is number => x !== null);
+    return ends.length ? Math.min(...ends) : Infinity;
+  }
+
+  /** The active pause for this person, honouring expiry, or null. */
+  pauseOf(person: string, nowMs = Date.now()): PauseInfo | null {
+    for (const r of this.pauses.get(person) ?? []) {
+      if (r.start_ms <= nowMs && nowMs < People.pauseEnd(r)) {
+        return { since_ms: r.start_ms, until_ms: r.until_ms, by: r.by };
+      }
+    }
+    return null;
+  }
+
+  /**
+   * True while this person has paused sharing, honouring expiry.
+   * The name other modules duck-type against (smart alerts): keep it.
+   */
+  isPaused(person: string, nowMs = Date.now()): boolean {
+    return this.pauseOf(person, nowMs) !== null;
+  }
+
+  /** Was a fix taken at `ts` inside any pause, current or past? */
+  private pausedAt(person: string, ts: number): boolean {
+    return (this.pauses.get(person) ?? []).some((r) => r.start_ms <= ts && ts < People.pauseEnd(r));
+  }
+
+  /** When the most recent FINISHED pause ended, or -Infinity. */
+  private lastPauseEnd(person: string, nowMs = Date.now()): number {
+    let end = -Infinity;
+    for (const r of this.pauses.get(person) ?? []) {
+      const e = People.pauseEnd(r);
+      if (e <= nowMs && e > end) end = e;
+    }
+    return end;
+  }
+
+  /**
+   * Start a pause (or change the end of the running one). `untilMs` null is
+   * "until I resume". Persisted before anyone is told, so a restart keeps it.
+   * Throws on an unknown person or an end that is not in the future: the
+   * route checks both first, so a throw here is a bug, and it surfaces.
+   */
+  pause(person: string, untilMs: number | null, by: string, nowMs = Date.now()): PauseInfo {
+    if (!this.byKey.has(person)) throw new Error(`unknown person: ${person}`);
+    if (untilMs !== null && !(untilMs > nowMs)) throw new Error('pause end must be in the future');
+    const active = (this.pauses.get(person) ?? []).find((r) => r.start_ms <= nowMs && nowMs < People.pauseEnd(r));
+    if (active) {
+      this.db.prepare('UPDATE location_pauses SET until_ms=?, by=? WHERE id=?').run(untilMs, by, active.id);
+    } else {
+      this.db.prepare('INSERT INTO location_pauses (person,start_ms,until_ms,by) VALUES (?,?,?,?)')
+        .run(person, nowMs, untilMs, by);
+    }
+    this.loadPauses();
+    const info = this.pauseOf(person, nowMs)!;
+    this.tellPause(person, info);
+    return info;
+  }
+
+  /** End the running pause. False when there was none to end. */
+  resume(person: string, by: string, nowMs = Date.now()): boolean {
+    const active = (this.pauses.get(person) ?? []).find((r) => r.start_ms <= nowMs && nowMs < People.pauseEnd(r));
+    if (!active) return false;
+    this.db.prepare('UPDATE location_pauses SET ended_ms=?, ended_by=? WHERE id=?').run(nowMs, by, active.id);
+    this.loadPauses();
+    this.tellPause(person, null);
+    return true;
+  }
+
+  /**
+   * Close every pause whose `until_ms` has passed, and tell the listeners.
+   * Returns who auto-resumed. Enforcement never depended on this having run.
+   */
+  expirePauses(nowMs = Date.now()): string[] {
+    const due = this.db.prepare(
+      'SELECT id,person,until_ms FROM location_pauses WHERE ended_ms IS NULL AND until_ms IS NOT NULL AND until_ms<=?',
+    ).all(nowMs) as Array<{ id: number; person: string; until_ms: number }>;
+    if (!due.length) return [];
+    const upd = this.db.prepare("UPDATE location_pauses SET ended_ms=?, ended_by='expired' WHERE id=?");
+    for (const d of due) upd.run(d.until_ms, d.id);
+    this.loadPauses();
+    const who = [...new Set(due.map((d) => d.person))].filter((k) => !this.isPaused(k, nowMs));
+    for (const k of who) this.tellPause(k, null, true);
+    return who;
+  }
+
+  /**
+   * Told on every pause change: `paused` null means sharing is back on.
+   * `expired` is true when the pause ran out by itself rather than being
+   * resumed by someone (the audit line says so).
+   */
+  onPause(fn: (person: string, paused: PauseInfo | null, expired: boolean) => void): () => void {
+    const wrapped = fn as (person: string, paused: PauseInfo | null) => void;
+    this.pauseListeners.add(wrapped);
+    return () => { this.pauseListeners.delete(wrapped); };
+  }
+
+  private tellPause(person: string, info: PauseInfo | null, expired = false): void {
+    for (const fn of this.pauseListeners) {
+      try { (fn as (p: string, i: PauseInfo | null, e: boolean) => void)(person, info, expired); } catch (e) {
+        this.log(`people: pause listener failed: ${(e as Error).message}`);
+      }
+    }
+    /* NOT announce(): that is "a point landed", and place alerts and drive
+       summaries listen to it. server.ts nudges open maps from onPause. */
+  }
+
+  // -------------------------------------------------------------- contact ---
+
+  /** The phone was heard from at `ms`. Ignored while paused. */
+  noteContact(person: string, ms = Date.now()): void {
+    if (!this.byKey.has(person) || this.isPaused(person)) return;
+    const prev = this.lastContact(person);
+    if (prev === null || ms > prev) this.contact.set(person, ms);
+  }
+
+  /** Last contact, epoch ms; on a cold start, the newest stored fix. */
+  lastContact(person: string): number | null {
+    const known = this.contact.get(person);
+    if (known !== undefined) return known;
+    const p = this.lastPoint(person);
+    if (!p) return null;
+    this.contact.set(person, p.ts);
+    return p.ts;
+  }
+
+  /**
+   * The newest stored fix and the visit machine's place, for the Home
+   * Assistant publisher. Null for a person with no fix. Says nothing about
+   * pausing or staleness — the publisher decides those.
+   */
+  presence(person: string): Presence | null {
+    if (!this.byKey.has(person)) return null;
+    const last = this.db.prepare(
+      `SELECT ts,lat,lon,accuracy,speed,course,battery,source FROM location_points
+        WHERE person=? AND ts<=? ORDER BY ts DESC LIMIT 1`,
+    ).get(person, Date.now() + FUTURE_TOLERANCE_MS) as {
+      ts: number; lat: number; lon: number; accuracy: number | null; speed: number | null;
+      course: number | null; battery: number | null; source: string;
+    } | undefined;
+    if (!last) return null;
+    const visit = this.db.prepare(
+      'SELECT place_id,gap FROM place_visits WHERE person=? AND left_ms IS NULL ORDER BY arrived_ms DESC LIMIT 1',
+    ).get(person) as { place_id: string | null; gap: number } | undefined;
+    const placeId = visit ? visit.place_id : null;
+    const home = this.homePlace();
+    return {
+      fix_ts: last.ts, lat: last.lat, lon: last.lon, accuracy: last.accuracy,
+      speed: last.speed, course: last.course, battery: last.battery, source: last.source,
+      place_id: placeId,
+      place_name: placeId === null ? null : this.placeName(placeId),
+      home: placeId !== null && home !== null && placeId === home.id,
+      gap: !!visit?.gap,
+    };
+  }
+
+  // ----------------------------------------------------------- home drift ---
+
+  /**
+   * Casa's Home against Home Assistant's `zone.home`.
+   *
+   * Devon's decision (2026-12-03): HA's 100 m is THE home radius. Casa
+   * adopts it once (`alignHomeRadius`) and from then on only REPORTS drift —
+   * it never writes HA's zone, and never silently re-fixes its own place.
+   */
+  homeDrift(): HomeDrift {
+    const home = this.homePlace();
+    const z = this.ha.states.get('zone.home');
+    const zr = Number(z?.attributes?.radius);
+    const zlat = Number(z?.attributes?.latitude);
+    const zlon = Number(z?.attributes?.longitude);
+    const zOk = z !== undefined && Number.isFinite(zr) && Number.isFinite(zlat) && Number.isFinite(zlon);
+    if (!home || !zOk) {
+      return {
+        ok: false,
+        reason: !home ? 'casa has no Home place' : 'zone.home is not visible from Home Assistant',
+        casa_radius_m: home?.radius_m ?? null, ha_radius_m: zOk ? zr : null, centre_m: null,
+      };
+    }
+    const centre = Math.round(haversineM(home.lat, home.lon, zlat, zlon));
+    const ok = centre <= 10 && Math.abs(home.radius_m - zr) <= 1;
+    return {
+      ok,
+      reason: ok ? null : `Home differs from zone.home: radius ${home.radius_m} m vs ${zr} m, centres ${centre} m apart`,
+      casa_radius_m: home.radius_m, ha_radius_m: zr, centre_m: centre,
+    };
+  }
+
+  /**
+   * ONE-TIME: give Casa's Home the radius of HA's `zone.home` (Devon,
+   * 2026-12-03: HA's 100 m is the single value). Marked done in people_meta
+   * so a later deliberate edit is never undone; drift after that is only
+   * reported, by `homeDrift()`.
+   */
+  private alignHomeRadius(): void {
+    if (this.meta('home_radius_from_ha')) return;
+    const home = this.homePlace();
+    const zr = Number(this.ha.states.get('zone.home')?.attributes?.radius);
+    if (!home || !Number.isFinite(zr) || zr <= 0) return;
+    if (home.radius_m !== zr) {
+      this.db.prepare('UPDATE places SET radius_m=?, updated_ms=? WHERE id=?').run(zr, Date.now(), home.id);
+      this.placeCache = null;
+      this.log(`people: Home radius ${home.radius_m} m -> ${zr} m (zone.home is the single home radius)`);
+    }
+    this.setMeta('home_radius_from_ha', new Date().toISOString());
   }
 
   // ------------------------------------------------------------ meta/keys ---
@@ -1591,8 +1945,13 @@ export class People {
    */
   upsertPlace(p: { id?: string; name: string; lat: number; lon: number; radius_m?: number;
     icon?: string | null }): Place {
-    const radius = env.placeRadiusM;
     const write = this.db.transaction((): string => {
+      /* Home's radius is HA's zone.home radius whenever HA shows it (Devon,
+         2026-12-03: one home radius, HA's). An edit to Home's name or pin
+         must not quietly turn it back into casa's generic place radius. */
+      const home = this.homePlace();
+      const zr = Number(this.ha.states.get('zone.home')?.attributes?.radius);
+      const radius = p.id && home && p.id === home.id && Number.isFinite(zr) && zr > 0 ? zr : env.placeRadiusM;
       const now = Date.now();
       let id: string;
       if (p.id) {
@@ -1923,7 +2282,27 @@ export class People {
     if (ts > Date.now() + FUTURE_TOLERANCE_MS) {
       return { stored: false, place_id: null, reason: 'timestamp_in_future' };
     }
+    /*
+     * PAUSED: REFUSED HERE, FOR EVERY SOURCE. Not stored, so not shown, not
+     * announced, not used for place alerts, drive summaries or Home
+     * Assistant. Two tests, both needed: paused NOW (a backlog the phone took
+     * before the pause but uploads during it would otherwise move the map
+     * while the person is "paused"), and the fix was TAKEN during a pause (a
+     * phone that was offline uploads it after the resume).
+     */
+    if (this.isPaused(p.person) || this.pausedAt(p.person, ts)) {
+      return { stored: false, place_id: null, reason: 'paused' };
+    }
     const st = this.stateOf(p.person);
+    /* Heard from: a forward fix that passed validation, kept or not. */
+    if (st.last === null || ts >= st.last.ts) this.noteContact(p.person, ts);
+    /*
+     * The first fix after a pause is ALWAYS stored, even if it is within the
+     * throttle of the last pre-pause point: it is the one that says "sharing
+     * again", and Home Assistant waits for a post-resume fix before it shows
+     * the person again.
+     */
+    const afterPause = st.last !== null && st.last.ts < this.lastPauseEnd(p.person);
 
     /*
      * Out-of-order points are stored but do not drive derivation.
@@ -1964,7 +2343,7 @@ export class People {
     const chainStale = forward && (st.visit === null || st.visit.place_id !== placeId);
 
     if (!shouldStore(prev, { ts, lat: p.lat, lon: p.lon },
-      env.locationMinMetres, env.locationMinSec, placeChanged || chainStale)) {
+      env.locationMinMetres, env.locationMinSec, placeChanged || chainStale || (forward && afterPause))) {
       return { stored: false, place_id: placeId, reason: 'throttled' };
     }
 
@@ -2659,6 +3038,7 @@ export class People {
       kind: cfg.ha_person ? 'person' : 'tracker',
       /* A boolean, never the service name. */
       locate: locateServiceOk(cfg.locate),
+      paused: this.pauseOf(cfg.key),
     };
   }
 

@@ -319,6 +319,13 @@ export function apartLine(people, now = Date.now()) {
   if (two.length !== 2) return null;
   const me = two.find((p) => p.is_me) || null;
   const other = me ? two.find((p) => p !== me) : null;
+  /* A pause is a choice, not a missing location: say that, and no distance
+     (it would be measured from where they were when they paused). */
+  const paused = two.filter((p) => p.paused);
+  if (paused.length) {
+    const who = paused.map((p) => (p.is_me ? 'You' : firstName(p)));
+    return { ok: false, text: `${who.join(' and ')} paused sharing`, sub: pausedLine(paused[0], now) };
+  }
   const old = two.filter((p) => !(isRecent(p) && hasFix(p)));
   if (old.length) {
     const names = old.map(firstName);
@@ -522,7 +529,22 @@ const hasFix = (p) => num(p.lat) != null && num(p.lon) != null;
  * and that is the only distinction worth putting on a map. How old it is, is
  * said in words beside it.
  */
-export const isRecent = (p) => num(p.last_ms) != null && !p.stale;
+export const isRecent = (p) => num(p.last_ms) != null && !p.stale && !p.paused;
+
+/**
+ * PAUSED SHARING, in the words the household sees: "Paused until 3:40 PM",
+ * "Paused until tomorrow 7:00 AM", or just "Paused" (until they resume).
+ *
+ * The pin stays where they were when they paused, hollow, and says Paused
+ * instead of an age: an age would keep growing and read as a broken phone.
+ */
+export function pausedLine(p, now = Date.now()) {
+  const until = num(p?.paused?.until_ms);
+  if (!p?.paused) return '';
+  if (until == null) return 'Paused';
+  const same = ymd(D(until)) === ymd(D(now));
+  return `Paused until ${same ? '' : 'tomorrow '}${peopleClock(until)}`;
+}
 
 /**
  * WHERE SOMEONE IS, in as few words as the truth allows.
@@ -537,6 +559,7 @@ export const isRecent = (p) => num(p.last_ms) != null && !p.stale;
  * hedged.
  */
 export function whereLine(p) {
+  if (p.paused) return pausedLine(p);
   if (p.place_name) return p.place_name;
   if (num(p.distance_m) != null) return `${peopleDist(p.distance_m)} from home`;
   return 'No location yet';
@@ -558,7 +581,7 @@ export const isPet = (p) => p.kind === 'tracker';
  * Config, answered by the API as a boolean. A collar has no phone, so it gets
  * no button — and no sentence about the absent button either.
  */
-export const canAsk = (p) => !isPet(p) && !!p.locate;
+export const canAsk = (p) => !isPet(p) && !!p.locate && !p.paused;
 
 /* ================================================= live location, this phone
  *
@@ -848,6 +871,9 @@ export function faultOf(st) {
        is in the audit log and the Lab tab, not on this bar. */
     return who ? `${n} from ${noun(who)} couldn’t be used` : `${n} couldn’t be used`;
   }
+  /* Casa's link to Home Assistant (MQTT down, Home radius drifted). The
+     server words it; this only puts it where a fault goes. */
+  if (st.presenceFault) return String(st.presenceFault);
   const now = st.now || Date.now();
   /*
    * NOBODY HAS EVER REPORTED IS NOT A FAULT. It is an install that has not
@@ -859,7 +885,8 @@ export function faultOf(st) {
    * that phone is not working — and the branch below names it.
    */
   if (!ps.some((p) => num(p.last_ms) != null)) return null;
-  const dead = ps.filter((p) => num(p.last_ms) == null || now - Number(p.last_ms) > SILENT_MS);
+  /* A paused person chose silence: that is not a phone that stopped. */
+  const dead = ps.filter((p) => !p.paused && (num(p.last_ms) == null || now - Number(p.last_ms) > SILENT_MS));
   if (!dead.length) return null;
   if (dead.length === 1) {
     const p = dead[0];
@@ -1011,7 +1038,7 @@ export function memberRow(p, hue, initials, now, st) {
   const recent = isRecent(p);
   /* No fix at all: the where line already says "No location yet", so the age
      field stays empty rather than saying it a second time. */
-  const age = num(p.last_ms) == null ? '' : ago(now - Number(p.last_ms));
+  const age = p.paused ? '' : num(p.last_ms) == null ? '' : ago(now - Number(p.last_ms));
   const failed = st.failed === p.key;
   let act = '';
   if (asking) {
@@ -1019,12 +1046,12 @@ export function memberRow(p, hue, initials, now, st) {
   } else if (!failed && canAsk(p) && !recent) {
     act = `<button class="map-pill quiet" data-map-ask="${esc(p.key)}" type="button">Ask</button>`;
   }
-  return `<div class="map-row${recent ? '' : ' old'}${st.key === p.key ? ' sel' : ''}"
+  return `<div class="map-row${recent ? '' : ' old'}${p.paused ? ' paused' : ''}${st.key === p.key ? ' sel' : ''}"
       role="button" tabindex="0" data-map-person="${esc(p.key)}" style="--h:${esc(hue)}">
     <span class="people-av${isPet(p) ? ' pet' : ''}${emojiOf(p) ? ' emo' : ''}">${glyphHtml(p, initials)}</span>
     <span class="people-who">
       <b>${esc(p.name)}${p.is_me ? '<s class="map-you">you</s>' : ''}</b>
-      <s class="people-at">${esc(whereLine(p))}</s>
+      <s class="people-at">${p.paused ? '<span class="map-pausemark" aria-hidden="true">⏸</span>' : ''}${esc(whereLine(p))}</s>
     </span>
     <span class="map-fresh">${speedChip(p, now)}
       <span class="map-age${recent && age === 'now' ? ' now' : ''}">${esc(age)}</span>
@@ -1099,7 +1126,12 @@ export function pinHtml(p, hue, initials, now, st, tight = false) {
   const hollow = isRecent(p) ? ''
     : ';background:transparent;opacity:.66;color:hsl(var(--h) 74%);box-shadow:inset 0 0 0 2px hsl(var(--h) 52%)';
   const cls = ['people-mk', isPet(p) ? 'pet' : '', st.asking === p.key ? 'asking' : '',
-    st.key === p.key ? 'sel' : '', emojiOf(p) ? 'emo' : '', isRecent(p) ? '' : 'old'].filter(Boolean).join(' ');
+    st.key === p.key ? 'sel' : '', emojiOf(p) ? 'emo' : '', isRecent(p) ? '' : 'old', p.paused ? 'paused' : ''].filter(Boolean).join(' ');
+  if (p.paused) {
+    const word = pausedLine(p, now);
+    return `<i class="${cls}" style="--h:${esc(hue)}${hollow}">${glyphHtml(p, initials)}</i>`
+      + `<s class="map-cuff paused" title="${esc(word)}">⏸ ${esc(tight ? 'Paused' : word)}</s>`;
+  }
   const long = num(p.last_ms) == null ? '' : ago(now - Number(p.last_ms));
   /* Fanned out beside somebody at the same spot (`tight`), the age is the
      short form so two cuffs side by side do not run into each other. */
@@ -1129,7 +1161,7 @@ export function personActsHtml(p, st, moving) {
      NOT while they are travelling: naming the stretch of road somebody
      happens to be on is never what anyone meant, and the offer would
      otherwise be on screen for the whole of every journey. */
-  if (!p.place_name && hasFix(p) && !moving) {
+  if (!p.place_name && hasFix(p) && !moving && !p.paused) {
     bits.push(`<button class="map-pill" data-map-name="${esc(p.key)}" type="button">`
       + `${svg('place')}Name this spot</button>`);
   }
@@ -1137,6 +1169,9 @@ export function personActsHtml(p, st, moving) {
      your hand, so it has no meaning on anybody else's. */
   const live = collectorActsHtml(p, st);
   if (live) bits.push(live);
+  /* Pause sharing: yourself, or an admin (the server's `can_pause`). */
+  const pause = pauseActsHtml(p, st);
+  if (pause) bits.push(pause);
   /* Their map icon: on your own card, and on anybody's for an admin — the
      server's `can_icon` says which, so this file keeps no rule of its own. */
   if (p.can_icon) {
@@ -1147,6 +1182,40 @@ export function personActsHtml(p, st, moving) {
   return bits.length
     ? `<span class="map-rowact" style="grid-column:auto;margin:0 2px 12px">${bits.join('')}</span>`
     : '';
+}
+
+/**
+ * The pause control on a person's card.
+ *
+ * Paused: a line everyone sees ("Devon paused sharing · until 3:40 PM") and,
+ * for whoever may, Resume. Not paused: "Pause sharing", which opens the three
+ * durations in place. A failed write says so on the card (`st.pauseErr`).
+ */
+export const PAUSE_OPTIONS = [
+  { for: '1h', word: 'For 1 hour' },
+  { for: 'morning', word: 'Until tomorrow morning' },
+  { for: 'resume', word: 'Until I resume' },
+];
+export function pauseActsHtml(p, st) {
+  const err = st.pauseErr && st.pauseErr.key === p.key
+    ? `<p class="map-fail">${esc(st.pauseErr.msg)}</p>` : '';
+  const busy = st.pausing === p.key;
+  if (p.paused) {
+    const who = p.is_me ? 'You' : firstName(p);
+    const line = `<p class="map-paused"><b>⏸ ${esc(who)} paused sharing</b>`
+      + `<s>${esc(pausedLine(p).replace(/^Paused ?/, '') || 'until resumed')} · location not shared</s></p>`;
+    const btn = p.can_pause
+      ? `<button class="map-pill" data-map-resume="${esc(p.key)}" type="button"${busy ? ' disabled' : ''}>${busy ? 'Resuming…' : 'Resume sharing'}</button>`
+      : '';
+    return line + btn + err;
+  }
+  if (!p.can_pause) return '';
+  if (st.pauseMenu === p.key) {
+    return `<span class="map-pausemenu" role="group" aria-label="Pause sharing">`
+      + PAUSE_OPTIONS.map((o) => `<button class="map-pill quiet" data-map-pausefor="${esc(p.key)}" data-for="${esc(o.for)}" type="button"${busy ? ' disabled' : ''}>${esc(o.word)}</button>`).join('')
+      + `<button class="map-pill quiet" data-map-pausecancel type="button">Cancel</button></span>${err}`;
+  }
+  return `<button class="map-pill quiet" data-map-pause="${esc(p.key)}" type="button">⏸ ${p.is_me ? 'Pause sharing' : 'Pause their sharing'}</button>${err}`;
 }
 
 /* -------------------------------------------------------------- the day */
@@ -1589,6 +1658,7 @@ export function createMapTab(deps) {
       st.asof = d.asof_ms || Date.now();
       st.staleSec = d.stale_sec || st.staleSec;
       st.refused = d.refused || null;
+      st.presenceFault = d.presence_fault || null;
       st.err = null;
       st.offline = false;
     } catch (err) {
@@ -2597,6 +2667,33 @@ export function createMapTab(deps) {
     if (pv) pv.innerHTML = previewNow();
   }
 
+  /** Pause (`choice` = '1h' | 'morning' | 'resume') or resume (null). */
+  async function setPause(key, choice) {
+    if (st.pausing) return;
+    st.pausing = key; st.pauseErr = null; paint();
+    let r, d;
+    try {
+      r = await api(`/api/v1/people/${encodeURIComponent(key)}/pause`, choice
+        ? { method: 'POST', body: JSON.stringify({ for: choice }) }
+        : { method: 'DELETE' });
+      d = await bodyOf(r);
+    } catch { r = null; }
+    st.pausing = null;
+    if (!r || !r.ok) {
+      /* Fail visibly: the card says it did not happen, and the state shown
+         stays what the server last said. */
+      st.pauseErr = { key, msg: r && r.status === 403 ? 'Only they or an admin can change this.'
+        : `Couldn’t ${choice ? 'pause' : 'resume'} sharing${d?.reason ? `: ${d.reason}` : ''}. Try again.` };
+      paint();
+      return;
+    }
+    st.pauseMenu = null;
+    st.people = (st.people || []).map((p) => (p.key === key ? { ...p, paused: d?.paused ?? null } : p));
+    paint();
+    banner(choice ? 'Sharing paused.' : 'Sharing resumed.', 'ok');
+    void load();
+  }
+
   async function saveIcon(clear) {
     const e = st.iconEdit;
     if (!e || e.saving) return;
@@ -2683,6 +2780,14 @@ export function createMapTab(deps) {
         setDay(day.dataset.mapDay);
         return;
       }
+
+      const pz = ev.target.closest('[data-map-pause]');
+      if (pz) { st.pauseMenu = pz.dataset.mapPause; st.pauseErr = null; paint(); return; }
+      if (ev.target.closest('[data-map-pausecancel]')) { st.pauseMenu = null; paint(); return; }
+      const pf = ev.target.closest('[data-map-pausefor]');
+      if (pf) { setPause(pf.dataset.mapPausefor, pf.dataset.for); return; }
+      const rs = ev.target.closest('[data-map-resume]');
+      if (rs) { setPause(rs.dataset.mapResume, null); return; }
 
       const askBtn = ev.target.closest('[data-map-ask]');
       if (askBtn) {

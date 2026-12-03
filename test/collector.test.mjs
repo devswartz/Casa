@@ -884,7 +884,9 @@ test('routine refusals are never counted as faults', () => {
   // The two that are normal for a phone that reports constantly. Counting
   // them would leave the Map tab amber for ever, which is how an alarm stops
   // meaning anything.
-  assert.deepEqual([...INGEST_ROUTINE].sort(), ['duplicate', 'throttled']);
+  // …plus 'paused': the person chose not to share, and their phone keeps
+  // sending by design (pause sharing, 2026-12-03).
+  assert.deepEqual([...INGEST_ROUTINE].sort(), ['duplicate', 'paused', 'throttled']);
   for (const reason of INGEST_ROUTINE) {
     assert.equal(isIngestFault(reason), false);
     r.note('person_one', reason);

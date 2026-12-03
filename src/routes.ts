@@ -20,7 +20,8 @@ import { climateDetail, vacuumDetail } from './thing.js';
 import { archiveClips, archiveDays, archivePath, sendArchiveFile, thumbPath, warmThumbs } from './archive.js';
 import {
   FUTURE_TOLERANCE_MS, IngestLimiter, RejectedFixes, TRACK_MAX, collectsForCasa,
-  implausibleFix, isIngestFault, type People, type PersonLive, type Place,
+  PAUSE_CHOICES, implausibleFix, isIngestFault, pauseUntil, type PauseChoice, type People,
+  type PersonLive, type Place,
 } from './people.js';
 import { historyDay } from './history.js';
 import { DEVICE_SCOPE, type DeviceCreds } from './devicecreds.js';
@@ -49,6 +50,13 @@ export interface Deps {
   books?: Books;
   /** Map icons. Absent (older tests): every row is served with no icon. */
   icons?: PersonIcons;
+  /**
+   * One sentence when Casa's link to Home Assistant's presence is broken
+   * (MQTT publisher enabled but not connected, Home radius drifted from
+   * zone.home), else null. Rides on GET /api/v1/people so the Map tab's
+   * fault bar can say it. Absent (tests): never a fault.
+   */
+  presenceFault?: () => string | null;
 }
 
 /** How far back the Lab card's cadence breakdown looks. A day, because the
@@ -1272,7 +1280,7 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
    * first name — a guess that silently picks the wrong person's coordinates
    * the day a name changes. The session already knows; say so.
    */
-  const peopleFor = (p: Principal, rows: PersonLive[]): Array<PersonLive & ResolvedIcon & { is_me: boolean; can_icon: boolean }> => {
+  const peopleFor = (p: Principal, rows: PersonLive[]): Array<PersonLive & ResolvedIcon & { is_me: boolean; can_icon: boolean; can_pause: boolean }> => {
     const allowed = new Set(people.visibleTo(p.role).map((c) => c.key));
     const mine = people.list().find((c) => c.key === p.user)?.key ?? null;
     /* The map icon rides on the row the map already reads, so every device
@@ -1281,8 +1289,68 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
     return rows.filter((x) => allowed.has(x.key)).map((x) => ({
       ...x, ...(deps.icons?.of(x.key) ?? { icon: null, ring: null }),
       is_me: x.key === mine, can_icon: !!deps.icons && mayEditIcon(p, x.key),
+      /* Pausing is the same rule: yourself, or an admin. A tracker (the
+         dog's collar) has nobody to ask for privacy, so it is not offered. */
+      can_pause: x.kind === 'person' && mayEditIcon(p, x.key),
     }));
   };
+
+  /**
+   * PAUSE SHARING. Yourself, or an admin; 404 for someone you cannot see,
+   * 403 for someone you can see but may not pause (the row's `can_pause`
+   * already said so). Enforced in people.ingest(), not here: this only
+   * records the decision. Audited both ways. A store failure is a 500 with
+   * the reason, never a silent "ok".
+   */
+  app.post<{ Params: { key: string }; Body: { for?: unknown } }>('/api/v1/people/:key/pause', async (req, reply) => {
+    const p = gate(req, reply, 'people');
+    if (!p) return;
+    const key = req.params.key;
+    if (!maySeePerson(p, key)) return notFound(reply);
+    const one = people.list().find((c) => c.key === key);
+    if (!one || !one.ha_person || !mayEditIcon(p, key)) {
+      return reply.code(403).send({ error: 'forbidden', reason: 'only that person or an admin can pause their sharing' });
+    }
+    const choice = (req.body ?? {}).for;
+    if (typeof choice !== 'string' || !(PAUSE_CHOICES as readonly string[]).includes(choice)) {
+      return reply.code(400).send({ error: `for must be one of ${PAUSE_CHOICES.join(', ')}` });
+    }
+    const until = pauseUntil(choice as PauseChoice, Date.now(), env.tz);
+    let paused;
+    try {
+      paused = people.pause(key, until, p.user);
+    } catch (e) {
+      req.log.error({ err: String(e) }, 'pause not recorded');
+      return reply.code(500).send({ error: 'pause_failed', reason: (e as Error).message });
+    }
+    audit.log({
+      user: p.user, role: p.role, device: p.device, source: 'ui', method: 'POST /api/v1/people/:key/pause',
+      target: key, params: { for: choice, until_ms: until }, decision: 'allow', reason: 'location sharing paused',
+    });
+    return { key, paused };
+  });
+
+  app.delete<{ Params: { key: string } }>('/api/v1/people/:key/pause', async (req, reply) => {
+    const p = gate(req, reply, 'people');
+    if (!p) return;
+    const key = req.params.key;
+    if (!maySeePerson(p, key)) return notFound(reply);
+    if (!mayEditIcon(p, key)) {
+      return reply.code(403).send({ error: 'forbidden', reason: 'only that person or an admin can resume their sharing' });
+    }
+    let was: boolean;
+    try {
+      was = people.resume(key, p.user);
+    } catch (e) {
+      req.log.error({ err: String(e) }, 'resume not recorded');
+      return reply.code(500).send({ error: 'resume_failed', reason: (e as Error).message });
+    }
+    audit.log({
+      user: p.user, role: p.role, device: p.device, source: 'ui', method: 'DELETE /api/v1/people/:key/pause',
+      target: key, params: { was_paused: was }, decision: 'allow', reason: 'location sharing resumed',
+    });
+    return { key, paused: null, was_paused: was };
+  });
 
   /** The chooser's catalog: every icon, category and ring colour. */
   app.get('/api/v1/people/icons', async (req, reply) => {
@@ -1335,6 +1403,7 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
       asof_ms: Date.now(),
       stale_sec: env.locationStaleSec,
       people: rows,
+      presence_fault: deps.presenceFault?.() ?? null,
       refused: {
         since_ms: all.since_ms,
         total: mine.reduce((n, x) => n + x.count, 0),
@@ -1886,6 +1955,9 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
     });
 
     const stored = results.filter((r) => r.stored).length;
+    /* The phone was heard from (ignored by the store while paused). Home
+       Assistant's stale timer runs on this, not on the last stored point. */
+    people.noteContact(me.key, now);
     /*
      * EVERY REFUSED FIX IS COUNTED AND REACHES THE SCREEN.
      *
@@ -1933,7 +2005,11 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
      * unchanged.
      */
     let eventsOut: { received: number; stored: number; refused: number } | null = null;
-    if (body.events !== undefined) {
+    /* Paused: decision events carry coordinates, so they are dropped like
+       the points — counted as received, none stored. */
+    if (body.events !== undefined && people.isPaused(me.key)) {
+      eventsOut = { received: Array.isArray(body.events) ? body.events.length : 0, stored: 0, refused: 0 };
+    } else if (body.events !== undefined) {
       try {
         const parsed = parseEvents(body.events, now, FUTURE_TOLERANCE_MS, INGEST_PAST_MS);
         const stored = people.recordCollectorEvents(

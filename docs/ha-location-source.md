@@ -483,3 +483,36 @@ observation per person.
 - **Two trackers during step 4** can flap if their clocks/latencies differ. HA
   picks the most recently *updated* GPS tracker. Watch it in the shadow report.
   Keep step 4 short.
+
+---
+
+## 11. Implementation (2026-12-03, branch `casa/1a03c930-pause-sharing-ha-mqtt-pu`)
+
+Built: T1 (publisher), T3 (pause wiring), part of T5 (drift report + one-time
+align), and Pause sharing itself. Devon's decisions applied: MQTT; HA's 100 m
+is the single home radius; paused/stale/unknown → `unavailable`, never a
+made-up `home`/`not_home`; HA sees only `home`/`not_home` (place in the `place`
+attribute); stale = 60 min of no contact.
+
+- **Env** (differs from §4.5): `CASA_HA_MQTT=on|off` (default off; there is no
+  shadow/live switch — "shadow" is simply "on, with the tracker not yet on any
+  person"), `CASA_HA_MQTT_URL`, `_USER`, `_PASSWORD`, `CASA_HA_STALE_SEC`
+  (3600), optional `CASA_HA_MQTT_PEOPLE` (default: `ha_person` set AND
+  `collector: casa` → Devon today).
+- **Topics** exactly as §4.1. Discovery uses `default_entity_id:
+  device_tracker.casa_<key>` (full entity id, per the HA MQTT device_tracker
+  docs) and `unique_id: casa_<key>_location`. Explicit state on `state_topic`
+  overrides HA's zone maths from the attributes (documented HA behaviour).
+- **Pause** (`location_pauses` table in casa.db): `POST /api/v1/people/:key/pause
+  {"for":"1h"|"morning"|"resume"}`, `DELETE` to resume; yourself or admin;
+  audited; expiry audited as `people.pause_expired`. `People.ingest()` refuses
+  any fix while paused or taken during a pause (reason `paused`, routine — not
+  an amber fault). `People.isPaused(key)` is the hook other modules use.
+- **Resume** never republishes the pre-pause fix: HA stays unavailable until a
+  fix taken after the resume (the first such fix bypasses the throttle).
+- **Health**: `/api/v1/health` → `ha_presence` (connected, last publish, last
+  error, paused, per-person reason) and `people.home_drift`. The Map fault bar
+  shows a broken MQTT link or Home/zone.home drift.
+- **Not done** (still Devon/manager steps): MQTT login in `/opt/casa/.env`;
+  adding `device_tracker.casa_devon` to the person; HA automation edits (§4.2);
+  companion-app location off; deleting `pushToHa()` (T4).

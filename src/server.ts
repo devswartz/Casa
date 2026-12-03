@@ -14,6 +14,7 @@ import { warmAllThumbs } from './archive.js';
 import { Push } from './push.js';
 import { Chat } from './chat.js';
 import { People, loadPeople } from './people.js';
+import { HaMqttPublisher, haMqttConfigFromEnv } from './ha-mqtt.js';
 import { CRED_PREFIX, DeviceCreds, denyScoped, devicePrincipal } from './devicecreds.js';
 import { serveStatic } from './static.js';
 import { MapNudge, fanOut } from './nudge.js';
@@ -73,6 +74,13 @@ const people = new People(env.dataDir, loadPeople(env.peoplePath), ha, (m) => ap
 /* Each member's map icon and ring colour (src/person-icons.ts): one row per
    person in casa.db, shared by every device and by the place-alert pushes. */
 const personIcons = new PersonIcons(env.dataDir);
+/*
+ * Casa -> Home Assistant presence over MQTT discovery (src/ha-mqtt.ts,
+ * docs/ha-location-source.md). OFF unless CASA_HA_MQTT=on; the broker login
+ * lives in /opt/casa/.env only. A paused or stale person is published as
+ * UNAVAILABLE, never as a made-up home/not_home.
+ */
+const haMqtt = new HaMqttPublisher(haMqttConfigFromEnv(), people, (m) => app.log.info(m));
 /*
  * Arrival/departure pushes for saved places. Reads the visit machine above
  * through People.alertView() and sends through the one APNs channel. Every
@@ -182,8 +190,13 @@ app.get('/api/v1/health', async (req, reply) => {
         oldest_ms: s.oldest_ms,
         backfilled: s.backfilled,
         push_ha: env.locationPushHa,
+        /* Casa's Home vs HA's zone.home: HA's radius is the single value. */
+        home_drift: people.homeDrift(),
       };
     })(),
+    /* Casa -> HA presence: connected, last publish, who is paused and why
+       each tracker is (un)available. Never the broker password. */
+    ha_presence: haMqtt.health(),
     push: { apns_configured: push.configured() },
     // Arrival/departure alerts: mode, delivery counts and the last failure.
     place_alerts: placeAlerts.stats(),
@@ -675,7 +688,17 @@ app.get<{ Querystring: { limit?: string; user?: string; decision?: string } }>(
   },
 );
 
-registerRoutes(app, { policy, audit, ha, push, chat, people, creds, icons: personIcons });
+/* What the Map tab's fault bar says about the HA link, or null. */
+const presenceFault = (): string | null => {
+  const h = haMqtt.health();
+  if (h.enabled && !h.connected) return `Home Assistant isn’t getting locations: ${h.last_error ?? 'not connected to the MQTT broker'}`;
+  const d = people.homeDrift();
+  /* Only when both exist: a cold boot or a house with no Home is not drift
+     (health still says so). */
+  if (!d.ok && d.casa_radius_m !== null && d.ha_radius_m !== null) return d.reason;
+  return null;
+};
+registerRoutes(app, { policy, audit, ha, push, chat, people, creds, icons: personIcons, presenceFault });
 registerPlaceAlertRoutes(app, {
   alerts: placeAlerts, people, audit,
   surfaceAllowed: (role) => canSurface(policy, role, 'people').allow,
@@ -765,6 +788,17 @@ nudge.onFlush((keys) => {
   app.log.debug({ keys, clients: clients.size, sent }, 'map nudge');
 });
 people.onChange((person) => nudge.touch(person));
+people.onChange((person) => haMqtt.notify(person));
+/* Pause and resume: HA first (unavailable at once), then every open map. The
+   expiry is audited here because no request carries it. */
+people.onPause((person, paused, expired) => {
+  if (paused) haMqtt.pause(person); else haMqtt.resume(person);
+  nudge.touch(person);
+  if (expired) {
+    audit.log({ user: 'casa', role: 'system', source: 'system', method: 'people.pause_expired', target: person,
+      decision: 'allow', reason: 'location sharing resumed: the pause ran out' });
+  }
+});
 // Judged on every stored point; the 30 s tick in start() completes a dwell
 // when the phone has gone quiet on arrival. Never throws into ingest().
 people.onChange((person) => { void driveSummaries.observe(person).catch((err) => app.log.error(`drive-summary: ${(err as Error).message}`)); });
@@ -868,6 +902,7 @@ const shutdown = async () => {
   for (const stop of stopHeartbeats) stop();
   placeAlerts.stop();
   driveSummaries.stop();
+  await haMqtt.stop();
   nudge.stop();
   people.stop();
   ha.stop();
@@ -886,6 +921,7 @@ ha.start();
  * cold cache here costs nothing — the first state event catches it up.
  */
 people.start();
+haMqtt.start();
 placeAlerts.start();
 driveSummaries.start();
 if (env.placeAlerts !== 'live') app.log.warn(`place-alerts: mode is ${env.placeAlerts} (CASA_PLACE_ALERTS=${process.env.CASA_PLACE_ALERTS ?? ''}); nothing will be pushed`);
