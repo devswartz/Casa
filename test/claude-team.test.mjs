@@ -27,7 +27,7 @@ const NEXT = '44444444-aaaa-4aaa-8aaa-444444444444';
 
 function fakePush() {
   const sent = [];
-  return { sent, configured: () => true, devicesFor: () => ['tok1'], send: async (_t, p) => { sent.push(p); return { status: 200, body: '' }; } };
+  return { sent, configured: () => true, chatDonePref: () => true, devicesFor: () => ['tok1'], send: async (_t, p) => { sent.push(p); return { status: 200, body: '' }; } };
 }
 
 async function setup() {

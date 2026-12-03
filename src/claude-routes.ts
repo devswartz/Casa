@@ -12,6 +12,7 @@ import type { Principal } from './auth.js';
 import type { Audit } from './audit.js';
 import { verify } from './sign.js';
 import { validateSettings, type Weight } from './usage.js';
+import type { Push } from './push.js';
 import { HandoffError, type Source, type Target } from './handoff.js';
 import {
   AGENT_NAME, EVENT_PAGE, emptyPrompt, LiveSessionsError, MODES, ManagerExistsError, OfflineError, ProjectAddError, ReadOnlyError, RunnerBusyError, UpdateUnavailableError, WakeUnavailableError, WorkerReadOnlyError, teamView, teamUsage,
@@ -62,7 +63,7 @@ export function importHistory(hub: Pick<ClaudeHub, 'store'>, sid: string, events
 }
 
 export function registerClaudeRoutes(app: FastifyInstance, deps: {
-  hub: ClaudeHub | null; policy: Policy; audit: Audit; signingSecret: string;
+  hub: ClaudeHub | null; policy: Policy; audit: Audit; signingSecret: string; push?: Push | null;
 }): void {
   const { hub, policy, audit } = deps;
 
@@ -153,6 +154,21 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
   const logAgent = (p: Principal, req: any, name: string, target: string, params: Record<string, unknown>) => audit.log({
     user: name, role: p.role, device: p.device, source: 'ui', method: `${req.method} ${req.routeOptions?.url ?? req.url.split('?')[0]}`, target,
     params: { from: 'agent', signed_in_as: p.user, ...params }, decision: 'allow' });
+
+  // "Also notify when a chat finishes": the only push preference (default off).
+  app.get('/api/v1/claude/push-prefs', async (req, reply) => {
+    const p = gate(req, reply);
+    if (!p) return;
+    return { chat_done: deps.push?.chatDonePref(p.user) ?? false };
+  });
+  app.put<{ Body: { chat_done?: unknown } }>('/api/v1/claude/push-prefs', async (req, reply) => {
+    const p = gate(req, reply);
+    if (!p) return;
+    if (!deps.push) return reply.code(503).send({ error: 'push_unavailable' });
+    if (typeof req.body?.chat_done !== 'boolean') return reply.code(400).send({ error: 'bad_chat_done', detail: 'chat_done must be true or false' });
+    deps.push.setChatDonePref(p.user, req.body.chat_done);
+    return { chat_done: req.body.chat_done };
+  });
 
   app.get('/api/v1/claude', async (req, reply) => {
     if (!gate(req, reply)) return;

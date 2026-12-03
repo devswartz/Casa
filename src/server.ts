@@ -679,7 +679,7 @@ const claude = claudeAvailableFor((k) => (k === 'CASA_FIXTURE_FILE' ? env.fixtur
   : null;
 if (claude) app.log.info(`claude: built from ${claude.build.commit ? claude.build.commit.slice(0, 7) : 'an unknown commit (no build-info.json; runner versions are shown without a head)'}`);
 if (claude) app.log.info(`claude: ${claudeRunners.entries.length} runner(s) configured: ${claudeRunners.entries.map((e) => `${e.id}/${e.account}`).join(', ')}`);
-registerClaudeRoutes(app, { hub: claude, policy, audit, signingSecret: env.signingSecret });
+registerClaudeRoutes(app, { hub: claude, policy, audit, signingSecret: env.signingSecret, push });
 
 // The web UI is served from this same origin: one origin means no CORS, and
 // the browser's token never has to cross one.
