@@ -15,7 +15,8 @@ address is not usable as things stand. Use the public URL.
 
 - Casa side: `CASA_HA_NOTIFY_TOKEN` in `/opt/casa/.env` on CT117 (then
   `docker compose up -d api` / the deploy script's restart so it is read).
-- HA side: `casa_notify_token` in HA's `secrets.yaml`, the **same** value.
+- HA side: `casa_notify_token_header` in HA's `secrets.yaml`, holding the whole
+  `Bearer <token>` header value (see below), built from the **same** token.
 - Generate with e.g. `openssl rand -hex 32`. Never commit it. Under 24
   characters or unset ⇒ the endpoint is disabled and answers `503` with the reason.
 - The token is valid for this one route only (exact `POST /api/v1/notify/ha`);
@@ -69,15 +70,14 @@ rest_command:
           "urgent": urgent | default(false), "source": "home-assistant"} | tojson }}
 ```
 
-`secrets.yaml` (HA cannot template a `!secret` into a string, so store the whole
-header value; `<token>` is the same value as `CASA_HA_NOTIFY_TOKEN`):
+`secrets.yaml`. The secret is named `casa_notify_token_header` and holds the
+**whole** `Authorization` header value, `Bearer <token>`, not the bare token:
+HA cannot template a `!secret` into a string, so the `Bearer ` prefix has to be
+inside the secret itself. `<token>` is the same value as `CASA_HA_NOTIFY_TOKEN`.
 
 ```yaml
 casa_notify_token_header: "Bearer <token>"
 ```
-
-(The file keeps the name `casa_notify_token` if you prefer: store `Bearer <token>`
-under it and reference it instead.)
 
 Check a call from HA's Developer tools → Actions: `rest_command.casa_notify` with
 `title: test`, `key: test.ping`. A non-2xx makes the action fail visibly in HA.
@@ -86,16 +86,16 @@ Check a call from HA's Developer tools → Actions: `rest_command.casa_notify` w
 
 ```yaml
 - alias: Casa push - lock unavailable
-  trigger:
-    - platform: state
+  triggers:
+    - trigger: state
       entity_id: lock.front_door   # add each lock, or use a trigger per lock
       to: unavailable
       for: "00:05:00"
-  action:
+  actions:
     - action: rest_command.casa_notify
       data:
         title: "{{ trigger.to_state.name }} unavailable"
-        body: "Unavailable for 5 minutes since {{ trigger.from_state.last_changed.astimezone().strftime('%H:%M') }}."
+        body: "Unavailable for 5 minutes since {{ trigger.to_state.last_changed.astimezone().strftime('%H:%M') }}."
         key: "{{ trigger.entity_id }}.unavailable"
         urgent: true
 ```
@@ -107,11 +107,11 @@ service when its unlock did not take effect:
 
 ```yaml
 - alias: Casa push - arrival unlock failed
-  trigger:
-    - platform: state
+  triggers:
+    - trigger: state
       entity_id: person.devon
       to: home
-  action:
+  actions:
     - action: lock.unlock
       target: { entity_id: lock.front_door }
       continue_on_error: true
