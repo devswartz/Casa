@@ -16,6 +16,19 @@ Everything you look at is the web UI served from `home.devswartz.com`, so the
 interface is iterated and deployed from the homelab without touching Xcode. The
 shell gets rebuilt only when it needs a new native capability.
 
+## Audiobooks with the screen locked (2026-12-02)
+
+`ios/Casa/BookAudio.swift` is a native AVQueuePlayer for the Audiobooks player.
+The page (`web/assets/books-player.js`) hands it the book over the `casaAudio`
+message handler whenever that handler exists, and keeps the UI and the
+progress sync itself; browsers keep the web `<audio>` player. Info.plist has
+the `audio` background mode, and AppDelegate sets a `.playback` category
+(not activated) so WebKit's own media can keep playing too. The bridge
+contract is in the header comment of `BookAudio.swift`; the page's half is
+checked by `node tools/media-render/native.mjs`.
+`localStorage['casa.books.native'] = '0'` in the app's web view makes the page
+use the web player again.
+
 ## Build
 
 ```bash

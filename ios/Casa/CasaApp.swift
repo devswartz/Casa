@@ -1,3 +1,4 @@
+import AVFoundation
 import SwiftUI
 import UserNotifications
 #if DEBUG
@@ -177,6 +178,22 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         Self.applyTestHarnessIfAsked()
         #endif
         CollectorController.shared.start()
+
+        /*
+         * Audio that keeps playing with the screen locked (2026-12-02). With
+         * the `audio` background mode in Info.plist, a `.playback` session is
+         * what lets sound continue when the phone locks or the app goes to the
+         * background; the default category (soloAmbient) is silenced by both.
+         * The web view shares this session. Only the category is set here: it
+         * is not ACTIVATED, so a launch (or a background collector wake) never
+         * interrupts another app's audio. WebKit activates it when the page
+         * plays, and the native audiobook player (BookAudio) on its first play.
+         */
+        do {
+            try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [])
+        } catch {
+            NSLog("%@", "casa: could not set the .playback audio category: \(error.localizedDescription)")
+        }
 
         UNUserNotificationCenter.current().delegate = self
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { granted, _ in

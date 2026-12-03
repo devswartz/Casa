@@ -16,6 +16,13 @@
  * on pause, after a seek, on close and on page hide. time_listened_sec is
  * wall-clock listening, never the distance seeked. A failed sync is shown in
  * the player and the bar ("Not saved: <reason>"), never swallowed.
+ *
+ * In the CasaHub iOS shell the sound comes from a native AVQueuePlayer
+ * (ios/Casa/BookAudio.swift) instead, so a book keeps playing, and moves from
+ * file to file, with the phone locked. The page then sends it the book and the
+ * controls (window.webkit.messageHandlers.casaAudio) and hears back positions
+ * (window.casaAudioEvent); everything else here, the UI and the sync, is the
+ * same. `localStorage['casa.books.native'] = '0'` forces the web player.
  */
 import { svg } from './icons.js?v=25';
 import { wireArt } from './media-view.js?v=25';
@@ -28,7 +35,11 @@ import { normError } from './movies-view.js?v=25';
 const P = '/api/v1/books';
 const SYNC_EVERY_MS = 15_000;
 export const SPEED_KEY = 'casa.books.speed';
-const DEVICE = 'casa-web';      // ABS keeps one open session per person AND device; the native app will send its own
+// The iOS shell's native player, when present (absent in every browser).
+const NATIVE = nativeBridge();
+// ABS keeps one open session per person AND device, so the app's player and a
+// browser tab do not close each other's sessions.
+const DEVICE = NATIVE ? 'casa-ios' : 'casa-web';
 const BACK = 15, FWD = 30;
 
 export function createBooksPlayer({ api, onChange = () => {} }) {
@@ -83,10 +94,18 @@ export function createBooksPlayer({ api, onChange = () => {} }) {
   /* ------------------------------------------------------------ position -- */
   const pos = () => {
     if (!S) return 0;
+    if (NATIVE) return Math.max(0, Math.min(S.duration || Infinity, nat.at));
     const t = S.tracks[S.ti];
     return t ? Math.min(S.duration, t.offset_sec + (live().currentTime || 0)) : 0;
   };
-  const playing = () => Boolean(S && !live().paused);
+  const playing = () => Boolean(S && (NATIVE ? nat.playing : !live().paused));
+
+  /** Load at a book position, on whichever player this page uses. */
+  function loadAt(at, autoplay) {
+    if (NATIVE) return nativeLoad(at, autoplay);
+    const i = trackAt(S.tracks, at);
+    return loadTrack(i, at - S.tracks[i].offset_sec, autoplay);
+  }
 
   function loadTrack(i, within, autoplay) {
     const t = S.tracks[i];
@@ -116,7 +135,8 @@ export function createBooksPlayer({ api, onChange = () => {} }) {
     t = Math.max(0, Math.min(S.duration - 0.25, t));
     const i = trackAt(S.tracks, t);
     const within = t - S.tracks[i].offset_sec;
-    if (i === S.ti && live().readyState >= 1) live().currentTime = within;
+    if (NATIVE) { nat.at = t; send({ op: 'seek', at: t }); }
+    else if (i === S.ti && live().readyState >= 1) live().currentTime = within;
     else loadTrack(i, within, playing());
     clearTimeout(seekSync);
     seekSync = setTimeout(() => sync('seek'), 1200);
@@ -148,7 +168,7 @@ export function createBooksPlayer({ api, onChange = () => {} }) {
         else { stopSync(); S.ended = true; sync('end'); paint(); }
         break;
       case 'ratechange': if (a.playbackRate !== speed) a.playbackRate = speed; break;
-      case 'error': recover(a); break;
+      case 'error': recover(`media error ${a.error?.code ?? '?'}`); break;
       default: paint();
     }
   }
@@ -171,30 +191,84 @@ export function createBooksPlayer({ api, onChange = () => {} }) {
    * other media error from here, so open a fresh session once at the same spot;
    * if that fails too, say so.
    */
-  async function recover(a) {
-    const code = a.error?.code;
-    if (S.retried) return fail({ service: 'audiobookshelf', reason: `The audio file would not play (media error ${code ?? '?'}). Try again, or check Audiobookshelf.` }, true);
+  async function recover(why) {
+    if (S.retried) return fail({ service: 'audiobookshelf', reason: `The audio file would not play (${why}). Try again, or check Audiobookshelf.` }, true);
     S.retried = true;
     const at = pos();
     try {
       const sess = normSession(await call(`${P}/items/${encodeURIComponent(S.book.id)}/play`, { device: DEVICE }));
       Object.assign(S, { sess, tracks: sess.tracks });
-      loadTrack(trackAt(S.tracks, at), at - S.tracks[trackAt(S.tracks, at)].offset_sec, true);
+      loadAt(at, true);
     } catch (e) { fail(e, true); }
   }
 
   function fail(e, stop) {
     S.err = e;
-    if (stop) { live().pause(); }
+    if (stop) pause();
     paint();
   }
+
+  /* ------------------------------------------------- native (iOS shell) -- */
+  // What the native player last told us. `playing` is what the UI shows (set at
+  // once on a tap); `was` is the last state the player itself reported, so a
+  // pause it reports is still seen as a change and synced.
+  const nat = { load: 0, at: 0, playing: false, was: false, heard: 0 };
+
+  function send(m) {
+    try { NATIVE.postMessage(m); } catch (e) { if (S) fail({ service: 'casa', reason: `The app's audio player did not answer (${e.message}).` }); }
+  }
+
+  function nativeLoad(at, autoplay) {
+    const abs = (u) => new URL(u, location.href).href;
+    nat.load += 1; nat.at = at; nat.heard = 0; nat.playing = autoplay; nat.was = false;
+    send({
+      op: 'load', load: nat.load, at, play: autoplay, rate: speed, duration: S.duration,
+      title: S.book.title || '', author: S.book.author || '',
+      artwork: S.book.cover ? abs(coverUrl(S.book.cover)) : null,
+      tracks: S.tracks.map((t) => ({ url: abs(t.url), offset: t.offset_sec, duration: t.duration_sec })),
+      chapters: S.chapters.map((c) => ({ start: c.start_sec, end: c.end_sec, title: c.title || '' })),
+    });
+    sendSleep();
+  }
+
+  /** The sleep timer runs in the native player too: page timers stop in the background. */
+  function sendSleep() {
+    if (!NATIVE || !S?.sess) return;
+    if (!sleep) return send({ op: 'sleep' });
+    if (sleep.mode === 'min') return send({ op: 'sleep', seconds: Math.max(1, (sleep.until - Date.now()) / 1000) });
+    const c = S.chapters[sleep.chapter];
+    return send(c ? { op: 'sleep', at: c.end_sec } : { op: 'sleep' });
+  }
+
+  function onNative(ev) {
+    if (!S || !ev || ev.load !== nat.load) return;          // a late event from a previous book
+    if (Number.isFinite(ev.at)) nat.at = ev.at;
+    if (Number.isFinite(ev.listened)) { const d = ev.listened - nat.heard; if (d > 0) S.listened += d; nat.heard = ev.listened; }
+    const was = nat.was;
+    nat.was = nat.playing = Boolean(ev.playing);
+    S.stalled = Boolean(ev.stalled);
+    const hidden = document.visibilityState === 'hidden';
+    if (ev.kind === 'error') { nat.was = nat.playing = false; recover(ev.reason || 'the app could not load it'); return; }
+    if (ev.kind === 'sleep') { clearTimeout(sleep?.t); sleep = null; }
+    if (ev.kind === 'ended') { stopSync(); S.ended = true; sync('end', { keepalive: hidden }); paint(); return; }
+    if (nat.playing && !was) { lastSyncAt = Date.now(); S.err = null; startSync(); }
+    else if (!nat.playing && was) { stopSync(); sync('pause', { keepalive: hidden }); }
+    else if (ev.kind === 'seeked') sync('seek', { keepalive: hidden });     // a lock-screen skip or scrub
+    // In the background this event is the only thing that runs the page, so it also carries the 15 s sync.
+    else if (nat.playing && Date.now() - lastSyncAt >= SYNC_EVERY_MS) sync('tick', { keepalive: hidden });
+    if (sleep?.mode === 'chapter' && chapterAt(S.chapters, pos()) !== sleep.chapter) { sleep = null; pause(); }
+    paint();
+  }
+  if (NATIVE) window.casaAudioEvent = onNative;
 
   /* ----------------------------------------------------------------- sync -- */
   function startSync() { if (!timer) timer = setInterval(() => sync('tick'), SYNC_EVERY_MS); }
   function stopSync() { clearInterval(timer); timer = 0; }
 
+  let lastSyncAt = 0;
   async function sync(why, { keepalive = false } = {}) {
     if (!S?.sess) return;
+    lastSyncAt = Date.now();
     const body = { session_id: S.sess.session_id, position_sec: Math.round(pos() * 10) / 10, time_listened_sec: Math.round(S.listened) };
     const took = S.listened;
     try {
@@ -212,7 +286,7 @@ export function createBooksPlayer({ api, onChange = () => {} }) {
     try { await call(`${P}/playback/close`, body, keepalive ? { keepalive: true } : {}); } catch { /* the page is going or the book is being replaced */ }
   }
 
-  addEventListener('pagehide', () => { if (S) { live().pause(); closeSession(true); } });
+  addEventListener('pagehide', () => { if (S) { pause(); closeSession(true); if (NATIVE) send({ op: 'stop' }); } });
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden' && S) sync('hidden', { keepalive: true }); });
   // Anything else starting to play (the Movies & TV player) pauses the book.
   document.addEventListener('play', (e) => { if (S && e.target instanceof HTMLMediaElement && !e.target.dataset.books) pause('other'); }, true);
@@ -221,16 +295,21 @@ export function createBooksPlayer({ api, onChange = () => {} }) {
   function play() {
     if (!S) return;
     if (S.ended) { S.ended = false; seek(0); }
+    if (NATIVE) { if (S.sess) { nat.playing = true; send({ op: 'play' }); paint(); } return; }
     live().playbackRate = speed;
     live().play().catch((e) => fail({ service: 'casa', reason: `The browser would not start playback (${e.message}).` }));
   }
-  function pause() { if (S) live().pause(); }
+  function pause() {
+    if (!S) return;
+    if (NATIVE) { nat.playing = false; send({ op: 'pause' }); paint(); } else live().pause();
+  }
   const toggle = () => (playing() ? pause() : play());
 
   function setSpeed(v) {
     speed = clampSpeed(v);
     safeSet(SPEED_KEY, String(speed));
     for (const a of els) a.playbackRate = speed;
+    if (NATIVE && S?.sess) send({ op: 'rate', rate: speed });
     paint();
   }
 
@@ -243,13 +322,14 @@ export function createBooksPlayer({ api, onChange = () => {} }) {
       sleep = { mode: 'min', minutes, until: Date.now() + minutes * 60_000 };
       sleep.t = setTimeout(() => { sleep = null; pause(); paint(); }, minutes * 60_000);
     }
+    sendSleep();
     paint();
   }
 
   /* -------------------------------------------------------- media session -- */
   function mediaSession() {
     const ms = navigator.mediaSession;
-    if (!ms || !S) return;
+    if (!ms || !S || NATIVE) return;      // the native player owns the lock screen
     const art = S.book.cover ? [{ src: new URL(coverUrl(S.book.cover), location.href).href, sizes: '512x512', type: 'image/jpeg' }] : [];
     const ch = S.chapters[chapterAt(S.chapters, pos())];
     try {
@@ -268,7 +348,7 @@ export function createBooksPlayer({ api, onChange = () => {} }) {
   let msChapter = -2;
   function positionState() {
     const ms = navigator.mediaSession;
-    if (!ms || !S) return;
+    if (!ms || !S || NATIVE) return;
     ms.playbackState = playing() ? 'playing' : 'paused';
     const c = chapterAt(S.chapters, pos());
     if (c !== msChapter) { msChapter = c; mediaSession(); }
@@ -389,7 +469,7 @@ export function createBooksPlayer({ api, onChange = () => {} }) {
    */
   async function start(book, { at = null, expand: open = true } = {}) {
     if (S && S.book.id === book.id) { if (at != null) seek(at); if (!playing()) play(); if (open) expand(); return; }
-    if (S) { live().pause(); stopSync(); await closeSession(false); }
+    if (S) { pause(); stopSync(); await closeSession(false); }
     S = { book, sess: null, tracks: [], chapters: book.chapters || [], duration: book.duration_sec || 0, ti: 0, listened: 0, err: null, syncErr: null };
     drawMini();
     if (open) expand();
@@ -402,9 +482,7 @@ export function createBooksPlayer({ api, onChange = () => {} }) {
       if (!sess.tracks.length) throw { service: 'audiobookshelf', reason: 'Audiobookshelf returned no audio files for this book.' };
       Object.assign(S, { sess, tracks: sess.tracks, chapters: sess.chapters.length ? sess.chapters : S.chapters, duration: sess.duration_sec || S.duration });
       if (!sheet.hidden) drawSheet();
-      const from = at != null ? at : sess.current_sec;
-      const i = trackAt(S.tracks, from);
-      loadTrack(i, from - S.tracks[i].offset_sec, true);
+      loadAt(at != null ? at : sess.current_sec, true);
       msChapter = -2; mediaSession(); tickOn();
     } catch (e) { if (S) { S.err = e; paint(); } }
     paintLoading(false);
@@ -414,8 +492,9 @@ export function createBooksPlayer({ api, onChange = () => {} }) {
   /** Stop and forget the book (saves the position first). */
   async function stop() {
     if (!S) return;
-    live().pause(); stopSync(); clearTimeout(sleep?.t); sleep = null;
+    pause(); stopSync(); clearTimeout(sleep?.t); sleep = null;
     await closeSession(false);
+    if (NATIVE) send({ op: 'stop' });
     for (const a of els) { a.removeAttribute('src'); a.load(); }
     S = null; mini.hidden = true; collapse(); document.body.classList.remove('bk-mini-on'); onChange();
   }
@@ -433,15 +512,18 @@ export function createBooksPlayer({ api, onChange = () => {} }) {
   };
 }
 
+function nativeBridge() {
+  const b = globalThis.window?.webkit?.messageHandlers?.casaAudio;
+  return b && safeGet('casa.books.native') !== '0' ? b : null;
+}
 function safeGet(k) { try { return localStorage.getItem(k); } catch { return null; } }
 function safeSet(k, v) { try { localStorage.setItem(k, v); } catch { /* private mode */ } }
 
 /*
- * Known limits of a web player (the native AVPlayer in the iOS shell is the fix):
- *   - CasaHub's WKWebView needs the app's `audio` background mode and an
- *     AVAudioSession .playback category to keep playing with the screen locked;
- *     without them iOS suspends the page and the audio stops. Safari / a home
- *     screen web app usually continue.
+ * Known limits of the web player (the iOS shell uses its native player instead):
+ *   - In a WKWebView it needs the app's `audio` background mode and a .playback
+ *     audio session to keep playing with the screen locked (the shell has both
+ *     since 2026-12-02). Safari / a home screen web app usually continue.
  *   - The hand-over between files swaps two pre-loaded <audio> elements: a few
  *     tens of ms of gap is possible, and in the background iOS may refuse to
  *     start the second element; the 'ended' handler then reuses the first.

@@ -367,8 +367,17 @@ final class CollectorBurstPolicyTests: XCTestCase {
         XCTAssertGreaterThan(s?.count ?? 0, 20)
         // Positive control through the same read: a key that has always shipped.
         let modes = Bundle.main.object(forInfoDictionaryKey: "UIBackgroundModes") as? [String]
-        XCTAssertEqual(Set(modes ?? []), ["remote-notification", "location"],
+        XCTAssertEqual(Set(modes ?? []), ["remote-notification", "location", "audio"],
                        "this read is not looking at the app's Info.plist")
+    }
+
+    /// An audiobook stops a few seconds after the phone locks without the
+    /// `audio` background mode (BookAudio.swift). Read from the built app.
+    func testTheAudioBackgroundModeShipped() {
+        let modes = Bundle.main.object(forInfoDictionaryKey: "UIBackgroundModes") as? [String] ?? []
+        XCTAssertTrue(modes.contains("audio"), "UIBackgroundModes lacks audio: \(modes)")
+        // Positive control through the same read.
+        XCTAssertTrue(modes.contains("remote-notification"), "this read is not looking at the app's Info.plist")
     }
 
     /// The Claude page's attach button offers "Take Photo or Video". Without

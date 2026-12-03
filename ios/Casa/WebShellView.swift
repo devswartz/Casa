@@ -51,6 +51,9 @@ struct WebShellView: UIViewRepresentable {
         // The Claude chat's composer; its presence is what tells the page to
         // hide its own input row (web/assets/app.js NATIVE_BRIDGE).
         controller.add(context.coordinator, name: "casaComposer")
+        // Audiobooks: its presence is what makes web/assets/books-player.js
+        // hand a book to the native player (BookAudio) instead of <audio>.
+        controller.add(context.coordinator, name: "casaAudio")
         config.userContentController = controller
 
         let web = WKWebView(frame: .zero, configuration: config)
@@ -137,6 +140,8 @@ struct WebShellView: UIViewRepresentable {
         /// open until it says so. The drafts stay; only the bar goes.
         func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
             composer.pageReplaced()
+            // Only if a book was ever played: never builds the player here.
+            BookAudio.instance?.pageReplaced()
         }
 
         /// Hands the APNs token to the web layer, which owns the session and
@@ -179,6 +184,23 @@ struct WebShellView: UIViewRepresentable {
                       host == URL(string: casaOrigin)?.host || host == "demo.devswartz.com" else { return }
                 if let result = ComposerSendResult.parse(message.body) { composer.finishSend(result); return }
                 if let state = ComposerPageState.parse(message.body) { composer.apply(state) }
+                return
+            }
+            if message.name == "casaAudio" {
+                // Same origin rule as the composer. The player only accepts
+                // https URLs on this host, so it cannot be aimed elsewhere.
+                let host = message.frameInfo.securityOrigin.host
+                guard message.frameInfo.isMainFrame,
+                      host == URL(string: casaOrigin)?.host || host == "demo.devswartz.com",
+                      let body = message.body as? [String: Any] else { return }
+                let audio = BookAudio.shared
+                // Events go back as a JS literal; every value in them is one
+                // BookAudio produced (numbers, booleans, an error sentence
+                // escaped by JSONSerialization).
+                audio.emit = { [weak self] json in
+                    self?.web?.evaluateJavaScript("window.casaAudioEvent&&window.casaAudioEvent(\(json));")
+                }
+                audio.handle(body, pageHost: host)
                 return
             }
             guard let body = message.body as? [String: Any],

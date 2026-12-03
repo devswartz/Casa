@@ -58,11 +58,16 @@
        The failure mode if this is ever lost: a HARD RUNTIME EXCEPTION, thrown
        during a BACKGROUND launch, where nobody ever sees a crash — only a
        collector that quietly stopped. CI asserts both entries are present
-       after `xcodegen generate` for exactly that reason. -->
+       after `xcodegen generate` for exactly that reason.
+       `audio` (2026-12-02): keeps an audiobook playing with the screen locked
+       or the app in the background (BookAudio.swift, and WebKit's own <audio>
+       with the .playback session set in AppDelegate). Without it iOS suspends
+       the app and the sound stops a few seconds after the lock. -->
   <key>UIBackgroundModes</key>
   <array>
     <string>remote-notification</string>
     <string>location</string>
+    <string>audio</string>
   </array>
   <!-- The two location purpose strings. A MISSING one does not error: the
        authorization request simply never authorizes, with no prompt and no

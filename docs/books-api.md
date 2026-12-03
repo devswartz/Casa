@@ -90,7 +90,9 @@ cover_url
 Body (optional): `{ "device": "iphone" }` — a short label for this client
 (letters, digits, `-`, max 32). ABS closes any session already open for the
 same person **and device**, so the web UI and the phone app should send
-different values. Default `web`.
+different values. Default `web`. The web player sends `casa-web`, and
+`casa-ios` when it is running in the iOS shell's native player
+(`ios/Casa/BookAudio.swift`).
 
 Opens an ABS play session (direct play: mp3/m4b/aac are all sent as they are,
 no transcode). Audited.
