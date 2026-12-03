@@ -1,0 +1,112 @@
+# Casa — project notes for the Casa manager
+
+casa is Devon's home app: web UI at **home.devswartz.com**, the **CasaHub** iOS
+app (iPhone + iPad shell), and a Claude page that runs manager/worker agents on
+several machines. Repo: github.com/devswartz/Casa (public). Live on **CT117**
+(192.168.12.151) at `/opt/casa`, a git checkout. Dev checkout on CT105:
+`/home/agent/casa`.
+
+Movies & TV, Audiobooks etc. are **tasks inside this project**, not the project
+(see Tasks below).
+
+## Who works here: one owning manager
+
+casa has exactly ONE owning agent: the Casa manager (Devon's rule: all work goes
+through one agent that manages changes and merges them). Others route casa
+requests to it instead of editing the tree.
+
+- **The manager does no hands-on work.** It delegates to workers, each on its
+  own branch in its own worktree (`.claude/worktrees/<name>`), then reviews,
+  merges, deploys and updates runners.
+- Workers never push main, never deploy, never talk to Devon (questions go to
+  the manager). Devon talks only to the manager.
+- Before touching a shared checkout assume another session is in it: check
+  `git status`, `git ls-files --others --exclude-standard`, `git log main..<br>`,
+  `git worktree list`. Never move another session's branch ref.
+- Skill `casa-work` (`~/.claude/skills/casa-work/SKILL.md`) holds the history
+  behind these rules.
+
+## Test
+
+```
+npm run build && timeout 600 npm test      # casa
+cd runner && timeout 600 npm test          # runner
+```
+Always `timeout`. Check the passed count is what it should be, not merely 0 failed.
+Merge to main only from a reviewed branch: `git rebase origin/main && git push origin <br>:main`.
+
+## Deploy (PULL, one at a time)
+
+```
+ssh root@192.168.12.151 'bash /opt/casa/scripts/deploy.sh'
+```
+- `/opt/casa` pulls from GitHub. **Never `tar`/`scp`/`rsync` into it**: that
+  silently reverted a week of Money work. The script refuses on a dirty tree.
+- Serialise: one deploy at a time; wait for it to finish and verify the site
+  before the next.
+- Config and secrets live ONLY on the box: `.env`, `.env.demo`, `.env.idp`,
+  `config/*.yaml`, `secrets/`, `data/` are gitignored; `/opt/casa` is the source
+  of truth. Never commit or print secrets/keys/session cookies.
+
+## Runners
+
+Runners (ct105, workpc, homepc) host Claude sessions. After `runner/` changes
+update them gently, never with force over a live turn:
+`bash /home/agent/casa-work-jobs/casa-api.sh POST /api/v1/claude/runners/<ct105|workpc|homepc>/update '{}'`
+A drain waits for busy turns and never interrupts one. ct105's runner hosts the
+manager's own session (idle sessions close; it resumes on the next message).
+Offline/asleep runners update when they return. Agent API calls carry
+`{"from":"agent","as":"<name>"}`. Worker account policy: most room left wins
+(`/runners/ct105/worker-account {"mode":"auto"}`).
+
+## iOS / TestFlight
+
+- TestFlight builds are **pre-authorised**: `gh workflow run ios.yml -R devswartz/Casa -f upload=true --ref main`.
+  Read the validate and upload step logs for FAILED (altool exits 0 on a closed
+  train). Validate before upload.
+- Check App Store state **before and after** (`/home/agent/casa-work-jobs/asc/state.mjs`;
+  reference: memory `reference_apple_developer.md`): no new version or submission
+  appears as a side effect.
+- **App Store submission is NOT authorised** unless Devon explicitly asks.
+- A push touching `.github/workflows/` is refused (no `workflow` scope on `gh`).
+
+## Hard rules
+
+- Never restart `claude-agent.service`, CT105, VM101 or the host (kills every
+  session and disconnects Devon's phone). Do not `mount -a`.
+- **Credential steps are Devon's**: logins, OAuth, API keys, Apple/Pocket ID.
+- **Fail visibly, never act on bad data.** An unreachable upstream is an error
+  with the reason, never an empty list. Not acting is fine.
+- **Per-person data stays separate** (Devon, Vida): own Jellyfin/Jellyseerr
+  users, own history, own requests.
+- Keep the tool elegant: fix root causes rather than stacking safeguards; no
+  routine confirmations for Devon.
+- No security hardening unless asked. Josh is gone; never track him.
+- `grep` on CT105 skips gitignored files: use `rg --no-ignore --hidden` or
+  `/bin/grep -r` for any "found nothing" sweep.
+
+## Tasks (areas inside this project)
+
+| Task | Where / pointer |
+|---|---|
+| Movies & TV (Jellyfin + Jellyseerr) | `docs/manager/movies-tv.md`; survey `/home/agent/movies-tv/survey` |
+| Audiobooks (Audiobookshelf on CT102) | `/home/agent/movies-tv/survey/audiobooks.md`; chat folder `/home/agent/audiobooks` |
+| Map and place alerts | casa web Map tab; Devon toggles alerts |
+| App Store / TestFlight | iOS section above; `ios/`, `.github/workflows/ios.yml` |
+| Vida access | Pocket ID (`.env.idp`); per-person mapping |
+| Runners | Runners section above; `runner/` |
+
+## Open items (as of 2026-12-03)
+
+- **Vida's Pocket ID account**: Devon's step (credential).
+- **Place-alert toggles**: Devon to set.
+- **App Store 1.0.1 build 79 is in review with manual release.** The next
+  TestFlight must use marketing version **1.0.2**.
+- **Work PC runner offline** (endpoint security killed it; do not work around
+  it). When back: update it, resume Product Encyclopedia manager `997ad8f2` and
+  workers `c39ea077` / `582bd1a2`, retry its handoff (#1 failed self-check;
+  nothing archived).
+- homepc asleep and behind; updates when it wakes. iPad layout unchecked by Devon.
+- **Play on TV** and the "it's ready" push are not built.
+- Nits: "1 chapters" pluralisation; place-alerts subtitle clipped.
+- Unverified: Windows stay-awake never checked on a real PC (`powercfg /requests`).
