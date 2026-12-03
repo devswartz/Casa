@@ -32,6 +32,7 @@ import { DraftStore, draftKey, guardComposerFocus, patchComposer, restoreText } 
 import { goBack, goTo, replaceWith } from './claude-nav.js?v=25';
 import { askManagerDraft, composerChipsHtml, limitBanner, readAlongHtml, sessionSheetHtml } from './session-sheet.js?v=25';
 import { meterHtml, settingsHtml, usageHtml } from './usage-view.js?v=25';
+import { alertsHtml } from './alerts-view.js?v=25';
 import { archiveAllCopy, archiveItems, terminalsHtml, terminalsModel, wireSwipe } from './terminals-view.js?v=25';
 
 const S = { me: null, data: null, states: new Map(), ws: null, view: 'home', route: 'home' };
@@ -3105,6 +3106,59 @@ async function renderHandoffDoc(hid) {
   if ($('cl-hdoc')) $('cl-hdoc').innerHTML = handoffDocHtml(d, md);
 }
 
+/* ---------------------------------------------------------- place alerts --
+ * More → Place alerts. The signed-in person's own arrival/departure push
+ * settings; see web/assets/alerts-view.js and src/place-alerts-routes.ts.
+ * A toggle writes immediately and repaints from the server's answer, so the
+ * page never shows a setting the server did not store. */
+const ALERTS = { data: null, note: null };
+async function renderAlerts() {
+  const el = $('view-alerts');
+  const paint = () => { el.innerHTML = alertsHtml(ALERTS.data, ALERTS.note); };
+  const send = async (path, method, body) => {
+    const r = await api(path, { method, body: body === undefined ? undefined : JSON.stringify(body) });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) { ALERTS.note = { ok: false, text: d.error || `HTTP ${r.status}` }; paint(); return null; }
+    return d;
+  };
+  el.onclick = async (ev) => {
+    if (ev.target.closest('[data-back]')) { history.back(); return; }
+    if (ev.target.closest('[data-ptest]')) {
+      const d = await send('/api/v1/place-alerts/test', 'POST', {});
+      if (!d) return;
+      ALERTS.data = d;
+      ALERTS.note = d.dry_run ? { ok: true, text: 'Dry run: the test was logged, not sent.' }
+        : d.failed ? { ok: false, text: `Test failed: ${(d.errors || []).join('; ')}` }
+        : { ok: true, text: `Test sent to ${d.sent} device${d.sent === 1 ? '' : 's'}.` };
+      paint();
+      return;
+    }
+    if (ev.target.closest('[data-pquiet-off]')) {
+      const d = await send('/api/v1/place-alerts/quiet', 'PUT', { start: null, end: null });
+      if (d) { ALERTS.data = d; ALERTS.note = { ok: true, text: 'Quiet hours off.' }; paint(); }
+    }
+  };
+  el.onchange = async (ev) => {
+    const box = ev.target.closest('input[data-palert]');
+    if (!box) return;
+    const row = box.closest('.prow');
+    const val = (k) => row.querySelector(`input[data-kind="${k}"]`).checked;
+    const d = await send('/api/v1/place-alerts/prefs', 'PUT', { person: box.dataset.palert, place_id: box.dataset.place, arrive: val('arrive'), leave: val('leave') });
+    if (d) { ALERTS.data = d; ALERTS.note = null; }
+    paint();
+  };
+  el.onsubmit = async (ev) => {
+    if (!ev.target.matches('form[data-form="pquiet"]')) return;
+    ev.preventDefault();
+    const fd = new FormData(ev.target);
+    const d = await send('/api/v1/place-alerts/quiet', 'PUT', { start: fd.get('start'), end: fd.get('end') });
+    if (d) { ALERTS.data = d; ALERTS.note = { ok: true, text: 'Quiet hours saved.' }; paint(); }
+  };
+  paint();
+  try { ALERTS.data = await apiJson('/api/v1/place-alerts'); } catch (err) { ALERTS.data = { error: err.message }; }
+  if (S.view === 'alerts') paint();
+}
+
 /* ----------------------------------------------------------------- shell */
 // Five tabs. Cameras and Money live under More (Devon, 2026-12-02: condense the
 // tabs). More is the old Apps page with their entries on top; its route is
@@ -3115,10 +3169,12 @@ async function renderHandoffDoc(hid) {
 // opens the section this device used last.
 const TABS = [['home', 'Home', 'home'], ['map', 'Map', 'place'], ['media', 'Media', 'headphones'], ['lab', 'Lab', 'monitoring'],
               ['apps', 'More', 'grid_view'], ['claude', 'Claude', 'terminal']];
-const UNDER_MORE = new Set(['apps', 'cameras', 'money']);
+const UNDER_MORE = new Set(['apps', 'cameras', 'money', 'alerts']);
 const UNDER_MEDIA = new Set(['media', 'books', 'movies']);
 const MORE_LINKS = [['cameras', 'Cameras', 'videocam', 'cameras', 'Live, clips and timeline'],
-                    ['money', 'Money', 'account_balance_wallet', 'finance', 'Balances and spending']];
+                    ['money', 'Money', 'account_balance_wallet', 'finance', 'Balances and spending'],
+                    // Arrival/departure pushes; the people surface, like the Map.
+                    ['alerts', 'Place alerts', 'notifications', 'people', 'When someone arrives or leaves']];
 
 function renderTabs() {
   const allowed = new Set((S.me.surfaces || []).map((s) => s.name));
@@ -3163,6 +3219,7 @@ function show_(route, push = true) {
   else if (view === 'movies') MOVIES.show(route);
   else if (view === 'books') BOOKS.show(route);
   else if (view === 'apps') renderApps(sub || null);
+  else if (view === 'alerts') renderAlerts();
   else if (view === 'map') MAP.show(sub || null);
   else if (view === 'claude') renderClaude(route);
   if (view !== 'claude') { closeSheets(); document.body.classList.remove('csess'); if (CL.follow) { CL.follow.stop(); CL.follow = null; } if (CL.sid || CL.route) { CL.sid = null; CL.route = null; claudeFocus(); } nativeComposerSync(); }
@@ -3346,7 +3403,7 @@ async function bootUi() {
   openStream();
   // A push lands on /claude/<id> (casa://claude/<id> through the native
   // shell's router); the app itself routes by hash.
-  if (!location.hash && /^\/claude(\/|$)/.test(location.pathname)) history.replaceState({}, '', '/#' + location.pathname.slice(1));
+  if (!location.hash && /^\/(claude|map|alerts)(\/|$)/.test(location.pathname)) history.replaceState({}, '', '/#' + location.pathname.slice(1));
   const want = (location.hash.slice(1) || '').toLowerCase();
   if (want && want !== 'home') show_(want, false);
   // Back closes the live picture first, and only then leaves the tab.

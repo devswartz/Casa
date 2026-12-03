@@ -1,0 +1,461 @@
+/**
+ * Arrival / departure pushes for saved places: "Vida arrived at Work",
+ * "Devon left Home".
+ *
+ * WHAT IT READS. Only the visit machine in src/people.ts, through the
+ * read-only `People.alertView()`: the open visit (already through hysteresis
+ * and the dwell fold), the newest fix, and a plausibility verdict on the fix
+ * that opened the visit. It never looks at raw coordinates and never puts one
+ * in a push — a notification names a person and a place, nothing else.
+ *
+ * WHAT IT SENDS THROUGH. casa's one push channel, APNs via src/push.ts, the
+ * same device table and pruning rules the Claude hub uses. No new channel.
+ *
+ * THE FOUR GATES, in order, each a pure function below so it can be tested in
+ * both directions:
+ *
+ *  1. `step()` — DEBOUNCE. A change of place is only CONFIRMED once the new
+ *     stretch has lasted the dwell (never shorter than the visit machine's own
+ *     `CASA_LOCATION_MIN_DWELL_SEC`, so a stay casa later folds away as GPS
+ *     noise can never have produced an alert). Coming back before the dwell
+ *     cancels the pending departure. Boot seeds silently.
+ *  2. `judge()` — BAD DATA. An event older than `maxAgeMs` (a phone draining a
+ *     backlog, a stream that was offline and caught up) is `stale`; one
+ *     triggered by an implausible opening fix is `implausible`; the same
+ *     (person, place, kind) inside `cooldownMs` is `duplicate`. None of those
+ *     is sent. The tracked state still advances, so a burst of old events is
+ *     absorbed, not queued.
+ *  3. `recipients()` — PERMISSION. A viewer is told about a person only when
+ *     their role may open the `people` surface AND the person's `visible_to`
+ *     lists that role — the same two gates as maySeePerson()/nudgeFor(). Then
+ *     their own preference for that (person, place, kind), default OFF, and
+ *     their quiet hours. A person is never told about themselves unless they
+ *     switched that on for themselves explicitly.
+ *  4. Delivery — every failure is counted and kept in `stats()`, which
+ *     /api/v1/health and the settings page both show.
+ */
+import Database from 'better-sqlite3';
+import { join } from 'node:path';
+import { FUTURE_TOLERANCE_MS } from './people.js';
+
+export type AlertKind = 'arrive' | 'leave';
+export type AlertMode = 'live' | 'dry-run' | 'off';
+
+export interface AlertConfig {
+  /** A named place must hold this long before the arrival is believed. */
+  arriveDwellMs: number;
+  /** Away (or elsewhere) must hold this long before the departure is believed. */
+  leaveDwellMs: number;
+  /** Events older than this when confirmed are never sent. */
+  maxAgeMs: number;
+  /** One push per (person, place, kind) per this window. */
+  cooldownMs: number;
+}
+
+/** Defaults. The dwells are floored at the visit machine's own fold threshold
+ *  by `alertConfig()`, so an alert can never fire for a stay casa later erases. */
+export const ALERT_DEFAULTS: AlertConfig = {
+  arriveDwellMs: 3 * 60_000,
+  leaveDwellMs: 3 * 60_000,
+  maxAgeMs: 10 * 60_000,
+  cooldownMs: 15 * 60_000,
+};
+
+export function alertConfig(minDwellSec: number, over: Partial<AlertConfig> = {}): AlertConfig {
+  const floor = Math.max(0, Number.isFinite(minDwellSec) ? minDwellSec * 1000 : 0);
+  const c = { ...ALERT_DEFAULTS, ...over };
+  return { ...c, arriveDwellMs: Math.max(c.arriveDwellMs, floor), leaveDwellMs: Math.max(c.leaveDwellMs, floor) };
+}
+
+/** What People.alertView() hands over. No coordinates by construction. */
+export interface Observation {
+  place_id: string | null;
+  place_name: string | null;
+  /** When the current stretch (the open visit) began: its first fix. */
+  arrived_ms: number;
+  last_fix_ms: number;
+  /** implausibleFix() on the fix that opened the visit, or null. */
+  implausible: string | null;
+}
+
+/** Per-person tracked state. `confirmed === undefined` means "not seeded yet". */
+export interface Track {
+  confirmed?: string | null;
+  confirmed_name?: string | null;
+  /** First moment seen somewhere other than `confirmed`, while unconfirmed. */
+  leave_at: number | null;
+}
+
+export interface PlaceEvent {
+  person: string;
+  kind: AlertKind;
+  place_id: string;
+  place_name: string;
+  /** When it happened (fix time), not when it was confirmed. */
+  at_ms: number;
+}
+
+/**
+ * Gate 1: one observation in, the confirmed transitions out.
+ *
+ * Pure. Called on every stored point and on a timer (the phone goes quiet on
+ * arrival, so the dwell often completes with no new fix).
+ */
+export function step(person: string, track: Track, obs: Observation, now: number, cfg: AlertConfig): { track: Track; events: PlaceEvent[] } {
+  // Boot, or a person seen for the first time: whatever is true now was not
+  // just observed happening. Seed silently.
+  if (track.confirmed === undefined) {
+    return { track: { confirmed: obs.place_id, confirmed_name: obs.place_name, leave_at: null }, events: [] };
+  }
+  if (obs.place_id === track.confirmed) {
+    // Back before the dwell: the departure never happened.
+    return { track: { ...track, confirmed_name: obs.place_name ?? track.confirmed_name ?? null, leave_at: null }, events: [] };
+  }
+  const leaveAt = track.leave_at ?? obs.arrived_ms;
+  const dwell = obs.place_id === null ? cfg.leaveDwellMs : cfg.arriveDwellMs;
+  if (now - obs.arrived_ms < dwell) {
+    return { track: { ...track, leave_at: leaveAt }, events: [] };
+  }
+  const events: PlaceEvent[] = [];
+  if (track.confirmed !== null) {
+    events.push({ person, kind: 'leave', place_id: track.confirmed, place_name: track.confirmed_name ?? track.confirmed, at_ms: Math.min(leaveAt, obs.arrived_ms) });
+  }
+  if (obs.place_id !== null) {
+    events.push({ person, kind: 'arrive', place_id: obs.place_id, place_name: obs.place_name ?? obs.place_id, at_ms: obs.arrived_ms });
+  }
+  return { track: { confirmed: obs.place_id, confirmed_name: obs.place_name, leave_at: null }, events };
+}
+
+export type Verdict = 'send' | 'stale' | 'implausible' | 'duplicate';
+
+export const cooldownKey = (e: Pick<PlaceEvent, 'person' | 'place_id' | 'kind'>): string => `${e.person}|${e.place_id}|${e.kind}`;
+
+/** Gate 2: is this event good enough to tell anybody about? Pure. */
+export function judge(e: PlaceEvent, obs: Observation, now: number, lastSent: ReadonlyMap<string, number>, cfg: AlertConfig): Verdict {
+  if (!Number.isFinite(e.at_ms) || e.at_ms > now + FUTURE_TOLERANCE_MS || now - e.at_ms > cfg.maxAgeMs) return 'stale';
+  if (!Number.isFinite(obs.last_fix_ms) || now - obs.last_fix_ms > cfg.maxAgeMs + cfg.leaveDwellMs) return 'stale';
+  if (obs.implausible) return 'implausible';
+  const prev = lastSent.get(cooldownKey(e));
+  if (prev !== undefined && now - prev < cfg.cooldownMs) return 'duplicate';
+  return 'send';
+}
+
+export interface Viewer {
+  user: string;
+  role: string;
+  /** canSurface(policy, role, 'people').allow */
+  surfaceAllowed: boolean;
+}
+
+export interface PrefRow { viewer: string; person: string; place_id: string; arrive: boolean; leave: boolean }
+export interface Quiet { start: string; end: string }
+
+/** "HH:MM" → minutes since midnight, or null. */
+export function hhmm(s: unknown): number | null {
+  if (typeof s !== 'string') return null;
+  const m = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(s);
+  return m ? Number(m[1]) * 60 + Number(m[2]) : null;
+}
+
+/** Inside [start, end), wrapping midnight when end < start. start === end is "never". */
+export function inQuiet(q: Quiet | null | undefined, minuteOfDay: number): boolean {
+  if (!q) return false;
+  const a = hhmm(q.start); const b = hhmm(q.end);
+  if (a === null || b === null || a === b) return false;
+  return a < b ? minuteOfDay >= a && minuteOfDay < b : minuteOfDay >= a || minuteOfDay < b;
+}
+
+export type SkipReason = 'not_allowed' | 'not_enabled' | 'quiet_hours';
+
+/**
+ * Gate 3: who is told. Pure.
+ *
+ * `visibleTo` is the person's `visible_to` from config/people.yaml. Default
+ * OFF is structural: no preference row, no push — self included, so "do not
+ * tell me about my own arrivals unless I asked" needs no special case, and
+ * none is added that could drift from it.
+ */
+export function recipients(
+  e: PlaceEvent, visibleTo: readonly string[], viewers: readonly Viewer[],
+  prefOf: (viewer: string, person: string, place: string) => { arrive: boolean; leave: boolean } | undefined,
+  quietOf: (viewer: string) => Quiet | null, minuteOfDay: number,
+): { send: string[]; skipped: Array<{ user: string; why: SkipReason }> } {
+  const send: string[] = [];
+  const skipped: Array<{ user: string; why: SkipReason }> = [];
+  for (const v of viewers) {
+    if (!v.surfaceAllowed || !visibleTo.includes(v.role)) { skipped.push({ user: v.user, why: 'not_allowed' }); continue; }
+    const pref = prefOf(v.user, e.person, e.place_id);
+    if (!pref || pref[e.kind] !== true) { skipped.push({ user: v.user, why: 'not_enabled' }); continue; }
+    if (inQuiet(quietOf(v.user), minuteOfDay)) { skipped.push({ user: v.user, why: 'quiet_hours' }); continue; }
+    send.push(v.user);
+  }
+  return { send, skipped };
+}
+
+/** The words on the lock screen. Person and place names, never a position. */
+export function alertText(e: PlaceEvent, personName: string, viewer: string, timeLabel: string): { title: string; body: string } {
+  const who = viewer === e.person ? 'You' : personName;
+  const title = e.kind === 'arrive' ? `${who} arrived at ${e.place_name}` : `${who} left ${e.place_name}`;
+  return { title, body: timeLabel };
+}
+
+// --------------------------------------------------------------- engine ---
+
+export interface AlertsDeps {
+  dataDir: string;
+  mode: AlertMode;
+  tz: string;
+  cfg: AlertConfig;
+  people: {
+    list(): Array<{ key: string; name: string; visible_to: string[] }>;
+    alertView(person: string): Observation | null;
+  };
+  /** Every casa user who could be told anything, with their role. */
+  viewers: () => Viewer[];
+  push: {
+    configured(): boolean;
+    sendToUser(user: string, payload: unknown): Promise<{ sent: number; failed: number; pruned: number; errors: string[] }>;
+  };
+  log: (m: string) => void;
+  now?: () => number;
+}
+
+export interface AlertLogEntry {
+  at: number;
+  person: string;
+  kind: AlertKind;
+  place: string;
+  event_ms: number;
+  verdict: Verdict | 'no_recipients';
+  to: string[];
+  skipped: Array<{ user: string; why: SkipReason }>;
+  dry_run: boolean;
+  errors: string[];
+}
+
+export class PlaceAlerts {
+  private db: Database.Database;
+  private timer: ReturnType<typeof setInterval> | null = null;
+  private lastSent = new Map<string, number>();
+  private busy = new Set<string>();
+  readonly counts = { sent: 0, would_send: 0, failed: 0, pruned: 0, stale: 0, implausible: 0, duplicate: 0, quiet_hours: 0 };
+  last_error: string | null = null;
+  last_error_at: number | null = null;
+  /** Per-viewer last delivery problem, for that viewer's settings page. */
+  private viewerError = new Map<string, { at: number; error: string }>();
+  readonly recent: AlertLogEntry[] = [];
+
+  constructor(private readonly deps: AlertsDeps) {
+    this.db = new Database(join(deps.dataDir, 'casa.db'));
+    this.db.pragma('journal_mode = WAL');
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS place_alert_prefs (
+        viewer   TEXT NOT NULL,
+        person   TEXT NOT NULL,
+        place_id TEXT NOT NULL,
+        arrive   INTEGER NOT NULL DEFAULT 0,
+        leave    INTEGER NOT NULL DEFAULT 0,
+        updated_ms INTEGER NOT NULL,
+        PRIMARY KEY (viewer, person, place_id)
+      );
+      CREATE TABLE IF NOT EXISTS place_alert_quiet (
+        viewer TEXT PRIMARY KEY,
+        start  TEXT NOT NULL,
+        end    TEXT NOT NULL,
+        updated_ms INTEGER NOT NULL
+      );
+      -- The confirmed place per person survives a restart, so a deploy in the
+      -- middle of a dwell neither loses the event nor re-seeds over it.
+      CREATE TABLE IF NOT EXISTS place_alert_track (
+        person TEXT PRIMARY KEY,
+        confirmed TEXT,
+        confirmed_name TEXT,
+        leave_at INTEGER,
+        updated_ms INTEGER NOT NULL
+      );
+    `);
+  }
+
+  private now(): number { return (this.deps.now ?? Date.now)(); }
+
+  get mode(): AlertMode { return this.deps.mode; }
+
+  // ------------------------------------------------------------ prefs ---
+  prefs(viewer: string): PrefRow[] {
+    return (this.db.prepare('SELECT viewer,person,place_id,arrive,leave FROM place_alert_prefs WHERE viewer=? AND (arrive=1 OR leave=1)').all(viewer) as Array<Record<string, unknown>>)
+      .map((r) => ({ viewer: String(r.viewer), person: String(r.person), place_id: String(r.place_id), arrive: r.arrive === 1, leave: r.leave === 1 }));
+  }
+
+  setPref(viewer: string, person: string, placeId: string, arrive: boolean, leave: boolean): void {
+    if (!arrive && !leave) {
+      this.db.prepare('DELETE FROM place_alert_prefs WHERE viewer=? AND person=? AND place_id=?').run(viewer, person, placeId);
+      return;
+    }
+    this.db.prepare(`INSERT INTO place_alert_prefs (viewer,person,place_id,arrive,leave,updated_ms) VALUES (?,?,?,?,?,?)
+      ON CONFLICT(viewer,person,place_id) DO UPDATE SET arrive=excluded.arrive, leave=excluded.leave, updated_ms=excluded.updated_ms`)
+      .run(viewer, person, placeId, arrive ? 1 : 0, leave ? 1 : 0, this.now());
+  }
+
+  private prefOf = (viewer: string, person: string, place: string): { arrive: boolean; leave: boolean } | undefined => {
+    const r = this.db.prepare('SELECT arrive,leave FROM place_alert_prefs WHERE viewer=? AND person=? AND place_id=?').get(viewer, person, place) as { arrive: number; leave: number } | undefined;
+    return r ? { arrive: r.arrive === 1, leave: r.leave === 1 } : undefined;
+  };
+
+  quiet(viewer: string): Quiet | null {
+    const r = this.db.prepare('SELECT start,end FROM place_alert_quiet WHERE viewer=?').get(viewer) as Quiet | undefined;
+    return r ?? null;
+  }
+
+  setQuiet(viewer: string, q: Quiet | null): void {
+    if (!q) { this.db.prepare('DELETE FROM place_alert_quiet WHERE viewer=?').run(viewer); return; }
+    this.db.prepare(`INSERT INTO place_alert_quiet (viewer,start,end,updated_ms) VALUES (?,?,?,?)
+      ON CONFLICT(viewer) DO UPDATE SET start=excluded.start, end=excluded.end, updated_ms=excluded.updated_ms`)
+      .run(viewer, q.start, q.end, this.now());
+  }
+
+  viewerStatus(viewer: string): { at: number; error: string } | null {
+    return this.viewerError.get(viewer) ?? null;
+  }
+
+  // ------------------------------------------------------------ track ---
+  private loadTrack(person: string): Track {
+    const r = this.db.prepare('SELECT confirmed,confirmed_name,leave_at FROM place_alert_track WHERE person=?').get(person) as
+      { confirmed: string | null; confirmed_name: string | null; leave_at: number | null } | undefined;
+    return r ? { confirmed: r.confirmed, confirmed_name: r.confirmed_name, leave_at: r.leave_at } : { leave_at: null };
+  }
+
+  private saveTrack(person: string, t: Track): void {
+    this.db.prepare(`INSERT INTO place_alert_track (person,confirmed,confirmed_name,leave_at,updated_ms) VALUES (?,?,?,?,?)
+      ON CONFLICT(person) DO UPDATE SET confirmed=excluded.confirmed, confirmed_name=excluded.confirmed_name, leave_at=excluded.leave_at, updated_ms=excluded.updated_ms`)
+      .run(person, t.confirmed ?? null, t.confirmed_name ?? null, t.leave_at, this.now());
+  }
+
+  // ------------------------------------------------------------- loop ---
+  start(tickMs = 30_000): void {
+    if (this.deps.mode === 'off' || this.timer) return;
+    this.timer = setInterval(() => { void this.tick(); }, tickMs);
+    this.timer.unref?.();
+    void this.tick();
+  }
+
+  stop(): void {
+    if (this.timer) clearInterval(this.timer);
+    this.timer = null;
+    this.db.close();
+  }
+
+  async tick(): Promise<void> {
+    for (const p of this.deps.people.list()) await this.observe(p.key);
+  }
+
+  /** Evaluate one person now. Safe to call on every stored point. */
+  async observe(person: string): Promise<AlertLogEntry[]> {
+    if (this.deps.mode === 'off' || this.busy.has(person)) return [];
+    this.busy.add(person);
+    try {
+      const obs = this.deps.people.alertView(person);
+      if (!obs) return [];
+      const now = this.now();
+      const before = this.loadTrack(person);
+      const { track, events } = step(person, before, obs, now, this.deps.cfg);
+      if (track.confirmed !== before.confirmed || track.leave_at !== before.leave_at || track.confirmed_name !== before.confirmed_name || before.confirmed === undefined) {
+        this.saveTrack(person, track);
+      }
+      const out: AlertLogEntry[] = [];
+      for (const e of events) out.push(await this.dispatch(e, obs, now));
+      return out;
+    } finally {
+      this.busy.delete(person);
+    }
+  }
+
+  private minuteOfDay(ms: number): number {
+    const parts = new Intl.DateTimeFormat('en-GB', { timeZone: this.deps.tz, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(new Date(ms));
+    const h = Number(parts.find((p) => p.type === 'hour')?.value ?? 0);
+    const m = Number(parts.find((p) => p.type === 'minute')?.value ?? 0);
+    return h * 60 + m;
+  }
+
+  private timeLabel(ms: number): string {
+    return new Intl.DateTimeFormat('en-US', { timeZone: this.deps.tz, hour: 'numeric', minute: '2-digit' }).format(new Date(ms));
+  }
+
+  private record(entry: AlertLogEntry): AlertLogEntry {
+    this.recent.unshift(entry);
+    this.recent.length = Math.min(this.recent.length, 50);
+    return entry;
+  }
+
+  private async dispatch(e: PlaceEvent, obs: Observation, now: number): Promise<AlertLogEntry> {
+    const base = { at: now, person: e.person, kind: e.kind, place: e.place_name, event_ms: e.at_ms, dry_run: this.deps.mode === 'dry-run' };
+    const verdict = judge(e, obs, now, this.lastSent, this.deps.cfg);
+    if (verdict !== 'send') {
+      this.counts[verdict] += 1;
+      this.deps.log(`place-alerts: ${e.person} ${e.kind} ${e.place_name} not sent (${verdict}, event ${Math.round((now - e.at_ms) / 1000)} s old)`);
+      return this.record({ ...base, verdict, to: [], skipped: [], errors: [] });
+    }
+    const pc = this.deps.people.list().find((p) => p.key === e.person);
+    const { send, skipped } = recipients(e, pc?.visible_to ?? [], this.deps.viewers(), this.prefOf, (v) => this.quiet(v), this.minuteOfDay(now));
+    this.counts.quiet_hours += skipped.filter((s) => s.why === 'quiet_hours').length;
+    // Cooldown is per EVENT, not per recipient: the event happened and was handled.
+    this.lastSent.set(cooldownKey(e), now);
+    if (send.length === 0) return this.record({ ...base, verdict: 'no_recipients', to: [], skipped, errors: [] });
+    const errors: string[] = [];
+    for (const viewer of send) {
+      const { title, body } = alertText(e, pc?.name ?? e.person, viewer, this.timeLabel(e.at_ms));
+      if (this.deps.mode === 'dry-run') {
+        this.counts.would_send += 1;
+        this.deps.log(`place-alerts DRY RUN: would push to ${viewer}: "${title}" (${body})`);
+        continue;
+      }
+      const payload = { aps: { alert: { title, body }, sound: 'default', 'thread-id': `place-${e.person}` }, casa_url: 'casa://map' };
+      const r = await this.deps.push.sendToUser(viewer, payload);
+      this.counts.sent += r.sent;
+      this.counts.pruned += r.pruned;
+      if (r.failed > 0) {
+        this.counts.failed += r.failed;
+        const msg = `${viewer}: ${r.errors.join('; ')}`.slice(0, 300);
+        errors.push(msg);
+        this.last_error = msg;
+        this.last_error_at = now;
+        this.viewerError.set(viewer, { at: now, error: r.errors.join('; ').slice(0, 300) });
+        this.deps.log(`place-alerts: delivery FAILED for "${title}" → ${msg}`);
+      } else {
+        this.viewerError.delete(viewer);
+        this.deps.log(`place-alerts: sent "${title}" to ${viewer} (${r.sent} device${r.sent === 1 ? '' : 's'})`);
+      }
+    }
+    return this.record({ ...base, verdict: 'send', to: send, skipped, errors });
+  }
+
+  /** One clearly labelled test push to the caller's OWN devices. */
+  async test(viewer: string): Promise<{ sent: number; failed: number; errors: string[]; dry_run: boolean }> {
+    const payload = { aps: { alert: { title: 'Test: place alerts', body: 'This is a test. Arrival and departure alerts can reach this phone.' }, sound: 'default', 'thread-id': 'place-test' }, casa_url: 'casa://alerts' };
+    if (this.deps.mode !== 'live') {
+      this.deps.log(`place-alerts DRY RUN: would send a test push to ${viewer}`);
+      return { sent: 0, failed: 0, errors: [], dry_run: true };
+    }
+    const r = await this.deps.push.sendToUser(viewer, payload);
+    if (r.failed > 0) {
+      this.counts.failed += r.failed;
+      this.last_error = `${viewer} (test): ${r.errors.join('; ')}`.slice(0, 300);
+      this.last_error_at = this.now();
+      this.viewerError.set(viewer, { at: this.now(), error: r.errors.join('; ').slice(0, 300) });
+    } else {
+      this.viewerError.delete(viewer);
+    }
+    return { sent: r.sent, failed: r.failed, errors: r.errors, dry_run: false };
+  }
+
+  /** For /api/v1/health. Counts and the last problem; names but never positions. */
+  stats(): Record<string, unknown> {
+    return {
+      mode: this.deps.mode,
+      apns_configured: this.deps.push.configured(),
+      ...this.counts,
+      last_error: this.last_error,
+      last_error_at: this.last_error_at,
+      recent: this.recent.slice(0, 10),
+    };
+  }
+}

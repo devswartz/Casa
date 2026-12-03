@@ -1,0 +1,8 @@
+/* More → Place alerts (alerts-view.js). Reuses .chead/.ucard/.cform/.usrc. */
+.palerts .prow{display:flex;align-items:center;gap:12px;padding:8px 0;border-top:1px solid var(--line, rgba(255,255,255,.08))}
+.palerts .prow:first-of-type{border-top:0}
+.palerts .pname{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.palerts .ptog{display:flex;align-items:center;gap:6px;font-size:13px}
+.palerts .ptog input{width:20px;height:20px;accent-color:hsl(150 60% 45%)}
+.palert{margin:8px 16px;padding:10px 12px;border-radius:12px;font-size:13px;line-height:1.35}
+.palert.bad{background:hsl(0 60% 30% / .35);color:hsl(0 90% 88%)}

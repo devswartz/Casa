@@ -54,6 +54,41 @@ export class Push {
     return this.db.prepare('DELETE FROM devices WHERE token = ?').run(token).changes > 0;
   }
 
+  /**
+   * One payload to every device `user` has registered, with the same rules
+   * the Claude hub's pushAll() applies: a token APNs calls dead (400
+   * BadDeviceToken / 410) is pruned, anything else is a FAILURE the caller
+   * must surface. A user with no registered device is a failure too, not a
+   * quiet success: "nothing was sent" must never read as "sent".
+   */
+  async sendToUser(user: string, payload: unknown): Promise<{ sent: number; failed: number; pruned: number; errors: string[] }> {
+    const out = { sent: 0, failed: 0, pruned: 0, errors: [] as string[] };
+    if (!this.configured()) { out.failed = 1; out.errors.push('APNs is not configured'); return out; }
+    const tokens = this.devicesFor(user);
+    if (tokens.length === 0) { out.failed = 1; out.errors.push(`no device registered for ${user} (open the casa app once with notifications allowed)`); return out; }
+    for (const token of tokens) {
+      try {
+        const r = await this.send(token, payload);
+        if (r.status < 400) { out.sent += 1; continue; }
+        let reason = '';
+        try { reason = String((JSON.parse(r.body) as { reason?: unknown }).reason ?? ''); } catch { /* not JSON */ }
+        if ((r.status === 400 && reason === 'BadDeviceToken') || r.status === 410) {
+          this.forget(token);
+          out.pruned += 1;
+        } else {
+          out.failed += 1;
+          out.errors.push(`APNs ${r.status} for token ${token.slice(0, 8)}…: ${r.body.slice(0, 120)}`);
+        }
+      } catch (err) {
+        out.failed += 1;
+        out.errors.push((err as Error).message.slice(0, 160));
+      }
+    }
+    // Every token was dead: that is nothing delivered, and it says so.
+    if (out.sent === 0 && out.failed === 0) { out.failed = 1; out.errors.push(`every device token for ${user} was dead and has been removed; open the casa app to register again`); }
+    return out;
+  }
+
   private async providerToken(): Promise<string> {
     const now = Math.floor(Date.now() / 1000);
     if (this.tokenCache && this.tokenCache.exp > now + 60) return this.tokenCache.jwt;

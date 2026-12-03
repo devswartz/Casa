@@ -284,6 +284,16 @@ export const env = {
    *  GPS noise rather than a trip, and is folded back into them. */
   locationMinDwellSec: num(process.env.CASA_LOCATION_MIN_DWELL_SEC, 180),
   /**
+   * Arrival/departure pushes for saved places (src/place-alerts.ts).
+   * `live` sends through APNs; `dry-run` derives and logs exactly what it
+   * WOULD send and sends nothing; `off` does not derive at all. Every
+   * preference defaults off, so `live` is silent until somebody opts in.
+   * An unrecognised value is `off`, not `live`: a typo must not start sending,
+   * and the mode is printed in /api/v1/health so the difference is visible.
+   */
+  placeAlerts: (process.env.CASA_PLACE_ALERTS ?? '') === '' ? 'live' as const
+    : (['live', 'dry-run', 'off'] as const).find((m) => m === process.env.CASA_PLACE_ALERTS) ?? 'off',
+  /**
    * The ONE radius every place casa keeps is, applied on every write.
    *
    * 150 m is the smallest circle that reliably contains a building *and the

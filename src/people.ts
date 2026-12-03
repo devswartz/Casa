@@ -1479,6 +1479,42 @@ export class People {
     return this.placeCache;
   }
 
+  /**
+   * What src/place-alerts.ts needs to judge one person, READ-ONLY.
+   *
+   * The open visit (where the visit machine currently has them, already
+   * through hysteresis and the dwell fold), their newest forward fix, and a
+   * plausibility verdict on the fix that OPENED the visit, judged against the
+   * fix before it with the same `implausibleFix()` the collector route uses —
+   * the HA-sourced path never went through that door, so it is applied here
+   * too. Null while the one-time backfill runs (ten days of history going
+   * through ingest() is not news) and for a person with no fixes at all.
+   *
+   * Never coordinates: nothing downstream of this may put a position in a push.
+   */
+  alertView(person: string): {
+    place_id: string | null; place_name: string | null; arrived_ms: number;
+    last_fix_ms: number; implausible: string | null;
+  } | null {
+    if (this.backfilling || !this.byKey.has(person)) return null;
+    const st = this.stateOf(person);
+    if (!st.visit || !st.last) return null;
+    const v = st.visit;
+    const open = this.db.prepare(
+      'SELECT ts,lat,lon,accuracy FROM location_points WHERE person=? AND ts>=? ORDER BY ts ASC LIMIT 1',
+    ).get(person, v.arrived_ms) as { ts: number; lat: number; lon: number; accuracy: number | null } | undefined;
+    const before = open ? this.db.prepare(
+      'SELECT ts,lat,lon FROM location_points WHERE person=? AND ts<? ORDER BY ts DESC LIMIT 1',
+    ).get(person, open.ts) as { ts: number; lat: number; lon: number } | undefined : undefined;
+    return {
+      place_id: v.place_id,
+      place_name: v.place_id === null ? null : this.placeName(v.place_id),
+      arrived_ms: v.arrived_ms,
+      last_fix_ms: st.last.ts,
+      implausible: open ? implausibleFix(before ?? null, open) : 'no_opening_fix',
+    };
+  }
+
   private placeName(id: string | null, gap = false): string {
     // Not reporting is not being out. A gap row says so in the one place the
     // UI reads a label from.

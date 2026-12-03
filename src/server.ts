@@ -17,6 +17,8 @@ import { People, loadPeople } from './people.js';
 import { CRED_PREFIX, DeviceCreds, denyScoped, devicePrincipal } from './devicecreds.js';
 import { serveStatic } from './static.js';
 import { MapNudge, fanOut } from './nudge.js';
+import { PlaceAlerts, alertConfig } from './place-alerts.js';
+import { registerPlaceAlertRoutes } from './place-alerts-routes.js';
 import { ClaudeHub, ClaudeStore, authenticateRunner, claudeAvailableFor, parseRunners, parseWake } from './claude.js';
 import { registerClaudeRoutes } from './claude-routes.js';
 import { loadBuildInfo } from './build-info.js';
@@ -65,6 +67,21 @@ const creds = new DeviceCreds(env.dataDir);
  * for presence and casa keeps only the history HA throws away after 10 days.
  */
 const people = new People(env.dataDir, loadPeople(env.peoplePath), ha, (m) => app.log.info(m));
+/*
+ * Arrival/departure pushes for saved places. Reads the visit machine above
+ * through People.alertView() and sends through the one APNs channel. Every
+ * preference defaults off; see src/place-alerts.ts for the four gates.
+ */
+const placeAlerts = new PlaceAlerts({
+  dataDir: env.dataDir,
+  mode: env.placeAlerts,
+  tz: env.tz,
+  cfg: alertConfig(env.locationMinDwellSec),
+  people,
+  viewers: () => users.map((u) => ({ user: u.user, role: u.role, surfaceAllowed: canSurface(policy, u.role, 'people').allow })),
+  push,
+  log: (m) => app.log.info(m),
+});
 
 if (env.devSecret) {
   app.log.warn(
@@ -149,6 +166,8 @@ app.get('/api/v1/health', async (req, reply) => {
       };
     })(),
     push: { apns_configured: push.configured() },
+    // Arrival/departure alerts: mode, delivery counts and the last failure.
+    place_alerts: placeAlerts.stats(),
     signed_urls: env.signingSecret !== '',
   };
 });
@@ -637,6 +656,11 @@ app.get<{ Querystring: { limit?: string; user?: string; decision?: string } }>(
 );
 
 registerRoutes(app, { policy, audit, ha, push, chat, people, creds });
+registerPlaceAlertRoutes(app, {
+  alerts: placeAlerts, people, audit,
+  surfaceAllowed: (role) => canSurface(policy, role, 'people').allow,
+  devicesFor: (user) => push.devicesFor(user).length,
+});
 
 /*
  * Claude Code from the phone. Built only when this process may have it: never
@@ -716,6 +740,9 @@ nudge.onFlush((keys) => {
   app.log.debug({ keys, clients: clients.size, sent }, 'map nudge');
 });
 people.onChange((person) => nudge.touch(person));
+// Judged on every stored point; the 30 s tick in start() completes a dwell
+// when the phone has gone quiet on arrival. Never throws into ingest().
+people.onChange((person) => { void placeAlerts.observe(person).catch((err) => app.log.error(`place-alerts: ${(err as Error).message}`)); });
 
 const claudeWss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 * 1024 });
 
@@ -813,6 +840,7 @@ const shutdown = async () => {
   /* Before people.stop(): a flush firing into closing sockets is noise, and the
      browser's poll is the floor under all of this anyway. */
   for (const stop of stopHeartbeats) stop();
+  placeAlerts.stop();
   nudge.stop();
   people.stop();
   ha.stop();
@@ -831,6 +859,8 @@ ha.start();
  * cold cache here costs nothing — the first state event catches it up.
  */
 people.start();
+placeAlerts.start();
+if (env.placeAlerts !== 'live') app.log.warn(`place-alerts: mode is ${env.placeAlerts} (CASA_PLACE_ALERTS=${process.env.CASA_PLACE_ALERTS ?? ''}); nothing will be pushed`);
 await app.listen({ port: env.port, host: env.host });
 app.log.info(`casa-api listening on ${env.host}:${env.port}, policy v${policy.version}`);
 
