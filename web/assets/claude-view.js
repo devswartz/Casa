@@ -809,27 +809,114 @@ export function folderHint(r) {
 
 /** Folder browsing needs the runner's `browse1`; an older runner keeps manual typing only. */
 export const canBrowse = (r) => !!r?.online && (r.features || []).includes('browse1');
+/** New folder needs the runner's `mkdir1`; an older runner still browses. */
+export const canMkdir = (r) => canBrowse(r) && (r.features || []).includes('mkdir1');
+
+/** The path separator a runner uses, judged from a path it sent. */
+const sepOf = (p) => (String(p || '').includes('\\') && !String(p || '').includes('/') ? '\\' : '/');
+/** A path without its trailing separator, except a bare root ("/", "C:\"). */
+const untrail = (p) => (/^([A-Za-z]:)?[\\/]$/.test(p) ? p : String(p).replace(/[\\/]+$/, ''));
+/** `dir` + one folder name. */
+export const joinPath = (dir, name) => { const d = untrail(dir); return /[\\/]$/.test(d) ? `${d}${name}` : `${d}${sepOf(d || '/')}${name}`; };
 
 /**
- * The folder picker's panel: where it is, the sub-folders to tap into, Up,
- * and Select. `b` = {runner, loading, error, path, parent, roots, dirs, truncated}.
+ * The breadcrumb for `path`: the browsing root it lies under first (the
+ * user's home reads "Home"; another root, e.g. a Windows drive "R:\", by its
+ * path), then one crumb per folder below it, each with the path it opens.
+ * Nothing above a root is offered: the runner would refuse it.
  */
-export function browseHtml(b) {
+export function crumbsOf(path, roots = []) {
+  const P = untrail(String(path || ''));
+  if (!P) return [];
+  const win = sepOf(P) === '\\';
+  const cmp = (x) => (win ? x.toLowerCase() : x);
+  let root = null;
+  for (const r0 of roots) {
+    const R = untrail(String(r0));
+    const Rs = /[\\/]$/.test(R) ? R : R + sepOf(P);
+    if ((cmp(P) === cmp(R) || cmp(P).startsWith(cmp(Rs))) && (!root || R.length > root.length)) root = R;
+  }
+  const label = (r) => (roots.length && untrail(String(roots[0])) === r ? 'Home' : r);
+  if (!root) root = win ? (/^[A-Za-z]:\\/.exec(P)?.[0] || P) : '/';
+  const out = [{ label: label(root), path: root, root: true }];
+  let acc = root;
+  for (const seg of P.slice(root.length).split(/[\\/]+/).filter(Boolean)) {
+    acc = joinPath(acc, seg);
+    out.push({ label: seg, path: acc });
+  }
+  return out;
+}
+
+/** The folder rows, narrowed by the filter; also repainted alone while typing in it. */
+export function browseRowsHtml(b, projects = []) {
   if (!b) return '';
-  const sep = String(b.path || (b.roots || [])[0] || '/').includes('\\') ? '\\' : '/';
-  const join = (d) => `${String(b.path).replace(/[\\/]+$/, '')}${sep}${d}`;
-  const rows = (b.dirs || []).map((d) => `<button type="button" class="cbrow" data-browse-go="${esc(join(d))}"><span>${esc(d)}</span>${svg('chevron_right')}</button>`).join('');
-  const roots = (b.roots || []).length > 1 ? `<div class="cbroots">${b.roots.map((x) => `<button type="button" class="cbroot" data-browse-go="${esc(x)}">${esc(x)}</button>`).join('')}</div>` : '';
-  return `<div class="cbrowse" role="group" aria-label="Choose a folder">
-    <div class="cbpath"><b>${esc(b.path || 'Home')}</b>${b.loading ? '<s>Loading…</s>' : ''}</div>
-    ${b.error ? `<div class="cwarn" role="alert">${esc(b.error)}</div>` : ''}
-    ${roots}
-    <div class="cbbar">
-      <button type="button" class="cbup" data-browse-up${b.parent && !b.loading ? ` data-browse-go="${esc(b.parent)}"` : ' disabled'}>Up</button>
-      <button type="button" class="cnew" data-browse-pick${b.path && !b.loading && !b.error ? '' : ' disabled'}>Select this folder</button>
-      <button type="button" class="cbclose" data-browse-close>Cancel</button>
+  if (b.loading && !(b.dirs || []).length) return '<p class="cbmsg" role="status">Loading folders…</p>';
+  if (b.error) return '';
+  const q = String(b.filter || '').trim().toLowerCase();
+  const all = b.dirs || [];
+  const dirs = q ? all.filter((d) => d.toLowerCase().includes(q)) : all;
+  const proj = new Map(projects.map((p) => [untrail(String(p.path)), p.name]));
+  const here = crumbsOf(b.path, b.roots).at(-1)?.label || 'this folder';
+  const rows = dirs.map((d) => {
+    const path = joinPath(b.path, d);
+    const pn = proj.get(path);
+    return `<button type="button" class="cbrow" role="listitem" data-browse-go="${esc(path)}" aria-label="Open ${esc(d)}">${svg('folder')}<span>${esc(d)}${pn ? `<em>Project: ${esc(pn)}</em>` : ''}</span>${svg('chevron_right')}</button>`;
+  }).join('');
+  const none = !all.length
+    ? `<div class="cbempty"><p>No folders in <b>${esc(here)}</b> yet.</p>${b.mkdir ? '<button type="button" class="cbbtn" data-browse-mk>New folder here</button>' : ''}</div>`
+    : !dirs.length ? `<p class="cbmsg">No folder here matches “${esc(b.filter)}”.</p>` : '';
+  const cut = b.truncated ? `<p class="cbmsg">Showing the first ${all.length} folders only${q ? '; the filter looks at those' : ''}. Type the path in the Folder box for one further down.</p>` : '';
+  return `${rows}${none}${cut}`;
+}
+
+/**
+ * The folder picker: a sheet over the page (from the bottom on a phone, a
+ * roomy panel on a wide screen). Sticky head: Cancel, title, New folder; the
+ * breadcrumb (every crumb opens that folder); other roots (Windows drives);
+ * "Use <folder>"; the filter. Below it the folder rows scroll.
+ * `b` = {runner, loading, error, path, parent, roots, dirs, truncated,
+ * filter, mkdir (runner can create), mk: {name, busy, error} | null, notice}.
+ */
+export function browseHtml(b, projects = []) {
+  if (!b) return '';
+  const crumbs = crumbsOf(b.path, b.roots);
+  const here = crumbs.at(-1);
+  const crumbHtml = crumbs.map((c, i) => (i === crumbs.length - 1
+    ? `<span class="cbcrumb cur" aria-current="location" title="${esc(c.path)}">${c.root && c.label === 'Home' ? svg('home') : ''}${esc(c.label)}</span>`
+    : `<button type="button" class="cbcrumb" data-browse-go="${esc(c.path)}" title="${esc(c.path)}">${c.root && c.label === 'Home' ? svg('home') : ''}${esc(c.label)}</button><i aria-hidden="true">${svg('chevron_right')}</i>`)).join('');
+  const roots = (b.roots || []).length > 1
+    ? `<div class="cbroots" role="group" aria-label="Places">${b.roots.map((x, i) => `<button type="button" class="cbroot" data-browse-go="${esc(x)}" aria-pressed="${crumbs[0] && untrail(String(x)) === crumbs[0].path ? 'true' : 'false'}">${i === 0 ? `${svg('home')}Home` : esc(x)}</button>`).join('')}</div>` : '';
+  const busy = b.loading || b.mk?.busy;
+  const canUse = !!b.path && !b.loading && !b.error;
+  const mk = b.mk
+    ? `<div class="cbmk" role="group" aria-label="New folder in ${esc(here?.label || '')}">
+        <input type="text" data-browse-mk-name maxlength="100" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="New folder name" aria-label="New folder name" value="${esc(b.mk.name || '')}"${b.mk.busy ? ' disabled' : ''}>
+        <button type="button" class="cnew" data-browse-mk-create${b.mk.busy ? ' disabled' : ''}>${b.mk.busy ? 'Creating…' : 'Create'}</button>
+        <button type="button" class="cbghost" data-browse-mk-cancel data-esc>Cancel</button>
+        ${b.mk.error ? `<div class="cwarn" role="alert">Not created: ${esc(b.mk.error)}</div>` : `<s>Created inside ${esc(here?.label || 'this folder')} on this machine; you go straight into it.</s>`}
+      </div>` : '';
+  const mkBtn = b.mkdir === false
+    ? '<button type="button" class="cbghost" data-browse-mk disabled title="New folder needs a runner update">New folder</button>'
+    : `<button type="button" class="cbghost" data-browse-mk${b.mk || busy || b.error ? ' disabled' : ''}>${svg('add')}New folder</button>`;
+  return `<div class="cbscrim" data-browse-close aria-hidden="true"></div>
+  <div class="cbsheet" role="dialog" aria-modal="true" aria-labelledby="cbtitle" tabindex="-1" data-browse-sheet>
+    <div class="cbhead">
+      <div class="cbtop">
+        <button type="button" class="cbghost" data-browse-close${b.mk ? '' : ' data-esc'}>Cancel</button>
+        <b id="cbtitle">Choose folder</b>
+        ${mkBtn}
+      </div>
+      ${b.mkdir === false ? '<s class="cbnote">New folder needs a runner update (Usage → Machines → Update). Browsing works.</s>' : ''}
+      <nav class="cbcrumbs" aria-label="Folder path" data-browse-crumbs>${crumbHtml || '<span class="cbcrumb cur">…</span>'}</nav>
+      ${roots}
+      <button type="button" class="cnew cbuse" data-browse-pick${canUse ? '' : ' disabled'} aria-label="Use this folder: ${esc(b.path || '')}">${svg('check')}<span>Use “${esc(here?.label || '…')}”</span></button>
+      ${b.notice ? `<div class="cbok" role="status">${esc(b.notice)}</div>` : ''}
+      ${b.error ? `<div class="cwarn" role="alert">Could not open this folder: ${esc(b.error)} <button type="button" class="cbghost" data-browse-go="${esc(b.path || '')}">Try again</button>${b.path ? ' <button type="button" class="cbghost" data-browse-go="">Go home</button>' : ''}</div>` : ''}
+      ${mk}
+      ${(b.dirs || []).length > 1 || b.filter ? `<input type="search" class="cbfilter" data-browse-filter placeholder="Filter ${(b.dirs || []).length}${b.truncated ? '+' : ''} folders" aria-label="Filter folders" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" value="${esc(b.filter || '')}">` : ''}
+      ${b.loading && (b.dirs || []).length ? '<s class="cbnote" role="status">Loading…</s>' : ''}
     </div>
-    <div class="cbrows">${rows || (b.loading || b.error ? '' : '<p class="empty">No sub-folders here.</p>')}${b.truncated ? '<p class="empty">Only the first folders are shown.</p>' : ''}</div>
+    <div class="cbrows" role="list" aria-label="Folders" aria-busy="${busy ? 'true' : 'false'}" data-browse-rows>${browseRowsHtml(b, projects)}</div>
   </div>`;
 }
 
@@ -847,8 +934,8 @@ export function newProjectHtml(ov, form = {}, st = {}, browse = null) {
       ${ok ? '' : `<div class="cwarn">${esc(machineName(r, ov))}'s runner needs an update before it can add projects (Usage → Machines → Update).</div>`}
       <label>Name<input name="name" type="text" maxlength="60" autocomplete="off" autocapitalize="words" required value="${esc(form.name || '')}" placeholder="Garden planner"></label>
       <label>Folder<input name="path" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" required value="${esc(form.path || '')}"${hint ? ` placeholder="${esc(hint)}"` : ''}><s>An existing folder on ${esc(machineName(r, ov))}, under its user's home. Running sessions are not touched.</s></label>
-      <button type="button" class="cbbtn" data-browse-open${canB ? '' : ' disabled'}>Browse…</button>${canB ? '' : `<s class="cbnote">Browse needs a runner update (Usage → Machines → Update); type the folder instead.</s>`}
-      ${canB && browse && browse.runner === r.id ? browseHtml(browse) : ''}
+      <button type="button" class="cbbtn" data-browse-open${canB ? '' : ' disabled'}>${svg('folder')}Browse folders…</button>${canB ? '' : `<s class="cbnote">Browse needs a runner update (Usage → Machines → Update); type the folder instead.</s>`}
+      ${canB && browse && browse.runner === r.id ? browseHtml({ ...browse, mkdir: canMkdir(r) }, r.projects || []) : ''}
       ${st.error ? `<div class="cwarn" role="alert">Not added: ${esc(st.error)}</div>` : ''}
       <button class="cnew" type="submit"${ok && !st.busy ? '' : ' disabled'}>${st.busy ? 'Adding…' : 'Add project'}</button>
       ${(r.projects || []).length ? `<div class="cfl">Already on ${esc(machineName(r, ov))}</div><div class="cchips">${r.projects.map((p) => `<div class="cchip"><span><b>${esc(p.name)}</b><s>${esc(p.path)}</s></span></div>`).join('')}</div>` : ''}

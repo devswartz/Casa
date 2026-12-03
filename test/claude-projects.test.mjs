@@ -14,7 +14,7 @@ import Fastify from 'fastify';
 import { WebSocketServer, WebSocket } from 'ws';
 import { ClaudeHub, ClaudeStore, FEATURES, authenticateRunner, checkProjectList, parseRunners, secretHash } from '../dist/claude.js';
 import { registerClaudeRoutes } from '../dist/claude-routes.js';
-import { browseHtml, canAddProject, canBrowse, folderHint, listHtml, newHtml, newProjectHtml } from '../web/assets/claude-view.js';
+import { browseHtml, browseRowsHtml, canAddProject, canBrowse, canMkdir, crumbsOf, folderHint, listHtml, newHtml, newProjectHtml } from '../web/assets/claude-view.js';
 
 const SECRET = 'p'.repeat(48);
 const ENTRY = `ct105:personal:${secretHash(SECRET)},workpc:work:${secretHash('q'.repeat(48))}`;
@@ -47,7 +47,7 @@ async function setup() {
 }
 
 /** A runner that keeps its own list, as runner/src/runner.mjs addProject does. */
-async function fakeRunner(url, { features = ['team1', 'handoff1', 'accounts1', 'retire1', 'update1', 'projects1', 'browse1'], onAdd } = {}) {
+async function fakeRunner(url, { features = ['team1', 'handoff1', 'accounts1', 'retire1', 'update1', 'projects1', 'browse1', 'mkdir1'], onAdd } = {}) {
   const ws = new WebSocket(url, { headers: { Authorization: `Bearer casarun1.ct105.${SECRET}` } });
   const got = [];
   const projects = [...HOME];
@@ -60,6 +60,7 @@ async function fakeRunner(url, { features = ['team1', 'handoff1', 'accounts1', '
       data = onAdd ? onAdd(f.args) : null;
       if (!data) { const p = { name: f.args.name, path: f.args.path }; projects.splice(projects.length - 1, 0, p); data = { project: p, projects }; }
     }
+    if (f.op === 'make_dir') data = f.args.name === 'taken' ? new Error(`taken already exists in ${f.args.parent}`) : { path: `${f.args.parent}/${f.args.name}`, parent: f.args.parent, roots: ['/home/agent'], dirs: [], truncated: false, created: f.args.name, extra: 'dropped' };
     if (f.op === 'list_dirs') data = f.args.path === '/etc' ? new Error('/etc is outside the folders this runner may use') : { path: f.args.path || '/home/agent', parent: f.args.path ? '/home/agent' : null, roots: ['/home/agent'], dirs: ['a', 'b'], truncated: false, file: 'secret.txt' };
     ws.send(JSON.stringify({ type: 'reply', rid: f.rid, ok: !(data instanceof Error), ...(data instanceof Error ? { error: data.message } : { data }) }));
   });
@@ -243,24 +244,128 @@ test('GET …/dirs refusals: unknown runner 404, offline 409, old runner 409 and
   r.ws.close();
 });
 
-test('page: Browse is offered with browse1 and off, with the update notice, without it; the panel shows path, folders, Up and Select', () => {
+test('page: Browse is offered with browse1 and off, with the update notice, without it; typing the folder still works', () => {
   const f = newProjectHtml({ runners: [runner({ features: ['team1', 'projects1', 'browse1'] })], sessions: [] });
-  assert.match(f, /data-browse-open>Browse…/);
+  assert.match(f, /data-browse-open>.*Browse folders…/);
   const old = newProjectHtml({ runners: [runner()], sessions: [] });
-  assert.match(old, /data-browse-open disabled>Browse…/);
+  assert.match(old, /data-browse-open disabled>/);
   assert.match(old, /Browse needs a runner update/);
   assert.match(old, /name="path"/, 'typing still works');
   assert.ok(canBrowse(runner({ features: ['browse1'] })) && !canBrowse(runner()) && !canBrowse(runner({ features: ['browse1'], online: false })));
-  const b = { runner: 'ct105', path: '/home/agent/x', parent: '/home/agent', roots: ['/home/agent'], dirs: ['a<b>', 'c'], truncated: false, loading: false, error: '' };
-  const html = browseHtml(b);
-  assert.match(html, /<b>\/home\/agent\/x<\/b>/);
-  assert.match(html, /data-browse-go="\/home\/agent\/x\/a&lt;b&gt;"/, 'escaped, joined onto the path');
-  assert.match(html, /data-browse-up data-browse-go="\/home\/agent"/);
-  assert.match(html, /data-browse-pick>Select this folder/);
-  assert.match(browseHtml({ ...b, parent: null }), /data-browse-up disabled/);
-  assert.match(browseHtml({ ...b, error: 'nope' }), /data-browse-pick disabled/);
-  const win = browseHtml({ ...b, parent: null, path: 'C:\\Users\\d', roots: ['C:\\Users\\d', 'R:\\'] });
-  assert.ok(win.includes('data-browse-go="C:\\Users\\d\\a&lt;b&gt;"'), 'joined with a backslash');
-  assert.ok(win.includes('class="cbroot" data-browse-go="R:\\"'), 'other drives are offered');
-  assert.match(newProjectHtml({ runners: [runner({ features: ['projects1', 'browse1'] })] }, {}, {}, b), /class="cbrowse"/);
+  assert.ok(canMkdir(runner({ features: ['browse1', 'mkdir1'] })) && !canMkdir(runner({ features: ['browse1'] })) && !canMkdir(runner({ features: ['mkdir1'] })));
+});
+
+const B = { runner: 'ct105', path: '/home/agent/x', parent: '/home/agent', roots: ['/home/agent'], dirs: ['a<b>', 'c'], truncated: false, loading: false, error: '', mkdir: true };
+
+test('page: the picker is a modal sheet; sticky head with Cancel, New folder, a breadcrumb of every level, and Use <folder>', () => {
+  const html = browseHtml(B);
+  assert.match(html, /class="cbscrim" data-browse-close/);
+  assert.match(html, /class="cbsheet" role="dialog" aria-modal="true" aria-labelledby="cbtitle" tabindex="-1" data-browse-sheet/);
+  assert.match(html, /data-browse-close data-esc>Cancel</, 'Esc (shell.js) closes the sheet');
+  assert.match(html, /data-browse-mk>.*New folder</);
+  // Breadcrumb: Home (a button, its path) › x (the current one, not a button).
+  assert.match(html, /<button type="button" class="cbcrumb" data-browse-go="\/home\/agent" title="\/home\/agent">.*Home<\/button>/);
+  assert.match(html, /<span class="cbcrumb cur" aria-current="location" title="\/home\/agent\/x">x<\/span>/);
+  assert.match(html, /data-browse-pick aria-label="Use this folder: \/home\/agent\/x">.*Use “x”/);
+  // Rows: escaped, joined onto the path, a big button each with a chevron; a filter with more than one.
+  assert.match(html, /class="cbrow" role="listitem" data-browse-go="\/home\/agent\/x\/a&lt;b&gt;" aria-label="Open a&lt;b&gt;">/);
+  assert.match(html, /data-browse-filter placeholder="Filter 2 folders"/);
+  assert.ok(!browseHtml({ ...B, dirs: ['only'] }).includes('data-browse-filter'), 'no filter for one folder');
+  // A row that is already a project says so.
+  assert.match(browseHtml({ ...B, dirs: ['thymble'], path: '/home/agent' }, [{ name: 'Cooking app', path: '/home/agent/thymble' }]), /<em>Project: Cooking app<\/em>/);
+});
+
+test('page: the breadcrumb reaches every level up to its root, never above it; Windows drives are chips and crumbs', () => {
+  assert.deepEqual(crumbsOf('/home/agent/a/b/c', ['/home/agent']).map((c) => [c.label, c.path]), [['Home', '/home/agent'], ['a', '/home/agent/a'], ['b', '/home/agent/a/b'], ['c', '/home/agent/a/b/c']]);
+  assert.deepEqual(crumbsOf('/srv/proj/x', ['/home/agent', '/srv/proj']).map((c) => c.label), ['/srv/proj', 'x'], 'the deepest root it is under');
+  const win = { ...B, parent: null, path: 'R:\\work\\app', roots: ['C:\\Users\\d', 'R:\\'], dirs: ['src'] };
+  assert.deepEqual(crumbsOf(win.path, win.roots).map((c) => [c.label, c.path]), [['R:\\', 'R:\\'], ['work', 'R:\\work'], ['app', 'R:\\work\\app']]);
+  const html = browseHtml(win);
+  assert.ok(html.includes('data-browse-go="R:\\work\\app\\src"'), 'joined with a backslash');
+  assert.ok(html.includes('class="cbroot" data-browse-go="R:\\" aria-pressed="true"'), 'the drive it is on is marked');
+  assert.ok(html.includes('class="cbroot" data-browse-go="C:\\Users\\d" aria-pressed="false">'), 'home is offered');
+  assert.deepEqual(crumbsOf('c:\\users\\d\\x', ['C:\\Users\\d']).map((c) => c.label), ['Home', 'x'], 'Windows paths compare without case');
+  assert.ok(!browseHtml(B).includes('cbroots'), 'one root: no chips');
+});
+
+test('page: empty, truncated, filtered, loading and error states say what is true; an error is never an empty list', () => {
+  const empty = browseHtml({ ...B, dirs: [] });
+  assert.match(empty, /No folders in <b>x<\/b> yet\./);
+  assert.match(empty, /data-browse-mk>New folder here/);
+  const cut = browseHtml({ ...B, dirs: Array.from({ length: 500 }, (_, i) => `d${i}`), truncated: true });
+  assert.match(cut, /Showing the first 500 folders only/);
+  assert.match(cut, /placeholder="Filter 500\+ folders"/);
+  const f = browseRowsHtml({ ...B, dirs: ['Alpha', 'beta', 'alphabet'], filter: 'ALPH' });
+  assert.equal((f.match(/class="cbrow"/g) || []).length, 2);
+  assert.match(browseRowsHtml({ ...B, filter: 'zzz' }), /No folder here matches “zzz”/);
+  assert.match(browseHtml({ ...B, dirs: [], loading: true }), /Loading folders…/);
+  assert.match(browseHtml({ ...B, loading: true }), /data-browse-pick disabled/);
+  const err = browseHtml({ ...B, dirs: [], error: '/home/agent/x does not exist on this machine' });
+  assert.match(err, /role="alert">Could not open this folder: \/home\/agent\/x does not exist on this machine/);
+  assert.match(err, /data-browse-go="\/home\/agent\/x">Try again/);
+  assert.match(err, /data-browse-go="">Go home/);
+  assert.match(err, /data-browse-pick disabled/);
+  assert.ok(!err.includes('No folders in'), 'an error is not shown as an empty folder');
+  assert.match(browseHtml({ ...B, notice: 'Created “garden” and selected it.' }), /class="cbok" role="status">Created “garden”/);
+});
+
+test('page: New folder field, its refusal, and the old-runner notice that leaves browsing on', () => {
+  const mk = browseHtml({ ...B, mk: { name: 'gar<den' } });
+  assert.match(mk, /data-browse-mk-name maxlength="100"[^>]*aria-label="New folder name" value="gar&lt;den"/);
+  assert.match(mk, /data-browse-mk-create>Create/);
+  assert.match(mk, /data-browse-mk-cancel data-esc>Cancel/, 'Esc closes the field first');
+  assert.match(mk, /data-browse-close>Cancel</, '…and not the sheet');
+  assert.match(mk, /data-browse-mk disabled>/, 'the head button is off while the field is open');
+  assert.match(browseHtml({ ...B, mk: { name: 'x', busy: true } }), /data-browse-mk-create disabled>Creating…/);
+  assert.match(browseHtml({ ...B, mk: { name: 'CON', error: 'CON is a reserved name on Windows' } }), /role="alert">Not created: CON is a reserved name on Windows/);
+  const old = browseHtml({ ...B, mkdir: false });
+  assert.match(old, /data-browse-mk disabled title="New folder needs a runner update"/);
+  assert.match(old, /New folder needs a runner update \(Usage → Machines → Update\)\. Browsing works\./);
+  assert.match(old, /class="cbrow"/, 'browsing still works');
+  // The form wires it from the runner's features.
+  const ov = (features) => ({ runners: [runner({ features })] });
+  assert.match(newProjectHtml(ov(['projects1', 'browse1']), {}, {}, B), /New folder needs a runner update/);
+  assert.doesNotMatch(newProjectHtml(ov(['projects1', 'browse1', 'mkdir1']), {}, {}, B), /New folder needs a runner update/);
+  assert.match(newProjectHtml(ov(['projects1', 'browse1', 'mkdir1']), {}, {}, B), /class="cbsheet"/);
+  assert.doesNotMatch(newProjectHtml(ov(['projects1', 'browse1']), {}, {}, { ...B, runner: 'other' }), /cbsheet/, 'another machine\'s picker is not shown');
+});
+
+// ---------------------------------------------------------- new folder ---
+
+test('POST …/dirs: relayed as make_dir (trimmed), answers the new folder\'s listing with only known fields, audited', async () => {
+  const h = await setup();
+  const r = await fakeRunner(h.url);
+  const res = await h.post('/api/v1/claude/runners/ct105/dirs', { parent: ' /home/agent/a ', name: '  garden ' });
+  assert.equal(res.statusCode, 200, res.body);
+  assert.deepEqual(res.json(), { runner: 'ct105', path: '/home/agent/a/garden', parent: '/home/agent/a', roots: ['/home/agent'], dirs: [], truncated: false, created: 'garden' });
+  assert.deepEqual(r.got.find((f) => f.op === 'make_dir').args, { parent: '/home/agent/a', name: 'garden' });
+  assert.ok(h.audits.some((a) => a.method === 'POST /api/v1/claude/runners/:runner/dirs'));
+  const taken = await h.post('/api/v1/claude/runners/ct105/dirs', { parent: '/home/agent', name: 'taken' });
+  assert.equal(taken.statusCode, 502);
+  assert.match(taken.json().detail, /already exists/);
+  r.ws.close();
+});
+
+test('POST …/dirs refusals: bad names and parents 400 before the runner hears of it; unknown 404; offline and old runners 409', async () => {
+  const h = await setup();
+  const r = await fakeRunner(h.url);
+  for (const name of ['', '   ', '.', '..', 'a/b', '../x', 'a\\b', 'tab\tx', 'x'.repeat(101), 42]) {
+    const b = await h.post('/api/v1/claude/runners/ct105/dirs', { parent: '/home/agent', name });
+    assert.equal(b.statusCode, 400, JSON.stringify(name));
+    assert.equal(b.json().error, 'name_invalid');
+  }
+  assert.equal((await h.post('/api/v1/claude/runners/ct105/dirs', { name: 'x' })).json().error, 'parent_required');
+  assert.equal((await h.post('/api/v1/claude/runners/ct105/dirs', { parent: 'x'.repeat(1001), name: 'x' })).json().error, 'parent_required');
+  assert.ok(!r.got.some((f) => f.op === 'make_dir'), 'the runner was never asked');
+  assert.equal((await h.post('/api/v1/claude/runners/nope/dirs', { parent: '/home/agent', name: 'x' })).statusCode, 404);
+  assert.equal((await h.post('/api/v1/claude/runners/workpc/dirs', { parent: '/home/agent', name: 'x' })).json().error, 'runner_offline');
+  r.ws.close();
+  await until(() => !h.hub.online('ct105'));
+  const old = await fakeRunner(h.url, { features: ['team1', 'projects1', 'browse1'] });
+  const o = await h.post('/api/v1/claude/runners/ct105/dirs', { parent: '/home/agent', name: 'x' });
+  assert.equal(o.statusCode, 409);
+  assert.equal(o.json().error, 'runner_needs_update');
+  assert.ok(!old.got.some((f) => f.op === 'make_dir'));
+  assert.equal((await h.get('/api/v1/claude/runners/ct105/dirs')).statusCode, 200, 'browsing still works on that runner');
+  old.ws.close();
 });

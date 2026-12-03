@@ -16,7 +16,7 @@
  * exactly one new, empty folder and never overwrites or deletes anything.
  */
 import { lstatSync, mkdirSync, readdirSync, realpathSync, statSync } from 'node:fs';
-import { dirname, isAbsolute, join, normalize } from 'node:path';
+import { dirname, isAbsolute, join, normalize, resolve } from 'node:path';
 import { withinProjects } from './config.mjs';
 
 export const BROWSE_MAX = 500;
@@ -103,7 +103,7 @@ export function makeDir(parent, name, o) {
   checkFolder(dir, raw, roots);
   const n = checkFolderName(name);
   const target = join(dir, n);
-  if (dirname(target) !== dir.replace(/(.)[\\/]+$/, '$1')) throw new Error(`${n} is not a folder name`);
+  if (resolve(dirname(target)) !== resolve(dir)) throw new Error(`${n} is not a folder name`); // belt and braces: exactly one level down
   for (const a of o.avoid ?? []) {
     if (a && withinProjects(target, [{ path: a }])) throw new Error(`${target} would be inside the runner's own folder ${a}`);
   }

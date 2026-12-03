@@ -21,7 +21,7 @@ import { SECTION_KEY, pickSection, sectionOf, switcherHtml } from './media-view.
 import { createMapTab, standDownIfRevoked } from './map-view.js?v=29';
 import {
   ago, askHtml, attachVerdict, composerHtml, composerModel, isHeic, MAX_IMAGES, extComposer, extHeadHtml, extViewState, latestTodos, listHtml, logHtml, machineName, md, mergeSessions, wakeButtonHtml, wakeResultHtml,
-  newHtml, newProjectHtml, sessionHeadHtml, todoHtml,
+  browseRowsHtml, newHtml, newProjectHtml, sessionHeadHtml, todoHtml,
 } from './claude-view.js?v=29';
 import { archiveConfirm, archivedHtml, deleteConfirm, handoffDocHtml, handoffSheetHtml, handoffTarget, movedHtml } from './handoff-view.js?v=29';
 import { needsCount, tabBadgeHtml, wireNeeds } from './needs-view.js?v=29';
@@ -2432,7 +2432,7 @@ function claudeWire(el) {
     if (ru) { if (!ru.disabled) runnerUpdateAsk(ru.dataset.rupdate); return; }
     if (t.closest('[data-proj-edit]')) { CL.ui.edit = !CL.ui.edit; claudeRepaintLists(); return; }
     if (t.closest('[data-proj-older]')) { CL.ui.older = !CL.ui.older; claudeRepaintLists(); return; }
-    const bo = t.closest('[data-browse-open],[data-browse-go],[data-browse-pick],[data-browse-close]');
+    const bo = t.closest('[data-browse-open],[data-browse-go],[data-browse-pick],[data-browse-close],[data-browse-mk],[data-browse-mk-create],[data-browse-mk-cancel]');
     if (bo && t.closest('form[data-form="newproj"]')) { if (!bo.disabled) claudeBrowse(bo); return; }
     if (t.closest('[data-proj-new]')) { CL.np = { form: {}, st: {}, browse: null }; claudeGo('claude/newproject'); return; }
     if (t.closest('[data-terminals]')) { claudeGo('claude/terminals'); return; }
@@ -2556,6 +2556,7 @@ function claudeWire(el) {
   };
   el.oninput = (ev) => {
     const t = ev.target;
+    if (t.matches('[data-browse-filter]')) { claudeBrowseFilter(t); return; }
     if (!t.matches('[data-input]')) return;
     autosize(t);
     CL.draft.text = t.value;
@@ -2565,6 +2566,7 @@ function claudeWire(el) {
     if (slash !== CL.slash) { CL.slash = slash; claudePaintComposer(); }
   };
   el.onkeydown = (ev) => {
+    if (claudeBrowseKey(ev)) return;
     // Enter sends on a hardware keyboard; on a phone, the send button does. Never mid-composition (an IME's Enter commits the word).
     if (ev.target.matches?.('[data-input]') && ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing && matchMedia('(hover:hover)').matches) { ev.preventDefault(); claudeSend(); }
   };
@@ -3042,40 +3044,141 @@ async function claudeAddProject(form) {
   if (CL.route === 'claude/newproject') claudeReplace('claude/new');
 }
 
+/** The last folder browsed on each machine, offered as the next starting point. */
+const NP_LAST = 'casa.np.lastdir.';
+const npLast = {
+  get: (runner) => { try { return localStorage.getItem(NP_LAST + runner) || ''; } catch { return ''; } },
+  set: (runner, path) => { try { if (path) localStorage.setItem(NP_LAST + runner, path); } catch { /* private mode: just not remembered */ } },
+};
+
 /**
- * New project's folder picker. Keeps what was typed, asks the selected
- * machine's runner for one folder's sub-folders (GET …/runners/:r/dirs) and
- * repaints; Select this folder fills the Folder box. A stale answer (another
- * folder or machine tapped since) is dropped.
+ * Repaints New project (the picker lives in its form), then puts focus where
+ * the next keystroke belongs (`focus`: a selector inside the sheet, else the
+ * sheet itself so Esc works) and scrolls the breadcrumb to its end.
+ */
+async function npRepaint(focus) {
+  if (CL.route !== 'claude/newproject') return;
+  await renderClaude(CL.route);
+  const sheet = document.querySelector('[data-browse-sheet]');
+  if (!sheet) { if (focus) document.querySelector(focus)?.focus({ preventScroll: true }); return; }
+  const crumbs = sheet.querySelector('[data-browse-crumbs]');
+  if (crumbs) crumbs.scrollLeft = crumbs.scrollWidth;
+  const f = (focus && sheet.querySelector(focus)) || sheet;
+  f.focus({ preventScroll: true });
+  if (f.matches?.('input[type="text"],input[type="search"]')) { const n = f.value.length; try { f.setSelectionRange(n, n); } catch { /* search inputs in some engines */ } }
+}
+
+/**
+ * New project's folder picker (claude-view.js browseHtml). Keeps what was
+ * typed in the form, asks the selected machine's runner for one folder's
+ * sub-folders (GET …/runners/:r/dirs) and repaints. Opening starts at the
+ * Folder box's path, else the last folder browsed on that machine, else home;
+ * one that cannot be opened falls through to the next, and the sheet says so.
+ * "Use" fills the Folder box. A stale answer (another folder or machine
+ * tapped since) is dropped. An error stays on screen with its reason: never
+ * an empty list.
  */
 async function claudeBrowse(btn) {
   const form = btn.closest('form');
   const fd = new FormData(form);
   const runner = String(fd.get('runner') || '');
   CL.np.form = { runner, name: String(fd.get('name') || ''), path: String(fd.get('path') || '') };
-  const repaint = () => { if (CL.route === 'claude/newproject') renderClaude(CL.route); };
-  if (btn.matches('[data-browse-close]')) { CL.np.browse = null; repaint(); return; }
+  const b0 = CL.np.browse?.runner === runner ? CL.np.browse : null;
+  if (btn.matches('[data-browse-close]')) { CL.np.seq = (CL.np.seq || 0) + 1; CL.np.browse = null; npRepaint('[data-browse-open]'); return; }
   if (btn.matches('[data-browse-pick]')) {
-    if (CL.np.browse?.path) CL.np.form.path = CL.np.browse.path;
-    CL.np.browse = null; repaint(); return;
+    if (b0?.path && !b0.error) { CL.np.form.path = b0.path; CL.np.st = {}; } // a new choice: the last refusal no longer applies
+    CL.np.browse = null;
+    npRepaint('[data-browse-open]');
+    return;
   }
-  const want = btn.matches('[data-browse-go]') ? btn.dataset.browseGo : (CL.np.form.path || '');
+  if (btn.matches('[data-browse-mk]')) { if (b0) { b0.mk = { name: '' }; npRepaint('[data-browse-mk-name]'); } return; }
+  if (btn.matches('[data-browse-mk-cancel]')) { if (b0) { b0.mk = null; npRepaint(); } return; }
+  if (btn.matches('[data-browse-mk-create]')) { if (b0) claudeMakeDir(b0, btn.closest('[data-browse-sheet]')); return; }
+
+  const opening = btn.matches('[data-browse-open]');
+  const tries = opening ? [...new Set([CL.np.form.path.trim(), npLast.get(runner)].filter(Boolean)), ''] : [btn.dataset.browseGo ?? ''];
   const seq = (CL.np.seq = (CL.np.seq || 0) + 1);
-  CL.np.browse = { ...(CL.np.browse?.runner === runner ? CL.np.browse : {}), runner, loading: true, error: '' };
-  repaint();
-  const done = (b) => { if (CL.np.seq !== seq) return; CL.np.browse = { runner, ...b }; repaint(); };
+  CL.np.browse = { ...(b0 || {}), runner, loading: true, error: '', filter: '', mk: null, notice: '' };
+  npRepaint();
   const get = async (p) => {
-    const r = await api(`/api/v1/claude/runners/${encodeURIComponent(runner)}/dirs${p ? `?path=${encodeURIComponent(p)}` : ''}`);
-    const d = await r.json().catch(() => ({}));
-    return r.ok ? d : { err: d.detail || d.error || `HTTP ${r.status}` };
+    try {
+      const r = await api(`/api/v1/claude/runners/${encodeURIComponent(runner)}/dirs${p ? `?path=${encodeURIComponent(p)}` : ''}`);
+      const d = await r.json().catch(() => ({}));
+      return r.ok && typeof d.path === 'string' ? d : { err: d.detail || d.error || `HTTP ${r.status}` };
+    } catch (err) { return { err: err?.message || 'network error' }; }
   };
+  let d = null;
+  const missed = [];
+  for (const p of tries) {
+    d = await get(p);
+    if (CL.np.seq !== seq) return;
+    if (!d.err) break;
+    missed.push({ p, err: d.err });
+  }
+  if (d.err) {
+    // Show where it failed and why; Try again / Go home are offered.
+    CL.np.browse = { ...CL.np.browse, path: tries.at(-1) || CL.np.browse.path || '', dirs: [], truncated: false, loading: false, error: d.err };
+  } else {
+    npLast.set(runner, d.path);
+    const skipped = missed.filter((m) => m.p);
+    CL.np.browse = { runner, ...d, loading: false, error: '', filter: '', mk: null, notice: skipped.length ? `Could not open ${skipped[0].p} (${skipped[0].err}); showing ${d.path} instead.` : '' };
+  }
+  npRepaint();
+}
+
+/**
+ * New folder: POST …/runners/:r/dirs {parent, name}. On success the sheet
+ * steps into the new folder and it becomes the Folder box's choice; on a
+ * refusal the name stays with the runner's reason under it.
+ */
+async function claudeMakeDir(b, sheet) {
+  const name = String(sheet?.querySelector('[data-browse-mk-name]')?.value || '').trim();
+  if (!name) { b.mk = { name: '', error: 'type a name for the new folder' }; npRepaint('[data-browse-mk-name]'); return; }
+  const runner = b.runner;
+  const seq = (CL.np.seq = (CL.np.seq || 0) + 1);
+  b.mk = { name, busy: true };
+  npRepaint();
+  let r; let d = {};
   try {
-    let d = await get(want);
-    // A typed path that is not browsable (missing, outside home) opens at home instead.
-    if (d.err && btn.matches('[data-browse-open]') && want) d = await get('');
-    if (d.err) { const keep = CL.np.browse; done({ ...keep, loading: false, error: d.err }); return; }
-    done({ ...d, loading: false, error: '' });
-  } catch (err) { const keep = CL.np.browse; done({ ...keep, loading: false, error: err?.message || 'network error' }); }
+    r = await api(`/api/v1/claude/runners/${encodeURIComponent(runner)}/dirs`, { method: 'POST', body: JSON.stringify({ parent: b.path, name }) });
+    d = await r.json().catch(() => ({}));
+  } catch (err) { d = { detail: err?.message || 'network error' }; }
+  if (CL.np.seq !== seq || CL.np.browse !== b) return;
+  if (!r?.ok || typeof d.path !== 'string') { b.mk = { name, error: d.detail || d.error || `HTTP ${r?.status}` }; npRepaint('[data-browse-mk-name]'); return; }
+  npLast.set(runner, d.path);
+  CL.np.form.path = d.path;
+  CL.np.st = {};
+  CL.np.browse = { runner, ...d, loading: false, error: '', filter: '', mk: null, notice: `Created “${d.created || name}” and selected it. Tap Use, or make another folder inside it.` };
+  npRepaint('[data-browse-pick]');
+}
+
+/** Typing in the picker's filter narrows the rows without repainting the sheet (focus and keyboard stay). */
+function claudeBrowseFilter(input) {
+  const b = CL.np.browse;
+  if (!b) return;
+  b.filter = input.value;
+  const rows = input.closest('[data-browse-sheet]')?.querySelector('[data-browse-rows]');
+  const r = (CL.ov?.runners || []).find((x) => x.id === b.runner);
+  if (rows) { rows.innerHTML = browseRowsHtml(b, r?.projects || []); rows.scrollTop = 0; }
+}
+
+/**
+ * Enter inside the picker: in the name field it creates, in the filter it
+ * opens the only match; it never submits the New project form from inside
+ * the sheet. (Esc is shell.js's: it clicks the sheet's [data-esc] button,
+ * the New folder field's Cancel first, then the sheet's.)
+ */
+function claudeBrowseKey(ev) {
+  const sheet = ev.target.closest?.('[data-browse-sheet]');
+  if (!sheet || ev.isComposing) return false;
+  if (ev.key !== 'Enter' || !ev.target.matches('input')) return false;
+  ev.preventDefault();
+  if (ev.target.matches('[data-browse-mk-name]')) sheet.querySelector('[data-browse-mk-create]:not([disabled])')?.click();
+  else if (ev.target.matches('[data-browse-filter]')) {
+    const rows = sheet.querySelectorAll('[data-browse-rows] [data-browse-go]');
+    if (rows.length === 1) rows[0].click();
+  }
+  return true;
 }
 
 async function claudeHideProject(runner, project, hidden) {

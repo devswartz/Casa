@@ -699,7 +699,7 @@ export interface Usage { windows: Record<string, { utilization: number; resetsAt
  */
 export const PROTOCOL = 1;
 /** Frame kinds this casa accepts beyond v1's originals; sent in `welcome`. */
-export const FEATURES = ['scan1', 'team1', 'handoff1', 'accounts1', 'update1', 'xproj1', 'projects1', 'browse1', 'resume1'] as const;
+export const FEATURES = ['scan1', 'team1', 'handoff1', 'accounts1', 'update1', 'xproj1', 'projects1', 'browse1', 'resume1', 'mkdir1'] as const;
 
 /** A runner's accounts (runner/src/accounts.mjs summary()): never a token. */
 export interface AccountsSummary {
@@ -1210,9 +1210,30 @@ export class ClaudeHub {
     if (!conn?.hello || conn.ws.readyState !== 1) throw new OfflineError(runnerId);
     if (!(conn.hello.features ?? []).includes('browse1')) throw new ProjectAddError('runner_needs_update', `${runnerId}'s runner predates browsing folders; update it first`);
     const res = await this.request<any>(runnerId, 'list_dirs', path ? { path } : {}, 15_000);
-    const strs = (v: unknown, max: number) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string').slice(0, max).map((x) => x.slice(0, 1000)) : []);
     if (typeof res?.path !== 'string') throw new Error(`${runnerId} answered list_dirs with no folder`);
-    return { runner: runnerId, path: res.path.slice(0, 1000), parent: typeof res.parent === 'string' ? res.parent.slice(0, 1000) : null, roots: strs(res.roots, 20), dirs: strs(res.dirs, 500), truncated: res.truncated === true };
+    return this.dirsOf(runnerId, res);
+  }
+
+  /**
+   * "New folder" in the folder picker: one empty folder `name` inside
+   * `parent` on a machine (op make_dir, feature mkdir1). The runner applies
+   * the browsing rule to `parent`, checks the name, refuses anything that
+   * exists and answers with the new folder's listing, returned as listDirs's.
+   */
+  async makeDir(runnerId: string, parent: string, name: string): Promise<{ runner: string; path: string; parent: string | null; roots: string[]; dirs: string[]; truncated: boolean; created: string }> {
+    if (!this.entries.some((e) => e.id === runnerId)) throw new Error('unknown runner');
+    const conn = this.runners.get(runnerId);
+    if (!conn?.hello || conn.ws.readyState !== 1) throw new OfflineError(runnerId);
+    if (!(conn.hello.features ?? []).includes('mkdir1')) throw new ProjectAddError('runner_needs_update', `${runnerId}'s runner predates creating folders; update it first`);
+    const res = await this.request<any>(runnerId, 'make_dir', { parent, name }, 15_000);
+    if (typeof res?.path !== 'string') throw new Error(`${runnerId} answered make_dir with no folder`);
+    return { ...this.dirsOf(runnerId, res), created: typeof res.created === 'string' ? res.created.slice(0, 200) : name };
+  }
+
+  /** A list_dirs / make_dir answer, only the known fields, bounded. */
+  private dirsOf(runnerId: string, res: any): { runner: string; path: string; parent: string | null; roots: string[]; dirs: string[]; truncated: boolean } {
+    const strs = (v: unknown, max: number) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string').slice(0, max).map((x) => x.slice(0, 1000)) : []);
+    return { runner: runnerId, path: String(res.path).slice(0, 1000), parent: typeof res.parent === 'string' ? res.parent.slice(0, 1000) : null, roots: strs(res.roots, 20), dirs: strs(res.dirs, 500), truncated: res.truncated === true };
   }
 
   private setProjects(runnerId: string, list: { name: string; path: string }[]): void {

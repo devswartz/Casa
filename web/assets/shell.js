@@ -101,6 +101,9 @@ function escape(doc) {
   if (cancel) return cancel.click(), true;
   const allTrips = view.querySelector('.map-alltrips');
   if (allTrips && shown(allTrips)) return allTrips.click(), true;
+  // A view's own layer (the New project folder picker) names its Esc button.
+  const own = [...view.querySelectorAll('[data-esc]')].find(shown);
+  if (own) return own.click(), true;
   const back = [...view.querySelectorAll('[data-back]')].find(shown);
   if (back) return back.click(), true;
   // A route with a detail and no back button (a person on the Map): its root.

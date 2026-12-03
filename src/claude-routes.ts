@@ -311,6 +311,35 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
   });
 
   /**
+   * New folder in the folder picker: creates `name` (one level, trimmed)
+   * inside `parent` on a machine, via its runner (op make_dir, feature
+   * mkdir1). Same gate and audit as adding a project; the runner applies the
+   * browsing rule to `parent` (home or a projectRoot, symlinks resolved),
+   * checks the name for every OS, and refuses anything that already exists:
+   * nothing is ever overwritten or deleted. Answers like GET …/dirs for the
+   * new folder, plus `created`. 400 parent_required / name_invalid; 404
+   * unknown runner; 409 runner_offline, runner_needs_update; 502 runner_error
+   * with the runner's reason (exists, reserved name, outside the roots, ...).
+   */
+  app.post<{ Params: { runner: string }; Body: { parent?: unknown; name?: unknown; from?: string; as?: string } }>('/api/v1/claude/runners/:runner/dirs', async (req, reply) => {
+    const p = gate(req, reply);
+    if (!p) return;
+    const agent = agentOf(p, req.body ?? {}, reply);
+    if (agent === false) return;
+    const parent = typeof req.body?.parent === 'string' ? req.body.parent.trim() : '';
+    const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+    if (!parent || parent.length > 1000) return reply.code(400).send({ error: 'parent_required', detail: 'the absolute path of the folder to create it in' });
+    // The runner is the judge of names; these are refused before it is asked.
+    if (!name || name.length > 100 || name === '.' || name === '..' || /[\\/\u0000-\u001f\u007f]/.test(name)) {
+      return reply.code(400).send({ error: 'name_invalid', detail: 'a folder name of 1 to 100 characters, one level (no / or \\), not . or ..' });
+    }
+    if (!hub!.entries.some((e) => e.id === req.params.runner)) return notFound(reply);
+    if (agent) logAgent(p, req, agent, req.params.runner, { make_dir: name, parent });
+    else log(p, req, req.params.runner, { make_dir: name, parent });
+    try { return await hub!.makeDir(req.params.runner, parent, name); } catch (err) { return fail(reply, err); }
+  });
+
+  /**
    * Update a machine's runner to origin/main (runner/src/update.mjs). Answers
    * 202 as soon as the runner has started; progress and the result ride the
    * overview (`runners[].update`). 409 sessions_live lists what is running
