@@ -143,3 +143,58 @@ export function patchComposer(c, html) {
   }
   return { ta: pick(row, 'textarea[data-input]'), fresh: false };
 }
+
+/**
+ * Whether a lost focus is the page's doing and should be given back.
+ * Devon, 2026-12-02, desktop: the message box "randomly loses focus" while he
+ * types. Whatever moves it (a node swapped, the box disabled for a moment by a
+ * state flip, a stray repaint), the typist did not ask for it. A loss is the
+ * reader's own when focus went somewhere named (`to`), when a pointer or Tab
+ * came just before (`sinceUser`), or when the window itself lost focus.
+ */
+export function shouldRestoreFocus({ to = null, sinceUser = Infinity, windowFocused = true, sinceTyped = Infinity } = {}) {
+  if (to) return false;
+  if (!windowFocused) return false;
+  if (sinceUser < 250) return false;
+  return sinceTyped < 15_000;
+}
+
+/**
+ * Wire the guard once. `find()` returns the live textarea (or null). While the
+ * user was typing, a focus lost with nothing named is restored, caret and
+ * selection included, as soon as the box can take it (retrying for a few
+ * seconds when it is momentarily disabled).
+ */
+export function guardComposerFocus(doc, win, find, { now = () => Date.now(), retryMs = 100, giveUpMs = 5000 } = {}) {
+  let lastUser = -Infinity;
+  let typed = -Infinity;
+  let sel = null;
+  let timer = null;
+  const isBox = (t) => t?.matches?.('textarea[data-input]');
+  const remember = (t) => { sel = { s: t.selectionStart, e: t.selectionEnd, d: t.selectionDirection || 'none' }; };
+  for (const type of ['pointerdown', 'mousedown', 'touchstart']) doc.addEventListener(type, () => { lastUser = now(); }, true);
+  doc.addEventListener('keydown', (ev) => { if (ev.key === 'Tab' || ev.key === 'Escape') lastUser = now(); }, true);
+  doc.addEventListener('input', (ev) => { if (isBox(ev.target)) { typed = now(); remember(ev.target); } }, true);
+  doc.addEventListener('keyup', (ev) => { if (isBox(ev.target)) remember(ev.target); }, true);
+  doc.addEventListener('selectionchange', () => { if (isBox(doc.activeElement)) remember(doc.activeElement); });
+  const give = (t0) => {
+    clearTimeout(timer);
+    const ta = find();
+    if (doc.activeElement && doc.activeElement !== doc.body && doc.activeElement !== doc.documentElement) return; // something else holds it now: leave it
+    if (ta && !ta.disabled && ta.isConnected) {
+      ta.focus({ preventScroll: true });
+      if (sel) { try { ta.setSelectionRange(Math.min(sel.s, ta.value.length), Math.min(sel.e, ta.value.length), sel.d); } catch { /* not selectable */ } }
+      return;
+    }
+    if (now() - t0 < giveUpMs) timer = setTimeout(() => give(t0), retryMs);
+  };
+  doc.addEventListener('focusout', (ev) => {
+    if (!isBox(ev.target)) return;
+    const sinceTyped = now() - typed;
+    if (!shouldRestoreFocus({ to: ev.relatedTarget, sinceUser: now() - lastUser, windowFocused: doc.hasFocus(), sinceTyped })) return;
+    const t0 = now();
+    clearTimeout(timer);
+    timer = setTimeout(() => give(t0), 0);
+  }, true);
+  return () => clearTimeout(timer);
+}

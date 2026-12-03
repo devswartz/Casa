@@ -28,7 +28,7 @@ import { needsCount, tabBadgeHtml, wireNeeds } from './needs-view.js?v=25';
 import { defaultsHtml, teamPageHtml, teamStripHtml, workerHeadHtml } from './team-view.js?v=25';
 import { machinesSectionHtml, updateConfirm } from './machines-view.js?v=25';
 import { followDom } from './claude-scroll.js?v=25';
-import { DraftStore, draftKey, patchComposer, restoreText } from './composer.js?v=25';
+import { DraftStore, draftKey, guardComposerFocus, patchComposer, restoreText } from './composer.js?v=25';
 import { goBack, goTo, replaceWith } from './claude-nav.js?v=25';
 import { askManagerDraft, composerChipsHtml, limitBanner, readAlongHtml, sessionSheetHtml } from './session-sheet.js?v=25';
 import { meterHtml, settingsHtml, usageHtml } from './usage-view.js?v=25';
@@ -1528,6 +1528,8 @@ const CL = {
   follow: null, listY: null, sideY: 0, // see claude-scroll.js / claude-nav.js
 };
 const DRAFTS = new DraftStore((() => { try { return localStorage; } catch { return null; } })());
+// A focus the page took from the typist is given back (composer.js says why).
+guardComposerFocus(document, window, () => (S.view === 'claude' ? $('cl-comp')?.querySelector('textarea[data-input]') : null));
 /** Point the composer at the draft for `key`: each session keeps its own, through navigation and reloads. */
 function claudeUseDraft(key) {
   CL.dkey = key;
@@ -2039,6 +2041,9 @@ function claudePaintComposer_(c) {
   CL.compModel = composerModel(opts);
   // Patched, never replaced: the textarea and the buttons under a finger keep
   // their identity through every live update (composer.js says why).
+  // Focus and caret outlive a rebuilt box: if the textarea has to be made anew, the new one takes over.
+  const was = c.querySelector('textarea[data-input]');
+  const keep = was && document.activeElement === was ? [was.selectionStart, was.selectionEnd, was.selectionDirection || 'none'] : null;
   const { ta, fresh } = patchComposer(c, composerHtml({
     ...opts,
     draft: CL.draft, commands: claudeCommands(), slash: CL.slash, sending: CL.sending,
@@ -2047,6 +2052,7 @@ function claudePaintComposer_(c) {
   }));
   if (ta) {
     if (fresh) { ta.value = CL.draft.text || ''; autosize(ta); }
+    if (fresh && keep && !ta.disabled && !NATIVE_COMPOSER) { ta.focus({ preventScroll: true }); try { ta.setSelectionRange(...keep); } catch { /* none */ } }
     if (CL.focusDraft != null && !ta.disabled && !NATIVE_COMPOSER) {
       const at = typeof CL.focusDraft === 'number' ? CL.focusDraft : ta.value.length;
       CL.focusDraft = null;

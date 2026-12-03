@@ -84,3 +84,13 @@ test('app.js: patched, per-session, one send path for web and native', () => {
   assert.match(app, /messageHandlers\?\.casaComposer/, 'native mode only when the shell has the handler');
   assert.match(app, /!ev\.isComposing/, 'Enter never sends mid-composition');
 });
+
+test('shouldRestoreFocus: gives back only a focus the page took from a typist', async () => {
+  const { shouldRestoreFocus: r } = await import('../web/assets/composer.js');
+  assert.equal(r({ sinceUser: 5000, sinceTyped: 800 }), true, 'lost with nothing named while typing');
+  assert.equal(r({ to: {}, sinceUser: 5000, sinceTyped: 800 }), false, 'focus went somewhere named (Tab, a click on a field)');
+  assert.equal(r({ sinceUser: 40, sinceTyped: 800 }), false, 'a pointer or Tab just before: the reader moved it');
+  assert.equal(r({ windowFocused: false, sinceUser: 5000, sinceTyped: 800 }), false, 'the window lost focus, not the box');
+  assert.equal(r({ sinceUser: 5000, sinceTyped: 60_000 }), false, 'not typing any more');
+  assert.equal(r({ sinceUser: 5000 }), false, 'never typed');
+});
