@@ -12,7 +12,7 @@
  *   1. USE IT OR LOSE IT. An eligible account whose 7-day window resets within
  *      NEAR_RESET_MS (6 h) and still has room wins, however full it is; if
  *      several do, the earliest reset wins.
- *   2. Otherwise an account at or above WEEK_MAX (90%) of its week is left
+ *   2. Otherwise an account at or above WEEK_MAX (97.5%) of its week is left
  *      alone until it is near its reset, and among the rest the one with the
  *      MOST ROOM LEFT (1 - 7-day utilization) wins.
  *   3. If nothing is eligible the worker is REFUSED, with every account's
@@ -28,7 +28,7 @@
  *
  * Exclusions, each shown as a reason, never silent:
  *   - no token file, or a token identical to another account's
- *   - the 5-hour window above 90% (a worker would be throttled within the hour)
+ *   - the 5-hour window above FIVE_HOUR_MAX (97.5%) (a worker would be throttled within the hour)
  *   - the 7-day window used up, or the account faulted (paid overage seen,
  *     an account mismatch, a failed probe)
  *   - numbers older than 30 minutes that a probe could not freshen
@@ -62,14 +62,14 @@ import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 export const STALE_MS = 30 * 60_000;
 export const PROBE_CAP = 2;
 export const PROBE_WINDOW_MS = 60 * 60_000;
-export const FIVE_HOUR_MAX = 0.9;
+export const FIVE_HOUR_MAX = 0.975;
 export const WEEK_S = 7 * 86_400;
 /** Two reset instants within this many seconds (modulo whole weeks) are "the same account". */
 export const SAME_RESET_S = 300;
 /** A 7-day window resetting this soon is "use it or lose it": it wins while it has room. */
 export const NEAR_RESET_MS = 6 * 3_600_000;
 /** Auto leaves an account alone at or above this share of its week, unless it is near its reset. */
-export const WEEK_MAX = 0.9;
+export const WEEK_MAX = 0.975;
 export const ACCOUNT_NAME = /^[a-z0-9][a-z0-9-]{0,30}$/;
 export const AUTO = 'auto';
 

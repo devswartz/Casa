@@ -11,7 +11,7 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  AUTO, AccountBook, NEAR_RESET_MS, PROBE_CAP, STALE_MS, WEEK_MAX, WEEK_S, decide, sameReset,
+  AUTO, AccountBook, FIVE_HOUR_MAX, NEAR_RESET_MS, PROBE_CAP, STALE_MS, WEEK_MAX, WEEK_S, decide, sameReset,
 } from '../src/accounts.mjs';
 import { parseConfig } from '../src/config.mjs';
 import { Runner } from '../src/runner.mjs';
@@ -54,18 +54,23 @@ test('sameReset: same instant modulo whole weeks, within five minutes', () => {
 
 // A fresh evaluation, as AccountBook.evaluate returns it.
 const ev = (name, u7, resets) => ({ name, hard: false, fresh: true, u7, resets, why: `is at ${Math.round(u7 * 100)}% of its week` });
-const hard5 = (name, u5 = 0.95) => ({ name, hard: true, why: `is at ${Math.round(u5 * 100)}% of its 5-hour window` });
+const hard5 = (name, u5 = 0.99) => ({ name, hard: true, why: `is at ${Math.round(u5 * 100)}% of its 5-hour window` });
 
-test('constants: 6-hour use-it-or-lose-it window, 90% week ceiling', () => {
+test('constants: 6-hour use-it-or-lose-it window, 97.5% week and 5-hour ceilings', () => {
   assert.equal(NEAR_RESET_MS, 6 * H);
-  assert.equal(WEEK_MAX, 0.9);
+  assert.equal(WEEK_MAX, 0.975);
+  assert.equal(FIVE_HOUR_MAX, 0.975);
 });
 
 test('decide: the 2026-12-02 case — work just reset at 5%, personal at 96% resetting in 34 h -> work', () => {
   const now = Date.UTC(2026, 11, 2, 16, 10);
   const r = decide([ev('personal', 0.96, now + 34 * H), ev('work', 0.05, now + 7 * D - 10 * 60_000)], { def: 'personal', now });
   assert.equal(r.account, 'work');
-  assert.match(r.reason, /^work: 95% of its week left \(resets \w{3} \d\d:\d\d\) vs personal at 96% of its week \(resets \w{3} \d\d:\d\d\)$/);
+  // 96% is under WEEK_MAX (97.5%) now, so personal is still a candidate; work simply has more room.
+  assert.match(r.reason, /^work: 95% of its week left \(resets \w{3} \d\d:\d\d\) vs personal 4% left \(resets \w{3} \d\d:\d\d\)$/);
+  // Above WEEK_MAX it is left alone instead.
+  const r98 = decide([ev('personal', 0.98, now + 34 * H), ev('work', 0.05, now + 7 * D - 10 * 60_000)], { def: 'personal', now });
+  assert.match(r98.reason, /^work: 95% of its week left \(resets \w{3} \d\d:\d\d\) vs personal at 98% of its week \(resets \w{3} \d\d:\d\d\)$/);
 });
 
 test('decide: the same accounts through the book — a burst of readings is not extrapolated', async () => {
@@ -86,22 +91,22 @@ test('decide: near its reset with room left, an account wins however full it is 
   const r = decide([ev('personal', 0.96, now + 3 * H), ev('work', 0.11, now + 4 * D)], { def: 'personal', now });
   assert.equal(r.account, 'personal');
   assert.match(r.reason, /^personal: 4% of its week left, resets \w{3} \d\d:\d\d \(in 3 h\): use it or lose it vs work 89% left \(resets \w{3} \d\d:\d\d\)$/);
-  // Just outside the window: it is left alone at 96%, and work has the room.
-  assert.equal(decide([ev('personal', 0.96, now + NEAR_RESET_MS + 60_000), ev('work', 0.11, now + 4 * D)], { def: 'personal', now }).account, 'work');
+  // Just outside the window: it is left alone at 98%, and work has the room.
+  assert.equal(decide([ev('personal', 0.98, now + NEAR_RESET_MS + 60_000), ev('work', 0.11, now + 4 * D)], { def: 'personal', now }).account, 'work');
 });
 
 test('decide: several near their reset -> the earliest reset wins', () => {
   const now = T0;
-  const r = decide([ev('personal', 0.5, now + 5 * H), ev('work', 0.97, now + 2 * H), ev('spare', 0.1, now + 3 * D)], { def: 'personal', now });
+  const r = decide([ev('personal', 0.5, now + 5 * H), ev('work', 0.99, now + 2 * H), ev('spare', 0.1, now + 3 * D)], { def: 'personal', now });
   assert.equal(r.account, 'work');
-  assert.match(r.reason, /^work: 3% of its week left, resets .* \(in 2 h\): use it or lose it vs personal 50% left, resets .*; spare 90% left/);
+  assert.match(r.reason, /^work: 1% of its week left, resets .* \(in 2 h\): use it or lose it vs personal 50% left, resets .*; spare 90% left/);
 });
 
-test('decide: personal at 92% not near its reset, work over its 5-hour window -> refused, with both reasons', () => {
+test('decide: personal at 98% not near its reset, work over its 5-hour window -> refused, with both reasons', () => {
   const now = T0;
   assert.throws(
-    () => decide([ev('personal', 0.92, now + 2 * D), hard5('work')], { def: 'personal', now }),
-    (e) => /^no account can take a worker: personal is at 92% of its week; it resets \w{3} \d\d:\d\d, beyond the 6-hour use-it-or-lose-it window; work is at 95% of its 5-hour window$/.test(e.message),
+    () => decide([ev('personal', 0.98, now + 2 * D), hard5('work')], { def: 'personal', now }),
+    (e) => /^no account can take a worker: personal is at 98% of its week; it resets \w{3} \d\d:\d\d, beyond the 6-hour use-it-or-lose-it window; work is at 99% of its 5-hour window$/.test(e.message),
   );
 });
 
@@ -113,15 +118,15 @@ test('decide: between two healthy accounts the most room left wins', () => {
   // A hard exclusion is listed with its reason.
   const x = decide([ev('personal', 0.89, now + D), hard5('work')], { def: 'personal', now });
   assert.equal(x.account, 'personal');
-  assert.match(x.reason, /work is at 95% of its 5-hour window/);
+  assert.match(x.reason, /work is at 99% of its 5-hour window/);
 });
 
-test('decide: a pin is honoured at 95% of the week (Devon chose it); hard exclusions still refuse it', () => {
+test('decide: a pin is honoured at 99% of the week (Devon chose it); hard exclusions still refuse it', () => {
   const now = T0;
-  const r = decide([ev('work', 0.95, now + 3 * D)], { def: 'personal', mode: 'work', now });
+  const r = decide([ev('work', 0.99, now + 3 * D)], { def: 'personal', mode: 'work', now });
   assert.equal(r.account, 'work');
-  assert.match(r.reason, /^work: pinned by Devon; 5% of its week left, resets \w{3} \d\d:\d\d$/);
-  assert.throws(() => decide([hard5('work')], { def: 'personal', mode: 'work', now }), /pinned to work, but work is at 95%/);
+  assert.match(r.reason, /^work: pinned by Devon; 1% of its week left, resets \w{3} \d\d:\d\d$/);
+  assert.throws(() => decide([hard5('work')], { def: 'personal', mode: 'work', now }), /pinned to work, but work is at 99%/);
   assert.throws(() => decide([], { def: 'personal', mode: 'work', now }), /which this machine does not have/);
 });
 
@@ -132,13 +137,13 @@ test('decide: stale-unknown falls back to the default; an excluded default, or o
   assert.equal(r.account, 'personal');
   assert.match(r.reason, /^personal \(the default\): work usage unknown for 45 min.*; personal's own usage is unknown too$/);
   // Another account over its week and the default unknown: still the default, saying why.
-  const r2 = decide([{ name: 'personal', hard: false, fresh: false, why: 'usage never seen' }, ev('work', 0.93, now + 3 * D)], { def: 'personal', now });
+  const r2 = decide([{ name: 'personal', hard: false, fresh: false, why: 'usage never seen' }, ev('work', 0.98, now + 3 * D)], { def: 'personal', now });
   assert.equal(r2.account, 'personal');
-  assert.match(r2.reason, /work is at 93% of its week; it resets/);
+  assert.match(r2.reason, /work is at 98% of its week; it resets/);
   // The default excluded: refused with every reason.
-  assert.throws(() => decide([hard5('personal', 0.97), stale], { def: 'personal', now }), /no account can take a worker: personal is at 97%.*work usage unknown/);
+  assert.throws(() => decide([hard5('personal', 0.99), stale], { def: 'personal', now }), /no account can take a worker: personal is at 99%.*work usage unknown/);
   // The default KNOWN to be over its week: not a fallback.
-  assert.throws(() => decide([ev('personal', 0.95, now + 3 * D), stale], { def: 'personal', now }), /no account can take a worker: personal is at 95% of its week; it resets .*beyond the 6-hour.*; work usage unknown/);
+  assert.throws(() => decide([ev('personal', 0.98, now + 3 * D), stale], { def: 'personal', now }), /no account can take a worker: personal is at 98% of its week; it resets .*beyond the 6-hour.*; work usage unknown/);
   // One account: nothing chosen, nothing to explain (no choice to make, so WEEK_MAX does not apply).
   assert.deepEqual(decide([{ name: 'personal', hard: false, fresh: false, why: 'x' }], { def: 'personal' }), { account: 'personal', reason: null });
   assert.deepEqual(decide([ev('personal', 0.95, now + 3 * D)], { def: 'personal', now }), { account: 'personal', reason: null });
@@ -240,11 +245,17 @@ test('book: an unchecked second account is probed even when pinned; mode and fin
   assert.equal(book({ statePath }).b.mode, AUTO);
 });
 
-test('book: the 5-hour window above 90% and a used-up week exclude the account', async () => {
+test('book: the 5-hour window above 97.5% and a used-up week exclude the account', async () => {
   const { b } = book({ probe: () => { throw new Error('not expected'); } });
-  b.note('personal', win(0.5, R_PERSONAL, 0.95));
+  // 96% of the 5-hour window is still usable (FIVE_HOUR_MAX is 97.5%).
+  b.note('personal', win(0.5, R_PERSONAL, 0.96));
+  const ok = await b.evaluate('personal');
+  assert.equal(ok.hard, false);
+  assert.equal(ok.fresh, true);
+  // 98% is refused.
+  b.note('personal', win(0.5, R_PERSONAL, 0.98));
   b.note('work', { ...win(1, R_WORK), seven_day: { utilization: 1, resetsAt: R_WORK, status: 'rejected' } });
-  assert.match((await b.evaluate('personal')).why, /95% of its 5-hour window/);
+  assert.match((await b.evaluate('personal')).why, /98% of its 5-hour window/);
   assert.match((await b.evaluate('work')).why, /used its whole 7-day window/);
   await assert.rejects(b.choose(), /no account can take a worker/);
 });
