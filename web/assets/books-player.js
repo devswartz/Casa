@@ -1,0 +1,451 @@
+/*
+ * Audiobooks: the player. One per page, created once by app.js and kept for
+ * the life of the page, so a book keeps playing while the person moves around
+ * Media (and the rest of casa). It owns two things on <body>:
+ *   #bk-mini    the mini-player bar above the tab bar (shown on Media screens)
+ *   #bk-player  the full player sheet
+ *
+ * A book is a timeline of one or more audio files (docs/books-api.md: an mp3
+ * per chapter for most books, one m4b for a few). Everything here speaks in
+ * BOOK seconds; a track's own time is `book - track.offset_sec`. Two <audio>
+ * elements take turns: while one plays, the next file is loaded into the other
+ * so the hand-over at a file boundary is a swap, not a fetch (near-gapless; see
+ * the limits note at the bottom).
+ *
+ * Progress goes to Audiobookshelf through casa: every 15 s while playing, and
+ * on pause, after a seek, on close and on page hide. time_listened_sec is
+ * wall-clock listening, never the distance seeked. A failed sync is shown in
+ * the player and the bar ("Not saved: <reason>"), never swallowed.
+ */
+import { svg } from './icons.js?v=25';
+import { wireArt } from './media-view.js?v=25';
+import {
+  SPEEDS, chapterAt, chaptersPop, clampSpeed, clock, coverUrl, errorHtml, miniHtml, nextChapterTarget, normSession,
+  playerHtml, prevChapterTarget, sleepPop, sleepText, speedLabel, speedPop, trackAt,
+} from './books-view.js?v=25';
+import { normError } from './movies-view.js?v=25';
+
+const P = '/api/v1/books';
+const SYNC_EVERY_MS = 15_000;
+export const SPEED_KEY = 'casa.books.speed';
+const DEVICE = 'casa-web';      // ABS keeps one open session per person AND device; the native app will send its own
+const BACK = 15, FWD = 30;
+
+export function createBooksPlayer({ api, onChange = () => {} }) {
+  let S = null;                 // the loaded book: { book, sess, tracks, chapters, duration, ti, listened, ... }
+  let speed = clampSpeed(safeGet(SPEED_KEY));
+  let sleep = null;             // { mode: 'min', minutes, until } | { mode: 'chapter', chapter }
+  let visible = false;          // the mini bar is only drawn on Media screens
+  let dragging = false;
+  let timer = 0, ticker = 0, seekSync = 0;
+
+  const els = [mkAudio(), mkAudio()];
+  let ai = 0;                   // which element is live
+  const live = () => els[ai];
+  const spare = () => els[1 - ai];
+  let spareFor = -1;            // the track index the spare element has loaded
+
+  const mini = document.createElement('div');
+  mini.id = 'bk-mini'; mini.className = 'bk-mini'; mini.hidden = true;
+  const sheet = document.createElement('div');
+  sheet.id = 'bk-player'; sheet.className = 'bkp'; sheet.hidden = true;
+  // The two <audio> elements live in the page (hidden) rather than detached, so
+  // the page's own tools and tests can find them; they draw nothing.
+  const holder = document.createElement('div');
+  holder.hidden = true; holder.className = 'bk-audio';
+  holder.append(...els);
+  document.body.append(mini, sheet, holder);
+  wireArt(mini); wireArt(sheet);
+
+  function mkAudio() {
+    const a = new Audio();
+    a.preload = 'auto';
+    a.setAttribute('playsinline', '');
+    a.dataset.books = '1';
+    for (const ev of ['play', 'pause', 'timeupdate', 'ended', 'error', 'waiting', 'playing', 'ratechange', 'loadedmetadata']) {
+      a.addEventListener(ev, (e) => onAudio(a, e));
+    }
+    return a;
+  }
+
+  /* --------------------------------------------------------------- calls -- */
+  async function call(path, body, extra = {}) {
+    let r;
+    try { r = await api(path, { method: 'POST', body: JSON.stringify(body), ...extra }); } catch (e) {
+      if (e.message === 'signed out') throw e;
+      throw { error: 'unreachable', service: 'casa', reason: `Could not reach casa (${e.message}).` };
+    }
+    const j = await r.json().catch(() => null);
+    if (!r.ok) throw normError(r.status, j);
+    return j;
+  }
+
+  /* ------------------------------------------------------------ position -- */
+  const pos = () => {
+    if (!S) return 0;
+    const t = S.tracks[S.ti];
+    return t ? Math.min(S.duration, t.offset_sec + (live().currentTime || 0)) : 0;
+  };
+  const playing = () => Boolean(S && !live().paused);
+
+  function loadTrack(i, within, autoplay) {
+    const t = S.tracks[i];
+    if (!t) return;
+    S.ti = i;
+    let el;
+    const swapped = spareFor === i;
+    if (swapped) { ai = 1 - ai; el = live(); } else { el = live(); el.src = t.url; }
+    spareFor = -1;
+    if (!swapped) { spare().removeAttribute('src'); spare().load(); }
+    el.playbackRate = speed;
+    const go = () => {
+      try { el.currentTime = Math.max(0, within); } catch { /* not seekable yet */ }
+      if (!autoplay) return;
+      el.play().then(() => { if (swapped) { spare().removeAttribute('src'); spare().load(); } }, (e) => {
+        // iOS may refuse to start a second element from the background: fall back to the first one.
+        if (swapped && live() === el) { el.removeAttribute('src'); ai = 1 - ai; live().src = t.url; live().playbackRate = speed; live().play().catch((e2) => fail({ service: 'casa', reason: `The browser would not start playback (${e2.message}). Tap play.` }, true)); return; }
+        fail({ service: 'casa', reason: `The browser would not start playback (${e.message}). Tap play.` }, true);
+      });
+    };
+    if (el.readyState >= 1) go(); else el.addEventListener('loadedmetadata', go, { once: true });
+    if (el.readyState < 1) el.load();
+  }
+
+  function seek(t) {
+    if (!S || !S.tracks.length) return;
+    t = Math.max(0, Math.min(S.duration - 0.25, t));
+    const i = trackAt(S.tracks, t);
+    const within = t - S.tracks[i].offset_sec;
+    if (i === S.ti && live().readyState >= 1) live().currentTime = within;
+    else loadTrack(i, within, playing());
+    clearTimeout(seekSync);
+    seekSync = setTimeout(() => sync('seek'), 1200);
+    paint();
+  }
+
+  /* --------------------------------------------------------- audio events -- */
+  let lastTick = 0;
+  function onAudio(a, e) {
+    if (a !== live() || !S) return;
+    switch (e.type) {
+      case 'timeupdate': {
+        const now = performance.now();
+        if (!a.paused && lastTick) S.listened += Math.min(2, (now - lastTick) / 1000);   // real time, never a seek
+        lastTick = a.paused ? 0 : now;
+        prepareNext();
+        if (sleep?.mode === 'chapter' && chapterAt(S.chapters, pos()) !== sleep.chapter) { sleep = null; pause('sleep'); }
+        paint(); break;
+      }
+      case 'play': case 'playing':
+        lastTick = performance.now(); S.err = null; S.stalled = false; startSync(); paint(); break;
+      case 'pause':
+        lastTick = 0;
+        if (!a.ended) { stopSync(); sync('pause'); }
+        paint(); break;
+      case 'waiting': S.stalled = true; paint(); break;
+      case 'ended':
+        if (S.ti + 1 < S.tracks.length) { loadTrack(S.ti + 1, 0, true); }
+        else { stopSync(); S.ended = true; sync('end'); paint(); }
+        break;
+      case 'ratechange': if (a.playbackRate !== speed) a.playbackRate = speed; break;
+      case 'error': recover(a); break;
+      default: paint();
+    }
+  }
+
+  /** Load the next file into the spare element while this one plays its last 30 s. */
+  function prepareNext() {
+    const n = S.ti + 1;
+    if (n >= S.tracks.length || spareFor === n) return;
+    const t = live();
+    if (t.duration && t.duration - t.currentTime < 30) {
+      spareFor = n;
+      spare().src = S.tracks[n].url;
+      spare().playbackRate = speed;
+      spare().load();
+    }
+  }
+
+  /**
+   * A track failed to load. The signed URLs last 24 h and a 403 looks like any
+   * other media error from here, so open a fresh session once at the same spot;
+   * if that fails too, say so.
+   */
+  async function recover(a) {
+    const code = a.error?.code;
+    if (S.retried) return fail({ service: 'audiobookshelf', reason: `The audio file would not play (media error ${code ?? '?'}). Try again, or check Audiobookshelf.` }, true);
+    S.retried = true;
+    const at = pos();
+    try {
+      const sess = normSession(await call(`${P}/items/${encodeURIComponent(S.book.id)}/play`, { device: DEVICE }));
+      Object.assign(S, { sess, tracks: sess.tracks });
+      loadTrack(trackAt(S.tracks, at), at - S.tracks[trackAt(S.tracks, at)].offset_sec, true);
+    } catch (e) { fail(e, true); }
+  }
+
+  function fail(e, stop) {
+    S.err = e;
+    if (stop) { live().pause(); }
+    paint();
+  }
+
+  /* ----------------------------------------------------------------- sync -- */
+  function startSync() { if (!timer) timer = setInterval(() => sync('tick'), SYNC_EVERY_MS); }
+  function stopSync() { clearInterval(timer); timer = 0; }
+
+  async function sync(why, { keepalive = false } = {}) {
+    if (!S?.sess) return;
+    const body = { session_id: S.sess.session_id, position_sec: Math.round(pos() * 10) / 10, time_listened_sec: Math.round(S.listened) };
+    const took = S.listened;
+    try {
+      await call(`${P}/playback/sync`, body, keepalive ? { keepalive: true } : {});
+      S && (S.listened = Math.max(0, S.listened - took));
+      if (S) { S.syncErr = null; S.savedAt = Date.now(); }
+    } catch (e) { if (S) S.syncErr = e; }
+    paint();
+    return why;
+  }
+
+  async function closeSession(keepalive) {
+    if (!S?.sess) return;
+    const body = { session_id: S.sess.session_id, position_sec: Math.round(pos() * 10) / 10, time_listened_sec: Math.round(S.listened) };
+    try { await call(`${P}/playback/close`, body, keepalive ? { keepalive: true } : {}); } catch { /* the page is going or the book is being replaced */ }
+  }
+
+  addEventListener('pagehide', () => { if (S) { live().pause(); closeSession(true); } });
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden' && S) sync('hidden', { keepalive: true }); });
+  // Anything else starting to play (the Movies & TV player) pauses the book.
+  document.addEventListener('play', (e) => { if (S && e.target instanceof HTMLMediaElement && !e.target.dataset.books) pause('other'); }, true);
+
+  /* ------------------------------------------------------------- controls -- */
+  function play() {
+    if (!S) return;
+    if (S.ended) { S.ended = false; seek(0); }
+    live().playbackRate = speed;
+    live().play().catch((e) => fail({ service: 'casa', reason: `The browser would not start playback (${e.message}).` }));
+  }
+  function pause() { if (S) live().pause(); }
+  const toggle = () => (playing() ? pause() : play());
+
+  function setSpeed(v) {
+    speed = clampSpeed(v);
+    safeSet(SPEED_KEY, String(speed));
+    for (const a of els) a.playbackRate = speed;
+    paint();
+  }
+
+  function setSleep(k) {
+    clearTimeout(sleep?.t);
+    if (k === 'off') sleep = null;
+    else if (k === 'chapter') sleep = S?.chapters.length ? { mode: 'chapter', chapter: chapterAt(S.chapters, pos()) } : null;
+    else {
+      const minutes = Number(k);
+      sleep = { mode: 'min', minutes, until: Date.now() + minutes * 60_000 };
+      sleep.t = setTimeout(() => { sleep = null; pause(); paint(); }, minutes * 60_000);
+    }
+    paint();
+  }
+
+  /* -------------------------------------------------------- media session -- */
+  function mediaSession() {
+    const ms = navigator.mediaSession;
+    if (!ms || !S) return;
+    const art = S.book.cover ? [{ src: new URL(coverUrl(S.book.cover), location.href).href, sizes: '512x512', type: 'image/jpeg' }] : [];
+    const ch = S.chapters[chapterAt(S.chapters, pos())];
+    try {
+      ms.metadata = new MediaMetadata({ title: S.book.title, artist: S.book.author || '', album: ch ? ch.title : (S.book.series || ''), artwork: art });
+    } catch { /* old WebKit */ }
+    const h = {
+      play: () => play(), pause: () => pause(),
+      seekbackward: (d) => seek(pos() - (d?.seekOffset || BACK)),
+      seekforward: (d) => seek(pos() + (d?.seekOffset || FWD)),
+      seekto: (d) => { if (d?.seekTime != null) seek(d.seekTime); },
+      previoustrack: S.chapters.length > 1 ? () => seek(prevChapterTarget(S.chapters, pos())) : null,
+      nexttrack: S.chapters.length > 1 ? () => { const n = nextChapterTarget(S.chapters, pos()); if (n != null) seek(n); } : null,
+    };
+    for (const [k, fn] of Object.entries(h)) { try { ms.setActionHandler(k, fn); } catch { /* unsupported action */ } }
+  }
+  let msChapter = -2;
+  function positionState() {
+    const ms = navigator.mediaSession;
+    if (!ms || !S) return;
+    ms.playbackState = playing() ? 'playing' : 'paused';
+    const c = chapterAt(S.chapters, pos());
+    if (c !== msChapter) { msChapter = c; mediaSession(); }
+    try { if (S.duration > 0) ms.setPositionState({ duration: S.duration, position: Math.min(S.duration, pos()), playbackRate: speed }); } catch { /* bad state */ }
+  }
+
+  /* ---------------------------------------------------------------- paint -- */
+  const $ = (root, r) => root.querySelector(`[data-r="${r}"]`);
+
+  function paint() {
+    if (!S) return;
+    const t = pos();
+    const ci = chapterAt(S.chapters, t);
+    const ch = S.chapters[ci];
+    const on = playing();
+    const problem = S.err ? S.err.reason : S.syncErr ? `Not saved: ${S.syncErr.reason}` : '';
+    // mini
+    mini.hidden = !visible || !sheet.hidden;
+    document.body.classList.toggle('bk-mini-on', !mini.hidden);
+    const mt = mini.querySelector('[data-m="toggle"]');
+    if (mt) { mt.innerHTML = svg(on ? 'pause' : 'play_arrow'); mt.setAttribute('aria-label', on ? 'Pause' : 'Play'); }
+    const ms = $(mini, 'msub');
+    if (ms) { ms.textContent = problem || (ch ? ch.title : S.book.author); ms.classList.toggle('bad', Boolean(problem)); }
+    const mp = $(mini, 'mprog');
+    if (mp) mp.style.setProperty('--p', `${S.duration ? (t / S.duration) * 100 : 0}%`);
+    // full
+    if (!sheet.hidden) {
+      const tg = sheet.querySelector('[data-p="toggle"]');
+      tg.innerHTML = svg(on ? 'pause' : 'play_arrow'); tg.setAttribute('aria-label', on ? 'Pause' : 'Play');
+      tg.classList.toggle('busy', Boolean(S.stalled && on));
+      if (!dragging) { $(sheet, 'seek').value = String(Math.round(t)); $(sheet, 'pos').textContent = clock(t); }
+      $(sheet, 'fill').style.width = `${S.duration ? ((dragging ? Number($(sheet, 'seek').value) : t) / S.duration) * 100 : 0}%`;
+      $(sheet, 'left').textContent = `-${clock((S.duration - t) / speed)}`;
+      $(sheet, 'chleft').textContent = ch && ch.end_sec > t ? `${clock((ch.end_sec - t) / speed)} left in chapter` : '';
+      $(sheet, 'chapter').textContent = ch ? ch.title : '';
+      $(sheet, 'speed').textContent = speedLabel(speed);
+      $(sheet, 'sleep').textContent = sleep ? sleepText(sleep) : 'Sleep';
+      sheet.querySelector('[data-p="sleep"]').classList.toggle('on', Boolean(sleep));
+      sheet.querySelector('[data-p="prevch"]').disabled = S.chapters.length < 2;
+      sheet.querySelector('[data-p="nextch"]').disabled = nextChapterTarget(S.chapters, t) == null;
+      const msg = $(sheet, 'msg');
+      msg.hidden = !problem;
+      if (problem) msg.innerHTML = errorHtml(S.err || { ...S.syncErr, reason: `Progress not saved to Audiobookshelf: ${S.syncErr.reason}` }, { retry: Boolean(S.err) });
+    }
+    positionState();
+    onChange();
+  }
+
+  function drawSheet() {
+    sheet.innerHTML = playerHtml(S.book, S.chapters, S.duration);
+    paint();
+  }
+  function drawMini() { mini.innerHTML = miniHtml(S.book); paint(); }
+
+  /* --------------------------------------------------------------- events -- */
+  sheet.addEventListener('click', (ev) => {
+    const t = ev.target;
+    const p = t.closest('[data-p]')?.dataset.p;
+    const pop = $(sheet, 'pop');
+    if (p === 'collapse') return collapse();
+    if (p === 'toggle') return toggle();
+    if (p === 'back') return seek(pos() - BACK);
+    if (p === 'fwd') return seek(pos() + FWD);
+    if (p === 'prevch') return seek(prevChapterTarget(S.chapters, pos()));
+    if (p === 'nextch') { const n = nextChapterTarget(S.chapters, pos()); if (n != null) seek(n); return; }
+    if (p === 'speed') { pop.innerHTML = speedPop(speed); pop.hidden = false; return; }
+    if (p === 'sleep') { pop.innerHTML = sleepPop(sleep); pop.hidden = false; return; }
+    if (p === 'chapters') { pop.innerHTML = chaptersPop(S.chapters, chapterAt(S.chapters, pos())); pop.hidden = false;
+      pop.querySelector('.on')?.scrollIntoView({ block: 'center' }); return; }
+    if (p === 'pop-close' || t === pop) { pop.hidden = true; return; }
+    const sp = t.closest('[data-speed]'); if (sp) { setSpeed(sp.dataset.speed); pop.innerHTML = speedPop(speed); return; }
+    const sl = t.closest('[data-sleep]'); if (sl) { setSleep(sl.dataset.sleep); pop.hidden = true; return; }
+    const j = t.closest('[data-jump]'); if (j) { seek(S.chapters[Number(j.dataset.jump)].start_sec); pop.hidden = true; if (!playing()) play(); return; }
+    if (t.closest('[data-retry]')) {
+      // No session yet (the play call failed): ask again. Otherwise reload where we were.
+      if (!S.sess) { const b = S.book; S = null; start(b); return; }
+      S.err = null; S.retried = false; seek(pos()); play();
+    }
+  });
+  sheet.addEventListener('input', (ev) => {
+    if (ev.target.dataset.r !== 'seek') return;
+    dragging = true;
+    $(sheet, 'pos').textContent = clock(Number(ev.target.value));
+    paint();
+  });
+  sheet.addEventListener('change', (ev) => {
+    if (ev.target.dataset.r !== 'seek') return;
+    dragging = false;
+    seek(Number(ev.target.value));
+  });
+  mini.addEventListener('click', (ev) => {
+    const m = ev.target.closest('[data-m]')?.dataset.m;
+    if (m === 'toggle') return toggle();
+    if (m === 'back') return seek(pos() - BACK);
+    if (m === 'open') return expand();
+  });
+
+  function expand() {
+    if (!S) return;
+    sheet.hidden = false;
+    document.body.classList.add('bkp-open');
+    drawSheet();
+  }
+  function collapse() {
+    sheet.hidden = true;
+    document.body.classList.remove('bkp-open');
+    paint();
+  }
+
+  /** Every second while something is showing a clock (sleep countdown, position). */
+  function tickOn() { if (!ticker) ticker = setInterval(() => { if (S && (sleep || playing())) paint(); }, 1000); }
+
+  /* ----------------------------------------------------------------- open -- */
+  /**
+   * Start a book. `book` is a normalised Book (books-view.js). The session's
+   * position_sec is ABS's resume point for this person; `at` overrides it
+   * (a chapter tapped on the book page).
+   */
+  async function start(book, { at = null, expand: open = true } = {}) {
+    if (S && S.book.id === book.id) { if (at != null) seek(at); if (!playing()) play(); if (open) expand(); return; }
+    if (S) { live().pause(); stopSync(); await closeSession(false); }
+    S = { book, sess: null, tracks: [], chapters: book.chapters || [], duration: book.duration_sec || 0, ti: 0, listened: 0, err: null, syncErr: null };
+    drawMini();
+    if (open) expand();
+    S.err = null;
+    paintLoading(true);
+    try {
+      const raw = await call(`${P}/items/${encodeURIComponent(book.id)}/play`, { device: DEVICE });
+      const sess = normSession(raw);
+      if (!S || S.book.id !== book.id) return;
+      if (!sess.tracks.length) throw { service: 'audiobookshelf', reason: 'Audiobookshelf returned no audio files for this book.' };
+      Object.assign(S, { sess, tracks: sess.tracks, chapters: sess.chapters.length ? sess.chapters : S.chapters, duration: sess.duration_sec || S.duration });
+      if (!sheet.hidden) drawSheet();
+      const from = at != null ? at : sess.current_sec;
+      const i = trackAt(S.tracks, from);
+      loadTrack(i, from - S.tracks[i].offset_sec, true);
+      msChapter = -2; mediaSession(); tickOn();
+    } catch (e) { if (S) { S.err = e; paint(); } }
+    paintLoading(false);
+  }
+  function paintLoading(on) { sheet.classList.toggle('loading', on); mini.classList.toggle('loading', on); }
+
+  /** Stop and forget the book (saves the position first). */
+  async function stop() {
+    if (!S) return;
+    live().pause(); stopSync(); clearTimeout(sleep?.t); sleep = null;
+    await closeSession(false);
+    for (const a of els) { a.removeAttribute('src'); a.load(); }
+    S = null; mini.hidden = true; collapse(); document.body.classList.remove('bk-mini-on'); onChange();
+  }
+
+  return {
+    start, expand, collapse, stop, play, pause, seek, setSpeed, setSleep,
+    /** Media screens show the bar; others do not (the book keeps playing). */
+    setVisible(v) { visible = v; if (S) paint(); else mini.hidden = true; if (!v) collapse(); },
+    /** What is loaded, for the book page to mark "Now playing" and its chapter. */
+    now: () => (S ? { id: S.book.id, sec: pos(), playing: playing() } : null),
+    isOpen: () => !sheet.hidden,
+    get speed() { return speed; },
+    SPEEDS,
+    _els: els,
+  };
+}
+
+function safeGet(k) { try { return localStorage.getItem(k); } catch { return null; } }
+function safeSet(k, v) { try { localStorage.setItem(k, v); } catch { /* private mode */ } }
+
+/*
+ * Known limits of a web player (the native AVPlayer in the iOS shell is the fix):
+ *   - CasaHub's WKWebView needs the app's `audio` background mode and an
+ *     AVAudioSession .playback category to keep playing with the screen locked;
+ *     without them iOS suspends the page and the audio stops. Safari / a home
+ *     screen web app usually continue.
+ *   - The hand-over between files swaps two pre-loaded <audio> elements: a few
+ *     tens of ms of gap is possible, and in the background iOS may refuse to
+ *     start the second element; the 'ended' handler then reuses the first.
+ *   - Timers (15 s sync, sleep timer) are throttled while the page is hidden,
+ *     so a sleep timer can fire late in the background; the position is still
+ *     synced on pause.
+ */

@@ -167,7 +167,7 @@ their history (the transcode is still stopped, resume still saved). Show
 | `GET /api/v1/movies/discover` | `kind` = `trending` (default) \| `movies` \| `tv` \| `upcoming_movies` \| `upcoming_tv`, `page` | `{ page, total_pages, results: DiscoverTitle[] }` |
 | `GET /api/v1/movies/discover/search` | `q`, `page` | same |
 | `GET /api/v1/movies/discover/:type/:tmdb` | type `movie`\|`tv` | `DiscoverTitle & { runtime_min, genres: string[], seasons?: [{ season, name, episodes, status: "available"\|"partial"\|"requested"\|"not_available" }] }` |
-| `GET /api/v1/movies/requests` | `take` (30) | `{ requests: [{ id, type, tmdb_id, title, requested_at, status: TitleStatus }] }` this person's own |
+| `GET /api/v1/movies/requests` | `take` (30) | `{ requests: [{ id, type, tmdb_id, title, poster /* TMDB w185 URL or null */, requested_at, status: TitleStatus }] }` this person's own |
 | `POST /api/v1/movies/requests` | `{ type: "movie"\|"tv", tmdb_id, seasons?: number[] \| "all" }` (tv default `"all"`) | `{ id, state, status: TitleStatus }`. Filed as the person, so Jellyseerr applies their own approval rules. Audited. |
 
 "Downloading N%" comes from the live Radarr/Sonarr queue when casa has their

@@ -40,7 +40,7 @@ const dt = (i) => ({ type: DNAMES[i][0], tmdb_id: String(900 + i), title: DNAMES
 const poster = (label, hue) => `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 300"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="hsl(${hue} 55% 38%)"/><stop offset="1" stop-color="hsl(${(hue + 50) % 360} 60% 14%)"/></linearGradient></defs><rect width="200" height="300" fill="url(#g)"/><text x="100" y="150" fill="#fff" font-family="sans-serif" font-size="19" font-weight="700" text-anchor="middle">${label.replace(/&/g, '&amp;')}</text></svg>`;
 const MIME = { '.js': 'text/javascript', '.css': 'text/css', '.html': 'text/html', '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.json': 'application/json', '.webmanifest': 'application/json', '.webm': 'video/webm', '.m3u8': 'application/vnd.apple.mpegurl', '.m4s': 'video/iso.segment', '.mp4': 'video/mp4' };
 
-export function startMock(webroot, { media = '/tmp/mv-media', surfaces = ['media', 'apps'] } = {}) {
+export function startMock(webroot, { media = '/tmp/mv-media', surfaces = ['media', 'apps'], extra = null } = {}) {
   const T = { reports: [], plays: [], requests: [], fail: {}, resume: { [hex(1)]: 6 }, state: {} };
   const json = (res, code, body) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(body)); };
   const err = (res, code, error, service, reason) => json(res, code, { error, service, reason });
@@ -61,6 +61,7 @@ export function startMock(webroot, { media = '/tmp/mv-media', surfaces = ['media
       const rg = /bytes=(\d*)-(\d*)/.exec(req.headers.range || '');
       if (rg) { const a = rg[1] ? +rg[1] : 0, b = rg[2] ? Math.min(+rg[2], d.length - 1) : d.length - 1; res.writeHead(206, { 'content-type': type, 'accept-ranges': 'bytes', 'content-range': `bytes ${a}-${b}/${d.length}`, 'content-length': b - a + 1 }); return res.end(d.subarray(a, b + 1)); }
       res.writeHead(200, { 'content-type': type, 'accept-ranges': 'bytes', 'content-length': d.length }); return res.end(d); } catch { res.writeHead(404); return res.end(); } }
+    if (extra && await extra({ req, res, u, p, B, T, json, err })) return;   // tools/media-render adds Audiobooks here
     const m = p.match(/^\/api\/v1\/movies\/(.*)$/);
     if (m) {
       const r = m[1];
@@ -96,8 +97,8 @@ export function startMock(webroot, { media = '/tmp/mv-media', surfaces = ['media
       const t = r.match(/^discover\/(movie|tv)\/(\d+)$/);
       if (t) { const i = +t[2] - 900; const d = dt(i); return json(res, 200, { ...d, runtime_min: 126, genres: ['Drama', 'Thriller'],
         ...(d.type === 'tv' ? { seasons: [1, 2, 3].map((n) => ({ season: n, name: `Season ${n}`, episodes: 10, status: n === 1 && d.status.state === 'available' ? 'available' : 'not_available' })) } : {}), status: T.state['t' + i] || d.status }); }
-      if (r === 'requests' && req.method === 'GET') return json(res, 200, { requests: [{ id: 1, type: 'tv', tmdb_id: '902', title: 'Andor', requested_at: '2026-12-01T10:00:00Z', status: ST.downloading },
-        { id: 2, type: 'movie', tmdb_id: '903', title: 'Anora', requested_at: '2026-11-28T10:00:00Z', status: ST.requested }, { id: 3, type: 'movie', tmdb_id: '901', title: 'Dune: Part Two', requested_at: '2026-11-20T10:00:00Z', status: ST.available(hex(6)) }] });
+      if (r === 'requests' && req.method === 'GET') return json(res, 200, { requests: [{ id: 1, type: 'tv', tmdb_id: '902', title: 'Andor', poster: '/tmdb/2.svg', requested_at: '2026-12-01T10:00:00Z', status: ST.downloading },
+        { id: 2, type: 'movie', tmdb_id: '903', title: 'Anora', poster: '/tmdb/3.svg', requested_at: '2026-11-28T10:00:00Z', status: ST.requested }, { id: 3, type: 'movie', tmdb_id: '901', title: 'Dune: Part Two', poster: null, requested_at: '2026-11-20T10:00:00Z', status: ST.available(hex(6)) }] });
       if (r === 'requests' && req.method === 'POST') { T.requests.push(B); const i = +B.tmdb_id - 900; T.state['t' + i] = { ...ST.requested, request: { id: 9, state: 'approved', by: 'Devon', mine: true } };
         return json(res, 200, { id: 9, state: 'approved', status: T.state['t' + i] }); }
       return err(res, 404, 'not_found', 'casa', 'no such movies route');

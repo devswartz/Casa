@@ -20,7 +20,7 @@ const text = () => page.locator('#view-movies').innerText();
 
 await page.goto(T.url + '/#movies'); await page.waitForSelector('#view-movies .mv-rail', { timeout: 8000 }); await page.waitForTimeout(600);
 check('home shows Continue watching, Next up, Latest, libraries', /Continue watching/i.test(await text()) && /Next up/i.test(await text()) && /Latest/i.test(await text()) && /TV Shows/.test(await text()));
-check('More tab is lit and links Movies & TV', await page.locator('#tabs .sel').innerText().then((t) => /More/.test(t)));
+check('Media tab is lit (Movies & TV moved from More to Media)', await page.locator('#tabs .sel').innerText().then((t) => /Media/.test(t)));
 await shot('01-home');
 
 await go('movies/lib/' + '0'.repeat(30) + '5a'); await page.waitForSelector('.mv-grid'); await page.waitForTimeout(400);

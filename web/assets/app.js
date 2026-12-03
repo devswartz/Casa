@@ -15,6 +15,9 @@ import { moneyCategoryHtml, moneyHtml, moneyLockedHtml } from './money-view.js?v
 import { appDetailHtml, appsHtml } from './apps-view.js?v=25';
 import { detailHtml } from './thing-view.js?v=25';
 import { createMoviesTab } from './movies-tab.js?v=25';
+import { createBooksTab } from './books-tab.js?v=25';
+import { createBooksPlayer } from './books-player.js?v=25';
+import { SECTION_KEY, pickSection, sectionOf, switcherHtml } from './media-view.js?v=25';
 import { createMapTab, standDownIfRevoked } from './map-view.js?v=25';
 import {
   ago, askHtml, attachVerdict, composerHtml, composerModel, isHeic, MAX_IMAGES, extComposer, extHeadHtml, extViewState, latestTodos, listHtml, logHtml, machineName, md, mergeSessions, wakeButtonHtml, wakeResultHtml,
@@ -1374,6 +1377,33 @@ async function renderMoney(sub) {
 // Movies & TV (docs/movies-tv-api.md). Gated on the `media` surface; its screens and
 // player live in movies-tab.js, movies-view.js and movies-player.js.
 const MOVIES = createMoviesTab({ $, api });
+
+/* ----------------------------------------------------------------- media */
+// The Media tab (Devon, 2026-12-03): Audiobooks (#books…) and Movies & TV
+// (#movies…) behind one tab, with an always-visible switch between them at the
+// top. `#media` opens whichever this device used last; Audiobooks until then.
+// The audiobook player outlives every screen: it is made once, here, and keeps
+// playing when the person leaves Media (its bar shows only on Media screens).
+const BOOKS_PLAYER = createBooksPlayer({ api, onChange: () => BOOKS.playerChanged() });
+const BOOKS = createBooksTab({ $, api, player: BOOKS_PLAYER });
+const mediaSection = () => { try { return pickSection(localStorage.getItem(SECTION_KEY)); } catch { return 'books'; } };
+function mediaChrome(view) {
+  const sec = sectionOf(view);
+  let bar = $('media-switch');
+  if (!bar) {
+    bar = document.createElement('div');
+    bar.id = 'media-switch';
+    bar.className = 'md-bar';
+    $('app').append(bar);
+  }
+  bar.hidden = !sec;
+  document.body.classList.toggle('md-on', Boolean(sec));
+  if (sec) {
+    bar.innerHTML = switcherHtml(sec);
+    try { localStorage.setItem(SECTION_KEY, sec); } catch { /* private mode */ }
+  }
+  BOOKS_PLAYER.setVisible(Boolean(sec));
+}
 
 /* ------------------------------------------------------------------ apps */
 /*
@@ -3074,11 +3104,14 @@ async function renderHandoffDoc(hid) {
 // tabs). More is the old Apps page with their entries on top; its route is
 // still `apps`, so app deep links (#apps/<key>) are unchanged, and #cameras and
 // #money are still routes of their own: they light the More tab.
-const TABS = [['home', 'Home', 'home'], ['map', 'Map', 'place'], ['lab', 'Lab', 'monitoring'],
+// Media (Devon, 2026-12-03) is a tab of its own, holding Audiobooks and Movies
+// & TV; its routes are #books… and #movies…, which both light it, and #media
+// opens the section this device used last.
+const TABS = [['home', 'Home', 'home'], ['map', 'Map', 'place'], ['media', 'Media', 'headphones'], ['lab', 'Lab', 'monitoring'],
               ['apps', 'More', 'grid_view'], ['claude', 'Claude', 'terminal']];
-const UNDER_MORE = new Set(['apps', 'cameras', 'money', 'movies']);
+const UNDER_MORE = new Set(['apps', 'cameras', 'money']);
+const UNDER_MEDIA = new Set(['media', 'books', 'movies']);
 const MORE_LINKS = [['cameras', 'Cameras', 'videocam', 'cameras', 'Live, clips and timeline'],
-                    ['movies', 'Movies & TV', 'movie', 'media', 'Library, discover and requests'],
                     ['money', 'Money', 'account_balance_wallet', 'finance', 'Balances and spending']];
 
 function renderTabs() {
@@ -3087,12 +3120,13 @@ function renderTabs() {
     // 'map' the tab key, 'people' the surface — see the MAP block above.
     || (k === 'map' && allowed.has('people') && !MAP.denied())
     || (k === 'lab' && allowed.has('metrics'))
+    || (k === 'media' && allowed.has('media'))
     || (k === 'apps' && (allowed.has('apps') || MORE_LINKS.some(([, , , surf]) => allowed.has(surf))))
     // The surface AND a 200 from the API: absent (404) on an instance with no
     // runners, which is every instance but the house's own.
     || (k === 'claude' && allowed.has('claude') && CL.available === true));
   $('tabs').innerHTML = show.map(([k, label, ic]) =>
-    `<button class="${k === S.view || (k === 'apps' && UNDER_MORE.has(S.view)) ? 'sel' : ''}" data-view="${k}" type="button">${svg(ic)}<span>${label}</span>${k === 'claude' ? tabBadgeHtml(needsCount(CL.ov)) : ''}</button>`).join('');
+    `<button class="${k === S.view || (k === 'apps' && UNDER_MORE.has(S.view)) || (k === 'media' && UNDER_MEDIA.has(S.view)) ? 'sel' : ''}" data-view="${k}" type="button">${svg(ic)}<span>${label}</span>${k === 'claude' ? tabBadgeHtml(needsCount(CL.ov)) : ''}</button>`).join('');
   $('tabs').onclick = (ev) => {
     const b = ev.target.closest('[data-view]');
     if (b) show_(b.dataset.view);   // always the tab's root, never its last detail
@@ -3102,6 +3136,8 @@ function renderTabs() {
 function show_(route, push = true) {
   // A route is `tab` or `tab/detail` — Lab's panels are real history entries so
   // the phone's back gesture leaves a detail page the way you would expect.
+  // #media is not a screen: it is whichever section this device used last.
+  if (String(route).split('/')[0] === 'media') { route = mediaSection(); push = true; }
   const [view, sub] = String(route).split('/');
   S.route = route;
   S.view = view;
@@ -3119,6 +3155,7 @@ function show_(route, push = true) {
   else if (view === 'cameras') renderCameras(sub || null);
   else if (view === 'money') renderMoney(sub || null);
   else if (view === 'movies') MOVIES.show(route);
+  else if (view === 'books') BOOKS.show(route);
   else if (view === 'apps') renderApps(sub || null);
   else if (view === 'map') MAP.show(sub || null);
   else if (view === 'claude') renderClaude(route);
@@ -3126,6 +3163,8 @@ function show_(route, push = true) {
   if (view !== 'cameras') { clearInterval(CAM.timer); closePlayer(); closeLive(); }
   if (view !== 'apps') clearInterval(APPS.timer);
   if (view !== 'movies') { MOVIES.closePlayer(); MOVIES.hide(); }
+  if (view !== 'books') BOOKS.hide();
+  mediaChrome(view);
   if (view !== 'map') MAP.hide();
 }
 

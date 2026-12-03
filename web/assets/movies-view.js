@@ -15,6 +15,16 @@
 import { esc } from './parts.js?v=25';
 import { svg } from './icons.js?v=25';
 
+/**
+ * What goes inside an .mv-art box: a placeholder (glyph + title) underneath and
+ * the lazy picture on top. A picture that fails is removed by media-view.js's
+ * wireArt(), uncovering the placeholder; the box's aspect ratio never changes.
+ */
+export function pic(url, label = '', { glyph = 'movie', eager = false } = {}) {
+  return `<span class="md-ph" aria-hidden="true">${svg(glyph)}${label ? `<em>${esc(label)}</em>` : ''}</span>${url
+    ? `<img ${eager ? '' : 'loading="lazy" '}decoding="async" alt="" src="${esc(url)}" data-art="1">` : ''}`;
+}
+
 /* ------------------------------------------------------------- helpers -- */
 
 /** A signed image path with a width. TMDB https URLs (Discover) pass through. */
@@ -50,7 +60,7 @@ export const resumable = (it) => Boolean(it && it.position_sec > 0 && !it.played
 
 /* -------------------------------------------------------------- errors -- */
 
-const SERVICE = { jellyfin: 'Jellyfin', jellyseerr: 'Jellyseerr', radarr: 'Radarr', sonarr: 'Sonarr', casa: 'Casa' };
+const SERVICE = { audiobookshelf: 'Audiobookshelf', jellyfin: 'Jellyfin', jellyseerr: 'Jellyseerr', radarr: 'Radarr', sonarr: 'Sonarr', casa: 'Casa' };
 
 /**
  * Normalise anything thrown into {error, service, reason}. The server's own
@@ -114,7 +124,7 @@ export function posterCard(it, { badge = '' } = {}) {
   const p = it.images?.poster;
   const tag = epTag(it);
   return `<a class="mv-card" href="#movies/item/${esc(it.id)}">
-    <span class="mv-art">${p ? `<img loading="lazy" alt="" src="${esc(img(p, 320))}">` : `<em>${esc(it.name)}</em>`}
+    <span class="mv-art">${pic(p ? img(p, 320) : '', it.series_name || it.name, { glyph: it.type === 'Series' || it.type === 'Episode' ? 'tv' : 'movie' })}
       ${it.played ? `<s class="mv-seen">${svg('check')}</s>` : ''}
       ${it.unplayed_count ? `<s class="mv-count">${it.unplayed_count}</s>` : ''}
       ${badge}${progressBar(it)}</span>
@@ -128,7 +138,7 @@ export function wideCard(it) {
   const t = it.images?.thumb || it.images?.backdrop || it.images?.poster;
   const left = it.position_sec && it.runtime_sec ? runtime(it.runtime_sec - it.position_sec) : '';
   return `<a class="mv-card wide" href="#movies/item/${esc(it.id)}">
-    <span class="mv-art">${t ? `<img loading="lazy" alt="" src="${esc(img(t, 480))}">` : `<em>${esc(it.name)}</em>`}
+    <span class="mv-art">${pic(t ? img(t, 480) : '', it.series_name || it.name, { glyph: it.type === 'Episode' ? 'tv' : 'movie' })}
       <s class="mv-play">${svg('play_arrow')}</s>${progressBar(it)}</span>
     <b>${esc(it.series_name || it.name)}</b>
     <small>${esc([epTag(it), it.type === 'Episode' ? it.name : '', left ? `${left} left` : ''].filter(Boolean).join(' · '))}</small>
@@ -138,7 +148,7 @@ export function wideCard(it) {
 /** A Discover card: TMDB poster, status chip. */
 export function discoverCard(t) {
   return `<a class="mv-card" href="#movies/title/${esc(t.type)}/${esc(t.tmdb_id)}">
-    <span class="mv-art">${t.poster ? `<img loading="lazy" alt="" src="${esc(t.poster)}">` : `<em>${esc(t.title)}</em>`}
+    <span class="mv-art">${pic(t.poster, t.title, { glyph: t.type === 'tv' ? 'tv' : 'movie' })}
       ${statusChip(t.status, { cls: 'corner' })}</span>
     <b>${esc(t.title)}</b><small>${esc([t.type === 'tv' ? 'Show' : 'Movie', t.year].filter(Boolean).join(' · '))}</small>
   </a>`;
@@ -221,7 +231,7 @@ export const backBar = (label = 'Back') => `<header class="mv-top"><button type=
 
 export function libraryHomeHtml(h) {
   const libs = h.libraries.length ? `<section class="mv-sec"><h3>Libraries</h3><div class="mv-libs">${h.libraries.map((l) =>
-    `<a href="#movies/lib/${esc(l.id)}"><span>${esc(l.name)}</span>${svg('chevron_right')}</a>`).join('')}</div></section>` : '';
+    `<a href="#movies/lib/${esc(l.id)}"><span class="mv-art lthumb">${pic(l.images?.thumb || l.images?.backdrop || l.images?.poster ? img(l.images.thumb || l.images.backdrop || l.images.poster, 160) : '', '', { glyph: l.kind === 'tvshows' ? 'tv' : 'movie' })}</span><span class="lname">${esc(l.name)}</span>${svg('chevron_right')}</a>`).join('')}</div></section>` : '';
   const any = h.resume.length || h.next_up.length || h.latest.length;
   return libs
     + rail('Continue watching', h.resume.map(wideCard))
@@ -254,7 +264,7 @@ function hero(backdrop, poster, title, meta, extra = '') {
   return `<section class="mv-hero">
     ${backdrop ? `<div class="mv-bg" style="background-image:url('${esc(backdrop)}')"></div>` : ''}
     <div class="mv-hrow">
-      <span class="mv-art tall">${poster ? `<img alt="" src="${esc(poster)}">` : ''}</span>
+      <span class="mv-art tall">${pic(poster, title, { eager: true })}</span>
       <div class="mv-htxt"><h2>${esc(title)}</h2><p class="mv-meta">${meta}</p>${extra}</div>
     </div></section>`;
 }
@@ -295,7 +305,7 @@ export function itemHtml(d, sel = {}) {
 export function episodeRow(e) {
   const t = e.images?.thumb;
   return `<button type="button" class="mv-ep" data-ep="${esc(e.id)}">
-    <span class="mv-art">${t ? `<img loading="lazy" alt="" src="${esc(img(t, 320))}">` : ''}
+    <span class="mv-art">${pic(t ? img(t, 320) : '', '', { glyph: 'tv' })}
       <s class="mv-play">${svg('play_arrow')}</s>${progressBar(e)}</span>
     <span class="mv-et"><b>${e.episode != null ? `${e.episode}. ` : ''}${esc(e.name)}</b>
       <small>${esc(dot([runtime(e.runtime_sec), e.played ? 'Watched' : '', resumable(e) ? `Resume ${clock(e.position_sec)}` : '']))}</small>
@@ -348,6 +358,7 @@ export function requestBody(d, pick) {
 export function requestsHtml(list) {
   if (!list.length) return emptyHtml('You have not requested anything yet. Find something in Discover.');
   return `<ul class="mv-reqs">${list.map((r) => `<li><a href="#movies/title/${esc(r.type)}/${esc(r.tmdb_id)}">
-    <span><b>${esc(r.title)}</b><small>${esc(dot([r.type === 'tv' ? 'Show' : 'Movie', r.requested_at ? new Date(r.requested_at).toLocaleDateString([], { month: 'short', day: 'numeric' }) : '']))}</small></span>
+    <span class="mv-art rthumb">${pic(r.poster, '', { glyph: r.type === 'tv' ? 'tv' : 'movie' })}</span>
+    <span class="rtxt"><b>${esc(r.title)}</b><small>${esc(dot([r.type === 'tv' ? 'Show' : 'Movie', r.requested_at ? new Date(r.requested_at).toLocaleDateString([], { month: 'short', day: 'numeric' }) : '']))}</small></span>
     ${statusChip(r.status)}</a></li>`).join('')}</ul>`;
 }

@@ -1027,21 +1027,24 @@ export class Media {
   }
 
   /** The person's own requests, newest first, with live status. */
-  async myRequests(user: string, take = 30): Promise<Array<{ id: number; type: 'movie' | 'tv'; tmdb_id: number; title: string | null; requested_at: string | null; status: TitleStatus }>> {
+  async myRequests(user: string, take = 30): Promise<Array<{ id: number; type: 'movie' | 'tv'; tmdb_id: number; title: string | null; poster: string | null; requested_at: string | null; status: TitleStatus }>> {
     const me = await this.seerrUser(user);
     const [d, queue] = await Promise.all([
       this.seerr<{ results: Array<{ id: number; type: 'movie' | 'tv'; status: number; createdAt?: string; media: SeerrMediaInfo & { tmdbId: number } }> }>(user, `/request?take=${take}&sort=added&requestedBy=${me}`),
       this.queue(),
     ]);
     const rows = d.results ?? [];
-    // Request rows carry no title; fetch them in parallel, a failure becomes null.
+    // Request rows carry no title or poster; fetch them in parallel, a failure becomes null.
     const titles = await Promise.all(rows.map((r) =>
-      this.seerr<{ title?: string; name?: string }>(user, `/${r.type}/${r.media.tmdbId}`).then((t) => t.title ?? t.name ?? null).catch(() => null)));
+      this.seerr<{ title?: string; name?: string; posterPath?: string | null }>(user, `/${r.type}/${r.media.tmdbId}`)
+        .then((t) => ({ title: t.title ?? t.name ?? null, poster: t.posterPath ? `${TMDB_IMG}/w185${t.posterPath}` : null }))
+        .catch(() => null)));
     return rows.map((r, i) => ({
       id: r.id,
       type: r.type,
       tmdb_id: r.media.tmdbId,
-      title: titles[i] ?? null,
+      title: titles[i]?.title ?? null,
+      poster: titles[i]?.poster ?? null,
       requested_at: r.createdAt ?? null,
       status: titleStatus(r.type, r.media.tmdbId, { ...r.media, requests: [{ id: r.id, status: r.status, requestedBy: { id: me }, createdAt: r.createdAt }] }, queue, me),
     }));
