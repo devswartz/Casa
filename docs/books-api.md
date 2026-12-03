@@ -1,0 +1,152 @@
+# Audiobooks — server API contract
+
+Backend for the Audiobooks section. casa proxies **Audiobookshelf** (ABS 2.36,
+CT102 `:13378`) server-side; the ABS credential never reaches the phone.
+Code: `src/books.ts` (ABS client, shaping), `src/books-routes.ts` (routes).
+Tests: `test/books.test.mjs` (mocked ABS).
+
+## Conventions
+
+- Every route except the two signed `/api/v1/s/books/…` routes needs a casa
+  session and the **`media` surface** (the same gate as Movies & TV). A refused
+  surface is `404 {error:"not_found"}`.
+- **Strictly per person.** Each casa person has their own ABS API key
+  (`CASA_ABS_KEYS`); an ABS key acts as exactly one ABS user, so progress,
+  Continue Listening and sessions are that person's own. A person with no key
+  gets an error on every route except `/status` — never another person's
+  library or progress, no fallback.
+- **Errors are never empty lists.** Any failure is
+  `{ "error": code, "service": "audiobookshelf"|"casa", "reason": "human sentence" }`:
+
+  | HTTP | error | meaning |
+  |---|---|---|
+  | 400 | `bad_request` | bad id / missing field (checked before any upstream call) |
+  | 403 | `not_configured` | this person has no ABS key: reason `no Audiobookshelf key for <person>` |
+  | 404 | `not_found` | ABS has no such item / session (or the session is not this person's) |
+  | 502 | `upstream_unreachable` | connection refused / timeout (reason says which) |
+  | 502 | `upstream_error` | ABS answered non-2xx, refused the key, or wanted to transcode |
+  | 503 | `not_configured` | `CASA_ABS_URL` is empty |
+
+  Show `reason` to the person.
+- Times are seconds (`*_sec`). `fraction` is 0..1.
+- Only the **Audiobooks** library is listed (`CASA_ABS_LIBRARY`, default the
+  library named "Audiobooks"); the Ebooks library is excluded.
+
+## Shapes
+
+```ts
+Progress = { position_sec: number, finished: boolean, fraction: number }
+  // always present; a book never started is { position_sec: 0, finished: false, fraction: 0 }
+
+Series = { name: string, sequence: string|null }
+
+Book = {                       // list rows (home, items)
+  id, title, subtitle: string|null, author: string|null, narrator: string|null,
+  series: Series|null, duration_sec: number, cover_url: string|null,
+  added_at: number /* ms epoch */, progress: Progress
+}
+
+BookDetail = Book & {
+  description: string|null,      // plain text
+  chapters: Chapter[],
+  tracks: [{ index, title, start_sec, duration_sec }]
+}
+
+Chapter = { index, title, start_sec, end_sec }
+  // From ABS when it has chapters (m4b, metadata.json). Otherwise synthesized:
+  // one chapter per audio file (mp3-per-chapter books), titled from the file.
+
+cover_url
+  // same-origin signed path /api/v1/s/books/img/<id>/<w>?exp=&sig=
+  // Book rows: w=320 (grid thumbnail, ~10-20 KB JPEG). BookDetail: w=800.
+  // The width is signed into the path: use the URL as given, never edit it.
+  // Stable for a UTC day, served `cache-control: private, max-age=86400, immutable`.
+  // null when ABS has no cover for the book (draw a placeholder).
+```
+
+## Library
+
+| Method & path | Query / body | Response |
+|---|---|---|
+| `GET /api/v1/books/status` | | `{ audiobookshelf: bool /* URL configured */, mapped: bool /* this person has a key */, user: string\|null /* ABS username the key acts as */, library: { id, name }\|null, reason? }` (never errors; `reason` says what is wrong) |
+| `GET /api/v1/books/home` | | `{ continue_listening: Book[], recent: Book[], series: [{ name, books: Book[] /* by sequence */, cover_url }] }` |
+| `GET /api/v1/books/items` | `start` (0), `limit` (50, max 200), `sort` = `title` (default) \| `author` \| `added` \| `recent`, `q` | `{ total, start, items: Book[] }` |
+| `GET /api/v1/books/items/:id` | | `BookDetail` |
+| `GET /api/v1/s/books/img/:id/:w` | `exp`, `sig` | JPEG bytes. Use `cover_url`; never build it. |
+
+- `continue_listening`: this person's own ABS progress, started and not
+  finished (and not hidden from Continue Listening in ABS), most recently
+  listened first.
+- `recent`: newest additions first (20).
+- `sort=recent`: most recently listened by this person first, then the rest by title.
+- `q`: case-insensitive match on title, subtitle, author, narrator and series.
+  `total` counts the matches.
+
+## Playback
+
+### `POST /api/v1/books/items/:id/play`
+
+Body (optional): `{ "device": "iphone" }` — a short label for this client
+(letters, digits, `-`, max 32). ABS closes any session already open for the
+same person **and device**, so the web UI and the phone app should send
+different values. Default `web`.
+
+Opens an ABS play session (direct play: mp3/m4b/aac are all sent as they are,
+no transcode). Audited.
+
+```ts
+PlaySession = {
+  session_id: string,            // ABS session id; use for sync/close
+  position_sec: number,          // where to start: this person's ABS resume point (0 if finished)
+  duration_sec: number,
+  tracks: [{ index, title, start_sec, duration_sec, url, mime }],
+  chapters: Chapter[]
+}
+```
+
+- `tracks` are the audio files in order; `start_sec` is the track's offset in
+  the book. Book position = `track.start_sec + time within the track`. One
+  track for m4b books, one per chapter for most mp3 books.
+- `url` is a same-origin signed path through casa:
+  `/api/v1/s/books/audio/<person>/<id>/<file>?exp=&sig=`. It needs no cookie
+  or bearer, so `<audio>` and AVPlayer can load it directly (prefix the casa
+  origin for AVPlayer). casa passes `Range` through and answers `206` with
+  `Accept-Ranges: bytes`, `Content-Range` and the exact `Content-Length`
+  (`200` for an unranged request, `416` past the end), so seeking works on any
+  network. Valid **24 hours**; a `403` means call `play` again.
+- `mime` is the file's type (`audio/mpeg`, `audio/mp4`, …).
+
+### `POST /api/v1/books/playback/sync`
+
+```json
+{ "session_id": "…", "position_sec": 1234.5, "time_listened_sec": 15 }
+```
+
+Saves the position into ABS (`/api/session/:id/sync`): this person's progress,
+resume on every device, ABS listening stats. `position_sec` is the book
+position; `time_listened_sec` is real listening time since the last sync (not
+the distance seeked). Send every ~15-30 s while playing and on pause.
+ABS marks the book finished itself near the end. Response `{ ok: true }`.
+
+### `POST /api/v1/books/playback/close`
+
+```json
+{ "session_id": "…", "position_sec": 1234.5, "time_listened_sec": 3 }
+```
+
+Final sync and close (`/api/session/:id/close`). Send on stop / page hide.
+Omit `position_sec` to close **without** saving a position. Response `{ ok: true }`.
+
+A session id belongs to the person who opened it; another person's id is
+`404 not_found`.
+
+## Configuration (casa `.env`)
+
+```
+CASA_ABS_URL=http://192.168.12.150:13378
+CASA_ABS_KEYS=devon:<ABS API key>,vida:<ABS API key>   # secrets
+CASA_ABS_LIBRARY=                                       # optional library id
+```
+
+ABS API keys: ABS → Settings → API Keys, one per person, each acting as that
+person's ABS user.
