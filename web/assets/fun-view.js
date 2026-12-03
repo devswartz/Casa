@@ -73,7 +73,8 @@ export function funCardHtml(p) {
   if (p.can_status) btns.push(`<button class="map-pill quiet" data-fun-open="status" type="button">${own ? 'Change status' : 'Set a status'}</button>`);
   if (own && p.can_clear_status) btns.push(`<button class="map-pill quiet" data-fun-clear="${esc(p.key)}" type="button">Clear status</button>`);
   if (!s && !btns.length && !(p.fun.streaks || []).length) return '';
-  return `<div class="fun-card">${s ? `<p class="fun-cardst${s.auto ? ' auto' : ''}">${esc(statusWords(s))}${own && own.until_ms ? `<s>until ${esc(untilWord(own.until_ms))}</s>` : ''}</p>` : ''}
+  return `<div class="fun-card">${s ? `<p class="fun-cardst${s.auto ? ' auto' : ''}">${esc(statusWords(s))}${!s.auto && own && own.until_ms ? `<s>until ${esc(untilWord(own.until_ms))}</s>` : ''}</p>` : ''}
+    ${s && s.auto && own ? `<p class="fun-cardst">${esc(statusWords(own))}</p>` : ''}
     ${streaksHtml(p)}${btns.length ? `<span class="fun-btns">${btns.join('')}</span>` : ''}</div>`;
 }
 

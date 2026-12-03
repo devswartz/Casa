@@ -22,7 +22,6 @@
 .fun-streaks li{display:inline-flex;gap:6px;align-items:center;padding:4px 10px;border-radius:999px;font-size:12.5px;font-weight:600;
   background:hsl(45 90% 60% / .16);color:var(--ink)}
 .fun-btns{display:flex;flex-wrap:wrap;gap:8px}
-.fun-btns .map-pill{min-height:44px}
 
 /* --- marker moods ------------------------------------------------------- */
 .people-mk.fun-drive{animation:fun-drive 1.1s ease-in-out infinite}
@@ -63,15 +62,15 @@
 .fun-presets{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 12px}
 .fun-preset{min-height:44px;padding:0 12px;border-radius:999px;border:0;font:inherit;font-size:13.5px;font-weight:600;color:var(--ink);cursor:pointer;
   background:rgba(255,255,255,.06);box-shadow:inset 0 0 0 .75px rgba(255,255,255,.14)}
-.fun-form{display:grid;grid-template-columns:5.5em 1fr;gap:10px 12px;align-items:end}
+.palerts .fun-form{display:grid;grid-template-columns:5.5em 1fr;gap:10px 12px;align-items:end}
 .fun-form label{display:flex;flex-direction:column;gap:4px;font-size:12px;min-width:0}
 .fun-form input,.fun-form select{min-height:44px;width:100%;box-sizing:border-box;padding:0 10px;border-radius:10px;font:inherit;font-size:15px;color:var(--ink);
   background:rgba(255,255,255,.06);border:0;box-shadow:inset 0 0 0 .75px rgba(255,255,255,.14)}
 .fun-emo input{text-align:center;font-size:20px}
 .fun-for{grid-column:1 / -1}
-.fun-formbtns{grid-column:1 / -1;display:flex;gap:10px}
-.fun-formbtns .cnew{min-height:44px;flex:1}
-.fun-formbtns .cnew.quiet{flex:0 0 auto;background:rgba(255,255,255,.08)}
+.fun-formbtns{grid-column:1 / -1;display:flex;gap:10px;min-width:0}
+.palerts .fun-formbtns .cnew{min-height:44px;height:44px;margin:0;flex:1 1 0;min-width:0;width:auto;white-space:nowrap}
+.palerts .fun-formbtns .cnew.quiet{flex:0 0 7em;background:rgba(255,255,255,.08);color:var(--ink);box-shadow:inset 0 0 0 .75px rgba(255,255,255,.14)}
 .palerts .fun-tog{cursor:pointer;justify-content:space-between}
 .palerts .fun-tog .pa-name{white-space:normal;display:flex;flex-direction:column;gap:2px}
 .palerts .fun-tog .pa-name s{text-decoration:none;font-size:12px;font-weight:500;opacity:.65}

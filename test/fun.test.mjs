@@ -156,6 +156,8 @@ test('badges: every glyph a badge can draw exists in the icon set', async () => 
   const { ICONS } = await import('../web/assets/icons.js');
   const { placeGlyph } = await import('../web/assets/places.js');
   for (const b of F.BADGE_KINDS) assert.ok(ICONS[V.badgeGlyph({ icon: null, badge: b }, placeGlyph)], b);
+  assert.ok(ICONS.celebration, 'the Map → Fun button glyph');
+  assert.match(MV.mapShellHtml(), /data-map-fun/);
 });
 
 // -------------------------------------------------------------- aggregation --

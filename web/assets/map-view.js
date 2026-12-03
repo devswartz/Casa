@@ -957,7 +957,7 @@ export function mapShellHtml() {
       <button class="people-mapbtn" data-map-alerts="1" type="button"
         aria-label="Place alerts">${svg('notifications')}</button>
       <button class="people-mapbtn" data-map-fun="1" type="button"
-        aria-label="Fun: status, streaks and week in review">${svg('auto_awesome')}</button>
+        aria-label="Fun: status, streaks and week in review">${svg('celebration')}</button>
       <button class="people-mapbtn" data-map-history="1" type="button"
         aria-label="History">${svg('replay')}</button>
       <button id="map-layer" class="people-mapbtn" data-map-layer="1" type="button"
