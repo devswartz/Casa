@@ -23,6 +23,7 @@ import { AccountBook } from './accounts.mjs';
 import { overageOf, windowsOf } from './normalize.mjs';
 import { EXIT_UPDATED, UpdateRefused } from './update.mjs';
 import { sendWake } from './wake.mjs';
+import { AutoResume, CONTINUE_TEXT } from './autoresume.mjs';
 
 /**
  * Feature flags this runner speaks beyond protocol v1 (sent in hello).
@@ -52,8 +53,15 @@ import { sendWake } from './wake.mjs';
  * `browse1`: op `list_dirs {path?}` names the sub-folders of one folder under
  * the user's home (or a configured projectRoot), for the New project folder
  * picker (src/browse.mjs).
+ *
+ * `resume1`: a session whose turn ended on the usage limit is resumed by
+ * itself after the reset (src/autoresume.mjs); its stream carries
+ * `autoresume` events, and op `autoresume_cancel {sid}` turns it off.
  */
-export const RUNNER_FEATURES = Object.freeze(['team1', 'handoff1', 'accounts1', 'retire1', 'update1', 'wake1', 'projects1', 'browse1']);
+export const RUNNER_FEATURES = Object.freeze(['team1', 'handoff1', 'accounts1', 'retire1', 'update1', 'wake1', 'projects1', 'browse1', 'resume1']);
+
+/** A team node in one of these is finished or put away: an auto-resume never wakes it. */
+export const NO_RESUME_STATES = Object.freeze(['stopped', 'rotated', 'rotating', 'done', 'failed', 'blocked']);
 
 /** The usage check's whole session: one Haiku turn, no tools, no settings, not persisted. */
 export const PROBE_PROMPT = 'Reply with the single word OK.';
@@ -152,6 +160,14 @@ export class Runner {
       log: this.log,
       changed: () => this.sendAccounts(),
     });
+    this.resumer = new AutoResume({
+      statePath: this.c.resumeStateFile ?? null,
+      now: this.o.now, random: this.o.random, cap: this.c.autoResumeCap,
+      emit: (sid, e) => this.emitFor(sid)(e),
+      check: (e) => this.resumeCheck(e),
+      resume: (e) => this.resumeNow(e),
+      log: this.log,
+    });
     o.link.on('frame', (f) => { if (f.type === 'req') this.onRequest(f); else if (f.type === 'project_msg_result') this.team?.projectResult(f); });
     o.link.on('ready', (w) => { this.casaFeatures = Array.isArray(w?.features) ? w.features.map(String) : []; this.sendAccounts(); });
     this.team = this.c.teams !== false ? this.makeTeam() : null;
@@ -178,6 +194,8 @@ export class Runner {
       statePath: this.c.teamStateFile ?? null,
       account: this.c.account, machine: this.c.machine,
       log: this.log,
+      // A manager waiting for its limit to reset is not woken by its workers' news: it would only hit the limit again.
+      limitWait: (sid) => this.resumer.get(sid)?.state === 'scheduled',
       wakeDebounceMs: this.o.wakeDebounceMs,
       gateSettleMs: this.o.gateSettleMs,
       gateGraceMs: this.o.gateGraceMs,
@@ -295,6 +313,8 @@ export class Runner {
       if (e?.k === 'text' && String(e.text ?? '').trim()) this.team?.replied(sid);
       if (e?.k === 'status') this.noteBusy();
       this.o.link.sendDurable({ type: 'ev', id: randomUUID(), sid, ts: Date.now(), e });
+      // A team node put away (stopped, retired, finished) has nothing left to resume.
+      if (e?.k === 'team' && (e.retired === true || NO_RESUME_STATES.includes(e.state))) this.resumer?.clear(sid, e.retired ? 'it was archived' : `it is ${e.state}`);
       // Draining: the turn is over, so the session closes NOW, before anything
       // (a team nudge, a background task's self-resume) can start another one.
       // Its events are already in the outbox, ahead of the close; the update
@@ -326,6 +346,8 @@ export class Runner {
       emit: this.emitFor(sid),
       usage: (windows) => this.noteUsage(windows, acct, sid),
       onFault: (f) => this.accountFault(acct, f),
+      limited: (l) => this.onLimited(sid, s, l),
+      turnOk: () => this.resumer.clear(sid, 'its next turn finished normally'),
       delta: (text) => this.o.link.send({ type: 'delta', sid, text }),
       upload: this.upload(sid),
       idleMs: this.c.idleMinutes * 60_000,
@@ -370,6 +392,61 @@ export class Runner {
     const r5 = this.book.usage.get(account)?.windows?.five_hour?.resetsAt;
     const until = Number.isFinite(r5) && r5 * 1000 > Date.now() ? r5 * 1000 : Date.now() + 3_600_000;
     this.book.fault(account, 'overage', f.detail, { until });
+  }
+
+  // ------------------------------------------------------- auto-resume ---
+  /** A turn ended on the usage limit: schedule its resume (src/autoresume.mjs). */
+  onLimited(sid, s, l) {
+    if (s.faulted) return;
+    this.resumer.limited(sid, l, {
+      cwd: s.o.cwd, mode: s.mode, model: s.model, account: s.o.account ?? this.c.account,
+      bare: this.bare.has(sid), team: !!this.team?.get(sid),
+    });
+  }
+
+  /**
+   * Is a due resume still wanted, and does its account have room? Never for
+   * a session Devon archived/stopped or a worker that finished; never while
+   * its account's own readings say a window is still at its limit (then it
+   * moves to that window's reset). Accounts are never switched.
+   */
+  async resumeCheck(e) {
+    if (this.updating || this.draining) return { wait: 'the runner is updating' };
+    if (this.fault) return { wait: `runner preflight fault: ${this.fault.code}` };
+    const n = this.team?.get(e.sid);
+    if (e.team && !n) return { skip: 'its team no longer knows it' };
+    if (n?.retired) return { skip: 'it was archived' };
+    if (n && NO_RESUME_STATES.includes(n.state)) return { skip: `it is ${n.state}` };
+    const s = this.live(e.sid);
+    if (s?.faulted) return { skip: 'it faulted' };
+    if (s && MID_TURN.includes(s.status)) return { skip: 'it is already running again' };
+    const f = this.book.activeFault(e.account);
+    if (f) return f.until ? { later: f.until, why: `its account ${e.account} is excluded until then: ${f.detail}` } : { skip: `its account ${e.account} is excluded: ${f.detail}` };
+    const now = this.o.now?.() ?? Date.now();
+    const w = this.book.usage.get(e.account)?.windows ?? {};
+    const full = Object.entries(w).filter(([, x]) => x && Number.isFinite(x.resetsAt) && x.resetsAt * 1000 > now && (x.status === 'rejected' || x.utilization >= 1));
+    if (full.length) {
+      const [k, x] = full.reduce((a, b) => (b[1].resetsAt > a[1].resetsAt ? b : a));
+      return { later: x.resetsAt * 1000, why: `${e.account}'s ${k.replace('_', '-')} window is still at its limit; moved to its reset` };
+    }
+    return { go: true };
+  }
+
+  /** Send the "carry on" message: into the live process, through the team for a node, or by resuming the transcript. */
+  resumeNow(e) {
+    const content = [{ type: 'text', text: CONTINUE_TEXT }];
+    const n = this.team?.get(e.sid);
+    this.emitFor(e.sid)({ k: 'user', text: CONTINUE_TEXT, by: 'autoresume' });
+    if (n) {
+      // A worker the last runner process left 'lost' is working again.
+      if (n.parent && n.state === 'lost') this.team.setState(n, 'working', null);
+      this.launch(n, content, true);
+      return;
+    }
+    const s = this.live(e.sid);
+    if (s) { s.push(content); return; }
+    const mode = MODES.includes(e.mode) ? e.mode : this.fallbackMode();
+    this.newSession({ sid: e.sid, cwd: e.cwd, mode, model: e.model ?? undefined, resume: true, extras: e.bare ? WRITER_EXTRAS : undefined }).push(content);
   }
 
   /** Every account's state to casa (only one that understands it). */
@@ -510,6 +587,7 @@ export class Runner {
         // tree is about to change. casa holds the message (retryable).
         if (this.updating) throw new UpdatingError();
         this.refuseWorker(a.sid, 'a message from casa');
+        this.resumer.clear(a.sid, fromDevon(a) ? 'Devon wrote to it' : 'casa sent it a message', fromDevon(a) ? 'devon' : 'casa');
         const t = this.teamArg(a);
         let s = this.live(a.sid);
         const resumed = !s;
@@ -545,6 +623,7 @@ export class Runner {
       case 'stop_worker': {
         const n = this.team?.get(a.sid);
         if (!n || !n.parent) throw new Error('not a worker session');
+        this.resumer.clear(a.sid, 'Devon stopped it', 'devon');
         return await this.team.stopNode(n, { why: 'Devon stopped it from his phone', by: 'devon' });
       }
       case 'stop_manager': {
@@ -552,6 +631,7 @@ export class Runner {
         // wake()/kick() never resume it. A manager the team does not know
         // (teams off, state lost) is just closed.
         this.refuseWorker(a.sid, 'stop_manager');
+        this.resumer.clear(a.sid, 'Devon archived it', 'devon');
         if (this.team?.get(a.sid)) return await this.team.retire(a.sid, { why: String(a.why ?? 'archived by Devon').slice(0, 200) });
         const s = this.live(a.sid);
         if (s) s.close('closed');
@@ -571,7 +651,12 @@ export class Runner {
         if (!s || !s.answer(a.rid, a.answer ?? {})) throw new Error('that request is no longer waiting');
         return { ok: true };
       }
-      case 'interrupt': { this.refuseWorker(a.sid, 'an interrupt from casa'); const s = this.live(a.sid); if (s) await s.interrupt(); return { live: !!s }; }
+      case 'autoresume_cancel': {
+        // Devon's "Don't resume" on the chat or its overview row. Allowed for a
+        // worker too: it sends the worker nothing, it only stops a resume.
+        return { cancelled: this.resumer.clear(a.sid, 'Devon cancelled the auto-resume', 'devon') };
+      }
+      case 'interrupt': { this.refuseWorker(a.sid, 'an interrupt from casa'); this.resumer.clear(a.sid, 'Devon interrupted it', 'devon'); const s = this.live(a.sid); if (s) await s.interrupt(); return { live: !!s }; }
       case 'mode': {
         this.refuseWorker(a.sid, 'a mode change from casa');
         if (!MODES.includes(a.mode)) throw new Error(`unknown mode ${a.mode}`);
@@ -579,7 +664,7 @@ export class Runner {
         return { mode: s ? await s.setMode(a.mode) : a.mode, live: !!s };
       }
       case 'model': { this.refuseWorker(a.sid, 'a model change from casa'); const s = this.live(a.sid); if (s) await s.setModel(a.model); return { live: !!s }; }
-      case 'close': { this.refuseWorker(a.sid, 'a close from casa (use stop_worker)'); const s = this.live(a.sid); if (s) s.close('closed'); return { live: !!s }; }
+      case 'close': { this.refuseWorker(a.sid, 'a close from casa (use stop_worker)'); this.resumer.clear(a.sid, 'Devon closed it', 'devon'); const s = this.live(a.sid); if (s) s.close('closed'); return { live: !!s }; }
       case 'rename': {
         try { await this.o.sdk.renameSession?.(a.sid, String(a.title).slice(0, 200), { dir: a.cwd }); } catch { /* casa's title is authoritative */ }
         return { ok: true };

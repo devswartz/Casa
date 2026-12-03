@@ -92,3 +92,15 @@ const chain = () => new Proxy(() => {}, { get: (_t, k) => (k === 'then' ? undefi
 export const fakeZ = new Proxy({}, { get: () => () => chain() });
 
 export const TOKEN = 'sk-ant-oat01-' + 'A'.repeat(40);
+
+/**
+ * A turn refused for the subscription's usage limit, shaped like CLI 2.1.333's
+ * (transcripts on CT105, 2026-12-02): a rejected rate_limit_event, then the
+ * CLI's synthetic assistant message with `error: 'rate_limit'`, then the result.
+ * `resetsAt` in seconds, or null for a limit that came with no reset time.
+ */
+export function* limitTurn(resetsAt, type = 'five_hour') {
+  yield { type: 'rate_limit_event', rate_limit_info: { status: 'rejected', ...(resetsAt ? { resetsAt } : {}), rateLimitType: type, isUsingOverage: false } };
+  yield { type: 'assistant', parent_tool_use_id: null, error: 'rate_limit', message: { id: `lim-${Math.random()}`, model: '<synthetic>', content: [{ type: 'text', text: "You've hit your 5-hour limit · resets 11:30am (America/Chicago)" }] } };
+  yield { type: 'result', subtype: 'success', is_error: true, num_turns: 1, usage: { input_tokens: 0, output_tokens: 0 } };
+}

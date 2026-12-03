@@ -48,6 +48,7 @@ const config = loadConfig(configPath);
   const { homedir: hd } = await import('node:os');
   config.handoffDir ??= j(process.env.HOME ?? hd(), 'handoffs');
   config.accountStateFile ??= j(d(configPath), 'accounts-state.json');
+  config.resumeStateFile ??= j(d(configPath), 'resume-state.json');
 }
 const secret = readSecret(config.secretFile);
 // Read the DEFAULT account's token once now so a missing or wrong token fails
@@ -111,6 +112,9 @@ await runner.probe();
 link.start();
 // A manager's "[team]" message that arrived while the last process drained for an update.
 runner.deliverHeld();
+// Sessions waiting for a usage limit to reset, including any the last process scheduled.
+runner.resumer.start();
+runner.resumer.tick().catch(() => {});
 
 // After a self-update the code is EXIT_UPDATED (42): systemd's Restart=always
 // and runner/windows/casa-runner.ps1 both start the new code.
@@ -118,6 +122,7 @@ function stop(code = 0) {
   console.log(`[runner] stopping${code ? ` (exit ${code})` : ''}`);
   process.exitCode = code;
   publisher?.stop();
+  runner.resumer.stop();
   for (const s of runner.sessions.values()) s.close('closed');
   awake?.stop();
   link.stop();

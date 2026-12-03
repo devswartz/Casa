@@ -495,6 +495,16 @@ export class Team {
     }
     if (!ACTIVE.has(n.state) || more) { this.save(); return; }
     if ([...this.asks.values()].some((a) => a.sid === n.sid)) return;
+    // Stopped by the usage limit: not finished, not failed, not to be nudged
+    // (that would only hit the limit again). The runner resumes it after the
+    // reset (src/autoresume.mjs); its manager hears, without being woken.
+    if (s?.limited) {
+      n.paused = false;
+      const at = s.limited.resetsAt ? `; it resumes by itself after the reset (${new Date(s.limited.resetsAt * 1000).toISOString().slice(11, 16)} UTC)` : '; no reset time was given, so it will NOT resume by itself';
+      this.setState(n, 'working', `hit the usage limit${at}`);
+      this.tell(n, { kind: 'update', text: `update: hit the Claude usage limit${at}` }, false);
+      return;
+    }
     if (m.subtype !== 'success') {
       this.setState(n, 'failed', `its turn ended with ${m.subtype}`);
       this.tell(n, { kind: 'failed', text: `failed: its turn ended with ${m.subtype}${n.lastText ? `. Last words: ${clipText(n.lastText, 300)}` : ''}` });
@@ -606,6 +616,7 @@ export class Team {
     const s = this.o.live(msid);
     if (s && ['running', 'starting', 'waiting'].includes(s.status)) return; // its turn end kicks again
     if (s?.faulted) return;
+    if (this.o.limitWait?.(msid)) return; // at its usage limit: the auto-resume's turn end kicks again
     const items = this.drain(msid);
     if (!items.length) return;
     const notes = this.takeNotices(msid);

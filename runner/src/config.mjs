@@ -72,6 +72,10 @@ export function parseConfig(text) {
     // The Hand off procedure (src/handoff.mjs): documents land here, on the
     // machine a session is handed TO. Default: ~/handoffs (main.mjs).
     handoffDir: c.handoffDir ? normalize(String(c.handoffDir)) : null,
+    // Auto-resume after a usage limit (src/autoresume.mjs): at most this many
+    // per session per 24 h (default 3); its state beside the config file.
+    autoResumeCap: Number.isInteger(c.autoResumeCap) && c.autoResumeCap >= 0 ? c.autoResumeCap : 3,
+    resumeStateFile: c.resumeStateFile ? String(c.resumeStateFile) : null,
   };
 }
 

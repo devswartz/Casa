@@ -19,7 +19,10 @@ import {
 } from '../src/team.mjs';
 import { isForbidden } from '../src/safety.mjs';
 import { GIT_ENV, git, makeRepo } from './git-repo.mjs';
-import { TOKEN, fakeSdk, fakeZ } from './fake-sdk.mjs';
+import { TOKEN, fakeSdk, fakeZ, limitTurn } from './fake-sdk.mjs';
+import { RESUME_MARGIN_MS } from '../src/autoresume.mjs';
+
+const LIMIT_RESET = Math.floor(Date.now() / 1000) + 3600;
 
 const until = async (p, ms = 4000, what = 'condition') => { const t = Date.now(); while (!p()) { if (Date.now() - t > ms) throw new Error(`timed out waiting for ${what}`); await new Promise((r) => setTimeout(r, 5)); } };
 const MGR = 'aaaaaaaa-1111-4111-8111-111111111111';
@@ -122,6 +125,12 @@ async function* teamScript(msg, options) {
     yield bgChanged(...bg[1].split(' '));
     yield said('Started the jobs; I will continue when they finish');
     yield turnDone;
+    return;
+  }
+  if (text === 'limit') { yield* limitTurn(LIMIT_RESET); return; }
+  if (/^\[auto-resume\]/.test(text)) {
+    await toolIn(options, 'report')({ status: 'done', summary: 'carried on after the reset' });
+    yield { type: 'result', subtype: 'success', num_turns: 1 };
     return;
   }
   if (text === 'hang') { await new Promise((r) => setTimeout(r, 3000)); return; }
@@ -873,7 +882,7 @@ test('a worktree root inside a project\'s repository turns teams off at probe', 
   assert.ok(r.team);
   await r.probe();
   assert.equal(r.team, null);
-  assert.deepEqual(r.hello().features, ['handoff1', 'accounts1', 'retire1', 'wake1', 'browse1']); // teams off; Hand off and accounts stay
+  assert.deepEqual(r.hello().features, ['handoff1', 'accounts1', 'retire1', 'wake1', 'browse1', 'resume1']); // teams off; Hand off and accounts stay
 });
 
 test('gitEnv carries no secrets', () => {
@@ -1572,4 +1581,55 @@ test('message_project: an older casa is named, not silently dropped; no answer w
   const r = await h.call(MGR, 'message_project', { project: 'x', text: 'hi' });
   assert.equal(r.data.pending, true);
   assert.match(r.data.note, /do not send it again/);
+});
+
+// ----------------------------------------------------------- auto-resume ---
+
+test('a worker stopped by the usage limit is not nudged, failed or marked done; it resumes after the reset and reports', async () => {
+  let clock = Date.now();
+  const h = setup({ runnerOpts: { now: () => clock, random: () => 0 } });
+  await h.startManager();
+  const w = await h.call(MGR, 'start_worker', { task: 'limit', scope: { paths: ['s'] } });
+  const sid = w.data.sid;
+  await until(() => h.events(sid, 'autoresume').length === 1, 4000, 'scheduled');
+  const ev = h.events(sid, 'autoresume')[0];
+  assert.equal(ev.state, 'scheduled');
+  assert.equal(ev.at, LIMIT_RESET * 1000);
+  assert.equal(ev.due, LIMIT_RESET * 1000 + RESUME_MARGIN_MS);
+  const n = h.team().get(sid);
+  assert.equal(n.state, 'working');
+  assert.match(n.detail, /hit the usage limit; it resumes by itself/);
+  assert.equal(n.paused, false);
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(h.events(sid, 'user').filter((e) => /without calling mcp__casa__report/.test(e.text)).length, 0, 'no report reminder: it would only hit the limit again');
+  assert.equal(teamWakes(h).length, 0, 'its manager hears without being woken');
+  // The idle close does not turn it into "stopped without a report".
+  h.r.live(sid).close('idle');
+  await until(() => !h.r.sessions.has(sid), 4000, 'closed');
+  assert.equal(h.team().get(sid).state, 'working');
+  // Before the reset: nothing. After: one carry-on message, and the worker finishes.
+  assert.deepEqual(await h.r.resumer.tick(), []);
+  clock = LIMIT_RESET * 1000 + RESUME_MARGIN_MS;
+  assert.deepEqual(await h.r.resumer.tick(), [sid]);
+  await until(() => h.team().get(sid).state === 'done', 4000, 'reported after resume');
+  assert.equal(h.team().get(sid).report.summary, 'carried on after the reset');
+  assert.equal(h.events(sid, 'user').filter((e) => e.by === 'autoresume').length, 1);
+  assert.equal(h.events(sid, 'autoresume').at(-1).state, 'resumed');
+  for (const s of h.r.sessions.values()) s.close();
+});
+
+test('a worker stopped while waiting for the reset is never auto-resumed, and the wait is cleared visibly at once', async () => {
+  let clock = Date.now();
+  const h = setup({ runnerOpts: { now: () => clock, random: () => 0 } });
+  await h.startManager();
+  const w = await h.call(MGR, 'start_worker', { task: 'limit', scope: { paths: ['s'] } });
+  await until(() => h.events(w.data.sid, 'autoresume').length === 1, 4000, 'scheduled');
+  const res = await h.req('stop_worker', { sid: w.data.sid });
+  assert.equal(res.ok, true, res.error);
+  assert.equal(h.r.resumer.has(w.data.sid), false);
+  assert.equal(h.events(w.data.sid, 'autoresume').at(-1).state, 'off');
+  clock = LIMIT_RESET * 1000 + 10 * RESUME_MARGIN_MS;
+  assert.deepEqual(await h.r.resumer.tick(), []);
+  assert.equal(h.events(w.data.sid, 'user').filter((e) => e.by === 'autoresume').length, 0);
+  for (const s of h.r.sessions.values()) s.close();
 });

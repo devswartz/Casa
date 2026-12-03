@@ -91,6 +91,11 @@ export class RunnerSession {
     this.initSeen = false;
     this.done = null;
     this.bg = new Set();            // live background task ids (SDK background_tasks_changed)
+    // The usage limit, this turn: the rejected rate_limit_event's reset, and
+    // whether the turn was actually stopped by it (assistant `error: 'rate_limit'`).
+    this.rejected = null;           // { resetsAt (s) | null, type }
+    this.hitLimit = false;
+    this.limited = null;            // set when a turn ENDED on the limit; cleared by the next push
   }
 
   // ------------------------------------------------------------- status ---
@@ -132,6 +137,7 @@ export class RunnerSession {
       session_id: this.sid,
     };
     this.queue.push(msg);
+    this.limited = null;
     clearTimeout(this.idleTimer);
     this.setStatus(this.asks.size ? 'waiting' : 'running');
     this.wake?.();
@@ -251,7 +257,14 @@ export class RunnerSession {
       }
       const w = windowsOf(m.rate_limit_info);
       if (w) this.o.usage?.(w);
+      if (m.rate_limit_info?.status === 'rejected') {
+        const i = m.rate_limit_info;
+        this.rejected = { resetsAt: Number.isFinite(i.resetsAt) ? i.resetsAt : null, type: i.rateLimitType ?? null };
+      }
     }
+    // The turn was refused for the subscription's usage limit (the CLI's
+    // synthetic "You've hit your limit · resets …" message carries it).
+    if (m.type === 'assistant' && m.error === 'rate_limit' && !m.parent_tool_use_id) this.hitLimit = true;
     if (m.type === 'system' && m.subtype === 'background_tasks_changed') {
       // A level signal: replace the set. Ambient tasks (watchers) are not work.
       this.bg = new Set((m.tasks ?? []).filter((t) => !t.ambient).map((t) => t.task_id));
@@ -272,6 +285,14 @@ export class RunnerSession {
     }));
     for (const e of events) this.o.emit(e);
     if (m.type === 'result') {
+      // Before the status change: auto-resume (src/autoresume.mjs) and the
+      // team (turnEnded) both read `limited`.
+      if (this.hitLimit) {
+        this.limited = { resetsAt: this.rejected?.resetsAt ?? null, type: this.rejected?.type ?? null };
+        this.o.limited?.(this.limited);
+      } else this.o.turnOk?.();
+      this.hitLimit = false;
+      this.rejected = null;
       if (!this.asks.size && !this.queue.length) this.setStatus(m.subtype === 'success' ? 'idle' : 'error', m.subtype === 'success' ? null : m.subtype);
       this.armIdle();
     }
