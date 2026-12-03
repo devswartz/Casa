@@ -201,13 +201,14 @@ Retained availability is safe: it can only ever say "offline", or "online"
 while Casa is connected. If Casa dies, the LWT overrides it through
 `availability_mode: all`.
 
-Discovery config for Devon:
+Discovery config for Devon (`default_entity_id` replaced the deprecated
+`object_id` in HA 2025.10; confirm against the running 2026.11 when building T1):
 
 ```json
 {
   "name": null,
   "unique_id": "casa_devon_location",
-  "object_id": "casa_devon",
+  "default_entity_id": "device_tracker.casa_devon",
   "device": { "identifiers": ["casa_person_devon"], "name": "Devon (Casa)",
               "manufacturer": "Casa", "model": "Location" },
   "source_type": "gps",
