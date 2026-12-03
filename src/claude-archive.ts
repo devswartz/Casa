@@ -126,12 +126,14 @@ export function deleteTree(db: Database.Database, filesDir: string, row: Session
 export const AGENT_JOB_GRACE_MS = 2 * 60_000;
 
 /**
- * Agent jobs (SessionRow.spawned_by) to archive now: top sessions that are
+ * Agent jobs (SessionRow.spawned_by) to archive now: top sessions (never a
+ * project's top manager: it is standing, and message_project only finds
+ * unarchived managers) that are
  * idle or done, quiet for AGENT_JOB_GRACE_MS, with nothing pending (an ask
  * waits for Devon in Needs-you) and no worker still working.
  */
 export function agentJobsDone(db: Database.Database, now = Date.now()): string[] {
-  return (db.prepare(`SELECT s.id FROM claude_sessions s WHERE s.spawned_by IS NOT NULL AND s.archived = 0 AND s.parent_id IS NULL
+  return (db.prepare(`SELECT s.id FROM claude_sessions s WHERE s.spawned_by IS NOT NULL AND s.archived = 0 AND s.parent_id IS NULL AND s.role IS NOT 'manager'
     AND s.status IN ('idle', 'done') AND s.last_activity <= ?
     AND NOT EXISTS (SELECT 1 FROM claude_pending p WHERE p.session_id = s.id)
     AND NOT EXISTS (SELECT 1 FROM claude_sessions w WHERE w.root_id = s.id AND w.parent_id IS NOT NULL

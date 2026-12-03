@@ -154,6 +154,18 @@ test('AGENT JOB: archived after it goes idle, not while running, not inside the 
   r.ws.close();
 });
 
+test('AGENT JOB: a manager an agent starts is a standing project manager, never swept into the Archive (message_project needs it unarchived)', async () => {
+  const h = await setup();
+  const r = await fakeRunner(h.url);
+  const s = await startAgent(h, { manager: true });
+  assert.equal(s.role, 'manager');
+  await ev(r, s.id, { k: 'status', status: 'idle' });
+  assert.deepEqual(h.hub.sweepAgentJobs(LATER()), []);
+  assert.equal(h.store.get(s.id).archived, 0);
+  assert.ok(h.store.managers().some((m) => m.id === s.id));
+  r.ws.close();
+});
+
 test('AGENT JOB: Devon\'s own start is unchanged (a project, pushes, never auto-archived)', async () => {
   const h = await setup();
   const r = await fakeRunner(h.url);
