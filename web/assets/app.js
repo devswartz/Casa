@@ -35,6 +35,7 @@ import { ChatCache, earlierQuery, syncQuery } from './claude-cache.js?v=29';
 import { askManagerDraft, composerChipsHtml, limitBanner, readAlongHtml, sessionSheetHtml } from './session-sheet.js?v=29';
 import { meterHtml, settingsHtml, usageHtml } from './usage-view.js?v=29';
 import { alertsHtml } from './alerts-view.js?v=29';
+import { createHistory } from './history-view.js?v=29';
 import { archiveAllCopy, archiveItems, terminalsHtml, terminalsModel, wireSwipe } from './terminals-view.js?v=29';
 
 const S = { me: null, data: null, states: new Map(), ws: null, view: 'home', route: 'home' };
@@ -1512,10 +1513,12 @@ const MAP = createMapTab({
   banner,
   confirmSheet,
   me: () => S.me,
-  visible: () => S.view === 'map' && S.route !== 'map/alerts' && !document.hidden,
+  visible: () => S.view === 'map' && S.route !== 'map/alerts' && !String(S.route).startsWith('map/history') && !document.hidden,
   go: (route) => { location.hash = route; },
   onDenied: () => { renderTabs(); if (S.view === 'map') show_('home'); },
 });
+/* Map → History (#map/history[/person[/day]]): its own module and map. */
+const HISTORY = createHistory({ host: () => $('view-history'), api, apiJson, go: (route) => { location.hash = route; } });
 
 /* ---------------------------------------------------------------- claude */
 /*
@@ -3530,7 +3533,7 @@ function show_(route, push = true) {
   if (route === 'alerts') { route = 'map/alerts'; push = true; }
   const [view, sub] = String(route).split('/');
   // Map → Place alerts is a screen of its own inside the Map tab.
-  const panel = view === 'map' && sub === 'alerts' ? 'alerts' : view;
+  const panel = view === 'map' && sub === 'alerts' ? 'alerts' : view === 'map' && sub === 'history' ? 'history' : view;
   S.route = route;
   S.view = view;
   // Deep links: the native shell turns casa://camera/front_door into a path,
@@ -3550,6 +3553,7 @@ function show_(route, push = true) {
   else if (view === 'books') BOOKS.show(route);
   else if (view === 'apps') renderApps(sub || null);
   else if (panel === 'alerts') renderAlerts();
+  else if (panel === 'history') HISTORY.show(route);
   else if (view === 'map') MAP.show(sub || null);
   else if (view === 'claude') renderClaude(route);
   if (view !== 'claude') { closeSheets(); document.body.classList.remove('csess'); if (CL.follow) { CL.follow.stop(); CL.follow = null; } if (CL.sid || CL.route) { CL.sid = null; CL.route = null; claudeFocus(); } nativeComposerSync(); }
@@ -3559,6 +3563,7 @@ function show_(route, push = true) {
   if (view !== 'books') BOOKS.hide();
   mediaChrome(view);
   if (panel !== 'map') MAP.hide();
+  if (panel !== 'history') HISTORY.hide();
 }
 
 /**

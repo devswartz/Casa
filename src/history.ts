@@ -28,7 +28,8 @@ export function historyDay(
   const { track, truncated } = people.track(key, start, end, TRACK_MAX);
   const segs = segmentTrips(track, people.places(), Math.min(now, end));
   const segments = segs.map((s) => {
-    if (s.kind === 'stop') return s;
+    // "Still there" only means something on a day that has not ended.
+    if (s.kind === 'stop') return { ...s, open: s.open && now < end };
     const { path: _drop, ...rest } = s;
     return rest;
   }) as HistoryDay['segments'];
