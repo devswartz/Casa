@@ -974,7 +974,7 @@ function offsetMs(utcMs: number, tz: string): number {
  * for: on a spring-forward day the first guess lands in the wrong offset and a
  * single pass would start the day an hour early.
  */
-function dayRange(dayISO: string, tz: string): { start: number; end: number } {
+export function dayRange(dayISO: string, tz: string): { start: number; end: number } {
   const solve = (guess: number): number => {
     const once = guess - offsetMs(guess, tz);
     return guess - offsetMs(once, tz);

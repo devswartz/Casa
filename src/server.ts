@@ -19,6 +19,8 @@ import { serveStatic } from './static.js';
 import { MapNudge, fanOut } from './nudge.js';
 import { PlaceAlerts, alertConfig } from './place-alerts.js';
 import { registerPlaceAlertRoutes } from './place-alerts-routes.js';
+import { DriveSummaries } from './drive-summary.js';
+import { registerDriveSummaryRoutes } from './drive-summary-routes.js';
 import { ClaudeHub, ClaudeStore, authenticateRunner, claudeAvailableFor, parseRunners, parseWake } from './claude.js';
 import { registerClaudeRoutes } from './claude-routes.js';
 import { loadBuildInfo } from './build-info.js';
@@ -79,6 +81,18 @@ const placeAlerts = new PlaceAlerts({
   cfg: alertConfig(env.locationMinDwellSec),
   people,
   viewers: () => users.map((u) => ({ user: u.user, role: u.role, surfaceAllowed: canSurface(policy, u.role, 'people').allow })),
+  push,
+  log: (m) => app.log.info(m),
+});
+/* Drive summaries: opt-in, default off, same mode/quiet hours/permission as
+   place alerts. See src/drive-summary.ts. */
+const driveSummaries = new DriveSummaries({
+  dataDir: env.dataDir,
+  mode: env.placeAlerts,
+  tz: env.tz,
+  people,
+  viewers: () => users.map((u) => ({ user: u.user, role: u.role, surfaceAllowed: canSurface(policy, u.role, 'people').allow })),
+  quietOf: (v) => placeAlerts.quiet(v),
   push,
   log: (m) => app.log.info(m),
 });
@@ -168,6 +182,7 @@ app.get('/api/v1/health', async (req, reply) => {
     push: { apns_configured: push.configured() },
     // Arrival/departure alerts: mode, delivery counts and the last failure.
     place_alerts: placeAlerts.stats(),
+    drive_summaries: driveSummaries.stats(),
     signed_urls: env.signingSecret !== '',
   };
 });
@@ -661,6 +676,11 @@ registerPlaceAlertRoutes(app, {
   surfaceAllowed: (role) => canSurface(policy, role, 'people').allow,
   devicesFor: (user) => push.devicesFor(user).length,
 });
+registerDriveSummaryRoutes(app, {
+  drives: driveSummaries, people, audit,
+  surfaceAllowed: (role) => canSurface(policy, role, 'people').allow,
+  quietOf: (v) => placeAlerts.quiet(v),
+});
 
 /*
  * Claude Code from the phone. Built only when this process may have it: never
@@ -742,6 +762,7 @@ nudge.onFlush((keys) => {
 people.onChange((person) => nudge.touch(person));
 // Judged on every stored point; the 30 s tick in start() completes a dwell
 // when the phone has gone quiet on arrival. Never throws into ingest().
+people.onChange((person) => { void driveSummaries.observe(person).catch((err) => app.log.error(`drive-summary: ${(err as Error).message}`)); });
 people.onChange((person) => { void placeAlerts.observe(person).catch((err) => app.log.error(`place-alerts: ${(err as Error).message}`)); });
 
 const claudeWss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 * 1024 });
@@ -841,6 +862,7 @@ const shutdown = async () => {
      browser's poll is the floor under all of this anyway. */
   for (const stop of stopHeartbeats) stop();
   placeAlerts.stop();
+  driveSummaries.stop();
   nudge.stop();
   people.stop();
   ha.stop();
@@ -860,6 +882,7 @@ ha.start();
  */
 people.start();
 placeAlerts.start();
+driveSummaries.start();
 if (env.placeAlerts !== 'live') app.log.warn(`place-alerts: mode is ${env.placeAlerts} (CASA_PLACE_ALERTS=${process.env.CASA_PLACE_ALERTS ?? ''}); nothing will be pushed`);
 await app.listen({ port: env.port, host: env.host });
 app.log.info(`casa-api listening on ${env.host}:${env.port}, policy v${policy.version}`);
