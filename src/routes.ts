@@ -31,6 +31,7 @@ import { Media, mediaConfigFromEnv } from './movies.js';
 import { registerMoviesRoutes } from './movies-routes.js';
 import { Books, booksConfigFromEnv } from './books.js';
 import { registerBooksRoutes } from './books-routes.js';
+import { catalog as iconCatalog, iconDef, mayEditIcon, ringDef, type PersonIcons, type ResolvedIcon } from './person-icons.js';
 import { DemoMedia, mediaBackends, registerMediaDemoRoutes } from './media-demo.js';
 
 export interface Deps {
@@ -45,6 +46,8 @@ export interface Deps {
   media?: Media;
   /** Audiobooks. Built from the environment when not handed one (tests do). */
   books?: Books;
+  /** Map icons. Absent (older tests): every row is served with no icon. */
+  icons?: PersonIcons;
 }
 
 /** How far back the Lab card's cadence breakdown looks. A day, because the
@@ -1268,11 +1271,51 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
    * first name — a guess that silently picks the wrong person's coordinates
    * the day a name changes. The session already knows; say so.
    */
-  const peopleFor = (p: Principal, rows: PersonLive[]): Array<PersonLive & { is_me: boolean }> => {
+  const peopleFor = (p: Principal, rows: PersonLive[]): Array<PersonLive & ResolvedIcon & { is_me: boolean; can_icon: boolean }> => {
     const allowed = new Set(people.visibleTo(p.role).map((c) => c.key));
     const mine = people.list().find((c) => c.key === p.user)?.key ?? null;
-    return rows.filter((x) => allowed.has(x.key)).map((x) => ({ ...x, is_me: x.key === mine }));
+    /* The map icon rides on the row the map already reads, so every device
+       draws the same marker with no second request. `can_icon` is the same
+       answer PUT /people/:key/icon gives: yourself, or an admin. */
+    return rows.filter((x) => allowed.has(x.key)).map((x) => ({
+      ...x, ...(deps.icons?.of(x.key) ?? { icon: null, ring: null }),
+      is_me: x.key === mine, can_icon: !!deps.icons && mayEditIcon(p, x.key),
+    }));
   };
+
+  /** The chooser's catalog: every icon, category and ring colour. */
+  app.get('/api/v1/people/icons', async (req, reply) => {
+    const p = gate(req, reply, 'people');
+    if (!p) return;
+    if (!deps.icons) return notFound(reply);
+    return iconCatalog();
+  });
+
+  /**
+   * Set a person's map icon and ring. Yourself, or anybody you can see if you
+   * are an admin. Someone you cannot see is a 404 like everywhere else here;
+   * someone you can see but may not edit is a 403 — the row already told the
+   * UI (`can_icon`), so reaching this is not a probe. Both null clears it.
+   */
+  app.put<{ Params: { key: string }; Body: { icon?: unknown; ring?: unknown } }>('/api/v1/people/:key/icon', async (req, reply) => {
+    const p = gate(req, reply, 'people');
+    if (!p) return;
+    const key = req.params.key;
+    if (!deps.icons || !maySeePerson(p, key)) return notFound(reply);
+    if (!mayEditIcon(p, key)) return reply.code(403).send({ error: 'forbidden', reason: 'only that person or an admin can change their icon' });
+    const b = req.body ?? {};
+    const icon = b.icon === null || b.icon === undefined ? null : b.icon;
+    const ring = b.ring === null || b.ring === undefined ? null : b.ring;
+    if ((icon !== null && !iconDef(icon)) || (ring !== null && !ringDef(ring))) {
+      return reply.code(400).send({ error: 'icon must be a catalog id (GET /api/v1/people/icons) or null; ring likewise' });
+    }
+    const saved = deps.icons.set(key, icon as string | null, ring as string | null, p.user);
+    audit.log({
+      user: p.user, role: p.role, device: p.device, source: 'ui', method: 'PUT /api/v1/people/:key/icon',
+      target: key, params: { icon, ring }, decision: 'allow', reason: 'map icon',
+    });
+    return { key, ...saved };
+  });
 
   app.get('/api/v1/people', async (req, reply) => {
     const p = gate(req, reply, 'people');

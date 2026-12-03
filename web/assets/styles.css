@@ -1121,9 +1121,32 @@ body[data-view="map"]{background:#090c12}
     0 8px 18px -5px rgba(0,0,0,.85)}
   50%{box-shadow:0 0 0 2px rgba(255,255,255,.9), 0 0 0 13px hsl(var(--lab) 62% / .07),
     0 8px 18px -5px rgba(0,0,0,.85)}}
+/* MAP ICONS. A chosen emoji sits on a pale disc of the member's hue inside a
+   ring of the full hue — colour is still identity, the emoji is personality.
+   Not recent is the same hollow treatment as an initials pin, and the emoji
+   itself greys back so a face from five hours ago does not read as live. */
+.people-mk.emo{background:hsl(var(--h, 200 85%) 88%);
+  box-shadow:0 0 0 2.5px hsl(var(--h, 200 85%) 52%), 0 0 0 4px rgba(255,255,255,.9), 0 7px 16px -5px rgba(0,0,0,.85)}
+.people-mk.emo::after{top:32px}
+.people-mk b.emo,.people-av b.emo{font-weight:400;letter-spacing:0;line-height:1;
+  font-family:"Apple Color Emoji","Segoe UI Emoji","Noto Color Emoji",sans-serif}
+.people-mk b.emo{font-size:19px}
+.people-mk.emo.old b.emo{filter:grayscale(.6)}
+.people-mk.emo.sel{box-shadow:0 0 0 2.5px hsl(var(--h) 52%), 0 0 0 4px rgba(255,255,255,.95),
+  0 0 0 10px hsl(var(--h) 60% / .28), 0 8px 18px -5px rgba(0,0,0,.85)}
+.people-av.emo{background:hsl(var(--h) 88%);box-shadow:0 0 0 2px hsl(var(--h) 52%)}
+.people-av b.emo{font-size:22px}
+.map-row .people-av.emo b.emo{font-size:23px}
+.map-row.old .people-av.emo{background:hsl(var(--h) 24%)}
+.map-row.old .people-av.emo b.emo{filter:grayscale(.6);opacity:.8}
+.map-myicon{font-size:19px;line-height:1;font-family:"Apple Color Emoji","Segoe UI Emoji","Noto Color Emoji",sans-serif}
+.mi-pillemo{margin-right:5px;font-size:15px;line-height:1}
+.mi-plg{font-size:17px;line-height:1}
+
 /* The age, under the pin and outside the icon box — Leaflet does not clip a
    divIcon, so this needs no change to iconAnchor and the tip stays on the
    coordinate it is claiming. */
+.map-cuff.go{color:var(--ink)}
 .map-cuff{position:absolute;left:50%;top:44px;transform:translateX(-50%);white-space:nowrap;
   padding:1.5px 7px;border-radius:999px;text-decoration:none;
   font-size:9.5px;font-weight:660;font-variant-numeric:tabular-nums;color:var(--ink-2);
@@ -1433,6 +1456,46 @@ body[data-view="map"]{background:#090c12}
 .people-card-sheet .yes{color:#09121a;background:hsl(var(--lab) 66%)}
 .people-del{display:block;width:100%;margin-top:9px;padding:11px;border-radius:12px;text-align:center;
   font-size:13.5px;font-weight:620;cursor:pointer;color:hsl(6 80% 74%);background:hsl(6 80% 50% / .13)}
+
+/* The icon chooser: preview, search, categories, grid, ring colours. */
+.mi-sheet{max-height:min(86vh,720px);overflow-y:auto;overscroll-behavior:contain}
+.mi-preview{display:flex;align-items:center;gap:16px;margin:2px 0 12px;padding:10px 12px;border-radius:16px;
+  background:rgba(255,255,255,.05);box-shadow:inset 0 0 0 .75px rgba(255,255,255,.08)}
+.mi-stage{position:relative;width:88px;height:74px;flex:none;border-radius:12px;overflow:hidden;
+  background:radial-gradient(circle at 30% 30%,#2b3a2f 0,#1c2620 60%),#1c2620;
+  box-shadow:inset 0 0 0 .75px rgba(255,255,255,.1)}
+.mi-stage::before{content:"";position:absolute;inset:0;
+  background:linear-gradient(115deg,transparent 46%,rgba(255,255,255,.12) 47%,rgba(255,255,255,.12) 51%,transparent 52%),
+  linear-gradient(20deg,transparent 60%,rgba(255,255,255,.08) 61%,rgba(255,255,255,.08) 63%,transparent 64%)}
+.mi-pin{position:absolute;left:27px;top:6px;width:34px;height:42px}
+.mi-pin .map-cuff{display:none}
+.mi-side{display:flex;align-items:center;gap:10px;min-width:0}
+.mi-side b{font-size:15px;font-weight:660;color:var(--ink)}
+.mi-side s{display:none}
+.mi-q{width:100%;height:42px;padding:0 12px;border:0;border-radius:12px;font:inherit;font-size:15px;
+  color:var(--ink);background:rgba(255,255,255,.07);box-shadow:inset 0 0 0 .75px rgba(255,255,255,.12)}
+.mi-q:focus{outline:2px solid hsl(var(--lab) 62%);outline-offset:1px}
+.mi-chips{display:flex;gap:6px;overflow-x:auto;margin:10px -2px 4px;padding:2px;scrollbar-width:none}
+.mi-chips::-webkit-scrollbar{display:none}
+.mi-chip{flex:none;height:30px;padding:0 11px;border-radius:999px;font-size:12.5px;font-weight:640;cursor:pointer;
+  color:var(--ink-2);background:rgba(255,255,255,.07)}
+.mi-chip.on{color:#09121a;background:hsl(var(--lab) 66%)}
+.mi-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(46px,1fr));gap:6px;margin-top:8px}
+.mi-ic{height:46px;border-radius:12px;cursor:pointer;font-size:25px;line-height:1;
+  font-family:"Apple Color Emoji","Segoe UI Emoji","Noto Color Emoji",sans-serif;
+  background:rgba(255,255,255,.055);box-shadow:inset 0 0 0 .75px rgba(255,255,255,.07)}
+.mi-ic[hidden]{display:none}
+.mi-ic.on{background:hsl(var(--lab) 62% / .3);box-shadow:inset 0 0 0 2px hsl(var(--lab) 66%)}
+.mi-none{margin:10px 2px;font-size:12.5px;color:var(--mute)}
+.mi-label{display:block;margin:14px 2px 7px;font-style:normal;font-size:10px;font-weight:700;letter-spacing:.08em;
+  text-transform:uppercase;color:var(--mute)}
+.mi-rings{display:flex;flex-wrap:wrap;gap:9px}
+.mi-ring{width:32px;height:32px;border-radius:50%;cursor:pointer;font-size:11px;font-weight:760;color:var(--ink-2);
+  background:hsl(var(--h, 0 0%) 56%);box-shadow:inset 0 0 0 .75px rgba(255,255,255,.2)}
+.mi-ring:not([style]){background:rgba(255,255,255,.1)}
+.mi-ring.on{box-shadow:0 0 0 2px var(--bg, #0a0d13), 0 0 0 4px rgba(255,255,255,.9)}
+.mi-reset{display:block;width:100%;margin-top:9px;padding:10px;border-radius:12px;text-align:center;
+  font-size:13px;font-weight:620;cursor:pointer;color:var(--ink-2);background:rgba(255,255,255,.06)}
 
 @media (min-width:520px){
   /* On anything wider than a phone the dock stops being a full-width sheet

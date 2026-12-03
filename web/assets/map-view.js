@@ -46,12 +46,15 @@ import { esc, statsHtml } from './parts.js?v=29';
 /* The line itself: loose readings dropped, split at silences, thinned and
    curved. Pure arithmetic, kept in its own module so it is testable alone. */
 import { GAP_MS, goodFixes, routeLine } from './route-line.js?v=29';
+import { emojiOf, fanOffsets, filterIcons, glyphHtml, iconSheetHtml, previewHtml, ringHue } from './map-icons.js?v=29';
 
 /* One hue per person, so the dot on the map and the row in the dock are
    plainly the same object. Red and amber are left out on purpose: in this app
    they mean "something is wrong", not "this is somebody". */
 const HUES = ['200 85%', '322 60%', '150 52%', '268 70%', '186 70%', '42 92%'];
 export const peopleHue = (i) => HUES[i % HUES.length];
+/** A member's hue: their chosen ring colour, else the one their position gives. */
+export const hueOf = (p, i) => ringHue(p, peopleHue(i));
 
 /*
  * FIVE NUMBERS, AND THEY MEAN FIVE DIFFERENT THINGS.
@@ -921,6 +924,8 @@ export function mapShellHtml() {
       <div id="map-follow" class="map-follow" hidden></div>
     </div>
     <div class="map-acts">
+      <button id="map-myicon" class="people-mapbtn map-myicon" data-map-myicon="1" type="button"
+        aria-label="My map icon" hidden></button>
       <button class="people-mapbtn" data-map-alerts="1" type="button"
         aria-label="Place alerts">${svg('notifications')}</button>
       <button id="map-layer" class="people-mapbtn" data-map-layer="1" type="button"
@@ -1014,7 +1019,7 @@ export function memberRow(p, hue, initials, now, st) {
   }
   return `<div class="map-row${recent ? '' : ' old'}${st.key === p.key ? ' sel' : ''}"
       role="button" tabindex="0" data-map-person="${esc(p.key)}" style="--h:${esc(hue)}">
-    <span class="people-av${isPet(p) ? ' pet' : ''}"><b>${esc(initials)}</b></span>
+    <span class="people-av${isPet(p) ? ' pet' : ''}${emojiOf(p) ? ' emo' : ''}">${glyphHtml(p, initials)}</span>
     <span class="people-who">
       <b>${esc(p.name)}${p.is_me ? '<s class="map-you">you</s>' : ''}</b>
       <s class="people-at">${esc(whereLine(p))}</s>
@@ -1043,7 +1048,7 @@ export function dockListHtml(st) {
   if (!ps.length) return '<p class="map-say"><b>Nobody is on the map yet</b></p>';
 
   const ini = peopleInitials(ps);
-  const hues = new Map(ps.map((p, i) => [p.key, peopleHue(i)]));
+  const hues = new Map(ps.map((p, i) => [p.key, hueOf(p, i)]));
   const askable = ps.some(canAsk);
   const anyFix = ps.some((p) => num(p.last_ms) != null);
   const anyRecent = ps.some(isRecent);
@@ -1092,10 +1097,14 @@ export function pinHtml(p, hue, initials, now, st) {
   const hollow = isRecent(p) ? ''
     : ';background:transparent;opacity:.66;color:hsl(var(--h) 74%);box-shadow:inset 0 0 0 2px hsl(var(--h) 52%)';
   const cls = ['people-mk', isPet(p) ? 'pet' : '', st.asking === p.key ? 'asking' : '',
-    st.key === p.key ? 'sel' : ''].filter(Boolean).join(' ');
+    st.key === p.key ? 'sel' : '', emojiOf(p) ? 'emo' : '', isRecent(p) ? '' : 'old'].filter(Boolean).join(' ');
   const age = num(p.last_ms) == null ? '' : ago(now - Number(p.last_ms));
-  return `<i class="${cls}" style="--h:${esc(hue)}${hollow}"><b>${esc(initials)}</b></i>`
-    + (age ? `<s class="map-cuff">${esc(age)}</s>` : '');
+  /* Moving at driving speed: the speed rides in the cuff beside the age, so
+     the pin itself says "on the road" without opening the card. */
+  const mps = age ? liveSpeedMps(p, now) : null;
+  const cuff = mps == null ? age : `${peopleMph(mps)} · ${age}`;
+  return `<i class="${cls}" style="--h:${esc(hue)}${hollow}">${glyphHtml(p, initials)}</i>`
+    + (cuff ? `<s class="map-cuff${mps == null ? '' : ' go'}">${esc(cuff)}</s>` : '');
 }
 
 /** The person card's own actions. Two words of button, at most. */
@@ -1123,6 +1132,13 @@ export function personActsHtml(p, st, moving) {
      your hand, so it has no meaning on anybody else's. */
   const live = collectorActsHtml(p, st);
   if (live) bits.push(live);
+  /* Their map icon: on your own card, and on anybody's for an admin — the
+     server's `can_icon` says which, so this file keeps no rule of its own. */
+  if (p.can_icon) {
+    bits.push(`<button class="map-pill quiet" data-map-iconfor="${esc(p.key)}" type="button">`
+      + `<span class="mi-pillemo" aria-hidden="true">${esc(emojiOf(p) || '😀')}</span>`
+      + `${p.is_me ? 'My icon' : 'Change icon'}</button>`);
+  }
   return bits.length
     ? `<span class="map-rowact" style="grid-column:auto;margin:0 2px 12px">${bits.join('')}</span>`
     : '';
@@ -1377,7 +1393,11 @@ export function placesSheetHtml(st) {
     <ul class="map-places-list"><li><button class="map-plrow" data-map-alerts="1" type="button">
       <span class="people-plg">${svg('notifications')}</span>
       <b>Place alerts</b>
-      <span class="people-go">${svg('chevron_right')}</span></button></li></ul>
+      <span class="people-go">${svg('chevron_right')}</span></button></li>${st.meIcon ? `
+      <li><button class="map-plrow" data-map-myicon="1" type="button">
+      <span class="people-plg mi-plg">${esc(st.meIcon)}</span>
+      <b>My map icon</b>
+      <span class="people-go">${svg('chevron_right')}</span></button></li>` : ''}</ul>
     ${st.meHasFix ? `<div class="pacts">
       <button class="pact" data-map-here="1" type="button">${svg('place')}
         <span><b>Save where I am</b></span></button></div>` : ''}
@@ -1517,6 +1537,9 @@ export function createMapTab(deps) {
        — absent rather than present and broken. */
     collector: { shell: null, state: null, busy: false, asked: false },
     sheet: null, edit: null,
+    /* The icon chooser: the catalog (fetched once, on first open) and the
+       draft being edited, or null when the sheet is shut. */
+    iconCat: null, iconEdit: null,
     built: false, timer: 0, bump: 0, fitFor: null, hasView: false,
     L: null, map: null, tiles: null, mapErr: null,
     marks: new Map(), circles: new Map(), labels: new Map(),
@@ -1544,6 +1567,7 @@ export function createMapTab(deps) {
     ...st,
     canEdit: canEdit(),
     meHasFix: !!(canEdit() && mePerson() && hasFix(mePerson())),
+    meIcon: mePerson()?.can_icon ? (emojiOf(mePerson()) || '😀') : null,
   });
 
   /* ---------------------------------------------------------- fetching -- */
@@ -1781,14 +1805,21 @@ export function createMapTab(deps) {
     if (pill) {
       pill.hidden = !sel || !!fault || onTrip;
       if (sel && !fault && !onTrip) {
-        pill.style.setProperty('--h', peopleHue((st.people || []).findIndex((p) => p.key === sel.key)));
+        pill.style.setProperty('--h', hueOf(sel, (st.people || []).findIndex((p) => p.key === sel.key)));
         pill.innerHTML = `<i></i>Following ${esc(firstName(sel))}`
           + '<button data-map-unfollow="1" type="button" aria-label="Stop following">×</button>';
       }
     }
 
+    /* "My icon" in the map's corner: your own emoji, the way in to change it. */
+    const mine = $id('map-myicon');
+    if (mine) {
+      mine.hidden = !v.meIcon;
+      if (v.meIcon && mine.dataset.emo !== v.meIcon) { mine.textContent = v.meIcon; mine.dataset.emo = v.meIcon; }
+    }
+
     const sheet = $id('map-sheet');
-    if (sheet && !st.edit) {
+    if (sheet && !st.edit && !st.iconEdit) {
       sheet.hidden = st.sheet !== 'places';
       sheet.innerHTML = st.sheet === 'places' ? placesSheetHtml(v) : '';
     }
@@ -1885,7 +1916,7 @@ export function createMapTab(deps) {
 
     const people = (st.people || []).filter(hasFix);
     const shown = st.key ? people.filter((p) => p.key === st.key) : people;
-    const hues = new Map((st.people || []).map((p, i) => [p.key, peopleHue(i)]));
+    const hues = new Map((st.people || []).map((p, i) => [p.key, hueOf(p, i)]));
     const ini = peopleInitials(st.people || []);
 
     /* Nothing has a position and there is not even a place to centre on, so
@@ -1995,16 +2026,32 @@ export function createMapTab(deps) {
     st.hasView = true;
   }
 
-  const divIcon = (L, html) => L.divIcon({ html, className: 'people-icon', iconSize: [34, 42], iconAnchor: [17, 42] });
+  /* `dx` shifts the drawing sideways without moving the marker's coordinate:
+     how people standing at the same spot fan out (see fanOffsets). */
+  const divIcon = (L, html, dx = 0) => L.divIcon({ html, className: 'people-icon', iconSize: [34, 42], iconAnchor: [17 - dx, 42] });
+
+  /** Screen-space overlap, re-measured on every sync and every zoom. */
+  function offsetsFor(people) {
+    if (!st.map || !st.hasView || people.length < 2) return new Map();
+    try {
+      return fanOffsets(people.map((p) => {
+        const pt = st.map.latLngToLayerPoint([p.lat, p.lon]);
+        return { key: p.key, x: pt.x, y: pt.y };
+      }));
+    } catch { return new Map(); }
+  }
 
   function syncMarks(L, people, hues, ini) {
+    st.lastMarks = [people, hues, ini];
     const want = new Set();
+    const fan = offsetsFor(people);
     for (const p of people) {
       want.add(p.key);
       const html = pinHtml(p, hues.get(p.key) || HUES[0], ini.get(p.key) || '?', st.now, st);
+      const dx = fan.get(p.key) || 0;
       let m = st.marks.get(p.key);
       if (!m) {
-        m = L.marker([p.lat, p.lon], { icon: divIcon(L, html), keyboard: false, zIndexOffset: 600 });
+        m = L.marker([p.lat, p.lon], { icon: divIcon(L, html, dx), keyboard: false, zIndexOffset: 600 });
         /* Tapping a pin selects that member, and selection IS follow. */
         m.on('click', () => select(p.key));
         m.addTo(st.map);
@@ -2014,9 +2061,10 @@ export function createMapTab(deps) {
         // setIcon rebuilds the element, so it only runs when the markup
         // actually changed — otherwise the age under every pin would rebuild
         // four pins a minute for nothing.
-        if (m._mapHtml !== html) m.setIcon(divIcon(L, html));
+        if (m._mapHtml !== html || m._mapDx !== dx) m.setIcon(divIcon(L, html, dx));
       }
       m._mapHtml = html;
+      m._mapDx = dx;
     }
     for (const [k, m] of [...st.marks]) if (!want.has(k)) { m.remove(); st.marks.delete(k); }
   }
@@ -2178,6 +2226,9 @@ export function createMapTab(deps) {
     };
     st.map.on('dragstart', bail);
     st.map.on('zoomstart', bail);
+    /* Two people a street apart overlap when zoomed out and not when zoomed
+       in, so the fan-out is re-measured at every zoom. */
+    st.map.on('zoomend', () => { if (st.lastMarks) syncMarks(L, ...st.lastMarks); });
 
     /* Long-press to drop a pin.
      *
@@ -2333,6 +2384,7 @@ export function createMapTab(deps) {
   function closeSheets() {
     st.edit = null;
     st.sheet = null;
+    st.iconEdit = null;
     const sheet = $id('map-sheet');
     if (sheet) { sheet.hidden = true; sheet.innerHTML = ''; }
     dropEditLayers();
@@ -2478,11 +2530,113 @@ export function createMapTab(deps) {
 
   /* ------------------------------------------------------------- events */
 
+  /* ------------------------------------------------------ the icon sheet -- */
+
+  /** The person with the draft applied, for the live preview. */
+  function withDraft(p) {
+    const e = st.iconEdit, c = st.iconCat;
+    const i = c && e.icon ? c.icons.find((x) => x.id === e.icon) : null;
+    const r = c && e.ring ? c.rings.find((x) => x.key === e.ring) : null;
+    return { ...p, icon: i ? { id: i.id, emoji: i.emoji, label: i.label } : null, ring: r ? { key: r.key, hue: r.hue } : null };
+  }
+
+  function previewNow() {
+    const ps = st.people || [];
+    const idx = ps.findIndex((x) => x.key === st.iconEdit.key);
+    const p = withDraft(ps[idx]);
+    const hue = hueOf(p, idx);
+    const ini = peopleInitials(ps).get(p.key) || '?';
+    /* The preview pin is drawn as recent and unselected whatever the person's
+       real state: it is showing the icon, not where they are. */
+    const shown = { ...p, stale: false, last_ms: st.now, speed_mps: null };
+    const pin = pinHtml(shown, hue, ini, st.now, {});
+    const av = `<span class="people-av${isPet(p) ? ' pet' : ''}${emojiOf(p) ? ' emo' : ''}" style="--h:${esc(hue)}">${glyphHtml(p, ini)}</span>`;
+    return previewHtml(pin, av, p.name);
+  }
+
+  async function openIconSheet(key) {
+    const p = (st.people || []).find((x) => x.key === key);
+    if (!p || !p.can_icon) return;
+    if (!st.iconCat) {
+      try { st.iconCat = await apiJson('/api/v1/people/icons'); } catch { st.iconCat = null; }
+      if (!st.iconCat || !Array.isArray(st.iconCat.icons)) { st.iconCat = null; banner('Couldn’t load the icons. Try again.'); return; }
+    }
+    st.edit = null;
+    dropEditLayers();
+    st.sheet = null;
+    st.iconEdit = { key, icon: p.icon?.id || null, ring: p.ring?.key || null, q: '', cat: 'all', saving: false };
+    const sheet = $id('map-sheet');
+    sheet.innerHTML = iconSheetHtml({
+      person: p, self: !!p.is_me, catalog: st.iconCat, draft: st.iconEdit, preview: previewNow(), q: '', cat: 'all',
+    });
+    sheet.hidden = false;
+  }
+
+  /** Re-apply the search and category to the grid, in place. */
+  function refilter() {
+    const e = st.iconEdit, el = host();
+    if (!e || !st.iconCat) return;
+    const ok = new Set(filterIcons(st.iconCat.icons, e.q, e.cat));
+    for (const b of el.querySelectorAll('[data-mi-icon]')) b.hidden = !ok.has(b.dataset.miIcon);
+    for (const c of el.querySelectorAll('[data-mi-cat]')) c.classList.toggle('on', c.dataset.miCat === e.cat);
+    const none = $id('mi-none');
+    if (none) none.hidden = ok.size > 0;
+  }
+
+  function repaintChoice() {
+    const e = st.iconEdit, el = host();
+    for (const b of el.querySelectorAll('[data-mi-icon]')) b.classList.toggle('on', b.dataset.miIcon === e.icon);
+    for (const b of el.querySelectorAll('[data-mi-ring]')) b.classList.toggle('on', b.dataset.miRing === (e.ring || ''));
+    const pv = $id('mi-preview');
+    if (pv) pv.innerHTML = previewNow();
+  }
+
+  async function saveIcon(clear) {
+    const e = st.iconEdit;
+    if (!e || e.saving) return;
+    e.saving = true;
+    const body = clear ? { icon: null, ring: null } : { icon: e.icon, ring: e.ring };
+    const r = await api(`/api/v1/people/${encodeURIComponent(e.key)}/icon`, { method: 'PUT', body: JSON.stringify(body) });
+    const d = await bodyOf(r);
+    if (!r.ok) {
+      e.saving = false;
+      const err = $id('mi-err');
+      if (err) { err.hidden = false; err.textContent = r.status === 403 ? 'Only they or an admin can change this.' : 'Couldn’t save. Try again.'; }
+      return;
+    }
+    st.people = (st.people || []).map((p) => (p.key === e.key ? { ...p, icon: d?.icon ?? null, ring: d?.ring ?? null } : p));
+    closeSheets();
+    banner(clear ? 'Back to initials.' : 'Icon saved.', 'ok');
+  }
+
+  /** Every tap that belongs to the icon sheet or opens it. True if handled. */
+  function iconClick(ev) {
+    const open = ev.target.closest('[data-map-iconfor]');
+    if (open) { openIconSheet(open.dataset.mapIconfor); return true; }
+    if (ev.target.closest('[data-map-myicon]')) {
+      const me = mePerson();
+      if (me) openIconSheet(me.key);
+      return true;
+    }
+    const e = st.iconEdit;
+    if (!e) return false;
+    const ic = ev.target.closest('[data-mi-icon]');
+    if (ic) { e.icon = e.icon === ic.dataset.miIcon ? null : ic.dataset.miIcon; repaintChoice(); return true; }
+    const ring = ev.target.closest('[data-mi-ring]');
+    if (ring) { e.ring = ring.dataset.miRing || null; repaintChoice(); return true; }
+    const cat = ev.target.closest('[data-mi-cat]');
+    if (cat) { e.cat = cat.dataset.miCat; refilter(); return true; }
+    if (ev.target.closest('[data-mi-save]')) { saveIcon(false); return true; }
+    if (ev.target.closest('[data-mi-reset]')) { saveIcon(true); return true; }
+    return false;
+  }
+
   function wire() {
     const el = host();
     el.addEventListener('click', (ev) => {
       // The sheets' own taps, before anything underneath them.
       if (ev.target.closest('[data-map-cancel]')) { closeSheets(); return; }
+      if (iconClick(ev)) return;
       if (ev.target.closest('[data-map-save]')) { save(); return; }
       if (ev.target.closest('[data-map-del]')) { askDelete(); return; }
       const ic = ev.target.closest('[data-map-icon]');
@@ -2581,6 +2735,10 @@ export function createMapTab(deps) {
 
     /* The day's name is a native date input. `change` fires once the wheel
        settles on iOS, and on every pick elsewhere. */
+    el.addEventListener('input', (ev) => {
+      if (ev.target.id === 'mi-q' && st.iconEdit) { st.iconEdit.q = ev.target.value; refilter(); }
+    });
+
     el.addEventListener('change', (ev) => {
       if (ev.target.matches?.('[data-map-date]') && ev.target.value) setDay(ev.target.value);
     });

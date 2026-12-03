@@ -1,6 +1,7 @@
 /**
- * Arrival / departure pushes for saved places: "Vida arrived at Work",
- * "Devon left Home".
+ * Arrival / departure pushes for saved places: "🦊 Vida just rolled into
+ * Home 🏠", "Devon left Work — safe travels 🚗". The words themselves live in
+ * src/place-alert-text.ts; nothing in this file decides them.
  *
  * WHAT IT READS. Only the visit machine in src/people.ts, through the
  * read-only `People.alertView()`: the open visit (already through hysteresis
@@ -37,6 +38,7 @@
 import Database from 'better-sqlite3';
 import { join } from 'node:path';
 import { FUTURE_TOLERANCE_MS } from './people.js';
+import { funText, pickIndex, poolFor, randomPicker } from './place-alert-text.js';
 
 export type AlertKind = 'arrive' | 'leave';
 export type AlertMode = 'live' | 'dry-run' | 'off';
@@ -192,9 +194,27 @@ export function recipients(
   return { send, skipped };
 }
 
-/** The words on the lock screen. Person and place names, never a position. */
-export function alertText(e: PlaceEvent, personName: string, viewer: string, timeLabel: string): { title: string; body: string } {
-  const who = viewer === e.person ? 'You' : personName;
+/**
+ * Which playful line an event gets: a template index (see
+ * src/place-alert-text.ts), plus what the template needs to know beyond the
+ * event itself. Chosen ONCE per event so everybody told sees the same line.
+ */
+export interface Flair { index: number; emoji?: string; placeKind?: string | null; pet?: boolean }
+
+/**
+ * The words on the lock screen. Person and place names, never a position.
+ *
+ * With `flair` (what the engine always passes) the title is one of the
+ * playful templates in src/place-alert-text.ts; without it, the plain
+ * "Vida arrived at Work" — kept as the fallback and as the reference wording.
+ */
+export function alertText(e: PlaceEvent, personName: string, viewer: string, timeLabel: string, flair?: Flair): { title: string; body: string } {
+  const self = viewer === e.person;
+  if (flair) {
+    const title = funText({ kind: e.kind, who: personName, place: e.place_name, placeKind: flair.placeKind, emoji: flair.emoji, pet: flair.pet }, flair.index, self);
+    return { title, body: timeLabel };
+  }
+  const who = self ? 'You' : personName;
   const title = e.kind === 'arrive' ? `${who} arrived at ${e.place_name}` : `${who} left ${e.place_name}`;
   return { title, body: timeLabel };
 }
@@ -207,9 +227,15 @@ export interface AlertsDeps {
   tz: string;
   cfg: AlertConfig;
   people: {
-    list(): Array<{ key: string; name: string; visible_to: string[] }>;
+    list(): Array<{ key: string; name: string; visible_to: string[]; ha_person?: string | null }>;
     alertView(person: string): Observation | null;
+    /** The saved places, for the icon kind that picks a message pool. Optional: a bare stub still works. */
+    places?(): Array<{ id: string; icon: string | null }>;
   };
+  /** The person's chosen map emoji ('' for none), prefixed to their pushes. */
+  emojiOf?: (person: string) => string;
+  /** Template picker, `n` → [0, n). Math.random when absent; tests pass seededPicker(). */
+  pick?: (n: number) => number;
   /** Every casa user who could be told anything, with their role. */
   viewers: () => Viewer[];
   push: {
@@ -237,6 +263,8 @@ export class PlaceAlerts {
   private db: Database.Database;
   private timer: ReturnType<typeof setInterval> | null = null;
   private lastSent = new Map<string, number>();
+  /** Last template index per pool, so the same line never comes up twice running. */
+  private lastLine = new Map<string, number>();
   private busy = new Set<string>();
   readonly counts = { sent: 0, would_send: 0, failed: 0, pruned: 0, stale: 0, implausible: 0, duplicate: 0, quiet_hours: 0 };
   last_error: string | null = null;
@@ -401,8 +429,9 @@ export class PlaceAlerts {
     this.lastSent.set(cooldownKey(e), now);
     if (send.length === 0) return this.record({ ...base, verdict: 'no_recipients', to: [], skipped, errors: [] });
     const errors: string[] = [];
+    const flair = this.flairFor(e, pc);
     for (const viewer of send) {
-      const { title, body } = alertText(e, pc?.name ?? e.person, viewer, this.timeLabel(e.at_ms));
+      const { title, body } = alertText(e, pc?.name ?? e.person, viewer, this.timeLabel(e.at_ms), flair);
       if (this.deps.mode === 'dry-run') {
         this.counts.would_send += 1;
         this.deps.log(`place-alerts DRY RUN: would push to ${viewer}: "${title}" (${body})`);
@@ -426,6 +455,20 @@ export class PlaceAlerts {
       }
     }
     return this.record({ ...base, verdict: 'send', to: send, skipped, errors });
+  }
+
+  /** Pick this event's line. Pure presentation: no gate above reads it. */
+  private flairFor(e: PlaceEvent, pc: { ha_person?: string | null } | undefined): Flair {
+    let placeKind: string | null = null;
+    try { placeKind = this.deps.people.places?.().find((q) => q.id === e.place_id)?.icon ?? null; } catch { /* the name still guesses a pool */ }
+    // A pet is a tracker: a member with no `person` entity (PersonLive.kind).
+    const pet = !!pc && !pc.ha_person;
+    const pool = poolFor({ kind: e.kind, place: e.place_name, placeKind, pet });
+    const index = pickIndex(pool.list.length, this.lastLine.get(pool.key), this.deps.pick ?? randomPicker);
+    this.lastLine.set(pool.key, index);
+    let emoji = '';
+    try { emoji = this.deps.emojiOf?.(e.person) ?? ''; } catch { /* no emoji is fine */ }
+    return { index, emoji, placeKind, pet };
   }
 
   /** One clearly labelled test push to the caller's OWN devices. */
