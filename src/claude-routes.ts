@@ -280,6 +280,24 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
   });
 
   /**
+   * Folder picker for New project: the sub-folders of `?path=` (default: the
+   * user's home) on a machine, from its runner (op list_dirs, feature browse1).
+   * Same gate as adding a project; the runner confines it to the user's home
+   * (or a configured root) and returns directory names only. 404 unknown
+   * runner; 409 runner_offline, runner_needs_update; 502 runner_error with the
+   * runner's reason (not a folder, outside the allowed roots, ...).
+   */
+  app.get<{ Params: { runner: string }; Querystring: { path?: string } }>('/api/v1/claude/runners/:runner/dirs', async (req, reply) => {
+    const p = gate(req, reply);
+    if (!p) return;
+    const path = typeof req.query?.path === 'string' ? req.query.path.trim() : '';
+    if (path.length > 1000) return reply.code(400).send({ error: 'path_required', detail: 'a folder path of up to 1000 characters' });
+    if (!hub!.entries.some((e) => e.id === req.params.runner)) return notFound(reply);
+    log(p, req, req.params.runner, { browse: path || '(home)' });
+    try { return await hub!.listDirs(req.params.runner, path); } catch (err) { return fail(reply, err); }
+  });
+
+  /**
    * Update a machine's runner to origin/main (runner/src/update.mjs). Answers
    * 202 as soon as the runner has started; progress and the result ride the
    * overview (`runners[].update`). 409 sessions_live lists what is running

@@ -14,7 +14,7 @@ import Fastify from 'fastify';
 import { WebSocketServer, WebSocket } from 'ws';
 import { ClaudeHub, ClaudeStore, FEATURES, authenticateRunner, checkProjectList, parseRunners, secretHash } from '../dist/claude.js';
 import { registerClaudeRoutes } from '../dist/claude-routes.js';
-import { canAddProject, folderHint, listHtml, newHtml, newProjectHtml } from '../web/assets/claude-view.js';
+import { browseHtml, canAddProject, canBrowse, folderHint, listHtml, newHtml, newProjectHtml } from '../web/assets/claude-view.js';
 
 const SECRET = 'p'.repeat(48);
 const ENTRY = `ct105:personal:${secretHash(SECRET)},workpc:work:${secretHash('q'.repeat(48))}`;
@@ -42,11 +42,12 @@ async function setup() {
   const close = () => { for (const c of wss.clients) c.terminate(); wss.close(); app.close(); };
   closers.push(close);
   const post = (url, payload = {}) => app.inject({ method: 'POST', url, payload });
-  return { hub, store, audits, post, url: `ws://127.0.0.1:${wss.address().port}` };
+  const get = (url) => app.inject({ method: 'GET', url });
+  return { get, hub, store, audits, post, url: `ws://127.0.0.1:${wss.address().port}` };
 }
 
 /** A runner that keeps its own list, as runner/src/runner.mjs addProject does. */
-async function fakeRunner(url, { features = ['team1', 'handoff1', 'accounts1', 'retire1', 'update1', 'projects1'], onAdd } = {}) {
+async function fakeRunner(url, { features = ['team1', 'handoff1', 'accounts1', 'retire1', 'update1', 'projects1', 'browse1'], onAdd } = {}) {
   const ws = new WebSocket(url, { headers: { Authorization: `Bearer casarun1.ct105.${SECRET}` } });
   const got = [];
   const projects = [...HOME];
@@ -59,6 +60,7 @@ async function fakeRunner(url, { features = ['team1', 'handoff1', 'accounts1', '
       data = onAdd ? onAdd(f.args) : null;
       if (!data) { const p = { name: f.args.name, path: f.args.path }; projects.splice(projects.length - 1, 0, p); data = { project: p, projects }; }
     }
+    if (f.op === 'list_dirs') data = f.args.path === '/etc' ? new Error('/etc is outside the folders this runner may use') : { path: f.args.path || '/home/agent', parent: f.args.path ? '/home/agent' : null, roots: ['/home/agent'], dirs: ['a', 'b'], truncated: false, file: 'secret.txt' };
     ws.send(JSON.stringify({ type: 'reply', rid: f.rid, ok: !(data instanceof Error), ...(data instanceof Error ? { error: data.message } : { data }) }));
   });
   await new Promise((r) => ws.on('open', r));
@@ -205,4 +207,60 @@ test('page: after adding, New session opens on the new project with Manager on',
   const html = newHtml({ runners: [r], sessions: [], projects: [] }, { runner: 'ct105', project: 'Garden', manager: true });
   assert.match(html, /value="Garden" checked/);
   assert.match(html, /name="manager" checked/);
+});
+
+// ----------------------------------------------------------------- browse ---
+
+test('GET …/dirs: relayed to the runner (home when no path), only the known fields come back, audited', async () => {
+  const h = await setup();
+  const r = await fakeRunner(h.url);
+  const home = await h.get('/api/v1/claude/runners/ct105/dirs');
+  assert.equal(home.statusCode, 200, home.body);
+  assert.deepEqual(home.json(), { runner: 'ct105', path: '/home/agent', parent: null, roots: ['/home/agent'], dirs: ['a', 'b'], truncated: false });
+  assert.deepEqual(r.got.find((f) => f.op === 'list_dirs').args, {}, 'no path = the runner picks home');
+  const sub = await h.get('/api/v1/claude/runners/ct105/dirs?path=' + encodeURIComponent('/home/agent/a'));
+  assert.equal(sub.json().path, '/home/agent/a');
+  assert.equal(sub.json().parent, '/home/agent');
+  assert.ok(h.audits.some((a) => a.method === 'GET /api/v1/claude/runners/:runner/dirs'));
+  r.ws.close();
+});
+
+test('GET …/dirs refusals: unknown runner 404, offline 409, old runner 409 and nothing sent, the runner\'s reason 502', async () => {
+  const h = await setup();
+  assert.equal((await h.get('/api/v1/claude/runners/nope/dirs')).statusCode, 404);
+  assert.equal((await h.get('/api/v1/claude/runners/workpc/dirs')).json().error, 'runner_offline');
+  const old = await fakeRunner(h.url, { features: ['team1', 'projects1'] });
+  const o = await h.get('/api/v1/claude/runners/ct105/dirs');
+  assert.equal(o.statusCode, 409);
+  assert.equal(o.json().error, 'runner_needs_update');
+  assert.ok(!old.got.some((f) => f.op === 'list_dirs'));
+  old.ws.close();
+  await until(() => !h.hub.online('ct105'));
+  const r = await fakeRunner(h.url);
+  const bad = await h.get('/api/v1/claude/runners/ct105/dirs?path=/etc');
+  assert.equal(bad.statusCode, 502);
+  assert.match(bad.json().detail, /outside the folders/);
+  r.ws.close();
+});
+
+test('page: Browse is offered with browse1 and off, with the update notice, without it; the panel shows path, folders, Up and Select', () => {
+  const f = newProjectHtml({ runners: [runner({ features: ['team1', 'projects1', 'browse1'] })], sessions: [] });
+  assert.match(f, /data-browse-open>Browse…/);
+  const old = newProjectHtml({ runners: [runner()], sessions: [] });
+  assert.match(old, /data-browse-open disabled>Browse…/);
+  assert.match(old, /Browse needs a runner update/);
+  assert.match(old, /name="path"/, 'typing still works');
+  assert.ok(canBrowse(runner({ features: ['browse1'] })) && !canBrowse(runner()) && !canBrowse(runner({ features: ['browse1'], online: false })));
+  const b = { runner: 'ct105', path: '/home/agent/x', parent: '/home/agent', roots: ['/home/agent'], dirs: ['a<b>', 'c'], truncated: false, loading: false, error: '' };
+  const html = browseHtml(b);
+  assert.match(html, /<b>\/home\/agent\/x<\/b>/);
+  assert.match(html, /data-browse-go="\/home\/agent\/x\/a&lt;b&gt;"/, 'escaped, joined onto the path');
+  assert.match(html, /data-browse-up data-browse-go="\/home\/agent"/);
+  assert.match(html, /data-browse-pick>Select this folder/);
+  assert.match(browseHtml({ ...b, parent: null }), /data-browse-up disabled/);
+  assert.match(browseHtml({ ...b, error: 'nope' }), /data-browse-pick disabled/);
+  const win = browseHtml({ ...b, parent: null, path: 'C:\\Users\\d', roots: ['C:\\Users\\d', 'R:\\'] });
+  assert.ok(win.includes('data-browse-go="C:\\Users\\d\\a&lt;b&gt;"'), 'joined with a backslash');
+  assert.ok(win.includes('class="cbroot" data-browse-go="R:\\"'), 'other drives are offered');
+  assert.match(newProjectHtml({ runners: [runner({ features: ['projects1', 'browse1'] })] }, {}, {}, b), /class="cbrowse"/);
 });

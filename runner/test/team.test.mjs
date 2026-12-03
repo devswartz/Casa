@@ -873,7 +873,7 @@ test('a worktree root inside a project\'s repository turns teams off at probe', 
   assert.ok(r.team);
   await r.probe();
   assert.equal(r.team, null);
-  assert.deepEqual(r.hello().features, ['handoff1', 'accounts1', 'retire1', 'wake1']); // teams off; Hand off and accounts stay
+  assert.deepEqual(r.hello().features, ['handoff1', 'accounts1', 'retire1', 'wake1', 'browse1']); // teams off; Hand off and accounts stay
 });
 
 test('gitEnv carries no secrets', () => {

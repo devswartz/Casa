@@ -795,19 +795,48 @@ export function folderHint(r) {
   return `${base.replace(/[\\/]+$/, '')}${sep}folder`;
 }
 
-export function newProjectHtml(ov, form = {}, st = {}) {
+/** Folder browsing needs the runner's `browse1`; an older runner keeps manual typing only. */
+export const canBrowse = (r) => !!r?.online && (r.features || []).includes('browse1');
+
+/**
+ * The folder picker's panel: where it is, the sub-folders to tap into, Up,
+ * and Select. `b` = {runner, loading, error, path, parent, roots, dirs, truncated}.
+ */
+export function browseHtml(b) {
+  if (!b) return '';
+  const sep = String(b.path || (b.roots || [])[0] || '/').includes('\\') ? '\\' : '/';
+  const join = (d) => `${String(b.path).replace(/[\\/]+$/, '')}${sep}${d}`;
+  const rows = (b.dirs || []).map((d) => `<button type="button" class="cbrow" data-browse-go="${esc(join(d))}"><span>${esc(d)}</span>${svg('chevron_right')}</button>`).join('');
+  const roots = (b.roots || []).length > 1 ? `<div class="cbroots">${b.roots.map((x) => `<button type="button" class="cbroot" data-browse-go="${esc(x)}">${esc(x)}</button>`).join('')}</div>` : '';
+  return `<div class="cbrowse" role="group" aria-label="Choose a folder">
+    <div class="cbpath"><b>${esc(b.path || 'Home')}</b>${b.loading ? '<s>Loading…</s>' : ''}</div>
+    ${b.error ? `<div class="cwarn" role="alert">${esc(b.error)}</div>` : ''}
+    ${roots}
+    <div class="cbbar">
+      <button type="button" class="cbup" data-browse-up${b.parent && !b.loading ? ` data-browse-go="${esc(b.parent)}"` : ' disabled'}>Up</button>
+      <button type="button" class="cnew" data-browse-pick${b.path && !b.loading && !b.error ? '' : ' disabled'}>Select this folder</button>
+      <button type="button" class="cbclose" data-browse-close>Cancel</button>
+    </div>
+    <div class="cbrows">${rows || (b.loading || b.error ? '' : '<p class="empty">No sub-folders here.</p>')}${b.truncated ? '<p class="empty">Only the first folders are shown.</p>' : ''}</div>
+  </div>`;
+}
+
+export function newProjectHtml(ov, form = {}, st = {}, browse = null) {
   const back = `<div class="chead"><button class="back" data-back type="button" aria-label="Back to sessions">${svg('chevron_left')}<span>Sessions</span></button><b>New project</b></div>`;
   const runners = (ov?.runners || []).filter((r) => r.online);
   if (!runners.length) return `${back}<p class="empty">No machine is online.</p>`;
   const r = runners.find((x) => x.id === form.runner) || runners.find(canAddProject) || runners[0];
   const ok = canAddProject(r);
   const hint = folderHint(r);
+  const canB = canBrowse(r);
   return `${back}
     <form class="cform cnewproj" data-form="newproj">
       ${runners.length > 1 ? `<label>Machine<select name="runner">${runners.map((x) => `<option value="${esc(x.id)}"${x.id === r.id ? ' selected' : ''}>${esc(machineName(x, ov))}</option>`).join('')}</select></label>` : `<input type="hidden" name="runner" value="${esc(r.id)}">`}
       ${ok ? '' : `<div class="cwarn">${esc(machineName(r, ov))}'s runner needs an update before it can add projects (Usage → Machines → Update).</div>`}
       <label>Name<input name="name" type="text" maxlength="60" autocomplete="off" autocapitalize="words" required value="${esc(form.name || '')}" placeholder="Garden planner"></label>
       <label>Folder<input name="path" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" required value="${esc(form.path || '')}"${hint ? ` placeholder="${esc(hint)}"` : ''}><s>An existing folder on ${esc(machineName(r, ov))}, under its user's home. Running sessions are not touched.</s></label>
+      <button type="button" class="cbbtn" data-browse-open${canB ? '' : ' disabled'}>Browse…</button>${canB ? '' : `<s class="cbnote">Browse needs a runner update (Usage → Machines → Update); type the folder instead.</s>`}
+      ${canB && browse && browse.runner === r.id ? browseHtml(browse) : ''}
       ${st.error ? `<div class="cwarn" role="alert">Not added: ${esc(st.error)}</div>` : ''}
       <button class="cnew" type="submit"${ok && !st.busy ? '' : ' disabled'}>${st.busy ? 'Adding…' : 'Add project'}</button>
       ${(r.projects || []).length ? `<div class="cfl">Already on ${esc(machineName(r, ov))}</div><div class="cchips">${r.projects.map((p) => `<div class="cchip"><span><b>${esc(p.name)}</b><s>${esc(p.path)}</s></span></div>`).join('')}</div>` : ''}

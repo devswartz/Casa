@@ -101,7 +101,7 @@ test('migration: an existing claude_sessions table gains the team columns in pla
 test('casa advertises team1 in its welcome', async () => {
   const h = await setup();
   const r = await fakeRunner(h.url);
-  assert.deepEqual(r.got.find((f) => f.type === 'welcome').features, ['scan1', 'team1', 'handoff1', 'accounts1', 'update1', 'xproj1', 'projects1']);
+  assert.deepEqual(r.got.find((f) => f.type === 'welcome').features, ['scan1', 'team1', 'handoff1', 'accounts1', 'update1', 'xproj1', 'projects1', 'browse1']);
   r.ws.close(); h.close();
 });
 

@@ -15,6 +15,7 @@ import { classify, liveRegistry, tagTranscripts } from './external.mjs';
 import { normalizeStored } from './normalize.mjs';
 import { withinProjects } from './config.mjs';
 import { addProject, checkProject } from './projects.mjs';
+import { listDirs } from './browse.mjs';
 import { MANAGER_MODE, Team, textOfContent } from './team.mjs';
 import { Worktrees } from './worktree.mjs';
 import { digest, gitState, saveDoc } from './handoff.mjs';
@@ -47,8 +48,12 @@ import { sendWake } from './wake.mjs';
  * `add_project {name, path}` adds a project live, written to the config file
  * (src/projects.mjs); the reply and a `projects` frame (to a casa that
  * welcomed `projects1`) carry the new list.
+ *
+ * `browse1`: op `list_dirs {path?}` names the sub-folders of one folder under
+ * the user's home (or a configured projectRoot), for the New project folder
+ * picker (src/browse.mjs).
  */
-export const RUNNER_FEATURES = Object.freeze(['team1', 'handoff1', 'accounts1', 'retire1', 'update1', 'wake1', 'projects1']);
+export const RUNNER_FEATURES = Object.freeze(['team1', 'handoff1', 'accounts1', 'retire1', 'update1', 'wake1', 'projects1', 'browse1']);
 
 /** The usage check's whole session: one Haiku turn, no tools, no settings, not persisted. */
 export const PROBE_PROMPT = 'Reply with the single word OK.';
@@ -666,6 +671,7 @@ export class Runner {
         return this.team.transfer(n, { sid: String(a.new_sid), content: a.content, settings: t, title: a.title ?? null, model: a.model ?? null });
       }
       case 'add_project': return this.addProject(a);
+      case 'list_dirs': return listDirs(a.path, { roots: [this.o.parentEnv.HOME ?? this.o.parentEnv.USERPROFILE ?? homedir(), ...(this.c.projectRoots ?? [])] });
       case 'self_update': return await this.selfUpdate(a);
       case 'wake': return await (this.o.wake ?? sendWake)({ mac: a.mac, broadcast: a.broadcast, ip: a.ip });
       default: throw new Error(`unknown op ${op}`);

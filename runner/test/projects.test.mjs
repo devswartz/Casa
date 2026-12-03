@@ -189,3 +189,16 @@ test('runner: a project whose git repository holds the worktree root is refused 
   await assert.rejects(r.addProject({ name: 'x', path: join(s.home, 'new', 'sub') }), /holds this runner's worktrees/);
   assert.equal((await r.addProject({ name: 'y', path: join(s.home, 'thymble', '..', 'cfg', '..', 'file.txt', '..', 'movies-tv') }).catch((e) => e)).message, `${join(s.home, 'movies-tv')} is already project Movies & TV`);
 });
+
+test('runner: browse1 is advertised; list_dirs answers under home only and never mentions files', async () => {
+  const { r, req, home } = makeRunner({ noPath: true });
+  assert.ok(r.hello().features.includes('browse1'), 'browsing needs no config file path');
+  const ok = await req('list_dirs', {});
+  assert.equal(ok.ok, true, ok.error);
+  assert.equal(ok.data.path, home);
+  assert.ok(ok.data.dirs.includes('thymble') && !JSON.stringify(ok.data).includes('file.txt'));
+  const sub = await req('list_dirs', { path: `${home}/new` });
+  assert.deepEqual(sub.data.dirs, ['sub']);
+  assert.equal(sub.data.parent, home);
+  assert.match((await req('list_dirs', { path: '/etc' })).error, /outside the folders/);
+});

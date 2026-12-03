@@ -297,6 +297,17 @@ pre.code{margin:6px 0;padding:9px 10px;border-radius:10px;background:rgba(0,0,0,
 .cnewproj input[type=text]{font:inherit;font-size:16px;font-weight:500;color:var(--ink);padding:10px 12px;border-radius:10px;border:0;background:rgba(255,255,255,.08)}
 .cnewproj label s{text-decoration:none;font-weight:500;color:var(--mute)}
 .cnewproj .cnew{margin-bottom:4px}
+.cnewproj .cbbtn{align-self:flex-start;font:inherit;font-weight:600;color:var(--ink);padding:9px 14px;border-radius:10px;border:0;background:rgba(255,255,255,.1);cursor:pointer}
+.cnewproj .cbbtn:disabled{opacity:.45;cursor:default}
+.cnewproj .cbnote{text-decoration:none;font-size:13px;color:var(--mute)}
+.cbrowse{display:grid;gap:8px;padding:10px;border-radius:12px;background:rgba(255,255,255,.05)}
+.cbpath{display:flex;gap:8px;align-items:baseline;word-break:break-all}.cbpath s{text-decoration:none;color:var(--mute);font-size:13px}
+.cbbar{display:flex;gap:8px;flex-wrap:wrap}.cbbar .cnew{flex:1;margin:0}
+.cbbar .cbup,.cbbar .cbclose,.cbroot{font:inherit;color:var(--ink);padding:9px 14px;border-radius:10px;border:0;background:rgba(255,255,255,.1);cursor:pointer}
+.cbbar button:disabled{opacity:.45;cursor:default}
+.cbroots{display:flex;gap:6px;flex-wrap:wrap}
+.cbrows{display:grid;gap:2px;max-height:50vh;overflow-y:auto}
+.cbrow{display:flex;justify-content:space-between;align-items:center;font:inherit;color:var(--ink);text-align:left;padding:11px 10px;border:0;border-radius:8px;background:transparent;cursor:pointer;word-break:break-all}.cbrow:active{background:rgba(255,255,255,.08)}
 
 /* Wide screens: the list beside the conversation. */
 @media (min-width:1024px){

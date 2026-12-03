@@ -1543,7 +1543,7 @@ const CL = {
   ext: {}, extView: null, extPoll: 0, extTick: 0,
   term: { machine: 'all', open: new Set(), unwire: null }, // the Terminals page (terminals-view.js)
   form: {}, sending: false,
-  np: { form: {}, st: {} }, // New project: the form's values and {busy, error}
+  np: { form: {}, st: {}, browse: null }, // New project: the form's values and {busy, error}
   closed: {}, // list groups the viewer collapsed, by key; outlives every repaint
   ui: { edit: false }, // the home's Projects section in Edit (Archive / Hide project on each row)
   team: null, teamTimer: 0, teamSaved: null, // the open session's team (strip, worker head)
@@ -2418,7 +2418,9 @@ function claudeWire(el) {
     if (ru) { if (!ru.disabled) runnerUpdateAsk(ru.dataset.rupdate); return; }
     if (t.closest('[data-proj-edit]')) { CL.ui.edit = !CL.ui.edit; claudeRepaintLists(); return; }
     if (t.closest('[data-proj-older]')) { CL.ui.older = !CL.ui.older; claudeRepaintLists(); return; }
-    if (t.closest('[data-proj-new]')) { CL.np = { form: {}, st: {} }; claudeGo('claude/newproject'); return; }
+    const bo = t.closest('[data-browse-open],[data-browse-go],[data-browse-pick],[data-browse-close]');
+    if (bo && t.closest('form[data-form="newproj"]')) { if (!bo.disabled) claudeBrowse(bo); return; }
+    if (t.closest('[data-proj-new]')) { CL.np = { form: {}, st: {}, browse: null }; claudeGo('claude/newproject'); return; }
     if (t.closest('[data-terminals]')) { claudeGo('claude/terminals'); return; }
     if (t.closest('[data-archive-page]')) { claudeGo('claude/archive'); return; }
     if (t.closest('[data-latest]')) { CL.follow?.latest(); return; }
@@ -2520,7 +2522,7 @@ function claudeWire(el) {
     if (t.matches('[data-ctl="model"]')) { if (t.value) claudePost('model', { model: t.value }); return; }
     if (t.name === 'runner' && t.closest('form[data-form="newproj"]')) {
       const fd = new FormData(t.closest('form'));
-      CL.np = { form: { runner: fd.get('runner'), name: fd.get('name'), path: fd.get('path') }, st: {} };
+      CL.np = { form: { runner: fd.get('runner'), name: fd.get('name'), path: fd.get('path') }, st: {}, browse: null };
       renderClaude(CL.route);
       return;
     }
@@ -2639,7 +2641,7 @@ async function renderClaude(route) {
   if (sub === 'newproject') {
     CL.sid = null; CL.session = null;
     claudeFocus();
-    main(newProjectHtml(CL.ov, CL.np.form, CL.np.st));
+    main(newProjectHtml(CL.ov, CL.np.form, CL.np.st, CL.np.browse));
     return;
   }
   if (sub === 'ext') {
@@ -2989,7 +2991,7 @@ async function claudeAddProject(form) {
   const fd = new FormData(form);
   const runner = String(fd.get('runner') || '');
   const body = { name: String(fd.get('name') || '').trim(), path: String(fd.get('path') || '').trim() };
-  const paint = (st) => { CL.np = { form: { runner, ...body }, st }; if (CL.route === 'claude/newproject') renderClaude(CL.route); };
+  const paint = (st) => { CL.np = { form: { runner, ...body }, st, browse: null }; if (CL.route === 'claude/newproject') renderClaude(CL.route); };
   paint({ busy: true });
   let d = {};
   try {
@@ -2998,9 +3000,45 @@ async function claudeAddProject(form) {
     if (!r.ok) { paint({ error: d.detail || d.error || `HTTP ${r.status}` }); return; }
   } catch (err) { paint({ error: err?.message || 'network error' }); return; }
   try { CL.ov = await apiJson('/api/v1/claude'); } catch { /* the overview frame follows */ }
-  CL.np = { form: {}, st: {} };
+  CL.np = { form: {}, st: {}, browse: null };
   CL.form = { runner, project: d.project?.name || body.name, manager: true };
   if (CL.route === 'claude/newproject') claudeReplace('claude/new');
+}
+
+/**
+ * New project's folder picker. Keeps what was typed, asks the selected
+ * machine's runner for one folder's sub-folders (GET …/runners/:r/dirs) and
+ * repaints; Select this folder fills the Folder box. A stale answer (another
+ * folder or machine tapped since) is dropped.
+ */
+async function claudeBrowse(btn) {
+  const form = btn.closest('form');
+  const fd = new FormData(form);
+  const runner = String(fd.get('runner') || '');
+  CL.np.form = { runner, name: String(fd.get('name') || ''), path: String(fd.get('path') || '') };
+  const repaint = () => { if (CL.route === 'claude/newproject') renderClaude(CL.route); };
+  if (btn.matches('[data-browse-close]')) { CL.np.browse = null; repaint(); return; }
+  if (btn.matches('[data-browse-pick]')) {
+    if (CL.np.browse?.path) CL.np.form.path = CL.np.browse.path;
+    CL.np.browse = null; repaint(); return;
+  }
+  const want = btn.matches('[data-browse-go]') ? btn.dataset.browseGo : (CL.np.form.path || '');
+  const seq = (CL.np.seq = (CL.np.seq || 0) + 1);
+  CL.np.browse = { ...(CL.np.browse?.runner === runner ? CL.np.browse : {}), runner, loading: true, error: '' };
+  repaint();
+  const done = (b) => { if (CL.np.seq !== seq) return; CL.np.browse = { runner, ...b }; repaint(); };
+  const get = async (p) => {
+    const r = await api(`/api/v1/claude/runners/${encodeURIComponent(runner)}/dirs${p ? `?path=${encodeURIComponent(p)}` : ''}`);
+    const d = await r.json().catch(() => ({}));
+    return r.ok ? d : { err: d.detail || d.error || `HTTP ${r.status}` };
+  };
+  try {
+    let d = await get(want);
+    // A typed path that is not browsable (missing, outside home) opens at home instead.
+    if (d.err && btn.matches('[data-browse-open]') && want) d = await get('');
+    if (d.err) { const keep = CL.np.browse; done({ ...keep, loading: false, error: d.err }); return; }
+    done({ ...d, loading: false, error: '' });
+  } catch (err) { const keep = CL.np.browse; done({ ...keep, loading: false, error: err?.message || 'network error' }); }
 }
 
 async function claudeHideProject(runner, project, hidden) {
