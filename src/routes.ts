@@ -429,10 +429,10 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
     media: deps.media ?? new Media(mediaConfigFromEnv()),
     books: deps.books ?? new Books(booksConfigFromEnv()),
   }));
-  registerMoviesRoutes(app, { media: mb.media, audit, gate, signingSecret: env.signingSecret });
-  registerBooksRoutes(app, { books: mb.books, audit, gate, signingSecret: env.signingSecret });
+  registerMoviesRoutes(app, { media: mb.media, audit, gate, signingSecret: mb.secret });
+  registerBooksRoutes(app, { books: mb.books, audit, gate, signingSecret: mb.secret });
   if (mb.media instanceof DemoMedia) {
-    registerMediaDemoRoutes(app, mb.media, env.signingSecret);
+    registerMediaDemoRoutes(app, mb.media, mb.secret);
     app.log.info('media: SAMPLE library (reviewer demo) — no Audiobookshelf, Jellyfin or Jellyseerr is contacted');
   }
 

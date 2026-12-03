@@ -764,10 +764,20 @@ export class DemoMedia extends Media {
 
 // ==================================================================== wiring ===
 
-/** The two media backends for this process: the sample library, or the real clients. */
-export function mediaBackends(demo: boolean, signingSecret: string, real: () => { media: Media; books: Books }): { media: Media; books: Books; demo: boolean } {
-  if (!demo) return { ...real(), demo: false };
-  return { media: new DemoMedia(signingSecret), books: new DemoBooks(signingSecret), demo: true };
+/**
+ * The two media backends for this process: the sample library, or the real
+ * clients. `secret` is what the media routes must sign and verify with.
+ *
+ * The reviewer demo deliberately has NO CASA_SIGNING_SECRET (docker-compose.yml,
+ * test/demo.test.mjs), and verify() rejects everything when the secret is
+ * empty, so every sample cover, audio file and the clip answered 403 on the
+ * live demo. The sample library signs only its own invented bytes, so it gets
+ * a random per-process secret instead; links simply expire on restart.
+ */
+export function mediaBackends(demo: boolean, signingSecret: string, real: () => { media: Media; books: Books }): { media: Media; books: Books; demo: boolean; secret: string } {
+  if (!demo) return { ...real(), demo: false, secret: signingSecret };
+  const secret = signingSecret || randomBytes(32).toString('base64url');
+  return { media: new DemoMedia(secret), books: new DemoBooks(secret), demo: true, secret };
 }
 
 /**

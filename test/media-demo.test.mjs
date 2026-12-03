@@ -127,17 +127,17 @@ test('ranges: 206 with Content-Range, 416 past the end, 200 without', async () =
 // ------------------------------------------------------------ the routes ---
 
 /** The real routes over the demo backends, with every fetch in the process watched. */
-async function demoApp() {
-  const media = new DemoMedia(SECRET);
-  const books = new DemoBooks(SECRET);
+async function demoApp(signingSecret = SECRET) {
+  // Built exactly as routes.ts builds it: mediaBackends() picks the backends AND the secret.
+  const { media, books, secret } = mediaBackends(true, signingSecret, () => { throw new Error('no real clients in demo mode'); });
   const a = Fastify();
   a.decorateRequest('principal', null);
   a.addHook('preHandler', async (req) => { req.principal = { sub: 's', user: req.headers['x-user'] ?? 'reviewer', role: 'admin', device: null }; });
   const audit = { log: () => {} };
   const gate = (req) => req.principal;
-  registerMoviesRoutes(a, { media, audit, gate, signingSecret: SECRET });
-  registerBooksRoutes(a, { books, audit, gate, signingSecret: SECRET });
-  registerMediaDemoRoutes(a, media, SECRET);
+  registerMoviesRoutes(a, { media, audit, gate, signingSecret: secret });
+  registerBooksRoutes(a, { books, audit, gate, signingSecret: secret });
+  registerMediaDemoRoutes(a, media, secret);
   const get = async (url, headers = {}) => a.inject({ method: 'GET', url, headers });
   const post = async (url, body, headers = {}) => a.inject({ method: 'POST', url, payload: body, headers });
   return { a, get, post, media, books };
@@ -190,6 +190,32 @@ test('audiobooks: home, detail, play, seek a file, sync and close, resume', asyn
   // per person: someone else's shelf is untouched
   assert.equal((await get('/api/v1/books/home', { 'x-user': 'someone' })).json().continue_listening.length, 1);
   assert.equal((await get('/api/v1/books/items/nope')).statusCode, 404);
+});
+
+test('the live demo has NO signing secret, and covers, audio, posters and the clip still load', async () => {
+  // docker-compose.yml gives casa-demo no CASA_SIGNING_SECRET (test/demo.test.mjs
+  // asserts it). With the empty secret passed through, every signed byte route
+  // answered 403 on demo.devswartz.com on 2026-12-03 while the suite (which
+  // always had a secret) was green.
+  const routes = readFileSync(join(root, 'src/routes.ts'), 'utf8');
+  for (const r of ['registerMoviesRoutes', 'registerBooksRoutes', 'registerMediaDemoRoutes']) {
+    assert.match(routes, new RegExp(`${r}\\(app,[^\\n]*mb\\.secret`), `${r} must use the secret mediaBackends chose`);
+  }
+  const a1 = mediaBackends(true, '', () => { throw new Error('no'); });
+  const a2 = mediaBackends(true, '', () => { throw new Error('no'); });
+  assert.ok(a1.secret.length >= 32 && a1.secret !== a2.secret, 'a random secret per process');
+  assert.equal(mediaBackends(true, SECRET, () => { throw new Error('no'); }).secret, SECRET);
+
+  const { get, post } = await demoApp('');
+  const keeper = (await get('/api/v1/books/items/demo-keeper')).json();
+  assert.equal((await get(keeper.cover_url)).statusCode, 200);
+  const s = (await post('/api/v1/books/items/demo-keeper/play', {})).json();
+  assert.equal((await get(s.tracks[0].url, { range: 'bytes=0-9' })).statusCode, 206);
+  const h = (await get('/api/v1/movies/home')).json();
+  assert.equal((await get(`${h.latest[0].images.poster}&w=320`)).statusCode, 200);
+  const p = (await post(`/api/v1/movies/items/${h.resume[0].id}/play`, {})).json();
+  const clip = await get(p.url, { range: 'bytes=0-9' });
+  assert.equal(clip.statusCode, 206, 'the sample clip plays without a configured secret');
 });
 
 test('movies & tv: home, detail, seasons, play the clip, progress and resume', async () => {
