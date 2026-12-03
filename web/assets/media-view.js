@@ -11,8 +11,8 @@
  *     placeholder glyph underneath, and a lazy <img> on top that removes
  *     itself if it fails to load, uncovering the placeholder.
  */
-import { esc } from './parts.js?v=32';
-import { svg } from './icons.js?v=32';
+import { esc } from './parts.js?v=33';
+import { svg } from './icons.js?v=33';
 
 /** localStorage key for the section the Media tab opens on. */
 export const SECTION_KEY = 'casa.media.section';
