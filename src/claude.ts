@@ -214,6 +214,8 @@ const TEAM_COLUMNS: [string, string][] = [
 ];
 
 export interface EventRow { seq: number; ts: number; e: Record<string, unknown> }
+/** The most events one read of a session sends the page (ClaudeStore.page). */
+export const EVENT_PAGE = 2000;
 
 type TeamField = 'role' | 'parent_id' | 'root_id' | 'depth' | 'task' | 'scope' | 'branch' | 'worktree' | 'model_reason' | 'budget' | 'ask_deploy' | 'team_state' | 'team_wait' | 'report' | 'rotated_to' | 'moved_to' | 'account_reason';
 const TEAM_BLANK: Pick<SessionRow, TeamField> = {
@@ -456,9 +458,45 @@ export class ClaudeStore {
     return tx();
   }
 
-  events(sid: string, after = 0, limit = 2000): EventRow[] {
-    return (this.db.prepare('SELECT seq, ts, body FROM claude_events WHERE session_id = ? AND seq > ? ORDER BY seq LIMIT ?')
-      .all(sid, after, limit) as { seq: number; ts: number; body: string }[]).map((r) => ({ seq: r.seq, ts: r.ts, e: JSON.parse(r.body) }));
+  /** Every event after `after`, oldest first. For the page, use page(): this is the whole history. */
+  events(sid: string, after = 0): EventRow[] {
+    return (this.db.prepare('SELECT seq, ts, body FROM claude_events WHERE session_id = ? AND seq > ? ORDER BY seq')
+      .all(sid, after) as { seq: number; ts: number; body: string }[]).map((r) => ({ seq: r.seq, ts: r.ts, e: JSON.parse(r.body) }));
+  }
+
+  /**
+   * What the chat page is sent: the NEWEST `limit` events after `after` (or,
+   * with `before`, the newest `limit` before it), oldest first. `gap` says
+   * events in that range were left out at its old end, so the reader holds a
+   * hole: the page then replaces what it had instead of appending.
+   *
+   * WHY. This used to be `ORDER BY seq LIMIT 2000` from the old end, so a
+   * session past 2000 events (a manager: 19309b3b had 2314 on 2026-12-02)
+   * opened on its first 2000 and never showed the latest turns, until a new
+   * event's seq jumped and the page re-read the next page (Devon: "shows very
+   * old messages; sending a message makes it refresh").
+   */
+  page(sid: string, o: { after?: number; before?: number; limit?: number } = {}): { events: EventRow[]; gap: boolean; last: number } {
+    const limit = Math.max(1, o.limit ?? EVENT_PAGE);
+    const after = Math.max(0, o.after ?? 0);
+    const before = o.before && o.before > 0 ? o.before : Number.MAX_SAFE_INTEGER;
+    const rows = this.db.prepare('SELECT seq, ts, body FROM claude_events WHERE session_id = ? AND seq > ? AND seq < ? ORDER BY seq DESC LIMIT ?')
+      .all(sid, after, before, limit + 1) as { seq: number; ts: number; body: string }[];
+    const gap = rows.length > limit;
+    if (gap) rows.pop();
+    rows.reverse();
+    return { events: rows.map((r) => ({ seq: r.seq, ts: r.ts, e: JSON.parse(r.body) })), gap, last: this.lastSeq(sid) };
+  }
+
+  /** The newest seq stored for a session; 0 when it has none. */
+  lastSeq(sid: string): number {
+    return (this.db.prepare('SELECT COALESCE(MAX(seq), 0) AS n FROM claude_events WHERE session_id = ?').get(sid) as { n: number }).n;
+  }
+
+  /** The newest event of one kind (the slash-command list a page past `gap` would otherwise lose). */
+  latestOf(sid: string, kind: string): EventRow | null {
+    const r = this.db.prepare('SELECT seq, ts, body FROM claude_events WHERE session_id = ? AND kind = ? ORDER BY seq DESC LIMIT 1').get(sid, kind) as { seq: number; ts: number; body: string } | undefined;
+    return r ? { seq: r.seq, ts: r.ts, e: JSON.parse(r.body) } : null;
   }
 
   addPending(sid: string, rid: string, body: unknown, ts: number): void {
@@ -1599,6 +1637,10 @@ export class ClaudeHub {
     ws.on('message', (buf) => {
       try {
         const f = JSON.parse(String(buf));
+        // The page's own liveness probe (claude-live.js): a browser cannot see
+        // protocol pings, so a socket left half-open by a sleeping phone or a
+        // network switch looks open to it until it asks and hears nothing.
+        if (f.type === 'ping') { if (ws.readyState === 1) ws.send(JSON.stringify({ type: 'pong', id: f.id ?? null, ts: Date.now() })); return; }
         if (f.type === 'focus') {
           p.focus = typeof f.sid === 'string' ? f.sid : null; p.visible = f.visible !== false;
           if (p.focus && p.visible && this.store.markSeen(p.focus)) this.broadcastOverview();
@@ -2009,7 +2051,7 @@ export class ClaudeHub {
     // before that was not written to him (armed on the next result/turn).
     const busy = ['running', 'starting', 'waiting'].includes(row.status);
     if (m.origin === 'devon' && row.role === 'manager' && !row.parent_id) this.owedFrom(row.id, busy);
-    const takeover = row.origin === 'takeover' && !this.store.events(row.id).some((x) => x.e.k === 'init');
+    const takeover = row.origin === 'takeover' && !this.store.latestOf(row.id, 'init');
     const team = this.teamArg(row);
     await this.request(row.runner, 'send', { sid: row.id, project: row.project, cwd: row.cwd, mode: row.mode, model: row.model, content: m.blocks, takeover, from: m.origin, ...(team ? { team } : {}) });
   }

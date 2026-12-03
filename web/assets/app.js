@@ -28,6 +28,7 @@ import { needsCount, tabBadgeHtml, wireNeeds } from './needs-view.js?v=25';
 import { defaultsHtml, teamPageHtml, teamStripHtml, workerHeadHtml } from './team-view.js?v=25';
 import { machinesSectionHtml, updateConfirm } from './machines-view.js?v=25';
 import { followDom } from './claude-scroll.js?v=25';
+import { connLine, liveSocket } from './claude-live.js?v=25';
 import { DraftStore, draftKey, guardComposerFocus, patchComposer, restoreText } from './composer.js?v=25';
 import { goBack, goTo, replaceWith } from './claude-nav.js?v=25';
 import { askManagerDraft, composerChipsHtml, limitBanner, readAlongHtml, sessionSheetHtml } from './session-sheet.js?v=25';
@@ -1523,11 +1524,19 @@ const MAP = createMapTab({
  * Replay is by sequence number. Every event the server stores has a `seq`; a
  * live frame that is not exactly the next one (a dropped socket, a phone that
  * slept) triggers a fetch of everything after the last one we have, so a
- * reconnect loses nothing and a pending approval reappears on its own.
+ * reconnect loses nothing and a pending approval reappears on its own. A read
+ * is the NEWEST page (src/claude.ts page): when it says `gap`, it replaces the
+ * log instead of extending it, and "Earlier" reads back from its first seq.
+ *
+ * The socket is claude-live.js: it pings, and drops a link that does not
+ * answer (half-open after the phone slept or changed network), and every
+ * (re)open resyncs. Coming back to the page (visibilitychange, pageshow,
+ * focus, online) resyncs by fetch AND probes the socket. While the link is
+ * not live, the chat head says so (.cconn): a chat never sits silently stale.
  */
 const CL = {
   available: null, ov: null, route: null, sid: null, session: null, online: true,
-  events: [], lastSeq: 0, pending: [], delta: '', ws: null, wsTimer: 0,
+  events: [], lastSeq: 0, earlier: 0, gen: 0, pending: [], delta: '', live: null, syncing: null, syncAgain: false, synced: 0, connTimer: 0, connDown: 0,
   draft: { text: '', images: [], files: [] }, dkey: null, slash: null, commands: [], // the draft is DRAFTS.get(dkey): see composer.js
   // Sessions found on each machine, by runner id: { sessions, at, loading, error }.
   // The list merges them with casa's own; the open one is `extView`.
@@ -1625,23 +1634,60 @@ async function probeClaude() {
 }
 
 function claudeSocket() {
-  if (CL.ws && CL.ws.readyState <= 1) return;
-  const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/api/v1/claude/stream`);
-  CL.ws = ws;
-  ws.onopen = () => { claudeFocus(); if (CL.sid) claudeSync(); };
-  ws.onmessage = (m) => { try { claudeFrame(JSON.parse(m.data)); } catch (err) { console.warn('claude frame', err); } };
-  ws.onclose = () => {
-    CL.ws = null;
-    clearTimeout(CL.wsTimer);
-    // Only while the page is in use; the next visit reopens it.
-    if (S.view === 'claude') CL.wsTimer = setTimeout(claudeSocket, 2000);
-  };
+  CL.live ||= liveSocket({
+    url: () => `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/api/v1/claude/stream`,
+    onOpen: () => { claudeFocus(); if (CL.sid) claudeSync(); },
+    onFrame: (f) => { try { claudeFrame(f); } catch (err) { console.warn('claude frame', err); } },
+    onState: () => claudePaintConn(),
+    // Retried only while the page is in use; the next visit reopens it.
+    want: () => S.view === 'claude',
+    visible: () => !document.hidden,
+  });
+  // Opens one when there is none; otherwise asks whether the one there still
+  // answers (half-open while the page sat on another tab shows now, not at the next ping).
+  CL.live.probe();
 }
 
 function claudeFocus() {
-  if (CL.ws?.readyState === 1) CL.ws.send(JSON.stringify({ type: 'focus', sid: S.view === 'claude' ? CL.sid : null, visible: !document.hidden }));
+  CL.live?.send({ type: 'focus', sid: S.view === 'claude' ? CL.sid : null, visible: !document.hidden });
 }
-addEventListener('visibilitychange', () => { claudeFocus(); if (!document.hidden && S.view === 'claude' && CL.sid) claudeSync(); });
+
+/**
+ * Back on the page: the transcript by fetch at once (whatever the socket's
+ * health), and the socket asked whether it is still alive.
+ */
+function claudeResume() {
+  if (document.hidden || S.view !== 'claude') return;
+  claudeSocket();
+  if (CL.sid) claudeSync();
+}
+addEventListener('visibilitychange', () => { claudeFocus(); claudeResume(); });
+// bfcache restore (Safari): the page comes back as it was, sockets closed or not.
+addEventListener('pageshow', (e) => { if (e.persisted) claudeResume(); });
+addEventListener('online', claudeResume);
+// A desktop window coming back to the front: at most every 10 s, it fires often.
+let resumedAt = 0;
+addEventListener('focus', () => { if (Date.now() - resumedAt > 10_000) { resumedAt = Date.now(); claudeResume(); } });
+
+/**
+ * The chat head's status line says when the link is down, and since when
+ * (".cconn"), so a chat never sits silently stale. Shown only after a second
+ * down, so a reconnect that just works is invisible; claudePaintHead repaints it.
+ */
+function claudePaintConn() {
+  clearTimeout(CL.connTimer);
+  const line = connLine(CL.live?.state || 'idle', Math.max(CL.live?.heard || 0, CL.synced));
+  const s = $('cl-head')?.querySelector('.chead-t s');
+  let el = s?.querySelector('.cconn');
+  if (!line) { el?.remove(); CL.connDown = 0; return; }
+  CL.connDown ||= Date.now();
+  const wait = CL.connDown + 1000 - Date.now();
+  if (wait > 0) { CL.connTimer = setTimeout(claudePaintConn, wait + 20); return; }
+  if (!s) return;
+  if (!el) { el = document.createElement('em'); el.className = 'cconn'; el.setAttribute('role', 'status'); s.prepend(el); }
+  el.textContent = `${line} · `; // first: the line ellipsizes at its end
+  CL.connTimer = setTimeout(claudePaintConn, 5000); // keeps "N s ago" honest
+}
 // A new deploy while the app sat in the background. The iOS shell (WKWebView) has
 // no service worker and iOS resumes the suspended page as it was, so without this
 // Devon keeps running yesterday's code until he force-quits. On return to the
@@ -1739,25 +1785,74 @@ function claudeAccept(list) {
   claudePaintLog();
 }
 
-async function claudeSync() {
+/**
+ * Bring the open chat up to date from its last seq. One read at a time: a call
+ * while one is in flight runs once more after it, from the seq it left.
+ */
+function claudeSync() {
+  if (CL.syncing) { CL.syncAgain = true; return CL.syncing; }
+  CL.syncing = (async () => {
+    try {
+      do { CL.syncAgain = false; await claudeSync_(); } while (CL.syncAgain);
+    } finally { CL.syncing = null; }
+  })();
+  return CL.syncing;
+}
+
+async function claudeSync_() {
   const sid = CL.sid;
   if (!sid) return;
+  const gen = CL.gen;
   try {
     const d = await apiJson(`/api/v1/claude/sessions/${sid}?after=${CL.lastSeq}`);
     if (sid !== CL.sid) return;
+    // The log was reset (the chat reopened) while this read was out: its `after` no longer fits; read again.
+    if (gen !== CL.gen) { CL.syncAgain = true; return; }
     CL.session = d.session;
     CL.online = d.online;
     CL.pending = d.pending;
     CL.team = d.team || null;
+    CL.synced = Date.now();
+    if (d.commands) CL.commands = d.commands;
     claudePaintTeam();
+    if (d.gap) {
+      // More happened than one read holds (a long session opening, or a page
+      // asleep across a page of events): this page replaces the log, so the
+      // newest turns show and no hole sits in the middle.
+      CL.events = []; CL.lastSeq = 0; CL.gen++;
+      CL.earlier = d.events[0]?.seq > 1 ? d.events[0].seq : 0;
+    } else if (!CL.events.length) CL.earlier = 0;
     const fresh = d.events.filter((x) => x.seq > CL.lastSeq);
     if (fresh.length) claudeAccept(fresh); else claudePaintLog();
     claudePaintHead();
     claudePaintComposer();
+    claudePaintConn();
     usageLoadMeter(sid);
   } catch (err) {
     if (/404/.test(err.message)) { history.replaceState({}, '', '#claude'); show_('claude', false); return; } // gone: the list, without a dead entry behind it
     banner(`Could not load the session: ${err.message}`);
+  }
+}
+
+/** "Earlier": the page of history before the first event shown, kept above it. */
+async function claudeLoadEarlier(btn) {
+  const sid = CL.sid;
+  if (!sid || !CL.earlier) return;
+  if (btn) btn.disabled = true;
+  try {
+    const d = await apiJson(`/api/v1/claude/sessions/${sid}?before=${CL.earlier}`);
+    if (sid !== CL.sid) return;
+    const first = CL.events[0]?.seq ?? Infinity;
+    const older = d.events.filter((x) => x.seq < first);
+    CL.events = [...older, ...CL.events];
+    CL.earlier = d.gap && older.length ? older[0].seq : 0;
+    // Keep the reader where they were: what was on screen stays put as rows go in above it.
+    const y0 = document.scrollingElement.scrollHeight;
+    claudePaintLog();
+    scrollBy(0, document.scrollingElement.scrollHeight - y0);
+  } catch (err) {
+    banner(`Could not load earlier messages: ${err.message}`);
+    if (btn) btn.disabled = false;
   }
 }
 
@@ -1933,6 +2028,7 @@ function claudeCommands() {
 function claudePaintHead() {
   const h = $('cl-head');
   if (h && CL.session) h.innerHTML = sessionHeadHtml(CL.session, CL.ov, CL.online);
+  claudePaintConn();
   sessionSheetPaint();
 }
 
@@ -2003,6 +2099,8 @@ function claudePaintLog() {
   log.innerHTML = logHtml(CL.events);
   log.querySelectorAll('details:not(.csteps)').forEach((d, i) => { if (i < open.length) d.open = open[i]; });
   log.querySelectorAll('details.csteps').forEach((d) => { if (openSteps.has(d.dataset.key)) d.open = true; });
+  const ear = $('cl-earlier');
+  if (ear) ear.innerHTML = CL.earlier ? `<button class="cearlier" data-earlier type="button">Earlier messages</button>` : '';
   const lim = $('cl-limit');
   if (lim) lim.innerHTML = limitBanner(CL.events);
   const todos = latestTodos(CL.events);
@@ -2298,6 +2396,7 @@ function claudeWire(el) {
   el.onclick = async (ev) => {
     const t = ev.target;
     if (t.closest('[data-back]')) { goBack(CLNAV); return; }
+    if (t.closest('[data-earlier]')) { claudeLoadEarlier(t.closest('[data-earlier]')); return; }
     if (t.closest('.cn')) return; // a Needs-you card: needs-view.js owns its clicks (claudeWireNeeds)
     const wa = t.closest('[data-wacct]');
     if (wa) {
@@ -2568,7 +2667,7 @@ async function renderClaude(route) {
   }
   if (isSession) {
     if (CL.sid !== sub) {
-      CL.sid = sub; CL.session = null; CL.events = []; CL.lastSeq = 0; CL.pending = []; CL.delta = '';
+      CL.sid = sub; CL.session = null; CL.events = []; CL.lastSeq = 0; CL.earlier = 0; CL.gen++; CL.pending = []; CL.delta = '';
       CL.commands = [];
       claudeUseDraft(sub);
       if (CL.prefill?.sid === sub) {
@@ -2583,11 +2682,12 @@ async function renderClaude(route) {
     }
     if (CL.meter?.session_id !== sub) CL.meter = null;
     if (CL.team && CL.team.root?.id !== sub && !(CL.team.members || []).some((m) => m.id === sub)) CL.team = null;
-    main(`<div id="cl-head"></div><div id="cl-limit"></div><div id="cl-team"></div><div id="cl-todo"></div><div class="clog" id="cl-log"></div><div class="clive" id="cl-live" hidden></div><div class="cpending" id="cl-pend"></div><button class="clatest" data-latest type="button" hidden>↓ Latest</button><div id="cl-comp"></div>`);
+    main(`<div id="cl-head"></div><div id="cl-limit"></div><div id="cl-team"></div><div id="cl-todo"></div><div id="cl-earlier"></div><div class="clog" id="cl-log"></div><div class="clive" id="cl-live" hidden></div><div class="cpending" id="cl-pend"></div><button class="clatest" data-latest type="button" hidden>↓ Latest</button><div id="cl-comp"></div>`);
     // Opens on the latest message (or the open approval), and follows only while the reader is at the bottom.
     CL.follow = followDom({ watch: [$('cl-log'), $('cl-live'), $('cl-pend')], pend: $('cl-pend'), pill: el.querySelector('[data-latest]'), root: el });
     claudeFocus();
-    CL.events = []; CL.lastSeq = 0;
+    CL.events = []; CL.lastSeq = 0; CL.earlier = 0; CL.gen++;
+    claudePaintConn();
     await claudeSync();
     if (CL.route === route) CL.follow?.open();
   }

@@ -175,7 +175,7 @@ export function withHiddenProjects<T extends { runners: { id: string; projects: 
 
 /** The slice of ClaudeHub that stopping a tree uses (a fake in tests). */
 export interface StopHub {
-  store: { get(id: string): SessionRow | null; events(sid: string, after?: number): { seq: number; e: Record<string, unknown> }[] };
+  store: { get(id: string): SessionRow | null; events(sid: string, after?: number): { seq: number; e: Record<string, unknown> }[]; lastSeq(sid: string): number };
   online(runner: string): boolean;
   /** The runner's advertised feature flags ([] while offline). */
   features(runner: string): string[];
@@ -211,7 +211,8 @@ export async function stopTree(hub: StopHub, row: SessionRow, plan: ReturnType<t
     await hub.stopWorker(cur);
     stopped += 1;
   }
-  const mark = hub.store.events(row.id).at(-1)?.seq ?? 0;
+  // The newest seq, not the last of a capped read: past one page that was an old event, and every later 'running' read as a wake.
+  const mark = hub.store.lastSeq(row.id);
   let closed = false;
   if (plan.live || stopped) {
     await hub.request(row.runner, 'close', { sid: row.id });

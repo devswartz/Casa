@@ -183,15 +183,29 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
       } catch (err) { return fail(reply, err); }
     });
 
-  app.get<{ Params: { id: string }; Querystring: { after?: string } }>('/api/v1/claude/sessions/:id', async (req, reply) => {
+  /*
+   * A session and its newest events after `after` (ClaudeStore.page). `gap`:
+   * older events in that range were left out, so the page replaces its log
+   * with this one rather than append (and offers "Earlier"); `last_seq` is
+   * the newest seq stored, for the page to check it is current. `before`
+   * reads the page of history ending just before that seq ("Earlier").
+   */
+  app.get<{ Params: { id: string }; Querystring: { after?: string; before?: string } }>('/api/v1/claude/sessions/:id', async (req, reply) => {
     if (!gate(req, reply)) return;
     const row = session(req, reply);
     if (!row) return;
     const after = Math.max(0, Number(req.query.after) || 0);
+    const before = Math.max(0, Number(req.query.before) || 0);
+    const pg = hub!.store.page(row.id, { after, before });
+    // The slash-command list is an event; one left out by the gap still applies.
+    const cmds = pg.gap && !pg.events.some((x) => x.e.k === 'commands') ? hub!.store.latestOf(row.id, 'commands') : null;
     return {
       session: row,
       online: hub!.online(row.runner),
-      events: hub!.store.events(row.id, after).map((x) => ({ ...x, e: hub!.decorate(x.e) })),
+      events: pg.events.map((x) => ({ ...x, e: hub!.decorate(x.e) })),
+      gap: pg.gap,
+      last_seq: pg.last,
+      ...(cmds ? { commands: (cmds.e as { list?: unknown }).list ?? [] } : {}),
       pending: hub!.store.pending(row.id),
       ...(row.role === 'manager' || row.parent_id ? { team: teamView(hub!, row) } : {}),
     };

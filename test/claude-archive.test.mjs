@@ -213,7 +213,7 @@ test('the wake guard: the runner waking an archived manager to report its stoppe
 
 test('watchForWake: no wake inside the window means no extra close', async () => {
   const calls = [];
-  const fake = { store: { get: () => ({ id: 'x' }), events: () => [] }, online: () => true, request: async (...a) => { calls.push(a); }, stopWorker: async () => {}, ingest: () => 0 };
+  const fake = { store: { get: () => ({ id: 'x' }), events: () => [], lastSeq: () => 0 }, online: () => true, request: async (...a) => { calls.push(a); }, stopWorker: async () => {}, ingest: () => 0 };
   assert.equal(await watchForWake(fake, { id: 'x', runner: 'ct105' }, 0, { ms: 30, every: 5 }), false);
   assert.equal(calls.length, 0);
 });
