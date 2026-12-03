@@ -78,6 +78,7 @@ cover_url
   finished (and not hidden from Continue Listening in ABS), most recently
   listened first.
 - `recent`: newest additions first (20).
+- `sort=author`: by the author's last name (ABS `authorNameLF`), then title.
 - `sort=recent`: most recently listened by this person first, then the rest by title.
 - `q`: case-insensitive match on title, subtitle, author, narrator and series.
   `total` counts the matches.
@@ -112,8 +113,8 @@ PlaySession = {
   or bearer, so `<audio>` and AVPlayer can load it directly (prefix the casa
   origin for AVPlayer). casa passes `Range` through and answers `206` with
   `Accept-Ranges: bytes`, `Content-Range` and the exact `Content-Length`
-  (`200` for an unranged request, `416` past the end), so seeking works on any
-  network. Valid **24 hours**; a `403` means call `play` again.
+  (`200` for an unranged request, `416` past the end; `HEAD` gives the real
+  length), so seeking works on any network. Valid **24 hours**; a `403` means call `play` again.
 - `mime` is the file's type (`audio/mpeg`, `audio/mp4`, …).
 
 ### `POST /api/v1/books/playback/sync`

@@ -29,6 +29,8 @@ import { onLan } from './net.js';
 import * as agentLogin from './agentlogin.js';
 import { Media, mediaConfigFromEnv } from './movies.js';
 import { registerMoviesRoutes } from './movies-routes.js';
+import { Books, booksConfigFromEnv } from './books.js';
+import { registerBooksRoutes } from './books-routes.js';
 
 export interface Deps {
   policy: Policy;
@@ -40,6 +42,8 @@ export interface Deps {
   creds: DeviceCreds;
   /** Movies & TV. Built from the environment when not handed one (tests do). */
   media?: Media;
+  /** Audiobooks. Built from the environment when not handed one (tests do). */
+  books?: Books;
 }
 
 /** How far back the Lab card's cadence breakdown looks. A day, because the
@@ -420,6 +424,13 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
   // docs/movies-tv-api.md.
   registerMoviesRoutes(app, {
     media: deps.media ?? new Media(mediaConfigFromEnv()),
+    audit, gate, signingSecret: env.signingSecret,
+  });
+
+  // ---------------------------------------------------------- audiobooks ---
+  // Per-person Audiobookshelf. See src/books.ts and docs/books-api.md.
+  registerBooksRoutes(app, {
+    books: deps.books ?? new Books(booksConfigFromEnv()),
     audit, gate, signingSecret: env.signingSecret,
   });
 

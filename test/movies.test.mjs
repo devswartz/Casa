@@ -335,3 +335,19 @@ test('routes: a request is filed as the person and audited', async () => {
   assert.equal(audited[0].user, 'vida');
   assert.equal(audited[0].target, 'movie:101');
 });
+
+test('an item with no artwork (a YouTube video) has null images, not a URL that 404s', () => {
+  const { m } = media([]);
+  const bare = m.item({ Id: ITEM, Name: 'some video', Type: 'Video' });
+  assert.deepEqual(bare.images, { poster: null, backdrop: null, thumb: null });
+  const ep = m.item({ Id: ITEM, Name: 'ep', Type: 'Episode', SeriesId: DEVON, ImageTags: {} });
+  assert.deepEqual(ep.images, { poster: null, backdrop: null, thumb: null });
+  const vid = m.item({ Id: ITEM, Name: 'v', Type: 'Video', ImageTags: { Primary: 'abc' } });
+  assert.match(vid.images.poster, new RegExp(`^/api/v1/s/movies/img/${ITEM}/Primary/abc\\?exp=`));
+  assert.equal(vid.images.backdrop, null);
+});
+
+test('movie images always ask Jellyfin for a width', () => {
+  const { m } = media([]);
+  assert.match(m.imageUpstream(ITEM, 'Primary', 'abc', 320), /[?&]fillWidth=320(&|$)/);
+});
