@@ -31,6 +31,7 @@ import { Media, mediaConfigFromEnv } from './movies.js';
 import { registerMoviesRoutes } from './movies-routes.js';
 import { Books, booksConfigFromEnv } from './books.js';
 import { registerBooksRoutes } from './books-routes.js';
+import { DemoMedia, mediaBackends, registerMediaDemoRoutes } from './media-demo.js';
 
 export interface Deps {
   policy: Policy;
@@ -419,20 +420,21 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
       .send(r.body);
   });
 
-  // ------------------------------------------------------- movies & tv ---
-  // Per-person library, playback and requests. See src/movies.ts and
-  // docs/movies-tv-api.md.
-  registerMoviesRoutes(app, {
+  // ------------------------------------------------- movies & tv, books ---
+  // Per-person library, playback and requests. See src/movies.ts,
+  // src/books.ts, docs/movies-tv-api.md and docs/books-api.md. On the
+  // reviewer demo only (env.mediaDemo: CASA_MEDIA_DEMO=1 in fixture mode) the
+  // same routes serve the built-in sample library instead: src/media-demo.ts.
+  const mb = mediaBackends(env.mediaDemo, env.signingSecret, () => ({
     media: deps.media ?? new Media(mediaConfigFromEnv()),
-    audit, gate, signingSecret: env.signingSecret,
-  });
-
-  // ---------------------------------------------------------- audiobooks ---
-  // Per-person Audiobookshelf. See src/books.ts and docs/books-api.md.
-  registerBooksRoutes(app, {
     books: deps.books ?? new Books(booksConfigFromEnv()),
-    audit, gate, signingSecret: env.signingSecret,
-  });
+  }));
+  registerMoviesRoutes(app, { media: mb.media, audit, gate, signingSecret: env.signingSecret });
+  registerBooksRoutes(app, { books: mb.books, audit, gate, signingSecret: env.signingSecret });
+  if (mb.media instanceof DemoMedia) {
+    registerMediaDemoRoutes(app, mb.media, env.signingSecret);
+    app.log.info('media: SAMPLE library (reviewer demo) — no Audiobookshelf, Jellyfin or Jellyseerr is contacted');
+  }
 
   // ------------------------------------------------------------- metrics ---
   app.get('/api/v1/metrics', async (req, reply) => {

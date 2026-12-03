@@ -1,0 +1,6 @@
+Chapter one. The light that would not stay lit.
+This is a sample audiobook from the casa demo library. The story is invented, and the voice you are hearing is a speech synthesizer.
+On the far end of a harbour that does not exist, there stood a lighthouse, and in the lighthouse lived a keeper named Olwen and a grey cat called Pilot. Every evening at dusk Olwen climbed the hundred and twelve steps to the lamp room, wound the clockwork, and struck a match. Every evening Pilot followed her, three steps behind, pretending he had somewhere more important to be.
+One autumn night the lamp would not stay lit. Olwen struck a match, and the wick caught, and then it simply went out, as if someone had blown on it. She tried again. And again. Pilot sat on the brass rail and watched the dark water, his ears turned toward the sea.
+Far out past the breakwater, a small boat was rowing home without a light of its own.
+End of chapter one.

@@ -479,6 +479,9 @@ export class Media {
 
   constructor(public cfg: MediaConfig, private f: Fetch = (...a) => fetch(...a)) {}
 
+  /** True only for the reviewer demo's built-in library (src/media-demo.ts). */
+  get sample(): boolean { return false; }
+
   // ---- configuration ----
 
   jellyfinEnabled(): boolean { return this.cfg.jellyfinUrl !== '' && this.cfg.jellyfinToken !== ''; }
@@ -604,6 +607,31 @@ export class Media {
         subtitles,
       } : null,
     };
+  }
+
+  /** What /status reports (the route adds `network`). Never throws. */
+  async statusFor(user: string): Promise<Record<string, unknown>> {
+    const person = this.cfg.people[user];
+    let playback_reporting: string | null = null;
+    let reason: string | null = null;
+    if (person && this.jellyfinEnabled()) {
+      try { playback_reporting = await this.reportMode(user); } catch (e) { reason = e instanceof MediaError ? e.reason : String(e); }
+    }
+    return {
+      playback_reporting,
+      ...(reason ? { reason } : {}),
+      jellyfin: this.jellyfinEnabled(),
+      jellyseerr: this.seerrEnabled(),
+      downloads: this.cfg.radarrUrl !== '' || this.cfg.sonarrUrl !== '' ? 'arr' : this.seerrEnabled() ? 'jellyseerr' : 'none',
+      mapped: Boolean(person),
+      own_token: Boolean(person?.token),
+    };
+  }
+
+  /** Image bytes casa holds itself, or null to fetch them from Jellyfin
+   *  (always null here; the reviewer demo's sample library overrides it). */
+  async localImage(_id: string, _type: string, _tag: string, _w: number): Promise<{ status: number; contentType: string; body: Buffer } | null> {
+    return null;
   }
 
   // ---- library ----

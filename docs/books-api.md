@@ -153,3 +153,11 @@ CASA_ABS_LIBRARY=                                       # optional library id
 
 ABS API keys: ABS → Settings → API Keys, one per person, each acting as that
 person's ABS user.
+
+## Reviewer demo: the sample library
+
+With `CASA_MEDIA_DEMO=1` in fixture mode (reviewer demo only; see
+docs/movies-tv-api.md), these routes serve three invented sample books from
+`demo/media/` (generated speech, one m4b with embedded chapters, two
+mp3-per-chapter books). Same shapes and signed URLs; `/home` adds
+`sample: true`, `/status` adds `demo: true`. Progress is in memory per casa user.

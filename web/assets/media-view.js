@@ -29,6 +29,15 @@ export function sectionOf(route) {
   return v === 'books' || v === 'movies' ? v : null;
 }
 
+/**
+ * Shown above a home screen the server marks `sample: true`: the reviewer
+ * demo's built-in library (src/media-demo.ts), never a real one. Says plainly
+ * that the titles are invented, so nobody mistakes them for a household's.
+ */
+export function sampleNoteHtml(what, works = 'Playback and progress work') {
+  return `<p class="md-sample"><span><b>Sample library.</b> This demo has no media server, so these ${esc(what)} are invented examples. ${esc(works)}; nothing is kept when the demo restarts.</span></p>`;
+}
+
 /** The always-visible Audiobooks | Movies & TV switch. */
 export function switcherHtml(cur) {
   return `<nav class="md-switch" aria-label="Media">${SECTIONS.map(([k, label, ic]) =>

@@ -60,22 +60,7 @@ export function registerMoviesRoutes(app: FastifyInstance, deps: MoviesDeps): vo
   app.get(`${P}/status`, async (req, reply) => {
     const p = gate(req, reply, 'media');
     if (!p) return;
-    const person = media.cfg.people[p.user];
-    let playback_reporting: string | null = null;
-    let reason: string | null = null;
-    if (person && media.jellyfinEnabled()) {
-      try { playback_reporting = await media.reportMode(p.user); } catch (e) { reason = e instanceof MediaError ? e.reason : String(e); }
-    }
-    return {
-      playback_reporting,
-      ...(reason ? { reason } : {}),
-      jellyfin: media.jellyfinEnabled(),
-      jellyseerr: media.seerrEnabled(),
-      downloads: media.cfg.radarrUrl !== '' || media.cfg.sonarrUrl !== '' ? 'arr' : media.seerrEnabled() ? 'jellyseerr' : 'none',
-      mapped: Boolean(person),
-      own_token: Boolean(person?.token),
-      network: onLan(req.ip) ? 'lan' : 'away',
-    };
+    return { ...(await media.statusFor(p.user)), network: onLan(req.ip) ? 'lan' : 'away' };
   });
 
   // ------------------------------------------------------------- library ---
@@ -86,7 +71,7 @@ export function registerMoviesRoutes(app: FastifyInstance, deps: MoviesDeps): vo
       const [libraries, resume, next_up, latest] = await Promise.all([
         media.libraries(p.user), media.resume(p.user, 20), media.nextUp(p.user, 20), media.latest(p.user, undefined, 20),
       ]);
-      return { libraries, resume, next_up, latest };
+      return { libraries, resume, next_up, latest, ...(media.sample ? { sample: true } : {}) };
     });
   });
 
@@ -177,7 +162,7 @@ export function registerMoviesRoutes(app: FastifyInstance, deps: MoviesDeps): vo
       return answer(reply, async () => {
         let r;
         try {
-          r = await proxyBytes(media.imageUpstream(id, type, tag, w));
+          r = (await media.localImage(id, type, tag, w)) ?? await proxyBytes(media.imageUpstream(id, type, tag, w));
         } catch (e) {
           throw new MediaError(502, 'upstream_unreachable', 'jellyfin', `Jellyfin is unreachable (${(e as Error).message})`);
         }

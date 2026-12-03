@@ -19,7 +19,7 @@ function appCard(a) {
 
 export function appsHtml(apps, at) {
   if (!apps.length) {
-    return '<p class="empty">No apps yet. They get added one at a time, in src/apps.ts.</p>';
+    return '<p class="empty">No apps to show here yet.</p>';
   }
   const bad = apps.filter((a) => a.state === 'bad');
   const warn = apps.filter((a) => a.state === 'warn');

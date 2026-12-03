@@ -160,6 +160,40 @@ export function assertFixtureConfig(lookup: EnvLookup = fromEnv): void {
 
 assertFixtureConfig();
 
+/**
+ * The sample media library (src/media-demo.ts) is for the reviewer demo and
+ * nothing else. Its switch, CASA_MEDIA_DEMO=1, lives only in `.env.demo`, and
+ * it is honoured only in fixture mode: a real instance that somehow got the
+ * variable must refuse to boot rather than show a household invented books and
+ * films in place of its own library. Exactly "1"; anything else set is a typo
+ * that should be loud, not quietly off.
+ */
+export function mediaDemoProblems(lookup: EnvLookup = fromEnv): string[] {
+  const v = lookup('CASA_MEDIA_DEMO');
+  if (v === undefined || v.trim() === '') return [];
+  const problems: string[] = [];
+  if (v.trim() !== '1') problems.push(`CASA_MEDIA_DEMO=${v} is not 1 (unset it to turn the sample library off)`);
+  if ((lookup('CASA_FIXTURE_FILE') ?? '') === '') {
+    problems.push('CASA_MEDIA_DEMO is set but CASA_FIXTURE_FILE is not: the sample media library is for the fixture-mode reviewer demo only');
+  }
+  return problems;
+}
+
+/** Both switches, or the real Audiobookshelf/Jellyfin/Jellyseerr clients. */
+export function mediaDemoEnabled(lookup: EnvLookup = fromEnv): boolean {
+  return mediaDemoProblems(lookup).length === 0
+    && (lookup('CASA_MEDIA_DEMO') ?? '').trim() === '1'
+    && (lookup('CASA_FIXTURE_FILE') ?? '') !== '';
+}
+
+export function assertMediaDemoConfig(lookup: EnvLookup = fromEnv): void {
+  const problems = mediaDemoProblems(lookup);
+  if (problems.length === 0) return;
+  throw new Error(`casa: refusing to start:\n  - ${problems.join('\n  - ')}`);
+}
+
+assertMediaDemoConfig();
+
 export const env = {
   port: num(process.env.CASA_PORT, 8080),
   host: process.env.CASA_HOST ?? '0.0.0.0',
@@ -173,6 +207,8 @@ export const env = {
   fixtureFile: process.env.CASA_FIXTURE_FILE ?? '',
   /** Password for the reviewer demo. Only honoured in fixture mode. */
   demoPassword: process.env.CASA_DEMO_PASSWORD ?? '',
+  /** The reviewer demo's sample books, films and shows. See mediaDemoEnabled(). */
+  mediaDemo: mediaDemoEnabled(),
   haUrl: (process.env.CASA_HA_URL ?? '').replace(/\/+$/, ''),
   haToken: process.env.CASA_HA_TOKEN ?? '',
   oidcIssuer: process.env.CASA_OIDC_ISSUER ?? '',

@@ -14,6 +14,7 @@
  */
 import { esc } from './parts.js?v=25';
 import { svg } from './icons.js?v=25';
+import { sampleNoteHtml } from './media-view.js?v=25';
 
 /**
  * What goes inside an .mv-art box: a placeholder (glyph + title) underneath and
@@ -233,7 +234,7 @@ export function libraryHomeHtml(h) {
   const libs = h.libraries.length ? `<section class="mv-sec"><h3>Libraries</h3><div class="mv-libs">${h.libraries.map((l) =>
     `<a href="#movies/lib/${esc(l.id)}"><span class="mv-art lthumb">${pic(l.images?.thumb || l.images?.backdrop || l.images?.poster ? img(l.images.thumb || l.images.backdrop || l.images.poster, 160) : '', '', { glyph: l.kind === 'tvshows' ? 'tv' : 'movie' })}</span><span class="lname">${esc(l.name)}</span>${svg('chevron_right')}</a>`).join('')}</div></section>` : '';
   const any = h.resume.length || h.next_up.length || h.latest.length;
-  return libs
+  return (h.sample ? sampleNoteHtml('films and shows', 'Playback, progress and requests work') : '') + libs
     + rail('Continue watching', h.resume.map(wideCard))
     + rail('Next up', h.next_up.map(wideCard))
     + rail('Latest', h.latest.map((i) => posterCard(i)))

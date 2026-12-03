@@ -19,7 +19,7 @@
  */
 import { esc } from './parts.js?v=25';
 import { svg } from './icons.js?v=25';
-import { artEnd, artHtml } from './media-view.js?v=25';
+import { artEnd, artHtml, sampleNoteHtml } from './media-view.js?v=25';
 import { clock, emptyHtml, errorHtml } from './movies-view.js?v=25';
 
 export { clock, emptyHtml, errorHtml };
@@ -183,7 +183,7 @@ export function seriesCard(sr) {
     <b>${esc(sr.name)}</b><small>${sr.books.length} book${sr.books.length === 1 ? '' : 's'}</small></a>`;
 }
 
-export function homeHtml({ continuing, recent, series = [] }) {
+export function homeHtml({ continuing, recent, series = [], sample = false }) {
   const cont = continuing.length
     ? `<section class="mv-sec"><h3>Continue listening</h3><div class="bk-resumes">${continuing.map(resumeCard).join('')}</div></section>` : '';
   const rec = recent.length
@@ -192,7 +192,7 @@ export function homeHtml({ continuing, recent, series = [] }) {
     ? `<section class="mv-sec"><h3>Series</h3><div class="mv-rail bk-rail">${series.map(seriesCard).join('')}</div></section>` : '';
   const all = `<a class="bk-all" href="#books/lib">${svg('auto_stories')}<span>All audiobooks</span>${svg('chevron_right')}</a>`;
   if (!continuing.length && !recent.length) return all + emptyHtml('Audiobookshelf has no audiobooks for you yet.');
-  return cont + all + rec + ser;
+  return (sample ? sampleNoteHtml('audiobooks') : '') + cont + all + rec + ser;
 }
 
 export const SORTS = [['recent', 'Recently listened'], ['added', 'Recently added'], ['title', 'Title'], ['author', 'Author'], ['duration', 'Longest']];

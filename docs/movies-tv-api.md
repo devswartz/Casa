@@ -179,3 +179,16 @@ set, the title can be played: `POST /api/v1/movies/items/<library_item_id>/play`
 See `.env.example`, section "movies & tv". Per-person mapping is
 `CASA_MEDIA_PEOPLE=devon:<jellyfin user id>[:<jellyseerr id>],vida:…`; the
 Jellyseerr id is found from the Jellyfin id when omitted.
+
+## Reviewer demo: the sample library
+
+On the App Store reviewer demo only, every route above serves a built-in,
+invented sample library instead of Jellyfin/Jellyseerr (`src/media-demo.ts`,
+catalog `src/media-demo-catalog.ts`, files `demo/media/`). Switch:
+`CASA_MEDIA_DEMO=1` in `.env.demo`, honoured only in fixture mode
+(`CASA_FIXTURE_FILE`); set anywhere else, casa refuses to boot. Shapes are
+identical; `GET /home` adds `sample: true` (the UI shows a "Sample library"
+note) and `/status` adds `demo: true`. Play returns `kind: "file"` with a
+same-origin signed URL to a 20-second generated clip
+(`/api/v1/s/movies/demo/video/sample.mp4`). Progress, resume and requests are
+in memory per casa user; nothing is sent to any upstream.

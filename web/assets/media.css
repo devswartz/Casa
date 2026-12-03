@@ -183,3 +183,7 @@ body.bkp-open{overflow:hidden}
 .bkp-sleeps button{text-align:left;padding:0 14px}
 .bkp-speeds .on,.bkp-sleeps .on{background:#f6f7f9;color:#10141b}
 .bkp-done{text-align:center;min-height:46px;border-radius:14px;background:rgba(255,255,255,.14);color:var(--ink);font-weight:680}
+
+/* The reviewer demo's sample library (media-view.js sampleNoteHtml). */
+.md-sample{margin:4px 2px 14px;padding:10px 12px;border-radius:var(--r-sm);background:var(--glass);border:1px solid var(--edge);color:var(--ink-2);font-size:13px;line-height:1.45}
+.md-sample b{color:var(--ink);font-weight:600}

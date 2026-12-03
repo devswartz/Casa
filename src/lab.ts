@@ -19,6 +19,7 @@
  */
 import { env, loadLab } from './config.js';
 import { jellyfin } from './upstreams.js';
+import { DEMO_MOVIES, DEMO_SERIES } from './media-demo-catalog.js';
 import * as agentLogin from './agentlogin.js';
 import { signedPath } from './sign.js';
 import {
@@ -735,7 +736,37 @@ function year(v?: number): string | null {
   return s.length > 4 ? s.slice(0, 4) : s;
 }
 
+/**
+ * The reviewer demo has no Jellyfin. With the sample library on, the card
+ * says so instead of reporting a green row of zeros from a server that does
+ * not exist (src/media-demo.ts).
+ */
+function demoMediaPanel(): Panel {
+  return {
+    key: 'media', title: 'Jellyfin', icon: 'play_arrow',
+    value: `${DEMO_MOVIES.length + DEMO_SERIES.length}`, unit: 'sample titles', state: 'idle',
+    sub: 'Sample library, no media server',
+  };
+}
+
+function demoMediaDetail(): Detail {
+  return {
+    key: 'media', title: 'Jellyfin', subtitle: 'Sample library on the reviewer demo',
+    stats: [
+      { label: 'Films', value: `${DEMO_MOVIES.length}` },
+      { label: 'Shows', value: `${DEMO_SERIES.length}` },
+    ],
+    charts: [],
+    rows: [
+      { name: 'In the sample library', value: '', head: true },
+      ...[...DEMO_MOVIES, ...DEMO_SERIES].map((t) => ({ name: t.title, value: String(t.year) })),
+    ],
+    note: 'The demo has no media server. Media plays these invented titles from casa itself; on a real household this card shows what its own Jellyfin is playing.',
+  };
+}
+
 async function mediaPanel(): Promise<Panel> {
+  if (env.mediaDemo) return demoMediaPanel();
   const [sessions, latest] = await Promise.all([
     jellyfin.sessions().catch(() => []),
     jellyfin.latest(12).catch(() => []),
@@ -756,6 +787,7 @@ async function mediaPanel(): Promise<Panel> {
 }
 
 async function mediaDetail(): Promise<Detail> {
+  if (env.mediaDemo) return demoMediaDetail();
   const [sessions, latest, resume] = await Promise.all([
     jellyfin.sessions().catch(() => []),
     jellyfin.latest(12).catch(() => []),

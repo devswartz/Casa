@@ -38,6 +38,9 @@ COPY web ./web
 # before, so a missing ios/ fails the build instead — which is exactly what
 # it did the first time this COPY was missing.
 COPY ios ./ios
+# The reviewer demo's sample media (src/media-demo.ts). Tests read it here;
+# the runtime stage copies it again below.
+COPY demo ./demo
 COPY test ./test
 RUN npm run build && npm test && npm prune --omit=dev
 
@@ -47,6 +50,10 @@ ENV NODE_ENV=production
 COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist
 COPY package.json ./
+# Sample books, films and shows for the reviewer demo, ~3 MB, all generated
+# (demo/media/LICENSE.md). Served only when CASA_MEDIA_DEMO=1 in fixture
+# mode; a real instance never reads it.
+COPY demo ./demo
 # NOTE: config/ is deliberately NOT copied here. It is bind-mounted read-only
 # at /app/config, so the house's policy, user map and home layout live on the
 # box and never inside a published image. The BUILD stage above still copies

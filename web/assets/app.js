@@ -1358,6 +1358,13 @@ async function renderMoney(sub) {
   if (r.status === 403) {
     MONEY.locked = true;
     MONEY.err = 'Your passkey confirms it is you before any balance is shown.';
+  } else if (r.status === 404) {
+    // 404 = no finance service is configured on this server. Not an error to
+    // show raw; on the reviewer demo, say why there is nothing here.
+    MONEY.locked = false;
+    MONEY.err = S.me?.via === 'demo'
+      ? 'The demo house has no finance service connected, so there are no balances to show. On a household\'s own server, Money shows its accounts, net worth and spending.'
+      : 'Money is not connected on this server.';
   } else if (!r.ok) {
     MONEY.locked = false;
     MONEY.err = `Money is unavailable (${r.status}).`;
@@ -1438,7 +1445,11 @@ async function renderApps(key = null) {
       const links = MORE_LINKS.filter(([, , , surf]) => allowed.has(surf));
       const top = links.length ? `<div class="agrid mlinks">${links.map(([route, label, ic, , sub]) =>
         `<button class="acard idle" data-go="${route}" type="button"><span class="ahd">${svg(ic)}<em>${esc(label)}</em>${svg('chevron_right')}</span><span class="psub">${esc(sub)}</span></button>`).join('')}</div>` : '';
-      const apps = !allowed.has('apps') ? '' : APPS.list ? appsHtml(APPS.list, APPS.at) : '<p class="empty">loading…</p>';
+      // No app dashboards (the reviewer demo's invented house has none): with
+      // links above, say nothing rather than print an empty "Apps" section.
+      const apps = !allowed.has('apps') ? ''
+        : APPS.list ? (APPS.list.length || !top ? appsHtml(APPS.list, APPS.at) : '')
+        : '<p class="empty">loading…</p>';
       el.innerHTML = top + (top && apps ? '<h3 class="mhd">Apps</h3>' : '') + apps;
     }
   };

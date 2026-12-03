@@ -56,6 +56,7 @@ export function createBooksTab({ $, api, player }) {
         continuing: keep((h.continue_listening || []).map(normBook)),
         recent: keep((h.recent || []).map(normBook)),
         series: (h.series || []).map((s) => ({ ...s, books: keep((s.books || []).map(normBook)) })),
+        sample: h.sample === true,
       };
       paint(at, homeHtml(B.home));
     } catch (e) { paint(at, errorHtml(e)); }
