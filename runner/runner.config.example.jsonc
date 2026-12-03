@@ -24,8 +24,8 @@
   "tokenFile": "/home/agent/.claude-token.env",
   // SEVERAL ACCOUNTS (README "Several accounts"): instead of "tokenFile", list
   // each account's token; "account" above stays the DEFAULT (managers and phone
-  // sessions), and each new worker is routed to the account with the lowest
-  // projected use at its reset. casa's CASA_CLAUDE_RUNNERS entry must list the
+  // sessions), and each new worker is routed by the use-it-or-lose-it rule
+  // (an account near its weekly reset, else the one with the most room left). casa's CASA_CLAUDE_RUNNERS entry must list the
   // same accounts (ct105:personal+work:<sha256>) BEFORE the runner restarts.
   // "accounts": [
   //   { "name": "personal", "tokenFile": "/home/agent/.claude-token.env" },

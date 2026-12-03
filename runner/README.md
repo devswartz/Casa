@@ -376,11 +376,22 @@ A machine may hold a subscription token for more than one account. Managers
 and phone sessions always run on the runner's DEFAULT account; each new
 **worker** is routed by `src/accounts.mjs`:
 
-- **Auto** (the default): the account with the lowest *projected* 7-day use at
-  its own reset, `use now + burn rate × time to reset`. Not the lowest use now:
-  the accounts reset on different days, and quota left at a reset is lost.
+- **Auto** (the default), Devon's rule of 2026-12-02: use a window up
+  right before it resets, not a day in advance.
+  1. *Use it or lose it*: an account whose 7-day window resets within 6 hours
+     (`NEAR_RESET_MS`) and still has room wins, however full it is; if several
+     do, the earliest reset wins.
+  2. Otherwise an account at or above 90% of its week (`WEEK_MAX`) is left
+     alone ("is at 96% of its week; it resets Fri 04:00, beyond the 6-hour
+     use-it-or-lose-it window"), and the account with the most room left wins:
+     `work: 89% of its week left (resets Wed 10:00) vs personal at 96% of its
+     week (resets Fri 04:00)`. Times are in Devon's time zone (`tz`).
+  3. If no account qualifies the worker is refused, naming every account's
+     reason. No burn-rate projection: a burst of readings minutes apart,
+     extrapolated over a week, once sent every worker to the nearly full one.
 - **Pinned** (`worker_account {mode: "<account>"}` from casa's machine popover):
-  every new worker on that account, refused (never swapped) if it cannot run.
+  every new worker on that account, even above 90% of its week (Devon chose
+  it), refused (never swapped) if a hard exclusion below applies.
 
 An account is excluded, with the reason on the worker card and in the
 manager's `list_workers`, when its token file is missing or duplicates another
@@ -388,8 +399,10 @@ account's, its 5-hour window is above 90%, its week is used up, paid overage
 was seen on it, or a check failed. Numbers older than 30 minutes are freshened
 first with the smallest turn Claude Code can make (Haiku, no tools, no settings,
 one turn, `persistSession: false`, through all three billing gates), at most
-twice an hour per account. If nothing fresh is left, the worker runs on the
-default and the card says why. Running workers never move.
+twice an hour per account. If nothing qualifies and the default's own usage is
+unknown (stale, not excluded), the worker runs on the default and the card
+says why; an excluded default, or one known to be over 90% of its week, is
+never the fallback. Running workers never move.
 
 **Identity is a heuristic.** A setup-token's `accountInfo()` has no email or
 organization, and `/api/oauth/usage` (429) and `/api/oauth/profile` (403) refuse

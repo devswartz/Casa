@@ -229,7 +229,7 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
     try { return await hub!.setTeam(row, { ask_deploy: req.body.ask_deploy }); } catch (err) { return fail(reply, err); }
   });
 
-  /** Which account NEW workers on a machine run on: 'auto' (routed by projected usage) or one account (runner/src/accounts.mjs). */
+  /** Which account NEW workers on a machine run on: 'auto' (routed by room left in each week, use-it-or-lose-it near a reset) or one account (runner/src/accounts.mjs). */
   app.post<{ Params: { runner: string }; Body: { mode?: string } }>('/api/v1/claude/runners/:runner/worker-account', async (req, reply) => {
     const p = gate(req, reply);
     if (!p) return;

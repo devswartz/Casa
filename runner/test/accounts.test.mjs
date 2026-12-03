@@ -1,6 +1,6 @@
 /*
- * Several accounts on one machine (src/accounts.mjs): the projection, the
- * pure decision, the book's staleness/probe/identity rules, the config's
+ * Several accounts on one machine (src/accounts.mjs): the pure decision
+ * (use it or lose it near a reset, else most room left), the book's staleness/probe/identity rules, the config's
  * back-compat, and the runner end to end (a worker runs on the chosen
  * account's token; a reading carrying another account's fingerprint faults).
  */
@@ -11,7 +11,7 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  AUTO, AccountBook, PROBE_CAP, STALE_MS, WEEK_S, decide, projectWeek, sameReset,
+  AUTO, AccountBook, NEAR_RESET_MS, PROBE_CAP, STALE_MS, WEEK_MAX, WEEK_S, decide, sameReset,
 } from '../src/accounts.mjs';
 import { parseConfig } from '../src/config.mjs';
 import { Runner } from '../src/runner.mjs';
@@ -52,55 +52,105 @@ test('sameReset: same instant modulo whole weeks, within five minutes', () => {
   assert.ok(!sameReset(R_PERSONAL + 3600, R_PERSONAL));
 });
 
-test('projection: recent burn, else the week average once a day old, else current use', () => {
-  const r7 = (T0 + 3 * D) / 1000;
-  // Recent: 50% -> 52% over one hour = 2%/h; 72 h left -> 50+2*... = 52 + 144 = 196%.
-  const recent = projectWeek([{ ts: T0 - H, u7: 0.5, r7 }, { ts: T0, u7: 0.52, r7 }], T0);
-  assert.equal(recent.how, 'recent burn');
-  assert.ok(Math.abs(recent.projected - (0.52 + 0.02 * 72)) < 1e-9);
-  // One reading, window opened 4 days ago at 40% -> 10%/day, 3 days left -> 70%.
-  const avg = projectWeek([{ ts: T0, u7: 0.4, r7 }], T0);
-  assert.equal(avg.how, 'average burn this week');
-  assert.ok(Math.abs(avg.projected - 0.7) < 1e-9);
-  // A window that opened 2 h ago: no rate yet.
-  const fresh = projectWeek([{ ts: T0, u7: 0.02, r7: (T0 + 7 * D - 2 * H) / 1000 }], T0);
-  assert.equal(fresh.how, 'no burn rate yet');
-  assert.equal(fresh.projected, 0.02);
-  // Snapshots from the PREVIOUS window are not this window's burn.
-  const old = projectWeek([{ ts: T0 - 2 * H, u7: 0.95, r7: r7 - WEEK_S }, { ts: T0, u7: 0.1, r7 }], T0);
-  assert.notEqual(old.how, 'recent burn');
-  // Reset since the last reading: unknown, not zero use.
-  assert.equal(projectWeek([{ ts: T0 - D, u7: 0.8, r7: (T0 - H) / 1000 }], T0).projected, null);
+// A fresh evaluation, as AccountBook.evaluate returns it.
+const ev = (name, u7, resets) => ({ name, hard: false, fresh: true, u7, resets, why: `is at ${Math.round(u7 * 100)}% of its week` });
+const hard5 = (name, u5 = 0.95) => ({ name, hard: true, why: `is at ${Math.round(u5 * 100)}% of its 5-hour window` });
+
+test('constants: 6-hour use-it-or-lose-it window, 90% week ceiling', () => {
+  assert.equal(NEAR_RESET_MS, 6 * H);
+  assert.equal(WEEK_MAX, 0.9);
 });
 
-test('decide: lowest PROJECTED wins, not lowest current use (the reset-day example)', () => {
-  const resetsSoon = T0 + D; const resetsLate = T0 + 6 * D;
-  const r = decide([
-    { name: 'personal', hard: false, fresh: true, projected: 0.72, resets: resetsSoon, how: 'recent burn' },   // 60% now, resets tomorrow
-    { name: 'work', hard: false, fresh: true, projected: 0.90, resets: resetsLate, how: 'recent burn' },       // 30% now, resets in 6 days
-  ], { def: 'personal' });
+test('decide: the 2026-12-02 case — work just reset at 5%, personal at 96% resetting in 34 h -> work', () => {
+  const now = Date.UTC(2026, 11, 2, 16, 10);
+  const r = decide([ev('personal', 0.96, now + 34 * H), ev('work', 0.05, now + 7 * D - 10 * 60_000)], { def: 'personal', now });
+  assert.equal(r.account, 'work');
+  assert.match(r.reason, /^work: 95% of its week left \(resets \w{3} \d\d:\d\d\) vs personal at 96% of its week \(resets \w{3} \d\d:\d\d\)$/);
+});
+
+test('decide: the same accounts through the book — a burst of readings is not extrapolated', async () => {
+  const now = Date.UTC(2026, 11, 2, 16, 10);
+  const rWork = (Date.UTC(2026, 11, 9, 16)) / 1000;
+  const rPers = (now + 34 * H) / 1000;
+  const { b, clock } = book({ now: now - 6 * 60_000, probe: () => { throw new Error('not expected'); } });
+  b.note('personal', win(0.96, rPers));
+  for (const [i, u] of [0.01, 0.02, 0.03, 0.05].entries()) { clock.t = now - (6 - 2 * i) * 60_000; b.note('work', win(u, rWork)); }
+  clock.t = now;
+  const r = await b.choose();
+  assert.equal(r.account, 'work');
+  assert.doesNotMatch(r.reason, /projected/);
+});
+
+test('decide: near its reset with room left, an account wins however full it is (use it or lose it)', () => {
+  const now = T0;
+  const r = decide([ev('personal', 0.96, now + 3 * H), ev('work', 0.11, now + 4 * D)], { def: 'personal', now });
   assert.equal(r.account, 'personal');
-  assert.match(r.reason, /^personal: 72% projected at \w{3} reset vs work 90%$/);
+  assert.match(r.reason, /^personal: 4% of its week left, resets \w{3} \d\d:\d\d \(in 3 h\): use it or lose it vs work 89% left \(resets \w{3} \d\d:\d\d\)$/);
+  // Just outside the window: it is left alone at 96%, and work has the room.
+  assert.equal(decide([ev('personal', 0.96, now + NEAR_RESET_MS + 60_000), ev('work', 0.11, now + 4 * D)], { def: 'personal', now }).account, 'work');
 });
 
-test('decide: exclusions, fallback to the default when others are unknown, refusal when nothing can run', () => {
-  const hard5 = { name: 'work', hard: true, why: 'is at 95% of its 5-hour window' };
-  const ok = (name, p) => ({ name, hard: false, fresh: true, projected: p, resets: T0 + D, how: 'recent burn' });
-  assert.equal(decide([ok('personal', 0.99), hard5], { def: 'personal' }).account, 'personal');
-  assert.match(decide([ok('personal', 0.99), hard5], { def: 'personal' }).reason, /work is at 95% of its 5-hour window/);
-  // Nothing fresh: the default, saying why.
+test('decide: several near their reset -> the earliest reset wins', () => {
+  const now = T0;
+  const r = decide([ev('personal', 0.5, now + 5 * H), ev('work', 0.97, now + 2 * H), ev('spare', 0.1, now + 3 * D)], { def: 'personal', now });
+  assert.equal(r.account, 'work');
+  assert.match(r.reason, /^work: 3% of its week left, resets .* \(in 2 h\): use it or lose it vs personal 50% left, resets .*; spare 90% left/);
+});
+
+test('decide: personal at 92% not near its reset, work over its 5-hour window -> refused, with both reasons', () => {
+  const now = T0;
+  assert.throws(
+    () => decide([ev('personal', 0.92, now + 2 * D), hard5('work')], { def: 'personal', now }),
+    (e) => /^no account can take a worker: personal is at 92% of its week; it resets \w{3} \d\d:\d\d, beyond the 6-hour use-it-or-lose-it window; work is at 95% of its 5-hour window$/.test(e.message),
+  );
+});
+
+test('decide: between two healthy accounts the most room left wins', () => {
+  const now = T0;
+  const r = decide([ev('personal', 0.6, now + D), ev('work', 0.3, now + 6 * D)], { def: 'personal', now });
+  assert.equal(r.account, 'work');
+  assert.match(r.reason, /^work: 70% of its week left \(resets \w{3} \d\d:\d\d\) vs personal 40% left \(resets \w{3} \d\d:\d\d\)$/);
+  // A hard exclusion is listed with its reason.
+  const x = decide([ev('personal', 0.89, now + D), hard5('work')], { def: 'personal', now });
+  assert.equal(x.account, 'personal');
+  assert.match(x.reason, /work is at 95% of its 5-hour window/);
+});
+
+test('decide: a pin is honoured at 95% of the week (Devon chose it); hard exclusions still refuse it', () => {
+  const now = T0;
+  const r = decide([ev('work', 0.95, now + 3 * D)], { def: 'personal', mode: 'work', now });
+  assert.equal(r.account, 'work');
+  assert.match(r.reason, /^work: pinned by Devon; 5% of its week left, resets \w{3} \d\d:\d\d$/);
+  assert.throws(() => decide([hard5('work')], { def: 'personal', mode: 'work', now }), /pinned to work, but work is at 95%/);
+  assert.throws(() => decide([], { def: 'personal', mode: 'work', now }), /which this machine does not have/);
+});
+
+test('decide: stale-unknown falls back to the default; an excluded default, or one over its week, never does', () => {
+  const now = T0;
   const stale = { name: 'work', hard: false, fresh: false, why: 'usage unknown for 45 min (checks capped at 2/hour)' };
-  const r = decide([{ name: 'personal', hard: false, fresh: false, why: 'usage never seen' }, stale], { def: 'personal' });
+  const r = decide([{ name: 'personal', hard: false, fresh: false, why: 'usage never seen' }, stale], { def: 'personal', now });
   assert.equal(r.account, 'personal');
-  assert.match(r.reason, /the default.*work usage unknown for 45 min.*personal's own usage is unknown too/);
-  // The default itself excluded, and nothing else fresh: refused with every reason.
-  assert.throws(() => decide([{ name: 'personal', hard: true, why: 'is at 97% of its 5-hour window' }, stale], { def: 'personal' }), /no account can take a worker: personal is at 97%.*work usage unknown/);
-  // Pinned: used if it can run, refused (never swapped) if not.
-  assert.equal(decide([ok('work', 0.5)], { def: 'personal', mode: 'work' }).account, 'work');
-  assert.match(decide([ok('work', 0.5)], { def: 'personal', mode: 'work' }).reason, /pinned by Devon/);
-  assert.throws(() => decide([hard5], { def: 'personal', mode: 'work' }), /pinned to work, but work is at 95%/);
-  // One account: nothing chosen, nothing to explain.
+  assert.match(r.reason, /^personal \(the default\): work usage unknown for 45 min.*; personal's own usage is unknown too$/);
+  // Another account over its week and the default unknown: still the default, saying why.
+  const r2 = decide([{ name: 'personal', hard: false, fresh: false, why: 'usage never seen' }, ev('work', 0.93, now + 3 * D)], { def: 'personal', now });
+  assert.equal(r2.account, 'personal');
+  assert.match(r2.reason, /work is at 93% of its week; it resets/);
+  // The default excluded: refused with every reason.
+  assert.throws(() => decide([hard5('personal', 0.97), stale], { def: 'personal', now }), /no account can take a worker: personal is at 97%.*work usage unknown/);
+  // The default KNOWN to be over its week: not a fallback.
+  assert.throws(() => decide([ev('personal', 0.95, now + 3 * D), stale], { def: 'personal', now }), /no account can take a worker: personal is at 95% of its week; it resets .*beyond the 6-hour.*; work usage unknown/);
+  // One account: nothing chosen, nothing to explain (no choice to make, so WEEK_MAX does not apply).
   assert.deepEqual(decide([{ name: 'personal', hard: false, fresh: false, why: 'x' }], { def: 'personal' }), { account: 'personal', reason: null });
+  assert.deepEqual(decide([ev('personal', 0.95, now + 3 * D)], { def: 'personal', now }), { account: 'personal', reason: null });
+});
+
+test('book: a reading from before the weekly reset is not used as this week\'s', async () => {
+  const { b, clock } = book({ probe: () => { throw new Error('not expected'); } });
+  b.note('work', win(0.8, (T0 + 10 * 60_000) / 1000));
+  clock.t = T0 + 20 * 60_000;
+  const e = await b.evaluate('work');
+  assert.equal(e.fresh, false);
+  assert.match(e.why, /passed its weekly reset since the last reading/);
 });
 
 // --------------------------------------------------------------- book ---
@@ -292,7 +342,7 @@ test('runner: the manager stays on the default account; a worker runs on the acc
   const w = await h.call(MGR, 'start_worker', { task: 'do x', scope: { paths: ['a.txt'] }, model: 'haiku' });
   assert.equal(w.error, null, w.error);
   assert.equal(w.data.account, 'work');
-  assert.match(w.data.account_reason, /^work: \d+% projected at \w{3} reset vs personal \d+%/);
+  assert.match(w.data.account_reason, /^work: 70% of its week left \(resets \w{3} \d\d:\d\d\) vs personal 15% left/);
   assert.equal(h.optsOf(w.data.sid).env.CLAUDE_CODE_OAUTH_TOKEN, TOKENS.work, 'the worker carries the WORK token');
   const spawn = h.link.durable.find((f) => f.type === 'spawn' && f.sid === w.data.sid);
   assert.equal(spawn.account, 'work');

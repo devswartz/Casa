@@ -4,14 +4,27 @@
  *
  * Managers and phone sessions always run on the runner's default account.
  * Each worker is a fresh Claude Code process with an empty context, so moving
- * it to another account costs nothing; the router below picks, per worker,
- * the account that will WASTE the most quota at its next weekly reset:
+ * it to another account costs nothing. Devon's rule (2026-12-02): "I don't
+ * entirely mind using up all of a window, but it should be right before it
+ * resets, not a day in advance, especially when I have another account with
+ * so much available." So, in Auto:
  *
- *     projected = 7-day utilization now + burn rate × time until that reset
+ *   1. USE IT OR LOSE IT. An eligible account whose 7-day window resets within
+ *      NEAR_RESET_MS (6 h) and still has room wins, however full it is; if
+ *      several do, the earliest reset wins.
+ *   2. Otherwise an account at or above WEEK_MAX (90%) of its week is left
+ *      alone until it is near its reset, and among the rest the one with the
+ *      MOST ROOM LEFT (1 - 7-day utilization) wins.
+ *   3. If nothing is eligible the worker is REFUSED, with every account's
+ *      reason. The default account is used only when its usage is unknown
+ *      (stale, not excluded) and nothing else qualifies; never an excluded one.
  *
- * lowest wins. Absolute utilization is the wrong measure because the accounts
- * reset on different days: an account at 60% that resets tomorrow has more
- * use-it-or-lose-it quota than one at 30% that resets in six days.
+ * No burn-rate projection: extrapolating a burst of readings minutes apart over
+ * a week (live, 2026-12-02: "work 868% projected" right after its reset) sent
+ * every worker to an account with 4% left while the other had 89%.
+ *
+ * Pinned (Devon's choice) is honoured even above WEEK_MAX; only the hard
+ * exclusions below refuse it.
  *
  * Exclusions, each shown as a reason, never silent:
  *   - no token file, or a token identical to another account's
@@ -19,6 +32,7 @@
  *   - the 7-day window used up, or the account faulted (paid overage seen,
  *     an account mismatch, a failed probe)
  *   - numbers older than 30 minutes that a probe could not freshen
+ *   - (Auto only) at or above WEEK_MAX of the week and not near its reset
  *
  * FRESHNESS. The only usage source a setup-token can read is the
  * rate_limit_event on a model response (`/api/oauth/usage` answers 429 and
@@ -52,8 +66,10 @@ export const FIVE_HOUR_MAX = 0.9;
 export const WEEK_S = 7 * 86_400;
 /** Two reset instants within this many seconds (modulo whole weeks) are "the same account". */
 export const SAME_RESET_S = 300;
-/** Recent burn: snapshots this far back, in the current window. */
-export const BURN_LOOKBACK_MS = 6 * 3_600_000;
+/** A 7-day window resetting this soon is "use it or lose it": it wins while it has room. */
+export const NEAR_RESET_MS = 6 * 3_600_000;
+/** Auto leaves an account alone at or above this share of its week, unless it is near its reset. */
+export const WEEK_MAX = 0.9;
 export const ACCOUNT_NAME = /^[a-z0-9][a-z0-9-]{0,30}$/;
 export const AUTO = 'auto';
 
@@ -67,68 +83,63 @@ export function sameReset(a, b, tol = SAME_RESET_S) {
   return d <= tol || WEEK_S - d <= tol;
 }
 
-/**
- * The 7-day utilization this account is projected to reach at its reset.
- * `snaps`: [{ ts (ms), u7 (0..1), r7 (seconds) }], any order.
- * Burn rate: the recent slope (two+ snapshots in this window, 10+ min apart,
- * within the last 6 h); else the average since the window opened once it is a
- * day old; else none yet (projection = current use, and the reason says so).
- */
-export function projectWeek(snaps, now = Date.now()) {
-  const s = (snaps ?? []).filter((x) => Number.isFinite(x?.u7) && Number.isFinite(x?.r7)).sort((a, b) => a.ts - b.ts);
-  const last = s.at(-1);
-  if (!last) return null;
-  const resetsMs = last.r7 * 1000;
-  if (resetsMs <= now) return { util: 0, resets: null, projected: null, rate: null, how: 'the window has reset since the last reading' };
-  const win = s.filter((x) => sameReset(x.r7, last.r7, 60) && Math.abs(x.r7 - last.r7) < WEEK_S / 2 && x.ts >= now - BURN_LOOKBACK_MS);
-  let rate = 0;   // utilization per ms
-  let how = 'no burn rate yet';
-  if (win.length >= 2 && win.at(-1).ts - win[0].ts >= 10 * 60_000) {
-    rate = Math.max(0, (win.at(-1).u7 - win[0].u7) / (win.at(-1).ts - win[0].ts));
-    how = 'recent burn';
-  } else {
-    const elapsed = now - (resetsMs - WEEK_S * 1000);
-    if (elapsed >= 86_400_000) { rate = last.u7 / elapsed; how = 'average burn this week'; }
-  }
-  return { util: last.u7, resets: resetsMs, projected: last.u7 + rate * (resetsMs - now), rate, how };
+/** "Fri 04:00" — a reset's weekday and time (24 h), in Devon's time zone. */
+export function whenOf(ms, tz = 'America/Chicago') {
+  const o = { weekday: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' };
+  try { return new Date(ms).toLocaleString('en-US', { ...o, timeZone: tz }); } catch { return new Date(ms).toLocaleString('en-US', { ...o, timeZone: 'UTC' }); }
 }
 
-/** "Fri" — the weekday of a reset, in Devon's time zone. */
-export function dayOf(ms, tz = 'America/Chicago') {
-  try { return new Date(ms).toLocaleDateString('en-US', { weekday: 'short', timeZone: tz }); } catch { return new Date(ms).toUTCString().slice(0, 3); }
-}
+const inHours = (ms) => (ms < 3_600_000 ? `${Math.max(1, Math.round(ms / 60_000))} min` : `${Math.round(ms / 3_600_000)} h`);
 
 /**
- * The pure decision, given each account's evaluation (see AccountBook.evaluate).
+ * The pure decision, given each account's evaluation (see AccountBook.evaluate):
+ * { name, hard, fresh, why, u7?, resets? (ms) }.
  * Returns { account, reason } or throws an Error whose message is the reason.
  */
-export function decide(evals, { def, mode = AUTO, tz } = {}) {
+export function decide(evals, { def, mode = AUTO, tz, now = Date.now() } = {}) {
   const byName = new Map(evals.map((e) => [e.name, e]));
   const why = (e) => `${e.name} ${e.why}`;
+  const at = (e) => whenOf(e.resets, tz);
+  const left = (e) => `${pct(1 - e.u7)} of its week left`;
   if (mode !== AUTO) {
     const e = byName.get(mode);
     if (!e) throw new Error(`new workers are pinned to ${mode}, which this machine does not have`);
     if (e.hard) throw new Error(`new workers are pinned to ${mode}, but ${e.name} ${e.why}`);
-    return { account: e.name, reason: `${e.name}: pinned by Devon${e.fresh ? `; ${pct(e.projected)} projected at ${dayOf(e.resets, tz)} reset` : ''}` };
+    return { account: e.name, reason: `${e.name}: pinned by Devon${e.fresh ? `; ${left(e)}, resets ${at(e)}` : ''}` };
   }
   if (evals.length === 1) {
     const e = evals[0];
     if (e.hard) throw new Error(`no account can take a worker: ${why(e)}`);
     return { account: e.name, reason: null };   // nothing was chosen, so nothing to explain
   }
-  const ok = evals.filter((e) => !e.hard && e.fresh && Number.isFinite(e.projected)).sort((a, b) => a.projected - b.projected);
-  const others = (best) => evals.filter((e) => e !== best).map((e) => (!e.hard && e.fresh && Number.isFinite(e.projected) ? `${e.name} ${pct(e.projected)}` : why(e)));
-  if (ok.length) {
-    const b = ok[0];
-    const tail = others(b);
-    return { account: b.name, reason: `${b.name}: ${pct(b.projected)} projected at ${dayOf(b.resets, tz)} reset${tail.length ? ` vs ${tail.join('; ')}` : ''}${b.how === 'no burn rate yet' ? ' (no burn rate yet)' : ''}` };
+  const usable = evals.filter((e) => !e.hard && e.fresh && Number.isFinite(e.u7) && e.u7 < 1 && Number.isFinite(e.resets));
+  const near = usable.filter((e) => e.resets - now <= NEAR_RESET_MS).sort((a, b) => a.resets - b.resets);
+  const full = usable.filter((e) => !near.includes(e) && e.u7 >= WEEK_MAX);
+  const roomy = usable.filter((e) => !near.includes(e) && e.u7 < WEEK_MAX).sort((a, b) => a.u7 - b.u7 || a.resets - b.resets);
+  const short = (e) => {
+    if (near.includes(e)) return `${e.name} ${pct(1 - e.u7)} left, resets ${at(e)}`;
+    if (full.includes(e)) return `${e.name} at ${pct(e.u7)} of its week (resets ${at(e)})`;
+    if (roomy.includes(e)) return `${e.name} ${pct(1 - e.u7)} left (resets ${at(e)})`;
+    return why(e);
+  };
+  const long = (e) => (full.includes(e)
+    ? `${e.name} is at ${pct(e.u7)} of its week; it resets ${at(e)}, beyond the ${NEAR_RESET_MS / 3_600_000}-hour use-it-or-lose-it window`
+    : why(e));
+  const vs = (b) => { const t = evals.filter((e) => e !== b).map(short); return t.length ? ` vs ${t.join('; ')}` : ''; };
+  if (near.length) {
+    const b = near[0];
+    return { account: b.name, reason: `${b.name}: ${left(b)}, resets ${at(b)} (in ${inHours(b.resets - now)}): use it or lose it${vs(b)}` };
+  }
+  if (roomy.length) {
+    const b = roomy[0];
+    return { account: b.name, reason: `${b.name}: ${left(b)} (resets ${at(b)})${vs(b)}` };
   }
   const d = byName.get(def);
-  if (d && !d.hard) {
-    const unknown = evals.filter((e) => e !== d).map(why);
-    return { account: d.name, reason: `${d.name} (the default): ${unknown.join('; ')}${d.fresh ? '' : `; ${d.name}'s own usage is unknown too`}` };
+  if (d && !d.hard && !d.fresh) {
+    const others = evals.filter((e) => e !== d).map(long);
+    return { account: d.name, reason: `${d.name} (the default): ${others.join('; ')}; ${d.name}'s own usage is unknown too` };
   }
-  throw new Error(`no account can take a worker: ${evals.map(why).join('; ')}`);
+  throw new Error(`no account can take a worker: ${evals.map(long).join('; ')}`);
 }
 
 export class AccountBook {
@@ -312,9 +323,11 @@ export class AccountBook {
     const w = this.usage.get(name).windows;
     if ((w.five_hour?.utilization ?? 0) > FIVE_HOUR_MAX) return { name, hard: true, why: `is at ${pct(w.five_hour.utilization)} of its 5-hour window` };
     if ((w.seven_day?.utilization ?? 0) >= 1 || w.seven_day?.status === 'rejected') return { name, hard: true, why: 'has used its whole 7-day window' };
-    const p = projectWeek(this.snaps.get(name), this.now());
-    if (!p || p.projected == null) return { name, hard: false, fresh: false, why: p?.how ?? 'no 7-day reading yet' };
-    return { name, hard: false, fresh: true, projected: p.projected, resets: p.resets, how: p.how, why: `${pct(p.projected)} projected` };
+    const u7 = w.seven_day?.utilization;
+    const r7 = w.seven_day?.resetsAt;
+    if (!Number.isFinite(u7) || !Number.isFinite(r7)) return { name, hard: false, fresh: false, why: 'has no 7-day reading yet' };
+    if (r7 * 1000 <= this.now()) return { name, hard: false, fresh: false, why: 'has passed its weekly reset since the last reading' };
+    return { name, hard: false, fresh: true, u7, resets: r7 * 1000, why: `is at ${pct(u7)} of its week` };
   }
 
   /** The account a new worker runs on: { account, reason }, or throws with the reason. */
@@ -323,7 +336,7 @@ export class AccountBook {
     if (this.names.length === 1) evals.push(await this.evaluate(this.names[0], { probe: false }));
     else if (this.mode !== AUTO) evals.push(await this.evaluate(this.mode, { probe: this.mode !== this.def }));
     else for (const n of this.names) evals.push(await this.evaluate(n));
-    return decide(evals, { def: this.def, mode: this.names.length === 1 ? AUTO : this.mode, tz: this.o.tz });
+    return decide(evals, { def: this.def, mode: this.names.length === 1 ? AUTO : this.mode, tz: this.o.tz, now: this.now() });
   }
 
   /** What casa shows: per account, never a token. */
