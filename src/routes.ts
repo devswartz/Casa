@@ -1,4 +1,4 @@
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { env, loadFeatured, loadHouse } from './config.js';
 import type { Policy } from './policy.js';
 import { canRead, canSurface, canWrite, domainOf, filterStates } from './policy.js';
@@ -23,7 +23,7 @@ import {
   implausibleFix, isIngestFault, type People, type PersonLive, type Place,
 } from './people.js';
 import { DEVICE_SCOPE, type DeviceCreds } from './devicecreds.js';
-import { getTile, parseTile } from './tiles.js';
+import { getTile, parseTile, type TileLayer } from './tiles.js';
 import { iconFor } from './icons.js';
 import { onLan } from './net.js';
 import * as agentLogin from './agentlogin.js';
@@ -1930,31 +1930,34 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
    * is worth the one line. Validation lives in `parseTile`, which is pure and
    * has its own tests.
    */
-  app.get<{ Params: { z: string; x: string; y: string } }>(
-    '/api/v1/tiles/:z/:x/:y',
-    async (req, reply) => {
-      const p = gate(req, reply, 'people');
-      if (!p) return;
-      const t = parseTile(req.params.z, req.params.x, req.params.y.replace(/\.png$/, ''));
-      // Not a tile that can exist. 404, like every other unknown thing.
-      if (!t) return notFound(reply);
-      const tile = await getTile(t);
-      // Upstream failed AND nothing was cached: a broken dependency, not a
-      // missing resource. The map leaves a hole and the next pan retries.
-      if (!tile) return reply.code(502).send({ error: 'tile_unavailable' });
-      return reply
-        .code(200)
-        .header('content-type', 'image/png')
-        // A tile for a given z/x/y does not change meaningfully, so a browser
-        // should never ask twice. `private` on purpose: Cloudflare sits in
-        // front of this app, and a shared edge cache of exactly which squares
-        // of the world this household looks at is the thing the proxy exists
-        // to avoid.
-        .header('cache-control', 'private, max-age=2592000, immutable')
-        .header('x-tile-source', tile.from)
-        .send(tile.body);
-    },
-  );
+  const serveTile = (layer: TileLayer) => async (
+    req: FastifyRequest<{ Params: { z: string; x: string; y: string } }>,
+    reply: FastifyReply,
+  ) => {
+    const p = gate(req, reply, 'people');
+    if (!p) return;
+    const t = parseTile(req.params.z, req.params.x, req.params.y.replace(/\.(png|jpg)$/, ''));
+    // Not a tile that can exist. 404, like every other unknown thing.
+    if (!t) return notFound(reply);
+    const tile = await getTile(t, layer);
+    // Upstream failed AND nothing was cached: a broken dependency, not a
+    // missing resource. The map leaves a hole and the next pan retries.
+    if (!tile) return reply.code(502).send({ error: 'tile_unavailable' });
+    return reply
+      .code(200)
+      .header('content-type', layer === 'sat' ? 'image/jpeg' : 'image/png')
+      // A tile for a given z/x/y does not change meaningfully, so a browser
+      // should never ask twice. `private` on purpose: Cloudflare sits in
+      // front of this app, and a shared edge cache of exactly which squares
+      // of the world this household looks at is the thing the proxy exists
+      // to avoid.
+      .header('cache-control', 'private, max-age=2592000, immutable')
+      .header('x-tile-source', tile.from)
+      .send(tile.body);
+  };
+  app.get<{ Params: { z: string; x: string; y: string } }>('/api/v1/tiles/:z/:x/:y', serveTile('map'));
+  // Aerial imagery (Esri World Imagery) for the Satellite toggle.
+  app.get<{ Params: { z: string; x: string; y: string } }>('/api/v1/tiles/sat/:z/:x/:y', serveTile('sat'));
 }
 
 function pick(attrs: Record<string, unknown> | undefined, keys: string[]): Record<string, unknown> {

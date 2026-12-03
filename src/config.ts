@@ -365,6 +365,9 @@ export const env = {
   // Map tiles, fetched through our own proxy so the tile host sees casa's IP
   // and a viewport — never a browser, a session or a person.
   tileUrl: process.env.CASA_TILE_URL ?? 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+  /** Aerial imagery for the Satellite toggle. Esri World Imagery: no key. Note {y} before {x}. */
+  tileSatUrl: process.env.CASA_TILE_SAT_URL
+    ?? 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
   tileCacheDays: num(process.env.CASA_TILE_CACHE_DAYS, 30),
   /** An honest UA with a contactable scale, per OSM's tile usage policy. */
   tileUa: process.env.CASA_TILE_UA ?? 'casa/0.1 (private homelab; 1 household)',

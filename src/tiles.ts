@@ -24,6 +24,14 @@ import { mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { env } from './config.js';
 
+/**
+ * Which picture of the world. `map` is OpenStreetMap's drawn map; `sat` is
+ * Esri World Imagery (aerial photography), which needs no key. Both go through
+ * the same proxy and the same guard; only the template, the cache directory
+ * and the file extension differ.
+ */
+export type TileLayer = 'map' | 'sat';
+
 export interface TileCoord {
   z: number;
   x: number;
@@ -79,7 +87,10 @@ export function parseTile(z: unknown, x: unknown, y: unknown): TileCoord | null 
 }
 
 /** Where this tile is kept. Only ever called with a `parseTile` result. */
-export function tilePath(dataDir: string, t: TileCoord): string {
+export function tilePath(dataDir: string, t: TileCoord, layer: TileLayer = 'map'): string {
+  // `map` keeps its original path so the existing cache survives; satellite
+  // lives beside it under `sat/` as JPEG, which is what Esri serves.
+  if (layer === 'sat') return join(dataDir, 'tiles', 'sat', String(t.z), String(t.x), `${t.y}.jpg`);
   return join(dataDir, 'tiles', String(t.z), String(t.x), `${t.y}.png`);
 }
 
@@ -118,14 +129,14 @@ const TILE_TIMEOUT_MS = 10_000;
 /** A 256px PNG tile is ~20 KB. A megabyte means the template points at something else. */
 const MAX_TILE_BYTES = 1_048_576;
 
-async function fetchAndStore(t: TileCoord, path: string): Promise<TileResult | null> {
-  const url = upstreamTileUrl(env.tileUrl, t);
+async function fetchAndStore(t: TileCoord, path: string, layer: TileLayer): Promise<TileResult | null> {
+  const url = upstreamTileUrl(layer === 'sat' ? env.tileSatUrl : env.tileUrl, t);
   let body: Buffer | null = null;
   try {
     const res = await fetch(url, {
       // An honest UA is a condition of using OSM's tiles at all. It is also
       // why this never goes out from a browser: a browser cannot send one.
-      headers: { 'user-agent': env.tileUa, accept: 'image/png,image/*' },
+      headers: { 'user-agent': env.tileUa, accept: 'image/png,image/jpeg,image/*' },
       signal: AbortSignal.timeout(TILE_TIMEOUT_MS),
     });
     if (res.ok) {
@@ -165,8 +176,8 @@ async function fetchAndStore(t: TileCoord, path: string): Promise<TileResult | n
  * `null` means neither place had it — the route answers 502, because this is
  * an upstream failure and not a missing resource.
  */
-export async function getTile(t: TileCoord): Promise<TileResult | null> {
-  const path = tilePath(env.dataDir, t);
+export async function getTile(t: TileCoord, layer: TileLayer = 'map'): Promise<TileResult | null> {
+  const path = tilePath(env.dataDir, t, layer);
   const maxAgeMs = Math.max(env.tileCacheDays, 0) * 86_400_000;
   try {
     const st = await stat(path);
@@ -177,10 +188,10 @@ export async function getTile(t: TileCoord): Promise<TileResult | null> {
     /* not cached yet */
   }
 
-  const key = `${t.z}/${t.x}/${t.y}`;
+  const key = `${layer}/${t.z}/${t.x}/${t.y}`;
   const existing = inflight.get(key);
   if (existing) return existing;
-  const p = fetchAndStore(t, path).finally(() => inflight.delete(key));
+  const p = fetchAndStore(t, path, layer).finally(() => inflight.delete(key));
   inflight.set(key, p);
   return p;
 }

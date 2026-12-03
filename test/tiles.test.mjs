@@ -107,3 +107,15 @@ test('the upstream URL is the operator template with three integers in it', () =
   assert.equal(upstreamTileUrl('https://example.invalid/fixed.png', t),
     'https://example.invalid/fixed.png');
 });
+
+test('satellite tiles cache beside the map tiles, as jpg', () => {
+  const t = { z: 12, x: 990, y: 1512 };
+  assert.equal(tilePath('/d', t), '/d/tiles/12/990/1512.png');
+  assert.equal(tilePath('/d', t, 'sat'), '/d/tiles/sat/12/990/1512.jpg');
+});
+
+test('the Esri template puts y before x', () => {
+  const url = 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}';
+  assert.equal(upstreamTileUrl(url, { z: 12, x: 990, y: 1512 }),
+    'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/12/1512/990');
+});

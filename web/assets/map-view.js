@@ -744,6 +744,26 @@ export function faultOf(st) {
  * by hand means the page emits no link to anywhere outside this house. It may
  * be relocated; it may never be hidden.
  */
+/* Base layer: the drawn map (OpenStreetMap) or aerial imagery (Esri World
+   Imagery, no key). Remembered per device. Both are fetched through casa's own
+   tile proxy, so the browser still talks to no tile host. The credit for
+   whichever is showing is required and always on screen. */
+const BASE_KEY = 'casa.map.base';
+const TILE_URLS = {
+  map: '/api/v1/tiles/{z}/{x}/{y}.png',
+  sat: '/api/v1/tiles/sat/{z}/{x}/{y}.jpg',
+};
+const ATTRS = {
+  map: '© OpenStreetMap contributors',
+  sat: 'Tiles © Esri — Source: Esri, Maxar, Earthstar Geographics, and the GIS User Community',
+};
+const LAYERS_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"
+  stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M12 3 3 8l9 5 9-5-9-5Z"/><path d="m3 12.5 9 5 9-5"/><path d="m3 16.5 9 5 9-5"/></svg>`;
+function readBase() {
+  try { return localStorage.getItem(BASE_KEY) === 'sat' ? 'sat' : 'map'; } catch { return 'map'; }
+}
+function attrFor(b) { return esc(ATTRS[b]); }
+
 export function mapShellHtml() {
   return `<div id="map-stage" class="map-stage"></div>
     <div class="map-top">
@@ -753,10 +773,12 @@ export function mapShellHtml() {
       <div id="map-follow" class="map-follow" hidden></div>
     </div>
     <div class="map-acts">
+      <button id="map-layer" class="people-mapbtn" data-map-layer="1" type="button"
+        aria-label="Switch to satellite view" aria-pressed="false">${LAYERS_SVG}</button>
       <button class="people-mapbtn" data-map-fit="1" type="button"
         aria-label="Show everyone">${svg('search')}</button>
     </div>
-    <span class="people-attr">© OpenStreetMap contributors</span>
+    <span class="people-attr" id="map-attr">${attrFor(readBase())}</span>
     <p class="people-mapnote" id="map-note" hidden></p>
     <div id="map-dock" class="map-dock">
       <div id="map-handle" class="map-handle"></div>
@@ -1684,12 +1706,14 @@ export function createMapTab(deps) {
            here so nobody switches them off tidying up. */
         touchZoom: true, dragging: true, inertia: true, tapHold: true,
       });
-      st.tiles = L.tileLayer('/api/v1/tiles/{z}/{x}/{y}.png', {
-        minZoom: 3, maxZoom: 19, keepBuffer: 2, className: 'people-tile',
-        attribution: '© OpenStreetMap contributors',
+      st.base = readBase();
+      st.tiles = L.tileLayer(TILE_URLS[st.base], {
+        minZoom: 3, maxZoom: 19, keepBuffer: 2, className: `people-tile ${st.base}`,
+        attribution: ATTRS[st.base],
       }).addTo(st.map);
       wireMap(L);
     }
+    paintBase();
     /* The stage is `position:absolute; inset:0` inside a `.view` that is
        `display:none` while another tab is up, so Leaflet can still have
        measured it at 0×0. Only re-measure when there is something to
@@ -1738,6 +1762,33 @@ export function createMapTab(deps) {
     syncRoutes(L);
     syncMarks(L, shown, hues, ini);
     syncEditLayers(L);
+  }
+
+  /** Reflect the chosen base layer in the button and the credit. */
+  function paintBase() {
+    const b = st.base || readBase();
+    const btn = $id('map-layer');
+    if (btn) {
+      btn.setAttribute('aria-pressed', b === 'sat' ? 'true' : 'false');
+      btn.setAttribute('aria-label', b === 'sat' ? 'Switch to map view' : 'Switch to satellite view');
+    }
+    const a = $id('map-attr');
+    if (a) a.textContent = ATTRS[b];
+    const stage = $id('map-stage');
+    if (stage) stage.dataset.base = b;
+  }
+
+  /** Swap the tile layer between map and satellite and remember the choice. */
+  function setBase(b) {
+    st.base = b;
+    try { localStorage.setItem(BASE_KEY, b); } catch { /* private mode: lasts this visit */ }
+    if (st.tiles) {
+      st.tiles.setUrl(TILE_URLS[b]);
+      const c = st.tiles.getContainer();
+      if (c) { c.classList.remove('map', 'sat'); c.classList.add(b); }
+      if (st.tiles.options) st.tiles.options.attribution = ATTRS[b];
+    }
+    paintBase();
   }
 
   /** Everything the map should try to hold in view. */
@@ -2298,6 +2349,7 @@ export function createMapTab(deps) {
         return;
       }
 
+      if (ev.target.closest('[data-map-layer]')) { setBase((st.base || readBase()) === 'sat' ? 'map' : 'sat'); return; }
       if (ev.target.closest('[data-map-fit]')) { st.fitFor = null; syncMap(); return; }
       if (ev.target.closest('[data-map-raise]')) { st.detent = 'rest'; paint(); return; }
       if (ev.target.closest('[data-map-unfollow]')) { go('map'); return; }
