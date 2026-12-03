@@ -51,8 +51,8 @@ for (const [name, type, opts] of [
   const ear = await page.$('[data-earlier]');
   check('offers "Earlier messages"', !!ear);
   if (ear) {
-    await ear.click();
-    await page.waitForTimeout(500);
+    // A page at a time (EARLIER_PAGE), until there is no more.
+    for (let i = 0; i < 20 && await page.$('[data-earlier]'); i++) { await page.click('[data-earlier]'); await page.waitForTimeout(400); }
     check('"Earlier" reads back to line 1', await firstLine(page) === 1, `first line ${await firstLine(page)}`);
   }
 

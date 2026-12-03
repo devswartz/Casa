@@ -108,6 +108,23 @@ test('"Earlier": before=N reads the page that ends just before N', async () => {
   h.close();
 });
 
+test('`limit` narrows a read to its newest N (the page opens on a few hundred events, not 2000); never above EVENT_PAGE', async () => {
+  const h = await setup();
+  const n = EVENT_PAGE + 314;
+  fill(h.store, h.row.id, n);
+  const d = await h.get('?after=0&limit=300');
+  assert.deepEqual([d.events.length, d.events[0].seq, d.events.at(-1).seq, d.gap, d.last_seq], [300, n - 299, n, true, n]);
+  assert.deepEqual(d.commands.map((c) => c.name), ['compact'], 'the commands list still comes when the small page leaves it out');
+  const r = await h.get(`?after=${n - 5}&limit=300`);
+  assert.deepEqual([r.events.length, r.gap], [5, false], 'a catch-up of a few events: just those');
+  const e = await h.get(`?before=${n - 299}&limit=500`);
+  assert.deepEqual([e.events.length, e.events.at(-1).seq, e.gap], [500, n - 300, true]);
+  assert.equal((await h.get('?limit=999999')).events.length, EVENT_PAGE, 'clamped to EVENT_PAGE');
+  assert.equal((await h.get('?limit=abc')).events.length, EVENT_PAGE, 'nonsense: the default page');
+  assert.equal((await h.get('?limit=0')).events.length, EVENT_PAGE, '0: the default page');
+  h.close();
+});
+
 test('archiving a long manager marks its NEWEST seq (the capped read marked an old one, so every later event read as a wake)', async () => {
   const h = await setup();
   fill(h.store, h.row.id, EVENT_PAGE + 50);

@@ -32,6 +32,22 @@ let casaOrigin: String = ProcessInfo.processInfo.arguments.contains("-casa-ui-te
 let casaOrigin = "https://home.devswartz.com"
 #endif
 
+/*
+ * The page's own ground (#090c12, web/assets/claude.css and styles.css),
+ * painted natively under the web view too.
+ *
+ * WHY. The web view is not opaque and had no colour of its own, so anywhere
+ * WebKit had not painted yet showed what is under it: the SwiftUI host's
+ * system background, WHITE whenever the phone is in light mode. The likely
+ * source of the white flash between chats (Devon, 2026-12-03; read from the
+ * code, not yet seen on a device): opening or leaving a chat shows or hides
+ * the native composer bar, the web view is resized under an animation, and
+ * any strip WebKit has not repainted yet shows through. A new document (a
+ * reload after a deploy, a push opening a chat) does the same before its
+ * first paint. Dark under everything, as the app always is.
+ */
+let casaGround = UIColor(red: 9 / 255, green: 12 / 255, blue: 18 / 255, alpha: 1)
+
 struct WebShellView: UIViewRepresentable {
     @ObservedObject var router: Router
     /// The Claude chat's native input bar (ComposerModel); not observed here, the web view never redraws for it.
@@ -60,6 +76,9 @@ struct WebShellView: UIViewRepresentable {
         web.allowsBackForwardNavigationGestures = true
         web.scrollView.contentInsetAdjustmentBehavior = .never
         web.isOpaque = false
+        web.backgroundColor = casaGround
+        web.scrollView.backgroundColor = casaGround
+        web.underPageBackgroundColor = casaGround
         web.navigationDelegate = context.coordinator
         context.coordinator.web = web
         composer.web = web

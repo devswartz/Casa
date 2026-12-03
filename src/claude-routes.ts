@@ -14,7 +14,7 @@ import { verify } from './sign.js';
 import { validateSettings, type Weight } from './usage.js';
 import { HandoffError, type Source, type Target } from './handoff.js';
 import {
-  AGENT_NAME, emptyPrompt, LiveSessionsError, MODES, ManagerExistsError, OfflineError, ProjectAddError, ReadOnlyError, RunnerBusyError, UpdateUnavailableError, WakeUnavailableError, WorkerReadOnlyError, teamView, teamUsage,
+  AGENT_NAME, EVENT_PAGE, emptyPrompt, LiveSessionsError, MODES, ManagerExistsError, OfflineError, ProjectAddError, ReadOnlyError, RunnerBusyError, UpdateUnavailableError, WakeUnavailableError, WorkerReadOnlyError, teamView, teamUsage,
   type ClaudeHub, type FileIn, type ImageIn, type Mode, type SessionRow,
 } from './claude.js';
 import { archivePlan, canRetire, deleteTree, treeOf, deletedIds, hiddenProjects, setArchived, setProjectHidden, stopTree, watchForWake } from './claude-archive.js';
@@ -190,14 +190,17 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
    * with this one rather than append (and offers "Earlier"); `last_seq` is
    * the newest seq stored, for the page to check it is current. `before`
    * reads the page of history ending just before that seq ("Earlier").
+   * `limit` asks for a smaller page (at most EVENT_PAGE): the chat opens on
+   * its newest few hundred events, so switching chats is not a multi-MB read.
    */
-  app.get<{ Params: { id: string }; Querystring: { after?: string; before?: string } }>('/api/v1/claude/sessions/:id', async (req, reply) => {
+  app.get<{ Params: { id: string }; Querystring: { after?: string; before?: string; limit?: string } }>('/api/v1/claude/sessions/:id', async (req, reply) => {
     if (!gate(req, reply)) return;
     const row = session(req, reply);
     if (!row) return;
     const after = Math.max(0, Number(req.query.after) || 0);
     const before = Math.max(0, Number(req.query.before) || 0);
-    const pg = hub!.store.page(row.id, { after, before });
+    const limit = Math.min(EVENT_PAGE, Math.max(1, Math.floor(Number(req.query.limit)) || EVENT_PAGE));
+    const pg = hub!.store.page(row.id, { after, before, limit });
     // The slash-command list is an event; one left out by the gap still applies.
     const cmds = pg.gap && !pg.events.some((x) => x.e.k === 'commands') ? hub!.store.latestOf(row.id, 'commands') : null;
     return {

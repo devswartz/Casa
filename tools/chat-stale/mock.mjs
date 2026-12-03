@@ -41,9 +41,11 @@ export function startMock(webroot, { events = 2314, oldPaging = false, page = 20
       let evs; let gap = false;
       if (oldPaging) evs = T.events.filter((x) => x.seq > after).slice(0, page);
       else {
+        // As casa: a `limit` (the page asks for its newest few hundred) narrows the page.
+        const lim = Math.min(page, Number(u.searchParams.get('limit')) || page);
         const all = T.events.filter((x) => x.seq > after && x.seq < before);
-        gap = all.length > page;
-        evs = all.slice(-page);
+        gap = all.length > lim;
+        evs = all.slice(-lim);
       }
       return json(res, 200, { session: T.session, online: true, pending: [], team: null, events: evs, ...(oldPaging ? {} : { gap, last_seq: T.events.length }) });
     }

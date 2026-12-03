@@ -31,6 +31,7 @@ import { followDom } from './claude-scroll.js?v=26';
 import { connLine, liveSocket } from './claude-live.js?v=26';
 import { DraftStore, draftKey, guardComposerFocus, patchComposer, restoreText } from './composer.js?v=26';
 import { goBack, goTo, replaceWith } from './claude-nav.js?v=26';
+import { ChatCache, earlierQuery, syncQuery } from './claude-cache.js?v=26';
 import { askManagerDraft, composerChipsHtml, limitBanner, readAlongHtml, sessionSheetHtml } from './session-sheet.js?v=26';
 import { meterHtml, settingsHtml, usageHtml } from './usage-view.js?v=26';
 import { alertsHtml } from './alerts-view.js?v=26';
@@ -1769,11 +1770,11 @@ function claudeFrame(f) {
   if (f.type === 'ev' && f.sid === CL.sid) {
     if (f.seq <= CL.lastSeq) return;
     if (f.seq !== CL.lastSeq + 1) { claudeSync(); return; }
-    claudeAccept([{ seq: f.seq, ts: f.ts, e: f.e }]);
+    claudeAccept([{ seq: f.seq, ts: f.ts, e: f.e }], true);
   }
 }
 
-function claudeAccept(list) {
+function claudeAccept(list, live = false) {
   for (const x of list) {
     CL.events.push(x);
     CL.lastSeq = x.seq;
@@ -1783,7 +1784,12 @@ function claudeAccept(list) {
     if (e.k === 'text' || e.k === 'tool' || e.k === 'turn') CL.delta = '';
     if (e.k === 'commands') CL.commands = e.list || [];
   }
-  claudePaintLog();
+  // A burst of streamed events (a tool and its result, a turn's end) is one
+  // repaint at the next frame, not one full rebuild of the log per event.
+  if (!live) { claudePaintLog(); return; }
+  if (CL.paintFrame) return;
+  const sid = CL.sid;
+  CL.paintFrame = requestAnimationFrame(() => { CL.paintFrame = 0; if (CL.sid === sid) claudePaintLog(); });
 }
 
 /**
@@ -1805,7 +1811,7 @@ async function claudeSync_() {
   if (!sid) return;
   const gen = CL.gen;
   try {
-    const d = await apiJson(`/api/v1/claude/sessions/${sid}?after=${CL.lastSeq}`);
+    const d = await apiJson(`/api/v1/claude/sessions/${sid}${syncQuery(CL.lastSeq)}`);
     if (sid !== CL.sid) return;
     // The log was reset (the chat reopened) while this read was out: its `after` no longer fits; read again.
     if (gen !== CL.gen) { CL.syncAgain = true; return; }
@@ -1814,6 +1820,7 @@ async function claudeSync_() {
     CL.pending = d.pending;
     CL.team = d.team || null;
     CL.synced = Date.now();
+    CL.syncedSid = sid; // from here on what the page holds is the server's: claudePaintLog keeps it in CHATS
     if (d.commands) CL.commands = d.commands;
     claudePaintTeam();
     if (d.gap) {
@@ -1830,7 +1837,7 @@ async function claudeSync_() {
     claudePaintConn();
     usageLoadMeter(sid);
   } catch (err) {
-    if (/404/.test(err.message)) { history.replaceState({}, '', '#claude'); show_('claude', false); return; } // gone: the list, without a dead entry behind it
+    if (/404/.test(err.message)) { CHATS.drop(sid); history.replaceState({}, '', '#claude'); show_('claude', false); return; } // gone: the list, without a dead entry behind it
     banner(`Could not load the session: ${err.message}`);
   }
 }
@@ -1841,7 +1848,7 @@ async function claudeLoadEarlier(btn) {
   if (!sid || !CL.earlier) return;
   if (btn) btn.disabled = true;
   try {
-    const d = await apiJson(`/api/v1/claude/sessions/${sid}?before=${CL.earlier}`);
+    const d = await apiJson(`/api/v1/claude/sessions/${sid}${earlierQuery(CL.earlier)}`);
     if (sid !== CL.sid) return;
     const first = CL.events[0]?.seq ?? Infinity;
     const older = d.events.filter((x) => x.seq < first);
@@ -1858,6 +1865,8 @@ async function claudeLoadEarlier(btn) {
 }
 
 const wide = () => matchMedia('(min-width:1024px)').matches;
+/** Chats opened recently, painted at once when opened again (claude-cache.js). */
+const CHATS = new ChatCache();
 
 function claudePaintSide() {
   const side = $('cl-side');
@@ -2093,8 +2102,12 @@ async function claudeTeamDefaults(form) {
 }
 
 function claudePaintLog() {
+  if (CL.paintFrame) { cancelAnimationFrame(CL.paintFrame); CL.paintFrame = 0; }
   const log = $('cl-log');
   if (!log) return;
+  if (CL.sid && CL.syncedSid === CL.sid) {
+    CHATS.put(CL.sid, { events: CL.events, lastSeq: CL.lastSeq, earlier: CL.earlier, session: CL.session, team: CL.team, commands: CL.commands, online: CL.online });
+  }
   const open = [...log.querySelectorAll('details:not(.csteps)')].map((d) => d.open);
   const openSteps = new Set([...log.querySelectorAll('details.csteps[open]')].map((d) => d.dataset.key));
   log.innerHTML = logHtml(CL.events);
@@ -2686,7 +2699,7 @@ async function renderClaude(route) {
   if (isSession) {
     if (CL.sid !== sub) {
       CL.sid = sub; CL.session = null; CL.events = []; CL.lastSeq = 0; CL.earlier = 0; CL.gen++; CL.pending = []; CL.delta = '';
-      CL.commands = [];
+      CL.commands = []; CL.syncedSid = null;
       claudeUseDraft(sub);
       if (CL.prefill?.sid === sub) {
         // "Ask manager": its line goes first, the cursor after it; a draft already there is kept below.
@@ -2704,10 +2717,25 @@ async function renderClaude(route) {
     // Opens on the latest message (or the open approval), and follows only while the reader is at the bottom.
     CL.follow = followDom({ watch: [$('cl-log'), $('cl-live'), $('cl-pend')], pend: $('cl-pend'), pill: el.querySelector('[data-latest]'), root: el });
     claudeFocus();
-    CL.events = []; CL.lastSeq = 0; CL.earlier = 0; CL.gen++;
+    // Paint at once, then catch up. A chat read before comes back as it was
+    // left (CHATS); one never opened shows its head and composer from the
+    // overview's row while its newest page loads. Approval cards wait for the
+    // read: they only ever come from the server's current list.
+    const hit = CHATS.get(sub);
+    CL.gen++; CL.syncedSid = null; CL.pending = [];
+    if (hit) {
+      ({ events: CL.events, lastSeq: CL.lastSeq, earlier: CL.earlier, session: CL.session, team: CL.team, commands: CL.commands, online: CL.online } = hit);
+    } else {
+      CL.events = []; CL.lastSeq = 0; CL.earlier = 0;
+      CL.session = (CL.ov?.sessions || []).find((x) => x.id === sub) || null;
+      CL.online = !!(CL.ov?.runners || []).find((r) => r.id === CL.session?.runner)?.online;
+    }
+    if (CL.session) { claudePaintHead(); claudePaintTeam(); claudePaintComposer(); }
+    if (hit) { claudePaintLog(); CL.follow?.open(); }
+    else $('cl-log').innerHTML = '<p class="cloading">Loading…</p>';
     claudePaintConn();
     await claudeSync();
-    if (CL.route === route) CL.follow?.open();
+    if (!hit && CL.route === route) CL.follow?.open();
   }
 }
 

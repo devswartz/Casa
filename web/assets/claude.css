@@ -432,3 +432,5 @@ pre.code{margin:6px 0;padding:9px 10px;border-radius:10px;background:rgba(0,0,0,
 .hdel{color:hsl(6 80% 68%)}
 .chidep{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap}
 .chidep s{text-decoration:none;color:var(--mute)}
+/* A chat never opened before, while its newest page loads (app.js renderClaude). */
+.cloading{margin:28px 0;text-align:center;color:var(--mute);font-size:13.5px}

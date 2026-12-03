@@ -79,6 +79,8 @@ private struct ShellLayout: View {
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
+        // Under the web view while it resizes for the bar: dark, never the system's white (WebShellView casaGround).
+        .background(Color(casaGround).ignoresSafeArea())
         .animation(.easeOut(duration: 0.2), value: open)
     }
 }
