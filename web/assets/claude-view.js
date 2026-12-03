@@ -9,13 +9,13 @@
  * a live checklist pinned above the conversation, subagents as one folded
  * group with their own steps inside, ExitPlanMode as a plan to approve.
  */
-import { svg } from './icons.js?v=25';
-import { esc } from './parts.js?v=25';
-import { accountUsageCardsHtml, machinesDotsHtml } from './usage-view.js?v=25';
-import { activityLine, idleCrewLine, projectRowHtml, teamEventHtml, teamToolLine, teamsOf } from './team-view.js?v=25';
-import { agoShort, needsHtml } from './needs-view.js?v=25';
-import { terminalsModel } from './terminals-view.js?v=25';
-import { handoffCardHtml } from './handoff-view.js?v=25';
+import { svg } from './icons.js?v=26';
+import { esc } from './parts.js?v=26';
+import { accountUsageCardsHtml, machinesDotsHtml } from './usage-view.js?v=26';
+import { activityLine, idleCrewLine, projectRowHtml, teamEventHtml, teamToolLine, teamsOf } from './team-view.js?v=26';
+import { agoShort, needsHtml } from './needs-view.js?v=26';
+import { terminalsModel } from './terminals-view.js?v=26';
+import { handoffCardHtml } from './handoff-view.js?v=26';
 
 export const MODES = [
   ['default', 'Ask'], ['acceptEdits', 'Accept edits'], ['plan', 'Plan'], ['bypassPermissions', 'Bypass'],
@@ -658,6 +658,13 @@ export function homeProjects(ov) {
   return rows.sort((a, b) => at(b) - at(a));
 }
 
+export const PROJECT_FRESH_MS = 24 * 3600 * 1000;
+/** The Projects rows split at 24 h of quiet: the default list, and the older ones behind "See older (N)". */
+export function splitOlder(projects, now = Date.now()) {
+  const at = (t) => t.manager.last_activity || t.manager.created_at || 0;
+  return { recent: projects.filter((t) => now - at(t) < PROJECT_FRESH_MS), older: projects.filter((t) => now - at(t) >= PROJECT_FRESH_MS) };
+}
+
 /** The In terminals rows: every live one, then the newest HOME_TERMINALS of the rest (not scripts). */
 export function homeTerminals(ov, ext = {}, now = Date.now()) {
   const m = terminalsModel(mergeSessions(ov, ext, now), { now });
@@ -683,10 +690,12 @@ export function listHtml(ov, ext = {}, now = Date.now(), closed = {}, ui = {}) {
   const head = `<div class="hhead"><h1>Claude</h1>${v ? `<button type="button" class="hverdict ${v[0]}" data-usage title="Machines and usage"><i></i><span>${esc(v[1])}</span></button>` : ''}<button class="hplus" data-new type="button" aria-label="New session" title="New session">${svg('add')}</button></div>`;
 
   // Projects. Two live managers on one project: the older keeps the plain name, the next are "· 2", "· 3".
-  const projects = homeProjects(ov);
-  const mgrs = projects.filter((t) => t.manager.role === 'manager');
+  const allProjects = homeProjects(ov);
+  const { recent: projects, older: olderProjects } = splitOlder(allProjects, now);
+  const mgrs = allProjects.filter((t) => t.manager.role === 'manager');
   const rank = (m) => mgrs.filter((x) => x.manager.runner === m.runner && x.manager.project === m.project && (x.manager.created_at || 0) < (m.created_at || 0)).length + 1;
-  const projRows = projects.map((t) => {
+  const shown = ui.older ? [...projects, ...olderProjects] : projects;
+  const projRows = shown.map((t) => {
     const m = t.manager;
     const row = projectRowHtml(t, {
       where: [multi ? machineOf(ov, m.runner) : '', asleep(runners.find((r) => r.id === m.runner)) ? 'asleep' : ''].filter(Boolean).join(' · '),
@@ -697,9 +706,11 @@ export function listHtml(ov, ext = {}, now = Date.now(), closed = {}, ui = {}) {
     const hide = m.project ? `<button type="button" class="hpe" data-hide-project="${esc(m.project)}" data-hide-runner="${esc(m.runner)}">Hide project</button>` : '';
     return `<div class="hpw">${row}<div class="hpedit"><button type="button" class="hpe" data-archive="${esc(m.id)}">Archive</button>${hide}</div></div>`;
   }).join('');
-  const projActs = `${runners.length ? '<button type="button" class="hact" data-proj-new>New project</button>' : ''}${projects.length ? `<button type="button" class="hact" data-proj-edit aria-pressed="${!!ui.edit}">${ui.edit ? 'Done' : 'Edit'}</button>` : ''}`;
+  const projActs = `${runners.length ? '<button type="button" class="hact" data-proj-new>New project</button>' : ''}${allProjects.length ? `<button type="button" class="hact" data-proj-edit aria-pressed="${!!ui.edit}">${ui.edit ? 'Done' : 'Edit'}</button>` : ''}`;
   const projSec = `${sec('Projects', projects.length || '', projActs ? `<span class="hacts">${projActs}</span>` : '')}
-    ${projRows ? `<div class="hprojs">${projRows}</div>` : '<p class="hempty">No projects yet. + starts one.</p>'}`;
+    ${projRows ? `<div class="hprojs">${projRows}</div>` : `<p class="hempty">${allProjects.length ? 'Nothing active in the last 24 hours.' : 'No projects yet. + starts one.'}</p>`}
+    ${olderProjects.length ? `<button type="button" class="hact holder" data-proj-older aria-expanded="${!!ui.older}">${ui.older ? 'Hide older' : `See older (${olderProjects.length})`}</button>` : ''}
+    ${ov.sessions_truncated > 0 ? `<p class="cline">${ov.sessions_truncated} older worker session${ov.sessions_truncated === 1 ? '' : 's'} not shown here. Open a project for its full team.</p>` : ''}`;
 
   const usage = accountUsageCardsHtml(ov, now);
   const usageSec = usage ? `${sec('Usage', machinesDotsHtml(runners), '<button type="button" class="hact" data-usage>Details</button>')}${usage}` : '';

@@ -384,3 +384,18 @@ test('transcript folds steps between messages into one row; asks, replies and li
   assert.match(waiting, /ctool wait/);
   assert.doesNotMatch(waiting, /csteps/);
 });
+
+test('Projects: managers quiet for 24 h+ sit behind "See older (N)" and are all reachable', async () => {
+  const { listHtml, splitOlder, homeProjects } = await import('../web/assets/claude-view.js');
+  const NOW = 1e12, H = 3600e3;
+  const mk = (id, title, ago) => ({ id, title, project: title, runner: 'ct105', role: 'manager', status: 'done', created_at: 1, last_activity: NOW - ago, archived: 0, parent_id: null, root_id: id, depth: 0 });
+  const ov = { runners: [{ id: 'ct105', online: true }], sessions: [mk('a1', 'FreshOne', H), mk('b2', 'StaleOne', 30 * H), mk('c3', 'StaleTwo', 50 * H)], needs: [] };
+  const s = splitOlder(homeProjects(ov), NOW);
+  assert.equal(s.recent.length, 1); assert.equal(s.older.length, 2);
+  const closed = listHtml(ov, {}, NOW);
+  assert.match(closed, /See older \(2\)/); assert.ok(!closed.includes('StaleOne'));
+  const open = listHtml(ov, {}, NOW, {}, { older: true });
+  assert.match(open, /Hide older/); assert.ok(open.includes('StaleOne') && open.includes('StaleTwo') && open.includes('FreshOne'));
+  assert.ok(!listHtml({ ...ov, sessions: [ov.sessions[0]] }, {}, NOW).includes('See older'));
+  assert.match(listHtml({ ...ov, sessions_truncated: 3 }, {}, NOW), /3 older worker sessions not shown/);
+});

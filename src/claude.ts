@@ -427,15 +427,30 @@ export class ClaudeStore {
       FROM claude_sessions s WHERE s.id = ?`).get(id) as SessionRow | undefined) ?? null;
   }
 
-  list(limit = 200): SessionRow[] {
-    return this.db.prepare(`SELECT s.*, CASE WHEN s.role = 'manager' AND s.parent_id IS NULL AND s.title_custom = 0 THEN s.project ELSE s.title END AS title, (SELECT COUNT(*) FROM claude_pending p WHERE p.session_id = s.id) AS pending
-      FROM claude_sessions s WHERE archived = 0 ORDER BY last_activity DESC LIMIT ?`).all(limit) as SessionRow[];
+  /**
+   * The overview's sessions. Every unarchived TOP-LEVEL row (managers and
+   * standalone chats, parent_id IS NULL) is ALWAYS returned: the Projects view
+   * is built from these, and a flat "newest 200" cut once dropped long-quiet
+   * managers (and their teams) because busy workers filled the quota. Workers
+   * are capped: the newest `perManager` of each parent, then at most `workerCap`
+   * overall (newest first). `truncated` counts the unarchived rows left out.
+   */
+  list(perManager = 40, workerCap = 300): SessionRow[] { return this.listTrunc(perManager, workerCap).rows; }
+  listTrunc(perManager = 40, workerCap = 300): { rows: SessionRow[]; truncated: number } {
+    const cols = `s.*, CASE WHEN s.role = 'manager' AND s.parent_id IS NULL AND s.title_custom = 0 THEN s.project ELSE s.title END AS title, (SELECT COUNT(*) FROM claude_pending p WHERE p.session_id = s.id) AS pending`;
+    const tops = this.db.prepare(`SELECT ${cols} FROM claude_sessions s WHERE archived = 0 AND parent_id IS NULL ORDER BY last_activity DESC`).all() as SessionRow[];
+    const workers = this.db.prepare(`SELECT * FROM (SELECT ${cols}, ROW_NUMBER() OVER (PARTITION BY s.parent_id ORDER BY s.last_activity DESC) AS rn
+      FROM claude_sessions s WHERE archived = 0 AND parent_id IS NOT NULL) WHERE rn <= ? ORDER BY last_activity DESC LIMIT ?`).all(perManager, workerCap) as (SessionRow & { rn?: number })[];
+    for (const w of workers) delete w.rn;
+    const total = (this.db.prepare('SELECT COUNT(*) AS n FROM claude_sessions WHERE archived = 0').get() as { n: number }).n;
+    const rows = [...tops, ...workers].sort((x, y) => y.last_activity - x.last_activity);
+    return { rows, truncated: total - rows.length };
   }
 
-  /** Archived sessions (the list's Archived filter), newest first. Writers are bookkeeping, not history. */
-  archivedList(limit = 200): SessionRow[] {
+  /** Archived top-level sessions (the list's Archived filter), newest first. Only top-level rows are listed, so none is ever cut; writers are bookkeeping, not history. */
+  archivedList(): SessionRow[] {
     return this.db.prepare(`SELECT s.*, CASE WHEN s.role = 'manager' AND s.parent_id IS NULL AND s.title_custom = 0 THEN s.project ELSE s.title END AS title, 0 AS pending FROM claude_sessions s WHERE archived = 1 AND kind != 'handoff_writer'
-      AND parent_id IS NULL ORDER BY last_activity DESC LIMIT ?`).all(limit) as SessionRow[];
+      AND parent_id IS NULL ORDER BY last_activity DESC`).all() as SessionRow[];
   }
 
   ids(): string[] { return (this.db.prepare('SELECT id FROM claude_sessions').all() as { id: string }[]).map((r) => r.id); }
@@ -1758,7 +1773,7 @@ export class ClaudeHub {
       accounts,
       needs: needsView(this.store.db, now),
       account_stale_ms: ACCOUNT_STALE_MS,
-      sessions: this.store.list(),
+      ...(() => { const l = this.store.listTrunc(); return { sessions: l.rows, sessions_truncated: l.truncated }; })(),
       projects: this.store.allProjectSettings(),
       rejected: this.rejected.slice(0, 5),
       wake_problems: this.deps.wakeProblems ?? [],
