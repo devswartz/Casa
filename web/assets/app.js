@@ -35,6 +35,7 @@ import { ChatCache, earlierQuery, syncQuery } from './claude-cache.js?v=31';
 import { askManagerDraft, composerChipsHtml, limitBanner, readAlongHtml, sessionSheetHtml } from './session-sheet.js?v=31';
 import { meterHtml, settingsHtml, usageHtml } from './usage-view.js?v=31';
 import { alertsHtml } from './alerts-view.js?v=31';
+import { mountSmart } from './smart-alerts-view.js?v=31';
 import { createHistory } from './history-view.js?v=31';
 import { archiveAllCopy, archiveItems, terminalsHtml, terminalsModel, wireSwipe } from './terminals-view.js?v=31';
 
@@ -1513,7 +1514,7 @@ const MAP = createMapTab({
   banner,
   confirmSheet,
   me: () => S.me,
-  visible: () => S.view === 'map' && S.route !== 'map/alerts' && !String(S.route).startsWith('map/history') && !document.hidden,
+  visible: () => S.view === 'map' && S.route !== 'map/alerts' && S.route !== 'map/smart' && !String(S.route).startsWith('map/history') && !document.hidden,
   go: (route) => { location.hash = route; },
   onDenied: () => { renderTabs(); if (S.view === 'map') show_('home'); },
 });
@@ -3453,6 +3454,7 @@ async function renderAlerts() {
   };
   el.onclick = async (ev) => {
     if (ev.target.closest('[data-back]')) { show_('map'); return; }
+    if (ev.target.closest('[data-smart]')) { show_('map/smart'); return; }
     if (ev.target.closest('[data-ptest]')) {
       const d = await send('/api/v1/place-alerts/test', 'POST', {});
       if (!d) return;
@@ -3471,7 +3473,7 @@ async function renderAlerts() {
   el.onchange = async (ev) => {
     const box = ev.target.closest('input[data-palert]');
     if (!box) return;
-    const row = box.closest('.prow');
+    const row = box.closest('.pa-row');
     const val = (k) => row.querySelector(`input[data-kind="${k}"]`).checked;
     const d = await send('/api/v1/place-alerts/prefs', 'PUT', { person: box.dataset.palert, place_id: box.dataset.place, arrive: val('arrive'), leave: val('leave') });
     if (d) { ALERTS.data = d; ALERTS.note = null; }
@@ -3533,7 +3535,7 @@ function show_(route, push = true) {
   if (route === 'alerts') { route = 'map/alerts'; push = true; }
   const [view, sub] = String(route).split('/');
   // Map → Place alerts is a screen of its own inside the Map tab.
-  const panel = view === 'map' && sub === 'alerts' ? 'alerts' : view === 'map' && sub === 'history' ? 'history' : view;
+  const panel = view === 'map' && sub === 'alerts' ? 'alerts' : view === 'map' && sub === 'smart' ? 'smart' : view === 'map' && sub === 'history' ? 'history' : view;
   S.route = route;
   S.view = view;
   // Deep links: the native shell turns casa://camera/front_door into a path,
@@ -3553,6 +3555,8 @@ function show_(route, push = true) {
   else if (view === 'books') BOOKS.show(route);
   else if (view === 'apps') renderApps(sub || null);
   else if (panel === 'alerts') renderAlerts();
+  // Map → Place alerts → Smart alerts: web/assets/smart-alerts-view.js wires itself.
+  else if (panel === 'smart') mountSmart($('view-smart'), { api, apiJson, back: () => show_('map/alerts'), current: () => S.route === 'map/smart' });
   else if (panel === 'history') HISTORY.show(route);
   else if (view === 'map') MAP.show(sub || null);
   else if (view === 'claude') renderClaude(route);
