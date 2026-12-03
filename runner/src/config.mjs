@@ -32,6 +32,7 @@ export function parseConfig(text) {
   if (c.defaultMode != null && !MODES.includes(c.defaultMode)) throw new Error(`runner config: "defaultMode" must be one of ${MODES.join(', ')}`);
   if (c.handoffDir && !isAbsolute(String(c.handoffDir))) throw new Error('runner config: "handoffDir" must be absolute');
   if (c.worktreeRoot && !isAbsolute(String(c.worktreeRoot))) throw new Error('runner config: "worktreeRoot" must be absolute');
+  if (c.projectRoots != null && (!Array.isArray(c.projectRoots) || !c.projectRoots.every((r) => typeof r === 'string' && isAbsolute(r)))) throw new Error('runner config: "projectRoots" must be a list of absolute paths');
   return {
     runner: String(c.runner),
     // The DEFAULT account: managers and phone sessions run on it, and casa
@@ -47,6 +48,9 @@ export function parseConfig(text) {
     tz: c.tz ? String(c.tz) : 'America/Chicago',
     configDir: c.configDir ? String(c.configDir) : null,
     projects,
+    // Where casa may add a project live (src/projects.mjs), besides the
+    // runner user's home folder, which is always allowed.
+    projectRoots: (c.projectRoots ?? []).map((r) => normalize(r)),
     idleMinutes: Number.isFinite(c.idleMinutes) ? c.idleMinutes : 20,
     maxFileMB: Number.isFinite(c.maxFileMB) ? c.maxFileMB : 25,
     uploadDir: c.uploadDir ? String(c.uploadDir) : '.casa-uploads',

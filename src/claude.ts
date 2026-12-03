@@ -674,7 +674,7 @@ export interface Usage { windows: Record<string, { utilization: number; resetsAt
  */
 export const PROTOCOL = 1;
 /** Frame kinds this casa accepts beyond v1's originals; sent in `welcome`. */
-export const FEATURES = ['scan1', 'team1', 'handoff1', 'accounts1', 'update1', 'xproj1'] as const;
+export const FEATURES = ['scan1', 'team1', 'handoff1', 'accounts1', 'update1', 'xproj1', 'projects1'] as const;
 
 /** A runner's accounts (runner/src/accounts.mjs summary()): never a token. */
 export interface AccountsSummary {
@@ -738,6 +738,18 @@ export class UpdateUnavailableError extends Error {}
  * selfUpdate): an update never interrupts a turn, even with Update anyway.
  */
 export class RunnerBusyError extends Error {}
+
+/** A project casa cannot add (runner too old, a duplicate name): a 409 with the reason. */
+export class ProjectAddError extends Error {
+  constructor(readonly code: 'runner_needs_update' | 'project_exists', message: string) { super(message); }
+}
+
+/** A runner's project list from a `projects` frame or an add_project reply: non-empty, each a name and a path (bounded); else null. */
+export function checkProjectList(v: unknown): { name: string; path: string }[] | null {
+  if (!Array.isArray(v) || !v.length || v.length > 200) return null;
+  const out = v.map((p: any) => (p && typeof p.name === 'string' && typeof p.path === 'string' && p.name && p.path ? { name: p.name.slice(0, 120), path: p.path.slice(0, 1000) } : null));
+  return out.every(Boolean) ? out as { name: string; path: string }[] : null;
+}
 
 /** A wake casa cannot even attempt (no entry, waker offline or too old): a 409 with the reason. */
 export class WakeUnavailableError extends Error {}
@@ -991,6 +1003,14 @@ export class ClaudeHub {
         if (last) last.accounts = a.summary;
         return this.broadcastOverview();
       }
+      case 'projects': {
+        // projects1: the runner's list changed live (add_project).
+        if (!conn.hello) return;
+        const list = checkProjectList(f.projects);
+        if (!list) { this.deps.log(`claude: projects frame from ${conn.entry.id} refused: not a project list`); return; }
+        this.setProjects(conn.entry.id, list);
+        return;
+      }
       case 'scan': {
         // Usage rows from the runner's transcript scanner. Stored (idempotent
         // by message.id), acked so the runner commits its offsets, and any
@@ -1133,6 +1153,32 @@ export class ClaudeHub {
     if (last) last.accounts = a.summary;
     this.broadcastOverview();
     return a.summary;
+  }
+
+  /**
+   * "New project": the runner checks the folder, writes its config file and
+   * goes live with no restart (runner/src/projects.mjs, op add_project).
+   */
+  async addProject(runnerId: string, name: string, path: string): Promise<{ runner: string; project: { name: string; path: string }; projects: { name: string; path: string }[] }> {
+    if (!this.entries.some((e) => e.id === runnerId)) throw new Error('unknown runner');
+    const conn = this.runners.get(runnerId);
+    if (!conn?.hello || conn.ws.readyState !== 1) throw new OfflineError(runnerId);
+    if (!(conn.hello.features ?? []).includes('projects1')) throw new ProjectAddError('runner_needs_update', `${runnerId}'s runner predates adding projects live; update it first`);
+    const dup = conn.hello.projects.find((p) => p.name.trim().toLowerCase() === name.trim().toLowerCase());
+    if (dup) throw new ProjectAddError('project_exists', `${runnerId} already has a project named ${dup.name}`);
+    const res = await this.request<any>(runnerId, 'add_project', { name, path });
+    const list = checkProjectList(res?.projects);
+    if (!list || typeof res?.project?.name !== 'string') throw new Error(`${runnerId} answered add_project with no project list`);
+    this.setProjects(runnerId, list);
+    return { runner: runnerId, project: { name: String(res.project.name), path: String(res.project.path) }, projects: list };
+  }
+
+  private setProjects(runnerId: string, list: { name: string; path: string }[]): void {
+    const conn = this.runners.get(runnerId);
+    if (conn?.hello) conn.hello.projects = list;
+    const last = this.lastHello.get(runnerId);
+    if (last) last.projects = list;
+    this.broadcastOverview();
   }
 
   /** What a top manager's runner must be told at every start and resume. */

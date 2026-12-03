@@ -21,7 +21,7 @@ import { SECTION_KEY, pickSection, sectionOf, switcherHtml } from './media-view.
 import { createMapTab, standDownIfRevoked } from './map-view.js?v=25';
 import {
   ago, askHtml, attachVerdict, composerHtml, composerModel, isHeic, MAX_IMAGES, extComposer, extHeadHtml, extViewState, latestTodos, listHtml, logHtml, machineName, md, mergeSessions, wakeButtonHtml, wakeResultHtml,
-  newHtml, sessionHeadHtml, todoHtml,
+  newHtml, newProjectHtml, sessionHeadHtml, todoHtml,
 } from './claude-view.js?v=25';
 import { archiveConfirm, archivedHtml, deleteConfirm, handoffDocHtml, handoffSheetHtml, handoffTarget, movedHtml } from './handoff-view.js?v=25';
 import { needsCount, tabBadgeHtml, wireNeeds } from './needs-view.js?v=25';
@@ -1543,6 +1543,7 @@ const CL = {
   ext: {}, extView: null, extPoll: 0, extTick: 0,
   term: { machine: 'all', open: new Set(), unwire: null }, // the Terminals page (terminals-view.js)
   form: {}, sending: false,
+  np: { form: {}, st: {} }, // New project: the form's values and {busy, error}
   closed: {}, // list groups the viewer collapsed, by key; outlives every repaint
   ui: { edit: false }, // the home's Projects section in Edit (Archive / Hide project on each row)
   team: null, teamTimer: 0, teamSaved: null, // the open session's team (strip, worker head)
@@ -2416,6 +2417,7 @@ function claudeWire(el) {
     const ru = t.closest('[data-rupdate]');
     if (ru) { if (!ru.disabled) runnerUpdateAsk(ru.dataset.rupdate); return; }
     if (t.closest('[data-proj-edit]')) { CL.ui.edit = !CL.ui.edit; claudeRepaintLists(); return; }
+    if (t.closest('[data-proj-new]')) { CL.np = { form: {}, st: {} }; claudeGo('claude/newproject'); return; }
     if (t.closest('[data-terminals]')) { claudeGo('claude/terminals'); return; }
     if (t.closest('[data-archive-page]')) { claudeGo('claude/archive'); return; }
     if (t.closest('[data-latest]')) { CL.follow?.latest(); return; }
@@ -2489,6 +2491,7 @@ function claudeWire(el) {
     ev.preventDefault();
     if (ev.target.matches('form[data-form="usettings"]')) { usageSaveSettings(ev.target); return; }
     if (ev.target.matches('form[data-form="tdefs"]')) { claudeTeamDefaults(ev.target); return; }
+    if (ev.target.matches('form[data-form="newproj"]')) { claudeAddProject(ev.target); return; }
     const f = ev.target.closest('form[data-rid]');
     if (f) claudeAnswer(f, 'answer');
   };
@@ -2514,6 +2517,12 @@ function claudeWire(el) {
     if (t.matches('[data-askdeploy]')) { claudeAskDeploy(t.checked).then((ok) => { if (!ok) t.checked = !t.checked; }); return; }
     if (t.matches('[data-ctl="mode"]')) { claudePost('mode', { mode: t.value }); return; }
     if (t.matches('[data-ctl="model"]')) { if (t.value) claudePost('model', { model: t.value }); return; }
+    if (t.name === 'runner' && t.closest('form[data-form="newproj"]')) {
+      const fd = new FormData(t.closest('form'));
+      CL.np = { form: { runner: fd.get('runner'), name: fd.get('name'), path: fd.get('path') }, st: {} };
+      renderClaude(CL.route);
+      return;
+    }
     if (t.closest('form[data-form="new"]')) {
       const fd = new FormData(t.closest('form'));
       CL.form = { runner: fd.get('runner'), project: fd.get('project'), model: fd.get('model'), mode: fd.get('mode'), manager: t.name === 'project' || t.name === 'runner' ? undefined : fd.get('manager') === 'on' };
@@ -2549,7 +2558,7 @@ async function renderClaude(route) {
   claudeWireNeeds(el);
   const parts = route.split('/');
   const sub = parts[1] || null;
-  const isSession = !!sub && sub !== 'new' && sub !== 'ext' && sub !== 'terminals' && sub !== 'archive';
+  const isSession = !!sub && sub !== 'new' && sub !== 'newproject' && sub !== 'ext' && sub !== 'terminals' && sub !== 'archive';
   if (CL.follow) { CL.follow.stop(); CL.follow = null; }
   clearTimeout(CL.extPoll);
   if (sub !== 'ext') CL.extView = null;
@@ -2624,6 +2633,12 @@ async function renderClaude(route) {
     main(`${newHtml(CL.ov, CL.form)}<div id="cl-comp"></div>`);
     claudePaintComposer();
     claudeFocus();
+    return;
+  }
+  if (sub === 'newproject') {
+    CL.sid = null; CL.session = null;
+    claudeFocus();
+    main(newProjectHtml(CL.ov, CL.np.form, CL.np.st));
     return;
   }
   if (sub === 'ext') {
@@ -2963,6 +2978,28 @@ async function claudeArchivedAct(path, opts, what) {
   if (!r.ok) { const d = await r.json().catch(() => ({})); banner(`Not ${what}: ${d.detail || d.error || r.status}`); }
   claudeLoadArchived();
   return r.ok;
+}
+
+/**
+ * New project: the runner checks the folder and lists it live (runner/src/projects.mjs).
+ * Then New session opens on it with Manager on; a refusal stays on the form with the reason.
+ */
+async function claudeAddProject(form) {
+  const fd = new FormData(form);
+  const runner = String(fd.get('runner') || '');
+  const body = { name: String(fd.get('name') || '').trim(), path: String(fd.get('path') || '').trim() };
+  const paint = (st) => { CL.np = { form: { runner, ...body }, st }; if (CL.route === 'claude/newproject') renderClaude(CL.route); };
+  paint({ busy: true });
+  let d = {};
+  try {
+    const r = await api(`/api/v1/claude/runners/${encodeURIComponent(runner)}/projects`, { method: 'POST', body: JSON.stringify(body) });
+    d = await r.json().catch(() => ({}));
+    if (!r.ok) { paint({ error: d.detail || d.error || `HTTP ${r.status}` }); return; }
+  } catch (err) { paint({ error: err?.message || 'network error' }); return; }
+  try { CL.ov = await apiJson('/api/v1/claude'); } catch { /* the overview frame follows */ }
+  CL.np = { form: {}, st: {} };
+  CL.form = { runner, project: d.project?.name || body.name, manager: true };
+  if (CL.route === 'claude/newproject') claudeReplace('claude/new');
 }
 
 async function claudeHideProject(runner, project, hidden) {

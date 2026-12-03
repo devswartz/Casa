@@ -94,7 +94,7 @@ const scanner = config.scan ? new Scanner({
 const awake = keepAwakeFor(process.platform);
 runner = new Runner({
   config, sdk, z, link, readToken, parentEnv: process.env, sdkVersion, onSession: (sid) => scanner?.noteCasa(sid),
-  updater, code, exit: (c) => stop(c), awake,
+  updater, code, exit: (c) => stop(c), awake, configPath,
 });
 const publisher = scanner ? new ScanPublisher({
   scanner, link, account: config.account, intervalMs: config.scanIntervalSec * 1000,

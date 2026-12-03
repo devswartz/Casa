@@ -210,6 +210,51 @@ op `self_update {force?}`. The runner answers at once:
   commit. While an update runs, the runner refuses new sessions and usage
   probes.
 
+## Adding a project live (feature `projects1`)
+
+casa's **New project** (Claude page, Projects) and
+`POST /api/v1/claude/runners/:runner/projects {name, path}` send op
+`add_project {name, path}`. No restart: running sessions are not touched. The
+runner:
+
+- **checks** it: a name (trimmed, up to 60 characters, no `@`, unique on this
+  runner case-insensitively), an absolute path to an existing folder under the
+  runner user's home or one of config `projectRoots` (judged by its real path,
+  so a symlink out does not count), not already a project, not inside the
+  runner's own folders (worktrees, the config's folder), and, with teams on,
+  not in a git repository that holds `worktreeRoot`;
+- **writes** it into the config file by inserting ONE line into the
+  `"projects"` array, never re-serialising (the file's comments stay). The new
+  project goes just before the first project that contains it, so `home`
+  (`/home/agent`) stays last; otherwise it is appended. The edited text must
+  parse to exactly the old config plus that project, or nothing is written.
+  The old file is kept as `<config>.bak`; the new one is written to a temp
+  file, fsynced and renamed over it. A list not laid out one project per line
+  is refused ("add it by hand"). The file is read fresh, so a hand edit since
+  start-up is the base;
+- **then** goes live: the reply is `{project, projects}`, a `projects
+  {projects}` frame goes to a casa that welcomed `projects1`, and every later
+  hello carries the list.
+
+Any refusal is an error with the reason. The runner advertises `projects1`
+only when it was started with a config path (always, via `main.mjs`).
+
+casa's route (admin, audited; agents add `"from": "agent", "as": "<name>"`
+and are audited under that name) answers 200 `{runner, project, projects}`;
+400 `name_required` / `path_required`; 404 for an unknown runner; 409
+`runner_offline`, `runner_needs_update` (the runner predates `projects1`;
+nothing is sent) or `project_exists` (same name on that runner, any case);
+502 `runner_error` with the runner's reason (no such folder, outside the
+allowed roots, list not one per line, ...). From an agent on CT105:
+
+```
+bash /home/agent/casa-work-jobs/casa-api.sh POST /api/v1/claude/runners/ct105/projects \
+  '{"name":"Garden","path":"/home/agent/garden","from":"agent","as":"casa-manager"}'
+```
+
+Screenshots of the page's flow: `tools/new-project/shots.mjs` (Playwright,
+not part of `npm test`).
+
 ## On casa (CT117)
 
 In `/opt/casa/.env`:
@@ -258,7 +303,7 @@ JSON frames over one WebSocket, each typed by `type`; an unknown type is
 ignored on both sides. `hello` carries `v` (currently 1), and casa refuses
 other versions by name. Runner to casa: `hello`, `ev` (durable, acked),
 `file` (durable, acked), `scan` (durable, acked; see below), `delta` and `usage`
-(ephemeral), `reply`. casa's `welcome` carries `features` (today `["scan1", "team1", "handoff1", "accounts1", "update1"]`);
+(ephemeral), `reply`. casa's `welcome` carries `features` (today `["scan1", "team1", "handoff1", "accounts1", "update1", "xproj1", "projects1"]`);
 a runner sends a `scan` frame only to a casa that lists `scan1`, so either side
 can be deployed first. Teams (`team1`, still protocol v1): the runner's hello
 lists `features: ["team1"]` and casa offers manager mode only to a runner that

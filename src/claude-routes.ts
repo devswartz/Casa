@@ -14,7 +14,7 @@ import { verify } from './sign.js';
 import { validateSettings, type Weight } from './usage.js';
 import { HandoffError, type Source, type Target } from './handoff.js';
 import {
-  AGENT_NAME, emptyPrompt, LiveSessionsError, MODES, ManagerExistsError, OfflineError, ReadOnlyError, RunnerBusyError, UpdateUnavailableError, WakeUnavailableError, WorkerReadOnlyError, teamView, teamUsage,
+  AGENT_NAME, emptyPrompt, LiveSessionsError, MODES, ManagerExistsError, OfflineError, ProjectAddError, ReadOnlyError, RunnerBusyError, UpdateUnavailableError, WakeUnavailableError, WorkerReadOnlyError, teamView, teamUsage,
   type ClaudeHub, type FileIn, type ImageIn, type Mode, type SessionRow,
 } from './claude.js';
 import { archivePlan, canRetire, deleteTree, treeOf, deletedIds, hiddenProjects, setArchived, setProjectHidden, stopTree, watchForWake } from './claude-archive.js';
@@ -92,6 +92,7 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
     if (err instanceof LiveSessionsError) return reply.code(409).send({ error: 'sessions_live', detail: err.message, live: err.live });
     if (err instanceof WakeUnavailableError) return reply.code(409).send({ error: 'wake_unavailable', detail: err.message });
     if (err instanceof UpdateUnavailableError) return reply.code(409).send({ error: 'update_unavailable', detail: err.message });
+    if (err instanceof ProjectAddError) return reply.code(409).send({ error: err.code, detail: err.message });
     if (err instanceof RunnerBusyError) return reply.code(409).send({ error: 'runner_busy', detail: err.message });
     if (err instanceof HandoffError) return reply.code(err.code === 'not_found' ? 404 : 409).send({ error: `handoff_${err.code}`, detail: err.message });
     return reply.code(502).send({ error: 'runner_error', detail: (err as Error).message });
@@ -252,6 +253,30 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
     if (!hub!.entries.some((e) => e.id === req.params.runner)) return notFound(reply);
     log(p, req, req.params.runner, { worker_account: mode });
     try { return await hub!.setWorkerAccount(req.params.runner, mode); } catch (err) { return fail(reply, err); }
+  });
+
+  /**
+   * New project on a machine, live (runner op add_project, feature projects1):
+   * the runner checks the folder (exists, under its user's home or a
+   * configured root), writes it into its config file with comments intact and
+   * advertises it with no restart. 404 unknown runner; 409 runner_offline,
+   * runner_needs_update, project_exists; 502 runner_error with the runner's
+   * reason (no such folder, outside the allowed roots, ...). Agents may call
+   * it with `from: 'agent', as: '<name>'` (audited under that name).
+   */
+  app.post<{ Params: { runner: string }; Body: { name?: unknown; path?: unknown; from?: string; as?: string } }>('/api/v1/claude/runners/:runner/projects', async (req, reply) => {
+    const p = gate(req, reply);
+    if (!p) return;
+    const agent = agentOf(p, req.body ?? {}, reply);
+    if (agent === false) return;
+    const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+    const path = typeof req.body?.path === 'string' ? req.body.path.trim() : '';
+    if (!name || name.length > 60) return reply.code(400).send({ error: 'name_required', detail: 'a name of 1 to 60 characters' });
+    if (!path || path.length > 1000) return reply.code(400).send({ error: 'path_required', detail: 'the folder\'s absolute path on that machine' });
+    if (!hub!.entries.some((e) => e.id === req.params.runner)) return notFound(reply);
+    if (agent) logAgent(p, req, agent, req.params.runner, { add_project: name, path });
+    else log(p, req, req.params.runner, { add_project: name, path });
+    try { return await hub!.addProject(req.params.runner, name, path); } catch (err) { return fail(reply, err); }
   });
 
   /**

@@ -55,7 +55,10 @@ update them gently, never with force over a live turn:
 `bash /home/agent/casa-work-jobs/casa-api.sh POST /api/v1/claude/runners/<ct105|workpc|homepc>/update '{}'`
 A drain waits for busy turns and never interrupts one. ct105's runner hosts the
 manager's own session (idle sessions close; it resumes on the next message).
-Offline/asleep runners update when they return. Agent API calls carry
+Offline/asleep runners update when they return.
+New projects need no restart: the Claude page's Projects → New project, or
+`POST /api/v1/claude/runners/<runner>/projects {"name","path"}` (runner
+README "Adding a project live"). Never hand-edit a runner's config.jsonc for it. Agent API calls carry
 `{"from":"agent","as":"<name>"}`. Worker account policy: most room left wins
 (`/runners/ct105/worker-account {"mode":"auto"}`).
 

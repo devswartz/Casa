@@ -697,7 +697,8 @@ export function listHtml(ov, ext = {}, now = Date.now(), closed = {}, ui = {}) {
     const hide = m.project ? `<button type="button" class="hpe" data-hide-project="${esc(m.project)}" data-hide-runner="${esc(m.runner)}">Hide project</button>` : '';
     return `<div class="hpw">${row}<div class="hpedit"><button type="button" class="hpe" data-archive="${esc(m.id)}">Archive</button>${hide}</div></div>`;
   }).join('');
-  const projSec = `${sec('Projects', projects.length || '', projects.length ? `<button type="button" class="hact" data-proj-edit aria-pressed="${!!ui.edit}">${ui.edit ? 'Done' : 'Edit'}</button>` : '')}
+  const projActs = `${runners.length ? '<button type="button" class="hact" data-proj-new>New project</button>' : ''}${projects.length ? `<button type="button" class="hact" data-proj-edit aria-pressed="${!!ui.edit}">${ui.edit ? 'Done' : 'Edit'}</button>` : ''}`;
+  const projSec = `${sec('Projects', projects.length || '', projActs ? `<span class="hacts">${projActs}</span>` : '')}
     ${projRows ? `<div class="hprojs">${projRows}</div>` : '<p class="hempty">No projects yet. + starts one.</p>'}`;
 
   const usage = accountUsageCardsHtml(ov, now);
@@ -761,6 +762,44 @@ export function newHtml(ov, form = {}) {
       </div>
       <p class="cfoot">${esc(machineName(r, ov))} · ${esc(accountLabel(r.account))} subscription</p>
       ${project ? `<p class="cfoot chidep"><button type="button" class="hunarch" data-hide-project="${esc(project)}" data-hide-runner="${esc(r.id)}">Hide ${esc(project)}</button><s>from this list; Archived can bring it back</s></p>` : ''}
+    </form>`;
+}
+
+/**
+ * New project (runner feature projects1): a name and an existing folder on a
+ * machine. The runner checks the folder, writes its own config and lists it at
+ * once, with no restart; then New session opens on it with Manager on.
+ * `st` = {busy, error}. A runner that predates it says so instead of failing.
+ */
+export const canAddProject = (r) => !!r?.online && (r.features || []).includes('projects1');
+
+/** "/home/agent/<folder>": beside the machine's other projects, under the one containing them. */
+export function folderHint(r) {
+  const paths = (r?.projects || []).map((p) => String(p.path)).filter(Boolean);
+  if (!paths.length) return '';
+  const sep = paths[0].includes('\\') && !paths[0].includes('/') ? '\\' : '/';
+  const top = [...paths].sort((a, b) => a.length - b.length)[0];
+  const contains = paths.filter((p) => p !== top && p.startsWith(top.endsWith(sep) ? top : top + sep)).length;
+  const base = contains ? top : top.slice(0, Math.max(1, top.lastIndexOf(sep)));
+  return `${base.replace(/[\\/]+$/, '')}${sep}folder`;
+}
+
+export function newProjectHtml(ov, form = {}, st = {}) {
+  const back = `<div class="chead"><button class="back" data-back type="button" aria-label="Back to sessions">${svg('chevron_left')}<span>Sessions</span></button><b>New project</b></div>`;
+  const runners = (ov?.runners || []).filter((r) => r.online);
+  if (!runners.length) return `${back}<p class="empty">No machine is online.</p>`;
+  const r = runners.find((x) => x.id === form.runner) || runners.find(canAddProject) || runners[0];
+  const ok = canAddProject(r);
+  const hint = folderHint(r);
+  return `${back}
+    <form class="cform cnewproj" data-form="newproj">
+      ${runners.length > 1 ? `<label>Machine<select name="runner">${runners.map((x) => `<option value="${esc(x.id)}"${x.id === r.id ? ' selected' : ''}>${esc(machineName(x, ov))}</option>`).join('')}</select></label>` : `<input type="hidden" name="runner" value="${esc(r.id)}">`}
+      ${ok ? '' : `<div class="cwarn">${esc(machineName(r, ov))}'s runner needs an update before it can add projects (Usage → Machines → Update).</div>`}
+      <label>Name<input name="name" type="text" maxlength="60" autocomplete="off" autocapitalize="words" required value="${esc(form.name || '')}" placeholder="Garden planner"></label>
+      <label>Folder<input name="path" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" required value="${esc(form.path || '')}"${hint ? ` placeholder="${esc(hint)}"` : ''}><s>An existing folder on ${esc(machineName(r, ov))}, under its user's home. Running sessions are not touched.</s></label>
+      ${st.error ? `<div class="cwarn" role="alert">Not added: ${esc(st.error)}</div>` : ''}
+      <button class="cnew" type="submit"${ok && !st.busy ? '' : ' disabled'}>${st.busy ? 'Adding…' : 'Add project'}</button>
+      ${(r.projects || []).length ? `<div class="cfl">Already on ${esc(machineName(r, ov))}</div><div class="cchips">${r.projects.map((p) => `<div class="cchip"><span><b>${esc(p.name)}</b><s>${esc(p.path)}</s></span></div>`).join('')}</div>` : ''}
     </form>`;
 }
 

@@ -77,6 +77,8 @@
 
 .hsec{display:flex;align-items:baseline;gap:8px;margin:20px 4px 8px;font-size:12px;font-weight:750;letter-spacing:.08em;text-transform:uppercase;color:var(--mute)}
 .hsec b{color:var(--ink-2);font-weight:750}
+.hsec .hacts{margin-left:auto}
+.hacts .hact{margin-left:0}
 .hact{margin-left:auto;padding:6px 2px;font:inherit;font-size:13px;font-weight:650;letter-spacing:0;text-transform:none;color:hsl(var(--lab) 72%);cursor:pointer}
 .cn-h{margin-top:14px}
 .hempty{margin:0 4px;font-size:13px;color:var(--mute)}

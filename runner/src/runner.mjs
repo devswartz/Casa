@@ -7,13 +7,14 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { basename, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { homedir } from 'node:os';
 import { buildSdkEnv, checkAccount, checkInit } from './safety.mjs';
 import { MODES, RunnerSession } from './session.mjs';
 import { classify, liveRegistry, tagTranscripts } from './external.mjs';
 import { normalizeStored } from './normalize.mjs';
 import { withinProjects } from './config.mjs';
+import { addProject, checkProject } from './projects.mjs';
 import { MANAGER_MODE, Team, textOfContent } from './team.mjs';
 import { Worktrees } from './worktree.mjs';
 import { digest, gitState, saveDoc } from './handoff.mjs';
@@ -41,8 +42,13 @@ import { sendWake } from './wake.mjs';
  *
  * `wake1`: op `wake {mac, broadcast, ip?}` sends a Wake-on-LAN magic packet
  * for a sleeping machine casa cannot reach (src/wake.mjs).
+ *
+ * `projects1` (only when the runner knows its config file's path): op
+ * `add_project {name, path}` adds a project live, written to the config file
+ * (src/projects.mjs); the reply and a `projects` frame (to a casa that
+ * welcomed `projects1`) carry the new list.
  */
-export const RUNNER_FEATURES = Object.freeze(['team1', 'handoff1', 'accounts1', 'retire1', 'update1', 'wake1']);
+export const RUNNER_FEATURES = Object.freeze(['team1', 'handoff1', 'accounts1', 'retire1', 'update1', 'wake1', 'projects1']);
 
 /** The usage check's whole session: one Haiku turn, no tools, no settings, not persisted. */
 export const PROBE_PROMPT = 'Reply with the single word OK.';
@@ -110,6 +116,7 @@ export class Runner {
    * @param {import('./update.mjs').Updater} [o.updater]   remote self-update (feature update1)
    * @param {object} [o.code]       this checkout's commit (Updater.version()), for the hello
    * @param {(code:number) => void} [o.exit]   ends the process after an update; the supervisor restarts it
+   * @param {string} [o.configPath]   the config file, for add_project (feature projects1)
    * @param {{update: (busy: boolean) => void}} [o.awake]   keeps the PC awake while a session works (src/awake.mjs; Windows only)
    */
   constructor(o) {
@@ -212,7 +219,7 @@ export class Runner {
       defaultMode: this.c.defaultMode ?? null,
       usage: this.usage ?? null,
       accounts: this.book.summary(),
-      features: RUNNER_FEATURES.filter((f) => (f !== 'team1' || this.team) && (f !== 'update1' || this.o.updater)),
+      features: RUNNER_FEATURES.filter((f) => (f !== 'team1' || this.team) && (f !== 'update1' || this.o.updater) && (f !== 'projects1' || this.o.configPath)),
       code: this.code,
       updating: this.updating,
       live: [...this.sessions.values()].filter((s) => !s.closed).map((s) => ({
@@ -422,6 +429,30 @@ export class Runner {
   live(sid) {
     const s = this.sessions.get(sid);
     return s && !s.closed ? s : null;
+  }
+
+  /**
+   * casa's "New project" (op add_project): checked, written to the config
+   * file, then live. Sessions are untouched; the list rides the reply, a
+   * `projects` frame and every later hello.
+   */
+  async addProject(a) {
+    if (!this.o.configPath) throw new Error('this runner does not know its config file; add the project by hand');
+    const home = this.o.parentEnv.HOME ?? this.o.parentEnv.USERPROFILE ?? homedir();
+    const o = { roots: [home, ...(this.c.projectRoots ?? [])], avoid: [this.worktreeRoot, dirname(this.o.configPath)] };
+    // Teams put worker worktrees under worktreeRoot, which must never sit
+    // inside a project's repository (checkTeams turns teams off for that at
+    // start-up). Refuse such a project rather than let it break teams later.
+    if (this.team && this.worktreeRoot) {
+      const p = checkProject(a, this.c.projects, o);
+      const repo = await this.team.o.wt.repoOf(p.path).catch(() => null);
+      if (repo && withinProjects(this.worktreeRoot, [{ path: repo.top }])) throw new Error(`${p.path} is in the git repository ${repo.top}, which holds this runner's worktrees (${this.worktreeRoot})`);
+    }
+    const r = addProject(this.o.configPath, { name: a.name, path: a.path }, o);
+    this.c.projects = r.projects;
+    this.log(`project ${r.project.name} added live: ${r.project.path}`);
+    if (this.casaFeatures.includes('projects1')) this.o.link.send({ type: 'projects', projects: this.c.projects });
+    return r;
   }
 
   // ---------------------------------------------------------- requests ---
@@ -634,6 +665,7 @@ export class Runner {
         const t = this.teamArg({ team: a.team ?? { role: 'manager' } });
         return this.team.transfer(n, { sid: String(a.new_sid), content: a.content, settings: t, title: a.title ?? null, model: a.model ?? null });
       }
+      case 'add_project': return this.addProject(a);
       case 'self_update': return await this.selfUpdate(a);
       case 'wake': return await (this.o.wake ?? sendWake)({ mac: a.mac, broadcast: a.broadcast, ip: a.ip });
       default: throw new Error(`unknown op ${op}`);

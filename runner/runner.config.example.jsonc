@@ -43,6 +43,12 @@
     { "name": "home", "path": "/home/agent" },
     { "name": "thymble", "path": "/home/agent/thymble" }
   ],
+  // casa's "New project" adds a line here LIVE (op add_project, no restart;
+  // the old file is kept as <config>.bak). Keep one project per line so it
+  // can. A new project goes before the first one containing it, so a parent
+  // like "home" stays below its children. It must be a folder under this
+  // user's home, or under one of "projectRoots" (absolute paths):
+  // "projectRoots": ["/srv/code"],
 
   // Permission mode for NEW sessions on this machine. Unset = casa's
   // CASA_CLAUDE_DEFAULT_MODE (itself bypassPermissions). The phone's picker
