@@ -151,6 +151,12 @@ test('usage frames are kept per ACCOUNT; one for an account the runner is not co
   // An accounts frame updates the summary (Devon pinned work on the runner).
   r.send({ type: 'accounts', ...summary({ mode: 'work' }) });
   await until(() => h.hub.runnerList()[0].worker_account === 'work');
+  assert.equal(h.hub.runnerList()[0].routing, null, 'an older runner sends no routing: nothing shown');
+  // The balanced router's view rides the summary: demand level and pace words, checked; junk dropped.
+  r.send({ type: 'accounts', ...summary(), routing: { level: 'medium', accounts: [{ name: 'work', pace: 2.204, word: 'ahead', busy: 2 }, { name: 'personal', pace: 0.4, word: 'behind', busy: 0 }, { name: 'stranger', pace: 1, word: 'on pace' }, { name: 'work', pace: 1, word: 'fast' }] } });
+  await until(() => h.hub.runnerList()[0].routing?.level === 'medium');
+  assert.deepEqual(h.hub.runnerList()[0].routing.accounts, [{ name: 'work', pace: 2.2, word: 'ahead', busy: 2 }, { name: 'personal', pace: 0.4, word: 'behind', busy: 0 }]);
+  assert.deepEqual(h.hub.overview().accounts.find((a) => a.name === 'work').pace, { word: 'ahead', pace: 2.2 });
   r.ws.close(); h.close();
 });
 
@@ -219,7 +225,7 @@ test('page: the Usage page\'s machine card has the Auto/Personal/Work choice; on
   const r = runner();
   const card = machineCardHtml(r, { runners: [r] }, {}, NOW);
   assert.match(card, /New sessions/);
-  assert.match(card, /the most room left; there is no default/);
+  assert.match(card, /the most spare for its week; when work is heavy, new sessions spread across accounts. There is no default/);
   for (const o of ['auto', 'personal', 'work']) assert.match(card, new RegExp(`data-wacct="${o}"`));
   assert.match(card, /data-wacct="auto"[^>]*aria-pressed="true"/);
   assert.match(card, /Personal · Work <s>no token on this PC<\/s>/);

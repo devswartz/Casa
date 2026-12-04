@@ -8,15 +8,22 @@
  *   waterfill   spread by 5-hour headroom only (ignores the week).
  *   pace        Devon's pace factor: lowest u7 / elapsed-fraction-of-ITS-week wins
  *               (plus the 6 h use-it-or-lose-it); concentrates, never spreads.
- *   balanced    pace order, but each account only takes what its 5-hour window can
- *               SUSTAIN to its reset; overflow (heavy demand) is water-filled
- *               across all accounts; a weekly reserve is held back for bursts.
- *   balanced+fc balanced, with the reserve and use-it-or-lose-it sized from a
+ *   balanced    THE RUNNER'S OWN decide() (runner/src/accounts.mjs), imported, not
+ *               re-implemented: lowest pace while the preferred account's 5-hour
+ *               window can carry one more session, else water-fill by 5-hour
+ *               headroom; no reserve, no forecast (Devon, 2026-12-04). Moves only
+ *               at a limit, like the runner. See runnerBalanced().
+ *   design      the design doc's proposal (section 5): pace order, each account
+ *               takes only what its 5-hour window can SUSTAIN to its reset;
+ *               overflow water-filled; a fixed 10% weekly reserve. Kept for
+ *               comparison; NOT what the runner does.
+ *   design+fc   design, with the reserve and use-it-or-lose-it sized from a
  *               demand FORECAST (hour-of-week profile) instead of fixed numbers.
  *   *+move      also moves at most one running session per tick off an account
  *               whose 5-hour window is projected to run out well before it resets.
  */
 import { WEEK, H5 } from './sim.mjs';
+import { decide as runnerDecide, FIVE_HOUR_MAX as RUNNER_FIVE_HOUR_MAX } from '../../runner/src/accounts.mjs';
 
 export const FIVE_HOUR_MAX = 0.975;
 export const WEEK_MAX = 0.975;
@@ -92,7 +99,51 @@ export function pace(p = DEFAULTS) {
   };
 }
 
-// ------------------------------------------------------------ balanced ---
+// ---------------------------------------------- balanced (the runner) ---
+/**
+ * The runner's decide(), fed the simulator's view the way AccountBook feeds it
+ * evaluateNow(): every account fresh (the simulator sees every reading), hard
+ * when limited or past the 5-hour gate, `busy` = its running sessions, `burn`
+ * and `cost` in shares of ITS 5-hour window per hour. The runner LEARNS cost
+ * from readings (one shared prior until then); `learned: true` gives the
+ * converged value (defaultRate / F), `learned: false` the prior alone with no
+ * measured burn (a runner with no readings yet).
+ *
+ * @param {object} p      DEFAULTS (defaultRate only)
+ * @param {object} [opt]
+ * @param {Record<string,number>} [opt.F]   true-ish 5 h capacity per account, wu (what the runner converges to)
+ * @param {boolean} [opt.learned=true]
+ * @param {Function} [opt.decide]           the decide() to run (default: the runner's)
+ */
+export function runnerBalanced(p = DEFAULTS, opt = {}) {
+  const decide = opt.decide ?? runnerDecide;
+  const learned = opt.learned ?? true;
+  const F = (a) => opt.F?.[a.name] ?? 100;
+  let prev = {};
+  const evalsOf = (ctx, except) => ctx.accounts.map((a) => {
+    const name = a.name;
+    if (name === except) return { name, hard: true, why: 'is at its limit (this session\'s own account)' };
+    if (a.limited) return { name, hard: true, why: 'is at its limit' };
+    if (a.u5 > RUNNER_FIVE_HOUR_MAX) return { name, hard: true, why: `is at ${Math.round(a.u5 * 100)}% of its 5-hour window` };
+    if (a.u7 >= 1) return { name, hard: true, why: 'has used its whole 7-day window' };
+    const known = a.load.filter((s) => s.rate != null);
+    return {
+      name, hard: false, fresh: true, u7: a.u7, resets: (ctx.t + a.resetIn) * 60_000, why: `is at ${Math.round(a.u7 * 100)}% of its week`,
+      u5: a.u5, r5: a.win5Left == null ? null : (ctx.t + a.win5Left) * 60_000, busy: a.sessions,
+      ...(learned ? { cost: p.defaultRate / F(a), burn: known.length ? known.reduce((x, s) => x + s.rate, 0) / F(a) : null } : {}),
+    };
+  });
+  const pick = (ctx, except) => {
+    try {
+      const r = decide(evalsOf(ctx, except), { now: ctx.t * 60_000, prev, tz: 'UTC' });
+      if (r.level) prev = { primary: r.primary ?? prev.primary, level: r.level };
+      return r.account;
+    } catch { return null; }
+  };
+  return { name: `balanced (runner decide${learned ? '' : ', prior only'})`, choose: (ctx) => pick(ctx), onLimited: (ctx, s) => pick(ctx, s.account) };
+}
+
+// ------------------------------------------------- design (doc section 5) ---
 /**
  * @param {object} p      parameters (DEFAULTS)
  * @param {object} [opt]
@@ -160,7 +211,7 @@ export function balanced(p = DEFAULTS, opt = {}) {
     return all[0]?.name ?? null;
   };
   const pol = {
-    name: `balanced${fc ? '+fc' : ''}${opt.move ? '+move' : ''}`,
+    name: `design${fc ? '+fc' : ''}${opt.move ? '+move' : ''}`,
     choose: (ctx) => pick(ctx),
     onLimited: (ctx, s) => {
       const me = ctx.accounts.find((a) => a.name === s.account);

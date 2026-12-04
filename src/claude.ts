@@ -48,7 +48,7 @@ import { signedPath } from './sign.js';
 import { UsageService, UsageStore } from './usage.js';
 import { Handoffs, type HandoffTimeouts } from './handoff.js';
 import { agentJobsDone, deletedIds, migrateArchive, setArchived, treeOf, withHiddenProjects } from './claude-archive.js';
-import { accountsView, ACCOUNT_STALE_MS } from './account-view.js';
+import { accountsView, routingOf, ACCOUNT_STALE_MS, type Routing } from './account-view.js';
 import { needsView } from './claude-needs.js';
 import { codeStatus, type BuildInfo, type RunnerCode } from './build-info.js';
 
@@ -747,6 +747,8 @@ export const FEATURES = ['scan1', 'team1', 'handoff1', 'accounts1', 'update1', '
 export type TokenState = 'ok' | 'missing' | 'bad';
 export interface AccountsSummary {
   mode: string;
+  /** The router's view (balanced policy): demand level, pace per account. Absent from an older runner. */
+  routing?: Routing | null;
   accounts: { name: string; token: string; token_state: TokenState; usage: Usage | null; checked: boolean; fault: { code: string; detail: string; at: number } | null }[];
 }
 
@@ -1248,6 +1250,7 @@ export class ClaudeHub {
       ok: true,
       summary: {
         mode: a.mode === 'auto' || names.includes(a.mode) ? String(a.mode) : 'auto',
+        routing: routingOf(a.routing, names),
         accounts: a.accounts.map((x: any) => ({
           name: String(x.name), token: String(x.token ?? '').slice(0, 200), token_state: tokenStateOf(x) ?? 'bad', usage: u(x.usage), checked: !!x.checked,
           fault: x.fault ? { code: String(x.fault.code).slice(0, 40), detail: String(x.fault.detail).slice(0, 300), at: Number(x.fault.at) || 0 } : null,
@@ -1937,6 +1940,8 @@ export class ClaudeHub {
         // predates accounts1 shows its configured accounts with what casa
         // itself knows. `token_state` 'missing' = no token on this PC.
         worker_account: h?.accounts?.mode ?? 'auto',
+        // The router's demand level and pace words, only while it is online (an offline runner's would be stale).
+        routing: c?.hello ? (h?.accounts?.routing ?? null) : null,
         accounts: en.accounts.map((name) => {
           const s = h?.accounts?.accounts.find((x) => x.name === name);
           return { name, token: s?.token ?? null, token_state: tokenStateOf(s), checked: s?.checked ?? null, fault: s?.fault ?? null, usage: this.usage.get(name) ?? s?.usage ?? null };

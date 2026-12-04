@@ -1,7 +1,9 @@
 # Account balancing: which Claude account a session runs on
 
-Status: **design proposal, not implemented.** The runner change follows only
-after Devon approves. Simulator: `tools/account-sim/` (`node tools/account-sim/run.mjs`).
+Status: **implemented (2026-12-04) as `balanced` without reserve or forecast**,
+per Devon's answers to section 8; what the runner actually does, and how it
+differs from the proposal in sections 3-7, is **section 9**. Sections 1-8 are
+the design as proposed. Simulator: `tools/account-sim/` (`node tools/account-sim/run.mjs`).
 Builds on worker 98d5d75b's branch (no default account; every session is
 routed by availability, then sticky; a limited session moves at once).
 
@@ -342,3 +344,116 @@ ignored; plan sizes are ±25%.
 4. **Plan sizes**: are work and personal the same plan? If you know (e.g. Max
    5x vs 20x), the capacities can be set instead of learned; personal's numbers
    rest on few readings.
+
+## 9. As implemented (2026-12-04)
+
+Devon's answers to section 8: (1) adopt `balanced`, drop planned moves;
+(2) **no warnings and no conserve actions** when the household is ahead of
+schedule (no Sonnet default, no worker cap): the policy only routes;
+(3) **no reserve** on any account (the forecast is not used for routing);
+(4) work and personal are both **Claude Max**: no plan sizes are hard-coded,
+capacities are learned per account from readings with one shared prior.
+
+`decide()` / `assess()` in `runner/src/accounts.mjs` (pure; unit tests in
+`runner/test/balanced.test.mjs`):
+
+1. **Gates unchanged**: token missing (unavailable here), bad token, fault,
+   5-hour > 97.5%, week used up, a refused window not yet reset are excluded;
+   a week at ≥ 97.5% is left alone unless it resets within 6 h; stale or
+   unchecked accounts are probed first; with no known room the least recently
+   used unknown account; nothing: refused with every reason. Pinned is pinned.
+2. **Use it or lose it**: an account whose week resets within 6 h and has
+   room comes first, earliest reset first (as before).
+3. **Light / medium demand**: the account with the **lowest pace**
+   (`u7 / max(elapsed of its own week, 1/28)`): "most spare for its week".
+   The account that took the last new session keeps that place unless
+   another's pace is lower by more than **0.05** (no flip-flopping). An
+   account at **≥ 95%** of its week with days to go is used by light work only
+   when no other has more (Devon's 2026-12-02 rule: do not run a week out a
+   day early while another account has plenty; this is the old 97.5% gate
+   softened for light work, **not** a reserve: heavy demand still uses it).
+4. **Heavy demand**: when the preferred account's 5-hour window cannot carry
+   what runs there plus one more session within 90% of what it can sustain
+   until its reset, new sessions are **water-filled**: the account whose
+   window would be least full with one more, weighted by
+   `clamp(pace, 0.5, 2)` so the account burning its week fastest takes the
+   least; a window that would run dry before its reset (fill > 1) only after
+   every window that would not.
+5. **Demand level** (`light` / `medium` / `heavy`), shown on the Machines
+   card: the preferred account's fill = (load + one session) / sustain, with
+   hysteresis: heavy above 0.9 and until it drops under 0.75; medium above 0.6
+   and until under 0.5. Load = the measured 5-hour burn over the last 45 min,
+   or busy sessions × per-session cost, whichever is more.
+6. **Stickiness unchanged**: a running session stays on its account and moves
+   only when that account is at its limit (the existing move-at-limit path).
+
+**Units.** The runner never needs usage units: everything is in shares of
+each account's own 5-hour window per hour. `sustain = (1 - u5) / hours to the
+5-hour reset` (an unstarted window: 1 per 5 h). The per-session `cost` is
+learned per account (`AccountBook.costOf`): across each 15-90 min stretch
+inside one 5-hour window, the rise in 5-hour utilization per hour per busy
+session, shrunk toward **one prior for every account** (0.05 of a window per
+session-hour, ≈ 6 wu/h of a ~115 wu window) with weight 8 samples, newest 40
+samples. The calibration's ~1,100 vs ~900 weekly units are therefore not a
+tier: if personal's windows really are smaller, its learned cost rises and
+the router sees it.
+
+**Reasons** (on the session's stream and casa's row, `account_reason`), e.g.
+*"personal: most spare for its week (9% used, 5% of its week gone: ahead) vs
+work 66% used, 30% of its week gone (ahead)"*, *"work: both windows needed:
+spreading (work 5-hour 20%, 2 busy, ahead for its week) vs personal 5-hour
+70%, 3 busy, behind"*, *"…: use it or lose it"*.
+
+**Casa** shows the router's view read-only: each account card on the Usage
+list says *Behind its week* / *On pace for its week* / *Ahead of its week*;
+each machine card says *Demand now: light · Work ahead of its week ·
+Personal behind its week*. No pace factors, no warnings. An older runner
+sends no `routing` and nothing is shown; a new runner with an older casa: the
+extra field is ignored.
+
+**Not implemented** (by decision): the forecast reserve and forecast
+urgency, the global-pace warning and conserve actions, planned moves, the
+20-minute "wait for the 5-hour reset instead of moving" (the runner's move at
+limit is unchanged). `profile.mjs` / `globalPace` remain in the simulator for
+the doc only.
+
+### Simulator check (no reserve, no forecast)
+
+The simulator's `balanced` **is** the runner's `decide()`, imported
+(`tools/account-sim/test/parity.test.mjs` runs it through a spy and checks
+it is the same call for call). Divergences, by construction: the simulator
+sees every reading (the probe / unknown path never runs); `balanced` uses the
+converged learned cost (`6 wu/h ÷ F`) and the sessions' summed rates as burn,
+`balanced/prior` the shared prior and no measured burn (a runner with no
+readings yet). 6 seeds per cell, `node tools/account-sim/run.mjs`:
+
+| scenario (demand vs capacity) | metric | most-room (old rule) | waterfill | pace | **balanced (runner)** | balanced/prior | design (10% reserve) | design+fc |
+|---|---|---|---|---|---|---|---|---|
+| heavy days (62%) | blocked h | 9.2 | **3.7** | 7.9 | 5.5 | 5.8 | 5.5 | 5.3 |
+| | 5h exh | 7.5 | 4.0 | 7.0 | 4.8 | 4.8 | 4.0 | **3.8** |
+| | wasted | 30% | 29% | 28% | 29% | 29% | 29% | **27%** |
+| | switches | 44.5 | 16.8 | 32.8 | 15.5 | 17.2 | 11.3 | **9.7** |
+| mixed, profile (102%) | blocked h | 628 | 334 | 301 | 305 | **277** | 295 | 284 |
+| | 5h exh | 9.5 | 4.2 | 4.3 | 2.8 | 2.3 | **2.2** | 2.7 |
+| | wasted | 9% | 6% | 5% | 6% | 6% | 6% | **4%** |
+| | switches | 24.2 | **2.5** | 14.0 | 5.2 | 5.0 | 6.0 | 9.5 |
+| live state Dec 4 (107%) | done | 92.8% | 93.1% | 92.7% | **93.1%** | **93.1%** | 92.8% | 92.8% |
+| | switches | 166 | 141 | 159 | 137 | **137** | 156 | 156 |
+| three accounts (108%) | blocked h | 4,209 | 2,253 | 2,596 | 2,185 | 2,078 | **2,028** | 2,059 |
+| | wasted | 12% | 6% | 4% | 5% | 5% | 5% | **3%** |
+| | switches | 202 | 102 | 150 | 105 | 90 | **87** | 91 |
+| last week's level (143%) | done | 82.9% | 85.0% | 84.0% | **85.2%** | 85.1% | 84.4% | 84.5% |
+| light (42%) | all | no throttling for any policy; 43-47% waste is unavoidable | | | | | | |
+
+**Balanced (as implemented, no reserve, no forecast) beats the old
+most-room rule on every realistic scenario at once**: mixed weeks 628 -> 305
+blocked session-hours (-51%), 9.5 -> 2.8 five-hour exhaustions, waste 9% ->
+6%, switches 24 -> 5; heavy days 9.2 -> 5.5 blocked h, 44.5 -> 15.5 switches;
+three accounts 4,209 -> 2,185 blocked h, waste 12% -> 5%. Against the doc's
+reserve/forecast variants it is within noise on throttling and 5-hour
+exhaustions; what the forecast reserve still buys is ~2 points of weekly
+waste (mixed 6% -> 4%), the price of Devon's "no reserve". `balanced/prior`
+(no learned cost yet) is as good or slightly better than the converged
+`balanced`: the learned cost is not load-bearing. Sensitivity (true week/5 h
+ratio 6 or 15, personal's plan 2x bigger): the ranking holds; with personal
+2x bigger balanced needs ~3 switches in 14 days vs 29 for most-room.

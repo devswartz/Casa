@@ -2,11 +2,11 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { simulate, WEEK } from '../sim.mjs';
 import { SCENARIOS, build, burst, accountsAt } from '../scenarios.mjs';
-import { mostRoom, waterfill, pace, balanced, paceOf, globalPace, DEFAULTS } from '../policies.mjs';
+import { mostRoom, waterfill, pace, balanced, runnerBalanced, paceOf, globalPace, DEFAULTS } from '../policies.mjs';
 import { buildProfile, forecast } from '../profile.mjs';
 
 const F = { work: 115, personal: 90, extra: 115 };
-const POLS = [() => mostRoom(), () => waterfill(DEFAULTS, { F }), () => pace(), () => balanced(DEFAULTS, { F }),
+const POLS = [() => mostRoom(), () => waterfill(DEFAULTS, { F }), () => pace(), () => runnerBalanced(DEFAULTS, { F }), () => balanced(DEFAULTS, { F }),
   (b) => balanced(DEFAULTS, { F, forecast: b.forecast }), (b) => balanced(DEFAULTS, { F, forecast: b.forecast, move: true })];
 const short = (sc) => ({ ...sc, end: sc.start + 4 * 1440 });
 

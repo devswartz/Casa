@@ -126,7 +126,7 @@ test('account cards: Personal and Work, both bars, a plain forecast, never a sta
   assert.match(html, /<b>84%<\/b>/);
   assert.match(html, /uhbar bad/, 'a red forecast makes that bar red');
   assert.match(html, /Runs out /);
-  assert.match(html, /New sessions: whichever has the most room/);
+  assert.match(html, /New sessions: whichever has the most spare for its week/);
   assert.match(html, /data-usage/);
   const stale = accountUsageCardsHtml({ ...OV, accounts: [{ ...OV.accounts[0], as_of: NOW - 3 * 3600_000 }] }, NOW);
   assert.match(stale, /<em class="uhage"[^>]*>3h<\/em>/);
@@ -158,7 +158,7 @@ test('machines section: per machine, plain words, no developer copy, a problem o
   assert.equal((html.match(/<section class="mcard /g) || []).length, 2);
   assert.match(html, /HomeLab/);
   assert.match(html, /data-wacct="auto"/, 'the Auto/Personal/Work control moved here');
-  assert.match(html, /most room/);
+  assert.match(html, /most spare for its week/);
   assert.doesNotMatch(html, /Last error|<dt>Problem/);
   assert.doesNotMatch(html, /Managers stay on|projected use/);
   const faulty = machinesSectionHtml({ ...OV, rejected: [], runners: [{ ...OV.runners[1], fault: { code: 'billing', detail: 'API key in env' } }] }, {}, NOW);
@@ -270,4 +270,20 @@ test('lost and offline workers read as calm "stopped", never failed or red; real
   // The runner coming back clears it at once.
   assert.equal(currentCrew([w('w3', 'working', { status: 'running' })], NOW - 1e9, NOW).length, 1);
   assert.equal(activityLine(m, [w('w3', 'working', { status: 'running' })])[1], 'run');
+});
+
+test('balanced router: the account cards say each account\'s pace for its week; the machine card the demand level (read-only)', async () => {
+  const { machineCardHtml, demandWords } = await import('../web/assets/machines-view.js');
+  const ov = { ...OV, accounts: OV.accounts.map((a, i) => ({ ...a, pace: { word: i ? 'ahead' : 'behind', pace: i ? 2.2 : 0.4 } })) };
+  const html = accountUsageCardsHtml(ov, NOW);
+  assert.match(html, /<p class="uhl">Behind its week<\/p>/);
+  assert.match(html, /<p class="uhl">Ahead of its week<\/p>/);
+  assert.doesNotMatch(html, /2\.2|0\.4|pace 1/, 'no pace factors: plain words only');
+  assert.doesNotMatch(accountUsageCardsHtml(OV, NOW), /Behind its week|Ahead of its week|On pace for its week/, 'no pace from an older runner');
+  const r = { ...OV.runners[0], accounts: [{ name: 'work' }, { name: 'personal' }], worker_account: 'auto',
+    routing: { level: 'heavy', accounts: [{ name: 'work', pace: 2.2, word: 'ahead', busy: 3 }, { name: 'personal', pace: 1.02, word: 'on pace', busy: 2 }] } };
+  assert.equal(demandWords(r), 'Demand now: heavy · Work ahead of its week · Personal on pace for its week');
+  assert.match(machineCardHtml(r, { runners: [r] }, {}, NOW), /<p class="mdemand">Demand now: heavy/);
+  assert.equal(demandWords({ ...r, routing: null }), '');
+  assert.doesNotMatch(machineCardHtml({ ...r, routing: null }, { runners: [r] }, {}, NOW), /mdemand/);
 });
