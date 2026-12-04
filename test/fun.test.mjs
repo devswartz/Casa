@@ -371,7 +371,7 @@ test('API: status is set by the person only, cleared by them or an admin; prefs 
     assert.equal(r.statusCode, 200);
     let d = r.json();
     assert.equal(d.me, 'vida');
-    assert.deepEqual(d.person, { auto_drive: false, streaks: false, hide_stats: false, home_by: '22:00' }, 'everything about me starts off');
+    assert.deepEqual(d.person, { auto_drive: true, streaks: false, hide_stats: false, home_by: '22:00' }, 'the driving status starts on; the rest start off');
     assert.deepEqual(d.viewer, { recap_push: false, recap_day: 0, recap_time: '18:00', celebrate: true, celebrate_push: false }, 'only the in-app cheer starts on');
     r = await vida.inject({ method: 'PUT', url: '/api/v1/people/vida/status', payload: { emoji: '😴', text: 'Napping', for: '1h' } });
     assert.equal(r.statusCode, 200);

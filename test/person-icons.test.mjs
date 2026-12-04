@@ -350,6 +350,9 @@ test('funText: the person\'s emoji first, "You" for yourself, the same index for
   assert.equal(funText(ev, 0, true), '🦊 You made it to Home 🎉');
   assert.equal(funText({ ...ev, emoji: '' }, 1, false), 'Vida just rolled into Home 🏠');
   assert.equal(funText({ ...ev, kind: 'leave', place: 'Home' }, 0, false), '🦊 Vida left Home — safe travels 🚗');
+  assert.equal(funText({ ...ev, place: '', emoji: '' }, 0, false), 'Vida arrived 👋', 'no place name: plain "arrived"');
+  assert.equal(funText({ ...ev, kind: 'leave', place: '', emoji: '' }, 0, true), 'You left 🚗');
+  assert.equal(funText({ ...ev, place: 'Wolffs', placeKind: 'family', emoji: '' }, 1, false), 'Vida arrived at Wolffs 👋', '"dropped in" is gone');
   assert.equal(funText({ ...ev, pet: true, who: 'Miley', emoji: '' }, 0, false), 'Miley trotted into Home 🐾');
   assert.equal(poolFor({ kind: 'arrive', place: 'Moon base', placeKind: null }).key, 'default|arrive');
   // Plain wording is still there, unchanged, when no flair is passed.
@@ -586,13 +589,16 @@ test('preview: the real marker on a light and a dark tile', () => {
   assert.equal((html.match(/people-mk emo/g) || []).length, 2);
 });
 
-test('overlap: people at the same spot fan out side by side; loners stay put', () => {
+test('overlap: people at one spot stay a tight stack at any zoom; genuinely apart people are not moved', () => {
   const f = MI.fanOffsets([{ key: 'a', x: 100, y: 100 }, { key: 'b', x: 104, y: 98 }, { key: 'c', x: 400, y: 100 }, { key: 'd', x: 102, y: 101 }]);
-  assert.deepEqual(f.get('c'), { dx: 0, n: 1 });
-  assert.deepEqual(['a', 'b', 'd'].map((k) => f.get(k)), [{ dx: -50, n: 3 }, { dx: 0, n: 3 }, { dx: 50, n: 3 }],
-    '50 px apart: each keeps its own 44 px tap target');
+  assert.deepEqual(f.get('c'), { dx: 0, n: 1, rank: 0 });
+  assert.deepEqual(['a', 'd', 'b'].map((k) => f.get(k).dx), [-14, 0, 14], 'a 16 px avatar-group step, centred');
+  assert.deepEqual(['a', 'd', 'b'].map((k) => f.get(k).rank), [0, 1, 2]);
   const two = MI.fanOffsets([{ key: 'a', x: 0, y: 0 }, { key: 'b', x: 0, y: 0 }]);
-  assert.deepEqual([two.get('a').dx, two.get('b').dx], [-25, 25]);
+  assert.deepEqual([two.get('a').dx, two.get('b').dx], [-8, 8]);
+  // Distinct on screen (zoomed in): already 30 px apart, so nothing is added.
+  const apart = MI.fanOffsets([{ key: 'a', x: 0, y: 0 }, { key: 'b', x: 30, y: 0 }]);
+  assert.deepEqual([apart.get('a').dx, apart.get('b').dx], [0, 0]);
   assert.equal(MI.fanOffsets([]).size, 0);
 });
 
@@ -603,4 +609,18 @@ test('a fanned pin carries the short age, so side-by-side cuffs do not collide',
   assert.ok(MV.pinHtml(p, '200 85%', 'V', T0, st).includes('>4 min ago<'));
   const tight = MV.pinHtml(p, '200 85%', 'V', T0, st, true);
   assert.ok(tight.includes('>4m<') && tight.includes('title="4 min ago"') && tight.includes('map-cuff tight'), tight);
+});
+
+test('catalog: a large, organised set; every id unique, every category used, new ids resolve, old ids still do', () => {
+  const c = catalog();
+  assert.ok(c.icons.length >= 200, `big set: ${c.icons.length}`);
+  assert.equal(new Set(c.icons.map((i) => i.id)).size, c.icons.length, 'ids are permanent and unique');
+  for (const k of c.cats) assert.ok(c.icons.filter((i) => i.cat === k.key).length >= 10, `${k.key} is a real category`);
+  for (const id of ['fox', 'unicorn', 'dog', 'rocket', 'servicedog', 'blackcat']) assert.ok(c.icons.some((i) => i.id === id), `old id ${id} kept`);
+  // ZWJ sequences and variation selectors survive intact.
+  assert.equal(c.icons.find((i) => i.id === 'doctor').emoji, '🧑‍⚕️');
+  assert.equal(c.icons.find((i) => i.id === 'flagrainbow').emoji, '🏳️‍🌈');
+  assert.equal(iconDef('flagpirate').emoji, '🏴‍☠️');
+  assert.equal(iconDef('not-an-icon'), null, 'an unknown id is still initials');
+  assert.ok(c.suggest.person.every((id) => c.icons.some((i) => i.id === id)));
 });

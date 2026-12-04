@@ -1126,7 +1126,7 @@ export function dockListHtml(st) {
  * and no marker on this map can be read as current without saying how old it
  * is. The whole 44×44 box is the tap target though nothing fills it.
  */
-export function pinHtml(p, hue, initials, now, st, tight = false) {
+export function pinHtml(p, hue, initials, now, st, tight = false, bare = false) {
   const mood = moodOf(p, now);
   const emo = emojiOf(p);
   const cls = ['people-mk', isPet(p) ? 'pet' : '', st.asking === p.key ? 'asking' : '',
@@ -1139,6 +1139,9 @@ export function pinHtml(p, hue, initials, now, st, tight = false) {
     + (p.paused ? '<em class="mk-badge pause" aria-hidden="true"></em>' : '');
   const mark = `${fun}<i class="${cls}" style="--h:${esc(hue)}">${glyphHtml(p, initials)}${badges}</i>`;
   const name = `<i class="mk-dot"></i><b>${esc(firstName(p))}</b>`;
+  /* Underneath someone in a stack: the glyph only. Labels 16 px apart would
+     be a pile of text; the top pin names the group's freshest face. */
+  if (bare) return mark;
   if (p.paused) {
     const word = pausedLine(p, now);
     return mark + `<s class="map-cuff paused${tight ? ' tight' : ''}" style="--h:${esc(hue)}" title="${esc(word)}">`
@@ -2192,18 +2195,19 @@ export function createMapTab(deps) {
     const fan = offsetsFor(people);
     for (const p of people) {
       want.add(p.key);
-      const f = fan.get(p.key) || { dx: 0, n: 1 };
+      const f = fan.get(p.key) || { dx: 0, n: 1, rank: 0 };
       const dx = f.dx;
-      const html = pinHtml(p, hues.get(p.key) || HUES[0], ini.get(p.key) || '?', st.now, st, f.n > 1);
+      const html = pinHtml(p, hues.get(p.key) || HUES[0], ini.get(p.key) || '?', st.now, st, f.n > 1, f.n > 1 && f.rank < f.n - 1);
       let m = st.marks.get(p.key);
       if (!m) {
-        m = L.marker([p.lat, p.lon], { icon: divIcon(L, html, dx), keyboard: false, zIndexOffset: 600 });
+        m = L.marker([p.lat, p.lon], { icon: divIcon(L, html, dx), keyboard: false, zIndexOffset: 600 + f.rank });
         /* Tapping a pin selects that member, and selection IS follow. */
         m.on('click', () => select(p.key));
         m.addTo(st.map);
         st.marks.set(p.key, m);
       } else {
         m.setLatLng([p.lat, p.lon]);
+        m.setZIndexOffset(600 + f.rank);
         // setIcon rebuilds the element, so it only runs when the markup
         // actually changed — otherwise the age under every pin would rebuild
         // four pins a minute for nothing.

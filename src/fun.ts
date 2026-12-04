@@ -3,7 +3,8 @@
  * and homecoming celebrations. The words live in src/fun-text.ts.
  *
  * PRIVATE BY DEFAULT. Everything that pushes or puts a number on someone's
- * card is OPT-IN: the automatic "🚗 Driving" status (the person's own
+ * card is OPT-IN (except the automatic "🚗 Driving" status, which starts ON for
+ * everybody and is the person's own switch to turn off): the automatic "🚗 Driving" status (the person's own
  * switch), streaks (the person's own switch), the weekly recap push (the
  * viewer's switch) and the cheer added to a Home arrival push (the viewer's
  * switch). Only the in-app homecoming confetti is on by default, and each
@@ -269,7 +270,7 @@ export function homecoming(fixes: readonly TrackPoint[], places: readonly Place[
 
 export interface PersonFun { auto_drive: boolean; streaks: boolean; hide_stats: boolean; home_by: string }
 export interface ViewerFun { recap_push: boolean; recap_day: number; recap_time: string; celebrate: boolean; celebrate_push: boolean }
-export const PERSON_DEFAULTS: PersonFun = { auto_drive: false, streaks: false, hide_stats: false, home_by: '22:00' };
+export const PERSON_DEFAULTS: PersonFun = { auto_drive: true, streaks: false, hide_stats: false, home_by: '22:00' };
 export const VIEWER_DEFAULTS: ViewerFun = { recap_push: false, recap_day: 0, recap_time: '18:00', celebrate: true, celebrate_push: false };
 export const WEEKDAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 
@@ -316,7 +317,7 @@ export class Fun {
       );
       -- A person's switches ABOUT THEMSELVES (auto status, streaks, hide stats). Absent = defaults.
       CREATE TABLE IF NOT EXISTS fun_person (
-        person TEXT PRIMARY KEY, auto_drive INTEGER NOT NULL DEFAULT 0, streaks INTEGER NOT NULL DEFAULT 0,
+        person TEXT PRIMARY KEY, auto_drive INTEGER NOT NULL DEFAULT 1, streaks INTEGER NOT NULL DEFAULT 0,
         hide_stats INTEGER NOT NULL DEFAULT 0, home_by TEXT NOT NULL DEFAULT '22:00', updated_ms INTEGER NOT NULL
       );
       -- A viewer's switches FOR THEMSELVES (recap push, celebrations). Absent = defaults.

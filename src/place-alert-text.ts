@@ -104,7 +104,7 @@ export const TEMPLATES: Record<PlaceType | 'pet', Pool> & { self: Pool } = {
   family: {
     arrive: [
       '{who} is visiting {place} 🤗',
-      '{who} dropped in at {place} 👋',
+      '{who} arrived at {place} 👋',
       '{who} made it to {place} 💛',
     ],
     leave: [
@@ -251,6 +251,9 @@ const fill = (t: string, who: string, place: string) => t.replaceAll('{who}', wh
 export function funText(i: FunInput, index: number, self: boolean): string {
   const pool = poolFor(i).list;
   const selfPool = TEMPLATES.self[i.kind];
-  const text = self ? fill(selfPool[index % selfPool.length] ?? selfPool[0]!, 'You', i.place) : fill(pool[index % pool.length] ?? pool[0]!, i.who, i.place);
+  /* No place name to fill in: plain "arrived" / "left", never "at  ". */
+  const text = !i.place?.trim()
+    ? `${self ? 'You' : i.who} ${i.kind === 'arrive' ? 'arrived' : 'left'} ${i.kind === 'arrive' ? '👋' : '🚗'}`
+    : self ? fill(selfPool[index % selfPool.length] ?? selfPool[0]!, 'You', i.place) : fill(pool[index % pool.length] ?? pool[0]!, i.who, i.place);
   return i.emoji ? `${i.emoji} ${text}` : text;
 }

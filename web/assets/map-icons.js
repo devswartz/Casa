@@ -110,16 +110,26 @@ export function pushRecent(id, store = globalThis.localStorage) {
  * 50 px apart: each icon's 44 px tap target stays its own, and the labels
  * under them ("Vida 4m") have room.
  */
-export function fanOffsets(points, radius = 40, spacing = 50) {
+export function fanOffsets(points, radius = 40, gap = 16) {
   const out = new Map();
   const groups = [];
   for (const pt of points || []) {
     const g = groups.find((gr) => Math.hypot(gr.x - pt.x, gr.y - pt.y) <= radius);
-    if (g) g.keys.push(pt.key); else groups.push({ x: pt.x, y: pt.y, keys: [pt.key] });
+    if (g) g.pts.push(pt); else groups.push({ x: pt.x, y: pt.y, pts: [pt] });
   }
   for (const g of groups) {
-    const n = g.keys.length;
-    g.keys.forEach((k, i) => out.set(k, { dx: n > 1 ? Math.round((i - (n - 1) / 2) * spacing) : 0, n }));
+    const n = g.pts.length;
+    if (n < 2) { out.set(g.pts[0].key, { dx: 0, n: 1, rank: 0 }); continue; }
+    /* Avatar-group stack: drawn positions are the REAL screen positions, pushed
+       apart only as far as needed to keep `gap` px between neighbours. So
+       people at one spot stay a tight, constant stack at every zoom, and
+       people who are genuinely apart on screen are not moved at all. */
+    const sorted = [...g.pts].sort((a, b) => a.x - b.x || (a.key < b.key ? -1 : 1));
+    const drawn = [];
+    sorted.forEach((p, i) => drawn.push(i ? Math.max(p.x, drawn[i - 1] + gap) : p.x));
+    // Re-centre the stack on where the group really is.
+    const shift = sorted.reduce((t, p, i) => t + (drawn[i] - p.x), 0) / n;
+    sorted.forEach((p, i) => out.set(p.key, { dx: Math.round(drawn[i] - p.x - shift), n, rank: i }));
   }
   return out;
 }
