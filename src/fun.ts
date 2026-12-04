@@ -3,9 +3,9 @@
  * and homecoming celebrations. The words live in src/fun-text.ts.
  *
  * PRIVATE BY DEFAULT. Everything that pushes or puts a number on someone's
- * card is OPT-IN (except the automatic "🚗 Driving" status, which starts ON for
- * everybody and is the person's own switch to turn off): the automatic "🚗 Driving" status (the person's own
- * switch), streaks (the person's own switch), the weekly recap push (the
+ * card is OPT-IN: the automatic "🚗 Driving" status (the person's own switch;
+ * OFF by default since the Map's speed chip became the driving signal, and the
+ * Map no longer draws it — docs/map-review.md A4), streaks (the person's own switch), the weekly recap push (the
  * viewer's switch) and the cheer added to a Home arrival push (the viewer's
  * switch). Only the in-app homecoming confetti is on by default, and each
  * viewer can turn it off. Anyone can hide their own stats from every recap.
@@ -270,7 +270,7 @@ export function homecoming(fixes: readonly TrackPoint[], places: readonly Place[
 
 export interface PersonFun { auto_drive: boolean; streaks: boolean; hide_stats: boolean; home_by: string }
 export interface ViewerFun { recap_push: boolean; recap_day: number; recap_time: string; celebrate: boolean; celebrate_push: boolean }
-export const PERSON_DEFAULTS: PersonFun = { auto_drive: true, streaks: false, hide_stats: false, home_by: '22:00' };
+export const PERSON_DEFAULTS: PersonFun = { auto_drive: false, streaks: false, hide_stats: false, home_by: '22:00' };
 export const VIEWER_DEFAULTS: ViewerFun = { recap_push: false, recap_day: 0, recap_time: '18:00', celebrate: true, celebrate_push: false };
 export const WEEKDAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 
