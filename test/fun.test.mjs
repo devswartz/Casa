@@ -414,7 +414,7 @@ test('wiring: server builds Fun, registers its routes, hands rows and places the
   assert.match(routes, /badge: badgeOf\(q\)/);
   assert.match(routes, /can_status: x\.key === p\.user/);
   const html = readFileSync(new URL('../web/index.html', import.meta.url), 'utf8');
-  assert.match(html, /fun\.css\?v=42/);
+  assert.match(html, /fun\.css\?v=43/);
   assert.match(html, /id="view-fun"/);
 });
 
