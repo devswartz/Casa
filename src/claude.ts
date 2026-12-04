@@ -168,8 +168,16 @@ export interface SessionRow {
   /** 1 once Devon CHOSE this session's mode (picker, or a start that differs from the default). */
   mode_pinned?: number;
   title_custom?: number;
-  /** When Devon last focused this session (claude-needs.ts); fault and team-finished cards are unseen until then. */
+  /** When Devon last focused this session (casa's clock; claude-needs.ts); fault and team-finished cards are unseen until then. */
   seen_at?: number | null;
+  /**
+   * Top sessions only, casa's clock: when the session last did something that
+   * needs Devon (a turn finished, a fault, an error, or its team just
+   * finished). The fault and team cards compare THIS with seen_at, never
+   * last_activity: an idle close, a reconcile, a resume's init/account/mode,
+   * a usage reading or a queue note is activity, not news.
+   */
+  attention_at?: number | null;
   /** A top manager's latest notify_devon (runner team.mjs): a Needs-you card until Devon opens the chat (seen_at). */
   notify_text?: string | null; notify_at?: number | null; notify_urgent?: number;
   /**
@@ -334,6 +342,13 @@ export class ClaudeStore {
     if (!sc.has('spawned_by')) this.db.exec('ALTER TABLE claude_sessions ADD COLUMN spawned_by TEXT');
     // Migration: auto-resume after a usage limit (SessionRow.resume_state).
     for (const [n, t] of [['resume_state', 'TEXT'], ['resume_at', 'INTEGER'], ['resume_note', 'TEXT']]) if (!sc.has(n!)) this.db.exec(`ALTER TABLE claude_sessions ADD COLUMN ${n} ${t}`);
+    // Migration: when a session last did something that needs Devon (claude-needs.ts), seeded from its
+    // own history: the latest finished turn, fault or error. Housekeeping events never count.
+    if (!sc.has('attention_at')) {
+      this.db.exec('ALTER TABLE claude_sessions ADD COLUMN attention_at INTEGER');
+      this.db.exec(`UPDATE claude_sessions SET attention_at = (SELECT MAX(e.ts) FROM claude_events e WHERE e.session_id = claude_sessions.id
+        AND (e.kind IN ('turn', 'fault') OR (e.kind = 'status' AND json_extract(e.body, '$.status') = 'error'))) WHERE parent_id IS NULL`);
+    }
     if (!new Set((this.db.prepare('PRAGMA table_info(claude_queue)').all() as { name: string }[]).map((c) => c.name)).has('op')) this.db.exec("ALTER TABLE claude_queue ADD COLUMN op TEXT NOT NULL DEFAULT 'send'");
   }
 
@@ -1635,8 +1650,13 @@ export class ClaudeHub {
   ingest(row: SessionRow, eid: string | null, ts: number, e: Record<string, unknown>): number {
     const seq = this.store.append(row.id, eid, ts, e);
     const patch: Partial<SessionRow> = { last_activity: ts };
+    // seen_at and attention_at are casa's clock, never the runner's `ts`: a
+    // runner whose clock runs ahead would otherwise leave "seen" behind it.
+    const now = Date.now();
     // Devon is looking at this session: what it does now is already seen.
-    for (const p of this.phones) if (p.focus === row.id && p.visible && p.ws.readyState === 1) { patch.seen_at = ts; break; }
+    if (this.watching(row.id)) patch.seen_at = now;
+    // Something that needs Devon (the Needs-you fault and team cards): set below.
+    let attention = false;
     const k = e.k;
     let notify: 'waiting' | 'done' | 'error' | 'fault' | null = null;
     let accountNote: Record<string, unknown> | null = null;
@@ -1646,6 +1666,7 @@ export class ClaudeHub {
       patch.status = String(e.status) as Status;
       patch.detail = (e.detail as string) ?? null;
       if (e.status === 'error' || e.status === 'lost') notify = 'error';
+      if (e.status === 'error' && row.status !== 'error') attention = true;
       // A worker whose session is gone is not "working": its team state follows (finished states are left alone).
       if (row.parent_id) {
         if ((e.status === 'error' || e.status === 'lost') && TEAM_UNFINISHED.includes(String(row.team_state))) { patch.team_state = 'lost'; patch.team_wait = 0; }
@@ -1656,6 +1677,7 @@ export class ClaudeHub {
       patch.status = 'fault';
       patch.fault = `${e.code}: ${e.detail}`;
       notify = 'fault';
+      attention = true;
       this.deps.audit?.log({ user: row.owner, role: 'admin', source: 'system', method: 'claude.fault', target: row.id, decision: 'deny', reason: String(patch.fault).slice(0, 300) });
     } else if (k === 'init') {
       patch.model = (e.model as string) ?? row.model;
@@ -1709,6 +1731,8 @@ export class ClaudeHub {
       if (o) o.armed = true; // a turn ended: whatever comes next was written after reading him
       // The Hand off procedure's own turns, and the writer's, are not "Claude finished".
       if (row.kind === 'handoff_writer' || this.handoff.busy(row.id)) notify = null;
+      // A turn finished: news, unless it was the Hand off's own or answered another manager (xpQuiet).
+      else if (!(topManager && this.xpQuiet.has(row.id))) attention = true;
     } else if (k === 'ask') {
       if (row.parent_id) {
         // A worker never has a phone approval: its questions go to its manager
@@ -1763,7 +1787,10 @@ export class ClaudeHub {
     }
     if (notify === 'done' && topManager && this.replyPushed.has(row.id)) { notify = null; this.replyPushed.delete(row.id); }
     if (notify === 'done' && topManager && this.xpQuiet.has(row.id)) notify = null; // another manager's question, not Devon's
+    if (attention && !row.parent_id) patch.attention_at = now;
     this.store.update(row.id, patch);
+    // A worker's change that finishes its whole team is news on the top manager (its team card).
+    if (row.parent_id && row.root_id && patch.team_state !== undefined) this.teamFinishedNews(row, patch.team_state, now);
     const fresh = this.store.get(row.id)!;
     this.handoff?.onEvent(fresh, e);
     this.fanOut(fresh, seq, ts, e);
@@ -1772,6 +1799,21 @@ export class ClaudeHub {
     if ((k === 'notify' && topManager) || k === 'autoresume') this.broadcastOverview(); // the Needs-you card; "Resumes at" on the rows
     if (accountNote) { this.ingest(fresh, null, ts, accountNote); this.broadcastOverview(); }
     return seq;
+  }
+
+  /**
+   * Worker `w` just moved from `w.team_state` to `next`. When that takes it
+   * out of the active states and leaves nobody in the team active, the team
+   * has newly finished: the top manager's attention_at moves (and its
+   * seen_at with it if Devon is looking at that manager). A worker that was
+   * already finished, re-marked, or relabelled by backfillLostWorkers is not news.
+   */
+  private teamFinishedNews(w: SessionRow, next: string | null | undefined, now: number): void {
+    const active = (st: unknown) => (TEAM_ACTIVE as readonly string[]).includes(String(st));
+    if (!active(w.team_state) || active(next)) return;
+    const root = w.root_id!;
+    if (this.store.team(root).some((m) => active(m.team_state))) return;
+    this.store.update(root, { attention_at: now, ...(this.watching(root) ? { seen_at: now } : {}) });
   }
 
   /** File ids in an event, as signed same-origin URLs the page can use in <img>/<iframe>. */

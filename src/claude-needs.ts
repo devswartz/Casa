@@ -17,7 +17,12 @@
  * card reads) and are answered through the existing
  * POST /api/v1/claude/sessions/:id/answer. Fault and team items are cleared by
  * `seen_at`: the hub stamps it when Devon focuses the session (and while he
- * is looking at it), so an item is "unseen" while last_activity > seen_at.
+ * is looking at it), so an item is "unseen" while attention_at > seen_at.
+ * Both are casa's clock. attention_at moves only on news (a turn finishing,
+ * a fault, an error, a team newly finished), NOT on last_activity, which
+ * every housekeeping event bumps (the runner's idle close, a reconcile, a
+ * resume's init/account events, usage readings): comparing with that made a
+ * card Devon had read come back minutes or hours later.
  * Workers never appear: they answer to their manager. Archived sessions and
  * hidden projects never appear. An agent's job (spawned_by) shows only its
  * pending asks and notify_devon, never a fault or a finished team.
@@ -133,13 +138,15 @@ export function needsView(db: Database.Database, now = Date.now()): Need[] {
       });
     }
     // An agent's job (spawned_by) is its agent's to read: only what needs Devon himself shows.
-    const fresh = row.last_activity > seen && now - row.last_activity < NEEDS_STALE_MS;
+    // News is attention_at (casa's clock, bumped only by what needs Devon), never last_activity.
+    const news = row.attention_at ?? 0;
+    const fresh = news > seen && now - news < NEEDS_STALE_MS;
     if (!fresh || row.spawned_by) continue;
     if (row.status === 'fault' || row.status === 'error') {
       const why = String(row.fault ?? row.detail ?? '');
       out.push({
         id: `fault:${row.id}`, kind: 'fault', sid: row.id, runner: row.runner, machine: row.machine, project: row.project, title: row.title,
-        at: row.last_activity, headline: row.status === 'fault' ? 'Stopped by a fault' : 'Stopped with an error',
+        at: news, headline: row.status === 'fault' ? 'Stopped by a fault' : 'Stopped with an error',
         body: clip(why, 220) || 'Open the chat to see why.',
       });
     } else if (row.role === 'manager' && (row.status === 'idle' || row.status === 'done') && !pendQ.all(row.id).length) {
@@ -150,7 +157,7 @@ export function needsView(db: Database.Database, now = Date.now()): Need[] {
       const bits = [c.done ? `${c.done} done` : '', lost ? `${lost} stopped (session ended)` : '', c.failed ? `${c.failed} failed` : '', c.stopped ? `${c.stopped} stopped` : ''].filter(Boolean);
       out.push({
         id: `team:${row.id}`, kind: 'team', sid: row.id, runner: row.runner, machine: row.machine, project: row.project, title: row.title,
-        at: row.last_activity, headline: 'Team finished',
+        at: news, headline: 'Team finished',
         body: `${members.length} ${members.length === 1 ? 'worker' : 'workers'}: ${bits.join(' · ') || 'all finished'}`,
       });
     }
