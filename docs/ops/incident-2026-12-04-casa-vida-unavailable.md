@@ -32,14 +32,14 @@ not MQTT, not the docker build, not a dead phone.
 | 14:31:53.882 | phone wakes once: `burst_refused stale_fix`, motion unknown, same coordinates. The upload calls `noteContact()` → **last contact 14:31:53.882** | `collector_events` 816, `person_contact.ms` = 1796394713882 |
 | 14:44:49 | deploy pull `79c8ded` (v=44) | `/opt/casa` reflog |
 | 14:46:01 | new casa-api container started; MQTT connected 14:46:02 as the stable id `casa-8d7aa946` | `docker inspect StartedAt`, api log |
-| 14:46 (cold start) | `lastContact('vida')` = persisted `person_contact` 14:31:53 (fix 14:46 deploy's persistence works: without it she would have been stale at 15:06:11, one hour after the last fix) | code + table |
+| 14:46 (cold start) | `lastContact('vida')` = persisted `person_contact` 14:31:53 (the persisted-contact fix works: without it she would have been stale at 15:06:11, one hour after the last fix) | code + table |
 | 15:26:08–13 | Vida's account streams an audiobook through Casa (`/api/v1/s/books/audio/vida/...`): her phone is on and online | api log |
 | 15:26:38 | deploy pull `6d85dfa` (v=45): image build fails, old container keeps running | reflog, task brief |
 | **15:32:02.699** | api log `ha-mqtt: vida unavailable (stale)` → HA 15:32:02.696 `unavailable`, person `unknown` | api log, HA history |
 | 15:40 | still `unavailable`; newest Vida event still 14:31:53, newest fix still 14:06:11 | HA state, DB |
 
 15:32:02.7 − 60 min = 14:32:02.7, i.e. contact 14:31:53.9 + 60 min, noticed on
-the next 30 s-ish judge tick (`tick()` re-judges everyone; no message needed).
+the next judge tick (`tick()` re-judges everyone; no message needed).
 
 ## Which `judge()` rule fired
 
