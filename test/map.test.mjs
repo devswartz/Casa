@@ -506,7 +506,7 @@ test('the person card leads with the same three fields as the row', () => {
   assert.ok(head.includes('Vida'));
   assert.ok(head.includes("Vida's Work"));
   assert.ok(head.includes('3h ago'));
-  assert.ok(head.includes('people-scrub'), 'the day scrubber moved into the handle');
+  assert.ok(!head.includes('people-scrub'), 'the card is now + today: past days live in History (map-review §4.5)');
   // The list has no card head and no scrubber: just the grabber.
   assert.equal(mapHandleHtml(stateOf()).trim(), '<i class="map-grab"></i>');
 });
@@ -678,7 +678,9 @@ test('NOT ONE BANNED WORD REACHES THE SCREEN', () => {
 
 test('and the retired prose is gone for good', () => {
   for (const dead of [
-    'No data since', 'Last seen', 'No fix yet', 'Nothing recorded',
+    /* "Last seen" came back on purpose (docs/map-review.md A8): the stale
+       partner's hero says "Last seen 9:40 AM at Home" beside Ask. */
+    'No data since', 'No fix yet', 'Nothing recorded',
     'mirrors a Home Assistant zone', 'Not much was recorded',
     'the zone would put it straight back', 'Add where I am',
     'is called out as stale', 'Only Home is named',
@@ -722,17 +724,19 @@ test('every word §12 kept is still rendered', () => {
 
   const KEPT = [
     // the chrome
-    'Places', 'Show everyone', '© OpenStreetMap contributors',
+    /* The rail is Recenter + More (map-review A2); "Show everyone" is the second tap. */
+    'Places', 'Recenter', 'show everyone', 'Alerts', 'History', 'Satellite', '© OpenStreetMap contributors',
     // a member row
     'Devon', 'Vida', 'Miley', 'Home', 'Work', '2.6 mi from home', 'No location yet',
     'now', '3h ago', 'charging', 'Ask', 'Asking…', 'Couldn’t reach Devon’s phone.',
     // the dock, when there is one thing to say
     'Nobody is on the map yet', 'No locations yet', 'Ask the phones',
     // a person's card
-    'Name this spot', 'Today',
+    /* No day scrubber on the card any more (§4.5): no "Today" pill, no picker. */
+    'Name this spot',
     // the day
     'Stops', 'Trips', 'Travelled', 'The day', 'Home → Work', 'rough route',
-    'Whole day', 'The only trip', 'Previous trip', 'Next trip', 'Choose a day',
+    'Whole day', 'The only trip', 'Previous trip', 'Next trip',
     // places and the editor
     'Save where I am', 'Press and hold the map to add a place anywhere.', 'Done',
     'New place', 'Edit place', 'Name', 'Work, Gym, School',

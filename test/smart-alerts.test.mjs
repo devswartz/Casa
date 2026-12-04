@@ -513,12 +513,17 @@ test('API: own settings only; a person the role cannot see is a 404; bad bodies 
 test('page: every switch starts off, You last, choices rendered, problems shown; Place alerts links to it', async () => {
   const { smartHtml, OPT_LABEL } = await import('../web/assets/smart-alerts-view.js');
   const { alertsHtml } = await import('../web/assets/alerts-view.js');
-  const options = { eta: { values: ['3', '5', '10'], dflt: '5' }, not_left: { values: ['t18:00', 'd4'], dflt: 't18:00' }, new_place: { values: ['14', '30'], dflt: '30' }, quiet: { values: ['60', '120'], dflt: '60' }, late: { values: [], dflt: '22:00' } };
+  const options = { eta: { values: ['3', '5', '10'], dflt: '5' }, not_left: { values: ['t18:00', 'd4'], dflt: 't18:00' }, new_place: { values: ['14', '30'], dflt: '30' }, quiet: { values: ['60', '120'], dflt: '60' }, late: { values: [], dflt: '22:00' }, low_batt: { values: ['10', '15', '20'], dflt: '15' } };
   const base = { mode: 'live', devices: 1, me: 'vida', people: [{ key: 'vida', name: 'Vida', self: true }, { key: 'devon', name: 'Devon', self: false }],
     places: [{ id: 'home', name: 'Home' }, { id: 'work', name: 'Work' }], home: 'home', on: [], opts: {}, options, quiet: null };
   const h = smartHtml(base);
-  // Per person: 2 places × 2 + new, quiet, late = 7.
-  assert.equal((h.match(/type="checkbox"/g) || []).length, 14);
+  // Per person: 2 places × 2 + new, quiet, late, battery = 8.
+  assert.equal((h.match(/type="checkbox"/g) || []).length, 16);
+  // A pet (the collar) also gets "left Home" and "without Devon or Vida".
+  const pet = smartHtml({ ...base, people: [{ key: 'miley', name: 'Miley', self: false, pet: true }] });
+  assert.equal((pet.match(/type="checkbox"/g) || []).length, 10);
+  assert.match(pet, /Collar battery low/); assert.match(pet, /without Devon or Vida/);
+  assert.doesNotMatch(h, /without Devon or Vida<\/span>/, 'people do not get the dog switches');
   assert.equal((h.match(/ checked/g) || []).length, 0, 'default off');
   assert.ok(h.indexOf('<b>Devon</b>') < h.indexOf('<b>You</b>'));
   assert.match(h, /<option value="5" selected>5 min away<\/option>/);

@@ -43,14 +43,30 @@ export const STREAK_WORDS = {
   home_by: (n: number, time: string) => ({ emoji: '🏠', text: `Home by ${time} · ${n} days running` }),
 } as const;
 
-/** The weekly recap push. `lines` are "Name: title" bits; may be empty. */
-export function recapPush(lines: string[], household: { miles: number; top_place: string | null }): { title: string; body: string } {
-  const title = 'Your week in review 🗓️';
+/**
+ * "3 evenings out together, 41 h together at home" (B7), or null when there is
+ * nothing to say. Never a ranking: it is the couple's number, not either one's.
+ */
+export function togetherLine(t: { evenings_out: number; home_h: number; out_h: number }): string | null {
   const bits: string[] = [];
-  if (lines.length) bits.push(lines.slice(0, 3).join(' · '));
-  if (household.miles >= 1) bits.push(`${Math.round(household.miles)} miles as a family`);
+  if (t.evenings_out >= 1) bits.push(`${t.evenings_out} evening${t.evenings_out === 1 ? '' : 's'} out together`);
+  if (t.home_h >= 1) bits.push(`${Math.round(t.home_h)} h together at home`);
+  else if (t.out_h >= 1 && t.evenings_out === 0) bits.push(`${Math.round(t.out_h)} h out together`);
+  return bits.length ? bits.join(', ') : null;
+}
+
+/**
+ * The weekly recap push, as ONE shared story for the household ("Together this
+ * week: 263 miles, 3 evenings out together, favourite spot: Hy-Vee"). No winners and no
+ * superlatives: with two people every title is one of them beating the other.
+ */
+export function recapPush(household: { miles: number; top_place: string | null; together?: string | null }): { title: string; body: string } {
+  const title = 'Your week together 🗓️';
+  const bits: string[] = [];
+  if (household.miles >= 1) bits.push(`${Math.round(household.miles)} miles`);
+  if (household.together) bits.push(household.together);
   if (household.top_place) bits.push(`favourite spot: ${household.top_place}`);
-  return { title, body: bits.length ? bits.join(' · ') : 'A quiet week. Tap to see it.' };
+  return { title, body: bits.length ? `Together this week: ${bits.join(', ')}` : 'A quiet week. Tap to see it.' };
 }
 
 /** The in-app homecoming toast. */

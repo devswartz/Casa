@@ -46,12 +46,12 @@ const open = async (mode) => { scenario.mode = mode; await page.goto(T.url + '/?
 const dock = () => page.locator('#map-scroll').innerText();
 
 await open('both');
-check('list: Vida is N mi away', /Vida is \d\.\d mi away/.test(await dock()), (await dock()).replace(/\n/g, ' | '));
+check('list: partner hero leads with Vida at her place', /^V\s*\nVida\s*\nAt Vida's Work since/.test(await dock()), (await dock()).replace(/\n/g, ' | '));
 check('list: Devon driving shows mph', /\d+ mph/.test(await dock()));
 await shot('01-list-both');
 
 await open('stale');
-check('list: no recent location for Vida, no distance', /No recent location for Vida/.test(await dock()) && !/ away/.test(await dock()));
+check('list: stale Vida says Last seen, no distance', /Last seen/.test(await dock()) && !/ away| from you/.test(await dock()), (await dock()).replace(/\n/g, ' | '));
 await shot('02-list-stale');
 
 await open('parked');

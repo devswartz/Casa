@@ -98,6 +98,7 @@ README "Adding a project live"). Never hand-edit a runner's config.jsonc for it.
 | App Store / TestFlight | iOS section above; `ios/`, `.github/workflows/ios.yml` |
 | Vida access | Pocket ID (`.env.idp`); per-person mapping |
 | Runners | Runners section above; `runner/` |
+| Docs reader (Lab -> Docs) | `docs/docs-reader.md`; publish a file for Devon with `scripts/casa-doc <file> [title]` |
 
 ## Open items (as of 2026-12-03)
 

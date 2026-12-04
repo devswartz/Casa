@@ -36,6 +36,7 @@
  * Times are 12-hour, explicitly (`hour12: true`) — a 24-hour browser locale
  * does not get to make this the one page in the house that reads 17:04.
  */
+import { attachLabels, warmAround, whenSettled } from './map-tiles.js?v=44';
 import { svg } from './icons.js?v=44';
 /* Places are their own vocabulary — a kind key, not a glyph name. See
    places.js for why the two are kept apart, and why Gym draws `exercise`
@@ -45,6 +46,7 @@ import { PLACE_KINDS, placeGlyph } from './places.js?v=44';
 import { badgeGlyph, burst, cheersDue, funCardHtml, loadSeen, moodBadgeHtml, moodOf, saveSeen, statusBubbleHtml, statusChipHtml, toastText } from './fun-view.js?v=44';
 import { esc, statsHtml } from './parts.js?v=44';
 import { createMessages } from './map-messages.js?v=44';
+import { createFind } from './pet-find.js?v=44';
 import { fmtShortDistance, fmtSpeed } from './units.js?v=44';
 /* The line itself: loose readings dropped, split at silences, thinned and
    curved. Pure arithmetic, kept in its own module so it is testable alone. */
@@ -1100,7 +1102,7 @@ export function heroFacts(p, people, now = Date.now()) {
       sub: p.place_name ? '' : where };
   }
   const fromMe = metresFromMe(p, people);
-  const you = fromMe == null ? '' : `${peopleDist(fromMe)} from you`;
+  const you = fromMe == null ? '' : fromMe <= 100 ? 'with you' : `${peopleDist(fromMe)} from you`;
   const mps = liveSpeedMps(p, now);
   if (mps != null) return { head: `Driving · ${peopleMph(mps)}`, sub: [where, you].filter(Boolean).join(' · ') };
   if (p.place_name) {
@@ -1150,12 +1152,18 @@ export function miniRow(p, hue, initials, now, st) {
   if (isPet(p) && recent && p.place_id === 'home') sub = `collar checks in every ${COLLAR_HOME_MIN} min at home`;
   else if (!recent && !p.paused && num(p.last_ms) != null) sub = `last seen ${whenWord(Number(p.last_ms), now)}`;
   const name = p.is_me ? 'You' : firstName(p);
+  /* Your own phone can still be asked (and fail) from here. */
+  let act = '';
+  if (st.asking === p.key) act = '<button class="map-pill asking" disabled type="button">Asking…</button>';
+  else if (st.failed !== p.key && canAsk(p) && !recent) act = `<button class="map-pill quiet" data-map-ask="${esc(p.key)}" type="button">Ask</button>`;
+  const fail = st.failed === p.key ? `<p class="map-fail">Couldn’t reach ${esc(firstName(p))}’s phone.</p>` : '';
   return `<div class="map-mini${recent ? '' : ' old'}${p.paused ? ' paused' : ''}${p.is_me ? ' me' : ''}${st.key === p.key ? ' sel' : ''}"
       role="button" tabindex="0" data-map-person="${esc(p.key)}"${p.is_me ? ' data-map-me="1"' : ''} style="--h:${esc(hue)}">
     <span class="people-av${isPet(p) ? ' pet' : ''}${glyphKind(p) === 'ini' ? '' : ` ${glyphKind(p)}`}">${glyphHtml(p, initials)}</span>
     <span class="map-mini-who"><b>${esc(name)}${p.is_me ? statusChipHtml(p) : ''}</b><s>${p.paused ? PAUSE_MARK : ''}${esc(whereLine(p))}</s>${
       sub ? `<i>${esc(sub)}</i>` : ''}</span>
     <span class="map-fresh">${speedChip(p, now)}${age ? `<span class="map-age${recent && age === 'now' ? ' now' : ''}">${esc(age)}</span>` : ''}${batteryHtml(p)}</span>
+    ${fail}${act ? `<span class="map-rowact">${act}</span>` : ''}
   </div>`;
 }
 
@@ -1246,7 +1254,7 @@ export function pinHtml(p, hue, initials, now, st, tight = false, bare = false) 
     + moodBadgeHtml(mood) + statusBubbleHtml(p, tight);
   const badges = (isPet(p) ? '<em class="mk-badge pet" aria-hidden="true">🐾</em>' : '')
     + (p.paused ? '<em class="mk-badge pause" aria-hidden="true"></em>' : '');
-  const mark = `${fun}<i class="${cls}" data-mk="${esc(p.key)}" style="--h:${esc(hue)}">${glyphHtml(p, initials)}${badges}</i>`;
+  const mark = `${fun}<i class="${cls}" style="--h:${esc(hue)}">${glyphHtml(p, initials)}${badges}</i>`;
   const name = `<i class="mk-dot"></i><b>${esc(firstName(p))}</b>`;
   /* Underneath someone in a stack: the glyph only. Labels 16 px apart would
      be a pile of text; the top pin names the group's freshest face. */
@@ -1780,6 +1788,8 @@ export function createMapTab(deps) {
 
   /* Notes between people ("Thinking of you"): web/assets/map-messages.js. */
   const msgs = createMessages({ api, apiJson, banner, paint: () => paint(), people: () => st.people });
+  /* Find Miley now (live tracking, buzzer, light): web/assets/pet-find.js. */
+  const find = createFind({ api, apiJson, paint: () => paint() });
 
   /**
    * Which row is the signed-in person.
@@ -1814,6 +1824,9 @@ export function createMapTab(deps) {
   /* ---------------------------------------------------------- fetching -- */
 
   async function load() {
+    /* Places are fetched beside people, not after them: on a phone the second
+       round trip was the last thing between the first paint and the pins. */
+    const placesP = st.placesLoaded ? null : apiJson('/api/v1/places').then((d) => d, () => null);
     try {
       const d = await apiJson('/api/v1/people');
       st.people = (d.people || []).map((p) => ({
@@ -1825,6 +1838,8 @@ export function createMapTab(deps) {
       st.asof = d.asof_ms || Date.now();
       st.staleSec = d.stale_sec || st.staleSec;
       st.refused = d.refused || null;
+      /* The two of you within ~100 m on fresh fixes (src/together.ts), or null. */
+      st.couple = d.couple && Array.isArray(d.couple.keys) && num(d.couple.lat) != null && num(d.couple.lon) != null ? d.couple : null;
       st.presenceFault = d.presence_fault || null;
       st.funPrefs = d.fun_prefs || null;
       st.err = null;
@@ -1840,9 +1855,10 @@ export function createMapTab(deps) {
          pass is precisely the lie this tab exists to prevent. */
       if (st.people) st.offline = true;
     }
-    if (!st.placesLoaded) {
-      try { st.places = sortPlaces((await apiJson('/api/v1/places')).places || []); st.placesLoaded = true; }
-      catch { st.places = []; }
+    const placesD = await placesP;
+    if (placesP) {
+      if (placesD) { st.places = sortPlaces(placesD.places || []); st.placesLoaded = true; }
+      else st.places = [];
     }
     if (st.key) await loadTimeline();
     paint();
@@ -2045,7 +2061,7 @@ export function createMapTab(deps) {
          phone. */
       onTrip = tripNav(rows, st.trip).at >= 0;
       msgs.beforePaint(scroll);
-      scroll.innerHTML = (onTrip ? '' : msgs.html(sel) + funCardHtml(sel) + personActsHtml(sel, v, moving)) + dayHtml(v);
+      scroll.innerHTML = (onTrip ? '' : msgs.html(sel) + find.html(sel) + funCardHtml(sel) + personActsHtml(sel, v, moving)) + dayHtml(v);
       msgs.afterPaint(scroll);
     } else if (st.err) {
       scroll.innerHTML = `<p class="empty">${esc(st.err)}</p>`;
@@ -2182,7 +2198,10 @@ export function createMapTab(deps) {
         minZoom: 3, maxZoom: 19, keepBuffer: 2, className: `people-tile ${st.base}`,
         attribution: ATTRS[st.base],
       }).addTo(st.map);
+      /* Street names over satellite only when zoomed right in (map-tiles.js). */
+      st.satLabels = attachLabels(L, st.map, () => st.base);
       wireMap(L);
+      find.setMap(L, st.map);
     }
     paintBase();
     /* The stage is `position:absolute; inset:0` inside a `.view` that is
@@ -2225,6 +2244,15 @@ export function createMapTab(deps) {
      */
     const fitFor = `${st.key || st.frame}@${st.key ? st.day : ''}@${st.trip ?? ''}`;
     if (pts.length && (!st.hasView || st.fitFor !== fitFor)) { fitTo(L, pts); st.fitFor = fitFor; }
+    /* Once the first view has painted, warm the zoom-16 view around each
+       person and Home: the view a tap on a pin opens (map-tiles.js). */
+    if (st.hasView && !st.warmed) {
+      st.warmed = true;
+      const home = (st.places || []).find((p) => p.id === 'home');
+      const spots = people.map((p) => [p.lat, p.lon]).concat(home ? [[home.lat, home.lon]] : []);
+      const sz = st.map.getSize();
+      whenSettled(st.tiles, () => warmAround(TILE_URLS[st.base], spots, { w: sz.x, h: sz.y }));
+    }
     else if (st.follow && st.key && shown.length === 1) {
       st.map.panTo([shown[0].lat, shown[0].lon], { animate: true, duration: 0.4 });
     }
@@ -2260,6 +2288,7 @@ export function createMapTab(deps) {
       if (c) { c.classList.remove('map', 'sat'); c.classList.add(b); }
       if (st.tiles.options) st.tiles.options.attribution = ATTRS[b];
     }
+    st.satLabels?.sync();
     paintBase();
   }
 
@@ -2366,6 +2395,14 @@ export function createMapTab(deps) {
       by.get(p.place_id).push(p);
     }
     const out = [];
+    /* Together (st.couple): the two of you drawn once, with a soft ring,
+       unless a saved place already groups you. */
+    const c = st.couple;
+    const placed = new Set([...by.values()].filter((ps) => ps.length > 1).flat().map((p) => p.key));
+    if (c && st.expanded !== 'couple' && !c.keys.some((k) => placed.has(k))) {
+      const ps = c.keys.map((k) => people.find((p) => p.key === k)).filter(Boolean);
+      if (ps.length === 2) out.push({ couple: true, place: { id: 'couple', name: 'Together', lat: c.lat, lon: c.lon }, ps: ps.sort((a, b) => rank(a) - rank(b)) });
+    }
     for (const [id, ps] of by) {
       const place = (st.places || []).find((pl) => pl.id === id);
       if (ps.length < 2 || !place || num(place.lat) == null || num(place.lon) == null) continue;
@@ -2378,8 +2415,8 @@ export function createMapTab(deps) {
     const names = g.ps.map((p) => (p.is_me ? 'you' : firstName(p)));
     const faces = g.ps.map((p) => `<i class="people-mk${isPet(p) ? ' pet' : ''} ${glyphKind(p)}" style="--h:${esc(hues.get(p.key) || HUES[0])}">${glyphHtml(p, ini.get(p.key) || '?')}</i>`).join('');
     const hue = hues.get(g.ps[0].key) || HUES[0];
-    return `<span class="people-grp" data-mk-group="${esc(g.place.id)}" style="--n:${g.ps.length}">`
-      + `<em class="grp-pl" aria-hidden="true">${svg(badgeGlyph(g.place, placeGlyph))}</em>${faces}</span>`
+    return `<span class="people-grp${g.couple ? ' couple' : ''}" data-mk-group="${esc(g.place.id)}" style="--n:${g.ps.length};--h:${esc(hue)}">`
+      + (g.couple ? '' : `<em class="grp-pl" aria-hidden="true">${svg(badgeGlyph(g.place, placeGlyph))}</em>`) + `${faces}</span>`
       + `<s class="map-cuff grp" style="--h:${esc(hue)}"><b>${esc(g.place.name)}</b><span class="mk-age">${esc(names.join(', '))}</span></s>`;
   }
 
@@ -3141,6 +3178,7 @@ export function createMapTab(deps) {
       if (ev.target.closest('[data-map-cancel]')) { closeSheets(); return; }
       if (lookClick(ev)) return;
       if (msgs.click(ev)) return;
+      if (find.click(ev)) return;
       if (ev.target.closest('[data-map-save]')) { save(); return; }
       if (ev.target.closest('[data-map-del]')) { askDelete(); return; }
       const ic = ev.target.closest('[data-map-icon]');

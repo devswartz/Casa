@@ -994,6 +994,12 @@ body[data-view="map"]{background:#090c12}
    `filter: inherit` on tiles, so filtering the pane would apply the whole
    thing twice, and per-tile filtering is kinder to Safari during a pinch. */
 .map-stage .leaflet-tile-pane{filter:none}
+/* Street names over satellite (web/assets/map-tiles.js): only when zoomed
+   right in, faded rather than blinked. A white halo is Esri's own; a faint
+   shadow keeps it readable on bright roofs. */
+.map-stage .leaflet-labels-pane{opacity:0;transition:opacity .35s ease}
+.map-stage .leaflet-labels-pane.on{opacity:1}
+@media (prefers-reduced-motion:reduce){.map-stage .leaflet-labels-pane{transition:none}}
 .map-stage .people-tile.map .leaflet-tile{
   filter:invert(1) hue-rotate(180deg) saturate(.72) brightness(1.35) contrast(.82);
 }
@@ -1708,3 +1714,6 @@ body[data-view="map"]{background:#090c12}
 .grp-pl svg{width:12px;height:12px}
 .map-cuff.grp{top:41px}
 .people-pl.grouped{display:none}
+/* Together: the couple marker is the same faces-in-a-row, with a soft ring. */
+.people-grp.couple{padding:0 4px;border-radius:999px;box-shadow:0 0 0 2px hsl(var(--h, 330 70%) 70% / .55),0 0 14px hsl(var(--h, 330 70%) 60% / .45)}
+.map-mini .map-rowact,.map-mini .map-fail{grid-column:2/-1;margin:2px 0 1px}

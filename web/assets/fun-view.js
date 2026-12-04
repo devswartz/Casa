@@ -161,6 +161,7 @@ export function recapHtml(r) {
   const span = `${new Date(r.from_ms).toLocaleDateString([], { month: 'short', day: 'numeric' })} – ${new Date(r.to_ms).toLocaleDateString([], { month: 'short', day: 'numeric' })}`;
   return `<section class="ucard palerts fun-recap"><h3><b>Week in review</b><s>${esc(span)}</s></h3>
     ${people.length ? `<p class="fun-house"><b>${n1(h.miles || 0)}</b> miles together · <b>${h.drives || 0}</b> drives${h.top_place ? ` · favourite spot <b>${esc(h.top_place.name)}</b>` : ''}</p>
+    ${r.together && r.together.line ? `<p class="fun-house">Together this week: <b>${esc(r.together.line)}</b></p>` : ''}
     ${sup ? `<ul class="fun-sups">${sup}</ul>` : '<p class="usrc">A quiet week — no awards this time.</p>'}
     <div class="fun-tablewrap"><table class="fun-table"><thead><tr><th></th><th>Miles</th><th>Drives</th><th>Longest</th><th>Top speed</th><th>Home</th><th>Most visited</th></tr></thead>
     <tbody>${people.map(row).join('')}</tbody></table></div>` : '<p class="usrc">Nobody to show this week.</p>'}

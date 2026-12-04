@@ -40,6 +40,7 @@ import { alertsHtml } from './alerts-view.js?v=44';
 import { mountSmart } from './smart-alerts-view.js?v=44';
 import { mountFun } from './fun-view.js?v=44';
 import { createHistory } from './history-view.js?v=44';
+import { createDocs } from './docs-view.js?v=44';
 import { archiveAllCopy, archiveItems, terminalsHtml, terminalsModel, wireSwipe } from './terminals-view.js?v=44';
 
 const S = { me: null, data: null, states: new Map(), ws: null, view: 'home', route: 'home' };
@@ -1627,6 +1628,10 @@ const MAP = createMapTab({
   onDenied: () => { renderTabs(); if (S.view === 'map') show_('home'); },
 });
 /* Map → History (#map/history[/person[/day]]): its own module and map. */
+// Lab → Docs (docs/docs-reader.md). #docs and #docs/<root>/<path>[#section]; the path is
+// case-sensitive, so these routes are the one place the hash is not lower-cased.
+const DOCS = createDocs({ host: () => $('view-docs'), apiJson, go: (route) => { location.hash = route; } });
+const routeKey = (h) => (/^docs(\/|$)/i.test(h) ? h : h.toLowerCase());
 const HISTORY = createHistory({ host: () => $('view-history'), api, apiJson, go: (route) => { location.hash = route; } });
 
 /* ---------------------------------------------------------------- claude */
@@ -3638,7 +3643,7 @@ function renderTabs() {
     // runners, which is every instance but the house's own.
     || (k === 'claude' && allowed.has('claude') && CL.available === true));
   $('tabs').innerHTML = show.map(([k, label, ic]) =>
-    `<button class="${k === S.view || (k === 'apps' && UNDER_MORE.has(S.view)) || (k === 'media' && UNDER_MEDIA.has(S.view)) ? 'sel' : ''}" data-view="${k}" type="button">${svg(ic)}<span>${label}</span>${k === 'claude' ? tabBadgeHtml(needsCount(CL.ov)) : ''}</button>`).join('');
+    `<button class="${k === S.view || (k === 'lab' && S.view === 'docs') || (k === 'apps' && UNDER_MORE.has(S.view)) || (k === 'media' && UNDER_MEDIA.has(S.view)) ? 'sel' : ''}" data-view="${k}" type="button">${svg(ic)}<span>${label}</span>${k === 'claude' ? tabBadgeHtml(needsCount(CL.ov)) : ''}</button>`).join('');
   $('tabs').onclick = (ev) => {
     const b = ev.target.closest('[data-view]');
     if (b) show_(b.dataset.view);   // always the tab's root, never its last detail
@@ -3678,6 +3683,7 @@ function show_(route, push = true) {
   // Map → Fun (status, streaks, week in review): web/assets/fun-view.js wires itself.
   else if (panel === 'fun') mountFun($('view-fun'), { api, apiJson, back: () => show_('map'), current: () => String(S.route).startsWith('map/fun'), focus: () => S.route });
   else if (panel === 'history') HISTORY.show(route);
+  else if (panel === 'docs') DOCS.show(route);
   else if (view === 'map') MAP.show(sub || null, route);
   else if (view === 'claude') renderClaude(route);
   if (view !== 'claude') { closeSheets(); document.body.classList.remove('csess'); if (CL.follow) { CL.follow.stop(); CL.follow = null; } if (CL.sid || CL.route) { CL.sid = null; CL.route = null; claudeFocus(); } nativeComposerSync(); }
@@ -3688,6 +3694,7 @@ function show_(route, push = true) {
   mediaChrome(view);
   if (panel !== 'map') MAP.hide();
   if (panel !== 'history') HISTORY.hide();
+  if (panel !== 'docs') DOCS.hide();
 }
 
 /**
@@ -3862,13 +3869,13 @@ async function bootUi() {
   openStream();
   // A push lands on /claude/<id> (casa://claude/<id> through the native
   // shell's router); the app itself routes by hash.
-  if (!location.hash && /^\/(claude|map|alerts)(\/|$)/.test(location.pathname)) history.replaceState({}, '', '/#' + location.pathname.slice(1));
-  const want = (location.hash.slice(1) || '').toLowerCase();
+  if (!location.hash && /^\/(claude|map|alerts|docs)(\/|$)/.test(location.pathname)) history.replaceState({}, '', '/#' + location.pathname.slice(1));
+  const want = routeKey(location.hash.slice(1) || '');
   if (want && want !== 'home') show_(want, false);
   // Back closes the live picture first, and only then leaves the tab.
   addEventListener('popstate', () => { if (CAM.live) closeLive(true); });
   addEventListener('hashchange', () => {
-    const v = (location.hash.slice(1) || 'home').toLowerCase();
+    const v = routeKey(location.hash.slice(1) || 'home');
     if (v !== S.route) show_(v, false);
   });
   $('boot').hidden = true;

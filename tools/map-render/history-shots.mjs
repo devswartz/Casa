@@ -68,8 +68,9 @@ for (const [label, opts] of [['phone', { ...devices['iPhone 14'], browserName: u
   const lines = () => page.evaluate(() => { const s = document.querySelector('#hist-stage .leaflet-overlay-pane > svg'); const n = s ? s.querySelectorAll('path').length : 0;
     return n && s.getBoundingClientRect().width > 100 ? n : 0; });
 
-  await page.goto(T.url + '/#map'); await page.waitForSelector('[data-map-history]', { timeout: 8000 });
-  check(`${label}: History button on the map`, await page.locator('[data-map-history]').isVisible());
+  await page.goto(T.url + '/#map'); await page.waitForSelector('[data-map-more]', { timeout: 8000 });
+  await page.click('[data-map-more]'); await page.waitForTimeout(200);
+  check(`${label}: History in the map's More sheet`, await page.locator('#map-more [data-map-history]').isVisible());
   await page.goto(T.url + `/#map/history/vida/${DAY}`);
   await page.waitForSelector('.hseg', { timeout: 8000 }); await page.waitForTimeout(800);
   check(`${label}: trail drawn`, (await lines()) > 0, String(await lines()));
@@ -89,8 +90,9 @@ for (const [label, opts] of [['phone', { ...devices['iPhone 14'], browserName: u
   check(`${label}: replay runs`, (await page.locator('[data-htime]').innerText()) !== after);
   await shot('03-replay');
   await page.click('[data-hplay]');
-  await page.locator('input[data-hpref]').check(); await page.waitForTimeout(300);
-  check(`${label}: drive-summary toggle saves`, await page.locator('input[data-hpref]').isChecked());
+  check(`${label}: no settings checkbox above the content; a link to Alerts at the foot`, (await page.locator('input[data-hpref]').count()) === 0 && /change in Alerts/.test(await page.locator('.hist-pref-link').innerText().catch(() => '')));
+  const sl = await page.locator('.hist-stats').boundingBox();
+  check(`${label}: totals are one line`, sl && sl.height < 40, JSON.stringify(sl));
 
   await page.click(`[data-hday]:not([disabled]) >> nth=1`); await page.waitForSelector('[data-hist-empty]', { timeout: 5000 });
   check(`${label}: empty day says so in words, draws nothing`, (await lines()) === 0, await page.locator('.hist-body').innerText());
