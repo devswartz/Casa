@@ -63,6 +63,12 @@
        or the app in the background (BookAudio.swift, and WebKit's own <audio>
        with the .playback session set in AppDelegate). Without it iOS suspends
        the app and the sound stops a few seconds after the lock. -->
+  <!-- Live Activities (1.0.2): heading home / on my way, started by casa
+       with an APNs push-to-start (src/live.ts). Without this key ActivityKit
+       refuses every activity and pushToStartTokenUpdates never yields, with
+       no error anywhere. See docs/ios-bundle.md. -->
+  <key>NSSupportsLiveActivities</key>
+  <true/>
   <key>UIBackgroundModes</key>
   <array>
     <string>remote-notification</string>
