@@ -13,7 +13,7 @@ import XCTest
  *
  * WHAT THESE DO NOT COVER: delivery. Whether iOS delivers the silent push or
  * runs the BGAppRefreshTask is iOS's decision and needs a real phone; see
- * ios/COLLECTOR.md §10 and ios/HEARTBEAT-AUDIT.md.
+ * ios/COLLECTOR.md §10 and docs/heartbeat.md.
  */
 final class CollectorHeartbeatTests: XCTestCase {
 

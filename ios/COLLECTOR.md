@@ -1720,7 +1720,7 @@ A parked phone arms a 150 m departure circle and then stays silent, by
 design. That silence is the battery saving, and it stays. Before this change
 the server could not tell a phone at rest from one that cannot report. This
 section adds that distinction without adding a heartbeat timer. The audit
-behind it is `ios/HEARTBEAT-AUDIT.md`.
+behind it is `docs/heartbeat.md`.
 
 **Health on every batch.** `refreshDeviceState` merges
 `CollectorHeartbeat.health(...)` into the device envelope. It adds
