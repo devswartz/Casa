@@ -260,7 +260,7 @@ test('markup: the slider is a real slider, 44px to hit, pan-y, never transitione
   assert.match(css, /\.tile\[data-pct\]::after\{content:attr\(data-pct\)/, 'the live readout');
   const app = read('assets/app.js');
   assert.match(app, /role="slider" aria-label="Brightness" aria-valuemin="1" aria-valuemax="100"\s+aria-valuenow="\$\{lvl\}" aria-valuetext/);
-  assert.match(app, /from '\.\/slider\.js\?v=43'/);
+  assert.match(app, /from '\.\/slider\.js\?v=44'/);
 });
 
 test('wiring: capture, no Home rebuild mid-drag, intent, the touch held, echoes, keys', () => {
