@@ -1,0 +1,523 @@
+/**
+ * Play on TV: start a movie or episode on the living-room TV box's Jellyfin
+ * client, then drive it from the phone (pause, seek, stop, volume).
+ *
+ * The flow, as agreed with the TV box project (docs/movies-tv-api.md "Play on TV"):
+ *
+ *  1. PREPARE  POST <launcher>/v1/play/prepare (bearer). 409 busy -> stop and
+ *              say so, the TV is NOT touched. 200/202 {state: ready|starting}
+ *              -> go on. Jellyfin already running is never relaunched.
+ *              Done first so a running game is never interrupted, not even by
+ *              the TV switching input.
+ *  2. TV ON    HA script.tv_power_on_safe, then ~8 s later
+ *              script.tv_select_input {source: "HDMI 2"}. HA's TV state is not
+ *              trusted as proof; the scripts verify and fail loudly themselves.
+ *  3. WAIT     poll Jellyfin /Sessions for the TV's device (DeviceName
+ *              "tvbox", SupportsRemoteControl) up to ~30 s.
+ *  4. PLAY     POST /Sessions/{id}/Playing?playCommand=PlayNow&itemIds=…
+ *              &startPositionTicks=… (the rest of the season queued after an
+ *              episode).
+ *
+ * It is an async JOB (~25 s): the phone POSTs, gets a job id, and polls; the
+ * job carries on if the phone sleeps. Every failure ends the job with a code
+ * and a reason a person can act on. Nothing fails silently.
+ *
+ * PER PERSON. The TV plays under the Jellyfin user signed in ON THE TV (one
+ * account, Devon's), not as the person who pressed the button: Jellyfin has no
+ * way to play on another client as a different user. So casa:
+ *   - starts from the pressing person's OWN resume point, and
+ *   - when the TV's user is not that person, watches the TV session while it
+ *     plays casa's queue and writes the position (or "watched") back into the
+ *     person's own Jellyfin user when it moves on or stops.
+ * The TV's own user still gets the play in its history too: that part cannot
+ * be avoided without a second sign-in on the TV, and status says so.
+ */
+import { Media, MediaError, type Item, type JfSession } from './movies.js';
+
+export interface TvConfig {
+  /** e.g. http://192.168.12.112:8765. Empty = Play on TV is off. */
+  launcherUrl: string;
+  launcherToken: string;
+  /** What people call it. */
+  name: string;
+  /** Jellyfin DeviceName of the TV's client. */
+  jellyfinDevice: string;
+  haUrl: string;
+  haToken: string;
+  /** '' skips the step. */
+  haPowerScript: string;
+  haInputScript: string;
+  haInput: string;
+  inputDelayMs: number;
+  sessionTimeoutMs: number;
+  pollMs: number;
+}
+
+const trim = (s: string | undefined) => (s ?? '').trim().replace(/\/+$/, '');
+const num = (v: string | undefined, d: number) => (v !== undefined && v !== '' && Number.isFinite(Number(v)) ? Number(v) : d);
+
+export function tvConfigFromEnv(e: NodeJS.ProcessEnv = process.env): TvConfig {
+  return {
+    launcherUrl: trim(e.CASA_TV_LAUNCHER_URL),
+    launcherToken: (e.CASA_TV_LAUNCHER_TOKEN ?? '').trim(),
+    name: (e.CASA_TV_NAME ?? '').trim() || 'Living Room TV',
+    jellyfinDevice: (e.CASA_TV_JELLYFIN_DEVICE ?? '').trim() || 'tvbox',
+    haUrl: trim(e.CASA_HA_URL),
+    haToken: e.CASA_HA_TOKEN ?? '',
+    haPowerScript: (e.CASA_TV_HA_POWER_SCRIPT ?? 'script.tv_power_on_safe').trim(),
+    haInputScript: (e.CASA_TV_HA_INPUT_SCRIPT ?? 'script.tv_select_input').trim(),
+    haInput: (e.CASA_TV_HA_INPUT ?? '').trim() || 'HDMI 2',
+    inputDelayMs: num(e.CASA_TV_INPUT_DELAY_MS, 8_000),
+    sessionTimeoutMs: num(e.CASA_TV_SESSION_TIMEOUT_MS, 30_000),
+    pollMs: num(e.CASA_TV_POLL_MS, 1_500),
+  };
+}
+
+export const TICKS = 10_000_000;
+/** Most items one PlayNow carries (the rest of a season is rarely more). */
+export const MAX_QUEUE = 50;
+
+// ---------------------------------------------------------------- jobs ---
+
+export type TvStep = 'preparing' | 'tv_on' | 'starting_jellyfin' | 'sending' | 'playing' | 'failed';
+export type TvErrorCode =
+  | 'not_configured' | 'endpoint_missing' | 'launcher_unreachable' | 'launcher_refused' | 'launcher_error'
+  | 'busy' | 'tv_on_failed' | 'tv_input_failed' | 'no_session' | 'jellyfin_error' | 'no_media_user' | 'not_found';
+
+export interface TvJob {
+  id: string;
+  user: string;
+  item_id: string;
+  item_name: string;
+  state: 'running' | 'done' | 'failed';
+  step: TvStep;
+  /** What to show the person right now. */
+  message: string;
+  error: { code: TvErrorCode; reason: string } | null;
+  /** Non-fatal things worth saying (e.g. casa can't switch the TV on). */
+  warnings: string[];
+  queued: number;
+  start_sec: number;
+  created: number;
+  updated: number;
+}
+
+export class TvError extends Error {
+  constructor(public code: TvErrorCode, public reason: string) { super(reason); }
+}
+
+/** Build PlayNow's item list: the item, then (for an episode) the rest of its season. */
+export function playQueue(item: Pick<Item, 'id' | 'type' | 'season'>, seasonEpisodes: Array<Pick<Item, 'id' | 'season' | 'episode'>>): string[] {
+  if (item.type !== 'Episode') return [item.id];
+  const i = seasonEpisodes.findIndex((e) => e.id === item.id);
+  if (i < 0) return [item.id];
+  const rest = seasonEpisodes.slice(i).filter((e) => e.season === item.season);
+  return rest.slice(0, MAX_QUEUE).map((e) => e.id);
+}
+
+/** Where to start, in ticks: the person's own resume point unless they asked for the beginning. */
+export function startTicks(positionSec: number | null | undefined, fromStart: boolean): number {
+  if (fromStart || !positionSec || positionSec <= 0) return 0;
+  return Math.round(positionSec * TICKS);
+}
+
+/** The TV's Jellyfin session, if the app is running and controllable. */
+export function findTvSession(sessions: JfSession[], device: string): JfSession | null {
+  const want = device.toLowerCase();
+  const hits = sessions.filter((s) => (s.DeviceName ?? '').toLowerCase() === want && s.SupportsRemoteControl);
+  hits.sort((a, b) => String(b.LastActivityDate ?? '').localeCompare(String(a.LastActivityDate ?? '')));
+  return hits[0] ?? null;
+}
+
+export type TvAction = 'playpause' | 'pause' | 'unpause' | 'stop' | 'seek' | 'next' | 'previous' | 'volume_up' | 'volume_down' | 'mute';
+export const TV_ACTIONS: TvAction[] = ['playpause', 'pause', 'unpause', 'stop', 'seek', 'next', 'previous', 'volume_up', 'volume_down', 'mute'];
+
+export interface TvStatus {
+  enabled: boolean;
+  name: string;
+  /** null = Jellyfin is not open on the TV (normal on the launcher's home screen). */
+  session: null | {
+    now_playing: null | { id: string; name: string; series_name: string | null; season: number | null; episode: number | null; runtime_sec: number | null };
+    position_sec: number | null;
+    paused: boolean;
+    muted: boolean;
+    volume: number | null;
+    can_seek: boolean;
+    can_volume: boolean;
+    /** True when the TV is signed in as this person, so Jellyfin keeps their history itself. */
+    your_account: boolean;
+  };
+  /** Said whenever the TV is not signed in as this person. */
+  note: string | null;
+}
+
+type Fetch = typeof fetch;
+type Sleep = (ms: number) => Promise<void>;
+
+interface Watch {
+  user: string;
+  ids: Set<string>;
+  last: { itemId: string; ticks: number } | null;
+}
+
+let seq = 0;
+
+export class TvPlay {
+  private jobs = new Map<string, TvJob>();
+  private starts = new Map<string, number[]>();
+  private controls = new Map<string, number[]>();
+  private watch: Watch | null = null;
+  private timer: NodeJS.Timeout | null = null;
+  /** Job promises, for tests. */
+  readonly running = new Map<string, Promise<void>>();
+
+  constructor(
+    public cfg: TvConfig,
+    private media: Media,
+    private f: Fetch = (...a) => fetch(...a),
+    private sleep: Sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
+    private now: () => number = Date.now,
+    /** Interval for the per-person resume watcher; 0 = only explicit tick(). */
+    private watchMs = 15_000,
+  ) {}
+
+  enabled(): boolean { return this.cfg.launcherUrl !== '' && this.cfg.launcherToken !== '' && this.media.jellyfinEnabled() && !this.media.sample; }
+
+  // ------------------------------------------------------- start a play ---
+
+  /** Rate limit: 6 starts per person per 10 minutes. */
+  private allowStart(user: string): boolean {
+    const t = this.now();
+    const xs = (this.starts.get(user) ?? []).filter((x) => t - x < 600_000);
+    if (xs.length >= 6) { this.starts.set(user, xs); return false; }
+    xs.push(t);
+    this.starts.set(user, xs);
+    return true;
+  }
+
+  /** 120 remote presses per person per minute: a stuck button, not a person. */
+  allowControl(user: string): boolean {
+    const t = this.now();
+    const xs = (this.controls.get(user) ?? []).filter((x) => t - x < 60_000);
+    if (xs.length >= 120) { this.controls.set(user, xs); return false; }
+    xs.push(t);
+    this.controls.set(user, xs);
+    return true;
+  }
+
+  job(user: string, id: string): TvJob | null {
+    const j = this.jobs.get(id);
+    return j && j.user === user ? j : null;
+  }
+
+  /** A running job, anyone's: one TV, one start at a time. */
+  private runningJob(): TvJob | null {
+    for (const j of this.jobs.values()) if (j.state === 'running') return j;
+    return null;
+  }
+
+  /**
+   * Start a job. Returns it at once; the work goes on in the background.
+   * Throws TvError for what is wrong before any step runs.
+   */
+  start(user: string, itemId: string, opts: { fromStart?: boolean } = {}): { job: TvJob; reused: boolean } {
+    if (!this.enabled()) throw new TvError('not_configured', 'Play on TV is not set up on this casa (CASA_TV_LAUNCHER_URL / CASA_TV_LAUNCHER_TOKEN).');
+    this.media.person(user); // unmapped person: MediaError 403, before anything
+    const busy = this.runningJob();
+    if (busy) {
+      if (busy.user === user) return { job: busy, reused: true };
+      throw new TvError('busy', `The TV is already being started by ${busy.user}.`);
+    }
+    if (!this.allowStart(user)) throw new TvError('busy', 'Too many Play on TV requests; wait a few minutes.');
+    this.prune();
+    const t = this.now();
+    const job: TvJob = {
+      id: `tv${t.toString(36)}${(++seq).toString(36)}`,
+      user, item_id: itemId, item_name: '', state: 'running', step: 'preparing',
+      message: 'Getting the TV box ready…', error: null, warnings: [], queued: 0, start_sec: 0, created: t, updated: t,
+    };
+    this.jobs.set(job.id, job);
+    const p = this.run(job, Boolean(opts.fromStart)).finally(() => this.running.delete(job.id));
+    this.running.set(job.id, p);
+    return { job, reused: false };
+  }
+
+  private prune(): void {
+    const t = this.now();
+    for (const [id, j] of this.jobs) if (j.state !== 'running' && t - j.updated > 3_600_000) this.jobs.delete(id);
+    while (this.jobs.size > 50) this.jobs.delete(this.jobs.keys().next().value!);
+  }
+
+  private set(job: TvJob, step: TvStep, message: string): void {
+    job.step = step; job.message = message; job.updated = this.now();
+  }
+
+  private async run(job: TvJob, fromStart: boolean): Promise<void> {
+    try {
+      // What to play, as THIS person: their resume point, their season.
+      const item = await this.media.itemDetail(job.user, job.item_id);
+      if (item.type !== 'Movie' && item.type !== 'Episode' && item.type !== 'Video') {
+        throw new TvError('not_found', `${item.name} is not something the TV can play directly (a ${item.type}); pick a movie or an episode.`);
+      }
+      job.item_name = item.type === 'Episode' && item.series_name ? `${item.series_name} · ${item.name}` : item.name;
+      let ids = [item.id];
+      if (item.type === 'Episode' && item.series_id) {
+        ids = playQueue(item, await this.media.episodes(job.user, item.series_id));
+      }
+      const ticks = startTicks(item.position_sec, fromStart);
+      job.queued = ids.length - 1;
+      job.start_sec = Math.round(ticks / TICKS);
+
+      // 1. prepare (decides busy before the TV is touched)
+      const prep = await this.prepare();
+
+      // 2. TV on + input (while Jellyfin starts on the box)
+      this.set(job, 'tv_on', 'Turning on the TV…');
+      await this.tvOn(job);
+
+      // 3. wait for the TV's Jellyfin
+      this.set(job, 'starting_jellyfin', prep === 'ready' ? 'Connecting to Jellyfin on the TV…' : 'Starting Jellyfin…');
+      const session = await this.waitForSession();
+
+      // 4. play
+      this.set(job, 'sending', `Sending to the ${this.cfg.name}…`);
+      await this.media.sessionPlay(session.Id, ids, ticks);
+      this.beginWatch(job.user, ids, session);
+      job.state = 'done';
+      this.set(job, 'playing', `Playing on ${this.cfg.name}`);
+    } catch (e) {
+      job.state = 'failed';
+      job.error = toTvError(e);
+      this.set(job, 'failed', job.error.reason);
+    }
+  }
+
+  private launcherHeaders(): Record<string, string> {
+    return { Authorization: `Bearer ${this.cfg.launcherToken}`, 'Content-Type': 'application/json' };
+  }
+
+  /** POST /v1/play/prepare. Returns 'ready' | 'starting'; throws TvError otherwise. */
+  async prepare(): Promise<'ready' | 'starting'> {
+    const body = await this.launcher('/v1/play/prepare');
+    return body.state === 'ready' ? 'ready' : 'starting';
+  }
+
+  private async launcher(path: string): Promise<Record<string, unknown>> {
+    let res: Response;
+    try {
+      res = await this.f(`${this.cfg.launcherUrl}${path}`, { method: 'POST', headers: this.launcherHeaders(), body: '{}', signal: AbortSignal.timeout(15_000) });
+    } catch (e) {
+      const err = e as Error & { cause?: { code?: string } };
+      const why = err.name === 'TimeoutError' ? 'no answer in 15s' : err.cause?.code ?? err.message;
+      throw new TvError('launcher_unreachable', `Couldn't reach the TV box (${why}). Is it switched on?`);
+    }
+    const text = await res.text().catch(() => '');
+    let body: Record<string, unknown> = {};
+    try { body = text ? JSON.parse(text) : {}; } catch { /* not JSON */ }
+    const said = String(body.reason ?? body.error ?? '').slice(0, 200);
+    if (res.status === 409) throw new TvError('busy', `The TV box is busy${said ? ` (${said})` : ' (a game is running)'}. Close it on the TV first.`);
+    if (res.status === 401 || res.status === 403) throw new TvError('launcher_refused', `The TV box refused casa's token (HTTP ${res.status}).`);
+    if (res.status === 404 && (said === '' || /^no route/i.test(said))) {
+      throw new TvError('endpoint_missing', `The TV box doesn't have the Play on TV endpoint yet (${path} answered 404).`);
+    }
+    if (!res.ok) throw new TvError('launcher_error', `The TV box couldn't start Jellyfin (HTTP ${res.status}${said ? `: ${said}` : ''}).`);
+    return body;
+  }
+
+  /** HA scripts, blocking: each verifies itself and errors visibly. */
+  private async tvOn(job: TvJob): Promise<void> {
+    if (this.cfg.haUrl === '' || this.cfg.haToken === '') {
+      job.warnings.push("casa can't switch the TV on (no Home Assistant configured): turn it on and pick HDMI 2 yourself.");
+      return;
+    }
+    if (this.cfg.haPowerScript) {
+      await this.haScript(this.cfg.haPowerScript, {}, 'tv_on_failed', "Couldn't turn on the TV");
+      if (this.cfg.inputDelayMs > 0) await this.sleep(this.cfg.inputDelayMs);
+    }
+    if (this.cfg.haInputScript) {
+      await this.haScript(this.cfg.haInputScript, { source: this.cfg.haInput }, 'tv_input_failed', `Couldn't switch the TV to ${this.cfg.haInput}`);
+    }
+  }
+
+  private async haScript(entity: string, data: Record<string, unknown>, code: TvErrorCode, what: string): Promise<void> {
+    const name = entity.replace(/^script\./, '');
+    let res: Response;
+    try {
+      res = await this.f(`${this.cfg.haUrl}/api/services/script/${encodeURIComponent(name)}`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${this.cfg.haToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify(data),
+        // the scripts wait for the TV themselves (up to ~35 s)
+        signal: AbortSignal.timeout(60_000),
+      });
+    } catch (e) {
+      const err = e as Error & { cause?: { code?: string } };
+      throw new TvError(code, `${what}: Home Assistant is unreachable (${err.name === 'TimeoutError' ? 'no answer in 60s' : err.cause?.code ?? err.message}).`);
+    }
+    if (!res.ok) {
+      const body = (await res.text().catch(() => '')).replace(/\s+/g, ' ').slice(0, 160);
+      throw new TvError(code, `${what}: Home Assistant answered HTTP ${res.status}${body ? ` (${body})` : ''}.`);
+    }
+  }
+
+  /** Poll /Sessions until the TV's controllable session appears. */
+  private async waitForSession(): Promise<JfSession> {
+    const until = this.now() + this.cfg.sessionTimeoutMs;
+    for (;;) {
+      const s = findTvSession(await this.media.sessions(), this.cfg.jellyfinDevice);
+      if (s) return s;
+      if (this.now() >= until) {
+        throw new TvError('no_session', `The TV isn't ready: Jellyfin didn't come up on it within ${Math.round(this.cfg.sessionTimeoutMs / 1000)} s. Open Jellyfin on the TV and try again.`);
+      }
+      await this.sleep(this.cfg.pollMs);
+    }
+  }
+
+  // ----------------------------------------------------- status, remote ---
+
+  async session(): Promise<JfSession | null> {
+    return findTvSession(await this.media.sessions(), this.cfg.jellyfinDevice);
+  }
+
+  async status(user: string): Promise<TvStatus> {
+    if (!this.enabled()) return { enabled: false, name: this.cfg.name, session: null, note: null };
+    const me = this.media.person(user).jellyfinUserId;
+    const s = await this.session();
+    const mine = !!s && norm(s.UserId) === me;
+    const np = s?.NowPlayingItem;
+    const ps = s?.PlayState ?? {};
+    return {
+      enabled: true,
+      name: this.cfg.name,
+      session: s ? {
+        now_playing: np ? {
+          id: np.Id, name: np.Name ?? '', series_name: np.SeriesName ?? null,
+          season: np.ParentIndexNumber ?? null, episode: np.IndexNumber ?? null,
+          runtime_sec: np.RunTimeTicks ? Math.round(np.RunTimeTicks / TICKS) : null,
+        } : null,
+        position_sec: ps.PositionTicks !== undefined ? Math.round(ps.PositionTicks / TICKS) : null,
+        paused: Boolean(ps.IsPaused),
+        muted: Boolean(ps.IsMuted),
+        volume: typeof ps.VolumeLevel === 'number' ? ps.VolumeLevel : null,
+        can_seek: ps.CanSeek !== false,
+        can_volume: (s.SupportedCommands ?? []).includes('VolumeUp'),
+        your_account: mine,
+      } : null,
+      note: s && !mine
+        ? `The TV is signed in to Jellyfin as ${s.UserName ?? 'another account'}, so what you watch there also shows in that account. casa saves your place in your own account when you stop.`
+        : null,
+    };
+  }
+
+  /** One remote press. Throws TvError('no_session') when Jellyfin is not open on the TV. */
+  async control(user: string, action: TvAction, seconds?: number): Promise<void> {
+    this.media.person(user);
+    const s = await this.session();
+    if (!s) throw new TvError('no_session', "Nothing is open on the TV: Jellyfin isn't running there.");
+    switch (action) {
+      case 'playpause': return this.media.sessionPlaystate(s.Id, 'PlayPause');
+      case 'pause': return this.media.sessionPlaystate(s.Id, 'Pause');
+      case 'unpause': return this.media.sessionPlaystate(s.Id, 'Unpause');
+      case 'next': return this.media.sessionPlaystate(s.Id, 'NextTrack');
+      case 'previous': return this.media.sessionPlaystate(s.Id, 'PreviousTrack');
+      case 'seek': {
+        const pos = s.PlayState?.PositionTicks;
+        if (pos === undefined || !s.NowPlayingItem) throw new TvError('no_session', 'Nothing is playing on the TV.');
+        const max = s.NowPlayingItem.RunTimeTicks ?? Number.MAX_SAFE_INTEGER;
+        const to = Math.min(Math.max(0, pos + Math.round((seconds ?? 0) * TICKS)), max);
+        return this.media.sessionPlaystate(s.Id, 'Seek', to);
+      }
+      case 'stop':
+        this.observe(s);
+        await this.media.sessionPlaystate(s.Id, 'Stop');
+        await this.flushWatch();
+        return;
+      case 'volume_up': return this.media.sessionCommand(s.Id, 'VolumeUp');
+      case 'volume_down': return this.media.sessionCommand(s.Id, 'VolumeDown');
+      case 'mute': return this.media.sessionCommand(s.Id, 'ToggleMute');
+    }
+  }
+
+  /** Done watching: stop playback (saving the person's place), then close Jellyfin on the box. */
+  async home(user: string): Promise<{ stopped: boolean }> {
+    this.media.person(user);
+    if (!this.enabled()) throw new TvError('not_configured', 'Play on TV is not set up on this casa.');
+    let stopped = false;
+    const s = await this.session().catch(() => null);
+    if (s?.NowPlayingItem) {
+      this.observe(s);
+      await this.media.sessionPlaystate(s.Id, 'Stop');
+      stopped = true;
+    }
+    await this.flushWatch();
+    await this.launcher('/v1/home');
+    return { stopped };
+  }
+
+  // ------------------------------------------- per-person resume watcher ---
+
+  private beginWatch(user: string, ids: string[], s: JfSession): void {
+    this.stopTimer();
+    // The TV signed in as this very person: Jellyfin keeps their place itself.
+    if (norm(s.UserId) === this.media.person(user).jellyfinUserId) { this.watch = null; return; }
+    this.watch = { user, ids: new Set(ids), last: null };
+    if (this.watchMs > 0) {
+      this.timer = setInterval(() => { void this.tick().catch(() => {}); }, this.watchMs);
+      this.timer.unref?.();
+    }
+  }
+
+  private stopTimer(): void {
+    if (this.timer) clearInterval(this.timer);
+    this.timer = null;
+  }
+
+  /** Who is being watched for (tests, status). */
+  watching(): { user: string; items: number; last: { itemId: string; ticks: number } | null } | null {
+    return this.watch ? { user: this.watch.user, items: this.watch.ids.size, last: this.watch.last } : null;
+  }
+
+  /** Record what the TV is playing; an episode that moved on is written as watched. */
+  private observe(s: JfSession | null): 'playing' | 'gone' {
+    const w = this.watch;
+    if (!w) return 'gone';
+    const np = s?.NowPlayingItem;
+    if (!np || !w.ids.has(np.Id)) return 'gone';
+    if (w.last && w.last.itemId !== np.Id) {
+      const prev = w.last.itemId;
+      void this.media.writeResume(w.user, prev, 0, true).catch((e) => console.warn(`casa: tv resume write for ${w.user} failed: ${(e as Error).message}`));
+    }
+    w.last = { itemId: np.Id, ticks: s!.PlayState?.PositionTicks ?? w.last?.ticks ?? 0 };
+    return 'playing';
+  }
+
+  /** Write the last seen position into the person's own account and stop watching. */
+  private async flushWatch(): Promise<void> {
+    const w = this.watch;
+    this.watch = null;
+    this.stopTimer();
+    if (w?.last) await this.media.writeResume(w.user, w.last.itemId, w.last.ticks / TICKS);
+  }
+
+  /** One watcher pass (the timer calls it; tests call it directly). */
+  async tick(): Promise<void> {
+    if (!this.watch) return;
+    let s: JfSession | null;
+    try { s = await this.session(); } catch { return; } // Jellyfin blip: try again next tick
+    if (this.observe(s) === 'gone') await this.flushWatch();
+  }
+
+  close(): void { this.stopTimer(); }
+}
+
+const norm = (id: string | undefined) => (id ?? '').replace(/-/g, '').toLowerCase();
+
+export function toTvError(e: unknown): { code: TvErrorCode; reason: string } {
+  if (e instanceof TvError) return { code: e.code, reason: e.reason };
+  if (e instanceof MediaError) {
+    if (e.code === 'no_media_user') return { code: 'no_media_user', reason: e.reason };
+    if (e.code === 'not_found') return { code: 'not_found', reason: 'Jellyfin has no such item.' };
+    return { code: 'jellyfin_error', reason: e.reason };
+  }
+  return { code: 'jellyfin_error', reason: (e as Error).message };
+}

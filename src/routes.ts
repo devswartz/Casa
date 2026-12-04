@@ -31,6 +31,7 @@ import { onLan } from './net.js';
 import * as agentLogin from './agentlogin.js';
 import { Media, mediaConfigFromEnv } from './movies.js';
 import { registerMoviesRoutes } from './movies-routes.js';
+import { TvPlay, tvConfigFromEnv } from './tv-play.js';
 import { Books, booksConfigFromEnv } from './books.js';
 import { registerBooksRoutes } from './books-routes.js';
 import { badgeOf, type Fun } from './fun.js';
@@ -47,6 +48,7 @@ export interface Deps {
   creds: DeviceCreds;
   /** Movies & TV. Built from the environment when not handed one (tests do). */
   media?: Media;
+  tv?: TvPlay;
   /** Audiobooks. Built from the environment when not handed one (tests do). */
   books?: Books;
   /** Map icons. Absent (older tests): every row is served with no icon. */
@@ -444,7 +446,10 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
     media: deps.media ?? new Media(mediaConfigFromEnv()),
     books: deps.books ?? new Books(booksConfigFromEnv()),
   }));
-  registerMoviesRoutes(app, { media: mb.media, audit, gate, signingSecret: mb.secret });
+  // Play on TV only with the real library (the demo never reaches a TV).
+  const tv = deps.tv ?? (mb.demo ? undefined : new TvPlay(tvConfigFromEnv(), mb.media));
+  if (tv) app.addHook('onClose', async () => tv.close());
+  registerMoviesRoutes(app, { media: mb.media, audit, gate, signingSecret: mb.secret, tv });
   registerBooksRoutes(app, { books: mb.books, audit, gate, signingSecret: mb.secret });
   if (mb.media instanceof DemoMedia) {
     registerMediaDemoRoutes(app, mb.media, mb.secret);

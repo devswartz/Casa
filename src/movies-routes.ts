@@ -12,6 +12,7 @@ import { verify } from './sign.js';
 import { proxyBytes } from './upstreams.js';
 import { onLan } from './net.js';
 import { IMAGE_TYPES, IMAGE_WIDTHS, Media, MediaError, type PlayRequest, type ProgressReport } from './movies.js';
+import { TV_ACTIONS, TvError, toTvError, type TvAction, type TvPlay } from './tv-play.js';
 
 export interface MoviesDeps {
   media: Media;
@@ -19,6 +20,8 @@ export interface MoviesDeps {
   /** routes.ts's surface gate: replies 404/403 itself and returns null. */
   gate: (req: any, reply: any, surface: string) => Principal | null;
   signingSecret: string;
+  /** Play on TV (src/tv-play.ts). Absent = the routes answer not_configured. */
+  tv?: TvPlay;
 }
 
 const P = '/api/v1/movies';
@@ -227,6 +230,86 @@ export function registerMoviesRoutes(app: FastifyInstance, deps: MoviesDeps): vo
   report('playing');
   report('progress');
   report('stopped');
+
+  // ---------------------------------------------------------- play on TV ---
+  // src/tv-play.ts. Same `media` gate as everything else here (Vida's role has
+  // it; guests do not), plus a mapped Jellyfin person: a guest is never mapped.
+  const tvErr = (reply: FastifyReply, e: unknown) => {
+    const t = toTvError(e);
+    const status = t.code === 'not_configured' ? 503 : t.code === 'no_media_user' ? 403 : t.code === 'busy' ? 409
+      : t.code === 'no_session' ? 409 : t.code === 'not_found' ? 404 : 502;
+    return reply.code(status).send({ error: t.code, service: 'tv', reason: t.reason });
+  };
+  const tvGate = (req: any, reply: any): Principal | null => {
+    const p = gate(req, reply, 'media');
+    if (!p) return null;
+    if (p.role === 'guest') { reply.code(403).send({ error: 'forbidden', service: 'tv', reason: 'guests cannot use the TV' }); return null; }
+    return p;
+  };
+  const tvAudit = (p: Principal, method: string, target: string, params: Record<string, unknown>, ok: boolean, reason?: string) =>
+    audit.log({ user: p.user, role: p.role, device: p.device, source: 'ui', method, target, params, decision: ok ? 'allow' : 'deny', ...(reason ? { reason } : {}) });
+
+  app.get(`${P}/tv`, async (req, reply) => {
+    const p = tvGate(req, reply);
+    if (!p) return;
+    if (!deps.tv) return { enabled: false, name: 'TV', session: null, note: null };
+    try { return await deps.tv.status(p.user); } catch (e) { return tvErr(reply, e); }
+  });
+
+  app.post<{ Body: { item_id?: string; from_start?: boolean } }>(`${P}/tv/play`, async (req, reply) => {
+    const p = tvGate(req, reply);
+    if (!p) return;
+    const item = String(req.body?.item_id ?? '');
+    if (!ID.test(item)) return badId(reply);
+    if (!deps.tv) return tvErr(reply, new TvError('not_configured', 'Play on TV is not set up on this casa.'));
+    try {
+      const { job, reused } = deps.tv.start(p.user, item, { fromStart: req.body?.from_start === true });
+      if (!reused) tvAudit(p, `POST ${P}/tv/play`, item, { from_start: req.body?.from_start === true, job: job.id }, true);
+      return reply.code(202).send(job);
+    } catch (e) {
+      tvAudit(p, `POST ${P}/tv/play`, item, { refused: toTvError(e).code }, false, toTvError(e).reason);
+      return tvErr(reply, e);
+    }
+  });
+
+  app.get<{ Params: { id: string } }>(`${P}/tv/jobs/:id`, async (req, reply) => {
+    const p = tvGate(req, reply);
+    if (!p) return;
+    const j = deps.tv?.job(p.user, String(req.params.id));
+    if (!j) return reply.code(404).send({ error: 'not_found', service: 'tv', reason: 'no such Play on TV job' });
+    return j;
+  });
+
+  app.post<{ Body: { action?: string; seconds?: number } }>(`${P}/tv/control`, async (req, reply) => {
+    const p = tvGate(req, reply);
+    if (!p) return;
+    const action = String(req.body?.action ?? '') as TvAction;
+    const seconds = Number(req.body?.seconds ?? 0);
+    if (!TV_ACTIONS.includes(action) || (action === 'seek' && (!Number.isFinite(seconds) || seconds === 0 || Math.abs(seconds) > 3600))) {
+      return reply.code(400).send({ error: 'bad_request', service: 'casa', reason: `action is one of ${TV_ACTIONS.join(', ')}; seek needs seconds (±3600)` });
+    }
+    if (!deps.tv?.enabled()) return tvErr(reply, new TvError('not_configured', 'Play on TV is not set up on this casa.'));
+    if (!deps.tv.allowControl(p.user)) return reply.code(429).send({ error: 'rate_limited', service: 'tv', reason: 'too many remote presses; slow down' });
+    try {
+      await deps.tv.control(p.user, action, seconds);
+      if (action === 'stop') tvAudit(p, `POST ${P}/tv/control`, 'stop', {}, true);
+      return { ok: true, action };
+    } catch (e) { return tvErr(reply, e); }
+  });
+
+  app.post(`${P}/tv/home`, async (req, reply) => {
+    const p = tvGate(req, reply);
+    if (!p) return;
+    if (!deps.tv) return tvErr(reply, new TvError('not_configured', 'Play on TV is not set up on this casa.'));
+    try {
+      const r = await deps.tv.home(p.user);
+      tvAudit(p, `POST ${P}/tv/home`, 'tv', r, true);
+      return { ok: true, ...r };
+    } catch (e) {
+      tvAudit(p, `POST ${P}/tv/home`, 'tv', { error: toTvError(e).code }, false, toTvError(e).reason);
+      return tvErr(reply, e);
+    }
+  });
 
   // ------------------------------------------------------------ discover ---
   app.get<{ Querystring: { kind?: string; page?: string } }>(`${P}/discover`, async (req, reply) => {

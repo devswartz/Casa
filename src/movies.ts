@@ -191,6 +191,16 @@ export interface JfItem {
   People?: Array<{ Name: string; Role?: string; Type: string }>;
 }
 
+/** The parts of a Jellyfin SessionInfoDto that Play on TV reads. */
+export interface JfSession {
+  Id: string; DeviceName?: string; DeviceId?: string; Client?: string;
+  UserId?: string; UserName?: string;
+  SupportsRemoteControl?: boolean; SupportedCommands?: string[]; PlayableMediaTypes?: string[];
+  NowPlayingItem?: { Id: string; Name?: string; Type?: string; SeriesName?: string; ParentIndexNumber?: number; IndexNumber?: number; RunTimeTicks?: number };
+  PlayState?: { PositionTicks?: number; IsPaused?: boolean; IsMuted?: boolean; VolumeLevel?: number; CanSeek?: boolean };
+  LastActivityDate?: string;
+}
+
 export interface JfStream {
   Index: number; Type: 'Video' | 'Audio' | 'Subtitle' | string; Codec?: string;
   Language?: string; Title?: string; DisplayTitle?: string;
@@ -924,6 +934,49 @@ export class Media {
       this.runtimes.delete(r.play_session_id);
     }
     return reportResult(mode);
+  }
+
+  // ---- remote control of another Jellyfin client (Play on TV, src/tv-play.ts) ----
+  //
+  // These act with casa's SERVER credential: listing and driving other clients'
+  // sessions is an administrator's job, and the TV's session belongs to whoever
+  // is signed in on the TV, not to the casa person pressing the button.
+
+  /** Every live session Jellyfin knows. */
+  async sessions(): Promise<JfSession[]> {
+    return (await this.jf<JfSession[]>(null, '/Sessions')) ?? [];
+  }
+
+  /** PlayNow on a remote session; extra ids are queued after the first. */
+  async sessionPlay(sessionId: string, itemIds: string[], startTicks: number): Promise<void> {
+    const q = new URLSearchParams({ playCommand: 'PlayNow', itemIds: itemIds.join(',') });
+    if (startTicks > 0) q.set('startPositionTicks', String(Math.round(startTicks)));
+    await this.jf(null, `/Sessions/${encodeURIComponent(sessionId)}/Playing?${q}`, { method: 'POST' }, false);
+  }
+
+  /** Pause, Unpause, PlayPause, Stop, Seek (absolute ticks), NextTrack, PreviousTrack. */
+  async sessionPlaystate(sessionId: string, command: string, seekTicks?: number): Promise<void> {
+    const q = seekTicks !== undefined ? `?seekPositionTicks=${Math.max(0, Math.round(seekTicks))}` : '';
+    await this.jf(null, `/Sessions/${encodeURIComponent(sessionId)}/Playing/${encodeURIComponent(command)}${q}`, { method: 'POST' }, false);
+  }
+
+  /** A general command: VolumeUp, VolumeDown, ToggleMute. */
+  async sessionCommand(sessionId: string, command: string): Promise<void> {
+    await this.jf(null, `/Sessions/${encodeURIComponent(sessionId)}/Command/${encodeURIComponent(command)}`, { method: 'POST' }, false);
+  }
+
+  /**
+   * Write a resume point (or "watched") into THIS person's own Jellyfin user,
+   * for playback that happened under someone else's session (the TV's).
+   * Same thresholds as Jellyfin's: under 5% leaves the old point alone.
+   */
+  async writeResume(user: string, itemId: string, positionSec: number, played = false): Promise<void> {
+    const w = played ? { PlaybackPositionTicks: 0, Played: true } : resumeWrite(positionSec, await this.runtimeOf(user, itemId));
+    if (!w) return;
+    await this.jf(user, `/UserItems/${encodeURIComponent(itemId)}/UserData?userId=${this.uid(user)}`, {
+      method: 'POST',
+      body: JSON.stringify({ ...w, LastPlayedDate: new Date().toISOString() }),
+    });
   }
 
   // ---- Jellyseerr ----
