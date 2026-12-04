@@ -44,6 +44,7 @@ import { svg } from './icons.js?v=43';
 import { PLACE_KINDS, placeGlyph } from './places.js?v=43';
 import { badgeGlyph, burst, cheersDue, funCardHtml, loadSeen, moodBadgeHtml, moodOf, saveSeen, statusBubbleHtml, statusChipHtml, toastText } from './fun-view.js?v=43';
 import { esc, statsHtml } from './parts.js?v=43';
+import { createMessages } from './map-messages.js?v=43';
 import { fmtShortDistance, fmtSpeed } from './units.js?v=43';
 /* The line itself: loose readings dropped, split at silences, thinned and
    curved. Pure arithmetic, kept in its own module so it is testable alone. */
@@ -1660,6 +1661,9 @@ export function createMapTab(deps) {
   // rather than a role, so there is nothing here to keep in step with it.
   const canEdit = () => !!me();
 
+  /* Notes between people ("Thinking of you"): web/assets/map-messages.js. */
+  const msgs = createMessages({ api, apiJson, banner, paint: () => paint(), people: () => st.people });
+
   /**
    * Which row is the signed-in person.
    *
@@ -1919,7 +1923,9 @@ export function createMapTab(deps) {
          behind "Whole day" so the card stays short and the route gets the
          phone. */
       onTrip = tripNav(rows, st.trip).at >= 0;
-      scroll.innerHTML = (onTrip ? '' : funCardHtml(sel) + personActsHtml(sel, v, moving)) + dayHtml(v);
+      msgs.beforePaint(scroll);
+      scroll.innerHTML = (onTrip ? '' : msgs.html(sel) + funCardHtml(sel) + personActsHtml(sel, v, moving)) + dayHtml(v);
+      msgs.afterPaint(scroll);
     } else if (st.err) {
       scroll.innerHTML = `<p class="empty">${esc(st.err)}</p>`;
     } else if (!st.people) {
@@ -2990,6 +2996,7 @@ export function createMapTab(deps) {
       // The sheets' own taps, before anything underneath them.
       if (ev.target.closest('[data-map-cancel]')) { closeSheets(); return; }
       if (iconClick(ev)) return;
+      if (msgs.click(ev)) return;
       if (ev.target.closest('[data-map-save]')) { save(); return; }
       if (ev.target.closest('[data-map-del]')) { askDelete(); return; }
       const ic = ev.target.closest('[data-map-icon]');
@@ -3102,7 +3109,10 @@ export function createMapTab(deps) {
 
     /* The day's name is a native date input. `change` fires once the wheel
        settles on iOS, and on every pick elsewhere. */
+    el.addEventListener('submit', (ev) => { msgs.submit(ev); });
+    el.addEventListener('pointerup', (ev) => { if (st.key) msgs.pointerUp(ev, st.key); });
     el.addEventListener('input', (ev) => {
+      if (msgs.input(ev)) return;
       if (ev.target.id === 'mi-q' && st.iconEdit) { st.iconEdit.q = ev.target.value; refilter(true); }
     });
 
@@ -3223,7 +3233,7 @@ export function createMapTab(deps) {
 
   return {
     /** Called by show_() whenever the route lands on this tab. */
-    show(key) {
+    show(key, route) {
       const k = key || null;
       if (st.key !== k) {
         st.key = k;
@@ -3236,6 +3246,7 @@ export function createMapTab(deps) {
         if (st.edit || st.sheet) closeSheets();
       }
       mount();
+      msgs.show(k, route);
       /* Immediately, before the first fetch returns: an age frozen at "12 min
          ago" while twenty minutes pass is the lie this tab exists to prevent,
          so the first thing that happens is a re-stamp of `now`. */

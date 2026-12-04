@@ -24,6 +24,8 @@ import { Maint, type MaintMode, parseEventTokens } from './maint.js';
 import { EVENTS_PATH, registerMaintRoutes } from './maint-routes.js';
 import { parseRecipients } from './maint-kinds.js';
 import { registerPlaceAlertRoutes } from './place-alerts-routes.js';
+import { Messages } from './messages.js';
+import { registerMessageRoutes } from './messages-routes.js';
 import { PersonIcons } from './person-icons.js';
 import { Avatars } from './avatars.js';
 import { ClaudeHub, ClaudeStore, authenticateRunner, claudeAvailableFor, parseRunners, parseWake } from './claude.js';
@@ -826,6 +828,23 @@ registerPlaceAlertRoutes(app, {
   alerts: placeAlerts, people, audit,
   surfaceAllowed: (role) => canSurface(policy, role, 'people').allow,
   devicesFor: (user) => push.devicesFor(user).length,
+});
+/* Notes between people on the Map: "thinking of you", a chosen heart, a short
+   text or a check-in request, pushed to every device the recipient has. See
+   src/messages.ts. Both ends must be people who can see each other. */
+const messages = new Messages({
+  dataDir: env.dataDir,
+  people,
+  roleOf: (user) => users.find((u) => u.user === user)?.role ?? null,
+  surfaceAllowed: (role) => canSurface(policy, role, 'people').allow,
+  push,
+  log: (m) => app.log.info(m),
+});
+registerMessageRoutes(app, {
+  messages, audit,
+  surfaceAllowed: (role) => canSurface(policy, role, 'people').allow,
+  logAllowed: (role) => canSurface(policy, role, 'audit').allow,
+  nameOf: (key) => people.list().find((c) => c.key === key)?.name ?? null,
 });
 registerDriveSummaryRoutes(app, {
   drives: driveSummaries, people, audit,

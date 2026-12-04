@@ -3669,7 +3669,7 @@ function show_(route, push = true) {
   // Map → Fun (status, streaks, week in review): web/assets/fun-view.js wires itself.
   else if (panel === 'fun') mountFun($('view-fun'), { api, apiJson, back: () => show_('map'), current: () => String(S.route).startsWith('map/fun'), focus: () => S.route });
   else if (panel === 'history') HISTORY.show(route);
-  else if (view === 'map') MAP.show(sub || null);
+  else if (view === 'map') MAP.show(sub || null, route);
   else if (view === 'claude') renderClaude(route);
   if (view !== 'claude') { closeSheets(); document.body.classList.remove('csess'); if (CL.follow) { CL.follow.stop(); CL.follow = null; } if (CL.sid || CL.route) { CL.sid = null; CL.route = null; claudeFocus(); } nativeComposerSync(); }
   if (view !== 'cameras') { clearInterval(CAM.timer); closePlayer(); closeLive(); }
