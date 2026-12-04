@@ -32,6 +32,8 @@ import * as agentLogin from './agentlogin.js';
 import { Media, mediaConfigFromEnv } from './movies.js';
 import { registerMoviesRoutes } from './movies-routes.js';
 import { TvPlay, tvConfigFromEnv } from './tv-play.js';
+import { TvControl, tvControlConfigFromEnv } from './tv-control.js';
+import { registerTvRoutes } from './tv-routes.js';
 import { Books, booksConfigFromEnv } from './books.js';
 import { registerBooksRoutes } from './books-routes.js';
 import { badgeOf, type Fun } from './fun.js';
@@ -51,6 +53,8 @@ export interface Deps {
   /** Movies & TV. Built from the environment when not handed one (tests do). */
   media?: Media;
   tv?: TvPlay;
+  /** TV remote (src/tv-control.ts). Built from the environment when not handed one (tests do). */
+  tvControl?: TvControl;
   /** Audiobooks. Built from the environment when not handed one (tests do). */
   books?: Books;
   /** Map icons. Absent (older tests): every row is served with no icon. */
@@ -463,6 +467,8 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
   const tv = deps.tv ?? (mb.demo ? undefined : new TvPlay(tvConfigFromEnv(), mb.media));
   if (tv) app.addHook('onClose', async () => tv.close());
   registerMoviesRoutes(app, { media: mb.media, audit, gate, signingSecret: mb.secret, tv });
+  // The TV remote (More -> TV); the demo gets an unconfigured one, which says so.
+  registerTvRoutes(app, { tv: deps.tvControl ?? new TvControl(tvControlConfigFromEnv(mb.demo ? {} : process.env)), audit, gate });
   registerBooksRoutes(app, { books: mb.books, audit, gate, signingSecret: mb.secret });
   if (mb.media instanceof DemoMedia) {
     registerMediaDemoRoutes(app, mb.media, mb.secret);
