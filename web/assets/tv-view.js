@@ -16,8 +16,8 @@
  * Holding an arrow repeats it, ONE request at a time (the next goes out when
  * the last came back, never a storm), and stops the moment a finger lifts.
  */
-import { esc } from './parts.js?v=52';
-import { svg } from './icons.js?v=52';
+import { esc } from './parts.js?v=53';
+import { svg } from './icons.js?v=53';
 
 const POLL_MS = 1500;
 const STATUS_MS = 10_000;
