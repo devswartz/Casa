@@ -68,8 +68,16 @@ $Config = (Resolve-Path -LiteralPath $Config).Path
 if (-not $Node) { $Node = (Get-Command node.exe -ErrorAction Stop).Source }
 if (-not (Test-Path -LiteralPath $Node)) { throw "node not found: $Node" }
 
-$argList = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -Config "{1}" -Node "{2}"' -f $Supervisor, $Config, $Node
-$action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $argList -WorkingDirectory $RunnerDir
+# powershell runs inside `conhost.exe --headless`: a console of its own with no
+# window. Started plainly, Windows 11 hands a new console to the default
+# terminal (Windows Terminal unless set otherwise), and the hidden supervisor
+# became a tab in whatever Terminal window was open; closing that window killed
+# it with 0xC000013A (Work PC, 2026-12-03 14:43 and 2026-12-04 07:01). A console
+# that conhost hosts itself is never handed to Windows Terminal.
+$conhost = Join-Path $env:SystemRoot 'System32\conhost.exe'
+if (-not (Test-Path -LiteralPath $conhost)) { throw "conhost not found: $conhost" }
+$argList = '--headless powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -Config "{1}" -Node "{2}"' -f $Supervisor, $Config, $Node
+$action = New-ScheduledTaskAction -Execute $conhost -Argument $argList -WorkingDirectory $RunnerDir
 # Two triggers. AtLogOn starts the supervisor at logon. The repeating one launches
 # it every 5 minutes: RestartCount/RestartInterval only cover a task that FAILS,
 # not one whose powershell was killed from outside (LastTaskResult 0xC000013A,

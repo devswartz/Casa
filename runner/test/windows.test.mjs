@@ -38,6 +38,11 @@ test('windows: the task is hidden, at logon, the user\'s own rights (never SYSTE
   assert.match(inst, /-RestartCount 999 -RestartInterval/);
   assert.match(inst, /-Hidden\b/);
   assert.match(inst, /-WindowStyle Hidden/);
+  // Its own headless console: a plain powershell is handed to Windows Terminal,
+  // and closing that Terminal window killed the supervisor (Work PC 2026-12-04).
+  assert.match(inst, /System32\\conhost\.exe/);
+  assert.match(inst, /'--headless powershell\.exe /);
+  assert.match(inst, /-Execute \$conhost /);
   assert.match(inst, /-MultipleInstances IgnoreNew/);
   assert.match(inst, /IsSystem/);
   assert.doesNotMatch(inst, /-UserId ['"]?(NT AUTHORITY\\)?SYSTEM/i);

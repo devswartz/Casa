@@ -137,8 +137,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File C:\casa-runner\runner\window
 ```
 
 `install-task.ps1` (re)registers the task `casa-runner-supervisor`: at logon,
-hidden (`-WindowStyle Hidden`, so a console may flash for an instant at
-logon), **Devon's own rights** (Interactive, Limited, never SYSTEM, so `R:`
+hidden (`conhost.exe --headless powershell.exe -WindowStyle Hidden …`, see
+"Never in Windows Terminal" below), **Devon's own rights** (Interactive, Limited, never SYSTEM, so `R:`
 and his credentials work), no execution time limit (`PT0S`), restarted by Task
 Scheduler if the supervisor itself dies (999 times, every minute), one
 instance. Running it again replaces the task.
@@ -153,6 +153,16 @@ launches do nothing (`MultipleInstances IgnoreNew`, plus the supervisor's mutex)
 This only restarts our own runner; it does not hide from or get around
 endpoint security. If a PC's security keeps killing the runner, that is a block
 to report, not something to work around.
+
+**Never in Windows Terminal.** Windows 11 hands every new console to the
+default terminal app, which is Windows Terminal unless set otherwise, even for
+a hidden `powershell.exe` that Task Scheduler starts. The supervisor then ran
+as a tab in whatever Terminal window was open, and closing that window killed
+it and the runner (`0xC000013A`, with no `[runner] stopping` line: Work PC
+2026-12-03 14:43 and 2026-12-04 07:01). The task therefore starts
+`conhost.exe --headless powershell.exe …`: conhost hosts that console itself,
+with no window, and never hands it to Windows Terminal. A PC registered before
+this change needs `install-task.ps1` run again.
 
 **Nothing changes on a PC until Devon re-runs the installer on it** (homepc and
 the Work PC), as himself, not elevated:
