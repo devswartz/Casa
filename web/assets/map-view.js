@@ -46,6 +46,7 @@ import { PLACE_KINDS, placeGlyph } from './places.js?v=44';
 import { badgeGlyph, burst, cheersDue, funCardHtml, loadSeen, moodBadgeHtml, moodOf, saveSeen, statusBubbleHtml, statusChipHtml, toastText } from './fun-view.js?v=44';
 import { esc, statsHtml } from './parts.js?v=44';
 import { createMessages } from './map-messages.js?v=44';
+import { createFind } from './pet-find.js?v=44';
 import { fmtShortDistance, fmtSpeed } from './units.js?v=44';
 /* The line itself: loose readings dropped, split at silences, thinned and
    curved. Pure arithmetic, kept in its own module so it is testable alone. */
@@ -1654,6 +1655,8 @@ export function createMapTab(deps) {
 
   /* Notes between people ("Thinking of you"): web/assets/map-messages.js. */
   const msgs = createMessages({ api, apiJson, banner, paint: () => paint(), people: () => st.people });
+  /* Find Miley now (live tracking, buzzer, light): web/assets/pet-find.js. */
+  const find = createFind({ api, apiJson, paint: () => paint() });
 
   /**
    * Which row is the signed-in person.
@@ -1923,7 +1926,7 @@ export function createMapTab(deps) {
          phone. */
       onTrip = tripNav(rows, st.trip).at >= 0;
       msgs.beforePaint(scroll);
-      scroll.innerHTML = (onTrip ? '' : msgs.html(sel) + funCardHtml(sel) + personActsHtml(sel, v, moving)) + dayHtml(v);
+      scroll.innerHTML = (onTrip ? '' : msgs.html(sel) + find.html(sel) + funCardHtml(sel) + personActsHtml(sel, v, moving)) + dayHtml(v);
       msgs.afterPaint(scroll);
     } else if (st.err) {
       scroll.innerHTML = `<p class="empty">${esc(st.err)}</p>`;
@@ -2047,6 +2050,7 @@ export function createMapTab(deps) {
       /* Street names over satellite only when zoomed right in (map-tiles.js). */
       st.satLabels = attachLabels(L, st.map, () => st.base);
       wireMap(L);
+      find.setMap(L, st.map);
     }
     paintBase();
     /* The stage is `position:absolute; inset:0` inside a `.view` that is
@@ -2909,6 +2913,7 @@ export function createMapTab(deps) {
       if (ev.target.closest('[data-map-cancel]')) { closeSheets(); return; }
       if (lookClick(ev)) return;
       if (msgs.click(ev)) return;
+      if (find.click(ev)) return;
       if (ev.target.closest('[data-map-save]')) { save(); return; }
       if (ev.target.closest('[data-map-del]')) { askDelete(); return; }
       const ic = ev.target.closest('[data-map-icon]');

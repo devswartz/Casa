@@ -20,6 +20,7 @@ export const OPT_LABEL = {
   not_left: (v) => (v[0] === 't' ? `after ${clock(v.slice(1))}` : `after ${v.slice(1)} h there`),
   new_place: (v) => `not visited in ${v} days`,
   quiet: (v) => (v === '60' ? 'quiet 1 hour' : `quiet ${Number(v) / 60} hours`),
+  low_batt: (v) => `at ${v}% or less`,
 };
 
 export function smartHtml(d, note = null) {
@@ -47,6 +48,9 @@ export function smartHtml(d, note = null) {
       <div class="pa-row sa-row">${box(k, 'new_place', null, 'Somewhere new')}${select(k, 'new_place', '')}</div>
       <div class="pa-row sa-row">${box(k, 'quiet', null, 'Phone gone quiet')}${select(k, 'quiet', '')}</div>
       <div class="pa-row sa-row">${box(k, 'late', null, `Not at ${esc(homeName)} by`)}<label class="sa-opt"><span></span><input type="time" data-sopt="late" data-sa="${esc(k)}" value="${esc(optOf(k, 'late') || '22:00')}" aria-label="Not home by"></label></div>
+      <div class="pa-row sa-row">${box(k, 'low_batt', null, p.pet ? 'Collar battery low' : 'Battery low')}${select(k, 'low_batt', '')}</div>
+      ${p.pet ? `<div class="pa-row sa-row">${box(k, 'pet_left', null, `Left ${esc(homeName)}`)}</div>
+      <div class="pa-row sa-row">${box(k, 'pet_alone_out', null, `Left ${esc(homeName)} without Devon or Vida`)}</div>` : ''}
     </section>`;
   };
   const others = (d.people || []).filter((p) => !p.self);
@@ -61,7 +65,8 @@ export function smartHtml(d, note = null) {
       <p class="usrc"><b>Soon</b> is a rough estimate from distance and recent speed, sent once per trip, only while they are clearly driving toward the place.
       <b>Hasn’t left</b> is sent once a day (or once a stay). <b>Somewhere new</b> means stopped 15+ minutes somewhere not visited in the chosen days, and names only the nearest saved place.
       <b>Phone gone quiet</b> means no location update while they were on the move or away from a saved place; you hear again when it is back.
-      <b>Not home by</b> is sent once that evening.</p>
+      <b>Not home by</b> is sent once that evening. <b>Battery low</b> is sent once per discharge cycle, on a fresh reading and only when not charging; if it comes during quiet hours you hear when they end.
+      <b>Left Home</b> and <b>without Devon or Vida</b> (Miley only) need a fresh collar and, for the second, fresh phones: if either is old you hear “can’t tell” rather than a guess.</p>
       <p class="usrc">Nothing is sent from old or fuzzy location data, or while someone has paused sharing. Quiet hours from Place alerts apply${q ? ` (${esc(q.start)} to ${esc(q.end)})` : ' (off now)'}.</p>
     </section>`;
 }

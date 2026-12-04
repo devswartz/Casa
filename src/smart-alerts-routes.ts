@@ -35,7 +35,7 @@ export function registerSmartAlertRoutes(app: FastifyInstance, deps: {
       mode: smart.mode,
       devices: deps.devicesFor(p.user),
       me: p.user,
-      people: persons.map((c) => ({ key: c.key, name: c.name, self: c.key === p.user })),
+      people: persons.map((c) => ({ key: c.key, name: c.name, self: c.key === p.user, pet: !(c as { ha_person?: string | null }).ha_person })),
       places: places.map((q) => ({ id: q.id, name: q.name })),
       home: homeOf(places)?.id ?? null,
       // A switch for somebody no longer visible, or a deleted place, is kept (it does nothing) but not shown.

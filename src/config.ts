@@ -327,6 +327,15 @@ export const env = {
    * An unrecognised value is `off`, not `live`: a typo must not start sending,
    * and the mode is printed in /api/v1/health so the difference is visible.
    */
+  /**
+   * "Find Miley" (src/pet-find.ts): the Home Assistant Tractive entities casa may
+   * switch. All three live in /opt/casa/.env only. Unset = that button reports
+   * "not configured" instead of doing nothing. See docs/pet-find.md.
+   */
+  tractivePet: process.env.CASA_TRACTIVE_PET || 'miley',
+  tractiveLive: process.env.CASA_TRACTIVE_LIVE_ENTITY || '',
+  tractiveBuzzer: process.env.CASA_TRACTIVE_BUZZER_ENTITY || '',
+  tractiveLed: process.env.CASA_TRACTIVE_LED_ENTITY || '',
   placeAlerts: (process.env.CASA_PLACE_ALERTS ?? '') === '' ? 'live' as const
     : (['live', 'dry-run', 'off'] as const).find((m) => m === process.env.CASA_PLACE_ALERTS) ?? 'off',
   /**
