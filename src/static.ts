@@ -35,7 +35,20 @@ export async function serveStatic(req: any, reply: any, root: string): Promise<u
       // Everything here is small and same-origin, and a stale asset after a
       // deploy is a far worse bug than a revalidation round-trip.
       const cache = 'no-cache';
-      return reply.code(200).header('content-type', type).header('cache-control', cache).send(createReadStream(candidate));
+      /* `no-cache` means "revalidate", and without a validator a revalidation
+         is a full re-download: every Map open re-fetched ~860 KB of
+         JavaScript (43 modules, Leaflet included) whenever the service worker
+         was not in charge — first visit, an evicted worker, or a web view
+         without one. A weak ETag from size and mtime turns each of those into
+         a 304 with no body, and keeps the freshness rule exactly as it was. */
+      const etag = `W/"${stat.size.toString(36)}-${Math.floor(stat.mtimeMs).toString(36)}"`;
+      reply.header('content-type', type).header('cache-control', cache).header('etag', etag)
+        .header('last-modified', stat.mtime.toUTCString());
+      const inm = req.headers?.['if-none-match'];
+      if (typeof inm === 'string' && inm.split(',').some((v: string) => v.trim() === etag)) {
+        return reply.code(304).send();
+      }
+      return reply.code(200).send(createReadStream(candidate));
     }
   } catch {
     /* fall through to the SPA entry point */

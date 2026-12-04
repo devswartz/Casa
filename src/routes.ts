@@ -25,7 +25,7 @@ import {
 } from './people.js';
 import { historyDay } from './history.js';
 import { DEVICE_SCOPE, type DeviceCreds } from './devicecreds.js';
-import { getTile, parseTile, type TileLayer } from './tiles.js';
+import { getTile, notModified, parseTile, tileHeaders, type TileLayer } from './tiles.js';
 import { iconFor } from './icons.js';
 import { onLan } from './net.js';
 import * as agentLogin from './agentlogin.js';
@@ -2205,21 +2205,17 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
     // Upstream failed AND nothing was cached: a broken dependency, not a
     // missing resource. The map leaves a hole and the next pan retries.
     if (!tile) return reply.code(502).send({ error: 'tile_unavailable' });
-    return reply
-      .code(200)
-      .header('content-type', layer === 'sat' ? 'image/jpeg' : 'image/png')
-      // A tile for a given z/x/y does not change meaningfully, so a browser
-      // should never ask twice. `private` on purpose: Cloudflare sits in
-      // front of this app, and a shared edge cache of exactly which squares
-      // of the world this household looks at is the thing the proxy exists
-      // to avoid.
-      .header('cache-control', 'private, max-age=2592000, immutable')
-      .header('x-tile-source', tile.from)
-      .send(tile.body);
+    // Headers (private, a month, immutable, ETag) live beside the cache in
+    // src/tiles.ts so the perf harness serves exactly what production does.
+    const h = tileHeaders(tile, layer);
+    if (notModified(req.headers['if-none-match'], h.etag!)) return reply.code(304).headers(h).send();
+    return reply.code(200).headers(h).send(tile.body);
   };
   app.get<{ Params: { z: string; x: string; y: string } }>('/api/v1/tiles/:z/:x/:y', serveTile('map'));
   // Aerial imagery (Esri World Imagery) for the Satellite toggle.
   app.get<{ Params: { z: string; x: string; y: string } }>('/api/v1/tiles/sat/:z/:x/:y', serveTile('sat'));
+  // Street names over the satellite picture, requested only when zoomed right in.
+  app.get<{ Params: { z: string; x: string; y: string } }>('/api/v1/tiles/lbl/:z/:x/:y', serveTile('lbl'));
 }
 
 function pick(attrs: Record<string, unknown> | undefined, keys: string[]): Record<string, unknown> {

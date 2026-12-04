@@ -414,7 +414,12 @@ export const env = {
   /** Aerial imagery for the Satellite toggle. Esri World Imagery: no key. Note {y} before {x}. */
   tileSatUrl: process.env.CASA_TILE_SAT_URL
     ?? 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+  /** Street-name overlay for satellite at high zoom. Same host as the imagery. Note {y} before {x}. */
+  tileLabelUrl: process.env.CASA_TILE_LABEL_URL
+    ?? 'https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Transportation/MapServer/tile/{z}/{y}/{x}',
   tileCacheDays: num(process.env.CASA_TILE_CACHE_DAYS, 30),
+  /** In-memory hot set in front of the disk tile cache, in MB. 0 turns it off. */
+  tileMemMb: num(process.env.CASA_TILE_MEM_MB, 48),
   /** An honest UA with a contactable scale, per OSM's tile usage policy. */
   tileUa: process.env.CASA_TILE_UA ?? 'casa/0.1 (private homelab; 1 household)',
 };

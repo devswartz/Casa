@@ -36,6 +36,7 @@
  * Times are 12-hour, explicitly (`hour12: true`) — a 24-hour browser locale
  * does not get to make this the one page in the house that reads 17:04.
  */
+import { attachLabels, warmAround, whenSettled } from './map-tiles.js?v=44';
 import { svg } from './icons.js?v=44';
 /* Places are their own vocabulary — a kind key, not a glyph name. See
    places.js for why the two are kept apart, and why Gym draws `exercise`
@@ -1687,6 +1688,9 @@ export function createMapTab(deps) {
   /* ---------------------------------------------------------- fetching -- */
 
   async function load() {
+    /* Places are fetched beside people, not after them: on a phone the second
+       round trip was the last thing between the first paint and the pins. */
+    const placesP = st.placesLoaded ? null : apiJson('/api/v1/places').then((d) => d, () => null);
     try {
       const d = await apiJson('/api/v1/people');
       st.people = (d.people || []).map((p) => ({
@@ -1713,9 +1717,10 @@ export function createMapTab(deps) {
          pass is precisely the lie this tab exists to prevent. */
       if (st.people) st.offline = true;
     }
-    if (!st.placesLoaded) {
-      try { st.places = sortPlaces((await apiJson('/api/v1/places')).places || []); st.placesLoaded = true; }
-      catch { st.places = []; }
+    const placesD = await placesP;
+    if (placesP) {
+      if (placesD) { st.places = sortPlaces(placesD.places || []); st.placesLoaded = true; }
+      else st.places = [];
     }
     if (st.key) await loadTimeline();
     paint();
@@ -2039,6 +2044,8 @@ export function createMapTab(deps) {
         minZoom: 3, maxZoom: 19, keepBuffer: 2, className: `people-tile ${st.base}`,
         attribution: ATTRS[st.base],
       }).addTo(st.map);
+      /* Street names over satellite only when zoomed right in (map-tiles.js). */
+      st.satLabels = attachLabels(L, st.map, () => st.base);
       wireMap(L);
     }
     paintBase();
@@ -2082,6 +2089,15 @@ export function createMapTab(deps) {
      */
     const fitFor = `${st.key || 'all'}@${st.key ? st.day : ''}@${st.trip ?? ''}`;
     if (pts.length && (!st.hasView || st.fitFor !== fitFor)) { fitTo(L, pts); st.fitFor = fitFor; }
+    /* Once the first view has painted, warm the zoom-16 view around each
+       person and Home: the view a tap on a pin opens (map-tiles.js). */
+    if (st.hasView && !st.warmed) {
+      st.warmed = true;
+      const home = (st.places || []).find((p) => p.id === 'home');
+      const spots = people.map((p) => [p.lat, p.lon]).concat(home ? [[home.lat, home.lon]] : []);
+      const sz = st.map.getSize();
+      whenSettled(st.tiles, () => warmAround(TILE_URLS[st.base], spots, { w: sz.x, h: sz.y }));
+    }
     else if (st.follow && st.key && shown.length === 1) {
       st.map.panTo([shown[0].lat, shown[0].lon], { animate: true, duration: 0.4 });
     }
@@ -2116,6 +2132,7 @@ export function createMapTab(deps) {
       if (c) { c.classList.remove('map', 'sat'); c.classList.add(b); }
       if (st.tiles.options) st.tiles.options.attribution = ATTRS[b];
     }
+    st.satLabels?.sync();
     paintBase();
   }
 
