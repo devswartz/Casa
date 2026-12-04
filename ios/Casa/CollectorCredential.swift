@@ -97,6 +97,9 @@ enum CollectorCredential {
             NSLog("%@", "casa collector: could not store the credential (OSStatus \(Int(status)))")
             return false
         }
+        // The widgets, Siri and notification actions read a copy from the App
+        // Group (ios/Shared/Glance.swift); it follows this one exactly.
+        SharedCredential.mirror(value)
         return true
     }
 
@@ -107,6 +110,7 @@ enum CollectorCredential {
             kSecAttrAccount as String: account,
         ]
         SecItemDelete(query as CFDictionary)
+        SharedCredential.mirror(nil)
     }
 
     /// Shape only. The server is the authority on whether a credential is

@@ -40,10 +40,11 @@ import { FUTURE_TOLERANCE_MS, haversineM, liveSpeed, type Place, type TrackPoint
 import { hhmm, inQuiet, type AlertMode, type Observation, type Quiet, type Viewer } from './place-alerts.js';
 import { pickIndex, randomPicker } from './place-alert-text.js';
 import { smartPool, smartText, type SmartKind } from './smart-alert-text.js';
+import { ageText, batteryLow, fenceOf, LOW_BATT_VALUES, PET_DEFAULTS, rearms, type Fence, type LiveRow, type PetCfg } from './smart-pet.js';
 import { segmentTrips, type StopSeg } from './trips.js';
 
 /** The switchable kinds. 'back' (back online) rides on 'quiet'. */
-export const SMART_KINDS = ['eta', 'not_left', 'new_place', 'quiet', 'late'] as const;
+export const SMART_KINDS = ['eta', 'not_left', 'new_place', 'quiet', 'late', 'low_batt', 'pet_left', 'pet_alone_out'] as const;
 export type SmartPrefKind = (typeof SMART_KINDS)[number];
 /** Kinds that are set per saved place; the rest are per person. */
 export const PLACE_KINDS: ReadonlySet<SmartPrefKind> = new Set(['eta', 'not_left']);
@@ -55,13 +56,21 @@ export const SMART_OPTIONS: Record<SmartPrefKind, { values: string[]; dflt: stri
   new_place: { values: ['14', '30', '60'], dflt: '30' },
   quiet: { values: ['60', '90', '120'], dflt: '60' },
   late: { values: [], dflt: '22:00' },
+  /** Percent at or under which the battery alert fires. */
+  low_batt: { values: LOW_BATT_VALUES, dflt: '15' },
+  /** Miley's fence alerts have no options: a switch each. */
+  pet_left: { values: [], dflt: '' },
+  pet_alone_out: { values: [], dflt: '' },
 };
+
+/** Kinds whose quiet-hours skip is a DEFERRAL: not marked, so it is told when quiet hours end if still true. */
+export const DEFER_KINDS: ReadonlySet<SmartKind> = new Set(['low_batt']);
 
 /** Normalise an option for a kind, or null when it is not one casa accepts. */
 export function normOpt(kind: string, opt: unknown): string | null {
   if (typeof opt !== 'string') return null;
   switch (kind) {
-    case 'eta': case 'new_place': case 'quiet':
+    case 'eta': case 'new_place': case 'quiet': case 'low_batt':
       return SMART_OPTIONS[kind].values.includes(opt) ? opt : null;
     case 'not_left': {
       if (/^t/.test(opt)) return hhmm(opt.slice(1)) !== null ? opt : null;
@@ -93,6 +102,7 @@ export interface SmartCfg {
   clockWindowMs: number;
   /** Per (viewer, person, kind, place): one push per this window, whatever the episode. */
   cooldownMs: Record<SmartKind, number>;
+  pet: PetCfg;
 }
 
 export interface EtaOpts {
@@ -138,7 +148,8 @@ export const SMART_DEFAULTS: SmartCfg = {
   nearPlaceM: 15_000,
   movingMps: 2,
   clockWindowMs: 3 * HOUR,
-  cooldownMs: { eta: 20 * MIN, not_left: 6 * HOUR, new_place: 2 * HOUR, quiet: 2 * HOUR, back: 0, late: 6 * HOUR },
+  cooldownMs: { eta: 20 * MIN, not_left: 6 * HOUR, new_place: 2 * HOUR, quiet: 2 * HOUR, back: 0, late: 6 * HOUR, low_batt: 0, pet_left: 0, pet_alone_out: 0, pet_unsure: 0 },
+  pet: PET_DEFAULTS,
 };
 
 // ------------------------------------------------------------------ ETA ---
@@ -229,6 +240,11 @@ export interface SmartEvent {
   episode: string;
   min?: number;
   time?: string;
+  pct?: number;
+  not_charging?: boolean;
+  tracker?: boolean;
+  with?: string;
+  why?: string;
 }
 
 /** Hasn't left: pure. `opt` is 'tHH:MM' (still there after that time today) or 'dN' (there N hours). */
@@ -345,6 +361,8 @@ export interface SmartDeps {
     alertView(person: string): Observation | null;
     track(key: string, fromMs: number, toMs: number, max: number): { track: TrackPoint[]; truncated: boolean };
     places(): Place[];
+    /** The live rows (battery, fix age, kind). Absent: battery and pet alerts never fire. */
+    live?(): LiveRow[];
   };
   /** Sharing paused = no location. Absent: nobody is ever paused. */
   isPaused?: (person: string) => boolean;
@@ -387,12 +405,15 @@ export class SmartAlerts {
   /** "Somewhere new" answers, per person and stop, so history is read once per stop. */
   private novelty = new Map<string, { stop: number; answer: 'yes' | 'no' | 'unknown' }>();
   private lastLine = new Map<string, number>();
-  readonly counts = { sent: 0, would_send: 0, failed: 0, quiet_hours: 0, already: 0, cooldown: 0, paused: 0 };
+  /** "Without anybody" debounce: collar → the departure it was first seen alone for, and when. */
+  private alone = new Map<string, { left: number; since: number }>();
+  readonly counts = { sent: 0, would_send: 0, failed: 0, quiet_hours: 0, already: 0, cooldown: 0, paused: 0, deferred: 0 };
   last_error: string | null = null;
   readonly recent: SmartLogEntry[] = [];
 
   constructor(private readonly deps: SmartDeps) {
     this.cfg = { ...SMART_DEFAULTS, ...(deps.cfg ?? {}), eta: { ...ETA_DEFAULTS, ...(deps.cfg?.eta ?? {}) } };
+    this.cfg.pet = { ...PET_DEFAULTS, staleMs: this.cfg.staleMs, ...(deps.cfg?.pet ?? {}) };
     this.startedAt = this.now();
     this.db = new Database(join(deps.dataDir, 'casa.db'));
     this.db.pragma('journal_mode = WAL');
@@ -411,6 +432,9 @@ export class SmartAlerts {
       );
       -- What each viewer has been told (or deliberately not, in quiet hours),
       -- so an episode is handled once across restarts.
+      -- Low battery: one alert per DISCHARGE CYCLE. A cycle ends on a fresh reading that is
+      -- charging or back up past REARM_PCT, but only if a low reading was seen in it (dirty).
+      CREATE TABLE IF NOT EXISTS smart_batt (person TEXT PRIMARY KEY, cycle INTEGER NOT NULL, dirty INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS smart_alert_fired (
         person TEXT NOT NULL, kind TEXT NOT NULL, place_id TEXT NOT NULL, episode TEXT NOT NULL, viewer TEXT NOT NULL,
         sent INTEGER NOT NULL, at_ms INTEGER NOT NULL,
@@ -540,6 +564,18 @@ export class SmartAlerts {
     const recentFixes = () => (recent ??= this.deps.people.track(person, now - this.cfg.eta.windowMs, now + FUTURE_TOLERANCE_MS, 500).track);
     const etaCache = new Map<string, EtaResult>();
     let stop: StopSeg | null | undefined;
+    const live = this.deps.people.live?.() ?? [];
+    const row = live.find((x) => x.key === person) ?? null;
+    let fence: Fence | undefined;
+    const getFence = (): Fence | null => {
+      if (!row || row.kind !== 'tracker') return null;
+      fence ??= fenceOf(row, this.deps.people.track(person, now - this.cfg.pet.historyMs, now + FUTURE_TOLERANCE_MS, 2000).track,
+        live.filter((x) => x.kind === 'person'), homeOf(places), now, this.cfg.pet);
+      return fence;
+    };
+    if (row && rows.some((r) => r.kind === 'low_batt') && rearms(row, now, this.cfg.staleMs)) {
+      this.db.prepare('UPDATE smart_batt SET cycle=cycle+1, dirty=0 WHERE person=? AND dirty=1').run(person);
+    }
 
     for (const r of rows) {
       const opt = this.optOf(r.viewer, person, r.kind);
@@ -575,6 +611,18 @@ export class SmartAlerts {
         const v = liveSpeed(before, obs.last_fix_ms);
         const ev = quiet(obs, since, v !== null && v.mps >= this.cfg.movingMps, Number(opt), now);
         add(ev && { ...ev, time: this.clock(obs.last_fix_ms) }, r.viewer);
+      } else if (r.kind === 'low_batt') {
+        if (!row) continue;
+        const b = batteryLow(row, Number(opt), now, this.cfg.staleMs);
+        if (!b.ok) continue;
+        this.db.prepare('INSERT INTO smart_batt (person,cycle,dirty) VALUES (?,0,1) ON CONFLICT(person) DO UPDATE SET dirty=1').run(person);
+        const cycle = (this.db.prepare('SELECT cycle FROM smart_batt WHERE person=?').get(person) as { cycle: number }).cycle;
+        add({ person, kind: 'low_batt', place_id: '', place: null, episode: `cycle-${cycle}`, pct: b.pct, not_charging: b.notCharging, tracker: row.kind === 'tracker', time: this.clock(row.last_ms!) }, r.viewer);
+      } else if (r.kind === 'pet_left' || r.kind === 'pet_alone_out') {
+        const f = getFence();
+        const home = homeOf(places);
+        if (!f || !home) continue;
+        this.petEvents(person, r.kind, f, live, home, now, (ev) => add(ev, r.viewer));
       } else if (r.kind === 'new_place') {
         if (stop === undefined) {
           const segs = segmentTrips(this.deps.people.track(person, now - 6 * HOUR, now + 1, 5000).track, places, now);
@@ -594,6 +642,40 @@ export class SmartAlerts {
       }
     }
     return new Map([...out.values()].map((s) => [s.ev, s.viewers]));
+  }
+
+  /**
+   * Miley's fence events for one switch. "Left Home" needs a departure the
+   * history shows and fires in the first minutes; "without anybody" needs every
+   * phone fresh and far, held `aloneDebounceMs`. A collar last seen OUTSIDE
+   * and gone stale, or a phone gone stale while she is out and nobody else is
+   * near, is told as "can't tell" under the without-anybody switch.
+   */
+  private petEvents(person: string, kind: 'pet_left' | 'pet_alone_out', f: Fence, live: LiveRow[], home: Place, now: number, add: (ev: SmartEvent) => void): void {
+    const base = { person, place_id: '', place: home.name } as const;
+    if (f.state !== 'out') {
+      this.alone.delete(person);
+      if (kind === 'pet_alone_out' && f.state === 'unknown' && f.why === 'stale' && f.was_outside && f.last_ms !== null && now - f.last_ms <= this.cfg.pet.historyMs) {
+        add({ ...base, kind: 'pet_unsure', episode: `stale-${f.last_ms}`, why: f.text.replace(/^can't tell, /, '') });
+      }
+      return;
+    }
+    if (kind === 'pet_left') {
+      if (f.left_ms !== null && f.out_ms !== null && now - f.out_ms <= this.cfg.pet.leftWindowMs) add({ ...base, kind: 'pet_left', episode: `left-${f.left_ms}` });
+      return;
+    }
+    if (f.left_ms === null) return;
+    if (f.company.kind === 'with') { this.alone.delete(person); return; }
+    const seen = this.alone.get(person);
+    const since = seen && seen.left === f.left_ms ? seen.since : now;
+    this.alone.set(person, { left: f.left_ms, since });
+    if (now - since < this.cfg.pet.aloneDebounceMs) return;
+    if (f.company.kind === 'alone') {
+      const names = live.filter((x) => x.kind === 'person').map((x) => x.name.split(/\s+/)[0] ?? x.key);
+      add({ ...base, kind: 'pet_alone_out', episode: `alone-${f.left_ms}`, with: names.join(' or ') });
+    } else {
+      add({ ...base, kind: 'pet_unsure', episode: `phones-${f.left_ms}`, why: f.company.why });
+    }
   }
 
   /** History up to just before this stop, a day at a time (each under the track cap). */
@@ -642,8 +724,14 @@ export class SmartAlerts {
       if (this.cooling(ev, v, now)) { skipped.push({ user: v, why: 'cooldown' }); this.counts.cooldown += 1; continue; }
       send.push(v);
     }
-    // Quiet hours: handled (not saved up for later), so marked.
-    for (const s of skipped) if (s.why === 'quiet_hours') { this.mark(ev, s.user, false, now); this.counts.quiet_hours += 1; }
+    // Quiet hours: handled (not saved up for later), so marked. A DEFERRED kind (low battery) is
+    // not marked: the next tick after quiet hours says it if it is still true on a fresh reading.
+    if (DEFER_KINDS.has(ev.kind)) {
+      const held = skipped.filter((s) => s.why === 'quiet_hours');
+      if (held.length && send.length === 0) { this.counts.deferred += held.length; return null; }
+    } else {
+      for (const s of skipped) if (s.why === 'quiet_hours') { this.mark(ev, s.user, false, now); this.counts.quiet_hours += 1; }
+    }
     for (const v of send) this.mark(ev, v, true, now);
     return this.deliver(pc, ev, send, skipped, now);
   }
@@ -667,10 +755,10 @@ export class SmartAlerts {
 
   private async deliver(pc: { key: string; name: string }, ev: SmartEvent, send: string[], skipped: Array<{ user: string; why: SmartSkip }>, now: number): Promise<SmartLogEntry> {
     const dry = this.deps.mode === 'dry-run';
-    const pool = smartPool({ kind: ev.kind, place: ev.place });
+    const pool = smartPool({ kind: ev.kind, place: ev.place, tracker: ev.tracker, notCharging: ev.not_charging });
     const index = pickIndex(pool.list.length, this.lastLine.get(pool.key), this.deps.pick ?? randomPicker);
     this.lastLine.set(pool.key, index);
-    const words = (self: boolean) => smartText({ kind: ev.kind, who: pc.name, place: ev.place, min: ev.min, time: ev.time }, index, self);
+    const words = (self: boolean) => smartText({ kind: ev.kind, who: pc.name, place: ev.place, min: ev.min, time: ev.time, pct: ev.pct, notCharging: ev.not_charging, tracker: ev.tracker, with: ev.with, why: ev.why }, index, self);
     const base = { at: now, person: pc.key, kind: ev.kind, place: ev.place, title: words(false).title, dry_run: dry, skipped };
     if (send.length === 0) return this.record({ ...base, to: [], errors: [] });
     const errors: string[] = [];

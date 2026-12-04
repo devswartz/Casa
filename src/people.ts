@@ -591,6 +591,10 @@ export function resolvePlace(places: Place[], lat: number, lon: number): Place |
  * GPS wobble across the boundary) is exactly the point that must not be
  * dropped. Dropping it would leave the visit open forever.
  */
+/** While a live-tracking window is open the throttle keeps a fix every 2 s / 3 m. */
+export const LIVE_MIN_SEC = 2;
+export const LIVE_MIN_METRES = 3;
+
 export function shouldStore(
   prev: TrackPoint | null,
   next: { ts: number; lat: number; lon: number },
@@ -1258,6 +1262,13 @@ function fixOf(s: HaState | undefined): Fix | null {
 }
 
 export class People {
+  /** Live-tracking windows (Find Miley): person → until ms. While one is open every fix is kept. */
+  private boosts = new Map<string, number>();
+  /** Keep every fix for `person` until `untilMs` (a live-tracking window). 0 or the past ends it. */
+  boost(person: string, untilMs: number): void {
+    if (untilMs > Date.now()) this.boosts.set(person, untilMs); else this.boosts.delete(person);
+  }
+
   private db: Database.Database;
   private cfg: PersonConfig[];
   private byKey = new Map<string, PersonConfig>();
@@ -2497,8 +2508,10 @@ export class People {
      */
     const chainStale = forward && (st.visit === null || st.visit.place_id !== placeId);
 
+    const boosted = (this.boosts.get(p.person) ?? 0) > Date.now();
     if (!shouldStore(prev, { ts, lat: p.lat, lon: p.lon },
-      env.locationMinMetres, env.locationMinSec, placeChanged || chainStale || (forward && afterPause))) {
+      boosted ? LIVE_MIN_METRES : env.locationMinMetres, boosted ? LIVE_MIN_SEC : env.locationMinSec,
+      placeChanged || chainStale || (forward && afterPause))) {
       return { stored: false, place_id: placeId, reason: 'throttled' };
     }
 

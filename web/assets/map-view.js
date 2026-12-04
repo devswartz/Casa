@@ -36,6 +36,7 @@
  * Times are 12-hour, explicitly (`hour12: true`) — a 24-hour browser locale
  * does not get to make this the one page in the house that reads 17:04.
  */
+import { attachLabels, warmAround, whenSettled } from './map-tiles.js?v=44';
 import { svg } from './icons.js?v=44';
 /* Places are their own vocabulary — a kind key, not a glyph name. See
    places.js for why the two are kept apart, and why Gym draws `exercise`
@@ -45,6 +46,8 @@ import { PLACE_KINDS, placeGlyph } from './places.js?v=44';
 import { badgeGlyph, burst, cheersDue, funCardHtml, loadSeen, moodBadgeHtml, moodOf, saveSeen, statusBubbleHtml, statusChipHtml, toastText } from './fun-view.js?v=44';
 import { esc, statsHtml } from './parts.js?v=44';
 import { createMessages } from './map-messages.js?v=44';
+import { createFind } from './pet-find.js?v=44';
+import { createLiveShare } from './on-my-way.js?v=44';
 import { fmtShortDistance, fmtSpeed } from './units.js?v=44';
 /* The line itself: loose readings dropped, split at silences, thinned and
    curved. Pure arithmetic, kept in its own module so it is testable alone. */
@@ -1653,6 +1656,10 @@ export function createMapTab(deps) {
 
   /* Notes between people ("Thinking of you"): web/assets/map-messages.js. */
   const msgs = createMessages({ api, apiJson, banner, paint: () => paint(), people: () => st.people });
+  /* Find Miley now (live tracking, buzzer, light): web/assets/pet-find.js. */
+  const find = createFind({ api, apiJson, paint: () => paint() });
+  /* On my way + heading-home lock-screen activity opt-in: web/assets/on-my-way.js. */
+  const liveShare = createLiveShare({ api, apiJson, banner, paint: () => paint(), people: () => st.people });
 
   /**
    * Which row is the signed-in person.
@@ -1687,6 +1694,9 @@ export function createMapTab(deps) {
   /* ---------------------------------------------------------- fetching -- */
 
   async function load() {
+    /* Places are fetched beside people, not after them: on a phone the second
+       round trip was the last thing between the first paint and the pins. */
+    const placesP = st.placesLoaded ? null : apiJson('/api/v1/places').then((d) => d, () => null);
     try {
       const d = await apiJson('/api/v1/people');
       st.people = (d.people || []).map((p) => ({
@@ -1713,9 +1723,10 @@ export function createMapTab(deps) {
          pass is precisely the lie this tab exists to prevent. */
       if (st.people) st.offline = true;
     }
-    if (!st.placesLoaded) {
-      try { st.places = sortPlaces((await apiJson('/api/v1/places')).places || []); st.placesLoaded = true; }
-      catch { st.places = []; }
+    const placesD = await placesP;
+    if (placesP) {
+      if (placesD) { st.places = sortPlaces(placesD.places || []); st.placesLoaded = true; }
+      else st.places = [];
     }
     if (st.key) await loadTimeline();
     paint();
@@ -1918,7 +1929,7 @@ export function createMapTab(deps) {
          phone. */
       onTrip = tripNav(rows, st.trip).at >= 0;
       msgs.beforePaint(scroll);
-      scroll.innerHTML = (onTrip ? '' : msgs.html(sel) + funCardHtml(sel) + personActsHtml(sel, v, moving)) + dayHtml(v);
+      scroll.innerHTML = (onTrip ? '' : msgs.html(sel) + find.html(sel) + liveShare.html(sel) + funCardHtml(sel) + personActsHtml(sel, v, moving)) + dayHtml(v);
       msgs.afterPaint(scroll);
     } else if (st.err) {
       scroll.innerHTML = `<p class="empty">${esc(st.err)}</p>`;
@@ -2039,7 +2050,10 @@ export function createMapTab(deps) {
         minZoom: 3, maxZoom: 19, keepBuffer: 2, className: `people-tile ${st.base}`,
         attribution: ATTRS[st.base],
       }).addTo(st.map);
+      /* Street names over satellite only when zoomed right in (map-tiles.js). */
+      st.satLabels = attachLabels(L, st.map, () => st.base);
       wireMap(L);
+      find.setMap(L, st.map);
     }
     paintBase();
     /* The stage is `position:absolute; inset:0` inside a `.view` that is
@@ -2082,6 +2096,15 @@ export function createMapTab(deps) {
      */
     const fitFor = `${st.key || 'all'}@${st.key ? st.day : ''}@${st.trip ?? ''}`;
     if (pts.length && (!st.hasView || st.fitFor !== fitFor)) { fitTo(L, pts); st.fitFor = fitFor; }
+    /* Once the first view has painted, warm the zoom-16 view around each
+       person and Home: the view a tap on a pin opens (map-tiles.js). */
+    if (st.hasView && !st.warmed) {
+      st.warmed = true;
+      const home = (st.places || []).find((p) => p.id === 'home');
+      const spots = people.map((p) => [p.lat, p.lon]).concat(home ? [[home.lat, home.lon]] : []);
+      const sz = st.map.getSize();
+      whenSettled(st.tiles, () => warmAround(TILE_URLS[st.base], spots, { w: sz.x, h: sz.y }));
+    }
     else if (st.follow && st.key && shown.length === 1) {
       st.map.panTo([shown[0].lat, shown[0].lon], { animate: true, duration: 0.4 });
     }
@@ -2116,6 +2139,7 @@ export function createMapTab(deps) {
       if (c) { c.classList.remove('map', 'sat'); c.classList.add(b); }
       if (st.tiles.options) st.tiles.options.attribution = ATTRS[b];
     }
+    st.satLabels?.sync();
     paintBase();
   }
 
@@ -2892,6 +2916,8 @@ export function createMapTab(deps) {
       if (ev.target.closest('[data-map-cancel]')) { closeSheets(); return; }
       if (lookClick(ev)) return;
       if (msgs.click(ev)) return;
+      if (find.click(ev)) return;
+      if (liveShare.click(ev)) return;
       if (ev.target.closest('[data-map-save]')) { save(); return; }
       if (ev.target.closest('[data-map-del]')) { askDelete(); return; }
       const ic = ev.target.closest('[data-map-icon]');

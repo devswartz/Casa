@@ -1,6 +1,7 @@
 import type { FastifyInstance } from 'fastify';
 import type { Principal } from './auth.js';
 import type { Audit } from './audit.js';
+import { actingRole } from './devicecreds.js';
 import { LOVE_EMOJI, MAX_TEXT, RATE_PER_HOUR, type MessageRow, type Messages, type SendOutcome } from './messages.js';
 
 /**
@@ -23,6 +24,8 @@ export function registerMessageRoutes(app: FastifyInstance, deps: {
   surfaceAllowed: (role: string) => boolean;
   logAllowed: (role: string) => boolean;
   nameOf: (key: string) => string | null;
+  /** A device credential (the notification action, iOS 1.0.2) acts with its user's role on /reply only. */
+  roleOf?: (user: string) => string | null;
 }): void {
   const { messages, audit } = deps;
   const who = (req: any) => req.principal as Principal;
@@ -82,9 +85,14 @@ export function registerMessageRoutes(app: FastifyInstance, deps: {
     return rowOut(m, p.user);
   });
 
+  /* The one route here a device credential may reach (src/devicecreds.ts):
+     "Send a heart back" / "I'm okay" from the notification itself, with no
+     webview alive. It acts with its user's role, looked up server-side. */
   app.post<{ Params: { id: string }; Body: { kind?: unknown } }>('/api/v1/messages/:id/reply', async (req, reply) => {
-    const p = who(req);
-    if (!deps.surfaceAllowed(p.role)) return notFound(reply);
+    const p0 = who(req);
+    const role = deps.roleOf ? actingRole(p0, deps.roleOf) : p0.role;
+    if (!role || !deps.surfaceAllowed(role)) return notFound(reply);
+    const p = { ...p0, role };
     const out = await messages.reply(p.user, p.role, Number(req.params.id), req.body ?? {});
     return answer(reply, p, 'POST /api/v1/messages/:id/reply', String(req.params.id), out);
   });

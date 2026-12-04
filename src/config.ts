@@ -327,6 +327,15 @@ export const env = {
    * An unrecognised value is `off`, not `live`: a typo must not start sending,
    * and the mode is printed in /api/v1/health so the difference is visible.
    */
+  /**
+   * "Find Miley" (src/pet-find.ts): the Home Assistant Tractive entities casa may
+   * switch. All three live in /opt/casa/.env only. Unset = that button reports
+   * "not configured" instead of doing nothing. See docs/pet-find.md.
+   */
+  tractivePet: process.env.CASA_TRACTIVE_PET || 'miley',
+  tractiveLive: process.env.CASA_TRACTIVE_LIVE_ENTITY || '',
+  tractiveBuzzer: process.env.CASA_TRACTIVE_BUZZER_ENTITY || '',
+  tractiveLed: process.env.CASA_TRACTIVE_LED_ENTITY || '',
   placeAlerts: (process.env.CASA_PLACE_ALERTS ?? '') === '' ? 'live' as const
     : (['live', 'dry-run', 'off'] as const).find((m) => m === process.env.CASA_PLACE_ALERTS) ?? 'off',
   /**
@@ -414,7 +423,12 @@ export const env = {
   /** Aerial imagery for the Satellite toggle. Esri World Imagery: no key. Note {y} before {x}. */
   tileSatUrl: process.env.CASA_TILE_SAT_URL
     ?? 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+  /** Street-name overlay for satellite at high zoom. Same host as the imagery. Note {y} before {x}. */
+  tileLabelUrl: process.env.CASA_TILE_LABEL_URL
+    ?? 'https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Transportation/MapServer/tile/{z}/{y}/{x}',
   tileCacheDays: num(process.env.CASA_TILE_CACHE_DAYS, 30),
+  /** In-memory hot set in front of the disk tile cache, in MB. 0 turns it off. */
+  tileMemMb: num(process.env.CASA_TILE_MEM_MB, 48),
   /** An honest UA with a contactable scale, per OSM's tile usage policy. */
   tileUa: process.env.CASA_TILE_UA ?? 'casa/0.1 (private homelab; 1 household)',
 };

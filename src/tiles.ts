@@ -20,6 +20,7 @@
  * operator's own template plus three validated integers. There is no other
  * user input in this module, by construction — see `parseTile`.
  */
+import { createHash } from 'node:crypto';
 import { mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { env } from './config.js';
@@ -30,7 +31,17 @@ import { env } from './config.js';
  * the same proxy and the same guard; only the template, the cache directory
  * and the file extension differ.
  */
-export type TileLayer = 'map' | 'sat';
+export type TileLayer = 'map' | 'sat' | 'lbl';
+
+/**
+ * `lbl` is the street-name overlay for satellite ("hybrid"): Esri's World
+ * Transportation reference layer, transparent PNG with road names. It comes
+ * from the SAME host as the imagery, so turning labels on shows no new third
+ * party anything; the map only asks for it when zoomed right in (see
+ * web/assets/map-tiles.js), which is the only time street names on a photo
+ * help rather than clutter.
+ */
+export const TILE_LAYERS: readonly TileLayer[] = ['map', 'sat', 'lbl'];
 
 export interface TileCoord {
   z: number;
@@ -91,6 +102,7 @@ export function tilePath(dataDir: string, t: TileCoord, layer: TileLayer = 'map'
   // `map` keeps its original path so the existing cache survives; satellite
   // lives beside it under `sat/` as JPEG, which is what Esri serves.
   if (layer === 'sat') return join(dataDir, 'tiles', 'sat', String(t.z), String(t.x), `${t.y}.jpg`);
+  if (layer === 'lbl') return join(dataDir, 'tiles', 'lbl', String(t.z), String(t.x), `${t.y}.png`);
   return join(dataDir, 'tiles', String(t.z), String(t.x), `${t.y}.png`);
 }
 
@@ -110,6 +122,8 @@ export function upstreamTileUrl(template: string, t: TileCoord): string {
 
 export interface TileResult {
   body: Buffer;
+  /** Strong validator: a hash of the bytes, so a revalidation is a 304, not 20 KB. */
+  etag: string;
   /** Where it came from, for the response header and for debugging a cold pan. */
   from: 'cache' | 'upstream' | 'stale';
 }
@@ -126,11 +140,89 @@ export interface TileResult {
 const inflight = new Map<string, Promise<TileResult | null>>();
 
 const TILE_TIMEOUT_MS = 10_000;
+
+function templateFor(layer: TileLayer): string {
+  if (layer === 'sat') return env.tileSatUrl;
+  if (layer === 'lbl') return env.tileLabelUrl;
+  return env.tileUrl;
+}
+
+export function tileEtag(body: Buffer): string {
+  return `"${createHash('sha1').update(body).digest('base64url').slice(0, 22)}"`;
+}
+
+function withEtag(body: Buffer, from: TileResult['from']): TileResult {
+  return { body, etag: tileEtag(body), from };
+}
+
+/*
+ * The hot set, in memory.
+ *
+ * A household looks at the same few dozen squares — home, work, school, the
+ * route between — over and over, from two phones and an iPad. The disk cache
+ * already spares upstream; this spares the disk a stat, a read and a hash for
+ * every one of those repeats. Bounded by BYTES (a satellite tile is three
+ * times a map tile), least-recently-used out first. A Map keeps insertion
+ * order, so "move to the end on a hit, evict from the front" is the LRU.
+ * Entries are only made from a fresh disk read or a fresh upstream fetch, and
+ * they age out with the same `CASA_TILE_CACHE_DAYS` as the disk.
+ */
+interface Hot { r: TileResult; at: number }
+const hot = new Map<string, Hot>();
+let hotBytes = 0;
+
+function hotKey(layer: TileLayer, t: TileCoord): string { return `${layer}/${t.z}/${t.x}/${t.y}`; }
+
+function remember(layer: TileLayer, t: TileCoord, body: Buffer, from: TileResult['from'], at = Date.now()): TileResult {
+  const r = withEtag(body, from);
+  const cap = env.tileMemMb * 1_048_576;
+  if (cap <= 0 || body.byteLength > cap) return r;
+  const k = hotKey(layer, t);
+  const old = hot.get(k);
+  if (old) { hotBytes -= old.r.body.byteLength; hot.delete(k); }
+  hot.set(k, { r: { ...r, from: 'cache' }, at });
+  hotBytes += body.byteLength;
+  for (const [key, v] of hot) {
+    if (hotBytes <= cap) break;
+    hot.delete(key);
+    hotBytes -= v.r.body.byteLength;
+  }
+  return r;
+}
+
+/** For tests: forget the in-memory set. */
+export function clearTileMemory(): void { hot.clear(); hotBytes = 0; }
+export function tileMemoryStats(): { entries: number; bytes: number } { return { entries: hot.size, bytes: hotBytes }; }
+
+/**
+ * Response headers for a tile, shared by the route and the perf harness.
+ *
+ * `private` on purpose: Cloudflare sits in front of this app, and a shared
+ * edge cache of exactly which squares of the world this household looks at
+ * is the thing the proxy exists to avoid. A month and `immutable` because a
+ * z/x/y does not change meaningfully; the ETag turns the rare revalidation
+ * (a browser that kept the bytes past max-age) into a 304.
+ */
+export function tileHeaders(tile: TileResult, layer: TileLayer): Record<string, string> {
+  return {
+    'content-type': layer === 'sat' ? 'image/jpeg' : 'image/png',
+    'cache-control': 'private, max-age=2592000, immutable',
+    etag: tile.etag,
+    'x-tile-source': tile.from,
+  };
+}
+
+/** Does an If-None-Match header already name this ETag? (`*`, lists and W/ allowed.) */
+export function notModified(ifNoneMatch: unknown, etag: string): boolean {
+  if (typeof ifNoneMatch !== 'string' || !ifNoneMatch) return false;
+  if (ifNoneMatch.trim() === '*') return true;
+  return ifNoneMatch.split(',').some((v) => v.trim().replace(/^W\//, '') === etag);
+}
 /** A 256px PNG tile is ~20 KB. A megabyte means the template points at something else. */
 const MAX_TILE_BYTES = 1_048_576;
 
 async function fetchAndStore(t: TileCoord, path: string, layer: TileLayer): Promise<TileResult | null> {
-  const url = upstreamTileUrl(layer === 'sat' ? env.tileSatUrl : env.tileUrl, t);
+  const url = upstreamTileUrl(templateFor(layer), t);
   let body: Buffer | null = null;
   try {
     const res = await fetch(url, {
@@ -158,13 +250,13 @@ async function fetchAndStore(t: TileCoord, path: string, layer: TileLayer): Prom
     } catch {
       /* an unwritable cache is a performance problem, not a failure */
     }
-    return { body, from: 'upstream' };
+    return remember(layer, t, body, 'upstream');
   }
 
   // Upstream is down, rate-limiting us, or slow. An expired tile is still the
   // right picture of the world — serving it beats a grey hole in the map.
   try {
-    return { body: await readFile(path), from: 'stale' };
+    return withEtag(await readFile(path), 'stale');
   } catch {
     return null;
   }
@@ -179,16 +271,24 @@ async function fetchAndStore(t: TileCoord, path: string, layer: TileLayer): Prom
 export async function getTile(t: TileCoord, layer: TileLayer = 'map'): Promise<TileResult | null> {
   const path = tilePath(env.dataDir, t, layer);
   const maxAgeMs = Math.max(env.tileCacheDays, 0) * 86_400_000;
+  const key = hotKey(layer, t);
+  const h = hot.get(key);
+  if (h) {
+    if (Date.now() - h.at < maxAgeMs) {
+      hot.delete(key); hot.set(key, h);           // most recently used
+      return h.r;
+    }
+    hot.delete(key); hotBytes -= h.r.body.byteLength;
+  }
   try {
     const st = await stat(path);
     if (st.size > 0 && Date.now() - st.mtimeMs < maxAgeMs) {
-      return { body: await readFile(path), from: 'cache' };
+      return remember(layer, t, await readFile(path), 'cache', st.mtimeMs);
     }
   } catch {
     /* not cached yet */
   }
 
-  const key = `${layer}/${t.z}/${t.x}/${t.y}`;
   const existing = inflight.get(key);
   if (existing) return existing;
   const p = fetchAndStore(t, path, layer).finally(() => inflight.delete(key));

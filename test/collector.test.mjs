@@ -44,7 +44,7 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
@@ -245,8 +245,11 @@ function registeredRoutes(file) {
   return out;
 }
 
-test('a device credential is refused EVERY route but one, counted', () => {
-  const routes = [...registeredRoutes('server.ts'), ...registeredRoutes('routes.ts')];
+test('a device credential is refused EVERY route but its allowlist, counted', () => {
+  // server.ts, routes.ts and every *-routes.ts module: the allowlist widened in
+  // 1.0.2 to routes that live in live-routes.ts and messages-routes.ts.
+  const extra = readdirSync(join(root, 'src')).filter((f) => f.endsWith('-routes.ts'));
+  const routes = [...registeredRoutes('server.ts'), ...registeredRoutes('routes.ts'), ...extra.flatMap((f) => registeredRoutes(f))];
   // If the scan breaks, everything below passes having checked nothing.
   assert.ok(routes.length >= 50, `only ${routes.length} routes scanned — the scan broke`);
   for (const must of ['/api/v1/me', '/api/v1/action', '/api/v1/audit', '/api/v1/people',
@@ -258,13 +261,23 @@ test('a device credential is refused EVERY route but one, counted', () => {
     id: '0123456789abcdef', user: 'person_one', scope: DEVICE_SCOPE, name: 'iPhone',
     apns_token: null, created: '', last_seen: null, expires: Date.now() + 1000, revoked_at: null,
   });
-  const allowed = routes.filter((r) => !denyScoped(p, r.method, r.path));
-  assert.deepEqual(allowed, [{ method: 'POST', path: '/api/v1/ingest/location' }]);
-  // Said as a count as well as a shape: the one that is open, and all the
-  // rest shut, with the number of them written down.
-  assert.equal(allowed.length, 1);
-  assert.equal(routes.length - allowed.length, routes.length - 1);
-  assert.equal(DEVICE_ALLOWED.length, 1);
+  // A route table entry carries `:id`; the allowlist matches digits there, so
+  // check the parameterised one with a concrete id.
+  const concrete = (r) => ({ ...r, path: r.path.replace('/messages/:id/', '/messages/7/') });
+  const allowed = routes.filter((r) => !denyScoped(p, r.method, concrete(r).path))
+    .map((r) => `${r.method} ${r.path}`).sort();
+  assert.deepEqual(allowed, [
+    'DELETE /api/v1/live/omw',
+    'GET /api/v1/people/glance',
+    'POST /api/v1/ingest/location',
+    'POST /api/v1/live/omw',
+    'POST /api/v1/live/tokens',
+    'POST /api/v1/messages/:id/reply',
+  ]);
+  // Said as a count as well as a shape: the six that are open (each one a
+  // route that exists), and all the rest shut.
+  assert.equal(allowed.length, 6);
+  assert.equal(DEVICE_ALLOWED.length, 6);
 
   // The WebSocket upgrade is not in a route table and is denied too.
   assert.equal(denyScoped(p, 'GET', '/api/v1/stream'), true);

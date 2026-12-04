@@ -30,7 +30,8 @@ import { dayRange, haversineM, resolvePlace, type Place, type TrackPoint } from 
 import { hhmm, inQuiet, type AlertMode, type Quiet, type Viewer } from './place-alerts.js';
 import { placeType } from './place-alert-text.js';
 import { segmentTrips, type MoveSeg, type Segment, type StopSeg } from './trips.js';
-import { AUTO_DRIVING, celebratePushLine, recapPush, STREAK_WORDS, SUPERLATIVES, type SuperlativeKey } from './fun-text.js';
+import { coupleOf, togetherSince, togetherWeek, type Couple, type CoupleRow, type TogetherWeek } from './together.js';
+import { AUTO_DRIVING, celebratePushLine, recapPush, togetherLine, STREAK_WORDS, SUPERLATIVES, type SuperlativeKey } from './fun-text.js';
 
 const MIN = 60_000;
 const HOUR = 3_600_000;
@@ -174,6 +175,8 @@ export interface Recap {
   people: RecapPerson[];
   household: { miles: number; drives: number; top_place: { name: string; visits: number } | null };
   superlatives: Array<{ key: SuperlativeKey; emoji: string; title: string; why: string; person: string; name: string }>;
+  /** Time together for the two people in the recap (B7), or null with fewer or more than two. */
+  together: (TogetherWeek & { line: string | null }) | null;
 }
 
 const fmt1 = (n: number) => (n >= 10 ? String(Math.round(n)) : n.toFixed(1).replace(/\.0$/, ''));
@@ -212,6 +215,7 @@ export function buildRecap(rows: Array<{ key: string; name: string; week: Person
   return {
     from_ms: from, to_ms: to, people, superlatives,
     household: { miles: people.reduce((n, p) => n + p.miles, 0), drives: people.reduce((n, p) => n + p.drives, 0), top_place: top ? { name: top.name, visits: top.visits } : null },
+    together: null,
   };
 }
 
@@ -302,6 +306,7 @@ export class Fun {
   private timer: ReturnType<typeof setInterval> | null = null;
   private streakCache = new Map<string, { sig: string; at: number; val: Streak[] }>();
   private recapCache = new Map<string, { at: number; val: Recap }>();
+  private coupleCache = new Map<string, { at: number; since: number | null }>();
   private homeCache = new Map<string, Homecoming | null>();
   readonly counts = { recap_sent: 0, recap_would_send: 0, recap_failed: 0, recap_quiet: 0 };
   last_error: string | null = null;
@@ -555,12 +560,14 @@ export class Fun {
     const home = homeOf(places);
     const cfg = this.deps.people.list();
     const rows: Array<{ key: string; name: string; week: PersonWeek }> = [];
+    const tracks = new Map<string, { fixes: TrackPoint[]; pauses: Array<[number, number]> }>();
     for (const key of keys) {
       const pc = cfg.find((p) => p.key === key);
       if (!pc || !pc.ha_person) continue;   // a tracker (the dog's collar): no person to rank
       if (this.paused(key) || this.personPrefs(key).hide_stats) continue;
       const windows = unpaused(from, now, this.pausesOf(key, from, now));
       const fixes = this.readTrack(key, from, now);
+      tracks.set(key, { fixes, pauses: this.pausesOf(key, from, now) });
       const segs: Segment[] = [];
       let lastEndsNow = false;
       for (const [a, b] of windows) {
@@ -570,8 +577,38 @@ export class Fun {
       rows.push({ key, name: pc.name, week: weekStats(segs, home?.id ?? null, lastEndsNow ? now : null) });
     }
     const val = buildRecap(rows, from, now);
+    // Together needs exactly the two people who are in the recap (paused-now and hidden-stats people are not).
+    const pair = [...tracks.keys()];
+    if (pair.length === 2) {
+      const t = togetherWeek({
+        a: tracks.get(pair[0]!)!.fixes, b: tracks.get(pair[1]!)!.fixes, pausesA: tracks.get(pair[0]!)!.pauses, pausesB: tracks.get(pair[1]!)!.pauses,
+        from, to: now, places, homeId: home?.id ?? null, tz: this.deps.tz,
+      });
+      val.together = { ...t, line: togetherLine(t) };
+    }
     this.recapCache.set(ck, { at: now, val });
     return val;
+  }
+
+  /**
+   * The couple marker for the rows a viewer may see: both within ~100 m, both
+   * fresh, neither paused. `since_ms` is when they came together (a 12 h look
+   * back over both tracks), or null when the history cannot say.
+   */
+  couple(rows: ReadonlyArray<CoupleRow>, staleMs: number, now = this.now()): (Couple & { since_ms: number | null }) | null {
+    const c = coupleOf(rows, now, staleMs);
+    if (!c) return null;
+    let since: number | null = null;
+    const ck = c.keys.join(',');
+    const hit = this.coupleCache.get(ck);
+    if (hit && now - hit.at < 30_000 && now >= hit.at) return { ...c, since_ms: hit.since };
+    try {
+      const from = now - 12 * HOUR;
+      const pauses = [...this.pausesOf(c.keys[0], from, now), ...this.pausesOf(c.keys[1], from, now)];
+      since = togetherSince(this.readTrack(c.keys[0], from, now + 1), this.readTrack(c.keys[1], from, now + 1), now, 12 * HOUR, this.deps.people.places(), pauses);
+      this.coupleCache.set(ck, { at: now, since });
+    } catch (err) { this.deps.log(`fun: couple since failed: ${(err as Error).message}`); }
+    return { ...c, since_ms: since };
   }
 
   // ---------------------------------------------------------- recap push --
@@ -615,8 +652,7 @@ export class Fun {
       if (inQuiet(this.deps.quietOf(viewer), minute)) { this.counts.recap_quiet += 1; continue; }
       const keys = this.deps.people.visibleTo(who.role).map((p) => p.key);
       const r = this.recap(keys, now);
-      const lines = r.superlatives.map((s) => `${s.name.split(/\s+/)[0]}: ${s.title}`);
-      const words = recapPush(lines, { miles: r.household.miles, top_place: r.household.top_place?.name ?? null });
+      const words = recapPush({ miles: r.household.miles, top_place: r.household.top_place?.name ?? null, together: r.together?.line ?? null });
       this.db.prepare('INSERT OR IGNORE INTO fun_recap_sent (viewer,week,sent,at_ms) VALUES (?,?,?,?)').run(viewer, week, 1, now);
       done.push(viewer);
       if (this.deps.mode === 'dry-run') {
