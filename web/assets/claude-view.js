@@ -12,7 +12,7 @@
 import { svg } from './icons.js?v=38';
 import { esc } from './parts.js?v=38';
 import { accountUsageCardsHtml, machinesDotsHtml } from './usage-view.js?v=38';
-import { activityLine, idleCrewLine, projectRowHtml, resumeBannerHtml, resumeClock, teamEventHtml, teamToolLine, teamsOf } from './team-view.js?v=38';
+import { activityLine, idleCrewLine, staleCrewLine, projectRowHtml, resumeBannerHtml, resumeClock, teamEventHtml, teamToolLine, teamsOf } from './team-view.js?v=38';
 import { agoShort, needsHtml } from './needs-view.js?v=38';
 import { terminalsModel } from './terminals-view.js?v=38';
 import { handoffCardHtml } from './handoff-view.js?v=38';
@@ -661,7 +661,9 @@ export function homeVerdict(ov) {
 /** The Projects rows' data: managers with their teams, and plain casa chats (no team), most recent first (Devon's choice, 2026-12-02). */
 export function homeProjects(ov) {
   // An agent's job (spawned_by) is not a project: Needs-you shows it if it needs Devon, the Archive keeps it.
-  const sessions = (ov?.sessions || []).filter((s) => !s.spawned_by);
+  // A session whose runner is offline cannot be doing anything: mark it so a stored "working" is never shown as running.
+  const down = new Set((ov?.runners || []).filter((r) => !r.online).map((r) => r.id));
+  const sessions = (ov?.sessions || []).filter((s) => !s.spawned_by).map((s) => (down.has(s.runner) ? { ...s, runner_offline: true } : s));
   const rows = [
     ...teamsOf(sessions),
     ...sessions.filter((s) => !s.parent_id && s.role !== 'manager' && !s.archived).map((s) => ({ manager: s, members: [] })),
@@ -712,6 +714,7 @@ export function listHtml(ov, ext = {}, now = Date.now(), closed = {}, ui = {}) {
     const row = projectRowHtml(t, {
       where: [multi ? machineOf(ov, m.runner) : '', asleep(runners.find((r) => r.id === m.runner)) ? 'asleep' : ''].filter(Boolean).join(' · '),
       when: agoShort(m.last_activity || m.created_at || now, now),
+      machine: machineOf(ov, m.runner),
       suffix: m.role === 'manager' && rank(m) > 1 ? `· ${rank(m)}` : '',
     });
     if (!ui.edit) return row;
@@ -955,8 +958,9 @@ const HEAD_WORD = { starting: 'Starting', running: 'Working', waiting: 'Needs yo
 export function sessionHeadHtml(s, ov, online) {
   const [, cls] = STATUS[s.status] || [s.status, 'idle'];
   const acct = s.account || runnerOf(ov, s.runner)?.account;
-  const crew = s.role === 'manager' && !s.parent_id ? (ov?.sessions || []).filter((x) => x.parent_id && x.root_id === s.id) : [];
-  const line = [idleCrewLine(s, crew) || HEAD_WORD[s.status] || s.status, machineOf(ov, s.runner, s.machine), s.parent_id ? `${s.project} team` : acct ? accountLabel(acct) : ''].filter(Boolean).map(esc).join(' · ');
+  const down = !!runnerOf(ov, s.runner) && !runnerOf(ov, s.runner).online;
+  const crew = s.role === 'manager' && !s.parent_id ? (ov?.sessions || []).filter((x) => x.parent_id && x.root_id === s.id).map((x) => (down ? { ...x, runner_offline: true } : x)) : [];
+  const line = [idleCrewLine(s, crew) || staleCrewLine(s, crew, machineOf(ov, s.runner, s.machine)) || HEAD_WORD[s.status] || s.status, machineOf(ov, s.runner, s.machine), s.parent_id ? `${s.project} team` : acct ? accountLabel(acct) : ''].filter(Boolean).map(esc).join(' · ');
   return `<div class="chead"><button class="back" data-back type="button" aria-label="Back to sessions">${svg('chevron_left')}</button>
       <span class="chead-t"><b${s.parent_id ? '' : ' data-rename'}>${esc(s.title)}</b><s><i class="cst ${cls}"></i>${line}${online ? '' : ' · <em class="coff">Offline</em>'}</s></span>
       ${s.parent_id ? '' : '<button class="cmore" data-ssheet type="button" aria-label="Session options" aria-haspopup="dialog">\u22ef</button>'}</div>

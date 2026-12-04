@@ -359,3 +359,7 @@ test('push for a manager names the project, not the seed prompt', async () => {
   assert.match(push.sent[0].aps.alert.body, /^proj — /);
   r.ws.close(); close();
 });
+
+test('teamSummary never counts a working worker on a lost session as running', () => {
+  assert.deepEqual(teamSummary([{ team_state: 'working', team_wait: 0, status: 'lost' }, { team_state: 'working', team_wait: 0, status: 'running' }]), { working: 1, waiting: 0, done: 0, stopped: 0, failed: 1 });
+});

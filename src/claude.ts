@@ -653,9 +653,12 @@ export function teamView(hub: Pick<ClaudeHub, 'store' | 'use'>, row: SessionRow,
 }
 
 /** "3 working · 1 waiting on manager · 2 done": counts the list card shows. */
-export function teamSummary(members: Pick<SessionRow, 'team_state' | 'team_wait'>[]) {
+export function teamSummary(members: (Pick<SessionRow, 'team_state' | 'team_wait'> & { status?: string })[]) {
   const c = { working: 0, waiting: 0, done: 0, stopped: 0, failed: 0 };
   for (const m of members) {
+    // A reported "working" is not trusted over a session that has ended (lost/error): never counted as running.
+    const dead = m.status === 'lost' || m.status === 'error';
+    if (dead && (m.team_state === 'working' || m.team_state === 'asking')) { c.failed += 1; continue; }
     const st = String(m.team_state ?? '');
     if (m.team_wait > 0 || st === 'asking') c.waiting += 1;
     else if (st === 'working') c.working += 1;

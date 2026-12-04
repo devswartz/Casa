@@ -20,8 +20,27 @@ import { ago } from './usage-view.js?v=38';
 export const STATE = {
   working: ['Working', 'run'], asking: ['Waiting on manager', 'wait'], done: ['Done', 'ok'], merged: ['Merged', 'ok'],
   blocked: ['Blocked', 'bad'], failed: ['Failed', 'bad'], stopped: ['Stopped', 'idle'], lost: ['Lost', 'bad'], rotated: ['Handed over', 'idle'],
+  offline: ['Runner offline', 'idle'],
 };
-export const stateOf = (m) => (m.waiting > 0 || m.team_wait > 0 ? 'asking' : (m.state ?? m.team_state ?? 'working'));
+/**
+ * team_state is what the worker last REPORTED; it only changes when a report
+ * arrives, so a worker whose session died (status 'lost'/'error') or whose
+ * machine is gone (`runner_offline`, set from the runner list) keeps saying
+ * 'working' forever. A claimed-live state is never trusted over the session's
+ * own status: those workers read 'lost' / 'offline', and are never counted as
+ * running. The stored team_state is untouched.
+ */
+export const ACTIVE = ['working', 'asking'];
+/** Reported as running but its session is gone. */
+export const claimedDead = (m) => stateOf(m) === 'lost' && ACTIVE.includes(m.state ?? m.team_state ?? 'working');
+export function stateOf(m) {
+  const claimed = m.state ?? m.team_state ?? 'working';
+  if (ACTIVE.includes(claimed) || m.waiting > 0 || m.team_wait > 0) {
+    if (m.status === 'lost' || m.status === 'error') return 'lost';
+    if (m.runner_offline) return 'offline';
+  }
+  return m.waiting > 0 || m.team_wait > 0 ? 'asking' : claimed;
+}
 export function stateBadge(m) {
   const [label, cls] = STATE[stateOf(m)] || [stateOf(m), 'idle'];
   return `<span class="cbadge ${cls}">${esc(label)}</span>`;
@@ -37,6 +56,7 @@ export function summarize(rows) {
     else if (st === 'done' || st === 'merged') c.done += 1;
     else if (st === 'failed' || st === 'blocked' || st === 'lost') c.failed += 1;
     else if (st === 'stopped') c.stopped += 1;
+    else if (st === 'offline') c.offline = (c.offline ?? 0) + 1;
   }
   return c;
 }
@@ -48,6 +68,7 @@ export function summaryLine(c) {
   if (c.done) parts.push(`${c.done} done`);
   if (c.failed) parts.push(`${c.failed} failed`);
   if (c.stopped) parts.push(`${c.stopped} stopped`);
+  if (c.offline) parts.push(`${c.offline} runner offline`);
   return parts.join(' · ') || 'No workers yet';
 }
 
@@ -209,6 +230,7 @@ export function crewWords(c) {
   if (c.done) parts.push(`${c.done} done`);
   if (c.failed) parts.push(`${c.failed} failed`);
   if (c.stopped) parts.push(`${c.stopped} stopped`);
+  if (c.offline) parts.push(`${c.offline} runner offline`);
   return parts.join(' · ');
 }
 
@@ -225,6 +247,7 @@ export function currentCrew(members, since = null) {
     const st = stateOf(m);
     if (st === 'working' || st === 'asking') return true;
     // Stopped and lost are deliberate stops and runner restarts: never news for Devon.
+    if (st === 'offline' || claimedDead(m)) return true;   // claims to run, cannot: a fault Devon must see
     if (st === 'stopped' || st === 'lost') return false;
     return (m.last_activity ?? m.updated ?? 0) > since;   // done, merged, failed, blocked: only if new since he looked
   });
@@ -253,14 +276,30 @@ export function crewBarHtml(members) {
  * after delegating and are woken by reports, so this is the normal state).
  * null when the manager itself is busy, or nothing is running.
  */
-export function idleCrewLine(manager, members = []) {
+export function idleCrewLine(manager, members = [], machine = '') {
   if (!manager || manager.role !== 'manager' || manager.parent_id) return null;
   if (['running', 'starting', 'waiting'].includes(manager.status)) return null;
   const n = members.filter((m) => stateOf(m) === 'working').length;
-  return n ? `Idle · ${n} worker${n === 1 ? '' : 's'} running` : null;
+  if (n) return `Idle · ${n} worker${n === 1 ? '' : 's'} running`;
+  return null;
 }
 
-export function activityLine(manager, members = []) {
+/**
+ * Workers whose last report says they run but whose session ended or whose
+ * runner is offline: the honest line for a manager that is itself idle. null
+ * when there are none. `machine` = the runner's name ("Work PC").
+ */
+export function staleCrewLine(manager, members = [], machine = '') {
+  if (!manager || manager.role !== 'manager' || manager.parent_id) return null;
+  if (['running', 'starting', 'waiting'].includes(manager.status)) return null;
+  const off = members.filter((m) => stateOf(m) === 'offline').length;
+  const w = (n) => `${n} worker${n === 1 ? '' : 's'}`;
+  if (off) return `Idle · ${machine || 'runner'} offline, ${w(off)} not running`;
+  const lost = members.filter(claimedDead).length;
+  return lost ? `Idle · ${w(lost)} lost, session ended` : null;
+}
+
+export function activityLine(manager, members = [], machine = '') {
   const c = summarize(members);
   const live = members.filter((m) => stateOf(m) === 'working');
   if (manager.pending > 0) return [manager.pending === 1 ? 'Needs your answer' : `${manager.pending} need your answer`, 'wait'];
@@ -268,6 +307,8 @@ export function activityLine(manager, members = []) {
   if (manager.resume_state) return [resumeWords(manager), manager.resume_state === 'scheduled' ? '' : 'bad'];
   if (manager.activity) return [String(manager.activity), live.length || ['running', 'starting'].includes(manager.status) ? 'run' : ''];
   if (c.waiting) return [`${c.waiting} worker${c.waiting === 1 ? '' : 's'} waiting on the manager`, 'wait'];
+  const stale = !live.length && staleCrewLine(manager, members, machine);
+  if (stale) return [stale, 'bad'];
   if (c.failed) return [`${c.failed} worker${c.failed === 1 ? '' : 's'} failed`, 'bad'];
   const idle = idleCrewLine(manager, members);
   if (idle) return [idle, 'run'];
@@ -282,11 +323,11 @@ export function activityLine(manager, members = []) {
  * one), `when` = the last-activity label ("32m"), `suffix` = "· 2" for a second
  * live manager on a project. The whole row is one button to the manager's chat.
  */
-export function projectRowHtml({ manager, members = [] }, { where = '', when = '', suffix = '', account = '' } = {}) {
+export function projectRowHtml({ manager, members = [] }, { where = '', when = '', suffix = '', account = '', machine = '' } = {}) {
   const name = manager.title || manager.project || 'Project';
   // Only the current crew: the row must not grow with every worker a project ever ran.
   const crew = currentCrew(members, manager.seen_at ?? Date.now() - CREW_RECENT_MS);
-  const [line, tone] = activityLine(manager, crew);
+  const [line, tone] = activityLine(manager, crew, machine);
   // Its workers run, but the manager itself is idle: the line says so, the badge does not claim "Working".
   const working = tone === 'run' && !idleCrewLine(manager, crew);
   const state = tone === 'wait' ? 'Needs you' : tone === 'bad' ? (manager.resume_state ? 'Limit' : 'Fault') : working ? 'Working' : '';

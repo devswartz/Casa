@@ -223,3 +223,24 @@ test('home crew: stopped and lost workers never show; live ones lead even past t
   const bar = crewBarHtml(many);
   assert.match(bar, /^<span class="pcrew"[^>]*><i class="run"[^>]*><\/i><i class="run"/);
 });
+
+test('stale workers: a reported "working" on a lost session or an offline runner is never "running"', async () => {
+  const { stateOf, summarize, staleCrewLine, idleCrewLine } = await import('../web/assets/team-view.js');
+  const m = { id: 'm1', title: 'Product Encyclopedia', project: 'PE', role: 'manager', status: 'idle', runner: 'workpc', seen_at: NOW - 3_600_000 };
+  const lost = w('w1', 'working', { status: 'lost' });
+  const merged = w('w2', 'merged', { status: 'lost' });   // finished work stays finished
+  assert.equal(stateOf(lost), 'lost');
+  assert.equal(stateOf(merged), 'merged');
+  assert.equal(stateOf(w('w3', 'working', { status: 'running', runner_offline: true })), 'offline');
+  assert.equal(stateOf(w('w4', 'working', { status: 'running' })), 'working');
+  assert.equal(summarize([lost, merged]).working, 0);
+  const row = projectRowHtml({ manager: m, members: [lost, merged] }, { machine: 'Work PC' });
+  assert.doesNotMatch(row, /running/);
+  assert.match(row, /Idle · 1 worker lost, session ended/);
+  const off = [w('w5', 'working', { status: 'running', runner_offline: true }), w('w6', 'working', { status: 'running', runner_offline: true })];
+  const row2 = projectRowHtml({ manager: { ...m, runner_offline: true }, members: off }, { machine: 'Work PC' });
+  assert.match(row2, /Idle · Work PC offline, 2 workers not running/);
+  assert.doesNotMatch(row2, /workers running|Working/);
+  assert.equal(idleCrewLine(m, off), null);
+  assert.equal(staleCrewLine(m, [w('w4', 'working')]), null);
+});
