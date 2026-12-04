@@ -25,6 +25,15 @@
 <link rel="stylesheet" href="/assets/terminals.css?v=44">
 <link rel="stylesheet" href="/assets/movies.css?v=44">
 <link rel="stylesheet" href="/assets/media.css?v=44">
+<!-- Opened straight onto the Map (#map…): start Leaflet with the app's own
+     modules instead of after they have all run. Same URLs as map-view.js and
+     history-view.js load, so it is one download either way. The server adds
+     the modulepreload list for app.js below (src/static.ts). -->
+<script>
+if (/^#map/i.test(location.hash)) for (const [as, href] of [['script', '/assets/vendor/leaflet.js?v=44'], ['style', '/assets/vendor/leaflet.css?v=44']]) {
+  const l = document.createElement('link'); l.rel = 'preload'; l.as = as; l.href = href; document.head.appendChild(l);
+}
+</script>
 </head>
 <body>
 <div id="boot" class="boot"><b>casa</b><span id="boot-msg">starting…</span></div>

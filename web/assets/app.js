@@ -37,10 +37,10 @@ import { ChatCache, earlierQuery, syncQuery } from './claude-cache.js?v=44';
 import { askManagerDraft, composerChipsHtml, limitBanner, readAlongHtml, sessionSheetHtml } from './session-sheet.js?v=44';
 import { meterHtml, settingsHtml, usageHtml } from './usage-view.js?v=44';
 import { alertsHtml } from './alerts-view.js?v=44';
-import { mountSmart } from './smart-alerts-view.js?v=44';
 import { mountFun } from './fun-view.js?v=44';
-import { createHistory } from './history-view.js?v=44';
-import { createDocs } from './docs-view.js?v=44';
+/* Docs, History and Smart alerts are opened rarely, so they are NOT static
+   imports: they load on first use (lazyView below) and stay out of the
+   start-up download and the server's modulepreload list (src/static.ts). */
 import { archiveAllCopy, archiveItems, terminalsHtml, terminalsModel, wireSwipe } from './terminals-view.js?v=44';
 
 const S = { me: null, data: null, states: new Map(), ws: null, view: 'home', route: 'home' };
@@ -1627,12 +1627,36 @@ const MAP = createMapTab({
   go: (route) => { location.hash = route; },
   onDenied: () => { renderTabs(); if (S.view === 'map') show_('home'); },
 });
+/* A view module loaded on first show, with the same show/hide shape as the
+   view itself. Only the latest show() paints once it arrives; a module that
+   cannot load says so in the view rather than leaving it blank (browsers
+   remember a failed import for the page's lifetime, so the fix is a reload). */
+function lazyView(load, host) {
+  let view = null, loading = null, want = null, seq = 0;
+  return {
+    show(route) {
+      want = route;
+      if (view) return view.show(route);
+      const mine = ++seq;
+      loading ||= load().then((v) => (view = v), (e) => { loading = null; throw e; });
+      return loading.then(() => { if (mine === seq && want !== null) return view.show(want); }, (e) => {
+        const h = host();
+        if (mine === seq && want !== null && h) h.innerHTML = `<p class="empty">This page could not load (${esc(e?.message || e)}). Check the connection and reload Casa.</p>`;
+      });
+    },
+    hide() { want = null; view?.hide(); },
+  };
+}
+const mountSmart = (...a) => import('./smart-alerts-view.js?v=44').then((m) => m.mountSmart(...a), (e) => {
+  const h = a[0];
+  if (h) h.innerHTML = `<p class="empty">Smart alerts could not load (${esc(e?.message || e)}). Check the connection and reload Casa.</p>`;
+});
 /* Map → History (#map/history[/person[/day]]): its own module and map. */
 // Lab → Docs (docs/docs-reader.md). #docs and #docs/<root>/<path>[#section]; the path is
 // case-sensitive, so these routes are the one place the hash is not lower-cased.
-const DOCS = createDocs({ host: () => $('view-docs'), apiJson, go: (route) => { location.hash = route; } });
+const DOCS = lazyView(() => import('./docs-view.js?v=44').then((m) => m.createDocs({ host: () => $('view-docs'), apiJson, go: (route) => { location.hash = route; } })), () => $('view-docs'));
 const routeKey = (h) => (/^docs(\/|$)/i.test(h) ? h : h.toLowerCase());
-const HISTORY = createHistory({ host: () => $('view-history'), api, apiJson, go: (route) => { location.hash = route; } });
+const HISTORY = lazyView(() => import('./history-view.js?v=44').then((m) => m.createHistory({ host: () => $('view-history'), api, apiJson, go: (route) => { location.hash = route; } })), () => $('view-history'));
 
 /* ---------------------------------------------------------------- claude */
 /*
