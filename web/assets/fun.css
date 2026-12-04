@@ -6,7 +6,7 @@
    prefers-reduced-motion. */
 
 /* --- status: bubble above the marker, chip in the list, line on the card -- */
-.fun-bub{position:absolute;left:17px;bottom:46px;transform:translateX(-50%);max-width:150px;width:max-content;
+.fun-bub{position:absolute;left:22px;bottom:46px;transform:translateX(-50%);max-width:150px;width:max-content;
   overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-decoration:none;pointer-events:none;
   padding:3px 8px;border-radius:999px;font-size:11px;font-weight:650;line-height:1.25;color:#0a0d13;
   background:rgba(255,255,255,.94);box-shadow:0 4px 10px -4px rgba(0,0,0,.7)}
@@ -26,10 +26,12 @@
 /* --- marker moods ------------------------------------------------------- */
 .people-mk.fun-drive{animation:fun-drive 1.1s ease-in-out infinite}
 @keyframes fun-drive{0%,100%{transform:translateY(0)}50%{transform:translateY(-2px) rotate(-3deg)}}
-.fun-ring{position:absolute;left:1px;top:0;width:32px;height:32px;border-radius:50%;pointer-events:none;
-  box-shadow:0 0 0 3px hsl(var(--h, 150 70%) 60%);opacity:0;animation:fun-ring 1.6s ease-out 3}
-@keyframes fun-ring{0%{transform:scale(1);opacity:.9}100%{transform:scale(2.3);opacity:0}}
-.fun-z{position:absolute;left:28px;top:-8px;pointer-events:none;font-style:normal;font-weight:800;font-size:11px;color:#fff;
+/* Just arrived: a ripple spreading on the GROUND under the glyph, flattened
+   like a puddle ring — it never encloses the icon, which floats above it. */
+.fun-ring{position:absolute;left:10px;top:33px;width:24px;height:9px;border-radius:50%;pointer-events:none;
+  box-shadow:0 0 0 2px hsl(var(--h, 150 70%) 62%);opacity:0;animation:fun-ring 1.6s ease-out 3}
+@keyframes fun-ring{0%{transform:scale(1);opacity:.95}100%{transform:scale(2.6);opacity:0}}
+.fun-z{position:absolute;left:34px;top:-2px;pointer-events:none;font-style:normal;font-weight:800;font-size:11px;color:#fff;
   text-shadow:0 1px 3px rgba(0,0,0,.8)}
 .fun-z i{position:absolute;left:0;top:0;font-style:normal;opacity:0;animation:fun-z 3.6s linear infinite}
 .fun-z i:nth-child(2){animation-delay:1.2s;font-size:9px}
@@ -49,7 +51,7 @@
 
 @media (prefers-reduced-motion: reduce){
   .people-mk.fun-drive,.fun-z i,.fun-confetti i{animation:none}
-  .fun-ring{animation:none;opacity:.9}
+  .fun-ring{animation:none;opacity:.9;transform:scale(1.5)}
   .fun-z i:first-child{opacity:1}
   .fun-toast{animation:none}
 }

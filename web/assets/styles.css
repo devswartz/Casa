@@ -1094,64 +1094,99 @@ body[data-view="map"]{background:#090c12}
 
 /* --- what is drawn on it ----------------------------------------------- */
 .people-icon{background:none;border:0}
-.people-mk{position:absolute;left:1px;top:0;width:32px;height:32px;border-radius:50%;
-  display:grid;place-items:center;background:hsl(var(--h, 200 85%) 56%);color:#0a0d13;
+/* THE PLACE EDITOR'S PIN: a spot being chosen, so it keeps a pin body. */
+.place-mk{position:absolute;left:1px;top:0;width:32px;height:32px;border-radius:50%;
+  display:grid;place-items:center;background:hsl(var(--lab) 64%);color:#09121a;
   box-shadow:0 0 0 2px rgba(255,255,255,.88), 0 7px 16px -5px rgba(0,0,0,.85)}
-.people-mk b{font-size:13px;font-weight:760;letter-spacing:-.02em}
-.people-mk b svg{width:16px;height:16px}
-.people-mk::after{content:"";position:absolute;left:12px;top:30px;width:0;height:0;
+.place-mk b svg{width:16px;height:16px}
+.place-mk::after{content:"";position:absolute;left:12px;top:30px;width:0;height:0;
   border:5px solid transparent;border-top:11px solid rgba(255,255,255,.88)}
-.people-mk.pin{background:hsl(var(--lab) 64%);color:#09121a}
-/* TWO PIN TREATMENTS, AND NO KEY TO READ THEM BY. Filled in the member's hue
-   is a recent position; hollow (painted inline, because it carries the
-   member's own hue) means this is where they WERE, and the age under the pin
-   says when. An earlier revision had five states and a legend; a person
-   either has a recent location or they do not.
-   Shape rather than a third colour separates a tracker from a person: colour
-   is already spent on identity, and a dog is not a second kind of person. */
-.people-mk.pet{border-radius:9px}
-.people-mk.sel{box-shadow:0 0 0 2px rgba(255,255,255,.95), 0 0 0 7px hsl(var(--h) 60% / .28),
-  0 8px 18px -5px rgba(0,0,0,.85)}
-/* A pin whose phone is being asked pulses for as long as the request is in
-   flight — and a hollow pin STAYS HOLLOW while it is being asked, because
-   asking is not an answer. */
-.people-mk.asking{animation:map-ask 1.4s ease-in-out infinite}
-@keyframes map-ask{
-  0%,100%{box-shadow:0 0 0 2px rgba(255,255,255,.9), 0 0 0 4px hsl(var(--lab) 62% / .35),
-    0 8px 18px -5px rgba(0,0,0,.85)}
-  50%{box-shadow:0 0 0 2px rgba(255,255,255,.9), 0 0 0 13px hsl(var(--lab) 62% / .07),
-    0 8px 18px -5px rgba(0,0,0,.85)}}
-/* MAP ICONS. A chosen emoji sits on a pale disc of the member's hue inside a
-   ring of the full hue — colour is still identity, the emoji is personality.
-   Not recent is the same hollow treatment as an initials pin, and the emoji
-   itself greys back so a face from five hours ago does not read as live. */
-.people-mk.emo{background:hsl(var(--h, 200 85%) 88%);
-  box-shadow:0 0 0 2.5px hsl(var(--h, 200 85%) 52%), 0 0 0 4px rgba(255,255,255,.9), 0 7px 16px -5px rgba(0,0,0,.85)}
-.people-mk.emo::after{top:32px}
-.people-mk b.emo,.people-av b.emo{font-weight:400;letter-spacing:0;line-height:1;
+
+/* A PERSON ON THE MAP IS THEIR GLYPH, FLOATING. No disc, no ring, no pin
+   body (Devon, 2026-12-03): the emoji — or the initials — with a hairline
+   light edge and a drop shadow so it reads on street and satellite tiles,
+   and a soft ground shadow on the coordinate. The 44×44 box is the tap
+   target and draws nothing. Every state is the glyph's, never a shape's:
+   old fades to grey, selected lifts with a glow in the accent, paused greys
+   and wears a pause badge, a pet wears a paw. `scale`/`translate` (not
+   `transform`) carry the lift so the fun set's driving wobble, which
+   animates `transform`, composes with it instead of fighting it. */
+.people-mk{position:absolute;left:0;top:0;width:44px;height:44px;display:grid;place-items:center;
+  font-style:normal;transition:scale .18s ease, translate .18s ease}
+.people-mk::after{content:"";position:absolute;left:12px;top:36px;width:20px;height:7px;border-radius:50%;z-index:-1;
+  background:radial-gradient(closest-side,rgba(0,0,0,.5),rgba(0,0,0,0));pointer-events:none}
+.people-mk b{position:relative;top:-2px;line-height:1;
+  filter:drop-shadow(0 0 1px rgba(255,255,255,.75)) drop-shadow(0 2px 3px rgba(0,0,0,.6))}
+.people-mk b.emo{font-size:33px;font-weight:400;letter-spacing:0;
   font-family:"Apple Color Emoji","Segoe UI Emoji","Noto Color Emoji",sans-serif}
-.people-mk b.emo{font-size:19px}
-.people-mk.emo.old b.emo{filter:grayscale(.6)}
-.people-mk.emo.sel{box-shadow:0 0 0 2.5px hsl(var(--h) 52%), 0 0 0 4px rgba(255,255,255,.95),
-  0 0 0 10px hsl(var(--h) 60% / .28), 0 8px 18px -5px rgba(0,0,0,.85)}
-.people-av.emo{background:hsl(var(--h) 88%);box-shadow:0 0 0 2px hsl(var(--h) 52%)}
-.people-av b.emo{font-size:22px}
-.map-row .people-av.emo b.emo{font-size:23px}
-.map-row.old .people-av.emo{background:hsl(var(--h) 24%)}
-.map-row.old .people-av.emo b.emo{filter:grayscale(.6);opacity:.8}
+/* Initials, when nobody chose an icon: bold letters with a dark halo in the
+   accent, still nothing around them. */
+.people-mk b.ini{font-size:19px;font-weight:800;letter-spacing:-.03em;color:#fff;
+  -webkit-text-stroke:4px hsl(var(--h, 200 85%) 32%);paint-order:stroke fill;
+  text-shadow:0 2px 4px rgba(0,0,0,.55);filter:none}
+.people-mk b svg{width:16px;height:16px}
+.people-mk.sel{scale:1.16;translate:0 -3px;z-index:2}
+.people-mk.sel b{filter:drop-shadow(0 0 1px rgba(255,255,255,.9)) drop-shadow(0 0 7px hsl(var(--h, 200 85%) 62% / .95))
+  drop-shadow(0 3px 4px rgba(0,0,0,.55))}
+.people-mk.sel::after{left:9px;width:26px;background:radial-gradient(closest-side,hsl(var(--h, 200 85%) 60% / .85),hsl(var(--h, 200 85%) 60% / 0))}
+.people-mk.old b{opacity:.6;filter:grayscale(1) drop-shadow(0 0 1px rgba(255,255,255,.6)) drop-shadow(0 2px 3px rgba(0,0,0,.5))}
+.people-mk.old::after{opacity:.6}
+.people-mk.paused b{opacity:.55;filter:grayscale(1) drop-shadow(0 2px 3px rgba(0,0,0,.5))}
+/* A phone being asked: the glyph breathes for as long as the request is in
+   flight — and an old one stays grey while it does, because asking is not
+   an answer. */
+.people-mk.asking b{animation:map-ask 1.4s ease-in-out infinite}
+@keyframes map-ask{0%,100%{opacity:.5}50%{opacity:1}}
+.mk-badge{position:absolute;pointer-events:none;font-style:normal;line-height:1}
+.mk-badge.pet{right:-1px;top:1px;font-size:13px;
+  font-family:"Apple Color Emoji","Segoe UI Emoji","Noto Color Emoji",sans-serif;
+  filter:drop-shadow(0 0 1px rgba(255,255,255,.8)) drop-shadow(0 1px 2px rgba(0,0,0,.6))}
+.mk-badge.pause{right:2px;bottom:5px;width:15px;height:15px;border-radius:5px;background:rgba(24,27,34,.94);
+  box-shadow:0 0 0 1px rgba(255,255,255,.55), 0 1px 3px rgba(0,0,0,.5)}
+.mk-badge.pause::before,.mk-badge.pause::after{content:"";position:absolute;top:4px;width:2.5px;height:7px;border-radius:1px;background:#fff}
+.mk-badge.pause::before{left:4.5px}
+.mk-badge.pause::after{right:4.5px}
+@media (prefers-reduced-motion: reduce){
+  .people-mk{transition:none}
+  .people-mk.asking b{animation:none;opacity:.8}
+}
+/* Rows and avatars: an emoji floats too, at row size, no disc. Initials keep
+   their disc in the list — a row of bare letters reads as text, not a face. */
+.people-av b.emo{font-weight:400;letter-spacing:0;line-height:1;font-size:27px;
+  font-family:"Apple Color Emoji","Segoe UI Emoji","Noto Color Emoji",sans-serif;
+  filter:drop-shadow(0 1px 2px rgba(0,0,0,.45))}
+.people-av.emo,.map-row .people-av.emo,.map-row.old .people-av.emo{position:relative;background:none;box-shadow:none;border-radius:0}
+.map-row .people-av.emo b.emo{font-size:29px}
+.map-row.old .people-av.emo b.emo{filter:grayscale(1);opacity:.6}
+.people-av.pet.emo::after{content:"🐾";position:absolute;right:-3px;bottom:-1px;font-size:11px;line-height:1;
+  font-family:"Apple Color Emoji","Segoe UI Emoji","Noto Color Emoji",sans-serif}
 .map-myicon{font-size:19px;line-height:1;font-family:"Apple Color Emoji","Segoe UI Emoji","Noto Color Emoji",sans-serif}
 .mi-pillemo{margin-right:5px;font-size:15px;line-height:1}
 .mi-plg{font-size:17px;line-height:1}
+.map-sub{margin:4px 4px 6px;font-size:10px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:var(--mute)}
 
-/* The age, under the pin and outside the icon box — Leaflet does not clip a
-   divIcon, so this needs no change to iconAnchor and the tip stays on the
-   coordinate it is claiming. */
-.map-cuff.go{color:var(--ink)}
-.map-cuff{position:absolute;left:50%;top:44px;transform:translateX(-50%);white-space:nowrap;width:max-content;
-  padding:1.5px 7px;border-radius:999px;text-decoration:none;
-  font-size:9.5px;font-weight:660;font-variant-numeric:tabular-nums;color:var(--ink-2);
-  background:rgba(7,10,15,.78);backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px);
-  box-shadow:inset 0 0 0 .5px rgba(255,255,255,.14)}
+/* THE LABEL, under the glyph and outside the icon box — Leaflet does not
+   clip a divIcon, so this needs no change to iconAnchor. A dot in the accent,
+   the first name, then the age (or the speed while driving). White with a
+   dark halo on a faint smoked backing — the backing is what keeps it legible
+   where it lands on a place's own label (everyone at Home sits on "Home"). */
+.map-cuff{position:absolute;left:50%;top:41px;transform:translateX(-50%);white-space:nowrap;width:max-content;
+  max-width:190px;overflow:hidden;text-overflow:ellipsis;text-decoration:none;
+  display:flex;align-items:center;gap:3px;padding:1px 7px 1.5px 5px;border-radius:999px;
+  background:rgba(8,11,16,.58);backdrop-filter:blur(4px);-webkit-backdrop-filter:blur(4px);
+  font-size:10.5px;font-weight:700;line-height:1.25;font-variant-numeric:tabular-nums;color:#fff;
+  text-shadow:0 0 2px rgba(0,0,0,.95),0 0 4px rgba(0,0,0,.8),0 1px 2px rgba(0,0,0,.9)}
+.map-cuff b{font-weight:760}
+.map-cuff .mk-age{font-weight:600;color:rgba(255,255,255,.86)}
+.map-cuff b+.mk-age::before{content:"·";margin:0 3px 0 1px;opacity:.7}
+.map-cuff.tight b+.mk-age::before{content:"";margin:0 0 0 1px}
+.map-cuff.tight{max-width:49px;padding:1px 4px 1.5px;font-size:9.5px;letter-spacing:-.01em}
+.map-cuff.tight .mk-dot{display:none}
+.map-cuff .mk-dot{flex:none;width:6px;height:6px;border-radius:50%;background:hsl(var(--h, 200 85%) 62%);
+  box-shadow:0 0 0 1.25px rgba(0,0,0,.55)}
+.map-cuff.go .mk-age{color:#fff}
+.map-cuff.paused .mk-age{color:rgba(255,255,255,.8)}
+.people-mk.sel+.map-cuff,.people-mk.sel~.map-cuff{top:44px}
 
 /* A geofence you can see rather than guess at. */
 .people-place{stroke:hsl(var(--lab) 64%);stroke-opacity:.5;stroke-width:1.25;stroke-dasharray:5 5;
@@ -1262,7 +1297,7 @@ body[data-view="map"]{background:#090c12}
 /* A tracker is a square-ish mark, not a disc — on the row and on the map
    both. */
 .people-av.pet{border-radius:12px}
-.map-you{margin-left:5px;padding:1px 5px;border-radius:5px;font-size:9px;font-weight:700;
+.map-you{text-decoration:none;margin-left:5px;padding:1px 5px;border-radius:5px;font-size:9px;font-weight:700;
   letter-spacing:.04em;text-transform:uppercase;color:var(--mute);background:rgba(255,255,255,.1)}
 
 /* The one action a row can take. One word, because the word is the whole
@@ -1293,8 +1328,6 @@ body[data-view="map"]{background:#090c12}
 .map-pausemenu{display:flex;flex-wrap:wrap;gap:6px;flex-basis:100%}
 .map-pausemark{margin-right:4px;font-size:.9em}
 .map-row.paused .people-at{color:var(--ink-2)}
-.map-cuff.paused{color:var(--ink);background:rgba(40,40,46,.92)}
-.people-mk.paused{filter:grayscale(.85)}
 /* The same line, but for a state that is not a failure — live location being
    on, or waiting on a tap. Same size and rhythm as .map-fail so the card does
    not jump as it moves between them; ordinary ink rather than mute, because
@@ -1467,45 +1500,102 @@ body[data-view="map"]{background:#090c12}
 .people-del{display:block;width:100%;margin-top:9px;padding:11px;border-radius:12px;text-align:center;
   font-size:13.5px;font-weight:620;cursor:pointer;color:hsl(6 80% 74%);background:hsl(6 80% 50% / .13)}
 
-/* The icon chooser: preview, search, categories, grid, ring colours. */
-.mi-sheet{max-height:min(86vh,720px);overflow-y:auto;overscroll-behavior:contain}
-.mi-preview{display:flex;align-items:center;gap:16px;margin:2px 0 12px;padding:10px 12px;border-radius:16px;
-  background:rgba(255,255,255,.05);box-shadow:inset 0 0 0 .75px rgba(255,255,255,.08)}
-.mi-stage{position:relative;width:88px;height:74px;flex:none;border-radius:12px;overflow:hidden;
-  background:radial-gradient(circle at 30% 30%,#2b3a2f 0,#1c2620 60%),#1c2620;
-  box-shadow:inset 0 0 0 .75px rgba(255,255,255,.1)}
-.mi-stage::before{content:"";position:absolute;inset:0;
-  background:linear-gradient(115deg,transparent 46%,rgba(255,255,255,.12) 47%,rgba(255,255,255,.12) 51%,transparent 52%),
-  linear-gradient(20deg,transparent 60%,rgba(255,255,255,.08) 61%,rgba(255,255,255,.08) 63%,transparent 64%)}
-.mi-pin{position:absolute;left:27px;top:6px;width:34px;height:42px}
-.mi-pin .map-cuff{display:none}
-.mi-side{display:flex;align-items:center;gap:10px;min-width:0}
-.mi-side b{font-size:15px;font-weight:660;color:var(--ink)}
-.mi-side s{display:none}
-.mi-q{width:100%;height:42px;padding:0 12px;border:0;border-radius:12px;font:inherit;font-size:15px;
-  color:var(--ink);background:rgba(255,255,255,.07);box-shadow:inset 0 0 0 .75px rgba(255,255,255,.12)}
+/* THE ICON CHOOSER. A bottom sheet on a phone, a centred panel on a computer
+   (desktop.css). Three bands: a header that never scrolls (whose icon, the
+   title beside a live preview on a light and a dark tile, search, tabs), a
+   body that does (the grid and the accent row), and a footer that never
+   does — so Save is always on screen whatever the grid's length. Fixed
+   heights everywhere a value changes, so nothing jumps as you pick. */
+.people-sheet.mi-open{top:0;display:flex;flex-direction:column;justify-content:flex-end;align-items:stretch;
+  padding:max(12px, env(safe-area-inset-top)) 8px calc(8px + env(safe-area-inset-bottom));
+  background:rgba(5,7,11,.5)}
+.mapui .people-sheet.mi-open{padding-bottom:8px}
+.mi-sheet{display:flex;flex-direction:column;min-height:0;height:min(100%, 700px);max-height:100%;overflow:hidden;outline:none;
+  border-radius:22px;background:rgba(22,27,36,.97);backdrop-filter:blur(26px);-webkit-backdrop-filter:blur(26px);
+  box-shadow:inset 0 0 0 .75px rgba(255,255,255,.14), 0 24px 60px -22px #000}
+.mi-head{flex:none;padding:12px 14px 0;box-shadow:0 1px 0 rgba(255,255,255,.07)}
+.mi-body{flex:1 1 auto;min-height:150px;overflow-y:auto;overscroll-behavior:contain;padding:10px 12px 12px;
+  -webkit-overflow-scrolling:touch}
+.mi-foot{flex:none;padding:8px 12px 12px;box-shadow:0 -1px 0 rgba(255,255,255,.07)}
+
+/* Whose icon: only when you may set more than one (an admin). */
+.mi-who{display:flex;gap:4px;overflow-x:auto;margin:-4px -6px 8px;padding:0 2px;scrollbar-width:none}
+.mi-who::-webkit-scrollbar{display:none}
+.mi-whob{flex:none;display:flex;flex-direction:column;align-items:center;gap:2px;min-width:56px;min-height:58px;padding:4px 6px;
+  border-radius:14px;cursor:pointer;color:var(--ink-2);background:none}
+.mi-whog{display:grid;place-items:center;width:34px;height:34px;line-height:1}
+.mi-whog b.emo{font-size:27px;font-family:"Apple Color Emoji","Segoe UI Emoji","Noto Color Emoji",sans-serif;
+  filter:drop-shadow(0 1px 2px rgba(0,0,0,.5))}
+.mi-whog b.ini{display:grid;place-items:center;width:30px;height:30px;border-radius:50%;font-size:12px;font-weight:760;
+  color:var(--ink);background:rgba(255,255,255,.12)}
+.mi-whob s{text-decoration:none;font-size:11.5px;font-weight:640;max-width:64px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mi-whob.on{color:var(--ink);background:hsl(var(--lab) 62% / .16);box-shadow:inset 0 0 0 1px hsl(var(--lab) 62% / .5)}
+
+.mi-top{display:flex;align-items:center;gap:12px;margin-bottom:10px}
+.mi-titles{flex:1;min-width:0;display:flex;flex-direction:column;gap:3px}
+.mi-titles h3{margin:0;font-size:18px;font-weight:700;letter-spacing:-.02em;color:var(--ink);
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.mi-titles s{text-decoration:none;font-size:12px;color:var(--mute)}
+/* The preview: the real marker markup on two little map tiles. */
+.mi-preview{flex:none;display:flex;gap:6px}
+.mi-tile{position:relative;width:76px;height:80px;border-radius:14px;overflow:hidden;
+  box-shadow:inset 0 0 0 .75px rgba(255,255,255,.14)}
+.mi-tile.light{background:
+  linear-gradient(112deg,transparent 44%,#fff 45%,#fff 52%,transparent 53%),
+  linear-gradient(18deg,transparent 62%,#f6e7b5 63%,#f6e7b5 67%,transparent 68%),
+  radial-gradient(circle at 80% 85%,#cfe7c4 0 22%,transparent 23%),#ece8e0}
+.mi-tile.dark{background:
+  linear-gradient(112deg,transparent 45%,rgba(205,200,180,.35) 46%,rgba(205,200,180,.35) 50%,transparent 51%),
+  radial-gradient(circle at 20% 25%,#38502e 0 26%,transparent 27%),
+  radial-gradient(circle at 85% 80%,#2a3a2a 0 30%,transparent 31%),#24301f}
+.mi-pin{position:absolute;left:16px;top:6px;width:44px;height:44px}
+.mi-pin .map-cuff{max-width:72px}
+/* The preview shows the icon, not where they are: name only. */
+.mi-pin .map-cuff .mk-age{display:none}
+
+.mi-q{display:block;width:100%;height:44px;padding:0 14px;border:0;border-radius:12px;font:inherit;font-size:16px;
+  color:var(--ink);background:rgba(255,255,255,.08);box-shadow:inset 0 0 0 .75px rgba(255,255,255,.12)}
+.mi-q::placeholder{color:var(--mute)}
 .mi-q:focus{outline:2px solid hsl(var(--lab) 62%);outline-offset:1px}
-.mi-chips{display:flex;gap:6px;overflow-x:auto;margin:10px -2px 4px;padding:2px;scrollbar-width:none}
+.mi-chips{display:flex;gap:6px;overflow-x:auto;margin:0 -14px;padding:8px 14px 10px;scrollbar-width:none;
+  scroll-padding-inline:14px}
 .mi-chips::-webkit-scrollbar{display:none}
-.mi-chip{flex:none;height:30px;padding:0 11px;border-radius:999px;font-size:12.5px;font-weight:640;cursor:pointer;
-  color:var(--ink-2);background:rgba(255,255,255,.07)}
-.mi-chip.on{color:#09121a;background:hsl(var(--lab) 66%)}
-.mi-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(46px,1fr));gap:6px;margin-top:8px}
-.mi-ic{height:46px;border-radius:12px;cursor:pointer;font-size:25px;line-height:1;
+.mi-chip{flex:none;min-height:36px;padding:0 14px;border-radius:999px;font-size:13px;font-weight:650;cursor:pointer;
+  color:var(--ink-2);background:rgba(255,255,255,.07);box-shadow:inset 0 0 0 .75px rgba(255,255,255,.08)}
+.mi-chip.on{color:#09121a;background:hsl(var(--lab) 66%);box-shadow:none}
+
+.mi-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(52px,1fr));gap:6px}
+.mi-ic{height:54px;min-width:0;border-radius:14px;cursor:pointer;font-size:31px;line-height:1;
   font-family:"Apple Color Emoji","Segoe UI Emoji","Noto Color Emoji",sans-serif;
-  background:rgba(255,255,255,.055);box-shadow:inset 0 0 0 .75px rgba(255,255,255,.07)}
-.mi-ic[hidden]{display:none}
-.mi-ic.on{background:hsl(var(--lab) 62% / .3);box-shadow:inset 0 0 0 2px hsl(var(--lab) 66%)}
-.mi-none{margin:10px 2px;font-size:12.5px;color:var(--mute)}
-.mi-label{display:block;margin:14px 2px 7px;font-style:normal;font-size:10px;font-weight:700;letter-spacing:.08em;
-  text-transform:uppercase;color:var(--mute)}
-.mi-rings{display:flex;flex-wrap:wrap;gap:9px}
-.mi-ring{width:32px;height:32px;border-radius:50%;cursor:pointer;font-size:11px;font-weight:760;color:var(--ink-2);
-  background:hsl(var(--h, 0 0%) 56%);box-shadow:inset 0 0 0 .75px rgba(255,255,255,.2)}
-.mi-ring:not([style]){background:rgba(255,255,255,.1)}
-.mi-ring.on{box-shadow:0 0 0 2px var(--bg, #0a0d13), 0 0 0 4px rgba(255,255,255,.9)}
-.mi-reset{display:block;width:100%;margin-top:9px;padding:10px;border-radius:12px;text-align:center;
-  font-size:13px;font-weight:620;cursor:pointer;color:var(--ink-2);background:rgba(255,255,255,.06)}
+  background:rgba(255,255,255,.045);transition:background .12s ease}
+.mi-ic:hover{background:rgba(255,255,255,.1)}
+.mi-ic.on{background:hsl(var(--lab) 62% / .26);box-shadow:inset 0 0 0 2.5px hsl(var(--lab) 68%)}
+.mi-ic:focus-visible{outline:2px solid #fff;outline-offset:2px}
+.mi-none{margin:18px 4px;font-size:13px;color:var(--mute);text-align:center}
+.mi-accent{display:flex;align-items:center;gap:10px;margin-top:14px;padding-top:10px;box-shadow:0 -1px 0 rgba(255,255,255,.06)}
+.mi-accent em{flex:none;font-style:normal;font-size:10px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:var(--mute)}
+.mi-rings{display:flex;gap:0;overflow-x:auto;scrollbar-width:none;margin-right:-8px}
+.mi-rings::-webkit-scrollbar{display:none}
+/* A 44 px target around an 18 px dot. */
+.mi-ring{flex:none;display:grid;place-items:center;width:36px;height:44px;cursor:pointer;background:none}
+.mi-ring i{width:18px;height:18px;border-radius:50%;background:hsl(var(--h, 0 0%) 60%);
+  box-shadow:inset 0 0 0 .75px rgba(255,255,255,.25)}
+.mi-ring:not([style]) i{background:conic-gradient(hsl(200 80% 60%),hsl(322 60% 60%),hsl(42 90% 60%),hsl(150 52% 55%),hsl(200 80% 60%))}
+.mi-ring.on i{box-shadow:0 0 0 2px rgba(22,27,36,1), 0 0 0 4px #fff}
+
+.mi-acts{display:flex;align-items:center;gap:8px}
+.mi-sp{flex:1}
+.mi-reset{min-height:44px;padding:0 6px;white-space:nowrap;border-radius:10px;font-size:13px;font-weight:600;cursor:pointer;
+  color:var(--ink-2);background:none;text-decoration:underline;text-decoration-color:rgba(255,255,255,.25);text-underline-offset:3px}
+.mi-reset[disabled]{visibility:hidden}
+.mi-cancel,.mi-save{min-height:46px;min-width:88px;padding:0 18px;border-radius:14px;font-size:15px;font-weight:660;cursor:pointer}
+.mi-cancel{color:var(--ink);background:rgba(255,255,255,.1)}
+.mi-save{color:#09121a;background:hsl(var(--lab) 66%)}
+.mi-foot .people-err{margin:0 2px 6px}
+@media (max-width:440px){ .mi-reset{font-size:12.5px;padding:0 2px} .mi-cancel,.mi-save{min-width:74px;padding:0 13px} .mi-acts{gap:6px} }
+@media (max-width:360px){ .mi-reset{font-size:11.5px} }
+@media (prefers-reduced-motion: reduce){ .mi-ic{transition:none} }
+@media (min-width:640px){ .people-sheet.mi-open{align-items:center} .mi-sheet{width:min(600px,100%)} }
 
 @media (min-width:520px){
   /* On anything wider than a phone the dock stops being a full-width sheet

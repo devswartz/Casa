@@ -1,7 +1,15 @@
 /*
- * MAP ICONS, the browser half: each member's chosen emoji and ring colour on
- * their marker and their row, the chooser sheet, and the fan-out that keeps
- * two people at the same spot from hiding each other.
+ * MAP ICONS, the browser half: each member's chosen emoji on their marker and
+ * their row, the chooser, and the fan-out that keeps two people at the same
+ * spot from hiding each other.
+ *
+ * THE MARKER IS THE GLYPH. No disc, no ring, no pin body: a large emoji (or
+ * the initials, when nobody chose one) floating on the map with a drop shadow
+ * that keeps it legible on street and satellite tiles alike. State is carried
+ * by the glyph itself — faded and grey when old, lifted with a soft glow when
+ * selected, greyed with a pause badge when paused, a paw badge on a pet — and
+ * a small name/age label sits under it. The accent colour (stored as `ring`,
+ * its name from when it was a ring) is the dot on that label and the glow.
  *
  * The catalog is the server's (src/person-icons.ts), fetched once when the
  * chooser first opens; a /api/v1/people row already carries its own resolved
@@ -12,45 +20,97 @@
  */
 import { esc } from './parts.js?v=34';
 
-/** The member's ring hue if they chose one, else the positional `fallback`. */
+/** The member's accent hue if they chose one, else the positional `fallback`. */
 export const ringHue = (p, fallback) => (p && p.ring && typeof p.ring.hue === 'string' ? p.ring.hue : fallback);
 
 /** The emoji on a row, or null. */
 export const emojiOf = (p) => (p && p.icon && typeof p.icon.emoji === 'string' && p.icon.emoji ? p.icon.emoji : null);
 
 /**
- * What goes inside a marker or an avatar disc: the chosen emoji, or the
- * initials exactly as before. The `emo` class sizes an emoji up; initials
- * keep their own typography.
+ * What a marker or an avatar shows: the chosen emoji, or the initials. The
+ * `emo` class sizes an emoji up; initials keep their own typography.
  */
 export function glyphHtml(p, initials) {
   const e = emojiOf(p);
-  return e ? `<b class="emo" aria-hidden="true">${esc(e)}</b>` : `<b>${esc(initials)}</b>`;
+  return e ? `<b class="emo" aria-hidden="true">${esc(e)}</b>` : `<b class="ini">${esc(initials)}</b>`;
+}
+
+/** The tabs that are not catalog categories. */
+export const SUGGESTED = 'suggested';
+export const RECENT = 'recent';
+
+/**
+ * The "Suggested" ids for this person: the server's lists, pets first to the
+ * animals (dogs leading), people a mix. An older server without `suggest`
+ * still gets something sensible — animals first for a pet, faces for a person.
+ */
+export function suggestedIds(catalog, pet) {
+  const icons = (catalog && catalog.icons) || [];
+  const have = new Set(icons.map((i) => i.id));
+  const list = catalog && catalog.suggest && catalog.suggest[pet ? 'pet' : 'person'];
+  if (Array.isArray(list) && list.length) return list.filter((id) => have.has(id));
+  const first = pet ? 'animals' : 'faces';
+  return [...icons.filter((i) => i.cat === first), ...icons.filter((i) => i.cat !== first)].slice(0, 24).map((i) => i.id);
 }
 
 /**
- * Which catalog icons match a search and a category. Search is over the label
- * and tags, any word prefix, case-folded; '' matches everything. Returns ids.
+ * Which catalog icons to show for a search and a tab, in display order. Search
+ * is over the label, tags and category, any word prefix, case-folded, and it
+ * always searches EVERYTHING — typing "rocket" on the Suggested tab still
+ * finds the rocket. '' matches everything in the tab. Returns ids.
+ *
+ * `lists`: { suggested: ids, recent: ids } for the two non-category tabs.
  */
-export function filterIcons(icons, q, cat) {
+export function filterIcons(icons, q, cat, lists = {}) {
+  const all = icons || [];
   const words = String(q || '').toLowerCase().split(/\s+/).filter(Boolean);
-  return (icons || []).filter((i) => {
-    if (cat && cat !== 'all' && i.cat !== cat) return false;
-    if (!words.length) return true;
-    const hay = `${i.label} ${i.tags || ''} ${i.cat}`.toLowerCase().split(/[\s-]+/);
-    return words.every((w) => hay.some((h) => h.startsWith(w)));
-  }).map((i) => i.id);
+  if (words.length) {
+    return all.filter((i) => {
+      const hay = `${i.label} ${i.tags || ''} ${i.cat}`.toLowerCase().split(/[\s-]+/);
+      return words.every((w) => hay.some((h) => h.startsWith(w)));
+    }).map((i) => i.id);
+  }
+  if (cat === SUGGESTED || cat === RECENT) {
+    const have = new Set(all.map((i) => i.id));
+    return (lists[cat] || []).filter((id) => have.has(id));
+  }
+  return all.filter((i) => !cat || cat === 'all' || i.cat === cat).map((i) => i.id);
 }
+
+/* ------------------------------------------------------------ recents -- */
+
+const RECENT_KEY = 'casa.mapIcons.recent';
+const RECENT_MAX = 16;
+
+/** Icons this device picked lately, newest first. Never throws. */
+export function loadRecent(store = globalThis.localStorage) {
+  try {
+    const v = JSON.parse(store?.getItem(RECENT_KEY) || '[]');
+    return Array.isArray(v) ? v.filter((x) => typeof x === 'string').slice(0, RECENT_MAX) : [];
+  } catch { return []; }
+}
+
+/** `id` to the front of the recents. Returns the new list. Never throws. */
+export function pushRecent(id, store = globalThis.localStorage) {
+  const next = [id, ...loadRecent(store).filter((x) => x !== id)].slice(0, RECENT_MAX);
+  try { store?.setItem(RECENT_KEY, JSON.stringify(next)); } catch { /* private mode: fine */ }
+  return next;
+}
+
+/* ------------------------------------------------------------ overlap -- */
 
 /**
  * OVERLAP. People within `radius` pixels of each other on screen are fanned
  * out side by side, centred on the group, so a household at Home shows every
- * face instead of one pin on top of the rest. Greedy and order-stable (the
+ * face instead of one icon on top of the rest. Greedy and order-stable (the
  * order is the list's), so the same people at the same spot always land in
  * the same slots. Returns key → { dx: horizontal pixel offset, n: how many
  * share the spot } — `n === 1` is a loner, drawn exactly where it is.
+ *
+ * 50 px apart: each icon's 44 px tap target stays its own, and the labels
+ * under them ("Vida 4m") have room.
  */
-export function fanOffsets(points, radius = 34, spacing = 36) {
+export function fanOffsets(points, radius = 40, spacing = 50) {
   const out = new Map();
   const groups = [];
   for (const pt of points || []) {
@@ -65,7 +125,7 @@ export function fanOffsets(points, radius = 34, spacing = 36) {
 }
 
 /**
- * The age, short enough for a fanned-out pin: "4 min ago" → "4m", "5h ago" →
+ * The age, short enough for a fanned-out label: "4 min ago" → "4m", "5h ago" →
  * "5h", "Yesterday" → "1d", "3 days ago" → "3d". "now" stays "now".
  */
 export function shortAgo(s) {
@@ -76,48 +136,119 @@ export function shortAgo(s) {
   return `${m[1]}${m[2] === 'min' ? 'm' : m[2] === 'h' ? 'h' : 'd'}`;
 }
 
+/* ------------------------------------------------------------ chooser -- */
+
 /**
- * THE CHOOSER. Rendered once when it opens; the choice, the filter and the
- * preview are updated in place afterwards so a half-typed search survives.
+ * Keyboard movement in the icon grid: the index to move to from `i` for an
+ * arrow key, given `cols` columns and `n` visible cells. Clamped, never wraps
+ * off either end. Null for a key that is not a movement.
+ */
+export function gridMove(i, key, cols, n) {
+  if (n <= 0) return null;
+  const c = Math.max(1, cols | 0);
+  const at = i < 0 ? 0 : i;
+  const to = key === 'ArrowRight' ? at + 1 : key === 'ArrowLeft' ? at - 1
+    : key === 'ArrowDown' ? at + c : key === 'ArrowUp' ? at - c
+      : key === 'Home' ? 0 : key === 'End' ? n - 1 : null;
+  if (to == null) return null;
+  if (i < 0) return 0;
+  return Math.min(n - 1, Math.max(0, to));
+}
+
+const firstWord = (s) => String(s || '').split(/\s+/)[0];
+
+/** The grid's cells, in the order given. One listbox, roving tabindex. */
+export function gridHtml(icons, ids, picked) {
+  const by = new Map((icons || []).map((i) => [i.id, i]));
+  const list = ids.map((id) => by.get(id)).filter(Boolean);
+  const focusAt = Math.max(0, list.findIndex((i) => i.id === picked));
+  return list.map((i, k) =>
+    `<button class="mi-ic${picked === i.id ? ' on' : ''}" data-mi-icon="${esc(i.id)}" type="button" role="option"
+      aria-selected="${picked === i.id ? 'true' : 'false'}" tabindex="${k === focusAt ? '0' : '-1'}"
+      title="${esc(i.label)}" aria-label="${esc(i.label)}">${esc(i.emoji)}</button>`).join('');
+}
+
+/** The tab row: Suggested, Recent (when there are any), All, then categories. */
+export function tabsHtml(catalog, cat, hasRecent) {
+  const tabs = [{ key: SUGGESTED, word: 'Suggested' }, ...(hasRecent ? [{ key: RECENT, word: 'Recent' }] : []),
+    { key: 'all', word: 'All' }, ...((catalog && catalog.cats) || [])];
+  return tabs.map((c) =>
+    `<button class="mi-chip${c.key === cat ? ' on' : ''}" data-mi-cat="${esc(c.key)}" type="button" role="tab"
+      aria-selected="${c.key === cat ? 'true' : 'false'}">${esc(c.word)}</button>`).join('');
+}
+
+/**
+ * THE CHOOSER. A bottom sheet on a phone, a centred panel on a desktop:
  *
- * `d`: { person, self, catalog: { cats, icons, rings }, draft: { icon, ring },
- *        preview: html, q, cat }
+ *   header (does not scroll) — the person switcher when you may edit more
+ *     than one person, "Icon for <Name>" beside a live preview of the marker
+ *     on a light and a dark map tile, the search box and the tab row;
+ *   body (scrolls) — the grid, then the one optional accent row;
+ *   footer (does not scroll) — Remove icon as a quiet text button, then
+ *     Cancel and Save, so Save is always on screen.
+ *
+ * Rendered whole when it opens or the person changes; afterwards the grid,
+ * the choice and the preview are updated in place so a half-typed search
+ * survives.
+ *
+ * `d`: { person, people: [{ key, name, glyph, pet }], catalog, draft: { icon, ring },
+ *        preview, q, cat, recent: ids, stored: bool }
  */
 export function iconSheetHtml(d) {
   const { person, catalog, draft } = d;
-  const cat = d.cat || 'all';
-  const shown = new Set(filterIcons(catalog.icons, d.q || '', cat));
-  const first = String(person.name || person.key || '').split(/\s+/)[0];
-  const title = d.self ? 'Your map icon' : `${esc(first)}’s map icon`;
-  const chips = [{ key: 'all', word: 'All' }, ...(catalog.cats || [])].map((c) =>
-    `<button class="mi-chip${c.key === cat ? ' on' : ''}" data-mi-cat="${esc(c.key)}" type="button">${esc(c.word)}</button>`).join('');
-  const grid = (catalog.icons || []).map((i) =>
-    `<button class="mi-ic${draft.icon === i.id ? ' on' : ''}" data-mi-icon="${esc(i.id)}" type="button"
-      title="${esc(i.label)}" aria-label="${esc(i.label)}"${shown.has(i.id) ? '' : ' hidden'}>${esc(i.emoji)}</button>`).join('');
-  const rings = [{ key: '', word: 'Auto', hue: null }, ...(catalog.rings || [])].map((r) =>
+  const pet = person.kind === 'tracker';
+  const cat = d.cat || SUGGESTED;
+  const recent = d.recent || [];
+  const ids = filterIcons(catalog.icons, d.q || '', cat, { suggested: suggestedIds(catalog, pet), recent });
+  const name = firstWord(person.name || person.key);
+  const who = (d.people || []).length > 1
+    ? `<div class="mi-who" role="tablist" aria-label="Whose icon">${d.people.map((x) =>
+      `<button class="mi-whob${x.key === person.key ? ' on' : ''}" data-mi-person="${esc(x.key)}" type="button" role="tab"
+        aria-selected="${x.key === person.key ? 'true' : 'false'}"><span class="mi-whog${x.pet ? ' pet' : ''}" aria-hidden="true">${x.glyph}</span>
+        <s>${esc(firstWord(x.name))}</s></button>`).join('')}</div>`
+    : '';
+  const accents = [{ key: '', word: 'Automatic', hue: null }, ...(catalog.rings || [])].map((r) =>
     `<button class="mi-ring${(draft.ring || '') === r.key ? ' on' : ''}" data-mi-ring="${esc(r.key)}" type="button"
-      aria-label="${esc(r.word)}" title="${esc(r.word)}"${r.hue ? ` style="--h:${esc(r.hue)}"` : ''}>${r.hue ? '' : 'A'}</button>`).join('');
-  return `<div class="people-card-sheet mi-sheet">
-    <h3>${title}</h3>
-    <div class="mi-preview" id="mi-preview">${d.preview || ''}</div>
-    <input class="mi-q" id="mi-q" type="search" value="${esc(d.q || '')}" placeholder="Search: dog, rocket, pizza…"
-      autocomplete="off" enterkeyhint="search" aria-label="Search icons">
-    <div class="mi-chips">${chips}</div>
-    <div class="mi-grid" id="mi-grid">${grid}</div>
-    <p class="mi-none" id="mi-none"${shown.size ? ' hidden' : ''}>Nothing matches that.</p>
-    <em class="mi-label">Ring colour</em>
-    <div class="mi-rings">${rings}</div>
-    <p class="people-err" id="mi-err" hidden></p>
-    <div class="acts">
-      <button class="no" data-map-cancel="1" type="button">Cancel</button>
-      <button class="yes" data-mi-save="1" type="button">Save</button>
+      aria-pressed="${(draft.ring || '') === r.key ? 'true' : 'false'}" aria-label="${esc(r.word)}" title="${esc(r.word)}"${r.hue ? ` style="--h:${esc(r.hue)}"` : ''}><i></i></button>`).join('');
+  return `<div class="mi-sheet" role="dialog" aria-modal="true" aria-labelledby="mi-title" tabindex="-1">
+    <div class="mi-head">
+      ${who}
+      <div class="mi-top">
+        <div class="mi-titles">
+          <h3 id="mi-title">Icon for ${esc(name)}</h3>
+          <s>${pet ? 'Pets get animals first' : 'On the map and in alerts'}</s>
+        </div>
+        <div class="mi-preview" id="mi-preview" aria-label="Preview">${d.preview || ''}</div>
+      </div>
+      <input class="mi-q" id="mi-q" type="search" value="${esc(d.q || '')}" placeholder="Search icons — dog, rocket, pizza"
+        autocomplete="off" enterkeyhint="search" aria-label="Search icons" aria-controls="mi-grid">
+      <div class="mi-chips" role="tablist" aria-label="Categories" id="mi-chips">${tabsHtml(catalog, cat, recent.length > 0)}</div>
     </div>
-    ${draft.icon || draft.ring ? '<button class="mi-reset" data-mi-reset="1" type="button">Back to initials</button>' : ''}
+    <div class="mi-body" id="mi-body">
+      <div class="mi-grid" id="mi-grid" role="listbox" aria-label="Icons">${gridHtml(catalog.icons, ids, draft.icon)}</div>
+      <p class="mi-none" id="mi-none"${ids.length ? ' hidden' : ''}>Nothing matches that. Try “dog”, “car” or “star”.</p>
+      <div class="mi-accent">
+        <em>Accent</em>
+        <div class="mi-rings" role="group" aria-label="Accent colour">${accents}</div>
+      </div>
+    </div>
+    <div class="mi-foot">
+      <p class="people-err" id="mi-err" hidden></p>
+      <div class="mi-acts">
+        <button class="mi-reset" data-mi-reset="1" type="button"${d.stored ? '' : ' disabled'}>Remove icon (use initials)</button>
+        <span class="mi-sp"></span>
+        <button class="mi-cancel" data-map-cancel="1" type="button">Cancel</button>
+        <button class="mi-save" data-mi-save="1" type="button">Save</button>
+      </div>
+    </div>
   </div>`;
 }
 
-/** The preview: the marker as the map will draw it, and the row's avatar. */
-export function previewHtml(pin, avatar, name) {
-  return `<div class="mi-stage"><div class="mi-pin">${pin}</div></div>
-    <div class="mi-side">${avatar}<b>${esc(name)}</b><s>On the map and in alerts</s></div>`;
+/**
+ * The preview: the marker exactly as the map draws it, on a light street-like
+ * tile and on a dark satellite-like one.
+ */
+export function previewHtml(pin) {
+  return `<div class="mi-tile light"><div class="mi-pin">${pin}</div></div>`
+    + `<div class="mi-tile dark"><div class="mi-pin">${pin}</div></div>`;
 }
