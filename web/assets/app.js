@@ -6,39 +6,39 @@
  * it renders whatever /api/v1/rooms returns, so the curated list and the
  * policy decide what exists, never this file.
  */
-import './shell.js?v=35';   // desktop sidebar furniture, keyboard, service worker — see shell.js
-import { hueOf, svg } from './icons.js?v=35';
-import { labDetailHtml, labOverviewHtml } from './lab-view.js?v=35';
-import { cameraDetailHtml, camerasHtml, liveHtml, olderHtml, playerHtml } from './cameras-view.js?v=35';
-import { SPEEDS, clockOf } from './timeline-view.js?v=35';
-import { moneyCategoryHtml, moneyHtml, moneyLockedHtml } from './money-view.js?v=35';
-import { appDetailHtml, appsHtml } from './apps-view.js?v=35';
-import { detailHtml } from './thing-view.js?v=35';
-import { createMoviesTab } from './movies-tab.js?v=35';
-import { createBooksTab } from './books-tab.js?v=35';
-import { createBooksPlayer } from './books-player.js?v=35';
-import { SECTION_KEY, pickSection, sectionOf, switcherHtml } from './media-view.js?v=35';
-import { createMapTab, standDownIfRevoked } from './map-view.js?v=35';
+import './shell.js?v=36';   // desktop sidebar furniture, keyboard, service worker — see shell.js
+import { hueOf, svg } from './icons.js?v=36';
+import { labDetailHtml, labOverviewHtml } from './lab-view.js?v=36';
+import { cameraDetailHtml, camerasHtml, liveHtml, olderHtml, playerHtml } from './cameras-view.js?v=36';
+import { SPEEDS, clockOf } from './timeline-view.js?v=36';
+import { moneyCategoryHtml, moneyHtml, moneyLockedHtml } from './money-view.js?v=36';
+import { appDetailHtml, appsHtml } from './apps-view.js?v=36';
+import { detailHtml } from './thing-view.js?v=36';
+import { createMoviesTab } from './movies-tab.js?v=36';
+import { createBooksTab } from './books-tab.js?v=36';
+import { createBooksPlayer } from './books-player.js?v=36';
+import { SECTION_KEY, pickSection, sectionOf, switcherHtml } from './media-view.js?v=36';
+import { createMapTab, standDownIfRevoked } from './map-view.js?v=36';
 import {
   ago, askHtml, attachVerdict, composerHtml, composerModel, isHeic, MAX_IMAGES, extComposer, extHeadHtml, extViewState, latestTodos, listHtml, logHtml, machineName, md, mergeSessions, wakeButtonHtml, wakeResultHtml,
   browseRowsHtml, newHtml, newProjectHtml, sessionHeadHtml, todoHtml,
-} from './claude-view.js?v=35';
-import { archiveConfirm, archivedHtml, deleteConfirm, handoffDocHtml, handoffSheetHtml, handoffTarget, movedHtml } from './handoff-view.js?v=35';
-import { needsCount, tabBadgeHtml, wireNeeds } from './needs-view.js?v=35';
-import { defaultsHtml, teamPageHtml, teamStripHtml, workerHeadHtml } from './team-view.js?v=35';
-import { machinesSectionHtml, updateConfirm } from './machines-view.js?v=35';
-import { followDom } from './claude-scroll.js?v=35';
-import { connLine, liveSocket } from './claude-live.js?v=35';
-import { DraftStore, draftKey, guardComposerFocus, patchComposer, restoreText } from './composer.js?v=35';
-import { goBack, goTo, replaceWith } from './claude-nav.js?v=35';
-import { ChatCache, earlierQuery, syncQuery } from './claude-cache.js?v=35';
-import { askManagerDraft, composerChipsHtml, limitBanner, readAlongHtml, sessionSheetHtml } from './session-sheet.js?v=35';
-import { meterHtml, settingsHtml, usageHtml } from './usage-view.js?v=35';
-import { alertsHtml } from './alerts-view.js?v=35';
-import { mountSmart } from './smart-alerts-view.js?v=35';
-import { mountFun } from './fun-view.js?v=35';
-import { createHistory } from './history-view.js?v=35';
-import { archiveAllCopy, archiveItems, terminalsHtml, terminalsModel, wireSwipe } from './terminals-view.js?v=35';
+} from './claude-view.js?v=36';
+import { archiveConfirm, archivedHtml, deleteConfirm, handoffDocHtml, handoffSheetHtml, handoffTarget, movedHtml } from './handoff-view.js?v=36';
+import { needsCount, tabBadgeHtml, wireNeeds } from './needs-view.js?v=36';
+import { defaultsHtml, teamPageHtml, teamStripHtml, workerHeadHtml } from './team-view.js?v=36';
+import { machinesSectionHtml, updateConfirm } from './machines-view.js?v=36';
+import { followDom } from './claude-scroll.js?v=36';
+import { connLine, liveSocket } from './claude-live.js?v=36';
+import { DraftStore, draftKey, guardComposerFocus, patchComposer, restoreText } from './composer.js?v=36';
+import { goBack, goTo, replaceWith } from './claude-nav.js?v=36';
+import { ChatCache, earlierQuery, syncQuery } from './claude-cache.js?v=36';
+import { askManagerDraft, composerChipsHtml, limitBanner, readAlongHtml, sessionSheetHtml } from './session-sheet.js?v=36';
+import { meterHtml, settingsHtml, usageHtml } from './usage-view.js?v=36';
+import { alertsHtml } from './alerts-view.js?v=36';
+import { mountSmart } from './smart-alerts-view.js?v=36';
+import { mountFun } from './fun-view.js?v=36';
+import { createHistory } from './history-view.js?v=36';
+import { archiveAllCopy, archiveItems, terminalsHtml, terminalsModel, wireSwipe } from './terminals-view.js?v=36';
 
 const S = { me: null, data: null, states: new Map(), ws: null, view: 'home', route: 'home' };
 
