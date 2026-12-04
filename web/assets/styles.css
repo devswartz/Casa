@@ -127,7 +127,7 @@ h1{text-shadow:0 1px 18px rgba(0,0,0,.5)}
 .tile.wide{grid-column:1/-1}
 .tile.wide,.tile.wide2{grid-template-columns:36px minmax(0,1fr) auto;
   grid-template-areas:"chip nm ctl";column-gap:13px;row-gap:0}
-.tile.wide .lvl,.tile.wide2 .lvl{width:108px}
+.tile.wide .lvl,.tile.wide2 .lvl{width:120px}
 
 /* A visible, draggable track, sitting beside the icon. `touch-action: pan-y`
    keeps vertical scrolling with the page while horizontal movement belongs to
@@ -135,15 +135,24 @@ h1{text-shadow:0 1px 18px rgba(0,0,0,.5)}
    calc: its travel stops at the ends of the track instead of overhanging the
    tile, which `left: 100%` would do. The slider replaces the "35%" label —
    the control already says what the number said. */
-.lvl{position:relative;height:22px;touch-action:pan-y;cursor:ew-resize}
-.lvl::before{content:"";position:absolute;top:50%;left:0;right:0;height:7px;margin-top:-3.5px;
+.lvl{position:relative;height:44px;margin:-4px 0;touch-action:pan-y;cursor:ew-resize;
+  -webkit-user-select:none;user-select:none;-webkit-touch-callout:none;-webkit-tap-highlight-color:transparent}
+/* 44px is the hit area (Apple's minimum); the margin gives the extra back so the
+   tile is no taller than before. Nothing here transitions: a transition on the
+   fill or the knob is what makes a slider lag behind the finger. */
+.lvl::before{content:"";position:absolute;top:50%;left:0;right:0;height:8px;margin-top:-4px;
   border-radius:4px;background:hsl(var(--h) 30% / .45);
   box-shadow:inset 0 0 0 .75px hsl(var(--h) 60% / .3)}
-.lvl i{position:absolute;top:50%;left:0;height:7px;margin-top:-3.5px;border-radius:4px;
-  width:calc(9px + (100% - 18px) * var(--p, 0) / 100);background:hsl(var(--h) 62%)}
-.lvl u{position:absolute;top:50%;width:18px;height:18px;margin:-9px 0 0 -9px;border-radius:50%;
-  left:calc(9px + (100% - 18px) * var(--p, 0) / 100);
+.lvl i{position:absolute;top:50%;left:0;height:8px;margin-top:-4px;border-radius:4px;
+  width:calc(11px + (100% - 22px) * var(--p, 0) / 100);background:hsl(var(--h) 62%)}
+.lvl u{position:absolute;top:50%;width:22px;height:22px;margin:-11px 0 0 -11px;border-radius:50%;
+  left:calc(11px + (100% - 22px) * var(--p, 0) / 100);
   background:#fff;box-shadow:0 1px 4px rgba(0,0,0,.45);text-decoration:none}
+/* The readout: while a slider is held (and until the server has answered) the
+   tile's name row shows the level, large enough to read under a thumb. */
+.tile[data-pct] .nm{visibility:hidden}
+.tile[data-pct]::after{content:attr(data-pct);grid-area:nm;font-size:15px;font-weight:720;
+  letter-spacing:-.01em;font-variant-numeric:tabular-nums;color:hsl(var(--h) 14%);pointer-events:none}
 .lvl:focus-visible{outline:2px solid #fff;outline-offset:3px}
 
 .tabs{position:fixed;left:0;right:0;bottom:0;z-index:9;display:flex;align-items:center;

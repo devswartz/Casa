@@ -14,6 +14,7 @@ import { SPEEDS, clockOf } from './timeline-view.js?v=35';
 import { moneyCategoryHtml, moneyHtml, moneyLockedHtml } from './money-view.js?v=35';
 import { appDetailHtml, appsHtml } from './apps-view.js?v=35';
 import { detailHtml } from './thing-view.js?v=35';
+import { clampLevel, createLevelControl, levelFromX, thumbX } from './slider.js?v=36';
 import { createMoviesTab } from './movies-tab.js?v=35';
 import { createBooksTab } from './books-tab.js?v=35';
 import { createBooksPlayer } from './books-player.js?v=35';
@@ -193,7 +194,12 @@ function live(e) {
   return s ? { state: s.state, attributes: s.attributes || {} } : { state: e.state, attributes: e.attributes || {} };
 }
 
+/* A slider being dragged (or just let go of) is the source of truth for its own
+   tile until the server's echo has settled; see slider.js. */
+const SLIDERS = new Map();
 function levelOf(e) {
+  const c = SLIDERS.get(e.entity_id);
+  if (c?.active && c.shown != null) return c.shown;
   const b = live(e).attributes.brightness;
   return e.dimmable && typeof b === 'number' ? Math.max(1, Math.round((b / 255) * 100)) : null;
 }
@@ -218,7 +224,7 @@ export function tile(e, area, wide) {
   // slider already says what "35%" said, and dropping the line shortens the tile.
   const ctl = lvl
     ? `<span class="lvl" role="slider" aria-label="Brightness" aria-valuemin="1" aria-valuemax="100"
-         aria-valuenow="${lvl}" tabindex="0" style="--p:${lvl}"><i></i><u></u></span>`
+         aria-valuenow="${lvl}" aria-valuetext="${lvl}%" tabindex="0" style="--p:${lvl}"><i></i><u></u></span>`
     : `<s>${esc(label)}</s>`;
   return `<button class="${cls}" style="--h:${hue}" data-entity="${esc(e.entity_id)}" data-domain="${e.domain}"
             ${e.step_up_required ? 'data-secure="1"' : ''} ${e.dimmable ? 'data-dim="1"' : ''} type="button">
@@ -231,6 +237,10 @@ export function tile(e, area, wide) {
 function renderHome() {
   // `home/<entity_id>` is a thing's own page; it owns the view while it is up.
   if (String(S.route).includes('/')) return paintThing();
+  // Rebuilding Home replaces the slider under the finger (pointer capture is
+  // lost, the thumb jumps). Hold the repaint until the drag is over; the
+  // reconcile after release repaints.
+  if ([...SLIDERS.values()].some((c) => c.dragging)) return;
   const d = S.data;
   if (!d) return;
   const all = d.rooms.flatMap((r) => r.entities.map((e) => ({ ...e, area: r.area })));
@@ -461,57 +471,106 @@ function wire() {
     if (!t || t.dataset.dragged === '1') return;
     await tileAction(t);
   });
-  /* Brightness.
+  /* Brightness: see slider.js for the rules, styles.css (.lvl) for the look.
    *
-   * This was a vertical drag on the tile, which simply does not work on a
-   * phone: the browser claims vertical movement for scrolling and never
-   * delivers the move events. It is now a visible horizontal slider inside
-   * the lit tile, with `touch-action: pan-y` so the page still scrolls when
-   * you drag up and down over it. Tap anywhere on the track to jump.
+   * A visible horizontal slider inside the lit tile. `touch-action: pan-y` lets
+   * the page scroll when you drag up and down over it while horizontal movement
+   * is ours. A touch only becomes a drag after it has moved 4px sideways (until
+   * then it may still be a tap, which jumps to that level, or the start of a
+   * scroll, which cancels and changes nothing); a mouse starts at once.
    */
-  let slide = null;
-  const levelFromX = (track, clientX) => {
-    const r = track.getBoundingClientRect();
-    return Math.max(1, Math.min(100, Math.round(((clientX - r.left) / r.width) * 100)));
+  const trackOf = (id) => $('view-home').querySelector(`.tile[data-entity="${CSS.escape(id)}"] .lvl`);
+  const ctlFor = (tile) => {
+    const id = tile.dataset.entity;
+    let c = SLIDERS.get(id);
+    if (c) return c;
+    c = createLevelControl({
+      send: (pct) => act(id, 'turn_on', { brightness_pct: pct }),
+      now: () => performance.now(),
+      setTimer: (fn, ms) => setTimeout(fn, ms),
+      clearTimer: (h) => clearTimeout(h),
+      interval: 120,
+      onValue: (v) => {
+        const el = trackOf(id);
+        if (!el) return;
+        el.style.setProperty('--p', String(v));
+        el.setAttribute('aria-valuenow', String(v));
+        el.setAttribute('aria-valuetext', v + '%');
+        el.closest('.tile').dataset.pct = v + '%';      // the readout (styles.css)
+      },
+    });
+    SLIDERS.set(id, c);
+    return c;
   };
-  const paint = (track, lvl) => {
-    track.style.setProperty('--p', String(lvl));   // fill and knob both read --p
-    track.setAttribute('aria-valuenow', String(lvl));
+  // After the settle window the server's own value is what the tile shows.
+  const reconcile = (id) => setTimeout(() => {
+    const c = SLIDERS.get(id);
+    if (c?.active) return reconcile(id);
+    if (S.view !== 'home') return;
+    const had = document.activeElement?.closest?.('.tile[data-entity]')?.dataset.entity;
+    renderHome();                            // rebuilds the tile, which drops data-pct
+    if (had) trackOf(had)?.focus({ preventScroll: true });
+  }, 1600);
+  const finish = async (id, c) => {
+    const r = await c.end();
+    if (!r.ok) delete trackOf(id)?.closest('.tile')?.dataset.pct;   // act() raised the banner; the thumb is already back
+    reconcile(id);
+  };
+  let slide = null;
+  const begin = (s, ev) => {
+    s.live = true;
+    s.c.begin(s.from);
+    s.c.move(levelFromX(ev.clientX, s.rect, { grab: s.grab }));
   };
   $('view-home').addEventListener('pointerdown', (ev) => {
     const track = ev.target.closest('.lvl');
-    if (!track) return;
-    ev.preventDefault();
+    if (!track || (ev.pointerType === 'mouse' && ev.button !== 0) || slide) return;
     ev.stopPropagation();
-    slide = { track, id: track.closest('.tile').dataset.entity };
+    const tile = track.closest('.tile');
+    const rect = track.getBoundingClientRect();
+    const from = Number(track.getAttribute('aria-valuenow')) || 1;
+    // Grabbing the thumb keeps its offset from the finger; anywhere else jumps.
+    const tx = rect.left + thumbX(from, rect.width);
+    const grab = Math.abs(ev.clientX - tx) <= 22 ? ev.clientX - tx : 0;
+    slide = { track, tile, c: ctlFor(tile), id: tile.dataset.entity, pid: ev.pointerId, rect, grab, from, x0: ev.clientX, live: false };
     track.setPointerCapture?.(ev.pointerId);
-    slide.lvl = levelFromX(track, ev.clientX);
-    paint(track, slide.lvl);
+    if (ev.pointerType === 'mouse') { ev.preventDefault(); begin(slide, ev); }
   });
   $('view-home').addEventListener('pointermove', (ev) => {
-    if (!slide) return;
-    slide.lvl = levelFromX(slide.track, ev.clientX);
-    paint(slide.track, slide.lvl);
+    if (!slide || ev.pointerId !== slide.pid) return;
+    if (!slide.live) { if (Math.abs(ev.clientX - slide.x0) < 4) return; begin(slide, ev); return; }
+    slide.c.move(levelFromX(ev.clientX, slide.rect, { grab: slide.grab }));
   });
-  const endSlide = async () => {
-    if (!slide) return;
-    const { id, lvl, track } = slide;
-    slide = null;
-    track.closest('.tile').dataset.dragged = '1';
-    await act(id, 'turn_on', { brightness_pct: lvl });
-    setTimeout(() => { track.closest('.tile').dataset.dragged = '0'; }, 120);
+  const up = (ev) => {
+    if (!slide || ev.pointerId !== slide.pid) return;
+    const s = slide; slide = null;
+    s.tile.dataset.dragged = '1';              // the click that follows is not a tap on the tile
+    setTimeout(() => { s.tile.dataset.dragged = '0'; }, 120);
+    if (ev.type === 'pointercancel') {         // a scroll took the touch: change nothing
+      if (s.live) { s.c.cancel(); reconcile(s.id); }
+      return;
+    }
+    if (!s.live) { s.grab = 0; begin(s, ev); }     // a tap: jump to that level
+    finish(s.id, s.c);
   };
-  for (const e of ['pointerup', 'pointercancel']) $('view-home').addEventListener(e, endSlide);
+  for (const e of ['pointerup', 'pointercancel']) $('view-home').addEventListener(e, up);
   // Keyboard, because a slider that only works by touch is not a control.
-  $('view-home').addEventListener('keydown', async (ev) => {
+  const keyTimers = new Map();
+  $('view-home').addEventListener('keydown', (ev) => {
     const track = ev.target.closest?.('.lvl');
     if (!track) return;
-    const step = ev.key === 'ArrowRight' ? 5 : ev.key === 'ArrowLeft' ? -5 : 0;
-    if (!step) return;
+    const now = Number(track.getAttribute('aria-valuenow'));
+    const to = { ArrowRight: now + 5, ArrowUp: now + 5, ArrowLeft: now - 5, ArrowDown: now - 5,
+      PageUp: now + 10, PageDown: now - 10, Home: 1, End: 100 }[ev.key];
+    if (to == null) return;
     ev.preventDefault();
-    const lvl = Math.max(1, Math.min(100, Number(track.getAttribute('aria-valuenow')) + step));
-    paint(track, lvl);
-    await act(track.closest('.tile').dataset.entity, 'turn_on', { brightness_pct: lvl });
+    const tile = track.closest('.tile');
+    const id = tile.dataset.entity;
+    const c = ctlFor(tile);
+    if (!c.dragging) c.begin(now);
+    c.move(clampLevel(to));
+    clearTimeout(keyTimers.get(id));
+    keyTimers.set(id, setTimeout(() => { keyTimers.delete(id); finish(id, c); }, 250));
   });
 }
 
