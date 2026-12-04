@@ -21,10 +21,10 @@ export interface Reading { windows: Record<string, Win>; at: number }
 
 /** The parts of runnerList()'s rows this view reads. */
 export interface RunnerLike {
-  id: string; account: string; machine: string | null; online: boolean;
+  id: string; machine: string | null; online: boolean;
   fault: { code: string; detail: string } | null;
   features?: string[]; worker_account?: string;
-  accounts: { name: string; default: boolean; token: string | null; checked: boolean | null; fault: { code: string; detail: string; at: number } | null; usage: Reading | null }[];
+  accounts: { name: string; token: string | null; token_state?: 'ok' | 'missing' | 'bad' | null; checked: boolean | null; fault: { code: string; detail: string; at: number } | null; usage: Reading | null }[];
 }
 
 export type SnapWithRunner = SnapRow & { runner?: string | null };
@@ -59,15 +59,16 @@ export function accountsView(runners: RunnerLike[], snaps: (account: string) => 
     const machines = using.map((r) => {
       const a = r.accounts.find((x) => x.name === name)!;
       return {
-        runner: r.id, machine: r.machine ?? r.id, online: r.online, default: a.default,
-        token: a.token, checked: a.checked, fault: a.fault, runner_fault: r.fault,
-        // Where this machine sends NEW workers; only meaningful with several accounts.
+        runner: r.id, machine: r.machine ?? r.id, online: r.online,
+        token: a.token, token_state: a.token_state ?? null, checked: a.checked, fault: a.fault, runner_fault: r.fault,
+        // Where this machine sends NEW sessions (auto = by availability, or Devon's pin); only meaningful with several accounts.
         multi: r.accounts.length > 1, worker_account: r.worker_account ?? 'auto',
       };
     });
     const problems: string[] = [];
     for (const m of machines) {
-      if (m.token && m.token !== 'ok') problems.push(`${m.machine}: token ${m.token}`);
+      // No token on this PC is not a problem: that account is just unavailable there.
+      if (m.token && m.token !== 'ok' && m.token_state !== 'missing') problems.push(`${m.machine}: token ${m.token}`);
       if (m.fault) problems.push(`${m.machine}: ${m.fault.code}: ${m.fault.detail}`);
       if (m.runner_fault) problems.push(`${m.machine}: ${m.runner_fault.code}: ${m.runner_fault.detail}`);
     }
@@ -81,3 +82,10 @@ export function accountsView(runners: RunnerLike[], snaps: (account: string) => 
   });
 }
 export type AccountView = ReturnType<typeof accountsView>[number];
+
+/** A runner's accounts as words ("work or personal"): it picks one per session by availability. */
+export const accountWords = (r: { accounts: { name: string }[] } | null | undefined): string => (r?.accounts ?? []).map((a) => a.name).join(' or ');
+
+/** Whether a move from `src` to `dst` may land on another account: `dst` shares none of `src`'s. */
+export const otherAccount = (src: { accounts: { name: string }[] } | null | undefined, dst: { accounts: { name: string }[] }): boolean =>
+  !dst.accounts.some((a) => (src?.accounts ?? []).some((b) => b.name === a.name));

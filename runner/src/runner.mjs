@@ -23,7 +23,7 @@ import { AccountBook } from './accounts.mjs';
 import { overageOf, windowsOf } from './normalize.mjs';
 import { EXIT_UPDATED, UpdateRefused } from './update.mjs';
 import { sendWake } from './wake.mjs';
-import { AutoResume, CONTINUE_TEXT } from './autoresume.mjs';
+import { AutoResume, CONTINUE_TEXT, SWITCH_TEXT } from './autoresume.mjs';
 
 /**
  * Feature flags this runner speaks beyond protocol v1 (sent in hello).
@@ -70,6 +70,10 @@ export const NO_RESUME_STATES = Object.freeze(['stopped', 'rotated', 'rotating',
 /** The usage check's whole session: one Haiku turn, no tools, no settings, not persisted. */
 export const PROBE_PROMPT = 'Reply with the single word OK.';
 export const PROBE_TIMEOUT_MS = 90_000;
+/** A new phone session or manager waits at most this long for stale accounts' usage checks before it picks its account. */
+export const PICK_WAIT_MS = 20_000;
+/** How often the runner looks for a token file that appeared or changed. */
+export const ACCOUNT_TICK_MS = 60_000;
 
 /**
  * The throwaway session that writes a terminal session's handoff from its
@@ -126,7 +130,7 @@ export class Runner {
    * @param {object} o.sdk         the Agent SDK module (or a fake)
    * @param {object} o.z           zod
    * @param {object} o.link        a Link (or a fake with sendDurable/send/on)
-   * @param {(account?: string) => string} o.readToken   the account's token (default account when omitted)
+   * @param {(account?: string) => string} o.readToken   the account's token (the name is required: there is no default account)
    * @param {Record<string,string|undefined>} o.parentEnv   the runner's own env, read-only
    * @param {string} [o.sdkVersion]
    * @param {(m:string) => void} [o.log]
@@ -153,9 +157,15 @@ export class Runner {
     this.draining = null;    // {since}: the update waits for turns to end; each session closes as its turn ends
     // A manager's "[team]" delivery that arrived while updating: kept on disk, delivered by the next process (deliverHeld).
     this.heldPath = this.c.teamStateFile ? `${String(this.c.teamStateFile).replace(/\.json$/, '')}-held.json` : null;
+    const accounts = this.c.accounts ?? [{ name: this.c.account, tokenFile: this.c.tokenFile }];
+    // NOT a default (Devon, 2026-12-04: "No PC should have a default -
+    // accounts should be picked by availability"). Only what a casa that
+    // predates accounts1 needs: it files everything under this one account,
+    // and before 2026-12-04 it also checked it in the hello. Every session is
+    // routed by availability (src/accounts.mjs) whenever casa speaks accounts1.
+    this.legacy = this.c.legacyAccount ?? this.c.account ?? accounts[0].name;
     this.book = new AccountBook({
-      accounts: this.c.accounts ?? [{ name: this.c.account, tokenFile: this.c.tokenFile }],
-      def: this.c.account,
+      accounts,
       readToken: (name) => this.o.readToken(name),
       statePath: this.c.accountStateFile ?? null,
       probe: (name) => (this.o.probeAccount ?? ((n) => this.probeAccount(n)))(name),
@@ -170,10 +180,16 @@ export class Runner {
       emit: (sid, e) => this.emitFor(sid)(e),
       check: (e) => this.resumeCheck(e),
       resume: (e) => this.resumeNow(e),
+      elsewhere: (e) => this.switchTarget(e.account ?? this.legacy),
       log: this.log,
     });
     o.link.on('frame', (f) => { if (f.type === 'req') this.onRequest(f); else if (f.type === 'project_msg_result') this.team?.projectResult(f); });
-    o.link.on('ready', (w) => { this.casaFeatures = Array.isArray(w?.features) ? w.features.map(String) : []; this.sendAccounts(); });
+    o.link.on('ready', (w) => {
+      this.casaFeatures = Array.isArray(w?.features) ? w.features.map(String) : [];
+      this.sendAccounts();
+      // Every account checked once at start-up (later readies: only changed tokens).
+      if (this.o.checkAccountsOnReady !== false) this.checkAccounts();
+    });
     this.team = this.c.teams !== false ? this.makeTeam() : null;
   }
 
@@ -184,19 +200,18 @@ export class Runner {
     return new Team({
       sdk: this.o.sdk, z: this.o.z,
       wt: this.o.worktrees ?? new Worktrees({ root, env: gitEnv(this.o.parentEnv) }),
-      launch: (node, content, { resume }) => this.launch(node, content, resume),
+      launch: (node, content, { resume, account }) => this.launch(node, content, resume, account),
       live: (sid) => this.live(sid),
       sendDurable: (f) => this.o.link.sendDurable(f),
       emit: (sid, e) => this.emitFor(sid)(e),
       casaFeatures: () => this.casaFeatures,
       accountUsage: () => this.book.summary(),
       // Only a casa that speaks accounts1 can record a worker on another
-      // account; an older one would file it under the default, so until then
-      // every worker stays on the default.
-      pickAccount: async () => (this.casaFeatures.includes('accounts1') ? this.book.choose() : { account: this.c.account, reason: null }),
+      // account; an older one would file it under its one account.
+      pickAccount: async () => (this.casaFeatures.includes('accounts1') ? this.book.choose() : { account: this.legacy, reason: null }),
       limits: this.c.teamLimits,
       statePath: this.c.teamStateFile ?? null,
-      account: this.c.account, machine: this.c.machine,
+      machine: this.c.machine,
       log: this.log,
       // A manager waiting for its limit to reset is not woken by its workers' news: it would only hit the limit again.
       limitWait: (sid) => this.resumer.get(sid)?.state === 'scheduled',
@@ -211,8 +226,8 @@ export class Runner {
    * tools are read-only, so it never needs a prompt), a worker in bypassPermissions. Either way it is an
    * ordinary RunnerSession: the same env builder, the same two gates.
    */
-  launch(node, content, resume) {
-    const prev = this.live(node.sid);
+  launch(node, content, resume, fixed) {
+    const prev = this.reusable(node.sid);
     if (prev) { prev.push(content); return prev; }
     // Updating: a WORKER refuses (its caller is a manager's tool, which reports
     // runner_updating). A MANAGER's start comes from a timer or a turn end
@@ -220,7 +235,7 @@ export class Runner {
     // message; it is held instead and delivered after the restart.
     if (this.updating && !node.parent) return this.hold(node, content, resume);
     const mode = node.role === 'manager' ? MANAGER_MODE : node.parent ? 'bypassPermissions' : (MODES.includes(node.mode) ? node.mode : this.fallbackMode());
-    const s = this.newSession({ sid: node.sid, cwd: node.cwd, mode, model: node.model, title: resume ? undefined : node.title ?? undefined, resume, account: node.account ?? undefined });
+    const s = this.newSession({ sid: node.sid, cwd: node.cwd, mode, model: node.model, title: resume ? undefined : node.title ?? undefined, resume, account: node.account ?? undefined, fixed });
     s.push(content);
     return s;
   }
@@ -228,7 +243,7 @@ export class Runner {
   /** Only if casa sent no valid mode: this machine's default, else casa's. */
   fallbackMode() { return this.c.defaultMode ?? 'bypassPermissions'; }
 
-  makeEnv(account = this.c.account) {
+  makeEnv(account) {
     return buildSdkEnv({
       parent: this.o.parentEnv,
       token: this.o.readToken(account),
@@ -239,13 +254,14 @@ export class Runner {
 
   hello() {
     return {
-      runner: this.c.runner, account: this.c.account, machine: this.c.machine,
+      // `account`: legacy, for a casa before 2026-12-04 (it checked it); current casa only checks it is one of this runner's.
+      runner: this.c.runner, account: this.legacy, machine: this.c.machine,
       platform: process.platform, version: VERSION, sdk: this.o.sdkVersion ?? null,
       projects: this.c.projects, models: this.models, commands: this.commands,
       fault: this.fault,
       defaultMode: this.c.defaultMode ?? null,
       usage: this.usage ?? null,
-      accounts: this.book.summary(),
+      accounts: this.accountsSummary(),
       features: RUNNER_FEATURES.filter((f) => (f !== 'team1' || this.team) && (f !== 'update1' || this.o.updater) && (f !== 'projects1' || this.o.configPath)),
       code: this.code,
       updating: this.updating,
@@ -335,13 +351,24 @@ export class Runner {
     };
   }
 
-  newSession({ sid, cwd, mode, model, title, resume, extras, account }) {
+  newSession({ sid, cwd, mode, model, title, resume, extras, account, fixed }) {
     // An update swaps node_modules (and, on Windows, a live claude.exe would lock it).
     if (this.updating) throw new UpdatingError();
-    const acct = account && this.book.names.includes(account) ? account : this.c.account;
-    // A worker resumed after its account left this machine's config runs on
-    // the default — said on its stream, not done quietly.
-    if (account && acct !== account) this.emitFor(sid)({ k: 'note', level: 'warn', text: `Account ${account} is no longer configured on this machine; this session now runs on ${acct}.` });
+    // The account (accountFor: sticky, moves only off an account at its
+    // limit), unless the caller just chose it (a new worker, with a reason).
+    const before = this.book.sessionAccount(sid) ?? account ?? null;
+    const pick = fixed && this.book.names.includes(fixed) ? { account: fixed, reason: null } : this.accountFor(before);
+    const acct = pick.account;
+    if (before && !this.book.names.includes(before)) {
+      this.emitFor(sid)({ k: 'note', level: 'warn', text: `Account ${before} is no longer configured on this machine; this session now runs on ${acct}.` });
+    } else if (resume && before && before !== acct) {
+      this.emitFor(sid)({ k: 'note', text: `Continuing on the ${acct} account (was ${before})${pick.reason ? `: ${pick.reason}` : ''}.` });
+      this.log(`session ${String(sid).slice(0, 8)} moves from ${before} to ${acct}`);
+    }
+    // A pick among several accounts is said on the session's own stream: which one, and why.
+    if (pick.reason && !(resume && before && before !== acct)) this.emitFor(sid)({ k: 'note', ...(pick.warn ? { level: 'warn' } : {}), text: `Running on the ${acct} account: ${pick.reason}.` });
+    this.book.setSessionAccount(sid, acct);
+    this.team?.setAccount?.(sid, acct, pick.reason);
     const s = new RunnerSession({
       sid, cwd, mode, model, title, resume,
       extras: extras ?? this.team?.extrasFor(sid) ?? null,
@@ -356,17 +383,114 @@ export class Runner {
       upload: this.upload(sid),
       idleMs: this.c.idleMinutes * 60_000,
       maxFileBytes: this.c.maxFileMB * 1024 * 1024,
-      account: acct, machine: this.c.machine,
+      account: acct, accountReason: pick.reason ?? null, machine: this.c.machine,
     });
     this.sessions.set(sid, s);
     this.noteBusy();   // 'starting' is set without a status event
     this.o.onSession?.(sid);
     s.start(null).finally(() => {
-      if (this.sessions.get(sid) === s) this.sessions.delete(sid);
+      // A process replaced by a relaunch on another account (reusable) is not
+      // the session ending: the new one carries on under the same sid.
+      const current = this.sessions.get(sid) === s;
+      if (current) this.sessions.delete(sid);
       this.noteBusy();
-      this.team?.sessionEnded(sid, s.status);
+      if (current) this.team?.sessionEnded(sid, s.status);
     });
     return s;
+  }
+
+  /**
+   * The account a process launched now runs on: { account, reason }.
+   * STICKY (Devon, 2026-12-04: "I don't want constant switching"): a session
+   * that already ran on an account stays on it, because a move re-reads its
+   * whole context uncached. It moves only when that account is at its limit
+   * (or excluded) and another has room. A session with no account yet picks
+   * by the router's rule (src/accounts.mjs): availability only, no default.
+   * With one account it is that one; with a casa that does not know accounts1
+   * (it files every session under one account) it stays on `prev`, else that
+   * one. When no account can take it, it stays on `prev`, else goes to the
+   * account whose limit resets first, SAID on its stream (`warn`): the turn
+   * then meets the limit visibly and auto-resume waits for the reset. With
+   * no usable token at all it throws.
+   */
+  accountFor(prev) {
+    const known = prev && this.book.names.includes(prev) ? prev : null;
+    if (this.book.names.length < 2) return { account: this.book.names[0], reason: null };
+    if (!this.casaFeatures.includes('accounts1')) return { account: known ?? this.legacy, reason: null };
+    if (known && !this.book.atLimit(known)) return { account: known, reason: null };
+    this.book.freshenStale();
+    try {
+      const p = this.book.pickNow();
+      if (known && this.book.atLimit(p.account)) return { account: known, reason: null };
+      return p;
+    } catch (e) {
+      const to = known ?? this.book.soonest();
+      if (!to) throw new Error(`no account can take this session: ${e.message.replace(/^no account can take a session: /, '')}`);
+      return { account: to, reason: `no account has room (${e.message.replace(/^no account can take a session: /, '')}); staying on ${to}${known ? '' : ', the first to reset'}, so this turn will likely stop at its limit`, warn: true };
+    }
+  }
+
+  /** The account summary for casa. `default` is legacy, for a casa before 2026-12-04 (it checked it); current casa ignores it. */
+  accountsSummary() {
+    return { ...this.book.summary(), default: this.legacy };
+  }
+
+  /**
+   * Before a NEW session picks its account (phone or manager start): probe
+   * the accounts whose numbers are stale or unchecked, waiting at most
+   * PICK_WAIT_MS, so the pick is by real availability rather than guesswork.
+   */
+  async freshenForPick() {
+    if (this.book.names.length < 2 || !this.casaFeatures.includes('accounts1')) return;
+    await this.book.freshenStale(this.o.pickWaitMs ?? PICK_WAIT_MS);
+  }
+
+  /**
+   * Another account to carry a session on `acct` on, if `acct` is at its
+   * limit and one has KNOWN room (fresh numbers; a move re-reads the whole
+   * context uncached, so never onto a guess); else null. accountFor starts
+   * probes of stale accounts, so the next look can see them.
+   */
+  switchTarget(acct) {
+    if (!this.book.atLimit(acct)) return null;
+    let next;
+    try { next = this.accountFor(acct).account; } catch { return null; }
+    if (next === acct || this.book.atLimit(next)) return null;
+    return this.book.evaluateNow(next).fresh ? next : null;
+  }
+
+  /**
+   * Usage checks of every account, at start-up (casa welcomed accounts1) and
+   * whenever a token file appears or changes (polled every ACCOUNT_TICK_MS).
+   */
+  checkAccounts() {
+    if (this.book.names.length < 2 || !this.casaFeatures.includes('accounts1')) return Promise.resolve([]);
+    return this.book.checkAccounts().catch((e) => { this.log(`accounts: check failed: ${e.message}`); return []; });
+  }
+
+  /** Start the account watcher (main.mjs; stopped by stopAccountTimer). */
+  startAccountTimer() {
+    if (this.accountTimer) return;
+    this.accountTimer = setInterval(() => { this.checkAccounts(); }, ACCOUNT_TICK_MS);
+    this.accountTimer.unref?.();
+  }
+
+  stopAccountTimer() { clearInterval(this.accountTimer); this.accountTimer = null; }
+
+  /**
+   * The live process for `sid` to push into, or null to launch a new one.
+   * A process sitting between turns on an account at its limit is shut down
+   * when another account has room, so the relaunch carries the conversation
+   * on there instead of hitting the same limit (Devon, 2026-12-04).
+   */
+  reusable(sid) {
+    const s = this.live(sid);
+    if (!s || MID_TURN.includes(s.status)) return s;
+    const to = this.switchTarget(s.o.account ?? this.legacy);
+    if (!to) return s;
+    this.log(`session ${String(sid).slice(0, 8)}: ${s.o.account ?? this.legacy} is at its limit; relaunching on ${to}`);
+    s.shutdown();
+    return null;
   }
 
   /**
@@ -374,10 +498,11 @@ export class Runner {
    * probe). The book checks it against the other accounts' fingerprints
    * first: a reading that carries another account's weekly reset faults the
    * session that produced it and is not recorded (src/accounts.mjs).
-   * Published to casa ephemerally now; the default account's also rides every
-   * hello so a casa restart shows it without waiting for the next turn.
+   * Published to casa ephemerally now; every account's last reading also
+   * rides the hello's account summary (and `usage`, legacy, the one an older
+   * casa files everything under), so a casa restart shows them at once.
    */
-  noteUsage(windows, account = this.c.account, sid = null) {
+  noteUsage(windows, account = this.legacy, sid = null) {
     const r = this.book.note(account, windows);
     if (r.mismatch) {
       const s = sid ? this.live(sid) : null;
@@ -385,9 +510,9 @@ export class Runner {
       return;
     }
     const u = { windows, at: Date.now() };
-    if (account === this.c.account) this.usage = u;
-    // An older casa stores every usage frame as the runner's (default) account.
-    if (account === this.c.account || this.casaFeatures.includes('accounts1')) this.o.link.send({ type: 'usage', account, ...u });
+    if (account === this.legacy) this.usage = u;
+    // An older casa (no accounts1) stores every usage frame under its one account.
+    if (account === this.legacy || this.casaFeatures.includes('accounts1')) this.o.link.send({ type: 'usage', account, ...u });
   }
 
   /** A session's billing fault says something about its ACCOUNT too: overage keeps workers off it for a while. */
@@ -402,8 +527,9 @@ export class Runner {
   /** A turn ended on the usage limit: schedule its resume (src/autoresume.mjs). */
   onLimited(sid, s, l) {
     if (s.faulted) return;
+    this.book.noteLimit(s.o.account ?? this.legacy, l ?? {});
     this.resumer.limited(sid, l, {
-      cwd: s.o.cwd, mode: s.mode, model: s.model, account: s.o.account ?? this.c.account,
+      cwd: s.o.cwd, mode: s.mode, model: s.model, account: s.o.account ?? this.legacy,
       bare: this.bare.has(sid), team: !!this.team?.get(sid),
     });
   }
@@ -412,7 +538,9 @@ export class Runner {
    * Is a due resume still wanted, and does its account have room? Never for
    * a session Devon archived/stopped or a worker that finished; never while
    * its account's own readings say a window is still at its limit (then it
-   * moves to that window's reset). Accounts are never switched.
+   * moves to that window's reset). The account checked is the one the
+   * resume will run on: its live process's, else the one a launch picks now,
+   * so a session limited on one account resumes on another with room.
    */
   async resumeCheck(e) {
     if (this.updating || this.draining) return { wait: 'the runner is updating' };
@@ -424,39 +552,50 @@ export class Runner {
     const s = this.live(e.sid);
     if (s?.faulted) return { skip: 'it faulted' };
     if (s && MID_TURN.includes(s.status)) return { skip: 'it is already running again' };
-    const f = this.book.activeFault(e.account);
-    if (f) return f.until ? { later: f.until, why: `its account ${e.account} is excluded until then: ${f.detail}` } : { skip: `its account ${e.account} is excluded: ${f.detail}` };
+    let acct;
+    try { acct = s ? (this.switchTarget(s.o.account ?? this.legacy) ?? s.o.account ?? this.legacy) : this.accountFor(e.account).account; } catch (x) { return { skip: x.message }; }
+    const f = this.book.activeFault(acct);
+    if (f) return f.until ? { later: f.until, why: `its account ${acct} is excluded until then: ${f.detail}` } : { skip: `its account ${acct} is excluded: ${f.detail}` };
     const now = this.o.now?.() ?? Date.now();
-    const w = this.book.usage.get(e.account)?.windows ?? {};
+    const w = this.book.usage.get(acct)?.windows ?? {};
     const full = Object.entries(w).filter(([, x]) => x && Number.isFinite(x.resetsAt) && x.resetsAt * 1000 > now && (x.status === 'rejected' || x.utilization >= 1));
     if (full.length) {
       const [k, x] = full.reduce((a, b) => (b[1].resetsAt > a[1].resetsAt ? b : a));
-      return { later: x.resetsAt * 1000, why: `${e.account}'s ${k.replace('_', '-')} window is still at its limit; moved to its reset` };
+      // Every account is at its limit: try again when the FIRST of them resets.
+      const others = this.book.names.length > 1 && this.casaFeatures.includes('accounts1')
+        ? this.book.names.filter((n) => n !== acct).map((n) => ({ n, l: this.book.limitOf(n) })).filter((o) => o.l && o.l.resetsAt < x.resetsAt * 1000)
+        : [];
+      if (others.length) {
+        const o = others.reduce((a, b) => (b.l.resetsAt < a.l.resetsAt ? b : a));
+        return { later: o.l.resetsAt, why: `every account is at its limit; ${o.n} resets first` };
+      }
+      return { later: x.resetsAt * 1000, why: `${acct}'s ${k.replace('_', '-')} window is still at its limit; moved to its reset` };
     }
     return { go: true };
   }
 
   /** Send the "carry on" message: into the live process, through the team for a node, or by resuming the transcript. */
   resumeNow(e) {
-    const content = [{ type: 'text', text: CONTINUE_TEXT }];
+    const text = e.switchTo ? SWITCH_TEXT : CONTINUE_TEXT;
+    const content = [{ type: 'text', text }];
     const n = this.team?.get(e.sid);
-    this.emitFor(e.sid)({ k: 'user', text: CONTINUE_TEXT, by: 'autoresume' });
+    this.emitFor(e.sid)({ k: 'user', text, by: 'autoresume' });
     if (n) {
       // A worker the last runner process left 'lost' is working again.
       if (n.parent && n.state === 'lost') this.team.setState(n, 'working', null);
       this.launch(n, content, true);
       return;
     }
-    const s = this.live(e.sid);
+    const s = this.reusable(e.sid);
     if (s) { s.push(content); return; }
     const mode = MODES.includes(e.mode) ? e.mode : this.fallbackMode();
-    this.newSession({ sid: e.sid, cwd: e.cwd, mode, model: e.model ?? undefined, resume: true, extras: e.bare ? WRITER_EXTRAS : undefined }).push(content);
+    this.newSession({ sid: e.sid, cwd: e.cwd, mode, model: e.model ?? undefined, resume: true, account: e.account ?? undefined, extras: e.bare ? WRITER_EXTRAS : undefined }).push(content);
   }
 
   /** Every account's state to casa (only one that understands it). */
   sendAccounts() {
     if (!this.casaFeatures.includes('accounts1')) return;
-    try { this.o.link.send({ type: 'accounts', ...this.book.summary() }); } catch { /* the next hello carries it */ }
+    try { this.o.link.send({ type: 'accounts', ...this.accountsSummary() }); } catch { /* the next hello carries it */ }
   }
 
   /**
@@ -584,6 +723,8 @@ export class Runner {
         if (t && a.bare) throw new Error('a bare session cannot be a manager');
         if (t) await this.team.addManager({ sid: a.sid, project: p.name, cwd: p.path, ...t });
         if (a.bare) this.bare.add(a.sid);
+        // Picked by availability: stale or unchecked accounts are probed first (bounded wait).
+        await this.freshenForPick();
         const s = this.newSession({ sid: a.sid, cwd: p.path, mode: t ? MANAGER_MODE : a.mode, model: a.model, title: a.title, resume: false, extras: a.bare ? WRITER_EXTRAS : undefined });
         s.push(a.content);
         // Devon's first message: he is owed a reply before any tool call.
@@ -598,7 +739,7 @@ export class Runner {
         this.refuseWorker(a.sid, 'a message from casa');
         this.resumer.clear(a.sid, fromDevon(a) ? 'Devon wrote to it' : 'casa sent it a message', fromDevon(a) ? 'devon' : 'casa');
         const t = this.teamArg(a);
-        let s = this.live(a.sid);
+        let s = this.reusable(a.sid);
         const resumed = !s;
         // Mid-turn, the model only sees this at its next tool result.
         const busy = !!s && !s.closed && ['running', 'starting', 'waiting'].includes(s.status);

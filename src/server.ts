@@ -948,7 +948,7 @@ const claude = claudeAvailableFor((k) => (k === 'CASA_FIXTURE_FILE' ? env.fixtur
     })
   : null;
 if (claude) app.log.info(`claude: built from ${claude.build.commit ? claude.build.commit.slice(0, 7) : 'an unknown commit (no build-info.json; runner versions are shown without a head)'}`);
-if (claude) app.log.info(`claude: ${claudeRunners.entries.length} runner(s) configured: ${claudeRunners.entries.map((e) => `${e.id}/${e.account}`).join(', ')}`);
+if (claude) app.log.info(`claude: ${claudeRunners.entries.length} runner(s) configured: ${claudeRunners.entries.map((e) => `${e.id}/${e.accounts.join('+')}`).join(', ')}`);
 registerClaudeRoutes(app, { hub: claude, policy, audit, signingSecret: env.signingSecret, push });
 
 // The web UI is served from this same origin: one origin means no CORS, and
@@ -1055,7 +1055,7 @@ async function claudeUpgrade(request: any, socket: any, head: any, url: string):
       return;
     }
     claudeWss.handleUpgrade(request, socket, head, (ws) => {
-      audit.log({ user: `runner:${a.entry.id}`, role: 'runner', source: 'system', method: 'WS /api/v1/claude/runner', target: a.entry.account, decision: 'allow', params: { ip } });
+      audit.log({ user: `runner:${a.entry.id}`, role: 'runner', source: 'system', method: 'WS /api/v1/claude/runner', target: a.entry.accounts.join('+'), decision: 'allow', params: { ip } });
       claude.attachRunner(ws, a.entry, ip);
       ws.on('close', (code, reason) => app.log.info(`claude: runner ${a.entry.id} link closed (code ${code}${reason.length ? `, ${reason}` : ''})`));
     });

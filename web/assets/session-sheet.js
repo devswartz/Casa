@@ -90,7 +90,7 @@ export function sessionSheetHtml({ s = null, ov = null, online = true, meter = n
   const curModel = modelOption(models, s.model || '');
   const modelOpts = models.length ? models.map((m) => [m.value, m.label]) : [['', modelWord(s, ov)]];
   if (curModel && !models.some((m) => m.value === curModel)) modelOpts.unshift([curModel, prettyModel(curModel)]);
-  const acct = s.account || r?.account;
+  const acct = s.account;
   const kind = manager ? 'Manager' : worker ? 'Worker' : 'Session';
   const usage = accountUsageLine(s, ov);
   const ctxLine = [s.tokens_out ? `${tokens(s.tokens_in)} in · ${tokens(s.tokens_out)} out` : '', meter?.ctx != null ? `${ktok(meter.ctx)} context` : ''].filter(Boolean).join(' · ');
@@ -101,6 +101,7 @@ export function sessionSheetHtml({ s = null, ov = null, online = true, meter = n
   return `<div class="sggrab"></div>
     <h3>${esc(s.title)}</h3>
     <p class="sgsub">${[kind, esc(machineName(r, ov) || s.machine || s.runner), acct ? `${esc(accountLabel(acct))} subscription` : ''].filter(Boolean).join(' · ')}</p>
+    ${acct && s.account_reason && !worker ? `<p class="sgsub">Picked: ${esc(s.account_reason)}</p>` : ''}
     ${worker ? '' : `${row('Model', seg('model', modelOpts, curModel, !online))}
     ${row('Permissions', seg('mode', MODES.map(([k]) => [k, modeWord(k)]), s.mode, false))}`}
     ${manager ? row('Ask before deploy', `<label class="sgsw"><input type="checkbox" data-ss-askdeploy${askDeploy ? ' checked' : ''}><i></i><s>${askDeploy ? 'On' : 'Off'}</s></label>`) : ''}

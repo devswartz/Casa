@@ -18,7 +18,8 @@ export function parseConfig(text) {
   const c = JSON.parse(stripComments(text));
   const need = (k) => { if (!c[k]) throw new Error(`runner config: "${k}" is required`); return c[k]; };
   need('runner'); need('machine'); need('casa'); need('secretFile');
-  const accounts = parseAccounts(c);
+  const deprecated = [];
+  const accounts = parseAccounts(c, deprecated);
   if (!/^wss?:\/\//.test(c.casa)) throw new Error('runner config: "casa" must be a ws:// or wss:// URL');
   if (!Array.isArray(c.projects) || c.projects.length === 0) throw new Error('runner config: list at least one project');
   const seen = new Set();
@@ -35,15 +36,18 @@ export function parseConfig(text) {
   if (c.projectRoots != null && (!Array.isArray(c.projectRoots) || !c.projectRoots.every((r) => typeof r === 'string' && isAbsolute(r)))) throw new Error('runner config: "projectRoots" must be a list of absolute paths');
   return {
     runner: String(c.runner),
-    // The DEFAULT account: managers and phone sessions run on it, and casa
-    // pins it per runner. `accounts` lists every account this machine has a
-    // token for (the default first); workers are routed among them.
-    account: accounts[0].name,
+    // Every account this machine has a token for. There is NO default
+    // (Devon, 2026-12-04): every session is routed by availability
+    // (src/accounts.mjs); the order here means nothing.
     accounts,
+    // Only for a casa that predates several accounts (runner.mjs `legacy`):
+    // the deprecated "account" when given, else the first account.
+    legacyAccount: c.account != null && accounts.some((a) => a.name === String(c.account)) ? String(c.account) : accounts[0].name,
+    // One line each for main.mjs to log; never an error.
+    deprecated,
     machine: String(c.machine),
     casa: String(c.casa),
     secretFile: String(c.secretFile),
-    tokenFile: accounts[0].tokenFile,
     accountStateFile: c.accountStateFile ? String(c.accountStateFile) : null,
     tz: c.tz ? String(c.tz) : 'America/Chicago',
     configDir: c.configDir ? String(c.configDir) : null,
@@ -80,12 +84,13 @@ export function parseConfig(text) {
 }
 
 /**
- * The accounts, default first. The old single-account form
- * (`account` + `tokenFile`) is a one-entry list. With `accounts`, `account`
- * names the default (else the first entry is), and a top-level `tokenFile`
- * is not needed.
+ * The accounts, in config order (which means nothing: no default). The old
+ * single-account form (`account` + `tokenFile`) is a one-entry list. With
+ * `accounts`, an `account` key (it named the default, before 2026-12-04) and
+ * a matching top-level `tokenFile` are IGNORED with a deprecation line pushed
+ * on `deprecated`, so an old config still loads.
  */
-export function parseAccounts(c) {
+export function parseAccounts(c, deprecated = []) {
   let list;
   if (c.accounts != null) {
     if (!Array.isArray(c.accounts) || !c.accounts.length) throw new Error('runner config: "accounts" must be a non-empty list');
@@ -93,16 +98,13 @@ export function parseAccounts(c) {
       if (!a?.name || !a?.tokenFile) throw new Error('runner config: each account needs a name and a tokenFile');
       return { name: String(a.name), tokenFile: String(a.tokenFile), ...(a.allowSharedReset === true ? { allowSharedReset: true } : {}) };
     });
-    if (c.account != null && !list.some((a) => a.name === String(c.account))) throw new Error(`runner config: the default "account" ${c.account} is not in "accounts"`);
     checkAccounts(list);
-    if (c.tokenFile != null && c.account == null) throw new Error('runner config: with "accounts", give each account its own tokenFile (and "account" for the default), not a top-level "tokenFile"');
+    if (c.account != null) deprecated.push(`runner config: "account": ${JSON.stringify(String(c.account)).slice(0, 40)} is deprecated and ignored: there is no default account, every session is picked by availability (remove the key)`);
     if (c.tokenFile != null) {
-      const d = list.find((a) => a.name === String(c.account));
-      if (d.tokenFile !== String(c.tokenFile)) throw new Error(`runner config: top-level "tokenFile" disagrees with account ${d.name}'s`);
+      if (!list.some((a) => a.tokenFile === String(c.tokenFile))) throw new Error('runner config: with "accounts", give each account its own tokenFile, not a top-level "tokenFile"');
+      deprecated.push('runner config: top-level "tokenFile" is ignored with "accounts" (remove it)');
     }
-    checkAccounts(list);
-    const def = c.account != null ? String(c.account) : list[0].name;
-    return [list.find((a) => a.name === def), ...list.filter((a) => a.name !== def)];
+    return list;
   }
   if (!c.account) throw new Error('runner config: "account" is required');
   if (!c.tokenFile) throw new Error('runner config: "tokenFile" is required');

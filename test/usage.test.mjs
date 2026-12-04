@@ -151,7 +151,7 @@ test('ingest: idempotent by message.id, per-field max and tools union across fra
   assert.equal(st.rowsSince(0).length, 2);
 });
 
-function service(st, { casa = new Set(), runners = [{ id: 'ct105', account: 'personal', machine: 'CT105', online: true }], snaps = [] } = {}) {
+function service(st, { casa = new Set(), runners = [{ id: 'ct105', accounts: ['personal'], machine: 'CT105', online: true }], snaps = [] } = {}) {
   return new UsageService(st, { tz: 'America/Chicago', casaIds: () => casa, runners: () => runners, snaps: () => snaps });
 }
 
@@ -367,19 +367,21 @@ test('windowsOf: latest snapshot per window, forecast from its own instant, none
   assert.equal(none.five_hour.forecast, null);
 });
 
-test('overview: each runner carries its account\'s windows (the list header refreshes them)', async () => {
+test('overview: each runner\'s accounts carry their windows (the list header refreshes them)', async () => {
   const store = new ClaudeStore(mkdtempSync(join(tmpdir(), 'casa-usage-')));
   const { entries } = parseRunners(`ct105:personal:${secretHash(SECRET)},workpc:work:${secretHash('w'.repeat(48))}`);
   const hub = new ClaudeHub(store, entries, { push: null, audit: { log: () => {} }, log: () => {}, signingSecret: 's' });
   const resets = Math.round(Date.now() / 1000) + 3600;
   store.addRateLimit({ runner: 'ct105', account: 'personal', session_id: null, ts: Date.now() - 1000, info: {},
     windows: { five_hour: { utilization: 0.12, resetsAt: resets }, seven_day: { utilization: 0.75, resetsAt: resets + 6 * 86_400 - 3600 } } });   // 1 day into 7
-  const [p, w] = hub.overview().runners;
+  const [p0, w0] = hub.overview().runners;
+  const p = p0.accounts[0];
+  const w = w0.accounts[0];
   assert.equal(p.limits.five_hour.util, 0.12);
   assert.equal(p.limits.seven_day.util, 0.75);
   assert.equal(p.limits.seven_day.forecast.tone, 'red');
   assert.equal(p.limits.five_hour.forecast.judged, false, '12% is under the floor');
   assert.equal(w.limits.five_hour.util, null, 'the work account has never reported: no number, not zero');
   hub.useStore.setSettings({ pace_floor_pct: 0 }, 't');
-  assert.equal(hub.overview().runners[0].limits.five_hour.forecast.judged, true, 'the floor setting reaches the header');
+  assert.equal(hub.overview().runners[0].accounts[0].limits.five_hour.forecast.judged, true, 'the floor setting reaches the header');
 });

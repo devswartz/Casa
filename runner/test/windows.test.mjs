@@ -31,6 +31,15 @@ test('windows: the supervisor restarts at once on the runner\'s update exit code
   assert.match(sup, /while \(\$true\)/);
 });
 
+test('windows: stopping the task stops the runner (the supervisor watches the conhost it runs under)', () => {
+  // Stop-ScheduledTask ends only the headless conhost; powershell and node lived on (Work PC 2026-12-04).
+  assert.match(sup, /\$hp\.ProcessName -eq 'conhost'/);
+  assert.match(sup, /\$h\.StartTime -eq \$HostStart/, 'a reused pid is not mistaken for the host');
+  assert.match(sup, /ParentProcessId -eq \$SupPid -and \$_\.CommandLine -match 'main\\.mjs'/, 'only its own node');
+  assert.match(sup, /Stop-Process -Id \$SupPid -Force/);
+  assert.match(sup, /AddArgument\(\$hostPid\)\.AddArgument\(\$hostStart\)/);
+});
+
 test('windows: the task is hidden, at logon, the user\'s own rights (never SYSTEM), no time limit, restarts on failure', () => {
   assert.match(inst, /New-ScheduledTaskTrigger -AtLogOn -User \$user/);
   assert.match(inst, /-LogonType Interactive -RunLevel Limited/);

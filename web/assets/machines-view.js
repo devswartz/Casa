@@ -91,13 +91,13 @@ export function runnerCodeHtml(r, ov, now = Date.now()) {
 export function routingWords(r) {
   if (!multiAccount(r)) return '';
   const pin = r.worker_account && r.worker_account !== 'auto' ? r.worker_account : null;
-  return pin ? `Every new worker runs on ${accountLabel(pin)}.` : 'Each new worker runs on the account with the most room at its reset.';
+  return pin ? `Every new session runs on ${accountLabel(pin)} (pinned).` : 'Each new session runs on the account with the most room left; there is no default.';
 }
 
 export function machineCardHtml(r, ov, ext = {}, now = Date.now()) {
   const st = runnerState(r, ov);
   const since = r.online ? '' : r.last_seen ? `last seen ${ago(r.last_seen, now)}` : 'not seen yet';
-  const accts = (r.accounts || []).length ? r.accounts : [{ name: r.account, default: true }];
+  const accts = r.accounts || [];
   const err = lastError(r, ov, ext, now);
   const projs = (r.projects || []).map((p) => p.name);
   const shown = projs.slice(0, MAX_PROJECTS);
@@ -106,8 +106,8 @@ export function machineCardHtml(r, ov, ext = {}, now = Date.now()) {
     <h4><i></i><b>${esc(machineName(r, ov))}</b><s>${esc(STATE[word])}${since ? ` · ${esc(since)}` : ''}</s>${wakeButtonHtml(r)}</h4>
     ${wakeResultHtml(r, now)}${wakeNote(r)}
     <dl>
-      <dt>${accts.length > 1 ? 'Accounts' : 'Account'}</dt><dd>${accts.map((a) => `${esc(accountLabel(a.name))}${accts.length > 1 && a.default ? ' <s>manager</s>' : ''}`).join(' · ')}</dd>
-      ${multiAccount(r) ? `<dt>New workers</dt><dd>${workerAccountHtml(r)}<p>${esc(routingWords(r))}</p></dd>` : ''}
+      <dt>${accts.length > 1 ? 'Accounts' : 'Account'}</dt><dd>${accts.map((a) => `${esc(accountLabel(a.name))}${a.token_state === 'missing' ? ' <s>no token on this PC</s>' : ''}`).join(' · ')}</dd>
+      ${multiAccount(r) ? `<dt>New sessions</dt><dd>${workerAccountHtml(r)}<p>${esc(routingWords(r))}</p></dd>` : ''}
       ${projs.length ? `<dt>Projects</dt><dd class="mchips">${shown.map((n) => `<span>${esc(n)}</span>`).join('')}${projs.length > shown.length ? `<span class="more">+${projs.length - shown.length}</span>` : ''}</dd>` : ''}
       ${runnerCodeHtml(r, ov, now)}
       ${err ? `<dt>Problem</dt><dd class="merr">${esc(err)}</dd>` : ''}

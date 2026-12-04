@@ -34,7 +34,6 @@ function book({ tokens = TOKENS, probe, now, statePath = null, accounts } = {}) 
   const probes = [];
   const b = new AccountBook({
     accounts: accounts ?? [{ name: 'personal', tokenFile: '/p' }, { name: 'work', tokenFile: '/w' }],
-    def: 'personal',
     readToken: (n) => { if (!tokens[n]) throw new Error(`ENOENT ${n}`); return tokens[n]; },
     statePath, now: () => clock.t,
     probe: async (n) => { probes.push(n); if (!probe) throw new Error('no probe in this test'); return probe(n); },
@@ -64,13 +63,13 @@ test('constants: 6-hour use-it-or-lose-it window, 97.5% week and 5-hour ceilings
 
 test('decide: the 2026-12-02 case — work just reset at 5%, personal at 96% resetting in 34 h -> work', () => {
   const now = Date.UTC(2026, 11, 2, 16, 10);
-  const r = decide([ev('personal', 0.96, now + 34 * H), ev('work', 0.05, now + 7 * D - 10 * 60_000)], { def: 'personal', now });
+  const r = decide([ev('personal', 0.96, now + 34 * H), ev('work', 0.05, now + 7 * D - 10 * 60_000)], { now });
   assert.equal(r.account, 'work');
   // 96% is under WEEK_MAX (97.5%) now, so personal is still a candidate; work simply has more room.
-  assert.match(r.reason, /^work: 95% of its week left \(resets \w{3} \d\d:\d\d\) vs personal 4% left \(resets \w{3} \d\d:\d\d\)$/);
+  assert.match(r.reason, /^work: most room left, 95% of its week left \(resets \w{3} \d\d:\d\d\) vs personal 4% left \(resets \w{3} \d\d:\d\d\)$/);
   // Above WEEK_MAX it is left alone instead.
-  const r98 = decide([ev('personal', 0.98, now + 34 * H), ev('work', 0.05, now + 7 * D - 10 * 60_000)], { def: 'personal', now });
-  assert.match(r98.reason, /^work: 95% of its week left \(resets \w{3} \d\d:\d\d\) vs personal at 98% of its week \(resets \w{3} \d\d:\d\d\)$/);
+  const r98 = decide([ev('personal', 0.98, now + 34 * H), ev('work', 0.05, now + 7 * D - 10 * 60_000)], { now });
+  assert.match(r98.reason, /^work: most room left, 95% of its week left \(resets \w{3} \d\d:\d\d\) vs personal at 98% of its week \(resets \w{3} \d\d:\d\d\)$/);
 });
 
 test('decide: the same accounts through the book — a burst of readings is not extrapolated', async () => {
@@ -88,16 +87,16 @@ test('decide: the same accounts through the book — a burst of readings is not 
 
 test('decide: near its reset with room left, an account wins however full it is (use it or lose it)', () => {
   const now = T0;
-  const r = decide([ev('personal', 0.96, now + 3 * H), ev('work', 0.11, now + 4 * D)], { def: 'personal', now });
+  const r = decide([ev('personal', 0.96, now + 3 * H), ev('work', 0.11, now + 4 * D)], { now });
   assert.equal(r.account, 'personal');
   assert.match(r.reason, /^personal: 4% of its week left, resets \w{3} \d\d:\d\d \(in 3 h\): use it or lose it vs work 89% left \(resets \w{3} \d\d:\d\d\)$/);
   // Just outside the window: it is left alone at 98%, and work has the room.
-  assert.equal(decide([ev('personal', 0.98, now + NEAR_RESET_MS + 60_000), ev('work', 0.11, now + 4 * D)], { def: 'personal', now }).account, 'work');
+  assert.equal(decide([ev('personal', 0.98, now + NEAR_RESET_MS + 60_000), ev('work', 0.11, now + 4 * D)], { now }).account, 'work');
 });
 
 test('decide: several near their reset -> the earliest reset wins', () => {
   const now = T0;
-  const r = decide([ev('personal', 0.5, now + 5 * H), ev('work', 0.99, now + 2 * H), ev('spare', 0.1, now + 3 * D)], { def: 'personal', now });
+  const r = decide([ev('personal', 0.5, now + 5 * H), ev('work', 0.99, now + 2 * H), ev('spare', 0.1, now + 3 * D)], { now });
   assert.equal(r.account, 'work');
   assert.match(r.reason, /^work: 1% of its week left, resets .* \(in 2 h\): use it or lose it vs personal 50% left, resets .*; spare 90% left/);
 });
@@ -105,48 +104,101 @@ test('decide: several near their reset -> the earliest reset wins', () => {
 test('decide: personal at 98% not near its reset, work over its 5-hour window -> refused, with both reasons', () => {
   const now = T0;
   assert.throws(
-    () => decide([ev('personal', 0.98, now + 2 * D), hard5('work')], { def: 'personal', now }),
-    (e) => /^no account can take a worker: personal is at 98% of its week; it resets \w{3} \d\d:\d\d, beyond the 6-hour use-it-or-lose-it window; work is at 99% of its 5-hour window$/.test(e.message),
+    () => decide([ev('personal', 0.98, now + 2 * D), hard5('work')], { now }),
+    (e) => /^no account can take a session: personal is at 98% of its week; it resets \w{3} \d\d:\d\d, beyond the 6-hour use-it-or-lose-it window; work is at 99% of its 5-hour window$/.test(e.message),
   );
 });
 
 test('decide: between two healthy accounts the most room left wins', () => {
   const now = T0;
-  const r = decide([ev('personal', 0.6, now + D), ev('work', 0.3, now + 6 * D)], { def: 'personal', now });
+  const r = decide([ev('personal', 0.6, now + D), ev('work', 0.3, now + 6 * D)], { now });
   assert.equal(r.account, 'work');
-  assert.match(r.reason, /^work: 70% of its week left \(resets \w{3} \d\d:\d\d\) vs personal 40% left \(resets \w{3} \d\d:\d\d\)$/);
+  assert.match(r.reason, /^work: most room left, 70% of its week left \(resets \w{3} \d\d:\d\d\) vs personal 40% left \(resets \w{3} \d\d:\d\d\)$/);
   // A hard exclusion is listed with its reason.
-  const x = decide([ev('personal', 0.89, now + D), hard5('work')], { def: 'personal', now });
+  const x = decide([ev('personal', 0.89, now + D), hard5('work')], { now });
   assert.equal(x.account, 'personal');
   assert.match(x.reason, /work is at 99% of its 5-hour window/);
 });
 
 test('decide: a pin is honoured at 99% of the week (Devon chose it); hard exclusions still refuse it', () => {
   const now = T0;
-  const r = decide([ev('work', 0.99, now + 3 * D)], { def: 'personal', mode: 'work', now });
+  const r = decide([ev('work', 0.99, now + 3 * D)], { mode: 'work', now });
   assert.equal(r.account, 'work');
   assert.match(r.reason, /^work: pinned by Devon; 1% of its week left, resets \w{3} \d\d:\d\d$/);
-  assert.throws(() => decide([hard5('work')], { def: 'personal', mode: 'work', now }), /pinned to work, but work is at 99%/);
-  assert.throws(() => decide([], { def: 'personal', mode: 'work', now }), /which this machine does not have/);
+  assert.throws(() => decide([hard5('work')], { mode: 'work', now }), /pinned to work, but work is at 99%/);
+  assert.throws(() => decide([], { mode: 'work', now }), /which this machine does not have/);
 });
 
-test('decide: stale-unknown falls back to the default; an excluded default, or one over its week, never does', () => {
+test('decide: no default — with no known room, an unknown account is taken by the neutral rule (least recently used, then alphabetical)', () => {
   const now = T0;
-  const stale = { name: 'work', hard: false, fresh: false, why: 'usage unknown for 45 min (checks capped at 2/hour)' };
-  const r = decide([{ name: 'personal', hard: false, fresh: false, why: 'usage never seen' }, stale], { def: 'personal', now });
+  const unk = (name, why = 'usage never seen') => ({ name, hard: false, fresh: false, why });
+  const stale = unk('work', 'usage unknown for 45 min (checks capped at 2/hour)');
+  // Never used either: alphabetical, whatever the config order.
+  const r = decide([stale, unk('personal')], { now });
   assert.equal(r.account, 'personal');
-  assert.match(r.reason, /^personal \(the default\): work usage unknown for 45 min.*; personal's own usage is unknown too$/);
-  // Another account over its week and the default unknown: still the default, saying why.
-  const r2 = decide([{ name: 'personal', hard: false, fresh: false, why: 'usage never seen' }, ev('work', 0.98, now + 3 * D)], { def: 'personal', now });
+  assert.match(r.reason, /^personal: no account has known room, so the least recently used one whose usage is unknown \(personal usage never seen\); work usage unknown for 45 min/);
+  assert.doesNotMatch(r.reason, /default/);
+  // Least recently used wins over alphabetical (round-robin across new sessions).
+  assert.equal(decide([unk('personal'), stale], { now, lastUsed: { personal: now - 1000, work: now - 5000 } }).account, 'work');
+  assert.equal(decide([unk('personal'), stale], { now, lastUsed: { personal: now - 1000 } }).account, 'work', 'never used counts as oldest');
+  // An account with KNOWN room always beats an unknown one.
+  assert.equal(decide([unk('alpha'), ev('work', 0.9, now + 3 * D)], { now }).account, 'work');
+  // Known to be over its week: an unknown account is taken instead, saying why.
+  const r2 = decide([unk('personal'), ev('work', 0.98, now + 3 * D)], { now });
   assert.equal(r2.account, 'personal');
   assert.match(r2.reason, /work is at 98% of its week; it resets/);
-  // The default excluded: refused with every reason.
-  assert.throws(() => decide([hard5('personal', 0.99), stale], { def: 'personal', now }), /no account can take a worker: personal is at 99%.*work usage unknown/);
-  // The default KNOWN to be over its week: not a fallback.
-  assert.throws(() => decide([ev('personal', 0.98, now + 3 * D), stale], { def: 'personal', now }), /no account can take a worker: personal is at 98% of its week; it resets .*beyond the 6-hour.*; work usage unknown/);
+  // Excluded accounts are never taken; with nothing else it is refused with every reason.
+  assert.equal(decide([hard5('alpha', 0.99), stale], { now }).account, 'work');
+  assert.throws(() => decide([hard5('personal', 0.99), { name: 'work', hard: true, why: 'has no token on this PC' }], { now }), /^Error: no account can take a session: personal is at 99% of its 5-hour window; work has no token on this PC$/);
+  assert.throws(() => decide([ev('personal', 0.98, now + 3 * D), hard5('work')], { now }), /no account can take a session: personal is at 98% of its week; it resets .*beyond the 6-hour.*; work is at 99%/);
   // One account: nothing chosen, nothing to explain (no choice to make, so WEEK_MAX does not apply).
-  assert.deepEqual(decide([{ name: 'personal', hard: false, fresh: false, why: 'x' }], { def: 'personal' }), { account: 'personal', reason: null });
-  assert.deepEqual(decide([ev('personal', 0.95, now + 3 * D)], { def: 'personal', now }), { account: 'personal', reason: null });
+  assert.deepEqual(decide([unk('personal', 'x')], {}), { account: 'personal', reason: null });
+  assert.deepEqual(decide([ev('personal', 0.95, now + 3 * D)], { now }), { account: 'personal', reason: null });
+});
+
+test('book: unknown usage is probed first, then the fresh numbers pick; still unknown (probe capped) -> neutral rule, never config order', async () => {
+  const p = book({ accounts: [{ name: 'work', tokenFile: '/w' }, { name: 'personal', tokenFile: '/p' }], probe: (n) => (n === 'work' ? win(0.9, R_WORK) : win(0.2, R_PERSONAL)) });
+  const r = await p.b.choose();
+  assert.deepEqual(p.probes.sort(), ['personal', 'work']);
+  assert.equal(r.account, 'personal', 'not the first in config order: personal has the most room');
+  assert.match(r.reason, /^personal: most room left/);
+  // Probes failing to give numbers (capped): neutral rule, and it rotates as sessions start.
+  const q = book({ accounts: [{ name: 'work', tokenFile: '/w' }, { name: 'personal', tokenFile: '/p' }], probe: () => win(0.1, R_WORK) });
+  for (const n of ['work', 'personal']) for (let i = 0; i < PROBE_CAP; i += 1) q.probes.push(n), q.b.probes.set(n, [...(q.b.probes.get(n) ?? []), q.clock.t]);
+  const a = await q.b.choose();
+  assert.equal(a.account, 'personal', 'alphabetical among never-used unknowns');
+  assert.match(a.reason, /no account has known room/);
+  q.b.setSessionAccount('s1', a.account);
+  q.clock.t += 1000;
+  assert.equal((await q.b.choose()).account, 'work', 'then the least recently used');
+});
+
+test('book: an account with no token on this PC is unavailable, not an error; the other is picked automatically', async () => {
+  const enoent = (n) => Object.assign(new Error(`ENOENT: no such file or directory, open '/${n}'`), { code: 'ENOENT' });
+  const { b, probes } = book({ tokens: {}, probe: () => win(0.5, R_WORK) });
+  b.o.readToken = (n) => { if (n === 'personal') throw enoent(n); return TOKENS[n]; };
+  const r = await b.choose();
+  assert.equal(r.account, 'work');
+  assert.match(r.reason, /personal has no token on this PC/);
+  assert.deepEqual(probes, ['work'], 'no probe without a token');
+  const s = b.summary().accounts.find((a) => a.name === 'personal');
+  assert.equal(s.token_state, 'missing');
+  assert.equal(s.token, 'has no token on this PC');
+  assert.equal(s.fault, null, 'not a fault');
+  assert.ok(!('default' in b.summary()) && !('default' in s), 'no default in the summary');
+});
+
+test('book: the work account refused on its 5-hour window until 19:50 -> personal is chosen automatically', async () => {
+  const { b } = book({ probe: () => { throw new Error('not expected'); } });
+  const r5 = Date.UTC(2026, 11, 1, 19, 50) / 1000;
+  b.note('personal', win(0.6, R_PERSONAL));
+  b.note('work', win(0.1, R_WORK + WEEK_S));
+  b.noteLimit('work', { resetsAt: r5, type: 'five_hour' });
+  const r = await b.choose();
+  assert.equal(r.account, 'personal');
+  assert.match(r.reason, /work is at 100% of its 5-hour window/);
+  assert.equal(b.pickNow().account, 'personal');
+  assert.equal(b.soonest(), 'work', 'with nothing available, the first to reset');
 });
 
 test('book: a reading from before the weekly reset is not used as this week\'s', async () => {
@@ -257,7 +309,7 @@ test('book: the 5-hour window above 97.5% and a used-up week exclude the account
   b.note('work', { ...win(1, R_WORK), seven_day: { utilization: 1, resetsAt: R_WORK, status: 'rejected' } });
   assert.match((await b.evaluate('personal')).why, /98% of its 5-hour window/);
   assert.match((await b.evaluate('work')).why, /used its whole 7-day window/);
-  await assert.rejects(b.choose(), /no account can take a worker/);
+  await assert.rejects(b.choose(), /no account can take a session/);
 });
 
 // ------------------------------------------------------------- config ---
@@ -266,22 +318,30 @@ const baseCfg = { runner: 'r', machine: 'M', casa: 'wss://x.invalid/', secretFil
 
 test('config: the old single-account form is a one-entry list (back-compat)', () => {
   const c = parseConfig(JSON.stringify({ ...baseCfg, account: 'personal', tokenFile: '/t' }));
-  assert.equal(c.account, 'personal');
-  assert.equal(c.tokenFile, '/t');
   assert.deepEqual(c.accounts, [{ name: 'personal', tokenFile: '/t' }]);
+  assert.equal(c.legacyAccount, 'personal');
+  assert.deepEqual(c.deprecated, []);
 });
 
-test('config: accounts list, default first, validated', () => {
-  const c = parseConfig(JSON.stringify({ ...baseCfg, account: 'personal', accounts: [{ name: 'work', tokenFile: '/w' }, { name: 'personal', tokenFile: '/p' }] }));
-  assert.equal(c.account, 'personal');
-  assert.equal(c.tokenFile, '/p');
-  assert.deepEqual(c.accounts.map((a) => a.name), ['personal', 'work']);
-  assert.equal(parseConfig(JSON.stringify({ ...baseCfg, accounts: [{ name: 'work', tokenFile: '/w' }] })).account, 'work', 'no "account": the first is the default');
+test('config: accounts list in config order (no default), validated; an old "account" key loads with a deprecation line', () => {
+  const c = parseConfig(JSON.stringify({ ...baseCfg, account: 'personal', tokenFile: '/p', accounts: [{ name: 'work', tokenFile: '/w' }, { name: 'personal', tokenFile: '/p' }] }));
+  assert.deepEqual(c.accounts.map((a) => a.name), ['work', 'personal'], 'not reordered: the order means nothing');
+  assert.ok(!('account' in c), 'no default account in the parsed config');
+  assert.equal(c.legacyAccount, 'personal', 'only for a casa that predates several accounts');
+  assert.equal(c.deprecated.length, 2);
+  assert.match(c.deprecated[0], /"account": "personal" is deprecated and ignored: there is no default account/);
+  const plain = parseConfig(JSON.stringify({ ...baseCfg, accounts: [{ name: 'work', tokenFile: '/w' }] }));
+  assert.deepEqual(plain.deprecated, []);
+  assert.equal(plain.legacyAccount, 'work');
+  // An "account" naming none of the accounts: still loads (ignored), said once.
+  const odd = parseConfig(JSON.stringify({ ...baseCfg, account: 'x', accounts: [{ name: 'a', tokenFile: '/t' }] }));
+  assert.equal(odd.legacyAccount, 'a');
+  assert.equal(odd.deprecated.length, 1);
   const bad = (x, re) => assert.throws(() => parseConfig(JSON.stringify({ ...baseCfg, ...x })), re);
   bad({ accounts: [{ name: 'a', tokenFile: '/t' }, { name: 'a', tokenFile: '/u' }] }, /duplicate account a/);
   bad({ accounts: [{ name: 'a', tokenFile: '/t' }, { name: 'b', tokenFile: '/t' }] }, /share the token file/);
   bad({ accounts: [{ name: 'Work PC', tokenFile: '/t' }] }, /lowercase/);
-  bad({ account: 'x', accounts: [{ name: 'a', tokenFile: '/t' }] }, /not in "accounts"/);
+  bad({ tokenFile: '/z', accounts: [{ name: 'a', tokenFile: '/t' }] }, /its own tokenFile/);
   bad({ accounts: [{ name: 'a' }] }, /needs a name and a tokenFile/);
   bad({ accounts: [] }, /non-empty/);
   bad({ account: 'personal' }, /"tokenFile" is required/);
@@ -309,7 +369,7 @@ function runnerSetup({ workerReset = R_WORK, probe } = {}) {
   // Workers answer with a rate_limit_event carrying their account's windows.
   async function* script(msg, options) {
     const isWorker = /You are a WORKER/.test(options.systemPrompt?.append ?? '');
-    const w = options.env.CLAUDE_CODE_OAUTH_TOKEN === TOKENS.work ? win(0.31, workerReset) : win(0.85, R_PERSONAL);
+    const w = options.env.CLAUDE_CODE_OAUTH_TOKEN === TOKENS.work ? win(0.31, isWorker ? workerReset : R_WORK) : win(0.85, R_PERSONAL);
     yield { type: 'rate_limit_event', rate_limit_info: { status: 'allowed', unifiedWindows: { five_hour: { ...w.five_hour }, seven_day: { ...w.seven_day } } } };
     yield { type: 'assistant', parent_tool_use_id: null, message: { id: `m-${Math.random()}`, content: [{ type: 'text', text: isWorker ? 'working' : 'ok' }] } };
     yield { type: 'result', subtype: 'success', num_turns: 1 };
@@ -346,14 +406,20 @@ function runnerSetup({ workerReset = R_WORK, probe } = {}) {
   return { r, sdk, link, req, call, optsOf, startManager };
 }
 
-test('runner: the manager stays on the default account; a worker runs on the account the router picks, with its token', async () => {
+test('runner: no default — the manager and a worker each run on the account with the most room, with its token', async () => {
   const h = runnerSetup();
   await h.startManager();
-  assert.equal(h.optsOf(MGR).env.CLAUDE_CODE_OAUTH_TOKEN, TOKENS.personal);
+  // The config's old "account": "personal" is ignored: work has the most room (probed before the pick).
+  assert.equal(h.optsOf(MGR).env.CLAUDE_CODE_OAUTH_TOKEN, TOKENS.work);
+  const note = h.link.durable.find((f) => f.type === 'ev' && f.sid === MGR && f.e.k === 'note' && /^Running on the work account: work: most room left/.test(f.e.text));
+  assert.ok(note, 'the pick and its reason are said on the session');
+  const acctEv = h.link.durable.find((f) => f.type === 'ev' && f.sid === MGR && f.e.k === 'account');
+  assert.equal(acctEv.e.name, 'work');
+  assert.match(acctEv.e.reason, /^work: most room left/);
   const w = await h.call(MGR, 'start_worker', { task: 'do x', scope: { paths: ['a.txt'] }, model: 'haiku' });
   assert.equal(w.error, null, w.error);
   assert.equal(w.data.account, 'work');
-  assert.match(w.data.account_reason, /^work: 70% of its week left \(resets \w{3} \d\d:\d\d\) vs personal 15% left/);
+  assert.match(w.data.account_reason, /^work: most room left, 69% of its week left \(resets \w{3} \d\d:\d\d\) vs personal 15% left/);
   assert.equal(h.optsOf(w.data.sid).env.CLAUDE_CODE_OAUTH_TOKEN, TOKENS.work, 'the worker carries the WORK token');
   const spawn = h.link.durable.find((f) => f.type === 'spawn' && f.sid === w.data.sid);
   assert.equal(spawn.account, 'work');
@@ -400,7 +466,7 @@ test('runner: a worker whose rate_limit_event carries ANOTHER account\'s reset i
   assert.equal(h.r.book.activeFault('work').code, 'account_mismatch');
 });
 
-test('runner: until casa welcomes accounts1, every worker stays on the default (an older casa would mislabel it)', async () => {
+test('runner: until casa welcomes accounts1, every session stays on the one account an older casa files it under', async () => {
   const h = runnerSetup();
   h.link.emit('ready', { type: 'welcome', features: ['scan1', 'team1'] });
   await h.startManager();
@@ -410,4 +476,35 @@ test('runner: until casa welcomes accounts1, every worker stays on the default (
   assert.equal(w.data.account_reason, null);
   assert.equal(h.optsOf(w.data.sid).env.CLAUDE_CODE_OAUTH_TOKEN, TOKENS.personal);
   assert.ok(!h.link.sent.some((f) => f.type === 'usage' && f.account === 'work'), 'no work usage frame to an older casa');
+});
+
+test('runner: every account unavailable -> no silent default: the session is told plainly, or refused when no token works', async () => {
+  const SID = 'bbbbbbbb-3333-4333-8333-333333333333';
+  const h = runnerSetup();
+  const r5w = T0 / 1000 + 2 * 3600;
+  const r5p = T0 / 1000 + 3600;
+  // The start-up check of every account lands first (it would overwrite the readings below).
+  await until(() => h.r.book.fp.has('work') && h.r.book.fp.has('personal') && !h.r.book.inflight.size, 4000, 'start-up checks');
+  h.r.book.note('work', win(0.3, R_WORK + WEEK_S));
+  h.r.book.note('personal', win(0.5, R_PERSONAL));
+  h.r.book.noteLimit('work', { resetsAt: r5w, type: 'five_hour' });
+  h.r.book.noteLimit('personal', { resetsAt: r5p, type: 'five_hour' });
+  const res = await h.req('start', { sid: SID, project: 'proj', mode: 'default', content: [{ type: 'text', text: 'hi' }], title: 't' });
+  assert.equal(res.ok, true, res.error);
+  assert.equal(h.optsOf(SID).env.CLAUDE_CODE_OAUTH_TOKEN, TOKENS.personal, 'the first to reset');
+  const warn = h.link.durable.find((f) => f.type === 'ev' && f.sid === SID && f.e.k === 'note' && f.e.level === 'warn');
+  assert.match(warn.e.text, /^Running on the personal account: no account has room \(personal is at 100% of its 5-hour window; work is at 100% of its 5-hour window\); staying on personal, the first to reset/);
+  // No usable token at all: refused, with the reason.
+  h.r.o.readToken = () => { throw Object.assign(new Error('gone'), { code: 'ENOENT' }); };
+  const res2 = await h.req('start', { sid: 'cccccccc-3333-4333-8333-333333333333', project: 'proj', mode: 'default', content: [{ type: 'text', text: 'hi' }], title: 't' });
+  assert.equal(res2.ok, false);
+  assert.match(res2.error, /no account can take this session: personal has no token on this PC; work has no token on this PC/);
+});
+
+test('runner: an older casa still gets the legacy hello fields it checked (account, accounts.default)', () => {
+  const h = runnerSetup();
+  const hello = h.r.hello();
+  assert.equal(hello.account, 'personal', 'the deprecated config "account", for a casa before 2026-12-04');
+  assert.equal(hello.accounts.default, 'personal');
+  assert.ok(hello.accounts.accounts.every((a) => !('default' in a)));
 });

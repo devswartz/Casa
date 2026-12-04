@@ -17,17 +17,18 @@ const NOW = Date.UTC(2026, 11, 1, 18);
 const R5 = Math.round(NOW / 1000) + 3 * 3600;
 const R7 = Math.round(NOW / 1000) + 3 * 86_400;
 const snap = (ts, u7, runner = 'ct105', u5 = 0.1) => ({ ts, runner, five_hour_util: u5, five_hour_resets: R5, seven_day_util: u7, seven_day_resets: R7 });
-const acct = (name, o = {}) => ({ name, default: false, token: 'ok', checked: true, fault: null, usage: null, ...o });
-const CT105 = { id: 'ct105', account: 'work', machine: 'HomeLab', online: true, fault: null, features: ['accounts1'], worker_account: 'auto',
-  accounts: [acct('work', { default: true }), acct('personal')] };
-const WORKPC = { id: 'workpc', account: 'work', machine: 'Work PC', online: false, fault: null, features: ['accounts1'], worker_account: 'auto',
-  accounts: [acct('work', { default: true })] };
+const acct = (name, o = {}) => ({ name, token: 'ok', token_state: 'ok', checked: true, fault: null, usage: null, ...o });
+const CT105 = { id: 'ct105', machine: 'HomeLab', online: true, fault: null, features: ['accounts1'], worker_account: 'auto',
+  accounts: [acct('work'), acct('personal')] };
+const WORKPC = { id: 'workpc', machine: 'Work PC', online: false, fault: null, features: ['accounts1'], worker_account: 'auto',
+  accounts: [acct('work')] };
 
 test('one entry per account, sorted, each listing the machines that use it', () => {
   const v = accountsView([CT105, WORKPC], () => [], NOW);
   assert.deepEqual(v.map((a) => a.name), ['personal', 'work']);
-  assert.deepEqual(v[0].machines.map((m) => [m.machine, m.default, m.multi]), [['HomeLab', false, true]]);
-  assert.deepEqual(v[1].machines.map((m) => [m.machine, m.default, m.multi, m.online]), [['HomeLab', true, true, true], ['Work PC', true, false, false]]);
+  assert.deepEqual(v[0].machines.map((m) => [m.machine, m.multi]), [['HomeLab', true]]);
+  assert.deepEqual(v[1].machines.map((m) => [m.machine, m.multi, m.online]), [['HomeLab', true, true], ['Work PC', false, false]]);
+  assert.ok(v.every((a) => a.machines.every((m) => !('default' in m))), 'no default account anywhere');
 });
 
 test('newest wins: an account used by two runners shows the freshest reading from either', () => {
@@ -39,12 +40,12 @@ test('newest wins: an account used by two runners shows the freshest reading fro
   assert.equal(w.from, 'Work PC', 'says which machine read it');
   assert.equal(w.stale, false);
   // A runner's live reading newer than anything stored also wins.
-  const live = { ...CT105, accounts: [acct('work', { default: true, usage: { at: NOW - 60_000, windows: { five_hour: { utilization: 0.2, resetsAt: R5 }, seven_day: { utilization: 0.61, resetsAt: R7 } } } }), acct('personal')] };
+  const live = { ...CT105, accounts: [acct('work', { usage: { at: NOW - 60_000, windows: { five_hour: { utilization: 0.2, resetsAt: R5 }, seven_day: { utilization: 0.61, resetsAt: R7 } } } }), acct('personal')] };
   const w2 = accountsView([live, WORKPC], (n) => (n === 'work' ? work : []), NOW).find((a) => a.name === 'work');
   assert.equal(w2.limits.seven_day.util, 0.61);
   assert.equal(w2.from, 'HomeLab');
   // ...but an OLDER live reading never overrides a newer stored one.
-  const old = { ...CT105, accounts: [acct('work', { default: true, usage: { at: NOW - 3_600_000, windows: { seven_day: { utilization: 0.1, resetsAt: R7 } } } }), acct('personal')] };
+  const old = { ...CT105, accounts: [acct('work', { usage: { at: NOW - 3_600_000, windows: { seven_day: { utilization: 0.1, resetsAt: R7 } } } }), acct('personal')] };
   assert.equal(accountsView([old, WORKPC], (n) => (n === 'work' ? work : []), NOW).find((a) => a.name === 'work').limits.seven_day.util, 0.55);
 });
 
@@ -62,9 +63,14 @@ test('a runner offline: the account is online while any machine using it is; pro
   const v = accountsView([off, WORKPC], () => [], NOW);
   assert.equal(v.find((a) => a.name === 'work').online, false);
   assert.equal(accountsView([CT105, WORKPC], () => [], NOW).find((a) => a.name === 'work').online, true);
-  const bad = { ...CT105, accounts: [acct('work', { default: true }), acct('personal', { token: 'has no usable token (ENOENT)', fault: { code: 'account_mismatch', detail: 'reset differs', at: NOW } })] };
+  const bad = { ...CT105, accounts: [acct('work'), acct('personal', { token: 'has no usable token (ENOENT)', fault: { code: 'account_mismatch', detail: 'reset differs', at: NOW } })] };
   const p = accountsView([bad], () => [], NOW).find((a) => a.name === 'personal');
   assert.deepEqual(p.problems, ['HomeLab: token has no usable token (ENOENT)', 'HomeLab: account_mismatch: reset differs']);
+  // No token on this PC: that account is unavailable there, not a problem to look at.
+  const none = { ...WORKPC, accounts: [acct('work'), acct('personal', { token: 'has no token on this PC', token_state: 'missing' })] };
+  const q = accountsView([none], () => [], NOW).find((a) => a.name === 'personal');
+  assert.deepEqual(q.problems, []);
+  assert.equal(q.machines[0].token_state, 'missing');
 });
 
 test('hub overview: accounts merged from claude_ratelimits across two runners, both offline', () => {
@@ -81,8 +87,9 @@ test('hub overview: accounts merged from claude_ratelimits across two runners, b
   assert.deepEqual(ov.accounts.map((a) => [a.name, a.limits.seven_day.util, a.stale, a.online, a.machines.length]),
     [['personal', 0.8, true, false, 1], ['work', 0.35, false, false, 2]]);
   assert.equal(ov.accounts.find((a) => a.name === 'work').from, 'workpc', 'an offline runner with no hello is named by its id');
-  // The runners' own limits are the same merged numbers.
-  assert.equal(ov.runners.find((r) => r.id === 'ct105').limits.seven_day.util, 0.35);
+  // Each runner's accounts carry the same merged numbers (no per-runner default account any more).
+  assert.equal(ov.runners.find((r) => r.id === 'ct105').accounts.find((a) => a.name === 'work').limits.seven_day.util, 0.35);
+  assert.ok(!('account' in ov.runners[0]), 'no default account on the runner row');
 });
 
 // ------------------------------------------------------------------ page ---
@@ -92,9 +99,9 @@ const ov = () => ({
   runners: [CT105, WORKPC], sessions: [], account_stale_ms: ACCOUNT_STALE_MS,
   accounts: [
     { name: 'personal', limits: lim(0.84, NOW - 45 * 60_000), as_of: NOW - 45 * 60_000, from: 'HomeLab', stale: true, online: true, problems: [],
-      machines: [{ runner: 'ct105', machine: 'HomeLab', online: true, default: false, multi: true }] },
+      machines: [{ runner: 'ct105', machine: 'HomeLab', online: true, multi: true }] },
     { name: 'work', limits: lim(0.3, NOW - 60_000), as_of: NOW - 60_000, from: 'Work PC', stale: false, online: true, problems: [],
-      machines: [{ runner: 'ct105', machine: 'HomeLab', online: true, default: true, multi: true }, { runner: 'workpc', machine: 'Work PC', online: false, default: true, multi: false }] },
+      machines: [{ runner: 'ct105', machine: 'HomeLab', online: true, multi: true }, { runner: 'workpc', machine: 'Work PC', online: false, multi: false }] },
   ],
 });
 

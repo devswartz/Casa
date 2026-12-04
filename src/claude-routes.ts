@@ -14,6 +14,7 @@ import { verify } from './sign.js';
 import { validateSettings, type Weight } from './usage.js';
 import type { Push } from './push.js';
 import { HandoffError, type Source, type Target } from './handoff.js';
+import { otherAccount } from './account-view.js';
 import {
   AGENT_NAME, EVENT_PAGE, emptyPrompt, LiveSessionsError, MODES, ManagerExistsError, OfflineError, ProjectAddError, ReadOnlyError, RunnerBusyError, UpdateUnavailableError, WakeUnavailableError, WorkerReadOnlyError, teamView, teamUsage,
   type ClaudeHub, type FileIn, type ImageIn, type Mode, type SessionRow,
@@ -715,9 +716,9 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
     if (!dst) return reply.code(400).send({ error: 'bad_target' });
     const cross = target !== runner;
     if (!cross) return { cross: false, other_account: false, warnings: [], git: null };
-    if (!hub!.online(runner)) return { cross, other_account: dst.account !== src?.account, warnings: [`${src?.machine ?? runner} is offline: casa cannot check what exists only there`], git: null };
+    if (!hub!.online(runner)) return { cross, other_account: otherAccount(src, dst), warnings: [`${src?.machine ?? runner} is offline: casa cannot check what exists only there`], git: null };
     const r = await hub!.handoff.localOnly(runner, cwd, src?.machine ?? runner);
-    return { cross, other_account: dst.account !== src?.account, ...r };
+    return { cross, other_account: otherAccount(src, dst), ...r };
   });
 
   /** One handoff: its document, provenance and where it is stored. The document view reads this. */
@@ -930,7 +931,7 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
       const hist = await hub!.request<{ events?: unknown[] }>(runner, 'external_read', { id, cwd }, 30_000).catch(() => null);
       const now = Date.now();
       hub!.store.create({
-        id, runner, account: entry.account, machine: hello.machine ?? runner, project: project.name, cwd,
+        id, runner, account: hub!.initialAccount(runner), machine: hello.machine ?? runner, project: project.name, cwd,
         title: String(req.body?.title ?? 'Taken over').slice(0, 120), status: 'done', mode: hub!.defaultModeFor(runner), model: null, owner: p.user,
         created_at: now, last_activity: now, fault: null, detail: null, tokens_in: 0, tokens_out: 0,
         origin: 'takeover', api_key_source: null, archived: 0,

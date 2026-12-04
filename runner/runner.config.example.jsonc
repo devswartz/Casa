@@ -7,8 +7,9 @@
   // Who this runner is. casa knows each runner by this id and holds the
   // SHA-256 of its secret (CASA_CLAUDE_RUNNERS in casa's .env).
   "runner": "ct105",
-  // The account this machine's token belongs to. casa refuses a hello whose
-  // account does not match what it has on file for this runner id.
+  // The account this machine's token belongs to (single-account form, with
+  // "tokenFile" below). It must be one of the accounts casa has on file for
+  // this runner id (CASA_CLAUDE_RUNNERS).
   "account": "personal",
   // A display name for the machine.
   "machine": "CT105",
@@ -22,11 +23,15 @@
   // CLAUDE_CODE_OAUTH_TOKEN=... line. Re-read at every session start, so a
   // renewed file is picked up with no restart. An API key here is REFUSED.
   "tokenFile": "/home/agent/.claude-token.env",
-  // SEVERAL ACCOUNTS (README "Several accounts"): instead of "tokenFile", list
-  // each account's token; "account" above stays the DEFAULT (managers and phone
-  // sessions), and each new worker is routed by the use-it-or-lose-it rule
-  // (an account near its weekly reset, else the one with the most room left). casa's CASA_CLAUDE_RUNNERS entry must list the
-  // same accounts (ct105:personal+work:<sha256>) BEFORE the runner restarts.
+  // SEVERAL ACCOUNTS (README "Several accounts"): instead of "account" and
+  // "tokenFile", list each account's token. There is NO default account: every
+  // new session (phone, manager, worker) is picked by availability (an account
+  // near its weekly reset, else the one with the most room left), and the order
+  // here means nothing. An old "account" key beside "accounts" is ignored with
+  // a deprecation line. An account whose token file is absent on this machine
+  // is simply unavailable here ("no token on this PC"). casa's
+  // CASA_CLAUDE_RUNNERS entry must list the same accounts
+  // (ct105:personal+work:<sha256>, any order) BEFORE the runner restarts.
   // "accounts": [
   //   { "name": "personal", "tokenFile": "/home/agent/.claude-token.env" },
   //   { "name": "work", "tokenFile": "/home/agent/.claude-token-work.env" }

@@ -28,6 +28,7 @@
 import type Database from 'better-sqlite3';
 import { randomUUID } from 'node:crypto';
 import type { ClaudeHub, SessionRow } from './claude.js';
+import { accountWords, otherAccount } from './account-view.js';
 
 // ------------------------------------------------------------- template ---
 
@@ -468,7 +469,7 @@ export class Handoffs {
     if (!(dst.features ?? []).includes('handoff1')) throw new HandoffError('old_runner', `${dst.machine ?? dst.id}'s runner is too old for Hand off; update it first`);
     const project = dst.projects.find((p) => p.name === t.project);
     if (!project) throw new HandoffError('bad_target', `${dst.machine ?? dst.id} has no project ${t.project}`);
-    const cross = t.runner !== srcRunner ? { machine: dst.machine ?? dst.id, account: dst.account, otherAccount: dst.account !== src?.account } : null;
+    const cross = t.runner !== srcRunner ? { machine: dst.machine ?? dst.id, account: accountWords(dst), otherAccount: otherAccount(src, dst) } : null;
     return { dst, project, cross, srcMachine: src?.machine ?? srcRunner };
   }
 
@@ -511,7 +512,7 @@ export class Handoffs {
     const newId = randomUUID();
     const hid = this.store.create({
       old_id: row.id, by: o.by, src_runner: row.runner, src_kind: 'casa', src_title: row.title, new_id: newId, card_id: row.id,
-      target: { runner: target.runner, project: target.project, model: target.model ?? null, machine: dst.machine ?? dst.id, account: dst.account, cross: !!cross },
+      target: { runner: target.runner, project: target.project, model: target.model ?? null, machine: dst.machine ?? dst.id, account: accountWords(dst), cross: !!cross },
     });
     this.hub.useStore.setHandoff(hid, { state: 'running' });
     const run = this.runCasa(hid, row, { manager, cross, srcMachine, commitPush: !!o.commitPush, why: o.why ?? null })
@@ -551,7 +552,7 @@ export class Handoffs {
     const writerId = randomUUID();
     const hid = this.store.create({
       old_id: src.id, by: o.by, src_runner: src.runner, src_kind: 'terminal', src_title: title, new_id: newId, card_id: writerId,
-      target: { runner: target.runner, project: target.project, model: target.model ?? null, machine: dst.machine ?? dst.id, account: dst.account, cross: !!cross },
+      target: { runner: target.runner, project: target.project, model: target.model ?? null, machine: dst.machine ?? dst.id, account: accountWords(dst), cross: !!cross },
     });
     this.store.patch(hid, { writer_id: writerId, warnings: JSON.stringify(warnings), repo: lo?.repo ? JSON.stringify(lo.repo) : null });
     steps[0]!.state = 'ok';
@@ -744,7 +745,7 @@ export class Handoffs {
   private async startManager(old: SessionRow, newId: string, prompt: string, by: string): Promise<SessionRow> {
     const now = Date.now();
     this.hub.store.create({
-      id: newId, runner: old.runner, account: old.account, machine: old.machine, project: old.project, cwd: old.cwd,
+      id: newId, runner: old.runner, account: this.hub.initialAccount(old.runner), machine: old.machine, project: old.project, cwd: old.cwd,
       title: old.title, status: 'starting', mode: old.mode, model: old.model, owner: by, created_at: now, last_activity: now,
       fault: null, detail: null, tokens_in: 0, tokens_out: 0, origin: 'casa', api_key_source: null, archived: 0,
       role: 'manager', root_id: newId, ask_deploy: old.ask_deploy, team_state: 'working',
