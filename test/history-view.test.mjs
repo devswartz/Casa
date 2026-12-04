@@ -60,7 +60,7 @@ test('the page: a day with a trail has the replay, stats and the list', () => {
   const h = historyHtml({ ...base, data: { track: [p(0, 41, -90), p(1260, 41.1, -90)], segments: [stop, drive], totals: { drives: 1, distance_m: drive.distance_m, drive_ms: drive.duration_ms, top_mps: 27.3 }, keep_days: 0 } });
   assert.match(h, /data-hplay/);
   assert.match(h, /data-hscrub/);
-  assert.match(h, /1<\/b>drive</);
+  assert.match(h, /<b>1 drive<\/b><i>·<\/i><b>[\d.]+ mi<\/b>/, 'the totals are one line');
   assert.match(h, /data-hseg="1"/);
   assert.match(h, /id="hist-stage"/);
   assert.match(h, /data-hperson="devon"/);
@@ -88,11 +88,11 @@ test('the page: today has no next day', () => {
   assert.match(h, /aria-label="Next day" disabled/);
 });
 
-test('drive-summary switch: default off, mode problems shown, load failure visible', () => {
+test('drive-summary switch: lives in Alerts now; History shows its state and links there; load failure visible', () => {
   const pref = { mode: 'dry-run', quiet: null, people: [{ key: 'vida', name: 'Vida Swartz', self: false, on: false }] };
   let h = historyHtml({ ...base, pref, data: null });
-  assert.match(h, /data-hpref="vida"(?! checked)/);
-  assert.match(h, /Dry run/);
+  assert.doesNotMatch(h, /data-hpref/, 'no settings checkbox above the content (map-review A11)');
+  assert.match(h, /href="#map\/alerts">Summaries after Vida’s drives: <b>off<\/b>/);
   h = historyHtml({ ...base, pref: { error: 'HTTP 500' }, data: null });
   assert.match(h, /could not load your setting/);
 });

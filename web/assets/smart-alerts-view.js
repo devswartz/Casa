@@ -20,6 +20,7 @@ export const OPT_LABEL = {
   not_left: (v) => (v[0] === 't' ? `after ${clock(v.slice(1))}` : `after ${v.slice(1)} h there`),
   new_place: (v) => `not visited in ${v} days`,
   quiet: (v) => (v === '60' ? 'quiet 1 hour' : `quiet ${Number(v) / 60} hours`),
+  low_batt: (v) => `at ${v}% or less`,
 };
 
 export function smartHtml(d, note = null) {
@@ -37,17 +38,32 @@ export function smartHtml(d, note = null) {
   const select = (person, kind, label) => `<label class="sa-opt"><span>${label}</span><select data-sopt="${kind}" data-sa="${esc(person)}">${(d.options?.[kind]?.values || [])
     .map((v) => `<option value="${esc(v)}"${v === optOf(person, kind) ? ' selected' : ''}>${esc(OPT_LABEL[kind](v))}</option>`).join('')}</select></label>`;
   const homeName = (d.places || []).find((q) => q.id === d.home)?.name || 'Home';
+  /* A chip per place rather than a row per place (docs/map-review.md §4.7):
+     a person × place × kind matrix was ~7,100 px tall on a phone and cut
+     place names short. Same switches, same data attributes. */
+  const chip = (person, kind, q) => `<label class="sa-chip"><input type="checkbox" data-sa="${esc(person)}" data-kind="${kind}" data-place="${esc(q.id)}"${on.has(`${person}|${kind}|${q.id}`) ? ' checked' : ''}><span>${esc(q.name)}</span></label>`;
+  const count = (k) => (d.on || []).filter((r) => r.person === k).length;
+  /* One card per person, folded: the first person who is not you starts
+     open — the one this page is mostly about — and the rest show a count. */
+  const firstOther = (d.people || []).find((p) => !p.self);
   const person = (p) => {
     const k = p.key;
-    const places = (d.places || []).map((q) => `<div class="pa-row"><span class="pa-name">${esc(q.name)}</span>${box(k, 'eta', q.id, 'Soon')}${box(k, 'not_left', q.id, 'Hasn’t left')}</div>`).join('');
-    return `<section class="ucard palerts sa-card"><h3><b>${esc(p.self ? 'You' : p.name)}</b>${p.self ? '<s>only if you want these about yourself</s>' : ''}</h3>
-      ${(d.places || []).length ? `${places}
-      <div class="sa-opts">${select(k, 'eta', 'Soon: tell me when')}${select(k, 'not_left', 'Hasn’t left: tell me')}</div>`
+    const n = count(k);
+    const places = d.places || [];
+    const open = firstOther && p.key === firstOther.key;
+    return `<details class="ucard palerts sa-card"${open ? ' open' : ''}><summary><b>${esc(p.self ? 'You' : p.name)}</b><s>${n ? `${n} on` : 'all off'}${p.self ? ' · only if you want these about yourself' : ''}</s></summary>
+      ${places.length ? `<div class="sa-kind"><span class="sa-k">Nearly there<s>tell me ${select(k, 'eta', '')}</s></span>
+        <div class="sa-chips">${places.map((q) => chip(k, 'eta', q)).join('')}</div></div>
+      <div class="sa-kind"><span class="sa-k">Hasn’t left<s>tell me ${select(k, 'not_left', '')}</s></span>
+        <div class="sa-chips">${places.map((q) => chip(k, 'not_left', q)).join('')}</div></div>`
         : '<p class="usrc">No saved places yet. Add one on the Map.</p>'}
       <div class="pa-row sa-row">${box(k, 'new_place', null, 'Somewhere new')}${select(k, 'new_place', '')}</div>
       <div class="pa-row sa-row">${box(k, 'quiet', null, 'Phone gone quiet')}${select(k, 'quiet', '')}</div>
       <div class="pa-row sa-row">${box(k, 'late', null, `Not at ${esc(homeName)} by`)}<label class="sa-opt"><span></span><input type="time" data-sopt="late" data-sa="${esc(k)}" value="${esc(optOf(k, 'late') || '22:00')}" aria-label="Not home by"></label></div>
-    </section>`;
+      <div class="pa-row sa-row">${box(k, 'low_batt', null, p.pet ? 'Collar battery low' : 'Battery low')}${select(k, 'low_batt', '')}</div>
+      ${p.pet ? `<div class="pa-row sa-row">${box(k, 'pet_left', null, `Left ${esc(homeName)}`)}</div>
+      <div class="pa-row sa-row">${box(k, 'pet_alone_out', null, `Left ${esc(homeName)} without Devon or Vida`)}</div>` : ''}
+    </details>`;
   };
   const others = (d.people || []).filter((p) => !p.self);
   const me = (d.people || []).filter((p) => p.self);
@@ -61,7 +77,8 @@ export function smartHtml(d, note = null) {
       <p class="usrc"><b>Soon</b> is a rough estimate from distance and recent speed, sent once per trip, only while they are clearly driving toward the place.
       <b>Hasn’t left</b> is sent once a day (or once a stay). <b>Somewhere new</b> means stopped 15+ minutes somewhere not visited in the chosen days, and names only the nearest saved place.
       <b>Phone gone quiet</b> means no location update while they were on the move or away from a saved place; you hear again when it is back.
-      <b>Not home by</b> is sent once that evening.</p>
+      <b>Not home by</b> is sent once that evening. <b>Battery low</b> is sent once per discharge cycle, on a fresh reading and only when not charging; if it comes during quiet hours you hear when they end.
+      <b>Left Home</b> and <b>without Devon or Vida</b> (Miley only) need a fresh collar and, for the second, fresh phones: if either is old you hear “can’t tell” rather than a guess.</p>
       <p class="usrc">Nothing is sent from old or fuzzy location data, or while someone has paused sharing. Quiet hours from Place alerts apply${q ? ` (${esc(q.start)} to ${esc(q.end)})` : ' (off now)'}.</p>
     </section>`;
 }

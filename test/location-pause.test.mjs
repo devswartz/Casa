@@ -279,7 +279,7 @@ test('markup: paused row/pin/card say so; no Ask, no "hasn\'t reported" fault, n
   assert.doesNotMatch(theirs, /data-map-resume/);
   assert.match(MV.pauseActsHtml({ ...p, can_pause: true, is_me: true }, {}), /You paused sharing[\s\S]*data-map-resume="devon"/);
   const off = { ...base, paused: null, can_pause: true, is_me: true };
-  assert.match(MV.pauseActsHtml(off, {}), /data-map-pause="devon"[^>]*>⏸ Pause sharing/);
+  assert.match(MV.pauseActsHtml(off, {}), /data-map-pause="devon"[^>]*><svg[^]*?<\/svg>Pause sharing/);
   const menu = MV.pauseActsHtml(off, { pauseMenu: 'devon' });
   assert.deepEqual([...menu.matchAll(/data-for="([^"]+)"/g)].map((m) => m[1]), ['1h', 'morning', 'resume']);
   assert.match(MV.pauseActsHtml(off, { pauseErr: { key: 'devon', msg: 'Couldn’t pause sharing. Try again.' } }), /map-fail">Couldn’t pause/);

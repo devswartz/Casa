@@ -113,8 +113,20 @@ export class Push {
     return jwt;
   }
 
+  /**
+   * One Live Activity push (start / update / end) to a push-to-start or
+   * per-activity token. APNs wants its own push type and the topic
+   * `<bundle id>.push-type.liveactivity`; the same .p8 key signs it.
+   */
+  async sendLive(token: string, payload: unknown, priority: 5 | 10): Promise<{ status: number; body: string }> {
+    return this.send(token, payload, { pushType: 'liveactivity', topic: liveActivityTopic(env.apnsTopic), priority });
+  }
+
   /** Send one notification. `payload` is the full APS dictionary. */
-  async send(deviceToken: string, payload: unknown): Promise<{ status: number; body: string }> {
+  async send(
+    deviceToken: string, payload: unknown,
+    opts: { pushType?: 'alert' | 'liveactivity' | 'background'; topic?: string; priority?: 5 | 10 } = {},
+  ): Promise<{ status: number; body: string }> {
     if (!this.configured()) throw new Error('APNs is not configured');
     const jwt = await this.providerToken();
     const host = env.apnsSandbox ? 'https://api.sandbox.push.apple.com' : 'https://api.push.apple.com';
@@ -125,8 +137,7 @@ export class Push {
           [constants.HTTP2_HEADER_METHOD]: 'POST',
           [constants.HTTP2_HEADER_PATH]: `/3/device/${deviceToken}`,
           authorization: `bearer ${jwt}`,
-          'apns-topic': env.apnsTopic,
-          'apns-push-type': 'alert',
+          ...apnsHeaders(env.apnsTopic, opts),
           'content-type': 'application/json',
         });
         let body = '';
@@ -144,4 +155,19 @@ export class Push {
       client.close();
     }
   }
+}
+
+/** `com.devswartz.casa` → `com.devswartz.casa.push-type.liveactivity`. */
+export function liveActivityTopic(topic: string): string {
+  return `${topic}.push-type.liveactivity`;
+}
+
+/** The APNs headers for one send. Pure, so the push type and topic are tested. */
+export function apnsHeaders(topic: string, opts: { pushType?: 'alert' | 'liveactivity' | 'background'; topic?: string; priority?: 5 | 10 } = {}): Record<string, string> {
+  const h: Record<string, string> = {
+    'apns-topic': opts.topic ?? topic,
+    'apns-push-type': opts.pushType ?? 'alert',
+  };
+  if (opts.priority) h['apns-priority'] = String(opts.priority);
+  return h;
 }

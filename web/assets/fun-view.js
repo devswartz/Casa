@@ -14,11 +14,17 @@ const num = (v) => (v === null || v === undefined || v === '' || !Number.isFinit
 /** ~15 mph, the server's DRIVE_MPS. */
 export const DRIVE_MPS = 6.7;
 
-/** The status to show: the automatic one while driving, else the person's own, else null. */
+/**
+ * The status to show: the person's own, else null.
+ *
+ * NEVER the automatic "🚗 Driving" one (docs/map-review.md §4.4, A4): the
+ * live speed chip ("38 mph") is the driving signal, on the pin's label and in
+ * the dock, and a bubble and a chip saying "Driving" beside it said the same
+ * thing twice more.
+ */
 export function shownStatus(p) {
   const f = p && p.fun;
   if (!f || p.paused && !f.status) return null;
-  if (f.auto && !p.paused) return f.auto;
   return f.status || null;
 }
 
@@ -155,6 +161,7 @@ export function recapHtml(r) {
   const span = `${new Date(r.from_ms).toLocaleDateString([], { month: 'short', day: 'numeric' })} – ${new Date(r.to_ms).toLocaleDateString([], { month: 'short', day: 'numeric' })}`;
   return `<section class="ucard palerts fun-recap"><h3><b>Week in review</b><s>${esc(span)}</s></h3>
     ${people.length ? `<p class="fun-house"><b>${n1(h.miles || 0)}</b> miles together · <b>${h.drives || 0}</b> drives${h.top_place ? ` · favourite spot <b>${esc(h.top_place.name)}</b>` : ''}</p>
+    ${r.together && r.together.line ? `<p class="fun-house">Together this week: <b>${esc(r.together.line)}</b></p>` : ''}
     ${sup ? `<ul class="fun-sups">${sup}</ul>` : '<p class="usrc">A quiet week — no awards this time.</p>'}
     <div class="fun-tablewrap"><table class="fun-table"><thead><tr><th></th><th>Miles</th><th>Drives</th><th>Longest</th><th>Top speed</th><th>Home</th><th>Most visited</th></tr></thead>
     <tbody>${people.map(row).join('')}</tbody></table></div>` : '<p class="usrc">Nobody to show this week.</p>'}
@@ -163,6 +170,9 @@ export function recapHtml(r) {
 
 const tog = (scope, key, on, label, sub = '') => `<label class="pa-row fun-tog"><span class="pa-name">${label}${sub ? `<s>${sub}</s>` : ''}</span>
   <span class="pa-tog"><input type="checkbox" data-fun-scope="${scope}" data-fun-key="${key}"${on ? ' checked' : ''} aria-label="${esc(label)}"></span></label>`;
+
+/** Map → Fun → Casa Wrapped (wrapped-view.js): the year in review. */
+const wrappedLinkHtml = () => `<section class="ucard palerts"><button class="pa-row sa-link" data-wrapped-link type="button"><span class="pa-name">Casa Wrapped ✨</span><s>Your year in review: miles, places, nights away, a heat-map</s><i aria-hidden="true">›</i></button></section>`;
 
 export function funHtml(d, recap, note = null) {
   const head = `<div class="chead"><button class="back" data-back type="button" aria-label="Back"><svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2"/></svg></button>
@@ -187,7 +197,6 @@ export function funHtml(d, recap, note = null) {
       </form>
       <p class="usrc">Shown on your map marker and card to everyone who can see you on the map.</p></section>` : '';
   const me = p ? `<section class="ucard palerts"><h3><b>About me</b><s>what others see</s></h3>
-      ${tog('person', 'auto_drive', p.auto_drive, 'Show “🚗 Driving” while I drive', 'only while moving, never saved')}
       ${tog('person', 'streaks', p.streaks, 'Streaks on my card', 'gym days in a row, home by a time')}
       <label class="pa-row fun-tog"><span class="pa-name">Home-by time<s>for the home streak</s></span><input class="fun-time" type="time" data-fun-scope="person" data-fun-key="home_by" value="${esc(p.home_by)}" aria-label="Home-by time"></label>
       ${tog('person', 'hide_stats', p.hide_stats, 'Hide my stats', 'leave me out of every recap and streak')}</section>` : '';
@@ -202,7 +211,7 @@ export function funHtml(d, recap, note = null) {
       <p class="usrc">Quiet hours from Place alerts apply${d.quiet ? ` (${esc(d.quiet.start)} to ${esc(d.quiet.end)})` : ' (off now)'}.</p></section>`;
   return `${head}${probs.map((t) => `<div class="palert bad">${esc(t)}</div>`).join('')}
     ${note ? `<p class="usrc ${note.ok ? '' : 'uerr'}">${esc(note.text)}</p>` : ''}
-    ${status}${recapHtml(recap)}${me}${mine}`;
+    ${wrappedLinkHtml()}${status}${recapHtml(recap)}${me}${mine}`;
 }
 
 /**
@@ -223,6 +232,7 @@ export function mountFun(el, ctx, state = mountFun.state) {
   };
   el.onclick = async (ev) => {
     if (ev.target.closest('[data-back]')) { ctx.back(); return; }
+    if (ev.target.closest('[data-wrapped-link]')) { ctx.go?.('map/wrapped'); return; }
     const pre = ev.target.closest('[data-fun-preset]');
     if (pre) {
       const f = el.querySelector('form[data-form="fstatus"]');

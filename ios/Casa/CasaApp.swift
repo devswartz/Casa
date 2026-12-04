@@ -1,6 +1,7 @@
 import AVFoundation
 import SwiftUI
 import UserNotifications
+import WidgetKit
 #if DEBUG
 import Combine
 #endif
@@ -37,6 +38,7 @@ struct CasaApp: App {
             .onChange(of: scenePhase) { _, phase in
                 guard phase == .active else { return }
                 CollectorController.shared.applicationDidBecomeActive()
+                AppDelegate.refreshGlanceSurfaces()
             }
     }
 
@@ -198,6 +200,17 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         }
 
         UNUserNotificationCenter.current().delegate = self
+        // "Send a heart back" / "I'm okay" on the Map's notes (NotificationActions).
+        NotificationActions.register()
+        // Live Activity tokens (push-to-start, per activity) to casa. Cheap and
+        // idempotent; does nothing when Live Activities are off for Casa.
+        #if DEBUG
+        if !ProcessInfo.processInfo.arguments.contains("-casa-ui-test") {
+            Task { @MainActor in LiveActivityManager.shared.start() }
+        }
+        #else
+        Task { @MainActor in LiveActivityManager.shared.start() }
+        #endif
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { granted, _ in
             guard granted else { return }
             DispatchQueue.main.async { application.registerForRemoteNotifications() }
@@ -337,6 +350,28 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
     /// drain whatever the phone collected while it was away.
     func applicationDidBecomeActive(_ application: UIApplication) {
         CollectorController.shared.applicationDidBecomeActive()
+        Self.refreshGlanceSurfaces()
+    }
+
+    /// Widgets redraw and Siri's person list refreshes whenever the app is
+    /// opened or a push arrives (map-review B2: "timeline refresh on push").
+    /// The credential mirror is re-asserted too, so a phone that minted its
+    /// credential before 1.0.2 gets widgets without a re-mint.
+    static func refreshGlanceSurfaces() {
+        SharedCredential.mirror(CollectorCredential.load())
+        WidgetCenter.shared.reloadAllTimelines()
+        CasaShortcuts.updateAppShortcutParameters()
+    }
+
+    /// A push arrived (background with content-available, or foreground):
+    /// someone's whereabouts may have changed, so the widgets refetch.
+    func application(
+        _ application: UIApplication,
+        didReceiveRemoteNotification userInfo: [AnyHashable: Any],
+        fetchCompletionHandler completionHandler: @escaping (UIBackgroundFetchResult) -> Void
+    ) {
+        WidgetCenter.shared.reloadAllTimelines()
+        completionHandler(.newData)
     }
 
     /// The app was woken only to be told a background upload finished. Hold
@@ -358,6 +393,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         didReceive response: UNNotificationResponse,
         withCompletionHandler completionHandler: @escaping () -> Void
     ) {
+        if NotificationActions.handle(response, completion: completionHandler) { return }
         if let target = response.notification.request.content.userInfo["casa_url"] as? String,
            let url = URL(string: target) {
             NotificationCenter.default.post(name: .casaOpenURL, object: url)

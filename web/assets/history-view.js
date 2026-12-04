@@ -128,19 +128,19 @@ export function histSegHtml(s, i, sel) {
       <span class="hseg-stats">${facts.filter(Boolean).map((f) => `<i>${esc(f)}</i>`).join('')}</span></span></li>`;
 }
 
+/**
+ * The drive-summary push is a setting, and settings live with the other
+ * alerts now (Map → More → Alerts, map-review A11): History is content first,
+ * so all that is left here is one quiet line at the bottom saying where it is.
+ */
 function prefHtml(st, name) {
   const p = st.pref;
   if (!p) return '';
   if (p.error) return `<p class="hist-pref bad">Drive summaries: could not load your setting (${esc(p.error)}).</p>`;
   const row = (p.people || []).find((x) => x.key === st.key);
   if (!row) return '';
-  const who = row.self ? 'my own drives' : `${esc(firstName(name))}’s drives`;
-  const notes = [];
-  if (p.mode === 'dry-run') notes.push('Dry run on the server: summaries are logged, not sent.');
-  if (p.mode === 'off') notes.push('Alerts are switched off on the server.');
-  if (p.quiet) notes.push(`Held during your quiet hours (${esc(p.quiet.start)}–${esc(p.quiet.end)}).`);
-  return `<label class="hist-pref"><input type="checkbox" data-hpref="${esc(st.key)}"${row.on ? ' checked' : ''}>
-    <span><b>Push a summary after ${who}</b><s>${notes.length ? notes.join(' ') : 'Distance, time and top speed, once each drive ends.'}</s></span></label>`;
+  const who = row.self ? 'your drives' : `${esc(firstName(name))}’s drives`;
+  return `<a class="hist-pref-link" href="#map/alerts">Summaries after ${who}: <b>${row.on ? 'on' : 'off'}</b> · change in Alerts ›</a>`;
 }
 
 /**
@@ -188,9 +188,10 @@ export function historyHtml(st) {
     const first = d.track[0].ts; const last = d.track[d.track.length - 1].ts;
     const now = Number.isFinite(st.t) ? st.t : first;
     const pct = last > first ? Math.round(((now - first) / (last - first)) * 1000) : 0;
-    const stats = t.drives ? `<div class="hist-stats"><span><b>${esc(t.drives)}</b>drive${t.drives === 1 ? '' : 's'}</span>
-      <span><b>${esc(histMiles(t.distance_m))}</b>driven</span><span><b>${esc(histDur(t.drive_ms))}</b>on the road</span>
-      ${t.top_mps != null ? `<span><b>${esc(histMph(t.top_mps))}</b>top</span>` : ''}</div>` : '<p class="hist-note">No drives this day.</p>';
+    /* One line, so the stops and trips start above the fold (map-review A11). */
+    const stats = t.drives ? `<p class="hist-stats hist-line">${[`${t.drives} drive${t.drives === 1 ? '' : 's'}`, histMiles(t.distance_m),
+      histDur(t.drive_ms), t.top_mps != null ? `top ${histMph(t.top_mps)}` : ''].filter(Boolean).map((x) => `<b>${esc(x)}</b>`).join('<i>·</i>')}</p>`
+      : '<p class="hist-note">No drives this day.</p>';
     body = `<div class="hist-replay">
         <button class="hist-play" data-hplay type="button" aria-label="${st.playing ? 'Pause' : 'Replay the day'}">${st.playing ? '❚❚' : '▶'}</button>
         <input type="range" min="0" max="1000" step="1" value="${pct}" data-hscrub="1" aria-label="Scrub through the day">
@@ -199,7 +200,7 @@ export function historyHtml(st) {
       ${d.truncated ? '<p class="hist-note">A long day: the line is simplified.</p>' : ''}
       <ol class="hist-segs">${segs.length ? segs.map((s, i) => histSegHtml(s, i, st.sel)).join('') : '<li class="hist-note">Fixes, but no stop or trip long enough to list.</li>'}</ol>`;
   }
-  return `<div class="hist-panel">${head}${prefHtml(st, name)}<div class="hist-body">${body}</div></div>
+  return `<div class="hist-panel">${head}<div class="hist-body">${body}${prefHtml(st, name)}</div></div>
     <div class="hist-mapwrap"><div id="hist-stage" class="hist-stage"></div>
       <span class="people-attr">© OpenStreetMap contributors</span></div>`;
 }

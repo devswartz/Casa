@@ -117,13 +117,13 @@ test('the real web/: hints cover exactly app.js\'s static graph at its own ?v=, 
   for (const m of ['shell', 'icons', 'parts', 'map-view', 'map-tiles', 'claude-view', 'needs-view']) {
     assert.ok(sh.preload.includes(`/assets/${m}.js?v=${v}`), `${m}.js is not hinted`);
   }
-  for (const m of ['docs-view', 'docs-md', 'history-view', 'smart-alerts-view']) {
+  for (const m of ['docs-view', 'docs-md', 'history-view', 'smart-alerts-view', 'wrapped-view']) {
     assert.ok(!sh.preload.some((u) => u.startsWith(`/assets/${m}.js`)), `${m}.js should load on first use, not at start`);
   }
   // The modules app.js now loads on first use are still stamped, so the
   // Dockerfile's sed gives them this build's ?v= too.
   const app = readFileSync(join(WEB, 'assets/app.js'), 'utf8');
-  for (const m of ['docs-view', 'history-view', 'smart-alerts-view']) assert.match(app, new RegExp(`import\\('\\./${m}\\.js\\?v=\\d+'\\)`));
+  for (const m of ['docs-view', 'history-view', 'smart-alerts-view', 'wrapped-view']) assert.match(app, new RegExp(`import\\('\\./${m}\\.js\\?v=\\d+'\\)`));
 });
 
 test('index.html preloads Leaflet for a #map deep link at the exact URL map-view.js loads', () => {

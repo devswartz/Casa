@@ -29,12 +29,13 @@ import type { Principal } from './auth.js';
  *   · it carries `stepUpAt: null`, so it can never satisfy a step-up, and a
  *     role (`DEVICE_ROLE`) that appears in no policy, so every surface and
  *     every entity check denies it even if it somehow reached one.
- *   · it is refused every URL but `POST /api/v1/ingest/location`, by
- *     allowlist, at the edge — see `deviceMayReach`.
+ *   · it is refused every URL but a handful of exact ones (location
+ *     ingest, and since 1.0.2 the widget/Siri glance, note replies and Live
+ *     Activity tokens), by allowlist, at the edge — see `ALLOWED` below.
  *
  * If it leaks, the blast radius is "fabricate location points for one
- * person", which is repairable by deleting that source's rows and
- * re-deriving. That bound is the design, not a side effect, and widening the
+ * person, and read the coarse glance that person already sees", which is
+ * repairable by deleting that source's rows and re-deriving. That bound is the design, not a side effect, and widening the
  * allowlist below widens it.
  */
 
@@ -55,14 +56,42 @@ export const DEVICE_SCOPE = 'ingest:location';
 export const DEVICE_ROLE = 'device';
 
 /**
- * THE ALLOWLIST. One method, one path, matched exactly.
+ * THE ALLOWLIST. Method and path, matched exactly.
  *
  * Positive match on method AND path, never a prefix test: a prefix test
  * admits `/api/v1/ingest/location/../people`, and while Fastify normalises a
- * URL before routing, the credential's bound must not depend on that.
+ * URL before routing, the credential's bound must not depend on that. The one
+ * entry with a parameter (`:id`) is a whole-string regex whose parameter is
+ * digits only, so it cannot carry a `/` or a `..`.
+ *
+ * WHAT EACH ENTRY ADDS TO THE BLAST RADIUS (2026-12-04, iOS bundle for 1.0.2:
+ * widgets, Live Activities, Siri, notification actions). Each is something a
+ * native surface does with no webview alive, which is the only reason it is
+ * here and not behind the session cookie:
+ *
+ *   POST /api/v1/ingest/location      fabricate location points for one person.
+ *   GET  /api/v1/people/glance        READ the coarse glance (name, place,
+ *                                     since, battery, heading-home ETA) of the
+ *                                     people this credential's USER may already
+ *                                     see on the Map. No coordinates. Widgets
+ *                                     and Siri.
+ *   POST /api/v1/messages/<n>/reply   send a heart / "I'm okay" back to a note
+ *                                     addressed to this user. The note's own
+ *                                     rules (Messages.check) still apply.
+ *   POST /api/v1/live/tokens          register this phone's Live Activity
+ *                                     tokens (push-to-start, per-activity).
+ *   POST|DELETE /api/v1/live/omw      start / stop sharing MY OWN "on my way".
+ *
+ * Still refused: every door, every camera, every setting, the stream, /me.
  */
-const ALLOWED: ReadonlyArray<{ method: string; path: string }> = [
+type Allowed = { method: string; path: string; re?: RegExp };
+const ALLOWED: ReadonlyArray<Allowed> = [
   { method: 'POST', path: '/api/v1/ingest/location' },
+  { method: 'GET', path: '/api/v1/people/glance' },
+  { method: 'POST', path: '/api/v1/messages/:id/reply', re: /^\/api\/v1\/messages\/[1-9][0-9]{0,15}\/reply$/ },
+  { method: 'POST', path: '/api/v1/live/tokens' },
+  { method: 'POST', path: '/api/v1/live/omw' },
+  { method: 'DELETE', path: '/api/v1/live/omw' },
 ];
 
 /** The paths a device credential may reach, for the self-tests to count. */
@@ -78,7 +107,7 @@ export const DEVICE_ALLOWED = ALLOWED;
 export function deviceMayReach(method: string, url: string): boolean {
   const path = String(url ?? '').split('?')[0]!.split('#')[0]!;
   const m = String(method ?? '').toUpperCase();
-  return ALLOWED.some((a) => a.method === m && a.path === path);
+  return ALLOWED.some((a) => a.method === m && (a.re ? a.re.test(path) : a.path === path));
 }
 
 /** True when this principal is scoped and must be refused this request. */
@@ -263,4 +292,20 @@ export class DeviceCreds {
     ).run(new Date(nowMs).toISOString(), user);
     return r.changes;
   }
+}
+
+/**
+ * The role a principal ACTS WITH on the few routes a device credential may
+ * reach besides ingest (the glance, note replies, Live Activity tokens).
+ *
+ * A device principal carries DEVICE_ROLE, which no policy defines, and that
+ * stays true everywhere else. On these routes the question is "what may this
+ * credential's USER see", which is their own role, looked up server-side from
+ * the user the credential was minted for — never from the request. A user who
+ * no longer exists acts with no role at all (null), which every caller treats
+ * as "refuse".
+ */
+export function actingRole(p: Principal, roleOf: (user: string) => string | null): string | null {
+  if (p.via === 'device') return roleOf(p.user);
+  return p.role;
 }

@@ -38,9 +38,10 @@ import { askManagerDraft, composerChipsHtml, limitBanner, readAlongHtml, session
 import { meterHtml, settingsHtml, usageHtml } from './usage-view.js?v=44';
 import { alertsHtml } from './alerts-view.js?v=44';
 import { mountFun } from './fun-view.js?v=44';
-/* Docs, History and Smart alerts are opened rarely, so they are NOT static
-   imports: they load on first use (lazyView below) and stay out of the
-   start-up download and the server's modulepreload list (src/static.ts). */
+/* Docs, History, Smart alerts and Wrapped are opened rarely, so they are NOT
+   static imports: they load on first use (lazyView / lazyMount below) and stay
+   out of the start-up download and the server's modulepreload list
+   (src/static.ts). */
 import { archiveAllCopy, archiveItems, terminalsHtml, terminalsModel, wireSwipe } from './terminals-view.js?v=44';
 
 const S = { me: null, data: null, states: new Map(), ws: null, view: 'home', route: 'home' };
@@ -1623,7 +1624,7 @@ const MAP = createMapTab({
   banner,
   confirmSheet,
   me: () => S.me,
-  visible: () => S.view === 'map' && S.route !== 'map/alerts' && S.route !== 'map/smart' && !String(S.route).startsWith('map/fun') && !String(S.route).startsWith('map/history') && !document.hidden,
+  visible: () => S.view === 'map' && S.route !== 'map/alerts' && S.route !== 'map/smart' && !String(S.route).startsWith('map/fun') && !String(S.route).startsWith('map/history') && !String(S.route).startsWith('map/wrapped') && !document.hidden,
   go: (route) => { location.hash = route; },
   onDenied: () => { renderTabs(); if (S.view === 'map') show_('home'); },
 });
@@ -1647,10 +1648,13 @@ function lazyView(load, host) {
     hide() { want = null; view?.hide(); },
   };
 }
-const mountSmart = (...a) => import('./smart-alerts-view.js?v=44').then((m) => m.mountSmart(...a), (e) => {
+/* The same for a page that mounts itself: mount(el, ctx) once its module is in. */
+const lazyMount = (load, what) => (...a) => load().then((mount) => mount(...a), (e) => {
   const h = a[0];
-  if (h) h.innerHTML = `<p class="empty">Smart alerts could not load (${esc(e?.message || e)}). Check the connection and reload Casa.</p>`;
+  if (h) h.innerHTML = `<p class="empty">${what} could not load (${esc(e?.message || e)}). Check the connection and reload Casa.</p>`;
 });
+const mountSmart = lazyMount(() => import('./smart-alerts-view.js?v=44').then((m) => m.mountSmart), 'Smart alerts');
+const mountWrapped = lazyMount(() => import('./wrapped-view.js?v=44').then((m) => m.mountWrapped), 'Wrapped');
 /* Map → History (#map/history[/person[/day]]): its own module and map. */
 // Lab → Docs (docs/docs-reader.md). #docs and #docs/<root>/<path>[#section]; the path is
 // case-sensitive, so these routes are the one place the hash is not lower-cased.
@@ -3582,7 +3586,7 @@ async function renderHandoffDoc(hid) {
 const ALERTS = { data: null, note: null };
 async function renderAlerts() {
   const el = $('view-alerts');
-  const paint = () => { el.innerHTML = alertsHtml(ALERTS.data, ALERTS.note); };
+  const paint = () => { el.innerHTML = alertsHtml(ALERTS.data, ALERTS.note, ALERTS.drives); };
   const send = async (path, method, body) => {
     const r = await api(path, { method, body: body === undefined ? undefined : JSON.stringify(body) });
     const d = await r.json().catch(() => ({}));
@@ -3609,6 +3613,13 @@ async function renderAlerts() {
     }
   };
   el.onchange = async (ev) => {
+    const ds = ev.target.closest('input[data-dsum]');
+    if (ds) {
+      const d = await send('/api/v1/drive-summaries', 'PUT', { person: ds.dataset.dsum, on: ds.checked });
+      if (d) ALERTS.drives = d;
+      paint();
+      return;
+    }
     const box = ev.target.closest('input[data-palert]');
     if (!box) return;
     const row = box.closest('.pa-row');
@@ -3625,7 +3636,9 @@ async function renderAlerts() {
     if (d) { ALERTS.data = d; ALERTS.note = { ok: true, text: 'Quiet hours saved.' }; paint(); }
   };
   paint();
-  try { ALERTS.data = await apiJson('/api/v1/place-alerts'); } catch (err) { ALERTS.data = { error: err.message }; }
+  const [pa, ds] = await Promise.allSettled([apiJson('/api/v1/place-alerts'), apiJson('/api/v1/drive-summaries')]);
+  ALERTS.data = pa.status === 'fulfilled' ? pa.value : { error: pa.reason?.message || String(pa.reason) };
+  ALERTS.drives = ds.status === 'fulfilled' ? ds.value : { error: ds.reason?.message || String(ds.reason) };
   if (S.route === 'map/alerts') paint();
 }
 
@@ -3673,7 +3686,7 @@ function show_(route, push = true) {
   if (route === 'alerts') { route = 'map/alerts'; push = true; }
   const [view, sub] = String(route).split('/');
   // Map → Place alerts is a screen of its own inside the Map tab.
-  const panel = view === 'map' && sub === 'alerts' ? 'alerts' : view === 'map' && sub === 'smart' ? 'smart' : view === 'map' && sub === 'fun' ? 'fun' : view === 'map' && sub === 'history' ? 'history' : view;
+  const panel = view === 'map' && sub === 'alerts' ? 'alerts' : view === 'map' && sub === 'smart' ? 'smart' : view === 'map' && sub === 'fun' ? 'fun' : view === 'map' && sub === 'history' ? 'history' : view === 'map' && sub === 'wrapped' ? 'wrapped' : view;
   S.route = route;
   S.view = view;
   // Deep links: the native shell turns casa://camera/front_door into a path,
@@ -3696,7 +3709,9 @@ function show_(route, push = true) {
   // Map → Place alerts → Smart alerts: web/assets/smart-alerts-view.js wires itself.
   else if (panel === 'smart') mountSmart($('view-smart'), { api, apiJson, back: () => show_('map/alerts'), current: () => S.route === 'map/smart' });
   // Map → Fun (status, streaks, week in review): web/assets/fun-view.js wires itself.
-  else if (panel === 'fun') mountFun($('view-fun'), { api, apiJson, back: () => show_('map'), current: () => String(S.route).startsWith('map/fun'), focus: () => S.route });
+  else if (panel === 'fun') mountFun($('view-fun'), { api, apiJson, go: (r) => show_(r), back: () => show_('map'), current: () => String(S.route).startsWith('map/fun'), focus: () => S.route });
+  // Map → Fun → Casa Wrapped (year in review): web/assets/wrapped-view.js wires itself.
+  else if (panel === 'wrapped') mountWrapped($('view-wrapped'), { api, go: (r) => show_(r), back: () => show_('map/fun'), route: () => S.route, current: () => String(S.route).startsWith('map/wrapped') });
   else if (panel === 'history') HISTORY.show(route);
   else if (panel === 'docs') DOCS.show(route);
   else if (view === 'map') MAP.show(sub || null, route);

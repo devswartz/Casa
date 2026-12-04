@@ -89,3 +89,10 @@
   .histui .hist-panel{grid-row:1;grid-column:1;border-top:0;border-right:.5px solid var(--edge)}
   .histui .hist-mapwrap{grid-row:1;grid-column:2}
 }
+/* One line of totals (map-review A11), and the drive-summary setting reduced
+   to a link to Alerts at the foot of the page. */
+.hist-stats.hist-line{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 7px;margin:2px 2px 8px;font-size:13.5px}
+.hist-stats.hist-line b{font-size:13.5px;font-weight:650}
+.hist-stats.hist-line i{font-style:normal;color:var(--mute)}
+.hist-pref-link{display:flex;align-items:center;min-height:44px;margin:6px 2px 0;font-size:12.5px;color:var(--mute);text-decoration:none}
+.hist-pref-link b{margin:0 3px;color:var(--ink-2)}

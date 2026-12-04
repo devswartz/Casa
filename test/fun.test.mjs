@@ -196,7 +196,7 @@ test('recap: superlatives are deterministic — highest value, ties by name then
   assert.equal(r3.superlatives[0].person, 'y');
   const quiet = buildRecap([{ key: 'a', name: 'Devon', week: wk({ miles: 0.4, home_h: 0.5 }) }], 0, 1);
   assert.deepEqual(quiet.superlatives, [], 'no crown for a zero');
-  assert.match(recapPush([], { miles: 0, top_place: null }).body, /quiet week/i);
+  assert.match(recapPush({ miles: 0, top_place: null }).body, /quiet week/i);
   for (const s of Object.values(SUPERLATIVES)) assert.doesNotMatch(`${s.title} ${s.why('1')}`, /least|only|worst|lazy|slow/i, 'no shaming words');
 });
 
@@ -329,7 +329,7 @@ test('recap push: opt-in, on the viewer\'s day and time, once a week, quiet hour
     q.v = null;
     assert.deepEqual(await h.fun.tick(), ['devon']);
     assert.equal(h.pushes.length, 1);
-    assert.equal(h.pushes[0].payload.aps.alert.title, 'Your week in review 🗓️');
+    assert.equal(h.pushes[0].payload.aps.alert.title, 'Your week together 🗓️');
     assert.equal(h.pushes[0].payload.casa_url, 'casa://map/fun');
     assert.doesNotMatch(JSON.stringify(h.pushes[0].payload), /mph|\d+\.\d{3}/, 'no speed or coordinate in a push');
     assert.deepEqual(await h.fun.tick(), [], 'once a week');
@@ -371,7 +371,7 @@ test('API: status is set by the person only, cleared by them or an admin; prefs 
     assert.equal(r.statusCode, 200);
     let d = r.json();
     assert.equal(d.me, 'vida');
-    assert.deepEqual(d.person, { auto_drive: true, streaks: false, hide_stats: false, home_by: '22:00' }, 'the driving status starts on; the rest start off');
+    assert.deepEqual(d.person, { auto_drive: false, streaks: false, hide_stats: false, home_by: '22:00' }, 'everything about yourself starts off (the speed chip is the driving signal)');
     assert.deepEqual(d.viewer, { recap_push: false, recap_day: 0, recap_time: '18:00', celebrate: true, celebrate_push: false }, 'only the in-app cheer starts on');
     r = await vida.inject({ method: 'PUT', url: '/api/v1/people/vida/status', payload: { emoji: '😴', text: 'Napping', for: '1h' } });
     assert.equal(r.statusCode, 200);
@@ -441,7 +441,9 @@ test('page: the marker carries the status bubble and mood class; the row a chip;
   assert.match(pin, /class="fun-bub"[^>]*>🍕 &lt;b&gt;pizza&lt;\/b&gt;</);
   assert.match(MV.pinHtml(p, '200 85%', 'DS', NOW, {}, true), /class="fun-bub"[^>]*>🍕</, 'fanned out: the emoji alone');
   const auto = { ...p, fun: { ...p.fun, auto: { emoji: '🚗', text: 'Driving', auto: true } } };
-  assert.match(V.statusBubbleHtml(auto), /fun-bub auto[^>]*>🚗 Driving/, 'driving wins while it lasts');
+  assert.match(V.statusBubbleHtml(auto), /class="fun-bub"[^>]*>🍕/, 'the automatic "Driving" never shows: the speed chip is the driving signal');
+  assert.doesNotMatch(MV.pinHtml(auto, '200 85%', 'DS', NOW, {}) + MV.memberRow(auto, '200 85%', 'DS', NOW, {}), /Driving/);
+  assert.equal(V.statusBubbleHtml({ ...auto, fun: { ...auto.fun, status: null } }), '', 'auto alone: no bubble');
   assert.equal(V.statusBubbleHtml(person()), '', 'no fun field (older server): nothing');
   assert.match(MV.memberRow(p, '200 85%', 'DS', NOW, {}), /fun-chip/);
   const arrived = person({ place_id: 'home', since_ms: NOW - MIN, fun: null });
@@ -481,4 +483,28 @@ test('page: the Fun screen — status form, every opt-in off by default, recap c
   assert.match(V.recapHtml({ error: 'boom' }), /Could not load the week: boom/, 'a failure says so');
   assert.match(V.funHtml({ ...d, me: null, person: null }, null), /For me/);
   assert.doesNotMatch(V.funHtml({ ...d, me: null, person: null }, null), /Your status|About me/, 'not on the map: nothing about me to set');
+});
+
+// ------------------------------------------------------------ together (B7) --
+
+test('recap.together: both at home, paused time excluded, null for a third person or hidden stats; push says "Together this week"', async () => {
+  const from = NOW - 7 * DAY;
+  const t = { devon: stay(HOME, from, NOW, 6 * HOUR), vida: stay(HOME, from, NOW, 6 * HOUR) };
+  const h = harness({ tracks: t });
+  const p = harness({ tracks: t, pauses: { vida: [[NOW - 4 * DAY, NOW - 3 * DAY]] } });
+  try {
+    const r = h.fun.recap(['devon', 'vida']);
+    assert.ok(r.together.home_h > 160, `a week at home together, got ${r.together.home_h}`);
+    assert.match(r.together.line, /h together at home$/);
+    const rp = p.fun.recap(['devon', 'vida']);
+    assert.ok(r.together.home_h - rp.together.home_h > 23 && r.together.home_h - rp.together.home_h < 25, 'the paused day is not counted');
+    assert.equal(h.fun.recap(['devon']).together, null, 'one person: nothing to be together with');
+    h.fun.setPersonPrefs('vida', { hide_stats: true });
+    assert.equal(h.fun.recap(['devon', 'vida']).together, null, 'hidden stats leave the pair');
+    const q = harness({ tracks: t, now: () => NOW });
+    q.fun.setViewerPrefs('devon', { recap_push: true });
+    assert.deepEqual(await q.fun.tick(), ['devon']);
+    assert.match(q.pushes[0].payload.aps.alert.body, /^Together this week: .*h together at home/);
+    q.done();
+  } finally { h.done(); p.done(); }
 });
