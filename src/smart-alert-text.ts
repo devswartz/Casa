@@ -22,11 +22,15 @@
  * about one event, so a household sees one message, not three.
  */
 
-export type SmartKind = 'eta' | 'not_left' | 'new_place' | 'quiet' | 'back' | 'late';
+export type SmartKind = 'eta' | 'not_left' | 'new_place' | 'quiet' | 'back' | 'late'
+  | 'low_batt' | 'pet_left' | 'pet_alone_out' | 'pet_unsure';
+
+/** Pool keys: a kind, or a wording variant of one. */
+export type PoolKey = SmartKind | 'new_place_near' | 'low_batt_collar' | 'low_batt_unsure';
 
 type Pool = { others: string[]; self: string[] };
 
-export const SMART_TEMPLATES: Record<SmartKind | 'new_place_near', Pool> = {
+export const SMART_TEMPLATES: Record<PoolKey, Pool> = {
   eta: {
     others: [
       '{who} is about {min} min from {place} 🚗',
@@ -101,6 +105,63 @@ export const SMART_TEMPLATES: Record<SmartKind | 'new_place_near', Pool> = {
       'It\'s past {time} and you\'re not home yet 🌙',
     ],
   },
+  /** A phone at or under the viewer's threshold, known not to be charging. */
+  low_batt: {
+    others: [
+      '{who}\'s phone is at {pct}%, not charging 🪫',
+      '{who}\'s phone: {pct}% and not charging 🪫',
+    ],
+    self: [
+      'Your phone is at {pct}%, not charging 🪫',
+    ],
+  },
+  /** Charging state unknown (a phone that does not report it): never claims "not charging". */
+  low_batt_unsure: {
+    others: [
+      '{who}\'s phone is at {pct}% 🪫',
+      '{who}\'s phone battery is down to {pct}% 🪫',
+    ],
+    self: [
+      'Your phone is at {pct}% 🪫',
+    ],
+  },
+  low_batt_collar: {
+    others: [
+      '{who}\'s collar is at {pct}% 🪫',
+      '{who}\'s collar battery is down to {pct}% 🪫',
+    ],
+    self: [
+      '{who}\'s collar is at {pct}% 🪫',
+    ],
+  },
+  pet_left: {
+    others: [
+      '{who} left {place} 🐾',
+      '{who} is out of {place} 🐕',
+    ],
+    self: [
+      '{who} left {place} 🐾',
+    ],
+  },
+  /** `{with}` is "Devon or Vida": the people whose phones were not near her. */
+  pet_alone_out: {
+    others: [
+      '{who} left {place} without {with} 🐕',
+      '{who} is out of {place}, and not with {with} 🐾',
+    ],
+    self: [
+      '{who} left {place} without {with} 🐕',
+    ],
+  },
+  /** Fail-closed words: `{why}` is "collar last seen 22 min ago". Never claims she is safe or lost. */
+  pet_unsure: {
+    others: [
+      'Can\'t tell where {who} is: {why} 📡',
+    ],
+    self: [
+      'Can\'t tell where {who} is: {why} 📡',
+    ],
+  },
 };
 
 /** Body lines (the small print under the title). Calm and short. */
@@ -111,6 +172,10 @@ export const SMART_BODIES: Record<SmartKind, string> = {
   quiet: 'Last update {time} · often just a flat battery or no signal',
   back: 'Location updates have resumed',
   late: 'Not home yet',
+  low_batt: 'Low battery · last update {time}',
+  pet_left: 'Collar outside {place}',
+  pet_alone_out: 'No phone within about 75 m of the collar',
+  pet_unsure: 'Last reading is too old to say. Open the map to check.',
 };
 
 export interface SmartWords {
@@ -119,11 +184,22 @@ export interface SmartWords {
   place?: string | null;
   min?: number | null;
   time?: string | null;
+  pct?: number | null;
+  /** The phone's charging state is known and it is not charging (else the "unsure" wording). */
+  notCharging?: boolean;
+  /** The battery belongs to a tracker (the dog's collar), not a phone. */
+  tracker?: boolean;
+  /** "Devon or Vida". */
+  with?: string | null;
+  /** "collar last seen 22 min ago". */
+  why?: string | null;
 }
 
 /** The pool key and list for a message, for "never the same line twice running". */
-export function smartPool(w: Pick<SmartWords, 'kind' | 'place'>): { key: SmartKind | 'new_place_near'; list: string[] } {
-  const key = w.kind === 'new_place' && w.place ? 'new_place_near' : w.kind;
+export function smartPool(w: Pick<SmartWords, 'kind' | 'place' | 'tracker' | 'notCharging'>): { key: PoolKey; list: string[] } {
+  const key: PoolKey = w.kind === 'new_place' && w.place ? 'new_place_near'
+    : w.kind === 'low_batt' ? (w.tracker ? 'low_batt_collar' : w.notCharging ? 'low_batt' : 'low_batt_unsure')
+      : w.kind;
   return { key, list: SMART_TEMPLATES[key].others };
 }
 
@@ -131,7 +207,10 @@ const fill = (t: string, w: SmartWords) => t
   .replaceAll('{who}', w.who)
   .replaceAll('{place}', w.place ?? '')
   .replaceAll('{min}', String(w.min ?? ''))
-  .replaceAll('{time}', w.time ?? '');
+  .replaceAll('{time}', w.time ?? '')
+  .replaceAll('{pct}', String(w.pct ?? ''))
+  .replaceAll('{with}', w.with ?? '')
+  .replaceAll('{why}', w.why ?? '');
 
 /** Title and body for one viewer. `index` is chosen once per event. */
 export function smartText(w: SmartWords, index: number, self: boolean): { title: string; body: string } {

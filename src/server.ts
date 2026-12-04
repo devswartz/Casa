@@ -41,6 +41,8 @@ import { SmartAlerts } from './smart-alerts.js';
 import { Fun } from './fun.js';
 import { registerFunRoutes } from './fun-routes.js';
 import { registerSmartAlertRoutes } from './smart-alerts-routes.js';
+import { PetFind } from './pet-find.js';
+import { registerPetFindRoutes } from './pet-find-routes.js';
 import { heartbeat } from './heartbeat.js';
 
 const policy = loadPolicy();
@@ -207,6 +209,13 @@ const smartAlerts = new SmartAlerts({
   quietOf: (v) => placeAlerts.quiet(v),
   push,
   log: (m) => app.log.info(m),
+});
+
+/* Find Miley (B4): Tractive live mode / buzzer / LED through HA's switches. */
+const petFind = new PetFind({
+  dataDir: env.dataDir,
+  cfg: { pet: env.tractivePet, live: env.tractiveLive, buzzer: env.tractiveBuzzer, led: env.tractiveLed },
+  ha, people, log: (m) => app.log.info(m),
 });
 
 if (env.devSecret) {
@@ -890,6 +899,7 @@ registerFunRoutes(app, {
   quietOf: (v) => placeAlerts.quiet(v),
   devicesFor: (user) => push.devicesFor(user).length,
 });
+registerPetFindRoutes(app, { find: petFind, people, audit, surfaceAllowed: (role) => canSurface(policy, role, 'people').allow });
 registerSmartAlertRoutes(app, {
   smart: smartAlerts, people, audit,
   surfaceAllowed: (role) => canSurface(policy, role, 'people').allow,
@@ -1106,6 +1116,7 @@ const shutdown = async () => {
   placeAlerts.stop();
   driveSummaries.stop();
   smartAlerts.stop();
+  petFind.stop();
   liveActivities.stop();
   fun.stop();
   await haMqtt.stop();
@@ -1133,6 +1144,7 @@ maint.start();
 placeAlerts.start();
 driveSummaries.start();
 smartAlerts.start();
+petFind.start();
 liveActivities.start();
 fun.start();
 if (env.placeAlerts !== 'live') app.log.warn(`place-alerts: mode is ${env.placeAlerts} (CASA_PLACE_ALERTS=${process.env.CASA_PLACE_ALERTS ?? ''}); nothing will be pushed`);

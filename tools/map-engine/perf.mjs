@@ -1,0 +1,112 @@
+// Map load performance, measured through casa's REAL tile proxy code.
+//
+//   npm run build && node tools/map-engine/perf.mjs [--json out.json] [--net 4g|none] [--runs N]
+//
+// A mock casa (tools/movies-render/mock.mjs) serves web/ and canned people and
+// places; /api/v1/tiles/* is answered by dist/tiles.js (`getTile` and
+// `tileHeaders`), the same functions routes.ts uses, with a throwaway cache
+// directory, so cold numbers include the real upstream fetch to OSM / Esri.
+//
+// Three passes on an iPhone 14 viewport (390 x 844 @3x):
+//   cold        empty server tile cache, empty browser cache
+//   warm-server server cache filled by `cold`, empty browser cache (a new phone,
+//               or a phone whose cache was evicted: the common case for tiles)
+//   warm        same browser context reloaded (the browser HTTP cache is warm)
+// Times are ms from navigation start. `--net 4g` emulates a phone on LTE
+// (70 ms RTT, 12 Mbit/s down) through CDP; `none` is loopback.
+import { chromium, devices } from 'playwright';
+import { writeFileSync } from 'node:fs';
+import { startEngineMock } from './mock.mjs';
+
+const arg = (k, d) => { const i = process.argv.indexOf(k); return i > 0 ? process.argv[i + 1] : d; };
+const NET = arg('--net', '4g');
+const RUNS = Number(arg('--runs', '1'));
+const OUT = arg('--json', null);
+const BASE = arg('--base', 'map');           // map | sat (which layer is remembered)
+
+const T = await startEngineMock();
+const dataDir = T.dataDir;
+
+// Marks taken inside the page, against performance.now() (= ms since navigation start).
+const PROBE = () => {
+  const M = (window.__mapPerf = { firstTile: null, partnerPin: null, settled: null, tilesLoaded: 0 });
+  const check = () => {
+    const now = performance.now();
+    if (M.partnerPin == null && document.querySelectorAll('#map-stage .people-icon').length >= 2) M.partnerPin = now;
+    const imgs = document.querySelectorAll('#map-stage img.leaflet-tile');
+    const loaded = document.querySelectorAll('#map-stage img.leaflet-tile-loaded').length;
+    if (loaded && M.firstTile == null) M.firstTile = now;
+    if (imgs.length && loaded === imgs.length && loaded !== M.tilesLoaded) M.settled = now;
+    M.tilesLoaded = loaded;
+  };
+  new MutationObserver(check).observe(document, { subtree: true, childList: true, attributes: true, attributeFilter: ['class'] });
+};
+
+async function pass(ctx, label) {
+  const page = await ctx.newPage();
+  if (NET === '4g') {
+    const cdp = await ctx.newCDPSession(page);
+    await cdp.send('Network.enable');
+    await cdp.send('Network.emulateNetworkConditions', { offline: false, latency: 70, downloadThroughput: 12e6 / 8, uploadThroughput: 4e6 / 8 });
+  }
+  await page.addInitScript(PROBE);
+  await page.addInitScript((b) => { try { localStorage.setItem('casa.map.base', b); } catch {} }, BASE);
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  await page.goto(T.url + '/#map');
+  // Settled = every tile image in the DOM has loaded and nothing new arrived for 1.5 s.
+  const t0 = Date.now();
+  let last = -1, quiet = 0;
+  while (Date.now() - t0 < 30_000) {
+    await page.waitForTimeout(250);
+    const s = await page.evaluate(() => window.__mapPerf?.settled ?? null);
+    if (s != null && s === last) { if ((quiet += 250) >= 1500) break; } else quiet = 0;
+    last = s;
+  }
+  const r = await page.evaluate(() => {
+    const res = performance.getEntriesByType('resource');
+    const isTile = (e) => e.name.includes('/api/v1/tiles/');
+    const tilesE = res.filter(isTile);
+    const js = res.filter((e) => /\.m?js(\?|$)/.test(new URL(e.name).pathname + new URL(e.name).search.slice(0, 1)) || /\.js\?/.test(e.name));
+    const sum = (a, k) => a.reduce((s, e) => s + (e[k] || 0), 0);
+    const nav = performance.getEntriesByType('navigation')[0];
+    return {
+      ...window.__mapPerf,
+      domContentLoaded: nav ? Math.round(nav.domContentLoadedEventEnd) : null,
+      tileRequests: tilesE.length,
+      tileBytes: sum(tilesE, 'encodedBodySize'),
+      tileTransfer: sum(tilesE, 'transferSize'),
+      tileMedianMs: (() => { const d = tilesE.map((e) => e.duration).sort((a, b) => a - b); return d.length ? Math.round(d[d.length >> 1]) : null; })(),
+      tileMaxMs: Math.round(Math.max(0, ...tilesE.map((e) => e.duration))),
+      jsRequests: js.length,
+      jsBytes: sum(js, 'decodedBodySize'),
+      jsTransfer: sum(js, 'transferSize'),
+      domNodes: document.getElementsByTagName('*').length,
+      mapNodes: document.querySelectorAll('#view-map *').length,
+    };
+  });
+  for (const k of ['firstTile', 'partnerPin', 'settled']) if (r[k] != null) r[k] = Math.round(r[k]);
+  r.errors = errors;
+  r.label = label;
+  return { page, r };
+}
+
+const browser = await chromium.launch();
+const results = [];
+for (let i = 0; i < RUNS; i++) {
+  T.clearTiles();
+  const opts = { ...devices['iPhone 14'], browserName: undefined, defaultBrowserType: undefined };
+  const c1 = await browser.newContext(opts);
+  const cold = await pass(c1, 'cold'); await cold.page.close(); await c1.close();
+  const c2 = await browser.newContext(opts);
+  const ws = await pass(c2, 'warm-server'); await ws.page.close();
+  const warm = await pass(c2, 'warm'); await warm.page.close(); await c2.close();
+  results.push(cold.r, ws.r, warm.r);
+}
+await browser.close(); T.cleanup();
+
+const cols = ['label', 'partnerPin', 'firstTile', 'settled', 'tileRequests', 'tileTransfer', 'tileMedianMs', 'jsRequests', 'jsTransfer', 'mapNodes'];
+console.log(`net=${NET} base=${BASE}`);
+console.log(cols.join('\t'));
+for (const r of results) console.log(cols.map((c) => r[c] ?? '-').join('\t') + (r.errors.length ? `\tERR ${r.errors.join('; ')}` : ''));
+if (OUT) writeFileSync(OUT, JSON.stringify({ net: NET, base: BASE, at: new Date().toISOString(), results }, null, 2));
