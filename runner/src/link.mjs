@@ -68,6 +68,7 @@ export class Link extends EventEmitter {
     this.ws = ws;
     let missed = 0;
     let beat = null;
+    let unreachable = false;
     const alive = () => { missed = 0; };
     ws.on('pong', alive);
     ws.on('open', () => {
@@ -85,10 +86,25 @@ export class Link extends EventEmitter {
       ws.send(JSON.stringify({ type: 'hello', v: PROTOCOL, ...this.o.hello() }));
     });
     ws.on('unexpected-response', (_req, res) => {
+      const code = res.statusCode;
+      // 5xx = casa was not reached at all: Cloudflare answers 530 while the
+      // tunnel is down (WAN outage) and 502 while casa-api restarts on a
+      // deploy. Not a refusal: no "check the secret" (2026-12-04 the ct105 log
+      // said exactly that through a WAN outage) and no slow retry; the normal
+      // backoff brings the runner back as soon as casa answers again.
+      if (code >= 500) {
+        this.lastError = `casa unreachable: HTTP ${code} from the proxy (tunnel, network or casa itself is down)`;
+        this.emit('unreachable', code);
+        // A listened 'unexpected-response' leaves the request open until the
+        // 15 s handshake timeout; end it now and keep this reason for 'down'.
+        unreachable = true;
+        try { ws.terminate(); } catch { /* gone */ }
+        return;
+      }
       // 401 = casa does not know this runner (or the secret is wrong). Logged
       // loudly; retried slowly so a fixed config is picked up without a restart.
-      this.lastError = `casa refused the connection: HTTP ${res.statusCode}`;
-      this.emit('refused', res.statusCode);
+      this.lastError = `casa refused the connection: HTTP ${code}`;
+      this.emit('refused', code);
       this.backoff = Math.max(this.backoff, 60_000);
     });
     ws.on('message', (buf) => {
@@ -122,7 +138,7 @@ export class Link extends EventEmitter {
       this.backoff = code === 4009 ? 300_000 : Math.min(this.backoff * 2, 60_000);
       setTimeout(() => this.connect(), wait); // NOT unref: this timer is what keeps the process alive while the link is down
     });
-    ws.on('error', (e) => { this.lastError = String(e?.message ?? e); });
+    ws.on('error', (e) => { if (!unreachable) this.lastError = String(e?.message ?? e); });
   }
 
   /** A frame that must arrive: queued until acked. */

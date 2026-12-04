@@ -15,9 +15,10 @@ test('the auth header is shaped and validated', () => {
   assert.throws(() => authHeader('ct105', 'short'), /32/);
 });
 
-function server({ accept = true } = {}) {
+function server({ accept = true, status = 401 } = {}) {
   const wss = new WebSocketServer({ port: 0, verifyClient: (info, cb) => {
-    if (!accept || info.req.headers.authorization !== `Bearer casarun1.ct105.${SECRET}`) return cb(false, 401);
+    if (typeof accept === 'function' ? !accept() : !accept) return cb(false, status, 'no');
+    if (info.req.headers.authorization !== `Bearer casarun1.ct105.${SECRET}`) return cb(false, 401);
     cb(true);
   } });
   const got = [];
@@ -71,6 +72,49 @@ test('a refused runner is reported, not silently retried at full speed', async (
   assert.equal(refused, 401);
   assert.ok(link.backoff >= 60_000, 'backs right off');
   assert.match(link.lastError, /401/);
+  link.stop();
+  s.wss.close();
+});
+
+test('HTTP 530 from the proxy (tunnel down) is "unreachable", not a refusal: no secret hint, no 60 s back-off, back as soon as casa answers', async () => {
+  // 2026-12-04 10:04 UTC: through a WAN outage Cloudflare answered 530 and the
+  // ct105 runner logged "casa REFUSED this runner ... check the secret", then
+  // waited out the 15 s handshake timeout and a 60 s back-off per attempt.
+  let up = false;
+  const s = await server({ accept: () => up, status: 530 });
+  const link = new Link({ url: s.url, runnerId: 'ct105', secret: SECRET, hello: () => ({}) });
+  const refused = [];
+  const unreachable = [];
+  const downs = [];
+  link.on('refused', (c) => refused.push(c));
+  link.on('unreachable', (c) => unreachable.push(c));
+  link.on('down', () => downs.push(link.lastError));
+  link.backoff = 20;
+  link.start();
+  await until(() => downs.length >= 1, 2000); // closed at once, not after the 15 s handshake timeout
+  assert.deepEqual(unreachable.slice(0, 1), [530]);
+  assert.deepEqual(refused, [], 'a 5xx is never reported as a refusal');
+  assert.match(downs[0], /unreachable: HTTP 530/, 'the close carries the real reason');
+  assert.ok(link.backoff < 60_000, 'normal back-off, not the refusal one');
+  up = true;
+  link.backoff = 20;
+  await until(() => link.ready, 3000);
+  link.stop();
+  s.wss.close();
+});
+
+test('control: a 401 is still a refusal with the long back-off', async () => {
+  const s = await server({ accept: false, status: 401 });
+  const link = new Link({ url: s.url, runnerId: 'ct105', secret: SECRET, hello: () => ({}) });
+  const unreachable = [];
+  link.on('unreachable', (c) => unreachable.push(c));
+  let refused = null;
+  link.on('refused', (c) => { refused = c; });
+  link.start();
+  await until(() => refused !== null);
+  assert.equal(refused, 401);
+  assert.deepEqual(unreachable, []);
+  assert.ok(link.backoff >= 60_000);
   link.stop();
   s.wss.close();
 });
