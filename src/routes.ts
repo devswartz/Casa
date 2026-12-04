@@ -36,7 +36,7 @@ import { Books, booksConfigFromEnv } from './books.js';
 import { registerBooksRoutes } from './books-routes.js';
 import { badgeOf, type Fun } from './fun.js';
 import { catalog as iconCatalog, iconDef, mayEditIcon, ringDef, type PersonIcons, type ResolvedIcon } from './person-icons.js';
-import { Avatars, PHOTO_MAX_BYTES, PHOTO_SIZES, PhotoRejected, parseFocus, type PhotoSize } from './avatars.js';
+import { Avatars, PHOTO_MAX_BYTES, PHOTO_SIZES, PhotoRejected, type PhotoSize } from './avatars.js';
 import { DemoMedia, mediaBackends, registerMediaDemoRoutes } from './media-demo.js';
 
 export interface Deps {
@@ -1445,8 +1445,8 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
       return p;
     };
 
-    /** Upload or replace. Body: the image bytes. Optional ?fx=&fy=&fr= places the map crop. */
-    sub.put<{ Params: { key: string }; Querystring: { fx?: string; fy?: string; fr?: string } }>(
+    /** Upload or replace. Body: the image bytes. */
+    sub.put<{ Params: { key: string } }>(
       '/api/v1/people/:key/photo', { bodyLimit: PHOTO_MAX_BYTES }, async (req, reply) => {
         const p = photoGate(req, reply, true);
         if (!p) return;
@@ -1454,14 +1454,9 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
         if (!Buffer.isBuffer(req.body)) {
           return reply.code(415).send({ error: 'send the image bytes with Content-Type image/jpeg, image/png or image/webp' });
         }
-        const q = req.query ?? {};
-        const focus = q.fx !== undefined || q.fy !== undefined || q.fr !== undefined ? parseFocus({ x: q.fx, y: q.fy, r: q.fr }) : null;
-        if ((q.fx !== undefined || q.fy !== undefined || q.fr !== undefined) && !focus) {
-          return reply.code(400).send({ error: 'fx, fy and fr must all be numbers in -1..1 (fr > 0)' });
-        }
         let saved;
         try {
-          saved = await deps.avatars!.put(key, req.body, p.user, focus);
+          saved = await deps.avatars!.put(key, req.body, p.user);
         } catch (e) {
           if (e instanceof PhotoRejected) return reply.code(400).send({ error: 'bad_image', reason: e.message });
           req.log.error({ err: String(e) }, 'photo not stored');

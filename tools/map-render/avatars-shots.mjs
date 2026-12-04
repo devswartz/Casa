@@ -1,5 +1,5 @@
-// Renders PHOTO AVATARS on the Map against a mocked API: photo pins in the
-// person's accent ring, the tight stack at one spot, a driving pin with its
+// Renders PHOTO AVATARS on the Map against a mocked API: photo pins (the
+// supplied art as it is: no CSS ring or border), the tight stack at one spot, a driving pin with its
 // badge and speed, a stale (grey) pin, a photo that fails to load falling back
 // to the emoji, the rows, and the chooser's Photo row (pick, upload, remove).
 //
@@ -11,17 +11,16 @@
 const { chromium, devices } = await import(process.env.PLAYWRIGHT || 'playwright');
 const { startMock } = await import('../movies-render/mock.mjs');
 const { processPhoto } = await import('../../dist/avatars.js');
-const { readFileSync, existsSync, mkdirSync } = await import('node:fs');
+const { readFileSync, mkdirSync } = await import('node:fs');
 const { join } = await import('node:path');
 
 const src = process.argv[2];
 const out = process.argv[3] || '/tmp/map-avatars-shots';
 if (!src) { console.error('usage: avatars-shots.mjs <portraits dir> [outdir]'); process.exit(2); }
 mkdirSync(out, { recursive: true });
-const focus = existsSync(join(src, 'focus.json')) ? JSON.parse(readFileSync(join(src, 'focus.json'), 'utf8')) : {};
 const files = {};
 for (const k of ['devon', 'vida', 'miley']) {
-  const r = await processPhoto(readFileSync(join(src, `${k}.jpg`)), focus[k]);
+  const r = await processPhoto(readFileSync(join(src, `${k}.jpg`)));
   files[k] = { map: r.map, full: r.full, v: 1 };
 }
 const originals = { ...files };
@@ -97,8 +96,8 @@ for (const [label, ctxOpts] of [
   await page.goto(T.url + '/#map'); await page.waitForSelector('.map-rows', { timeout: 8000 }); await page.waitForTimeout(900);
   const loaded = () => page.evaluate(() => [...document.querySelectorAll('.people-mk b.pho img')].map((i) => i.complete && i.naturalWidth));
   check(`${label}: three photo pins, every image loaded`, (await loaded()).filter(Boolean).length === 3, JSON.stringify(await loaded()));
-  const ring = await page.evaluate(() => [...document.querySelectorAll('.people-mk b.pho')].map((b) => getComputedStyle(b).borderTopColor));
-  check(`${label}: each ring in that person's accent`, new Set(ring).size === 3, ring.join(' '));
+  const deco = await page.evaluate(() => [...document.querySelectorAll('.people-mk b.pho')].map((b) => { const c = getComputedStyle(b); return `${c.borderTopWidth}/${c.borderRadius}/${getComputedStyle(b.querySelector('img')).objectFit}`; }));
+  check(`${label}: no CSS ring or clipping on the photo, drawn whole`, deco.length === 3 && deco.every((d) => d === '0px/0px/contain'), deco.join(' '));
   const xs = await page.evaluate(() => [...document.querySelectorAll('.leaflet-marker-icon .people-mk')].map((e) => Math.round(e.getBoundingClientRect().left)).sort((a, b) => a - b));
   check(`${label}: all three at Home stack tightly (16 px apart)`, xs.length === 3 && xs[1] - xs[0] === 16 && xs[2] - xs[1] === 16, xs.join(','));
   check(`${label}: rows draw the photos`, (await page.locator('.map-row .people-av.pho img').count()) === 3);
