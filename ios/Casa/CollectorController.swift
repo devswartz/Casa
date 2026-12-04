@@ -291,7 +291,11 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
         attached = true
         manager.delegate = self
         UIDevice.current.isBatteryMonitoringEnabled = true
-        refreshDeviceState()
+        /* Not before the first unlock after a reboot: UserDefaults' file is
+           unreadable then too, and writing the envelope into a store we could
+           not read first is how other keys (the departure anchor, the origin)
+           risk being lost. `rearm` writes it once it can arm. */
+        if !CollectorCredential.lockedBeforeFirstUnlock { refreshDeviceState() }
 
         // Captures nothing: it is called from a network thread, so it hops to
         // the main actor and goes through the singleton rather than holding a
@@ -336,6 +340,36 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
             forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main
         ) { _ in
             MainActor.assumeIsolated { CollectorController.shared.applicationDidBecomeActive() }
+        }
+        /*
+         * THE FIRST UNLOCK AFTER A REBOOT (2026-12-04, heartbeat audit).
+         *
+         * A location relaunch before the first unlock cannot read the
+         * credential, so `rearm` waits instead of arming. Without this the
+         * process that waited would keep dropping significant changes
+         * (`didUpdate` is gated on the spine) until the next wake or
+         * foreground. Fires on every unlock; only an unarmed collector acts.
+         */
+        _ = NotificationCenter.default.addObserver(
+            forName: UIApplication.protectedDataDidBecomeAvailableNotification, object: nil, queue: .main
+        ) { _ in
+            MainActor.assumeIsolated {
+                let c = CollectorController.shared
+                if !c.spineRunning { c.rearm(reason: "unlocked") }
+            }
+        }
+        /* Health rides on every batch (CollectorHeartbeat.health), so a change
+           of either is written when it happens, not at the next unrelated
+           refresh. Low Power Mode and Background App Refresh are what suppress
+           the server's check-in probe and the BG refresh fallback. */
+        for name in [Notification.Name.NSProcessInfoPowerStateDidChange,
+                     UIApplication.backgroundRefreshStatusDidChangeNotification] {
+            _ = NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { _ in
+                MainActor.assumeIsolated {
+                    let c = CollectorController.shared
+                    if CollectorCredential.isHeld { c.refreshDeviceState() }
+                }
+            }
         }
     }
 
@@ -519,8 +553,7 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
              * False until a construction has RETURNED, not until one has been
              * attempted — `monitorFailures` is cleared by success only.
              */
-            "geofences": !monitorStoodDown && !crashLoopStandDown
-                && CollectorGuards.monitorFailures == 0,
+            "geofences": geofencesUp,
             /*
              * Whether a monitor object exists right now. A maintainer's fact,
              * not a reader's, and NOT the same question as `geofences`.
@@ -559,6 +592,12 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
         return out
     }
 
+    /// The monitor is up, or not stood down: what `status()` and the envelope
+    /// both report as `geofences`.
+    private var geofencesUp: Bool {
+        !monitorStoodDown && !crashLoopStandDown && CollectorGuards.monitorFailures == 0
+    }
+
     private func publishStatus() {
         let s = status()
         #if DEBUG
@@ -581,6 +620,16 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
             return
         }
         guard CollectorCredential.isHeld else {
+            if CollectorCredential.lockedBeforeFirstUnlock {
+                /* Rebooted, not yet unlocked: the credential is there but
+                   unreadable. Disarm NOTHING — the system-held CLMonitor
+                   conditions, the spine's registration and the anchor in
+                   UserDefaults are all still right — and arm on the unlock
+                   (the observer in `attach`). */
+                NSLog("%@", "casa collector: keychain locked before first unlock (\(reason)) — waiting for the unlock")
+                publishStatus()
+                return
+            }
             if spineRunning { stop(reason: "no credential") } else { releaseServiceSession() }
             NSLog("%@", "casa collector: no credential (\(reason)) — nothing to do")
             publishStatus()
@@ -928,6 +977,20 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
                 CollectorDefaults.departureAnchor = nil
                 captureCurrent(trigger: "departure")
                 considerBurst(.departureExit, fix: nil)
+            } else if case .unmonitored = event.state {
+                /* iOS will not watch it (precise location off, region
+                   monitoring unavailable). Until 2026-12-04 this was silently
+                   ignored and the envelope kept saying `departure: true` for a
+                   circle nothing was watching. Now it is unarmed out loud; the
+                   next resting spot tries again, and `anchor_inaccurate` says
+                   why if the fixes are approximate. */
+                NSLog("casa collector: the departure geofence is not being monitored")
+                record("departure_unarmed", "unmonitored", radius: CollectorDefaults.departureAnchor?.radius)
+                CollectorDefaults.departureAnchor = nil
+                let id = Self.departureId
+                if let monitor { Task { await monitor.remove(id) } }
+                monitoredRegions = monitoredPlaceCount
+                refreshDeviceState()
             }
             CollectorUploader.shared.drain()
             publishStatus()
@@ -1634,6 +1697,64 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
         refreshDeviceState()
     }
 
+    // MARK: - check-in self-heal (CollectorHeartbeat)
+
+    /*
+     * A CHECK-IN WAKE DOUBLES AS A RE-ARM (2026-12-04).
+     *
+     * Called by CollectorHeartbeat on a silent-push probe or a BG refresh,
+     * before the check-in is built, so the envelope it carries is current and
+     * already reflects the heal. Cheap: `rearm` is idempotent, and the heal
+     * costs at most one `requestLocation()`.
+     *
+     * The gap it closes: the departure circle is re-armed only when the phone
+     * is judged at rest on some wake. A process that dies mid-burst (burst
+     * 1796129705, 2026-12-01) leaves it UNARMED, and a parked phone then makes
+     * no wake at all — so the next departure was only seen by the spine,
+     * ~500 m in. Rearm after an Always->WhenInUse->Always round trip made in
+     * Settings has the same shape: `stop` cleared the anchor and nothing
+     * re-armed it until the app was opened.
+     */
+    func prepareCheckin(reason: String) async {
+        guard attached, !crashLoopStandDown else { return }
+        rearm(reason: "checkin_" + reason)
+        /* A cold launch from the push is still building its monitor. */
+        for _ in 0..<6 where monitor == nil && monitorTask != nil && !monitorStoodDown {
+            try? await Task.sleep(nanoseconds: 500_000_000)
+        }
+        if healDeparture(why: "heal_" + reason) {
+            /* One fix was requested; its answer arms the circle through
+               `didUpdate`. Wait briefly so the check-in can say so. */
+            let deadline = Date().addingTimeInterval(CollectorHeartbeat.anchorWait)
+            while CollectorDefaults.departureAnchor == nil, pendingAnchorFix, Date() < deadline {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+            }
+        }
+        refreshDeviceState()
+    }
+
+    /// Arms the departure circle if it should be armed and is not, or replaces
+    /// one the phone has plainly left without an exit being seen. Returns
+    /// whether a fix was requested to anchor it.
+    private func healDeparture(why: String) -> Bool {
+        guard spineRunning, CollectorCredential.isHeld, !burst.running, monitor != nil else { return false }
+        /* A travelling phone is not at rest; the spine and the bursts own it. */
+        if travellingNow() { return false }
+        if let a = CollectorDefaults.departureAnchor {
+            /* ARMED, BUT IS THE CLAIM TRUE? An anchor the phone is well outside
+               of (by a fresh, accurate fix) means its exit was never delivered
+               — so `departure: true` was a promise nothing kept. Re-anchor. */
+            guard let f = freshestFix(), f.horizontalAccuracy >= 0, f.horizontalAccuracy <= 100,
+                  Date().timeIntervalSince(f.timestamp) <= 300,
+                  f.distance(from: CLLocation(latitude: a.lat, longitude: a.lon)) > a.radius + f.horizontalAccuracy
+            else { return false }
+            record("departure_unarmed", "stale_anchor", fix: f, radius: a.radius)
+            CollectorDefaults.departureAnchor = nil
+        }
+        armDeparture(from: nil, why: why)
+        return pendingAnchorFix
+    }
+
     // MARK: - telemetry
 
     /*
@@ -1758,13 +1879,7 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
     /// both UIDevice and CLLocationManager's authorization are main-actor
     /// reads; the store is the thread-safe seam between the two sides.
     private func refreshDeviceState() {
-        let battery: String
-        switch UIDevice.current.batteryState {
-        case .charging: battery = "charging"
-        case .full: battery = "full"
-        case .unplugged: battery = "unplugged"
-        default: battery = "unknown"
-        }
+        let battery = CollectorHeartbeat.batteryStateLabel(UIDevice.current.batteryState)
         /*
          * THE DIAGNOSTIC ENVELOPE, AND WHY IT CARRIES THE COLLECTOR'S OWN
          * STATE AND NOT JUST THE PHONE'S.
@@ -1854,6 +1969,21 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
         envelope["regions"] = monitoredRegions
         envelope["events_queued"] = CollectorStore.shared.eventCount
         envelope["events_dropped"] = CollectorDefaults.eventsDropped
+        /*
+         * HEALTH WITH EVERY CONTACT (2026-12-04). What lets the server tell a
+         * resting phone from one that cannot report: Low Power Mode and
+         * Background App Refresh (which suppress the check-in probe and the BG
+         * refresh), battery, whether the geofences are up, and where and since
+         * when the departure circle is armed. `heartbeat` and `app_version`
+         * are added on the way out (CollectorUploader.completedDeviceEnvelope).
+         */
+        envelope.merge(CollectorHeartbeat.health(
+            lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled,
+            backgroundRefresh: UIApplication.shared.backgroundRefreshStatus,
+            batteryLevel: UIDevice.current.batteryLevel,
+            batteryState: UIDevice.current.batteryState,
+            anchor: anchor,
+            geofences: geofencesUp)) { _, new in new }
         CollectorDefaults.deviceEnvelope = envelope
     }
 

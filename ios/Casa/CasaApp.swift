@@ -182,6 +182,9 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         Self.applyTestHarnessIfAsked()
         #endif
         CollectorController.shared.start()
+        /* The heartbeat's BG refresh handler must be registered before this
+           method returns, or iOS never delivers the task (CollectorHeartbeat). */
+        CollectorHeartbeat.register()
 
         /*
          * Audio that keeps playing with the screen locked (2026-12-02). With
@@ -365,12 +368,24 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
 
     /// A push arrived (background with content-available, or foreground):
     /// someone's whereabouts may have changed, so the widgets refetch.
+    ///
+    /// A `casa.kind = checkin` probe is also answered: the server asks rarely
+    /// whether this phone can still report, and a resting phone that answers
+    /// is told apart from a disconnected one (CollectorHeartbeat). The wake
+    /// re-arms the collector too. The completion waits for the answer (≤25 s,
+    /// inside the ~30 s a silent push is given).
     func application(
         _ application: UIApplication,
         didReceiveRemoteNotification userInfo: [AnyHashable: Any],
         fetchCompletionHandler completionHandler: @escaping (UIBackgroundFetchResult) -> Void
     ) {
         WidgetCenter.shared.reloadAllTimelines()
+        if let probe = CollectorHeartbeat.probe(userInfo) {
+            CollectorHeartbeat.checkIn(reason: "push", ref: probe.ref) { outcome in
+                completionHandler(outcome.fetchResult)
+            }
+            return
+        }
         completionHandler(.newData)
     }
 

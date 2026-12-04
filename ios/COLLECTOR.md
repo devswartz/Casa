@@ -1713,3 +1713,71 @@ Not changed, still open: a stale **exit** edge, like 06:55's `exit home`,
 still starts a burst. Exits are rule 1 and nothing approved demotes them. The
 review then ends such a burst on its own evidence, provided the process lives.
 No classic `startUpdatingLocation` anywhere.
+
+## 10. Health with every contact, the check-in probe, and the BG refresh fallback (2026-12-04)
+
+A parked phone arms a 150 m departure circle and then stays silent, by
+design. That silence is the battery saving, and it stays. Before this change
+the server could not tell a phone at rest from one that cannot report. This
+section adds that distinction without adding a heartbeat timer. The audit
+behind it is `ios/HEARTBEAT-AUDIT.md`.
+
+**Health on every batch.** `refreshDeviceState` merges
+`CollectorHeartbeat.health(...)` into the device envelope. It adds
+`low_power`, `background_refresh` (`available` / `denied` / `restricted`),
+`battery_level` (0–100, omitted when unknown), `geofences`, and
+`departure_lat`, `departure_lon` and `departure_armed_ts` (omitted when the
+circle is unarmed). The existing `battery_state`, `departure`,
+`departure_radius`, `regions`, `authorization` and `precise` are unchanged.
+`completedDeviceEnvelope` adds `heartbeat: 1` and `app_version`
+(`"1.0.2 (80)"`) on the way out. They describe the binary that is posting,
+so an envelope an older build left in UserDefaults cannot claim them. The
+presence of `heartbeat` is how the server knows a build answers check-ins.
+
+**The probe.** The server sends, rarely, a background push with apns-priority
+5:
+`{"aps":{"content-available":1},"casa":{"kind":"checkin","ref":"<id>"}}`.
+It sends one at most every few hours while the phone rests, backing off, and
+also when someone opens the Map. `AppDelegate.didReceiveRemoteNotification`
+still reloads the widgets. For a check-in push it then calls
+`CollectorHeartbeat.checkIn(reason: "push", ref:)`:
+
+1. `CollectorController.prepareCheckin` re-arms, which is idempotent, and
+   heals the departure circle if it should be armed and is not. That costs at
+   most one `requestLocation()` and a 10 s wait.
+2. It posts one points-less batch, `{"events":[{"id","ts","kind":"checkin","reason","ref"?}],"device":{…}}`,
+   to `POST /api/v1/ingest/location` with the device credential. This is a
+   direct data task, not the uploader's queue.
+3. It completes with `.newData` on 2xx, `.failed` otherwise, and always
+   within 25 s. With no credential it sends nothing and answers `.noData`.
+
+Older builds only reload widgets and send nothing, which is expected. Their
+envelopes lack `heartbeat`.
+
+**The BG refresh fallback.** `BGAppRefreshTask` with identifier
+`com.devswartz.casa.heartbeat`.
+
+- It is registered in `didFinishLaunching`, before it returns.
+- It is scheduled about 4 h out (`earliestBeginDate`) whenever the app
+  backgrounds, and again at the start of each run. Without a credential
+  nothing is scheduled.
+- Each run sends a `bg_refresh` check-in and runs the same self-heal. It has
+  an expiration handler and calls `setTaskCompleted` exactly once.
+- Info.plist gains `fetch` in `UIBackgroundModes` and
+  `BGTaskSchedulerPermittedIdentifiers`. If the plist lacks the identifier,
+  registering it is an uncaught exception at launch.
+
+**iOS limits.** These shape how the server should read silence:
+
+- Silent pushes are throttled, coalesced and deferred by iOS. Delivery is
+  best-effort, never guaranteed.
+- `earliestBeginDate` is a floor. iOS runs the refresh when it chooses, based
+  on usage, and sometimes not at all.
+- Neither runs for an app the user force-quit until it is opened again.
+- Low Power Mode and Background App Refresh being off suppress both. That is
+  why `low_power` and `background_refresh` ride on every contact: an
+  unanswered probe from such a phone means "probe suppressed", not
+  "disconnected".
+- Before the first unlock after a reboot the Keychain is locked. A check-in
+  then sends nothing, and the collector waits for
+  `protectedDataDidBecomeAvailable` to re-arm.

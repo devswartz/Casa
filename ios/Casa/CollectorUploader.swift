@@ -307,13 +307,18 @@ final class CollectorUploader: NSObject, URLSessionDataDelegate {
      * only happens for an envelope left behind by an older one.
      *
      * STATIC AND PURE so that a test can put an envelope through the real
-     * function. It reads nothing and touches nothing; `queued` is passed in
+     * function. It touches nothing and reads only the running bundle's version; `queued` is passed in
      * for the same reason.
      */
     static func completedDeviceEnvelope(_ raw: [String: Any], queued: Int) -> [String: Any] {
         var device = raw
         device["queued"] = queued
         device["collector"] = "casa:ios"
+        /* Facts about the binary doing the POSTing, like `collector`: an
+           envelope an older build left in UserDefaults must not lend its
+           version, or claim to answer check-ins (CollectorHeartbeat). */
+        device["heartbeat"] = CollectorHeartbeat.protocolVersion
+        device["app_version"] = CollectorHeartbeat.appVersion(Bundle.main.infoDictionary)
         for key in nullableDeviceKeys where device[key] == nil {
             device[key] = NSNull()
         }
@@ -328,7 +333,11 @@ final class CollectorUploader: NSObject, URLSessionDataDelegate {
         return obj["stored"] as? Int
     }
 
-    private func ingestURL() -> URL? {
+    private func ingestURL() -> URL? { Self.ingestEndpoint() }
+
+    /// Shared with CollectorHeartbeat: the device credential is only honoured
+    /// on this one route, so a check-in is posted here too.
+    static func ingestEndpoint() -> URL? {
         let origin = CollectorDefaults.origin ?? casaOrigin
         return URL(string: origin + "/api/v1/ingest/location")
     }

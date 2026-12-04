@@ -77,6 +77,26 @@ enum CollectorCredential {
         return looksLikeCredential(value)
     }
 
+    /*
+     * "THE KEYCHAIN IS LOCKED", WHICH IS NOT "WE HOLD NO CREDENTIAL".
+     *
+     * After a reboot and before the first unlock, an AfterFirstUnlock item is
+     * unreadable: `load()` returns nil exactly as if nothing were stored, and
+     * the status is errSecInteractionNotAllowed. iOS can launch the app in that
+     * window for a location event. The collector must then wait (and re-arm
+     * when protected data becomes available) rather than treat it as "never
+     * enrolled" — and must not write state it could not read first.
+     */
+    static var lockedBeforeFirstUnlock: Bool {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        return SecItemCopyMatching(query as CFDictionary, nil) == errSecInteractionNotAllowed
+    }
+
     /// Replaces whatever is there. The server revokes the previous row when it
     /// mints, so two credentials must never be live on one device — storing a
     /// second one would mean uploading with a credential the server has

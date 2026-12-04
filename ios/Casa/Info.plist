@@ -69,11 +69,21 @@
        no error anywhere. See docs/ios-bundle.md. -->
   <key>NSSupportsLiveActivities</key>
   <true/>
+  <!-- `fetch` (2026-12-04, heartbeat): the BGAppRefreshTask fallback that
+       answers the server's "are you there?" when no probe push has come
+       (CollectorHeartbeat.swift). A refresh task needs both this mode and its
+       identifier below; registering an identifier missing from
+       BGTaskSchedulerPermittedIdentifiers is an uncaught exception at launch. -->
   <key>UIBackgroundModes</key>
   <array>
     <string>remote-notification</string>
     <string>location</string>
     <string>audio</string>
+    <string>fetch</string>
+  </array>
+  <key>BGTaskSchedulerPermittedIdentifiers</key>
+  <array>
+    <string>com.devswartz.casa.heartbeat</string>
   </array>
   <!-- The two location purpose strings. A MISSING one does not error: the
        authorization request simply never authorizes, with no prompt and no
