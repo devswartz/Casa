@@ -14,6 +14,7 @@ import { SPEEDS, clockOf } from './timeline-view.js?v=36';
 import { moneyCategoryHtml, moneyHtml, moneyLockedHtml } from './money-view.js?v=36';
 import { appDetailHtml, appsHtml } from './apps-view.js?v=36';
 import { detailHtml } from './thing-view.js?v=36';
+import { clampLevel, createLevelControl, levelFromX, thumbX } from './slider.js?v=36';
 import { createMoviesTab } from './movies-tab.js?v=36';
 import { createBooksTab } from './books-tab.js?v=36';
 import { createBooksPlayer } from './books-player.js?v=36';
