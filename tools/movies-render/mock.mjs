@@ -41,11 +41,27 @@ const poster = (label, hue) => `<svg xmlns="http://www.w3.org/2000/svg" viewBox=
 const MIME = { '.js': 'text/javascript', '.css': 'text/css', '.html': 'text/html', '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.json': 'application/json', '.webmanifest': 'application/json', '.webm': 'video/webm', '.m3u8': 'application/vnd.apple.mpegurl', '.m4s': 'video/iso.segment', '.mp4': 'video/mp4' };
 
 export function startMock(webroot, { media = '/tmp/mv-media', surfaces = ['media', 'apps'], extra = null } = {}) {
-  const T = { reports: [], plays: [], requests: [], fail: {}, resume: { [hex(1)]: 6 }, state: {} };
+  const T = { reports: [], plays: [], requests: [], fail: {}, resume: { [hex(1)]: 6 }, state: {},
+    // Play on TV: tv.enabled, tv.steps (job steps in order, one per poll; last decides), tv.session (GET /tv's session)
+    tv: { enabled: true, steps: ['preparing', 'tv_on', 'starting_jellyfin', 'sending', 'playing'], session: null, jobs: {}, posts: [] } };
   const json = (res, code, body) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(body)); };
   const err = (res, code, error, service, reason) => json(res, code, { error, service, reason });
   const movies = NAMES.map((_, i) => movie(i));
   const withResume = (it) => (T.resume[it.id] ? { ...it, position_sec: T.resume[it.id], progress_pct: Math.round(T.resume[it.id] / it.runtime_sec * 100) } : it);
+  const MSG = { preparing: 'Getting the TV box ready…', tv_on: 'Turning on the TV…', starting_jellyfin: 'Starting Jellyfin…', sending: 'Sending to the Living Room TV…', playing: 'Playing on Living Room TV' };
+  const FAIL = {
+    busy: 'The TV box is busy (SuperTuxKart is running). Close it on the TV first.',
+    endpoint_missing: "The TV box doesn't have the Play on TV endpoint yet (/v1/play/prepare answered 404).",
+    no_session: "The TV isn't ready: Jellyfin didn't come up on it within 30 s. Open Jellyfin on the TV and try again.",
+    launcher_unreachable: "Couldn't reach the TV box (EHOSTUNREACH). Is it switched on?",
+  };
+  const tvJob = (id) => {
+    const j = T.tv.jobs[id]; const step = T.tv.steps[j.n];
+    const failed = step in FAIL; const done = step === 'playing';
+    if (done && !T.tv.session) T.tv.session = { now_playing: { id: hex(1), name: 'Blade Runner 2049', series_name: null, season: null, episode: null, runtime_sec: 9840 }, position_sec: 2523, paused: false, muted: false, volume: 60, can_seek: true, can_volume: true, your_account: false };
+    return { id, user: 'devon', item_id: hex(1), item_name: j.item_name, state: failed ? 'failed' : done ? 'done' : 'running', step: failed ? 'failed' : step,
+      message: failed ? FAIL[step] : MSG[step], error: failed ? { code: step, reason: FAIL[step] } : null, warnings: [], queued: 0, start_sec: 6, created: 0, updated: 0 };
+  };
   const srv = http.createServer(async (req, res) => {
     const u = new URL(req.url, 'http://x'); const p = u.pathname;
     let body = ''; for await (const c of req) body += c;
@@ -68,6 +84,21 @@ export function startMock(webroot, { media = '/tmp/mv-media', surfaces = ['media
       if (T.fail.all) return err(res, 502, 'upstream_unreachable', 'jellyfin', 'Jellyfin at 192.168.12.150:8096 refused the connection (is the container running?).');
       if (r === 'home') return json(res, 200, { libraries: [{ id: hex(90), name: 'Movies', kind: 'movies' }, { id: hex(91), name: 'TV Shows', kind: 'tvshows' }],
         resume: [withResume(movies[0]), ep(2, 1, { position_sec: 900, progress_pct: 31 })], next_up: [ep(2, 2), ep(1, 1)], latest: movies.slice(3, 9) });
+      if (r === 'tv') return json(res, 200, { enabled: T.tv.enabled, name: 'Living Room TV', session: T.tv.session,
+        note: T.tv.session && !T.tv.session.your_account ? 'The TV is signed in to Jellyfin as devswartz, so what you watch there also shows in that account. casa saves your place in your own account when you stop.' : null });
+      if (r === 'tv/play' && req.method === 'POST') {
+        T.tv.posts.push(B);
+        if (!T.tv.enabled) return err(res, 503, 'not_configured', 'tv', 'Play on TV is not set up on this casa.');
+        const id = 'job' + T.tv.posts.length;
+        const it = movies.find((x) => x.id === B.item_id) || Object.values(EPS).flat().find((x) => x.id === B.item_id);
+        T.tv.jobs[id] = { n: 0, item_name: it ? (it.series_name ? `${it.series_name} · ${it.name}` : it.name) : '' };
+        return json(res, 202, tvJob(id));
+      }
+      const tj = r.match(/^tv\/jobs\/(.+)$/);
+      if (tj) { const j = T.tv.jobs[tj[1]]; if (!j) return err(res, 404, 'not_found', 'tv', 'no such Play on TV job'); j.n = Math.min(j.n + 1, T.tv.steps.length - 1); return json(res, 200, tvJob(tj[1])); }
+      if (r === 'tv/control' && req.method === 'POST') { T.tv.posts.push(B); if (!T.tv.session) return err(res, 409, 'no_session', 'tv', "Nothing is open on the TV: Jellyfin isn't running there.");
+        if (B.action === 'playpause' && T.tv.session) T.tv.session.paused = !T.tv.session.paused; return json(res, 200, { ok: true, action: B.action }); }
+      if (r === 'tv/home' && req.method === 'POST') { T.tv.posts.push({ home: true }); T.tv.session = null; return json(res, 200, { ok: true, stopped: true }); }
       if (r === 'libraries') return json(res, 200, { libraries: [{ id: hex(90), name: 'Movies' }, { id: hex(91), name: 'TV Shows' }] });
       if (/^libraries\/.+\/items$/.test(r)) { const start = +u.searchParams.get('start') || 0; const limit = +u.searchParams.get('limit') || 60;
         const all = [...movies, ...movies.map((x, i) => ({ ...x, id: hex(200 + i), name: x.name + ' (2)', images: imgs(hex(i + 1)) })), series];

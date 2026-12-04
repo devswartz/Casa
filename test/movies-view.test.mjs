@@ -135,3 +135,39 @@ test('wiring: casa reaches Movies & TV through the Media tab, gated on the media
   const player = readFileSync(new URL('../web/assets/movies-player.js', import.meta.url), 'utf8');
   assert.match(player, /hls\.min\.js\?v=/);   // inside web/assets/*.js, so the Dockerfile's sed stamps it
 });
+
+// ---------------------------------------------------------- play on TV ---
+import { libraryHomeHtml, tvPlayBody, tvSheetHtml } from '../web/assets/movies-view.js';
+
+const tvItem = { id: 'c'.repeat(32), type: 'Movie', name: 'Arrival', images: {}, position_sec: null, played: false, media: null };
+
+test('Play on TV: the button appears only when the server says the TV is set up', () => {
+  assert.doesNotMatch(itemHtml(tvItem), /data-tv=/);
+  assert.match(itemHtml(tvItem, {}, { tv: true }), /data-tv="c{32}"[^>]*>.*Play on TV/s);
+  assert.doesNotMatch(itemHtml({ ...tvItem, type: 'Series' }, {}, { tv: true }), /data-tv=/, 'a series is not playable as itself');
+  const h = { libraries: [], resume: [tvItem], next_up: [], latest: [] };
+  assert.doesNotMatch(libraryHomeHtml(h), /data-tv=/);
+  assert.match(libraryHomeHtml(h, { tv: true }), /class="mv-cw"><a class="mv-card wide"[\s\S]*<\/a><button type="button" class="mv-tvchip" data-tv=/,
+    'the TV button is beside the card link, never inside it');
+});
+
+test('Play on TV: body, progress, failure with reason, remote', () => {
+  assert.deepEqual(tvPlayBody('x'), { item_id: 'x' });
+  assert.deepEqual(tvPlayBody('x', true), { item_id: 'x', from_start: true });
+  const running = tvSheetHtml({ job: { state: 'running', step: 'tv_on', message: 'Turning on the TV…', item_name: 'Arrival' } });
+  assert.match(running, /<li class="done">Getting the TV box ready<\/li>\s*<li class="now">Turning on the TV…<\/li>/);
+  const failed = tvSheetHtml({ job: { state: 'failed', step: 'failed', message: 'The TV box is busy (SuperTuxKart is running). <b>', error: { code: 'busy' }, item_name: 'Arrival' } });
+  assert.match(failed, /The TV box is busy<\/b>/);
+  assert.match(failed, /role="alert"/);
+  assert.match(failed, /SuperTuxKart is running\)\. &lt;b&gt;/);
+  const err = tvSheetHtml({ err: { error: 'not_configured', service: 'tv', reason: 'Play on TV is not set up on this casa.' } });
+  assert.match(err, /TV problem/);
+  const playing = tvSheetHtml({ status: { name: 'Living Room TV', note: 'The TV is signed in to Jellyfin as devswartz', session: {
+    now_playing: { id: 'c', name: 'Arrival', series_name: null, runtime_sec: 6960 }, position_sec: 1200, paused: true, can_volume: false } } });
+  assert.match(playing, /Playing on Living Room TV/);
+  assert.match(playing, /20:00 \/ 1:56:00 · Paused/);
+  assert.match(playing, /data-tvc="seek" data-s="-30"/);
+  assert.doesNotMatch(playing, /volume_up/, 'no volume buttons when the client cannot do volume');
+  assert.match(playing, /signed in to Jellyfin as devswartz/);
+  assert.match(tvSheetHtml({ status: { session: null } }), /Jellyfin isn't open on the TV/);
+});

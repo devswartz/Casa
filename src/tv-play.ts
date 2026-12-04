@@ -149,6 +149,8 @@ export interface TvStatus {
   };
   /** Said whenever the TV is not signed in as this person. */
   note: string | null;
+  /** Set when Jellyfin could not be asked; the button stays, pressing it reports the failure. */
+  error?: string;
 }
 
 type Fetch = typeof fetch;
@@ -281,6 +283,11 @@ export class TvPlay {
 
       // 4. play
       this.set(job, 'sending', `Sending to the ${this.cfg.name}…`);
+      // Something casa started before is being replaced: save that person's place first.
+      if (this.watch) {
+        this.observe(session);
+        await this.flushWatch().catch((e) => console.warn(`casa: tv resume write failed: ${(e as Error).message}`));
+      }
       await this.media.sessionPlay(session.Id, ids, ticks);
       this.beginWatch(job.user, ids, session);
       job.state = 'done';
@@ -382,7 +389,10 @@ export class TvPlay {
   async status(user: string): Promise<TvStatus> {
     if (!this.enabled()) return { enabled: false, name: this.cfg.name, session: null, note: null };
     const me = this.media.person(user).jellyfinUserId;
-    const s = await this.session();
+    let s: JfSession | null;
+    try { s = await this.session(); } catch (e) {
+      return { enabled: true, name: this.cfg.name, session: null, note: null, error: toTvError(e).reason };
+    }
     const mine = !!s && norm(s.UserId) === me;
     const np = s?.NowPlayingItem;
     const ps = s?.PlayState ?? {};

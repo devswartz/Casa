@@ -413,3 +413,24 @@ test('routes: starts are rate limited per person', async () => {
   assert.equal(r.statusCode, 409);
   assert.match(r.json().reason, /Too many/);
 });
+
+test('status with Jellyfin unreachable: still enabled, with the reason (the button stays)', async () => {
+  const { tv } = house({ throwFor: /jf\.lan/ });
+  const s = await tv.status('devon');
+  assert.equal(s.enabled, true);
+  assert.equal(s.session, null);
+  assert.match(s.error, /unreachable/);
+});
+
+test('a new start saves the previous person\'s place before replacing it', async () => {
+  const { tv, calls, st } = house();
+  tv.start('vida', MOVIE);
+  await settle(tv);
+  st.session = tvSession({ NowPlayingItem: { Id: MOVIE }, PlayState: { PositionTicks: 2000 * TICKS } });
+  tv.start('vida', E(2));
+  await settle(tv);
+  const w = calls.filter((c) => c.method === 'POST' && /\/UserData\?/.test(c.url));
+  assert.equal(w.length, 1);
+  assert.match(w[0].url, new RegExp(`/UserItems/${MOVIE}/UserData\\?userId=${VIDA}`));
+  assert.equal(w[0].body.PlaybackPositionTicks, 2000 * TICKS);
+});

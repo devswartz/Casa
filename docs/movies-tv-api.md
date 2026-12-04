@@ -174,6 +174,65 @@ their history (the transcode is still stopped, resume still saved). Show
 keys, otherwise from Jellyseerr's copy of it. When `status.library_item_id` is
 set, the title can be played: `POST /api/v1/movies/items/<library_item_id>/play`.
 
+## Play on TV
+
+Start a movie or episode on the living-room TV box's Jellyfin client
+(Jellyfin Desktop, device `tvbox`), then drive it from the phone. Server:
+`src/tv-play.ts`. Same `media` gate as every route here; guests are refused
+(403) and a person needs a Jellyfin mapping. Off until `CASA_TV_LAUNCHER_URL`
+and `CASA_TV_LAUNCHER_TOKEN` are set: `GET /tv` then says `enabled: false`
+and the UI shows no TV buttons. The reviewer demo never has it.
+
+| Route | Body | Answer |
+|---|---|---|
+| `GET /tv` | – | `{enabled, name, session: null \| {now_playing: {id,name,series_name,season,episode,runtime_sec} \| null, position_sec, paused, muted, volume, can_seek, can_volume, your_account}, note}`. `session: null` means Jellyfin is not open on the TV. `note` is set when the TV is signed in to someone else's Jellyfin account. |
+| `POST /tv/play` | `{item_id, from_start?}` | **202** a job (below). 409 `busy` if another person's start is running or after 6 starts in 10 min; 503 `not_configured`; 403 `no_media_user`. The same person pressing again gets their running job back. |
+| `GET /tv/jobs/:id` | – | the job; 404 if it is not yours |
+| `POST /tv/control` | `{action, seconds?}`; action is one of `playpause pause unpause stop seek next previous volume_up volume_down mute`, and seek takes relative `seconds` (±3600) | `{ok, action}`; 409 `no_session` when Jellyfin is not open on the TV; 429 past 120 per minute |
+| `POST /tv/home` | – | stops playback (saving your place), then the launcher's `POST /v1/home` closes Jellyfin on the box. `{ok, stopped}` |
+
+Job: `{id, user, item_id, item_name, state: running|done|failed, step:
+preparing|tv_on|starting_jellyfin|sending|playing|failed, message, error:
+{code, reason} | null, warnings[], queued, start_sec}`. Poll it about every
+1.2 s. The job carries on server-side if the phone sleeps. Error codes:
+`busy`, `endpoint_missing`, `launcher_unreachable`, `launcher_refused`,
+`launcher_error`, `tv_on_failed`, `tv_input_failed`, `no_session`,
+`jellyfin_error`, `not_found`, `no_media_user`, `not_configured`. Each one
+has a reason a person can act on.
+
+**What a start does, in order:**
+1. Reads the item **as the person**: their own resume point (unless
+   `from_start`), and for an episode the rest of its season (up to 50 items).
+2. `POST <launcher>/v1/play/prepare` with `Authorization: Bearer <token>`
+   and body `{}`. A 409 `{ok:false,state:"busy",reason}` ends the job as
+   `busy` and the TV is **not touched**. A 200 or 202 `{ok:true,state:"ready"|"starting"}`
+   lets it go on. A 404 whose error is `no route …` (or has no body) is
+   `endpoint_missing` ("the TV box doesn't have the Play on TV endpoint
+   yet"). Any other 404 or 503 is `launcher_error` with the box's reason.
+   A 401 or 403 is `launcher_refused`.
+3. HA `script.tv_power_on_safe`, wait `CASA_TV_INPUT_DELAY_MS` (8 s), then
+   `script.tv_select_input {source: "HDMI 2"}`. These are blocking REST service
+   calls with a 60 s timeout, so a script error fails the job. If casa has no
+   HA, a warning says to switch the TV on by hand.
+4. Polls Jellyfin `GET /Sessions` every 1.5 s, up to 30 s, for
+   `DeviceName == tvbox` with `SupportsRemoteControl`.
+5. `POST /Sessions/{id}/Playing?playCommand=PlayNow&itemIds=<ids>&startPositionTicks=<ticks>`
+   (server credential).
+
+**Per person: what is and is not kept separate.** The TV plays under the
+Jellyfin account signed in **on the TV** (today `devswartz`). Jellyfin cannot
+play on another client as a different user. So:
+- The start position is always the pressing person's **own** resume point.
+- When the TV's account is not that person, casa watches the TV session every
+  15 s while it plays casa's queue. When an episode moves on, that episode is
+  written as watched in the person's **own** account. When playback stops
+  (from the phone, from the TV, or by Jellyfin closing), the last position is
+  written there too. Jellyfin's 5% and 90% thresholds apply.
+- The TV's own account **also** records the play. That cannot be avoided
+  without signing the TV in as that person. `GET /tv`'s `note` says this.
+- The watcher lives in casa's memory, so a casa restart mid-film loses the
+  write-back for that film.
+
 ## Configuration (casa `.env`)
 
 See `.env.example`, section "movies & tv". Per-person mapping is

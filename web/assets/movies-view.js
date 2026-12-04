@@ -61,7 +61,7 @@ export const resumable = (it) => Boolean(it && it.position_sec > 0 && !it.played
 
 /* -------------------------------------------------------------- errors -- */
 
-const SERVICE = { audiobookshelf: 'Audiobookshelf', jellyfin: 'Jellyfin', jellyseerr: 'Jellyseerr', radarr: 'Radarr', sonarr: 'Sonarr', casa: 'Casa' };
+const SERVICE = { tv: 'TV', audiobookshelf: 'Audiobookshelf', jellyfin: 'Jellyfin', jellyseerr: 'Jellyseerr', radarr: 'Radarr', sonarr: 'Sonarr', casa: 'Casa' };
 
 /**
  * Normalise anything thrown into {error, service, reason}. The server's own
@@ -230,12 +230,12 @@ export function topBar(tab, q = '') {
 
 export const backBar = (label = 'Back') => `<header class="mv-top"><button type="button" class="mv-back" data-back="1">${svg('chevron_left')}<span>${esc(label)}</span></button></header>`;
 
-export function libraryHomeHtml(h) {
+export function libraryHomeHtml(h, { tv = false } = {}) {
   const libs = h.libraries.length ? `<section class="mv-sec"><h3>Libraries</h3><div class="mv-libs">${h.libraries.map((l) =>
     `<a href="#movies/lib/${esc(l.id)}"><span class="mv-art lthumb">${pic(l.images?.thumb || l.images?.backdrop || l.images?.poster ? img(l.images.thumb || l.images.backdrop || l.images.poster, 160) : '', '', { glyph: l.kind === 'tvshows' ? 'tv' : 'movie' })}</span><span class="lname">${esc(l.name)}</span>${svg('chevron_right')}</a>`).join('')}</div></section>` : '';
   const any = h.resume.length || h.next_up.length || h.latest.length;
   return (h.sample ? sampleNoteHtml('films and shows', 'Playback, progress and requests work') : '') + libs
-    + rail('Continue watching', h.resume.map(wideCard))
+    + rail('Continue watching', h.resume.map(tv ? tvWideCard : wideCard))
     + rail('Next up', h.next_up.map(wideCard))
     + rail('Latest', h.latest.map((i) => posterCard(i)))
     + (any || h.libraries.length ? '' : emptyHtml('Jellyfin has no libraries for you yet.'));
@@ -273,7 +273,7 @@ function hero(backdrop, poster, title, meta, extra = '') {
 const dot = (a) => a.filter(Boolean).map(esc).join(' · ');
 
 /** Library item page. `sel` = {audio, subtitle} picks, null when untouched. */
-export function itemHtml(d, sel = {}) {
+export function itemHtml(d, sel = {}, { tv = false } = {}) {
   const v = d.media?.video;
   const info = d.media ? dot([d.media.container?.toUpperCase(), v ? `${v.width}×${v.height}` : '', v?.codec?.toUpperCase(),
     v?.range && v.range !== 'SDR' ? v.range : '', d.media.size_bytes ? `${(d.media.size_bytes / 1e9).toFixed(1)} GB` : '']) : '';
@@ -284,6 +284,7 @@ export function itemHtml(d, sel = {}) {
       ${resumable(d) ? `<button type="button" class="mv-go" data-play="resume">${svg('play_arrow')}Resume ${clock(d.position_sec)}</button>
         <button type="button" class="mv-alt" data-play="start">Start over</button>`
         : `<button type="button" class="mv-go" data-play="start">${svg('play_arrow')}${d.played ? 'Watch again' : 'Play'}</button>`}
+      ${tv ? tvButton(d.id) : ''}
     </div>` : '';
   const picks = can && d.media && (d.media.audio.length > 1 || d.media.subtitles.length)
     ? `<div class="mv-picks">
@@ -362,4 +363,75 @@ export function requestsHtml(list) {
     <span class="mv-art rthumb">${pic(r.poster, '', { glyph: r.type === 'tv' ? 'tv' : 'movie' })}</span>
     <span class="rtxt"><b>${esc(r.title)}</b><small>${esc(dot([r.type === 'tv' ? 'Show' : 'Movie', r.requested_at ? new Date(r.requested_at).toLocaleDateString([], { month: 'short', day: 'numeric' }) : '']))}</small></span>
     ${statusChip(r.status)}</a></li>`).join('')}</ul>`;
+}
+
+/* ---------------------------------------------------------- play on TV -- */
+// Server side: src/tv-play.ts. The tab shows these only when GET /tv says
+// `enabled` (a casa with no TV configured, and the reviewer demo, never do).
+
+/** The detail-page button. */
+export const tvButton = (id) =>
+  `<button type="button" class="mv-alt mv-tv" data-tv="${esc(id)}">${svg('tv')}Play on TV</button>`;
+
+/** A Continue Watching card with a TV button beside it (a button cannot sit inside the card's link). */
+export const tvWideCard = (it) => `<div class="mv-cw">${wideCard(it)}<button type="button" class="mv-tvchip" data-tv="${esc(it.id)}"
+  aria-label="Play ${esc(it.series_name || it.name)} on TV" title="Play on TV">${svg('tv')}</button></div>`;
+
+const TV_STEPS = [
+  ['preparing', 'Getting the TV box ready'],
+  ['tv_on', 'Turning on the TV'],
+  ['starting_jellyfin', 'Starting Jellyfin'],
+  ['sending', 'Sending'],
+];
+
+/** The POST /tv/play body. */
+export const tvPlayBody = (id, fromStart = false) => (fromStart ? { item_id: id, from_start: true } : { item_id: id });
+
+/**
+ * The bottom sheet: progress while a job runs, the reason when it failed, the
+ * mini remote once something plays. `job` and `status` are server shapes
+ * (docs/movies-tv-api.md "Play on TV"); `err` is a normalised fetch error.
+ */
+export function tvSheetHtml({ job = null, status = null, err = null, name = 'Living Room TV' } = {}) {
+  const head = (title, sub = '') => `<header class="mvtv-h"><div><b>${esc(title)}</b>${sub ? `<small>${esc(sub)}</small>` : ''}</div>
+    <button type="button" class="mvtv-x" data-tvx="1" aria-label="Close">${svg('close')}</button></header>`;
+  if (err) return head(name) + errorHtml(err, { retry: false });
+  if (job && job.state === 'failed') {
+    return head(job.error?.code === 'busy' ? 'The TV box is busy' : "Couldn't play on the TV", job.item_name)
+      + `<div class="mv-err" role="alert"><p>${esc(job.message)}</p></div>
+      <div class="mv-acts"><button type="button" class="mv-alt" data-tvretry="1">Try again</button></div>`;
+  }
+  if (job && job.state === 'running') {
+    const at = TV_STEPS.findIndex(([k]) => k === job.step);
+    return head(`Playing on ${name}…`, job.item_name)
+      + `<ol class="mvtv-steps">${TV_STEPS.map(([k, label], i) =>
+        `<li class="${i < at ? 'done' : i === at ? 'now' : ''}">${esc(i === at ? job.message : label)}</li>`).join('')}</ol>
+      <p class="mvtv-fine">This takes about half a minute. You can lock the phone; it carries on.</p>`;
+  }
+  const s = status?.session;
+  const np = s?.now_playing;
+  const warn = (job?.warnings || []).map((w) => `<p class="mv-note">${esc(w)}</p>`).join('');
+  const note = status?.note ? `<p class="mvtv-fine">${esc(status.note)}</p>` : '';
+  if (!s) {
+    return head(name) + warn + `<p class="mv-empty">Jellyfin isn't open on the TV.</p>
+      <div class="mv-acts"><button type="button" class="mv-alt" data-tvhome="1">${svg('home')}TV box home</button></div>`;
+  }
+  const title = np ? (np.series_name ? `${np.series_name} · ${np.name}` : np.name) : 'Nothing playing';
+  const pos = s.position_sec != null && np?.runtime_sec ? `${clock(s.position_sec)} / ${clock(np.runtime_sec)}` : '';
+  const bar = s.position_sec != null && np?.runtime_sec
+    ? `<i class="mvtv-bar" style="--p:${Math.min(100, (100 * s.position_sec) / np.runtime_sec).toFixed(1)}%"></i>` : '';
+  return head(np ? `Playing on ${name}` : name, title) + warn
+    + (np ? `${bar}<p class="mvtv-pos">${esc(pos)}${s.paused ? ' · Paused' : ''}</p>
+    <div class="mvtv-remote">
+      <button type="button" data-tvc="seek" data-s="-30" aria-label="Back 30 seconds">−30</button>
+      <button type="button" class="big" data-tvc="playpause" aria-label="${s.paused ? 'Play' : 'Pause'}">${svg(s.paused ? 'play_arrow' : 'pause')}</button>
+      <button type="button" data-tvc="seek" data-s="30" aria-label="Forward 30 seconds">+30</button>
+    </div>
+    <div class="mvtv-row">
+      ${s.can_volume ? `<button type="button" data-tvc="volume_down" aria-label="Volume down">Vol −</button>
+      <button type="button" data-tvc="volume_up" aria-label="Volume up">Vol +</button>` : ''}
+      <button type="button" data-tvc="next" aria-label="Next">${svg('skip_next')}</button>
+      <button type="button" data-tvc="stop" aria-label="Stop">${svg('stop')}</button>
+    </div>` : '<p class="mv-empty">Jellyfin is open on the TV.</p>')
+    + `<div class="mv-acts"><button type="button" class="mv-alt" data-tvhome="1">${svg('power_settings_new')}Done watching</button></div>` + note;
 }
