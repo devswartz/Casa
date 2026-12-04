@@ -173,6 +173,8 @@ export class Runner {
       tz: this.c.tz,
       log: this.log,
       changed: () => this.sendAccounts(),
+      // Demand for the router: sessions mid-turn on each account right now.
+      busy: (name) => [...(this.sessions?.values() ?? [])].filter((s) => (s.o.account ?? this.legacy) === name && MID_TURN.includes(s.status)).length,
     });
     this.resumer = new AutoResume({
       statePath: this.c.resumeStateFile ?? null,

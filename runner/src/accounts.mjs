@@ -113,14 +113,116 @@ export function whenOf(ms, tz = 'America/Chicago') {
 
 const inHours = (ms) => (ms < 3_600_000 ? `${Math.max(1, Math.round(ms / 60_000))} min` : `${Math.round(ms / 3_600_000)} h`);
 
+/** Pace: the elapsed share of a week is floored at 6 h (1/28), so a fresh week reads high, never infinite. */
+export const PACE_FLOOR = 1 / 28;
+/** Hysteresis on pace: the current preferred account keeps new sessions unless another is lower by more than this. */
+export const PACE_BAND = 0.05;
+/** "on pace" within this of 1.0; above it "ahead" (burning its week fast), below it "behind" (spare). */
+export const PACE_WORD_BAND = 0.15;
+/** Light demand while the preferred account's 5-hour window can carry what runs there plus one more session within this share of what it can sustain... */
+export const FILL_MAX = 0.9;
+/** ...and, once heavy, until that drops back under this (hysteresis: no flip-flopping between modes). */
+export const FILL_HEAVY_EXIT = 0.75;
+/** "medium" from this share (back to light under FILL_MEDIUM_EXIT): shown to Devon, routes like light. */
+export const FILL_MEDIUM = 0.6;
+export const FILL_MEDIUM_EXIT = 0.5;
+/**
+ * Share of a 5-hour window one busy session burns per hour, before an account
+ * has readings of its own (≈ 6 usage units/h of a ~115-unit window). The SAME
+ * prior for every account: work and personal are both Max plans, so nothing
+ * tells them apart until their own readings do (AccountBook.costOf).
+ */
+export const COST_PRIOR = 0.05;
+/** Light work leaves an account whose week is this full (and not near its reset) to the others while any has more. */
+export const WEEK_LOW = 0.95;
+const WEEK_MS = WEEK_S * 1000;
+/** costOf: prior weight (in samples) and how many of the newest samples count. */
+export const COST_K = 8;
+export const COST_SAMPLES = 40;
+/** burnOf looks back this far. */
+export const BURN_MS = 45 * 60_000;
+const H5_MS = 5 * 3_600_000;
+
+/** Devon's pace factor for one account: weekly utilization over the elapsed share of ITS OWN week. 1 = on pace. */
+export function paceOf(u7, resets, now) {
+  const elapsed = Math.min(1, Math.max(0, 1 - (resets - now) / WEEK_MS));
+  return { pace: u7 / Math.max(elapsed, PACE_FLOOR), elapsed };
+}
+/** 'on pace' | 'ahead' (using its week faster than it lasts) | 'behind' (spare for the time left). */
+export const paceWord = (p) => (p > 1 + PACE_WORD_BAND ? 'ahead' : p < 1 - PACE_WORD_BAND ? 'behind' : 'on pace');
+
+/**
+ * Everything the router weighs, per account and for the household, from the
+ * evaluations (pure; AccountBook.summary shows it, decide() routes on it).
+ * Per usable account: pace (week), and the 5-hour picture in shares of a
+ * window per hour: `sustain` = what the window can still give per hour until
+ * it resets (a window not started: a whole one per 5 h), `load` = what runs
+ * there now (the measured burn, or busy sessions x `cost`, whichever is
+ * more), `fill` = (load + one more session) / sustain.
+ * `prev` = { primary, level } from the last call: the hysteresis memory.
+ */
+export function assess(evals, { now = Date.now(), prev = {} } = {}) {
+  const usable = evals.filter((e) => !e.hard && e.fresh && Number.isFinite(e.u7) && e.u7 < 1 && Number.isFinite(e.resets));
+  const info = new Map();
+  for (const e of usable) {
+    const { pace, elapsed } = paceOf(e.u7, e.resets, now);
+    const live5 = Number.isFinite(e.r5) && e.r5 > now;
+    const u5 = live5 && Number.isFinite(e.u5) ? e.u5 : 0;
+    const hours = live5 ? Math.max(e.r5 - now, 60_000) / 3_600_000 : H5_MS / 3_600_000;
+    const sustain = Math.max(0, 1 - u5) / hours;
+    const cost = Number.isFinite(e.cost) && e.cost > 0 ? e.cost : COST_PRIOR;
+    const busy = Number.isFinite(e.busy) ? e.busy : 0;
+    const load = Math.max(Number.isFinite(e.burn) ? e.burn : 0, busy * cost);
+    const fill = (load + cost) / Math.max(sustain, 1e-9);
+    info.set(e.name, { pace, elapsed, word: paceWord(pace), u5, sustain, cost, busy, load, fill, near: e.resets - now <= NEAR_RESET_MS });
+  }
+  const I = (e) => info.get(e.name);
+  const near = usable.filter((e) => I(e).near).sort((a, b) => a.resets - b.resets);
+  const full = usable.filter((e) => !I(e).near && e.u7 >= WEEK_MAX);
+  const free = usable.filter((e) => !I(e).near && e.u7 < WEEK_MAX);
+  const byPace = (a, b) => I(a).pace - I(b).pace || a.resets - b.resets || (a.name < b.name ? -1 : 1);
+  const roomy = free.filter((e) => e.u7 < WEEK_LOW).sort(byPace);
+  const low = free.filter((e) => e.u7 >= WEEK_LOW).sort(byPace);
+  // Hysteresis: the account that took the last new session stays first unless another is clearly lower on pace.
+  const cur = roomy.find((e) => e.name === prev.primary);
+  if (cur && roomy[0] !== cur && I(cur).pace - I(roomy[0]).pace <= PACE_BAND) roomy.splice(roomy.indexOf(cur), 1), roomy.unshift(cur);
+  const order = [...near, ...roomy, ...low];
+  const primary = order[0] ?? null;
+  let level = 'light';
+  if (primary) {
+    const f = I(primary).fill;
+    const was = prev.level;
+    if (f > (was === 'heavy' ? FILL_HEAVY_EXIT : FILL_MAX)) level = 'heavy';
+    else if (f > (was === 'heavy' || was === 'medium' ? FILL_MEDIUM_EXIT : FILL_MEDIUM)) level = 'medium';
+  }
+  return { usable, info, near, full, free, low, order, primary, level };
+}
+
 /**
  * The pure decision, given each account's evaluation (see AccountBook.evaluate):
- * { name, hard, fresh, why, u7?, resets? (ms) }. `lastUsed` (name -> ms) is
- * when a session last started on each account: the neutral tiebreak among
- * accounts whose usage is unknown.
- * Returns { account, reason } or throws an Error whose message is the reason.
+ * { name, hard, fresh, why, u7?, resets? (ms), u5?, r5? (ms), busy?, burn?, cost? }.
+ * The 5-hour fields are optional: without them an account counts as an idle,
+ * unstarted window (an older caller routes on the week alone).
+ * `lastUsed` (name -> ms) is when a session last started on each account: the
+ * neutral tiebreak among accounts whose usage is unknown. `prev` is what the
+ * last call returned ({ primary, level }), for hysteresis.
+ *
+ * The `balanced` policy (docs/account-balancing.md, Devon 2026-12-04):
+ *   1. use it or lose it: an account whose week resets within 6 h, earliest first;
+ *   2. LIGHT / MEDIUM demand (the preferred account's 5-hour window carries what
+ *      runs there plus one more within FILL_MAX of what it can sustain): the
+ *      account with the LOWEST pace, i.e. the most spare for its week, kept
+ *      within PACE_BAND (no flip-flopping); a week at WEEK_LOW or more is used
+ *      only when no other has more;
+ *   3. HEAVY demand: water-fill by 5-hour headroom, the account burning its week
+ *      fastest (highest pace) loaded least, a window that would run dry before
+ *      its reset last;
+ *   4. no account with known room: an unknown one, least recently used;
+ *   5. nothing: refused with every reason.
+ * No reserve, no forecast, no warnings: the policy only routes.
+ * Returns { account, reason, level, primary } or throws an Error whose message is the reason.
  */
-export function decide(evals, { mode = AUTO, tz, now = Date.now(), lastUsed = {} } = {}) {
+export function decide(evals, { mode = AUTO, tz, now = Date.now(), lastUsed = {}, prev = {} } = {}) {
   const byName = new Map(evals.map((e) => [e.name, e]));
   const why = (e) => `${e.name} ${e.why}`;
   const at = (e) => whenOf(e.resets, tz);
@@ -136,35 +238,43 @@ export function decide(evals, { mode = AUTO, tz, now = Date.now(), lastUsed = {}
     if (e.hard) throw new Error(`no account can take a session: ${why(e)}`);
     return { account: e.name, reason: null };   // nothing was chosen, so nothing to explain
   }
-  const usable = evals.filter((e) => !e.hard && e.fresh && Number.isFinite(e.u7) && e.u7 < 1 && Number.isFinite(e.resets));
-  const near = usable.filter((e) => e.resets - now <= NEAR_RESET_MS).sort((a, b) => a.resets - b.resets);
-  const full = usable.filter((e) => !near.includes(e) && e.u7 >= WEEK_MAX);
-  const roomy = usable.filter((e) => !near.includes(e) && e.u7 < WEEK_MAX).sort((a, b) => a.u7 - b.u7 || a.resets - b.resets);
-  const short = (e) => {
-    if (near.includes(e)) return `${e.name} ${pct(1 - e.u7)} left, resets ${at(e)}`;
-    if (full.includes(e)) return `${e.name} at ${pct(e.u7)} of its week (resets ${at(e)})`;
-    if (roomy.includes(e)) return `${e.name} ${pct(1 - e.u7)} left (resets ${at(e)})`;
+  const A = assess(evals, { now, prev });
+  const I = (e) => A.info.get(e.name);
+  const week = (e) => `${pct(e.u7)} used, ${pct(I(e).elapsed)} of its week gone`;
+  const short = (e, heavy) => {
+    if (A.near.includes(e)) return `${e.name} ${pct(1 - e.u7)} left, resets ${at(e)}`;
+    if (A.full.includes(e)) return `${e.name} at ${pct(e.u7)} of its week (resets ${at(e)})`;
+    if (A.free.includes(e)) return heavy ? `${e.name} 5-hour ${pct(I(e).u5)}, ${I(e).busy} busy, ${I(e).word}` : `${e.name} ${week(e)} (${I(e).word})`;
     return why(e);
   };
-  const long = (e) => (full.includes(e)
+  const long = (e) => (A.full.includes(e)
     ? `${e.name} is at ${pct(e.u7)} of its week; it resets ${at(e)}, beyond the ${NEAR_RESET_MS / 3_600_000}-hour use-it-or-lose-it window`
     : why(e));
-  const vs = (b) => { const t = evals.filter((e) => e !== b).map(short); return t.length ? ` vs ${t.join('; ')}` : ''; };
-  if (near.length) {
-    const b = near[0];
-    return { account: b.name, reason: `${b.name}: ${left(b)}, resets ${at(b)} (in ${inHours(b.resets - now)}): use it or lose it${vs(b)}` };
+  const vs = (b, heavy) => { const t = evals.filter((e) => e !== b).map((e) => short(e, heavy)); return t.length ? ` vs ${t.join('; ')}` : ''; };
+  const out = (b, reason) => ({ account: b.name, reason, level: A.level, primary: A.primary?.name ?? null });
+  const b = A.primary;
+  if (b && A.level === 'heavy') {
+    // Water-fill: the window that would be least full with one more session, a weekly-poor account weighted
+    // down; a window that could still carry it to its reset (fill <= 1) before one that would run dry.
+    const pool = [...A.near, ...A.free];
+    const score = (e) => I(e).fill * Math.max(0.5, Math.min(2, I(e).pace));
+    const w = pool.slice().sort((x, y) => (I(x).fill > 1) - (I(y).fill > 1) || score(x) - score(y) || I(x).pace - I(y).pace)[0];
+    const many = pool.length > 2 ? 'more than one window' : 'both windows';
+    return out(w, `${w.name}: ${pool.length > 1 ? `${many} needed: spreading` : 'its 5-hour window is busy, and no other account has room'} (${w.name} 5-hour ${pct(I(w).u5)}, ${I(w).busy} busy, ${I(w).word} for its week)${vs(w, true)}`);
   }
-  if (roomy.length) {
-    const b = roomy[0];
-    return { account: b.name, reason: `${b.name}: most room left, ${left(b)} (resets ${at(b)})${vs(b)}` };
+  if (b && A.near.includes(b)) return out(b, `${b.name}: ${left(b)}, resets ${at(b)} (in ${inHours(b.resets - now)}): use it or lose it${vs(b)}`);
+  if (b && A.low.length && A.low.some((e) => e !== b && I(e).pace < I(b).pace)) {
+    // A lower pace, but a week nearly used up with days to go: light work leaves its last few percent alone.
+    return out(b, `${b.name}: the most room (${week(b)}) while ${A.low.filter((e) => e !== b).map((e) => `${e.name} has ${pct(1 - e.u7)} of its week left until ${at(e)}`).join(' and ')}${vs(b)}`);
   }
+  if (b) return out(b, `${b.name}: most spare for its week (${week(b)}: ${I(b).word})${vs(b)}`);
   // Nothing with KNOWN room: an account whose usage is unknown, by the neutral rule.
   const used = (e) => (Number.isFinite(lastUsed?.[e.name]) ? lastUsed[e.name] : 0);
-  const unknown = evals.filter((e) => !e.hard && !e.fresh).sort((a, b) => used(a) - used(b) || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  const unknown = evals.filter((e) => !e.hard && !e.fresh).sort((a, b2) => used(a) - used(b2) || (a.name < b2.name ? -1 : a.name > b2.name ? 1 : 0));
   if (unknown.length) {
     const d = unknown[0];
     const others = evals.filter((e) => e !== d).map(long);
-    return { account: d.name, reason: `${d.name}: no account has known room, so the least recently used one whose usage is unknown (${d.name} ${d.why})${others.length ? `; ${others.join('; ')}` : ''}` };
+    return { account: d.name, reason: `${d.name}: no account has known room, so the least recently used one whose usage is unknown (${d.name} ${d.why})${others.length ? `; ${others.join('; ')}` : ''}`, level: A.level, primary: null };
   }
   throw new Error(`no account can take a session: ${evals.map(long).join('; ')}`);
 }
@@ -180,6 +290,7 @@ export class AccountBook {
    * @param {string} [o.tz]
    * @param {(m:string) => void} [o.log]
    * @param {() => void} [o.changed]                  anything a summary shows changed
+   * @param {(name:string) => number} [o.busy]       sessions mid-turn on that account now (demand)
    */
   constructor(o) {
     this.o = o;
@@ -196,6 +307,7 @@ export class AccountBook {
     this.sessions = new Map();   // sid -> the account its last process ran on (sticky)
     this.lastUsed = new Map();   // name -> when a session last started on it (the neutral tiebreak)
     this.tokenSeen = new Map();  // name -> the token hash last looked at (null: none), for tokenChanges()
+    this.route = { primary: null, level: 'light' };   // decide()'s hysteresis memory (not persisted: it re-forms in a call or two)
     this.load();
   }
 
@@ -319,10 +431,57 @@ export class AccountBook {
     }
     this.usage.set(name, { windows, at: now });
     const s = (this.snaps.get(name) ?? []).filter((x) => x.ts >= now - 8 * 86_400_000);
-    s.push({ ts: now, u7: windows.seven_day?.utilization ?? null, r7: r7 ?? null, u5: windows.five_hour?.utilization ?? null });
+    s.push({ ts: now, u7: windows.seven_day?.utilization ?? null, r7: r7 ?? null, u5: windows.five_hour?.utilization ?? null, r5: windows.five_hour?.resetsAt ?? null, busy: this.busyOn(name) });
     this.snaps.set(name, s.slice(-300));
     this.save();
     return {};
+  }
+
+  /** Sessions mid-turn on `name` now (0 without the runner's callback). */
+  busyOn(name) {
+    const n = this.o.busy?.(name);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  }
+
+  /**
+   * The share of `name`'s 5-hour window one busy session burns per hour,
+   * LEARNED from its own readings: across each stretch of 15-90 min inside one
+   * 5-hour window, the rise in 5-hour utilization per hour per busy session.
+   * Shrunk toward COST_PRIOR, the same for every account (both are Max plans:
+   * no plan size is hard-coded), so a few readings move it only a little:
+   * est = (sum + COST_K x prior) / (n + COST_K), the newest COST_SAMPLES only.
+   * Usage outside casa (claude.ai, the phone app) counts in the window too,
+   * so it is folded in, as it should be: it is real load on that account.
+   */
+  costOf(name) {
+    const s = (this.snaps.get(name) ?? []).filter((x) => Number.isFinite(x.u5) && Number.isFinite(x.r5));
+    const samples = [];
+    let j = 0;
+    for (let i = 1; i < s.length; i += 1) {
+      const a = s[j]; const b = s[i];
+      if (Math.abs(b.r5 - a.r5) > SAME_RESET_S) { j = i; continue; }
+      const dt = (b.ts - a.ts) / 3_600_000;
+      if (dt < 0.25) continue;
+      if (dt <= 1.5 && b.u5 >= a.u5) {
+        const mid = s.slice(j, i + 1).map((x) => (Number.isFinite(x.busy) ? x.busy : 0));
+        const busy = mid.reduce((x, y) => x + y, 0) / mid.length;
+        if (busy >= 1) samples.push(Math.min(1, (b.u5 - a.u5) / dt / busy));
+      }
+      j = i;
+    }
+    const k = samples.slice(-COST_SAMPLES);
+    return { cost: (k.reduce((x, y) => x + y, 0) + COST_K * COST_PRIOR) / (k.length + COST_K), samples: k.length };
+  }
+
+  /** `name`'s measured 5-hour burn (share of the window per hour) over the last BURN_MS, or null without two readings 10+ min apart in this window. */
+  burnOf(name) {
+    const now = this.now();
+    const s = (this.snaps.get(name) ?? []).filter((x) => x.ts >= now - BURN_MS && Number.isFinite(x.u5) && Number.isFinite(x.r5));
+    const last = s.at(-1);
+    if (!last || last.r5 * 1000 <= now) return null;
+    const first = s.find((x) => Math.abs(x.r5 - last.r5) <= SAME_RESET_S);
+    const dt = (last.ts - first.ts) / 3_600_000;
+    return dt >= 1 / 6 ? Math.max(0, last.u5 - first.u5) / dt : null;
   }
 
   // ----------------------------------------------------------- probes ---
@@ -415,7 +574,12 @@ export class AccountBook {
     const r7 = w.seven_day?.resetsAt;
     if (!Number.isFinite(u7) || !Number.isFinite(r7)) return { name, hard: false, fresh: false, why: 'has no 7-day reading yet' };
     if (r7 * 1000 <= this.now()) return { name, hard: false, fresh: false, why: 'has passed its weekly reset since the last reading' };
-    return { name, hard: false, fresh: true, u7, resets: r7 * 1000, why: `is at ${pct(u7)} of its week` };
+    const r5 = w.five_hour?.resetsAt;
+    return {
+      name, hard: false, fresh: true, u7, resets: r7 * 1000, why: `is at ${pct(u7)} of its week`,
+      u5: w.five_hour?.utilization ?? null, r5: Number.isFinite(r5) ? r5 * 1000 : null,
+      busy: this.busyOn(name), burn: this.burnOf(name), cost: this.costOf(name).cost,
+    };
   }
 
   /** As evaluateNow, freshening a stale or unchecked account first if allowed. */
@@ -496,7 +660,32 @@ export class AccountBook {
    */
   pickNow() {
     const evals = this.names.length > 1 && this.mode !== AUTO ? [this.evaluateNow(this.mode)] : this.names.map((n) => this.evaluateNow(n));
-    return decide(evals, { mode: this.names.length === 1 ? AUTO : this.mode, tz: this.o.tz, now: this.now(), lastUsed: Object.fromEntries(this.lastUsed) });
+    return this.decided(evals);
+  }
+
+  /** decide() with this book's settings and hysteresis memory, which a pick updates. */
+  decided(evals) {
+    const r = decide(evals, { mode: this.names.length === 1 ? AUTO : this.mode, tz: this.o.tz, now: this.now(), lastUsed: Object.fromEntries(this.lastUsed), prev: this.route });
+    if (r.level) {
+      const was = this.route.level;
+      this.route = { primary: r.primary ?? this.route.primary, level: r.level };
+      if (was !== r.level) this.o.changed?.();
+    }
+    return { account: r.account, reason: r.reason };
+  }
+
+  /**
+   * What the router sees now, for casa's Usage and Machines cards (read-only,
+   * no warnings): the demand level and each account's pace in words. null with
+   * one account or a pin (nothing is being balanced).
+   */
+  routing() {
+    if (this.names.length < 2 || this.mode !== AUTO) return null;
+    const A = assess(this.names.map((n) => this.evaluateNow(n)), { now: this.now(), prev: this.route });
+    return {
+      level: A.usable.length ? A.level : null,
+      accounts: A.usable.map((e) => { const i = A.info.get(e.name); return { name: e.name, pace: Math.round(i.pace * 100) / 100, word: i.word, busy: i.busy }; }),
+    };
   }
 
   /** The account a new worker runs on: { account, reason }, or throws with the reason. */
@@ -505,7 +694,7 @@ export class AccountBook {
     if (this.names.length === 1) evals.push(await this.evaluate(this.names[0], { probe: false }));
     else if (this.mode !== AUTO) evals.push(await this.evaluate(this.mode));
     else for (const n of this.names) evals.push(await this.evaluate(n));
-    return decide(evals, { mode: this.names.length === 1 ? AUTO : this.mode, tz: this.o.tz, now: this.now(), lastUsed: Object.fromEntries(this.lastUsed) });
+    return this.decided(evals);
   }
 
   /**
@@ -516,6 +705,7 @@ export class AccountBook {
   summary() {
     return {
       mode: this.mode,
+      routing: this.routing(),
       accounts: this.names.map((name) => {
         const f = this.activeFault(name);
         const t = this.tokenState(name);
