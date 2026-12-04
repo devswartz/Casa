@@ -12,6 +12,9 @@ services:
       CASA_POLICY: /app/config/policy.yaml
       CASA_USERS: /app/config/users.yaml
       CASA_WEB_ROOT: /app/web
+      # Docs reader: the repo's docs/ are baked into the image (Dockerfile). Extra
+      # read-only roots, e.g. CASA_DOCS_ROOTS="handoffs=/archive/handoffs", go in .env.
+      CASA_DOCS_DIR: /app/docs
       # libuv's pool is shared by sharp AND every fs call. Four threads meant
       # a directory listing queued behind image resizes and a day of clips
       # took seconds to list.
@@ -69,6 +72,8 @@ services:
       # a boot failure rather than a silent leak.
       CASA_PEOPLE_PATH: /app/config/people.example.yaml
       CASA_WEB_ROOT: /app/web
+      # No Docs reader content on the reviewer instance: the repo's docs are internal.
+      CASA_DOCS_DIR: /nonexistent
       # The invented house, and the switch that stops HaClient ever opening a
       # socket or calling a service upstream.
       CASA_FIXTURE_FILE: /app/config/fixture-states.json

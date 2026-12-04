@@ -1,0 +1,45 @@
+#!/bin/bash
+# casa-doc <file> [title] [--name NAME] [--source WHO]
+#
+# Publish a markdown/text file to casa's Docs reader so Devon can read it on his
+# phone, and print the link to send him (docs/docs-reader.md). Publishing again
+# with the same --name replaces the document; without --name every call makes a
+# new one (timestamp + title + content hash).
+#
+#   scripts/casa-doc /home/agent/handoffs/map.md "Map handoff" --name map-handoff --source "manager 3e1704af"
+#
+# It calls POST /api/v1/docs the way every agent calls casa's API: through
+# casa-api.sh (Devon's unattended sign-in; no new credential). Override with
+# CASA_API=/path/to/script taking `METHOD PATH JSON`. Prints the link on
+# success; a non-zero exit and the server's reason on failure — never a made-up link.
+set -u
+API=${CASA_API:-/home/agent/casa-work-jobs/casa-api.sh}
+file=""; title=""; name=""; source="${CASA_DOC_SOURCE:-}"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --name) name=${2:-}; shift 2 ;;
+    --source) source=${2:-}; shift 2 ;;
+    -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
+    *) if [ -z "$file" ]; then file=$1; elif [ -z "$title" ]; then title=$1; else echo "casa-doc: unexpected argument: $1" >&2; exit 2; fi; shift ;;
+  esac
+done
+[ -n "$file" ] || { echo "usage: casa-doc <file> [title] [--name NAME] [--source WHO]" >&2; exit 2; }
+[ -f "$file" ] || { echo "casa-doc: no such file: $file" >&2; exit 2; }
+case "$file" in *.md|*.markdown|*.txt) ;; *) echo "casa-doc: only .md, .markdown and .txt can be published" >&2; exit 2 ;; esac
+[ -n "$source" ] || source="${CASA_SESSION_NAME:-$(hostname)}"
+body=$(python3 -I - "$file" "$title" "$name" "$source" <<'PY'
+import json, sys
+f, title, name, source = sys.argv[1:5]
+d = {"text": open(f, encoding="utf-8", errors="replace").read(), "source": source}
+if title: d["title"] = title
+if name: d["name"] = name
+print(json.dumps(d))
+PY
+) || exit 1
+reply=$("$API" POST /api/v1/docs "$body") || { echo "casa-doc: API call failed: $reply" >&2; exit 1; }
+python3 -I -c '
+import json, sys
+try: r = json.loads(sys.argv[1])
+except Exception: sys.exit("casa-doc: unreadable reply: " + sys.argv[1][:300])
+if "link" not in r: sys.exit("casa-doc: refused: " + json.dumps(r))
+print(r["link"])' "$reply"

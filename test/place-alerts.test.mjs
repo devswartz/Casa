@@ -330,7 +330,7 @@ test('the web app wires the page inside the Map tab: bell + Places row, #map/ale
   assert.doesNotMatch(app, /UNDER_MORE = new Set\(\[[^\]]*'alerts'/);
   assert.match(app, /if \(route === 'alerts'\) \{ route = 'map\/alerts'/, '#alerts and casa://alerts redirect into the Map tab');
   assert.match(app, /panel === 'alerts'\) renderAlerts\(\)/);
-  assert.match(app, /\/\^\\\/\(claude\|map\|alerts\)/, 'a path deep link still lands');
+  assert.match(app, /\/\^\\\/\(claude\|map\|alerts(\|docs)?\)/, 'a path deep link still lands');
   assert.equal((map.match(/data-map-alerts="1"/g) || []).length, 2, 'the bell and the Places-sheet row');
   assert.match(map, /go\('map\/alerts'\)/);
   assert.match(readFileSync(join(here, '..', 'web', 'index.html'), 'utf8'), /id="view-alerts"/);
