@@ -36,6 +36,7 @@ import { Books, booksConfigFromEnv } from './books.js';
 import { registerBooksRoutes } from './books-routes.js';
 import { badgeOf, type Fun } from './fun.js';
 import { catalog as iconCatalog, iconDef, mayEditIcon, ringDef, type PersonIcons, type ResolvedIcon } from './person-icons.js';
+import { Avatars, PHOTO_MAX_BYTES, PHOTO_SIZES, PhotoRejected, parseFocus, type PhotoSize } from './avatars.js';
 import { DemoMedia, mediaBackends, registerMediaDemoRoutes } from './media-demo.js';
 
 export interface Deps {
@@ -53,6 +54,8 @@ export interface Deps {
   books?: Books;
   /** Map icons. Absent (older tests): every row is served with no icon. */
   icons?: PersonIcons;
+  /** Photo avatars (src/avatars.ts). Absent (older tests): rows carry no `photo` and the photo routes are 404. */
+  avatars?: Avatars;
   /** The Map's fun set (src/fun.ts). Absent (older tests): rows carry no status, streak or homecoming. */
   fun?: Fun;
   /**
@@ -1299,6 +1302,10 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
        answer PUT /people/:key/icon gives: yourself, or an admin. */
     return rows.filter((x) => allowed.has(x.key)).map((x) => ({
       ...x, ...(deps.icons?.of(x.key) ?? { icon: null, ring: null }),
+      /* The photo: present whenever one is stored (so the chooser can offer
+         it), drawn on the map only when `photo.on`. URLs carry `?v=`, so the
+         browser caches each version for good. */
+      ...(deps.avatars ? { photo: deps.avatars.row(x.key) } : {}),
       is_me: x.key === mine, can_icon: !!deps.icons && mayEditIcon(p, x.key),
       /* Pausing is the same rule: yourself, or an admin. A tracker (the
          dog's collar) has nobody to ask for privacy, so it is not offered. */
@@ -1381,7 +1388,7 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
    * someone you can see but may not edit is a 403 — the row already told the
    * UI (`can_icon`), so reaching this is not a probe. Both null clears it.
    */
-  app.put<{ Params: { key: string }; Body: { icon?: unknown; ring?: unknown } }>('/api/v1/people/:key/icon', async (req, reply) => {
+  app.put<{ Params: { key: string }; Body: { icon?: unknown; ring?: unknown; photo?: unknown } }>('/api/v1/people/:key/icon', async (req, reply) => {
     const p = gate(req, reply, 'people');
     if (!p) return;
     const key = req.params.key;
@@ -1397,12 +1404,115 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
     if ((icon !== null && !iconDef(icon)) || (ring !== null && !ringDef(ring))) {
       return reply.code(400).send({ error: 'icon must be a catalog id (GET /api/v1/people/icons) or null; ring likewise' });
     }
+    /* `photo`: true draws the stored photo on the map (the emoji/initials
+       stay underneath as its fallback), false goes back to them. Absent
+       leaves it alone, so "Remove icon" does not touch the photo. */
+    const usePhoto = b.photo;
+    if (usePhoto !== undefined && typeof usePhoto !== 'boolean') return reply.code(400).send({ error: 'photo must be true or false' });
+    if (usePhoto === true && !deps.avatars?.meta(key)) return reply.code(400).send({ error: 'no photo is stored for this person: upload one first' });
     const saved = deps.icons.set(key, icon as string | null, ring as string | null, p.user);
+    if (usePhoto !== undefined && deps.avatars) deps.avatars.use(key, usePhoto, p.user);
     audit.log({
       user: p.user, role: p.role, device: p.device, source: 'ui', method: 'PUT /api/v1/people/:key/icon',
-      target: key, params: { icon, ring }, decision: 'allow', reason: 'map icon',
+      target: key, params: { icon, ring, ...(usePhoto === undefined ? {} : { photo: usePhoto }) }, decision: 'allow', reason: 'map icon',
     });
-    return { key, ...saved };
+    return { key, ...saved, ...(deps.avatars ? { photo: deps.avatars.row(key) } : {}) };
+  });
+
+  /*
+   * PHOTO AVATARS (src/avatars.ts). The same two gates as the icon: a person
+   * you cannot see is a 404, someone you can see but may not edit is a 403;
+   * yourself, or an admin for anybody (Miley's collar included).
+   *
+   * The photo itself is served ONLY here, signed in, behind the `people`
+   * surface and maySeePerson() — the repo is public and the files live in
+   * data/avatars on the box, nowhere else.
+   */
+  app.register(async (sub) => {
+    /* Raw image bytes, in this scope only: no other route accepts them. */
+    for (const t of ['image/jpeg', 'image/png', 'image/webp', 'application/octet-stream']) {
+      sub.addContentTypeParser(t, { parseAs: 'buffer', bodyLimit: PHOTO_MAX_BYTES }, (_req, body, done) => done(null, body));
+    }
+    const photoGate = (req: any, reply: any, write: boolean): Principal | null => {
+      const p = gate(req, reply, 'people');
+      if (!p) return null;
+      const key = req.params.key as string;
+      if (!deps.avatars || !maySeePerson(p, key)) { notFound(reply); return null; }
+      if (write && !mayEditIcon(p, key)) {
+        reply.code(403).send({ error: 'forbidden', reason: 'only that person or an admin can change their photo' });
+        return null;
+      }
+      return p;
+    };
+
+    /** Upload or replace. Body: the image bytes. Optional ?fx=&fy=&fr= places the map crop. */
+    sub.put<{ Params: { key: string }; Querystring: { fx?: string; fy?: string; fr?: string } }>(
+      '/api/v1/people/:key/photo', { bodyLimit: PHOTO_MAX_BYTES }, async (req, reply) => {
+        const p = photoGate(req, reply, true);
+        if (!p) return;
+        const key = req.params.key;
+        if (!Buffer.isBuffer(req.body)) {
+          return reply.code(415).send({ error: 'send the image bytes with Content-Type image/jpeg, image/png or image/webp' });
+        }
+        const q = req.query ?? {};
+        const focus = q.fx !== undefined || q.fy !== undefined || q.fr !== undefined ? parseFocus({ x: q.fx, y: q.fy, r: q.fr }) : null;
+        if ((q.fx !== undefined || q.fy !== undefined || q.fr !== undefined) && !focus) {
+          return reply.code(400).send({ error: 'fx, fy and fr must all be numbers in -1..1 (fr > 0)' });
+        }
+        let saved;
+        try {
+          saved = await deps.avatars!.put(key, req.body, p.user, focus);
+        } catch (e) {
+          if (e instanceof PhotoRejected) return reply.code(400).send({ error: 'bad_image', reason: e.message });
+          req.log.error({ err: String(e) }, 'photo not stored');
+          return reply.code(500).send({ error: 'photo_failed', reason: (e as Error).message });
+        }
+        audit.log({
+          user: p.user, role: p.role, device: p.device, source: 'ui', method: 'PUT /api/v1/people/:key/photo',
+          target: key, params: { bytes: req.body.length, frame: saved.frame.kind, v: saved.meta.v }, decision: 'allow', reason: 'map photo',
+        });
+        return { key, photo: deps.avatars!.row(key) };
+      });
+
+    sub.delete<{ Params: { key: string } }>('/api/v1/people/:key/photo', async (req, reply) => {
+      const p = photoGate(req, reply, true);
+      if (!p) return;
+      const key = req.params.key;
+      let had: boolean;
+      try {
+        had = deps.avatars!.remove(key);
+      } catch (e) {
+        req.log.error({ err: String(e) }, 'photo not removed');
+        return reply.code(500).send({ error: 'photo_failed', reason: (e as Error).message });
+      }
+      audit.log({
+        user: p.user, role: p.role, device: p.device, source: 'ui', method: 'DELETE /api/v1/people/:key/photo',
+        target: key, params: { had }, decision: 'allow', reason: 'map photo removed',
+      });
+      return { key, photo: null, had };
+    });
+
+    /**
+     * The image. `?size=map|full`. With the current `?v=` it is immutable for
+     * a year (a new upload is a new URL); without, or with an old one, it is
+     * revalidated (ETag) so nobody keeps a replaced face. `private` either
+     * way: no shared cache may hold a household photo.
+     */
+    sub.get<{ Params: { key: string }; Querystring: { size?: string; v?: string } }>('/api/v1/people/:key/photo', async (req, reply) => {
+      const p = photoGate(req, reply, false);
+      if (!p) return;
+      const size = (req.query?.size ?? 'map') as PhotoSize;
+      if (!PHOTO_SIZES.includes(size)) return reply.code(400).send({ error: 'size must be map or full' });
+      const got = deps.avatars!.read(req.params.key, size);
+      if (!got) return notFound(reply);
+      const etag = `"${got.v}-${size}"`;
+      const current = req.query?.v === String(got.v);
+      reply.header('Cache-Control', current ? 'private, max-age=31536000, immutable' : 'private, no-cache');
+      reply.header('ETag', etag);
+      reply.header('X-Content-Type-Options', 'nosniff');
+      if (req.headers['if-none-match'] === etag) return reply.code(304).send();
+      return reply.type('image/webp').send(got.bytes);
+    });
   });
 
   app.get('/api/v1/people', async (req, reply) => {

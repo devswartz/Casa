@@ -22,6 +22,7 @@ import { PlaceAlerts, alertConfig } from './place-alerts.js';
 import { HaNotify, NOTIFY_PATH } from './ha-notify.js';
 import { registerPlaceAlertRoutes } from './place-alerts-routes.js';
 import { PersonIcons } from './person-icons.js';
+import { Avatars } from './avatars.js';
 import { ClaudeHub, ClaudeStore, authenticateRunner, claudeAvailableFor, parseRunners, parseWake } from './claude.js';
 import { registerClaudeRoutes } from './claude-routes.js';
 import { loadBuildInfo } from './build-info.js';
@@ -79,6 +80,9 @@ const people = new People(env.dataDir, loadPeople(env.peoplePath), ha, (m) => ap
 /* Each member's map icon and ring colour (src/person-icons.ts): one row per
    person in casa.db, shared by every device and by the place-alert pushes. */
 const personIcons = new PersonIcons(env.dataDir);
+/* Photo avatars (src/avatars.ts): files under data/avatars (gitignored; the
+   repo is public), served only through the authed /people/:key/photo. */
+const avatars = new Avatars(env.dataDir);
 /*
  * Casa -> Home Assistant presence over MQTT discovery (src/ha-mqtt.ts,
  * docs/ha-location-source.md). OFF unless CASA_HA_MQTT=on; the broker login
@@ -743,7 +747,7 @@ const presenceFault = (): string | null => {
   if (!d.ok && d.casa_radius_m !== null && d.ha_radius_m !== null) return d.reason;
   return null;
 };
-registerRoutes(app, { policy, audit, ha, push, chat, people, creds, icons: personIcons, fun, presenceFault });
+registerRoutes(app, { policy, audit, ha, push, chat, people, creds, icons: personIcons, avatars, fun, presenceFault });
 /* Home Assistant -> phone push (src/ha-notify.ts, docs/ha-notify.md). */
 const haNotify = new HaNotify({
   dataDir: env.dataDir, audit, token: () => process.env.CASA_HA_NOTIFY_TOKEN ?? '',
