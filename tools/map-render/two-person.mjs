@@ -160,7 +160,7 @@ for (const [label, opts] of VIEWS) {
   check(`${label}: stale partner says "last seen … · Ask"`, /last seen/i.test(st) && /Ask/.test(st), st.replace(/\n/g, ' | ').slice(0, 200));
   await go('held'); await shot('07b-held-unsaved-stop');
   const hd = await dockText();
-  check(`${label}: held partner reads "Resting here since", not "last seen"`, /Resting here since/.test(hd) && !/last seen/i.test(hd), hd.replace(/\n/g, ' | ').slice(0, 200));
+  check(`${label}: held partner reads "Here since", not "last seen"`, /Here since/.test(hd) && !/last seen/i.test(hd), hd.replace(/\n/g, ' | ').slice(0, 200));
   check(`${label}: held partner's pin and card are not greyed`, (await page.locator('.map-hero.old, .map-mini.old, .people-icon.old').count()) === 0);
   await go('paused'); await shot('08-paused');
 

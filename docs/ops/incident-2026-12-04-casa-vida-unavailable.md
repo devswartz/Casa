@@ -259,8 +259,8 @@ from the last contact (`max(last fix, lastContact)`), as `judge()` does.
 `stale` therefore agrees with HA's `unavailable`. New fields: `held_by`,
 `rest_since_ms` (start of the unbroken run of resting fixes inside the armed
 circle). A held person is not a `gap` ("no data") either. The card reads
-"Resting here since 9:06 AM" with the age chip as the last update; the glance
-says "Resting here since …". Not held and silent (moving, exited, paused-then-
+"Here since 9:06 AM" with the age chip as the last update; the glance
+says "Here since …". Not held and silent (moving, exited, paused-then-
 resumed without a new arm, no arm) still greys after 45 min with "last seen".
 Unchanged on purpose: smart-alert/pet/live/together freshness (they use their
 own 45 min fuse on the last fix, so an alert never fires on a quiet phone's old

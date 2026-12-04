@@ -104,7 +104,7 @@ export function glanceItem(x: PersonLive, opts: { isMe: boolean; now: number; cl
     where = `at ${x.place_name ?? x.state}${since}`;
     wherePriv = `Out${since}`;
   } else if (rest) {
-    where = `Resting here since ${clock(rest, now)}`;
+    where = `Here since ${clock(rest, now)}`;
     wherePriv = `Out since ${clock(rest, now)}`;
   } else {
     where = wherePriv = `Out${since}`;
@@ -118,7 +118,7 @@ export function glanceItem(x: PersonLive, opts: { isMe: boolean; now: number; cl
     const base = eta ? (eta.shared ? `${first} is on the way to ${eta.to}${eta.eta_min != null ? `, about ${eta.eta_min} minutes out` : ''}.` : `${first} is heading home${eta.eta_min != null ? `, about ${eta.eta_min} minutes away` : ''}.`)
       : home ? `${first} is home${since}.`
         : atPlace ? `${first} is at ${x.place_name ?? x.state}${since}.`
-          : rest ? `${first} is out, resting in one spot since ${clock(rest, now)}.`
+          : rest ? `${first} has been here since ${clock(rest, now)}.`
             : `${first} is out${since}.`;
     const stale = asOf ? ` That was as of ${clock(x.last_ms!, now)}.` : '';
     const bat = x.battery != null && Number.isFinite(x.battery) ? ` Battery ${Math.round(x.battery)} percent.` : '';

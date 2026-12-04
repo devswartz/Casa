@@ -1117,7 +1117,7 @@ export function heroFacts(p, people, now = Date.now()) {
   }
   /* Held at an unsaved stop: the phone armed its departure geofence and is
      quiet on purpose. Say so, and say when it last reported (the age chip). */
-  if (rest != null) return { head: `Resting here since ${whenWord(rest, now)}`, sub: [where, you].filter(Boolean).join(' · ') };
+  if (rest != null) return { head: `Here since ${whenWord(rest, now)}`, sub: [where, you].filter(Boolean).join(' · ') };
   return you ? { head: you, sub: where } : { head: where || 'Somewhere', sub: '' };
 }
 
