@@ -20,7 +20,7 @@ COPY Dockerfile ./
 # test/runner-update.test.mjs reads deploy.sh to assert it still hands this
 # build the CASA_COMMIT/CASA_HISTORY args, in the format src/build-info.ts
 # parses. Build stage only.
-COPY scripts/deploy.sh ./scripts/
+COPY scripts/deploy.sh scripts/casa-doc ./scripts/
 # test/avatars.test.mjs imports the photo-avatar seed tool. Build stage only (the
 # runtime image mounts tools/ when it is run, see the tool header).
 COPY tools/seed-avatars.mjs ./tools/
@@ -44,6 +44,8 @@ COPY ios ./ios
 # The reviewer demo's sample media (src/media-demo.ts). Tests read it here;
 # the runtime stage copies it again below.
 COPY demo ./demo
+# test/docs.test.mjs renders the real docs/ and runs scripts/casa-doc (copied above).
+COPY docs ./docs
 COPY test ./test
 RUN npm run build && npm test && npm prune --omit=dev
 
