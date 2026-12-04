@@ -15,6 +15,9 @@ const machineOf = (r) => r?.machine || r?.id || '';
 const short = (id) => String(id ?? '').slice(0, 8);
 
 /** The targets on offer, for a source on runner `src.runner` in project `src.project`. */
+/** A machine's accounts as words ("work or personal"): each session there is picked by availability. */
+const acctWords = (r) => (r?.accounts || []).map((a) => a.name).join(' or ');
+
 export function targetsOf(ov, src) {
   const runners = (ov?.runners || []).filter((r) => r.online && !r.fault && (r.features || []).includes('handoff1'));
   const home = runners.find((r) => r.id === src.runner) || null;
@@ -35,18 +38,19 @@ export function handoffSheetHtml({ ov, src, form = {}, check = null, busy = fals
   const opt = (k, title, sub, body = '', disabled = false) => `<label class="hopt${kind === k ? ' on' : ''}${disabled ? ' off' : ''}"><input type="radio" name="kind" value="${k}"${kind === k ? ' checked' : ''}${disabled ? ' disabled' : ''}><span><b>${title}</b><s>${sub}</s>${kind === k ? body : ''}</span></label>`;
   const projSel = otherProjects.length ? `<select name="project">${otherProjects.map((p) => `<option value="${esc(p.name)}"${p.name === form.project ? ' selected' : ''}>${esc(p.name)}</option>`).join('')}</select>` : '';
   const mr = otherMachines.find((r) => r.id === form.runner) || otherMachines[0];
-  const machSel = mr ? `<select name="runner">${otherMachines.map((r) => `<option value="${esc(r.id)}"${r.id === mr.id ? ' selected' : ''}>${esc(machineOf(r))} · ${esc(r.account)}</option>`).join('')}</select>
+  const machSel = mr ? `<select name="runner">${otherMachines.map((r) => `<option value="${esc(r.id)}"${r.id === mr.id ? ' selected' : ''}>${esc(machineOf(r))} · ${esc(acctWords(r))}</option>`).join('')}</select>
     <select name="mproject">${(mr.projects || []).map((p) => `<option value="${esc(p.name)}"${p.name === form.mproject ? ' selected' : ''}>${esc(p.name)}</option>`).join('')}</select>` : '';
   let warn = '';
   if (kind === 'machine' && mr) {
-    const other = mr.account !== srcR?.account;
+    // No default account: a move lands on another account only when the target shares none of this machine's.
+    const other = !(mr.accounts || []).some((a) => (srcR?.accounts || []).some((b) => b.name === a.name));
     if (check?.loading) warn = '<p class="hnote">Checking what exists only on this machine…</p>';
     else if (check?.warnings?.length) {
       warn = `<div class="hwarn"><b>${svg('error')}Work that exists only on ${esc(machineOf(srcR))}</b><ul>${check.warnings.map((w) => `<li>${esc(w)}</li>`).join('')}</ul>
         ${src.kind === 'casa' ? `<label class="ctoggle"><input type="checkbox" name="commit_push"${form.commit_push ? ' checked' : ''}><span><b>Commit &amp; push first</b><s>The session commits its branch and pushes it before writing the handoff.</s></span></label>` : '<p class="hnote">A terminal session cannot do it for you: push it from the terminal first, or the new session will not have it.</p>'}</div>`;
     } else if (check && !check.error) warn = '<p class="hnote ok">Clean and pushed: nothing exists only on this machine.</p>';
     else if (check?.error) warn = `<p class="hnote bad">Could not check: ${esc(check.error)}</p>`;
-    if (other) warn = `<p class="hnote">Moves to the <b>${esc(mr.account)}</b> account, which cannot see this machine's files or memory.</p>${warn}`;
+    if (other) warn = `<p class="hnote">Moves to the <b>${esc(acctWords(mr))}</b> account, which cannot see this machine's files or memory.</p>${warn}`;
   }
   const how = src.kind === 'terminal'
     ? 'A short session on the light model writes the handoff from the transcript; then a new session starts from it.'

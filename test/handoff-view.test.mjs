@@ -9,8 +9,8 @@ import { archivedHtml, handoffCardHtml, handoffDocHtml, handoffSheetHtml, handof
 import { sessionSheetHtml } from '../web/assets/session-sheet.js';
 import { handoffable, listHtml, logHtml, md, sessionHeadHtml, extHeadHtml } from '../web/assets/claude-view.js';
 
-const R = (id, o = {}) => ({ id, account: 'personal', machine: id.toUpperCase(), online: true, features: ['team1', 'handoff1'], projects: [{ name: 'home', path: '/h' }, { name: 'app', path: '/h/app' }], models: [], ...o });
-const OV = { runners: [R('lab'), R('work', { account: 'work', projects: [{ name: 'repo', path: 'C:\\r' }] }), R('old', { features: ['team1'] })], sessions: [] };
+const R = (id, o = {}) => ({ id, accounts: [{ name: 'personal' }], machine: id.toUpperCase(), online: true, features: ['team1', 'handoff1'], projects: [{ name: 'home', path: '/h' }, { name: 'app', path: '/h/app' }], models: [], ...o });
+const OV = { runners: [R('lab'), R('work', { accounts: [{ name: 'work' }], projects: [{ name: 'repo', path: 'C:\\r' }] }), R('old', { features: ['team1'] })], sessions: [] };
 const SRC = { kind: 'casa', id: 'a1', runner: 'lab', project: 'home', title: 'T' };
 
 test('sheet: the three targets, only machines that speak handoff1, and the request body for each', () => {

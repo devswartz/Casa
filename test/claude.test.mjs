@@ -29,7 +29,7 @@ const until = async (p, ms = 3000) => { const t = Date.now(); while (!p()) { if 
 
 test('runner config: id:account:sha256, and a plaintext secret is refused', () => {
   const { entries, problems } = parseRunners(`${ENTRY}, work-pc:work:${secretHash('w'.repeat(40))}`);
-  assert.deepEqual(entries.map((e) => [e.id, e.account]), [['ct105', 'personal'], ['work-pc', 'work']]);
+  assert.deepEqual(entries.map((e) => [e.id, e.accounts]), [['ct105', ['personal']], ['work-pc', ['work']]]);
   assert.deepEqual(problems, []);
   const bad = parseRunners(`ct105:personal:${SECRET},BAD ID:x:${secretHash('x')},nohash,${ENTRY},${ENTRY}`);
   assert.equal(bad.entries.length, 1);
@@ -42,7 +42,7 @@ test('runner auth: the right secret in, everything else out', () => {
   const { entries } = parseRunners(ENTRY);
   const ok = authenticateRunner(`Bearer casarun1.ct105.${SECRET}`, entries);
   assert.equal(ok.ok, true);
-  assert.equal(ok.entry.account, 'personal');
+  assert.deepEqual(ok.entry.accounts, ['personal']);
   assert.deepEqual(authenticateRunner(`Bearer casarun1.ct105.${'x'.repeat(48)}`, entries), { ok: false, reason: 'wrong secret', claimed: 'ct105' });
   assert.deepEqual(authenticateRunner(`Bearer casarun1.ghost.${SECRET}`, entries), { ok: false, reason: 'unknown runner', claimed: 'ghost' });
   assert.equal(authenticateRunner(undefined, entries).reason, 'no runner credential');
@@ -357,9 +357,10 @@ test('usage: windows from hello and usage frames; a row per rate-limit event and
   const h = await setup();
   const w1 = { five_hour: { utilization: 0.07, resetsAt: 1, status: 'allowed' }, seven_day: { utilization: 0.74, resetsAt: 2, status: 'allowed' } };
   const r = await fakeRunner(h.url, { hello: { usage: { windows: w1, at: 1000 } } });
-  assert.deepEqual(h.hub.overview().runners[0].usage, { windows: w1, at: 1000 });
+  const acctUsage = () => h.hub.overview().runners[0].accounts.find((a) => a.name === 'personal').usage;
+  assert.deepEqual(acctUsage(), { windows: w1, at: 1000 });
   r.ws.send(JSON.stringify({ type: 'usage', account: 'personal', windows: { five_hour: { utilization: 0.1, resetsAt: 3, status: 'allowed' } }, at: 2000 }));
-  await until(() => h.hub.overview().runners[0].usage.at === 2000);
+  await until(() => acctUsage().at === 2000);
   const row = await h.hub.start({ runner: 'ct105', project: 'proj', text: 'x', owner: 'devon' });
   r.ev(row.id, { k: 'limit', info: { status: 'allowed', overage: false }, windows: w1 });
   r.ev(row.id, { k: 'limit', info: { status: 'allowed_warning', overage: false }, windows: w1 });

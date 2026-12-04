@@ -450,10 +450,11 @@ export function usageLine(u, now = Date.now()) {
 
 /**
  * The session page's line: the windows of the account THIS session runs on
- * ("Work · 5h 7% · 7d 74% · as of 2:14 PM"), not its machine's default.
+ * ("Work · 5h 7% · 7d 74% · as of 2:14 PM"). There is no machine default:
+ * no account yet (not started) is no line.
  */
 export function accountUsageLine(s, ov, now = Date.now()) {
-  const name = s?.account || runnerOf(ov, s?.runner)?.account;
+  const name = s?.account;
   const a = (ov?.accounts || []).find((x) => x.name === name);
   if (!a?.limits || a.as_of == null) return '';
   const w = (k) => a.limits[k]?.util;
@@ -616,17 +617,30 @@ export function lastError(r, ov, ext = {}, now = Date.now()) {
 export const multiAccount = (r) => (r?.accounts || []).length > 1;
 const capital = (s) => String(s).charAt(0).toUpperCase() + String(s).slice(1);
 
-/** The header's Auto / <account> choice for NEW workers on this machine. */
+/** The header's Auto / <account> choice for NEW sessions on this machine (Auto = by availability; an account = Devon's pin). */
 export function workerAccountHtml(r) {
   if (!multiAccount(r)) return '';
   const cur = r.worker_account || 'auto';
   const can = r.online && (r.features || []).includes('accounts1');
   const opts = ['auto', ...r.accounts.map((a) => a.name)];
-  return `<span class="cwacct" role="group" aria-label="New workers run on">${opts.map((o) => `<button type="button" data-wacct="${esc(o)}" data-wacct-runner="${esc(r.id)}" aria-pressed="${o === cur}"${can ? '' : ' disabled'}>${esc(capital(o))}</button>`).join('')}</span>`;
+  return `<span class="cwacct" role="group" aria-label="New sessions run on">${opts.map((o) => `<button type="button" data-wacct="${esc(o)}" data-wacct-runner="${esc(r.id)}" aria-pressed="${o === cur}"${can ? '' : ' disabled'}>${esc(capital(o))}</button>`).join('')}</span>`;
 }
 
 /** "Personal", "Work". */
 export const accountLabel = (name) => capital(name || '');
+
+/**
+ * Which subscription a NEW session on `r` will use: one account, that one;
+ * several, picked by availability (no default), or Devon's pin. An account
+ * with no token on this PC is never picked, so it is not offered as one.
+ */
+export function newSessionAccountWords(r) {
+  const accts = (r?.accounts || []).filter((a) => a.token_state !== 'missing');
+  if (accts.length === 1) return `${accountLabel(accts[0].name)} subscription`;
+  if (!accts.length) return 'no Claude token on this PC';
+  const pin = r.worker_account && r.worker_account !== 'auto' ? r.worker_account : null;
+  return pin ? `${accountLabel(pin)} subscription (pinned)` : `${accts.map((a) => accountLabel(a.name)).join(' or ')}: whichever has the most room left`;
+}
 
 // ------------------------------------------------------------ the home ---
 /**
@@ -790,7 +804,7 @@ export function newHtml(ov, form = {}) {
         <label>Model<select name="model"><option value="">Default</option>${(r.models || []).filter((m) => m.value !== 'default').map((m) => `<option value="${esc(m.value)}"${m.value === form.model ? ' selected' : ''}>${esc(m.label)}</option>`).join('')}</select></label>
         <label>Permissions<select name="mode">${MODES.map(([k, l]) => `<option value="${k}"${k === (form.mode || r.default_mode || 'bypassPermissions') ? ' selected' : ''}>${l}</option>`).join('')}</select></label>
       </div>
-      <p class="cfoot">${esc(machineName(r, ov))} · ${esc(accountLabel(r.account))} subscription</p>
+      <p class="cfoot">${esc(machineName(r, ov))} · ${esc(newSessionAccountWords(r))}</p>
       ${project ? `<p class="cfoot chidep"><button type="button" class="hunarch" data-hide-project="${esc(project)}" data-hide-runner="${esc(r.id)}">Hide ${esc(project)}</button><s>from this list; Archived can bring it back</s></p>` : ''}
     </form>`;
 }
@@ -961,7 +975,7 @@ const HEAD_WORD = { starting: 'Starting', running: 'Working', waiting: 'Needs yo
 /** A slim header: back, the title, one status line, and ⋯ (model, mode, context, Hand off, Archive: session-sheet.js). */
 export function sessionHeadHtml(s, ov, online) {
   const [, cls] = STATUS[s.status] || [s.status, 'idle'];
-  const acct = s.account || runnerOf(ov, s.runner)?.account;
+  const acct = s.account;
   const down = !!runnerOf(ov, s.runner) && !runnerOf(ov, s.runner).online;
   const crew = s.role === 'manager' && !s.parent_id ? (ov?.sessions || []).filter((x) => x.parent_id && x.root_id === s.id).map((x) => (down ? { ...x, runner_offline: true } : x)) : [];
   const line = [idleCrewLine(s, crew) || staleCrewLine(s, crew, machineOf(ov, s.runner, s.machine)) || HEAD_WORD[s.status] || s.status, machineOf(ov, s.runner, s.machine), s.parent_id ? `${s.project} team` : acct ? accountLabel(acct) : ''].filter(Boolean).map(esc).join(' · ');

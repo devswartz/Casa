@@ -17,12 +17,14 @@
  * that is unknown, or whose secret or account does not match, is refused and
  * the refusal is shown on the page and written to the audit log.
  *
- * A machine with tokens for SEVERAL accounts (workers are routed among them;
- * runner/src/accounts.mjs) lists them joined by `+`, the DEFAULT first:
+ * A machine with tokens for SEVERAL accounts (every session is routed among
+ * them by availability; runner/src/accounts.mjs) lists them joined by `+`:
  *     CASA_CLAUDE_RUNNERS=ct105:personal+work:<sha256>,workpc:work+personal:<sha256>
- * The single-account form is unchanged. The runner's hello must name the
- * first as its default and may only list accounts from this set; a usage
- * frame or worker for any other account is refused.
+ * The ORDER MEANS NOTHING: there is no default account (Devon, 2026-12-04:
+ * "No PC should have a default - accounts should be picked by
+ * availability"). The single-account form is unchanged. The runner may only
+ * name accounts from this set; a hello, usage frame or session for any other
+ * account is refused.
  *
  * A sleeping machine can be woken from casa's Wake button (Wake-on-LAN). The
  * packet must come from the LAN, so another, always-on runner sends it:
@@ -52,8 +54,8 @@ import { codeStatus, type BuildInfo, type RunnerCode } from './build-info.js';
 
 // ------------------------------------------------------------ runner auth ---
 
-/** `account` is the default (managers, phone sessions); `accounts` every account workers may use, default first. */
-export interface RunnerEntry { id: string; account: string; accounts: string[]; hash: string }
+/** `accounts`: every account this runner may run a session on, in any order (no default). */
+export interface RunnerEntry { id: string; accounts: string[]; hash: string }
 
 const ACCOUNT = /^[a-z0-9][a-z0-9-]{0,30}$/;
 
@@ -74,7 +76,7 @@ export function parseRunners(spec: string): { entries: RunnerEntry[]; problems: 
     const accounts = account.split('+');
     if (accounts.length > 1 && accounts.some((a) => !ACCOUNT.test(a))) { problems.push(`runner ${id}: account names joined by + must be lowercase letters, digits and dashes`); continue; }
     if (new Set(accounts).size !== accounts.length) { problems.push(`runner ${id}: an account is listed twice`); continue; }
-    entries.push({ id, account: accounts[0]!, accounts, hash });
+    entries.push({ id, accounts, hash });
   }
   return { entries, problems };
 }
@@ -162,7 +164,7 @@ export interface SessionRow {
   role: TeamRole | null; parent_id: string | null; root_id: string | null; depth: number;
   task: string | null; scope: string | null; branch: string | null; worktree: string | null;
   model_reason: string | null; budget: string | null; ask_deploy: number;
-  /** Why the runner put this worker on its account (runner/src/accounts.mjs); null for the default. */
+  /** Why the runner put this worker on its account (runner/src/accounts.mjs); null when there was no choice to make. */
   account_reason?: string | null;
   team_state: string | null; team_wait: number; report: string | null; rotated_to: string | null;
   /** 1 once Devon CHOSE this session's mode (picker, or a start that differs from the default). */
@@ -737,10 +739,25 @@ export const PROTOCOL = 1;
 /** Frame kinds this casa accepts beyond v1's originals; sent in `welcome`. */
 export const FEATURES = ['scan1', 'team1', 'handoff1', 'accounts1', 'update1', 'xproj1', 'projects1', 'browse1', 'resume1', 'mkdir1'] as const;
 
-/** A runner's accounts (runner/src/accounts.mjs summary()): never a token. */
+/**
+ * A runner's accounts (runner/src/accounts.mjs summary()): never a token.
+ * No default: an older runner's `default` fields are ignored. `token_state`
+ * 'missing' = no token on that PC (unavailable there, not a problem).
+ */
+export type TokenState = 'ok' | 'missing' | 'bad';
 export interface AccountsSummary {
-  mode: string; default: string;
-  accounts: { name: string; default: boolean; token: string; usage: Usage | null; checked: boolean; fault: { code: string; detail: string; at: number } | null }[];
+  mode: string;
+  accounts: { name: string; token: string; token_state: TokenState; usage: Usage | null; checked: boolean; fault: { code: string; detail: string; at: number } | null }[];
+}
+
+/** 'ok' / 'missing' / 'bad' from a runner's summary entry; an older runner sends only the words. */
+export function tokenStateOf(x: { token?: unknown; token_state?: unknown } | null | undefined): TokenState | null {
+  if (!x) return null;
+  if (x.token_state === 'ok' || x.token_state === 'missing' || x.token_state === 'bad') return x.token_state;
+  const t = String(x.token ?? '');
+  if (!t) return null;
+  if (t === 'ok') return 'ok';
+  return /no token on this PC|no usable token \(ENOENT/.test(t) ? 'missing' : 'bad';
 }
 
 export interface RunnerHello {
@@ -908,7 +925,7 @@ export class ClaudeHub {
     this.use = new UsageService(this.useStore, {
       tz: deps.tz ?? 'America/Chicago',
       casaIds: () => new Set([...store.ids(), ...deletedIds(store.db)]),
-      runners: () => this.runnerList().map((r) => ({ id: r.id, account: r.account, accounts: r.accounts.map((a) => a.name), machine: r.machine, online: r.online })),
+      runners: () => this.runnerList().map((r) => ({ id: r.id, accounts: r.accounts.map((a) => a.name), machine: r.machine, online: r.online })),
       snaps: (account, since) => store.rateLimitSnaps(account, since),
     });
     this.handoff = new Handoffs(this, deps.handoff ?? {});
@@ -940,7 +957,34 @@ export class ClaudeHub {
    * Stored unless a row for the account already landed within the minute —
    * the same rate_limit_event usually arrives both ways.
    */
-  private persistWindows(conn: RunnerConn, u: Usage, account = conn.entry.account): void {
+  /**
+   * The one account an OLDER runner means when it names none (a usage frame
+   * or scan without `account`, or a runner that predates accounts1): the
+   * account its hello named. Not a default: never used to choose an account.
+   */
+  legacyAccount(runnerId: string): string {
+    const en = this.entries.find((e) => e.id === runnerId);
+    const h = this.runners.get(runnerId)?.hello ?? this.lastHello.get(runnerId);
+    return h && en?.accounts.includes(h.account) ? h.account : en?.accounts[0] ?? '';
+  }
+
+  /**
+   * The account a NEW session's row starts with. With one account, that one;
+   * with a runner that predates accounts1, the one it runs everything on;
+   * otherwise '' until the runner's `account` event says which one it picked
+   * (by availability), so the row never claims an account it did not use.
+   */
+  initialAccount(runnerId: string): string {
+    const en = this.entries.find((e) => e.id === runnerId);
+    if (!en) return '';
+    if (en.accounts.length === 1) return en.accounts[0]!;
+    const h = this.runners.get(runnerId)?.hello ?? this.lastHello.get(runnerId);
+    // '' only when the runner both routes (accounts1) and reports the account it used (retire1's `account` event).
+    const f = h?.features ?? [];
+    return f.includes('accounts1') && f.includes('retire1') ? '' : this.legacyAccount(runnerId);
+  }
+
+  private persistWindows(conn: RunnerConn, u: Usage, account = this.legacyAccount(conn.entry.id)): void {
     if (!u?.windows || !Number.isFinite(u.at)) return;
     if (Math.abs(this.store.lastRateLimitTs(account) - u.at) < 60_000 || this.store.lastRateLimitTs(account) >= u.at) return;
     this.store.addRateLimit({ runner: conn.entry.id, account, session_id: null, ts: u.at, info: { status: 'snapshot' }, windows: u.windows });
@@ -1059,9 +1103,9 @@ export class ClaudeHub {
       }
       case 'usage': {
         if (!conn.hello || !f.windows || typeof f.windows !== 'object') return;
-        // Keyed by the ACCOUNT the frame names (default when an older runner
-        // names none), and only one this runner is configured for.
-        const account = typeof f.account === 'string' ? f.account : conn.entry.account;
+        // Keyed by the ACCOUNT the frame names (an older runner names none:
+        // its hello's account), and only one this runner is configured for.
+        const account = typeof f.account === 'string' ? f.account : this.legacyAccount(conn.entry.id);
         if (!conn.entry.accounts.includes(account)) { this.deps.log(`claude: usage frame from ${conn.entry.id} for account ${account.slice(0, 40)}, which it is not configured for; ignored`); return; }
         const u = { windows: f.windows, at: Number(f.at) || Date.now() };
         this.usage.set(account, u);
@@ -1092,7 +1136,7 @@ export class ClaudeHub {
         // phone watching a touched session gets a fresh meter.
         if (!conn.hello) return;
         let touched = new Set<string>();
-        try { touched = this.useStore.ingestScan(conn.entry.id, conn.entry.account, f, (sid) => this.store.get(sid)?.account ?? null); } catch (e) { this.deps.log(`claude: scan frame from ${conn.entry.id} not stored: ${(e as Error).message}`); return; }
+        try { touched = this.useStore.ingestScan(conn.entry.id, this.legacyAccount(conn.entry.id), f, (sid) => this.store.get(sid)?.account ?? null); } catch (e) { this.deps.log(`claude: scan frame from ${conn.entry.id} not stored: ${(e as Error).message}`); return; }
         this.ack(conn, f.id);
         this.pushMeters(touched);
         return;
@@ -1175,8 +1219,9 @@ export class ClaudeHub {
     const role: TeamRole = f.role === 'manager' || f.role === 'deploy' ? f.role : 'worker';
     const j = (v: unknown, n: number) => (v == null ? null : JSON.stringify(v).slice(0, n));
     // A worker may run on another of this runner's accounts (runner/src/accounts.mjs).
-    const account = typeof f.account === 'string' ? f.account : conn.entry.account;
-    if (!conn.entry.accounts.includes(account)) throw new Error(`account ${account.slice(0, 40)} is not one ${conn.entry.id} is configured for`);
+    // A worker's account as its runner chose it; '' until its `account` event when it names none.
+    const account = typeof f.account === 'string' && f.account ? f.account : this.initialAccount(conn.entry.id);
+    if (account && !conn.entry.accounts.includes(account)) throw new Error(`account ${account.slice(0, 40)} is not one ${conn.entry.id} is configured for`);
     this.store.create({
       id: sid, runner: conn.entry.id, account, machine: parent.machine, project: parent.project,
       cwd: String(f.cwd ?? parent.cwd).slice(0, 1000), title: String(f.title ?? 'Worker').slice(0, 120), status: 'starting',
@@ -1196,16 +1241,15 @@ export class ClaudeHub {
     if (!a || !Array.isArray(a.accounts)) return { ok: false, why: 'no account list' };
     const names = a.accounts.map((x: any) => String(x?.name ?? ''));
     const stray = names.filter((n: string) => !conn.entry.accounts.includes(n));
-    if (stray.length) return { ok: false, why: `it has accounts casa does not allow for ${conn.entry.id}: ${stray.join(', ').slice(0, 80)} (add them to CASA_CLAUDE_RUNNERS as ${conn.entry.id}:${[conn.entry.account, ...stray].join('+')}:<sha256>)` };
-    if (a.default !== conn.entry.account) return { ok: false, why: `its default account is ${String(a.default).slice(0, 40)}, configured ${conn.entry.account}` };
+    if (stray.length) return { ok: false, why: `it has accounts casa does not allow for ${conn.entry.id}: ${stray.join(', ').slice(0, 80)} (add them to CASA_CLAUDE_RUNNERS as ${conn.entry.id}:${[...conn.entry.accounts, ...stray].join('+')}:<sha256>)` };
+    // An older runner's `default` (top level or per account) is ignored: there is no default.
     const u = (x: any): Usage | null => (x && typeof x.windows === 'object' && Number.isFinite(x.at) ? { windows: x.windows, at: x.at } : null);
     return {
       ok: true,
       summary: {
         mode: a.mode === 'auto' || names.includes(a.mode) ? String(a.mode) : 'auto',
-        default: conn.entry.account,
         accounts: a.accounts.map((x: any) => ({
-          name: String(x.name), default: x.name === conn.entry.account, token: String(x.token ?? '').slice(0, 200), usage: u(x.usage), checked: !!x.checked,
+          name: String(x.name), token: String(x.token ?? '').slice(0, 200), token_state: tokenStateOf(x) ?? 'bad', usage: u(x.usage), checked: !!x.checked,
           fault: x.fault ? { code: String(x.fault.code).slice(0, 40), detail: String(x.fault.detail).slice(0, 300), at: Number(x.fault.at) || 0 } : null,
         })),
       },
@@ -1313,10 +1357,13 @@ export class ClaudeHub {
       return;
     }
     // The runner proves WHO it is with its secret; it does not get to say
-    // which account it speaks for. That is pinned in casa's config.
+    // which accounts it speaks for. Those are in casa's config, in any order:
+    // `account` (legacy; a runner before 2026-12-04 called it its default)
+    // need only be one of them.
     const acc = h.accounts ? this.checkAccounts(conn, h.accounts) : null;
-    if (h.runner !== conn.entry.id || h.account !== conn.entry.account || (acc && !acc.ok)) {
-      const why = h.runner !== conn.entry.id ? `hello names runner ${h.runner}` : h.account !== conn.entry.account ? `hello claims account ${h.account}, configured ${conn.entry.account}` : `hello refused: ${(acc as { why: string }).why}`;
+    const claimed = typeof h.account === 'string' ? h.account : '';
+    if (h.runner !== conn.entry.id || !conn.entry.accounts.includes(claimed) || (acc && !acc.ok)) {
+      const why = h.runner !== conn.entry.id ? `hello names runner ${h.runner}` : !conn.entry.accounts.includes(claimed) ? `hello claims account ${claimed.slice(0, 40)}, configured ${conn.entry.accounts.join('+')}` : `hello refused: ${(acc as { why: string }).why}`;
       this.noteRejected(conn.entry.id, why, conn.ip);
       conn.ws.send(JSON.stringify({ type: 'reject', reason: why }));
       conn.ws.close(4003, 'rejected');
@@ -1325,10 +1372,10 @@ export class ClaudeHub {
     if (acc?.ok) h.accounts = acc.summary;
     conn.hello = h;
     this.lastHello.set(conn.entry.id, { ...h, seen: Date.now() });
-    if (h.usage?.windows) { this.usage.set(conn.entry.account, h.usage); this.persistWindows(conn, h.usage); }
-    // Every other account's last reading rides the summary: a casa restart shows them at once.
+    // `usage` (legacy) is the hello account's reading; every account's rides the summary: a casa restart shows them at once.
+    if (h.usage?.windows && (this.usage.get(claimed)?.at ?? 0) < h.usage.at) { this.usage.set(claimed, h.usage); this.persistWindows(conn, h.usage, claimed); }
     for (const a of acc?.ok ? acc.summary.accounts : []) {
-      if (a.default || !a.usage) continue;
+      if (!a.usage) continue;
       if ((this.usage.get(a.name)?.at ?? 0) < a.usage.at) { this.usage.set(a.name, a.usage); this.persistWindows(conn, a.usage, a.name); }
     }
     this.reconcile(conn.entry.id, h.live ?? []);
@@ -1686,10 +1733,11 @@ export class ClaudeHub {
     } else if (k === 'account') {
       patch.api_key_source = (e.apiKeySource as string) ?? null;
       // The account the session ACTUALLY runs on, stated by the runner at
-      // every launch and resume (feature retire1; older runners omit it). A
-      // manager or phone session runs on the machine's default, so after the
-      // default changes a resume lands on another account than its row says;
-      // its readings and turns follow the row, so the row follows the runner.
+      // every launch and resume (feature retire1; older runners omit it),
+      // with `reason` when it picked among several by availability. A new
+      // session's row has no account until now (initialAccount); a session
+      // moved off an account at its limit lands on another. Its readings
+      // and turns follow the row, so the row follows the runner.
       if (typeof e.name === 'string' && e.name) {
         const name = e.name.slice(0, 40);
         const allowed = this.entries.find((x) => x.id === row.runner)?.accounts ?? [];
@@ -1700,8 +1748,9 @@ export class ClaudeHub {
           this.accountUnknown.delete(row.id);
           if (name !== row.account) {
             patch.account = name;
-            accountNote = { k: 'note', level: 'warn', text: `Now running on ${name} (this session was on ${row.account}); its usage is counted under ${name} from here on.` };
+            if (row.account) accountNote = { k: 'note', level: 'warn', text: `Now running on ${name} (this session was on ${row.account}); its usage is counted under ${name} from here on.` };
           }
+          if (typeof e.reason === 'string' && e.reason) patch.account_reason = e.reason.slice(0, 300);
         }
       }
     } else if (k === 'mode') {
@@ -1710,7 +1759,7 @@ export class ClaudeHub {
       patch.model = (e.model as string) ?? null;
     } else if (k === 'limit') {
       // Filed under the account the session runs on NOW (the row follows the runner's `account` event).
-      if (!this.accountUnknown.has(row.id)) {
+      if (!this.accountUnknown.has(row.id) && row.account) {
         this.store.addRateLimit({ runner: row.runner, account: row.account, session_id: row.id, ts, info: (e.info ?? {}) as Record<string, any>, windows: (e.windows ?? null) as Record<string, any> | null });
         if (e.windows) this.usage.set(row.account, { windows: e.windows as Usage['windows'], at: ts });
       }
@@ -1723,7 +1772,7 @@ export class ClaudeHub {
       patch.resume_note = pending && typeof e.why === 'string' ? e.why.slice(0, 300) : null;
     } else if (k === 'turn') {
       const u = (e.usage ?? {}) as Record<string, number>;
-      if (!this.accountUnknown.has(row.id)) this.store.addTurn(row, ts, e as Record<string, any>);
+      if (!this.accountUnknown.has(row.id) && row.account) this.store.addTurn(row, ts, e as Record<string, any>);
       patch.tokens_in = row.tokens_in + (u.input ?? 0) + (u.cache_read ?? 0) + (u.cache_write ?? 0);
       patch.tokens_out = row.tokens_out + (u.output ?? 0);
       if (!this.store.pendingRids(row.id).length) notify = e.subtype === 'success' ? 'done' : 'error';
@@ -1876,21 +1925,21 @@ export class ClaudeHub {
       const c = this.runners.get(en.id);
       const h = c?.hello ?? this.lastHello.get(en.id) ?? null;
       return {
-        id: en.id, account: en.account, online: !!c?.hello,
+        id: en.id, online: !!c?.hello,
         machine: h?.machine ?? null, platform: h?.platform ?? null, version: h?.version ?? null, sdk: h?.sdk ?? null,
         since: c?.since ?? null, last_seen: (this.lastHello.get(en.id)?.seen) ?? null,
         projects: h?.projects ?? [], models: h?.models ?? [], commands: h?.commands ?? [],
         fault: h?.fault ?? null, features: h?.features ?? [], default_mode: this.defaultModeFor(en.id),
         // The runner's checkout against casa's build (src/build-info.ts), and its latest self-update.
         code: h?.code ?? null, code_status: codeStatus(h?.code ?? null, this.build), update: this.updateView(en.id), wake: this.wakeView(en.id),
-        usage: this.usage.get(en.account) ?? null,
-        // Every account workers may use here (the default first), and Devon's
-        // Auto / <account> choice. A runner that predates accounts1 shows its
-        // configured accounts with what casa itself knows.
+        // Every account sessions may use here (no default; picked by
+        // availability), and Devon's Auto / <account> pin. A runner that
+        // predates accounts1 shows its configured accounts with what casa
+        // itself knows. `token_state` 'missing' = no token on this PC.
         worker_account: h?.accounts?.mode ?? 'auto',
         accounts: en.accounts.map((name) => {
           const s = h?.accounts?.accounts.find((x) => x.name === name);
-          return { name, default: name === en.account, token: s?.token ?? null, checked: s?.checked ?? null, fault: s?.fault ?? null, usage: this.usage.get(name) ?? s?.usage ?? null };
+          return { name, token: s?.token ?? null, token_state: tokenStateOf(s), checked: s?.checked ?? null, fault: s?.fault ?? null, usage: this.usage.get(name) ?? s?.usage ?? null };
         }),
       };
     });
@@ -1909,7 +1958,6 @@ export class ClaudeHub {
     return withHiddenProjects(this.store.db, {
       runners: runners.map((r) => ({
         ...r,
-        limits: limitsOf(r.account),
         accounts: r.accounts.map((a) => ({ ...a, limits: limitsOf(a.name) })),
       })),
       accounts,
@@ -2086,7 +2134,7 @@ export class ClaudeHub {
     // An attachment-only first message is named after its first file.
     const title = o.title ? String(o.title).slice(0, 120) : titleFrom(o.text || o.files?.[0]?.name || '');
     this.store.create({
-      id, runner: o.runner, account: conn?.entry.account ?? this.entries.find((e) => e.id === o.runner)!.account, machine: hello.machine, project: project.name, cwd: project.path,
+      id, runner: o.runner, account: this.initialAccount(o.runner), machine: hello.machine, project: project.name, cwd: project.path,
       title, status: 'starting', mode, model: o.model || null, owner: o.owner, created_at: now, last_activity: now,
       fault: null, detail: null, tokens_in: 0, tokens_out: 0, origin: 'casa', api_key_source: null, archived: o.archived ? 1 : 0,
       kind: o.kind ?? 'session',

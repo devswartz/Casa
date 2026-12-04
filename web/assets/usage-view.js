@@ -346,12 +346,12 @@ export function runsOutLine(w, now = Date.now()) {
   return f.early > 0 ? `Runs out ${dayTime(f.runout, now)}` : 'Lasts until reset';
 }
 
-/** Where this account's NEW workers go, from the machines that can choose (several accounts). '' when none can. */
+/** Where this account's NEW sessions go, from the machines that can choose (several accounts). '' when none can. */
 export function newWorkersLine(a, runners = []) {
   const routed = (a.machines || []).filter((m) => m.multi).map((m) => runners.find((r) => r.id === m.runner)).filter(Boolean);
   if (!routed.length) return '';
-  if (routed.some((r) => r.worker_account === a.name)) return 'New workers go here';
-  if (routed.some((r) => !r.worker_account || r.worker_account === 'auto')) return 'New workers: whichever has more room';
+  if (routed.some((r) => r.worker_account === a.name)) return 'New sessions go here (pinned)';
+  if (routed.some((r) => !r.worker_account || r.worker_account === 'auto')) return 'New sessions: whichever has the most room';
   return '';
 }
 

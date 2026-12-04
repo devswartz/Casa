@@ -523,8 +523,8 @@ export class UsageService {
     tz: string;
     /** casa's own session index: id -> true for sessions casa started or took over. */
     casaIds: () => Set<string>;
-    /** `accounts`: every account the runner may use (default first); absent = just `account`. */
-    runners: () => { id: string; account: string; accounts?: string[]; machine: string | null; online: boolean }[];
+    /** `accounts`: every account the runner may use, in any order (no default). */
+    runners: () => { id: string; accounts: string[]; machine: string | null; online: boolean }[];
     snaps: (account: string, since: number) => SnapRow[];
   }) {}
 
@@ -575,7 +575,7 @@ export class UsageService {
     const runners = this.deps.runners();
     for (const r of runners) {
       const s = scans.find((x) => x.runner === r.id);
-      if (!s) problems.push({ level: 'error', text: `${r.machine ?? r.id} (${r.account}) has never sent usage: its runner predates the scanner, or the scanner is off. Its use is missing from every number below.` });
+      if (!s) problems.push({ level: 'error', text: `${r.machine ?? r.id} (${r.accounts.join(', ')}) has never sent usage: its runner predates the scanner, or the scanner is off. Its use is missing from every number below.` });
       else {
         const age = now - s.last_at;
         if (age > 20 * 60_000) problems.push({ level: 'error', text: `${r.machine ?? r.id}'s scanner last reported ${Math.round(age / 60_000)} min ago${r.online ? '' : ' (runner offline)'}: anything since is missing.` });
@@ -678,7 +678,7 @@ export class UsageService {
 
     // ---------------------------------------------------- accounts
     const allWeek = all.filter((s) => s.r.ts >= weekSince);
-    const acctsOf = (r: { account: string; accounts?: string[] }) => r.accounts ?? [r.account];
+    const acctsOf = (r: { accounts: string[] }) => r.accounts;
     const accounts = [...new Set([...runners.flatMap(acctsOf), ...byAccount.keys()])].map((account) => {
       const rs = runners.filter((r) => acctsOf(r).includes(account));
       const wins = windowsOf(this.deps.snaps(account, now - 8 * 86_400_000), now, settings);
