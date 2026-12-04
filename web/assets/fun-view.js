@@ -8,7 +8,7 @@
  * prefers-reduced-motion. A marker's markup changes only when its mood
  * changes, so map-view.js's "setIcon only on new markup" rule still holds.
  */
-import { esc } from './parts.js?v=47';
+import { esc } from './parts.js?v=48';
 
 const num = (v) => (v === null || v === undefined || v === '' || !Number.isFinite(Number(v)) ? null : Number(v));
 /** ~15 mph, the server's DRIVE_MPS. */
