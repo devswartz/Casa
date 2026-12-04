@@ -26,7 +26,8 @@
  *     `pushToHa()`.
  *  3. **No third-party geocoder.** Household coordinates never leave the
  *     house. Inside a place we show the place's name; outside one we show
- *     distance and bearing from home, computed here.
+ *     the area ("Near Oshkosh, WI") from a built-in town list and the
+ *     distance from home, both computed here (src/area-names.ts).
  */
 import Database from 'better-sqlite3';
 import { mkdirSync, readFileSync } from 'node:fs';
@@ -35,6 +36,7 @@ import YAML from 'yaml';
 import { env } from './config.js';
 import { fmtDistance } from './units.js';
 import type { HaClient, HaState } from './ha.js';
+import { areaOf, namedArea, type AreaName } from './area-names.js';
 
 export interface PersonConfig {
   key: string;
@@ -139,6 +141,14 @@ export interface Visit {
   last_place_id: string | null;
   last_place_name: string | null;
   /**
+   * An unnamed, non-gap row's area from its own lat/lon ("Near Oshkosh,
+   * WI"), named on this server from the built-in town list
+   * (src/area-names.ts). Null on a saved place, a gap, or a row with no
+   * coordinates. `place_name` keeps saying "Away" so nothing that matches on
+   * it changes; the page prefers this for a stay.
+   */
+  area_name: string | null;
+  /**
    * What this row IS, derived on read from the row plus the day's own track.
    * Nothing is stored and there is no migration — see docs/design/map/
    * proposal.md §6a for the long argument and plan.md §4e for the short one.
@@ -182,6 +192,14 @@ export interface PersonLive {
   battery: number | null;
   battery_state: string | null;
   geocode: string | null;
+  /**
+   * Outside every saved place, the area the newest fix is in ("Near
+   * Oshkosh, WI"), named on this server from the built-in town list
+   * (src/area-names.ts); no coordinate is sent anywhere to get it. Null at a
+   * saved place, with no fix, during a silence (`gap`), and ALWAYS while
+   * sharing is paused: a paused person's area is never given out.
+   */
+  area: AreaName | null;
   last_ms: number | null;
   /**
    * How fast this person is moving right now, in m/s, or null.
@@ -3307,6 +3325,7 @@ export class People {
     const unreported = last !== undefined && placeId === null && !held
       && Math.max(0, Date.now() - last.ts) > VISIT_GAP_MS;
 
+    const paused = this.pauseOf(cfg.key);
     const state = !last || unreported
       ? 'unknown'
       : placeId === null
@@ -3332,6 +3351,7 @@ export class People {
       battery: this.batteryOf(cfg, last),
       battery_state: this.batteryState(cfg),
       geocode: this.entityState(cfg.geocode),
+      area: last && placeId === null && !unreported && !paused ? areaOf(last.lat, last.lon) : null,
       last_ms: last?.ts ?? null,
       speed_mps: speed ? Math.round(speed.mps * 100) / 100 : null,
       speed_src: speed ? speed.src : null,
@@ -3350,7 +3370,7 @@ export class People {
       kind: cfg.ha_person ? 'person' : 'tracker',
       /* A boolean, never the service name. */
       locate: locateServiceOk(cfg.locate),
-      paused: this.pauseOf(cfg.key),
+      paused,
     };
   }
 
@@ -3477,6 +3497,7 @@ export class People {
       // The real name, not 'No data' — this field is the thing that rescues
       // the label, so it must never inherit the gap row's own.
       last_place_name: r.last_place === null ? null : this.placeName(r.last_place),
+      area_name: r.place_id === null && r.gap !== 1 && r.lat !== null && r.lon !== null ? namedArea(r.lat, r.lon) : null,
       /* The safe answer, so a caller that builds a Visit without the day's
          track in hand can never hand out a journey by omission. `timeline()`
          is the one place that knows enough to promote anything, and it

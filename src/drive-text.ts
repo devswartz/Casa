@@ -35,6 +35,11 @@ const TITLES_TO_PLACE = [
   '{who} rolled into {to} 🚗',
   '{whose} drive to {to} 🚗',
 ];
+/* {to} an unsaved spot's area, already a phrase: "Oshkosh" or "the Oshkosh area". */
+const TITLES_TO_AREA = [
+  '{who} drove to {to} 🚗',
+  '{whose} drive to {to} 🚗',
+];
 const TITLES_NOWHERE = [
   '{whose} drive 🚗',
   '{who} parked 🅿️',
@@ -53,8 +58,9 @@ export function driveText(d: Pick<MoveSeg, 'start_ms' | 'distance_m' | 'duration
   const who = self ? 'You' : first;
   const whose = self ? 'Your' : `${first}'s`;
   const named = d.to.place_id !== null;
-  const tpl = pick(named ? TITLES_TO_PLACE : TITLES_NOWHERE, d.start_ms);
-  const title = tpl.replace('{who}', who).replace('{whose}', whose).replace('{to}', d.to.place_name);
+  const area = named ? null : d.to.area?.to ?? null;
+  const tpl = pick(named ? TITLES_TO_PLACE : area ? TITLES_TO_AREA : TITLES_NOWHERE, d.start_ms);
+  const title = tpl.replace('{who}', who).replace('{whose}', whose).replace('{to}', named ? d.to.place_name : area ?? '');
   const bits = [`${miles(d.distance_m)} in ${minutes(d.duration_ms)}`];
   if (d.top_mps !== null && Number.isFinite(d.top_mps)) bits.push(`top speed ${mph(d.top_mps)}`);
   return { title, body: bits.join(', ') };

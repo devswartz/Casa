@@ -165,6 +165,7 @@ export function cardsOf(d) {
     const rows = d.top_places.slice(0, 5).map((p, i) => `<li><i>${i + 1}</i><span><b>${esc(p.name)}</b><s>${together ? esc(hrs(p.dwell_ms / 3_600_000)) : `${esc(int(p.visits))} visits · ${esc(hrs(p.dwell_ms / 3_600_000))}`}</s></span></li>`).join('');
     card('places', 'places', `<p class="wr-kick">${together ? 'Favourite places to be together' : 'Your top places'}</p><ol class="wr-top">${rows}</ol>
       ${(d.new_places || []).length ? `<p class="wr-fact">✨ ${esc(int(d.new_places.length))} new place${d.new_places.length === 1 ? '' : 's'}: ${esc(d.new_places.slice(0, 3).map((p) => p.name).join(', '))}</p>` : ''}
+      ${!together && (d.top_areas || []).length ? `<p class="wr-fact">🧭 Out and about in ${esc(d.top_areas.slice(0, 3).map((a) => a.name).join(' · '))}</p>` : ''}
       ${!together && num(s.home_h) >= 1 ? `<p class="wr-fact">🏠 ${esc(hrs(s.home_h))} at home</p>` : ''}`);
   }
   if (d.nights && d.nights.away > 0) card('nights', 'nights', `<p class="wr-kick">Away from home</p><p class="wr-big">${esc(int(d.nights.away))}<small> night${d.nights.away === 1 ? '' : 's'}${together ? ' together' : ''}</small></p>

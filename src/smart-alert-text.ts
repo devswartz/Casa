@@ -10,7 +10,9 @@
  *  - Family-friendly and CALM. These are nudges, not alarms: nothing says
  *    "missing", "danger", "worried" or "emergency". A quiet phone is usually
  *    a flat battery or a dead zone, and the words say so.
- *  - Names only: `{who}` the person, `{place}` a SAVED place's name, `{min}`
+ *  - Names only: `{who}` the person, `{place}` a SAVED place's name, `{area}`
+ *    an unsaved spot's area as a phrase ("in Oshkosh, WI", "near Oshkosh,
+ *    WI": named on the server from its built-in town list), `{min}`
  *    a whole number of minutes, `{time}` a clock time ("10 PM"). Never a
  *    street, a coordinate, a speed or a distance.
  *  - `self` pools are second person ("You're about 5 min from Home") and are
@@ -26,7 +28,7 @@ export type SmartKind = 'eta' | 'not_left' | 'new_place' | 'quiet' | 'back' | 'l
   | 'low_batt' | 'pet_left' | 'pet_alone_out' | 'pet_unsure';
 
 /** Pool keys: a kind, or a wording variant of one. */
-export type PoolKey = SmartKind | 'new_place_near' | 'low_batt_collar' | 'low_batt_unsure';
+export type PoolKey = SmartKind | 'new_place_near' | 'new_place_area' | 'low_batt_collar' | 'low_batt_unsure';
 
 type Pool = { others: string[]; self: string[] };
 
@@ -62,6 +64,17 @@ export const SMART_TEMPLATES: Record<PoolKey, Pool> = {
     ],
     self: [
       'You stopped somewhere new 🧭',
+    ],
+  },
+  /** When the stop has an area from the built-in town list: "in Oshkosh, WI" / "near Oshkosh, WI". */
+  new_place_area: {
+    others: [
+      '{who} stopped somewhere new {area} 🧭',
+      '{who} is exploring a new spot {area} 🗺️',
+      'New spot! {who} stopped {area} 📍',
+    ],
+    self: [
+      'You stopped somewhere new {area} 🧭',
     ],
   },
   /** When a saved place is near enough to give a rough idea of the area. */
@@ -182,6 +195,8 @@ export interface SmartWords {
   kind: SmartKind;
   who: string;
   place?: string | null;
+  /** new_place: the stop's area as a phrase ("near Oshkosh, WI"); wins over `place`. */
+  area?: string | null;
   min?: number | null;
   time?: string | null;
   pct?: number | null;
@@ -196,8 +211,9 @@ export interface SmartWords {
 }
 
 /** The pool key and list for a message, for "never the same line twice running". */
-export function smartPool(w: Pick<SmartWords, 'kind' | 'place' | 'tracker' | 'notCharging'>): { key: PoolKey; list: string[] } {
-  const key: PoolKey = w.kind === 'new_place' && w.place ? 'new_place_near'
+export function smartPool(w: Pick<SmartWords, 'kind' | 'place' | 'area' | 'tracker' | 'notCharging'>): { key: PoolKey; list: string[] } {
+  const key: PoolKey = w.kind === 'new_place' && w.area ? 'new_place_area'
+    : w.kind === 'new_place' && w.place ? 'new_place_near'
     : w.kind === 'low_batt' ? (w.tracker ? 'low_batt_collar' : w.notCharging ? 'low_batt' : 'low_batt_unsure')
       : w.kind;
   return { key, list: SMART_TEMPLATES[key].others };
@@ -206,6 +222,7 @@ export function smartPool(w: Pick<SmartWords, 'kind' | 'place' | 'tracker' | 'no
 const fill = (t: string, w: SmartWords) => t
   .replaceAll('{who}', w.who)
   .replaceAll('{place}', w.place ?? '')
+  .replaceAll('{area}', w.area ?? '')
   .replaceAll('{min}', String(w.min ?? ''))
   .replaceAll('{time}', w.time ?? '')
   .replaceAll('{pct}', String(w.pct ?? ''))

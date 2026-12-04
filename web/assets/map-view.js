@@ -562,9 +562,10 @@ export function pausedLine(p, now = Date.now()) {
 /**
  * WHERE SOMEONE IS, in as few words as the truth allows.
  *
- * A saved place gives its name. Outside one it is a distance from home,
- * computed in the house — there is no geocoder in this app and household
- * coordinates never leave the building. The compass bearing went with the
+ * A saved place gives its name. Outside one it is the AREA ("Near Oshkosh,
+ * WI", `p.area`), which the server names from its own built-in town list
+ * (src/area-names.ts), else a distance from home. There is no geocoder
+ * service in this app and household coordinates never leave the building. The compass bearing went with the
  * prose: "NNW" is a word off a compass, not a word off a kitchen table.
  *
  * It DOES NOT CHANGE when a position goes old, and that is the point: the age
@@ -572,11 +573,16 @@ export function pausedLine(p, now = Date.now()) {
  * hedged.
  */
 /** When a person held at an UNSAVED stop (armed departure geofence) began resting there, else null. */
+/** The server-named area of an unsaved position ("Near Oshkosh, WI"), or ''. Never for a paused person or at a saved place. */
+export const areaLabel = (p) => (!p || p.paused || p.place_name || !p.area || p.area.band === 'none' ? '' : String(p.area.label || ''));
+
 export const restSince = (p) => (p.held && p.held_by === 'departure' && !p.paused ? num(p.rest_since_ms) : null);
 
 export function whereLine(p) {
   if (p.paused) return pausedLine(p);
   if (p.place_name) return p.place_name;
+  const area = areaLabel(p);
+  if (area) return area;
   if (num(p.distance_m) != null) return `${peopleDist(p.distance_m)} from home`;
   return 'No location yet';
 }
@@ -1118,7 +1124,7 @@ export function heroFacts(p, people, now = Date.now()) {
   /* Disconnected, on the server's evidence: one plain line (src/phone-health.ts). */
   const off = offlineLine(p);
   if (off) return { head: off, sub: '' };
-  const where = p.place_name ? `at ${p.place_name}` : num(p.distance_m) != null ? `${peopleDist(p.distance_m)} from home` : '';
+  const where = p.place_name ? `at ${p.place_name}` : areaLabel(p) || (num(p.distance_m) != null ? `${peopleDist(p.distance_m)} from home` : '');
   if (!isRecent(p)) {
     return { head: `Last seen ${whenWord(Number(p.last_ms), now)}${p.place_name ? ` at ${p.place_name}` : ''}`,
       sub: p.place_name ? '' : where };
@@ -1423,7 +1429,8 @@ function visitRow(v, from) {
   const lastSeen = v.gap && v.last_place_name ? ` · last seen at ${v.last_place_name}` : '';
   return {
     name: v.gap ? 'No location'
-      : (v.place_name || (v.place_id ? titled(v.place_id) : 'Away')),
+      : v.place_id ? (v.place_name || titled(v.place_id))
+        : (v.kind !== 'journey' && v.area_name) || v.place_name || 'Away',
     sub: sub + lastSeen,
     value: peopleDur(ms),
   };
