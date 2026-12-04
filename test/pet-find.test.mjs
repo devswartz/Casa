@@ -165,3 +165,18 @@ test('routes: status, start, visible failure body, wrong pet / role / thing are 
   const nc = await none.a.inject({ method: 'POST', url: '/api/v1/pets/miley/find', payload: { thing: 'live', on: true } });
   assert.equal(nc.statusCode, 503); assert.match(nc.json().error, /^Not configured/);
 });
+
+// ------------------------------------------------------------------ card ---
+
+test('card markup: failure and off_error are shown, not-configured is said, countdown reads mm:ss', async () => {
+  const { findHtml, left } = await import('../web/assets/pet-find.js');
+  const st = { configured: true, can: { live: true, buzzer: true, led: false }, missing: [], live: { on: true, until_ms: 200_000, off_error: 'HA answered 500', entity: 'on' }, buzzer: { on: false }, led: { on: false }, points: [], last_point_ms: null };
+  const h = findHtml('Miley', st, "Couldn't start live mode: Home Assistant is not connected", false, 0);
+  assert.match(h, /Find Miley now · 3:20 · Stop/);
+  assert.match(h, /Couldn’t start live mode|Couldn't start live mode: Home Assistant is not connected/);
+  assert.match(h, /Couldn’t turn off live mode: HA answered 500/);
+  assert.match(h, /data-find="on:buzzer"/); assert.doesNotMatch(h, /data-find="on:led"/, 'no LED entity, no LED button');
+  assert.match(findHtml('Miley', { configured: false, missing: ['CASA_TRACTIVE_LIVE_ENTITY'] }, null, false), /not set up on this server/);
+  assert.equal(findHtml('Miley', null, null, false), '');
+  assert.equal(left(65_000, 0), '1:05');
+});
