@@ -195,6 +195,12 @@ export interface PersonLive {
   speed_src: 'reported' | 'derived' | null;
   stale: boolean;
   /**
+   * Silent inside a saved place with no reported exit: `stale` then runs on
+   * HELD_MAX_MS (12 h) instead of the 45-minute fuse. The map draws a held
+   * person as fresh. See HELD_MAX_MS.
+   */
+  held: boolean;
+  /**
    * True when the open row is really a SILENCE rather than a whereabouts: the
    * phone has not reported for longer than VISIT_GAP_MS and the last fix
    * resolved to no named place. `state` is then 'unknown' and `since_ms` is
@@ -262,6 +268,11 @@ export interface Presence {
   home: boolean;
   /** The open visit is a silence, not a whereabouts. */
   gap: boolean;
+  /**
+   * At a saved place (not a gap) and the collector has reported no exit from
+   * it since this fix: silence here means "still there". See HELD_MAX_MS.
+   */
+  held: boolean;
 }
 
 /** Casa's Home against HA's `zone.home`. See `People.homeDrift()`. */
@@ -376,6 +387,30 @@ export interface CollectorEventWrite {
  * unknown interval between the two is written as its own `gap` row.
  */
 const VISIT_GAP_MS = 2 * 60 * 60 * 1000;
+
+/**
+ * HELD AT A PLACE: how long silence inside a saved place still counts as
+ * "there", not "stale" (2026-12-03).
+ *
+ * A phone sitting still sends nothing: the collector throttles at rest and
+ * iOS only wakes it on a region EXIT or a significant change. So inside a
+ * saved place silence is the expected signal, and the geofence is what would
+ * break it. Measured on Devon's casa:ios reports + collector events over the
+ * 7 days to 2026-12-04: 722 gaps between reports while inside a place, 20 of
+ * them over 45 min, the longest 9.6 h (overnight at home; then 7.0, 6.9,
+ * 6.2 h at home and 3.6 h at work). Outside a place: 946 gaps, 1 over 45 min.
+ * 12 h covers every observed night with margin and still faults within a
+ * waking day; past it the person reads stale ("phone hasn't reported"), and
+ * the browser's 24 h SILENT_MS bar is the next fuse after that.
+ *
+ * NOT a fabrication: it only ever holds the place the last accepted fix put
+ * them in, never an away stretch (that is VISIT_GAP_MS's unreported rule),
+ * and a collector `edge` EXIT for that place after the fix ends it at once.
+ */
+export const HELD_MAX_MS = 12 * 60 * 60 * 1000;
+
+/** Collector edge reasons that mean "the phone saw itself leave the place". */
+const EXIT_EDGES = ['exit', 'departure_exit'];
 
 /**
  * How far ahead of now a point's timestamp may be.
@@ -1743,11 +1778,17 @@ export class People {
     if (prev === null || ms > prev) this.contact.set(person, ms);
   }
 
-  /** Last contact, epoch ms; on a cold start, the newest stored fix. */
+  /**
+   * Last contact from Casa's own collector, epoch ms; on a cold start, the
+   * newest stored casa:* fix. HA-sourced fixes never count (see ingest()).
+   */
   lastContact(person: string): number | null {
     const known = this.contact.get(person);
     if (known !== undefined) return known;
-    const p = this.lastPoint(person);
+    if (!this.byKey.has(person)) return null;
+    const p = this.db.prepare(
+      "SELECT ts FROM location_points WHERE person=? AND source LIKE 'casa:%' AND ts<=? ORDER BY ts DESC LIMIT 1",
+    ).get(person, Date.now() + FUTURE_TOLERANCE_MS) as { ts: number } | undefined;
     if (!p) return null;
     this.contact.set(person, p.ts);
     return p.ts;
@@ -1758,20 +1799,30 @@ export class People {
    * Assistant publisher. Null for a person with no fix. Says nothing about
    * pausing or staleness — the publisher decides those.
    */
-  presence(person: string): Presence | null {
+  presence(person: string, source?: string): Presence | null {
     if (!this.byKey.has(person)) return null;
     const last = this.db.prepare(
-      `SELECT ts,lat,lon,accuracy,speed,course,battery,source FROM location_points
-        WHERE person=? AND ts<=? ORDER BY ts DESC LIMIT 1`,
-    ).get(person, Date.now() + FUTURE_TOLERANCE_MS) as {
+      `SELECT ts,lat,lon,accuracy,speed,course,battery,source,place_id FROM location_points
+        WHERE person=? AND ts<=? ${source ? 'AND source=?' : ''} ORDER BY ts DESC LIMIT 1`,
+    ).get(...[person, Date.now() + FUTURE_TOLERANCE_MS, ...(source ? [source] : [])]) as {
       ts: number; lat: number; lon: number; accuracy: number | null; speed: number | null;
-      course: number | null; battery: number | null; source: string;
+      course: number | null; battery: number | null; source: string; place_id: string | null;
     } | undefined;
     if (!last) return null;
     const visit = this.db.prepare(
-      'SELECT place_id,gap FROM place_visits WHERE person=? AND left_ms IS NULL ORDER BY arrived_ms DESC LIMIT 1',
-    ).get(person) as { place_id: string | null; gap: number } | undefined;
-    const placeId = visit ? visit.place_id : null;
+      'SELECT place_id,gap,arrived_ms FROM place_visits WHERE person=? AND left_ms IS NULL ORDER BY arrived_ms DESC LIMIT 1',
+    ).get(person) as { place_id: string | null; gap: number; arrived_ms: number } | undefined;
+    /*
+     * Filtered to one source (the HA publisher asks for `casa:ios` only), the
+     * open visit is that source's answer only if the fix was taken INSIDE it.
+     * A visit opened after the fix was opened by another source (HA's
+     * companion app), and echoing it would make Casa's tracker a copy of HA's.
+     * Then the fix's own resolved place is the honest answer, and the visit's
+     * gap flag is not this fix's either.
+     */
+    const visitIsOurs = !!visit && (!source || last.ts >= visit.arrived_ms);
+    const placeId = visitIsOurs ? visit!.place_id : source ? last.place_id : null;
+    const gap = visitIsOurs ? !!visit!.gap : false;
     const home = this.homePlace();
     return {
       fix_ts: last.ts, lat: last.lat, lon: last.lon, accuracy: last.accuracy,
@@ -1779,8 +1830,21 @@ export class People {
       place_id: placeId,
       place_name: placeId === null ? null : this.placeName(placeId),
       home: placeId !== null && home !== null && placeId === home.id,
-      gap: !!visit?.gap,
+      gap,
+      held: !gap && placeId !== null && !this.exitedSince(person, placeId, last.ts),
     };
+  }
+
+  /**
+   * Did the collector report leaving `placeId` after `sinceMs`? A region EXIT
+   * edge arrives in the same batch as (or ahead of) the fix that confirms it;
+   * until that fix lands, the exit alone is enough to stop holding the place.
+   */
+  exitedSince(person: string, placeId: string, sinceMs: number): boolean {
+    return !!this.db.prepare(
+      `SELECT 1 FROM collector_events WHERE person=? AND kind='edge' AND ts>?
+         AND reason IN (${EXIT_EDGES.map(() => '?').join(',')}) AND (place IS NULL OR place=?) LIMIT 1`,
+    ).get(person, sinceMs, ...EXIT_EDGES, placeId);
   }
 
   // ----------------------------------------------------------- home drift ---
@@ -2319,8 +2383,11 @@ export class People {
       return { stored: false, place_id: null, reason: 'paused' };
     }
     const st = this.stateOf(p.person);
-    /* Heard from: a forward fix that passed validation, kept or not. */
-    if (st.last === null || ts >= st.last.ts) this.noteContact(p.person, ts);
+    /* Heard from: a forward fix that passed validation, kept or not — from
+       CASA'S OWN collector only. Contact is what Home Assistant's stale fuse
+       runs on, and an HA-sourced fix keeping Casa's tracker alive is the echo
+       that made device_tracker.casa_devon a copy of the companion app. */
+    if (p.source.startsWith('casa:') && (st.last === null || ts >= st.last.ts)) this.noteContact(p.person, ts);
     /*
      * The first fix after a pause is ALWAYS stored, even if it is within the
      * throttle of the last pre-pause point: it is the one that says "sharing
@@ -3023,6 +3090,14 @@ export class People {
     const unreported = last !== undefined && placeId === null
       && Math.max(0, Date.now() - last.ts) > VISIT_GAP_MS;
 
+    /*
+     * HELD: silent inside a saved place is "still there", not stale, up to
+     * HELD_MAX_MS — a phone at rest sends nothing and the geofence exit is
+     * what would break the silence. A reported exit ends it at once.
+     */
+    const held = !!last && !!visit && !visit.gap && visit.place_id !== null
+      && !this.exitedSince(key, visit.place_id, last.ts);
+
     const state = !last || unreported
       ? 'unknown'
       : placeId === null
@@ -3054,7 +3129,8 @@ export class People {
       // max(0, …) because a point stamped slightly ahead of this container's
       // clock would otherwise produce a negative age and read as fresh — the
       // exact pairing that made a future-stamped fix look live forever.
-      stale: last ? Math.max(0, Date.now() - last.ts) > env.locationStaleSec * 1000 : true,
+      stale: last ? Math.max(0, Date.now() - last.ts) > (held ? HELD_MAX_MS : env.locationStaleSec * 1000) : true,
+      held,
       gap: unreported,
       source: last?.source ?? null,
       /* From the absence of `ha_person` and nothing else. The browser draws a

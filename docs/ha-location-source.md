@@ -516,3 +516,98 @@ attribute); stale = 60 min of no contact.
 - **Not done** (still Devon/manager steps): MQTT login in `/opt/casa/.env`;
   adding `device_tracker.casa_devon` to the person; HA automation edits (§4.2);
   companion-app location off; deleting `pushToHa()` (T4).
+
+## 12. Cutover fixes (2026-12-04): independence, restarts, held at a place
+
+Three defects the HA manager found in HA before the cutover, plus the
+"icons go grey at home" report. Code: `src/ha-mqtt.ts` (rules 6–8 and
+"Restarts" in its header), `src/people.ts` (`HELD_MAX_MS`, `presence(key,
+source)`, `exitedSince`), `src/server.ts` (client id, shutdown deadline).
+
+### 12.1 Only `casa:ios` is published
+
+`device_tracker.casa_devon` carried `source: ha:device_tracker.devons_iphone`:
+`presence()` returned the newest stored fix of ANY source, and `ingest()`
+counted an HA fix as "contact" (that is how it came back at 23:01:15Z with a
+1.5-hour-old HA fix). Now the publisher asks for the newest `casa:ios` fix
+only, and contact is noted only for `casa:*` fixes and collector POSTs. No
+fresh casa:ios fix → `unavailable`, never HA's fix. The open visit is used for
+home/place only if the casa:ios fix was taken inside it (a visit opened after
+it was opened by HA); otherwise the fix's own resolved place.
+The Casa map is unchanged: it still draws the newest fix of any source.
+
+### 12.2 The ~11 s `unavailable` blips: root cause
+
+Not MQTT instability. Mosquitto's log (14:45–18:18 local) shows the casa
+client's only disconnects at the exact second of a casa-api container SIGTERM
+(dockerd `stopping restart-manager` on CT117 at 22:44:34, 23:19:19, 23:41:35,
+00:09:43Z — deploys and force-recreates), each followed 10 s later by
+`Container failed to exit within 10s of signal 15 - using the force` and a new
+connection under a new random client id at +11 s. 22:12:10Z was the first
+enable (entity created). Zero keepalive timeouts, zero `already connected`
+take-overs, the Will never fired: Casa's own graceful stop published
+`casa/status offline`.
+
+Fix: MQTT 5 with a Will Delay (`WILL_DELAY_SEC` 60), `clean: false`, session
+expiry 3600 s, and a client id that is stable per install (minted once into
+`<data>/ha-mqtt-client-id`, override `CASA_HA_MQTT_CLIENT_ID`). Shutdown drops
+the socket without DISCONNECT and publishes nothing; the restarted process
+resumes the session with the same id, which cancels the pending Will. Proven
+against Mosquitto 2.0.21 (the opt-in test in `test/ha-mqtt.test.mjs`, run with
+`CASA_TEST_MOSQUITTO=<binary>`): a restart inside the delay never shows
+`offline`; a different client id, or a graceful DISCONNECT, does. Shutdown
+also has a 4 s hard deadline so a deploy is no longer a 10 s SIGKILL.
+
+**Honest limit:** HA has no delay on availability topics. A Casa outage longer
+than 60 s reads `unavailable` (as it should: Casa is down), and coming back
+from that is a state change, so HA bumps `last_updated` once.
+
+### 12.3 No needless republish
+
+HA bumps `last_updated` only when state or attributes change, and `person.*`
+follows the GPS tracker with the newest `last_updated`. Attributes are a pure
+function of the fix (no publish-time field). A reconnect of our own client
+re-asserts `casa/status online` first, then per-person availability, and
+resends state only if it differs from what was last sent. Discovery (retained)
+goes once per process and on HA's birth. HA's birth still republishes
+everything, because HA lost the non-retained state.
+
+### 12.4 Held at a saved place
+
+A phone at rest sends nothing, so "no fix for 45 min" greyed Devon's icon at
+home and "no contact for 60 min" made his tracker `unavailable`. Devon's real
+data (casa:ios points + collector events, 7 days to 2026-12-04): inside a place,
+722 gaps between reports, 20 over 45 min, longest 9.6 h, 7.0 h, 6.9 h and 6.2 h
+(nights at home) and 3.6 h (work). Outside a place: 946 gaps, 1 over 45 min.
+
+Rule: open visit at a named place (not a gap row), and no collector `edge`
+`exit`/`departure_exit` for that place since the last fix → **held**: the
+map's `stale` and HA's availability run on `HELD_MAX_MS` = 12 h
+(`CASA_HA_HELD_SEC`) instead of 45/60 min. Past 12 h → stale / unavailable
+("phone hasn't reported"); the browser's 24 h `SILENT_MS` bar stays the next
+fuse. Outside a place, nothing changed. The browser needed no change:
+`isRecent` already reads the server's `stale`. Person rows carry `held`.
+
+### 12.5 Periodic "ask" at a place, and wifi: assessed, not built
+
+- **Server-initiated ask.** The map's Ask is HA's companion-app
+  `request_location_update`. It produces an `ha:*` fix, which by 12.1 can never
+  feed the Casa tracker or its contact. CasaHub has no remote-notification
+  handler (`didReceiveRemoteNotification` appears nowhere in `ios/`). A
+  periodic ask therefore needs a native change: the `remote-notification`
+  background mode, a handler that calls `CLLocationManager.requestLocation()`
+  and POSTs the fix with `trigger: 'push'`, and `push.ts` sending
+  `apns-push-type: background`, `content-available: 1`, priority 5. iOS
+  throttles background pushes (a few per hour at best) and drops them after a
+  force-quit. Held-at-place (12.4) removes the need for it in the cases seen in
+  the data.
+- **Wifi.** On the phone, `NEHotspotNetwork.fetchCurrent` needs the
+  Access WiFi Information entitlement plus location permission, and gives
+  only a read while the app is already awake: iOS cannot wake an app on
+  joining a network. Server side (router/AdGuard/HA LAN presence) depends on
+  the phone's MAC, which iOS rotates per network unless "Private Wi-Fi
+  Address" is off (or "Fixed") for the home network; with it fixed, LAN
+  presence is a usable second opinion. Recommendation: worth adding only as
+  corroboration for "still home" while held (e.g. extend the 12 h hold, or
+  show it on the map), never as the sole proof of `home`. Phones sleep off
+  wifi, and a car hotspot is not home.

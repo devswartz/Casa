@@ -31,7 +31,8 @@ process.env.CASA_LOCATION_PUSH_HA = 'false';
 process.env.CASA_HA_URL = '';
 process.env.CASA_HA_TOKEN = '';
 
-const { HaMqttPublisher, haMqttConfigFromEnv, discoveryConfig, attributesOf, brokerLabel, STATUS_TOPIC } = await import('../dist/ha-mqtt.js');
+const { HaMqttPublisher, haMqttConfigFromEnv, discoveryConfig, attributesOf, brokerLabel, STATUS_TOPIC, WILL_DELAY_SEC, stableClientId } = await import('../dist/ha-mqtt.js');
+const { HELD_MAX_MS } = await import('../dist/people.js');
 const { People } = await import('../dist/people.js');
 const { Aedes } = await import('aedes');
 const mqtt = (await import('mqtt')).default;
@@ -42,7 +43,7 @@ const VIDA = { key: 'vida', name: 'Vida', ha_person: 'person.vida', trackers: []
 const MILEY = { key: 'miley', name: 'Miley', trackers: [], collector: 'casa', visible_to: ['admin'] };
 
 const cfg = (o = {}) => ({ enabled: true, url: 'mqtt://casa:' + SECRET + '@broker.test:1883', username: 'casa', password: SECRET,
-  staleSec: 3600, discoveryPrefix: 'homeassistant', people: null, coalesceMs: 5000, ...o });
+  staleSec: 3600, discoveryPrefix: 'homeassistant', people: null, coalesceMs: 5000, heldSec: 43200, clientId: 'casa-0badc0de', ...o });
 
 class FakeClient extends EventEmitter {
   constructor() { super(); this.connected = false; this.pubs = []; this.subs = []; this.ended = false; }
@@ -58,13 +59,15 @@ function fakeSource(now) {
     cfg: [DEVON, VIDA, MILEY],
     pres: new Map(), contact: new Map(), paused: new Map(),
     list: () => s.cfg,
-    presence: (k) => s.pres.get(k) ?? null,
+    // Like People.presence(key, source): the newest fix FROM that source.
+    presence: (k, source) => { const p = s.pres.get(k) ?? null; return p && (!source || p.source === source) ? p : null; },
     lastContact: (k) => s.contact.get(k) ?? null,
     pauseOf: (k) => s.paused.get(k) ?? null,
     fix(k, o = {}) {
       const p = { fix_ts: now.t, lat: 41.5, lon: -93.6, accuracy: 3.4, speed: null, course: null, battery: 80,
-        source: 'casa:ios', place_id: 'home', place_name: 'Home', home: true, gap: false, ...o };
-      s.pres.set(k, p); s.contact.set(k, p.fix_ts);
+        source: 'casa:ios', place_id: 'home', place_name: 'Home', home: true, gap: false, held: false, ...o };
+      s.pres.set(k, p);
+      if (p.source.startsWith('casa:')) s.contact.set(k, p.fix_ts);
       return p;
     },
   };
@@ -119,8 +122,12 @@ test('secrets: the password and URL userinfo never reach logs or health; the Wil
   assert.equal(h.broker, 'mqtt://broker.test:1883');
   assert.match(h.last_error, /Not authorized/);
   assert.equal(calls.length, 1);
-  assert.deepEqual(calls[0].opts.will, { topic: STATUS_TOPIC, payload: 'offline', qos: 1, retain: true });
+  assert.deepEqual(calls[0].opts.will, { topic: STATUS_TOPIC, payload: 'offline', qos: 1, retain: true, properties: { willDelayInterval: WILL_DELAY_SEC } });
   assert.equal(calls[0].opts.keepalive, 30);
+  assert.equal(calls[0].opts.protocolVersion, 5, 'Will Delay is MQTT 5');
+  assert.equal(calls[0].opts.clean, false, 'the session must survive a restart to cancel the Will');
+  assert.ok(calls[0].opts.properties.sessionExpiryInterval > WILL_DELAY_SEC, 'session outlives the Will delay');
+  assert.equal(calls[0].opts.clientId, 'casa-0badc0de');
   assert.equal(calls[0].opts.password, SECRET, 'handed to the client, and only there');
   assert.equal(brokerLabel('not a url'), '(invalid url)');
 });
@@ -257,13 +264,111 @@ test('no fix ever → offline; HA birth message → full republish; coalescing s
   assert.equal(client.take().length, 0);
 });
 
-test('graceful stop says casa/status offline itself (the Will only covers a crash)', async () => {
+test('stop publishes NOTHING and drops the socket without DISCONNECT: the delayed Will decides (restart ≠ offline)', async () => {
   const { pub, client } = rig();
+  let forced = null;
+  client.end = (force, opts, cb) => { forced = force; client.ended = true; client.connected = false; cb?.(); };
   pub.start(); client.up(); client.take();
   await pub.stop();
-  const p = client.take();
-  assert.deepEqual(p.map((x) => [x.topic, x.payload, x.retain]), [['casa/status', 'offline', true]]);
+  assert.deepEqual(client.take(), [], 'no casa/status offline of our own: that was the 11 s blip on every deploy');
   assert.equal(client.ended, true);
+  assert.equal(forced, true, 'forced end = no DISCONNECT packet, so the broker keeps the Will');
+});
+
+// ------------------------------------------------- casa:ios only (rule 6) ---
+
+test('an HA-sourced fix is NEVER published as the Casa tracker', () => {
+  const { pub, client, src } = rig();
+  src.fix('devon', { source: 'ha:device_tracker.devons_iphone' });
+  src.contact.set('devon', src.pres.get('devon').fix_ts); // even with contact
+  pub.start(); client.up();
+  const p = client.take();
+  assert.ok(!p.some((x) => x.topic.endsWith('/state') || x.topic.endsWith('/attributes')), 'no state from an ha:* fix');
+  assert.equal(p.find((x) => x.topic === 'casa/person/devon/availability').payload, 'offline');
+  assert.equal(pub.health().people[0].reason, 'no_fix');
+});
+
+test('casa:ios stale + HA fresh → offline, never HA\'s fix; source attribute is always casa:ios', () => {
+  const { pub, client, src, now } = rig();
+  src.fix('devon', { home: false, place_id: null, place_name: null });
+  pub.start(); client.up();
+  const first = client.take();
+  assert.equal(JSON.parse(first.find((x) => x.topic.endsWith('/attributes')).payload).source, 'casa:ios');
+  // 61 min on, HA's companion app has a fresh fix; Casa's own is stale.
+  now.t += 61 * 60_000;
+  const casaFix = src.pres.get('devon');
+  src.presence = (k, source) => (source === 'casa:ios' ? casaFix : { ...casaFix, fix_ts: now.t, source: 'ha:device_tracker.devons_iphone' });
+  pub.tick();
+  const p = client.take();
+  assert.deepEqual(p.map((x) => [x.topic, x.payload]), [['casa/person/devon/availability', 'offline']]);
+  assert.equal(pub.health().people[0].reason, 'stale');
+});
+
+// ------------------------------------------- held at a place (rule 7) ---
+
+test('held at a saved place: silence keeps the tracker up to heldSec; outside a place the 60 min fuse stands', () => {
+  const { pub, client, src, now } = rig();
+  src.fix('devon', { held: true });
+  pub.start(); client.up(); client.take();
+  now.t += 3 * 3600_000; pub.tick();
+  assert.deepEqual(client.take(), [], 'three silent hours at home: still home, nothing republished');
+  assert.equal(pub.health().people[0].available, true);
+  now.t += 9 * 3600_000 + 1000; pub.tick();
+  assert.deepEqual(client.take().map((x) => x.payload), ['offline'], 'past 12 h: the phone has not reported → unavailable');
+  // Not held (outside a place, or an exit reported): the ordinary fuse.
+  const b = rig();
+  b.src.fix('devon', { held: false, home: false, place_id: null, place_name: null });
+  b.pub.start(); b.client.up(); b.client.take();
+  b.now.t += 3600_000 + 1000; b.pub.tick();
+  assert.deepEqual(b.client.take().map((x) => x.payload), ['offline']);
+});
+
+// ------------------------------------------ nothing HA already has (rule 8) ---
+
+test('a reconnect of our own client re-asserts online FIRST and does not republish an unchanged state', () => {
+  const { pub, client, src } = rig();
+  src.fix('devon');
+  pub.start(); client.up(); client.take();
+  client.connected = false; client.emit('close');
+  client.up(); // mqtt.js reconnected
+  const p = client.take();
+  assert.equal(p[0].topic, 'casa/status'); assert.equal(p[0].payload, 'online');
+  assert.ok(!p.some((x) => x.topic.endsWith('/state') || x.topic.endsWith('/attributes')), 'state unchanged → not resent');
+  assert.ok(!p.some((x) => x.topic.endsWith('/config')), 'discovery is retained; not resent on a reconnect');
+  assert.ok(!p.some((x) => x.payload === 'offline'), 'no offline of our own on a blip');
+  assert.deepEqual(p.filter((x) => x.topic === 'casa/person/devon/availability').map((x) => x.payload), ['online']);
+  // A NEW fix while disconnected is sent on reconnect.
+  client.connected = false; client.emit('close');
+  src.fix('devon', { lat: 41.6, fix_ts: src.pres.get('devon').fix_ts + 60_000 });
+  client.up();
+  assert.equal(JSON.parse(client.take().find((x) => x.topic.endsWith('/attributes')).payload).latitude, 41.6);
+});
+
+test('HA birth republishes everything (HA lost its state); attributes are identical for the same fix', () => {
+  const { pub, client, src, now } = rig();
+  src.fix('devon');
+  pub.start(); client.up();
+  const a1 = client.take().find((x) => x.topic.endsWith('/attributes')).payload;
+  now.t += 10 * 60_000; pub.tick();
+  assert.deepEqual(client.take(), [], 'a tick with nothing new sends nothing');
+  client.emit('message', 'homeassistant/status', Buffer.from('online'));
+  const p = client.take();
+  const t = p.map((x) => x.topic);
+  assert.ok(t.includes('homeassistant/device_tracker/casa_devon/config') && t.includes('casa/person/devon/state'));
+  assert.equal(p.find((x) => x.topic.endsWith('/attributes')).payload, a1, 'byte-identical: HA will not bump last_updated');
+});
+
+test('client id: stable per install (kept in the data dir), unique between installs', () => {
+  const d1 = mkdtempSync(join(tmpdir(), 'casa-cid-'));
+  const d2 = mkdtempSync(join(tmpdir(), 'casa-cid-'));
+  try {
+    const a = stableClientId(d1);
+    assert.match(a, /^casa-[0-9a-f]{8}$/);
+    assert.equal(stableClientId(d1), a, 'same install, same id: the restart resumes the session');
+    assert.notEqual(stableClientId(d2), a, 'another install never shares it');
+  } finally { rmSync(d1, { recursive: true, force: true }); rmSync(d2, { recursive: true, force: true }); }
+  assert.equal(haMqttConfigFromEnv({ CASA_HA_MQTT_CLIENT_ID: ' casa-x ' }).clientId, 'casa-x');
+  assert.equal(haMqttConfigFromEnv({}).heldSec, HELD_MAX_MS / 1000, 'one bound for the map and for HA');
 });
 
 // ------------------------------------------------------------- real wire ---
@@ -276,6 +381,11 @@ async function broker() {
   const url = `mqtt://127.0.0.1:${srv.address().port}`;
   return { b, srv, url, close: () => new Promise((r) => { srv.close(); b.close(r); }) };
 }
+
+/* aedes speaks MQTT 3.1.1 only: drop the v5-only parts (Will Delay, session
+   expiry). The v5 restart behaviour is proven against real Mosquitto below. */
+const v311 = (o) => ({ ...o, protocolVersion: 4, clean: true, properties: undefined, reconnectPeriod: 0,
+  will: { ...o.will, properties: undefined } });
 
 const until = async (fn, ms = 4000) => {
   const t0 = Date.now();
@@ -292,7 +402,7 @@ test('real broker: auth, retained discovery + availability, live state; Last Wil
   const logs = [];
   let raw = null;
   const pub = new HaMqttPublisher(cfg({ url: br.url, coalesceMs: 0 }), people, (m) => logs.push(m),
-    (u, o) => { raw = mqtt.connect(u, { ...o, reconnectPeriod: 0 }); return raw; });
+    (u, o) => { raw = mqtt.connect(u, v311(o)); return raw; });
   people.onChange((k) => pub.notify(k));
   people.onPause((k, info) => (info ? pub.pause(k) : pub.resume(k)));
   // HA's side: a watcher subscribed to everything.
@@ -304,7 +414,7 @@ test('real broker: auth, retained discovery + availability, live state; Last Wil
   try {
     // Wrong password first: refused, visible, no secret in the log.
     const bad = new HaMqttPublisher(cfg({ url: br.url, password: 'wrong' }), people, (m) => logs.push(m),
-      (u, o) => mqtt.connect(u, { ...o, reconnectPeriod: 0 }));
+      (u, o) => mqtt.connect(u, v311(o)));
     bad.start();
     assert.ok(await until(() => bad.health().last_error), 'auth failure is visible');
     assert.equal(bad.health().connected, false);
@@ -339,7 +449,7 @@ test('real broker: auth, retained discovery + availability, live state; Last Wil
     assert.equal(got.find((m) => m.topic === 'casa/status').payload, 'online');
     late.end(true);
 
-    // Casa dies without a goodbye: the broker publishes the Will.
+    // Casa dies without a goodbye: the broker publishes the Will (3.1.1: at once).
     raw.stream.destroy();
     assert.ok(await until(() => seen.some((m) => m.topic === 'casa/status' && m.payload === 'offline')), 'Last Will fired');
     assert.ok(!logs.join('\n').includes(SECRET), 'no secret in any log line');
@@ -349,6 +459,103 @@ test('real broker: auth, retained discovery + availability, live state; Last Wil
     ha2.end(true);
     people.stop();
     await br.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ------------------------------------------ the People store, end to end ---
+
+test('People: presence(key, casa:ios) ignores HA fixes; HA fixes are not contact; held at a place', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'casa-held-'));
+  const ha = { states: new Map(), onState: () => () => {}, areaOf: () => null, callService() { throw new Error('no HA service'); } };
+  const people = new People(dir, [{ ...DEVON }], ha, () => {});
+  try {
+    people.upsertPlace({ name: 'Home', lat: 41.5, lon: -93.6, icon: 'home' });
+    const t0 = Date.now() - 5 * 3600_000;
+    people.ingest({ person: 'devon', ts_ms: t0, lat: 41.5, lon: -93.6, accuracy: 4, source: 'casa:ios' });
+    people.ingest({ person: 'devon', ts_ms: t0 + 3600_000, lat: 41.5001, lon: -93.6, accuracy: 4, source: 'ha:device_tracker.devons_iphone' });
+    assert.equal(people.presence('devon').source, 'ha:device_tracker.devons_iphone', 'the map still sees the newest fix of any source');
+    const casa = people.presence('devon', 'casa:ios');
+    assert.equal(casa.source, 'casa:ios');
+    assert.equal(casa.fix_ts, t0);
+    assert.equal(casa.home, true);
+    assert.equal(casa.held, true, 'inside Home with no exit reported');
+    // The HA fix did not refresh Casa's contact.
+    const fresh = new People(dir, [{ ...DEVON }], ha, () => {});
+    assert.equal(fresh.lastContact('devon'), t0, 'cold start: the newest casa:* fix, not HA\'s');
+    fresh.stop();
+    // Five silent hours at Home: held, so the map does not grey him out.
+    const live = people.one('devon');
+    assert.equal(live.held, true);
+    assert.equal(live.stale, false, '4 h silent at a saved place is not stale');
+    // The collector reports leaving Home: no longer held.
+    people.recordCollectorEvents('devon', null, [{ id: 'e1', ts_ms: Date.now() - 1000, kind: 'edge', reason: 'exit', place: 'home', burst: null,
+      speed: null, accuracy: null, lat: null, lon: null, radius: null, motion: null, motion_access: null, age_sec: null, unknown_keys: [] }], Date.now());
+    assert.equal(people.one('devon').held, false);
+    assert.equal(people.one('devon').stale, true, 'an exit since the last fix: the 45-minute rule again');
+    assert.equal(people.presence('devon', 'casa:ios').held, false);
+  } finally {
+    people.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('People: stale verdict past HELD_MAX_MS even at a place; outside a place the 45 min rule', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'casa-held2-'));
+  const ha = { states: new Map(), onState: () => () => {}, areaOf: () => null, callService() { throw new Error('no HA service'); } };
+  const people = new People(dir, [{ ...DEVON }, { ...MILEY }], ha, () => {});
+  try {
+    people.upsertPlace({ name: 'Home', lat: 41.5, lon: -93.6, icon: 'home' });
+    people.ingest({ person: 'devon', ts_ms: Date.now() - HELD_MAX_MS - 60_000, lat: 41.5, lon: -93.6, accuracy: 4, source: 'casa:ios' });
+    assert.equal(people.one('devon').stale, true, 'past 12 h of silence: the phone has not reported');
+    people.ingest({ person: 'miley', ts_ms: Date.now() - 50 * 60_000, lat: 42.5, lon: -93.6, accuracy: 4, source: 'casa:ios' });
+    const m = people.one('miley');
+    assert.equal(m.held, false);
+    assert.equal(m.stale, true, '50 min outside any place: stale as before');
+  } finally {
+    people.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ------------------------------------ real Mosquitto: restart ≠ offline ---
+
+/* Opt-in: CASA_TEST_MOSQUITTO=/path/to/mosquitto (needs a real MQTT 5 broker;
+   aedes has no Will Delay). Proves the behaviour the restart fix rests on. */
+test('real Mosquitto: a restart inside the Will delay never shows Casa offline; Casa really gone does', { skip: !process.env.CASA_TEST_MOSQUITTO }, async () => {
+  const { spawn } = await import('node:child_process');
+  const { writeFileSync } = await import('node:fs');
+  const port = 20000 + Math.floor(Math.random() * 20000);
+  const dir = mkdtempSync(join(tmpdir(), 'casa-mosq-'));
+  writeFileSync(join(dir, 'm.conf'), `listener ${port} 127.0.0.1\nallow_anonymous true\npersistence false\n`);
+  const broker = spawn(process.env.CASA_TEST_MOSQUITTO, ['-c', join(dir, 'm.conf')], { stdio: 'ignore' });
+  const url = `mqtt://127.0.0.1:${port}`;
+  const seen = [];
+  let watcher;
+  try {
+    await new Promise((r) => setTimeout(r, 300));
+    watcher = mqtt.connect(url, { protocolVersion: 5, reconnectPeriod: 0 });
+    await new Promise((r, j) => { watcher.on('connect', r); watcher.on('error', j); });
+    watcher.subscribe('casa/status');
+    watcher.on('message', (t, p) => seen.push(String(p)));
+    const src = fakeSource({ t: Date.now() });
+    const mk = (delay) => new HaMqttPublisher(cfg({ url, username: '', password: '', clientId: 'casa-test0001' }), src, () => {},
+      (u, o) => mqtt.connect(u, { ...o, will: { ...o.will, properties: { willDelayInterval: delay } } }));
+    const a = mk(3);
+    a.start();
+    assert.ok(await until(() => a.health().connected));
+    await a.stop(); // what SIGTERM does
+    await new Promise((r) => setTimeout(r, 1000)); // the container is replaced
+    const b = mk(3);
+    b.start();
+    assert.ok(await until(() => b.health().connected));
+    await new Promise((r) => setTimeout(r, 4000)); // past the Will delay
+    assert.ok(!seen.includes('offline'), `restart inside the delay must not flip Casa offline: ${seen}`);
+    await b.stop(); // and now nobody comes back
+    assert.ok(await until(() => seen.includes('offline'), 6000), 'Casa really gone → offline after the delay');
+  } finally {
+    watcher?.end(true);
+    broker.kill();
     rmSync(dir, { recursive: true, force: true });
   }
 });

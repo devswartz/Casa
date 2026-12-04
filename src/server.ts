@@ -14,7 +14,7 @@ import { warmAllThumbs } from './archive.js';
 import { Push } from './push.js';
 import { Chat } from './chat.js';
 import { People, loadPeople } from './people.js';
-import { HaMqttPublisher, haMqttConfigFromEnv } from './ha-mqtt.js';
+import { HaMqttPublisher, haMqttConfigFromEnv, stableClientId } from './ha-mqtt.js';
 import { CRED_PREFIX, DeviceCreds, denyScoped, devicePrincipal } from './devicecreds.js';
 import { serveStatic } from './static.js';
 import { MapNudge, fanOut } from './nudge.js';
@@ -85,7 +85,11 @@ const personIcons = new PersonIcons(env.dataDir);
  * lives in /opt/casa/.env only. A paused or stale person is published as
  * UNAVAILABLE, never as a made-up home/not_home.
  */
-const haMqtt = new HaMqttPublisher(haMqttConfigFromEnv(), people, (m) => app.log.info(m));
+const haMqttCfg = haMqttConfigFromEnv();
+/* Stable per install (kept in the data dir), so a restart resumes the MQTT
+   session and the broker's delayed Will is cancelled. See src/ha-mqtt.ts. */
+if (haMqttCfg.enabled && !haMqttCfg.clientId) haMqttCfg.clientId = stableClientId(env.dataDir);
+const haMqtt = new HaMqttPublisher(haMqttCfg, people, (m) => app.log.info(m));
 /*
  * Arrival/departure pushes for saved places. Reads the visit machine above
  * through People.alertView() and sends through the one APNs channel. Every
@@ -958,8 +962,19 @@ app.server.on('upgrade', async (request, socket, head) => {
   });
 });
 
+let shuttingDown = false;
 const shutdown = async () => {
+  if (shuttingDown) return;
+  shuttingDown = true;
   app.log.info('shutting down');
+  /* A deadline under Docker's 10 s stop timeout. Every deploy on 2026-12-03
+     ran the full 10 s and was SIGKILLed ("Container failed to exit within
+     10s of signal 15"): something in the close below waits on an open
+     connection. Whatever it is, a stop must not cost ten seconds of outage. */
+  setTimeout(() => {
+    app.log.warn('shutdown: still waiting after 4 s — exiting anyway');
+    process.exit(0);
+  }, 4000).unref();
   /* Before people.stop(): a flush firing into closing sockets is noise, and the
      browser's poll is the floor under all of this anyway. */
   for (const stop of stopHeartbeats) stop();

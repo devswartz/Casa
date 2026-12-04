@@ -15,11 +15,44 @@
  *     (per-person availability topic) and HA's person goes `unknown`.
  *  3. Casa being down is visible: the MQTT Last Will flips `casa/status` to
  *     `offline`, and every tracker lists it under `availability_mode: all`.
+ *     The Will is DELAYED (MQTT 5, WILL_DELAY_SEC) and the client id is
+ *     stable per install, so a container restart that is back inside the
+ *     delay resumes the session and the broker never sends it — see
+ *     "Restarts" below.
  *  4. State and attributes are NOT retained, so a broker or HA restart can
  *     never resurrect an old position. HA's birth message
  *     (`homeassistant/status = online`) makes Casa republish what is current.
  *  5. After a pause or a stale spell, the tracker comes back only with a fix
  *     taken AFTER it — never the one from before.
+ *  6. ONLY CASA'S OWN COLLECTOR (`casa:ios`) IS EVER PUBLISHED, and only its
+ *     contact keeps the tracker alive. An HA-sourced fix (`ha:*`) published
+ *     here is HA's companion app echoed back into HA: the tracker would stop
+ *     being an independent source. No casa:ios fix fresh enough → unavailable,
+ *     never a fallback to HA's.
+ *  7. Silence INSIDE a saved place is "still there" for up to heldSec (12 h,
+ *     see People HELD_MAX_MS) unless the collector reported an exit; outside
+ *     a place the staleSec (60 min) fuse stands.
+ *  8. Nothing is sent that HA already has. HA bumps `last_updated` only when
+ *     state or attributes change, and `person.*` follows the GPS tracker with
+ *     the newest `last_updated` — so a needless republish of an old fix that
+ *     DID change something (e.g. coming back from unavailable) would beat a
+ *     fresher companion-app fix. Attributes are a pure function of the fix
+ *     (no publish-time fields), a reconnect of our own client re-asserts
+ *     availability only, and state is re-sent only when it differs from what
+ *     was last sent or when HA's birth says it lost everything.
+ *
+ * RESTARTS (root cause of the 2026-12-03 ~11 s `unavailable` blips, found in
+ * Mosquitto's log): every blip was a casa-api container replacement. On
+ * SIGTERM Casa published `casa/status offline` itself, the process then took
+ * Docker's full 10 s to be killed, and the new container connected under a
+ * new random client id. No keepalive timeout, no client-id takeover, no Will
+ * ever fired. Now: no `offline` of our own on shutdown; the socket is dropped
+ * without DISCONNECT so the broker holds the (delayed) Will; the new process
+ * reconnects with the SAME client id and `clean: false`, which resumes the
+ * session and cancels the Will (proven against Mosquitto 2.0.21). HA's
+ * availability topics have no delay of their own, so a Casa outage LONGER
+ * than WILL_DELAY_SEC still reads `unavailable` — on purpose: that is Casa
+ * really being down.
  *
  * OFF BY DEFAULT (`CASA_HA_MQTT=on` enables it). Credentials come from
  * CASA_HA_MQTT_URL / _USER / _PASSWORD in /opt/casa/.env on the box only.
@@ -27,6 +60,8 @@
  * health endpoint.
  */
 import { randomBytes } from 'node:crypto';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import type { EventEmitter } from 'node:events';
 import mqtt from 'mqtt';
 import type { PauseInfo, PersonConfig, Presence } from './people.js';
@@ -44,12 +79,26 @@ export interface MqttConnectOptions {
   username?: string;
   password?: string;
   clientId: string;
+  protocolVersion: 5;
   keepalive: number;
   reconnectPeriod: number;
   connectTimeout: number;
   clean: boolean;
-  will: { topic: string; payload: string; qos: 1; retain: true };
+  properties: { sessionExpiryInterval: number };
+  will: { topic: string; payload: string; qos: 1; retain: true; properties: { willDelayInterval: number } };
 }
+
+/**
+ * How long the broker holds Casa's Last Will after the connection drops. A
+ * restart back inside this resumes the session and the Will is never sent;
+ * Casa really down reads `unavailable` this much later. Deploys measured
+ * 2026-12-03: SIGTERM to reconnect 11 s (10 s of it Docker's kill timeout).
+ */
+export const WILL_DELAY_SEC = 60;
+/** Longer than the Will delay, or the session ending would send it early. */
+export const SESSION_EXPIRY_SEC = 3600;
+/** The only source the Casa tracker ever publishes. */
+export const CASA_SOURCE = 'casa:ios';
 
 export type MqttConnect = (url: string, opts: MqttConnectOptions) => MqttLike;
 
@@ -66,12 +115,38 @@ export interface HaMqttConfig {
   people: string[] | null;
   /** At most one state publish per person per this many ms; the latest wins. */
   coalesceMs: number;
+  /** Silence allowed while held at a saved place. Default 12 h (People HELD_MAX_MS). */
+  heldSec: number;
+  /**
+   * MQTT client id: STABLE across restarts (so the session resumes and the
+   * delayed Will is cancelled) and UNIQUE per install (two connections with
+   * one id evict each other). Empty → server.ts supplies `stableClientId()`.
+   */
+  clientId: string;
+}
+
+/**
+ * This install's client id: `casa-<8 hex>`, minted once and kept in the data
+ * directory, so it survives container replacement and a second install (the
+ * demo, a dev checkout) never shares it.
+ */
+export function stableClientId(dataDir: string): string {
+  const f = join(dataDir, 'ha-mqtt-client-id');
+  try {
+    const v = readFileSync(f, 'utf8').trim();
+    if (/^casa-[0-9a-f]{8}$/.test(v)) return v;
+  } catch { /* first run */ }
+  const id = `casa-${randomBytes(4).toString('hex')}`;
+  mkdirSync(dataDir, { recursive: true });
+  writeFileSync(f, id + '\n');
+  return id;
 }
 
 /** What the publisher reads from the People store. Narrow on purpose. */
 export interface PresenceSource {
   list(): PersonConfig[];
-  presence(key: string): Presence | null;
+  /** With `source`, the newest fix FROM that source only. */
+  presence(key: string, source?: string): Presence | null;
   lastContact(key: string): number | null;
   pauseOf(key: string): PauseInfo | null;
 }
@@ -108,6 +183,8 @@ export function haMqttConfigFromEnv(e: NodeJS.ProcessEnv = process.env): HaMqttC
     discoveryPrefix: (e.CASA_HA_MQTT_PREFIX ?? 'homeassistant').trim() || 'homeassistant',
     people: list.length ? list : null,
     coalesceMs: 5000,
+    heldSec: n(e.CASA_HA_HELD_SEC, 12 * 3600),
+    clientId: (e.CASA_HA_MQTT_CLIENT_ID ?? '').trim(),
   };
 }
 
@@ -167,6 +244,8 @@ export function attributesOf(p: Presence): Record<string, unknown> {
   if (p.speed !== null && Number.isFinite(p.speed) && p.speed >= 0) a.speed = Math.round(p.speed * 10) / 10;
   if (p.course !== null && Number.isFinite(p.course) && p.course >= 0) a.course = Math.round(p.course);
   a.place = p.place_name;
+  // A pure function of the fix: nothing here may change between two
+  // publishes of the same fix, or HA bumps last_updated (rule 8).
   a.fix_ts = new Date(p.fix_ts).toISOString();
   a.source = p.source;
   return a;
@@ -179,6 +258,8 @@ interface PersonPub {
   freshAfter: number;
   lastPublishMs: number;
   lastFixTs: number | null;
+  /** The exact state+attributes last sent: what HA already has. Null = unknown. */
+  sent: string | null;
   timer: ReturnType<typeof setTimeout> | null;
 }
 
@@ -190,6 +271,9 @@ export class HaMqttPublisher {
   private lastPublishMs: number | null = null;
   private lastError: string | null = null;
   private stopping = false;
+  /** Discovery is retained: once per process, and again on HA's birth. */
+  private discoverySent = false;
+  private clientId = '';
 
   constructor(
     private readonly cfg: HaMqttConfig,
@@ -209,7 +293,7 @@ export class HaMqttPublisher {
   private pub(key: string): PersonPub {
     let s = this.per.get(key);
     if (!s) {
-      s = { available: null, reason: 'disconnected', freshAfter: -Infinity, lastPublishMs: 0, lastFixTs: null, timer: null };
+      s = { available: null, reason: 'disconnected', freshAfter: -Infinity, lastPublishMs: 0, lastFixTs: null, sent: null, timer: null };
       this.per.set(key, s);
     }
     return s;
@@ -226,15 +310,23 @@ export class HaMqttPublisher {
       return;
     }
     this.stopping = false;
+    this.clientId = this.cfg.clientId || `casa-${randomBytes(4).toString('hex')}`;
+    if (!this.cfg.clientId) {
+      this.log('ha-mqtt: no stable client id configured — a restart cannot resume the session, so HA will see Casa offline for it');
+    }
     const c = this.connectFn(this.cfg.url, {
       username: this.cfg.username || undefined,
       password: this.cfg.password || undefined,
-      clientId: `casa-${randomBytes(4).toString('hex')}`,
+      clientId: this.clientId,
+      protocolVersion: 5,
       keepalive: 30,
-      reconnectPeriod: 10_000,
+      reconnectPeriod: 5_000,
       connectTimeout: 15_000,
-      clean: true,
-      will: { topic: STATUS_TOPIC, payload: 'offline', qos: 1, retain: true },
+      // Resume the session across restarts: that is what cancels the delayed Will.
+      clean: false,
+      properties: { sessionExpiryInterval: SESSION_EXPIRY_SEC },
+      will: { topic: STATUS_TOPIC, payload: 'offline', qos: 1, retain: true,
+        properties: { willDelayInterval: WILL_DELAY_SEC } },
     });
     this.client = c;
     c.on('connect', () => this.onConnect());
@@ -245,17 +337,35 @@ export class HaMqttPublisher {
       this.lastError = this.scrub(err?.message ?? String(err));
       this.log(`ha-mqtt: ${this.lastError}`);
     });
+    // MQTT 5: the broker says why it dropped us. 0x8E = another connection
+    // took this client id — two installs sharing one, which must be visible.
+    c.on('disconnect', (packet: { reasonCode?: number }) => {
+      const rc = packet?.reasonCode ?? 0;
+      this.lastError = rc === 0x8e
+        ? `broker: session taken over — another connection is using client id ${this.clientId}`
+        : `broker disconnected us (reason 0x${rc.toString(16)})`;
+      this.log(`ha-mqtt: ${this.lastError}`);
+    });
     c.on('close', () => {
-      if (this.client === c) {
+      if (this.client === c && !this.stopping) {
+        this.log('ha-mqtt: connection closed; reconnecting (HA keeps the tracker unless this outlasts the Will delay)');
+        // Availability is re-asserted on reconnect; `sent` is kept: HA still
+        // has that state, and resending it would only risk a needless bump.
         for (const s of this.per.values()) { s.available = null; s.reason = 'disconnected'; }
       }
     });
-    this.log(`ha-mqtt: connecting to ${brokerLabel(this.cfg.url)}`);
+    this.log(`ha-mqtt: connecting to ${brokerLabel(this.cfg.url)} as ${this.clientId}`);
     this.tickTimer = setInterval(() => this.tick(), 30_000);
     this.tickTimer.unref?.();
   }
 
-  /** Graceful: say offline ourselves (the Will only fires on an unclean drop). */
+  /**
+   * Shutdown: drop the socket WITHOUT a DISCONNECT and without publishing
+   * `offline` ourselves. The broker holds the delayed Will; a restart that is
+   * back within WILL_DELAY_SEC cancels it, and Casa really gone fires it.
+   * (A clean DISCONNECT would discard the Will and leave `online` retained
+   * for ever; publishing `offline` here was the 11 s blip on every deploy.)
+   */
   async stop(): Promise<void> {
     this.stopping = true;
     if (this.tickTimer) clearInterval(this.tickTimer);
@@ -266,11 +376,7 @@ export class HaMqttPublisher {
     if (!c) return;
     await new Promise<void>((resolve) => {
       const done = () => resolve();
-      if (c.connected) {
-        c.publish(STATUS_TOPIC, 'offline', { qos: 1, retain: true }, () => c.end(false, {}, done));
-      } else {
-        c.end(true, {}, done);
-      }
+      c.end(true, {}, done);
       setTimeout(done, 2000).unref?.();
     });
   }
@@ -296,10 +402,22 @@ export class HaMqttPublisher {
   private onConnect(): void {
     this.lastConnectMs = this.now();
     this.lastError = null;
-    this.log(`ha-mqtt: connected to ${brokerLabel(this.cfg.url)}`);
+    this.log(`ha-mqtt: connected to ${brokerLabel(this.cfg.url)} as ${this.clientId}`);
+    // Online FIRST, before anything else: availability_mode all needs it.
     this.send(STATUS_TOPIC, 'online', 1, true);
     this.client?.subscribe(`${this.cfg.discoveryPrefix}/status`, { qos: 1 });
-    this.publishAll();
+    if (!this.discoverySent) this.sendDiscovery();
+    // Not publishAll(): HA kept our state through a reconnect. Re-judge
+    // everyone; only what differs from what was sent goes out (rule 8).
+    for (const p of this.people()) this.publishPerson(p.key);
+  }
+
+  private sendDiscovery(): void {
+    for (const p of this.people()) {
+      this.send(`${this.cfg.discoveryPrefix}/device_tracker/casa_${topicKey(p.key)}/config`,
+        JSON.stringify(discoveryConfig(p)), 1, true);
+    }
+    this.discoverySent = true;
   }
 
   private onMessage(topic: string, payload: Buffer): void {
@@ -310,16 +428,19 @@ export class HaMqttPublisher {
     }
   }
 
-  /** Discovery for everyone, then each person's current truth, forced. */
+  /**
+   * HA's birth: it lost every MQTT entity's state. Discovery for everyone,
+   * then each person's current truth, forced.
+   */
   publishAll(): void {
     if (!this.client?.connected) return;
     this.send(STATUS_TOPIC, 'online', 1, true);
+    this.sendDiscovery();
     for (const p of this.people()) {
-      this.send(`${this.cfg.discoveryPrefix}/device_tracker/casa_${topicKey(p.key)}/config`,
-        JSON.stringify(discoveryConfig(p)), 1, true);
       const s = this.pub(p.key);
       s.available = null; // force the availability write
       s.lastFixTs = null; // and the state
+      s.sent = null;
       this.publishPerson(p.key);
     }
   }
@@ -357,11 +478,13 @@ export class HaMqttPublisher {
   /** Why this person is or is not shown right now. */
   judge(key: string): { reason: Reason; presence: Presence | null } {
     if (this.src.pauseOf(key)) return { reason: 'paused', presence: null };
-    const pr = this.src.presence(key);
-    if (!pr) return { reason: 'no_fix', presence: null };
+    // Casa's own collector ONLY (rule 6): never HA's fix, not even as a fallback.
+    const pr = this.src.presence(key, CASA_SOURCE);
+    if (!pr || pr.source !== CASA_SOURCE) return { reason: 'no_fix', presence: null };
     const now = this.now();
-    const contact = this.src.lastContact(key) ?? pr.fix_ts;
-    if (now - contact > this.cfg.staleSec * 1000 || pr.gap) return { reason: 'stale', presence: null };
+    const contact = Math.max(this.src.lastContact(key) ?? pr.fix_ts, pr.fix_ts);
+    const fuse = (pr.held ? this.cfg.heldSec : this.cfg.staleSec) * 1000;
+    if (now - contact > fuse || pr.gap) return { reason: 'stale', presence: null };
     if (pr.fix_ts < this.pub(key).freshAfter) return { reason: 'awaiting_fresh_fix', presence: null };
     return { reason: 'ok', presence: pr };
   }
@@ -383,16 +506,22 @@ export class HaMqttPublisher {
         if (reason !== 'no_fix') this.log(`ha-mqtt: ${key} unavailable (${reason})`);
       }
       s.lastFixTs = null;
+      s.sent = null; // HA's entity is unavailable: what it showed no longer counts
       return;
     }
     // State first, availability last: HA processes state while unavailable,
-    // so when the entity reappears it already shows the NEW fix.
-    if (s.lastFixTs !== presence.fix_ts || s.available !== true) {
-      this.send(`casa/person/${k}/attributes`, JSON.stringify(attributesOf(presence)), 0, false);
-      this.send(`casa/person/${k}/state`, presence.home ? 'home' : 'not_home', 0, false);
-      s.lastFixTs = presence.fix_ts;
+    // so when the entity reappears it already shows the NEW fix. Only what
+    // differs from what HA already has (rule 8).
+    const attrs = JSON.stringify(attributesOf(presence));
+    const state = presence.home ? 'home' : 'not_home';
+    const sig = `${state}\n${attrs}`;
+    if (s.sent !== sig) {
+      this.send(`casa/person/${k}/attributes`, attrs, 0, false);
+      this.send(`casa/person/${k}/state`, state, 0, false);
+      s.sent = sig;
       s.lastPublishMs = this.now();
     }
+    s.lastFixTs = presence.fix_ts;
     if (s.available !== true) {
       this.send(avail, 'online', 1, true);
       s.available = true;
