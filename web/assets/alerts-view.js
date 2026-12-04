@@ -8,7 +8,21 @@
  */
 const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
-export function alertsHtml(d, note = null) {
+/**
+ * `drives` is GET /api/v1/drive-summaries (or null while loading / an older
+ * server): the "push a summary after their drives" switch, which used to sit
+ * above the content on the History page (docs/map-review.md A11). It rides in
+ * each person's card here, beside the other pushes about them.
+ */
+function driveRow(drives, p) {
+  if (!drives) return '';
+  if (drives.error) return `<p class="usrc uerr">Drive summaries: could not load your setting (${esc(drives.error)}).</p>`;
+  const row = (drives.people || []).find((x) => x.key === p.key);
+  if (!row) return '';
+  return `<div class="pa-row sa-row"><label class="pa-tog"><input type="checkbox" data-dsum="${esc(p.key)}"${row.on ? ' checked' : ''}><span>Drive summaries</span></label><s class="pa-sub">distance, time, top speed after each drive</s></div>`;
+}
+
+export function alertsHtml(d, note = null, drives = null) {
   const head = `<div class="chead"><button class="back" data-back type="button" aria-label="Back"><svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2"/></svg></button>
     <span class="chead-t"><b>Place alerts</b><s>A notification when someone arrives at or leaves a saved place</s></span></div>`;
   if (!d) return head + '<p class="empty">loading…</p>';
@@ -27,6 +41,7 @@ export function alertsHtml(d, note = null) {
       const box = (kind, label) => `<label class="pa-tog"><input type="checkbox" data-palert="${esc(p.key)}" data-place="${esc(q.id)}" data-kind="${kind}"${pr[kind] ? ' checked' : ''}><span>${label}</span></label>`;
       return `<div class="pa-row"><span class="pa-name">${esc(q.name)}</span>${box('arrive', 'Arrives')}${box('leave', 'Leaves')}</div>`;
     }).join('') : '<p class="usrc">No saved places yet. Add one on the Map.</p>'}
+    ${driveRow(drives, p)}
   </section>`;
   const q = d.quiet;
   return `${head}

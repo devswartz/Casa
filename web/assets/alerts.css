@@ -26,3 +26,4 @@
   .palerts .pa-row{padding:4px 12px;gap:6px}
   .palerts .pa-tog{gap:6px;padding:0 2px}
 }
+.palerts .pa-sub{flex:1 1 auto;min-width:0;text-align:right;text-decoration:none;font-size:12px;opacity:.65}
