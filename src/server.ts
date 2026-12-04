@@ -28,6 +28,8 @@ import { parseRecipients } from './maint-kinds.js';
 import { registerPlaceAlertRoutes } from './place-alerts-routes.js';
 import { Messages } from './messages.js';
 import { registerMessageRoutes } from './messages-routes.js';
+import { LiveActivities } from './live.js';
+import { registerLiveRoutes } from './live-routes.js';
 import { PersonAccents } from './person-accent.js';
 import { Avatars } from './avatars.js';
 import { ClaudeHub, ClaudeStore, authenticateRunner, claudeAvailableFor, parseRunners, parseWake } from './claude.js';
@@ -299,6 +301,7 @@ app.get('/api/v1/health', async (req, reply) => {
     place_alerts: placeAlerts.stats(),
     drive_summaries: driveSummaries.stats(),
     smart_alerts: smartAlerts.stats(),
+    live_activities: liveActivities.stats(),
     ha_notify: haNotify.stats(),
     maint: maint.stats(),
     fun: fun.stats(),
@@ -857,6 +860,24 @@ registerMessageRoutes(app, {
   surfaceAllowed: (role) => canSurface(policy, role, 'people').allow,
   logAllowed: (role) => canSurface(policy, role, 'audit').allow,
   nameOf: (key) => people.list().find((c) => c.key === key)?.name ?? null,
+  roleOf: (user) => users.find((u) => u.user === user)?.role ?? null,
+});
+/* Widgets/Siri glance and Live Activities (heading home, on my way): CasaHub
+   1.0.2. Same people-surface + visible_to rules as the Map. A device
+   credential reaches only the glance, token registration and on-my-way.
+   See src/live.ts, src/glance.ts, docs/ios-bundle.md. */
+const liveActivities = new LiveActivities({
+  dataDir: env.dataDir,
+  people,
+  viewers: () => users.map((u) => ({ user: u.user, role: u.role, surfaceAllowed: canSurface(policy, u.role, 'people').allow })),
+  push,
+  log: (m) => app.log.info(m),
+});
+registerLiveRoutes(app, {
+  live: liveActivities, people, audit,
+  surfaceAllowed: (role) => canSurface(policy, role, 'people').allow,
+  roleOf: (user) => users.find((u) => u.user === user)?.role ?? null,
+  tz: env.tz,
 });
 registerDriveSummaryRoutes(app, {
   drives: driveSummaries, people, audit,
@@ -971,6 +992,7 @@ people.onPause((person, paused, expired) => {
 // Judged on every stored point; the 30 s tick in start() completes a dwell
 // when the phone has gone quiet on arrival. Never throws into ingest().
 people.onChange((person) => { void driveSummaries.observe(person).catch((err) => app.log.error(`drive-summary: ${(err as Error).message}`)); });
+people.onChange((person) => { void liveActivities.observe(person).catch((err) => app.log.error(`live: ${(err as Error).message}`)); });
 people.onChange((person) => { void smartAlerts.observe(person).catch((err) => app.log.error(`smart-alerts: ${(err as Error).message}`)); });
 people.onChange((person) => { void placeAlerts.observe(person).catch((err) => app.log.error(`place-alerts: ${(err as Error).message}`)); });
 
@@ -1084,6 +1106,7 @@ const shutdown = async () => {
   placeAlerts.stop();
   driveSummaries.stop();
   smartAlerts.stop();
+  liveActivities.stop();
   fun.stop();
   await haMqtt.stop();
   maint.stop();
@@ -1110,6 +1133,7 @@ maint.start();
 placeAlerts.start();
 driveSummaries.start();
 smartAlerts.start();
+liveActivities.start();
 fun.start();
 if (env.placeAlerts !== 'live') app.log.warn(`place-alerts: mode is ${env.placeAlerts} (CASA_PLACE_ALERTS=${process.env.CASA_PLACE_ALERTS ?? ''}); nothing will be pushed`);
 await app.listen({ port: env.port, host: env.host });
