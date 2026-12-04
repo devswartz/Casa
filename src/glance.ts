@@ -88,6 +88,8 @@ export function glanceItem(x: PersonLive, opts: {
   const atPlace = !!x.place_id && !home && !x.gap && x.state !== 'unknown';
   const since = x.since_ms != null ? ` since ${clock(x.since_ms, now)}` : '';
   const asOf = x.stale && !x.held && x.last_ms != null ? ` · as of ${clock(x.last_ms, now)}` : '';
+  // Held at an unsaved stop (armed departure geofence): "resting since", not "out since" the last place.
+  const rest = x.held && x.held_by === 'departure' && x.rest_since_ms != null ? x.rest_since_ms : null;
   // A heading-home ETA is only ever offered on a FRESH reading.
   const eta = x.paused || x.stale ? null : opts.eta;
 
@@ -109,6 +111,9 @@ export function glanceItem(x: PersonLive, opts: {
   } else if (atPlace) {
     where = `at ${x.place_name ?? x.state}${since}`;
     wherePriv = `Out${since}`;
+  } else if (rest) {
+    where = `Here since ${clock(rest, now)}`;
+    wherePriv = `Out since ${clock(rest, now)}`;
   } else {
     where = wherePriv = `Out${since}`;
   }
@@ -122,7 +127,8 @@ export function glanceItem(x: PersonLive, opts: {
     const base = eta ? (eta.shared ? `${first} is on the way to ${eta.to}${eta.eta_min != null ? `, about ${eta.eta_min} minutes out` : ''}.` : `${first} is heading home${eta.eta_min != null ? `, about ${eta.eta_min} minutes away` : ''}.`)
       : home ? `${first} is home${since}.`
         : atPlace ? `${first} is at ${x.place_name ?? x.state}${since}.`
-          : `${first} is out${since}.`;
+          : rest ? `${first} has been here since ${clock(rest, now)}.`
+            : `${first} is out${since}.`;
     const stale = asOf ? ` That was as of ${clock(x.last_ms!, now)}.` : '';
     const bat = x.battery != null && Number.isFinite(x.battery) ? ` Battery ${Math.round(x.battery)} percent.` : '';
     sayWhere = base + stale + bat;

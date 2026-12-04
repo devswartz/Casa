@@ -248,3 +248,20 @@ pass, 0 fail, 1 skipped (the opt-in real-Mosquitto test).
 - **`server.ts` `someoneHome()`** uses `presence().held`. It now treats a
   departure-held person as known-not-home for up to 12 h instead of 60 min.
   That is the intended reading.
+
+## Follow-up: the Map no longer greys a held person (2026-12-04)
+
+Devon: Vida's picture was grey in the tracker while she sat at the unsaved stop.
+Cause: `People.one()` (the Map payload) computed `held` from the saved place
+only, so `stale` ran on the 45 min fuse. Now `one()` takes `held`/`held_by` from
+`presence()`, the same verdict HA publishing uses, and counts the 12 h limit
+from the last contact (`max(last fix, lastContact)`), as `judge()` does.
+`stale` therefore agrees with HA's `unavailable`. New fields: `held_by`,
+`rest_since_ms` (start of the unbroken run of resting fixes inside the armed
+circle). A held person is not a `gap` ("no data") either. The card reads
+"Here since 9:06 AM" with the age chip as the last update; the glance
+says "Here since …". Not held and silent (moving, exited, paused-then-
+resumed without a new arm, no arm) still greys after 45 min with "last seen".
+Unchanged on purpose: smart-alert/pet/live/together freshness (they use their
+own 45 min fuse on the last fix, so an alert never fires on a quiet phone's old
+position), and `someoneHome()` (already used `presence().held`).

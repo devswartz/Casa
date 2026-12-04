@@ -936,3 +936,83 @@ test('departure hold: a saved place still wins (held_by place), and the place ex
     assert.equal(p.held_by, 'place');
   } finally { r.done(); }
 });
+
+// ---- the Map payload agrees with the publisher (People.one): held = not greyed ----
+
+const oneAt = (r, t) => { r.at(t); return r.people.one('vida'); };
+
+test('map payload: Vida parked at an unsaved stop, armed → held, NOT stale at 15:32 (looks normal)', () => {
+  const r = vidaRig('map');
+  try {
+    const v = oneAt(r, AT_FLIP);
+    assert.equal(v.held, true);
+    assert.equal(v.held_by, 'departure');
+    assert.equal(v.stale, false, 'the 45 min fuse no longer greys a held person');
+    assert.equal(v.gap, false);
+    assert.equal(v.place_id, null, 'no made-up place');
+    assert.equal(v.rest_since_ms, T('14:01:10'), 'resting since the first fix of the unbroken run in the circle');
+    assert.equal(v.last_ms, T('14:06:11'), 'last fix time stays honest');
+    // Hours later, still inside the limit counted from last contact: no "no data" gap either.
+    const late = oneAt(r, CONTACT + 5 * 3600_000);
+    assert.equal(late.stale, false);
+    assert.equal(late.gap, false);
+    assert.equal(late.state, 'away');
+  } finally { r.done(); }
+});
+
+test('map payload: without the arm she is stale after the normal fuse (fail visibly)', () => {
+  const r = vidaRig('map-ctl', { armed: false });
+  try {
+    const v = oneAt(r, AT_FLIP);
+    assert.equal(v.held, false);
+    assert.equal(v.held_by, null);
+    assert.equal(v.rest_since_ms, null);
+    assert.equal(v.stale, true);
+    assert.equal(oneAt(r, T('14:06:11') + 40 * 60_000).stale, false, 'inside 45 min: fresh');
+  } finally { r.done(); }
+});
+
+test('map payload: the limit counts from last contact — contact+12h−1s held, +1s stale (same as HA)', () => {
+  const r = vidaRig('map-12h');
+  try {
+    assert.equal(oneAt(r, CONTACT + 12 * 3600_000 - 1000).stale, false);
+    assert.equal(oneAt(r, CONTACT + 12 * 3600_000 + 1000).stale, true);
+    // And it always agrees with the publisher's verdict.
+    for (const t of [AT_FLIP, CONTACT + 12 * 3600_000 - 1000, CONTACT + 12 * 3600_000 + 1000]) {
+      const one = oneAt(r, t);
+      assert.equal(one.stale, r.judge(r.people, t).reason === 'stale', `map and HA agree at ${new Date(t).toISOString()}`);
+    }
+  } finally { r.done(); }
+});
+
+test('map payload: a departure exit or movement ends the hold at once; paused stays paused', () => {
+  const r = vidaRig('map-exit');
+  try {
+    r.events(T('15:00:00'), [cev('z1', T('14:59:59'), 'edge', { reason: 'departure_exit' })]);
+    const v = oneAt(r, AT_FLIP);
+    assert.equal(v.held, false);
+    assert.equal(v.stale, true, 'moving/left and silent: grey after the normal fuse');
+  } finally { r.done(); }
+  const p = vidaRig('map-pause');
+  try {
+    p.at(T('14:50:00'));
+    p.people.pause('vida', null, 'vida');
+    const v = oneAt(p, AT_FLIP);
+    assert.equal(v.held, false);
+    assert.ok(v.paused);
+  } finally { p.done(); }
+});
+
+test('map payload: a saved place hold is unchanged (held_by place, no rest_since)', () => {
+  const r = vidaRig('map-place');
+  try {
+    r.at(T('14:09:00'));
+    r.people.upsertPlace({ name: 'Bend City', lat: SPOT.lat, lon: SPOT.lon, icon: 'pin' });
+    r.fix(T('14:10:00'), SPOT.lat, SPOT.lon, { accuracy: 8 });
+    const v = oneAt(r, T('15:32:00'));
+    assert.equal(v.held_by, 'place');
+    assert.equal(v.rest_since_ms, null);
+    assert.equal(v.stale, false);
+    assert.equal(oneAt(r, CONTACT + 12 * 3600_000 + 1000).stale, true);
+  } finally { r.done(); }
+});
