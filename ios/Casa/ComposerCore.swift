@@ -166,6 +166,44 @@ struct DictationInsert: Equatable {
 }
 
 /*
+ * Spotting that the recogniser started a NEW transcript inside one task.
+ *
+ * After a pause SFSpeechRecognizer often carries on in the same task but
+ * reports only the words since the pause: the "whole transcript so far" is
+ * now short and unrelated to the last one. Replacing the old words with it
+ * is the bug Devon hit ("if I pause and then start talking again, it will
+ * replace the original things I said"). When this says `true` the caller
+ * commits what is in the draft (re-anchors its DictationInsert after it)
+ * before applying the new transcript.
+ *
+ * Signal 1, when the engine gives it: the first segment's start time. In a
+ * continuing transcript it is fixed; after a restart it jumps forward.
+ * Signal 2, otherwise: the new text does not begin with the old text's first
+ * word and is shorter than the old text (a revision keeps growing; a restart
+ * drops back), so a late revision of the tail never splits a sentence.
+ */
+struct DictationTranscript: Equatable {
+    private var text = ""
+    private var start: TimeInterval?
+
+    /// Forget everything (a new attempt or a new dictation).
+    mutating func reset() { self = DictationTranscript() }
+
+    /// Feed one result; true when it begins a new transcript. Empty text is ignored.
+    mutating func restarted(_ new: String, start newStart: TimeInterval? = nil) -> Bool {
+        let words = new.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !words.isEmpty else { return false }
+        defer { text = words; start = newStart ?? start }
+        guard !text.isEmpty else { return false }
+        if let a = start, let b = newStart { return b > a + 0.75 }
+        func first(_ s: String) -> String { s.split(separator: " ").first.map { $0.lowercased() } ?? "" }
+        let (o, n) = (first(text), first(words))
+        let sameStart = n.hasPrefix(o) || o.hasPrefix(n)
+        return !sameStart && words.count < text.count
+    }
+}
+
+/*
  * What dictation does about a recognition attempt that has produced no words.
  * Pure, for tests; Dictation.swift asks it and carries out the answer.
  *

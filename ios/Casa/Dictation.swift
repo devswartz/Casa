@@ -35,8 +35,8 @@ final class Dictation: ObservableObject {
     struct Handlers {
         /// An attempt is listening; words from now on start a new transcript.
         var began: () -> Void
-        /// The whole transcript of the current attempt so far.
-        var text: (String) -> Void
+        /// The whole transcript of the current attempt so far, and when its first word began.
+        var text: (String, TimeInterval?) -> Void
         /// Called exactly once per start(): nil when it simply stopped, else
         /// the reason it could not work.
         var ended: (String?) -> Void
@@ -196,7 +196,8 @@ final class Dictation: ObservableObject {
     private func handle(_ a: Attempt, result: SFSpeechRecognitionResult?, error: Error?) {
         if let result {
             a.gotResult = true
-            handlers?.text(result.bestTranscription.formattedString)
+            handlers?.text(result.bestTranscription.formattedString,
+                           result.bestTranscription.segments.first?.timestamp)
             if result.isFinal { return finish() }
         }
         guard let error else { return }

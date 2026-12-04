@@ -274,6 +274,44 @@ final class ComposerTests: XCTestCase {
         XCTAssertEqual(m.text, "Note: buy milk and bread", "a stale run's start re-anchors nothing")
     }
 
+    /// The bug: pause, keep talking, and the recogniser (same task, no final)
+    /// reports only the new words. They must be appended, not replace the first.
+    func testPauseThenMoreSpeechInTheSameTaskKeepsTheEarlierWords() {
+        let m = openModel("")
+        let run = m.beginDictationInsert()
+        m.dictationListening(run: run)
+        m.dictated("Fix the", start: 0.4, run: run)
+        m.dictated("Fix the login bug", start: 0.4, run: run)
+        XCTAssertEqual(m.text, "Fix the login bug")
+        m.dictated("Then", start: 6.2, run: run)
+        XCTAssertEqual(m.text, "Fix the login bug Then")
+        m.dictated("Then deploy it", start: 6.2, run: run)
+        XCTAssertEqual(m.text, "Fix the login bug Then deploy it")
+        m.dictated("Another", run: run)
+        XCTAssertEqual(m.text, "Fix the login bug Then deploy it Another", "no timestamps: the text signal still sees it")
+    }
+
+    func testARevisionOfTheTailIsNotARestart() {
+        let m = openModel("")
+        let run = m.beginDictationInsert()
+        m.dictated("recognize speech", start: 0.3, run: run)
+        m.dictated("wreck a nice beach", start: 0.3, run: run)
+        XCTAssertEqual(m.text, "wreck a nice beach")
+        m.dictated("Recognize speech today", run: run)
+        XCTAssertEqual(m.text, "Recognize speech today")
+    }
+
+    func testTranscriptRestartDetection() {
+        var t = DictationTranscript()
+        XCTAssertFalse(t.restarted("", start: nil))
+        XCTAssertFalse(t.restarted("hello there", start: 1))
+        XCTAssertFalse(t.restarted("hello there friend", start: 1.1))
+        XCTAssertTrue(t.restarted("so", start: 5))
+        XCTAssertFalse(t.restarted("so then", start: 5))
+        t.reset()
+        XCTAssertFalse(t.restarted("so", start: 9), "the first result of a fresh attempt is never a restart")
+    }
+
     func testAFailureShowsOneLine() {
         let m = openModel("")
         let run = m.beginDictationInsert()

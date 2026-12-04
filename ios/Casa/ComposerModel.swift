@@ -55,6 +55,7 @@ final class ComposerModel: ObservableObject {
     private let defaults: UserDefaults
     private var imagesByKey: [String: [ComposerImage]] = [:]
     private var insert: DictationInsert?
+    private var transcript = DictationTranscript()
     /// Which mic dictation the transcripts belong to. Bumped when one is
     /// abandoned (hands on the text, another chat, a send), so a late result
     /// from it lands nowhere. A tap on stop does NOT bump it: the final
@@ -178,13 +179,14 @@ final class ComposerModel: ObservableObject {
         let run = beginDictationInsert()
         dictation.start(.init(
             began: { [weak self] in self?.dictationListening(run: run) },
-            text: { [weak self] transcript in self?.dictated(transcript, run: run) },
+            text: { [weak self] transcript, start in self?.dictated(transcript, start: start, run: run) },
             ended: { [weak self] problem in self?.dictationEnded(problem, run: run) }))
     }
 
     /// Fixes where this dictation's words go: at the cursor, as of now.
     func beginDictationInsert() -> Int {
         dictationRun += 1
+        transcript.reset()
         insert = DictationInsert(text: text, cursor: cursor)
         return dictationRun
     }
@@ -195,13 +197,20 @@ final class ComposerModel: ObservableObject {
     /// rather than replacing them.
     func dictationListening(run: Int) {
         guard run == dictationRun, insert != nil else { return }
+        transcript.reset()
         insert = DictationInsert(text: text, cursor: cursor)
     }
 
     /// One (partial or final) transcript, the whole of it so far.
-    func dictated(_ transcript: String, run: Int) {
-        guard run == dictationRun, let insert else { return }
-        let (t, c) = insert.apply(transcript)
+    /// After a pause the recogniser may start over inside the same task; the
+    /// words already placed are then committed, not replaced.
+    func dictated(_ words: String, start: TimeInterval? = nil, run: Int) {
+        guard run == dictationRun, var insert else { return }
+        if transcript.restarted(words, start: start) {
+            insert = DictationInsert(text: text, cursor: cursor)
+            self.insert = insert
+        }
+        let (t, c) = insert.apply(words)
         setText(t, cursor: c)
         saveDraft()
     }
