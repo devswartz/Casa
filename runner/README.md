@@ -164,6 +164,15 @@ it and the runner (`0xC000013A`, with no `[runner] stopping` line: Work PC
 with no window, and never hands it to Windows Terminal. A PC registered before
 this change needs `install-task.ps1` run again.
 
+**Stopping the task stops the runner.** `Stop-ScheduledTask` ends only that
+conhost; on its own the supervisor and node lived on, on the old code (Work PC
+2026-12-04). So the supervisor watches the conhost it started under (every
+5 s, pid and start time) and, once it is gone, stops its node and exits:
+`supervisor: its console host (conhost pid N) ended: the task was stopped`.
+`Stop-ScheduledTask` then `Start-ScheduledTask` is a clean restart again (allow
+5 s between them). Unless the task is disabled, the 5-minute trigger starts it
+again.
+
 **Nothing changes on a PC until Devon re-runs the installer on it** (homepc and
 the Work PC), as himself, not elevated:
 
@@ -462,9 +471,22 @@ git in `src/worktree.mjs`).
 
 ## Several accounts (feature `accounts1`)
 
-A machine may hold a subscription token for more than one account. Managers
-and phone sessions always run on the runner's DEFAULT account; each new
-**worker** is routed by `src/accounts.mjs`:
+A machine may hold a subscription token for more than one account. Every
+NEW session (phone session, manager or worker) is routed by
+`src/accounts.mjs`, and then it is **sticky** (Devon, 2026-12-04):
+
+- It stays on its account at every later launch (resume, a message after it
+  closed idle, a runner restart: remembered in `accounts-state.json`), because
+  a move re-reads its whole context uncached.
+- It moves only when that account is **at its limit** (a refused window that
+  has not reset, or excluded) and another has room: once, straight away. A
+  session whose turn hit the limit carries on on the other account within
+  seconds ("continuing on personal now"); a live process idle on a limited
+  account is replaced at the next message. The note "Continuing on the X
+  account (was Y)" rides its stream, and casa moves the row's account.
+- When every account is at its limit it waits for the first reset.
+
+The routing rule for a new session:
 
 - **Auto** (the default), Devon's rule of 2026-12-02: use a window up
   right before it resets, not a day in advance.
@@ -538,7 +560,9 @@ rejected `rate_limit_event` (`resetsAt`).
   the session is still wanted (not archived/retired, not a stopped, rotated or
   finished worker, not already running again) and that its account's own
   readings show no window still at its limit (else it moves to that reset).
-  Accounts are never switched.
+  When another account has room it does not wait for the reset at all: it is
+  due within seconds and resumes there (see "Several accounts"), with a
+  message saying it now runs on another subscription.
 - No reset time with the limit: shown as "reset time unknown"; never guessed,
   never scheduled. More than `autoResumeCap` (default 3) auto-resumes in 24 h:
   shown as capped, not scheduled. A resume that hits the limit again is

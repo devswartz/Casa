@@ -23,7 +23,7 @@ import { AccountBook } from './accounts.mjs';
 import { overageOf, windowsOf } from './normalize.mjs';
 import { EXIT_UPDATED, UpdateRefused } from './update.mjs';
 import { sendWake } from './wake.mjs';
-import { AutoResume, CONTINUE_TEXT } from './autoresume.mjs';
+import { AutoResume, CONTINUE_TEXT, SWITCH_TEXT } from './autoresume.mjs';
 
 /**
  * Feature flags this runner speaks beyond protocol v1 (sent in hello).
@@ -170,6 +170,7 @@ export class Runner {
       emit: (sid, e) => this.emitFor(sid)(e),
       check: (e) => this.resumeCheck(e),
       resume: (e) => this.resumeNow(e),
+      elsewhere: (e) => this.switchTarget(e.account ?? this.c.account),
       log: this.log,
     });
     o.link.on('frame', (f) => { if (f.type === 'req') this.onRequest(f); else if (f.type === 'project_msg_result') this.team?.projectResult(f); });
@@ -184,7 +185,7 @@ export class Runner {
     return new Team({
       sdk: this.o.sdk, z: this.o.z,
       wt: this.o.worktrees ?? new Worktrees({ root, env: gitEnv(this.o.parentEnv) }),
-      launch: (node, content, { resume }) => this.launch(node, content, resume),
+      launch: (node, content, { resume, account }) => this.launch(node, content, resume, account),
       live: (sid) => this.live(sid),
       sendDurable: (f) => this.o.link.sendDurable(f),
       emit: (sid, e) => this.emitFor(sid)(e),
@@ -211,8 +212,8 @@ export class Runner {
    * tools are read-only, so it never needs a prompt), a worker in bypassPermissions. Either way it is an
    * ordinary RunnerSession: the same env builder, the same two gates.
    */
-  launch(node, content, resume) {
-    const prev = this.live(node.sid);
+  launch(node, content, resume, fixed) {
+    const prev = this.reusable(node.sid);
     if (prev) { prev.push(content); return prev; }
     // Updating: a WORKER refuses (its caller is a manager's tool, which reports
     // runner_updating). A MANAGER's start comes from a timer or a turn end
@@ -220,7 +221,7 @@ export class Runner {
     // message; it is held instead and delivered after the restart.
     if (this.updating && !node.parent) return this.hold(node, content, resume);
     const mode = node.role === 'manager' ? MANAGER_MODE : node.parent ? 'bypassPermissions' : (MODES.includes(node.mode) ? node.mode : this.fallbackMode());
-    const s = this.newSession({ sid: node.sid, cwd: node.cwd, mode, model: node.model, title: resume ? undefined : node.title ?? undefined, resume, account: node.account ?? undefined });
+    const s = this.newSession({ sid: node.sid, cwd: node.cwd, mode, model: node.model, title: resume ? undefined : node.title ?? undefined, resume, account: node.account ?? undefined, fixed });
     s.push(content);
     return s;
   }
@@ -335,13 +336,22 @@ export class Runner {
     };
   }
 
-  newSession({ sid, cwd, mode, model, title, resume, extras, account }) {
+  newSession({ sid, cwd, mode, model, title, resume, extras, account, fixed }) {
     // An update swaps node_modules (and, on Windows, a live claude.exe would lock it).
     if (this.updating) throw new UpdatingError();
-    const acct = account && this.book.names.includes(account) ? account : this.c.account;
-    // A worker resumed after its account left this machine's config runs on
-    // the default — said on its stream, not done quietly.
-    if (account && acct !== account) this.emitFor(sid)({ k: 'note', level: 'warn', text: `Account ${account} is no longer configured on this machine; this session now runs on ${acct}.` });
+    // The account (accountFor: sticky, moves only off an account at its
+    // limit), unless the caller just chose it (a new worker, with a reason).
+    const before = this.book.sessionAccount(sid) ?? account ?? null;
+    const pick = fixed && this.book.names.includes(fixed) ? { account: fixed, reason: null } : this.accountFor(before);
+    const acct = pick.account;
+    if (before && !this.book.names.includes(before)) {
+      this.emitFor(sid)({ k: 'note', level: 'warn', text: `Account ${before} is no longer configured on this machine; this session now runs on ${acct}.` });
+    } else if (resume && before && before !== acct) {
+      this.emitFor(sid)({ k: 'note', text: `Continuing on the ${acct} account (was ${before})${pick.reason ? `: ${pick.reason}` : ''}.` });
+      this.log(`session ${String(sid).slice(0, 8)} moves from ${before} to ${acct}`);
+    }
+    this.book.setSessionAccount(sid, acct);
+    this.team?.setAccount?.(sid, acct, pick.reason);
     const s = new RunnerSession({
       sid, cwd, mode, model, title, resume,
       extras: extras ?? this.team?.extrasFor(sid) ?? null,
@@ -362,11 +372,61 @@ export class Runner {
     this.noteBusy();   // 'starting' is set without a status event
     this.o.onSession?.(sid);
     s.start(null).finally(() => {
-      if (this.sessions.get(sid) === s) this.sessions.delete(sid);
+      // A process replaced by a relaunch on another account (reusable) is not
+      // the session ending: the new one carries on under the same sid.
+      const current = this.sessions.get(sid) === s;
+      if (current) this.sessions.delete(sid);
       this.noteBusy();
-      this.team?.sessionEnded(sid, s.status);
+      if (current) this.team?.sessionEnded(sid, s.status);
     });
     return s;
+  }
+
+  /**
+   * The account a process launched now runs on: { account, reason }.
+   * STICKY (Devon, 2026-12-04: "I don't want constant switching"): a session
+   * that already ran on an account stays on it, because a move re-reads its
+   * whole context uncached. It moves only when that account is at its limit
+   * (or excluded) and another has room. A session with no account yet picks
+   * by the router's rule (src/accounts.mjs). With one account, or a casa that
+   * does not know accounts1 (it would file the session under the default), it
+   * stays on `prev` (else the default). When no account can take it, it stays
+   * on `prev` too: the turn then meets its limit visibly.
+   */
+  accountFor(prev) {
+    const known = prev && this.book.names.includes(prev) ? prev : null;
+    const fallback = known ?? this.c.account;
+    if (this.book.names.length < 2 || !this.casaFeatures.includes('accounts1')) return { account: fallback, reason: null };
+    if (known && !this.book.atLimit(known)) return { account: known, reason: null };
+    this.book.freshenStale();
+    try {
+      const p = this.book.pickNow();
+      if (known && this.book.atLimit(p.account)) return { account: known, reason: null };
+      return p;
+    } catch (e) { return { account: fallback, reason: `stays on ${fallback}: ${e.message}` }; }
+  }
+
+  /** Another account to carry a session on `acct` on, if `acct` is at its limit and one has room; else null. */
+  switchTarget(acct) {
+    if (!this.book.atLimit(acct)) return null;
+    const next = this.accountFor(acct).account;
+    return next !== acct && !this.book.atLimit(next) ? next : null;
+  }
+
+  /**
+   * The live process for `sid` to push into, or null to launch a new one.
+   * A process sitting between turns on an account at its limit is shut down
+   * when another account has room, so the relaunch carries the conversation
+   * on there instead of hitting the same limit (Devon, 2026-12-04).
+   */
+  reusable(sid) {
+    const s = this.live(sid);
+    if (!s || MID_TURN.includes(s.status)) return s;
+    const to = this.switchTarget(s.o.account ?? this.c.account);
+    if (!to) return s;
+    this.log(`session ${String(sid).slice(0, 8)}: ${s.o.account ?? this.c.account} is at its limit; relaunching on ${to}`);
+    s.shutdown();
+    return null;
   }
 
   /**
@@ -402,6 +462,7 @@ export class Runner {
   /** A turn ended on the usage limit: schedule its resume (src/autoresume.mjs). */
   onLimited(sid, s, l) {
     if (s.faulted) return;
+    this.book.noteLimit(s.o.account ?? this.c.account, l ?? {});
     this.resumer.limited(sid, l, {
       cwd: s.o.cwd, mode: s.mode, model: s.model, account: s.o.account ?? this.c.account,
       bare: this.bare.has(sid), team: !!this.team?.get(sid),
@@ -412,7 +473,9 @@ export class Runner {
    * Is a due resume still wanted, and does its account have room? Never for
    * a session Devon archived/stopped or a worker that finished; never while
    * its account's own readings say a window is still at its limit (then it
-   * moves to that window's reset). Accounts are never switched.
+   * moves to that window's reset). The account checked is the one the
+   * resume will run on: its live process's, else the one a launch picks now,
+   * so a session limited on one account resumes on another with room.
    */
   async resumeCheck(e) {
     if (this.updating || this.draining) return { wait: 'the runner is updating' };
@@ -424,33 +487,43 @@ export class Runner {
     const s = this.live(e.sid);
     if (s?.faulted) return { skip: 'it faulted' };
     if (s && MID_TURN.includes(s.status)) return { skip: 'it is already running again' };
-    const f = this.book.activeFault(e.account);
-    if (f) return f.until ? { later: f.until, why: `its account ${e.account} is excluded until then: ${f.detail}` } : { skip: `its account ${e.account} is excluded: ${f.detail}` };
+    const acct = s ? (this.switchTarget(s.o.account ?? this.c.account) ?? s.o.account ?? this.c.account) : this.accountFor(e.account).account;
+    const f = this.book.activeFault(acct);
+    if (f) return f.until ? { later: f.until, why: `its account ${acct} is excluded until then: ${f.detail}` } : { skip: `its account ${acct} is excluded: ${f.detail}` };
     const now = this.o.now?.() ?? Date.now();
-    const w = this.book.usage.get(e.account)?.windows ?? {};
+    const w = this.book.usage.get(acct)?.windows ?? {};
     const full = Object.entries(w).filter(([, x]) => x && Number.isFinite(x.resetsAt) && x.resetsAt * 1000 > now && (x.status === 'rejected' || x.utilization >= 1));
     if (full.length) {
       const [k, x] = full.reduce((a, b) => (b[1].resetsAt > a[1].resetsAt ? b : a));
-      return { later: x.resetsAt * 1000, why: `${e.account}'s ${k.replace('_', '-')} window is still at its limit; moved to its reset` };
+      // Every account is at its limit: try again when the FIRST of them resets.
+      const others = this.book.names.length > 1 && this.casaFeatures.includes('accounts1')
+        ? this.book.names.filter((n) => n !== acct).map((n) => ({ n, l: this.book.limitOf(n) })).filter((o) => o.l && o.l.resetsAt < x.resetsAt * 1000)
+        : [];
+      if (others.length) {
+        const o = others.reduce((a, b) => (b.l.resetsAt < a.l.resetsAt ? b : a));
+        return { later: o.l.resetsAt, why: `every account is at its limit; ${o.n} resets first` };
+      }
+      return { later: x.resetsAt * 1000, why: `${acct}'s ${k.replace('_', '-')} window is still at its limit; moved to its reset` };
     }
     return { go: true };
   }
 
   /** Send the "carry on" message: into the live process, through the team for a node, or by resuming the transcript. */
   resumeNow(e) {
-    const content = [{ type: 'text', text: CONTINUE_TEXT }];
+    const text = e.switchTo ? SWITCH_TEXT : CONTINUE_TEXT;
+    const content = [{ type: 'text', text }];
     const n = this.team?.get(e.sid);
-    this.emitFor(e.sid)({ k: 'user', text: CONTINUE_TEXT, by: 'autoresume' });
+    this.emitFor(e.sid)({ k: 'user', text, by: 'autoresume' });
     if (n) {
       // A worker the last runner process left 'lost' is working again.
       if (n.parent && n.state === 'lost') this.team.setState(n, 'working', null);
       this.launch(n, content, true);
       return;
     }
-    const s = this.live(e.sid);
+    const s = this.reusable(e.sid);
     if (s) { s.push(content); return; }
     const mode = MODES.includes(e.mode) ? e.mode : this.fallbackMode();
-    this.newSession({ sid: e.sid, cwd: e.cwd, mode, model: e.model ?? undefined, resume: true, extras: e.bare ? WRITER_EXTRAS : undefined }).push(content);
+    this.newSession({ sid: e.sid, cwd: e.cwd, mode, model: e.model ?? undefined, resume: true, account: e.account ?? undefined, extras: e.bare ? WRITER_EXTRAS : undefined }).push(content);
   }
 
   /** Every account's state to casa (only one that understands it). */
@@ -598,7 +671,7 @@ export class Runner {
         this.refuseWorker(a.sid, 'a message from casa');
         this.resumer.clear(a.sid, fromDevon(a) ? 'Devon wrote to it' : 'casa sent it a message', fromDevon(a) ? 'devon' : 'casa');
         const t = this.teamArg(a);
-        let s = this.live(a.sid);
+        let s = this.reusable(a.sid);
         const resumed = !s;
         // Mid-turn, the model only sees this at its next tool result.
         const busy = !!s && !s.closed && ['running', 'starting', 'waiting'].includes(s.status);

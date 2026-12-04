@@ -539,6 +539,15 @@ export class Team {
     this.setState(n, 'working', pausedDetail(s));
   }
 
+  /** The account `sid`'s new process runs on (the runner picks it at every launch). */
+  setAccount(sid, account, reason = null) {
+    const n = this.get(sid);
+    if (!n || n.account === account) return;
+    n.account = account;
+    if (reason) n.accountReason = clipText(reason, 300);
+    this.save();
+  }
+
   /** A session ended (closed, error, fault). */
   sessionEnded(sid, status) {
     const n = this.get(sid);
@@ -878,7 +887,7 @@ export class Team {
     timer.unref?.();
     this.timers.set(sid, timer);
     try {
-      this.o.launch(n, [{ type: 'text', text: task }], { resume: false });
+      this.o.launch(n, [{ type: 'text', text: task }], { resume: false, account: n.account });
     } catch (e) {
       this.setState(n, 'failed', `did not start: ${e.message}`);
       throw new Error(`the worker did not start: ${e.message}`);

@@ -30,6 +30,13 @@
     beating while node runs. At start the supervisor logs the last stamp of the
     supervisor before it and the task's last result (0xC000013A = killed from
     outside), which pins the time of death to within a minute.
+  * Stopping the task stops the runner. The task runs this script inside
+    `conhost.exe --headless` (install-task.ps1), and Stop-ScheduledTask ends
+    only that conhost: this powershell and node lived on, on the old code
+    (Work PC, 2026-12-04). So the heartbeat runspace also watches the conhost
+    it was started under, every 5 s; when it is gone, the supervisor stops
+    node and exits. The task's 5-minute trigger starts it again unless the
+    task is disabled, as before.
 
   Logs: runner.log, rotated at -MaxLogMB into runner.log.1 ... runner.log.N.
 #>
@@ -128,6 +135,16 @@ try {
   $ti = Get-ScheduledTaskInfo -TaskName 'casa-runner-supervisor' -ErrorAction Stop
   Write-Log ("supervisor: task info: last run {0:yyyy-MM-ddTHH:mm:ss}, last result 0x{1:X8} (0xC000013A = killed from outside; 0x41301 = a run in progress), next run {2:yyyy-MM-ddTHH:mm:ss}" -f $ti.LastRunTime, [uint32]$ti.LastTaskResult, $ti.NextRunTime)
 } catch { Write-Log ("supervisor: task info unavailable: {0}" -f $_.Exception.Message) }
+# The console host the task started this under (see "Stopping the task" above):
+# its pid and start time (a reused pid is not mistaken for it). Only a conhost
+# parent is watched; run by hand from a shell, nothing is.
+$hostPid = 0; $hostStart = $null
+try {
+  $parent = (Get-CimInstance Win32_Process -Filter "ProcessId = $PID" -ErrorAction Stop).ParentProcessId
+  $hp = Get-Process -Id $parent -ErrorAction Stop
+  if ($hp.ProcessName -eq 'conhost') { $hostPid = $hp.Id; $hostStart = $hp.StartTime }
+} catch { }
+Write-Log ("supervisor: console host {0}" -f $(if ($hostPid) { "conhost pid $hostPid (stopping the task ends it, and then this supervisor)" } else { 'not conhost: not watched' }))
 # Heartbeat from its own runspace: the main thread is blocked on node's output.
 # Plain file appends, no shared state; dies with this process.
 $script:hbPs = $null
@@ -135,14 +152,31 @@ try {
   $rs = [runspacefactory]::CreateRunspace(); $rs.Open()
   $script:hbPs = [powershell]::Create(); $script:hbPs.Runspace = $rs
   [void]$script:hbPs.AddScript({
-    param($Log, $Stamp, $Sec, $SupPid)
+    param($Log, $Stamp, $Sec, $SupPid, $HostPid, $HostStart)
+    $next = [datetime]::MinValue
     while ($true) {
-      $now = Get-Date -Format 'yyyy-MM-ddTHH:mm:ss.fffzzz'
-      try { Add-Content -LiteralPath $Log -Value ('{0} supervisor: heartbeat (pid {1})' -f $now, $SupPid) -Encoding UTF8 } catch { }
-      try { Set-Content -LiteralPath $Stamp -Value $now -Encoding UTF8 } catch { }
-      Start-Sleep -Seconds $Sec
+      if ($HostPid) {
+        $alive = $false
+        try { $h = Get-Process -Id $HostPid -ErrorAction Stop; $alive = ($h.StartTime -eq $HostStart) } catch { }
+        if (-not $alive) {
+          $now = Get-Date -Format 'yyyy-MM-ddTHH:mm:ss.fffzzz'
+          try { Add-Content -LiteralPath $Log -Value ('{0} supervisor: its console host (conhost pid {1}) ended: the task was stopped. Stopping the runner and exiting.' -f $now, $HostPid) -Encoding UTF8 } catch { }
+          Get-CimInstance Win32_Process -Filter "Name = 'node.exe'" -ErrorAction SilentlyContinue |
+            Where-Object { $_.ParentProcessId -eq $SupPid -and $_.CommandLine -match 'main\.mjs' } |
+            ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+          Stop-Process -Id $SupPid -Force
+          return
+        }
+      }
+      if ((Get-Date) -ge $next) {
+        $now = Get-Date -Format 'yyyy-MM-ddTHH:mm:ss.fffzzz'
+        try { Add-Content -LiteralPath $Log -Value ('{0} supervisor: heartbeat (pid {1})' -f $now, $SupPid) -Encoding UTF8 } catch { }
+        try { Set-Content -LiteralPath $Stamp -Value $now -Encoding UTF8 } catch { }
+        $next = (Get-Date).AddSeconds($Sec)
+      }
+      Start-Sleep -Seconds 5
     }
-  }).AddArgument($Log).AddArgument($HeartbeatFile).AddArgument($HeartbeatSec).AddArgument($PID)
+  }).AddArgument($Log).AddArgument($HeartbeatFile).AddArgument($HeartbeatSec).AddArgument($PID).AddArgument($hostPid).AddArgument($hostStart)
   [void]$script:hbPs.BeginInvoke()
 } catch { Write-Log ("supervisor: heartbeat could not start: {0}" -f $_.Exception.Message) }
 Stop-OldRunners
