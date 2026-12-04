@@ -3558,7 +3558,7 @@ async function renderHandoffDoc(hid) {
 const ALERTS = { data: null, note: null };
 async function renderAlerts() {
   const el = $('view-alerts');
-  const paint = () => { el.innerHTML = alertsHtml(ALERTS.data, ALERTS.note); };
+  const paint = () => { el.innerHTML = alertsHtml(ALERTS.data, ALERTS.note, ALERTS.drives); };
   const send = async (path, method, body) => {
     const r = await api(path, { method, body: body === undefined ? undefined : JSON.stringify(body) });
     const d = await r.json().catch(() => ({}));
@@ -3585,6 +3585,13 @@ async function renderAlerts() {
     }
   };
   el.onchange = async (ev) => {
+    const ds = ev.target.closest('input[data-dsum]');
+    if (ds) {
+      const d = await send('/api/v1/drive-summaries', 'PUT', { person: ds.dataset.dsum, on: ds.checked });
+      if (d) ALERTS.drives = d;
+      paint();
+      return;
+    }
     const box = ev.target.closest('input[data-palert]');
     if (!box) return;
     const row = box.closest('.pa-row');
@@ -3601,7 +3608,9 @@ async function renderAlerts() {
     if (d) { ALERTS.data = d; ALERTS.note = { ok: true, text: 'Quiet hours saved.' }; paint(); }
   };
   paint();
-  try { ALERTS.data = await apiJson('/api/v1/place-alerts'); } catch (err) { ALERTS.data = { error: err.message }; }
+  const [pa, ds] = await Promise.allSettled([apiJson('/api/v1/place-alerts'), apiJson('/api/v1/drive-summaries')]);
+  ALERTS.data = pa.status === 'fulfilled' ? pa.value : { error: pa.reason?.message || String(pa.reason) };
+  ALERTS.drives = ds.status === 'fulfilled' ? ds.value : { error: ds.reason?.message || String(ds.reason) };
   if (S.route === 'map/alerts') paint();
 }
 

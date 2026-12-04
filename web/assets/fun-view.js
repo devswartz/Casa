@@ -14,11 +14,17 @@ const num = (v) => (v === null || v === undefined || v === '' || !Number.isFinit
 /** ~15 mph, the server's DRIVE_MPS. */
 export const DRIVE_MPS = 6.7;
 
-/** The status to show: the automatic one while driving, else the person's own, else null. */
+/**
+ * The status to show: the person's own, else null.
+ *
+ * NEVER the automatic "🚗 Driving" one (docs/map-review.md §4.4, A4): the
+ * live speed chip ("38 mph") is the driving signal, on the pin's label and in
+ * the dock, and a bubble and a chip saying "Driving" beside it said the same
+ * thing twice more.
+ */
 export function shownStatus(p) {
   const f = p && p.fun;
   if (!f || p.paused && !f.status) return null;
-  if (f.auto && !p.paused) return f.auto;
   return f.status || null;
 }
 
@@ -188,7 +194,6 @@ export function funHtml(d, recap, note = null) {
       </form>
       <p class="usrc">Shown on your map marker and card to everyone who can see you on the map.</p></section>` : '';
   const me = p ? `<section class="ucard palerts"><h3><b>About me</b><s>what others see</s></h3>
-      ${tog('person', 'auto_drive', p.auto_drive, 'Show “🚗 Driving” while I drive', 'only while moving, never saved')}
       ${tog('person', 'streaks', p.streaks, 'Streaks on my card', 'gym days in a row, home by a time')}
       <label class="pa-row fun-tog"><span class="pa-name">Home-by time<s>for the home streak</s></span><input class="fun-time" type="time" data-fun-scope="person" data-fun-key="home_by" value="${esc(p.home_by)}" aria-label="Home-by time"></label>
       ${tog('person', 'hide_stats', p.hide_stats, 'Hide my stats', 'leave me out of every recap and streak')}</section>` : '';

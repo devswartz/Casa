@@ -140,7 +140,6 @@ export function peopleDayStart(iso) {
   const [y, m, d] = String(iso).split('-').map(Number);
   return new Date(y, (m || 1) - 1, d || 1).getTime();
 }
-const dayShift = (iso, by) => ymd(new Date(peopleDayStart(iso) + by * 86_400_000 + 43_200_000));
 
 export function peopleDayWord(iso) {
   const diff = Math.round((peopleDayStart(peopleToday()) - peopleDayStart(iso)) / 86_400_000);
@@ -936,6 +935,13 @@ const ATTRS = {
 };
 const LAYERS_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"
   stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M12 3 3 8l9 5 9-5-9-5Z"/><path d="m3 12.5 9 5 9-5"/><path d="m3 16.5 9 5 9-5"/></svg>`;
+/* The rail's two glyphs. Drawn here rather than added to the shared icon table:
+   a crosshair (recenter; never a magnifier, which means search) and three
+   lines (More). */
+const RECENTER_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"
+  stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="6.2"/><circle cx="12" cy="12" r="2" fill="currentColor" stroke="none"/><path d="M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3"/></svg>`;
+const MORE_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+  stroke-linecap="round" aria-hidden="true"><path d="M5 7h14M5 12h14M5 17h14"/></svg>`;
 function readBase() {
   try { return localStorage.getItem(BASE_KEY) === 'sat' ? 'sat' : 'map'; } catch { return 'map'; }
 }
@@ -944,22 +950,23 @@ function attrFor(b) { return esc(ATTRS[b]); }
 export function mapShellHtml() {
   return `<div id="map-stage" class="map-stage"></div>
     <div class="map-top">
-      <button class="people-mapbtn map-places-btn" data-map-places="1" type="button"
-        aria-label="Places">${svg('place')}</button>
       <button id="map-faultbar" class="map-faultbar" data-map-raise="1" type="button" hidden></button>
       <div id="map-follow" class="map-follow" hidden></div>
     </div>
     <div class="map-acts">
-      <button class="people-mapbtn" data-map-alerts="1" type="button"
-        aria-label="Place alerts">${svg('notifications')}</button>
-      <button class="people-mapbtn" data-map-fun="1" type="button"
-        aria-label="Fun: status, streaks and week in review">${svg('celebration')}</button>
-      <button class="people-mapbtn" data-map-history="1" type="button"
-        aria-label="History">${svg('replay')}</button>
-      <button id="map-layer" class="people-mapbtn" data-map-layer="1" type="button"
-        aria-label="Switch to satellite view" aria-pressed="false">${LAYERS_SVG}</button>
       <button class="people-mapbtn" data-map-fit="1" type="button"
-        aria-label="Show everyone">${svg('search')}</button>
+        aria-label="Recenter (tap again to show everyone)">${RECENTER_SVG}</button>
+      <button class="people-mapbtn" data-map-more="1" type="button"
+        aria-label="More: places, alerts, history, fun, map style" aria-expanded="false"
+        aria-controls="map-more">${MORE_SVG}</button>
+    </div>
+    <div id="map-more" class="map-more" role="menu" aria-label="More" hidden>
+      <button role="menuitem" data-map-places="1" type="button">${svg('place')}<b>Places</b></button>
+      <button role="menuitem" data-map-alerts="1" type="button">${svg('notifications')}<b>Alerts</b></button>
+      <button role="menuitem" data-map-history="1" type="button">${svg('replay')}<b>History</b></button>
+      <button role="menuitem" data-map-fun="1" type="button">${svg('celebration')}<b>Fun &amp; recap</b></button>
+      <button role="menuitem" id="map-layer" data-map-layer="1" type="button"
+        aria-label="Switch to satellite view" aria-pressed="false">${LAYERS_SVG}<b>Satellite</b><s>Map style</s></button>
     </div>
     <span class="people-attr" id="map-attr">${attrFor(readBase())}</span>
     <p class="people-mapnote" id="map-note" hidden></p>
@@ -968,30 +975,6 @@ export function mapShellHtml() {
       <div id="map-scroll" class="map-scroll"></div>
     </div>
     <div id="map-sheet" class="people-sheet" hidden></div>`;
-}
-
-/**
- * Prev, next, and today always one tap away — and any other day two taps
- * away, because the day's name IS the date picker.
- *
- * The native one, deliberately: a transparent `<input type="date">` laid over
- * the label, so the phone opens its own wheel and there is no calendar of
- * ours to learn. Going back a week used to be seven taps, each waiting on a
- * fetch.
- */
-function scrubHtml(day) {
-  const today = peopleToday();
-  const atToday = day === today;
-  return `<div class="people-scrub">
-    <button class="people-mapbtn" data-map-day="${esc(dayShift(day, -1))}" type="button"
-      aria-label="Previous day">${svg('chevron_left')}</button>
-    <label class="map-daypick"><b>${esc(peopleDayWord(day))}</b>
-      <input type="date" data-map-date="1" value="${esc(day)}" max="${esc(today)}"
-        aria-label="Choose a day"></label>
-    <button class="people-mapbtn" data-map-day="${esc(dayShift(day, 1))}" type="button"
-      aria-label="Next day"${atToday ? ' disabled' : ''}>${svg('chevron_right')}</button>
-    ${atToday ? '' : `<button class="pill" data-map-day="${esc(today)}" type="button">Today</button>`}
-  </div>`;
 }
 
 /**
@@ -1010,14 +993,33 @@ const speedChip = (p, now) => {
 export function mapHandleHtml(st) {
   const sel = (st.people || []).find((p) => p.key === st.key) || null;
   if (!sel) return '<i class="map-grab"></i>';
+  const now = st.now || Date.now();
   const recent = isRecent(sel);
-  const age = num(sel.last_ms) == null ? '' : ago((st.now || Date.now()) - Number(sel.last_ms));
+  const age = num(sel.last_ms) == null ? '' : ago(now - Number(sel.last_ms));
+  /* The card is NOW + TODAY (docs/map-review.md §4.5): no day scrubber, past
+     days live in History. The pair line is for your own card ("Vida is 3.1 mi
+     away"); on the partner's card it would talk about them in the third
+     person and carry the older of two ages, so it says "from you" instead,
+     with only their own age beside it. */
+  const pair = sel.is_me ? apartHtml(st.people, now) : isPet(sel) ? '' : fromYouHtml(sel, st.people, now);
   return `<i class="map-grab"></i>
     <div class="map-head"><b>${esc(sel.name)}</b>
-      <s>${esc(whereLine(sel))}</s>${speedChip(sel, st.now || Date.now())}
+      <s>${esc(whereLine(sel))}</s>${speedChip(sel, now)}
       <span class="map-age${recent && age === 'now' ? ' now' : ''}">${esc(age)}</span></div>
-    ${apartHtml(st.people, st.now || Date.now())}
-    ${scrubHtml(st.day)}`;
+    ${pair}`;
+}
+
+/** "3.1 mi from you", only when both positions are recent; otherwise nothing. */
+function fromYouHtml(p, people, now) {
+  const m = metresFromMe(p, people);
+  return m == null ? '' : `<p class="map-apart" data-map-apart="1"><b>${esc(peopleDist(m))} from you</b><s>straight line</s></p>`;
+}
+
+/** Straight-line metres from the viewer to `p`, or null unless both are recent. */
+export function metresFromMe(p, people) {
+  const me = (people || []).find((x) => x.is_me);
+  if (!me || me === p || !isRecent(me) || !isRecent(p) || !hasFix(me) || !hasFix(p)) return null;
+  return haversineM(Number(me.lat), Number(me.lon), Number(p.lat), Number(p.lon));
 }
 
 /* ------------------------------------------------------------- the rows */
@@ -1050,7 +1052,7 @@ export function memberRow(p, hue, initials, now, st) {
     <span class="people-av${isPet(p) ? ' pet' : ''}${glyphKind(p) === 'ini' ? '' : ` ${glyphKind(p)}`}">${glyphHtml(p, initials)}</span>
     <span class="people-who">
       <b>${esc(p.name)}${p.is_me ? '<s class="map-you">you</s>' : ''}${statusChipHtml(p)}</b>
-      <s class="people-at">${p.paused ? '<span class="map-pausemark" aria-hidden="true">⏸</span>' : ''}${esc(whereLine(p))}</s>
+      <s class="people-at">${p.paused ? PAUSE_MARK : ''}${esc(whereLine(p))}</s>
     </span>
     <span class="map-fresh">${speedChip(p, now)}
       <span class="map-age${recent && age === 'now' ? ' now' : ''}">${esc(age)}</span>
@@ -1062,13 +1064,120 @@ export function memberRow(p, hue, initials, now, st) {
   </div>`;
 }
 
+/** The small pause glyph, as the inline SVG (⏸ is an emoji-font lottery: ▮). */
+const PAUSE_MARK = `<span class="map-pausemark" aria-hidden="true">${svg('pause')}</span>`;
+
 /**
- * THE DOCK'S LIST. Places are not here — they are behind the pin button.
+ * THE OTHER ONE. This map is built for two people and a dog
+ * (docs/map-review.md §2): the subject is whoever is neither you nor a
+ * collar. Null when the viewer is not on the map, or nobody else is.
+ */
+export function partnerOf(people) {
+  const ps = people || [];
+  const me = ps.find((p) => p.is_me);
+  return me ? ps.find((p) => !isPet(p) && p !== me) || null : null;
+}
+
+/** A collar at Home reports every 30 min by design (Tractive's power-saving zone). */
+export const COLLAR_HOME_MIN = 30;
+
+/**
+ * THE HERO'S LINE: the single most useful fact for the partner's state.
+ *
+ *   paused   "Paused until 9:50 AM"
+ *   none     "No location yet"
+ *   stale    "Last seen 9:40 AM at Home" (and the hero offers Ask)
+ *   driving  "Driving · 38 mph" / "1.3 mi from home · 3.1 mi from you"
+ *   place    "At Work since 8:12 AM"
+ *   away     "3.1 mi from you" / "1.3 mi from home"
+ *
+ * Returns { head, sub }. Nothing is extrapolated: there is no ETA here
+ * because nothing in the payload measures one honestly.
+ */
+export function heroFacts(p, people, now = Date.now()) {
+  if (p.paused) return { head: pausedLine(p, now), sub: 'Location not shared' };
+  if (num(p.last_ms) == null) return { head: 'No location yet', sub: '' };
+  const where = p.place_name ? `at ${p.place_name}` : num(p.distance_m) != null ? `${peopleDist(p.distance_m)} from home` : '';
+  if (!isRecent(p)) {
+    return { head: `Last seen ${whenWord(Number(p.last_ms), now)}${p.place_name ? ` at ${p.place_name}` : ''}`,
+      sub: p.place_name ? '' : where };
+  }
+  const fromMe = metresFromMe(p, people);
+  const you = fromMe == null ? '' : fromMe <= 100 ? 'with you' : `${peopleDist(fromMe)} from you`;
+  const mps = liveSpeedMps(p, now);
+  if (mps != null) return { head: `Driving · ${peopleMph(mps)}`, sub: [where, you].filter(Boolean).join(' · ') };
+  if (p.place_name) {
+    const since = num(p.since_ms);
+    const word = since == null ? '' : ` since ${whenWord(since, now)}`;
+    return { head: `At ${p.place_name}${word}`, sub: '' };
+  }
+  return you ? { head: you, sub: where } : { head: where || 'Somewhere', sub: '' };
+}
+
+/**
+ * THE PARTNER, AS THE HERO OF THE DOCK (§2.5): avatar, name, the one-line
+ * state, battery and age, and their actions. The whole card is the tap that
+ * opens their page, like a row.
+ */
+export function heroHtml(p, hue, initials, now, st) {
+  const f = heroFacts(p, st.people, now);
+  const recent = isRecent(p);
+  const age = p.paused || num(p.last_ms) == null ? '' : ago(now - Number(p.last_ms));
+  const acts = [];
+  if (st.asking === p.key) acts.push('<button class="map-pill asking" disabled type="button">Asking…</button>');
+  else if (st.failed !== p.key && canAsk(p) && !recent) acts.push(`<button class="map-pill" data-map-ask="${esc(p.key)}" type="button">Ask</button>`);
+  acts.push(`<button class="map-pill quiet" data-map-history="${esc(p.key)}" type="button">${svg('replay')}History</button>`);
+  return `<div class="map-hero${recent ? '' : ' old'}${p.paused ? ' paused' : ''}" role="button" tabindex="0"
+      data-map-person="${esc(p.key)}" style="--h:${esc(hue)}">
+    <span class="people-av${glyphKind(p) === 'ini' ? '' : ` ${glyphKind(p)}`}">${glyphHtml(p, initials)}</span>
+    <span class="map-hero-who">
+      <b>${esc(firstName(p))}${statusChipHtml(p)}</b>
+      <s class="map-hero-head">${p.paused ? PAUSE_MARK : ''}${esc(f.head)}</s>
+      ${f.sub ? `<s class="map-hero-sub">${esc(f.sub)}</s>` : ''}
+    </span>
+    <span class="map-fresh">${age ? `<span class="map-age${recent && age === 'now' ? ' now' : ''}">${esc(age)}</span>` : ''}${batteryHtml(p)}</span>
+    ${st.failed === p.key ? `<p class="map-fail">Couldn’t reach ${esc(firstName(p))}’s phone.</p>` : ''}
+    <span class="map-rowact">${acts.join('')}</span>
+  </div>`;
+}
+
+/**
+ * A COMPACT ROW: Miley, and you. One line — name · where · age · battery —
+ * and a second only when it says something: the collar's normal cadence, or
+ * "last seen" for a stale one.
+ */
+export function miniRow(p, hue, initials, now, st) {
+  const recent = isRecent(p);
+  const age = p.paused || num(p.last_ms) == null ? '' : ago(now - Number(p.last_ms));
+  let sub = '';
+  if (isPet(p) && recent && p.place_id === 'home') sub = `collar checks in every ${COLLAR_HOME_MIN} min at home`;
+  else if (!recent && !p.paused && num(p.last_ms) != null) sub = `last seen ${whenWord(Number(p.last_ms), now)}`;
+  const name = p.is_me ? 'You' : firstName(p);
+  /* Your own phone can still be asked (and fail) from here. */
+  let act = '';
+  if (st.asking === p.key) act = '<button class="map-pill asking" disabled type="button">Asking…</button>';
+  else if (st.failed !== p.key && canAsk(p) && !recent) act = `<button class="map-pill quiet" data-map-ask="${esc(p.key)}" type="button">Ask</button>`;
+  const fail = st.failed === p.key ? `<p class="map-fail">Couldn’t reach ${esc(firstName(p))}’s phone.</p>` : '';
+  return `<div class="map-mini${recent ? '' : ' old'}${p.paused ? ' paused' : ''}${p.is_me ? ' me' : ''}${st.key === p.key ? ' sel' : ''}"
+      role="button" tabindex="0" data-map-person="${esc(p.key)}"${p.is_me ? ' data-map-me="1"' : ''} style="--h:${esc(hue)}">
+    <span class="people-av${isPet(p) ? ' pet' : ''}${glyphKind(p) === 'ini' ? '' : ` ${glyphKind(p)}`}">${glyphHtml(p, initials)}</span>
+    <span class="map-mini-who"><b>${esc(name)}${p.is_me ? statusChipHtml(p) : ''}</b><s>${p.paused ? PAUSE_MARK : ''}${esc(whereLine(p))}</s>${
+      sub ? `<i>${esc(sub)}</i>` : ''}</span>
+    <span class="map-fresh">${speedChip(p, now)}${age ? `<span class="map-age${recent && age === 'now' ? ' now' : ''}">${esc(age)}</span>` : ''}${batteryHtml(p)}</span>
+    ${fail}${act ? `<span class="map-rowact">${act}</span>` : ''}
+  </div>`;
+}
+
+/**
+ * THE DOCK'S LIST, partner first (§2.5): the other person as the hero, then
+ * Miley, then you. Places are not here — they are behind More.
+ *
+ * Without a partner (the viewer is not on the map, or is alone on it) the
+ * rows are the plain member list, people before collars.
  *
  * There is no verdict line above the rows. One used to say "2 home · Devon
  * out · Vida at Vida's Work" directly above the rows that said the same
- * thing, and it forced a third dock position to exist so there would be
- * something to show when the dock was down.
+ * thing.
  */
 export function dockListHtml(st) {
   const ps = st.people || [];
@@ -1084,25 +1193,33 @@ export function dockListHtml(st) {
 
   const fault = faultOf(st);
   if (fault) {
-    /* The amber bar in the chrome already carries this, where it is visible
-       with the dock tucked away. Repeating it at the head of the list is for
-       the reader who is already looking down here — and it is PLAIN, because
-       one alarm colour on a screen is a signal and two are decoration. */
+    /* The amber bar in the chrome already carries this. Repeating it at the
+       head of the list is for the reader already looking down here — and it
+       is PLAIN, because one alarm colour on a screen is a signal. */
     say = `<p class="map-say fault"><b>${esc(fault)}</b></p>`;
   } else if (!anyFix) {
     say = `<p class="map-say"><b>No locations yet</b>${askable
       ? '<button class="map-pill" data-map-ask="*" type="button">Ask the phones</button>' : ''}</p>`;
   } else if (!anyRecent) {
     /* Plain, not an alarm: at this household's cadence most positions are not
-       recent most of the time. Every pin stays on the map, hollow — where
-       somebody was last seen is the one fact available and deleting it helps
-       nobody. */
+       recent most of the time. Every pin stays on the map, hollow. */
     say = `<p class="map-say"><b>No recent locations</b>${askable
       ? '<button class="map-pill" data-map-ask="*" type="button">Ask the phones</button>' : ''}</p>`;
   }
 
-  return `${say}${apartHtml(ps, now)}<div class="map-rows">${ps.map((p) =>
-    memberRow(p, hues.get(p.key), ini.get(p.key) || '?', now, st)).join('')}</div>`;
+  const partner = partnerOf(ps);
+  if (!partner) {
+    const ordered = [...ps.filter((p) => !isPet(p)), ...ps.filter(isPet)];
+    return `${say}${apartHtml(ps, now)}<div class="map-rows">${ordered.map((p) =>
+      memberRow(p, hues.get(p.key), ini.get(p.key) || '?', now, st)).join('')}</div>`;
+  }
+  const me = ps.find((p) => p.is_me);
+  /* A larger household still works: anybody else is an ordinary row. */
+  const others = ps.filter((p) => p !== partner && p !== me && !isPet(p));
+  const pets = ps.filter(isPet);
+  const row = (p, fn) => fn(p, hues.get(p.key), ini.get(p.key) || '?', now, st);
+  return `${say}<div class="map-rows">${row(partner, heroHtml)}${others.map((p) => row(p, memberRow)).join('')}${
+    pets.map((p) => row(p, miniRow)).join('')}${row(me, miniRow)}</div>`;
 }
 
 /**
@@ -1176,8 +1293,11 @@ export function personActsHtml(p, st, moving) {
      prompt.
      NOT while they are travelling: naming the stretch of road somebody
      happens to be on is never what anyone meant, and the offer would
-     otherwise be on screen for the whole of every journey. */
-  if (!p.place_name && hasFix(p) && !moving && !p.paused) {
+     otherwise be on screen for the whole of every journey. `moving` is the
+     open journey OR the live speed (the timeline may still be loading).
+     And only on YOUR OWN card: a place-creation action on your partner is
+     the wrong default; the Places sheet still lets anyone add one. */
+  if (p.is_me && !p.place_name && hasFix(p) && !moving && !p.paused) {
     bits.push(`<button class="map-pill" data-map-name="${esc(p.key)}" type="button">`
       + `${svg('place')}Name this spot</button>`);
   }
@@ -1194,6 +1314,8 @@ export function personActsHtml(p, st, moving) {
   if (p.can_look) {
     bits.push(`<button class="map-pill quiet" data-map-lookfor="${esc(p.key)}" type="button">Photo &amp; colour</button>`);
   }
+  /* The past lives in History (§4.5): the card is now + today. */
+  bits.push(`<button class="map-pill quiet" data-map-history="${esc(p.key)}" type="button">${svg('replay')}History</button>`);
   return bits.length
     ? `<span class="map-rowact" style="grid-column:auto;margin:0 2px 12px">${bits.join('')}</span>`
     : '';
@@ -1217,7 +1339,7 @@ export function pauseActsHtml(p, st) {
   const busy = st.pausing === p.key;
   if (p.paused) {
     const who = p.is_me ? 'You' : firstName(p);
-    const line = `<p class="map-paused"><b>⏸ ${esc(who)} paused sharing</b>`
+    const line = `<p class="map-paused"><b>${PAUSE_MARK}${esc(who)} paused sharing</b>`
       + `<s>${esc(pausedLine(p).replace(/^Paused ?/, '') || 'until resumed')} · location not shared</s></p>`;
     const btn = p.can_pause
       ? `<button class="map-pill" data-map-resume="${esc(p.key)}" type="button"${busy ? ' disabled' : ''}>${busy ? 'Resuming…' : 'Resume sharing'}</button>`
@@ -1230,7 +1352,7 @@ export function pauseActsHtml(p, st) {
       + PAUSE_OPTIONS.map((o) => `<button class="map-pill quiet" data-map-pausefor="${esc(p.key)}" data-for="${esc(o.for)}" type="button"${busy ? ' disabled' : ''}>${esc(o.word)}</button>`).join('')
       + `<button class="map-pill quiet" data-map-pausecancel type="button">Cancel</button></span>${err}`;
   }
-  return `<button class="map-pill quiet" data-map-pause="${esc(p.key)}" type="button">⏸ ${p.is_me ? 'Pause sharing' : 'Pause their sharing'}</button>${err}`;
+  return `<button class="map-pill quiet" data-map-pause="${esc(p.key)}" type="button">${svg('pause')}${p.is_me ? 'Pause sharing' : 'Pause their sharing'}</button>${err}`;
 }
 
 /* -------------------------------------------------------------- the day */
@@ -1391,6 +1513,10 @@ export function dayHtml(st) {
   const track = (tl.track || []).filter((t) => num(t.lat) != null);
   if (!visits.length && !track.length) {
     const word = peopleDayWord(st.day);
+    /* Never "no location" under a header that is showing a live one. */
+    if (word === 'Today' && person && isRecent(person)) {
+      return '<p class="empty">Today’s trail will appear after a few minutes of movement.</p>';
+    }
     const when = word === 'Today' ? 'for today yet'
       : word === 'Yesterday' ? 'for yesterday' : `for ${word}`;
     return `<p class="empty">No location ${esc(when)}.</p>`;
@@ -1630,6 +1756,13 @@ export function createMapTab(deps) {
        tripKey(). Null is the whole day. */
     trip: null,
     detent: 'rest', peek: 0,
+    /* The rest-state frame (§2.5): 'pair' = partner + Miley + Home, 'all' =
+       everyone (Recenter tapped twice). `moved` = the reader has panned or
+       pinched since casa last framed the map; `lastFit` lets the frame be
+       redone once the dock has settled to its real height. `more` = the More
+       sheet is open; `expanded` = the place whose grouped marker was tapped
+       open. */
+    frame: 'pair', moved: false, lastFit: null, more: false, expanded: null,
     /* Follow is only ever entered by an explicit tap and is cancelled by any
        pan. See `wireMap`. */
     follow: false,
@@ -1708,6 +1841,8 @@ export function createMapTab(deps) {
       st.asof = d.asof_ms || Date.now();
       st.staleSec = d.stale_sec || st.staleSec;
       st.refused = d.refused || null;
+      /* The two of you within ~100 m on fresh fixes (src/together.ts), or null. */
+      st.couple = d.couple && Array.isArray(d.couple.keys) && num(d.couple.lat) != null && num(d.couple.lon) != null ? d.couple : null;
       st.presenceFault = d.presence_fault || null;
       st.funPrefs = d.fun_prefs || null;
       st.err = null;
@@ -1923,7 +2058,7 @@ export function createMapTab(deps) {
           (st.tl.track || []).filter((t) => num(t.lat) != null), st.now, { truncated: !!st.tl.truncated })
         : [];
       const open = rows[rows.length - 1];
-      const moving = !!open && open.kind === 'journey' && open.v.left_ms == null;
+      const moving = (!!open && open.kind === 'journey' && open.v.left_ms == null) || liveSpeedMps(sel, st.now) != null;
       /* A trip on screen is the whole subject: the person's own buttons wait
          behind "Whole day" so the card stays short and the route gets the
          phone. */
@@ -1962,6 +2097,12 @@ export function createMapTab(deps) {
         pill.innerHTML = `<i></i>Following ${esc(firstName(sel))}`
           + '<button data-map-unfollow="1" type="button" aria-label="Stop following">×</button>';
       }
+    }
+
+    const more = $id('map-more');
+    if (more) {
+      more.hidden = !st.more;
+      host().querySelector('[data-map-more]')?.setAttribute('aria-expanded', st.more ? 'true' : 'false');
     }
 
     const sheet = $id('map-sheet');
@@ -2010,6 +2151,16 @@ export function createMapTab(deps) {
     if (!h) return st.peek;
     st.peek = h;
     root.style.setProperty('--peek', `${h}px`);
+    /* THE ONE RE-FRAME A MEASURE MAY CAUSE: the dock settling to its real
+       height just after casa framed the map (rows and the pair line lay out
+       after the first paint). Only within moments of that frame, only if the
+       reader has not touched the map since, and only for a real change — so
+       a list growing by a row later still never snatches the map. */
+    const lf = st.lastFit;
+    if (lf && !st.moved && Date.now() - lf.at < 2500 && Math.abs(lf.peek - h) > 6 && st.L && st.map) {
+      st.lastFit = null;
+      requestAnimationFrame(() => { if (!st.moved) fitTo(st.L, lf.pts); });
+    }
     /* At the dock's tallest the floating control stands down. The attribution
        does not — it is a licence requirement. */
     root.dataset.tall = h > window.innerHeight * 0.55 ? '1' : '';
@@ -2094,7 +2245,7 @@ export function createMapTab(deps) {
      * coordinates and then clipped away by a stale viewBox: present in the
      * DOM, invisible on screen.
      */
-    const fitFor = `${st.key || 'all'}@${st.key ? st.day : ''}@${st.trip ?? ''}`;
+    const fitFor = `${st.key || st.frame}@${st.key ? st.day : ''}@${st.trip ?? ''}`;
     if (pts.length && (!st.hasView || st.fitFor !== fitFor)) { fitTo(L, pts); st.fitFor = fitFor; }
     /* Once the first view has painted, warm the zoom-16 view around each
        person and Home: the view a tap on a pin opens (map-tiles.js). */
@@ -2109,6 +2260,7 @@ export function createMapTab(deps) {
       st.map.panTo([shown[0].lat, shown[0].lon], { animate: true, duration: 0.4 });
     }
 
+    st.groups = groupsOf(shown);
     syncPlaces(L);
     syncRoutes(L);
     syncMarks(L, shown, hues, ini);
@@ -2145,6 +2297,18 @@ export function createMapTab(deps) {
 
   /** Everything the map should try to hold in view. */
   function collect(shown) {
+    /* At rest the subject is the other person, Miley and Home (§2.5) — you
+       know where you are. Recenter twice for everyone. */
+    if (!st.key && st.frame === 'pair') {
+      const partner = partnerOf(st.people);
+      const subj = shown.filter((p) => p === partner || isPet(p));
+      if (partner && subj.includes(partner)) {
+        const pair = subj.map((p) => [p.lat, p.lon]);
+        const home = (st.places || []).find((p) => p.id === 'home');
+        if (home && num(home.lat) != null) pair.push([home.lat, home.lon]);
+        return pair;
+      }
+    }
     const pts = shown.map((p) => [p.lat, p.lon]);
     if (st.key && st.tl) {
       /* A selected trip is the subject, so it is the frame. Otherwise the
@@ -2162,28 +2326,101 @@ export function createMapTab(deps) {
     return pts;
   }
 
+  /**
+   * WHAT COVERS THE MAP, measured: the top chrome (fault bar, follow pill),
+   * the rail on the right and the dock at the bottom (or nothing, on a
+   * desktop where the dock sits beside the map). Plus room for the pin
+   * itself — a 44 px glyph above the coordinate and its label below it —
+   * so the subject is framed in the part of the map that can be seen.
+   */
+  function framePad() {
+    const stage = $id('map-stage');
+    const r = stage && stage.getBoundingClientRect();
+    const fallback = { tl: [30, 60], br: [70, Math.max(TUCK_PX, st.peek) + 40] };
+    if (!r || !r.width || !r.height) return fallback;
+    const seen = (el) => {
+      if (!el || el.hidden || el.offsetParent === null) return null;
+      const b = el.getBoundingClientRect();
+      return b.width && b.height && b.bottom > r.top && b.top < r.bottom && b.right > r.left && b.left < r.right ? b : null;
+    };
+    let top = 0;
+    for (const c of host().querySelector('.map-top')?.children || []) { const b = seen(c); if (b) top = Math.max(top, b.bottom - r.top); }
+    const acts = seen(host().querySelector('.map-acts'));
+    const right = acts ? r.right - acts.left : 0;
+    const dock = seen($id('map-dock'));
+    const bottom = dock ? r.bottom - dock.top : 0;
+    /* Sideways the LABEL is the wide part ("Vida · 38 mph · now", centred
+       under the glyph), so the side insets leave room for half of one. */
+    return { tl: [72, top + 12 + 44], br: [Math.max(72, right + 12 + 72), bottom + 12 + 22] };
+  }
+
   function fitTo(L, pts) {
     if (!pts.length) return;
-    /* The dock covers the bottom of the map, so the subject has to be framed
-       in the part that is still visible. Without this, every pin frames
-       itself under the sheet — the first bug the design mock had. */
-    /* Wide enough for a PIN, not for a hairline: the mark is 34 px across and
-       hangs off the coordinate, so a 12 px gutter clipped whoever was
-       furthest east. The bottom is the dock, measured. */
-    const pad = [34, Math.max(TUCK_PX, st.peek) + 16];
+    /* The dock covers the bottom of the map and the rail the right, so the
+       subject has to be framed in the part that is still visible — the
+       partner under the rail was a bug (docs/map-review.md §4.1). */
+    const pad = framePad();
     if (pts.length === 1) {
       st.map.setView(pts[0], st.hasView ? Math.max(st.map.getZoom(), 15) : 16);
-      /* setView has no padding, so the centre is shifted by half the hidden
-         strip instead. Folded into the view change rather than applied
-         afterwards with panBy(), for the stale-viewBox reason above. */
+      /* setView has no padding, so the centre is shifted by half the
+         difference between opposite insets instead. Folded into the view
+         change rather than applied afterwards with panBy(), for the
+         stale-viewBox reason above. */
       const z = st.map.getZoom();
-      st.map.setView(st.map.unproject(st.map.project(pts[0], z).add([0, pad[1] / 2]), z), z, { animate: false });
+      const shift = [(pad.br[0] - pad.tl[0]) / 2, (pad.br[1] - pad.tl[1]) / 2];
+      st.map.setView(st.map.unproject(st.map.project(pts[0], z).add(shift), z), z, { animate: false });
     } else {
       st.map.fitBounds(L.latLngBounds(pts), {
-        padding: [34, 34], paddingBottomRight: pad, maxZoom: 16, animate: false,
+        paddingTopLeft: pad.tl, paddingBottomRight: pad.br, maxZoom: 16, animate: false,
       });
     }
     st.hasView = true;
+    st.moved = false;
+    st.lastFit = { pts, at: Date.now(), peek: st.peek };
+  }
+
+  /**
+   * HOME IS DRAWN ONCE (§4.3). Two or more people (or Miley) with a recent fix
+   * inside the same saved place become one marker at the place — its glyph,
+   * their faces in a row, and one label, "Home · Vida, Miley" — instead of
+   * three glyphs and three labels piled on the place pin. Tapping it fans
+   * them out (the existing fan-out). Only on the list: a person's page shows
+   * one person.
+   */
+  function groupsOf(people) {
+    if (st.key) return [];
+    const partner = partnerOf(st.people);
+    const rank = (p) => (p === partner ? 0 : isPet(p) ? 1 : p.is_me ? 3 : 2);
+    const by = new Map();
+    for (const p of people) {
+      if (!p.place_id || !isRecent(p) || p.paused || st.expanded === p.place_id) continue;
+      if (!by.has(p.place_id)) by.set(p.place_id, []);
+      by.get(p.place_id).push(p);
+    }
+    const out = [];
+    /* Together (st.couple): the two of you drawn once, with a soft ring,
+       unless a saved place already groups you. */
+    const c = st.couple;
+    const placed = new Set([...by.values()].filter((ps) => ps.length > 1).flat().map((p) => p.key));
+    if (c && st.expanded !== 'couple' && !c.keys.some((k) => placed.has(k))) {
+      const ps = c.keys.map((k) => people.find((p) => p.key === k)).filter(Boolean);
+      if (ps.length === 2) out.push({ couple: true, place: { id: 'couple', name: 'Together', lat: c.lat, lon: c.lon }, ps: ps.sort((a, b) => rank(a) - rank(b)) });
+    }
+    for (const [id, ps] of by) {
+      const place = (st.places || []).find((pl) => pl.id === id);
+      if (ps.length < 2 || !place || num(place.lat) == null || num(place.lon) == null) continue;
+      out.push({ place, ps: ps.slice().sort((a, b) => rank(a) - rank(b)) });
+    }
+    return out;
+  }
+
+  function groupHtml(g, hues, ini) {
+    const names = g.ps.map((p) => (p.is_me ? 'you' : firstName(p)));
+    const faces = g.ps.map((p) => `<i class="people-mk${isPet(p) ? ' pet' : ''} ${glyphKind(p)}" style="--h:${esc(hues.get(p.key) || HUES[0])}">${glyphHtml(p, ini.get(p.key) || '?')}</i>`).join('');
+    const hue = hues.get(g.ps[0].key) || HUES[0];
+    return `<span class="people-grp${g.couple ? ' couple' : ''}" data-mk-group="${esc(g.place.id)}" style="--n:${g.ps.length};--h:${esc(hue)}">`
+      + (g.couple ? '' : `<em class="grp-pl" aria-hidden="true">${svg(badgeGlyph(g.place, placeGlyph))}</em>`) + `${faces}</span>`
+      + `<s class="map-cuff grp" style="--h:${esc(hue)}"><b>${esc(g.place.name)}</b><span class="mk-age">${esc(names.join(', '))}</span></s>`;
   }
 
   /* `dx` shifts the drawing sideways without moving the marker's coordinate:
@@ -2209,6 +2446,28 @@ export function createMapTab(deps) {
   function syncMarks(L, people, hues, ini) {
     st.lastMarks = [people, hues, ini];
     const want = new Set();
+    const groups = st.groups || [];
+    const inGroup = new Set(groups.flatMap((g) => g.ps.map((p) => p.key)));
+    for (const g of groups) {
+      const k = `group:${g.place.id}`;
+      want.add(k);
+      const html = groupHtml(g, hues, ini);
+      const w = 44 + (g.ps.length - 1) * 26;
+      const icon = () => L.divIcon({ html, className: 'people-icon', iconSize: [w, 44], iconAnchor: [w / 2, 40] });
+      let m = st.marks.get(k);
+      if (!m) {
+        m = L.marker([g.place.lat, g.place.lon], { icon: icon(), keyboard: false, zIndexOffset: 650 });
+        const id = g.place.id;
+        m.on('click', () => { st.expanded = id; syncMap(); });
+        m.addTo(st.map);
+        st.marks.set(k, m);
+      } else {
+        m.setLatLng([g.place.lat, g.place.lon]);
+        if (m._mapHtml !== html) m.setIcon(icon());
+      }
+      m._mapHtml = html;
+    }
+    people = people.filter((p) => !inGroup.has(p.key));
     const fan = offsetsFor(people);
     for (const p of people) {
       want.add(p.key);
@@ -2260,7 +2519,12 @@ export function createMapTab(deps) {
       /* THE ICON IS THE MAP PIN. The chosen glyph marks the place here, not
          only in the editor and the list — if it changed a row and nothing
          else it would not be worth having. */
-      const html = `<i class="people-pl${editing ? ' editing' : ''}"><span class="people-plg">${
+      /* Somebody (or a group) is drawn here with a label of their own: the
+         place's name would sit right under it (§4.3), and their row says
+         where they are, so the place pin stands aside. */
+      const grouped = (st.groups || []).some((g) => g.place.id === pl.id)
+        || (!st.key && (st.people || []).some((p) => p.place_id === pl.id && hasFix(p) && isRecent(p)));
+      const html = `<i class="people-pl${editing ? ' editing' : ''}${grouped && !editing ? ' grouped' : ''}"><span class="people-plg">${
         svg(badgeGlyph(pl, placeGlyph))}</span><b>${esc(pl.name)}</b></i>`;
       let lab = st.labels.get(pl.id);
       if (!lab) {
@@ -2387,6 +2651,7 @@ export function createMapTab(deps) {
      * follow does not cancel itself.
      */
     const bail = (ev) => {
+      if (ev.originalEvent) st.moved = true;
       if (!st.follow || !ev.originalEvent) return;
       st.follow = false;
       paint();
@@ -2932,6 +3197,10 @@ export function createMapTab(deps) {
         syncMap();
         return;
       }
+      if (ev.target.closest('[data-map-more]')) { st.more = !st.more; paint(); return; }
+      /* Any choice in More, or a tap anywhere else, closes it. */
+      if (st.more && !ev.target.closest('#map-more')) { st.more = false; paint(); }
+      if (st.more && ev.target.closest('#map-more [data-map-places], #map-more [data-map-alerts], #map-more [data-map-history], #map-more [data-map-fun]')) st.more = false;
       if (ev.target.closest('[data-map-places]')) {
         st.sheet = st.sheet === 'places' ? null : 'places';
         paint();
@@ -2950,9 +3219,25 @@ export function createMapTab(deps) {
       if (ev.target.closest('[data-fun-open]')) { closeSheets(); go('map/fun/status'); return; }
       const fc = ev.target.closest('[data-fun-clear]');
       if (fc) { clearStatus(fc.dataset.funClear); return; }
-      if (ev.target.closest('[data-map-history]')) { closeSheets(); go(st.key ? `map/history/${st.key}/${st.day || peopleToday()}` : 'map/history'); return; }
+      const hist = ev.target.closest('[data-map-history]');
+      if (hist) {
+        /* The hero's and the card's History name their person; More's names nobody. */
+        const k = hist.dataset.mapHistory && hist.dataset.mapHistory !== '1' ? hist.dataset.mapHistory : st.key;
+        closeSheets(); go(k ? `map/history/${k}/${peopleToday()}` : 'map/history'); return;
+      }
       if (ev.target.closest('[data-map-layer]')) { setBase((st.base || readBase()) === 'sat' ? 'map' : 'sat'); return; }
-      if (ev.target.closest('[data-map-fit]')) { st.fitFor = null; syncMap(); return; }
+      if (ev.target.closest('[data-map-fit]')) {
+        /* Recenter: the partner, Miley and Home; tapped again straight away
+           (the map untouched since), everyone. On a person's page, them. */
+        if (!st.key) {
+          const again = st.frame === 'pair' && st.lastFitAt && Date.now() - st.lastFitAt < 8000 && !st.moved;
+          st.frame = again ? 'all' : 'pair';
+        }
+        st.expanded = null;
+        st.fitFor = null; syncMap();
+        st.lastFitAt = Date.now();
+        return;
+      }
       if (ev.target.closest('[data-map-raise]')) { st.detent = 'rest'; paint(); return; }
       if (ev.target.closest('[data-map-unfollow]')) { go('map'); return; }
 
@@ -3021,6 +3306,7 @@ export function createMapTab(deps) {
         ev.preventDefault();
         pickTrip(tripLi.dataset.mapTrip);
       }
+      if (ev.key === 'Escape' && st.more) { st.more = false; paint(); return; }
       if (st.trip != null && !ev.target.closest?.('input')) {
         if (ev.key === 'ArrowLeft') stepTrip(-1);
         else if (ev.key === 'ArrowRight') stepTrip(1);
@@ -3155,10 +3441,12 @@ export function createMapTab(deps) {
         st.key = k;
         st.tl = null; st.tlFor = null; st.tlErr = null;
         const back = k ? recall(k) : null;
-        st.day = back ? back.day : peopleToday();
-        st.fitFor = null; st.trip = back ? back.trip : null;
+        /* The card is now + today (§4.5); past days are History's. */
+        st.day = peopleToday();
+        st.fitFor = null; st.trip = back && back.day === st.day ? back.trip : null;
+        st.more = false; st.expanded = null;
         /* Leaving the person page leaves follow behind with it. */
-        if (!k) st.follow = false;
+        if (!k) { st.follow = false; st.frame = 'pair'; }
         if (st.edit || st.sheet) closeSheets();
       }
       mount();
