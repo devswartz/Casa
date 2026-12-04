@@ -43,6 +43,8 @@ export interface AreaName {
   town: string | null;
   /** For a sentence after "to": "Oshkosh" (in) or "the Oshkosh area" (near, far). Null when none. */
   to: string | null;
+  /** For a sentence after "is": "in Oshkosh, WI" (in) or "near Oshkosh, WI" (near, far). Null when none. */
+  at: string | null;
   band: 'in' | 'near' | 'far' | 'none';
 }
 
@@ -136,15 +138,16 @@ export class Gazetteer {
     if (!best) return NONE;
     const { t, d } = best;
     const place = `${t.name}, ${t.region}`;
-    if (best.band === 0) return { label: place, place, town: t.name, to: t.name, band: 'in' };
+    if (best.band === 0) return { label: place, place, town: t.name, to: t.name, at: `in ${place}`, band: 'in' };
     const to = `the ${t.name} area`;
-    if (best.band === 1 || !t.us) return { label: `Near ${place}`, place, town: t.name, to, band: best.band === 1 ? 'near' : 'far' };
+    const at = `near ${place}`;
+    if (best.band === 1 || !t.us) return { label: `Near ${place}`, place, town: t.name, to, at, band: best.band === 1 ? 'near' : 'far' };
     const mi = Math.max(1, Math.round(d / M_PER_MI));
-    return { label: `${mi} mi ${compass(t.lat, t.lon, lat, lon)} of ${place}`, place, town: t.name, to, band: 'far' };
+    return { label: `${mi} mi ${compass(t.lat, t.lon, lat, lon)} of ${place}`, place, town: t.name, to, at, band: 'far' };
   }
 }
 
-const NONE: AreaName = Object.freeze({ label: UNKNOWN_AREA, place: null, town: null, to: null, band: 'none' }) as AreaName;
+const NONE: AreaName = Object.freeze({ label: UNKNOWN_AREA, place: null, town: null, to: null, at: null, band: 'none' }) as AreaName;
 
 /** Where the shipped list lives: src/geo/ beside the compiled dist/, or CASA_GAZETTEER. */
 export function gazetteerPath(): string {
@@ -177,6 +180,12 @@ export function gazetteer(): Gazetteer | null {
 export function areaOf(lat: number | null | undefined, lon: number | null | undefined): AreaName | null {
   if (typeof lat !== 'number' || typeof lon !== 'number') return null;
   return gazetteer()?.area(lat, lon) ?? null;
+}
+
+/** Just the label, and only when a town is in reach: null for 'Unknown area' or no gazetteer. */
+export function namedArea(lat: number | null | undefined, lon: number | null | undefined): string | null {
+  const a = areaOf(lat, lon);
+  return a && a.band !== 'none' ? a.label : null;
 }
 
 /** Tests only: replace (or with no argument, forget) the shared gazetteer. */

@@ -10,6 +10,7 @@ import { T0, at, PLACES, commute, parked, drive, homecoming } from './fixtures/t
 const { segmentTrips, cleanFixes, movesOf, heldTopMps, SOMEWHERE } = await import('../dist/trips.js');
 const { haversineM } = await import('../dist/people.js');
 const { driveText, miles, minutes } = await import('../dist/drive-text.js');
+const { areaOf, _setGazetteer } = await import('../dist/area-names.js');
 const { driveRecipients, announceable } = await import('../dist/drive-summary.js');
 
 const MIN = 60_000;
@@ -61,12 +62,27 @@ test('a walk to the mailbox (under minMoveM) is noise: the two home stops merge'
   assert.ok(segs[0].dwell_ms > 40 * MIN);
 });
 
-test('an unnamed stop is Somewhere; a slow move is a walk, not a drive', () => {
+test('an unnamed stop is named by its area (built-in town list); a slow move is a walk, not a drive', () => {
   const pts = [...parked(0, 10, 5_000, 5_000), ...drive(10 * 60, 5_000, 6_000, 1.4, 30, 5_000), ...parked(10 * 60 + 750, 10, 6_000, 5_000)];
   const segs = segmentTrips(pts, PLACES, T0 + 60 * MIN);
   assert.equal(kinds(segs), 'stop,walk,stop');
-  assert.equal(segs[0].place_name, SOMEWHERE);
   assert.equal(segs[0].place_id, null);
+  assert.notEqual(segs[0].place_name, SOMEWHERE);
+  assert.equal(segs[0].place_name, areaOf(segs[0].lat, segs[0].lon).label);
+  assert.match(segs[0].place_name, /, IL$/, 'the fixture origin is in Illinois');
+  assert.equal(segs[0].area.place, segs[0].place_name.replace(/^Near /, ''));
+  // The walk's ends are the stops' areas, not re-resolved.
+  assert.equal(segs[1].from.place_name, segs[0].place_name);
+  assert.equal(segs[1].to.place_name, segs[2].place_name);
+});
+
+test('with no gazetteer an unnamed stop falls back to Somewhere', () => {
+  _setGazetteer(null);
+  try {
+    const segs = segmentTrips(parked(0, 10, 5_000, 5_000), PLACES, T0 + 60 * MIN);
+    assert.equal(segs[0].place_name, SOMEWHERE);
+    assert.equal(segs[0].area, null);
+  } finally { _setGazetteer(undefined); }
 });
 
 test('a silence longer than gapMs is never counted as travel', () => {
@@ -132,7 +148,9 @@ test('an endpoint across a silence is NOT given the stop on the other side of it
   const moves = movesOf(segmentTrips(pts, PLACES, T0 + 3 * 3600_000));
   const d = moves.find((m) => m.kind === 'drive' && m.to.place_name === 'Work');
   assert.ok(d, 'the drive to work is found');
-  assert.equal(d.from.place_name, SOMEWHERE, 'where the hole began is not evidence of where the drive did');
+  assert.equal(d.from.place_id, null, 'where the hole began is not evidence of where the drive did');
+  assert.notEqual(d.from.place_name, 'Home');
+  assert.equal(d.from.place_name, areaOf(d.from.lat, d.from.lon).label, 'it is named by its own area');
 });
 
 test('empty input is empty output', () => {

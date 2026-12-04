@@ -92,6 +92,8 @@ export function glanceItem(x: PersonLive, opts: {
   const rest = x.held && x.held_by === 'departure' && x.rest_since_ms != null ? x.rest_since_ms : null;
   // A heading-home ETA is only ever offered on a FRESH reading.
   const eta = x.paused || x.stale ? null : opts.eta;
+  // Outside a saved place: "Near Oshkosh, WI" (src/area-names.ts). Never while paused.
+  const area = !x.paused && !x.place_id && x.area && x.area.band !== 'none' ? x.area : null;
 
   let where: string; let wherePriv: string; let state = x.state;
   const offline = !x.paused && !opts.isMe && opts.offline ? opts.offline : null;
@@ -112,10 +114,12 @@ export function glanceItem(x: PersonLive, opts: {
     where = `at ${x.place_name ?? x.state}${since}`;
     wherePriv = `Out${since}`;
   } else if (rest) {
-    where = `Here since ${clock(rest, now)}`;
+    where = area ? `${area.label} since ${clock(rest, now)}` : `Here since ${clock(rest, now)}`;
     wherePriv = `Out since ${clock(rest, now)}`;
   } else {
-    where = wherePriv = `Out${since}`;
+    // The lock screen's private line never names an area either: "Out".
+    where = area ? `${area.label}${since}` : `Out${since}`;
+    wherePriv = `Out${since}`;
   }
   const tail = offline ? '' : `${x.paused || state === 'unknown' ? '' : asOf}${pct(x.battery)}`;
 
@@ -127,8 +131,8 @@ export function glanceItem(x: PersonLive, opts: {
     const base = eta ? (eta.shared ? `${first} is on the way to ${eta.to}${eta.eta_min != null ? `, about ${eta.eta_min} minutes out` : ''}.` : `${first} is heading home${eta.eta_min != null ? `, about ${eta.eta_min} minutes away` : ''}.`)
       : home ? `${first} is home${since}.`
         : atPlace ? `${first} is at ${x.place_name ?? x.state}${since}.`
-          : rest ? `${first} has been here since ${clock(rest, now)}.`
-            : `${first} is out${since}.`;
+          : rest ? (area?.at ? `${first} has been ${area.at} since ${clock(rest, now)}.` : `${first} has been here since ${clock(rest, now)}.`)
+            : area?.at ? `${first} is ${area.at}${since}.` : `${first} is out${since}.`;
     const stale = asOf ? ` That was as of ${clock(x.last_ms!, now)}.` : '';
     const bat = x.battery != null && Number.isFinite(x.battery) ? ` Battery ${Math.round(x.battery)} percent.` : '';
     sayWhere = base + stale + bat;

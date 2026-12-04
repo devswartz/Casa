@@ -46,7 +46,9 @@
  *     ended 107 m from a 100 m Home while the stop right after it said Home
  *     (incident 2026-12-03, docs/ops/incident-2026-12-03-trip-somewhere.md).
  *     Only an endpoint with no stop beside it (a silence, a drive still
- *     going) is resolved from its own fix.
+ *     going) is resolved from its own fix. An unsaved spot is named by its
+ *     area ("Near Oshkosh, WI", src/area-names.ts), computed here from a
+ *     built-in list: no coordinate leaves the server.
  *
  * TOP SPEED is the fastest speed HELD across two consecutive speed samples
  * (the phone's reported speeds and trustworthy pair speeds, in time order):
@@ -56,6 +58,7 @@
  * A move is a 'drive' when its top speed (or, failing that, its average)
  * reaches `driveMps`; otherwise a 'walk'. Only drives are pushed.
  */
+import { areaOf, type AreaName } from './area-names.js';
 import {
   haversineM, MAX_PLAUSIBLE_MPS, pairSpeedMps, reportedSpeedMps, resolvePlace,
   type Place, type TrackPoint,
@@ -82,8 +85,14 @@ export const TRIP_DEFAULTS: TripOpts = {
 
 export interface Where {
   place_id: string | null;
-  /** The saved place's name, or 'Somewhere'. Never a geocode. */
+  /**
+   * The saved place's name; else the area it is in, worked out on this server
+   * from the built-in town list ("Near Oshkosh, WI", src/area-names.ts); else
+   * 'Somewhere' (only when that list could not be loaded).
+   */
   place_name: string;
+  /** For an unsaved spot, its area (null at a saved place). `to` is for sentences: "Oshkosh" / "the Oshkosh area". */
+  area: AreaName | null;
   lat: number;
   lon: number;
 }
@@ -149,7 +158,9 @@ export function cleanFixes(points: readonly TrackPoint[], o: TripOpts = TRIP_DEF
 
 function whereOf(places: readonly Place[], lat: number, lon: number): Where {
   const pl = resolvePlace(places as Place[], lat, lon);
-  return { place_id: pl?.id ?? null, place_name: pl?.name ?? SOMEWHERE, lat, lon };
+  if (pl) return { place_id: pl.id, place_name: pl.name, area: null, lat, lon };
+  const area = areaOf(lat, lon);
+  return { place_id: null, place_name: area?.label ?? SOMEWHERE, area, lat, lon };
 }
 
 function centroid(pts: readonly TrackPoint[]): { lat: number; lon: number } {
@@ -287,8 +298,8 @@ export function segmentTrips(
     if (m.kind === 'stop') continue;
     const before = out[k - 1];
     const after = out[k + 1];
-    if (before?.kind === 'stop' && before.end_ms === m.start_ms) m.from = { ...m.from, place_id: before.place_id, place_name: before.place_name };
-    if (after?.kind === 'stop' && after.start_ms === m.end_ms) m.to = { ...m.to, place_id: after.place_id, place_name: after.place_name };
+    if (before?.kind === 'stop' && before.end_ms === m.start_ms) m.from = { ...m.from, place_id: before.place_id, place_name: before.place_name, area: before.area };
+    if (after?.kind === 'stop' && after.start_ms === m.end_ms) m.to = { ...m.to, place_id: after.place_id, place_name: after.place_name, area: after.area };
   }
   const tail = out[out.length - 1];
   if (tail?.kind === 'stop') tail.open = tail.end_ms === pts[n - 1]!.ts;

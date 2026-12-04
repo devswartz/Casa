@@ -43,6 +43,7 @@ import { join } from 'node:path';
 import { dayRange, haversineM, type Place } from './people.js';
 import { badgeOf, localDay, unpaused } from './fun.js';
 import { segmentTrips, type MoveSeg } from './trips.js';
+import { areaOf } from './area-names.js';
 import { soloFacts, thinReason, togetherFacts } from './wrapped-text.js';
 
 const MIN = 60_000;
@@ -125,6 +126,8 @@ export interface Move {
 interface DayAgg { day: string; points: number; moves: Move[] }
 
 export interface PlaceStat { id: string; name: string; kind: string | null; visits: number; dwell_ms: number }
+/** Unsaved stays grouped by the town they were in or near ("Oshkosh, WI"), named on this server (src/area-names.ts). */
+export interface AreaStat { name: string; visits: number; dwell_ms: number }
 interface VisitSpan { a: number; b: number; id: string | null; lat: number | null; lon: number | null }
 export interface Cell { lat: number; lon: number; n: number }
 export interface Night { day: string; away: boolean; place: string | null; lat: number | null; lon: number | null }
@@ -143,6 +146,7 @@ export interface PersonData {
   byDay: Map<string, { m: number; trips: number }>;
   home_ms: number;
   places: PlaceStat[];
+  areas: AreaStat[];
   spans: VisitSpan[];
   new_places: Array<{ id: string; name: string; first_ms: number }>;
   heat: Cell[];
@@ -178,6 +182,8 @@ export interface WrappedView {
   stats: Record<string, number | null>;
   chart: { unit: 'month' | 'day'; bars: Array<{ key: string; label: string; miles: number; trips: number }> };
   top_places: PlaceStat[];
+  /** Solo only: unsaved stays by area, most visits first. */
+  top_areas?: AreaStat[];
   new_places: Array<{ id: string; name: string; first_ms: number }>;
   nights: { away: number; unknown: number; longest_stretch: number };
   busiest: { day: string; label: string; miles: number; trips: number } | null;
@@ -369,6 +375,7 @@ export class Wrapped {
     // Visits: time at places, first-ever visits.
     const spans: VisitSpan[] = [];
     const tally = new Map<string, PlaceStat>();
+    const areaTally = new Map<string, AreaStat>();
     let home_ms = 0;
     let lastA = -Infinity; let lastId = 0;
     let covered = -Infinity;
@@ -392,6 +399,14 @@ export class Wrapped {
             t.dwell_ms += y - x;
             if (y - x >= VISIT_MIN_MS) t.visits += 1;
             tally.set(r.place_id, t);
+          } else if (r.lat !== null && r.lon !== null) {
+            // An unsaved stay counts toward the town it was in or near; a far one ("12 mi N of") is not "in" anywhere.
+            const ar = areaOf(r.lat, r.lon);
+            if (!ar?.place || (ar.band !== 'in' && ar.band !== 'near')) continue;
+            const t = areaTally.get(ar.place) ?? { name: ar.place, visits: 0, dwell_ms: 0 };
+            t.dwell_ms += y - x;
+            if (y - x >= VISIT_MIN_MS) t.visits += 1;
+            areaTally.set(ar.place, t);
           }
         }
       }
@@ -399,6 +414,8 @@ export class Wrapped {
       const last = rows[rows.length - 1]!; lastA = last.a; lastId = last.id;
       await tick();
     }
+    const areasOut = [...areaTally.values()].filter((t) => t.visits > 0)
+      .sort((a, b) => b.visits - a.visits || b.dwell_ms - a.dwell_ms || a.name.localeCompare(b.name));
     const placesOut = [...tally.values()].filter((t) => t.visits > 0)
       .sort((a, b) => b.visits - a.visits || b.dwell_ms - a.dwell_ms || a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
 
@@ -443,7 +460,7 @@ export class Wrapped {
       nights.push({ day: d.day, away: !atHome, place: v.place_id, lat: v.lat, lon: v.lon });
     }
 
-    return { key, name, period, days_with_data: withData, drive_m, drives, drive_ms, walk_m, walks, top_mps: top, longest, moves, byDay, home_ms, places: placesOut, spans, new_places, heat, nights };
+    return { key, name, period, days_with_data: withData, drive_m, drives, drive_ms, walk_m, walks, top_mps: top, longest, moves, byDay, home_ms, places: placesOut, areas: areasOut, spans, new_places, heat, nights };
   }
 
   // -------------------------------------------------------------- views --
@@ -498,7 +515,7 @@ export class Wrapped {
     return {
       ok: true, scope: 'me', person: { key, name: me.name }, with: [], period, years,
       note: this.deps.hidden(key) ? 'You have hidden your stats, so you are left out of the together page and the weekly recap. This page is only for you.' : null,
-      stats, chart: bars, top_places: me.places.slice(0, 8), new_places: me.new_places, nights, busiest, longest_drive: longest, most_together_day: null, walks,
+      stats, chart: bars, top_places: me.places.slice(0, 8), top_areas: me.areas.slice(0, 5), new_places: me.new_places, nights, busiest, longest_drive: longest, most_together_day: null, walks,
       heat: this.heatView([me.heat]), facts, generated_ms: now,
     };
   }

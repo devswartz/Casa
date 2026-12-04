@@ -418,8 +418,20 @@ test('engine: somewhere new fires once for a 15-min stop at a spot unvisited in 
   for (let i = 0; i <= 18; i += 2) r.pts.vida.push({ ts: now - 20 * MIN + i * MIN, ...at(spot, (i % 4) * 5), accuracy: 12 });
   await r.smart.observe('vida');
   r.clock.now += 2 * MIN; await r.smart.observe('vida');
-  assert.deepEqual(titles(r), ['devon: Vida stopped somewhere new near Home 🧭']);
+  // The stop is named by its area from the built-in town list ("in Oshkosh, WI"), never a coordinate.
+  const { areaOf, _setGazetteer } = await import('../dist/area-names.js');
+  assert.deepEqual(titles(r), [`devon: Vida stopped somewhere new ${areaOf(spot.lat, spot.lon).at} 🧭`]);
   assert.doesNotMatch(JSON.stringify(r.sent[0].payload), /\d+\.\d{3}/, 'no coordinates');
+  // Without the town list it falls back to the nearest saved place.
+  _setGazetteer(null);
+  try {
+    const g = rig({ now });
+    g.smart.setOn('devon', 'vida', 'new_place', null, true);
+    g.pts.vida.push(...r.pts.vida);
+    await g.smart.observe('vida');
+    g.clock.now += 2 * MIN; await g.smart.observe('vida');
+    assert.deepEqual(titles(g), ['devon: Vida stopped somewhere new near Home 🧭']);
+  } finally { _setGazetteer(undefined); }
   // Control: the same stop at a spot visited last week says nothing.
   const v = rig({ now });
   v.smart.setOn('devon', 'vida', 'new_place', null, true);

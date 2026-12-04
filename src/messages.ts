@@ -68,6 +68,8 @@ export interface MsgLive {
   key: string;
   place_name: string | null;
   geocode: string | null;
+  /** Outside a saved place: its area, worked out on this server (src/area-names.ts). Null while paused. */
+  area?: { at: string | null } | null;
   last_ms: number | null;
   battery: number | null;
   kind: 'person' | 'tracker';
@@ -138,7 +140,7 @@ export function okayBody(name: string, live: MsgLive | null, paused: boolean, no
   const who = firstWord(name);
   if (paused) return `${who} is okay · sharing is paused`;
   if (!live || live.last_ms == null) return `${who} is okay · no recent location`;
-  const where = live.place_name ? `at ${live.place_name}` : live.geocode ? `near ${live.geocode}` : 'out and about';
+  const where = live.place_name ? `at ${live.place_name}` : live.area?.at ? live.area.at : live.geocode ? `near ${live.geocode}` : 'out and about';
   const bat = live.battery != null ? ` · 🔋 ${Math.round(live.battery)}%` : '';
   return `${who} is okay · ${where}, ${agoWords(live.last_ms, now)}${bat}`;
 }

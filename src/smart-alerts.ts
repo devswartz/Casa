@@ -236,6 +236,8 @@ export interface SmartEvent {
   place_id: string;
   /** For the words: a saved place's name only. */
   place: string | null;
+  /** new_place: the stop's area phrase ("near Oshkosh, WI", src/area-names.ts), or absent. */
+  area?: string;
   /** One episode = one push per viewer: a trip, a day, a visit, a silence. */
   episode: string;
   min?: number;
@@ -638,7 +640,8 @@ export class SmartAlerts {
         }
         if (n.answer !== 'no') continue;
         const near = nearestPlace(places, stop.lat, stop.lon, this.cfg.nearPlaceM);
-        add({ person, kind: 'new_place', place_id: '', place: near?.name ?? null, episode: String(stop.start_ms) }, r.viewer);
+        const area = stop.area?.at ?? undefined;
+        add({ person, kind: 'new_place', place_id: '', place: near?.name ?? null, ...(area ? { area } : {}), episode: String(stop.start_ms) }, r.viewer);
       }
     }
     return new Map([...out.values()].map((s) => [s.ev, s.viewers]));
@@ -755,10 +758,10 @@ export class SmartAlerts {
 
   private async deliver(pc: { key: string; name: string }, ev: SmartEvent, send: string[], skipped: Array<{ user: string; why: SmartSkip }>, now: number): Promise<SmartLogEntry> {
     const dry = this.deps.mode === 'dry-run';
-    const pool = smartPool({ kind: ev.kind, place: ev.place, tracker: ev.tracker, notCharging: ev.not_charging });
+    const pool = smartPool({ kind: ev.kind, place: ev.place, area: ev.area, tracker: ev.tracker, notCharging: ev.not_charging });
     const index = pickIndex(pool.list.length, this.lastLine.get(pool.key), this.deps.pick ?? randomPicker);
     this.lastLine.set(pool.key, index);
-    const words = (self: boolean) => smartText({ kind: ev.kind, who: pc.name, place: ev.place, min: ev.min, time: ev.time, pct: ev.pct, notCharging: ev.not_charging, tracker: ev.tracker, with: ev.with, why: ev.why }, index, self);
+    const words = (self: boolean) => smartText({ kind: ev.kind, who: pc.name, place: ev.place, area: ev.area, min: ev.min, time: ev.time, pct: ev.pct, notCharging: ev.not_charging, tracker: ev.tracker, with: ev.with, why: ev.why }, index, self);
     const base = { at: now, person: pc.key, kind: ev.kind, place: ev.place, title: words(false).title, dry_run: dry, skipped };
     if (send.length === 0) return this.record({ ...base, to: [], errors: [] });
     const errors: string[] = [];
