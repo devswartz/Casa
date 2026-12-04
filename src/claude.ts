@@ -192,6 +192,20 @@ export interface SessionRow {
 export type TeamRole = 'manager' | 'worker' | 'deploy';
 
 /** A push body: one line, at most this long (APNs shows about two lines on a lock screen). */
+/**
+ * The overview as the phone's socket carries it: every field the list, the
+ * side bar and the header draw, without each row's `task` and `report` text.
+ * Those two were ~76% of a 1.5 MB frame (250 rows, 2026-12-03) that went out
+ * uncompressed (Cloudflare does not compress WebSocket frames) on every usage
+ * reading — 9-18 MB/min to an open Claude page. Only an open worker's head
+ * shows them, and it reads the full row from GET /sessions/:id and from its
+ * `session` frames. GET /api/v1/claude keeps the full rows (brotli'd by CF).
+ */
+export function phoneOverviewFrame(ov: { sessions: SessionRow[] } & Record<string, unknown>): string {
+  const sessions = ov.sessions.map((row) => { const { task: _t, report: _r, ...rest } = row; return rest; });
+  return JSON.stringify({ type: 'overview', ...ov, sessions });
+}
+
 export const PUSH_BODY_MAX = 180;
 export function pushClip(v: unknown, n = PUSH_BODY_MAX): string {
   const t = String(v ?? '').replace(/\s+/g, ' ').trim();
@@ -1769,7 +1783,7 @@ export class ClaudeHub {
     const gone = () => this.phones.delete(p);
     ws.on('close', gone);
     ws.on('error', gone);
-    ws.send(JSON.stringify({ type: 'overview', ...this.overview() }));
+    ws.send(phoneOverviewFrame(this.overview()));
   }
 
   private fanOut(row: SessionRow, seq: number, ts: number, e: Record<string, unknown>): void {
@@ -1783,7 +1797,8 @@ export class ClaudeHub {
   }
 
   broadcastOverview(): void {
-    const f = JSON.stringify({ type: 'overview', ...this.overview() });
+    if (!this.phones.size) return;
+    const f = phoneOverviewFrame(this.overview());
     for (const p of this.phones) if (p.ws.readyState === 1) p.ws.send(f);
   }
 
