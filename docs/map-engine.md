@@ -207,7 +207,7 @@ What shipped:
    being served (line-start `import … from`, `export … from`, bare `import '…'`;
    dynamic `import()` is not followed), so in the image the hints carry the
    Docker-stamped `?v=<hash>` and are byte-for-byte the URLs the imports
-   resolve to; in a dev checkout they say `?v=52` and match the same way. It is
+   resolve to; in a dev checkout they say `?v=53` and match the same way. It is
    cached and recomputed when index.html or any module in the graph changes
    (one stat per module per shell load). `CASA_MODULE_PRELOAD=off` serves
    index.html untouched. The Docker build fails if the list is empty or names
@@ -234,7 +234,7 @@ What shipped:
    loads, so it downloads with the modules instead of after them.
 
 Kept, checked: the `?v=` convention and the Dockerfile sed (the lazy
-`import('./x.js?v=52')` strings are stamped like any other); the service
+`import('./x.js?v=53')` strings are stamped like any other); the service
 worker (preloaded and lazy modules are same-origin `/assets/…?v=<this>` so
 they are `shell`, cache-first; `public` passes `storable()`); the iOS shell
 (it loads the same origin, so it gets the same HTML); the demo (same image);
