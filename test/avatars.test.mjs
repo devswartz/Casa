@@ -9,10 +9,11 @@
  *
  *  1. VALIDATION — magic bytes, not Content-Type; HEIC, junk, tiny, huge,
  *     corrupt are refused with a reason.
- *  2. PROCESSING — the ring is found where it was drawn (hair ignored), the
- *     crops stay inside it, both outputs are circular WebPs of the right size
- *     with no ring colour in them; a plain photo is centre-cropped; focus
- *     moves the map crop and is clamped inside the circle.
+ *  2. PROCESSING — the art is used as supplied: its outline is found (hair
+ *     that overhangs the ring kept, an oval ring not clipped to a circle),
+ *     the white page is transparent with no pale fringe, the ring is kept;
+ *     both outputs are transparent WebPs of the right size; a plain photo is
+ *     centre-cropped and circle-masked.
  *  3. STORE — put/replace/use/remove, files swept, a second connection
  *     (the seed beside the live server) is seen without a restart, unsafe
  *     keys refused.
@@ -49,7 +50,7 @@ process.env.CASA_HA_URL = '';
 process.env.CASA_HA_TOKEN = '';
 
 const AV = await import('../dist/avatars.js');
-const { Avatars, PhotoRejected, processPhoto, sniffImage, findFrame, clampFocus, parseFocus, crops, MAP_PX, FULL_PX } = AV;
+const { Avatars, PhotoRejected, processPhoto, sniffImage, findFrame, MAP_PX, FULL_PX } = AV;
 const { PersonIcons } = await import('../dist/person-icons.js');
 const { People } = await import('../dist/people.js');
 const { registerRoutes } = await import('../dist/routes.js');
@@ -110,59 +111,72 @@ test('validation: magic bytes decide, not the Content-Type; junk, HEIC, tiny, hu
 
 // ------------------------------------------------------------ processing ---
 
-test('processing: a framed portrait — ring found where drawn (hair over it ignored), stripped, circular WebPs', async () => {
+test('processing: framed art as supplied — outline found (hair kept), white page transparent, ring kept, no fringe', async () => {
   const out = await processPhoto(await framed('png'));
   const f = out.frame;
-  assert.equal(f.kind, 'ring');
-  assert.ok(Math.abs(f.cx - RING.cx) <= 3 && Math.abs(f.cy - RING.cy) <= 3, `centre ${f.cx},${f.cy}`);
-  assert.ok(Math.abs(f.ringR - RING.r) <= 4, `outer radius ${f.ringR}`);
-  assert.ok(Math.abs(f.ringT - RING.t) <= 3, `thickness ${f.ringT}`);
-  assert.ok(f.r < RING.r - RING.t && f.r > RING.r - RING.t - 15, `inner radius ${f.r} sits just inside the band`);
+  assert.equal(f.kind, 'art');
+  /* The outline's box is the ring's, stretched up to the hair that pokes out over it. */
+  const top = RING.cy - RING.r + 10 - 70, bottom = RING.cy + RING.r;
+  assert.ok(Math.abs(f.side - (bottom - top)) <= 4, `side ${f.side}, expected ~${bottom - top}`);
+  assert.ok(Math.abs(f.top - top) <= 4, `top ${f.top}`);
+  assert.ok(Math.abs(f.left + f.side / 2 - RING.cx) <= 4, `centred on the ring horizontally (${f.left + f.side / 2})`);
+  const at = (r, size, sx, sy) => px(r, Math.round(((sx - f.left) / f.side) * size), Math.round(((sy - f.top) / f.side) * size));
   for (const [name, buf, size] of [['map', out.map, MAP_PX], ['full', out.full, FULL_PX]]) {
     const m = await sharp(buf).metadata();
     assert.equal(m.format, 'webp', name);
     assert.equal(m.width, size); assert.equal(m.height, size);
-    assert.ok(m.hasAlpha, `${name} is a circle (alpha outside it)`);
+    assert.ok(m.hasAlpha, `${name}: transparent outside the art`);
     const r = await rawOf(buf);
-    assert.equal(px(r, 1, 1)[3], 0, `${name}: the corner is transparent`);
-    assert.equal(px(r, size >> 1, size >> 1)[3], 255, `${name}: the centre is opaque`);
-    /* No ring colour anywhere inside: walk a circle just inside the edge. */
-    for (let k = 0; k < 64; k++) {
-      const a = (k / 64) * 2 * Math.PI, rr = size / 2 - 3;
-      const [R, G, B, A] = px(r, Math.round(size / 2 + Math.cos(a) * rr), Math.round(size / 2 + Math.sin(a) * rr));
-      if (A < 200) continue;
-      const dark = 0.299 * R + 0.587 * G + 0.114 * B < 110 && R - B < 60;
-      const hair = Math.abs(R - 0x5a) < 30 && Math.abs(G - 0x3a) < 30 && Math.abs(B - 0x22) < 30;
-      assert.ok(!dark || hair, `${name}: ring colour at the edge (${R},${G},${B}) angle ${k}`);
-    }
+    assert.equal(px(r, 1, 1)[3], 0, `${name}: the page corner is transparent`);
+    assert.equal(px(r, size - 2, size - 2)[3], 0, `${name}: so is the far corner`);
+    assert.equal(at(r, size, RING.cx, RING.cy)[3], 255, `${name}: the centre is opaque`);
+    /* The ring is KEPT: on the ring's middle, left of centre, dark brown, opaque. */
+    const [R, G, B, A] = at(r, size, RING.cx - (RING.r - RING.t / 2), RING.cy);
+    assert.equal(A, 255, `${name}: the ring is opaque`);
+    assert.ok(R < 110 && G < 80 && B < 70, `${name}: the ring is still brown (${R},${G},${B})`);
+    /* The hair over the top of the ring is kept (a disc mask would cut it). */
+    const hair = at(r, size, RING.cx, RING.cy - RING.r - 20);
+    assert.equal(hair[3], 255, `${name}: hair outside the ring is kept`);
+    assert.ok(Math.abs(hair[0] - 0x5a) < 30, `${name}: and it is hair-coloured (${hair})`);
+    /* No pale fringe: every visible pixel is art, never page-white mixed in. */
+    let fringe = 0;
+    for (let i = 0; i < r.data.length; i += 4) if (r.data[i + 3] >= 128 && Math.min(r.data[i], r.data[i + 1], r.data[i + 2]) > 235) fringe++;
+    assert.equal(fringe, 0, `${name}: no white pixels left`);
+    /* Outside the ring (not under the hair), beside it: transparent. */
+    assert.equal(at(r, size, RING.cx - RING.r + 8, RING.cy - RING.r + 8)[3], 0, `${name}: the page between ring and corner is gone`);
   }
-  assert.ok(out.map.length < 12_000, `the map version is small (${out.map.length} B)`);
+  assert.ok(out.map.length < 14_000, `the map version is small (${out.map.length} B)`);
 });
 
-test('processing: a plain photo is centre-cropped; findFrame is pure and falls back', async () => {
+test('processing: an oval ring keeps its shape (not clipped to a circle); a page-white pocket walled off by hair is cleared', async () => {
+  /* Wider than tall, with a thin hair loop above it enclosing a pocket of page. */
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="900" height="800"><rect width="900" height="800" fill="#fff"/>
+    <ellipse cx="450" cy="420" rx="390" ry="330" fill="#fbe7d4" stroke="#4b2e1f" stroke-width="24"/>
+    <path d="M300 130 C 330 20, 560 20, 600 130" fill="none" stroke="#5a3a22" stroke-width="5"/>
+    <ellipse cx="450" cy="420" rx="120" ry="150" fill="#e0a37c"/></svg>`;
+  const out = await processPhoto(await sharp(Buffer.from(svg)).png().toBuffer());
+  assert.equal(out.frame.kind, 'art');
+  const r = await rawOf(out.full), n = FULL_PX;
+  const f = out.frame;
+  const at = (sx, sy) => px(r, Math.round(((sx - f.left) / f.side) * n), Math.round(((sy - f.top) / f.side) * n));
+  assert.equal(at(450 - 385, 420)[3], 255, 'the oval\'s far left edge (outside any inscribed circle) is kept');
+  assert.equal(at(450 + 385, 420)[3], 255, 'and the right');
+  assert.equal(at(450, 70)[3], 0, 'the pocket under the hair loop is page, so transparent');
+  assert.equal(px(r, 1, 1)[3], 0);
+});
+
+test('processing: a plain photo is centre-cropped to a circle; findFrame is pure and falls back', async () => {
   const out = await processPhoto(await plain());
   assert.equal(out.frame.kind, 'centre');
-  assert.equal(out.frame.r, 300, 'the inscribed circle of the centre square');
+  assert.equal(out.frame.side, 600, 'the centre square');
+  assert.equal(out.frame.left, 150);
   assert.equal((await sharp(out.map).metadata()).width, MAP_PX);
-  // An all-white page has no ring: centre, never a made-up circle.
+  const r = await rawOf(out.map);
+  assert.equal(px(r, 1, 1)[3], 0, 'circle mask: the corner is transparent');
+  assert.equal(px(r, MAP_PX >> 1, MAP_PX >> 1)[3], 255);
+  // An all-white page has no art: centre, never a made-up shape.
   const white = Buffer.alloc(200 * 200 * 3, 255);
   assert.equal(findFrame(white, 200, 200).kind, 'centre');
-});
-
-test('focus: clamped inside the circle, parsed strictly, moves the map crop only', () => {
-  const z = clampFocus({ x: 0.9, y: 0, r: 0.5 });
-  assert.ok(Math.hypot(z.x, z.y) + z.r <= 1 + 1e-9, 'the map crop can never reach the ring');
-  assert.equal(clampFocus({ x: 0, y: 0, r: 0.05 }).r, 0.3, 'not absurdly tight');
-  assert.equal(parseFocus(null), null);
-  assert.equal(parseFocus({ x: 'a', y: 0, r: 0.5 }), null);
-  assert.equal(parseFocus({ x: 0, y: 0, r: 0 }), null);
-  assert.equal(parseFocus({ x: 2, y: 0, r: 0.5 }), null);
-  assert.deepEqual(parseFocus({ x: '-0.1', y: '-0.3', r: '0.6' }), { x: -0.1, y: -0.3, r: 0.6 });
-  const f = { kind: 'ring', w: 800, h: 800, cx: 400, cy: 400, r: 300, ringR: 340, ringT: 26 };
-  const a = crops(f), b = crops(f, { x: -0.1, y: -0.3, r: 0.6 });
-  assert.deepEqual(a.full, b.full, 'the full portrait does not move');
-  assert.deepEqual(b.map, { cx: 370, cy: 310, r: 180 });
-  assert.ok(a.map.cy < 400, 'the default lifts the crop toward the face');
 });
 
 // ----------------------------------------------------------------- store ---
@@ -251,13 +265,11 @@ test('API: yourself or an admin (the collar too); a member for another 403; hidd
   assert.equal(r.statusCode, 404, 'no `people` surface, no photos');
   r = await h.upload('miley', 'devon', 'admin', await framed('png'), 'image/png');
   assert.equal(r.statusCode, 200, 'an admin sets the dog\'s, who has no login');
-  r = await h.upload('devon', 'devon', 'admin', await plain(), 'image/webp', '?fx=0&fy=-0.1&fr=0.7');
+  r = await h.upload('devon', 'devon', 'admin', await plain(), 'image/webp');
   assert.equal(r.statusCode, 200, 'the Content-Type is not trusted; the bytes are a JPEG and that is fine');
   r = await h.upload('devon', 'devon', 'admin', Buffer.from('not an image at all, just text bytes'));
   assert.equal(r.statusCode, 400);
   assert.equal(r.json().error, 'bad_image');
-  r = await h.upload('devon', 'devon', 'admin', img, 'image/jpeg', '?fx=5&fy=0&fr=0.5');
-  assert.equal(r.statusCode, 400, 'a malformed focus is refused, not guessed');
   r = await h.app.inject({ method: 'PUT', url: '/api/v1/people/devon/photo', headers: h.as('devon', 'admin'), payload: { photo: 'x' } });
   assert.equal(r.statusCode, 415);
   r = await h.app.inject({ method: 'DELETE', url: '/api/v1/people/devon/photo', headers: h.as('vida', 'member') });

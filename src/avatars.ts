@@ -10,31 +10,29 @@
  * PROCESSING IS SERVER-SIDE, WITH sharp, because sharp is already a
  * dependency (src/archive.ts makes the footage thumbnails with it), so doing
  * it here costs no new package and gives every client — the web page, the
- * iOS shell, tools/seed-avatars.mjs — exactly the same crop. The browser
+ * iOS shell, tools/seed-avatars.mjs — exactly the same result. The browser
  * only shrinks a camera-roll picture to ≤1600 px JPEG before upload (which
  * also turns an iPhone HEIC into something sharp's prebuilt libvips reads).
  *
- * One upload makes two files:
+ * One upload makes two files, both transparent WebPs:
  *
- *   map   128 px, a circle (alpha outside it), cropped TIGHT to the face: the
- *         marker on the map is ~36 px across, so every pixel spent on
- *         shoulders or background is a pixel the face does not get.
- *   full  256 px, the whole inner portrait, a circle too: the chooser's
- *         preview and anywhere a bigger avatar is wanted.
+ *   map   160 px — the marker is ~36 px across; 160 stays crisp at 3x.
+ *   full  320 px — the chooser's preview and anywhere a bigger avatar is wanted.
  *
- * The ring in the person's colour is NOT baked in: it is CSS (a border in
- * `hsl(var(--h) …)`), so changing someone's accent recolours it at once and
- * an old file never shows a stale colour.
+ * THE SUPPLIED ART IS SHOWN AS IT IS. The household's portraits are
+ * illustrations inside a brown ring on a white page. Nothing is cropped to
+ * the face and the ring is kept (it is part of the art); the only change is
+ * that the white OUTSIDE the artwork becomes transparent. The outline is
+ * found, not assumed to be a circle: the white that touches the page edge is
+ * flood-filled, and what it cannot reach is the artwork — so a ring that is
+ * slightly oval, or hair and a bandana that poke out of it, keep their true
+ * shape instead of being clipped. Along the outline the alpha is graded from
+ * how far a pixel is from white and the white that bled into it is taken back
+ * out of the colour, so no pale fringe shows on a dark map tile.
  *
- * FRAMED PORTRAITS. The household's portraits are illustrations inside a
- * thick dark ring on a white page. A ring baked into a 36 px marker is mush,
- * and the white margin wastes a third of the width. So the analysis looks for
- * exactly that shape: white page, then a dark circular band. It fits a circle
- * to where the band starts along 48 rays from the centre (rays that hit hair
- * breaking out of the frame land outside the fit and are dropped), measures
- * the band's thickness, and crops to the circle INSIDE it. Anything that is
- * not that shape (an ordinary photo) is cropped to its centre square. The
- * found geometry is returned, so a test can hold the detection to it.
+ * Anything that is not that shape (an ordinary photo: no white page) is cut
+ * to its centre square and a circle. The found geometry is returned so a test
+ * can hold the detection to it.
  *
  * STORAGE: files named `<key>.<v>.<size>.webp`, `v` the upload's millisecond
  * stamp, so a URL carrying `?v=` can be cached forever; one row per person in
@@ -50,10 +48,10 @@ import { join } from 'node:path';
 
 /** Upload ceiling. A phone photo straight off the camera roll is ~3–6 MB. */
 export const PHOTO_MAX_BYTES = 12 * 1024 * 1024;
-/** Smaller than this cannot make a 128 px marker without inventing pixels. */
+/** Smaller than this cannot make a 160 px marker without inventing pixels. */
 export const PHOTO_MIN_PX = 96;
-export const MAP_PX = 128;
-export const FULL_PX = 256;
+export const MAP_PX = 160;
+export const FULL_PX = 320;
 export type PhotoSize = 'map' | 'full';
 export const PHOTO_SIZES: readonly PhotoSize[] = ['map', 'full'];
 
@@ -72,156 +70,197 @@ export function sniffImage(buf: Buffer): 'jpeg' | 'png' | 'webp' | 'heic' | null
 
 /** Where a portrait sits in the (oriented, ≤1600 px) working image. */
 export interface Frame {
-  /** 'ring' — a framed portrait was found; 'centre' — plain photo, centre square. */
-  kind: 'ring' | 'centre';
+  /** 'art' — framed artwork on a white page; 'centre' — plain photo, centre square. */
+  kind: 'art' | 'centre';
   w: number; h: number;
-  /** Centre and radius of the circle INSIDE the ring (or the centre square's inscribed circle). */
-  cx: number; cy: number; r: number;
-  /** The ring's outer radius and thickness; 0 for 'centre'. */
-  ringR: number; ringT: number;
+  /** The square that is cut out (may overhang the image on a side: that part is transparent). */
+  left: number; top: number; side: number;
+  /** 'art' only: per-pixel alpha (0–255, w×h) — null for 'centre', whose mask is a circle. */
+  alpha: Uint8Array | null;
 }
 
 const WORK_PX = 1600;
-const RAYS = 48;
-
-/** Kasa least-squares circle through points. */
-function fitCircle(pts: Array<[number, number]>): { cx: number; cy: number; r: number } | null {
-  const n = pts.length;
-  if (n < 3) return null;
-  let sx = 0, sy = 0;
-  for (const [x, y] of pts) { sx += x; sy += y; }
-  const mx = sx / n, my = sy / n;
-  let suu = 0, svv = 0, suv = 0, suuu = 0, svvv = 0, suvv = 0, svuu = 0;
-  for (const [x, y] of pts) {
-    const u = x - mx, v = y - my;
-    suu += u * u; svv += v * v; suv += u * v;
-    suuu += u * u * u; svvv += v * v * v; suvv += u * v * v; svuu += v * u * u;
-  }
-  const det = suu * svv - suv * suv;
-  if (Math.abs(det) < 1e-9) return null;
-  const a = (suuu + suvv) / 2, b = (svvv + svuu) / 2;
-  const uc = (a * svv - b * suv) / det, vc = (b * suu - a * suv) / det;
-  return { cx: mx + uc, cy: my + vc, r: Math.sqrt(uc * uc + vc * vc + (suu + svv) / n) };
-}
-
-const median = (a: number[]): number => { const s = [...a].sort((x, y) => x - y); return s.length ? s[s.length >> 1]! : 0; };
+/** Whiter than this on every channel is page, not art (JPEG noise stays above it). */
+const PAGE = 236;
+/** The darkest ring colour the alpha ramp assumes; anything darker is fully opaque. */
+const INK = 60;
+/** Colourless and at least this light is page too (a halo, not art). */
+const HALO = 205;
 
 /**
- * Find the framed portrait in raw RGB pixels, or fall back to the centre
- * square. Pure: no I/O, so the tests can feed it synthetic frames.
+ * Find framed artwork on a white page in raw RGB pixels, or fall back to the
+ * centre square. Pure: no I/O, so the tests can feed it synthetic frames.
  */
 export function findFrame(px: Buffer, w: number, h: number): Frame {
-  const at = (x: number, y: number): [number, number, number] => {
-    const i = (Math.min(h - 1, Math.max(0, y | 0)) * w + Math.min(w - 1, Math.max(0, x | 0))) * 3;
-    return [px[i]!, px[i + 1]!, px[i + 2]!];
+  const side0 = Math.min(w, h);
+  const centre: Frame = { kind: 'centre', w, h, left: Math.round((w - side0) / 2), top: Math.round((h - side0) / 2), side: side0, alpha: null };
+  const lo = (i: number) => Math.min(px[i * 3]!, px[i * 3 + 1]!, px[i * 3 + 2]!);
+  /* Page: white, or the grey-white of a JPEG halo around a fine hair (pale and
+     colourless; the art's own cream and skin have a tint). */
+  const page = (i: number) => {
+    const l = lo(i);
+    return l >= PAGE || (l >= HALO && Math.max(px[i * 3]!, px[i * 3 + 1]!, px[i * 3 + 2]!) - l <= 14);
   };
-  const white = (x: number, y: number) => Math.min(...at(x, y)) >= 228;
-  const dark = (x: number, y: number) => { const [r, g, b] = at(x, y); return 0.299 * r + 0.587 * g + 0.114 * b < 125; };
-  const side = Math.min(w, h);
-  const centre: Frame = { kind: 'centre', w, h, cx: w / 2, cy: h / 2, r: side / 2, ringR: 0, ringT: 0 };
 
   /* A framed portrait sits on a white page: the whole border is white. */
   let edge = 0, edgeWhite = 0;
   for (let i = 0; i < 200; i++) {
     const t = i / 200;
     for (const [x, y] of [[t * (w - 1), 0], [t * (w - 1), h - 1], [0, t * (h - 1)], [w - 1, t * (h - 1)]] as Array<[number, number]>) {
-      edge++; if (white(x, y)) edgeWhite++;
+      edge++; if (page(Math.round(y) * w + Math.round(x))) edgeWhite++;
     }
   }
   if (edgeWhite / edge < 0.97) return centre;
 
-  /* Along each ray, from outside in: the first non-white pixel, and how long
-     the dark run starting there lasts (the ring's thickness on that ray). */
-  const ox = w / 2, oy = h / 2;
-  const hits: Array<{ x: number; y: number; t: number }> = [];
-  for (let k = 0; k < RAYS; k++) {
-    const a = (2 * Math.PI * k) / RAYS, dx = Math.cos(a), dy = Math.sin(a);
-    const far = Math.min(dx ? Math.abs((dx > 0 ? w - 1 - ox : ox) / dx) : Infinity, dy ? Math.abs((dy > 0 ? h - 1 - oy : oy) / dy) : Infinity);
-    let d = far;
-    while (d > 0 && white(ox + dx * d, oy + dy * d)) d--;
-    if (d <= side * 0.15) continue;
-    /* The band's outer edge is anti-aliased: skip a few half-tone pixels. */
-    for (let s = 0; s < 6 && d > 0 && !dark(ox + dx * d, oy + dy * d); s++) d--;
-    let t = 0;
-    while (d - t > 0 && dark(ox + dx * (d - t), oy + dy * (d - t))) t++;
-    if (t >= 2) hits.push({ x: ox + dx * d, y: oy + dy * d, t });
+  /* Flood the page from every white border pixel (4-connected). */
+  const bg = new Uint8Array(w * h);
+  const stack: number[] = [];
+  const seed = (i: number) => { if (!bg[i] && page(i)) { bg[i] = 1; stack.push(i); } };
+  for (let x = 0; x < w; x++) { seed(x); seed((h - 1) * w + x); }
+  for (let y = 0; y < h; y++) { seed(y * w); seed(y * w + w - 1); }
+  while (stack.length) {
+    const i = stack.pop()!, x = i % w;
+    if (x > 0) seed(i - 1);
+    if (x < w - 1) seed(i + 1);
+    if (i >= w) seed(i - w);
+    if (i < w * (h - 1)) seed(i + w);
   }
-  if (hits.length < RAYS * 0.5) return centre;
-  let fit = fitCircle(hits.map((p) => [p.x, p.y]));
-  if (!fit) return centre;
-  /* Hair or ears breaking out of the frame hit first and land well outside
-     the circle; drop them and fit again. */
-  let inl = hits;
-  for (let pass = 0; pass < 2 && fit; pass++) {
-    const f = fit;
-    inl = hits.filter((p) => Math.abs(Math.hypot(p.x - f.cx, p.y - f.cy) - f.r) < f.r * 0.03);
-    if (inl.length < RAYS * 0.4) return centre;
-    fit = fitCircle(inl.map((p) => [p.x, p.y]));
+
+  /* Hair and bandana loops can wall off a patch of page from the rest (a pale
+     curl against white): those patches are page too. They are told from the
+     art's own whites (eyes, teeth, a bandana's print) by sitting right at the
+     outline: every pixel of the patch within ~6% of the width of the page. */
+  const reach = Math.max(6, Math.round(side0 * 0.06));
+  const dist = new Uint8Array(w * h).fill(255);
+  let front: number[] = [];
+  for (let i = 0; i < w * h; i++) if (bg[i]) { dist[i] = 0; front.push(i); }
+  for (let d = 1; d <= reach && front.length; d++) {
+    const next: number[] = [];
+    for (const i of front) {
+      const x = i % w, y = (i / w) | 0;
+      for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+        const xx = x + dx, yy = y + dy;
+        if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
+        const j = yy * w + xx;
+        if (dist[j] === 255) { dist[j] = d; next.push(j); }
+      }
+    }
+    front = next;
   }
-  if (!fit) return centre;
-  const ringT = median(inl.map((p) => p.t));
-  if (fit.r < side * 0.3 || fit.r > side * 0.55 || ringT > fit.r * 0.15) return centre;
-  /* Inside the band, plus a hair more: anti-aliasing at the band's inner
-     edge is half ring colour, and a brown hairline under a coloured CSS ring
-     reads as a double ring. */
-  const r = fit.r - ringT - Math.max(2, fit.r * 0.015);
-  return { kind: 'ring', w, h, cx: fit.cx, cy: fit.cy, r, ringR: fit.r, ringT };
-}
+  const seen = new Uint8Array(w * h);
+  for (let s0 = 0; s0 < w * h; s0++) {
+    if (bg[s0] || seen[s0] || !page(s0)) continue;
+    const comp: number[] = [s0]; seen[s0] = 1;
+    let ok = true;
+    for (let k = 0; k < comp.length; k++) {
+      const i = comp[k]!, x = i % w, y = (i / w) | 0;
+      if (dist[i] === 255) ok = false;
+      for (const j of [x > 0 ? i - 1 : -1, x < w - 1 ? i + 1 : -1, y > 0 ? i - w : -1, y < h - 1 ? i + w : -1]) {
+        if (j >= 0 && !bg[j] && !seen[j] && page(j)) { seen[j] = 1; comp.push(j); }
+      }
+    }
+    if (ok) for (const i of comp) bg[i] = 1;
+  }
 
-/**
- * Where the map crop sits, in units of the inner circle's radius: centre
- * offset (`x` right, `y` down, from the circle's centre) and radius `r`.
- * Without one, a portrait's face is assumed to sit above its centre
- * (shoulders fill the bottom), so the default lifts the crop and tightens
- * it. A portrait whose face sits elsewhere (turned, a dog's head high in the
- * frame) passes its own: tools/seed-avatars.mjs reads them from focus.json,
- * the upload route from ?fx=&fy=&fr=.
- */
-export interface Focus { x: number; y: number; r: number }
-export const DEFAULT_FOCUS: Readonly<Record<Frame['kind'], Focus>> = {
-  ring: { x: 0, y: -0.2, r: 0.72 },
-  centre: { x: 0, y: -0.08, r: 0.86 },
-};
-
-/** A focus forced inside the circle: the map crop must never reach the ring. */
-export function clampFocus(f: Focus): Focus {
-  const r = Math.min(1, Math.max(0.3, Number.isFinite(f.r) ? f.r : 0.72));
-  let x = Number.isFinite(f.x) ? f.x : 0, y = Number.isFinite(f.y) ? f.y : 0;
-  const d = Math.hypot(x, y), room = 1 - r;
-  if (d > room) { x = (x / d) * room; y = (y / d) * room; }
-  return { x, y, r };
-}
-
-/** Parse a focus from untrusted input; null when absent or malformed. */
-export function parseFocus(v: unknown): Focus | null {
-  if (!v || typeof v !== 'object') return null;
-  const o = v as Record<string, unknown>;
-  const n = (k: string) => (o[k] === undefined || o[k] === '' ? NaN : Number(o[k]));
-  const x = n('x'), y = n('y'), r = n('r');
-  if (![x, y, r].every((k) => Number.isFinite(k) && Math.abs(k) <= 1) || r <= 0) return null;
-  return clampFocus({ x, y, r });
-}
-
-/**
- * The two crops, as circles in working-image pixels. `full` is the whole
- * inner portrait; `map` is the face, per `focus`.
- */
-export function crops(f: Frame, focus?: Focus | null): Record<PhotoSize, { cx: number; cy: number; r: number }> {
-  const z = clampFocus(focus ?? DEFAULT_FOCUS[f.kind]);
-  return {
-    full: { cx: f.cx, cy: f.cy, r: f.r },
-    map: { cx: f.cx + z.x * f.r, cy: f.cy + z.y * f.r, r: f.r * z.r },
+  /* Alpha: 0 on the page; across the first few pixels of the art's edge it
+     follows how far from white the pixel is (the edge is anti-aliased, so
+     those pixels are art mixed with page); 255 deeper in. */
+  const alpha = new Uint8Array(w * h);
+  const EDGE = 3;
+  let x0 = w, y0 = h, x1 = -1, y1 = -1, solid = 0;
+  const near = (x: number, y: number): boolean => {
+    for (let dy = -EDGE; dy <= EDGE; dy++) {
+      const yy = y + dy; if (yy < 0 || yy >= h) continue;
+      for (let dx = -EDGE; dx <= EDGE; dx++) {
+        const xx = x + dx; if (xx >= 0 && xx < w && bg[yy * w + xx]) return true;
+      }
+    }
+    return false;
   };
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const i = y * w + x;
+      if (bg[i]) continue;
+      let a = 255;
+      if (near(x, y)) a = Math.max(0, Math.min(255, Math.round(((255 - lo(i)) / (255 - INK)) * 255)));
+      alpha[i] = a;
+      if (a >= 128) {
+        solid++;
+        if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+      }
+    }
+  }
+  const bw = x1 - x0 + 1, bh = y1 - y0 + 1;
+  /* A real portrait is a big blob: not a speck, not a page-wide wash. */
+  if (x1 < 0 || Math.max(bw, bh) < side0 * 0.3 || solid < bw * bh * 0.5) return centre;
+  /* Stray specks outside the main blob would stretch the box; the outline's
+     extent is what counts, and a speck is not connected to it. Keep only the
+     largest connected component's pixels (cheap: the flood above already
+     separated page from art, so labelling art components is one more pass). */
+  const comp = largestArt(alpha, w, h);
+  if (!comp) return centre;
+  const cw = comp.x1 - comp.x0 + 1, ch = comp.y1 - comp.y0 + 1;
+  const side = Math.max(cw, ch);
+  const left = Math.round(comp.x0 + cw / 2 - side / 2), top = Math.round(comp.y0 + ch / 2 - side / 2);
+  return { kind: 'art', w, h, left, top, side, alpha: comp.alpha };
+}
+
+/** Keep only the largest 8-connected region of alpha ≥ 128 (and the soft edge touching it). */
+function largestArt(alpha: Uint8Array, w: number, h: number): { alpha: Uint8Array; x0: number; y0: number; x1: number; y1: number } | null {
+  const label = new Int32Array(w * h);
+  let best = 0, bestN = 0, n = 0;
+  const sizes: number[] = [0];
+  const stack: number[] = [];
+  for (let s = 0; s < w * h; s++) {
+    if (alpha[s]! < 128 || label[s]) continue;
+    n++; let count = 0;
+    label[s] = n; stack.push(s);
+    while (stack.length) {
+      const i = stack.pop()!; count++;
+      const x = i % w, y = (i / w) | 0;
+      for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+        const xx = x + dx, yy = y + dy;
+        if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
+        const j = yy * w + xx;
+        if (alpha[j]! >= 128 && !label[j]) { label[j] = n; stack.push(j); }
+      }
+    }
+    sizes.push(count);
+    if (count > bestN) { bestN = count; best = n; }
+  }
+  if (!best) return null;
+  const out = new Uint8Array(w * h);
+  let x0 = w, y0 = h, x1 = -1, y1 = -1;
+  for (let i = 0; i < w * h; i++) {
+    if (label[i] !== best) continue;
+    out[i] = alpha[i]!;
+    const x = i % w, y = (i / w) | 0;
+    if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+  }
+  /* Bring back the soft edge pixels (alpha < 128) next to the kept region. */
+  for (let y = Math.max(0, y0 - 4); y <= Math.min(h - 1, y1 + 4); y++) {
+    for (let x = Math.max(0, x0 - 4); x <= Math.min(w - 1, x1 + 4); x++) {
+      const i = y * w + x;
+      if (out[i] || !alpha[i]) continue;
+      let touch = false;
+      for (let dy = -2; dy <= 2 && !touch; dy++) for (let dx = -2; dx <= 2; dx++) {
+        const xx = x + dx, yy = y + dy;
+        if (xx >= 0 && yy >= 0 && xx < w && yy < h && label[yy * w + xx] === best) { touch = true; break; }
+      }
+      if (touch) out[i] = alpha[i]!;
+    }
+  }
+  return { alpha: out, x0, y0, x1, y1 };
 }
 
 const circleMask = (px: number) => Buffer.from(
   `<svg xmlns="http://www.w3.org/2000/svg" width="${px}" height="${px}"><circle cx="${px / 2}" cy="${px / 2}" r="${px / 2}" fill="#fff"/></svg>`);
 
 /**
- * Bytes in, two circular WebPs out. Throws PhotoRejected for anything the
+ * Bytes in, two transparent WebPs out. Throws PhotoRejected for anything the
  * user can fix (wrong type, too big, too small, undecodable).
  */
-export async function processPhoto(buf: Buffer, focus?: Focus | null): Promise<{ map: Buffer; full: Buffer; frame: Frame }> {
+export async function processPhoto(buf: Buffer): Promise<{ map: Buffer; full: Buffer; frame: Frame }> {
   if (!Buffer.isBuffer(buf) || buf.length === 0) throw new PhotoRejected('no image in the request body');
   if (buf.length > PHOTO_MAX_BYTES) throw new PhotoRejected(`image is over ${PHOTO_MAX_BYTES / 1024 / 1024} MB`);
   const kind = sniffImage(buf);
@@ -242,21 +281,34 @@ export async function processPhoto(buf: Buffer, focus?: Focus | null): Promise<{
   }
   const { width: w, height: h } = work.info;
   const frame = findFrame(work.data, w, h);
-  const c = crops(frame, focus);
-  const out = async (size: PhotoSize, px: number): Promise<Buffer> => {
-    const { cx, cy, r } = c[size];
-    /* Clamp to the image, keeping it square. */
-    const s = Math.max(1, Math.floor(Math.min(2 * r, w, h)));
-    const left = Math.round(Math.min(w - s, Math.max(0, cx - s / 2)));
-    const top = Math.round(Math.min(h - s, Math.max(0, cy - s / 2)));
-    const sq = await sharp(work.data, { raw: { width: w, height: h, channels: 3 } })
-      .extract({ left, top, width: s, height: s })
-      .resize(px, px, { kernel: 'lanczos3' })
-      .ensureAlpha().png().toBuffer();
-    return sharp(sq).composite([{ input: circleMask(px), blend: 'dest-in' }])
-      .webp({ quality: size === 'map' ? 80 : 84, alphaQuality: 90, effort: 5 }).toBuffer();
+
+  /* RGBA of the square to cut. For art: un-mix the white from edge pixels
+     (c = (p − 255(1−a)) / a) and take alpha from the outline; the square may
+     overhang the image, and the overhang is transparent. */
+  const { side, left, top } = frame;
+  const rgba = Buffer.alloc(side * side * 4);
+  for (let y = 0; y < side; y++) {
+    const sy = top + y;
+    if (sy < 0 || sy >= h) continue;
+    for (let x = 0; x < side; x++) {
+      const sx = left + x;
+      if (sx < 0 || sx >= w) continue;
+      const si = sy * w + sx, o = (y * side + x) * 4;
+      const a = frame.alpha ? frame.alpha[si]! : 255;
+      if (!a) continue;
+      for (let c = 0; c < 3; c++) {
+        const p = work.data[si * 3 + c]!;
+        rgba[o + c] = a === 255 ? p : Math.max(0, Math.min(255, Math.round((p - 255 * (1 - a / 255)) / (a / 255))));
+      }
+      rgba[o + 3] = a;
+    }
+  }
+  const out = async (px: number, q: number): Promise<Buffer> => {
+    let img = sharp(rgba, { raw: { width: side, height: side, channels: 4 } }).resize(px, px, { kernel: 'lanczos3' });
+    if (!frame.alpha) img = sharp(await img.png().toBuffer()).composite([{ input: circleMask(px), blend: 'dest-in' }]);
+    return img.webp({ quality: q, alphaQuality: 95, effort: 5 }).toBuffer();
   };
-  return { map: await out('map', MAP_PX), full: await out('full', FULL_PX), frame };
+  return { map: await out(MAP_PX, 86), full: await out(FULL_PX, 88), frame };
 }
 
 export interface PhotoMeta { v: number; on: boolean }
@@ -344,9 +396,9 @@ export class Avatars {
    * Process and store an upload, and switch the map to it (uploading a photo
    * is choosing it). Throws PhotoRejected for bad input.
    */
-  async put(person: string, buf: Buffer, by: string, focus?: Focus | null): Promise<{ meta: PhotoMeta; frame: Frame }> {
+  async put(person: string, buf: Buffer, by: string): Promise<{ meta: PhotoMeta; frame: Frame }> {
     if (!SAFE_KEY.test(person)) throw new PhotoRejected('unsupported person key');
-    const { map, full, frame } = await processPhoto(buf, focus);
+    const { map, full, frame } = await processPhoto(buf);
     const prev = this.meta(person);
     const v = Math.max(this.now(), (prev?.v ?? 0) + 1);
     for (const [size, bytes] of [['map', map], ['full', full]] as const) {
