@@ -138,6 +138,13 @@ html{scrollbar-color:rgba(255,255,255,.22) transparent}
 .mapui .people-sheet{top:0;right:0;bottom:0;left:auto;width:var(--dockw);padding:16px;
   background:rgba(8,10,15,.72);display:flex;flex-direction:column;justify-content:flex-start}
 .mapui .people-card-sheet{max-height:none}
+/* The icon chooser is not tied to a spot on the map, so it is a centred
+   panel over a dimmed map rather than the dock's column. */
+.mapui .people-sheet.mi-open{left:0;right:0;width:auto;top:0;bottom:0;padding:32px;
+  justify-content:center;align-items:center;background:rgba(5,7,11,.55)}
+.mapui .mi-sheet{width:min(620px,100%);height:min(660px,100%)}
+.mi-grid{grid-template-columns:repeat(auto-fill,minmax(56px,1fr))}
+.mi-ic{height:58px;font-size:33px}
 .people-icons{grid-template-columns:repeat(4,1fr)}
 
 /* ---------------------------------------------------------- hover, focus -- */

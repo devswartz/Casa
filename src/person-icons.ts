@@ -1,6 +1,10 @@
 /**
  * Map icons: each household member picks the emoji that stands for them on
- * the Map tab (and in their place-alert pushes), plus a ring colour.
+ * the Map tab (and in their place-alert pushes), plus an optional accent
+ * colour. The accent is stored as `ring` — the name it had when markers sat
+ * inside a coloured ring — and is now only a small coloured dot on the name
+ * label and the selection glow; the column and API field keep the old name so
+ * every stored value keeps working.
  *
  * THE CATALOG IS HERE AND ONLY HERE. The browser never carries its own copy:
  * every /api/v1/people row is served with its resolved `icon` (id + emoji) and
@@ -56,6 +60,17 @@ export const ICONS: readonly IconDef[] = [
   I('animals', 'butterfly', '🦋', 'Butterfly', 'bug'),
   I('animals', 'dino', '🦖', 'Dinosaur', 't-rex'),
   I('animals', 'paw', '🐾', 'Paw prints', 'pet dog cat'),
+  I('animals', 'hound', '🐕', 'Hound', 'dog pet walk'),
+  I('animals', 'poodle', '🐩', 'Poodle', 'dog pet'),
+  I('animals', 'guidedog', '🦮', 'Guide dog', 'dog pet walk'),
+  I('animals', 'servicedog', '🐕‍🦺', 'Service dog', 'dog pet vest'),
+  I('animals', 'bone', '🦴', 'Bone', 'dog pet treat'),
+  I('animals', 'cat2', '🐈', 'Cat walking', 'kitty pet'),
+  I('animals', 'blackcat', '🐈‍⬛', 'Black cat', 'kitty pet'),
+  I('animals', 'bunny', '🐰', 'Bunny', 'rabbit pet'),
+  I('animals', 'hamster', '🐹', 'Hamster', 'pet'),
+  I('animals', 'horse', '🐴', 'Horse', 'pony pet'),
+  I('animals', 'chick', '🐥', 'Chick', 'bird pet'),
   I('vehicles', 'car', '🚗', 'Car', 'drive'),
   I('vehicles', 'racecar', '🏎️', 'Race car', 'fast'),
   I('vehicles', 'truck', '🛻', 'Pickup', 'truck'),
@@ -164,17 +179,33 @@ export function resolve(row: { icon: string | null; ring: string | null } | unde
   return { icon: d ? { id: d.id, emoji: d.emoji, label: d.label } : null, ring: r ? { key: r.key, hue: r.hue } : null };
 }
 
+/**
+ * The chooser's first tab, "Suggested". A pet (a tracker with no person
+ * behind it — Miley's collar) gets the animals first, dogs leading; a person
+ * gets a mix. Every id must be in ICONS (a test holds it).
+ */
+export const SUGGESTED: Readonly<{ pet: readonly string[]; person: readonly string[] }> = {
+  pet: ['dog', 'hound', 'poodle', 'guidedog', 'servicedog', 'paw', 'bone', 'cat', 'cat2', 'blackcat',
+    'bunny', 'hamster', 'horse', 'chick', 'fox', 'bear', 'lion', 'tiger', 'panda', 'unicorn', 'dino', 'heart', 'star', 'sparkles'],
+  person: ['smile', 'cool', 'starstruck', 'nerd', 'fox', 'unicorn', 'cat', 'panda', 'rocket', 'astronaut', 'star', 'rainbow',
+    'heart', 'fire', 'crown', 'sparkles', 'car', 'bike', 'run', 'coffee', 'pizza', 'music', 'game', 'flower', 'sunflower', 'ninja', 'wizard', 'robot'],
+};
+
 /** Everything the chooser needs, in one payload. */
 export const catalog = () => ({
   cats: ICON_CATS,
   icons: ICONS.map(({ id, emoji, label, cat, tags }) => ({ id, emoji, label, cat, tags: tags || '' })),
   rings: RINGS,
+  suggest: SUGGESTED,
 });
 
 /**
  * Who may set a person's icon: that person, for themselves, or an admin, for
- * anybody they can see. Visibility is the caller's job (maySeePerson) and is
- * checked first, so a hidden person is a 404 before this is ever asked.
+ * anybody they can see — INCLUDING a tracker with no login of its own (the
+ * dog's collar): an icon is household decoration, not a privacy decision, so
+ * nothing about having no phone behind it makes it off-limits. Visibility is
+ * the caller's job (maySeePerson) and is checked first, so a hidden person is
+ * a 404 before this is ever asked.
  */
 export const mayEditIcon = (principal: { user: string; role: string }, personKey: string): boolean =>
   principal.role === 'admin' || principal.user === personKey;

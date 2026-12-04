@@ -1371,8 +1371,8 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
   });
 
   /**
-   * Set a person's map icon and ring. Yourself, or anybody you can see if you
-   * are an admin. Someone you cannot see is a 404 like everywhere else here;
+   * Set a person's map icon and accent (`ring`). Yourself, or anybody you can
+   * see if you are an admin — pets and trackers with no login included. Someone you cannot see is a 404 like everywhere else here;
    * someone you can see but may not edit is a 403 — the row already told the
    * UI (`can_icon`), so reaching this is not a probe. Both null clears it.
    */
@@ -1384,7 +1384,11 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
     if (!mayEditIcon(p, key)) return reply.code(403).send({ error: 'forbidden', reason: 'only that person or an admin can change their icon' });
     const b = req.body ?? {};
     const icon = b.icon === null || b.icon === undefined ? null : b.icon;
-    const ring = b.ring === null || b.ring === undefined ? null : b.ring;
+    /* The accent (stored as `ring`) is optional in the body: absent keeps
+       what is stored, so "Remove icon (use initials)" — `{ icon: null }` —
+       does not also throw away the colour, and an older client that never
+       sends it cannot erase one either. Explicit null clears it. */
+    const ring = b.ring === undefined ? (deps.icons.of(key).ring?.key ?? null) : b.ring;
     if ((icon !== null && !iconDef(icon)) || (ring !== null && !ringDef(ring))) {
       return reply.code(400).send({ error: 'icon must be a catalog id (GET /api/v1/people/icons) or null; ring likewise' });
     }

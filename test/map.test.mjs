@@ -435,11 +435,11 @@ test('a tracker is a different SHAPE, not a third colour', () => {
   assert.ok(!memberRow(DEVON, '200 85%', 'D', T0, st).includes(' pet'));
 });
 
-test('a hollow pin stays hollow while it is being asked', () => {
+test('an old marker stays old (grey) while it is being asked', () => {
   const st = stateOf({ asking: 'vida' });
   const pin = pinHtml({ ...VIDA, stale: true }, '322 60%', 'V', T0, st);
-  assert.ok(pin.includes('asking'), 'no pulse while the request is in flight');
-  assert.ok(pin.includes('background:transparent'), 'asking repainted it as recent');
+  assert.ok(/class="people-mk[^"]*\basking\b/.test(pin), 'no pulse while the request is in flight');
+  assert.ok(/class="people-mk[^"]*\bold\b/.test(pin), 'asking repainted it as recent');
 });
 
 test('the dock says one thing when there is one thing to say', () => {
