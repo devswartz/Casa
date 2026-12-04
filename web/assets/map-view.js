@@ -173,6 +173,20 @@ export function ago(ms) {
   return d === 1 ? 'Yesterday' : `${d} days ago`;
 }
 
+/**
+ * THE ONE RULE FOR AN AGE ON SCREEN (Devon, 2026-12-04): somebody who is simply
+ * stationary must look completely normal. A held person (parked at a saved
+ * place, or resting at an unsaved stop with the departure geofence armed) is
+ * quiet ON PURPOSE, so "6h ago" beside them reads as stale data when it is not.
+ * An age is shown only for a person who is NOT held. The disconnected look has
+ * its own plain line (connection.js) and never goes through this. A held
+ * person whose hold fuse ran out is `stale` and is no longer held here.
+ */
+export const isHeld = (p) => !!p && !p.paused && !p.stale && (p.held === true || !!p.held_by);
+export const showAge = (p) => !!p && !p.paused && num(p.last_ms) != null && !isHeld(p);
+/** The age text for `p` at `now`, or '' when none should be shown. */
+export const ageOf = (p, now) => (showAge(p) ? ago(now - Number(p.last_ms)) : '');
+
 /** "4:12 PM" today, "yesterday", "Friday" this week, "Nov 14" before that. */
 export function whenWord(ms, now = Date.now()) {
   const days = Math.round((peopleDayStart(ymd(D(now))) - peopleDayStart(ymd(D(ms)))) / 86_400_000);
@@ -335,10 +349,10 @@ export function apartLine(people, now = Date.now()) {
   }
   const [a, b] = two;
   const m = haversineM(Number(a.lat), Number(a.lon), Number(b.lat), Number(b.lon));
-  const age = Math.max(...two.map((p) => now - Number(p.last_ms)));
+  const age = Math.max(...two.filter(showAge).map((p) => now - Number(p.last_ms)));
   const dist = peopleDist(m);
   const text = other ? `${firstName(other)} is ${dist} away` : `${firstName(a)} and ${firstName(b)} are ${dist} apart`;
-  return { ok: true, text, sub: `straight line · ${ago(age) === 'now' ? 'just now' : ago(age)}` };
+  return { ok: true, text, sub: Number.isFinite(age) ? `straight line · ${ago(age) === 'now' ? 'just now' : ago(age)}` : 'straight line' };
 }
 
 /** The line as markup. */
@@ -888,7 +902,7 @@ export function faultOf(st) {
    */
   if (!ps.some((p) => num(p.last_ms) != null)) return null;
   /* A paused person chose silence: that is not a phone that stopped. */
-  const dead = ps.filter((p) => !p.paused && (num(p.last_ms) == null || now - Number(p.last_ms) > SILENT_MS));
+  const dead = ps.filter((p) => !p.paused && !isHeld(p) && (num(p.last_ms) == null || now - Number(p.last_ms) > SILENT_MS));
   if (!dead.length) return null;
   if (dead.length === 1) {
     const p = dead[0];
@@ -999,7 +1013,7 @@ export function mapHandleHtml(st) {
   if (!sel) return '<i class="map-grab"></i>';
   const now = st.now || Date.now();
   const recent = isRecent(sel);
-  const age = num(sel.last_ms) == null ? '' : ago(now - Number(sel.last_ms));
+  const age = ageOf(sel, now);
   /* The card is NOW + TODAY (docs/map-review.md §4.5): no day scrubber, past
      days live in History. The pair line is for your own card ("Vida is 3.1 mi
      away"); on the partner's card it would talk about them in the third
@@ -1043,7 +1057,7 @@ export function memberRow(p, hue, initials, now, st) {
   const recent = isRecent(p);
   /* No fix at all: the where line already says "No location yet", so the age
      field stays empty rather than saying it a second time. */
-  const age = p.paused ? '' : num(p.last_ms) == null ? '' : ago(now - Number(p.last_ms));
+  const age = ageOf(p, now);
   const failed = st.failed === p.key;
   let act = '';
   if (asking) {
@@ -1133,7 +1147,7 @@ export function heroFacts(p, people, now = Date.now()) {
 export function heroHtml(p, hue, initials, now, st) {
   const f = heroFacts(p, st.people, now);
   const recent = isRecent(p);
-  const age = p.paused || num(p.last_ms) == null ? '' : ago(now - Number(p.last_ms));
+  const age = ageOf(p, now);
   const acts = [];
   if (st.asking === p.key) acts.push('<button class="map-pill asking" disabled type="button">Asking…</button>');
   else if (st.failed !== p.key && canAsk(p) && !recent) acts.push(`<button class="map-pill" data-map-ask="${esc(p.key)}" type="button">Ask</button>`);
@@ -1159,7 +1173,7 @@ export function heroHtml(p, hue, initials, now, st) {
  */
 export function miniRow(p, hue, initials, now, st) {
   const recent = isRecent(p);
-  const age = p.paused || num(p.last_ms) == null ? '' : ago(now - Number(p.last_ms));
+  const age = ageOf(p, now);
   let sub = '';
   if (isPet(p) && recent && p.place_id === 'home') sub = `collar checks in every ${COLLAR_HOME_MIN} min at home`;
   else if (offlineLine(p)) sub = offlineLine(p);
@@ -1277,7 +1291,7 @@ export function pinHtml(p, hue, initials, now, st, tight = false, bare = false) 
     return mark + `<s class="map-cuff paused${tight ? ' tight' : ''}" style="--h:${esc(hue)}" title="${esc(word)}">`
       + `${name}<span class="mk-age">${esc(tight ? 'Paused' : word)}</span></s>`;
   }
-  const long = num(p.last_ms) == null ? '' : ago(now - Number(p.last_ms));
+  const long = ageOf(p, now);
   /* Fanned out beside somebody at the same spot (`tight`), the age is the
      short form so two labels side by side do not run into each other. */
   const age = tight ? shortAgo(long) : long;
@@ -1285,8 +1299,11 @@ export function pinHtml(p, hue, initials, now, st, tight = false, bare = false) 
      the marker itself says "on the road" without opening the card. */
   const mps = age ? liveSpeedMps(p, now) : null;
   const cuff = mps == null ? age : `${peopleMph(mps)} · ${age}`;
-  return mark + (cuff ? `<s class="map-cuff${mps == null ? '' : ' go'}${tight ? ' tight' : ''}" style="--h:${esc(hue)}" title="${esc(long)}">`
-    + `${name}<span class="mk-age">${esc(cuff)}</span></s>` : '');
+  /* A held person has no age to print: the label is just their name. Someone
+     with no fix at all still gets no label. */
+  if (!cuff && !(isHeld(p) && num(p.last_ms) != null)) return mark;
+  return mark + `<s class="map-cuff${mps == null ? '' : ' go'}${tight ? ' tight' : ''}" style="--h:${esc(hue)}"${long ? ` title="${esc(long)}"` : ''}>`
+    + `${name}${cuff ? `<span class="mk-age">${esc(cuff)}</span>` : ''}</s>`;
 }
 
 /** The person card's own actions. Two words of button, at most. */

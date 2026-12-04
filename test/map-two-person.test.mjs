@@ -7,7 +7,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  partnerOf, heroFacts, heroHtml, miniRow, dockListHtml, personActsHtml, pauseActsHtml, mapShellHtml, mapHandleHtml, COLLAR_HOME_MIN,
+  partnerOf, heroFacts, heroHtml, miniRow, dockListHtml, personActsHtml, pauseActsHtml, mapShellHtml, mapHandleHtml, COLLAR_HOME_MIN, memberRow, pinHtml, apartHtml, showAge,
 } from '../web/assets/map-view.js';
 
 const NOW = Date.UTC(2026, 11, 4, 18, 0);
@@ -64,6 +64,26 @@ test('Miley’s row says the collar cadence at home; a stale collar says last se
   const r = miniRow(old, '150 52%', 'M', NOW, st());
   assert.match(r, /last seen/);
   assert.doesNotMatch(r, /every 30 min|data-map-ask/, 'a collar is never asked');
+});
+
+test('a held person never shows an age, anywhere; a moving one who went quiet still does', () => {
+  const heldAt = { ...vida, speed_mps: null, place_id: null, place_name: null, held: true, held_by: 'departure', rest_since_ms: NOW - 6 * 60 * MIN, last_ms: NOW - 6 * 60 * MIN, stale: false };
+  const ppl = [devon, heldAt, miley];
+  const all = [heroHtml(heldAt, '200 85%', 'V', NOW, st({ people: ppl })), mapHandleHtml(st({ people: ppl, key: 'vida' })),
+    memberRow(heldAt, '200 85%', 'V', NOW, st({ people: ppl })), miniRow(heldAt, '200 85%', 'V', NOW, st({ people: ppl })),
+    pinHtml(heldAt, '200 85%', 'V', NOW, st({ people: ppl })), pinHtml(heldAt, '200 85%', 'V', NOW, st({ people: ppl }), true)];
+  for (const h of all) assert.doesNotMatch(h, /\bago\b|\b6h\b|last seen|last update/i);
+  assert.match(heroFacts(heldAt, ppl, NOW).head, /^Here since/);
+  assert.equal(apartHtml(ppl, NOW).includes('ago'), false);
+  const collar = { ...miley, held: true, held_by: 'place', last_ms: NOW - 6 * 60 * MIN };
+  assert.doesNotMatch(miniRow(collar, '150 52%', 'M', NOW, st()), /\bago\b/);
+  // A moving person (not held) who went quiet keeps the age.
+  const quiet = { ...vida, speed_mps: null, held: false, held_by: null, last_ms: NOW - 20 * MIN };
+  assert.match(heroHtml(quiet, '200 85%', 'V', NOW, st({ people: [devon, quiet] })), /20 min ago/);
+  assert.equal(showAge(quiet), true);
+  assert.equal(showAge(heldAt), false);
+  // A held person whose fuse ran out (stale) is no longer held: it is honest again.
+  assert.equal(showAge({ ...heldAt, stale: true }), true);
 });
 
 test('"Name this spot": your own card only, and never while moving', () => {

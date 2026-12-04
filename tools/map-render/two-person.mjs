@@ -27,15 +27,17 @@ const peopleNow = () => {
   const devon = person('devon', 'Devon Swartz', { place_id: 'work', place_name: 'Work', state: 'Work', lat: LAT + 0.0201, lon: LON - 0.0299, distance_m: 3400, since_ms: NOW - 5 * 3600_000, last_ms: NOW - 6 * 60_000, battery: 54 });
   const vida = person('vida', 'Vida Swartz', { lat: LAT - 0.006, lon: LON + 0.02, distance_m: 2100, speed_mps: 17, speed_src: 'reported', last_ms: NOW - 15_000, battery: 18,
     fun: { status: null, auto: { emoji: '🚗', text: 'Driving', auto: true }, streaks: [], homecoming: null } });
-  const miley = person('miley', 'Miley', { kind: 'tracker', locate: false, place_id: 'home', place_name: 'Home', state: 'home', lat: LAT + 0.0002, lon: LON + 0.0001, last_ms: NOW - 22 * 60_000, battery: 41, since_ms: NOW - 6 * 3600_000 });
+  const miley = person('miley', 'Miley', { kind: 'tracker', locate: false, place_id: 'home', place_name: 'Home', state: 'home', lat: LAT + 0.0002, lon: LON + 0.0001, last_ms: NOW - 6 * 3600_000, held: true, held_by: 'place', battery: 41, since_ms: NOW - 6 * 3600_000 });
   if (sc.mode === 'home') Object.assign(vida, { place_id: 'home', place_name: 'Home', lat: LAT - 0.0001, lon: LON - 0.0002, distance_m: 0, speed_mps: null, since_ms: NOW - 2 * 3600_000, fun: { status: null, auto: null, streaks: [], homecoming: null } });
   if (sc.mode === 'allhome') {
     Object.assign(vida, { place_id: 'home', place_name: 'Home', lat: LAT - 0.0001, lon: LON - 0.0002, distance_m: 0, speed_mps: null, since_ms: NOW - 2 * 3600_000, fun: { status: null, auto: null, streaks: [], homecoming: null } });
     Object.assign(devon, { place_id: 'home', place_name: 'Home', lat: LAT + 0.0001, lon: LON - 0.0001, distance_m: 0, since_ms: NOW - 40 * 60_000, last_ms: NOW - 3 * 60_000 });
   }
   if (sc.mode === 'stale') Object.assign(vida, { stale: true, speed_mps: null, place_id: null, place_name: null, distance_m: 900, last_ms: NOW - 5 * 3600_000, fun: { status: null, auto: null, streaks: [], homecoming: null } });
-  /* Held at an UNSAVED stop (armed departure geofence): quiet for 86 min, still drawn normally. */
-  if (sc.mode === 'held') Object.assign(vida, { speed_mps: null, place_id: null, place_name: null, distance_m: 2100, since_ms: NOW - 105 * 60_000, last_ms: NOW - 86 * 60_000, held: true, held_by: 'departure', rest_since_ms: NOW - 91 * 60_000, stale: false, fun: { status: null, auto: null, streaks: [], homecoming: null } });
+  /* Held at an UNSAVED stop (armed departure geofence): quiet for 6 hours, still drawn normally. */
+  if (sc.mode === 'held') Object.assign(vida, { speed_mps: null, place_id: null, place_name: null, distance_m: 2100, since_ms: NOW - 105 * 60_000, last_ms: NOW - 6 * 3600_000, held: true, held_by: 'departure', rest_since_ms: NOW - 91 * 60_000, stale: false, fun: { status: null, auto: null, streaks: [], homecoming: null } });
+  /* Disconnected on the server's evidence: the ONE place an age/since wording is allowed. */
+  if (sc.mode === 'offline') Object.assign(vida, { speed_mps: null, last_ms: NOW - 6 * 3600_000, stale: true, connection: { offline: true, line: "Vida's phone is offline since 3:12 PM", since_ms: NOW - 6 * 3600_000 }, fun: { status: null, auto: null, streaks: [], homecoming: null } });
   if (sc.mode === 'paused') Object.assign(vida, { paused: { until_ms: NOW + 40 * 60_000 }, speed_mps: null, fun: { status: null, auto: null, streaks: [], homecoming: null } });
   for (const p of [devon, vida]) {
     p.is_me = p.key === me;
@@ -161,7 +163,19 @@ for (const [label, opts] of VIEWS) {
   await go('held'); await shot('07b-held-unsaved-stop');
   const hd = await dockText();
   check(`${label}: held partner reads "Here since", not "last seen"`, /Here since/.test(hd) && !/last seen/i.test(hd), hd.replace(/\n/g, ' | ').slice(0, 200));
+  /* Vida's own surfaces only: Devon's row legitimately says "6 min ago" (not held). */
+  const heldText = (await page.locator('.map-hero, .map-mini:has([data-map-person="vida"]), [data-map-person="vida"]').allInnerTexts()).join(' | ');
+  const heldPin = await page.locator('.people-icon .map-cuff:has-text("Vida")').allInnerTexts();
+  check(`${label}: held 6 h at an unsaved stop shows no "ago" anywhere (hero, rows, pins)`, !/\bago\b/i.test(heldText) && !/\bago\b|\b\d+h\b/.test(heldPin.join(' ')) && !/last (seen|update)/i.test(heldText), heldText.replace(/\n/g, ' | ').slice(0, 300) + ' // pins: ' + heldPin.join(' / '));
+  check(`${label}: held hero says "Here since"; Miley's collar row has no age`, /Here since/.test(heldText) && /every 30 min/.test(await page.locator('#view-map').innerText()));
+  await page.click('[data-map-person="vida"]', { timeout: 5000 }).catch(() => {}); await page.waitForTimeout(1200);
+  await shot('07c-held-card');
+  check(`${label}: held person's card/handle has no "ago"`, !/\bago\b/i.test(await page.locator('#map-dock').innerText()));
+  await go('held');
   check(`${label}: held partner's pin and card are not greyed`, (await page.locator('.map-hero.old, .map-mini.old, .people-icon.old').count()) === 0);
+  await go('offline'); await shot('07d-offline');
+  const off = await page.locator('#view-map').innerText();
+  check(`${label}: offline look still shows the one plain line`, /Vida's phone is offline since 3:12 PM/.test(off), off.replace(/\n/g, ' | ').slice(0, 300));
   await go('paused'); await shot('08-paused');
 
   /* Vida's view: Devon is the partner; nothing to pause or name on his card. */
