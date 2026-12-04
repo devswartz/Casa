@@ -200,6 +200,15 @@ export interface PersonLive {
    * person as fresh. See HELD_MAX_MS.
    */
   held: boolean;
+  /** Why `held`: a saved place, an armed departure geofence at an unsaved stop, or null. */
+  held_by: 'place' | 'departure' | null;
+  /**
+   * Departure-held only: when the current rest at the unsaved stop began (the
+   * first fix of the unbroken run inside the armed circle), so the card can
+   * say "resting here since 2:01 PM" instead of "out since" the departure
+   * from the last place. Null otherwise.
+   */
+  rest_since_ms: number | null;
   /**
    * True when the open row is really a SILENCE rather than a whereabouts: the
    * phone has not reported for longer than VISIT_GAP_MS and the last fix
@@ -1964,11 +1973,11 @@ export class People {
    * Bounded like the saved-place hold: judge() still applies heldSec to the
    * last contact, so genuine silence past 12 h goes unavailable.
    */
-  private armedAtFix(
+  private armedCircle(
     person: string,
     last: { ts: number; lat: number; lon: number; accuracy: number | null; speed: number | null },
     source: string | undefined,
-  ): boolean {
+  ): { lat: number; lon: number; radius: number } | null {
     const now = Date.now();
     const arm = this.db.prepare(
       `SELECT id,ts,received_ms,lat,lon,radius,accuracy FROM collector_events
@@ -1978,33 +1987,53 @@ export class People {
       id: number; ts: number; received_ms: number; lat: number | null; lon: number | null;
       radius: number | null; accuracy: number | null;
     } | undefined;
-    if (!arm) return false;
+    if (!arm) return null;
     const fin = (x: number | null): x is number => typeof x === 'number' && Number.isFinite(x);
     if (!fin(arm.lat) || !fin(arm.lon) || !fin(arm.radius) || arm.radius <= 0
-      || arm.radius > DEPARTURE_RADIUS_MAX) return false;
-    if (!fin(arm.accuracy) || arm.accuracy < 0 || arm.accuracy > DEPARTURE_ANCHOR_ACCURACY_MAX) return false;
+      || arm.radius > DEPARTURE_RADIUS_MAX) return null;
+    if (!fin(arm.accuracy) || arm.accuracy < 0 || arm.accuracy > DEPARTURE_ANCHOR_ACCURACY_MAX) return null;
     const radius = arm.radius;
     const resting = (f: { lat: number; lon: number; speed: number | null }): boolean =>
       haversineM(f.lat, f.lon, arm.lat!, arm.lon!) <= radius
       && !(fin(f.speed) && f.speed > DEPARTURE_STILL_MPS);
     // Never act on bad data: a fix that cannot tell inside from outside is not a hold.
     if (!fin(last.accuracy) || last.accuracy < 0
-      || last.accuracy > Math.min(radius, DEPARTURE_ANCHOR_ACCURACY_MAX)) return false;
-    if (!resting(last)) return false;
+      || last.accuracy > Math.min(radius, DEPARTURE_ANCHOR_ACCURACY_MAX)) return null;
+    if (!resting(last)) return null;
     const since = this.db.prepare(
       `SELECT lat,lon,speed FROM location_points WHERE person=? AND ts>? ${source ? 'AND source=?' : ''}`,
     ).all(...[person, arm.ts, ...(source ? [source] : [])]) as Array<{ lat: number; lon: number; speed: number | null }>;
-    if (!since.every(resting)) return false;
+    if (!since.every(resting)) return null;
     const cleared = this.db.prepare(
       `SELECT 1 FROM collector_events WHERE person=? AND (ts>? OR (ts=? AND id>?))
          AND ${DEPARTURE_CLEARS_SQL} LIMIT 1`,
     ).get(person, arm.ts, arm.ts, arm.id);
-    if (cleared) return false;
+    if (cleared) return null;
     // From the arm on: before it, the arm's own fresh anchor fix (the phone
     // only anchors at a fix <= 5 min old) and the distance check above are
     // what tie it to this stop.
     const from = Math.min(arm.ts, arm.received_ms);
-    return this.pauseWindows(person, from, now).length === 0 && !this.isPaused(person, now);
+    return this.pauseWindows(person, from, now).length === 0 && !this.isPaused(person, now)
+      ? { lat: arm.lat, lon: arm.lon, radius } : null;
+  }
+
+  private armedAtFix(person: string, last: Parameters<People['armedCircle']>[1], source: string | undefined): boolean {
+    return this.armedCircle(person, last, source) !== null;
+  }
+
+  /** Start of the unbroken run of resting fixes inside the armed circle that ends at `last`. */
+  private restingSince(person: string, last: { ts: number; lat: number; lon: number; accuracy: number | null; speed: number | null }): number | null {
+    const c = this.armedCircle(person, last, undefined);
+    if (!c) return null;
+    const rows = this.db.prepare(
+      'SELECT ts,lat,lon,speed FROM location_points WHERE person=? AND ts<=? ORDER BY ts DESC LIMIT 500',
+    ).all(person, last.ts) as Array<{ ts: number; lat: number; lon: number; speed: number | null }>;
+    let since: number | null = null;
+    for (const r of rows) {
+      if (haversineM(r.lat, r.lon, c.lat, c.lon) > c.radius || (typeof r.speed === 'number' && r.speed > DEPARTURE_STILL_MPS)) break;
+      since = r.ts;
+    }
+    return since;
   }
 
   /**
@@ -3247,6 +3276,20 @@ export class People {
     }
 
     /*
+     * HELD: the same verdict Home Assistant's tracker uses (presence()): a
+     * saved place the phone has not reported leaving, or an armed departure
+     * geofence at an unsaved stop. A phone at rest sends nothing and the
+     * geofence is what would break the silence, so a held person is "still
+     * there" and drawn fresh, up to HELD_MAX_MS counted from the last
+     * contact (a collector upload that carried no new fix still counts).
+     * Pause and a reported exit end it (presence()).
+     */
+    const pr = last ? this.presence(key) : null;
+    const held = !!pr?.held;
+    const held_by = pr?.held ? pr.held_by : null;
+    const contact = held && last ? Math.max(last.ts, this.lastContact(key) ?? 0) : last?.ts ?? 0;
+
+    /*
      * The same asymmetry as deriveVisit, applied to the present.
      *
      * Derivation can only close an away stretch when the NEXT fix arrives, so
@@ -3261,16 +3304,8 @@ export class People {
      * 10 PM" with no fix since is the honest answer, and `stale` already says
      * the reading is not fresh.
      */
-    const unreported = last !== undefined && placeId === null
+    const unreported = last !== undefined && placeId === null && !held
       && Math.max(0, Date.now() - last.ts) > VISIT_GAP_MS;
-
-    /*
-     * HELD: silent inside a saved place is "still there", not stale, up to
-     * HELD_MAX_MS — a phone at rest sends nothing and the geofence exit is
-     * what would break the silence. A reported exit ends it at once.
-     */
-    const held = !!last && !!visit && !visit.gap && visit.place_id !== null
-      && !this.exitedSince(key, visit.place_id, last.ts);
 
     const state = !last || unreported
       ? 'unknown'
@@ -3303,8 +3338,10 @@ export class People {
       // max(0, …) because a point stamped slightly ahead of this container's
       // clock would otherwise produce a negative age and read as fresh — the
       // exact pairing that made a future-stamped fix look live forever.
-      stale: last ? Math.max(0, Date.now() - last.ts) > (held ? HELD_MAX_MS : env.locationStaleSec * 1000) : true,
+      stale: last ? Math.max(0, Date.now() - contact) > (held ? HELD_MAX_MS : env.locationStaleSec * 1000) : true,
       held,
+      held_by,
+      rest_since_ms: pr && held_by === 'departure' ? this.restingSince(key, { ts: pr.fix_ts, lat: pr.lat, lon: pr.lon, accuracy: pr.accuracy, speed: pr.speed }) : null,
       gap: unreported,
       source: last?.source ?? null,
       /* From the absence of `ha_person` and nothing else. The browser draws a

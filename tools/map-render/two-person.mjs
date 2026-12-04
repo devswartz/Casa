@@ -34,6 +34,8 @@ const peopleNow = () => {
     Object.assign(devon, { place_id: 'home', place_name: 'Home', lat: LAT + 0.0001, lon: LON - 0.0001, distance_m: 0, since_ms: NOW - 40 * 60_000, last_ms: NOW - 3 * 60_000 });
   }
   if (sc.mode === 'stale') Object.assign(vida, { stale: true, speed_mps: null, place_id: null, place_name: null, distance_m: 900, last_ms: NOW - 5 * 3600_000, fun: { status: null, auto: null, streaks: [], homecoming: null } });
+  /* Held at an UNSAVED stop (armed departure geofence): quiet for 86 min, still drawn normally. */
+  if (sc.mode === 'held') Object.assign(vida, { speed_mps: null, place_id: null, place_name: null, distance_m: 2100, since_ms: NOW - 105 * 60_000, last_ms: NOW - 86 * 60_000, held: true, held_by: 'departure', rest_since_ms: NOW - 91 * 60_000, stale: false, fun: { status: null, auto: null, streaks: [], homecoming: null } });
   if (sc.mode === 'paused') Object.assign(vida, { paused: { until_ms: NOW + 40 * 60_000 }, speed_mps: null, fun: { status: null, auto: null, streaks: [], homecoming: null } });
   for (const p of [devon, vida]) {
     p.is_me = p.key === me;
@@ -156,6 +158,10 @@ for (const [label, opts] of VIEWS) {
   await go('stale'); await shot('07-stale');
   const st = await dockText();
   check(`${label}: stale partner says "last seen … · Ask"`, /last seen/i.test(st) && /Ask/.test(st), st.replace(/\n/g, ' | ').slice(0, 200));
+  await go('held'); await shot('07b-held-unsaved-stop');
+  const hd = await dockText();
+  check(`${label}: held partner reads "Resting here since", not "last seen"`, /Resting here since/.test(hd) && !/last seen/i.test(hd), hd.replace(/\n/g, ' | ').slice(0, 200));
+  check(`${label}: held partner's pin and card are not greyed`, (await page.locator('.map-hero.old, .map-mini.old, .people-icon.old').count()) === 0);
   await go('paused'); await shot('08-paused');
 
   /* Vida's view: Devon is the partner; nothing to pause or name on his card. */

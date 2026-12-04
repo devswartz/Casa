@@ -556,6 +556,9 @@ export function pausedLine(p, now = Date.now()) {
  * beside it is what says the position is old. Two facts, one each, neither
  * hedged.
  */
+/** When a person held at an UNSAVED stop (armed departure geofence) began resting there, else null. */
+export const restSince = (p) => (p.held && p.held_by === 'departure' && !p.paused ? num(p.rest_since_ms) : null);
+
 export function whereLine(p) {
   if (p.paused) return pausedLine(p);
   if (p.place_name) return p.place_name;
@@ -1103,6 +1106,7 @@ export function heroFacts(p, people, now = Date.now()) {
       sub: p.place_name ? '' : where };
   }
   const fromMe = metresFromMe(p, people);
+  const rest = restSince(p);
   const you = fromMe == null ? '' : fromMe <= 100 ? 'with you' : `${peopleDist(fromMe)} from you`;
   const mps = liveSpeedMps(p, now);
   if (mps != null) return { head: `Driving · ${peopleMph(mps)}`, sub: [where, you].filter(Boolean).join(' · ') };
@@ -1111,6 +1115,9 @@ export function heroFacts(p, people, now = Date.now()) {
     const word = since == null ? '' : ` since ${whenWord(since, now)}`;
     return { head: `At ${p.place_name}${word}`, sub: '' };
   }
+  /* Held at an unsaved stop: the phone armed its departure geofence and is
+     quiet on purpose. Say so, and say when it last reported (the age chip). */
+  if (rest != null) return { head: `Resting here since ${whenWord(rest, now)}`, sub: [where, you].filter(Boolean).join(' · ') };
   return you ? { head: you, sub: where } : { head: where || 'Somewhere', sub: '' };
 }
 
