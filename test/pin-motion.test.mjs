@@ -188,3 +188,15 @@ test('fallback: a person with no live fixes is drawn exactly at the row position
   tr.push([], { now: 5, fallback: { lat: p.lat, lon: p.lon, last_ms: 0, accuracy: 5 } });
   assert.ok(Math.abs(north(tr.frame(10)) - 50) < 0.01);
 });
+
+test('a parked loop woken by a new fix does not pay off seconds of correction in one frame', () => {
+  const tr = new MotionTrack();
+  tr.push([at(0, 0), at(12_000, 180)], { now: 12_000 });
+  let now = 12_000;
+  for (; now < 30_000; now += 16) tr.frame(now); // coasts, reaches the ceiling, would sleep
+  now += 9_000; // asleep (no frames) until the next fix lands
+  const before = tr.shown;
+  tr.push([at(24_000, 360, { e: 60 })], { now });
+  const p = tr.frame(now);
+  assert.ok(distM(before, p) < 1, `jumped ${distM(before, p).toFixed(2)} m`);
+});

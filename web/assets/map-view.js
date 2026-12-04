@@ -3616,7 +3616,8 @@ export function createMapTab(deps) {
           if (visible()) await load(); else paint();
           /* A newer show() or a hide() owns the poll now. */
           if (st.pollGen === gen) poll();
-        }, anyMoving() ? POLL_MOVING_MS : POLL_MS);
+          /* Before the first payload nobody is known to be still: short. */
+        }, !st.people || anyMoving() ? POLL_MOVING_MS : POLL_MS);
       };
       poll();
     },

@@ -39,6 +39,8 @@ export const MOTION = Object.freeze({
   LAG_MIN_MS: 2_000,
   LAG_MAX_MS: 40_000,
   LAG_DEFAULT_MS: 12_000,
+  /** Slack on top of period + arrival age, so the buffer does not run dry on jitter. */
+  LAG_MARGIN_MS: 1_000,
   /** Lag control: how hard a lag error bends the playback rate. */
   RATE_GAIN_MS: 8_000,
   RATE_MIN: 0.6,
@@ -51,6 +53,13 @@ export const MOTION = Object.freeze({
   /** Correction offset time constant, and the fastest it may be paid off (m/s). */
   CORRECT_MS: 1_200,
   CORRECT_MAX_MPS: 25,
+  /** While the pin is moving the correction is paid off no faster than this
+      share of its own speed (so it can never carry it backwards along the
+      road), but always at least CORRECT_MIN_MPS. */
+  CORRECT_SHARE: 0.5,
+  CORRECT_MIN_MPS: 6,
+  /** Until a real arrival delay has been seen, assume this much. */
+  START_AGE_MS: 3_000,
   /** Back from a hidden tab further behind than this: jump the clock (nobody was watching). */
   RESYNC_SNAP_MS: 10_000,
   /** Stationary jitter radius floor, and the speed that counts as moving. */
@@ -67,6 +76,8 @@ export const MOTION = Object.freeze({
   PERIOD_ALPHA: 0.35,
   /** A frame gap longer than this (tab was hidden) re-syncs instead of fast-forwarding. */
   RESYNC_MS: 2_000,
+  /** The most one frame may advance, however late it is. */
+  FRAME_MAX_MS: 100,
 });
 
 const R = 6_371_000;
@@ -213,11 +224,11 @@ export function projectTime(fixes, pos, fromTs) {
 }
 
 /** The correction offset after `dtMs`: exponential, but paid off no faster than CORRECT_MAX_MPS. */
-export function decayOffset(off, dtMs, o = MOTION) {
+export function decayOffset(off, dtMs, o = MOTION, maxStepM = Infinity) {
   const m = Math.hypot(off.x, off.y);
   if (m < 0.05) return { x: 0, y: 0 };
   const exp = m * Math.exp(-dtMs / o.CORRECT_MS);
-  const next = Math.max(exp, m - (o.CORRECT_MAX_MPS * dtMs) / 1000);
+  const next = Math.max(exp, m - (o.CORRECT_MAX_MPS * dtMs) / 1000, m - maxStepM);
   return next < 0.05 ? { x: 0, y: 0 } : { x: (off.x / m) * next, y: (off.y / m) * next };
 }
 
@@ -241,16 +252,22 @@ export class MotionTrack {
     this.lastFrame = null;  // browser ms
     this.lastBatch = null;  // browser ms a batch with a new fix landed
     this.period = null;     // EMA of the upload period, ms
+    this.age = null;        // EMA of how old the newest fix is when it lands, ms
     this.skew = 0;
     this.reduced = false;
   }
 
   get newest() { return this.fixes[this.fixes.length - 1] || null; }
 
-  /** Lag the playback aims for: the upload period, bounded. */
+  /**
+   * Lag the playback aims for: the upload period plus how late a fix
+   * typically lands (the push or poll delay) plus a little slack, bounded.
+   * With that much in hand the pin reaches the newest fix just as the next
+   * one arrives, so it never has to guess.
+   */
   lag() {
     const o = this.o;
-    return clamp(this.period ?? o.LAG_DEFAULT_MS, o.LAG_MIN_MS, o.LAG_MAX_MS);
+    return clamp((this.period ?? o.LAG_DEFAULT_MS) + (this.age ?? 0) + o.LAG_MARGIN_MS, o.LAG_MIN_MS, o.LAG_MAX_MS);
   }
 
   /** Whether frames still change anything (false = the loop may sleep). */
@@ -286,9 +303,17 @@ export class MotionTrack {
     if (!top || !before || (gap > o.SNAP_GAP_MS && distM(before, add[add.length - 1]) > o.SNAP_M)) {
       this.fixes = [];
       for (const f of add) this.fixes.push(steadyFix(this.newest, f, o));
-      this.vt = this.newest.ts;
+      /* Already moving when the Map opens: start playback one fix interval
+         back along the real path rather than at the newest fix, so the pin
+         is in steady state at once instead of coasting ahead on a guess
+         (and being pulled back at the first corner). */
+      const span = this.newest.ts - this.fixes[0].ts;
+      const moving = this.fixes.length > 1 && !this.newest.still && !reduced;
+      if (moving) this.period = clamp(span / (this.fixes.length - 1), o.LAG_MIN_MS, o.LAG_MAX_MS);
+      this.age = Math.max(o.START_AGE_MS, clamp(now + skew - this.newest.ts, 0, o.LAG_MAX_MS));
+      this.vt = moving ? Math.max(this.fixes[0].ts, this.newest.ts - this.lag()) : this.newest.ts;
       this.off = { x: 0, y: 0 };
-      this.shown = { lat: this.newest.lat, lon: this.newest.lon };
+      this.shown = positionAt(this.fixes, this.vt, o);
       this.lastBatch = now;
       return true;
     }
@@ -303,6 +328,9 @@ export class MotionTrack {
       this.period = add[add.length - 1].ts - top.ts;
     }
     this.lastBatch = now;
+    const age = clamp(now + skew - add[add.length - 1].ts, 0, o.LAG_MAX_MS);
+    /* Rises at once, falls slowly: a late fix is the case to plan for. */
+    this.age = this.age === null || age > this.age ? age : this.age + o.PERIOD_ALPHA * (age - this.age);
 
     for (const f of add) this.fixes.push(steadyFix(this.newest, f, o));
     const keepFrom = this.newest.ts - o.KEEP_MS;
@@ -337,24 +365,28 @@ export class MotionTrack {
       this.lastFrame = now;
       return this.shown;
     }
-    const dt = this.lastFrame === null ? 0 : Math.max(0, now - this.lastFrame);
+    let dt = this.lastFrame === null ? 0 : Math.max(0, now - this.lastFrame);
     this.lastFrame = now;
     const target = now + this.skew - this.lag();
     const ceiling = this.newest.ts + o.DR_MAX_MS;
     if (dt > o.RESYNC_MS) {
-      /* Back from a hidden tab (frames stop while it is hidden). Nobody was
-         watching, so a long way behind jumps straight to where it should be;
-         a short way behind simply carries on and catches up. */
+      /* The loop was asleep: a hidden tab, or a parked pin woken by a new
+         fix. Nobody was watching a long way behind, so that jumps straight to
+         where it should be; otherwise it simply carries on from here. */
       if (target - this.vt > o.RESYNC_SNAP_MS) {
         this.vt = Math.min(target, ceiling);
         this.off = { x: 0, y: 0 };
       }
-    } else {
-      const rate = rateFor(target - this.vt, o);
-      this.vt = Math.min(this.vt + dt * rate, Math.max(this.vt, ceiling));
+      dt = 0;
     }
-    this.off = decayOffset(this.off, Math.min(dt, o.RESYNC_MS), o);
+    /* One slow frame never moves the pin more than FRAME_MAX_MS worth. */
+    dt = Math.min(dt, o.FRAME_MAX_MS);
+    const rate = rateFor(target - this.vt, o);
+    const was = positionAt(this.fixes, this.vt, o);
+    this.vt = Math.min(this.vt + dt * rate, Math.max(this.vt, ceiling));
     const p = positionAt(this.fixes, this.vt, o);
+    const step = Math.max(o.CORRECT_SHARE * distM(was, p), (o.CORRECT_MIN_MPS * dt) / 1000);
+    this.off = decayOffset(this.off, dt, o, step);
     this.shown = (this.off.x || this.off.y) ? fromXY(p, this.off) : p;
     return this.shown;
   }
