@@ -20,9 +20,11 @@ iPhone 14 viewport (390×844 @3x), LTE emulated through CDP (70 ms RTT,
   a phone that evicted its cache: the common case for tiles).
 - **warm**: same browser reloaded (HTTP cache warm).
 
-Caveat: the mock serves JS uncompressed from loopback; production goes
-through Cloudflare (compressed, HTTP/2) and the service worker caches
-versioned assets cache-first, so production warm loads are at least this good.
+Caveat (§2 numbers): the mock then served JS uncompressed with `no-store`
+from its own file reader. Since Stage 0 (§5a) web/ is served by the real
+`src/static.ts`, and `--h2` serves HTTPS + HTTP/2 the way Cloudflare does.
+Under `--h2` the browser does not keep the HTTP cache for a self-signed
+origin, so `warm` tile numbers are only meaningful without it.
 
 ## 2. Before and after (street map, phone, LTE)
 
@@ -91,8 +93,8 @@ Not done, on purpose:
 - **Service-worker tile cache.** The browser HTTP cache already keeps tiles a
   month (`immutable`), and the worker's rule "never touch /api/" is a
   deliberate safety property (web/sw.js). Not worth breaking.
-- **Preloading Leaflet** from `index.html`: out of this worker's scope
-  (web/index.html), and it would cost Home 147 KB. See stage 0.
+- **Preloading Leaflet** for Home: it would cost Home 147 KB. It is
+  preloaded only when the page opens on `#map` (§5a).
 
 ## 4. Satellite street names (hybrid)
 
@@ -131,14 +133,7 @@ draggable pin and the pause/fun overlays are all Leaflet layers in
 `map-view.js` (UI-owned and being redesigned now). So this pass shipped the
 incremental wins above, and the rest is staged:
 
-**Stage 0 — app shell (biggest load win, app-wide).** The JS module waterfall
-is ~1.7 s of the ~1.9 s to pins on LTE. Either emit
-`Link: <…>; rel=modulepreload` for app.js's static import graph from
-`src/static.ts` (computed from the served files at startup, so URLs carry the
-same `?v=<hash>` the Dockerfile stamps; Cloudflare turns these into Early
-Hints), or bundle in the Docker build. Also consider `immutable` caching for
-assets whose `?v=` matches the deployed hash (the hash is in the URL). Needs
-the shell owner's sign-off because it touches every tab.
+**Stage 0 — app shell (biggest load win, app-wide). Shipped; see §5a.**
 
 **Stage 1 — vector tiles behind a toggle (F, then E).** Keep Leaflet. Add a
 `vec` base in `map-tiles.js` rendered by protomaps-leaflet from a PMTiles
@@ -160,9 +155,122 @@ measure exactly, in /tmp on CT105 (not production):
 (go-pmtiles reads only the byte ranges it needs). Raster fallback worldwide
 stays as now (disk cache, ~25 KB per tile actually viewed).
 
+## 5a. Stage 0: the app shell loads in parallel (shipped)
+
+Measured with `tools/map-engine/perf.mjs` on the merged tree (main with the
+two-person Map, Wrapped, pet-find), iPhone 14, LTE (70 ms RTT, 12 Mbit/s),
+three runs each, median shown. web/ is served by the **real** `src/static.ts`
+through the mock (earlier numbers in §2 came from the mock's own `no-store`
+file reader, so they are not directly comparable). `appReady` = boot screen
+gone; `moduleDone` = last app module arrived; `moduleWaves` = fetch depth of
+the app's modules as the network saw it (1 = all requested at once).
+
+**HTTP/2 + TLS (`--h2`, how Cloudflare serves production):**
+
+| route | pass | metric | before | after |
+|---|---|---|---|---|
+| home | cold / warm-server | app ready | 1499 / 1502 ms | 633 / 635 ms |
+| home | cold / warm-server | modules done, waves | 1269 ms, 5 | 403 ms, 1 |
+| home | all | JS on the wire | 959 KB (48 req) | 268 KB (43 req) |
+| map | cold / warm-server | partner pin | 1718 / 1713 ms | 731 / 729 ms |
+| map | warm-server | first tile / settled | 1937 / 2039 ms | 961 / 1072 ms |
+| map | all | JS on the wire (with Leaflet) | 1106 KB (49 req) | 305 KB (44 req) |
+| both | warm | app ready / pin | 330 / 421 ms | 312 / 408 ms |
+
+**HTTP/1.1 (the mock's default; Chromium queues 6 requests per host):**
+
+| route | pass | metric | before | after |
+|---|---|---|---|---|
+| home | cold / warm-server | app ready | 1818 / 1821 ms | 1117 / 1113 ms |
+| home | cold / warm-server | modules done, waves | 1586 ms, 3 | 887 ms, 1 |
+| map | cold / warm-server | partner pin | 1922 / 1916 ms | 1217 / 1215 ms |
+| map | warm-server | settled | 2341 ms | 1686 ms |
+| both | warm | app ready / pin | 315 / 415 ms | 302 / 393 ms |
+
+Where the win comes from (HTTP/2, home, warm-server; ablation with
+`CASA_MODULE_PRELOAD=off`): compression + lazy views alone take app ready from
+1502 to **812 ms** (waves still 4); the modulepreload hints take it on to
+**635 ms** (waves 1). Be honest about production: **Cloudflare already
+compresses** JS for browsers, so for a phone on the internet the "before" is
+close to the 812 ms row and the real gain is the preload part, about
+**180 ms (~22%) on LTE, more on a high-RTT link** (it removes ~4 round trips).
+Compression at the origin matters for the LAN path, the tunnel hop and any
+client that reaches the box directly. Warm loads were already served by the
+service worker (cache-first) and are execution-bound (~300 ms); unchanged.
+
+What shipped:
+
+1. **Modulepreload hints** (`src/static.ts`). index.html is served with
+   `<link rel="modulepreload">` for every module in app.js's **static** import
+   graph, inserted before `</head>`, plus the same list as a
+   `Link: <…>; rel=modulepreload` header. The graph is parsed from the files
+   being served (line-start `import … from`, `export … from`, bare `import '…'`;
+   dynamic `import()` is not followed), so in the image the hints carry the
+   Docker-stamped `?v=<hash>` and are byte-for-byte the URLs the imports
+   resolve to; in a dev checkout they say `?v=44` and match the same way. It is
+   cached and recomputed when index.html or any module in the graph changes
+   (one stat per module per shell load). `CASA_MODULE_PRELOAD=off` serves
+   index.html untouched. The Docker build fails if the list is empty or names
+   a URL that is not this build's.
+2. **Compression** (`src/static.ts`): `.js .css .html .json .svg
+   .webmanifest` ≥ 1 KB are sent `br` (else `gzip`) per `Accept-Encoding`,
+   compressed once per file version and kept in memory (fast brotli first so
+   no request waits on quality 11, which replaces it in the background).
+   `Vary: Accept-Encoding`; the weak ETag and 304s are unchanged.
+3. **Immutable for this build's URLs.** The Dockerfile writes the stamp hash
+   to `web/asset-version`; a request whose `?v=` equals it is served
+   `public, max-age=31536000, immutable`. Any other `?v=` (an old page after a
+   deploy) and every dev checkout (no file) keep `no-cache`. This only matters
+   where the service worker is not in charge (first visit, an evicted worker);
+   there it removes the 304 round trip per module.
+4. **Lazy views** (`web/assets/app.js`): Docs (+ docs-md), History, Smart
+   alerts and Wrapped load on first use (`lazyView` / `lazyMount`, same
+   show/hide or mount shape). ~80 KB raw out of the start-up download. A module
+   that cannot load says so in its view (a reload fixes it: browsers remember a
+   failed import for the page's lifetime). Not done for Books/Movies/players:
+   they are constructed at boot and making them lazy is a refactor, not an edit.
+5. **Leaflet preload on a #map deep link** (`web/index.html`, an inline
+   script): `rel=preload` for leaflet.js/.css at the exact URLs map-view.js
+   loads, so it downloads with the modules instead of after them.
+
+Kept, checked: the `?v=` convention and the Dockerfile sed (the lazy
+`import('./x.js?v=44')` strings are stamped like any other); the service
+worker (preloaded and lazy modules are same-origin `/assets/…?v=<this>` so
+they are `shell`, cache-first; `public` passes `storable()`); the iOS shell
+(it loads the same origin, so it gets the same HTML); the demo (same image);
+the Claude page (unchanged module, preloaded with the rest).
+
+Not done, on purpose:
+- **An esbuild bundle.** With the hints the waterfall depth is already 1 and
+  the remaining time is bytes and execution; a bundle would save the per-request
+  overhead of ~43 multiplexed HTTP/2 streams (tens of ms) at the cost of a new
+  build step, source maps for debuggability, and a second cache-busting
+  scheme. Not worth it now.
+- **Early Hints (103).** Cloudflare only turns `rel=preload`/`preconnect`
+  Link headers into Early Hints, not `rel=modulepreload`, and `rel=preload
+  as=script` for modules would fetch in the wrong mode (a second download).
+  The header is still sent: harmless, and picked up by browsers that read it.
+
+**(c) Cloudflare tunnel, HTTP/2 and keep-alive.** Browsers talk HTTP/2 (or
+HTTP/3) to Cloudflare's edge, so all ~45 module requests are multiplexed on
+one connection and the HTTP/1.1 six-per-host queueing in the second table
+does not apply to production. cloudflared keeps a pool of long-lived
+connections to the origin (HTTP/1.1 keep-alive to Fastify, or HTTP/2 with
+`http2Origin: true` in the tunnel config), so the hop to CT117 adds no TCP
+handshake per request; nothing to change. Things to watch: Cloudflare's
+"Browser Cache TTL" must stay at "Respect existing headers" (otherwise it
+caps the immutable year at its own TTL, harmless but wasteful); and anything
+that rewrites HTML at the edge (Rocket Loader, HTML minify) must stay off so
+the modulepreload tags reach the browser intact.
+
 ## 6. Deploy notes
 
-No new dependencies, no downloads, no server disk beyond the existing tile
+Stage 0: no new dependencies; the image writes `web/asset-version` itself.
+Under 2 MB of RAM for compressed assets, and a few seconds of one CPU core
+in the background after the first requests of a deploy (brotli quality 11).
+Optional `CASA_MODULE_PRELOAD=off`.
+
+Engine: no new dependencies, no downloads, no server disk beyond the existing tile
 cache (`data/tiles/lbl/` appears beside `data/tiles/sat/`, ~5 KB per label
 tile, only for areas viewed at zoom ≥ 17.5). Optional env:
 `CASA_TILE_MEM_MB` (default 48 MB of RAM), `CASA_TILE_LABEL_URL`. Normal
@@ -170,10 +278,15 @@ pull deploy; nothing to do by hand.
 
 ## 7. Tools
 
-- `node tools/map-engine/perf.mjs [--net 4g|none] [--base map|sat] [--json f]`
-- `node tools/map-engine/budget.mjs` — the perf budget (warm passes gated:
-  warm-server pins ≤ 2.3 s, settled ≤ 3 s, JS ≤ 950 KB; warm pins ≤ 1 s,
-  settled ≤ 1.3 s, zero tile bytes; page errors fail).
+- `node tools/map-engine/perf.mjs [--net 4g|none] [--base map|sat] [--route map|home] [--h2] [--runs N] [--json f]`
+- `node tools/map-engine/budget.mjs` — the perf budget, Map and home routes
+  (warm passes gated). Module waterfall: `moduleWaves` ≤ 2 and `moduleDone`
+  ≤ 1.1 s on warm-server (a breach means the preload hints stopped covering
+  the import graph). Map warm-server: pins ≤ 1.8 s, settled ≤ 2.6 s, JS on
+  the wire ≤ 500 KB; Map warm: pins ≤ 1 s, settled ≤ 1.3 s, zero tile bytes.
+  Home warm-server: app ready ≤ 1.4 s, JS ≤ 450 KB; home warm ≤ 0.8 s. Page
+  errors fail.
 - `node tools/map-engine/shots.mjs [outdir]` — phone and desktop, street and
   satellite at z16/17/17.5/18/19, printing whether labels are on.
-- Tests: `test/map-engine.test.mjs`.
+- Tests: `test/map-engine.test.mjs`, `test/static-preload.test.mjs` (preload
+  graph and tags/header, compression, immutable rule, lazy views, Leaflet URL).
