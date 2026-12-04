@@ -44,6 +44,8 @@ async function setup() {
   return { hub, store, ev, spawn };
 }
 const mgr = (h, project = 'proj') => h.hub.start({ runner: 'ct105', project, text: 'lead', owner: 'devon', manager: true });
+const TURN = { k: 'turn', subtype: 'success', usage: { input: 1, output: 1 } };
+const tick = () => new Promise((r) => setTimeout(r, 3));
 const Q = { k: 'ask', rid: 'r1', tool: 'AskUserQuestion', input: { questions: [{ question: 'Draft the brief now?', header: 'Brief', options: [{ label: 'Yes', description: 'go' }, { label: 'Wait' }] }] } };
 
 test('a pending question carries its real text and options, and answers by rid', async () => {
@@ -124,8 +126,8 @@ test('a team that finished is a card until seen; running workers, workers and ar
   h.store.markSeen(m.id, Date.now());
   await new Promise((r) => setTimeout(r, 5));
   assert.deepEqual(h.hub.overview().needs, []);
-  // Seeing a worker marks its manager seen as well.
-  await h.ev(m.id, { k: 'status', status: 'idle' });
+  // Seeing a worker marks its manager seen as well (a new turn finished first: real news).
+  await h.ev(m.id, TURN);
   assert.equal(h.hub.overview().needs.length, 1);
   assert.equal(h.store.markSeen(W1, Date.now()), true);
   assert.deepEqual(h.hub.overview().needs, []);
@@ -165,6 +167,28 @@ test('migration: an old claude_sessions gains seen_at and keeps its rows', () =>
   new ClaudeStore(dir); // reopening is a no-op
 });
 
+test('migration: attention_at is seeded from real news only (turn, fault, error), not housekeeping', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'casa-needs-mig2-'));
+  const s0 = new ClaudeStore(dir);
+  const row = (id, extra = {}) => ({ id, runner: 'ct105', account: 'personal', machine: 'm', project: 'proj', cwd: '/x', title: id, status: 'done', mode: 'default', model: null, owner: 'devon',
+    created_at: 1, last_activity: 900, fault: null, detail: null, tokens_in: 0, tokens_out: 0, origin: 'casa', api_key_source: null, archived: 0, moved_to: null, account_reason: null, ...extra });
+  s0.create(row('a', { role: 'manager' }));
+  s0.create(row('b'));
+  s0.append('a', null, 100, { k: 'turn', subtype: 'success' });
+  s0.append('a', null, 900, { k: 'note', text: 'Closed after being idle; send a message to resume' });
+  s0.append('a', null, 900, { k: 'status', status: 'done' });
+  s0.append('b', null, 300, { k: 'status', status: 'error' });
+  s0.append('b', null, 800, { k: 'init' });
+  s0.db.close();
+  const db = new Database(join(dir, 'casa.db'));
+  db.exec('ALTER TABLE claude_sessions DROP COLUMN attention_at');
+  db.close();
+  const s = new ClaudeStore(dir);
+  assert.equal(s.get('a').attention_at, 100);
+  assert.equal(s.get('b').attention_at, 300);
+  new ClaudeStore(dir); // reopening is a no-op
+});
+
 test('a lost worker does not block "Team finished" and the reason is visible', async () => {
   const h = await setup();
   const m = await mgr(h);
@@ -178,4 +202,111 @@ test('a lost worker does not block "Team finished" and the reason is visible', a
   assert.equal(needs.length, 1);
   assert.equal(needs[0].kind, 'team');
   assert.equal(needs[0].body, '1 worker: 1 stopped (session ended)');
+});
+
+/*
+ * Regressions: a card Devon has read must stay dismissed until there is NEW
+ * news (a turn finishing, a fault, an error, the team newly finishing).
+ * Before, the cards compared seen_at with last_activity, which every event
+ * bumps; on the live box (2026-12-04) the runner's idle close ("Closed after
+ * being idle" + status done, ~20 min after the last turn; 133 on managers in
+ * three days) put "Team finished" back on Perception after Devon had read it.
+ */
+async function finishedTeamSeen(h) {
+  const m = await mgr(h);
+  await h.spawn(W1, m.id, m.id);
+  await h.ev(W1, { k: 'team', state: 'working' });
+  await h.ev(W1, { k: 'team', state: 'done' });
+  await h.ev(m.id, TURN);
+  await h.ev(m.id, { k: 'status', status: 'idle' });
+  assert.equal(h.hub.overview().needs[0]?.kind, 'team');
+  await tick();
+  h.store.markSeen(m.id);
+  assert.deepEqual(h.hub.overview().needs, []);
+  await tick();
+  return m;
+}
+
+test('seen stays seen: the runner closing an idle manager is not news', async () => {
+  const h = await setup();
+  const m = await finishedTeamSeen(h);
+  await h.ev(m.id, { k: 'note', text: 'Closed after being idle; send a message to resume' });
+  await h.ev(m.id, { k: 'status', status: 'done' });
+  assert.deepEqual(h.hub.overview().needs, []);
+});
+
+test('seen stays seen: a reconcile after a runner restart (idle -> done) is not news', async () => {
+  const h = await setup();
+  const m = await finishedTeamSeen(h);
+  h.hub.reconcile('ct105', []); // the runner came back without it
+  assert.equal(h.store.get(m.id).status, 'done');
+  assert.ok(h.store.get(m.id).last_activity > h.store.get(m.id).seen_at, 'last_activity did move');
+  assert.deepEqual(h.hub.overview().needs, []);
+});
+
+test('seen stays seen: a resume\'s housekeeping (status, init, account, mode, limit, notes, autoresume) is not news', async () => {
+  const h = await setup();
+  const m = await finishedTeamSeen(h);
+  for (const e of [{ k: 'status', status: 'running' }, { k: 'init', model: 'opus', mode: 'default' }, { k: 'account', apiKeySource: 'none' },
+    { k: 'mode', mode: 'acceptEdits' }, { k: 'limit', info: { status: 'allowed' } }, { k: 'note', level: 'warn', text: 'Queued: delivers when HomeLab reconnects' },
+    { k: 'autoresume', state: 'off' }, { k: 'status', status: 'idle' }, { k: 'status', status: 'done' }]) await h.ev(m.id, e);
+  assert.deepEqual(h.hub.overview().needs, []);
+});
+
+test('seen stays seen: a finished worker re-marked or backfilled is not news', async () => {
+  const h = await setup();
+  const m = await finishedTeamSeen(h);
+  await h.ev(W1, { k: 'team', state: 'done' });  // re-marked
+  await h.ev(W1, { k: 'status', status: 'lost' });  // its finished session then reconciled away
+  h.hub.backfillLostWorkers();
+  assert.deepEqual(h.hub.overview().needs, []);
+});
+
+test('new news after seen brings the card back: a new turn, a new fault, a new error', async () => {
+  const h = await setup();
+  const m = await finishedTeamSeen(h);
+  await h.ev(m.id, TURN);
+  assert.equal(h.hub.overview().needs[0]?.kind, 'team', 'a new turn finished');
+  await tick(); h.store.markSeen(m.id); await tick();
+  assert.deepEqual(h.hub.overview().needs, []);
+  await h.ev(m.id, { k: 'fault', code: 'billing_guard', detail: 'x' });
+  assert.equal(h.hub.overview().needs[0]?.kind, 'fault');
+  await tick(); h.store.markSeen(m.id); await tick();
+  assert.deepEqual(h.hub.overview().needs, []);
+  await h.ev(m.id, { k: 'note', text: 'more housekeeping' });
+  assert.deepEqual(h.hub.overview().needs, [], 'a note on a faulted session is not a new fault');
+  await h.ev(m.id, { k: 'status', status: 'error', detail: 'boom' });
+  assert.equal(h.hub.overview().needs[0]?.kind, 'fault', 'a new error');
+});
+
+test('a team that newly finishes again (a worker came back and stopped) is news; seen on a worker clears it', async () => {
+  const h = await setup();
+  const m = await finishedTeamSeen(h);
+  await h.ev(W1, { k: 'team', state: 'working' });
+  assert.deepEqual(h.hub.overview().needs, [], 'working again');
+  await h.ev(W1, { k: 'status', status: 'lost' });
+  assert.equal(h.hub.overview().needs[0]?.kind, 'team', 'its team just finished again');
+  await tick(); h.store.markSeen(W1); await tick();
+  assert.deepEqual(h.hub.overview().needs, []);
+});
+
+test('seen_at and attention_at are casa\'s clock, not the runner\'s event ts', async () => {
+  const h = await setup();
+  const m = await mgr(h);
+  const handlers = {};
+  h.hub.attachPhone({ readyState: 1, on: (ev, fn) => { handlers[ev] = fn; }, send: () => {} }, { user: 'devon', role: 'admin' });
+  await tick();
+  handlers.message(JSON.stringify({ type: 'focus', sid: m.id, visible: true }));
+  // A runner whose clock is an hour ahead finishes a turn while Devon reads.
+  const ahead = Date.now() + 3_600_000;
+  h.store.update(m.id, {}); // no-op
+  h.hub.ingest(h.store.get(m.id), null, ahead, TURN);
+  const r = h.store.get(m.id);
+  assert.ok(r.seen_at <= Date.now() && r.attention_at <= Date.now(), 'stamped with casa\'s clock');
+  assert.ok(r.seen_at >= r.attention_at);
+  handlers.message(JSON.stringify({ type: 'focus', sid: null, visible: true }));
+  await tick();
+  // The next real turn, from the same fast-clock runner, still reads as new news.
+  h.hub.ingest(h.store.get(m.id), null, ahead - 1_800_000, TURN);
+  assert.ok(h.store.get(m.id).attention_at > h.store.get(m.id).seen_at);
 });
