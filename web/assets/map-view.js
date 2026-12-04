@@ -45,6 +45,7 @@ import { PLACE_KINDS, placeGlyph } from './places.js?v=44';
 import { badgeGlyph, burst, cheersDue, funCardHtml, loadSeen, moodBadgeHtml, moodOf, saveSeen, statusBubbleHtml, statusChipHtml, toastText } from './fun-view.js?v=44';
 import { esc, statsHtml } from './parts.js?v=44';
 import { createMessages } from './map-messages.js?v=44';
+import { createLiveShare } from './on-my-way.js?v=44';
 import { fmtShortDistance, fmtSpeed } from './units.js?v=44';
 /* The line itself: loose readings dropped, split at silences, thinned and
    curved. Pure arithmetic, kept in its own module so it is testable alone. */
@@ -1653,6 +1654,8 @@ export function createMapTab(deps) {
 
   /* Notes between people ("Thinking of you"): web/assets/map-messages.js. */
   const msgs = createMessages({ api, apiJson, banner, paint: () => paint(), people: () => st.people });
+  /* On my way + heading-home lock-screen activity opt-in: web/assets/on-my-way.js. */
+  const liveShare = createLiveShare({ api, apiJson, banner, paint: () => paint(), people: () => st.people });
 
   /**
    * Which row is the signed-in person.
@@ -1918,7 +1921,7 @@ export function createMapTab(deps) {
          phone. */
       onTrip = tripNav(rows, st.trip).at >= 0;
       msgs.beforePaint(scroll);
-      scroll.innerHTML = (onTrip ? '' : msgs.html(sel) + funCardHtml(sel) + personActsHtml(sel, v, moving)) + dayHtml(v);
+      scroll.innerHTML = (onTrip ? '' : msgs.html(sel) + liveShare.html(sel) + funCardHtml(sel) + personActsHtml(sel, v, moving)) + dayHtml(v);
       msgs.afterPaint(scroll);
     } else if (st.err) {
       scroll.innerHTML = `<p class="empty">${esc(st.err)}</p>`;
@@ -2892,6 +2895,7 @@ export function createMapTab(deps) {
       if (ev.target.closest('[data-map-cancel]')) { closeSheets(); return; }
       if (lookClick(ev)) return;
       if (msgs.click(ev)) return;
+      if (liveShare.click(ev)) return;
       if (ev.target.closest('[data-map-save]')) { save(); return; }
       if (ev.target.closest('[data-map-del]')) { askDelete(); return; }
       const ic = ev.target.closest('[data-map-icon]');

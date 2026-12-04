@@ -499,3 +499,26 @@ test('APNs liveactivity headers: push type, topic suffix, priority', () => {
     'apns-topic': 'com.devswartz.casa.push-type.liveactivity', 'apns-push-type': 'liveactivity', 'apns-priority': '5',
   });
 });
+
+// ------------------------------------------------------- the web block ---
+
+test('live-share card block: my On my way, choosing, sharing with a failure, partner opt-in with the iOS note, pets nothing', async () => {
+  const V = await import('../web/assets/on-my-way.js');
+  const people = [{ key: 'devon', name: 'Devon Swartz', is_me: true }, { key: 'vida', name: 'Vida Wolff' }, { key: 'miley', name: 'Miley', kind: 'tracker' }];
+  const base = { optin: [], can_start: false, can_start_reason: 'needs CasaHub 1.0.2 on iOS 17.2', sharing: [], partners: [{ key: 'vida', name: 'Vida Wolff' }] };
+  assert.equal(V.liveShareHtml({ state: null }, people[0], people), '', 'no state yet: nothing');
+  assert.match(V.liveShareHtml({ state: base }, people[0], people), /data-lsh-open[^>]*>🚗 On my way/);
+  const choosing = V.liveShareHtml({ state: base, choosing: true }, people[0], people);
+  assert.match(choosing, /data-lsh-to="home"/);
+  assert.match(choosing, /data-lsh-to="vida">To Vida/);
+  const sharing = V.liveShareHtml({ state: { ...base, sharing: [{ viewer: 'vida', delivered: false, error: 'no Live Activity token' }] } }, people[0], people);
+  assert.match(sharing, /Sharing your ETA with Vida/);
+  assert.match(sharing, /data-lsh-stop/);
+  assert.match(sharing, /lsh-err">no Live Activity token/);
+  const opt = V.liveShareHtml({ state: { ...base, optin: ['vida'] } }, people[1], people);
+  assert.match(opt, /data-lsh-optin="vida" checked/);
+  assert.match(opt, /needs CasaHub 1\.0\.2/);
+  assert.equal(V.liveShareHtml({ state: base }, people[2], people), '', 'a tracker gets nothing');
+  assert.equal(V.liveShareHtml({ state: { ...base, partners: [] } }, people[0], people), '', 'nobody to share with: no button');
+  assert.match(V.liveShareHtml({ state: base, err: '<b>x</b>' }, people[0], people), /&lt;b&gt;x/, 'errors are escaped');
+});
