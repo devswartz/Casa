@@ -119,8 +119,6 @@ export interface SmartWords {
   place?: string | null;
   min?: number | null;
   time?: string | null;
-  /** The person's chosen map emoji, or '' for none. */
-  emoji?: string;
 }
 
 /** The pool key and list for a message, for "never the same line twice running". */
@@ -140,5 +138,5 @@ export function smartText(w: SmartWords, index: number, self: boolean): { title:
   const { key } = smartPool(w);
   const pool = self ? SMART_TEMPLATES[key].self : SMART_TEMPLATES[key].others;
   const t = fill(pool[index % pool.length] ?? pool[0]!, w);
-  return { title: w.emoji ? `${w.emoji} ${t}` : t, body: fill(SMART_BODIES[w.kind], w) };
+  return { title: t, body: fill(SMART_BODIES[w.kind], w) };
 }

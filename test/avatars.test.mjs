@@ -1,6 +1,6 @@
 /*
  * Photo avatars (src/avatars.ts, the photo routes in src/routes.ts, the photo
- * half of web/assets/map-icons.js, tools/seed-avatars.mjs).
+ * half of web/assets/map-look.js, tools/seed-avatars.mjs).
  *
  * NO REAL PHOTO IS EVER USED HERE: the repo is public. Every image is drawn
  * by sharp from an SVG — a framed "portrait" (white page, a dark ring, a
@@ -14,14 +14,14 @@
  *     the white page is transparent with no pale fringe, the ring is kept;
  *     both outputs are transparent WebPs of the right size; a plain photo is
  *     centre-cropped and circle-masked.
- *  3. STORE — put/replace/use/remove, files swept, a second connection
+ *  3. STORE — put/replace/remove, files swept, a second connection
  *     (the seed beside the live server) is seen without a restart, unsafe
  *     keys refused.
  *  4. API through the REAL routes — yourself or an admin (the dog's collar
  *     too); a member for another is 403; hidden is 404; no `people` surface is
  *     404; bad bytes 400; JSON 415; serving with private caching + ETag;
- *     the rows carry `photo`; PUT /icon's `photo` flag; audited.
- *  5. MARKUP — a pin/row draws the photo only when on, falls back after a
+ *     the rows carry `photo`; an old client's PUT /icon `photo` is ignored; audited.
+ *  5. MARKUP — a pin/row draws the photo, falls back to the initials after a
  *     failure, the chooser's Photo row in each state.
  *  6. SEED — file names map to keys or first names; an unknown name refuses
  *     the whole run.
@@ -51,7 +51,7 @@ process.env.CASA_HA_TOKEN = '';
 
 const AV = await import('../dist/avatars.js');
 const { Avatars, PhotoRejected, processPhoto, sniffImage, findFrame, MAP_PX, FULL_PX } = AV;
-const { PersonIcons } = await import('../dist/person-icons.js');
+const { PersonAccents } = await import('../dist/person-accent.js');
 const { People } = await import('../dist/people.js');
 const { registerRoutes } = await import('../dist/routes.js');
 const { Audit } = await import('../dist/audit.js');
@@ -59,9 +59,9 @@ const { Push } = await import('../dist/push.js');
 const { Chat } = await import('../dist/chat.js');
 const { DeviceCreds } = await import('../dist/devicecreds.js');
 const { loadPolicy } = await import('../dist/config.js');
-const MI = await import('../web/assets/map-icons.js');
+const MI = await import('../web/assets/map-look.js');
 const MV = await import('../web/assets/map-view.js');
-const MIv = await import(`../web/assets/map-icons.js?v=${/map-icons\.js\?v=(\d+)/.exec(readFileSync(join(root, 'web', 'assets', 'map-view.js'), 'utf8'))[1]}`);
+const MIv = await import(`../web/assets/map-look.js?v=${/map-look\.js\?v=(\d+)/.exec(readFileSync(join(root, 'web', 'assets', 'map-view.js'), 'utf8'))[1]}`);
 const SEED = await import('../tools/seed-avatars.mjs');
 
 const dirs = [];
@@ -181,28 +181,25 @@ test('processing: a plain photo is centre-cropped to a circle; findFrame is pure
 
 // ----------------------------------------------------------------- store ---
 
-test('store: put, replace (old files swept), use, remove; a second connection is seen at once; unsafe keys refused', async () => {
+test('store: put, replace (old files swept), remove; a second connection is seen at once; unsafe keys refused', async () => {
   const dir = tmp();
   let t = 1000;
   const s = new Avatars(dir, () => t);
   assert.equal(s.meta('vida'), null);
   assert.equal(s.row('vida'), null);
   const a = await s.put('vida', await framed(), 'vida');
-  assert.deepEqual(a.meta, { v: 1000, on: true }, 'uploading a photo chooses it');
-  assert.deepEqual(s.row('vida'), { v: 1000, on: true, map: '/api/v1/people/vida/photo?size=map&v=1000', full: '/api/v1/people/vida/photo?size=full&v=1000' });
+  assert.deepEqual(a.meta, { v: 1000 });
+  assert.deepEqual(s.row('vida'), { v: 1000, map: '/api/v1/people/vida/photo?size=map&v=1000', full: '/api/v1/people/vida/photo?size=full&v=1000' });
   assert.deepEqual(readdirSync(join(dir, 'avatars')).sort(), ['vida.1000.full.webp', 'vida.1000.map.webp']);
   const b = await s.put('vida', await plain(), 'devon');   // same ms: still a new version
   assert.equal(b.meta.v, 1001);
   assert.deepEqual(readdirSync(join(dir, 'avatars')).sort(), ['vida.1001.full.webp', 'vida.1001.map.webp'], 'the old version is gone');
   assert.equal((await sharp(s.read('vida', 'map').bytes).metadata()).width, MAP_PX);
-  t = 2000;
-  assert.deepEqual(s.use('vida', false, 'vida'), { v: 1001, on: false });
-  assert.equal(s.use('nobody', true, 'x'), null, 'no photo, nothing to switch on');
   // The seed runs beside the live server: its write must show without a restart.
   const other = new Avatars(dir, () => 5000);
   await other.put('miley', await framed(), 'seed');
   other.close();
-  assert.deepEqual(s.meta('miley'), { v: 5000, on: true }, 'seen through data_version');
+  assert.deepEqual(s.meta('miley'), { v: 5000 }, 'seen through data_version');
   // A key that is a prefix of another's must not sweep it.
   await s.put('vida.jr', await framed(), 'x').catch(() => {});
   assert.equal(s.remove('vida'), true);
@@ -229,7 +226,7 @@ async function harness() {
   const people = new People(dir, ROSTER.map((p) => ({ ...p })), fakeHa(), () => {});
   const t = Date.now() - 60_000;
   for (const [i, k] of ['devon', 'vida', 'miley', 'secret'].entries()) people.ingest({ person: k, ts_ms: t + i, lat: 41.5 + i * 0.01, lon: -93.6, accuracy: 10, source: 'casa:ios' });
-  const icons = new PersonIcons(dir);
+  const accents = new PersonAccents(dir);
   const avatars = new Avatars(dir);
   const audit = new Audit(dir);
   const audited = [];
@@ -240,11 +237,11 @@ async function harness() {
     const user = String(req.headers['x-test-user'] ?? 'devon');
     req.principal = { sub: `sub-${user}`, user, role: String(req.headers['x-test-role'] ?? 'admin'), device: null, stepUpAt: Math.floor(Date.now() / 1000), amr: [], via: 'oidc' };
   });
-  registerRoutes(app, { policy: loadPolicy(), audit, ha: fakeHa(), push: new Push(dir), chat: new Chat(dir), people, creds: new DeviceCreds(dir), icons, avatars });
+  registerRoutes(app, { policy: loadPolicy(), audit, ha: fakeHa(), push: new Push(dir), chat: new Chat(dir), people, creds: new DeviceCreds(dir), accents, avatars });
   await app.ready();
   const as = (user, role) => ({ 'x-test-user': user, 'x-test-role': role });
   const upload = async (key, who, role, buf, type = 'image/jpeg', qs = '') => app.inject({ method: 'PUT', url: `/api/v1/people/${key}/photo${qs}`, headers: { ...as(who, role), 'content-type': type }, payload: buf });
-  return { app, icons, avatars, audited, as, upload };
+  return { app, accents, avatars, audited, as, upload };
 }
 
 test('API: yourself or an admin (the collar too); a member for another 403; hidden 404; no surface 404; bad bytes 400; JSON 415; audited', async () => {
@@ -252,7 +249,7 @@ test('API: yourself or an admin (the collar too); a member for another 403; hidd
   const img = await framed();
   let r = await h.upload('vida', 'vida', 'member', img);
   assert.equal(r.statusCode, 200, r.body);
-  assert.equal(r.json().photo.on, true);
+  assert.ok(r.json().photo && !('on' in r.json().photo));
   assert.match(r.json().photo.map, /^\/api\/v1\/people\/vida\/photo\?size=map&v=\d+$/);
   r = await h.upload('devon', 'vida', 'member', img);
   assert.equal(r.statusCode, 403, 'a member cannot set somebody else\'s');
@@ -307,29 +304,24 @@ test('API: serving — authed, private, immutable at the current ?v=, revalidate
   assert.equal(r.statusCode, 404, 'no `people` surface, no photo');
 });
 
-test('API: rows carry `photo`; PUT /icon `photo` switches the map between photo and emoji; Remove icon leaves it', async () => {
+test('API: rows carry `photo`; an old client\'s PUT /icon `photo` is ignored — the photo is always the map\'s look', async () => {
   const h = await harness();
   const rows = async () => (await h.app.inject({ method: 'GET', url: '/api/v1/people', headers: h.as('vida', 'member') })).json().people;
   assert.ok((await rows()).every((p) => p.photo === null), 'no photo yet: null on every row');
   await h.upload('vida', 'vida', 'member', await framed());
-  assert.equal((await rows()).find((p) => p.key === 'vida').photo.on, true);
+  const stored = (await rows()).find((p) => p.key === 'vida').photo;
+  assert.deepEqual(Object.keys(stored).sort(), ['full', 'map', 'v'], 'no on/off: a stored photo is the pin');
   const put = (payload, who = 'vida', role = 'member') => h.app.inject({ method: 'PUT', url: '/api/v1/people/vida/icon', headers: h.as(who, role), payload });
   let r = await put({ icon: 'fox', ring: 'pink', photo: false });
   assert.equal(r.statusCode, 200);
-  assert.equal(r.json().photo.on, false, 'the emoji is the map icon again; the photo stays stored');
-  assert.equal((await rows()).find((p) => p.key === 'vida').photo.on, false);
-  r = await put({ icon: 'fox', ring: 'pink', photo: true });
-  assert.equal(r.json().photo.on, true);
-  r = await put({ icon: null });
-  assert.equal(r.json().photo.on, true, 'Remove icon does not touch the photo');
-  assert.equal(r.json().icon, null);
-  r = await put({ icon: 'fox', photo: 'yes' });
-  assert.equal(r.statusCode, 400);
-  r = await h.app.inject({ method: 'PUT', url: '/api/v1/people/devon/icon', headers: h.as('devon', 'admin'), payload: { icon: 'fox', photo: true } });
-  assert.equal(r.statusCode, 400, 'no photo stored: cannot switch it on');
-  assert.equal(h.icons.of('devon').icon, null, 'and nothing was written');
+  assert.deepEqual(r.json().photo, stored, 'the old client\'s "emoji instead of photo" switch does nothing');
+  assert.equal(r.json().ring.key, 'pink');
+  r = await put({ photo: true });
+  assert.equal(r.statusCode, 200);
+  r = await h.app.inject({ method: 'PUT', url: '/api/v1/people/devon/icon', headers: h.as('devon', 'admin'), payload: { photo: true } });
+  assert.equal(r.statusCode, 200, 'with no photo stored, the stale flag is ignored too');
   const one = (await h.app.inject({ method: 'GET', url: '/api/v1/people/vida', headers: h.as('devon', 'admin') })).json();
-  assert.equal(one.photo.on, true, 'the single-person read carries it too');
+  assert.deepEqual(one.photo, stored, 'the single-person read carries it too');
 });
 
 test('API: without an avatar store the rows carry no `photo` and the routes are 404', async () => {
@@ -338,7 +330,7 @@ test('API: without an avatar store the rows carry no `photo` and the routes are 
   people.ingest({ person: 'vida', ts_ms: Date.now() - 1000, lat: 41.5, lon: -93.6, accuracy: 10, source: 'casa:ios' });
   const app = Fastify();
   app.addHook('preHandler', async (req) => { req.principal = { sub: 's', user: 'devon', role: 'admin', device: null, stepUpAt: Math.floor(Date.now() / 1000), amr: [], via: 'oidc' }; });
-  registerRoutes(app, { policy: loadPolicy(), audit: new Audit(dir), ha: fakeHa(), push: new Push(dir), chat: new Chat(dir), people, creds: new DeviceCreds(dir), icons: new PersonIcons(dir) });
+  registerRoutes(app, { policy: loadPolicy(), audit: new Audit(dir), ha: fakeHa(), push: new Push(dir), chat: new Chat(dir), people, creds: new DeviceCreds(dir), accents: new PersonAccents(dir) });
   await app.ready();
   const rows = (await app.inject({ method: 'GET', url: '/api/v1/people' })).json().people;
   assert.ok(rows.every((p) => !('photo' in p)));
@@ -347,20 +339,18 @@ test('API: without an avatar store the rows carry no `photo` and the routes are 
 
 // ---------------------------------------------------------------- markup ---
 
-const ROWP = { v: 7, on: true, map: '/api/v1/people/vida/photo?size=map&v=7', full: '/api/v1/people/vida/photo?size=full&v=7' };
+const ROWP = { v: 7, map: '/api/v1/people/vida/photo?size=map&v=7', full: '/api/v1/people/vida/photo?size=full&v=7' };
 const NOW = Date.now();
 const vida = (o = {}) => ({ key: 'vida', name: 'Vida Swartz', kind: 'person', lat: 41.5, lon: -93.6, last_ms: NOW - 30_000, stale: false,
-  icon: { id: 'fox', emoji: '🦊', label: 'Fox' }, ring: { key: 'pink', hue: '322 60%' }, photo: ROWP, can_icon: true, ...o });
+  ring: { key: 'pink', hue: '322 60%' }, photo: ROWP, can_look: true, ...o });
 
-test('markup: the photo only when on; emoji/initials otherwise; a failed photo falls back for good', () => {
+test('markup: the photo, else an initials disc; a failed photo falls back for good', () => {
   assert.equal(MI.photoOf(vida()), ROWP.map);
   assert.equal(MI.photoOf(vida(), 'full'), ROWP.full);
-  assert.equal(MI.photoOf(vida({ photo: { ...ROWP, on: false } })), null);
   assert.equal(MI.photoOf(vida({ photo: null })), null);
   assert.equal(MI.glyphKind(vida()), 'pho');
   assert.match(MI.glyphHtml(vida(), 'VS'), /<b class="pho"><img src="\/api\/v1\/people\/vida\/photo\?size=map&amp;v=7" alt="" [^>]*data-pho="1"><\/b>/);
-  assert.match(MI.glyphHtml(vida({ photo: { ...ROWP, on: false } }), 'VS'), /🦊/);
-  assert.match(MI.glyphHtml(vida({ photo: null, icon: null }), 'VS'), /class="ini">VS/);
+  assert.match(MI.glyphHtml(vida({ photo: null }), 'VS'), /class="ini">VS/);
   const pin = MV.pinHtml(vida({ kind: 'tracker' }), '322 60%', 'VS', NOW, {});
   assert.match(pin, /class="people-mk pet [^"]*\bpho\b/);
   assert.match(pin, /style="--h:322 60%"/, 'the ring takes the accent');
@@ -368,35 +358,32 @@ test('markup: the photo only when on; emoji/initials otherwise; a failed photo f
   assert.match(pin, /Vida/, 'and the label');
   const row = MV.memberRow(vida(), '322 60%', 'VS', NOW, {});
   assert.match(row, /people-av pho"><b class="pho"><img/);
-  // A load failure: every later render is the emoji.
+  // A load failure: every later render is the initials.
   const other = vida({ photo: { ...ROWP, map: '/api/v1/people/vida/photo?size=map&v=8' } });
   assert.equal(MI.photoFailed(other.photo.map), true);
   assert.equal(MI.photoFailed(other.photo.map), false, 'already known');
-  assert.equal(MI.glyphKind(other), 'emo');
-  /* map-view.js imports map-icons.js with its ?v= stamp — the one instance
+  assert.equal(MI.glyphKind(other), 'ini');
+  /* map-view.js imports map-look.js with its ?v= stamp — the one instance
      the browser has; mark the failure there too before asking the pin. */
   assert.equal(MIv.photoFailed(other.photo.map), true);
   assert.doesNotMatch(MV.pinHtml(other, '322 60%', 'VS', NOW, {}), /<img/);
 });
 
-test('markup: the chooser\'s Photo row — none, stored-and-on, stored-and-off, uploading; first in the body', () => {
-  const none = MI.photoRowHtml(vida({ photo: null }), { photo: false });
+test('markup: the chooser\'s Photo row — none, stored, uploading; first in the body', () => {
+  const none = MI.photoRowHtml(vida({ photo: null }), '<b class="ini">VS</b>', '322 60%');
   assert.match(none, /Add photo<input type="file" accept="image\/\*" data-mi-upload="1" hidden>/);
+  assert.match(none, /<b class="ini">VS<\/b>/, 'no photo: the initials the map will show');
+  assert.match(none, /No photo yet/);
   assert.doesNotMatch(none, /data-mi-photodel|data-mi-photo="1"/);
-  const on = MI.photoRowHtml(vida(), { photo: true });
-  assert.match(on, /class="mi-phtile on" data-mi-photo="1"[^>]*aria-pressed="true"/);
-  assert.match(on, /On the map/);
-  assert.match(on, /Replace<input/);
-  assert.match(on, /data-mi-photodel="1"/);
-  const off = MI.photoRowHtml(vida(), { photo: false });
-  assert.match(off, /aria-pressed="false"/);
-  assert.match(off, /Tap it to use it on the map/);
-  const busy = MI.photoRowHtml(vida(), { photo: true }, true);
+  const stored = MI.photoRowHtml(vida(), '<b class="pho"></b>', '322 60%');
+  assert.match(stored, /On the map/);
+  assert.match(stored, /Replace<input/);
+  assert.match(stored, /data-mi-photodel="1"/);
+  const busy = MI.photoRowHtml(vida(), '', '322 60%', true);
   assert.match(busy, /Uploading…/);
   assert.match(busy, /data-mi-upload="1" hidden disabled/);
-  const cat = { cats: [{ key: 'animals', word: 'Animals' }], icons: [{ id: 'fox', emoji: '🦊', label: 'Fox', cat: 'animals', tags: '' }], rings: [], suggest: { pet: ['fox'], person: ['fox'] } };
-  const sheet = MI.iconSheetHtml({ person: vida(), people: [], catalog: cat, draft: { icon: 'fox', ring: null, photo: true }, preview: '', q: '', cat: 'suggested', recent: [], stored: true });
-  assert.ok(sheet.indexOf('id="mi-photo"') < sheet.indexOf('id="mi-grid"'), 'Photo comes first');
+  const sheet = MI.lookSheetHtml({ person: vida(), people: [], rings: [], draft: { ring: null }, preview: '', glyph: '', hue: '322 60%' });
+  assert.ok(sheet.indexOf('id="mi-photo"') < sheet.indexOf('class="mi-accent"'), 'Photo comes first');
 });
 
 // ------------------------------------------------------------------ seed ---

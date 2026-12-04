@@ -460,7 +460,7 @@ test('words: calm, names only, deterministic with a seeded picker, self in the s
   const pickA = [0, 1, 2, 3].map(() => a(4)); const pickB = [0, 1, 2, 3].map(() => b(4));
   assert.deepEqual(pickA, pickB);
   assert.equal(smartText({ kind: 'eta', who: 'Miley', place: 'Home', min: 5 }, 0, false).title, 'Miley is about 5 min from Home 🚗');
-  assert.equal(smartText({ kind: 'eta', who: 'Miley', place: 'Home', min: 5, emoji: '🐶' }, 0, false).title, '🐶 Miley is about 5 min from Home 🚗');
+  assert.equal(smartText({ kind: 'eta', who: 'Miley', place: 'Home', min: 5, emoji: '🐶' }, 0, false).title, 'Miley is about 5 min from Home 🚗', 'a person emoji is never prefixed');
   assert.equal(smartText({ kind: 'new_place', who: 'Vida', place: null }, 0, false).title, 'Vida stopped somewhere new 🧭');
   assert.match(smartText({ kind: 'late', who: 'Vida', time: '10 PM' }, 0, true).title, /^It's past 10 PM and you're not home yet/);
 });

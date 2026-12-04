@@ -21,19 +21,17 @@ const places = [
 const person = (key, name, o = {}) => ({ key, name, kind: 'person', locate: true, state: 'away', place_id: null, place_name: null,
   since_ms: NOW - 3_600_000, lat: LAT, lon: LON, accuracy: 6, distance_m: 0, bearing: 'N', battery: 76, battery_state: 'not_charging',
   geocode: null, last_ms: NOW - 40_000, speed_mps: null, speed_src: null, stale: false, gap: false, source: 'casa:ios', is_me: false,
-  icon: null, ring: null, can_icon: false, can_pause: false, paused: null, can_status: false, can_clear_status: false,
+  ring: null, can_look: false, can_pause: false, paused: null, can_status: false, can_clear_status: false,
   fun: { status: null, auto: null, streaks: [], homecoming: null }, ...o });
 const state = { status: { emoji: '🍕', text: 'Pizza night', until_ms: NOW + 45 * 60_000, set_ms: NOW - 600_000 } };
 const peopleNow = () => [
-  person('devon', 'Devon Swartz', { is_me: true, can_icon: true, can_pause: true, can_status: true, can_clear_status: true, lat: LAT + 0.01, lon: LON - 0.012,
-    speed_mps: 24, speed_src: 'reported', icon: { id: 'fox', emoji: '🦊', label: 'Fox' }, ring: { key: 'coral', hue: '8 82%' },
+  person('devon', 'Devon Swartz', { is_me: true, can_look: true, can_pause: true, can_status: true, can_clear_status: true, lat: LAT + 0.01, lon: LON - 0.012,
+    speed_mps: 24, speed_src: 'reported', ring: { key: 'coral', hue: '8 82%' },
     fun: { status: state.status, auto: { emoji: '🚗', text: 'Driving', auto: true }, homecoming: null,
       streaks: [{ kind: 'gym', count: 4, emoji: '💪', text: '4 days in a row at YMCA' }, { kind: 'home_by', count: 9, emoji: '🏠', text: 'Home by 10 PM · 9 days running' }] } }),
-  person('vida', 'Vida Swartz', { place_id: 'home', place_name: 'Home', state: 'home', since_ms: NOW - 2 * 60_000, last_ms: NOW - 60_000,
-    icon: { id: 'unicorn', emoji: '🦄', label: 'Unicorn' }, ring: { key: 'violet', hue: '268 70%' },
+  person('vida', 'Vida Swartz', { place_id: 'home', place_name: 'Home', state: 'home', since_ms: NOW - 2 * 60_000, last_ms: NOW - 60_000, ring: { key: 'violet', hue: '268 70%' },
     fun: { status: { emoji: '😴', text: 'Napping', until_ms: null, set_ms: NOW }, auto: null, streaks: [], homecoming: { at_ms: NOW - 2 * 60_000, away_ms: 5 * 3_600_000, miles: 132, big: true } } }),
-  person('miley', 'Miley', { kind: 'tracker', locate: false, place_id: 'ymca', place_name: 'YMCA', lat: LAT - 0.012, lon: LON + 0.018, last_ms: NOW - 5 * 60_000,
-    icon: { id: 'paw', emoji: '🐾', label: 'Paw prints' } }),
+  person('miley', 'Miley', { kind: 'tracker', locate: false, place_id: 'ymca', place_name: 'YMCA', lat: LAT - 0.012, lon: LON + 0.018, last_ms: NOW - 5 * 60_000 }),
 ];
 const funState = { mode: 'live', devices: 1, me: 'devon', status: state.status, person: { auto_drive: true, streaks: true, hide_stats: false, home_by: '22:00' },
   viewer: { recap_push: true, recap_day: 0, recap_time: '18:00', celebrate: true, celebrate_push: false },

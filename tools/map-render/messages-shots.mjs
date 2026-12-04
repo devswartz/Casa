@@ -14,12 +14,14 @@ const home = { id: 'home', name: 'Home', lat: LAT, lon: LON, radius_m: 100, icon
 const person = (key, name, o = {}) => ({ key, name, kind: 'person', locate: true, state: 'away', place_id: null, place_name: null,
   since_ms: NOW - 3_600_000, lat: LAT, lon: LON, accuracy: 6, distance_m: 0, bearing: 'N', battery: 76, battery_state: 'not_charging',
   geocode: null, last_ms: NOW - 40_000, speed_mps: null, speed_src: null, stale: false, gap: false, source: 'casa:ios', is_me: false,
-  icon: null, ring: null, can_icon: false, can_pause: false, paused: null, ...o });
+  ring: null, can_look: false, can_pause: false, paused: null, ...o });
 
 const S = { me: 'devon', devices: true, posts: [], replies: [] };
 const peopleNow = () => [
-  person('devon', 'Devon Swartz', { is_me: S.me === 'devon', lat: LAT + 0.012, lon: LON + 0.02, distance_m: 2100, icon: { id: 'fox', emoji: '🦊', label: 'Fox' } }),
-  person('vida', 'Vida Swartz', { is_me: S.me === 'vida', place_id: 'home', place_name: 'Home', state: 'home', last_ms: NOW - 3 * 60_000, icon: { id: 'unicorn', emoji: '🦄', label: 'Unicorn' } }),
+  // No emoji icons any more (map-look.js): initials pins with an accent ring, and the
+  // "Photo & colour" chooser offered where `can_look` (yourself; anybody for an admin).
+  person('devon', 'Devon Swartz', { is_me: S.me === 'devon', can_look: S.me === 'devon', lat: LAT + 0.012, lon: LON + 0.02, distance_m: 2100, ring: { key: 'coral', hue: '8 82%' } }),
+  person('vida', 'Vida Swartz', { is_me: S.me === 'vida', can_look: true, place_id: 'home', place_name: 'Home', state: 'home', last_ms: NOW - 3 * 60_000, ring: { key: 'violet', hue: '268 70%' } }),
   person('miley', 'Miley', { kind: 'tracker', locate: false, lat: LAT - 0.001, lon: LON + 0.001 }),
 ];
 const EMOJI = ['💕', '🥰', '😘', '🫶', '✨', '🌹', '🤗', '😍', '💌', '🧸', '🌙', '❤️', '💖', '💗', '🌸', '☀️'];
@@ -61,6 +63,8 @@ for (const [name, dev] of [['phone', devices['iPhone 14']], ['ipad', devices['iP
 
   await page.goto(T.url + '/#map/vida'); await page.waitForSelector('[data-msg-love="vida"]', { timeout: 8000 }); await page.waitForTimeout(500);
   check(`${name}: Vida's card offers Thinking of you`, await page.locator('[data-msg-love="vida"]').isVisible());
+  check(`${name}: Thinking of you sits beside Photo & colour`, await page.locator('[data-map-lookfor="vida"]').isVisible());
+  check(`${name}: no emoji icon markup left on the card`, (await page.locator('[data-map-iconfor], .mi-pillemo').count()) === 0);
   check(`${name}: nothing practical on the card`, !(await page.locator('#view-map').innerText()).match(/Where are you|Call me|Pick me up/));
   await shot('01-card');
   await page.click('[data-msg-open="vida"]'); await page.waitForSelector('.msg-more'); await page.waitForTimeout(300);

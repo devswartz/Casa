@@ -230,8 +230,6 @@ export interface FunInput {
   place: string;
   /** The place's icon kind from the editor, if any. */
   placeKind?: string | null;
-  /** The person's chosen map emoji, or '' for none. */
-  emoji?: string;
   pet?: boolean;
 }
 
@@ -255,5 +253,5 @@ export function funText(i: FunInput, index: number, self: boolean): string {
   const text = !i.place?.trim()
     ? `${self ? 'You' : i.who} ${i.kind === 'arrive' ? 'arrived' : 'left'} ${i.kind === 'arrive' ? '👋' : '🚗'}`
     : self ? fill(selfPool[index % selfPool.length] ?? selfPool[0]!, 'You', i.place) : fill(pool[index % pool.length] ?? pool[0]!, i.who, i.place);
-  return i.emoji ? `${i.emoji} ${text}` : text;
+  return text;
 }
