@@ -43,7 +43,7 @@ field "Use" repeats the install path below.
    Get-Item "$d\token-personal" | Select-Object FullName, Length
    ```
 
-   Length should be about 108. (`$env:USERPROFILE` is `C:\Users\Devon`.) The
+   Length should be non-zero. (`$env:USERPROFILE` is `C:\Users\Devon`.) The
    runner also accepts a `CLAUDE_CODE_OAUTH_TOKEN=...` line, but a bare token is
    what the vault item says. Never put an API key (`sk-ant-api...`) in it: the
    runner refuses that.
@@ -96,9 +96,8 @@ Corporate network or proxy may block `vault.devswartz.com`.
 
 - Use the phone: open the vault in the phone's Bitwarden app, copy the note,
   and send it to the PC through a channel Devon trusts (e.g. a password manager
-  that syncs to the PC, or type it by hand into step 2 with
-  `$t = Read-Host 'token' -AsSecureString` converted as below). Do not email or
-  chat it.
+  that syncs to the PC, or paste it at a `Read-Host` prompt in step 2 instead of the
+  `Get-Clipboard` line). Do not email or chat it.
 - Or mint a fresh personal token on the PC itself: sign in to the **personal**
   account in a browser, run `claude setup-token` there, and write what it
   prints with the same file commands (replace the `Get-Clipboard` line with
