@@ -518,6 +518,137 @@ test('People: stale verdict past HELD_MAX_MS even at a place; outside a place th
   }
 });
 
+// ------------------------------- restart: contact survives (2026-12-04) ---
+
+/*
+ * Incident 2026-12-04 (docs/ops/incident-2026-12-04-casa-devon-unavailable.md):
+ * Devon held at home, last stored casa:ios fix 12.5 h old, the phone still
+ * uploading (no fix stored). A deploy restart dropped the in-memory contact,
+ * the new process fell back to the 12.5 h fix, the 12 h held fuse blew and
+ * casa_devon went `unavailable` minutes before he left.
+ */
+function heldRig(name) {
+  const dir = mkdtempSync(join(tmpdir(), `casa-${name}-`));
+  const ha = { states: new Map(), onState: () => () => {}, areaOf: () => null, callService() { throw new Error('no HA service'); } };
+  const open = () => new People(dir, [{ ...DEVON }], ha, () => {});
+  const people = open();
+  people.upsertPlace({ name: 'Home', lat: 41.5, lon: -93.6, icon: 'home' });
+  const fixTs = Date.now() - 12.5 * 3600_000;
+  people.ingest({ person: 'devon', ts_ms: fixTs, lat: 41.5, lon: -93.6, accuracy: 4, source: 'casa:ios' });
+  const judge = (src) => new HaMqttPublisher(cfg(), src, () => {}, () => new FakeClient()).judge('devon').reason;
+  return { dir, open, people, fixTs, judge, done: () => rmSync(dir, { recursive: true, force: true }) };
+}
+const ev = (id, tsMs) => ({ id, ts_ms: tsMs, kind: 'burst_refused', reason: 'stale_fix', place: null, burst: null,
+  speed: null, accuracy: null, lat: null, lon: null, radius: null, motion: null, motion_access: null, age_sec: null, unknown_keys: [] });
+
+test('restart: held person, fix 12.5 h old, contact 5 min old → still ok on a fresh People (persisted contact)', () => {
+  const r = heldRig('restart-contact');
+  try {
+    assert.equal(r.people.presence('devon', 'casa:ios').held, true, 'precondition: held at Home');
+    const contact = Date.now() - 5 * 60_000;
+    r.people.noteContact('devon', contact);
+    assert.equal(r.judge(r.people), 'ok', 'before the restart');
+    // A crash, not even a graceful stop: the first contact is written at once.
+    const fresh = r.open();
+    try {
+      assert.equal(fresh.lastContact('devon'), contact, 'cold start reads person_contact');
+      assert.equal(r.judge(fresh), 'ok', 'a restart must not make a held, in-touch phone unavailable');
+    } finally { fresh.stop(); }
+  } finally { r.people.stop(); r.done(); }
+});
+
+test('restart: with no person_contact row, a collector event received 5 min ago still counts (first boot after the upgrade)', () => {
+  const r = heldRig('restart-events');
+  try {
+    const recv = Date.now() - 5 * 60_000;
+    // Phone clock says 13 h ago; only the SERVER received_ms is trusted.
+    r.people.recordCollectorEvents('devon', null, [ev('e1', Date.now() - 13 * 3600_000)], recv);
+    const fresh = r.open();
+    try {
+      assert.equal(fresh.lastContact('devon'), recv);
+      assert.equal(r.judge(fresh), 'ok');
+    } finally { fresh.stop(); }
+  } finally { r.people.stop(); r.done(); }
+});
+
+test('restart positive control: no recent contact → still stale; genuine 12 h+ silence keeps the rule', () => {
+  const r = heldRig('restart-stale');
+  try {
+    assert.equal(r.judge(r.people), 'stale', 'only the 12.5 h fix: stale');
+    const fresh = r.open();
+    try { assert.equal(r.judge(fresh), 'stale', 'and after a restart'); } finally { fresh.stop(); }
+    // Contact that is itself 12.5 h old (persisted, events too) is still stale.
+    r.people.noteContact('devon', r.fixTs + 60_000);
+    r.people.recordCollectorEvents('devon', null, [ev('e2', r.fixTs)], r.fixTs + 120_000);
+    r.people.stop();
+    const again = r.open();
+    try { assert.equal(r.judge(again), 'stale'); } finally { again.stop(); }
+    // A future person_contact (bad clock) can never keep a silent phone alive.
+    const fut = r.open();
+    fut.noteContact('devon', Date.now() + 3600_000);
+    fut.stop();
+    const after = r.open();
+    try { assert.equal(r.judge(after), 'stale', 'a future contact is ignored on cold start'); } finally { after.stop(); }
+  } finally { r.people.stop(); r.done(); }
+});
+
+test('restart: person_contact writes are throttled to once a minute; stop() flushes the exact value', () => {
+  const r = heldRig('restart-throttle');
+  try {
+    const t = Date.now() - 10 * 60_000;
+    r.people.noteContact('devon', t);
+    r.people.noteContact('devon', t + 30_000);
+    assert.equal(r.open().lastContact('devon'), t, 'the 30 s later contact was not written');
+    r.people.noteContact('devon', t + 61_000);
+    assert.equal(r.open().lastContact('devon'), t + 61_000, 'a minute on: written');
+    r.people.noteContact('devon', t + 90_000);
+    r.people.stop();
+    assert.equal(r.open().lastContact('devon'), t + 90_000, 'graceful stop flushes');
+  } finally { r.people.stop(); r.done(); }
+});
+
+test('restart: paused behaviour unchanged — contact while paused is neither kept nor persisted; still paused after restart', () => {
+  const r = heldRig('restart-paused');
+  try {
+    r.people.pause('devon', null, 'test');
+    r.people.noteContact('devon', Date.now() - 60_000);
+    assert.equal(r.judge(r.people), 'paused');
+    r.people.stop();
+    const fresh = r.open();
+    try {
+      assert.equal(r.judge(fresh), 'paused', 'the pause survives the restart');
+      assert.equal(fresh.lastContact('devon'), r.fixTs, 'nothing heard while paused was stored');
+      fresh.resume('devon', 'test');
+      assert.equal(r.judge(fresh), 'stale', 'resumed: the old fix and old contact do not make him available');
+    } finally { fresh.stop(); }
+  } finally { r.done(); }
+});
+
+test('restart: shutdown publishes nothing; the new process re-asserts per-person availability online, never offline', async () => {
+  const r = heldRig('restart-mqtt');
+  try {
+    r.people.noteContact('devon', Date.now() - 5 * 60_000);
+    const a = new FakeClient();
+    const calls = [];
+    const pa = new HaMqttPublisher(cfg(), r.people, () => {}, (u, o) => { calls.push(o); return a; });
+    pa.start(); a.up(); a.take();
+    await pa.stop();
+    assert.deepEqual(a.pubs, [], 'SIGTERM: no offline of our own, global or per person');
+    r.people.stop();
+    const fresh = r.open();
+    const b = new FakeClient();
+    const pb = new HaMqttPublisher(cfg(), fresh, () => {}, (u, o) => { calls.push(o); return b; });
+    try {
+      pb.start(); b.up();
+      assert.equal(calls[0].clientId, calls[1].clientId, 'same client id across the restart');
+      assert.equal(calls[1].clean, false, 'session resumed');
+      const avail = b.pubs.filter((p) => p.topic === 'casa/person/devon/availability');
+      assert.deepEqual(avail.map((p) => p.payload), ['online']);
+      assert.ok(!b.pubs.some((p) => p.payload === 'offline'));
+    } finally { await pb.stop(); fresh.stop(); }
+  } finally { r.done(); }
+});
+
 // ------------------------------------ real Mosquitto: restart ≠ offline ---
 
 /* Opt-in: CASA_TEST_MOSQUITTO=/path/to/mosquitto (needs a real MQTT 5 broker;

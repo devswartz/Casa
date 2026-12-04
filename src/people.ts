@@ -430,6 +430,8 @@ const EXIT_EDGES = ['exit', 'departure_exit'];
  * does not change an epoch. One number, in one place, with one reason.
  */
 export const FUTURE_TOLERANCE_MS = 5 * 60 * 1000;
+/** person_contact is written at most this often per person (noteContact). */
+export const CONTACT_WRITE_MS = 60_000;
 
 /** `track()` and the timeline never hand the browser more than this. */
 export const TRACK_MAX = 5000;
@@ -1301,6 +1303,12 @@ export class People {
    * phone parked overnight at home would go `unknown` every night.
    */
   private contact = new Map<string, number>();
+  /**
+   * What `person_contact` holds for each person (the last value WRITTEN), so
+   * noteContact() writes at most once per CONTACT_WRITE_MS. stop() flushes
+   * the rest, so a graceful restart loses nothing and a crash at most that.
+   */
+  private contactSaved = new Map<string, number>();
 
   constructor(
     dataDir: string,
@@ -1413,6 +1421,8 @@ export class People {
         UNIQUE(person, event_id)
       );
       CREATE INDEX IF NOT EXISTS collector_events_person_ts ON collector_events(person, ts);
+      -- lastContact()'s cold start asks for the newest received_ms.
+      CREATE INDEX IF NOT EXISTS collector_events_person_received ON collector_events(person, received_ms);
 
       -- PAUSE SHARING (2026-12-03). One row per pause, kept after it ends:
       -- a phone that was offline during a pause uploads its backlog later,
@@ -1429,6 +1439,16 @@ export class People {
         ended_by  TEXT
       );
       CREATE INDEX IF NOT EXISTS location_pauses_person ON location_pauses(person, start_ms);
+
+      -- LAST CONTACT (2026-12-04 incident). When each person's phone was
+      -- last heard from, SERVER clock, epoch ms: what People.contact holds in
+      -- memory, written by noteContact() at most once a minute and on stop().
+      -- A restart reads it back, so a deploy can never make a phone that is
+      -- quietly sitting in a held place look silent. Not written while paused.
+      CREATE TABLE IF NOT EXISTS person_contact (
+        person TEXT    PRIMARY KEY,
+        ms     INTEGER NOT NULL
+      );
     `);
     this.loadPauses();
     // The schema is unreleased, but a dev database from an earlier run of this
@@ -1572,6 +1592,7 @@ export class People {
   }
 
   stop(): void {
+    this.flushContact();
     this.unsubscribe?.();
     this.unsubscribe = null;
     for (const t of this.timers) clearInterval(t);
@@ -1771,27 +1792,69 @@ export class People {
 
   // -------------------------------------------------------------- contact ---
 
-  /** The phone was heard from at `ms`. Ignored while paused. */
+  /** The phone was heard from at `ms` (server clock). Ignored while paused. */
   noteContact(person: string, ms = Date.now()): void {
     if (!this.byKey.has(person) || this.isPaused(person)) return;
     const prev = this.lastContact(person);
-    if (prev === null || ms > prev) this.contact.set(person, ms);
+    if (prev !== null && ms <= prev) return;
+    this.contact.set(person, ms);
+    /* Persisted, throttled: one row write per person per minute at most. The
+       fuses it feeds are 60 min and 12 h, so a minute lost to a crash is
+       nothing; a graceful stop() writes the exact value. */
+    const saved = this.contactSaved.get(person);
+    if (saved === undefined || ms - saved >= CONTACT_WRITE_MS) this.saveContact(person, ms);
+  }
+
+  private saveContact(person: string, ms: number): void {
+    this.db.prepare(
+      'INSERT INTO person_contact (person, ms) VALUES (?, ?) ON CONFLICT(person) DO UPDATE SET ms=excluded.ms WHERE excluded.ms > ms',
+    ).run(person, ms);
+    this.contactSaved.set(person, ms);
+  }
+
+  /** Write every contact newer than what person_contact holds (stop()). */
+  private flushContact(): void {
+    if (!this.db.open) return;
+    for (const [person, ms] of this.contact) {
+      const saved = this.contactSaved.get(person);
+      if (saved === undefined || ms > saved) this.saveContact(person, ms);
+    }
   }
 
   /**
-   * Last contact from Casa's own collector, epoch ms; on a cold start, the
-   * newest stored casa:* fix. HA-sourced fixes never count (see ingest()).
+   * Last contact from Casa's own collector, epoch ms. HA-sourced fixes never
+   * count (see ingest()).
+   *
+   * COLD START (2026-12-04 11:35Z: a deploy restart made casa_devon
+   * `unavailable` while he sat at home, and HA's person went `unknown` at the
+   * departure, so the leave automations never fired). The in-memory value
+   * died with the old process; take the newest of
+   *  - `person_contact`: what the old process last persisted (the real thing);
+   *  - the newest stored casa:* fix;
+   *  - the newest collector event's `received_ms`: stored on the same uploads
+   *    that call noteContact(), server clock, not stored while paused. This
+   *    covers the first boot after the table was added, and a crash.
+   * All three are capped at now (+ tolerance for a phone clock), so a future
+   * timestamp can never keep a silent phone alive.
    */
   lastContact(person: string): number | null {
     const known = this.contact.get(person);
     if (known !== undefined) return known;
     if (!this.byKey.has(person)) return null;
+    const now = Date.now();
+    const c = this.db.prepare('SELECT ms FROM person_contact WHERE person=? AND ms<=?')
+      .get(person, now) as { ms: number } | undefined;
     const p = this.db.prepare(
       "SELECT ts FROM location_points WHERE person=? AND source LIKE 'casa:%' AND ts<=? ORDER BY ts DESC LIMIT 1",
-    ).get(person, Date.now() + FUTURE_TOLERANCE_MS) as { ts: number } | undefined;
-    if (!p) return null;
-    this.contact.set(person, p.ts);
-    return p.ts;
+    ).get(person, now + FUTURE_TOLERANCE_MS) as { ts: number } | undefined;
+    const e = this.db.prepare(
+      'SELECT MAX(received_ms) AS ms FROM collector_events WHERE person=? AND received_ms<=?',
+    ).get(person, now) as { ms: number | null } | undefined;
+    const ms = Math.max(c?.ms ?? -Infinity, p?.ts ?? -Infinity, e?.ms ?? -Infinity);
+    if (!Number.isFinite(ms)) return null;
+    this.contact.set(person, ms);
+    if (c) this.contactSaved.set(person, c.ms);
+    return ms;
   }
 
   /**
