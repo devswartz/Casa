@@ -112,6 +112,7 @@ const publisher = scanner ? new ScanPublisher({
 link.on('ready', () => console.log(`[runner] connected to casa as ${config.runner} (${config.accounts.map((a) => a.name).join(', ')} on ${config.machine}${config.accounts.length > 1 ? '; each session picked by availability' : ''})`));
 link.on('down', (c) => console.log(`[runner] link down (close ${c?.code ?? '?'}${c?.reason ? ` ${c.reason}` : ''})${link.lastError ? `: ${link.lastError}` : ''}; reconnecting`));
 link.on('refused', (code) => console.error(`[runner] casa REFUSED this runner (HTTP ${code}). Check the runner id and secret on both sides.`));
+link.on('unreachable', (code) => console.error(`[runner] casa unreachable (HTTP ${code} from the proxy: tunnel, network or casa down); retrying`));
 link.on('rejected', (why) => console.error(`[runner] casa rejected the hello: ${why}`));
 link.on('overflow', () => console.error('[runner] outbox full; the oldest undelivered event was dropped'));
 
