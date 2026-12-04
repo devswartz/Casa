@@ -167,11 +167,11 @@ is small, and Vida has no sample at all.**
 | Home | 10 | 0 | 0 | 0 | 0 |
 | All places | 20 | 0 | 0 | 0 | 0 |
 
-The 4 Home departures where Casa was behind HA (13 s, 31 s, 13 s, 41 s,
-rows 1, 4, 6, 9) all came before collector events existed, or (row 9) 2 min
-after a CasaHub restart. In those, the first outside casa:ios fix landed 7–41 s
-after HA's. Since 12-01 20:33Z every departure's Casa evidence came at the
-same second as HA's or before it, by up to 1.8 min.
+Casa was behind HA at 6 departures, all from Home: rows 1, 4, 6, 9, 11 and
+13, by 13, 31, 13, 41, 7 and 1 s. Each was caught by the first casa:ios fix
+outside the radius. Rows 1–8 predate the collector event log; row 9 came
+2 min after a CasaHub restart. At the other 14, Casa matched HA to the second
+or beat it, by up to 105 s.
 
 ### (4) Drive detection
 
@@ -179,15 +179,14 @@ same second as HA's or before it, by up to 1.8 min.
   30 min, 1.7–19.7 km away. No walks and no short hops under 400 m happened in
   the window, so the walk path is untested.
 - Collector events exist from 2026-12-01 11:36Z. That covers **12 departures
-  (5 Home)**. A drive start fired at **12 of 12**; **0 departures had no drive
-  detected.** 11 had a `burst_start` at the departure (7 `left_place`,
+  (6 Home)**. A drive start fired at **12 of 12**; **0 departures had no drive
+  detected.** 11 had a `burst_start` at the departure (8 `left_place`,
   2 `speed`, 1 `motion_automotive`). One (row 12, YMCA 12-01 22:21Z) had a
   burst still running from the 21:39Z arrival drive; it rolled over at
   22:24Z, and the exit fix and edge arrived during it.
-- **Drive start → first Casa evidence: 0 s in 10 of 11** (same second; the
-  exit edge and `left_place` burst are one wake). In the other, `speed` at
-  12-02 21:37:58Z and the outside fix came at the same second, and the
-  `departure_exit` edge came 10 s later.
+- **Drive start → first Casa evidence: 0 s in 11 of 11** (same second: the
+  drive start and the first outside fix or exit edge come from one wake). In
+  row 17 (`speed`, 12-02 21:37:58Z) the edge itself came 10 s after the fix.
 - 8 departures (rows 1–8, 11-29 to 12-01 11:36Z) predate the event log. Drive
   starts can't be checked for them; they were caught by the first outside fix.
 - In the hold rule itself, only an `edge` `exit`/`departure_exit` or a new fix
@@ -222,7 +221,7 @@ same second as HA's or before it, by up to 1.8 min.
 
 "Hold in force" = Casa's last casa:ios fix before the departure was inside the
 place, so the held rule was what kept it there. The hold ended at the "Casa
-lag vs HA" value: 13 s, 31 s, 13 s, 41 s, 7 s and 2 s for the six rows marked
+lag vs HA" value: 13 s, 31 s, 13 s, 41 s, 7 s and 1 s for the six rows marked
 yes. Rows 1–8: the edge exit/departure_exit times in the raw data are from
 2026-12-01, when the event log began, so they are not listed as the catch.
 
