@@ -22,7 +22,8 @@ const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', '
 const num = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
 const int = (v) => Math.round(num(v)).toLocaleString('en-US');
 const mi = (v) => { const n = num(v); return n >= 100 ? int(n) : n.toFixed(1).replace(/\.0$/, ''); };
-const hrs = (v) => { const h = num(v); if (h < 1) return `${Math.round(h * 60)} min`; return h < 10 ? `${h.toFixed(1).replace(/\.0$/, '')} h` : `${int(h)} h`; };
+const NB = '\u00a0';
+const hrs = (v) => { const h = num(v); if (h < 1) return `${Math.round(h * 60)}${NB}min`; return h < 10 ? `${h.toFixed(1).replace(/\.0$/, '')}${NB}h` : `${int(h)}${NB}h`; };
 
 /** `map/wrapped/together/2026/11` → { scope, year, month }; anything malformed falls back to the default. */
 export function parseWrappedRoute(route) {
@@ -145,9 +146,8 @@ export function cardsOf(d) {
   const cards = [];
   const card = (id, cls, html) => cards.push({ id, html: `<article class="wr-card ${cls}" data-card="${id}">${html}</article>` });
   const title = d.period && d.period.label ? d.period.label : '';
-  const names = together ? (d.with || []).map((p) => String(p.name).split(/\s+/)[0]).join(' & ') : 'You';
-  card('hero', 'hero', `<p class="wr-kick">Casa Wrapped</p><h2>${esc(together ? `${names}, together` : title)}</h2>
-    <p class="wr-big">${esc(together ? title : 'Your year')}</p>
+  const names = (d.with || []).map((p) => String(p.name).split(/\s+/)[0]).join(' & ');
+  card('hero', 'hero', `<p class="wr-kick">Casa Wrapped</p><p class="wr-big">${esc(title)}</p><h2>${esc(together ? `${names}, together` : 'Your year in review')}</h2>
     <p class="wr-sub">${esc(int(s.days_with_data))} days of history${d.period.partial ? ', so far' : ''}</p>
     ${(d.facts || [])[0] ? `<p class="wr-fact">${esc(d.facts[0])}</p>` : ''}<p class="wr-hint">Swipe →</p>`);
   if (!together && num(s.miles) >= 1) {
@@ -206,7 +206,7 @@ export function wrappedHtml(st) {
   const maxMonth = year === thisYear ? new Date().getMonth() + 1 : 12;
   const bar = `<div class="wr-bar" role="group" aria-label="What to show">
     <div class="wr-seg"><button type="button" data-wr-scope="me"${st.scope === 'me' ? ' class="on"' : ''}>You</button><button type="button" data-wr-scope="together"${st.scope === 'together' ? ' class="on"' : ''}>Together</button></div>
-    <div class="wr-years">${(years.length ? years : [year]).map((y) => `<button type="button" data-wr-year="${y}"${y === year ? ' class="on"' : ''}>${y}</button>`).join('')}
+    <div class="wr-years">${(years.includes(year) ? years : [...years, year].sort()).map((y) => `<button type="button" data-wr-year="${y}"${y === year ? ' class="on"' : ''}>${y}</button>`).join('')}
       <select data-wr-month aria-label="Month"><option value="">Whole year</option>${MONTHS.map((m, i) => `<option value="${i + 1}"${i + 1 === st.month ? ' selected' : ''}${i + 1 > maxMonth ? ' disabled' : ''}>${m}</option>`).join('')}</select></div></div>`;
   if (st.error) return `${head}${bar}<div class="wr-msg bad"><b>Could not load Wrapped</b><span>${esc(st.error)}</span><button type="button" data-wr-retry class="wr-btn">Retry</button></div>`;
   if (!d) return `${head}${bar}<p class="empty">working it out…</p>`;
@@ -221,7 +221,7 @@ export function wrappedHtml(st) {
 // ----------------------------------------------------------------- mount ---
 
 /**
- * Wire the page into `el`. `ctx`: { apiJson, back(), go(route), route(), current() }.
+ * Wire the page into `el`. `ctx`: { api, back(), go(route), route(), current() }.
  * A newer request wins; an older answer arriving late is dropped.
  */
 export function mountWrapped(el, ctx) {
@@ -237,7 +237,13 @@ export function mountWrapped(el, ctx) {
     const q = new URLSearchParams({ scope: st.scope });
     if (st.year) q.set('year', st.year);
     if (st.month) q.set('month', st.month);
-    try { const d = await ctx.apiJson(`/api/v1/wrapped?${q}`); if (mine === token) st.data = d; } catch (err) { if (mine === token) st.error = err.message || 'request failed'; }
+    try {
+      // ctx.api, not apiJson: the server's own reason ("…database is locked") is what the person should read.
+      const r = await ctx.api(`/api/v1/wrapped?${q}`);
+      const d = await r.json().catch(() => null);
+      if (!r.ok) throw new Error((d && d.error) || `HTTP ${r.status}`);
+      if (mine === token) st.data = d;
+    } catch (err) { if (mine === token) st.error = err.message || 'request failed'; }
     if (mine === token && ctx.current()) paint();
   };
   const go = () => ctx.go(wrappedRoute(st.scope, st.year, st.month));

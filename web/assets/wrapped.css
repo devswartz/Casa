@@ -61,10 +61,10 @@
 .wr-summary{display:flex;flex-direction:column;gap:12px;padding:16px 14px;border-radius:20px;background:rgba(17,22,31,.86);box-shadow:inset 0 0 0 .75px rgba(255,255,255,.08)}
 .wr-summary h3{margin:6px 0 0;font-size:16px;font-weight:720}
 .wr-summary .wr-top i{--wr-a:hsl(30 85% 66%)}
-.wr-msg{display:flex;flex-direction:column;gap:8px;align-items:flex-start;margin:14px 0;padding:16px;border-radius:16px;background:rgba(255,255,255,.06)}
+.wr-msg{display:flex;flex-direction:column;gap:8px;align-items:flex-start;margin:14px 0;padding:16px;border-radius:16px;background:rgba(17,22,31,.88);box-shadow:inset 0 0 0 .75px rgba(255,255,255,.1)}
 .wr-msg b{font-size:17px}
 .wr-msg span{font-size:13.5px;color:var(--ink-2)}
-.wr-msg.bad{background:rgba(255,138,116,.12);box-shadow:inset 0 0 0 1px rgba(255,138,116,.45)}
+.wr-msg.bad{background:rgba(60,26,22,.9);box-shadow:inset 0 0 0 1px rgba(255,138,116,.45)}
 .wr-msg.bad b{color:var(--warn)}
 .wr-btn{min-height:44px;padding:0 18px;border:0;border-radius:12px;cursor:pointer;font:inherit;font-weight:650;color:#0b0e15;background:var(--ink)}
 .wr-hint.wr-note{display:block}
@@ -73,3 +73,4 @@
   .wr-nav,.wr-bar,.wr-summary{max-width:560px;margin-left:auto;margin-right:auto}
 }
 @media (prefers-reduced-motion:reduce){.wr-dots i{transition:none}}
+#view-wrapped .chead .back{min-width:44px;min-height:44px;justify-content:center}

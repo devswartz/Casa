@@ -3675,7 +3675,7 @@ function show_(route, push = true) {
   // Map → Fun (status, streaks, week in review): web/assets/fun-view.js wires itself.
   else if (panel === 'fun') mountFun($('view-fun'), { api, apiJson, go: (r) => show_(r), back: () => show_('map'), current: () => String(S.route).startsWith('map/fun'), focus: () => S.route });
   // Map → Fun → Casa Wrapped (year in review): web/assets/wrapped-view.js wires itself.
-  else if (panel === 'wrapped') mountWrapped($('view-wrapped'), { apiJson, go: (r) => show_(r), back: () => show_('map/fun'), route: () => S.route, current: () => String(S.route).startsWith('map/wrapped') });
+  else if (panel === 'wrapped') mountWrapped($('view-wrapped'), { api, go: (r) => show_(r), back: () => show_('map/fun'), route: () => S.route, current: () => String(S.route).startsWith('map/wrapped') });
   else if (panel === 'history') HISTORY.show(route);
   else if (panel === 'docs') DOCS.show(route);
   else if (view === 'map') MAP.show(sub || null, route);

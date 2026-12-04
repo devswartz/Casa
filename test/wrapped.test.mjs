@@ -230,16 +230,33 @@ test('me: new places are first-ever visits — not the starting set, not earlier
   const h = build();
   try {
     household(h);
-    // Devon's history began 2026-11-15, so the YMCA on the 17th is inside the first week: the starting set.
-    h.fx.visit('devon', 'ymca', D('2026-11-17').start + 12 * HOUR, D('2026-11-17').start + 13 * HOUR, GYM);
-    // Corner Cafe on the 24th is a real first.
-    h.fx.visit('devon', 'cafe', D('2026-11-24').start + 12 * HOUR, D('2026-11-24').start + 13 * HOUR, CAFE);
-    h.fx.visit('devon', 'cafe', D('2026-11-24').start + 14 * HOUR, D('2026-11-24').start + 15 * HOUR, CAFE);
+    // Devon's history begins on the 14th with the YMCA, so the YMCA is the starting set even when he goes again on the 27th.
+    const at12 = (iso, a, b, id, o) => h.fx.visit('devon', id, D(iso).start + a * HOUR, D(iso).start + b * HOUR, o);
+    at12('2026-11-14', 12, 13, 'ymca', GYM);
+    at12('2026-11-27', 12, 13, 'ymca', GYM);
+    // Corner Cafe on the 26th is a real first, visited twice.
+    at12('2026-11-26', 12, 13, 'cafe', CAFE);
+    at12('2026-11-26', 14, 15, 'cafe', CAFE);
+    h.fx.stay('devon', HOME, D('2026-11-26').start + 11 * HOUR, D('2026-11-27').start + 15 * HOUR, 6 * HOUR);
     const r = await h.w.forPerson('devon', 'admin', 2026);
     assert.deepEqual(r.new_places.map((p) => p.id), ['cafe']);
     assert.equal(r.stats.new_places, 1);
     assert.ok(r.facts.some((f) => /brand new place: Corner Cafe/.test(f)));
     assert.equal(r.top_places.find((p) => p.id === 'cafe').visits, 2);
+  } finally { h.done(); }
+});
+
+test('visits: overlapping rows are clipped, so nobody is in two places at once (and together never tops 24 h a day)', async () => {
+  const h = build();
+  try {
+    household(h);
+    // A stray Work row that overlaps the whole of 17 Nov for both of them.
+    for (const p of ['devon', 'vida']) h.fx.visit(p, 'work', D('2026-11-17').start, D('2026-11-18').start, WORK);
+    const t = await h.w.together('devon', 'vida', 'admin', 2026);
+    assert.ok(t.most_together_day.ms <= 24 * HOUR, `${t.most_together_day.ms}`);
+    const r = await h.w.forPerson('devon', 'admin', 2026, 11);
+    const total = r.stats.home_h + r.top_places.reduce((n, x) => n + x.dwell_ms / HOUR, 0);
+    assert.ok(total <= 10 * 24 + 0.01, `${total} h of visits in 10 days of data`);
   } finally { h.done(); }
 });
 

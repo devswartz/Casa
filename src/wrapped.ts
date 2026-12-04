@@ -371,6 +371,7 @@ export class Wrapped {
     const tally = new Map<string, PlaceStat>();
     let home_ms = 0;
     let lastA = -Infinity; let lastId = 0;
+    let covered = -Infinity;
     for (;;) {
       const rows = this.db.prepare(
         `SELECT id,place_id,arrived_ms a,left_ms b,lat,lon FROM place_visits
@@ -379,7 +380,10 @@ export class Wrapped {
       ).all(key, period.upto, period.upto, period.from, lastA, lastA, lastId) as Array<{ id: number; place_id: string | null; a: number; b: number | null; lat: number | null; lon: number | null }>;
       for (const r of rows) {
         const end = Math.min(r.b ?? now, period.upto);
-        for (const [x, y] of unpaused(Math.max(r.a, period.from), end, pauses)) {
+        // A person is in one place at a time: where two rows overlap, the later one starts when the earlier ended.
+        const lo = Math.max(r.a, period.from, covered);
+        if (end > covered) covered = end;
+        for (const [x, y] of unpaused(lo, end, pauses)) {
           spans.push({ a: x, b: y, id: r.place_id, lat: r.lat, lon: r.lon });
           if (r.place_id) {
             if (r.place_id === home?.id) { home_ms += y - x; continue; }
