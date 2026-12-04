@@ -35,6 +35,7 @@ import { TvPlay, tvConfigFromEnv } from './tv-play.js';
 import { Books, booksConfigFromEnv } from './books.js';
 import { registerBooksRoutes } from './books-routes.js';
 import { badgeOf, type Fun } from './fun.js';
+import type { PhoneHealth } from './phone-health.js';
 import { accents, mayEditLook, ringDef, type PersonAccents, type ResolvedAccent } from './person-accent.js';
 import { Avatars, PHOTO_MAX_BYTES, PHOTO_SIZES, PhotoRejected, type PhotoSize } from './avatars.js';
 import { DemoMedia, mediaBackends, registerMediaDemoRoutes } from './media-demo.js';
@@ -67,6 +68,13 @@ export interface Deps {
    * fault bar can say it. Absent (tests): never a fault.
    */
   presenceFault?: () => string | null;
+  /**
+   * Phone health (src/phone-health.ts, docs/heartbeat.md): the ingest route
+   * hands it each contact's health envelope and check-ins, and every people
+   * row carries `connection` (normal, or one plain offline line). Absent
+   * (older tests): no `connection` on the rows.
+   */
+  phoneHealth?: PhoneHealth;
 }
 
 /** How far back the Lab card's cadence breakdown looks. A day, because the
@@ -1296,6 +1304,9 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
   const funOf = (x: PersonLive) => {
     try { return deps.fun!.rowFun(x); } catch (err) { app.log.error(`fun: row for ${x.key} failed: ${(err as Error).message}`); return null; }
   };
+  const connectionOf = (key: string) => {
+    try { return deps.phoneHealth!.connection(key); } catch (err) { app.log.error(`phone-health: ${key}: ${(err as Error).message}`); return { offline: false, line: null, since_ms: null }; }
+  };
   const peopleFor = (p: Principal, rows: PersonLive[]): Array<PersonLive & ResolvedAccent & { is_me: boolean; can_look: boolean; can_pause: boolean }> => {
     const allowed = new Set(people.visibleTo(p.role).map((c) => c.key));
     const mine = people.list().find((c) => c.key === p.user)?.key ?? null;
@@ -1316,6 +1327,8 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
          admin), the automatic driving status, streaks and a fresh homecoming.
          All derived for a row the caller may already see. */
       ...(deps.fun ? { fun: funOf(x), can_status: x.key === p.user, can_clear_status: mayEditLook(p, x.key) } : {}),
+      /* Normal, or offline with one plain line. Nothing technical (docs/heartbeat.md). */
+      ...(deps.phoneHealth ? { connection: connectionOf(x.key) } : {}),
     }));
   };
 
@@ -1508,6 +1521,11 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
     const p = gate(req, reply, 'people');
     if (!p) return;
     const rows = peopleFor(p, people.live());
+    /* Someone is looking: a phone silent for a while gets one on-demand probe
+       (rate limited inside; never counts towards "offline"). Fire and forget. */
+    if (deps.phoneHealth) {
+      for (const r of rows) if (r.key !== p.user) void deps.phoneHealth.demand(r.key).catch(() => {});
+    }
     /*
      * Refused fixes travel WITH the map, so the tab that draws the pins is
      * the tab that says when casa threw a reading away. Narrowed to the
@@ -2117,8 +2135,10 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
      * be a client naming itself, which is the same non-provenance as the body's
      * `person` field two screens up.
      */
+    let envelope: ReturnType<typeof parseEnvelope> = null;
     try {
-      envelopes.note(me.key, scoped ? p.sub : p.device ?? null, parseEnvelope(body.device), now);
+      envelope = parseEnvelope(body.device);
+      envelopes.note(me.key, scoped ? p.sub : p.device ?? null, envelope, now);
     } catch { /* unreachable by construction; see src/collector.ts rule 2 */ }
     /*
      * AND THE DECISIONS, PERSISTED — also after the points, for the same
@@ -2129,6 +2149,18 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
      * `events` key gets no `events` key back, so an older client's response is
      * unchanged.
      */
+    /*
+     * PHONE HEALTH: every contact answers any outstanding check-in probe, and
+     * a new build's envelope carries its health. Check-ins are read even while
+     * paused (they carry no coordinates); nothing here can cost a point.
+     */
+    if (deps.phoneHealth) {
+      try {
+        const checkins = parseEvents(body.events, now, FUTURE_TOLERANCE_MS, INGEST_PAST_MS).events
+          .filter((e) => e.kind === 'checkin').map((e) => ({ ref: e.ref }));
+        deps.phoneHealth.noteContact(me.key, envelope, checkins, now);
+      } catch (err) { req.log.warn({ err: String(err) }, 'phone health not recorded'); }
+    }
     let eventsOut: { received: number; stored: number; refused: number } | null = null;
     /* Paused: decision events carry coordinates, so they are dropped like
        the points — counted as received, none stored. */

@@ -74,14 +74,17 @@ export class Push {
    * must surface. A user with no registered device is a failure too, not a
    * quiet success: "nothing was sent" must never read as "sent".
    */
-  async sendToUser(user: string, payload: unknown): Promise<{ sent: number; failed: number; pruned: number; errors: string[] }> {
+  async sendToUser(
+    user: string, payload: unknown,
+    opts: { pushType?: 'alert' | 'background'; priority?: 5 | 10 } = {},
+  ): Promise<{ sent: number; failed: number; pruned: number; errors: string[] }> {
     const out = { sent: 0, failed: 0, pruned: 0, errors: [] as string[] };
     if (!this.configured()) { out.failed = 1; out.errors.push('APNs is not configured'); return out; }
     const tokens = this.devicesFor(user);
     if (tokens.length === 0) { out.failed = 1; out.errors.push(`no device registered for ${user} (open the casa app once with notifications allowed)`); return out; }
     for (const token of tokens) {
       try {
-        const r = await this.send(token, payload);
+        const r = await this.send(token, payload, opts);
         if (r.status < 400) { out.sent += 1; continue; }
         let reason = '';
         try { reason = String((JSON.parse(r.body) as { reason?: unknown }).reason ?? ''); } catch { /* not JSON */ }

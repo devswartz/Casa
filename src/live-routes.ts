@@ -23,6 +23,8 @@ import type { LiveActivities } from './live.js';
 export function registerLiveRoutes(app: FastifyInstance, deps: {
   live: LiveActivities;
   people: { live(): PersonLive[]; visibleTo(role: string): Array<{ key: string }>; list(): Array<{ key: string; name: string }> };
+  /** Phone health (src/phone-health.ts): an offline phone's row says so in one plain line. Absent: never. */
+  connection?: (key: string) => { offline: boolean; line: string | null } | null;
   audit: Pick<Audit, 'log'>;
   surfaceAllowed: (role: string) => boolean;
   roleOf: (user: string) => string | null;
@@ -53,7 +55,9 @@ export function registerLiveRoutes(app: FastifyInstance, deps: {
     const items = deps.people.live().filter((x) => allowed.has(x.key)).map((x) => {
       let eta = null;
       try { eta = x.key === c.p.user ? null : live.glanceEta(c.p.user, x.key, t); } catch { eta = null; }
-      return glanceItem(x, { isMe: x.key === c.p.user, now: t, clock, eta });
+      let conn = null;
+      try { conn = deps.connection?.(x.key) ?? null; } catch { conn = null; }
+      return glanceItem(x, { isMe: x.key === c.p.user, now: t, clock, eta, offline: conn?.offline ? conn.line : null });
     });
     return { asof_ms: t, tz: deps.tz, people: glanceOrder(items) };
   });

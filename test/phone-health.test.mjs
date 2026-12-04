@@ -1,0 +1,370 @@
+/* Phone health (src/phone-health.ts, docs/heartbeat.md): health with every
+   contact, the sparse check-in probe, the evidence-only "offline" judgement and
+   its alert. Fake clock, fake APNs, fake People: nothing here needs a network. */
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+const H = await import('../dist/phone-health.js');
+const C = await import('../dist/collector.js');
+const G = await import('../dist/glance.js');
+
+const MIN = 60_000;
+const HOUR = 60 * MIN;
+// 2026-12-04 14:06 CST (20:06Z): Vida parks.
+const T0 = Date.UTC(2026, 11, 4, 20, 6, 0);
+
+const NEW_ENV = {
+  heartbeat: 1, app_version: '1.0.2 (81)', authorization: 'always', precise: true,
+  low_power: false, background_refresh: 'available', battery_level: 64, battery_state: 'unplugged',
+  departure: true, departure_radius: 150, departure_lat: 43.39, departure_lon: -88.26,
+  departure_armed_ts: Math.floor((T0 + 2 * MIN) / 1000), geofences: true, collector: 'casa:ios',
+};
+const OLD_ENV = { authorization: 'always', precise: true, battery_state: 'unplugged', departure: true, departure_radius: 150, collector: 'casa:ios' };
+
+function rig(o = {}) {
+  const clock = { t: T0 };
+  const st = {
+    paused: false, fix: T0, contact: T0, held: true,
+    devices: o.devices ?? ['tok-v'], apns: o.apns ?? true,
+    pushes: [], failNext: 0,
+  };
+  const people = {
+    list: () => [
+      { key: 'devon', name: 'Devon Swartz', visible_to: ['admin', 'member'], collector: 'casa' },
+      { key: 'vida', name: 'Vida Wolff', visible_to: ['admin', 'member'], collector: 'casa' },
+      { key: 'miley', name: 'Miley', visible_to: ['admin', 'member'], collector: null },
+    ],
+    isPaused: (k) => k === 'vida' && st.paused,
+    lastContact: (k) => (k === 'vida' ? st.contact : clock.t),
+    presence: (k) => (k === 'vida' ? (st.fix === null ? null : { fix_ts: st.fix, held: st.held }) : { fix_ts: clock.t, held: false }),
+  };
+  const push = {
+    configured: () => st.apns,
+    devicesFor: (u) => (u === 'vida' ? st.devices : ['tok-d']),
+    async sendToUser(user, payload, opts) {
+      st.pushes.push({ user, payload, opts, at: clock.t });
+      if (st.failNext > 0) { st.failNext -= 1; return { sent: 0, failed: 1, pruned: 0, errors: ['APNs 500'] }; }
+      return { sent: 1, failed: 0, pruned: 0, errors: [] };
+    },
+  };
+  const quiet = { devon: o.quiet ?? null };
+  const ph = new H.PhoneHealth({
+    dataDir: o.dir ?? mkdtempSync(join(tmpdir(), 'casa-phone-')),
+    tz: 'America/Chicago', mode: o.mode ?? 'live', people, push,
+    viewers: () => [{ user: 'devon', role: 'admin', surfaceAllowed: true }, { user: 'vida', role: 'member', surfaceAllowed: true }],
+    quietOf: (v) => quiet[v] ?? null,
+    log: () => {}, now: () => clock.t,
+  });
+  const contact = (env = NEW_ENV, checkins = []) => { st.contact = clock.t; ph.noteContact('vida', env ? C.parseEnvelope(env) : null, checkins, clock.t); };
+  const probes = () => st.pushes.filter((p) => p.payload?.casa?.kind === 'checkin');
+  const alerts = () => st.pushes.filter((p) => p.payload?.aps?.alert);
+  return { ph, st, clock, contact, probes, alerts, quiet };
+}
+
+/* Run the loop minute by minute up to `untilMs`. */
+async function run(r, untilMs, step = MIN) {
+  while (r.clock.t < untilMs) { r.clock.t += step; await r.ph.tick(); }
+}
+
+test('collector: new health keys are parsed, departure coords are read but not kept, old builds are all-null', () => {
+  const e = C.parseEnvelope(NEW_ENV);
+  assert.equal(e.heartbeat, 1);
+  assert.equal(e.app_version, '1.0.2 (81)');
+  assert.equal(e.low_power, false);
+  assert.equal(e.background_refresh, 'available');
+  assert.equal(e.battery_level, 64);
+  assert.equal(e.geofences, true);
+  assert.equal(e.departure_armed_ms, (T0 + 2 * MIN));
+  assert.deepEqual(e.unknown_keys, []);
+  assert.equal('departure_lat' in e, false);
+  const old = C.parseEnvelope(OLD_ENV);
+  assert.equal(old.heartbeat, null);
+  assert.equal(old.low_power, null);
+  assert.equal(C.parseEnvelope({ battery_level: 140 }).battery_level, null);
+  const ev = C.parseEvents([{ id: 'c1', ts: Math.floor(T0 / 1000), kind: 'checkin', reason: 'push', ref: 'abc' }], T0, 5 * MIN, 7 * 24 * HOUR);
+  assert.equal(ev.events[0].ref, 'abc');
+  assert.deepEqual(ev.events[0].unknown_keys, []);
+});
+
+test('resting phone: normal, a probe only after 3 h, answered → still normal, no alert', async () => {
+  const r = rig();
+  r.contact();
+  await run(r, T0 + 3 * HOUR - MIN);
+  assert.equal(r.probes().length, 0, 'no probe inside 3 h of silence while resting');
+  assert.equal(r.ph.judgement('vida').state, 'resting');
+  assert.equal(r.ph.connection('vida').offline, false);
+  await run(r, T0 + 3 * HOUR + MIN);
+  assert.equal(r.probes().length, 1);
+  const p = r.probes()[0];
+  assert.deepEqual(p.opts, { pushType: 'background', priority: 5 });
+  assert.equal(p.payload.aps['content-available'], 1);
+  assert.equal(p.payload.aps.alert, undefined, 'silent: no alert, no sound');
+  // The phone answers with a check-in carrying the ref.
+  r.clock.t += 20_000;
+  r.contact(NEW_ENV, [{ ref: p.payload.casa.ref }]);
+  const j = r.ph.judgement('vida');
+  assert.equal(j.state, 'resting');
+  assert.equal(r.ph.probeOf('vida').pending, 0);
+  assert.equal(r.ph.probeOf('vida').last_checkin_ms, r.clock.t);
+  await run(r, T0 + 5 * HOUR);
+  assert.equal(r.probes().length, 1, 'silence counts from the answer');
+  assert.equal(r.alerts().length, 0);
+});
+
+test('unanswered probes: offline only after 2 scheduled probes + grace; backs off; alert once; back online once', async () => {
+  const r = rig();
+  r.contact();
+  await run(r, T0 + 6 * HOUR + 5 * MIN);
+  assert.equal(r.probes().length, 2, 'probes at 3 h and 6 h');
+  assert.equal(r.ph.judgement('vida').state, 'resting', 'second probe not yet past its grace');
+  await run(r, T0 + 6 * HOUR + 11 * MIN);
+  const j = r.ph.judgement('vida');
+  assert.equal(j.state, 'offline');
+  assert.equal(j.since_ms, T0);
+  const c = r.ph.connection('vida');
+  assert.deepEqual(c, { offline: true, line: "Vida's phone is offline since 2:06 PM", since_ms: T0 });
+  const a = r.alerts();
+  assert.equal(a.length, 1, 'Devon told once; Vida never told about herself');
+  assert.equal(a[0].user, 'devon');
+  assert.equal(a[0].payload.aps.alert.title, "Vida's phone has gone offline (last seen 2:06 PM).");
+  await run(r, T0 + 30 * HOUR, 5 * MIN);
+  assert.equal(r.alerts().length, 1, 'once per episode');
+  const times = r.probes().map((p) => Math.round((p.at - T0) / HOUR));
+  assert.deepEqual(times, [3, 6, 12, 24], 'backoff 3, 3, 6, 12 h (capped)');
+  // Back.
+  r.contact();
+  await r.ph.tick();
+  const b = r.alerts();
+  assert.equal(b.length, 2);
+  assert.equal(b[1].payload.aps.alert.title, "Vida's phone is back online");
+  await run(r, r.clock.t + 10 * MIN);
+  assert.equal(r.alerts().length, 2, 'back said once');
+});
+
+test('not held (unsaved stop, no geofence): first probe after 1 h, offline at ~2 h', async () => {
+  const r = rig();
+  r.st.held = false;
+  r.contact();
+  await run(r, T0 + 2 * HOUR + 15 * MIN);
+  assert.deepEqual(r.probes().map((p) => Math.round((p.at - T0) / MIN)), [60, 120]);
+  assert.equal(r.ph.judgement('vida').state, 'offline');
+});
+
+test('Low Power Mode / background refresh off at the last report: two more unanswered probes needed', async () => {
+  for (const env of [{ ...NEW_ENV, low_power: true }, { ...NEW_ENV, background_refresh: 'denied' }]) {
+    const r = rig();
+    r.contact(env);
+    await run(r, T0 + 12 * HOUR + 15 * MIN, 5 * MIN);
+    assert.equal(r.probes().length, 3);
+    assert.equal(r.ph.judgement('vida').state, 'resting', 'not yet: probes may be withheld');
+    await run(r, T0 + 24 * HOUR + 15 * MIN, 5 * MIN);
+    assert.equal(r.probes().length, 4);
+    assert.equal(r.ph.judgement('vida').state, 'offline');
+  }
+});
+
+test('paused: never probed, never offline, never alerted; a pause during an episode settles silently', async () => {
+  const r = rig();
+  r.contact();
+  r.st.paused = true;
+  await run(r, T0 + 20 * HOUR, 5 * MIN);
+  assert.equal(r.probes().length, 0);
+  assert.equal(r.ph.judgement('vida').state, 'paused');
+  assert.equal(r.alerts().length, 0);
+  // Offline episode, then she pauses: no "back online".
+  r.st.paused = false;
+  r.st.contact = r.clock.t; r.st.fix = r.clock.t;
+  const start = r.clock.t;
+  await run(r, start + 6 * HOUR + 15 * MIN, 5 * MIN);
+  assert.equal(r.alerts().length, 1);
+  r.st.paused = true;
+  await r.ph.tick();
+  assert.equal(r.alerts().length, 1, 'pause is not "back"');
+});
+
+test('old build (no heartbeat): never probed, never offline, health says app needs update', async () => {
+  const r = rig();
+  r.contact(OLD_ENV);
+  await run(r, T0 + 13 * HOUR, 10 * MIN);
+  assert.equal(r.probes().length, 0);
+  const j = r.ph.judgement('vida');
+  assert.equal(j.state, 'unknown');
+  assert.equal(j.needs_update, true);
+  assert.ok(j.reasons.some((x) => /app needs update/.test(x)));
+  assert.equal(r.ph.connection('vida').offline, false);
+  assert.equal(r.alerts().length, 0);
+  // No envelope at all (HA path / never posted) is the same.
+  const r2 = rig();
+  r2.contact(null);
+  assert.equal(r2.ph.judgement('vida').needs_update, true);
+});
+
+test('APNs not configured / no device: no probes, never offline, health says why', async () => {
+  for (const o of [{ apns: false }, { devices: [] }]) {
+    const r = rig(o);
+    r.contact();
+    await run(r, T0 + 13 * HOUR, 10 * MIN);
+    assert.equal(r.probes().length, 0);
+    const j = r.ph.judgement('vida');
+    assert.equal(j.offline, false);
+    assert.ok(j.reasons.some((x) => /probe not possible/.test(x)), JSON.stringify(j.reasons));
+  }
+});
+
+test('a failed probe send is not evidence', async () => {
+  const r = rig();
+  r.st.failNext = 100;
+  r.contact();
+  await run(r, T0 + 10 * HOUR, 10 * MIN);
+  assert.ok(r.probes().length >= 1);
+  assert.equal(r.ph.probeOf('vida').pending, 0);
+  assert.equal(r.ph.judgement('vida').offline, false);
+  assert.match(r.ph.probeOf('vida').last_error, /APNs 500/);
+});
+
+test('location permission not Always: offline as "location is turned off", stable episode, but a fresh fix is still live', async () => {
+  const r = rig();
+  r.contact({ ...NEW_ENV, authorization: 'whenInUse' });
+  assert.equal(r.ph.judgement('vida').state, 'live', 'fresh fix (app open) wins');
+  r.clock.t += 50 * MIN;
+  r.contact({ ...NEW_ENV, authorization: 'whenInUse' }); // later report, same run
+  const j = r.ph.judgement('vida');
+  assert.equal(j.state, 'location_off');
+  assert.equal(j.since_ms, T0, 'dates from the first bad report');
+  assert.equal(r.ph.connection('vida').line, "Vida's location is turned off");
+  await r.ph.tick();
+  r.clock.t += 5 * MIN;
+  r.contact({ ...NEW_ENV, authorization: 'whenInUse' });
+  await r.ph.tick();
+  assert.equal(r.alerts().length, 1, 'once, not once per contact');
+  assert.equal(r.alerts()[0].payload.aps.alert.title, "Vida's location is turned off.");
+  assert.equal(r.probes().length, 0, 'no probe when the cause is already known');
+  r.contact(NEW_ENV);
+  await r.ph.tick();
+  assert.equal(r.alerts().at(-1).payload.aps.alert.title, "Vida's phone is back online");
+});
+
+test('quiet hours DEFER the offline alert; it is sent when they end if still true', async () => {
+  // 23:00–07:00 Chicago. Park at 20:06 local → offline about 02:17 local.
+  const r = rig({ quiet: { start: '23:00', end: '07:00' } });
+  r.clock.t = Date.UTC(2026, 11, 5, 2, 6); // 20:06 CST
+  r.st.fix = r.clock.t;
+  r.contact();
+  await run(r, r.clock.t + 7 * HOUR, 5 * MIN); // 03:06 CST
+  assert.equal(r.ph.judgement('vida').state, 'offline');
+  assert.equal(r.alerts().length, 0, 'deferred in quiet hours');
+  await run(r, Date.UTC(2026, 11, 5, 13, 5), 5 * MIN); // 07:05 CST
+  assert.equal(r.alerts().length, 1);
+});
+
+test('the alert switch is per viewer, default on; turning it off stops it', async () => {
+  const r = rig();
+  assert.equal(r.ph.alertOn('devon', 'vida'), true);
+  r.ph.setAlert('devon', 'vida', false);
+  assert.equal(r.ph.alertOn('devon', 'vida'), false);
+  r.contact();
+  await run(r, T0 + 7 * HOUR, 5 * MIN);
+  assert.equal(r.ph.judgement('vida').state, 'offline');
+  assert.equal(r.alerts().length, 0);
+});
+
+test('dry-run mode logs instead of sending alerts (probes still go)', async () => {
+  const r = rig({ mode: 'dry-run' });
+  r.contact();
+  await run(r, T0 + 7 * HOUR, 5 * MIN);
+  assert.equal(r.alerts().length, 0);
+  assert.equal(r.ph.counts.alerts_would_send, 1);
+  assert.ok(r.probes().length >= 2);
+});
+
+test('on-demand probe (Map opened): after 30 min silence, rate limited, never counts towards offline', async () => {
+  const r = rig();
+  r.contact();
+  r.clock.t += 20 * MIN;
+  assert.equal(await r.ph.demand('vida'), false, 'too soon');
+  r.clock.t += 15 * MIN;
+  assert.equal(await r.ph.demand('vida'), true);
+  assert.equal(await r.ph.demand('vida'), false, 'one per 30 min');
+  r.clock.t += 31 * MIN;
+  assert.equal(await r.ph.demand('vida'), true);
+  assert.equal(r.ph.probeOf('vida').pending, 0);
+  r.clock.t += 20 * MIN;
+  assert.equal(r.ph.judgement('vida').offline, false);
+  // Old build: never.
+  const o = rig();
+  o.contact(OLD_ENV);
+  o.clock.t += 2 * HOUR;
+  assert.equal(await o.ph.demand('vida'), false);
+});
+
+test('daily probe cap', async () => {
+  const r = rig();
+  r.contact();
+  for (let k = 0; k < 30; k++) { r.clock.t += 31 * MIN; await r.ph.demand('vida'); }
+  assert.ok(r.probes().filter((p) => p.at > r.clock.t - 24 * HOUR).length <= H.PHONE_HEALTH_DEFAULTS.probeDayMax);
+});
+
+test('restart: health and probe state survive (same database)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'casa-phone-'));
+  const r = rig({ dir });
+  r.contact();
+  await run(r, T0 + 6 * HOUR + 15 * MIN, 5 * MIN);
+  assert.equal(r.ph.judgement('vida').state, 'offline');
+  r.ph.stop();
+  const r2 = rig({ dir });
+  r2.clock.t = r.clock.t; r2.st.contact = r.st.contact; r2.st.fix = r.st.fix;
+  assert.equal(r2.ph.judgement('vida').state, 'offline');
+  assert.equal(r2.ph.healthOf('vida').app_version, '1.0.2 (81)');
+  await r2.ph.tick();
+  assert.equal(r2.alerts().length, 0, 'already told before the restart');
+});
+
+test('HA-path members are n/a; health() lists casa members with technical detail', () => {
+  const r = rig();
+  r.contact({ ...NEW_ENV, low_power: true, background_refresh: 'denied', precise: false });
+  assert.equal(r.ph.judgement('miley').state, 'n/a');
+  const h = r.ph.health();
+  const v = h.people.find((p) => p.person === 'vida');
+  assert.equal(v.state, 'live');
+  assert.equal(v.health.low_power, true);
+  assert.ok(v.reasons.some((x) => /Low Power/.test(x)));
+  assert.ok(v.reasons.some((x) => /background app refresh is denied/.test(x)));
+  assert.ok(v.reasons.some((x) => /precise/.test(x)));
+  assert.equal(h.people.some((p) => p.person === 'miley'), false);
+  // None of it reaches the user-facing connection.
+  assert.deepEqual(r.ph.connection('vida'), { offline: false, line: null, since_ms: null });
+});
+
+test('judge(): the pure precedence', () => {
+  const base = {
+    now: T0 + 5 * HOUR, casa: true, paused: false, last_fix_ms: T0, last_contact_ms: T0, held: true,
+    health: { at_ms: T0, heartbeat: 1, authorization: 'always' },
+    probe: { pending: 0, last_sched_ms: null, day: [] }, probe_blocked: null, cfg: H.PHONE_HEALTH_DEFAULTS,
+  };
+  assert.equal(H.judge(base).state, 'resting');
+  assert.equal(H.judge({ ...base, held: false }).state, 'quiet');
+  assert.equal(H.judge({ ...base, casa: false }).state, 'n/a');
+  assert.equal(H.judge({ ...base, last_fix_ms: base.now - MIN }).state, 'live');
+  assert.equal(H.judge({ ...base, probe: { pending: 2, last_sched_ms: base.now - 11 * MIN, day: [] } }).state, 'offline');
+  assert.equal(H.judge({ ...base, probe: { pending: 1, last_sched_ms: base.now - 11 * MIN, day: [] } }).state, 'resting');
+  assert.equal(H.judge({ ...base, health: { ...base.health, heartbeat: null }, probe: { pending: 5, last_sched_ms: 0, day: [] } }).state, 'unknown');
+  assert.equal(H.judge({ ...base, paused: true, health: { ...base.health, authorization: 'denied' } }).state, 'paused');
+  assert.equal(H.offlineLine('Vida', { offline: false }, () => ''), null);
+});
+
+test('glance: an offline phone reads as the one plain line, never for yourself or when paused', () => {
+  const clock = (ms) => new Date(ms).toISOString().slice(11, 16);
+  const x = { key: 'vida', name: 'Vida Wolff', kind: 'person', state: 'away', place_id: null, place_name: null, since_ms: T0, last_ms: T0, battery: 60, stale: false, held: true, gap: false, paused: null };
+  const off = G.glanceItem(x, { isMe: false, now: T0 + 7 * HOUR, clock, eta: null, offline: "Vida's phone is offline since 2:06 PM" });
+  assert.equal(off.line, "Vida's phone is offline since 2:06 PM");
+  assert.equal(off.state, 'offline');
+  assert.equal(off.stale, true);
+  assert.equal(off.say_where, "Vida's phone is offline since 2:06 PM.");
+  const normal = G.glanceItem(x, { isMe: false, now: T0 + 7 * HOUR, clock, eta: null });
+  assert.notEqual(normal.state, 'offline');
+  assert.equal(G.glanceItem(x, { isMe: true, now: T0, clock, eta: null, offline: 'x' }).state, 'away');
+  assert.equal(G.glanceItem({ ...x, paused: { until_ms: null } }, { isMe: false, now: T0, clock, eta: null, offline: 'x' }).state, 'paused');
+});

@@ -95,6 +95,19 @@ export const ENVELOPE_KEYS = [
    */
   'motion', 'motion_activity', 'departure', 'departure_radius', 'regions',
   'events_queued', 'events_dropped',
+  /*
+   * Added with the phone-health work (2026-12-04, docs/heartbeat.md). What a
+   * phone needs to say about itself so the server can tell "resting" from
+   * "cannot report": sent on EVERY batch by builds that also answer the
+   * silent check-in probe. `heartbeat` (an integer protocol version) is the
+   * marker: absent means an older build, and an older build is never accused
+   * of anything for not answering a probe it cannot hear.
+   *
+   * departure_lat/lon are read (so they are not reported as unknown keys) but
+   * never stored: the anchor already arrives on the `departure_armed` event.
+   */
+  'heartbeat', 'app_version', 'low_power', 'background_refresh', 'battery_level',
+  'departure_lat', 'departure_lon', 'departure_armed_ts', 'geofences',
 ] as const;
 
 export interface DeviceEnvelope {
@@ -153,6 +166,20 @@ export interface DeviceEnvelope {
   regions: number | null;
   events_queued: number | null;
   events_dropped: number | null;
+  /** Check-in protocol version. Null: a build that does not answer probes. */
+  heartbeat: number | null;
+  /** "1.0.2 (81)". Kept as itself. */
+  app_version: string | null;
+  /** ProcessInfo.isLowPowerModeEnabled. Tri-state. */
+  low_power: boolean | null;
+  /** UIApplication.backgroundRefreshStatus: available / denied / restricted. */
+  background_refresh: string | null;
+  /** 0–100, or null when iOS could not say. */
+  battery_level: number | null;
+  /** When the departure geofence was armed, epoch ms. */
+  departure_armed_ms: number | null;
+  /** The geofence monitor is up (not stood down). Tri-state. */
+  geofences: boolean | null;
   /** Keys this build does not know, by name. Bounded; see rule 3 above. */
   unknown_keys: string[];
 }
@@ -236,6 +263,13 @@ export function parseEnvelope(raw: unknown): DeviceEnvelope | null {
     regions: count(o.regions),
     events_queued: count(o.events_queued),
     events_dropped: count(o.events_dropped),
+    heartbeat: count(o.heartbeat),
+    app_version: str(o.app_version),
+    low_power: bool(o.low_power),
+    background_refresh: str(o.background_refresh),
+    battery_level: (() => { const n = count(o.battery_level); return n !== null && n <= 100 ? n : null; })(),
+    departure_armed_ms: stamp(o.departure_armed_ts),
+    geofences: bool(o.geofences),
     unknown_keys: unknown,
   };
 }
@@ -265,6 +299,8 @@ export function parseEnvelope(raw: unknown): DeviceEnvelope | null {
 export const EVENT_KEYS = [
   'id', 'ts', 'kind', 'reason', 'burst', 'speed', 'accuracy', 'lat', 'lon',
   'radius', 'place', 'motion', 'motion_access', 'age',
+  /* `checkin` events (docs/heartbeat.md): the probe's id, echoed back. */
+  'ref',
 ] as const;
 
 /** At most this many events are read from one batch; the rest are counted. */
@@ -294,6 +330,8 @@ export interface CollectorEventIn {
   motion: string | null;
   motion_access: string | null;
   age_sec: number | null;
+  /** A `checkin`'s echo of the probe it answers. */
+  ref: string | null;
   unknown_keys: string[];
 }
 
@@ -360,6 +398,7 @@ export function parseEvents(raw: unknown, nowMs: number, futureMs: number, pastM
       motion: str(o.motion),
       motion_access: str(o.motion_access),
       age_sec: count(o.age),
+      ref: str(o.ref),
       unknown_keys: unknown,
     });
   }

@@ -1096,7 +1096,10 @@ test('the whole contract is read, and every field lands where it is named', () =
   /* 14 through 2026-11-30, then seven drive-detection keys (motion,
      motion_activity, departure, departure_radius, regions, events_queued,
      events_dropped). Pinned, so a key quietly added or dropped is a decision. */
-  assert.equal(ENVELOPE_KEYS.length, 21);
+  /* Then nine phone-health keys (2026-12-04, docs/heartbeat.md): heartbeat,
+     app_version, low_power, background_refresh, battery_level, departure_lat,
+     departure_lon, departure_armed_ts, geofences. */
+  assert.equal(ENVELOPE_KEYS.length, 30);
 
   /* And the three keys added later the same day, through the identical call.
      An app that does not mention them reads as null, not as false. */
@@ -1149,6 +1152,8 @@ test('a malformed envelope is null, never a throw and never a half-read row', ()
     network: null, network_known: null, network_at_place: null,
     motion: null, motion_activity: null, departure: null, departure_radius: null,
     regions: null, events_queued: null, events_dropped: null,
+    heartbeat: null, app_version: null, low_power: null, background_refresh: null,
+    battery_level: null, departure_armed_ms: null, geofences: null,
     unknown_keys: [],
   });
 });
@@ -2054,7 +2059,10 @@ test('no network NAME exists in the contract, and one that arrives is a surprise
     'events_queued', 'last_trigger', 'launches', 'motion', 'motion_activity',
     'network', 'network_at_place', 'network_known', 'precise', 'queued',
     'regions', 'spine', 'unknown_keys',
-  ]);
+    // Phone health (2026-12-04). No coordinates kept: departure_lat/lon are read, not stored.
+    'app_version', 'background_refresh', 'battery_level', 'departure_armed_ms',
+    'geofences', 'heartbeat', 'low_power',
+  ].sort());
 });
 
 test('an envelope whose network fields are junk still stores every point', async () => {

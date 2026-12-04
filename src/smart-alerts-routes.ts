@@ -20,6 +20,12 @@ export function registerSmartAlertRoutes(app: FastifyInstance, deps: {
   surfaceAllowed: (role: string) => boolean;
   quietOf: (viewer: string) => Quiet | null;
   devicesFor: (user: string) => number;
+  /**
+   * "Phone has gone offline" (src/phone-health.ts): DEFAULT ON per viewer per
+   * person, so it is answered from there, not from smart_alert_on. Absent
+   * (older tests): no `offline` in the view and kind 'offline' is refused.
+   */
+  offline?: { alertOn(viewer: string, person: string): boolean; setAlert(viewer: string, person: string, on: boolean): void };
 }): void {
   const { smart, people, audit } = deps;
   const who = (req: any) => req.principal as Principal;
@@ -43,6 +49,8 @@ export function registerSmartAlertRoutes(app: FastifyInstance, deps: {
       opts: Object.fromEntries(Object.entries(opts).filter(([k]) => keys.has(k))),
       options: Object.fromEntries(SMART_KINDS.map((k) => [k, SMART_OPTIONS[k]])),
       quiet: deps.quietOf(p.user),
+      /* person → on, for everybody but yourself (your own phone cannot tell you it is offline). */
+      ...(deps.offline ? { offline: Object.fromEntries(persons.filter((c) => c.key !== p.user && (c as { ha_person?: string | null }).ha_person).map((c) => [c.key, deps.offline!.alertOn(p.user, c.key)])) } : {}),
     };
   };
 
@@ -58,6 +66,15 @@ export function registerSmartAlertRoutes(app: FastifyInstance, deps: {
     const b = req.body ?? {};
     const person = String(b.person ?? '');
     if (!people.visibleTo(p.role).some((c) => c.key === person)) return notFound(reply);
+    if (b.kind === 'offline' && deps.offline) {
+      if (typeof b.on !== 'boolean') return reply.code(400).send({ error: 'on must be true or false' });
+      deps.offline.setAlert(p.user, person, b.on);
+      audit.log({
+        user: p.user, role: p.role, device: p.device, source: 'ui', method: 'PUT /api/v1/smart-alerts',
+        target: person, params: { kind: 'offline', on: b.on }, decision: 'allow', reason: 'phone offline alert preference',
+      });
+      return view(p);
+    }
     const kind = String(b.kind ?? '') as SmartPrefKind;
     if (!(SMART_KINDS as readonly string[]).includes(kind)) return reply.code(400).send({ error: `kind must be one of ${SMART_KINDS.join(', ')}` });
     if (b.on === undefined && b.opt === undefined) return reply.code(400).send({ error: 'send on (true/false) and/or opt' });

@@ -58,6 +58,7 @@ export function smartHtml(d, note = null) {
         <div class="sa-chips">${places.map((q) => chip(k, 'not_left', q)).join('')}</div></div>`
         : '<p class="usrc">No saved places yet. Add one on the Map.</p>'}
       <div class="pa-row sa-row">${box(k, 'new_place', null, 'Somewhere new')}${select(k, 'new_place', '')}</div>
+      ${d.offline && k in d.offline ? `<div class="pa-row sa-row"><label class="pa-tog"><input type="checkbox" data-sa="${esc(k)}" data-kind="offline"${d.offline[k] ? ' checked' : ''}><span>Phone offline</span></label></div>` : ''}
       <div class="pa-row sa-row">${box(k, 'quiet', null, 'Phone gone quiet')}${select(k, 'quiet', '')}</div>
       <div class="pa-row sa-row">${box(k, 'late', null, `Not at ${esc(homeName)} by`)}<label class="sa-opt"><span></span><input type="time" data-sopt="late" data-sa="${esc(k)}" value="${esc(optOf(k, 'late') || '22:00')}" aria-label="Not home by"></label></div>
       <div class="pa-row sa-row">${box(k, 'low_batt', null, p.pet ? 'Collar battery low' : 'Battery low')}${select(k, 'low_batt', '')}</div>
@@ -76,6 +77,7 @@ export function smartHtml(d, note = null) {
     <section class="ucard palerts"><h3><b>How these work</b></h3>
       <p class="usrc"><b>Soon</b> is a rough estimate from distance and recent speed, sent once per trip, only while they are clearly driving toward the place.
       <b>Hasn’t left</b> is sent once a day (or once a stay). <b>Somewhere new</b> means stopped 15+ minutes somewhere not visited in the chosen days, and names only the nearest saved place.
+      <b>Phone offline</b> (on unless you turn it off) is sent once when casa is sure their phone stopped reporting, or that location was turned off; you hear again when it is back.
       <b>Phone gone quiet</b> means no location update while they were on the move or away from a saved place; you hear again when it is back.
       <b>Not home by</b> is sent once that evening. <b>Battery low</b> is sent once per discharge cycle, on a fresh reading and only when not charging; if it comes during quiet hours you hear when they end.
       <b>Left Home</b> and <b>without Devon or Vida</b> (Miley only) need a fresh collar and, for the second, fresh phones: if either is old you hear “can’t tell” rather than a guess.</p>

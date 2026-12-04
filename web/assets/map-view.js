@@ -45,6 +45,7 @@ import { svg } from './icons.js?v=46';
 import { PLACE_KINDS, placeGlyph } from './places.js?v=46';
 import { badgeGlyph, burst, cheersDue, funCardHtml, loadSeen, moodBadgeHtml, moodOf, saveSeen, statusBubbleHtml, statusChipHtml, toastText } from './fun-view.js?v=46';
 import { esc, statsHtml } from './parts.js?v=46';
+import { offlineLine, isOffline } from './connection.js?v=46';
 import { createMessages } from './map-messages.js?v=46';
 import { createFind } from './pet-find.js?v=46';
 import { createLiveShare } from './on-my-way.js?v=46';
@@ -527,7 +528,7 @@ const hasFix = (p) => num(p.lat) != null && num(p.lon) != null;
  * and that is the only distinction worth putting on a map. How old it is, is
  * said in words beside it.
  */
-export const isRecent = (p) => num(p.last_ms) != null && !p.stale && !p.paused;
+export const isRecent = (p) => num(p.last_ms) != null && !p.stale && !p.paused && !isOffline(p);
 
 /**
  * PAUSED SHARING, in the words the household sees: "Paused until 3:40 PM",
@@ -1097,6 +1098,9 @@ export const COLLAR_HOME_MIN = 30;
 export function heroFacts(p, people, now = Date.now()) {
   if (p.paused) return { head: pausedLine(p, now), sub: 'Location not shared' };
   if (num(p.last_ms) == null) return { head: 'No location yet', sub: '' };
+  /* Disconnected, on the server's evidence: one plain line (src/phone-health.ts). */
+  const off = offlineLine(p);
+  if (off) return { head: off, sub: '' };
   const where = p.place_name ? `at ${p.place_name}` : num(p.distance_m) != null ? `${peopleDist(p.distance_m)} from home` : '';
   if (!isRecent(p)) {
     return { head: `Last seen ${whenWord(Number(p.last_ms), now)}${p.place_name ? ` at ${p.place_name}` : ''}`,
@@ -1151,6 +1155,7 @@ export function miniRow(p, hue, initials, now, st) {
   const age = p.paused || num(p.last_ms) == null ? '' : ago(now - Number(p.last_ms));
   let sub = '';
   if (isPet(p) && recent && p.place_id === 'home') sub = `collar checks in every ${COLLAR_HOME_MIN} min at home`;
+  else if (offlineLine(p)) sub = offlineLine(p);
   else if (!recent && !p.paused && num(p.last_ms) != null) sub = `last seen ${whenWord(Number(p.last_ms), now)}`;
   const name = p.is_me ? 'You' : firstName(p);
   /* Your own phone can still be asked (and fail) from here. */

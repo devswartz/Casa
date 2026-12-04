@@ -40,7 +40,7 @@ export interface GlanceItem {
   name: string;
   kind: 'person' | 'tracker';
   is_me: boolean;
-  /** home | away | unknown | paused | <place name>, as the Map's state, plus paused. */
+  /** home | away | unknown | paused | offline | <place name>, as the Map's state, plus paused and offline. */
   state: string;
   place_name: string | null;
   since_ms: number | null;
@@ -77,7 +77,11 @@ function etaWords(e: GlanceEta): string {
 }
 
 /** One row's words. Pure. */
-export function glanceItem(x: PersonLive, opts: { isMe: boolean; now: number; clock: (ms: number, now: number) => string; eta: GlanceEta | null }): GlanceItem {
+export function glanceItem(x: PersonLive, opts: {
+  isMe: boolean; now: number; clock: (ms: number, now: number) => string; eta: GlanceEta | null;
+  /** Phone health's one plain line ("Vida's phone is offline since 3:12 PM"), or null/absent: normal. */
+  offline?: string | null;
+}): GlanceItem {
   const { now, clock } = opts;
   const first = firstName(x.name);
   const home = x.state === 'home';
@@ -88,9 +92,13 @@ export function glanceItem(x: PersonLive, opts: { isMe: boolean; now: number; cl
   const eta = x.paused || x.stale ? null : opts.eta;
 
   let where: string; let wherePriv: string; let state = x.state;
+  const offline = !x.paused && !opts.isMe && opts.offline ? opts.offline : null;
   if (x.paused) {
     state = 'paused';
     where = wherePriv = 'Sharing paused';
+  } else if (offline) {
+    state = 'offline';
+    where = wherePriv = offline;
   } else if (x.state === 'unknown' || x.last_ms == null) {
     state = 'unknown';
     where = wherePriv = x.last_ms != null ? `No data since ${clock(x.last_ms, now)}` : 'No location yet';
@@ -104,10 +112,11 @@ export function glanceItem(x: PersonLive, opts: { isMe: boolean; now: number; cl
   } else {
     where = wherePriv = `Out${since}`;
   }
-  const tail = `${x.paused || state === 'unknown' ? '' : asOf}${pct(x.battery)}`;
+  const tail = offline ? '' : `${x.paused || state === 'unknown' ? '' : asOf}${pct(x.battery)}`;
 
   let sayWhere: string;
   if (x.paused) sayWhere = `${first} has paused location sharing.`;
+  else if (offline) sayWhere = `${offline}.`;
   else if (state === 'unknown') sayWhere = x.last_ms != null ? `Casa has no recent location for ${first}; the last one was at ${clock(x.last_ms, now)}.` : `Casa has no location for ${first} yet.`;
   else {
     const base = eta ? (eta.shared ? `${first} is on the way to ${eta.to}${eta.eta_min != null ? `, about ${eta.eta_min} minutes out` : ''}.` : `${first} is heading home${eta.eta_min != null ? `, about ${eta.eta_min} minutes away` : ''}.`)
@@ -120,7 +129,7 @@ export function glanceItem(x: PersonLive, opts: { isMe: boolean; now: number; cl
   }
 
   let sayHome: string;
-  if (x.paused || state === 'unknown') sayHome = sayWhere;
+  if (x.paused || offline || state === 'unknown') sayHome = sayWhere;
   else if (home) sayHome = `${first} is already home.`;
   else if (eta && eta.eta_min != null) sayHome = `${first} should be home in about ${eta.eta_min} minutes${eta.speed_mph != null ? `, going ${eta.speed_mph} miles an hour` : ''}. That is an estimate.`;
   else if (eta) sayHome = `${first} is on the way, but Casa can't estimate when yet.`;
@@ -130,7 +139,7 @@ export function glanceItem(x: PersonLive, opts: { isMe: boolean; now: number; cl
   return {
     key: x.key, name: x.name, kind: x.kind, is_me: opts.isMe, state,
     place_name: x.paused ? null : x.place_name, since_ms: x.since_ms, last_ms: x.last_ms,
-    battery: x.battery, stale: x.stale && !x.held, heading_home: eta,
+    battery: x.battery, stale: offline ? true : x.stale && !x.held, heading_home: eta,
     line: `${where}${tail}`, line_private: `${wherePriv}${tail}`,
     say_where: sayWhere, say_home: sayHome,
   };

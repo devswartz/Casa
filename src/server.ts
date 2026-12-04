@@ -38,6 +38,7 @@ import { loadBuildInfo } from './build-info.js';
 import { DriveSummaries } from './drive-summary.js';
 import { registerDriveSummaryRoutes } from './drive-summary-routes.js';
 import { SmartAlerts } from './smart-alerts.js';
+import { PhoneHealth } from './phone-health.js';
 import { Fun } from './fun.js';
 import { registerFunRoutes } from './fun-routes.js';
 import { Wrapped } from './wrapped.js';
@@ -213,6 +214,21 @@ const smartAlerts = new SmartAlerts({
   log: (m) => app.log.info(m),
 });
 
+/* Phone health (docs/heartbeat.md): health with every contact, a SPARSE silent
+   check-in probe only after hours of silence, and the one evidence-based
+   "phone is offline" judgement plus its alert (default on per viewer). */
+const phoneHealth = new PhoneHealth({
+  dataDir: env.dataDir,
+  tz: env.tz,
+  mode: env.placeAlerts,
+  cfg: { staleMs: env.locationStaleSec * 1000 },
+  people,
+  push,
+  viewers: () => users.map((u) => ({ user: u.user, role: u.role, surfaceAllowed: canSurface(policy, u.role, 'people').allow })),
+  quietOf: (v) => placeAlerts.quiet(v),
+  log: (m) => app.log.info(m),
+});
+
 /* Find Miley (B4): Tractive live mode / buzzer / LED through HA's switches. */
 const petFind = new PetFind({
   dataDir: env.dataDir,
@@ -312,6 +328,8 @@ app.get('/api/v1/health', async (req, reply) => {
     place_alerts: placeAlerts.stats(),
     drive_summaries: driveSummaries.stats(),
     smart_alerts: smartAlerts.stats(),
+    /* Per person: technical state, reasons, last check-in, probe results. */
+    phone_health: phoneHealth.health(),
     live_activities: liveActivities.stats(),
     ha_notify: haNotify.stats(),
     maint: maint.stats(),
@@ -823,7 +841,7 @@ const maintSurface = () => (policy.surfaces as Record<string, unknown>)['mainten
 /* A quiet text link on Lab, not a card or a tab (docs/maintenance-layer.md §11). */
 const labLinks = (role: string) => (canSurface(policy, role, maintSurface()).allow
   ? [{ key: 'maintenance', label: 'Maintenance' }, { key: 'docs', label: 'Docs' }] : []);
-registerRoutes(app, { policy, audit, ha, push, chat, people, creds, accents: personAccents, avatars, fun, presenceFault, labLinks });
+registerRoutes(app, { policy, audit, ha, push, chat, people, creds, accents: personAccents, avatars, fun, presenceFault, labLinks, phoneHealth });
 /* Home Assistant -> phone push (src/ha-notify.ts, docs/ha-notify.md). */
 const haNotify = new HaNotify({
   dataDir: env.dataDir, audit, token: () => process.env.CASA_HA_NOTIFY_TOKEN ?? '',
@@ -886,6 +904,7 @@ const liveActivities = new LiveActivities({
 });
 registerLiveRoutes(app, {
   live: liveActivities, people, audit,
+  connection: (key) => phoneHealth.connection(key),
   surfaceAllowed: (role) => canSurface(policy, role, 'people').allow,
   roleOf: (user) => users.find((u) => u.user === user)?.role ?? null,
   tz: env.tz,
@@ -910,6 +929,7 @@ registerSmartAlertRoutes(app, {
   surfaceAllowed: (role) => canSurface(policy, role, 'people').allow,
   quietOf: (v) => placeAlerts.quiet(v),
   devicesFor: (user) => push.devicesFor(user).length,
+  offline: phoneHealth,
 });
 
 /*
@@ -1121,6 +1141,7 @@ const shutdown = async () => {
   placeAlerts.stop();
   driveSummaries.stop();
   smartAlerts.stop();
+  phoneHealth.stop();
   petFind.stop();
   liveActivities.stop();
   fun.stop();
@@ -1150,6 +1171,7 @@ maint.start();
 placeAlerts.start();
 driveSummaries.start();
 smartAlerts.start();
+phoneHealth.start();
 petFind.start();
 liveActivities.start();
 fun.start();
