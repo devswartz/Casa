@@ -61,3 +61,7 @@
 #view-tv .tv-vol .tv-key{min-height:0}
 #view-tv .tv-vol .tv-off{grid-row:1/4;align-self:center}
 #view-tv .tv-apps h3,#view-tv .tv-type h3{margin-top:18px}
+#view-tv .tv-ic{position:relative;display:block;width:40px;height:40px;margin:0;flex:none;border-radius:10px;overflow:hidden;background:rgba(255,255,255,.08)}
+#view-tv .tv-ic b{position:absolute;inset:0;display:grid;place-items:center;font-size:20px;font-weight:600;color:hsl(var(--lab) 66%)}
+#view-tv .tv-ic img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+#view-tv .tv-text input:disabled,#view-tv .tv-text button:disabled{opacity:.45}

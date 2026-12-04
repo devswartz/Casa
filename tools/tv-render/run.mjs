@@ -11,12 +11,16 @@ const out = process.argv[2] || '/home/agent/shots-tv';
 const web = join(dirname(fileURLToPath(import.meta.url)), '../../web');
 const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.webmanifest': 'application/json' };
 
-const T = { posts: [], job: null, jobPolls: 0, launcherDown: false, navFail: null, volume: true };
+// A 1x1 PNG, served as the icon of the "slice" game only; the others 404 and fall back to a letter tile.
+const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64');
+const T = { posts: [], job: null, jobPolls: 0, launcherDown: false, navFail: null, navStatus: 501, volume: true, activity: { kind: 'game', id: 'slice' } };
+const nowText = () => (T.activity.kind === 'launcher' ? 'Home screen' : T.activity.kind === 'game' ? 'Playing Slice' : 'Jellyfin');
 const status = () => ({
   name: 'Living Room TV',
   configured: { launcher: true, power: true, input: true, volume: T.volume, nav: true, text: true },
   launcher: T.launcherDown ? { ok: false, error: 'TV box not reachable: EHOSTUNREACH. Is it switched on?', status: null } : { ok: true, error: null, status: {} },
-  now: T.launcherDown ? null : 'Now: slice', games: T.launcherDown ? [] : [{ id: 'slice', title: 'Slice' }, { id: 'beat-blade', title: 'Beat Blade' }, { id: 'slice-python', title: 'Slice Python' }],
+  now: T.launcherDown ? null : nowText(), activity: { ...T.activity, ready: true },
+  games: T.launcherDown ? [] : [{ id: 'slice', title: 'Slice', icon: '/api/v1/tv/games/slice/icon' }, { id: 'beat-blade', title: 'Beat Blade', icon: '/api/v1/tv/games/beat-blade/icon' }, { id: 'slice-python', title: 'Slice Python', icon: null }],
   games_error: null, power: T.job && T.job.state === 'running' ? T.job : null,
 });
 const json = (res, code, b) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(b)); };
@@ -27,6 +31,8 @@ const srv = http.createServer(async (req, res) => {
   if (p === '/api/v1/me') return json(res, 200, { name: 'Devon', surfaces: [{ name: 'media' }, { name: 'apps' }] });
   if (p === '/api/v1/rooms') return json(res, 200, { rooms: [] });
   if (p === '/api/v1/apps') return json(res, 200, { apps: [] });
+  if (p === '/api/v1/tv/games/slice/icon') { res.writeHead(200, { 'content-type': 'image/png' }); return res.end(PNG); }
+  if (p.startsWith('/api/v1/tv/games/')) return json(res, 404, { error: 'not_found', service: 'tv', reason: 'That game has no icon.' });
   if (p === '/api/v1/tv/status') return json(res, 200, status());
   if (p === '/api/v1/tv/power' && req.method === 'POST') {
     T.posts.push({ p, body });
@@ -44,7 +50,9 @@ const srv = http.createServer(async (req, res) => {
   }
   if (p.startsWith('/api/v1/tv/') && req.method === 'POST') {
     T.posts.push({ p, body });
-    if (p === '/api/v1/tv/nav' && T.navFail) return json(res, 501, { error: 'endpoint_missing', service: 'tv', reason: 'The TV box does not support this yet (/v1/nav answered 404).' });
+    const REASON = { 501: ['endpoint_missing', 'The TV box does not support this yet (/v1/nav is not implemented).'], 409: ['launcher_busy', "The TV box can't do that on this screen."], 429: ['launcher_rate_limited', 'Too fast: easing off.'], 503: ['launcher_unavailable', 'The TV box has no input device.'] };
+    if (p === '/api/v1/tv/nav' && T.navFail) { const [error, reason] = REASON[T.navStatus]; return json(res, T.navStatus, { error, service: 'tv', reason }); }
+    if (p === '/api/v1/tv/text' && T.activity.kind === 'launcher') return json(res, 409, { error: 'launcher_busy', service: 'tv', reason: 'Open an app and focus a text field first.' });
     return json(res, 200, { ok: true });
   }
   if (p.startsWith('/api/')) return json(res, 200, {});
@@ -110,7 +118,10 @@ check('tap sends one nav up', T.posts.filter((x) => x.p.endsWith('/nav')).length
 const box = await page.locator('[data-key="right"]').boundingBox();
 await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2); await page.mouse.down(); await page.waitForTimeout(1300); await page.mouse.up();
 const held = T.posts.filter((x) => x.p.endsWith('/nav') && x.body.key === 'right').length;
-check('holding right repeats (more than once, not a storm)', held >= 3 && held <= 12, String(held));
+check('holding right repeats (more than once, at most 5 a second)', held >= 3 && held <= 8, String(held));
+check('game tile with an icon shows it; one without shows its letter', await page.locator('[data-game="slice"] img').count() === 1 && await page.locator('[data-game="slice-python"] .tv-ic b').innerText() === 'S');
+check('a failed icon falls back to the letter tile', await page.locator('[data-game="beat-blade"] img').count() === 0 && await page.locator('[data-game="beat-blade"] .tv-ic b').innerText() === 'B');
+check('Now names the game', /Playing Slice/.test(await text()));
 await page.waitForTimeout(500);
 check('release stops the repeat', T.posts.filter((x) => x.p.endsWith('/nav') && x.body.key === 'right').length <= held + 1);
 await page.click('[data-game="slice"]'); await page.waitForTimeout(300);
@@ -121,11 +132,28 @@ await page.click('[data-vol="up"]'); await page.waitForTimeout(300);
 check('volume up posts', T.posts.at(-1).p === '/api/v1/tv/volume');
 await page.locator('#view-tv .tv-pad').scrollIntoViewIfNeeded(); await shot('06-remote');
 
-// nav unsupported by the box
+// nav refusals, in plain words
 T.navFail = true;
-await page.tap('[data-key="down"]'); await page.waitForTimeout(400);
-check('box without /v1/nav is said plainly', /does not support this yet/.test(await text()));
-await shot('07-nav-missing');
+for (const [status, re, name] of [[501, /does not support this yet/, 'old box'], [409, /can't do that on this screen/, '409'], [429, /Too fast: easing off/, '429'], [503, /no input device/, '503']]) {
+  T.navStatus = status;
+  await page.waitForTimeout(450);
+  await page.tap('[data-key="ok"]'); await page.waitForTimeout(400);
+  const t = await text();
+  check(`nav ${name} is said plainly`, re.test(t) && !/\b(409|429|503|501)\b|launcher_/.test(t));
+  if (status === 409) await shot('07-nav-refused');
+  if (status === 429) await shot('07b-nav-too-fast');
+}
+T.navFail = false;
+
+// at the home screen: Now says so, the text box is off with its reason
+T.activity = { kind: 'launcher', id: null };
+await page.reload(); await page.waitForSelector('#view-tv .tv-tiles');
+check('Now says Home screen', /Home screen/.test(await page.locator('.tv-now').innerText()));
+check('text box is disabled at home, with the reason', await page.locator('[data-text] input').isDisabled() && /Open an app and focus a text field first/.test(await text()));
+await page.locator('[data-sec="text"]').scrollIntoViewIfNeeded(); await shot('07c-home-text-off');
+T.activity = { kind: 'app', id: 'jellyfin' };
+await page.reload(); await page.waitForSelector('#view-tv .tv-tiles');
+check('in an app: Now says Jellyfin and the text box is on', /Jellyfin/.test(await page.locator('.tv-now').innerText()) && !(await page.locator('[data-text] input').isDisabled()));
 
 // launcher down
 T.launcherDown = true;

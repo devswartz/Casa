@@ -18,8 +18,8 @@ export interface TvRoutesDeps {
 const P = '/api/v1/tv';
 
 const STATUS: Record<TvControlCode, number> = {
-  not_configured: 503, bad_request: 400, rate_limited: 429, busy: 409,
-  launcher_unreachable: 502, launcher_refused: 502, launcher_busy: 409, launcher_unavailable: 503, endpoint_missing: 501, launcher_error: 502,
+  not_configured: 503, not_found: 404, bad_request: 400, rate_limited: 429, busy: 409,
+  launcher_unreachable: 502, launcher_refused: 502, launcher_busy: 409, launcher_unavailable: 503, launcher_rate_limited: 429, launcher_rejected: 502, endpoint_missing: 501, launcher_error: 502,
   ha_unreachable: 502, ha_error: 502,
 };
 
@@ -35,7 +35,10 @@ export function registerTvRoutes(app: FastifyInstance, deps: TvRoutesDeps): void
   const log = (p: Principal, method: string, target: string, params: Record<string, unknown>, ok: boolean, reason?: string) =>
     audit.log({ user: p.user, role: p.role, device: p.device, source: 'ui', method, target, params, decision: ok ? 'allow' : 'deny', ...(reason ? { reason } : {}) });
   const err = (reply: FastifyReply, e: unknown) => {
-    if (e instanceof TvControlError) return reply.code(STATUS[e.code] ?? 502).send({ error: e.code, service: 'tv', reason: e.reason });
+    if (e instanceof TvControlError) {
+      if (e.retryAfterS) reply.header('retry-after', String(Math.ceil(e.retryAfterS)));
+      return reply.code(STATUS[e.code] ?? 502).send({ error: e.code, service: 'tv', reason: e.reason });
+    }
     throw e;
   };
   /** Run one action: audit allow/deny with the reason, answer with the result or the error. */
@@ -54,6 +57,16 @@ export function registerTvRoutes(app: FastifyInstance, deps: TvRoutesDeps): void
     const p = tvGate(req, reply);
     if (!p) return;
     return tv.status();
+  });
+
+  app.get<{ Params: { id: string } }>(`${P}/games/:id/icon`, async (req, reply) => {
+    const p = tvGate(req, reply);
+    if (!p) return;
+    try {
+      const icon = await tv.gameIcon(req.params.id);
+      return reply.code(200).header('content-type', icon.type).header('cache-control', 'private, max-age=3600')
+        .header('x-content-type-options', 'nosniff').send(icon.body);
+    } catch (e) { return err(reply, e); }
   });
 
   app.post<{ Body: { action?: string } }>(`${P}/power`, async (req, reply) => {

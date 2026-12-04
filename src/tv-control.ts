@@ -26,6 +26,11 @@ export interface TvControlConfig extends TvConfig {
   maxRepeat: number;
   /** Key presses per person per minute (a repeat of N counts N). */
   navPerMin: number;
+  /**
+   * Key presses per person per 5 s (a repeat of N counts N). The launcher refuses
+   * past 40 per 5 s TOTAL across every client, so one person stays well under.
+   */
+  navPer5s: number;
 }
 
 export function tvControlConfigFromEnv(e: NodeJS.ProcessEnv = process.env): TvControlConfig {
@@ -36,6 +41,7 @@ export function tvControlConfigFromEnv(e: NodeJS.ProcessEnv = process.env): TvCo
     volumeEntity: (e.CASA_TV_VOLUME_ENTITY ?? '').trim(),
     maxRepeat: Math.max(1, n(e.CASA_TV_NAV_MAX_REPEAT, 10)),
     navPerMin: Math.max(1, n(e.CASA_TV_NAV_PER_MIN, 300)),
+    navPer5s: Math.max(1, n(e.CASA_TV_NAV_PER_5S, 30)),
   };
 }
 
@@ -48,13 +54,18 @@ export type VolumeAction = 'up' | 'down' | 'mute';
 export const VOLUME_ACTIONS: VolumeAction[] = ['up', 'down', 'mute'];
 const NAME = /^[a-z0-9][a-z0-9_.-]{0,63}$/i;
 export const TEXT_MAX = 200;
+const ICON_MAX_BYTES = 512 * 1024;
+const ICON_TTL_MS = 600_000;
+const GAMES_TTL_MS = 60_000;
 
 export type TvControlCode =
-  | 'not_configured' | 'bad_request' | 'rate_limited' | 'busy'
-  | 'launcher_unreachable' | 'launcher_refused' | 'launcher_busy' | 'launcher_unavailable' | 'endpoint_missing' | 'launcher_error'
+  | 'not_configured' | 'not_found' | 'bad_request' | 'rate_limited' | 'busy'
+  | 'launcher_unreachable' | 'launcher_refused' | 'launcher_busy' | 'launcher_unavailable' | 'launcher_rate_limited' | 'launcher_rejected' | 'endpoint_missing' | 'launcher_error'
   | 'ha_unreachable' | 'ha_error';
 
 export class TvControlError extends Error {
+  /** Seconds the box asked us to wait (429 Retry-After), when it said. */
+  retryAfterS?: number;
   constructor(public code: TvControlCode, public reason: string) { super(reason); }
 }
 
@@ -85,7 +96,11 @@ export interface Capabilities {
   text: boolean;
 }
 
+/** `icon` is casa's own proxied URL (/api/v1/tv/games/<id>/icon) when the box has one, else null. */
 export interface Game { id: string; title: string; icon?: string | null }
+
+/** What the box is doing, from /v1/status. Unknown fields (an older box) are null. */
+export interface Activity { kind: 'launcher' | 'app' | 'game' | null; id: string | null; ready: boolean | null }
 
 export interface TvControlStatus {
   name: string;
@@ -94,6 +109,7 @@ export interface TvControlStatus {
   launcher: { ok: boolean; error: string | null; status: Record<string, unknown> | null };
   /** One plain line for "Now", or null when nothing is known. */
   now: string | null;
+  activity: Activity;
   games: Game[];
   games_error: string | null;
   power: PowerJob | null;
@@ -109,6 +125,8 @@ export class TvControl {
   private navHits = new Map<string, Array<[number, number]>>();
   private textHits = new Map<string, number[]>();
   private volHits = new Map<string, number[]>();
+  private gameIds: { ids: Set<string>; at: number } | null = null;
+  private icons = new Map<string, { at: number; type: string; body: Buffer }>();
   /** Job promises, for tests. */
   readonly running = new Map<string, Promise<void>>();
 
@@ -170,10 +188,34 @@ export class TvControl {
     if (res.status === 404 && (said === '' || /^(no route|not found)/i.test(said))) {
       throw this.fail('endpoint_missing', `The TV box does not support this yet (${path} answered 404).`);
     }
-    if (res.status === 409) throw this.fail('launcher_busy', `The TV box can't do that right now${said ? `: ${said}` : ''}.`);
-    if (res.status === 503) throw this.fail('launcher_unavailable', `The TV box is not ready${said ? `: ${said}` : ''} (HTTP 503).`);
+    const e = this.refusal(path, res.status, said, res.headers.get('retry-after'));
+    if (e) throw e;
     if (!res.ok) throw this.fail('launcher_error', `The TV box answered HTTP ${res.status}${said ? `: ${said}` : ''}.`);
     return json;
+  }
+
+  /**
+   * The launcher's refusals as plain sentences. `said` (the box's own words) is
+   * kept off the page: it is jargon. 501 and 404 mean an OLD box; 503 means a
+   * current box that cannot do it right now.
+   */
+  private refusal(path: string, status: number, said: string, retryAfter: string | null): TvControlError | null {
+    const text = path === '/v1/text';
+    const nav = path === '/v1/nav';
+    if (status === 400) return this.fail('launcher_rejected', nav ? "The TV box didn't accept that key." : "The TV box didn't accept that.");
+    if (status === 409) return this.fail('launcher_busy', text ? 'Open an app and focus a text field first.' : "The TV box can't do that on this screen.");
+    if (status === 429) {
+      const e = this.fail('launcher_rate_limited', 'Too fast: easing off.');
+      const s = Number(retryAfter);
+      if (Number.isFinite(s) && s > 0) e.retryAfterS = Math.min(30, s);
+      return e;
+    }
+    if (status === 501) return this.fail('endpoint_missing', `The TV box does not support this yet (${path} is not implemented).`);
+    if (status === 503) {
+      return this.fail('launcher_unavailable', text ? "Typing isn't available on the TV box right now."
+        : nav ? 'The TV box has no input device.' : `The TV box is not ready${said ? `: ${said}` : ''}.`);
+    }
+    return null;
   }
 
   async launch(target: { tile?: unknown; game?: unknown }): Promise<Record<string, any>> {
@@ -182,6 +224,44 @@ export class TvControl {
     const v = String(tile ?? game);
     if (!NAME.test(v)) throw this.fail('bad_request', 'That name is not valid.');
     return this.launcher('POST', '/v1/launch', tile !== undefined ? { tile: v } : { game: v });
+  }
+
+  /**
+   * A game's icon, fetched with the bearer (the page cannot hold it). The id must
+   * be in the box's own games list (so nothing a caller types ever reaches a
+   * path), only /v1/games/<id>/icon is fetched, images only, capped in size.
+   */
+  async gameIcon(id: unknown): Promise<{ type: string; body: Buffer }> {
+    if (typeof id !== 'string' || !NAME.test(id)) throw this.fail('bad_request', 'That game id is not valid.');
+    if (!this.capabilities().launcher) throw this.fail('not_configured', 'The TV box is not set up on this casa (CASA_TV_LAUNCHER_URL / CASA_TV_LAUNCHER_TOKEN).');
+    const t = this.now();
+    const hit = this.icons.get(id);
+    if (hit && t - hit.at < ICON_TTL_MS) return hit;
+    if (!this.gameIds || t - this.gameIds.at > GAMES_TTL_MS || !this.gameIds.ids.has(id)) {
+      const gm = await this.launcher('GET', '/v1/games');
+      const list = Array.isArray(gm) ? gm : Array.isArray(gm.games) ? gm.games : [];
+      this.gameIds = { ids: new Set(list.filter((g: any) => g && typeof g.id === 'string').map((g: any) => g.id as string)), at: t };
+    }
+    if (!this.gameIds.ids.has(id)) throw new TvControlError('not_found', 'No such game on the TV box.');
+    let res: Response;
+    try {
+      res = await this.f(`${this.cfg.launcherUrl}/v1/games/${encodeURIComponent(id)}/icon`, {
+        headers: { Authorization: `Bearer ${this.cfg.launcherToken}` }, redirect: 'error', signal: AbortSignal.timeout(10_000),
+      });
+    } catch (e) {
+      throw this.fail('launcher_unreachable', `TV box not reachable: ${(e as Error & { cause?: { code?: string } }).cause?.code ?? (e as Error).message}.`);
+    }
+    if (res.status === 404) throw new TvControlError('not_found', 'That game has no icon.');
+    if (!res.ok) throw this.fail('launcher_error', `The TV box answered HTTP ${res.status} for the icon.`);
+    const type = (res.headers.get('content-type') ?? '').split(';')[0]!.trim().toLowerCase();
+    if (!/^image\/(png|jpeg|webp|gif)$/.test(type)) throw this.fail('launcher_error', 'The TV box sent an icon that is not an image.');
+    if (Number(res.headers.get('content-length') ?? 0) > ICON_MAX_BYTES) throw this.fail('launcher_error', 'The TV box sent an icon that is too large.');
+    const body = Buffer.from(await res.arrayBuffer());
+    if (body.length > ICON_MAX_BYTES) throw this.fail('launcher_error', 'The TV box sent an icon that is too large.');
+    if (this.icons.size > 64) this.icons.clear();
+    const v = { at: t, type, body };
+    this.icons.set(id, v);
+    return v;
   }
 
   async home(): Promise<Record<string, any>> { return this.launcher('POST', '/v1/home'); }
@@ -205,14 +285,16 @@ export class TvControl {
     return this.launcher('POST', '/v1/text', { text });
   }
 
-  /** Per person per minute, weighted by repeat. */
+  /** Per person per 5 s and per minute, weighted by repeat (N presses count N). */
   private allowNav(user: string, weight: number): void {
     const t = this.now();
     const xs = (this.navHits.get(user) ?? []).filter(([at]) => t - at < 60_000);
-    const used = xs.reduce((a, [, w]) => a + w, 0);
-    if (used + weight > this.cfg.navPerMin) { this.navHits.set(user, xs); throw this.fail('rate_limited', 'Too many remote presses; slow down for a moment.'); }
-    xs.push([t, weight]);
     this.navHits.set(user, xs);
+    const sum = (ms: number) => xs.reduce((a, [at, w]) => a + (t - at < ms ? w : 0), 0);
+    if (sum(5_000) + weight > this.cfg.navPer5s || sum(60_000) + weight > this.cfg.navPerMin) {
+      throw this.fail('rate_limited', 'Too fast: easing off.');
+    }
+    xs.push([t, weight]);
   }
   private hit(map: Map<string, number[]>, user: string, perMin: number, what: string): void {
     const t = this.now();
@@ -228,20 +310,26 @@ export class TvControl {
     const configured = this.capabilities();
     const out: TvControlStatus = {
       name: this.cfg.name, configured,
-      launcher: { ok: false, error: null, status: null }, now: null, games: [], games_error: null, power: this.latest(),
+      launcher: { ok: false, error: null, status: null }, now: null, activity: { kind: null, id: null, ready: null }, games: [], games_error: null, power: this.latest(),
     };
     if (!configured.launcher) {
       out.launcher.error = 'The TV box is not set up on this casa (CASA_TV_LAUNCHER_URL / CASA_TV_LAUNCHER_TOKEN).';
       return out;
     }
     const [st, gm] = await Promise.allSettled([this.launcher('GET', '/v1/status'), this.launcher('GET', '/v1/games')]);
-    if (st.status === 'fulfilled') { out.launcher = { ok: true, error: null, status: st.value }; out.now = nowLine(st.value); }
+    if (st.status === 'fulfilled') { out.launcher = { ok: true, error: null, status: st.value }; out.activity = activityOf(st.value); }
     else out.launcher.error = (st.reason as Error).message;
     if (gm.status === 'fulfilled') {
       const list = Array.isArray(gm.value) ? gm.value : Array.isArray(gm.value.games) ? gm.value.games : null;
-      if (list) out.games = list.filter((g: any) => g && typeof g.id === 'string').map((g: any) => ({ id: g.id, title: String(g.title ?? g.name ?? g.id), icon: typeof g.icon === 'string' ? g.icon : null }));
-      else out.games_error = 'The TV box sent a games list casa could not read.';
+      if (list) {
+        out.games = list.filter((g: any) => g && typeof g.id === 'string' && NAME.test(g.id)).map((g: any) => ({
+          id: g.id, title: String(g.title ?? g.name ?? g.id),
+          icon: typeof g.icon_url === 'string' || typeof g.icon === 'string' ? `/api/v1/tv/games/${encodeURIComponent(g.id)}/icon` : null,
+        }));
+        this.gameIds = { ids: new Set(out.games.map((g) => g.id)), at: this.now() };
+      } else out.games_error = 'The TV box sent a games list casa could not read.';
     } else out.games_error = (gm.reason as Error).message;
+    if (st.status === 'fulfilled') out.now = nowLine(st.value, out.games);
     return out;
   }
 
@@ -367,15 +455,32 @@ export class TvControl {
   }
 }
 
-/** "Now" line from whatever the launcher's /v1/status says (activity, jellyfin, camera). */
-export function nowLine(s: Record<string, any>): string | null {
-  const a = s.activity;
-  if (typeof a === 'string' && a && a !== 'idle' && a !== 'launcher') return `Now: ${a.replace(/[_-]+/g, ' ')}`;
-  if (a && typeof a === 'object') {
-    const label = a.title ?? a.name ?? a.id ?? a.kind;
-    if (label) return `Now: ${String(label).replace(/[_-]+/g, ' ')}`;
+/** What the box says it is doing (/v1/status: activity, activity_kind, ready). */
+export function activityOf(s: Record<string, any>): Activity {
+  const a = typeof s.activity === 'string' ? s.activity : null;
+  let kind: Activity['kind'] = s.activity_kind === 'launcher' || s.activity_kind === 'app' || s.activity_kind === 'game' ? s.activity_kind : null;
+  if (!kind && a) kind = a === 'launcher' ? 'launcher' : a.startsWith('game:') ? 'game' : null;
+  const id = a && a !== 'launcher' ? a.replace(/^game:/, '') : null;
+  return { kind, id: kind === 'launcher' ? null : id, ready: typeof s.ready === 'boolean' ? s.ready : null };
+}
+
+const humanize = (id: string) => id.replace(/[_-]+/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
+
+/** One plain "Now" line: 'Playing Slice', 'Jellyfin', 'Home screen', 'TV box starting…'. */
+export function nowLine(s: Record<string, any>, games: Game[] = []): string | null {
+  const a = activityOf(s);
+  if (a.ready === false) return 'TV box starting…';
+  if (a.kind === 'game' && a.id) return `Playing ${games.find((g) => g.id === a.id)?.title ?? humanize(a.id)}`;
+  if (a.kind === 'app' && a.id) return a.id === 'jellyfin' ? 'Jellyfin' : humanize(a.id);
+  if (a.kind === 'launcher') return 'Home screen';
+  // An older box: only `activity` (a string or an object) and the jellyfin/camera flags.
+  const act = s.activity;
+  if (act && typeof act === 'object') {
+    const label = act.title ?? act.name ?? act.id ?? act.kind;
+    if (label) return humanize(String(label));
   }
-  if (s.jellyfin === true || (s.jellyfin && typeof s.jellyfin === 'object' && s.jellyfin.running !== false && Object.keys(s.jellyfin).length)) return 'Now: Jellyfin';
-  if (s.camera === true) return 'Now: camera';
-  return typeof a === 'string' ? 'Home screen' : null;
+  if (typeof act === 'string' && act && act !== 'idle') return humanize(act);
+  if (s.jellyfin === true || (s.jellyfin && typeof s.jellyfin === 'object' && s.jellyfin.running !== false && Object.keys(s.jellyfin).length)) return 'Jellyfin';
+  if (s.camera === true) return 'Camera';
+  return typeof act === 'string' ? 'Home screen' : null;
 }

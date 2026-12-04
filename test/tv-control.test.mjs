@@ -11,7 +11,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import Fastify from 'fastify';
-import { TvControl, tvControlConfigFromEnv, nowLine, NAV_KEYS } from '../dist/tv-control.js';
+import { TvControl, tvControlConfigFromEnv, nowLine, activityOf, NAV_KEYS } from '../dist/tv-control.js';
 import { registerTvRoutes } from '../dist/tv-routes.js';
 
 const env = {
@@ -21,6 +21,7 @@ const env = {
   CASA_HA_TOKEN: 'ha-secret-token',
   CASA_TV_VOLUME_ENTITY: 'media_player.living_room_living_room_tv',
 };
+const PNG = Buffer.from('89504e470d0a1a0a', 'hex');
 const json = (b, status = 200) => new Response(JSON.stringify(b), { status, headers: { 'content-type': 'application/json' } });
 
 /** A launcher + HA in one fake fetch. `o.<route>` overrides an answer. */
@@ -41,7 +42,8 @@ function house(o = {}, e = env) {
       return json([]);
     }
     if (key === 'GET /v1/status') return json({ activity: 'launcher', jellyfin: false, camera: false });
-    if (key === 'GET /v1/games') return json({ games: [{ id: 'slice', title: 'Slice' }, { id: 'beat-blade', title: 'Beat Blade', icon: '/i/b.png' }, { bad: 1 }] });
+    if (key === 'GET /v1/games') return json({ games: [{ id: 'slice', title: 'Slice' }, { id: 'beat-blade', title: 'Beat Blade', icon_url: '/v1/games/beat-blade/icon' }, { bad: 1 }, { id: '../etc', title: 'x' }] });
+    if (key === 'GET /v1/games/beat-blade/icon') return new Response(PNG, { status: 200, headers: { 'content-type': 'image/png' } });
     if (/^POST \/v1\/(launch|home|camera|nav|text)$/.test(key)) return json({ ok: true, key: init.body ? JSON.parse(init.body).key : undefined });
     return json({ error: 'no route' }, 404);
   };
@@ -150,7 +152,9 @@ test('status: launcher status and games, capabilities, a plain Now line; bad gam
   const s = await tv.status();
   assert.equal(s.launcher.ok, true);
   assert.deepEqual(s.games.map((g) => g.id), ['slice', 'beat-blade']);
-  assert.equal(s.games[1].icon, '/i/b.png');
+  assert.equal(s.games[1].icon, '/api/v1/tv/games/beat-blade/icon', 'casa\'s own icon route, never the box URL');
+  assert.equal(s.games[0].icon, null);
+  assert.deepEqual(s.activity, { kind: 'launcher', id: null, ready: null });
   assert.deepEqual(s.configured, { launcher: true, power: true, input: true, volume: true, nav: true, text: true });
   assert.equal(s.now, 'Home screen');
   assert.ok(calls.every((c) => c.auth === 'Bearer launcher-secret-token'));
@@ -176,10 +180,26 @@ test('status: nothing configured is reported as such and calls nothing', async (
 });
 
 test('Now line from the launcher status', () => {
-  assert.equal(nowLine({ activity: 'slice' }), 'Now: slice');
-  assert.equal(nowLine({ activity: { title: 'Beat Blade' } }), 'Now: Beat Blade');
-  assert.equal(nowLine({ activity: 'launcher', jellyfin: true }), 'Now: Jellyfin');
+  const games = [{ id: 'slice', title: 'Slice' }];
+  assert.equal(nowLine({ activity: 'game:slice', activity_kind: 'game', ready: true }, games), 'Playing Slice');
+  assert.equal(nowLine({ activity: 'game:beat-blade', activity_kind: 'game' }, games), 'Playing Beat Blade');
+  assert.equal(nowLine({ activity: 'jellyfin', activity_kind: 'app', jellyfin: true }), 'Jellyfin');
+  assert.equal(nowLine({ activity: 'desktop', activity_kind: 'app' }), 'Desktop');
+  assert.equal(nowLine({ activity: 'launcher', activity_kind: 'launcher', ready: true }), 'Home screen');
+  assert.equal(nowLine({ activity: 'launcher', activity_kind: 'launcher', ready: false }), 'TV box starting…');
+  // an older box: no activity_kind
+  assert.equal(nowLine({ activity: 'slice' }), 'Slice');
+  assert.equal(nowLine({ activity: 'launcher', jellyfin: true }), 'Home screen');
+  assert.equal(nowLine({ activity: { title: 'Beat Blade' } }), 'Beat Blade');
   assert.equal(nowLine({}), null);
+  assert.deepEqual(activityOf({ activity: 'game:slice' }), { kind: 'game', id: 'slice', ready: null });
+});
+
+test('status: activity_kind and ready reach the page, the Now line names the running game', async () => {
+  const { tv } = house({ 'GET /v1/status': () => json({ activity: 'game:slice', activity_kind: 'game', jellyfin: false, ready: true }) });
+  const s = await tv.status();
+  assert.equal(s.now, 'Playing Slice');
+  assert.deepEqual(s.activity, { kind: 'game', id: 'slice', ready: true });
 });
 
 test('launch: tile or game, exactly one, a plain name; home; camera', async () => {
@@ -196,16 +216,60 @@ test('launch: tile or game, exactly one, a plain name; home; camera', async () =
   }
 });
 
-test('launcher answers: 409 busy, 503 not ready, 401 refused, 500 error each carry the reason', async () => {
+test('launcher answers become plain reasons, never raw codes: 400 409 429 503 (nav, text and the rest)', async () => {
+  const none = (r) => assert.doesNotMatch(r, /HTTP|\b(400|409|429|503)\b|adb|uinput/i, r);
+  const cases = [
+    ['/v1/nav', 400, 'launcher_rejected', /didn't accept that key/],
+    ['/v1/nav', 409, 'launcher_busy', /can't do that on this screen/],
+    ['/v1/nav', 429, 'launcher_rate_limited', /^Too fast: easing off\.$/],
+    ['/v1/nav', 503, 'launcher_unavailable', /^The TV box has no input device\.$/],
+    ['/v1/text', 409, 'launcher_busy', /^Open an app and focus a text field first\.$/],
+    ['/v1/text', 503, 'launcher_unavailable', /^Typing isn't available on the TV box right now\.$/],
+  ];
+  for (const [path, status, code, re] of cases) {
+    const { tv } = house({ [`POST ${path}`]: () => json({ reason: 'uinput: no /dev/uinput (adb)' }, status) });
+    const run = path === '/v1/nav' ? () => tv.nav('devon', 'up') : () => tv.text('devon', 'hi');
+    await assert.rejects(run, (e) => { none(e.reason); return e.code === code && re.test(e.reason); }, `${path} ${status}`);
+  }
   for (const [status, body, code, re] of [
-    [409, { reason: 'game running' }, 'launcher_busy', /game running/],
-    [503, { reason: 'adb offline' }, 'launcher_unavailable', /adb offline.*503/],
+    [409, { reason: 'game running' }, 'launcher_busy', /can't do that on this screen/],
+    [503, { reason: 'warming up' }, 'launcher_unavailable', /not ready: warming up/],
     [401, {}, 'launcher_refused', /refused casa's token/],
     [500, { error: 'boom' }, 'launcher_error', /HTTP 500: boom/],
   ]) {
     const { tv } = house({ 'POST /v1/home': () => json(body, status) });
     await assert.rejects(() => tv.home(), (e) => e.code === code && re.test(e.reason), `${status}`);
   }
+});
+
+test('501 and a 404 "no route" are an OLD box (endpoint_missing); 503 is a current box that cannot', async () => {
+  for (const r of [() => json({ error: 'not implemented' }, 501), () => json({ error: 'no route' }, 404)]) {
+    const { tv } = house({ 'POST /v1/nav': r });
+    await assert.rejects(() => tv.nav('devon', 'up'), (e) => e.code === 'endpoint_missing' && /does not support this yet/.test(e.reason));
+  }
+  const { tv } = house({ 'POST /v1/nav': () => json({}, 503) });
+  await assert.rejects(() => tv.nav('devon', 'up'), (e) => e.code === 'launcher_unavailable');
+});
+
+test('a launcher 429 carries its Retry-After (capped) so the page can back off', async () => {
+  const { tv } = house({ 'POST /v1/nav': () => new Response('{}', { status: 429, headers: { 'retry-after': '2' } }) });
+  await assert.rejects(() => tv.nav('devon', 'up'), (e) => e.code === 'launcher_rate_limited' && e.retryAfterS === 2);
+  const h = house({ 'POST /v1/nav': () => new Response('{}', { status: 429, headers: { 'retry-after': '999' } }) });
+  await assert.rejects(() => h.tv.nav('devon', 'up'), (e) => e.retryAfterS === 30);
+});
+
+test('nav: a per-person budget per 5 s well under the box\'s shared 40, counting repeat as N', async () => {
+  assert.ok(tvControlConfigFromEnv(env).navPer5s <= 30);
+  const h = house();
+  await h.tv.nav('devon', 'up', 10);
+  await h.tv.nav('devon', 'up', 10);
+  await h.tv.nav('devon', 'up', 10);   // 30 in 5 s: allowed
+  await assert.rejects(() => h.tv.nav('devon', 'up'), (e) => e.code === 'rate_limited' && /^Too fast: easing off\.$/.test(e.reason));
+  await h.tv.nav('vida', 'up');         // someone else's own budget
+  h.tick(5_001);
+  await h.tv.nav('devon', 'up', 10);    // the window slid
+  const calls = h.calls.filter((c) => c.method === 'POST' && /nav/.test(c.url));
+  assert.equal(calls.length, 5, 'refused presses never reached the box');
 });
 
 test('nav: a box without /v1/nav says so (endpoint_missing), not success', async () => {
@@ -374,4 +438,71 @@ test('no token ever appears in a reply, a job or an error; tvbox-session-switch 
   await settle(tv);
   assert.ok(calls.length > 8);
   assert.ok(calls.every((c) => !/session[-_]?switch/i.test(c.url)), 'forbidden endpoint untouched');
+});
+
+
+// ------------------------------------------------------------------ icons ---
+
+test('icon proxy: authenticated, the bearer goes to the box only, image + cache headers', async () => {
+  const h = await app();
+  const r = await h.a.inject({ method: 'GET', url: '/api/v1/tv/games/beat-blade/icon' });
+  assert.equal(r.statusCode, 200);
+  assert.equal(r.headers['content-type'], 'image/png');
+  assert.match(r.headers['cache-control'], /^private, max-age=\d+/);
+  assert.equal(r.headers['x-content-type-options'], 'nosniff');
+  assert.deepEqual(r.rawPayload, PNG);
+  const hit = h.calls.find((c) => /\/icon$/.test(c.url));
+  assert.equal(hit.url, 'http://tv.lan:8765/v1/games/beat-blade/icon');
+  assert.equal(hit.auth, 'Bearer launcher-secret-token');
+  // the second request comes from casa's cache: the box is not asked again
+  await h.a.inject({ method: 'GET', url: '/api/v1/tv/games/beat-blade/icon' });
+  assert.equal(h.calls.filter((c) => /\/icon$/.test(c.url)).length, 1);
+  assert.equal((await h.a.inject({ method: 'GET', url: '/api/v1/tv/games/beat-blade/icon', headers: { 'x-deny': '1' } })).statusCode, 404, 'same gate as the rest');
+  assert.equal((await h.a.inject({ method: 'GET', url: '/api/v1/tv/games/beat-blade/icon', headers: { 'x-role': 'guest' } })).statusCode, 403);
+});
+
+test('icon proxy: unknown id, traversal and odd ids never reach a box path', async () => {
+  const h = await app();
+  for (const id of ['nope', '..%2Fstatus', '..%2F..%2Fv1%2Fstatus', '%2e%2e', 'a%2Fb', 'x%00y', '../etc', 'slice%3Fx%3D1', 'a b']) {
+    const r = await h.a.inject({ method: 'GET', url: `/api/v1/tv/games/${id}/icon` });
+    assert.ok([400, 404].includes(r.statusCode), `${id} -> ${r.statusCode}`);
+  }
+  assert.deepEqual(h.calls.filter((c) => /\/icon$/.test(c.url)), [], 'no icon fetch for any of them');
+  assert.ok(h.calls.every((c) => /^http:\/\/tv\.lan:8765\/v1\/(games|status)$/.test(c.url)), 'only the games list was consulted');
+  // even a listed-looking id from a hostile box list is dropped (the box list is not trusted either)
+  const s = await h.tv.status();
+  assert.ok(!s.games.some((g) => g.id === '../etc'));
+});
+
+test('icon proxy: only images, size capped, a box without the icon is a 404, an unreachable box is 502', async () => {
+  const mk = (o) => app(house({ 'GET /v1/games/slice/icon': o, 'GET /v1/games': () => json({ games: [{ id: 'slice', title: 'Slice', icon_url: '/v1/games/slice/icon' }] }) }));
+  const html = await mk(() => new Response('<script>', { status: 200, headers: { 'content-type': 'text/html' } }));
+  assert.equal((await html.a.inject({ method: 'GET', url: '/api/v1/tv/games/slice/icon' })).statusCode, 502);
+  const big = await mk(() => new Response(Buffer.alloc(600 * 1024), { status: 200, headers: { 'content-type': 'image/png' } }));
+  const rb = await big.a.inject({ method: 'GET', url: '/api/v1/tv/games/slice/icon' });
+  assert.equal(rb.statusCode, 502);
+  assert.match(rb.json().reason, /too large/);
+  const gone = await mk(() => new Response('', { status: 404 }));
+  assert.equal((await gone.a.inject({ method: 'GET', url: '/api/v1/tv/games/slice/icon' })).statusCode, 404);
+  const down = await mk(() => { throw Object.assign(new Error('fetch failed'), { cause: { code: 'ECONNREFUSED' } }); });
+  const rd = await down.a.inject({ method: 'GET', url: '/api/v1/tv/games/slice/icon' });
+  assert.equal(rd.statusCode, 502);
+  assert.match(rd.json().reason, /ECONNREFUSED/);
+});
+
+test('routes: a launcher 429 is a 429 with Retry-After; 409/503 on text carry the plain sentences', async () => {
+  const a = await app(house({ 'POST /v1/nav': () => new Response('{}', { status: 429, headers: { 'retry-after': '3' } }),
+    'POST /v1/text': () => json({}, 409) }));
+  const r = await post(a.a, '/api/v1/tv/nav', { key: 'up' });
+  assert.equal(r.statusCode, 429);
+  assert.equal(r.headers['retry-after'], '3');
+  assert.equal(r.json().reason, 'Too fast: easing off.');
+  const t = await post(a.a, '/api/v1/tv/text', { text: 'x' });
+  assert.equal(t.statusCode, 409);
+  assert.equal(t.json().reason, 'Open an app and focus a text field first.');
+  const b = await app(house({ 'POST /v1/text': () => json({}, 503), 'POST /v1/nav': () => json({}, 503) }));
+  const t2 = await post(b.a, '/api/v1/tv/text', { text: 'x' });
+  assert.equal(t2.statusCode, 503);
+  assert.equal(t2.json().reason, "Typing isn't available on the TV box right now.");
+  assert.equal((await post(b.a, '/api/v1/tv/nav', { key: 'up' })).json().reason, 'The TV box has no input device.');
 });

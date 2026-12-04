@@ -13,19 +13,30 @@
  * feature this casa is not set up for says "not set up" and its button is
  * off. "On, HDMI 2" is only ever "sent, signal not confirmed".
  *
- * Holding an arrow repeats it, ONE request at a time (the next goes out when
- * the last came back, never a storm), and stops the moment a finger lifts.
+ * Holding an arrow repeats it, ONE request at a time, never closer than 200 ms
+ * (the TV box allows 40 presses per 5 s across ALL clients, so this page keeps
+ * to ~25 per 5 s counting `repeat`). A long hold asks the box for repeat 2..3 per
+ * request instead of sending more requests. It stops the moment a finger lifts,
+ * and on a 429 it stops, pauses, and carries on at the next press.
  */
 import { esc } from './parts.js?v=52';
 import { svg } from './icons.js?v=52';
 
 const POLL_MS = 1500;
 const STATUS_MS = 10_000;
-/** Holding an arrow: wait, then one press at a time with a pause between. */
+/** Holding an arrow: wait, then one request at a time with a pause between. */
 export const HOLD_DELAY_MS = 420;
-export const HOLD_GAP_MS = 140;
-/** No two key presses closer than this, however fast the taps. */
-export const MIN_GAP_MS = 60;
+export const HOLD_GAP_MS = 200;
+/** No two key requests closer than this (<= 5 per second), however fast the taps. */
+export const MIN_GAP_MS = 200;
+/** Presses (repeat counts N) this page sends per 5 s window; the box's cap is 40, shared. */
+export const PRESS_BUDGET = 25;
+export const BUDGET_WINDOW_MS = 5000;
+/** After a 429: no sends for this long, then the next press resumes. */
+export const BACKOFF_MS = 2000;
+/** How long a key has been held -> presses per request (repeat:N on the box). */
+export function repeatFor(heldMs) { return heldMs >= 2500 ? 3 : heldMs >= 1200 ? 2 : 1; }
+const ARROWS = ['up', 'down', 'left', 'right'];
 
 export const STEPS = {
   on: [['turning_on', 'Turning on'], ['waiting', 'Warming up'], ['selecting_input', 'Selecting HDMI 2']],
@@ -47,6 +58,13 @@ export function jobHtml(job) {
   if (!job) return '';
   const cls = job.state === 'failed' ? 'bad' : job.state === 'done' ? 'ok' : 'busy';
   return `<div class="tv-job ${cls}" role="${job.state === 'failed' ? 'alert' : 'status'}">${stepsHtml(job)}<p>${esc(job.message)}</p></div>`;
+}
+
+/** A game's icon over a letter tile: the letter is what shows when there is no icon or it fails. */
+export function gameIcon(g, bad) {
+  const letter = esc((String(g.title || g.id).trim()[0] || '?').toUpperCase());
+  const img = g.icon && !bad?.has(g.id) ? `<img src="${esc(g.icon)}" alt="" loading="lazy" decoding="async" data-icon="${esc(g.id)}">` : '';
+  return `<span class="tv-ic" aria-hidden="true"><b>${letter}</b>${img}</span>`;
 }
 
 const NOT_SET_UP = (what) => `<p class="tv-off">${esc(what)} isn't set up on this casa.</p>`;
@@ -74,7 +92,7 @@ export function tvHtml(m) {
   const now = launcherOk && s.now ? `<p class="tv-now">${esc(s.now)}</p>` : '';
   const tiles = !launcherOk ? '' : `<section class="tv-apps" data-sec="apps"><h3>Apps and games</h3><div class="tv-tiles">
       <button class="tv-tile" data-tile="jellyfin" type="button">${svg('play_arrow')}<span>Jellyfin</span></button>
-      ${s.games.map((g) => `<button class="tv-tile" data-game="${esc(g.id)}" type="button"><span>${esc(g.title)}</span></button>`).join('')}
+      ${s.games.map((g) => `<button class="tv-tile" data-game="${esc(g.id)}" type="button">${gameIcon(g, m.badIcons)}<span>${esc(g.title)}</span></button>`).join('')}
       <button class="tv-tile home" data-home type="button">${svg('home')}<span>Home screen</span></button>
     </div>${s.games_error ? `<p class="tv-off" role="alert">Games: ${esc(s.games_error)}</p>` : ''}</section>`;
   const key = (k, label, cls = '', hold = false) =>
@@ -89,22 +107,33 @@ export function tvHtml(m) {
     </div>${volume}</div>
     <div class="tv-row">${key('back', 'Back')}${key('home', 'Home')}${key('menu', 'Menu')}${key('play_pause', 'Play / pause')}</div>
     ${m.note ? `<p class="tv-note ${m.note.bad ? 'bad' : ''}" role="${m.note.bad ? 'alert' : 'status'}">${esc(m.note.text)}</p>` : ''}</section>`;
+  // At the home screen there is no text field to type into: say so instead of failing on Send.
+  const atHome = s.activity?.kind === 'launcher';
   const text = !launcherOk ? '' : `<section class="tv-type" data-sec="text"><h3>Type on the TV</h3>
-    <form class="tv-text" data-text><input name="t" type="text" maxlength="200" placeholder="Type on the TV" autocomplete="off" autocapitalize="none" spellcheck="false" aria-label="Type on the TV"><button type="submit">Send</button></form></section>`;
+    <form class="tv-text" data-text><input name="t" type="text" maxlength="200" placeholder="${atHome ? 'Open an app first' : 'Type on the TV'}" autocomplete="off" autocapitalize="none" spellcheck="false" aria-label="Type on the TV" ${atHome ? 'disabled' : ''}><button type="submit" ${atHome ? 'disabled' : ''}>Send</button></form>
+    ${atHome ? '<p class="tv-off">Open an app and focus a text field first.</p>' : ''}</section>`;
   // Order is the design: power, remote (+ volume), now, apps and games, text.
   return `${head}<section class="tv-power" data-sec="power">${power}</section>${box}${remote}${now}${tiles}${text}`;
 }
 
 /** The reason out of an error reply, or what we know of one that is not ours. */
 export function reasonOf(status, body) {
-  const r = body && typeof body === 'object' && (body.reason || body.error);
-  return r ? String(r) : `casa answered HTTP ${status}`;
+  const r = body && typeof body === 'object' && body.reason;
+  if (r) return String(r);
+  // casa always sends a reason; these are for a reply that is not casa's (a proxy, an old build).
+  if (status === 429) return 'Too fast: easing off.';
+  if (status === 409) return "The TV box can't do that on this screen.";
+  if (status === 501) return 'The TV box does not support this yet.';
+  if (status === 503) return 'The TV box has no input device.';
+  const e = body && typeof body === 'object' && body.error;
+  return e ? String(e).replace(/_/g, ' ') : `casa answered HTTP ${status}`;
 }
 
 export function createTv({ host, api, go, now = Date.now, timers = { setTimeout: (...a) => setTimeout(...a), clearTimeout: (t) => clearTimeout(t), setInterval: (...a) => setInterval(...a), clearInterval: (t) => clearInterval(t) } }) {
-  const S = { status: null, statusErr: null, job: null, note: null, on: false, token: 0 };
-  let pollT = null, statusT = null, holdT = null, holding = null;
-  let inflight = false, pending = null, lastSent = 0;
+  const S = { status: null, statusErr: null, job: null, note: null, on: false, token: 0, badIcons: new Set() };
+  let pollT = null, statusT = null, holdT = null, holding = null, holdSince = 0;
+  let inflight = false, pending = null, lastSent = -Infinity, backoffUntil = 0;
+  const sent = []; // [at, presses] inside the budget window
   const el = () => host();
   const paint = () => {
     if (!S.on || !el()) return;
@@ -178,22 +207,37 @@ export function createTv({ host, api, go, now = Date.now, timers = { setTimeout:
 
   const say = (text, bad = false) => { S.note = { text, bad }; paint(); };
 
-  async function press(key) {
-    if (inflight) { pending = key; return; }
+  /** ms to wait so `n` more presses keep this page inside PRESS_BUDGET per window. */
+  function budgetWait(n) {
+    const t = now();
+    while (sent.length && t - sent[0][0] >= BUDGET_WINDOW_MS) sent.shift();
+    let sum = sent.reduce((a, [, w]) => a + w, 0);
+    if (sum + n <= PRESS_BUDGET) return 0;
+    for (const [at, w] of sent) { sum -= w; if (sum + n <= PRESS_BUDGET) return at + BUDGET_WINDOW_MS - t; }
+    return BUDGET_WINDOW_MS;
+  }
+
+  /** One request to the box: a key, `n` presses (repeat:n) in it. Never two in flight. */
+  async function press(key, n = 1) {
+    if (inflight) { pending = { key, n }; return; }
     inflight = true;
-    const wait = Math.max(0, MIN_GAP_MS - (now() - lastSent));
+    const wait = Math.max(0, MIN_GAP_MS - (now() - lastSent), backoffUntil - now(), budgetWait(n));
     if (wait) await new Promise((r) => timers.setTimeout(r, wait));
     lastSent = now();
+    sent.push([lastSent, n]);
     try {
-      await call('/api/v1/tv/nav', { key });
+      await call('/api/v1/tv/nav', n > 1 ? { key, repeat: n } : { key });
       if (S.note) { S.note = null; paint(); }
     } catch (e) {
       stopHold();
       pending = null;
-      say(e.status === 429 ? 'Too fast: give it a moment.' : e.message, true);
+      // The box said "too fast": stop, pause, and let the next press resume.
+      if (e.status === 429) backoffUntil = now() + BACKOFF_MS;
+      // The same refusal is shown once, not repainted on every press.
+      if (!(S.note?.bad && S.note.text === e.message)) say(e.message, true);
     } finally {
       inflight = false;
-      if (pending) { const k = pending; pending = null; press(k); }
+      if (pending) { const p = pending; pending = null; press(p.key, p.n); }
     }
   }
 
@@ -201,10 +245,10 @@ export function createTv({ host, api, go, now = Date.now, timers = { setTimeout:
     stopHold();
     press(key);
     if (!hold) return;
-    holding = key;
+    holding = key; holdSince = now();
     const loop = async () => {
       if (holding !== key) return;
-      await press(key);
+      await press(key, ARROWS.includes(key) ? repeatFor(now() - holdSince) : 1);
       if (holding === key) holdT = timers.setTimeout(loop, HOLD_GAP_MS);
     };
     holdT = timers.setTimeout(loop, HOLD_DELAY_MS);
@@ -238,6 +282,11 @@ export function createTv({ host, api, go, now = Date.now, timers = { setTimeout:
       ev.preventDefault();
       startHold(t.dataset.key, t.dataset.hold !== undefined);
     };
+    // An icon that will not load falls back to its letter tile, and is not retried on every repaint.
+    root.addEventListener('error', (ev) => {
+      const id = ev.target?.dataset?.icon;
+      if (id) { S.badIcons.add(id); ev.target.remove(); }
+    }, true);
     for (const type of ['pointerup', 'pointercancel', 'pointerleave', 'lostpointercapture']) root.addEventListener(type, stopHold, true);
     root.onsubmit = async (ev) => {
       ev.preventDefault();
