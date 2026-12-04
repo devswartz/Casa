@@ -1111,10 +1111,10 @@ body[data-view="map"]{background:#090c12}
 .place-mk::after{content:"";position:absolute;left:12px;top:30px;width:0;height:0;
   border:5px solid transparent;border-top:11px solid rgba(255,255,255,.88)}
 
-/* A PERSON ON THE MAP IS THEIR GLYPH, FLOATING. No disc, no ring, no pin
-   body (Devon, 2026-12-03): the emoji — or the initials — with a hairline
-   light edge and a drop shadow so it reads on street and satellite tiles,
-   and a soft ground shadow on the coordinate. The 44×44 box is the tap
+/* A PERSON ON THE MAP IS THEIR GLYPH, FLOATING. No pin body (Devon,
+   2026-12-03): their photo as supplied — or, with none, an initials disc in
+   their accent — with a hairline light edge and a drop shadow so it reads on
+   street and satellite tiles, and a soft ground shadow on the coordinate. The 44×44 box is the tap
    target and draws nothing. Every state is the glyph's, never a shape's:
    old fades to grey, selected lifts with a glow in the accent, paused greys
    and wears a pause badge, a pet wears a paw. `scale`/`translate` (not
@@ -1126,13 +1126,10 @@ body[data-view="map"]{background:#090c12}
   background:radial-gradient(closest-side,rgba(0,0,0,.5),rgba(0,0,0,0));pointer-events:none}
 .people-mk b{position:relative;top:-2px;line-height:1;
   filter:drop-shadow(0 0 1px rgba(255,255,255,.75)) drop-shadow(0 2px 3px rgba(0,0,0,.6))}
-.people-mk b.emo{font-size:33px;font-weight:400;letter-spacing:0;
-  font-family:"Apple Color Emoji","Segoe UI Emoji","Noto Color Emoji",sans-serif}
-/* Initials, when nobody chose an icon: bold letters with a dark halo in the
-   accent, still nothing around them. */
-.people-mk b.ini{font-size:19px;font-weight:800;letter-spacing:-.03em;color:#fff;
-  -webkit-text-stroke:4px hsl(var(--h, 200 85%) 32%);paint-order:stroke fill;
-  text-shadow:0 2px 4px rgba(0,0,0,.55);filter:none}
+/* No photo: a clean disc in the accent with the initials, same as the list. */
+.people-mk b.ini{display:grid;place-items:center;width:36px;height:36px;border-radius:50%;
+  font-size:15px;font-weight:780;letter-spacing:-.02em;color:#0a0d13;
+  background:hsl(var(--h, 200 85%) 56%);box-shadow:0 0 0 2px rgba(255,255,255,.9)}
 .people-mk b svg{width:16px;height:16px}
 .people-mk.sel{scale:1.16;translate:0 -3px;z-index:2}
 .people-mk.sel b{filter:drop-shadow(0 0 1px rgba(255,255,255,.9)) drop-shadow(0 0 7px hsl(var(--h, 200 85%) 62% / .95))
@@ -1147,7 +1144,7 @@ body[data-view="map"]{background:#090c12}
 .people-mk.asking b{animation:map-ask 1.4s ease-in-out infinite}
 @keyframes map-ask{0%,100%{opacity:.5}50%{opacity:1}}
 .mk-badge{position:absolute;pointer-events:none;font-style:normal;line-height:1}
-.mk-badge.pet{right:-1px;top:1px;font-size:13px;
+.mk-badge.pet{right:-3px;top:-1px;font-size:13px;
   font-family:"Apple Color Emoji","Segoe UI Emoji","Noto Color Emoji",sans-serif;
   filter:drop-shadow(0 0 1px rgba(255,255,255,.8)) drop-shadow(0 1px 2px rgba(0,0,0,.6))}
 .mk-badge.pause{right:2px;bottom:5px;width:15px;height:15px;border-radius:5px;background:rgba(24,27,34,.94);
@@ -1159,19 +1156,6 @@ body[data-view="map"]{background:#090c12}
   .people-mk{transition:none}
   .people-mk.asking b{animation:none;opacity:.8}
 }
-/* Rows and avatars: an emoji floats too, at row size, no disc. Initials keep
-   their disc in the list — a row of bare letters reads as text, not a face. */
-.people-av b.emo{font-weight:400;letter-spacing:0;line-height:1;font-size:27px;
-  font-family:"Apple Color Emoji","Segoe UI Emoji","Noto Color Emoji",sans-serif;
-  filter:drop-shadow(0 1px 2px rgba(0,0,0,.45))}
-.people-av.emo,.map-row .people-av.emo,.map-row.old .people-av.emo{position:relative;background:none;box-shadow:none;border-radius:0}
-.map-row .people-av.emo b.emo{font-size:29px}
-.map-row.old .people-av.emo b.emo{filter:grayscale(1);opacity:.6}
-.people-av.pet.emo::after{content:"🐾";position:absolute;right:-3px;bottom:-1px;font-size:11px;line-height:1;
-  font-family:"Apple Color Emoji","Segoe UI Emoji","Noto Color Emoji",sans-serif}
-.map-myicon{font-size:19px;line-height:1;font-family:"Apple Color Emoji","Segoe UI Emoji","Noto Color Emoji",sans-serif}
-.mi-pillemo{margin-right:5px;font-size:15px;line-height:1}
-.mi-plg{font-size:17px;line-height:1}
 .map-sub{margin:4px 4px 6px;font-size:10px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:var(--mute)}
 
 /* THE LABEL, under the glyph and outside the icon box — Leaflet does not
@@ -1519,7 +1503,7 @@ body[data-view="map"]{background:#090c12}
   padding:max(12px, env(safe-area-inset-top)) 8px calc(8px + env(safe-area-inset-bottom));
   background:rgba(5,7,11,.5)}
 .mapui .people-sheet.mi-open{padding-bottom:8px}
-.mi-sheet{display:flex;flex-direction:column;min-height:0;height:min(100%, 700px);max-height:100%;overflow:hidden;outline:none;
+.mi-sheet{display:flex;flex-direction:column;min-height:0;height:auto;max-height:100%;overflow:hidden;outline:none;
   border-radius:22px;background:rgba(22,27,36,.97);backdrop-filter:blur(26px);-webkit-backdrop-filter:blur(26px);
   box-shadow:inset 0 0 0 .75px rgba(255,255,255,.14), 0 24px 60px -22px #000}
 .mi-head{flex:none;padding:12px 14px 0;box-shadow:0 1px 0 rgba(255,255,255,.07)}
@@ -1533,10 +1517,8 @@ body[data-view="map"]{background:#090c12}
 .mi-whob{flex:none;display:flex;flex-direction:column;align-items:center;gap:2px;min-width:56px;min-height:58px;padding:4px 6px;
   border-radius:14px;cursor:pointer;color:var(--ink-2);background:none}
 .mi-whog{display:grid;place-items:center;width:34px;height:34px;line-height:1}
-.mi-whog b.emo{font-size:27px;font-family:"Apple Color Emoji","Segoe UI Emoji","Noto Color Emoji",sans-serif;
-  filter:drop-shadow(0 1px 2px rgba(0,0,0,.5))}
 .mi-whog b.ini{display:grid;place-items:center;width:30px;height:30px;border-radius:50%;font-size:12px;font-weight:760;
-  color:var(--ink);background:rgba(255,255,255,.12)}
+  color:#0a0d13;background:hsl(var(--h, 200 85%) 56%)}
 .mi-whob s{text-decoration:none;font-size:11.5px;font-weight:640;max-width:64px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .mi-whob.on{color:var(--ink);background:hsl(var(--lab) 62% / .16);box-shadow:inset 0 0 0 1px hsl(var(--lab) 62% / .5)}
 
@@ -1562,25 +1544,6 @@ body[data-view="map"]{background:#090c12}
 /* The preview shows the icon, not where they are: name only. */
 .mi-pin .map-cuff .mk-age{display:none}
 
-.mi-q{display:block;width:100%;height:44px;padding:0 14px;border:0;border-radius:12px;font:inherit;font-size:16px;
-  color:var(--ink);background:rgba(255,255,255,.08);box-shadow:inset 0 0 0 .75px rgba(255,255,255,.12)}
-.mi-q::placeholder{color:var(--mute)}
-.mi-q:focus{outline:2px solid hsl(var(--lab) 62%);outline-offset:1px}
-.mi-chips{display:flex;gap:6px;overflow-x:auto;margin:0 -14px;padding:8px 14px 10px;scrollbar-width:none;
-  scroll-padding-inline:14px}
-.mi-chips::-webkit-scrollbar{display:none}
-.mi-chip{flex:none;min-height:36px;padding:0 14px;border-radius:999px;font-size:13px;font-weight:650;cursor:pointer;
-  color:var(--ink-2);background:rgba(255,255,255,.07);box-shadow:inset 0 0 0 .75px rgba(255,255,255,.08)}
-.mi-chip.on{color:#09121a;background:hsl(var(--lab) 66%);box-shadow:none}
-
-.mi-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(52px,1fr));gap:6px}
-.mi-ic{height:54px;min-width:0;border-radius:14px;cursor:pointer;font-size:31px;line-height:1;
-  font-family:"Apple Color Emoji","Segoe UI Emoji","Noto Color Emoji",sans-serif;
-  background:rgba(255,255,255,.045);transition:background .12s ease}
-.mi-ic:hover{background:rgba(255,255,255,.1)}
-.mi-ic.on{background:hsl(var(--lab) 62% / .26);box-shadow:inset 0 0 0 2.5px hsl(var(--lab) 68%)}
-.mi-ic:focus-visible{outline:2px solid #fff;outline-offset:2px}
-.mi-none{margin:18px 4px;font-size:13px;color:var(--mute);text-align:center}
 .mi-accent{display:flex;align-items:center;gap:10px;margin-top:14px;padding-top:10px;box-shadow:0 -1px 0 rgba(255,255,255,.06)}
 .mi-accent em{flex:none;font-style:normal;font-size:10px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:var(--mute)}
 .mi-rings{display:flex;gap:0;overflow-x:auto;scrollbar-width:none;margin-right:-8px}
@@ -1594,16 +1557,11 @@ body[data-view="map"]{background:#090c12}
 
 .mi-acts{display:flex;align-items:center;gap:8px}
 .mi-sp{flex:1}
-.mi-reset{min-height:44px;padding:0 6px;white-space:nowrap;border-radius:10px;font-size:13px;font-weight:600;cursor:pointer;
-  color:var(--ink-2);background:none;text-decoration:underline;text-decoration-color:rgba(255,255,255,.25);text-underline-offset:3px}
-.mi-reset[disabled]{visibility:hidden}
 .mi-cancel,.mi-save{min-height:46px;min-width:88px;padding:0 18px;border-radius:14px;font-size:15px;font-weight:660;cursor:pointer}
 .mi-cancel{color:var(--ink);background:rgba(255,255,255,.1)}
 .mi-save{color:#09121a;background:hsl(var(--lab) 66%)}
 .mi-foot .people-err{margin:0 2px 6px}
-@media (max-width:440px){ .mi-reset{font-size:12.5px;padding:0 2px} .mi-cancel,.mi-save{min-width:74px;padding:0 13px} .mi-acts{gap:6px} }
-@media (max-width:360px){ .mi-reset{font-size:11.5px} }
-@media (prefers-reduced-motion: reduce){ .mi-ic{transition:none} }
+@media (max-width:440px){ .mi-cancel,.mi-save{min-width:74px;padding:0 13px} .mi-acts{gap:6px} }
 @media (min-width:640px){ .people-sheet.mi-open{align-items:center} .mi-sheet{width:min(600px,100%)} }
 
 @media (min-width:520px){
@@ -1623,12 +1581,12 @@ body[data-view="map"]{background:#090c12}
 .signin-demo{font-size:.82rem;color:hsl(0 0% 100% / .42);text-decoration:none}
 .signin-demo:active{color:hsl(0 0% 100% / .7)}
 
-/* PHOTO AVATARS (src/avatars.ts, map-icons.js photoOf). The file is the supplied
+/* PHOTO AVATARS (src/avatars.ts, map-look.js photoOf). The file is the supplied
    portrait AS IT IS: its own brown ring, transparent outside it, hair that
    overhangs the ring kept. So there is no CSS ring or border and no clipping
    to a disc (that would cut the overhang); the image is drawn whole, with a
    soft drop shadow (on the img, so the state filters on `b` still apply) so it reads on street and satellite tiles. Every state
-   rides on `b` exactly as the emoji's does (old greys, selected glows, paused
+   rides on `b` (old greys, selected glows, paused
    greys) and the badges (paw, pause, mood) sit on top. */
 .people-mk b.pho{display:block;box-sizing:border-box;width:38px;height:38px;margin:-1px}
 .people-mk b.pho img{filter:drop-shadow(0 1px 2px rgba(0,0,0,.45))}
@@ -1642,17 +1600,15 @@ body[data-view="map"]{background:#090c12}
 .map-row.old .people-av b.pho{filter:grayscale(1);opacity:.6}
 .mi-whog b.pho{display:block;box-sizing:border-box;width:32px;height:32px}
 
-/* The chooser's photo row: tile, words, Replace/Add, Remove. */
+/* The chooser's photo row: the glyph as drawn now, words, Replace/Add, Remove. */
 .mi-photo{display:flex;align-items:center;gap:10px;margin:0 0 12px;padding:8px 8px 8px 8px;border-radius:16px;
   background:rgba(255,255,255,.045);box-shadow:inset 0 0 0 .75px rgba(255,255,255,.065)}
 .mi-photo.busy{opacity:.7}
-.mi-phtile{flex:none;display:grid;place-items:center;width:56px;height:56px;padding:0;border-radius:50%;
-  cursor:pointer;background:none;font-size:24px;line-height:1;
-  font-family:"Apple Color Emoji","Segoe UI Emoji","Noto Color Emoji",sans-serif}
-.mi-phtile img{display:block;width:100%;height:100%;object-fit:contain}
-.mi-phtile.on{box-shadow:0 0 0 2.5px var(--bg, #111418), 0 0 0 5px hsl(var(--lab) 68%)}
-.mi-phtile.empty{cursor:default}
-.mi-phtile:focus-visible{outline:2px solid #fff;outline-offset:4px}
+.mi-phtile{flex:none;display:grid;place-items:center;width:56px;height:56px}
+.mi-phtile b.pho{display:block;width:100%;height:100%}
+.mi-phtile b.pho img{display:block;width:100%;height:100%;object-fit:contain}
+.mi-phtile b.ini{display:grid;place-items:center;width:52px;height:52px;border-radius:50%;font-size:20px;font-weight:780;
+  color:#0a0d13;background:hsl(var(--h) 56%)}
 .mi-phwords{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}
 .mi-phwords b{font-size:14.5px;font-weight:660;color:var(--ink)}
 .mi-phwords s{text-decoration:none;font-size:12px;color:var(--mute);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}

@@ -35,7 +35,7 @@ import { TvPlay, tvConfigFromEnv } from './tv-play.js';
 import { Books, booksConfigFromEnv } from './books.js';
 import { registerBooksRoutes } from './books-routes.js';
 import { badgeOf, type Fun } from './fun.js';
-import { catalog as iconCatalog, iconDef, mayEditIcon, ringDef, type PersonIcons, type ResolvedIcon } from './person-icons.js';
+import { accents, mayEditLook, ringDef, type PersonAccents, type ResolvedAccent } from './person-accent.js';
 import { Avatars, PHOTO_MAX_BYTES, PHOTO_SIZES, PhotoRejected, type PhotoSize } from './avatars.js';
 import { DemoMedia, mediaBackends, registerMediaDemoRoutes } from './media-demo.js';
 
@@ -53,7 +53,7 @@ export interface Deps {
   /** Audiobooks. Built from the environment when not handed one (tests do). */
   books?: Books;
   /** Map icons. Absent (older tests): every row is served with no icon. */
-  icons?: PersonIcons;
+  accents?: PersonAccents;
   /** Photo avatars (src/avatars.ts). Absent (older tests): rows carry no `photo` and the photo routes are 404. */
   avatars?: Avatars;
   /** The Map's fun set (src/fun.ts). Absent (older tests): rows carry no status, streak or homecoming. */
@@ -1294,26 +1294,26 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
   const funOf = (x: PersonLive) => {
     try { return deps.fun!.rowFun(x); } catch (err) { app.log.error(`fun: row for ${x.key} failed: ${(err as Error).message}`); return null; }
   };
-  const peopleFor = (p: Principal, rows: PersonLive[]): Array<PersonLive & ResolvedIcon & { is_me: boolean; can_icon: boolean; can_pause: boolean }> => {
+  const peopleFor = (p: Principal, rows: PersonLive[]): Array<PersonLive & ResolvedAccent & { is_me: boolean; can_look: boolean; can_pause: boolean }> => {
     const allowed = new Set(people.visibleTo(p.role).map((c) => c.key));
     const mine = people.list().find((c) => c.key === p.user)?.key ?? null;
-    /* The map icon rides on the row the map already reads, so every device
-       draws the same marker with no second request. `can_icon` is the same
+    /* The accent rides on the row the map already reads, so every device
+       draws the same marker with no second request. `can_look` is the same
        answer PUT /people/:key/icon gives: yourself, or an admin. */
     return rows.filter((x) => allowed.has(x.key)).map((x) => ({
-      ...x, ...(deps.icons?.of(x.key) ?? { icon: null, ring: null }),
+      ...x, ...(deps.accents?.of(x.key) ?? { ring: null }),
       /* The photo: present whenever one is stored (so the chooser can offer
-         it), drawn on the map only when `photo.on`. URLs carry `?v=`, so the
+         it), drawn on the map. URLs carry `?v=`, so the
          browser caches each version for good. */
       ...(deps.avatars ? { photo: deps.avatars.row(x.key) } : {}),
-      is_me: x.key === mine, can_icon: !!deps.icons && mayEditIcon(p, x.key),
+      is_me: x.key === mine, can_look: !!deps.accents && mayEditLook(p, x.key),
       /* Pausing is the same rule: yourself, or an admin. A tracker (the
          dog's collar) has nobody to ask for privacy, so it is not offered. */
-      can_pause: x.kind === 'person' && mayEditIcon(p, x.key),
+      can_pause: x.kind === 'person' && mayEditLook(p, x.key),
       /* The fun set: status (set by the person only, cleared by them or an
          admin), the automatic driving status, streaks and a fresh homecoming.
          All derived for a row the caller may already see. */
-      ...(deps.fun ? { fun: funOf(x), can_status: x.key === p.user, can_clear_status: mayEditIcon(p, x.key) } : {}),
+      ...(deps.fun ? { fun: funOf(x), can_status: x.key === p.user, can_clear_status: mayEditLook(p, x.key) } : {}),
     }));
   };
 
@@ -1330,7 +1330,7 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
     const key = req.params.key;
     if (!maySeePerson(p, key)) return notFound(reply);
     const one = people.list().find((c) => c.key === key);
-    if (!one || !one.ha_person || !mayEditIcon(p, key)) {
+    if (!one || !one.ha_person || !mayEditLook(p, key)) {
       return reply.code(403).send({ error: 'forbidden', reason: 'only that person or an admin can pause their sharing' });
     }
     const choice = (req.body ?? {}).for;
@@ -1357,7 +1357,7 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
     if (!p) return;
     const key = req.params.key;
     if (!maySeePerson(p, key)) return notFound(reply);
-    if (!mayEditIcon(p, key)) {
+    if (!mayEditLook(p, key)) {
       return reply.code(403).send({ error: 'forbidden', reason: 'only that person or an admin can resume their sharing' });
     }
     let was: boolean;
@@ -1374,47 +1374,39 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
     return { key, paused: null, was_paused: was };
   });
 
-  /** The chooser's catalog: every icon, category and ring colour. */
-  app.get('/api/v1/people/icons', async (req, reply) => {
+  /** The chooser's accent colours. */
+  app.get('/api/v1/people/accents', async (req, reply) => {
     const p = gate(req, reply, 'people');
     if (!p) return;
-    if (!deps.icons) return notFound(reply);
-    return iconCatalog();
+    if (!deps.accents) return notFound(reply);
+    return accents();
   });
 
   /**
-   * Set a person's map icon and accent (`ring`). Yourself, or anybody you can
-   * see if you are an admin — pets and trackers with no login included. Someone you cannot see is a 404 like everywhere else here;
-   * someone you can see but may not edit is a 403 — the row already told the
-   * UI (`can_icon`), so reaching this is not a probe. Both null clears it.
+   * Set a person's accent colour (`ring`). Yourself, or anybody you can see if you are an admin —
+   * pets and trackers with no login included. Someone you cannot see is a 404
+   * like everywhere else here; someone you can see but may not edit is a 403
+   * — the row already told the UI (`can_look`), so reaching this is not a
+   * probe. The path keeps its old name for old clients; the `icon` and `photo`
+   * fields they send are ignored.
    */
-  app.put<{ Params: { key: string }; Body: { icon?: unknown; ring?: unknown; photo?: unknown } }>('/api/v1/people/:key/icon', async (req, reply) => {
+  app.put<{ Params: { key: string }; Body: { ring?: unknown } }>('/api/v1/people/:key/icon', async (req, reply) => {
     const p = gate(req, reply, 'people');
     if (!p) return;
     const key = req.params.key;
-    if (!deps.icons || !maySeePerson(p, key)) return notFound(reply);
-    if (!mayEditIcon(p, key)) return reply.code(403).send({ error: 'forbidden', reason: 'only that person or an admin can change their icon' });
+    if (!deps.accents || !maySeePerson(p, key)) return notFound(reply);
+    if (!mayEditLook(p, key)) return reply.code(403).send({ error: 'forbidden', reason: 'only that person or an admin can change their look' });
     const b = req.body ?? {};
-    const icon = b.icon === null || b.icon === undefined ? null : b.icon;
-    /* The accent (stored as `ring`) is optional in the body: absent keeps
-       what is stored, so "Remove icon (use initials)" — `{ icon: null }` —
-       does not also throw away the colour, and an older client that never
-       sends it cannot erase one either. Explicit null clears it. */
-    const ring = b.ring === undefined ? (deps.icons.of(key).ring?.key ?? null) : b.ring;
-    if ((icon !== null && !iconDef(icon)) || (ring !== null && !ringDef(ring))) {
-      return reply.code(400).send({ error: 'icon must be a catalog id (GET /api/v1/people/icons) or null; ring likewise' });
+    /* Absent `ring` keeps what is stored, so an old client that sends only
+       an icon or photo cannot erase the colour. Explicit null clears it. */
+    const ring = b.ring === undefined ? (deps.accents.of(key).ring?.key ?? null) : b.ring;
+    if (ring !== null && !ringDef(ring)) {
+      return reply.code(400).send({ error: 'ring must be an accent key (GET /api/v1/people/accents) or null' });
     }
-    /* `photo`: true draws the stored photo on the map (the emoji/initials
-       stay underneath as its fallback), false goes back to them. Absent
-       leaves it alone, so "Remove icon" does not touch the photo. */
-    const usePhoto = b.photo;
-    if (usePhoto !== undefined && typeof usePhoto !== 'boolean') return reply.code(400).send({ error: 'photo must be true or false' });
-    if (usePhoto === true && !deps.avatars?.meta(key)) return reply.code(400).send({ error: 'no photo is stored for this person: upload one first' });
-    const saved = deps.icons.set(key, icon as string | null, ring as string | null, p.user);
-    if (usePhoto !== undefined && deps.avatars) deps.avatars.use(key, usePhoto, p.user);
+    const saved = deps.accents.set(key, ring as string | null, p.user);
     audit.log({
       user: p.user, role: p.role, device: p.device, source: 'ui', method: 'PUT /api/v1/people/:key/icon',
-      target: key, params: { icon, ring, ...(usePhoto === undefined ? {} : { photo: usePhoto }) }, decision: 'allow', reason: 'map icon',
+      target: key, params: { ring }, decision: 'allow', reason: 'map look',
     });
     return { key, ...saved, ...(deps.avatars ? { photo: deps.avatars.row(key) } : {}) };
   });
@@ -1438,7 +1430,7 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
       if (!p) return null;
       const key = req.params.key as string;
       if (!deps.avatars || !maySeePerson(p, key)) { notFound(reply); return null; }
-      if (write && !mayEditIcon(p, key)) {
+      if (write && !mayEditLook(p, key)) {
         reply.code(403).send({ error: 'forbidden', reason: 'only that person or an admin can change their photo' });
         return null;
       }

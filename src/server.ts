@@ -21,7 +21,7 @@ import { MapNudge, fanOut } from './nudge.js';
 import { PlaceAlerts, alertConfig } from './place-alerts.js';
 import { HaNotify, NOTIFY_PATH } from './ha-notify.js';
 import { registerPlaceAlertRoutes } from './place-alerts-routes.js';
-import { PersonIcons } from './person-icons.js';
+import { PersonAccents } from './person-accent.js';
 import { Avatars } from './avatars.js';
 import { ClaudeHub, ClaudeStore, authenticateRunner, claudeAvailableFor, parseRunners, parseWake } from './claude.js';
 import { registerClaudeRoutes } from './claude-routes.js';
@@ -77,9 +77,9 @@ const creds = new DeviceCreds(env.dataDir);
  * for presence and casa keeps only the history HA throws away after 10 days.
  */
 const people = new People(env.dataDir, loadPeople(env.peoplePath), ha, (m) => app.log.info(m));
-/* Each member's map icon and ring colour (src/person-icons.ts): one row per
-   person in casa.db, shared by every device and by the place-alert pushes. */
-const personIcons = new PersonIcons(env.dataDir);
+/* Each member's accent colour (src/person-accent.ts): one row per person in
+   casa.db, shared by every device. */
+const personAccents = new PersonAccents(env.dataDir);
 /* Photo avatars (src/avatars.ts): files under data/avatars (gitignored; the
    repo is public), served only through the authed /people/:key/photo. */
 const avatars = new Avatars(env.dataDir);
@@ -117,7 +117,6 @@ const placeAlerts = new PlaceAlerts({
   tz: env.tz,
   cfg: alertConfig(env.locationMinDwellSec),
   people,
-  emojiOf: (person) => personIcons.emojiOf(person),
   cheer: (person, placeId, arrivedMs, viewer): string | null => fun.cheer(person, placeId, arrivedMs, viewer),
   viewers: () => users.map((u) => ({ user: u.user, role: u.role, surfaceAllowed: canSurface(policy, u.role, 'people').allow })),
   push,
@@ -146,7 +145,6 @@ const smartAlerts = new SmartAlerts({
   people,
   /* The real pause store (people.ts): honours expiry to the millisecond. */
   isPaused: (person) => people.isPaused(person),
-  emojiOf: (person) => personIcons.emojiOf(person),
   viewers: () => users.map((u) => ({ user: u.user, role: u.role, surfaceAllowed: canSurface(policy, u.role, 'people').allow })),
   quietOf: (v) => placeAlerts.quiet(v),
   push,
@@ -747,7 +745,7 @@ const presenceFault = (): string | null => {
   if (!d.ok && d.casa_radius_m !== null && d.ha_radius_m !== null) return d.reason;
   return null;
 };
-registerRoutes(app, { policy, audit, ha, push, chat, people, creds, icons: personIcons, avatars, fun, presenceFault });
+registerRoutes(app, { policy, audit, ha, push, chat, people, creds, accents: personAccents, avatars, fun, presenceFault });
 /* Home Assistant -> phone push (src/ha-notify.ts, docs/ha-notify.md). */
 const haNotify = new HaNotify({
   dataDir: env.dataDir, audit, token: () => process.env.CASA_HA_NOTIFY_TOKEN ?? '',
