@@ -5,9 +5,10 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { T0, at, PLACES, commute, parked, drive } from './fixtures/trips.mjs';
+import { T0, at, PLACES, commute, parked, drive, homecoming } from './fixtures/trips.mjs';
 
-const { segmentTrips, cleanFixes, movesOf, SOMEWHERE } = await import('../dist/trips.js');
+const { segmentTrips, cleanFixes, movesOf, heldTopMps, SOMEWHERE } = await import('../dist/trips.js');
+const { haversineM } = await import('../dist/people.js');
 const { driveText, miles, minutes } = await import('../dist/drive-text.js');
 const { driveRecipients, announceable } = await import('../dist/drive-summary.js');
 
@@ -90,6 +91,48 @@ test('no reported speed: top comes from trustworthy pairs; never below the avera
   const d = movesOf(segmentTrips(pts, PLACES, T0 + 60 * MIN))[0];
   assert.ok(d.top_mps !== null && Math.abs(d.top_mps - 20) < 1, String(d.top_mps));
   assert.ok(d.top_mps >= d.avg_mps);
+});
+
+test('incident 2026-12-03: a drive ending at the edge of the Home stop is a drive to Home, top speed from what the car held', () => {
+  const { points, places, edgeSec } = homecoming();
+  const segs = segmentTrips(points, places, T0 + 4 * 3600_000);
+  assert.equal(kinds(segs), 'stop,drive,stop');
+  const [w, d, h] = segs;
+  assert.equal(h.place_name, 'Home', 'the stop says Home');
+  assert.equal(h.start_ms, T0 + edgeSec * 1000, 'the stop starts at the 107 m fix');
+  const edge = haversineM(d.to.lat, d.to.lon, places[0].lat, places[0].lon);
+  assert.ok(edge > places[0].radius_m, `the drive's last fix is outside Home (${edge} m): the case that said Somewhere`);
+  assert.equal(d.to.place_name, 'Home', 'the drive ends where the stop after it is');
+  assert.equal(d.to.place_id, 'home');
+  assert.equal(d.from.place_name, w.place_name, 'and starts where the stop before it is');
+  assert.equal(d.end_ms, h.start_ms, 'drive and Home stop share the arrival fix');
+  // 28 m/s held all the way: the relayed fix's late stamp must not make ~44 m/s.
+  assert.ok(Math.abs(d.top_mps - 28) < 1, `top ${d.top_mps} m/s`);
+});
+
+test('cleanFixes drops a relay: the same position again within RELAY_MS, from a later clock', () => {
+  const p = at(0, 0, 0, { speed: 20 });
+  const out = cleanFixes([p, { ...p, ts: p.ts + 4_000, speed: null }, at(11, 220, 0)]);
+  assert.deepEqual(out.map((x) => (x.ts - T0) / 1000), [0, 11]);
+  // A parked phone repeating its position still keeps a fix a minute or so.
+  const still = [0, 30, 61, 90, 125].map((s) => ({ ...p, ts: T0 + s * 1000 }));
+  assert.deepEqual(cleanFixes(still).map((x) => (x.ts - T0) / 1000), [0, 61, 125]);
+});
+
+test('top speed: one Doppler spike or one skewed pair cannot set it alone', () => {
+  const run = drive(0, 0, 3_000, 25).map((q, i) => (i === 5 ? { ...q, speed: 60 } : q));
+  assert.ok(Math.abs(heldTopMps(run) - 25) < 0.5, String(heldTopMps(run)));
+  assert.equal(heldTopMps([]), null);
+  assert.equal(heldTopMps([at(0, 0, 0, { speed: 12 })]), 12, 'a lone sample stands when it is all there is');
+});
+
+test('an endpoint across a silence is NOT given the stop on the other side of it', () => {
+  // Parked at home, then nothing for 30 min, then first seen 2 km out and driving to work.
+  const pts = [...parked(0, 20, 0, 0), ...drive(50 * 60, 2_000, 20_000, 25), ...parked(50 * 60 + 720, 20, 20_000, 0)];
+  const moves = movesOf(segmentTrips(pts, PLACES, T0 + 3 * 3600_000));
+  const d = moves.find((m) => m.kind === 'drive' && m.to.place_name === 'Work');
+  assert.ok(d, 'the drive to work is found');
+  assert.equal(d.from.place_name, SOMEWHERE, 'where the hole began is not evidence of where the drive did');
 });
 
 test('empty input is empty output', () => {

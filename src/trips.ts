@@ -16,7 +16,12 @@
  *
  *  1. CLEAN. Drop fixes that are not finite, worse than `maxAccuracyM`, or
  *     reachable from the previous kept fix only at an impossible speed (a
- *     teleport, one bad fix). Equal timestamps keep the first.
+ *     teleport, one bad fix). Equal timestamps keep the first. A fix at
+ *     exactly the previous fix's position within `RELAY_MS` is the same GPS
+ *     fix relayed by a second source (HA's device_tracker re-reports the
+ *     phone's position stamped with HA's own clock, seconds late); it is
+ *     dropped, because its late stamp turns the next pair into a phantom
+ *     spike (2026-12-03: "top 105 mph" on a 64 mph drive).
  *  2. STOPS are stay points: a run of fixes that all lie within `stopRadiusM`
  *     of the run's first fix and span at least `stopMinMs`. A phone that went
  *     quiet while parked still makes a stop, because the span is measured
@@ -33,6 +38,20 @@
  *     been silent for `stopMinMs` after its last fix (it stopped reporting
  *     because it stopped moving). Otherwise it is in progress and nothing may
  *     announce it.
+ *
+ *  6. LABELS. A move's endpoints take the place of the stop they touch: the
+ *     move shares its first fix with the stop before and its last with the
+ *     stop after, and that fix is the EDGE of the stop (up to `stopRadiusM`
+ *     from it), so resolving it alone said "Somewhere" for a drive that
+ *     ended 107 m from a 100 m Home while the stop right after it said Home
+ *     (incident 2026-12-03, docs/ops/incident-2026-12-03-trip-somewhere.md).
+ *     Only an endpoint with no stop beside it (a silence, a drive still
+ *     going) is resolved from its own fix.
+ *
+ * TOP SPEED is the fastest speed HELD across two consecutive speed samples
+ * (the phone's reported speeds and trustworthy pair speeds, in time order):
+ * the larger of each adjacent pair's minimum. One bad sample — a Doppler
+ * glitch, a pair skewed by a late timestamp — cannot set it on its own.
  *
  * A move is a 'drive' when its top speed (or, failing that, its average)
  * reaches `driveMps`; otherwise a 'walk'. Only drives are pushed.
@@ -101,6 +120,9 @@ export type Segment = StopSeg | MoveSeg;
 
 export const SOMEWHERE = 'Somewhere';
 
+/** Rule 1: an identical position this soon after the previous fix is a relay of it, not a new fix. */
+export const RELAY_MS = 60_000;
+
 const finite = (n: unknown): n is number => typeof n === 'number' && Number.isFinite(n);
 
 /** Rule 1. Sorted, deduplicated, accuracy-filtered, teleports removed. */
@@ -114,6 +136,7 @@ export function cleanFixes(points: readonly TrackPoint[], o: TripOpts = TRIP_DEF
   for (const p of sorted) {
     const prev = out[out.length - 1];
     if (prev && p.ts === prev.ts) continue;
+    if (prev && p.lat === prev.lat && p.lon === prev.lon && p.ts - prev.ts <= RELAY_MS) continue;
     if (prev) {
       const dt = (p.ts - prev.ts) / 1000;
       const m = haversineM(prev.lat, prev.lon, p.lat, p.lon);
@@ -135,17 +158,31 @@ function centroid(pts: readonly TrackPoint[]): { lat: number; lon: number } {
   return { lat: lat / pts.length, lon: lon / pts.length };
 }
 
+/**
+ * The fastest speed the move HELD: every speed sample in time order (pair
+ * speed into a fix, then the fix's reported speed), and the largest minimum
+ * of two neighbouring samples. A lone sample stands only when it is all
+ * there is.
+ */
+export function heldTopMps(pts: readonly TrackPoint[]): number | null {
+  const samples: number[] = [];
+  for (let i = 0; i < pts.length; i++) {
+    const pair = i > 0 ? pairSpeedMps(pts[i - 1]!, pts[i]!) : null;
+    if (pair !== null) samples.push(pair);
+    const rep = reportedSpeedMps(pts[i]!);
+    if (rep !== null) samples.push(rep);
+  }
+  if (samples.length === 0) return null;
+  if (samples.length === 1) return samples[0]!;
+  let top = -Infinity;
+  for (let k = 1; k < samples.length; k++) top = Math.max(top, Math.min(samples[k - 1]!, samples[k]!));
+  return top;
+}
+
 function moveOf(pts: TrackPoint[], places: readonly Place[], o: TripOpts, ended: boolean): MoveSeg {
   let dist = 0;
-  let top: number | null = null;
-  const bump = (v: number | null) => { if (v !== null && (top === null || v > top)) top = v; };
-  for (let i = 0; i < pts.length; i++) {
-    bump(reportedSpeedMps(pts[i]!));
-    if (i > 0) {
-      dist += haversineM(pts[i - 1]!.lat, pts[i - 1]!.lon, pts[i]!.lat, pts[i]!.lon);
-      bump(pairSpeedMps(pts[i - 1]!, pts[i]!));
-    }
-  }
+  for (let i = 1; i < pts.length; i++) dist += haversineM(pts[i - 1]!.lat, pts[i - 1]!.lon, pts[i]!.lat, pts[i]!.lon);
+  let top = heldTopMps(pts);
   const a = pts[0]!;
   const b = pts[pts.length - 1]!;
   const dur = b.ts - a.ts;
@@ -243,6 +280,15 @@ export function segmentTrips(
       }
     }
     out.push(seg);
+  }
+  /* Rule 6: an endpoint that is a stop's edge fix is at that stop's place. */
+  for (let k = 0; k < out.length; k++) {
+    const m = out[k]!;
+    if (m.kind === 'stop') continue;
+    const before = out[k - 1];
+    const after = out[k + 1];
+    if (before?.kind === 'stop' && before.end_ms === m.start_ms) m.from = { ...m.from, place_id: before.place_id, place_name: before.place_name };
+    if (after?.kind === 'stop' && after.start_ms === m.end_ms) m.to = { ...m.to, place_id: after.place_id, place_name: after.place_name };
   }
   const tail = out[out.length - 1];
   if (tail?.kind === 'stop') tail.open = tail.end_ms === pts[n - 1]!.ts;

@@ -46,3 +46,32 @@ export function commute() {
   const spike = at(30 * 60 + 205, 5_000, 40_000, { accuracy: 10 }); // 40 km north for one fix
   return { points: [...a, ...leg1, ...light, ...leg2, spike, ...b], leaveSec: 29 * 60, arriveSec: arrive };
 }
+
+/**
+ * INCIDENT 2026-12-03 (docs/ops/incident-2026-12-03-trip-somewhere.md),
+ * re-created with made-up geometry around the fixture origin: the real
+ * timeline's distances, intervals and speeds, nobody's coordinates.
+ *
+ * Parked at work, a 28 m/s drive back toward a 100 m Home with a fix every
+ * 11 s and phone-reported speeds; at one fix HA's device_tracker relays the
+ * phone's EXACT position stamped 4 s late with no speed (the phantom
+ * "105 mph"); the approach slows and the phone's first parked fix lands
+ * 107 m from Home's centre (outside its radius), then it settles inside.
+ */
+export const home100 = { ...home, radius_m: 100 };
+export function homecoming() {
+  const W = 9_000; // work, metres east of Home
+  const wk = { ...work, lon: LON + W / M_LON };
+  const a = parked(0, 30, W, 0);
+  const leave = 30 * 60;
+  const run = [];
+  let e = W; let t = leave;
+  while (e > 400) { t += 11; e -= 28 * 11; run.push(at(t, e, 0, { speed: 28, accuracy: 2 })); }
+  const k = 20; // the relayed fix: HA re-reports run[k] 4 s later
+  const relay = { ...run[k], ts: run[k].ts + 4_000, speed: null };
+  t = (run[run.length - 1].ts - T0) / 1000;
+  const approach = [[247, 14], [163, 13], [154, 4], [107, null], [75, 8], [16, 3]].map(([m, v], i) => at(t + 11 * (i + 1), m, 0, { speed: v, accuracy: 5 }));
+  const tp = t + 11 * 6;
+  const settled = [7, 6, 4, 5, 3, 6, 4, 5].map((m, i) => at(tp + 200 + i * 300, m, 0, { accuracy: 10 }));
+  return { points: [...a, ...run, relay, ...approach, ...settled], places: [home100, wk], edgeSec: t + 44 };
+}
