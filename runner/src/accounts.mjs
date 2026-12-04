@@ -24,8 +24,14 @@
  *      NEAR_RESET_MS (6 h) and still has room wins, however full it is; if
  *      several do, the earliest reset wins.
  *   2. Otherwise an account at or above WEEK_MAX (97.5%) of its week is left
- *      alone until it is near its reset, and among the rest the one with the
- *      MOST ROOM LEFT (1 - 7-day utilization) wins.
+ *      alone until it is near its reset, and among the rest BALANCED
+ *      (Devon, 2026-12-04; docs/account-balancing.md): light demand goes to the
+ *      account with the LOWEST PACE (weekly utilization over the elapsed share
+ *      of its own week: the most spare for its week), kept within a small band
+ *      so it does not flip-flop; heavy demand (the preferred account's 5-hour
+ *      window cannot carry what runs there plus one more) spreads new sessions
+ *      by 5-hour headroom, the account burning its week fastest loaded least.
+ *      No reserve, no forecast, no warnings: the policy only routes.
  *   3. NO DEFAULT (Devon, 2026-12-04: "No PC should have a default -
  *      accounts should be picked by availability"). An account whose usage is
  *      unknown is freshened with a probe first (choose(); a new phone session
@@ -106,9 +112,15 @@ export function sameReset(a, b, tol = SAME_RESET_S) {
 }
 
 /** "Fri 04:00" — a reset's weekday and time (24 h), in Devon's time zone. */
+const WHEN_FMT = new Map();   // tz -> Intl.DateTimeFormat (building one per call is slow; the simulator calls decide() millions of times)
 export function whenOf(ms, tz = 'America/Chicago') {
   const o = { weekday: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' };
-  try { return new Date(ms).toLocaleString('en-US', { ...o, timeZone: tz }); } catch { return new Date(ms).toLocaleString('en-US', { ...o, timeZone: 'UTC' }); }
+  let f = WHEN_FMT.get(tz);
+  if (!f) {
+    try { f = new Intl.DateTimeFormat('en-US', { ...o, timeZone: tz }); } catch { f = new Intl.DateTimeFormat('en-US', { ...o, timeZone: 'UTC' }); }
+    WHEN_FMT.set(tz, f);
+  }
+  return f.format(new Date(ms));
 }
 
 const inHours = (ms) => (ms < 3_600_000 ? `${Math.max(1, Math.round(ms / 60_000))} min` : `${Math.round(ms / 3_600_000)} h`);

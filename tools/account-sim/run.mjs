@@ -7,7 +7,7 @@
  */
 import { simulate } from './sim.mjs';
 import { SCENARIOS, build, ACCOUNTS } from './scenarios.mjs';
-import { mostRoom, waterfill, pace, balanced, DEFAULTS } from './policies.mjs';
+import { mostRoom, waterfill, pace, balanced, runnerBalanced, DEFAULTS } from './policies.mjs';
 
 const arg = (k, d) => { const i = process.argv.indexOf(k); return i > -1 ? process.argv[i + 1] : d; };
 const SEEDS = Number(arg('--seeds', 6));
@@ -18,9 +18,10 @@ export const POLICIES = [
   { key: 'most-room', make: () => mostRoom() },
   { key: 'waterfill', make: () => waterfill(DEFAULTS, { F: Fest }) },
   { key: 'pace', make: () => pace(DEFAULTS) },
-  { key: 'balanced', make: () => balanced(DEFAULTS, { F: Fest }) },
-  { key: 'balanced+fc', make: (b) => balanced(DEFAULTS, { F: Fest, forecast: b.forecast }) },
-  { key: 'balanced+fc+move', make: (b) => balanced(DEFAULTS, { F: Fest, forecast: b.forecast, move: true }) },
+  { key: 'balanced', make: () => runnerBalanced(DEFAULTS, { F: Fest }) },
+  { key: 'balanced/prior', make: () => runnerBalanced(DEFAULTS, { learned: false }) },
+  { key: 'design', make: () => balanced(DEFAULTS, { F: Fest }) },
+  { key: 'design+fc', make: (b) => balanced(DEFAULTS, { F: Fest, forecast: b.forecast }) },
 ];
 
 export function runScenario(sc, { seeds = SEEDS, policies = POLICIES, tweak = null } = {}) {
@@ -79,7 +80,7 @@ if (isMain) {
   }
   if (!process.argv.includes('--no-sensitivity') && !ONLY) {
     console.log('== Sensitivity (mixed and recent scenarios): the policies ASSUME weekly = 10 x 5-hour; what if the truth differs?');
-    const pols = POLICIES.filter((p) => ['most-room', 'pace', 'balanced', 'balanced+fc'].includes(p.key));
+    const pols = POLICIES.filter((p) => ['most-room', 'pace', 'balanced', 'balanced/prior', 'design+fc'].includes(p.key));
     for (const [label, ratio, scale] of [['true weekly = 6 x 5h (5h windows relatively big)', 6, 1.0], ['true weekly = 15 x 5h (5h windows relatively small)', 15, 1.0], ['personal plan 2x bigger than assumed', null, 1.35]]) {
       const sc = SCENARIOS.find((s) => s.key === (scale > 1 ? 'recent' : 'mixed'));
       const tweak = (b) => {
