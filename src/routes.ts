@@ -1523,6 +1523,9 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
       people: rows,
       /* The caller's own "celebrate homecomings on the map" switch (default on). */
       ...(deps.fun ? { fun_prefs: { celebrate: deps.fun.viewerPrefs(p.user).celebrate } } : {}),
+      /* Together / apart (B7): set when both people the caller may see are within ~100 m on fresh,
+         unpaused fixes; null otherwise. The map may draw one couple marker. */
+      ...(deps.fun ? { couple: (() => { try { return deps.fun!.couple(rows, env.locationStaleSec * 1000); } catch (err) { app.log.error(`fun: couple failed: ${(err as Error).message}`); return null; } })() } : {}),
       presence_fault: deps.presenceFault?.() ?? null,
       refused: {
         since_ms: all.since_ms,
