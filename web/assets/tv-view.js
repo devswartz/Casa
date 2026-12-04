@@ -2,6 +2,7 @@
  * More -> TV (#tv): a quick remote for the living-room TV and the TV box.
  * Contract and what the box provides: docs/tv-control.md. Server: src/tv-control.ts.
  *
+ *   Order    power, remote (d-pad + volume), now, apps, text: the arrows are never below the tiles.
  *   Power   On / Off (a Home Assistant job casa runs in the background; this
  *           page polls it and shows each step) and "HDMI 2".
  *   Now     one plain line from the TV box.
@@ -71,24 +72,27 @@ export function tvHtml(m) {
     ? `<div class="tv-err" role="alert">${esc(s.launcher.error || 'TV box not reachable.')}<button type="button" data-retry>Try again</button></div>`
     : '';
   const now = launcherOk && s.now ? `<p class="tv-now">${esc(s.now)}</p>` : '';
-  const tiles = !launcherOk ? '' : `<h3>Apps and games</h3><div class="tv-tiles">
+  const tiles = !launcherOk ? '' : `<section class="tv-apps" data-sec="apps"><h3>Apps and games</h3><div class="tv-tiles">
       <button class="tv-tile" data-tile="jellyfin" type="button">${svg('play_arrow')}<span>Jellyfin</span></button>
       ${s.games.map((g) => `<button class="tv-tile" data-game="${esc(g.id)}" type="button"><span>${esc(g.title)}</span></button>`).join('')}
       <button class="tv-tile home" data-home type="button">${svg('home')}<span>Home screen</span></button>
-    </div>${s.games_error ? `<p class="tv-off" role="alert">Games: ${esc(s.games_error)}</p>` : ''}`;
+    </div>${s.games_error ? `<p class="tv-off" role="alert">Games: ${esc(s.games_error)}</p>` : ''}</section>`;
   const key = (k, label, cls = '', hold = false) =>
     `<button class="tv-key ${cls}" data-key="${k}" ${hold ? 'data-hold' : ''} type="button" aria-label="${esc(label)}">${k.length < 6 && cls.startsWith('arrow') ? svg('arrow_upward') : esc(label)}</button>`;
-  const remote = !launcherOk ? '' : `<h3>Remote</h3>
-    <div class="tv-pad" role="group" aria-label="Remote">
-      ${key('up', 'Up', 'arrow up', true)}${key('left', 'Left', 'arrow left', true)}${key('ok', 'OK', 'okk')}${key('right', 'Right', 'arrow right', true)}${key('down', 'Down', 'arrow down', true)}
-    </div>
-    <div class="tv-row">${key('back', 'Back')}${key('home', 'Home')}${key('menu', 'Menu')}${key('play_pause', 'Play / pause')}</div>
-    <form class="tv-text" data-text><input name="t" type="text" maxlength="200" placeholder="Type on the TV" autocomplete="off" autocapitalize="none" spellcheck="false" aria-label="Type on the TV"><button type="submit">Send</button></form>
-    ${m.note ? `<p class="tv-note ${m.note.bad ? 'bad' : ''}" role="${m.note.bad ? 'alert' : 'status'}">${esc(m.note.text)}</p>` : ''}`;
+  // Volume sits beside the d-pad so one thumb reaches both without scrolling.
   const volume = cap.volume
-    ? `<h3>Volume</h3><div class="tv-row"><button class="tv-key" data-vol="down" type="button">Vol −</button><button class="tv-key" data-vol="mute" type="button">Mute</button><button class="tv-key" data-vol="up" type="button">Vol +</button></div>`
-    : `<h3>Volume</h3>${NOT_SET_UP('Volume')}`;
-  return `${head}${box}${now}<h3>Power</h3>${power}${tiles}${remote}${volume}`;
+    ? `<div class="tv-vol" role="group" aria-label="Volume"><button class="tv-key" data-vol="up" type="button" aria-label="Volume up">Vol +</button><button class="tv-key" data-vol="mute" type="button">Mute</button><button class="tv-key" data-vol="down" type="button" aria-label="Volume down">Vol −</button></div>`
+    : `<div class="tv-vol">${NOT_SET_UP('Volume')}</div>`;
+  const remote = !launcherOk ? '' : `<section class="tv-remote" data-sec="remote"><h3>Remote</h3>
+    <div class="tv-rc"><div class="tv-pad" role="group" aria-label="Remote">
+      ${key('up', 'Up', 'arrow up', true)}${key('left', 'Left', 'arrow left', true)}${key('ok', 'OK', 'okk')}${key('right', 'Right', 'arrow right', true)}${key('down', 'Down', 'arrow down', true)}
+    </div>${volume}</div>
+    <div class="tv-row">${key('back', 'Back')}${key('home', 'Home')}${key('menu', 'Menu')}${key('play_pause', 'Play / pause')}</div>
+    ${m.note ? `<p class="tv-note ${m.note.bad ? 'bad' : ''}" role="${m.note.bad ? 'alert' : 'status'}">${esc(m.note.text)}</p>` : ''}</section>`;
+  const text = !launcherOk ? '' : `<section class="tv-type" data-sec="text"><h3>Type on the TV</h3>
+    <form class="tv-text" data-text><input name="t" type="text" maxlength="200" placeholder="Type on the TV" autocomplete="off" autocapitalize="none" spellcheck="false" aria-label="Type on the TV"><button type="submit">Send</button></form></section>`;
+  // Order is the design: power, remote (+ volume), now, apps and games, text.
+  return `${head}<section class="tv-power" data-sec="power">${power}</section>${box}${remote}${now}${tiles}${text}`;
 }
 
 /** The reason out of an error reply, or what we know of one that is not ours. */

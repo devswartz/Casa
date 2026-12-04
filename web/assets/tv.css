@@ -15,7 +15,7 @@
 #view-tv .tv-tile{min-height:64px;font-size:16px;text-align:center}
 #view-tv .tv-tile svg{width:22px;height:22px;color:hsl(var(--lab) 66%)}
 #view-tv .tv-tile.home{background:rgba(255,255,255,.06)}
-#view-tv .tv-pad{display:grid;grid-template-columns:repeat(3,1fr);grid-template-rows:repeat(3,76px);gap:8px;margin:0 auto 10px;max-width:300px}
+#view-tv .tv-pad{display:grid;grid-template-columns:repeat(3,1fr);grid-template-rows:repeat(3,64px);gap:8px;margin:0}
 #view-tv .tv-pad .tv-key{min-height:0;border-radius:18px}
 #view-tv .tv-pad .up{grid-area:1/2}
 #view-tv .tv-pad .left{grid-area:2/1}
@@ -52,3 +52,12 @@
 @media (prefers-reduced-motion:reduce){#view-tv .tv-steps .now i{animation:none;border-top-color:currentColor}}
 #view-tv .dhd .back svg{transform:rotate(180deg)}
 #view-tv .dhd .back{min-height:44px;min-width:60px;margin-top:-6px}
+#view-tv .tv-power{margin-top:4px}
+#view-tv .tv-power .tv-big{min-height:56px;flex-direction:row}
+#view-tv .tv-remote h3{margin-top:12px}
+#view-tv .tv-rc{display:flex;gap:10px;margin-bottom:8px}
+#view-tv .tv-rc .tv-pad{flex:1 1 0;min-width:0}
+#view-tv .tv-vol{flex:0 0 28%;display:grid;grid-template-rows:repeat(3,64px);gap:8px}
+#view-tv .tv-vol .tv-key{min-height:0}
+#view-tv .tv-vol .tv-off{grid-row:1/4;align-self:center}
+#view-tv .tv-apps h3,#view-tv .tv-type h3{margin-top:18px}
