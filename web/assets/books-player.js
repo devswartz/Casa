@@ -24,13 +24,13 @@
  * (window.casaAudioEvent); everything else here, the UI and the sync, is the
  * same. `localStorage['casa.books.native'] = '0'` forces the web player.
  */
-import { svg } from './icons.js?v=51';
-import { wireArt } from './media-view.js?v=51';
+import { svg } from './icons.js?v=52';
+import { wireArt } from './media-view.js?v=52';
 import {
   SPEEDS, chapterAt, chaptersPop, clampSpeed, clock, coverUrl, errorHtml, miniHtml, nextChapterTarget, normSession,
   playerHtml, prevChapterTarget, sleepPop, sleepText, speedLabel, speedPop, trackAt,
-} from './books-view.js?v=51';
-import { normError } from './movies-view.js?v=51';
+} from './books-view.js?v=52';
+import { normError } from './movies-view.js?v=52';
 
 const P = '/api/v1/books';
 const SYNC_EVERY_MS = 15_000;
