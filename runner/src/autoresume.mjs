@@ -24,7 +24,11 @@
  * A resume that hits the limit again simply comes back through limited() with
  * the new reset: rescheduled, and counted against the cap, never a loop.
  *
- * Accounts are never switched here: the session resumes on the account it ran on.
+ * Switching accounts (Devon, 2026-12-04): when the account the session ran
+ * on is at its limit and another has room (`elsewhere`), the session is not
+ * left waiting for the reset: it is resumed within SWITCH_DELAY_MS, and the
+ * runner's launch carries it on under the other account. Still counted
+ * against the cap, so two accounts at their limits can never loop.
  */
 import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 
@@ -34,10 +38,15 @@ export const RESUME_WINDOW_MS = 24 * 3_600_000;
 export const RESUME_MARGIN_MS = 60_000;
 export const RESUME_JITTER_MS = 60_000;
 export const TICK_MS = 30_000;
+/** A limited session with another account to go to resumes this soon (plus a little jitter). */
+export const SWITCH_DELAY_MS = 5_000;
 
 export const CONTINUE_TEXT = '[auto-resume] Your last turn stopped because the Claude usage limit was hit; the limit has reset now. '
   + 'Pick up where you left off. First check the current state (files, git status, running jobs, messages you were waiting on) '
   + 'and do not redo steps that are already finished.';
+export const SWITCH_TEXT = '[auto-resume] Your last turn stopped because the Claude usage limit was hit on one subscription; '
+  + 'this session now continues on another subscription that has room. Pick up where you left off. First check the current state '
+  + '(files, git status, running jobs, messages you were waiting on) and do not redo steps that are already finished.';
 
 export class AutoResume {
   /**
@@ -49,6 +58,7 @@ export class AutoResume {
    * @param {(sid:string, e:object) => void} o.emit      an event on the session's stream
    * @param {(entry:object) => Promise<{go?:true, skip?:string, later?:number, wait?:string}>} o.check
    * @param {(entry:object) => void} o.resume            throws on failure
+   * @param {(entry:object) => string|null} [o.elsewhere] another account with room to carry it on now, or null
    * @param {(m:string) => void} [o.log]
    */
   constructor(o) {
@@ -109,7 +119,13 @@ export class AutoResume {
     const resetsAt = Number.isFinite(lim?.resetsAt) ? lim.resetsAt * 1000 : null;
     const e = { sid, type: lim?.type ?? null, resetsAt, due: null, ...ctx };
     let why = null;
-    if (resetsAt === null) {
+    const to = this.recent(sid) < this.cap ? (this.o.elsewhere?.(e) ?? null) : null;
+    if (to) {
+      e.state = 'scheduled';
+      e.switchTo = to;
+      e.due = this.now() + SWITCH_DELAY_MS + Math.floor(this.random() * 5_000);
+      why = `The usage limit was hit on the ${e.account ?? 'current'} account; continuing on ${to} now instead of waiting for the reset.`;
+    } else if (resetsAt === null) {
       e.state = 'unknown';
       why = 'The usage limit was hit and no reset time came with it, so this session will not resume by itself. Send a message to continue.';
     } else if (this.recent(sid) >= this.cap) {
