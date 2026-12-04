@@ -147,6 +147,85 @@ await reset(); await sleep(1700);
   check('a readout shows the percentage while dragging', await page.locator('.tile[data-entity="light.k_island"]').evaluate((t) => t.dataset.pct) != null || baseline, '');
   await up(r2.x(0.6), r2.y); await sleep(latency + 300); }
 
+// 9. FRESH LOAD, FIRST GESTURE (Devon, 2026-12-03: "the first time I try a slider it glitches and
+//    jumps back; if I try again it works"). Each case is a new page, so the first touch on it is
+//    the first slider interaction since load, against a mock with Home Assistant's real timing:
+//    a slow first command, the old brightness echoed for 2s after each command, the snapshot late.
+//    casa-api's log showed every first attempt as exactly ONE /api/v1/action (200) and the next
+//    attempt as a full burst: the drag went live, sent once, then the browser took the touch.
+if (cdp) {
+  const fresh = async () => {
+    const p2 = await ctx.newPage(); const c2 = await ctx.newCDPSession(p2);
+    p2.on('pageerror', (e) => errors.push('pageerror(fresh): ' + e.message));
+    await p2.goto(M.url + '/'); await p2.waitForSelector('#app:not([hidden]) .tile .lvl', { timeout: 8000 }); await sleep(150);
+    const t = (type, x, y) => c2.send('Input.dispatchTouchEvent', { type, touchPoints: type === 'touchEnd' || type === 'touchCancel' ? [] : [{ x, y, id: 1 }] });
+    const id = 'light.l_tv', s2 = sel(id);
+    await p2.evaluate((q) => { const r = document.querySelector(q).getBoundingClientRect(); scrollBy(0, r.top - innerHeight / 2); }, s2); await sleep(60);
+    const b = await p2.locator(s2).boundingBox();
+    const v = () => p2.locator(s2).getAttribute('aria-valuenow').then(Number);
+    // what the thumb shows, every 25ms, from now on
+    await p2.evaluate((q) => { window.__tl = []; const t0 = performance.now(); (function tick() { const el = document.querySelector(q); window.__tl.push([Math.round(performance.now() - t0), el ? +el.getAttribute('aria-valuenow') : null]); setTimeout(tick, 25); })(); }, s2);
+    const timeline = () => p2.evaluate(() => window.__tl);
+    return { p2, t, id, b, y: b.y + b.height / 2, v, timeline, server: () => Math.max(1, Math.round(M.states.get(id).attributes.brightness * 100 / 255)), close: () => p2.close() };
+  };
+  // a timeline that, after reaching `want`, shows anything else before the server reports `want`
+  const jumpedBack = (tl, want, fromIdx) => { const i = tl.findIndex((p, k) => k >= fromIdx && p[1] === want); return i < 0 ? null : tl.slice(i).find((p) => p[1] !== want) || null; };
+  const save = { lat: M.latency };
+  M.firstLatency = 570; M.staleFor = 2000; M.snapshotDelay = 400; M.latency = 40;
+  M.states.get('light.l_tv').attributes.brightness = 100;
+
+  // 9a. a thumb's natural first stroke: sideways, then drifting up. The old code went live on 4px of x
+  //     with no claim on the touch; the browser then started a vertical pan (pan-y allows it) and sent
+  //     pointercancel — one request out, thumb back at the start while the light moved anyway.
+  await reset(); M.actions.length = 0;
+  { const F = await fresh(); const v0 = await F.v(); let x = F.b.x + F.b.width * 0.35, y = F.y;
+    await F.t('touchStart', x, y);
+    await F.p2.evaluate(() => { window.__cancel = 0; document.addEventListener('pointercancel', () => window.__cancel++, true); });
+    for (let i = 1; i <= 14; i++) { if (i <= 2 || i > 6) x += 6; else y -= 12; await F.t('touchMove', x, y); await sleep(16); }
+    await F.t('touchEnd', x, y); const n0 = (await F.timeline()).length;
+    await sleep(3200);
+    const sent = acts().map((a) => a.data.brightness_pct); const fin = await F.v();
+    const cancelled = await F.p2.evaluate(() => window.__cancel);
+    check('fresh load, first stroke (sideways, a drift up, sideways again) stays a drag: no pointercancel, more than one send', !cancelled && sent.length >= 3, `pointercancel x${cancelled}, sent [${sent}]`);
+    check('...and its final value is what the light got', sent.at(-1) === fin && F.server() === fin, `sent ${sent.at(-1)}, shown ${fin}, server ${F.server()}, started ${v0}`);
+    const jb = jumpedBack(await F.timeline(), fin, Math.max(0, n0 - 2));
+    check('...and the thumb never jumps back after release (old brightness echoed for 2s)', !jb, jb ? `showed ${jb[1]} at ${jb[0]}ms` : '');
+    await F.close(); }
+
+  // 9b. a stroke that STARTS diagonal-down is a scroll: no send at all (not one stray value).
+  await reset();
+  { const F = await fresh(); const v0 = await F.v(); let x = F.b.x + F.b.width * 0.5, y = F.y;
+    await F.t('touchStart', x, y);
+    for (let i = 1; i <= 15; i++) { x += 3; y += 6; await F.t('touchMove', x, y); await sleep(16); }
+    await F.t('touchEnd', x, y); await sleep(700);
+    check('fresh load, a mostly-vertical first stroke from the slider sends nothing', acts().length === 0 && await F.v() === v0, `sent [${acts().map((a) => a.data.brightness_pct)}], ${v0} -> ${await F.v()}`);
+    await F.close(); }
+
+  // 9c. the browser takes the touch mid-drag anyway (an incoming call, a system gesture): the thumb
+  //     shows what was already sent — where the light is going — never the start.
+  await reset();
+  { const F = await fresh(); const v0 = await F.v(); let x = F.b.x + F.b.width * 0.3;
+    await F.t('touchStart', x, F.y);
+    for (let i = 1; i <= 6; i++) { x += 7; await F.t('touchMove', x, F.y); await sleep(16); }
+    await F.t('touchCancel', x, F.y);
+    const right = await F.v(); await sleep(3200);
+    const sent = acts().map((a) => a.data.brightness_pct);
+    check('a cancelled first drag shows the value sent, not the start', sent.length >= 1 && right === sent.at(-1) && right !== v0, `start ${v0}, sent [${sent}], shown ${right}`);
+    check('...and still matches the light afterwards', await F.v() === F.server() && F.server() === sent.at(-1), `shown ${await F.v()}, server ${F.server()}`);
+    await F.close(); }
+
+  // 9d. a first TAP with the slow first command and the stale echo holds the tapped level.
+  await reset();
+  { const F = await fresh(); const x = F.b.x + F.b.width * 0.8;
+    await F.t('touchStart', x, F.y); await F.t('touchEnd', x, F.y); const n0 = (await F.timeline()).length;
+    await sleep(3200);
+    const sent = acts().map((a) => a.data.brightness_pct);
+    const jb = jumpedBack(await F.timeline(), sent[0], Math.max(0, n0 - 2));
+    check('fresh load, first tap: one send, the thumb holds it through the stale echo', sent.length === 1 && !jb && await F.v() === sent[0], `sent [${sent}], ${jb ? `showed ${jb[1]} at ${jb[0]}ms` : 'held'}, now ${await F.v()}`);
+    await F.close(); }
+  M.firstLatency = null; M.staleFor = 0; M.snapshotDelay = null; M.latency = save.lat;
+}
+
 console.log(errors.length ? errors.join('\n') : 'no page errors');
 if (errors.length) fails++;
 await br.close(); M.close();

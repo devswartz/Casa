@@ -6,12 +6,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { THUMB, clampLevel, createLevelControl, levelFromX, thumbX } from '../web/assets/slider.js';
+import { THUMB, clampLevel, createLevelControl, intent, levelFromX, levelOfState, thumbX } from '../web/assets/slider.js';
 
 const read = (f) => readFileSync(new URL('../web/' + f, import.meta.url), 'utf8');
 
 /** A clock and a send() the test settles by hand. */
-function rig({ interval = 120, settle = 1500 } = {}) {
+function rig({ interval = 120, settle = 5000 } = {}) {
   let t = 0; let timers = []; const sent = []; const shown = []; const fails = []; let pending = [];
   const c = createLevelControl({
     send: (v) => { sent.push(v); return new Promise((res) => pending.push(res)); },
@@ -105,17 +105,46 @@ test('a tap (begin, move, end) is exactly one send', async () => {
   assert.deepEqual(r.sent, [75]);
 });
 
-test('active: the control owns the tile while dragging, in flight, and for the settle window', async () => {
-  const r = rig({ settle: 1500 });
+test('active: the control owns the tile while dragging, in flight, and until the light reports the value', async () => {
+  const r = rig({ settle: 5000 });
   assert.equal(r.c.active, false);
   r.c.begin(50); assert.ok(r.c.active && r.c.dragging);
   r.c.move(60);
+  r.c.echo(55);                                                  // an echo mid-drag changes nothing
   const done = r.c.end(); await r.answer(); await done;
   assert.equal(r.c.dragging, false);
-  assert.ok(r.c.active, 'a stale echo of the old value is ignored just after release');
-  await r.advance(1499); assert.ok(r.c.active);
-  await r.advance(2);    assert.equal(r.c.active, false, 'then the server value rules again');
+  assert.ok(r.c.active, 'just after release the control still owns the tile');
+  r.c.echo(50); await r.advance(2000);                          // the OLD level, echoed late (HA does this)
+  assert.ok(r.c.active, 'a stale echo of the old value never takes the tile back');
+  r.c.echo(null);   assert.ok(r.c.active, 'nor does an echo with no level');
+  r.c.echo(60);     assert.equal(r.c.active, false, 'the echo of what was sent hands the tile back at once');
   assert.equal(r.c.shown, 60);
+});
+
+test('the hold is bounded: no confirming echo, and the server value rules after `settle`', async () => {
+  const r = rig({ settle: 5000 });
+  r.c.begin(50); r.c.move(60); const done = r.c.end(); await r.answer(); await done;
+  await r.advance(4999); assert.ok(r.c.active);
+  await r.advance(2);    assert.equal(r.c.active, false, 'a light that rounds 60 to 58 is not held forever');
+});
+
+test('the hold counts from the LAST answer, and an echo matching an earlier value does not end it', async () => {
+  const r = rig({ settle: 5000 });
+  r.c.begin(10); r.c.move(30); r.c.move(80);
+  const done = r.c.end();
+  await r.advance(3000); await r.answer();                      // 30 answered late; 80 goes out now
+  r.c.echo(30); assert.ok(r.c.active, 'in flight: still ours');
+  await r.answer(); await done;
+  r.c.echo(30); await r.advance(4000); assert.ok(r.c.active, 'the intermediate 30 is not a confirmation of 80');
+  r.c.echo(79); assert.equal(r.c.active, false, 'within one level (brightness is 0..255 underneath)');
+});
+
+test('a gesture that sent nothing holds nothing', async () => {
+  const r = rig();
+  r.c.begin(50); const done = r.c.end();
+  assert.deepEqual(await done, { ok: true, value: 50 });
+  assert.deepEqual(r.sent, []);
+  assert.equal(r.c.active, false);
 });
 
 test('a failed send snaps back to the last accepted value and says so once', async () => {
@@ -149,15 +178,68 @@ test('send() throwing (network down) is a failure, not an unhandled rejection', 
   assert.deepEqual(fails, [20]);
 });
 
-test('cancel (a scroll took the touch) sends nothing and restores the value', async () => {
+test('cancel (the browser took the touch) sends nothing more and shows what was sent', async () => {
   const r = rig();
   r.c.begin(50); r.c.move(55); await r.answer();
   r.c.move(70);                                                 // queued, not yet sent
-  r.c.cancel();
+  const done = r.c.cancel();
   await r.advance(500);
   assert.deepEqual(r.sent, [55], 'the queued 70 is dropped');
   assert.equal(r.c.shown, 55);
   assert.equal(r.c.dragging, false);
+  assert.deepEqual(await done, { ok: true, value: 55 });
+});
+
+test('cancel with the FIRST send still in flight shows that value, not the start (the "first try jumps back" bug)', async () => {
+  // casa-api, 2026-12-03 20:53: the first attempt after each load was exactly one
+  // /api/v1/action (200). The light moved to it; the old cancel() showed the start.
+  const r = rig();
+  r.c.begin(39); r.c.move(45);                                  // live after 4px: 45 goes out
+  r.c.move(52);                                                 // the next one waits on the throttle
+  const done = r.c.cancel();
+  assert.equal(r.c.shown, 45, 'where the light is going');
+  assert.ok(r.c.active, 'and held while it is in flight');
+  await r.answer(true);
+  assert.deepEqual(await done, { ok: true, value: 45 });
+  assert.deepEqual(r.sent, [45]);
+  r.c.echo(39); assert.ok(r.c.active, 'the old level echoed afterwards does not move it back');
+  r.c.echo(45); assert.equal(r.c.active, false);
+});
+
+test('cancel whose in-flight send then fails snaps back to the start, visibly', async () => {
+  const r = rig();
+  r.c.begin(39); r.c.move(45);
+  const done = r.c.cancel();
+  await r.answer(false);
+  assert.deepEqual(await done, { ok: false, value: 39 });
+  assert.deepEqual(r.fails, [39]);
+});
+
+test('cancel before anything was sent changes nothing', async () => {
+  const r = rig();
+  r.c.begin(39);
+  assert.deepEqual(await r.c.cancel(), { ok: true, value: 39 });
+  assert.deepEqual(r.sent, []);
+  assert.equal(r.c.active, false);
+});
+
+test('intent: a touch is a slide only when it goes sideways more than up or down', () => {
+  assert.equal(intent(2, 1), null, 'under 4px: still maybe a tap');
+  assert.equal(intent(4, 0), 'slide');
+  assert.equal(intent(-6, 3), 'slide');
+  assert.equal(intent(4, 4), 'scroll', 'a 45-degree start is the page\'s: pan-y lets the browser scroll it');
+  assert.equal(intent(4, 8), 'scroll', 'the first version went live here, sent once, then lost the touch');
+  assert.equal(intent(1, -5), 'scroll');
+});
+
+test('levelOfState: on with a brightness is a level, anything else is null', () => {
+  assert.equal(levelOfState({ state: 'on', attributes: { brightness: 255 } }), 100);
+  assert.equal(levelOfState({ state: 'on', attributes: { brightness: 1 } }), 1);
+  assert.equal(levelOfState({ state: 'on', attributes: { brightness: Math.round(57 * 255 / 100) } }), 57);
+  assert.equal(levelOfState({ state: 'off', attributes: {} }), null);
+  assert.equal(levelOfState({ state: 'on', attributes: {} }), null);
+  assert.equal(levelOfState(undefined), null);
+  for (let p = 1; p <= 100; p++) assert.equal(levelOfState({ state: 'on', attributes: { brightness: Math.round(p * 255 / 100) } }), p, `round trip ${p}%`);
 });
 
 test('a new drag after a failure starts clean', async () => {
@@ -181,11 +263,15 @@ test('markup: the slider is a real slider, 44px to hit, pan-y, never transitione
   assert.match(app, /from '\.\/slider\.js\?v=37'/);
 });
 
-test('wiring: capture, no Home rebuild mid-drag, pointercancel changes nothing, keys', () => {
+test('wiring: capture, no Home rebuild mid-drag, intent, the touch held, echoes, keys', () => {
   const app = read('assets/app.js');
   assert.match(app, /setPointerCapture/);
   assert.match(app, /some\(\(c\) => c\.dragging\)\) return;/, 'renderHome holds off while a slider is held');
   assert.match(app, /\.cancel\(\)/, 'pointercancel cancels instead of sending');
+  assert.match(app, /intent\(ev\.clientX - slide\.x0, ev\.clientY - slide\.y0\)/, 'a slide must be mostly sideways');
+  assert.match(app, /addEventListener\('touchmove', \(ev\) => \{ if \(slide\?\.live && ev\.cancelable\) ev\.preventDefault\(\); \}, \{ passive: false \}\)/,
+    'a live drag keeps its touch: the browser cannot turn it into a scroll halfway');
+  assert.match(app, /SLIDERS\.get\(s\.entity_id\)\?\.echo\(levelOfState\(s\)\)/, 'state pushes confirm a released slider');
   assert.match(app, /c\?\.active && c\.shown != null\) return c\.shown/, 'tiles painted during the settle window keep the optimistic level');
   for (const k of ['ArrowRight', 'ArrowLeft', 'PageUp', 'PageDown', 'Home', 'End']) assert.match(app, new RegExp(k));
   assert.doesNotMatch(app, /await act\(id, 'turn_on', \{ brightness_pct: lvl \}\);\n\s+setTimeout/, 'the old send-on-release-only path is gone');

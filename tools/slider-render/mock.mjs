@@ -1,5 +1,9 @@
 // A fake casa for the Home tab's sliders: serves <webroot>, answers /api/v1/me, /rooms,
 // POST /api/v1/action (latency and failure are knobs) and pushes state over /api/v1/stream.
+// Knobs for Home Assistant's real timing (all off by default = an instant, exact echo):
+//   firstLatency  ms for the first action after start (HA's first command to a sleepy bulb: ~570ms)
+//   staleFor      ms during which a command is echoed with the light's OLD brightness before the new one
+//   snapshotDelay ms after the socket opens before the snapshot frame (null: no snapshot frame)
 import http from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { join, extname } from 'node:path';
@@ -17,7 +21,8 @@ const ROOMS = [
 ];
 
 export function startMock(webroot, { latency = 60 } = {}) {
-  const T = { latency, fail: false, actions: [], states: new Map(), clients: new Set(), inflight: 0, maxInflight: 0 };
+  const T = { latency, fail: false, actions: [], states: new Map(), clients: new Set(), inflight: 0, maxInflight: 0,
+    firstLatency: null, staleFor: 0, snapshotDelay: null };
   for (const [, ents] of ROOMS) for (const e of ents) T.states.set(e.entity_id, { entity_id: e.entity_id, state: e.state, attributes: { ...e.attributes } });
   const json = (res, code, body) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(body)); };
   T.push = (id, attrs = {}, state) => {
@@ -32,11 +37,16 @@ export function startMock(webroot, { latency = 60 } = {}) {
     if (p === '/api/v1/action' && req.method === 'POST') {
       const b = JSON.parse(body); const at = Date.now(); T.actions.push({ at, ...b });
       T.inflight++; T.maxInflight = Math.max(T.maxInflight, T.inflight);
-      await new Promise((r) => setTimeout(r, T.latency));
+      const lat = T.actions.length === 1 && T.firstLatency != null ? T.firstLatency : T.latency;
+      await new Promise((r) => setTimeout(r, lat));
       T.inflight--;
       if (T.fail) return json(res, 502, { ok: false });
       const pct = b.data?.brightness_pct;
-      if (pct != null) { const s = T.states.get(b.entity_id); s.state = 'on'; s.attributes.brightness = Math.round(pct * 255 / 100); T.push(b.entity_id); }
+      if (pct != null && T.staleFor) {                 // HA reports the old level first, the new one later
+        T.push(b.entity_id);
+        const want = Math.round(pct * 255 / 100);
+        setTimeout(() => T.push(b.entity_id, { brightness: want }, 'on'), T.staleFor);
+      } else if (pct != null) { const s = T.states.get(b.entity_id); s.state = 'on'; s.attributes.brightness = Math.round(pct * 255 / 100); T.push(b.entity_id); }
       return json(res, 200, { ok: true });
     }
     if (p.startsWith('/api/')) return json(res, 404, {});
@@ -46,6 +56,9 @@ export function startMock(webroot, { latency = 60 } = {}) {
     } catch { res.writeHead(404); res.end('no'); }
   });
   const wss = new WebSocketServer({ noServer: true });
-  srv.on('upgrade', (req, sock, head) => wss.handleUpgrade(req, sock, head, (ws) => { T.clients.add(ws); ws.on('close', () => T.clients.delete(ws)); }));
+  srv.on('upgrade', (req, sock, head) => wss.handleUpgrade(req, sock, head, (ws) => {
+    T.clients.add(ws); ws.on('close', () => T.clients.delete(ws));
+    if (T.snapshotDelay != null) setTimeout(() => ws.send(JSON.stringify({ type: 'snapshot', states: [...T.states.values()] })), T.snapshotDelay);
+  }));
   return new Promise((resolve) => srv.listen(0, '127.0.0.1', () => resolve(Object.assign(T, { url: `http://127.0.0.1:${srv.address().port}`, close: () => { for (const c of T.clients) c.terminate(); srv.close(); } }))));
 }

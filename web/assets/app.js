@@ -14,7 +14,7 @@ import { SPEEDS, clockOf } from './timeline-view.js?v=37';
 import { moneyCategoryHtml, moneyHtml, moneyLockedHtml } from './money-view.js?v=37';
 import { appDetailHtml, appsHtml } from './apps-view.js?v=37';
 import { detailHtml } from './thing-view.js?v=37';
-import { clampLevel, createLevelControl, levelFromX, thumbX } from './slider.js?v=37';
+import { clampLevel, createLevelControl, intent, levelFromX, levelOfState, thumbX } from './slider.js?v=37';
 import { createMoviesTab } from './movies-tab.js?v=37';
 import { createBooksTab } from './books-tab.js?v=37';
 import { createBooksPlayer } from './books-player.js?v=37';
@@ -200,8 +200,7 @@ const SLIDERS = new Map();
 function levelOf(e) {
   const c = SLIDERS.get(e.entity_id);
   if (c?.active && c.shown != null) return c.shown;
-  const b = live(e).attributes.brightness;
-  return e.dimmable && typeof b === 'number' ? Math.max(1, Math.round((b / 255) * 100)) : null;
+  return e.dimmable ? levelOfState(live(e)) : null;
 }
 
 /* Exported so tools/design/shot.mjs can photograph real tiles with real
@@ -475,9 +474,13 @@ function wire() {
    *
    * A visible horizontal slider inside the lit tile. `touch-action: pan-y` lets
    * the page scroll when you drag up and down over it while horizontal movement
-   * is ours. A touch only becomes a drag after it has moved 4px sideways (until
-   * then it may still be a tap, which jumps to that level, or the start of a
-   * scroll, which cancels and changes nothing); a mouse starts at once.
+   * is ours. A touch only becomes a drag once it has moved 4px and MORE sideways
+   * than up or down (slider.js `intent`); until then it may still be a tap, which
+   * jumps to that level, and if it goes vertical first it is a scroll and this
+   * touch changes nothing. Once it is a drag, touchmove's default is prevented so
+   * the browser cannot take the touch for a scroll halfway through (on iOS that
+   * arrived as a pointercancel after the first value had gone out). A mouse
+   * starts at once.
    */
   const trackOf = (id) => $('view-home').querySelector(`.tile[data-entity="${CSS.escape(id)}"] .lvl`);
   const ctlFor = (tile) => {
@@ -502,7 +505,9 @@ function wire() {
     SLIDERS.set(id, c);
     return c;
   };
-  // After the settle window the server's own value is what the tile shows.
+  // Once the light has reported the value (or the hold ran out) the server's own
+  // value is what the tile shows. The confirming push repaints Home by itself;
+  // this is for the hold running out with no push at all.
   const reconcile = (id) => setTimeout(() => {
     const c = SLIDERS.get(id);
     if (c?.active) return reconcile(id);
@@ -510,10 +515,12 @@ function wire() {
     const had = document.activeElement?.closest?.('.tile[data-entity]')?.dataset.entity;
     renderHome();                            // rebuilds the tile, which drops data-pct
     if (had) trackOf(had)?.focus({ preventScroll: true });
-  }, 1600);
-  const finish = async (id, c) => {
-    const r = await c.end();
-    if (!r.ok) delete trackOf(id)?.closest('.tile')?.dataset.pct;   // act() raised the banner; the thumb is already back
+  }, 400);
+  const finish = async (id, c, cancelled = false) => {
+    const r = await (cancelled ? c.cancel() : c.end());
+    // A failure: act() raised the banner and the thumb is already back on the last
+    // accepted value. No repaint here, which would wipe the banner it just raised.
+    if (!r.ok) { delete trackOf(id)?.closest('.tile')?.dataset.pct; return; }
     reconcile(id);
   };
   let slide = null;
@@ -532,22 +539,31 @@ function wire() {
     // Grabbing the thumb keeps its offset from the finger; anywhere else jumps.
     const tx = rect.left + thumbX(from, rect.width);
     const grab = Math.abs(ev.clientX - tx) <= 22 ? ev.clientX - tx : 0;
-    slide = { track, tile, c: ctlFor(tile), id: tile.dataset.entity, pid: ev.pointerId, rect, grab, from, x0: ev.clientX, live: false };
+    slide = { track, tile, c: ctlFor(tile), id: tile.dataset.entity, pid: ev.pointerId, rect, grab, from, x0: ev.clientX, y0: ev.clientY, live: false, scroll: false };
     track.setPointerCapture?.(ev.pointerId);
     if (ev.pointerType === 'mouse') { ev.preventDefault(); begin(slide, ev); }
   });
   $('view-home').addEventListener('pointermove', (ev) => {
     if (!slide || ev.pointerId !== slide.pid) return;
-    if (!slide.live) { if (Math.abs(ev.clientX - slide.x0) < 4) return; begin(slide, ev); return; }
+    if (slide.scroll) return;
+    if (!slide.live) {
+      const k = intent(ev.clientX - slide.x0, ev.clientY - slide.y0);
+      if (k === 'scroll') slide.scroll = true;      // the page's; this touch sends nothing, not even a tap
+      if (k === 'slide') begin(slide, ev);
+      return;
+    }
     slide.c.move(levelFromX(ev.clientX, slide.rect, { grab: slide.grab }));
   });
+  // Non-passive on purpose: preventDefault is what stops a scroll starting mid-drag.
+  $('view-home').addEventListener('touchmove', (ev) => { if (slide?.live && ev.cancelable) ev.preventDefault(); }, { passive: false });
   const up = (ev) => {
     if (!slide || ev.pointerId !== slide.pid) return;
     const s = slide; slide = null;
     s.tile.dataset.dragged = '1';              // the click that follows is not a tap on the tile
     setTimeout(() => { s.tile.dataset.dragged = '0'; }, 120);
-    if (ev.type === 'pointercancel') {         // a scroll took the touch: change nothing
-      if (s.live) { s.c.cancel(); reconcile(s.id); }
+    if (s.scroll) return;                      // it was a scroll: nothing was sent, nothing changes
+    if (ev.type === 'pointercancel') {         // the browser took the touch: send nothing more
+      if (s.live) finish(s.id, s.c, true);     // ...but show what was already sent, not the start
       return;
     }
     if (!s.live) { s.grab = 0; begin(s, ev); }     // a tap: jump to that level
@@ -650,6 +666,8 @@ function openStream() {
     const m = JSON.parse(ev.data);
     if (m.type === 'snapshot') for (const s of m.states) S.states.set(s.entity_id, s);
     else if (m.type === 'state') S.states.set(m.state.entity_id, m.state);
+    // A slider let go of holds its value until the light reports it (slider.js `echo`).
+    for (const s of m.type === 'snapshot' ? m.states : m.type === 'state' ? [m.state] : []) SLIDERS.get(s.entity_id)?.echo(levelOfState(s));
     // A thing's page is built server-side from its whole machine — the dock,
     // the consumables, the current room — so a change to it is a re-read, not
     // a repaint. Debounced, because a vacuum setting off fires several.
