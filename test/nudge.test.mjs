@@ -341,8 +341,14 @@ test('the browser is wired to it, and the timer is still the floor', () => {
    * interval has to still be there — a client whose socket is down, or that
    * missed a frame, converges on that and nothing else.
    */
-  assert.match(map, /setInterval\(\(\) => \{ if \(visible\(\)\) load\(\); else paint\(\); \}, 20_000\)/,
-    'the 20-second floor is gone, so a missed frame is now a stuck dot');
+  assert.match(map, /if \(visible\(\)\) await load\(\); else paint\(\);/,
+    'the poll no longer reloads, so a missed frame is now a stuck dot');
+  /* The floor is twenty seconds while nobody is moving and five while
+     somebody is (docs/live-tracking.md): a missed push mid-drive costs one
+     short tick. */
+  assert.match(map, /export const POLL_MS = 20_000;/, 'the 20-second floor is gone');
+  assert.match(map, /export const POLL_MOVING_MS = 5_000;/, 'the moving floor is gone');
+  assert.match(map, /anyMoving\(\) \? POLL_MOVING_MS : POLL_MS/, 'the poll does not pick its floor');
 });
 
 test('the rejected fix stayed rejected: member still cannot read a tracker', () => {
