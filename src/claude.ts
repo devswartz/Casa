@@ -213,6 +213,8 @@ export function pushClip(v: unknown, n = PUSH_BODY_MAX): string {
 }
 /** Worker states that are still running, and those that hold work for a merge. */
 export const TEAM_ACTIVE = ['working', 'asking'] as const;
+/** Team states that mean "not finished": a session that is lost/errored while in one becomes `lost`. */
+export const TEAM_UNFINISHED: readonly string[] = ['working', 'asking', 'waiting'];
 export const DEFAULT_MODELS = { light: 'haiku', standard: 'sonnet', heavy: 'opus' } as const;
 export interface ProjectSettings {
   runner: string; project: string; manager_default: boolean; ask_deploy: boolean; models: { light: string; standard: string; heavy: string };
@@ -654,16 +656,17 @@ export function teamView(hub: Pick<ClaudeHub, 'store' | 'use'>, row: SessionRow,
 
 /** "3 working · 1 waiting on manager · 2 done": counts the list card shows. */
 export function teamSummary(members: (Pick<SessionRow, 'team_state' | 'team_wait'> & { status?: string })[]) {
-  const c = { working: 0, waiting: 0, done: 0, stopped: 0, failed: 0 };
+  const c = { working: 0, waiting: 0, done: 0, stopped: 0, failed: 0, lost: 0 };
   for (const m of members) {
     // A reported "working" is not trusted over a session that has ended (lost/error): never counted as running.
     const dead = m.status === 'lost' || m.status === 'error';
-    if (dead && (m.team_state === 'working' || m.team_state === 'asking')) { c.failed += 1; continue; }
+    if (dead && (m.team_state === 'working' || m.team_state === 'asking')) { c.lost += 1; continue; }
     const st = String(m.team_state ?? '');
     if (m.team_wait > 0 || st === 'asking') c.waiting += 1;
     else if (st === 'working') c.working += 1;
     else if (st === 'done' || st === 'merged') c.done += 1;
-    else if (st === 'failed' || st === 'blocked' || st === 'lost') c.failed += 1;
+    else if (st === 'failed' || st === 'blocked') c.failed += 1;
+    else if (st === 'lost') c.lost += 1;   // its session ended: stopped, not a failure
     else if (st === 'stopped') c.stopped += 1;
   }
   return c;
@@ -896,6 +899,20 @@ export class ClaudeHub {
     this.handoff = new Handoffs(this, deps.handoff ?? {});
     this.queueTimer = setInterval(() => this.tickQueue(), deps.queueTickMs ?? QUEUE_TICK_MS);
     this.queueTimer.unref?.();
+    this.backfillLostWorkers();
+  }
+
+  /**
+   * One-time repair, idempotent (runs at startup and on every runner hello):
+   * a worker whose session is lost/errored but whose team_state still says it
+   * is working/asking/waiting becomes `lost`, so it neither blocks "team
+   * finished" nor counts as live. Finished states are never touched.
+   */
+  backfillLostWorkers(): number {
+    const r = this.store.db.prepare(`UPDATE claude_sessions SET team_state = 'lost', team_wait = 0
+      WHERE parent_id IS NOT NULL AND status IN ('lost', 'error') AND team_state IN (${TEAM_UNFINISHED.map(() => '?').join(', ')})`).run(...TEAM_UNFINISHED);
+    if (r.changes) this.deps.log(`claude: ${r.changes} worker(s) on lost sessions marked team_state=lost`);
+    return Number(r.changes);
   }
 
   private readonly queueTimer: NodeJS.Timeout;
@@ -1582,6 +1599,7 @@ export class ClaudeHub {
    * badge says so — and its pending approvals are closed out as expired.
    */
   reconcile(runnerId: string, live: NonNullable<RunnerHello['live']>): void {
+    this.backfillLostWorkers();
     const liveIds = new Map(live.map((l) => [l.sid, l]));
     for (const row of this.store.list(1000).filter((r) => r.runner === runnerId && LIVE.includes(r.status))) {
       const l = liveIds.get(row.id);
@@ -1628,6 +1646,12 @@ export class ClaudeHub {
       patch.status = String(e.status) as Status;
       patch.detail = (e.detail as string) ?? null;
       if (e.status === 'error' || e.status === 'lost') notify = 'error';
+      // A worker whose session is gone is not "working": its team state follows (finished states are left alone).
+      if (row.parent_id) {
+        if ((e.status === 'error' || e.status === 'lost') && TEAM_UNFINISHED.includes(String(row.team_state))) { patch.team_state = 'lost'; patch.team_wait = 0; }
+        // It came back (resumed): working again until its own team report says otherwise.
+        else if (row.team_state === 'lost' && ['starting', 'running', 'waiting'].includes(String(e.status))) patch.team_state = 'working';
+      }
     } else if (k === 'fault') {
       patch.status = 'fault';
       patch.fault = `${e.code}: ${e.detail}`;

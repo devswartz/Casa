@@ -20,7 +20,7 @@ test('hue: stable per name, in range, differs between projects', () => {
 
 test('project row: tile letter, name, one activity line, one crew segment per worker coloured by state', () => {
   const members = [w('w1', 'working'), w('w2', 'working'), w('w3', 'merged'), w('w4', 'done'), w('w5', 'failed'), w('w6', 'stopped')];
-  const html = projectRowHtml({ manager: mgr, members }, { where: 'Work PC' });
+  const html = projectRowHtml({ manager: mgr, members }, { where: 'Work PC', now: NOW });
   assert.match(html, /data-sid="m1"/);
   assert.match(html, /class="ptile"[^>]*>N</);
   assert.match(html, new RegExp(`--h:${hueOf('Notivelo')}`));
@@ -54,7 +54,7 @@ test('project row: no workers draws no crew bar, and text is escaped', () => {
 
 test('toneOf maps every state to one of the five tones', () => {
   const t = (s) => toneOf({ team_state: s });
-  assert.deepEqual(['working', 'done', 'merged', 'failed', 'blocked', 'lost', 'stopped', 'rotated'].map(t), ['run', 'ok', 'ok', 'bad', 'bad', 'bad', 'idle', 'idle']);
+  assert.deepEqual(['working', 'done', 'merged', 'failed', 'blocked', 'lost', 'stopped', 'rotated'].map(t), ['run', 'ok', 'ok', 'bad', 'bad', 'idle', 'idle', 'idle']);
   assert.equal(toneOf({ waiting: 1, state: 'working' }), 'wait');
 });
 
@@ -234,13 +234,40 @@ test('stale workers: a reported "working" on a lost session or an offline runner
   assert.equal(stateOf(w('w3', 'working', { status: 'running', runner_offline: true })), 'offline');
   assert.equal(stateOf(w('w4', 'working', { status: 'running' })), 'working');
   assert.equal(summarize([lost, merged]).working, 0);
-  const row = projectRowHtml({ manager: m, members: [lost, merged] }, { machine: 'Work PC' });
+  const row = projectRowHtml({ manager: m, members: [lost, merged] }, { machine: 'Work PC', now: NOW });
   assert.doesNotMatch(row, /running/);
-  assert.match(row, /Idle · 1 worker lost, session ended/);
+  assert.match(row, /Idle · 1 worker stopped \(session ended\)/);
   const off = [w('w5', 'working', { status: 'running', runner_offline: true }), w('w6', 'working', { status: 'running', runner_offline: true })];
-  const row2 = projectRowHtml({ manager: { ...m, runner_offline: true }, members: off }, { machine: 'Work PC' });
-  assert.match(row2, /Idle · Work PC offline, 2 workers not running/);
+  const row2 = projectRowHtml({ manager: { ...m, runner_offline: true }, members: off }, { machine: 'Work PC', now: NOW });
+  assert.match(row2, /Idle · Work PC offline, 2 workers stopped/);
   assert.doesNotMatch(row2, /workers running|Working/);
   assert.equal(idleCrewLine(m, off), null);
   assert.equal(staleCrewLine(m, [w('w4', 'working')]), null);
+});
+
+test('lost and offline workers read as calm "stopped", never failed or red; real failures still do', async () => {
+  const { summarize, summaryLine, activityLine, currentCrew, STALE_CREW_MS, FAILED_CREW_MS } = await import('../web/assets/team-view.js');
+  const m = { id: 'm1', title: 'PE', project: 'PE', role: 'manager', status: 'idle', runner: 'workpc', seen_at: NOW - 3_600_000 };
+  const lost = [w('w1', 'working', { status: 'lost' }), w('w2', 'asking', { status: 'error' })];
+  const c = summarize(lost);
+  assert.equal(c.failed, 0);
+  assert.equal(c.lost, 2);
+  assert.equal(summaryLine(c), '2 stopped (session ended)');
+  const off = [w('w3', 'working', { status: 'running', runner_offline: true })];
+  assert.equal(summaryLine(summarize(off)), '1 stopped (runner offline)');
+  const [line, tone] = activityLine(m, lost, 'Work PC');
+  assert.equal(tone, 'warn');
+  assert.doesNotMatch(line, /fail|fault/i);
+  const row = projectRowHtml({ manager: m, members: lost }, { now: NOW });
+  assert.doesNotMatch(row, /Fault|failed|prow bad/);
+  assert.equal(activityLine(m, [w('w5', 'failed')])[1], 'bad', 'a reported failure is still red');
+  // Ages out by itself: a lost worker is current for STALE_CREW_MS, a failed one for FAILED_CREW_MS.
+  const old = (st, o) => w('w9', st, { last_activity: NOW - STALE_CREW_MS - 1000, ...o });
+  assert.equal(currentCrew([old('working', { status: 'lost' })], NOW - 1e9, NOW).length, 0);
+  assert.equal(currentCrew([w('w1', 'working', { status: 'lost' })], NOW - 1e9, NOW).length, 1);
+  assert.equal(currentCrew([w('w8', 'failed', { last_activity: NOW - FAILED_CREW_MS - 1000 })], NOW - 1e9, NOW).length, 0);
+  assert.equal(currentCrew([w('w8', 'failed')], NOW - 1e9, NOW).length, 1);
+  // The runner coming back clears it at once.
+  assert.equal(currentCrew([w('w3', 'working', { status: 'running' })], NOW - 1e9, NOW).length, 1);
+  assert.equal(activityLine(m, [w('w3', 'working', { status: 'running' })])[1], 'run');
 });

@@ -195,7 +195,7 @@ test('a WORKER never reaches the phone: no pending approval, no push, not answer
   // Its question to the manager: counted, shown, never pushed.
   await r.acked(r.ev(W1, { k: 'wask', qid: 'q1', tool: 'AskUserQuestion', text: 'Which colour?' }));
   assert.equal(store.get(W1).team_wait, 1);
-  assert.deepEqual(teamSummary(store.team(mgr.id)), { working: 0, waiting: 1, done: 0, stopped: 0, failed: 0 });
+  assert.deepEqual(teamSummary(store.team(mgr.id)), { working: 0, waiting: 1, done: 0, stopped: 0, failed: 0, lost: 0 });
   await r.acked(r.ev(W1, { k: 'wanswer', qid: 'q1', text: 'Blue', by: 'manager' }));
   assert.equal(store.get(W1).team_wait, 0);
   // It errors, finishes, faults: nothing is pushed.
@@ -229,7 +229,7 @@ test('pushes: a manager mid-batch is quiet; the batch end pushes once; its own q
   await r.acked(r.ev(mgr.id, { k: 'turn', subtype: 'success', usage: {} }));
   await until(() => push.sent.length === 2);
   assert.equal(push.sent[1].aps.alert.title, 'Your team finished');
-  assert.deepEqual(teamSummary(store.team(mgr.id)), { working: 0, waiting: 0, done: 2, stopped: 0, failed: 0 });
+  assert.deepEqual(teamSummary(store.team(mgr.id)), { working: 0, waiting: 0, done: 2, stopped: 0, failed: 0, lost: 0 });
   assert.equal(JSON.parse(store.get(W1).report).summary, 'ok');
   r.ws.close(); close();
 });
@@ -286,7 +286,7 @@ test('teamView: the tree with model, reason, scope, branch, report and a meter d
   assert.equal(b.cache, 'cold');
   assert.ok(a.ctx > 50_000 && b.ctx > 120_000);
   assert.ok(v.totals.weighted > 0);
-  assert.deepEqual(v.summary, { working: 1, waiting: 0, done: 1, stopped: 0, failed: 0 });
+  assert.deepEqual(v.summary, { working: 1, waiting: 0, done: 1, stopped: 0, failed: 0, lost: 0 });
   const u = teamUsage(hub, 7, now);
   assert.deepEqual(u.map((g) => g.model).sort(), ['haiku', 'opus']);
   assert.deepEqual(u.find((g) => g.model === 'haiku').reasons, ['search']);
@@ -361,5 +361,36 @@ test('push for a manager names the project, not the seed prompt', async () => {
 });
 
 test('teamSummary never counts a working worker on a lost session as running', () => {
-  assert.deepEqual(teamSummary([{ team_state: 'working', team_wait: 0, status: 'lost' }, { team_state: 'working', team_wait: 0, status: 'running' }]), { working: 1, waiting: 0, done: 0, stopped: 0, failed: 1 });
+  assert.deepEqual(teamSummary([{ team_state: 'working', team_wait: 0, status: 'lost' }, { team_state: 'working', team_wait: 0, status: 'running' }]), { working: 1, waiting: 0, done: 0, stopped: 0, failed: 0, lost: 1 });
+});
+
+// ------------------------------------------------------------ lost workers ---
+
+test('a worker whose session is lost or errored gets team_state lost; finished states are left alone; resume restores it', async () => {
+  const { hub, store, r, mgr, close } = await withManager();
+  await r.acked(spawn(r, W1, { parent: mgr.id }));
+  await r.acked(spawn(r, W2, { parent: mgr.id }));
+  store.update(W2, { team_state: 'merged' });
+  hub.ingest(store.get(W1), null, Date.now(), { k: 'status', status: 'lost', detail: 'gone' });
+  hub.ingest(store.get(W2), null, Date.now(), { k: 'status', status: 'lost', detail: 'gone' });
+  assert.equal(store.get(W1).team_state, 'lost');
+  assert.equal(store.get(W2).team_state, 'merged', 'a finished worker is not rewritten');
+  // Resume: a running status brings it back to working.
+  hub.ingest(store.get(W1), null, Date.now(), { k: 'status', status: 'running' });
+  assert.equal(store.get(W1).team_state, 'working');
+  hub.ingest(store.get(W1), null, Date.now(), { k: 'status', status: 'error', detail: 'x' });
+  assert.equal(store.get(W1).team_state, 'lost');
+  r.ws.close(); close();
+});
+
+test('backfill: existing lost workers with a stale team_state are corrected once, idempotently', async () => {
+  const { hub, store, r, mgr, close } = await withManager();
+  await r.acked(spawn(r, W1, { parent: mgr.id }));
+  await r.acked(spawn(r, W2, { parent: mgr.id }));
+  store.update(W1, { status: 'lost', team_state: 'asking', team_wait: 2 });
+  store.update(W2, { status: 'lost', team_state: 'done' });
+  assert.equal(hub.backfillLostWorkers(), 1);
+  assert.deepEqual([store.get(W1).team_state, store.get(W1).team_wait, store.get(W2).team_state], ['lost', 0, 'done']);
+  assert.equal(hub.backfillLostWorkers(), 0);
+  r.ws.close(); close();
 });

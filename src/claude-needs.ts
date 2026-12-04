@@ -146,7 +146,8 @@ export function needsView(db: Database.Database, now = Date.now()): Need[] {
       const members = teamQ.all(row.id) as Pick<SessionRow, 'team_state' | 'team_wait'>[];
       if (!members.length || members.some((m) => (TEAM_ACTIVE as readonly string[]).includes(String(m.team_state)))) continue;
       const c = teamSummary(members);
-      const bits = [c.done ? `${c.done} done` : '', c.failed ? `${c.failed} failed` : '', c.stopped ? `${c.stopped} stopped` : ''].filter(Boolean);
+      const lost = c.lost;
+      const bits = [c.done ? `${c.done} done` : '', lost ? `${lost} stopped (session ended)` : '', c.failed ? `${c.failed} failed` : '', c.stopped ? `${c.stopped} stopped` : ''].filter(Boolean);
       out.push({
         id: `team:${row.id}`, kind: 'team', sid: row.id, runner: row.runner, machine: row.machine, project: row.project, title: row.title,
         at: row.last_activity, headline: 'Team finished',

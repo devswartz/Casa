@@ -91,6 +91,9 @@
 .pdot.wait{background:hsl(38 95% 60%);box-shadow:0 0 0 3px hsl(38 95% 60% / .22)}
 .pdot.ok{background:hsl(152 55% 52%)}
 .pdot.bad{background:hsl(6 85% 60%)}
+.pdot.warn{background:hsl(38 80% 58%)}
+.prow.warn .pst{color:hsl(38 70% 70%)}
+.pln em.warn{color:hsl(38 80% 68%)}
 .prow.wait .pst{color:hsl(38 95% 68%)}
 .prow.bad .pst{color:hsl(6 90% 72%)}
 .pln{grid-column:2 / span 2;margin-top:2px;font-size:13px;color:var(--mute);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}

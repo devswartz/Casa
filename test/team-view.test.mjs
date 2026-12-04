@@ -62,7 +62,7 @@ const TEAM = {
     { id: 'w-2', parent: 'w-1', depth: 2, role: 'worker', title: 'Endpoint tests', state: 'asking', waiting: 1, model: 'haiku', model_reason: 'mechanical', scope: ['api/tests'], branch: 'casa/w-2-tests', ctx: 30_000, cache: 'cold', weighted: 20, created_at: 2, report: null },
     { id: 'w-3', parent: 'm-1', depth: 1, role: 'deploy', title: 'Deploy', state: 'done', waiting: 0, model: 'haiku', scope: [''], branch: null, ctx: null, cache: null, weighted: null, report: { status: 'done', summary: 'Deployed and verified' }, created_at: 3 },
   ],
-  summary: { working: 1, waiting: 1, done: 1, stopped: 0, failed: 0 },
+  summary: { working: 1, waiting: 1, done: 1, stopped: 0, failed: 0, lost: 0 },
   totals: { weighted: 100, members: 3 },
 };
 

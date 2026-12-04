@@ -25,7 +25,7 @@ const modeLabel = (m) => (MODES.find(([k]) => k === m) || [m, m])[1];
 const STATUS = {
   starting: ['Starting', 'run'], running: ['Running', 'run'], waiting: ['Waiting for you', 'wait'],
   idle: ['Ready', 'ok'], done: ['Done', 'ok'], error: ['Error', 'bad'], fault: ['Stopped: billing guard', 'bad'],
-  lost: ['Lost', 'bad'],
+  lost: ['Session ended', 'idle'],
 };
 export function badge(status, online = true) {
   const [label, cls] = STATUS[status] || [status, 'idle'];
@@ -358,7 +358,7 @@ function stepsHtml(run, log, now) {
       if (res?.error) bad = true;
       if (!res && !log.stale.has(e.id)) live = e;
     }
-    if ((e.k === 'turn' && e.subtype !== 'success') || (e.k === 'note' && e.level === 'error') || (e.k === 'team' && ['failed', 'blocked', 'lost'].includes(e.state))) bad = true;
+    if ((e.k === 'turn' && e.subtype !== 'success') || (e.k === 'note' && e.level === 'error') || (e.k === 'team' && ['failed', 'blocked'].includes(e.state))) bad = true;
   }
   const bits = [steps ? `${steps} step${steps === 1 ? '' : 's'}` : `${cards.length} event${cards.length === 1 ? '' : 's'}`];
   if (started) bits.push(`started ${started} worker${started === 1 ? '' : 's'}`);
@@ -649,7 +649,11 @@ export const HOME_TERMINALS = 3;
 export function homeVerdict(ov) {
   const runners = ov?.runners || [];
   const sessions = ov?.sessions || [];
-  const faulted = runners.filter((r) => r.fault).length + sessions.filter((s) => s.status === 'fault' && !s.parent_id).length;
+  // A session fault shows only while it is still true: not once the session is archived, handed over, or
+  // replaced by a newer healthy session of the same project (a billing-guard fault is final for its session).
+  const live = sessions.filter((s) => !s.parent_id && !s.archived && !s.rotated_to);
+  const superseded = (s) => live.some((o) => o !== s && o.status !== 'fault' && o.runner === s.runner && o.project === s.project && o.role === s.role && (o.created_at ?? 0) > (s.created_at ?? 0));
+  const faulted = runners.filter((r) => r.fault).length + live.filter((s) => s.status === 'fault' && !superseded(s)).length;
   const offline = runners.filter((r) => !r.online);
   if (faulted) return ['bad', `${faulted} billing-guard fault${faulted === 1 ? '' : 's'}`];
   if (!runners.length) return ['bad', 'No runners configured'];
@@ -952,7 +956,7 @@ export const handoffable = (s) => !!s && !s.parent_id && !s.moved_to && s.kind !
 export const archivable = (s) => !!s && !s.parent_id && !s.archived && s.kind !== 'handoff_writer';
 
 /** The header's status word. Running is "Working": it is what Devon sees it doing. */
-const HEAD_WORD = { starting: 'Starting', running: 'Working', waiting: 'Needs you', idle: 'Ready', done: 'Done', error: 'Error', fault: 'Stopped', lost: 'Lost' };
+const HEAD_WORD = { starting: 'Starting', running: 'Working', waiting: 'Needs you', idle: 'Ready', done: 'Done', error: 'Error', fault: 'Stopped', lost: 'Session ended' };
 
 /** A slim header: back, the title, one status line, and ⋯ (model, mode, context, Hand off, Archive: session-sheet.js). */
 export function sessionHeadHtml(s, ov, online) {

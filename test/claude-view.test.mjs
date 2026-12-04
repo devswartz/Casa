@@ -406,3 +406,13 @@ test('"See older" toggles: every UI flag the click handler flips is handed to li
   for (const k of ['edit', 'older']) assert.match(ui, new RegExp(`\\b${k}: CL\\.ui\\.${k}\\b`), `claudeListUi drops ${k}`);
   assert.match(app, /ui: \{ edit: false, older: false \}/);
 });
+
+test('homeVerdict: a session fault clears once the session is archived, handed over or superseded by a healthy one', () => {
+  const f = { id: 'a', status: 'fault', role: 'manager', runner: 'ct105', project: 'p', created_at: 1 };
+  const R = { id: 'ct105', online: true };
+  assert.deepEqual(homeVerdict({ runners: [R], sessions: [f] }), ['bad', '1 billing-guard fault']);
+  assert.equal(homeVerdict({ runners: [R], sessions: [{ ...f, archived: 1 }] }), null);
+  assert.equal(homeVerdict({ runners: [R], sessions: [{ ...f, rotated_to: 'x' }] }), null);
+  assert.equal(homeVerdict({ runners: [R], sessions: [f, { ...f, id: 'b', status: 'idle', created_at: 2 }] }), null);
+  assert.deepEqual(homeVerdict({ runners: [R], sessions: [f, { ...f, id: 'b', status: 'idle', created_at: 0 }] }), ['bad', '1 billing-guard fault']);
+});

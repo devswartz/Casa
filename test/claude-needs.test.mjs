@@ -164,3 +164,18 @@ test('migration: an old claude_sessions gains seen_at and keeps its rows', () =>
   assert.ok(s.db.prepare('PRAGMA table_info(claude_sessions)').all().some((c) => c.name === 'seen_at'));
   new ClaudeStore(dir); // reopening is a no-op
 });
+
+test('a lost worker does not block "Team finished" and the reason is visible', async () => {
+  const h = await setup();
+  const m = await mgr(h);
+  await h.spawn(W1, m.id, m.id);
+  await h.ev(W1, { k: 'team', state: 'working' });
+  await h.ev(m.id, { k: 'status', status: 'idle' });
+  assert.deepEqual(h.hub.overview().needs, [], 'a worker still runs');
+  await h.ev(W1, { k: 'status', status: 'lost', detail: 'the runner restarted while this was running' });
+  await h.ev(m.id, { k: 'status', status: 'idle' });
+  const needs = h.hub.overview().needs;
+  assert.equal(needs.length, 1);
+  assert.equal(needs[0].kind, 'team');
+  assert.equal(needs[0].body, '1 worker: 1 stopped (session ended)');
+});
