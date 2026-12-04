@@ -101,7 +101,16 @@ RUN V=$(find web/assets web/sw.js web/offline.html -type f \( -name '*.js' -o -n
  && echo "legal.css stamped on both Apple-facing pages" \
  && grep -q "sw.js?v=$V" web/assets/shell.js \
  && grep -q "desktop.css?v=$V" web/index.html \
- && echo "service worker and desktop stylesheet stamped"
+ && echo "service worker and desktop stylesheet stamped" \
+ && echo "$V" > web/asset-version
+# `web/asset-version` tells src/static.ts which `?v=` is THIS build's: those
+# URLs are served `immutable` (a year, no revalidation), every other one keeps
+# `no-cache`. A dev checkout has no such file, so nothing there is immutable.
+# The server also lists app.js's whole static import graph as modulepreload
+# hints in index.html, read from these stamped files. Fail the build if that
+# list is empty or names a URL that is not this build's (each would be a
+# second download of the module in the browser).
+RUN node --input-type=module -e "const s = await import('./dist/static.js'); const sh = await s.appShell('web'); const bad = sh.preload.filter((u) => !u.endsWith('?v=$(cat web/asset-version)')); if (sh.preload.length < 10 || bad.length) { console.error('modulepreload list wrong:', sh.preload.length, bad); process.exit(1); } console.log('modulepreload: ' + sh.preload.length + ' modules at ?v=' + await s.assetVersion('web'));"
 # The commit this image was built from and the ones before it, newest first,
 # for the Machines section's "N commits behind" (src/build-info.ts explains
 # why the image and not a checkout). scripts/deploy.sh passes both; a build
