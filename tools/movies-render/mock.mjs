@@ -2,6 +2,7 @@
 // docs/movies-tv-api.md with canned data. Posters are generated SVGs. Video is
 // whatever files `media` points at (a short WebM and an HLS folder from ffmpeg).
 import http from 'node:http';
+import http2 from 'node:http2';
 import { readFile } from 'node:fs/promises';
 import { join, extname } from 'node:path';
 
@@ -40,7 +41,9 @@ const dt = (i) => ({ type: DNAMES[i][0], tmdb_id: String(900 + i), title: DNAMES
 const poster = (label, hue) => `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 300"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="hsl(${hue} 55% 38%)"/><stop offset="1" stop-color="hsl(${(hue + 50) % 360} 60% 14%)"/></linearGradient></defs><rect width="200" height="300" fill="url(#g)"/><text x="100" y="150" fill="#fff" font-family="sans-serif" font-size="19" font-weight="700" text-anchor="middle">${label.replace(/&/g, '&amp;')}</text></svg>`;
 const MIME = { '.js': 'text/javascript', '.css': 'text/css', '.html': 'text/html', '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.json': 'application/json', '.webmanifest': 'application/json', '.webm': 'video/webm', '.m3u8': 'application/vnd.apple.mpegurl', '.m4s': 'video/iso.segment', '.mp4': 'video/mp4' };
 
-export function startMock(webroot, { media = '/tmp/mv-media', surfaces = ['media', 'apps'], extra = null } = {}) {
+// `tls: { key, cert }` serves HTTPS with HTTP/2 (HTTP/1.1 still allowed), the
+// way Cloudflare serves production; tools/map-engine/perf.mjs --h2 uses it.
+export function startMock(webroot, { media = '/tmp/mv-media', surfaces = ['media', 'apps'], extra = null, tls = null } = {}) {
   const T = { reports: [], plays: [], requests: [], fail: {}, resume: { [hex(1)]: 6 }, state: {},
     // Play on TV: tv.enabled, tv.steps (job steps in order, one per poll; last decides), tv.session (GET /tv's session)
     tv: { enabled: true, steps: ['preparing', 'tv_on', 'starting_jellyfin', 'sending', 'playing'], session: null, jobs: {}, posts: [] } };
@@ -62,7 +65,7 @@ export function startMock(webroot, { media = '/tmp/mv-media', surfaces = ['media
     return { id, user: 'devon', item_id: hex(1), item_name: j.item_name, state: failed ? 'failed' : done ? 'done' : 'running', step: failed ? 'failed' : step,
       message: failed ? FAIL[step] : MSG[step], error: failed ? { code: step, reason: FAIL[step] } : null, warnings: [], queued: 0, start_sec: 6, created: 0, updated: 0 };
   };
-  const srv = http.createServer(async (req, res) => {
+  const handler = async (req, res) => {
     const u = new URL(req.url, 'http://x'); const p = u.pathname;
     const chunks = []; for await (const c of req) chunks.push(c);
     const raw = Buffer.concat(chunks); const body = raw.toString('utf8');
@@ -139,6 +142,7 @@ export function startMock(webroot, { media = '/tmp/mv-media', surfaces = ['media
     if (p.startsWith('/api/')) return json(res, 200, {});
     try { const f = p === '/' ? 'index.html' : p.slice(1); const d = await readFile(join(webroot, f)); res.writeHead(200, { 'content-type': MIME[extname(f)] || 'application/octet-stream', 'cache-control': 'no-store' }); res.end(d); }
     catch { res.writeHead(404); res.end(); }
-  });
-  return new Promise((resolve) => srv.listen(0, '127.0.0.1', () => { T.url = `http://127.0.0.1:${srv.address().port}`; T.close = () => srv.close(); resolve(T); }));
+  };
+  const srv = tls ? http2.createSecureServer({ ...tls, allowHTTP1: true }, handler) : http.createServer(handler);
+  return new Promise((resolve) => srv.listen(0, '127.0.0.1', () => { T.url = `${tls ? 'https' : 'http'}://127.0.0.1:${srv.address().port}`; T.close = () => srv.close(); resolve(T); }));
 }

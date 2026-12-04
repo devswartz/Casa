@@ -6,10 +6,15 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { startMock } from '../movies-render/mock.mjs';
 
-export async function startEngineMock() {
+export async function startEngineMock({ tls = null } = {}) {
   const dataDir = mkdtempSync(join(tmpdir(), 'casa-tiles-'));
   process.env.CASA_DATA = dataDir;
   const tiles = await import('../../dist/tiles.js');
+  /* web/ is served by the REAL src/static.ts (dist/static.js), so its cache
+     headers, ETags, compression and modulepreload hints are what is measured,
+     not the base mock's no-store file reader. */
+  const { serveStatic } = await import('../../dist/static.js');
+  const webRoot = new URL('../../web', import.meta.url).pathname;
 
   // Real household-ish geometry: the Quad Cities.
   const NOW = Date.now();
@@ -23,7 +28,7 @@ export async function startEngineMock() {
     person('vida', 'Vida Swartz', { lat: LAT - 0.02, lon: LON - 0.035, distance_m: 3600 }),
   ];
 
-  const T = await startMock('web', { surfaces: ['people'], extra: async ({ req, res, p, json }) => {
+  const T = await startMock('web', { tls, surfaces: ['people'], extra: async ({ req, res, p, json }) => {
     if (p === '/api/v1/people') { json(res, 200, { people, asof_ms: NOW, stale_sec: 2700, refused: null }); return true; }
     if (p === '/api/v1/places') { json(res, 200, { places: [home] }); return true; }
     if (/^\/api\/v1\/people\/[a-z]+\/timeline/.test(p)) { json(res, 200, { visits: [], track: [], truncated: false }); return true; }
@@ -39,6 +44,7 @@ export async function startEngineMock() {
       if (tiles.notModified && tiles.notModified(req.headers['if-none-match'], h.etag)) { res.writeHead(304, h); res.end(); return true; }
       res.writeHead(200, h); res.end(tile.body); return true;
     }
+    if (!p.startsWith('/api/')) { await staticVia(serveStatic, req, res, webRoot); return true; }
     return false;
   } });
   T.dataDir = dataDir;
@@ -46,4 +52,20 @@ export async function startEngineMock() {
   T.clearTiles = () => rmSync(join(dataDir, 'tiles'), { recursive: true, force: true });
   T.cleanup = () => { T.close?.(); rmSync(dataDir, { recursive: true, force: true }); };
   return T;
+}
+
+/* A Fastify-reply-shaped adapter over a bare http.ServerResponse, enough for
+   serveStatic: code(), header(), send(Buffer | string | stream | object). */
+async function staticVia(serveStatic, req, res, root) {
+  const h = {}; let code = 200;
+  const reply = {
+    code(c) { code = c; return reply; },
+    header(k, v) { h[k.toLowerCase()] = v; return reply; },
+    send(b) {
+      if (b && typeof b.pipe === 'function') { res.writeHead(code, h); b.pipe(res); return reply; }
+      if (b != null && !Buffer.isBuffer(b) && typeof b !== 'string') { b = JSON.stringify(b); h['content-type'] ??= 'application/json'; }
+      res.writeHead(code, h); res.end(req.method === 'HEAD' ? undefined : b); return reply;
+    },
+  };
+  await serveStatic(req, reply, root);
 }
