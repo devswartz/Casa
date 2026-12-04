@@ -170,3 +170,5 @@ html{scrollbar-color:rgba(255,255,255,.22) transparent}
 :focus-visible{outline:2px solid hsl(205 100% 72%)!important;outline-offset:2px!important}
 .tile:focus-visible,.hc:focus-visible,.pcard:focus-visible,.acard:focus-visible,
 .cam:focus-visible{outline-offset:-2px!important}
+/* The More sheet rides above the rail beside the dock column. */
+.map-more{right:calc(var(--dockw) + 12px);bottom:calc(14px + 95px + 8px)}
