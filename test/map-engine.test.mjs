@@ -129,15 +129,15 @@ test('static assets carry an ETag and answer a matching revalidation with 304', 
   mkdirSync(join(root, 'assets'));
   writeFileSync(join(root, 'assets', 'a.js'), 'export const a = 1;');
   const r1 = fakeReply();
-  await serveStatic({ url: '/assets/a.js?v=44', method: 'GET', headers: {} }, r1, root);
+  await serveStatic({ url: '/assets/a.js?v=46', method: 'GET', headers: {} }, r1, root);
   assert.equal(r1.code_, 200);
   assert.equal(r1.h['cache-control'], 'no-cache', 'freshness rule unchanged');
   assert.match(r1.h.etag, /^W\/"[0-9a-z]+-[0-9a-z]+"$/);
   const r2 = fakeReply();
-  await serveStatic({ url: '/assets/a.js?v=44', method: 'GET', headers: { 'if-none-match': r1.h.etag } }, r2, root);
+  await serveStatic({ url: '/assets/a.js?v=46', method: 'GET', headers: { 'if-none-match': r1.h.etag } }, r2, root);
   assert.equal(r2.code_, 304);
   writeFileSync(join(root, 'assets', 'a.js'), 'export const a = 22;');
   const r3 = fakeReply();
-  await serveStatic({ url: '/assets/a.js?v=44', method: 'GET', headers: { 'if-none-match': r1.h.etag } }, r3, root);
+  await serveStatic({ url: '/assets/a.js?v=46', method: 'GET', headers: { 'if-none-match': r1.h.etag } }, r3, root);
   assert.equal(r3.code_, 200, 'a changed file is sent again');
 });

@@ -17,9 +17,9 @@ import {
   backBar, discoverCard, emptyHtml, episodeRow, errorHtml, gridHtml, itemHtml, kindChips,
   libraryHeadHtml, libraryHomeHtml, loadingHtml, moreHtml, normError, requestBody, requestsHtml,
   resumable, seasonsHtml, titleHtml, topBar, tvPlayBody, tvSheetHtml,
-} from './movies-view.js?v=44';
-import { openPlayer } from './movies-player.js?v=44';
-import { wireArt } from './media-view.js?v=44';
+} from './movies-view.js?v=46';
+import { openPlayer } from './movies-player.js?v=46';
+import { wireArt } from './media-view.js?v=46';
 
 const PAGE = 60;
 const P = '/api/v1/movies';
