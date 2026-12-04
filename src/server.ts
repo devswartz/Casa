@@ -40,6 +40,8 @@ import { registerDriveSummaryRoutes } from './drive-summary-routes.js';
 import { SmartAlerts } from './smart-alerts.js';
 import { Fun } from './fun.js';
 import { registerFunRoutes } from './fun-routes.js';
+import { Wrapped } from './wrapped.js';
+import { registerWrappedRoutes } from './wrapped-routes.js';
 import { registerSmartAlertRoutes } from './smart-alerts-routes.js';
 import { PetFind } from './pet-find.js';
 import { registerPetFindRoutes } from './pet-find-routes.js';
@@ -899,6 +901,9 @@ registerFunRoutes(app, {
   quietOf: (v) => placeAlerts.quiet(v),
   devicesFor: (user) => push.devicesFor(user).length,
 });
+/* Casa Wrapped: the year in review, derived on read (src/wrapped.ts). */
+const wrapped = new Wrapped({ dataDir: env.dataDir, tz: env.tz, people, hidden: (k) => fun.personPrefs(k).hide_stats, log: (m) => app.log.info(m) });
+registerWrappedRoutes(app, { wrapped, people, surfaceAllowed: (role) => canSurface(policy, role, 'people').allow });
 registerPetFindRoutes(app, { find: petFind, people, audit, surfaceAllowed: (role) => canSurface(policy, role, 'people').allow });
 registerSmartAlertRoutes(app, {
   smart: smartAlerts, people, audit,
@@ -1119,6 +1124,7 @@ const shutdown = async () => {
   petFind.stop();
   liveActivities.stop();
   fun.stop();
+  wrapped.close();
   await haMqtt.stop();
   maint.stop();
   nudge.stop();

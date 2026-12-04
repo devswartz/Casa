@@ -171,6 +171,9 @@ export function recapHtml(r) {
 const tog = (scope, key, on, label, sub = '') => `<label class="pa-row fun-tog"><span class="pa-name">${label}${sub ? `<s>${sub}</s>` : ''}</span>
   <span class="pa-tog"><input type="checkbox" data-fun-scope="${scope}" data-fun-key="${key}"${on ? ' checked' : ''} aria-label="${esc(label)}"></span></label>`;
 
+/** Map → Fun → Casa Wrapped (wrapped-view.js): the year in review. */
+const wrappedLinkHtml = () => `<section class="ucard palerts"><button class="pa-row sa-link" data-wrapped-link type="button"><span class="pa-name">Casa Wrapped ✨</span><s>Your year in review: miles, places, nights away, a heat-map</s><i aria-hidden="true">›</i></button></section>`;
+
 export function funHtml(d, recap, note = null) {
   const head = `<div class="chead"><button class="back" data-back type="button" aria-label="Back"><svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2"/></svg></button>
     <span class="chead-t"><b>Fun</b><s>Statuses, streaks, the week in review and homecoming cheers</s></span></div>`;
@@ -208,7 +211,7 @@ export function funHtml(d, recap, note = null) {
       <p class="usrc">Quiet hours from Place alerts apply${d.quiet ? ` (${esc(d.quiet.start)} to ${esc(d.quiet.end)})` : ' (off now)'}.</p></section>`;
   return `${head}${probs.map((t) => `<div class="palert bad">${esc(t)}</div>`).join('')}
     ${note ? `<p class="usrc ${note.ok ? '' : 'uerr'}">${esc(note.text)}</p>` : ''}
-    ${status}${recapHtml(recap)}${me}${mine}`;
+    ${wrappedLinkHtml()}${status}${recapHtml(recap)}${me}${mine}`;
 }
 
 /**
@@ -229,6 +232,7 @@ export function mountFun(el, ctx, state = mountFun.state) {
   };
   el.onclick = async (ev) => {
     if (ev.target.closest('[data-back]')) { ctx.back(); return; }
+    if (ev.target.closest('[data-wrapped-link]')) { ctx.go?.('map/wrapped'); return; }
     const pre = ev.target.closest('[data-fun-preset]');
     if (pre) {
       const f = el.querySelector('form[data-form="fstatus"]');
