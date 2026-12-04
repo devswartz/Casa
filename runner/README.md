@@ -164,6 +164,15 @@ it and the runner (`0xC000013A`, with no `[runner] stopping` line: Work PC
 with no window, and never hands it to Windows Terminal. A PC registered before
 this change needs `install-task.ps1` run again.
 
+**Stopping the task stops the runner.** `Stop-ScheduledTask` ends only that
+conhost; on its own the supervisor and node lived on, on the old code (Work PC
+2026-12-04). So the supervisor watches the conhost it started under (every
+5 s, pid and start time) and, once it is gone, stops its node and exits:
+`supervisor: its console host (conhost pid N) ended: the task was stopped`.
+`Stop-ScheduledTask` then `Start-ScheduledTask` is a clean restart again (allow
+5 s between them). Unless the task is disabled, the 5-minute trigger starts it
+again.
+
 **Nothing changes on a PC until Devon re-runs the installer on it** (homepc and
 the Work PC), as himself, not elevated:
 
