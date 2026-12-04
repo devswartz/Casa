@@ -1660,6 +1660,7 @@ const mountWrapped = lazyMount(() => import('./wrapped-view.js?v=51').then((m) =
 // case-sensitive, so these routes are the one place the hash is not lower-cased.
 const DOCS = lazyView(() => import('./docs-view.js?v=51').then((m) => m.createDocs({ host: () => $('view-docs'), apiJson, go: (route) => { location.hash = route; } })), () => $('view-docs'));
 const routeKey = (h) => (/^docs(\/|$)/i.test(h) ? h : h.toLowerCase());
+const TV = lazyView(() => import('./tv-view.js?v=51').then((m) => m.createTv({ host: () => $('view-tv'), api, go: (route) => { location.hash = route; } })), () => $('view-tv'));
 const HISTORY = lazyView(() => import('./history-view.js?v=51').then((m) => m.createHistory({ host: () => $('view-history'), api, apiJson, go: (route) => { location.hash = route; } })), () => $('view-history'));
 
 /* ---------------------------------------------------------------- claude */
@@ -3652,10 +3653,12 @@ async function renderAlerts() {
 // opens the section this device used last.
 const TABS = [['home', 'Home', 'home'], ['map', 'Map', 'place'], ['media', 'Media', 'headphones'], ['lab', 'Lab', 'monitoring'],
               ['apps', 'More', 'grid_view'], ['claude', 'Claude', 'terminal']];
-const UNDER_MORE = new Set(['apps', 'cameras', 'money']);
+const UNDER_MORE = new Set(['apps', 'cameras', 'money', 'tv']);
 const UNDER_MEDIA = new Set(['media', 'books', 'movies']);
 const MORE_LINKS = [['cameras', 'Cameras', 'videocam', 'cameras', 'Live, clips and timeline'],
-                    ['money', 'Money', 'account_balance_wallet', 'finance', 'Balances and spending']];
+                    ['money', 'Money', 'account_balance_wallet', 'finance', 'Balances and spending'],
+                    // Same gate as Play on TV (the media surface): src/tv-routes.ts.
+                    ['tv', 'TV', 'tv', 'media', 'Power, apps and remote']];
 // Place alerts (Devon, 2026-12-03) live inside the Map tab: #map/alerts, opened
 // from the bell on the map. The old #alerts and casa://alerts land there too.
 
@@ -3705,6 +3708,7 @@ function show_(route, push = true) {
   else if (view === 'movies') MOVIES.show(route);
   else if (view === 'books') BOOKS.show(route);
   else if (view === 'apps') renderApps(sub || null);
+  else if (view === 'tv') TV.show(route);
   else if (panel === 'alerts') renderAlerts();
   // Map → Place alerts → Smart alerts: web/assets/smart-alerts-view.js wires itself.
   else if (panel === 'smart') mountSmart($('view-smart'), { api, apiJson, back: () => show_('map/alerts'), current: () => S.route === 'map/smart' });
@@ -3723,6 +3727,7 @@ function show_(route, push = true) {
   if (view !== 'books') BOOKS.hide();
   mediaChrome(view);
   if (panel !== 'map') MAP.hide();
+  if (view !== 'tv') TV.hide();
   if (panel !== 'history') HISTORY.hide();
   if (panel !== 'docs') DOCS.hide();
 }
