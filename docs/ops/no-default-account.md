@@ -8,7 +8,9 @@ Devon: "No PC should have a default - accounts should be picked by availability.
   (phone, manager, worker) picks its account purely by availability:
   1. stale or never-checked accounts are probed first (a phone session or
      manager waits at most 20 s; a worker inside `choose()`);
-  2. use-it-or-lose-it (week resets within 6 h), else **most room left**;
+  2. use-it-or-lose-it (week resets within 6 h), else **most room left**
+     (since replaced by the `balanced` policy: lowest pace when light,
+     spread by 5-hour headroom when heavy; `docs/account-balancing.md` §9);
   3. no account with known room: an unknown (not excluded) account by a
      neutral rule, **least recently used, then alphabetical**. Never config
      order;
