@@ -47,7 +47,10 @@ COPY demo ./demo
 # test/docs.test.mjs renders the real docs/ and runs scripts/casa-doc (copied above).
 COPY docs ./docs
 COPY test ./test
-RUN npm run build && npm test && npm prune --omit=dev
+# The tests make thousands of small sqlite writes and temp dirs; /tmp as a
+# build-time tmpfs keeps them off the overlay disk, which is slow on the deploy
+# host. (Fixture DBs also skip fsync, see test/wrapped.test.mjs.)
+RUN --mount=type=tmpfs,target=/tmp npm run build && npm test && npm prune --omit=dev
 
 FROM node:24-slim
 WORKDIR /app

@@ -35,6 +35,12 @@ const at = (o, north) => ({ lat: o.lat + north * M_LAT, lon: o.lon });
 function build({ pauses = {}, hidden = [], now = () => NOW, cfg } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'casa-wrapped-'));
   const db = new Database(join(dir, 'casa.db'));
+  // Fixture DB: every seed row is its own autocommit insert (thousands per
+  // test), and each one fsynced. Fast on a RAM tmpdir, minutes on a loaded
+  // overlay disk (CT117 image build). Durability is irrelevant for a throwaway
+  // file, so skip the syncs; the tests' assertions are untouched.
+  db.pragma('synchronous = OFF');
+  db.pragma('journal_mode = MEMORY');
   db.exec(`
     CREATE TABLE location_points (id INTEGER PRIMARY KEY, person TEXT NOT NULL, ts INTEGER NOT NULL, lat REAL NOT NULL, lon REAL NOT NULL,
       accuracy REAL, speed REAL, course REAL, battery INTEGER, place_id TEXT, source TEXT NOT NULL, trigger TEXT, burst INTEGER, UNIQUE(person, ts, source));
