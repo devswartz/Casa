@@ -1,0 +1,75 @@
+/* Casa Wrapped (wrapped-view.js). Dark app theme, phone first. Story cards are
+   a native scroll-snap row (a real swipe, no JS gesture code); the summary
+   scrolls below. 44px tap targets. Transform/opacity only, nothing moves
+   under prefers-reduced-motion. Reuses .chead/.back from claude.css. */
+#view-wrapped{--wr-h:268;--wr-a:hsl(var(--wr-h) 85% 66%);padding-bottom:24px}
+#view-wrapped .chead{margin-bottom:10px}
+#view-wrapped .chead-t s{white-space:normal;overflow:visible}
+.wr-bar{display:flex;flex-direction:column;gap:8px;margin:0 0 10px}
+.wr-seg{display:flex;gap:4px;padding:3px;border-radius:14px;background:rgba(255,255,255,.07);align-self:flex-start}
+.wr-seg button{min-height:44px;min-width:92px;padding:0 16px;border:0;border-radius:11px;cursor:pointer;font:inherit;font-size:14px;font-weight:650;color:var(--ink-2);background:none}
+.wr-seg button.on{color:#0b0e15;background:var(--ink)}
+.wr-years{display:flex;gap:6px;overflow-x:auto;scrollbar-width:none;align-items:center}
+.wr-years button,.wr-years select{flex:none;min-height:44px;padding:0 14px;border-radius:999px;border:0;cursor:pointer;font:inherit;font-size:13.5px;font-weight:620;
+  color:var(--ink-2);background:rgba(255,255,255,.07);box-shadow:inset 0 0 0 .75px rgba(255,255,255,.12)}
+.wr-years button.on{color:#fff;background:hsl(var(--wr-h) 40% / .55);box-shadow:inset 0 0 0 1.5px var(--wr-a)}
+.wr-years select{appearance:none;-webkit-appearance:none;padding-right:14px}
+
+.wr-story{display:flex;overflow-x:auto;scroll-snap-type:x mandatory;gap:10px;scrollbar-width:none;-webkit-overflow-scrolling:touch;overscroll-behavior-x:contain;outline:none}
+.wr-story::-webkit-scrollbar{display:none}
+.wr-card{flex:0 0 100%;scroll-snap-align:center;min-height:min(70vh,520px);display:flex;flex-direction:column;justify-content:center;gap:12px;
+  padding:26px 22px;border-radius:26px;position:relative;overflow:hidden;
+  background:radial-gradient(120% 90% at 0% 0%,hsl(var(--wr-h) 60% 30% / .9),transparent 60%),linear-gradient(160deg,#171c2b,#0d1018);
+  box-shadow:inset 0 0 0 .75px rgba(255,255,255,.14),0 18px 40px -22px rgba(0,0,0,.8)}
+.wr-card.miles{--wr-h:205}.wr-card.months{--wr-h:152}.wr-card.places{--wr-h:30}.wr-card.nights{--wr-h:250}
+.wr-card.busiest{--wr-h:340}.wr-card.heat{--wr-h:18}.wr-card.walks{--wr-h:95}.wr-card.facts{--wr-h:290}
+.wr-card h2{margin:0;font-size:34px;line-height:1.05;font-weight:800;letter-spacing:-.02em}
+.wr-card h3{margin:0;font-size:20px;font-weight:750}
+.wr-kick{margin:0;font-size:12.5px;font-weight:700;letter-spacing:.09em;text-transform:uppercase;color:var(--wr-a)}
+.wr-big{margin:0;font-size:56px;line-height:1;font-weight:850;letter-spacing:-.03em;overflow-wrap:anywhere}
+.wr-big small{font-size:20px;font-weight:650;letter-spacing:0;color:var(--ink-2)}
+.wr-sub{margin:0;color:var(--ink-2);font-size:15px}
+.wr-fact{margin:0;font-size:16px;line-height:1.4;font-weight:600;color:var(--ink)}
+.wr-hint{margin:0;font-size:12.5px;color:var(--mute)}
+.wr-note{margin:0 2px 8px}
+.wr-tiles{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+.wr-tiles.grid{grid-template-columns:repeat(auto-fit,minmax(130px,1fr))}
+.wr-tile{display:flex;flex-direction:column;gap:2px;padding:11px 13px;border-radius:15px;background:rgba(255,255,255,.07);min-width:0}
+.wr-tile b{font-size:21px;font-weight:780;overflow-wrap:anywhere}
+.wr-tile span{font-size:12px;color:var(--mute)}
+.wr-chart{width:100%;height:auto;display:block}
+.wr-chart .wr-bar{fill:hsl(205 80% 62% / .75)}
+.wr-chart .wr-bar.best{fill:var(--wr-a)}
+.wr-chart text{fill:var(--mute);font-size:9.5px}
+.wr-cap{margin:0;font-size:13px;color:var(--ink-2)}
+.wr-top{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:8px}
+.wr-top li{display:flex;gap:12px;align-items:center}
+.wr-top i{flex:none;width:30px;height:30px;border-radius:50%;display:grid;place-items:center;font-style:normal;font-weight:800;font-size:14px;color:#0b0e15;background:var(--wr-a)}
+.wr-top span{display:flex;flex-direction:column;min-width:0}
+.wr-top b{font-size:17px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.wr-top s{text-decoration:none;font-size:12.5px;color:var(--mute)}
+.wr-canvas{width:100%;aspect-ratio:1/1;max-height:56vh;border-radius:18px;display:block;background:#0a0d14;box-shadow:inset 0 0 0 .75px rgba(255,255,255,.12)}
+.wr-card.heat .wr-seg{align-self:center}
+.wr-card.heat .wr-seg button{min-width:0}
+.wr-facts{margin:0;padding:0;list-style:none;display:flex;flex-direction:column;gap:10px}
+.wr-facts li{font-size:15.5px;line-height:1.4;font-weight:600;padding:10px 13px;border-radius:14px;background:rgba(255,255,255,.06)}
+.wr-nav{display:flex;align-items:center;justify-content:center;gap:12px;margin:6px 0 14px}
+.wr-nav button{width:44px;height:44px;border-radius:50%;border:0;cursor:pointer;font-size:24px;line-height:1;color:var(--ink);background:rgba(255,255,255,.08)}
+.wr-dots{display:flex;gap:6px;align-items:center}
+.wr-dots i{width:7px;height:7px;border-radius:50%;background:rgba(255,255,255,.25);transition:transform .2s,background .2s}
+.wr-dots i.on{background:var(--ink);transform:scale(1.35)}
+.wr-summary{display:flex;flex-direction:column;gap:12px;padding:16px 14px;border-radius:20px;background:rgba(17,22,31,.86);box-shadow:inset 0 0 0 .75px rgba(255,255,255,.08)}
+.wr-summary h3{margin:6px 0 0;font-size:16px;font-weight:720}
+.wr-summary .wr-top i{--wr-a:hsl(30 85% 66%)}
+.wr-msg{display:flex;flex-direction:column;gap:8px;align-items:flex-start;margin:14px 0;padding:16px;border-radius:16px;background:rgba(255,255,255,.06)}
+.wr-msg b{font-size:17px}
+.wr-msg span{font-size:13.5px;color:var(--ink-2)}
+.wr-msg.bad{background:rgba(255,138,116,.12);box-shadow:inset 0 0 0 1px rgba(255,138,116,.45)}
+.wr-msg.bad b{color:var(--warn)}
+.wr-btn{min-height:44px;padding:0 18px;border:0;border-radius:12px;cursor:pointer;font:inherit;font-weight:650;color:#0b0e15;background:var(--ink)}
+.wr-hint.wr-note{display:block}
+@media (min-width:720px){
+  .wr-story{max-width:560px;margin:0 auto}
+  .wr-nav,.wr-bar,.wr-summary{max-width:560px;margin-left:auto;margin-right:auto}
+}
+@media (prefers-reduced-motion:reduce){.wr-dots i{transition:none}}
