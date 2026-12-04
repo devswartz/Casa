@@ -70,6 +70,8 @@ export const NO_RESUME_STATES = Object.freeze(['stopped', 'rotated', 'rotating',
 /** The usage check's whole session: one Haiku turn, no tools, no settings, not persisted. */
 export const PROBE_PROMPT = 'Reply with the single word OK.';
 export const PROBE_TIMEOUT_MS = 90_000;
+/** A new phone session or manager waits at most this long for stale accounts' usage checks before it picks its account. */
+export const PICK_WAIT_MS = 20_000;
 
 /**
  * The throwaway session that writes a terminal session's handoff from its
@@ -153,9 +155,15 @@ export class Runner {
     this.draining = null;    // {since}: the update waits for turns to end; each session closes as its turn ends
     // A manager's "[team]" delivery that arrived while updating: kept on disk, delivered by the next process (deliverHeld).
     this.heldPath = this.c.teamStateFile ? `${String(this.c.teamStateFile).replace(/\.json$/, '')}-held.json` : null;
+    const accounts = this.c.accounts ?? [{ name: this.c.account, tokenFile: this.c.tokenFile }];
+    // NOT a default (Devon, 2026-12-04: "No PC should have a default -
+    // accounts should be picked by availability"). Only what a casa that
+    // predates accounts1 needs: it files everything under this one account,
+    // and before 2026-12-04 it also checked it in the hello. Every session is
+    // routed by availability (src/accounts.mjs) whenever casa speaks accounts1.
+    this.legacy = this.c.legacyAccount ?? this.c.account ?? accounts[0].name;
     this.book = new AccountBook({
-      accounts: this.c.accounts ?? [{ name: this.c.account, tokenFile: this.c.tokenFile }],
-      def: this.c.account,
+      accounts,
       readToken: (name) => this.o.readToken(name),
       statePath: this.c.accountStateFile ?? null,
       probe: (name) => (this.o.probeAccount ?? ((n) => this.probeAccount(n)))(name),
@@ -170,7 +178,7 @@ export class Runner {
       emit: (sid, e) => this.emitFor(sid)(e),
       check: (e) => this.resumeCheck(e),
       resume: (e) => this.resumeNow(e),
-      elsewhere: (e) => this.switchTarget(e.account ?? this.c.account),
+      elsewhere: (e) => this.switchTarget(e.account ?? this.legacy),
       log: this.log,
     });
     o.link.on('frame', (f) => { if (f.type === 'req') this.onRequest(f); else if (f.type === 'project_msg_result') this.team?.projectResult(f); });
@@ -192,12 +200,11 @@ export class Runner {
       casaFeatures: () => this.casaFeatures,
       accountUsage: () => this.book.summary(),
       // Only a casa that speaks accounts1 can record a worker on another
-      // account; an older one would file it under the default, so until then
-      // every worker stays on the default.
-      pickAccount: async () => (this.casaFeatures.includes('accounts1') ? this.book.choose() : { account: this.c.account, reason: null }),
+      // account; an older one would file it under its one account.
+      pickAccount: async () => (this.casaFeatures.includes('accounts1') ? this.book.choose() : { account: this.legacy, reason: null }),
       limits: this.c.teamLimits,
       statePath: this.c.teamStateFile ?? null,
-      account: this.c.account, machine: this.c.machine,
+      machine: this.c.machine,
       log: this.log,
       // A manager waiting for its limit to reset is not woken by its workers' news: it would only hit the limit again.
       limitWait: (sid) => this.resumer.get(sid)?.state === 'scheduled',
@@ -229,7 +236,7 @@ export class Runner {
   /** Only if casa sent no valid mode: this machine's default, else casa's. */
   fallbackMode() { return this.c.defaultMode ?? 'bypassPermissions'; }
 
-  makeEnv(account = this.c.account) {
+  makeEnv(account) {
     return buildSdkEnv({
       parent: this.o.parentEnv,
       token: this.o.readToken(account),
@@ -240,13 +247,14 @@ export class Runner {
 
   hello() {
     return {
-      runner: this.c.runner, account: this.c.account, machine: this.c.machine,
+      // `account`: legacy, for a casa before 2026-12-04 (it checked it); current casa only checks it is one of this runner's.
+      runner: this.c.runner, account: this.legacy, machine: this.c.machine,
       platform: process.platform, version: VERSION, sdk: this.o.sdkVersion ?? null,
       projects: this.c.projects, models: this.models, commands: this.commands,
       fault: this.fault,
       defaultMode: this.c.defaultMode ?? null,
       usage: this.usage ?? null,
-      accounts: this.book.summary(),
+      accounts: this.accountsSummary(),
       features: RUNNER_FEATURES.filter((f) => (f !== 'team1' || this.team) && (f !== 'update1' || this.o.updater) && (f !== 'projects1' || this.o.configPath)),
       code: this.code,
       updating: this.updating,
@@ -350,6 +358,8 @@ export class Runner {
       this.emitFor(sid)({ k: 'note', text: `Continuing on the ${acct} account (was ${before})${pick.reason ? `: ${pick.reason}` : ''}.` });
       this.log(`session ${String(sid).slice(0, 8)} moves from ${before} to ${acct}`);
     }
+    // A pick among several accounts is said on the session's own stream: which one, and why.
+    if (pick.reason && !(resume && before && before !== acct)) this.emitFor(sid)({ k: 'note', ...(pick.warn ? { level: 'warn' } : {}), text: `Running on the ${acct} account: ${pick.reason}.` });
     this.book.setSessionAccount(sid, acct);
     this.team?.setAccount?.(sid, acct, pick.reason);
     const s = new RunnerSession({
@@ -366,7 +376,7 @@ export class Runner {
       upload: this.upload(sid),
       idleMs: this.c.idleMinutes * 60_000,
       maxFileBytes: this.c.maxFileMB * 1024 * 1024,
-      account: acct, machine: this.c.machine,
+      account: acct, accountReason: pick.reason ?? null, machine: this.c.machine,
     });
     this.sessions.set(sid, s);
     this.noteBusy();   // 'starting' is set without a status event
@@ -388,22 +398,44 @@ export class Runner {
    * that already ran on an account stays on it, because a move re-reads its
    * whole context uncached. It moves only when that account is at its limit
    * (or excluded) and another has room. A session with no account yet picks
-   * by the router's rule (src/accounts.mjs). With one account, or a casa that
-   * does not know accounts1 (it would file the session under the default), it
-   * stays on `prev` (else the default). When no account can take it, it stays
-   * on `prev` too: the turn then meets its limit visibly.
+   * by the router's rule (src/accounts.mjs): availability only, no default.
+   * With one account it is that one; with a casa that does not know accounts1
+   * (it files every session under one account) it stays on `prev`, else that
+   * one. When no account can take it, it stays on `prev`, else goes to the
+   * account whose limit resets first, SAID on its stream (`warn`): the turn
+   * then meets the limit visibly and auto-resume waits for the reset. With
+   * no usable token at all it throws.
    */
   accountFor(prev) {
     const known = prev && this.book.names.includes(prev) ? prev : null;
-    const fallback = known ?? this.c.account;
-    if (this.book.names.length < 2 || !this.casaFeatures.includes('accounts1')) return { account: fallback, reason: null };
+    if (this.book.names.length < 2) return { account: this.book.names[0], reason: null };
+    if (!this.casaFeatures.includes('accounts1')) return { account: known ?? this.legacy, reason: null };
     if (known && !this.book.atLimit(known)) return { account: known, reason: null };
     this.book.freshenStale();
     try {
       const p = this.book.pickNow();
       if (known && this.book.atLimit(p.account)) return { account: known, reason: null };
       return p;
-    } catch (e) { return { account: fallback, reason: `stays on ${fallback}: ${e.message}` }; }
+    } catch (e) {
+      const to = known ?? this.book.soonest();
+      if (!to) throw new Error(`no account can take this session: ${e.message.replace(/^no account can take a session: /, '')}`);
+      return { account: to, reason: `no account has room (${e.message.replace(/^no account can take a session: /, '')}); staying on ${to}${known ? '' : ', the first to reset'}, so this turn will likely stop at its limit`, warn: true };
+    }
+  }
+
+  /** The account summary for casa. `default` is legacy, for a casa before 2026-12-04 (it checked it); current casa ignores it. */
+  accountsSummary() {
+    return { ...this.book.summary(), default: this.legacy };
+  }
+
+  /**
+   * Before a NEW session picks its account (phone or manager start): probe
+   * the accounts whose numbers are stale or unchecked, waiting at most
+   * PICK_WAIT_MS, so the pick is by real availability rather than guesswork.
+   */
+  async freshenForPick() {
+    if (this.book.names.length < 2 || !this.casaFeatures.includes('accounts1')) return;
+    await this.book.freshenStale(this.o.pickWaitMs ?? PICK_WAIT_MS);
   }
 
   /** Another account to carry a session on `acct` on, if `acct` is at its limit and one has room; else null. */
@@ -422,9 +454,9 @@ export class Runner {
   reusable(sid) {
     const s = this.live(sid);
     if (!s || MID_TURN.includes(s.status)) return s;
-    const to = this.switchTarget(s.o.account ?? this.c.account);
+    const to = this.switchTarget(s.o.account ?? this.legacy);
     if (!to) return s;
-    this.log(`session ${String(sid).slice(0, 8)}: ${s.o.account ?? this.c.account} is at its limit; relaunching on ${to}`);
+    this.log(`session ${String(sid).slice(0, 8)}: ${s.o.account ?? this.legacy} is at its limit; relaunching on ${to}`);
     s.shutdown();
     return null;
   }
@@ -434,10 +466,11 @@ export class Runner {
    * probe). The book checks it against the other accounts' fingerprints
    * first: a reading that carries another account's weekly reset faults the
    * session that produced it and is not recorded (src/accounts.mjs).
-   * Published to casa ephemerally now; the default account's also rides every
-   * hello so a casa restart shows it without waiting for the next turn.
+   * Published to casa ephemerally now; every account's last reading also
+   * rides the hello's account summary (and `usage`, legacy, the one an older
+   * casa files everything under), so a casa restart shows them at once.
    */
-  noteUsage(windows, account = this.c.account, sid = null) {
+  noteUsage(windows, account = this.legacy, sid = null) {
     const r = this.book.note(account, windows);
     if (r.mismatch) {
       const s = sid ? this.live(sid) : null;
@@ -445,9 +478,9 @@ export class Runner {
       return;
     }
     const u = { windows, at: Date.now() };
-    if (account === this.c.account) this.usage = u;
-    // An older casa stores every usage frame as the runner's (default) account.
-    if (account === this.c.account || this.casaFeatures.includes('accounts1')) this.o.link.send({ type: 'usage', account, ...u });
+    if (account === this.legacy) this.usage = u;
+    // An older casa (no accounts1) stores every usage frame under its one account.
+    if (account === this.legacy || this.casaFeatures.includes('accounts1')) this.o.link.send({ type: 'usage', account, ...u });
   }
 
   /** A session's billing fault says something about its ACCOUNT too: overage keeps workers off it for a while. */
@@ -462,9 +495,9 @@ export class Runner {
   /** A turn ended on the usage limit: schedule its resume (src/autoresume.mjs). */
   onLimited(sid, s, l) {
     if (s.faulted) return;
-    this.book.noteLimit(s.o.account ?? this.c.account, l ?? {});
+    this.book.noteLimit(s.o.account ?? this.legacy, l ?? {});
     this.resumer.limited(sid, l, {
-      cwd: s.o.cwd, mode: s.mode, model: s.model, account: s.o.account ?? this.c.account,
+      cwd: s.o.cwd, mode: s.mode, model: s.model, account: s.o.account ?? this.legacy,
       bare: this.bare.has(sid), team: !!this.team?.get(sid),
     });
   }
@@ -487,7 +520,8 @@ export class Runner {
     const s = this.live(e.sid);
     if (s?.faulted) return { skip: 'it faulted' };
     if (s && MID_TURN.includes(s.status)) return { skip: 'it is already running again' };
-    const acct = s ? (this.switchTarget(s.o.account ?? this.c.account) ?? s.o.account ?? this.c.account) : this.accountFor(e.account).account;
+    let acct;
+    try { acct = s ? (this.switchTarget(s.o.account ?? this.legacy) ?? s.o.account ?? this.legacy) : this.accountFor(e.account).account; } catch (x) { return { skip: x.message }; }
     const f = this.book.activeFault(acct);
     if (f) return f.until ? { later: f.until, why: `its account ${acct} is excluded until then: ${f.detail}` } : { skip: `its account ${acct} is excluded: ${f.detail}` };
     const now = this.o.now?.() ?? Date.now();
@@ -529,7 +563,7 @@ export class Runner {
   /** Every account's state to casa (only one that understands it). */
   sendAccounts() {
     if (!this.casaFeatures.includes('accounts1')) return;
-    try { this.o.link.send({ type: 'accounts', ...this.book.summary() }); } catch { /* the next hello carries it */ }
+    try { this.o.link.send({ type: 'accounts', ...this.accountsSummary() }); } catch { /* the next hello carries it */ }
   }
 
   /**
@@ -657,6 +691,8 @@ export class Runner {
         if (t && a.bare) throw new Error('a bare session cannot be a manager');
         if (t) await this.team.addManager({ sid: a.sid, project: p.name, cwd: p.path, ...t });
         if (a.bare) this.bare.add(a.sid);
+        // Picked by availability: stale or unchecked accounts are probed first (bounded wait).
+        await this.freshenForPick();
         const s = this.newSession({ sid: a.sid, cwd: p.path, mode: t ? MANAGER_MODE : a.mode, model: a.model, title: a.title, resume: false, extras: a.bare ? WRITER_EXTRAS : undefined });
         s.push(a.content);
         // Devon's first message: he is owed a reply before any tool call.

@@ -51,17 +51,24 @@ const config = loadConfig(configPath);
   config.resumeStateFile ??= j(d(configPath), 'resume-state.json');
 }
 const secret = readSecret(config.secretFile);
-// Read the DEFAULT account's token once now so a missing or wrong token fails
-// at start-up; every token is re-read at each session start so a renewed file
-// is picked up without a restart. Another account's missing token does not
-// stop the runner: that account is excluded from routing, visibly.
+for (const d of config.deprecated ?? []) console.warn(`[runner] ${d}`);
+// Every token is re-read at each session start, so a renewed file is picked up
+// without a restart. A missing token is not an error: a PC may hold only some
+// of the accounts, and that account is simply unavailable here (shown as "no
+// token on this PC"). With NO usable token at all the runner cannot run a
+// session, so it stops now, saying why.
 const tokenFiles = new Map(config.accounts.map((a) => [a.name, a.tokenFile]));
-const readToken = (name = config.account) => {
+const readToken = (name) => {
   const f = tokenFiles.get(name);
   if (!f) throw new Error(`unknown account ${name}`);
   return parseTokenFile(readFileSync(f, 'utf8'));
 };
-readToken();
+{
+  const bad = [];
+  for (const a of config.accounts) { try { readToken(a.name); } catch (e) { bad.push(`${a.name}: ${e.code === 'ENOENT' ? 'no token on this PC' : e.message}`); } }
+  if (bad.length === config.accounts.length) throw new Error(`no usable Claude token on this machine (${bad.join('; ')})`);
+  for (const b of bad) console.warn(`[runner] account ${b}; it is unavailable here`);
+}
 
 const sdk = await import('@anthropic-ai/claude-agent-sdk');
 const { z } = await import('zod');
@@ -98,11 +105,11 @@ runner = new Runner({
   updater, code, exit: (c) => stop(c), awake, configPath,
 });
 const publisher = scanner ? new ScanPublisher({
-  scanner, link, account: config.account, intervalMs: config.scanIntervalSec * 1000,
+  scanner, link, account: config.legacyAccount, intervalMs: config.scanIntervalSec * 1000,
   log: (m) => console.log(`[runner] ${m}`),
 }) : null;
 
-link.on('ready', () => console.log(`[runner] connected to casa as ${config.runner} (${config.account} on ${config.machine}${config.accounts.length > 1 ? `; workers may also use ${config.accounts.slice(1).map((a) => a.name).join(', ')}` : ''})`));
+link.on('ready', () => console.log(`[runner] connected to casa as ${config.runner} (${config.accounts.map((a) => a.name).join(', ')} on ${config.machine}${config.accounts.length > 1 ? '; each session picked by availability' : ''})`));
 link.on('down', (c) => console.log(`[runner] link down (close ${c?.code ?? '?'}${c?.reason ? ` ${c.reason}` : ''})${link.lastError ? `: ${link.lastError}` : ''}; reconnecting`));
 link.on('refused', (code) => console.error(`[runner] casa REFUSED this runner (HTTP ${code}). Check the runner id and secret on both sides.`));
 link.on('rejected', (why) => console.error(`[runner] casa rejected the hello: ${why}`));

@@ -26,9 +26,16 @@
  *   2. Otherwise an account at or above WEEK_MAX (97.5%) of its week is left
  *      alone until it is near its reset, and among the rest the one with the
  *      MOST ROOM LEFT (1 - 7-day utilization) wins.
- *   3. If nothing is eligible the worker is REFUSED, with every account's
- *      reason. The default account is used only when its usage is unknown
- *      (stale, not excluded) and nothing else qualifies; never an excluded one.
+ *   3. NO DEFAULT (Devon, 2026-12-04: "No PC should have a default -
+ *      accounts should be picked by availability"). An account whose usage is
+ *      unknown is freshened with a probe first (choose(); a new phone session
+ *      or manager waits briefly for it, runner.mjs). If no account has KNOWN
+ *      room, one whose usage is still unknown (not excluded) is taken by a
+ *      neutral rule: the one used LEAST RECENTLY (never used counts as
+ *      oldest), then alphabetical. Never by config order, never an excluded
+ *      account, never one over WEEK_MAX of a known week.
+ *   4. If nothing is eligible the session is REFUSED, with every account's
+ *      reason.
  *
  * No burn-rate projection: extrapolating a burst of readings minutes apart over
  * a week (live, 2026-12-02: "work 868% projected" right after its reset) sent
@@ -38,7 +45,9 @@
  * exclusions below refuse it.
  *
  * Exclusions, each shown as a reason, never silent:
- *   - no token file, or a token identical to another account's
+ *   - no token on this machine (a PC may hold only some of the accounts:
+ *     that account is simply unavailable there, not an error), or a token
+ *     identical to another account's
  *   - the 5-hour window above FIVE_HOUR_MAX (97.5%) (a worker would be throttled within the hour)
  *   - the 7-day window used up, or the account faulted (paid overage seen,
  *     an account mismatch, a failed probe)
@@ -106,10 +115,12 @@ const inHours = (ms) => (ms < 3_600_000 ? `${Math.max(1, Math.round(ms / 60_000)
 
 /**
  * The pure decision, given each account's evaluation (see AccountBook.evaluate):
- * { name, hard, fresh, why, u7?, resets? (ms) }.
+ * { name, hard, fresh, why, u7?, resets? (ms) }. `lastUsed` (name -> ms) is
+ * when a session last started on each account: the neutral tiebreak among
+ * accounts whose usage is unknown.
  * Returns { account, reason } or throws an Error whose message is the reason.
  */
-export function decide(evals, { def, mode = AUTO, tz, now = Date.now() } = {}) {
+export function decide(evals, { mode = AUTO, tz, now = Date.now(), lastUsed = {} } = {}) {
   const byName = new Map(evals.map((e) => [e.name, e]));
   const why = (e) => `${e.name} ${e.why}`;
   const at = (e) => whenOf(e.resets, tz);
@@ -122,7 +133,7 @@ export function decide(evals, { def, mode = AUTO, tz, now = Date.now() } = {}) {
   }
   if (evals.length === 1) {
     const e = evals[0];
-    if (e.hard) throw new Error(`no account can take a worker: ${why(e)}`);
+    if (e.hard) throw new Error(`no account can take a session: ${why(e)}`);
     return { account: e.name, reason: null };   // nothing was chosen, so nothing to explain
   }
   const usable = evals.filter((e) => !e.hard && e.fresh && Number.isFinite(e.u7) && e.u7 < 1 && Number.isFinite(e.resets));
@@ -145,21 +156,23 @@ export function decide(evals, { def, mode = AUTO, tz, now = Date.now() } = {}) {
   }
   if (roomy.length) {
     const b = roomy[0];
-    return { account: b.name, reason: `${b.name}: ${left(b)} (resets ${at(b)})${vs(b)}` };
+    return { account: b.name, reason: `${b.name}: most room left, ${left(b)} (resets ${at(b)})${vs(b)}` };
   }
-  const d = byName.get(def);
-  if (d && !d.hard && !d.fresh) {
+  // Nothing with KNOWN room: an account whose usage is unknown, by the neutral rule.
+  const used = (e) => (Number.isFinite(lastUsed?.[e.name]) ? lastUsed[e.name] : 0);
+  const unknown = evals.filter((e) => !e.hard && !e.fresh).sort((a, b) => used(a) - used(b) || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  if (unknown.length) {
+    const d = unknown[0];
     const others = evals.filter((e) => e !== d).map(long);
-    return { account: d.name, reason: `${d.name} (the default): ${others.join('; ')}; ${d.name}'s own usage is unknown too` };
+    return { account: d.name, reason: `${d.name}: no account has known room, so the least recently used one whose usage is unknown (${d.name} ${d.why})${others.length ? `; ${others.join('; ')}` : ''}` };
   }
-  throw new Error(`no account can take a worker: ${evals.map(long).join('; ')}`);
+  throw new Error(`no account can take a session: ${evals.map(long).join('; ')}`);
 }
 
 export class AccountBook {
   /**
    * @param {object} o
    * @param {{name:string, tokenFile:string, allowSharedReset?:boolean}[]} o.accounts
-   * @param {string} o.def                             the runner's default account
    * @param {(name:string) => string} o.readToken      throws if missing/unreadable
    * @param {string|null} [o.statePath]
    * @param {(name:string) => Promise<object>} [o.probe]   resolves with windows, or throws
@@ -171,7 +184,6 @@ export class AccountBook {
   constructor(o) {
     this.o = o;
     this.names = o.accounts.map((a) => a.name);
-    this.def = o.def;
     this.now = o.now ?? Date.now;
     this.log = o.log ?? (() => {});
     this.mode = AUTO;
@@ -182,6 +194,7 @@ export class AccountBook {
     this.probes = new Map();     // name -> [ts]
     this.inflight = new Map();   // name -> Promise
     this.sessions = new Map();   // sid -> the account its last process ran on (sticky)
+    this.lastUsed = new Map();   // name -> when a session last started on it (the neutral tiebreak)
     this.load();
   }
 
@@ -198,12 +211,13 @@ export class AccountBook {
       if (j.faults?.[n]) this.faults.set(n, j.faults[n]);
     }
     for (const [sid, n] of Object.entries(j.sessions ?? {})) if (this.names.includes(n)) this.sessions.set(sid, n);
+    for (const n of this.names) if (Number.isFinite(j.lastUsed?.[n])) this.lastUsed.set(n, j.lastUsed[n]);
   }
 
   save() {
     if (!this.o.statePath) return;
     const obj = (m) => Object.fromEntries([...m].filter(([k]) => this.names.includes(k)));
-    const j = { mode: this.mode, fp: obj(this.fp), snaps: obj(this.snaps), usage: obj(this.usage), faults: obj(this.faults), sessions: Object.fromEntries(this.sessions) };
+    const j = { mode: this.mode, fp: obj(this.fp), snaps: obj(this.snaps), usage: obj(this.usage), faults: obj(this.faults), sessions: Object.fromEntries(this.sessions), lastUsed: obj(this.lastUsed) };
     try {
       const tmp = `${this.o.statePath}.tmp`;
       writeFileSync(tmp, JSON.stringify(j), { mode: 0o600 });
@@ -224,7 +238,9 @@ export class AccountBook {
 
   /** Remember the account `sid` runs on (the newest SESSIONS_KEPT are kept). */
   setSessionAccount(sid, name) {
-    if (!sid || !this.names.includes(name) || this.sessions.get(sid) === name) return;
+    if (!this.names.includes(name)) return;
+    this.lastUsed.set(name, this.now());
+    if (!sid || this.sessions.get(sid) === name) { this.save(); return; }
     this.sessions.delete(sid);
     this.sessions.set(sid, name);
     while (this.sessions.size > SESSIONS_KEPT) this.sessions.delete(this.sessions.keys().next().value);
@@ -232,10 +248,17 @@ export class AccountBook {
   }
 
   // ----------------------------------------------------------- tokens ---
-  /** { ok, hash } or { ok:false, why }. Never returns or logs the token itself. */
+  /**
+   * { ok, hash } or { ok:false, missing?, why }. Never returns or logs the
+   * token itself. `missing`: this machine has no token file for the account
+   * (a PC may hold only some accounts): unavailable here, not a fault.
+   */
   tokenState(name) {
     let t;
-    try { t = this.o.readToken(name); } catch (e) { return { ok: false, why: `has no usable token (${String(e.message ?? e).slice(0, 120)})` }; }
+    try { t = this.o.readToken(name); } catch (e) {
+      if (e?.code === 'ENOENT') return { ok: false, missing: true, why: 'has no token on this PC' };
+      return { ok: false, why: `has no usable token (${String(e.message ?? e).slice(0, 120)})` };
+    }
     const hash = sha(t);
     for (const other of this.names) {
       if (other === name) continue;
@@ -378,11 +401,10 @@ export class AccountBook {
     if (f) return { name, hard: true, why: `is excluded: ${f.detail}` };
     const lim = this.limitOf(name);
     const limited = () => ({ name, hard: true, why: `is at its ${lim.key === 'five_hour' ? '5-hour' : '7-day'} limit until ${whenOf(lim.resetsAt, this.o.tz)}` });
-    if (name !== this.def && !this.fp.has(name)) return { name, hard: true, why: 'has not been checked yet (its first usage check has not run; the hourly cap may be reached)' };
     const u = this.usage.get(name);
     if (!u || this.now() - u.at > STALE_MS) {
       if (lim) return limited();
-      return { name, hard: false, fresh: false, why: u ? `usage unknown for ${Math.round((this.now() - u.at) / 60_000)} min (checks capped at ${PROBE_CAP}/hour)` : 'usage never seen' };
+      return { name, hard: false, fresh: false, why: u ? `usage unknown for ${Math.round((this.now() - u.at) / 60_000)} min (checks capped at ${PROBE_CAP}/hour)` : this.fp.has(name) ? 'usage never seen' : 'not checked yet (its first usage check has not run; the hourly cap may be reached)' };
     }
     const w = u.windows;
     if ((w.five_hour?.utilization ?? 0) > FIVE_HOUR_MAX) return { name, hard: true, why: `is at ${pct(w.five_hour.utilization)} of its 5-hour window` };
@@ -400,18 +422,37 @@ export class AccountBook {
     if (probe && this.tokenState(name).ok && !this.activeFault(name)) {
       const u = this.usage.get(name);
       const stale = !u || this.now() - u.at > STALE_MS;
-      const verified = name === this.def || this.fp.has(name);
-      if (stale || !verified) await this.freshen(name);
+      if (stale || !this.fp.has(name)) await this.freshen(name);
     }
     return this.evaluateNow(name);
   }
 
-  /** Probe, in the background, every account whose numbers are stale (capped per hour as always). */
-  freshenStale() {
+  /**
+   * Probe every account whose numbers are stale (capped per hour as always).
+   * Resolves when those probes end, or after `waitMs`, whichever is first;
+   * never rejects. Callers that must not wait ignore the promise.
+   */
+  freshenStale(waitMs = 0) {
+    const runs = [];
     for (const n of this.names) {
       const u = this.usage.get(n);
-      if ((!u || this.now() - u.at > STALE_MS) && this.tokenState(n).ok && !this.activeFault(n)) this.freshen(n).catch(() => {});
+      if ((!u || this.now() - u.at > STALE_MS || !this.fp.has(n)) && this.tokenState(n).ok && !this.activeFault(n)) runs.push(this.freshen(n).catch(() => false));
     }
+    if (!runs.length || !(waitMs > 0)) return Promise.resolve();
+    let t;
+    return Promise.race([Promise.all(runs), new Promise((r) => { t = setTimeout(r, waitMs); t.unref?.(); })]).finally(() => clearTimeout(t));
+  }
+
+  /**
+   * When NO account can take a session: the one with a usable token whose
+   * limit resets first, so the session meets that limit visibly and resumes
+   * at the earliest reset. null when no account has a usable token here.
+   */
+  soonest() {
+    const ok = this.names.filter((n) => this.tokenState(n).ok && !this.activeFault(n));
+    if (!ok.length) return null;
+    const at = (n) => this.limitOf(n)?.resetsAt ?? Infinity;
+    return ok.reduce((a, b) => (at(b) < at(a) ? b : a));
   }
 
   /**
@@ -421,28 +462,31 @@ export class AccountBook {
    */
   pickNow() {
     const evals = this.names.length > 1 && this.mode !== AUTO ? [this.evaluateNow(this.mode)] : this.names.map((n) => this.evaluateNow(n));
-    return decide(evals, { def: this.def, mode: this.names.length === 1 ? AUTO : this.mode, tz: this.o.tz, now: this.now() });
+    return decide(evals, { mode: this.names.length === 1 ? AUTO : this.mode, tz: this.o.tz, now: this.now(), lastUsed: Object.fromEntries(this.lastUsed) });
   }
 
   /** The account a new worker runs on: { account, reason }, or throws with the reason. */
   async choose() {
     const evals = [];
     if (this.names.length === 1) evals.push(await this.evaluate(this.names[0], { probe: false }));
-    else if (this.mode !== AUTO) evals.push(await this.evaluate(this.mode, { probe: this.mode !== this.def }));
+    else if (this.mode !== AUTO) evals.push(await this.evaluate(this.mode));
     else for (const n of this.names) evals.push(await this.evaluate(n));
-    return decide(evals, { def: this.def, mode: this.names.length === 1 ? AUTO : this.mode, tz: this.o.tz, now: this.now() });
+    return decide(evals, { mode: this.names.length === 1 ? AUTO : this.mode, tz: this.o.tz, now: this.now(), lastUsed: Object.fromEntries(this.lastUsed) });
   }
 
-  /** What casa shows: per account, never a token. */
+  /**
+   * What casa shows: per account, never a token. No default (2026-12-04):
+   * `token_state` is 'ok', 'missing' (no token on this PC: unavailable here,
+   * not a problem) or 'bad'; `token` stays the words, for an older casa.
+   */
   summary() {
     return {
       mode: this.mode,
-      default: this.def,
       accounts: this.names.map((name) => {
         const f = this.activeFault(name);
         const t = this.tokenState(name);
         return {
-          name, default: name === this.def, token: t.ok ? 'ok' : t.why,
+          name, token: t.ok ? 'ok' : t.why, token_state: t.ok ? 'ok' : t.missing ? 'missing' : 'bad',
           usage: this.usage.get(name) ?? null, checked: this.fp.has(name),
           fault: f ? { code: f.code, detail: f.detail, at: f.at } : null,
         };

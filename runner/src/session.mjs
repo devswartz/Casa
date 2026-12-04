@@ -216,8 +216,9 @@ export class RunnerSession {
     if (f1) return this.fault(f1);
     // `name`: the account this session ACTUALLY runs on, at every launch and
     // resume. casa files the session's usage under it, and corrects its row
-    // when it differs (a resume after this machine's default changed).
-    this.o.emit({ k: 'account', name: this.o.account ?? null, tokenSource: info.tokenSource, apiKeySource: info.apiKeySource ?? 'none', provider: info.apiProvider ?? null, subscription: info.subscriptionType ?? null });
+    // when it differs (a session moved off an account at its limit).
+    // `reason`: why it was picked (by availability), when there was a choice.
+    this.o.emit({ k: 'account', name: this.o.account ?? null, reason: this.o.accountReason ?? null, tokenSource: info.tokenSource, apiKeySource: info.apiKeySource ?? 'none', provider: info.apiProvider ?? null, subscription: info.subscriptionType ?? null });
     this.gateOpen();
 
     for await (const m of q) {

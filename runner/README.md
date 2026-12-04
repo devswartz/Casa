@@ -309,8 +309,9 @@ CASA_CLAUDE_RUNNERS=ct105:personal:<HASH>
 ```
 
 More runners go in the same variable, comma-separated (`id:account:sha256`).
-A machine with tokens for several accounts lists them joined by `+`, its
-DEFAULT first: `ct105:personal+work:<HASH>`. See "Several accounts" below.
+A machine with tokens for several accounts lists them joined by `+`, in any
+order (there is no default account; the order means nothing):
+`ct105:personal+work:<HASH>`. See "Several accounts" below.
 
 ### Waking a sleeping machine (`wake1`)
 
@@ -370,8 +371,10 @@ hello lists it, so either side can deploy first):
   `wake()` never resume it. `unretire {sid}` (Unarchive) clears the mark. So
   does casa resuming the manager with `send`.
 - The `account` event carries `name`, the account the session actually runs on
-  at every launch and resume. casa moves the session's row to that account and
-  notes the change on the session.
+  at every launch and resume, and `reason`, why it was picked when there was a
+  choice ("work: most room left, …"; null otherwise). casa moves the session's
+  row to that account, keeps the reason on it, and notes a change on the
+  session.
 - `start` and `send` carry `from` (`devon`, `handoff`, `casa`). A top
   manager that gets Devon's words owes him a reply: until it writes text, a
   PreToolUse hook refuses EVERY tool call it makes ("Devon wrote to you and has
@@ -486,9 +489,18 @@ NEW session (phone session, manager or worker) is routed by
   account (was Y)" rides its stream, and casa moves the row's account.
 - When every account is at its limit it waits for the first reset.
 
+**There is no default account** (Devon, 2026-12-04: "No PC should have a
+default - accounts should be picked by availability"). The config's order,
+casa's `CASA_CLAUDE_RUNNERS` order and an old `"account"` key mean nothing.
+A new phone session or manager first freshens every account whose numbers are
+stale or unchecked (a probe, waiting at most `PICK_WAIT_MS`, 20 s); a new
+worker does the same inside `choose()`. The pick and its reason are said on
+the session's stream ("Running on the work account: work: most room left, …")
+and stored on casa's row.
+
 The routing rule for a new session:
 
-- **Auto** (the default), Devon's rule of 2026-12-02: use a window up
+- **Auto**, Devon's rule of 2026-12-02: use a window up
   right before it resets, not a day in advance.
   1. *Use it or lose it*: an account whose 7-day window resets within 6 hours
      (`NEAR_RESET_MS`) and still has room wins, however full it is; if several
@@ -496,25 +508,38 @@ The routing rule for a new session:
   2. Otherwise an account at or above 97.5% of its week (`WEEK_MAX`) is left
      alone ("is at 98% of its week; it resets Fri 04:00, beyond the 6-hour
      use-it-or-lose-it window"), and the account with the most room left wins:
-     `work: 89% of its week left (resets Wed 10:00) vs personal at 98% of its
-     week (resets Fri 04:00)`. Times are in Devon's time zone (`tz`).
-  3. If no account qualifies the worker is refused, naming every account's
-     reason. No burn-rate projection: a burst of readings minutes apart,
-     extrapolated over a week, once sent every worker to the nearly full one.
-- **Pinned** (`worker_account {mode: "<account>"}` from casa's machine popover):
-  every new worker on that account, even above 97.5% of its week (Devon chose
-  it), refused (never swapped) if a hard exclusion below applies.
+     `work: most room left, 89% of its week left (resets Wed 10:00) vs personal
+     at 98% of its week (resets Fri 04:00)`. Times are in Devon's time zone (`tz`).
+  3. If no account has KNOWN room (every probe capped or failed to give
+     numbers), an account whose usage is still unknown and that is not
+     excluded is taken by a NEUTRAL rule: the one a session started on least
+     recently (never used counts as oldest; `lastUsed` in the state file),
+     then alphabetical. So unknown accounts take turns; config order never
+     decides. An account known to be over 97.5% of its week is never taken
+     this way.
+  4. Otherwise nothing qualifies. A new worker is refused, naming every
+     account's reason. A phone session or manager stays on its account if it
+     has one, else goes to the account (with a usable token) whose limit
+     resets first, with a warning note on its stream saying no account has
+     room, so the turn meets the limit visibly and auto-resume takes over.
+     With no usable token at all, `start` fails with the reason.
+  No burn-rate projection: a burst of readings minutes apart, extrapolated
+  over a week, once sent every worker to the nearly full one.
+- **Pinned** (`worker_account {mode: "<account>"}` from casa's machine
+  popover): every new session on that account, even above 97.5% of its week
+  (Devon chose it: a deliberate choice, not a default), refused (never
+  swapped) if a hard exclusion below applies.
 
 An account is excluded, with the reason on the worker card and in the
-manager's `list_workers`, when its token file is missing or duplicates another
-account's, its 5-hour window is above 97.5% (`FIVE_HOUR_MAX`), its week is used up, paid overage
+manager's `list_workers`, when its token file is missing (a PC may hold only
+some accounts: "no token on this PC", unavailable there, not a fault and not a
+problem on casa's page) or unreadable or duplicates another account's, its 5-hour window is above 97.5% (`FIVE_HOUR_MAX`), its week is used up, paid overage
 was seen on it, or a check failed. Numbers older than 30 minutes are freshened
 first with the smallest turn Claude Code can make (Haiku, no tools, no settings,
 one turn, `persistSession: false`, through all three billing gates), at most
-twice an hour per account. If nothing qualifies and the default's own usage is
-unknown (stale, not excluded), the worker runs on the default and the card
-says why; an excluded default, or one known to be over 97.5% of its week, is
-never the fallback. Running workers never move.
+twice an hour per account. An account never checked yet is treated as
+unknown usage (rule 3), not excluded; its first reading records its
+fingerprint. Running workers never move.
 
 **Identity is a heuristic.** A setup-token's `accountInfo()` has no email or
 organization, and `/api/oauth/usage` (429) and `/api/oauth/profile` (403) refuse
@@ -526,10 +551,10 @@ keeps workers off A until A's token file changes. Two real accounts can share a
 reset by coincidence; `"allowSharedReset": true` on the account turns the check
 off for it, deliberately.
 
-Config (old single-account configs keep working unchanged):
+Config (old single-account configs keep working unchanged; an `"account"`
+key beside `"accounts"` loads, is ignored and logs one deprecation line):
 
 ```jsonc
-"account": "personal",          // the default
 "accounts": [
   { "name": "personal", "tokenFile": "/home/agent/.claude-token.env" },
   { "name": "work", "tokenFile": "/home/agent/.claude-token-work.env" }
@@ -538,12 +563,20 @@ Config (old single-account configs keep working unchanged):
 ```
 
 The state file holds the Auto/pinned choice, each account's reset fingerprint,
-recent readings and faults (never a token). Protocol: the hello carries
+recent readings, faults, each session's account and each account's
+`lastUsed` (never a token). Protocol: the hello carries
 `accounts` (a summary per account, never a token); `usage` frames name their
 `account`; a new ephemeral `accounts` frame carries the summary when it
 changes; `spawn` carries `account` and `account_reason`; casa-to-runner op
 `worker_account {mode}`. All of it only to a casa that welcomed `accounts1`;
-an older casa still gets the default account's usage as before. casa refuses a
+an older casa (it files everything under one account) gets only that account
+(`legacyAccount`: the old `"account"` key, else the first) and every session
+stays on it. Compatibility both ways: the hello still carries `account` and
+`accounts.default` (= that legacy account) because a casa before 2026-12-04
+checked them; current casa ignores both and only checks `account` is one of
+the runner's. Each account in the summary carries `token_state` (`ok`,
+`missing`, `bad`); a casa that sees only the older `token` words derives it.
+casa refuses a
 hello whose accounts are not all in its `CASA_CLAUDE_RUNNERS` entry, so
 **update casa's `.env` before adding an account to a runner.**
 

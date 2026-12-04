@@ -194,7 +194,7 @@ export function managerPrompt(n, o) {
   return [
     sub
       ? `You are a SUB-MANAGER in a casa team, started by your manager (${n.parent.slice(0, 8)}). You never talk to Devon. Status goes to mcp__casa__update_manager; ask (AskUserQuestion or mcp__casa__ask_manager) only what you cannot continue without: it blocks you until answered.`
-      : `You are the MANAGER for project "${n.project}" (${n.path ?? n.cwd}), driven from Devon's phone through casa (his home app) on ${o.machine} under his ${o.account} subscription. Devon talks only to you.`,
+      : `You are the MANAGER for project "${n.project}" (${n.path ?? n.cwd}), driven from Devon's phone through casa (his home app) on ${o.machine}, on one of his Claude subscriptions (picked by availability, never a fixed default). Devon talks only to you.`,
     'You do no hands-on work (no editing files or running commands): you plan, read files (Read/Grep/Glob) and delegate to WORKERS with the mcp__casa__ tools.',
     'Each worker is a full-permission Claude Code session started in the project folder (own worktree and branch if git), so it loads the project\'s CLAUDE.md; name other notes it needs.',
     'It sees NONE of this conversation: give it a self-contained task and scope.paths (what it may change).',
@@ -252,7 +252,7 @@ export class Team {
    * @param {() => Promise<{account:string, reason:string|null}>} [o.pickAccount]   the account a NEW worker runs on; throws with the reason when none can
    * @param {object} [o.limits]                     overrides TEAM_DEFAULTS
    * @param {string|null} [o.statePath]
-   * @param {string} o.account, o.machine
+   * @param {string} o.machine
    * @param {() => number} [o.now]
    * @param {(m:string) => void} [o.log]
    */
@@ -844,7 +844,7 @@ export class Team {
 
     // Which subscription this worker runs on (src/accounts.mjs). Chosen
     // before anything is created, so a refusal leaves no worktree behind.
-    let acct = { account: this.o.account, reason: null };
+    let acct = { account: null, reason: null };
     if (this.o.pickAccount) {
       try { acct = await this.o.pickAccount(); } catch (e) { throw new Error(`no account can run this worker: ${e.message}`); }
     }
@@ -892,7 +892,7 @@ export class Team {
       this.setState(n, 'failed', `did not start: ${e.message}`);
       throw new Error(`the worker did not start: ${e.message}`);
     }
-    this.o.emit(caller.sid, { k: 'note', text: `Started ${role === 'manager' ? 'sub-manager' : role} ${id} on ${model}${n.account !== this.o.account ? ` (${n.account} account)` : ''}: ${title}`, link: sid });
+    this.o.emit(caller.sid, { k: 'note', text: `Started ${role === 'manager' ? 'sub-manager' : role} ${id} on ${model}${n.account ? ` (${n.account} account)` : ''}: ${title}`, link: sid });
     return { id, sid, branch, worktree, base, scope, model, budget, account: n.account, account_reason: n.accountReason, warnings };
   }
 
@@ -951,7 +951,7 @@ export class Team {
     return {
       id: n.sid.slice(0, 8), parent: n.parent?.slice(0, 8) ?? null, role: n.role, title: n.title, state: n.state, detail: n.detail ?? null,
       process: s ? s.status : 'closed', model: n.model, model_reason: n.modelReason, scope: n.scope, branch: n.branch,
-      account: n.account ?? this.o.account, account_reason: n.accountReason ?? null,
+      account: n.account ?? null, account_reason: n.accountReason ?? null,
       context_tokens: n.ctx, cache: idle == null ? null : idle < CACHE_WARM_MS ? 'warm' : 'cold',
       usage_units: n.usage.units, budget: n.budget, last_activity_min_ago: idle == null ? null : Math.round(idle / 60_000),
       question: this.asksOf(n.sid)[0]?.text ?? null,
