@@ -199,7 +199,7 @@ export function recipients(
  * src/place-alert-text.ts), plus what the template needs to know beyond the
  * event itself. Chosen ONCE per event so everybody told sees the same line.
  */
-export interface Flair { index: number; emoji?: string; placeKind?: string | null; pet?: boolean }
+export interface Flair { index: number; placeKind?: string | null; pet?: boolean }
 
 /**
  * The words on the lock screen. Person and place names, never a position.
@@ -211,7 +211,7 @@ export interface Flair { index: number; emoji?: string; placeKind?: string | nul
 export function alertText(e: PlaceEvent, personName: string, viewer: string, timeLabel: string, flair?: Flair): { title: string; body: string } {
   const self = viewer === e.person;
   if (flair) {
-    const title = funText({ kind: e.kind, who: personName, place: e.place_name, placeKind: flair.placeKind, emoji: flair.emoji, pet: flair.pet }, flair.index, self);
+    const title = funText({ kind: e.kind, who: personName, place: e.place_name, placeKind: flair.placeKind, pet: flair.pet }, flair.index, self);
     return { title, body: timeLabel };
   }
   const who = self ? 'You' : personName;
@@ -232,8 +232,6 @@ export interface AlertsDeps {
     /** The saved places, for the icon kind that picks a message pool. Optional: a bare stub still works. */
     places?(): Array<{ id: string; icon: string | null }>;
   };
-  /** The person's chosen map emoji ('' for none), prefixed to their pushes. */
-  emojiOf?: (person: string) => string;
   /** Template picker, `n` → [0, n). Math.random when absent; tests pass seededPicker(). */
   pick?: (n: number) => number;
   /**
@@ -476,9 +474,7 @@ export class PlaceAlerts {
     const pool = poolFor({ kind: e.kind, place: e.place_name, placeKind, pet });
     const index = pickIndex(pool.list.length, this.lastLine.get(pool.key), this.deps.pick ?? randomPicker);
     this.lastLine.set(pool.key, index);
-    let emoji = '';
-    try { emoji = this.deps.emojiOf?.(e.person) ?? ''; } catch { /* no emoji is fine */ }
-    return { index, emoji, placeKind, pet };
+    return { index, placeKind, pet };
   }
 
   /** One clearly labelled test push to the caller's OWN devices. */

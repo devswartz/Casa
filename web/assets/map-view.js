@@ -48,7 +48,7 @@ import { fmtShortDistance, fmtSpeed } from './units.js?v=43';
 /* The line itself: loose readings dropped, split at silences, thinned and
    curved. Pure arithmetic, kept in its own module so it is testable alone. */
 import { GAP_MS, goodFixes, routeLine } from './route-line.js?v=43';
-import { emojiOf, fanOffsets, filterIcons, glyphHtml, glyphKind, gridHtml, photoFailed, photoRowHtml, gridMove, iconSheetHtml, loadRecent, previewHtml, pushRecent, ringHue, shortAgo, suggestedIds, tabsHtml } from './map-icons.js?v=43';
+import { fanOffsets, glyphHtml, glyphKind, lookSheetHtml, photoFailed, photoRowHtml, previewHtml, ringHue, shortAgo } from './map-look.js?v=43';
 
 /* One hue per person, so the dot on the map and the row in the dock are
    plainly the same object. Red and amber are left out on purpose: in this app
@@ -946,8 +946,6 @@ export function mapShellHtml() {
       <div id="map-follow" class="map-follow" hidden></div>
     </div>
     <div class="map-acts">
-      <button id="map-myicon" class="people-mapbtn map-myicon" data-map-myicon="1" type="button"
-        aria-label="My map icon" hidden></button>
       <button class="people-mapbtn" data-map-alerts="1" type="button"
         aria-label="Place alerts">${svg('notifications')}</button>
       <button class="people-mapbtn" data-map-fun="1" type="button"
@@ -1106,8 +1104,8 @@ export function dockListHtml(st) {
 /**
  * A MARKER: the person's glyph floating on the map, and a label under it.
  *
- * No disc, no ring, no pin body — Devon's call: the emoji (or the initials)
- * IS the marker, with a drop shadow and a soft ground shadow at the
+ * No pin body — Devon's call: the person's photo (or, with none, an initials
+ * disc in their accent) IS the marker, with a drop shadow and a soft ground shadow at the
  * coordinate so it reads on street and satellite tiles alike. Every state is
  * carried by the glyph, never by a shape around it:
  *
@@ -1128,14 +1126,13 @@ export function dockListHtml(st) {
  */
 export function pinHtml(p, hue, initials, now, st, tight = false, bare = false) {
   const mood = moodOf(p, now);
-  const emo = emojiOf(p);
   const cls = ['people-mk', isPet(p) ? 'pet' : '', st.asking === p.key ? 'asking' : '',
     st.key === p.key ? 'sel' : '', glyphKind(p), isRecent(p) ? '' : 'old', p.paused ? 'paused' : '',
     /* The fun set's moods (fun-view.js): driving, asleep at Home, just arrived. CSS only. */
     ...mood].filter(Boolean).join(' ');
   const fun = (mood.includes('fun-arrive') ? `<em class="fun-ring" style="--h:${esc(hue)}" aria-hidden="true"></em>` : '')
     + moodBadgeHtml(mood) + statusBubbleHtml(p, tight);
-  const badges = (isPet(p) && emo !== '🐾' ? '<em class="mk-badge pet" aria-hidden="true">🐾</em>' : '')
+  const badges = (isPet(p) ? '<em class="mk-badge pet" aria-hidden="true">🐾</em>' : '')
     + (p.paused ? '<em class="mk-badge pause" aria-hidden="true"></em>' : '');
   const mark = `${fun}<i class="${cls}" style="--h:${esc(hue)}">${glyphHtml(p, initials)}${badges}</i>`;
   const name = `<i class="mk-dot"></i><b>${esc(firstName(p))}</b>`;
@@ -1187,13 +1184,11 @@ export function personActsHtml(p, st, moving) {
   /* Pause sharing: yourself, or an admin (the server's `can_pause`). */
   const pause = pauseActsHtml(p, st);
   if (pause) bits.push(pause);
-  /* Their map icon: on your own card, and on everybody's for an admin —
-     Vida, and Miley's collar too. The server's `can_icon` says which, so this
-     file keeps no rule of its own. */
-  if (p.can_icon) {
-    bits.push(`<button class="map-pill quiet" data-map-iconfor="${esc(p.key)}" type="button">`
-      + `<span class="mi-pillemo" aria-hidden="true">${esc(emojiOf(p) || (isPet(p) ? '🐾' : '😀'))}</span>`
-      + `${p.photo ? 'Photo & icon' : 'Change icon'}</button>`);
+  /* Their photo and accent: on your own card, and on everybody's for an
+     admin — Vida, and Miley's collar too. The server's `can_look` says
+     which, so this file keeps no rule of its own. */
+  if (p.can_look) {
+    bits.push(`<button class="map-pill quiet" data-map-lookfor="${esc(p.key)}" type="button">Photo &amp; colour</button>`);
   }
   return bits.length
     ? `<span class="map-rowact" style="grid-column:auto;margin:0 2px 12px">${bits.join('')}</span>`
@@ -1483,12 +1478,8 @@ export function placesSheetHtml(st) {
     <ul class="map-places-list"><li><button class="map-plrow" data-map-alerts="1" type="button">
       <span class="people-plg">${svg('notifications')}</span>
       <b>Place alerts</b>
-      <span class="people-go">${svg('chevron_right')}</span></button></li>${st.meIcon && !(st.iconPeople || []).length ? `
-      <li><button class="map-plrow" data-map-myicon="1" type="button">
-      <span class="people-plg mi-plg">${esc(st.meIcon)}</span>
-      <b>My map icon</b>
-      <span class="people-go">${svg('chevron_right')}</span></button></li>` : ''}</ul>
-    ${iconPeopleHtml(st.iconPeople)}
+      <span class="people-go">${svg('chevron_right')}</span></button></li></ul>
+    ${lookPeopleHtml(st.lookPeople)}
     ${st.meHasFix ? `<div class="pacts">
       <button class="pact" data-map-here="1" type="button">${svg('place')}
         <span><b>Save where I am</b></span></button></div>` : ''}
@@ -1498,18 +1489,17 @@ export function placesSheetHtml(st) {
 }
 
 /**
- * PEOPLE & ICONS: everybody whose map icon you may set, when that is more
- * than just you — an admin's way to Vida's and Miley's icons without first
- * finding them on the map. `list`: [{ key, name, emoji, pet, me }] from the
- * rows' own `can_icon`; empty or one entry (only yourself) renders nothing
- * and the single "My map icon" row stands instead.
+ * PHOTOS & COLOURS: everybody whose photo and accent you may set — yourself,
+ * and for an admin Vida and Miley too, without first finding them on the map.
+ * `list`: [{ key, name, glyph, hue, pet, me }] from the rows' own `can_look`;
+ * empty renders nothing.
  */
-export function iconPeopleHtml(list) {
-  if (!list || list.length < 2) return '';
-  return `<h4 class="map-sub">People &amp; icons</h4>
+export function lookPeopleHtml(list) {
+  if (!list || !list.length) return '';
+  return `<h4 class="map-sub">Photos &amp; colours</h4>
     <ul class="map-places-list mi-people">${list.map((x) =>
-    `<li><button class="map-plrow" data-map-iconfor="${esc(x.key)}" type="button">
-      <span class="people-plg mi-plg">${esc(x.emoji || (x.pet ? '🐾' : '😀'))}</span>
+    `<li><button class="map-plrow" data-map-lookfor="${esc(x.key)}" type="button">
+      <span class="mi-whog${x.pet ? ' pet' : ''}" aria-hidden="true" style="--h:${esc(x.hue)}">${x.glyph}</span>
       <b>${esc(x.name)}${x.me ? '<s class="map-you">you</s>' : ''}${x.pet ? '<s class="map-you">pet</s>' : ''}</b>
       <span class="people-go">${svg('chevron_right')}</span></button></li>`).join('')}</ul>`;
 }
@@ -1645,9 +1635,9 @@ export function createMapTab(deps) {
        — absent rather than present and broken. */
     collector: { shell: null, state: null, busy: false, asked: false },
     sheet: null, edit: null,
-    /* The icon chooser: the catalog (fetched once, on first open) and the
-       draft being edited, or null when the sheet is shut. */
-    iconCat: null, iconEdit: null, iconRecent: [],
+    /* The look chooser: the accent colours (fetched once, on first open) and
+       the draft being edited, or null when the sheet is shut. */
+    accents: null, lookEdit: null,
     built: false, timer: 0, bump: 0, fitFor: null, hasView: false,
     L: null, map: null, tiles: null, mapErr: null,
     marks: new Map(), circles: new Map(), labels: new Map(),
@@ -1670,21 +1660,25 @@ export function createMapTab(deps) {
    * differed from their name.
    */
   const mePerson = () => (st.people || []).find((p) => p.is_me === true) || null;
-  /** Everybody whose icon this session may set (the server's `can_icon`), you first. */
-  const iconPeople = () => {
-    const ps = (st.people || []).filter((p) => p.can_icon);
+  /** Everybody whose look this session may set (the server's `can_look`), you first. */
+  const lookPeople = () => {
+    const ps = (st.people || []).filter((p) => p.can_look);
     return [...ps.filter((p) => p.is_me), ...ps.filter((p) => !p.is_me)];
   };
 
-  const view = () => ({
-    ...st,
-    canEdit: canEdit(),
-    meHasFix: !!(canEdit() && mePerson() && hasFix(mePerson())),
-    meIcon: mePerson()?.can_icon ? (emojiOf(mePerson()) || '😀') : null,
-    iconPeople: iconPeople().length > 1 ? iconPeople().map((p) => ({
-      key: p.key, name: p.name, emoji: emojiOf(p), pet: isPet(p), me: !!p.is_me,
-    })) : [],
-  });
+  const view = () => {
+    const all = st.people || [];
+    const ini = peopleInitials(all);
+    return {
+      ...st,
+      canEdit: canEdit(),
+      meHasFix: !!(canEdit() && mePerson() && hasFix(mePerson())),
+      lookPeople: lookPeople().map((p) => ({
+        key: p.key, name: p.name, pet: isPet(p), me: !!p.is_me, glyph: glyphHtml(p, ini.get(p.key) || '?'),
+        hue: hueOf(p, all.findIndex((x) => x.key === p.key)),
+      })),
+    };
+  };
 
   /* ---------------------------------------------------------- fetching -- */
 
@@ -1953,15 +1947,8 @@ export function createMapTab(deps) {
       }
     }
 
-    /* "My icon" in the map's corner: your own emoji, the way in to change it. */
-    const mine = $id('map-myicon');
-    if (mine) {
-      mine.hidden = !v.meIcon;
-      if (v.meIcon && mine.dataset.emo !== v.meIcon) { mine.textContent = v.meIcon; mine.dataset.emo = v.meIcon; }
-    }
-
     const sheet = $id('map-sheet');
-    if (sheet && !st.edit && !st.iconEdit) {
+    if (sheet && !st.edit && !st.lookEdit) {
       sheet.classList.remove('mi-open');
       sheet.hidden = st.sheet !== 'places';
       sheet.innerHTML = st.sheet === 'places' ? placesSheetHtml(v) : '';
@@ -2535,7 +2522,7 @@ export function createMapTab(deps) {
   function closeSheets() {
     st.edit = null;
     st.sheet = null;
-    st.iconEdit = null;
+    st.lookEdit = null;
     const sheet = $id('map-sheet');
     if (sheet) { sheet.hidden = true; sheet.innerHTML = ''; sheet.classList.remove('mi-open'); }
     dropEditLayers();
@@ -2681,108 +2668,67 @@ export function createMapTab(deps) {
 
   /* ------------------------------------------------------------- events */
 
-  /* ------------------------------------------------------ the icon sheet -- */
+  /* ------------------------------------------------------ the look sheet -- */
 
-  /** The person with the draft applied, for the live preview. */
+  /** The person with the draft accent applied, for the live preview. */
   function withDraft(p) {
-    const e = st.iconEdit, c = st.iconCat;
-    const i = c && e.icon ? c.icons.find((x) => x.id === e.icon) : null;
-    const r = c && e.ring ? (c.rings || []).find((x) => x.key === e.ring) : null;
-    return { ...p, icon: i ? { id: i.id, emoji: i.emoji, label: i.label } : null, ring: r ? { key: r.key, hue: r.hue } : null,
-      photo: p.photo ? { ...p.photo, on: !!e.photo } : null };
+    const e = st.lookEdit;
+    const r = e.ring ? (st.accents.rings || []).find((x) => x.key === e.ring) : null;
+    return { ...p, ring: r ? { key: r.key, hue: r.hue } : null };
   }
 
   /** The marker exactly as the map will draw it, on a light and a dark tile. */
   function previewNow() {
     const ps = st.people || [];
-    const idx = ps.findIndex((x) => x.key === st.iconEdit.key);
+    const idx = ps.findIndex((x) => x.key === st.lookEdit.key);
     const p = withDraft(ps[idx]);
     const ini = peopleInitials(ps).get(p.key) || '?';
     /* Drawn as recent, unpaused and selected whatever the person's real
-       state: it is showing the icon, not where they are. The label reads
+       state: it is showing the look, not where they are. The label reads
        "now" for the same reason. */
     const shown = { ...p, stale: false, paused: null, last_ms: st.now || Date.now(), speed_mps: null, fun: null, since_ms: null };
     return previewHtml(pinHtml(shown, hueOf(p, idx), ini, st.now || Date.now(), { key: p.key }));
   }
 
-  /** The tab, search and recents applied: the ids the grid shows, in order. */
-  function shownIds() {
-    const e = st.iconEdit;
-    const p = (st.people || []).find((x) => x.key === e.key);
-    return filterIcons(st.iconCat.icons, e.q, e.cat, { suggested: suggestedIds(st.iconCat, isPet(p || {})), recent: st.iconRecent || [] });
-  }
-
-  function renderIconSheet() {
-    const e = st.iconEdit;
+  function renderLookSheet() {
+    const e = st.lookEdit;
     const ps = st.people || [];
     const p = ps.find((x) => x.key === e.key);
     const ini = peopleInitials(ps);
     const sheet = $id('map-sheet');
-    sheet.innerHTML = iconSheetHtml({
+    sheet.innerHTML = lookSheetHtml({
       person: p,
-      people: iconPeople().map((x) => ({ key: x.key, name: x.name, pet: isPet(x), glyph: glyphHtml(x, ini.get(x.key) || '?'),
-        hue: hueOf(x, ps.findIndex((y) => y.key === x.key)) })),
-      catalog: st.iconCat, draft: e, preview: previewNow(), q: e.q, cat: e.cat, recent: st.iconRecent || [], stored: e.stored,
-      uploading: !!e.uploading,
+      people: lookPeople().length > 1 ? lookPeople().map((x) => ({ key: x.key, name: x.name, pet: isPet(x), glyph: glyphHtml(x, ini.get(x.key) || '?'),
+        hue: hueOf(x, ps.findIndex((y) => y.key === x.key)) })) : [],
+      rings: st.accents.rings, draft: e, preview: previewNow(),
+      glyph: glyphHtml(p, ini.get(p.key) || '?'), hue: hueOf(withDraft(p), ps.indexOf(p)), uploading: !!e.uploading,
     });
     sheet.classList.add('mi-open');
     sheet.hidden = false;
   }
 
-  async function openIconSheet(key) {
+  async function openLookSheet(key) {
     const p = (st.people || []).find((x) => x.key === key);
-    if (!p || !p.can_icon) return;
-    if (!st.iconCat) {
-      try { st.iconCat = await apiJson('/api/v1/people/icons'); } catch { st.iconCat = null; }
-      if (!st.iconCat || !Array.isArray(st.iconCat.icons)) { st.iconCat = null; banner('Couldn’t load the icons. Try again.'); return; }
+    if (!p || !p.can_look) return;
+    if (!st.accents) {
+      try { st.accents = await apiJson('/api/v1/people/accents'); } catch { st.accents = null; }
+      if (!st.accents || !Array.isArray(st.accents.rings)) { st.accents = null; banner('Couldn’t load the colours. Try again.'); return; }
     }
-    const switching = !!st.iconEdit;
+    const switching = !!st.lookEdit;
     st.edit = null;
     dropEditLayers();
     st.sheet = null;
-    st.iconRecent = loadRecent();
-    st.iconEdit = {
-      key, icon: p.icon?.id || null, ring: p.ring?.key || null, stored: !!p.icon,
-      /* Whether the map draws the photo: what is stored, until a pick changes it. */
-      photo: !!(p.photo && p.photo.on), uploading: false,
-      /* A half-typed search survives switching person; the tab goes back to
-         Suggested, because a pet's suggestions are not a person's. */
-      q: switching ? st.iconEdit.q : '', cat: 'suggested', saving: false,
-    };
-    renderIconSheet();
-    /* The keyboard where there is one; on a phone, focusing the search would
-       throw the on-screen keyboard over the grid, so the dialog takes focus. */
-    const fine = typeof matchMedia === 'function' && matchMedia('(pointer: fine)').matches;
-    const target = switching ? host().querySelector(`[data-mi-person="${CSS.escape(key)}"]`)
-      : fine ? $id('mi-q') : host().querySelector('.mi-sheet');
+    st.lookEdit = { key, ring: p.ring?.key || null, uploading: false, saving: false };
+    renderLookSheet();
+    /* The dialog takes focus (on the person's tab when switching), so the
+       keyboard works from the first press. */
+    const target = switching ? host().querySelector(`[data-mi-person="${CSS.escape(key)}"]`) : host().querySelector('.mi-sheet');
     target?.focus({ preventScroll: true });
   }
 
-  /** Re-apply the search and tab to the grid. The header does not move. */
-  function refilter(resetScroll = false) {
-    const e = st.iconEdit;
-    if (!e || !st.iconCat) return;
-    const ids = shownIds();
-    const grid = $id('mi-grid');
-    if (grid) grid.innerHTML = gridHtml(st.iconCat.icons, ids, e.icon);
-    const chips = $id('mi-chips');
-    if (chips) {
-      chips.innerHTML = tabsHtml(st.iconCat, e.q ? '' : e.cat, (st.iconRecent || []).length > 0);
-      chips.querySelector('.mi-chip.on')?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
-    }
-    const none = $id('mi-none');
-    if (none) none.hidden = ids.length > 0;
-    if (resetScroll) { const body = $id('mi-body'); if (body) body.scrollTop = 0; }
-  }
-
+  /** Redraw the parts the accent and an upload change; the header does not move. */
   function repaintChoice() {
-    const e = st.iconEdit, el = host();
-    for (const b of el.querySelectorAll('[data-mi-icon]')) {
-      const on = b.dataset.miIcon === e.icon;
-      b.classList.toggle('on', on);
-      b.setAttribute('aria-selected', on ? 'true' : 'false');
-      if (e.icon) b.tabIndex = on ? 0 : -1;
-    }
+    const e = st.lookEdit, el = host();
     for (const b of el.querySelectorAll('[data-mi-ring]')) {
       const on = b.dataset.miRing === (e.ring || '');
       b.classList.toggle('on', on);
@@ -2790,8 +2736,9 @@ export function createMapTab(deps) {
     }
     const row = $id('mi-photo');
     if (row) {
-      const p = (st.people || []).find((x) => x.key === e.key);
-      row.outerHTML = photoRowHtml(p, e, !!e.uploading);
+      const ps = st.people || [];
+      const p = ps.find((x) => x.key === e.key);
+      row.outerHTML = photoRowHtml(p, glyphHtml(p, peopleInitials(ps).get(p.key) || '?'), hueOf(withDraft(p), ps.indexOf(p)), !!e.uploading);
     }
     const pv = $id('mi-preview');
     if (pv) pv.innerHTML = previewNow();
@@ -2821,9 +2768,9 @@ export function createMapTab(deps) {
 
   const photoErr = (msg) => { const err = $id('mi-err'); if (err) { err.hidden = false; err.textContent = msg; } };
 
-  /** Upload (or replace) the person's photo. Uploading it chooses it. */
+  /** Upload (or replace) the person's photo. It is saved, and on the map, at once. */
   async function uploadPhoto(file) {
-    const e = st.iconEdit;
+    const e = st.lookEdit;
     if (!e || !file || e.uploading) return;
     e.uploading = true; repaintChoice();
     let r = null, d = null;
@@ -2842,58 +2789,30 @@ export function createMapTab(deps) {
       return;
     }
     st.people = (st.people || []).map((p) => (p.key === e.key ? { ...p, photo: d.photo } : p));
-    e.photo = true;
-    renderIconSheet();
+    renderLookSheet();
     banner('Photo saved. It’s on the map.', 'ok');
     paint();
   }
 
-  /** Delete the stored photo; the map goes back to the emoji or initials. */
+  /** Delete the stored photo; the map goes back to the initials. */
   async function removePhoto() {
-    const e = st.iconEdit;
+    const e = st.lookEdit;
     if (!e || e.uploading) return;
     let r = null;
     try { r = await api(`/api/v1/people/${encodeURIComponent(e.key)}/photo`, { method: 'DELETE' }); } catch { r = null; }
     if (!r || !r.ok) { photoErr(r && r.status === 403 ? 'Only they or an admin can change this.' : 'Couldn’t remove the photo. Try again.'); return; }
     st.people = (st.people || []).map((p) => (p.key === e.key ? { ...p, photo: null } : p));
-    e.photo = false;
-    renderIconSheet();
+    renderLookSheet();
     banner('Photo removed.', 'ok');
     paint();
   }
 
-  /** Arrow keys walk the grid and pick as they go; Enter saves. */
-  function gridKey(ev) {
-    const cells = [...host().querySelectorAll('#mi-grid [data-mi-icon]')];
-    const i = cells.indexOf(ev.target);
-    if (i < 0) return false;
-    if (ev.key === 'Enter') { ev.preventDefault(); st.iconEdit.icon = cells[i].dataset.miIcon; st.iconEdit.photo = false; repaintChoice(); saveIcon(false); return true; }
-    const top = cells[0].offsetTop;
-    const cols = Math.max(1, cells.filter((c) => c.offsetTop === top).length);
-    const to = gridMove(i, ev.key, cols, cells.length);
-    if (to == null) return false;
+  /** Escape closes the look sheet. True if handled. */
+  function lookKey(ev) {
+    if (!st.lookEdit || ev.key !== 'Escape') return false;
     ev.preventDefault();
-    const cell = cells[to];
-    st.iconEdit.icon = cell.dataset.miIcon;
-    st.iconEdit.photo = false;
-    repaintChoice();
-    cell.focus({ preventScroll: true });
-    cell.scrollIntoView?.({ block: 'nearest' });
+    closeSheets();
     return true;
-  }
-
-  /** Every key that belongs to the icon sheet. True if handled. */
-  function iconKey(ev) {
-    if (!st.iconEdit) return false;
-    if (ev.key === 'Escape') { ev.preventDefault(); closeSheets(); return true; }
-    if (ev.target.id === 'mi-q' && (ev.key === 'Enter' || ev.key === 'ArrowDown')) {
-      ev.preventDefault();
-      const first = host().querySelector('#mi-grid [data-mi-icon]');
-      if (first) first.focus();
-      return true;
-    }
-    if (ev.target.closest?.('#mi-grid')) return gridKey(ev);
-    return false;
   }
 
   /** Pause (`choice` = '1h' | 'morning' | 'resume') or resume (null). */
@@ -2923,17 +2842,13 @@ export function createMapTab(deps) {
     void load();
   }
 
-  async function saveIcon(clear) {
-    const e = st.iconEdit;
+  async function saveLook() {
+    const e = st.lookEdit;
     if (!e || e.saving) return;
     e.saving = true;
-    /* Remove leaves the accent alone (the server keeps a `ring` the body
-       does not mention); Save sends both. */
-    const hasPhoto = !!(st.people || []).find((p) => p.key === e.key)?.photo;
-    const body = clear ? { icon: null } : { icon: e.icon, ring: e.ring, ...(hasPhoto ? { photo: !!e.photo } : {}) };
     let r = null, d = null;
     try {
-      r = await api(`/api/v1/people/${encodeURIComponent(e.key)}/icon`, { method: 'PUT', body: JSON.stringify(body) });
+      r = await api(`/api/v1/people/${encodeURIComponent(e.key)}/icon`, { method: 'PUT', body: JSON.stringify({ ring: e.ring }) });
       d = await bodyOf(r);
     } catch { r = null; }
     if (!r || !r.ok) {
@@ -2942,43 +2857,23 @@ export function createMapTab(deps) {
       if (err) { err.hidden = false; err.textContent = r && r.status === 403 ? 'Only they or an admin can change this.' : 'Couldn’t save. Try again.'; }
       return;
     }
-    if (!clear && e.icon) st.iconRecent = pushRecent(e.icon);
-    st.people = (st.people || []).map((p) => (p.key === e.key
-      ? { ...p, icon: d?.icon ?? null, ring: d?.ring ?? null, ...(d && 'photo' in d ? { photo: d.photo } : {}) } : p));
+    st.people = (st.people || []).map((p) => (p.key === e.key ? { ...p, ring: d?.ring ?? null } : p));
     closeSheets();
-    banner(clear ? 'Back to initials.' : !clear && e.photo && hasPhoto ? 'Photo on the map.' : 'Icon saved.', 'ok');
+    banner('Saved.', 'ok');
   }
 
-  /** Every tap that belongs to the icon sheet or opens it. True if handled. */
-  function iconClick(ev) {
-    const open = ev.target.closest('[data-map-iconfor]');
-    if (open) { openIconSheet(open.dataset.mapIconfor); return true; }
-    if (ev.target.closest('[data-map-myicon]')) {
-      const me = mePerson() || iconPeople()[0];
-      if (me) openIconSheet(me.key);
-      return true;
-    }
-    const e = st.iconEdit;
+  /** Every tap that belongs to the look sheet or opens it. True if handled. */
+  function lookClick(ev) {
+    const open = ev.target.closest('[data-map-lookfor]');
+    if (open) { openLookSheet(open.dataset.mapLookfor); return true; }
+    const e = st.lookEdit;
     if (!e) return false;
     const who = ev.target.closest('[data-mi-person]');
-    if (who) { if (who.dataset.miPerson !== e.key) openIconSheet(who.dataset.miPerson); return true; }
-    const ic = ev.target.closest('[data-mi-icon]');
-    /* Picking an icon is picking it over the photo (which stays stored). */
-    if (ic) { e.icon = ic.dataset.miIcon; e.photo = false; repaintChoice(); return true; }
-    if (ev.target.closest('[data-mi-photo]')) { e.photo = true; repaintChoice(); return true; }
+    if (who) { if (who.dataset.miPerson !== e.key) openLookSheet(who.dataset.miPerson); return true; }
     if (ev.target.closest('[data-mi-photodel]')) { removePhoto(); return true; }
     const ring = ev.target.closest('[data-mi-ring]');
     if (ring) { e.ring = ring.dataset.miRing || null; repaintChoice(); return true; }
-    const cat = ev.target.closest('[data-mi-cat]');
-    if (cat) {
-      e.cat = cat.dataset.miCat;
-      /* Picking a tab means browsing it: the search gives way. */
-      if (e.q) { e.q = ''; const q = $id('mi-q'); if (q) q.value = ''; }
-      refilter(true);
-      return true;
-    }
-    if (ev.target.closest('[data-mi-save]')) { saveIcon(false); return true; }
-    if (ev.target.closest('[data-mi-reset]')) { saveIcon(true); return true; }
+    if (ev.target.closest('[data-mi-save]')) { saveLook(); return true; }
     /* A tap on the dim backdrop around the desktop panel is Cancel. */
     if (ev.target.id === 'map-sheet' && $id('map-sheet').classList.contains('mi-open')) { closeSheets(); return true; }
     return false;
@@ -2989,7 +2884,7 @@ export function createMapTab(deps) {
     el.addEventListener('click', (ev) => {
       // The sheets' own taps, before anything underneath them.
       if (ev.target.closest('[data-map-cancel]')) { closeSheets(); return; }
-      if (iconClick(ev)) return;
+      if (lookClick(ev)) return;
       if (ev.target.closest('[data-map-save]')) { save(); return; }
       if (ev.target.closest('[data-map-del]')) { askDelete(); return; }
       const ic = ev.target.closest('[data-map-icon]');
@@ -3079,7 +2974,7 @@ export function createMapTab(deps) {
 
     // Done on the keyboard saves it, like any one-field form.
     el.addEventListener('keydown', (ev) => {
-      if (iconKey(ev)) return;
+      if (lookKey(ev)) return;
       if (ev.key === 'Enter' && ev.target.id === 'map-name') { ev.preventDefault(); save(); }
       /* The row is a div so it can carry the Ask pill, which means it has to
          answer the keyboard itself. */
@@ -3102,10 +2997,6 @@ export function createMapTab(deps) {
 
     /* The day's name is a native date input. `change` fires once the wheel
        settles on iOS, and on every pick elsewhere. */
-    el.addEventListener('input', (ev) => {
-      if (ev.target.id === 'mi-q' && st.iconEdit) { st.iconEdit.q = ev.target.value; refilter(true); }
-    });
-
     el.addEventListener('change', (ev) => {
       if (ev.target.matches?.('[data-map-date]') && ev.target.value) setDay(ev.target.value);
       if (ev.target.matches?.('[data-mi-upload]')) {
@@ -3117,14 +3008,12 @@ export function createMapTab(deps) {
 
     /* A photo that will not load (deleted, offline, signed out) is never a
        broken-image box: remember it and redraw, and every pin, row and tile
-       falls back to the emoji or initials. `error` does not bubble, so this
+       falls back to the initials. `error` does not bubble, so this
        listens in the capture phase. */
     el.addEventListener('error', (ev) => {
       const img = ev.target;
       if (!(img && img.tagName === 'IMG' && img.dataset && img.dataset.pho)) return;
       if (photoFailed(img.getAttribute('src'))) {
-        const tile = img.closest('.mi-phtile');
-        if (tile) { tile.classList.add('empty'); img.replaceWith('📷'); }
         paint();
       }
     }, true);

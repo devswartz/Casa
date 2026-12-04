@@ -12,7 +12,7 @@
  *  - the same QUIET HOURS (the viewer's place-alert quiet hours),
  *  - the same PERMISSION rule: the viewer's role may open the `people`
  *    surface AND the person's `visible_to` lists that role,
- *  - the same APNs channel (src/push.ts), the same emoji prefix.
+ *  - the same APNs channel (src/push.ts).
  *
  * WHAT IT READS, read-only through People's public surface: `alertView()`
  * (the visit machine's current place, already through hysteresis and the dwell
@@ -348,7 +348,6 @@ export interface SmartDeps {
   };
   /** Sharing paused = no location. Absent: nobody is ever paused. */
   isPaused?: (person: string) => boolean;
-  emojiOf?: (person: string) => string;
   /** Template picker, `n` → [0, n). Math.random when absent; tests pass seededPicker(). */
   pick?: (n: number) => number;
   viewers: () => Viewer[];
@@ -671,9 +670,7 @@ export class SmartAlerts {
     const pool = smartPool({ kind: ev.kind, place: ev.place });
     const index = pickIndex(pool.list.length, this.lastLine.get(pool.key), this.deps.pick ?? randomPicker);
     this.lastLine.set(pool.key, index);
-    let emoji = '';
-    try { emoji = this.deps.emojiOf?.(pc.key) ?? ''; } catch { /* no emoji is fine */ }
-    const words = (self: boolean) => smartText({ kind: ev.kind, who: pc.name, place: ev.place, min: ev.min, time: ev.time, emoji }, index, self);
+    const words = (self: boolean) => smartText({ kind: ev.kind, who: pc.name, place: ev.place, min: ev.min, time: ev.time }, index, self);
     const base = { at: now, person: pc.key, kind: ev.kind, place: ev.place, title: words(false).title, dry_run: dry, skipped };
     if (send.length === 0) return this.record({ ...base, to: [], errors: [] });
     const errors: string[] = [];

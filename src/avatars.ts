@@ -1,6 +1,6 @@
 /**
  * PHOTO AVATARS: a picture of each household member (Miley's collar
- * included) that the Map can draw instead of their emoji.
+ * included) that the Map draws as their pin.
  *
  * THE PHOTOS ARE NEVER IN THE REPO. The repo is public; a photo of a person
  * lives only under `<dataDir>/avatars/` (data/ is gitignored) and is served
@@ -36,8 +36,8 @@
  *
  * STORAGE: files named `<key>.<v>.<size>.webp`, `v` the upload's millisecond
  * stamp, so a URL carrying `?v=` can be cached forever; one row per person in
- * casa.db (`person_photos`) holds `v` and whether the map uses the photo
- * (`on`). The row is written after the files and old files are removed after
+ * casa.db (`person_photos`) holds `v`. (Its `on_map` column, from when a
+ * photo competed with an emoji, is always written 1 and never read.) The row is written after the files and old files are removed after
  * the row, so a crash mid-way leaves an orphan file, never a row pointing at
  * nothing.
  */
@@ -311,7 +311,7 @@ export async function processPhoto(buf: Buffer): Promise<{ map: Buffer; full: Bu
   return { map: await out(MAP_PX, 86), full: await out(FULL_PX, 88), frame };
 }
 
-export interface PhotoMeta { v: number; on: boolean }
+export interface PhotoMeta { v: number }
 /** What a /api/v1/people row carries: present only when a photo is stored. */
 export interface RowPhoto extends PhotoMeta { map: string; full: string }
 
@@ -351,8 +351,8 @@ export class Avatars {
     const dv = Number(this.db.pragma('data_version', { simple: true }));
     if (dv !== this.seen) { this.seen = dv; this.cache = null; }
     if (!this.cache) {
-      this.cache = new Map((this.db.prepare('SELECT person,v,on_map FROM person_photos').all() as Array<{ person: string; v: number; on_map: number }>)
-        .map((r) => [r.person, { v: r.v, on: r.on_map === 1 }]));
+      this.cache = new Map((this.db.prepare('SELECT person,v FROM person_photos').all() as Array<{ person: string; v: number }>)
+        .map((r) => [r.person, { v: r.v }]));
     }
     return this.cache;
   }
@@ -393,8 +393,7 @@ export class Avatars {
   }
 
   /**
-   * Process and store an upload, and switch the map to it (uploading a photo
-   * is choosing it). Throws PhotoRejected for bad input.
+   * Process and store an upload. Throws PhotoRejected for bad input.
    */
   async put(person: string, buf: Buffer, by: string): Promise<{ meta: PhotoMeta; frame: Frame }> {
     if (!SAFE_KEY.test(person)) throw new PhotoRejected('unsupported person key');
@@ -412,14 +411,6 @@ export class Avatars {
     this.cache = null;
     this.sweep(person, v);
     return { meta: this.meta(person)!, frame };
-  }
-
-  /** Map uses the photo (true) or the emoji/initials (false). Null when there is no photo. */
-  use(person: string, on: boolean, by: string): PhotoMeta | null {
-    if (!this.meta(person)) return null;
-    this.db.prepare('UPDATE person_photos SET on_map=?, updated_ms=?, updated_by=? WHERE person=?').run(on ? 1 : 0, this.now(), by, person);
-    this.cache = null;
-    return this.meta(person);
   }
 
   /** Delete the photo. True if there was one. */

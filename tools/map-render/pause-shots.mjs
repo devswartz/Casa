@@ -13,16 +13,16 @@ const work = { id: 'work', name: 'Work', lat: LAT + 0.02, lon: LON - 0.03, radiu
 const person = (key, name, o = {}) => ({ key, name, kind: 'person', locate: true, state: 'away', place_id: null, place_name: null,
   since_ms: NOW - 3_600_000, lat: LAT, lon: LON, accuracy: 6, distance_m: 0, bearing: 'N', battery: 76, battery_state: 'not_charging',
   geocode: null, last_ms: NOW - 40_000, speed_mps: null, speed_src: null, stale: false, gap: false, source: 'casa:ios', is_me: false,
-  icon: null, ring: null, can_icon: true, can_pause: false, paused: null, ...o });
+  ring: null, can_look: true, can_pause: false, paused: null, ...o });
 // "Paused until 3:40 PM" style: an hour and a bit from now, on the minute.
 const UNTIL = Math.ceil((NOW + 75 * 60_000) / 60_000) * 60_000;
 const scenario = { who: 'me', pause: { devon: null, vida: null } };
 const peopleNow = () => {
   const me = scenario.who;
   const devon = person('devon', 'Devon Swartz', { is_me: me === 'devon', can_pause: me === 'devon', lat: LAT + 0.012, lon: LON + 0.02, distance_m: 2100,
-    last_ms: NOW - 50 * 60_000, paused: scenario.pause.devon, icon: { id: 'fox', emoji: '🦊', label: 'Fox' }, ring: { key: 'coral', hue: '8 82%' } });
+    last_ms: NOW - 50 * 60_000, paused: scenario.pause.devon, ring: { key: 'coral', hue: '8 82%' } });
   const vida = person('vida', 'Vida Swartz', { is_me: me === 'vida', can_pause: me === 'vida', place_id: 'home', place_name: 'Home', state: 'home',
-    lat: LAT, lon: LON, last_ms: NOW - 3 * 60_000, paused: scenario.pause.vida, icon: { id: 'unicorn', emoji: '🦄', label: 'Unicorn' }, ring: { key: 'violet', hue: '268 70%' } });
+    lat: LAT, lon: LON, last_ms: NOW - 3 * 60_000, paused: scenario.pause.vida, ring: { key: 'violet', hue: '268 70%' } });
   return [devon, vida];
 };
 const writes = [];
