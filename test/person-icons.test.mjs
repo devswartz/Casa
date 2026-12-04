@@ -461,11 +461,17 @@ test('marker: the glyph floats — no disc, no ring, no pin body — and every s
 test('marker CSS: nothing draws a circle round a person; 44 px tap box; reduced motion respected', () => {
   const css = readFileSync(join(root, 'web/assets/styles.css'), 'utf8');
   const rules = [...css.replace(/\/\*[\s\S]*?\*\//g, '').matchAll(/([^{}]+)\{([^{}]*)\}/g)].map((m) => ({ sel: m[1].trim(), body: m[2] }));
-  const mk = rules.filter((r) => /\.people-mk\b/.test(r.sel) && !/::after/.test(r.sel));
+  /* A PHOTO is the one exception (src/avatars.ts): a face has to be clipped
+     to a circle, and its ring in the accent is what tells two faces apart
+     at 36 px. It is the glyph, not a disc behind one. */
+  const mk = rules.filter((r) => /\.people-mk\b/.test(r.sel) && !/::after/.test(r.sel) && !/\bpho\b/.test(r.sel));
   assert.ok(mk.length >= 6, 'the marker rules are where this test looks');
   for (const r of mk) {
     assert.ok(!/border-radius|background|box-shadow|border:/.test(r.body), `${r.sel} paints a shape: ${r.body}`);
   }
+  const pho = rules.find((r) => r.sel === '.people-mk b.pho');
+  assert.match(pho.body, /border-radius:50%/);
+  assert.match(pho.body, /border:3px solid hsl\(var\(--h/, 'the photo\'s ring is the person\'s accent');
   const base = rules.find((r) => r.sel === '.people-mk');
   assert.match(base.body, /width:44px;height:44px/);
   // The ground shadow is a soft blur that fades out, not a filled disc.

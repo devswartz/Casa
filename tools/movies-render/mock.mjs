@@ -64,9 +64,11 @@ export function startMock(webroot, { media = '/tmp/mv-media', surfaces = ['media
   };
   const srv = http.createServer(async (req, res) => {
     const u = new URL(req.url, 'http://x'); const p = u.pathname;
-    let body = ''; for await (const c of req) body += c;
+    const chunks = []; for await (const c of req) chunks.push(c);
+    const raw = Buffer.concat(chunks); const body = raw.toString('utf8');
     if (p.startsWith('/api/')) T.state.last = p;
-    const B = body ? JSON.parse(body) : {};
+    /* A non-JSON body (a photo upload) arrives as `{ bytes, type }`. */
+    let B; try { B = body ? JSON.parse(body) : {}; } catch { B = { bytes: raw.length, type: req.headers['content-type'] || '' }; }
     if (p === '/api/v1/me') return json(res, 200, { name: 'Devon', surfaces: surfaces.map((name) => ({ name })) });
     if (p === '/api/v1/rooms') return json(res, 200, { rooms: [] });
     if (p === '/api/v1/apps') return json(res, 200, { apps: [] });

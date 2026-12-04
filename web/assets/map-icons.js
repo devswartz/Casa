@@ -26,11 +26,39 @@ export const ringHue = (p, fallback) => (p && p.ring && typeof p.ring.hue === 's
 /** The emoji on a row, or null. */
 export const emojiOf = (p) => (p && p.icon && typeof p.icon.emoji === 'string' && p.icon.emoji ? p.icon.emoji : null);
 
+/*
+ * PHOTOS (src/avatars.ts). A row carries `photo` ({ v, on, map, full }) when
+ * one is stored; the map draws it only when `on`. A photo that fails to load
+ * is remembered here for the life of the page, and every later render falls
+ * back to the emoji or initials — a pin is never a broken-image box.
+ */
+const FAILED = new Set();
+
+/** The photo URL to draw for `p` at `size`, or null (none, not chosen, or failed). */
+export function photoOf(p, size = 'map') {
+  const ph = p && p.photo;
+  const u = ph && ph.on && typeof ph[size] === 'string' ? ph[size] : null;
+  return u && !FAILED.has(u) ? u : null;
+}
+
+/** An <img> of ours failed: never draw that URL again this page. True if it was new. */
+export function photoFailed(url) {
+  if (!url || FAILED.has(url)) return false;
+  FAILED.add(url);
+  return true;
+}
+
+/** Which of the three a marker or avatar draws: 'pho', 'emo' or 'ini'. */
+export const glyphKind = (p) => (photoOf(p) ? 'pho' : emojiOf(p) ? 'emo' : 'ini');
+
 /**
- * What a marker or an avatar shows: the chosen emoji, or the initials. The
- * `emo` class sizes an emoji up; initials keep their own typography.
+ * What a marker or an avatar shows: the photo when chosen, else the chosen
+ * emoji, else the initials. The `emo` class sizes an emoji up; initials keep
+ * their own typography; `pho` is a circle in the accent ring (styles.css).
  */
 export function glyphHtml(p, initials) {
+  const u = photoOf(p);
+  if (u) return `<b class="pho"><img src="${esc(u)}" alt="" decoding="async" draggable="false" data-pho="1"></b>`;
   const e = emojiOf(p);
   return e ? `<b class="emo" aria-hidden="true">${esc(e)}</b>` : `<b class="ini">${esc(initials)}</b>`;
 }
@@ -214,7 +242,7 @@ export function iconSheetHtml(d) {
   const who = (d.people || []).length > 1
     ? `<div class="mi-who" role="tablist" aria-label="Whose icon">${d.people.map((x) =>
       `<button class="mi-whob${x.key === person.key ? ' on' : ''}" data-mi-person="${esc(x.key)}" type="button" role="tab"
-        aria-selected="${x.key === person.key ? 'true' : 'false'}"><span class="mi-whog${x.pet ? ' pet' : ''}" aria-hidden="true">${x.glyph}</span>
+        aria-selected="${x.key === person.key ? 'true' : 'false'}"><span class="mi-whog${x.pet ? ' pet' : ''}" aria-hidden="true"${x.hue ? ` style="--h:${esc(x.hue)}"` : ''}>${x.glyph}</span>
         <s>${esc(firstWord(x.name))}</s></button>`).join('')}</div>`
     : '';
   const accents = [{ key: '', word: 'Automatic', hue: null }, ...(catalog.rings || [])].map((r) =>
@@ -235,6 +263,7 @@ export function iconSheetHtml(d) {
       <div class="mi-chips" role="tablist" aria-label="Categories" id="mi-chips">${tabsHtml(catalog, cat, recent.length > 0)}</div>
     </div>
     <div class="mi-body" id="mi-body">
+      ${photoRowHtml(person, draft, d.uploading)}
       <div class="mi-grid" id="mi-grid" role="listbox" aria-label="Icons">${gridHtml(catalog.icons, ids, draft.icon)}</div>
       <p class="mi-none" id="mi-none"${ids.length ? ' hidden' : ''}>Nothing matches that. Try “dog”, “car” or “star”.</p>
       <div class="mi-accent">
@@ -251,6 +280,33 @@ export function iconSheetHtml(d) {
         <button class="mi-save" data-mi-save="1" type="button">Save</button>
       </div>
     </div>
+  </div>`;
+}
+
+/**
+ * THE PHOTO ROW, first in the chooser's body. With a photo stored: the map
+ * version as a tile you pick like any icon (it shows "on" while the map uses
+ * it), Replace and Remove. Without: Add photo. The file input sits inside its
+ * label, so a tap opens the camera roll with no script in between.
+ *
+ * `draft.photo` is the choice being made; `person.photo` what is stored.
+ */
+export function photoRowHtml(person, draft, uploading = false) {
+  const ph = person && person.photo;
+  const on = !!(ph && draft && draft.photo);
+  const name = firstWord(person && (person.name || person.key));
+  const tile = ph
+    ? `<button class="mi-phtile${on ? ' on' : ''}" data-mi-photo="1" type="button" aria-pressed="${on ? 'true' : 'false'}"
+        aria-label="Use ${esc(name)}’s photo" title="Photo"><img src="${esc(ph.map)}" alt="" draggable="false" data-pho="1"></button>`
+    : '<span class="mi-phtile empty" aria-hidden="true">📷</span>';
+  const words = uploading ? 'Uploading…'
+    : !ph ? 'Upload one from your camera roll'
+      : on ? 'On the map' : 'Tap it to use it on the map';
+  return `<div class="mi-photo${uploading ? ' busy' : ''}" id="mi-photo">
+    ${tile}
+    <span class="mi-phwords"><b>Photo</b><s>${esc(words)}</s></span>
+    <label class="mi-phup${uploading ? ' disabled' : ''}">${ph ? 'Replace' : 'Add photo'}<input type="file" accept="image/*" data-mi-upload="1" hidden${uploading ? ' disabled' : ''}></label>
+    ${ph ? `<button class="mi-phdel" data-mi-photodel="1" type="button"${uploading ? ' disabled' : ''}>Remove</button>` : ''}
   </div>`;
 }
 

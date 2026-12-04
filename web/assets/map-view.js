@@ -48,7 +48,7 @@ import { fmtShortDistance, fmtSpeed } from './units.js?v=41';
 /* The line itself: loose readings dropped, split at silences, thinned and
    curved. Pure arithmetic, kept in its own module so it is testable alone. */
 import { GAP_MS, goodFixes, routeLine } from './route-line.js?v=41';
-import { emojiOf, fanOffsets, filterIcons, glyphHtml, gridHtml, gridMove, iconSheetHtml, loadRecent, previewHtml, pushRecent, ringHue, shortAgo, suggestedIds, tabsHtml } from './map-icons.js?v=41';
+import { emojiOf, fanOffsets, filterIcons, glyphHtml, glyphKind, gridHtml, photoFailed, photoRowHtml, gridMove, iconSheetHtml, loadRecent, previewHtml, pushRecent, ringHue, shortAgo, suggestedIds, tabsHtml } from './map-icons.js?v=41';
 
 /* One hue per person, so the dot on the map and the row in the dock are
    plainly the same object. Red and amber are left out on purpose: in this app
@@ -1045,7 +1045,7 @@ export function memberRow(p, hue, initials, now, st) {
   }
   return `<div class="map-row${recent ? '' : ' old'}${p.paused ? ' paused' : ''}${st.key === p.key ? ' sel' : ''}"
       role="button" tabindex="0" data-map-person="${esc(p.key)}" style="--h:${esc(hue)}">
-    <span class="people-av${isPet(p) ? ' pet' : ''}${emojiOf(p) ? ' emo' : ''}">${glyphHtml(p, initials)}</span>
+    <span class="people-av${isPet(p) ? ' pet' : ''}${glyphKind(p) === 'ini' ? '' : ` ${glyphKind(p)}`}">${glyphHtml(p, initials)}</span>
     <span class="people-who">
       <b>${esc(p.name)}${p.is_me ? '<s class="map-you">you</s>' : ''}${statusChipHtml(p)}</b>
       <s class="people-at">${p.paused ? '<span class="map-pausemark" aria-hidden="true">⏸</span>' : ''}${esc(whereLine(p))}</s>
@@ -1130,7 +1130,7 @@ export function pinHtml(p, hue, initials, now, st, tight = false, bare = false) 
   const mood = moodOf(p, now);
   const emo = emojiOf(p);
   const cls = ['people-mk', isPet(p) ? 'pet' : '', st.asking === p.key ? 'asking' : '',
-    st.key === p.key ? 'sel' : '', emo ? 'emo' : 'ini', isRecent(p) ? '' : 'old', p.paused ? 'paused' : '',
+    st.key === p.key ? 'sel' : '', glyphKind(p), isRecent(p) ? '' : 'old', p.paused ? 'paused' : '',
     /* The fun set's moods (fun-view.js): driving, asleep at Home, just arrived. CSS only. */
     ...mood].filter(Boolean).join(' ');
   const fun = (mood.includes('fun-arrive') ? `<em class="fun-ring" style="--h:${esc(hue)}" aria-hidden="true"></em>` : '')
@@ -1193,7 +1193,7 @@ export function personActsHtml(p, st, moving) {
   if (p.can_icon) {
     bits.push(`<button class="map-pill quiet" data-map-iconfor="${esc(p.key)}" type="button">`
       + `<span class="mi-pillemo" aria-hidden="true">${esc(emojiOf(p) || (isPet(p) ? '🐾' : '😀'))}</span>`
-      + 'Change icon</button>');
+      + `${p.photo ? 'Photo & icon' : 'Change icon'}</button>`);
   }
   return bits.length
     ? `<span class="map-rowact" style="grid-column:auto;margin:0 2px 12px">${bits.join('')}</span>`
@@ -2688,7 +2688,8 @@ export function createMapTab(deps) {
     const e = st.iconEdit, c = st.iconCat;
     const i = c && e.icon ? c.icons.find((x) => x.id === e.icon) : null;
     const r = c && e.ring ? (c.rings || []).find((x) => x.key === e.ring) : null;
-    return { ...p, icon: i ? { id: i.id, emoji: i.emoji, label: i.label } : null, ring: r ? { key: r.key, hue: r.hue } : null };
+    return { ...p, icon: i ? { id: i.id, emoji: i.emoji, label: i.label } : null, ring: r ? { key: r.key, hue: r.hue } : null,
+      photo: p.photo ? { ...p.photo, on: !!e.photo } : null };
   }
 
   /** The marker exactly as the map will draw it, on a light and a dark tile. */
@@ -2719,8 +2720,10 @@ export function createMapTab(deps) {
     const sheet = $id('map-sheet');
     sheet.innerHTML = iconSheetHtml({
       person: p,
-      people: iconPeople().map((x) => ({ key: x.key, name: x.name, pet: isPet(x), glyph: glyphHtml(x, ini.get(x.key) || '?') })),
+      people: iconPeople().map((x) => ({ key: x.key, name: x.name, pet: isPet(x), glyph: glyphHtml(x, ini.get(x.key) || '?'),
+        hue: hueOf(x, ps.findIndex((y) => y.key === x.key)) })),
       catalog: st.iconCat, draft: e, preview: previewNow(), q: e.q, cat: e.cat, recent: st.iconRecent || [], stored: e.stored,
+      uploading: !!e.uploading,
     });
     sheet.classList.add('mi-open');
     sheet.hidden = false;
@@ -2740,6 +2743,8 @@ export function createMapTab(deps) {
     st.iconRecent = loadRecent();
     st.iconEdit = {
       key, icon: p.icon?.id || null, ring: p.ring?.key || null, stored: !!p.icon,
+      /* Whether the map draws the photo: what is stored, until a pick changes it. */
+      photo: !!(p.photo && p.photo.on), uploading: false,
       /* A half-typed search survives switching person; the tab goes back to
          Suggested, because a pet's suggestions are not a person's. */
       q: switching ? st.iconEdit.q : '', cat: 'suggested', saving: false,
@@ -2783,8 +2788,78 @@ export function createMapTab(deps) {
       b.classList.toggle('on', on);
       b.setAttribute('aria-pressed', on ? 'true' : 'false');
     }
+    const row = $id('mi-photo');
+    if (row) {
+      const p = (st.people || []).find((x) => x.key === e.key);
+      row.outerHTML = photoRowHtml(p, e, !!e.uploading);
+    }
     const pv = $id('mi-preview');
     if (pv) pv.innerHTML = previewNow();
+  }
+
+  /**
+   * A picked file, shrunk in the browser to ≤1600 px JPEG before it goes up:
+   * a camera-roll original is 3–6 MB and, on an iPhone, HEIC — which the
+   * browser decodes and the server's image library does not. If the browser
+   * cannot decode it either, the original goes as it is and the server says
+   * what is wrong with it.
+   */
+  async function shrinkForUpload(file) {
+    try {
+      const bmp = await createImageBitmap(file, { imageOrientation: 'from-image' });
+      const k = Math.min(1, 1600 / Math.max(bmp.width, bmp.height));
+      const c = document.createElement('canvas');
+      c.width = Math.max(1, Math.round(bmp.width * k)); c.height = Math.max(1, Math.round(bmp.height * k));
+      const g = c.getContext('2d');
+      g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height);
+      g.drawImage(bmp, 0, 0, c.width, c.height);
+      bmp.close?.();
+      const blob = await new Promise((res) => c.toBlob(res, 'image/jpeg', 0.9));
+      return blob || file;
+    } catch { return file; }
+  }
+
+  const photoErr = (msg) => { const err = $id('mi-err'); if (err) { err.hidden = false; err.textContent = msg; } };
+
+  /** Upload (or replace) the person's photo. Uploading it chooses it. */
+  async function uploadPhoto(file) {
+    const e = st.iconEdit;
+    if (!e || !file || e.uploading) return;
+    e.uploading = true; repaintChoice();
+    let r = null, d = null;
+    try {
+      const blob = await shrinkForUpload(file);
+      const type = /^image\/(jpeg|png|webp)$/.test(blob.type) ? blob.type : 'application/octet-stream';
+      r = await api(`/api/v1/people/${encodeURIComponent(e.key)}/photo`, { method: 'PUT', body: blob, headers: { 'Content-Type': type } });
+      d = await bodyOf(r);
+    } catch { r = null; }
+    e.uploading = false;
+    if (!r || !r.ok || !d?.photo) {
+      repaintChoice();
+      photoErr(r && r.status === 403 ? 'Only they or an admin can change this.'
+        : r && r.status === 413 ? 'That photo is too big.'
+          : `Couldn’t upload the photo${d?.reason ? `: ${d.reason}` : ''}. Try again.`);
+      return;
+    }
+    st.people = (st.people || []).map((p) => (p.key === e.key ? { ...p, photo: d.photo } : p));
+    e.photo = true;
+    renderIconSheet();
+    banner('Photo saved. It’s on the map.', 'ok');
+    paint();
+  }
+
+  /** Delete the stored photo; the map goes back to the emoji or initials. */
+  async function removePhoto() {
+    const e = st.iconEdit;
+    if (!e || e.uploading) return;
+    let r = null;
+    try { r = await api(`/api/v1/people/${encodeURIComponent(e.key)}/photo`, { method: 'DELETE' }); } catch { r = null; }
+    if (!r || !r.ok) { photoErr(r && r.status === 403 ? 'Only they or an admin can change this.' : 'Couldn’t remove the photo. Try again.'); return; }
+    st.people = (st.people || []).map((p) => (p.key === e.key ? { ...p, photo: null } : p));
+    e.photo = false;
+    renderIconSheet();
+    banner('Photo removed.', 'ok');
+    paint();
   }
 
   /** Arrow keys walk the grid and pick as they go; Enter saves. */
@@ -2792,7 +2867,7 @@ export function createMapTab(deps) {
     const cells = [...host().querySelectorAll('#mi-grid [data-mi-icon]')];
     const i = cells.indexOf(ev.target);
     if (i < 0) return false;
-    if (ev.key === 'Enter') { ev.preventDefault(); st.iconEdit.icon = cells[i].dataset.miIcon; repaintChoice(); saveIcon(false); return true; }
+    if (ev.key === 'Enter') { ev.preventDefault(); st.iconEdit.icon = cells[i].dataset.miIcon; st.iconEdit.photo = false; repaintChoice(); saveIcon(false); return true; }
     const top = cells[0].offsetTop;
     const cols = Math.max(1, cells.filter((c) => c.offsetTop === top).length);
     const to = gridMove(i, ev.key, cols, cells.length);
@@ -2800,6 +2875,7 @@ export function createMapTab(deps) {
     ev.preventDefault();
     const cell = cells[to];
     st.iconEdit.icon = cell.dataset.miIcon;
+    st.iconEdit.photo = false;
     repaintChoice();
     cell.focus({ preventScroll: true });
     cell.scrollIntoView?.({ block: 'nearest' });
@@ -2853,7 +2929,8 @@ export function createMapTab(deps) {
     e.saving = true;
     /* Remove leaves the accent alone (the server keeps a `ring` the body
        does not mention); Save sends both. */
-    const body = clear ? { icon: null } : { icon: e.icon, ring: e.ring };
+    const hasPhoto = !!(st.people || []).find((p) => p.key === e.key)?.photo;
+    const body = clear ? { icon: null } : { icon: e.icon, ring: e.ring, ...(hasPhoto ? { photo: !!e.photo } : {}) };
     let r = null, d = null;
     try {
       r = await api(`/api/v1/people/${encodeURIComponent(e.key)}/icon`, { method: 'PUT', body: JSON.stringify(body) });
@@ -2866,9 +2943,10 @@ export function createMapTab(deps) {
       return;
     }
     if (!clear && e.icon) st.iconRecent = pushRecent(e.icon);
-    st.people = (st.people || []).map((p) => (p.key === e.key ? { ...p, icon: d?.icon ?? null, ring: d?.ring ?? null } : p));
+    st.people = (st.people || []).map((p) => (p.key === e.key
+      ? { ...p, icon: d?.icon ?? null, ring: d?.ring ?? null, ...(d && 'photo' in d ? { photo: d.photo } : {}) } : p));
     closeSheets();
-    banner(clear ? 'Back to initials.' : 'Icon saved.', 'ok');
+    banner(clear ? 'Back to initials.' : !clear && e.photo && hasPhoto ? 'Photo on the map.' : 'Icon saved.', 'ok');
   }
 
   /** Every tap that belongs to the icon sheet or opens it. True if handled. */
@@ -2885,7 +2963,10 @@ export function createMapTab(deps) {
     const who = ev.target.closest('[data-mi-person]');
     if (who) { if (who.dataset.miPerson !== e.key) openIconSheet(who.dataset.miPerson); return true; }
     const ic = ev.target.closest('[data-mi-icon]');
-    if (ic) { e.icon = ic.dataset.miIcon; repaintChoice(); return true; }
+    /* Picking an icon is picking it over the photo (which stays stored). */
+    if (ic) { e.icon = ic.dataset.miIcon; e.photo = false; repaintChoice(); return true; }
+    if (ev.target.closest('[data-mi-photo]')) { e.photo = true; repaintChoice(); return true; }
+    if (ev.target.closest('[data-mi-photodel]')) { removePhoto(); return true; }
     const ring = ev.target.closest('[data-mi-ring]');
     if (ring) { e.ring = ring.dataset.miRing || null; repaintChoice(); return true; }
     const cat = ev.target.closest('[data-mi-cat]');
@@ -3027,7 +3108,26 @@ export function createMapTab(deps) {
 
     el.addEventListener('change', (ev) => {
       if (ev.target.matches?.('[data-map-date]') && ev.target.value) setDay(ev.target.value);
+      if (ev.target.matches?.('[data-mi-upload]')) {
+        const f = ev.target.files && ev.target.files[0];
+        ev.target.value = '';
+        if (f) uploadPhoto(f);
+      }
     });
+
+    /* A photo that will not load (deleted, offline, signed out) is never a
+       broken-image box: remember it and redraw, and every pin, row and tile
+       falls back to the emoji or initials. `error` does not bubble, so this
+       listens in the capture phase. */
+    el.addEventListener('error', (ev) => {
+      const img = ev.target;
+      if (!(img && img.tagName === 'IMG' && img.dataset && img.dataset.pho)) return;
+      if (photoFailed(img.getAttribute('src'))) {
+        const tile = img.closest('.mi-phtile');
+        if (tile) { tile.classList.add('empty'); img.replaceWith('📷'); }
+        paint();
+      }
+    }, true);
 
     wireSwipe();
 

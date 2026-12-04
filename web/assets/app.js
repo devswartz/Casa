@@ -94,7 +94,8 @@ async function api(path, opts = {}) {
       // else's page riding the cookie. The server demands it on every
       // state-changing request; see the preHandler in src/server.ts.
       ...(method === 'GET' || method === 'HEAD' ? {} : { 'X-Casa': '1' }),
-      ...(opts.body ? { 'Content-Type': 'application/json' } : {}),
+      // JSON unless the caller named its own type (a photo upload sends image bytes).
+      ...(opts.body && !(opts.headers && opts.headers['Content-Type']) ? { 'Content-Type': 'application/json' } : {}),
     },
   });
   if (r.status === 401) { login(); throw new Error('signed out'); }

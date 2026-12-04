@@ -42,3 +42,9 @@ demo-data/
 
 # Claude Code agent worktrees and local state (never commit: public repo)
 .claude/
+
+# Photo avatars (src/avatars.ts) are people's faces and live only in the data
+# dir on the box (data/avatars/). The repo is public: never commit one, from
+# any path a seed or a render run might leave them in.
+avatars/
+avatar-sources/

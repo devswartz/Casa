@@ -1622,3 +1622,45 @@ body[data-view="map"]{background:#090c12}
   background:hsl(var(--accent,205 45% 45%));color:#fff;font:inherit;font-weight:600}
 .signin-demo{font-size:.82rem;color:hsl(0 0% 100% / .42);text-decoration:none}
 .signin-demo:active{color:hsl(0 0% 100% / .7)}
+
+/* PHOTO AVATARS (src/avatars.ts, map-icons.js photoOf). The file is already a
+   tight circular face crop; the ring is drawn here in the person's accent,
+   so changing the accent recolours it and no stored file carries a colour.
+   On the map it is a 36 px disc with a light hairline outside the ring and
+   the same drop shadow as the emoji, so it reads on street and satellite
+   tiles; every state rides on `b` exactly as the emoji's does (old greys,
+   selected glows, paused greys) and the badges (paw, pause, mood) sit on top. */
+.people-mk b.pho{display:block;box-sizing:border-box;width:36px;height:36px;border-radius:50%;overflow:hidden;
+  border:3px solid hsl(var(--h, 200 85%) 56%);background:#fff;
+  box-shadow:0 0 0 1px rgba(255,255,255,.85)}
+.people-mk b.pho img,.people-av b.pho img,.mi-whog b.pho img{display:block;width:100%;height:100%;object-fit:cover;border-radius:50%}
+.people-mk.pho .mk-badge.pet{right:-3px;top:-1px}
+.people-mk.pho .mk-badge.pause{right:0;bottom:3px}
+.people-av.pho{background:none;box-shadow:none;border-radius:50%}
+.people-av b.pho{display:block;box-sizing:border-box;width:100%;height:100%;border-radius:50%;overflow:hidden;
+  border:2.5px solid hsl(var(--h) 56%);background:#fff}
+.people-av.pet.pho{border-radius:50%}
+.map-row.old .people-av.pho{background:none}
+.map-row.old .people-av b.pho{filter:grayscale(1);opacity:.6}
+.mi-whog b.pho{display:block;box-sizing:border-box;width:32px;height:32px;border-radius:50%;overflow:hidden;
+  border:2px solid hsl(var(--h, 200 85%) 56%);background:#fff}
+
+/* The chooser's photo row: tile, words, Replace/Add, Remove. */
+.mi-photo{display:flex;align-items:center;gap:10px;margin:0 0 12px;padding:8px 8px 8px 8px;border-radius:16px;
+  background:rgba(255,255,255,.045);box-shadow:inset 0 0 0 .75px rgba(255,255,255,.065)}
+.mi-photo.busy{opacity:.7}
+.mi-phtile{flex:none;display:grid;place-items:center;width:56px;height:56px;padding:0;border-radius:50%;overflow:hidden;
+  cursor:pointer;background:rgba(255,255,255,.08);font-size:24px;line-height:1;
+  font-family:"Apple Color Emoji","Segoe UI Emoji","Noto Color Emoji",sans-serif}
+.mi-phtile img{display:block;width:100%;height:100%;object-fit:cover}
+.mi-phtile.on{box-shadow:0 0 0 2.5px var(--bg, #111418), 0 0 0 5px hsl(var(--lab) 68%)}
+.mi-phtile.empty{cursor:default}
+.mi-phtile:focus-visible{outline:2px solid #fff;outline-offset:4px}
+.mi-phwords{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}
+.mi-phwords b{font-size:14.5px;font-weight:660;color:var(--ink)}
+.mi-phwords s{text-decoration:none;font-size:12px;color:var(--mute);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.mi-phup,.mi-phdel{flex:none;display:inline-grid;place-items:center;min-height:44px;padding:0 13px;border-radius:12px;
+  font-size:13.5px;font-weight:650;cursor:pointer;color:var(--ink);background:rgba(255,255,255,.1)}
+.mi-phup.disabled{opacity:.5;pointer-events:none}
+.mi-phdel{background:none;color:var(--mute);padding:0 8px}
+@media (max-width:440px){ .mi-phwords s{white-space:normal} .mi-phup{padding:0 10px} }
