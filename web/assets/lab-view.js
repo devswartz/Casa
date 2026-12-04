@@ -39,7 +39,13 @@ export function labActionsHtml(actions) {
     </button>`).join('')}</div>`;
 }
 
-export function labOverviewHtml(panels, at, actions) {
+/** Quiet text links under the cards (Maintenance): no badge, no tile (§11). */
+export function labLinksHtml(links) {
+  if (!links || !links.length) return '';
+  return `<p class="plinks">${links.map((l) => `<a href="#lab/${esc(l.key)}" data-labgoto="${esc(l.key)}">${esc(l.label)}</a>`).join(' · ')}</p>`;
+}
+
+export function labOverviewHtml(panels, at, actions, links) {
   const ps = panels || [];
   const bad = ps.filter((p) => p.state === 'bad');
   const warn = ps.filter((p) => p.state === 'warn');
@@ -49,7 +55,8 @@ export function labOverviewHtml(panels, at, actions) {
   const when = at ? new Date(at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
   return `<div class="labhd ${head[0]}"><i></i><b>${esc(head[1])}</b><s>${esc(when)}</s></div>
     ${labActionsHtml(actions)}
-    <div class="pgrid">${ps.map(labCard).join('')}</div>`;
+    <div class="pgrid">${ps.map(labCard).join('')}</div>
+    ${labLinksHtml(links)}`;
 }
 
 /*

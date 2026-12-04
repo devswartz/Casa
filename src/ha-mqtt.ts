@@ -274,6 +274,8 @@ export class HaMqttPublisher {
   /** Discovery is retained: once per process, and again on HA's birth. */
   private discoverySent = false;
   private clientId = '';
+  /** Extra inbound topics (the maintenance layer's casa/ingest/ha). */
+  private ingest = new Map<string, (payload: Buffer) => void>();
 
   constructor(
     private readonly cfg: HaMqttConfig,
@@ -282,6 +284,16 @@ export class HaMqttPublisher {
     private readonly connectFn: MqttConnect = mqtt.connect as unknown as MqttConnect,
     private readonly now: () => number = Date.now,
   ) {}
+
+  /**
+   * Listen on an extra topic over this same session (QoS 1, clean: false, so
+   * messages published while Casa restarts arrive on reconnect). Used for
+   * `casa/ingest/ha` (docs/maintenance-layer.md §2.3).
+   */
+  addIngest(topic: string, handler: (payload: Buffer) => void): void {
+    this.ingest.set(topic, handler);
+    if (this.client?.connected) this.client.subscribe(topic, { qos: 1 });
+  }
 
   /** Who is published: explicit list, or everyone with ha_person AND collector: casa. */
   people(): PersonConfig[] {
@@ -406,6 +418,7 @@ export class HaMqttPublisher {
     // Online FIRST, before anything else: availability_mode all needs it.
     this.send(STATUS_TOPIC, 'online', 1, true);
     this.client?.subscribe(`${this.cfg.discoveryPrefix}/status`, { qos: 1 });
+    for (const t of this.ingest.keys()) this.client?.subscribe(t, { qos: 1 });
     if (!this.discoverySent) this.sendDiscovery();
     // Not publishAll(): HA kept our state through a reconnect. Re-judge
     // everyone; only what differs from what was sent goes out (rule 8).
@@ -421,6 +434,11 @@ export class HaMqttPublisher {
   }
 
   private onMessage(topic: string, payload: Buffer): void {
+    const h = this.ingest.get(topic);
+    if (h) {
+      try { h(payload); } catch (e) { this.log(`ha-mqtt: ingest handler for ${topic} threw: ${(e as Error).message}`); }
+      return;
+    }
     if (topic === `${this.cfg.discoveryPrefix}/status` && String(payload).trim() === 'online') {
       // HA (re)started. Its MQTT entities restored nothing: give it what is current.
       this.log('ha-mqtt: Home Assistant birth message — republishing');

@@ -78,6 +78,11 @@ export interface NotifyDeps {
     sendToUser(user: string, payload: unknown): Promise<{ sent: number; failed: number; pruned: number; errors: string[] }>;
   };
   now?: () => number;
+  /**
+   * Every outcome this route records, mirrored into the maintenance layer's
+   * durable log (src/maint.ts recordLegacy). Optional; never changes the answer.
+   */
+  onRecord?: (r: { key: string | null; person: string; title: string; body: string | null; source: string | null; urgent: boolean; outcome: string; sent: number; detail: string | null }) => void;
 }
 
 export class HaNotify {
@@ -134,7 +139,10 @@ export class HaNotify {
     };
   }
 
-  private record(r: { key: string | null; person: string; title: string; source: string | null; urgent: boolean; outcome: string; sent?: number; detail?: string | null }): void {
+  private record(r: { key: string | null; person: string; title: string; body?: string | null; source: string | null; urgent: boolean; outcome: string; sent?: number; detail?: string | null }): void {
+    try {
+      this.deps.onRecord?.({ key: r.key, person: r.person, title: r.title, body: r.body ?? null, source: r.source, urgent: r.urgent, outcome: r.outcome, sent: r.sent ?? 0, detail: r.detail ?? null });
+    } catch { /* the mirror never changes this route's answer */ }
     this.db.prepare('INSERT INTO ha_notify_log (ts, key, person, title, source, urgent, outcome, sent, detail) VALUES (?,?,?,?,?,?,?,?,?)')
       .run(this.now(), r.key, r.person, r.title, r.source, r.urgent ? 1 : 0, r.outcome, r.sent ?? 0, r.detail ?? null);
     // Keep the table bounded: the health view reads 24 h, nothing needs a week.
@@ -197,7 +205,7 @@ export class HaNotify {
       const person = (toRaw as string | null) ?? this.deps.defaultTo;
       if (!this.deps.users().includes(person)) return bad(`unknown person: ${person}`);
       const t = title as string;
-      const rec = { key: key as string | null, person, title: t, source: source as string | null, urgent };
+      const rec = { key: key as string | null, person, title: t, body: body as string | null, source: source as string | null, urgent };
       const params = { title: t, key: rec.key, to: person, urgent, source: rec.source };
 
       const now = this.now();

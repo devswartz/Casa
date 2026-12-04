@@ -9,6 +9,7 @@
 import './shell.js?v=43';   // desktop sidebar furniture, keyboard, service worker — see shell.js
 import { hueOf, svg } from './icons.js?v=43';
 import { labDetailHtml, labOverviewHtml } from './lab-view.js?v=43';
+import { maintCaseDetailHtml, maintHtml } from './maint-view.js?v=43';
 import { cameraDetailHtml, camerasHtml, liveHtml, olderHtml, playerHtml } from './cameras-view.js?v=43';
 import { SPEEDS, clockOf } from './timeline-view.js?v=43';
 import { moneyCategoryHtml, moneyHtml, moneyLockedHtml } from './money-view.js?v=43';
@@ -705,7 +706,7 @@ function openStream() {
  * metric names, no entity ids and no units — see src/lab.ts for why. How it
  * is drawn lives in lab-view.js, which the design loop imports directly.
  */
-const LAB = { panels: null, actions: [], detail: null, key: null, at: 0, timer: 0, err: null };
+const LAB = { panels: null, actions: [], links: [], detail: null, key: null, at: 0, timer: 0, err: null };
 
 /*
  * Renewing the agent's login. Three taps, a browser trip, and a paste.
@@ -805,6 +806,15 @@ async function agentFlowClick(ev, paint) {
   return false;
 }
 
+/* Lab → Maintenance: a case's timeline is fetched when it is opened. */
+async function maintCase(d) {
+  const box = d.querySelector('[data-mdetail]');
+  if (!box || box.dataset.loaded) return;
+  box.dataset.loaded = '1';
+  try { box.innerHTML = maintCaseDetailHtml(await apiJson('/api/v1/maint/cases/' + d.dataset.mcase)); }
+  catch (err) { box.innerHTML = `<p class="empty">${esc(err.message)}</p>`; }
+}
+
 async function renderLab(key = null) {
   const el = $('view-lab');
   LAB.key = key;
@@ -813,9 +823,25 @@ async function renderLab(key = null) {
       el.innerHTML = `<p class="empty">${esc(LAB.err)}</p>`;
       return;
     }
+    // Lab → Maintenance: read-only, its own renderer (maint-view.js). A push
+    // deep link casa://lab/maintenance/case/<id> opens that case.
+    if (key === 'maintenance') {
+      const m = /^#?lab\/maintenance\/case\/(\d+)/.exec(location.hash);
+      const open = [...el.querySelectorAll('details.mnt-case[open]')].map((x) => Number(x.dataset.mcase));
+      el.innerHTML = maintHtml(LAB.detail, Date.now(), m ? Number(m[1]) : null);
+      for (const id of open) { const d = el.querySelector(`details[data-mcase="${id}"]`); if (d) d.open = true; }
+      for (const d of el.querySelectorAll('details.mnt-case[open]')) void maintCase(d);
+      return;
+    }
     if (key) el.innerHTML = LAB.detail ? labDetailHtml(LAB.detail) : '<p class="empty">loading…</p>';
-    else el.innerHTML = LAB.panels ? labOverviewHtml(LAB.panels, LAB.at, LAB.actions) : '<p class="empty">loading…</p>';
+    else el.innerHTML = LAB.panels ? labOverviewHtml(LAB.panels, LAB.at, LAB.actions, LAB.links) : '<p class="empty">loading…</p>';
   };
+
+  // <details> toggle does not bubble: one capturing listener, added once.
+  if (!el.dataset.mtoggle) {
+    el.dataset.mtoggle = '1';
+    el.addEventListener('toggle', (ev) => { if (ev.target.matches?.('details.mnt-case') && ev.target.open) void maintCase(ev.target); }, true);
+  }
 
   // Wired before the fetch, so a tap during the first load is not swallowed.
   el.onclick = async (ev) => {
@@ -827,7 +853,7 @@ async function renderLab(key = null) {
     // A `goto` action just opens a panel. Checked before the service action so
     // a button carrying neither id cannot fall through to `act(undefined)`.
     const go = ev.target.closest('[data-labgoto]');
-    if (go) { location.hash = 'lab/' + go.dataset.labgoto; return; }
+    if (go) { ev.preventDefault(); location.hash = 'lab/' + go.dataset.labgoto; return; }
     const run = ev.target.closest('[data-labact]');
     if (run) {
       run.disabled = true;
@@ -847,12 +873,15 @@ async function renderLab(key = null) {
   paint();
 
   try {
-    if (key) {
+    if (key === 'maintenance') {
+      LAB.detail = { ...(await apiJson('/api/v1/maint/overview')), key: 'maintenance' };
+    } else if (key) {
       LAB.detail = await apiJson('/api/v1/lab/' + encodeURIComponent(key));
     } else {
       const d = await apiJson('/api/v1/lab');
       LAB.panels = d.panels;
       LAB.actions = d.actions || [];
+      LAB.links = d.links || [];
       LAB.at = d.generated || Date.now();
     }
   } catch (err) {

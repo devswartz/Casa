@@ -1,6 +1,6 @@
 # Notifications off Home Assistant: direct lane + maintenance layer
 
-Status: **DESIGN, not built.** 2026-12-04. Nothing here is deployed; the HA
+Status: **Phase 0 + Casa side of Phase 1 BUILT on a branch (§16), not deployed.** Designed 2026-12-04; the HA
 changes in §10 belong to the HA manager, the code to the Casa manager.
 
 Inputs: `/home/agent/ha-notification-inventory.md` (36 rows, A=6 B=10 C=20,
@@ -1286,27 +1286,103 @@ that does not start when there is nothing to do.
 
 ---
 
-## 15. Open questions for Devon (each has a default we build if he doesn't answer)
+## 15. Devon's decisions (DECIDED 2026-12-04, via the Casa manager)
 
-1. **Vida's direct-lane alerts.** Which go to Vida: person at the door,
-   arrival "didn't unlock", garage, safety? *Default: all four, plus her own
-   share-rejected; she gets no maintenance escalations (lock deadline pushes
-   go to Devon only). "Added to Jellyfin"
-   (row 11) stops for both of you.*
-2. **Night-time for direct lane.** Person-at-door at 03:00: push or hold?
-   *Default: always push (night is when it matters); back door keeps HA's
-   existing gate; not time-sensitive, so iOS Focus can still silence it.
-   Locks/garage/safety are time-sensitive.*
-3. **Maintenance quiet hours.** *Default: normal escalations wait for 07:30
-   (one morning summary); only urgent ones (lock deadline, HA down, Casa
-   can't deliver, login expires within a day) wake you. Lock deadlines:
-   5 min house-empty/night, 15 min otherwise.*
-4. **Agent autonomy.** May the agent switch on routines made only of "safe"
-   actions (reload an integration, power-cycle the modem plug) without asking,
-   after a 3-case shadow run? *Default: yes; anything that restarts a guest,
-   a container or NoteApp production needs your one tap; the only lock
-   action is re-locking a lock that failed to lock (capped, never unlock);
-   doors, garage, rack power, CT105/VM101/CT117/host are never touchable.*
-5. **Break-glass channel.** Keep the HA companion app installed and allowed
-   to notify you, used only for "Casa is down / can't deliver"? *Default: yes;
-   without it nothing can tell you Casa itself is dead.*
+These were open questions with defaults; Devon has answered all five. They
+supersede any default text elsewhere in this doc (§0 "Vida too", §7.2 "Vida
+gets direct-lane events").
+
+1. **Vida — DECIDED: map alerts only.** Vida gets ONLY the map/place alerts
+   she turns on herself (existing `src/place-alerts.ts`, per-viewer opt-in).
+   **No** direct-lane HA alerts (person at door, arrival didn't-unlock,
+   garage, safety) and **no** maintenance escalations go to her for now.
+   Built as: every direct kind in the registry defaults to `to: ['devon']`;
+   recipients are configurable per kind with `CASA_MAINT_RECIPIENTS`
+   (`door.person=devon,vida;garage=devon`), so including Vida is an explicit
+   config act; a caller's `to: ["vida"]` is dropped (and the drop is reported
+   in the response) unless the config lists her. Maintenance escalations go
+   to `CASA_MAINT_ADMIN` (default `devon`) only, regardless of config.
+2. **Night — DECIDED: push person-at-door at any hour.** Direct lane has no
+   quiet hours (as built). Not time-sensitive, so iOS Focus can still
+   silence it; locks/garage/safety are time-sensitive.
+3. **Maintenance quiet hours — DECIDED: the default.** Normal escalations
+   wait for one 07:30 morning summary (22:00–07:30); only urgent ones wake
+   him: lock deadline, HA down / heartbeat missing, Casa can't deliver,
+   login expiry within a day. Lock deadlines 5 min house-empty/night,
+   15 min otherwise.
+4. **Agent autonomy — DECIDED: the default.** The agent may enable routines
+   made only of safe allow-listed actions after a 3-case shadow run;
+   anything restarting a guest, a container or NoteApp production needs
+   Devon's one tap; the only lock action is re-locking a lock that failed to
+   lock (capped, never unlock); doors, garage, rack power, CT105, VM101,
+   CT117 and the Proxmox host are never touchable. (Applies from Phase 3; no
+   agent or routine runs in Phase 0/1.)
+5. **Break-glass — DECIDED: keep the HA companion app** permitted, used only
+   for "Casa is down / can't deliver". Built as `CASA_BREAKGLASS_SERVICE`
+   (default `notify.mobile_app_devons_iphone`), called by Casa after a
+   safety/urgent push fails all retries or a person has no device.
+
+---
+
+## 16. What is built (Phase 0 + the Casa side of Phase 1), 2026-12-04
+
+Branch `casa/e822e5bb-build-maintenance-layer`. Nothing deployed.
+
+| Piece | Where |
+|---|---|
+| Kind registry, fingerprint, per-kind recipients | `src/maint-kinds.ts` |
+| `data/maint.db`, the §3 DDL (all tables) + `deadline_set_at` on cases | `src/maint-store.ts` |
+| Ingest (validation, idempotency, clock_suspect, heartbeat, rate limit + one `ingest.flood` case), cases (grouping, flap guard, reopen, settle, WAN collateral + 10 min grace), direct-lane delivery through `push.ts` with retries +30 s/+2 min/+10 min then `casa.push.failed` + break-glass, escalations (urgent/normal caps, quiet hours, 07:30 summary, admin only), the 15 s tick, lock deadline (§7.5, incl. only-earlier, superseded, follow-up), heartbeat watch (§8, alarms only after a source's first heartbeat), retention, health block | `src/maint.ts` |
+| `POST /api/v1/events` (per-source tokens, `CASA_EVENT_TOKENS`; a `ct105-cron` token may also speak as `ct105-cron:<job>`), `GET /api/v1/maint/overview`, `GET /api/v1/maint/cases/:id` | `src/maint-routes.ts` |
+| MQTT `casa/ingest/ha` on the existing `casa_mqtt` session (QoS 1) | `HaMqttPublisher.addIngest` in `src/ha-mqtt.ts` |
+| Legacy shim | `src/ha-notify.ts` `onRecord` → `Maint.recordLegacy` |
+| `/api/v1/health` → `maint: {…}` | `src/server.ts` |
+| Read-only Lab → Maintenance page (cases, log, routines, sources), quiet text link under Lab, deep link `#lab/maintenance/case/<id>` | `web/assets/maint-view.js`, `app.js`, `lab-view.js`, `styles.css` |
+| `casa-event` CLI with spool + retry | `scripts/casa-event` |
+| `maint.db` backup | `scripts/casa_backup.sh` |
+
+Env (all optional; `/opt/casa/.env`): `CASA_MAINT=live|shadow|off`
+(default `shadow`), `CASA_EVENT_TOKENS`, `CASA_MAINT_RECIPIENTS`,
+`CASA_MAINT_ADMIN`, `CASA_BREAKGLASS_SERVICE`. MQTT ingest needs
+`CASA_HA_MQTT=on` (already on in production).
+
+Deliberate deviations, for review:
+- **Legacy shim mirrors, it does not re-route.** `/api/v1/notify/ha` keeps its
+  own proven delivery and response codes; every outcome it records is
+  mirrored into `maint_events` (via `legacy`, lane direct) and a failed push
+  opens a `casa.push.failed` case. Re-routing it through the direct lane
+  (with Casa-owned retries) is a Phase 2 change once direct delivery has been
+  seen working live.
+- **`CASA_MAINT=off` follows §6.5** (log, group, one normal push per error
+  case) rather than §2.2's 503 for non-direct events; the two sections
+  contradicted each other and §6.5 is the "never silence" rule.
+- **`info` events** open/join a case only at severity ≥ error; below that they
+  are logged (and counted on a live case).
+- **Normal escalation cap** is 1 per case per 24 h (not "until its state
+  changes").
+- **Maintenance surface**: the page and API use a `maintenance` policy
+  surface if `config/policy.yaml` defines one, else `audit` (admin-only).
+
+Deferred (later phases per §10, or not asked for here): the agent wake and
+runner `maint` profile (`wake_at` is recorded; nothing is woken), routines and
+the action executor (`maint_routines`/`maint_actions` exist, empty), the
+`ha.down` collapse of ws + MQTT + heartbeat (only the heartbeat watch is
+built), `holdDuring`, Frigate `image.frigate_review` → signed `casa_image`
+(Phase 2), approve/resolve/mute writes on the page, `casa-watch.sh`, and the
+HA-side automations (HA manager).
+
+### 16.1 The LAN path (§8.1) — root cause found, NOT a Casa config issue
+
+`192.168.12.151:3200` times out from CT105 because of **CT117's host
+firewall**, not Docker or Casa: `/etc/iptables/rules.v4` (restored by
+`netfilter-persistent`, written 2026-11-25) puts three rules in Docker's
+`DOCKER-USER` chain for the container port: allow `192.168.12.150`
+(cloudflared on CT102), allow `172.16.0.0/12` (docker bridge), **drop
+everything else to tcp/8080** (`casa: default deny`; same pattern for the idp
+on 1411). Docker publishes `0.0.0.0:3200->8080` correctly and nothing in the
+compose file needs to change. Counters at the time: 39 packets dropped.
+Checked read-only; nothing was changed. The fix, if Devon wants the LAN path,
+is one `RETURN` rule per LAN client (e.g. `-s 192.168.12.191` CT105,
+`.180` HA, `.50` host) before the drop, saved to `rules.v4`. That is a
+firewall decision for Devon/the manager. Until then `casa-event` falls back
+to the public URL, and HA does not need it at all: HA ingests over MQTT.

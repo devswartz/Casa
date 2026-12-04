@@ -1,0 +1,150 @@
+#!/bin/sh
+# casa-event — send one event to Casa's maintenance layer (POST /api/v1/events).
+# docs/maintenance-layer.md §10.2. POSIX sh + curl + jq; no Node.
+#
+#   casa-event --source ct105-cron:vpnwatch --kind cron.vpn --state firing \
+#              --severity warn --dedupe vpn --title "VPN still degraded" --body "…" \
+#              [--entity x] [--payload-json '{…}'] [--event-id id] [--retry-for 1800]
+#   casa-event --source ct105-cron:vpnwatch --heartbeat [--expect-every 300]
+#   casa-event --flush            # only push out the spool
+#
+# Token: $CASA_EVENT_TOKEN_FILE, else /etc/casa-event/<source>.token, else
+#   /etc/casa-event/<source before ':'>.token (one token per host may speak for
+#   its jobs: Casa accepts `ct105-cron:<job>` from the `ct105-cron` token).
+# URLs:  $CASA_EVENT_URLS, tried in order (LAN 2 s, others 10 s).
+# Spool: a failed send is written to $CASA_EVENT_SPOOL (default
+#   /var/spool/casa-event) and every later run flushes it first, oldest first.
+#   Each event carries an event_id, so a replay is idempotent. Heartbeats are
+#   never spooled: a late heartbeat would lie about when the source was alive.
+#   If the oldest spooled event is over 30 min old and $CASA_EVENT_BREAKGLASS
+#   names a command, it is run once an hour with a one-line message (e.g. an
+#   HA companion notify).
+# Exit: 0 only on a 200. 2 = refused for good (400/401/403/413: not spooled).
+#   1 = Casa unreachable or erroring (spooled unless a heartbeat).
+set -u
+
+URLS=${CASA_EVENT_URLS:-"http://192.168.12.151:3200 https://home.devswartz.com"}
+SPOOL=${CASA_EVENT_SPOOL:-/var/spool/casa-event}
+TOKDIR=${CASA_EVENT_TOKEN_DIR:-/etc/casa-event}
+
+die() { echo "casa-event: $*" >&2; exit 2; }
+command -v curl >/dev/null 2>&1 || die "curl is not installed"
+command -v jq >/dev/null 2>&1 || die "jq is not installed"
+
+SOURCE="" KIND="" STATE="firing" SEV="warn" DEDUPE="" ENTITY="" TITLE="" BODY="" PAYLOAD="" EID="" RETRY_FOR=0
+HEARTBEAT=0 EXPECT="" FLUSH_ONLY=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --source) SOURCE=$2; shift 2 ;;
+    --kind) KIND=$2; shift 2 ;;
+    --state) STATE=$2; shift 2 ;;
+    --severity) SEV=$2; shift 2 ;;
+    --dedupe) DEDUPE=$2; shift 2 ;;
+    --entity) ENTITY=$2; shift 2 ;;
+    --title) TITLE=$2; shift 2 ;;
+    --body) BODY=$2; shift 2 ;;
+    --payload-json) PAYLOAD=$2; shift 2 ;;
+    --event-id) EID=$2; shift 2 ;;
+    --retry-for) RETRY_FOR=$2; shift 2 ;;
+    --heartbeat) HEARTBEAT=1; shift ;;
+    --expect-every) EXPECT=$2; shift 2 ;;
+    --flush) FLUSH_ONLY=1; shift ;;
+    -h|--help) sed -n '2,25p' "$0"; exit 0 ;;
+    *) die "unknown argument: $1" ;;
+  esac
+done
+
+token_for() { # $1 = source
+  if [ -n "${CASA_EVENT_TOKEN_FILE:-}" ]; then f=$CASA_EVENT_TOKEN_FILE
+  elif [ -r "$TOKDIR/$1.token" ]; then f="$TOKDIR/$1.token"
+  else f="$TOKDIR/${1%%:*}.token"; fi
+  [ -r "$f" ] || return 1
+  tr -d ' \n\r' < "$f"
+}
+
+# post <json> <token>: prints the HTTP status ("000" = unreachable) of the first URL that answered.
+post() {
+  code=000
+  for u in $URLS; do
+    case "$u" in http://192.168.*|http://10.*|http://127.*) t=2 ;; *) t=10 ;; esac
+    code=$(printf '%s' "$1" | curl -s -o /tmp/casa-event.$$ -w '%{http_code}' -m "$t" \
+      -H "Authorization: Bearer $2" -H 'Content-Type: application/json' --data-binary @- "$u/api/v1/events" 2>/dev/null) || code=000
+    [ "$code" = "000" ] && continue
+    case "$code" in 5*) continue ;; esac   # an erroring instance: try the next URL
+    break
+  done
+  [ "$code" = 200 ] || [ ! -s /tmp/casa-event.$$ ] || echo "casa-event: HTTP $code: $(head -c 300 /tmp/casa-event.$$)" >&2
+  rm -f /tmp/casa-event.$$
+  echo "$code"
+}
+
+spool_dir_ok() {
+  mkdir -p "$SPOOL" 2>/dev/null && [ -w "$SPOOL" ] && return 0
+  SPOOL="${HOME:-/tmp}/.cache/casa-event/spool"
+  mkdir -p "$SPOOL" 2>/dev/null && [ -w "$SPOOL" ]
+}
+
+flush() {
+  spool_dir_ok || return 0
+  for f in $(ls -1 "$SPOOL" 2>/dev/null | grep '\.json$' | sort); do
+    src=$(echo "$f" | sed -n 's/^[0-9]*-[0-9a-z]*\.\(.*\)\.json$/\1/p')
+    tok=$(token_for "$src") || { echo "casa-event: no token for spooled source $src ($f)" >&2; continue; }
+    c=$(post "$(cat "$SPOOL/$f")" "$tok")
+    case "$c" in
+      200) rm -f "$SPOOL/$f" ;;
+      400|401|403|413) echo "casa-event: Casa refused spooled $f (HTTP $c); moved to $SPOOL/rejected" >&2
+        mkdir -p "$SPOOL/rejected" && mv "$SPOOL/$f" "$SPOOL/rejected/" ;;
+      *) break ;;   # still unreachable: keep order, try next run
+    esac
+  done
+  oldest=$(ls -1 "$SPOOL" 2>/dev/null | grep '\.json$' | sort | head -n 1)
+  if [ -n "$oldest" ] && [ -n "${CASA_EVENT_BREAKGLASS:-}" ]; then
+    ts=${oldest%%-*}; now=$(date +%s); n=$(ls -1 "$SPOOL" | grep -c '\.json$')
+    last=$(cat "$SPOOL/.breakglass" 2>/dev/null || echo 0)
+    if [ $((now - ts)) -gt 1800 ] && [ $((now - last)) -gt 3600 ]; then
+      echo "$now" > "$SPOOL/.breakglass"
+      $CASA_EVENT_BREAKGLASS "Casa unreachable from $(hostname); $n events spooled" || echo "casa-event: break-glass command failed" >&2
+    fi
+  fi
+}
+
+flush
+[ "$FLUSH_ONLY" = 1 ] && exit 0
+
+[ -n "$SOURCE" ] || die "--source is required"
+TOKEN=$(token_for "$SOURCE") || die "no token file for $SOURCE in $TOKDIR (or set CASA_EVENT_TOKEN_FILE)"
+if [ "$HEARTBEAT" = 1 ]; then
+  KIND=heartbeat STATE=info SEV=debug TITLE=heartbeat
+  [ -n "$EXPECT" ] && PAYLOAD="{\"expect_every_s\":$EXPECT}"
+fi
+[ -n "$KIND" ] || die "--kind is required"
+[ -n "$TITLE" ] || die "--title is required"
+[ -n "$EID" ] || EID="$(hostname)-$(date +%s)-$$-$(od -An -N4 -tx4 /dev/urandom | tr -d ' ')"
+[ -n "$PAYLOAD" ] || PAYLOAD='{}'
+JSON=$(jq -cn --arg source "$SOURCE" --arg kind "$KIND" --arg state "$STATE" --arg severity "$SEV" \
+  --arg dedupe "$DEDUPE" --arg entity "$ENTITY" --arg title "$TITLE" --arg body "$BODY" --arg eid "$EID" \
+  --arg occ "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --argjson payload "$PAYLOAD" '
+  {v:1, event_id:$eid, source:$source, kind:$kind, state:$state, severity:$severity, title:$title, occurred_at:$occ}
+  + (if $dedupe != "" then {dedupe_key:$dedupe} else {} end)
+  + (if $entity != "" then {entity:$entity} else {} end)
+  + (if $body != "" then {body:$body} else {} end)
+  + (if $payload != {} then {payload:$payload} else {} end)') || die "could not build the event (is --payload-json valid JSON?)"
+
+deadline=$(( $(date +%s) + RETRY_FOR ))
+while :; do
+  c=$(post "$JSON" "$TOKEN")
+  case "$c" in
+    200) exit 0 ;;
+    400|401|403|413) exit 2 ;;
+  esac
+  [ "$(date +%s)" -lt "$deadline" ] || break
+  sleep 30
+done
+if [ "$HEARTBEAT" = 1 ]; then echo "casa-event: heartbeat not delivered (HTTP $c); heartbeats are not spooled" >&2; exit 1; fi
+if spool_dir_ok; then
+  f="$SPOOL/$(date +%s)-$(od -An -N3 -tx4 /dev/urandom | tr -d ' ').$SOURCE.json"
+  printf '%s' "$JSON" > "$f" && echo "casa-event: Casa unreachable (HTTP $c); spooled to $f" >&2
+else
+  echo "casa-event: Casa unreachable (HTTP $c) and no writable spool; event LOST: $TITLE" >&2
+fi
+exit 1

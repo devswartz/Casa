@@ -20,6 +20,9 @@ import { serveStatic } from './static.js';
 import { MapNudge, fanOut } from './nudge.js';
 import { PlaceAlerts, alertConfig } from './place-alerts.js';
 import { HaNotify, NOTIFY_PATH } from './ha-notify.js';
+import { Maint, type MaintMode, parseEventTokens } from './maint.js';
+import { EVENTS_PATH, registerMaintRoutes } from './maint-routes.js';
+import { parseRecipients } from './maint-kinds.js';
 import { registerPlaceAlertRoutes } from './place-alerts-routes.js';
 import { PersonAccents } from './person-accent.js';
 import { Avatars } from './avatars.js';
@@ -94,6 +97,55 @@ const haMqttCfg = haMqttConfigFromEnv();
    session and the broker's delayed Will is cancelled. See src/ha-mqtt.ts. */
 if (haMqttCfg.enabled && !haMqttCfg.clientId) haMqttCfg.clientId = stableClientId(env.dataDir);
 const haMqtt = new HaMqttPublisher(haMqttCfg, people, (m) => app.log.info(m));
+/*
+ * The maintenance layer, Phase 0/1 (src/maint.ts, docs/maintenance-layer.md):
+ * one durable event log, the direct lane through the same APNs path, grouped
+ * maintenance cases, the lock deadline and heartbeat watch in a 15 s tick.
+ * CASA_MAINT=live|shadow|off (default shadow: no agent exists yet).
+ */
+const maintMode: MaintMode = (['live', 'shadow', 'off'] as const).find((m) => m === process.env.CASA_MAINT) ?? 'shadow';
+const maintRecipients = parseRecipients(process.env.CASA_MAINT_RECIPIENTS);
+const eventTokens = parseEventTokens(process.env.CASA_EVENT_TOKENS);
+const maint = new Maint({
+  dataDir: env.dataDir,
+  push,
+  users: () => users.map((u) => u.user),
+  admin: process.env.CASA_MAINT_ADMIN || 'devon',
+  mode: maintMode,
+  recipients: maintRecipients.map,
+  tz: env.tz,
+  /* §7.5: unknown, paused or stale counts as NOT home (the shorter deadline). */
+  someoneHome: () => {
+    const now = Date.now();
+    let known = false;
+    for (const p of people.list().filter((x) => !!x.ha_person)) {
+      if (people.isPaused(p.key, now)) continue;
+      const pr = people.presence(p.key);
+      if (!pr || pr.gap) continue;
+      const fresh = now - pr.fix_ts < (pr.held ? 12 * 3_600_000 : 3_600_000);
+      if (!fresh) continue;
+      known = true;
+      if (pr.home) return true;
+    }
+    return known ? false : null;
+  },
+  /* Break-glass (Devon's decision 5): the HA companion app, only for "Casa could not deliver". */
+  breakGlass: async (title, message) => {
+    const svc = process.env.CASA_BREAKGLASS_SERVICE ?? 'notify.mobile_app_devons_iphone';
+    const [domain, service] = svc.split('.');
+    if (!domain || !service) return { ok: false, detail: `CASA_BREAKGLASS_SERVICE "${svc}" is not domain.service` };
+    try {
+      const r = await ha.callService(domain, service, { title, message });
+      return { ok: r.status >= 200 && r.status < 300, detail: `HA ${svc}: ${r.status}` };
+    } catch (e) {
+      return { ok: false, detail: `HA ${svc}: ${(e as Error).message}` };
+    }
+  },
+  log: (m) => app.log.info(m),
+});
+for (const prob of [...maintRecipients.problems, ...eventTokens.problems]) app.log.error(prob);
+/* HA → Casa over the LAN broker (§2.3): survives a WAN drop. */
+haMqtt.addIngest('casa/ingest/ha', (payload) => { void maint.ingestMqtt(payload); });
 /*
  * Arrival/departure pushes for saved places. Reads the visit machine above
  * through People.alertView() and sends through the one APNs channel. Every
@@ -244,6 +296,7 @@ app.get('/api/v1/health', async (req, reply) => {
     drive_summaries: driveSummaries.stats(),
     smart_alerts: smartAlerts.stats(),
     ha_notify: haNotify.stats(),
+    maint: maint.stats(),
     fun: fun.stats(),
     signed_urls: env.signingSecret !== '',
   };
@@ -525,6 +578,8 @@ app.addHook('preHandler', async (req, reply) => {
   // HA's push endpoint carries its own static bearer (src/ha-notify.ts). Exact
   // method+path match, never a prefix: it is a credential for this ONE route.
   if (req.method === 'POST' && req.url.split('?')[0] === NOTIFY_PATH) return;
+  // Event sources carry their own per-source bearer (src/maint-routes.ts). Exact match again.
+  if (req.method === 'POST' && req.url.split('?')[0] === EVENTS_PATH) return;
   try {
     req.principal = await principalFor(req);
     /*
@@ -745,13 +800,26 @@ const presenceFault = (): string | null => {
   if (!d.ok && d.casa_radius_m !== null && d.ha_radius_m !== null) return d.reason;
   return null;
 };
-registerRoutes(app, { policy, audit, ha, push, chat, people, creds, accents: personAccents, avatars, fun, presenceFault });
+/* Admin only: a `maintenance` surface if the policy defines one, else `audit` (also admin-only). */
+const maintSurface = () => (policy.surfaces as Record<string, unknown>)['maintenance'] ? 'maintenance' : 'audit';
+/* A quiet text link on Lab, not a card or a tab (docs/maintenance-layer.md §11). */
+const labLinks = (role: string) => (canSurface(policy, role, maintSurface()).allow ? [{ key: 'maintenance', label: 'Maintenance' }] : []);
+registerRoutes(app, { policy, audit, ha, push, chat, people, creds, accents: personAccents, avatars, fun, presenceFault, labLinks });
 /* Home Assistant -> phone push (src/ha-notify.ts, docs/ha-notify.md). */
 const haNotify = new HaNotify({
   dataDir: env.dataDir, audit, token: () => process.env.CASA_HA_NOTIFY_TOKEN ?? '',
   users: () => users.map((u) => u.user), defaultTo: process.env.CASA_HA_NOTIFY_TO ?? 'devon', push,
+  /* The legacy shim: every outcome is mirrored into the maintenance log. */
+  onRecord: (r) => maint.recordLegacy(r),
 });
 haNotify.register(app);
+registerMaintRoutes(app, {
+  maint, audit, tokens: () => eventTokens.tokens,
+  canView: (req) => {
+    const p = (req as any).principal as Principal | undefined;
+    return !!p && canSurface(policy, p.role, maintSurface()).allow;
+  },
+});
 registerPlaceAlertRoutes(app, {
   alerts: placeAlerts, people, audit,
   surfaceAllowed: (role) => canSurface(policy, role, 'people').allow,
@@ -985,6 +1053,7 @@ const shutdown = async () => {
   smartAlerts.stop();
   fun.stop();
   await haMqtt.stop();
+  maint.stop();
   nudge.stop();
   people.stop();
   ha.stop();
@@ -1004,6 +1073,7 @@ ha.start();
  */
 people.start();
 haMqtt.start();
+maint.start();
 placeAlerts.start();
 driveSummaries.start();
 smartAlerts.start();

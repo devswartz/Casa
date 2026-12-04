@@ -26,6 +26,17 @@ sqlite3 "file:$OUT.gz" "PRAGMA integrity_check;" >/dev/null 2>&1 || true
 ls -1t "$DEST"/casa-*.db.gz 2>/dev/null | tail -n +$((KEEP + 1)) | xargs -r rm -f
 echo "casa_backup: wrote $OUT.gz"
 
+# The maintenance layer's own event log (src/maint-store.ts): a separate file
+# on purpose, so it is backed up on its own, with the same read-only guard.
+MSRC=/opt/casa/data/maint.db
+if [ -f "$MSRC" ]; then
+  MOUT="$DEST/maint-$STAMP.db"
+  sqlite3 "file:$MSRC?mode=ro" ".backup '$MOUT'"
+  gzip -f "$MOUT"
+  ls -1t "$DEST"/maint-*.db.gz 2>/dev/null | tail -n +$((KEEP + 1)) | xargs -r rm -f
+  echo "casa_backup: wrote $MOUT.gz"
+fi
+
 # ------------------------------------------------------- the house itself ---
 # Until 2026-11-28 the database was the only thing here worth backing up,
 # because everything else lived in git. That stopped being true the day the
