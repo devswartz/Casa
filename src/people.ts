@@ -271,8 +271,12 @@ export interface Presence {
   /**
    * At a saved place (not a gap) and the collector has reported no exit from
    * it since this fix: silence here means "still there". See HELD_MAX_MS.
+   * Also true when the phone armed its departure geofence at this fix and has
+   * not reported leaving it (`held_by: 'departure'`).
    */
   held: boolean;
+  /** Why `held`: a saved place, the departure geofence, or not held. */
+  held_by: 'place' | 'departure' | null;
 }
 
 /** Casa's Home against HA's `zone.home`. See `People.homeDrift()`. */
@@ -411,6 +415,36 @@ export const HELD_MAX_MS = 12 * 60 * 60 * 1000;
 
 /** Collector edge reasons that mean "the phone saw itself leave the place". */
 const EXIT_EDGES = ['exit', 'departure_exit'];
+
+/*
+ * HELD BY THE DEPARTURE GEOFENCE (2026-12-04 15:32Z, Vida: parked at an
+ * unsaved spot, her phone armed its departure geofence and went quiet, and
+ * the 60 min not-held fuse made her `unavailable` while she sat there; see
+ * docs/ops/incident-2026-12-04-casa-vida-unavailable.md).
+ *
+ * The collector draws a circle around wherever it settles (`departure_armed`,
+ * CollectorController.armDeparture) and starts a burst the moment the phone
+ * leaves it. That is the same "silence means still there" promise a saved
+ * place's exit geofence makes, so it earns the same hold. The bounds below
+ * mirror CollectorBurstPolicy: an armed event outside them is not one the
+ * phone would send, and is not trusted.
+ */
+/** CollectorBurstPolicy.anchorAccuracyMax: a worse anchor is no anchor. */
+const DEPARTURE_ANCHOR_ACCURACY_MAX = 200;
+/** CollectorBurstPolicy.departureRadiusMax. */
+const DEPARTURE_RADIUS_MAX = 400;
+/** A fix faster than this (m/s) is moving, not resting inside the circle. */
+const DEPARTURE_STILL_MPS = 2;
+/**
+ * Collector events after the arm that mean the circle no longer vouches:
+ * leaving it or any place (edge exit), a burst starting (the phone thinks it
+ * is moving), a later failed arm, or the collector standing down (stop()
+ * removes every condition and records these).
+ */
+const DEPARTURE_CLEARS_SQL = `(kind='burst_start'
+  OR (kind='edge' AND reason IN (${EXIT_EDGES.map((r) => `'${r}'`).join(',')}))
+  OR kind='departure_unarmed' OR kind='session_released'
+  OR (kind='burst_end' AND reason='stopped'))`;
 
 /**
  * How far ahead of now a point's timestamp may be.
@@ -1898,6 +1932,9 @@ export class People {
     const placeId = visitIsOurs ? visit!.place_id : source ? last.place_id : null;
     const gap = visitIsOurs ? !!visit!.gap : false;
     const home = this.homePlace();
+    const heldBy = gap ? null
+      : placeId !== null && !this.exitedSince(person, placeId, last.ts) ? 'place'
+        : this.armedAtFix(person, last, source) ? 'departure' : null;
     return {
       fix_ts: last.ts, lat: last.lat, lon: last.lon, accuracy: last.accuracy,
       speed: last.speed, course: last.course, battery: last.battery, source: last.source,
@@ -1905,8 +1942,69 @@ export class People {
       place_name: placeId === null ? null : this.placeName(placeId),
       home: placeId !== null && home !== null && placeId === home.id,
       gap,
-      held: !gap && placeId !== null && !this.exitedSince(person, placeId, last.ts),
+      held: heldBy !== null,
+      held_by: heldBy,
     };
+  }
+
+  /**
+   * Is the phone's departure geofence still vouching for `last`?
+   *
+   * All of these, from the database alone (so a restart changes nothing):
+   *  - the newest `departure_armed` (phone clock, then id) has a sane anchor:
+   *    lat/lon, 0 < radius <= DEPARTURE_RADIUS_MAX, anchor accuracy known and
+   *    <= DEPARTURE_ANCHOR_ACCURACY_MAX, and is not stamped in the future;
+   *  - the last fix is the same stop: inside that circle, its own accuracy
+   *    known and no wider than the circle (or the anchor bound), not moving;
+   *  - every fix of this source taken since the arm is inside the circle and
+   *    not moving (a moving fix ends the stop even before an edge arrives);
+   *  - nothing since the arm that ends it (DEPARTURE_CLEARS_SQL);
+   *  - no pause since the arm: events are not stored while paused, so an
+   *    exit during a pause would be invisible. A new arm is needed after.
+   * Bounded like the saved-place hold: judge() still applies heldSec to the
+   * last contact, so genuine silence past 12 h goes unavailable.
+   */
+  private armedAtFix(
+    person: string,
+    last: { ts: number; lat: number; lon: number; accuracy: number | null; speed: number | null },
+    source: string | undefined,
+  ): boolean {
+    const now = Date.now();
+    const arm = this.db.prepare(
+      `SELECT id,ts,received_ms,lat,lon,radius,accuracy FROM collector_events
+        WHERE person=? AND kind='departure_armed' AND ts<=? AND received_ms<=?
+        ORDER BY ts DESC, id DESC LIMIT 1`,
+    ).get(person, now + FUTURE_TOLERANCE_MS, now) as {
+      id: number; ts: number; received_ms: number; lat: number | null; lon: number | null;
+      radius: number | null; accuracy: number | null;
+    } | undefined;
+    if (!arm) return false;
+    const fin = (x: number | null): x is number => typeof x === 'number' && Number.isFinite(x);
+    if (!fin(arm.lat) || !fin(arm.lon) || !fin(arm.radius) || arm.radius <= 0
+      || arm.radius > DEPARTURE_RADIUS_MAX) return false;
+    if (!fin(arm.accuracy) || arm.accuracy < 0 || arm.accuracy > DEPARTURE_ANCHOR_ACCURACY_MAX) return false;
+    const radius = arm.radius;
+    const resting = (f: { lat: number; lon: number; speed: number | null }): boolean =>
+      haversineM(f.lat, f.lon, arm.lat!, arm.lon!) <= radius
+      && !(fin(f.speed) && f.speed > DEPARTURE_STILL_MPS);
+    // Never act on bad data: a fix that cannot tell inside from outside is not a hold.
+    if (!fin(last.accuracy) || last.accuracy < 0
+      || last.accuracy > Math.min(radius, DEPARTURE_ANCHOR_ACCURACY_MAX)) return false;
+    if (!resting(last)) return false;
+    const since = this.db.prepare(
+      `SELECT lat,lon,speed FROM location_points WHERE person=? AND ts>? ${source ? 'AND source=?' : ''}`,
+    ).all(...[person, arm.ts, ...(source ? [source] : [])]) as Array<{ lat: number; lon: number; speed: number | null }>;
+    if (!since.every(resting)) return false;
+    const cleared = this.db.prepare(
+      `SELECT 1 FROM collector_events WHERE person=? AND (ts>? OR (ts=? AND id>?))
+         AND ${DEPARTURE_CLEARS_SQL} LIMIT 1`,
+    ).get(person, arm.ts, arm.ts, arm.id);
+    if (cleared) return false;
+    // From the arm on: before it, the arm's own fresh anchor fix (the phone
+    // only anchors at a fix <= 5 min old) and the distance check above are
+    // what tie it to this stop.
+    const from = Math.min(arm.ts, arm.received_ms);
+    return this.pauseWindows(person, from, now).length === 0 && !this.isPaused(person, now);
   }
 
   /**

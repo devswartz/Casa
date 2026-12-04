@@ -30,8 +30,11 @@
  *     being an independent source. No casa:ios fix fresh enough → unavailable,
  *     never a fallback to HA's.
  *  7. Silence INSIDE a saved place is "still there" for up to heldSec (12 h,
- *     see People HELD_MAX_MS) unless the collector reported an exit; outside
- *     a place the staleSec (60 min) fuse stands.
+ *     see People HELD_MAX_MS) unless the collector reported an exit. The same
+ *     holds at an UNSAVED spot where the phone armed its departure geofence
+ *     around the last fix and has reported nothing since that ends it
+ *     (2026-12-04 Vida incident; People.armedAtFix). Otherwise the staleSec
+ *     (60 min) fuse stands. Health says which: `held_by`.
  *  8. Nothing is sent that HA already has. HA bumps `last_updated` only when
  *     state or attributes change, and `person.*` follows the GPS tracker with
  *     the newest `last_updated` — so a needless republish of an old fix that
@@ -163,7 +166,11 @@ export interface HaMqttHealth {
   last_error: string | null;
   stale_sec: number;
   paused: string[];
-  people: Array<{ key: string; entity: string; available: boolean; reason: Reason; fix_ms: number | null }>;
+  people: Array<{
+    key: string; entity: string; available: boolean; reason: Reason; fix_ms: number | null;
+    /** Which hold set the fuse: heldSec for place/departure, staleSec for null. */
+    held_by: 'place' | 'departure' | null;
+  }>;
 }
 
 export const STATUS_TOPIC = 'casa/status';
@@ -494,17 +501,19 @@ export class HaMqttPublisher {
   }
 
   /** Why this person is or is not shown right now. */
-  judge(key: string): { reason: Reason; presence: Presence | null } {
-    if (this.src.pauseOf(key)) return { reason: 'paused', presence: null };
+  judge(key: string): { reason: Reason; presence: Presence | null; held_by: Presence['held_by'] } {
+    if (this.src.pauseOf(key)) return { reason: 'paused', presence: null, held_by: null };
     // Casa's own collector ONLY (rule 6): never HA's fix, not even as a fallback.
     const pr = this.src.presence(key, CASA_SOURCE);
-    if (!pr || pr.source !== CASA_SOURCE) return { reason: 'no_fix', presence: null };
+    if (!pr || pr.source !== CASA_SOURCE) return { reason: 'no_fix', presence: null, held_by: null };
     const now = this.now();
     const contact = Math.max(this.src.lastContact(key) ?? pr.fix_ts, pr.fix_ts);
+    // Rule 7: a saved place or an armed departure geofence (People.presence).
+    const held_by = pr.held ? pr.held_by ?? 'place' : null;
     const fuse = (pr.held ? this.cfg.heldSec : this.cfg.staleSec) * 1000;
-    if (now - contact > fuse || pr.gap) return { reason: 'stale', presence: null };
-    if (pr.fix_ts < this.pub(key).freshAfter) return { reason: 'awaiting_fresh_fix', presence: null };
-    return { reason: 'ok', presence: pr };
+    if (now - contact > fuse || pr.gap) return { reason: 'stale', presence: null, held_by };
+    if (pr.fix_ts < this.pub(key).freshAfter) return { reason: 'awaiting_fresh_fix', presence: null, held_by };
+    return { reason: 'ok', presence: pr, held_by };
   }
 
   private publishPerson(key: string): void {
@@ -556,6 +565,7 @@ export class HaMqttPublisher {
         available: s.available === true && !!this.client?.connected,
         reason: this.client?.connected ? j.reason : 'disconnected' as Reason,
         fix_ms: s.lastFixTs,
+        held_by: j.held_by,
       };
     });
     return {

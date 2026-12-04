@@ -707,3 +707,232 @@ test('addIngest: casa/ingest/ha is subscribed QoS 1 on (re)connect and routed to
   assert.ok(r.client.subs.includes('casa/ingest/ha'), 'resubscribed after a reconnect');
   void r.pub.stop();
 });
+
+// --------------------- held by the departure geofence (2026-12-04 Vida) ---
+
+/*
+ * docs/ops/incident-2026-12-04-casa-vida-unavailable.md. Vida drove from
+ * Wolffs (saved) to an unsaved spot, parked 14:01:10Z, last fix 14:06:11Z
+ * (acc 24 m, speed 0). 14:08:27 her phone ended the burst stationary and
+ * armed a 150 m departure geofence at that fix; 14:31:53.882 it woke once
+ * (burst_refused stale_fix, same coordinates) and went quiet. At 15:32:02.7
+ * the 60 min not-held fuse made casa_vida `unavailable` while she sat there.
+ *
+ * FAKE CLOCK: People reads Date.now() (future caps, pauses) and the publisher
+ * takes `now`; both are driven by one clock so the timeline is exact.
+ */
+const VIDA_C = { key: 'vida', name: 'Vida', ha_person: 'person.vida', trackers: [], collector: 'casa', visible_to: ['admin'] };
+const T = (hms) => Date.parse(`2026-12-04T${hms}Z`);
+const SPOT = { lat: 43.39248, lon: -88.26345 };
+const WOLFFS = { lat: 43.39248, lon: -88.35 };
+const cev = (id, tsMs, kind, o = {}) => ({ id, ts_ms: tsMs, kind, reason: null, place: null, burst: null,
+  speed: null, accuracy: null, lat: null, lon: null, radius: null, motion: null, motion_access: null, age_sec: null,
+  unknown_keys: [], ...o });
+
+/**
+ * Build Vida's afternoon. `opts.armed === false` leaves out departure_armed
+ * (the positive control); `opts.arm` overrides fields of the armed event;
+ * `opts.lastFix` overrides the 14:06:11 fix.
+ */
+function vidaRig(name, opts = {}) {
+  const realNow = Date.now;
+  const clock = { t: T('13:40:00') };
+  Date.now = () => clock.t;
+  const dir = mkdtempSync(join(tmpdir(), `casa-dep-${name}-`));
+  const ha = { states: new Map(), onState: () => () => {}, areaOf: () => null, callService() { throw new Error('no HA service'); } };
+  const open = () => new People(dir, [{ ...VIDA_C }], ha, () => {});
+  const people = open();
+  const at = (t) => { clock.t = t; };
+  const fix = (t, lat, lon, o = {}) => {
+    at(t);
+    return people.ingest({ person: 'vida', ts_ms: t, lat, lon, accuracy: 8, speed: 0, source: 'casa:ios', ...o });
+  };
+  const events = (recv, evs) => { at(recv); people.recordCollectorEvents('vida', 'device:v', evs, recv); people.noteContact('vida', recv); };
+  try {
+    people.upsertPlace({ name: 'Wolffs', lat: WOLFFS.lat, lon: WOLFFS.lon, icon: 'home' });
+    fix(T('13:40:00'), WOLFFS.lat, WOLFFS.lon);
+    events(T('13:45:48'), [cev('x1', T('13:45:47'), 'edge', { reason: 'exit', place: 'wolffs' }),
+      cev('x2', T('13:45:48'), 'burst_start', { reason: 'left_place' })]);
+    // 13:45:48 → 14:00:01: driving east, a fix a minute (~8 m/s).
+    const t0 = T('13:45:48'), t1 = T('14:00:01');
+    for (let i = 0; i <= 14; i++) {
+      const t = t0 + Math.round((t1 - t0) * i / 14);
+      fix(t, SPOT.lat, WOLFFS.lon + (SPOT.lon - 0.004 - WOLFFS.lon) * i / 14, { speed: 8.3, accuracy: 6 });
+    }
+    fix(T('14:01:10'), SPOT.lat, SPOT.lon, { accuracy: 10 });
+    const last = { lat: SPOT.lat, lon: SPOT.lon, accuracy: 24, speed: 0, ...opts.lastFix };
+    fix(T('14:06:11'), last.lat, last.lon, { accuracy: last.accuracy, speed: last.speed });
+    const armed = [cev('e811', T('14:08:27'), 'burst_end', { reason: 'motion_stationary' })];
+    if (opts.armed !== false) {
+      armed.push(cev('e812', T('14:08:27') + 5, 'departure_armed', { reason: 'burst_end',
+        lat: SPOT.lat, lon: SPOT.lon, radius: 150, accuracy: 24, ...opts.arm }));
+    }
+    events(T('14:08:30'), armed);
+    events(T('14:31:53') + 882, [cev('e816', T('14:31:53') + 800, 'burst_refused', { reason: 'stale_fix',
+      motion: 'unknown', lat: SPOT.lat, lon: SPOT.lon, accuracy: 24 })]);
+  } catch (e) { Date.now = realNow; people.stop(); throw e; }
+  const judge = (src, t) => { at(t); return new HaMqttPublisher(cfg(), src, () => {}, () => new FakeClient(), () => clock.t).judge('vida'); };
+  return { people, open, at, fix, events, judge, clock,
+    done: () => { Date.now = realNow; people.stop(); rmSync(dir, { recursive: true, force: true }); } };
+}
+const AT_FLIP = T('15:32:02') + 700;
+const CONTACT = T('14:31:53') + 882;
+
+test('departure hold: Vida 2026-12-04 — armed at the last fix, quiet → still ok/not_home at 15:32:02.7', () => {
+  const r = vidaRig('vida');
+  try {
+    assert.equal(r.people.lastContact('vida'), CONTACT, 'precondition: contact is the 14:31:53.882 wake');
+    const j = r.judge(r.people, AT_FLIP);
+    assert.equal(j.reason, 'ok', 'the phone is vouching through its departure geofence');
+    assert.equal(j.held_by, 'departure');
+    assert.equal(j.presence.home, false, 'state stays not_home');
+    assert.equal(j.presence.place_name, null, 'no made-up place');
+    assert.equal(j.presence.fix_ts, T('14:06:11'));
+    // The health endpoint explains itself.
+    const pub = new HaMqttPublisher(cfg({ people: ['vida'] }), r.people, () => {}, () => new FakeClient(), () => r.clock.t);
+    assert.equal(pub.health().people[0].held_by, 'departure');
+  } finally { r.done(); }
+});
+
+test('departure hold positive control: no departure_armed → stale exactly 60 min after contact, as before', () => {
+  const r = vidaRig('ctl', { armed: false });
+  try {
+    assert.equal(r.people.presence('vida', 'casa:ios').held, false);
+    assert.equal(r.judge(r.people, CONTACT + 3600_000 - 1000).reason, 'ok', '59:59 after contact: ok');
+    const j = r.judge(r.people, AT_FLIP);
+    assert.equal(j.reason, 'stale', 'the 15:32:02.7 flip is reproduced without the arm');
+    assert.equal(j.held_by, null);
+  } finally { r.done(); }
+});
+
+test('departure hold: bounded by heldSec from the last contact — genuine 12 h silence still goes unavailable', () => {
+  const r = vidaRig('12h');
+  try {
+    assert.equal(r.judge(r.people, CONTACT + 12 * 3600_000 - 1000).reason, 'ok', 'contact + 12 h − 1 s');
+    assert.equal(r.judge(r.people, CONTACT + 12 * 3600_000 + 1000).reason, 'stale', 'contact + 12 h + 1 s');
+    assert.equal(r.judge(r.people, T('14:08:27') + 12.5 * 3600_000).reason, 'stale', 'arm + 12.5 h');
+  } finally { r.done(); }
+});
+
+test('departure hold: a restart (fresh People on the same DB) keeps it — nothing lives only in memory', () => {
+  const r = vidaRig('restart');
+  try {
+    r.people.stop();
+    r.at(T('15:00:00'));
+    const fresh = r.open();
+    try {
+      const j = r.judge(fresh, AT_FLIP);
+      assert.equal(j.reason, 'ok');
+      assert.equal(j.held_by, 'departure');
+      assert.equal(r.judge(fresh, CONTACT + 12 * 3600_000 + 1000).reason, 'stale');
+    } finally { fresh.stop(); }
+  } finally { r.done(); }
+});
+
+test('departure hold: anything after the arm that says she moved ends it → the 60 min rule', () => {
+  const after = T('14:31:53') + 850; // phone clock, in the 14:31:53 upload
+  const cases = [
+    ['departure_exit edge', [cev('c1', after, 'edge', { reason: 'departure_exit', radius: 150 })]],
+    ['exit edge (any place)', [cev('c1', after, 'edge', { reason: 'exit', place: 'wolffs' })]],
+    ['burst_start', [cev('c1', after, 'burst_start', { reason: 'motion_automotive' })]],
+    ['departure_unarmed', [cev('c1', after, 'departure_unarmed', { reason: 'anchor_inaccurate' })]],
+    ['collector stood down', [cev('c1', after, 'burst_end', { reason: 'stopped' }), cev('c2', after + 1, 'session_released')]],
+  ];
+  for (const [what, evs] of cases) {
+    const r = vidaRig('clear');
+    try {
+      r.events(CONTACT, evs);
+      assert.equal(r.people.presence('vida', 'casa:ios').held, false, what);
+      assert.equal(r.judge(r.people, AT_FLIP).reason, 'stale', what);
+    } finally { r.done(); }
+  }
+});
+
+test('departure hold: fixes after the arm — a moving one or one outside the circle ends it; a resting one inside keeps it', () => {
+  // Moving, though still inside the circle.
+  let r = vidaRig('moving');
+  try {
+    r.fix(T('14:31:53'), SPOT.lat, SPOT.lon + 0.0005, { accuracy: 10, speed: 9 });
+    assert.equal(r.people.presence('vida', 'casa:ios').held, false, 'a moving fix');
+    assert.equal(r.judge(r.people, AT_FLIP).reason, 'stale');
+  } finally { r.done(); }
+  // Outside the 150 m circle, at rest.
+  r = vidaRig('outside');
+  try {
+    r.fix(T('14:31:53'), SPOT.lat, SPOT.lon + 0.004, { accuracy: 10, speed: 0 }); // ~320 m
+    assert.equal(r.people.presence('vida', 'casa:ios').held, false, 'outside the circle');
+  } finally { r.done(); }
+  // An earlier moving fix after the arm, even if the newest is back inside.
+  r = vidaRig('moved-back');
+  try {
+    r.fix(T('14:20:00'), SPOT.lat, SPOT.lon + 0.004, { accuracy: 10, speed: 9 });
+    r.fix(T('14:31:53'), SPOT.lat, SPOT.lon, { accuracy: 10, speed: 0 });
+    assert.equal(r.people.presence('vida', 'casa:ios').held, false, 'left and came back without a new arm');
+  } finally { r.done(); }
+  // Resting inside: still the same stop.
+  r = vidaRig('resting');
+  try {
+    r.fix(T('14:31:53'), SPOT.lat, SPOT.lon + 0.0003, { accuracy: 12, speed: 0 }); // ~24 m
+    const p = r.people.presence('vida', 'casa:ios');
+    assert.equal(p.held_by, 'departure');
+    assert.equal(r.judge(r.people, AT_FLIP).reason, 'ok');
+  } finally { r.done(); }
+});
+
+test('departure hold: the arm must belong to the same stop, with sane data', () => {
+  const notHeld = (name, opts, why) => {
+    const r = vidaRig(name, opts);
+    try {
+      assert.equal(r.people.presence('vida', 'casa:ios').held, false, why);
+      assert.equal(r.judge(r.people, AT_FLIP).reason, 'stale', why);
+    } finally { r.done(); }
+  };
+  notHeld('far', { arm: { lon: SPOT.lon + 0.0125 } }, 'armed ~1 km from the last fix');
+  notHeld('noradius', { arm: { radius: null } }, 'no radius');
+  notHeld('hugeradius', { arm: { radius: 5000 } }, 'radius past what the phone sends');
+  notHeld('noanchoracc', { arm: { accuracy: null } }, 'anchor accuracy unknown');
+  notHeld('badanchoracc', { arm: { accuracy: 350 } }, 'anchor too coarse');
+  notHeld('badfixacc', { lastFix: { accuracy: 300 } }, 'a last fix with bad accuracy is not a hold');
+  notHeld('nullfixacc', { lastFix: { accuracy: null } }, 'a last fix with no accuracy is not a hold');
+  notHeld('movingfix', { lastFix: { speed: 6 } }, 'the last fix was moving');
+  notHeld('future', { arm: { ts_ms: T('16:30:00') } }, 'an arm stamped in the future is not trusted');
+  // Armed BEFORE the last fix at an older spot: the drive since is moving fixes.
+  const r = vidaRig('older');
+  try {
+    r.events(T('14:40:00'), [cev('o1', T('13:44:00'), 'departure_armed', { lat: WOLFFS.lat, lon: WOLFFS.lon, radius: 150, accuracy: 10 })]);
+    // The newest arm by phone clock is still 14:08 (held); an arm stamped
+    // later at Wolffs replaces it and does not match the fix.
+    assert.equal(r.people.presence('vida', 'casa:ios').held_by, 'departure', 'an older arm received late does not displace the newer one');
+    r.events(T('14:41:00'), [cev('o2', T('14:40:59'), 'departure_armed', { lat: WOLFFS.lat, lon: WOLFFS.lon, radius: 150, accuracy: 10 })]);
+    assert.equal(r.people.presence('vida', 'casa:ios').held, false, 'the newest arm is 7 km from the last fix');
+  } finally { r.done(); }
+});
+
+test('departure hold: paused is never held, and a pause ends the hold until the phone arms again', () => {
+  const r = vidaRig('pause');
+  try {
+    r.at(T('14:50:00'));
+    r.people.pause('vida', null, 'vida');
+    assert.equal(r.people.presence('vida', 'casa:ios').held, false, 'paused: never held');
+    assert.equal(r.judge(r.people, T('14:55:00')).reason, 'paused');
+    r.at(T('15:00:00'));
+    r.people.resume('vida', 'vida');
+    assert.equal(r.people.presence('vida', 'casa:ios').held, false, 'an exit during the pause would not have been stored');
+    assert.equal(r.judge(r.people, AT_FLIP).reason, 'stale');
+    // A new arm after the pause, at the same spot, holds again.
+    r.events(T('15:10:00'), [cev('p1', T('15:09:59'), 'departure_armed', { lat: SPOT.lat, lon: SPOT.lon, radius: 150, accuracy: 24 })]);
+    assert.equal(r.people.presence('vida', 'casa:ios').held_by, 'departure');
+  } finally { r.done(); }
+});
+
+test('departure hold: a saved place still wins (held_by place), and the place exit rule is unchanged', () => {
+  const r = vidaRig('place');
+  try {
+    r.at(T('14:09:00'));
+    r.people.upsertPlace({ name: 'Bend City', lat: SPOT.lat, lon: SPOT.lon, icon: 'pin' });
+    r.fix(T('14:10:00'), SPOT.lat, SPOT.lon, { accuracy: 8 });
+    const p = r.people.presence('vida', 'casa:ios');
+    assert.equal(p.place_name, 'Bend City');
+    assert.equal(p.held_by, 'place');
+  } finally { r.done(); }
+});

@@ -160,3 +160,91 @@ was already raised in `incident-2026-12-04-casa-devon-unavailable.md`.
   `docker logs --since 2026-12-04T14:40:00Z casa-api`, `dmesg`, `free -m`,
   `/proc/pressure/*`, `sqlite3 -readonly data/casa.db` on `location_points`,
   `collector_events`, `person_contact`, `places`.
+
+## Fix applied (2026-12-04, branch `casa/33519afe-fix-armed-departure-geof`)
+
+Proposal (1) implemented, with the guards tightened. Not deployed.
+
+**Code.** `People.presence()` (`src/people.ts`) now returns
+`held_by: 'place' | 'departure' | null` next to `held`. A saved place is
+checked first and works as before. If there is no place hold,
+`People.armedAtFix()` decides `'departure'`, reading only the database, so a
+restart changes nothing. It needs all of these:
+
+- **The arm is sane.** The newest `departure_armed` (ordered by phone clock,
+  then id) has lat/lon, `0 < radius <= 400` and anchor accuracy known and
+  `<= 200 m`. Those are the bounds in `CollectorBurstPolicy`
+  (`departureRadiusMax`, `anchorAccuracyMax`). It is not stamped in the
+  future (beyond `FUTURE_TOLERANCE_MS`) and was not received in the future.
+- **Same stop.** The last fix is inside that circle and not moving
+  (speed `<= 2 m/s`). Its own accuracy must be known and no wider than the
+  circle or 200 m. A coarse or accuracy-less fix is not a hold. The phone
+  only anchors at a fix at most 5 min old, and that anchor ties the arm to
+  this spot.
+- **Nothing since the arm says she moved.**
+  - Every fix of the same source taken after the arm is inside the circle
+    and not moving.
+  - No collector event after the arm is one of: an `edge` `exit` or
+    `departure_exit` (any place), `burst_start`, `departure_unarmed`, or
+    the collector standing down (`burst_end stopped`, `session_released`,
+    which `stop()` records as it removes every condition).
+- **No pause since the arm.** Events are not stored while paused, so an
+  exit during a pause would be invisible. A paused person is never held, and
+  after a resume the phone has to arm again.
+
+`judge()` (`src/ha-mqtt.ts`) still applies `heldSec` to the **last
+contact**, exactly as for a saved place. Genuine silence past 12 h still
+goes `unavailable`, and rule 5 (a fresh fix after pause or stale) is
+unchanged. The health endpoint now reports `held_by` per person.
+
+**Tests** (`test/ha-mqtt.test.mjs`, fake clock driving both `People` and
+the publisher). These replay Vida's exact timeline: Wolffs exit 13:45:47,
+the drive, park 14:01:10, last fix 14:06:11 (24 m), `departure_armed`
+14:08:27 at that fix (r = 150 m), `burst_refused stale_fix` 14:31:53.882.
+
+- 15:32:02.7 → `ok`, `not_home`, `held_by: departure`. Positive control
+  without the arm → `ok` at 59:59 and `stale` at 15:32:02.7, which
+  reproduces the incident.
+- contact + 12 h − 1 s → `ok`, + 1 s → `stale`, arm + 12.5 h → `stale`.
+  The bound counts from the last contact (14:31:53), not from the arm.
+- A fresh `People` on the same DB (restart) → still `ok`/`departure`.
+- Each of these after the arm → not held, `stale` at 15:32:
+  `departure_exit`, `exit`, `burst_start`, `departure_unarmed`, and
+  stood-down. So does a moving fix, a fix outside the circle, or
+  left-and-came-back. A resting fix inside the circle keeps the hold.
+- Each of these → not held: arm 1 km away, no radius, 5 km radius, anchor
+  accuracy unknown or 350 m, last fix accuracy 300 m or null, moving last
+  fix, arm stamped in the future, newest arm at an older spot (Wolffs).
+- Pause → `paused` and not held. After resume → not held until a new arm.
+- A saved place still reports `held_by: place`.
+
+Suite: `npm run build && timeout 600 npm test` gives 1267 tests, 1266
+pass, 0 fail, 1 skipped (the opt-in real-Mosquitto test).
+
+### Reviewed and left alone (no evidence for a change)
+
+- **Significant-location-change.** The spine runs whenever the collector
+  is on and records no "armed" event. Its silence only means "not ~500 m
+  from somewhere", which is weaker than the 150 m departure circle and
+  already covered by it. No change.
+- **Low Power Mode.** The collector neither reads nor reports it (no
+  `lowPower` anywhere in `ios/Casa` or `src`). Nothing on the server can
+  act on it. No change.
+- **`burst_paused` / `burst_resumed`.** These happen inside a running burst
+  while fixes are flowing, so they never cause a long silence.
+- **`session_diag` (e.g. `always_authorization_denied`).** This could mean
+  geofences stop being delivered, which would undermine BOTH holds. Nothing
+  so far shows it happening at rest, so it does not end a hold yet. If a
+  miss is ever traced to it, add it to the clearing set (and to
+  `exitedSince` for places).
+- **Asymmetry, noted.** The saved-place hold still ends only on an exit edge
+  or a new fix. It ignores `burst_start` and pauses, as before. The
+  departure hold is deliberately stricter, because an unnamed spot has no
+  second line of defence.
+- **The Map's own `held` (`People.one()`, ~45 min `locationStaleSec`).**
+  Still place-only, so the Map greys Vida out at an unsaved stop while HA
+  keeps her. Out of scope here. Adopting `presence().held_by` there would be
+  a one-line follow-up.
+- **`server.ts` `someoneHome()`** uses `presence().held`. It now treats a
+  departure-held person as known-not-home for up to 12 h instead of 60 min.
+  That is the intended reading.
