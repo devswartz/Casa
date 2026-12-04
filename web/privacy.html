@@ -6,7 +6,7 @@
 <link rel="stylesheet" href="/assets/legal.css?v=47">
 <main>
 <h1>Privacy Policy</h1>
-<p class="sub">Casa · last updated 28 November 2026</p>
+<p class="sub">Casa · last updated 4 December 2026</p>
 
 <p>Casa is a private app for one household. It is a client for a server that the
 household runs on its own hardware, at home. There is no Casa company, no Casa
@@ -30,31 +30,127 @@ people who run the server — not us, because there is no us.</p>
     <td>So the household can see who unlocked a door, opened the garage or changed the
         thermostat, and when</td>
     <td>The household's own server</td></tr>
+<tr><td>A photo of you, if you or the household choose to add one</td>
+    <td>To draw your picture as your pin on the household map</td>
+    <td>The household's own server. It is shown only to people who may see you on the map,
+        and you can remove it</td></tr>
+<tr><td>Notes between household members (a heart, an emoji, a short message, a
+        &ldquo;check in?&rdquo; request and its answer)</td>
+    <td>So you can send and read them</td>
+    <td>The household's own server, and Apple's push service in order to deliver</td></tr>
+<tr><td>Photos, video or audio you attach to a chat, and what you dictate</td>
+    <td>Only when you use the camera, microphone or dictation button yourself. Dictation is
+        turned into text on your iPhone when possible, otherwise by Apple's speech service</td>
+    <td>The household's own server</td></tr>
+<tr><td>Your listening position in audiobooks</td>
+    <td>So you can pick up where you left off</td>
+    <td>The household's own audiobook server</td></tr>
+<tr><td>Location, only if you turn it on (see below)</td>
+    <td>Live location sharing inside the household</td>
+    <td>The household's own server</td></tr>
 </table>
+
+<p>Signing in uses the household's own sign-in server; it tells Casa who you are
+(your email address and a user identifier) and nothing else is taken from it.</p>
 
 <p>The record of actions is kept deliberately and cannot be edited after the fact.
 It exists because the app can operate locks and a garage door, and a household
 should be able to answer "who did that?".</p>
 
 <h2>Location</h2>
-<p>The Casa app does not read your location. It contains no location code and
-will never ask for the permission.</p>
-<p>Separately, the household's server may store a location history for household
-members whose <em>other</em> apps report location to the household's home-automation
-system — this is how features like "is anyone home?" work. That data is reported by
-those other apps, not by Casa, and it is stored on the household's own server. If
-you are a household member and you do not want it stored, ask whoever runs the
-server to turn it off for you; they can, per person.</p>
+<p>Casa is a private app for the owner's family, not a public service. It has an
+optional live location feature so that the people in the household can see where
+each other are. <strong>It is off by default.</strong> The app never asks for your
+location until you open <em>People</em>, tap your own card and tap <em>Turn on live
+location</em>, and read the short screen that explains it. The household's owner
+also has to have enabled it for you on the server. Until then the app collects no
+location at all.</p>
+
+<p>If you turn it on, iOS asks for permission in steps: first &ldquo;While Using&rdquo;,
+then background location. Casa needs the <strong>Always</strong> permission for this to
+work without the app being open, and it asks for Always only because you turned the
+feature on. With less than Always, live location does not run.</p>
+
+<h3>What is collected, and when</h3>
+<ul>
+<li><strong>Location fixes</strong>: latitude and longitude, with the accuracy of the
+    fix, your speed and heading when the phone reports them, and the time. They are
+    collected in the background, even when the app is closed. The phone takes a
+    denser trail while you are travelling (about every 10 to 20 seconds while
+    moving), a sparse one while you are parked, and it stops by itself when you
+    arrive. iOS shows a blue indicator while this happens, and reminds you from
+    time to time that Casa has been using your location.</li>
+<li><strong>Arrivals and departures</strong>: when you leave a place, a geofence of
+    about 150 m wakes the phone, which reports the departure at once. Significant
+    location changes also wake it.</li>
+<li><strong>Motion state</strong> (driving, walking, still) from iOS Motion &amp;
+    Fitness, only to tell when a drive starts and ends so the trip is recorded and
+    the phone stops tracking when you park.</li>
+<li><strong>Phone health</strong>, sent with each upload: battery level and whether it
+    is charging, your location permission level, whether Low Power Mode and
+    Background App Refresh are on, whether a departure geofence is armed, the
+    app version, and the answer to an occasional silent &ldquo;are you there?&rdquo;
+    notification from the server. This lets the household tell a phone that is
+    resting from one that has been switched off.</li>
+<li><strong>Wi-Fi</strong>: the phone learns, on the phone, which Wi-Fi networks belong
+    to the household's saved places, keeping only a salted hash. Network names are
+    not sent to the server.</li>
+</ul>
+
+<h3>What the server makes of it</h3>
+<p>The server keeps your fixes and builds from them the places you visited (arrival
+and departure times at the household's saved places), your trips and drive
+summaries, and the map pin. It can send a household member a notification when you
+arrive at or leave a saved place if they asked for one. It also feeds the
+widgets, Live Activity, Siri and Shortcuts on the other person's phone:
+&ldquo;Where is&hellip;&rdquo;, &ldquo;When will &hellip; be home?&rdquo; and an optional
+&ldquo;On my way&rdquo; ETA. Place names and ETAs in those notifications, widgets and
+Live Activities pass through Apple's push service; raw coordinates do not.</p>
+
+<h3>Who can see it</h3>
+<p>Only the household members the owner's server settings allow to see you on the
+map, and, for notifications, only those who chose to receive them. It is not
+shared with anyone outside the household, apart from the delivery services under
+<em>Who else is involved</em>. The map's picture tiles are fetched through the
+household's server, so your phone does not tell a map provider what area you are
+looking at; the map provider sees only the server.</p>
+
+<h3>Stopping it</h3>
+<ul>
+<li><strong>Pause sharing</strong> from your card on the map, for an hour, until
+    tomorrow morning, or until you resume. While paused the server refuses and does
+    not store any location taken during the pause, and others see only that you
+    paused (the map shows your last position from before the pause, marked as
+    paused). A check-in answer says only that sharing is paused. Your phone
+    may keep contacting the server during a pause, but location taken then is
+    discarded.</li>
+<li><strong>Turn it off in iOS Settings</strong>: Settings &rarr; Privacy &amp;
+    Security &rarr; Location Services &rarr; Casa, choose Never or While Using. Casa
+    then collects nothing in the background and shows your location as turned off.</li>
+<li>Ask whoever runs the server to switch location off for you; they can do it per
+    person.</li>
+</ul>
+
+<h3>Other location data</h3>
+<p>Separately, the household's server may store a location history for members
+whose <em>other</em> apps report location to the household's home-automation
+system &mdash; this is how features like &ldquo;is anyone home?&rdquo; work. That data is
+reported by those other apps, not by Casa. If you do not want it stored, ask
+whoever runs the server.</p>
 
 <h2>Cameras and video</h2>
 <p>Camera images and recordings are produced and stored by the household's own
 recorder, on the household's hardware. Casa displays them. Nothing is uploaded to
-anyone else, and the app does not use your device's camera.</p>
+anyone else. The app uses your iPhone's camera and microphone only when you press
+the attach or dictate button in a chat.</p>
 
 <h2>Who else is involved</h2>
 <ul>
 <li><strong>Apple</strong> — delivers push notifications. The notification text and any
     image passes through Apple's push service, as it must for any iOS app.</li>
+<li><strong>Map tile providers</strong> (OpenStreetMap and Esri) &mdash; supply the map
+    pictures. Requests go through the household's server, which sends them from its
+    own address, so they do not receive your phone's address or your location.</li>
 <li><strong>Cloudflare</strong> — carries the encrypted connection between the app and the
     household's server, so that the server does not have to be exposed directly to
     the internet.</li>
@@ -68,16 +164,22 @@ collecting anything, and nothing is sold or shared for marketing. None of your d
 is used to track you across other apps or websites.</p>
 
 <h2>How long it is kept</h2>
-<p>Sign-in sessions expire after 30 days. The record of actions and any stored
-location history are kept until the household deletes them. Because the server is
-the household's, deletion is theirs to perform — ask them.</p>
+<p>Sign-in sessions expire after 30 days. The record of actions, your location
+history, places visited and trips are kept until the household deletes them: by
+default the server keeps them with no time limit, though the owner can set a
+limit in days, after which older fixes and visits are deleted automatically.
+Because the server is the household's, deletion is theirs to perform &mdash; ask
+them. The app has no button that erases your location history.</p>
 
 <h2>Your choices</h2>
 <ul>
+<li>Pause sharing, or turn location off in iOS Settings, as described above.</li>
 <li>Sign out at any time, from inside the app.</li>
 <li>Turn off notifications in iOS Settings; the stored device token stops being used.</li>
+<li>Remove your photo from your card on the map.</li>
 <li>Ask the person who runs the server to delete your account, your action history,
-    or your stored location history. They have direct access and can do all three.</li>
+    your messages or your stored location history. They have direct access and can
+    do all of these.</li>
 </ul>
 
 <h2>Children</h2>

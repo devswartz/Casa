@@ -93,9 +93,9 @@
        They name the benefit rather than the mechanism, because this text is
        the whole of the argument at the moment somebody decides. -->
   <key>NSLocationWhenInUseUsageDescription</key>
-  <string>Casa shows your household where each other is, on your own home server. Nothing leaves it.</string>
+  <string>Only if you turn on live location, Casa shows the people in your household where you are. Your location is sent to your household&#8217;s own server, not to Casa&#8217;s makers or anyone else.</string>
   <key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
-  <string>Casa keeps your place history and notices when you arrive home or leave, on your own home server. Allowing &#8220;Always&#8221; is what lets it do that without the app being open; nothing leaves your server.</string>
+  <string>Only if you turn on live location, Casa records your location, including in the background, to keep your place history and notice when you arrive or leave. Allowing &#8220;Always&#8221; is what lets it work without the app open. It goes to your household&#8217;s own server and is shown only to the household members you share with; you can pause sharing in the app at any time.</string>
   <!-- Motion & Fitness, for drive detection (2026-11-30). REQUIRED, not
        optional: touching CMMotionActivityManager's query API without this key
        is a privacy-violation CRASH, and the collector queries it from
