@@ -36,23 +36,23 @@
  * Times are 12-hour, explicitly (`hour12: true`) — a 24-hour browser locale
  * does not get to make this the one page in the house that reads 17:04.
  */
-import { attachLabels, warmAround, whenSettled } from './map-tiles.js?v=44';
-import { svg } from './icons.js?v=44';
+import { attachLabels, warmAround, whenSettled } from './map-tiles.js?v=45';
+import { svg } from './icons.js?v=45';
 /* Places are their own vocabulary — a kind key, not a glyph name. See
    places.js for why the two are kept apart, and why Gym draws `exercise`
    rather than a dumbbell that collapses to a slash at picker size. This
    module must never map a kind to a glyph itself. */
-import { PLACE_KINDS, placeGlyph } from './places.js?v=44';
-import { badgeGlyph, burst, cheersDue, funCardHtml, loadSeen, moodBadgeHtml, moodOf, saveSeen, statusBubbleHtml, statusChipHtml, toastText } from './fun-view.js?v=44';
-import { esc, statsHtml } from './parts.js?v=44';
-import { createMessages } from './map-messages.js?v=44';
-import { createFind } from './pet-find.js?v=44';
-import { createLiveShare } from './on-my-way.js?v=44';
-import { fmtShortDistance, fmtSpeed } from './units.js?v=44';
+import { PLACE_KINDS, placeGlyph } from './places.js?v=45';
+import { badgeGlyph, burst, cheersDue, funCardHtml, loadSeen, moodBadgeHtml, moodOf, saveSeen, statusBubbleHtml, statusChipHtml, toastText } from './fun-view.js?v=45';
+import { esc, statsHtml } from './parts.js?v=45';
+import { createMessages } from './map-messages.js?v=45';
+import { createFind } from './pet-find.js?v=45';
+import { createLiveShare } from './on-my-way.js?v=45';
+import { fmtShortDistance, fmtSpeed } from './units.js?v=45';
 /* The line itself: loose readings dropped, split at silences, thinned and
    curved. Pure arithmetic, kept in its own module so it is testable alone. */
-import { GAP_MS, goodFixes, routeLine } from './route-line.js?v=44';
-import { fanOffsets, glyphHtml, glyphKind, lookSheetHtml, photoFailed, photoRowHtml, previewHtml, ringHue, shortAgo } from './map-look.js?v=44';
+import { GAP_MS, goodFixes, routeLine } from './route-line.js?v=45';
+import { fanOffsets, glyphHtml, glyphKind, lookSheetHtml, photoFailed, photoRowHtml, previewHtml, ringHue, shortAgo } from './map-look.js?v=45';
 
 /* One hue per person, so the dot on the map and the row in the dock are
    plainly the same object. Red and amber are left out on purpose: in this app
@@ -1698,9 +1698,9 @@ function loadLeaflet() {
   leafletLoading = new Promise((resolve, reject) => {
     const css = document.createElement('link');
     css.rel = 'stylesheet';
-    css.href = '/assets/vendor/leaflet.css?v=44';
+    css.href = '/assets/vendor/leaflet.css?v=45';
     const js = document.createElement('script');
-    js.src = '/assets/vendor/leaflet.js?v=44';
+    js.src = '/assets/vendor/leaflet.js?v=45';
     let pending = 2;
     const done = () => { if (--pending === 0) (window.L ? resolve(window.L) : reject(new Error('leaflet defined no L'))); };
     css.onload = done;
