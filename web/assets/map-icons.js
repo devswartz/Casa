@@ -18,7 +18,7 @@
  *
  * Pure functions only — createMapTab in map-view.js owns the state.
  */
-import { esc } from './parts.js?v=34';
+import { esc } from './parts.js?v=35';
 
 /** The member's accent hue if they chose one, else the positional `fallback`. */
 export const ringHue = (p, fallback) => (p && p.ring && typeof p.ring.hue === 'string' ? p.ring.hue : fallback);
