@@ -9,13 +9,13 @@
  * a live checklist pinned above the conversation, subagents as one folded
  * group with their own steps inside, ExitPlanMode as a plan to approve.
  */
-import { svg } from './icons.js?v=42';
-import { esc } from './parts.js?v=42';
-import { accountUsageCardsHtml, machinesDotsHtml } from './usage-view.js?v=42';
-import { activityLine, idleCrewLine, staleCrewLine, projectRowHtml, resumeBannerHtml, resumeClock, teamEventHtml, teamToolLine, teamsOf } from './team-view.js?v=42';
-import { agoShort, needsHtml } from './needs-view.js?v=42';
-import { terminalsModel } from './terminals-view.js?v=42';
-import { handoffCardHtml } from './handoff-view.js?v=42';
+import { svg } from './icons.js?v=43';
+import { esc } from './parts.js?v=43';
+import { accountUsageCardsHtml, machinesDotsHtml } from './usage-view.js?v=43';
+import { activityLine, idleCrewLine, staleCrewLine, projectRowHtml, resumeBannerHtml, resumeClock, teamEventHtml, teamToolLine, teamsOf } from './team-view.js?v=43';
+import { agoShort, needsHtml } from './needs-view.js?v=43';
+import { terminalsModel } from './terminals-view.js?v=43';
+import { handoffCardHtml } from './handoff-view.js?v=43';
 
 export const MODES = [
   ['default', 'Ask'], ['acceptEdits', 'Accept edits'], ['plan', 'Plan'], ['bypassPermissions', 'Bypass'],
