@@ -268,6 +268,26 @@ export interface PersonLive {
    * says so. `until_ms` null means "until I resume".
    */
   paused: PauseInfo | null;
+  /**
+   * LIVE TRACKING (docs/live-tracking.md): the person's own recent fixes,
+   * oldest first, so the Map can PLAY the path back smoothly instead of
+   * jumping the pin from one upload to the next. A phone drains its burst
+   * queue about every 30 s, so one upload carries two or three fixes and the
+   * newest alone would throw the rest of the road away.
+   *
+   * Relays are removed (see liveFixes). Empty, never stale data, whenever the
+   * position is not live: paused, stale, a silence, or no fix in the window.
+   * Same visibility as lat/lon on this row: nothing here is not already on
+   * the person's timeline.
+   */
+  live_fixes: LiveFix[];
+  /**
+   * Direction of travel in degrees (0 = north, clockwise), or null: the
+   * newest live fix's own course when the phone reported a valid one while
+   * moving, else the bearing of the last real displacement between live
+   * fixes. Null when not moving.
+   */
+  heading_deg: number | null;
 }
 
 /** An active pause. */
@@ -610,6 +630,110 @@ export function bearingOf(aLat: number, aLon: number, bLat: number, bLon: number
   const x = Math.cos(f1) * Math.sin(f2) - Math.sin(f1) * Math.cos(f2) * Math.cos(dl);
   const deg = ((Math.atan2(y, x) * 180) / Math.PI + 360) % 360;
   return COMPASS[Math.round(deg / 22.5) % 16]!;
+}
+
+/** Initial bearing a→b in degrees, 0 = north, clockwise. */
+export function bearingDeg(aLat: number, aLon: number, bLat: number, bLon: number): number {
+  const f1 = rad(aLat);
+  const f2 = rad(bLat);
+  const dl = rad(bLon - aLon);
+  const y = Math.sin(dl) * Math.cos(f2);
+  const x = Math.cos(f1) * Math.sin(f2) - Math.sin(f1) * Math.cos(f2) * Math.cos(dl);
+  return ((Math.atan2(y, x) * 180) / Math.PI + 360) % 360;
+}
+
+/* ---------------------------------------------------------------------------
+ * LIVE FIXES: what the Map animates (docs/live-tracking.md).
+ * ------------------------------------------------------------------------- */
+
+/** How far back the live window reaches: four of the phone's 30 s uploads. */
+export const LIVE_FIXES_MS = 120_000;
+/** At most this many fixes per person on the wire. */
+export const LIVE_FIXES_MAX = 16;
+/** An identical position this soon after a fix is a relay of it (same rule as trips.ts RELAY_MS). */
+export const LIVE_RELAY_MS = 60_000;
+
+export interface LiveFix {
+  ts: number; lat: number; lon: number;
+  accuracy: number | null;
+  /** The phone's own m/s, or null (absent, invalid, implausible). */
+  speed: number | null;
+  /** The phone's own course in degrees, or null (absent or CoreLocation's -1). */
+  course: number | null;
+}
+
+export interface LiveFixRow {
+  ts: number; lat: number; lon: number;
+  accuracy?: number | null; speed?: number | null; course?: number | null;
+  source: string;
+}
+
+/**
+ * The relay-free live stream, oldest first.
+ *
+ * Home Assistant's companion tracker re-reports the phone's own fix: the SAME
+ * coordinates, stamped up to a second later (measured on Vida's drives:
+ * 0.6 s and 0.8 s after the casa:ios fix it copies), with no speed and no
+ * course. Stored, it is a legitimate row; animated, it reads as "stopped
+ * dead for a second" and wipes the heading. So a non-casa fix is dropped
+ * when it repeats the position of any earlier fix inside LIVE_RELAY_MS, and
+ * every fix sharing a timestamp with an earlier one is dropped (a retry).
+ *
+ * An HA fix with coordinates of its OWN is kept: it is a real reading taken
+ * between two of the phone's, and it is newer than the casa fix before it.
+ * One that is OLDER than the newest casa fix cannot be the live position at
+ * all and is dropped (the input is sorted, so this only bites when rows
+ * arrive interleaved).
+ */
+export function liveFixes(rows: readonly LiveFixRow[]): LiveFix[] {
+  const sorted = rows
+    .filter((r) => Number.isFinite(r.ts) && Number.isFinite(r.lat) && Number.isFinite(r.lon))
+    .slice()
+    .sort((a, b) => a.ts - b.ts || (a.source.startsWith('casa:') ? -1 : 1));
+  const kept: LiveFixRow[] = [];
+  let lastCasa = -Infinity;
+  for (const r of sorted) {
+    const casa = r.source.startsWith('casa:');
+    if (kept.some((k) => k.ts === r.ts)) continue;
+    if (!casa) {
+      if (r.ts < lastCasa) continue;
+      if (kept.some((k) => k.lat === r.lat && k.lon === r.lon && r.ts - k.ts <= LIVE_RELAY_MS)) continue;
+    } else lastCasa = Math.max(lastCasa, r.ts);
+    kept.push(r);
+  }
+  return kept.slice(-LIVE_FIXES_MAX).map((r) => {
+    const sp = reportedSpeedMps(r);
+    const c = r.course;
+    return {
+      ts: r.ts, lat: r.lat, lon: r.lon,
+      accuracy: typeof r.accuracy === 'number' && Number.isFinite(r.accuracy) ? r.accuracy : null,
+      speed: sp === null ? null : Math.round(sp * 100) / 100,
+      course: typeof c === 'number' && Number.isFinite(c) && c >= 0 && c < 360 ? Math.round(c * 10) / 10 : null,
+    };
+  });
+}
+
+/** Below this the phone is not travelling: no heading is claimed. */
+export const HEADING_MIN_MPS = 1;
+
+/**
+ * Direction of travel from the live fixes (oldest first), or null. The phone's
+ * own course wins while it reports moving; otherwise the bearing of the
+ * newest displacement larger than both fixes' error radii.
+ */
+export function liveHeading(fixes: readonly LiveFix[]): number | null {
+  const cur = fixes[fixes.length - 1];
+  if (!cur) return null;
+  if (cur.course !== null && cur.speed !== null && cur.speed >= HEADING_MIN_MPS) return cur.course;
+  if (cur.speed !== null && cur.speed < HEADING_MIN_MPS) return null;
+  for (let i = fixes.length - 2; i >= 0; i--) {
+    const a = fixes[i]!;
+    const m = haversineM(a.lat, a.lon, cur.lat, cur.lon);
+    if (m > (a.accuracy ?? 0) + (cur.accuracy ?? 0) && m > 5) {
+      return Math.round(bearingDeg(a.lat, a.lon, cur.lat, cur.lon) * 10) / 10;
+    }
+  }
+  return null;
 }
 
 /**
@@ -3273,10 +3397,15 @@ export class People {
       'SELECT * FROM place_visits WHERE person=? AND left_ms IS NULL ORDER BY arrived_ms DESC LIMIT 1',
     ).get(key) as VisitRow | undefined;
     const nowMs = Date.now();
-    const recent = last ? this.db.prepare(
-      `SELECT ts,lat,lon,accuracy,speed FROM location_points
-        WHERE person=? AND ts<=? AND ts>=? ORDER BY ts DESC LIMIT 4`,
-    ).all(key, nowMs + FUTURE_TOLERANCE_MS, last.ts - SPEED_MAX_DT_MS * 3) as SpeedFix[] : [];
+    /* One read serves the speed and the live fixes, relays removed from both:
+       a relay as the newest fix carried no speed and hid the phone's own. */
+    const window = last ? Math.max(LIVE_FIXES_MS, SPEED_MAX_DT_MS * 3) : 0;
+    const raw = last ? this.db.prepare(
+      `SELECT ts,lat,lon,accuracy,speed,course,source FROM location_points
+        WHERE person=? AND ts<=? AND ts>=? ORDER BY ts DESC LIMIT 40`,
+    ).all(key, nowMs + FUTURE_TOLERANCE_MS, last.ts - window) as LiveFixRow[] : [];
+    const clean = liveFixes(raw);
+    const recent: SpeedFix[] = clean.slice(-4).reverse().map((f) => ({ ...f }));
     const speed = liveSpeed(recent, nowMs);
 
     const placeId = visit ? visit.place_id : (last?.place_id ?? null);
@@ -3371,7 +3500,25 @@ export class People {
       /* A boolean, never the service name. */
       locate: locateServiceOk(cfg.locate),
       paused,
+      ...this.liveOf(clean, last, paused !== null, unreported, nowMs, contact, held),
     };
+  }
+
+  /**
+   * The live_fixes / heading_deg pair for one(). Empty whenever the row is
+   * not a live position: paused, a silence, or stale by the same fuse `stale`
+   * uses. Only fixes inside LIVE_FIXES_MS of the newest are sent.
+   */
+  private liveOf(
+    clean: LiveFix[], last: PointRow | undefined, paused: boolean, unreported: boolean,
+    nowMs: number, contact: number, held: boolean,
+  ): { live_fixes: LiveFix[]; heading_deg: number | null } {
+    const none = { live_fixes: [], heading_deg: null };
+    if (!last || paused || unreported || !clean.length) return none;
+    if (Math.max(0, nowMs - contact) > (held ? HELD_MAX_MS : env.locationStaleSec * 1000)) return none;
+    const newest = clean[clean.length - 1]!.ts;
+    const live = clean.filter((f) => newest - f.ts <= LIVE_FIXES_MS);
+    return { live_fixes: live, heading_deg: liveHeading(live) };
   }
 
   /**

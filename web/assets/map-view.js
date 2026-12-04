@@ -38,6 +38,7 @@
  */
 import { attachLabels, warmAround, whenSettled } from './map-tiles.js?v=54';
 import { svg } from './icons.js?v=54';
+import { createMotion } from './pin-motion.js?v=54';
 /* Places are their own vocabulary — a kind key, not a glyph name. See
    places.js for why the two are kept apart, and why Gym draws `exercise`
    rather than a dumbbell that collapses to a slash at picker size. This
@@ -1767,6 +1768,12 @@ const TUCK_PX = 30;
  *
  * deps: { host, api, apiJson, banner, confirmSheet, me, visible, go, onDenied }
  */
+/** Fallback poll while nobody / somebody on the map is moving (docs/live-tracking.md). */
+export const POLL_MS = 20_000;
+export const POLL_MOVING_MS = 5_000;
+/** casa's push is coalesced server-side; the browser only debounces a burst of frames. */
+export const PUSH_DEBOUNCE_MS = 100;
+
 export function createMapTab(deps) {
   const { host, api, apiJson, banner, confirmSheet, me, visible, go, onDenied } = deps;
   /* Scoped to this tab's own host, not the whole document: the live app has
@@ -1815,6 +1822,10 @@ export function createMapTab(deps) {
     L: null, map: null, tiles: null, mapErr: null,
     marks: new Map(), circles: new Map(), labels: new Map(),
     routes: [], routeSig: '', dots: [],
+    /* Live tracking (web/assets/pin-motion.js, docs/live-tracking.md): one
+       motion track per person, the animation frame, the trail's live tail
+       and the route cut-off the trail is clipped to. */
+    motion: createMotion(), raf: 0, tail: null, cut: null,
     editMark: null, editCircle: null, press: null, ro: null, drag: null,
   };
 
@@ -1875,6 +1886,7 @@ export function createMapTab(deps) {
         kind: 'person', locate: false, ...p,
       }));
       st.asof = d.asof_ms || Date.now();
+      feedMotion(d.asof_ms);
       st.staleSec = d.stale_sec || st.staleSec;
       st.refused = d.refused || null;
       /* The two of you within ~100 m on fresh fixes (src/together.ts), or null. */
@@ -1903,6 +1915,94 @@ export function createMapTab(deps) {
     paint();
     cheer();
     askOnOpen();
+  }
+
+  /* --------------------------------------------------------- live motion -- */
+
+  const reducedMotion = () => {
+    try { return !!globalThis.matchMedia?.('(prefers-reduced-motion: reduce)').matches; } catch { return false; }
+  };
+
+  /**
+   * Hand every person's live fixes to their motion track. A person with no
+   * live fixes (parked, a tracker, paused, an older server) is fed their row
+   * position, which the track draws exactly. Server minus browser clock is
+   * the skew, so playback runs on the clock the fixes were stamped with.
+   */
+  function feedMotion(asof) {
+    const now = Date.now();
+    const skew = Number.isFinite(asof) ? asof - now : 0;
+    const keys = new Set();
+    for (const p of st.people || []) {
+      if (!hasFix(p)) continue;
+      keys.add(p.key);
+      const live = !p.paused && Array.isArray(p.live_fixes) ? p.live_fixes : [];
+      st.motion.push(p.key, live, { now, skew, reduced: reducedMotion(), fallback: p });
+    }
+    st.motion.keep(keys);
+    wake();
+  }
+
+  /** Where to draw `p` right now: the animated spot, else the row's own. */
+  const shownLL = (p) => {
+    const m = st.motion.shown(p.key);
+    return m ? [m.lat, m.lon] : [p.lat, p.lon];
+  };
+
+  /** Anyone moving on the map (fresh, not paused, a speed of 1 m/s or more). */
+  const anyMoving = () => (st.people || []).some((p) => !p.paused && !p.stale && Number(p.speed_mps) >= 1);
+
+  /** Start the animation loop if anything has motion left in it. */
+  function wake() {
+    if (st.raf || !st.map || reducedMotion()) return;
+    if (typeof requestAnimationFrame !== 'function') return;
+    st.raf = requestAnimationFrame(tick);
+  }
+
+  /**
+   * ONE FRAME. Moves existing markers in place (setLatLng, never a rebuild),
+   * stretches the trail's live tail to the pin, and pans with a followed
+   * person. Stops itself when the tab or page is hidden or nothing is moving;
+   * the next payload wakes it.
+   */
+  function tick() {
+    st.raf = 0;
+    if (!st.map || !visible() || (typeof document !== 'undefined' && document.hidden)) return;
+    const now = Date.now();
+    for (const [key, m] of st.marks) {
+      if (key.startsWith('group:')) continue;
+      const p = st.motion.frame(key, now);
+      if (p) m.setLatLng([p.lat, p.lon]);
+    }
+    liveTrail();
+    if (st.follow && st.key) {
+      const p = st.motion.shown(st.key);
+      if (p) st.map.panTo([p.lat, p.lon], { animate: false });
+    }
+    if (st.motion.active(now)) st.raf = requestAnimationFrame(tick);
+  }
+
+  /**
+   * The trail is clipped at the pin: the day's route is drawn up to the
+   * newest fix the pin has reached, and a live tail runs from there to the
+   * pin, so the line never runs ahead of the person or lags behind them.
+   */
+  function liveTrail() {
+    const L = st.L;
+    if (!L || !st.map) return;
+    const live = st.key && st.day === peopleToday() ? st.motion.vt(st.key) : null;
+    const pin = live !== null ? st.motion.shown(st.key) : null;
+    const track = (st.tl?.track || []).filter((t) => num(t.lat) != null);
+    const upto = live === null ? null : track.filter((t) => t.ts <= live).length;
+    if (upto !== st.cut) { st.cut = upto; syncRoutes(L); }
+    const last = upto ? track[upto - 1] : null;
+    if (!pin || !last || upto === track.length && !(live > last.ts)) {
+      if (st.tail) { st.tail.remove(); st.tail = null; }
+      return;
+    }
+    const ll = [[last.lat, last.lon], [pin.lat, pin.lon]];
+    if (!st.tail) st.tail = L.polyline(ll, { className: 'map-route trail-tail', interactive: false }).addTo(st.map);
+    else st.tail.setLatLngs(ll);
   }
 
   /* HOMECOMINGS: a burst and a toast, once per arrival per browser, while
@@ -2293,7 +2393,7 @@ export function createMapTab(deps) {
       whenSettled(st.tiles, () => warmAround(TILE_URLS[st.base], spots, { w: sz.x, h: sz.y }));
     }
     else if (st.follow && st.key && shown.length === 1) {
-      st.map.panTo([shown[0].lat, shown[0].lon], { animate: true, duration: 0.4 });
+      st.map.panTo(shownLL(shown[0]), { animate: true, duration: 0.4 });
     }
 
     st.groups = groupsOf(shown);
@@ -2301,6 +2401,8 @@ export function createMapTab(deps) {
     syncRoutes(L);
     syncMarks(L, shown, hues, ini);
     syncEditLayers(L);
+    liveTrail();
+    wake();
   }
 
   /** Reflect the chosen base layer in the button and the credit. */
@@ -2473,7 +2575,7 @@ export function createMapTab(deps) {
     if (!st.map || !st.hasView || people.length < 2) return new Map();
     try {
       return fanOffsets(people.map((p) => {
-        const pt = st.map.latLngToLayerPoint([p.lat, p.lon]);
+        const pt = st.map.latLngToLayerPoint(shownLL(p));
         return { key: p.key, x: pt.x, y: pt.y };
       }));
     } catch { return new Map(); }
@@ -2512,13 +2614,14 @@ export function createMapTab(deps) {
       const html = pinHtml(p, hues.get(p.key) || HUES[0], ini.get(p.key) || '?', st.now, st, f.n > 1, f.n > 1 && f.rank < f.n - 1);
       let m = st.marks.get(p.key);
       if (!m) {
-        m = L.marker([p.lat, p.lon], { icon: divIcon(L, html, dx), keyboard: false, zIndexOffset: 600 + f.rank });
+        m = L.marker(shownLL(p), { icon: divIcon(L, html, dx), keyboard: false, zIndexOffset: 600 + f.rank });
         /* Tapping a pin selects that member, and selection IS follow. */
         m.on('click', () => select(p.key));
         m.addTo(st.map);
         st.marks.set(p.key, m);
       } else {
-        m.setLatLng([p.lat, p.lon]);
+        /* The animated spot, not the raw fix: the frame loop owns the motion. */
+        m.setLatLng(shownLL(p));
         m.setZIndexOffset(600 + f.rank);
         // setIcon rebuilds the element, so it only runs when the markup
         // actually changed — otherwise the age under every pin would rebuild
@@ -2595,8 +2698,11 @@ export function createMapTab(deps) {
   const dayRows = () => {
     if (!st.key || !st.tl) return [];
     const person = (st.people || []).find((p) => p.key === st.key);
+    let track = (st.tl.track || []).filter((t) => num(t.lat) != null);
+    /* Clipped at the animated pin (liveTrail): never ahead of the person. */
+    if (st.cut != null && st.cut > 0) track = track.slice(0, st.cut);
     return tripRows(peopleSplitTail(st.tl.visits || [], person, st.day, st.now),
-      (st.tl.track || []).filter((t) => num(t.lat) != null), st.now, { truncated: !!st.tl.truncated });
+      track, st.now, { truncated: !!st.tl.truncated });
   };
   const selectedTrip = () => {
     if (st.trip == null) return null;
@@ -2629,7 +2735,7 @@ export function createMapTab(deps) {
     // Rebuilding the vectors on every 20-second poll would flicker them, so
     // the day's identity, its length and the selection are the signature.
     const sig = `${st.key || ''}@${st.tlFor || ''}@${rows.length}@${
-      (st.tl?.track || []).length}@${st.trip ?? ''}`;
+      (st.tl?.track || []).length}@${st.trip ?? ''}@${st.cut ?? ''}`;
     if (st.routeSig === sig) return;
     st.routeSig = sig;
     for (const r of st.routes) r.remove();
@@ -3497,16 +3603,30 @@ export function createMapTab(deps) {
          list, and never in a browser, where `bridge()` is null and this
          returns without doing anything. */
       if (k) readCollector();
-      clearInterval(st.timer);
-      // Twenty seconds: a dot that is a third of a minute behind is still a
-      // useful dot, and the poll is suspended the moment the tab or the whole
-      // page goes away. The ages re-render on every tick whether the payload
-      // changed or not.
-      st.timer = setInterval(() => { if (visible()) load(); else paint(); }, 20_000);
+      clearTimeout(st.timer);
+      /* The fallback poll. casa's own push (onPush) delivers a landed fix at
+         once; this only matters when that socket is down. Twenty seconds
+         while nobody on the map is moving, five while somebody is: a missed
+         push during a drive costs one short tick, not a third of a minute.
+         Suspended the moment the tab or the whole page goes away. The ages
+         re-render on every tick whether the payload changed or not. */
+      const gen = st.pollGen = (st.pollGen || 0) + 1;
+      const poll = () => {
+        st.timer = setTimeout(async () => {
+          if (visible()) await load(); else paint();
+          /* A newer show() or a hide() owns the poll now. */
+          if (st.pollGen === gen) poll();
+          /* Before the first payload nobody is known to be still: short. */
+        }, !st.people || anyMoving() ? POLL_MOVING_MS : POLL_MS);
+      };
+      poll();
     },
 
     hide() {
-      clearInterval(st.timer);
+      clearTimeout(st.timer);
+      st.timer = 0;
+      st.pollGen = (st.pollGen || 0) + 1;
+      if (st.raf) { cancelAnimationFrame(st.raf); st.raf = 0; }
       st.follow = false;
       st.askedOnOpen = false;
       // A half-written place must not be waiting behind another tab, and its
@@ -3554,7 +3674,8 @@ export function createMapTab(deps) {
       if (!Array.isArray(keys) || keys.length === 0) return;
       if (!visible()) return;
       clearTimeout(st.bump);
-      st.bump = setTimeout(load, 250);
+      /* Short: the server already coalesced for NUDGE_COALESCE_MS. */
+      st.bump = setTimeout(load, PUSH_DEBOUNCE_MS);
     },
   };
 }
