@@ -244,6 +244,7 @@ export class Runner {
   fallbackMode() { return this.c.defaultMode ?? 'bypassPermissions'; }
 
   makeEnv(account) {
+    if (!account) throw new Error('makeEnv: an account is required (there is no default account)');
     return buildSdkEnv({
       parent: this.o.parentEnv,
       token: this.o.readToken(account),
@@ -283,7 +284,12 @@ export class Runner {
     async function* never() { await hold; }
     let q;
     try {
-      q = this.o.sdk.query({ prompt: never(), options: { cwd, env: this.makeEnv(), permissionMode: 'default', settingSources: ['user', 'project', 'local'] } });
+      // There is no default account: preflight on the first account this PC
+      // holds a readable token for (main.mjs has already refused to start
+      // with none). Calling makeEnv() bare read the token of `undefined`.
+      const account = this.book.names.find((n) => { try { this.o.readToken(n); return true; } catch { return false; } });
+      if (!account) throw new Error(`no usable Claude token on this machine (${this.book.names.join(', ')})`);
+      q = this.o.sdk.query({ prompt: never(), options: { cwd, env: this.makeEnv(account), permissionMode: 'default', settingSources: ['user', 'project', 'local'] } });
       const info = await q.accountInfo();
       const f = checkAccount(info);
       this.fault = f;

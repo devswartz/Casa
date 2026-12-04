@@ -117,6 +117,33 @@ test('a preflight fault refuses every start, visibly', async () => {
   assert.match((await req('start', { sid: SID, project: 'proj', mode: 'default', content })).error, /preflight fault/);
 });
 
+test('the preflight names a real account: a strict readToken (as main.mjs has, no default) gives no fault', async () => {
+  // homepc on 204ae3e: probe() called makeEnv() bare -> "unknown account undefined".
+  const multi = parseConfig(JSON.stringify({
+    runner: 'homepc', machine: 'TEST', casa: 'wss://example.invalid/api/v1/claude/runner', secretFile: '/dev/null', configDir: join(root, 'cfg'),
+    accounts: [{ name: 'personal', tokenFile: '/nope/personal' }, { name: 'work', tokenFile: '/nope/work' }],
+    projects: [{ name: 'proj', path: proj }],
+  }));
+  const legacy = parseConfig(JSON.stringify({
+    runner: 'homepc', account: 'personal', machine: 'TEST', casa: 'wss://example.invalid/api/v1/claude/runner',
+    secretFile: '/dev/null', tokenFile: '/nope/personal', configDir: join(root, 'cfg'), projects: [{ name: 'proj', path: proj }],
+  }));
+  const strict = (have) => (name) => {
+    if (!have.includes(name)) throw Object.assign(new Error(have.length && name !== undefined ? `ENOENT ${name}` : `unknown account ${name}`), { code: name === undefined ? undefined : 'ENOENT' });
+    return TOKEN;
+  };
+  for (const [c, have] of [[multi, ['personal', 'work']], [multi, ['work']], [legacy, ['personal']]]) {
+    const r = new Runner({ config: c, sdk: fakeSdk(), z: fakeZ, link: fakeLink(), readToken: strict(have), parentEnv: { PATH: '/bin', HOME: root }, log: () => {} });
+    assert.equal(await r.probe(), null, `accounts ${c.accounts.map((a) => a.name)} with tokens for ${have}`);
+    assert.equal(r.hello().fault, null);
+    assert.ok(r.models.length > 0);
+  }
+  const none = new Runner({ config: multi, sdk: fakeSdk(), z: fakeZ, link: fakeLink(), readToken: strict([]), parentEnv: { PATH: '/bin', HOME: root }, log: () => {} });
+  const f = await none.probe();
+  assert.equal(f.code, 'preflight_failed');
+  assert.match(f.detail, /no usable Claude token/);
+});
+
 test('a clean probe collects models and commands', async () => {
   const { r } = makeRunner();
   assert.equal(await r.probe(), null);
