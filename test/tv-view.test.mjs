@@ -15,6 +15,16 @@ const status = (over = {}) => ({
   games: [{ id: 'slice', title: 'Slice' }, { id: 'beat-blade', title: 'Beat <Blade>' }], games_error: null, power: null, ...over,
 });
 
+test('remote first: power, remote with volume, now, apps and games, text', () => {
+  const h = tvHtml({ status: status({ configured: { launcher: true, power: true, input: true, volume: true, nav: true, text: true } }) });
+  const at = (re) => h.search(re);
+  const order = [/data-sec="power"/, /data-sec="remote"/, /data-key="up"/, /data-vol="up"/, /class="tv-now"/, /data-sec="apps"/, /data-tile="jellyfin"/, /data-sec="text"/].map(at);
+  assert.ok(order.every((n) => n >= 0), String(order));
+  assert.deepEqual(order, [...order].sort((a, b) => a - b), 'sections out of order: ' + order);
+  assert.ok(at(/data-key="down"/) < at(/data-sec="apps"/));
+  assert.ok(at(/data-key="play_pause"/) < at(/data-sec="apps"/));
+});
+
 test('page: power, tiles for Jellyfin and each game, Home, the d-pad; titles are escaped', () => {
   const h = tvHtml({ status: status() });
   for (const re of [/data-power="on"/, /data-power="off"/, /data-input="2"/, /data-tile="jellyfin"/, /data-game="slice"/, /data-game="beat-blade"/, /data-home/, /data-key="up"/, /data-key="ok"/, /data-key="back"/, /Home screen/]) assert.match(h, re);

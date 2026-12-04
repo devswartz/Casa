@@ -55,7 +55,8 @@ await new Promise((r) => srv.listen(0, '127.0.0.1', r));
 const url = `http://127.0.0.1:${srv.address().port}`;
 
 const browser = await chromium.launch();
-const ctx = await browser.newContext({ ...devices['iPhone 14'], browserName: undefined, defaultBrowserType: undefined });
+// A 390x844 phone: the full-height iPhone 14 screen the remote must fit in.
+const ctx = await browser.newContext({ ...devices['iPhone 14'], viewport: { width: 390, height: 844 }, browserName: undefined, defaultBrowserType: undefined });
 const page = await ctx.newPage();
 const errors = [];
 page.on('pageerror', (e) => errors.push('pageerror: ' + e.message));
@@ -70,13 +71,22 @@ check('More lists a TV card', /TV/.test(await page.locator('#view-apps .mlinks')
 await shot('01-more');
 await page.click('#view-apps [data-go="tv"]');
 await page.waitForSelector('#view-tv .tv-tiles'); await page.waitForTimeout(300);
-check('#tv opens with Power, tiles, remote, volume', /power/i.test(await text()) && /Jellyfin/.test(await text()) && /Slice Python/.test(await text()) && /Vol/.test(await text()));
+check('#tv opens with power row, tiles, remote, volume', /HDMI 2/.test(await text()) && /Jellyfin/.test(await text()) && /Slice Python/.test(await text()) && /Vol/.test(await text()));
 check('More tab stays lit', /More/.test(await page.locator('#tabs .sel').innerText()));
 const small = await page.$$eval('#view-tv button', (bs) => bs.filter((b) => b.offsetParent && (b.getBoundingClientRect().height < 44 || b.getBoundingClientRect().width < 44)).map((b) => b.textContent.trim() + ':' + Math.round(b.getBoundingClientRect().width) + 'x' + Math.round(b.getBoundingClientRect().height)));
 check('every target is at least 44px', small.length === 0, small.join(', '));
 const overflow = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
 check('no sideways scroll at 390px', overflow <= 0, String(overflow));
 await shot('02-tv');
+{
+  const bb = async (sel) => page.locator(sel).first().boundingBox();
+  const pad = await bb('#view-tv .tv-pad'), vol = await bb('#view-tv .tv-vol'), apps = await bb('#view-tv .tv-apps'), pw = await bb('#view-tv .tv-power');
+  const vh = 844;
+  check('d-pad and volume sit fully inside the first 390x844 screen', pad.y >= 0 && pad.y + pad.height <= vh && vol.y + vol.height <= vh, `pad ${Math.round(pad.y)}..${Math.round(pad.y + pad.height)}, vol to ${Math.round(vol.y + vol.height)}`);
+  check('power row is above the d-pad, d-pad above apps/games', pw.y < pad.y && pad.y + pad.height <= apps.y, `power ${Math.round(pw.y)} pad ${Math.round(pad.y)} apps ${Math.round(apps.y)}`);
+  const rem = await page.$$eval('#view-tv [data-key]', (bs) => bs.map((b) => Math.round(b.getBoundingClientRect().bottom)));
+  check('every remote key is above the fold', Math.max(...rem) <= vh, String(Math.max(...rem)));
+}
 
 // power: in progress, then done
 await page.click('[data-power="on"]');
