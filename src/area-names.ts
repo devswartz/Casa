@@ -23,9 +23,12 @@
  * the far band also says "Near": the foreign list holds cities only, so a
  * distance from one would read as more precise than it is.
  *
- * Which town: inside a town wins over near one, near over far; within a band
- * the smallest distance relative to the town's size wins, so 10 km from the
- * middle of Chicago is "Chicago, IL" and not the closest suburb's centre.
+ * Which town: inside a town wins over near one, near over far. Inside two
+ * towns' circles, the lowest distance / sqrt(circle) wins: a city's circle
+ * spills over its suburbs, so plain "fraction of the radius" would name the
+ * city from the middle of Santa Monica or Evanston. Near or far, the
+ * smallest distance relative to the town's size wins, so 12 km from the
+ * middle of Chicago is "Chicago, IL" and not the closest village's centre.
  *
  * MEMOISED per ~100 m cell (0.001 degree of latitude and longitude), and
  * looked up at the cell's centre, so the same spot always gets the same name.
@@ -130,7 +133,10 @@ export class Gazetteer {
           const inM = Math.max(t.reach * IN_FACTOR, IN_MIN_M);
           const band = d <= inM ? 0 : d <= inM + NEAR_EXTRA_M ? 1 : d <= (t.us ? FAR_US_M : FAR_WORLD_M) ? 2 : -1;
           if (band < 0) continue;
-          const score = band === 0 ? d / inM : d / (t.reach + (band === 1 ? 2000 : 5000));
+          // Inside two circles: distance over the square root of the circle's
+          // size, so a big city's circle does not swallow the suburb whose
+          // centre you are standing in (checked on 18 known spots, see the test).
+          const score = band === 0 ? d / Math.sqrt(inM) : d / (t.reach + (band === 1 ? 2000 : 5000));
           if (!best || band < best.band || (band === best.band && score < best.score)) best = { t, d, band: band as 0 | 1 | 2, score };
         }
       }
