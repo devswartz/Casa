@@ -56,7 +56,7 @@ stored fix while at home, and contact was not persisted. The 00:09 and 00:36
 11-second blips came from the pre-`3e3b1a0` SIGTERM `offline`, which is
 already fixed.
 
-## Fix (ready to apply, not applied)
+## Proposed fix (as first written; superseded by "Fix applied" below)
 
 Make contact survive restarts. Every upload that calls `noteContact()`
 (src/routes.ts ~2093) also stores its `events` in `collector_events` with
@@ -122,3 +122,46 @@ minute). Only do that if the events-based version proves insufficient.
 - So the HA automations should not rely on `from: home` alone. They should
   trigger on `to: not_home` (optionally `not_from: not_home`) for the house-empty
   checks. That belongs to the Home Assistant manager, not casa.
+
+## Fix applied (2026-12-04, branch `casa/22997d88-fix-restart-must-not-mak`)
+
+Chosen: **persist contact itself**, with the events query as a backstop.
+
+- New table `person_contact(person PRIMARY KEY, ms)`, server clock.
+  `noteContact()` writes it at most once a minute per person
+  (`CONTACT_WRITE_MS`); `People.stop()` (called on SIGTERM) flushes the exact
+  value. Nothing is written while paused, same as the in-memory value.
+- Cold start: `lastContact()` = max(`person_contact.ms`, newest `casa:%` fix,
+  `MAX(collector_events.received_ms)`), each capped at now, so a future
+  timestamp cannot keep a silent phone alive. New index
+  `collector_events(person, received_ms)`.
+
+Why both: the persisted row is the real thing, so it also covers an upload
+that carries neither a fix nor events (the gap the events-only patch left),
+and it does not depend on a diagnostic table that `purge()` trims. The events
+term covers the first boot after this deploy (no row yet) and a crash inside
+the one-minute throttle. Losing up to a minute on a crash is nothing against
+the 60 min and 12 h fuses.
+
+The rule itself is unchanged: genuine silence past `heldSec` (12 h held) or
+`staleSec` (60 min elsewhere) still makes the tracker `unavailable`. Only
+"silence" caused by our own restart is gone.
+
+Re-checked, unchanged: `HaMqttPublisher.stop()` publishes nothing (neither
+`casa/status` nor any `casa/person/*/availability`) and drops the socket
+without DISCONNECT; the stable client id with `clean: false` resumes the
+session; the new process re-asserts per-person availability `online` (retained)
+on connect, never `offline`, when the person judges `ok`.
+
+Tests (`test/ha-mqtt.test.mjs`, "restart: …"): held at Home, fix 12.5 h old,
+contact 5 min old, fresh `People` on the same DB → `ok` (crash, no stop);
+same via a collector event only → `ok`; positive controls → `stale` (no
+contact; contact itself 12.5 h old; a future contact); throttle and flush;
+paused unchanged across a restart; shutdown publishes nothing and the
+restarted publisher sends availability `online` only. Four of them fail on the
+old `people.ts`, as they should.
+
+Still open (not casa): HA's house-empty automations should trigger on
+`to: not_home`, not only `from: home` (see above). Noticed, not changed: the
+publisher's post-resume `freshAfter` is in memory, so after a restart a
+person resumed earlier is judged on contact/staleness alone.
