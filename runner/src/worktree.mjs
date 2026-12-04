@@ -20,7 +20,8 @@
  *     is left alone (this box's rule, feedback_concurrent_sessions.md).
  */
 import { execFile } from 'node:child_process';
-import { mkdir } from 'node:fs/promises';
+import { mkdir, stat, writeFile, rm, mkdtemp } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { dirname, join, relative, isAbsolute } from 'node:path';
 
 /** Runs git and resolves { code, stdout, stderr }; never rejects on a non-zero exit. */
@@ -35,6 +36,24 @@ export function runGit(args, { cwd, env } = {}) {
 /** A short branch-safe slug from a task. */
 export function slug(text, n = 32) {
   return String(text ?? '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, n).replace(/-+$/, '') || 'task';
+}
+
+export const INITIAL_COMMIT_MESSAGE = 'Initial commit (created by casa so workers can start)';
+export const MAX_INITIAL_FILE_BYTES = 5 * 1024 * 1024;
+const DENY_DIRS = new Set(['secrets', '.aws', '.ssh', 'node_modules', 'dist', 'build', '.venv', '__pycache__']);
+const DENY_FILE = [
+  /^\.env/i, /\.(pem|key|p12|pfx|p8|kdbx)$/i, /^id_rsa/i, /^id_ed25519/i, /^credentials/i,
+  /^\.?(npmrc|netrc|pypirc)$/i, /(^|[._-])tokens?([._-]|$)/i,
+];
+
+/** Why a repo-relative path (git's forward slashes) must never be in casa's initial commit, or null. */
+export function denylisted(path) {
+  const parts = String(path).split('/');
+  const name = parts.pop();
+  const dir = parts.find((d) => DENY_DIRS.has(d.toLowerCase()));
+  if (dir) return `inside ${dir}/`;
+  if (DENY_FILE.some((re) => re.test(name))) return 'looks like a secret or credential';
+  return null;
 }
 
 export class Worktrees {
@@ -98,6 +117,56 @@ export class Worktrees {
     return items;
   }
 
+  /** True when HEAD resolves to a commit. */
+  async hasHead(top) { return (await this.g(top, 'rev-parse', '--verify', '--quiet', 'HEAD^{commit}')).code === 0; }
+
+  /**
+   * A repo with no commits has nothing to start a worker from. Make an initial
+   * commit of what is NOT ignored, minus a hard denylist (secrets, build output,
+   * big files). Does nothing when HEAD exists. Never changes the repo's config
+   * or ignore files. Returns null (nothing done) or { files, skipped: [{path, why}] }.
+   * Throws a clear Error if the commit cannot be made.
+   */
+  async ensureInitialCommit(top) {
+    if (await this.hasHead(top)) return null;
+    const fail = (why) => new Error(`${top} is a git repository with no commits, and casa could not create an initial commit for the worker: ${why}`);
+    const ls = await this.g(top, '--literal-pathspecs', 'ls-files', '-z', '--others', '--exclude-standard');
+    if (ls.code !== 0) throw fail((ls.stderr || ls.stdout).trim().slice(0, 300));
+    const skipped = [];
+    const keep = [];
+    for (const path of ls.stdout.split('\0').filter(Boolean)) {
+      if (path.endsWith('/')) { skipped.push({ path, why: 'nested git repository or submodule' }); continue; }
+      const why = denylisted(path);
+      if (why) { skipped.push({ path, why }); continue; }
+      let size = 0;
+      try { size = (await stat(join(top, path))).size; } catch (e) { skipped.push({ path, why: `unreadable (${e.code ?? e.message})` }); continue; }
+      if (size > MAX_INITIAL_FILE_BYTES) { skipped.push({ path, why: `larger than ${MAX_INITIAL_FILE_BYTES / 1024 / 1024} MB` }); continue; }
+      keep.push(path);
+    }
+    if (keep.length) {
+      const dir = await mkdtemp(join(tmpdir(), 'casa-init-'));
+      const list = join(dir, 'paths');
+      try {
+        await writeFile(list, keep.join('\0') + '\0');
+        const add = await this.g(top, '--literal-pathspecs', 'add', '--pathspec-from-file=' + list, '--pathspec-file-nul');
+        if (add.code !== 0) { await this.g(top, 'read-tree', '--empty'); throw fail(`git add: ${(add.stderr || add.stdout).trim().slice(0, 300)}`); }
+      } finally { await rm(dir, { recursive: true, force: true }); }
+    }
+    // Verify before committing: nothing denylisted may be staged, whoever staged it.
+    const staged = (await this.g(top, 'diff', '--cached', '--name-only', '-z')).stdout.split('\0').filter(Boolean);
+    const bad = staged.filter((f) => denylisted(f));
+    if (bad.length) {
+      await this.g(top, 'read-tree', '--empty');
+      throw fail(`refused: denylisted files were staged (${bad.slice(0, 5).join(', ')}); the index was cleared and nothing was committed`);
+    }
+    const cfg = [];
+    if (!(await this.g(top, 'config', 'user.name')).stdout.trim()) cfg.push('-c', 'user.name=casa');
+    if (!(await this.g(top, 'config', 'user.email')).stdout.trim()) cfg.push('-c', 'user.email=casa@localhost');
+    const c = await this.g(top, ...cfg, '-c', 'commit.gpgsign=false', 'commit', '--no-verify', '--allow-empty', '-q', '-m', INITIAL_COMMIT_MESSAGE);
+    if (c.code !== 0) throw fail((c.stderr || c.stdout).trim().slice(0, 300));
+    return { files: staged.length, skipped };
+  }
+
   /**
    * A new worktree on a new branch, from `fromBranch`'s tip.
    * Returns { path, branch, base } where base is the commit it started from.
@@ -106,9 +175,10 @@ export class Worktrees {
     const branch = `casa/${id}-${slug(task, 24)}`;
     const path = join(this.root, slug(project, 40), id);
     await mkdir(dirname(path), { recursive: true });
+    const initial = await this.ensureInitialCommit(top);
     const base = await this.must(top, 'rev-parse', '--verify', `${fromBranch}^{commit}`);
     await this.must(top, 'worktree', 'add', '-b', branch, path, base);
-    return { path, branch, base };
+    return { path, branch, base, initial };
   }
 
   /** Commits on `branch` that `target` lacks, newest first, as "sha subject". */

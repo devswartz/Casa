@@ -862,6 +862,12 @@ export class Team {
       if (!fromBranch) throw new Error(`${caller.checkout} is on a detached HEAD; there is no branch to start a worker from or merge into`);
       const w = await this.o.wt.create({ top: caller.repo, project: caller.project, id, task: title, fromBranch });
       worktree = w.path; branch = w.branch; base = w.base;
+      if (w.initial) {
+        const sk = w.initial.skipped;
+        const msg = `${caller.repo} had no commits, so casa made an initial commit of ${w.initial.files} file(s) so the worker could start.${sk.length ? ` Left out (${sk.length}): ${sk.slice(0, 20).map((x) => `${x.path} [${x.why}]`).join(', ')}${sk.length > 20 ? ', …' : ''}.` : ''}`;
+        warnings.push(msg);
+        this.o.emit(caller.sid, { k: 'note', text: msg });
+      }
       cwd = caller.sub ? join(w.path, caller.sub) : w.path;
     } else {
       warnings.push('this project is not a git repository: the worker works in the shared directory with no worktree or branch');
