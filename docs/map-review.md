@@ -13,7 +13,7 @@ worker fa9225ad on branch `casa/fa9225ad-map-review-vs-top-locati`.
 - **Screenshots:** under `/home/agent/map-shots-review/` (paths below are
   relative to it).
   - Most come from the existing `tools/map-render/*` harnesses.
-  - `review/` comes from a one-off harness, `/tmp/fa-review/tools/map-render/review-shots.mjs`
+  - `review/` comes from a one-off harness, `/home/agent/map-shots-review/review-shots.mjs` (copy into `tools/map-render/` of a built checkout to run)
     (not committed). It draws the same mock household (Devon, Vida, Miley,
     Home, Work, Vida's Work, Dog park) over **real map art**. The committed
     harnesses 404 every tile, so their maps are blank grey.
