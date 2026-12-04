@@ -130,7 +130,7 @@ export class Runner {
    * @param {object} o.sdk         the Agent SDK module (or a fake)
    * @param {object} o.z           zod
    * @param {object} o.link        a Link (or a fake with sendDurable/send/on)
-   * @param {(account?: string) => string} o.readToken   the account's token (default account when omitted)
+   * @param {(account?: string) => string} o.readToken   the account's token (the name is required: there is no default account)
    * @param {Record<string,string|undefined>} o.parentEnv   the runner's own env, read-only
    * @param {string} [o.sdkVersion]
    * @param {(m:string) => void} [o.log]

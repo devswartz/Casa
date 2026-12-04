@@ -59,8 +59,12 @@ Offline/asleep runners update when they return.
 New projects need no restart: the Claude page's Projects → New project, or
 `POST /api/v1/claude/runners/<runner>/projects {"name","path"}` (runner
 README "Adding a project live"). Never hand-edit a runner's config.jsonc for it. Agent API calls carry
-`{"from":"agent","as":"<name>"}`. Worker account policy: most room left wins
-(`/runners/ct105/worker-account {"mode":"auto"}`).
+`{"from":"agent","as":"<name>"}`. Account policy: there is NO default account
+on any PC; every new session (phone, manager, worker) is picked by
+availability: most room left wins, stale accounts probed first, unknown ->
+least recently used then alphabetical; an account with no token on a PC is
+simply unavailable there. `/runners/<r>/worker-account {"mode":"auto"}` (or an
+account name = Devon's deliberate pin). See `docs/ops/no-default-account.md`.
 
 ## iOS / TestFlight
 
