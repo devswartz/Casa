@@ -12,9 +12,9 @@
  *     deploy" toggle and the team's total;
  *   - a worker's view is read-only: no composer, one Stop button.
  */
-import { svg } from './icons.js?v=37';
-import { esc } from './parts.js?v=37';
-import { ago } from './usage-view.js?v=37';
+import { svg } from './icons.js?v=38';
+import { esc } from './parts.js?v=38';
+import { ago } from './usage-view.js?v=38';
 
 /** Worker states, as words and a tone. `asking` reads from the manager's side. */
 export const STATE = {
