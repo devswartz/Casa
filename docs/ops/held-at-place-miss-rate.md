@@ -121,3 +121,116 @@ fix outside that place before the hold ended (next casa:ios fix, exit edge, or
   `burst_refused` events were not involved in any departure.
 - Times are phone clocks (`ts`); `location_points` has no received time.
   Collector events' `received_ms − ts` was 0–38 s for edges.
+
+## Addendum: departure-by-departure, with drive detection (requested 2026-12-03)
+
+Same data and window as above, re-pulled read-only (Casa's data unchanged
+since the first pass: 988 casa:ios fixes, 684 collector events for Devon).
+"True departure" = the earliest evidence from any source: HA's first fix
+outside the radius, or Casa's evidence if that came first. So the lag below is
+never negative. "Drive start" = a collector `burst_start` event (reasons
+`left_place`, `speed`, `motion_automotive`, …; `ios/COLLECTOR.md`) between
+HA's last inside fix and 30 min after the departure. Mode is drive if any fix
+from either app in the 30 min after departure reports ≥ 6.7 m/s
+(`src/trips.ts` `driveMps`), walk if it stays under 400 m. Otherwise it is
+marked unclear.
+
+### (1) Departures in the casa:ios window
+
+| Person | casa:ios window | From Home | All places |
+|---|---|---|---|
+| Devon | 2026-11-29 23:30Z → 2026-12-03 23:06Z (4.0 days) | **10** | 20 |
+| Vida | 2026-12-03 20:54Z → 23:21Z (2 fixes, 2.5 h) | **0** | 0 |
+
+**Sample: 10 Home departures and 20 in total, all Devon's, over 4 days. That
+is small, and Vida has no sample at all.**
+
+### (2) Misses
+
+| Threshold | Home (n=10) | All places (n=20) |
+|---|---|---|
+| No casa:ios exit edge / outside fix within 10 min | **0** | 0 |
+| within 30 min | **0** | 0 |
+| within 60 min | **0** | 0 |
+
+**List of misses: none.**
+
+### (3) Lag from true departure to Casa's first evidence
+
+| | Home (n=10) | All (n=20) |
+|---|---|---|
+| Median / p90 / max | 4 s / 31 s / 41 s | 0 s / 13 s / 41 s |
+| Same, measured against HA's first outside fix instead | 4 s / 31 s / 41 s | −1 s / 13 s / 41 s |
+
+| Bucket | < 1 min | 1–5 min | 5–15 min | 15–60 min | > 60 min |
+|---|---|---|---|---|---|
+| Home | 10 | 0 | 0 | 0 | 0 |
+| All places | 20 | 0 | 0 | 0 | 0 |
+
+The 4 Home departures where Casa was behind HA (13 s, 31 s, 13 s, 41 s,
+rows 1, 4, 6, 9) all came before collector events existed, or (row 9) 2 min
+after a CasaHub restart. In those, the first outside casa:ios fix landed 7–41 s
+after HA's. Since 12-01 20:33Z every departure's Casa evidence came at the
+same second as HA's or before it, by up to 1.8 min.
+
+### (4) Drive detection
+
+- **All 20 departures were drives**: max speed 13–33 m/s in the following
+  30 min, 1.7–19.7 km away. No walks and no short hops under 400 m happened in
+  the window, so the walk path is untested.
+- Collector events exist from 2026-12-01 11:36Z. That covers **12 departures
+  (5 Home)**. A drive start fired at **12 of 12**; **0 departures had no drive
+  detected.** 11 had a `burst_start` at the departure (7 `left_place`,
+  2 `speed`, 1 `motion_automotive`). One (row 12, YMCA 12-01 22:21Z) had a
+  burst still running from the 21:39Z arrival drive; it rolled over at
+  22:24Z, and the exit fix and edge arrived during it.
+- **Drive start → first Casa evidence: 0 s in 10 of 11** (same second; the
+  exit edge and `left_place` burst are one wake). In the other, `speed` at
+  12-02 21:37:58Z and the outside fix came at the same second, and the
+  `departure_exit` edge came 10 s later.
+- 8 departures (rows 1–8, 11-29 to 12-01 11:36Z) predate the event log. Drive
+  starts can't be checked for them; they were caught by the first outside fix.
+- In the hold rule itself, only an `edge` `exit`/`departure_exit` or a new fix
+  ends a hold. A `burst_start` on its own does not. In this data that never
+  mattered, because every drive start came with an outside fix in the same
+  second.
+
+### Per-departure table (Devon; times UTC, phone clock)
+
+| # | Place | True departure (earliest evidence) | HA first fix outside (dist) | Mode (max speed, max dist in 30 min) | Casa caught by | Casa lag vs true / vs HA | Drive start (collector) | Drive start → Casa evidence | Hold in force |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | home | 11-30 00:10:18Z | 11-30 00:10:18Z (151 m) | drive (20.5 m/s, 5.2 km) | first outside fix | 13 s / +13 s | n/a (no event log yet) | — | yes |
+| 2 | wolffs | 11-30 01:06:19Z | 11-30 01:06:20Z (632 m) | drive (32.8 m/s, 9.9 km) | first outside fix | 0 s / -2 s | n/a (no event log yet) | — | no |
+| 3 | wolffs | 11-30 03:24:50Z | 11-30 03:24:50Z (518 m) | drive (20.9 m/s, 5.2 km) | first outside fix | 0 s / -1 s | n/a (no event log yet) | — | no |
+| 4 | home | 11-30 11:14:24Z | 11-30 11:14:24Z (345 m) | drive (26.8 m/s, 19.6 km) | first outside fix | 31 s / +31 s | n/a (no event log yet) | — | yes |
+| 5 | work | 11-30 20:19:01Z | 11-30 20:19:01Z (553 m) | drive (27.4 m/s, 19.5 km) | first outside fix | 0 s / -1 s | n/a (no event log yet) | — | no |
+| 6 | home | 11-30 21:32:37Z | 11-30 21:32:37Z (343 m) | drive (13 m/s, 1.7 km) | first outside fix | 13 s / +13 s | n/a (no event log yet) | — | yes |
+| 7 | ymca | 11-30 22:17:54Z | 11-30 22:17:55Z (519 m) | drive (21.3 m/s, 3.7 km) | first outside fix | 0 s / -2 s | n/a (no event log yet) | — | no |
+| 8 | home | 11-30 22:25:19Z | 11-30 22:25:20Z (127 m) | drive (21.3 m/s, 3.8 km) | first outside fix | 0 s / -1 s | n/a (no event log yet) | — | no |
+| 9 | home | 12-01 11:38:25Z | 12-01 11:38:25Z (261 m) | drive (27.9 m/s, 19.2 km) | first outside fix | 41 s / +41 s | burst_start speed 12-01 11:39:06Z | -0 s | yes |
+| 10 | work | 12-01 20:33:32Z | 12-01 20:33:32Z (179 m) | drive (29.0 m/s, 19.5 km) | first outside fix | 0 s / -1 s | burst_start motion_automotive 12-01 20:33:32Z | -0 s | no |
+| 11 | home | 12-01 21:33:46Z | 12-01 21:33:46Z (328 m) | drive (16.7 m/s, 1.7 km) | first outside fix | 7 s / +7 s | burst_start left_place 12-01 21:33:53Z | -0 s | yes |
+| 12 | ymca | 12-01 22:21:17Z | 12-01 22:22:29Z (565 m) | drive (16.3 m/s, 1.7 km) | first outside fix | 0 s / -73 s | burst already running (started 12-01 21:39:02Z motion_automotive; rolled over 22:24:03Z) | — | no |
+| 13 | home | 12-02 00:16:27Z | 12-02 00:16:27Z (328 m) | drive (16.2 m/s, 4.8 km) | first outside fix | 1 s / +1 s | burst_start left_place 12-02 00:16:29Z | -0 s | yes |
+| 14 | bend-city | 12-02 00:56:00Z | 12-02 00:56:42Z (496 m) | drive (15.7 m/s, 4.4 km) | first outside fix | 0 s / -43 s | burst_start left_place 12-02 00:56:00Z | -0 s | no |
+| 15 | home | 12-02 11:48:36Z | 12-02 11:48:43Z (342 m) | drive (31.1 m/s, 19.7 km) | first outside fix | 0 s / -8 s | burst_start left_place 12-02 11:48:36Z | -0 s | no |
+| 16 | work | 12-02 20:09:13Z | 12-02 20:09:55Z (453 m) | drive (31.5 m/s, 19.5 km) | first outside fix | 0 s / -42 s | burst_start left_place 12-02 20:09:13Z | -0 s | no |
+| 17 | home | 12-02 21:37:58Z | 12-02 21:37:59Z (112 m) | drive (13.9 m/s, 1.7 km) | first outside fix | 0 s / -1 s | burst_start speed 12-02 21:37:58Z | -0 s | no |
+| 18 | ymca | 12-02 22:27:21Z | 12-02 22:27:47Z (564 m) | drive (14.3 m/s, 1.7 km) | first outside fix | 0 s / -27 s | burst_start left_place 12-02 22:27:21Z | -0 s | no |
+| 19 | home | 12-03 11:37:39Z | 12-03 11:37:40Z (306 m) | drive (31.6 m/s, 19.7 km) | edge exit | 0 s / -1 s | burst_start left_place 12-03 11:37:39Z | -0 s | no |
+| 20 | work | 12-03 20:46:20Z | 12-03 20:48:05Z (519 m) | drive (28.7 m/s, 19.5 km) | edge exit | 0 s / -105 s | burst_start left_place 12-03 20:46:20Z | -0 s | no |
+
+"Hold in force" = Casa's last casa:ios fix before the departure was inside the
+place, so the held rule was what kept it there. The hold ended at the "Casa
+lag vs HA" value: 13 s, 31 s, 13 s, 41 s, 7 s and 2 s for the six rows marked
+yes. Rows 1–8: the edge exit/departure_exit times in the raw data are from
+2026-12-01, when the event log began, so they are not listed as the catch.
+
+### Verdict for Devon's question
+
+On this sample, yes: drive tracking caught every departure almost
+immediately. All 20 (10 from Home) were caught in under 1 min, median 0–4 s.
+Every departure since the event log started had a drive start, and the evidence
+came in the same second. No departure was missed at 10, 30 or 60 min. Limits:
+4 days and one person, all departures by car, none with the app killed or in
+low power, and the companion app shares CasaHub's iOS wake-ups (see Caveats).
