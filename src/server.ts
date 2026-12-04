@@ -22,6 +22,8 @@ import { PlaceAlerts, alertConfig } from './place-alerts.js';
 import { HaNotify, NOTIFY_PATH } from './ha-notify.js';
 import { Maint, type MaintMode, parseEventTokens } from './maint.js';
 import { EVENTS_PATH, registerMaintRoutes } from './maint-routes.js';
+import { Docs, parseRoots } from './docs.js';
+import { registerDocsRoutes } from './docs-routes.js';
 import { parseRecipients } from './maint-kinds.js';
 import { registerPlaceAlertRoutes } from './place-alerts-routes.js';
 import { PersonAccents } from './person-accent.js';
@@ -803,7 +805,8 @@ const presenceFault = (): string | null => {
 /* Admin only: a `maintenance` surface if the policy defines one, else `audit` (also admin-only). */
 const maintSurface = () => (policy.surfaces as Record<string, unknown>)['maintenance'] ? 'maintenance' : 'audit';
 /* A quiet text link on Lab, not a card or a tab (docs/maintenance-layer.md §11). */
-const labLinks = (role: string) => (canSurface(policy, role, maintSurface()).allow ? [{ key: 'maintenance', label: 'Maintenance' }] : []);
+const labLinks = (role: string) => (canSurface(policy, role, maintSurface()).allow
+  ? [{ key: 'maintenance', label: 'Maintenance' }, { key: 'docs', label: 'Docs' }] : []);
 registerRoutes(app, { policy, audit, ha, push, chat, people, creds, accents: personAccents, avatars, fun, presenceFault, labLinks });
 /* Home Assistant -> phone push (src/ha-notify.ts, docs/ha-notify.md). */
 const haNotify = new HaNotify({
@@ -815,6 +818,17 @@ const haNotify = new HaNotify({
 haNotify.register(app);
 registerMaintRoutes(app, {
   maint, audit, tokens: () => eventTokens.tokens,
+  canView: (req) => {
+    const p = (req as any).principal as Principal | undefined;
+    return !!p && canSurface(policy, p.role, maintSurface()).allow;
+  },
+});
+/* The Docs reader (src/docs.ts, docs/docs-reader.md): admin-only, same gate as Maintenance. */
+const docsRoots = parseRoots(process.env.CASA_DOCS_ROOTS);
+for (const prob of docsRoots.problems) app.log.error(prob);
+registerDocsRoutes(app, {
+  docs: new Docs({ repoDir: process.env.CASA_DOCS_DIR ?? '/app/docs', dataDir: env.dataDir, extra: docsRoots.roots }),
+  audit, publicBase: env.publicBase,
   canView: (req) => {
     const p = (req as any).principal as Principal | undefined;
     return !!p && canSurface(policy, p.role, maintSurface()).allow;

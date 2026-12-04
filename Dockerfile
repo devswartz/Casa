@@ -63,6 +63,9 @@ COPY demo ./demo
 # it, which is what keeps the policy self-tests running against the real file:
 # the gate is unchanged, it just no longer ships in the artifact.
 COPY web ./web
+# The repo's docs/, read by the Docs reader (src/docs.ts, CASA_DOCS_DIR defaults
+# to /app/docs). Baked in rather than mounted so they update with each deploy.
+COPY docs ./docs
 # Stamp every asset URL with a hash of the assets themselves.
 #
 # Cloudflare hands browsers `max-age=14400` for static files whatever the

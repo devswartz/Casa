@@ -42,7 +42,10 @@ export function labActionsHtml(actions) {
 /** Quiet text links under the cards (Maintenance): no badge, no tile (§11). */
 export function labLinksHtml(links) {
   if (!links || !links.length) return '';
-  return `<p class="plinks">${links.map((l) => `<a href="#lab/${esc(l.key)}" data-labgoto="${esc(l.key)}">${esc(l.label)}</a>`).join(' · ')}</p>`;
+  return `<p class="plinks">${links.map((l) => (l.key === 'docs'
+    // Docs is a view of its own (#docs), not a Lab panel: a plain link.
+    ? `<a href="#docs">${esc(l.label)}</a>`
+    : `<a href="#lab/${esc(l.key)}" data-labgoto="${esc(l.key)}">${esc(l.label)}</a>`)).join(' · ')}</p>`;
 }
 
 export function labOverviewHtml(panels, at, actions, links) {
