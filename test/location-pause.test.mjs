@@ -285,3 +285,25 @@ test('markup: paused row/pin/card say so; no Ask, no "hasn\'t reported" fault, n
   assert.match(MV.pauseActsHtml(off, { pauseErr: { key: 'devon', msg: 'Couldn’t pause sharing. Try again.' } }), /map-fail">Couldn’t pause/);
   assert.equal(MV.pauseActsHtml({ ...off, can_pause: false }, {}), '', 'nothing offered to someone who may not');
 });
+
+// ------------------------------------------------------- live fixes (API) ---
+
+test('API: live fixes ride only on rows the caller may see, and vanish on pause (docs/live-tracking.md)', async () => {
+  const h = await harness();
+  const t = Date.now() - 25_000;
+  for (const k of ['vida', 'secret']) {
+    h.people.ingest({ person: k, ts_ms: t, ...north(0), accuracy: 3, speed: 18, course: 0, source: 'casa:ios' });
+    h.people.ingest({ person: k, ts_ms: t + 11_000, ...north(200), accuracy: 3, speed: 18, course: 0, source: 'casa:ios' });
+  }
+  const asMember = (await h.app.inject({ method: 'GET', url: '/api/v1/people', headers: h.as('devon', 'member') })).json();
+  assert.equal(asMember.people.find((p) => p.key === 'vida').live_fixes.length, 2, 'positive control: a visible mover carries fixes');
+  assert.equal(asMember.people.find((p) => p.key === 'vida').heading_deg, 0);
+  assert.equal(asMember.people.some((p) => p.key === 'secret'), false, 'a hidden person, fixes and all, is not on the wire');
+  const asAdmin = (await h.app.inject({ method: 'GET', url: '/api/v1/people', headers: h.as('devon', 'admin') })).json();
+  assert.equal(asAdmin.people.find((p) => p.key === 'secret').live_fixes.length, 2, 'the same rule as the pin: visible_to admits admin');
+  h.people.pause('vida', null, 'vida');
+  const paused = (await h.app.inject({ method: 'GET', url: '/api/v1/people', headers: h.as('devon', 'member') })).json();
+  const v = paused.people.find((p) => p.key === 'vida');
+  assert.deepEqual(v.live_fixes, [], 'paused: nothing to animate');
+  assert.equal(v.heading_deg, null);
+});
