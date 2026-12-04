@@ -40,6 +40,8 @@ export const RESUME_JITTER_MS = 60_000;
 export const TICK_MS = 30_000;
 /** A limited session with another account to go to resumes this soon (plus a little jitter). */
 export const SWITCH_DELAY_MS = 5_000;
+/** A WAITING entry is re-checked this often: another account may have room by now. */
+export const RECHECK_MS = 60_000;
 
 export const CONTINUE_TEXT = '[auto-resume] Your last turn stopped because the Claude usage limit was hit; the limit has reset now. '
   + 'Pick up where you left off. First check the current state (files, git status, running jobs, messages you were waiting on) '
@@ -162,8 +164,34 @@ export class AutoResume {
 
   stop() { clearInterval(this.timer); this.timer = null; }
 
-  /** Resume whatever is due. Resolves with the sids resumed. */
+  /**
+   * A session WAITING for its account's reset (scheduled, not yet moving) is
+   * moved as soon as another account has room (Devon, 2026-12-04: a Work PC
+   * session waited hours for work's reset after personal got room). About
+   * once a minute per entry: `elsewhere` names an account with KNOWN room
+   * (availability only, no default) or null; the move is due now and counts
+   * against the cap like any auto-resume. With no room anywhere it stays.
+   */
+  recheck() {
+    const now = this.now();
+    for (const e of this.entries.values()) {
+      if (e.state !== 'scheduled' || e.switchTo || this.firing.has(e.sid) || e.due <= now) continue;
+      if (Number.isFinite(e.checked) && now - e.checked < RECHECK_MS) continue;
+      e.checked = now;
+      if (this.recent(e.sid) >= this.cap) continue;
+      const to = this.o.elsewhere?.(e) ?? null;
+      if (!to) continue;
+      e.switchTo = to;
+      e.due = now;
+      this.save();
+      this.log(`auto-resume: ${e.sid.slice(0, 8)} moves to ${to} now`);
+      this.o.emit(e.sid, this.frame(e, { why: `${to} has room now; continuing there instead of waiting for the ${e.account ?? 'current'} account's reset.` }));
+    }
+  }
+
+  /** Resume whatever is due (after re-checking the waiting ones). Resolves with the sids resumed. */
   async tick() {
+    this.recheck();
     const now = this.now();
     const due = [...this.entries.values()].filter((e) => e.state === 'scheduled' && e.due <= now && !this.firing.has(e.sid));
     const out = [];

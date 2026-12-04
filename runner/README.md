@@ -488,6 +488,16 @@ NEW session (phone session, manager or worker) is routed by
   account is replaced at the next message. The note "Continuing on the X
   account (was Y)" rides its stream, and casa moves the row's account.
 - When every account is at its limit it waits for the first reset.
+- A session already WAITING for its account's reset is re-checked about
+  once a minute (`RECHECK_MS`, in the auto-resume tick): as soon as another
+  account has KNOWN room (fresh numbers, never a guess) it moves there at
+  once with the switch message, counted against the auto-resume cap. With no
+  room anywhere it keeps waiting.
+- Every account is usage-checked once when casa welcomes the runner (any
+  account unchecked or stale), and again whenever its token file appears or
+  changes (polled every `ACCOUNT_TICK_MS`, 60 s), within the per-hour probe
+  cap. So a newly configured account (personal on the Work PC) gets work at
+  once instead of sitting "not checked yet".
 
 **There is no default account** (Devon, 2026-12-04: "No PC should have a
 default - accounts should be picked by availability"). The config's order,

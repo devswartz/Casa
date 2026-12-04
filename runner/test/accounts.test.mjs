@@ -483,6 +483,8 @@ test('runner: every account unavailable -> no silent default: the session is tol
   const h = runnerSetup();
   const r5w = T0 / 1000 + 2 * 3600;
   const r5p = T0 / 1000 + 3600;
+  // The start-up check of every account lands first (it would overwrite the readings below).
+  await until(() => h.r.book.fp.has('work') && h.r.book.fp.has('personal') && !h.r.book.inflight.size, 4000, 'start-up checks');
   h.r.book.note('work', win(0.3, R_WORK + WEEK_S));
   h.r.book.note('personal', win(0.5, R_PERSONAL));
   h.r.book.noteLimit('work', { resetsAt: r5w, type: 'five_hour' });

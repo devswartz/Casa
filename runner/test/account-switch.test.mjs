@@ -160,3 +160,110 @@ test('book: a refusal stays a limit when the reading goes stale; pickNow skips t
   t = R5 * 1000 + 1;
   assert.equal(b.limitOf('work'), null, 'the reset passed');
 });
+
+// ------------------------------------------- 2026-12-04: the two gaps ---
+
+test('gap 1: every account is checked once at start-up, and again when its token file appears', async () => {
+  let clock = T0;
+  const tokens = { work: TOKENS.work };   // personal has no token on this PC yet
+  const probes = [];
+  const enoent = () => Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+  const b = new AccountBook({
+    accounts: [{ name: 'work', tokenFile: '/w' }, { name: 'personal', tokenFile: '/p' }],
+    readToken: (n) => { if (!tokens[n]) throw enoent(); return tokens[n]; },
+    now: () => clock, log: () => {},
+    probe: async (n) => { probes.push(n); return n === 'work' ? win(0.4, R_WORK) : win(0.1, R_PERSONAL); },
+  });
+  assert.deepEqual(await b.checkAccounts(), ['work'], 'start-up: the account with a token is checked');
+  assert.equal(b.evaluateNow('personal').why, 'has no token on this PC');
+  assert.deepEqual(await b.checkAccounts(), [], 'nothing changed: no probe');
+  clock += 60_000;
+  tokens.personal = TOKENS.personal;   // Devon puts the token on the PC
+  assert.deepEqual(await b.checkAccounts(), ['personal'], 'the new token is checked at once, not at the next launch');
+  assert.equal(b.pickNow().account, 'personal', 'and it gets work: the most room');
+  // A changed token drops its old numbers and is re-checked.
+  tokens.work = tok('X');
+  clock += 60_000;
+  assert.deepEqual(await b.checkAccounts(), ['work']);
+  assert.deepEqual(probes, ['work', 'personal', 'work']);
+  // Within the per-hour cap: a third change inside the hour is not probed again.
+  tokens.work = tok('Y'); await b.checkAccounts();
+  tokens.work = tok('Z'); await b.checkAccounts();
+  assert.equal(probes.filter((n) => n === 'work').length, 2);
+});
+
+test('gap 1: the runner checks every unchecked account when casa welcomes it (no default: config order irrelevant)', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'casa-runner-sw-'));
+  const config = parseConfig(JSON.stringify({
+    runner: 'workpc', machine: 'TEST', casa: 'wss://example.invalid/', secretFile: '/dev/null',
+    accounts: [{ name: 'work', tokenFile: '/w' }, { name: 'personal', tokenFile: '/p' }],
+    configDir: join(root, 'cfg'), teams: false, projects: [{ name: 'proj', path: root }],
+  }));
+  const link = new EventEmitter();
+  link.durable = []; link.sent = []; link.sendDurable = (f) => link.durable.push(f); link.send = (f) => link.sent.push(f);
+  const probed = [];
+  const r = new Runner({
+    config, sdk: fakeSdk({}), z: fakeZ, link, readToken: (n) => TOKENS[n], log: () => {}, now: () => T0,
+    parentEnv: { PATH: process.env.PATH, HOME: root },
+    probeAccount: async (n) => { probed.push(n); return n === 'work' ? win(0.3, R_WORK) : win(0.2, R_PERSONAL); },
+  });
+  link.emit('ready', { type: 'welcome', features: ['accounts1'] });
+  await until(() => r.book.fp.has('work') && r.book.fp.has('personal'), 4000, 'both checked');
+  assert.deepEqual(probed.sort(), ['personal', 'work']);
+  assert.equal(r.book.summary().accounts.every((a) => a.checked), true);
+});
+
+test('gap 2: a session WAITING for its reset moves as soon as another account has room (re-checked each minute)', async () => {
+  let clock = T0;
+  const h = await makeRunner({ now: () => clock, usage: { personal: win(0.85, R_PERSONAL), work: win(0.30, R_WORK) }, limitOn: 'work' });
+  // Personal is at its own 5-hour limit when work hits its limit: nowhere to go, so it waits.
+  h.r.book.noteLimit('personal', { resetsAt: R5 + 1800, type: 'five_hour' });
+  await start(h);
+  await until(() => h.r.resumer.has(SID));
+  const e = h.r.resumer.get(SID);
+  assert.equal(e.state, 'scheduled');
+  assert.equal(e.switchTo, undefined, 'no account has room: it waits for the reset');
+  assert.ok(e.due > clock + 3600_000);
+  // A minute later: still nowhere, still waiting.
+  clock += 61_000;
+  assert.deepEqual(await h.r.resumer.tick(), []);
+  assert.equal(h.r.resumer.get(SID).switchTo, undefined);
+  // Personal's limit turns out to be over (a fresh reading with room): the next re-check moves it NOW.
+  h.r.book.note('personal', win(0.5, R_PERSONAL));
+  clock += 30_000;
+  assert.deepEqual(await h.r.resumer.tick(), [], 'inside the minute: not re-checked yet');
+  clock += 31_000;
+  assert.deepEqual(await h.r.resumer.tick(), [SID]);
+  await until(() => h.r.live(SID)?.status === 'idle', 4000, 'resumed turn');
+  const q = h.sdk.calls.queries.at(-1).options;
+  assert.equal(q.resume, SID);
+  assert.equal(q.env.CLAUDE_CODE_OAUTH_TOKEN, TOKENS.personal);
+  assert.equal(h.events('user').at(-1).text, SWITCH_TEXT);
+  assert.ok(h.events('autoresume').some((f) => /personal has room now; continuing there instead of waiting/.test(f.why ?? '')));
+  assert.equal(h.r.resumer.recent(SID), 1, 'counted against the cap');
+  h.r.live(SID)?.close();
+});
+
+test('gap 2: a waiting session is not moved onto an account whose usage is unknown, nor past the cap', async () => {
+  let clock = T0;
+  const h = await makeRunner({ now: () => clock, usage: { personal: win(0.85, R_PERSONAL), work: win(0.30, R_WORK) }, limitOn: 'work' });
+  h.r.book.noteLimit('personal', { resetsAt: R5 + 1800, type: 'five_hour' });
+  await start(h);
+  await until(() => h.r.resumer.has(SID));
+  // Personal's limit has passed but its numbers are stale (unknown): not a known room, no move.
+  clock = (R5 + 1800) * 1000 + 1000;
+  h.r.book.usage.set('personal', { windows: { seven_day: win(0.5, R_PERSONAL).seven_day }, at: clock - 2 * 3600_000 });
+  h.r.book.probes.set('personal', [clock, clock]);   // checks capped this hour: it stays unknown
+  h.r.book.probes.set('work', [clock, clock]);
+  h.r.resumer.get(SID).due = clock + 3600_000;          // its own reset still ahead in this scenario
+  h.r.book.noteLimit('work', { resetsAt: clock / 1000 + 3600, type: 'five_hour' });
+  await h.r.resumer.tick();
+  assert.equal(h.r.resumer.get(SID).switchTo, undefined, 'unknown usage is not room for a move');
+  // At the cap, never moved by the re-check either.
+  h.r.book.note('personal', win(0.5, R_PERSONAL));
+  h.r.resumer.history.set(SID, [clock, clock, clock]);
+  clock += 61_000;
+  await h.r.resumer.tick();
+  assert.equal(h.r.resumer.get(SID).switchTo, undefined);
+  h.r.live(SID)?.close();
+});

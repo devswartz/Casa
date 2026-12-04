@@ -121,6 +121,7 @@ link.start();
 runner.deliverHeld();
 // Sessions waiting for a usage limit to reset, including any the last process scheduled.
 runner.resumer.start();
+runner.startAccountTimer();
 runner.resumer.tick().catch(() => {});
 
 // After a self-update the code is EXIT_UPDATED (42): systemd's Restart=always
@@ -130,6 +131,7 @@ function stop(code = 0) {
   process.exitCode = code;
   publisher?.stop();
   runner.resumer.stop();
+  runner.stopAccountTimer();
   for (const s of runner.sessions.values()) s.close('closed');
   awake?.stop();
   link.stop();

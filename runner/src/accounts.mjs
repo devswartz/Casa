@@ -195,6 +195,7 @@ export class AccountBook {
     this.inflight = new Map();   // name -> Promise
     this.sessions = new Map();   // sid -> the account its last process ran on (sticky)
     this.lastUsed = new Map();   // name -> when a session last started on it (the neutral tiebreak)
+    this.tokenSeen = new Map();  // name -> the token hash last looked at (null: none), for tokenChanges()
     this.load();
   }
 
@@ -441,6 +442,39 @@ export class AccountBook {
     if (!runs.length || !(waitMs > 0)) return Promise.resolve();
     let t;
     return Promise.race([Promise.all(runs), new Promise((r) => { t = setTimeout(r, waitMs); t.unref?.(); })]).finally(() => clearTimeout(t));
+  }
+
+  /**
+   * Every account at start-up, and again whenever its token file appears or
+   * changes (Devon, 2026-12-04: a newly configured account sat "not checked
+   * yet" and got no work until something happened to launch on it). The
+   * first call records each token and probes every stale or unchecked
+   * account; later calls probe only an account whose token appeared or
+   * changed, its old numbers dropped first (they were another token's).
+   * Within the per-hour probe cap, as always. Resolves with the accounts
+   * probed; never rejects.
+   */
+  async checkAccounts() {
+    const first = this.tokenSeen.size === 0;
+    const changed = [];
+    for (const n of this.names) {
+      const t = this.tokenState(n);
+      const h = t.ok ? t.hash : null;
+      const before = this.tokenSeen.get(n) ?? null;
+      if (!first && before !== h && h) {
+        changed.push(n);
+        this.usage.delete(n);
+        this.log(`accounts: ${n}'s token ${before ? 'changed' : 'appeared'}; checking its usage`);
+      }
+      this.tokenSeen.set(n, h);
+    }
+    const todo = first
+      ? this.names.filter((n) => { const u = this.usage.get(n); return (!u || this.now() - u.at > STALE_MS || !this.fp.has(n)) && this.tokenSeen.get(n) && !this.activeFault(n); })
+      : changed.filter((n) => !this.activeFault(n));
+    const ran = [];
+    for (const n of todo) { if (await this.freshen(n)) ran.push(n); }
+    if (changed.length) this.o.changed?.();
+    return ran;
   }
 
   /**

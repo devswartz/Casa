@@ -72,6 +72,8 @@ export const PROBE_PROMPT = 'Reply with the single word OK.';
 export const PROBE_TIMEOUT_MS = 90_000;
 /** A new phone session or manager waits at most this long for stale accounts' usage checks before it picks its account. */
 export const PICK_WAIT_MS = 20_000;
+/** How often the runner looks for a token file that appeared or changed. */
+export const ACCOUNT_TICK_MS = 60_000;
 
 /**
  * The throwaway session that writes a terminal session's handoff from its
@@ -182,7 +184,12 @@ export class Runner {
       log: this.log,
     });
     o.link.on('frame', (f) => { if (f.type === 'req') this.onRequest(f); else if (f.type === 'project_msg_result') this.team?.projectResult(f); });
-    o.link.on('ready', (w) => { this.casaFeatures = Array.isArray(w?.features) ? w.features.map(String) : []; this.sendAccounts(); });
+    o.link.on('ready', (w) => {
+      this.casaFeatures = Array.isArray(w?.features) ? w.features.map(String) : [];
+      this.sendAccounts();
+      // Every account checked once at start-up (later readies: only changed tokens).
+      if (this.o.checkAccountsOnReady !== false) this.checkAccounts();
+    });
     this.team = this.c.teams !== false ? this.makeTeam() : null;
   }
 
@@ -438,12 +445,37 @@ export class Runner {
     await this.book.freshenStale(this.o.pickWaitMs ?? PICK_WAIT_MS);
   }
 
-  /** Another account to carry a session on `acct` on, if `acct` is at its limit and one has room; else null. */
+  /**
+   * Another account to carry a session on `acct` on, if `acct` is at its
+   * limit and one has KNOWN room (fresh numbers; a move re-reads the whole
+   * context uncached, so never onto a guess); else null. accountFor starts
+   * probes of stale accounts, so the next look can see them.
+   */
   switchTarget(acct) {
     if (!this.book.atLimit(acct)) return null;
-    const next = this.accountFor(acct).account;
-    return next !== acct && !this.book.atLimit(next) ? next : null;
+    let next;
+    try { next = this.accountFor(acct).account; } catch { return null; }
+    if (next === acct || this.book.atLimit(next)) return null;
+    return this.book.evaluateNow(next).fresh ? next : null;
   }
+
+  /**
+   * Usage checks of every account, at start-up (casa welcomed accounts1) and
+   * whenever a token file appears or changes (polled every ACCOUNT_TICK_MS).
+   */
+  checkAccounts() {
+    if (this.book.names.length < 2 || !this.casaFeatures.includes('accounts1')) return Promise.resolve([]);
+    return this.book.checkAccounts().catch((e) => { this.log(`accounts: check failed: ${e.message}`); return []; });
+  }
+
+  /** Start the account watcher (main.mjs; stopped by stopAccountTimer). */
+  startAccountTimer() {
+    if (this.accountTimer) return;
+    this.accountTimer = setInterval(() => { this.checkAccounts(); }, ACCOUNT_TICK_MS);
+    this.accountTimer.unref?.();
+  }
+
+  stopAccountTimer() { clearInterval(this.accountTimer); this.accountTimer = null; }
 
   /**
    * The live process for `sid` to push into, or null to launch a new one.
