@@ -104,7 +104,7 @@ returns screen-space dots, so it can be drawn over any tile layer.
 - `web/index.html`: `wrapped.css` and `<section id="view-wrapped">`.
 - `src/server.ts`: construct `Wrapped`, register the routes, close on shutdown.
 
-Assets are at `?v=53` like their siblings; no bump.
+Assets are at `?v=54` like their siblings; no bump.
 
 ## Not built
 
