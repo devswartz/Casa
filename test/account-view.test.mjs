@@ -9,7 +9,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { accountsView, ACCOUNT_STALE_MS } from '../dist/account-view.js';
+import { accountsView, routingOf, ACCOUNT_STALE_MS } from '../dist/account-view.js';
 import { ClaudeHub, ClaudeStore, parseRunners, secretHash } from '../dist/claude.js';
 import { accountUsageLine, listHtml } from '../web/assets/claude-view.js';
 
@@ -126,4 +126,16 @@ test('page: a session\'s usage line is its OWN account\'s, by name', () => {
   assert.match(accountUsageLine({ runner: 'ct105', account: 'personal' }, o, NOW), /^Personal · 5h 12% · 7d 84% · as of /);
   assert.match(accountUsageLine({ runner: 'ct105', account: 'work' }, o, NOW), /^Work · 5h 12% · 7d 30%/);
   assert.equal(accountUsageLine({ runner: 'ct105', account: 'personal' }, { ...o, accounts: [] }, NOW), '');
+});
+
+test('routing (balanced router): pace words per account from an ONLINE runner; none from an older or offline one', () => {
+  const routing = { level: 'light', accounts: [{ name: 'work', pace: 2.2, word: 'ahead', busy: 1 }, { name: 'personal', pace: 0.4, word: 'behind', busy: 0 }] };
+  const v = accountsView([{ ...CT105, routing }, WORKPC], () => [], NOW);
+  assert.deepEqual(v.find((a) => a.name === 'work').pace, { word: 'ahead', pace: 2.2 });
+  assert.deepEqual(v.find((a) => a.name === 'personal').pace, { word: 'behind', pace: 0.4 });
+  assert.ok(accountsView([CT105, WORKPC], () => [], NOW).every((a) => a.pace === null), 'an older runner: nothing shown');
+  assert.ok(accountsView([{ ...CT105, online: false, routing }], () => [], NOW).every((a) => a.pace === null), 'offline: never a stale pace');
+  assert.equal(routingOf(null, ['work']), null);
+  assert.equal(routingOf({ level: 'heavy' }, ['work']), null);
+  assert.deepEqual(routingOf({ level: 'loud', accounts: [{ name: 'work', pace: 'x', word: 'ahead' }] }, ['work']), { level: null, accounts: [] });
 });

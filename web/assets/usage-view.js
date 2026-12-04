@@ -338,6 +338,13 @@ export function meterHtml(m, { controllable = false, busy = false, now = Date.no
 // ------------------------------------------- the list's account cards ---
 const capital = (x) => String(x || '').charAt(0).toUpperCase() + String(x || '').slice(1);
 
+/**
+ * An account's pace for its own week in plain words (the runner's router,
+ * runner/src/accounts.mjs): 'on pace', 'ahead' (using it faster than the week
+ * lasts) or 'behind' (spare for the time left). '' for anything else.
+ */
+export const paceWords = (word) => ({ 'on pace': 'on pace for its week', ahead: 'ahead of its week', behind: 'behind its week' }[word] || '');
+
 /** One plain line: when it runs out, or that it will last. '' when there is nothing honest to say. */
 export function runsOutLine(w, now = Date.now()) {
   const v = windowView(w, now);
@@ -351,7 +358,7 @@ export function newWorkersLine(a, runners = []) {
   const routed = (a.machines || []).filter((m) => m.multi).map((m) => runners.find((r) => r.id === m.runner)).filter(Boolean);
   if (!routed.length) return '';
   if (routed.some((r) => r.worker_account === a.name)) return 'New sessions go here (pinned)';
-  if (routed.some((r) => !r.worker_account || r.worker_account === 'auto')) return 'New sessions: whichever has the most room';
+  if (routed.some((r) => !r.worker_account || r.worker_account === 'auto')) return 'New sessions: whichever has the most spare for its week';
   return '';
 }
 
@@ -392,6 +399,8 @@ export function accountUsageCardsHtml(ov, now = Date.now()) {
       a.as_of == null ? '<p class="uhl">No reading yet</p>' : !stale && runout ? `<p class="uhl${hot ? ' w' : ''}">${esc(runout)}</p>` : '',
       bad ? '<p class="uhl w">Needs a look: open Usage</p>' : '',
       newWorkersLine(a, ov.runners || []) ? `<p class="uhl">${esc(newWorkersLine(a, ov.runners || []))}</p>` : '',
+      // Its pace for its own week, as the router sees it (read-only; no warning).
+      !stale && paceWords(a.pace?.word) ? `<p class="uhl">${esc(capital(paceWords(a.pace.word)))}</p>` : '',
     ].join('');
     return `<button class="uhcard ${tone}${stale ? ' stale' : ''}" type="button" data-usage aria-label="${esc(capital(a.name))} usage, details">
       <h4><i></i>${esc(capital(a.name))}${stale ? `<em class="uhage" title="Last reading ${esc(ago(a.as_of, now))}; it refreshes when a session runs">${esc(ageShort(a.as_of, now))}</em>` : ''}${a.online ? '' : '<s>offline</s>'}</h4>

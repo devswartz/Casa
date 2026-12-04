@@ -23,11 +23,33 @@ export interface Reading { windows: Record<string, Win>; at: number }
 export interface RunnerLike {
   id: string; machine: string | null; online: boolean;
   fault: { code: string; detail: string } | null;
-  features?: string[]; worker_account?: string;
+  features?: string[]; worker_account?: string; routing?: Routing | null;
   accounts: { name: string; token: string | null; token_state?: 'ok' | 'missing' | 'bad' | null; checked: boolean | null; fault: { code: string; detail: string; at: number } | null; usage: Reading | null }[];
 }
 
 export type SnapWithRunner = SnapRow & { runner?: string | null };
+
+/**
+ * What a runner's router sees now (runner/src/accounts.mjs AccountBook.routing,
+ * the `balanced` policy): the demand level and each account's pace in plain
+ * words. Read-only numbers for the Usage and Machines cards; no warnings. An
+ * older runner sends none: null, and nothing is shown.
+ */
+export type PaceWord = 'on pace' | 'ahead' | 'behind';
+export type DemandLevel = 'light' | 'medium' | 'heavy';
+export interface Routing { level: DemandLevel | null; accounts: { name: string; pace: number; word: PaceWord; busy: number }[] }
+
+const PACE_WORDS: readonly string[] = ['on pace', 'ahead', 'behind'];
+const LEVELS: readonly string[] = ['light', 'medium', 'heavy'];
+/** A runner's `routing`, checked; null when absent or malformed (never a guess). */
+export function routingOf(x: any, names: readonly string[]): Routing | null {
+  if (!x || typeof x !== 'object' || !Array.isArray(x.accounts)) return null;
+  const level = LEVELS.includes(x.level) ? (x.level as DemandLevel) : null;
+  const accounts = x.accounts
+    .filter((a: any) => a && names.includes(String(a.name)) && PACE_WORDS.includes(a.word) && Number.isFinite(a.pace))
+    .map((a: any) => ({ name: String(a.name), pace: Math.round(Number(a.pace) * 100) / 100, word: a.word as PaceWord, busy: Number.isFinite(a.busy) ? Math.max(0, Math.round(a.busy)) : 0 }));
+  return { level, accounts };
+}
 
 const toRow = (u: Reading, runner: string): SnapWithRunner => ({
   ts: u.at, runner,
@@ -72,8 +94,11 @@ export function accountsView(runners: RunnerLike[], snaps: (account: string) => 
       if (m.fault) problems.push(`${m.machine}: ${m.fault.code}: ${m.fault.detail}`);
       if (m.runner_fault) problems.push(`${m.machine}: ${m.runner_fault.code}: ${m.runner_fault.detail}`);
     }
+    // Its pace for its own week, as an ONLINE runner's router sees it now (any one: they read the same account).
+    const seen = runners.filter((r) => r.online).map((r) => r.routing?.accounts.find((a) => a.name === name)).find(Boolean);
     return {
       name, limits, as_of,
+      pace: seen ? { word: seen.word, pace: seen.pace } : null,
       from: newest ? (using.find((r) => r.id === newest.runner)?.machine ?? newest.runner ?? null) : null,
       stale: as_of == null || now - as_of > ACCOUNT_STALE_MS,
       online: machines.some((m) => m.online),

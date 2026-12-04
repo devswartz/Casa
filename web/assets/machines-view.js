@@ -6,6 +6,7 @@
  * when there is one. Pure functions from the overview to HTML.
  */
 import { esc } from './parts.js?v=54';
+import { paceWords } from './usage-view.js?v=54';
 import { accountLabel, ago, asleep, lastError, machineName, multiAccount, runnerState, wakeButtonHtml, wakeNote, wakeResultHtml, workerAccountHtml } from './claude-view.js?v=54';
 
 const STATE = { on: 'Online', off: 'Offline', bad: 'Needs a look', asleep: 'Asleep' };
@@ -91,7 +92,21 @@ export function runnerCodeHtml(r, ov, now = Date.now()) {
 export function routingWords(r) {
   if (!multiAccount(r)) return '';
   const pin = r.worker_account && r.worker_account !== 'auto' ? r.worker_account : null;
-  return pin ? `Every new session runs on ${accountLabel(pin)} (pinned).` : 'Each new session runs on the account with the most room left; there is no default.';
+  return pin ? `Every new session runs on ${accountLabel(pin)} (pinned).` : 'Each new session runs on the account with the most spare for its week; when work is heavy, new sessions spread across accounts. There is no default.';
+}
+
+/**
+ * What the router sees now, read-only: the demand level and each account's
+ * pace for its week ("Demand now: light · Work ahead of its week · Personal
+ * behind its week"). '' when the runner does not say (older, offline, pinned).
+ */
+export function demandWords(r) {
+  const g = r?.routing;
+  if (!g || !multiAccount(r)) return '';
+  const parts = [];
+  if (g.level) parts.push(`Demand now: ${g.level}`);
+  for (const a of g.accounts || []) { const w = paceWords(a.word); if (w) parts.push(`${accountLabel(a.name)} ${w}`); }
+  return parts.join(' · ');
 }
 
 export function machineCardHtml(r, ov, ext = {}, now = Date.now()) {
@@ -107,7 +122,7 @@ export function machineCardHtml(r, ov, ext = {}, now = Date.now()) {
     ${wakeResultHtml(r, now)}${wakeNote(r)}
     <dl>
       <dt>${accts.length > 1 ? 'Accounts' : 'Account'}</dt><dd>${accts.map((a) => `${esc(accountLabel(a.name))}${a.token_state === 'missing' ? ' <s>no token on this PC</s>' : ''}`).join(' · ')}</dd>
-      ${multiAccount(r) ? `<dt>New sessions</dt><dd>${workerAccountHtml(r)}<p>${esc(routingWords(r))}</p></dd>` : ''}
+      ${multiAccount(r) ? `<dt>New sessions</dt><dd>${workerAccountHtml(r)}<p>${esc(routingWords(r))}</p>${demandWords(r) ? `<p class="mdemand">${esc(demandWords(r))}</p>` : ''}</dd>` : ''}
       ${projs.length ? `<dt>Projects</dt><dd class="mchips">${shown.map((n) => `<span>${esc(n)}</span>`).join('')}${projs.length > shown.length ? `<span class="more">+${projs.length - shown.length}</span>` : ''}</dd>` : ''}
       ${runnerCodeHtml(r, ov, now)}
       ${err ? `<dt>Problem</dt><dd class="merr">${esc(err)}</dd>` : ''}
