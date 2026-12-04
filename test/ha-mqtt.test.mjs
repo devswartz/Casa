@@ -690,3 +690,20 @@ test('real Mosquitto: a restart inside the Will delay never shows Casa offline; 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// ------------------------------------------- maintenance ingest topic ---
+
+test('addIngest: casa/ingest/ha is subscribed QoS 1 on (re)connect and routed to its handler, not the HA birth logic', () => {
+  const r = rig();
+  const got = [];
+  r.pub.addIngest('casa/ingest/ha', (p) => got.push(String(p)));
+  r.pub.start();
+  r.client.up();
+  assert.ok(r.client.subs.includes('casa/ingest/ha'));
+  r.client.emit('message', 'casa/ingest/ha', Buffer.from('{"kind":"heartbeat"}'));
+  assert.deepEqual(got, ['{"kind":"heartbeat"}']);
+  r.client.subs = [];
+  r.client.up();
+  assert.ok(r.client.subs.includes('casa/ingest/ha'), 'resubscribed after a reconnect');
+  void r.pub.stop();
+});

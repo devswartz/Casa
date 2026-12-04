@@ -54,6 +54,8 @@ export interface Deps {
   books?: Books;
   /** Map icons. Absent (older tests): every row is served with no icon. */
   icons?: PersonIcons;
+  /** Quiet text links under the Lab overview (e.g. Maintenance), per role. */
+  labLinks?: (role: string) => { key: string; label: string }[];
   /** Photo avatars (src/avatars.ts). Absent (older tests): rows carry no `photo` and the photo routes are 404. */
   avatars?: Avatars;
   /** The Map's fun set (src/fun.ts). Absent (older tests): rows carry no status, streak or homecoming. */
@@ -552,7 +554,7 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
       { prometheus: prometheus.enabled() },
       labContext(),
     );
-    return { ...out, actions };
+    return { ...out, actions, links: deps.labLinks?.(p.role) ?? [] };
   });
 
   /* ------------------------------------------------- the agent's login ---
