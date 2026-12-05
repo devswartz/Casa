@@ -26,6 +26,7 @@ import { Docs, parseRoots } from './docs.js';
 import { registerDocsRoutes } from './docs-routes.js';
 import { Library } from './library.js';
 import { registerLibraryRoutes } from './library-routes.js';
+import { isAgentLibraryPath, registerLibraryAgentRoutes } from './library-agent.js';
 import { parseRecipients } from './maint-kinds.js';
 import { registerPlaceAlertRoutes } from './place-alerts-routes.js';
 import { Messages } from './messages.js';
@@ -618,6 +619,9 @@ app.addHook('preHandler', async (req, reply) => {
   if (req.method === 'POST' && req.url.split('?')[0] === NOTIFY_PATH) return;
   // Event sources carry their own per-source bearer (src/maint-routes.ts). Exact match again.
   if (req.method === 'POST' && req.url.split('?')[0] === EVENTS_PATH) return;
+  // An agent's save_to_library carries its RUNNER's bearer, checked by the
+  // routes themselves (src/library-agent.ts). Exact method+path matches only.
+  if (isAgentLibraryPath(req.method, req.url)) return;
   try {
     req.principal = await principalFor(req);
     /*
@@ -872,8 +876,9 @@ registerDocsRoutes(app, {
 });
 /* The Library (src/library.ts, docs/library.md): admin-only like Docs, plus the
    open share links at /s/<token> (outside /api/, so no session; see library-routes.ts). */
+const library = new Library({ dataDir: env.dataDir });
 registerLibraryRoutes(app, {
-  library: new Library({ dataDir: env.dataDir }),
+  library,
   audit, publicBase: env.publicBase, assetVersion: () => assetVersion(env.webRoot),
   canView: (req) => {
     const p = (req as any).principal as Principal | undefined;
@@ -962,6 +967,15 @@ const claude = claudeAvailableFor((k) => (k === 'CASA_FIXTURE_FILE' ? env.fixtur
 if (claude) app.log.info(`claude: built from ${claude.build.commit ? claude.build.commit.slice(0, 7) : 'an unknown commit (no build-info.json; runner versions are shown without a head)'}`);
 if (claude) app.log.info(`claude: ${claudeRunners.entries.length} runner(s) configured: ${claudeRunners.entries.map((e) => `${e.id}/${e.accounts.join('+')}`).join(', ')}`);
 registerClaudeRoutes(app, { hub: claude, policy, audit, signingSecret: env.signingSecret, push });
+/* Agents on any runner save to the Library with the runner's own credential
+   (src/library-agent.ts, runner/src/library-save.mjs). No runners, no route. */
+if (claude) {
+  registerLibraryAgentRoutes(app, {
+    library, audit, publicBase: env.publicBase,
+    runnerFor: (h) => { const a = authenticateRunner(h, claude.entries); return a.ok ? a.entry.id : null; },
+    session: (sid) => { const r = claude.store.get(sid); return r ? { runner: r.runner, role: r.role, project: r.project, title: r.title } : null; },
+  });
+}
 
 // The web UI is served from this same origin: one origin means no CORS, and
 // the browser's token never has to cross one.

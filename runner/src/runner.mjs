@@ -24,6 +24,7 @@ import { overageOf, windowsOf } from './normalize.mjs';
 import { EXIT_UPDATED, UpdateRefused } from './update.mjs';
 import { sendWake } from './wake.mjs';
 import { AutoResume, CONTINUE_TEXT, SWITCH_TEXT } from './autoresume.mjs';
+import { saveToLibrary } from './library-save.mjs';
 
 /**
  * Feature flags this runner speaks beyond protocol v1 (sent in hello).
@@ -138,6 +139,8 @@ export class Runner {
    * @param {object} [o.code]       this checkout's commit (Updater.version()), for the hello
    * @param {(code:number) => void} [o.exit]   ends the process after an update; the supervisor restarts it
    * @param {string} [o.configPath]   the config file, for add_project (feature projects1)
+   * @param {{base: string, auth: string}} [o.casaHttp]   casa's https origin and this runner's bearer, for save_to_library
+   * @param {(node, args, signal) => Promise<{text:string}>} [o.saveToLibrary]   replaces the HTTPS save (tests)
    * @param {{update: (busy: boolean) => void}} [o.awake]   keeps the PC awake while a session works (src/awake.mjs; Windows only)
    */
   constructor(o) {
@@ -217,6 +220,10 @@ export class Runner {
       log: this.log,
       // A manager waiting for its limit to reset is not woken by its workers' news: it would only hit the limit again.
       limitWait: (sid) => this.resumer.get(sid)?.state === 'scheduled',
+      // save_to_library: over HTTPS to the host the link dials, with the link's own credential.
+      saveToLibrary: this.o.saveToLibrary ?? (this.o.casaHttp
+        ? (node, args, signal) => saveToLibrary({ ...this.o.casaHttp, sid: node.sid, cwd: node.cwd, args, signal })
+        : null),
       wakeDebounceMs: this.o.wakeDebounceMs,
       gateSettleMs: this.o.gateSettleMs,
       gateGraceMs: this.o.gateGraceMs,

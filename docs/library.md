@@ -2,7 +2,8 @@
 
 Files Devon keeps out of his projects for future reference: drawings, STEP /
 STL / CAD, images, PDFs, office documents. Saving is **deliberate**: a manager
-runs `scripts/casa-save`, or Devon asks a manager to. Nothing is collected
+or worker on any runner calls `mcp__casa__save_to_library` (or, on CT105,
+runs `scripts/casa-save`), or Devon asks a manager to. Nothing is collected
 automatically.
 
 **Devon's only**: admin-only, the same surface gate as Maintenance and Docs
@@ -32,6 +33,54 @@ scripts/casa-save <file> --project NAME [--title "Title"] [--note "why"] [--tag 
   port (`127.0.0.1:3200`, so Cloudflare's body limit does not apply) with
   Devon's unattended admin sign-in — the same vault key and lock
   `casa-api.sh` uses, no new credential. The key travels on stdin, never argv.
+
+## Saving from an agent (any runner)
+
+Every casa manager and worker, on ct105, workpc or homepc, has the MCP tool:
+
+```
+mcp__casa__save_to_library {
+  path: string,            // on the runner's machine; absolute or relative to the session's cwd
+  project?: string,        // Library project; default = the casa project's name
+  title?: string,          // default = the file name without its extension
+  note?: string, tags?: string[],
+  replaces?: string,       // an item id: save as its new revision
+  share_days?: 1 | 7 | 30  // also make an open /s/<token> link with that expiry
+}
+-> "Saved to Devon's Library as revision N of "Title" (project P): https://home.devswartz.com/#library/<id>"
+   [+ "The PREVIEW FAILED (...)"] [+ "Open share link (no sign-in, expires YYYY-MM-DD): https://home.devswartz.com/s/<token>"]
+```
+
+Any failure is the tool's error result, "Not saved to the Library: <reason>"
+(no such file, empty, too big, over a storage cap, unknown `replaces`, a part
+that failed, casa too old). Never a made-up link. Phone sessions do not have
+the tool; managers and workers started by casa do.
+
+**How it travels** (`runner/src/library-save.mjs` → `src/library-agent.ts`):
+like `show_user`, the runner reads the file on its own machine and sends it to
+casa with the runner's own credential (`Authorization: Bearer
+casarun1.<runner>.<secret>`, the one its link uses, checked by
+`authenticateRunner`). No vault key, no new secret. Unlike `show_user` it is
+not one frame on the link: it goes over HTTPS to the same host, in parts of up
+to 32 MB (Cloudflare refuses request bodies over 100 MB), each streamed to a
+temp file under `data/library/tmp/`, hashed on both sides; the finished file
+then streams through `Library.save`, so every cap there applies (and, where
+the build has them, the storage caps' `precheck` runs before a byte is sent).
+
+| | (runner bearer; anything else is a 404) |
+|---|---|
+| `POST /api/v1/library/agent/uploads` | `{sid, filename, size, project?, title?, note?, tags?, replaces?, share_days?}` → `201 {upload, part_bytes, limit_bytes}`; `403` unless `sid` is a team session (manager/worker/deploy) of this runner; `413` too big; `400` invalid; `404` unknown `replaces` |
+| `PUT /api/v1/library/agent/uploads/:id?offset=N` | one part, raw, in order → `{received}`; `409` out of order / broken; a broken upload must start again |
+| `POST /api/v1/library/agent/uploads/:id/finish` | `{sha256}` → `201`/`200 {item_id, rev_id, rev, title, project, created, link, preview, share}`; `409` incomplete or checksum mismatch |
+| `DELETE /api/v1/library/agent/uploads/:id` | drop an unfinished upload (they also expire after 15 min idle; at most 4 open per runner) |
+
+These four exact paths skip the cookie preHandler (`isAgentLibraryPath`, in
+`src/server.ts`) and authenticate the runner themselves; nothing on them
+reads the Library. `saved_by` is written by casa from its own session row,
+e.g. `worker 95711655 · Casa@ct105` or `manager 3e1704af · Casa@ct105`, and
+share links made this way carry the same `created_by`. Saves and refusals are
+audited as `runner:<id>`. Tests: `test/library-agent.test.mjs` (including the
+real runner client end to end over HTTP), `runner/test/library-save.test.mjs`.
 
 ## Storage (CT117)
 

@@ -33,6 +33,7 @@ import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { writeFile, rename, mkdir } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
+import { SAVE_DESCRIPTION, saveShape } from './library-save.mjs';
 
 export const TEAM_DEFAULTS = Object.freeze({
   maxDepth: 2,
@@ -216,6 +217,7 @@ export function managerPrompt(n, o) {
     sub
       ? 'When your part is merged into your branch and verified, call mcp__casa__report once (status, summary, what changed), then stop.'
       : 'list_workers shows your own context ("self"): compact_self past ~150K tokens; rotate_self (Hand off) at a phase end.',
+    o.saveToLibrary ? 'To keep a file for Devon (drawing, CAD, image, PDF, document), save it with mcp__casa__save_to_library and give him the link it returns.' : '',
     sub ? '"[team]" messages come from casa, not Devon.' : '"[team]" messages come from casa, "[From the … manager" ones from another manager (answer with message_project); not Devon.',
     sub ? '' : 'Devon reads on a phone: keep replies short.',
   ].filter(Boolean).join(' ');
@@ -232,6 +234,7 @@ export function workerPrompt(n, o) {
     'Send progress or status with mcp__casa__update_manager (no answer comes). Ask your manager (AskUserQuestion or mcp__casa__ask_manager) only what you cannot continue without: it blocks you until answered.',
     'When finished or stuck, call mcp__casa__report once (status done|blocked|failed, summary, files changed, tests and results, anything your manager must know), then stop.',
     `Budget: about ${n.budget.minutes} minutes and ${Math.round(n.budget.units / 1000)}K usage units; past either you are stopped.`,
+    o.saveToLibrary ? 'To keep a file in Devon\'s Library (casa Lab -> Library), use mcp__casa__save_to_library; put the link it returns in your report.' : '',
     o.machine ? `Machine: ${o.machine}.` : '',
   ].filter(Boolean).join(' ');
 }
@@ -255,6 +258,7 @@ export class Team {
    * @param {string} o.machine
    * @param {() => number} [o.now]
    * @param {(m:string) => void} [o.log]
+   * @param {(node, args, signal) => Promise<{text:string}>} [o.saveToLibrary]   save_to_library (src/library-save.mjs); absent = no such tool
    */
   constructor(o) {
     this.o = o;
@@ -421,6 +425,7 @@ export class Team {
     const tools = [];
     if (isMgr) tools.push(...this.managerTools(n));
     if (n.parent) tools.push(...this.workerTools(n));
+    if (this.o.saveToLibrary) tools.push(this.libraryTool(n));
     return {
       tools,
       allowedTools: tools.map((t) => `mcp__casa__${t.name}`),
@@ -1247,6 +1252,17 @@ export class Team {
   projectResult(f) {
     const done = this.xpWait.get(String(f?.id ?? ''));
     if (done) { this.xpWait.delete(String(f.id)); done(f); }
+  }
+
+  /** save_to_library (src/library-save.mjs): every manager and worker, on any runner. */
+  libraryTool(n) {
+    const { sdk, z } = this.o;
+    return sdk.tool('save_to_library', SAVE_DESCRIPTION, saveShape(z), async (args, extra) => {
+      try {
+        const r = await this.o.saveToLibrary(n, args ?? {}, extra?.signal);
+        return { content: [{ type: 'text', text: r.text }] };
+      } catch (e) { return err(`Not saved to the Library: ${String(e?.message ?? e)}`); }
+    });
   }
 
   workerTools(n) {

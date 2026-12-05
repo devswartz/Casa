@@ -451,7 +451,7 @@ git in `src/worktree.mjs`).
   DIRECT parent as a `[team]` message and is answered with `message_worker`.
   It never enters the phone's approval table, and casa's `answer`, `send`,
   `mode`, `model`, `interrupt` and `close` refuse worker sessions. Workers get
-  `report` and `ask_manager` tools.
+  `report`, `ask_manager`, `update_manager` and `save_to_library` tools.
 - **Isolation:** each worker in a git project gets a worktree and branch
   `casa/<id>-<slug>` under `worktreeRoot`. That defaults to `worktrees/`
   beside this config file, never inside a project; if it sits inside a
@@ -471,6 +471,35 @@ git in `src/worktree.mjs`).
   budget means stopped, and the manager is told.
 - **State** persists in `team-state.json` beside the config. After a restart,
   in-flight workers are `lost`, with their branches kept.
+- **Library:** every manager and worker (top, sub-manager, worker, deploy)
+  also gets `save_to_library` (`src/library-save.mjs`), on any runner. Phone
+  sessions do not. See "Saving to the Library" below.
+
+## Saving to the Library (`save_to_library`)
+
+`mcp__casa__save_to_library {path, project?, title?, note?, tags?, replaces?, share_days?}`
+keeps a file from THIS machine in Devon's Library (casa `docs/library.md`).
+It returns the casa link (`https://home.devswartz.com/#library/<id>`) and,
+with `share_days` 1, 7 or 30, an open `/s/<token>` link. `project` defaults
+to the casa project's name; `replaces` is an item id (new revision of it).
+
+- **Transport:** HTTPS to the host in `casa` (the link's own URL, `wss` read as
+  `https`), with the link's own `Authorization: Bearer casarun1.<runner>.<secret>`.
+  No new credential, nothing to configure. The file goes in parts (casa says
+  how big, 32 MB: under Cloudflare's 100 MB request limit), each streamed from
+  disk and hashed on the way; the whole file is never in memory. casa checks
+  the SHA-256 at the end, then files it through the normal Library store
+  (every Library cap applies).
+- **Who:** casa accepts it only for a team session (manager/worker/deploy) that
+  belongs to the calling runner, and writes `saved_by` itself, e.g.
+  `worker 95711655 · Casa@ct105`. Viewing stays Devon's only.
+- **Failures are the tool's error result, with the reason:** no such file, not
+  a file, empty, `share_days` not 1/7/30, casa's refusal (too big, over the
+  storage cap, unknown `replaces`, not a team session), a part that failed
+  (the upload is dropped), "casa does not offer agent saves" (casa older than
+  this runner, or an unknown runner). A finish that times out says the file
+  may or may not be saved: check the Library before saving again.
+- `scripts/casa-save` on CT105 still works (vault key over ssh) as the fallback.
 
 ## Several accounts (feature `accounts1`)
 
@@ -643,6 +672,6 @@ from the repo root.
 `src/safety.mjs` (the guards), `src/session.mjs` (one SDK session),
 `src/normalize.mjs` (SDK message to casa event), `src/runner.mjs` (requests),
 `src/link.mjs` (the socket), `src/external.mjs` (sessions not started here),
-`src/config.mjs`, `src/main.mjs`, `src/team.mjs` (teams), `src/worktree.mjs` (their git). In-process MCP tools (`show_user` today) are
-built in `RunnerSession.options()`. The usage scanner is `src/scanner.mjs`; agent-to-agent
+`src/config.mjs`, `src/main.mjs`, `src/team.mjs` (teams), `src/worktree.mjs` (their git). In-process MCP tools: `show_user` is
+built in `RunnerSession.options()`, the team tools in `src/team.mjs`, `save_to_library`'s upload in `src/library-save.mjs`. The usage scanner is `src/scanner.mjs`; agent-to-agent
 tools belong in modules of their own beside these.

@@ -19,6 +19,8 @@
 # and printing the JSON reply (tests do). Non-zero exit and the server's reason
 # on failure, never a made-up link.
 set -u
+# The CT105 fallback (Devon's vault key, ssh to CT117). Managers and workers on any
+# runner use the mcp__casa__save_to_library tool instead (docs/library.md).
 API=${CASA_API:-/home/agent/casa-work-jobs/casa-api.sh}
 file=""; project=""; title=""; note=""; replaces=""; by="${CASA_SAVE_BY:-}"; share=""; tags=()
 while [ $# -gt 0 ]; do

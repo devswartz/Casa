@@ -15,7 +15,8 @@ import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { forbiddenInParent, parseTokenFile } from './safety.mjs';
 import { loadConfig, readSecret } from './config.mjs';
-import { Link } from './link.mjs';
+import { Link, authHeader } from './link.mjs';
+import { httpBase } from './library-save.mjs';
 import { Runner } from './runner.mjs';
 import { Scanner, ScanPublisher } from './scanner.mjs';
 import { Updater, makeRun, updateEnv } from './update.mjs';
@@ -103,6 +104,8 @@ const awake = keepAwakeFor(process.platform);
 runner = new Runner({
   config, sdk, z, link, readToken, parentEnv: process.env, sdkVersion, onSession: (sid) => scanner?.noteCasa(sid),
   updater, code, exit: (c) => stop(c), awake, configPath,
+  // save_to_library uploads to the host the link dials, with the link's credential (src/library-save.mjs).
+  casaHttp: { base: httpBase(config.casa), auth: authHeader(config.runner, secret) },
 });
 const publisher = scanner ? new ScanPublisher({
   scanner, link, account: config.legacyAccount, intervalMs: config.scanIntervalSec * 1000,
