@@ -472,8 +472,29 @@ git in `src/worktree.mjs`).
 - **State** persists in `team-state.json` beside the config. After a restart,
   in-flight workers are `lost`, with their branches kept.
 - **Library:** every manager and worker (top, sub-manager, worker, deploy)
-  also gets `save_to_library` (`src/library-save.mjs`), on any runner. Phone
-  sessions do not. See "Saving to the Library" below.
+  also gets `save_to_library` (`src/library-save.mjs`), on any runner, plus
+  `library_list`, `library_get`, `library_delete`, `library_share`,
+  `library_revoke_share`. Phone sessions do not. See "Saving to the Library"
+  and "Viewing and deleting" below.
+
+## Viewing and deleting (`library_*`)
+
+Same HTTPS channel and runner bearer as `save_to_library`; casa accepts them
+only for a team session of the calling runner (casa `docs/library.md`,
+"Managing the Library from an agent").
+
+| Tool | Does |
+|---|---|
+| `mcp__casa__library_list {project?, query?, type?}` | items (id, title, project, note, tags, type, revisions, size, saved_by, saved_at, shared) + usage vs the cap |
+| `mcp__casa__library_get {id, rev?, download_to?, overwrite?}` | metadata, revisions, casa link, share links (an active link's URL is shown); `download_to` copies that revision to a path on THIS machine |
+| `mcp__casa__library_delete {id, rev?}` | deletes one item (or one revision) by exact id; says what went and the space freed; audited at casa |
+| `mcp__casa__library_share {id, days, rev?}` / `library_revoke_share {token}` | open link (1/7/30 days) / revoke it |
+
+`download_to` streams to a temp file beside the target, checks casa's SHA-256,
+and refuses to replace an existing file unless `overwrite:true`; it writes only
+that one file. No bulk or wildcard delete exists. Failures are the tool's error
+result with casa's reason ("casa does not offer agent …" = casa older than the
+runner).
 
 ## Saving to the Library (`save_to_library`)
 

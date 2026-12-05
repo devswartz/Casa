@@ -33,7 +33,10 @@ import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { writeFile, rename, mkdir } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { SAVE_DESCRIPTION, saveShape } from './library-save.mjs';
+import {
+  SAVE_DESCRIPTION, saveShape, LIST_DESCRIPTION, GET_DESCRIPTION, DELETE_DESCRIPTION, SHARE_DESCRIPTION, REVOKE_DESCRIPTION,
+  listShape, getShape, deleteShape, shareShape, revokeShape,
+} from './library-save.mjs';
 
 export const TEAM_DEFAULTS = Object.freeze({
   maxDepth: 2,
@@ -218,6 +221,7 @@ export function managerPrompt(n, o) {
       ? 'When your part is merged into your branch and verified, call mcp__casa__report once (status, summary, what changed), then stop.'
       : 'list_workers shows your own context ("self"): compact_self past ~150K tokens; rotate_self (Hand off) at a phase end.',
     o.saveToLibrary ? 'To keep a file for Devon (drawing, CAD, image, PDF, document), save it with mcp__casa__save_to_library and give him the link it returns.' : '',
+    o.libraryOps ? 'To look at or remove what is kept: mcp__casa__library_list, library_get (download_to reads a file on this machine) and library_delete (exact id; only what Devon asked to remove).' : '',
     sub ? '"[team]" messages come from casa, not Devon.' : '"[team]" messages come from casa, "[From the … manager" ones from another manager (answer with message_project); not Devon.',
     sub ? '' : 'Devon reads on a phone: keep replies short.',
   ].filter(Boolean).join(' ');
@@ -235,6 +239,7 @@ export function workerPrompt(n, o) {
     'When finished or stuck, call mcp__casa__report once (status done|blocked|failed, summary, files changed, tests and results, anything your manager must know), then stop.',
     `Budget: about ${n.budget.minutes} minutes and ${Math.round(n.budget.units / 1000)}K usage units; past either you are stopped.`,
     o.saveToLibrary ? 'To keep a file in Devon\'s Library (casa Lab -> Library), use mcp__casa__save_to_library; put the link it returns in your report.' : '',
+    o.libraryOps ? 'mcp__casa__library_list / library_get / library_delete view and remove Library items (delete only what your task names).' : '',
     o.machine ? `Machine: ${o.machine}.` : '',
   ].filter(Boolean).join(' ');
 }
@@ -259,6 +264,7 @@ export class Team {
    * @param {() => number} [o.now]
    * @param {(m:string) => void} [o.log]
    * @param {(node, args, signal) => Promise<{text:string}>} [o.saveToLibrary]   save_to_library (src/library-save.mjs); absent = no such tool
+   * @param {{list,get,delete,share,revoke: (node, args, signal) => Promise<{text:string}>}} [o.libraryOps]   library_list/get/delete/share/revoke_share; absent = none of them
    */
   constructor(o) {
     this.o = o;
@@ -426,6 +432,7 @@ export class Team {
     if (isMgr) tools.push(...this.managerTools(n));
     if (n.parent) tools.push(...this.workerTools(n));
     if (this.o.saveToLibrary) tools.push(this.libraryTool(n));
+    if (this.o.libraryOps) tools.push(...this.libraryOpTools(n));
     return {
       tools,
       allowedTools: tools.map((t) => `mcp__casa__${t.name}`),
@@ -1263,6 +1270,25 @@ export class Team {
         return { content: [{ type: 'text', text: r.text }] };
       } catch (e) { return err(`Not saved to the Library: ${String(e?.message ?? e)}`); }
     });
+  }
+
+  /** library_list / library_get / library_delete / library_share / library_revoke_share (src/library-save.mjs), same channel and auth as save_to_library. */
+  libraryOpTools(n) {
+    const { sdk, z } = this.o;
+    const ops = this.o.libraryOps;
+    const mk = (name, op, desc, shape, failed) => sdk.tool(name, desc, shape(z), async (args, extra) => {
+      try {
+        const r = await ops[op](n, args ?? {}, extra?.signal);
+        return { content: [{ type: 'text', text: r.text }] };
+      } catch (e) { return err(`${failed}: ${String(e?.message ?? e)}`); }
+    });
+    return [
+      mk('library_list', 'list', LIST_DESCRIPTION, listShape, 'Could not list the Library'),
+      mk('library_get', 'get', GET_DESCRIPTION, getShape, 'Could not read the Library item'),
+      mk('library_delete', 'delete', DELETE_DESCRIPTION, deleteShape, 'NOT deleted'),
+      mk('library_share', 'share', SHARE_DESCRIPTION, shareShape, 'No share link made'),
+      mk('library_revoke_share', 'revoke', REVOKE_DESCRIPTION, revokeShape, 'Share link NOT revoked'),
+    ];
   }
 
   workerTools(n) {

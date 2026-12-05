@@ -150,3 +150,54 @@ test('team: every manager and worker gets save_to_library (and a prompt line) wh
   assert.ok(!x.allowedTools.includes('mcp__casa__save_to_library'));
   assert.doesNotMatch(x.systemAppend, /save_to_library/);
 });
+
+test('team: library_list/get/delete/share/revoke_share on every manager and worker when the runner can; errors carry the reason; none otherwise', async () => {
+  const calls = [];
+  const op = (name) => async (n, args) => {
+    calls.push([name, n.sid, args]);
+    if (args.id === 'bad') throw new Error('no such item (HTTP 404)');
+    return { text: `${name} ok` };
+  };
+  const libraryOps = { list: op('list'), get: op('get'), delete: op('delete'), share: op('share'), revoke: op('revoke') };
+  const mk = (ops) => new Team({ sdk: fakeSdk(), z: fakeZ, wt: {}, launch: () => {}, live: () => null, sendDurable: () => {}, emit: () => {}, casaFeatures: () => ['team1'], machine: 'HomeLab', saveToLibrary: async () => ({ text: 's' }), libraryOps: ops });
+  const team = mk(libraryOps);
+  const mgr = { sid: 'mgr00000', role: 'manager', project: 'Casa', cwd: '/p', depth: 0, parent: null, usage: {}, models: {} };
+  const wkr = { sid: 'wkr00000', role: 'worker', project: 'Casa', cwd: '/p/w', parent: 'mgr00000', depth: 1, scope: ['docs'], budget: { minutes: 30, units: 100000 }, branch: 'b', usage: {} };
+  team.nodes.set(mgr.sid, mgr); team.nodes.set(wkr.sid, wkr);
+  for (const n of [mgr, wkr]) {
+    const x = team.extrasFor(n.sid);
+    for (const t of ['library_list', 'library_get', 'library_delete', 'library_share', 'library_revoke_share']) assert.ok(x.allowedTools.includes(`mcp__casa__${t}`), `${n.role} has ${t}`);
+    assert.match(x.systemAppend, /library_delete/);
+    const tool = (name) => x.tools.find((t) => t.name === name);
+    assert.equal((await tool('library_list').handler({})).content[0].text, 'list ok');
+    assert.equal((await tool('library_get').handler({ id: 'a' })).content[0].text, 'get ok');
+    const del = await tool('library_delete').handler({ id: 'bad' });
+    assert.equal(del.isError, true);
+    assert.equal(del.content[0].text, 'NOT deleted: no such item (HTTP 404)');
+    assert.equal((await tool('library_revoke_share').handler({ token: 't' })).content[0].text, 'revoke ok');
+  }
+  assert.deepEqual(calls.filter((c) => c[0] === 'delete').map((c) => c[1]), ['mgr00000', 'wkr00000'], 'each call carries the calling session');
+  const plain = mk(null);
+  plain.nodes.set(wkr.sid, wkr);
+  const x = plain.extrasFor(wkr.sid);
+  assert.ok(!x.allowedTools.some((t) => t.includes('library_')));
+  assert.doesNotMatch(x.systemAppend, /library_delete/);
+});
+
+test('library clients refuse locally before sending: download_to must be a file path; empty ids; bad days', async () => {
+  const sent = [];
+  const call = async (...a) => { sent.push(a); return { status: 200, body: {} }; };
+  const o = { base: 'http://x', auth: AUTH, sid: 's', cwd: '/tmp', call };
+  const L = await import('../src/library-save.mjs');
+  await assert.rejects(L.libraryGet({ ...o, args: { id: '' } }), /id is required/);
+  await assert.rejects(L.libraryGet({ ...o, args: { id: 'a'.repeat(16), download_to: 'dir/' } }), /file path/);
+  await assert.rejects(L.libraryDelete({ ...o, args: {} }), /id is required/);
+  await assert.rejects(L.libraryShare({ ...o, args: { id: 'a', days: 5 } }), /days must be 1, 7 or 30/);
+  await assert.rejects(L.libraryRevoke({ ...o, args: {} }), /token is required/);
+  assert.equal(sent.length, 0);
+  assert.equal(L.downloadTarget('/work', 'a/b.txt'), '/work/a/b.txt');
+  assert.equal(L.downloadTarget('/work', '/abs/b.txt'), '/abs/b.txt');
+  // casa answering 404 with no reason = an old casa, said so.
+  const old = async () => ({ status: 404, body: { error: 'not_found' } });
+  await assert.rejects(L.libraryDelete({ ...o, call: old, args: { id: 'a'.repeat(16) } }), /casa does not offer agent deleting/);
+});

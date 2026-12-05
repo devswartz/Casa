@@ -82,6 +82,78 @@ share links made this way carry the same `created_by`. Saves and refusals are
 audited as `runner:<id>`. Tests: `test/library-agent.test.mjs` (including the
 real runner client end to end over HTTP), `runner/test/library-save.test.mjs`.
 
+## Managing the Library from an agent (view, download, delete, share)
+
+Devon's decision: managers and workers can also LOOK at and REMOVE Library
+items, not only add. Same channel and credential as saving (the runner's own
+bearer, checked by `authenticateRunner`; only a team session of that runner;
+no new secret), same tool family on every manager and worker on any runner:
+
+```
+mcp__casa__library_list  {project?, query?, type?}
+   -> per item: id, title, project, note, tags, type, filename, revisions, size, saved_by, saved_at, shared (+ count), link;
+      then "Library usage: X of 4 GB (N%)". project = exact (any case); query = words that must ALL appear in
+      title/project/note/tags/file name; type = drawing|cad|image|pdf|other or an extension (step). Newest first, at most 200 (says so).
+mcp__casa__library_get   {id, rev?, download_to?, overwrite?}
+   -> metadata, every revision (number, id, file, size, note, saver), the casa link, and the share links.
+mcp__casa__library_delete {id, rev?}
+   -> "Deleted item "T" (project P, N revision(s), size). Space freed: X." + the usage line
+mcp__casa__library_share {id, days: 1|7|30, rev?}   -> open link          (optional extra)
+mcp__casa__library_revoke_share {token}             -> revoked            (optional extra)
+```
+
+Failures are the tool's error result with casa's reason ("NOT deleted: no such
+item (HTTP 404)", "Could not read the Library item: …"); never a guess.
+
+**Share tokens are shown.** `library_get` prints an ACTIVE share link's full open
+URL (revoked and expired ones are listed without a URL). Managers act for
+Devon and the link already exists for anyone who holds it, so hiding it would
+only force a second, riskier share; but it is a bearer secret: do not paste it
+anywhere public.
+
+**download_to** (so a manager can read a file's contents): the runner streams the
+chosen revision (`rev` = number or id, default the latest) from casa to a temp
+file beside the target, verifies casa's SHA-256, then puts it in place.
+- It refuses if the target exists unless `overwrite:true`; if the path is a
+  directory or ends in `/`, it refuses (give the file name too).
+- It writes exactly one file at that path. Missing parent directories are
+  created (only the target's own parent chain); nothing else is touched, and a
+  symlink at the target is replaced, never written through. A failed or
+  mismatched download leaves nothing behind.
+- Relative paths resolve against the session's working directory.
+
+**Delete safety.**
+- The exact 16-hex item id only: titles, prefixes, `*`, a project or query, or
+  a list of ids are refused (400) before anything is touched. One call removes
+  one item, or one revision with `rev`; there is no bulk or wildcard delete.
+- Unknown id or revision is a 404 naming the revisions that exist; a second
+  delete of the same id is a 404.
+- Deleting an item (or a revision) kills the open share links that pointed at
+  it (same as the web UI); the reply says how many were active. Files no other
+  revision uses are removed from disk; "freed" is the drop in the Library's
+  used bytes.
+- **Audit**: every delete is logged as `DELETE /api/v1/library/agent` by
+  `runner:<id>` with `{id, title, project, deleted: item|revision, revisions,
+  files, size, freed_bytes, shares_revoked, by, runner, sid}` where `by` is
+  casa's own `worker 95711655 · Casa@ct105`. List / get / file / share / revoke
+  are audited too (no file contents).
+- The web UI stays Devon-only; these routes sit beside the save routes and
+  skip the cookie preHandler by exact method+path (`isAgentLibraryPath`).
+
+| (runner bearer; anything else is a 404; 403 unless `sid` is a team session of this runner) | |
+|---|---|
+| `POST /api/v1/library/agent/list` | `{sid, project?, query?, type?}` → `{items, found, shown, total_items, truncated, usage}` |
+| `POST /api/v1/library/agent/get` | `{sid, id}` → item + `revs` + `shares` (`active`, and `url` only while active) |
+| `POST /api/v1/library/agent/file` | `{sid, id, rev?}` → the bytes (`x-sha256`, `x-rev`, `x-filename`) |
+| `POST /api/v1/library/agent/delete` | `{sid, id, rev?}` → `{deleted, title, project, revisions, size, freed_bytes, shares_revoked, by, usage}` |
+| `POST /api/v1/library/agent/share` | `{sid, id, rev?, days?}` → `201 {token, url, expires_at, …}` |
+| `POST /api/v1/library/agent/revoke` | `{sid, token}` → the link with `active:false` |
+
+Code: `src/library-agent.ts`, `runner/src/library-save.mjs`
+(`libraryList/Get/Delete/Share/Revoke`), `runner/src/team.mjs`
+(`libraryOpTools`). Tests: `test/library-agent-manage.test.mjs`,
+`runner/test/library-save.test.mjs`.
+
 ## Storage (CT117)
 
 ```
@@ -282,5 +354,5 @@ saver; never file contents).
 `web/assets/library-view.js` (Lab page), `library-viewer.js` (viewers +
 list helpers, shared), `library-share.js` (share page), `library.css`,
 `web/assets/vendor/three-viewer.js`, `scripts/casa-save`,
-`test/library.test.mjs`, `test/dxf-svg.test.mjs`, `tools/library-render/`
-(screenshots and sample files).
+`test/library.test.mjs`, `test/library-agent.test.mjs`, `test/library-agent-manage.test.mjs`,
+`test/dxf-svg.test.mjs`, `tools/library-render/` (screenshots and sample files).

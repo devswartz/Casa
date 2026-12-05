@@ -21,6 +21,15 @@
  *                                                   -> 201/200 {item_id, rev_id, rev, title, project, created, link, preview, share?}
  *   DELETE /api/v1/library/agent/uploads/:id         drop an unfinished upload
  *
+ * Viewing and deleting (docs/library.md "Managing the Library from an agent"),
+ * same bearer, same team-session rule, all POST with {sid, ...}:
+ *   POST /api/v1/library/agent/list    {sid, project?, query?, type?}   -> {items, usage, ...}
+ *   POST /api/v1/library/agent/get     {sid, id}                        -> item, revs, shares (url while active)
+ *   POST /api/v1/library/agent/file    {sid, id, rev?}                  -> the revision's bytes (x-sha256 header)
+ *   POST /api/v1/library/agent/delete  {sid, id, rev?}                  -> what went and the bytes freed
+ *   POST /api/v1/library/agent/share   {sid, id, rev?, days?}           -> {token, url, expires_at}
+ *   POST /api/v1/library/agent/revoke  {sid, token}                     -> the revoked link
+ *
  * Why parts: the runner reaches casa through Cloudflare, whose request body
  * limit (100 MB) is below the Library's per-file cap. Each part streams to a
  * temp file (never buffered whole); the finished file streams into
@@ -29,11 +38,11 @@
  */
 import { createHash, randomBytes, type Hash } from 'node:crypto';
 import { createReadStream, createWriteStream } from 'node:fs';
-import { unlink } from 'node:fs/promises';
+import { stat, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { Audit } from './audit.js';
-import { Library, LibraryError, LIMITS, EXPIRY_DAYS, normTags } from './library.js';
+import { Library, LibraryError, LIMITS, EXPIRY_DAYS, normTags, type Item, type Rev, type Share } from './library.js';
 
 export const AGENT_PREFIX = '/api/v1/library/agent/uploads';
 /** One part: well under Cloudflare's 100 MB request limit. */
@@ -42,10 +51,16 @@ export const UPLOAD_IDLE_MS = 15 * 60_000;
 export const MAX_OPEN_PER_RUNNER = 4;
 const ID_RE = /^[0-9a-f]{32}$/;
 const PATH_RE = /^\/api\/v1\/library\/agent\/uploads(?:\/[0-9a-f]{32}(?:\/finish)?)?$/;
+export const AGENT_BASE = '/api/v1/library/agent';
+export const AGENT_ACTIONS = ['list', 'get', 'file', 'delete', 'share', 'revoke'] as const;
+const ACTION_PATHS = new Set<string>(AGENT_ACTIONS.map((a) => `${AGENT_BASE}/${a}`));
+/** A list reply is cut here (newest first) and says so. */
+export const LIST_MAX = 200;
 
 /** For the session preHandler: these exact routes carry their own credential (the runner's bearer). */
 export function isAgentLibraryPath(method: string, url: string): boolean {
   const p = url.split('?')[0]!;
+  if (ACTION_PATHS.has(p)) return method === 'POST';
   if (!PATH_RE.test(p)) return false;
   if (p === AGENT_PREFIX) return method === 'POST';
   if (p.endsWith('/finish')) return method === 'POST';
@@ -105,6 +120,19 @@ export function registerLibraryAgentRoutes(app: FastifyInstance, d: LibraryAgent
       throw e;
     }
   };
+  /** The calling session must be a team session (manager/worker/deploy) of THIS runner, else 403 and an audited denial. */
+  const teamSession = (runner: string, sid: string, what: string): AgentSession => {
+    const s = sid ? d.session(sid) : null;
+    if (!s || s.runner !== runner) {
+      audit(runner, 'POST /api/v1/library/agent', { sid: sid.slice(0, 8) }, 'deny', 'not a session of this runner');
+      throw fail(403, 'not_allowed', `only a casa session on this runner may ${what} the Library`);
+    }
+    if (!s.role) {
+      audit(runner, 'POST /api/v1/library/agent', { sid: sid.slice(0, 8) }, 'deny', 'not a team session');
+      throw fail(403, 'not_allowed', `only managers and workers started by casa may ${what} the Library`);
+    }
+    return s;
+  };
   const mine = (runner: string, req: FastifyRequest): Upload => {
     const id = (req.params as { id: string }).id;
     const u = ID_RE.test(id) ? uploads.get(id) : undefined;
@@ -115,15 +143,7 @@ export function registerLibraryAgentRoutes(app: FastifyInstance, d: LibraryAgent
   app.post(AGENT_PREFIX, route(async (runner, req, reply) => {
     const b = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
     const sid = typeof b.sid === 'string' ? b.sid : '';
-    const s = sid ? d.session(sid) : null;
-    if (!s || s.runner !== runner) {
-      audit(runner, 'POST /api/v1/library/agent', { sid: sid.slice(0, 8) }, 'deny', 'not a session of this runner');
-      throw fail(403, 'not_allowed', 'only a casa session on this runner may save to the Library');
-    }
-    if (!s.role) {
-      audit(runner, 'POST /api/v1/library/agent', { sid: sid.slice(0, 8) }, 'deny', 'not a team session');
-      throw fail(403, 'not_allowed', 'only managers and workers started by casa may save to the Library');
-    }
+    const s = teamSession(runner, sid, 'save to');
     const size = Number(b.size);
     if (!Number.isSafeInteger(size) || size < 0) throw fail(400, 'invalid', 'size must be the file\'s size in bytes');
     if (size === 0) throw fail(400, 'invalid', 'the file is empty');
@@ -231,6 +251,127 @@ export function registerLibraryAgentRoutes(app: FastifyInstance, d: LibraryAgent
     if (u.busy) throw fail(409, 'busy', 'a part is still being received');
     await drop(u);
     return { dropped: true };
+  }));
+
+  // ---- view, delete, share ----------------------------------------------
+  const body = (req: FastifyRequest) => (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+  const str = (b: Record<string, unknown>, k: string): string | undefined => {
+    const v = b[k];
+    if (v === undefined || v === null || v === '') return undefined;
+    if (typeof v !== 'string') throw fail(400, 'invalid', `${k} must be text`);
+    return v.trim();
+  };
+  /** The exact item id, nothing looser: no prefixes, no wildcards, no titles. */
+  const itemId = (b: Record<string, unknown>): string => {
+    const id = str(b, 'id');
+    if (!id) throw fail(400, 'invalid', 'id is required: the exact item id from library_list');
+    if (!/^[0-9a-f]{16}$/.test(id)) throw fail(400, 'invalid', `"${id.slice(0, 40)}" is not an item id (16 hex characters, as library_list shows); no titles, prefixes or wildcards`);
+    return id;
+  };
+  /** A revision named by its id or its number, resolved inside the item; unknown is a 404. */
+  const revOf = (id: string, b: Record<string, unknown>): Rev | null => {
+    const raw = b.rev === undefined || b.rev === null || b.rev === '' ? undefined : String(b.rev).trim();
+    if (raw === undefined) return null;
+    const revs = lib.detail(id).revs;
+    const hit = /^\d{1,6}$/.test(raw) ? revs.find((r) => r.n === Number(raw)) : revs.find((r) => r.id === raw);
+    if (!hit) throw fail(404, 'not_found', `item ${id} has no revision "${raw.slice(0, 40)}" (it has ${revs.map((r) => `${r.n}`).join(', ')})`);
+    return hit;
+  };
+  const isLive = (sh: Share) => sh.revoked_at === null && (sh.expires_at === null || sh.expires_at > now());
+  const shareOut = (sh: Share) => ({ ...sh, active: isLive(sh), ...(isLive(sh) ? { url: `${d.publicBase || ''}/s/${sh.token}` } : {}) });
+  const revOut = (r: Rev) => ({ id: r.id, rev: r.n, filename: r.filename, type: r.category, size: r.size, sha256: r.sha256, note: r.note, tags: r.tags, saved_at: r.saved_at, saved_by: r.saved_by, preview: r.derived?.status ?? null });
+  const itemOut = (it: Item) => ({
+    id: it.id, title: it.title, project: it.project, note: it.head.note, tags: it.head.tags, type: it.head.category, filename: it.head.filename,
+    revisions: it.revisions, size: it.head.size, saved_by: it.head.saved_by, saved_at: it.head.saved_at, updated_at: it.updated_at, shared: it.shared > 0, active_shares: it.shared,
+    link: `${d.publicBase || ''}/#library/${it.id}`,
+  });
+  const actor = (runner: string, sid: string, s: AgentSession) => ({ by: savedByFor(s, sid), runner, sid: sid.slice(0, 8) });
+
+  app.post(`${AGENT_BASE}/list`, route(async (runner, req) => {
+    const b = body(req);
+    const sid = str(b, 'sid') ?? '';
+    teamSession(runner, sid, 'view');
+    const project = str(b, 'project')?.toLowerCase();
+    const type = str(b, 'type')?.toLowerCase().replace(/^\./, '');
+    const words = (str(b, 'query') ?? '').toLowerCase().split(/\s+/).filter(Boolean);
+    const all = lib.list();
+    const hay = (it: Item) => [it.title, it.project, it.head.note, it.head.filename, ...it.head.tags].join('\n').toLowerCase();
+    const hits = all.filter((it) => (!project || it.project.toLowerCase() === project)
+      && (!type || it.head.category === type || it.head.ext.replace(/^\./, '').toLowerCase() === type)
+      && words.every((w) => hay(it).includes(w)));
+    audit(runner, 'POST /api/v1/library/agent/list', { sid: sid.slice(0, 8), project: project ?? null, type: type ?? null, query: words.join(' ') || null, found: hits.length });
+    return { items: hits.slice(0, LIST_MAX).map(itemOut), found: hits.length, shown: Math.min(hits.length, LIST_MAX), total_items: all.length, truncated: hits.length > LIST_MAX, usage: await lib.usage() };
+  }));
+
+  app.post(`${AGENT_BASE}/get`, route(async (runner, req) => {
+    const b = body(req);
+    const sid = str(b, 'sid') ?? '';
+    teamSession(runner, sid, 'view');
+    const id = itemId(b);
+    const it = lib.detail(id);
+    audit(runner, 'POST /api/v1/library/agent/get', { sid: sid.slice(0, 8), id });
+    return { ...itemOut(it), revs: it.revs.map(revOut), shares: it.shares.map(shareOut) };
+  }));
+
+  app.post(`${AGENT_BASE}/file`, route(async (runner, req, reply) => {
+    const b = body(req);
+    const sid = str(b, 'sid') ?? '';
+    teamSession(runner, sid, 'read files from');
+    const id = itemId(b);
+    lib.detail(id);
+    const rev = revOf(id, b) ?? lib.pickRev(id);
+    const path = lib.blobPath(rev.sha256);
+    const st = await stat(path).catch(() => null);
+    if (!st || !st.isFile()) throw fail(404, 'not_found', 'the stored file is missing from the Library');
+    audit(runner, 'POST /api/v1/library/agent/file', { sid: sid.slice(0, 8), id, rev: rev.n, size: rev.size });
+    return reply.header('content-type', 'application/octet-stream').header('content-length', String(st.size)).header('x-sha256', rev.sha256)
+      .header('x-rev', String(rev.n)).header('x-filename', encodeURIComponent(rev.filename)).header('cache-control', 'no-store').send(createReadStream(path));
+  }));
+
+  app.post(`${AGENT_BASE}/delete`, route(async (runner, req) => {
+    const b = body(req);
+    const sid = str(b, 'sid') ?? '';
+    const s = teamSession(runner, sid, 'delete from');
+    for (const k of ['all', 'ids', 'project', 'query', 'title']) if (b[k] !== undefined) throw fail(400, 'invalid', `delete takes one exact id (and optionally one rev), not "${k}"`);
+    const id = itemId(b);
+    const it = lib.detail(id);
+    const rev = revOf(id, b);
+    const before = (await lib.usage()).used_bytes;
+    const gone = rev ? [rev] : it.revs;
+    const out = await lib.remove(id, rev?.id);
+    const usage = await lib.usage();
+    const what = {
+      id, title: it.title, project: it.project, deleted: out.deleted, revisions: gone.map((r) => r.n), files: gone.map((r) => r.filename),
+      size: gone.reduce((n, r) => n + r.size, 0), freed_bytes: Math.max(0, before - usage.used_bytes),
+      shares_revoked: it.shares.filter((x) => isLive(x) && (!rev || x.rev_id === rev.id)).length, ...actor(runner, sid, s),
+    };
+    audit(runner, 'DELETE /api/v1/library/agent', what);
+    return { ...what, usage };
+  }));
+
+  app.post(`${AGENT_BASE}/share`, route(async (runner, req, reply) => {
+    const b = body(req);
+    const sid = str(b, 'sid') ?? '';
+    const s = teamSession(runner, sid, 'share from');
+    const id = itemId(b);
+    lib.detail(id);
+    const rev = revOf(id, b);
+    const days = b.days === undefined || b.days === null ? null : Number(b.days);
+    if (days !== null && !(EXPIRY_DAYS as readonly number[]).includes(days)) throw fail(400, 'invalid', `days must be one of ${EXPIRY_DAYS.join(', ')}`);
+    const sh = lib.share(id, { rev: rev?.id, days, by: savedByFor(s, sid) });
+    audit(runner, 'POST /api/v1/library/agent/share', { sid: sid.slice(0, 8), id, rev: rev?.n ?? 'latest', expires_at: sh.expires_at });
+    return reply.code(201).send(shareOut(sh));
+  }));
+
+  app.post(`${AGENT_BASE}/revoke`, route(async (runner, req) => {
+    const b = body(req);
+    const sid = str(b, 'sid') ?? '';
+    teamSession(runner, sid, 'revoke a share of');
+    const token = str(b, 'token') ?? '';
+    if (!Library.TOKEN_RE.test(token)) throw fail(400, 'invalid', 'token must be the exact share token (the last part of the /s/<token> link)');
+    const sh = lib.revoke(token);
+    audit(runner, 'POST /api/v1/library/agent/revoke', { sid: sid.slice(0, 8), id: sh.item_id, rev: sh.rev_id });
+    return shareOut(sh);
   }));
 
   return () => { clearInterval(timer); for (const u of uploads.values()) void drop(u); };

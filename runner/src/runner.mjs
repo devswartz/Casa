@@ -24,7 +24,7 @@ import { overageOf, windowsOf } from './normalize.mjs';
 import { EXIT_UPDATED, UpdateRefused } from './update.mjs';
 import { sendWake } from './wake.mjs';
 import { AutoResume, CONTINUE_TEXT, SWITCH_TEXT } from './autoresume.mjs';
-import { saveToLibrary } from './library-save.mjs';
+import { saveToLibrary, libraryList, libraryGet, libraryDelete, libraryShare, libraryRevoke } from './library-save.mjs';
 
 /**
  * Feature flags this runner speaks beyond protocol v1 (sent in hello).
@@ -224,6 +224,8 @@ export class Runner {
       saveToLibrary: this.o.saveToLibrary ?? (this.o.casaHttp
         ? (node, args, signal) => saveToLibrary({ ...this.o.casaHttp, sid: node.sid, cwd: node.cwd, args, signal })
         : null),
+      libraryOps: this.o.libraryOps ?? (this.o.casaHttp ? Object.fromEntries(Object.entries({ list: libraryList, get: libraryGet, delete: libraryDelete, share: libraryShare, revoke: libraryRevoke })
+        .map(([k, fn]) => [k, (node, args, signal) => fn({ ...this.o.casaHttp, sid: node.sid, cwd: node.cwd, args, signal })])) : null),
       wakeDebounceMs: this.o.wakeDebounceMs,
       gateSettleMs: this.o.gateSettleMs,
       gateGraceMs: this.o.gateGraceMs,
