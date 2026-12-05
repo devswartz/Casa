@@ -4,7 +4,7 @@
  * one revision's details from the page itself and shows the same viewer the
  * app does, plus Download (already in the HTML) and a Share button.
  */
-import { mountViewer } from './library-viewer.js?v=57';
+import { mountViewer } from './library-viewer.js?v=58';
 
 const main = document.getElementById('libshare');
 let cfg = null;

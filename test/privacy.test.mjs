@@ -30,9 +30,3 @@ test('location purpose strings do not claim "nothing leaves"', () => {
   assert.doesNotMatch(plist, /Nothing leaves/i);
   assert.match(plist, /live location/);
 });
-
-test('privacy page describes the opt-in Bluetooth OBD bridge accurately', () => {
-  assert.match(text, /Bluetooth only for its optional OBD bridge/);
-  assert.match(text, /only to the household's own server/);
-  assert.match(text, /does not use Bluetooth to work out where you are/);
-});

@@ -81,18 +81,6 @@ export const DEVICE_ROLE = 'device';
  *   POST /api/v1/live/tokens          register this phone's Live Activity
  *                                     tokens (push-to-start, per-activity).
  *   POST|DELETE /api/v1/live/omw      start / stop sharing MY OWN "on my way".
- *   GET  /api/v1/obd/phone            (WebSocket upgrade; 2026-12-05) be the
- *                                     PHONE end of the OBD bridge, and only
- *                                     when the credential's user is an ADMIN
- *                                     and CASA_OBD_SHIM_TOKEN is set. What a
- *                                     leaked credential gains: receive the
- *                                     read commands the CT105 shim sends and
- *                                     answer them with made-up data, or kick
- *                                     the real phone off. It cannot reach the
- *                                     truck: the adapter is on Devon's phone,
- *                                     whose own gate refuses writes unless
- *                                     Devon flips the in-app toggle. See
- *                                     docs/obd-bridge.md.
  *
  * Still refused: every door, every camera, every setting, the stream, /me.
  */
@@ -104,7 +92,6 @@ const ALLOWED: ReadonlyArray<Allowed> = [
   { method: 'POST', path: '/api/v1/live/tokens' },
   { method: 'POST', path: '/api/v1/live/omw' },
   { method: 'DELETE', path: '/api/v1/live/omw' },
-  { method: 'GET', path: '/api/v1/obd/phone' },
 ];
 
 /** The paths a device credential may reach, for the self-tests to count. */

@@ -8,9 +8,9 @@
  * policy check. Live frames are cache-busted with `&t=`, never `?t=`: the
  * signed path already has a query string, and `?t=` would break the signature.
  */
-import { svg } from './icons.js?v=57';
-import { detailHead, esc } from './parts.js?v=57';
-import { timelineHtml } from './timeline-view.js?v=57';
+import { svg } from './icons.js?v=58';
+import { detailHead, esc } from './parts.js?v=58';
+import { timelineHtml } from './timeline-view.js?v=58';
 
 /* Frigate tracks person, car, dog and cat; this house has no cat, so the
    filter was a pill that always came back empty. Frigate still TRACKS cats —

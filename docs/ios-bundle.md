@@ -111,8 +111,7 @@ Info.plist survived generation" key list.
 ## Build variants: with or without the widget extension (2026-12-05)
 
 The widget extension and the App Group need Devon's portal steps (next
-section). So that other features, such as the OBD bridge
-(`docs/obd-bridge.md`), can ship to TestFlight before those steps, the project
+section). So that other features can ship to TestFlight before those steps, the project
 has two variants. **The variant is chosen by ONE committed line in
 `ios/project.yml`:**
 

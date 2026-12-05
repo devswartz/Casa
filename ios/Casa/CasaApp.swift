@@ -70,7 +70,6 @@ struct CasaApp: App {
 private struct ShellLayout: View {
     @ObservedObject var router: Router
     @ObservedObject var composer: ComposerModel
-    @ObservedObject private var obd = ObdBridge.shared
 
     var body: some View {
         let open = composer.page.open
@@ -85,12 +84,6 @@ private struct ShellLayout: View {
         // Under the web view while it resizes for the bar: dark, never the system's white (WebShellView casaGround).
         .background(Color(casaGround).ignoresSafeArea())
         .animation(.easeOut(duration: 0.2), value: open)
-        // OBD write mode is never on quietly: a red bar over every screen
-        // until it expires or is tapped off (docs/obd-bridge.md).
-        .safeAreaInset(edge: .top, spacing: 0) {
-            if obd.writeMode.isOn { ObdWriteBanner(bridge: obd) }
-        }
-        .sheet(isPresented: $router.showObd) { ObdView() }
     }
 }
 
@@ -151,12 +144,9 @@ private struct CollectorProbe: View {
 /// right screen instead of a bare Safari tab.
 final class Router: ObservableObject {
     @Published var path: String = "/"
-    /// casa://obd opens the native OBD screen (ObdView) instead of a page.
-    @Published var showObd = false
 
     func handle(_ url: URL) {
         guard url.scheme == "casa" else { return }
-        if url.host == "obd" { showObd = true; return }
         var p = "/" + (url.host ?? "")
         if !url.path.isEmpty { p += url.path }
         if let q = url.query, !q.isEmpty { p += "?" + q }
@@ -192,11 +182,6 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         Self.applyTestHarnessIfAsked()
         #endif
         CollectorController.shared.start()
-        /* OBD bridge: recreate the BLE central only when iOS is restoring it
-           (bluetooth-central relaunch) or the bridge was left on. A phone
-           that never opened the OBD screen is never asked for Bluetooth. */
-        let restoringObd = (launchOptions?[.bluetoothCentrals] as? [String])?.contains(ObdBle.restoreId) ?? false
-        ObdBridge.shared.launch(restoring: restoringObd)
         /* The heartbeat's BG refresh handler must be registered before this
            method returns, or iOS never delivers the task (CollectorHeartbeat). */
         CollectorHeartbeat.register()

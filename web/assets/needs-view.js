@@ -19,7 +19,7 @@
  *   needsCount(overview)           the number
  *   tabBadgeHtml(n)                the Claude tab's badge markup ('' for 0)
  */
-import { esc } from './parts.js?v=57';
+import { esc } from './parts.js?v=58';
 
 const KIND = {
   question: ['Question', 'wait'], plan: ['Plan to approve', 'wait'], approval: ['Approval', 'wait'],

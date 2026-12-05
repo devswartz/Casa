@@ -32,22 +32,6 @@ For each: **Linked to the user: Yes. Used for tracking: No.**
 | Other Data → **Other Data Types** | Yes: battery level and charging, Low Power Mode, background refresh, location permission level, app version, geofence armed | App Functionality | `ios/Casa/CollectorHeartbeat.swift`, `src/phone-health.ts` |
 | Usage Data → **Product Interaction** | Yes: the household action log (who unlocked a door) | App Functionality | `src/audit.ts` |
 
-### Added 2026-12-05: the OBD bridge (Bluetooth)
-
-The app can relay an OBD-II adapter's text over Bluetooth LE to the household's
-server (`docs/obd-bridge.md`). Opt-in: nothing is sent unless Devon opens the OBD
-screen and turns the bridge on.
-
-| Apple category | Declare | Linked | Tracking | Purpose | Source in code |
-|---|---|---|---|---|---|
-| Other Data → **Other Data Types** (vehicle diagnostic data: OBD-II readings, trouble codes, VIN, adapter name/firmware) | Yes | **No** (Devon's call in the brief: the data describes the car, and the server keeps it only in a 200-line memory buffer plus the CT105 shim's log files) | No | App Functionality | `ios/Casa/ObdBle.swift`, `src/obd-bridge.ts`, `scripts/obd-shim.mjs` |
-
-Judgment call for Devon: the VIN identifies a vehicle he owns, and the phone side
-authenticates with his device credential. If Apple's reviewer reads that as
-linked, flip "Linked" to Yes; it does not change anything else on the form.
-Bluetooth itself is not a data type; the `NSBluetoothAlwaysUsageDescription`
-string in `ios/Casa/Info.plist` explains it to the user.
-
 Not collected: browsing history, search history, purchases, financial info,
 contacts, health records, sensitive info, advertising data, diagnostics (there is
 no crash or analytics SDK in the repo; Apple's own TestFlight/App Store crash
