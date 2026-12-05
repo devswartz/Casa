@@ -20,10 +20,12 @@ COPY Dockerfile ./
 # test/runner-update.test.mjs reads deploy.sh to assert it still hands this
 # build the CASA_COMMIT/CASA_HISTORY args, in the format src/build-info.ts
 # parses. Build stage only.
-COPY scripts/deploy.sh scripts/casa-doc ./scripts/
+COPY scripts/deploy.sh scripts/casa-doc scripts/obd-shim.mjs scripts/obd-pty.py ./scripts/
 # test/avatars.test.mjs imports the photo-avatar seed tool. Build stage only (the
 # runtime image mounts tools/ when it is run, see the tool header).
 COPY tools/seed-avatars.mjs ./tools/
+# test/obd-bridge.test.mjs drives the shim against the simulated adapter and phone.
+COPY tools/obd-sim ./tools/obd-sim
 # The icon self-test reads web/assets/icons.js and web/assets/places.js: the
 # server names a glyph, the browser owns the SVG and the hue, and nothing but
 # a test spanning both files can catch them drifting apart. Copied into the
