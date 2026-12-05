@@ -451,12 +451,15 @@ test('live routes: opt-in, tokens, on my way; the device credential reaches only
 
 // ------------------------------------------- the device credential bound ---
 
-test('the device allowlist: exactly the six entries, the reply route digits-only', () => {
+test('the device allowlist: exactly the seven entries (six routes + the OBD phone socket), the reply route digits-only', () => {
   const p = D.devicePrincipal({ id: '0123456789abcdef', user: 'devon', scope: D.DEVICE_SCOPE, name: null, apns_token: null, created: '', last_seen: null, expires: 0, revoked_at: null });
   assert.deepEqual(D.DEVICE_ALLOWED.map((a) => `${a.method} ${a.path}`), [
     'POST /api/v1/ingest/location', 'GET /api/v1/people/glance', 'POST /api/v1/messages/:id/reply',
     'POST /api/v1/live/tokens', 'POST /api/v1/live/omw', 'DELETE /api/v1/live/omw',
+    'GET /api/v1/obd/phone',
   ]);
+  assert.equal(D.denyScoped(p, 'GET', '/api/v1/obd/phone/'), true);
+  assert.equal(D.denyScoped(p, 'POST', '/api/v1/obd/phone'), true);
   for (const ok of ['/api/v1/messages/1/reply', '/api/v1/messages/123456/reply?x=1']) assert.equal(D.denyScoped(p, 'POST', ok), false, ok);
   for (const bad of ['/api/v1/messages/0/reply', '/api/v1/messages/01/reply', '/api/v1/messages/1/reply/', '/api/v1/messages/1/../../action',
     '/api/v1/messages/1%2F/reply', '/api/v1/messages/abc/reply', '/api/v1/messages/1', '/api/v1/messages/1/replyx', '/api/v1/messages//reply',

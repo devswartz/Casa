@@ -1220,8 +1220,8 @@ const shutdown = async () => {
   await haMqtt.stop();
   maint.stop();
   nudge.stop();
-  obd?.close();
   people.stop();
+  obd?.close();
   ha.stop();
   for (const c of clients) c.socket.close();
   await app.close();
