@@ -277,7 +277,12 @@ test('a device credential is refused EVERY route but its allowlist, counted', ()
   // Said as a count as well as a shape: the six that are open (each one a
   // route that exists), and all the rest shut.
   assert.equal(allowed.length, 6);
-  assert.equal(DEVICE_ALLOWED.length, 6);
+  // Seven entries: the six routes plus the OBD bridge's phone WebSocket
+  // (an upgrade, so in no route table; admin-only, checked in server.ts).
+  assert.equal(DEVICE_ALLOWED.length, 7);
+  assert.equal(denyScoped(p, 'GET', '/api/v1/obd/phone'), false);
+  assert.equal(denyScoped(p, 'GET', '/api/v1/obd/shim'), true);
+  assert.equal(denyScoped(p, 'GET', '/api/v1/obd/status'), true);
 
   // The WebSocket upgrade is not in a route table and is denied too.
   assert.equal(denyScoped(p, 'GET', '/api/v1/stream'), true);

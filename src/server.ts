@@ -15,7 +15,7 @@ import { Push } from './push.js';
 import { Chat } from './chat.js';
 import { People, loadPeople } from './people.js';
 import { HaMqttPublisher, haMqttConfigFromEnv, stableClientId } from './ha-mqtt.js';
-import { CRED_PREFIX, DeviceCreds, denyScoped, devicePrincipal } from './devicecreds.js';
+import { CRED_PREFIX, DeviceCreds, denyScoped, deviceMayReach, devicePrincipal } from './devicecreds.js';
 import { serveStatic } from './static.js';
 import { MapNudge, fanOut } from './nudge.js';
 import { PlaceAlerts, alertConfig } from './place-alerts.js';
@@ -47,6 +47,7 @@ import { registerSmartAlertRoutes } from './smart-alerts-routes.js';
 import { PetFind } from './pet-find.js';
 import { registerPetFindRoutes } from './pet-find-routes.js';
 import { heartbeat } from './heartbeat.js';
+import { ObdBridge, shimTokenFromEnv, shimTokenOk } from './obd-bridge.js';
 
 const policy = loadPolicy();
 const users = loadUsers();
@@ -1077,8 +1078,73 @@ async function claudeUpgrade(request: any, socket: any, head: any, url: string):
   socket.destroy();
 }
 
+// ---- OBD bridge (src/obd-bridge.ts, docs/obd-bridge.md) ------------------
+/*
+ * Off unless CASA_OBD_SHIM_TOKEN is set (>= 32 chars), and always off in the
+ * fixture/demo process. Off means every /api/v1/obd/* answers 404 and the
+ * sockets are refused, so the reason is logged once at start, not hidden.
+ */
+const obdToken = shimTokenFromEnv();
+const obd: ObdBridge | null = obdToken.token && !ha.isFixture
+  ? new ObdBridge({
+      log: (level, msg) => app.log[level](msg),
+      audit: (method, who, decision, reason) => audit.log({ user: who, role: who === 'obd-shim' ? 'obd-shim' : 'admin', source: 'system', method, decision, reason }),
+    })
+  : null;
+app.log.info(obd ? 'obd: bridge enabled' : `obd: bridge disabled (${ha.isFixture ? 'fixture process' : obdToken.reason})`);
+const obdWss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
+stopHeartbeats.push(heartbeat(obdWss));
+
+/** Admin users only: the session cookie, or this admin's own device credential. */
+function obdPhoneUser(request: any): string | null {
+  const sid = readCookie(request.headers.cookie, SID);
+  const row = sid ? sessions.get(sid) : null;
+  if (row) return row.role === 'admin' ? row.user : null;
+  const bearer = bearerFrom(request.headers as any);
+  if (!bearer.startsWith(CRED_PREFIX)) return null;
+  const cred = creds.resolve(bearer);
+  if (!cred || !deviceMayReach('GET', '/api/v1/obd/phone')) return null;
+  const role = users.find((u) => u.user === cred.user)?.role;
+  return role === 'admin' ? cred.user : null;
+}
+
+async function obdUpgrade(request: any, socket: any, head: any, url: string): Promise<void> {
+  const path = url.split('?')[0];
+  const refuse = (code: string) => { socket.write(`HTTP/1.1 ${code}\r\n\r\n`); socket.destroy(); };
+  if (!obd) return refuse('404 Not Found');
+  if (path === '/api/v1/obd/shim') {
+    if (!shimTokenOk(request.headers.authorization, obdToken.token!)) {
+      app.log.warn('obd: shim connection refused (bad or missing token)');
+      return refuse('401 Unauthorized');
+    }
+    obdWss.handleUpgrade(request, socket, head, (ws) => obd.attachShim(ws));
+    return;
+  }
+  if (path === '/api/v1/obd/phone') {
+    const who = obdPhoneUser(request);
+    if (!who) {
+      app.log.warn('obd: phone connection refused (no admin session or device credential)');
+      return refuse('404 Not Found');
+    }
+    obdWss.handleUpgrade(request, socket, head, (ws) => obd.attachPhone(ws, who));
+    return;
+  }
+  refuse('404 Not Found');
+}
+
+/** Status for the web Lab -> OBD page. Read-only: there is no way to set write mode here. */
+app.get('/api/v1/obd/status', async (req, reply) => {
+  const p = principalOf(req);
+  if (!obd || p.role !== 'admin') return notFound(reply);
+  return obd.status();
+});
+
 app.server.on('upgrade', async (request, socket, head) => {
   const url = request.url ?? '';
+  if (url.startsWith('/api/v1/obd/')) {
+    await obdUpgrade(request, socket, head, url);
+    return;
+  }
   if (url.startsWith('/api/v1/claude/')) {
     await claudeUpgrade(request, socket, head, url);
     return;
@@ -1149,6 +1215,7 @@ const shutdown = async () => {
   await haMqtt.stop();
   maint.stop();
   nudge.stop();
+  obd?.close();
   people.stop();
   ha.stop();
   for (const c of clients) c.socket.close();
