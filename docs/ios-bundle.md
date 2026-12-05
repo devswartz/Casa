@@ -181,8 +181,10 @@ Once Devon finishes the portal steps, keep (or flip back to)
 5. Cloud signing (`-allowProvisioningUpdates`) should mint the new extension's
    profile by itself once the App ID exists. If the archive fails at signing
    for `CasaWidgets`, the App ID or App Group is missing.
-6. The Apple certificate limit currently blocks builds. That has to be cleared
-   first, as for any build.
+6. The Apple certificate limit: CI mints one development certificate per run.
+   Run `/home/agent/casa-work-jobs/asc/cert-cleanup.mjs --apply` before each
+   TestFlight run. The why and the durable fix are in
+   `docs/ops/apple-portal-automation.md`, section "Certificate limit".
 
 ## TestFlight test plan (1.0.2)
 
