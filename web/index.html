@@ -11,28 +11,28 @@
 <link rel="manifest" href="/app.webmanifest">
 <link rel="icon" type="image/png" sizes="32x32" href="/assets/app-icons/favicon-32.png">
 <link rel="apple-touch-icon" href="/assets/app-icons/apple-touch-icon.png">
-<link rel="stylesheet" href="/assets/styles.css?v=55">
-<link rel="stylesheet" href="/assets/claude.css?v=55">
-<link rel="stylesheet" href="/assets/usage.css?v=55">
-<link rel="stylesheet" href="/assets/alerts.css?v=55">
-<link rel="stylesheet" href="/assets/smart-alerts.css?v=55">
-<link rel="stylesheet" href="/assets/fun.css?v=55">
-<link rel="stylesheet" href="/assets/history.css?v=55">
-<link rel="stylesheet" href="/assets/wrapped.css?v=55">
-<link rel="stylesheet" href="/assets/docs.css?v=55">
-<link rel="stylesheet" href="/assets/team.css?v=55">
-<link rel="stylesheet" href="/assets/claude-home.css?v=55">
-<link rel="stylesheet" href="/assets/session-sheet.css?v=55">
-<link rel="stylesheet" href="/assets/terminals.css?v=55">
-<link rel="stylesheet" href="/assets/movies.css?v=55">
-<link rel="stylesheet" href="/assets/media.css?v=55">
-<link rel="stylesheet" href="/assets/tv.css?v=55">
+<link rel="stylesheet" href="/assets/styles.css?v=56">
+<link rel="stylesheet" href="/assets/claude.css?v=56">
+<link rel="stylesheet" href="/assets/usage.css?v=56">
+<link rel="stylesheet" href="/assets/alerts.css?v=56">
+<link rel="stylesheet" href="/assets/smart-alerts.css?v=56">
+<link rel="stylesheet" href="/assets/fun.css?v=56">
+<link rel="stylesheet" href="/assets/history.css?v=56">
+<link rel="stylesheet" href="/assets/wrapped.css?v=56">
+<link rel="stylesheet" href="/assets/docs.css?v=56">
+<link rel="stylesheet" href="/assets/team.css?v=56">
+<link rel="stylesheet" href="/assets/claude-home.css?v=56">
+<link rel="stylesheet" href="/assets/session-sheet.css?v=56">
+<link rel="stylesheet" href="/assets/terminals.css?v=56">
+<link rel="stylesheet" href="/assets/movies.css?v=56">
+<link rel="stylesheet" href="/assets/media.css?v=56">
+<link rel="stylesheet" href="/assets/tv.css?v=56">
 <!-- Opened straight onto the Map (#map…): start Leaflet with the app's own
      modules instead of after they have all run. Same URLs as map-view.js and
      history-view.js load, so it is one download either way. The server adds
      the modulepreload list for app.js below (src/static.ts). -->
 <script>
-if (/^#map/i.test(location.hash)) for (const [as, href] of [['script', '/assets/vendor/leaflet.js?v=55'], ['style', '/assets/vendor/leaflet.css?v=55']]) {
+if (/^#map/i.test(location.hash)) for (const [as, href] of [['script', '/assets/vendor/leaflet.js?v=56'], ['style', '/assets/vendor/leaflet.css?v=56']]) {
   const l = document.createElement('link'); l.rel = 'preload'; l.as = as; l.href = href; document.head.appendChild(l);
 }
 </script>
@@ -77,7 +77,7 @@ if (/^#map/i.test(location.hash)) for (const [as, href] of [['script', '/assets/
 </div>
 <!-- The desktop layout. Last of the stylesheets, so it wins over every one
      above at equal specificity; its media query keeps it off phones entirely. -->
-<link rel="stylesheet" href="/assets/desktop.css?v=55" media="(min-width: 1024px)">
-<script type="module" src="/assets/app.js?v=55"></script>
+<link rel="stylesheet" href="/assets/desktop.css?v=56" media="(min-width: 1024px)">
+<script type="module" src="/assets/app.js?v=56"></script>
 </body>
 </html>

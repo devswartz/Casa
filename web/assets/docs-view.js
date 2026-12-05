@@ -12,7 +12,7 @@
  * FAILS VISIBLY: an unreadable list or document says why and offers Retry; an
  * empty list is only ever shown when the server really answered with none.
  */
-import { esc, renderDoc } from './docs-md.js?v=55';
+import { esc, renderDoc } from './docs-md.js?v=56';
 
 const RECENT_KEY = 'casa.docs.recent';
 const SCROLL_KEY = 'casa.docs.scroll';
