@@ -57,3 +57,11 @@ Rules now (constants in `src/people.ts`: `COLLAR_POSITION_OLD_MS` 2 h, `COLLAR_S
 - **Watchdog** (`silentSince()`, SmartAlerts): silent ≥ 12 h, even last seen at Home, sends once "Can't tell where Miley is: the collar hasn't reported since Thu 2:47 PM 📡" under the Miley "without anybody" switch (`pet_alone_out`). Episode = the last real report, so it re-arms when she reports and goes quiet again. Low battery for a collar uses the same 12 h window (an idle collar reports every 8-12 h), once per discharge cycle, threshold set per viewer (10/15/20%).
 - **Card**: `GET /api/v1/pets/miley/find` gains `collar: {state: ok|old|silent|unknown, report_ms, battery, charging}`; the Find Miley card shows "Battery 44% · last update Thu 2:47 PM" and, when quiet, the plain-words line.
 - Assumption to verify live: the Tractive battery sensor's `last_reported` moves on each real hardware report (it did not move after 12-03 14:45).
+
+## Power-saving zone at Home (not a fault)
+
+At Home, Tractive puts the collar in its power-saving zone (HA `binary_sensor.tracker_<id>_power_saving` = on). HA then marks the live-tracking/buzzer/LED switches `unavailable` by design, and the battery sensor can sit unchanged at 100%. Optional people.yaml key on the collar: `power_saving: binary_sensor.tracker_<id>_power_saving` (not a report-time sensor, it never makes a collar look fresh).
+
+- `People.live()` gains `power_saving`: true only when that sensor is `on` AND the tracker's HA state is `home`. Then the 2 h "hasn't reported" rule is waived (`stale` waits for the 12 h `COLLAR_SILENT_MS`); the 12 h silent rule and watchdog are unchanged. Sensor off/missing, or tracker not home: ordinary stale rules. The heartbeat rule (tracker rewrites never count as a report) is untouched.
+- Find card: unavailable switches while `power_saving` say "Miley is at Home and her collar is saving power, so live mode and the buzzer aren't available until she leaves Home" (buttons greyed, same line on the card); otherwise "the collar is unavailable in Home Assistant". Map hero: "At Home, collar saving power".
+- `collar.power_saving` is on the find status. Set the key in `/opt/casa/config/people.yaml` for Miley (not in git).

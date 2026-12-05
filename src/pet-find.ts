@@ -52,7 +52,7 @@ export interface FindDeps {
     track(key: string, fromMs: number, toMs: number, max: number): { track: Array<{ ts: number; lat: number; lon: number; accuracy: number | null }>; truncated: boolean };
     boost?(person: string, untilMs: number): void;
     /** People.live(): the collar's battery and real last-report time for the card. */
-    live?(): Array<{ key: string; battery: number | null; battery_state: string | null; last_ms: number | null; report_ms?: number | null; paused?: unknown }>;
+    live?(): Array<{ key: string; battery: number | null; battery_state: string | null; last_ms: number | null; report_ms?: number | null; power_saving?: boolean; paused?: unknown }>;
   };
   log: (m: string) => void;
   now?: () => number;
@@ -80,7 +80,7 @@ export interface FindStatus {
    * (position is old), silent (nothing for COLLAR_SILENT_MS), unknown (no
    * reading at all). The card words it; null when this server has no row.
    */
-  collar: { state: 'ok' | 'old' | 'silent' | 'unknown'; report_ms: number | null; battery: number | null; charging: boolean } | null;
+  collar: { state: 'ok' | 'old' | 'silent' | 'unknown'; power_saving: boolean; report_ms: number | null; battery: number | null; charging: boolean } | null;
 }
 
 const ENV: Record<FindThing, string> = { live: 'CASA_TRACTIVE_LIVE_ENTITY', buzzer: 'CASA_TRACTIVE_BUZZER_ENTITY', led: 'CASA_TRACTIVE_LED_ENTITY' };
@@ -150,14 +150,22 @@ export class PetFind {
     };
   }
 
+  private first(): string { return this.pet[0]!.toUpperCase() + this.pet.slice(1); }
+
+  /** The pet is Home and its collar is in the power-saving zone (People.live().power_saving). */
+  private savingPower(): boolean {
+    try { return this.deps.people.live?.().find((r) => r.key === this.pet)?.power_saving === true; } catch { return false; }
+  }
+
   private collar(now: number): FindStatus['collar'] {
     let row;
     try { row = this.deps.people.live?.().find((r) => r.key === this.pet); } catch (err) { this.deps.log(`pet-find: live failed: ${(err as Error).message}`); }
     if (!row) return null;
     const t = typeof row.last_ms === 'number' && Number.isFinite(row.last_ms) ? row.last_ms : null;
     const age = t === null ? null : Math.max(0, now - t);
-    const state = age === null ? 'unknown' : age > COLLAR_SILENT_MS ? 'silent' : age > COLLAR_POSITION_OLD_MS ? 'old' : 'ok';
-    return { state, report_ms: t, battery: typeof row.battery === 'number' && Number.isFinite(row.battery) ? Math.round(row.battery) : null, charging: (row.battery_state ?? '').toLowerCase() === 'charging' };
+    const power_saving = row.power_saving === true;
+    const state = age === null ? 'unknown' : age > COLLAR_SILENT_MS ? 'silent' : age > COLLAR_POSITION_OLD_MS && !power_saving ? 'old' : 'ok';
+    return { state, power_saving, report_ms: t, battery: typeof row.battery === 'number' && Number.isFinite(row.battery) ? Math.round(row.battery) : null, charging: (row.battery_state ?? '').toLowerCase() === 'charging' };
   }
 
   private refuse(http: number, error: string): FindResult { return { ok: false, http, error, status: this.status() }; }
@@ -168,7 +176,10 @@ export class PetFind {
     if (!this.deps.ha.connected) return 'Home Assistant is not connected';
     const s = this.deps.ha.states.get(entity);
     if (!s) return `Home Assistant has no ${entity}`;
-    if (s.state === 'unavailable') return 'the collar is unavailable in Home Assistant';
+    if (s.state === 'unavailable') {
+      if (this.savingPower()) return `${this.first()} is at Home and her collar is saving power, so live mode and the buzzer aren't available until she leaves Home`;
+      return 'the collar is unavailable in Home Assistant';
+    }
     return null;
   }
 

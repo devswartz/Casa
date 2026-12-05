@@ -38,6 +38,13 @@ export function collarLine(name, c, now = Date.now()) {
     : `${first}’s collar hasn’t reported since ${collarSince(c.report_ms, now)}`;
 }
 
+/** Not a fault: at Home the collar saves power and Tractive switches live mode and the buzzer off. */
+export function savingLine(name, st) {
+  if (!st?.collar?.power_saving) return '';
+  const first = String(name || 'her').split(/\s+/)[0];
+  return `${first} is at Home and her collar is saving power, so live mode and the buzzer aren’t available until she leaves Home`;
+}
+
 /** Battery % and the collar's own last update, e.g. "Battery 44% · last update Thu 2:47 PM". */
 export function collarFacts(c, now = Date.now()) {
   if (!c) return '';
@@ -54,13 +61,15 @@ export function findHtml(name, st, err, busy, now = Date.now()) {
   if (!st.configured) {
     return `<p class="usrc" data-find-box>Find ${esc(first)} is not set up on this server${st.missing?.length ? ` (${esc(st.missing[0])} is not set)` : ''}.</p>`;
   }
+  const saving = savingLine(name, st);
   const pill = (thing, label, on, until, cls = '') => on
     ? `<button class="map-pill" data-find="off:${thing}" type="button">${label} · ${left(until, now)} · Stop</button>`
-    : `<button class="map-pill ${cls}" data-find="on:${thing}" type="button"${busy ? ' disabled' : ''}>${label}</button>`;
+    : `<button class="map-pill ${cls}" data-find="on:${thing}" type="button"${busy || saving ? ' disabled' : ''}>${label}</button>`;
   const bits = [pill('live', `Find ${esc(first)} now`, st.live.on, st.live.until_ms)];
   if (st.can.buzzer) bits.push(pill('buzzer', 'Buzzer', st.buzzer.on, st.buzzer.until_ms, 'quiet'));
   if (st.can.led) bits.push(pill('led', 'Light', st.led.on, st.led.until_ms, 'quiet'));
   const notes = [];
+  if (saving) notes.push(`<p class="usrc">${esc(saving)}</p>`);
   const quiet = collarLine(name, st.collar, now);
   if (quiet) notes.push(`<p class="map-fail">${esc(quiet)}</p>`);
   const facts = collarFacts(st.collar, now);

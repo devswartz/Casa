@@ -66,6 +66,13 @@ export interface PersonConfig {
    * says when the DEVICE last spoke (see `reportMs()`).
    */
   status?: string | null;
+  /**
+   * An optional collar `binary_sensor` that is `on` while the collar sits in
+   * Tractive's power-saving zone (Home). Reporting is then rare by design, so
+   * "at Home and saving power" is not a fault (see `savingPower()`). It is
+   * NOT one of the report-time sensors: it never makes a collar look fresh.
+   */
+  power_saving?: string | null;
   geocode?: string | null;
   /**
    * The notify service that asks THIS member's phone to report its position,
@@ -218,6 +225,12 @@ export interface PersonLive {
   report_ms: number | null;
   /** The collar has not reported for COLLAR_SILENT_MS: say so, never "Home". */
   silent: boolean;
+  /**
+   * COLLARS ONLY: the collar is in Tractive's power-saving zone AND Home
+   * Assistant says its tracker is `home`. It reports rarely on purpose, so the
+   * 2 h "hasn't reported" rule is waived; the 12 h `silent` rule is NOT.
+   */
+  power_saving: boolean;
   /**
    * How fast this person is moving right now, in m/s, or null.
    *
@@ -3264,6 +3277,17 @@ export class People {
     return best;
   }
 
+  /**
+   * True only when the power-saving sensor is `on` AND the tracker is `home`.
+   * Anything else (sensor off or missing, unavailable, tracker away) is judged
+   * by the ordinary freshness rules.
+   */
+  private savingPower(cfg: PersonConfig): boolean {
+    if (cfg.ha_person || !cfg.power_saving) return false;
+    if (this.ha.states.get(cfg.power_saving)?.state !== 'on') return false;
+    return cfg.trackers.some((t) => this.ha.states.get(t)?.state === 'home');
+  }
+
   private offer(p: IngestPoint): void {
     if (!this.backfilling) {
       this.ingest(p);
@@ -3498,7 +3522,8 @@ export class People {
     /* A collar's fix is only as new as its device's last report. */
     const lastMs = last ? (report_ms !== null ? Math.min(last.ts, report_ms) : last.ts) : null;
     const collarJudged = report_ms !== null && last !== undefined;
-    const collarOld = collarJudged && Math.max(0, Date.now() - lastMs!) > COLLAR_POSITION_OLD_MS;
+    const power_saving = collarJudged && this.savingPower(cfg);
+    const collarOld = collarJudged && !power_saving && Math.max(0, Date.now() - lastMs!) > COLLAR_POSITION_OLD_MS;
     const held = !!pr?.held && !collarOld;
     const held_by = held && pr ? pr.held_by : null;
     const contact = collarJudged ? lastMs! : held && last ? Math.max(last.ts, this.lastContact(key) ?? 0) : last?.ts ?? 0;
@@ -3552,12 +3577,13 @@ export class People {
       last_ms: lastMs,
       report_ms,
       silent,
+      power_saving,
       speed_mps: speed ? Math.round(speed.mps * 100) / 100 : null,
       speed_src: speed ? speed.src : null,
       // max(0, …) because a point stamped slightly ahead of this container's
       // clock would otherwise produce a negative age and read as fresh — the
       // exact pairing that made a future-stamped fix look live forever.
-      stale: last ? Math.max(0, Date.now() - contact) > (collarJudged ? COLLAR_POSITION_OLD_MS : held ? HELD_MAX_MS : env.locationStaleSec * 1000) : true,
+      stale: last ? Math.max(0, Date.now() - contact) > (collarJudged ? (power_saving ? COLLAR_SILENT_MS : COLLAR_POSITION_OLD_MS) : held ? HELD_MAX_MS : env.locationStaleSec * 1000) : true,
       held,
       held_by,
       rest_since_ms: pr && held_by === 'departure' ? this.restingSince(key, { ts: pr.fix_ts, lat: pr.lat, lon: pr.lon, accuracy: pr.accuracy, speed: pr.speed }) : null,

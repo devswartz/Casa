@@ -190,9 +190,27 @@ test('status carries the collar: battery and the DEVICE last-report time, with o
     d.find.deps.people.live = () => [{ key: 'miley', battery: 44, battery_state: null, ...row }];
     return d.find.status().collar;
   };
-  assert.deepEqual(mk({ last_ms: NOW - 5 * MIN }), { state: 'ok', report_ms: NOW - 5 * MIN, battery: 44, charging: false });
+  assert.deepEqual(mk({ last_ms: NOW - 5 * MIN }), { state: 'ok', power_saving: false, report_ms: NOW - 5 * MIN, battery: 44, charging: false });
   assert.equal(mk({ last_ms: NOW - 3 * 60 * MIN }).state, 'old');
   assert.equal(mk({ last_ms: NOW - 13 * 60 * MIN }).state, 'silent');
   assert.equal(mk({ last_ms: null }).state, 'unknown');
   assert.equal(r.find.status().collar, null, 'no live() on this server: no claim');
+});
+
+test('unavailable switch while the collar saves power at Home: plain, non-fault wording; otherwise the old wording', async () => {
+  for (const [saving, want] of [[true, /Miley is at Home and her collar is saving power, so live mode and the buzzer aren't available until she leaves Home/], [false, /the collar is unavailable in Home Assistant/]]) {
+    const r = rig();
+    r.st.set(CFG.live, { state: 'unavailable' });
+    const dir = r.dir;
+    r.find.stop();
+    const clock = { now: NOW };
+    const people = { track: () => ({ track: [], truncated: false }), live: () => [{ key: 'miley', battery: 100, battery_state: null, last_ms: NOW - 3 * 3_600_000, report_ms: NOW - 3 * 3_600_000, power_saving: saving }] };
+    const find = new PetFind({ dataDir: dir, cfg: CFG, ha: { connected: true, states: r.st, callService: async () => ({ status: 200, body: [] }) }, people, log: () => {}, now: () => clock.now });
+    const res = await find.turnOn('live');
+    assert.equal(res.ok, false);
+    assert.match(res.error, want);
+    assert.equal(res.status.collar.power_saving, saving);
+    assert.equal(res.status.collar.state, saving ? 'ok' : 'old');
+    find.stop();
+  }
 });

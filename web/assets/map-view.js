@@ -36,25 +36,25 @@
  * Times are 12-hour, explicitly (`hour12: true`) — a 24-hour browser locale
  * does not get to make this the one page in the house that reads 17:04.
  */
-import { attachLabels, swapTileUrl, warmAround, whenSettled } from './map-tiles.js?v=61';
-import { svg } from './icons.js?v=61';
-import { createMotion } from './pin-motion.js?v=61';
+import { attachLabels, swapTileUrl, warmAround, whenSettled } from './map-tiles.js?v=62';
+import { svg } from './icons.js?v=62';
+import { createMotion } from './pin-motion.js?v=62';
 /* Places are their own vocabulary — a kind key, not a glyph name. See
    places.js for why the two are kept apart, and why Gym draws `exercise`
    rather than a dumbbell that collapses to a slash at picker size. This
    module must never map a kind to a glyph itself. */
-import { PLACE_KINDS, placeGlyph } from './places.js?v=61';
-import { badgeGlyph, burst, cheersDue, funCardHtml, loadSeen, moodBadgeHtml, moodOf, saveSeen, statusBubbleHtml, statusChipHtml, toastText } from './fun-view.js?v=61';
-import { esc, statsHtml } from './parts.js?v=61';
-import { offlineLine, isOffline } from './connection.js?v=61';
-import { createMessages } from './map-messages.js?v=61';
-import { createFind, collarSince } from './pet-find.js?v=61';
-import { createLiveShare } from './on-my-way.js?v=61';
-import { fmtShortDistance, fmtSpeed } from './units.js?v=61';
+import { PLACE_KINDS, placeGlyph } from './places.js?v=62';
+import { badgeGlyph, burst, cheersDue, funCardHtml, loadSeen, moodBadgeHtml, moodOf, saveSeen, statusBubbleHtml, statusChipHtml, toastText } from './fun-view.js?v=62';
+import { esc, statsHtml } from './parts.js?v=62';
+import { offlineLine, isOffline } from './connection.js?v=62';
+import { createMessages } from './map-messages.js?v=62';
+import { createFind, collarSince } from './pet-find.js?v=62';
+import { createLiveShare } from './on-my-way.js?v=62';
+import { fmtShortDistance, fmtSpeed } from './units.js?v=62';
 /* The line itself: loose readings dropped, split at silences, thinned and
    curved. Pure arithmetic, kept in its own module so it is testable alone. */
-import { GAP_MS, goodFixes, routeLine } from './route-line.js?v=61';
-import { fanOffsets, glyphHtml, glyphKind, lookSheetHtml, photoFailed, photoRowHtml, previewHtml, ringHue, shortAgo } from './map-look.js?v=61';
+import { GAP_MS, goodFixes, routeLine } from './route-line.js?v=62';
+import { fanOffsets, glyphHtml, glyphKind, lookSheetHtml, photoFailed, photoRowHtml, previewHtml, ringHue, shortAgo } from './map-look.js?v=62';
 
 /* One hue per person, so the dot on the map and the row in the dock are
    plainly the same object. Red and amber are left out on purpose: in this app
@@ -1127,6 +1127,10 @@ export function heroFacts(p, people, now = Date.now()) {
   const off = offlineLine(p);
   if (off) return { head: off, sub: '' };
   const where = p.place_name ? `at ${p.place_name}` : areaLabel(p) || (num(p.distance_m) != null ? `${peopleDist(p.distance_m)} from home` : '');
+  /* Home and in Tractive's power-saving zone: quiet by design, not a fault (the server waives the 2 h rule; 12 h silence still wins). */
+  if (isPet(p) && p.power_saving && !p.silent && isRecent(p)) {
+    return { head: 'At Home, collar saving power', sub: `last update ${collarSince(Number(p.last_ms), now)}` };
+  }
   /* A collar that went quiet is not "Home": say what is known, in plain words. */
   if (isPet(p) && !isRecent(p) && !p.paused) {
     return { head: `${firstName(p)}’s collar hasn’t reported since ${collarSince(Number(p.last_ms), now)}`, sub: p.place_name ? `last seen at ${p.place_name}` : where };
@@ -1187,7 +1191,8 @@ export function miniRow(p, hue, initials, now, st) {
   const recent = isRecent(p);
   const age = ageOf(p, now);
   let sub = '';
-  if (isPet(p) && recent && p.place_id === 'home') sub = `collar checks in every ${COLLAR_HOME_MIN} min at home`;
+  if (isPet(p) && recent && p.power_saving) sub = 'at Home, collar saving power';
+  else if (isPet(p) && recent && p.place_id === 'home') sub = `collar checks in every ${COLLAR_HOME_MIN} min at home`;
   else if (isPet(p) && !recent && !p.paused && num(p.last_ms) != null) sub = `last seen ${collarSince(Number(p.last_ms), now)}`;
   else if (offlineLine(p)) sub = offlineLine(p);
   else if (!recent && !p.paused && num(p.last_ms) != null) sub = `last seen ${whenWord(Number(p.last_ms), now)}`;
@@ -1741,9 +1746,9 @@ function loadLeaflet() {
   leafletLoading = new Promise((resolve, reject) => {
     const css = document.createElement('link');
     css.rel = 'stylesheet';
-    css.href = '/assets/vendor/leaflet.css?v=61';
+    css.href = '/assets/vendor/leaflet.css?v=62';
     const js = document.createElement('script');
-    js.src = '/assets/vendor/leaflet.js?v=61';
+    js.src = '/assets/vendor/leaflet.js?v=62';
     let pending = 2;
     const done = () => { if (--pending === 0) (window.L ? resolve(window.L) : reject(new Error('leaflet defined no L'))); };
     css.onload = done;

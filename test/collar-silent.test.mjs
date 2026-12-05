@@ -19,7 +19,7 @@ const H = 3_600_000, MIN = 60_000;
 const HOME = { lat: 41.5, lon: -93.6 };
 const ROSTER = [{
   key: 'miley', name: 'Miley', trackers: ['device_tracker.collar'], battery: 'sensor.collar_battery',
-  charging: 'binary_sensor.collar_charging', status: 'sensor.collar_status', visible_to: ['admin'],
+  charging: 'binary_sensor.collar_charging', status: 'sensor.collar_status', power_saving: 'binary_sensor.collar_power_saving', visible_to: ['admin'],
 }];
 const dirs = [];
 process.on('exit', () => { for (const d of dirs) { try { rmSync(d, { recursive: true, force: true }); } catch { /* temp */ } } });
@@ -97,4 +97,41 @@ test('a collar with no sensors configured is judged as before (stored fixes), ne
   r.tracker(now - 13 * H);
   const m = r.row();
   assert.equal(m.report_ms, null); assert.equal(m.silent, false);
+});
+
+test('power saving at Home: 3 h of device silence is NOT stale, state stays home, power_saving true', () => {
+  const r = rig(); const now = Date.now();
+  r.sensor('sensor.collar_battery', '100', now - 3 * H);
+  r.sensor('binary_sensor.collar_power_saving', 'on', now - 3 * H);
+  r.tracker(now - 3 * H);
+  const m = r.row();
+  assert.equal(m.power_saving, true); assert.equal(m.stale, false); assert.equal(m.silent, false); assert.equal(m.state, 'home');
+});
+
+test('power saving at Home still goes silent after 12 h (watchdog unchanged)', () => {
+  const r = rig(); const now = Date.now();
+  r.sensor('sensor.collar_battery', '100', now - 13 * H);
+  r.sensor('binary_sensor.collar_power_saving', 'on', now - 13 * H);
+  r.tracker(now - 13 * H);
+  const m = r.row();
+  assert.equal(m.silent, true); assert.equal(m.stale, true); assert.equal(m.state, 'unknown');
+});
+
+test('NEGATIVE: power saving OFF with 3 h old stamps is still stale', () => {
+  const r = rig(); const now = Date.now();
+  r.sensor('sensor.collar_battery', '100', now - 3 * H);
+  r.sensor('binary_sensor.collar_power_saving', 'off', now - 3 * H);
+  r.tracker(now - 3 * H);
+  const m = r.row();
+  assert.equal(m.power_saving, false); assert.equal(m.stale, true);
+});
+
+test('NEGATIVE: power saving ON but tracker not home is still stale', () => {
+  const r = rig(); const now = Date.now();
+  r.sensor('sensor.collar_battery', '100', now - 3 * H);
+  r.sensor('binary_sensor.collar_power_saving', 'on', now - 3 * H);
+  r.tracker(now - 3 * H, 41.9, -93.0);
+  r.ha.states.get('device_tracker.collar').state = 'not_home';
+  const m = r.row();
+  assert.equal(m.power_saving, false); assert.equal(m.stale, true);
 });
