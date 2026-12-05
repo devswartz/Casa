@@ -1,3 +1,8 @@
+> **PARKED 2026-12-05.** Devon's OBD adapter has no Bluetooth LE, so the app cannot connect. The code was
+> removed from the product in commit `57cda61` (the OBD commits were 2c09ad3..fddf6eb, merge aa152c5, Dockerfile fix
+> 3d3af29). Recover with `git revert 57cda61` (or `git show <sha>:path` from history). Everything below
+> describes the removed code; `/api/v1/obd/*` now returns 404.
+
 # OBD bridge: the truck's OBD-II adapter, reachable from CT105 through the phone
 
 Built 2026-12-05 for Devon's request via the Silverado Link manager. Design input:
