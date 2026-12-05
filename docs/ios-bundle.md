@@ -37,7 +37,7 @@ No TestFlight was triggered and nothing was deployed.
 | `ios/Casa/CasaApp.swift` | Registers categories, starts `LiveActivityManager`, routes actions, reloads widgets on activation and push |
 | `ios/Casa/CollectorCredential.swift` | `save`/`clear` mirror the credential to the App Group |
 | `ios/Casa/Info.plist` | `NSSupportsLiveActivities = YES` |
-| `ios/project.yml` | `CasaWidgets` target (embedded), `Shared` in both targets, App Group entitlement on app and extension, CFBundleVersion-matching post-build script |
+| `ios/project.yml` + `ios/variant-widgets.yml` | `CasaWidgets` target (embedded), `Shared` in both targets, App Group entitlement on app and extension, CFBundleVersion-matching post-build script: all in `variant-widgets.yml` since 2026-12-05 (see "Build variants") |
 
 ## The device credential: what it can now reach
 
@@ -107,6 +107,63 @@ designed to keep Apple from rejecting a mismatched extension build number, but
 that is **unverified**. Check the build log line `CasaWidgets CFBundleVersion =
 <run number>`. Optionally, add `NSSupportsLiveActivities` to the "Check the
 Info.plist survived generation" key list.
+
+## Build variants: with or without the widget extension (2026-12-05)
+
+The widget extension and the App Group need Devon's portal steps (next
+section). So that other features, such as the OBD bridge
+(`docs/obd-bridge.md`), can ship to TestFlight before those steps, the project
+has two variants. **The variant is chosen by ONE committed line in
+`ios/project.yml`:**
+
+```yaml
+include: [variant-widgets.yml]      # FULL (default): CasaWidgets + App Group
+include: [variant-nowidgets.yml]    # no widget extension, no App Group
+```
+
+**The manager toggles the `include:` line near the top of `ios/project.yml`**
+by changing `variant-widgets.yml` to `variant-nowidgets.yml` (and back). It is
+a one-line commit to main, then `gh workflow run ios.yml … --ref main` as usual.
+
+How `ios.yml` picks it up, with no workflow edit: the step "Generate the
+project" runs plain `xcodegen generate` in `ios/`. XcodeGen reads
+`project.yml`, loads the file named by `include:`, merges the included file
+FIRST and `project.yml` on top (dictionaries merge key by key, arrays append,
+scalars replace), and generates the project from the result. Nothing in the
+workflow names a target or entitlement that only one variant has. "Stamp the
+build number" stamps only `Casa/Info.plist` and `CasaNotifications/Info.plist`,
+and "Check the Info.plist survived generation" reads only `Casa/Info.plist`.
+
+| | `variant-widgets.yml` (default) | `variant-nowidgets.yml` |
+|---|---|---|
+| `CasaWidgets` target, embedded in Casa | yes | no |
+| `com.apple.security.application-groups` on the Casa app | yes | no |
+| `SWIFT_ACTIVE_COMPILATION_CONDITIONS` += `CASA_APP_GROUP` (app + extension) | yes | no |
+| `CASA_BUILD_VARIANT` build setting (shows in the log; nothing reads it) | `widgets` | `nowidgets` |
+| Needs Devon's portal steps below | yes | no |
+
+Without `CASA_APP_GROUP`, `ios/Shared/Glance.swift` uses the app's own keychain
+group for the credential copy (`SharedCredential`) and the app's Caches
+directory for the glance cache. Siri, note replies, Live Activity token
+registration and On my way keep working. Live Activities have no UI, because
+their UI is the widget extension. `WidgetCenter.reloadAllTimelines()` stays
+compiled and does nothing when no widget exists. Nothing else in the app target
+references the extension or the group (checked with
+`grep casaAppGroup|group.com.devswartz|CasaWidgets` over `ios/Casa`).
+
+Verified on Linux (no Xcode here): all three YAML files parse. A small script
+that applies the documented XcodeGen merge rule to the full variant reproduced
+the pre-split `project.yml` exactly, apart from the new flag and the dependency
+order. The no-widgets merge has targets `Casa`, `CasaNotifications`,
+`CasaTests` and `CasaUITests`, Casa depends only on `CasaNotifications`, and it
+carries no App Group. **Not verified:** a real `xcodegen generate` and build of
+either variant. The merge order and array-append behaviour come from XcodeGen's
+documented `include` semantics, not from a run. Paths in the variant files are
+relative to `ios/` because they sit next to `project.yml` (XcodeGen's
+`relativePaths` default). Do not move them into a subdirectory.
+
+Once Devon finishes the portal steps, keep (or flip back to)
+`variant-widgets.yml`. That is the intended permanent state.
 
 ## Apple Developer portal: Devon's steps (credentials)
 

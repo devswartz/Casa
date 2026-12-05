@@ -1,0 +1,17 @@
+# BUILD VARIANT: NO WIDGETS. Included by project.yml's `include:` line when
+# the manager flips it (docs/ios-bundle.md "Build variants").
+#
+# A TestFlight build that does not depend on Devon's pending portal steps:
+# no CasaWidgets extension, no App Group entitlement on the app, no
+# CASA_APP_GROUP flag — ios/Shared/Glance.swift then keeps the credential copy
+# and the glance cache in the app's own keychain group and container, so Siri,
+# note replies, Live Activity token registration and On my way still work.
+# Live Activities themselves need the extension for their UI, so they do not
+# appear in this variant (ActivityKit stays compiled; requests just fail and
+# are logged).
+#
+# It must still be a mapping (XcodeGen merges it), so it sets one inert,
+# self-describing build setting.
+settings:
+  base:
+    CASA_BUILD_VARIANT: nowidgets

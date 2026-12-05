@@ -14,7 +14,23 @@ import Security
  *    that cannot reach the server draws the last answer WITH its age rather
  *    than nothing (and never a confident place on old data).
  */
-let casaAppGroup = "group.com.devswartz.casa"
+/*
+ * THE APP GROUP EXISTS ONLY IN THE WIDGETS BUILD VARIANT.
+ *
+ * `CASA_APP_GROUP` is set by ios/variant-widgets.yml on the app and the
+ * extension, together with the entitlement. In the no-widgets variant
+ * (variant-nowidgets.yml, a TestFlight build that does not wait on Devon's
+ * portal steps) there is no group: the credential copy lives in the app's
+ * own keychain group and the cache in the app's own Caches directory, so the
+ * app-side users of this file (Siri, note replies, Live Activity tokens, On
+ * my way) keep working. Asking for an access group the binary is not
+ * entitled to would fail every keychain call with errSecMissingEntitlement.
+ */
+#if CASA_APP_GROUP
+let casaAppGroup: String? = "group.com.devswartz.casa"
+#else
+let casaAppGroup: String? = nil
+#endif
 let casaGlanceOrigin = "https://home.devswartz.com"
 
 struct GlancePerson: Codable, Hashable, Identifiable {
@@ -74,10 +90,11 @@ enum SharedCredential {
     private static let account = "device"
 
     private static var base: [String: Any] {
-        [kSecClass as String: kSecClassGenericPassword,
-         kSecAttrService as String: service,
-         kSecAttrAccount as String: account,
-         kSecAttrAccessGroup as String: casaAppGroup]
+        var q: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
+                                kSecAttrService as String: service,
+                                kSecAttrAccount as String: account]
+        if let group = casaAppGroup { q[kSecAttrAccessGroup as String] = group }
+        return q
     }
 
     /// Called by the app whenever the collector credential is saved (value) or cleared (nil).
@@ -104,9 +121,14 @@ enum SharedCredential {
 }
 
 enum GlanceClient {
+    /// The App Group container when there is one (widgets variant, and the
+    /// group provisioned); otherwise this process's own Caches directory —
+    /// the app still gets a last-good glance for Siri, the widget simply does
+    /// not exist to share it with.
     private static var cacheURL: URL? {
-        FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: casaAppGroup)?
-            .appendingPathComponent("glance.json")
+        let dir = casaAppGroup.flatMap { FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: $0) }
+            ?? FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+        return dir?.appendingPathComponent("glance.json")
     }
 
     static func cached() -> Glance? {

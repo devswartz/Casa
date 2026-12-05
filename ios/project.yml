@@ -2,6 +2,18 @@
 # .xcodeproj to merge-conflict over and the whole app stays reviewable as text.
 #   brew install xcodegen && xcodegen generate
 name: Casa
+# ── BUILD VARIANT: the ONE line the Casa manager flips ─────────────────────
+# CI runs plain `xcodegen generate` in ios/ (.github/workflows/ios.yml, which
+# this repo cannot edit), so the variant is chosen HERE, by a committed line:
+#   variant-widgets.yml    FULL 1.0.2 bundle (default): CasaWidgets extension
+#                          embedded + App Group on app and extension. Needs
+#                          Devon's portal steps (docs/ios-bundle.md).
+#   variant-nowidgets.yml  no widget extension, no App Group entitlement; the
+#                          app falls back to its own container/keychain.
+# XcodeGen merges the included file first and this file on top (dictionaries
+# merged, arrays appended), so everything widget-shaped lives in the variant
+# file and nothing here mentions it. docs/ios-bundle.md "Build variants".
+include: [variant-widgets.yml]
 options:
   bundleIdPrefix: com.devswartz
   deploymentTarget: { iOS: "17.0" }
@@ -87,20 +99,12 @@ targets:
         # arrival (CollectorPlaceNetworks) and only a boolean is uploaded. See
         # ios/COLLECTOR.md §7.6.
         com.apple.developer.networking.wifi-info: true
-        # 1.0.2: the App Group the widget extension shares with the app — the
-        # cached glance (glance.json) and, as a keychain access group, the
-        # mirrored device credential (ios/Shared/Glance.swift). Needs the App
-        # Group created in the portal and enabled on BOTH App IDs; see
-        # docs/ios-bundle.md. Live Activities and push-to-start need no
-        # entitlement of their own: NSSupportsLiveActivities in Info.plist plus
-        # the existing aps-environment / Push Notifications capability.
-        com.apple.security.application-groups:
-          - group.com.devswartz.casa
+        # The App Group (group.com.devswartz.casa) is NOT here: it comes from
+        # variant-widgets.yml, with the extension that needs it.
     dependencies:
       - target: CasaNotifications
         embed: true
-      - target: CasaWidgets
-        embed: true
+      # (+ CasaWidgets, embedded, in variant-widgets.yml)
   CasaNotifications:
     type: app-extension
     platform: iOS
@@ -110,44 +114,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.devswartz.casa.notifications
         INFOPLIST_FILE: CasaNotifications/Info.plist
 
-  # 1.0.2: Home Screen + Lock Screen widgets (the people glance) and the
-  # heading-home / on-my-way Live Activity. One extension carries both: a Live
-  # Activity's UI is a widget. docs/ios-bundle.md lists the portal steps.
-  CasaWidgets:
-    type: app-extension
-    platform: iOS
-    sources: [CasaWidgets, Shared]
-    settings:
-      base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.devswartz.casa.widgets
-        INFOPLIST_FILE: CasaWidgets/Info.plist
-        TARGETED_DEVICE_FAMILY: "1,2"
-        # The script below writes into the built Info.plist; Xcode 15's user
-        # script sandbox would refuse that write.
-        ENABLE_USER_SCRIPT_SANDBOXING: NO
-    entitlements:
-      path: CasaWidgets/CasaWidgets.entitlements
-      properties:
-        com.apple.security.application-groups:
-          - group.com.devswartz.casa
-    # CFBundleVersion MUST equal the app's or Apple rejects the upload
-    # ("CFBundleVersion of an app extension must match that of its containing
-    # parent app"). CI stamps the build number literally into
-    # Casa/Info.plist and CasaNotifications/Info.plist only (ios.yml, "Stamp
-    # the build number"), and this repo cannot edit the workflow. So this
-    # target copies the app's stamped value into its own BUILT plist. It runs
-    # before code signing (signing is always the last step of a target), and
-    # it is a no-op once the workflow also stamps CasaWidgets/Info.plist —
-    # the change docs/ios-bundle.md asks for.
-    postBuildScripts:
-      - name: Match the app's CFBundleVersion
-        basedOnDependencyAnalysis: false
-        script: |
-          set -eu
-          V=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$SRCROOT/Casa/Info.plist")
-          case "$V" in *'$('*) V="$CURRENT_PROJECT_VERSION";; esac
-          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $V" "$TARGET_BUILD_DIR/$INFOPLIST_PATH"
-          echo "CasaWidgets CFBundleVersion = $V"
+  # CasaWidgets (widgets + Live Activity UI) is defined in variant-widgets.yml.
 
   # ---------------------------------------------------------------- tests ---
   #
