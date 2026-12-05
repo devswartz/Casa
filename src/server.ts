@@ -708,6 +708,8 @@ app.get('/api/v1/me', async (req) => {
     policy_version: policy.version,
     step_up_fresh: hasFreshStepUp(p),
     surfaces,
+    // The Library (More tab) is Devon's only: the same gate as its routes.
+    library: canSurface(policy, p.role, maintSurface()).allow,
     visible_entities: visible,
   };
 });
@@ -846,7 +848,7 @@ const presenceFault = (): string | null => {
 const maintSurface = () => (policy.surfaces as Record<string, unknown>)['maintenance'] ? 'maintenance' : 'audit';
 /* A quiet text link on Lab, not a card or a tab (docs/maintenance-layer.md §11). */
 const labLinks = (role: string) => (canSurface(policy, role, maintSurface()).allow
-  ? [{ key: 'maintenance', label: 'Maintenance' }, { key: 'docs', label: 'Docs' }, { key: 'library', label: 'Library' }] : []);
+  ? [{ key: 'maintenance', label: 'Maintenance' }, { key: 'docs', label: 'Docs' }] : []);
 registerRoutes(app, { policy, audit, ha, push, chat, people, creds, accents: personAccents, avatars, fun, presenceFault, labLinks, phoneHealth });
 /* Home Assistant -> phone push (src/ha-notify.ts, docs/ha-notify.md). */
 const haNotify = new HaNotify({

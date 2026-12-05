@@ -1,5 +1,5 @@
 /*
- * Lab → Library (docs/library.md): what Devon saved out of his projects.
+ * More → Library (docs/library.md): what Devon saved out of his projects.
  *
  *   #library               a grid of projects, each with a cover from its newest pictures
  *   #library/p/<project>   that project's items as a grid of thumbnails, newest first
@@ -13,7 +13,7 @@
 import {
   EXPIRY, ago, chipsHtml, chipsUseful, esc, fetchAsFile, filterItems, fmtDate, fmtSize, inCasaHub, itemGridHtml, mountViewer,
   projectGridHtml, projectHref, projectsOf, shareState, skeletonHtml, thumbHtml, typeIcon, wireThumbs, TYPE_LABEL,
-} from './library-viewer.js?v=60';
+} from './library-viewer.js?v=61';
 
 /** { id, rev } for an item, { project } for a project page, all null for the landing page; null if not a Library route. */
 export function parseLibraryRoute(route) {
@@ -129,7 +129,7 @@ export function createLibrary({ host, api, apiJson, go }) {
       l.innerHTML = itemGridHtml(filterItems(p.items, { q: S.q, cat: chipsUseful(p.items) ? S.cat : 'all' }), now);
     };
     const name = project === null ? 'Library' : (projectNamed(project)?.name ?? '');
-    el().innerHTML = `<div class="dbar libtop"><button class="back" data-back type="button">‹ ${project === null ? 'Lab' : 'Library'}</button><b></b>
+    el().innerHTML = `<div class="dbar libtop"><button class="back" data-back type="button">‹ ${project === null ? 'More' : 'Library'}</button><b></b>
         <button type="button" class="libsearchbtn${S.search ? ' on' : ''}" data-searchbtn aria-label="Search">${typeIcon('search')}</button></div>
       <div class="dsearch libsearch" data-searchrow ${S.search ? '' : 'hidden'}><input type="search" data-q placeholder="${project === null ? 'Search everything' : 'Search this project'}" value="${esc(S.q)}" autocapitalize="none" autocomplete="off"></div>
       <header class="libintro"><h1 data-title>${esc(name)}</h1><p data-sub></p></header>
@@ -171,7 +171,7 @@ export function createLibrary({ host, api, apiJson, go }) {
     const relist = () => showList(S.project);
     root.addEventListener('click', async (ev) => {
       const t = ev.target;
-      if (t.closest('[data-back]')) { ev.preventDefault(); go(S.item ? projectHref(S.item.project).slice(1) : S.project !== null ? 'library' : 'lab'); return; }
+      if (t.closest('[data-back]')) { ev.preventDefault(); go(S.item ? projectHref(S.item.project).slice(1) : S.project !== null ? 'library' : 'apps'); return; }
       if (t.closest('[data-retry]')) { S.err = null; S.item = null; reload(); return; }
       if (t.closest('[data-searchbtn]')) {
         S.search = !S.search; if (!S.search && S.q) { S.q = ''; void relist(); return; }

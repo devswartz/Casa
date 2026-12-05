@@ -4,8 +4,8 @@
  * file, so the design loop looks at the real markup instead of a copy of it
  * that drifts.
  */
-import { svg } from './icons.js?v=60';
-import { barsHtml, chartBox, detailHead, dotsHtml, esc, rowsHtml, sparkline, statsHtml } from './parts.js?v=60';
+import { svg } from './icons.js?v=61';
+import { barsHtml, chartBox, detailHead, dotsHtml, esc, rowsHtml, sparkline, statsHtml } from './parts.js?v=61';
 
 export function labCard(p) {
   const spark = sparkline(p.spark, p.state);
@@ -40,7 +40,7 @@ export function labActionsHtml(actions) {
 }
 
 /**
- * Lab → Library as a card: how much is saved, and a strip of the newest
+ * More → Library as a card: how much is saved, and a strip of the newest
  * pictures. `lib` is GET /api/v1/library (undefined while loading, {err} when
  * it failed: said on the card, never an empty strip).
  */
@@ -64,9 +64,8 @@ export function labLibraryCardHtml(lib, now = Date.now()) {
   </a>`;
 }
 
-/** Quiet text links under the cards (Maintenance): no badge, no tile (§11). Library is a card instead (above). */
+/** Quiet text links under the cards (Maintenance): no badge, no tile (§11). */
 export function labLinksHtml(links) {
-  links = (links || []).filter((l) => l.key !== 'library');
   if (!links.length) return '';
   return `<p class="plinks">${links.map((l) => (l.key === 'docs'
     // Docs is a view of its own (#docs), not a Lab panel: a plain link.
@@ -74,7 +73,7 @@ export function labLinksHtml(links) {
     : `<a href="#lab/${esc(l.key)}" data-labgoto="${esc(l.key)}">${esc(l.label)}</a>`)).join(' · ')}</p>`;
 }
 
-export function labOverviewHtml(panels, at, actions, links, lib) {
+export function labOverviewHtml(panels, at, actions, links) {
   const ps = panels || [];
   const bad = ps.filter((p) => p.state === 'bad');
   const warn = ps.filter((p) => p.state === 'warn');
@@ -84,7 +83,7 @@ export function labOverviewHtml(panels, at, actions, links, lib) {
   const when = at ? new Date(at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
   return `<div class="labhd ${head[0]}"><i></i><b>${esc(head[1])}</b><s>${esc(when)}</s></div>
     ${labActionsHtml(actions)}
-    <div class="pgrid">${ps.map(labCard).join('')}${(links || []).some((l) => l.key === 'library') ? labLibraryCardHtml(lib) : ''}</div>
+    <div class="pgrid">${ps.map(labCard).join('')}</div>
     ${labLinksHtml(links)}`;
 }
 

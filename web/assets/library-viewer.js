@@ -202,7 +202,7 @@ function model(host, o, fail) {
   host.innerHTML = `<div class="lib3d">${o.thumb ? `<img class="libposter" src="${esc(o.thumb)}" alt="">` : ''}<p class="libnote" data-st>Loading the 3D viewer…</p></div>`;
   const st = (t) => { const p = host.querySelector('[data-st]'); if (p) p.textContent = t; };
   (async () => {
-    const T = await import('./vendor/three-viewer.js?v=60');
+    const T = await import('./vendor/three-viewer.js?v=61');
     if (!alive) return;
     const url = o.view === 'cad' ? o.viewUrl : o.file;
     st(o.view === 'model' && o.size ? `Loading the model (${fmtSize(o.size)})…` : 'Loading the model…');

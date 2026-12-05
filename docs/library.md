@@ -1,4 +1,4 @@
-# Library (Lab → Library)
+# Library (More → Library)
 
 Files Devon keeps out of his projects for future reference: drawings, STEP /
 STL / CAD, images, PDFs, office documents. Saving is **deliberate**: a manager
@@ -8,7 +8,7 @@ automatically.
 
 **Devon's only**: admin-only, the same surface gate as Maintenance and Docs
 (`maintSurface()` in `src/server.ts`). Anyone else gets a 404 on every
-`/api/v1/library` route, and the Lab link is not shown to them.
+`/api/v1/library` route, and the More entry is not shown to them (`/api/v1/me` carries `library: true` only for Devon). `#library` stays the route; Lab has no Library card any more.
 
 ## Saving
 

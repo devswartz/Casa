@@ -759,17 +759,22 @@ test('UI: project cards (cover from the newest pictures, count, last update in w
   assert.match(UI.skeletonHtml(3), /libskel/);
 });
 
-test('Lab: Library is a card with a count and a strip of the newest pictures; a failed load says so', async () => {
+test('Library card (shown under More, not Lab): a count and a strip of the newest pictures; a failed load says so', async () => {
   const { labOverviewHtml, labLinksHtml, labLibraryCardHtml } = await import('../web/assets/lab-view.js');
-  const links = [{ key: 'maintenance', label: 'Maintenance' }, { key: 'library', label: 'Library' }];
-  assert.ok(!labLinksHtml(links).includes('#library'), 'no longer a text link');
   const lib = { items: [{ id: 'a'.repeat(16), project: 'P', updated_at: Date.now(), head: { id: 'r1', view: 'image', ext: '.png', thumb: 'ok' } },
     { id: 'b'.repeat(16), project: 'Q', updated_at: Date.now() - 1, head: { id: 'r2', view: 'none', ext: '.docx' } }] };
-  const html = labOverviewHtml([], 0, [], links, lib);
+  const html = labLibraryCardHtml(lib);
   assert.match(html, /class="pcard wide labcard-lib" href="#library"/);
   assert.match(html, /2<u>items<\/u>/); assert.match(html, /2 projects · updated today/);
   assert.ok(html.includes(`/api/v1/library/${'a'.repeat(16)}/thumb?rev=r1`)); assert.match(html, /<em>DOCX<\/em>/);
   assert.match(labLibraryCardHtml({ err: 'HTTP 500' }), /Could not load: HTTP 500/);
   assert.match(labLibraryCardHtml(undefined), /Loading/);
-  assert.ok(!labOverviewHtml([], 0, [], [{ key: 'docs', label: 'Docs' }], lib).includes('labcard-lib'), 'only for whoever is shown the Library');
+  const lab = labOverviewHtml([], 0, [], [{ key: 'maintenance', label: 'Maintenance' }, { key: 'docs', label: 'Docs' }]) + labLinksHtml([{ key: 'maintenance', label: 'Maintenance' }]);
+  assert.ok(!lab.includes('labcard-lib') && !lab.includes('#library'), 'Lab no longer has a Library entry');
+});
+test('More: the Library entry is wired in app.js behind /me.library, and #library still routes', async () => {
+  const app = readFileSync(new URL('../web/assets/app.js', import.meta.url), 'utf8');
+  assert.match(app, /S\.me\.library === true \? `<div class="pgrid">\$\{labLibraryCardHtml/);
+  assert.match(app, /UNDER_MORE = new Set\(\[[^\]]*'library'/);
+  assert.match(app, /panel === 'library'\) LIBRARY\.show/);
 });
