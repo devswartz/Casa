@@ -13,7 +13,8 @@ Code: `ios/Casa/Dictation.swift` (engine, session, recogniser),
 `DictationWatchdog`, `DictationProblem`, all pure and covered by tests),
 `ios/Casa/DictationAudio.swift` (the session settings and the remote-play
 quiet window). Tests: `ios/CasaTests/ComposerTests.swift`,
-`DictationAudioTests.swift`, `DictationReliabilityTests.swift`.
+`DictationAudioTests.swift`, `DictationReliabilityTests.swift`,
+`DictationDuplicationTests.swift`.
 
 ## States
 
@@ -38,9 +39,40 @@ One dictation is made of one or more **attempts**, each with a fresh
   server limit or with a final result after a pause: dictation carries on
   until stop is tapped
 
-Each new attempt re-anchors the insert after the words already placed, so
-earlier text is never replaced. `DictationTranscript` also spots a new
-transcript starting inside one task after a pause (the build 89 fix).
+Only one attempt is ever live. Each has a generation number; every callback
+(audio buffer, recognition result, watchdog tick, the 5 s stop grace) checks
+it and is dropped once that attempt is torn down, so a cancelled task's late
+result lands nowhere (logged as "ignored a result from a closed task").
+
+## How words land in the draft
+
+Each attempt anchors a `DictationInsert` at the cursor when it starts (so
+earlier words stay). Every result, partial or final, **replaces** that
+attempt's text between the anchor and the rest of the draft; nothing is ever
+appended on top of what the attempt already placed. `DictationTranscript`
+turns the attempt's results into that text:
+
+- the recogniser sends the whole transcript so far on each result, so a
+  result normally just replaces the last one;
+- after a pause it may start a new transcript inside the same task (only the
+  words since the pause): the earlier words are kept in front of it (the
+  build 89 "a pause replaces my words" fix);
+- a result whose first words match the current ones is a revision, whatever
+  its timestamps say;
+- a final result is never a new transcript (it ends the task). If it repeats
+  the words kept from before a pause and goes on, it replaces all of them.
+
+**Build 98 symptom: "dictation puts two copies of what I said".** Partial
+results report segment timestamps of **0**; only the final result carries
+real ones. The pause detector read "first word started at 0, now at 1.4 s"
+as a new transcript and re-anchored after the words, so the final copy was
+placed after the partial copy: "hello there how are you Hello there, how are
+you?". It happened on every stop where speech began more than 0.75 s after
+the tap, and on every task that ended by itself (a pause, the ~1 minute
+limit), which 2e48fe5 made common by carrying on. Fixed by treating a time of
+0 as unknown, the revision and final rules above, and keeping the insert
+anchored for the whole attempt. The `[Dictation]` log now prints the start
+time of the first and final result, so Console shows the 0 -> real jump.
 
 ## Failure modes, and what the bar says
 
@@ -89,19 +121,23 @@ Devon's script, about 5 minutes. If anything fails, note the exact line the
 bar showed. A Mac with Console.app filtered on `[Dictation]` shows the full
 story.
 
-1. Open a Claude chat. Tap the mic and say a sentence. Words should appear
-   within about 2 s. Tap stop: the punctuation settles and the mic goes back
-   to an outline.
+1. Open a Claude chat. Tap the mic, wait about 2 s, then say "hello there,
+   how are you". Words should appear within about 2 s. Tap stop: the
+   punctuation settles, the mic goes back to an outline, and the sentence is
+   in the box **once** (build 98 showed it twice here).
 2. Tap the mic, say a sentence, wait 5 s, then say another. Both sentences
-   stay.
+   stay, each once, in order. Tap stop and check again after the punctuation
+   settles.
 3. Tap the mic and keep talking (or read something aloud) for about 90 s.
-   Dictation should not stop by itself at around 60 s, and all the text
-   should stay.
+   Dictation should not stop by itself at around 60 s, all the text should
+   stay, and no part should appear twice (look around the 60 s mark).
 4. Tap the mic and say nothing. Within about 20 s a line should appear
    ("heard no speech"), and the mic should reset. It must never stay lit
    with no line.
-5. Tap stop, then tap the mic again at once. It should start listening
-   again.
+5. Type "Note:" in the box, tap the mic, say "buy milk", tap stop, then tap
+   the mic again at once and say "and eggs". It should start listening again,
+   and the box should read "Note: Buy milk. And eggs." (or similar), with
+   nothing repeated.
 6. With AirPods connected, repeat step 1. Then take one AirPod out while
    dictating: dictation should either carry on or show a line.
 7. Play music in Apple Music, open Casa, dictate, then stop. The music

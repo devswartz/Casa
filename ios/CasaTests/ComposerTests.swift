@@ -304,11 +304,16 @@ final class ComposerTests: XCTestCase {
     func testTranscriptRestartDetection() {
         var t = DictationTranscript()
         XCTAssertFalse(t.restarted("", start: nil))
-        XCTAssertFalse(t.restarted("hello there", start: 1))
+        XCTAssertFalse(t.restarted("hello there", start: 1), "nothing to restart from yet")
+        XCTAssertEqual(t.feed("hello there", start: 1), "hello there")
         XCTAssertFalse(t.restarted("hello there friend", start: 1.1))
+        XCTAssertEqual(t.feed("hello there friend", start: 1.1), "hello there friend")
         XCTAssertTrue(t.restarted("so", start: 5))
+        XCTAssertEqual(t.feed("so", start: 5), "hello there friend so")
         XCTAssertFalse(t.restarted("so then", start: 5))
+        XCTAssertEqual(t.feed("so then", start: 5), "hello there friend so then")
         t.reset()
+        XCTAssertEqual(t.text, "")
         XCTAssertFalse(t.restarted("so", start: 9), "the first result of a fresh attempt is never a restart")
     }
 

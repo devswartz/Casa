@@ -179,7 +179,9 @@ final class ComposerModel: ObservableObject {
         let run = beginDictationInsert()
         dictation.start(.init(
             began: { [weak self] in self?.dictationListening(run: run) },
-            text: { [weak self] transcript, start in self?.dictated(transcript, start: start, run: run) },
+            text: { [weak self] transcript, start, final in
+                self?.dictated(transcript, start: start, final: final, run: run)
+            },
             ended: { [weak self] problem in self?.dictationEnded(problem, run: run) },
             note: { [weak self] line in
                 guard let self, run == self.dictationRun else { return }
@@ -206,15 +208,15 @@ final class ComposerModel: ObservableObject {
     }
 
     /// One (partial or final) transcript, the whole of it so far.
-    /// After a pause the recogniser may start over inside the same task; the
-    /// words already placed are then committed, not replaced.
-    func dictated(_ words: String, start: TimeInterval? = nil, run: Int) {
-        guard run == dictationRun, var insert else { return }
-        if transcript.restarted(words, start: start) {
-            insert = DictationInsert(text: text, cursor: cursor)
-            self.insert = insert
-        }
-        let (t, c) = insert.apply(words)
+    /// The insert stays anchored where this attempt began, and the attempt's
+    /// whole text (DictationTranscript: earlier transcripts of the task after
+    /// a pause, then the current one) replaces what it placed before. Build
+    /// 98 re-anchored after the words on a suspected restart instead, and a
+    /// final result misjudged as one was placed a second time.
+    func dictated(_ words: String, start: TimeInterval? = nil, final: Bool = false, run: Int) {
+        guard run == dictationRun, let insert else { return }
+        let (t, c) = insert.apply(transcript.feed(words, start: start, final: final))
+        guard t != text else { return }
         setText(t, cursor: c)
         saveDraft()
     }

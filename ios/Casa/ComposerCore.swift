@@ -166,40 +166,109 @@ struct DictationInsert: Equatable {
 }
 
 /*
- * Spotting that the recogniser started a NEW transcript inside one task.
+ * One attempt's words, as the recogniser reports them, turned into the text
+ * that attempt has placed. The caller anchors a DictationInsert where the
+ * attempt began and applies `feed`'s answer to it, so every result REPLACES
+ * this attempt's text; nothing is ever appended twice.
  *
- * After a pause SFSpeechRecognizer often carries on in the same task but
- * reports only the words since the pause: the "whole transcript so far" is
- * now short and unrelated to the last one. Replacing the old words with it
- * is the bug Devon hit ("if I pause and then start talking again, it will
- * replace the original things I said"). When this says `true` the caller
- * commits what is in the draft (re-anchors its DictationInsert after it)
- * before applying the new transcript.
+ * SFSpeechRecognizer reports the whole transcript so far on every result, but
+ * after a pause it often carries on in the same task reporting only the words
+ * since the pause. Replacing the old words with those is the bug Devon hit
+ * ("if I pause and then start talking again, it will replace the original
+ * things I said"). So a result that begins a NEW transcript moves the current
+ * words into `committed` and the new ones follow them.
  *
- * Signal 1, when the engine gives it: the first segment's start time. In a
+ * Build 98 ("dictation writes everything twice"): the restart test trusted
+ * the first segment's start time, and partial results report segment
+ * timestamps of 0; only the final result carries real ones. Every final
+ * result (on stop, or when a task ends on its own after a pause or the
+ * ~1 minute limit) therefore looked like a restart whenever speech began more
+ * than 0.75 s into the task, and the final copy of the words was placed after
+ * the partial copy. Now:
+ *  - a final result is never a new transcript (it ends the task);
+ *  - a time of 0 (or none) is unknown, and the text signal decides;
+ *  - a result whose first words match the current words is a revision of
+ *    them, whatever the times say ("hello there" -> "Hello there.");
+ *  - a result that repeats the committed words and goes on (a final that
+ *    carries the whole task's transcript) replaces everything, not appends.
+ *
+ * Signal 1, when both times are real: the first segment's start. In a
  * continuing transcript it is fixed; after a restart it jumps forward.
  * Signal 2, otherwise: the new text does not begin with the old text's first
  * word and is shorter than the old text (a revision keeps growing; a restart
  * drops back), so a late revision of the tail never splits a sentence.
  */
 struct DictationTranscript: Equatable {
-    private var text = ""
+    /// Earlier transcripts of this attempt (before pauses), in order.
+    private(set) var committed: [String] = []
+    /// The transcript the recogniser is reporting now.
+    private(set) var current = ""
     private var start: TimeInterval?
 
     /// Forget everything (a new attempt or a new dictation).
     mutating func reset() { self = DictationTranscript() }
 
-    /// Feed one result; true when it begins a new transcript. Empty text is ignored.
-    mutating func restarted(_ new: String, start newStart: TimeInterval? = nil) -> Bool {
+    /// Everything this attempt has placed.
+    var text: String { (committed + [current]).filter { !$0.isEmpty }.joined(separator: " ") }
+
+    /// Feed one result; the attempt's whole text after it. Empty results
+    /// change nothing. A `final` result ends its task, so it can never begin
+    /// a new transcript: it revises the current words, or all of them.
+    mutating func feed(_ new: String, start newStart: TimeInterval? = nil, final: Bool = false) -> String {
         let words = new.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !words.isEmpty else { return false }
-        defer { text = words; start = newStart ?? start }
-        guard !text.isEmpty else { return false }
-        if let a = start, let b = newStart { return b > a + 0.75 }
-        func first(_ s: String) -> String { s.split(separator: " ").first.map { $0.lowercased() } ?? "" }
-        let (o, n) = (first(text), first(words))
-        let sameStart = n.hasPrefix(o) || o.hasPrefix(n)
-        return !sameStart && words.count < text.count
+        guard !words.isEmpty else { return text }
+        if !committed.isEmpty, Self.repeats(Self.words(committed.joined(separator: " ")), in: Self.words(words)) {
+            committed = []
+        } else if !final, restarted(words, start: newStart) {
+            committed.append(current)
+        }
+        current = words
+        start = Self.known(newStart) ?? start
+        return text
+    }
+
+    /// True when `new` begins a new transcript rather than revising `current`.
+    /// Does not change anything; `feed` does.
+    func restarted(_ new: String, start newStart: TimeInterval? = nil) -> Bool {
+        let words = new.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !words.isEmpty, !current.isEmpty else { return false }
+        let (o, n) = (Self.words(current), Self.words(words))
+        if Self.revises(o, n) { return false }
+        if let a = start, let b = Self.known(newStart) { return b > a + 0.75 }
+        let (fo, fn) = (o.first ?? "", n.first ?? "")
+        let sameStart = !fo.isEmpty && !fn.isEmpty && (fn.hasPrefix(fo) || fo.hasPrefix(fn))
+        return !sameStart && words.count < current.count
+    }
+
+    /// A start time of 0 is what partial results report: unknown, not "at 0 s".
+    private static func known(_ t: TimeInterval?) -> TimeInterval? {
+        guard let t, t > 0 else { return nil }
+        return t
+    }
+
+    /// Lowercased words without punctuation, so "Hello there." equals "hello there".
+    static func words(_ s: String) -> [String] {
+        s.lowercased()
+            .split(whereSeparator: { $0.isWhitespace })
+            .map { String($0.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) }) }
+            .filter { !$0.isEmpty }
+    }
+
+    /// `new` revises `old`: the same first two words (or the same only word).
+    /// Times can say otherwise (a final result's real times against a
+    /// partial's), but the same opening words are the same speech.
+    static func revises(_ old: [String], _ new: [String]) -> Bool {
+        let need = min(2, old.count, new.count)
+        guard need > 0 else { return false }
+        return Array(old.prefix(need)) == Array(new.prefix(need))
+    }
+
+    /// `new` starts by repeating `old` (allowing the recogniser to change a
+    /// few words) and goes on: a final result carrying the whole transcript.
+    static func repeats(_ old: [String], in new: [String]) -> Bool {
+        guard !old.isEmpty, new.count > old.count, old.first == new.first else { return false }
+        let same = zip(old, new).filter { $0 == $1 }.count
+        return Double(same) >= Double(old.count) * 0.6
     }
 }
 

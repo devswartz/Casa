@@ -41,8 +41,9 @@ final class Dictation: ObservableObject {
     struct Handlers {
         /// An attempt is listening; words from now on start a new transcript.
         var began: () -> Void
-        /// The whole transcript of the current attempt so far, and when its first word began.
-        var text: (String, TimeInterval?) -> Void
+        /// The whole transcript of the current attempt so far, when its first
+        /// word began (0 on partial results), and whether it is the task's final result.
+        var text: (String, TimeInterval?, Bool) -> Void
         /// Called exactly once per start(): nil when it simply stopped, else
         /// the reason it could not work or stopped by itself.
         var ended: (String?) -> Void
@@ -78,6 +79,11 @@ final class Dictation: ObservableObject {
     /// leaves the task alive and silent (the "lights up, no words" shape).
     private var recognizer: SFSpeechRecognizer?
     private var attempt: Attempt?
+    /// Bumped whenever an attempt starts or is torn down. Every callback (tap,
+    /// recognition result, watchdog, stop grace) carries the generation it was
+    /// made for and is dropped when it no longer matches, so at most ONE task
+    /// ever delivers words: a cancelled task's late result lands nowhere.
+    private var generation = 0
     private var handlers: Handlers?
     private var watch = DictationWatchdog.Budget()
     private var userStopped = false
@@ -204,6 +210,8 @@ final class Dictation: ObservableObject {
     private func startAttempt(onDevice: Bool) {
         guard recording, let recognizer, let handlers else { return }
         tearDownAttempt(cancelTask: true)
+        generation += 1
+        let gen = generation
         let a = Attempt(onDevice: onDevice)
         a.request.shouldReportPartialResults = true
         a.request.addsPunctuation = true
@@ -221,7 +229,7 @@ final class Dictation: ObservableObject {
             let rms = Dictation.rms(of: buffer)
             let level = Dictation.level(rms: rms)
             DispatchQueue.main.async {
-                guard let self, let a, self.attempt === a else { return }
+                guard let self, let a, self.generation == gen, self.attempt === a else { return }
                 a.buffers += 1
                 if rms > 0 { a.live += 1 }
                 if level >= DictationWatchdog.loudLevel { a.loud += 1 }
@@ -241,7 +249,10 @@ final class Dictation: ObservableObject {
         Dictation.log("attempt started: \(onDevice ? "on-device" : "server"), \(Int(format.sampleRate)) Hz x\(format.channelCount)")
         a.task = recognizer.recognitionTask(with: request) { [weak self, weak a] result, error in
             DispatchQueue.main.async {
-                guard let self, let a, self.attempt === a else { return }
+                guard let self, let a, self.generation == gen, self.attempt === a else {
+                    if result?.isFinal == true || error != nil { Dictation.log("ignored a result from a closed task") }
+                    return
+                }
                 self.handle(a, result: result, error: error)
             }
         }
@@ -255,13 +266,14 @@ final class Dictation: ObservableObject {
             if words.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 a.emptyResults += 1
             } else {
-                if !a.gotResult { Dictation.log("first words after \(a.buffers) buffers") }
+                let start = result.bestTranscription.segments.first?.timestamp
+                if !a.gotResult { Dictation.log("first words after \(a.buffers) buffers (start=\(start ?? -1))") }
                 a.gotResult = true
                 heardAny = true
-                handlers?.text(words, result.bestTranscription.segments.first?.timestamp)
+                handlers?.text(words, start, result.isFinal)
             }
             if result.isFinal {
-                Dictation.log("final result (words=\(a.gotResult), userStopped=\(userStopped))")
+                Dictation.log("final result (words=\(a.gotResult), start=\(result.bestTranscription.segments.first?.timestamp ?? -1), userStopped=\(userStopped))")
                 return taskEnded(a, reason: "it stopped without recognising any words")
             }
         }
@@ -297,8 +309,9 @@ final class Dictation: ObservableObject {
     /// Judges the attempt every `patience` seconds for as long as it lives.
     private func armWatchdog(for a: Attempt) {
         watchdog?.cancel()
+        let gen = generation
         let item = DispatchWorkItem { [weak self, weak a] in
-            guard let self, let a, self.attempt === a, self.recording else { return }
+            guard let self, let a, self.generation == gen, self.attempt === a, self.recording else { return }
             self.tick(a)
         }
         watchdog = item
@@ -391,8 +404,9 @@ final class Dictation: ObservableObject {
             a.engine = nil
             a.request.endAudio()
             // A task that never answers is not left running for ever.
+            let gen = generation
             DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self, weak a] in
-                guard let self, let a, self.attempt === a else { return }
+                guard let self, let a, self.generation == gen, self.attempt === a else { return }
                 Dictation.log("no final result 5 s after stop; closing")
                 self.finish()
             }
@@ -420,6 +434,7 @@ final class Dictation: ObservableObject {
 
     private func tearDownAttempt(cancelTask: Bool) {
         guard let a = attempt else { return }
+        generation += 1
         a.engine?.stop()
         a.engine?.inputNode.removeTap(onBus: 0)
         a.engine = nil
