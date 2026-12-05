@@ -835,6 +835,12 @@ async function renderLab(key = null) {
       for (const d of el.querySelectorAll('details.mnt-case[open]')) void maintCase(d);
       return;
     }
+    // Lab → OBD: read-only bridge status, its own lazily loaded renderer.
+    if (key === 'obd') {
+      if (LAB.obdView && LAB.detail) el.innerHTML = LAB.obdView.obdHtml(LAB.detail, Date.now(), { inApp: !!window.webkit?.messageHandlers });
+      else el.innerHTML = '<p class="empty">loading…</p>';
+      return;
+    }
     if (key) el.innerHTML = LAB.detail ? labDetailHtml(LAB.detail) : '<p class="empty">loading…</p>';
     else el.innerHTML = LAB.panels ? labOverviewHtml(LAB.panels, LAB.at, LAB.actions, LAB.links) : '<p class="empty">loading…</p>';
   };
@@ -877,6 +883,9 @@ async function renderLab(key = null) {
   try {
     if (key === 'maintenance') {
       LAB.detail = { ...(await apiJson('/api/v1/maint/overview')), key: 'maintenance' };
+    } else if (key === 'obd') {
+      LAB.obdView ??= await import('./obd-view.js?v=55');
+      LAB.detail = { ...(await apiJson('/api/v1/obd/status')), key: 'obd' };
     } else if (key) {
       LAB.detail = await apiJson('/api/v1/lab/' + encodeURIComponent(key));
     } else {
@@ -901,6 +910,15 @@ async function renderLab(key = null) {
     if (LAB.key === 'agent') return;
     renderLab(LAB.key);
   }, 30_000);
+  // The OBD page is watched while a tool on CT105 is talking to the truck:
+  // a few seconds, not thirty.
+  clearInterval(LAB.obdTimer);
+  if (key === 'obd') {
+    LAB.obdTimer = setInterval(() => {
+      if (S.view !== 'lab' || LAB.key !== 'obd' || document.hidden) { clearInterval(LAB.obdTimer); return; }
+      renderLab('obd');
+    }, 3_000);
+  }
 }
 
 /* --------------------------------------------------------------- cameras */

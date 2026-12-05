@@ -840,8 +840,13 @@ const presenceFault = (): string | null => {
 /* Admin only: a `maintenance` surface if the policy defines one, else `audit` (also admin-only). */
 const maintSurface = () => (policy.surfaces as Record<string, unknown>)['maintenance'] ? 'maintenance' : 'audit';
 /* A quiet text link on Lab, not a card or a tab (docs/maintenance-layer.md §11). */
-const labLinks = (role: string) => (canSurface(policy, role, maintSurface()).allow
-  ? [{ key: 'maintenance', label: 'Maintenance' }, { key: 'docs', label: 'Docs' }] : []);
+/* `obd` is declared further down (with its sockets); read at request time. */
+const obdEnabled = (): boolean => obd !== null;
+const labLinks = (role: string) => [
+  ...(canSurface(policy, role, maintSurface()).allow ? [{ key: 'maintenance', label: 'Maintenance' }, { key: 'docs', label: 'Docs' }] : []),
+  // OBD bridge: admin only, and only when the bridge is enabled (CASA_OBD_SHIM_TOKEN).
+  ...(obdEnabled() && role === 'admin' ? [{ key: 'obd', label: 'OBD' }] : []),
+];
 registerRoutes(app, { policy, audit, ha, push, chat, people, creds, accents: personAccents, avatars, fun, presenceFault, labLinks, phoneHealth });
 /* Home Assistant -> phone push (src/ha-notify.ts, docs/ha-notify.md). */
 const haNotify = new HaNotify({
