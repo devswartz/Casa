@@ -6,7 +6,7 @@
 <link rel="stylesheet" href="/assets/legal.css?v=55">
 <main>
 <h1>Privacy Policy</h1>
-<p class="sub">Casa · last updated 4 December 2026</p>
+<p class="sub">Casa · last updated 5 December 2026</p>
 
 <p>Casa is a private app for one household. It is a client for a server that the
 household runs on its own hardware, at home. There is no Casa company, no Casa
@@ -47,6 +47,9 @@ people who run the server — not us, because there is no us.</p>
     <td>The household's own audiobook server</td></tr>
 <tr><td>Location, only if you turn it on (see below)</td>
     <td>Live location sharing inside the household</td>
+    <td>The household's own server</td></tr>
+<tr><td>Car diagnostic data, only if you use the OBD bridge (see below)</td>
+    <td>Reading a car's diagnostics from the household's own computer</td>
     <td>The household's own server</td></tr>
 </table>
 
@@ -140,6 +143,19 @@ whose <em>other</em> apps report location to the household's home-automation
 system &mdash; this is how features like &ldquo;is anyone home?&rdquo; work. That data is
 reported by those other apps, not by Casa. If you do not want it stored, ask
 whoever runs the server.</p>
+
+<h2>Bluetooth and car diagnostics</h2>
+<p>Casa uses Bluetooth only for its optional OBD bridge, and only after you open the
+OBD screen, choose your OBD-II adapter and turn the bridge on. The app then connects
+to that adapter and passes diagnostic requests from the household's own server to it,
+and the adapter's answers back. These are readings from the car (such as engine data,
+trouble codes and the vehicle identification number) and the adapter's name and
+firmware version. They go only to the household's own server. Casa does not scan for,
+record or send any other Bluetooth device, and does not use Bluetooth to work out
+where you are. By default the bridge only allows requests that read from the car;
+anything that could change the car has to be allowed by you, on the phone, for a few
+minutes at a time. You can turn the bridge off in the app, or turn Bluetooth access
+off for Casa in iOS Settings.</p>
 
 <h2>Cameras and video</h2>
 <p>Camera images and recordings are produced and stored by the household's own
