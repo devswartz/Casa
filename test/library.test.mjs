@@ -322,12 +322,14 @@ test('UI: filter by chip and search (title, note, #tag, project), grouped by pro
   assert.deepEqual(UI.filterItems(items, { q: '#3dprint' }).map((i) => i.title), ['Wall bracket']);
   assert.deepEqual(UI.filterItems(items, { q: 'garage wall' }).map((i) => i.title), ['Wall bracket']);
   assert.deepEqual(UI.groupByProject(items).map(([p, l]) => [p, l.length]), [['Garage', 2], ['Shed', 1]]);
-  const html = UI.libraryListHtml(items, {});
+  const html = UI.itemGridHtml(items, 10);
   assert.ok(html.includes('Roof &#60;plan&#62;') && !html.includes('<plan>'));
   assert.ok(html.includes(`href="#library/${'a'.repeat(16)}"`));
-  assert.match(html, /2 revisions · shared/);
-  assert.match(UI.libraryListHtml([], {}), /Nothing saved yet/);
-  assert.match(UI.libraryListHtml(items, { q: 'zzz' }), /Nothing matches/);
+  assert.match(html, /2 versions/);
+  assert.ok(html.indexOf('Wall bracket') < html.indexOf('Roof') && html.indexOf('Roof') < html.indexOf('Photo'), 'newest first');
+  assert.match(UI.projectGridHtml([]), /Nothing saved yet/);
+  assert.match(UI.itemGridHtml([]), /Nothing matches/);
+  assert.equal(UI.chipsUseful(items), false, 'three items: no chips');
   const chips = UI.chipsHtml(items, 'all');
   assert.match(chips, /Drawings <i>1<\/i>/);
   assert.ok(!chips.includes('PDFs'), 'empty categories are hidden');
@@ -335,13 +337,17 @@ test('UI: filter by chip and search (title, note, #tag, project), grouped by pro
 });
 test('UI: routes, item page, share state', () => {
   assert.deepEqual(parseLibraryRoute('library'), { id: null, rev: null });
+  assert.deepEqual(parseLibraryRoute('library/p/garage%20shelf'), { id: null, rev: null, project: 'garage shelf' });
+  assert.equal(parseLibraryRoute('library/p/%E0%A4%A'), null);
   assert.deepEqual(parseLibraryRoute(`#library/${'a'.repeat(16)}/${'b'.repeat(16)}`), { id: 'a'.repeat(16), rev: 'b'.repeat(16) });
   assert.equal(parseLibraryRoute('library/../x'), null);
   const rev = { id: 'r2', n: 2, filename: 'b.step', size: 10, saved_at: 0, saved_by: 'mgr', note: 'why <now>', tags: ['x'], view: 'cad', derived: { status: 'failed', error: 'e' } };
   const it = { id: 'a'.repeat(16), title: 'T', project: 'P', revs: [rev, { ...rev, id: 'r1', n: 1, note: '' }], shares: [{ token: 't', rev_id: 'r2', created_at: 0, expires_at: null, revoked_at: null, views: 3, url: 'https://h/s/t' }] };
   const h = itemHtml(it, rev, { now: 1 });
-  for (const s of ['Download', 'data-sharebox', 'Revision 2 · latest', 'why &#60;now&#62;', 'Retry preview', 'data-revoke="t"', 'never expires', '3 views']) assert.ok(h.includes(s), s);
-  assert.match(itemHtml(it, it.revs[1], { now: 1 }), /revision 1 of 2/);
+  for (const s of ['Download', 'data-sharebox', 'Version 2 · latest', 'why &#60;now&#62;', 'Retry preview', 'data-revoke="t"', 'never expires', '3 views', '‹ P']) assert.ok(h.includes(s), s);
+  assert.match(itemHtml(it, it.revs[1], { now: 1 }), /version 1 of 2/);
+  const single = itemHtml({ ...it, revs: [rev] }, rev, { now: 1 });
+  assert.ok(!single.includes('Versions') && single.includes('data-delitem') && !single.includes('data-delrev'), 'one version: no versions list');
   assert.equal(UI.shareState({ revoked_at: null, expires_at: 5 }, 6), 'expired');
   assert.equal(UI.shareState({ revoked_at: 1, expires_at: null }, 0), 'revoked');
   assert.equal(UI.shareState({ revoked_at: null, expires_at: null }, 0), 'live');
@@ -726,4 +732,44 @@ test('public /s/<token>/thumb: only the shared revision, never another item; dea
   assert.ok(!page.includes(secret.item.id) && !page.includes(a2.rev.id));
   await f.inject({ method: 'DELETE', url: `/api/v1/library/shares/${token}` });
   assert.equal((await f.inject(`/s/${token}/thumb`)).statusCode, 404);
+});
+
+test('UI: project cards (cover from the newest pictures, count, last update in words) and thumbnails that never show broken', () => {
+  const now = Date.UTC(2026, 11, 5, 12);
+  const it = (id, project, t, view, cat, thumb) => ({ id: id.repeat(16), project, title: `T${id}`, updated_at: t, revisions: 1, shared: 0,
+    head: { id: `r${id}`.padEnd(16, '0'), category: cat, view, ext: view === 'none' ? '.docx' : '.x', filename: 'f', size: 1, note: '', tags: [], thumb } });
+  const list = [it('a', 'Shed', now - 86_400_000, 'image', 'image', 'ok'), it('b', 'Shed', now - 3 * 86_400_000, 'pdf', 'pdf', 'failed'),
+    it('c', 'Garage', now - 1000, 'none', 'other', undefined), it('d', 'Shed', now - 9 * 86_400_000, 'cad', 'cad', 'pending')];
+  const ps = UI.projectsOf(list);
+  assert.deepEqual(ps.map((p) => [p.name, p.items.length]), [['Garage', 1], ['Shed', 3]]);
+  const card = UI.projectCardHtml(ps[1], now);
+  assert.match(card, /href="#library\/p\/Shed"/);
+  assert.match(card, /3 items<\/s><s>Updated yesterday/);
+  assert.match(card, /libcover c2/, 'two of the three have a picture (failed ones do not count)');
+  assert.ok(card.includes(`/api/v1/library/${'a'.repeat(16)}/thumb?rev=ra`) && card.includes(`/api/v1/library/${'d'.repeat(16)}/thumb`));
+  assert.ok(!card.includes(`/api/v1/library/${'b'.repeat(16)}/thumb`));
+  const office = UI.itemCardHtml(list[2], now);
+  assert.ok(!office.includes('<img'), 'no thumbnail: just the icon');
+  assert.match(office, /libph.*<em>DOCX<\/em>/s);
+  assert.match(UI.thumbHtml(list[0].head, '/x'), /<i class="libph">.*<\/i><img class="libtimg"/s, 'the icon sits under the picture');
+  assert.equal(UI.ago(now - 1000, now), 'just now');
+  assert.equal(UI.ago(now - 3 * 86_400_000, now), '3 days ago');
+  assert.equal(UI.ago(now - 15 * 86_400_000, now), '2 weeks ago');
+  assert.match(UI.ago(Date.UTC(2025, 2, 4), now), /^on .*2025/);
+  assert.match(UI.skeletonHtml(3), /libskel/);
+});
+
+test('Lab: Library is a card with a count and a strip of the newest pictures; a failed load says so', async () => {
+  const { labOverviewHtml, labLinksHtml, labLibraryCardHtml } = await import('../web/assets/lab-view.js');
+  const links = [{ key: 'maintenance', label: 'Maintenance' }, { key: 'library', label: 'Library' }];
+  assert.ok(!labLinksHtml(links).includes('#library'), 'no longer a text link');
+  const lib = { items: [{ id: 'a'.repeat(16), project: 'P', updated_at: Date.now(), head: { id: 'r1', view: 'image', ext: '.png', thumb: 'ok' } },
+    { id: 'b'.repeat(16), project: 'Q', updated_at: Date.now() - 1, head: { id: 'r2', view: 'none', ext: '.docx' } }] };
+  const html = labOverviewHtml([], 0, [], links, lib);
+  assert.match(html, /class="pcard wide labcard-lib" href="#library"/);
+  assert.match(html, /2<u>items<\/u>/); assert.match(html, /2 projects · updated today/);
+  assert.ok(html.includes(`/api/v1/library/${'a'.repeat(16)}/thumb?rev=r1`)); assert.match(html, /<em>DOCX<\/em>/);
+  assert.match(labLibraryCardHtml({ err: 'HTTP 500' }), /Could not load: HTTP 500/);
+  assert.match(labLibraryCardHtml(undefined), /Loading/);
+  assert.ok(!labOverviewHtml([], 0, [], [{ key: 'docs', label: 'Docs' }], lib).includes('labcard-lib'), 'only for whoever is shown the Library');
 });

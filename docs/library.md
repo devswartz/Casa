@@ -89,6 +89,7 @@ real runner client end to end over HTTP), `runner/test/library-save.test.mjs`.
 /opt/casa/data/library/blobs/<sha256>        every original, stored once by content
 /opt/casa/data/library/derived/<sha256>.glb  STEP/IGES/BREP converted to a mesh
 /opt/casa/data/library/derived/<sha256>.svg  DXF converted to a drawing
+/opt/casa/data/library/derived/<sha256>.thumb-<view>.webp  the grid thumbnail (see Thumbnails)
 ```
 
 `data/` is gitignored and bind-mounted (`./data:/data`), so it survives
@@ -131,6 +132,50 @@ sha256, saved_at, saved_by, revision number (the chain is `revs.item_id` + `n`).
   circles, arcs, ellipses, splines (approximate), points, text/mtext, block
   inserts. Hatches, dimensions-as-geometry beyond their block, and 3D
   entities are skipped. Output is static SVG with every text escaped.
+
+## Browsing (Lab → Library)
+
+- **Lab** shows a Library card (count, projects, last update, a strip of the
+  five newest pictures); tapping it opens `#library`.
+- `#library`: a grid of **projects** (only projects with saved items), each
+  with a cover made from its newest pictures (one, two, or one large + two
+  small), item count and "Updated 3 days ago". Storage use is a quiet line at
+  the foot; it gets loud from 80%.
+- `#library/p/<project>`: that project's items as thumbnails, newest first,
+  with a type badge. Type chips appear only when a project has 6+ items of 2+
+  kinds. Search is behind the magnifier in the top bar (everything on the
+  landing page, this project on a project page).
+- `#library/<id>`: large preview (3D / drawing / photo / PDF first page on a
+  phone, the inline PDF frame from 900 px), title, note, Download, Share,
+  links, and versions when there is more than one.
+- Skeleton cards while loading; thumbnails fade in over the type's icon, so a
+  missing or failed thumbnail leaves a tidy icon, never a broken image.
+- Screenshots: `npm run build && node tools/library-render/shots.mjs [outdir]`
+  (real store, thumbnailer and routes with generated sample files, phone and
+  desktop, plus `contact-sheet.png`).
+
+## Thumbnails
+
+Made once per stored file (content hash + view) at save time, in the same
+child process as STEP conversion (`dist/library-convert.js thumb …`, 60 s
+limit, at most 2 at once), as a WebP of at most 640 px:
+
+| Type | How |
+|---|---|
+| Images | `sharp` (already a dependency): EXIF-rotated, resized. HEIC fails (sharp's prebuilt libvips has no HEVC) and shows the icon |
+| PDF | page 1 rendered by `pdfjs-dist` onto `@napi-rs/canvas` (prebuilt Skia, no apt packages) |
+| SVG / DXF | `sharp`'s librsvg, on white; a DXF from the SVG made at save time |
+| STEP / IGES / BREP | the converted GLB, drawn by a small software rasteriser in `src/library-convert.ts` (z-buffer, key + fill light, crease lines, 3x supersampled, transparent background) |
+| STL / OBJ / GLB | the same rasteriser on the original. PLY, 3MF, glTF and office files get the type icon |
+
+- Items saved before thumbnails existed get one on first request.
+- Thumbnails count in the storage cap; one that would break a cap is dropped.
+- A failure is recorded (`derived` row `thumb-<view>`, `failed`) and logged
+  (`library: thumbnail failed for <sha> (<view> <ext>): <reason>`); the route
+  answers 404 and the page shows the icon. **Retry preview** remakes it.
+- `GET /api/v1/library/:id/thumb[?rev=]` (admin) and `GET /s/:token/thumb`
+  (the shared revision only; also the share page's poster and `og:image`, so
+  a link pasted into Messages shows the picture).
 
 ## Sharing (open links)
 
@@ -222,7 +267,8 @@ Three caps, all checked before a save is accepted:
 | `DELETE /api/v1/library/:id[?rev=]` | `{deleted:"item"|"revision"}`; files no other revision uses are removed |
 | `GET /api/v1/library/:id/file[?rev=&dl=1]` | the original |
 | `GET /api/v1/library/:id/view[?rev=]` | the GLB / SVG; `409` if the conversion failed |
-| `POST /api/v1/library/:id/reconvert[?rev=]` | rerun the conversion |
+| `GET /api/v1/library/:id/thumb[?rev=]` | the WebP thumbnail; `404 {error:"no_thumbnail", reason}` when there is none |
+| `POST /api/v1/library/:id/reconvert[?rev=]` | rerun the conversion (and the thumbnail) |
 | `POST /api/v1/library/:id/share {rev?, days?}` | `201 {token, url, expires_at, …}`; `days` ∈ 1, 7, 30, absent = never |
 | `DELETE /api/v1/library/shares/:token` | revoke |
 
@@ -236,4 +282,5 @@ saver; never file contents).
 `web/assets/library-view.js` (Lab page), `library-viewer.js` (viewers +
 list helpers, shared), `library-share.js` (share page), `library.css`,
 `web/assets/vendor/three-viewer.js`, `scripts/casa-save`,
-`test/library.test.mjs`, `test/dxf-svg.test.mjs`.
+`test/library.test.mjs`, `test/dxf-svg.test.mjs`, `tools/library-render/`
+(screenshots and sample files).

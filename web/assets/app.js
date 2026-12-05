@@ -708,7 +708,7 @@ function openStream() {
  * metric names, no entity ids and no units — see src/lab.ts for why. How it
  * is drawn lives in lab-view.js, which the design loop imports directly.
  */
-const LAB = { panels: null, actions: [], links: [], detail: null, key: null, at: 0, timer: 0, err: null };
+const LAB = { panels: null, actions: [], links: [], detail: null, key: null, at: 0, timer: 0, err: null, lib: undefined };
 
 /*
  * Renewing the agent's login. Three taps, a browser trip, and a paste.
@@ -836,13 +836,16 @@ async function renderLab(key = null) {
       return;
     }
     if (key) el.innerHTML = LAB.detail ? labDetailHtml(LAB.detail) : '<p class="empty">loading…</p>';
-    else el.innerHTML = LAB.panels ? labOverviewHtml(LAB.panels, LAB.at, LAB.actions, LAB.links) : '<p class="empty">loading…</p>';
+    else el.innerHTML = LAB.panels ? labOverviewHtml(LAB.panels, LAB.at, LAB.actions, LAB.links, LAB.lib) : '<p class="empty">loading…</p>';
   };
 
   // <details> toggle does not bubble: one capturing listener, added once.
   if (!el.dataset.mtoggle) {
     el.dataset.mtoggle = '1';
     el.addEventListener('toggle', (ev) => { if (ev.target.matches?.('details.mnt-case') && ev.target.open) void maintCase(ev.target); }, true);
+    // The Library card's pictures fade in; one that fails is dropped, leaving its type label.
+    el.addEventListener('load', (ev) => { if (ev.target.classList?.contains('libtimg')) ev.target.classList.add('in'); }, true);
+    el.addEventListener('error', (ev) => { if (ev.target.classList?.contains('libtimg')) ev.target.remove(); }, true);
   }
 
   // Wired before the fetch, so a tap during the first load is not swallowed.
@@ -885,6 +888,11 @@ async function renderLab(key = null) {
       LAB.actions = d.actions || [];
       LAB.links = d.links || [];
       LAB.at = d.generated || Date.now();
+      // The Library card's count and picture strip (only for whoever is shown the Library).
+      if (LAB.links.some((l) => l.key === 'library')) {
+        apiJson('/api/v1/library').then((lib) => { LAB.lib = lib; }, (e) => { LAB.lib = { err: e.message }; })
+          .then(() => { if (S.view === 'lab' && !LAB.key) paint(); });
+      }
     }
   } catch (err) {
     LAB.err = /404/.test(err.message) ? 'That panel is not available to you.' : err.message;

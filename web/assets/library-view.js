@@ -1,16 +1,26 @@
 /*
  * Lab → Library (docs/library.md): what Devon saved out of his projects.
  *
- *   #library          grouped by project, type chips, search over title/note/tags
- *   #library/<id>     one item: viewer, note, revisions, Download, Share
+ *   #library               a grid of projects, each with a cover from its newest pictures
+ *   #library/p/<project>   that project's items as a grid of thumbnails, newest first
+ *   #library/<id>[/<rev>]  one item: a large preview, title, note, Download, Share, versions
  *
+ * Search sits behind the magnifier in the top bar: on the landing page it
+ * looks across every project, on a project page inside that project.
  * Data: /api/v1/library (src/library-routes.ts). Viewers: library-viewer.js.
  * FAILS VISIBLY: an unreadable list or item says why and offers Retry.
  */
-import { EXPIRY, chipsHtml, esc, fetchAsFile, fmtDate, fmtSize, inCasaHub, libraryListHtml, mountViewer, shareState } from './library-viewer.js?v=59';
+import {
+  EXPIRY, ago, chipsHtml, chipsUseful, esc, fetchAsFile, filterItems, fmtDate, fmtSize, inCasaHub, itemGridHtml, mountViewer,
+  projectGridHtml, projectHref, projectsOf, shareState, skeletonHtml, thumbHtml, typeIcon, wireThumbs, TYPE_LABEL,
+} from './library-viewer.js?v=59';
 
+/** { id, rev } for an item, { project } for a project page, all null for the landing page; null if not a Library route. */
 export function parseLibraryRoute(route) {
-  const m = /^library(?:\/([0-9a-f]{16}))?(?:\/([0-9a-f]{16}))?$/.exec(String(route || '').replace(/^#/, ''));
+  const r = String(route || '').replace(/^#/, '');
+  const p = /^library\/p\/([^/]+)$/.exec(r);
+  if (p) { try { return { id: null, rev: null, project: decodeURIComponent(p[1]) }; } catch { return null; } }
+  const m = /^library(?:\/([0-9a-f]{16}))?(?:\/([0-9a-f]{16}))?$/.exec(r);
   return m ? { id: m[1] || null, rev: m[2] || null } : null;
 }
 
@@ -31,41 +41,49 @@ export function usageHtml(u) {
 export function itemHtml(it, rev, { now = Date.now(), origin = '' } = {}) {
   const head = it.revs[0];
   const live = it.shares;
-  return `<div class="dbar"><button class="back" data-back type="button">‹ Library</button><b>${esc(it.title)}</b></div>
+  const one = it.revs.length === 1;
+  const ext = String(rev.ext || '').replace(/^\./, '').toUpperCase();
+  const label = TYPE_LABEL[rev.view] || 'File';
+  return `<div class="dbar libtop"><button class="back" data-back type="button">‹ ${esc(it.project)}</button><b></b></div>
     <div class="libitem">
-      <p class="dmeta">${esc(it.project)} · ${esc(fmtDate(rev.saved_at))} · ${esc(rev.filename)} · ${fmtSize(rev.size)}${rev.saved_by ? ` · saved by ${esc(rev.saved_by)}` : ''}</p>
-      ${rev.id !== head.id ? `<p class="libold">You are looking at revision ${rev.n} of ${head.n}. <a href="#library/${esc(it.id)}">Show the latest</a></p>` : ''}
+      <div class="libview v-${esc(rev.view)}" data-viewer></div>
+      <div class="libhead">
+        <span class="libbadge t-${esc(rev.category || 'other')}">${esc(label)}</span>
+        <h1>${esc(it.title)}</h1>
+        <p class="libmeta">${esc(it.project)} · Saved ${esc(ago(rev.saved_at, now))}${ext ? ` · ${esc(ext)}` : ''} · ${fmtSize(rev.size)}</p>
+      </div>
+      ${rev.id !== head.id ? `<p class="libold">You are looking at version ${rev.n} of ${head.n}. <a href="#library/${esc(it.id)}">Show the latest</a></p>` : ''}
       ${rev.note ? `<p class="libnotes">${esc(rev.note)}</p>` : ''}
       ${rev.tags.length ? `<p class="libtags">${rev.tags.map((t) => `<em>#${esc(t)}</em>`).join(' ')}</p>` : ''}
-      <div class="libview" data-viewer></div>
       <div class="libacts">
-        <a class="libbtn" data-dl href="/api/v1/library/${esc(it.id)}/file?rev=${esc(rev.id)}&dl=1" download="${esc(rev.filename)}">Download</a>
+        <a class="libbtn primary" data-dl href="/api/v1/library/${esc(it.id)}/file?rev=${esc(rev.id)}&dl=1" download="${esc(rev.filename)}">Download</a>
         <button class="libbtn" type="button" data-sharebox>Share</button>
         ${rev.derived?.status === 'failed' ? '<button class="libbtn" type="button" data-reconvert>Retry preview</button>' : ''}
       </div>
       <div class="libshare-box" data-sharepanel hidden>
-        <p>Anyone with the link can view and download <b>this revision</b>. No sign-in.</p>
+        <p>Anyone with the link can view and download <b>this version</b>. No sign-in.</p>
         <div class="librow2"><select data-exp>${EXPIRY.map(([v, l]) => `<option value="${v}">${esc(l)}</option>`).join('')}</select>
-          <button class="libbtn" type="button" data-mklink>Create link</button></div>
+          <button class="libbtn primary" type="button" data-mklink>Create link</button></div>
         <div data-newlink></div>
       </div>
       ${live.length ? `<h3>Links</h3><div class="dlist">${live.map((s) => {
         const st = shareState(s, now);
-        return `<div class="drow libsharerow"><b>${st === 'live' ? 'Open link' : st === 'revoked' ? 'Revoked' : 'Expired'} · rev ${it.revs.find((r) => r.id === s.rev_id)?.n ?? '?'}</b>
+        return `<div class="drow libsharerow"><b>${st === 'live' ? 'Open link' : st === 'revoked' ? 'Revoked' : 'Expired'}${one ? '' : ` · version ${it.revs.find((r) => r.id === s.rev_id)?.n ?? '?'}`}</b>
           <s>made ${esc(fmtDate(s.created_at))} · ${s.expires_at ? `${st === 'expired' ? 'expired' : 'expires'} ${esc(fmtDate(s.expires_at))}` : 'never expires'} · ${s.views} ${s.views === 1 ? 'view' : 'views'}</s>
           ${st === 'live' ? `<span class="librow2"><button type="button" class="libbtn" data-sendlink="${esc(s.url || `${origin}/s/${s.token}`)}">Share…</button><button type="button" class="libbtn" data-revoke="${esc(s.token)}">Revoke</button></span>` : ''}</div>`;
       }).join('')}</div>` : ''}
-      <h3>Revisions <i>${it.revs.length}</i></h3>
+      ${one ? '' : `<h3>Versions <i>${it.revs.length}</i></h3>
       <div class="dlist">${it.revs.map((r) => `<a class="drow${r.id === rev.id ? ' on' : ''}" href="#library/${esc(it.id)}${r.id === head.id ? '' : `/${esc(r.id)}`}">
-        <b>Revision ${r.n}${r.id === head.id ? ' · latest' : ''}</b>
-        <s>${esc(fmtDate(r.saved_at))} · ${esc(r.filename)} · ${fmtSize(r.size)}${r.saved_by ? ` · ${esc(r.saved_by)}` : ''}</s>
-        ${r.note ? `<span>${esc(r.note.length > 140 ? `${r.note.slice(0, 140)}…` : r.note)}</span>` : ''}</a>`).join('')}</div>
-      <p class="libdanger"><button type="button" data-delrev>Delete this revision</button> · <button type="button" data-delitem>Delete the whole item</button></p>
+        <b>Version ${r.n}${r.id === head.id ? ' · latest' : ''}</b>
+        <s>${esc(fmtDate(r.saved_at))} · ${esc(r.filename)} · ${fmtSize(r.size)}</s>
+        ${r.note ? `<span>${esc(r.note.length > 140 ? `${r.note.slice(0, 140)}…` : r.note)}</span>` : ''}</a>`).join('')}</div>`}
+      <p class="libfile">${esc(rev.filename)}${rev.saved_by ? ` · saved by ${esc(rev.saved_by)}` : ''}</p>
+      <p class="libdanger">${one ? '<button type="button" data-delitem>Delete</button>' : '<button type="button" data-delrev>Delete this version</button> · <button type="button" data-delitem>Delete all versions</button>'}</p>
     </div>`;
 }
 
 export function createLibrary({ host, api, apiJson, go }) {
-  const S = { q: '', cat: 'all', data: null, err: null, item: null, viewer: null, token: 0, file: null };
+  const S = { q: '', cat: 'all', data: null, err: null, item: null, viewer: null, token: 0, file: null, project: undefined, search: false };
   const el = () => host();
   const toast = (t) => {
     let b = el().querySelector('.dtoast');
@@ -79,20 +97,43 @@ export function createLibrary({ host, api, apiJson, go }) {
     try { await navigator.clipboard.writeText(url); toast('Link copied'); } catch { toast(url); }
   };
 
-  async function showList() {
+  /** The project a page shows, matched without regard to case (routes arrive lower-cased). */
+  const projectNamed = (name) => (S.data ? projectsOf(S.data.items).find((p) => p.name.toLowerCase() === String(name).toLowerCase()) : null);
+
+  /** The landing page (project === null) or one project's grid. Shows what it already has at once, then refreshes. */
+  async function showList(project = null) {
     const tok = ++S.token; S.item = null; stopViewer();
+    if (S.project !== project) { S.cat = 'all'; S.q = ''; S.search = false; }
+    S.project = project;
     const paint = () => {
-      const l = el().querySelector('[data-llist]'); const c = el().querySelector('[data-chips]');
+      const root = el(); const l = root.querySelector('[data-llist]');
       if (!l) return;
+      const t = root.querySelector('[data-title]'); const sub = root.querySelector('[data-sub]'); const c = root.querySelector('[data-chips]');
       if (S.err) { l.innerHTML = `<p class="derr">${esc(S.err)} <button type="button" data-retry>Retry</button></p>`; return; }
-      if (!S.data) { l.innerHTML = '<p class="empty">loading…</p>'; return; }
-      const u = el().querySelector('[data-usage]'); if (u) u.innerHTML = usageHtml(S.data.usage);
-      c.innerHTML = chipsHtml(S.data.items, S.cat);
-      l.innerHTML = libraryListHtml(S.data.items, { q: S.q, cat: S.cat });
+      if (!S.data) { l.innerHTML = skeletonHtml(project ? 6 : 4); return; }
+      const now = Date.now();
+      const u = root.querySelector('[data-usage]'); if (u) u.innerHTML = project || !S.data.items.length ? '' : usageHtml(S.data.usage);
+      if (project === null) {
+        const ps = projectsOf(S.data.items);
+        if (t) t.textContent = 'Library';
+        if (sub) sub.textContent = S.data.items.length ? `${ps.length} ${ps.length === 1 ? 'project' : 'projects'} · ${S.data.items.length} ${S.data.items.length === 1 ? 'item' : 'items'}` : '';
+        c.innerHTML = '';
+        l.innerHTML = S.q.trim() ? itemGridHtml(filterItems(S.data.items, { q: S.q }), now, { project: true }) : projectGridHtml(S.data.items, now);
+        return;
+      }
+      const p = projectNamed(project);
+      if (!p) { l.innerHTML = '<div class="libempty">' + typeIcon('folder') + '<b>Nothing here any more</b><p>This project has no saved items. <a href="#library">Back to the Library</a></p></div>'; c.innerHTML = ''; return; }
+      if (t) t.textContent = p.name;
+      if (sub) sub.textContent = `${p.items.length} ${p.items.length === 1 ? 'item' : 'items'} · Updated ${ago(p.updated, now)}`;
+      c.innerHTML = chipsUseful(p.items) ? chipsHtml(p.items, S.cat) : '';
+      l.innerHTML = itemGridHtml(filterItems(p.items, { q: S.q, cat: chipsUseful(p.items) ? S.cat : 'all' }), now);
     };
-    el().innerHTML = `<div class="dbar"><button class="back" data-back type="button">‹ Lab</button><b>Library</b></div>
-      <div class="dsearch"><input type="search" data-q placeholder="Search titles, notes, #tags" value="${esc(S.q)}" autocapitalize="none" autocomplete="off"></div>
-      <div data-usage></div><div class="libchips" data-chips></div><div data-llist></div>`;
+    const name = project === null ? 'Library' : (projectNamed(project)?.name ?? '');
+    el().innerHTML = `<div class="dbar libtop"><button class="back" data-back type="button">‹ ${project === null ? 'Lab' : 'Library'}</button><b></b>
+        <button type="button" class="libsearchbtn${S.search ? ' on' : ''}" data-searchbtn aria-label="Search">${typeIcon('search')}</button></div>
+      <div class="dsearch libsearch" data-searchrow ${S.search ? '' : 'hidden'}><input type="search" data-q placeholder="${project === null ? 'Search everything' : 'Search this project'}" value="${esc(S.q)}" autocapitalize="none" autocomplete="off"></div>
+      <header class="libintro"><h1 data-title>${esc(name)}</h1><p data-sub></p></header>
+      <div class="libchips" data-chips></div><div class="libbody" data-llist></div><div data-usage></div>`;
     paint();
     try { S.data = await apiJson('/api/v1/library'); S.err = null; } catch (e) { S.err = /404/.test(e.message) ? 'The Library is not available to you.' : `Could not load the Library: ${e.message}`; }
     if (tok === S.token) paint();
@@ -101,10 +142,11 @@ export function createLibrary({ host, api, apiJson, go }) {
   async function showItem({ id, rev }, keep = false) {
     const tok = ++S.token; stopViewer(); S.file = null;
     if (!keep || S.item?.id !== id) {
-      el().innerHTML = `<div class="dbar"><button class="back" data-back type="button">‹ Library</button><b>…</b></div><p class="empty">loading…</p>`;
+      el().innerHTML = `<div class="dbar libtop"><button class="back" data-back type="button">‹ Library</button><b></b></div>
+        <div class="libitem"><div class="libview libskel"></div><div class="libhead libskel"><b></b><s></s></div></div>`;
       try { S.item = await apiJson(`/api/v1/library/${id}`); } catch (e) {
         if (tok !== S.token) return;
-        el().innerHTML = `<div class="dbar"><button class="back" data-back type="button">‹ Library</button><b>Library</b></div>
+        el().innerHTML = `<div class="dbar libtop"><button class="back" data-back type="button">‹ Library</button><b></b></div>
           <p class="derr">${/404/.test(e.message) ? 'That item is not in the Library (deleted, or not yours to see).' : `Could not load it: ${esc(e.message)}`} <button type="button" data-retry>Retry</button></p>`;
         return;
       }
@@ -115,8 +157,9 @@ export function createLibrary({ host, api, apiJson, go }) {
     S.rev = r;
     el().innerHTML = itemHtml(it, r, { origin: location.origin });
     const base = `/api/v1/library/${it.id}`;
-    S.viewer = mountViewer(el().querySelector('[data-viewer]'), { view: r.view, ext: r.ext, filename: r.filename, size: r.size, derived: r.derived,
-      file: `${base}/file?rev=${r.id}`, viewUrl: `${base}/view?rev=${r.id}`, download: `${base}/file?rev=${r.id}&dl=1` });
+    S.viewer = mountViewer(el().querySelector('[data-viewer]'), { view: r.view, ext: r.ext, category: r.category, filename: r.filename, size: r.size, derived: r.derived,
+      file: `${base}/file?rev=${r.id}`, viewUrl: `${base}/view?rev=${r.id}`, download: `${base}/file?rev=${r.id}&dl=1`,
+      thumb: r.thumb === 'ok' ? `${base}/thumb?rev=${r.id}` : null });
   }
 
   const reload = () => route(location.hash.slice(1), true);
@@ -124,12 +167,20 @@ export function createLibrary({ host, api, apiJson, go }) {
     const root = el();
     if (root.dataset.lwired) return;
     root.dataset.lwired = '1';
+    wireThumbs(root);
+    const relist = () => showList(S.project);
     root.addEventListener('click', async (ev) => {
       const t = ev.target;
-      if (t.closest('[data-back]')) { ev.preventDefault(); go(S.item ? 'library' : 'lab'); return; }
+      if (t.closest('[data-back]')) { ev.preventDefault(); go(S.item ? projectHref(S.item.project).slice(1) : S.project !== null ? 'library' : 'lab'); return; }
       if (t.closest('[data-retry]')) { S.err = null; S.item = null; reload(); return; }
+      if (t.closest('[data-searchbtn]')) {
+        S.search = !S.search; if (!S.search && S.q) { S.q = ''; void relist(); return; }
+        root.querySelector('[data-searchrow]').hidden = !S.search; t.closest('[data-searchbtn]').classList.toggle('on', S.search);
+        if (S.search) root.querySelector('[data-q]').focus();
+        return;
+      }
       const chip = t.closest('[data-cat]');
-      if (chip) { S.cat = chip.dataset.cat; root.querySelector('[data-chips]').innerHTML = chipsHtml(S.data.items, S.cat); root.querySelector('[data-llist]').innerHTML = libraryListHtml(S.data.items, { q: S.q, cat: S.cat }); return; }
+      if (chip) { S.cat = chip.dataset.cat; void relist(); return; }
       const dl = t.closest('[data-dl]');
       if (dl && inCasaHub()) {
         ev.preventDefault();
@@ -170,24 +221,29 @@ export function createLibrary({ host, api, apiJson, go }) {
       }
       const delRev = t.closest('[data-delrev]'); const delItem = t.closest('[data-delitem]');
       if (delRev || delItem) {
-        const what = delItem || S.item.revs.length === 1 ? `“${S.item.title}” and all ${S.item.revs.length} revision(s)` : `revision ${S.rev.n} of “${S.item.title}”`;
+        const what = S.item.revs.length === 1 ? `“${S.item.title}”` : delItem ? `“${S.item.title}” and all ${S.item.revs.length} versions` : `version ${S.rev.n} of “${S.item.title}”`;
         if (!confirm(`Delete ${what}? Open links to it stop working.`)) return;
         const r = await api(`/api/v1/library/${S.item.id}${delRev ? `?rev=${S.rev.id}` : ''}`, { method: 'DELETE' }).catch(() => ({ ok: false, status: 'network' }));
         if (!r.ok) { toast(`Could not delete: ${r.status}`); return; }
-        const j = await r.json(); const id = S.item.id; S.data = null; S.item = null;
-        toast(j.deleted === 'revision' ? 'Revision deleted' : 'Deleted');
-        if (j.deleted === 'revision' && location.hash === `#library/${id}`) reload(); else go(j.deleted === 'revision' ? `library/${id}` : 'library');
+        const j = await r.json(); const id = S.item.id; const proj = S.item.project; S.data = null; S.item = null;
+        toast(j.deleted === 'revision' ? 'Version deleted' : 'Deleted');
+        if (j.deleted === 'revision' && location.hash === `#library/${id}`) reload(); else go(j.deleted === 'revision' ? `library/${id}` : projectHref(proj).slice(1));
       }
     });
     root.addEventListener('input', (ev) => {
-      if (ev.target.matches('[data-q]') && S.data) { S.q = ev.target.value; root.querySelector('[data-llist]').innerHTML = libraryListHtml(S.data.items, { q: S.q, cat: S.cat }); }
+      if (!ev.target.matches('[data-q]') || !S.data) return;
+      S.q = ev.target.value;
+      const p = S.project === null ? null : projectNamed(S.project);
+      root.querySelector('[data-llist]').innerHTML = S.project === null
+        ? (S.q.trim() ? itemGridHtml(filterItems(S.data.items, { q: S.q }), Date.now(), { project: true }) : projectGridHtml(S.data.items))
+        : itemGridHtml(filterItems(p ? p.items : [], { q: S.q, cat: S.cat }));
     });
   }
 
   function route(r, force = false) {
     wire();
     const p = parseLibraryRoute(r);
-    if (!p || !p.id) return showList();
+    if (!p || !p.id) return showList(p?.project ?? null);
     return showItem(p, !force);
   }
   return { show: route, hide() { stopViewer(); S.token++; }, state: S };

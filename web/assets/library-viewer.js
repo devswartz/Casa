@@ -15,7 +15,7 @@ export const EXPIRY = [['', 'Never expires'], ['1', '1 day'], ['7', '7 days'], [
 export const fmtSize = (n) => (n >= 1073741824 ? `${(n / 1073741824).toFixed(1)} GB` : n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : n >= 1024 ? `${Math.round(n / 1024)} KB` : `${n} B`);
 export const fmtDate = (ms) => new Date(ms).toLocaleDateString([], { day: 'numeric', month: 'short', year: 'numeric' });
 const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
-export const TYPE_LABEL = { model: '3D', cad: '3D', dxf: 'Drawing', svg: 'Drawing', image: 'Image', pdf: 'PDF', none: 'File' };
+export const TYPE_LABEL = { model: '3D', cad: '3D', dxf: 'Drawing', svg: 'Drawing', image: 'Photo', pdf: 'PDF', none: 'File' };
 
 /** Items matching the type chip and the search (title, note, tags, project, file name). */
 export function filterItems(items, { q = '', cat = 'all' } = {}) {
@@ -41,15 +41,94 @@ export function chipsHtml(items, cat) {
   return CATS.filter(([c]) => c === 'all' || n(c) > 0 || c === cat)
     .map(([c, label]) => `<button type="button" class="libchip${c === cat ? ' on' : ''}" data-cat="${c}">${esc(label)} <i>${n(c)}</i></button>`).join('');
 }
-export function libraryListHtml(items, { q = '', cat = 'all' } = {}) {
-  const shown = filterItems(items, { q, cat });
-  if (!items.length) return '<p class="empty">Nothing saved yet. A manager saves files here with scripts/casa-save.</p>';
-  if (!shown.length) return '<p class="empty">Nothing matches.</p>';
-  return groupByProject(shown).map(([project, list]) => `<h3>${esc(project)} <i>${list.length}</i></h3><div class="dlist">${list.map((it) => `
-    <a class="drow librow" href="#library/${esc(it.id)}"><span class="libtype t-${esc(it.head.category)}">${esc(TYPE_LABEL[it.head.view] || 'File')}</span>
-      <b>${esc(it.title)}</b>
-      <s>${esc(it.head.filename)} · ${fmtSize(it.head.size)} · ${esc(fmtDate(it.updated_at))}${it.revisions > 1 ? ` · ${plural(it.revisions, 'revision')}` : ''}${it.shared ? ' · shared' : ''}</s>
-      ${it.head.tags.length ? `<span class="libtags">${it.head.tags.map((t) => `<em>#${esc(t)}</em>`).join(' ')}</span>` : ''}</a>`).join('')}</div>`).join('');
+/** Type chips earn their place only when there is something to tell apart. */
+export const chipsUseful = (items) => items.length >= 6 && new Set(items.map((it) => it.head.category)).size >= 2;
+
+/** "today", "yesterday", "3 days ago", "2 weeks ago", "on 4 Mar", "on 4 Mar 2025". */
+export function ago(ms, now = Date.now()) {
+  const d = new Date(ms); const n = new Date(now);
+  const day = (x) => Date.UTC(x.getFullYear(), x.getMonth(), x.getDate()) / 86_400_000;
+  const days = day(n) - day(d);
+  if (now - ms < 3_600_000 && days === 0) return 'just now';
+  if (days <= 0) return 'today';
+  if (days === 1) return 'yesterday';
+  if (days < 7) return `${days} days ago`;
+  if (days < 35) return plural(Math.floor(days / 7), 'week') + ' ago';
+  return `on ${d.toLocaleDateString([], { day: 'numeric', month: 'short', ...(d.getFullYear() === n.getFullYear() ? {} : { year: 'numeric' }) })}`;
+}
+
+const ICON_PATHS = {
+  cad: '<path d="M12 2.8 20 7.4v9.2l-8 4.6-8-4.6V7.4z"/><path d="M4 7.4 12 12l8-4.6M12 12v9.2"/>',
+  drawing: '<path d="M4 20h16"/><path d="m6 16 9.5-9.5a2.1 2.1 0 0 1 3 3L9 19H6z"/><path d="m14 8 3 3"/>',
+  image: '<rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><circle cx="9" cy="10" r="1.8"/><path d="m4 17 5-4.5 4 3.5 3-2.5 4 3.5"/>',
+  pdf: '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5M8.5 13h7M8.5 16.5h5"/>',
+  other: '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/>',
+  folder: '<path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/>',
+  search: '<circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.5 4.5"/>',
+};
+export const typeIcon = (cat) => `<svg class="libico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICON_PATHS[cat] || ICON_PATHS.other}</svg>`;
+
+/** Where a revision's thumbnail lives (null = this type never has one). */
+export const thumbUrl = (itemId, rev) => (rev && (rev.thumb === 'ok' || rev.thumb === 'pending') ? `/api/v1/library/${itemId}/thumb?rev=${rev.id}` : null);
+
+/**
+ * One preview tile. The type's icon is drawn underneath and the thumbnail fades
+ * in over it once loaded; a thumbnail that fails to load is removed (by the
+ * page's capturing error listener), leaving the icon: never a broken image.
+ */
+export function thumbHtml(rev, src, { big = false } = {}) {
+  const ext = String(rev?.ext || '').replace(/^\./, '').toUpperCase();
+  return `<span class="libth v-${esc(rev?.view || 'none')} t-${esc(rev?.category || 'other')}${big ? ' big' : ''}">
+    <i class="libph">${typeIcon(rev?.category)}${ext ? `<em>${esc(ext.slice(0, 5))}</em>` : ''}</i>${src ? `<img class="libtimg" src="${esc(src)}" alt="" loading="lazy" decoding="async">` : ''}</span>`;
+}
+
+/** Projects with saved media, newest activity first: { name, items (newest first), updated }. */
+export function projectsOf(items) {
+  return groupByProject(items).map(([name, list]) => ({ name, items: list, updated: list[0].updated_at }));
+}
+export const projectHref = (name) => `#library/p/${encodeURIComponent(name)}`;
+
+/** A cover from the project's newest items that have a picture: one large, or one large and two small. */
+function coverHtml(p) {
+  const pics = p.items.filter((it) => thumbUrl(it.id, it.head));
+  const pick = (pics.length ? pics : p.items).slice(0, 3);
+  const tile = (it) => thumbHtml(it.head, thumbUrl(it.id, it.head));
+  if (pick.length >= 3) return `<span class="libcover c3">${tile(pick[0])}<span>${tile(pick[1])}${tile(pick[2])}</span></span>`;
+  if (pick.length === 2) return `<span class="libcover c2">${tile(pick[0])}${tile(pick[1])}</span>`;
+  return `<span class="libcover">${tile(pick[0])}</span>`;
+}
+export function projectCardHtml(p, now = Date.now()) {
+  return `<a class="libcard libproj" href="${esc(projectHref(p.name))}">${coverHtml(p)}
+    <span class="libcap"><b>${esc(p.name)}</b><s>${plural(p.items.length, 'item')}</s><s>Updated ${esc(ago(p.updated, now))}</s></span></a>`;
+}
+export function itemCardHtml(it, now = Date.now(), { project = false } = {}) {
+  const label = TYPE_LABEL[it.head.view] || (it.head.category === 'cad' ? '3D' : 'File');
+  return `<a class="libcard libitemcard" href="#library/${esc(it.id)}">${thumbHtml(it.head, thumbUrl(it.id, it.head))}
+    <span class="libbadge t-${esc(it.head.category)}">${esc(label)}</span>
+    <span class="libcap"><b>${esc(it.title)}</b><s>${project ? `${esc(it.project)} · ` : ''}${esc(ago(it.updated_at, now))}${it.revisions > 1 ? ` · ${plural(it.revisions, 'version')}` : ''}</s></span></a>`;
+}
+export function emptyHtml() {
+  return `<div class="libempty">${typeIcon('folder')}<b>Nothing saved yet</b>
+    <p>When a drawing, model, photo or PDF is saved to the Library, its project shows up here.</p></div>`;
+}
+export function projectGridHtml(items, now = Date.now()) {
+  if (!items.length) return emptyHtml();
+  return `<div class="libgrid projects">${projectsOf(items).map((p) => projectCardHtml(p, now)).join('')}</div>`;
+}
+export function itemGridHtml(list, now = Date.now(), opts = {}) {
+  if (!list.length) return `<div class="libempty small">${typeIcon('search')}<b>Nothing matches</b><p>Try another word, or clear the search.</p></div>`;
+  return `<div class="libgrid">${[...list].sort((a, b) => b.updated_at - a.updated_at).map((it) => itemCardHtml(it, now, opts)).join('')}</div>`;
+}
+/** Grey cards with a soft shimmer while the list loads. */
+export const skeletonHtml = (n = 4, captions = true) => `<div class="libgrid projects">${Array.from({ length: n }, () =>
+  `<span class="libcard libskel"><span class="libcover"><span class="libth"></span></span>${captions ? '<span class="libcap"><b></b><s></s></span>' : ''}</span>`).join('')}</div>`;
+
+/** Fade thumbnails in when they arrive; drop the ones that fail (the type icon below shows instead). Once per root. */
+export function wireThumbs(root) {
+  if (root.dataset.thwired) return;
+  root.dataset.thwired = '1';
+  root.addEventListener('load', (e) => { if (e.target.classList?.contains('libtimg') || e.target.classList?.contains('libposter')) e.target.classList.add('in'); }, true);
+  root.addEventListener('error', (e) => { if (e.target.classList?.contains('libtimg') || e.target.classList?.contains('libposter')) e.target.remove(); }, true);
 }
 export function shareState(s, now = Date.now()) {
   if (s.revoked_at) return 'revoked';
@@ -61,7 +140,7 @@ export function shareState(s, now = Date.now()) {
 
 /** Render the right viewer for one revision into `host`. Returns { destroy }. */
 export function mountViewer(host, o) {
-  // o: { view, ext, filename, size, derived, file, viewUrl, download }
+  // o: { view, ext, filename, size, derived, file, viewUrl, download, thumb? }
   const fail = (msg) => { host.innerHTML = `<p class="liberr">${esc(msg)}</p><p class="libnote"><a class="libbtn" href="${esc(o.download)}" download>Download ${esc(o.filename)}</a></p>`; };
   if ((o.view === 'cad' || o.view === 'dxf') && o.derived?.status !== 'ok') {
     fail(o.derived?.status === 'failed' ? `The preview could not be made: ${o.derived.error || 'conversion failed'}.` : 'The preview is not ready yet.');
@@ -72,20 +151,28 @@ export function mountViewer(host, o) {
     host.querySelector('img').addEventListener('error', () => fail('This image could not be shown in the browser.'));
     return { destroy() {} };
   }
+  // On a phone the first page, large, opens the PDF full screen (an inline frame there shows one page and cannot scroll); wider, the frame.
+  if (o.view === 'pdf' && o.thumb && !window.matchMedia?.('(min-width: 900px)').matches) {
+    host.innerHTML = `<a class="libpdfpage" href="${esc(o.file)}" target="_blank" rel="noopener"><img class="libposter" src="${esc(o.thumb)}" alt=""></a>
+      <p class="libnote libpdfopen"><a href="${esc(o.file)}" target="_blank" rel="noopener">Open full screen</a></p>`;
+    // No page picture after all: the inline frame instead.
+    host.querySelector('img').addEventListener('error', () => mountViewer(host, { ...o, thumb: null }));
+    return { destroy() {} };
+  }
   if (o.view === 'pdf') {
     host.innerHTML = `<iframe class="libpdf" src="${esc(o.file)}" title="${esc(o.filename)}"></iframe>
-      <p class="libnote"><a href="${esc(o.file)}" target="_blank" rel="noopener">Open the PDF full screen</a></p>`;
+      <p class="libnote libpdfopen"><a href="${esc(o.file)}" target="_blank" rel="noopener">Open full screen</a></p>`;
     return { destroy() {} };
   }
   if (o.view === 'svg' || o.view === 'dxf') return panZoom(host, o.view === 'dxf' ? o.viewUrl : o.file, fail);
   if (o.view === 'model' || o.view === 'cad') return model(host, o, fail);
-  host.innerHTML = `<p class="libnote">No preview for ${esc(o.ext || 'this kind of file')} files. Download it to open it in its own app.</p>`;
+  host.innerHTML = `<div class="libnoview">${typeIcon(o.category)}<p>${esc(String(o.ext || '').replace(/^\./, '').toUpperCase() || 'This')} files open in their own app. Download it to look inside.</p></div>`;
   return { destroy() {} };
 }
 
 /** A drawing you can drag and pinch. One finger pans, two zoom, double tap resets. */
 function panZoom(host, src, fail) {
-  host.innerHTML = `<div class="libpz"><img src="${esc(src)}" alt="" draggable="false"></div><p class="libnote">Drag to move, pinch or scroll to zoom, double-tap to reset.</p>`;
+  host.innerHTML = `<div class="libpz"><img src="${esc(src)}" alt="" draggable="false"><span class="libhint">Pinch to zoom · double-tap to reset</span></div>`;
   const box = host.querySelector('.libpz'); const img = box.querySelector('img');
   img.addEventListener('error', () => fail('The drawing could not be shown.'));
   let s = 1, x = 0, y = 0; const pts = new Map(); let last = null;
@@ -112,7 +199,7 @@ const Z_UP = new Set(['.stl', '.3mf', '.ply', '.step', '.stp', '.iges', '.igs', 
 
 function model(host, o, fail) {
   let alive = true; let cleanup = () => {};
-  host.innerHTML = `<div class="lib3d"><p class="libnote" data-st>Loading the 3D viewer…</p></div>`;
+  host.innerHTML = `<div class="lib3d">${o.thumb ? `<img class="libposter" src="${esc(o.thumb)}" alt="">` : ''}<p class="libnote" data-st>Loading the 3D viewer…</p></div>`;
   const st = (t) => { const p = host.querySelector('[data-st]'); if (p) p.textContent = t; };
   (async () => {
     const T = await import('./vendor/three-viewer.js?v=59');
@@ -127,7 +214,8 @@ function model(host, o, fail) {
     let object;
     const std = () => new T.MeshStandardMaterial({ color: 0xb8bcc6, metalness: 0.15, roughness: 0.6, side: T.DoubleSide });
     if (ext === '.glb' || ext === '.gltf') object = (await new T.GLTFLoader().parseAsync(buf, '')).scene;
-    else if (ext === '.stl') object = new T.Mesh(new T.STLLoader().parse(buf), std());
+    // Face normals from the geometry itself: plenty of exporters write zeros there, which renders the part black.
+    else if (ext === '.stl') { const g = new T.STLLoader().parse(buf); g.computeVertexNormals(); object = new T.Mesh(g, std()); }
     else if (ext === '.ply') { const g = new T.PLYLoader().parse(buf); g.computeVertexNormals(); object = new T.Mesh(g, std()); }
     else if (ext === '.obj') { object = new T.OBJLoader().parse(new TextDecoder().decode(buf)); object.traverse((c) => { if (c.isMesh) c.material = std(); }); }
     else if (ext === '.3mf') object = new T.ThreeMFLoader().parse(buf);
@@ -138,7 +226,7 @@ function model(host, o, fail) {
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     renderer.outputColorSpace = T.SRGBColorSpace;
     renderer.toneMapping = T.NeutralToneMapping;
-    const scene = new T.Scene(); scene.background = new T.Color(0x1b1f27);
+    const scene = new T.Scene(); scene.background = new T.Color(0x161b24);
     const zUp = Z_UP.has(o.ext);
     const camera = new T.PerspectiveCamera(40, 1, 0.01, 1e7);
     if (zUp) camera.up.set(0, 0, 1);

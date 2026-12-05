@@ -1,63 +1,186 @@
 /* Lab → Library (web/assets/library-view.js) and the open share page
-   (/s/<token>, web/assets/library-share.js). The app page reuses the Docs
-   reader's list styles (docs.css: .dbar .dlist .drow …); this file adds the
-   Library's own pieces, and the whole look of the standalone share page. */
-#view-library{--paper:rgba(11,14,20,.9);--rule:rgba(255,255,255,.12);--accent:hsl(196 90% 64%);padding:0 0 24px;max-width:860px;margin:0 auto}
-.libchips{display:flex;gap:6px;overflow-x:auto;padding:8px calc(12px + env(safe-area-inset-right)) 2px calc(12px + env(safe-area-inset-left));-webkit-overflow-scrolling:touch;scrollbar-width:none}
-.libchip{flex:none;font:inherit;font-size:13.5px;color:var(--ink-2);background:rgba(255,255,255,.08);border:1px solid var(--rule);border-radius:999px;padding:6px 12px;min-height:34px}
-.libchip i{font-style:normal;opacity:.6;margin-left:2px}
-.libchip.on{background:hsl(196 90% 64%/.22);border-color:hsl(196 90% 64%/.6);color:var(--ink)}
-.librow{position:relative;padding-right:74px!important}
-.libtype{position:absolute;right:12px;top:12px;font-size:11px;font-weight:650;letter-spacing:.04em;text-transform:uppercase;padding:3px 7px;border-radius:7px;background:rgba(255,255,255,.1);color:var(--ink-2)}
-.libtype.t-cad{background:hsl(266 70% 60%/.28)}.libtype.t-drawing{background:hsl(160 60% 45%/.28)}.libtype.t-image{background:hsl(30 85% 55%/.28)}.libtype.t-pdf{background:hsl(0 70% 55%/.28)}
-.libtags em{font-style:normal;font-size:12.5px;color:var(--accent)}
-.libitem{padding:0 calc(10px + env(safe-area-inset-right)) 0 calc(10px + env(safe-area-inset-left))}
-.libitem .dmeta{margin:12px 6px 0}
-.libitem h3{margin:18px 4px 6px}
-.libitem .dlist{margin:0}
-.libitem .drow.on{background:rgba(255,255,255,.07)}
-.libnotes{margin:10px 6px;font-size:15.5px;line-height:1.5;color:var(--ink);white-space:pre-wrap;overflow-wrap:anywhere}
-.libitem .libtags{margin:6px}
-.libold{margin:10px 6px;font-size:13.5px;color:var(--warn)}.libold a{color:var(--accent)}
-.libview{margin:10px 0;border-radius:14px;overflow:hidden;background:#1b1f27;border:1px solid var(--rule)}
+   (/s/<token>, web/assets/library-share.js). Lab's language throughout: its
+   dark gridded ground, its card surface (.pcard in styles.css), cyan accent,
+   rounded type. The Docs reader's bar and list styles (docs.css) are reused
+   for the top bar, links and versions. */
+#view-library{--paper:rgba(17,22,31,.82);--rule:rgba(255,255,255,.1);--accent:hsl(196 90% 64%);--card:rgba(17,22,31,.82);
+  --cardline:inset 0 0 0 .75px rgba(255,255,255,.08);--rc:16px;--well:radial-gradient(120% 95% at 50% 30%,#273040 0%,#151a23 70%);
+  padding:0 0 28px;max-width:1180px;margin:0 auto}
+/* Lab's ground, not the photograph: pictures need a quiet backdrop. */
+body[data-view="library"]::before,body[data-view="library"]::after{display:none}
+body[data-view="library"]{background:radial-gradient(118% 52% at 50% -6%,hsl(196 90% 50%/.13),transparent 62%),
+  linear-gradient(rgba(255,255,255,.022) 1px,transparent 1px) 0 0/100% 34px,linear-gradient(90deg,rgba(255,255,255,.022) 1px,transparent 1px) 0 0/34px 100%,#090c12;background-attachment:fixed}
+#view-library .dbar.libtop{background:rgba(9,12,18,.86);border-bottom-color:rgba(255,255,255,.07)}
+.libsearchbtn{display:grid;place-items:center;width:38px;height:38px;padding:0!important;border-radius:50%!important;background:none!important;border:0!important;color:var(--ink-2)}
+.libsearchbtn.on{background:rgba(255,255,255,.1)!important;color:var(--ink)}
+.libsearchbtn .libico{width:21px;height:21px}
+.libsearch{padding-top:12px!important}
+
+/* ---- headings */
+.libintro{padding:18px calc(18px + env(safe-area-inset-right)) 4px calc(18px + env(safe-area-inset-left))}
+.libintro h1{margin:0;font-size:28px;font-weight:700;letter-spacing:-.025em;line-height:1.1;overflow-wrap:anywhere}
+.libintro p{margin:6px 0 0;font-size:14px;color:var(--mute);min-height:1.2em}
+.libbody{padding:14px calc(14px + env(safe-area-inset-right)) 0 calc(14px + env(safe-area-inset-left))}
+
+/* ---- the grids: two up on a phone, as many as fit wider */
+.libgrid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+@media (min-width:640px){.libgrid{grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:18px}}
+@media (min-width:640px){.libgrid.projects{grid-template-columns:repeat(auto-fill,minmax(260px,1fr))}}
+.libcard{position:relative;display:flex;flex-direction:column;border-radius:var(--rc);overflow:hidden;background:var(--card);
+  box-shadow:var(--cardline),0 12px 28px -20px #000;color:var(--ink);text-decoration:none;transition:transform .12s ease,box-shadow .15s ease;-webkit-touch-callout:none}
+.libcard:active{transform:scale(.985)}
+@media (hover:hover){.libcard:hover{box-shadow:inset 0 0 0 .75px rgba(255,255,255,.16),0 16px 34px -20px #000}}
+.libcard:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.libcap{display:block;padding:10px 12px 12px}
+.libcap b{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;font-size:15px;font-weight:640;line-height:1.28;letter-spacing:-.01em}
+.libcap s{display:block;margin-top:3px;text-decoration:none;font-size:12.5px;color:var(--mute);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.libproj .libcap{padding:12px 14px 14px}
+.libproj .libcap b{font-size:16.5px;-webkit-line-clamp:1}
+
+/* ---- a preview tile: the type's icon underneath, the thumbnail fading in over it */
+.libth{position:relative;display:block;aspect-ratio:4/3;overflow:hidden;background:var(--well)}
+.libth .libph{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;font-style:normal;color:hsl(var(--h,210) 30% 70%/.75)}
+.libth .libph .libico{width:34%;max-width:54px;height:auto;aspect-ratio:1}
+.libth .libph em{font-style:normal;font-size:10.5px;font-weight:700;letter-spacing:.09em;color:hsl(var(--h,210) 20% 72%/.7)}
+.libth.t-cad{--h:205}.libth.t-drawing{--h:160}.libth.t-image{--h:32}.libth.t-pdf{--h:2}.libth.t-other{--h:220}
+.libth.t-cad,.libth.t-other{background:var(--well)}
+.libth.t-drawing,.libth.t-pdf,.libth.t-image{background:radial-gradient(120% 95% at 50% 30%,hsl(var(--h) 22% 22%),hsl(var(--h) 18% 12%) 75%)}
+.libtimg{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;opacity:0;transition:opacity .35s ease}
+.libtimg.in{opacity:1}
+/* photos fill; pages show their top; drawings sit on paper; models float in the well */
+.libth.v-pdf .libtimg{object-position:50% 0}
+.libth.v-dxf .libtimg.in,.libth.v-svg .libtimg.in{object-fit:contain;background:#fff;padding:6%}
+.libth.v-cad .libtimg,.libth.v-model .libtimg{object-fit:contain;padding:4%}
+.libth:has(.libtimg.in) .libph{opacity:0}
+.libbadge{position:absolute;left:9px;top:9px;z-index:1;font-size:10.5px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;
+  padding:4px 8px;border-radius:999px;color:#fff;background:rgba(9,12,18,.62);-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px);box-shadow:inset 0 0 0 .75px rgba(255,255,255,.14)}
+
+/* ---- the project cover: one picture, two side by side, or one large and two small */
+.libcover{display:grid;aspect-ratio:4/3;gap:2px;background:rgba(0,0,0,.35)}
+.libcover .libth{aspect-ratio:auto;height:100%}
+.libcover.c2{grid-template-columns:1fr 1fr}
+.libcover.c3{grid-template-columns:2fr 1fr}
+.libcover.c3>span{display:grid;grid-template-rows:1fr 1fr;gap:2px;min-height:0}
+.libcover.c2 .libth .libph .libico,.libcover.c3>span .libth .libph .libico{width:30%}
+.libcover.c3>span .libth .libph em{display:none}
+
+/* ---- loading and empty */
+.libskel .libth,.libview.libskel,.libhead.libskel b,.libhead.libskel s,.libskel .libcap b,.libskel .libcap s{
+  background:linear-gradient(100deg,rgba(255,255,255,.04) 30%,rgba(255,255,255,.09) 50%,rgba(255,255,255,.04) 70%) 0 0/300% 100%;animation:libshim 1.3s linear infinite}
+.libskel .libcap b{height:15px;width:70%;border-radius:6px}.libskel .libcap s{height:11px;width:45%;border-radius:6px;margin-top:8px}
+.libview.libskel{aspect-ratio:4/3;max-height:62vh;border:0}
+.libhead.libskel b{display:block;height:24px;width:60%;border-radius:8px;margin-top:6px}.libhead.libskel s{display:block;height:13px;width:40%;border-radius:6px;margin-top:10px}
+@keyframes libshim{from{background-position:100% 0}to{background-position:-50% 0}}
+@media (prefers-reduced-motion:reduce){.libskel .libth,.libview.libskel{animation:none}.libtimg{transition:none}}
+.libempty{display:flex;flex-direction:column;align-items:center;text-align:center;gap:6px;margin:48px auto;max-width:320px;color:var(--mute);padding:0 20px}
+.libempty .libico{width:52px;height:52px;color:hsl(196 60% 70%/.55);margin-bottom:6px}
+.libempty b{font-size:18px;color:var(--ink);font-weight:650}
+.libempty p{margin:0;font-size:14.5px;line-height:1.45}.libempty a{color:var(--accent)}
+.libempty.small{margin:28px auto}
+
+/* ---- type chips (a project page with several kinds of thing) */
+.libchips{display:flex;gap:7px;overflow-x:auto;padding:8px calc(14px + env(safe-area-inset-right)) 0 calc(14px + env(safe-area-inset-left));-webkit-overflow-scrolling:touch;scrollbar-width:none}
+.libchips:empty{display:none}
+.libchip{flex:none;font:inherit;font-size:13.5px;font-weight:560;color:var(--ink-2);background:rgba(255,255,255,.07);border:0;box-shadow:inset 0 0 0 .75px rgba(255,255,255,.1);border-radius:999px;padding:7px 13px;min-height:34px}
+.libchip i{font-style:normal;opacity:.55;margin-left:3px}
+.libchip.on{background:hsl(196 90% 64%/.2);box-shadow:inset 0 0 0 .75px hsl(196 90% 64%/.55);color:var(--ink)}
+
+/* ---- one item */
+.libitem{padding:12px calc(14px + env(safe-area-inset-right)) 0 calc(14px + env(safe-area-inset-left));max-width:980px;margin:0 auto}
+.libview{position:relative;border-radius:var(--rc);overflow:hidden;background:var(--well);box-shadow:var(--cardline),0 18px 40px -26px #000}
+.libview.v-image{background:#0d1118}
 .libview .libnote,.libview .liberr{margin:14px}
+.libhead{position:relative;margin:18px 2px 0}
+.libhead .libbadge{position:static;display:inline-block;margin-bottom:8px;background:hsl(var(--h,196) 60% 55%/.18);box-shadow:none;color:hsl(var(--h,196) 70% 78%)}
+.libhead .libbadge.t-cad{--h:205}.libhead .libbadge.t-drawing{--h:160}.libhead .libbadge.t-image{--h:32}.libhead .libbadge.t-pdf{--h:2}.libhead .libbadge.t-other{--h:220}
+.libhead h1{margin:0;font-size:26px;font-weight:700;letter-spacing:-.022em;line-height:1.15;overflow-wrap:anywhere}
+.libmeta{margin:6px 0 0;font-size:13.5px;color:var(--mute)}
+.libitem h3{margin:26px 4px 8px;font-size:12px;letter-spacing:.07em;text-transform:uppercase;color:var(--mute);font-weight:650}
+.libitem .dlist{margin:0;background:var(--card);border:0;box-shadow:var(--cardline);border-radius:var(--rc)}
+.libitem .drow.on{background:rgba(255,255,255,.06)}
+.libnotes{margin:14px 0 0;padding:13px 15px;border-radius:14px;background:rgba(255,255,255,.045);font-size:15.5px;line-height:1.5;color:var(--ink-2);white-space:pre-wrap;overflow-wrap:anywhere}
+.libtags{margin:10px 2px 0}.libtags em{font-style:normal;font-size:13px;color:var(--accent);margin-right:6px}
+.libold{margin:12px 2px 0;font-size:13.5px;color:#f0b45a}.libold a{color:var(--accent)}
+.libfile{margin:26px 4px 0;font-size:12.5px;color:var(--mute);overflow-wrap:anywhere;opacity:.8}
 .libnote{font-size:13.5px;color:var(--mute)}.libnote a{color:var(--accent)}
 .liberr{padding:10px 12px;border-radius:11px;background:rgba(255,120,100,.12);color:var(--warn);font-size:14.5px}
-.libimg{display:block;max-width:100%;max-height:75vh;margin:0 auto;background:#fff}
+.libimg{display:block;max-width:100%;max-height:72vh;margin:0 auto}
 .libpdf{display:block;width:100%;height:72vh;border:0;background:#fff}
-.libpz{position:relative;height:62vh;overflow:hidden;touch-action:none;background:#fff;cursor:grab}
-.libpz img{position:absolute;left:0;top:0;width:100%;height:100%;object-fit:contain;transform-origin:0 0;user-select:none;-webkit-user-select:none;pointer-events:none}
-.lib3d{position:relative;height:62vh;min-height:280px;touch-action:none}
+.libpdfopen{position:absolute;right:10px;bottom:10px;margin:0!important}
+.libpdfopen a{display:inline-block;padding:7px 12px;border-radius:999px;background:rgba(9,12,18,.78);color:var(--ink);text-decoration:none;font-size:13px;box-shadow:inset 0 0 0 .75px rgba(255,255,255,.14)}
+.libpz{position:relative;height:min(62vh,640px);overflow:hidden;touch-action:none;background:#fff;cursor:grab}
+.libpz img{position:absolute;left:0;top:0;width:100%;height:100%;object-fit:contain;transform-origin:0 0;user-select:none;-webkit-user-select:none;pointer-events:none;padding:4%}
+.libhint{position:absolute;left:50%;bottom:10px;transform:translateX(-50%);white-space:nowrap;font-size:12px;color:#fff;background:rgba(9,12,18,.62);padding:5px 11px;border-radius:999px;pointer-events:none}
+.libnoview{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;aspect-ratio:4/3;max-height:46vh;width:100%;padding:20px;text-align:center;color:var(--mute)}
+.libnoview .libico{width:58px;height:58px;color:hsl(210 30% 70%/.7)}
+.libnoview p{margin:0;font-size:14.5px;max-width:280px}
+.lib3d{position:relative;height:min(62vh,640px);min-height:280px;touch-action:none}
 .lib3d canvas{display:block;width:100%;height:100%}
-.lib3d .libnote{position:absolute;left:0;right:0;top:40%;text-align:center}
-.lib3dbar{position:absolute;left:8px;right:8px;bottom:8px;display:flex;align-items:center;gap:8px;pointer-events:none}
-.lib3dbar button{pointer-events:auto;font:inherit;font-size:13px;color:var(--ink);background:rgba(8,10,15,.75);border:1px solid var(--rule);border-radius:9px;padding:6px 10px}
-.lib3dbar span{margin-left:auto;font-size:12px;color:var(--mute);background:rgba(8,10,15,.6);padding:3px 7px;border-radius:7px}
-.libacts,.librow2{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
-.libacts{margin:4px 2px 0}
-.libbtn{display:inline-flex;align-items:center;justify-content:center;font:inherit;font-size:14.5px;font-weight:600;color:var(--ink);text-decoration:none;
-  background:rgba(255,255,255,.1);border:1px solid var(--rule);border-radius:11px;padding:9px 16px;min-height:40px}
-.libshare-box{margin:10px 2px;padding:10px 12px;border-radius:12px;background:var(--paper);border:1px solid var(--rule);font-size:14px;color:var(--ink-2)}
-.libshare-box p{margin:2px 0 10px}
-.libshare-box select{font:inherit;font-size:15px;color:var(--ink);background:#1b2029;border:1px solid var(--rule);border-radius:10px;padding:8px 10px;min-height:40px}
-.liblink{font:13px/1.4 ui-monospace,Menlo,monospace;overflow-wrap:anywhere;background:rgba(0,0,0,.35);padding:8px 10px;border-radius:9px;color:var(--ink)}
-.docsui .libsharerow .librow2{display:flex;margin-top:8px}
-.libdanger{margin:22px 6px 0;font-size:13px;color:var(--mute)}
-.libdanger button{font:inherit;color:var(--warn);background:none;border:0;padding:4px 0;text-decoration:underline;text-underline-offset:2px}
-/* storage used (Lab -> Library) */
-.libuse{margin:8px 2px 4px;font-size:14px;color:var(--ink-2)}
-.libuse p{margin:0 0 5px}
-.libbar{height:6px;border-radius:3px;background:rgba(255,255,255,.1);overflow:hidden}
-.libbar i{display:block;height:100%;background:var(--accent)}
+.lib3d .libnote{position:absolute;left:0;right:0;bottom:14px;text-align:center;margin:0}
+.libposter{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;padding:6%;opacity:0;transition:opacity .3s}
+.libposter.in{opacity:1}
+.lib3dbar{position:absolute;left:10px;right:10px;bottom:10px;display:flex;align-items:center;gap:8px;pointer-events:none}
+.lib3dbar button{pointer-events:auto;font:inherit;font-size:13px;color:var(--ink);background:rgba(9,12,18,.72);border:0;box-shadow:inset 0 0 0 .75px rgba(255,255,255,.14);border-radius:999px;padding:7px 12px}
+.lib3dbar span{margin-left:auto;font-size:12px;color:var(--ink-2);background:rgba(9,12,18,.6);padding:4px 9px;border-radius:999px}
+.libacts,.librow2{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+.libacts{margin:18px 0 0}
+.libacts .libbtn{flex:1 1 0;min-width:120px}
+.libbtn{display:inline-flex;align-items:center;justify-content:center;font:inherit;font-size:15px;font-weight:620;color:var(--ink);text-decoration:none;
+  background:rgba(255,255,255,.09);border:0;box-shadow:inset 0 0 0 .75px rgba(255,255,255,.12);border-radius:13px;padding:10px 18px;min-height:46px}
+.libbtn.primary{background:hsl(196 90% 64%);color:#071017;box-shadow:none}
+.libbtn:active{transform:scale(.98)}
+.libshare-box{margin:12px 0 0;padding:14px;border-radius:var(--rc);background:var(--card);box-shadow:var(--cardline);font-size:14px;color:var(--ink-2)}
+.libshare-box p{margin:0 0 12px}
+.libshare-box select{flex:1;font:inherit;font-size:15px;color:var(--ink);background:rgba(255,255,255,.07);border:0;box-shadow:inset 0 0 0 .75px rgba(255,255,255,.12);border-radius:12px;padding:9px 12px;min-height:46px}
+.liblink{font:13px/1.4 ui-monospace,Menlo,monospace;overflow-wrap:anywhere;background:rgba(0,0,0,.35);padding:9px 11px;border-radius:10px;color:var(--ink);margin:12px 0 10px}
+.docsui .libsharerow .librow2{display:flex;margin-top:10px}
+.libsharerow .libbtn{min-height:38px;padding:7px 14px;font-size:14px}
+.libdanger{margin:10px 4px 0;font-size:13px;color:var(--mute)}
+.libdanger button{font:inherit;color:var(--warn);background:none;border:0;padding:4px 0;text-decoration:underline;text-underline-offset:2px;opacity:.85}
+
+/* ---- storage used: a quiet line at the foot of the landing page, louder only when it matters */
+.libuse{margin:30px calc(18px + env(safe-area-inset-right)) 0 calc(18px + env(safe-area-inset-left));font-size:12.5px;color:var(--mute)}
+.libuse p{margin:0 0 6px}
+.libuse p b{font-weight:600;color:var(--ink-2)}
+.libbar{height:4px;border-radius:2px;background:rgba(255,255,255,.08);overflow:hidden;max-width:260px}
+.libbar i{display:block;height:100%;background:hsl(196 60% 55%/.8)}
 .libuse.warn .libbar i{background:#f0b45a}
 .libuse.full .libbar i{background:var(--warn)}
-.libuse .libwarn{margin:7px 0 0;font-weight:600;color:#f0b45a}
+.libuse .libwarn{margin:8px 0 0;font-size:13.5px;font-weight:600;color:#f0b45a}
 .libuse.full .libwarn{color:var(--warn)}
+
 /* ---- the open share page: no app shell around it */
-body.libshare{--ink:#f6f7f9;--ink-2:#d4d8df;--mute:#a8aeb8;--warn:#ff8a74;--accent:hsl(196 90% 64%);--rule:rgba(255,255,255,.12);
-  margin:0;min-height:100vh;background:#0d1016;color:var(--ink);font:16px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif;-webkit-text-size-adjust:100%}
-body.libshare main{max-width:980px;margin:0 auto;padding:calc(env(safe-area-inset-top) + 12px) calc(12px + env(safe-area-inset-right)) calc(env(safe-area-inset-bottom) + 20px) calc(12px + env(safe-area-inset-left))}
-body.libshare header{display:flex;flex-wrap:wrap;align-items:center;gap:8px 10px;margin:4px 2px 10px}
-body.libshare h1{flex:1 1 100%;margin:0;font-size:20px;font-weight:650;letter-spacing:-.01em;overflow-wrap:anywhere}
-body.libshare header p{flex:1;margin:0;font-size:13.5px;color:var(--mute);overflow-wrap:anywhere}
-body.libshare .lib3d,body.libshare .libpz{height:72vh}
+body.libshare{--ink:#f6f7f9;--ink-2:#d4d8df;--mute:#a8aeb8;--warn:#ff8a74;--accent:hsl(196 90% 64%);--rule:rgba(255,255,255,.1);--rc:16px;
+  --card:rgba(17,22,31,.82);--cardline:inset 0 0 0 .75px rgba(255,255,255,.08);--well:radial-gradient(120% 95% at 50% 30%,#273040 0%,#151a23 70%);
+  margin:0;min-height:100vh;color:var(--ink);font:16px/1.45 ui-rounded,"SF Pro Rounded",system-ui,-apple-system,"Segoe UI",sans-serif;-webkit-text-size-adjust:100%;-webkit-font-smoothing:antialiased;
+  background:radial-gradient(118% 52% at 50% -6%,hsl(196 90% 50%/.13),transparent 62%),#090c12;background-attachment:fixed}
+body.libshare main{max-width:980px;margin:0 auto;padding:calc(env(safe-area-inset-top) + 18px) calc(14px + env(safe-area-inset-right)) calc(env(safe-area-inset-bottom) + 28px) calc(14px + env(safe-area-inset-left));display:flex;flex-direction:column}
+body.libshare header{order:2;display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin:18px 2px 0}
+body.libshare h1{flex:1 1 100%;margin:0;font-size:26px;font-weight:700;letter-spacing:-.022em;line-height:1.15;overflow-wrap:anywhere}
+body.libshare header p{flex:1 1 100%;margin:0 0 6px;font-size:13.5px;color:var(--mute);overflow-wrap:anywhere}
+body.libshare header .libbtn{flex:1 1 0}
+body.libshare header .libbtn[download]{background:hsl(196 90% 64%);color:#071017;box-shadow:none}
+body.libshare .libview{order:1;min-height:200px}
+body.libshare .libview>.libposter{position:static;display:block;width:100%;aspect-ratio:4/3;max-height:72vh;padding:6%}
+body.libshare .lib3d,body.libshare .libpz{height:min(72vh,720px)}
+
+/* ---- Lab → the Library card (web/assets/lab-view.js labLibraryCardHtml) */
+a.pcard.labcard-lib{color:inherit;text-decoration:none;--a:196 90%;--s:150 60%}
+.labcard-lib .phd .pgo{margin-left:auto;font-style:normal;font-size:20px;line-height:1;color:var(--mute)}
+.labcard-lib .lcrow{display:flex;align-items:flex-end;gap:14px;margin-top:2px}
+.labcard-lib .lcnum{flex:none;min-width:0;max-width:44%}
+.labcard-lib .lcstrip{flex:1;display:flex;justify-content:flex-end;gap:6px;min-width:0;overflow:hidden;margin-top:10px}
+.lcth{position:relative;flex:none;width:52px;height:52px;border-radius:11px;overflow:hidden;font-style:normal;
+  background:radial-gradient(120% 95% at 50% 30%,#273040 0%,#151a23 70%);box-shadow:inset 0 0 0 .75px rgba(255,255,255,.08);display:grid;place-items:center}
+.lcth em{font-style:normal;font-size:9.5px;font-weight:700;letter-spacing:.06em;color:var(--mute)}
+.lcth .libtimg{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;opacity:0;transition:opacity .35s}
+.lcth .libtimg.in{opacity:1}
+.lcth.v-cad .libtimg,.lcth.v-model .libtimg{object-fit:contain;padding:3px}
+.lcth.v-dxf .libtimg.in,.lcth.v-svg .libtimg.in{object-fit:contain;background:#fff;padding:3px}
+.lcth.v-pdf .libtimg{object-position:50% 0}
+.lcth.sk{background:rgba(255,255,255,.06)}
+@media (max-width:360px){.lcth:nth-child(n+4){display:none}}
+body.libshare .libview>.libposter{opacity:1}
+.libproj .libcap s+s{margin-top:1px}
+.libpdfpage{display:block;position:relative;aspect-ratio:3/4;max-height:70vh;margin:0 auto;background:#fff}
+.libpdfpage .libposter{padding:0;object-fit:contain;object-position:50% 0}

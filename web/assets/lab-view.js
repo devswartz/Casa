@@ -39,16 +39,42 @@ export function labActionsHtml(actions) {
     </button>`).join('')}</div>`;
 }
 
-/** Quiet text links under the cards (Maintenance): no badge, no tile (§11). */
+/**
+ * Lab → Library as a card: how much is saved, and a strip of the newest
+ * pictures. `lib` is GET /api/v1/library (undefined while loading, {err} when
+ * it failed: said on the card, never an empty strip).
+ */
+export function labLibraryCardHtml(lib, now = Date.now()) {
+  const items = lib?.items || [];
+  const projects = new Set(items.map((it) => it.project)).size;
+  const n = items.length;
+  const when = (ms) => { const d = Math.floor((now - ms) / 86_400_000); return d <= 0 ? 'today' : d === 1 ? 'yesterday' : d < 30 ? `${d} days ago` : new Date(ms).toLocaleDateString([], { day: 'numeric', month: 'short' }); };
+  const sub = lib?.err ? `Could not load: ${lib.err}` : !lib ? 'Loading…'
+    : n ? `${projects} ${projects === 1 ? 'project' : 'projects'} · updated ${when(items[0].updated_at)}` : 'Nothing saved yet';
+  const shown = [...items].sort((a, b) => b.updated_at - a.updated_at).slice(0, 5);
+  const tile = (it) => {
+    const h = it.head || {};
+    const src = h.thumb === 'ok' || h.thumb === 'pending' ? `/api/v1/library/${esc(it.id)}/thumb?rev=${esc(h.id)}` : '';
+    return `<i class="lcth v-${esc(h.view || 'none')}"><em>${esc(String(h.ext || '').replace(/^\./, '').toUpperCase().slice(0, 4))}</em>${src ? `<img class="libtimg" src="${src}" alt="" loading="lazy" decoding="async">` : ''}</i>`;
+  };
+  return `<a class="pcard wide labcard-lib${lib?.err ? ' bad' : ''}" href="#library">
+    <span class="phd"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><circle cx="9" cy="10" r="1.8"/><path d="m4 17 5-4.5 4 3.5 3-2.5 4 3.5"/></svg><em>Library</em><i class="pgo">›</i></span>
+    <span class="lcrow"><span class="lcnum"><span class="pval">${lib && !lib.err ? n : '–'}<u>${n === 1 ? 'item' : 'items'}</u></span><span class="psub">${esc(sub)}</span></span>
+      <span class="lcstrip">${lib && !lib.err ? shown.map(tile).join('') : !lib ? '<i class="lcth sk"></i><i class="lcth sk"></i><i class="lcth sk"></i>' : ''}</span></span>
+  </a>`;
+}
+
+/** Quiet text links under the cards (Maintenance): no badge, no tile (§11). Library is a card instead (above). */
 export function labLinksHtml(links) {
-  if (!links || !links.length) return '';
-  return `<p class="plinks">${links.map((l) => (l.key === 'docs' || l.key === 'library'
-    // Docs and Library are views of their own (#docs, #library), not Lab panels: plain links.
+  links = (links || []).filter((l) => l.key !== 'library');
+  if (!links.length) return '';
+  return `<p class="plinks">${links.map((l) => (l.key === 'docs'
+    // Docs is a view of its own (#docs), not a Lab panel: a plain link.
     ? `<a href="#${l.key}">${esc(l.label)}</a>`
     : `<a href="#lab/${esc(l.key)}" data-labgoto="${esc(l.key)}">${esc(l.label)}</a>`)).join(' · ')}</p>`;
 }
 
-export function labOverviewHtml(panels, at, actions, links) {
+export function labOverviewHtml(panels, at, actions, links, lib) {
   const ps = panels || [];
   const bad = ps.filter((p) => p.state === 'bad');
   const warn = ps.filter((p) => p.state === 'warn');
@@ -58,7 +84,7 @@ export function labOverviewHtml(panels, at, actions, links) {
   const when = at ? new Date(at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
   return `<div class="labhd ${head[0]}"><i></i><b>${esc(head[1])}</b><s>${esc(when)}</s></div>
     ${labActionsHtml(actions)}
-    <div class="pgrid">${ps.map(labCard).join('')}</div>
+    <div class="pgrid">${ps.map(labCard).join('')}${(links || []).some((l) => l.key === 'library') ? labLibraryCardHtml(lib) : ''}</div>
     ${labLinksHtml(links)}`;
 }
 
