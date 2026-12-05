@@ -4,7 +4,7 @@
  * tile, no tab — reached from a text link under Lab and from escalation pushes
  * (casa://lab/maintenance/case/<id>). Pure functions from the overview to HTML.
  */
-import { detailHead, esc } from './parts.js?v=58';
+import { detailHead, esc } from './parts.js?v=59';
 
 const when = (ms, now = Date.now()) => {
   if (!ms) return '—';

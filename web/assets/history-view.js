@@ -19,9 +19,9 @@
  * Its own module and its own Leaflet map, so map-view.js (several sessions
  * edit it) only grows a button. Leaflet itself is the same vendored bundle.
  */
-import { esc } from './parts.js?v=58';
-import { fmtSpeed } from './units.js?v=58';
-import { peopleClock, peopleDayWord, peopleHue, peopleToday } from './map-view.js?v=58';
+import { esc } from './parts.js?v=59';
+import { fmtSpeed } from './units.js?v=59';
+import { peopleClock, peopleDayWord, peopleHue, peopleToday } from './map-view.js?v=59';
 
 const M_PER_MI = 1609.344;
 /** A silence this long splits the drawn line: a hole is never drawn as a road. */
@@ -213,9 +213,9 @@ function loadLeaflet() {
   if (leafletLoading) return leafletLoading;
   leafletLoading = new Promise((resolve, reject) => {
     const css = document.createElement('link');
-    css.rel = 'stylesheet'; css.href = '/assets/vendor/leaflet.css?v=58';
+    css.rel = 'stylesheet'; css.href = '/assets/vendor/leaflet.css?v=59';
     const js = document.createElement('script');
-    js.src = '/assets/vendor/leaflet.js?v=58';
+    js.src = '/assets/vendor/leaflet.js?v=59';
     js.onload = () => (window.L ? resolve(window.L) : reject(new Error('leaflet defined no L')));
     js.onerror = () => { leafletLoading = null; reject(new Error('the map could not load')); };
     document.head.append(css, js);

@@ -7,7 +7,7 @@
  * Data: /api/v1/library (src/library-routes.ts). Viewers: library-viewer.js.
  * FAILS VISIBLY: an unreadable list or item says why and offers Retry.
  */
-import { EXPIRY, chipsHtml, esc, fetchAsFile, fmtDate, fmtSize, inCasaHub, libraryListHtml, mountViewer, shareState } from './library-viewer.js?v=58';
+import { EXPIRY, chipsHtml, esc, fetchAsFile, fmtDate, fmtSize, inCasaHub, libraryListHtml, mountViewer, shareState } from './library-viewer.js?v=59';
 
 export function parseLibraryRoute(route) {
   const m = /^library(?:\/([0-9a-f]{16}))?(?:\/([0-9a-f]{16}))?$/.exec(String(route || '').replace(/^#/, ''));

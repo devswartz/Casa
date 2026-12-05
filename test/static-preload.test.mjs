@@ -171,7 +171,7 @@ test('immutable only for THIS build\'s ?v= (web/asset-version); other versions a
   assert.equal((await get(stamped, '/assets/a.js')).h['cache-control'], 'no-cache');
   assert.equal((await get(stamped, '/assets/a.js?x=abcdef12')).h['cache-control'], 'no-cache');
   const dev = site({ 'assets/a.js': 'export {};' });
-  assert.equal((await get(dev, '/assets/a.js?v=58')).h['cache-control'], 'no-cache', 'no asset-version file: nothing is immutable');
+  assert.equal((await get(dev, '/assets/a.js?v=59')).h['cache-control'], 'no-cache', 'no asset-version file: nothing is immutable');
   const junk = site({ 'asset-version': 'not a hash', 'assets/a.js': 'export {};' });
   assert.equal((await get(junk, '/assets/a.js?v=not%20a%20hash')).h['cache-control'], 'no-cache');
   assert.equal(S.assetVersion && typeof S.assetVersion, 'function');
