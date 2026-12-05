@@ -8,7 +8,7 @@
  * on purpose. Pure functions from GET /api/v1/obd/status to HTML; styles are
  * inline so this lazily loaded view needs no stylesheet change.
  */
-import { detailHead, esc } from './parts.js?v=56';
+import { detailHead, esc } from './parts.js?v=57';
 
 const STYLE = `<style>
 .obd .obd-banner{margin:0 2px 12px;padding:10px 12px;border-radius:12px;background:hsl(4 75% 48%);color:#fff;font-weight:600}

@@ -6,43 +6,43 @@
  * it renders whatever /api/v1/rooms returns, so the curated list and the
  * policy decide what exists, never this file.
  */
-import './shell.js?v=56';   // desktop sidebar furniture, keyboard, service worker — see shell.js
-import { hueOf, svg } from './icons.js?v=56';
-import { labDetailHtml, labOverviewHtml } from './lab-view.js?v=56';
-import { maintCaseDetailHtml, maintHtml } from './maint-view.js?v=56';
-import { cameraDetailHtml, camerasHtml, liveHtml, olderHtml, playerHtml } from './cameras-view.js?v=56';
-import { SPEEDS, clockOf } from './timeline-view.js?v=56';
-import { moneyCategoryHtml, moneyHtml, moneyLockedHtml } from './money-view.js?v=56';
-import { appDetailHtml, appsHtml } from './apps-view.js?v=56';
-import { detailHtml } from './thing-view.js?v=56';
-import { clampLevel, createLevelControl, intent, levelFromX, levelOfState, thumbX } from './slider.js?v=56';
-import { createMoviesTab } from './movies-tab.js?v=56';
-import { createBooksTab } from './books-tab.js?v=56';
-import { createBooksPlayer } from './books-player.js?v=56';
-import { SECTION_KEY, pickSection, sectionOf, switcherHtml } from './media-view.js?v=56';
-import { createMapTab, standDownIfRevoked } from './map-view.js?v=56';
+import './shell.js?v=57';   // desktop sidebar furniture, keyboard, service worker — see shell.js
+import { hueOf, svg } from './icons.js?v=57';
+import { labDetailHtml, labOverviewHtml } from './lab-view.js?v=57';
+import { maintCaseDetailHtml, maintHtml } from './maint-view.js?v=57';
+import { cameraDetailHtml, camerasHtml, liveHtml, olderHtml, playerHtml } from './cameras-view.js?v=57';
+import { SPEEDS, clockOf } from './timeline-view.js?v=57';
+import { moneyCategoryHtml, moneyHtml, moneyLockedHtml } from './money-view.js?v=57';
+import { appDetailHtml, appsHtml } from './apps-view.js?v=57';
+import { detailHtml } from './thing-view.js?v=57';
+import { clampLevel, createLevelControl, intent, levelFromX, levelOfState, thumbX } from './slider.js?v=57';
+import { createMoviesTab } from './movies-tab.js?v=57';
+import { createBooksTab } from './books-tab.js?v=57';
+import { createBooksPlayer } from './books-player.js?v=57';
+import { SECTION_KEY, pickSection, sectionOf, switcherHtml } from './media-view.js?v=57';
+import { createMapTab, standDownIfRevoked } from './map-view.js?v=57';
 import {
   ago, askHtml, attachVerdict, composerHtml, composerModel, isHeic, MAX_IMAGES, extComposer, extHeadHtml, extViewState, latestTodos, listHtml, logHtml, machineName, md, mergeSessions, wakeButtonHtml, wakeResultHtml,
   browseRowsHtml, newHtml, newProjectHtml, sessionHeadHtml, todoHtml,
-} from './claude-view.js?v=56';
-import { archiveConfirm, archivedHtml, deleteConfirm, handoffDocHtml, handoffSheetHtml, handoffTarget, movedHtml } from './handoff-view.js?v=56';
-import { needsCount, tabBadgeHtml, wireNeeds } from './needs-view.js?v=56';
-import { defaultsHtml, teamPageHtml, teamStripHtml, workerHeadHtml } from './team-view.js?v=56';
-import { machinesSectionHtml, updateConfirm } from './machines-view.js?v=56';
-import { followDom } from './claude-scroll.js?v=56';
-import { connLine, liveSocket } from './claude-live.js?v=56';
-import { DraftStore, draftKey, guardComposerFocus, patchComposer, restoreText } from './composer.js?v=56';
-import { goBack, goTo, replaceWith } from './claude-nav.js?v=56';
-import { ChatCache, earlierQuery, syncQuery } from './claude-cache.js?v=56';
-import { askManagerDraft, composerChipsHtml, limitBanner, readAlongHtml, sessionSheetHtml } from './session-sheet.js?v=56';
-import { meterHtml, settingsHtml, usageHtml } from './usage-view.js?v=56';
-import { alertsHtml } from './alerts-view.js?v=56';
-import { mountFun } from './fun-view.js?v=56';
+} from './claude-view.js?v=57';
+import { archiveConfirm, archivedHtml, deleteConfirm, handoffDocHtml, handoffSheetHtml, handoffTarget, movedHtml } from './handoff-view.js?v=57';
+import { needsCount, tabBadgeHtml, wireNeeds } from './needs-view.js?v=57';
+import { defaultsHtml, teamPageHtml, teamStripHtml, workerHeadHtml } from './team-view.js?v=57';
+import { machinesSectionHtml, updateConfirm } from './machines-view.js?v=57';
+import { followDom } from './claude-scroll.js?v=57';
+import { connLine, liveSocket } from './claude-live.js?v=57';
+import { DraftStore, draftKey, guardComposerFocus, patchComposer, restoreText } from './composer.js?v=57';
+import { goBack, goTo, replaceWith } from './claude-nav.js?v=57';
+import { ChatCache, earlierQuery, syncQuery } from './claude-cache.js?v=57';
+import { askManagerDraft, composerChipsHtml, limitBanner, readAlongHtml, sessionSheetHtml } from './session-sheet.js?v=57';
+import { meterHtml, settingsHtml, usageHtml } from './usage-view.js?v=57';
+import { alertsHtml } from './alerts-view.js?v=57';
+import { mountFun } from './fun-view.js?v=57';
 /* Docs, History, Smart alerts and Wrapped are opened rarely, so they are NOT
    static imports: they load on first use (lazyView / lazyMount below) and stay
    out of the start-up download and the server's modulepreload list
    (src/static.ts). */
-import { archiveAllCopy, archiveItems, terminalsHtml, terminalsModel, wireSwipe } from './terminals-view.js?v=56';
+import { archiveAllCopy, archiveItems, terminalsHtml, terminalsModel, wireSwipe } from './terminals-view.js?v=57';
 
 const S = { me: null, data: null, states: new Map(), ws: null, view: 'home', route: 'home' };
 
@@ -884,7 +884,7 @@ async function renderLab(key = null) {
     if (key === 'maintenance') {
       LAB.detail = { ...(await apiJson('/api/v1/maint/overview')), key: 'maintenance' };
     } else if (key === 'obd') {
-      LAB.obdView ??= await import('./obd-view.js?v=56');
+      LAB.obdView ??= await import('./obd-view.js?v=57');
       LAB.detail = { ...(await apiJson('/api/v1/obd/status')), key: 'obd' };
     } else if (key) {
       LAB.detail = await apiJson('/api/v1/lab/' + encodeURIComponent(key));
@@ -1671,17 +1671,17 @@ const lazyMount = (load, what) => (...a) => load().then((mount) => mount(...a), 
   const h = a[0];
   if (h) h.innerHTML = `<p class="empty">${what} could not load (${esc(e?.message || e)}). Check the connection and reload Casa.</p>`;
 });
-const mountSmart = lazyMount(() => import('./smart-alerts-view.js?v=56').then((m) => m.mountSmart), 'Smart alerts');
-const mountWrapped = lazyMount(() => import('./wrapped-view.js?v=56').then((m) => m.mountWrapped), 'Wrapped');
+const mountSmart = lazyMount(() => import('./smart-alerts-view.js?v=57').then((m) => m.mountSmart), 'Smart alerts');
+const mountWrapped = lazyMount(() => import('./wrapped-view.js?v=57').then((m) => m.mountWrapped), 'Wrapped');
 /* Map → History (#map/history[/person[/day]]): its own module and map. */
 // Lab → Docs (docs/docs-reader.md). #docs and #docs/<root>/<path>[#section]; the path is
 // case-sensitive, so these routes are the one place the hash is not lower-cased.
-const DOCS = lazyView(() => import('./docs-view.js?v=56').then((m) => m.createDocs({ host: () => $('view-docs'), apiJson, go: (route) => { location.hash = route; } })), () => $('view-docs'));
+const DOCS = lazyView(() => import('./docs-view.js?v=57').then((m) => m.createDocs({ host: () => $('view-docs'), apiJson, go: (route) => { location.hash = route; } })), () => $('view-docs'));
 const routeKey = (h) => (/^docs(\/|$)/i.test(h) ? h : h.toLowerCase());
 // Lab → Library (docs/library.md): #library and #library/<id>[/<rev>]; ids are lower-case hex.
-const LIBRARY = lazyView(() => import('./library-view.js?v=55').then((m) => m.createLibrary({ host: () => $('view-library'), api, apiJson, go: (route) => { location.hash = route; } })), () => $('view-library'));
-const TV = lazyView(() => import('./tv-view.js?v=55').then((m) => m.createTv({ host: () => $('view-tv'), api, go: (route) => { location.hash = route; } })), () => $('view-tv'));
-const HISTORY = lazyView(() => import('./history-view.js?v=55').then((m) => m.createHistory({ host: () => $('view-history'), api, apiJson, go: (route) => { location.hash = route; } })), () => $('view-history'));
+const LIBRARY = lazyView(() => import('./library-view.js?v=57').then((m) => m.createLibrary({ host: () => $('view-library'), api, apiJson, go: (route) => { location.hash = route; } })), () => $('view-library'));
+const TV = lazyView(() => import('./tv-view.js?v=57').then((m) => m.createTv({ host: () => $('view-tv'), api, go: (route) => { location.hash = route; } })), () => $('view-tv'));
+const HISTORY = lazyView(() => import('./history-view.js?v=57').then((m) => m.createHistory({ host: () => $('view-history'), api, apiJson, go: (route) => { location.hash = route; } })), () => $('view-history'));
 
 /* ---------------------------------------------------------------- claude */
 /*

@@ -115,7 +115,7 @@ function model(host, o, fail) {
   host.innerHTML = `<div class="lib3d"><p class="libnote" data-st>Loading the 3D viewer…</p></div>`;
   const st = (t) => { const p = host.querySelector('[data-st]'); if (p) p.textContent = t; };
   (async () => {
-    const T = await import('./vendor/three-viewer.js?v=55');
+    const T = await import('./vendor/three-viewer.js?v=57');
     if (!alive) return;
     const url = o.view === 'cad' ? o.viewUrl : o.file;
     st(o.view === 'model' && o.size ? `Loading the model (${fmtSize(o.size)})…` : 'Loading the model…');

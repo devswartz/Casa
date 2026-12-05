@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 
-const v = await import('../web/assets/obd-view.js?v=56');
+const v = await import('../web/assets/obd-view.js?v=57');
 const NOW = 1_800_000_000_000;
 const base = {
   enabled: true,
@@ -42,6 +42,6 @@ test('obd view: disconnected states are said plainly', () => {
 
 test('obd view: wired lazily into Lab at the current asset version', () => {
   const app = fs.readFileSync(new URL('../web/assets/app.js', import.meta.url), 'utf8');
-  assert.match(app, /import\('\.\/obd-view\.js\?v=56'\)/);
+  assert.match(app, /import\('\.\/obd-view\.js\?v=57'\)/);
   assert.match(app, /apiJson\('\/api\/v1\/obd\/status'\)/);
 });
