@@ -51,7 +51,7 @@ for (const it of lib.list()) if (it.head.thumb !== 'ok' && it.head.thumb !== und
 const routesFor = async (l) => {
   const f = Fastify();
   f.addHook('preHandler', async (req) => { req.principal = { user: 'devon', role: 'admin' }; });
-  registerLibraryRoutes(f, { library: l, audit: { log() {} }, publicBase: 'https://home.example', assetVersion: async () => '59', canView: () => true });
+  registerLibraryRoutes(f, { library: l, audit: { log() {} }, publicBase: 'https://home.example', assetVersion: async () => '60', canView: () => true });
   await f.ready(); return f;
 };
 const F = { full: await routesFor(lib), empty: await routesFor(empty) };

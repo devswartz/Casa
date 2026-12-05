@@ -7,8 +7,8 @@
  * Assistant: no entity ids beyond the one it is showing, no `max_plus`, no
  * segment ids, no `heat_cool`.
  */
-import { svg } from './icons.js?v=59';
-import { esc } from './parts.js?v=59';
+import { svg } from './icons.js?v=60';
+import { esc } from './parts.js?v=60';
 
 /* The back chevron, in Home's colours rather than Lab's cyan.
    The subtitle is WHERE it is and nothing else: the hero below says what it

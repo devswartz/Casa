@@ -16,7 +16,7 @@
  * Everything dynamic is escaped. A thin or failed answer is stated in words
  * (never a card of zeros), with Retry on a failure.
  */
-import { esc } from './parts.js?v=59';
+import { esc } from './parts.js?v=60';
 
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const num = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);

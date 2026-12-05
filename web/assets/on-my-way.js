@@ -13,7 +13,7 @@
  * redesign can move it without reading it. Every failure is said on the card
  * in the server's words; nothing pretends it started.
  */
-import { esc } from './parts.js?v=59';
+import { esc } from './parts.js?v=60';
 
 const firstName = (p) => String((p && (p.name || p.key)) || '').split(/\s+/)[0];
 
