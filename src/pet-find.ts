@@ -24,6 +24,7 @@
  */
 import Database from 'better-sqlite3';
 import { join } from 'node:path';
+import { COLLAR_POSITION_OLD_MS, COLLAR_SILENT_MS } from './people.js';
 
 export const FIND_THINGS = ['live', 'buzzer', 'led'] as const;
 export type FindThing = (typeof FIND_THINGS)[number];
@@ -50,6 +51,8 @@ export interface FindDeps {
   people: {
     track(key: string, fromMs: number, toMs: number, max: number): { track: Array<{ ts: number; lat: number; lon: number; accuracy: number | null }>; truncated: boolean };
     boost?(person: string, untilMs: number): void;
+    /** People.live(): the collar's battery and real last-report time for the card. */
+    live?(): Array<{ key: string; battery: number | null; battery_state: string | null; last_ms: number | null; report_ms?: number | null; paused?: unknown }>;
   };
   log: (m: string) => void;
   now?: () => number;
@@ -71,6 +74,13 @@ export interface FindStatus {
   live: FindSwitch; buzzer: FindSwitch; led: FindSwitch;
   points: Array<{ ts: number; lat: number; lon: number; accuracy: number | null }>;
   last_point_ms: number | null;
+  /**
+   * The collar itself: battery and when the DEVICE last reported (never Casa's
+   * own re-store). `state`: ok (reported within COLLAR_POSITION_OLD_MS), old
+   * (position is old), silent (nothing for COLLAR_SILENT_MS), unknown (no
+   * reading at all). The card words it; null when this server has no row.
+   */
+  collar: { state: 'ok' | 'old' | 'silent' | 'unknown'; report_ms: number | null; battery: number | null; charging: boolean } | null;
 }
 
 const ENV: Record<FindThing, string> = { live: 'CASA_TRACTIVE_LIVE_ENTITY', buzzer: 'CASA_TRACTIVE_BUZZER_ENTITY', led: 'CASA_TRACTIVE_LED_ENTITY' };
@@ -136,7 +146,18 @@ export class PetFind {
       message: can.live ? null : `Find ${this.pet[0]!.toUpperCase()}${this.pet.slice(1)} is not configured on this server (${ENV.live} is not set)`,
       pet: this.pet, live, buzzer: this.sw('buzzer'), led: this.sw('led'),
       points, last_point_ms: points.length ? points[points.length - 1]!.ts : null,
+      collar: this.collar(now),
     };
+  }
+
+  private collar(now: number): FindStatus['collar'] {
+    let row;
+    try { row = this.deps.people.live?.().find((r) => r.key === this.pet); } catch (err) { this.deps.log(`pet-find: live failed: ${(err as Error).message}`); }
+    if (!row) return null;
+    const t = typeof row.last_ms === 'number' && Number.isFinite(row.last_ms) ? row.last_ms : null;
+    const age = t === null ? null : Math.max(0, now - t);
+    const state = age === null ? 'unknown' : age > COLLAR_SILENT_MS ? 'silent' : age > COLLAR_POSITION_OLD_MS ? 'old' : 'ok';
+    return { state, report_ms: t, battery: typeof row.battery === 'number' && Number.isFinite(row.battery) ? Math.round(row.battery) : null, charging: (row.battery_state ?? '').toLowerCase() === 'charging' };
   }
 
   private refuse(http: number, error: string): FindResult { return { ok: false, http, error, status: this.status() }; }

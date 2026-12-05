@@ -7,6 +7,8 @@ export interface HaState {
   attributes: Record<string, unknown>;
   last_changed?: string;
   last_updated?: string;
+  /** HA's own "entity wrote its state again" time (changes even when the value does not). */
+  last_reported?: string;
 }
 
 type Listener = (state: HaState) => void;

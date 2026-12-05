@@ -20,7 +20,9 @@
  *  - a phone whose distance to the collar is within the two fixes' combined
  *    error of the 75 m line: neither "with her" nor "far": unknown.
  */
-import { FUTURE_TOLERANCE_MS, haversineM, type Place, type TrackPoint } from './people.js';
+import { COLLAR_POSITION_OLD_MS, COLLAR_SILENT_MS, FUTURE_TOLERANCE_MS, haversineM, type Place, type TrackPoint } from './people.js';
+
+export { COLLAR_POSITION_OLD_MS, COLLAR_SILENT_MS };
 
 const MIN = 60_000;
 const HOUR = 3_600_000;
@@ -38,6 +40,8 @@ export interface LiveRow {
   battery: number | null;
   battery_state: string | null;
   paused?: unknown;
+  /** Collars: the device's own last report (People.live report_ms). */
+  report_ms?: number | null;
 }
 
 export interface PetCfg {
@@ -79,6 +83,25 @@ export function ageText(ageMs: number): string {
 export function fresh(row: Pick<LiveRow, 'lat' | 'lon' | 'last_ms'>, now: number, staleMs: number): boolean {
   return finite(row.lat) && finite(row.lon) && finite(row.last_ms)
     && row.last_ms <= now + FUTURE_TOLERANCE_MS && now - row.last_ms <= staleMs;
+}
+
+/**
+ * THE SILENT-COLLAR WATCHDOG. A collar (tracker row) whose device has not
+ * reported for COLLAR_SILENT_MS (12 h: a power-saving collar idles 8-12 h)
+ * is silent EVEN IF its last position was Home. Returns the time of its last
+ * real report, which is also the episode key (a new report re-arms it), or
+ * null when it is not silent / cannot be judged. A paused collar is nobody's
+ * business; a missing or future-stamped time is unknown, never "silent".
+ */
+export function silentSince(row: Pick<LiveRow, 'kind' | 'last_ms' | 'paused'>, now: number): number | null {
+  if (row.kind !== 'tracker' || row.paused || !finite(row.last_ms)) return null;
+  if (row.last_ms > now + FUTURE_TOLERANCE_MS) return null;
+  return now - row.last_ms > COLLAR_SILENT_MS ? row.last_ms : null;
+}
+
+/** How long a collar's reading counts as "now" for each alert: a phone 45 min, an idle collar its silent threshold. */
+export function staleFor(row: Pick<LiveRow, 'kind'>, phoneStaleMs: number): number {
+  return row.kind === 'tracker' ? COLLAR_SILENT_MS : phoneStaleMs;
 }
 
 // ------------------------------------------------------------ battery ---

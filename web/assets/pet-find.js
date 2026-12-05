@@ -18,6 +18,35 @@ export const left = (untilMs, now) => {
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
 };
 
+/**
+ * "Thu 2:47 PM", or just "2:47 PM" when it is today: when the collar itself
+ * last spoke. The day is always said for an older time, a silence can be days.
+ */
+export function collarSince(ms, now = Date.now()) {
+  const d = new Date(Number(ms));
+  const clock = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  return d.toDateString() === new Date(now).toDateString()
+    ? clock : `${d.toLocaleDateString([], { weekday: 'short' })} ${clock}`;
+}
+
+/** The plain-words line for a collar that has gone quiet, or '' when it is reporting. */
+export function collarLine(name, c, now = Date.now()) {
+  if (!c || c.state === 'ok') return '';
+  const first = String(name || 'her').split(/\s+/)[0];
+  return c.report_ms == null
+    ? `${first}’s collar has not reported yet`
+    : `${first}’s collar hasn’t reported since ${collarSince(c.report_ms, now)}`;
+}
+
+/** Battery % and the collar's own last update, e.g. "Battery 44% · last update Thu 2:47 PM". */
+export function collarFacts(c, now = Date.now()) {
+  if (!c) return '';
+  const bits = [];
+  if (c.battery != null) bits.push(`Battery ${c.battery}%${c.charging ? ' (charging)' : ''}`);
+  if (c.report_ms != null) bits.push(`last update ${collarSince(c.report_ms, now)}`);
+  return bits.join(' · ');
+}
+
 /** The card's markup for one status. Pure, so it is testable in node. */
 export function findHtml(name, st, err, busy, now = Date.now()) {
   if (!st) return '';
@@ -32,6 +61,10 @@ export function findHtml(name, st, err, busy, now = Date.now()) {
   if (st.can.buzzer) bits.push(pill('buzzer', 'Buzzer', st.buzzer.on, st.buzzer.until_ms, 'quiet'));
   if (st.can.led) bits.push(pill('led', 'Light', st.led.on, st.led.until_ms, 'quiet'));
   const notes = [];
+  const quiet = collarLine(name, st.collar, now);
+  if (quiet) notes.push(`<p class="map-fail">${esc(quiet)}</p>`);
+  const facts = collarFacts(st.collar, now);
+  if (facts) notes.push(`<p class="usrc">${esc(facts)}</p>`);
   if (err) notes.push(`<p class="map-fail">${esc(err)}</p>`);
   for (const k of ['live', 'buzzer', 'led']) {
     if (st[k].off_error) notes.push(`<p class="map-fail">Couldn’t turn off ${k === 'live' ? 'live mode' : k}: ${esc(st[k].off_error)}. Casa keeps trying.</p>`);

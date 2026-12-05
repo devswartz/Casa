@@ -180,3 +180,19 @@ test('card markup: failure and off_error are shown, not-configured is said, coun
   assert.equal(findHtml('Miley', null, null, false), '');
   assert.equal(left(65_000, 0), '1:05');
 });
+
+test('status carries the collar: battery and the DEVICE last-report time, with ok / old / silent states', () => {
+  const r = rig();
+  const set = (o) => { r.find.deps = null; };
+  void set;
+  const mk = (row) => {
+    const d = rig();
+    d.find.deps.people.live = () => [{ key: 'miley', battery: 44, battery_state: null, ...row }];
+    return d.find.status().collar;
+  };
+  assert.deepEqual(mk({ last_ms: NOW - 5 * MIN }), { state: 'ok', report_ms: NOW - 5 * MIN, battery: 44, charging: false });
+  assert.equal(mk({ last_ms: NOW - 3 * 60 * MIN }).state, 'old');
+  assert.equal(mk({ last_ms: NOW - 13 * 60 * MIN }).state, 'silent');
+  assert.equal(mk({ last_ms: null }).state, 'unknown');
+  assert.equal(r.find.status().collar, null, 'no live() on this server: no claim');
+});

@@ -45,3 +45,15 @@ Switches on the collar's person (`kind: "pet_left"`, `"pet_alone_out"`), own swi
 ## A12 shared recap wording
 
 `recapPush()` in `src/fun-text.ts` now says "Together this week: 263 miles, 3 evenings out together, …" and names no winner. The recap card still carries superlatives data for the (separately redesigned) UI.
+
+## Silent collar (2026-12-05)
+
+Incident: Miley's Tractive collar stopped reporting 2026-12-03 ~14:47 (battery sensor frozen at 44%) but HA's `device_tracker` entity keeps being rewritten every ~30 min with the SAME position and a new `last_updated`. Casa stored each as a fix, so the 45-minute stale rule never fired and she read "Home" on 12-04.
+
+Rules now (constants in `src/people.ts`: `COLLAR_POSITION_OLD_MS` 2 h, `COLLAR_SILENT_MS` 12 h, `COLLAR_HEARTBEAT_SLACK_MS` 2 min):
+- **A collar's fix is only as new as its device's report.** `People.reportMs()` = newest `last_reported`/`last_updated` of the person's `battery`, `charging` and optional `status` sensors (people.yaml; add `status: sensor.tracker_<id>_status` for the collar). `live()` caps `last_ms` to it and exposes `report_ms` and `silent`. A phone, or a collar with none of those sensors configured, is judged as before.
+- **Heartbeats are not stored.** A tracker update with coordinates identical to the last stored fix and no sensor report within 2 min of it is dropped (it teaches nothing). A real report moves the sensors too and is stored.
+- **> 2 h** without a device report: `stale`, never "held" at Home; the map says "Miley's collar hasn't reported since Thu 2:47 PM" (not Home). **> 12 h**: `silent`, `state: "unknown"`.
+- **Watchdog** (`silentSince()`, SmartAlerts): silent ≥ 12 h, even last seen at Home, sends once "Can't tell where Miley is: the collar hasn't reported since Thu 2:47 PM 📡" under the Miley "without anybody" switch (`pet_alone_out`). Episode = the last real report, so it re-arms when she reports and goes quiet again. Low battery for a collar uses the same 12 h window (an idle collar reports every 8-12 h), once per discharge cycle, threshold set per viewer (10/15/20%).
+- **Card**: `GET /api/v1/pets/miley/find` gains `collar: {state: ok|old|silent|unknown, report_ms, battery, charging}`; the Find Miley card shows "Battery 44% · last update Thu 2:47 PM" and, when quiet, the plain-words line.
+- Assumption to verify live: the Tractive battery sensor's `last_reported` moves on each real hardware report (it did not move after 12-03 14:45).

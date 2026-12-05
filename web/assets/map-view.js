@@ -48,7 +48,7 @@ import { badgeGlyph, burst, cheersDue, funCardHtml, loadSeen, moodBadgeHtml, moo
 import { esc, statsHtml } from './parts.js?v=58';
 import { offlineLine, isOffline } from './connection.js?v=58';
 import { createMessages } from './map-messages.js?v=58';
-import { createFind } from './pet-find.js?v=58';
+import { createFind, collarSince } from './pet-find.js?v=58';
 import { createLiveShare } from './on-my-way.js?v=58';
 import { fmtShortDistance, fmtSpeed } from './units.js?v=58';
 /* The line itself: loose readings dropped, split at silences, thinned and
@@ -581,6 +581,7 @@ export const restSince = (p) => (p.held && p.held_by === 'departure' && !p.pause
 
 export function whereLine(p) {
   if (p.paused) return pausedLine(p);
+  if (isPet(p) && !isRecent(p) && num(p.last_ms) != null) return 'Not reporting';
   if (p.place_name) return p.place_name;
   const area = areaLabel(p);
   if (area) return area;
@@ -1126,6 +1127,10 @@ export function heroFacts(p, people, now = Date.now()) {
   const off = offlineLine(p);
   if (off) return { head: off, sub: '' };
   const where = p.place_name ? `at ${p.place_name}` : areaLabel(p) || (num(p.distance_m) != null ? `${peopleDist(p.distance_m)} from home` : '');
+  /* A collar that went quiet is not "Home": say what is known, in plain words. */
+  if (isPet(p) && !isRecent(p) && !p.paused) {
+    return { head: `${firstName(p)}’s collar hasn’t reported since ${collarSince(Number(p.last_ms), now)}`, sub: p.place_name ? `last seen at ${p.place_name}` : where };
+  }
   if (!isRecent(p)) {
     return { head: `Last seen ${whenWord(Number(p.last_ms), now)}${p.place_name ? ` at ${p.place_name}` : ''}`,
       sub: p.place_name ? '' : where };
@@ -1183,6 +1188,7 @@ export function miniRow(p, hue, initials, now, st) {
   const age = ageOf(p, now);
   let sub = '';
   if (isPet(p) && recent && p.place_id === 'home') sub = `collar checks in every ${COLLAR_HOME_MIN} min at home`;
+  else if (isPet(p) && !recent && !p.paused && num(p.last_ms) != null) sub = `last seen ${collarSince(Number(p.last_ms), now)}`;
   else if (offlineLine(p)) sub = offlineLine(p);
   else if (!recent && !p.paused && num(p.last_ms) != null) sub = `last seen ${whenWord(Number(p.last_ms), now)}`;
   const name = p.is_me ? 'You' : firstName(p);

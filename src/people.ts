@@ -60,6 +60,12 @@ export interface PersonConfig {
    * string. See `batteryState()`.
    */
   charging?: string | null;
+  /**
+   * An optional collar status sensor (Tractive `sensor.<id>_status`). With
+   * `battery` and `charging` it is one of the entities whose own report time
+   * says when the DEVICE last spoke (see `reportMs()`).
+   */
+  status?: string | null;
   geocode?: string | null;
   /**
    * The notify service that asks THIS member's phone to report its position,
@@ -201,6 +207,17 @@ export interface PersonLive {
    */
   area: AreaName | null;
   last_ms: number | null;
+  /**
+   * COLLARS ONLY (a tracker with a battery/charging/status sensor): when the
+   * device itself last reported, judged by those sensors' own HA report time,
+   * never by the tracker entity (the Tractive integration rewrites that one on
+   * a timer, unchanged, which looked like a fresh fix for two days in Dec
+   * 2026). `last_ms` is already capped to it. Null for phones and for a
+   * collar with no sensor to judge by.
+   */
+  report_ms: number | null;
+  /** The collar has not reported for COLLAR_SILENT_MS: say so, never "Home". */
+  silent: boolean;
   /**
    * How fast this person is moving right now, in m/s, or null.
    *
@@ -459,6 +476,19 @@ const VISIT_GAP_MS = 2 * 60 * 60 * 1000;
  * and a collector `edge` EXIT for that place after the fix ends it at once.
  */
 export const HELD_MAX_MS = 12 * 60 * 60 * 1000;
+
+/**
+ * A COLLAR's own fuses (Tractive power-saving: it reports every 8-12 h when
+ * idle at home and every few minutes when moving). Both count from the
+ * device's real report time (`PersonLive.report_ms`), never from Casa's own
+ * heartbeat re-store of an unchanged HA state.
+ *  - position old: the dot is not "now" any more; shown as "hasn't reported since".
+ *  - silent: nothing at all from the collar, even last seen at Home; a push.
+ */
+export const COLLAR_POSITION_OLD_MS = 2 * 60 * 60 * 1000;
+export const COLLAR_SILENT_MS = 12 * 60 * 60 * 1000;
+/** An unchanged-coordinates tracker update with no sensor report this close to it is a heartbeat, not a fix. */
+export const COLLAR_HEARTBEAT_SLACK_MS = 2 * 60 * 1000;
 
 /** Collector edge reasons that mean "the phone saw itself leave the place". */
 const EXIT_EDGES = ['exit', 'departure_exit'];
@@ -3199,7 +3229,39 @@ export class People {
     if (this.winningTracker(cfg) !== s.entity_id) return;
     const fix = fixOf(s);
     if (!fix) return;
+    /*
+     * HEARTBEAT, NOT A FIX. Tractive's integration rewrites the tracker entity
+     * on a timer with the SAME position and a new last_updated; storing that
+     * made a collar that had been dead for two days look current ("Home" on
+     * 12-04, battery frozen at 44% since 12-03 14:47). A collar's genuine
+     * reports also move its battery/charging/status sensors; an identical
+     * position with no sensor report beside it teaches Casa nothing and is not
+     * stored. Only for a device with such sensors; phones are untouched.
+     */
+    const rep = this.reportMs(cfg);
+    const prev = this.stateOf(person).last;
+    if (rep !== null && prev && prev.lat === fix.lat && prev.lon === fix.lon
+      && rep < (fix.ts ?? Date.now()) - COLLAR_HEARTBEAT_SLACK_MS) return;
     this.offer(this.fixToPoint(person, s.entity_id, fix));
+  }
+
+  /**
+   * When a collar last REALLY reported: the newest HA report time among its
+   * battery / charging / status sensors (`last_reported`, else `last_updated`),
+   * or null for a phone, a collar with none of them configured, or none present.
+   * Null means "cannot judge by the device", and callers then use the stored fix.
+   */
+  private reportMs(cfg: PersonConfig): number | null {
+    if (cfg.ha_person) return null;
+    let best: number | null = null;
+    for (const id of [cfg.battery, cfg.charging, cfg.status]) {
+      if (!id) continue;
+      const st = this.ha.states.get(id);
+      if (!st) continue;
+      const t = Date.parse(String(st.last_reported ?? st.last_updated ?? ''));
+      if (Number.isFinite(t) && (best === null || t > best)) best = t;
+    }
+    return best;
   }
 
   private offer(p: IngestPoint): void {
@@ -3432,9 +3494,14 @@ export class People {
      * Pause and a reported exit end it (presence()).
      */
     const pr = last ? this.presence(key) : null;
-    const held = !!pr?.held;
-    const held_by = pr?.held ? pr.held_by : null;
-    const contact = held && last ? Math.max(last.ts, this.lastContact(key) ?? 0) : last?.ts ?? 0;
+    const report_ms = this.reportMs(cfg);
+    /* A collar's fix is only as new as its device's last report. */
+    const lastMs = last ? (report_ms !== null ? Math.min(last.ts, report_ms) : last.ts) : null;
+    const collarJudged = report_ms !== null && last !== undefined;
+    const collarOld = collarJudged && Math.max(0, Date.now() - lastMs!) > COLLAR_POSITION_OLD_MS;
+    const held = !!pr?.held && !collarOld;
+    const held_by = held && pr ? pr.held_by : null;
+    const contact = collarJudged ? lastMs! : held && last ? Math.max(last.ts, this.lastContact(key) ?? 0) : last?.ts ?? 0;
 
     /*
      * The same asymmetry as deriveVisit, applied to the present.
@@ -3455,7 +3522,8 @@ export class People {
       && Math.max(0, Date.now() - last.ts) > VISIT_GAP_MS;
 
     const paused = this.pauseOf(cfg.key);
-    const state = !last || unreported
+    const silent = collarJudged && Math.max(0, Date.now() - lastMs!) > COLLAR_SILENT_MS;
+    const state = !last || unreported || silent
       ? 'unknown'
       : placeId === null
         ? 'away'
@@ -3481,13 +3549,15 @@ export class People {
       battery_state: this.batteryState(cfg),
       geocode: this.entityState(cfg.geocode),
       area: last && placeId === null && !unreported && !paused ? areaOf(last.lat, last.lon) : null,
-      last_ms: last?.ts ?? null,
+      last_ms: lastMs,
+      report_ms,
+      silent,
       speed_mps: speed ? Math.round(speed.mps * 100) / 100 : null,
       speed_src: speed ? speed.src : null,
       // max(0, …) because a point stamped slightly ahead of this container's
       // clock would otherwise produce a negative age and read as fresh — the
       // exact pairing that made a future-stamped fix look live forever.
-      stale: last ? Math.max(0, Date.now() - contact) > (held ? HELD_MAX_MS : env.locationStaleSec * 1000) : true,
+      stale: last ? Math.max(0, Date.now() - contact) > (collarJudged ? COLLAR_POSITION_OLD_MS : held ? HELD_MAX_MS : env.locationStaleSec * 1000) : true,
       held,
       held_by,
       rest_since_ms: pr && held_by === 'departure' ? this.restingSince(key, { ts: pr.fix_ts, lat: pr.lat, lon: pr.lon, accuracy: pr.accuracy, speed: pr.speed }) : null,
@@ -3500,7 +3570,7 @@ export class People {
       /* A boolean, never the service name. */
       locate: locateServiceOk(cfg.locate),
       paused,
-      ...this.liveOf(clean, last, paused !== null, unreported, nowMs, contact, held),
+      ...this.liveOf(clean, last, paused !== null, unreported, nowMs, contact, held, collarJudged),
     };
   }
 
@@ -3511,11 +3581,11 @@ export class People {
    */
   private liveOf(
     clean: LiveFix[], last: PointRow | undefined, paused: boolean, unreported: boolean,
-    nowMs: number, contact: number, held: boolean,
+    nowMs: number, contact: number, held: boolean, collar = false,
   ): { live_fixes: LiveFix[]; heading_deg: number | null } {
     const none = { live_fixes: [], heading_deg: null };
     if (!last || paused || unreported || !clean.length) return none;
-    if (Math.max(0, nowMs - contact) > (held ? HELD_MAX_MS : env.locationStaleSec * 1000)) return none;
+    if (Math.max(0, nowMs - contact) > (collar ? COLLAR_POSITION_OLD_MS : held ? HELD_MAX_MS : env.locationStaleSec * 1000)) return none;
     const newest = clean[clean.length - 1]!.ts;
     const live = clean.filter((f) => newest - f.ts <= LIVE_FIXES_MS);
     return { live_fixes: live, heading_deg: liveHeading(live) };

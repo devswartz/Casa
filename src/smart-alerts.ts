@@ -40,7 +40,7 @@ import { FUTURE_TOLERANCE_MS, haversineM, liveSpeed, type Place, type TrackPoint
 import { hhmm, inQuiet, type AlertMode, type Observation, type Quiet, type Viewer } from './place-alerts.js';
 import { pickIndex, randomPicker } from './place-alert-text.js';
 import { smartPool, smartText, type SmartKind } from './smart-alert-text.js';
-import { ageText, batteryLow, fenceOf, LOW_BATT_VALUES, PET_DEFAULTS, rearms, type Fence, type LiveRow, type PetCfg } from './smart-pet.js';
+import { ageText, batteryLow, fenceOf, LOW_BATT_VALUES, PET_DEFAULTS, rearms, silentSince, staleFor, type Fence, type LiveRow, type PetCfg } from './smart-pet.js';
 import { segmentTrips, type StopSeg } from './trips.js';
 
 /** The switchable kinds. 'back' (back online) rides on 'quiet'. */
@@ -394,6 +394,8 @@ export interface SmartLogEntry {
 
 export interface SmartPrefView { person: string; kind: SmartPrefKind; place_id: string | null }
 
+const kindIsAlone = (k: string): boolean => k === 'pet_alone_out';
+
 export class SmartAlerts {
   private db: Database.Database;
   private timer: ReturnType<typeof setInterval> | null = null;
@@ -509,6 +511,12 @@ export class SmartAlerts {
   private dayKey = (ms: number): string =>
     new Intl.DateTimeFormat('en-CA', { timeZone: this.deps.tz, year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(ms));
 
+  /** "Thu 2:47 PM": the day is always said, a silence is days long. */
+  private dayClock(ms: number): string {
+    const d = new Intl.DateTimeFormat('en-US', { timeZone: this.deps.tz, weekday: 'short' }).format(new Date(ms));
+    return `${d} ${this.clock(ms)}`;
+  }
+
   private clock(ms: number): string {
     return new Intl.DateTimeFormat('en-US', { timeZone: this.deps.tz, hour: 'numeric', minute: '2-digit' }).format(new Date(ms)).replace(':00', '');
   }
@@ -575,7 +583,7 @@ export class SmartAlerts {
         live.filter((x) => x.kind === 'person'), homeOf(places), now, this.cfg.pet);
       return fence;
     };
-    if (row && rows.some((r) => r.kind === 'low_batt') && rearms(row, now, this.cfg.staleMs)) {
+    if (row && rows.some((r) => r.kind === 'low_batt') && rearms(row, now, staleFor(row, this.cfg.staleMs))) {
       this.db.prepare('UPDATE smart_batt SET cycle=cycle+1, dirty=0 WHERE person=? AND dirty=1').run(person);
     }
 
@@ -615,14 +623,19 @@ export class SmartAlerts {
         add(ev && { ...ev, time: this.clock(obs.last_fix_ms) }, r.viewer);
       } else if (r.kind === 'low_batt') {
         if (!row) continue;
-        const b = batteryLow(row, Number(opt), now, this.cfg.staleMs);
+        const b = batteryLow(row, Number(opt), now, staleFor(row, this.cfg.staleMs));
         if (!b.ok) continue;
         this.db.prepare('INSERT INTO smart_batt (person,cycle,dirty) VALUES (?,0,1) ON CONFLICT(person) DO UPDATE SET dirty=1').run(person);
         const cycle = (this.db.prepare('SELECT cycle FROM smart_batt WHERE person=?').get(person) as { cycle: number }).cycle;
         add({ person, kind: 'low_batt', place_id: '', place: null, episode: `cycle-${cycle}`, pct: b.pct, not_charging: b.notCharging, tracker: row.kind === 'tracker', time: this.clock(row.last_ms!) }, r.viewer);
       } else if (r.kind === 'pet_left' || r.kind === 'pet_alone_out') {
-        const f = getFence();
         const home = homeOf(places);
+        /* The silent-collar watchdog: no real report for 12 h, even when she was last seen at Home. */
+        const quietSince = kindIsAlone(r.kind) && row ? silentSince(row, now) : null;
+        if (quietSince !== null && home) {
+          add({ person, kind: 'pet_unsure', place_id: '', place: home.name, episode: `silent-${quietSince}`, why: `the collar hasn't reported since ${this.dayClock(quietSince)}` }, r.viewer);
+        }
+        const f = getFence();
         if (!f || !home) continue;
         this.petEvents(person, r.kind, f, live, home, now, (ev) => add(ev, r.viewer));
       } else if (r.kind === 'new_place') {

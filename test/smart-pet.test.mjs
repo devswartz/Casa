@@ -312,3 +312,51 @@ test('engine pet alerts: another viewer without the switch hears nothing; Vida (
   await r.smart.observe('miley');
   assert.deepEqual(r.sent.map((s) => s.user), ['devon']);
 });
+
+// ------------------------------------------- silent collar watchdog ---
+
+const { silentSince, staleFor, COLLAR_SILENT_MS, COLLAR_POSITION_OLD_MS } = await import('../dist/smart-pet.js');
+
+test('silentSince: 12 h with no real report is silent even at Home; a phone, a paused or odd collar is not judged', () => {
+  const c = (o) => ({ kind: 'tracker', last_ms: NOON - 13 * HOUR, paused: null, ...o });
+  assert.equal(COLLAR_SILENT_MS, 12 * HOUR);
+  assert.ok(COLLAR_POSITION_OLD_MS < COLLAR_SILENT_MS);
+  assert.equal(silentSince(c(), NOON), NOON - 13 * HOUR, 'returns the last real report (the episode key)');
+  assert.equal(silentSince(c({ last_ms: NOON - 11 * HOUR }), NOON), null, 'an idle collar may go 11 h');
+  assert.equal(silentSince(c({ kind: 'person' }), NOON), null);
+  assert.equal(silentSince(c({ paused: { since_ms: 1 } }), NOON), null);
+  assert.equal(silentSince(c({ last_ms: null }), NOON), null);
+  assert.equal(silentSince(c({ last_ms: NOON + 10 * MIN }), NOON), null, 'future-stamped is unknown, not silent');
+  assert.equal(staleFor({ kind: 'tracker' }, 45 * MIN), 12 * HOUR);
+  assert.equal(staleFor({ kind: 'person' }, 45 * MIN), 45 * MIN);
+});
+
+test('engine: a collar silent 12 h at Home is said once (plain words), not again, and re-arms after it reports and falls silent again', async () => {
+  const r = rig();
+  r.smart.setOn('devon', 'miley', 'pet_alone_out', null, true);
+  r.pts.miley.push(fix(NOON - 13 * HOUR, at(0)));
+  await r.smart.observe('miley');
+  assert.equal(r.sent.length, 1);
+  assert.match(r.sent[0].title, /^Can't tell where Miley is: the collar hasn't reported since \w{3} /);
+  assert.doesNotMatch(r.sent[0].title, /Home|safe/);
+  r.clock.now += 30 * MIN; await r.smart.observe('miley');
+  assert.equal(r.sent.length, 1, 'no spam while still silent');
+  // She reports again (fresh), then goes silent 13 h later: a new episode.
+  r.clock.now += MIN; r.pts.miley.push(fix(r.clock.now, at(0)));
+  await r.smart.observe('miley');
+  assert.equal(r.sent.length, 1, 'reporting: nothing');
+  r.clock.now += 13 * HOUR; await r.smart.observe('miley');
+  assert.equal(r.sent.length, 2, 're-armed');
+});
+
+test('engine: an idle collar 3 h quiet is NOT the silent alert; and its low battery (<=20%) is told once on its last real reading', async () => {
+  const r = rig();
+  r.smart.setOn('devon', 'miley', 'pet_alone_out', null, true);
+  r.smart.setOn('devon', 'miley', 'low_batt', null, true); r.smart.setOpt('devon', 'miley', 'low_batt', '20');
+  r.pts.miley.push(fix(NOON - 3 * HOUR, at(0)));
+  r.extra.miley = { battery: 18, battery_state: null };
+  await r.smart.observe('miley');
+  assert.deepEqual(r.sent.map((s) => s.title), ["Miley's collar is at 18% 🪫"]);
+  r.clock.now += HOUR; await r.smart.observe('miley');
+  assert.equal(r.sent.length, 1, 'once per discharge cycle');
+});
