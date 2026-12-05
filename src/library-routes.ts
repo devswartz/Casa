@@ -2,7 +2,7 @@
  * HTTP for the Library (docs/library.md).
  *
  * Admin only (same surface gate as Maintenance and Docs; anyone else gets 404):
- *   GET    /api/v1/library                     every item, newest first (head revision)
+ *   GET    /api/v1/library                     every item, newest first (head revision), and `usage` (bytes held vs the caps)
  *   GET    /api/v1/library/:id                 one item: revisions, share links
  *   POST   /api/v1/library?filename=&project=&title=&note=&tags=&replaces=&saved_by=
  *                                              body = the raw file (application/octet-stream)
@@ -114,7 +114,7 @@ export function registerLibraryRoutes(app: FastifyInstance, d: LibraryRouteDeps)
   const guard = (fn: (req: FastifyRequest, reply: FastifyReply) => Promise<unknown>) => async (req: FastifyRequest, reply: FastifyReply) => {
     if (!d.canView(req)) return reply.code(404).send({ error: 'not_found' });
     try { return await fn(req, reply); } catch (e) {
-      if (e instanceof LibraryError) return reply.code(e.status).send({ error: e.code, reason: e.message });
+      if (e instanceof LibraryError) return reply.code(e.status).send({ error: e.code, reason: e.message, ...e.extra });
       throw e;
     }
   };
@@ -128,25 +128,31 @@ export function registerLibraryRoutes(app: FastifyInstance, d: LibraryRouteDeps)
   const idOf = (req: FastifyRequest) => (req.params as { id: string }).id;
   const linkOf = (token: string) => `${d.publicBase || ''}/s/${token}`;
 
-  app.get('/api/v1/library', guard(async () => ({ items: lib.list(), limits: { upload_bytes: LIMITS.uploadBytes } })));
+  app.get('/api/v1/library', guard(async () => ({ items: lib.list(), limits: { upload_bytes: LIMITS.uploadBytes }, usage: await lib.usage() })));
+  // Would a file of ?size= bytes be accepted right now? 200 or the 413 with the reason (casa-save asks before it sends).
+  app.get('/api/v1/library/check', guard(async (req) => {
+    const n = Number(one(q(req).size));
+    if (!Number.isSafeInteger(n) || n <= 0) throw new LibraryError(400, 'invalid', 'size must be a number of bytes above zero');
+    await lib.precheck(n);
+    return { ok: true, usage: await lib.usage() };
+  }));
   app.get('/api/v1/library/:id', guard(async (req) => {
     const it = lib.detail(idOf(req));
     return { ...it, shares: it.shares.map((s) => ({ ...s, url: linkOf(s.token) })) };
   }));
 
-  // The upload: the raw body is streamed to disk by the store (hashing, 200 MB cap), never buffered.
+  // The upload: the raw body is streamed to disk by the store (hashing, storage caps), never buffered.
   app.register(async (sub) => {
     sub.addContentTypeParser('*', (_req, payload, done) => done(null, payload));
     sub.post('/api/v1/library', { bodyLimit: LIMITS.uploadBytes + 1 }, guard(async (req, reply) => {
+      // Refuse early, from the declared size, before a byte is read; the store enforces the same caps again while streaming.
       const len = Number(req.headers['content-length']);
-      if (Number.isFinite(len) && len > LIMITS.uploadBytes) {
-        return reply.code(413).send({ error: 'too_large', reason: `the file is larger than ${LIMITS.uploadBytes / 1048576} MB` });
-      }
+      await lib.precheck(len);
       const body = req.body as NodeJS.ReadableStream | undefined;
       if (!body || typeof (body as { pipe?: unknown }).pipe !== 'function') return reply.code(400).send({ error: 'invalid', reason: 'send the file as the request body' });
       const m = q(req);
       const tags = m.tags === undefined ? undefined : (Array.isArray(m.tags) ? m.tags : [m.tags]).flatMap((t) => String(t).split(','));
-      const out = await lib.save(body as never, { filename: one(m.filename), project: one(m.project), title: one(m.title), note: one(m.note), tags, replaces: one(m.replaces), saved_by: one(m.saved_by) });
+      const out = await lib.save(body as never, { filename: one(m.filename), project: one(m.project), title: one(m.title), note: one(m.note), tags, replaces: one(m.replaces), saved_by: one(m.saved_by) }, Number.isFinite(len) ? len : undefined);
       audit(req, 'POST /api/v1/library', { id: out.item.id, rev: out.rev.n, project: out.item.project, sha256: out.rev.sha256.slice(0, 12), saved_by: out.rev.saved_by });
       return reply.code(out.created ? 201 : 200).send({ ...out, link: `${d.publicBase || ''}/#library/${out.item.id}` });
     }));

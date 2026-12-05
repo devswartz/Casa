@@ -17,15 +17,36 @@
 import Database from 'better-sqlite3';
 import { execFile } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { createWriteStream, mkdirSync } from 'node:fs';
-import { readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
+import { createWriteStream, mkdirSync, renameSync, statSync } from 'node:fs';
+import { readFile, rename, stat, statfs, unlink, writeFile } from 'node:fs/promises';
 import { extname, join } from 'node:path';
 import type { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { dxfToSvg } from './dxf-svg.js';
 
+const MB = 1024 * 1024, GB = 1024 * MB;
+/** An env byte count: unset = the default; anything that is not a whole number is an error at startup, never a silent default. */
+function envBytes(name: string, def: number, min: number): number {
+  const raw = process.env[name]?.trim();
+  if (!raw) return def;
+  const n = Number(raw);
+  if (!Number.isSafeInteger(n) || n < min) throw new Error(`${name}=${JSON.stringify(raw)} is not a whole number of bytes${min > 0 ? ' above zero' : ''}`);
+  return n;
+}
+/** Human size for the reasons people read: 612 MB, 3.8 GB. */
+export function fmtBytes(n: number): string {
+  const f = (v: number) => (Math.round(v * 10) / 10).toString();
+  return n >= GB ? `${f(n / GB)} GB` : n >= MB ? `${f(n / MB)} MB` : n >= 1024 ? `${Math.round(n / 1024)} KB` : `${n} B`;
+}
+export interface Caps { totalBytes: number; fileBytes: number; minFreeBytes: number }
+/** Storage caps from the environment (docs/library.md "Storage cap"). */
+export function capsFromEnv(): Caps {
+  return { totalBytes: envBytes('CASA_LIBRARY_MAX_BYTES', 4 * GB, 1), fileBytes: envBytes('CASA_LIBRARY_MAX_FILE_BYTES', 500 * MB, 1), minFreeBytes: envBytes('CASA_LIBRARY_MIN_FREE_BYTES', 3 * GB, 0) };
+}
+
 export const LIMITS = {
-  uploadBytes: 200 * 1024 * 1024, dxfBytes: 30 * 1024 * 1024, convertBytes: 200 * 1024 * 1024, convertMs: 180_000,
+  /** Largest single file (CASA_LIBRARY_MAX_FILE_BYTES, default 500 MB). Read per save, so tests may change it. */
+  uploadBytes: capsFromEnv().fileBytes, dxfBytes: 30 * 1024 * 1024, convertBytes: 200 * 1024 * 1024, convertMs: 180_000,
   title: 200, note: 4000, project: 80, tag: 40, tags: 20, filename: 200, savedBy: 80,
 };
 export const EXPIRY_DAYS = [1, 7, 30] as const;
@@ -59,7 +80,7 @@ export function classify(filename: string): Kind & { ext: string } {
 }
 
 export class LibraryError extends Error {
-  constructor(public status: number, public code: string, message: string) { super(message); }
+  constructor(public status: number, public code: string, message: string, public extra: Record<string, unknown> = {}) { super(message); }
 }
 const inv = (m: string) => new LibraryError(400, 'invalid', m);
 const notFound = () => new LibraryError(404, 'not_found', 'no such item');
@@ -73,6 +94,10 @@ export interface Item { id: string; project: string; title: string; created_at: 
 export interface Share { token: string; item_id: string; rev_id: string; created_at: number; expires_at: number | null; revoked_at: number | null; created_by: string; views: number; last_view_at: number | null }
 
 export interface SaveMeta { filename?: unknown; project?: unknown; title?: unknown; note?: unknown; tags?: unknown; replaces?: unknown; saved_by?: unknown }
+export interface Usage {
+  /** Bytes held: each stored original once, plus the converted files made from them. */
+  used_bytes: number; limit_bytes: number; file_limit_bytes: number; min_free_bytes: number; free_bytes: number; files: number;
+}
 export type Converter = (input: string, output: string, format: 'step' | 'iges' | 'brep') => Promise<void>;
 
 const str = (v: unknown, max: number, what: string, required = false): string => {
@@ -117,8 +142,19 @@ export class Library {
   private now: () => number;
   private convert: Converter;
   private inflight = new Map<string, Promise<void>>();
+  readonly caps: Caps;
+  private explicitFileCap: number | undefined;
+  /** One file's cap: an explicit option, else LIMITS.uploadBytes (the env value; read per save). */
+  private fileCap(): number { return this.explicitFileCap ?? LIMITS.uploadBytes; }
+  private freeBytes: () => Promise<number>;
+  /** Uploads being streamed right now (bytes so far), and blobs landed but not yet filed in the database. Both count against the caps. */
+  private active = new Set<{ n: number }>();
+  private landing = new Map<string, number>();
 
-  constructor(opts: { dataDir: string; now?: () => number; convert?: Converter }) {
+  constructor(opts: { dataDir: string; now?: () => number; convert?: Converter; caps?: Partial<Caps>; freeBytes?: () => Promise<number> }) {
+    this.caps = { ...capsFromEnv(), ...opts.caps };
+    this.explicitFileCap = opts.caps?.fileBytes;
+    this.freeBytes = opts.freeBytes ?? (async () => { const f = await statfs(this.dir); return Number(f.bavail) * Number(f.bsize); });
     this.dir = join(opts.dataDir, 'library');
     for (const d of ['blobs', 'derived', 'tmp']) mkdirSync(join(this.dir, d), { recursive: true });
     this.now = opts.now ?? Date.now;
@@ -155,8 +191,46 @@ export class Library {
     return r;
   }
 
+  private derivedBytes(sha: string): number {
+    let n = 0;
+    for (const k of ['glb', 'svg'] as const) { try { n += statSync(this.derivedPath(sha, k)).size; } catch { /* none */ } }
+    return n;
+  }
+  /** Bytes the Library holds: every distinct stored original once (dedup), plus its converted files. Live, so a delete frees at once. */
+  private usedBytes(): { used: number; files: number } {
+    const seen = new Map<string, number>((this.db.prepare('SELECT sha256, MAX(size) AS size FROM revs GROUP BY sha256').all() as { sha256: string; size: number }[]).map((r) => [r.sha256, r.size]));
+    for (const [sha, n] of this.landing) if (!seen.has(sha)) seen.set(sha, n);
+    let used = 0;
+    for (const [sha, n] of seen) used += n + this.derivedBytes(sha);
+    return { used, files: seen.size };
+  }
+  async usage(): Promise<Usage> {
+    const { used, files } = this.usedBytes();
+    return { used_bytes: used, limit_bytes: this.caps.totalBytes, file_limit_bytes: this.fileCap(), min_free_bytes: this.caps.minFreeBytes, free_bytes: await this.freeBytes(), files };
+  }
+  /** Would `more` extra bytes (on top of `held`, what is already counted) break a cap? Throws the 413 with the reason. */
+  private async admit(more: number, held: number, what: string, claim?: string): Promise<void> {
+    const free = await this.freeBytes();   // the only await: everything below, including the claim, runs in one turn
+    const file = this.fileCap();
+    if (more > file) throw new LibraryError(413, 'file_too_large', `${what} is ${fmtBytes(more)}, over the ${fmtBytes(file)} limit for one file.`, { limit: 'file', limit_bytes: file, size_bytes: more });
+    const used = this.usedBytes().used + held;
+    if (used + more > this.caps.totalBytes) {
+      throw new LibraryError(413, 'library_full', `The Library is ${fmtBytes(used)} of ${fmtBytes(this.caps.totalBytes)} full; ${what} (${fmtBytes(more)}) would not fit. Delete something from the Library first.`,
+        { limit: 'total', used_bytes: used, limit_bytes: this.caps.totalBytes, size_bytes: more });
+    }
+    if (free - more < this.caps.minFreeBytes) {
+      throw new LibraryError(413, 'disk_low', `Saving ${what} (${fmtBytes(more)}) would leave ${fmtBytes(Math.max(0, free - more))} free on the disk; at least ${fmtBytes(this.caps.minFreeBytes)} must stay free.`,
+        { limit: 'disk', free_bytes: free, min_free_bytes: this.caps.minFreeBytes, size_bytes: more });
+    }
+    if (claim) this.landing.set(claim, more);
+  }
+  /** The early refusal, before any bytes are read: from the size the client declared (Content-Length). */
+  async precheck(declared: number): Promise<void> {
+    if (Number.isFinite(declared) && declared > 0) await this.admit(declared, 0, 'this file');
+  }
+
   /** Stream an upload to disk (hashing and size-capping it), then file it as an item or a new revision. */
-  async save(body: Readable, meta: SaveMeta): Promise<{ item: Item; rev: Rev; created: boolean }> {
+  async save(body: Readable, meta: SaveMeta, declared?: number): Promise<{ item: Item; rev: Rev; created: boolean }> {
     const filename = safeName(str(meta.filename, LIMITS.filename, 'filename', true));
     const project = str(meta.project, LIMITS.project, 'project', true);
     const title = str(meta.title, LIMITS.title, 'title') || filename.replace(/\.[^.]+$/, '');
@@ -171,15 +245,34 @@ export class Library {
       if (!target) throw new LibraryError(404, 'not_found', `no item ${replaces} to replace`);
     }
 
+    if (declared !== undefined) await this.precheck(declared);
+
     const tmp = join(this.dir, 'tmp', `${newId()}.part`);
     const hash = createHash('sha256'); let size = 0;
+    const mine = { n: 0 }; this.active.add(mine);
+    // Snapshot of what is held; other uploads in flight are added live. The final check below is the exact one.
+    const held = this.usedBytes().used;
+    let lastDiskCheck = 0, checking = false;
     try {
       await new Promise<void>((resolve, reject) => {
         const out = createWriteStream(tmp, { mode: 0o640 });
         const fail = (e: Error) => { body.unpipe?.(out); out.destroy(); body.resume?.(); reject(e); };
         body.on('data', (c: Buffer) => {
-          size += c.length;
-          if (size > LIMITS.uploadBytes) return fail(new LibraryError(413, 'too_large', `the file is larger than ${LIMITS.uploadBytes / 1048576} MB`));
+          size += c.length; mine.n = size;
+          const fileCap = this.fileCap();
+          if (size > fileCap) return fail(new LibraryError(413, 'file_too_large', `this file is over the ${fmtBytes(fileCap)} limit for one file (stopped after ${fmtBytes(size)}).`, { limit: 'file', limit_bytes: fileCap, size_bytes: size }));
+          let others = 0; for (const a of this.active) if (a !== mine) others += a.n;
+          if (held + others + size > this.caps.totalBytes) {
+            return fail(new LibraryError(413, 'library_full', `The Library is ${fmtBytes(held + others)} of ${fmtBytes(this.caps.totalBytes)} full; this file would not fit (stopped after ${fmtBytes(size)}). Delete something from the Library first.`,
+              { limit: 'total', used_bytes: held + others, limit_bytes: this.caps.totalBytes, size_bytes: size }));
+          }
+          if (size - lastDiskCheck >= 16 * MB && !checking) {   // free space is a syscall: look every 16 MB
+            lastDiskCheck = size; checking = true;
+            this.freeBytes().then((free) => {
+              if (free < this.caps.minFreeBytes) fail(new LibraryError(413, 'disk_low', `the disk is down to ${fmtBytes(free)} free while saving this file (${fmtBytes(size)} so far); at least ${fmtBytes(this.caps.minFreeBytes)} must stay free.`,
+                { limit: 'disk', free_bytes: free, min_free_bytes: this.caps.minFreeBytes, size_bytes: size }));
+            }, () => {}).finally(() => { checking = false; });
+          }
           hash.update(c);
         });
         body.on('error', fail); out.on('error', fail);
@@ -187,10 +280,17 @@ export class Library {
         body.pipe(out);
       });
       if (size === 0) throw inv('the file is empty');
-    } catch (e) { await unlink(tmp).catch(() => {}); throw e; }
+    } catch (e) { this.active.delete(mine); await unlink(tmp).catch(() => {}); throw e; }
+    this.active.delete(mine);
     const sha = hash.digest('hex');
     const blob = this.blobPath(sha);
-    if (await stat(blob).catch(() => null)) await unlink(tmp); else await rename(tmp, blob);
+    const isNew = !this.landing.has(sha) && !this.db.prepare('SELECT 1 FROM revs WHERE sha256 = ?').get(sha);
+    if (isNew) {
+      // The exact check, with every finished save counted (the claim is made in the same turn as the check, so two saves cannot both squeeze in).
+      try { await this.admit(size, 0, 'this file', sha); } catch (e) { await unlink(tmp).catch(() => {}); throw e; }
+      renameSync(tmp, blob);
+    } else await unlink(tmp).catch(() => {});
+    try {
 
     const kind = classify(filename);
     await this.derive(sha, kind.view, kind.convert);
@@ -212,6 +312,7 @@ export class Library {
     });
     const r = tx();
     return { item: this.item(r.itemId)!, rev: this.getRev(r.revId)!, created: r.created };
+    } finally { if (isNew) this.landing.delete(sha); }
   }
 
   /** Make the viewer's file for a revision (cached by content hash). Failures are recorded, not thrown. */
@@ -231,12 +332,19 @@ export class Library {
         if (kind === 'svg') {
           if (st.size > LIMITS.dxfBytes) throw new Error(`DXF drawings over ${LIMITS.dxfBytes / 1048576} MB are not previewed`);
           const r = dxfToSvg(await readFile(this.blobPath(sha), 'latin1'));
-          await writeFile(`${out}.tmp`, r.svg); await rename(`${out}.tmp`, out);
+          await writeFile(`${out}.tmp`, r.svg);
         } else {
           if (st.size > LIMITS.convertBytes) throw new Error('the file is too large to convert');
           await this.convert(this.blobPath(sha), `${out}.tmp`, convert ?? 'step');
-          await rename(`${out}.tmp`, out);
         }
+        // The converted file counts against the caps like the original: over one, it is dropped and the preview says why.
+        const made = (await stat(`${out}.tmp`)).size;
+        const had = statSync(out, { throwIfNoEntry: false })?.size ?? 0;
+        const used = this.usedBytes().used - had + made;
+        if (used > this.caps.totalBytes) throw new Error(`no preview: it would take the Library over its ${fmtBytes(this.caps.totalBytes)} limit (${fmtBytes(used)} used)`);
+        const free = await this.freeBytes();
+        if (free - made < this.caps.minFreeBytes) throw new Error(`no preview: it would leave less than ${fmtBytes(this.caps.minFreeBytes)} free on the disk`);
+        await rename(`${out}.tmp`, out);
         record('ok', null);
       } catch (e) {
         await unlink(`${out}.tmp`).catch(() => {});

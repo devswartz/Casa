@@ -25,8 +25,9 @@ scripts/casa-save <file> --project NAME [--title "Title"] [--note "why"] [--tag 
   stacks a new revision under the item; `--replaces <id>` does the same for a
   named item (and may rename it). Older revisions stay, each with its own
   note, date, file and saver. Tags carry over when a revision gives none.
-- Up to **200 MB** per file (`LIMITS.uploadBytes`, `src/library.ts`); larger is
-  a `413` with the reason, checked by the script before uploading too.
+- Limits: see **Storage cap** below. A refused save prints the server's reason
+  and exits non-zero; the script asks first (`GET /api/v1/library/check`), so a
+  file that cannot be stored is not even sent.
 - Transport: the file streams over ssh to CT117 and is POSTed to casa's local
   port (`127.0.0.1:3200`, so Cloudflare's body limit does not apply) with
   Devon's unattended admin sign-in — the same vault key and lock
@@ -121,13 +122,54 @@ the file ("Preparing…"), then **Save to Files…** hands it to the share sheet
 (a share sheet needs a fresh tap). `home.devswartz.com/s/…` links stay in-app
 (the host is in `inAppHosts`). Not yet checked on a real iPhone.
 
+## Storage cap
+
+CT117's root disk is small (16 GB), so the Library cannot grow without limit.
+Three caps, all checked before a save is accepted:
+
+| Cap | Default | Env (whole bytes) |
+|---|---|---|
+| Everything stored | 4 GB | `CASA_LIBRARY_MAX_BYTES` |
+| One file | 500 MB | `CASA_LIBRARY_MAX_FILE_BYTES` |
+| Disk kept free: a save that would leave less than this free on the volume is refused | 3 GB | `CASA_LIBRARY_MIN_FREE_BYTES` |
+
+- **What counts**: every distinct stored original once (content-addressed, so
+  the same bytes saved twice, or as a second revision, are one blob), plus the
+  converted files (GLB / SVG) made from them. Revisions with new bytes add;
+  deleting a revision or item frees whatever no other revision uses. Usage is
+  worked out live from the database and the files, so it cannot drift.
+- **When**: from `Content-Length` before a byte is read (`precheck`); again
+  while streaming, so a client that lies about the size is stopped part-way and
+  its partial file removed (the file and total caps every chunk, free space
+  every 16 MB); and exactly once more when the upload is complete, with every
+  other save in flight counted, so two saves at once cannot both squeeze in.
+  Known limitation: the early checks cannot know the file is a duplicate of one
+  already stored, so re-saving existing bytes while the Library is full is
+  refused too (delete something first).
+- **Converted files** are checked after conversion: one that would break the
+  total or the free-space floor is dropped, the original is still saved, and
+  the preview shows "no preview: it would take the Library over its … limit".
+- **The refusal**: HTTP `413` with `{error, reason, …}`: `error` is
+  `file_too_large`, `library_full` or `disk_low`; `reason` is plain text such as
+  "The Library is 3.9 GB of 4 GB full; this file (300 MB) would not fit. Delete
+  something from the Library first."; the numbers (`used_bytes`, `limit_bytes`,
+  `size_bytes`, `free_bytes`, …) ride along. `casa-save` prints the reason.
+- **Showing it**: Lab → Library shows "1.2 GB of 4 GB used" with a bar; from 80%
+  it warns, at 100% (or when the disk is below its floor) it says saves are
+  refused. `GET /api/v1/library` carries `usage: {used_bytes, limit_bytes,
+  file_limit_bytes, min_free_bytes, free_bytes, files}`.
+- A bad env value (not a whole number of bytes) stops casa at startup with the
+  variable named; it is never replaced by a default.
+- Raising a cap on CT117: set the variable in `/opt/casa/.env` and restart casa.
+
 ## API (admin session; agents via casa-api.sh / casa-save)
 
 | | |
 |---|---|
-| `GET /api/v1/library` | `{items:[{id,project,title,created_at,updated_at,head:<rev>,revisions,shared}], limits}` newest first |
+| `GET /api/v1/library` | `{items:[{id,project,title,created_at,updated_at,head:<rev>,revisions,shared}], limits, usage}` newest first |
+| `GET /api/v1/library/check?size=N` | `200 {ok, usage}` if a file of N bytes would be accepted now, else the `413` with the reason |
 | `GET /api/v1/library/:id` | item + `revs` (newest first) + `shares` (with `url`) |
-| `POST /api/v1/library?filename=&project=&title=&note=&tags=&replaces=&saved_by=` | raw file body (`application/octet-stream`); `201` new item / `200` new revision → `{item, rev, created, link}`; `400` invalid, `404` unknown `replaces`, `413` too large |
+| `POST /api/v1/library?filename=&project=&title=&note=&tags=&replaces=&saved_by=` | raw file body (`application/octet-stream`); `201` new item / `200` new revision → `{item, rev, created, link}`; `400` invalid, `404` unknown `replaces`, `413` over a cap (`file_too_large`, `library_full`, `disk_low`; see Storage cap) |
 | `DELETE /api/v1/library/:id[?rev=]` | `{deleted:"item"|"revision"}`; files no other revision uses are removed |
 | `GET /api/v1/library/:id/file[?rev=&dl=1]` | the original |
 | `GET /api/v1/library/:id/view[?rev=]` | the GLB / SVG; `409` if the conversion failed |

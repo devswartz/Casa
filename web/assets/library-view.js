@@ -14,6 +14,20 @@ export function parseLibraryRoute(route) {
   return m ? { id: m[1] || null, rev: m[2] || null } : null;
 }
 
+/** "1.2 GB of 4 GB used", a bar, and a plain warning from 80% (or when the disk itself is short). */
+export function usageHtml(u) {
+  if (!u || !(u.limit_bytes > 0)) return '';
+  const sz = (n) => fmtSize(n).replace('.0 ', ' ');
+  const pct = Math.min(100, Math.round((u.used_bytes / u.limit_bytes) * 100));
+  const level = u.used_bytes >= u.limit_bytes ? 'full' : pct >= 80 ? 'warn' : 'ok';
+  const diskLow = u.free_bytes < u.min_free_bytes;
+  const msg = diskLow ? 'The disk is almost full, so new saves are paused. Free some space on the server.'
+    : level === 'full' ? 'The Library is full. New saves are refused until you delete something.'
+    : level === 'warn' ? 'The Library is almost full. Delete what you no longer need.' : '';
+  return `<div class="libuse ${diskLow ? 'full' : level}"><p><b>${esc(sz(u.used_bytes))}</b> of ${esc(sz(u.limit_bytes))} used</p>
+    <div class="libbar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}"><i style="width:${pct}%"></i></div>${msg ? `<p class="libwarn">${esc(msg)}</p>` : ''}</div>`;
+}
+
 export function itemHtml(it, rev, { now = Date.now(), origin = '' } = {}) {
   const head = it.revs[0];
   const live = it.shares;
@@ -72,12 +86,13 @@ export function createLibrary({ host, api, apiJson, go }) {
       if (!l) return;
       if (S.err) { l.innerHTML = `<p class="derr">${esc(S.err)} <button type="button" data-retry>Retry</button></p>`; return; }
       if (!S.data) { l.innerHTML = '<p class="empty">loading…</p>'; return; }
+      const u = el().querySelector('[data-usage]'); if (u) u.innerHTML = usageHtml(S.data.usage);
       c.innerHTML = chipsHtml(S.data.items, S.cat);
       l.innerHTML = libraryListHtml(S.data.items, { q: S.q, cat: S.cat });
     };
     el().innerHTML = `<div class="dbar"><button class="back" data-back type="button">‹ Lab</button><b>Library</b></div>
       <div class="dsearch"><input type="search" data-q placeholder="Search titles, notes, #tags" value="${esc(S.q)}" autocapitalize="none" autocomplete="off"></div>
-      <div class="libchips" data-chips></div><div data-llist></div>`;
+      <div data-usage></div><div class="libchips" data-chips></div><div data-llist></div>`;
     paint();
     try { S.data = await apiJson('/api/v1/library'); S.err = null; } catch (e) { S.err = /404/.test(e.message) ? 'The Library is not available to you.' : `Could not load the Library: ${e.message}`; }
     if (tok === S.token) paint();

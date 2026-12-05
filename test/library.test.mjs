@@ -22,7 +22,7 @@ import Fastify from 'fastify';
 const { Library, LIMITS, classify, normTags, childConverter } = await import('../dist/library.js');
 const { registerLibraryRoutes, contentDisposition, rateLimiter, sharePageHtml } = await import('../dist/library-routes.js');
 const UI = await import('../web/assets/library-viewer.js');
-const { parseLibraryRoute, itemHtml } = await import('../web/assets/library-view.js');
+const { parseLibraryRoute, itemHtml, usageHtml } = await import('../web/assets/library-view.js');
 
 const STEP = readFileSync(new URL('./fixtures/library/rounded-cube.step', import.meta.url));
 const DXF = ['0', 'SECTION', '2', 'ENTITIES', '0', 'LINE', '8', '0', '10', '0', '20', '0', '11', '10', '21', '5', '0', 'ENDSEC', '0', 'EOF'].join('\n');
@@ -34,8 +34,9 @@ function make(opts = {}) {
   const clock = { now: () => t, add: (ms) => { t += ms; } };
   const calls = [];
   const convert = opts.convert ?? (async (input, output, format) => { calls.push(format); writeFileSync(output, 'glTF-fake'); });
-  const lib = new Library({ dataDir: data, now: clock.now, convert });
-  return { lib, data, clock, calls };
+  const free = { n: 100 * 1024 ** 3 };   // a roomy disk unless a test says otherwise
+  const lib = new Library({ dataDir: data, now: clock.now, convert, caps: opts.caps, freeBytes: async () => free.n });
+  return { lib, data, clock, calls, free };
 }
 const body = (s) => Readable.from([Buffer.from(s)]);
 
@@ -103,7 +104,7 @@ test('save: validation and the size cap, with nothing left behind', async () => 
   const keep = LIMITS.uploadBytes;
   LIMITS.uploadBytes = 10;
   try {
-    await assert.rejects(() => lib.save(Readable.from([Buffer.alloc(6), Buffer.alloc(6)]), { filename: 'a.pdf', project: 'p' }), (e) => e.status === 413 && /larger than/.test(e.message));
+    await assert.rejects(() => lib.save(Readable.from([Buffer.alloc(6), Buffer.alloc(6)]), { filename: 'a.pdf', project: 'p' }), (e) => e.status === 413 && /limit for one file/.test(e.message));
   } finally { LIMITS.uploadBytes = keep; }
   const { readdirSync } = await import('node:fs');
   assert.deepEqual(readdirSync(join(data, 'library/tmp')), [], 'no partial upload left');
@@ -212,7 +213,8 @@ test('routes: upload, list, item, file headers; audited', async () => {
   const list = (await f.inject('/api/v1/library')).json();
   assert.equal(list.items.length, 1);
   assert.equal(list.items[0].revisions, 2);
-  assert.equal(list.limits.upload_bytes, 200 * 1024 * 1024);
+  assert.equal(list.limits.upload_bytes, 500 * 1024 * 1024);
+  assert.ok(list.usage.used_bytes > 0 && list.usage.limit_bytes > 0, 'usage is in the list');
   const item = (await f.inject(`/api/v1/library/${j.item.id}`)).json();
   assert.equal(item.revs.length, 2);
   const file = await f.inject(`/api/v1/library/${j.item.id}/file?rev=${j.rev.id}`);
@@ -373,10 +375,10 @@ test('scripts/casa-save: streams the file with its metadata, prints the link, fa
     ['my part.step', 'Garage & co', 'Wall bracket', "v2: it's 4 mm", ['3dprint', 'shelf'], 'manager x']);
   assert.ok(!path.includes("'"), 'the path is safe inside single quotes');
   assert.equal(sent, 'ISO-10303-21;');
-  reply('{"error":"too_large","reason":"the file is larger than 200 MB"}');
+  reply('{"error":"library_full","reason":"The Library is 3.9 GB of 4 GB full; this file (300 MB) would not fit."}');
   const no = run(f, '--project', 'P');
   assert.notEqual(no.status, 0);
-  assert.match(no.stderr, /refused: .*too_large/);
+  assert.match(no.stderr, /refused: The Library is 3\.9 GB of 4 GB full; this file \(300 MB\) would not fit/, 'the server reason is printed');
   assert.equal(no.stdout, '');
   assert.notEqual(run(f).status, 0, '--project is required');
   assert.notEqual(run(join(dir, 'missing'), '--project', 'P').status, 0);
@@ -390,4 +392,205 @@ test('Dockerfile and docs: casa-save is in the build stage; docs/library.md and 
   const df = readFileSync(new URL('../Dockerfile', import.meta.url), 'utf8');
   assert.match(df, /COPY [^\n]*scripts\/casa-save/);
   assert.ok(existsSync(new URL('../docs/library.md', import.meta.url)));
+});
+
+// ------------------------------------------------------- storage caps ---
+const KB = 1024;
+const chunks = (n, size = 100) => Readable.from((function* () { for (let i = 0; i < n; i++) yield Buffer.alloc(size, i + 1); })());
+const partials = async (data) => (await import('node:fs')).readdirSync(join(data, 'library/tmp'));
+const caps = (o) => ({ totalBytes: 1000, fileBytes: 400, minFreeBytes: 0, ...o });
+
+test('caps: per-file cap refuses with the reason, early from Content-Length and again while streaming', async () => {
+  const { lib, data } = make({ caps: caps({ fileBytes: 400 }) });
+  await assert.rejects(() => lib.save(chunks(1, 401), { filename: 'a.bin', project: 'p' }), (e) => e.status === 413 && e.code === 'file_too_large' && /over the 400 B limit for one file/.test(e.message));
+  // a declared size over the cap is refused before anything is read; a client that lies (below) is stopped part-way
+  let pulled = 0;
+  const liar = Readable.from((function* () { for (let i = 0; i < 1000; i++) { pulled++; yield Buffer.alloc(100, 1); } })());
+  await assert.rejects(() => lib.save(liar, { filename: 'a.bin', project: 'p' }, 500), (e) => e.status === 413 && e.code === 'file_too_large');
+  assert.equal(pulled, 0, 'the declared size is checked before anything is read');
+  const liar2 = Readable.from((function* () { for (let i = 0; i < 1000; i++) yield Buffer.alloc(100, 1); })());
+  await assert.rejects(() => lib.save(liar2, { filename: 'a.bin', project: 'p' }), (e) => e.status === 413 && e.extra.limit === 'file' && e.extra.size_bytes <= 500);
+  assert.deepEqual(await partials(data), [], 'partial files cleaned up');
+  assert.equal(lib.list().length, 0);
+});
+
+test('caps: total cap counts unique blobs; the reason says which cap, usage and limit', async () => {
+  const { lib, data } = make({ caps: caps() });
+  await lib.save(chunks(1, 400), { filename: 'a.bin', project: 'p', title: 'A' });
+  await lib.save(Readable.from([Buffer.alloc(300, 9)]), { filename: 'b.bin', project: 'p', title: 'B' });
+  assert.equal((await lib.usage()).used_bytes, 700);
+  await assert.rejects(() => lib.save(Readable.from([Buffer.alloc(301, 5)]), { filename: 'c.bin', project: 'p', title: 'C' }), (e) =>
+    e.status === 413 && e.code === 'library_full' && e.extra.limit === 'total' && e.extra.used_bytes === 700 && e.extra.limit_bytes === 1000
+    && /The Library is 700 B of 1000 B full; this file .*would not fit/.test(e.message));
+  assert.equal((await lib.usage()).used_bytes, 700, 'a refused save adds nothing');
+  assert.deepEqual(await partials(data), []);
+  // exactly filling it is fine
+  await lib.save(Readable.from([Buffer.alloc(300, 5)]), { filename: 'c.bin', project: 'p', title: 'C' });
+  assert.equal((await lib.usage()).used_bytes, 1000);
+});
+
+test('caps: the total is enforced while streaming too, and early from the declared size', async () => {
+  const { lib, data } = make({ caps: caps({ totalBytes: 500, fileBytes: 500 }) });
+  await lib.save(Readable.from([Buffer.alloc(300, 1)]), { filename: 'a.bin', project: 'p' });
+  await assert.rejects(() => lib.precheck(201), (e) => e.status === 413 && e.code === 'library_full');
+  await lib.precheck(200);
+  let pulled = 0;
+  const s = Readable.from((function* () { for (let i = 0; i < 1000; i++) { pulled++; yield Buffer.alloc(50, 2); } })());
+  await assert.rejects(() => lib.save(s, { filename: 'b.bin', project: 'p' }), (e) => e.status === 413 && e.code === 'library_full' && /stopped after/.test(e.message));
+  assert.deepEqual(await partials(data), []);
+  assert.equal((await lib.usage()).used_bytes, 300);
+});
+
+test('caps: two saves at once cannot both squeeze under the total', async () => {
+  const { lib } = make({ caps: caps({ totalBytes: 500, fileBytes: 500 }) });
+  const one = (b) => lib.save(Readable.from([Buffer.alloc(300, b)]), { filename: `${b}.bin`, project: 'p', title: `t${b}` });
+  const r = await Promise.allSettled([one(1), one(2)]);
+  assert.deepEqual(r.map((x) => x.status).sort(), ['fulfilled', 'rejected']);
+  assert.ok((await lib.usage()).used_bytes <= 500);
+});
+
+test('caps: free-disk floor refuses a save that would leave too little free, early and exactly', async () => {
+  const { lib, free, data } = make({ caps: caps({ totalBytes: 1e9, fileBytes: 1e9, minFreeBytes: 1000 }) });
+  free.n = 1500;
+  await assert.rejects(() => lib.precheck(501), (e) => e.status === 413 && e.code === 'disk_low' && e.extra.limit === 'disk' && /would leave 999 B free on the disk; at least 1000 B must stay free/.test(e.message));
+  await assert.rejects(() => lib.save(Readable.from([Buffer.alloc(501, 1)]), { filename: 'a.bin', project: 'p' }), (e) => e.code === 'disk_low');
+  assert.deepEqual(await partials(data), []);
+  await lib.save(Readable.from([Buffer.alloc(500, 1)]), { filename: 'a.bin', project: 'p' });
+  assert.equal((await lib.usage()).free_bytes, 1500);
+});
+
+test('caps: free-disk floor also stops a stream when the disk fills while it runs', async () => {
+  const { lib, free, data } = make({ caps: caps({ totalBytes: 1e9, fileBytes: 1e9, minFreeBytes: 1000 }) });
+  free.n = 1e9;
+  const mb = Buffer.alloc(8 * 1024 * 1024, 3);
+  let n = 0;
+  const s = Readable.from((async function* () { for (let i = 0; i < 20; i++) { n++; if (i === 1) free.n = 500; yield mb; await new Promise((r) => setTimeout(r, 5)); } })());
+  await assert.rejects(() => lib.save(s, { filename: 'a.bin', project: 'p' }), (e) => e.code === 'disk_low' && /disk is down to 500 B free/.test(e.message));
+  assert.deepEqual(await partials(data), []);
+});
+
+test('caps: the same file saved again (dedup) and new revisions of it are counted once', async () => {
+  const { lib } = make({ caps: caps() });
+  const b = () => Readable.from([Buffer.alloc(400, 7)]);
+  await lib.save(b(), { filename: 'a.bin', project: 'p', title: 'A' });
+  await lib.save(b(), { filename: 'a.bin', project: 'p', title: 'A' });          // a second revision, same bytes
+  await lib.save(b(), { filename: 'copy.bin', project: 'q', title: 'Copy' });    // another item, same bytes
+  assert.equal((await lib.usage()).used_bytes, 400, 'one blob, counted once');
+  await lib.save(Readable.from([Buffer.alloc(300, 8)]), { filename: 'b.bin', project: 'p', title: 'B' });
+  assert.equal((await lib.usage()).used_bytes, 700);
+  // a new revision with new bytes does count
+  await lib.save(Readable.from([Buffer.alloc(200, 9)]), { filename: 'a.bin', project: 'p', title: 'A' });
+  assert.equal((await lib.usage()).used_bytes, 900);
+  await assert.rejects(() => lib.save(Readable.from([Buffer.alloc(101, 4)]), { filename: 'a.bin', project: 'p', title: 'A' }), (e) => e.code === 'library_full');
+});
+
+test('caps: converted files count toward the total; one that does not fit is dropped and the preview says why', async () => {
+  const { lib, calls } = make({ caps: caps({ totalBytes: 600 }), convert: async (i, o) => writeFileSync(o, Buffer.alloc(250, 1)) });
+  const a = await lib.save(Readable.from([Buffer.alloc(200, 1)]), { filename: 'a.step', project: 'p', title: 'A' });
+  assert.equal(a.rev.derived.status, 'ok');
+  assert.equal((await lib.usage()).used_bytes, 450, 'original + converted');
+  const b = await lib.save(Readable.from([Buffer.alloc(100, 2)]), { filename: 'b.step', project: 'p', title: 'B' });
+  assert.equal(b.rev.derived.status, 'failed');
+  assert.match(b.rev.derived.error, /no preview: it would take the Library over its 600 B limit/);
+  assert.equal(existsSync(lib.derivedPath(b.rev.sha256, 'glb')), false);
+  assert.equal(existsSync(lib.blobPath(b.rev.sha256)), true, 'the original is still saved and downloadable');
+  assert.equal((await lib.usage()).used_bytes, 550);
+  assert.equal(calls.length, 0);
+});
+
+test('caps: deleting a revision or an item frees its bytes (shared bytes only when no revision uses them)', async () => {
+  const { lib } = make({ caps: caps(), convert: async (i, o) => writeFileSync(o, Buffer.alloc(50, 1)) });
+  const a = await lib.save(Readable.from([Buffer.alloc(300, 1)]), { filename: 'a.step', project: 'p', title: 'A' });
+  const a2 = await lib.save(Readable.from([Buffer.alloc(200, 2)]), { filename: 'a.step', project: 'p', title: 'A' });
+  assert.equal((await lib.usage()).used_bytes, 300 + 50 + 200 + 50);
+  await lib.remove(a.item.id, a.rev.id);
+  assert.equal((await lib.usage()).used_bytes, 250, 'the revision, its blob and its converted file are gone');
+  const c = await lib.save(Readable.from([Buffer.alloc(100, 3)]), { filename: 'c.bin', project: 'q', title: 'C' });
+  await lib.save(Readable.from([Buffer.alloc(100, 3)]), { filename: 'c2.bin', project: 'q', title: 'C2' });
+  assert.equal((await lib.usage()).used_bytes, 350);
+  await lib.remove(c.item.id);
+  assert.equal((await lib.usage()).used_bytes, 350, 'another item still uses those bytes');
+  await lib.remove(a2.item.id);
+  assert.equal((await lib.usage()).used_bytes, 100);
+  // and a save refused for being full now fits
+  await lib.save(Readable.from([Buffer.alloc(400, 4)]), { filename: 'd.bin', project: 'q', title: 'D' });
+});
+
+test('caps: env settings are read, and a bad value is an error, not a silent default', async () => {
+  const { capsFromEnv, fmtBytes } = await import('../dist/library.js');
+  const keep = { ...process.env };
+  try {
+    delete process.env.CASA_LIBRARY_MAX_BYTES; delete process.env.CASA_LIBRARY_MAX_FILE_BYTES; delete process.env.CASA_LIBRARY_MIN_FREE_BYTES;
+    assert.deepEqual(capsFromEnv(), { totalBytes: 4 * 1024 ** 3, fileBytes: 500 * 1024 ** 2, minFreeBytes: 3 * 1024 ** 3 });
+    process.env.CASA_LIBRARY_MAX_BYTES = '1000'; process.env.CASA_LIBRARY_MAX_FILE_BYTES = '10'; process.env.CASA_LIBRARY_MIN_FREE_BYTES = '0';
+    assert.deepEqual(capsFromEnv(), { totalBytes: 1000, fileBytes: 10, minFreeBytes: 0 });
+    process.env.CASA_LIBRARY_MAX_BYTES = '4GB';
+    assert.throws(() => capsFromEnv(), /CASA_LIBRARY_MAX_BYTES="4GB" is not a whole number of bytes/);
+  } finally { for (const k of ['CASA_LIBRARY_MAX_BYTES', 'CASA_LIBRARY_MAX_FILE_BYTES', 'CASA_LIBRARY_MIN_FREE_BYTES']) { if (keep[k] === undefined) delete process.env[k]; else process.env[k] = keep[k]; } }
+  assert.deepEqual([fmtBytes(1.2 * 1024 ** 3), fmtBytes(612 * 1024 ** 2), fmtBytes(4 * 1024 ** 3)], ['1.2 GB', '612 MB', '4 GB']);
+});
+
+test('routes: a refused upload is a 413 with the human reason and numbers; /check and the list report usage', async () => {
+  const { f, up, lib, data } = await app();
+  lib.caps.totalBytes = 1000;
+  const keep = LIMITS.uploadBytes; LIMITS.uploadBytes = 400;
+  try {
+    const ok = await up({ filename: 'a.bin', project: 'P', title: 'A' }, Buffer.alloc(300, 1));
+    assert.equal(ok.statusCode, 201, ok.body);
+    const list = (await f.inject('/api/v1/library')).json();
+    assert.deepEqual([list.usage.used_bytes, list.usage.limit_bytes, list.usage.file_limit_bytes], [300, 1000, 400]);
+    assert.ok(list.usage.free_bytes > 0 && 'min_free_bytes' in list.usage);
+    const big = await up({ filename: 'b.bin', project: 'P', title: 'B' }, Buffer.alloc(500, 2));   // Content-Length is 500
+    assert.equal(big.statusCode, 413);
+    assert.match(big.json().reason, /this file is 500 B, over the 400 B limit for one file/i);
+    assert.equal(big.json().error, 'file_too_large');
+    lib.caps.totalBytes = 500;
+    const full = await up({ filename: 'c.bin', project: 'P', title: 'C' }, Buffer.alloc(300, 3));
+    assert.equal(full.statusCode, 413);
+    assert.equal(full.json().error, 'library_full');
+    assert.match(full.json().reason, /The Library is 300 B of 500 B full; this file \(300 B\) would not fit/);
+    assert.deepEqual([full.json().used_bytes, full.json().limit_bytes], [300, 500]);
+    assert.equal((await f.inject('/api/v1/library/check?size=200')).json().ok, true);
+    const chk = await f.inject('/api/v1/library/check?size=201');
+    assert.equal(chk.statusCode, 413); assert.match(chk.json().reason, /full/);
+    assert.equal((await f.inject('/api/v1/library/check?size=abc')).statusCode, 400);
+    assert.equal((await f.inject('/api/v1/library')).json().items.length, 1, 'refused saves left nothing');
+    assert.deepEqual(await partials(data), []);
+  } finally { LIMITS.uploadBytes = keep; }
+});
+
+test('routes: /check is admin-only like the rest', async () => {
+  const { f } = await app(() => 'member');
+  assert.equal((await f.inject('/api/v1/library/check?size=1')).statusCode, 404);
+});
+
+test('UI: usage reads "1.2 GB of 4 GB used", warns from 80%, and says when full or when the disk is short', () => {
+  const G = 1024 ** 3;
+  const u = (used, o = {}) => usageHtml({ used_bytes: used, limit_bytes: 4 * G, free_bytes: 50 * G, min_free_bytes: 3 * G, ...o });
+  assert.match(u(1.2 * G), /<b>1\.2 GB<\/b> of 4 GB used/);
+  assert.ok(!/libwarn/.test(u(1.2 * G)), 'no warning when there is room');
+  assert.ok(!/libwarn/.test(u(3.1 * G)));
+  assert.match(u(3.3 * G), /libuse warn[\s\S]*almost full/);
+  assert.match(u(4 * G), /libuse full[\s\S]*The Library is full\. New saves are refused/);
+  assert.match(u(1 * G, { free_bytes: 1 * G }), /libuse full[\s\S]*disk is almost full/);
+  assert.equal(usageHtml(undefined), '');
+});
+
+test('docs: library.md and .env.example describe the storage cap', () => {
+  const doc = readFileSync(new URL('../docs/library.md', import.meta.url), 'utf8');
+  const env = readFileSync(new URL('../.env.example', import.meta.url), 'utf8');
+  for (const k of ['CASA_LIBRARY_MAX_BYTES', 'CASA_LIBRARY_MAX_FILE_BYTES', 'CASA_LIBRARY_MIN_FREE_BYTES']) { assert.ok(doc.includes(k), k); assert.ok(env.includes(k), k); }
+});
+
+test('scripts/casa-save: asks the server whether it fits first and prints its reason; nothing is uploaded when refused', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'casa-save-'));
+  const f = join(dir, 'big.step'); writeFileSync(f, 'ISO-10303-21;');
+  const up = join(dir, 'up.sh'); writeFileSync(up, `#!/bin/bash\ntouch ${dir}/uploaded\necho '{}'\n`); chmodSync(up, 0o755);
+  const api = join(dir, 'api.sh'); writeFileSync(api, `#!/bin/bash\necho "$1 $2" > ${dir}/apicall\ncat <<'J'\n{"error":"disk_low","reason":"Saving this file (13 B) would leave 1 GB free on the disk; at least 3 GB must stay free."}\nJ\n`); chmodSync(api, 0o755);
+  const r = spawnSync(join(process.cwd(), 'scripts/casa-save'), [f, '--project', 'P'], { env: { ...process.env, CASA_SAVE_UPLOAD: up, CASA_SAVE_PREFLIGHT: '1', CASA_API: api }, encoding: 'utf8' });
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /refused: Saving this file \(13 B\) would leave 1 GB free on the disk; at least 3 GB must stay free\./);
+  assert.equal(readFileSync(join(dir, 'apicall'), 'utf8').trim(), 'GET /api/v1/library/check?size=13');
+  assert.equal(existsSync(join(dir, 'uploaded')), false, 'refused before sending the file');
+  assert.equal(r.stdout, '');
 });

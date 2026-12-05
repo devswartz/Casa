@@ -2,7 +2,9 @@
 # casa-save <file> --project NAME [--title "Title"] [--note "why"] [--tag t]... [--replaces ID] [--by WHO] [--share [DAYS]]
 #
 # Save a file into casa's Library for Devon (docs/library.md): drawings, STEP/
-# STL/CAD, images, PDFs, office documents. Up to 200 MB. Saving the same
+# STL/CAD, images, PDFs, office documents. Up to 500 MB a file, and the Library
+# as a whole is capped (4 GB) with 3 GB of disk kept free: over a cap the
+# server refuses with the reason, which this prints, and exits non-zero. Saving the same
 # --project and --title again stacks a new revision under the item; --replaces
 # ID does the same for a named item (the id is in its link). --share also makes
 # an open link (no sign-in) to the new revision: DAYS = 1, 7 or 30, or none
@@ -28,7 +30,7 @@ while [ $# -gt 0 ]; do
     --replaces) replaces=${2:-}; shift 2 ;;
     --by|--source) by=${2:-}; shift 2 ;;
     --share) if [[ "${2:-}" =~ ^(1|7|30)$ ]]; then share=$2; shift 2; else share=never; shift; fi ;;
-    -h|--help) sed -n '2,19p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,21p' "$0"; exit 0 ;;
     -*) echo "casa-save: unknown option: $1" >&2; exit 2 ;;
     *) if [ -z "$file" ]; then file=$1; shift; else echo "casa-save: unexpected argument: $1" >&2; exit 2; fi ;;
   esac
@@ -37,7 +39,6 @@ done
 [ -f "$file" ] || { echo "casa-save: no such file: $file" >&2; exit 2; }
 size=$(stat -c %s "$file")
 [ "$size" -gt 0 ] || { echo "casa-save: $file is empty" >&2; exit 2; }
-[ "$size" -le $((200 * 1024 * 1024)) ] || { echo "casa-save: $file is larger than 200 MB" >&2; exit 2; }
 [ -n "$by" ] || by="${CASA_SESSION_NAME:-$(hostname)}"
 
 pathq=$(python3 -I - "$(basename "$file")" "$project" "$title" "$note" "$replaces" "$by" "${tags[@]+"${tags[@]}"}" <<'PY'
@@ -67,15 +68,26 @@ upload() {   # PATH FILE -> JSON reply on stdout
   # First line of stdin is the key (read by `read`, byte by byte), the rest is the file, streamed to curl.
   { printf '%s\n' "$K"; cat "$2"; } | ssh -o BatchMode=yes root@192.168.12.151 "IFS= read -r PID_KEY; export PID_KEY; cd /opt/casa && bash scripts/cookie_login.sh </dev/null >/dev/null 2>&1 || { echo '{\"error\":\"login_failed\"}'; exit 1; }
 SID=\$(awk '/casa_sid/{print \$7}' /tmp/casa_jar.txt); rm -f /tmp/casa_jar.txt
-curl -s -X POST -T - -H \"Cookie: casa_sid=\$SID\" -H 'X-Casa: 1' -H 'Content-Type: application/octet-stream' 'http://127.0.0.1:3200$1'"
+curl -s -X POST -T - -H 'Content-Length: $size' -H 'Transfer-Encoding:' -H \"Cookie: casa_sid=\$SID\" -H 'X-Casa: 1' -H 'Content-Type: application/octet-stream' 'http://127.0.0.1:3200$1'"
 }
+
+# Ask first whether it fits (one small call), so a file that cannot be stored is refused before it is sent.
+# The server's reason is printed as it is: which cap, how full, the limit.
+if [ -z "${CASA_SAVE_UPLOAD:-}" ] || [ -n "${CASA_SAVE_PREFLIGHT:-}" ]; then
+  pre=$("$API" GET "/api/v1/library/check?size=$size") || { echo "casa-save: could not check the Library's space: ${pre:-no reply}" >&2; exit 1; }
+  python3 -I -c '
+import json, sys
+try: r = json.loads(sys.argv[1])
+except Exception: sys.exit("casa-save: unreadable reply to the space check: " + sys.argv[1][:300])
+if r.get("ok") is not True: sys.exit("casa-save: refused: " + str(r.get("reason") or json.dumps(r)))' "$pre" || exit 1
+fi
 
 reply=$(upload "$pathq" "$file") || { echo "casa-save: upload failed: ${reply:-no reply}" >&2; exit 1; }
 out=$(python3 -I -c '
 import json, sys
 try: r = json.loads(sys.argv[1])
 except Exception: sys.exit("casa-save: unreadable reply: " + sys.argv[1][:300])
-if "link" not in r: sys.exit("casa-save: refused: " + json.dumps(r))
+if "link" not in r: sys.exit("casa-save: refused: " + str(r.get("reason") or json.dumps(r)))
 rev = r["rev"]; d = rev.get("derived") or {}
 print(r["item"]["id"]); print(rev["id"]); print(r["link"])
 msg = "saved as revision %d of %s" % (rev["n"], json.dumps(r["item"]["title"]))

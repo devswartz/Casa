@@ -44,6 +44,15 @@
 .docsui .libsharerow .librow2{display:flex;margin-top:8px}
 .libdanger{margin:22px 6px 0;font-size:13px;color:var(--mute)}
 .libdanger button{font:inherit;color:var(--warn);background:none;border:0;padding:4px 0;text-decoration:underline;text-underline-offset:2px}
+/* storage used (Lab -> Library) */
+.libuse{margin:8px 2px 4px;font-size:14px;color:var(--ink-2)}
+.libuse p{margin:0 0 5px}
+.libbar{height:6px;border-radius:3px;background:rgba(255,255,255,.1);overflow:hidden}
+.libbar i{display:block;height:100%;background:var(--accent)}
+.libuse.warn .libbar i{background:#f0b45a}
+.libuse.full .libbar i{background:var(--warn)}
+.libuse .libwarn{margin:7px 0 0;font-weight:600;color:#f0b45a}
+.libuse.full .libwarn{color:var(--warn)}
 /* ---- the open share page: no app shell around it */
 body.libshare{--ink:#f6f7f9;--ink-2:#d4d8df;--mute:#a8aeb8;--warn:#ff8a74;--accent:hsl(196 90% 64%);--rule:rgba(255,255,255,.12);
   margin:0;min-height:100vh;background:#0d1016;color:var(--ink);font:16px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif;-webkit-text-size-adjust:100%}
