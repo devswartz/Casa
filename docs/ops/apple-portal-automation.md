@@ -47,6 +47,11 @@ Written 2026-12-05. No secrets here: names and ids only.
 
 ## Will CI's automatic signing do the group by itself?
 
+**Answered 2026-12-05.** Devon did the two browser steps first. Run 47526891831 then archived, signed,
+validated and uploaded build 89 (1.0.2) with the App Group entitlement on the app and on CasaWidgets,
+and no signing error. Whether automatic signing would have registered the group by itself was never
+tested. The text below is the pre-run note.
+
 Unverified, and not run (no workflow was triggered). Xcode with `-allowProvisioningUpdates` does
 register App Groups listed in an entitlement and attach them when it creates a profile, in the Xcode UI;
 whether the same happens headless with an API key is not documented, so don't rely on it. If it does not,
