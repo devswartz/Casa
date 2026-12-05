@@ -9,6 +9,7 @@
  *   DELETE /api/v1/library/:id[?rev=]          the item, or one revision
  *   GET    /api/v1/library/:id/file[?rev=&dl=1]  the original
  *   GET    /api/v1/library/:id/view[?rev=]     the converted mesh (GLB) or drawing (SVG)
+ *   GET    /api/v1/library/:id/thumb[?rev=]    the grid thumbnail (WebP; made on first request if missing; 404 = show the type icon)
  *   POST   /api/v1/library/:id/reconvert[?rev=]
  *   POST   /api/v1/library/:id/share {rev?, days?}   a new open link
  *   DELETE /api/v1/library/shares/:token       revoke it
@@ -17,6 +18,7 @@
  *   GET /s/:token            a standalone viewer page (no Casa chrome, nothing else reachable)
  *   GET /s/:token/file[?dl=1] the shared revision's file
  *   GET /s/:token/view       its converted mesh / drawing
+ *   GET /s/:token/thumb      its thumbnail (the page's poster and link-preview image)
  * These live outside /api/, so the session hook never sees them; they read
  * ONLY the share row and the one revision it pins. Every miss (unknown,
  * revoked, expired, malformed) is the same 404, and the whole path is rate
@@ -70,6 +72,16 @@ function viewReply(lib: Library, reply: FastifyReply, rev: Rev, cache: string) {
   return sendFile(reply, lib.derivedPath(rev.sha256, kind), { type: kind === 'glb' ? 'model/gltf-binary' : 'image/svg+xml', filename: `${base}.${kind}`, inline: true, cache });
 }
 
+/** The thumbnail, or a 404 with the reason (the page shows the type's icon instead). */
+async function thumbReply(lib: Library, reply: FastifyReply, rev: Rev, cache: string) {
+  let path: string;
+  try { path = await lib.thumbFile(rev); } catch (e) {
+    if (e instanceof LibraryError) return reply.code(404).header('cache-control', 'no-store').send({ error: e.code, reason: e.message });
+    throw e;
+  }
+  return sendFile(reply, path, { type: 'image/webp', filename: `${rev.filename.replace(/\.[^.]+$/, '')}.webp`, inline: true, cache });
+}
+
 /** A fixed-window counter per client address. In memory like every damper here: a restart forgets it. */
 export function rateLimiter(limit: number, windowMs: number, now: () => number = Date.now) {
   const hits = new Map<string, { at: number; n: number }>();
@@ -86,18 +98,23 @@ export function rateLimiter(limit: number, windowMs: number, now: () => number =
 const esc = (s: string) => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
 /** The standalone page behind an open link: title, the viewer, Download. Nothing else. */
-export function sharePageHtml(o: { token: string; title: string; rev: Rev; v: string }): string {
+export function sharePageHtml(o: { token: string; title: string; rev: Rev; v: string; base?: string }): string {
   const cfg = { token: o.token, title: o.title, filename: o.rev.filename, ext: o.rev.ext, view: o.rev.view, size: o.rev.size,
-    derived: o.rev.derived ?? null, file: `/s/${o.token}/file`, viewUrl: `/s/${o.token}/view`, download: `/s/${o.token}/file?dl=1` };
+    derived: o.rev.derived ?? null, file: `/s/${o.token}/file`, viewUrl: `/s/${o.token}/view`, download: `/s/${o.token}/file?dl=1`,
+    thumb: o.rev.thumb === 'ok' ? `/s/${o.token}/thumb` : null };
+  // A link pasted into Messages shows the title and the thumbnail (only this revision's; absolute URL as the protocol wants).
+  const og = `<meta property="og:title" content="${esc(o.title)}"><meta property="og:type" content="website">${
+    cfg.thumb && o.base ? `<meta property="og:image" content="${esc(`${o.base}${cfg.thumb}`)}">` : ''}`;
   return `<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="robots" content="noindex,nofollow"><meta name="referrer" content="no-referrer">
 <title>${esc(o.title)}</title>
+${og}
 <link rel="stylesheet" href="/assets/library.css?v=${esc(o.v)}">
 </head><body class="libshare">
 <main id="libshare" data-share="${esc(JSON.stringify(cfg))}">
 <header><h1>${esc(o.title)}</h1><p>${esc(o.rev.filename)}</p><a class="libbtn" href="${esc(cfg.download)}" download>Download</a></header>
-<div class="libview" data-viewer><p class="libnote">Loading…</p></div>
+<div class="libview" data-viewer>${cfg.thumb ? `<img class="libposter" src="${esc(cfg.thumb)}" alt="">` : '<p class="libnote">Loading…</p>'}</div>
 <noscript><p class="libnote">The preview needs JavaScript; Download still works.</p></noscript>
 </main>
 <script type="module" src="/assets/library-share.js?v=${esc(o.v)}"></script>
@@ -165,6 +182,7 @@ export function registerLibraryRoutes(app: FastifyInstance, d: LibraryRouteDeps)
   }));
   app.get('/api/v1/library/:id/file', guard(async (req, reply) => fileReply(lib, reply, lib.pickRev(idOf(req), one(q(req).rev)), one(q(req).dl) === '1', 'private, max-age=300')));
   app.get('/api/v1/library/:id/view', guard(async (req, reply) => viewReply(lib, reply, lib.pickRev(idOf(req), one(q(req).rev)), 'private, max-age=300')));
+  app.get('/api/v1/library/:id/thumb', guard(async (req, reply) => thumbReply(lib, reply, lib.pickRev(idOf(req), one(q(req).rev)), 'private, max-age=86400')));
   app.post('/api/v1/library/:id/reconvert', guard(async (req) => ({ rev: await lib.reconvert(idOf(req), one(q(req).rev)) })));
   app.post('/api/v1/library/:id/share', guard(async (req, reply) => {
     const b = (req.body && typeof req.body === 'object' ? req.body : {}) as { rev?: unknown; days?: unknown };
@@ -198,8 +216,9 @@ export function registerLibraryRoutes(app: FastifyInstance, d: LibraryRouteDeps)
   app.get('/s/:token', pub(async (o, _req, reply) => {
     const v = (await d.assetVersion()) ?? '55';
     return reply.type('text/html; charset=utf-8').header('cache-control', 'no-store').header('content-security-policy', PAGE_CSP)
-      .header('x-frame-options', 'DENY').send(sharePageHtml({ token: o.share.token, title: o.title, rev: o.rev, v }));
+      .header('x-frame-options', 'DENY').send(sharePageHtml({ token: o.share.token, title: o.title, rev: o.rev, v, base: d.publicBase }));
   }, true));
   app.get('/s/:token/file', pub(async (o, req, reply) => fileReply(lib, reply, o.rev, one(q(req).dl) === '1', 'private, no-cache')));
   app.get('/s/:token/view', pub(async (o, _req, reply) => viewReply(lib, reply, o.rev, 'private, no-cache')));
+  app.get('/s/:token/thumb', pub(async (o, _req, reply) => thumbReply(lib, reply, o.rev, 'private, no-cache')));
 }

@@ -11,7 +11,7 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, readFileSync, existsSync, chmodSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, readFileSync, existsSync, chmodSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
@@ -19,7 +19,8 @@ import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import Fastify from 'fastify';
 
-const { Library, LIMITS, classify, normTags, childConverter } = await import('../dist/library.js');
+const { Library, LIMITS, classify, normTags, childConverter, thumbSource } = await import('../dist/library.js');
+const { parseStl, parseObj, parseGlb, meshesToGlb, rasterize } = await import('../dist/library-convert.js');
 const { registerLibraryRoutes, contentDisposition, rateLimiter, sharePageHtml } = await import('../dist/library-routes.js');
 const UI = await import('../web/assets/library-viewer.js');
 const { parseLibraryRoute, itemHtml, usageHtml } = await import('../web/assets/library-view.js');
@@ -35,8 +36,9 @@ function make(opts = {}) {
   const calls = [];
   const convert = opts.convert ?? (async (input, output, format) => { calls.push(format); writeFileSync(output, 'glTF-fake'); });
   const free = { n: 100 * 1024 ** 3 };   // a roomy disk unless a test says otherwise
-  const lib = new Library({ dataDir: data, now: clock.now, convert, caps: opts.caps, freeBytes: async () => free.n });
-  return { lib, data, clock, calls, free };
+  const logs = [];
+  const lib = new Library({ dataDir: data, now: clock.now, convert, thumbnail: opts.thumbnail, log: (m) => logs.push(m), caps: opts.caps, freeBytes: async () => free.n });
+  return { lib, data, clock, calls, free, logs };
 }
 const body = (s) => Readable.from([Buffer.from(s)]);
 
@@ -188,8 +190,8 @@ test('conversion: cached by content, retried on demand; DXF becomes a safe SVG',
 });
 
 // ------------------------------------------------------------- routes ---
-async function app(roleOf = () => 'admin') {
-  const m = make();
+async function app(roleOf = () => 'admin', opts = {}) {
+  const m = make(opts);
   const f = Fastify();
   const audit = []; const now = { t: 0 };
   f.addHook('preHandler', async (req) => { const r = roleOf(req); if (r) req.principal = { user: r === 'admin' ? 'devon' : 'vida', role: r }; });
@@ -593,4 +595,135 @@ test('scripts/casa-save: asks the server whether it fits first and prints its re
   assert.equal(readFileSync(join(dir, 'apicall'), 'utf8').trim(), 'GET /api/v1/library/check?size=13');
   assert.equal(existsSync(join(dir, 'uploaded')), false, 'refused before sending the file');
   assert.equal(r.stdout, '');
+});
+
+// ---------------------------------------------------------- thumbnails ---
+/** A one-page PDF (a blue box and a line of text), built by hand so the test needs no tool. */
+function tinyPdf(text = 'Quote') {
+  const stream = `0.2 0.4 0.8 rg 50 600 300 120 re f 0 0 0 rg BT /F1 36 Tf 60 500 Td (${text}) Tj ET`;
+  const objs = ['<< /Type /Catalog /Pages 2 0 R >>', '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>',
+    `<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`, '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>'];
+  let out = '%PDF-1.4\n'; const offs = [];
+  objs.forEach((o, i) => { offs.push(out.length); out += `${i + 1} 0 obj\n${o}\nendobj\n`; });
+  const x = out.length;
+  out += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n${offs.map((o) => `${String(o).padStart(10, '0')} 00000 n \n`).join('')}trailer\n<< /Size ${objs.length + 1} /Root 1 0 R >>\nstartxref\n${x}\n%%EOF\n`;
+  return Buffer.from(out, 'latin1');
+}
+const sharp = (await import('sharp')).default;
+const PNG = await sharp({ create: { width: 1200, height: 800, channels: 3, background: '#3a7bd5' } }).png().toBuffer();
+const isWebp = (b) => b.subarray(0, 4).toString() === 'RIFF' && b.subarray(8, 12).toString() === 'WEBP';
+
+test('thumbnails: which types get one, and from what', () => {
+  assert.deepEqual(thumbSource('image', '.png'), { kind: 'image', from: 'blob', zUp: false });
+  assert.deepEqual(thumbSource('dxf', '.dxf'), { kind: 'svg', from: 'derived', zUp: false });
+  assert.deepEqual(thumbSource('cad', '.step'), { kind: 'glb', from: 'derived', zUp: true });
+  assert.equal(thumbSource('model', '.stl').kind, 'stl');
+  assert.equal(thumbSource('model', '.3mf'), null);
+  assert.equal(thumbSource('none', '.docx'), null);
+});
+
+test('thumbnails: the 3D readers and the rasteriser (STL binary+ASCII, OBJ, GLB with transforms)', () => {
+  assert.equal(parseStl(Buffer.from(STL)).pos.length, 9);
+  const bin = Buffer.alloc(84 + 50); bin.writeUInt32LE(1, 80); [0, 0, 0, 1, 0, 0, 0, 1, 0].forEach((v, k) => bin.writeFloatLE(v, 84 + 12 + k * 4));
+  assert.deepEqual([...parseStl(bin).pos], [0, 0, 0, 1, 0, 0, 0, 1, 0]);
+  assert.equal(parseObj('v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nf 1 2 3 4\n').pos.length, 18, 'a quad is two triangles');
+  const glb = meshesToGlb([{ attributes: { position: { array: [0, 0, 0, 1, 0, 0, 0, 1, 0] } }, index: { array: [0, 1, 2] }, color: [1, 0, 0] }]);
+  const soup = parseGlb(glb);
+  assert.deepEqual([...soup.col], [1, 0, 0]);
+  const px = rasterize(soup, { zUp: false, w: 64, h: 48 });
+  let lit = 0; for (let i = 3; i < px.length; i += 4) if (px[i] === 255) lit++;
+  assert.ok(lit > 200 && lit < 64 * 48, `some but not all pixels drawn (${lit})`);
+  assert.throws(() => parseStl(Buffer.from('solid nothing')), /no triangles/);
+  assert.throws(() => parseGlb(Buffer.from('nope')), /not a GLB/);
+});
+
+test('thumbnails: real ones for image, PDF, STL, DXF and STEP at save time; counted in usage; served as WebP', async () => {
+  const { lib, logs } = make({ convert: childConverter });
+  const saved = {};
+  for (const [name, buf] of [['photo.png', PNG], ['quote.pdf', tinyPdf()], ['part.stl', Buffer.from(STL)], ['plan.dxf', Buffer.from(DXF)], ['cube.step', STEP]]) {
+    saved[name] = await lib.save(Readable.from([buf]), { filename: name, project: 'P' });
+    assert.equal(saved[name].rev.thumb, 'ok', `${name}: ${logs.join(' | ')}`);
+    const f = await lib.thumbFile(saved[name].rev);
+    const b = readFileSync(f);
+    assert.ok(isWebp(b), `${name} thumbnail is a WebP`);
+    const meta = await sharp(b).metadata();
+    assert.ok(meta.width <= 640 && meta.height <= 640, `${name} at most 640 px (${meta.width}x${meta.height})`);
+  }
+  assert.deepEqual(logs, []);
+  assert.equal((await sharp(readFileSync(await lib.thumbFile(saved['part.stl'].rev))).metadata()).hasAlpha, true, '3D thumbnails are transparent');
+  const thumbBytes = Object.values(saved).reduce((n, s) => n + statSync(lib.thumbPath(s.rev.sha256, s.rev.view)).size, 0);
+  const blobBytes = Object.values(saved).reduce((n, s) => n + s.rev.size, 0);
+  const glb = statSync(lib.derivedPath(saved['cube.step'].rev.sha256, 'glb')).size + statSync(lib.derivedPath(saved['plan.dxf'].rev.sha256, 'svg')).size;
+  assert.equal((await lib.usage()).used_bytes, blobBytes + glb + thumbBytes, 'thumbnails count in the storage cap');
+  // Deleting the item removes its thumbnail too.
+  const p = lib.thumbPath(saved['photo.png'].rev.sha256, 'image');
+  await lib.remove(saved['photo.png'].item.id);
+  assert.equal(existsSync(p), false);
+});
+
+test('thumbnails: a failure is recorded, logged and answered with a 404 (the grid shows the type icon); office files have none', async () => {
+  const { f, up, logs } = await app();
+  const bad = (await up({ filename: 'broken.png', project: 'P' }, 'not a png')).json();
+  assert.equal(bad.rev.thumb, 'failed');
+  assert.equal(logs.length, 1); assert.match(logs[0], /thumbnail failed for [0-9a-f]{12} \(image \.png\)/);
+  const r = await f.inject(`/api/v1/library/${bad.item.id}/thumb`);
+  assert.equal(r.statusCode, 404); assert.equal(r.json().error, 'no_thumbnail'); assert.ok(r.json().reason);
+  const doc = (await up({ filename: 'parts.docx', project: 'P' }, 'PK fake')).json();
+  assert.equal(doc.rev.thumb, undefined);
+  assert.equal((await f.inject(`/api/v1/library/${doc.item.id}/thumb`)).statusCode, 404);
+  assert.equal(logs.length, 1, 'no thumbnail for a type that never has one is not a failure');
+  const ok = (await up({ filename: 'p.png', project: 'P' }, PNG)).json();
+  const t = await f.inject(`/api/v1/library/${ok.item.id}/thumb?rev=${ok.rev.id}`);
+  assert.equal(t.statusCode, 200); assert.equal(t.headers['content-type'], 'image/webp'); assert.ok(isWebp(t.rawPayload));
+  assert.match(t.headers['cache-control'], /^private/); assert.equal(t.headers['x-content-type-options'], 'nosniff');
+  const list = (await f.inject('/api/v1/library')).json();
+  const by = Object.fromEntries(list.items.map((i) => [i.id, i.head.thumb]));
+  assert.deepEqual([by[ok.item.id], by[doc.item.id], by[bad.item.id]], ['ok', undefined, 'failed']);
+});
+
+test('thumbnails: made lazily for items saved before thumbnails existed, a few at a time', async () => {
+  let live = 0, peak = 0; const made = [];
+  const thumbnail = async (i, o, kind) => { live++; peak = Math.max(peak, live); await new Promise((r) => setTimeout(r, 15)); made.push(kind); writeFileSync(o, 'RIFF....WEBP'); live--; };
+  const { lib, data } = make({ thumbnail });
+  const revs = [];
+  for (let i = 0; i < 6; i++) revs.push((await lib.save(body(`png ${i}`), { filename: `p${i}.png`, project: 'P' })).rev);
+  assert.equal(peak, 1, 'saves are one at a time here');
+  // Forget them all, as an old store would be.
+  const db = new (await import('better-sqlite3')).default(join(data, 'library', 'library.db'));
+  db.prepare("DELETE FROM derived WHERE kind LIKE 'thumb-%'").run(); db.close();
+  made.length = 0;
+  assert.equal(lib.getRev(revs[0].id).thumb, 'pending');
+  const files = await Promise.all(revs.map((r) => lib.thumbFile(lib.getRev(r.id))));
+  assert.equal(made.length, 6); assert.ok(peak <= LIMITS.thumbJobs, `at most ${LIMITS.thumbJobs} at once (saw ${peak})`);
+  assert.ok(files.every((p) => existsSync(p)));
+  await lib.thumbFile(lib.getRev(revs[0].id));
+  assert.equal(made.length, 6, 'cached: not made twice');
+});
+
+test('thumbnails: one that would break the storage cap is dropped and logged', async () => {
+  const { lib, logs } = make({ caps: { totalBytes: 600, fileBytes: 600, minFreeBytes: 0 }, thumbnail: async (i, o) => writeFileSync(o, Buffer.alloc(500, 1)) });
+  const r = await lib.save(body('x'.repeat(200)), { filename: 'a.png', project: 'P' });
+  assert.equal(r.rev.thumb, 'failed');
+  assert.match(logs[0], /over its 600 B limit/);
+  assert.equal((await lib.usage()).used_bytes, 200);
+});
+
+test('public /s/<token>/thumb: only the shared revision, never another item; dead after revoke', async () => {
+  const { f, up } = await app();
+  const secret = (await up({ filename: 'secret.png', project: 'Private' }, await sharp(PNG).tint('#ff0000').png().toBuffer())).json();
+  const a1 = (await up({ filename: 'a.png', project: 'P', title: 'A' }, PNG)).json();
+  const { token } = (await f.inject({ method: 'POST', url: `/api/v1/library/${a1.item.id}/share`, payload: {} })).json();
+  const a2 = (await up({ filename: 'a.png', project: 'P', title: 'A' }, await sharp(PNG).resize(300).png().toBuffer())).json();
+  assert.equal(a2.rev.n, 2);
+  const t = await f.inject(`/s/${token}/thumb?rev=${a2.rev.id}&id=${secret.item.id}`);
+  assert.equal(t.statusCode, 200); assert.equal(t.headers['content-type'], 'image/webp');
+  assert.equal((await sharp(t.rawPayload).metadata()).width, 640, 'the pinned revision 1 (1200 px wide), not revision 2 (300 px) and not another item');
+  assert.equal(t.headers['cache-control'], 'private, no-cache');
+  const page = (await f.inject(`/s/${token}`)).body;
+  assert.match(page, new RegExp(`<img class="libposter" src="/s/${token}/thumb"`));
+  assert.match(page, new RegExp(`<meta property="og:image" content="https://home.example/s/${token}/thumb">`));
+  assert.ok(!page.includes(secret.item.id) && !page.includes(a2.rev.id));
+  await f.inject({ method: 'DELETE', url: `/api/v1/library/shares/${token}` });
+  assert.equal((await f.inject(`/s/${token}/thumb`)).statusCode, 404);
 });

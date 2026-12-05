@@ -876,7 +876,7 @@ registerDocsRoutes(app, {
 });
 /* The Library (src/library.ts, docs/library.md): admin-only like Docs, plus the
    open share links at /s/<token> (outside /api/, so no session; see library-routes.ts). */
-const library = new Library({ dataDir: env.dataDir });
+const library = new Library({ dataDir: env.dataDir, log: (m) => app.log.warn(m) });
 registerLibraryRoutes(app, {
   library,
   audit, publicBase: env.publicBase, assetVersion: () => assetVersion(env.webRoot),

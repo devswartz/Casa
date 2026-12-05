@@ -7,6 +7,8 @@
  *   <data>/library/blobs/<sha256>  every original, stored once by content
  *   <data>/library/derived/<sha256>.glb|.svg   what the viewers show for
  *                                  STEP/IGES/BREP (a mesh) and DXF (a drawing)
+ *   <data>/library/derived/<sha256>.thumb-<view>.webp   the grid's thumbnail
+ *                                  (made at save time, or on first request)
  *
  * An ITEM is a project + title; saving the same project + title again (or
  * naming the item with `replaces`) stacks a new REVISION under it, so nothing
@@ -47,6 +49,8 @@ export function capsFromEnv(): Caps {
 export const LIMITS = {
   /** Largest single file (CASA_LIBRARY_MAX_FILE_BYTES, default 500 MB). Read per save, so tests may change it. */
   uploadBytes: capsFromEnv().fileBytes, dxfBytes: 30 * 1024 * 1024, convertBytes: 200 * 1024 * 1024, convertMs: 180_000,
+  /** Thumbnails: largest source read, time limit, and how many are made at once (a first visit asks for many). */
+  thumbBytes: 200 * 1024 * 1024, thumbMs: 60_000, thumbJobs: 2,
   title: 200, note: 4000, project: 80, tag: 40, tags: 20, filename: 200, savedBy: 80,
 };
 export const EXPIRY_DAYS = [1, 7, 30] as const;
@@ -89,6 +93,8 @@ export interface Rev {
   id: string; item_id: string; n: number; filename: string; ext: string; category: Category; view: View; mime: string;
   size: number; sha256: string; note: string; tags: string[]; saved_at: number; saved_by: string;
   derived?: { status: 'ok' | 'failed' | 'pending'; error?: string } | null;
+  /** The thumbnail: made, failed (the grid shows a type icon), or not made yet (made on first request). Absent = this type has none. */
+  thumb?: 'ok' | 'failed' | 'pending';
 }
 export interface Item { id: string; project: string; title: string; created_at: number; updated_at: number; head: Rev; revisions: number; shared: number }
 export interface Share { token: string; item_id: string; rev_id: string; created_at: number; expires_at: number | null; revoked_at: number | null; created_by: string; views: number; last_view_at: number | null }
@@ -99,6 +105,20 @@ export interface Usage {
   used_bytes: number; limit_bytes: number; file_limit_bytes: number; min_free_bytes: number; free_bytes: number; files: number;
 }
 export type Converter = (input: string, output: string, format: 'step' | 'iges' | 'brep') => Promise<void>;
+export type ThumbKind = 'image' | 'pdf' | 'svg' | 'stl' | 'obj' | 'glb';
+/** Writes a WebP thumbnail of `input` to `output`, or throws the reason. `zUp` for CAD formats (Z is up in STEP/STL). */
+export type Thumbnailer = (input: string, output: string, kind: ThumbKind, zUp: boolean) => Promise<void>;
+/** Which views get a thumbnail, from what. `from: 'derived'` = the converted file (DXF's SVG, STEP's GLB). */
+export function thumbSource(view: View, ext: string): { kind: ThumbKind; from: 'blob' | 'derived'; zUp: boolean } | null {
+  if (view === 'image') return { kind: 'image', from: 'blob', zUp: false };
+  if (view === 'pdf') return { kind: 'pdf', from: 'blob', zUp: false };
+  if (view === 'svg') return { kind: 'svg', from: 'blob', zUp: false };
+  if (view === 'dxf') return { kind: 'svg', from: 'derived', zUp: false };
+  if (view === 'cad') return { kind: 'glb', from: 'derived', zUp: true };
+  if (view === 'model' && (ext === '.stl' || ext === '.obj' || ext === '.glb')) return { kind: ext.slice(1) as ThumbKind, from: 'blob', zUp: ext === '.stl' };
+  return null;
+}
+const THUMB_VIEWS: View[] = ['image', 'pdf', 'svg', 'dxf', 'cad', 'model'];
 
 const str = (v: unknown, max: number, what: string, required = false): string => {
   if (v === undefined || v === null) { if (required) throw inv(`${what} is required`); return ''; }
@@ -125,6 +145,17 @@ export function normTags(v: unknown): string[] {
 const safeName = (s: string) => s.replace(/[/\\]/g, '_').replace(/^\.+/, '').trim();
 const newId = () => randomBytes(8).toString('hex');
 
+/** The default thumbnailer: the same child script, `thumb` mode, with a shorter time limit. */
+export const childThumbnailer: Thumbnailer = (input, output, kind, zUp) => new Promise((resolve, reject) => {
+  const script = fileURLToPath(new URL('./library-convert.js', import.meta.url));
+  execFile(process.execPath, ['--max-old-space-size=2048', script, 'thumb', input, output, kind, zUp ? 'zup' : 'yup'],
+    { timeout: LIMITS.thumbMs, maxBuffer: 1024 * 1024, killSignal: 'SIGKILL' }, (err, _out, errOut) => {
+      if (!err) return resolve();
+      const last = String(errOut || '').trim().split('\n').filter(Boolean).pop();
+      reject(new Error((err as { killed?: boolean }).killed ? `the thumbnail took longer than ${LIMITS.thumbMs / 1000} s` : (last || err.message).slice(0, 300)));
+    });
+});
+
 /** The default converter: dist/library-convert.js in a child process, with a time limit. */
 export const childConverter: Converter = (input, output, format) => new Promise((resolve, reject) => {
   const script = fileURLToPath(new URL('./library-convert.js', import.meta.url));
@@ -141,7 +172,11 @@ export class Library {
   private db: Database.Database;
   private now: () => number;
   private convert: Converter;
+  private thumbnail: Thumbnailer;
+  private log: (msg: string) => void;
   private inflight = new Map<string, Promise<void>>();
+  private thumbQueue: (() => void)[] = [];
+  private thumbRunning = 0;
   readonly caps: Caps;
   private explicitFileCap: number | undefined;
   /** One file's cap: an explicit option, else LIMITS.uploadBytes (the env value; read per save). */
@@ -151,7 +186,7 @@ export class Library {
   private active = new Set<{ n: number }>();
   private landing = new Map<string, number>();
 
-  constructor(opts: { dataDir: string; now?: () => number; convert?: Converter; caps?: Partial<Caps>; freeBytes?: () => Promise<number> }) {
+  constructor(opts: { dataDir: string; now?: () => number; convert?: Converter; thumbnail?: Thumbnailer; log?: (msg: string) => void; caps?: Partial<Caps>; freeBytes?: () => Promise<number> }) {
     this.caps = { ...capsFromEnv(), ...opts.caps };
     this.explicitFileCap = opts.caps?.fileBytes;
     this.freeBytes = opts.freeBytes ?? (async () => { const f = await statfs(this.dir); return Number(f.bavail) * Number(f.bsize); });
@@ -159,6 +194,8 @@ export class Library {
     for (const d of ['blobs', 'derived', 'tmp']) mkdirSync(join(this.dir, d), { recursive: true });
     this.now = opts.now ?? Date.now;
     this.convert = opts.convert ?? childConverter;
+    this.thumbnail = opts.thumbnail ?? childThumbnailer;
+    this.log = opts.log ?? ((m) => console.warn(m));
     this.db = new Database(join(this.dir, 'library.db'));
     this.db.pragma('journal_mode = WAL');
     this.db.pragma('foreign_keys = ON');
@@ -180,6 +217,8 @@ export class Library {
   blobPath(sha: string): string { return join(this.dir, 'blobs', sha); }
   derivedPath(sha: string, kind: 'glb' | 'svg'): string { return join(this.dir, 'derived', `${sha}.${kind}`); }
   static derivedKind(view: View): 'glb' | 'svg' | null { return view === 'cad' ? 'glb' : view === 'dxf' ? 'svg' : null; }
+  /** Keyed by view as well as content: the same bytes saved as two types would be drawn differently. */
+  thumbPath(sha: string, view: View): string { return join(this.dir, 'derived', `${sha}.thumb-${view}.webp`); }
 
   private rev(row: any): Rev {
     const r: Rev = { ...row, tags: JSON.parse(row.tags) };
@@ -188,15 +227,20 @@ export class Library {
       const d = this.db.prepare('SELECT status, error FROM derived WHERE sha256 = ? AND kind = ?').get(r.sha256, kind) as { status: 'ok' | 'failed'; error: string | null } | undefined;
       r.derived = d ? { status: d.status, ...(d.error ? { error: d.error } : {}) } : { status: 'pending' };
     }
+    if (thumbSource(r.view, r.ext)) {
+      const t = this.db.prepare('SELECT status FROM derived WHERE sha256 = ? AND kind = ?').get(r.sha256, `thumb-${r.view}`) as { status: 'ok' | 'failed' } | undefined;
+      r.thumb = t?.status ?? 'pending';
+    }
     return r;
   }
 
   private derivedBytes(sha: string): number {
     let n = 0;
     for (const k of ['glb', 'svg'] as const) { try { n += statSync(this.derivedPath(sha, k)).size; } catch { /* none */ } }
+    for (const v of THUMB_VIEWS) { try { n += statSync(this.thumbPath(sha, v)).size; } catch { /* none */ } }
     return n;
   }
-  /** Bytes the Library holds: every distinct stored original once (dedup), plus its converted files. Live, so a delete frees at once. */
+  /** Bytes the Library holds: every distinct stored original once (dedup), plus its converted files and thumbnails. Live, so a delete frees at once. */
   private usedBytes(): { used: number; files: number } {
     const seen = new Map<string, number>((this.db.prepare('SELECT sha256, MAX(size) AS size FROM revs GROUP BY sha256').all() as { sha256: string; size: number }[]).map((r) => [r.sha256, r.size]));
     for (const [sha, n] of this.landing) if (!seen.has(sha)) seen.set(sha, n);
@@ -294,6 +338,7 @@ export class Library {
 
     const kind = classify(filename);
     await this.derive(sha, kind.view, kind.convert);
+    await this.makeThumb(sha, kind.view, kind.ext);
 
     const now = this.now();
     const key = `${project.toLowerCase()}\u0000${title.toLowerCase()}`;
@@ -355,10 +400,81 @@ export class Library {
     return job;
   }
 
+  /** Run thumbnail jobs a few at a time: opening the Library on a store of old items asks for all of them at once. */
+  private async thumbSlot<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.thumbRunning >= LIMITS.thumbJobs) await new Promise<void>((res) => this.thumbQueue.push(res));
+    this.thumbRunning++;
+    try { return await fn(); } finally { this.thumbRunning--; this.thumbQueue.shift()?.(); }
+  }
+
+  /**
+   * Make (or remake) the grid thumbnail for one stored file. Cached by content hash
+   * and view, counted in the storage caps like any converted file. Never throws:
+   * a failure is recorded, LOGGED, and the grid shows the type's icon instead.
+   */
+  async makeThumb(sha: string, view: View, ext: string, force = false): Promise<void> {
+    const src = thumbSource(view, ext);
+    if (!src) return;
+    const kind = `thumb-${view}`;
+    if (!force && this.db.prepare('SELECT 1 FROM derived WHERE sha256 = ? AND kind = ?').get(sha, kind)) return;
+    const key = `${sha}.${kind}`;
+    const running = this.inflight.get(key);
+    if (running) return running;
+    const job = this.thumbSlot(async () => {
+      const out = this.thumbPath(sha, view);
+      const record = (status: 'ok' | 'failed', error: string | null) =>
+        this.db.prepare('INSERT OR REPLACE INTO derived (sha256, kind, status, error, made_at) VALUES (?,?,?,?,?)').run(sha, kind, status, error, this.now());
+      try {
+        let input = this.blobPath(sha);
+        if (src.from === 'derived') {
+          const dk = Library.derivedKind(view)!;
+          const d = this.db.prepare('SELECT status, error FROM derived WHERE sha256 = ? AND kind = ?').get(sha, dk) as { status: string; error: string | null } | undefined;
+          if (d?.status !== 'ok') throw new Error(`no converted file to draw from (${d?.error ?? 'not converted'})`);
+          input = this.derivedPath(sha, dk);
+        }
+        const st = await stat(input);
+        if (st.size > LIMITS.thumbBytes) throw new Error(`files over ${fmtBytes(LIMITS.thumbBytes)} get no thumbnail`);
+        await this.thumbnail(input, `${out}.tmp`, src.kind, src.zUp);
+        const made = (await stat(`${out}.tmp`)).size;
+        if (!made) throw new Error('the thumbnailer wrote nothing');
+        const had = statSync(out, { throwIfNoEntry: false })?.size ?? 0;
+        const used = this.usedBytes().used - had + made;
+        if (used > this.caps.totalBytes) throw new Error(`no thumbnail: it would take the Library over its ${fmtBytes(this.caps.totalBytes)} limit`);
+        const free = await this.freeBytes();
+        if (free - made < this.caps.minFreeBytes) throw new Error(`no thumbnail: it would leave less than ${fmtBytes(this.caps.minFreeBytes)} free on the disk`);
+        await rename(`${out}.tmp`, out);
+        record('ok', null);
+      } catch (e) {
+        await unlink(`${out}.tmp`).catch(() => {});
+        const reason = String((e as Error)?.message ?? e).slice(0, 300) || 'thumbnail failed';
+        record('failed', reason);
+        this.log(`library: thumbnail failed for ${sha.slice(0, 12)} (${view}${ext ? ` ${ext}` : ''}): ${reason}`);
+      }
+    }).finally(() => this.inflight.delete(key));
+    this.inflight.set(key, job);
+    return job;
+  }
+
+  /** The thumbnail file for a revision, made now if it never was (items saved before thumbnails existed). 404 with the reason otherwise. */
+  async thumbFile(rev: Rev): Promise<string> {
+    if (!thumbSource(rev.view, rev.ext)) throw new LibraryError(404, 'no_thumbnail', 'this kind of file has no thumbnail');
+    const kind = `thumb-${rev.view}`;
+    const row = () => this.db.prepare('SELECT status, error FROM derived WHERE sha256 = ? AND kind = ?').get(rev.sha256, kind) as { status: string; error: string | null } | undefined;
+    let r = row();
+    // Made on first request; remade if its file went missing behind the database's back.
+    if (!r || (r.status === 'ok' && !statSync(this.thumbPath(rev.sha256, rev.view), { throwIfNoEntry: false }))) {
+      await this.makeThumb(rev.sha256, rev.view, rev.ext, !!r);
+      r = row();
+    }
+    if (r?.status !== 'ok') throw new LibraryError(404, 'no_thumbnail', r?.error ?? 'no thumbnail');
+    return this.thumbPath(rev.sha256, rev.view);
+  }
+
   async reconvert(itemId: string, revId?: string): Promise<Rev> {
     const r = this.pickRev(itemId, revId);
-    if (!Library.derivedKind(r.view)) throw inv('this file has nothing to convert');
+    if (!Library.derivedKind(r.view) && !thumbSource(r.view, r.ext)) throw inv('this file has nothing to convert');
     await this.derive(r.sha256, r.view, classify(r.filename).convert, true);
+    await this.makeThumb(r.sha256, r.view, r.ext, true);
     return this.getRev(r.id)!;
   }
 
@@ -408,6 +524,7 @@ export class Library {
       if (this.db.prepare('SELECT 1 FROM revs WHERE sha256 = ?').get(sha)) continue;
       await unlink(this.blobPath(sha)).catch(() => {});
       for (const k of ['glb', 'svg'] as const) await unlink(this.derivedPath(sha, k)).catch(() => {});
+      for (const v of THUMB_VIEWS) await unlink(this.thumbPath(sha, v)).catch(() => {});
       this.db.prepare('DELETE FROM derived WHERE sha256 = ?').run(sha);
     }
     return { deleted };
