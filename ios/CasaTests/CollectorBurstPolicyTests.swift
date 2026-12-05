@@ -367,7 +367,7 @@ final class CollectorBurstPolicyTests: XCTestCase {
         XCTAssertGreaterThan(s?.count ?? 0, 20)
         // Positive control through the same read: a key that has always shipped.
         let modes = Bundle.main.object(forInfoDictionaryKey: "UIBackgroundModes") as? [String]
-        XCTAssertEqual(Set(modes ?? []), ["remote-notification", "location", "audio", "fetch"],
+        XCTAssertEqual(Set(modes ?? []), ["remote-notification", "location", "audio", "fetch", "bluetooth-central"],
                        "this read is not looking at the app's Info.plist")
     }
 

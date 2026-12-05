@@ -70,6 +70,9 @@ struct WebShellView: UIViewRepresentable {
         // Audiobooks: its presence is what makes web/assets/books-player.js
         // hand a book to the native player (BookAudio) instead of <audio>.
         controller.add(context.coordinator, name: "casaAudio")
+        // OBD bridge: Lab → OBD asks the shell to open the native OBD screen.
+        // Its presence is how the page knows the app can (web/assets/obd-view.js).
+        controller.add(context.coordinator, name: "casaObd")
         config.userContentController = controller
 
         let web = WKWebView(frame: .zero, configuration: config)
@@ -138,6 +141,12 @@ struct WebShellView: UIViewRepresentable {
             decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
         ) {
             guard let url = navigationAction.request.url else { return decisionHandler(.allow) }
+            // casa:// links inside the page (e.g. casa://obd) are the app's
+            // own: route them here rather than bouncing through iOS.
+            if url.scheme == "casa" {
+                router.handle(url)
+                return decisionHandler(.cancel)
+            }
             // The identity provider is a separate origin and must stay in-app,
             // or the passkey ceremony cannot complete.
             // demo.devswartz.com is the reviewer instance: a copy of the app
@@ -220,6 +229,17 @@ struct WebShellView: UIViewRepresentable {
                     self?.web?.evaluateJavaScript("window.casaAudioEvent&&window.casaAudioEvent(\(json));")
                 }
                 audio.handle(body, pageHost: host)
+                return
+            }
+            if message.name == "casaObd" {
+                // Same origin rule. The only action is "open": the page can
+                // show the native screen, never drive the bridge or write mode.
+                let host = message.frameInfo.securityOrigin.host
+                guard message.frameInfo.isMainFrame,
+                      host == URL(string: casaOrigin)?.host,
+                      let body = message.body as? [String: Any],
+                      body["action"] as? String == "open" else { return }
+                router.showObd = true
                 return
             }
             guard let body = message.body as? [String: Any],

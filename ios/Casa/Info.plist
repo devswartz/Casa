@@ -80,6 +80,7 @@
     <string>location</string>
     <string>audio</string>
     <string>fetch</string>
+    <string>bluetooth-central</string>
   </array>
   <key>BGTaskSchedulerPermittedIdentifiers</key>
   <array>
@@ -122,6 +123,15 @@
        Apple's speech service hears the audio, and the text says so. -->
   <key>NSSpeechRecognitionUsageDescription</key>
   <string>Casa turns what you say into text when you dictate a chat message. It is recognised on your iPhone when possible, otherwise by Apple's speech service.</string>
+  <!-- OBD bridge (docs/obd-bridge.md, ios/Casa/ObdBle.swift). Bluetooth LE
+       to the OBD-II adapter in Devon's truck, only when the OBD screen's
+       bridge is on. The central is not even created before that, so nobody
+       else ever sees the prompt. A MISSING key here is a crash the moment
+       CBCentralManager is created. `bluetooth-central` above keeps the
+       adapter link (and its state restoration, "casa.obd") alive while the
+       screen is locked; it adds no entitlement or portal capability. -->
+  <key>NSBluetoothAlwaysUsageDescription</key>
+  <string>Casa connects to your OBD-II adapter over Bluetooth only when you turn on the OBD bridge, to pass diagnostic commands and the car&#8217;s answers between the adapter and your household&#8217;s own server.</string>
   <key>CFBundleURLTypes</key>
   <array>
     <dict>
