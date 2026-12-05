@@ -13,7 +13,10 @@ COPY config ./config
 # asserts it overrides every config path declared in src/config.ts, and reads
 # .gitignore to assert no real household config is committable to this public
 # repo. Copied into the BUILD stage only; neither ships in the runtime image.
-COPY docker-compose.yml .gitignore ./
+COPY docker-compose.yml .gitignore .env.example ./
+# test/library-agent.test.mjs drives the runner's save client against the real
+# server routes; test/library.test.mjs reads .env.example. Build stage only.
+COPY runner/src/library-save.mjs ./runner/src/
 # test/pwa.test.mjs reads this Dockerfile to assert its asset-stamp sed still
 # covers every module import. Build stage only, like the two files above.
 COPY Dockerfile ./
