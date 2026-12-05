@@ -180,7 +180,11 @@ final class ComposerModel: ObservableObject {
         dictation.start(.init(
             began: { [weak self] in self?.dictationListening(run: run) },
             text: { [weak self] transcript, start in self?.dictated(transcript, start: start, run: run) },
-            ended: { [weak self] problem in self?.dictationEnded(problem, run: run) }))
+            ended: { [weak self] problem in self?.dictationEnded(problem, run: run) },
+            note: { [weak self] line in
+                guard let self, run == self.dictationRun else { return }
+                self.flash(line, seconds: 3)
+            }))
     }
 
     /// Fixes where this dictation's words go: at the cursor, as of now.

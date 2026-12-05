@@ -207,28 +207,43 @@ struct DictationTranscript: Equatable {
  * What dictation does about a recognition attempt that has produced no words.
  * Pure, for tests; Dictation.swift asks it and carries out the answer.
  *
- * "Lights up, no words" (build 71) is an attempt that is alive and silent:
+ * "Lights up, no words" (build 71, and again build 91: "the icon changes
+ * colour, nothing else, no error") is an attempt that is alive and silent:
  *  - no audio reaches the request, or only digital silence does (a stale
  *    engine, or the web view taking the shared audio session back) — start a
  *    fresh engine, once;
+ *  - audio STOPS reaching it part-way (the engine stalled without posting a
+ *    configuration change; the session category was changed under it) —
+ *    `stalled`, checked on every tick for every attempt, words or not;
  *  - sound is heard but no words come (an on-device model that never answers)
  *    — retry once through Apple's server;
- *  - only quiet is heard — the person has not spoken yet; keep listening.
+ *  - only quiet is heard — the person has not spoken yet; keep listening, but
+ *    NOT for ever: after `quietTicks` the server is tried, then the reason is
+ *    shown. Build 91 waited here indefinitely whenever speech stayed under
+ *    `loudLevel`, which is exactly "lights up, nothing happens, no error".
  * Each remedy has a budget, so it can never loop; when one is spent the
  * failure is shown instead.
  */
 enum DictationWatchdog {
-    /// Seconds an attempt may go without a result before it is judged.
+    /// Seconds between judgements of an attempt.
     static let patience: Double = 4
     /// The level (0...1, Dictation.level) that counts as someone speaking.
-    static let loudLevel: CGFloat = 0.35
+    /// 0.25 is about -37 dBFS; build 91's 0.35 (-32 dBFS) missed quiet speech.
+    static let loudLevel: CGFloat = 0.25
     /// Loud buffers (~21 ms each) that count as "spoke": about half a second.
     static let loudEnough = 24
+    /// Ticks of quiet with no words before giving up on this attempt: before
+    /// any words in this dictation (about 8 s), and after some (a pause, ~32 s).
+    static let quietTicks = 2
+    static let quietTicksAfterWords = 8
 
-    enum Remedy: Hashable { case restartAudio, useServer, reroute }
+    enum Remedy: Hashable { case restartAudio, useServer, reroute, carryOn }
 
     struct Budget: Equatable {
-        private var left: [Remedy: Int] = [.restartAudio: 1, .useServer: 1, .reroute: 3]
+        /// carryOn: a new task after one ended on its own having placed words
+        /// (the ~1 minute server limit, a final result after a pause). Each is
+        /// backed by real words, so the cap is only a backstop.
+        private var left: [Remedy: Int] = [.restartAudio: 1, .useServer: 1, .reroute: 3, .carryOn: 100]
         init() {}
         func has(_ r: Remedy) -> Bool { (left[r] ?? 0) > 0 }
         /// Spends one; false when none was left.
@@ -241,31 +256,66 @@ enum DictationWatchdog {
 
     enum Verdict: Equatable { case wait, restartAudio, useServer, give(String) }
 
+    static let longPause = "Dictation stopped after a long pause."
+
     /// `buffers`: buffers that reached the request; `live`: those not pure
-    /// digital zero; `loud`: those at or above `loudLevel`.
-    static func verdict(buffers: Int, live: Int, loud: Int, onDevice: Bool, budget: Budget) -> Verdict {
+    /// digital zero; `loud`: those at or above `loudLevel`; `ticks`: judgements
+    /// of this attempt so far, this one included; `heardBefore`: an earlier
+    /// attempt of this dictation placed words.
+    static func verdict(buffers: Int, live: Int, loud: Int, onDevice: Bool, budget: Budget,
+                        ticks: Int = 1, heardBefore: Bool = false) -> Verdict {
         if buffers == 0 || live == 0 {
             if budget.has(.restartAudio) { return .restartAudio }
             return .give(buffers == 0 ? "no audio is reaching it from the microphone"
                                       : "the microphone is sending only silence")
         }
-        guard loud >= loudEnough else { return .wait }
+        guard loud >= loudEnough else {
+            if heardBefore {
+                return ticks >= quietTicksAfterWords ? .give(longPause) : .wait
+            }
+            guard ticks >= quietTicks else { return .wait }
+            if onDevice && budget.has(.useServer) { return .useServer }
+            return .give("it heard no speech. Is the right microphone in use? Try speaking closer")
+        }
         if onDevice && budget.has(.useServer) { return .useServer }
         return .give("it heard you but recognised no words")
+    }
+
+    /// Audio has stopped reaching the request since the last tick, the engine
+    /// has stopped, or someone changed the session category under it.
+    static func stalled(newBuffers: Int, engineRunning: Bool, sessionIntact: Bool) -> Bool {
+        newBuffers == 0 || !engineRunning || !sessionIntact
     }
 
     /// An attempt's task failed before any words: retry on the server?
     static func retryOnServer(onDevice: Bool, heardWords: Bool, userStopped: Bool, budget: Budget) -> Bool {
         onDevice && !heardWords && !userStopped && budget.has(.useServer)
     }
+
+    /// A task ended on its own (final result or error) while still dictating.
+    enum Ending: Equatable { case finish, carryOn, retryOnServer, fail }
+
+    static func ending(userStopped: Bool, heardWords: Bool, onDevice: Bool, budget: Budget) -> Ending {
+        if userStopped { return .finish }
+        if heardWords { return budget.has(.carryOn) ? .carryOn : .finish }
+        if retryOnServer(onDevice: onDevice, heardWords: heardWords, userStopped: userStopped, budget: budget) {
+            return .retryOnServer
+        }
+        return .fail
+    }
 }
 
 /// The one line the bar shows when dictation cannot work. Pure, for tests.
 enum DictationProblem {
     static let denied = "Dictation needs Microphone and Speech Recognition for Casa in Settings."
+    static let restricted = "Dictation is blocked on this phone (Screen Time or a profile restricts Speech Recognition)."
+    static let interrupted = "Dictation stopped: a call, Siri or another app took the microphone."
+    static let mediaReset = "Dictation stopped: the phone's audio system restarted. Tap the mic again."
 
+    /// Reasons that are already a whole sentence (they start "Dictation ")
+    /// are shown as they are; the rest follow "Dictation unavailable: ".
     static func line(_ reason: String) -> String {
-        reason == denied ? reason : "Dictation unavailable: \(reason)"
+        reason.hasPrefix("Dictation ") ? reason : "Dictation unavailable: \(reason)"
     }
 
     /// A recognition task's error, as a reason. kAFAssistantErrorDomain codes

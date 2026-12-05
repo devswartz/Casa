@@ -77,6 +77,8 @@ final class BookAudio: NSObject {
     /// What the person asked for. AVPlayer's own status says whether sound is
     /// coming out; this says whether it should be.
     private var wantPlay = false
+    /// Playing, or meant to be: dictation leaves the session active meanwhile.
+    var isPlaying: Bool { wantPlay }
     private var ended = false
     /// Seconds into `pendingItem` to seek to once it is ready to play.
     private var pendingWithin: Double?

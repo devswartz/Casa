@@ -4,6 +4,7 @@ import UIKit
 
 /*
  * The composer's mic button: Apple's Speech framework over the microphone.
+ * States, failure modes and the on-device test script: docs/ios-dictation.md.
  *
  * On-device recognition when this phone supports it for the language, the
  * server otherwise. The audio session is set up for recording only while
@@ -18,9 +19,12 @@ import UIKit
  * recognition task each. A new attempt replaces the old one when on-device
  * recognition fails or stays mute (then the server is used), when the audio
  * route changes under the engine (WKWebView shares this app's audio session),
- * or when no audio reaches the request at all. DictationWatchdog decides.
- * Nothing here fails silently: every failure ends in `ended(reason)`, which
- * the bar shows for a few seconds (DictationProblem.line), and an NSLog.
+ * when audio stops reaching the request, or when a task that placed words
+ * ends on its own (the ~1 minute server limit, a final result after a pause):
+ * dictation then carries on until the person taps stop. DictationWatchdog
+ * decides. Nothing here fails silently: every failure ends in
+ * `ended(reason)`, which the bar shows for a few seconds
+ * (DictationProblem.line), and every step is NSLogged with "[Dictation]".
  *
  * Results are the WHOLE transcript of the current attempt; `began` is called
  * at the start of each attempt so ComposerModel re-anchors its DictationInsert
@@ -40,8 +44,10 @@ final class Dictation: ObservableObject {
         /// The whole transcript of the current attempt so far, and when its first word began.
         var text: (String, TimeInterval?) -> Void
         /// Called exactly once per start(): nil when it simply stopped, else
-        /// the reason it could not work.
+        /// the reason it could not work or stopped by itself.
         var ended: (String?) -> Void
+        /// A passing note while it keeps working (switched to the server).
+        var note: (String) -> Void = { _ in }
     }
 
     /// Recording, or waiting on the permission alerts to start recording.
@@ -56,7 +62,15 @@ final class Dictation: ObservableObject {
         var buffers = 0
         var live = 0
         var loud = 0
+        var peak: CGFloat = 0
+        /// Buffers at the last watchdog tick, and ticks so far.
+        var lastBuffers = 0
+        var ticks = 0
+        /// Results with words in them. Empty partials do NOT count: build 91
+        /// set this on an empty result, which switched the watchdog off.
         var gotResult = false
+        var results = 0
+        var emptyResults = 0
         init(onDevice: Bool) { self.onDevice = onDevice }
     }
 
@@ -68,6 +82,10 @@ final class Dictation: ObservableObject {
     private var watch = DictationWatchdog.Budget()
     private var userStopped = false
     private var pending = false
+    /// Some attempt of this dictation placed words.
+    private var heardAny = false
+    /// Why it stopped when nobody tapped stop (an interruption); shown at the end.
+    private var stopNote: String?
     private var watchdog: DispatchWorkItem?
     private var observers: [NSObjectProtocol] = []
     private var previousCategory: (AVAudioSession.Category, AVAudioSession.Mode, AVAudioSession.CategoryOptions)?
@@ -87,6 +105,8 @@ final class Dictation: ObservableObject {
         return .unknown
     }
 
+    private static func log(_ s: String) { NSLog("%@", "[Dictation] \(s)") }
+
     /// Asks for both permissions if they have not been answered, then starts.
     /// (The permission alerts make the app resign active; ComposerModel's
     /// handler for that must not undo a start that is still pending.)
@@ -94,16 +114,28 @@ final class Dictation: ObservableObject {
     func start(_ handlers: Handlers) {
         dispatchPrecondition(condition: .onQueue(.main))
         guard !busy else { return }
+        // A tap soon after stop, while the last task was still delivering its
+        // final words: close that one first, or its late result would land
+        // under the new start's handlers and its finish would end the new
+        // start before it began (the second tap did nothing).
+        drainPrevious()
         pending = true
         self.handlers = handlers
+        Dictation.log("start: speech=\(SFSpeechRecognizer.authorizationStatus().rawValue) mic=\(AVAudioApplication.shared.recordPermission.rawValue)")
         SFSpeechRecognizer.requestAuthorization { status in
             guard status == .authorized else {
-                DispatchQueue.main.async { self.refused() }
+                Dictation.log("speech recognition permission: \(status.rawValue)")
+                DispatchQueue.main.async {
+                    self.refused(status == .restricted ? DictationProblem.restricted : DictationProblem.denied)
+                }
                 return
             }
             AVAudioApplication.requestRecordPermission { granted in
                 DispatchQueue.main.async {
-                    guard granted else { return self.refused() }
+                    guard granted else {
+                        Dictation.log("microphone permission refused")
+                        return self.refused(DictationProblem.denied)
+                    }
                     self.availability = .ready
                     self.begin()
                 }
@@ -111,11 +143,20 @@ final class Dictation: ObservableObject {
         }
     }
 
-    private func refused() {
+    private func refused(_ reason: String) {
         availability = .denied
         guard pending else { return }
         pending = false
-        end(DictationProblem.denied)
+        end(reason)
+    }
+
+    private func drainPrevious() {
+        guard attempt != nil || recognizer != nil else { return }
+        Dictation.log("closing the previous dictation's task early (tapped again while it finished)")
+        watchdog?.cancel()
+        tearDownAttempt(cancelTask: true)
+        recognizer = nil
+        end(nil)
     }
 
     private func begin() {
@@ -123,8 +164,9 @@ final class Dictation: ObservableObject {
         guard pending, !recording else { return }
         pending = false
         guard let recognizer = SFSpeechRecognizer() ?? SFSpeechRecognizer(locale: Locale(identifier: "en-US")) else {
-            return end("speech recognition does not support this language")
+            return end("speech recognition does not support this language (\(Locale.current.identifier))")
         }
+        Dictation.log("recogniser \(recognizer.locale.identifier): available=\(recognizer.isAvailable) onDevice=\(recognizer.supportsOnDeviceRecognition)")
         guard recognizer.isAvailable else {
             return end("speech recognition is not available right now (offline, or Siri & Dictation is off)")
         }
@@ -138,13 +180,21 @@ final class Dictation: ObservableObject {
                                     options: DictationAudio.options)
             try session.setActive(true)
         } catch {
+            Dictation.log("audio session failed: \(error)")
             releaseAudioSession()
             return end("the audio session would not start (\(error.localizedDescription))")
         }
+        guard session.isInputAvailable else {
+            releaseAudioSession()
+            return end("no microphone is available")
+        }
+        Dictation.log("session active: in=\(session.currentRoute.inputs.map { $0.portName }) out=\(session.currentRoute.outputs.map { $0.portName })")
         DictationAudio.micStarted()
         self.recognizer = recognizer
         watch = DictationWatchdog.Budget()
         userStopped = false
+        heardAny = false
+        stopNote = nil
         recording = true
         observe()
         startAttempt(onDevice: recognizer.supportsOnDeviceRecognition)
@@ -175,18 +225,20 @@ final class Dictation: ObservableObject {
                 a.buffers += 1
                 if rms > 0 { a.live += 1 }
                 if level >= DictationWatchdog.loudLevel { a.loud += 1 }
+                a.peak = max(a.peak, level)
                 self.level = level
             }
         }
         engine.prepare()
         do { try engine.start() } catch {
             input.removeTap(onBus: 0)
+            Dictation.log("engine start failed: \(error)")
             return failAndStop("the microphone would not start (\(error.localizedDescription))")
         }
         a.engine = engine
         attempt = a
         handlers.began()
-        NSLog("%@", "[Dictation] attempt started: \(onDevice ? "on-device" : "server"), \(Int(format.sampleRate)) Hz x\(format.channelCount)")
+        Dictation.log("attempt started: \(onDevice ? "on-device" : "server"), \(Int(format.sampleRate)) Hz x\(format.channelCount)")
         a.task = recognizer.recognitionTask(with: request) { [weak self, weak a] result, error in
             DispatchQueue.main.async {
                 guard let self, let a, self.attempt === a else { return }
@@ -198,41 +250,96 @@ final class Dictation: ObservableObject {
 
     private func handle(_ a: Attempt, result: SFSpeechRecognitionResult?, error: Error?) {
         if let result {
-            a.gotResult = true
-            handlers?.text(result.bestTranscription.formattedString,
-                           result.bestTranscription.segments.first?.timestamp)
-            if result.isFinal { return finish() }
+            let words = result.bestTranscription.formattedString
+            a.results += 1
+            if words.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                a.emptyResults += 1
+            } else {
+                if !a.gotResult { Dictation.log("first words after \(a.buffers) buffers") }
+                a.gotResult = true
+                heardAny = true
+                handlers?.text(words, result.bestTranscription.segments.first?.timestamp)
+            }
+            if result.isFinal {
+                Dictation.log("final result (words=\(a.gotResult), userStopped=\(userStopped))")
+                return taskEnded(a, reason: "it stopped without recognising any words")
+            }
         }
         guard let error else { return }
         let ns = error as NSError
-        NSLog("%@", "[Dictation] task error \(ns.domain) \(ns.code): \(ns.localizedDescription) (onDevice=\(a.onDevice), gotResult=\(a.gotResult), buffers=\(a.buffers), userStopped=\(userStopped))")
-        if userStopped || a.gotResult { return finish() }
-        if DictationWatchdog.retryOnServer(onDevice: a.onDevice, heardWords: a.gotResult,
-                                           userStopped: userStopped, budget: watch), watch.take(.useServer) {
-            NSLog("[Dictation] on-device failed before any words; retrying with server recognition")
-            return startAttempt(onDevice: false)
+        Dictation.log("task error \(ns.domain) \(ns.code): \(ns.localizedDescription) (onDevice=\(a.onDevice), gotResult=\(a.gotResult), results=\(a.results)/\(a.emptyResults) empty, buffers=\(a.buffers), userStopped=\(userStopped))")
+        taskEnded(a, reason: DictationProblem.reason(domain: ns.domain, code: ns.code, description: ns.localizedDescription))
+    }
+
+    /// The task is over. After a tap on stop that is the end; otherwise keep
+    /// dictating (a new task) if it placed words, else retry or say why.
+    private func taskEnded(_ a: Attempt, reason: String) {
+        switch DictationWatchdog.ending(userStopped: userStopped, heardWords: a.gotResult,
+                                        onDevice: a.onDevice, budget: watch) {
+        case .finish:
+            finish()
+        case .carryOn:
+            _ = watch.take(.carryOn)
+            Dictation.log("task ended on its own after words; carrying on with a new one")
+            startAttempt(onDevice: a.onDevice)
+        case .retryOnServer:
+            _ = watch.take(.useServer)
+            Dictation.log("on-device failed before any words; retrying with server recognition")
+            handlers?.note("Trying Apple's speech service…")
+            startAttempt(onDevice: false)
+        case .fail:
+            failAndStop(heardAny && reason == "no speech detected" ? DictationWatchdog.longPause : reason)
         }
-        failAndStop(DictationProblem.reason(domain: ns.domain, code: ns.code, description: ns.localizedDescription))
     }
 
     // MARK: the watchdog
 
+    /// Judges the attempt every `patience` seconds for as long as it lives.
     private func armWatchdog(for a: Attempt) {
         watchdog?.cancel()
         let item = DispatchWorkItem { [weak self, weak a] in
-            guard let self, let a, self.attempt === a, self.recording, !a.gotResult else { return }
-            let v = DictationWatchdog.verdict(buffers: a.buffers, live: a.live, loud: a.loud,
-                                              onDevice: a.onDevice, budget: self.watch)
-            NSLog("%@", "[Dictation] no words after \(DictationWatchdog.patience)s: buffers=\(a.buffers) live=\(a.live) loud=\(a.loud) onDevice=\(a.onDevice) -> \(v)")
-            switch v {
-            case .wait: self.armWatchdog(for: a)
-            case .restartAudio: _ = self.watch.take(.restartAudio); self.startAttempt(onDevice: a.onDevice)
-            case .useServer: _ = self.watch.take(.useServer); self.startAttempt(onDevice: false)
-            case .give(let reason): self.failAndStop(reason)
-            }
+            guard let self, let a, self.attempt === a, self.recording else { return }
+            self.tick(a)
         }
         watchdog = item
         DispatchQueue.main.asyncAfter(deadline: .now() + DictationWatchdog.patience, execute: item)
+    }
+
+    private func tick(_ a: Attempt) {
+        a.ticks += 1
+        let fresh = a.buffers - a.lastBuffers
+        a.lastBuffers = a.buffers
+        let running = a.engine?.isRunning ?? false
+        let session = AVAudioSession.sharedInstance()
+        let intact = session.category == DictationAudio.category
+        // Audio that stopped arriving is checked first, words or not: build 91
+        // only judged attempts with no words and never noticed a stall.
+        if a.buffers > 0, DictationWatchdog.stalled(newBuffers: fresh, engineRunning: running, sessionIntact: intact) {
+            Dictation.log("audio stalled: new=\(fresh) running=\(running) category=\(session.category.rawValue)")
+            guard watch.take(.reroute) else { return failAndStop("the microphone stopped sending audio") }
+            if !intact {
+                do {
+                    try session.setCategory(DictationAudio.category, mode: DictationAudio.mode, options: DictationAudio.options)
+                    try session.setActive(true)
+                } catch {
+                    return failAndStop("another part of the app took the audio session (\(error.localizedDescription))")
+                }
+            }
+            return startAttempt(onDevice: a.onDevice)
+        }
+        if a.gotResult { return armWatchdog(for: a) }
+        let v = DictationWatchdog.verdict(buffers: a.buffers, live: a.live, loud: a.loud, onDevice: a.onDevice,
+                                          budget: watch, ticks: a.ticks, heardBefore: heardAny)
+        Dictation.log("no words after \(Int(Double(a.ticks) * DictationWatchdog.patience))s: buffers=\(a.buffers) live=\(a.live) loud=\(a.loud) peak=\(Int(a.peak * 100))% results=\(a.results)/\(a.emptyResults) empty onDevice=\(a.onDevice) -> \(v)")
+        switch v {
+        case .wait: armWatchdog(for: a)
+        case .restartAudio: _ = watch.take(.restartAudio); startAttempt(onDevice: a.onDevice)
+        case .useServer:
+            _ = watch.take(.useServer)
+            handlers?.note("Trying Apple's speech service…")
+            startAttempt(onDevice: false)
+        case .give(let reason): failAndStop(reason)
+        }
     }
 
     /// The route changed (headphones, a call, the web view's own audio): the
@@ -244,15 +351,21 @@ final class Dictation: ObservableObject {
             nc.addObserver(forName: .AVAudioEngineConfigurationChange, object: nil, queue: .main) { [weak self] note in
                 guard let self, self.recording, let a = self.attempt, note.object as? AVAudioEngine === a.engine else { return }
                 guard self.watch.take(.reroute) else { return self.failAndStop("the audio route kept changing") }
-                NSLog("[Dictation] engine configuration changed; restarting the audio")
+                Dictation.log("engine configuration changed; restarting the audio")
                 self.startAttempt(onDevice: a.onDevice)
             },
             nc.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
                 guard let self, self.recording,
                       (note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt) == AVAudioSession.InterruptionType.began.rawValue
                 else { return }
-                NSLog("[Dictation] audio session interrupted")
+                Dictation.log("audio session interrupted")
+                self.stopNote = DictationProblem.interrupted
                 self.stop()
+            },
+            nc.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main) { [weak self] _ in
+                guard let self, self.recording else { return }
+                Dictation.log("media services were reset")
+                self.failAndStop(DictationProblem.mediaReset)
             },
         ]
     }
@@ -280,6 +393,7 @@ final class Dictation: ObservableObject {
             // A task that never answers is not left running for ever.
             DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self, weak a] in
                 guard let self, let a, self.attempt === a else { return }
+                Dictation.log("no final result 5 s after stop; closing")
                 self.finish()
             }
         }
@@ -292,12 +406,13 @@ final class Dictation: ObservableObject {
         watchdog?.cancel()
         tearDownAttempt(cancelTask: problem != nil)
         recognizer = nil
-        end(problem)
+        end(problem ?? stopNote)
     }
 
     /// Tell the model, once.
     private func end(_ problem: String?) {
-        if let problem { NSLog("[Dictation] unavailable: %@", problem) }
+        if let problem { Dictation.log("ended: \(problem)") }
+        stopNote = nil
         let h = handlers
         handlers = nil
         h?.ended(problem)
@@ -322,10 +437,19 @@ final class Dictation: ObservableObject {
     private func releaseAudioSession() {
         DictationAudio.micStopped()
         let session = AVAudioSession.sharedInstance()
-        // No notifyOthersOnDeactivation: see DictationAudio.
-        try? session.setActive(false, options: DictationAudio.deactivation)
+        // Deactivating a session that is playing stops that playback: leave it
+        // active while Casa's own audiobook is playing (ducking ends when the
+        // category goes back below).
+        if !(BookAudio.instance?.isPlaying ?? false) {
+            // No notifyOthersOnDeactivation: see DictationAudio.
+            do { try session.setActive(false, options: DictationAudio.deactivation) } catch {
+                Dictation.log("session deactivation: \(error.localizedDescription)")
+            }
+        }
         if let prev = previousCategory {
-            try? session.setCategory(prev.0, mode: prev.1, options: prev.2)
+            do { try session.setCategory(prev.0, mode: prev.1, options: prev.2) } catch {
+                Dictation.log("restoring the audio category: \(error.localizedDescription)")
+            }
         }
         previousCategory = nil
     }
