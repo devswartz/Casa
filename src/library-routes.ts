@@ -103,6 +103,10 @@ export function sharePageHtml(o: { token: string; title: string; rev: Rev; v: st
 <script type="module" src="/assets/library-share.js?v=${esc(o.v)}"></script>
 </body></html>`;
 }
+const DEAD_PAGE = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow"><title>Link not valid</title></head>
+<body style="margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0d1016;color:#d4d8df;font:17px/1.5 system-ui,-apple-system,sans-serif;text-align:center;padding:24px;box-sizing:border-box">
+<p>This link is not valid.<br>It may have expired or been revoked.</p></body></html>`;
 const PAGE_CSP = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; connect-src 'self'; frame-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 export function registerLibraryRoutes(app: FastifyInstance, d: LibraryRouteDeps): void {
@@ -180,7 +184,8 @@ export function registerLibraryRoutes(app: FastifyInstance, d: LibraryRouteDeps)
       const open = lib.openShare((req.params as { token: string }).token, count);
       if (!open) {
         if (!misses(ip)) return reply.code(429).header('retry-after', '600').type('text/plain; charset=utf-8').send('Too many requests.');
-        return reply.code(404).header('cache-control', 'no-store').type('text/plain; charset=utf-8').send('This link is not valid. It may have expired or been revoked.');
+        return reply.code(404).header('cache-control', 'no-store').header('content-security-policy', "default-src 'none'; style-src 'unsafe-inline'")
+          .type('text/html; charset=utf-8').send(DEAD_PAGE);
       }
       return fn(open, req, reply);
     };

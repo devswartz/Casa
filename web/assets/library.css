@@ -41,7 +41,7 @@
 .libshare-box p{margin:2px 0 10px}
 .libshare-box select{font:inherit;font-size:15px;color:var(--ink);background:#1b2029;border:1px solid var(--rule);border-radius:10px;padding:8px 10px;min-height:40px}
 .liblink{font:13px/1.4 ui-monospace,Menlo,monospace;overflow-wrap:anywhere;background:rgba(0,0,0,.35);padding:8px 10px;border-radius:9px;color:var(--ink)}
-.libsharerow .librow2{margin-top:8px}
+.docsui .libsharerow .librow2{display:flex;margin-top:8px}
 .libdanger{margin:22px 6px 0;font-size:13px;color:var(--mute)}
 .libdanger button{font:inherit;color:var(--warn);background:none;border:0;padding:4px 0;text-decoration:underline;text-underline-offset:2px}
 /* ---- the open share page: no app shell around it */

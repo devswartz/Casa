@@ -150,8 +150,11 @@ function model(host, o, fail) {
     const sphere = box.getBoundingSphere(new T.Sphere());
     const r0 = sphere.radius || 1;
     const home = () => {
+      // Far enough that the bounding sphere fits the NARROWER of the two fields of view (a phone is portrait).
+      const v = (camera.fov * Math.PI) / 360; const h = Math.atan(Math.tan(v) * camera.aspect);
+      const dist = (r0 / Math.sin(Math.min(v, h))) * 1.08;
       const dir = zUp ? new T.Vector3(1, -1.2, 0.8) : new T.Vector3(1, 0.8, 1.2);
-      camera.position.copy(sphere.center).add(dir.normalize().multiplyScalar(r0 * 2.6));
+      camera.position.copy(sphere.center).add(dir.normalize().multiplyScalar(dist));
       camera.near = r0 / 100; camera.far = r0 * 100; camera.updateProjectionMatrix();
       controls.target.copy(sphere.center); controls.update();
     };
@@ -168,7 +171,7 @@ function model(host, o, fail) {
     const size = () => { const w = wrap.clientWidth || 320; const h = wrap.clientHeight || 320; renderer.setSize(w, h, false); camera.aspect = w / h; camera.updateProjectionMatrix(); render(); };
     const ro = new ResizeObserver(size); ro.observe(wrap);
     bar.querySelector('[data-home]').addEventListener('click', () => { home(); render(); });
-    home(); size();
+    size(); home(); render();
     cleanup = () => { ro.disconnect(); controls.dispose(); renderer.dispose(); renderer.forceContextLoss?.(); };
   })().catch((e) => { if (alive) fail(`The 3D view could not be shown: ${e?.message || e}.`); });
   return { destroy() { alive = false; cleanup(); } };

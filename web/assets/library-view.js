@@ -131,7 +131,10 @@ export function createLibrary({ host, api, apiJson, go }) {
           const j = await r.json().catch(() => ({}));
           if (!r.ok) throw new Error(j.reason || `the server answered ${r.status}`);
           S.item.shares.unshift(j);
-          root.querySelector('[data-newlink]').innerHTML = `<p class="liblink">${esc(j.url)}</p><span class="librow2"><button type="button" class="libbtn" data-sendlink="${esc(j.url)}">Share…</button><button type="button" class="libbtn" data-copylink="${esc(j.url)}">Copy</button></span>`;
+          // Repaint so the new link is in the Links list too, keeping the panel open with the link in it.
+          S.viewer?.destroy(); showItem({ id: S.item.id, rev: S.rev.id }, true);
+          const panel = el().querySelector('[data-sharepanel]'); panel.hidden = false; el().querySelector('[data-exp]').value = days;
+          el().querySelector('[data-newlink]').innerHTML = `<p class="liblink">${esc(j.url)}</p><span class="librow2"><button type="button" class="libbtn" data-sendlink="${esc(j.url)}">Share…</button><button type="button" class="libbtn" data-copylink="${esc(j.url)}">Copy</button></span>`;
         } catch (e) { toast(`Could not make a link: ${e.message || e}`); }
         return;
       }
