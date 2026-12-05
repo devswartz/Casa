@@ -16,7 +16,7 @@ import { Chat } from './chat.js';
 import { People, loadPeople } from './people.js';
 import { HaMqttPublisher, haMqttConfigFromEnv, stableClientId } from './ha-mqtt.js';
 import { CRED_PREFIX, DeviceCreds, denyScoped, deviceMayReach, devicePrincipal } from './devicecreds.js';
-import { serveStatic } from './static.js';
+import { assetVersion, serveStatic } from './static.js';
 import { MapNudge, fanOut } from './nudge.js';
 import { PlaceAlerts, alertConfig } from './place-alerts.js';
 import { HaNotify, NOTIFY_PATH } from './ha-notify.js';
@@ -24,6 +24,8 @@ import { Maint, type MaintMode, parseEventTokens } from './maint.js';
 import { EVENTS_PATH, registerMaintRoutes } from './maint-routes.js';
 import { Docs, parseRoots } from './docs.js';
 import { registerDocsRoutes } from './docs-routes.js';
+import { Library } from './library.js';
+import { registerLibraryRoutes } from './library-routes.js';
 import { parseRecipients } from './maint-kinds.js';
 import { registerPlaceAlertRoutes } from './place-alerts-routes.js';
 import { Messages } from './messages.js';
@@ -843,7 +845,7 @@ const maintSurface = () => (policy.surfaces as Record<string, unknown>)['mainten
 /* `obd` is declared further down (with its sockets); read at request time. */
 const obdEnabled = (): boolean => obd !== null;
 const labLinks = (role: string) => [
-  ...(canSurface(policy, role, maintSurface()).allow ? [{ key: 'maintenance', label: 'Maintenance' }, { key: 'docs', label: 'Docs' }] : []),
+  ...(canSurface(policy, role, maintSurface()).allow ? [{ key: 'maintenance', label: 'Maintenance' }, { key: 'docs', label: 'Docs' }, { key: 'library', label: 'Library' }] : []),
   // OBD bridge: admin only, and only when the bridge is enabled (CASA_OBD_SHIM_TOKEN).
   ...(obdEnabled() && role === 'admin' ? [{ key: 'obd', label: 'OBD' }] : []),
 ];
@@ -869,6 +871,16 @@ for (const prob of docsRoots.problems) app.log.error(prob);
 registerDocsRoutes(app, {
   docs: new Docs({ repoDir: process.env.CASA_DOCS_DIR ?? '/app/docs', dataDir: env.dataDir, extra: docsRoots.roots }),
   audit, publicBase: env.publicBase,
+  canView: (req) => {
+    const p = (req as any).principal as Principal | undefined;
+    return !!p && canSurface(policy, p.role, maintSurface()).allow;
+  },
+});
+/* The Library (src/library.ts, docs/library.md): admin-only like Docs, plus the
+   open share links at /s/<token> (outside /api/, so no session; see library-routes.ts). */
+registerLibraryRoutes(app, {
+  library: new Library({ dataDir: env.dataDir }),
+  audit, publicBase: env.publicBase, assetVersion: () => assetVersion(env.webRoot),
   canView: (req) => {
     const p = (req as any).principal as Principal | undefined;
     return !!p && canSurface(policy, p.role, maintSurface()).allow;

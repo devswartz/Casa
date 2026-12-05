@@ -42,7 +42,8 @@ const OFFLINE = '/offline.html';
    signed-URL rule. */
 const SIGNED = ['sig', 't', 'exp', 'access_token', 'token'];
 /* Paths the worker must never answer for, by prefix. */
-const NEVER = ['/api/', '/auth/', '/.well-known/', '/healthz', '/sw.js'];
+/* `/s/` is the Library's open share links (capabilities, revocable): never cached, never the offline page. */
+const NEVER = ['/api/', '/auth/', '/.well-known/', '/healthz', '/sw.js', '/s/'];
 
 /**
  * The whole caching policy. Returns one of:

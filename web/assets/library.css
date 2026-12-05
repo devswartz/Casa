@@ -1,0 +1,54 @@
+/* Lab → Library (web/assets/library-view.js) and the open share page
+   (/s/<token>, web/assets/library-share.js). The app page reuses the Docs
+   reader's list styles (docs.css: .dbar .dlist .drow …); this file adds the
+   Library's own pieces, and the whole look of the standalone share page. */
+#view-library{--paper:rgba(11,14,20,.9);--rule:rgba(255,255,255,.12);--accent:hsl(196 90% 64%);padding:0 0 24px;max-width:860px;margin:0 auto}
+.libchips{display:flex;gap:6px;overflow-x:auto;padding:8px calc(12px + env(safe-area-inset-right)) 2px calc(12px + env(safe-area-inset-left));-webkit-overflow-scrolling:touch;scrollbar-width:none}
+.libchip{flex:none;font:inherit;font-size:13.5px;color:var(--ink-2);background:rgba(255,255,255,.08);border:1px solid var(--rule);border-radius:999px;padding:6px 12px;min-height:34px}
+.libchip i{font-style:normal;opacity:.6;margin-left:2px}
+.libchip.on{background:hsl(196 90% 64%/.22);border-color:hsl(196 90% 64%/.6);color:var(--ink)}
+.librow{position:relative;padding-right:74px!important}
+.libtype{position:absolute;right:12px;top:12px;font-size:11px;font-weight:650;letter-spacing:.04em;text-transform:uppercase;padding:3px 7px;border-radius:7px;background:rgba(255,255,255,.1);color:var(--ink-2)}
+.libtype.t-cad{background:hsl(266 70% 60%/.28)}.libtype.t-drawing{background:hsl(160 60% 45%/.28)}.libtype.t-image{background:hsl(30 85% 55%/.28)}.libtype.t-pdf{background:hsl(0 70% 55%/.28)}
+.libtags em{font-style:normal;font-size:12.5px;color:var(--accent)}
+.libitem{padding:0 calc(10px + env(safe-area-inset-right)) 0 calc(10px + env(safe-area-inset-left))}
+.libitem .dmeta{margin:12px 6px 0}
+.libitem h3{margin:18px 4px 6px}
+.libitem .dlist{margin:0}
+.libitem .drow.on{background:rgba(255,255,255,.07)}
+.libnotes{margin:10px 6px;font-size:15.5px;line-height:1.5;color:var(--ink);white-space:pre-wrap;overflow-wrap:anywhere}
+.libitem .libtags{margin:6px}
+.libold{margin:10px 6px;font-size:13.5px;color:var(--warn)}.libold a{color:var(--accent)}
+.libview{margin:10px 0;border-radius:14px;overflow:hidden;background:#1b1f27;border:1px solid var(--rule)}
+.libview .libnote,.libview .liberr{margin:14px}
+.libnote{font-size:13.5px;color:var(--mute)}.libnote a{color:var(--accent)}
+.liberr{padding:10px 12px;border-radius:11px;background:rgba(255,120,100,.12);color:var(--warn);font-size:14.5px}
+.libimg{display:block;max-width:100%;max-height:75vh;margin:0 auto;background:#fff}
+.libpdf{display:block;width:100%;height:72vh;border:0;background:#fff}
+.libpz{position:relative;height:62vh;overflow:hidden;touch-action:none;background:#fff;cursor:grab}
+.libpz img{position:absolute;left:0;top:0;width:100%;height:100%;object-fit:contain;transform-origin:0 0;user-select:none;-webkit-user-select:none;pointer-events:none}
+.lib3d{position:relative;height:62vh;min-height:280px;touch-action:none}
+.lib3d canvas{display:block;width:100%;height:100%}
+.lib3d .libnote{position:absolute;left:0;right:0;top:40%;text-align:center}
+.lib3dbar{position:absolute;left:8px;right:8px;bottom:8px;display:flex;align-items:center;gap:8px;pointer-events:none}
+.lib3dbar button{pointer-events:auto;font:inherit;font-size:13px;color:var(--ink);background:rgba(8,10,15,.75);border:1px solid var(--rule);border-radius:9px;padding:6px 10px}
+.lib3dbar span{margin-left:auto;font-size:12px;color:var(--mute);background:rgba(8,10,15,.6);padding:3px 7px;border-radius:7px}
+.libacts,.librow2{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.libacts{margin:4px 2px 0}
+.libbtn{display:inline-flex;align-items:center;justify-content:center;font:inherit;font-size:14.5px;font-weight:600;color:var(--ink);text-decoration:none;
+  background:rgba(255,255,255,.1);border:1px solid var(--rule);border-radius:11px;padding:9px 16px;min-height:40px}
+.libshare-box{margin:10px 2px;padding:10px 12px;border-radius:12px;background:var(--paper);border:1px solid var(--rule);font-size:14px;color:var(--ink-2)}
+.libshare-box p{margin:2px 0 10px}
+.libshare-box select{font:inherit;font-size:15px;color:var(--ink);background:#1b2029;border:1px solid var(--rule);border-radius:10px;padding:8px 10px;min-height:40px}
+.liblink{font:13px/1.4 ui-monospace,Menlo,monospace;overflow-wrap:anywhere;background:rgba(0,0,0,.35);padding:8px 10px;border-radius:9px;color:var(--ink)}
+.libsharerow .librow2{margin-top:8px}
+.libdanger{margin:22px 6px 0;font-size:13px;color:var(--mute)}
+.libdanger button{font:inherit;color:var(--warn);background:none;border:0;padding:4px 0;text-decoration:underline;text-underline-offset:2px}
+/* ---- the open share page: no app shell around it */
+body.libshare{--ink:#f6f7f9;--ink-2:#d4d8df;--mute:#a8aeb8;--warn:#ff8a74;--accent:hsl(196 90% 64%);--rule:rgba(255,255,255,.12);
+  margin:0;min-height:100vh;background:#0d1016;color:var(--ink);font:16px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif;-webkit-text-size-adjust:100%}
+body.libshare main{max-width:980px;margin:0 auto;padding:calc(env(safe-area-inset-top) + 12px) calc(12px + env(safe-area-inset-right)) calc(env(safe-area-inset-bottom) + 20px) calc(12px + env(safe-area-inset-left))}
+body.libshare header{display:flex;flex-wrap:wrap;align-items:center;gap:8px 10px;margin:4px 2px 10px}
+body.libshare h1{flex:1 1 100%;margin:0;font-size:20px;font-weight:650;letter-spacing:-.01em;overflow-wrap:anywhere}
+body.libshare header p{flex:1;margin:0;font-size:13.5px;color:var(--mute);overflow-wrap:anywhere}
+body.libshare .lib3d,body.libshare .libpz{height:72vh}

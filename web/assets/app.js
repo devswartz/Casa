@@ -1678,8 +1678,10 @@ const mountWrapped = lazyMount(() => import('./wrapped-view.js?v=56').then((m) =
 // case-sensitive, so these routes are the one place the hash is not lower-cased.
 const DOCS = lazyView(() => import('./docs-view.js?v=56').then((m) => m.createDocs({ host: () => $('view-docs'), apiJson, go: (route) => { location.hash = route; } })), () => $('view-docs'));
 const routeKey = (h) => (/^docs(\/|$)/i.test(h) ? h : h.toLowerCase());
-const TV = lazyView(() => import('./tv-view.js?v=56').then((m) => m.createTv({ host: () => $('view-tv'), api, go: (route) => { location.hash = route; } })), () => $('view-tv'));
-const HISTORY = lazyView(() => import('./history-view.js?v=56').then((m) => m.createHistory({ host: () => $('view-history'), api, apiJson, go: (route) => { location.hash = route; } })), () => $('view-history'));
+// Lab → Library (docs/library.md): #library and #library/<id>[/<rev>]; ids are lower-case hex.
+const LIBRARY = lazyView(() => import('./library-view.js?v=55').then((m) => m.createLibrary({ host: () => $('view-library'), api, apiJson, go: (route) => { location.hash = route; } })), () => $('view-library'));
+const TV = lazyView(() => import('./tv-view.js?v=55').then((m) => m.createTv({ host: () => $('view-tv'), api, go: (route) => { location.hash = route; } })), () => $('view-tv'));
+const HISTORY = lazyView(() => import('./history-view.js?v=55').then((m) => m.createHistory({ host: () => $('view-history'), api, apiJson, go: (route) => { location.hash = route; } })), () => $('view-history'));
 
 /* ---------------------------------------------------------------- claude */
 /*
@@ -3692,7 +3694,7 @@ function renderTabs() {
     // runners, which is every instance but the house's own.
     || (k === 'claude' && allowed.has('claude') && CL.available === true));
   $('tabs').innerHTML = show.map(([k, label, ic]) =>
-    `<button class="${k === S.view || (k === 'lab' && S.view === 'docs') || (k === 'apps' && UNDER_MORE.has(S.view)) || (k === 'media' && UNDER_MEDIA.has(S.view)) ? 'sel' : ''}" data-view="${k}" type="button">${svg(ic)}<span>${label}</span>${k === 'claude' ? tabBadgeHtml(needsCount(CL.ov)) : ''}</button>`).join('');
+    `<button class="${k === S.view || (k === 'lab' && (S.view === 'docs' || S.view === 'library')) || (k === 'apps' && UNDER_MORE.has(S.view)) || (k === 'media' && UNDER_MEDIA.has(S.view)) ? 'sel' : ''}" data-view="${k}" type="button">${svg(ic)}<span>${label}</span>${k === 'claude' ? tabBadgeHtml(needsCount(CL.ov)) : ''}</button>`).join('');
   $('tabs').onclick = (ev) => {
     const b = ev.target.closest('[data-view]');
     if (b) show_(b.dataset.view);   // always the tab's root, never its last detail
@@ -3736,6 +3738,7 @@ function show_(route, push = true) {
   else if (panel === 'wrapped') mountWrapped($('view-wrapped'), { api, go: (r) => show_(r), back: () => show_('map/fun'), route: () => S.route, current: () => String(S.route).startsWith('map/wrapped') });
   else if (panel === 'history') HISTORY.show(route);
   else if (panel === 'docs') DOCS.show(route);
+  else if (panel === 'library') LIBRARY.show(route);
   else if (view === 'map') MAP.show(sub || null, route);
   else if (view === 'claude') renderClaude(route);
   if (view !== 'claude') { closeSheets(); document.body.classList.remove('csess'); if (CL.follow) { CL.follow.stop(); CL.follow = null; } if (CL.sid || CL.route) { CL.sid = null; CL.route = null; claudeFocus(); } nativeComposerSync(); }
@@ -3748,6 +3751,7 @@ function show_(route, push = true) {
   if (view !== 'tv') TV.hide();
   if (panel !== 'history') HISTORY.hide();
   if (panel !== 'docs') DOCS.hide();
+  if (panel !== 'library') LIBRARY.hide();
 }
 
 /**

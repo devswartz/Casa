@@ -1,0 +1,96 @@
+#!/bin/bash
+# casa-save <file> --project NAME [--title "Title"] [--note "why"] [--tag t]... [--replaces ID] [--by WHO] [--share [DAYS]]
+#
+# Save a file into casa's Library for Devon (docs/library.md): drawings, STEP/
+# STL/CAD, images, PDFs, office documents. Up to 200 MB. Saving the same
+# --project and --title again stacks a new revision under the item; --replaces
+# ID does the same for a named item (the id is in its link). --share also makes
+# an open link (no sign-in) to the new revision: DAYS = 1, 7 or 30, or none
+# for no expiry. Prints the item's casa link (and the share link).
+#
+#   scripts/casa-save bracket.step --project "Garage shelf" --title "Wall bracket" --note "v2: 4 mm wall" --tag 3dprint
+#
+# The file streams over ssh to CT117 and is POSTed to casa's local port with
+# Devon's unattended admin sign-in, the same sign-in casa-api.sh uses (no new
+# credential); the bytes never pass through a command line. Override the
+# transport with CASA_SAVE_UPLOAD=/path/to/script taking `PATH_WITH_QUERY FILE`
+# and printing the JSON reply (tests do). Non-zero exit and the server's reason
+# on failure, never a made-up link.
+set -u
+API=${CASA_API:-/home/agent/casa-work-jobs/casa-api.sh}
+file=""; project=""; title=""; note=""; replaces=""; by="${CASA_SAVE_BY:-}"; share=""; tags=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --project) project=${2:-}; shift 2 ;;
+    --title) title=${2:-}; shift 2 ;;
+    --note) note=${2:-}; shift 2 ;;
+    --tag) tags+=("${2:-}"); shift 2 ;;
+    --replaces) replaces=${2:-}; shift 2 ;;
+    --by|--source) by=${2:-}; shift 2 ;;
+    --share) if [[ "${2:-}" =~ ^(1|7|30)$ ]]; then share=$2; shift 2; else share=never; shift; fi ;;
+    -h|--help) sed -n '2,19p' "$0"; exit 0 ;;
+    -*) echo "casa-save: unknown option: $1" >&2; exit 2 ;;
+    *) if [ -z "$file" ]; then file=$1; shift; else echo "casa-save: unexpected argument: $1" >&2; exit 2; fi ;;
+  esac
+done
+[ -n "$file" ] && [ -n "$project" ] || { echo "usage: casa-save <file> --project NAME [--title T] [--note N] [--tag t]... [--replaces ID] [--share [DAYS]]" >&2; exit 2; }
+[ -f "$file" ] || { echo "casa-save: no such file: $file" >&2; exit 2; }
+size=$(stat -c %s "$file")
+[ "$size" -gt 0 ] || { echo "casa-save: $file is empty" >&2; exit 2; }
+[ "$size" -le $((200 * 1024 * 1024)) ] || { echo "casa-save: $file is larger than 200 MB" >&2; exit 2; }
+[ -n "$by" ] || by="${CASA_SESSION_NAME:-$(hostname)}"
+
+pathq=$(python3 -I - "$(basename "$file")" "$project" "$title" "$note" "$replaces" "$by" "${tags[@]+"${tags[@]}"}" <<'PY'
+import sys, urllib.parse
+filename, project, title, note, replaces, by, *tags = sys.argv[1:]
+q = [("filename", filename), ("project", project), ("saved_by", by)]
+q += [(k, v) for k, v in (("title", title), ("note", note), ("replaces", replaces)) if v]
+q += [("tags", t) for t in tags if t]
+print("/api/v1/library?" + urllib.parse.urlencode(q, quote_via=urllib.parse.quote, safe=""))
+PY
+) || exit 1
+
+upload() {   # PATH FILE -> JSON reply on stdout
+  if [ -n "${CASA_SAVE_UPLOAD:-}" ]; then "$CASA_SAVE_UPLOAD" "$1" "$2"; return; fi
+  local K=""
+  getkey() {   # same vault item and lock as casa-api.sh
+    set -a; . /home/agent/.vw_credentials; set +a
+    export BW_SESSION=$(bw unlock --passwordenv VAULTWARDEN_PASSWORD --raw 2>/dev/null)
+    bw list items --search "Pocket ID admin API key" 2>/dev/null | python3 -c 'import sys,json;d=[i for i in json.load(sys.stdin) if "casa IdP" in i["name"]];print(d[0]["login"]["password"] if d else "")' 2>/dev/null
+    bw lock >/dev/null 2>&1; unset BW_SESSION VAULTWARDEN_PASSWORD
+  }
+  for try in 1 2 3; do
+    K=$(flock /home/agent/casa-work-jobs/.bw.lock bash -c "$(declare -f getkey); getkey")
+    [ -n "$K" ] && break; sleep 3
+  done
+  [ -n "$K" ] || { echo '{"error":"no_key","reason":"could not read the sign-in key from the vault"}'; return 1; }
+  # First line of stdin is the key (read by `read`, byte by byte), the rest is the file, streamed to curl.
+  { printf '%s\n' "$K"; cat "$2"; } | ssh -o BatchMode=yes root@192.168.12.151 "IFS= read -r PID_KEY; export PID_KEY; cd /opt/casa && bash scripts/cookie_login.sh </dev/null >/dev/null 2>&1 || { echo '{\"error\":\"login_failed\"}'; exit 1; }
+SID=\$(awk '/casa_sid/{print \$7}' /tmp/casa_jar.txt); rm -f /tmp/casa_jar.txt
+curl -s -X POST -T - -H \"Cookie: casa_sid=\$SID\" -H 'X-Casa: 1' -H 'Content-Type: application/octet-stream' 'http://127.0.0.1:3200$1'"
+}
+
+reply=$(upload "$pathq" "$file") || { echo "casa-save: upload failed: ${reply:-no reply}" >&2; exit 1; }
+out=$(python3 -I -c '
+import json, sys
+try: r = json.loads(sys.argv[1])
+except Exception: sys.exit("casa-save: unreadable reply: " + sys.argv[1][:300])
+if "link" not in r: sys.exit("casa-save: refused: " + json.dumps(r))
+rev = r["rev"]; d = rev.get("derived") or {}
+print(r["item"]["id"]); print(rev["id"]); print(r["link"])
+msg = "saved as revision %d of %s" % (rev["n"], json.dumps(r["item"]["title"]))
+if d.get("status") == "failed": msg += "; the PREVIEW FAILED: " + d.get("error", "")
+print(msg)' "$reply") || exit 1
+{ read -r item; read -r rev; read -r link; read -r msg; } <<<"$out"
+echo "$link"
+echo "casa-save: $msg" >&2
+if [ -n "$share" ]; then
+  body='{"rev":"'"$rev"'"'$([ "$share" != never ] && echo ',"days":'"$share")'}'
+  sreply=$("$API" POST "/api/v1/library/$item/share" "$body") || { echo "casa-save: saved, but the share link failed: $sreply" >&2; exit 1; }
+  python3 -I -c '
+import json, sys
+try: r = json.loads(sys.argv[1])
+except Exception: sys.exit("casa-save: saved, but unreadable share reply: " + sys.argv[1][:300])
+if "url" not in r: sys.exit("casa-save: saved, but the share was refused: " + json.dumps(r))
+print(r["url"])' "$sreply" || exit 1
+fi

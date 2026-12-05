@@ -11,22 +11,23 @@
 <link rel="manifest" href="/app.webmanifest">
 <link rel="icon" type="image/png" sizes="32x32" href="/assets/app-icons/favicon-32.png">
 <link rel="apple-touch-icon" href="/assets/app-icons/apple-touch-icon.png">
-<link rel="stylesheet" href="/assets/styles.css?v=56">
-<link rel="stylesheet" href="/assets/claude.css?v=56">
-<link rel="stylesheet" href="/assets/usage.css?v=56">
-<link rel="stylesheet" href="/assets/alerts.css?v=56">
-<link rel="stylesheet" href="/assets/smart-alerts.css?v=56">
-<link rel="stylesheet" href="/assets/fun.css?v=56">
-<link rel="stylesheet" href="/assets/history.css?v=56">
-<link rel="stylesheet" href="/assets/wrapped.css?v=56">
-<link rel="stylesheet" href="/assets/docs.css?v=56">
-<link rel="stylesheet" href="/assets/team.css?v=56">
-<link rel="stylesheet" href="/assets/claude-home.css?v=56">
-<link rel="stylesheet" href="/assets/session-sheet.css?v=56">
-<link rel="stylesheet" href="/assets/terminals.css?v=56">
-<link rel="stylesheet" href="/assets/movies.css?v=56">
-<link rel="stylesheet" href="/assets/media.css?v=56">
-<link rel="stylesheet" href="/assets/tv.css?v=56">
+<link rel="stylesheet" href="/assets/styles.css?v=55">
+<link rel="stylesheet" href="/assets/claude.css?v=55">
+<link rel="stylesheet" href="/assets/usage.css?v=55">
+<link rel="stylesheet" href="/assets/alerts.css?v=55">
+<link rel="stylesheet" href="/assets/smart-alerts.css?v=55">
+<link rel="stylesheet" href="/assets/fun.css?v=55">
+<link rel="stylesheet" href="/assets/history.css?v=55">
+<link rel="stylesheet" href="/assets/wrapped.css?v=55">
+<link rel="stylesheet" href="/assets/docs.css?v=55">
+<link rel="stylesheet" href="/assets/library.css?v=55">
+<link rel="stylesheet" href="/assets/team.css?v=55">
+<link rel="stylesheet" href="/assets/claude-home.css?v=55">
+<link rel="stylesheet" href="/assets/session-sheet.css?v=55">
+<link rel="stylesheet" href="/assets/terminals.css?v=55">
+<link rel="stylesheet" href="/assets/movies.css?v=55">
+<link rel="stylesheet" href="/assets/media.css?v=55">
+<link rel="stylesheet" href="/assets/tv.css?v=55">
 <!-- Opened straight onto the Map (#map…): start Leaflet with the app's own
      modules instead of after they have all run. Same URLs as map-view.js and
      history-view.js load, so it is one download either way. The server adds
@@ -55,6 +56,7 @@ if (/^#map/i.test(location.hash)) for (const [as, href] of [['script', '/assets/
   <section id="view-wrapped" class="view panelui"></section>
   <section id="view-history" class="view histui"></section>
   <section id="view-docs" class="view docsui"></section>
+  <section id="view-library" class="view docsui libui"></section>
   <section id="view-claude" class="view panelui"></section>
   <nav id="tabs" class="tabs"></nav>
 </div>

@@ -103,6 +103,7 @@ account name = Devon's deliberate pin). See `docs/ops/no-default-account.md`.
 | Vida access | Pocket ID (`.env.idp`); per-person mapping |
 | Runners | Runners section above; `runner/` |
 | Docs reader (Lab -> Docs) | `docs/docs-reader.md`; publish a file for Devon with `scripts/casa-doc <file> [title]` |
+| Library (Lab -> Library) | `docs/library.md`; save a file for Devon with `scripts/casa-save <file> --project X --title T --note why`; open share links at `/s/<token>` |
 
 ## Open items (as of 2026-12-03)
 

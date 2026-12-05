@@ -19,8 +19,8 @@ COPY docker-compose.yml .gitignore ./
 COPY Dockerfile ./
 # test/runner-update.test.mjs reads deploy.sh to assert it still hands this
 # build the CASA_COMMIT/CASA_HISTORY args, in the format src/build-info.ts
-# parses. Build stage only.
-COPY scripts/deploy.sh scripts/casa-doc scripts/obd-shim.mjs scripts/obd-pty.py ./scripts/
+# parses. Build stage only. test/library.test.mjs runs scripts/casa-save.
+COPY scripts/deploy.sh scripts/casa-doc scripts/casa-save scripts/obd-shim.mjs scripts/obd-pty.py ./scripts/
 # test/avatars.test.mjs imports the photo-avatar seed tool. Build stage only (the
 # runtime image mounts tools/ when it is run, see the tool header).
 COPY tools/seed-avatars.mjs ./tools/
