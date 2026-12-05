@@ -88,7 +88,7 @@ test('refused before a byte moves: too big, empty, bad share_days, bad tags, lon
   const { f } = await make();
   const r = await begin(f, { sid: 'wkr-1111', filename: 'huge.step', size: LIMITS.uploadBytes + 1 });
   assert.equal(r.statusCode, 413);
-  assert.match(r.json().reason, /the Library takes up to 200 MB per file/);
+  assert.match(r.json().reason, new RegExp(`the Library takes up to ${LIMITS.uploadBytes / 1048576} MB per file`));
   for (const [body, re] of [
     [{ size: 0 }, /empty/], [{ size: 3, share_days: 2 }, /share_days must be one of 1, 7, 30/], [{ size: 3, tags: ['<x>'] }, /not valid/],
     [{ size: 3, title: 't'.repeat(201) }, /title is longer/], [{ size: 3, filename: '' }, /filename is required/], [{ size: 'x' }, /size must be/],
