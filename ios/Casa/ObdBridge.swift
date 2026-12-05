@@ -145,7 +145,11 @@ final class ObdBridge: ObservableObject {
         adapter = s
         switch s {
         case .ready:
-            gate.reset(); framer.reset()
+            // NOT gate.reset(): the gate's raw-framing state (ATCAF0 sent
+            // under write mode) belongs to the ADAPTER, which keeps it across
+            // a BLE reconnect. Only ATZ/ATWS/ATD/ATCAF1 passing the gate clear
+            // it, exactly as on the server (src/obd-bridge.ts).
+            framer.reset()
             note(.info, "adapter ready: \(ble.peripheralName ?? "?")")
         case .idle, .off:
             if let f = inflight { finish(f.id, error: "adapter disconnected") }
