@@ -497,8 +497,11 @@ final class BookAudio: NSObject {
         guard !commandsReady else { return }
         commandsReady = true
         let c = MPRemoteCommandCenter.shared()
+        // A headset or car can send "play" when dictation opens or closes its
+        // mic link; that is not the person asking (DictationAudio).
         c.playCommand.addTarget { [weak self] _ in
             guard let self, !self.tracks.isEmpty else { return .noActionableNowPlayingItem }
+            guard DictationAudio.remotePlayAllowed else { return .commandFailed }
             self.play()
             return .success
         }
@@ -509,7 +512,10 @@ final class BookAudio: NSObject {
         }
         c.togglePlayPauseCommand.addTarget { [weak self] _ in
             guard let self, !self.tracks.isEmpty else { return .noActionableNowPlayingItem }
-            if self.wantPlay { self.pause() } else { self.play() }
+            if self.wantPlay { self.pause() } else {
+                guard DictationAudio.remotePlayAllowed else { return .commandFailed }
+                self.play()
+            }
             return .success
         }
         c.skipBackwardCommand.preferredIntervals = [15]

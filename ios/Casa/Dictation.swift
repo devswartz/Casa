@@ -7,9 +7,11 @@ import UIKit
  *
  * On-device recognition when this phone supports it for the language, the
  * server otherwise. The audio session is set up for recording only while
- * dictating and handed back (with notifyOthersOnDeactivation) the moment it
- * stops, so music or a video elsewhere is ducked for no longer than the
- * dictation itself. The keyboard's own dictation key is untouched and works
+ * dictating and deactivated the moment it stops, so music or a video
+ * elsewhere is ducked for no longer than the dictation itself. It is
+ * deactivated WITHOUT notifyOthersOnDeactivation: that would tell apps Casa
+ * paused earlier to resume, which is how the mic once started music
+ * (DictationAudio). The keyboard's own dictation key is untouched and works
  * either way.
  *
  * One dictation is one or more ATTEMPTS: a fresh AVAudioEngine, request and
@@ -132,13 +134,14 @@ final class Dictation: ObservableObject {
             // playAndRecord, not record: the web view shares this session, and
             // `.record` mutes its playback, which WebKit answers by taking the
             // session back — the engine then stops with no error.
-            try session.setCategory(.playAndRecord, mode: .default,
-                                    options: [.duckOthers, .defaultToSpeaker, .allowBluetooth])
-            try session.setActive(true, options: .notifyOthersOnDeactivation)
+            try session.setCategory(DictationAudio.category, mode: DictationAudio.mode,
+                                    options: DictationAudio.options)
+            try session.setActive(true)
         } catch {
             releaseAudioSession()
             return end("the audio session would not start (\(error.localizedDescription))")
         }
+        DictationAudio.micStarted()
         self.recognizer = recognizer
         watch = DictationWatchdog.Budget()
         userStopped = false
@@ -317,8 +320,10 @@ final class Dictation: ObservableObject {
     }
 
     private func releaseAudioSession() {
+        DictationAudio.micStopped()
         let session = AVAudioSession.sharedInstance()
-        try? session.setActive(false, options: .notifyOthersOnDeactivation)
+        // No notifyOthersOnDeactivation: see DictationAudio.
+        try? session.setActive(false, options: DictationAudio.deactivation)
         if let prev = previousCategory {
             try? session.setCategory(prev.0, mode: prev.1, options: prev.2)
         }
