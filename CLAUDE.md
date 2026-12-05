@@ -76,6 +76,10 @@ account name = Devon's deliberate pin). See `docs/ops/no-default-account.md`.
   appears as a side effect.
 - **App Store submission is NOT authorised** unless Devon explicitly asks.
 - A push touching `.github/workflows/` is refused (no `workflow` scope on `gh`).
+- **Apple team FK8FSAQ43V and ASC key MT78TSW2J4 are shared with Notivelo.** Every API-minted dev
+  cert is "Apple Development: Created via API", so never revoke by name: on 2026-12-05 our
+  name-based cleanup revoked Notivelo's CI cert. Revoke only what a Casa run recorded; see
+  `docs/ops/apple-portal-automation.md` "Shared team: revoke only what Casa created".
 
 ## Hard rules
 

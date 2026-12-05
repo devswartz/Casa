@@ -1,0 +1,79 @@
+diff --git a/.github/workflows/ios.yml b/.github/workflows/ios.yml
+index 0d088af..ba8181e 100644
+--- a/.github/workflows/ios.yml
++++ b/.github/workflows/ios.yml
+@@ -598,6 +598,26 @@ jobs:
+             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+             build
+ 
++      # Casa shares its Apple team, and this API key, with Notivelo, and every
++      # development cert Xcode mints through the API is called "Apple Development:
++      # Created via API" whoever minted it, so a name never says whose a cert is.
++      # A name-based cleanup revoked Notivelo's CI cert on 2026-12-05. So: list
++      # the team's certs before archiving, identify the archive's own signing
++      # cert by its exact bytes afterwards, and revoke THAT cert alone at the end
++      # (its private key dies with this runner anyway). Nothing here revokes by
++      # name. See docs/ops/apple-portal-automation.md, "Shared team: revoke only
++      # what Casa created". Each step is best-effort: an API hiccup leaves a cert
++      # behind, never revokes the wrong one, and never fails the build.
++      - name: Snapshot the team's certificates
++        if: steps.signing.outputs.enabled == 'true'
++        continue-on-error: true
++        env:
++          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
++          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
++        run: |
++          ASC_KEY_PATH="$HOME/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID}.p8" \
++            node ../scripts/asc-ci-cert.mjs snapshot "$RUNNER_TEMP/certs-before.json"
++
+       - name: Archive (signed)
+         if: steps.signing.outputs.enabled == 'true'
+         run: |
+@@ -612,6 +632,28 @@ jobs:
+             DEVELOPMENT_TEAM="${{ secrets.APPLE_TEAM_ID }}" \
+             archive
+ 
++      - name: Record which certificate this run created
++        if: always() && steps.signing.outputs.enabled == 'true'
++        continue-on-error: true
++        env:
++          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
++          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
++        run: |
++          ASC_KEY_PATH="$HOME/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID}.p8" \
++            node ../scripts/asc-ci-cert.mjs identify "$RUNNER_TEMP/certs-before.json" \
++              "$RUNNER_TEMP/Casa.xcarchive" "$RUNNER_TEMP/casa-signing-cert.json"
++
++      # CT105's cert-cleanup.mjs imports this (--record-run <id>) so it can retry
++      # a revoke that failed below; it revokes nothing that is not recorded here.
++      - name: Keep the signing-cert record
++        if: always() && steps.signing.outputs.enabled == 'true'
++        uses: actions/upload-artifact@v4
++        with:
++          name: casa-signing-cert
++          path: ${{ runner.temp }}/casa-signing-cert.json
++          if-no-files-found: ignore
++          retention-days: 30
++
+       # `app-store-connect` is the export method for anything that goes through
+       # App Store Connect, unlisted distribution included: unlisted is a
+       # property of the listing, not of the build.
+@@ -750,3 +792,18 @@ jobs:
+           xcrun altool --upload-app -f "$RUNNER_TEMP"/export/*.ipa -t ios \
+             --apiKey "${{ secrets.ASC_KEY_ID }}" \
+             --apiIssuer "${{ secrets.ASC_ISSUER_ID }}"
++
++      # Last, and even when an earlier step failed: revoke the one development
++      # cert this run created (identified above by its exact bytes and by being
++      # absent from the pre-archive snapshot). Refuses, with a warning, for any
++      # other cert. The uploaded build is signed with the distribution identity,
++      # so revoking this development cert does not touch it.
++      - name: Revoke the certificate this run created (only that one)
++        if: always() && steps.signing.outputs.enabled == 'true'
++        continue-on-error: true
++        env:
++          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
++          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
++        run: |
++          ASC_KEY_PATH="$HOME/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID}.p8" \
++            node ../scripts/asc-ci-cert.mjs revoke-own "$RUNNER_TEMP/casa-signing-cert.json"
