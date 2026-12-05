@@ -36,7 +36,7 @@
  * Times are 12-hour, explicitly (`hour12: true`) — a 24-hour browser locale
  * does not get to make this the one page in the house that reads 17:04.
  */
-import { attachLabels, warmAround, whenSettled } from './map-tiles.js?v=58';
+import { attachLabels, swapTileUrl, warmAround, whenSettled } from './map-tiles.js?v=58';
 import { svg } from './icons.js?v=58';
 import { createMotion } from './pin-motion.js?v=58';
 /* Places are their own vocabulary — a kind key, not a glyph name. See
@@ -2430,10 +2430,10 @@ export function createMapTab(deps) {
     st.base = b;
     try { localStorage.setItem(BASE_KEY, b); } catch { /* private mode: lasts this visit */ }
     if (st.tiles) {
-      st.tiles.setUrl(TILE_URLS[b]);
-      const c = st.tiles.getContainer();
-      if (c) { c.classList.remove('map', 'sat'); c.classList.add(b); }
       if (st.tiles.options) st.tiles.options.attribution = ATTRS[b];
+      /* Not setUrl(): at a half zoom it asks for tiles like z=13.5, which
+         do not exist, and the map goes grey (map-tiles.js swapTileUrl). */
+      swapTileUrl(st.tiles, TILE_URLS[b], `people-tile ${b}`);
     }
     st.satLabels?.sync();
     paintBase();

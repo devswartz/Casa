@@ -141,3 +141,28 @@ test('static assets carry an ETag and answer a matching revalidation with 304', 
   await serveStatic({ url: '/assets/a.js?v=58', method: 'GET', headers: { 'if-none-match': r1.h.etag } }, r3, root);
   assert.equal(r3.code_, 200, 'a changed file is sent again');
 });
+
+test('Map/Satellite toggle re-adds the layer instead of setUrl() redraw (half-zoom grey map)', async () => {
+  /* Leaflet 1.9.4 redraw() takes the map's zoom unrounded, so setUrl() at
+     zoom 13.5 asked for /tiles/sat/13.5/... — 404s, a grey map (2026-12-05). */
+  const calls = [];
+  const map = { removeLayer: (l) => { calls.push('remove'); l._map = null; } };
+  const layer = {
+    _map: map, options: { className: 'people-tile map' },
+    setUrl: (u, noRedraw) => { calls.push(`setUrl ${u} ${noRedraw === true ? 'noRedraw' : 'REDRAW'}`); },
+    addTo: (m) => { calls.push('add'); layer._map = m; return layer; },
+  };
+  assert.equal(mt.swapTileUrl(layer, '/api/v1/tiles/sat/{z}/{x}/{y}.jpg', 'people-tile sat'), layer);
+  assert.deepEqual(calls, ['remove', 'setUrl /api/v1/tiles/sat/{z}/{x}/{y}.jpg noRedraw', 'add']);
+  assert.equal(layer.options.className, 'people-tile sat', 'the fresh container carries the new base class');
+  assert.equal(layer._map, map);
+  /* Off the map: just the URL, nothing added. */
+  calls.length = 0; layer._map = null;
+  mt.swapTileUrl(layer, '/x/{z}/{x}/{y}.png');
+  assert.deepEqual(calls, ['setUrl /x/{z}/{x}/{y}.png noRedraw']);
+  /* And map-view uses it: no bare setUrl() anywhere in the Map tab. */
+  const { readFileSync } = await import('node:fs');
+  const src = readFileSync(new URL('../web/assets/map-view.js', import.meta.url), 'utf8');
+  assert.doesNotMatch(src, /\.setUrl\(/);
+  assert.match(src, /swapTileUrl\(st\.tiles, TILE_URLS\[b\]/);
+});

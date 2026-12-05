@@ -131,3 +131,28 @@ export function whenSettled(tileLayer, fn) {
   if (tileLayer && typeof tileLayer.once === 'function' && tileLayer.isLoading?.()) tileLayer.once('load', () => idle(fn));
   else idle(fn);
 }
+
+/**
+ * Point a tile layer at another URL (the Map/Satellite toggle).
+ *
+ * NOT `layer.setUrl(url)`. That calls Leaflet 1.9.4's `GridLayer.redraw()`,
+ * which sets the layer's tile zoom to `map.getZoom()` WITHOUT rounding it —
+ * every other path (`_setView`, used by add, zoom and viewreset) rounds. The
+ * map snaps to half zooms (`zoomSnap: 0.5`), so a toggle made at, say, 13.5
+ * asked for `/api/v1/tiles/sat/13.5/2954/4236.jpg`: no such tile, the proxy
+ * answers 404 by design (src/tiles.ts `parseTile`), and the whole map went
+ * grey under the pins and routes. Panning (and so Follow) keeps that broken
+ * tile zoom; only a zoom change healed it. Seen live on 2026-12-05.
+ *
+ * Removing the layer and adding it back runs `onAdd`, whose `_resetView`
+ * rounds the zoom, and builds a fresh container with the new class names.
+ * Public API only; returns the same layer.
+ */
+export function swapTileUrl(layer, url, className) {
+  const map = layer._map || null;
+  if (map) map.removeLayer(layer);
+  if (className != null) layer.options.className = className;
+  layer.setUrl(url, true);              // noRedraw: the re-add below draws it
+  if (map) layer.addTo(map);
+  return layer;
+}
