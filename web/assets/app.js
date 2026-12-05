@@ -837,7 +837,7 @@ async function renderLab(key = null) {
     }
     // Lab → OBD: read-only bridge status, its own lazily loaded renderer.
     if (key === 'obd') {
-      if (LAB.obdView && LAB.detail) el.innerHTML = LAB.obdView.obdHtml(LAB.detail, Date.now(), { inApp: !!window.webkit?.messageHandlers });
+      if (LAB.obdView && LAB.detail) el.innerHTML = LAB.obdView.obdHtml(LAB.detail, Date.now(), { inApp: !!window.webkit?.messageHandlers?.casaObd });
       else el.innerHTML = '<p class="empty">loading…</p>';
       return;
     }
