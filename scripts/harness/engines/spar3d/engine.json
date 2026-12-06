@@ -35,7 +35,7 @@
    "outputs": {
     "mesh": "mesh/glb",
     "image": "image/png",
-    "points": "pointcloud/ply"
+    "points": "mesh/ply"
    },
    "params_schema": "ops/image_to_asset.schema.json",
    "low_vram": {
@@ -75,12 +75,12 @@
    "timeout_s": 600,
    "inputs": {
     "image": "image",
-    "points": "pointcloud"
+    "points": "mesh/ply"
    },
    "outputs": {
     "mesh": "mesh/glb",
     "image": "image/png",
-    "points": "pointcloud/ply"
+    "points": "mesh/ply"
    },
    "params_schema": "ops/edit_points.schema.json"
   }

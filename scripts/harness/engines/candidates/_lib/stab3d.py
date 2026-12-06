@@ -113,7 +113,7 @@ def image_to_asset(engine, req, params, ctx):
     if engine == "spar3d" and glob.get("point_clouds"):
         pp = ctx.out("points.ply")
         glob["point_clouds"][0].export(pp)
-        outs.append({"name": "points", "path": pp, "kind": "pointcloud/ply"})
+        outs.append({"name": "points", "path": pp, "kind": "mesh/ply"})
     return {"outputs": outs}
 
 
