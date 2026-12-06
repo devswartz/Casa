@@ -23,7 +23,6 @@ def run(req, params, ctx, src, weights=None):
     torch.zeros(1, device="cuda")
     ctx.mark("cuda init")
     from hy3dshape.pipelines import Hunyuan3DDiTFlowMatchingPipeline
-    from hy3dshape.postprocessors import FloaterRemover, DegenerateFaceRemover, FaceReducer
     if weights is None:
         ckpt = st_path(genlib.model_path("hunyuan3d21/hunyuan3d-dit-v2-1/model.fp16.ckpt", req, "hunyuan3d21.dit"))
         cfg = os.path.join(os.path.dirname(ckpt), "config.yaml")
@@ -69,16 +68,13 @@ def run(req, params, ctx, src, weights=None):
         raise genlib.OpError("engine_error", "surface extraction produced no mesh (empty volume); try another seed or image")
     ctx.progress(0.85, "cleaning mesh")
     raw_tris = int(len(mesh.faces))
-    if params["remove_floaters"]:
-        mesh = FloaterRemover()(mesh)
-        mesh = DegenerateFaceRemover()(mesh)
-    if params["max_faces"]:
-        mesh = FaceReducer()(mesh, max_facenum=params["max_faces"])
+    # not hy3dshape.postprocessors: it is PyMeshLab, whose plugin DLLs App Control blocks on homepc (with a popup)
+    mesh, post = genlib.clean_mesh(mesh, remove_floaters=params["remove_floaters"], max_faces=params["max_faces"])
     p = ctx.out("mesh.glb")
     mesh.export(p)
     ctx.mark("exported")
     meta = genlib.mesh_meta(p)
-    meta.update(raw_tris=raw_tris, seed=seed)
+    meta.update(raw_tris=raw_tris, seed=seed, postprocess=post)
     ctx.metrics["mesh"] = meta
     outs = [{"name": "mesh", "path": p, "kind": "mesh/glb", "meta": meta},
             {"name": "image", "path": in_png, "kind": "image/png", "meta": {"background_removed": removed}}]

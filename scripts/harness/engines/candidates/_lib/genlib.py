@@ -17,6 +17,27 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "..", "_common"))
 import hx  # noqa: E402
 
+
+def _block_pymeshlab():
+    """Stand-in for ``pymeshlab`` in every generator engine. hy3dshape's package __init__ imports its PyMeshLab
+    postprocessors, and on homepc Windows App Control blocks PyMeshLab's unsigned plugin DLLs *with a popup on
+    Devon's screen* each time they load. PyMeshLab is not installed in these venvs; this stub lets upstream modules
+    import (their type annotations name pymeshlab.MeshSet) and fails loudly if anything actually calls it."""
+    import types
+
+    class _Blocked:
+        def __init__(self, *a, **k):
+            raise RuntimeError("PyMeshLab is disabled in the harness generator engines (App Control blocks its plugin "
+                               "DLLs on homepc); use genlib.clean_mesh (trimesh + fast-simplification)")
+
+    m = types.ModuleType("pymeshlab")
+    m.MeshSet = m.Mesh = _Blocked
+    m.__harness_stub__ = True
+    sys.modules["pymeshlab"] = m
+
+
+_block_pymeshlab()
+
 for _s in (sys.stdout, sys.stderr):  # Windows consoles default to cp1252
     try:
         _s.reconfigure(encoding="utf-8", errors="replace")
@@ -385,6 +406,39 @@ def mesh_meta(path):
                 "watertight": bool(m.is_watertight), "bbox": [round(float(x), 4) for x in m.extents]}
     except Exception as e:
         return {"meta_error": str(e)[:200]}
+
+
+def clean_mesh(mesh, remove_floaters=True, max_faces=None, floater_ratio=0.005):
+    """Post-process a generated mesh without PyMeshLab (homepc's App Control blocks its plugin DLLs and pops a
+    warning at Devon each time they load): merge vertices, drop degenerate/duplicate faces, drop components
+    smaller than ``floater_ratio`` of all faces (upstream FloaterRemover's 0.005), quadric-reduce to
+    ``max_faces`` with fast-simplification. Returns (mesh, info) with the backend named in info."""
+    import numpy as np
+    import trimesh
+    info = {"postprocess_backend": "trimesh" + ("+fast_simplification" if max_faces else ""), "in_tris": int(len(mesh.faces))}
+    mesh = trimesh.Trimesh(vertices=np.asarray(mesh.vertices), faces=np.asarray(mesh.faces), process=False)
+    mesh.merge_vertices()
+    mesh.update_faces(mesh.nondegenerate_faces())
+    mesh.update_faces(mesh.unique_faces())
+    mesh.remove_unreferenced_vertices()
+    info["after_cleanup_tris"] = int(len(mesh.faces))
+    if remove_floaters and len(mesh.faces):
+        labels = trimesh.graph.connected_component_labels(mesh.face_adjacency, node_count=len(mesh.faces))
+        counts = np.bincount(labels)
+        keep = counts >= max(1, floater_ratio * len(mesh.faces))
+        info["components"] = int(len(counts))
+        info["floaters_removed"] = int((~keep).sum())
+        if (~keep).any():
+            mesh.update_faces(keep[labels])
+            mesh.remove_unreferenced_vertices()
+    if max_faces and len(mesh.faces) > max_faces:
+        import fast_simplification
+        v, f = fast_simplification.simplify(np.asarray(mesh.vertices, dtype=np.float32), np.asarray(mesh.faces),
+                                            target_count=int(max_faces))
+        mesh = trimesh.Trimesh(vertices=v, faces=f, process=False)
+    mesh.fix_normals()
+    info["out_tris"] = int(len(mesh.faces))
+    return mesh, info
 
 
 def free_cuda():

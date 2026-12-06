@@ -248,7 +248,6 @@ dependencies = [
     { name = "pillow" },
     { name = "psutil" },
     { name = "pygltflib" },
-    { name = "pymeshlab" },
     { name = "pytorch-lightning" },
     { name = "pyyaml" },
     { name = "rembg" },
@@ -286,7 +285,6 @@ requires-dist = [
     { name = "pillow" },
     { name = "psutil" },
     { name = "pygltflib", specifier = "==1.16.3" },
-    { name = "pymeshlab", specifier = "==2023.12.post3" },
     { name = "pytorch-lightning", specifier = "==1.9.5" },
     { name = "pyyaml" },
     { name = "rembg", specifier = "==2.0.65" },
@@ -703,17 +701,6 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/75/4b/01a653f1ec2a69b1579d9ff47578b41bc432216f1a2b6e57cf37f725a95b/pymatting-1.1.16.tar.gz", hash = "sha256:656e16f07c941b8792c8cd341b49791e74d1949ceae4d8c45fb4e10d3c6e7d77", size = 45294, upload-time = "2026-09-08T13:50:23.445Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/47/8e/2c00f3615fc906c01f5168d2caedf61811db6259b8d0c9a1b14d7c9af61a/pymatting-1.1.16-py3-none-any.whl", hash = "sha256:6ad3f787f90d7720b60e9734c33588cb30f98a66abf7bd772fa499d3a32b466a", size = 56257, upload-time = "2026-09-08T13:50:22.095Z" },
-]
-
-[[package]]
-name = "pymeshlab"
-version = "2023.12.post3"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "numpy" },
-]
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/c5/52/dfa6096c620cf7d5ec2037dacbbd0787974d188f783c9d9dbcb9b7d0fd96/pymeshlab-2023.12.post3-cp312-cp312-win_amd64.whl", hash = "sha256:346b53c00241693feca2c9843d72fb750c0cfc78bd5aa44d905ec0570de3997f", size = 52895966, upload-time = "2025-03-05T13:11:52.174Z" },
 ]
 
 [[package]]

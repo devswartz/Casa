@@ -245,3 +245,24 @@ def test_pbr_glb_writer_merges_corners(tmp_path):
     import trimesh
     m = trimesh.load(str(p), force="mesh")
     assert len(m.faces) == 2 and len(m.vertices) == 5
+
+
+def test_generator_engines_never_load_pymeshlab():
+    """homepc's App Control blocks PyMeshLab's plugin DLLs and pops a warning at Devon on every load: the
+    generator venvs must not ship it, and genlib installs a stub that fails loudly if anything calls it."""
+    import sys
+    import genlib
+    m = sys.modules["pymeshlab"]
+    assert getattr(m, "__harness_stub__", False)
+    with pytest.raises(RuntimeError, match="App Control"):
+        m.MeshSet()
+    for eng in ("hunyuan3d21", "candidates/triposg"):
+        lock = (ENG / eng / "uv.lock").read_text()
+        assert 'name = "pymeshlab"' not in lock, eng
+        assert 'name = "fast-simplification"' in lock, eng
+    mine = [p for d in ("hunyuan3d21", "candidates", "sf3d", "spar3d") for p in (ENG / d).glob("**/*.py")]
+    for f in mine:
+        if "tests" in f.parts or f.name == "genlib.py":
+            continue
+        src = f.read_text()
+        assert "import pymeshlab" not in src and "hy3dshape.postprocessors" not in src, f

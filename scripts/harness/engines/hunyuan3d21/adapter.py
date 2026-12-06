@@ -53,5 +53,5 @@ if __name__ == "__main__":
     genlib.run(HERE, {"rembg": op_rembg, "shape": op_shape, "texture": op_texture, "health": op_health,
                       "script": op_script},
                version_pkgs=("torch", "diffusers", "transformers", "custom_rasterizer", "mesh_inpaint_processor",
-                             "rembg", "onnxruntime", "trimesh", "xatlas", "pymeshlab"),
+                             "rembg", "onnxruntime", "trimesh", "xatlas", "fast_simplification"),
                extra_versions={"engine_commit": COMMIT})

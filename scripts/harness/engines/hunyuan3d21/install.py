@@ -25,15 +25,17 @@ PARTS = {"shape": ["hunyuan3d21.dit", "hunyuan3d21.vae"],
 
 SMOKE = r"""
 import sys, torch
-sys.path[:0] = [r'{src}\hy3dshape', r'{src}\hy3dpaint']
+sys.path[:0] = [r'{src}\hy3dshape', r'{src}\hy3dpaint', r'{lib}']
+import genlib  # installs the pymeshlab stub
 print('torch', torch.__version__, 'cuda', torch.version.cuda, 'available', torch.cuda.is_available())
-import custom_rasterizer, custom_rasterizer_kernel, mesh_inpaint_processor, xatlas, pymeshlab, rembg, spandrel
+import custom_rasterizer, custom_rasterizer_kernel, mesh_inpaint_processor, xatlas, rembg, spandrel
 from hy3dshape.pipelines import Hunyuan3DDiTFlowMatchingPipeline
 import types; sys.modules.setdefault('bpy', types.ModuleType('bpy')); sys.modules['DifferentiableRenderer.mesh_inpaint_processor'] = mesh_inpaint_processor
 from DifferentiableRenderer.MeshRender import MeshRender
 from utils.pipeline_utils import ViewProcessor
 from hunyuanpaintpbr.unet.modules import Dino_v2
 import pytorch_lightning, fast_simplification
+import importlib.metadata as md; assert 'pymeshlab' not in {d.metadata['Name'].lower() for d in md.distributions()}, 'pymeshlab is installed in the venv (App Control blocks its plugins on homepc)'
 print('imports ok')
 """
 
@@ -66,7 +68,7 @@ def body(inst):
             inst.smoke(py, CONVERT.replace("{here}", HERE).replace("{ckpt}", ckpt), timeout=1800)
         inst.info["converted"] = {"file": st, "bytes": os.path.getsize(st)}
     inst.progress(0.96, "import smoke test")
-    out = inst.smoke(py, SMOKE.replace("{src}", src))
+    out = inst.smoke(py, SMOKE.replace("{src}", src).replace("{lib}", os.path.join(HERE, "..", "candidates", "_lib")))
     inst.info["smoke"] = out.strip().splitlines()[-3:]
     inst.finish(VERSION, {"parts": parts, "commit": COMMIT})
 

@@ -17,7 +17,7 @@ sys.path.insert(0, r'{src}')
 sys.modules.setdefault('diso', types.ModuleType('diso')); sys.modules['diso'].DiffDMC = object
 print('torch', torch.__version__, 'cuda', torch.version.cuda, 'available', torch.cuda.is_available())
 from triposg.pipelines.pipeline_triposg import TripoSGPipeline
-import rembg, pymeshlab, skimage
+import rembg, skimage, fast_simplification
 print('imports ok')
 """
 

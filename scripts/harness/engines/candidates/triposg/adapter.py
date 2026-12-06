@@ -87,21 +87,14 @@ def op_shape(req, params, ctx):
     if v is None:
         raise genlib.OpError("engine_error", "surface extraction failed (empty field); try another seed or image")
     import trimesh
-    mesh = trimesh.Trimesh(np.asarray(v, dtype=np.float32), np.ascontiguousarray(f), process=True)
+    mesh = trimesh.Trimesh(np.asarray(v, dtype=np.float32), np.ascontiguousarray(f), process=False)
     raw = int(len(mesh.faces))
-    mesh.fix_normals()
-    if params["max_faces"] and raw > params["max_faces"]:
-        import pymeshlab
-        ms = pymeshlab.MeshSet()
-        ms.add_mesh(pymeshlab.Mesh(vertex_matrix=mesh.vertices, face_matrix=mesh.faces))
-        ms.meshing_merge_close_vertices()
-        ms.meshing_decimation_quadric_edge_collapse(targetfacenum=params["max_faces"])
-        cm = ms.current_mesh()
-        mesh = trimesh.Trimesh(cm.vertex_matrix(), cm.face_matrix())
+    # no PyMeshLab (App Control blocks its plugin DLLs on homepc): trimesh cleanup + fast-simplification
+    mesh, post = genlib.clean_mesh(mesh, remove_floaters=False, max_faces=params["max_faces"])
     p = ctx.out("mesh.glb")
     mesh.export(p)
     meta = genlib.mesh_meta(p)
-    meta.update(raw_tris=raw, seed=seed)
+    meta.update(raw_tris=raw, seed=seed, postprocess=post)
     ctx.metrics["mesh"] = meta
     return {"outputs": [{"name": "mesh", "path": p, "kind": "mesh/glb", "meta": meta},
                         {"name": "image", "path": in_png, "kind": "image/png", "meta": {"background_removed": removed}}]}

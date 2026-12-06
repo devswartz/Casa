@@ -23,7 +23,6 @@ dependencies = [
   "pillow",
   "trimesh==4.4.7",
   "fast-simplification",
-  "pymeshlab==2023.12.post3",
   "pygltflib==1.16.3",
   "xatlas==0.0.9",
   "omegaconf==2.3.0",
