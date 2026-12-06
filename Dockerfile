@@ -28,8 +28,9 @@ COPY workflows ./workflows
 COPY Dockerfile ./
 # test/runner-update.test.mjs reads deploy.sh to assert it still hands this
 # build the CASA_COMMIT/CASA_HISTORY args, in the format src/build-info.ts
-# parses. Build stage only. test/library.test.mjs runs scripts/casa-save.
-COPY scripts/deploy.sh scripts/casa-doc scripts/casa-save ./scripts/
+# parses. Build stage only. test/library.test.mjs runs scripts/casa-save,
+# test/imagegen.test.mjs runs scripts/casa-image.
+COPY scripts/deploy.sh scripts/casa-doc scripts/casa-save scripts/casa-image ./scripts/
 # test/avatars.test.mjs imports the photo-avatar seed tool. Build stage only (the
 # runtime image mounts tools/ when it is run, see the tool header).
 COPY tools/seed-avatars.mjs ./tools/

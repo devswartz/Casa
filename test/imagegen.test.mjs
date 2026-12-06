@@ -236,3 +236,20 @@ test('the REAL runner client end to end: generate_image and comfy_run (input fro
     await assert.rejects(generateImage({ base: s.base, auth: GOOD, sid: 'wkr-1111', cwd: '/', pollMs: 5, args: { prompt: 'x' } }), /asleep or offline: nothing was queued.*\(HTTP 503\)/);
   } finally { await s.f.close(); }
 });
+
+test('scripts/casa-image: posts the prompt and options, polls, prints the Library id and link; a refusal exits non-zero with the reason', async () => {
+  const { execFileSync, spawnSync } = await import('node:child_process');
+  const dir = mkdtempSync(join(tmpdir(), 'casaimage-'));
+  const api = join(dir, 'api.sh');
+  writeFileSync(api, `#!/bin/bash
+case "$1 $2" in
+"POST /api/v1/imagegen/generate") printf '%s' "$3" > "${dir}/body"; case "$3" in *asleep*) echo '{"error":"imagegen_offline","reason":"Home PC (homepc) is asleep or offline: nothing was queued"}';; *) echo '{"id":"abc","state":"starting"}';; esac;;
+"GET /api/v1/imagegen/jobs/abc") echo '{"id":"abc","state":"done","item_id":"0123456789abcdef","link":"https://h/#library/0123456789abcdef","params":{"seed":7}}';;
+esac
+`, { mode: 0o755 });
+  const out = execFileSync('bash', ['scripts/casa-image', 'oak leaves', '--project', 'Cribbage board', '--seed', '7', '--width', '768', '--gray', '--wake'], { env: { ...process.env, CASA_API: api }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  assert.equal(out, '0123456789abcdef\nhttps://h/#library/0123456789abcdef\n');
+  assert.deepEqual(JSON.parse((await import('node:fs')).readFileSync(join(dir, 'body'), 'utf8')), { prompt: 'oak leaves', project: 'Cribbage board', seed: 7, width: 768, bw: false, wake: true });
+  const bad = spawnSync('bash', ['scripts/casa-image', 'asleep', '--project', 'P'], { env: { ...process.env, CASA_API: api }, encoding: 'utf8' });
+  assert.equal(bad.status, 1); assert.match(bad.stderr, /refused: Home PC \(homepc\) is asleep or offline: nothing was queued \(imagegen_offline\)/);
+});

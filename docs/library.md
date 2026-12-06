@@ -82,6 +82,10 @@ share links made this way carry the same `created_by`. Saves and refusals are
 audited as `runner:<id>`. Tests: `test/library-agent.test.mjs` (including the
 real runner client end to end over HTTP), `runner/test/library-save.test.mjs`.
 
+Images made by the image generator (`mcp__casa__generate_image` /
+`comfy_run`, `docs/image-gen.md`) are saved here by casa itself, under the
+project the caller names, with the same `saved_by`.
+
 ## Managing the Library from an agent (view, download, delete, share)
 
 Devon's decision: managers and workers can also LOOK at and REMOVE Library

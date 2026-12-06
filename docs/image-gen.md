@@ -1,0 +1,186 @@
+# Image generator (ComfyUI + FLUX on the Home PC)
+
+A local AI image generator for laser-engraving art and anything else a casa
+project needs (first user: the Cribbage board project). It runs on Devon's
+personal PC **homepc** ("Home PC", Windows 11, NVIDIA RTX A2000 12 GB) and is
+usable by **any casa manager or worker on any runner** (ct105, workpc, homepc)
+and by Devon. Results land in Devon's **Library** (Lab → Library) under the
+project the caller names.
+
+Never on the Work PC: it is employer-managed and off limits.
+
+## How it works
+
+```
+manager/worker (any runner) ──MCP tool──► its runner ──HTTPS + runner bearer──► casa (CT117)
+                                                                                  │ /api/v1/imagegen/*
+casa ──runner link (wss, op `comfy`)──► homepc's casa runner ──► ComfyUI 127.0.0.1:8188 ──► GPU
+casa ◄── PNG (base64 over the link) ── … ──► Library.save (Devon-only)
+```
+
+- **ComfyUI listens on 127.0.0.1 only** and has no authentication of its own.
+  Nothing is opened on the LAN or in the Windows firewall. casa reaches it
+  only through homepc's own casa runner link (already authenticated, already
+  dialled out to casa), op `comfy` (feature `comfy1`, `runner/src/comfy.mjs`),
+  which allows just these ComfyUI calls: `GET /system_stats`, `/queue`,
+  `/object_info/<node>`, `/history/<id>`, `/view?…`, `POST /prompt`,
+  `/upload/image`, `/free`.
+- casa (`src/imagegen.ts`, routes in `src/imagegen-routes.ts`) runs each job:
+  checks → (wake) → upload inputs → `POST /prompt` → poll `/history` (and
+  `/queue` for "queued N / running") → fetch every output with `/view` → save
+  each to the Library with `saved_by` written by casa (e.g. `worker 95711655 ·
+  Cribbage board@workpc`) → `POST /free` (unload models) once nothing else is
+  waiting, so the GPU is given back to Devon.
+- **Fail visibly, never queue silently.** homepc asleep → immediate 503
+  `imagegen_offline` "Home PC (homepc) is asleep or offline: nothing was
+  queued" unless the caller passed `wake: true`. ComfyUI down → 503
+  `comfyui_down` with the reason. A runner without `comfy1` → 409
+  `runner_needs_update`. Unknown checkpoint → 400 listing what is installed.
+  ComfyUI's own validation or execution errors, a job ComfyUI lost (restart),
+  homepc going to sleep mid-job (90 s grace) and a 15 min timeout all end the
+  job as `failed` with the reason. Nothing is saved on failure.
+- Jobs live in casa's memory for 24 h (at most 8 running at once). A casa
+  restart loses them; an unknown id says so.
+- Which machine: `CASA_IMAGEGEN_RUNNER` in `/opt/casa/.env` (default `homepc`).
+
+## For managers and workers: the MCP tools
+
+Every manager and worker started by casa, on every runner, has:
+
+| Tool | Does |
+|---|---|
+| `mcp__casa__generate_image {prompt, project?, title?, note?, width?, height?, steps?, seed?, model?, negative?, cfg?, style?, bw?, wake?, download_to?}` | text → image with the built-in engraving workflow; returns the Library id + link and the seed used |
+| `mcp__casa__comfy_run {workflow? \| workflow_path?, inputs?: [{name, path? \| library_id?, rev?}], outputs?, project?, title?, note?, save?, wake?, download_dir?}` | ANY ComfyUI API-format workflow (inpainting, img2img, ControlNet, …); returns every output and its Library id |
+| `mcp__casa__comfy_status {}` | homepc online/asleep, ComfyUI up, the checkpoints installed, jobs running |
+
+- `generate_image` defaults: 1024×1024 (256–2048, rounded to 16), 4 steps,
+  cfg 1, random seed (returned, so a good result can be repeated),
+  `flux1-schnell-fp8.safetensors`, `style: "engraving"`, `bw: true`.
+  `style: "engraving"` wraps the prompt in the line-art style text of
+  `workflows/flux-schnell-engraving.json`; `style: "none"` sends it as is.
+  `bw: true` thresholds the result to pure black and white (ComfyUI
+  `ImageToMask → ThresholdMask 0.5 → MaskToImage`), which is what a laser
+  wants; `bw: false` keeps the grayscale. Describe the subject plainly
+  ("a cribbage board border of interlocking oak leaves"). `negative` has
+  little effect on FLUX schnell at cfg 1.
+- `comfy_run` inputs: the workflow loads each input by its `name` (e.g. a
+  `LoadImage` node with `"image": "ref.png"`). casa uploads it to ComfyUI as
+  `casa_<job>_<name>` and rewrites every input that is exactly `<name>`. A name
+  the workflow never uses is refused. `path` is a file on the caller's machine;
+  `library_id` reads a Library item (latest revision, or `rev`). Up to 8
+  images, 24 MB each. For a mask, use `LoadImageMask` on an uploaded image (its
+  alpha or a colour channel). Workflows must be **API format** (ComfyUI:
+  Workflow → Export (API)); a UI-format file is refused with that hint. casa's
+  own `{casa, prompt}` files in `workflows/` are accepted too.
+- `outputs: ["9"]` keeps only those nodes' images (default: every `SaveImage`
+  output; previews only if there is none). `save: false` keeps them out of the
+  Library; `download_dir` (and `download_to` for `generate_image`) copies them
+  to the caller's machine to look at.
+- A typical generation takes 20–60 s, plus loading the 16 GB checkpoint
+  (~20–40 s) when the model was unloaded after the previous job.
+
+## HTTP API (any runner, bearer)
+
+The tools are thin clients of these routes; a script on any runner machine can
+call them directly. Auth is the runner's own link credential
+(`Authorization: Bearer casarun1.<runner>.<secret>`, the one in that runner's
+config, checked by `authenticateRunner`) plus `sid`, a casa **team session**
+(manager / worker / deploy) of that runner, exactly like the Library's agent
+routes (`docs/library.md`). Anything else: 404 (bad bearer) or 403 (not a team
+session of this runner, audited). All POST, JSON, at `https://home.devswartz.com`:
+
+| Route | Body | Answer |
+|---|---|---|
+| `/api/v1/imagegen/agent/generate` | `{sid, prompt, …generate_image's options}` | `201` the job |
+| `/api/v1/imagegen/agent/run` | `{sid, workflow, inputs?: [{name, b64} \| {name, library_id, rev?}], outputs?, project?, title?, note?, save?, wake?}` (≤ 90 MB) | `201` the job |
+| `/api/v1/imagegen/agent/job` | `{sid, id}` | the job |
+| `/api/v1/imagegen/agent/output` | `{sid, id, index}` | that output's bytes (from ComfyUI; homepc must be up) |
+| `/api/v1/imagegen/agent/status` | `{sid}` | `{runner, machine, online, comfy, models, error, active}` |
+
+A job: `{id, kind: generate|run, state: waking|starting|uploading|queued|running|saving|done|failed, error, position, project, title, saved_by, params, prompt_id, outputs: [{node, filename, subfolder, type, item_id, rev, link, bytes}], item_id, rev, link, created_at, finished_at}`.
+Poll `job` every few seconds until `done` or `failed`. A job is visible only to
+sessions of the runner that started it. Errors are `{error, reason}`.
+
+Devon's own (admin cookie, the Library's surface gate; anyone else 404):
+`POST /api/v1/imagegen/generate` and `/run` (same bodies without `sid`,
+`project` required), `GET /api/v1/imagegen/status`, `/jobs`, `/jobs/:id`,
+`/jobs/:id/output/:index`. On CT105, `scripts/casa-image "PROMPT" --project P
+[--seed N] [--gray] [--wake] …` uses these with Devon's unattended sign-in
+(like `scripts/casa-save`), and `scripts/casa-image --status`.
+
+## Waking homepc
+
+homepc sleeps (S3) only on battery idle; on AC its sleep is "never" (left as
+Devon set it). If it is asleep, `wake: true` (tools and HTTP) makes casa send
+its existing Wake-on-LAN (the Wake button's path: ct105's runner sends the
+magic packet, see `runner/README.md` "Waking a sleeping machine" and
+`docs/ops/wake-homepc.md`), waits up to 90 s for the runner, then up to 90 s
+for ComfyUI, then runs. If it does not come back the job fails saying so.
+`scripts/wake-homepc` does the same from CT105.
+
+## On homepc
+
+| What | Where |
+|---|---|
+| ComfyUI (Windows portable, NVIDIA, embedded Python 3.13) | `C:\ComfyUI\ComfyUI_windows_portable` |
+| Checkpoint: FLUX.1-schnell fp8 all-in-one (UNet + CLIP-L + T5-XXL fp8 + VAE; Apache-2.0) | `…\ComfyUI\models\checkpoints\flux1-schnell-fp8.safetensors` (16.1 GB) |
+| Split FLUX parts for dev / Fill-dev workflows (ungated) | `…\models\text_encoders\t5xxl_fp8_e4m3fn.safetensors` (4.6 GB), `clip_l.safetensors` (0.2 GB), `…\models\vae\ae.safetensors` (0.3 GB) |
+| Outputs (ComfyUI's own copy) and uploaded inputs | `…\ComfyUI\output\casa\`, `…\ComfyUI\input\casa_*` |
+| Supervisor + logs | `C:\ComfyUI\casa\comfyui-supervisor.ps1`, `comfyui.log` (supervisor), `comfyui.out.log` / `comfyui.err.log` (ComfyUI), `install.log` |
+| Downloaded installer archive (can be deleted) | `C:\ComfyUI\downloads\` (2 GB) |
+
+Disk: about 26 GB in all (C: had 829 GB free before, 749 GB after).
+Outputs accumulate slowly in `output\casa\` (a B/W 1024² PNG is tens of KB);
+the Library holds the kept copy, so that folder can be emptied any time.
+
+**Auto-start**: Task Scheduler task `casa-comfyui` (Devon's own rights,
+Interactive, Limited, never SYSTEM, never elevated, hidden via
+`conhost --headless`), triggered at logon and every 5 minutes (a no-op while
+the supervisor lives, one instance by mutex). The supervisor starts ComfyUI
+with `--listen 127.0.0.1 --port 8188 --disable-auto-launch` and restarts it
+whenever it exits (10 s, doubling up to 5 min while it keeps crashing).
+Stopping the task stops ComfyUI. No power setting is touched and nothing holds
+the PC awake (`-WakeToRun` is not set).
+
+**Restart ComfyUI** (from a homepc session or PowerShell on homepc):
+`Stop-ScheduledTask casa-comfyui; Start-ScheduledTask casa-comfyui`. Or just
+kill its `python.exe`: the supervisor starts it again within 10 s.
+
+**Install / repair** (re-runnable; skips what is present, resumes downloads):
+```
+powershell -NoProfile -ExecutionPolicy Bypass -File <casa checkout>\scripts\imagegen\windows\install-comfyui.ps1 -Root C:\ComfyUI -Start
+```
+`-NoModel` / `-NoSplit` skip the checkpoint / split parts; `-NoTask` skips the
+task. The task alone: `install-comfyui-task.ps1 -Root C:\ComfyUI [-Start]`.
+
+## FLUX.1-dev and FLUX.1-Fill-dev (inpainting): Devon's step
+
+Both are **gated** on Hugging Face (`black-forest-labs/FLUX.1-dev`,
+`black-forest-labs/FLUX.1-Fill-dev`, non-commercial licence): downloading needs
+Devon's Hugging Face login and his acceptance of the licence on each model
+page, so they are NOT installed. What is needed from him:
+
+1. Sign in at huggingface.co, open both model pages and accept the licence
+   ("Agree and access repository").
+2. Create a read token (Settings → Access Tokens → "Read"), and on homepc
+   download the files himself, or keep the token on homepc only for an agent
+   to use there (never paste it into a chat):
+   - `flux1-fill-dev.safetensors` (23.8 GB, from FLUX.1-Fill-dev) → `models\diffusion_models\`
+   - FLUX.1-dev: `flux1-dev.safetensors` (23.8 GB) → `models\diffusion_models\`
+     (load with "weight_dtype fp8_e4m3fn" in `UNETLoader` to fit 12 GB), or an fp8 single file → `models\checkpoints\`.
+   The text encoders and VAE they need are already installed (above).
+3. Then workflows use `UNETLoader` + `DualCLIPLoader (clip_l, t5xxl_fp8_e4m3fn, type flux)` + `VAELoader (ae)`
+   through `comfy_run`.
+
+`comfy_status` lists the checkpoints; models loaded by `UNETLoader` live in
+`models\diffusion_models` and are not in that list (ComfyUI validates the name
+when the workflow runs).
+
+## Code and tests
+
+`src/imagegen.ts`, `src/imagegen-routes.ts`, wiring in `src/server.ts`;
+`runner/src/comfy.mjs` (op + tools), `runner/src/team.mjs`, `runner/src/runner.mjs`;
+`workflows/flux-schnell-engraving.json`; `scripts/imagegen/windows/*.ps1`;
+`scripts/casa-image`, `scripts/wake-homepc`. Tests: `test/imagegen.test.mjs`
+(fake ComfyUI behind a fake hub, the real routes and the real runner client
+over HTTP), `runner/test/comfy.test.mjs`.

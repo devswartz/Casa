@@ -17,7 +17,6 @@
 #>
 [CmdletBinding()]
 param([string]$Root = 'C:\ComfyUI', [int]$Port = 8188)
-Set-StrictMode -Version 2
 $ErrorActionPreference = 'Continue'
 $Portable = Join-Path $Root 'ComfyUI_windows_portable'
 $Py = Join-Path $Portable 'python_embeded\python.exe'
@@ -48,11 +47,13 @@ function Find-Comfy {
     Where-Object { $_.CommandLine -and $_.CommandLine -like "*$Main*" })
 }
 
+# Any error is logged with its line, never silent.
+trap { Write-Log ("error at line {0}: {1}" -f $_.InvocationInfo.ScriptLineNumber, $_); continue }
 Write-Log "start (pid $PID, root $Root, port $Port)"
 if (-not (Test-Path -LiteralPath $Py)) { Write-Log "missing $Py; run install-comfyui.ps1"; exit 1 }
 $delay = 10
 while ($true) {
-  $old = Find-Comfy
+  $old = @(Find-Comfy)
   if ($old.Count) {
     Write-Log "adopting running ComfyUI pid $($old[0].ProcessId)"
     $p = Get-Process -Id $old[0].ProcessId -ErrorAction SilentlyContinue
@@ -61,6 +62,7 @@ while ($true) {
     $err = Join-Path $Root 'casa\comfyui.err.log'
     foreach ($f in $out, $err) { if ((Test-Path $f) -and (Get-Item $f).Length -gt 5MB) { Move-Item $f "$f.1" -Force } }
     $argv = @('-s', "`"$Main`"", '--windows-standalone-build', '--listen', '127.0.0.1', '--port', "$Port", '--disable-auto-launch')
+    Write-Log "starting ComfyUI: $Py $($argv -join ' ')"
     $p = Start-Process -FilePath $Py -ArgumentList $argv -WorkingDirectory $Portable -WindowStyle Hidden -PassThru `
       -RedirectStandardOutput $out -RedirectStandardError $err
     Write-Log "ComfyUI started, pid $($p.Id)"
