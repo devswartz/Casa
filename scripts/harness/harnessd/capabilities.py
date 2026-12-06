@@ -1,5 +1,6 @@
 """GET /v1/capabilities (§7). Static part (engines, models, workflows) is cached
 and recomputed after installs; GPU, lock and disk are live."""
+import os
 import shutil
 import threading
 import time
@@ -42,7 +43,6 @@ class Capabilities:
                     files = []
                     for f in m["files"]:
                         p = self.models.path(f)
-                        import os
                         files.append({"path": f["file"], "bytes": os.path.getsize(p) if os.path.isfile(p) else (f.get("size") or 0)})
                     d = {"id": m["id"], "engine": m["engine"], "files": files, "installed": self.models.installed(m),
                          "gated": m["gated"], "licence": m["licence"], "vram_mb": m.get("vram_mb")}

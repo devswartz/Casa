@@ -2,7 +2,6 @@
 with a temp root, the fake engine, and injected NVML / ComfyUI doubles."""
 import http.client
 import json
-import os
 import sys
 import threading
 import time

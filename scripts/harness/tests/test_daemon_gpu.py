@@ -1,7 +1,6 @@
 """GPU serialisation, CPU concurrency, imagegen leases, yield-to-Devon, ComfyUI /free."""
 import json
 import os
-import threading
 import time
 
 from conftest import NoNvml, assert_valid
@@ -50,7 +49,7 @@ def test_cpu_slots_cap(make_harness):
     c = h.c
     s, a = c.submit([{"engine": "fake", "op": "cpu_sleep", "params": {"sleep_s": 0.6}}])
     s, b = c.submit([{"engine": "fake", "op": "cpu_sleep", "params": {"sleep_s": 0.6}}])
-    w = c.wait(b["id"], states=("queued",))
+    c.wait(b["id"], states=("queued",))
     c.wait(a["id"]), c.wait(b["id"])
     assert not overlaps(spans(h, a["id"], "cpu_sleep"), spans(h, b["id"], "cpu_sleep"))
 

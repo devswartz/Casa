@@ -6,7 +6,6 @@ import json
 import os
 import re
 
-from . import util
 from .util import ApiError
 
 _FULL = re.compile(r"^\{\{(!?)([A-Za-z0-9_]+)\}\}$")

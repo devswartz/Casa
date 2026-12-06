@@ -15,7 +15,7 @@ import statistics
 import threading
 import time
 
-from . import VERSION, util
+from . import util
 from .assets import rmtree
 from .gpu import Cancelled, DevonBusy
 from .spawn import StepProcess
