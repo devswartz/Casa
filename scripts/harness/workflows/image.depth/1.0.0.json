@@ -79,7 +79,8 @@
         "high_pct": "{{high_pct}}",
         "steps": "{{steps}}",
         "ensemble": "{{ensemble}}",
-        "seed": "{{seed}}"
+        "seed": "{{seed}}",
+        "invert_marigold": "{{!invert}}"
       },
       "timeout_s": 900,
       "inputs": {

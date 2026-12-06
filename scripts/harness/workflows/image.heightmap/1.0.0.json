@@ -60,9 +60,9 @@
         "default": 1.0
       },
       "normal_strength": {
-        "description": "",
+        "description": "relief height in pixels for a full black-to-white change",
         "type": "number",
-        "default": 3.0
+        "default": 30.0
       }
     }
   },

@@ -31,9 +31,9 @@
         "default": 1024
       },
       "strength": {
-        "description": "height method",
+        "description": "height method: relief height in pixels for a full black-to-white change",
         "type": "number",
-        "default": 4.0
+        "default": 30.0
       },
       "convention": {
         "description": "height method",

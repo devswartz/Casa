@@ -298,64 +298,46 @@
       "engine": "comfyui",
       "files": [
         {
+          "file": "comfy/LLM/Florence-2-large/config.json",
+          "url": "https://huggingface.co/microsoft/Florence-2-large/resolve/main/config.json",
+          "sha256": "6f8a8f92a74ce18b5c1e5646b4a8222477dd1ac49f31b953e75d6fc3e0f8583a",
+          "size": 2445
+        },
+        {
+          "file": "comfy/LLM/Florence-2-large/generation_config.json",
+          "url": "https://huggingface.co/microsoft/Florence-2-large/resolve/main/generation_config.json",
+          "sha256": "30e9865458ecc8ee931eeeb43f44f1d169c5ab95be39e0072142a7a6b8f31990",
+          "size": 51
+        },
+        {
           "file": "comfy/LLM/Florence-2-large/model.safetensors",
           "url": "https://huggingface.co/microsoft/Florence-2-large/resolve/main/model.safetensors",
           "sha256": "4f38ce741c6b71188fe2b3419a55e11917a8a7b321ae2e63c61da0191b0ebad7",
           "size": 1553563458
         },
         {
-          "file": "comfy/LLM/Florence-2-large/config.json",
-          "url": "https://huggingface.co/microsoft/Florence-2-large/resolve/main/config.json",
-          "sha256": null,
-          "size": null
-        },
-        {
           "file": "comfy/LLM/Florence-2-large/preprocessor_config.json",
           "url": "https://huggingface.co/microsoft/Florence-2-large/resolve/main/preprocessor_config.json",
-          "sha256": null,
-          "size": null
+          "sha256": "2f5921bbc53c7cc04251e1027b45b1cec726276be6db23d1bb40641bfbe2cf29",
+          "size": 806
         },
         {
           "file": "comfy/LLM/Florence-2-large/tokenizer.json",
           "url": "https://huggingface.co/microsoft/Florence-2-large/resolve/main/tokenizer.json",
-          "sha256": null,
-          "size": null
+          "sha256": "847bbeab6174d66a88898f729d52fa8d355fafe1bea101cf960dd404581df70e",
+          "size": 1355863
         },
         {
           "file": "comfy/LLM/Florence-2-large/tokenizer_config.json",
           "url": "https://huggingface.co/microsoft/Florence-2-large/resolve/main/tokenizer_config.json",
-          "sha256": null,
-          "size": null
+          "sha256": "79ffcf43af8ebda99d165f61d243180da2e2639952e41e71e11611c18770489c",
+          "size": 34
         },
         {
           "file": "comfy/LLM/Florence-2-large/vocab.json",
           "url": "https://huggingface.co/microsoft/Florence-2-large/resolve/main/vocab.json",
-          "sha256": null,
-          "size": null
-        },
-        {
-          "file": "comfy/LLM/Florence-2-large/generation_config.json",
-          "url": "https://huggingface.co/microsoft/Florence-2-large/resolve/main/generation_config.json",
-          "sha256": null,
-          "size": null
-        },
-        {
-          "file": "comfy/LLM/Florence-2-large/added_tokens.json",
-          "url": "https://huggingface.co/microsoft/Florence-2-large/resolve/main/added_tokens.json",
-          "sha256": null,
-          "size": null
-        },
-        {
-          "file": "comfy/LLM/Florence-2-large/special_tokens_map.json",
-          "url": "https://huggingface.co/microsoft/Florence-2-large/resolve/main/special_tokens_map.json",
-          "sha256": null,
-          "size": null
-        },
-        {
-          "file": "comfy/LLM/Florence-2-large/merges.txt",
-          "url": "https://huggingface.co/microsoft/Florence-2-large/resolve/main/merges.txt",
-          "sha256": null,
-          "size": null
+          "sha256": "394fdc63c71aabe0a9b97117f5d62fb5fcc4d59b2b3ea929a3929e6a53217b3c",
+          "size": 1099884
         }
       ],
       "licence": "mit",
@@ -437,7 +419,7 @@
         {
           "file": "comfy/upscale_models/003_realSR_BSRGAN_DFO_s64w8_SwinIR-M_x4_GAN.pth",
           "url": "https://github.com/JingyunLiang/SwinIR/releases/download/v0.0/003_realSR_BSRGAN_DFO_s64w8_SwinIR-M_x4_GAN.pth",
-          "sha256": null,
+          "sha256": "b9afb61e65e04eb7f8aba5095d070bbe9af28df76acd0c9405aeb33b814bcfc6",
           "size": 67129861
         }
       ],
@@ -451,22 +433,76 @@
       "engine": "comfyui",
       "files": [
         {
-          "file": "comfy/diffusers/marigold-depth-v1-1/unet/diffusion_pytorch_model.fp16.safetensors",
-          "url": "https://huggingface.co/prs-eth/marigold-depth-v1-1/resolve/main/unet/diffusion_pytorch_model.fp16.safetensors",
-          "sha256": null,
-          "size": null
+          "file": "comfy/diffusers/marigold-depth-v1-1/model_index.json",
+          "url": "https://huggingface.co/prs-eth/marigold-depth-v1-1/resolve/main/model_index.json",
+          "sha256": "01615d7294b12254a0168c42accee16706c72a968a5e67d8b11bd49d82ccff5a",
+          "size": 534
+        },
+        {
+          "file": "comfy/diffusers/marigold-depth-v1-1/scheduler/scheduler_config.json",
+          "url": "https://huggingface.co/prs-eth/marigold-depth-v1-1/resolve/main/scheduler/scheduler_config.json",
+          "sha256": "cfc0025ded5b6627bd0391b2670c057339cfedd2824e0edc8c970e63e2cd28d5",
+          "size": 533
+        },
+        {
+          "file": "comfy/diffusers/marigold-depth-v1-1/text_encoder/config.json",
+          "url": "https://huggingface.co/prs-eth/marigold-depth-v1-1/resolve/main/text_encoder/config.json",
+          "sha256": "6b34b0bf6cff02e2afe88145740ef5e0316caf7add8307c8ec0b021a7923cc42",
+          "size": 633
         },
         {
           "file": "comfy/diffusers/marigold-depth-v1-1/text_encoder/model.fp16.safetensors",
           "url": "https://huggingface.co/prs-eth/marigold-depth-v1-1/resolve/main/text_encoder/model.fp16.safetensors",
-          "sha256": null,
-          "size": null
+          "sha256": "681c555376658c81dc273f2d737a2aeb23ddb6d1d8e5b3a7064636d359a22668",
+          "size": 680821096
+        },
+        {
+          "file": "comfy/diffusers/marigold-depth-v1-1/tokenizer/merges.txt",
+          "url": "https://huggingface.co/prs-eth/marigold-depth-v1-1/resolve/main/tokenizer/merges.txt",
+          "sha256": "9fd691f7c8039210e0fced15865466c65820d09b63988b0174bfe25de299051a",
+          "size": 524619
+        },
+        {
+          "file": "comfy/diffusers/marigold-depth-v1-1/tokenizer/special_tokens_map.json",
+          "url": "https://huggingface.co/prs-eth/marigold-depth-v1-1/resolve/main/tokenizer/special_tokens_map.json",
+          "sha256": "f118ab3a983206e4f32583448de6bd6aae4ee21869135cef1f5848a753cdaab6",
+          "size": 460
+        },
+        {
+          "file": "comfy/diffusers/marigold-depth-v1-1/tokenizer/tokenizer_config.json",
+          "url": "https://huggingface.co/prs-eth/marigold-depth-v1-1/resolve/main/tokenizer/tokenizer_config.json",
+          "sha256": "87a3154f0990fd992fd59f9d42c39520155b3d77cd543efe3f2bf011726f379d",
+          "size": 824
+        },
+        {
+          "file": "comfy/diffusers/marigold-depth-v1-1/tokenizer/vocab.json",
+          "url": "https://huggingface.co/prs-eth/marigold-depth-v1-1/resolve/main/tokenizer/vocab.json",
+          "sha256": "e089ad92ba36837a0d31433e555c8f45fe601ab5c221d4f607ded32d9f7a4349",
+          "size": 1059962
+        },
+        {
+          "file": "comfy/diffusers/marigold-depth-v1-1/unet/config.json",
+          "url": "https://huggingface.co/prs-eth/marigold-depth-v1-1/resolve/main/unet/config.json",
+          "sha256": "4f736bc367b019e5ea906ad1ed846c8d286dd0c34e0248cfc823f1473161231b",
+          "size": 1813
+        },
+        {
+          "file": "comfy/diffusers/marigold-depth-v1-1/unet/diffusion_pytorch_model.fp16.safetensors",
+          "url": "https://huggingface.co/prs-eth/marigold-depth-v1-1/resolve/main/unet/diffusion_pytorch_model.fp16.safetensors",
+          "sha256": "890a2a9efc296e10c09a6ee7c1267a91dc72adb256ae6040bcf1a12c10521f4c",
+          "size": 1731927776
+        },
+        {
+          "file": "comfy/diffusers/marigold-depth-v1-1/vae/config.json",
+          "url": "https://huggingface.co/prs-eth/marigold-depth-v1-1/resolve/main/vae/config.json",
+          "sha256": "d69281aa3f6a0f3c41aaf6778e35464fc6ee8a92e6ac8a8b1eb679f6df6423eb",
+          "size": 611
         },
         {
           "file": "comfy/diffusers/marigold-depth-v1-1/vae/diffusion_pytorch_model.fp16.safetensors",
           "url": "https://huggingface.co/prs-eth/marigold-depth-v1-1/resolve/main/vae/diffusion_pytorch_model.fp16.safetensors",
-          "sha256": null,
-          "size": null
+          "sha256": "3e4c08995484ee61270175e9e7a072b66a6e4eeb5f0c266667fe1f45b90daf9a",
+          "size": 167335342
         }
       ],
       "licence": "openrail++-m",
@@ -474,29 +510,83 @@
       "commercial": "yes, use restrictions",
       "vram_mb": 4000,
       "licence_url": "https://huggingface.co/prs-eth/marigold-depth-v1-1",
-      "notes": "diffusers layout, fp16 only (the node downloads *.json *.txt *fp16* on first use; small config/tokenizer files are not listed here)."
+      "notes": "diffusers layout, fp16 weights only (the node downloads *.json *.txt *fp16* on first use)."
     },
     {
       "id": "marigold.normals.v1_1",
       "engine": "comfyui",
       "files": [
         {
-          "file": "comfy/diffusers/marigold-normals-v1-1/unet/diffusion_pytorch_model.fp16.safetensors",
-          "url": "https://huggingface.co/prs-eth/marigold-normals-v1-1/resolve/main/unet/diffusion_pytorch_model.fp16.safetensors",
-          "sha256": null,
-          "size": null
+          "file": "comfy/diffusers/marigold-normals-v1-1/model_index.json",
+          "url": "https://huggingface.co/prs-eth/marigold-normals-v1-1/resolve/main/model_index.json",
+          "sha256": "2a9df1f02d91e9b8da08dea89768368dadb647d52f07e207f1f6fce88507877e",
+          "size": 512
+        },
+        {
+          "file": "comfy/diffusers/marigold-normals-v1-1/scheduler/scheduler_config.json",
+          "url": "https://huggingface.co/prs-eth/marigold-normals-v1-1/resolve/main/scheduler/scheduler_config.json",
+          "sha256": "506414f187b3d1e96d8b3e121bca0e35158ece49b76b34d22dd756ca6332bd76",
+          "size": 533
+        },
+        {
+          "file": "comfy/diffusers/marigold-normals-v1-1/text_encoder/config.json",
+          "url": "https://huggingface.co/prs-eth/marigold-normals-v1-1/resolve/main/text_encoder/config.json",
+          "sha256": "6b34b0bf6cff02e2afe88145740ef5e0316caf7add8307c8ec0b021a7923cc42",
+          "size": 633
         },
         {
           "file": "comfy/diffusers/marigold-normals-v1-1/text_encoder/model.fp16.safetensors",
           "url": "https://huggingface.co/prs-eth/marigold-normals-v1-1/resolve/main/text_encoder/model.fp16.safetensors",
-          "sha256": null,
-          "size": null
+          "sha256": "bc1827c465450322616f06dea41596eac7d493f4e95904dcb51f0fc745c4e13f",
+          "size": 680820392
+        },
+        {
+          "file": "comfy/diffusers/marigold-normals-v1-1/tokenizer/merges.txt",
+          "url": "https://huggingface.co/prs-eth/marigold-normals-v1-1/resolve/main/tokenizer/merges.txt",
+          "sha256": "9fd691f7c8039210e0fced15865466c65820d09b63988b0174bfe25de299051a",
+          "size": 524619
+        },
+        {
+          "file": "comfy/diffusers/marigold-normals-v1-1/tokenizer/special_tokens_map.json",
+          "url": "https://huggingface.co/prs-eth/marigold-normals-v1-1/resolve/main/tokenizer/special_tokens_map.json",
+          "sha256": "f118ab3a983206e4f32583448de6bd6aae4ee21869135cef1f5848a753cdaab6",
+          "size": 460
+        },
+        {
+          "file": "comfy/diffusers/marigold-normals-v1-1/tokenizer/tokenizer_config.json",
+          "url": "https://huggingface.co/prs-eth/marigold-normals-v1-1/resolve/main/tokenizer/tokenizer_config.json",
+          "sha256": "516314ccab66918d7cb647480ac27abd3520d14e1e5825aac99f50c851c16071",
+          "size": 855
+        },
+        {
+          "file": "comfy/diffusers/marigold-normals-v1-1/tokenizer/vocab.json",
+          "url": "https://huggingface.co/prs-eth/marigold-normals-v1-1/resolve/main/tokenizer/vocab.json",
+          "sha256": "e089ad92ba36837a0d31433e555c8f45fe601ab5c221d4f607ded32d9f7a4349",
+          "size": 1059962
+        },
+        {
+          "file": "comfy/diffusers/marigold-normals-v1-1/unet/config.json",
+          "url": "https://huggingface.co/prs-eth/marigold-normals-v1-1/resolve/main/unet/config.json",
+          "sha256": "33797898bbc3da990e861614bb8d132cd950f3fcfabcf2f95feb722a52598e8a",
+          "size": 1813
+        },
+        {
+          "file": "comfy/diffusers/marigold-normals-v1-1/unet/diffusion_pytorch_model.fp16.safetensors",
+          "url": "https://huggingface.co/prs-eth/marigold-normals-v1-1/resolve/main/unet/diffusion_pytorch_model.fp16.safetensors",
+          "sha256": "e90ff52ea6b56275a633cab0138ef8448fb5cffc9c1f283fb13520233b46d947",
+          "size": 1731927776
+        },
+        {
+          "file": "comfy/diffusers/marigold-normals-v1-1/vae/config.json",
+          "url": "https://huggingface.co/prs-eth/marigold-normals-v1-1/resolve/main/vae/config.json",
+          "sha256": "52dbd493c4a9bd8d46867790f61f0bc4bc441d509ada5e07ce6c1c81c3c89da5",
+          "size": 711
         },
         {
           "file": "comfy/diffusers/marigold-normals-v1-1/vae/diffusion_pytorch_model.fp16.safetensors",
           "url": "https://huggingface.co/prs-eth/marigold-normals-v1-1/resolve/main/vae/diffusion_pytorch_model.fp16.safetensors",
-          "sha256": null,
-          "size": null
+          "sha256": "3e4c08995484ee61270175e9e7a072b66a6e4eeb5f0c266667fe1f45b90daf9a",
+          "size": 167335342
         }
       ],
       "licence": "openrail++-m",
@@ -504,7 +594,7 @@
       "commercial": "yes, use restrictions",
       "vram_mb": 4000,
       "licence_url": "https://huggingface.co/prs-eth/marigold-normals-v1-1",
-      "notes": "diffusers layout, fp16 only (the node downloads *.json *.txt *fp16* on first use; small config/tokenizer files are not listed here)."
+      "notes": "diffusers layout, fp16 weights only (the node downloads *.json *.txt *fp16* on first use)."
     }
   ]
 }

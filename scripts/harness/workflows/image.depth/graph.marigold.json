@@ -50,7 +50,7 @@
    ],
    "low_pct": "{{low_pct|1.0}}",
    "high_pct": "{{high_pct|99.0}}",
-   "invert": "{{invert|false}}",
+   "invert": "{{invert_marigold|true}}",
    "gamma": 1.0
   }
  },

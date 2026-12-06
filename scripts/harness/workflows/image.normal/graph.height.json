@@ -12,7 +12,7 @@
     "1",
     0
    ],
-   "strength": "{{strength|4.0}}",
+   "strength": "{{strength|30.0}}",
    "convention": "{{convention|opengl}}",
    "wrap": "{{wrap|false}}"
   }
