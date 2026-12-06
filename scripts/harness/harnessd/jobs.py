@@ -821,6 +821,24 @@ class JobManager:
             if not whole:
                 self.slots.release(holder)
 
+    def _next_gpu_engine(self, lv, idx):
+        """Engine id of the GPU step that will run after step idx: the rest of this job first, else the earliest
+        job still waiting for the GPU. None when nothing GPU-bound is known to follow."""
+        with self.lock:
+            spec = lv.doc["spec"]
+            for sp, st in zip(spec["steps"][idx + 1:], lv.doc["steps"][idx + 1:]):
+                if st["state"] in ("queued", "waiting_gpu") and sp["gpu"]:
+                    return sp["engine"]
+            others = sorted((o.doc for o in self.live.values()
+                             if o is not lv and o.doc["state"] in ("queued", "waiting_gpu")
+                             and not o.doc["spec"].get("whole_gpu")),
+                            key=lambda d: d["created_at"])
+            for d in others:
+                for sp, st in zip(d["spec"]["steps"], d["steps"]):
+                    if st["state"] in ("queued", "waiting_gpu") and sp["gpu"]:
+                        return sp["engine"]
+        return None
+
     def _exec_step(self, lv, idx, eng, cls, attempt_start, t_queued, t_granted, params_override):
         doc = lv.doc
         jid = doc["id"]
@@ -830,6 +848,11 @@ class JobManager:
         params = dict(sp["params"])
         if params_override:
             params.update(params_override)
+        if (cls == "gpu" and sp["engine"] == "comfyui" and "free" not in params
+                and self._next_gpu_engine(lv, idx) == "comfyui"):
+            # warm reuse (§3.3): the next GPU step is ComfyUI too, so keep its models loaded. Any other engine
+            # that takes the GPU later still triggers /free first (GpuScheduler._free_before).
+            params["free"] = False
         sdir = os.path.join(jd, "steps", "%03d-%s" % (st["n"], st["name"]))
         if os.path.isdir(sdir):   # a retried step starts clean; the earlier attempt's log is kept
             for fn in ("response.json", "request.json"):
