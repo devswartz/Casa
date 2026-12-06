@@ -51,23 +51,11 @@
  },
  "steps": [
   {
-   "name": "rembg",
-   "engine": "hunyuan3d21",
-   "op": "rembg",
-   "inputs": {
-    "image": "input:image"
-   },
-   "params": {
-    "model": "{{rembg_model}}",
-    "keep_alpha": true
-   }
-  },
-  {
    "name": "shape",
    "engine": "hunyuan3d21",
    "op": "shape",
    "inputs": {
-    "image": "step:rembg/image"
+    "image": "input:image"
    },
    "params": {
     "steps": "{{steps}}",
@@ -75,7 +63,8 @@
     "guidance": "{{guidance}}",
     "num_chunks": "{{num_chunks}}",
     "max_faces": "{{max_faces}}",
-    "seed": "{{seed}}"
+    "seed": "{{seed}}",
+    "rembg_model": "{{rembg_model}}"
    }
   },
   {
