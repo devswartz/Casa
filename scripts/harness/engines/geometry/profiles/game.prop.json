@@ -1,0 +1,9 @@
+{"id": "game.prop", "title": "Real-time prop", "pass_fail": true, "requires_known_units": false,
+ "thresholds": {"max_triangles": 20000, "max_uv_overlap_pct": 0.0, "max_uv_oob_pct": 0.0,
+                "texel_density_px_per_m": {"min": 256, "max": 4096}, "texture_px": 2048, "max_components": 8,
+                "wall_samples": 4000, "min_wall_mm": 0.0},
+ "checks": [
+  {"id": "tri_budget", "severity": "error"}, {"id": "no_degenerate_faces", "severity": "error"},
+  {"id": "no_nonmanifold_edges", "severity": "warning"}, {"id": "uv_present", "severity": "error"},
+  {"id": "uv_overlap", "severity": "error"}, {"id": "uv_in_bounds", "severity": "error"},
+  {"id": "texel_density", "severity": "warning"}, {"id": "component_count", "severity": "warning"}]}

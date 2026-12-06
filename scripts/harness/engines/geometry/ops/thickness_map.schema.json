@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": true,
+  "properties": {
+    "units": {
+      "enum": [
+        "mm",
+        "cm",
+        "m",
+        "in"
+      ],
+      "description": "Unit of the input file's coordinates. Omit to use the unit embedded in the file, else mm (assumed)."
+    },
+    "threshold_mm": {
+      "type": "number",
+      "default": 1.0
+    },
+    "vmax_mm": {
+      "type": "number"
+    },
+    "samples": {
+      "type": "integer",
+      "default": 20000
+    },
+    "voxel_res": {
+      "type": "integer"
+    },
+    "seed": {
+      "type": "integer"
+    }
+  }
+}

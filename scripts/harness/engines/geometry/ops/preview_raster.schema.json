@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": true,
+  "properties": {
+    "units": {
+      "enum": [
+        "mm",
+        "cm",
+        "m",
+        "in"
+      ],
+      "description": "Unit of the input file's coordinates. Omit to use the unit embedded in the file, else mm (assumed)."
+    },
+    "size": {
+      "type": "integer",
+      "default": 768
+    },
+    "views": {
+      "type": "array",
+      "items": {
+        "enum": [
+          "front",
+          "back",
+          "left",
+          "right",
+          "top",
+          "iso"
+        ]
+      }
+    },
+    "lines": {
+      "type": "boolean"
+    },
+    "max_faces": {
+      "type": "integer"
+    }
+  }
+}
