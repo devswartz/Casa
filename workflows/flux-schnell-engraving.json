@@ -1,0 +1,38 @@
+{
+  "casa": {
+    "name": "flux-schnell-engraving",
+    "about": "Text to image with FLUX.1-schnell fp8 (Apache-2.0), tuned for laser engraving: high-contrast black-and-white line art, then a hard threshold to pure black and white. `prompt` is the ComfyUI API-format graph; casa (src/imagegen.ts) fills the inputs named in `inputs` and removes the nodes of the output it does not want. To use it by hand in ComfyUI: load the `prompt` object (API format).",
+    "model": "flux1-schnell-fp8.safetensors",
+    "defaults": { "width": 1024, "height": 1024, "steps": 4, "cfg": 1, "threshold": 0.5 },
+    "style": {
+      "prefix": "black and white laser engraving artwork, high-contrast monochrome line art, bold clean black ink lines on a plain pure white background, woodcut and linocut illustration style, crisp sharp edges, solid black fills, ",
+      "suffix": ", no gray shading, no gradients, no color, no photo, no text, no watermark, centered, isolated on white",
+      "negative": "color, grayscale shading, gradient, blur, soft focus, photograph, 3d render, noise, texture background, text, watermark, signature, frame"
+    },
+    "inputs": {
+      "model": ["1", "ckpt_name"],
+      "prompt": ["2", "text"],
+      "negative": ["3", "text"],
+      "width": ["4", "width"],
+      "height": ["4", "height"],
+      "seed": ["5", "seed"],
+      "steps": ["5", "steps"],
+      "cfg": ["5", "cfg"],
+      "threshold": ["9", "value"]
+    },
+    "outputs": { "bw": { "save": "11", "nodes": ["8", "9", "10", "11"] }, "raw": { "save": "7", "nodes": ["7"] } }
+  },
+  "prompt": {
+    "1": { "class_type": "CheckpointLoaderSimple", "inputs": { "ckpt_name": "flux1-schnell-fp8.safetensors" } },
+    "2": { "class_type": "CLIPTextEncode", "inputs": { "text": "", "clip": ["1", 1] } },
+    "3": { "class_type": "CLIPTextEncode", "inputs": { "text": "", "clip": ["1", 1] } },
+    "4": { "class_type": "EmptySD3LatentImage", "inputs": { "width": 1024, "height": 1024, "batch_size": 1 } },
+    "5": { "class_type": "KSampler", "inputs": { "model": ["1", 0], "positive": ["2", 0], "negative": ["3", 0], "latent_image": ["4", 0], "seed": 0, "steps": 4, "cfg": 1, "sampler_name": "euler", "scheduler": "simple", "denoise": 1 } },
+    "6": { "class_type": "VAEDecode", "inputs": { "samples": ["5", 0], "vae": ["1", 2] } },
+    "7": { "class_type": "SaveImage", "inputs": { "images": ["6", 0], "filename_prefix": "casa/raw" } },
+    "8": { "class_type": "ImageToMask", "inputs": { "image": ["6", 0], "channel": "red" } },
+    "9": { "class_type": "ThresholdMask", "inputs": { "mask": ["8", 0], "value": 0.5 } },
+    "10": { "class_type": "MaskToImage", "inputs": { "mask": ["9", 0] } },
+    "11": { "class_type": "SaveImage", "inputs": { "images": ["10", 0], "filename_prefix": "casa/bw" } }
+  }
+}

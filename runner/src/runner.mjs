@@ -23,6 +23,7 @@ import { AccountBook } from './accounts.mjs';
 import { overageOf, windowsOf } from './normalize.mjs';
 import { EXIT_UPDATED, UpdateRefused } from './update.mjs';
 import { sendWake } from './wake.mjs';
+import { comfyCall, generateImage, runWorkflow, imageStatus } from './comfy.mjs';
 import { AutoResume, CONTINUE_TEXT, SWITCH_TEXT } from './autoresume.mjs';
 import { saveToLibrary, libraryList, libraryGet, libraryDelete, libraryShare, libraryRevoke } from './library-save.mjs';
 
@@ -45,6 +46,8 @@ import { saveToLibrary, libraryList, libraryGet, libraryDelete, libraryShare, li
  *
  * `wake1`: op `wake {mac, broadcast, ip?}` sends a Wake-on-LAN magic packet
  * for a sleeping machine casa cannot reach (src/wake.mjs).
+ * `comfy1`: op `comfy {method, path, json?}` calls the ComfyUI on this machine
+ * at 127.0.0.1:8188 for casa's image generator (src/comfy.mjs, allowed routes only).
  *
  * `projects1` (only when the runner knows its config file's path): op
  * `add_project {name, path}` adds a project live, written to the config file
@@ -63,7 +66,7 @@ import { saveToLibrary, libraryList, libraryGet, libraryDelete, libraryShare, li
  * itself after the reset (src/autoresume.mjs); its stream carries
  * `autoresume` events, and op `autoresume_cancel {sid}` turns it off.
  */
-export const RUNNER_FEATURES = Object.freeze(['team1', 'handoff1', 'accounts1', 'retire1', 'update1', 'wake1', 'projects1', 'browse1', 'resume1', 'mkdir1']);
+export const RUNNER_FEATURES = Object.freeze(['team1', 'handoff1', 'accounts1', 'retire1', 'update1', 'wake1', 'projects1', 'browse1', 'resume1', 'mkdir1', 'comfy1']);
 
 /** A team node in one of these is finished or put away: an auto-resume never wakes it. */
 export const NO_RESUME_STATES = Object.freeze(['stopped', 'rotated', 'rotating', 'done', 'failed', 'blocked']);
@@ -225,6 +228,13 @@ export class Runner {
         ? (node, args, signal) => saveToLibrary({ ...this.o.casaHttp, sid: node.sid, cwd: node.cwd, args, signal })
         : null),
       libraryOps: this.o.libraryOps ?? (this.o.casaHttp ? Object.fromEntries(Object.entries({ list: libraryList, get: libraryGet, delete: libraryDelete, share: libraryShare, revoke: libraryRevoke })
+        .map(([k, fn]) => [k, (node, args, signal) => fn({ ...this.o.casaHttp, sid: node.sid, cwd: node.cwd, args, signal })])) : null),
+      // generate_image: casa runs the job on its image machine (any runner may ask) and saves the result in the Library.
+      generateImage: this.o.generateImage ?? (this.o.casaHttp
+        ? (node, args, signal) => generateImage({ ...this.o.casaHttp, sid: node.sid, cwd: node.cwd, args, signal,
+          download: (g) => libraryGet({ ...this.o.casaHttp, sid: node.sid, cwd: node.cwd, args: g, signal }) })
+        : null),
+      imageOps: this.o.imageOps ?? (this.o.casaHttp ? Object.fromEntries(Object.entries({ run: runWorkflow, status: imageStatus })
         .map(([k, fn]) => [k, (node, args, signal) => fn({ ...this.o.casaHttp, sid: node.sid, cwd: node.cwd, args, signal })])) : null),
       wakeDebounceMs: this.o.wakeDebounceMs,
       gateSettleMs: this.o.gateSettleMs,
@@ -931,6 +941,7 @@ export class Runner {
       }
       case 'self_update': return await this.selfUpdate(a);
       case 'wake': return await (this.o.wake ?? sendWake)({ mac: a.mac, broadcast: a.broadcast, ip: a.ip });
+      case 'comfy': return await (this.o.comfy ?? comfyCall)({ method: a.method, path: a.path, json: a.json, upload: a.upload });
       default: throw new Error(`unknown op ${op}`);
     }
   }

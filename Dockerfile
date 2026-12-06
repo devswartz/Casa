@@ -17,6 +17,12 @@ COPY docker-compose.yml .gitignore .env.example ./
 # test/library-agent.test.mjs drives the runner's save client against the real
 # server routes; test/library.test.mjs reads .env.example. Build stage only.
 COPY runner/src/library-save.mjs ./runner/src/
+# test/imagegen.test.mjs drives the runner's generate_image client (which uses
+# library-save.mjs's HTTP helper) against the real routes. Build stage only.
+COPY runner/src/comfy.mjs ./runner/src/
+# The image generator's workflow (src/imagegen.ts reads ../workflows/ beside
+# dist/). Tests read it here; the runtime stage copies it again below.
+COPY workflows ./workflows
 # test/pwa.test.mjs reads this Dockerfile to assert its asset-stamp sed still
 # covers every module import. Build stage only, like the two files above.
 COPY Dockerfile ./
@@ -77,6 +83,8 @@ COPY web ./web
 # The repo's docs/, read by the Docs reader (src/docs.ts, CASA_DOCS_DIR defaults
 # to /app/docs). Baked in rather than mounted so they update with each deploy.
 COPY docs ./docs
+# The image generator's ComfyUI workflow (src/imagegen.ts, docs/image-gen.md).
+COPY workflows ./workflows
 # Stamp every asset URL with a hash of the assets themselves.
 #
 # Cloudflare hands browsers `max-age=14400` for static files whatever the
