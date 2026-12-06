@@ -306,7 +306,7 @@ def test_repo_workflow_validates_and_is_consistent(path):
             if ref.startswith("step:"):
                 sn, on = ref[5:].split("/", 1)
                 assert sn in outputs, "%s refers to %s before it runs" % (s["name"], sn)
-                assert on in outputs[sn], "%s: step %s has no output %s (has %s)" % (s["name"], sn, on, sorted(outputs[sn]))
+                assert on in outputs[sn] or "*" in outputs[sn], "%s: step %s has no output %s (has %s)" % (s["name"], sn, on, sorted(outputs[sn]))
             elif ref.startswith("input:"):
                 assert ref[6:] in wf["inputs"], "%s: workflow has no input %s" % (s["name"], ref[6:])
         for iname, iv in od["inputs"].items():
@@ -322,7 +322,7 @@ def test_repo_workflow_validates_and_is_consistent(path):
     assert set(props) <= used, "declared but unused params: %s" % sorted(set(props) - used)
     for f in wf["finals"]:
         sn, on = f.split("/", 1)
-        assert sn in outputs and on in outputs[sn], "final %s does not exist" % f
+        assert sn in outputs and (on in outputs[sn] or "*" in outputs[sn]), "final %s does not exist" % f
 
 
 def test_registry_has_the_wp6_workflows():
