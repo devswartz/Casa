@@ -1,116 +1,7 @@
 {
-  "$comment": "Skeleton. sha256 and size stay null until a file is installed and hashed once (install jobs verify sha256 then rename). hunyuan3d21.paint (multi-file) is added by WP5. All URLs and licences are to verify on the model page before install (docs/image-3d-harness.md §12.2). Each engine's own WP adds its entries.",
+  "$comment": "Catalogue. Image (comfyui) entries filled and licence-checked by WP4 on 2026-12-06 (sha256/size are of the files on homepc; null = not hashed yet). Other engines' entries are skeletons until their WP fills them. Licence ids are explained in docs/image-3d-harness.md \u00a712.2.",
   "schema": "harness.models/1",
   "models": [
-    {
-      "id": "flux2.klein.4b",
-      "engine": "comfyui",
-      "files": [
-        {
-          "file": "comfy/diffusion_models/flux-2-klein-4b.safetensors",
-          "url": "https://huggingface.co/black-forest-labs/FLUX.2-klein-4B/resolve/main/flux-2-klein-4b.safetensors",
-          "sha256": null,
-          "size": null
-        }
-      ],
-      "licence": "apache-2.0",
-      "gated": false,
-      "commercial": "yes (to verify)",
-      "vram_mb": 8500,
-      "notes": "URL and licence to verify before install"
-    },
-    {
-      "id": "flux2.klein.9b",
-      "engine": "comfyui",
-      "files": [
-        {
-          "file": "comfy/diffusion_models/flux-2-klein-9b.safetensors",
-          "url": "https://huggingface.co/black-forest-labs/FLUX.2-klein-9B/resolve/main/flux-2-klein-9b.safetensors",
-          "sha256": null,
-          "size": null
-        }
-      ],
-      "licence": "flux-non-commercial",
-      "gated": true,
-      "commercial": "no (personal/non-commercial)",
-      "licence_url": "https://huggingface.co/black-forest-labs/FLUX.2-klein-9B",
-      "notes": "Gated: Devon accepts the licence on Hugging Face. URL to verify"
-    },
-    {
-      "id": "sdxl.base.1_0",
-      "engine": "comfyui",
-      "files": [
-        {
-          "file": "comfy/checkpoints/sd_xl_base_1.0.safetensors",
-          "url": "https://huggingface.co/stabilityai/stable-diffusion-xl-base-1.0/resolve/main/sd_xl_base_1.0.safetensors",
-          "sha256": null,
-          "size": null
-        }
-      ],
-      "licence": "openrail++-m",
-      "gated": false,
-      "commercial": "yes, use restrictions"
-    },
-    {
-      "id": "controlnet.union.sdxl",
-      "engine": "comfyui",
-      "files": [
-        {
-          "file": "comfy/controlnet/controlnet-union-sdxl-promax.safetensors",
-          "url": "https://huggingface.co/xinsir/controlnet-union-sdxl-1.0/resolve/main/diffusion_pytorch_model_promax.safetensors",
-          "sha256": null,
-          "size": null
-        }
-      ],
-      "licence": "apache-2.0",
-      "gated": false,
-      "commercial": "yes (to verify)"
-    },
-    {
-      "id": "depthanything.v2.small",
-      "engine": "comfyui",
-      "files": [
-        {
-          "file": "comfy/depthanything/depth_anything_v2_vits.pth",
-          "url": "https://huggingface.co/depth-anything/Depth-Anything-V2-Small/resolve/main/depth_anything_v2_vits.pth",
-          "sha256": null,
-          "size": null
-        }
-      ],
-      "licence": "apache-2.0",
-      "gated": false,
-      "commercial": "yes"
-    },
-    {
-      "id": "sam2.1.hiera_large",
-      "engine": "comfyui",
-      "files": [
-        {
-          "file": "comfy/sam2/sam2.1_hiera_large.pt",
-          "url": "https://huggingface.co/facebook/sam2.1-hiera-large/resolve/main/sam2.1_hiera_large.pt",
-          "sha256": null,
-          "size": null
-        }
-      ],
-      "licence": "apache-2.0",
-      "gated": false,
-      "commercial": "yes"
-    },
-    {
-      "id": "realesrgan.x4plus",
-      "engine": "comfyui",
-      "files": [
-        {
-          "file": "comfy/upscale_models/RealESRGAN_x4plus.pth",
-          "url": "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.0/RealESRGAN_x4plus.pth",
-          "sha256": null,
-          "size": null
-        }
-      ],
-      "licence": "bsd-3-clause",
-      "gated": false,
-      "commercial": "yes"
-    },
     {
       "id": "hunyuan3d21.dit",
       "engine": "hunyuan3d21",
@@ -174,6 +65,446 @@
       "commercial": "yes under USD 1M annual revenue",
       "licence_url": "https://huggingface.co/stabilityai/stable-point-aware-3d",
       "notes": "Gated: Devon's step"
+    },
+    {
+      "id": "flux2.klein.4b",
+      "engine": "comfyui",
+      "files": [
+        {
+          "file": "comfy/diffusion_models/flux-2-klein-4b.safetensors",
+          "url": "https://huggingface.co/Comfy-Org/flux2-klein-4B/resolve/main/split_files/diffusion_models/flux-2-klein-4b.safetensors",
+          "sha256": "ec3d4e733a771f61c052fb4856c48b336c55eaf2c65487c2a1faeb9bbda7a343",
+          "size": 7751105712
+        }
+      ],
+      "licence": "apache-2.0",
+      "gated": false,
+      "commercial": "yes",
+      "vram_mb": 8500,
+      "licence_url": "https://huggingface.co/black-forest-labs/FLUX.2-klein-4B",
+      "notes": "FLUX.2 Klein 4B distilled, bf16, 4 steps, guidance 1. Text-to-image and reference editing. Needs flux2.klein.text_encoder + flux2.klein.vae. Same file as black-forest-labs/FLUX.2-klein-4B."
+    },
+    {
+      "id": "flux2.klein.text_encoder",
+      "engine": "comfyui",
+      "files": [
+        {
+          "file": "comfy/text_encoders/qwen_3_4b.safetensors",
+          "url": "https://huggingface.co/Comfy-Org/flux2-klein-4B/resolve/main/split_files/text_encoders/qwen_3_4b.safetensors",
+          "sha256": "6c671498573ac2f7a5501502ccce8d2b08ea6ca2f661c458e708f36b36edfc5a",
+          "size": 8044982048
+        }
+      ],
+      "licence": "apache-2.0",
+      "gated": false,
+      "commercial": "yes",
+      "notes": "Qwen3-4B bf16 (CLIPLoader type flux2). The fp4 file (3.8 GB) is not used: Ampere has no fp4 compute."
+    },
+    {
+      "id": "flux2.klein.vae",
+      "engine": "comfyui",
+      "files": [
+        {
+          "file": "comfy/vae/flux2-vae.safetensors",
+          "url": "https://huggingface.co/Comfy-Org/flux2-klein-4B/resolve/main/split_files/vae/flux2-vae.safetensors",
+          "sha256": "868fe7b343cc8f3a19dbcfcafbc3d5f888802be3f89bd81b65b3621a066ce8f3",
+          "size": 336211292
+        }
+      ],
+      "licence": "apache-2.0",
+      "gated": false,
+      "commercial": "yes",
+      "notes": "FLUX.2 VAE as shipped in the Klein 4B Comfy repo (card: Apache-2.0)."
+    },
+    {
+      "id": "flux2.klein.9b",
+      "engine": "comfyui",
+      "files": [
+        {
+          "file": "comfy/diffusion_models/flux-2-klein-9b.safetensors",
+          "url": "https://huggingface.co/black-forest-labs/FLUX.2-klein-9B/resolve/main/flux-2-klein-9b.safetensors",
+          "sha256": null,
+          "size": null
+        }
+      ],
+      "licence": "flux-non-commercial",
+      "gated": true,
+      "commercial": "no (personal/non-commercial)",
+      "licence_url": "https://huggingface.co/black-forest-labs/FLUX.2-klein-9B",
+      "notes": "Gated: Devon accepts the licence at the repo page and puts a read token in C:\\harness\\secrets\\hf_token. NOT installed. File name/URL unverified (gated repo not listable): the Comfy-Org/flux2-klein-9B split files are the likely source; needs qwen_3_8b_fp8mixed text encoder (8.7 GB) and offload on 12 GB."
+    },
+    {
+      "id": "sdxl.base.1_0",
+      "engine": "comfyui",
+      "files": [
+        {
+          "file": "comfy/checkpoints/sd_xl_base_1.0.safetensors",
+          "url": "https://huggingface.co/stabilityai/stable-diffusion-xl-base-1.0/resolve/main/sd_xl_base_1.0.safetensors",
+          "sha256": "31e35c80fc4829d14f90153f4c74cd59c90b779f6afe05a74cd6120b893f7e5b",
+          "size": 6938078334
+        }
+      ],
+      "licence": "openrail++-m",
+      "gated": false,
+      "commercial": "yes, use restrictions",
+      "vram_mb": 7000,
+      "licence_url": "https://huggingface.co/stabilityai/stable-diffusion-xl-base-1.0",
+      "notes": "Refiner not installed (not worth 6 GB on 12 GB: base alone is the workflow default)."
+    },
+    {
+      "id": "sdxl.realvisxl_v5",
+      "engine": "comfyui",
+      "files": [
+        {
+          "file": "comfy/checkpoints/RealVisXL_V5.0_fp16.safetensors",
+          "url": "https://huggingface.co/SG161222/RealVisXL_V5.0/resolve/main/RealVisXL_V5.0_fp16.safetensors",
+          "sha256": "6a35a7855770ae9820a3c931d4964c3817b6d9e3c6f9c4dabb5b3a94e5643b80",
+          "size": 6938065488
+        }
+      ],
+      "licence": "openrail++-m",
+      "gated": false,
+      "commercial": "yes, use restrictions",
+      "vram_mb": 7000,
+      "licence_url": "https://huggingface.co/SG161222/RealVisXL_V5.0",
+      "notes": "Photoreal SDXL finetune."
+    },
+    {
+      "id": "sdxl.inpaint.0_1",
+      "engine": "comfyui",
+      "files": [
+        {
+          "file": "comfy/checkpoints/sd_xl_base_1.0_inpainting_0.1.safetensors",
+          "url": "https://huggingface.co/wangqyqq/sd_xl_base_1.0_inpainting_0.1.safetensors/resolve/main/sd_xl_base_1.0_inpainting_0.1.safetensors",
+          "sha256": "fe1b97fe6544814eb6fc8ce53f04ad8d339ec6946b58b0afd566fcc47813fa8a",
+          "size": 6938069944
+        }
+      ],
+      "licence": "openrail++-m",
+      "gated": false,
+      "commercial": "yes, use restrictions",
+      "vram_mb": 7000,
+      "licence_url": "https://huggingface.co/diffusers/stable-diffusion-xl-1.0-inpainting-0.1",
+      "notes": "Single-file conversion of diffusers/stable-diffusion-xl-1.0-inpainting-0.1 (openrail++). The conversion repo has no licence field of its own."
+    },
+    {
+      "id": "controlnet.union.sdxl",
+      "engine": "comfyui",
+      "files": [
+        {
+          "file": "comfy/controlnet/controlnet-union-sdxl-promax.safetensors",
+          "url": "https://huggingface.co/xinsir/controlnet-union-sdxl-1.0/resolve/main/diffusion_pytorch_model_promax.safetensors",
+          "sha256": "9fae2e50cb431bfcbe05822b59ec2228df545ef27f711dea8949e9f4ed9f7cdc",
+          "size": 2513342408
+        }
+      ],
+      "licence": "apache-2.0",
+      "gated": false,
+      "commercial": "yes",
+      "notes": "Use with SetUnionControlNetType (depth, canny/lineart, normal, tile, repaint ...)."
+    },
+    {
+      "id": "depthanything.v2.small",
+      "engine": "comfyui",
+      "files": [
+        {
+          "file": "comfy/controlnet_aux/depth-anything/Depth-Anything-V2-Small/depth_anything_v2_vits.pth",
+          "url": "https://huggingface.co/depth-anything/Depth-Anything-V2-Small/resolve/main/depth_anything_v2_vits.pth",
+          "sha256": "715fade13be8f229f8a70cc02066f656f2423a59effd0579197bbf57860e1378",
+          "size": 99218434
+        }
+      ],
+      "licence": "apache-2.0",
+      "gated": false,
+      "commercial": "yes",
+      "vram_mb": 1500,
+      "notes": "Default depth model. Auto-downloaded by comfyui_controlnet_aux on first use into the ckpts path."
+    },
+    {
+      "id": "depthanything.v2.base",
+      "engine": "comfyui",
+      "files": [
+        {
+          "file": "comfy/controlnet_aux/depth-anything/Depth-Anything-V2-Base/depth_anything_v2_vitb.pth",
+          "url": "https://huggingface.co/depth-anything/Depth-Anything-V2-Base/resolve/main/depth_anything_v2_vitb.pth",
+          "sha256": "0d2b7002e62d39d655571c371333340bd88f67ab95050c03591555aa05645328",
+          "size": 389961218
+        }
+      ],
+      "licence": "cc-by-nc-4.0",
+      "gated": false,
+      "commercial": "no (non-commercial)",
+      "vram_mb": 2000,
+      "notes": "Personal use only. Large (1.3 GB, also CC-BY-NC) is not installed."
+    },
+    {
+      "id": "dsine.normals",
+      "engine": "comfyui",
+      "files": [
+        {
+          "file": "comfy/controlnet_aux/hr16/Diffusion-Edge/dsine.pt",
+          "url": "https://huggingface.co/hr16/Diffusion-Edge/resolve/main/dsine.pt",
+          "sha256": "629472c66ea9ec83bab6ba7c957ad7d983bb9c91063a54ad74ff5b8229cbf22f",
+          "size": 291298581
+        }
+      ],
+      "licence": "imperial-dsine-noncommercial",
+      "gated": false,
+      "commercial": "no (non-commercial, internal or academic research)",
+      "vram_mb": 1500,
+      "notes": "The weights live in the Diffusion-Edge HF repo (card: MIT) but the DSINE code licence is Imperial College's non-commercial one. A second copy sits in the node's own ckpts\\hr16\\Diffusion-Edge\\ because the node ignores annotator_ckpts_path for this file."
+    },
+    {
+      "id": "sam2.1.hiera_large",
+      "engine": "comfyui",
+      "files": [
+        {
+          "file": "comfy/sam2/sam2.1_hiera_large.safetensors",
+          "url": "https://huggingface.co/Kijai/sam2-safetensors/resolve/main/sam2.1_hiera_large.safetensors",
+          "sha256": "da2b64780d0226cf37773b88a050d6df64552971b4bf97a90d39728377309ebb",
+          "size": 897893808
+        },
+        {
+          "file": "comfy/sam2/sam2.1_hiera_large-fp16.safetensors",
+          "url": "https://huggingface.co/Kijai/sam2-safetensors/resolve/main/sam2.1_hiera_large-fp16.safetensors",
+          "sha256": "278af5296fcc153aa94645a4981e93fe8b7a936a9fa27dbd71e8c850df6d7038",
+          "size": 448999828
+        }
+      ],
+      "licence": "apache-2.0",
+      "gated": false,
+      "commercial": "yes",
+      "vram_mb": 2500,
+      "notes": "The node loads the -fp16 file at precision fp16 (workflow default)."
+    },
+    {
+      "id": "sam2.1.hiera_base_plus",
+      "engine": "comfyui",
+      "files": [
+        {
+          "file": "comfy/sam2/sam2.1_hiera_base_plus.safetensors",
+          "url": "https://huggingface.co/Kijai/sam2-safetensors/resolve/main/sam2.1_hiera_base_plus.safetensors",
+          "sha256": "eb4b5f725c8b68205aa05bbe6b27efc628b18b4b9c7b9bb8218991b86b9a4932",
+          "size": 323474320
+        }
+      ],
+      "licence": "apache-2.0",
+      "gated": false,
+      "commercial": "yes",
+      "vram_mb": 1500
+    },
+    {
+      "id": "florence2.large",
+      "engine": "comfyui",
+      "files": [
+        {
+          "file": "comfy/LLM/Florence-2-large/model.safetensors",
+          "url": "https://huggingface.co/microsoft/Florence-2-large/resolve/main/model.safetensors",
+          "sha256": "4f38ce741c6b71188fe2b3419a55e11917a8a7b321ae2e63c61da0191b0ebad7",
+          "size": 1553563458
+        },
+        {
+          "file": "comfy/LLM/Florence-2-large/config.json",
+          "url": "https://huggingface.co/microsoft/Florence-2-large/resolve/main/config.json",
+          "sha256": null,
+          "size": null
+        },
+        {
+          "file": "comfy/LLM/Florence-2-large/preprocessor_config.json",
+          "url": "https://huggingface.co/microsoft/Florence-2-large/resolve/main/preprocessor_config.json",
+          "sha256": null,
+          "size": null
+        },
+        {
+          "file": "comfy/LLM/Florence-2-large/tokenizer.json",
+          "url": "https://huggingface.co/microsoft/Florence-2-large/resolve/main/tokenizer.json",
+          "sha256": null,
+          "size": null
+        },
+        {
+          "file": "comfy/LLM/Florence-2-large/tokenizer_config.json",
+          "url": "https://huggingface.co/microsoft/Florence-2-large/resolve/main/tokenizer_config.json",
+          "sha256": null,
+          "size": null
+        },
+        {
+          "file": "comfy/LLM/Florence-2-large/vocab.json",
+          "url": "https://huggingface.co/microsoft/Florence-2-large/resolve/main/vocab.json",
+          "sha256": null,
+          "size": null
+        },
+        {
+          "file": "comfy/LLM/Florence-2-large/generation_config.json",
+          "url": "https://huggingface.co/microsoft/Florence-2-large/resolve/main/generation_config.json",
+          "sha256": null,
+          "size": null
+        },
+        {
+          "file": "comfy/LLM/Florence-2-large/added_tokens.json",
+          "url": "https://huggingface.co/microsoft/Florence-2-large/resolve/main/added_tokens.json",
+          "sha256": null,
+          "size": null
+        },
+        {
+          "file": "comfy/LLM/Florence-2-large/special_tokens_map.json",
+          "url": "https://huggingface.co/microsoft/Florence-2-large/resolve/main/special_tokens_map.json",
+          "sha256": null,
+          "size": null
+        },
+        {
+          "file": "comfy/LLM/Florence-2-large/merges.txt",
+          "url": "https://huggingface.co/microsoft/Florence-2-large/resolve/main/merges.txt",
+          "sha256": null,
+          "size": null
+        }
+      ],
+      "licence": "mit",
+      "gated": false,
+      "commercial": "yes",
+      "vram_mb": 2500,
+      "notes": "Loaded with Florence2ModelLoader from models/LLM (a junction to the harness folder)."
+    },
+    {
+      "id": "realesrgan.x4plus",
+      "engine": "comfyui",
+      "files": [
+        {
+          "file": "comfy/upscale_models/RealESRGAN_x4plus.pth",
+          "url": "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.0/RealESRGAN_x4plus.pth",
+          "sha256": "4fa0d38905f75ac06eb49a7951b426670021be3018265fd191d2125df9d682f1",
+          "size": 67040989
+        }
+      ],
+      "licence": "bsd-3-clause",
+      "gated": false,
+      "commercial": "yes",
+      "vram_mb": 1000,
+      "notes": "Default upscaler."
+    },
+    {
+      "id": "ultrasharp.4x",
+      "engine": "comfyui",
+      "files": [
+        {
+          "file": "comfy/upscale_models/4x-UltraSharp.pth",
+          "url": "https://huggingface.co/Kim2091/UltraSharp/resolve/main/4x-UltraSharp.pth",
+          "sha256": "a5812231fc936b42af08a5edba784195495d303d5b3248c24489ef0c4021fe01",
+          "size": 66961958
+        }
+      ],
+      "licence": "cc-by-nc-sa-4.0",
+      "gated": false,
+      "commercial": "no (non-commercial)",
+      "vram_mb": 1000
+    },
+    {
+      "id": "nomos8ksc.4x",
+      "engine": "comfyui",
+      "files": [
+        {
+          "file": "comfy/upscale_models/4xNomos8kSC.safetensors",
+          "url": "https://huggingface.co/Phips/4xNomos8kSC/resolve/main/4xNomos8kSC.safetensors",
+          "sha256": "9e158a603ceb1a21de7159cbdf32c402d1d68d03397f3d6d473d0152fc12122c",
+          "size": 33467822
+        }
+      ],
+      "licence": "cc-by-4.0",
+      "gated": false,
+      "commercial": "yes, with attribution",
+      "vram_mb": 1000
+    },
+    {
+      "id": "nomos2_hq_dat2.4x",
+      "engine": "comfyui",
+      "files": [
+        {
+          "file": "comfy/upscale_models/4xNomos2_hq_dat2.safetensors",
+          "url": "https://huggingface.co/Phips/4xNomos2_hq_dat2/resolve/main/4xNomos2_hq_dat2.safetensors",
+          "sha256": "278c78ba9fd333ace4b02b3aeaa0254428baea20a63d3e995e2e4f8a60173f6f",
+          "size": 139792588
+        }
+      ],
+      "licence": "cc-by-4.0",
+      "gated": false,
+      "commercial": "yes, with attribution",
+      "vram_mb": 3000,
+      "notes": "DAT transformer upscaler: slower, heavier."
+    },
+    {
+      "id": "swinir.realsr_x4",
+      "engine": "comfyui",
+      "files": [
+        {
+          "file": "comfy/upscale_models/003_realSR_BSRGAN_DFO_s64w8_SwinIR-M_x4_GAN.pth",
+          "url": "https://github.com/JingyunLiang/SwinIR/releases/download/v0.0/003_realSR_BSRGAN_DFO_s64w8_SwinIR-M_x4_GAN.pth",
+          "sha256": null,
+          "size": 67129861
+        }
+      ],
+      "licence": "apache-2.0",
+      "gated": false,
+      "commercial": "yes",
+      "vram_mb": 2000
+    },
+    {
+      "id": "marigold.depth.v1_1",
+      "engine": "comfyui",
+      "files": [
+        {
+          "file": "comfy/diffusers/marigold-depth-v1-1/unet/diffusion_pytorch_model.fp16.safetensors",
+          "url": "https://huggingface.co/prs-eth/marigold-depth-v1-1/resolve/main/unet/diffusion_pytorch_model.fp16.safetensors",
+          "sha256": null,
+          "size": null
+        },
+        {
+          "file": "comfy/diffusers/marigold-depth-v1-1/text_encoder/model.fp16.safetensors",
+          "url": "https://huggingface.co/prs-eth/marigold-depth-v1-1/resolve/main/text_encoder/model.fp16.safetensors",
+          "sha256": null,
+          "size": null
+        },
+        {
+          "file": "comfy/diffusers/marigold-depth-v1-1/vae/diffusion_pytorch_model.fp16.safetensors",
+          "url": "https://huggingface.co/prs-eth/marigold-depth-v1-1/resolve/main/vae/diffusion_pytorch_model.fp16.safetensors",
+          "sha256": null,
+          "size": null
+        }
+      ],
+      "licence": "openrail++-m",
+      "gated": false,
+      "commercial": "yes, use restrictions",
+      "vram_mb": 4000,
+      "licence_url": "https://huggingface.co/prs-eth/marigold-depth-v1-1",
+      "notes": "diffusers layout, fp16 only (the node downloads *.json *.txt *fp16* on first use; small config/tokenizer files are not listed here)."
+    },
+    {
+      "id": "marigold.normals.v1_1",
+      "engine": "comfyui",
+      "files": [
+        {
+          "file": "comfy/diffusers/marigold-normals-v1-1/unet/diffusion_pytorch_model.fp16.safetensors",
+          "url": "https://huggingface.co/prs-eth/marigold-normals-v1-1/resolve/main/unet/diffusion_pytorch_model.fp16.safetensors",
+          "sha256": null,
+          "size": null
+        },
+        {
+          "file": "comfy/diffusers/marigold-normals-v1-1/text_encoder/model.fp16.safetensors",
+          "url": "https://huggingface.co/prs-eth/marigold-normals-v1-1/resolve/main/text_encoder/model.fp16.safetensors",
+          "sha256": null,
+          "size": null
+        },
+        {
+          "file": "comfy/diffusers/marigold-normals-v1-1/vae/diffusion_pytorch_model.fp16.safetensors",
+          "url": "https://huggingface.co/prs-eth/marigold-normals-v1-1/resolve/main/vae/diffusion_pytorch_model.fp16.safetensors",
+          "sha256": null,
+          "size": null
+        }
+      ],
+      "licence": "openrail++-m",
+      "gated": false,
+      "commercial": "yes, use restrictions",
+      "vram_mb": 4000,
+      "licence_url": "https://huggingface.co/prs-eth/marigold-normals-v1-1",
+      "notes": "diffusers layout, fp16 only (the node downloads *.json *.txt *fp16* on first use; small config/tokenizer files are not listed here)."
     }
   ]
 }
