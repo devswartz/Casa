@@ -50,7 +50,9 @@ environments = ["sys_platform == 'win32' and platform_machine == 'AMD64'"]
 torch = { index = "pytorch-cu126" }
 torchvision = { index = "pytorch-cu126" }
 # Prebuilt Windows cp312 wheels (no compiler on homepc); pinned by commit, sha256 in uv.lock.
-custom_rasterizer = { url = "https://github.com/kijai/ComfyUI-Hunyuan3DWrapper/raw/2609efa38f6a98292476f714839b7c1e5f9b699a/wheels/custom_rasterizer-0.1.0%2Btorch260.cuda126-cp312-cp312-win_amd64.whl" }
+# kijai's torch260.cuda126 custom_rasterizer wheel carries only sm_89 code: on the A2000 (sm_86) its CUDA
+# kernel silently draws nothing. visualbruno's cp312 build carries sm_86 and works with torch 2.6.0+cu126.
+custom_rasterizer = { url = "https://github.com/visualbruno/ComfyUI-Hunyuan3d-2-1/raw/a0b26fbb94c9a9d32720526c52e64f87e05d2b53/hy3dpaint/custom_rasterizer/dist/custom_rasterizer-0.1-cp312-cp312-win_amd64.whl" }
 mesh_inpaint_processor = { url = "https://github.com/visualbruno/ComfyUI-Hunyuan3d-2-1/raw/a0b26fbb94c9a9d32720526c52e64f87e05d2b53/hy3dpaint/DifferentiableRenderer/dist/mesh_inpaint_processor-0.0.0-cp312-cp312-win_amd64.whl" }
 
 [[tool.uv.index]]

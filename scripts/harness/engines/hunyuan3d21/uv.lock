@@ -114,10 +114,10 @@ wheels = [
 
 [[package]]
 name = "custom-rasterizer"
-version = "0.1.0+torch260.cuda126"
-source = { url = "https://github.com/kijai/ComfyUI-Hunyuan3DWrapper/raw/2609efa38f6a98292476f714839b7c1e5f9b699a/wheels/custom_rasterizer-0.1.0%2Btorch260.cuda126-cp312-cp312-win_amd64.whl" }
+version = "0.1"
+source = { url = "https://github.com/visualbruno/ComfyUI-Hunyuan3d-2-1/raw/a0b26fbb94c9a9d32720526c52e64f87e05d2b53/hy3dpaint/custom_rasterizer/dist/custom_rasterizer-0.1-cp312-cp312-win_amd64.whl" }
 wheels = [
-    { url = "https://github.com/kijai/ComfyUI-Hunyuan3DWrapper/raw/2609efa38f6a98292476f714839b7c1e5f9b699a/wheels/custom_rasterizer-0.1.0%2Btorch260.cuda126-cp312-cp312-win_amd64.whl", hash = "sha256:a1d0c3e8f463f97aa78104c382617498859064a297aee161466e6e015418fd3b" },
+    { url = "https://github.com/visualbruno/ComfyUI-Hunyuan3d-2-1/raw/a0b26fbb94c9a9d32720526c52e64f87e05d2b53/hy3dpaint/custom_rasterizer/dist/custom_rasterizer-0.1-cp312-cp312-win_amd64.whl", hash = "sha256:010da6317113676b9010e8b8872056a576af984965e8b3259c8b3acfac01d225" },
 ]
 
 [[package]]
@@ -269,7 +269,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "accelerate", specifier = "==1.1.1" },
-    { name = "custom-rasterizer", url = "https://github.com/kijai/ComfyUI-Hunyuan3DWrapper/raw/2609efa38f6a98292476f714839b7c1e5f9b699a/wheels/custom_rasterizer-0.1.0%2Btorch260.cuda126-cp312-cp312-win_amd64.whl" },
+    { name = "custom-rasterizer", url = "https://github.com/visualbruno/ComfyUI-Hunyuan3d-2-1/raw/a0b26fbb94c9a9d32720526c52e64f87e05d2b53/hy3dpaint/custom_rasterizer/dist/custom_rasterizer-0.1-cp312-cp312-win_amd64.whl" },
     { name = "diffusers", specifier = "==0.30.0" },
     { name = "einops", specifier = "==0.8.0" },
     { name = "fast-simplification" },
