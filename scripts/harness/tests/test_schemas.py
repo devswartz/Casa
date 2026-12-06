@@ -225,3 +225,102 @@ def test_hx_runs_as_a_real_adapter_subprocess(tmp_path):
     r = subprocess.run([sys.executable, "-I", str(adapter), str(p)], capture_output=True, text=True, cwd=tmp_path)
     assert r.returncode == 1 and r.stdout.startswith("@@hx ")
     assert json.loads((tmp_path / "response.json").read_text())["error"]["code"] == "bad_input"
+
+
+# ---- engines and workflows in the repo (WP6 reconcile) --------------------------------------------
+
+ENGINE_FILES = sorted((ROOT / "engines").glob("**/engine.json"))
+WORKFLOW_FILES = sorted(p for p in (ROOT / "workflows").glob("*/*.json") if p.name != "graph.json")
+KNOWN_KINDS = set(_schemas["common.schema.json"]["$defs"]["known_kinds"]["enum"])
+
+
+def _kind_of(v):
+    k = v["kind"] if isinstance(v, dict) else v
+    return k[:-2] if k.endswith("[]") else k
+
+
+@pytest.mark.parametrize("path", ENGINE_FILES, ids=lambda p: p.parent.name)
+def test_repo_engine_json_validates_and_uses_known_kinds(path):
+    doc = _load(path)
+    Draft202012Validator(_schemas["engine.schema.json"], registry=REGISTRY).validate(doc)
+    for op, od in doc["ops"].items():
+        for io in ("inputs", "outputs"):
+            for name, v in od[io].items():
+                assert _kind_of(v) in KNOWN_KINDS, "%s %s.%s %s: unknown kind %r" % (path.parent.name, op, io, name, v)
+
+
+def test_engine_schema_accepts_optional_and_list_inputs():
+    d = ex("engine")
+    d["ops"]["texture"]["inputs"] = {"mesh": "mesh", "mask": {"kind": "image", "optional": True},
+                                     "views": {"kind": "image/png", "list": True}}
+    validator("engine").validate(d)
+    d["ops"]["texture"]["inputs"]["mask"] = {"optional": True}            # kind is required
+    assert list(validator("engine").iter_errors(d))
+    d["ops"]["texture"]["inputs"]["mask"] = {"kind": "image", "maybe": 1}  # closed object
+    assert list(validator("engine").iter_errors(d))
+
+
+def test_step_response_may_list_preview_outputs():
+    d = ex("step-response")
+    d["outputs"].append({"name": "front", "path": "C:\\harness\\jobs\\x\\steps\\003-preview\\previews\\front.png",
+                         "kind": "image/png"})
+    validator("step-response").validate(d)
+
+
+def _engines():
+    return {(_load(p))["id"]: _load(p) for p in ENGINE_FILES}
+
+
+@pytest.mark.parametrize("path", WORKFLOW_FILES, ids=lambda p: p.parent.name)
+def test_repo_workflow_validates_and_is_consistent(path):
+    """Schema + static wiring: engines/ops exist, step refs point at earlier steps' declared outputs, every
+    {{param}} has a default or is required, finals exist, the file name is the version."""
+    import re
+    wf = _load(path)
+    Draft202012Validator(_schemas["workflow.schema.json"], registry=REGISTRY).validate(wf)
+    assert path.parent.name == wf["id"] and path.stem == wf["version"]
+    Draft202012Validator.check_schema(wf["params_schema"])
+    props = wf["params_schema"].get("properties", {})
+    required = set(wf["params_schema"].get("required", []))
+    for name, p in props.items():
+        assert "default" in p or name in required, "param %s needs a default or must be required" % name
+        if "default" in p:
+            Draft202012Validator(p).validate(p["default"])
+    for name, d in wf["inputs"].items():
+        assert _kind_of(d) in KNOWN_KINDS
+    engines = _engines()
+    outputs = {}
+    used = set()
+    for s in wf["steps"]:
+        eng = engines.get(s["engine"])
+        assert eng, "unknown engine %s" % s["engine"]
+        od = eng["ops"].get(s["op"])
+        assert od, "engine %s has no op %s" % (s["engine"], s["op"])
+        for iname, ref in (s.get("inputs") or {}).items():
+            assert iname in od["inputs"] or s["op"] in ("assemble", "script"), "%s: %s.%s has no input %s" % (s["name"], s["engine"], s["op"], iname)
+            if ref.startswith("step:"):
+                sn, on = ref[5:].split("/", 1)
+                assert sn in outputs, "%s refers to %s before it runs" % (s["name"], sn)
+                assert on in outputs[sn], "%s: step %s has no output %s (has %s)" % (s["name"], sn, on, sorted(outputs[sn]))
+            elif ref.startswith("input:"):
+                assert ref[6:] in wf["inputs"], "%s: workflow has no input %s" % (s["name"], ref[6:])
+        for iname, iv in od["inputs"].items():
+            if isinstance(iv, str) and s["op"] not in ("script",):
+                assert iname in (s.get("inputs") or {}), "%s: required input %s not wired" % (s["name"], iname)
+        outs = set(od["outputs"])
+        if s["engine"] == "geometry" and s["op"] == "lods":
+            outs = {"lod%d" % i for i in range(len(props.get("lod_ratios", {}).get("default", [1, .5, .25, .125])))}
+        outputs[s["name"]] = outs
+        for m in re.finditer(r"\{\{!?([A-Za-z0-9_]+)\}\}", json.dumps(s)):
+            used.add(m.group(1))
+            assert m.group(1) in props or m.group(1) == "seed", "%s uses undeclared param %s" % (s["name"], m.group(1))
+    assert set(props) <= used, "declared but unused params: %s" % sorted(set(props) - used)
+    for f in wf["finals"]:
+        sn, on = f.split("/", 1)
+        assert sn in outputs and on in outputs[sn], "final %s does not exist" % f
+
+
+def test_registry_has_the_wp6_workflows():
+    ids = {p.parent.name for p in WORKFLOW_FILES}
+    assert {"print.prepare", "print.from_cad", "3d.relief_from_image", "3d.repair_validate", "game.asset",
+            "game.character", "cad.part"} <= ids

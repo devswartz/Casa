@@ -172,10 +172,16 @@ def wall_thickness(mesh, n_samples=20000, voxel_res=512, min_pitch_mm=0.1, scale
     except Exception:
         ray = trimesh.ray.ray_triangle.RayMeshIntersector(mesh)
         engine = "trimesh-rtree"
-    loc, ir, _ = ray.intersects_location(origins, dirs, multiple_hits=False)
+    loc, ir, it = ray.intersects_location(origins, dirs, multiple_hits=False)
     t_ray = np.full(len(pts), np.nan)
-    t_ray[ir] = np.linalg.norm(loc - pts[ir], axis=1)
-    out = {"points": pts, "ray": t_ray, "engine": engine, "voxel": np.full(len(pts), np.nan), "pitch": None}
+    # A wall's far side faces the other way. A ray that leaves through a face turned less than 120 deg from the
+    # origin face (dot > -0.5) slipped out of an adjacent face at an edge or corner (a box edge is 90 deg, a
+    # relief's top meeting its side wall ~90 deg): that is not a wall thickness, so the sample is unmeasured
+    # instead of reading as a hair-thin wall. Real thin walls and knife edges up to a 60 deg wedge still count.
+    far_side = np.einsum("ij,ij->i", mesh.face_normals[it], nrm[ir]) < -0.5
+    t_ray[ir[far_side]] = np.linalg.norm(loc[far_side] - pts[ir[far_side]], axis=1)
+    out = {"points": pts, "ray": t_ray, "engine": engine, "voxel": np.full(len(pts), np.nan), "pitch": None,
+           "edge_exits": int((~far_side).sum())}
     # ---- voxel occupancy cross-check (independent of embree and of the mesh's face soup)
     ext = mesh.bounds[1] - mesh.bounds[0]
     pitch = max(min_pitch_mm / scale_to_mm, float(ext.max()) / voxel_res)
@@ -205,11 +211,17 @@ def wall_thickness(mesh, n_samples=20000, voxel_res=512, min_pitch_mm=0.1, scale
         out["voxel"], out["pitch"] = dist, pitch
     except Exception as e:  # cross-check only
         out["voxel_error"] = str(e)
-    both = np.stack([out["ray"], out["voxel"]])
+    # The voxel march cannot resolve anything under ~3 voxels (a sample within half a voxel of an edge parallel
+    # to the march reads 1.5-2.5 voxels whatever the wall): there the exact ray value stands.
+    vox = out["voxel"].copy()
+    if out["pitch"]:
+        vox[vox < 3 * out["pitch"]] = np.nan
+    both = np.stack([out["ray"], vox])
     with np.errstate(all="ignore"):
         out["thickness"] = np.nanmin(both, axis=0)
     out["method"] = ("ray-inward (%s, %d samples, face normals, hits <1e-4*diag ignored) + voxel occupancy "
-                     "march @%.3g mm (parity-filled grid, inside-run length along the same ray); lower of the two"
+                     "march @%.3g mm (parity-filled grid, inside-run length along the same ray); lower of the two (voxel only "
+                     "where >= 3 voxels; rays exiting through a same-facing face at an edge are unmeasured)"
                      % (engine, n_samples, (pitch or 0) * scale_to_mm))
     ok = ~np.isnan(t_ray) & ~np.isnan(out["voxel"])
     out["disagree_pct"] = float((np.abs(t_ray[ok] - out["voxel"][ok]) > 3 * (pitch or 0)).mean() * 100) if ok.any() else None

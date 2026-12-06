@@ -1,0 +1,27 @@
+#!/bin/bash
+# wake-homepc [--wait SECONDS]
+#
+# Wake Devon's Home PC (runner homepc) from sleep and wait until its casa
+# runner is back online (default 90 s). Exit 0 when online (or already), 1
+# with the reason otherwise. It uses casa's own Wake (docs/ops/wake-homepc.md):
+# casa asks ct105's runner to send the Wake-on-LAN magic packet (MAC
+# 08:B4:D2:EC:4F:28 over Wi-Fi, from S3 sleep only; not hibernate or
+# shutdown). The image generator does the same itself with wake: true.
+# CT105 only: Devon's admin sign-in through casa-api.sh. Override with CASA_API.
+set -u
+API=${CASA_API:-/home/agent/casa-work-jobs/casa-api.sh}
+WAIT=90; [ "${1:-}" = --wait ] && WAIT=${2:-90}
+online() { "$API" GET /api/v1/claude | python3 -I -c 'import json,sys
+r=[x for x in json.load(sys.stdin).get("runners",[]) if x.get("id")=="homepc"]
+sys.exit(0 if r and r[0].get("online") else 1)'; }
+if online; then echo "homepc is already online"; exit 0; fi
+r=$("$API" POST /api/v1/claude/runners/homepc/wake '{}') || { echo "wake-homepc: casa did not answer: ${r:-}" >&2; exit 1; }
+echo "wake sent: ${r:0:200}" >&2
+case "$r" in *'"error"'*) echo "wake-homepc: refused: $r" >&2; exit 1;; esac
+t0=$(date +%s)
+while [ $(( $(date +%s) - t0 )) -lt "$WAIT" ]; do
+  sleep 10
+  if online; then echo "homepc online after $(( $(date +%s) - t0 )) s"; exit 0; fi
+done
+echo "wake-homepc: homepc did not come back within $WAIT s (asleep in hibernate or shut down? Wake works from sleep only)" >&2
+exit 1
