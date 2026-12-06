@@ -1,0 +1,103 @@
+{
+ "$comment": "Install manifest for candidates/hunyuan3d2mini (same shape as models.json entries). Runs in the hunyuan3d21 venv/code.",
+ "schema": "harness.models/1",
+ "models": [
+  {
+   "id": "hunyuan3d2mini.turbo",
+   "engine": "candidates/hunyuan3d2mini",
+   "licence": "tencent-hunyuan-community",
+   "gated": false,
+   "licence_url": "https://huggingface.co/tencent/Hunyuan3D-2mini/blob/main/LICENSE",
+   "commercial": "Tencent Hunyuan 3D 2.0 Community Licence: not licensed in the EU, UK or South Korea; >1M MAU needs a Tencent licence",
+   "notes": "0.6B DiT, step-distilled (5-10 steps)",
+   "files": [
+    {
+     "file": "hunyuan3d2mini/LICENSE",
+     "url": "https://huggingface.co/tencent/Hunyuan3D-2mini/resolve/f90a0f7df7d5e6f71109cf333f6a95a0ae3194a6/LICENSE",
+     "sha256": null,
+     "size": 17828,
+     "git_sha1": "58e0779d576cb14caed1d443cf4d5785c2497fe1"
+    },
+    {
+     "file": "hunyuan3d2mini/NOTICE",
+     "url": "https://huggingface.co/tencent/Hunyuan3D-2mini/resolve/f90a0f7df7d5e6f71109cf333f6a95a0ae3194a6/NOTICE",
+     "sha256": null,
+     "size": 32064,
+     "git_sha1": "0e623667e16ed2034540ca9ace4ebc8b33865baf"
+    },
+    {
+     "file": "hunyuan3d2mini/hunyuan3d-dit-v2-mini-turbo/config.yaml",
+     "url": "https://huggingface.co/tencent/Hunyuan3D-2mini/resolve/f90a0f7df7d5e6f71109cf333f6a95a0ae3194a6/hunyuan3d-dit-v2-mini-turbo/config.yaml",
+     "sha256": null,
+     "size": 1664,
+     "git_sha1": "70a77756aaa5429626f4106e2cd882ca494221ab"
+    },
+    {
+     "file": "hunyuan3d2mini/hunyuan3d-dit-v2-mini-turbo/model.fp16.safetensors",
+     "url": "https://huggingface.co/tencent/Hunyuan3D-2mini/resolve/f90a0f7df7d5e6f71109cf333f6a95a0ae3194a6/hunyuan3d-dit-v2-mini-turbo/model.fp16.safetensors",
+     "sha256": "bdbcef30dd0149a281e17d5b5b1fdad1122c904e098a42f3100e04e03c247bc4",
+     "size": 3822584202
+    }
+   ]
+  },
+  {
+   "id": "hunyuan3d2mini.base",
+   "engine": "candidates/hunyuan3d2mini",
+   "licence": "tencent-hunyuan-community",
+   "gated": false,
+   "notes": "0.6B DiT, 30-50 steps",
+   "files": [
+    {
+     "file": "hunyuan3d2mini/hunyuan3d-dit-v2-mini/config.yaml",
+     "url": "https://huggingface.co/tencent/Hunyuan3D-2mini/resolve/f90a0f7df7d5e6f71109cf333f6a95a0ae3194a6/hunyuan3d-dit-v2-mini/config.yaml",
+     "sha256": null,
+     "size": 1628,
+     "git_sha1": "9b5e721842d1bc751b3a54ee8adc8d59a2630367"
+    },
+    {
+     "file": "hunyuan3d2mini/hunyuan3d-dit-v2-mini/model.fp16.safetensors",
+     "url": "https://huggingface.co/tencent/Hunyuan3D-2mini/resolve/f90a0f7df7d5e6f71109cf333f6a95a0ae3194a6/hunyuan3d-dit-v2-mini/model.fp16.safetensors",
+     "sha256": "3cc66f3bea33e4062b7dbc875ffe1d70c4888914aec3e91b60f94e9bd01b522b",
+     "size": 3819958234
+    }
+   ]
+  },
+  {
+   "id": "hunyuan3d2mini.vae_turbo",
+   "engine": "candidates/hunyuan3d2mini",
+   "licence": "tencent-hunyuan-community",
+   "gated": false,
+   "notes": "FlashVDM turbo shape VAE decoder",
+   "files": [
+    {
+     "file": "hunyuan3d2mini/hunyuan3d-vae-v2-mini-turbo/config.yaml",
+     "url": "https://huggingface.co/tencent/Hunyuan3D-2mini/resolve/f90a0f7df7d5e6f71109cf333f6a95a0ae3194a6/hunyuan3d-vae-v2-mini-turbo/config.yaml",
+     "sha256": null,
+     "size": 335,
+     "git_sha1": "e27bf69954e893d82127624b2b646d73ee610c08"
+    },
+    {
+     "file": "hunyuan3d2mini/hunyuan3d-vae-v2-mini-turbo/model.fp16.safetensors",
+     "url": "https://huggingface.co/tencent/Hunyuan3D-2mini/resolve/f90a0f7df7d5e6f71109cf333f6a95a0ae3194a6/hunyuan3d-vae-v2-mini-turbo/model.fp16.safetensors",
+     "sha256": "5dcaca67a8da9e7079fb7b55714a572d0651ac95983bb43099913feaf6738f94",
+     "size": 407410402
+    }
+   ]
+  },
+  {
+   "id": "rembg.birefnet_general",
+   "engine": "candidates/hunyuan3d2mini",
+   "licence": "mit",
+   "gated": false,
+   "commercial": "yes",
+   "files": [
+    {
+     "file": "rembg/birefnet-general.onnx",
+     "url": "https://github.com/danielgatis/rembg/releases/download/v0.0.0/BiRefNet-general-epoch_244.onnx",
+     "sha256": null,
+     "size": 972666916
+    }
+   ]
+  }
+ ]
+}

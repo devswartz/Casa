@@ -1,0 +1,46 @@
+[project]
+name = "harness-triposg"
+version = "1.0.0"
+description = "Casa image & 3D harness: TripoSG candidate (image -> shape), Windows, Python 3.12"
+requires-python = ">=3.12,<3.13"
+# Upstream: unpinned diffusers/transformers, numpy 1.22, plus `diso` (CUDA sdist, needs a compiler) for
+# the flash decoder's dual marching cubes. homepc has no MSVC, so the adapter replaces diso with a
+# scikit-image marching-cubes shim. BriaRMBG-1.4 (non-commercial) is replaced by rembg BiRefNet (MIT).
+dependencies = [
+  "torch==2.6.0",
+  "torchvision==0.21.0",
+  "numpy==1.26.4",
+  "diffusers==0.33.1",
+  "transformers==4.51.3",
+  "accelerate",
+  "huggingface-hub",
+  "safetensors",
+  "einops",
+  "opencv-python==4.10.0.84",
+  "trimesh==4.4.7",
+  "omegaconf",
+  "scikit-image",
+  "scipy",
+  "peft",
+  "jaxtyping",
+  "typeguard",
+  "pymeshlab==2023.12.post3",
+  "pillow",
+  "rembg==2.0.65",
+  "onnxruntime",
+  "nvidia-ml-py",
+  "psutil",
+]
+
+[tool.uv]
+package = false
+environments = ["sys_platform == 'win32' and platform_machine == 'AMD64'"]
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu126" }
+torchvision = { index = "pytorch-cu126" }
+
+[[tool.uv.index]]
+name = "pytorch-cu126"
+url = "https://download.pytorch.org/whl/cu126"
+explicit = true

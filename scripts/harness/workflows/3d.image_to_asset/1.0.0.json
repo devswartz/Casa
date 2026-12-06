@@ -1,0 +1,188 @@
+{
+ "schema": "harness.workflow/1",
+ "id": "3d.image_to_asset",
+ "version": "1.0.0",
+ "summary": "Image -> textured GLB asset, the installed-everywhere path: Hunyuan3D 2.1 shape -> repair -> staged PBR paint -> validate -> textured previews. When capabilities show 3d.image_to_asset.sf3d available, use that for a fast (seconds) preview asset instead.",
+ "params_schema": {
+  "type": "object",
+  "properties": {
+   "steps": {
+    "type": "integer",
+    "minimum": 1,
+    "maximum": 100,
+    "default": 50
+   },
+   "octree_resolution": {
+    "type": "integer",
+    "minimum": 128,
+    "maximum": 512,
+    "default": 384
+   },
+   "guidance": {
+    "type": "number",
+    "default": 5.0
+   },
+   "num_chunks": {
+    "type": "integer",
+    "default": 8000
+   },
+   "max_faces": {
+    "type": [
+     "integer",
+     "null"
+    ],
+    "default": null
+   },
+   "views": {
+    "type": "integer",
+    "minimum": 6,
+    "maximum": 9,
+    "default": 6
+   },
+   "view_resolution": {
+    "enum": [
+     512,
+     768
+    ],
+    "default": 512
+   },
+   "texture_size": {
+    "enum": [
+     1024,
+     2048,
+     4096
+    ],
+    "default": 2048
+   },
+   "tex_max_faces": {
+    "type": [
+     "integer",
+     "null"
+    ],
+    "default": 40000,
+    "description": "the paint stage simplifies to this many faces before UV unwrap"
+   },
+   "offload": {
+    "enum": [
+     "none",
+     "model",
+     "sequential"
+    ],
+    "default": "none"
+   },
+   "rembg_model": {
+    "enum": [
+     "birefnet-general",
+     "u2net"
+    ],
+    "default": "birefnet-general"
+   },
+   "tex_steps": {
+    "type": "integer",
+    "minimum": 4,
+    "maximum": 50,
+    "default": 15
+   }
+  }
+ },
+ "inputs": {
+  "image": {
+   "kind": "image",
+   "required": true
+  }
+ },
+ "steps": [
+  {
+   "name": "rembg",
+   "engine": "hunyuan3d21",
+   "op": "rembg",
+   "inputs": {
+    "image": "input:image"
+   },
+   "params": {
+    "model": "{{rembg_model}}",
+    "keep_alpha": true
+   }
+  },
+  {
+   "name": "shape",
+   "engine": "hunyuan3d21",
+   "op": "shape",
+   "inputs": {
+    "image": "step:rembg/image"
+   },
+   "params": {
+    "steps": "{{steps}}",
+    "octree_resolution": "{{octree_resolution}}",
+    "guidance": "{{guidance}}",
+    "num_chunks": "{{num_chunks}}",
+    "max_faces": "{{max_faces}}",
+    "seed": "{{seed}}"
+   }
+  },
+  {
+   "name": "repair",
+   "engine": "geometry",
+   "op": "repair",
+   "inputs": {
+    "mesh": "step:shape/mesh"
+   },
+   "params": {
+    "format": "glb",
+    "close_holes": true,
+    "fix_normals": true,
+    "remove_degenerate": true,
+    "remove_duplicate_faces": true,
+    "remove_small_components_pct": 0.5
+   }
+  },
+  {
+   "name": "texture",
+   "engine": "hunyuan3d21",
+   "op": "texture",
+   "inputs": {
+    "mesh": "step:repair/mesh",
+    "image": "step:rembg/image"
+   },
+   "params": {
+    "views": "{{views}}",
+    "view_resolution": "{{view_resolution}}",
+    "texture_size": "{{texture_size}}",
+    "max_faces": "{{tex_max_faces}}",
+    "offload": "{{offload}}",
+    "steps": "{{tex_steps}}",
+    "seed": "{{seed}}"
+   }
+  },
+  {
+   "name": "validate",
+   "engine": "geometry",
+   "op": "validate",
+   "inputs": {
+    "mesh": "step:texture/mesh"
+   },
+   "params": {
+    "profile": "generic"
+   },
+   "continue_on_error": true
+  },
+  {
+   "name": "preview",
+   "engine": "blender",
+   "op": "render_previews",
+   "inputs": {
+    "mesh": "step:texture/mesh"
+   },
+   "params": {
+    "shading": "textured"
+   },
+   "continue_on_error": true
+  }
+ ],
+ "finals": [
+  "texture/mesh",
+  "texture/albedo",
+  "preview/contact",
+  "validate/report"
+ ]
+}
