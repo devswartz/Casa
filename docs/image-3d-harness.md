@@ -157,6 +157,28 @@ the licence table, §12) and `limits`. `health` is a cheap op the daemon runs
 after install and at startup (import torch, CUDA visible, models present).
 Results appear in capabilities.
 
+- **Op inputs** are either a kind string (required; `kind[]` = a list of
+  files) or an object `{"kind", "optional"?, "list"?, "description"?}`.
+  Optional inputs may be left out of a step (blender `rig.template`,
+  `export_gltf` textures/LODs/collision, geometry `export.report`); list
+  inputs take several files and the step request then carries a list of
+  paths (blender `bake.high`, `assemble.parts`).
+- **Kinds** (`common.schema.json#/$defs/known_kinds`; `test_schemas.py` checks
+  every engine.json against it): `mesh` (any mesh file), `mesh/glb|gltf|stl|3mf|obj|ply|fbx`,
+  `cad/step`, `image` (any image), `image/png|jpeg|exr`, `texture` (a PNG
+  texture map), `blend`, `video/mp4`, `validation/json` (a
+  `harness.validation/1` report), `thickness/json`, `data/json`, `json`,
+  `text`, `file`, `script/python`.
+- **Install hook**: `engines/<id>/install.py <request.json>`, run by an
+  install job with the daemon's Python. Params `{root, install_dir,
+  engine_dir, models_dir, …caller params}`. It must write
+  `<install_dir>/installed.json` (`python` and/or `blender` path,
+  `lock_sha256`); the daemon then runs the `health` op. Blender's hook
+  downloads the pinned zip (official mirrors tried after
+  download.blender.org), verifies the sha256 before use, unpacks it with
+  `tar.exe`, checks `blender --version`, and records the archive sha256 as
+  its `lock_sha256`.
+
 ### 2.3 Adapter contract (every engine)
 
 The daemon writes `steps\NNN-<name>\request.json` and starts the engine's
@@ -194,6 +216,10 @@ then rename):
  "model_files": ["…"], "warnings": [],
  "error": null}
 ```
+
+Every output path lies under `dirs.out`, or under `dirs.previews` for preview
+images (`render_previews` lists its views there); the daemon refuses any other
+path (`outputs_missing`). `metrics.seconds` is an object (`{load?, run}`).
 
 On failure: `ok:false` and `error: {code, message, detail?}`. Codes an
 **adapter** may set: `cuda_oom`, `bad_input`, `model_missing`, `engine_error`,
@@ -545,7 +571,11 @@ them as outputs.
   export for printing (`print.prepare`) **refuse to emit STL/3MF** when the
   profile does not pass, unless the caller sets `allow_invalid: true`. The
   output is then marked `"validated": false` in its manifest entry and in the
-  Library note.
+  Library note. Mechanism: geometry `export` takes the report as its optional
+  `report` input plus `require_pass` (`{{!allow_invalid}}`); refusing is a
+  `bad_input` failure of the export step naming the failed checks, so the job
+  ends `failed` with the report, heatmaps and previews kept as finals. Every
+  export output carries `meta.validated` (the report's `pass`).
 
 ### 6.2 Preview renderer (blender op `render_previews`)
 
@@ -652,12 +682,65 @@ generators, WP6 owns `print.*` and `game.*`):
 | `3d.image_to_asset.sf3d` / `.spar3d` | sf3d / spar3d → validate → previews | fast textured GLB |
 | `3d.texture.hunyuan21` | hunyuan3d21 texture | PBR paint (if it fits; §2.4) |
 | `3d.texture.project` | comfyui reference views → blender projection + bake | fallback texturing |
-| `3d.relief_from_image` | image.heightmap → geometry heightmap_to_solid → print.prepare | laser/CNC/3D-print reliefs |
-| `cad.part` | geometry cadquery → validate → export STEP/STL/3MF → previews | precision parametric parts |
-| `print.prepare` | above | |
+| `3d.relief_from_image` | geometry heightmap_to_solid → print.prepare steps | laser/CNC/3D-print reliefs; for a photo run `image.heightmap` first (§8.1) |
+| `3d.repair_validate` | geometry repair → validate → thickness_map → blender previews | any mesh, report only (§8.1) |
+| `cad.part` | geometry cadquery → validate → blender previews → export STEP/STL/3MF | precision parametric parts (§8.1) |
+| `print.prepare` | repair → scale_to → validate → thickness_map → blender thickness previews → gated export | §8.1 |
+| `print.from_cad` | geometry cadquery → print.prepare steps (+ STEP) | §8.1 |
 | `print.hollow` | geometry/blender | shell + drain holes for resin, re-validate |
-| `game.asset` | blender retopo (target tris) → uv_unwrap → bake (high→low normal/AO/curvature + base color, ORM pack) → geometry lods (100/50/25/12.5%) → collision (CoACD convex parts, or box/capsule) → (opt. rig) → export_gltf (meshopt compressed GLB, KTX2 optional) → validate (game profile) → previews | each LOD validated |
+| `game.asset` | geometry transform + repair → blender retopo (target tris) → uv_unwrap → bake (high→low normal/AO/curvature + base color, ORM pack) → geometry lods (100/50/25/12.5%, UV-preserving) → collision (hull + CoACD) → validate (game.prop) → export_gltf (one GLB: LOD + UCX_ collision nodes) → previews | §8.1 |
+| `game.character` | game.asset + blender rig (Rigify humanoid, automatic weights) | §8.1 |
 | `game.rig` | blender rig | Rigify for humanoid, template armature + auto weights otherwise |
+
+### 8.1 Production workflows (WP6, version 1.0.0)
+
+Files: `scripts/harness/workflows/<id>/1.0.0.json`. `tests/test_schemas.py` checks each one statically
+(schema, engines/ops exist, step refs point at earlier steps' declared outputs, every `{{param}}` is declared
+and has a default or is required, finals exist); `tests/test_workflows_e2e.py` runs each through a real
+harnessd with the real geometry and blender engines. Defaults aim at maximum quality on homepc (12 GB GPU,
+64 GB RAM); everything heavy is a param. The workflow language is a straight step list (no conditionals), so
+alternatives are op params (`reduce`, `profile`, `collision`) and a workflow cannot skip a step: a step marked
+`continue_on_error` (thickness map, previews) may fail without failing the job.
+
+**Runtime classes** (sum of step run times; CT105 = T1000 8 GB without RT cores, i9-13900T, software GL, so
+Blender steps fall back to Cycles CUDA: homepc's A2000 runs Eevee and is expected faster):
+*seconds* < 1 min · *minutes* 1–10 min · *long* > 10 min. On CT105 every Blender `render_previews` step
+(Cycles CUDA here, kernels cached) is 40–50 s of each figure below; the fixtures are small, so the figures are
+mostly fixed overhead. CPU steps run 2 at a time, GPU steps (Blender
+`render_previews`, `bake`) one at a time, so concurrent jobs queue on the GPU.
+
+| Workflow | Inputs → finals | Key params (default) | Runtime class (CT105 fixture) |
+|---|---|---|---|
+| `print.prepare` | `mesh` (any mesh) → `stl`, `3mf` (mm), `report`, `heatmap` + `stats` (thickness), `contact` + 6 views + `thickness_iso/front/top` previews | **`size_mm`** (required: longest side, or `axis`), `axis` (max), `units` (mm: the input file's unit), `profile` (`print.fdm_0.4` \| `print.resin`), `thresholds` ({}: any profile override, e.g. `{"max_size_mm":[256,256,256]}`), `allow_invalid` (false), `wall_heatmap_mm` (1.2), `formats` (stl, 3mf), `name` (part), `preview_quality` (preview), `remove_small_components_pct` (0.5) | minutes (51–61 s, of which Blender previews 47–51 s) |
+| `print.from_cad` | none (script param) → `stl`, `3mf`, `step` (exact B-rep), report, thickness, previews | **`script`** (CadQuery, mm, assign `result`; `PARAMS` = `vars`), `vars` ({}), `tolerance` (0.005 mm), `angular_tolerance` (0.05 rad), then as print.prepare (no scaling: CAD is already mm) | minutes (65 s, previews 52 s) |
+| `3d.relief_from_image` | `image` (PNG/JPEG; 16-bit PNG keeps precision) → as print.prepare | `width_mm` (100), `relief_mm` (3), `base_mm` (1.6), `invert` (false; true = lithophane), `blur` (0.6 px), `gamma` (1), `max_res` (768 samples ≈ 1.2 M tris), profile etc. as print.prepare | minutes (62 s, previews 50 s, 128-px fixture; 768 px is several × longer) |
+| `3d.repair_validate` | `mesh` → repaired `mesh`, `report`, thickness `heatmap` (closed meshes only), clay+wire `contact` | `units` (mm), `profile` (generic: numbers only, pass = null), `thresholds`, `close_holes` (true), `remove_small_components_pct` (0) | seconds–minutes (44 s, previews 40 s) |
+| `cad.part` | none → `step`, `stl`, `3mf`, `report`, clay+wire `contact` | **`script`**, `vars`, `tolerance`, `angular_tolerance`, `profile` (print.fdm_0.4, reported not enforced), `formats` (step, stl, 3mf) | minutes (56 s, previews 48 s) |
+| `game.asset` | `mesh` (high-poly, e.g. a generator GLB; Y-up) → `mesh` (one GLB: LOD0–3 + collision), `bake_mesh` (LOD0 alone, textured), `lod1`–`lod3` (textured GLBs), `hull` + `parts` (collision GLBs), `base_color`, `normal` (OpenGL), `orm`, `ao`, `curvature` PNGs, `report` (game.prop), textured + UV-checker previews | `target_tris` (15000), `reduce` (quadriflow \| decimate \| instant_meshes \| auto), `scale` (1), `rotate_deg` ([0,0,0]; [-90,0,0] for Z-up STL/OBJ), `texture_px` (2048), `bake_samples` (64), `cage_extrusion` (0.02 of the diagonal), `uv_margin` (0.008), `lod_ratios` ([1, .5, .25, .125]), `collision` (both), `coacd_threshold` (0.05), `max_convex_hulls` (16), `profile` (game.prop), `name` (asset) | minutes (62 s: retopo 1 s, bake 4 s, CoACD 5 s, previews 44 s; 2k tris / 512² / 4 spp fixture), long at defaults on big inputs |
+| `game.character` | `mesh` (humanoid, T-pose, Y-up) → `mesh` (rigged GLB: Rigify deform bones + skinned LOD0), `blend`, plus everything game.asset makes (`export_mesh` = the LOD/collision GLB) | game.asset's + `min_weight_coverage_pct` (95); defaults `target_tris` 30000, `profile` game.character, `name` character | minutes (63 s: rig 4 s, previews 42 s) |
+
+**The game GLB** (`export_gltf` with LOD and collision inputs): a root node `<name>` whose children are
+`<name>_LOD0` … `<name>_LOD3` (all sharing one PBR material: base colour, normal, ORM with occlusion) and
+collision meshes `UCX_<name>_hull` (convex hull) and `UCX_<name>_00…` (CoACD convex parts), which have no
+material. Node extras: `{"hx_role":"lod","hx_lod":i}` and `{"hx_role":"collision","hx_collision":"hull"|"convex_part"}`;
+the root's extras list both sets. `_LOD<n>` is what Unity's and Godot's importers group as LODs; `UCX_` is
+Unreal's convex-collision prefix; anything else reads the extras. The same LODs and collision also come as
+separate files (`lod1..3`, `hull`, `parts`). LODs are decimated with pymeshlab's texture-aware quadric, so UVs
+and textures survive on every OS (meshoptimizer has no Windows wheel). Draco/meshopt compression is off (the
+re-import check in `export_gltf` verifies triangle counts and LOD nodes).
+
+**Gating**: the print workflows refuse to write STL/3MF when the profile fails (the export step fails
+`bad_input` naming the failed checks; the job is `failed`, its report, heatmaps and previews are finals).
+`allow_invalid: true` exports anyway with `meta.validated:false`. `cad.part` and the game workflows report and
+never refuse. Wall thickness is measured by inward rays with a voxel cross-check; samples whose ray leaves
+through an adjacent face at an edge (exit face turned < 120° from the origin face) are reported as
+`unmeasured_pct` rather than as hair-thin walls, and the voxel value only counts where it resolves ≥ 3 voxels.
+
+**Limits**: `print.prepare` needs `size_mm` (a workflow cannot skip `scale_to`; pass the current size to keep
+it). `game.*` treat the input as metres, Y-up (glTF); QuadriFlow needs a closed, manifold mesh after
+`repair` (use `reduce: "decimate"` otherwise). `game.character` rigs humanoids only (Rigify metarig fit,
+T-pose); template rigs are the future `game.rig`. The relief input is used as a heightmap as-is: for a photo,
+run `image.heightmap` first and pass `job:<id>/…` as the image.
 
 ## 9. Asset store and the Library
 

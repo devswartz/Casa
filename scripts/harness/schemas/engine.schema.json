@@ -55,6 +55,17 @@
       "type": "object", "required": ["typical", "peak"], "additionalProperties": false,
       "properties": {"typical": {"type": "integer", "minimum": 0}, "peak": {"type": "integer", "minimum": 0}}
     },
+    "op_input": {
+      "description": "An op input: a kind string (required; 'kind[]' = a list of files), or {kind, optional?, list?} where optional inputs may be omitted from the step and list inputs take several files (the step-request then carries a list of paths).",
+      "oneOf": [
+        {"$ref": "common.schema.json#/$defs/kind"},
+        {"type": "object", "required": ["kind"], "additionalProperties": false,
+         "properties": {"kind": {"$ref": "common.schema.json#/$defs/kind"},
+                        "optional": {"type": "boolean", "default": false},
+                        "list": {"type": "boolean", "default": false},
+                        "description": {"type": "string"}}}
+      ]
+    },
     "op": {
       "type": "object", "required": ["gpu", "timeout_s", "inputs", "outputs"], "additionalProperties": false,
       "properties": {
@@ -64,7 +75,7 @@
         "deterministic": {"type": "boolean", "default": false},
         "low_vram": {"type": "object", "required": ["params"], "additionalProperties": false,
                      "properties": {"params": {"type": "object"}}},
-        "inputs": {"type": "object", "additionalProperties": {"$ref": "common.schema.json#/$defs/kind"}},
+        "inputs": {"type": "object", "additionalProperties": {"$ref": "#/$defs/op_input"}},
         "outputs": {"type": "object", "additionalProperties": {"$ref": "common.schema.json#/$defs/kind"}},
         "params_schema": {"type": "string", "description": "Path (relative to engine dir) of a JSON Schema for params."}
       },

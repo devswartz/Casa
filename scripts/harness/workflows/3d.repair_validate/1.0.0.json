@@ -1,0 +1,126 @@
+{
+ "schema": "harness.workflow/1",
+ "id": "3d.repair_validate",
+ "version": "1.0.0",
+ "summary": "Any mesh -> repair -> validate (generic numbers, or any profile) -> thickness heatmap (closed meshes) -> clay + wire previews. Nothing is refused: the report says what is wrong.",
+ "params_schema": {
+  "type": "object",
+  "properties": {
+   "units": {
+    "enum": [
+     "mm",
+     "cm",
+     "m",
+     "in"
+    ],
+    "default": "mm",
+    "description": "unit of the input file's numbers"
+   },
+   "profile": {
+    "type": "string",
+    "pattern": "^(generic|(print|game)\\.[a-z0-9_.]+)$",
+    "default": "generic"
+   },
+   "thresholds": {
+    "type": "object",
+    "default": {},
+    "description": "override any profile threshold, e.g. {\"min_wall_mm\": 1.6, \"max_size_mm\": [220, 220, 250]}"
+   },
+   "wall_heatmap_mm": {
+    "type": "number",
+    "exclusiveMinimum": 0,
+    "default": 1.2,
+    "description": "wall thickness (mm) below which the heatmaps show red; match the profile's min wall"
+   },
+   "preview_quality": {
+    "enum": [
+     "preview",
+     "final"
+    ],
+    "default": "preview",
+    "description": "render_previews quality: preview = Eevee, final = Cycles 64 spp + denoise"
+   },
+   "close_holes": {
+    "type": "boolean",
+    "default": true
+   },
+   "remove_small_components_pct": {
+    "type": "number",
+    "minimum": 0,
+    "maximum": 100,
+    "default": 0.0
+   }
+  }
+ },
+ "inputs": {
+  "mesh": {
+   "kind": "mesh",
+   "required": true
+  }
+ },
+ "steps": [
+  {
+   "name": "repair",
+   "engine": "geometry",
+   "op": "repair",
+   "inputs": {
+    "mesh": "input:mesh"
+   },
+   "params": {
+    "units": "{{units}}",
+    "remove_degenerate": true,
+    "remove_duplicate_faces": true,
+    "close_holes": "{{close_holes}}",
+    "fix_normals": true,
+    "remove_small_components_pct": "{{remove_small_components_pct}}",
+    "via_manifold": "auto"
+   }
+  },
+  {
+   "name": "validate",
+   "engine": "geometry",
+   "op": "validate",
+   "inputs": {
+    "mesh": "step:repair/mesh"
+   },
+   "params": {
+    "profile": "{{profile}}",
+    "thresholds": "{{thresholds}}",
+    "seed": "{{seed}}"
+   }
+  },
+  {
+   "name": "thickness",
+   "engine": "geometry",
+   "op": "thickness_map",
+   "inputs": {
+    "mesh": "step:repair/mesh"
+   },
+   "params": {
+    "threshold_mm": "{{wall_heatmap_mm}}",
+    "seed": "{{seed}}"
+   },
+   "continue_on_error": true
+  },
+  {
+   "name": "preview",
+   "engine": "blender",
+   "op": "render_previews",
+   "inputs": {
+    "mesh": "step:repair/mesh"
+   },
+   "params": {
+    "shading": "clay",
+    "wire": true,
+    "quality": "{{preview_quality}}"
+   },
+   "continue_on_error": true
+  }
+ ],
+ "finals": [
+  "repair/mesh",
+  "validate/report",
+  "thickness/heatmap",
+  "preview/contact"
+ ]
+}

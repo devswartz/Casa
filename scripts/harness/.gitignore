@@ -8,3 +8,5 @@ __pycache__/
 /outputs/
 /work/
 *.part
+# ...but cad.part is a workflow id, not a temp file
+!/workflows/cad.part/

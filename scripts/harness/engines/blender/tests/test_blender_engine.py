@@ -331,3 +331,58 @@ def test_health_op(tmp_path):
     m = resp["metrics"]
     assert m["blender"].startswith("5.2") and m["numpy"]
     assert m["addons"]["rigify"] is True
+
+
+# ------------------------------------------------------------------ WP6 additions
+@needs_blender
+@pytest.mark.parametrize("method", ["quadriflow", "decimate"])
+def test_retopo_target_tris_budget(tmp_path, dense_obj, method):
+    path, n = dense_obj
+    resp, _, _ = run_op(tmp_path, "retopo", {"method": method, "target_tris": 2000}, {"mesh": path}, name="rt_" + method)
+    _check_response(resp)
+    assert resp["ok"], resp["error"]
+    r = resp["metrics"]["retopo"]
+    assert r["method"] == method and 2000 * 0.6 <= r["tris_after"] <= 2000      # a budget is a ceiling
+    assert r["surface_error"]["max"] < 0.05
+
+
+@needs_blender
+def test_export_gltf_packages_lods_and_collision(tmp_path, high_low, sphere_obj):
+    high, low = high_low
+    b, _, _ = run_op(tmp_path, "bake", {"maps": ["normal", "orm", "base_color"], "size": 64, "samples": 1,
+                     "cycles_device": "cpu"}, {"high": high, "low": low})
+    assert b["ok"], b["error"]
+    lod = out_of(b, "mesh")["path"]
+    inputs = {"mesh": lod, "normal": out_of(b, "normal")["path"], "orm": out_of(b, "orm")["path"],
+              "base_color": out_of(b, "base_color")["path"], "lod1": lod, "lod2": low,
+              "collision_hull": low, "collision_parts": sphere_obj}
+    resp, _, _ = run_op(tmp_path, "export_gltf", {"name": "crate"}, inputs, name="pkg")
+    _check_response(resp)
+    assert resp["ok"], resp["error"]
+    m = out_of(resp, "mesh")["meta"]
+    assert [l["node"] for l in m["lods"]] == ["crate_LOD0", "crate_LOD1", "crate_LOD2"]
+    assert m["collision"]["nodes"] == ["UCX_crate_hull", "UCX_crate_00"] and m["verify"]["ok"]
+    assert m["gltf"]["textures"] == 3
+    assert any("crate_LOD2 has no UVs" in w for w in resp["warnings"])          # low.obj has no UVs
+    j = json.loads(open(out_of(resp, "mesh")["path"], "rb").read()[20:20 + struct.unpack(
+        "<I", open(out_of(resp, "mesh")["path"], "rb").read()[12:16])[0]])
+    nodes = {n["name"]: n for n in j["nodes"]}
+    assert nodes["crate"]["extras"]["hx_lods"] == ["crate_LOD0", "crate_LOD1", "crate_LOD2"]
+    assert nodes["crate_LOD2"]["extras"] == {"hx_role": "lod", "hx_lod": 2}
+    assert nodes["UCX_crate_00"]["extras"]["hx_collision"] == "convex_part"
+    assert "material" not in j["meshes"][nodes["UCX_crate_hull"]["mesh"]]["primitives"][0]
+    lod_mats = [j["meshes"][nodes[n]["mesh"]]["primitives"][0]["material"] for n in ("crate_LOD0", "crate_LOD1")]
+    assert lod_mats[0] == lod_mats[1]                                              # one shared PBR material
+
+
+@needs_blender
+def test_render_previews_uv_checker_on_a_uv_mesh(tmp_path, high_low):
+    high, low = high_low
+    u, _, _ = run_op(tmp_path, "uv_unwrap", {}, {"mesh": low}, name="uvc_unwrap")
+    assert u["ok"], u["error"]
+    resp, _, _ = run_op(tmp_path, "render_previews", {"views": ["iso"], "size": 128, "contact": False,
+                        "variants": ["uv_checker"], "renderer": "workbench"}, {"mesh": out_of(u, "mesh")["path"]},
+                        name="uvc")
+    _check_response(resp)
+    assert resp["ok"], resp["error"]
+    assert png_size(out_of(resp, "uv_checker_iso")["path"]) == (128, 128)

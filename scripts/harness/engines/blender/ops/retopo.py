@@ -1,4 +1,9 @@
-"""retopo: quad remesh (QuadriFlow, or Instant Meshes CLI when installed) then shrinkwrap onto the source.
+"""retopo: quad remesh (QuadriFlow, or Instant Meshes CLI when installed) then shrinkwrap onto the source;
+or ``method:"decimate"`` = Blender's collapse decimation (keeps the source's topology flow and UVs; for meshes
+QuadriFlow cannot handle, or when a triangle budget matters more than quads).
+
+``target_tris`` (when > 0) sets the budget in triangles: quad methods aim for target_tris/2 quads, decimate
+collapses to target_tris. Otherwise ``target_faces`` is used as given.
 
 Instant Meshes is optional: $HX_INSTANT_MESHES, params.instant_meshes_path, or ``Instant Meshes*`` /
 ``instant-meshes*`` in <engine install>/../tools (homepc: C:\\harness\\engines\\blender\\tools) or
@@ -59,6 +64,18 @@ def _instant_meshes(exe, obj, P, work):
     return _lib.join_meshes(new, "retopo")
 
 
+def _decimate(obj, target_tris):
+    tris = _lib.stats([obj])["tris"]
+    ratio = min(1.0, max(1e-4, float(target_tris) / max(1, tris)))
+    md = obj.modifiers.new("hx_decimate", "DECIMATE")
+    md.decimate_type = "COLLAPSE"
+    md.ratio = ratio
+    md.use_collapse_triangulate = True
+    _lib.select_only([obj])
+    bpy.ops.object.modifier_apply(modifier=md.name)
+    return ratio
+
+
 def _error_to(src_obj, obj):
     bvh = BVHTree.FromObject(src_obj, bpy.context.evaluated_depsgraph_get())
     ds = []
@@ -87,16 +104,37 @@ def run(req, P):
     method = P["method"]
     if method == "auto":
         method = "instant_meshes" if exe else "quadriflow"
+    P = dict(P)
+    if P.get("target_tris"):
+        P["target_faces"] = max(8, int(P["target_tris"]) // (1 if method == "decimate" else 2))
     if method == "instant_meshes" and not exe:
         raise OpError("model_missing", "Instant Meshes binary not found (set HX_INSTANT_MESHES or install into engines\\blender\\tools)")
-    if method == "instant_meshes":
+    if method == "decimate":
+        _decimate(src, P["target_faces"])
+        obj = src
+    elif method == "instant_meshes":
         obj = _instant_meshes(exe, src, P, work)
         _lib.delete_objects([src])
     else:
+        budget = int(P.get("target_tris") or 0)
+        keep = src.data.copy() if budget else None
         _quadriflow(src, P, req.get("seed"))
+        # QuadriFlow lands within ~10-15% of its target, either side. A triangle budget is a ceiling: re-run
+        # from the original with a corrected target (at most twice) until it fits.
+        for _ in range(2):
+            tris = _lib.stats([src])["tris"] if budget else 0
+            if not budget or tris <= budget:
+                break
+            P["target_faces"] = max(8, int(P["target_faces"] * budget / tris * 0.97))
+            old_me = src.data
+            src.data = keep.copy()
+            bpy.data.meshes.remove(old_me)
+            _quadriflow(src, P, req.get("seed"))
+        if budget and _lib.stats([src])["tris"] > budget:
+            warnings.append("QuadriFlow stayed above target_tris=%d after 2 corrections" % budget)
         obj = src
     obj.name = "mesh"
-    if P["shrinkwrap"]:
+    if P["shrinkwrap"] and method != "decimate":
         _lib.select_only([obj])
         md = obj.modifiers.new("hx_shrink", "SHRINKWRAP")
         md.target = ref

@@ -39,7 +39,10 @@
         "top": "image/png",
         "iso": "image/png",
         "contact": "image/png",
-        "cameras": "data/json"
+        "cameras": "data/json",
+        "thickness_iso": "image/png",
+        "uv_checker_iso": "image/png",
+        "turntable": "video/mp4"
       },
       "vram_mb": {
         "typical": 1500,
@@ -64,7 +67,10 @@
       "gpu": true,
       "timeout_s": 1800,
       "inputs": {
-        "high": "mesh[]",
+        "high": {
+          "kind": "mesh",
+          "list": true
+        },
         "low": "mesh"
       },
       "outputs": {
@@ -122,7 +128,11 @@
       "gpu": false,
       "timeout_s": 900,
       "inputs": {
-        "parts": "mesh[]"
+        "parts": {
+          "kind": "mesh",
+          "list": true,
+          "description": "files referenced by params.parts[].input/index; any other input name works too"
+        }
       },
       "outputs": {
         "mesh": "mesh/glb",
@@ -136,7 +146,11 @@
       "timeout_s": 1200,
       "inputs": {
         "mesh": "mesh",
-        "template": "mesh"
+        "template": {
+          "kind": "mesh",
+          "optional": true,
+          "description": "armature template (.blend/.glb), mode template only"
+        }
       },
       "outputs": {
         "mesh": "mesh/glb",
@@ -150,10 +164,47 @@
       "timeout_s": 600,
       "inputs": {
         "mesh": "mesh",
-        "base_color": "texture",
-        "normal": "texture",
-        "orm": "texture",
-        "emissive": "texture"
+        "base_color": {
+          "kind": "texture",
+          "optional": true
+        },
+        "normal": {
+          "kind": "texture",
+          "optional": true
+        },
+        "orm": {
+          "kind": "texture",
+          "optional": true
+        },
+        "emissive": {
+          "kind": "texture",
+          "optional": true
+        },
+        "lod1": {
+          "kind": "mesh",
+          "optional": true,
+          "description": "LOD node <name>_LOD1 (game packaging)"
+        },
+        "lod2": {
+          "kind": "mesh",
+          "optional": true,
+          "description": "LOD node <name>_LOD2 (game packaging)"
+        },
+        "lod3": {
+          "kind": "mesh",
+          "optional": true,
+          "description": "LOD node <name>_LOD3 (game packaging)"
+        },
+        "collision_hull": {
+          "kind": "mesh",
+          "optional": true,
+          "description": "UCX_<name>_hull node"
+        },
+        "collision_parts": {
+          "kind": "mesh",
+          "optional": true,
+          "description": "UCX_<name>_NN nodes (CoACD parts)"
+        }
       },
       "outputs": {
         "mesh": "mesh/glb"
