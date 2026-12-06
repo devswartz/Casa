@@ -2174,6 +2174,11 @@ export class ClaudeHub {
     return !!c?.hello && c.ws.readyState === 1;
   }
 
+  /** The machine name a runner last said hello with ("Home PC"), or null if it never has. */
+  machineName(runnerId: string): string | null {
+    return this.runners.get(runnerId)?.hello?.machine ?? this.lastHello.get(runnerId)?.machine ?? null;
+  }
+
   /** The feature flags the runner's hello advertised ([] while it is offline). */
   features(runnerId: string): string[] {
     return this.online(runnerId) ? [...(this.runners.get(runnerId)!.hello!.features ?? [])] : [];
