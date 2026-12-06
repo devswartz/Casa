@@ -30,7 +30,10 @@
         "type": "integer",
         "default": 1
       }
-    }
+    },
+    "required": [
+      "prompt"
+    ]
   },
   "inputs": {
     "image": {

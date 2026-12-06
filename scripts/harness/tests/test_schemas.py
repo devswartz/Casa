@@ -69,11 +69,13 @@ def test_every_api_def_with_a_body_has_an_example():
     assert not missing, missing
 
 
-def test_models_json_validates_and_has_nulls_until_installed():
+def test_models_json_validates_and_has_null_or_valid_sha256():
     doc = _load(ROOT / "models.json")
     validator("models").validate(doc)
     assert any(m["gated"] for m in doc["models"])
-    assert all(f["sha256"] is None for m in doc["models"] for f in m["files"])
+    import re
+    assert all(f["sha256"] is None or re.fullmatch(r"[0-9a-f]{64}", f["sha256"])
+               for m in doc["models"] for f in m["files"])
 
 
 def test_hx_codes_match_schema_enum():
@@ -230,7 +232,8 @@ def test_hx_runs_as_a_real_adapter_subprocess(tmp_path):
 # ---- engines and workflows in the repo (WP6 reconcile) --------------------------------------------
 
 ENGINE_FILES = sorted((ROOT / "engines").glob("**/engine.json"))
-WORKFLOW_FILES = sorted(p for p in (ROOT / "workflows").glob("*/*.json") if p.name != "graph.json")
+# raw ComfyUI API graphs (graph.json, graph.<variant>.json) sit beside the definitions; only <version>.json are workflows
+WORKFLOW_FILES = sorted(p for p in (ROOT / "workflows").glob("*/*.json") if not p.name.startswith("graph"))
 KNOWN_KINDS = set(_schemas["common.schema.json"]["$defs"]["known_kinds"]["enum"])
 
 
@@ -283,7 +286,9 @@ def test_repo_workflow_validates_and_is_consistent(path):
     props = wf["params_schema"].get("properties", {})
     required = set(wf["params_schema"].get("required", []))
     for name, p in props.items():
-        assert "default" in p or name in required, "param %s needs a default or must be required" % name
+        # seed is intentionally optional: random when omitted
+        assert "default" in p or name in required or name == "seed", \
+            "param %s needs a default or must be required" % name
         if "default" in p:
             Draft202012Validator(p).validate(p["default"])
     for name, d in wf["inputs"].items():
@@ -297,7 +302,7 @@ def test_repo_workflow_validates_and_is_consistent(path):
         od = eng["ops"].get(s["op"])
         assert od, "engine %s has no op %s" % (s["engine"], s["op"])
         for iname, ref in (s.get("inputs") or {}).items():
-            assert iname in od["inputs"] or s["op"] in ("assemble", "script"), "%s: %s.%s has no input %s" % (s["name"], s["engine"], s["op"], iname)
+            assert iname in od["inputs"] or "*" in od["inputs"] or s["op"] in ("assemble", "script"), "%s: %s.%s has no input %s" % (s["name"], s["engine"], s["op"], iname)
             if ref.startswith("step:"):
                 sn, on = ref[5:].split("/", 1)
                 assert sn in outputs, "%s refers to %s before it runs" % (s["name"], sn)
@@ -305,7 +310,7 @@ def test_repo_workflow_validates_and_is_consistent(path):
             elif ref.startswith("input:"):
                 assert ref[6:] in wf["inputs"], "%s: workflow has no input %s" % (s["name"], ref[6:])
         for iname, iv in od["inputs"].items():
-            if isinstance(iv, str) and s["op"] not in ("script",):
+            if iname != "*" and isinstance(iv, str) and s["op"] not in ("script",):  # "*" = any named input
                 assert iname in (s.get("inputs") or {}), "%s: required input %s not wired" % (s["name"], iname)
         outs = set(od["outputs"])
         if s["engine"] == "geometry" and s["op"] == "lods":

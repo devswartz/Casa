@@ -34,7 +34,10 @@
         "description": "random when omitted",
         "type": "integer"
       }
-    }
+    },
+    "required": [
+      "prompt"
+    ]
   },
   "inputs": {},
   "steps": [
