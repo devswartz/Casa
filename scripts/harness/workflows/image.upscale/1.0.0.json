@@ -1,0 +1,108 @@
+{
+  "schema": "harness.workflow/1",
+  "id": "image.upscale",
+  "version": "1.0.0",
+  "summary": "Upscale with a model (RealESRGAN x4plus default; also 4x-UltraSharp (CC-BY-NC-SA), 4xNomos8kSC, 4xNomos2_hq_dat2, SwinIR) or 'refine': Ultimate SD Upscale tiled diffusion refinement with SDXL",
+  "params_schema": {
+    "type": "object",
+    "properties": {
+      "mode": {
+        "description": "",
+        "enum": [
+          "model",
+          "refine"
+        ],
+        "default": "model"
+      },
+      "model": {
+        "description": "file in upscale_models",
+        "type": "string",
+        "default": "RealESRGAN_x4plus.pth"
+      },
+      "post_scale": {
+        "description": "model mode: multiply the native 4x output (0.5 -> 2x)",
+        "type": "number",
+        "default": 1.0
+      },
+      "scale": {
+        "description": "refine mode: total scale",
+        "type": "number",
+        "default": 2.0
+      },
+      "prompt": {
+        "description": "refine mode",
+        "type": "string",
+        "default": "high quality, sharp detail"
+      },
+      "negative": {
+        "description": "refine mode",
+        "type": "string",
+        "default": "blurry, low quality, artifacts"
+      },
+      "ckpt": {
+        "description": "refine mode",
+        "type": "string",
+        "default": "sd_xl_base_1.0.safetensors"
+      },
+      "denoise": {
+        "description": "refine mode",
+        "type": "number",
+        "default": 0.25
+      },
+      "steps": {
+        "description": "",
+        "type": "integer",
+        "default": 20
+      },
+      "cfg": {
+        "description": "",
+        "type": "number",
+        "default": 6.0
+      },
+      "tile": {
+        "description": "",
+        "type": "integer",
+        "default": 1024
+      },
+      "seed": {
+        "description": "random when omitted",
+        "type": "integer"
+      }
+    }
+  },
+  "inputs": {
+    "image": {
+      "kind": "image",
+      "required": true
+    }
+  },
+  "steps": [
+    {
+      "name": "up",
+      "engine": "comfyui",
+      "op": "template",
+      "params": {
+        "template": "image.upscale",
+        "graph_name": "graph.{{mode}}.json",
+        "model": "{{model}}",
+        "post_scale": "{{post_scale}}",
+        "scale": "{{scale}}",
+        "prompt": "{{prompt}}",
+        "negative": "{{negative}}",
+        "ckpt": "{{ckpt}}",
+        "denoise": "{{denoise}}",
+        "steps": "{{steps}}",
+        "cfg": "{{cfg}}",
+        "tile": "{{tile}}",
+        "seed": "{{seed}}"
+      },
+      "timeout_s": 1800,
+      "inputs": {
+        "image": "input:image"
+      }
+    }
+  ],
+  "finals": [
+    "up/image"
+  ]
+}

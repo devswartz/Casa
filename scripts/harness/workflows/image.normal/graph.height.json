@@ -1,0 +1,33 @@
+{
+ "1": {
+  "class_type": "LoadImage",
+  "inputs": {
+   "image": "{{input.image}}"
+  }
+ },
+ "2": {
+  "class_type": "HXHeightToNormal",
+  "inputs": {
+   "image": [
+    "1",
+    0
+   ],
+   "strength": "{{strength|30.0}}",
+   "convention": "{{convention|opengl}}",
+   "wrap": "{{wrap|false}}"
+  }
+ },
+ "3": {
+  "class_type": "SaveImage",
+  "inputs": {
+   "images": [
+    "2",
+    0
+   ],
+   "filename_prefix": "hx/normal"
+  },
+  "_meta": {
+   "title": "out:normal"
+  }
+ }
+}

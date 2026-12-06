@@ -1,0 +1,61 @@
+{
+  "schema": "harness.workflow/1",
+  "id": "image.reference_views",
+  "version": "1.0.0",
+  "summary": "Four consistent views (front/right/back/left) of one object from a single reference image, FLUX.2 Klein reference editing; input for 3D generators. Consistency is best-effort: check the sheet.",
+  "params_schema": {
+    "type": "object",
+    "properties": {
+      "megapixels": {
+        "description": "per-view working resolution",
+        "type": "number",
+        "default": 0.6
+      },
+      "steps": {
+        "description": "",
+        "type": "integer",
+        "default": 4
+      },
+      "extra": {
+        "description": "extra style text appended to every view prompt",
+        "type": "string",
+        "default": ""
+      },
+      "seed": {
+        "description": "random when omitted",
+        "type": "integer"
+      }
+    }
+  },
+  "inputs": {
+    "image": {
+      "kind": "image",
+      "required": true
+    }
+  },
+  "steps": [
+    {
+      "name": "views",
+      "engine": "comfyui",
+      "op": "template",
+      "params": {
+        "template": "image.reference_views",
+        "megapixels": "{{megapixels}}",
+        "steps": "{{steps}}",
+        "extra": "{{extra}}",
+        "seed": "{{seed}}"
+      },
+      "timeout_s": 1500,
+      "inputs": {
+        "image": "input:image"
+      }
+    }
+  ],
+  "finals": [
+    "views/view_front",
+    "views/view_right",
+    "views/view_back",
+    "views/view_left",
+    "views/sheet"
+  ]
+}

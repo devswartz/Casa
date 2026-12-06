@@ -1,0 +1,464 @@
+{
+ "1": {
+  "class_type": "CheckpointLoaderSimple",
+  "inputs": {
+   "ckpt_name": "{{ckpt|sd_xl_base_1.0.safetensors}}"
+  }
+ },
+ "2": {
+  "class_type": "CLIPTextEncode",
+  "inputs": {
+   "text": "{{prompt}}",
+   "clip": [
+    "1",
+    1
+   ]
+  }
+ },
+ "3": {
+  "class_type": "CLIPTextEncode",
+  "inputs": {
+   "text": "{{negative|blurry, low quality, deformed, watermark, text}}",
+   "clip": [
+    "1",
+    1
+   ]
+  }
+ },
+ "4": {
+  "class_type": "ControlNetLoader",
+  "inputs": {
+   "control_net_name": "controlnet-union-sdxl-promax.safetensors"
+  }
+ },
+ "5": {
+  "class_type": "SetUnionControlNetType",
+  "inputs": {
+   "control_net": [
+    "4",
+    0
+   ],
+   "type": "depth"
+  }
+ },
+ "10": {
+  "class_type": "LoadImage",
+  "inputs": {
+   "image": "{{input.depth_front}}"
+  }
+ },
+ "11": {
+  "class_type": "CLIPTextEncode",
+  "inputs": {
+   "text": "{{prompt}}, front view, orthographic, flat even lighting, no shadows, plain background",
+   "clip": [
+    "1",
+    1
+   ]
+  }
+ },
+ "12": {
+  "class_type": "ControlNetApplyAdvanced",
+  "inputs": {
+   "positive": [
+    "11",
+    0
+   ],
+   "negative": [
+    "3",
+    0
+   ],
+   "control_net": [
+    "5",
+    0
+   ],
+   "image": [
+    "10",
+    0
+   ],
+   "strength": "{{strength|0.9}}",
+   "start_percent": 0.0,
+   "end_percent": 1.0,
+   "vae": [
+    "1",
+    2
+   ]
+  }
+ },
+ "13": {
+  "class_type": "EmptyLatentImage",
+  "inputs": {
+   "width": "{{size|1024}}",
+   "height": "{{size|1024}}",
+   "batch_size": 1
+  }
+ },
+ "14": {
+  "class_type": "KSampler",
+  "inputs": {
+   "model": [
+    "1",
+    0
+   ],
+   "seed": "{{seed}}",
+   "steps": "{{steps|30}}",
+   "cfg": "{{cfg|6.5}}",
+   "sampler_name": "dpmpp_2m",
+   "scheduler": "karras",
+   "positive": [
+    "12",
+    0
+   ],
+   "negative": [
+    "12",
+    1
+   ],
+   "latent_image": [
+    "13",
+    0
+   ],
+   "denoise": 1.0
+  }
+ },
+ "15": {
+  "class_type": "VAEDecode",
+  "inputs": {
+   "samples": [
+    "14",
+    0
+   ],
+   "vae": [
+    "1",
+    2
+   ]
+  }
+ },
+ "16": {
+  "class_type": "SaveImage",
+  "inputs": {
+   "images": [
+    "15",
+    0
+   ],
+   "filename_prefix": "hx/tex_front"
+  },
+  "_meta": {
+   "title": "out:tex_front"
+  }
+ },
+ "17": {
+  "class_type": "LoadImage",
+  "inputs": {
+   "image": "{{input.depth_right}}"
+  }
+ },
+ "18": {
+  "class_type": "CLIPTextEncode",
+  "inputs": {
+   "text": "{{prompt}}, right view, orthographic, flat even lighting, no shadows, plain background",
+   "clip": [
+    "1",
+    1
+   ]
+  }
+ },
+ "19": {
+  "class_type": "ControlNetApplyAdvanced",
+  "inputs": {
+   "positive": [
+    "18",
+    0
+   ],
+   "negative": [
+    "3",
+    0
+   ],
+   "control_net": [
+    "5",
+    0
+   ],
+   "image": [
+    "17",
+    0
+   ],
+   "strength": "{{strength|0.9}}",
+   "start_percent": 0.0,
+   "end_percent": 1.0,
+   "vae": [
+    "1",
+    2
+   ]
+  }
+ },
+ "20": {
+  "class_type": "EmptyLatentImage",
+  "inputs": {
+   "width": "{{size|1024}}",
+   "height": "{{size|1024}}",
+   "batch_size": 1
+  }
+ },
+ "21": {
+  "class_type": "KSampler",
+  "inputs": {
+   "model": [
+    "1",
+    0
+   ],
+   "seed": "{{seed}}",
+   "steps": "{{steps|30}}",
+   "cfg": "{{cfg|6.5}}",
+   "sampler_name": "dpmpp_2m",
+   "scheduler": "karras",
+   "positive": [
+    "19",
+    0
+   ],
+   "negative": [
+    "19",
+    1
+   ],
+   "latent_image": [
+    "20",
+    0
+   ],
+   "denoise": 1.0
+  }
+ },
+ "22": {
+  "class_type": "VAEDecode",
+  "inputs": {
+   "samples": [
+    "21",
+    0
+   ],
+   "vae": [
+    "1",
+    2
+   ]
+  }
+ },
+ "23": {
+  "class_type": "SaveImage",
+  "inputs": {
+   "images": [
+    "22",
+    0
+   ],
+   "filename_prefix": "hx/tex_right"
+  },
+  "_meta": {
+   "title": "out:tex_right"
+  }
+ },
+ "24": {
+  "class_type": "LoadImage",
+  "inputs": {
+   "image": "{{input.depth_back}}"
+  }
+ },
+ "25": {
+  "class_type": "CLIPTextEncode",
+  "inputs": {
+   "text": "{{prompt}}, back view, orthographic, flat even lighting, no shadows, plain background",
+   "clip": [
+    "1",
+    1
+   ]
+  }
+ },
+ "26": {
+  "class_type": "ControlNetApplyAdvanced",
+  "inputs": {
+   "positive": [
+    "25",
+    0
+   ],
+   "negative": [
+    "3",
+    0
+   ],
+   "control_net": [
+    "5",
+    0
+   ],
+   "image": [
+    "24",
+    0
+   ],
+   "strength": "{{strength|0.9}}",
+   "start_percent": 0.0,
+   "end_percent": 1.0,
+   "vae": [
+    "1",
+    2
+   ]
+  }
+ },
+ "27": {
+  "class_type": "EmptyLatentImage",
+  "inputs": {
+   "width": "{{size|1024}}",
+   "height": "{{size|1024}}",
+   "batch_size": 1
+  }
+ },
+ "28": {
+  "class_type": "KSampler",
+  "inputs": {
+   "model": [
+    "1",
+    0
+   ],
+   "seed": "{{seed}}",
+   "steps": "{{steps|30}}",
+   "cfg": "{{cfg|6.5}}",
+   "sampler_name": "dpmpp_2m",
+   "scheduler": "karras",
+   "positive": [
+    "26",
+    0
+   ],
+   "negative": [
+    "26",
+    1
+   ],
+   "latent_image": [
+    "27",
+    0
+   ],
+   "denoise": 1.0
+  }
+ },
+ "29": {
+  "class_type": "VAEDecode",
+  "inputs": {
+   "samples": [
+    "28",
+    0
+   ],
+   "vae": [
+    "1",
+    2
+   ]
+  }
+ },
+ "30": {
+  "class_type": "SaveImage",
+  "inputs": {
+   "images": [
+    "29",
+    0
+   ],
+   "filename_prefix": "hx/tex_back"
+  },
+  "_meta": {
+   "title": "out:tex_back"
+  }
+ },
+ "31": {
+  "class_type": "LoadImage",
+  "inputs": {
+   "image": "{{input.depth_left}}"
+  }
+ },
+ "32": {
+  "class_type": "CLIPTextEncode",
+  "inputs": {
+   "text": "{{prompt}}, left view, orthographic, flat even lighting, no shadows, plain background",
+   "clip": [
+    "1",
+    1
+   ]
+  }
+ },
+ "33": {
+  "class_type": "ControlNetApplyAdvanced",
+  "inputs": {
+   "positive": [
+    "32",
+    0
+   ],
+   "negative": [
+    "3",
+    0
+   ],
+   "control_net": [
+    "5",
+    0
+   ],
+   "image": [
+    "31",
+    0
+   ],
+   "strength": "{{strength|0.9}}",
+   "start_percent": 0.0,
+   "end_percent": 1.0,
+   "vae": [
+    "1",
+    2
+   ]
+  }
+ },
+ "34": {
+  "class_type": "EmptyLatentImage",
+  "inputs": {
+   "width": "{{size|1024}}",
+   "height": "{{size|1024}}",
+   "batch_size": 1
+  }
+ },
+ "35": {
+  "class_type": "KSampler",
+  "inputs": {
+   "model": [
+    "1",
+    0
+   ],
+   "seed": "{{seed}}",
+   "steps": "{{steps|30}}",
+   "cfg": "{{cfg|6.5}}",
+   "sampler_name": "dpmpp_2m",
+   "scheduler": "karras",
+   "positive": [
+    "33",
+    0
+   ],
+   "negative": [
+    "33",
+    1
+   ],
+   "latent_image": [
+    "34",
+    0
+   ],
+   "denoise": 1.0
+  }
+ },
+ "36": {
+  "class_type": "VAEDecode",
+  "inputs": {
+   "samples": [
+    "35",
+    0
+   ],
+   "vae": [
+    "1",
+    2
+   ]
+  }
+ },
+ "37": {
+  "class_type": "SaveImage",
+  "inputs": {
+   "images": [
+    "36",
+    0
+   ],
+   "filename_prefix": "hx/tex_left"
+  },
+  "_meta": {
+   "title": "out:tex_left"
+  }
+ }
+}

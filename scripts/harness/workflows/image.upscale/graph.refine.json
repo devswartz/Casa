@@ -1,0 +1,102 @@
+{
+ "1": {
+  "class_type": "CheckpointLoaderSimple",
+  "inputs": {
+   "ckpt_name": "{{ckpt|sd_xl_base_1.0.safetensors}}"
+  }
+ },
+ "2": {
+  "class_type": "CLIPTextEncode",
+  "inputs": {
+   "text": "{{prompt}}",
+   "clip": [
+    "1",
+    1
+   ]
+  }
+ },
+ "3": {
+  "class_type": "CLIPTextEncode",
+  "inputs": {
+   "text": "{{negative|blurry, low quality, deformed, watermark, text}}",
+   "clip": [
+    "1",
+    1
+   ]
+  }
+ },
+ "4": {
+  "class_type": "LoadImage",
+  "inputs": {
+   "image": "{{input.image}}"
+  }
+ },
+ "5": {
+  "class_type": "UpscaleModelLoader",
+  "inputs": {
+   "model_name": "{{model|RealESRGAN_x4plus.pth}}"
+  }
+ },
+ "6": {
+  "class_type": "UltimateSDUpscale",
+  "inputs": {
+   "image": [
+    "4",
+    0
+   ],
+   "model": [
+    "1",
+    0
+   ],
+   "positive": [
+    "2",
+    0
+   ],
+   "negative": [
+    "3",
+    0
+   ],
+   "vae": [
+    "1",
+    2
+   ],
+   "upscale_by": "{{scale|2.0}}",
+   "seed": "{{seed}}",
+   "steps": "{{steps|20}}",
+   "cfg": "{{cfg|6.0}}",
+   "sampler_name": "dpmpp_2m",
+   "scheduler": "karras",
+   "denoise": "{{denoise|0.25}}",
+   "upscale_model": [
+    "5",
+    0
+   ],
+   "mode_type": "Linear",
+   "tile_width": "{{tile|1024}}",
+   "tile_height": "{{tile|1024}}",
+   "mask_blur": 8,
+   "tile_padding": 32,
+   "seam_fix_mode": "None",
+   "seam_fix_denoise": 1.0,
+   "seam_fix_width": 64,
+   "seam_fix_mask_blur": 8,
+   "seam_fix_padding": 16,
+   "force_uniform_tiles": true,
+   "tiled_decode": true,
+   "batch_size": 1
+  }
+ },
+ "7": {
+  "class_type": "SaveImage",
+  "inputs": {
+   "images": [
+    "6",
+    0
+   ],
+   "filename_prefix": "hx/upscaled_refined"
+  },
+  "_meta": {
+   "title": "out:image"
+  }
+ }
+}

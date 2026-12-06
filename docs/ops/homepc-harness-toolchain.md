@@ -14,7 +14,7 @@ Work PC was not touched. Design: `docs/image-3d-harness.md`.
 | Pythons | `uv python install 3.10 3.11 3.12` with `UV_PYTHON_INSTALL_DIR=C:\harness\python`, `UV_CACHE_DIR=C:\harness\cache\uv`. Each ran and printed its version: **3.10.22, 3.11.18, 3.12.16** (MSC v.1944, AMD64). ~0.2 GB |
 | Side effect | uv also dropped `python3.10/3.11/3.12.exe` shims in `C:\Users\devsw\.local\bin` (outside the harness root, harmless; remove them if unwanted) |
 | uv cache | `C:\harness\cache\uv` is **9.2 GB** now (two torch builds). Keep it: venvs hardlink from it |
-| `C:\harness\tmp` | cuda test venvs deleted; a wheel-test venv `whltest` and one `.whl` may remain (see 3.1) |
+| `C:\harness\tmp` | **confirmed EMPTY** (2026-12-06): the cuda test venvs and the `whltest` venv with its `.whl` no longer exist |
 | Not installed | ffmpeg, 7-Zip, cmake, ninja, MSVC, CUDA toolkit. Add portable ffmpeg (zip, per-user) and use `tar.exe`/`Expand-Archive` instead of 7-Zip only when a job needs them |
 
 Every harness process must set `UV_PYTHON_INSTALL_DIR`, `UV_CACHE_DIR`, and
@@ -85,10 +85,7 @@ sha256 `A1D0C3E8F463F97AA78104C382617498859064A297AEE161466E6E015418FD3B`):
 first failed only on `ModuleNotFoundError: PIL` (its `io_glb.py` imports Pillow and
 needs `pygltflib`), i.e. the wheel needs `pillow pygltflib` added. A retry with those
 installed was started but **the casa API stopped answering before its result came back**,
-so "imports and loads its CUDA kernel" is **NOT confirmed**. Also unconfirmed: the
-leftover `C:\harness\tmp\whltest` venv and the `.whl` in `C:\harness\tmp` may still
-exist; delete them (`Remove-Item` those exact paths; the harness agent refuses
-`Remove-Item C:\harness\tmp\*`).
+so "imports and loads its CUDA kernel" is **NOT confirmed**. `C:\harness\tmp` was later confirmed EMPTY: the `whltest` venv and the wheel no longer remain, so WP5 must repeat this check if it uses the wheel route.
 
 ## 4. Model table
 
