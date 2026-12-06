@@ -54,7 +54,7 @@ def main():
     if missing:
         hx.fail("outputs_missing", "op %s did not write: %s" % (op, missing))
     metrics = dict(metrics or {})
-    metrics["seconds"] = round(time.time() - t0, 3)
+    metrics["seconds"] = {"run": round(time.time() - t0, 3)}   # §2.3 shape: {load?, run}
     hx.write_response(outputs=outputs, metrics=metrics, versions=hx.versions(PKGS), warnings=ctx.warnings)
 
 

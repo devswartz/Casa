@@ -155,7 +155,13 @@
         "peak": 0
       },
       "timeout_s": 600,
-      "inputs": {},
+      "inputs": {
+        "script": {
+          "kind": "script/python",
+          "optional": true,
+          "description": "CadQuery source file (or params.script)"
+        }
+      },
       "outputs": {
         "step": "cad/step",
         "mesh": "mesh"
@@ -200,7 +206,21 @@
       },
       "timeout_s": 300,
       "inputs": {
-        "mesh": "mesh"
+        "mesh": {
+          "kind": "mesh",
+          "optional": true,
+          "description": "needed for every format except a step passthrough"
+        },
+        "step": {
+          "kind": "cad/step",
+          "optional": true,
+          "description": "passed through as the step output"
+        },
+        "report": {
+          "kind": "validation/json",
+          "optional": true,
+          "description": "validation gate: require_pass refuses unless report.pass is true"
+        }
       },
       "outputs": {
         "stl": "mesh/stl",
@@ -277,7 +297,7 @@
   "licence": "mixed-permissive-lgpl",
   "limits": [
     "CPU only; embree ray tracing via embreex",
-    "meshoptimizer has no Windows wheel: decimate uses pymeshlab quadric there",
+    "meshoptimizer has no Windows wheel: UV meshes decimate with pymeshlab's texture-aware quadric on every OS; plain meshes fall back to pymeshlab quadric on Windows",
     "cadquery scripts run in a child interpreter with an import deny-list, not a sandbox",
     "wall thickness needs a watertight mesh"
   ],

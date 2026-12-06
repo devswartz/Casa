@@ -157,6 +157,28 @@ the licence table, §12) and `limits`. `health` is a cheap op the daemon runs
 after install and at startup (import torch, CUDA visible, models present).
 Results appear in capabilities.
 
+- **Op inputs** are either a kind string (required; `kind[]` = a list of
+  files) or an object `{"kind", "optional"?, "list"?, "description"?}`.
+  Optional inputs may be left out of a step (blender `rig.template`,
+  `export_gltf` textures/LODs/collision, geometry `export.report`); list
+  inputs take several files and the step request then carries a list of
+  paths (blender `bake.high`, `assemble.parts`).
+- **Kinds** (`common.schema.json#/$defs/known_kinds`; `test_schemas.py` checks
+  every engine.json against it): `mesh` (any mesh file), `mesh/glb|gltf|stl|3mf|obj|ply|fbx`,
+  `cad/step`, `image` (any image), `image/png|jpeg|exr`, `texture` (a PNG
+  texture map), `blend`, `video/mp4`, `validation/json` (a
+  `harness.validation/1` report), `thickness/json`, `data/json`, `json`,
+  `text`, `file`, `script/python`.
+- **Install hook**: `engines/<id>/install.py <request.json>`, run by an
+  install job with the daemon's Python. Params `{root, install_dir,
+  engine_dir, models_dir, …caller params}`. It must write
+  `<install_dir>/installed.json` (`python` and/or `blender` path,
+  `lock_sha256`); the daemon then runs the `health` op. Blender's hook
+  downloads the pinned zip (official mirrors tried after
+  download.blender.org), verifies the sha256 before use, unpacks it with
+  `tar.exe`, checks `blender --version`, and records the archive sha256 as
+  its `lock_sha256`.
+
 ### 2.3 Adapter contract (every engine)
 
 The daemon writes `steps\NNN-<name>\request.json` and starts the engine's
@@ -194,6 +216,10 @@ then rename):
  "model_files": ["…"], "warnings": [],
  "error": null}
 ```
+
+Every output path lies under `dirs.out`, or under `dirs.previews` for preview
+images (`render_previews` lists its views there); the daemon refuses any other
+path (`outputs_missing`). `metrics.seconds` is an object (`{load?, run}`).
 
 On failure: `ok:false` and `error: {code, message, detail?}`. Codes an
 **adapter** may set: `cuda_oom`, `bad_input`, `model_missing`, `engine_error`,
@@ -545,7 +571,11 @@ them as outputs.
   export for printing (`print.prepare`) **refuse to emit STL/3MF** when the
   profile does not pass, unless the caller sets `allow_invalid: true`. The
   output is then marked `"validated": false` in its manifest entry and in the
-  Library note.
+  Library note. Mechanism: geometry `export` takes the report as its optional
+  `report` input plus `require_pass` (`{{!allow_invalid}}`); refusing is a
+  `bad_input` failure of the export step naming the failed checks, so the job
+  ends `failed` with the report, heatmaps and previews kept as finals. Every
+  export output carries `meta.validated` (the report's `pass`).
 
 ### 6.2 Preview renderer (blender op `render_previews`)
 
@@ -652,11 +682,14 @@ generators, WP6 owns `print.*` and `game.*`):
 | `3d.image_to_asset.sf3d` / `.spar3d` | sf3d / spar3d → validate → previews | fast textured GLB |
 | `3d.texture.hunyuan21` | hunyuan3d21 texture | PBR paint (if it fits; §2.4) |
 | `3d.texture.project` | comfyui reference views → blender projection + bake | fallback texturing |
-| `3d.relief_from_image` | image.heightmap → geometry heightmap_to_solid → print.prepare | laser/CNC/3D-print reliefs |
-| `cad.part` | geometry cadquery → validate → export STEP/STL/3MF → previews | precision parametric parts |
-| `print.prepare` | above | |
+| `3d.relief_from_image` | geometry heightmap_to_solid → print.prepare steps | laser/CNC/3D-print reliefs; for a photo run `image.heightmap` first (§8.1) |
+| `3d.repair_validate` | geometry repair → validate → thickness_map → blender previews | any mesh, report only (§8.1) |
+| `cad.part` | geometry cadquery → validate → blender previews → export STEP/STL/3MF | precision parametric parts (§8.1) |
+| `print.prepare` | repair → scale_to → validate → thickness_map → blender thickness previews → gated export | §8.1 |
+| `print.from_cad` | geometry cadquery → print.prepare steps (+ STEP) | §8.1 |
 | `print.hollow` | geometry/blender | shell + drain holes for resin, re-validate |
-| `game.asset` | blender retopo (target tris) → uv_unwrap → bake (high→low normal/AO/curvature + base color, ORM pack) → geometry lods (100/50/25/12.5%) → collision (CoACD convex parts, or box/capsule) → (opt. rig) → export_gltf (meshopt compressed GLB, KTX2 optional) → validate (game profile) → previews | each LOD validated |
+| `game.asset` | geometry transform + repair → blender retopo (target tris) → uv_unwrap → bake (high→low normal/AO/curvature + base color, ORM pack) → geometry lods (100/50/25/12.5%, UV-preserving) → collision (hull + CoACD) → validate (game.prop) → export_gltf (one GLB: LOD + UCX_ collision nodes) → previews | §8.1 |
+| `game.character` | game.asset + blender rig (Rigify humanoid, automatic weights) | §8.1 |
 | `game.rig` | blender rig | Rigify for humanoid, template armature + auto weights otherwise |
 
 ## 9. Asset store and the Library

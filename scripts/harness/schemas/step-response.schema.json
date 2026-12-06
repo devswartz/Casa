@@ -15,7 +15,7 @@
         "type": "object", "required": ["name", "path", "kind"], "additionalProperties": false,
         "properties": {
           "name": {"type": "string", "minLength": 1},
-          "path": {"type": "string", "minLength": 1, "description": "Absolute path under dirs.out"},
+          "path": {"type": "string", "minLength": 1, "description": "Absolute path under dirs.out, or under dirs.previews for preview images (render_previews)"},
           "kind": {"$ref": "common.schema.json#/$defs/kind"},
           "meta": {"type": "object"}
         }

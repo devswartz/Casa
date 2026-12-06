@@ -1,0 +1,343 @@
+{
+ "schema": "harness.workflow/1",
+ "id": "game.character",
+ "version": "1.0.0",
+ "summary": "game.asset for a humanoid in T-pose (upright, +Y up in glTF): everything game.asset makes, plus a Rigify humanoid rig fitted to the mesh with automatic weights -> rigged GLB (armature + skinned LOD0) and a .blend.",
+ "params_schema": {
+  "type": "object",
+  "properties": {
+   "target_tris": {
+    "type": "integer",
+    "minimum": 100,
+    "maximum": 2000000,
+    "default": 30000,
+    "description": "LOD0 triangle budget (the profile's max_triangles is the hard check)"
+   },
+   "reduce": {
+    "enum": [
+     "quadriflow",
+     "decimate",
+     "instant_meshes",
+     "auto"
+    ],
+    "default": "quadriflow",
+    "description": "LOD0 topology: quadriflow = clean quads (needs a closed mesh), decimate = collapse to the budget, instant_meshes when its binary is installed, auto = instant_meshes else quadriflow"
+   },
+   "scale": {
+    "type": "number",
+    "exclusiveMinimum": 0,
+    "default": 1.0,
+    "description": "uniform scale applied to the input first (glTF is metres)"
+   },
+   "rotate_deg": {
+    "type": "array",
+    "items": {
+     "type": "number"
+    },
+    "minItems": 3,
+    "maxItems": 3,
+    "default": [
+     0,
+     0,
+     0
+    ],
+    "description": "XYZ rotation of the input; [-90, 0, 0] turns a Z-up STL/OBJ into glTF Y-up"
+   },
+   "texture_px": {
+    "type": "integer",
+    "enum": [
+     512,
+     1024,
+     2048,
+     4096
+    ],
+    "default": 2048
+   },
+   "bake_samples": {
+    "type": "integer",
+    "minimum": 1,
+    "maximum": 1024,
+    "default": 64,
+    "description": "Cycles samples per bake (AO quality)"
+   },
+   "cage_extrusion": {
+    "type": "number",
+    "minimum": 0,
+    "default": 0.02,
+    "description": "fraction of the bbox diagonal"
+   },
+   "uv_margin": {
+    "type": "number",
+    "minimum": 0,
+    "maximum": 0.1,
+    "default": 0.008
+   },
+   "lod_ratios": {
+    "type": "array",
+    "items": {
+     "type": "number",
+     "exclusiveMinimum": 0,
+     "maximum": 1
+    },
+    "minItems": 4,
+    "maxItems": 4,
+    "default": [
+     1.0,
+     0.5,
+     0.25,
+     0.125
+    ],
+    "description": "LOD0..LOD3 as fractions of LOD0's triangles"
+   },
+   "collision": {
+    "enum": [
+     "both",
+     "hull",
+     "coacd"
+    ],
+    "default": "both"
+   },
+   "coacd_threshold": {
+    "type": "number",
+    "minimum": 0.01,
+    "maximum": 1,
+    "default": 0.05
+   },
+   "max_convex_hulls": {
+    "type": "integer",
+    "minimum": -1,
+    "default": 16
+   },
+   "profile": {
+    "type": "string",
+    "pattern": "^game\\.[a-z0-9_.]+$",
+    "default": "game.character"
+   },
+   "thresholds": {
+    "type": "object",
+    "default": {},
+    "description": "override any profile threshold, e.g. {\"min_wall_mm\": 1.6, \"max_size_mm\": [220, 220, 250]}"
+   },
+   "name": {
+    "type": "string",
+    "pattern": "^[A-Za-z0-9_-]+$",
+    "default": "character"
+   },
+   "preview_quality": {
+    "enum": [
+     "preview",
+     "final"
+    ],
+    "default": "preview",
+    "description": "render_previews quality: preview = Eevee, final = Cycles 64 spp + denoise"
+   },
+   "min_weight_coverage_pct": {
+    "type": "number",
+    "minimum": 0,
+    "maximum": 100,
+    "default": 95,
+    "description": "below this, automatic weights retry with envelope weights (rig op)"
+   }
+  }
+ },
+ "inputs": {
+  "mesh": {
+   "kind": "mesh",
+   "required": true
+  }
+ },
+ "steps": [
+  {
+   "name": "prep",
+   "engine": "geometry",
+   "op": "transform",
+   "inputs": {
+    "mesh": "input:mesh"
+   },
+   "params": {
+    "scale": "{{scale}}",
+    "rotate_deg": "{{rotate_deg}}",
+    "format": "glb"
+   }
+  },
+  {
+   "name": "repair",
+   "engine": "geometry",
+   "op": "repair",
+   "inputs": {
+    "mesh": "step:prep/mesh"
+   },
+   "params": {
+    "format": "glb",
+    "remove_degenerate": true,
+    "remove_duplicate_faces": true,
+    "close_holes": true,
+    "fix_normals": true,
+    "remove_small_components_pct": 0.5,
+    "via_manifold": "auto"
+   }
+  },
+  {
+   "name": "retopo",
+   "engine": "blender",
+   "op": "retopo",
+   "inputs": {
+    "mesh": "step:repair/mesh"
+   },
+   "params": {
+    "method": "{{reduce}}",
+    "target_tris": "{{target_tris}}",
+    "preserve_sharp": true,
+    "shrinkwrap": true
+   }
+  },
+  {
+   "name": "uv",
+   "engine": "blender",
+   "op": "uv_unwrap",
+   "inputs": {
+    "mesh": "step:retopo/mesh"
+   },
+   "params": {
+    "method": "smart_project",
+    "angle_limit_deg": 66,
+    "island_margin": "{{uv_margin}}"
+   }
+  },
+  {
+   "name": "bake",
+   "engine": "blender",
+   "op": "bake",
+   "inputs": {
+    "high": "step:prep/mesh",
+    "low": "step:uv/mesh"
+   },
+   "params": {
+    "maps": [
+     "normal",
+     "ao",
+     "curvature",
+     "base_color",
+     "orm"
+    ],
+    "size": "{{texture_px}}",
+    "samples": "{{bake_samples}}",
+    "cage_extrusion": "{{cage_extrusion}}",
+    "margin_px": 16
+   }
+  },
+  {
+   "name": "lods",
+   "engine": "geometry",
+   "op": "lods",
+   "inputs": {
+    "mesh": "step:bake/mesh"
+   },
+   "params": {
+    "ratios": "{{lod_ratios}}",
+    "format": "glb",
+    "backend": "auto"
+   }
+  },
+  {
+   "name": "collision",
+   "engine": "geometry",
+   "op": "collision",
+   "inputs": {
+    "mesh": "step:retopo/mesh"
+   },
+   "params": {
+    "mode": "{{collision}}",
+    "threshold": "{{coacd_threshold}}",
+    "max_convex_hull": "{{max_convex_hulls}}",
+    "seed": "{{seed}}",
+    "format": "glb"
+   }
+  },
+  {
+   "name": "validate",
+   "engine": "geometry",
+   "op": "validate",
+   "inputs": {
+    "mesh": "step:bake/mesh"
+   },
+   "params": {
+    "profile": "{{profile}}",
+    "thresholds": "{{thresholds}}",
+    "texture_px": "{{texture_px}}",
+    "seed": "{{seed}}"
+   }
+  },
+  {
+   "name": "export",
+   "engine": "blender",
+   "op": "export_gltf",
+   "inputs": {
+    "mesh": "step:bake/mesh",
+    "base_color": "step:bake/base_color",
+    "normal": "step:bake/normal",
+    "orm": "step:bake/orm",
+    "lod1": "step:lods/lod1",
+    "lod2": "step:lods/lod2",
+    "lod3": "step:lods/lod3",
+    "collision_hull": "step:collision/hull",
+    "collision_parts": "step:collision/parts"
+   },
+   "params": {
+    "name": "{{name}}",
+    "verify": true
+   }
+  },
+  {
+   "name": "rig",
+   "engine": "blender",
+   "op": "rig",
+   "inputs": {
+    "mesh": "step:bake/mesh"
+   },
+   "params": {
+    "mode": "humanoid",
+    "generate": true,
+    "weights": "auto",
+    "deform_only": true,
+    "fit_width": true,
+    "min_weight_coverage_pct": "{{min_weight_coverage_pct}}",
+    "blend": true
+   }
+  },
+  {
+   "name": "preview",
+   "engine": "blender",
+   "op": "render_previews",
+   "inputs": {
+    "mesh": "step:rig/mesh"
+   },
+   "params": {
+    "shading": "textured",
+    "quality": "{{preview_quality}}",
+    "variants": [
+     "uv_checker"
+    ]
+   },
+   "continue_on_error": true
+  }
+ ],
+ "finals": [
+  "rig/mesh",
+  "rig/blend",
+  "export/mesh",
+  "bake/mesh",
+  "lods/lod1",
+  "lods/lod2",
+  "lods/lod3",
+  "collision/hull",
+  "collision/parts",
+  "bake/base_color",
+  "bake/normal",
+  "bake/orm",
+  "bake/ao",
+  "bake/curvature",
+  "validate/report",
+  "preview/contact"
+ ]
+}

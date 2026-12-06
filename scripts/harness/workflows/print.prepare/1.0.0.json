@@ -1,0 +1,213 @@
+{
+ "schema": "harness.workflow/1",
+ "id": "print.prepare",
+ "version": "1.0.0",
+ "summary": "Make any mesh printable: repair, scale to a target size in mm, validate (FDM or resin profile: watertight, manifold, min wall), thickness heatmap + Blender thickness previews, then STL + 3MF with units. Export is refused when the profile fails unless allow_invalid.",
+ "params_schema": {
+  "type": "object",
+  "required": [
+   "size_mm"
+  ],
+  "properties": {
+   "size_mm": {
+    "type": "number",
+    "exclusiveMinimum": 0,
+    "description": "target size in mm of the longest side (or of `axis`); required"
+   },
+   "axis": {
+    "enum": [
+     "max",
+     "x",
+     "y",
+     "z"
+    ],
+    "default": "max"
+   },
+   "units": {
+    "enum": [
+     "mm",
+     "cm",
+     "m",
+     "in"
+    ],
+    "default": "mm",
+    "description": "unit of the input file's numbers (STL/OBJ carry none)"
+   },
+   "profile": {
+    "enum": [
+     "print.fdm_0.4",
+     "print.resin"
+    ],
+    "default": "print.fdm_0.4",
+    "description": "validation profile (geometry/profiles): FDM 0.4 mm nozzle (min wall 1.2 mm) or MSLA resin (min wall 0.6 mm)"
+   },
+   "thresholds": {
+    "type": "object",
+    "default": {},
+    "description": "override any profile threshold, e.g. {\"min_wall_mm\": 1.6, \"max_size_mm\": [220, 220, 250]}"
+   },
+   "allow_invalid": {
+    "type": "boolean",
+    "default": false,
+    "description": "export STL/3MF even when the profile does not pass (outputs carry meta.validated:false); default: refuse"
+   },
+   "wall_heatmap_mm": {
+    "type": "number",
+    "exclusiveMinimum": 0,
+    "default": 1.2,
+    "description": "wall thickness (mm) below which the heatmaps show red; match the profile's min wall"
+   },
+   "formats": {
+    "type": "array",
+    "items": {
+     "enum": [
+      "stl",
+      "3mf",
+      "obj",
+      "ply",
+      "glb"
+     ]
+    },
+    "minItems": 1,
+    "default": [
+     "stl",
+     "3mf"
+    ],
+    "description": "export formats (STL binary and 3MF with unit=millimetre by default)"
+   },
+   "name": {
+    "type": "string",
+    "default": "part"
+   },
+   "preview_quality": {
+    "enum": [
+     "preview",
+     "final"
+    ],
+    "default": "preview",
+    "description": "render_previews quality: preview = Eevee, final = Cycles 64 spp + denoise"
+   },
+   "remove_small_components_pct": {
+    "type": "number",
+    "minimum": 0,
+    "maximum": 100,
+    "default": 0.5,
+    "description": "repair drops loose parts smaller than this % of all triangles"
+   }
+  }
+ },
+ "inputs": {
+  "mesh": {
+   "kind": "mesh",
+   "required": true
+  }
+ },
+ "steps": [
+  {
+   "name": "repair",
+   "engine": "geometry",
+   "op": "repair",
+   "inputs": {
+    "mesh": "input:mesh"
+   },
+   "params": {
+    "units": "{{units}}",
+    "format": "ply",
+    "remove_degenerate": true,
+    "remove_duplicate_faces": true,
+    "close_holes": true,
+    "fix_normals": true,
+    "remove_small_components_pct": "{{remove_small_components_pct}}",
+    "via_manifold": "auto"
+   }
+  },
+  {
+   "name": "scale",
+   "engine": "geometry",
+   "op": "scale_to",
+   "inputs": {
+    "mesh": "step:repair/mesh"
+   },
+   "params": {
+    "size_mm": "{{size_mm}}",
+    "axis": "{{axis}}",
+    "ground": true,
+    "center": "bbox",
+    "format": "ply"
+   }
+  },
+  {
+   "name": "validate",
+   "engine": "geometry",
+   "op": "validate",
+   "inputs": {
+    "mesh": "step:scale/mesh"
+   },
+   "params": {
+    "profile": "{{profile}}",
+    "thresholds": "{{thresholds}}",
+    "wall_samples": 40000,
+    "seed": "{{seed}}"
+   }
+  },
+  {
+   "name": "thickness",
+   "engine": "geometry",
+   "op": "thickness_map",
+   "inputs": {
+    "mesh": "step:scale/mesh"
+   },
+   "params": {
+    "threshold_mm": "{{wall_heatmap_mm}}",
+    "samples": 40000,
+    "seed": "{{seed}}"
+   },
+   "continue_on_error": true
+  },
+  {
+   "name": "preview",
+   "engine": "blender",
+   "op": "render_previews",
+   "inputs": {
+    "mesh": "step:scale/mesh"
+   },
+   "params": {
+    "shading": "clay",
+    "quality": "{{preview_quality}}",
+    "variants": [
+     "thickness"
+    ],
+    "variant_views": [
+     "iso",
+     "front",
+     "top"
+    ],
+    "thickness_threshold": "{{wall_heatmap_mm}}"
+   },
+   "continue_on_error": true
+  },
+  {
+   "name": "export",
+   "engine": "geometry",
+   "op": "export",
+   "inputs": {
+    "mesh": "step:scale/mesh",
+    "report": "step:validate/report"
+   },
+   "params": {
+    "formats": "{{formats}}",
+    "name": "{{name}}",
+    "target_units": "mm",
+    "require_pass": "{{!allow_invalid}}"
+   }
+  }
+ ],
+ "finals": [
+  "export/stl",
+  "export/3mf",
+  "validate/report",
+  "thickness/heatmap",
+  "thickness/stats",
+  "preview/contact"
+ ]
+}

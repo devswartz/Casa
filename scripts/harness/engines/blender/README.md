@@ -12,16 +12,23 @@ writes `response.json` through `engines/_common/hx.py`. Params are validated aga
 | `render_previews` | yes | `mesh` | `front back left right top iso` (768², ortho; iso perspective), `contact` (12×256 → 1024×768), `cameras` (+ `<view>.camera.json`), variants `thickness_<view>`, `uv_checker_<view>`, optional `turntable` mp4. Files are written to `dirs.previews` and listed as outputs. |
 | `uv_unwrap` | no | `mesh` | `mesh` (GLB), report in `metrics.uv` (islands, area stretch median/p95/max, utilisation) |
 | `bake` | yes (Cycles) | `high` (list ok), `low` | `normal ao curvature base_color orm` (PNG), `mesh` = low poly GLB with PBR material (ORM wired incl. glTF occlusion) |
-| `retopo` | no | `mesh` | `mesh`; QuadriFlow, or Instant Meshes if installed; shrinkwrap; `metrics.retopo` (faces before/after, quad %, surface error) |
+| `retopo` | no | `mesh` | `mesh`; QuadriFlow, Instant Meshes if installed, or `method:"decimate"` (collapse, keeps UVs); `target_tris` = triangle budget (quads aim for half); shrinkwrap; `metrics.retopo` (faces before/after, quad %, surface error) |
 | `remesh_voxel`, `sculpt_ops` | no | `mesh` | `mesh` |
 | `assemble` | no | `parts` (files; spec refers to `{"input":"parts","index":i}`) | `mesh` GLB, `blend` |
 | `rig` | no | `mesh` (+`template`) | `mesh` (skinned GLB), `blend`; Rigify humanoid or template armature, automatic weights, coverage reported |
-| `export_gltf` | no | `mesh` (+ `base_color normal orm emissive`) | `mesh` GLB, Draco **off** unless `draco:true`; re-imported to verify |
+| `export_gltf` | no | `mesh` (+ optional `base_color normal orm emissive`, `lod1..lod3`, `collision_hull`, `collision_parts`) | `mesh` GLB, Draco **off** unless `draco:true`; re-imported to verify. With LOD/collision inputs: one GLB, root Empty `<name>` → `<name>_LOD0..3` (shared material) + `UCX_<name>_hull` / `UCX_<name>_NN` (no material), node extras `hx_role`/`hx_lod`/`hx_collision`, root extras list them |
 | `script` | yes | any | declared outputs (or whatever lands in `dirs.out`); scene starts empty; `hx.inputs/args/out_dir/seed` |
 | `health` | no | – | `health.json` |
 
 Mesh inputs: glb/gltf/obj/stl/ply/fbx/blend. **No unit conversion**: numbers pass through; the glTF writer is
 metres and Y-up (`y_up:false` to keep Z-up).
+
+## Install (`install.py`, run by harnessd's install job)
+
+Downloads engine.json's pinned zip (download.blender.org, then the official mirrors; the sha256 decides), verifies
+it before use, unpacks it with `C:\Windows\System32\tar.exe` into `C:\harness\engines\blender`, checks
+`blender --version`, deletes the zip and writes `installed.json` (`blender`, `lock_sha256` = archive sha256). The
+daemon then runs `health`. Params for dev/offline: `archive` (local file), `url` + `sha256`, `mirrors`.
 
 ## Renderers (render_previews)
 

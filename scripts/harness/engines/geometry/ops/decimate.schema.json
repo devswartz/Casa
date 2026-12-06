@@ -38,8 +38,10 @@
       "enum": [
         "auto",
         "meshopt",
-        "pymeshlab"
-      ]
+        "pymeshlab",
+        "pymeshlab_tex"
+      ],
+      "description": "auto: UV mesh -> pymeshlab_tex (keeps UVs + material), else meshopt when installed, else pymeshlab"
     },
     "target_error": {
       "type": "number"

@@ -17,6 +17,12 @@
       "description": "Artefact kind, e.g. image/png, mesh/glb, texture, texture[] (array form only in engine.json inputs/outputs).",
       "type": "string", "pattern": "^[a-z0-9_]+(/[a-z0-9.+_-]+)?(\\[\\])?$"
     },
+    "known_kinds": {
+      "description": "Artefact kinds the engines produce or accept (an engine.json kind, with any [] suffix removed, must be one of these; tests/test_schemas.py checks it). 'mesh' / 'image' alone mean any mesh/* or image/* file.",
+      "enum": ["mesh", "mesh/glb", "mesh/gltf", "mesh/stl", "mesh/3mf", "mesh/obj", "mesh/ply", "mesh/fbx",
+               "cad/step", "image", "image/png", "image/jpeg", "image/exr", "texture", "blend", "video/mp4",
+               "validation/json", "thickness/json", "data/json", "json", "text", "file", "script/python"]
+    },
     "semver": {"type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+([-+][0-9A-Za-z.-]+)?$"},
     "owner": {"type": "string", "pattern": "^(runner:[a-z0-9_-]+/[0-9a-f]{8}|admin)$"},
     "error_code": {

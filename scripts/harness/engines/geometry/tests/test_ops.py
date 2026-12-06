@@ -537,3 +537,64 @@ def test_wall_thickness_solid_sphere_not_biased_by_voxel_boundary(make_req, tmp_
     rep = report_of(call(make_req, tmp_path, "validate", trimesh.creation.icosphere(4, 10.0), {"units": "mm"}, name="sph"))
     assert rep["wall_thickness"]["min_mm"] == pytest.approx(20.0, abs=1.0)
     assert rep["geometry"]["volume_mm3"] == pytest.approx(4 / 3 * np.pi * 1000, rel=0.02)
+
+
+# ----------------------------------------------------------------- WP6: UV-preserving decimation, export gate
+def _textured_sphere():
+    from PIL import Image
+    g = trimesh.creation.uv_sphere(radius=5.0, count=[48, 48])
+    uv = np.c_[(np.arctan2(g.vertices[:, 1], g.vertices[:, 0]) / (2 * np.pi)) % 1, g.vertices[:, 2] / 10 + 0.5]
+    img = Image.fromarray((np.indices((32, 32)).sum(0) % 2 * 255).astype(np.uint8)).convert("RGB")
+    g.visual = trimesh.visual.TextureVisuals(uv=uv, image=img)
+    return g, uv
+
+
+@pytest.mark.parametrize("op", ["decimate", "lods"])
+def test_auto_backend_keeps_uvs_and_texture_without_meshopt(make_req, tmp_path, op):
+    """The Windows path (no meshoptimizer wheel): UV meshes go through pymeshlab's texture-aware quadric."""
+    g, uv = _textured_sphere()
+    params = {"ratio": 0.25, "units": "mm"} if op == "decimate" else {"ratios": [1, 0.5, 0.25], "units": "mm"}
+    r = call(make_req, tmp_path, op, g, params, fmt="glb", name="tex_" + op)
+    assert r["ok"], r["error"]
+    last = r["outputs"][-1]
+    assert "texture-aware" in last["meta"]["backend"] and not r["warnings"]
+    m = trimesh.load(last["path"], process=False, force="mesh")
+    assert len(m.faces) <= 0.3 * len(g.faces)
+    assert m.visual.uv is not None and len(m.visual.uv) == len(m.vertices)
+    assert getattr(m.visual.material, "baseColorTexture", None) is not None      # the texture travelled along
+    from scipy.spatial import cKDTree
+    _, i = cKDTree(g.vertices).query(m.vertices)
+    du = np.abs(m.visual.uv - uv[i])
+    du = np.minimum(du, 1 - du)                                                    # seam wrap
+    assert np.median(du) < 0.01
+    assert m.volume == pytest.approx(g.volume, rel=0.05)
+
+
+def _report(tmp_path, passed, name="rep"):
+    rep = {"schema": "harness.validation/1", "profile": "print.fdm_0.4", "pass": passed,
+           "checks": [{"id": "watertight", "pass": True}, {"id": "min_wall", "pass": bool(passed), "detail": "0.6 < 1.2 mm"}]}
+    p = tmp_path / ("%s.json" % name)
+    p.write_text(json.dumps(rep))
+    return p
+
+
+def test_export_require_pass_refuses_and_writes_nothing(make_req, tmp_path):
+    r = call(make_req, tmp_path, "export", cube(10), {"formats": ["stl", "3mf"], "units": "mm", "require_pass": True},
+             inputs={"report": _report(tmp_path, False)}, name="gate_no")
+    assert r["ok"] is False and r["error"]["code"] == "bad_input"
+    assert "export refused" in r["error"]["message"] and "min_wall (0.6 < 1.2 mm)" in r["error"]["message"]
+    assert not list((tmp_path / "step_gate_no" / "outputs").glob("*"))
+    r = call(make_req, tmp_path, "export", cube(10), {"formats": ["stl"], "units": "mm", "require_pass": True},
+             name="gate_none")
+    assert r["ok"] is False and "needs input `report`" in r["error"]["message"]
+
+
+def test_export_gate_passes_or_marks_unvalidated(make_req, tmp_path):
+    r = call(make_req, tmp_path, "export", cube(10), {"formats": ["stl"], "units": "mm", "require_pass": True},
+             inputs={"report": _report(tmp_path, True, "ok")}, name="gate_ok")
+    assert r["ok"], r["error"]
+    assert r["outputs"][0]["meta"]["validated"] is True and r["metrics"]["validated"] is True
+    r = call(make_req, tmp_path, "export", cube(10), {"formats": ["stl", "3mf"], "units": "mm"},
+             inputs={"report": _report(tmp_path, False, "bad")}, name="gate_forced")
+    assert r["ok"], r["error"]
+    assert all(o["meta"]["validated"] is False for o in r["outputs"]) and r["warnings"]

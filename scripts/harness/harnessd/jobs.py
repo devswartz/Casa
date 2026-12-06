@@ -1061,14 +1061,16 @@ class JobManager:
     def _collect_outputs(self, jd, out_dir, resp, sp):
         outs = []
         real_out = os.path.realpath(out_dir)
+        # outputs may live under the step's outputs\ or previews\ (render_previews writes views there)
+        real_prev = os.path.realpath(os.path.join(os.path.dirname(out_dir), "previews"))
         seen = set()
         for o in resp.get("outputs") or []:
             if not isinstance(o, dict) or not isinstance(o.get("path"), str) or not isinstance(o.get("name"), str):
                 raise ApiError(400, "outputs_missing", "malformed output entry %r" % (o,))
             p = o["path"] if os.path.isabs(o["path"]) else os.path.join(out_dir, o["path"])
             rp = os.path.realpath(p)
-            if not rp.startswith(real_out + os.sep):
-                raise ApiError(400, "outputs_missing", "output %s (%s) is not under the step's outputs dir" % (o["name"], o["path"]))
+            if not (rp.startswith(real_out + os.sep) or rp.startswith(real_prev + os.sep)):
+                raise ApiError(400, "outputs_missing", "output %s (%s) is not under the step's outputs or previews dir" % (o["name"], o["path"]))
             if not os.path.isfile(rp):
                 raise ApiError(400, "outputs_missing", "output %s was reported but %s does not exist" % (o["name"], o["path"]))
             if o["name"] in seen:
@@ -1127,7 +1129,7 @@ class JobManager:
             entry = {"name": name, "path": "outputs/" + fn, "kind": o["kind"], "final": True,
                      "library": (old.get(name) or {}).get("library")}
             outs.append(dict(entry, sha256=o["sha256"]))
-            if o["kind"].startswith("report/validation") or o["kind"] == "json/validation":
+            if o["kind"] in ("validation/json", "json/validation") or o["kind"].startswith("report/validation"):
                 vdst = os.path.join(jd, "validation", "%s.json" % st["name"])
                 util.link_or_copy(src, vdst)
                 doc["validation"] = util.relposix(vdst, jd)
