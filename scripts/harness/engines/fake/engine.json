@@ -1,0 +1,28 @@
+{
+  "schema": "harness.engine/1",
+  "id": "fake",
+  "title": "Fake engine (tests: success, GPU sleep, crash, OOM, timeout, progress, script)",
+  "version": "1.0.0",
+  "source": {"repo": "https://github.com/devswartz/Casa", "commit": "0000000"},
+  "runtime": {"kind": "daemon-venv"},
+  "entry": {"argv": ["{python}", "-I", "{repo}/scripts/harness/engines/fake/adapter.py", "{request}"]},
+  "ops": {
+    "ok":       {"gpu": false, "timeout_s": 60, "deterministic": true, "inputs": {}, "outputs": {"text": "text"}},
+    "copy":     {"gpu": false, "timeout_s": 60, "deterministic": true, "inputs": {"src": "file"}, "outputs": {"copy": "file"}},
+    "cpu_sleep": {"gpu": false, "timeout_s": 120, "inputs": {}, "outputs": {"span": "json"}},
+    "gpu":      {"gpu": true, "vram_mb": {"typical": 100, "peak": 200}, "timeout_s": 120,
+                 "inputs": {}, "outputs": {"span": "json", "image": "image/png"}},
+    "progress": {"gpu": false, "timeout_s": 60, "inputs": {}, "outputs": {"text": "text"}},
+    "crash":    {"gpu": false, "timeout_s": 60, "inputs": {}, "outputs": {}},
+    "oom":      {"gpu": true, "vram_mb": {"typical": 100, "peak": 200}, "timeout_s": 60,
+                 "low_vram": {"params": {"offload": "sequential"}}, "inputs": {}, "outputs": {"text": "text"}},
+    "fail":     {"gpu": false, "timeout_s": 60, "inputs": {}, "outputs": {}},
+    "hang":     {"gpu": false, "timeout_s": 3600, "inputs": {}, "outputs": {}},
+    "spawn_child": {"gpu": false, "timeout_s": 3600, "inputs": {}, "outputs": {}},
+    "script":   {"gpu": false, "timeout_s": 600, "inputs": {}, "outputs": {}},
+    "health":   {"gpu": false, "timeout_s": 30, "inputs": {}, "outputs": {}}
+  },
+  "licence": "mit",
+  "limits": ["test double: does no real work"],
+  "health": {"op": "health", "timeout_s": 30}
+}
