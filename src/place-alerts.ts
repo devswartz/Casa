@@ -34,10 +34,28 @@
  *     switched that on for themselves explicitly.
  *  4. Delivery — every failure is counted and kept in `stats()`, which
  *     /api/v1/health and the settings page both show.
+ *
+ * ARRIVED TOGETHER (between gates 2 and 3, `arrivedWith()`). When two people
+ * (never a pet) arrive at a place together, NEITHER arrival is announced. It is
+ * decided at the instant the arrival is confirmed, with no extra delay, from
+ * the other person's current state:
+ *   - the other crossed into the SAME place no more than `crossMs` before this
+ *     arrival (or any time after it), per the visit machine → together;
+ *   - the other is not in the place but their newest fix is fresh (under
+ *     `freshMs`), accurate, and within `nearM` of the place's edge → together;
+ *   - the other was inside the place well before (already there), is far, is
+ *     paused, or their position is stale or unknown → NOT together, and the
+ *     alert goes out as today. Unknown never suppresses anything.
+ * A suppression is remembered for the partner at that place for `rememberMs`,
+ * so their own arrival, confirmed moments later, is suppressed too. That
+ * memory is in-process: a restart forgets it, which fails toward SENDING (the
+ * partner's alert can still be caught by the "crossed in" rule). Leave alerts
+ * are never touched. Each suppression is logged, counted (`together`) and
+ * kept in `recent` with verdict `together`.
  */
 import Database from 'better-sqlite3';
 import { join } from 'node:path';
-import { FUTURE_TOLERANCE_MS } from './people.js';
+import { FUTURE_TOLERANCE_MS, haversineM } from './people.js';
 import { funText, pickIndex, poolFor, randomPicker } from './place-alert-text.js';
 
 export type AlertKind = 'arrive' | 'leave';
@@ -142,6 +160,73 @@ export function judge(e: PlaceEvent, obs: Observation, now: number, lastSent: Re
   return 'send';
 }
 
+// ------------------------------------------------------ arrived together ---
+
+export interface TogetherConfig {
+  /** The other person's fix must be within this of the place's edge. */
+  nearM: number;
+  /** ...and no older than this when the arrival is confirmed. */
+  freshMs: number;
+  /** Crossing into the same place up to this long BEFORE the arrival still counts as together. */
+  crossMs: number;
+  /** A suppression covers the partner's own arrival at that place for this long. */
+  rememberMs: number;
+}
+
+export const TOGETHER_DEFAULTS: TogetherConfig = {
+  nearM: 150,
+  freshMs: 2 * 60_000,
+  crossMs: 3 * 60_000,
+  rememberMs: 10 * 60_000,
+};
+
+/** The other person, as seen at the instant someone's arrival is confirmed. */
+export interface Companion {
+  person: string;
+  /** People.alertView(), or null when unknown. */
+  obs: Observation | null;
+  /** Their newest stored fix, or null. */
+  fix: { ts: number; lat: number; lon: number; accuracy: number | null } | null;
+  paused: boolean;
+}
+
+export interface PlaceGeo { lat: number; lon: number; radius_m: number }
+
+export type TogetherWhy = 'crossed_in' | 'nearby';
+
+/**
+ * Did this ARRIVAL happen together with one of `others`? Pure.
+ *
+ * Only positive evidence suppresses: a paused, unknown, stale or inaccurate
+ * companion is never "together". `others` must already exclude the arriving
+ * person and every pet.
+ */
+export function arrivedWith(
+  e: PlaceEvent, others: readonly Companion[], place: PlaceGeo | null, now: number,
+  cfg: AlertConfig, t: TogetherConfig = TOGETHER_DEFAULTS,
+): { person: string; why: TogetherWhy } | null {
+  if (e.kind !== 'arrive') return null;
+  for (const o of others) {
+    if (o.person === e.person || o.paused) continue;
+    const ob = o.obs;
+    if (ob && ob.place_id === e.place_id) {
+      // Inside the same place. Together only if they crossed in around the
+      // same moment; inside since well before is "already there".
+      const fresh = Number.isFinite(ob.last_fix_ms) && now - ob.last_fix_ms <= cfg.maxAgeMs && ob.last_fix_ms <= now + FUTURE_TOLERANCE_MS;
+      if (fresh && !ob.implausible && Number.isFinite(ob.arrived_ms) && ob.arrived_ms >= e.at_ms - t.crossMs) return { person: o.person, why: 'crossed_in' };
+      continue;
+    }
+    const f = o.fix;
+    if (!f || !place) continue;
+    if (![f.ts, f.lat, f.lon, place.lat, place.lon, place.radius_m].every(Number.isFinite)) continue;
+    if (now - f.ts > t.freshMs || f.ts > now + FUTURE_TOLERANCE_MS) continue;
+    if (f.accuracy !== null && (!Number.isFinite(f.accuracy) || f.accuracy > t.nearM)) continue;
+    const fromEdge = haversineM(f.lat, f.lon, place.lat, place.lon) - place.radius_m;
+    if (fromEdge <= t.nearM) return { person: o.person, why: 'nearby' };
+  }
+  return null;
+}
+
 export interface Viewer {
   user: string;
   role: string;
@@ -229,9 +314,14 @@ export interface AlertsDeps {
   people: {
     list(): Array<{ key: string; name: string; visible_to: string[]; ha_person?: string | null }>;
     alertView(person: string): Observation | null;
-    /** The saved places, for the icon kind that picks a message pool. Optional: a bare stub still works. */
-    places?(): Array<{ id: string; icon: string | null }>;
+    /** The saved places, for the icon kind that picks a message pool and the "nearby" test. Optional: a bare stub still works. */
+    places?(): Array<{ id: string; icon: string | null; lat?: number; lon?: number; radius_m?: number }>;
+    /** Newest stored fix, for "arrived together". Absent → only the crossed-in rule applies. */
+    lastPoint?(person: string): { ts: number; lat: number; lon: number; accuracy: number | null } | null;
+    isPaused?(person: string, nowMs?: number): boolean;
   };
+  /** Arrived-together thresholds; TOGETHER_DEFAULTS when absent. */
+  together?: TogetherConfig;
   /** Template picker, `n` → [0, n). Math.random when absent; tests pass seededPicker(). */
   pick?: (n: number) => number;
   /**
@@ -256,7 +346,7 @@ export interface AlertLogEntry {
   kind: AlertKind;
   place: string;
   event_ms: number;
-  verdict: Verdict | 'no_recipients';
+  verdict: Verdict | 'no_recipients' | 'together';
   to: string[];
   skipped: Array<{ user: string; why: SkipReason }>;
   dry_run: boolean;
@@ -270,7 +360,9 @@ export class PlaceAlerts {
   /** Last template index per pool, so the same line never comes up twice running. */
   private lastLine = new Map<string, number>();
   private busy = new Set<string>();
-  readonly counts = { sent: 0, would_send: 0, failed: 0, pruned: 0, stale: 0, implausible: 0, duplicate: 0, quiet_hours: 0 };
+  readonly counts = { sent: 0, would_send: 0, failed: 0, pruned: 0, stale: 0, implausible: 0, duplicate: 0, quiet_hours: 0, together: 0 };
+  /** `${person}|${place}` → until when that person's arrival there is suppressed (arrived together with someone). */
+  private togetherUntil = new Map<string, { until: number; with: string }>();
   last_error: string | null = null;
   last_error_at: number | null = null;
   /** Per-viewer last delivery problem, for that viewer's settings page. */
@@ -427,6 +519,13 @@ export class PlaceAlerts {
       return this.record({ ...base, verdict, to: [], skipped: [], errors: [] });
     }
     const pc = this.deps.people.list().find((p) => p.key === e.person);
+    const partner = this.togetherCheck(e, pc, now);
+    if (partner) {
+      this.lastSent.set(cooldownKey(e), now);
+      this.counts.together += 1;
+      this.deps.log(`place-alerts: ${e.person} arrive ${e.place_name} not sent (arrived together with ${partner.person}, ${partner.why})`);
+      return this.record({ ...base, verdict: 'together', to: [], skipped: [], errors: [] });
+    }
     const { send, skipped } = recipients(e, pc?.visible_to ?? [], this.deps.viewers(), this.prefOf, (v) => this.quiet(v), this.minuteOfDay(now));
     this.counts.quiet_hours += skipped.filter((s) => s.why === 'quiet_hours').length;
     // Cooldown is per EVENT, not per recipient: the event happened and was handled.
@@ -463,6 +562,37 @@ export class PlaceAlerts {
       }
     }
     return this.record({ ...base, verdict: 'send', to: send, skipped, errors });
+  }
+
+  /**
+   * Arrived together? Only for a PERSON's arrival (never a pet's, never a
+   * leave). Consumes a remembered suppression first; otherwise asks
+   * arrivedWith() and, on a match, remembers it for the partner here.
+   * Any error reading the companion's state counts as "not together": the
+   * alert goes out, and the error is logged.
+   */
+  private togetherCheck(e: PlaceEvent, pc: { ha_person?: string | null } | undefined, now: number): { person: string; why: TogetherWhy | 'remembered' } | null {
+    if (e.kind !== 'arrive' || !pc?.ha_person) return null;
+    const t = this.deps.together ?? TOGETHER_DEFAULTS;
+    for (const [k, v] of this.togetherUntil) if (v.until <= now) this.togetherUntil.delete(k);
+    const key = `${e.person}|${e.place_id}`;
+    const memo = this.togetherUntil.get(key);
+    if (memo) { this.togetherUntil.delete(key); return { person: memo.with, why: 'remembered' }; }
+    let hit: { person: string; why: TogetherWhy } | null = null;
+    try {
+      const p = this.deps.people;
+      const others: Companion[] = p.list()
+        .filter((o) => o.key !== e.person && !!o.ha_person)
+        .map((o) => ({ person: o.key, obs: p.alertView(o.key), fix: p.lastPoint?.(o.key) ?? null, paused: p.isPaused?.(o.key, now) ?? false }));
+      const pl = p.places?.().find((q) => q.id === e.place_id);
+      const geo = pl && typeof pl.lat === 'number' && typeof pl.lon === 'number' && typeof pl.radius_m === 'number' ? { lat: pl.lat, lon: pl.lon, radius_m: pl.radius_m } : null;
+      hit = arrivedWith(e, others, geo, now, this.deps.cfg, t);
+    } catch (err) {
+      this.deps.log(`place-alerts: arrived-together check FAILED for ${e.person} at ${e.place_name} (${(err as Error).message}); sending as usual`);
+      return null;
+    }
+    if (hit) this.togetherUntil.set(`${hit.person}|${e.place_id}`, { until: now + t.rememberMs, with: e.person });
+    return hit;
   }
 
   /** Pick this event's line. Pure presentation: no gate above reads it. */

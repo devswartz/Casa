@@ -167,6 +167,9 @@ How the pieces fit:
   - Quiet hours.
   - Four gates: dwell debounce, stale/implausible/duplicate judge,
     permission, and delivery stats.
+  - **Arrived together** (Devon and Vida, within 150 m / crossed in within
+    3 min): neither arrival is pushed; decided instantly, no delay. See
+    `docs/place-alerts.md`.
   - Example copy: "🦊 Vida just rolled into Home 🏠".
 - **Smart alerts** (`src/smart-alerts.ts`, Map → bell → Smart alerts):
   - **"about N min from Home"**. It needs at least 3 fresh, closing,

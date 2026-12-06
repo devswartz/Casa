@@ -13,6 +13,9 @@
  *     sent, the would-send is logged) and live against a mock push (payload
  *     carries names, never coordinates), plus a caught-up backlog that sends
  *     nothing.
+ *  5. ARRIVED TOGETHER — arrivedWith() at its boundaries, and end to end:
+ *     together by proximity suppresses both, other far / already inside /
+ *     stale → sent at once, solo then the other later → both told, restart.
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -33,7 +36,7 @@ process.env.CASA_HA_TOKEN = '';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const { People } = await import('../dist/people.js');
-const { PlaceAlerts, alertConfig, step, judge, recipients, inQuiet, alertText, cooldownKey, ALERT_DEFAULTS } = await import('../dist/place-alerts.js');
+const { PlaceAlerts, alertConfig, step, judge, recipients, inQuiet, alertText, cooldownKey, ALERT_DEFAULTS, arrivedWith, TOGETHER_DEFAULTS } = await import('../dist/place-alerts.js');
 const { loadPolicy } = await import('../dist/config.js');
 const { canSurface } = await import('../dist/policy.js');
 
@@ -398,4 +401,168 @@ test('API: own settings only; a person the role cannot see is a 404; bad bodies 
   assert.equal(r.sent.length, 0);
   const closed = mk({ user: 'devon', role: 'admin', device: null }, false);
   assert.equal((await closed.inject({ method: 'GET', url: '/api/v1/place-alerts' })).statusCode, 404);
+});
+
+// ------------------------------------------------------- arrived together ---
+
+test('arrivedWith: crossed in together, nearby and fresh → together; already inside, far, stale, paused, unknown → not', () => {
+  const now = 1_000 * MIN;
+  const T = TOGETHER_DEFAULTS;
+  assert.deepEqual(T, { nearM: 150, freshMs: 2 * MIN, crossMs: 3 * MIN, rememberMs: 10 * MIN });
+  const ev = { person: 'devon', kind: 'arrive', place_id: 'home', place_name: 'Home', at_ms: now - 3 * MIN };
+  const geo = { lat: 41.5, lon: -93.6, radius_m: 100 };
+  const north = (m) => 41.5 + m / 111_195; // metres north of the centre
+  const other = (o = {}) => ({ person: 'vida', obs: null, fix: null, paused: false, ...o });
+  const inside = (arrived, extra = {}) => ({ place_id: 'home', place_name: 'Home', arrived_ms: arrived, last_fix_ms: now - 30_000, implausible: null, ...extra });
+  // Crossed into the same place: after A, or up to crossMs before A (inclusive boundary).
+  assert.deepEqual(arrivedWith(ev, [other({ obs: inside(ev.at_ms + 30_000) })], geo, now, CFG), { person: 'vida', why: 'crossed_in' });
+  assert.deepEqual(arrivedWith(ev, [other({ obs: inside(ev.at_ms - 3 * MIN) })], geo, now, CFG), { person: 'vida', why: 'crossed_in' });
+  // One millisecond earlier than that is "already there": not together.
+  assert.equal(arrivedWith(ev, [other({ obs: inside(ev.at_ms - 3 * MIN - 1) })], geo, now, CFG), null);
+  assert.equal(arrivedWith(ev, [other({ obs: inside(ev.at_ms - 60 * MIN) })], geo, now, CFG), null);
+  // Inside but the data is stale or implausible: not believed.
+  assert.equal(arrivedWith(ev, [other({ obs: inside(ev.at_ms, { last_fix_ms: now - 60 * MIN }) })], geo, now, CFG), null);
+  assert.equal(arrivedWith(ev, [other({ obs: inside(ev.at_ms, { implausible: 'implausible_speed' }) })], geo, now, CFG), null);
+  // Outside the place: within nearM of the edge and fresh → together (boundary inclusive).
+  const fix = (m, age, acc = 10) => ({ ts: now - age, lat: north(m), lon: -93.6, accuracy: acc });
+  assert.deepEqual(arrivedWith(ev, [other({ fix: fix(200, 30_000) })], geo, now, CFG), { person: 'vida', why: 'nearby' });
+  assert.deepEqual(arrivedWith(ev, [other({ fix: fix(249, 2 * MIN) })], geo, now, CFG), { person: 'vida', why: 'nearby' });
+  assert.equal(arrivedWith(ev, [other({ fix: fix(252, 30_000) })], geo, now, CFG), null, 'just past radius + nearM is far');
+  assert.equal(arrivedWith(ev, [other({ fix: fix(5_000, 30_000) })], geo, now, CFG), null, 'far');
+  assert.equal(arrivedWith(ev, [other({ fix: fix(200, 2 * MIN + 1) })], geo, now, CFG), null, 'stale by 1 ms');
+  assert.equal(arrivedWith(ev, [other({ fix: fix(200, 30_000, 400) })], geo, now, CFG), null, 'too coarse to say');
+  assert.equal(arrivedWith(ev, [other({ fix: fix(200, 30_000), paused: true })], geo, now, CFG), null, 'paused is unknown');
+  assert.equal(arrivedWith(ev, [other({ fix: fix(200, 30_000) })], null, now, CFG), null, 'no place geometry');
+  assert.equal(arrivedWith(ev, [other()], geo, now, CFG), null, 'nothing known');
+  assert.equal(arrivedWith({ ...ev, kind: 'leave' }, [other({ fix: fix(200, 30_000) })], geo, now, CFG), null, 'leaves are never touched');
+  assert.equal(arrivedWith(ev, [other({ person: 'devon', fix: fix(200, 30_000) })], geo, now, CFG), null, 'never yourself');
+  // Somewhere else entirely (another place) with a far fix: not together.
+  assert.equal(arrivedWith(ev, [other({ obs: { ...inside(ev.at_ms), place_id: 'work' }, fix: fix(5_000, 10_000) })], geo, now, CFG), null);
+});
+
+const step2 = async (r, t, fixes) => { r.clock.now = t; for (const [who, p, at] of fixes) r.fix(who, at ?? t, p); await r.alerts.tick(); };
+const NEAR_HOME = { lat: HOME.lat + 200 / 111_195, lon: HOME.lon }; // 100 m outside Home's 100 m radius
+const bothWatch = (r) => { r.alerts.setPref('devon', 'vida', 'home', true, true); r.alerts.setPref('vida', 'devon', 'home', true, true); };
+const titles = (r) => r.sent.map((s) => [s.user, s.payload.aps.alert.title]);
+
+test('together, end to end: Devon arrives with Vida parked just outside → NEITHER arrival is pushed; leaves still are', async () => {
+  const r = rig('live');
+  bothWatch(r);
+  const T0 = Date.now() - 60 * MIN;
+  await step2(r, T0, [['devon', MID], ['vida', MID]]);                         // both seed away
+  await step2(r, T0 + 5 * MIN, [['devon', HOME], ['vida', NEAR_HOME]]);
+  await step2(r, T0 + 8 * MIN, [['vida', NEAR_HOME]]);                        // Vida still on the street, fresh
+  await step2(r, T0 + 9 * MIN, []);                                            // Devon's arrival confirmed now
+  assert.deepEqual(titles(r), [], 'Devon\'s arrival was suppressed at once, no delay');
+  assert.ok(r.logs.some((m) => /devon arrive Home not sent \(arrived together with vida, nearby\)/.test(m)));
+  // Vida walks in shortly after: her own arrival is suppressed too.
+  await step2(r, T0 + 10 * MIN, [['vida', HOME]]);
+  await step2(r, T0 + 14 * MIN, []);
+  assert.deepEqual(titles(r), []);
+  assert.equal(r.alerts.counts.together, 2);
+  assert.deepEqual(r.alerts.recent.filter((e) => e.verdict === 'together').map((e) => e.person).sort(), ['devon', 'vida']);
+});
+
+test('together, end to end: both cross in within moments of each other → neither is pushed', async () => {
+  const r = rig('live');
+  bothWatch(r);
+  const T0 = Date.now() - 60 * MIN;
+  await step2(r, T0, [['devon', MID], ['vida', MID]]);
+  await step2(r, T0 + 5 * MIN, [['devon', HOME], ['vida', MID, T0 + 5 * MIN]]);
+  await step2(r, T0 + 6 * MIN, [['vida', HOME]]);                              // her phone reports a minute later
+  await step2(r, T0 + 9 * MIN, []);
+  await step2(r, T0 + 10 * MIN, []);
+  assert.deepEqual(titles(r), []);
+  assert.equal(r.alerts.counts.together, 2);
+});
+
+test('not together: the other is far → the arrival is pushed immediately', async () => {
+  const r = rig('live');
+  bothWatch(r);
+  const T0 = Date.now() - 60 * MIN;
+  await step2(r, T0, [['devon', MID], ['vida', WORK]]);
+  await step2(r, T0 + 5 * MIN, [['devon', HOME], ['vida', WORK]]);
+  await step2(r, T0 + 8 * MIN, [['vida', WORK]]);
+  await step2(r, T0 + 9 * MIN, []);
+  assert.deepEqual(titles(r), [['vida', 'Home sweet home! Devon is at Home 🏠']], 'sent on the tick that confirmed it');
+  assert.equal(r.alerts.counts.together, 0);
+});
+
+test('not together: the other is already inside → the arrival is pushed immediately', async () => {
+  const r = rig('live');
+  bothWatch(r);
+  const T0 = Date.now() - 60 * MIN;
+  await step2(r, T0, [['devon', MID], ['vida', HOME]]);                        // Vida home all along
+  await step2(r, T0 + 20 * MIN, [['devon', HOME], ['vida', HOME]]);
+  await step2(r, T0 + 24 * MIN, []);
+  assert.deepEqual(titles(r), [['vida', 'Home sweet home! Devon is at Home 🏠']]);
+});
+
+test('not together: the other\'s position near the place is stale → pushed (unknown never suppresses)', async () => {
+  const r = rig('live');
+  bothWatch(r);
+  const T0 = Date.now() - 60 * MIN;
+  await step2(r, T0, [['devon', MID], ['vida', MID]]);
+  await step2(r, T0 + 5 * MIN, [['devon', HOME], ['vida', NEAR_HOME]]);        // Vida's last word, 4 min before Devon is confirmed
+  await step2(r, T0 + 9 * MIN, []);
+  assert.deepEqual(titles(r), [['vida', 'Home sweet home! Devon is at Home 🏠']]);
+  assert.equal(r.alerts.counts.together, 0);
+});
+
+test('solo, then the other arrives later: both are told', async () => {
+  const r = rig('live');
+  bothWatch(r);
+  const T0 = Date.now() - 80 * MIN;
+  await step2(r, T0, [['devon', MID], ['vida', WORK]]);
+  await step2(r, T0 + 5 * MIN, [['devon', HOME], ['vida', WORK]]);
+  await step2(r, T0 + 9 * MIN, []);
+  await step2(r, T0 + 30 * MIN, [['vida', MID]]);
+  await step2(r, T0 + 40 * MIN, [['vida', HOME]]);
+  await step2(r, T0 + 44 * MIN, []);
+  assert.deepEqual(titles(r), [['vida', 'Home sweet home! Devon is at Home 🏠'], ['devon', 'Vida just rolled into Home 🏠']]); // no-repeat rule picks the next line
+});
+
+test('pets are never "together": a pet beside you does not suppress your arrival, and a pet\'s arrival is never suppressed', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'casa-alerts-'));
+  dirs.push(dir);
+  const roster = [ROSTER[0], { key: 'miley', name: 'Miley', ha_person: null, trackers: ['device_tracker.miley'], visible_to: ['admin', 'member'] }];
+  const people = new People(dir, roster.map((p) => ({ ...p })), fakeHa(), () => {});
+  people.upsertPlace({ name: 'Home', lat: HOME.lat, lon: HOME.lon, radius_m: 100, icon: 'home' });
+  const sent = [];
+  const clock = { now: 0 };
+  const alerts = new PlaceAlerts({
+    dataDir: dir, mode: 'live', tz: 'America/Chicago', cfg: alertConfig(180), people,
+    viewers: () => [{ user: 'devon', role: 'admin', surfaceAllowed: true }, { user: 'vida', role: 'member', surfaceAllowed: true }],
+    push: { configured: () => true, sendToUser: async (user, payload) => { sent.push({ user, payload }); return { sent: 1, failed: 0, pruned: 0, errors: [] }; } },
+    log: () => {}, now: () => clock.now, pick: () => 0,
+  });
+  alerts.setPref('vida', 'devon', 'home', true, false);
+  alerts.setPref('vida', 'miley', 'home', true, false);
+  const r = { clock, alerts, fix: (person, at, p) => people.ingest({ person, ts_ms: at, lat: p.lat, lon: p.lon, accuracy: 10, source: 'casa:ios' }) };
+  const T0 = Date.now() - 60 * MIN;
+  await step2(r, T0, [['devon', MID], ['miley', MID]]);
+  await step2(r, T0 + 5 * MIN, [['devon', HOME], ['miley', HOME]]);
+  await step2(r, T0 + 9 * MIN, []);
+  assert.equal(sent.length, 2, 'both told: ' + JSON.stringify(sent.map((s) => s.payload.aps.alert.title)));
+  assert.equal(alerts.counts.together, 0);
+  alerts.stop();
+});
+
+test('restart: the "remember for the partner" memory is in-process; after a restart the partner\'s later arrival FAILS TOWARD SENDING', async () => {
+  const r = rig('live');
+  bothWatch(r);
+  const T0 = Date.now() - 60 * MIN;
+  await step2(r, T0, [['devon', MID], ['vida', MID]]);
+  await step2(r, T0 + 5 * MIN, [['devon', HOME], ['vida', NEAR_HOME]]);
+  await step2(r, T0 + 8 * MIN, [['vida', NEAR_HOME]]);
+  await step2(r, T0 + 9 * MIN, []);
+  assert.equal(r.alerts.counts.together, 1);
+  // Deploy: a new engine on the same database (prefs and tracks persist).
+  const again = new PlaceAlerts({ ...r.alerts.deps });
+  r.alerts = again;
+  // Vida walks in 5 min after Devon: not "crossed in" by the rule, and the memory is gone → she is announced.
+  await step2(r, T0 + 10 * MIN, [['vida', HOME]]);
+  await step2(r, T0 + 14 * MIN, []);
+  assert.deepEqual(titles(r), [['devon', 'Home sweet home! Vida is at Home 🏠']]);
+  // Positive control: without the restart the same sequence is suppressed (first together test above).
 });
