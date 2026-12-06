@@ -38,15 +38,6 @@
     "default": 40000,
     "description": "the paint stage simplifies to this many faces before UV unwrap"
    },
-   "offload": {
-    "enum": [
-     "none",
-     "model",
-     "sequential"
-    ],
-    "default": "none",
-    "description": "CPU offload of the paint UNet (none | model | sequential): lower VRAM, slower"
-   },
    "steps": {
     "type": "integer",
     "minimum": 4,
@@ -80,7 +71,6 @@
     "view_resolution": "{{view_resolution}}",
     "texture_size": "{{texture_size}}",
     "max_faces": "{{tex_max_faces}}",
-    "offload": "{{offload}}",
     "steps": "{{steps}}",
     "seed": "{{seed}}"
    }

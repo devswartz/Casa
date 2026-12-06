@@ -70,15 +70,6 @@
     "default": 40000,
     "description": "the paint stage simplifies to this many faces before UV unwrap"
    },
-   "offload": {
-    "enum": [
-     "none",
-     "model",
-     "sequential"
-    ],
-    "default": "none",
-    "description": "CPU offload of the paint UNet (none | model | sequential): lower VRAM, slower"
-   },
    "rembg_model": {
     "enum": [
      "birefnet-general",
@@ -149,7 +140,6 @@
     "view_resolution": "{{view_resolution}}",
     "texture_size": "{{texture_size}}",
     "max_faces": "{{tex_max_faces}}",
-    "offload": "{{offload}}",
     "steps": "{{tex_steps}}",
     "seed": "{{seed}}"
    }

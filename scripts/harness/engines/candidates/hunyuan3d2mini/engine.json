@@ -25,13 +25,13 @@
   "shape": {
    "gpu": true,
    "vram_mb": {
-    "typical": 6000,
-    "peak": 7500
+    "typical": 5500,
+    "peak": 6200
    },
    "timeout_s": 900,
    "low_vram": {
     "params": {
-     "offload": "model",
+     "num_chunks": 8000,
      "octree_resolution": 256
     }
    },

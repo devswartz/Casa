@@ -62,11 +62,10 @@
   },
   "offload": {
    "enum": [
-    "none",
-    "model",
-    "sequential"
+    "none"
    ],
-   "default": "none"
+   "default": "none",
+   "description": "kept for compatibility: diffusers CPU offload (model/sequential) breaks upstream's custom paint pipeline (device mismatch in encode_images; meta tensors), measured 2026-12-06; the staged pipeline fits 12 GB without it"
   },
   "save_views": {
    "type": "boolean",

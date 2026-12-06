@@ -1,35 +1,128 @@
 {
-  "schema": "harness.engine/1",
-  "id": "hunyuan3d21",
-  "title": "Hunyuan3D 2.1 (shape + staged PBR paint, background removal)",
-  "version": "2.1.0",
-  "source": {"repo": "https://github.com/Tencent-Hunyuan/Hunyuan3D-2.1", "commit": "82920d643c0dc2f7bfd7255f45f62d386edfe60c"},
-  "runtime": {"kind": "venv", "python": "3.12", "lock": "uv.lock", "path": "C:\\harness\\engines\\hunyuan3d21\\venv"},
-  "entry": {"argv": ["{python}", "-I", "{repo}\\scripts\\harness\\engines\\hunyuan3d21\\adapter.py", "{request}"]},
-  "ops": {
-    "rembg":   {"gpu": false, "timeout_s": 300, "deterministic": true,
-                "inputs": {"image": "image"}, "outputs": {"image": "image/png"},
-                "params_schema": "ops/rembg.schema.json"},
-    "shape":   {"gpu": true, "vram_mb": {"typical": 9000, "peak": 10500}, "timeout_s": 1200,
-                "low_vram": {"params": {"offload": "model", "octree_resolution": 256}},
-                "inputs": {"image": "image"}, "outputs": {"mesh": "mesh/glb", "image": "image/png"},
-                "params_schema": "ops/shape.schema.json"},
-    "texture": {"gpu": true, "vram_mb": {"typical": 10000, "peak": 11000}, "timeout_s": 2400,
-                "low_vram": {"params": {"offload": "model", "render_size": 1024, "bake_supersample": false}},
-                "inputs": {"mesh": "mesh", "image": "image"},
-                "outputs": {"mesh": "mesh/glb", "albedo": "image/png", "metallic_roughness": "image/png"},
-                "params_schema": "ops/texture.schema.json"},
-    "health":  {"gpu": true, "vram_mb": {"typical": 400, "peak": 600}, "timeout_s": 180, "inputs": {}, "outputs": {"health": "json"}},
-    "script":  {"gpu": true, "vram_mb": {"typical": 10000, "peak": 11000}, "timeout_s": 1800, "inputs": {}, "outputs": {}}
+ "schema": "harness.engine/1",
+ "id": "hunyuan3d21",
+ "title": "Hunyuan3D 2.1 (shape + staged PBR paint, background removal)",
+ "version": "2.1.0",
+ "source": {
+  "repo": "https://github.com/Tencent-Hunyuan/Hunyuan3D-2.1",
+  "commit": "82920d643c0dc2f7bfd7255f45f62d386edfe60c"
+ },
+ "runtime": {
+  "kind": "venv",
+  "python": "3.12",
+  "lock": "uv.lock",
+  "path": "C:\\harness\\engines\\hunyuan3d21\\venv"
+ },
+ "entry": {
+  "argv": [
+   "{python}",
+   "-I",
+   "{repo}\\scripts\\harness\\engines\\hunyuan3d21\\adapter.py",
+   "{request}"
+  ]
+ },
+ "ops": {
+  "rembg": {
+   "gpu": false,
+   "timeout_s": 300,
+   "deterministic": true,
+   "inputs": {
+    "image": "image"
+   },
+   "outputs": {
+    "image": "image/png"
+   },
+   "params_schema": "ops/rembg.schema.json"
   },
-  "models": ["hunyuan3d21.dit", "hunyuan3d21.vae", "hunyuan3d21.paint", "hunyuan3d21.dinov2_giant",
-             "hunyuan3d21.realesrgan_x4plus", "rembg.birefnet_general", "rembg.u2net"],
-  "licence": "tencent-hunyuan3d-2.1-community",
-  "limits": [
-    "single object, centred, clean or transparent background works best (rembg runs when the image has no alpha)",
-    "Tencent Hunyuan 3D 2.1 Community Licence: not licensed in the EU, UK or South Korea; >1M MAU needs a Tencent licence",
-    "texture runs its stages one model at a time (DINOv2 -> multiview UNet -> RealESRGAN -> bake) to fit 12 GB",
-    "Windows: Python 3.12 + torch 2.6.0+cu126 (prebuilt cp312 custom_rasterizer / mesh_inpaint_processor wheels), not upstream's 3.10 + 2.5.1"
-  ],
-  "health": {"op": "health", "timeout_s": 180}
+  "shape": {
+   "gpu": true,
+   "vram_mb": {
+    "typical": 11000,
+    "peak": 12200
+   },
+   "timeout_s": 1200,
+   "low_vram": {
+    "params": {
+     "num_chunks": 4000,
+     "octree_resolution": 256
+    }
+   },
+   "inputs": {
+    "image": "image"
+   },
+   "outputs": {
+    "mesh": "mesh/glb",
+    "image": "image/png"
+   },
+   "params_schema": "ops/shape.schema.json"
+  },
+  "texture": {
+   "gpu": true,
+   "vram_mb": {
+    "typical": 11600,
+    "peak": 12200
+   },
+   "timeout_s": 2400,
+   "low_vram": {
+    "params": {
+     "render_size": 1024,
+     "bake_supersample": false,
+     "super_resolution": false
+    }
+   },
+   "inputs": {
+    "mesh": "mesh",
+    "image": "image"
+   },
+   "outputs": {
+    "mesh": "mesh/glb",
+    "albedo": "image/png",
+    "metallic_roughness": "image/png"
+   },
+   "params_schema": "ops/texture.schema.json"
+  },
+  "health": {
+   "gpu": true,
+   "vram_mb": {
+    "typical": 400,
+    "peak": 600
+   },
+   "timeout_s": 180,
+   "inputs": {},
+   "outputs": {
+    "health": "json"
+   }
+  },
+  "script": {
+   "gpu": true,
+   "vram_mb": {
+    "typical": 10000,
+    "peak": 11000
+   },
+   "timeout_s": 1800,
+   "inputs": {},
+   "outputs": {}
+  }
+ },
+ "models": [
+  "hunyuan3d21.dit",
+  "hunyuan3d21.vae",
+  "hunyuan3d21.paint",
+  "hunyuan3d21.dinov2_giant",
+  "hunyuan3d21.realesrgan_x4plus",
+  "rembg.birefnet_general",
+  "rembg.u2net"
+ ],
+ "licence": "tencent-hunyuan3d-2.1-community",
+ "limits": [
+  "single object, centred, clean or transparent background works best (rembg runs when the image has no alpha)",
+  "Tencent Hunyuan 3D 2.1 Community Licence: not licensed in the EU, UK or South Korea; >1M MAU needs a Tencent licence",
+  "Windows: Python 3.12 + torch 2.6.0+cu126 (prebuilt cp312 custom_rasterizer / mesh_inpaint_processor wheels), not upstream's 3.10 + 2.5.1",
+  "texture runs its stages one model at a time (DINOv2 -> multiview UNet -> RealESRGAN -> bake); measured on the A2000: torch peak alloc 11.5 GB, device 12.2 GB (the driver's sysmem fallback absorbs reserved overflow); no CPU offload (breaks the upstream paint pipeline)",
+  "on Windows GPU allocations count toward harnessd's 20 GB job commit cap: shape streams its weights (peak commit 13.7 GB), texture peaks at 15.5 GB"
+ ],
+ "health": {
+  "op": "health",
+  "timeout_s": 180
+ }
 }
