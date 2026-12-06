@@ -1,0 +1,277 @@
+{
+ "1": {
+  "class_type": "CheckpointLoaderSimple",
+  "inputs": {
+   "ckpt_name": "{{ckpt|sd_xl_base_1.0.safetensors}}"
+  }
+ },
+ "2": {
+  "class_type": "CLIPTextEncode",
+  "inputs": {
+   "text": "{{prompt}}",
+   "clip": [
+    "1",
+    1
+   ]
+  }
+ },
+ "3": {
+  "class_type": "CLIPTextEncode",
+  "inputs": {
+   "text": "{{negative|blurry, low quality, deformed, watermark, text}}",
+   "clip": [
+    "1",
+    1
+   ]
+  }
+ },
+ "4": {
+  "class_type": "SeamlessTile",
+  "inputs": {
+   "model": [
+    "1",
+    0
+   ],
+   "tiling": "enable",
+   "copy_model": "Make a copy"
+  }
+ },
+ "5": {
+  "class_type": "EmptyLatentImage",
+  "inputs": {
+   "width": "{{size|1024}}",
+   "height": "{{size|1024}}",
+   "batch_size": 1
+  }
+ },
+ "6": {
+  "class_type": "KSampler",
+  "inputs": {
+   "model": [
+    "4",
+    0
+   ],
+   "seed": "{{seed}}",
+   "steps": "{{steps|30}}",
+   "cfg": "{{cfg|6.5}}",
+   "sampler_name": "dpmpp_2m",
+   "scheduler": "karras",
+   "positive": [
+    "2",
+    0
+   ],
+   "negative": [
+    "3",
+    0
+   ],
+   "latent_image": [
+    "5",
+    0
+   ],
+   "denoise": 1.0
+  }
+ },
+ "7": {
+  "class_type": "CircularVAEDecode",
+  "inputs": {
+   "samples": [
+    "6",
+    0
+   ],
+   "vae": [
+    "1",
+    2
+   ],
+   "tiling": "enable"
+  }
+ },
+ "8": {
+  "class_type": "SaveImage",
+  "inputs": {
+   "images": [
+    "7",
+    0
+   ],
+   "filename_prefix": "hx/albedo"
+  },
+  "_meta": {
+   "title": "out:albedo"
+  }
+ },
+ "9": {
+  "class_type": "HXLevels",
+  "inputs": {
+   "image": [
+    "7",
+    0
+   ],
+   "invert": false,
+   "black_point": "{{height_black|0.05}}",
+   "white_point": "{{height_white|0.95}}",
+   "gamma": 1.0,
+   "out_min": 0.0,
+   "out_max": 1.0
+  }
+ },
+ "10": {
+  "class_type": "HXSaveImage16",
+  "inputs": {
+   "images": [
+    "9",
+    0
+   ],
+   "filename_prefix": "hx/height1616"
+  },
+  "_meta": {
+   "title": "out:height16"
+  }
+ },
+ "11": {
+  "class_type": "HXHeightToNormal",
+  "inputs": {
+   "image": [
+    "9",
+    0
+   ],
+   "strength": "{{normal_strength|3.0}}",
+   "convention": "{{convention|opengl}}",
+   "wrap": true
+  }
+ },
+ "12": {
+  "class_type": "SaveImage",
+  "inputs": {
+   "images": [
+    "11",
+    0
+   ],
+   "filename_prefix": "hx/normal"
+  },
+  "_meta": {
+   "title": "out:normal"
+  }
+ },
+ "13": {
+  "class_type": "HXLevels",
+  "inputs": {
+   "image": [
+    "7",
+    0
+   ],
+   "invert": true,
+   "black_point": 0.1,
+   "white_point": 0.9,
+   "gamma": 1.0,
+   "out_min": 0.35,
+   "out_max": 0.95
+  }
+ },
+ "14": {
+  "class_type": "SaveImage",
+  "inputs": {
+   "images": [
+    "13",
+    0
+   ],
+   "filename_prefix": "hx/roughness"
+  },
+  "_meta": {
+   "title": "out:roughness"
+  }
+ },
+ "15": {
+  "class_type": "HXCavity",
+  "inputs": {
+   "image": [
+    "9",
+    0
+   ],
+   "radius": 16.0,
+   "intensity": 2.0
+  }
+ },
+ "16": {
+  "class_type": "SaveImage",
+  "inputs": {
+   "images": [
+    "15",
+    0
+   ],
+   "filename_prefix": "hx/ao"
+  },
+  "_meta": {
+   "title": "out:ao"
+  }
+ },
+ "17": {
+  "class_type": "ImageStitch",
+  "inputs": {
+   "image1": [
+    "7",
+    0
+   ],
+   "direction": "right",
+   "match_image_size": true,
+   "spacing_width": 0,
+   "spacing_color": "white",
+   "image2": [
+    "7",
+    0
+   ]
+  }
+ },
+ "18": {
+  "class_type": "ImageStitch",
+  "inputs": {
+   "image1": [
+    "17",
+    0
+   ],
+   "direction": "down",
+   "match_image_size": true,
+   "spacing_width": 0,
+   "spacing_color": "white",
+   "image2": [
+    "17",
+    0
+   ]
+  }
+ },
+ "19": {
+  "class_type": "SaveImage",
+  "inputs": {
+   "images": [
+    "18",
+    0
+   ],
+   "filename_prefix": "hx/tiled_2x2"
+  },
+  "_meta": {
+   "title": "out:tiled_2x2"
+  }
+ },
+ "20": {
+  "class_type": "HXRoll",
+  "inputs": {
+   "image": [
+    "7",
+    0
+   ],
+   "x": 0.5,
+   "y": 0.5
+  }
+ },
+ "21": {
+  "class_type": "SaveImage",
+  "inputs": {
+   "images": [
+    "20",
+    0
+   ],
+   "filename_prefix": "hx/seam_check"
+  },
+  "_meta": {
+   "title": "out:seam_check"
+  }
+ }
+}

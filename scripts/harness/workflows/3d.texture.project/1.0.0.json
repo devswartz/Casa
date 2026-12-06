@@ -1,0 +1,98 @@
+{
+  "schema": "harness.workflow/1",
+  "id": "3d.texture.project",
+  "version": "1.0.0",
+  "summary": "ComfyUI half of projection texturing: four depth-conditioned (ControlNet-Union depth) colour views of an object from its front/right/back/left depth renders, same seed and prompt. A blender projection+bake step (not in this workflow yet) turns them into a texture. Views are independent samples, so consistency across views is limited",
+  "params_schema": {
+    "type": "object",
+    "properties": {
+      "prompt": {
+        "description": "describe the object's look",
+        "type": "string"
+      },
+      "negative": {
+        "description": "",
+        "type": "string",
+        "default": "blurry, low quality, text, watermark, shadows"
+      },
+      "ckpt": {
+        "description": "",
+        "type": "string",
+        "default": "sd_xl_base_1.0.safetensors"
+      },
+      "strength": {
+        "description": "",
+        "type": "number",
+        "default": 0.9
+      },
+      "size": {
+        "description": "",
+        "type": "integer",
+        "default": 1024
+      },
+      "steps": {
+        "description": "",
+        "type": "integer",
+        "default": 30
+      },
+      "cfg": {
+        "description": "",
+        "type": "number",
+        "default": 6.5
+      },
+      "seed": {
+        "description": "random when omitted",
+        "type": "integer"
+      }
+    }
+  },
+  "inputs": {
+    "depth_front": {
+      "kind": "image",
+      "required": true
+    },
+    "depth_right": {
+      "kind": "image",
+      "required": true
+    },
+    "depth_back": {
+      "kind": "image",
+      "required": true
+    },
+    "depth_left": {
+      "kind": "image",
+      "required": true
+    }
+  },
+  "steps": [
+    {
+      "name": "views",
+      "engine": "comfyui",
+      "op": "template",
+      "params": {
+        "template": "3d.texture.project",
+        "prompt": "{{prompt}}",
+        "negative": "{{negative}}",
+        "ckpt": "{{ckpt}}",
+        "strength": "{{strength}}",
+        "size": "{{size}}",
+        "steps": "{{steps}}",
+        "cfg": "{{cfg}}",
+        "seed": "{{seed}}"
+      },
+      "timeout_s": 1800,
+      "inputs": {
+        "depth_front": "input:depth_front",
+        "depth_right": "input:depth_right",
+        "depth_back": "input:depth_back",
+        "depth_left": "input:depth_left"
+      }
+    }
+  ],
+  "finals": [
+    "views/tex_front",
+    "views/tex_right",
+    "views/tex_back",
+    "views/tex_left"
+  ]
+}

@@ -248,7 +248,7 @@ the last 40 stderr lines). `gpu_busy_devon` exists only at job level (§3.3).
 
 | id | Runtime | GPU | Ops (initial) | Notes |
 |---|---|---|---|---|
-| `comfyui` | adapter over 61e75a7d's `C:\ComfyUI` | yes | `graph` (any API-format graph), `template` (a named graph in `scripts/harness/workflows/*/graph.json` with parameter bindings) | Custom nodes to add (WP4): `comfyui_controlnet_aux` (Depth Anything V2, DSINE normals, lineart, canny), `ComfyUI-segment-anything-2` (SAM 2.1), `ComfyUI-Florence2` (grounded masks), ComfyUI-native upscaling + Ultimate SD Upscale, Marigold (depth/normals, quality path), an inpaint crop-and-stitch node. Each pinned by commit in `scripts/harness/engines/comfyui/custom_nodes.json`. |
+| `comfyui` | adapter over 61e75a7d's `C:\ComfyUI` | yes | `graph` (any API-format graph), `template` (a named graph in `scripts/harness/workflows/*/graph.json` with parameter bindings) | Custom nodes to add (WP4): `comfyui_controlnet_aux` (Depth Anything V2, DSINE normals, lineart, canny), `ComfyUI-segment-anything-2` (SAM 2.1), `ComfyUI-Florence2` (grounded masks), ComfyUI-native upscaling + Ultimate SD Upscale, Marigold (depth/normals, quality path), an inpaint crop-and-stitch node. Each pinned by commit in `scripts/harness/engines/comfyui/custom_nodes.json`. **As built (WP4):** the engine is `daemon-venv` (stdlib adapter), ops `graph`, `template`, `health`; custom nodes as listed plus `ComfyUI-KJNodes`, `ComfyUI-seamless-tiling` and the harness's own `nodes/hx_nodes` (16-bit PNG, text outputs, depth/height/normal/PBR maths); graph variants are chosen with `graph_name` (`graph.{{method}}.json`); outputs are the nodes titled `out:<name>`. `sam2`, `LLM`, `diffusers` under `ComfyUI\models` are junctions to `C:\harness\models\comfy\…` because those node packs ignore `extra_model_paths.yaml`. Details: `scripts/harness/engines/comfyui/README.md`. |
 | `geometry` | venv, Py 3.12 | no | `validate`, `repair`, `boolean`, `transform`/`scale_to`, `decimate`, `lods`, `collision`, `cadquery` (run a CadQuery script → STEP + mesh), `heightmap_to_solid`, `normal_from_height`, `export` (STL/3MF/GLB/OBJ/PLY/STEP), `preview_raster` (fallback renderer), `thickness_map` | `cadquery`, `trimesh`, `manifold3d`, `pymeshlab`, `meshoptimizer` bindings (fallback: the `gltfpack` CLI, same project), `embreex` (trimesh ray acceleration), `coacd` (convex decomposition), `lib3mf` (3MF with units). |
 | `blender` | pinned portable **Blender 5.2 LTS** zip (5.2.1, unpacked with `tar.exe`, isolated from Devon's system install under `C:\Program Files\Blender Foundation`) | per op | `render_previews`, `uv_unwrap` (smart project / Lightmap pack / seams-from-angle), `bake` (high→low: normal, AO, curvature, base color, ORM; Cycles, cage extrusion), `retopo` (QuadriFlow or Instant Meshes CLI, then shrinkwrap), `remesh_voxel`, `sculpt_ops` (multires/voxel remesh/smooth via scripted operators), `assemble` (import, place, join, parent), `rig` (Rigify metarig fit, automatic weights; template armatures), `export_gltf`, `script` | Instant Meshes (BSD) binary ships in `engines\blender\tools\`. GPU: Cycles via OptiX, and Eevee always uses the GPU. Pure modelling scripts may declare `gpu:false` (Cycles CPU, no Eevee), so they run in the CPU class. |
 | `hunyuan3d21` | venv, Py 3.10, pinned commit | yes | `shape`, `texture` (PBR), `health` | Shape fits in 12 GB. Paint at defaults is ~21 GB (published), so it needs offload and must be benchmarked. If it cannot fit, `texture` falls back to the workflow route §8 `3d.texture.project` (ComfyUI multi-view → Blender projection bake). Needs the custom rasterizer and differentiable-renderer CUDA extensions (see §12 "Windows builds"). |
@@ -1021,23 +1021,55 @@ Table format (Markdown in the report, JSON per row):
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | hunyuan3d21 shape | fp16 | vase.png | 50 steps, octree 384 | – | – | – | – | – tris, watertight? | pass/fail (min wall) | – | | `bench/…/contact.png` link |
 
-All figures are **to measure**. None are filled in from papers.
+All figures are **measured, never taken from papers**. The 3D rows are still to measure (WP5/WP8).
+
+**Preliminary image results (WP4, 2026-12-06, homepc, one GPU user, `tools/run_workflow.py` through the real adapter, ComfyUI 0.47.0 with `--disable-dynamic-vram --disable-smart-memory`).** Single runs, not the benchmark suite's cold/3×warm protocol. *Peak VRAM* is the device total from `nvidia-smi` (1 s samples, so short spikes can be missed) and includes the ~0.4 GB the desktop holds; where a leftover from a previous run inflated the baseline it says so. Wall seconds include loading models from disk, because ComfyUI moves models back to RAM after every job and the adapter ends with `/free`: roughly 30–60 s of each Klein/SDXL figure is loading, so warm reuse between steps (design §3.2) would cut it. Sample outputs (PNG, a teapot photo and derived maps) are on CT105 under `/home/agent/wp4-work/recv/out`; quality is judged by eye only here, no rubric scores yet.
+
+| Workflow | Model / variant | Settings | Wall s (run 1) | Wall s (run 2) | Peak VRAM GB* | Output | Notes |
+|---|---|---|---|---|---|---|---|
+| `image.generate.flux2klein` | Klein 4B bf16 | 1024², 4 steps, cfg 1 | 93.2 | 77.9 | 8.1 (run 2) | image | text→image; 2nd run reloads models (--disable-smart-memory); run 1 read 10.2 GB because 5.6 GB was already in use when it started |
+| `image.generate.sdxl` | SDXL base 1.0 | 1024², 30 steps dpmpp_2m karras | 85.0 | – | 10.2 | image | base VAE decodes in fp32: higher peak than RealVis |
+| `image.generate.sdxl` | RealVisXL V5.0 fp16 | 1024², 30 steps | 54.0 | – | 5.5 | image | model already on disk cache |
+| `image.edit.flux2klein` | Klein 4B | 1 ref, 1 MP, 4 steps | 74.9 | – | 8.5 | image | 'make the teapot blue': colour changed, scene kept |
+| `image.reference_views` | Klein 4B | 4 views, 0.6 MP, 4 steps | 136.3 | – | 8.2 | view_front, view_right, view_back, view_left, sheet | front/right/back/left + sheet; shape drifts between views (e.g. spout missing in front/back): best-effort |
+| `image.img2img.sdxl` | SDXL base | denoise 0.55, 1 MP, 30 steps | 56.1 | – | 5.5 | image |  |
+| `image.depth` | Depth Anything V2 Small | 1024 px | 7.2 | – | 0.6 | depth16, depth | 16-bit + 8-bit PNG, near = white |
+| `image.depth` | Marigold depth v1-1 fp16 | 768 px, 4 steps, 3 ensemble | 11.7 | – | 6.0 | depth16, depth | first run 73.9 s included the weight download (peak 6.2 GB); 2nd 27.2 s; 3rd 11.7 s (page-cached) |
+| `image.normal` | DSINE | 1024 px | 3.8 | – | n/a (8.7 GB were already in use) | normal | needs the timm package (added); non-commercial licence |
+| `image.normal` | Marigold normals v1-1 fp16 | 768 px, 4 steps, 3 ensemble | 26.5 | – | 6.0 (first run) | normal | first run 103.6 s incl. download (peak 6.2 GB), second 26.5 s |
+| `image.normal` | from height (Sobel) | 1024² | 3.9 | – | 0.4 | normal | CPU-light |
+| `image.heightmap` | DA2 Small → levels → normal | 1024 px | 4.0 | – | 0.7 | height16, height, normal | height16 + height + normal |
+| `image.controlnet.sdxl` | SDXL + Union promax, hint=depth | 1024², 30 steps | 55.9 | – | 7.9 | hint, image | 2 steps: hint 3.5 s + generate |
+| `image.controlnet.sdxl` | SDXL + Union promax, hint=canny | 1024², 30 steps | 51.2 | – | 7.9 | hint, image |  |
+| `image.inpaint` | SDXL inpainting 0.1 | crop 1024, 30 steps | 56.0 | – | 5.5 | image, crop | small edit area: flowers small inside the mask circle |
+| `image.inpaint` | Klein 4B | crop 1024, 4 steps | 78.3 | – | 8.5 | image, crop | fills the mask; edge slightly visible |
+| `image.segment` | Florence-2 large + SAM 2.1 large | 'teapot' | 44.0 | – | 2.1 | mask, overlay, boxes | mask, overlay, boxes JSON; box correct |
+| `image.upscale` | RealESRGAN x4plus | 1024² → 4096² | 14.4 | – | 4.5 | image |  |
+| `image.upscale` | Ultimate SD Upscale (SDXL, RealESRGAN) | 1024² → 1536², denoise 0.25 | 131.1 | – | 5.5 | image | tile 1024 |
+| `image.texture.tileable` | SDXL + SeamlessTile | 1024², 30 steps | 50.0 | – | 5.6 | albedo, height16, normal, roughness, ao, tiled_2x2, seam_check | albedo, height16, normal (wrapping), roughness, AO, 2x2 preview, seam check; derived maps are approximations |
+| `3d.texture.project (ComfyUI part)` | SDXL + Union depth ×4 | 4 views, 1024², 30 steps | 181.7 | – | 7.9 | tex_front, tex_right, tex_back, tex_left | views are independent samples |
+
+*Peak VRAM GB: device total (nvidia-smi), includes ~0.4 GB desktop baseline.
 
 ### 12.2 Licence table (verify each on its model page before install; "to verify" = not confirmed offline)
 
 | Model / tool | Licence | Commercial use | Gated on HF | Status |
 |---|---|---|---|---|
 | FLUX.1-schnell (installed) | Apache-2.0 | yes | no | known |
-| FLUX.2 [klein] 4B | Apache-2.0 | yes | no | to verify |
+| FLUX.2 [klein] 4B (+ Qwen3-4B text encoder, FLUX.2 VAE) | Apache-2.0 (HF cards of `black-forest-labs/FLUX.2-klein-4B`, `Comfy-Org/flux2-klein-4B`) | yes | no | verified 2026-12-06 |
 | FLUX.2 [klein] 9B | FLUX non-commercial licence | no (personal/non-commercial) | yes | to verify |
 | FLUX.1-dev / Fill-dev | FLUX.1 [dev] non-commercial | no | yes | known (imagegen doc) |
-| SDXL base 1.0 | CreativeML Open RAIL++-M | yes, use restrictions | no | to verify |
-| ControlNet-Union SDXL (xinsir) | Apache-2.0 | yes | no | to verify |
-| Depth Anything V2 Small / Base·Large | Apache-2.0 / CC-BY-NC-4.0 | yes / no | no | to verify |
-| Marigold depth / normals | code Apache-2.0; weights to verify | to verify | no | to verify |
-| SAM 2.1 | Apache-2.0 | yes | no | to verify |
-| Florence-2 | MIT | yes | no | to verify |
-| RealESRGAN x4plus | BSD-3-Clause | yes | n/a | to verify |
+| SDXL base 1.0, RealVisXL V5.0, SDXL inpainting 0.1 (diffusers; single-file copy by wangqyqq) | CreativeML Open RAIL++-M (HF cards; the single-file inpaint copy has no card of its own, derived from the diffusers repo) | yes, use restrictions | no | verified 2026-12-06 |
+| ControlNet-Union SDXL (xinsir, promax) | Apache-2.0 | yes | no | verified 2026-12-06 |
+| Depth Anything V2 Small / Base·Large | Apache-2.0 / **CC-BY-NC-4.0** (HF cards) | yes / **no** | no | verified 2026-12-06 (workflows default to Small; Base is installed and flagged) |
+| Marigold depth / normals v1-1 | code Apache-2.0; weights CreativeML Open RAIL++-M (HF cards `prs-eth/marigold-depth-v1-1`, `-normals-v1-1`) | yes, use restrictions | no | verified 2026-12-06 |
+| DSINE normals (`hr16/Diffusion-Edge/dsine.pt`, code baegwangbin/DSINE) | Imperial College licence: **non-commercial, internal or academic research use only** (LICENSE text read; the HF repo card says MIT, which does not override the upstream code licence) | **no** | no | verified 2026-12-06: personal use only, so `image.normal` offers Marigold as the commercial-safe method |
+| SAM 2.1 (Kijai safetensors conversions) | Apache-2.0 (HF card, upstream repo) | yes | no | verified 2026-12-06 |
+| Florence-2 large | MIT (HF card) | yes | no | verified 2026-12-06 |
+| RealESRGAN x4plus | BSD-3-Clause (GitHub licence) | yes | n/a | verified 2026-12-06 |
+| SwinIR (realSR BSRGAN x4 GAN) | Apache-2.0 (GitHub licence) | yes | n/a | verified 2026-12-06 |
+| 4x-UltraSharp | CC BY-NC-SA 4.0 (HF card) | **no** | no | verified 2026-12-06: personal use only |
+| 4xNomos8kSC, 4xNomos2_hq_dat2 (DAT) | CC BY 4.0 (HF cards) | yes, with attribution | no | verified 2026-12-06 |
 | Hunyuan3D 2.1 | Tencent Hunyuan 3D 2.1 Community Licence: **excludes EU, UK, South Korea**; licence needed above a large MAU threshold | yes within terms (US) | no | to verify |
 | Hunyuan3D-2 mini/mv/turbo | Tencent Hunyuan 3D 2.0 Community Licence (similar territory terms) | as above | no | to verify |
 | Stable Fast 3D | Stability AI Community Licence: free under **USD 1 M annual revenue** | yes under threshold | yes | to verify |

@@ -1,0 +1,142 @@
+{
+ "1": {
+  "class_type": "LoadImage",
+  "inputs": {
+   "image": "{{input.image}}"
+  }
+ },
+ "2": {
+  "class_type": "Florence2ModelLoader",
+  "inputs": {
+   "model": "{{florence|Florence-2-large}}",
+   "precision": "fp16"
+  }
+ },
+ "3": {
+  "class_type": "Florence2Run",
+  "inputs": {
+   "image": [
+    "1",
+    0
+   ],
+   "florence2_model": [
+    "2",
+    0
+   ],
+   "text_input": "{{prompt}}",
+   "task": "caption_to_phrase_grounding",
+   "fill_mask": false,
+   "keep_model_loaded": false,
+   "max_new_tokens": 1024,
+   "num_beams": 3,
+   "do_sample": false,
+   "output_mask_select": "",
+   "seed": "{{seed_pos|1}}"
+  }
+ },
+ "4": {
+  "class_type": "Florence2toCoordinates",
+  "inputs": {
+   "data": [
+    "3",
+    3
+   ],
+   "index": "{{index|}}",
+   "batch": false
+  }
+ },
+ "5": {
+  "class_type": "DownloadAndLoadSAM2Model",
+  "inputs": {
+   "model": "{{sam|sam2.1_hiera_large.safetensors}}",
+   "segmentor": "single_image",
+   "device": "cuda",
+   "precision": "fp16"
+  }
+ },
+ "6": {
+  "class_type": "Sam2Segmentation",
+  "inputs": {
+   "sam2_model": [
+    "5",
+    0
+   ],
+   "image": [
+    "1",
+    0
+   ],
+   "keep_model_loaded": false,
+   "bboxes": [
+    "4",
+    1
+   ],
+   "individual_objects": false
+  }
+ },
+ "7": {
+  "class_type": "HXMaskToImage",
+  "inputs": {
+   "mask": [
+    "6",
+    0
+   ],
+   "threshold": 0.5,
+   "invert": false
+  }
+ },
+ "8": {
+  "class_type": "SaveImage",
+  "inputs": {
+   "images": [
+    "7",
+    0
+   ],
+   "filename_prefix": "hx/mask"
+  },
+  "_meta": {
+   "title": "out:mask"
+  }
+ },
+ "9": {
+  "class_type": "HXMaskOverlay",
+  "inputs": {
+   "image": [
+    "1",
+    0
+   ],
+   "mask": [
+    "6",
+    0
+   ],
+   "alpha": 0.5,
+   "red": 1.0,
+   "green": 0.1,
+   "blue": 0.1
+  }
+ },
+ "10": {
+  "class_type": "SaveImage",
+  "inputs": {
+   "images": [
+    "9",
+    0
+   ],
+   "filename_prefix": "hx/overlay"
+  },
+  "_meta": {
+   "title": "out:overlay"
+  }
+ },
+ "11": {
+  "class_type": "HXSaveText",
+  "inputs": {
+   "text": [
+    "3",
+    3
+   ]
+  },
+  "_meta": {
+   "title": "out:boxes"
+  }
+ }
+}

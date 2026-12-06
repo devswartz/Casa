@@ -51,10 +51,10 @@ def test_real_process_restart(tmp_path):
         s, h = c.submit([{"engine": "fake", "op": "hang"}])
         c.wait(h["id"], states=("running",))
         time.sleep(0.5)
-        p.send_signal(signal.SIGKILL)
+        p.kill()   # SIGKILL / TerminateProcess (on Windows the Job Object takes the step with it)
         p.wait(10)
         # Linux has no Job Object: kill the orphaned step like Windows would have.
-        for line in os.popen("pgrep -f 'engines/fake/adapter.py'").read().split():
+        for line in ([] if os.name == "nt" else os.popen("pgrep -f 'engines/fake/adapter.py'").read().split()):
             try:
                 req = open("/proc/%s/cmdline" % line).read()
                 if str(root) in req:
@@ -66,7 +66,7 @@ def test_real_process_restart(tmp_path):
         assert r["state"] == "interrupted" and "harnessd restarted" in r["state_reason"]
         assert (root / "state" / "logs" / "harnessd.log").exists()
     finally:
-        p.send_signal(signal.SIGINT)
+        p.send_signal(signal.SIGINT) if os.name != "nt" else p.terminate()
         try:
             p.wait(10)
         except subprocess.TimeoutExpired:

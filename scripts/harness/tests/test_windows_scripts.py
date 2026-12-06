@@ -28,6 +28,8 @@ def test_supervisor_rules():
     assert "'42'" in t and "[math]::Min(300, $delay * 2)" in t
     assert "-m', 'harnessd'" in t and "sync --frozen --no-dev" in t
     assert "Parent-Gone" in t and "Stop-Process" in t
+    # adopt only a daemon with exactly this root and port (not a test daemon under <Root>\tmp)
+    assert "[regex]::Escape($Root" in t and "-match $OwnRe" in t and "*$Root*" not in t
     for bad in ("powercfg", "SetThreadExecutionState", "WakeToRun", "0.0.0.0"):
         assert bad not in t, bad
 
@@ -35,6 +37,6 @@ def test_supervisor_rules():
 def test_installer_rules():
     t = code("install-harness.ps1")
     assert "IsInRole" in t and "throw 'run this from a normal (not elevated) PowerShell" in t
-    assert "& $uv sync --frozen --no-dev --python 3.12" in t
+    assert "Invoke-Native $uv @('sync', '--frozen', '--no-dev', '--python', '3.12')" in t
     for bad in ("powercfg", "Set-ExecutionPolicy", "New-NetFirewallRule", "RunAs"):
         assert bad not in t, bad
