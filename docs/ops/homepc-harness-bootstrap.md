@@ -162,10 +162,13 @@ end-to-end workflow tests make it take about 9 minutes instead of 30 s). Windows
 
 - **PyMeshLab under Smart App Control**: geometry probes once at install (§6.1.1 of the design doc) and
   never loads a plugin the probe did not prove loadable; blocked ops run on fallbacks and capabilities mark
-  them `degraded` ("PyMeshLab plugins blocked by Windows App Control on this PC"). `hunyuan3d21` and
-  `candidates/triposg` still run the stock `import pymeshlab` and trigger the blocks (and Devon's popups)
-  on every import: they need the same treatment (geometry's `ops/_backends.py::load_selective`, or not
-  importing pymeshlab). To re-probe geometry without a reinstall: a job step `geometry` / `health` with
+  them `degraded` ("PyMeshLab plugins blocked by Windows App Control on this PC"). The blocks Devon saw
+  came from `hunyuan3d21` and `candidates/triposg`, whose stock `import pymeshlab` (2023.12.post3)
+  retried the blocked plugins on every import. WP5 removed pymeshlab from both (commit 725880e, deployed
+  81e92b5; reinstalled 14:57 and 15:00 on 2026-12-06). Checked read-only at 15:25: no `pymeshlab` in
+  either venv, and the newest Code Integrity pymeshlab block is 13:13:59, before both reinstalls (190
+  such events in 30 days, none after). Geometry's pymeshlab is **2025.7.post1**, a different build whose
+  58 plugins all load under Smart App Control today. To re-probe geometry without a reinstall: a job step `geometry` / `health` with
   params `{"probe_backends": true}` (one round of possible notifications).
 
 - **Move to `C:\casa-runner`** once the harness reaches main (re-run the installer without `-Repo`, §2), then
