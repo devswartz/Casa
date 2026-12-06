@@ -62,7 +62,9 @@ def main():
             png_1x1(img)
             outs.append({"name": "image", "path": img, "kind": "image/png"})
             png_1x1(os.path.join(req["dirs"]["previews"], "contact.png"))
-        hx.write_response(outputs=outs, versions=ver, metrics={"seconds": {"run": time.time() - t0}})
+        secs = time.time() - t0
+        # params.bare_seconds: a bare number, as the geometry adapter once wrote (the daemon must cope)
+        hx.write_response(outputs=outs, versions=ver, metrics={"seconds": secs if p.get("bare_seconds") else {"run": secs}})
     elif op == "progress":
         for i in range(4):
             hx.progress(i / 4, "stage %d" % i)
