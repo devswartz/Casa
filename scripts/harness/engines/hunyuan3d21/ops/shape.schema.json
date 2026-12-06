@@ -1,0 +1,84 @@
+{
+ "$schema": "https://json-schema.org/draft/2020-12/schema",
+ "type": "object",
+ "additionalProperties": false,
+ "properties": {
+  "steps": {
+   "type": "integer",
+   "minimum": 1,
+   "maximum": 100,
+   "default": 50
+  },
+  "octree_resolution": {
+   "type": "integer",
+   "minimum": 128,
+   "maximum": 512,
+   "default": 384
+  },
+  "guidance": {
+   "type": "number",
+   "minimum": 0.0,
+   "maximum": 20.0,
+   "default": 5.0
+  },
+  "num_chunks": {
+   "type": "integer",
+   "minimum": 1000,
+   "maximum": 200000,
+   "default": 8000
+  },
+  "decoder": {
+   "enum": [
+    "flashvdm",
+    "vanilla"
+   ],
+   "default": "flashvdm"
+  },
+  "offload": {
+   "enum": [
+    "none",
+    "model"
+   ],
+   "default": "none"
+  },
+  "remove_floaters": {
+   "type": "boolean",
+   "default": true
+  },
+  "max_faces": {
+   "type": [
+    "integer",
+    "null"
+   ],
+   "minimum": 0,
+   "default": null,
+   "description": "quadric reduction target; null/0 keeps every face"
+  },
+  "remove_background": {
+   "type": "boolean",
+   "default": true,
+   "description": "cut the object out (rembg) when the image has no alpha"
+  },
+  "rembg_model": {
+   "enum": [
+    "birefnet-general",
+    "u2net"
+   ],
+   "default": "birefnet-general"
+  },
+  "border_ratio": {
+   "type": "number",
+   "minimum": 0.0,
+   "maximum": 0.4,
+   "default": 0.15
+  },
+  "seed": {
+   "type": [
+    "integer",
+    "null"
+   ],
+   "default": null,
+   "description": "defaults to the step seed"
+  }
+ }
+}

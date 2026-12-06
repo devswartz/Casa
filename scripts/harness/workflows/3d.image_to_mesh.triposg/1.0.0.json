@@ -1,0 +1,110 @@
+{
+ "schema": "harness.workflow/1",
+ "id": "3d.image_to_mesh.triposg",
+ "version": "1.0.0",
+ "summary": "Image -> untextured mesh with TripoSG (candidate, MIT): BiRefNet cut-out inside the op, repaired, validated, clay previews.",
+ "params_schema": {
+  "type": "object",
+  "properties": {
+   "steps": {
+    "type": "integer",
+    "minimum": 1,
+    "maximum": 100,
+    "default": 50
+   },
+   "guidance": {
+    "type": "number",
+    "default": 7.0
+   },
+   "octree_depth": {
+    "type": "integer",
+    "minimum": 7,
+    "maximum": 9,
+    "default": 9
+   },
+   "max_faces": {
+    "type": [
+     "integer",
+     "null"
+    ],
+    "default": null
+   },
+   "rembg_model": {
+    "enum": [
+     "birefnet-general",
+     "u2net"
+    ],
+    "default": "birefnet-general"
+   }
+  }
+ },
+ "inputs": {
+  "image": {
+   "kind": "image",
+   "required": true
+  }
+ },
+ "steps": [
+  {
+   "name": "shape",
+   "engine": "candidates/triposg",
+   "op": "shape",
+   "inputs": {
+    "image": "input:image"
+   },
+   "params": {
+    "steps": "{{steps}}",
+    "guidance": "{{guidance}}",
+    "octree_depth": "{{octree_depth}}",
+    "max_faces": "{{max_faces}}",
+    "rembg_model": "{{rembg_model}}",
+    "seed": "{{seed}}"
+   }
+  },
+  {
+   "name": "repair",
+   "engine": "geometry",
+   "op": "repair",
+   "inputs": {
+    "mesh": "step:shape/mesh"
+   },
+   "params": {
+    "format": "glb",
+    "close_holes": true,
+    "fix_normals": true,
+    "remove_degenerate": true,
+    "remove_duplicate_faces": true,
+    "remove_small_components_pct": 0.5
+   }
+  },
+  {
+   "name": "validate",
+   "engine": "geometry",
+   "op": "validate",
+   "inputs": {
+    "mesh": "step:repair/mesh"
+   },
+   "params": {
+    "profile": "generic"
+   },
+   "continue_on_error": true
+  },
+  {
+   "name": "preview",
+   "engine": "blender",
+   "op": "render_previews",
+   "inputs": {
+    "mesh": "step:repair/mesh"
+   },
+   "params": {
+    "shading": "clay"
+   },
+   "continue_on_error": true
+  }
+ ],
+ "finals": [
+  "repair/mesh",
+  "preview/contact",
+  "validate/report"
+ ]
+}

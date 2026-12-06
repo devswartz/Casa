@@ -1,0 +1,49 @@
+{
+ "$comment": "Install manifest for spar3d (gated: needs Devon's licence acceptance + C:\\harness\\secrets\\hf_token). sha256 of the weights is hidden until access is granted: recorded on first install.",
+ "schema": "harness.models/1",
+ "models": [
+  {
+   "id": "spar3d.model",
+   "engine": "spar3d",
+   "licence": "stability-ai-community",
+   "gated": true,
+   "licence_url": "https://huggingface.co/stabilityai/stable-point-aware-3d",
+   "commercial": "free under USD 1M annual revenue (Stability AI Community Licence); above it an enterprise licence",
+   "files": [
+    {
+     "file": "spar3d/config.yaml",
+     "url": "https://huggingface.co/stabilityai/stable-point-aware-3d/resolve/5699918cb34f55cd7d828493d2725f3038313761/config.yaml",
+     "sha256": null,
+     "size": null
+    },
+    {
+     "file": "spar3d/model.safetensors",
+     "url": "https://huggingface.co/stabilityai/stable-point-aware-3d/resolve/5699918cb34f55cd7d828493d2725f3038313761/model.safetensors",
+     "sha256": null,
+     "size": 7326949440
+    },
+    {
+     "file": "spar3d/LICENSE.md",
+     "url": "https://huggingface.co/stabilityai/stable-point-aware-3d/resolve/5699918cb34f55cd7d828493d2725f3038313761/LICENSE.md",
+     "sha256": null,
+     "size": null
+    }
+   ]
+  },
+  {
+   "id": "rembg.birefnet_general",
+   "engine": "spar3d",
+   "licence": "mit",
+   "gated": false,
+   "commercial": "yes",
+   "files": [
+    {
+     "file": "rembg/birefnet-general.onnx",
+     "url": "https://github.com/danielgatis/rembg/releases/download/v0.0.0/BiRefNet-general-epoch_244.onnx",
+     "sha256": null,
+     "size": 972666916
+    }
+   ]
+  }
+ ]
+}
