@@ -1,0 +1,13 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["parts"],
+  "properties": {
+    "parts": {"type": "array", "minItems": 1, "items": {"type": "object"},
+              "description": "{name, input|path, index?, location?[3], rotation_deg?[3], scale?, parent?, place?{relative_to, side:+x|-x|+y|-y|+z|-z, gap?, align?:center|min|max}}"},
+    "join": {"type": "boolean", "default": false},
+    "ground": {"type": "boolean", "default": false, "description": "move so the lowest point is z=0"},
+    "center_xy": {"type": "boolean", "default": false},
+    "blend": {"type": "boolean", "default": true}
+  }
+}

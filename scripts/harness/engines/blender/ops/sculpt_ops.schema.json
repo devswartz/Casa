@@ -1,0 +1,10 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["steps"],
+  "properties": {
+    "steps": {"type": "array", "minItems": 1, "items": {"type": "object"},
+              "description": "ordered list of {op: voxel_remesh|smooth|subsurf|multires|decimate|displace_noise, ...}"},
+    "blend": {"type": "boolean", "default": false}
+  }
+}

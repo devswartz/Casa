@@ -249,8 +249,8 @@ class Renderer:
             s.eevee.taa_render_samples = self.samples
             self.device = "GPU (Eevee)"
         elif name == "cycles":
-            label, notes = _lib.setup_cycles_device(s, P["cycles_device"])
-            self.notes += notes
+            self.cdev = _lib.CyclesDevice(s, P["cycles_device"])
+            label = self.cdev.label
             self.device = label
             self.samples = P["samples"] or (64 if final else 24)
             s.cycles.samples = self.samples
@@ -272,17 +272,14 @@ class Renderer:
 
     def render(self, path):
         self.scene.render.filepath = path
-        try:
+        if self.name == "cycles":
+            self.cdev.call(lambda: bpy.ops.render.render(write_still=True))
+            self.device = self.cdev.label
+            if self.scene.cycles.device == "GPU":
+                self.scene.cycles.denoiser = "OPTIX" if self.cdev.ladder[self.cdev.i][0] == "OPTIX" else "OPENIMAGEDENOISE"
+            self.notes += [n for n in self.cdev.notes if n not in self.notes]
+        else:
             bpy.ops.render.render(write_still=True)
-        except RuntimeError as e:
-            if self.name == "cycles" and self.scene.cycles.device == "GPU":
-                self.notes.append("Cycles GPU failed (%s): retrying on CPU" % str(e).strip()[:120])
-                self.scene.cycles.device = "CPU"
-                self.scene.cycles.denoiser = "OPENIMAGEDENOISE"
-                self.device = "CPU (after GPU failure)"
-                bpy.ops.render.render(write_still=True)
-            else:
-                raise
         if not os.path.isfile(path):
             raise RuntimeError("renderer wrote no file")
 

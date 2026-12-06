@@ -120,8 +120,9 @@ def reset_scene():
 
 
 def deselect_all():
-    for o in bpy.context.view_layer.objects:
-        o.select_set(False)
+    for o in list(bpy.context.view_layer.objects):
+        if o is not None:  # a just-removed object can linger as None until the next update
+            o.select_set(False)
 
 
 def select_only(objs, active=None):
@@ -220,6 +221,7 @@ def delete_objects(objs):
             bpy.data.objects.remove(o, do_unlink=True)
         except ReferenceError:
             pass
+    bpy.context.view_layer.update()
 
 
 def bbox(objs):
@@ -284,7 +286,7 @@ def clean_mesh(obj, merge_dist=1e-6):
 
 
 # ---------------------------------------------------------------- export
-def export_glb(path, objs=None, draco=False, draco_level=6, y_up=True, apply_modifiers=True, fmt="GLB"):
+def export_glb(path, objs=None, draco=False, draco_level=6, y_up=True, apply_modifiers=True, fmt="GLB", extra=None):
     objs = objs if objs is not None else [o for o in bpy.data.objects if o.type in ("MESH", "ARMATURE", "EMPTY")]
     select_only(objs, objs[0] if objs else None)
     kw = dict(filepath=path, export_format=fmt, use_selection=True, export_apply=apply_modifiers,
@@ -292,6 +294,7 @@ def export_glb(path, objs=None, draco=False, draco_level=6, y_up=True, apply_mod
               export_draco_mesh_compression_enable=bool(draco))
     if draco:
         kw["export_draco_mesh_compression_level"] = int(draco_level)
+    kw.update(extra or {})
     try:
         r = bpy.ops.export_scene.gltf(**kw)
     except Exception as e:
@@ -402,30 +405,77 @@ def assign_material(objs, mat):
 
 
 # ---------------------------------------------------------------- Cycles device
-def setup_cycles_device(scene, want="auto"):
-    """Pick a Cycles device. want: auto|optix|cuda|cpu. Returns (label, fallback_notes)."""
-    scene.render.engine = "CYCLES"
-    notes = []
-    scene.cycles.device = "CPU"
-    if want == "cpu" or os.environ.get("CUDA_VISIBLE_DEVICES") == "":
-        if want != "cpu":
-            notes.append("CUDA_VISIBLE_DEVICES is empty: CPU op")
-        return "CPU", notes
-    prefs = bpy.context.preferences.addons["cycles"].preferences
-    order = {"auto": ["OPTIX", "CUDA", "HIP", "ONEAPI", "METAL"], "optix": ["OPTIX", "CUDA"], "cuda": ["CUDA"]}[want]
-    for t in order:
-        try:
-            prefs.compute_device_type = t
-            prefs.get_devices()
-        except Exception as e:  # type not compiled in / driver missing
-            notes.append("%s unavailable: %s" % (t, e))
-            continue
-        gpus = [d for d in prefs.devices if d.type == t]
-        if not gpus:
-            notes.append("%s: no device" % t)
-            continue
+class CyclesDevice:
+    """Cycles device ladder. OptiX is listed on cards without RT cores (e.g. T1000) and then fails at the first
+    render, so every Cycles call goes through ``call()`` which steps OPTIX -> CUDA -> CPU on a RuntimeError."""
+
+    def __init__(self, scene, want="auto"):
+        self.scene, self.notes, self.i = scene, [], 0
+        scene.render.engine = "CYCLES"
+        self.ladder = []
+        if want != "cpu" and os.environ.get("CUDA_VISIBLE_DEVICES") != "":
+            prefs = bpy.context.preferences.addons["cycles"].preferences
+            order = {"auto": ["OPTIX", "CUDA", "HIP", "ONEAPI", "METAL"], "optix": ["OPTIX", "CUDA"], "cuda": ["CUDA"]}[want]
+            for t in order:
+                try:
+                    prefs.compute_device_type = t
+                    prefs.get_devices()
+                except Exception as e:
+                    pass  # type not compiled in (METAL on Linux ...)
+                    continue
+                gpus = [d.name for d in prefs.devices if d.type == t]
+                if gpus:
+                    self.ladder.append((t, gpus[0]))
+        elif want != "cpu":
+            self.notes.append("CUDA_VISIBLE_DEVICES is empty: CPU op")
+        if want != "cpu" and not self.ladder:
+            self.notes.append("no Cycles GPU device found")
+        self.ladder.append(("CPU", None))
+        self.apply()
+
+    @property
+    def label(self):
+        t, n = self.ladder[self.i]
+        return "%s:%s" % (t, n) if n else "CPU"
+
+    def apply(self):
+        t, _ = self.ladder[self.i]
+        sc = self.scene
+        if t == "CPU":
+            sc.cycles.device = "CPU"
+            sc.cycles.denoiser = "OPENIMAGEDENOISE"
+            return
+        prefs = bpy.context.preferences.addons["cycles"].preferences
+        prefs.compute_device_type = t
+        prefs.get_devices()
         for d in prefs.devices:
             d.use = d.type == t
-        scene.cycles.device = "GPU"
-        return "%s:%s" % (t, gpus[0].name), notes
-    return "CPU", notes + ["no Cycles GPU device found"]
+        sc.cycles.device = "GPU"
+
+    def call(self, fn):
+        while True:
+            try:
+                return fn()
+            except RuntimeError as e:
+                if self.i >= len(self.ladder) - 1:
+                    raise
+                self.notes.append("%s failed (%s): next device" % (self.label, str(e).strip().splitlines()[0][:110]))
+                self.i += 1
+                self.apply()
+
+
+def setup_cycles_device(scene, want="auto"):
+    """Back-compat: returns (CyclesDevice, notes)."""
+    d = CyclesDevice(scene, want)
+    return d, d.notes
+
+
+def glb_json(path):
+    """Parsed JSON chunk of a .glb (stdlib only)."""
+    import struct
+    with open(path, "rb") as f:
+        magic, ver, total = struct.unpack("<4sII", f.read(12))
+        if magic != b"glTF":
+            raise OpError("engine_error", "not a GLB: %s" % path)
+        n, typ = struct.unpack("<II", f.read(8))
+        return json.loads(f.read(n))
