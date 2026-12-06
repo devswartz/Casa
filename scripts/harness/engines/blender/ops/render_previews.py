@@ -466,7 +466,8 @@ def run(req, P):
                 warnings.append("uv_checker variant skipped: mesh has no UV map")
                 var_info["uv_checker"] = {"skipped": "no UVs"}
                 continue
-            img = bpy.data.images.new("hx_uvchk", 1024, 1024, generated_type="COLOR_GRID")
+            img = bpy.data.images.new("hx_uvchk", 1024, 1024)
+            img.generated_type = "COLOR_GRID"   # not a new() keyword in Blender 5.2
 
             def mk(nt, img=img):
                 n = nt.nodes.new("ShaderNodeTexImage")

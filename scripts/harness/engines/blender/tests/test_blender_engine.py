@@ -342,7 +342,7 @@ def test_retopo_target_tris_budget(tmp_path, dense_obj, method):
     _check_response(resp)
     assert resp["ok"], resp["error"]
     r = resp["metrics"]["retopo"]
-    assert r["method"] == method and r["tris_after"] <= 2000 * 1.25 and r["tris_after"] >= 2000 * 0.6
+    assert r["method"] == method and 2000 * 0.6 <= r["tris_after"] <= 2000      # a budget is a ceiling
     assert r["surface_error"]["max"] < 0.05
 
 
@@ -373,3 +373,16 @@ def test_export_gltf_packages_lods_and_collision(tmp_path, high_low, sphere_obj)
     assert "material" not in j["meshes"][nodes["UCX_crate_hull"]["mesh"]]["primitives"][0]
     lod_mats = [j["meshes"][nodes[n]["mesh"]]["primitives"][0]["material"] for n in ("crate_LOD0", "crate_LOD1")]
     assert lod_mats[0] == lod_mats[1]                                              # one shared PBR material
+
+
+@needs_blender
+def test_render_previews_uv_checker_on_a_uv_mesh(tmp_path, high_low):
+    high, low = high_low
+    u, _, _ = run_op(tmp_path, "uv_unwrap", {}, {"mesh": low}, name="uvc_unwrap")
+    assert u["ok"], u["error"]
+    resp, _, _ = run_op(tmp_path, "render_previews", {"views": ["iso"], "size": 128, "contact": False,
+                        "variants": ["uv_checker"], "renderer": "workbench"}, {"mesh": out_of(u, "mesh")["path"]},
+                        name="uvc")
+    _check_response(resp)
+    assert resp["ok"], resp["error"]
+    assert png_size(out_of(resp, "uv_checker_iso")["path"]) == (128, 128)

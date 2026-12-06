@@ -116,7 +116,22 @@ def run(req, P):
         obj = _instant_meshes(exe, src, P, work)
         _lib.delete_objects([src])
     else:
+        budget = int(P.get("target_tris") or 0)
+        keep = src.data.copy() if budget else None
         _quadriflow(src, P, req.get("seed"))
+        # QuadriFlow lands within ~10-15% of its target, either side. A triangle budget is a ceiling: re-run
+        # from the original with a corrected target (at most twice) until it fits.
+        for _ in range(2):
+            tris = _lib.stats([src])["tris"] if budget else 0
+            if not budget or tris <= budget:
+                break
+            P["target_faces"] = max(8, int(P["target_faces"] * budget / tris * 0.97))
+            old_me = src.data
+            src.data = keep.copy()
+            bpy.data.meshes.remove(old_me)
+            _quadriflow(src, P, req.get("seed"))
+        if budget and _lib.stats([src])["tris"] > budget:
+            warnings.append("QuadriFlow stayed above target_tris=%d after 2 corrections" % budget)
         obj = src
     obj.name = "mesh"
     if P["shrinkwrap"] and method != "decimate":

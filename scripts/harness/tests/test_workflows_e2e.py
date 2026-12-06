@@ -439,7 +439,7 @@ def test_game_asset_glb_with_textures_lods_and_collision(e2e):
 def test_game_character_rigged_glb(e2e):
     mj, _ = e2e.wait("mannequin")
     assert mj["state"] == "done", mj["error"]
-    man_glb = e2e.path(mj["id"], next(o["path"] for o in mj["outputs"] if o["name"] == "man.glb"))
+    man_glb = e2e.path(mj["id"], next(o["path"] for o in mj["outputs"] if o["path"].endswith("man.glb")))
     e2e.submit("game_character", "game.character", {"target_tris": 6000, "texture_px": 512, "bake_samples": 4},
                {"mesh": e2e.upload("man.glb", man_glb.read_bytes())})
     j, _ = e2e.wait("game_character", timeout=1800)
