@@ -874,7 +874,35 @@ Table format (Markdown in the report, JSON per row):
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | hunyuan3d21 shape | fp16 | vase.png | 50 steps, octree 384 | – | – | – | – | – tris, watertight? | pass/fail (min wall) | – | | `bench/…/contact.png` link |
 
-All figures are **to measure**. None are filled in from papers.
+All figures are **measured, never taken from papers**. The 3D rows are still to measure (WP5/WP8).
+
+**Preliminary image results (WP4, 2026-12-06, homepc, one GPU user, `tools/run_workflow.py` through the real adapter, ComfyUI 0.47.0 with `--disable-dynamic-vram --disable-smart-memory`).** Single runs, not the benchmark suite's cold/3×warm protocol. *Peak VRAM* is the device total from `nvidia-smi` (1 s samples, so short spikes can be missed) and includes the ~0.4 GB the desktop holds; where a leftover from a previous run inflated the baseline it says so. Wall seconds include loading models from disk, because ComfyUI moves models back to RAM after every job and the adapter ends with `/free`: roughly 30–60 s of each Klein/SDXL figure is loading, so warm reuse between steps (design §3.2) would cut it. Sample outputs (PNG, a teapot photo and derived maps) are on CT105 under `/home/agent/wp4-work/recv/out`; quality is judged by eye only here, no rubric scores yet.
+
+| Workflow | Model / variant | Settings | Wall s (run 1) | Wall s (run 2) | Peak VRAM GB* | Output | Notes |
+|---|---|---|---|---|---|---|---|
+| `image.generate.flux2klein` | Klein 4B bf16 | 1024², 4 steps, cfg 1 | 93.2 | 77.9 | 8.1 (run 2) | image | text→image; 2nd run reloads models (--disable-smart-memory); run 1 read 10.2 GB because 5.6 GB was already in use when it started |
+| `image.generate.sdxl` | SDXL base 1.0 | 1024², 30 steps dpmpp_2m karras | 85.0 | – | 10.2 | image | base VAE decodes in fp32: higher peak than RealVis |
+| `image.generate.sdxl` | RealVisXL V5.0 fp16 | 1024², 30 steps | 54.0 | – | 5.5 | image | model already on disk cache |
+| `image.edit.flux2klein` | Klein 4B | 1 ref, 1 MP, 4 steps | 74.9 | – | 8.5 | image | 'make the teapot blue': colour changed, scene kept |
+| `image.reference_views` | Klein 4B | 4 views, 0.6 MP, 4 steps | 136.3 | – | 8.2 | view_front, view_right, view_back, view_left, sheet | front/right/back/left + sheet; shape drifts between views (e.g. spout missing in front/back): best-effort |
+| `image.img2img.sdxl` | SDXL base | denoise 0.55, 1 MP, 30 steps | 56.1 | – | 5.5 | image |  |
+| `image.depth` | Depth Anything V2 Small | 1024 px | 7.2 | – | 0.6 | depth16, depth | 16-bit + 8-bit PNG, near = white |
+| `image.depth` | Marigold depth v1-1 fp16 | 768 px, 4 steps, 3 ensemble | 11.7 | – | 6.0 | depth16, depth | first run 73.9 s included the weight download (peak 6.2 GB); 2nd 27.2 s; 3rd 11.7 s (page-cached) |
+| `image.normal` | DSINE | 1024 px | 3.8 | – | n/a (8.7 GB were already in use) | normal | needs the timm package (added); non-commercial licence |
+| `image.normal` | Marigold normals v1-1 fp16 | 768 px, 4 steps, 3 ensemble | 26.5 | – | 6.0 (first run) | normal | first run 103.6 s incl. download (peak 6.2 GB), second 26.5 s |
+| `image.normal` | from height (Sobel) | 1024² | 3.9 | – | 0.4 | normal | CPU-light |
+| `image.heightmap` | DA2 Small → levels → normal | 1024 px | 4.0 | – | 0.7 | height16, height, normal | height16 + height + normal |
+| `image.controlnet.sdxl` | SDXL + Union promax, hint=depth | 1024², 30 steps | 55.9 | – | 7.9 | hint, image | 2 steps: hint 3.5 s + generate |
+| `image.controlnet.sdxl` | SDXL + Union promax, hint=canny | 1024², 30 steps | 51.2 | – | 7.9 | hint, image |  |
+| `image.inpaint` | SDXL inpainting 0.1 | crop 1024, 30 steps | 56.0 | – | 5.5 | image, crop | small edit area: flowers small inside the mask circle |
+| `image.inpaint` | Klein 4B | crop 1024, 4 steps | 78.3 | – | 8.5 | image, crop | fills the mask; edge slightly visible |
+| `image.segment` | Florence-2 large + SAM 2.1 large | 'teapot' | 44.0 | – | 2.1 | mask, overlay, boxes | mask, overlay, boxes JSON; box correct |
+| `image.upscale` | RealESRGAN x4plus | 1024² → 4096² | 14.4 | – | 4.5 | image |  |
+| `image.upscale` | Ultimate SD Upscale (SDXL, RealESRGAN) | 1024² → 1536², denoise 0.25 | 131.1 | – | 5.5 | image | tile 1024 |
+| `image.texture.tileable` | SDXL + SeamlessTile | 1024², 30 steps | 50.0 | – | 5.6 | albedo, height16, normal, roughness, ao, tiled_2x2, seam_check | albedo, height16, normal (wrapping), roughness, AO, 2x2 preview, seam check; derived maps are approximations |
+| `3d.texture.project (ComfyUI part)` | SDXL + Union depth ×4 | 4 views, 1024², 30 steps | 181.7 | – | 7.9 | tex_front, tex_right, tex_back, tex_left | views are independent samples |
+
+*Peak VRAM GB: device total (nvidia-smi), includes ~0.4 GB desktop baseline.
 
 ### 12.2 Licence table (verify each on its model page before install; "to verify" = not confirmed offline)
 
