@@ -1,0 +1,10 @@
+{"id": "print.fdm_0.4", "title": "FDM print, 0.4 mm nozzle", "pass_fail": true, "requires_known_units": true,
+ "thresholds": {"min_wall_mm": 1.2, "overhang_max_angle_deg": 45, "build_axis": "+Z", "max_overhang_pct": 15,
+                "min_feature_size_mm": 0.4, "max_size_mm": null, "wall_samples": 20000},
+ "checks": [
+  {"id": "watertight", "severity": "error"}, {"id": "manifold", "severity": "error"},
+  {"id": "normals_consistent", "severity": "error"}, {"id": "outward_oriented", "severity": "error"},
+  {"id": "no_self_intersections", "severity": "error"}, {"id": "no_degenerate_faces", "severity": "warning"},
+  {"id": "single_component", "severity": "warning"}, {"id": "min_wall", "severity": "error"},
+  {"id": "overhang", "severity": "warning"}, {"id": "fits_bed", "severity": "error"},
+  {"id": "min_size", "severity": "error"}]}

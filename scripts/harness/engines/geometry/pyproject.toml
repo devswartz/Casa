@@ -1,0 +1,27 @@
+[project]
+name = "harness-geometry"
+version = "0.1.0"
+description = "Casa image & 3D harness: geometry engine (CPU)"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "numpy",
+  "scipy",
+  "trimesh",
+  "rtree",
+  "networkx",
+  "pillow",
+  "lxml",
+  "cadquery",
+  "manifold3d",
+  "pymeshlab",
+  "coacd",
+  "lib3mf",
+  "embreex",
+  "jsonschema",
+  "pytest",
+]
+
+[project.optional-dependencies]
+# meshoptimizer ships an sdist only (no Windows wheels, homepc has no MSVC), so it is optional:
+# decimate falls back to pymeshlab quadric edge collapse when it is absent.
+meshopt = ["meshoptimizer"]

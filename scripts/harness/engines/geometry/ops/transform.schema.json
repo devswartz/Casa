@@ -1,0 +1,81 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": true,
+  "properties": {
+    "units": {
+      "enum": [
+        "mm",
+        "cm",
+        "m",
+        "in"
+      ],
+      "description": "Unit of the input file's coordinates. Omit to use the unit embedded in the file, else mm (assumed)."
+    },
+    "format": {
+      "enum": [
+        "ply",
+        "glb",
+        "stl",
+        "obj",
+        "3mf"
+      ],
+      "description": "Output mesh format (default glb when UVs exist, else ply)."
+    },
+    "name": {
+      "type": "string"
+    },
+    "matrix": {
+      "type": "array",
+      "minItems": 4,
+      "maxItems": 4
+    },
+    "mirror": {
+      "type": "string",
+      "pattern": "^[xyzXYZ]+$"
+    },
+    "scale": {
+      "oneOf": [
+        {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "number",
+            "exclusiveMinimum": 0
+          },
+          "minItems": 3,
+          "maxItems": 3
+        }
+      ]
+    },
+    "rotate_deg": {
+      "type": "array",
+      "items": {
+        "type": "number"
+      },
+      "minItems": 3,
+      "maxItems": 3
+    },
+    "translate": {
+      "type": "array",
+      "items": {
+        "type": "number"
+      },
+      "minItems": 3,
+      "maxItems": 3
+    },
+    "center": {
+      "enum": [
+        "none",
+        "bbox",
+        "origin"
+      ]
+    },
+    "ground": {
+      "type": "boolean"
+    }
+  }
+}
