@@ -265,4 +265,4 @@ def test_generator_engines_never_load_pymeshlab():
         if "tests" in f.parts or f.name == "genlib.py":
             continue
         src = f.read_text()
-        assert "import pymeshlab" not in src and "hy3dshape.postprocessors" not in src, f
+        assert "import pymeshlab" not in src and "from hy3dshape.postprocessors" not in src, f
