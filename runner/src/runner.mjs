@@ -24,6 +24,7 @@ import { overageOf, windowsOf } from './normalize.mjs';
 import { EXIT_UPDATED, UpdateRefused } from './update.mjs';
 import { sendWake } from './wake.mjs';
 import { comfyCall, generateImage, runWorkflow, imageStatus } from './comfy.mjs';
+import { harnessCall, HARNESS_TOOLS } from './harness.mjs';
 import { AutoResume, CONTINUE_TEXT, SWITCH_TEXT } from './autoresume.mjs';
 import { saveToLibrary, libraryList, libraryGet, libraryDelete, libraryShare, libraryRevoke } from './library-save.mjs';
 
@@ -48,6 +49,11 @@ import { saveToLibrary, libraryList, libraryGet, libraryDelete, libraryShare, li
  * for a sleeping machine casa cannot reach (src/wake.mjs).
  * `comfy1`: op `comfy {method, path, json?}` calls the ComfyUI on this machine
  * at 127.0.0.1:8188 for casa's image generator (src/comfy.mjs, allowed routes only).
+ * `harness1`: op `harness {method, path, json?, body_b64?, timeout_ms?}` calls
+ * harnessd on this machine at 127.0.0.1:8189 with its local token
+ * (CASA_HARNESS_TOKEN_FILE) for casa's image & 3D harness (src/harness.mjs,
+ * allow-listed calls only, 8 MB chunks). Always listed: with no daemon every
+ * call answers the plain reason.
  *
  * `projects1` (only when the runner knows its config file's path): op
  * `add_project {name, path}` adds a project live, written to the config file
@@ -66,7 +72,7 @@ import { saveToLibrary, libraryList, libraryGet, libraryDelete, libraryShare, li
  * itself after the reset (src/autoresume.mjs); its stream carries
  * `autoresume` events, and op `autoresume_cancel {sid}` turns it off.
  */
-export const RUNNER_FEATURES = Object.freeze(['team1', 'handoff1', 'accounts1', 'retire1', 'update1', 'wake1', 'projects1', 'browse1', 'resume1', 'mkdir1', 'comfy1']);
+export const RUNNER_FEATURES = Object.freeze(['team1', 'handoff1', 'accounts1', 'retire1', 'update1', 'wake1', 'projects1', 'browse1', 'resume1', 'mkdir1', 'comfy1', 'harness1']);
 
 /** A team node in one of these is finished or put away: an auto-resume never wakes it. */
 export const NO_RESUME_STATES = Object.freeze(['stopped', 'rotated', 'rotating', 'done', 'failed', 'blocked']);
@@ -235,6 +241,9 @@ export class Runner {
           download: (g) => libraryGet({ ...this.o.casaHttp, sid: node.sid, cwd: node.cwd, args: g, signal }) })
         : null),
       imageOps: this.o.imageOps ?? (this.o.casaHttp ? Object.fromEntries(Object.entries({ run: runWorkflow, status: imageStatus })
+        .map(([k, fn]) => [k, (node, args, signal) => fn({ ...this.o.casaHttp, sid: node.sid, cwd: node.cwd, args, signal })])) : null),
+      // harness_*: casa relays to harnessd on its harness machine (docs/image-3d-harness.md §10.3).
+      harnessOps: this.o.harnessOps ?? (this.o.casaHttp ? Object.fromEntries(Object.entries(HARNESS_TOOLS)
         .map(([k, fn]) => [k, (node, args, signal) => fn({ ...this.o.casaHttp, sid: node.sid, cwd: node.cwd, args, signal })])) : null),
       wakeDebounceMs: this.o.wakeDebounceMs,
       gateSettleMs: this.o.gateSettleMs,
@@ -942,6 +951,7 @@ export class Runner {
       case 'self_update': return await this.selfUpdate(a);
       case 'wake': return await (this.o.wake ?? sendWake)({ mac: a.mac, broadcast: a.broadcast, ip: a.ip });
       case 'comfy': return await (this.o.comfy ?? comfyCall)({ method: a.method, path: a.path, json: a.json, upload: a.upload });
+      case 'harness': return await (this.o.harness ?? harnessCall)({ method: a.method, path: a.path, json: a.json, body_b64: a.body_b64, timeout_ms: a.timeout_ms });
       default: throw new Error(`unknown op ${op}`);
     }
   }

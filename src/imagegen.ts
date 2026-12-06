@@ -15,6 +15,15 @@
  * waiting. Jobs live in memory; a casa restart loses them, and an unknown id
  * says so. Nothing is ever queued silently: an asleep machine is an immediate
  * 503 with the reason unless the caller asked to wake it.
+ *
+ * GPU lease (docs/image-3d-harness.md §3.3): before POST /prompt a job takes
+ * a renewable lease `imagegen:<job id>` from the harness daemon (`deps.lease`,
+ * src/harness.ts). While the harness holds the GPU the job stays `queued`
+ * with `waiting_for` naming the holder, within its usual timeout. If the
+ * harness cannot be asked (daemon down or not installed, old runner) the job
+ * goes ahead exactly as before and `gpu_lease` and the log say so: a dead
+ * daemon has no running engines, and ComfyUI's own queue serialises ComfyUI
+ * jobs. The lease is renewed while the job runs and released after /free.
  */
 import { randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
@@ -30,6 +39,9 @@ export const GONE_GRACE_MS = 90_000;
 export const MAX_ACTIVE = 8;
 export const KEEP_MS = 24 * 3600_000;
 export const KEEP_MAX = 200;
+export const LEASE_TTL_S = 120;
+/** Renew the lease this often while ComfyUI works (well inside its TTL). */
+export const LEASE_RENEW_MS = 20_000;
 const ACTIVE = new Set(['waking', 'starting', 'uploading', 'queued', 'running', 'saving']);
 
 export type JobState = 'waking' | 'starting' | 'uploading' | 'queued' | 'running' | 'saving' | 'done' | 'failed';
@@ -52,6 +64,10 @@ export interface Job {
   outputs: Output[];
   /** The first saved output (generate: the image). */
   item_id: string | null; rev: number | null; link: string | null;
+  /** While queued behind the harness: "waiting for harness job hj_…/step shape". */
+  waiting_for: string | null;
+  /** "held", or "not used: <reason>" when the harness could not be asked (§3.3); null before the job reaches the GPU. */
+  gpu_lease: string | null;
 }
 /** An input image for a workflow: given as bytes, or read from the Library. */
 export interface InputFile { name: string; data: Buffer }
@@ -81,8 +97,16 @@ export interface ImageHub {
   machine?(runner: string): string | null;
 }
 
+/** The harness's GPU lease (src/harness.ts Harness.lease); each call answers null when the harness cannot be asked. */
+export interface GpuLease {
+  acquire(holder: string, ttl_s: number): Promise<{ granted: boolean; position?: number | null; holder_ahead?: string | null } | null>;
+  renew(holder: string, ttl_s: number): Promise<unknown>;
+  release(holder: string): Promise<void>;
+}
+
 export interface ImagegenDeps {
   hub: ImageHub; library: Library; publicBase: string;
+  lease?: GpuLease;
   runner?: string; workflow?: Workflow;
   now?: () => number; sleep?: (ms: number) => Promise<void>; pollMs?: number;
   wakeWaitMs?: number; timeoutMs?: number; goneGraceMs?: number;
@@ -236,11 +260,14 @@ export class ImageGen {
     const job: Job = {
       id: randomBytes(8).toString('hex'), kind, state: online ? 'starting' : 'waking', error: null, runner: this.runner, owner: who.owner,
       project, title, note, saved_by: who.saved_by, save: body.save !== false, params: p, prompt_id: null, position: null,
-      created_at: this.now(), finished_at: null, outputs: [], item_id: null, rev: null, link: null,
+      created_at: this.now(), finished_at: null, outputs: [], item_id: null, rev: null, link: null, waiting_for: null, gpu_lease: null,
     };
     this.jobs.set(job.id, job);
     this.pending.set(job.id, pend);
-    void this.run(job).catch((e) => this.fail(job, `casa: ${String((e as Error)?.message ?? e).slice(0, 300)}`)).finally(() => this.pending.delete(job.id));
+    void this.run(job).catch((e) => this.fail(job, `casa: ${String((e as Error)?.message ?? e).slice(0, 300)}`)).finally(() => {
+      this.pending.delete(job.id);
+      if (job.gpu_lease === 'held') void this.d.lease!.release(`imagegen:${job.id}`).catch(() => {});
+    });
     return job;
   }
 
@@ -345,6 +372,7 @@ export class ImageGen {
       }
       pend.inputs = [];
     }
+    if (!(await this.takeLease(job))) return;
     const r = await this.comfy<{ status: number; json: any }>('POST', '/prompt', { prompt: graph, client_id: `casa-${job.id}` });
     if (r.status !== 200 || !r.json?.prompt_id) {
       const ne = r.json?.node_errors && Object.entries(r.json.node_errors as Record<string, any>).flatMap(([id, n]) => (n.errors ?? []).map((x: any) => `node ${id} ${n.class_type}: ${x.message} ${x.details ?? ''}`.trim()));
@@ -353,9 +381,13 @@ export class ImageGen {
     job.prompt_id = String(r.json.prompt_id);
     job.state = 'queued';
     const deadline = job.created_at + (this.d.timeoutMs ?? JOB_TIMEOUT_MS);
-    let goneSince: number | null = null; let missing = 0;
+    let goneSince: number | null = null; let missing = 0; let renewed = this.now();
     for (;;) {
       await this.sleep(this.d.pollMs ?? 2000);
+      if (job.gpu_lease === 'held' && this.now() - renewed >= LEASE_RENEW_MS) {
+        renewed = this.now();
+        void this.d.lease!.renew(`imagegen:${job.id}`, LEASE_TTL_S).catch(() => {});
+      }
       if (this.now() > deadline) return this.fail(job, `not finished within ${Math.round((this.d.timeoutMs ?? JOB_TIMEOUT_MS) / 60_000)} min (ComfyUI may still be working on it on ${this.label()})`);
       let h: { status: number; json: any };
       try { h = await this.comfy('GET', `/history/${job.prompt_id}`); goneSince = null; } catch (e) {
@@ -383,6 +415,36 @@ export class ImageGen {
       }
       if (!st.completed && st.status_str !== 'success') continue;
       return this.finish(job, entry.outputs ?? {}, pend.saveNodes);
+    }
+  }
+
+  /**
+   * The harness's GPU lease (§3.3). Waits, visibly queued, while the harness
+   * holds the GPU; goes ahead (recorded) when the harness cannot be asked.
+   * false = the job failed (timed out waiting).
+   */
+  private async takeLease(job: Job): Promise<boolean> {
+    const lease = this.d.lease;
+    if (!lease) return true;
+    const holder = `imagegen:${job.id}`;
+    const deadline = job.created_at + (this.d.timeoutMs ?? JOB_TIMEOUT_MS);
+    for (;;) {
+      const v = await lease.acquire(holder, LEASE_TTL_S).catch(() => null);
+      if (!v) {
+        job.gpu_lease = 'not used: the harness on this machine could not be asked (see the casa log); going ahead as before';
+        job.waiting_for = null;
+        this.d.log?.(`imagegen: job ${job.id} goes ahead without the harness GPU lease`);
+        return true;
+      }
+      if (v.granted) { job.gpu_lease = 'held'; job.waiting_for = null; return true; }
+      const ahead = v.holder_ahead ? (/^job /.test(v.holder_ahead) ? `harness ${v.holder_ahead}` : v.holder_ahead) : 'the harness';
+      job.state = 'queued'; job.position = v.position ?? null; job.waiting_for = `waiting for ${ahead}`;
+      if (this.now() > deadline) {
+        await lease.release(holder).catch(() => {});
+        this.fail(job, `not started within ${Math.round((this.d.timeoutMs ?? JOB_TIMEOUT_MS) / 60_000)} min: the GPU stayed with ${ahead}; nothing was sent to ComfyUI`);
+        return false;
+      }
+      await this.sleep(Math.max(this.d.pollMs ?? 3000, 1));
     }
   }
 
