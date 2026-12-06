@@ -170,6 +170,26 @@ export function mountViewer(host, o) {
   return { destroy() {} };
 }
 
+/** Calls `fn` on a quick second tap/click (<= 300 ms, within 30 px) of a single pointer; also on native dblclick.
+    A drag, a second finger or a long press is not a tap. Returns the tap handler's state for tests. */
+export function attachDoubleTap(el, fn, { window: win = 300, slop = 30, now = () => Date.now() } = {}) {
+  let down = null; let lastTap = null; let multi = false; let fired = 0;
+  const fire = () => { fired = now(); fn(); };
+  el.addEventListener('pointerdown', (e) => {
+    if (e.isPrimary === false) { multi = true; down = null; lastTap = null; return; }
+    multi = false; down = { x: e.clientX, y: e.clientY, t: now() };
+  });
+  el.addEventListener('pointerup', (e) => {
+    if (multi || !down || e.isPrimary === false) { if (e.isPrimary !== false) multi = false; down = null; return; }
+    const d = down; down = null;
+    if (Math.hypot(e.clientX - d.x, e.clientY - d.y) > 10 || now() - d.t > 400) { lastTap = null; return; }
+    if (lastTap && now() - lastTap.t <= win && Math.hypot(e.clientX - lastTap.x, e.clientY - lastTap.y) <= slop) { lastTap = null; fire(); return; }
+    lastTap = { x: e.clientX, y: e.clientY, t: now() };
+  });
+  el.addEventListener('pointercancel', () => { down = null; lastTap = null; });
+  el.addEventListener('dblclick', () => { if (now() - fired > 500) fire(); });
+}
+
 /** A drawing you can drag and pinch. One finger pans, two zoom, double tap resets. */
 function panZoom(host, src, fail) {
   host.innerHTML = `<div class="libpz"><img src="${esc(src)}" alt="" draggable="false"><span class="libhint">Pinch to zoom · double-tap to reset</span></div>`;
@@ -191,7 +211,8 @@ function panZoom(host, src, fail) {
   const up = (e) => { pts.delete(e.pointerId); last = pts.size ? state() : null; };
   box.addEventListener('pointerup', up); box.addEventListener('pointercancel', up);
   box.addEventListener('wheel', (e) => { e.preventDefault(); const [cx, cy] = local(e); zoomAt(cx, cy, Math.exp(-e.deltaY / 300)); }, { passive: false });
-  box.addEventListener('dblclick', () => { s = 1; x = 0; y = 0; apply(); });
+  // Double-tap resets. iOS web views do not reliably fire dblclick, so detect it from pointer events.
+  attachDoubleTap(box, () => { s = 1; x = 0; y = 0; apply(); });
   return { destroy() {} };
 }
 
@@ -202,7 +223,7 @@ function model(host, o, fail) {
   host.innerHTML = `<div class="lib3d">${o.thumb ? `<img class="libposter" src="${esc(o.thumb)}" alt="">` : ''}<p class="libnote" data-st>Loading the 3D viewer…</p></div>`;
   const st = (t) => { const p = host.querySelector('[data-st]'); if (p) p.textContent = t; };
   (async () => {
-    const T = await import('./vendor/three-viewer.js?v=62');
+    const T = await import('./vendor/three-viewer.js?v=63');
     if (!alive) return;
     const url = o.view === 'cad' ? o.viewUrl : o.file;
     st(o.view === 'model' && o.size ? `Loading the model (${fmtSize(o.size)})…` : 'Loading the model…');
@@ -259,6 +280,7 @@ function model(host, o, fail) {
     const size = () => { const w = wrap.clientWidth || 320; const h = wrap.clientHeight || 320; renderer.setSize(w, h, false); camera.aspect = w / h; camera.updateProjectionMatrix(); render(); };
     const ro = new ResizeObserver(size); ro.observe(wrap);
     bar.querySelector('[data-home]').addEventListener('click', () => { home(); render(); });
+    attachDoubleTap(canvas, () => { home(); render(); });
     size(); home(); render();
     cleanup = () => { ro.disconnect(); controls.dispose(); renderer.dispose(); renderer.forceContextLoss?.(); };
   })().catch((e) => { if (alive) fail(`The 3D view could not be shown: ${e?.message || e}.`); });

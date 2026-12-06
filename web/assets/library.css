@@ -184,3 +184,6 @@ body.libshare .libview>.libposter{opacity:1}
 .libproj .libcap s+s{margin-top:1px}
 .libpdfpage{display:block;position:relative;aspect-ratio:3/4;max-height:70vh;margin:0 auto;background:#fff}
 .libpdfpage .libposter{padding:0;object-fit:contain;object-position:50% 0}
+.libdanger .libconfirm{color:var(--text,inherit)}
+.libdanger .libbtn{text-decoration:none;opacity:1;padding:6px 12px;margin:4px 6px 0 0}
+.libdanger .libbtn.danger{color:#fff;background:var(--warn)}

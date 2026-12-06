@@ -778,3 +778,50 @@ test('More: the Library entry is wired in app.js behind /me.library, and #librar
   assert.match(app, /UNDER_MORE = new Set\(\[[^\]]*'library'/);
   assert.match(app, /panel === 'library'\) LIBRARY\.show/);
 });
+
+test('delete the LAST item of a project: the project is gone from the list, files and thumbs are cleaned; a new save recreates it', async () => {
+  const { f, up, lib } = await app();
+  const a = (await up({ filename: 'a.pdf', project: 'Casa', title: 'Only' }, '%PDF-1 only')).json();
+  const keep = (await up({ filename: 'k.pdf', project: 'Other', title: 'Keep' }, '%PDF-1 keep')).json();
+  const names = () => UI.projectsOf(lib.list()).map((p) => p.name);
+  assert.deepEqual(names().sort(), ['Casa', 'Other']);
+  const r = await f.inject({ method: 'DELETE', url: `/api/v1/library/${a.item.id}` });
+  assert.equal(r.statusCode, 200);
+  assert.deepEqual(r.json(), { deleted: 'item' });
+  const list = (await f.inject('/api/v1/library')).json();
+  assert.deepEqual(UI.projectsOf(list.items).map((p) => p.name), ['Other'], 'the empty project is not listed');
+  assert.ok(!JSON.stringify(list).includes('"Casa"'), 'no persisted project record');
+  assert.equal(lib.db.prepare("SELECT COUNT(*) AS n FROM items WHERE project = 'Casa'").get().n, 0);
+  assert.equal(lib.db.prepare('SELECT COUNT(*) AS n FROM derived WHERE sha256 = ?').get(a.rev.sha256).n, 0);
+  assert.equal(existsSync(lib.blobPath(a.rev.sha256)), false, 'blob removed');
+  assert.equal((await f.inject(`/api/v1/library/${a.item.id}`)).statusCode, 404);
+  assert.equal((await f.inject({ method: 'DELETE', url: `/api/v1/library/${a.item.id}` })).statusCode, 404, 'a second delete is a visible 404');
+  const again = (await up({ filename: 'b.pdf', project: 'Casa', title: 'New' }, '%PDF-1 new')).json();
+  assert.ok(again.created);
+  assert.deepEqual(UI.projectsOf((await f.inject('/api/v1/library')).json().items).map((p) => p.name).sort(), ['Casa', 'Other']);
+  assert.ok(keep.item.id);
+});
+
+test('delete UI: no window.confirm (CasaHub suppresses it); inline confirm and a visible failure', () => {
+  const v = readFileSync(new URL('../web/assets/library-view.js', import.meta.url), 'utf8');
+  assert.ok(!/\bconfirm\(/.test(v), 'window.confirm returns false in the iOS web view, so Delete silently did nothing');
+  assert.match(v, /data-delgo/);
+  assert.match(v, /Could not delete: /);
+  assert.match(v, /left \? projectHref\(proj\)\.slice\(1\) : 'library'/, 'the last item returns to the projects grid');
+});
+
+test('double-tap: pointer events, 300 ms window, small movement; a drag or a slow second tap is not one', () => {
+  const fl = {}; let t = 0; let n = 0;
+  const el = { addEventListener: (k, fn) => { fl[k] = fn; } };
+  UI.attachDoubleTap(el, () => { n++; }, { now: () => t });
+  const tap = (x = 10, y = 10, id = {}) => { fl.pointerdown({ clientX: x, clientY: y, ...id }); t += 40; fl.pointerup({ clientX: x, clientY: y, ...id }); };
+  tap(); t += 150; tap(14, 12); assert.equal(n, 1, 'two quick taps');
+  t += 1000; tap(); t += 450; tap(); assert.equal(n, 1, 'too slow');
+  t += 1000; tap(); t += 100; tap(200, 200); assert.equal(n, 1, 'far apart');
+  t += 1000; fl.pointerdown({ clientX: 0, clientY: 0 }); t += 50; fl.pointerup({ clientX: 80, clientY: 0 }); t += 100; tap(); assert.equal(n, 1, 'a drag first is not a tap');
+  t += 1000; tap(); t += 100; tap(); assert.equal(n, 2);
+  t += 100; fl.dblclick(); assert.equal(n, 2, 'the dblclick that follows is not a second reset');
+  t += 2000; fl.dblclick(); assert.equal(n, 3, 'a mouse dblclick alone resets');
+  const v = readFileSync(new URL('../web/assets/library-viewer.js', import.meta.url), 'utf8');
+  assert.match(v, /attachDoubleTap\(canvas,/, 'the 3D view resets on double-tap too');
+});

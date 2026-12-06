@@ -356,3 +356,21 @@ list helpers, shared), `library-share.js` (share page), `library.css`,
 `web/assets/vendor/three-viewer.js`, `scripts/casa-save`,
 `test/library.test.mjs`, `test/library-agent.test.mjs`, `test/library-agent-manage.test.mjs`,
 `test/dxf-svg.test.mjs`, `tools/library-render/` (screenshots and sample files).
+
+## Deleting in the web UI, projects, and double-tap
+
+- **Delete asks in the page, not with `window.confirm()`.** CasaHub's web view
+  suppresses `confirm()` (it returns false with no dialog), so the old Delete
+  button did nothing at all. Delete now swaps the row for "Delete “T”? [Delete]
+  [Cancel]". A failed request (network, 404, 5xx) shows "Could not delete: <why>"
+  in that row and as a toast; never silent.
+- **Projects are derived from items** (`projectsOf` over `GET /api/v1/library`);
+  there is no project table, so a project with no items simply is not listed.
+  Deleting a project's last item removes its tile and returns to the projects
+  grid (`#library`), and the item's blob, derived files and thumbnails go with
+  it. Saving into that project name later makes the tile again.
+- **Double-tap resets the view**, in the drawing viewer (back to fit) and the
+  3D viewer (same as "Reset view"): `attachDoubleTap` in `library-viewer.js`
+  uses pointer events (two taps within 300 ms and 30 px; a drag, long press or
+  second finger is not a tap) because iOS web views do not reliably fire
+  `dblclick`; a mouse `dblclick` works too, without double-firing.

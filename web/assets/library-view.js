@@ -13,7 +13,7 @@
 import {
   EXPIRY, ago, chipsHtml, chipsUseful, esc, fetchAsFile, filterItems, fmtDate, fmtSize, inCasaHub, itemGridHtml, mountViewer,
   projectGridHtml, projectHref, projectsOf, shareState, skeletonHtml, thumbHtml, typeIcon, wireThumbs, TYPE_LABEL,
-} from './library-viewer.js?v=62';
+} from './library-viewer.js?v=63';
 
 /** { id, rev } for an item, { project } for a project page, all null for the landing page; null if not a Library route. */
 export function parseLibraryRoute(route) {
@@ -219,15 +219,33 @@ export function createLibrary({ host, api, apiJson, go }) {
         const r = await api(`/api/v1/library/${S.item.id}/reconvert?rev=${S.rev.id}`, { method: 'POST' }).catch(() => ({ ok: false }));
         if (!r.ok) toast('Retry failed'); S.item = null; reload(); return;
       }
-      const delRev = t.closest('[data-delrev]'); const delItem = t.closest('[data-delitem]');
-      if (delRev || delItem) {
-        const what = S.item.revs.length === 1 ? `“${S.item.title}”` : delItem ? `“${S.item.title}” and all ${S.item.revs.length} versions` : `version ${S.rev.n} of “${S.item.title}”`;
-        if (!confirm(`Delete ${what}? Open links to it stop working.`)) return;
-        const r = await api(`/api/v1/library/${S.item.id}${delRev ? `?rev=${S.rev.id}` : ''}`, { method: 'DELETE' }).catch(() => ({ ok: false, status: 'network' }));
-        if (!r.ok) { toast(`Could not delete: ${r.status}`); return; }
-        const j = await r.json(); const id = S.item.id; const proj = S.item.project; S.data = null; S.item = null;
+      // No window.confirm(): CasaHub's web view suppresses it (returns false), so Delete did nothing. Ask in the page.
+      const delAsk = t.closest('[data-delrev], [data-delitem]');
+      const danger = root.querySelector('.libdanger');
+      if (delAsk && S.item && danger) {
+        const rev = !!delAsk.closest('[data-delrev]') || delAsk.hasAttribute('data-delrev');
+        const what = S.item.revs.length === 1 ? `“${S.item.title}”` : !rev ? `“${S.item.title}” and all ${S.item.revs.length} versions` : `version ${S.rev.n} of “${S.item.title}”`;
+        danger.dataset.html = danger.innerHTML;
+        danger.innerHTML = `<span class="libconfirm" role="alert">Delete ${esc(what)}? Open links to it stop working. <button type="button" class="libbtn danger" data-delgo="${rev ? 'rev' : 'item'}">Delete</button> <button type="button" class="libbtn" data-delno>Cancel</button></span>`;
+        return;
+      }
+      if (t.closest('[data-delno]')) { if (danger?.dataset.html) danger.innerHTML = danger.dataset.html; return; }
+      const go1 = t.closest('[data-delgo]');
+      if (go1 && S.item) {
+        const delRev = go1.dataset.delgo === 'rev';
+        const fail = (why) => { if (danger) danger.innerHTML = `<span class="liberr" role="alert">Could not delete: ${esc(why)} <button type="button" class="libbtn" data-delno>Back</button></span>`; toast(`Could not delete: ${why}`); };
+        go1.disabled = true; go1.textContent = 'Deleting…';
+        let r;
+        try { r = await api(`/api/v1/library/${S.item.id}${delRev ? `?rev=${S.rev.id}` : ''}`, { method: 'DELETE' }); } catch (e) { fail(`no connection (${e?.message || e})`); return; }
+        if (!r.ok) { const j = await r.json().catch(() => ({})); fail(j.reason || j.message || `the server answered ${r.status}`); return; }
+        const j = await r.json().catch(() => ({ deleted: delRev ? 'revision' : 'item' })); const id = S.item.id; const proj = S.item.project; S.data = null; S.item = null;
         toast(j.deleted === 'revision' ? 'Version deleted' : 'Deleted');
-        if (j.deleted === 'revision' && location.hash === `#library/${id}`) reload(); else go(j.deleted === 'revision' ? `library/${id}` : projectHref(proj).slice(1));
+        if (j.deleted === 'revision') { if (location.hash === `#library/${id}`) reload(); else go(`library/${id}`); return; }
+        // Back to the project, or to the projects grid when that was its last item (projects exist only while they hold items).
+        let left = true;
+        try { const d = await apiJson('/api/v1/library'); S.data = d; S.err = null; left = projectsOf(d.items).some((x) => x.name.toLowerCase() === proj.toLowerCase()); } catch { /* the list page reports its own failure */ }
+        const dest = left ? projectHref(proj).slice(1) : 'library';
+        if (location.hash === `#${dest}`) reload(); else go(dest);
       }
     });
     root.addEventListener('input', (ev) => {
