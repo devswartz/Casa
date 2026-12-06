@@ -126,11 +126,10 @@ def st_path(ckpt):
 def load_pipeline(pipe_cls, st, cfg_path, device, dtype, ctx=None):
     """Hunyuan3D pipeline from a single safetensors file whose keys are "<part>.<param>" (part = model, vae,
     conditioner), the layout upstream's from_single_file reads. Modules are built in ``dtype`` on ``device`` and
-    every tensor is copied in place from the memory-mapped file. Strictness as upstream: model and conditioner
+    every tensor is read and copied in place one at a time (StReader). Strictness as upstream: model and conditioner
     strict, vae non-strict (2.x VAEs may omit the encoder)."""
     import torch
     import yaml
-    from safetensors import safe_open
     from hy3dshape.utils import instantiate_from_config
     with open(cfg_path, "r", encoding="utf-8") as f:
         cfg = yaml.safe_load(f)
@@ -144,22 +143,22 @@ def load_pipeline(pipe_cls, st, cfg_path, device, dtype, ctx=None):
         torch.set_default_dtype(prev_dtype)
     if ctx is not None:
         ctx.mark("modules built")
-    with safe_open(st, framework="pt", device="cpu") as f:
-        keys = list(f.keys())
-        for name, mod in parts.items():
-            want = mod.state_dict()
-            have = {k[len(name) + 1:]: k for k in keys if k.startswith(name + ".")}
-            if name == "conditioner" and not have:
-                continue
-            missing = [k for k in want if k not in have]
-            unexpected = [k for k in have if k not in want]
-            if name != "vae" and (missing or unexpected):
-                raise genlib.OpError("engine_error", "%s weights in %s do not fit the config: missing %s, unexpected %s"
-                                     % (name, st, missing[:5], unexpected[:5]))
-            with torch.no_grad():
-                for k, t in want.items():
-                    if k in have:
-                        t.copy_(f.get_tensor(have[k]))
+    reader = StReader(st)
+    keys = list(reader.index)
+    for name, mod in parts.items():
+        want = mod.state_dict()
+        have = {k[len(name) + 1:]: k for k in keys if k.startswith(name + ".")}
+        if name == "conditioner" and not have:
+            continue
+        missing = [k for k in want if k not in have]
+        unexpected = [k for k in have if k not in want]
+        if name != "vae" and (missing or unexpected):
+            raise genlib.OpError("engine_error", "%s weights in %s do not fit the config: missing %s, unexpected %s"
+                                 % (name, st, missing[:5], unexpected[:5]))
+        with torch.no_grad():
+            for k, t in want.items():
+                if k in have:
+                    t.copy_(reader.tensor(have[k]))
     if ctx is not None:
         ctx.mark("weights copied")
     return pipe_cls(vae=parts["vae"], model=parts["model"], scheduler=instantiate_from_config(cfg["scheduler"]),
@@ -177,3 +176,34 @@ def convert_ckpt(ckpt, st=None):
     save_file(flat, st + ".part", metadata={"format": "pt", "source": os.path.basename(ckpt)})
     os.replace(st + ".part", st)
     return st
+
+
+class StReader:
+    """Minimal safetensors reader: one tensor at a time through ordinary reads. safetensors' own loaders map the
+    file copy-on-write, which Windows charges to commit in full (a 7 GB file -> 7 GB of the job's 20 GB cap)."""
+    DTYPES = {"F16": "float16", "BF16": "bfloat16", "F32": "float32", "F64": "float64", "I64": "int64",
+              "I32": "int32", "I16": "int16", "I8": "int8", "U8": "uint8", "BOOL": "bool"}
+
+    def __init__(self, path):
+        import json
+        import struct
+        self.path = path
+        with open(path, "rb") as f:
+            n = struct.unpack("<Q", f.read(8))[0]
+            head = json.loads(f.read(n))
+        head.pop("__metadata__", None)
+        self.base = 8 + n
+        self.index = head
+
+    def tensor(self, key):
+        import torch
+        e = self.index[key]
+        a, b = e["data_offsets"]
+        buf = bytearray(b - a)
+        with open(self.path, "rb") as f:
+            f.seek(self.base + a)
+            f.readinto(buf)
+        dt = getattr(torch, self.DTYPES[e["dtype"]])
+        if not buf:
+            return torch.empty(e["shape"], dtype=dt)
+        return torch.frombuffer(buf, dtype=dt).reshape(e["shape"])
