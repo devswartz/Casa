@@ -1,0 +1,15 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "method": {"enum": ["auto", "quadriflow", "instant_meshes"], "default": "auto", "description": "auto = Instant Meshes when its binary is installed, else QuadriFlow"},
+    "target_faces": {"type": "integer", "minimum": 8, "maximum": 2000000, "default": 5000},
+    "preserve_sharp": {"type": "boolean", "default": false},
+    "preserve_boundary": {"type": "boolean", "default": false},
+    "smooth_normals": {"type": "boolean", "default": true},
+    "shrinkwrap": {"type": "boolean", "default": true},
+    "triangulate": {"type": "boolean", "default": false},
+    "instant_meshes_path": {"type": "string", "default": ""},
+    "blend": {"type": "boolean", "default": false}
+  }
+}

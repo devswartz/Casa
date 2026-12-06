@@ -1,0 +1,199 @@
+{
+  "schema": "harness.engine/1",
+  "id": "blender",
+  "title": "Blender 5.2 LTS (headless: previews, UV, bake, retopo, rig, glTF, scripts)",
+  "version": "5.2.1",
+  "source": {
+    "url": "https://download.blender.org/release/Blender5.2/blender-5.2.1-windows-x64.zip",
+    "sha256": "0e631dad7d0cad6d5d18abdd2e2550f6c0213215334eda00ddbd3d22b96ecb2c"
+  },
+  "runtime": {
+    "kind": "blender",
+    "path": "C:\\harness\\engines\\blender\\blender-5.2.1-windows-x64"
+  },
+  "entry": {
+    "argv": [
+      "{blender}",
+      "-b",
+      "--factory-startup",
+      "--python-exit-code",
+      "1",
+      "--python",
+      "{repo}\\scripts\\harness\\engines\\blender\\adapter.py",
+      "--",
+      "{request}"
+    ]
+  },
+  "ops": {
+    "render_previews": {
+      "gpu": true,
+      "timeout_s": 1200,
+      "inputs": {
+        "mesh": "mesh"
+      },
+      "outputs": {
+        "front": "image/png",
+        "back": "image/png",
+        "left": "image/png",
+        "right": "image/png",
+        "top": "image/png",
+        "iso": "image/png",
+        "contact": "image/png",
+        "cameras": "data/json"
+      },
+      "vram_mb": {
+        "typical": 1500,
+        "peak": 3500
+      },
+      "params_schema": "ops/render_previews.schema.json",
+      "deterministic": false
+    },
+    "uv_unwrap": {
+      "gpu": false,
+      "timeout_s": 600,
+      "inputs": {
+        "mesh": "mesh"
+      },
+      "outputs": {
+        "mesh": "mesh/glb"
+      },
+      "params_schema": "ops/uv_unwrap.schema.json",
+      "deterministic": false
+    },
+    "bake": {
+      "gpu": true,
+      "timeout_s": 1800,
+      "inputs": {
+        "high": "mesh[]",
+        "low": "mesh"
+      },
+      "outputs": {
+        "normal": "texture",
+        "ao": "texture",
+        "curvature": "texture",
+        "base_color": "texture",
+        "orm": "texture",
+        "mesh": "mesh/glb"
+      },
+      "vram_mb": {
+        "typical": 2000,
+        "peak": 5000
+      },
+      "params_schema": "ops/bake.schema.json",
+      "deterministic": false
+    },
+    "retopo": {
+      "gpu": false,
+      "timeout_s": 1800,
+      "inputs": {
+        "mesh": "mesh"
+      },
+      "outputs": {
+        "mesh": "mesh/glb"
+      },
+      "params_schema": "ops/retopo.schema.json",
+      "deterministic": false
+    },
+    "remesh_voxel": {
+      "gpu": false,
+      "timeout_s": 900,
+      "inputs": {
+        "mesh": "mesh"
+      },
+      "outputs": {
+        "mesh": "mesh/glb"
+      },
+      "params_schema": "ops/remesh_voxel.schema.json",
+      "deterministic": false
+    },
+    "sculpt_ops": {
+      "gpu": false,
+      "timeout_s": 900,
+      "inputs": {
+        "mesh": "mesh"
+      },
+      "outputs": {
+        "mesh": "mesh/glb"
+      },
+      "params_schema": "ops/sculpt_ops.schema.json",
+      "deterministic": false
+    },
+    "assemble": {
+      "gpu": false,
+      "timeout_s": 900,
+      "inputs": {
+        "parts": "mesh[]"
+      },
+      "outputs": {
+        "mesh": "mesh/glb",
+        "blend": "blend"
+      },
+      "params_schema": "ops/assemble.schema.json",
+      "deterministic": false
+    },
+    "rig": {
+      "gpu": false,
+      "timeout_s": 1200,
+      "inputs": {
+        "mesh": "mesh",
+        "template": "mesh"
+      },
+      "outputs": {
+        "mesh": "mesh/glb",
+        "blend": "blend"
+      },
+      "params_schema": "ops/rig.schema.json",
+      "deterministic": false
+    },
+    "export_gltf": {
+      "gpu": false,
+      "timeout_s": 600,
+      "inputs": {
+        "mesh": "mesh",
+        "base_color": "texture",
+        "normal": "texture",
+        "orm": "texture",
+        "emissive": "texture"
+      },
+      "outputs": {
+        "mesh": "mesh/glb"
+      },
+      "params_schema": "ops/export_gltf.schema.json",
+      "deterministic": false
+    },
+    "script": {
+      "gpu": true,
+      "timeout_s": 600,
+      "inputs": {},
+      "outputs": {},
+      "vram_mb": {
+        "typical": 1500,
+        "peak": 6000
+      },
+      "deterministic": false
+    },
+    "health": {
+      "gpu": false,
+      "timeout_s": 120,
+      "inputs": {},
+      "outputs": {
+        "health": "data/json"
+      },
+      "deterministic": false
+    }
+  },
+  "models": [],
+  "licence": "gpl-3.0",
+  "limits": [
+    "Cycles GPU needs an NVIDIA card; the adapter steps OptiX -> CUDA -> CPU on a device error and reports it",
+    "Eevee needs a working GL context: render_previews probes it in a child process and falls back to Cycles, then Workbench",
+    "retopo: QuadriFlow needs a manifold, mostly closed mesh; Instant Meshes is used only if its binary is in engines\\blender\\tools",
+    "rig: humanoid metarig fit assumes a T-pose, upright (+Z), roughly human proportions",
+    "no unit conversion: numbers pass through; glTF is metres and Y-up on export (y_up param)",
+    "mesh inputs: glb/gltf/obj/stl/ply/fbx/blend"
+  ],
+  "health": {
+    "op": "health",
+    "timeout_s": 120
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "voxel_size": {"type": "number", "minimum": 0, "default": 0, "description": "scene units; 0 = use voxel_size_rel"},
+    "voxel_size_rel": {"type": "number", "minimum": 0.0005, "maximum": 0.5, "default": 0.01, "description": "fraction of bbox diagonal"},
+    "adaptivity": {"type": "number", "minimum": 0, "maximum": 1, "default": 0},
+    "fix_poles": {"type": "boolean", "default": false},
+    "preserve_volume": {"type": "boolean", "default": true},
+    "smooth_shading": {"type": "boolean", "default": true},
+    "max_voxels": {"type": "integer", "minimum": 1000, "default": 150000000},
+    "blend": {"type": "boolean", "default": false}
+  }
+}
