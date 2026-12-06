@@ -58,7 +58,10 @@ def main():
     env["UV_PROJECT_ENVIRONMENT"] = venv
     env.pop("VIRTUAL_ENV", None)
     # The step's HOME/USERPROFILE point at the job's scratch dir; uv only needs its cache and Pythons.
-    argv = [uv, "sync", "--frozen", "--python", "3.12", "--project", src]
+    # --compile-bytecode: without .pyc files the first import of cadquery/OCP/vtk compiles thousands
+    # of modules (and Defender scans each new file); on homepc that pushed the first health op past
+    # its 120 s timeout. Compile once here, under the install job's own timeout.
+    argv = [uv, "sync", "--frozen", "--compile-bytecode", "--python", "3.12", "--project", src]
     t0 = time.monotonic()
     hx.progress(0.05, "uv sync --frozen (geometry venv)")
     with open(log_path, "w", encoding="utf-8") as log:
@@ -75,13 +78,26 @@ def main():
     python = os.path.join(venv, "Scripts", "python.exe") if WIN else os.path.join(venv, "bin", "python")
     if not os.path.isfile(python):
         hx.fail("engine_error", "uv sync finished but %s is missing" % python)
+    hx.progress(0.85, "warming imports")
+    # First import of the native libraries (DLL loads, AV scan) also happens here, timed and logged,
+    # so the health op that follows measures a warm engine.
+    t1 = time.monotonic()
+    warm = subprocess.run([python, "-I", "-c", "import trimesh, manifold3d, pymeshlab, coacd, lib3mf, cadquery"],
+                          cwd=out, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                          creationflags=0x08000000 if WIN else 0)
+    warm_s = round(time.monotonic() - t1, 1)
+    with open(log_path, "a", encoding="utf-8") as log:
+        log.write("warm import: exit %d after %.1f s\n%s" % (warm.returncode, warm_s, warm.stderr[-2000:]))
+    if warm.returncode != 0:
+        hx.fail("engine_error", "venv built but the libraries do not import (exit %d): %s" % (
+            warm.returncode, warm.stderr[-1500:]))
     hx.progress(0.9, "venv ready")
     info = {"engine": "geometry", "version": json.load(open(os.path.join(src, "engine.json"), encoding="utf-8"))["version"],
             "python": python, "lock_sha256": sha256(os.path.join(src, "uv.lock")), "extras": [],
-            "installed_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "sync_s": round(time.monotonic() - t0, 1)}
+            "installed_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "sync_s": round(t1 - t0, 1), "warm_import_s": warm_s}
     with open(os.path.join(install_dir, "installed.json"), "w", encoding="utf-8") as f:
         json.dump(info, f, indent=1)
-    hx.write_response(outputs=[{"name": "log", "path": log_path, "kind": "text"}], metrics={"sync_s": info["sync_s"]},
+    hx.write_response(outputs=[{"name": "log", "path": log_path, "kind": "text"}], metrics={"sync_s": info["sync_s"], "warm_import_s": warm_s},
                       versions=hx.versions([]))
 
 

@@ -5,7 +5,7 @@ import json
 import os
 import time
 
-from conftest import assert_valid
+from conftest import pid_alive, assert_valid
 
 
 def test_health_and_simple_job(harness):
@@ -210,15 +210,7 @@ def test_timeout_kills_tree_and_keeps_partial(harness):
 
 def _assert_dead(pid):
     for _ in range(50):
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return
-        # a zombie reaped by init is fine too
-        try:
-            if open("/proc/%d/stat" % pid).read().split()[2] == "Z":
-                return
-        except OSError:
+        if not pid_alive(pid):
             return
         time.sleep(0.1)
     raise AssertionError("grandchild %d survived" % pid)

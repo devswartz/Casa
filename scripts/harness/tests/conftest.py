@@ -1,7 +1,9 @@
 """Fixtures for the WP1 daemon tests: a real harnessd on 127.0.0.1:<ephemeral>
 with a temp root, the fake engine, and injected NVML / ComfyUI doubles."""
+import ctypes
 import http.client
 import json
+import os
 import sys
 import threading
 import time
@@ -19,6 +21,29 @@ _schemas = {p.name: json.loads(p.read_text(encoding="utf-8")) for p in SCHEMAS.g
 REGISTRY = Registry().with_resources(
     [(s["$id"], Resource.from_contents(s)) for s in _schemas.values()]
     + [(n, Resource.from_contents(s)) for n, s in _schemas.items()])
+
+
+def pid_alive(pid):
+    """True while process `pid` runs. Windows: os.kill(pid, 0) would TerminateProcess it, so ask
+    OpenProcess + WaitForSingleObject. Linux: signal 0, and a zombie counts as dead."""
+    if os.name == "nt":
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.restype = ctypes.c_void_p
+        h = k32.OpenProcess(0x00100000 | 0x1000, False, int(pid))   # SYNCHRONIZE | QUERY_LIMITED_INFORMATION
+        if not h:
+            return False
+        try:
+            return k32.WaitForSingleObject(ctypes.c_void_p(h), 0) == 0x102   # WAIT_TIMEOUT: still running
+        finally:
+            k32.CloseHandle(ctypes.c_void_p(h))
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    try:
+        return open("/proc/%d/stat" % pid).read().split()[2] != "Z"
+    except OSError:
+        return False
 
 
 def schema_validator(name):
