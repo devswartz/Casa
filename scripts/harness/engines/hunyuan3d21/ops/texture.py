@@ -56,6 +56,7 @@ def run(req, params, ctx, src):
     mesh_in = req["inputs"].get("mesh")
     if not mesh_in or not os.path.isfile(mesh_in):
         raise genlib.OpError("bad_input", "input mesh missing: %s" % mesh_in)
+    ctx.mark("start")
     rgba, _ = prep.prepared_image(req, params, ctx)
 
     # 1 CPU: mesh prep
@@ -91,6 +92,7 @@ def run(req, params, ctx, src):
     normal_maps = vp.render_normal_multiview(s_elevs, s_azims, use_abs_coor=True)
     position_maps = vp.render_position_multiview(s_elevs, s_azims)
     ctx.metrics["views"] = len(s_elevs)
+    ctx.mark("views rendered")
 
     ref = rgba.resize((512, 512))
     white = Image.new("RGB", ref.size, (255, 255, 255))
@@ -112,6 +114,7 @@ def run(req, params, ctx, src):
         dino_states = dino(ref_in)
     del dino
     genlib.free_cuda()
+    ctx.mark("dino done")
     ctx.model_files += [paint_dir, dino_dir]
 
     # 4 GPU: multiview PBR diffusion
@@ -129,6 +132,7 @@ def run(req, params, ctx, src):
         pipe.enable_sequential_cpu_offload()
     else:
         pipe.to("cuda")
+    ctx.mark("paint model loaded")
     ctx.phase("run")
     n = len(normal_maps)
     ctl = [m.resize((res, res)) for m in normal_maps + position_maps]
@@ -147,6 +151,7 @@ def run(req, params, ctx, src):
                    images_normal=[ctl[:n]], images_position=[ctl[n:]], dino_hidden_states=dino_states,
                    generator=gen, sync_condition=None).images
     albedo, mr = out[:n], out[n:]
+    ctx.mark("multiview done")
     del pipe, dino_states
     genlib.free_cuda()
     if params["save_views"]:
@@ -181,6 +186,7 @@ def run(req, params, ctx, src):
     # 6 GPU: bake + inpaint
     ctx.phase("bake")
     ctx.progress(0.80, "baking %d views into a %d px atlas" % (n, bake_size))
+    ctx.mark("before bake")
     tex, mask = vp.bake_from_multiview(albedo, s_elevs, s_azims, s_weights)
     tex_mr, mask_mr = vp.bake_from_multiview(mr, s_elevs, s_azims, s_weights)
     mask_np = (mask.squeeze(-1).cpu().numpy() * 255).astype(np.uint8)
@@ -204,6 +210,7 @@ def run(req, params, ctx, src):
     mr_img.save(mr_p)
     glb = ctx.out("mesh.glb")
     write_pbr_glb(glb, vtx_pos, pos_idx, vtx_uv, uv_idx, alb_img, mr_img)
+    ctx.mark("written")
     meta = genlib.mesh_meta(glb)
     meta.update(input_tris=in_tris, texture_px=size, views=n, seed=seed)
     ctx.metrics["mesh"] = meta
