@@ -103,7 +103,8 @@ coacd, lib3mf and cadquery, then writes `installed.json`. The daemon then runs t
 | Geometry pytest on Windows | **36 passed, 1 skipped** (meshopt) warm, 133 s. The cold first run had 1 failure (the cadquery test, slow cold start) that passed on re-run and in the warm full run. Linux: 36 passed, 1 skipped (40 passed, 1 skipped after the WP6 merge) |
 | lib3mf | `lib3mf 2.5.0` loads; 3MF export works (zip with `3D/3dmodel.model`, `unit="millimeter"`) |
 | Blender install (WP6 hook) | 177 s (download from the mirror + sha256 + unpack 148 s, health 23 s), Blender 5.2.1 LTS, health ok. Its stderr carries a harmless rigify add-on traceback (`script_path_user()` is None under `--factory-startup`) |
-| pymeshlab vs Application Control | Windows Application Control blocks pymeshlab's `io_gltf.dll` on homepc (found by WP5). No geometry op asks pymeshlab to read or write glTF: repair, validate and decimate pass meshes in memory, and `pymeshlab_tex` decimate goes through a temporary OBJ (io_base). trimesh does all mesh file I/O. Nothing in either workflow run hit the block. **Known homepc limit: never route glTF through pymeshlab.** The policy was not changed |
+| pymeshlab vs Application Control | Smart App Control is **On** (enforce, `VerifiedAndReputablePolicyState=1`) and blocks unsigned PyMeshLab plugin DLLs by reputation, per file. Measured 2026-12-06 (Code Integrity log, events 3033/3077, last 30 days): **every block was in other engines' copies of pymeshlab 2023.12.post3**: `hunyuan3d21\venv` (`io_gltf`, `filter_create`, `filter_cubization`, `filter_quality` 21 times each 11:49-13:13, plus `filter_select` and `filter_measure` once at first evaluation) and `candidates\triposg\venv` (the same four, twice). Each stock `import pymeshlab` retries all of them, which is where Devon's popups came from. The **geometry venv's pymeshlab 2025.7.post1 had no block event**, and the one-shot probe loaded all 58 of its plugins (status `ok`). Reputation is per file and can change, so the geometry engine no longer depends on it (below). The policy was not changed |
+| Geometry degrade path (branch `casa/25ef7481-geometry-engine-degrade`) | Checked in a scratch clone (`C:\harness\tmp\geomtest`) with the existing geometry venv, daemon untouched: `tests/fallback_smoke.py --probe` gave pymeshlab `ok` and 7/7 ops on PyMeshLab; `--record blocked` gave **7/7 ops through the fallbacks** (repair `trimesh+manifold3d` fixed, decimate `fast_simplification`, UV decimate/lods `fast_simplification_uv`, validate `trimesh+scipy` with the same 172 self-intersecting faces as PyMeshLab, collision proxy `fast_simplification`, health listing the degraded ops). `fast_simplification` 0.2.0's win_amd64 wheel loads under Smart App Control. No Code Integrity event during the probe or the runs. The venv predates the lock change, so fast_simplification came from a scratch `--target` dir; **after merge, re-install geometry** (`harnessctl install engine geometry`: lock changed -> `needs_install`), which also writes the probe record |
 
 Daemon pipeline jobs (timings from each job's manifest; run = process time, total includes queueing):
 
@@ -158,6 +159,14 @@ end-to-end workflow tests make it take about 9 minutes instead of 30 s). Windows
 1 skipped, after 152/5 on the first try.
 
 ## 7. Open issues
+
+- **PyMeshLab under Smart App Control**: geometry probes once at install (§6.1.1 of the design doc) and
+  never loads a plugin the probe did not prove loadable; blocked ops run on fallbacks and capabilities mark
+  them `degraded` ("PyMeshLab plugins blocked by Windows App Control on this PC"). `hunyuan3d21` and
+  `candidates/triposg` still run the stock `import pymeshlab` and trigger the blocks (and Devon's popups)
+  on every import: they need the same treatment (geometry's `ops/_backends.py::load_selective`, or not
+  importing pymeshlab). To re-probe geometry without a reinstall: a job step `geometry` / `health` with
+  params `{"probe_backends": true}` (one round of possible notifications).
 
 - **Move to `C:\casa-runner`** once the harness reaches main (re-run the installer without `-Repo`, §2), then
   delete `C:\harness\src` and `C:\harness\tmp\upd.ps1`. Until then, updates arrive only as bundles from CT105
