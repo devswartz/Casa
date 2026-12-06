@@ -1,0 +1,26 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "views": {"type": "array", "items": {"enum": ["front", "back", "left", "right", "top", "iso"]}, "default": ["front", "back", "left", "right", "top", "iso"]},
+    "size": {"type": "integer", "minimum": 64, "maximum": 4096, "default": 768},
+    "iso_perspective": {"type": "boolean", "default": true},
+    "shading": {"enum": ["textured", "clay"], "default": "textured"},
+    "quality": {"enum": ["preview", "final"], "default": "preview"},
+    "renderer": {"enum": ["auto", "eevee", "cycles", "workbench"], "default": "auto"},
+    "cycles_device": {"enum": ["auto", "optix", "cuda", "cpu"], "default": "auto"},
+    "samples": {"type": "integer", "minimum": 0, "maximum": 4096, "default": 0},
+    "wire": {"type": "boolean", "default": false},
+    "contact": {"type": "boolean", "default": true},
+    "contact_tile": {"type": "integer", "minimum": 32, "maximum": 1024, "default": 256},
+    "turntable_frames": {"type": "integer", "minimum": 4, "maximum": 36, "default": 12},
+    "turntable_elevation": {"type": "number", "minimum": -80, "maximum": 80, "default": 20},
+    "turntable_mp4": {"type": "boolean", "default": false},
+    "keep_frames": {"type": "boolean", "default": false},
+    "variants": {"type": "array", "items": {"enum": ["thickness", "uv_checker"]}, "default": []},
+    "variant_views": {"type": "array", "items": {"enum": ["front", "back", "left", "right", "top", "iso"]}, "default": ["iso"]},
+    "thickness_range": {"type": "number", "minimum": 0, "default": 0},
+    "thickness_threshold": {"type": "number", "minimum": 0, "default": 0},
+    "thickness_max_verts": {"type": "integer", "minimum": 1000, "default": 400000}
+  }
+}
