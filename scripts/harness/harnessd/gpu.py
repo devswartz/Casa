@@ -101,7 +101,7 @@ _PROC_RE = re.compile(r"^\|\s+\d+\s+\S+\s+\S+\s+(\d+)\s+(C\+G|C|G)\s+(.+?)\s+(\S
 
 
 def gpu_processes():
-    """Top GPU processes from `nvidia-smi` (compute and graphics); [] if unavailable."""
+    """GPU processes from `nvidia-smi`, compute users first; [] if unavailable."""
     try:
         out = subprocess.run(["nvidia-smi"], capture_output=True, text=True, timeout=10,
                              creationflags=0x08000000 if util.IS_WINDOWS else 0).stdout
@@ -113,6 +113,10 @@ def gpu_processes():
         if m:
             name = re.split(r"[\\/]", m.group(3))[-1]
             procs.append({"pid": int(m.group(1)), "type": m.group(2), "name": name, "mem": m.group(4)})
+    # WDDM reports no per-process memory ("N/A"), and nvidia-smi lists every desktop app as a
+    # graphics (G) client in pid order: put compute users (C, C+G: ComfyUI, games, torch) first so the
+    # names in a gpu_busy_devon reason are the likely culprits, not the first three windows.
+    procs.sort(key=lambda p: p["type"] == "G")
     return procs
 
 

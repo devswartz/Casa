@@ -1,0 +1,56 @@
+{
+ "$schema": "https://json-schema.org/draft/2020-12/schema",
+ "type": "object",
+ "additionalProperties": false,
+ "properties": {
+  "texture_resolution": {
+   "enum": [
+    512,
+    1024,
+    2048
+   ],
+   "default": 1024
+  },
+  "remesh": {
+   "enum": [
+    "none",
+    "triangle",
+    "quad"
+   ],
+   "default": "none"
+  },
+  "vertex_count": {
+   "type": "integer",
+   "minimum": -1,
+   "default": -1
+  },
+  "foreground_ratio": {
+   "type": "number",
+   "minimum": 0.5,
+   "maximum": 1.0,
+   "default": 0.8666666666666667
+  },
+  "seed": {
+   "type": [
+    "integer",
+    "null"
+   ],
+   "default": null
+  },
+  "remove_background": {
+   "type": "boolean",
+   "default": true
+  },
+  "rembg_model": {
+   "enum": [
+    "birefnet-general",
+    "u2net"
+   ],
+   "default": "birefnet-general"
+  },
+  "low_vram": {
+   "type": "boolean",
+   "default": false
+  }
+ }
+}

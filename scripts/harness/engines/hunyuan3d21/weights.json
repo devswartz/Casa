@@ -1,0 +1,282 @@
+{
+ "$comment": "Install manifest for hunyuan3d21 (read by install.py; same file shape as models.json entries, plus git_sha1 for small non-LFS files). URLs pin the HF revision. sha256 null = recorded on first install (trust on first use); see installed.json.",
+ "schema": "harness.models/1",
+ "models": [
+  {
+   "id": "hunyuan3d21.dit",
+   "engine": "hunyuan3d21",
+   "licence": "tencent-hunyuan3d-2.1-community",
+   "gated": false,
+   "licence_url": "https://huggingface.co/tencent/Hunyuan3D-2.1/blob/main/LICENSE",
+   "commercial": "yes within the Tencent Hunyuan 3D 2.1 Community Licence: not licensed in the EU, UK or South Korea; >1M MAU needs a Tencent licence; outputs may not train other models",
+   "vram_mb": 10000,
+   "notes": "shape DiT (3.3B, fp16)",
+   "files": [
+    {
+     "file": "hunyuan3d21/LICENSE",
+     "url": "https://huggingface.co/tencent/Hunyuan3D-2.1/resolve/0b94677654c57bb9a6b6845cd7b704ccf551d327/LICENSE",
+     "sha256": null,
+     "size": 17915,
+     "git_sha1": "d875bf81e661c42846be26b83417ea31bfc4d3a7"
+    },
+    {
+     "file": "hunyuan3d21/Notice.txt",
+     "url": "https://huggingface.co/tencent/Hunyuan3D-2.1/resolve/0b94677654c57bb9a6b6845cd7b704ccf551d327/Notice.txt",
+     "sha256": null,
+     "size": 16644,
+     "git_sha1": "bd3dea50102cdd5628a7a803c5d0c68a522a29ff"
+    },
+    {
+     "file": "hunyuan3d21/hunyuan3d-dit-v2-1/config.yaml",
+     "url": "https://huggingface.co/tencent/Hunyuan3D-2.1/resolve/0b94677654c57bb9a6b6845cd7b704ccf551d327/hunyuan3d-dit-v2-1/config.yaml",
+     "sha256": null,
+     "size": 2078,
+     "git_sha1": "695b7d5c6ba96a7f1f849430da23b21c682d8116"
+    },
+    {
+     "file": "hunyuan3d21/hunyuan3d-dit-v2-1/model.fp16.ckpt",
+     "url": "https://huggingface.co/tencent/Hunyuan3D-2.1/resolve/0b94677654c57bb9a6b6845cd7b704ccf551d327/hunyuan3d-dit-v2-1/model.fp16.ckpt",
+     "sha256": "6b519fc7242f78e9b5f47ea4d55668fe3d944a2d27332f4ca68d29a6ff603f5e",
+     "size": 7366389768
+    }
+   ]
+  },
+  {
+   "id": "hunyuan3d21.vae",
+   "engine": "hunyuan3d21",
+   "licence": "tencent-hunyuan3d-2.1-community",
+   "gated": false,
+   "files": [
+    {
+     "file": "hunyuan3d21/hunyuan3d-vae-v2-1/config.yaml",
+     "url": "https://huggingface.co/tencent/Hunyuan3D-2.1/resolve/0b94677654c57bb9a6b6845cd7b704ccf551d327/hunyuan3d-vae-v2-1/config.yaml",
+     "sha256": null,
+     "size": 409,
+     "git_sha1": "2421cf01f208851258a045d3d85ac4a01f93b6ed"
+    },
+    {
+     "file": "hunyuan3d21/hunyuan3d-vae-v2-1/model.fp16.ckpt",
+     "url": "https://huggingface.co/tencent/Hunyuan3D-2.1/resolve/0b94677654c57bb9a6b6845cd7b704ccf551d327/hunyuan3d-vae-v2-1/model.fp16.ckpt",
+     "sha256": "5cbe97f25e6e7abd4bccc80ab07524ec0c86d24118486a9ba49bb5dfb070288a",
+     "size": 655648152
+    }
+   ]
+  },
+  {
+   "id": "hunyuan3d21.paint",
+   "engine": "hunyuan3d21",
+   "licence": "tencent-hunyuan3d-2.1-community",
+   "gated": false,
+   "notes": "PBR multiview paint (SD2.1-based UNet2.5D, fp16)",
+   "files": [
+    {
+     "file": "hunyuan3d21/hunyuan3d-paintpbr-v2-1/README.md",
+     "url": "https://huggingface.co/tencent/Hunyuan3D-2.1/resolve/0b94677654c57bb9a6b6845cd7b704ccf551d327/hunyuan3d-paintpbr-v2-1/README.md",
+     "sha256": null,
+     "size": 1801,
+     "git_sha1": "ced35bb9c31a78fa7e619523e194df55c566ef1d"
+    },
+    {
+     "file": "hunyuan3d21/hunyuan3d-paintpbr-v2-1/feature_extractor/preprocessor_config.json",
+     "url": "https://huggingface.co/tencent/Hunyuan3D-2.1/resolve/0b94677654c57bb9a6b6845cd7b704ccf551d327/hunyuan3d-paintpbr-v2-1/feature_extractor/preprocessor_config.json",
+     "sha256": null,
+     "size": 342,
+     "git_sha1": "5294955ff7801083f720b34b55d0f1f51313c5c5"
+    },
+    {
+     "file": "hunyuan3d21/hunyuan3d-paintpbr-v2-1/image_encoder/config.json",
+     "url": "https://huggingface.co/tencent/Hunyuan3D-2.1/resolve/0b94677654c57bb9a6b6845cd7b704ccf551d327/hunyuan3d-paintpbr-v2-1/image_encoder/config.json",
+     "sha256": null,
+     "size": 554,
+     "git_sha1": "6153857c58f01c747d472126a36318a03c76ee19"
+    },
+    {
+     "file": "hunyuan3d21/hunyuan3d-paintpbr-v2-1/image_encoder/model.safetensors",
+     "url": "https://huggingface.co/tencent/Hunyuan3D-2.1/resolve/0b94677654c57bb9a6b6845cd7b704ccf551d327/hunyuan3d-paintpbr-v2-1/image_encoder/model.safetensors",
+     "sha256": "ae616c24393dd1854372b0639e5541666f7521cbe219669255e865cb7f89466a",
+     "size": 1264217240
+    },
+    {
+     "file": "hunyuan3d21/hunyuan3d-paintpbr-v2-1/model_index.json",
+     "url": "https://huggingface.co/tencent/Hunyuan3D-2.1/resolve/0b94677654c57bb9a6b6845cd7b704ccf551d327/hunyuan3d-paintpbr-v2-1/model_index.json",
+     "sha256": null,
+     "size": 617,
+     "git_sha1": "22173e8300baa3e99943c7e8c3dfbb9cd1fb2606"
+    },
+    {
+     "file": "hunyuan3d21/hunyuan3d-paintpbr-v2-1/scheduler/scheduler_config.json",
+     "url": "https://huggingface.co/tencent/Hunyuan3D-2.1/resolve/0b94677654c57bb9a6b6845cd7b704ccf551d327/hunyuan3d-paintpbr-v2-1/scheduler/scheduler_config.json",
+     "sha256": null,
+     "size": 387,
+     "git_sha1": "e2cca4b978fc3b95f8431fec292c2c289d8e1515"
+    },
+    {
+     "file": "hunyuan3d21/hunyuan3d-paintpbr-v2-1/text_encoder/config.json",
+     "url": "https://huggingface.co/tencent/Hunyuan3D-2.1/resolve/0b94677654c57bb9a6b6845cd7b704ccf551d327/hunyuan3d-paintpbr-v2-1/text_encoder/config.json",
+     "sha256": null,
+     "size": 613,
+     "git_sha1": "f9ac7c0b3b341525cd1b65e1a715128fee97b25c"
+    },
+    {
+     "file": "hunyuan3d21/hunyuan3d-paintpbr-v2-1/text_encoder/pytorch_model.bin",
+     "url": "https://huggingface.co/tencent/Hunyuan3D-2.1/resolve/0b94677654c57bb9a6b6845cd7b704ccf551d327/hunyuan3d-paintpbr-v2-1/text_encoder/pytorch_model.bin",
+     "sha256": "c3e254d7b61353497ea0be2c4013df4ea8f739ee88cffa0ba58cd085459ed565",
+     "size": 1361671895
+    },
+    {
+     "file": "hunyuan3d21/hunyuan3d-paintpbr-v2-1/tokenizer/merges.txt",
+     "url": "https://huggingface.co/tencent/Hunyuan3D-2.1/resolve/0b94677654c57bb9a6b6845cd7b704ccf551d327/hunyuan3d-paintpbr-v2-1/tokenizer/merges.txt",
+     "sha256": null,
+     "size": 524619,
+     "git_sha1": "76e821f1b6f0a9709293c3b6b51ed90980b3166b"
+    },
+    {
+     "file": "hunyuan3d21/hunyuan3d-paintpbr-v2-1/tokenizer/special_tokens_map.json",
+     "url": "https://huggingface.co/tencent/Hunyuan3D-2.1/resolve/0b94677654c57bb9a6b6845cd7b704ccf551d327/hunyuan3d-paintpbr-v2-1/tokenizer/special_tokens_map.json",
+     "sha256": null,
+     "size": 460,
+     "git_sha1": "ae0c5be6f35217e51c4c000fd325d8de0294e99c"
+    },
+    {
+     "file": "hunyuan3d21/hunyuan3d-paintpbr-v2-1/tokenizer/tokenizer_config.json",
+     "url": "https://huggingface.co/tencent/Hunyuan3D-2.1/resolve/0b94677654c57bb9a6b6845cd7b704ccf551d327/hunyuan3d-paintpbr-v2-1/tokenizer/tokenizer_config.json",
+     "sha256": null,
+     "size": 807,
+     "git_sha1": "65d055d1103982d6ba7cf1c5c876a9413077daf5"
+    },
+    {
+     "file": "hunyuan3d21/hunyuan3d-paintpbr-v2-1/tokenizer/vocab.json",
+     "url": "https://huggingface.co/tencent/Hunyuan3D-2.1/resolve/0b94677654c57bb9a6b6845cd7b704ccf551d327/hunyuan3d-paintpbr-v2-1/tokenizer/vocab.json",
+     "sha256": null,
+     "size": 1059962,
+     "git_sha1": "469be27c5c010538f845f518c4f5e8574c78f7c8"
+    },
+    {
+     "file": "hunyuan3d21/hunyuan3d-paintpbr-v2-1/unet/attn_processor.py",
+     "url": "https://huggingface.co/tencent/Hunyuan3D-2.1/resolve/0b94677654c57bb9a6b6845cd7b704ccf551d327/hunyuan3d-paintpbr-v2-1/unet/attn_processor.py",
+     "sha256": null,
+     "size": 35104,
+     "git_sha1": "37ebde0f6f30230351f757e050e3b86fd8a06402"
+    },
+    {
+     "file": "hunyuan3d21/hunyuan3d-paintpbr-v2-1/unet/config.json",
+     "url": "https://huggingface.co/tencent/Hunyuan3D-2.1/resolve/0b94677654c57bb9a6b6845cd7b704ccf551d327/hunyuan3d-paintpbr-v2-1/unet/config.json",
+     "sha256": null,
+     "size": 911,
+     "git_sha1": "0fa07f924dabbf7517dc62af845cd31573bc09e3"
+    },
+    {
+     "file": "hunyuan3d21/hunyuan3d-paintpbr-v2-1/unet/diffusion_pytorch_model.bin",
+     "url": "https://huggingface.co/tencent/Hunyuan3D-2.1/resolve/0b94677654c57bb9a6b6845cd7b704ccf551d327/hunyuan3d-paintpbr-v2-1/unet/diffusion_pytorch_model.bin",
+     "sha256": "675a1b5cd0098b2002637c443946529c03c5cd54427f40245263350feb3dd5b8",
+     "size": 3925293863
+    },
+    {
+     "file": "hunyuan3d21/hunyuan3d-paintpbr-v2-1/unet/model.py",
+     "url": "https://huggingface.co/tencent/Hunyuan3D-2.1/resolve/0b94677654c57bb9a6b6845cd7b704ccf551d327/hunyuan3d-paintpbr-v2-1/unet/model.py",
+     "sha256": null,
+     "size": 25514,
+     "git_sha1": "f98ca7e73a5fdc59d6fc1afb0b2f1f6eb75be169"
+    },
+    {
+     "file": "hunyuan3d21/hunyuan3d-paintpbr-v2-1/unet/modules.py",
+     "url": "https://huggingface.co/tencent/Hunyuan3D-2.1/resolve/0b94677654c57bb9a6b6845cd7b704ccf551d327/hunyuan3d-paintpbr-v2-1/unet/modules.py",
+     "sha256": null,
+     "size": 45181,
+     "git_sha1": "55f0404a452ecd9d7bc20d84303c151c67d8bf8f"
+    },
+    {
+     "file": "hunyuan3d21/hunyuan3d-paintpbr-v2-1/vae/config.json",
+     "url": "https://huggingface.co/tencent/Hunyuan3D-2.1/resolve/0b94677654c57bb9a6b6845cd7b704ccf551d327/hunyuan3d-paintpbr-v2-1/vae/config.json",
+     "sha256": null,
+     "size": 553,
+     "git_sha1": "9421ac5a7caf02657fa559cffe7c73a47572cd64"
+    },
+    {
+     "file": "hunyuan3d21/hunyuan3d-paintpbr-v2-1/vae/diffusion_pytorch_model.bin",
+     "url": "https://huggingface.co/tencent/Hunyuan3D-2.1/resolve/0b94677654c57bb9a6b6845cd7b704ccf551d327/hunyuan3d-paintpbr-v2-1/vae/diffusion_pytorch_model.bin",
+     "sha256": "1b4889b6b1d4ce7ae320a02dedaeff1780ad77d415ea0d744b476155c6377ddc",
+     "size": 334707217
+    }
+   ]
+  },
+  {
+   "id": "hunyuan3d21.dinov2_giant",
+   "engine": "hunyuan3d21",
+   "licence": "apache-2.0",
+   "gated": false,
+   "commercial": "yes",
+   "notes": "facebook/dinov2-giant, reference-image features for paint",
+   "files": [
+    {
+     "file": "hunyuan3d21/dinov2-giant/config.json",
+     "url": "https://huggingface.co/facebook/dinov2-giant/resolve/611a9d42f2335e0f921f1e313ad3c1b7178d206d/config.json",
+     "sha256": null,
+     "size": 548,
+     "git_sha1": "5f6d78927e4738cc844e868a5150753239927ef7"
+    },
+    {
+     "file": "hunyuan3d21/dinov2-giant/model.safetensors",
+     "url": "https://huggingface.co/facebook/dinov2-giant/resolve/611a9d42f2335e0f921f1e313ad3c1b7178d206d/model.safetensors",
+     "sha256": "917d3c470db999d32a312f8542149be91c7cbac61ee8fb4b67ae3d82b79ce21f",
+     "size": 4546005432
+    },
+    {
+     "file": "hunyuan3d21/dinov2-giant/preprocessor_config.json",
+     "url": "https://huggingface.co/facebook/dinov2-giant/resolve/611a9d42f2335e0f921f1e313ad3c1b7178d206d/preprocessor_config.json",
+     "sha256": null,
+     "size": 436,
+     "git_sha1": "ff5b47c2edcd1d3556d63c01a65d93b58b9efce1"
+    }
+   ]
+  },
+  {
+   "id": "hunyuan3d21.realesrgan_x4plus",
+   "engine": "hunyuan3d21",
+   "licence": "bsd-3-clause",
+   "gated": false,
+   "commercial": "yes",
+   "notes": "paint view super-resolution (xinntao/Real-ESRGAN v0.1.0)",
+   "files": [
+    {
+     "file": "hunyuan3d21/ckpt/RealESRGAN_x4plus.pth",
+     "url": "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.0/RealESRGAN_x4plus.pth",
+     "sha256": null,
+     "size": 67040989
+    }
+   ]
+  },
+  {
+   "id": "rembg.birefnet_general",
+   "engine": "hunyuan3d21",
+   "licence": "mit",
+   "gated": false,
+   "commercial": "yes",
+   "notes": "BiRefNet general (ZhengPeng7/BiRefNet, MIT) as ONNX from the rembg v0.0.0 release; background removal (CPU onnxruntime)",
+   "files": [
+    {
+     "file": "rembg/birefnet-general.onnx",
+     "url": "https://github.com/danielgatis/rembg/releases/download/v0.0.0/BiRefNet-general-epoch_244.onnx",
+     "sha256": null,
+     "size": 972666916
+    }
+   ]
+  },
+  {
+   "id": "rembg.u2net",
+   "engine": "hunyuan3d21",
+   "licence": "apache-2.0",
+   "gated": false,
+   "commercial": "yes",
+   "notes": "U^2-Net (Apache-2.0), fast fallback background removal",
+   "files": [
+    {
+     "file": "rembg/u2net.onnx",
+     "url": "https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2net.onnx",
+     "sha256": null,
+     "size": 175997641
+    }
+   ]
+  }
+ ]
+}

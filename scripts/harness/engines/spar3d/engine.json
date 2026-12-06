@@ -1,0 +1,103 @@
+{
+ "schema": "harness.engine/1",
+ "id": "spar3d",
+ "title": "SPAR3D (point-aware textured GLB, editable point cloud; gated)",
+ "version": "1.0.0",
+ "source": {
+  "repo": "https://github.com/Stability-AI/stable-point-aware-3d",
+  "commit": "fdc311b16809e6a8adc2f5a3407ebb3db1a95bd1"
+ },
+ "runtime": {
+  "kind": "venv",
+  "python": "3.12",
+  "lock": "uv.lock",
+  "path": "C:\\harness\\engines\\spar3d\\venv"
+ },
+ "entry": {
+  "argv": [
+   "{python}",
+   "-I",
+   "{repo}\\scripts\\harness\\engines\\spar3d\\adapter.py",
+   "{request}"
+  ]
+ },
+ "ops": {
+  "image_to_asset": {
+   "gpu": true,
+   "vram_mb": {
+    "typical": 8000,
+    "peak": 10500
+   },
+   "timeout_s": 600,
+   "inputs": {
+    "image": "image"
+   },
+   "outputs": {
+    "mesh": "mesh/glb",
+    "image": "image/png",
+    "points": "mesh/ply"
+   },
+   "params_schema": "ops/image_to_asset.schema.json",
+   "low_vram": {
+    "params": {
+     "low_vram": true
+    }
+   }
+  },
+  "health": {
+   "gpu": true,
+   "vram_mb": {
+    "typical": 300,
+    "peak": 500
+   },
+   "timeout_s": 180,
+   "inputs": {},
+   "outputs": {
+    "health": "json"
+   }
+  },
+  "script": {
+   "gpu": true,
+   "vram_mb": {
+    "typical": 8000,
+    "peak": 10500
+   },
+   "timeout_s": 1800,
+   "inputs": {},
+   "outputs": {}
+  },
+  "edit_points": {
+   "gpu": true,
+   "vram_mb": {
+    "typical": 8000,
+    "peak": 10500
+   },
+   "timeout_s": 600,
+   "inputs": {
+    "image": "image",
+    "points": "mesh/ply"
+   },
+   "outputs": {
+    "mesh": "mesh/glb",
+    "image": "image/png",
+    "points": "mesh/ply"
+   },
+   "params_schema": "ops/edit_points.schema.json"
+  }
+ },
+ "models": [
+  "spar3d.model",
+  "rembg.birefnet_general"
+ ],
+ "licence": "stability-ai-community",
+ "limits": [
+  "gated on Hugging Face: Devon accepts the licence at https://huggingface.co/stabilityai/stable-point-aware-3d and saves a read token at C:\\harness\\secrets\\hf_token; install.py refuses until both hold",
+  "Stability AI Community Licence: free under USD 1M annual revenue",
+  "texture_baker / uv_unwrapper from community prebuilt cp312 wheels (YanWenKun r7, torch 2.5.1+cu124); MSVC only if those fail",
+  "not benchmarked yet (gated)"
+ ],
+ "health": {
+  "op": "health",
+  "timeout_s": 180
+ }
+}

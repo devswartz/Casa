@@ -870,7 +870,9 @@ class JobManager:
         if sp["op"] == "script":
             spath = os.path.join(sdir, "script.py")
             if sp.get("code"):
-                with open(spath, "w", encoding="utf-8") as f:
+                # newline="": Windows text mode would write CRLF, so the file (and script_sha256, which
+                # reproduce compares) would differ from the code the caller sent.
+                with open(spath, "w", encoding="utf-8", newline="") as f:
                     f.write(sp["code"])
             else:
                 try:
@@ -997,6 +999,10 @@ class JobManager:
         if cls == "gpu":
             mstep["timings_s"]["waited_gpu"] = mstep["timings_s"]["queued"]
         secs = ((resp or {}).get("metrics") or {}).get("seconds") or {}
+        if isinstance(secs, (int, float)):
+            secs = {"run": secs}       # a bare number is the run time, not a contract violation
+        elif not isinstance(secs, dict):
+            secs = {}
         for k in ("load", "run"):
             if isinstance(secs.get(k), (int, float)) and secs[k] >= 0:
                 mstep["timings_s"][k] = secs[k]

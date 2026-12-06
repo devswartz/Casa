@@ -1,0 +1,35 @@
+{
+ "$schema": "https://json-schema.org/draft/2020-12/schema",
+ "type": "object",
+ "additionalProperties": false,
+ "properties": {
+  "model": {
+   "enum": [
+    "birefnet-general",
+    "u2net"
+   ],
+   "default": "birefnet-general"
+  },
+  "recentre": {
+   "type": "boolean",
+   "default": true
+  },
+  "border_ratio": {
+   "type": "number",
+   "minimum": 0.0,
+   "maximum": 0.4,
+   "default": 0.15
+  },
+  "size": {
+   "type": "integer",
+   "minimum": 256,
+   "maximum": 4096,
+   "default": 1024
+  },
+  "keep_alpha": {
+   "type": "boolean",
+   "default": true,
+   "description": "an image that already has a real alpha cut-out is only recentred"
+  }
+ }
+}

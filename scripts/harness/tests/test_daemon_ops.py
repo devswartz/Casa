@@ -163,7 +163,10 @@ def test_symlink_escape_refused(harness, tmp_path):
     c.wait(j["id"])
     secret = tmp_path / "secret.txt"
     secret.write_text("nope")
-    os.symlink(secret, os.path.join(harness.d.cfg.jobs_dir, j["id"], "work", "link.txt"))
+    try:
+        os.symlink(secret, os.path.join(harness.d.cfg.jobs_dir, j["id"], "work", "link.txt"))
+    except OSError as e:   # Windows without Developer Mode: creating symlinks needs a privilege
+        pytest.skip("cannot create a symlink here: %s" % e)
     s, e = c.get("/v1/jobs/%s/file?path=work/link.txt" % j["id"])
     assert s == 400 and "escapes" in e["reason"]
 
