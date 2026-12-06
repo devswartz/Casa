@@ -32,7 +32,7 @@ def V(name):
     return Draft202012Validator(_schemas[name + ".schema.json"], registry=REG)
 
 
-WP5_ENGINES = ["hunyuan3d21", "sf3d", "spar3d", "candidates/triposg"]
+WP5_ENGINES = ["hunyuan3d21", "sf3d", "spar3d", "candidates/triposg", "candidates/hunyuan3d2mini"]
 WP5_WORKFLOWS = ["3d.image_to_mesh.hunyuan21", "3d.texture.hunyuan21", "3d.image_to_mesh.triposg", "3d.image_to_asset",
                  "3d.image_to_asset.sf3d", "3d.image_to_asset.spar3d"]
 
@@ -50,8 +50,10 @@ def test_engine_json_valid_and_complete(eid):
     d, edir = all_engines()[eid]
     errs = list(V("engine").iter_errors(d))
     assert not errs, [e.message for e in errs]
-    assert d["runtime"]["path"].endswith(eid.replace("/", "\\") + "\\venv")
-    assert (edir / "uv.lock").is_file() and (edir / "pyproject.toml").is_file()
+    assert (edir / d["runtime"]["lock"]).is_file()
+    if not d["runtime"]["lock"].startswith(".."):   # 2mini runs in hunyuan3d21's venv
+        assert d["runtime"]["path"].endswith(eid.replace("/", "\\") + "\\venv")
+        assert (edir / "pyproject.toml").is_file()
     assert (edir / "install.py").is_file() and (edir / "adapter.py").is_file()
     assert "health" in d["ops"] and d["health"]["op"] == "health"
     for op, spec in d["ops"].items():
@@ -204,7 +206,7 @@ def test_adapter_unknown_op_and_health_failures_write_responses(tmp_path):
     assert resp["error"]["code"] == "bad_input" and "unknown params" in resp["error"]["message"]
 
 
-@pytest.mark.parametrize("eid", ["hunyuan3d21", "candidates/triposg", "sf3d", "spar3d"])
+@pytest.mark.parametrize("eid", WP5_ENGINES)
 def test_health_without_install_is_a_visible_failure(tmp_path, eid):
     req = _request(tmp_path, eid, "health")
     p, resp = _run(ENG / eid / "adapter.py", req)

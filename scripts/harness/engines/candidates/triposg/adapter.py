@@ -139,7 +139,7 @@ def op_health(req, params, ctx):
     return genlib.health_report(ctx, [
         ("torch_cuda", cuda), ("imports", imports),
         ("triposg.model", lambda: genlib.model_path("triposg/transformer/diffusion_pytorch_model.safetensors", req)),
-        ("rembg.birefnet_general", lambda: genlib.model_path("rembg/BiRefNet-general-epoch_244.onnx", req))])
+        ("rembg.birefnet_general", lambda: genlib.model_path("rembg/birefnet-general.onnx", req))])
 
 
 if __name__ == "__main__":

@@ -1,0 +1,76 @@
+{
+ "schema": "harness.engine/1",
+ "id": "candidates/hunyuan3d2mini",
+ "title": "Hunyuan3D-2mini / mini-turbo (candidate: fast image -> shape; runs in the hunyuan3d21 venv)",
+ "version": "2.0.0",
+ "source": {
+  "repo": "https://github.com/Tencent-Hunyuan/Hunyuan3D-2.1",
+  "commit": "82920d643c0dc2f7bfd7255f45f62d386edfe60c"
+ },
+ "runtime": {
+  "kind": "venv",
+  "python": "3.12",
+  "lock": "../../hunyuan3d21/uv.lock",
+  "path": "C:\\harness\\engines\\hunyuan3d21\\venv"
+ },
+ "entry": {
+  "argv": [
+   "{python}",
+   "-I",
+   "{repo}\\scripts\\harness\\engines\\candidates\\hunyuan3d2mini\\adapter.py",
+   "{request}"
+  ]
+ },
+ "ops": {
+  "shape": {
+   "gpu": true,
+   "vram_mb": {
+    "typical": 6000,
+    "peak": 7500
+   },
+   "timeout_s": 900,
+   "low_vram": {
+    "params": {
+     "offload": "model",
+     "octree_resolution": 256
+    }
+   },
+   "inputs": {
+    "image": "image"
+   },
+   "outputs": {
+    "mesh": "mesh/glb",
+    "image": "image/png"
+   },
+   "params_schema": "ops/shape.schema.json"
+  },
+  "health": {
+   "gpu": true,
+   "vram_mb": {
+    "typical": 300,
+    "peak": 500
+   },
+   "timeout_s": 180,
+   "inputs": {},
+   "outputs": {
+    "health": "json"
+   }
+  }
+ },
+ "models": [
+  "hunyuan3d2mini.turbo",
+  "hunyuan3d2mini.base",
+  "hunyuan3d2mini.vae_turbo",
+  "rembg.birefnet_general"
+ ],
+ "licence": "tencent-hunyuan-community",
+ "limits": [
+  "needs hunyuan3d21 installed first (shares its venv and hy3dshape code)",
+  "Tencent Hunyuan 3D 2.0 Community Licence: not licensed in the EU, UK or South Korea",
+  "candidate (\u00a72.5): adopted only on measured wins"
+ ],
+ "health": {
+  "op": "health",
+  "timeout_s": 180
+ }
+}

@@ -38,7 +38,7 @@
    "commercial": "yes",
    "files": [
     {
-     "file": "rembg/BiRefNet-general-epoch_244.onnx",
+     "file": "rembg/birefnet-general.onnx",
      "url": "https://github.com/danielgatis/rembg/releases/download/v0.0.0/BiRefNet-general-epoch_244.onnx",
      "sha256": null,
      "size": 972666916

@@ -8,7 +8,7 @@ WEIGHTS = [("hunyuan3d21.dit", "hunyuan3d21/hunyuan3d-dit-v2-1/model.fp16.ckpt")
            ("hunyuan3d21.paint", "hunyuan3d21/hunyuan3d-paintpbr-v2-1/unet/diffusion_pytorch_model.bin"),
            ("hunyuan3d21.dinov2_giant", "hunyuan3d21/dinov2-giant/model.safetensors"),
            ("hunyuan3d21.realesrgan_x4plus", "hunyuan3d21/ckpt/RealESRGAN_x4plus.pth"),
-           ("rembg.birefnet_general", "rembg/BiRefNet-general-epoch_244.onnx")]
+           ("rembg.birefnet_general", "rembg/birefnet-general.onnx")]
 
 
 def run(req, params, ctx, src):
@@ -23,14 +23,15 @@ def run(req, params, ctx, src):
     def rasterizer():
         import torch
         import custom_rasterizer_kernel
-        pos = torch.tensor([[[-0.5, -0.5, 0.0, 1.0], [0.5, -0.5, 0.0, 1.0], [0.0, 0.5, 0.0, 1.0]]],
-                           dtype=torch.float32, device="cuda")
-        tri = torch.tensor([[0, 1, 2]], dtype=torch.int32, device="cuda")
-        findices, _ = custom_rasterizer_kernel.rasterize_image(pos[0], tri, torch.zeros(0), 64, 64, 1e-6, 0)
-        hit = int((findices > 0).sum())
-        if hit == 0:
-            raise genlib.OpError("engine_error", "custom_rasterizer drew nothing")
-        return "custom_rasterizer ok (%d px)" % hit
+        pos = torch.tensor([[-0.5, -0.5, 0.0, 1.0], [0.5, -0.5, 0.0, 1.0], [0.0, 0.5, 0.0, 1.0]], dtype=torch.float32)
+        tri = torch.tensor([[0, 1, 2], [0, 2, 1]], dtype=torch.int32)   # both windings
+        hits = {}
+        for dev in ("cpu", "cuda"):
+            f, _ = custom_rasterizer_kernel.rasterize_image(pos.to(dev), tri.to(dev), torch.zeros(0, device=dev), 64, 64, 1e-6, 0)
+            hits[dev] = int((f > 0).sum())
+        if hits["cuda"] == 0:
+            raise genlib.OpError("engine_error", "custom_rasterizer CUDA kernel drew nothing (cpu path drew %d px)" % hits["cpu"])
+        return "custom_rasterizer ok (cuda %d px, cpu %d px)" % (hits["cuda"], hits["cpu"])
 
     def inpaint():
         import mesh_inpaint_processor

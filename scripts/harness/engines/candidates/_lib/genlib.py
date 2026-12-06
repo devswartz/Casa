@@ -299,7 +299,7 @@ def has_useful_alpha(im):
     return lo < 250 and hi > 5
 
 
-REMBG_FILES = {"birefnet-general": "BiRefNet-general-epoch_244.onnx", "u2net": "u2net.onnx"}
+REMBG_FILES = {"birefnet-general": "birefnet-general.onnx", "u2net": "u2net.onnx"}  # the names rembg looks for (it md5-checks them, no download)
 
 
 def remove_background(im, model="birefnet-general"):
