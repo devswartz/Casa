@@ -1,0 +1,105 @@
+{
+  "schema": "harness.workflow/1",
+  "id": "image.heightmap",
+  "version": "1.0.0",
+  "summary": "Image to relief height map: Depth Anything V2 -> robust normalise -> blur/terrace/levels -> 16-bit PNG (height16) + 8-bit preview + normal map. Feeds geometry heightmap_to_solid / 3d.relief_from_image",
+  "params_schema": {
+    "type": "object",
+    "properties": {
+      "ckpt": {
+        "description": "vitb is CC-BY-NC-4.0",
+        "enum": [
+          "depth_anything_v2_vits.pth",
+          "depth_anything_v2_vitb.pth"
+        ],
+        "default": "depth_anything_v2_vits.pth"
+      },
+      "resolution": {
+        "description": "",
+        "type": "integer",
+        "default": 1024
+      },
+      "invert": {
+        "description": "far = white (carve) instead of near = white (raise)",
+        "type": "boolean",
+        "default": false
+      },
+      "low_pct": {
+        "description": "",
+        "type": "number",
+        "default": 1.0
+      },
+      "high_pct": {
+        "description": "",
+        "type": "number",
+        "default": 99.0
+      },
+      "gamma": {
+        "description": "",
+        "type": "number",
+        "default": 1.0
+      },
+      "blur": {
+        "description": "gaussian sigma px",
+        "type": "number",
+        "default": 1.5
+      },
+      "terrace": {
+        "description": "0 = smooth; N = N flat levels",
+        "type": "integer",
+        "default": 0
+      },
+      "black": {
+        "description": "",
+        "type": "number",
+        "default": 0.0
+      },
+      "white": {
+        "description": "",
+        "type": "number",
+        "default": 1.0
+      },
+      "normal_strength": {
+        "description": "",
+        "type": "number",
+        "default": 3.0
+      }
+    }
+  },
+  "inputs": {
+    "image": {
+      "kind": "image",
+      "required": true
+    }
+  },
+  "steps": [
+    {
+      "name": "height",
+      "engine": "comfyui",
+      "op": "template",
+      "params": {
+        "template": "image.heightmap",
+        "ckpt": "{{ckpt}}",
+        "resolution": "{{resolution}}",
+        "invert": "{{invert}}",
+        "low_pct": "{{low_pct}}",
+        "high_pct": "{{high_pct}}",
+        "gamma": "{{gamma}}",
+        "blur": "{{blur}}",
+        "terrace": "{{terrace}}",
+        "black": "{{black}}",
+        "white": "{{white}}",
+        "normal_strength": "{{normal_strength}}"
+      },
+      "timeout_s": 900,
+      "inputs": {
+        "image": "input:image"
+      }
+    }
+  ],
+  "finals": [
+    "height/height16",
+    "height/height",
+    "height/normal"
+  ]
+}

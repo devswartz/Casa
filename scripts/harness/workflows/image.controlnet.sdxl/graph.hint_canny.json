@@ -1,0 +1,33 @@
+{
+ "1": {
+  "class_type": "LoadImage",
+  "inputs": {
+   "image": "{{input.image}}"
+  }
+ },
+ "2": {
+  "class_type": "CannyEdgePreprocessor",
+  "inputs": {
+   "image": [
+    "1",
+    0
+   ],
+   "low_threshold": "{{canny_low|100}}",
+   "high_threshold": "{{canny_high|200}}",
+   "resolution": "{{hint_resolution|1024}}"
+  }
+ },
+ "3": {
+  "class_type": "SaveImage",
+  "inputs": {
+   "images": [
+    "2",
+    0
+   ],
+   "filename_prefix": "hx/hint"
+  },
+  "_meta": {
+   "title": "out:hint"
+  }
+ }
+}

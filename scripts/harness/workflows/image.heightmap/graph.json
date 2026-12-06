@@ -1,0 +1,96 @@
+{
+ "1": {
+  "class_type": "LoadImage",
+  "inputs": {
+   "image": "{{input.image}}"
+  }
+ },
+ "2": {
+  "class_type": "DepthAnythingV2Preprocessor",
+  "inputs": {
+   "image": [
+    "1",
+    0
+   ],
+   "ckpt_name": "{{ckpt|depth_anything_v2_vits.pth}}",
+   "resolution": "{{resolution|1024}}"
+  }
+ },
+ "3": {
+  "class_type": "HXNormalizeDepth",
+  "inputs": {
+   "image": [
+    "2",
+    0
+   ],
+   "low_pct": "{{low_pct|1.0}}",
+   "high_pct": "{{high_pct|99.0}}",
+   "invert": "{{invert|false}}",
+   "gamma": "{{gamma|1.0}}"
+  }
+ },
+ "4": {
+  "class_type": "HXHeightFromDepth",
+  "inputs": {
+   "image": [
+    "3",
+    0
+   ],
+   "blur_sigma": "{{blur|1.5}}",
+   "terrace_levels": "{{terrace|0}}",
+   "black_point": "{{black|0.0}}",
+   "white_point": "{{white|1.0}}"
+  }
+ },
+ "5": {
+  "class_type": "HXSaveImage16",
+  "inputs": {
+   "images": [
+    "4",
+    0
+   ],
+   "filename_prefix": "hx/height1616"
+  },
+  "_meta": {
+   "title": "out:height16"
+  }
+ },
+ "6": {
+  "class_type": "SaveImage",
+  "inputs": {
+   "images": [
+    "4",
+    0
+   ],
+   "filename_prefix": "hx/height"
+  },
+  "_meta": {
+   "title": "out:height"
+  }
+ },
+ "7": {
+  "class_type": "HXHeightToNormal",
+  "inputs": {
+   "image": [
+    "4",
+    0
+   ],
+   "strength": "{{normal_strength|3.0}}",
+   "convention": "opengl",
+   "wrap": false
+  }
+ },
+ "8": {
+  "class_type": "SaveImage",
+  "inputs": {
+   "images": [
+    "7",
+    0
+   ],
+   "filename_prefix": "hx/normal"
+  },
+  "_meta": {
+   "title": "out:normal"
+  }
+ }
+}

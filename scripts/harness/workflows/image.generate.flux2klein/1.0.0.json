@@ -1,0 +1,60 @@
+{
+  "schema": "harness.workflow/1",
+  "id": "image.generate.flux2klein",
+  "version": "1.0.0",
+  "summary": "Text to image with FLUX.2 Klein 4B (Apache-2.0, 4 steps)",
+  "params_schema": {
+    "type": "object",
+    "properties": {
+      "prompt": {
+        "description": "what to draw",
+        "type": "string"
+      },
+      "width": {
+        "description": "256-2048, multiple of 16",
+        "type": "integer",
+        "default": 1024
+      },
+      "height": {
+        "description": "",
+        "type": "integer",
+        "default": 1024
+      },
+      "steps": {
+        "description": "distilled model: 4",
+        "type": "integer",
+        "default": 4
+      },
+      "cfg": {
+        "description": "distilled model: 1.0",
+        "type": "number",
+        "default": 1.0
+      },
+      "seed": {
+        "description": "random when omitted",
+        "type": "integer"
+      }
+    }
+  },
+  "inputs": {},
+  "steps": [
+    {
+      "name": "gen",
+      "engine": "comfyui",
+      "op": "template",
+      "params": {
+        "template": "image.generate.flux2klein",
+        "prompt": "{{prompt}}",
+        "width": "{{width}}",
+        "height": "{{height}}",
+        "steps": "{{steps}}",
+        "cfg": "{{cfg}}",
+        "seed": "{{seed}}"
+      },
+      "timeout_s": 900
+    }
+  ],
+  "finals": [
+    "gen/image"
+  ]
+}

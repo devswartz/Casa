@@ -1,0 +1,94 @@
+{
+  "schema": "harness.workflow/1",
+  "id": "image.depth",
+  "version": "1.0.0",
+  "summary": "Monocular depth: relative depth, near = white. 16-bit PNG (depth16) + 8-bit preview (depth). Depth Anything V2 (Small = Apache-2.0; Base = CC-BY-NC) or Marigold",
+  "params_schema": {
+    "type": "object",
+    "properties": {
+      "method": {
+        "description": "",
+        "enum": [
+          "da2",
+          "marigold"
+        ],
+        "default": "da2"
+      },
+      "ckpt": {
+        "description": "da2 only; vitb is CC-BY-NC-4.0",
+        "enum": [
+          "depth_anything_v2_vits.pth",
+          "depth_anything_v2_vitb.pth"
+        ],
+        "default": "depth_anything_v2_vits.pth"
+      },
+      "resolution": {
+        "description": "processing resolution",
+        "type": "integer",
+        "default": 1024
+      },
+      "invert": {
+        "description": "far = white",
+        "type": "boolean",
+        "default": false
+      },
+      "low_pct": {
+        "description": "",
+        "type": "number",
+        "default": 1.0
+      },
+      "high_pct": {
+        "description": "",
+        "type": "number",
+        "default": 99.0
+      },
+      "steps": {
+        "description": "marigold only",
+        "type": "integer",
+        "default": 4
+      },
+      "ensemble": {
+        "description": "marigold only",
+        "type": "integer",
+        "default": 3
+      },
+      "seed": {
+        "description": "random when omitted",
+        "type": "integer"
+      }
+    }
+  },
+  "inputs": {
+    "image": {
+      "kind": "image",
+      "required": true
+    }
+  },
+  "steps": [
+    {
+      "name": "depth",
+      "engine": "comfyui",
+      "op": "template",
+      "params": {
+        "template": "image.depth",
+        "graph_name": "graph.{{method}}.json",
+        "ckpt": "{{ckpt}}",
+        "resolution": "{{resolution}}",
+        "invert": "{{invert}}",
+        "low_pct": "{{low_pct}}",
+        "high_pct": "{{high_pct}}",
+        "steps": "{{steps}}",
+        "ensemble": "{{ensemble}}",
+        "seed": "{{seed}}"
+      },
+      "timeout_s": 900,
+      "inputs": {
+        "image": "input:image"
+      }
+    }
+  ],
+  "finals": [
+    "depth/depth16",
+    "depth/depth"
+  ]
+}

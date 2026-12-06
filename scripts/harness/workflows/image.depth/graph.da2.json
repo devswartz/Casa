@@ -1,0 +1,58 @@
+{
+ "1": {
+  "class_type": "LoadImage",
+  "inputs": {
+   "image": "{{input.image}}"
+  }
+ },
+ "2": {
+  "class_type": "DepthAnythingV2Preprocessor",
+  "inputs": {
+   "image": [
+    "1",
+    0
+   ],
+   "ckpt_name": "{{ckpt|depth_anything_v2_vits.pth}}",
+   "resolution": "{{resolution|1024}}"
+  }
+ },
+ "3": {
+  "class_type": "HXNormalizeDepth",
+  "inputs": {
+   "image": [
+    "2",
+    0
+   ],
+   "low_pct": "{{low_pct|1.0}}",
+   "high_pct": "{{high_pct|99.0}}",
+   "invert": "{{invert|false}}",
+   "gamma": 1.0
+  }
+ },
+ "4": {
+  "class_type": "HXSaveImage16",
+  "inputs": {
+   "images": [
+    "3",
+    0
+   ],
+   "filename_prefix": "hx/depth1616"
+  },
+  "_meta": {
+   "title": "out:depth16"
+  }
+ },
+ "5": {
+  "class_type": "SaveImage",
+  "inputs": {
+   "images": [
+    "3",
+    0
+   ],
+   "filename_prefix": "hx/depth"
+  },
+  "_meta": {
+   "title": "out:depth"
+  }
+ }
+}

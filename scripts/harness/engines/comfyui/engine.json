@@ -1,0 +1,33 @@
+{
+  "schema": "harness.engine/1",
+  "id": "comfyui",
+  "title": "ComfyUI (existing install at C:\\ComfyUI: FLUX.2 Klein, SDXL, ControlNet, depth/normal/segmentation, upscaling)",
+  "version": "1.0.0",
+  "source": {"repo": "https://github.com/devswartz/Casa", "commit": "0000000"},
+  "runtime": {"kind": "daemon-venv"},
+  "entry": {"argv": ["{python}", "-I", "{repo}\\scripts\\harness\\engines\\comfyui\\adapter.py", "{request}"]},
+  "ops": {
+    "graph": {
+      "gpu": true, "vram_mb": {"typical": 8500, "peak": 11000}, "timeout_s": 1800, "deterministic": false,
+      "inputs": {"graph": "data/json", "*": "image"}, "outputs": {"*": "image/png"},
+      "low_vram": {"params": {"free": true}}
+    },
+    "template": {
+      "gpu": true, "vram_mb": {"typical": 8500, "peak": 11000}, "timeout_s": 1800, "deterministic": false,
+      "inputs": {"*": "image"}, "outputs": {"*": "image/png"}
+    },
+    "health": {"gpu": false, "timeout_s": 60, "inputs": {}, "outputs": {"report": "data/json"}}
+  },
+  "models": ["flux2.klein.4b", "flux2.klein.text_encoder", "flux2.klein.vae", "sdxl.base.1_0", "sdxl.realvisxl_v5", "sdxl.inpaint.0_1",
+             "controlnet.union.sdxl", "depthanything.v2.small", "depthanything.v2.base", "dsine.normals", "sam2.1.hiera_large", "sam2.1.hiera_base_plus",
+             "florence2.large", "realesrgan.x4plus", "ultrasharp.4x", "nomos8ksc.4x", "nomos2_hq_dat2.4x", "swinir.realsr_x4", "marigold.depth.v1_1", "marigold.normals.v1_1"],
+  "licence": "gpl-3.0",
+  "limits": [
+    "one ComfyUI queue shared with casa's generate_image/comfy_run; the harness GPU lock serialises them",
+    "12 GB card: FLUX.2 Klein 4B bf16 + Qwen3-4B encoder are loaded and offloaded in turn (--disable-smart-memory), so every call pays a model load",
+    "depth/height PNGs are 16-bit; EXR output is not available",
+    "Hand/face pose preprocessors (mediapipe) are not installed",
+    "FLUX.2 Klein 9B (gated) is not installed"
+  ],
+  "health": {"op": "health", "timeout_s": 60}
+}

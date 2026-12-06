@@ -1,0 +1,57 @@
+{
+ "1": {
+  "class_type": "LoadImage",
+  "inputs": {
+   "image": "{{input.image}}"
+  }
+ },
+ "2": {
+  "class_type": "MarigoldModelLoader",
+  "inputs": {
+   "model": "prs-eth/marigold-normals-v1-1"
+  }
+ },
+ "3": {
+  "class_type": "MarigoldDepthEstimation_v2",
+  "inputs": {
+   "marigold_model": [
+    "2",
+    0
+   ],
+   "image": [
+    "1",
+    0
+   ],
+   "seed": "{{seed}}",
+   "denoise_steps": "{{steps|4}}",
+   "ensemble_size": "{{ensemble|3}}",
+   "processing_resolution": "{{resolution|768}}",
+   "scheduler": "DDIMScheduler",
+   "use_taesd_vae": false,
+   "keep_model_loaded": false
+  }
+ },
+ "4": {
+  "class_type": "MarigoldV2PostProcess",
+  "inputs": {
+   "image": [
+    "3",
+    0
+   ],
+   "prediction": "normals"
+  }
+ },
+ "5": {
+  "class_type": "SaveImage",
+  "inputs": {
+   "images": [
+    "4",
+    0
+   ],
+   "filename_prefix": "hx/normal"
+  },
+  "_meta": {
+   "title": "out:normal"
+  }
+ }
+}

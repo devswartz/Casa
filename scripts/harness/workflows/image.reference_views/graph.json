@@ -1,0 +1,623 @@
+{
+ "1": {
+  "class_type": "UNETLoader",
+  "inputs": {
+   "unet_name": "{{unet|flux-2-klein-4b.safetensors}}",
+   "weight_dtype": "default"
+  }
+ },
+ "2": {
+  "class_type": "CLIPLoader",
+  "inputs": {
+   "clip_name": "{{clip|qwen_3_4b.safetensors}}",
+   "type": "flux2",
+   "device": "default"
+  }
+ },
+ "3": {
+  "class_type": "VAELoader",
+  "inputs": {
+   "vae_name": "flux2-vae.safetensors"
+  }
+ },
+ "4": {
+  "class_type": "LoadImage",
+  "inputs": {
+   "image": "{{input.image}}"
+  }
+ },
+ "5": {
+  "class_type": "ImageScaleToTotalPixels",
+  "inputs": {
+   "image": [
+    "4",
+    0
+   ],
+   "upscale_method": "lanczos",
+   "megapixels": "{{megapixels|0.6}}",
+   "resolution_steps": 16
+  }
+ },
+ "6": {
+  "class_type": "GetImageSize",
+  "inputs": {
+   "image": [
+    "5",
+    0
+   ]
+  }
+ },
+ "7": {
+  "class_type": "VAEEncode",
+  "inputs": {
+   "pixels": [
+    "5",
+    0
+   ],
+   "vae": [
+    "3",
+    0
+   ]
+  }
+ },
+ "8": {
+  "class_type": "EmptyFlux2LatentImage",
+  "inputs": {
+   "width": [
+    "6",
+    0
+   ],
+   "height": [
+    "6",
+    1
+   ],
+   "batch_size": 1
+  }
+ },
+ "9": {
+  "class_type": "Flux2Scheduler",
+  "inputs": {
+   "steps": "{{steps|4}}",
+   "width": [
+    "6",
+    0
+   ],
+   "height": [
+    "6",
+    1
+   ]
+  }
+ },
+ "10": {
+  "class_type": "KSamplerSelect",
+  "inputs": {
+   "sampler_name": "euler"
+  }
+ },
+ "11": {
+  "class_type": "RandomNoise",
+  "inputs": {
+   "noise_seed": "{{seed}}"
+  }
+ },
+ "20": {
+  "class_type": "CLIPTextEncode",
+  "inputs": {
+   "text": "Show this exact same object seen from the front, centred, same proportions, materials and colours, orthographic product photograph on a plain light grey background, soft even studio lighting. {{extra|}}",
+   "clip": [
+    "2",
+    0
+   ]
+  }
+ },
+ "21": {
+  "class_type": "ConditioningZeroOut",
+  "inputs": {
+   "conditioning": [
+    "20",
+    0
+   ]
+  }
+ },
+ "22": {
+  "class_type": "ReferenceLatent",
+  "inputs": {
+   "conditioning": [
+    "20",
+    0
+   ],
+   "latent": [
+    "7",
+    0
+   ]
+  }
+ },
+ "23": {
+  "class_type": "ReferenceLatent",
+  "inputs": {
+   "conditioning": [
+    "21",
+    0
+   ],
+   "latent": [
+    "7",
+    0
+   ]
+  }
+ },
+ "24": {
+  "class_type": "CFGGuider",
+  "inputs": {
+   "model": [
+    "1",
+    0
+   ],
+   "positive": [
+    "22",
+    0
+   ],
+   "negative": [
+    "23",
+    0
+   ],
+   "cfg": 1.0
+  }
+ },
+ "25": {
+  "class_type": "SamplerCustomAdvanced",
+  "inputs": {
+   "noise": [
+    "11",
+    0
+   ],
+   "guider": [
+    "24",
+    0
+   ],
+   "sampler": [
+    "10",
+    0
+   ],
+   "sigmas": [
+    "9",
+    0
+   ],
+   "latent_image": [
+    "8",
+    0
+   ]
+  }
+ },
+ "26": {
+  "class_type": "VAEDecode",
+  "inputs": {
+   "samples": [
+    "25",
+    0
+   ],
+   "vae": [
+    "3",
+    0
+   ]
+  }
+ },
+ "27": {
+  "class_type": "SaveImage",
+  "inputs": {
+   "images": [
+    "26",
+    0
+   ],
+   "filename_prefix": "hx/view_front"
+  },
+  "_meta": {
+   "title": "out:view_front"
+  }
+ },
+ "28": {
+  "class_type": "CLIPTextEncode",
+  "inputs": {
+   "text": "Show this exact same object seen from the right side, centred, same proportions, materials and colours, orthographic product photograph on a plain light grey background, soft even studio lighting. {{extra|}}",
+   "clip": [
+    "2",
+    0
+   ]
+  }
+ },
+ "29": {
+  "class_type": "ConditioningZeroOut",
+  "inputs": {
+   "conditioning": [
+    "28",
+    0
+   ]
+  }
+ },
+ "30": {
+  "class_type": "ReferenceLatent",
+  "inputs": {
+   "conditioning": [
+    "28",
+    0
+   ],
+   "latent": [
+    "7",
+    0
+   ]
+  }
+ },
+ "31": {
+  "class_type": "ReferenceLatent",
+  "inputs": {
+   "conditioning": [
+    "29",
+    0
+   ],
+   "latent": [
+    "7",
+    0
+   ]
+  }
+ },
+ "32": {
+  "class_type": "CFGGuider",
+  "inputs": {
+   "model": [
+    "1",
+    0
+   ],
+   "positive": [
+    "30",
+    0
+   ],
+   "negative": [
+    "31",
+    0
+   ],
+   "cfg": 1.0
+  }
+ },
+ "33": {
+  "class_type": "SamplerCustomAdvanced",
+  "inputs": {
+   "noise": [
+    "11",
+    0
+   ],
+   "guider": [
+    "32",
+    0
+   ],
+   "sampler": [
+    "10",
+    0
+   ],
+   "sigmas": [
+    "9",
+    0
+   ],
+   "latent_image": [
+    "8",
+    0
+   ]
+  }
+ },
+ "34": {
+  "class_type": "VAEDecode",
+  "inputs": {
+   "samples": [
+    "33",
+    0
+   ],
+   "vae": [
+    "3",
+    0
+   ]
+  }
+ },
+ "35": {
+  "class_type": "SaveImage",
+  "inputs": {
+   "images": [
+    "34",
+    0
+   ],
+   "filename_prefix": "hx/view_right"
+  },
+  "_meta": {
+   "title": "out:view_right"
+  }
+ },
+ "36": {
+  "class_type": "CLIPTextEncode",
+  "inputs": {
+   "text": "Show this exact same object seen from the back, centred, same proportions, materials and colours, orthographic product photograph on a plain light grey background, soft even studio lighting. {{extra|}}",
+   "clip": [
+    "2",
+    0
+   ]
+  }
+ },
+ "37": {
+  "class_type": "ConditioningZeroOut",
+  "inputs": {
+   "conditioning": [
+    "36",
+    0
+   ]
+  }
+ },
+ "38": {
+  "class_type": "ReferenceLatent",
+  "inputs": {
+   "conditioning": [
+    "36",
+    0
+   ],
+   "latent": [
+    "7",
+    0
+   ]
+  }
+ },
+ "39": {
+  "class_type": "ReferenceLatent",
+  "inputs": {
+   "conditioning": [
+    "37",
+    0
+   ],
+   "latent": [
+    "7",
+    0
+   ]
+  }
+ },
+ "40": {
+  "class_type": "CFGGuider",
+  "inputs": {
+   "model": [
+    "1",
+    0
+   ],
+   "positive": [
+    "38",
+    0
+   ],
+   "negative": [
+    "39",
+    0
+   ],
+   "cfg": 1.0
+  }
+ },
+ "41": {
+  "class_type": "SamplerCustomAdvanced",
+  "inputs": {
+   "noise": [
+    "11",
+    0
+   ],
+   "guider": [
+    "40",
+    0
+   ],
+   "sampler": [
+    "10",
+    0
+   ],
+   "sigmas": [
+    "9",
+    0
+   ],
+   "latent_image": [
+    "8",
+    0
+   ]
+  }
+ },
+ "42": {
+  "class_type": "VAEDecode",
+  "inputs": {
+   "samples": [
+    "41",
+    0
+   ],
+   "vae": [
+    "3",
+    0
+   ]
+  }
+ },
+ "43": {
+  "class_type": "SaveImage",
+  "inputs": {
+   "images": [
+    "42",
+    0
+   ],
+   "filename_prefix": "hx/view_back"
+  },
+  "_meta": {
+   "title": "out:view_back"
+  }
+ },
+ "44": {
+  "class_type": "CLIPTextEncode",
+  "inputs": {
+   "text": "Show this exact same object seen from the left side, centred, same proportions, materials and colours, orthographic product photograph on a plain light grey background, soft even studio lighting. {{extra|}}",
+   "clip": [
+    "2",
+    0
+   ]
+  }
+ },
+ "45": {
+  "class_type": "ConditioningZeroOut",
+  "inputs": {
+   "conditioning": [
+    "44",
+    0
+   ]
+  }
+ },
+ "46": {
+  "class_type": "ReferenceLatent",
+  "inputs": {
+   "conditioning": [
+    "44",
+    0
+   ],
+   "latent": [
+    "7",
+    0
+   ]
+  }
+ },
+ "47": {
+  "class_type": "ReferenceLatent",
+  "inputs": {
+   "conditioning": [
+    "45",
+    0
+   ],
+   "latent": [
+    "7",
+    0
+   ]
+  }
+ },
+ "48": {
+  "class_type": "CFGGuider",
+  "inputs": {
+   "model": [
+    "1",
+    0
+   ],
+   "positive": [
+    "46",
+    0
+   ],
+   "negative": [
+    "47",
+    0
+   ],
+   "cfg": 1.0
+  }
+ },
+ "49": {
+  "class_type": "SamplerCustomAdvanced",
+  "inputs": {
+   "noise": [
+    "11",
+    0
+   ],
+   "guider": [
+    "48",
+    0
+   ],
+   "sampler": [
+    "10",
+    0
+   ],
+   "sigmas": [
+    "9",
+    0
+   ],
+   "latent_image": [
+    "8",
+    0
+   ]
+  }
+ },
+ "50": {
+  "class_type": "VAEDecode",
+  "inputs": {
+   "samples": [
+    "49",
+    0
+   ],
+   "vae": [
+    "3",
+    0
+   ]
+  }
+ },
+ "51": {
+  "class_type": "SaveImage",
+  "inputs": {
+   "images": [
+    "50",
+    0
+   ],
+   "filename_prefix": "hx/view_left"
+  },
+  "_meta": {
+   "title": "out:view_left"
+  }
+ },
+ "60": {
+  "class_type": "ImageStitch",
+  "inputs": {
+   "image1": [
+    "26",
+    0
+   ],
+   "direction": "right",
+   "match_image_size": true,
+   "spacing_width": 0,
+   "spacing_color": "white",
+   "image2": [
+    "34",
+    0
+   ]
+  }
+ },
+ "61": {
+  "class_type": "ImageStitch",
+  "inputs": {
+   "image1": [
+    "60",
+    0
+   ],
+   "direction": "right",
+   "match_image_size": true,
+   "spacing_width": 0,
+   "spacing_color": "white",
+   "image2": [
+    "42",
+    0
+   ]
+  }
+ },
+ "62": {
+  "class_type": "ImageStitch",
+  "inputs": {
+   "image1": [
+    "61",
+    0
+   ],
+   "direction": "right",
+   "match_image_size": true,
+   "spacing_width": 0,
+   "spacing_color": "white",
+   "image2": [
+    "50",
+    0
+   ]
+  }
+ },
+ "63": {
+  "class_type": "SaveImage",
+  "inputs": {
+   "images": [
+    "62",
+    0
+   ],
+   "filename_prefix": "hx/views_sheet"
+  },
+  "_meta": {
+   "title": "out:sheet"
+  }
+ }
+}
