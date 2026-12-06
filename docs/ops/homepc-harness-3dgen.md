@@ -106,6 +106,11 @@ Staged: simplify to 40 k faces + xatlas UVs → 6 views selected → DINOv2-gian
 previews 27 s ≈ **6.5 min**, finals: textured GLB (40 k tris, 2048 atlas), albedo, validation report, contact
 sheet. `3d.image_to_mesh.hunyuan21` (teapot): shape 151 + repair 12 + validate 5 + previews 26 ≈ **3.3 min**.
 
+**No-PyMeshLab verification** (commit `81e92b5`, engines reinstalled through the daemon, venvs checked free of
+`pymeshlab`): `3d.image_to_mesh.hunyuan21` teapot (shape 157 s, 807 k tris, watertight), `…hunyuan2mini` fox
+(shape 46 s, 714 k), `…triposg` chair (shape 126 s, 1.53 M) all `done`, `meta.postprocess.postprocess_backend =
+"trimesh"`, identical triangle counts to the earlier PyMeshLab post-processing, no App Control lines in any step log.
+
 ## 3. Recommended defaults (and why)
 
 - **Detail shape default: `3d.image_to_mesh.hunyuan21`** (Hunyuan3D 2.1, 50 steps, octree 384). Best surface
@@ -191,7 +196,7 @@ VS Build Tools / CUDA Toolkit remain **not needed** (TRELLIS would need them, §
 
 ## 8. Samples on CT105
 
-`/home/agent/harness-dev/samples/3dgen/` (18 MB): `inputs/` (the three bench images), and per model/setting
+`/home/agent/harness-dev/samples/3dgen/` (~19 MB; also `tex_lowvram_teapot/`): `inputs/` (the three bench images), and per model/setting
 folders with the 12-view `contact.png` (and `validation.json` where fetched): `h21_*`, `h21_o512_chair`,
 `2mini_turbo_*`, `2mini_base_chair`, `triposg_*`, `tex_*` (textured contact sheets; `tex_fox/mesh.glb` is the
 textured 40 k-tri GLB with a 2048 atlas; `tex_teapot/albedo.png` an atlas). Full outputs stay on homepc under
