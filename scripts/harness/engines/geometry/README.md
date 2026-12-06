@@ -17,6 +17,16 @@ Export gate (`export`): optional input `report` (a validation report) + `require
 op refuses (`bad_input`, nothing written, failed checks named) unless `report.pass` is true; every output's
 `meta.validated` carries the report's verdict. `print.*` workflows wire `require_pass` to `!allow_invalid`.
 
+Collision (`collision`): hull + CoACD parts. CoACD is slow on dense meshes (326 s on a small plate on homepc), so it
+runs on a quadric-decimated proxy (`proxy_tris`, default 2000) with `sample_resolution` 1000, `mcts_iterations` 100,
+`max_ch_vertex` 64, in a child process killed after `timeout_s` (default 60): the step then succeeds with a warning and
+the convex hull as the single part (`metrics.coacd.timed_out`). `threshold` (0.05), `max_convex_hull` (16) and
+`resolution` (50) are unchanged. All are params of the op and of `game.asset` / `game.character` (`coacd_*`).
+Measured on CT105 (8 threads), 13k-tri noisy mug: 31 s with CoACD defaults on the full mesh, 4 s now; plate 18 s -> 14 s.
+
+Validate counts `counts.components` on position-welded geometry (UV seam splits do not make bodies); the UV-space island
+count is `counts.uv_islands` (also `uv.islands`).
+
 Conventions
 - Mesh files are in their *declared unit*; the engine tags the unit it writes (PLY header comment, GLB
   `asset.extras.hx_units`, 3MF native). STL/OBJ carry none -> `units.assumed:true` unless `units` is passed.

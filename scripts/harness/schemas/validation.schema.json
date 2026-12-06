@@ -18,7 +18,8 @@
       "type": "object", "required": ["vertices", "triangles", "components"],
       "properties": {"vertices": {"type": "integer", "minimum": 0}, "triangles": {"type": "integer", "minimum": 0},
                      "components": {"type": "integer", "minimum": 0}, "degenerate_faces": {"type": "integer", "minimum": 0},
-                     "duplicate_faces": {"type": "integer", "minimum": 0}}
+                     "duplicate_faces": {"type": "integer", "minimum": 0},
+                     "uv_islands": {"type": ["integer", "null"], "minimum": 0}}
     },
     "topology": {
       "type": "object", "required": ["watertight", "manifold"],

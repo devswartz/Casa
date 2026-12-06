@@ -101,12 +101,32 @@
     "type": "number",
     "minimum": 0.01,
     "maximum": 1,
-    "default": 0.05
+    "default": 0.05,
+    "description": "CoACD concavity: lower = more/tighter convex parts, slower"
    },
    "max_convex_hulls": {
     "type": "integer",
     "minimum": -1,
-    "default": 16
+    "default": 16,
+    "description": "max convex parts (-1 = unlimited)"
+   },
+   "coacd_proxy_tris": {
+    "type": "integer",
+    "minimum": 0,
+    "default": 2000,
+    "description": "CoACD runs on a decimated copy with this many triangles (0 = full mesh); the main runtime bound"
+   },
+   "coacd_resolution": {
+    "type": "integer",
+    "minimum": 10,
+    "default": 50,
+    "description": "CoACD preprocess voxel resolution"
+   },
+   "coacd_timeout_s": {
+    "type": "number",
+    "minimum": 0,
+    "default": 60,
+    "description": "kill CoACD after this long and use the convex hull as the single collision part (with a warning); 0 = no limit"
    },
    "profile": {
     "type": "string",
@@ -251,7 +271,10 @@
     "threshold": "{{coacd_threshold}}",
     "max_convex_hull": "{{max_convex_hulls}}",
     "seed": "{{seed}}",
-    "format": "glb"
+    "format": "glb",
+    "proxy_tris": "{{coacd_proxy_tris}}",
+    "resolution": "{{coacd_resolution}}",
+    "timeout_s": "{{coacd_timeout_s}}"
    }
   },
   {

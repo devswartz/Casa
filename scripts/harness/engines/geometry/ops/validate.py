@@ -154,7 +154,8 @@ def validate_mesh(ctx_params, loaded, rel_file, sha, prev_dir=None):
     enclosed = int((vols < -1e-12 * max(abs(total_vol), 1e-12)).sum()) if topo["watertight"] else 0
     rep = {"schema": "harness.validation/1", "file": rel_file, "sha256": sha,
            "units": {"declared": loaded.units, "assumed": bool(loaded.assumed), "scale_to_mm": scale},
-           "counts": {"vertices": topo["vertices"], "triangles": topo["triangles"], "components": topo["components"],
+           "counts": {"vertices": topo["vertices"], "triangles": topo["triangles"],
+                      "components": A.welded_components(mesh),
                       "degenerate_faces": ndeg, "duplicate_faces": ndup}}
     rep["topology"] = {k: topo[k] for k in ("watertight", "manifold", "non_manifold_edges", "non_manifold_vertices",
                                             "boundary_edges", "holes", "euler", "genus", "normals_consistent",
@@ -187,6 +188,8 @@ def validate_mesh(ctx_params, loaded, rel_file, sha, prev_dir=None):
         rep["overhangs"] = A.overhangs(mesh, th.get("build_axis", "+Z"), th["overhang_max_angle_deg"], scale)
     rep["uv"] = A.uv_metrics(mesh, scale, int(th.get("texture_px", params.get("texture_px", 2048))),
                              int(params.get("uv_res", 2048)))
+    # "components" counts bodies on position-welded geometry; UV seams split vertices, so islands are reported apart
+    rep["counts"]["uv_islands"] = rep["uv"]["islands"] if rep["uv"].get("present") else None
     mat = getattr(mesh.visual, "material", None)
     pbr = []
     px = []

@@ -89,6 +89,10 @@ engine's `health` op; the result lands in `installed.json` and capabilities.
 | Restart | `Stop-ScheduledTask casa-harness; Start-ScheduledTask casa-harness` (running jobs become `interrupted`; `retry` resumes) |
 | Update | pull the runner checkout (casa Update button). harnessd notices HEAD moved, waits until idle, exits 42; the supervisor re-syncs the venv if `uv.lock` changed and restarts it |
 
+ComfyUI warm reuse: when a job's next GPU step (or the earliest job waiting for the GPU) is also `comfyui`, harnessd passes
+`params.free=false` to the current ComfyUI step so models stay loaded; an explicit `free` in the step is never overridden,
+and any other engine taking the GPU still gets a `/free` first.
+
 ## Settings (`C:\harness\state\config.json`, all optional)
 
 `gpu_slots` 1, `cpu_slots` 2, `cpu_threads` 8, `mem_cap_mb` {gpu 20480, cpu 8192}, `max_queue` 32,

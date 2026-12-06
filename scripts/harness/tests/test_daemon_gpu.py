@@ -205,3 +205,53 @@ def test_no_nvml_degrades_with_reasons(make_harness):
     assert "vram_mb" not in man["steps"][0]
     req = json.load(open(os.path.join(h.d.cfg.jobs_dir, j["id"], "steps", "001-gpu", "request.json")))
     assert req["vram_budget_mb"] is None and req["device"] == "cuda:0"
+
+
+# ---- ComfyUI warm reuse: params.free=false on a comfyui step when the next GPU step is comfyui too ----------
+def _comfy_alias_engines(tmp_path):
+    """engines_dir with the fake engine under two ids: `fake` and `comfyui` (the daemon only looks at the id)."""
+    import shutil
+    src = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "engines", "fake")
+    for name in ("fake", "comfyui"):
+        d = tmp_path / "engines_src" / name
+        shutil.copytree(src, d)
+        ej = d / "engine.json"
+        doc = json.loads(ej.read_text())
+        doc["id"] = name
+        ej.write_text(json.dumps(doc))
+    return str(tmp_path / "engines_src")
+
+
+def _step_params(h, jid, step):
+    jd = os.path.join(h.d.cfg.jobs_dir, jid, "steps")
+    d = next(x for x in os.listdir(jd) if x.endswith("-" + step))
+    return json.load(open(os.path.join(jd, d, "request.json")))["params"]
+
+
+def test_comfyui_free_false_between_consecutive_comfyui_steps(make_harness, tmp_path):
+    h = make_harness({"engines_dir": _comfy_alias_engines(tmp_path)})
+    c = h.c
+    s, j = c.submit([{"name": "a", "engine": "comfyui", "op": "gpu", "params": {"sleep_s": 0.1}},
+                     {"name": "cpu", "engine": "fake", "op": "ok"},
+                     {"name": "b", "engine": "comfyui", "op": "gpu", "params": {"sleep_s": 0.1}},
+                     {"name": "c", "engine": "fake", "op": "gpu", "params": {"sleep_s": 0.1}},
+                     {"name": "d", "engine": "comfyui", "op": "gpu", "params": {"sleep_s": 0.1, "free": True}}])
+    assert c.wait(j["id"])["state"] == "done"
+    assert _step_params(h, j["id"], "a")["free"] is False       # next GPU step (b) is comfyui; the CPU step between is ignored
+    assert "free" not in _step_params(h, j["id"], "b")         # next GPU step is another engine: adapter frees as before
+    assert _step_params(h, j["id"], "d")["free"] is True       # an explicit value is never overridden
+    assert len(h.comfy.frees) >= 1                             # and the daemon still /frees before the non-ComfyUI step
+
+
+def test_comfyui_free_false_between_back_to_back_jobs(make_harness, tmp_path):
+    h = make_harness({"engines_dir": _comfy_alias_engines(tmp_path)})
+    c = h.c
+    s, blocker = c.submit([{"name": "blk", "engine": "fake", "op": "gpu", "params": {"sleep_s": 0.8}}])
+    c.wait(blocker["id"], states=("running",))
+    s, j1 = c.submit([{"name": "g", "engine": "comfyui", "op": "gpu", "params": {"sleep_s": 0.1}}])
+    s, j2 = c.submit([{"name": "g", "engine": "comfyui", "op": "gpu", "params": {"sleep_s": 0.1}}])
+    c.wait(j1["id"], states=("waiting_gpu",)), c.wait(j2["id"], states=("waiting_gpu",))
+    for j in (blocker, j1, j2):
+        assert c.wait(j["id"])["state"] == "done"
+    assert _step_params(h, j1["id"], "g")["free"] is False       # j2's comfyui step was waiting behind it
+    assert "free" not in _step_params(h, j2["id"], "g")          # nothing follows: models are released as before
