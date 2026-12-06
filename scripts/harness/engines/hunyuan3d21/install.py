@@ -29,6 +29,11 @@ sys.path[:0] = [r'{src}\hy3dshape', r'{src}\hy3dpaint']
 print('torch', torch.__version__, 'cuda', torch.version.cuda, 'available', torch.cuda.is_available())
 import custom_rasterizer, custom_rasterizer_kernel, mesh_inpaint_processor, xatlas, pymeshlab, rembg, spandrel
 from hy3dshape.pipelines import Hunyuan3DDiTFlowMatchingPipeline
+import types; sys.modules.setdefault('bpy', types.ModuleType('bpy')); sys.modules['DifferentiableRenderer.mesh_inpaint_processor'] = mesh_inpaint_processor
+from DifferentiableRenderer.MeshRender import MeshRender
+from utils.pipeline_utils import ViewProcessor
+from hunyuanpaintpbr.unet.modules import Dino_v2
+import pytorch_lightning, fast_simplification
 print('imports ok')
 """
 
