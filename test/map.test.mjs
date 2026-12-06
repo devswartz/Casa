@@ -1312,3 +1312,18 @@ test('THE SELECTION STAYS ON ITS TRIP when the day grows underneath it', () => {
   assert.equal(b.list[b.at].v.id, 4, 'the selection moved to another trip');
   assert.equal(tripKey({ arrived_ms: null }), null);
 });
+
+test('a held (stationary) hole reads as its place in stop style, with a quiet hint; unknown holes still say No location', () => {
+  const visits = [
+    visit({ place_id: 'home', place_name: 'Home', arrived_ms: T0, left_ms: T0 + 60 * MIN, minutes: 60 }),
+    visit({ id: 2, gap: true, lat: null, lon: null, place_name: 'No data', kind: 'gap',
+      held_name: 'Bend, OR', held_place_id: null, arrived_ms: T0 + 60 * MIN, left_ms: T0 + 240 * MIN, minutes: 180 }),
+    visit({ id: 3, gap: true, lat: null, lon: null, place_name: 'No data', kind: 'gap',
+      held_name: null, arrived_ms: T0 + 240 * MIN, left_ms: T0 + 300 * MIN, minutes: 60 }),
+    visit({ id: 4, place_id: 'work', place_name: 'Work', arrived_ms: T0 + 300 * MIN, left_ms: null, minutes: 60 }),
+  ];
+  const html = dayHtml(stateOf({ key: 'devon', tl: { visits, track: [] }, now: T0 + 360 * MIN }));
+  assert.ok(html.includes('Bend, OR') && html.includes('no updates'));
+  assert.equal((html.match(/class="hole"/g) || []).length, 1, 'only the unknown hole is hatched');
+  assert.equal((html.match(/No location/g) || []).length, 1);
+});

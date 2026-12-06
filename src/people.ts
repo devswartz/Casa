@@ -154,6 +154,17 @@ export interface Visit {
   last_place_id: string | null;
   last_place_name: string | null;
   /**
+   * On a gap row that is a STATIONARY SILENCE rather than an unknown one: the
+   * name of where the person was for it — a saved place ("Home") or, for an
+   * unsaved spot, the town from the offline gazetteer ("Bend, OR"). Null on
+   * every other row and on a gap that is genuinely unknown. The rule is
+   * `heldGapName()` and docs/map-day-stationary.md. `gap` stays true either
+   * way, so every figure that excludes holes still excludes them.
+   */
+  held_name: string | null;
+  /** The saved place behind `held_name`, when it is one. */
+  held_place_id: string | null;
+  /**
    * An unnamed, non-gap row's area from its own lat/lon ("Near Oshkosh,
    * WI"), named on this server from the built-in town list
    * (src/area-names.ts). Null on a saved place, a gap, or a row with no
@@ -489,6 +500,11 @@ const VISIT_GAP_MS = 2 * 60 * 60 * 1000;
  * and a collector `edge` EXIT for that place after the fix ends it at once.
  */
 export const HELD_MAX_MS = 12 * 60 * 60 * 1000;
+
+/** Stationary-silence rule (see `heldGap`): a last fix at or above this speed was mid-move. */
+export const HELD_SLOW_MPS = 2;
+/** The next fix must surface within this of the last one for the silence to read as "stayed". */
+export const HELD_NEAR_M = 500;
 
 /**
  * A COLLAR's own fuses (Tractive power-saving: it reports every 8-12 h when
@@ -3738,7 +3754,13 @@ export class People {
     return {
       visits: rows.map((r) => {
         const v = this.toVisit(r, start, end);
-        return { ...v, kind: visitKind(v, fixesInVisit(t.track, v, now)) };
+        const held = r.gap === 1 ? this.heldGap(key, r) : null;
+        return {
+          ...v,
+          kind: visitKind(v, fixesInVisit(t.track, v, now)),
+          held_name: held?.name ?? null,
+          held_place_id: held?.place_id ?? null,
+        };
       }),
       track: t.track,
       truncated: t.truncated,
@@ -3779,7 +3801,52 @@ export class People {
          is the one place that knows enough to promote anything, and it
          overwrites this. */
       kind: r.gap === 1 ? 'gap' : 'stay',
+      held_name: null,
+      held_place_id: null,
     };
+  }
+
+  /**
+   * IS THIS HOLE A PERSON SITTING STILL? (2026-12-06)
+   *
+   * A phone at rest sends nothing — iOS only wakes it on a region exit or a
+   * significant change — so a long silence between a stop and the next move
+   * is the NORMAL shape of a stationary person, and labelling it "No
+   * location" told Devon nothing true. This decides when the silence can
+   * instead be called by its place. ALL of these must hold, else the hole
+   * stays an unknown (fail visibly, never act on bad data):
+   *
+   *  1. there is a fix at or before the hole starts AND one at or after it
+   *     ends (both brackets exist; an open/tail hole has no end, so never);
+   *  2. the silence is under HELD_MAX_MS — the same 12 h the live "held at a
+   *     place" rule trusts. Longer reads as stale;
+   *  3. the last fix before was a STOP, not mid-drive: speed unknown or under
+   *     HELD_SLOW_MPS. A phone that went quiet at 30 m/s went somewhere;
+   *  4. the first fix after is within HELD_NEAR_M of the last one before —
+   *     the next movement starts from where the person was. If it surfaces
+   *     far away they travelled while unreported, and that stays unknown;
+   *  5. a name exists: the saved place last seen (`last_place`), else the
+   *     saved place containing the last fix, else the gazetteer's town.
+   *     "Unknown area" is not a name.
+   *
+   * Read-time only: no schema change, the stored hole is untouched.
+   */
+  private heldGap(person: string, r: VisitRow): { name: string; place_id: string | null } | null {
+    if (r.left_ms === null || r.left_ms - r.arrived_ms >= HELD_MAX_MS) return null;
+    const before = this.db.prepare(
+      'SELECT ts,lat,lon,speed,place_id FROM location_points WHERE person=? AND ts<=? ORDER BY ts DESC LIMIT 1',
+    ).get(person, r.arrived_ms) as
+      { ts: number; lat: number; lon: number; speed: number | null; place_id: string | null } | undefined;
+    const after = this.db.prepare(
+      'SELECT lat,lon FROM location_points WHERE person=? AND ts>=? ORDER BY ts ASC LIMIT 1',
+    ).get(person, r.left_ms) as { lat: number; lon: number } | undefined;
+    if (!before || !after) return null;
+    if (before.speed !== null && before.speed >= HELD_SLOW_MPS) return null;
+    if (haversineM(before.lat, before.lon, after.lat, after.lon) > HELD_NEAR_M) return null;
+    const id = r.last_place ?? before.place_id;
+    if (id !== null) return { name: this.placeName(id), place_id: id };
+    const town = namedArea(before.lat, before.lon);
+    return town ? { name: town, place_id: null } : null;
   }
 
   track(key: string, fromMs: number, toMs: number, max: number): { track: TrackPoint[]; truncated: boolean } {

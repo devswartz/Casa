@@ -1438,6 +1438,12 @@ function visitRow(v, from) {
      `last_place_name` rather than `place_id` so nothing can mistake a hole
      for a stay. It is the one fact the interval contains, so it goes on the
      line: "1:06 PM – 3:30 PM · last seen at Gym". */
+  /* A STATIONARY silence (server's `held_name`, rule in src/people.ts
+     heldGap): the phone said nothing because it sat still. It is called by
+     its place, in the normal stop style, with a quiet "no updates" hint. */
+  if (v.gap && v.held_name) {
+    return { name: v.held_name, sub: `${sub} · no updates`, value: peopleDur(ms) };
+  }
   const lastSeen = v.gap && v.last_place_name ? ` · last seen at ${v.last_place_name}` : '';
   return {
     name: v.gap ? 'No location'
@@ -1481,6 +1487,8 @@ export function peopleSplitTail(visits, person, dayISO, now = Date.now()) {
     place_name: null,
     last_place_id: null,
     last_place_name: null,
+    held_name: null,
+    held_place_id: null,
     /* A hole has no position, and that is what stops it ever being read as
        travel. The synthesised one has to say so too. */
     lat: null,
@@ -1573,7 +1581,7 @@ export function dayHtml(st) {
   const rows = tripRows(visits, track, now, { truncated: !!tl.truncated });
   const real = visits.filter((v) => !v.gap);
   const mins = (vs) => vs.reduce((a, v) => a + (num(v.minutes) || 0), 0);
-  const gapMin = mins(visits.filter((v) => v.gap));
+  const gapMin = mins(visits.filter((v) => v.gap && !v.held_name));
   const covered = mins(visits);
 
   /*
@@ -1595,7 +1603,9 @@ export function dayHtml(st) {
     let sub = base.sub;
     let cls = r.v.place_id ? 'stay' : 'stay idle';
     let paint = '';
-    if (r.kind === 'gap') {
+    if (r.kind === 'gap' && r.v.held_name) {
+      cls = r.v.held_place_id ? 'stay' : 'stay idle';
+    } else if (r.kind === 'gap') {
       cls = 'hole';
       paint = GAP_PAINT;
     } else if (r.kind === 'journey') {

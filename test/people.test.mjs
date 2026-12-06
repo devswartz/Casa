@@ -2377,3 +2377,43 @@ test('a rate-limited request makes no call at all', async () => {
   assert.ok(second.next_allowed_ms > t);
   assert.equal(ha.calls.length, 1, 'the refused request still reached the upstream');
 });
+
+// ------------------------------------------- stationary silence (held gap) ---
+
+function nightShape(next, { speed, nextAfterMin = 5 * 60, at = HOME } = {}) {
+  const { people } = store();
+  const t0 = Date.UTC(2026, 11, 5, 15, 0);
+  people.ingest({ person: 'person_one', ts_ms: t0 - 20 * MIN, lat: MID.lat, lon: MID.lon, source: 'casa:ios' });
+  people.ingest({ person: 'person_one', ts_ms: t0, lat: at.lat, lon: at.lon, speed, source: 'casa:ios' });
+  people.ingest({ person: 'person_one', ts_ms: t0 + nextAfterMin * MIN, lat: next.lat, lon: next.lon, source: 'casa:ios' });
+  return people.timeline('person_one', '2026-12-05', 'UTC').visits.find((q) => q.gap);
+}
+
+test('held gap: silence at a saved place, next fix nearby, is called by the place', () => {
+  const g = nightShape(north(HOME, 300), { speed: 0 });
+  assert.ok(g, 'the hole is still stored as a hole');
+  assert.equal(g.gap, true);
+  assert.equal(g.held_name, 'Home');
+  assert.equal(g.held_place_id, 'home');
+});
+
+test('held gap: unsaved spot is named by the town from the offline gazetteer', () => {
+  const g = nightShape(north(MID, 300), { at: MID });
+  assert.ok(g);
+  assert.ok(g.held_name && g.held_name !== 'No data' && g.held_name !== 'Unknown area', `got ${g.held_name}`);
+  assert.equal(g.held_place_id, null);
+});
+
+test('held gap: stays UNKNOWN when the next fix is far, the last fix was fast, or it was too long', () => {
+  assert.equal(nightShape(WORK, { speed: 0 }).held_name, null, 'resurfaced far away: they travelled unreported');
+  assert.equal(nightShape(north(HOME, 300), { speed: 25 }).held_name, null, 'went quiet mid-drive');
+  assert.equal(nightShape(north(HOME, 300), { speed: 0, nextAfterMin: 13 * 60 }).held_name, null, 'over 12 h reads stale');
+});
+
+test('held gap: a hole with no later fix (the live tail) is never held', () => {
+  const { people } = store();
+  const t0 = Date.UTC(2026, 11, 5, 15, 0);
+  people.ingest({ person: 'person_one', ts_ms: t0, lat: HOME.lat, lon: HOME.lon, speed: 0, source: 'casa:ios' });
+  const day = people.timeline('person_one', '2026-12-05', 'UTC').visits;
+  assert.ok(day.every((q) => q.held_name === null));
+});
