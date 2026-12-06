@@ -219,7 +219,7 @@ export function createLibrary({ host, api, apiJson, go }) {
         const r = await api(`/api/v1/library/${S.item.id}/reconvert?rev=${S.rev.id}`, { method: 'POST' }).catch(() => ({ ok: false }));
         if (!r.ok) toast('Retry failed'); S.item = null; reload(); return;
       }
-      // No window.confirm(): CasaHub's web view suppresses it (returns false), so Delete did nothing. Ask in the page.
+      // No browser confirm dialog: CasaHub's web view suppresses it (returns false), so Delete did nothing. Ask in the page.
       const delAsk = t.closest('[data-delrev], [data-delitem]');
       const danger = root.querySelector('.libdanger');
       if (delAsk && S.item && danger) {
