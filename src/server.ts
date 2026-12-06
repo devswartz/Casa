@@ -27,6 +27,8 @@ import { registerDocsRoutes } from './docs-routes.js';
 import { Library } from './library.js';
 import { registerLibraryRoutes } from './library-routes.js';
 import { isAgentLibraryPath, registerLibraryAgentRoutes } from './library-agent.js';
+import { ImageGen } from './imagegen.js';
+import { isAgentImagegenPath, registerImagegenRoutes } from './imagegen-routes.js';
 import { parseRecipients } from './maint-kinds.js';
 import { registerPlaceAlertRoutes } from './place-alerts-routes.js';
 import { Messages } from './messages.js';
@@ -622,6 +624,8 @@ app.addHook('preHandler', async (req, reply) => {
   // An agent's save_to_library carries its RUNNER's bearer, checked by the
   // routes themselves (src/library-agent.ts). Exact method+path matches only.
   if (isAgentLibraryPath(req.method, req.url)) return;
+  // Same for the image generator's agent routes (src/imagegen-routes.ts).
+  if (isAgentImagegenPath(req.method, req.url)) return;
   try {
     req.principal = await principalFor(req);
     /*
@@ -974,6 +978,26 @@ registerClaudeRoutes(app, { hub: claude, policy, audit, signingSecret: env.signi
 if (claude) {
   registerLibraryAgentRoutes(app, {
     library, audit, publicBase: env.publicBase,
+    runnerFor: (h) => { const a = authenticateRunner(h, claude.entries); return a.ok ? a.entry.id : null; },
+    session: (sid) => { const r = claude.store.get(sid); return r ? { runner: r.runner, role: r.role, project: r.project, title: r.title } : null; },
+  });
+  /* The image generator (src/imagegen.ts, docs/image-gen.md): ComfyUI on one
+     runner's machine (CASA_IMAGEGEN_RUNNER, default homepc), reached through
+     that runner's link; results go to the Library. */
+  const gen = new ImageGen({
+    hub: {
+      online: (r) => claude.online(r), features: (r) => claude.features(r),
+      request: (r, op, args, t) => claude.request(r, op, args, t),
+      wakeRunner: (r, by) => claude.wakeRunner(r, by), machine: (r) => claude.machineName(r),
+    },
+    library, publicBase: env.publicBase, runner: process.env.CASA_IMAGEGEN_RUNNER?.trim() || undefined, log: (m) => app.log.info(m),
+  });
+  registerImagegenRoutes(app, {
+    gen, library, audit,
+    canView: (req) => {
+      const p = (req as any).principal as Principal | undefined;
+      return !!p && canSurface(policy, p.role, maintSurface()).allow;
+    },
     runnerFor: (h) => { const a = authenticateRunner(h, claude.entries); return a.ok ? a.entry.id : null; },
     session: (sid) => { const r = claude.store.get(sid); return r ? { runner: r.runner, role: r.role, project: r.project, title: r.title } : null; },
   });

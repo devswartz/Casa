@@ -522,6 +522,25 @@ to the casa project's name; `replaces` is an item id (new revision of it).
   may or may not be saved: check the Library before saving again.
 - `scripts/casa-save` on CT105 still works (vault key over ssh) as the fallback.
 
+## Image generator (`comfy1`, `generate_image`, `comfy_run`)
+
+casa's image generator (casa `docs/image-gen.md`): ComfyUI + FLUX on homepc,
+listening on 127.0.0.1:8188 only. casa reaches it through homepc's own link,
+op `comfy {method, path, json?, upload?}` (`src/comfy.mjs`), which allows only
+`GET /system_stats`, `/queue`, `/object_info/<node>`, `/history/<id>`,
+`/view?…` and `POST /prompt`, `/upload/image`, `/free`; anything else is
+refused, and a stopped ComfyUI is the error "ComfyUI is not running on this
+machine". Every runner advertises `comfy1`; casa only uses the one named by
+`CASA_IMAGEGEN_RUNNER` (default homepc).
+
+Every manager and worker, on any runner, gets `mcp__casa__generate_image`
+(prompt → engraving-style image → Library id), `mcp__casa__comfy_run` (any
+API-format workflow, input images from this machine or the Library, outputs to
+the Library and/or `download_dir`) and `mcp__casa__comfy_status`. Same HTTPS
+channel and bearer as `save_to_library`; the routes are casa's
+`/api/v1/imagegen/agent/*`. Failures (asleep, ComfyUI down, a failed job) are
+the tool's error result with casa's reason.
+
 ## Several accounts (feature `accounts1`)
 
 A machine may hold a subscription token for more than one account. Every
