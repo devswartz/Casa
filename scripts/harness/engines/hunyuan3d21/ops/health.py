@@ -4,7 +4,7 @@ import os
 
 import genlib
 
-WEIGHTS = [("hunyuan3d21.dit", "hunyuan3d21/hunyuan3d-dit-v2-1/model.fp16.ckpt"),
+WEIGHTS = [("hunyuan3d21.dit", "hunyuan3d21/hunyuan3d-dit-v2-1/model.fp16.safetensors"),
            ("hunyuan3d21.paint", "hunyuan3d21/hunyuan3d-paintpbr-v2-1/unet/diffusion_pytorch_model.bin"),
            ("hunyuan3d21.dinov2_giant", "hunyuan3d21/dinov2-giant/model.safetensors"),
            ("hunyuan3d21.realesrgan_x4plus", "hunyuan3d21/ckpt/RealESRGAN_x4plus.pth"),

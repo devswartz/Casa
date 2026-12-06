@@ -33,6 +33,14 @@ print('imports ok')
 """
 
 
+CONVERT = r"""
+import sys
+sys.path[:0] = [r'{here}', r'{here}\..\candidates\_lib']
+from ops.shape import convert_ckpt
+print('converted', convert_ckpt(r'{ckpt}'))
+"""
+
+
 def body(inst):
     parts = inst.params.get("parts") or list(PARTS)
     bad = [p for p in parts if p not in PARTS]
@@ -45,6 +53,13 @@ def body(inst):
     inst.progress(0.30, "fetching weights for %s" % ", ".join(parts))
     ids = [i for p in parts for i in PARTS[p]]
     inst.fetch_weights(ids, frac=(0.30, 0.95))
+    if "shape" in parts:
+        ckpt = os.path.join(inst.models_dir, "hunyuan3d21", "hunyuan3d-dit-v2-1", "model.fp16.ckpt")
+        st = ckpt[:-len(".ckpt")] + ".safetensors"
+        if not os.path.isfile(st) or os.path.getmtime(st) < os.path.getmtime(ckpt):
+            inst.progress(0.93, "converting the DiT checkpoint to safetensors (streamed loading)")
+            inst.smoke(py, CONVERT.replace("{here}", HERE).replace("{ckpt}", ckpt), timeout=1800)
+        inst.info["converted"] = {"file": st, "bytes": os.path.getsize(st)}
     inst.progress(0.96, "import smoke test")
     out = inst.smoke(py, SMOKE.replace("{src}", src))
     inst.info["smoke"] = out.strip().splitlines()[-3:]

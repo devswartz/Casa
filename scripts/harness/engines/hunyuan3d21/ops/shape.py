@@ -21,7 +21,7 @@ def run(req, params, ctx, src, weights=None):
     from hy3dshape.pipelines import Hunyuan3DDiTFlowMatchingPipeline
     from hy3dshape.postprocessors import FloaterRemover, DegenerateFaceRemover, FaceReducer
     if weights is None:
-        ckpt = genlib.model_path("hunyuan3d21/hunyuan3d-dit-v2-1/model.fp16.ckpt", req, "hunyuan3d21.dit")
+        ckpt = st_path(genlib.model_path("hunyuan3d21/hunyuan3d-dit-v2-1/model.fp16.ckpt", req, "hunyuan3d21.dit"))
         cfg = os.path.join(os.path.dirname(ckpt), "config.yaml")
     else:
         ckpt = genlib.model_path(weights["ckpt"], req, weights.get("model_id"))
@@ -29,21 +29,17 @@ def run(req, params, ctx, src, weights=None):
     ctx.model_files.append(ckpt)
     offload = params["offload"]
     dev = "cpu" if offload != "none" else "cuda"
-    # Upstream builds the 3.3B DiT in fp32 next to the loaded fp16 checkpoint (~23 GB host RAM, over harnessd's
-    # 20 GB GPU-class cap). Building it in fp16 (what the pipeline casts it to anyway) peaks at ~14 GB.
-    prev = torch.get_default_dtype()
-    torch.set_default_dtype(torch.float16)
-    try:
-        pipe = Hunyuan3DDiTFlowMatchingPipeline.from_single_file(ckpt, cfg, device=dev, dtype=torch.float16,
-                                                                 use_safetensors=ckpt.endswith(".safetensors"))
-    finally:
-        torch.set_default_dtype(prev)
-    genlib.free_cuda()
+    # Upstream's from_single_file holds the whole checkpoint in RAM next to a CPU-built model, then copies it to the
+    # GPU; on Windows (WDDM) GPU allocations also count as process commit, so that peaked over harnessd's 20 GB job
+    # cap. load_pipeline() builds the modules in fp16 directly on the device and streams each tensor from a
+    # safetensors file (install.py converts the .ckpt once), so commit stays near the model size.
+    pipe = load_pipeline(Hunyuan3DDiTFlowMatchingPipeline, ckpt, cfg, dev, torch.float16, ctx)
     if weights and weights.get("vae_ckpt"):
         from hy3dshape.models.autoencoders import ShapeVAE
         vck = genlib.model_path(weights["vae_ckpt"], req)
         ctx.model_files.append(vck)
         pipe.vae = _load_decoder_vae(ShapeVAE, vck, dev, torch.float16)
+    genlib.free_cuda()
     if offload == "model":
         pipe.enable_model_cpu_offload()
     if params["decoder"] == "flashvdm":
@@ -109,3 +105,64 @@ def _load_decoder_vae(cls, ckpt, device, dtype):
         raise genlib.OpError("engine_error", "VAE checkpoint %s does not fit ShapeVAE: missing %s, unexpected %s"
                              % (ckpt, bad[:5], list(res.unexpected_keys)[:5]))
     return model.to(device=device, dtype=dtype)
+
+
+def st_path(ckpt):
+    """The safetensors copy install.py writes next to a .ckpt (streamable without a full RAM copy)."""
+    st = ckpt[:-len(".ckpt")] + ".safetensors" if ckpt.endswith(".ckpt") else ckpt
+    if not os.path.isfile(st):
+        raise genlib.OpError("model_missing", "%s missing: reinstall the engine (harnessctl install engine hunyuan3d21) "
+                             "to convert %s" % (st, os.path.basename(ckpt)))
+    return st
+
+
+def load_pipeline(pipe_cls, st, cfg_path, device, dtype, ctx=None):
+    """Hunyuan3D pipeline from a single safetensors file whose keys are "<part>.<param>" (part = model, vae,
+    conditioner), the layout upstream's from_single_file reads. Modules are built in ``dtype`` on ``device`` and
+    every tensor is copied in place from the memory-mapped file. Strictness as upstream: model and conditioner
+    strict, vae non-strict (2.x VAEs may omit the encoder)."""
+    import torch
+    import yaml
+    from safetensors import safe_open
+    from hy3dshape.utils import instantiate_from_config
+    with open(cfg_path, "r", encoding="utf-8") as f:
+        cfg = yaml.safe_load(f)
+    prev_dtype = torch.get_default_dtype()
+    torch.set_default_dtype(dtype)
+    try:
+        with torch.device(device):
+            parts = {"model": instantiate_from_config(cfg["model"]), "vae": instantiate_from_config(cfg["vae"]),
+                     "conditioner": instantiate_from_config(cfg["conditioner"])}
+    finally:
+        torch.set_default_dtype(prev_dtype)
+    with safe_open(st, framework="pt", device="cpu") as f:
+        keys = list(f.keys())
+        for name, mod in parts.items():
+            want = mod.state_dict()
+            have = {k[len(name) + 1:]: k for k in keys if k.startswith(name + ".")}
+            if name == "conditioner" and not have:
+                continue
+            missing = [k for k in want if k not in have]
+            unexpected = [k for k in have if k not in want]
+            if name != "vae" and (missing or unexpected):
+                raise genlib.OpError("engine_error", "%s weights in %s do not fit the config: missing %s, unexpected %s"
+                                     % (name, st, missing[:5], unexpected[:5]))
+            with torch.no_grad():
+                for k, t in want.items():
+                    if k in have:
+                        t.copy_(f.get_tensor(have[k]))
+    return pipe_cls(vae=parts["vae"], model=parts["model"], scheduler=instantiate_from_config(cfg["scheduler"]),
+                    conditioner=parts["conditioner"], image_processor=instantiate_from_config(cfg["image_processor"]),
+                    device=device, dtype=dtype)
+
+
+def convert_ckpt(ckpt, st=None):
+    """One-time .ckpt -> safetensors with "<part>.<param>" keys (run by install.py in the engine venv)."""
+    import torch
+    from safetensors.torch import save_file
+    st = st or ckpt[:-len(".ckpt")] + ".safetensors"
+    sd = torch.load(ckpt, map_location="cpu", weights_only=True, mmap=True)
+    flat = {"%s.%s" % (part, k): v.contiguous() for part, d in sd.items() for k, v in d.items()}
+    save_file(flat, st + ".part", metadata={"format": "pt", "source": os.path.basename(ckpt)})
+    os.replace(st + ".part", st)
+    return st
