@@ -1,0 +1,14 @@
+{
+  "owner": "runner:workpc/95711655",
+  "saved_by": "worker 95711655 · Cribbage board@workpc",
+  "project": "Cribbage board",
+  "workflow": "print.prepare",
+  "version": "1.2.0",
+  "params": {},
+  "inputs": {
+    "mesh": {
+      "upload": "up_7c1f"
+    }
+  },
+  "save": "finals"
+}

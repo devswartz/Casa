@@ -18,6 +18,14 @@ No power-setting changes, nothing holds the PC awake, no firewall or security
 changes, nothing listens on the LAN. Fail visibly and never act on bad data.
 Credential steps (Hugging Face licences and tokens) are Devon's.
 
+**homepc facts** (probed 2026-12-06, `docs/ops/homepc-harness-probe.md`):
+Windows 11 Pro build 26300; Intel i9-14900, 24 cores / 32 threads; 64 GB RAM;
+RTX A2000 12 GB with ~10.8 GB free at idle (Devon's desktop apps hold the
+rest), driver 596.51 / CUDA 13.2; one drive `C:` with ~749 GB free; Blender
+5.2.1 LTS installed system-wide (the harness does not use it); **no** Python,
+MSVC, CUDA toolkit, uv, ffmpeg or 7-Zip; the agent runs as non-admin `devsw`;
+`LongPathsEnabled=0`, so every root stays short (`C:\harness`).
+
 ---
 
 ## 1. Overview and data flow
@@ -76,7 +84,7 @@ casa imagegen (existing op `comfy`) ── takes a GPU *lease* from harnessd fir
 C:\harness\
   daemon\venv\                      harnessd's venv (uv, Python 3.12)
   engines\<id>\                     one isolated install per engine
-     venv\  | blender-4.5.x-windows-x64\  | src\ (pinned git clone) …
+     venv\  | blender-5.2.x-windows-x64\  | src\ (pinned git clone) …
      installed.json                 what was actually installed: versions, lock sha, health result
   models\
      comfy\{checkpoints,diffusion_models,text_encoders,vae,controlnet,upscale_models,
@@ -90,8 +98,9 @@ C:\harness\
   tmp\                              uploads staging
 ```
 
-- Engine and model **code** lives in git (`harness/`, §11). **Nothing binary
+- Engine and model **code** lives in git (`scripts/harness/`, §11). **Nothing binary
   enters git**: no venvs, weights, Blender or outputs.
+- **No system Python.** `uv` fetches its own managed Pythons per user, so nothing needs admin and nothing touches the PC's PATH. ComfyUI's embedded 3.13 is left alone.
 - **Python envs**: `uv` (one static exe at `C:\harness\bin\uv.exe`) creates
   every venv and pins each one's Python (`uv python install`). Each engine has
   a `uv.lock`, and installs run `uv sync --frozen`. uv's cache hardlinks
@@ -107,7 +116,7 @@ C:\harness\
   needs one ComfyUI restart (`Stop/Start-ScheduledTask casa-comfyui`).
   Coordinate with the imagegen owner (WP4).
 
-### 2.2 `engine.json` (in the repo, `harness/engines/<id>/engine.json`)
+### 2.2 `engine.json` (in the repo, `scripts/harness/engines/<id>/engine.json`)
 
 ```json
 {
@@ -118,7 +127,7 @@ C:\harness\
   "source": {"repo": "https://github.com/Tencent-Hunyuan/Hunyuan3D-2.1", "commit": "<pinned sha>"},
   "runtime": {"kind": "venv", "python": "3.10", "lock": "uv.lock",
               "path": "C:\\harness\\engines\\hunyuan3d21\\venv"},
-  "entry": {"argv": ["{python}", "-I", "{repo}\\harness\\engines\\hunyuan3d21\\adapter.py", "{request}"]},
+  "entry": {"argv": ["{python}", "-I", "{repo}\\scripts\\harness\\engines\\hunyuan3d21\\adapter.py", "{request}"]},
   "ops": {
     "shape":   {"gpu": true,  "vram_mb": {"typical": 10000, "peak": 11000}, "timeout_s": 1200,
                 "inputs": {"image": "image"}, "outputs": {"mesh": "mesh/glb"},
@@ -135,11 +144,15 @@ C:\harness\
 }
 ```
 
+`entry.argv` placeholders: `{python}` (the engine venv's interpreter),
+`{blender}` (the pinned `blender.exe`), `{repo}` (the runner checkout), and
+`{request}` (the step's `request.json`).
+
 Fields: `id`, `version`, `source` (repo + pinned commit, or download URL +
 sha256), `runtime.kind` (`venv` | `blender` | `daemon-venv` | `exe`), `entry`
 argv template, and `ops`. Each op lists `gpu`, `vram_mb`, `timeout_s`, typed
 `inputs`/`outputs`, `params_schema` (JSON Schema) and an optional `low_vram`
-variant. Also `models` (ids into `harness/models.json`), `licence` (id into
+variant. Also `models` (ids into `scripts/harness/models.json`), `licence` (id into
 the licence table, §12) and `limits`. `health` is a cheap op the daemon runs
 after install and at startup (import torch, CUDA visible, models present).
 Results appear in capabilities.
@@ -182,16 +195,19 @@ then rename):
  "error": null}
 ```
 
-On failure: `ok:false` and `error: {code, message, detail?}`. The codes are
-`cuda_oom`, `bad_input`, `model_missing`, `engine_error` and `timeout`
-(timeout is set by the daemon). A missing or unparsable `response.json` after
-the process exits is `engine_crashed`, and the message includes the exit code
-and the last 40 stderr lines.
+On failure: `ok:false` and `error: {code, message, detail?}`. Codes an
+**adapter** may set: `cuda_oom`, `bad_input`, `model_missing`, `engine_error`,
+`script_error`, `outputs_missing`, `comfyui_down` and `disk_full`. Codes the
+**daemon** sets: `timeout`, and `engine_crashed` for a missing or unparsable
+`response.json` after the process exits (the message includes the exit code and
+the last 40 stderr lines). `gpu_busy_devon` exists only at job level (§3.3).
+`hx.fail()` refuses the daemon-only codes. An `ok:true` response must carry
+`outputs` and `error: null`.
 
 - **Progress**: stdout lines beginning `@@hx ` are JSON (`{"progress":0.42,
   "msg":"denoising 21/50"}`). The daemon parses them into the job record.
   Everything else goes to `stdout.txt` / `stderr.txt` in the step folder.
-- `harness/engines/_common/hx.py` (stdlib only, each adapter adds it to
+- `scripts/harness/engines/_common/hx.py` (stdlib only, each adapter adds it to
   `sys.path`) gives adapters `read_request()`, `progress()`, `write_response()`,
   `versions(pkgs)` and `fail(code, msg)`. Adapters import nothing else from
   the daemon.
@@ -206,9 +222,9 @@ and the last 40 stderr lines.
 
 | id | Runtime | GPU | Ops (initial) | Notes |
 |---|---|---|---|---|
-| `comfyui` | adapter over 61e75a7d's `C:\ComfyUI` | yes | `graph` (any API-format graph), `template` (a named graph in `harness/workflows/*/graph.json` with parameter bindings) | Custom nodes to add (WP4): `comfyui_controlnet_aux` (Depth Anything V2, DSINE normals, lineart, canny), `ComfyUI-segment-anything-2` (SAM 2.1), `ComfyUI-Florence2` (grounded masks), ComfyUI-native upscaling + Ultimate SD Upscale, Marigold (depth/normals, quality path), an inpaint crop-and-stitch node. Each pinned by commit in `harness/engines/comfyui/custom_nodes.json`. |
+| `comfyui` | adapter over 61e75a7d's `C:\ComfyUI` | yes | `graph` (any API-format graph), `template` (a named graph in `scripts/harness/workflows/*/graph.json` with parameter bindings) | Custom nodes to add (WP4): `comfyui_controlnet_aux` (Depth Anything V2, DSINE normals, lineart, canny), `ComfyUI-segment-anything-2` (SAM 2.1), `ComfyUI-Florence2` (grounded masks), ComfyUI-native upscaling + Ultimate SD Upscale, Marigold (depth/normals, quality path), an inpaint crop-and-stitch node. Each pinned by commit in `scripts/harness/engines/comfyui/custom_nodes.json`. |
 | `geometry` | venv, Py 3.12 | no | `validate`, `repair`, `boolean`, `transform`/`scale_to`, `decimate`, `lods`, `collision`, `cadquery` (run a CadQuery script → STEP + mesh), `heightmap_to_solid`, `normal_from_height`, `export` (STL/3MF/GLB/OBJ/PLY/STEP), `preview_raster` (fallback renderer), `thickness_map` | `cadquery`, `trimesh`, `manifold3d`, `pymeshlab`, `meshoptimizer` bindings (fallback: the `gltfpack` CLI, same project), `embreex` (trimesh ray acceleration), `coacd` (convex decomposition), `lib3mf` (3MF with units). |
-| `blender` | portable **Blender 4.5 LTS** zip | per op | `render_previews`, `uv_unwrap` (smart project / Lightmap pack / seams-from-angle), `bake` (high→low: normal, AO, curvature, base color, ORM; Cycles, cage extrusion), `retopo` (QuadriFlow or Instant Meshes CLI, then shrinkwrap), `remesh_voxel`, `sculpt_ops` (multires/voxel remesh/smooth via scripted operators), `assemble` (import, place, join, parent), `rig` (Rigify metarig fit, automatic weights; template armatures), `export_gltf`, `script` | Instant Meshes (BSD) binary ships in `engines\blender\tools\`. GPU: Cycles via OptiX, and Eevee always uses the GPU. Pure modelling scripts may declare `gpu:false` (Cycles CPU, no Eevee), so they run in the CPU class. |
+| `blender` | pinned portable **Blender 5.2 LTS** zip (5.2.1, unpacked with `tar.exe`, isolated from Devon's system install under `C:\Program Files\Blender Foundation`) | per op | `render_previews`, `uv_unwrap` (smart project / Lightmap pack / seams-from-angle), `bake` (high→low: normal, AO, curvature, base color, ORM; Cycles, cage extrusion), `retopo` (QuadriFlow or Instant Meshes CLI, then shrinkwrap), `remesh_voxel`, `sculpt_ops` (multires/voxel remesh/smooth via scripted operators), `assemble` (import, place, join, parent), `rig` (Rigify metarig fit, automatic weights; template armatures), `export_gltf`, `script` | Instant Meshes (BSD) binary ships in `engines\blender\tools\`. GPU: Cycles via OptiX, and Eevee always uses the GPU. Pure modelling scripts may declare `gpu:false` (Cycles CPU, no Eevee), so they run in the CPU class. |
 | `hunyuan3d21` | venv, Py 3.10, pinned commit | yes | `shape`, `texture` (PBR), `health` | Shape fits in 12 GB. Paint at defaults is ~21 GB (published), so it needs offload and must be benchmarked. If it cannot fit, `texture` falls back to the workflow route §8 `3d.texture.project` (ComfyUI multi-view → Blender projection bake). Needs the custom rasterizer and differentiable-renderer CUDA extensions (see §12 "Windows builds"). |
 | `sf3d` | venv, Py 3.11 | yes | `image_to_asset` (UV-unwrapped textured GLB, ~0.5 s run) | Gated on HF (Devon's step). Small VRAM, so it is the fast preview generator. |
 | `spar3d` | venv, Py 3.11 | yes | `image_to_asset`, `edit_points` (point-cloud stage editable between steps) | Gated (Devon's step). The point cloud is kept as an intermediate output. |
@@ -284,7 +300,7 @@ Job id: `hj_<yyyymmdd>_<hhmmss>_<6 hex>`. Sortable and readable.
 - One FIFO queue. Each **step** has a lock class taken from its op's `gpu`
   flag: `gpu` (exclusive; `gpu_slots: 1` by default, configurable in
   `C:\harness\state\config.json`) or `cpu` (concurrent, cap
-  `cpu_slots: 2`). A job holds the GPU lock only while a GPU step runs, so a
+  `cpu_slots: 2`, 8 threads and 8 GB each; a GPU step is capped at 20 GB, Q4). A job holds the GPU lock only while a GPU step runs, so a
   pipeline's CPU steps (repair, validate) do not block other jobs' GPU work.
 - `install` and `benchmark` jobs take the GPU lock for their whole run
   (benchmarks need an idle GPU, and installs must not race engine use).
@@ -439,8 +455,8 @@ them as outputs.
   "job_id": "hj_20261206_143210_a3f9c1", "kind": "workflow",
   "workflow": {"id": "3d.image_to_mesh.hunyuan21", "version": "1.0.0", "sha256": "…", "params": {…resolved…}},
   "harness": {"commit": "37b79fe…", "dirty": false, "daemon_version": "1.0.0"},
-  "host": {"machine": "homepc", "os": "Windows 11 10.0.26100", "gpu": "NVIDIA RTX A2000 12GB",
-           "driver": "5xx.xx", "cuda_runtime": "12.4", "vram_total_mb": 12282, "ram_gb": "to verify", "cpu": "…"},
+  "host": {"machine": "homepc", "os": "Windows 11 Pro 10.0.26300", "gpu": "NVIDIA RTX A2000 12GB",
+           "driver": "596.51", "cuda_runtime": "12.4", "vram_total_mb": 12282, "ram_gb": 64, "cpu": "Intel Core i9-14900 (24C/32T)"},
   "parents": ["hj_20261206_120001_0b11aa"],
   "inputs": [{"name": "ref", "path": "inputs/ref.png", "sha256": "…", "bytes": 812345,
               "origin": {"library": "a1b2c3d4e5f60718", "rev": 2}}],
@@ -509,7 +525,7 @@ them as outputs.
 }
 ```
 
-- **Profiles** (`harness/engines/geometry/profiles/*.json`) set thresholds
+- **Profiles** (`scripts/harness/engines/geometry/profiles/*.json`) set thresholds
   and which checks apply: `print.fdm_0.4` (min wall 1.2 mm, overhang 45°),
   `print.resin` (min wall 0.6 mm, plus open-cavity / drain-hole warning),
   `game.prop` (triangle budget, UV overlap 0%, texel density target),
@@ -575,7 +591,8 @@ them as outputs.
                  "engines": ["geometry", "blender"], "est_s": {"typical": 40}, "available": true, "missing": []}],
   "assets": {"count": 42, "kinds": {"hdri": 4, "mesh": 30, "material": 8}},
   "limits": {"max_upload_bytes": 2147483648, "chunk_bytes": 8388608, "max_steps": 64,
-             "max_queue": 32, "step_timeout_max_s": 7200, "job_timeout_max_s": 21600, "cpu_slots": 2, "gpu_slots": 1}
+             "max_queue": 32, "step_timeout_max_s": 7200, "job_timeout_max_s": 21600, "cpu_slots": 2, "gpu_slots": 1,
+             "cpu_threads": 8, "mem_cap_mb": {"gpu": 20480, "cpu": 8192}}
 }
 ```
 
@@ -589,7 +606,7 @@ them as outputs.
 
 ## 8. Workflow registry
 
-Files: `harness/workflows/<id>/<version>.json`, plus any ComfyUI graphs
+Files: `scripts/harness/workflows/<id>/<version>.json`, plus any ComfyUI graphs
 beside them (`graph.json`, API format). Workflows are immutable once merged:
 a change means a new version, and old versions stay runnable for
 reproduction.
@@ -767,16 +784,16 @@ makes them share the GPU lock. `comfy_status` gains nothing.
 ## 11. Repo layout and delivery
 
 ```
-harness/
+scripts/harness/
   README.md                  ops on homepc (install, logs, restart, prune)
   pyproject.toml, uv.lock    harnessd deps (fastapi, uvicorn, pydantic, nvidia-ml-py, pywin32 on Windows)
   harnessd/                  server.py api.py jobs.py queue.py gpu.py (lock, NVML, yield) spawn.py (Job Object)
                              workspace.py manifest.py hashcache.py uploads.py assets.py capabilities.py
                              workflows.py retention.py selfupdate.py power.py config.py
   harnessctl.py              CLI on homepc: install engine|model, health, status, gc, bench, token
-  schemas/                   *.v1.json JSON Schemas: engine, step-request, step-response, job, manifest,
-                             validation, capabilities, workflow, asset (the contract all WPs code against)
-  models.json                model catalogue: id, engine, files [{rel path, url, sha256, bytes}], licence, gated, vram
+  schemas/                   *.schema.json (draft 2020-12) + examples/: common, engine, step-request, step-response,
+                             job, manifest, validation, capabilities, workflow, models, asset, api (the contract all WPs code against)
+  models.json                model catalogue: id, engine, files [{file, url, sha256, size}], licence, gated, vram
   engines/_common/hx.py      stdlib-only adapter helper
   engines/<id>/              engine.json, adapter.py, ops/*.py, pyproject.toml + uv.lock, install.py, tests/
   engines/comfyui/custom_nodes.json, extra_model_paths.yaml.tmpl
@@ -791,7 +808,7 @@ src/harness.ts, src/harness-routes.ts, runner/src/harness.mjs, test/harness.test
 - **Delivery = the runner's own checkout, by pull.** homepc's runner is
   already a git checkout of this repo at `C:\casa-runner`, updated by casa's
   Update button (`self_update`: fetch, ff-only, refuses a dirty tree). The
-  daemon **runs from `C:\casa-runner\harness`** and **writes nothing into
+  daemon **runs from `C:\casa-runner\scripts\harness`** and **writes nothing into
   it**: venvs, models, jobs and state are all under `C:\harness`. That keeps
   the tree clean so runner updates are never refused.
 - **Daemon updates**: harnessd records the commit it started on. When idle
@@ -814,7 +831,7 @@ src/harness.ts, src/harness-routes.ts, runner/src/harness.mjs, test/harness.test
   `C:\harness\state\logs\harnessd.log`, rotated at 10 MB × 5.
 - **Bootstrap** (Devon or a homepc worker, not elevated, once):
   `git -C C:\casa-runner pull`, then `powershell -NoProfile -ExecutionPolicy
-  Bypass -File C:\casa-runner\harness\windows\install-harness.ps1 -Root
+  Bypass -File C:\casa-runner\scripts\harness\windows\install-harness.ps1 -Root
   C:\harness -Start`. It is idempotent: it fetches uv, creates the daemon
   venv, makes the token, registers the task, and starts the daemon. Engines
   are installed afterwards, one install job each.
@@ -823,7 +840,7 @@ src/harness.ts, src/harness-routes.ts, runner/src/harness.mjs, test/harness.test
 
 ### 12.1 Benchmark plan
 
-- Job kind `benchmark` (`harness/bench/suite.json`) holds the GPU lock and
+- Job kind `benchmark` (`scripts/harness/bench/suite.json`) holds the GPU lock and
   refuses to start if Devon is using the GPU. It does 1 cold run (model
   unloaded) plus 3 warm runs per configuration, with fixed seeds.
 - **Image suite**: 6 prompts (product shot, character, line-art engraving,
@@ -937,7 +954,15 @@ story.
 
 ## 14. Build phases and work packages
 
-All file scopes are disjoint. The schemas in §2–§8 are the contract.
+All file scopes are disjoint. The schemas in §2–§8 are the contract; WP0 turns them into
+`scripts/harness/schemas/*.schema.json` (+ `examples/`, one valid example each,
+`api.<def>.json` for the HTTP bodies in `api.schema.json#/$defs/<def>`).
+Conventions fixed there: `job` and `capabilities` are open at the top level
+(casa adds `manifest`/`validation_summary`/`previews` and `online`/`machine`
+to its answers); `step-request` also carries `args`, `script` and
+`declared_outputs` for script steps (§4.2); `validation.pass` is `null` for
+the `generic` profile and can never be `true` for a print profile when
+`units.assumed` is true (§6.1).
 **WP0** turns them into JSON Schema files first (half a day), and the other
 WPs code against those schemas, not against each other's code. Only one WP
 at a time uses homepc's GPU, so the manager serialises homepc install and
@@ -945,15 +970,15 @@ benchmark work.
 
 | WP | Scope (files) | Delivers | Where it can run | Depends on |
 |---|---|---|---|---|
-| **WP0 contracts** | `harness/schemas/**`, `harness/engines/_common/hx.py`, `harness/models.json` (skeleton) | JSON Schemas + validator test, adapter helper | CT105 | this doc |
-| **WP1 core daemon** | `harness/harnessd/**`, `harness/harnessctl.py`, `harness/pyproject.toml`, `harness/windows/**`, `harness/tests/**`, `harness/README.md` | API, queue, GPU lock + lease + yield, spawn (Job Object), workspaces, manifest + hash cache, uploads, assets, capabilities, retention, self-update, power/sleep detection, supervisor task; a `fake` engine for tests | CT105 (Linux tests) → homepc bootstrap | WP0 |
-| **WP2 geometry engine** | `harness/engines/geometry/**` | all geometry ops, validation report + profiles, wall thickness, UV metrics, LODs, CoACD collision, CadQuery, heightmap→solid, exports incl. 3MF with units, `preview_raster` | CT105 (Linux; Windows smoke on homepc) | WP0 |
-| **WP3 blender engine** | `harness/engines/blender/**` | `render_previews` (+ thickness/uv variants), uv_unwrap, bake, retopo (QuadriFlow + Instant Meshes), assemble, rig, export_gltf, script | CT105 (Blender Linux, CPU/Eevee where available) → homepc | WP0 |
-| **WP4 ComfyUI adapter + image workflows + models** | `harness/engines/comfyui/**`, `harness/workflows/image.*/**`, `harness/workflows/3d.texture.project/**`, comfy entries in `models.json` | adapter, custom-node pins, `extra_model_paths.yaml`, Klein/SDXL/ControlNet/depth/normal/seg/upscale graphs; **plus the imagegen lease in `src/imagegen.ts`** (coordinate with 61e75a7d's branch) | homepc | WP0, WP1 for end-to-end |
-| **WP5 3D generators** | `harness/engines/{hunyuan3d21,sf3d,spar3d}/**`, `harness/engines/candidates/**`, their `models.json` entries, `harness/workflows/3d.image_to_*/**`, `3d.texture.hunyuan21` | adapters, pinned installs, Windows wheels (Q2), health ops, low-VRAM variants | homepc (one at a time) | WP0, WP1 |
-| **WP6 production workflows** | `harness/workflows/{print.*,game.*,cad.*,3d.relief_from_image}/**`, `harness/engines/geometry/profiles/*` additions agreed with WP2 | workflow JSONs + end-to-end tests on fixture meshes | CT105 with geometry+blender | WP2, WP3 ops (spec first) |
+| **WP0 contracts** | `scripts/harness/schemas/**`, `scripts/harness/engines/_common/hx.py`, `scripts/harness/models.json` (skeleton), `scripts/harness/tests/test_schemas.py`, `scripts/harness/README.md` (dev quickstart), `scripts/harness/.gitignore`, `scripts/harness/requirements-dev.txt` | JSON Schemas + validator test, adapter helper | CT105 | this doc |
+| **WP1 core daemon** | `scripts/harness/harnessd/**`, `scripts/harness/harnessctl.py`, `scripts/harness/pyproject.toml`, `scripts/harness/windows/**`, `scripts/harness/tests/**` (except `test_schemas.py`), `scripts/harness/README.md` (extends WP0's with the homepc ops sections) | API, queue, GPU lock + lease + yield, spawn (Job Object), workspaces, manifest + hash cache, uploads, assets, capabilities, retention, self-update, power/sleep detection, supervisor task; a `fake` engine for tests | CT105 (Linux tests) → homepc bootstrap | WP0 |
+| **WP2 geometry engine** | `scripts/harness/engines/geometry/**` | all geometry ops, validation report + profiles, wall thickness, UV metrics, LODs, CoACD collision, CadQuery, heightmap→solid, exports incl. 3MF with units, `preview_raster` | CT105 (Linux; Windows smoke on homepc) | WP0 |
+| **WP3 blender engine** | `scripts/harness/engines/blender/**` | `render_previews` (+ thickness/uv variants), uv_unwrap, bake, retopo (QuadriFlow + Instant Meshes), assemble, rig, export_gltf, script | CT105 (Blender Linux, CPU/Eevee where available) → homepc | WP0 |
+| **WP4 ComfyUI adapter + image workflows + models** | `scripts/harness/engines/comfyui/**`, `scripts/harness/workflows/image.*/**`, `scripts/harness/workflows/3d.texture.project/**`, comfy entries in `models.json` | adapter, custom-node pins, `extra_model_paths.yaml`, Klein/SDXL/ControlNet/depth/normal/seg/upscale graphs; **plus the imagegen lease in `src/imagegen.ts`** (coordinate with 61e75a7d's branch) | homepc | WP0, WP1 for end-to-end |
+| **WP5 3D generators** | `scripts/harness/engines/{hunyuan3d21,sf3d,spar3d}/**`, `scripts/harness/engines/candidates/**`, their `models.json` entries, `scripts/harness/workflows/3d.image_to_*/**`, `3d.texture.hunyuan21` | adapters, pinned installs, Windows wheels (Q2), health ops, low-VRAM variants | homepc (one at a time) | WP0, WP1 |
+| **WP6 production workflows** | `scripts/harness/workflows/{print.*,game.*,cad.*,3d.relief_from_image}/**`, `scripts/harness/engines/geometry/profiles/*` additions agreed with WP2 | workflow JSONs + end-to-end tests on fixture meshes | CT105 with geometry+blender | WP2, WP3 ops (spec first) |
 | **WP7 casa surface** | `src/harness.ts`, `src/harness-routes.ts`, `src/server.ts` wiring, `runner/src/harness.mjs` (+ registration in `runner/src/team.mjs`/`runner.mjs`), `test/harness.test.mjs`, `runner/test/harness.test.mjs` | op `harness` + allow-list, routes, chunked relay, MCP tools, wake, Library saves | CT105 (fake daemon) | WP0 (API shapes) |
-| **WP8 benchmarks** | `harness/bench/**` | suite, runner, report, first results table → engine defaults | homepc | WP4, WP5 installed |
+| **WP8 benchmarks** | `scripts/harness/bench/**` | suite, runner, report, first results table → engine defaults | homepc | WP4, WP5 installed |
 
 Phases:
 
@@ -982,9 +1007,21 @@ stated in its report, and no deploy (the manager merges and deploys).
 - **Q3 Gated models**: SF3D, SPAR3D and FLUX.2 Klein 9B need Devon's HF
   licence acceptance (plus download or a token at
   `C:\harness\secrets\hf_token`).
-- **Q4 homepc RAM and CPU**: not known here. They set `cpu_slots`, the Job
-  Object memory cap, and whether Hunyuan paint offload is viable. Read them at
-  WP1 bootstrap.
+- **Q4 homepc RAM and CPU (resolved)**: homepc is an i9-14900 (24C/32T) with
+  64 GB RAM (~46 GB free at the probe), see `docs/ops/homepc-harness-probe.md`.
+  Defaults, all in `C:\harness\state\config.json` and reported in
+  capabilities `limits`: **`cpu_slots: 2`**, **`cpu_threads: 8`** per CPU step
+  (set as `OMP_NUM_THREADS`/`MKL_NUM_THREADS`/`NUMEXPR_NUM_THREADS` and the
+  embree/pymeshlab thread count), and a Job Object memory cap of **20 GB per
+  GPU step** and **8 GB per CPU step**. Reason: the harness shares the PC with
+  Devon, so the worst case is 8 GB × 2 CPU steps + 1 GPU step = 36 GB, which
+  keeps ~10 GB of the ~46 GB free at idle in reserve, and 16 of 32 threads
+  stay free. Steps already run at BELOW_NORMAL priority. 20 GB for a GPU step
+  covers Hunyuan3D paint with sequential CPU offload (published weights plus
+  activations well under that). Whether the offload is *fast enough* stays a
+  WP5 benchmark question: RAM no longer blocks it. A step that hits its cap
+  fails `engine_error` with "memory cap exceeded"; callers may raise the cap
+  per step up to 32 GB.
 - **Q5 Yield thresholds**: the 30% util / +1.5 GB defaults need tuning on
   homepc with Devon's real use. Is failing fast (rather than waiting) the
   right default?

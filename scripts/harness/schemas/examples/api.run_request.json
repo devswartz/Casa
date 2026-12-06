@@ -1,0 +1,23 @@
+{
+  "sid": "95711655-aaaa-bbbb-cccc-1234567890ab",
+  "workflow": "print.prepare",
+  "version": "1.2.0",
+  "params": {
+    "units": "mm",
+    "target_size_mm": [
+      84.2,
+      40,
+      12.5
+    ]
+  },
+  "inputs": {
+    "mesh": {
+      "upload": "up_7c1f"
+    }
+  },
+  "title": "cribbage peg",
+  "project": "Cribbage board",
+  "save": "finals",
+  "wake": false,
+  "wait_for_gpu_s": 600
+}

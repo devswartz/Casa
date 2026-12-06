@@ -1,0 +1,109 @@
+{
+  "schema": "harness.workflow/1",
+  "id": "print.prepare",
+  "version": "1.2.0",
+  "summary": "Repair, scale, validate wall thickness, export STL + 3MF, preview",
+  "params_schema": {
+    "type": "object",
+    "properties": {
+      "units": {
+        "enum": [
+          "mm",
+          "cm",
+          "m",
+          "in"
+        ],
+        "default": "mm"
+      },
+      "target_size_mm": {
+        "type": "array",
+        "items": {
+          "type": "number"
+        }
+      },
+      "profile": {
+        "default": "print.fdm_0.4"
+      },
+      "allow_invalid": {
+        "type": "boolean",
+        "default": false
+      }
+    }
+  },
+  "inputs": {
+    "mesh": {
+      "kind": "mesh",
+      "required": true
+    }
+  },
+  "steps": [
+    {
+      "name": "repair",
+      "engine": "geometry",
+      "op": "repair",
+      "inputs": {
+        "mesh": "input:mesh"
+      },
+      "params": {
+        "close_holes": true,
+        "fix_normals": true,
+        "remove_small_components_pct": 0.5
+      }
+    },
+    {
+      "name": "scale",
+      "engine": "geometry",
+      "op": "scale_to",
+      "inputs": {
+        "mesh": "step:repair/mesh"
+      },
+      "params": {
+        "units": "{{units}}",
+        "size_mm": "{{target_size_mm}}"
+      }
+    },
+    {
+      "name": "validate",
+      "engine": "geometry",
+      "op": "validate",
+      "inputs": {
+        "mesh": "step:scale/mesh"
+      },
+      "params": {
+        "profile": "{{profile}}"
+      }
+    },
+    {
+      "name": "export",
+      "engine": "geometry",
+      "op": "export",
+      "inputs": {
+        "mesh": "step:scale/mesh",
+        "report": "step:validate/report"
+      },
+      "params": {
+        "formats": [
+          "stl",
+          "3mf"
+        ],
+        "require_pass": "{{!allow_invalid}}"
+      }
+    },
+    {
+      "name": "preview",
+      "engine": "blender",
+      "op": "render_previews",
+      "inputs": {
+        "mesh": "step:scale/mesh",
+        "thickness": "step:validate/report"
+      },
+      "continue_on_error": true
+    }
+  ],
+  "finals": [
+    "export/stl",
+    "export/3mf",
+    "preview/contact",
+    "validate/report"
+  ]
+}

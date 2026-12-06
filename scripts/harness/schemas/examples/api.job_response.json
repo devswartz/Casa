@@ -1,0 +1,83 @@
+{
+  "schema": "harness.job/1",
+  "id": "hj_20261206_143210_a3f9c1",
+  "kind": "workflow",
+  "workflow": {
+    "id": "3d.image_to_mesh.hunyuan21",
+    "version": "1.0.0"
+  },
+  "state": "running",
+  "open": false,
+  "attempt": 1,
+  "owner": "runner:workpc/95711655",
+  "saved_by": "worker 95711655 · Cribbage board@workpc",
+  "project": "Cribbage board",
+  "title": "oak leaf relief",
+  "lock_class": "gpu",
+  "position": null,
+  "holder_ahead": null,
+  "steps": [
+    {
+      "n": 1,
+      "name": "gen",
+      "engine": "comfyui",
+      "op": "template",
+      "state": "done",
+      "started_at": "2026-12-06T14:32:10Z",
+      "finished_at": "2026-12-06T14:33:00Z",
+      "progress": 1.0,
+      "error": null,
+      "outputs": [
+        {
+          "name": "image",
+          "path": "steps/001-gen/outputs/image.png",
+          "kind": "image/png",
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "bytes": 912345
+        }
+      ]
+    },
+    {
+      "n": 2,
+      "name": "shape",
+      "engine": "hunyuan3d21",
+      "op": "shape",
+      "state": "running",
+      "started_at": "2026-12-06T14:33:05Z",
+      "finished_at": null,
+      "progress": 0.42,
+      "progress_msg": "denoising 21/50",
+      "error": null,
+      "outputs": []
+    }
+  ],
+  "outputs": [
+    {
+      "name": "mesh",
+      "path": "outputs/mesh.glb",
+      "kind": "mesh/glb",
+      "final": true,
+      "library": null
+    }
+  ],
+  "validation": "validation/final.json",
+  "previews": [
+    "previews/contact.png"
+  ],
+  "error": null,
+  "created_at": "2026-12-06T14:32:10Z",
+  "started_at": "2026-12-06T14:32:10Z",
+  "finished_at": null,
+  "parents": [],
+  "pinned": false,
+  "manifest": {
+    "steps": 2
+  },
+  "validation_summary": {
+    "profile": "print.fdm_0.4",
+    "pass": false,
+    "failed_checks": [
+      "min_wall"
+    ]
+  }
+}

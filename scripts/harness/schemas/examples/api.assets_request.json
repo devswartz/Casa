@@ -1,0 +1,11 @@
+{
+  "sid": "95711655-aaaa-bbbb-cccc-1234567890ab",
+  "action": "add",
+  "job": "hj_20261206_143210_a3f9c1",
+  "path": "outputs/mesh.glb",
+  "kind": "mesh",
+  "title": "oak leaf",
+  "tags": [
+    "relief"
+  ]
+}

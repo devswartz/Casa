@@ -1,0 +1,52 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://casa.local/harness/schemas/common.schema.json",
+  "title": "harness shared definitions",
+  "$defs": {
+    "job_id": {"type": "string", "pattern": "^hj_[0-9]{8}_[0-9]{6}_[0-9a-f]{6}$"},
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "timestamp": {"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$"},
+    "relpath": {
+      "description": "Path relative to a job root: no drive letter, no ADS colon, no leading slash, no '..' segment.",
+      "type": "string", "minLength": 1,
+      "pattern": "^(?!/)(?!\\\\)(?![A-Za-z]:)(?!.*:)(?!(.*[/\\\\])?\\.\\.([/\\\\]|$)).+$"
+    },
+    "engine_id": {"type": "string", "pattern": "^[a-z][a-z0-9_]*(/[a-z0-9_]+)?$"},
+    "op_name": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"},
+    "kind": {
+      "description": "Artefact kind, e.g. image/png, mesh/glb, texture, texture[] (array form only in engine.json inputs/outputs).",
+      "type": "string", "pattern": "^[a-z0-9_]+(/[a-z0-9.+_-]+)?(\\[\\])?$"
+    },
+    "semver": {"type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+([-+][0-9A-Za-z.-]+)?$"},
+    "owner": {"type": "string", "pattern": "^(runner:[a-z0-9_-]+/[0-9a-f]{8}|admin)$"},
+    "error_code": {
+      "description": "Adapter-set: cuda_oom bad_input model_missing engine_error script_error outputs_missing comfyui_down disk_full. Daemon-set: timeout engine_crashed. Job-level only: gpu_busy_devon.",
+      "enum": ["cuda_oom", "bad_input", "model_missing", "engine_error", "script_error", "outputs_missing",
+               "comfyui_down", "disk_full", "timeout", "engine_crashed", "gpu_busy_devon"]
+    },
+    "error": {
+      "type": "object", "required": ["code", "message"], "additionalProperties": false,
+      "properties": {
+        "code": {"$ref": "#/$defs/error_code"},
+        "message": {"type": "string", "minLength": 1},
+        "detail": {}
+      }
+    },
+    "lock_class": {"enum": ["gpu", "cpu"]},
+    "job_state": {"enum": ["queued", "waiting_gpu", "running", "idle", "done", "failed", "interrupted", "cancelled"]},
+    "step_state": {"enum": ["queued", "waiting_gpu", "running", "done", "failed", "interrupted", "cancelled", "skipped"]},
+    "file_ref": {
+      "type": "object", "required": ["path", "bytes", "sha256"],
+      "properties": {
+        "path": {"$ref": "#/$defs/relpath"}, "bytes": {"type": "integer", "minimum": 0},
+        "sha256": {"$ref": "#/$defs/sha256"}, "kind": {"$ref": "#/$defs/kind"}
+      }
+    },
+    "input_ref": {
+      "description": "A step input reference: input:<name> | step:<name>/<output> | job:<job id>/<path> | asset:<id>[/<file>] | library:<item id>[@rev]",
+      "type": "string",
+      "pattern": "^(input:[A-Za-z0-9_.-]+|step:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+|job:hj_[0-9]{8}_[0-9]{6}_[0-9a-f]{6}/.+|asset:as_[a-z0-9_]+(/.+)?|library:[0-9a-f]+(@[0-9]+)?)$"
+    },
+    "licence_id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9.+-]*$"}
+  }
+}

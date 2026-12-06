@@ -1,0 +1,179 @@
+{
+  "$comment": "Skeleton. sha256 and size stay null until a file is installed and hashed once (install jobs verify sha256 then rename). hunyuan3d21.paint (multi-file) is added by WP5. All URLs and licences are to verify on the model page before install (docs/image-3d-harness.md §12.2). Each engine's own WP adds its entries.",
+  "schema": "harness.models/1",
+  "models": [
+    {
+      "id": "flux2.klein.4b",
+      "engine": "comfyui",
+      "files": [
+        {
+          "file": "comfy/diffusion_models/flux-2-klein-4b.safetensors",
+          "url": "https://huggingface.co/black-forest-labs/FLUX.2-klein-4B/resolve/main/flux-2-klein-4b.safetensors",
+          "sha256": null,
+          "size": null
+        }
+      ],
+      "licence": "apache-2.0",
+      "gated": false,
+      "commercial": "yes (to verify)",
+      "vram_mb": 8500,
+      "notes": "URL and licence to verify before install"
+    },
+    {
+      "id": "flux2.klein.9b",
+      "engine": "comfyui",
+      "files": [
+        {
+          "file": "comfy/diffusion_models/flux-2-klein-9b.safetensors",
+          "url": "https://huggingface.co/black-forest-labs/FLUX.2-klein-9B/resolve/main/flux-2-klein-9b.safetensors",
+          "sha256": null,
+          "size": null
+        }
+      ],
+      "licence": "flux-non-commercial",
+      "gated": true,
+      "commercial": "no (personal/non-commercial)",
+      "licence_url": "https://huggingface.co/black-forest-labs/FLUX.2-klein-9B",
+      "notes": "Gated: Devon accepts the licence on Hugging Face. URL to verify"
+    },
+    {
+      "id": "sdxl.base.1_0",
+      "engine": "comfyui",
+      "files": [
+        {
+          "file": "comfy/checkpoints/sd_xl_base_1.0.safetensors",
+          "url": "https://huggingface.co/stabilityai/stable-diffusion-xl-base-1.0/resolve/main/sd_xl_base_1.0.safetensors",
+          "sha256": null,
+          "size": null
+        }
+      ],
+      "licence": "openrail++-m",
+      "gated": false,
+      "commercial": "yes, use restrictions"
+    },
+    {
+      "id": "controlnet.union.sdxl",
+      "engine": "comfyui",
+      "files": [
+        {
+          "file": "comfy/controlnet/controlnet-union-sdxl-promax.safetensors",
+          "url": "https://huggingface.co/xinsir/controlnet-union-sdxl-1.0/resolve/main/diffusion_pytorch_model_promax.safetensors",
+          "sha256": null,
+          "size": null
+        }
+      ],
+      "licence": "apache-2.0",
+      "gated": false,
+      "commercial": "yes (to verify)"
+    },
+    {
+      "id": "depthanything.v2.small",
+      "engine": "comfyui",
+      "files": [
+        {
+          "file": "comfy/depthanything/depth_anything_v2_vits.pth",
+          "url": "https://huggingface.co/depth-anything/Depth-Anything-V2-Small/resolve/main/depth_anything_v2_vits.pth",
+          "sha256": null,
+          "size": null
+        }
+      ],
+      "licence": "apache-2.0",
+      "gated": false,
+      "commercial": "yes"
+    },
+    {
+      "id": "sam2.1.hiera_large",
+      "engine": "comfyui",
+      "files": [
+        {
+          "file": "comfy/sam2/sam2.1_hiera_large.pt",
+          "url": "https://huggingface.co/facebook/sam2.1-hiera-large/resolve/main/sam2.1_hiera_large.pt",
+          "sha256": null,
+          "size": null
+        }
+      ],
+      "licence": "apache-2.0",
+      "gated": false,
+      "commercial": "yes"
+    },
+    {
+      "id": "realesrgan.x4plus",
+      "engine": "comfyui",
+      "files": [
+        {
+          "file": "comfy/upscale_models/RealESRGAN_x4plus.pth",
+          "url": "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.0/RealESRGAN_x4plus.pth",
+          "sha256": null,
+          "size": null
+        }
+      ],
+      "licence": "bsd-3-clause",
+      "gated": false,
+      "commercial": "yes"
+    },
+    {
+      "id": "hunyuan3d21.dit",
+      "engine": "hunyuan3d21",
+      "files": [
+        {
+          "file": "hunyuan3d21/hunyuan3d-dit-v2-1/model.fp16.ckpt",
+          "url": "https://huggingface.co/tencent/Hunyuan3D-2.1/resolve/main/hunyuan3d-dit-v2-1/model.fp16.ckpt",
+          "sha256": null,
+          "size": null
+        }
+      ],
+      "licence": "tencent-hunyuan3d-2.1-community",
+      "gated": false,
+      "commercial": "yes within terms (excludes EU, UK, South Korea)",
+      "vram_mb": 10000
+    },
+    {
+      "id": "hunyuan3d21.vae",
+      "engine": "hunyuan3d21",
+      "files": [
+        {
+          "file": "hunyuan3d21/hunyuan3d-vae-v2-1/model.fp16.ckpt",
+          "url": "https://huggingface.co/tencent/Hunyuan3D-2.1/resolve/main/hunyuan3d-vae-v2-1/model.fp16.ckpt",
+          "sha256": null,
+          "size": null
+        }
+      ],
+      "licence": "tencent-hunyuan3d-2.1-community",
+      "gated": false
+    },
+    {
+      "id": "sf3d.model",
+      "engine": "sf3d",
+      "files": [
+        {
+          "file": "sf3d/model.safetensors",
+          "url": "https://huggingface.co/stabilityai/stable-fast-3d/resolve/main/model.safetensors",
+          "sha256": null,
+          "size": null
+        }
+      ],
+      "licence": "stability-ai-community",
+      "gated": true,
+      "commercial": "yes under USD 1M annual revenue",
+      "licence_url": "https://huggingface.co/stabilityai/stable-fast-3d",
+      "notes": "Gated: Devon's step"
+    },
+    {
+      "id": "spar3d.model",
+      "engine": "spar3d",
+      "files": [
+        {
+          "file": "spar3d/model.safetensors",
+          "url": "https://huggingface.co/stabilityai/stable-point-aware-3d/resolve/main/model.safetensors",
+          "sha256": null,
+          "size": null
+        }
+      ],
+      "licence": "stability-ai-community",
+      "gated": true,
+      "commercial": "yes under USD 1M annual revenue",
+      "licence_url": "https://huggingface.co/stabilityai/stable-point-aware-3d",
+      "notes": "Gated: Devon's step"
+    }
+  ]
+}

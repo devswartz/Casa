@@ -1,0 +1,28 @@
+{
+  "schema": "harness.step-request/1",
+  "job_id": "hj_20261206_143210_a3f9c1",
+  "step": 3,
+  "name": "shape",
+  "engine": "hunyuan3d21",
+  "op": "shape",
+  "params": {
+    "steps": 50,
+    "octree_resolution": 384,
+    "guidance": 5.0
+  },
+  "seed": 1234567,
+  "inputs": {
+    "image": "C:\\harness\\jobs\\hj_20261206_143210_a3f9c1\\steps\\002-rembg\\outputs\\image.png"
+  },
+  "models": {
+    "hunyuan3d21.dit": "C:\\harness\\models\\hunyuan3d21\\hunyuan3d-dit-v2-1\\model.fp16.ckpt"
+  },
+  "dirs": {
+    "work": "C:\\harness\\jobs\\hj_20261206_143210_a3f9c1\\work",
+    "out": "C:\\harness\\jobs\\hj_20261206_143210_a3f9c1\\steps\\003-shape\\outputs",
+    "previews": "C:\\harness\\jobs\\hj_20261206_143210_a3f9c1\\steps\\003-shape\\previews"
+  },
+  "device": "cuda:0",
+  "vram_budget_mb": 11000,
+  "timeout_s": 1200
+}

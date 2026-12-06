@@ -1,0 +1,97 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://casa.local/harness/schemas/capabilities.schema.json",
+  "title": "harness.capabilities/1 (GET /v1/capabilities)",
+  "type": "object",
+  "required": ["schema", "generated_at", "harness_commit", "api", "gpu", "disk", "engines", "models", "workflows", "assets", "limits"],
+  "properties": {
+    "schema": {"const": "harness.capabilities/1"},
+    "generated_at": {"$ref": "common.schema.json#/$defs/timestamp"},
+    "harness_commit": {"type": "string", "pattern": "^[0-9a-f]{7,40}$"},
+    "api": {"type": "integer", "minimum": 1},
+    "gpu": {
+      "type": "object", "required": ["name", "vram_total_mb", "vram_free_mb", "baseline_mb", "util_pct", "lock", "devon_busy", "comfyui"],
+      "additionalProperties": false,
+      "properties": {
+        "name": {"type": "string"}, "vram_total_mb": {"type": "integer"}, "vram_free_mb": {"type": "integer"},
+        "baseline_mb": {"type": "integer"}, "util_pct": {"type": "integer", "minimum": 0, "maximum": 100},
+        "lock": {"type": "object", "required": ["holder", "since", "queue"], "additionalProperties": false,
+                 "properties": {"holder": {"type": ["string", "null"]},
+                                "since": {"oneOf": [{"type": "null"}, {"$ref": "common.schema.json#/$defs/timestamp"}]},
+                                "queue": {"type": "integer", "minimum": 0}}},
+        "devon_busy": {"type": "boolean"},
+        "comfyui": {"type": "object", "required": ["up", "loaded_models"], "additionalProperties": false,
+                    "properties": {"up": {"type": "boolean"}, "loaded_models": {"type": "array", "items": {"type": "string"}}}}
+      }
+    },
+    "disk": {
+      "type": "object", "required": ["free_gb", "harness_gb", "floor_gb", "cap_gb"], "additionalProperties": false,
+      "properties": {"free_gb": {"type": "number"}, "harness_gb": {"type": "number"}, "floor_gb": {"type": "number"}, "cap_gb": {"type": "number"}}
+    },
+    "engines": {"type": "array", "items": {"$ref": "#/$defs/engine"}},
+    "models": {"type": "array", "items": {"$ref": "#/$defs/model"}},
+    "workflows": {"type": "array", "items": {"$ref": "#/$defs/workflow"}},
+    "assets": {
+      "type": "object", "required": ["count", "kinds"], "additionalProperties": false,
+      "properties": {"count": {"type": "integer", "minimum": 0},
+                     "kinds": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0}}}
+    },
+    "limits": {
+      "type": "object",
+      "required": ["max_upload_bytes", "chunk_bytes", "max_steps", "max_queue", "step_timeout_max_s", "job_timeout_max_s", "cpu_slots", "gpu_slots"],
+      "properties": {
+        "max_upload_bytes": {"type": "integer"}, "chunk_bytes": {"type": "integer"}, "max_steps": {"type": "integer"},
+        "max_queue": {"type": "integer"}, "step_timeout_max_s": {"type": "integer"}, "job_timeout_max_s": {"type": "integer"},
+        "cpu_slots": {"type": "integer", "minimum": 1}, "gpu_slots": {"type": "integer", "minimum": 1},
+        "cpu_threads": {"type": "integer", "minimum": 1, "description": "Threads a CPU step may use (OMP/MKL/embree cap)."},
+        "mem_cap_mb": {"type": "object", "properties": {"gpu": {"type": "integer"}, "cpu": {"type": "integer"}},
+                       "description": "Job Object memory cap per step, by lock class."}
+      }
+    }
+  },
+  "$defs": {
+    "op": {
+      "type": "object", "required": ["vram_mb", "est_s"],
+      "properties": {
+        "vram_mb": {"type": ["object", "null"], "properties": {"typical": {"type": "integer"}, "peak": {"type": "integer"}}},
+        "est_s": {"type": "object", "required": ["basis"],
+                  "properties": {"cold": {"type": ["number", "null"]}, "warm": {"type": ["number", "null"]},
+                                 "typical": {"type": ["number", "null"]}, "basis": {"type": "string"}}},
+        "params_schema": {"type": ["object", "null"]}
+      }
+    },
+    "engine": {
+      "type": "object", "required": ["id", "version", "installed", "healthy", "health_error", "gpu", "ops", "limits", "licence"],
+      "properties": {
+        "id": {"$ref": "common.schema.json#/$defs/engine_id"}, "version": {"type": "string"},
+        "installed": {"type": "boolean"}, "healthy": {"type": "boolean"}, "needs_install": {"type": "boolean"},
+        "health_error": {"type": ["string", "null"]}, "gpu": {"type": "boolean"},
+        "ops": {"type": "object", "additionalProperties": {"$ref": "#/$defs/op"}},
+        "limits": {"type": "array", "items": {"type": "string"}},
+        "licence": {"$ref": "common.schema.json#/$defs/licence_id"}
+      }
+    },
+    "model": {
+      "type": "object", "required": ["id", "engine", "files", "installed", "gated", "licence"],
+      "properties": {
+        "id": {"type": "string"}, "engine": {"$ref": "common.schema.json#/$defs/engine_id"},
+        "files": {"type": "array", "items": {"type": "object", "required": ["path", "bytes"],
+                                              "properties": {"path": {"type": "string"}, "bytes": {"type": "integer", "minimum": 0}}}},
+        "installed": {"type": "boolean"}, "gated": {"type": "boolean"},
+        "licence": {"$ref": "common.schema.json#/$defs/licence_id"}, "commercial": {"type": "string"},
+        "vram_mb": {"type": ["integer", "null"]}, "notes": {"type": "string"}
+      }
+    },
+    "workflow": {
+      "type": "object", "required": ["id", "version", "summary", "params_schema", "engines", "est_s", "available", "missing"],
+      "properties": {
+        "id": {"type": "string"}, "version": {"$ref": "common.schema.json#/$defs/semver"}, "summary": {"type": "string"},
+        "params_schema": {"type": "object"}, "engines": {"type": "array", "items": {"$ref": "common.schema.json#/$defs/engine_id"}},
+        "est_s": {"type": "object", "properties": {"typical": {"type": ["number", "null"]}}},
+        "available": {"type": "boolean"}, "missing": {"type": "array", "items": {"type": "string"}}
+      },
+      "if": {"properties": {"available": {"const": false}}},
+      "then": {"properties": {"missing": {"minItems": 1}}}
+    }
+  }
+}

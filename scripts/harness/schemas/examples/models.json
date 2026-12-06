@@ -1,0 +1,21 @@
+{
+  "schema": "harness.models/1",
+  "models": [
+    {
+      "id": "flux2.klein.4b",
+      "engine": "comfyui",
+      "licence": "apache-2.0",
+      "gated": false,
+      "commercial": "yes (to verify)",
+      "vram_mb": 8500,
+      "files": [
+        {
+          "file": "comfy/diffusion_models/flux-2-klein-4b.safetensors",
+          "url": "https://huggingface.co/black-forest-labs/FLUX.2-klein-4B/resolve/main/flux-2-klein-4b.safetensors",
+          "sha256": null,
+          "size": null
+        }
+      ]
+    }
+  ]
+}
