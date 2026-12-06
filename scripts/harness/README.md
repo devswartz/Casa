@@ -53,6 +53,11 @@ git -C C:\casa-runner pull
 powershell -NoProfile -ExecutionPolicy Bypass -File C:\casa-runner\scripts\harness\windows\install-harness.ps1 -Root C:\harness -Start
 ```
 
+`-Repo` is the checkout the daemon runs from (default `C:\casa-runner`, the runner's own checkout, once the
+harness is on main). Before that, or to test a branch, clone it anywhere and pass it: homepc was bootstrapped
+from `C:\harness\src` (a clone of a git bundle) with `-Repo C:\harness\src`; the task and supervisor keep
+that path. Re-run the installer with `-Repo C:\casa-runner` to switch (see `docs/ops/homepc-harness-bootstrap.md`).
+
 Idempotent. Fetches uv, installs Python 3.12 under `C:\harness\python`, `uv sync --frozen --no-dev` into
 `C:\harness\daemon\venv`, makes the token, copies the supervisor and registers task `casa-harness`
 (at logon + every 5 min, Interactive/Limited, hidden via `conhost --headless`, single instance by mutex,
@@ -60,8 +65,11 @@ no `-WakeToRun`, no power or firewall changes). Then install engines, one job ea
 
 ```
 set H=C:\harness\daemon\venv\Scripts\python.exe C:\casa-runner\scripts\harness\harnessctl.py
-%H% install engine geometry --wait
+%H% install engine geometry --wait          (waits up to --wait-gpu 3600 s if the GPU is busy)
 ```
+
+Smoke test of a live install (fake engine enabled in `state\config.json`, CPU only, kills and restarts the
+daemon once): `C:\harness\daemon\venv\Scripts\python.exe <repo>\scripts\harness\windows\smoke-harness.py [--selfupdate]`.
 
 An install job holds the GPU lock and runs `engines\<id>\install.py <request.json>` with the daemon's Python
 (it must write `C:\harness\engines\<id>\installed.json`: `python`/`blender` paths, `lock_sha256`), then the
