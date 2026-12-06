@@ -2344,6 +2344,39 @@ export class People {
     };
   }
 
+  /**
+   * The fixes behind the OPEN visit, for place-alerts' fast arrival path
+   * (src/place-alerts.ts `fastArrivalOk()`), READ-ONLY.
+   *
+   * Only for a visit at a named place. Per fix: time, reported accuracy and
+   * speed, and how far INSIDE the place's radius it sits (`depth_m`, negative
+   * when outside). Plus whether the collector has reported an exit from that
+   * place since the visit opened. Never coordinates — depth is a distance to
+   * a boundary, not a position.
+   */
+  arrivalEvidence(person: string): {
+    place_id: string; arrived_ms: number; exited: boolean;
+    fixes: Array<{ ts: number; accuracy: number | null; speed: number | null; depth_m: number }>;
+  } | null {
+    if (this.backfilling || !this.byKey.has(person)) return null;
+    const v = this.stateOf(person).visit;
+    if (!v || v.place_id === null) return null;
+    const place = this.places().find((q) => q.id === v.place_id);
+    if (!place) return null;
+    const rows = this.db.prepare(
+      'SELECT ts,lat,lon,accuracy,speed FROM location_points WHERE person=? AND ts>=? AND ts<=? ORDER BY ts ASC LIMIT 200',
+    ).all(person, v.arrived_ms, Date.now() + FUTURE_TOLERANCE_MS) as Array<{ ts: number; lat: number; lon: number; accuracy: number | null; speed: number | null }>;
+    return {
+      place_id: v.place_id,
+      arrived_ms: v.arrived_ms,
+      exited: this.exitedSince(person, v.place_id, v.arrived_ms),
+      fixes: rows.map((r) => ({
+        ts: r.ts, accuracy: r.accuracy, speed: r.speed,
+        depth_m: place.radius_m - haversineM(r.lat, r.lon, place.lat, place.lon),
+      })),
+    };
+  }
+
   private placeName(id: string | null, gap = false): string {
     // Not reporting is not being out. A gap row says so in the one place the
     // UI reads a label from.

@@ -19,7 +19,10 @@
  *     stretch has lasted the dwell (never shorter than the visit machine's own
  *     `CASA_LOCATION_MIN_DWELL_SEC`, so a stay casa later folds away as GPS
  *     noise can never have produced an alert). Coming back before the dwell
- *     cancels the pending departure. Boot seeds silently.
+ *     cancels the pending departure. Boot seeds silently. `fastArrivalOk()`
+ *     shortens only an ARRIVAL's dwell to 60 s when the phone reports it has
+ *     stopped inside with tight fixes; `nextDueMs()` + a per-person timer
+ *     re-evaluate the moment a dwell completes instead of on the 30 s tick.
  *  2. `judge()` — BAD DATA. An event older than `maxAgeMs` (a phone draining a
  *     backlog, a stream that was offline and caught up) is `stale`; one
  *     triggered by an implausible opening fix is `implausible`; the same
@@ -144,6 +147,92 @@ export function step(person: string, track: Track, obs: Observation, now: number
     events.push({ person, kind: 'arrive', place_id: obs.place_id, place_name: obs.place_name ?? obs.place_id, at_ms: obs.arrived_ms });
   }
   return { track: { confirmed: obs.place_id, confirmed_name: obs.place_name, leave_at: null }, events };
+}
+
+/**
+ * Gate 1b: the FAST ARRIVAL path. When may an arrival be believed before the
+ * full dwell?
+ *
+ * Measured on CT117 (2026-12-06, 58 arrivals): the phone's first fix inside a
+ * place lands within seconds of the crossing, and then the 180 s dwell is ~90%
+ * of the wait for the push. The dwell exists so a drive-by or a GPS blip never
+ * alerts. Evidence that rules both out does the same job sooner: the phone
+ * itself says it has STOPPED, inside the place, with a tight fix.
+ *
+ * All of these, or the normal dwell applies:
+ *  - a pending ARRIVAL at a named place (never a departure: leaving keeps its
+ *    full dwell), the opening fix plausible, no collector exit since it opened;
+ *  - at least `fastDwellMs` since the first fix inside;
+ *  - at least `minFixes` fixes in the visit, EVERY one with a known accuracy
+ *    no worse than `maxAccuracyM` and inside the radius — one coarse or edge
+ *    fix and the fast path is off for this visit (never act on bad data);
+ *  - the NEWEST fix: speed known and at most `maxSpeedMps` (stopped or on
+ *    foot — a drive-by is moving), firmly inside (its depth inside the radius
+ *    at least its own accuracy), and no older than `maxFixAgeMs`.
+ * judge() still runs afterwards, unchanged: stale, implausible, cooldown.
+ * Pure.
+ */
+export interface FastArrivalConfig {
+  fastDwellMs: number;
+  maxAccuracyM: number;
+  maxSpeedMps: number;
+  minFixes: number;
+  maxFixAgeMs: number;
+}
+
+export const FAST_ARRIVAL_DEFAULTS: FastArrivalConfig = {
+  fastDwellMs: 60_000,
+  maxAccuracyM: 25,
+  maxSpeedMps: 1.0,
+  minFixes: 2,
+  maxFixAgeMs: 2 * 60_000,
+};
+
+/** What People.arrivalEvidence() hands over: distances to the boundary, no coordinates. */
+export interface ArrivalEvidence {
+  place_id: string;
+  arrived_ms: number;
+  exited: boolean;
+  fixes: Array<{ ts: number; accuracy: number | null; speed: number | null; depth_m: number }>;
+}
+
+const finite = (x: unknown): x is number => typeof x === 'number' && Number.isFinite(x);
+
+/** True when `obs` is an arrival still waiting for its dwell. */
+export function pendingArrival(track: Track, obs: Observation): boolean {
+  return track.confirmed !== undefined && obs.place_id !== null && obs.place_id !== track.confirmed;
+}
+
+export function fastArrivalOk(track: Track, obs: Observation, ev: ArrivalEvidence | null | undefined, now: number, f: FastArrivalConfig): boolean {
+  if (!pendingArrival(track, obs) || obs.implausible || !ev) return false;
+  if (ev.place_id !== obs.place_id || ev.arrived_ms !== obs.arrived_ms || ev.exited) return false;
+  if (now - obs.arrived_ms < f.fastDwellMs) return false;
+  if (ev.fixes.length < Math.max(2, f.minFixes)) return false;
+  for (const x of ev.fixes) {
+    if (!finite(x.accuracy) || x.accuracy < 0 || x.accuracy > f.maxAccuracyM) return false;
+    if (!finite(x.depth_m) || x.depth_m < 0) return false;
+  }
+  const last = ev.fixes[ev.fixes.length - 1]!;
+  if (!finite(last.ts) || last.ts <= obs.arrived_ms || last.ts > now + FUTURE_TOLERANCE_MS || now - last.ts > f.maxFixAgeMs) return false;
+  if (!finite(last.speed) || last.speed < 0 || last.speed > f.maxSpeedMps) return false;
+  return last.depth_m >= (last.accuracy as number);
+}
+
+/**
+ * When the pending change (if any) next becomes decidable: the end of its
+ * dwell, or sooner when the fast path's evidence is already in and only the
+ * fast dwell is outstanding. Null when nothing is pending. Pure. The engine
+ * sets a timer for it, so a confirmation lands on time instead of on the next
+ * 30 s tick (the phone is usually silent by then).
+ */
+export function nextDueMs(track: Track, obs: Observation, ev: ArrivalEvidence | null | undefined, now: number, cfg: AlertConfig, f: FastArrivalConfig | null): number | null {
+  if (track.confirmed === undefined || obs.place_id === track.confirmed) return null;
+  let due = obs.arrived_ms + (obs.place_id === null ? cfg.leaveDwellMs : cfg.arriveDwellMs);
+  if (f && pendingArrival(track, obs)) {
+    const at = Math.max(now, obs.arrived_ms + f.fastDwellMs);
+    if (at < due && fastArrivalOk(track, obs, ev, at, f)) due = at;
+  }
+  return due;
 }
 
 export type Verdict = 'send' | 'stale' | 'implausible' | 'duplicate';
@@ -319,9 +408,13 @@ export interface AlertsDeps {
     /** Newest stored fix, for "arrived together". Absent → only the crossed-in rule applies. */
     lastPoint?(person: string): { ts: number; lat: number; lon: number; accuracy: number | null } | null;
     isPaused?(person: string, nowMs?: number): boolean;
+    /** The open visit's fixes as boundary distances, for the fast arrival path. Optional: without it every arrival waits the full dwell. */
+    arrivalEvidence?(person: string): ArrivalEvidence | null;
   };
   /** Arrived-together thresholds; TOGETHER_DEFAULTS when absent. */
   together?: TogetherConfig;
+  /** Fast arrival thresholds (see fastArrivalOk). `false` turns the fast path off. */
+  fast?: Partial<FastArrivalConfig> | false;
   /** Template picker, `n` → [0, n). Math.random when absent; tests pass seededPicker(). */
   pick?: (n: number) => number;
   /**
@@ -363,6 +456,10 @@ export class PlaceAlerts {
   readonly counts = { sent: 0, would_send: 0, failed: 0, pruned: 0, stale: 0, implausible: 0, duplicate: 0, quiet_hours: 0, together: 0 };
   /** `${person}|${place}` → until when that person's arrival there is suppressed (arrived together with someone). */
   private togetherUntil = new Map<string, { until: number; with: string }>();
+  /** Per-person timer for the moment a pending change's dwell completes. Only while start()ed. */
+  private dueTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  /** Arrivals confirmed by the fast path rather than the full dwell. */
+  fastArrivals = 0;
   last_error: string | null = null;
   last_error_at: number | null = null;
   /** Per-viewer last delivery problem, for that viewer's settings page. */
@@ -465,6 +562,8 @@ export class PlaceAlerts {
   stop(): void {
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
+    for (const t of this.dueTimers.values()) clearTimeout(t);
+    this.dueTimers.clear();
     this.db.close();
   }
 
@@ -481,16 +580,54 @@ export class PlaceAlerts {
       if (!obs) return [];
       const now = this.now();
       const before = this.loadTrack(person);
-      const { track, events } = step(person, before, obs, now, this.deps.cfg);
+      const { cfg, ev } = this.cfgFor(person, before, obs, now);
+      const { track, events } = step(person, before, obs, now, cfg);
       if (track.confirmed !== before.confirmed || track.leave_at !== before.leave_at || track.confirmed_name !== before.confirmed_name || before.confirmed === undefined) {
         this.saveTrack(person, track);
       }
+      this.scheduleDue(person, track, obs, ev, now);
       const out: AlertLogEntry[] = [];
       for (const e of events) out.push(await this.dispatch(e, obs, now));
       return out;
     } finally {
       this.busy.delete(person);
     }
+  }
+
+  private fastCfg(): FastArrivalConfig | null {
+    return this.deps.fast === false ? null : { ...FAST_ARRIVAL_DEFAULTS, ...(this.deps.fast ?? {}) };
+  }
+
+  /**
+   * The dwell config for this observation: the normal one, or — for a
+   * pending arrival the fast path vouches for — the arrival dwell shortened to
+   * the fast dwell. Reads evidence only while an arrival is pending.
+   */
+  private cfgFor(person: string, track: Track, obs: Observation, now: number): { cfg: AlertConfig; ev: ArrivalEvidence | null } {
+    const f = this.fastCfg();
+    if (!f || !pendingArrival(track, obs) || !this.deps.people.arrivalEvidence) return { cfg: this.deps.cfg, ev: null };
+    let ev: ArrivalEvidence | null = null;
+    try { ev = this.deps.people.arrivalEvidence(person); } catch { return { cfg: this.deps.cfg, ev: null }; }
+    if (now - obs.arrived_ms >= this.deps.cfg.arriveDwellMs || !fastArrivalOk(track, obs, ev, now, f)) return { cfg: this.deps.cfg, ev };
+    this.fastArrivals += 1;
+    const last = ev!.fixes[ev!.fixes.length - 1]!;
+    this.deps.log(`place-alerts: fast arrival ${person} at ${obs.place_name ?? obs.place_id} after ${Math.round((now - obs.arrived_ms) / 1000)} s (stopped ${last.speed} m/s, ±${Math.round(last.accuracy ?? 0)} m, ${ev!.fixes.length} fixes)`);
+    return { cfg: { ...this.deps.cfg, arriveDwellMs: Math.min(this.deps.cfg.arriveDwellMs, f.fastDwellMs) }, ev };
+  }
+
+  /** Re-evaluate exactly when the pending change becomes decidable, not on the next tick. */
+  private scheduleDue(person: string, track: Track, obs: Observation, ev: ArrivalEvidence | null, now: number): void {
+    const old = this.dueTimers.get(person);
+    if (old) { clearTimeout(old); this.dueTimers.delete(person); }
+    if (!this.timer) return; // not started (tests, mode off): the caller drives observe()
+    const due = nextDueMs(track, obs, ev, now, this.deps.cfg, this.fastCfg());
+    if (due === null) return;
+    const t = setTimeout(() => {
+      this.dueTimers.delete(person);
+      void this.observe(person).catch((err) => this.deps.log(`place-alerts: ${(err as Error).message}`));
+    }, Math.min(Math.max(0, due - now) + 50, this.deps.cfg.leaveDwellMs + this.deps.cfg.arriveDwellMs));
+    t.unref?.();
+    this.dueTimers.set(person, t);
   }
 
   private minuteOfDay(ms: number): number {
@@ -632,6 +769,7 @@ export class PlaceAlerts {
       mode: this.deps.mode,
       apns_configured: this.deps.push.configured(),
       ...this.counts,
+      fast_arrivals: this.fastArrivals,
       last_error: this.last_error,
       last_error_at: this.last_error_at,
       recent: this.recent.slice(0, 10),
