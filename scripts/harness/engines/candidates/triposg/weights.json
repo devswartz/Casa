@@ -1,0 +1,93 @@
+{
+ "$comment": "Install manifest for candidates/triposg (same shape as models.json entries). URLs pin the HF revision.",
+ "schema": "harness.models/1",
+ "models": [
+  {
+   "id": "triposg.model",
+   "engine": "candidates/triposg",
+   "licence": "mit",
+   "gated": false,
+   "commercial": "yes",
+   "licence_url": "https://huggingface.co/VAST-AI/TripoSG",
+   "vram_mb": 8000,
+   "notes": "TripoSG 1.5B rectified-flow DiT + SDF VAE + DINOv2 image encoder",
+   "files": [
+    {
+     "file": "triposg/feature_extractor_dinov2/preprocessor_config.json",
+     "url": "https://huggingface.co/VAST-AI/TripoSG/resolve/2c1c516d22d58db486a058d98d31bb6177344e06/feature_extractor_dinov2/preprocessor_config.json",
+     "sha256": null,
+     "size": 436,
+     "git_sha1": "ff5b47c2edcd1d3556d63c01a65d93b58b9efce1"
+    },
+    {
+     "file": "triposg/image_encoder_dinov2/config.json",
+     "url": "https://huggingface.co/VAST-AI/TripoSG/resolve/2c1c516d22d58db486a058d98d31bb6177344e06/image_encoder_dinov2/config.json",
+     "sha256": null,
+     "size": 1104,
+     "git_sha1": "c3f240c5cdb94dca9e2a4062ac0270bbe3d3c2e6"
+    },
+    {
+     "file": "triposg/image_encoder_dinov2/model.safetensors",
+     "url": "https://huggingface.co/VAST-AI/TripoSG/resolve/2c1c516d22d58db486a058d98d31bb6177344e06/image_encoder_dinov2/model.safetensors",
+     "sha256": "399fba97a95f22c36834418bc69373364a99af3a1153da1c0fb31db567c92e23",
+     "size": 1217522888
+    },
+    {
+     "file": "triposg/model_index.json",
+     "url": "https://huggingface.co/VAST-AI/TripoSG/resolve/2c1c516d22d58db486a058d98d31bb6177344e06/model_index.json",
+     "sha256": null,
+     "size": 525,
+     "git_sha1": "0afa776ede6a8db5688a859f9d2d3e3bf7c0bb6c"
+    },
+    {
+     "file": "triposg/scheduler/scheduler_config.json",
+     "url": "https://huggingface.co/VAST-AI/TripoSG/resolve/2c1c516d22d58db486a058d98d31bb6177344e06/scheduler/scheduler_config.json",
+     "sha256": null,
+     "size": 158,
+     "git_sha1": "da0fa53502688a5768223aa7f446473365ca9b1d"
+    },
+    {
+     "file": "triposg/transformer/config.json",
+     "url": "https://huggingface.co/VAST-AI/TripoSG/resolve/2c1c516d22d58db486a058d98d31bb6177344e06/transformer/config.json",
+     "sha256": null,
+     "size": 191,
+     "git_sha1": "a21d98d45b148c4831a53e002a4be20744e82b37"
+    },
+    {
+     "file": "triposg/transformer/diffusion_pytorch_model.safetensors",
+     "url": "https://huggingface.co/VAST-AI/TripoSG/resolve/2c1c516d22d58db486a058d98d31bb6177344e06/transformer/diffusion_pytorch_model.safetensors",
+     "sha256": "9192b5923f7b605b394192809aa2ceb73bf0f4009674d8e3b999b45bb97d4bf2",
+     "size": 5758280104
+    },
+    {
+     "file": "triposg/vae/config.json",
+     "url": "https://huggingface.co/VAST-AI/TripoSG/resolve/2c1c516d22d58db486a058d98d31bb6177344e06/vae/config.json",
+     "sha256": null,
+     "size": 335,
+     "git_sha1": "c5d72c0a6aecccd736df57dcecd42212ed35c449"
+    },
+    {
+     "file": "triposg/vae/diffusion_pytorch_model.safetensors",
+     "url": "https://huggingface.co/VAST-AI/TripoSG/resolve/2c1c516d22d58db486a058d98d31bb6177344e06/vae/diffusion_pytorch_model.safetensors",
+     "sha256": "a2e667c24927a5a35e5f19fcb4c75890e9399aa966b6db8131d7df733a750c8b",
+     "size": 970685468
+    }
+   ]
+  },
+  {
+   "id": "rembg.birefnet_general",
+   "engine": "candidates/triposg",
+   "licence": "mit",
+   "gated": false,
+   "commercial": "yes",
+   "files": [
+    {
+     "file": "rembg/BiRefNet-general-epoch_244.onnx",
+     "url": "https://github.com/danielgatis/rembg/releases/download/v0.0.0/BiRefNet-general-epoch_244.onnx",
+     "sha256": null,
+     "size": 972666916
+    }
+   ]
+  }
+ ]
+}

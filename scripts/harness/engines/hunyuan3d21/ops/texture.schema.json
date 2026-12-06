@@ -1,0 +1,102 @@
+{
+ "$schema": "https://json-schema.org/draft/2020-12/schema",
+ "type": "object",
+ "additionalProperties": false,
+ "properties": {
+  "views": {
+   "type": "integer",
+   "minimum": 6,
+   "maximum": 9,
+   "default": 6
+  },
+  "view_resolution": {
+   "enum": [
+    512,
+    768
+   ],
+   "default": 512
+  },
+  "steps": {
+   "type": "integer",
+   "minimum": 4,
+   "maximum": 50,
+   "default": 15
+  },
+  "guidance": {
+   "type": "number",
+   "minimum": 1.0,
+   "maximum": 10.0,
+   "default": 3.0
+  },
+  "render_size": {
+   "enum": [
+    1024,
+    2048
+   ],
+   "default": 2048
+  },
+  "texture_size": {
+   "enum": [
+    1024,
+    2048,
+    4096
+   ],
+   "default": 2048
+  },
+  "bake_supersample": {
+   "type": "boolean",
+   "default": true,
+   "description": "bake at 2x texture_size then downsample (upstream behaviour)"
+  },
+  "super_resolution": {
+   "type": "boolean",
+   "default": true
+  },
+  "max_faces": {
+   "type": [
+    "integer",
+    "null"
+   ],
+   "minimum": 0,
+   "default": 40000
+  },
+  "offload": {
+   "enum": [
+    "none",
+    "model",
+    "sequential"
+   ],
+   "default": "none"
+  },
+  "save_views": {
+   "type": "boolean",
+   "default": true
+  },
+  "remove_background": {
+   "type": "boolean",
+   "default": true,
+   "description": "cut the object out (rembg) when the image has no alpha"
+  },
+  "rembg_model": {
+   "enum": [
+    "birefnet-general",
+    "u2net"
+   ],
+   "default": "birefnet-general"
+  },
+  "border_ratio": {
+   "type": "number",
+   "minimum": 0.0,
+   "maximum": 0.4,
+   "default": 0.15
+  },
+  "seed": {
+   "type": [
+    "integer",
+    "null"
+   ],
+   "default": null,
+   "description": "defaults to the step seed"
+  }
+ }
+}
