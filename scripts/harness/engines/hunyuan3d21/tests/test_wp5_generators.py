@@ -124,7 +124,8 @@ def test_workflow_valid_and_wired(wid):
 def test_locked_url_wheels_found_with_sha():
     import geninstall
     w = {x["package"]: x for x in geninstall.Installer.locked_url_wheels(str(ENG / "hunyuan3d21" / "uv.lock"))}
-    assert w["custom-rasterizer"]["sha256"] == "a1d0c3e8f463f97aa78104c382617498859064a297aee161466e6e015418fd3b"
+    assert w["custom-rasterizer"]["sha256"] == "010da6317113676b9010e8b8872056a576af984965e8b3259c8b3acfac01d225"
+    assert "visualbruno" in w["custom-rasterizer"]["url"]   # sm_86 build (kijai's is sm_89-only)
     assert w["mesh-inpaint-processor"]["sha256"] == "944ca6b7c7693c3c2cbdec17e3386e6ddcd41f51e5f640207663b87b75e11d91"
     for e in ("sf3d", "spar3d"):
         w = {x["package"]: x for x in geninstall.Installer.locked_url_wheels(str(ENG / e / "uv.lock"))}

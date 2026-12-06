@@ -67,7 +67,12 @@ def run(req, params, ctx, src):
         raise genlib.OpError("bad_input", "cannot read mesh %s: %s" % (mesh_in, e))
     in_tris = int(len(mesh.faces))
     if params["max_faces"] and in_tris > params["max_faces"]:
-        mesh = mesh.simplify_quadric_decimation(face_count=params["max_faces"])
+        # trimesh's simplify_quadric_decimation needs open3d (not installed); fast-simplification is the same
+        # quadric collapse in a small wheel
+        import fast_simplification
+        v, f = fast_simplification.simplify(np.asarray(mesh.vertices, dtype=np.float32), np.asarray(mesh.faces),
+                                            target_count=int(params["max_faces"]))
+        mesh = trimesh.Trimesh(vertices=v, faces=f, process=False)
     import xatlas
     vmap, faces, uvs = xatlas.parametrize(mesh.vertices, mesh.faces)
     mesh = trimesh.Trimesh(vertices=mesh.vertices[vmap], faces=faces, process=False)

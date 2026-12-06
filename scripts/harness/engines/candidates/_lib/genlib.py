@@ -311,9 +311,33 @@ def remove_background(im, model="birefnet-general"):
     if not os.path.isfile(os.path.join(home, f)):
         raise OpError("model_missing", "background-removal model missing: %s" % os.path.join(home, f))
     os.environ["U2NET_HOME"] = home
-    from rembg import new_session, remove
-    sess = new_session(model, providers=["CPUExecutionProvider"])
-    return remove(im.convert("RGB"), session=sess, bgcolor=None)
+    import gc
+    from rembg import remove
+    sess = _rembg_session(model)
+    out = remove(im.convert("RGB"), session=sess, bgcolor=None)
+    del sess
+    gc.collect()   # BiRefNet holds several GB of host RAM; free it before a model load
+    return out
+
+
+def _rembg_session(model):
+    """rembg session with onnxruntime's CPU arena and memory-pattern planning off: BiRefNet at 1024 px
+    otherwise grows the arena past 9 GB (over harnessd's 8 GB CPU-class cap); without them it allocates
+    only what each node needs."""
+    import onnxruntime as ort
+    from rembg import new_session
+    try:
+        from rembg.sessions import sessions
+        cls = sessions[model]
+        so = ort.SessionOptions()
+        so.enable_cpu_mem_arena = False
+        so.enable_mem_pattern = False
+        threads = os.environ.get("OMP_NUM_THREADS")
+        if threads and threads.isdigit():
+            so.intra_op_num_threads = int(threads)
+        return cls(model, so)
+    except (ImportError, KeyError, TypeError):
+        return new_session(model, providers=["CPUExecutionProvider"])
 
 
 def recentre_rgba(im, border_ratio=0.15, size=1024):
