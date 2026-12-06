@@ -29,8 +29,16 @@ def run(req, params, ctx, src, weights=None):
     ctx.model_files.append(ckpt)
     offload = params["offload"]
     dev = "cpu" if offload != "none" else "cuda"
-    pipe = Hunyuan3DDiTFlowMatchingPipeline.from_single_file(ckpt, cfg, device=dev, dtype=torch.float16,
-                                                             use_safetensors=ckpt.endswith(".safetensors"))
+    # Upstream builds the 3.3B DiT in fp32 next to the loaded fp16 checkpoint (~23 GB host RAM, over harnessd's
+    # 20 GB GPU-class cap). Building it in fp16 (what the pipeline casts it to anyway) peaks at ~14 GB.
+    prev = torch.get_default_dtype()
+    torch.set_default_dtype(torch.float16)
+    try:
+        pipe = Hunyuan3DDiTFlowMatchingPipeline.from_single_file(ckpt, cfg, device=dev, dtype=torch.float16,
+                                                                 use_safetensors=ckpt.endswith(".safetensors"))
+    finally:
+        torch.set_default_dtype(prev)
+    genlib.free_cuda()
     if weights and weights.get("vae_ckpt"):
         from hy3dshape.models.autoencoders import ShapeVAE
         vck = genlib.model_path(weights["vae_ckpt"], req)

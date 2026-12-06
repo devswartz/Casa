@@ -131,8 +131,28 @@ def health(engine, req, params, ctx):
         import uv_unwrapper  # noqa: F401
         return "texture_baker + uv_unwrapper import"
 
+    def baker_cuda():
+        """The YanWenKun r7 texture_baker wheel carries sm_52/61/89 code only (no sm_86, no PTX): on the A2000 its
+        CUDA path may fail or silently draw nothing. Rasterise one UV triangle on CPU and CUDA and compare."""
+        import torch
+        from texture_baker import TextureBaker
+        uv = torch.tensor([[0.1, 0.1], [0.9, 0.1], [0.5, 0.9]], dtype=torch.float32)
+        f = torch.tensor([[0, 1, 2]], dtype=torch.int32)
+        tb = TextureBaker()
+        cpu = int(tb.get_mask(tb.rasterize(uv, f, 64)).sum())
+        try:
+            gpu = int(tb.get_mask(tb.rasterize(uv.cuda(), f.cuda(), 64)).sum())
+            torch.cuda.synchronize()
+        except Exception as e:  # noqa: BLE001
+            raise genlib.OpError("engine_error", "texture_baker CUDA kernel fails on this GPU (%s); the wheel lacks "
+                                 "sm_86 code" % str(e)[:200])
+        if gpu == 0 or abs(gpu - cpu) > max(4, cpu // 20):
+            raise genlib.OpError("engine_error", "texture_baker CUDA kernel drew %d px vs %d on CPU (wheel lacks sm_86 "
+                                 "code); needs an sm_86 build" % (gpu, cpu))
+        return "texture_baker cuda %d px, cpu %d px" % (gpu, cpu)
+
     return genlib.health_report(ctx, [
-        ("torch_cuda", cuda), ("extensions", ext), ("source", lambda: src_dir(engine)),
+        ("torch_cuda", cuda), ("extensions", ext), ("texture_baker_cuda", baker_cuda), ("source", lambda: src_dir(engine)),
         ("%s.model" % engine, lambda: genlib.model_path("%s/model.safetensors" % engine, req))])
 
 
