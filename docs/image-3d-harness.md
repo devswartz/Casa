@@ -881,16 +881,20 @@ All figures are **to measure**. None are filled in from papers.
 | Model / tool | Licence | Commercial use | Gated on HF | Status |
 |---|---|---|---|---|
 | FLUX.1-schnell (installed) | Apache-2.0 | yes | no | known |
-| FLUX.2 [klein] 4B | Apache-2.0 | yes | no | to verify |
+| FLUX.2 [klein] 4B (+ Qwen3-4B text encoder, FLUX.2 VAE) | Apache-2.0 (HF cards of `black-forest-labs/FLUX.2-klein-4B`, `Comfy-Org/flux2-klein-4B`) | yes | no | verified 2026-12-06 |
 | FLUX.2 [klein] 9B | FLUX non-commercial licence | no (personal/non-commercial) | yes | to verify |
 | FLUX.1-dev / Fill-dev | FLUX.1 [dev] non-commercial | no | yes | known (imagegen doc) |
-| SDXL base 1.0 | CreativeML Open RAIL++-M | yes, use restrictions | no | to verify |
-| ControlNet-Union SDXL (xinsir) | Apache-2.0 | yes | no | to verify |
-| Depth Anything V2 Small / Base·Large | Apache-2.0 / CC-BY-NC-4.0 | yes / no | no | to verify |
-| Marigold depth / normals | code Apache-2.0; weights to verify | to verify | no | to verify |
-| SAM 2.1 | Apache-2.0 | yes | no | to verify |
-| Florence-2 | MIT | yes | no | to verify |
-| RealESRGAN x4plus | BSD-3-Clause | yes | n/a | to verify |
+| SDXL base 1.0, RealVisXL V5.0, SDXL inpainting 0.1 (diffusers; single-file copy by wangqyqq) | CreativeML Open RAIL++-M (HF cards; the single-file inpaint copy has no card of its own, derived from the diffusers repo) | yes, use restrictions | no | verified 2026-12-06 |
+| ControlNet-Union SDXL (xinsir, promax) | Apache-2.0 | yes | no | verified 2026-12-06 |
+| Depth Anything V2 Small / Base·Large | Apache-2.0 / **CC-BY-NC-4.0** (HF cards) | yes / **no** | no | verified 2026-12-06 (workflows default to Small; Base is installed and flagged) |
+| Marigold depth / normals v1-1 | code Apache-2.0; weights CreativeML Open RAIL++-M (HF cards `prs-eth/marigold-depth-v1-1`, `-normals-v1-1`) | yes, use restrictions | no | verified 2026-12-06 |
+| DSINE normals (`hr16/Diffusion-Edge/dsine.pt`, code baegwangbin/DSINE) | Imperial College licence: **non-commercial, internal or academic research use only** (LICENSE text read; the HF repo card says MIT, which does not override the upstream code licence) | **no** | no | verified 2026-12-06: personal use only, so `image.normal` offers Marigold as the commercial-safe method |
+| SAM 2.1 (Kijai safetensors conversions) | Apache-2.0 (HF card, upstream repo) | yes | no | verified 2026-12-06 |
+| Florence-2 large | MIT (HF card) | yes | no | verified 2026-12-06 |
+| RealESRGAN x4plus | BSD-3-Clause (GitHub licence) | yes | n/a | verified 2026-12-06 |
+| SwinIR (realSR BSRGAN x4 GAN) | Apache-2.0 (GitHub licence) | yes | n/a | verified 2026-12-06 |
+| 4x-UltraSharp | CC BY-NC-SA 4.0 (HF card) | **no** | no | verified 2026-12-06: personal use only |
+| 4xNomos8kSC, 4xNomos2_hq_dat2 (DAT) | CC BY 4.0 (HF cards) | yes, with attribution | no | verified 2026-12-06 |
 | Hunyuan3D 2.1 | Tencent Hunyuan 3D 2.1 Community Licence: **excludes EU, UK, South Korea**; licence needed above a large MAU threshold | yes within terms (US) | no | to verify |
 | Hunyuan3D-2 mini/mv/turbo | Tencent Hunyuan 3D 2.0 Community Licence (similar territory terms) | as above | no | to verify |
 | Stable Fast 3D | Stability AI Community Licence: free under **USD 1 M annual revenue** | yes under threshold | yes | to verify |
