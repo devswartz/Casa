@@ -1,0 +1,51 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": true,
+  "properties": {
+    "units": {
+      "enum": [
+        "mm",
+        "cm",
+        "m",
+        "in"
+      ],
+      "description": "Unit of the input file's coordinates. Omit to use the unit embedded in the file, else mm (assumed)."
+    },
+    "profile": {
+      "type": "string",
+      "pattern": "^(generic|(print|game)\\.[a-z0-9_.]+)$",
+      "default": "generic"
+    },
+    "thresholds": {
+      "type": "object",
+      "description": "Override any profile threshold (min_wall_mm, max_triangles, max_size_mm [x,y,z], ...)."
+    },
+    "wall": {
+      "type": "boolean",
+      "default": true
+    },
+    "wall_samples": {
+      "type": "integer",
+      "minimum": 100
+    },
+    "voxel_res": {
+      "type": "integer",
+      "minimum": 32
+    },
+    "uv_res": {
+      "type": "integer",
+      "default": 2048
+    },
+    "texture_px": {
+      "type": "integer"
+    },
+    "self_intersection_max_tris": {
+      "type": "integer",
+      "default": 500000
+    },
+    "seed": {
+      "type": "integer"
+    }
+  }
+}

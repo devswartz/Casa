@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": true,
+  "properties": {
+    "format": {
+      "enum": [
+        "ply",
+        "glb",
+        "stl",
+        "obj",
+        "3mf"
+      ],
+      "description": "Output mesh format (default glb when UVs exist, else ply)."
+    },
+    "name": {
+      "type": "string"
+    },
+    "script": {
+      "type": "string",
+      "description": "CadQuery source; assign `result`. PARAMS = vars."
+    },
+    "vars": {
+      "type": "object"
+    },
+    "tolerance": {
+      "type": "number",
+      "default": 0.01
+    },
+    "angular_tolerance": {
+      "type": "number",
+      "default": 0.1
+    }
+  }
+}

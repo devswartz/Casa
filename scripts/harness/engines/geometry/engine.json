@@ -1,0 +1,288 @@
+{
+  "schema": "harness.engine/1",
+  "id": "geometry",
+  "title": "Geometry (CadQuery, trimesh, manifold3d, pymeshlab, CoACD, lib3mf; CPU)",
+  "version": "0.1.0",
+  "source": {
+    "repo": "https://github.com/devswartz/Casa",
+    "commit": "0000000000000000000000000000000000000000"
+  },
+  "runtime": {
+    "kind": "venv",
+    "python": "3.12",
+    "lock": "uv.lock",
+    "path": "C:\\harness\\engines\\geometry\\venv"
+  },
+  "entry": {
+    "argv": [
+      "{python}",
+      "-I",
+      "{repo}\\scripts\\harness\\engines\\geometry\\adapter.py",
+      "{request}"
+    ]
+  },
+  "ops": {
+    "validate": {
+      "gpu": false,
+      "vram_mb": {
+        "typical": 0,
+        "peak": 0
+      },
+      "timeout_s": 600,
+      "inputs": {
+        "mesh": "mesh"
+      },
+      "outputs": {
+        "report": "validation/json",
+        "thickness": "image/png"
+      },
+      "params_schema": "ops/validate.schema.json"
+    },
+    "repair": {
+      "gpu": false,
+      "vram_mb": {
+        "typical": 0,
+        "peak": 0
+      },
+      "timeout_s": 300,
+      "inputs": {
+        "mesh": "mesh"
+      },
+      "outputs": {
+        "mesh": "mesh"
+      },
+      "params_schema": "ops/repair.schema.json"
+    },
+    "boolean": {
+      "gpu": false,
+      "vram_mb": {
+        "typical": 0,
+        "peak": 0
+      },
+      "timeout_s": 300,
+      "inputs": {
+        "a": "mesh",
+        "b": "mesh"
+      },
+      "outputs": {
+        "mesh": "mesh"
+      },
+      "params_schema": "ops/boolean.schema.json"
+    },
+    "transform": {
+      "gpu": false,
+      "vram_mb": {
+        "typical": 0,
+        "peak": 0
+      },
+      "timeout_s": 300,
+      "inputs": {
+        "mesh": "mesh"
+      },
+      "outputs": {
+        "mesh": "mesh"
+      },
+      "params_schema": "ops/transform.schema.json"
+    },
+    "scale_to": {
+      "gpu": false,
+      "vram_mb": {
+        "typical": 0,
+        "peak": 0
+      },
+      "timeout_s": 300,
+      "inputs": {
+        "mesh": "mesh"
+      },
+      "outputs": {
+        "mesh": "mesh"
+      },
+      "params_schema": "ops/scale_to.schema.json"
+    },
+    "decimate": {
+      "gpu": false,
+      "vram_mb": {
+        "typical": 0,
+        "peak": 0
+      },
+      "timeout_s": 300,
+      "inputs": {
+        "mesh": "mesh"
+      },
+      "outputs": {
+        "mesh": "mesh"
+      },
+      "params_schema": "ops/decimate.schema.json"
+    },
+    "lods": {
+      "gpu": false,
+      "vram_mb": {
+        "typical": 0,
+        "peak": 0
+      },
+      "timeout_s": 900,
+      "inputs": {
+        "mesh": "mesh"
+      },
+      "outputs": {
+        "lod0": "mesh",
+        "lod1": "mesh",
+        "lod2": "mesh",
+        "lod3": "mesh"
+      },
+      "params_schema": "ops/lods.schema.json"
+    },
+    "collision": {
+      "gpu": false,
+      "vram_mb": {
+        "typical": 0,
+        "peak": 0
+      },
+      "timeout_s": 1800,
+      "inputs": {
+        "mesh": "mesh"
+      },
+      "outputs": {
+        "hull": "mesh",
+        "parts": "mesh/glb"
+      },
+      "params_schema": "ops/collision.schema.json"
+    },
+    "cadquery": {
+      "gpu": false,
+      "vram_mb": {
+        "typical": 0,
+        "peak": 0
+      },
+      "timeout_s": 600,
+      "inputs": {},
+      "outputs": {
+        "step": "cad/step",
+        "mesh": "mesh"
+      },
+      "params_schema": "ops/cadquery.schema.json"
+    },
+    "heightmap_to_solid": {
+      "gpu": false,
+      "vram_mb": {
+        "typical": 0,
+        "peak": 0
+      },
+      "timeout_s": 300,
+      "inputs": {
+        "image": "image"
+      },
+      "outputs": {
+        "mesh": "mesh"
+      },
+      "params_schema": "ops/heightmap_to_solid.schema.json"
+    },
+    "normal_from_height": {
+      "gpu": false,
+      "vram_mb": {
+        "typical": 0,
+        "peak": 0
+      },
+      "timeout_s": 300,
+      "inputs": {
+        "image": "image"
+      },
+      "outputs": {
+        "normal": "image/png"
+      },
+      "params_schema": "ops/normal_from_height.schema.json"
+    },
+    "export": {
+      "gpu": false,
+      "vram_mb": {
+        "typical": 0,
+        "peak": 0
+      },
+      "timeout_s": 300,
+      "inputs": {
+        "mesh": "mesh"
+      },
+      "outputs": {
+        "stl": "mesh/stl",
+        "3mf": "mesh/3mf",
+        "glb": "mesh/glb",
+        "obj": "mesh/obj",
+        "ply": "mesh/ply",
+        "step": "cad/step"
+      },
+      "params_schema": "ops/export.schema.json"
+    },
+    "preview_raster": {
+      "gpu": false,
+      "vram_mb": {
+        "typical": 0,
+        "peak": 0
+      },
+      "timeout_s": 300,
+      "inputs": {
+        "mesh": "mesh"
+      },
+      "outputs": {
+        "contact": "image/png",
+        "front": "image/png",
+        "back": "image/png",
+        "left": "image/png",
+        "right": "image/png",
+        "top": "image/png",
+        "iso": "image/png"
+      },
+      "params_schema": "ops/preview_raster.schema.json"
+    },
+    "thickness_map": {
+      "gpu": false,
+      "vram_mb": {
+        "typical": 0,
+        "peak": 0
+      },
+      "timeout_s": 600,
+      "inputs": {
+        "mesh": "mesh"
+      },
+      "outputs": {
+        "heatmap": "image/png",
+        "mesh": "mesh/ply",
+        "stats": "thickness/json"
+      },
+      "params_schema": "ops/thickness_map.schema.json"
+    },
+    "script": {
+      "gpu": false,
+      "vram_mb": {
+        "typical": 0,
+        "peak": 0
+      },
+      "timeout_s": 600,
+      "inputs": {},
+      "outputs": {}
+    },
+    "health": {
+      "gpu": false,
+      "vram_mb": {
+        "typical": 0,
+        "peak": 0
+      },
+      "timeout_s": 120,
+      "inputs": {},
+      "outputs": {
+        "health": "mesh/ply"
+      }
+    }
+  },
+  "models": [],
+  "licence": "mixed-permissive-lgpl",
+  "limits": [
+    "CPU only; embree ray tracing via embreex",
+    "meshoptimizer has no Windows wheel: decimate uses pymeshlab quadric there",
+    "cadquery scripts run in a child interpreter with an import deny-list, not a sandbox",
+    "wall thickness needs a watertight mesh"
+  ],
+  "health": {
+    "op": "health",
+    "timeout_s": 120
+  }
+}

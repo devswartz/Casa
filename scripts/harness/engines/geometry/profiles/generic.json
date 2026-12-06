@@ -1,0 +1,2 @@
+{"id": "generic", "title": "Numbers only, no pass/fail", "pass_fail": false, "requires_known_units": false,
+ "thresholds": {"min_wall_mm": 0.0, "wall_samples": 20000}, "checks": []}
