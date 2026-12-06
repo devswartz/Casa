@@ -37,24 +37,62 @@
       "type": "number",
       "minimum": 0.01,
       "maximum": 1,
-      "default": 0.05
+      "default": 0.05,
+      "description": "CoACD concavity: lower = more, tighter parts (slower)"
     },
     "max_convex_hull": {
       "type": "integer",
-      "default": 16
+      "minimum": -1,
+      "default": 16,
+      "description": "max convex parts, -1 = unlimited"
     },
     "seed": {
-      "type": "integer"
+      "type": "integer",
+      "default": 0
     },
     "preprocess": {
       "enum": [
         "auto",
         "on",
         "off"
-      ]
+      ],
+      "default": "auto"
     },
     "resolution": {
-      "type": "integer"
+      "type": "integer",
+      "minimum": 10,
+      "default": 50,
+      "description": "CoACD preprocess voxel resolution"
+    },
+    "proxy_tris": {
+      "type": "integer",
+      "minimum": 0,
+      "default": 2000,
+      "description": "CoACD runs on a quadric-decimated copy with this many triangles (0 = full mesh). Biggest runtime lever for dense meshes"
+    },
+    "sample_resolution": {
+      "type": "integer",
+      "minimum": 100,
+      "default": 1000,
+      "description": "CoACD sampling resolution (CoACD default 2000)"
+    },
+    "mcts_iterations": {
+      "type": "integer",
+      "minimum": 10,
+      "default": 100,
+      "description": "CoACD search iterations (CoACD default 150)"
+    },
+    "max_ch_vertex": {
+      "type": "integer",
+      "minimum": 8,
+      "default": 64,
+      "description": "max vertices per convex part (CoACD default 256)"
+    },
+    "timeout_s": {
+      "type": "number",
+      "minimum": 0,
+      "default": 60,
+      "description": "kill CoACD after this many seconds and fall back to the convex hull as the single part, with a warning (0 = no limit)"
     }
   }
 }

@@ -329,3 +329,15 @@ def test_registry_has_the_wp6_workflows():
     ids = {p.parent.name for p in WORKFLOW_FILES}
     assert {"print.prepare", "print.from_cad", "3d.relief_from_image", "3d.repair_validate", "game.asset",
             "game.character", "cad.part"} <= ids
+
+
+@pytest.mark.parametrize("wid", ["game.asset", "game.character"])
+def test_game_workflows_expose_collision_runtime_bounds(wid):
+    wf = _load(ROOT / "workflows" / wid / "1.0.0.json")
+    props = wf["params_schema"]["properties"]
+    step = next(s for s in wf["steps"] if s["name"] == "collision")["params"]
+    for param, op_key in (("coacd_threshold", "threshold"), ("max_convex_hulls", "max_convex_hull"),
+                          ("coacd_proxy_tris", "proxy_tris"), ("coacd_resolution", "resolution"),
+                          ("coacd_timeout_s", "timeout_s")):
+        assert param in props and step[op_key] == "{{%s}}" % param
+    assert props["coacd_timeout_s"]["default"] == 60 and props["coacd_proxy_tris"]["default"] == 2000

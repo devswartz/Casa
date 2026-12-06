@@ -30,6 +30,26 @@ def components(faces, n_vertices):
     return len(uniq), face_comp
 
 
+def weld_by_position(mesh, rel_tol=1e-7):
+    """Vertex index per vertex such that vertices at the same position (UV/normal seam splits) share an index."""
+    v = np.asarray(mesh.vertices, float)
+    if not len(v):
+        return np.zeros(0, int)
+    diag = float(np.linalg.norm(v.max(axis=0) - v.min(axis=0))) or 1.0
+    q = np.round(v / (diag * rel_tol)).astype(np.int64)
+    _, inv = np.unique(q, axis=0, return_inverse=True)
+    return inv.reshape(-1)
+
+
+def welded_components(mesh):
+    """Connected components on position-welded geometry: UV-split islands do not count as separate bodies."""
+    f = np.asarray(mesh.faces)
+    if not len(f):
+        return 0
+    w = weld_by_position(mesh)
+    return components(w[f], int(w.max()) + 1)[0]
+
+
 def topology(mesh):
     f = np.asarray(mesh.faces)
     nv, nf = len(mesh.vertices), len(f)

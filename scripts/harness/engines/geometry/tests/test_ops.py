@@ -158,6 +158,22 @@ def test_validate_uv_overlap_and_density(make_req, tmp_path):
     assert noun["uv"] == {"present": False}
 
 
+def test_validate_components_weld_uv_split_vertices(make_req, tmp_path):
+    b = cube()
+    v = np.asarray(b.vertices)[np.asarray(b.faces).reshape(-1)]          # every triangle owns its 3 vertices
+    uv = np.asarray(v)[:, :2] / 10.0 + 0.5
+    split = trimesh.Trimesh(v, np.arange(len(v)).reshape(-1, 3), process=False,
+                            visual=trimesh.visual.TextureVisuals(uv=uv))
+    rep = report_of(call(make_req, tmp_path, "validate", split, {"units": "mm", "profile": "game.prop"},
+                         fmt="glb", name="split"))
+    schema_ok("validation", rep)
+    assert rep["counts"]["components"] == 1                      # one body, however the UVs split it
+    assert rep["counts"]["uv_islands"] == rep["uv"]["islands"] and rep["counts"]["uv_islands"] > 1
+    assert next(c for c in rep["checks"] if c["id"] == "component_count")["pass"] is True
+    two = trimesh.util.concatenate([b, b.copy().apply_translation([30, 0, 0])])
+    assert report_of(call(make_req, tmp_path, "validate", two, {"units": "mm"}, name="two"))["counts"]["components"] == 2
+
+
 def test_validate_unknown_profile_and_bad_file(make_req, tmp_path):
     r = call(make_req, tmp_path, "validate", cube(), {"profile": "print.nope"}, name="badprof")
     assert r["ok"] is False and r["error"]["code"] == "bad_input"
@@ -294,6 +310,32 @@ def test_collision_hull_and_coacd(make_req, tmp_path):
     parts = trimesh.load(out_path(r, "parts"))
     assert isinstance(parts, trimesh.Scene) and len(parts.geometry) >= 1
     assert r["metrics"]["coacd"]["parts"] == len(parts.geometry)
+
+
+def test_collision_uses_decimated_proxy_and_reports_it(make_req, tmp_path):
+    s = trimesh.creation.icosphere(subdivisions=5, radius=10)
+    assert len(s.faces) > 10000
+    r = call(make_req, tmp_path, "collision", s, {"mode": "coacd", "proxy_tris": 400, "threshold": 0.2, "units": "mm"})
+    assert r["ok"], r
+    c = r["metrics"]["coacd"]
+    assert c["proxy_tris"] <= 450 and not c["timed_out"] and c["parts"] >= 1
+
+
+def test_collision_timeout_falls_back_to_hull_with_warning(make_req, tmp_path):
+    s = trimesh.creation.icosphere(subdivisions=3, radius=10)
+    r = call(make_req, tmp_path, "collision", s, {"mode": "both", "timeout_s": 0.01, "units": "mm"})
+    assert r["ok"], r
+    assert r["metrics"]["coacd"]["timed_out"] is True and r["metrics"]["coacd"]["parts"] == 1
+    assert any("timeout_s" in w for w in r["warnings"]), r["warnings"]
+    parts = trimesh.load(out_path(r, "parts"))
+    assert len(parts.geometry) == 1 and next(iter(parts.geometry.values())).is_convex
+
+
+def test_collision_schema_exposes_runtime_bounds():
+    props = json.loads((Path(__file__).resolve().parent.parent / "ops" / "collision.schema.json").read_text())["properties"]
+    for k in ("threshold", "max_convex_hull", "resolution", "proxy_tris", "sample_resolution", "mcts_iterations",
+              "max_ch_vertex", "timeout_s"):
+        assert "default" in props[k], k
 
 
 # ----------------------------------------------------------------- cadquery
