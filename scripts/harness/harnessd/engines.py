@@ -93,6 +93,45 @@ class Engine:
             return None
         return util.read_json(os.path.join(self.src_dir, *rel.split("/")))
 
+    def degradation(self):
+        """Optional backends (engine.json `backends`) vs the install-time probe record (installed.json
+        `backends.<name>`). -> {"backends": {name: {status, reason, ...}}, "ops": {op: {fallback, reason}}}.
+        Read live (not cached): a health probe_backends step rewrites the record without an install."""
+        decl = self.doc.get("backends") or {}
+        if not decl:
+            return {"backends": {}, "ops": {}}
+        info = self.installed_info()
+        recs = (info or {}).get("backends") or {}
+        backends, ops = {}, {}
+        for name, d in decl.items():
+            r = recs.get(name)
+            if info is None:
+                continue   # not installed: the engine itself is unavailable, said elsewhere
+            if r is None:
+                status = "unprobed"
+                reason = ("%s not probed on this PC yet (re-install the engine, or run its health op with "
+                          "params {\"probe_backends\": true})" % name)
+                missing = []
+            else:
+                status = r.get("status") if r.get("status") in ("ok", "partial", "blocked") else "blocked"
+                reason = r.get("reason")
+                missing = sorted(r.get("missing_filters") or [])
+            backends[name] = {"status": status, "reason": reason, "missing_filters": missing,
+                              "blocked_plugins": [b.get("plugin") if isinstance(b, dict) else str(b)
+                                                  for b in (r or {}).get("blocked_plugins") or []],
+                              "probed_at": (r or {}).get("probed_at")}
+            for op, od in (d.get("ops") or {}).items():
+                need = od.get("filters") or []
+                if status == "ok":
+                    continue
+                if status == "partial" and need and not set(need) & set(missing):
+                    continue
+                why = reason or "%s %s" % (name, status)
+                if status == "partial" and need:
+                    why = "%s; missing here: %s" % (why, ", ".join(sorted(set(need) & set(missing))))
+                ops[op] = {"backend": name, "fallback": od["fallback"], "reason": why}
+        return {"backends": backends, "ops": ops}
+
     def gpu_default(self):
         return any(o.get("gpu") for o in self.doc["ops"].values())
 

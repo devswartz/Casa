@@ -1,0 +1,12 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": true,
+  "properties": {
+    "probe_backends": {
+      "type": "boolean",
+      "default": false,
+      "description": "Re-run the one-shot backend probe (loads each PyMeshLab plugin once in a child process; on a PC with Windows App Control this can show one round of block notifications) and rewrite installed.json's backends record. Normal health runs never load PyMeshLab."
+    }
+  }
+}

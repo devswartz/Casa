@@ -1,7 +1,11 @@
-"""op script: run request.script in this interpreter with hx.inputs/args/out_dir set (cwd = work dir)."""
+"""op script: run request.script in this interpreter with hx.inputs/args/out_dir set (cwd = work dir).
+
+`import pymeshlab` inside the script is made safe first (_backends.guard_script_imports): where the probe found
+plugins blocked by Windows App Control it gets only the plugins that loaded, or a clear ImportError."""
 import os
 import runpy
 
+from . import _backends as B
 from . import _io
 
 
@@ -11,6 +15,7 @@ def run(ctx):
     if not script or not os.path.isfile(script):
         raise _io.OpError("bad_input", "script step needs request.script (file)")
     import hx
+    note = B.guard_script_imports()
     try:
         runpy.run_path(script, run_name="__main__")
     except SystemExit as e:
@@ -29,4 +34,10 @@ def run(ctx):
         outs.append({"name": os.path.splitext(os.path.basename(p))[0], "path": os.path.abspath(p),
                      "kind": ("mesh/" + ext) if ext in ("stl", "ply", "obj", "glb", "3mf") else
                              ("image/" + ext) if ext in ("png", "jpg") else "file/" + (ext or "bin")})
-    return outs, {"declared": len(declared)}
+    metrics = {"declared": len(declared)}
+    if note:
+        metrics["pymeshlab"] = note
+        with open(script, encoding="utf-8", errors="replace") as f:
+            if "pymeshlab" in f.read():
+                ctx.warnings.append("script: %s" % note)
+    return outs, metrics
