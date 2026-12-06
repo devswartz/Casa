@@ -12,7 +12,8 @@
      1024,
      2048
     ],
-    "default": 1024
+    "default": 1024,
+    "description": "baked texture size (px)"
    },
    "remesh": {
     "enum": [
@@ -20,18 +21,21 @@
      "triangle",
      "quad"
     ],
-    "default": "none"
+    "default": "none",
+    "description": "remesh option of the generator (none | triangle | quad)"
    },
    "vertex_count": {
     "type": "integer",
-    "default": -1
+    "default": -1,
+    "description": "target vertex count for remeshing (-1 = no reduction)"
    },
    "rembg_model": {
     "enum": [
      "birefnet-general",
      "u2net"
     ],
-    "default": "birefnet-general"
+    "default": "birefnet-general",
+    "description": "background-removal model used when the image has no alpha"
    }
   }
  },

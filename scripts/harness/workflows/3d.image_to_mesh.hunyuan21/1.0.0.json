@@ -10,21 +10,25 @@
     "type": "integer",
     "minimum": 1,
     "maximum": 100,
-    "default": 50
+    "default": 50,
+    "description": "denoising steps of the generator"
    },
    "octree_resolution": {
     "type": "integer",
     "minimum": 128,
     "maximum": 512,
-    "default": 384
+    "default": 384,
+    "description": "surface extraction grid (higher = finer detail, more VRAM/time)"
    },
    "guidance": {
     "type": "number",
-    "default": 5.0
+    "default": 5.0,
+    "description": "classifier-free guidance scale"
    },
    "num_chunks": {
     "type": "integer",
-    "default": 8000
+    "default": 8000,
+    "description": "decoder query chunk size (lower = less VRAM)"
    },
    "max_faces": {
     "type": [
@@ -39,7 +43,8 @@
      "birefnet-general",
      "u2net"
     ],
-    "default": "birefnet-general"
+    "default": "birefnet-general",
+    "description": "background-removal model used when the image has no alpha"
    }
   }
  },

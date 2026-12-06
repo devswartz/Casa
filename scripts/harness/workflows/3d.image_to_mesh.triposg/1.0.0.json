@@ -10,31 +10,36 @@
     "type": "integer",
     "minimum": 1,
     "maximum": 100,
-    "default": 50
+    "default": 50,
+    "description": "denoising steps of the generator"
    },
    "guidance": {
     "type": "number",
-    "default": 7.0
+    "default": 7.0,
+    "description": "classifier-free guidance scale"
    },
    "octree_depth": {
     "type": "integer",
     "minimum": 7,
     "maximum": 9,
-    "default": 9
+    "default": 9,
+    "description": "TripoSG octree depth (9 = 512^3 grid; 8 = 256^3)"
    },
    "max_faces": {
     "type": [
      "integer",
      "null"
     ],
-    "default": null
+    "default": null,
+    "description": "quadric reduction target after generation; null keeps all"
    },
    "rembg_model": {
     "enum": [
      "birefnet-general",
      "u2net"
     ],
-    "default": "birefnet-general"
+    "default": "birefnet-general",
+    "description": "background-removal model used when the image has no alpha"
    }
   }
  },

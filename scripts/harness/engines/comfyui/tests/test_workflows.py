@@ -17,7 +17,8 @@ _schemas = {p.name: json.loads(p.read_text()) for p in (ROOT / "schemas").glob("
 REG = Registry().with_resources([(s["$id"], Resource.from_contents(s)) for s in _schemas.values()]
                                 + [(n, Resource.from_contents(s)) for n, s in _schemas.items()])
 VALID = Draft202012Validator(_schemas["workflow.schema.json"], registry=REG)
-FILES = sorted(p for p in WF.glob("*/[0-9]*.json") if p.parent.name.startswith(("image.", "3d.texture.")))
+FILES = sorted(p for p in WF.glob("*/[0-9]*.json") if p.parent.name.startswith(("image.", "3d.texture."))
+         and all(s["engine"] == "comfyui" for s in json.loads(p.read_text())["steps"]))  # 3d.texture.hunyuan21 is WP5's (hunyuan3d21 engine)
 VAR = re.compile(r"\{\{\s*([A-Za-z0-9_.]+)\s*(?:\|([^}]*))?\}\}")
 
 

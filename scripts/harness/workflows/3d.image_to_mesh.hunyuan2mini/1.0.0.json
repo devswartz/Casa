@@ -11,7 +11,8 @@
      "turbo",
      "base"
     ],
-    "default": "turbo"
+    "default": "turbo",
+    "description": "turbo (5 steps, FlashVDM turbo VAE) or base (30 steps)"
    },
    "steps": {
     "type": [
@@ -27,25 +28,29 @@
     "type": "integer",
     "minimum": 128,
     "maximum": 512,
-    "default": 380
+    "default": 380,
+    "description": "surface extraction grid (higher = finer detail, more VRAM/time)"
    },
    "guidance": {
     "type": "number",
-    "default": 5.0
+    "default": 5.0,
+    "description": "classifier-free guidance scale"
    },
    "max_faces": {
     "type": [
      "integer",
      "null"
     ],
-    "default": null
+    "default": null,
+    "description": "quadric reduction target after generation; null keeps all"
    },
    "rembg_model": {
     "enum": [
      "birefnet-general",
      "u2net"
     ],
-    "default": "birefnet-general"
+    "default": "birefnet-general",
+    "description": "background-removal model used when the image has no alpha"
    }
   }
  },

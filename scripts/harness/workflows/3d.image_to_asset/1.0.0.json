@@ -10,41 +10,48 @@
     "type": "integer",
     "minimum": 1,
     "maximum": 100,
-    "default": 50
+    "default": 50,
+    "description": "denoising steps of the generator"
    },
    "octree_resolution": {
     "type": "integer",
     "minimum": 128,
     "maximum": 512,
-    "default": 384
+    "default": 384,
+    "description": "surface extraction grid (higher = finer detail, more VRAM/time)"
    },
    "guidance": {
     "type": "number",
-    "default": 5.0
+    "default": 5.0,
+    "description": "classifier-free guidance scale"
    },
    "num_chunks": {
     "type": "integer",
-    "default": 8000
+    "default": 8000,
+    "description": "decoder query chunk size (lower = less VRAM)"
    },
    "max_faces": {
     "type": [
      "integer",
      "null"
     ],
-    "default": null
+    "default": null,
+    "description": "quadric reduction target after generation; null keeps all"
    },
    "views": {
     "type": "integer",
     "minimum": 6,
     "maximum": 9,
-    "default": 6
+    "default": 6,
+    "description": "number of camera views the paint model generates (6-9)"
    },
    "view_resolution": {
     "enum": [
      512,
      768
     ],
-    "default": 512
+    "default": 512,
+    "description": "per-view resolution of the multiview paint diffusion"
    },
    "texture_size": {
     "enum": [
@@ -52,7 +59,8 @@
      2048,
      4096
     ],
-    "default": 2048
+    "default": 2048,
+    "description": "output texture atlas size (px)"
    },
    "tex_max_faces": {
     "type": [
@@ -68,20 +76,23 @@
      "model",
      "sequential"
     ],
-    "default": "none"
+    "default": "none",
+    "description": "CPU offload of the paint UNet (none | model | sequential): lower VRAM, slower"
    },
    "rembg_model": {
     "enum": [
      "birefnet-general",
      "u2net"
     ],
-    "default": "birefnet-general"
+    "default": "birefnet-general",
+    "description": "background-removal model used when the image has no alpha"
    },
    "tex_steps": {
     "type": "integer",
     "minimum": 4,
     "maximum": 50,
-    "default": 15
+    "default": 15,
+    "description": "paint diffusion steps"
    }
   }
  },
