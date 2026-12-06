@@ -44,6 +44,24 @@
     "maximum": 50,
     "default": 15,
     "description": "denoising steps of the generator"
+   },
+   "render_size": {
+    "enum": [
+     1024,
+     2048
+    ],
+    "default": 2048,
+    "description": "render resolution of the views baked into the atlas (1024 = less VRAM in the bake)"
+   },
+   "bake_supersample": {
+    "type": "boolean",
+    "default": true,
+    "description": "bake at 2x texture_size, then downsample"
+   },
+   "super_resolution": {
+    "type": "boolean",
+    "default": true,
+    "description": "RealESRGAN x4 of each view before baking"
    }
   }
  },
@@ -72,7 +90,10 @@
     "texture_size": "{{texture_size}}",
     "max_faces": "{{tex_max_faces}}",
     "steps": "{{steps}}",
-    "seed": "{{seed}}"
+    "seed": "{{seed}}",
+    "render_size": "{{render_size}}",
+    "bake_supersample": "{{bake_supersample}}",
+    "super_resolution": "{{super_resolution}}"
    }
   },
   {
