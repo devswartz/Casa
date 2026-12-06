@@ -42,12 +42,19 @@ Prebuilt Windows wheels (no compiler on homepc), pinned by URL + sha256 in each 
   (one 822 MB buffer request failed). The arena and memory-pattern planning are now off. The 3D workflows also
   let the shape op do the cut-out itself (GPU class) and pass `shape/image` downstream, so they have no separate
   CPU rembg step.
-- **Windows Application Control** (a security policy on homepc; not changed, not bypassed) blocks four
-  pymeshlab plugin DLLs in the venvs: `io_gltf.dll`, `filter_create.dll`, `filter_cubization.dll`,
-  `filter_quality.dll` ("An Application Control policy has blocked this file"). pymeshlab still imports; the
-  engines never use those plugins (GLB I/O is trimesh; decimation is `fast-simplification` or pymeshlab's
-  quadric filter, which loads). trimesh's own `simplify_quadric_decimation` needs open3d (not installed), so
-  texture uses `fast-simplification`.
+- **Windows Application Control** (a security policy on homepc; not changed, not bypassed) blocks four unsigned
+  PyMeshLab plugin DLLs (`io_gltf.dll`, `filter_create.dll`, `filter_cubization.dll`, `filter_quality.dll`) and
+  **each load attempt pops a Windows Security warning on Devon's screen** ("Part of this app has been blocked:
+  Python may not load filter_create.dll"). The early shape runs (upstream hy3dshape post-processing, which is
+  PyMeshLab) triggered it. Now: **PyMeshLab is removed from the hunyuan3d21 and TripoSG venvs**, `genlib` puts a
+  stub `pymeshlab` module in place (hy3dshape's package `__init__` imports its PyMeshLab post-processors; the stub
+  lets that import succeed and raises if anything calls it), and post-processing is `genlib.clean_mesh`: trimesh
+  (merge vertices, drop degenerate/duplicate faces, drop components < 0.5 % of faces) + `fast-simplification`
+  (quadric reduction). The output meta names it: `meta.postprocess.postprocess_backend`. The install smoke test
+  fails if a `pymeshlab` distribution is present, and a CT105 test keeps `import pymeshlab` out of these engines.
+  **Do not re-run old jobs or scripts that import PyMeshLab on homepc** (anything before commit `725880e`), and
+  do not add PyMeshLab to a generator venv. trimesh's own `simplify_quadric_decimation` needs open3d (not
+  installed), so texture also uses `fast-simplification`.
 - **2.0-family turbo VAE** checkpoints carry only the decoder; 2.1's `ShapeVAE` also builds an encoder, so
   2mini loads it non-strict and refuses anything missing other than encoder keys.
 
@@ -79,7 +86,7 @@ harnessd's 20 GB cap measures; GPU allocations are charged to it under WDDM).
 | candidates/triposg (50 steps, octree depth 9, scikit-image MC) | teapot | 28.9 | 81.6 | 135 | 5.7 / 8.9 | 9.7 | 7.0 RAM | 2.76 M | no (1 hole) | sharp, but visible marching-cubes terracing on smooth surfaces |
 | ″ | fox | 12.2 | 79.6 | 115 | 5.7 / 9.2 | 10.0 | – | 2.63 M | no (6 holes) | good detail; terracing; wood-grain-like carving copied from texture |
 | ″ | chair | 12.0 | 72.3 | 107 | 5.6 / 8.1 | 8.9 | – | 1.53 M | yes | crisp, but carved the wood grain into the seat |
-<!-- LOWVRAM -->
+| hunyuan3d21 `low_vram` (num_chunks 4000, octree 256) | fox | 14.7 | 106.9 | 147 | 7.8 / 9.5 | 10.2 | – | 727 k → 391 k | yes | stays inside physical VRAM; coarser (half the tris) |
 
 ### Texture (mesh + reference -> PBR GLB), hunyuan3d21 `texture` on the hunyuan3d21 default meshes
 
@@ -93,7 +100,7 @@ Staged: simplify to 40 k faces + xatlas UVs → 6 views selected → DINOv2-gian
 | ″ | fox | 9.8 | 33.8 | 98.8 | 30.2 | 177 | 11.5 / 15.5 | 12.2 | – | 60 % | very good: orange/white/black placed correctly front and back; glossy |
 | ″ | chair | 3.7 | 35.4 | 99.1 | 34.2 | 177 | 11.5 / 15.5 | 12.2 | – | 48 % | correct wood colour, grain mostly lost (flat orange) |
 | offload = model / sequential (diffusers) | teapot | – | – | – | – | – | – | – | 18.7 at load | – | **fails**: the upstream custom pipeline breaks under diffusers CPU offload (device mismatch in `encode_images`; meta tensors). Removed from the schema |
-<!-- TEXLOWVRAM -->
+| `low_vram`: render 1024, no supersample, no RealESRGAN | teapot | 8.1 | 34.5 | 84.9 | 8.3 | 139 | 11.1 / 15.1 | 12.2 | 14.9 | 61 % | close to default at preview scale; faster bake. **Does not lower the peak**: the peak is the multiview UNet stage (6 views × 512, albedo + MR), which no offload mode can shrink |
 
 **End-to-end** `3d.image_to_asset` (fox, defaults): shape 156 s + repair 14 s + texture 180 s + validate 3 s +
 previews 27 s ≈ **6.5 min**, finals: textured GLB (40 k tris, 2048 atlas), albedo, validation report, contact
@@ -200,5 +207,6 @@ textured 40 k-tri GLB with a 2048 atlas; `tex_teapot/albedo.png` an atlas). Full
 - TripoSG uses a scikit-image marching-cubes shim instead of `diso` (no compiler): visible terracing.
 - `3d.image_to_asset` cannot switch to SF3D by itself (workflows have no conditionals); callers pick
   `3d.image_to_asset.sf3d` when capabilities list it.
-- Windows Application Control blocks four pymeshlab plugin DLLs (§1); harmless for these engines, but anyone
-  adding a pymeshlab glTF read/write will hit it.
+- Windows Application Control blocks PyMeshLab plugin DLLs and shows Devon a popup on every load (§1). The
+  generator engines no longer ship or load PyMeshLab; the geometry engine's fallback is worker 25ef7481's.
+- Texture: the `low_vram` variant shortens the bake but cannot lower the multiview peak (§2).
