@@ -202,6 +202,13 @@ def wall_thickness(mesh, n_samples=20000, voxel_res=512, min_pitch_mm=0.1, scale
             exited = (~inside & (d > 1.5 * pitch)) | (d > maxd[todo])  # first 1.5 voxels: boundary-voxel bias
             dist[todo[exited]] = np.minimum(d, maxd[todo[exited]])
             todo = todo[~exited]
+        # Below ~2.5 voxels the grid cannot tell a thin wall from a sample that sits within half a
+        # voxel of a perpendicular face (hole rims, top/bottom edges of CAD parts): the march then
+        # reads the neighbouring empty column and "exits" after 2 voxels. There the ray (primary,
+        # exact) decides; the voxel only lowers the value where it can resolve the wall.
+        unresolved = (dist < 2.5 * pitch) & ~np.isnan(t_ray)
+        dist[unresolved] = np.nan
+        out["voxel_unresolved"] = int(unresolved.sum())
         out["voxel"], out["pitch"] = dist, pitch
     except Exception as e:  # cross-check only
         out["voxel_error"] = str(e)
@@ -209,7 +216,7 @@ def wall_thickness(mesh, n_samples=20000, voxel_res=512, min_pitch_mm=0.1, scale
     with np.errstate(all="ignore"):
         out["thickness"] = np.nanmin(both, axis=0)
     out["method"] = ("ray-inward (%s, %d samples, face normals, hits <1e-4*diag ignored) + voxel occupancy "
-                     "march @%.3g mm (parity-filled grid, inside-run length along the same ray); lower of the two"
+                     "march @%.3g mm (parity-filled grid, inside-run length along the same ray; runs under 2.5 voxels are left to the ray); lower of the two"
                      % (engine, n_samples, (pitch or 0) * scale_to_mm))
     ok = ~np.isnan(t_ray) & ~np.isnan(out["voxel"])
     out["disagree_pct"] = float((np.abs(t_ray[ok] - out["voxel"][ok]) > 3 * (pitch or 0)).mean() * 100) if ok.any() else None

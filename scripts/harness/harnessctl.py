@@ -8,7 +8,7 @@
   harnessctl run <spec.json|-> [--wait] [--tail]   submit a job spec (POST /v1/jobs)
   harnessctl tail <id>                   follow a job's log and progress until it ends
   harnessctl cancel|retry|finalize|pin <id>
-  harnessctl install engine <id> [--wait]          install job (holds the GPU lock; runs engines/<id>/install.py)
+  harnessctl install engine <id> [--wait] [--wait-gpu S] install job (holds the GPU lock; runs engines/<id>/install.py)
   harnessctl lock                        GPU lock holders and waiters
   harnessctl gc                          run the retention sweep now
   harnessctl token                       print the token file path (creates the token if missing)
@@ -130,6 +130,9 @@ def main(argv=None):
     p.add_argument("what", choices=["engine"])
     p.add_argument("id")
     p.add_argument("--wait", action="store_true")
+    p.add_argument("--wait-gpu", type=int, default=3600, metavar="S",
+                   help="an install job holds the GPU lock: wait up to S s while the GPU is busy (Devon, ComfyUI) "
+                        "instead of failing gpu_busy_devon (default 3600; 0 = fail at once)")
     sub.add_parser("lock")
     sub.add_parser("gc")
     sub.add_parser("token")
@@ -215,6 +218,8 @@ def main(argv=None):
                 spec.setdefault(k, v)
         else:
             spec = dict(ADMIN, kind="install", params={"engine": a.id})
+            if a.wait_gpu:
+                spec["wait_for_gpu_s"] = a.wait_gpu
         j = api.call("POST", "/v1/jobs", spec)
         print(line(j))
         if getattr(a, "tail", False):

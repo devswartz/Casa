@@ -997,6 +997,10 @@ class JobManager:
         if cls == "gpu":
             mstep["timings_s"]["waited_gpu"] = mstep["timings_s"]["queued"]
         secs = ((resp or {}).get("metrics") or {}).get("seconds") or {}
+        if isinstance(secs, (int, float)):
+            secs = {"run": secs}       # a bare number is the run time, not a contract violation
+        elif not isinstance(secs, dict):
+            secs = {}
         for k in ("load", "run"):
             if isinstance(secs.get(k), (int, float)) and secs[k] >= 0:
                 mstep["timings_s"][k] = secs[k]

@@ -537,3 +537,19 @@ def test_wall_thickness_solid_sphere_not_biased_by_voxel_boundary(make_req, tmp_
     rep = report_of(call(make_req, tmp_path, "validate", trimesh.creation.icosphere(4, 10.0), {"units": "mm"}, name="sph"))
     assert rep["wall_thickness"]["min_mm"] == pytest.approx(20.0, abs=1.0)
     assert rep["geometry"]["volume_mm3"] == pytest.approx(4 / 3 * np.pi * 1000, rel=0.02)
+
+
+def test_wall_thickness_cad_plate_with_holes_no_false_thin_walls(make_req, tmp_path):
+    """A 60x40x10 mm plate with a 10 mm hole and four 4.2 mm holes (the homepc bootstrap part): samples
+    within half a voxel of a hole wall or an edge used to read the neighbouring empty column and report
+    a 0.23 mm wall. The thinnest real wall is hole-to-edge: 30 - 22 - 2.1 = 5.9 mm."""
+    import manifold3d as m3
+    plate = m3.Manifold.cube([60, 40, 10], True)
+    for x, y, d in [(0, 0, 10.0), (22, 12, 4.2), (-22, 12, 4.2), (22, -12, 4.2), (-22, -12, 4.2)]:
+        plate = plate - m3.Manifold.cylinder(12, d / 2, d / 2, 64, True).translate([x, y, 0])
+    mm = plate.to_mesh()
+    mesh = trimesh.Trimesh(np.asarray(mm.vert_properties)[:, :3], np.asarray(mm.tri_verts))
+    r = call(make_req, tmp_path, "validate", mesh, {"profile": "print.fdm_0.4", "units": "mm"})
+    rep = report_of(r)
+    assert rep["wall_thickness"]["min_mm"] == pytest.approx(5.9, abs=0.3), rep["wall_thickness"]
+    assert rep["pass"] is True, [c for c in rep["checks"] if not c["pass"]]
