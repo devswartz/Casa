@@ -11,13 +11,17 @@ def run(req, params, ctx, src, weights=None):
     another 2.x-family DiT run on this code (candidates/hunyuan3d2mini). Configs written for hy3dgen are
     retargeted to the hy3dshape package, which carries the same classes."""
     sys.path.insert(0, os.path.join(src, "hy3dshape"))
+    ctx.mark("start")
     rgba, removed = prep.prepared_image(req, params, ctx)
+    ctx.mark("image ready")
     in_png = ctx.out("input_rgba.png")
     rgba.save(in_png)
 
     ctx.phase("load")
     ctx.progress(0.08, "loading %s DiT" % ((weights or {}).get("label") or "Hunyuan3D-2.1"))
     import torch
+    torch.zeros(1, device="cuda")
+    ctx.mark("cuda init")
     from hy3dshape.pipelines import Hunyuan3DDiTFlowMatchingPipeline
     from hy3dshape.postprocessors import FloaterRemover, DegenerateFaceRemover, FaceReducer
     if weights is None:
@@ -40,6 +44,7 @@ def run(req, params, ctx, src, weights=None):
         ctx.model_files.append(vck)
         pipe.vae = _load_decoder_vae(ShapeVAE, vck, dev, torch.float16)
     genlib.free_cuda()
+    ctx.mark("pipeline loaded")
     if offload == "model":
         pipe.enable_model_cpu_offload()
     if params["decoder"] == "flashvdm":
@@ -58,6 +63,7 @@ def run(req, params, ctx, src, weights=None):
         meshes = pipe(image=rgba, num_inference_steps=steps, guidance_scale=params["guidance"],
                       octree_resolution=params["octree_resolution"], num_chunks=params["num_chunks"],
                       generator=gen, output_type="trimesh", enable_pbar=False, callback=cb, callback_steps=1)
+    ctx.mark("denoised + decoded")
     mesh = meshes[0]
     if mesh is None:
         raise genlib.OpError("engine_error", "surface extraction produced no mesh (empty volume); try another seed or image")
@@ -70,6 +76,7 @@ def run(req, params, ctx, src, weights=None):
         mesh = FaceReducer()(mesh, max_facenum=params["max_faces"])
     p = ctx.out("mesh.glb")
     mesh.export(p)
+    ctx.mark("exported")
     meta = genlib.mesh_meta(p)
     meta.update(raw_tris=raw_tris, seed=seed)
     ctx.metrics["mesh"] = meta
@@ -135,6 +142,8 @@ def load_pipeline(pipe_cls, st, cfg_path, device, dtype, ctx=None):
                      "conditioner": instantiate_from_config(cfg["conditioner"])}
     finally:
         torch.set_default_dtype(prev_dtype)
+    if ctx is not None:
+        ctx.mark("modules built")
     with safe_open(st, framework="pt", device="cpu") as f:
         keys = list(f.keys())
         for name, mod in parts.items():
@@ -151,6 +160,8 @@ def load_pipeline(pipe_cls, st, cfg_path, device, dtype, ctx=None):
                 for k, t in want.items():
                     if k in have:
                         t.copy_(f.get_tensor(have[k]))
+    if ctx is not None:
+        ctx.mark("weights copied")
     return pipe_cls(vae=parts["vae"], model=parts["model"], scheduler=instantiate_from_config(cfg["scheduler"]),
                     conditioner=parts["conditioner"], image_processor=instantiate_from_config(cfg["image_processor"]),
                     device=device, dtype=dtype)

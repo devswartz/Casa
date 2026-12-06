@@ -183,6 +183,27 @@ class Ctx:
     def progress(self, frac, msg=""):
         hx.progress(frac, msg)
 
+    def mark(self, tag):
+        """Record this process's commit (private bytes) at a stage: harnessd's memory cap is on job commit, and on
+        Windows (WDDM) GPU allocations are charged to it as well. Also written to stderr, so a step killed by the
+        cap still shows how far it got."""
+        try:
+            import psutil
+            mi = psutil.Process().memory_info()
+            mb = int(getattr(mi, "private", 0) or mi.rss) >> 20
+        except Exception:
+            return
+        cuda = None
+        try:
+            import torch
+            if torch.cuda.is_initialized():
+                cuda = int(torch.cuda.memory_reserved() >> 20)
+        except Exception:
+            pass
+        self.metrics.setdefault("commit_mb", {})[tag] = mb
+        sys.stderr.write("@@mem %s commit=%d MB cuda_reserved=%s MB\n" % (tag, mb, cuda))
+        sys.stderr.flush()
+
     def warn(self, msg):
         self.warnings.append(str(msg))
 
