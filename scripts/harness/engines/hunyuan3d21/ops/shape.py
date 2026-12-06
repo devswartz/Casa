@@ -43,8 +43,7 @@ def run(req, params, ctx, src, weights=None):
         from hy3dshape.models.autoencoders import ShapeVAE
         vck = genlib.model_path(weights["vae_ckpt"], req)
         ctx.model_files.append(vck)
-        pipe.vae = ShapeVAE.from_single_file(vck, os.path.join(os.path.dirname(vck), "config.yaml"), device=dev,
-                                             dtype=torch.float16, use_safetensors=vck.endswith(".safetensors"))
+        pipe.vae = _load_decoder_vae(ShapeVAE, vck, dev, torch.float16)
     if offload == "model":
         pipe.enable_model_cpu_offload()
     if params["decoder"] == "flashvdm":
@@ -89,3 +88,24 @@ def _retarget(src_cfg, dst_cfg):
     with open(dst_cfg, "w", encoding="utf-8") as f:
         f.write(text.replace("hy3dgen.shapegen.", "hy3dshape."))
     return dst_cfg
+
+
+def _load_decoder_vae(cls, ckpt, device, dtype):
+    """2.0-family turbo VAE checkpoints carry only the decoder; 2.1's ShapeVAE also builds an encoder (unused for
+    image -> shape), so load non-strict and refuse anything missing beyond the encoder."""
+    import torch
+    import yaml
+    with open(os.path.join(os.path.dirname(ckpt), "config.yaml"), "r", encoding="utf-8") as f:
+        cfg = yaml.safe_load(f)
+    if ckpt.endswith(".safetensors"):
+        import safetensors.torch
+        sd = safetensors.torch.load_file(ckpt, device="cpu")
+    else:
+        sd = torch.load(ckpt, map_location="cpu", weights_only=True)
+    model = cls(**cfg["params"])
+    res = model.load_state_dict(sd, strict=False)
+    bad = [k for k in res.missing_keys if not (k.startswith("encoder.") or k.startswith("pre_kl."))]
+    if bad or res.unexpected_keys:
+        raise genlib.OpError("engine_error", "VAE checkpoint %s does not fit ShapeVAE: missing %s, unexpected %s"
+                             % (ckpt, bad[:5], list(res.unexpected_keys)[:5]))
+    return model.to(device=device, dtype=dtype)
