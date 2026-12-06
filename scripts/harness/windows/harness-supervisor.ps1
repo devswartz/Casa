@@ -60,9 +60,13 @@ $parent = $null
 try { $ppid = (Get-CimInstance Win32_Process -Filter "ProcessId = $PID").ParentProcessId; $parent = Get-Process -Id $ppid -ErrorAction SilentlyContinue } catch { }
 function Parent-Gone { if (-not $parent) { return $false }; try { $parent.Refresh(); return $parent.HasExited } catch { return $true } }
 
+# Only OUR daemon: exactly this --root (quoted or not, then a space or the end) and this --port.
+# A substring match on the root once adopted a pytest daemon whose root was <Root>\tmp\pt-d\...,
+# and the supervisor then waited on it while nothing served the real port.
+$OwnRe = '-m harnessd --root "?' + [regex]::Escape($Root.TrimEnd('\')) + '\\?"?\s+--port ' + $Port + '(\s|$)'
 function Find-Harnessd {
   @(Get-CimInstance Win32_Process -Filter "Name = 'python.exe'" -ErrorAction SilentlyContinue |
-    Where-Object { $_.CommandLine -and $_.CommandLine -like '*-m harnessd*' -and $_.CommandLine -like "*$Root*" })
+    Where-Object { $_.CommandLine -and $_.CommandLine -match $OwnRe })
 }
 
 function Sync-Venv {

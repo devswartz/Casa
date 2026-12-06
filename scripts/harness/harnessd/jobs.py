@@ -870,7 +870,9 @@ class JobManager:
         if sp["op"] == "script":
             spath = os.path.join(sdir, "script.py")
             if sp.get("code"):
-                with open(spath, "w", encoding="utf-8") as f:
+                # newline="": Windows text mode would write CRLF, so the file (and script_sha256, which
+                # reproduce compares) would differ from the code the caller sent.
+                with open(spath, "w", encoding="utf-8", newline="") as f:
                     f.write(sp["code"])
             else:
                 try:
