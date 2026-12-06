@@ -609,6 +609,7 @@ class Step:
             pass
 
     def run_health(self):
+        self.p.setdefault("wait_up_s", 3)  # health runs at daemon startup: answer fast
         stats = self.wait_up()
         info_path = os.path.join(HERE, "custom_nodes.json")
         classes, missing = [], []
