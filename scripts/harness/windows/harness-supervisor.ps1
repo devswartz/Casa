@@ -38,7 +38,7 @@ $SyncStamp = Join-Path $Root 'daemon\synced-uv.lock.sha256'
 New-Item -ItemType Directory -Force -Path $Logs | Out-Null
 # uv keeps its Pythons and cache under the harness root: nothing in the profile, nothing on PATH.
 $env:UV_PYTHON_INSTALL_DIR = Join-Path $Root 'python'
-$env:UV_CACHE_DIR = Join-Path $Root 'uv-cache'
+$env:UV_CACHE_DIR = Join-Path $Root 'cache\uv'
 $env:UV_PROJECT_ENVIRONMENT = $Venv
 $env:HARNESS_ROOT = $Root
 

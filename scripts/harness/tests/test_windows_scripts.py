@@ -35,6 +35,6 @@ def test_supervisor_rules():
 def test_installer_rules():
     t = code("install-harness.ps1")
     assert "IsInRole" in t and "throw 'run this from a normal (not elevated) PowerShell" in t
-    assert "& $uv sync --frozen --no-dev --python 3.12" in t
+    assert "Invoke-Native $uv @('sync', '--frozen', '--no-dev', '--python', '3.12')" in t
     for bad in ("powercfg", "Set-ExecutionPolicy", "New-NetFirewallRule", "RunAs"):
         assert bad not in t, bad

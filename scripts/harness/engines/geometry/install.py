@@ -1,0 +1,89 @@
+"""Install hook for the geometry engine (docs/image-3d-harness.md §11).
+
+The daemon runs this with its own Python as `install.py <request.json>` inside an
+install job. It builds <install_dir>/venv with `uv sync --frozen` from this
+directory's uv.lock (Python 3.12, no `meshopt` extra: meshoptimizer has no
+Windows wheel and homepc has no compiler; `decimate` falls back to pymeshlab),
+then writes <install_dir>/installed.json. The daemon runs the `health` op next.
+
+uv: <root>/bin/uv(.exe) if present, else `uv` on PATH (dev boxes). Its cache and
+managed Pythons stay under <root> (UV_CACHE_DIR / UV_PYTHON_INSTALL_DIR are
+kept when the supervisor already set them).
+"""
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "_common"))
+import hx  # noqa: E402
+
+WIN = os.name == "nt"
+
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for b in iter(lambda: f.read(1 << 20), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+def find_uv(root):
+    p = os.path.join(root, "bin", "uv.exe" if WIN else "uv")
+    if os.path.isfile(p):
+        return p
+    return shutil.which("uv")
+
+
+def main():
+    req = hx.read_request()
+    p = req["params"]
+    root, install_dir = p["root"], p["install_dir"]
+    src = p.get("engine_dir") or HERE
+    out = req["dirs"]["out"]
+    os.makedirs(install_dir, exist_ok=True)
+    log_path = os.path.join(out, "install.log")
+    uv = find_uv(root)
+    if not uv:
+        hx.fail("engine_error", "uv not found (%s, or on PATH)" % os.path.join(root, "bin"))
+    venv = os.path.join(install_dir, "venv")
+    env = dict(os.environ)
+    env.setdefault("UV_CACHE_DIR", os.path.join(root, "cache", "uv"))
+    env.setdefault("UV_PYTHON_INSTALL_DIR", os.path.join(root, "python"))
+    env["UV_PROJECT_ENVIRONMENT"] = venv
+    env.pop("VIRTUAL_ENV", None)
+    # The step's HOME/USERPROFILE point at the job's scratch dir; uv only needs its cache and Pythons.
+    argv = [uv, "sync", "--frozen", "--python", "3.12", "--project", src]
+    t0 = time.monotonic()
+    hx.progress(0.05, "uv sync --frozen (geometry venv)")
+    with open(log_path, "w", encoding="utf-8") as log:
+        log.write("$ %s\nUV_CACHE_DIR=%s\nUV_PYTHON_INSTALL_DIR=%s\nUV_PROJECT_ENVIRONMENT=%s\n" % (
+            " ".join(argv), env["UV_CACHE_DIR"], env["UV_PYTHON_INSTALL_DIR"], venv))
+        log.flush()
+        r = subprocess.run(argv, cwd=src, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                           creationflags=0x08000000 if WIN else 0)
+        log.write("exit %d after %.1f s\n" % (r.returncode, time.monotonic() - t0))
+    if r.returncode != 0:
+        with open(log_path, "r", encoding="utf-8", errors="replace") as f:
+            tail = f.read()[-1500:]
+        hx.fail("engine_error", "uv sync failed (exit %d): %s" % (r.returncode, tail))
+    python = os.path.join(venv, "Scripts", "python.exe") if WIN else os.path.join(venv, "bin", "python")
+    if not os.path.isfile(python):
+        hx.fail("engine_error", "uv sync finished but %s is missing" % python)
+    hx.progress(0.9, "venv ready")
+    info = {"engine": "geometry", "version": json.load(open(os.path.join(src, "engine.json"), encoding="utf-8"))["version"],
+            "python": python, "lock_sha256": sha256(os.path.join(src, "uv.lock")), "extras": [],
+            "installed_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "sync_s": round(time.monotonic() - t0, 1)}
+    with open(os.path.join(install_dir, "installed.json"), "w", encoding="utf-8") as f:
+        json.dump(info, f, indent=1)
+    hx.write_response(outputs=[{"name": "log", "path": log_path, "kind": "text"}], metrics={"sync_s": info["sync_s"]},
+                      versions=hx.versions([]))
+
+
+if __name__ == "__main__":
+    main()

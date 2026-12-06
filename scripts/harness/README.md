@@ -41,7 +41,7 @@ and NVML/ComfyUI test doubles (`tests/conftest.py`). The old `requirements-dev.t
 
 # Operating harnessd on homepc
 
-Layout (`C:\harness`): `bin\uv.exe`, `python\` (uv-managed Pythons), `uv-cache\`, `daemon\venv` +
+Layout (`C:\harness`): `bin\uv.exe`, `python\` (uv-managed Pythons), `cache\uv\`, `daemon\venv` +
 `daemon\harness-supervisor.ps1`, `engines\<id>\installed.json`, `models\`, `jobs\<id>\`, `assets\`,
 `tmp\uploads\`, `state\{harness.sqlite, hashcache.sqlite, daemon.token, config.json, gpu.json, benchmarks\, logs\}`.
 The daemon runs from the runner checkout (`C:\casa-runner\scripts\harness`) and writes nothing into it.
