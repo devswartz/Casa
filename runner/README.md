@@ -541,6 +541,32 @@ channel and bearer as `save_to_library`; the routes are casa's
 `/api/v1/imagegen/agent/*`. Failures (asleep, ComfyUI down, a failed job) are
 the tool's error result with casa's reason.
 
+## Image & 3D harness (`harness1`, `harness_*` tools)
+
+casa's harness (casa `docs/image-3d-harness.md` §10): harnessd on homepc,
+listening on 127.0.0.1:8189 only, with a bearer token it writes to
+`C:\harness\state\daemon.token` (override: `CASA_HARNESS_TOKEN_FILE`; base
+URL: `CASA_HARNESS_URL`). casa reaches it through homepc's own link, op
+`harness {method, path, json?, body_b64?, timeout_ms?}` (`src/harness.mjs`),
+which allows only the daemon's `/v1` calls in `HARNESS_ROUTES` (health,
+capabilities, lock + lease, jobs and their files/manifest/actions/library,
+uploads, assets). Job ids, upload ids, asset ids and every `path`/`dir` query
+are checked here (relative, no `..`, no drive letter, no `:`); file bytes move
+as base64 in chunks of at most 8 MB each way. The token never leaves the
+machine. With no daemon the call fails with the plain reason ("harnessd is not
+running on this machine … task casa-harness restarts it within 5 minutes", or
+"not installed … no token at …"), which casa returns as 503 `harness_down`.
+Every runner advertises `harness1`; casa only uses the one named by
+`CASA_HARNESS_RUNNER` (default homepc).
+
+Every manager and worker, on any runner, gets `mcp__casa__harness_capabilities`,
+`harness_run`, `harness_script`, `harness_job`, `harness_file` (put/get/list),
+`harness_cancel`, `harness_save` and `harness_assets`. Local `path` inputs are
+uploaded first (32 MB parts to casa, whole-file sha256 at the finish);
+`download_dir` / `harness_file get` copy job files back, checking each part's
+sha256 and the whole file's, written atomically. Same HTTPS channel and bearer
+as `save_to_library`; the routes are casa's `/api/v1/harness/agent/*`.
+
 ## Several accounts (feature `accounts1`)
 
 A machine may hold a subscription token for more than one account. Every

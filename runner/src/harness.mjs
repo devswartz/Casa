@@ -238,7 +238,7 @@ export async function getFile(o, job, rel, target) {
       const b = await (o.fetchBytes ?? fetchBytes)(o.base, o.auth, `${AGENT}/file`, { sid: o.sid, id: job, path: rel, offset: off, length: Math.min(PART_BYTES, Math.max(1, ref.bytes - off)) }, o.signal);
       if (b.status !== 200) {
         let why = `HTTP ${b.status}`;
-        try { const j = JSON.parse(b.data.toString('utf8')); why = `${j.reason ?? j.error} (HTTP ${b.status})`; } catch { /* raw */ }
+        try { const j = JSON.parse(b.data.toString('utf8')); why = `${j.reason ?? j.error} (${j.error ? `${j.error}, ` : ''}HTTP ${b.status})`; } catch { /* raw */ }
         throw new Error(`${rel} at ${off} bytes: ${why}`);
       }
       const got = createHash('sha256').update(b.data).digest('hex');
@@ -278,7 +278,8 @@ async function inputsOf(o, inputs) {
 }
 
 async function waitJob(o, first, waitMs) {
-  let j = first;
+  // Always read it back once: casa adds the summaries and saves finals on a read.
+  let j = await post(o, 'job', { id: first.id });
   const until = Date.now() + Math.min(waitMs ?? JOB_WAIT_MS, JOB_WAIT_MS);
   while (!TERMINAL.has(j.state)) {
     if (Date.now() > until) return { job: j, timedOut: true };

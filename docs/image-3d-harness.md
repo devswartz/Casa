@@ -677,10 +677,8 @@ generators, WP6 owns `print.*` and `game.*`):
   is on by default (`save:"finals"`) and can be set to `save:"none"` or a list
   of output names. `harness_save {job, outputs[]}` saves later, so a caller
   can review previews first. Intermediates are never saved automatically.
-- The **project** is the caller's `project`, else the caller's casa project
-  name (as `generate_image` and `save_to_library` do), else
-  `Image-3D harness` (Devon's admin jobs, benchmarks, installs). See open
-  question Q1.
+- The **project** is the caller's `project`, else `Image-3D harness`
+  (manager's decision on Q1, as built in WP7).
 - The Library note is written by casa: `harness job hj_… · <workflow>@<ver> ·
   <engine> <model> · seed N · validated pass|fail|n/a`. That is enough to
   find the manifest. `saved_by` is casa's session label, as for imagegen.
@@ -700,11 +698,11 @@ Allow-list:
 ```
 GET  /v1/health | /v1/capabilities | /v1/lock
 GET  /v1/jobs?owner=…&state=…&limit=N
-GET  /v1/jobs/<id>                      GET /v1/jobs/<id>/files?dir=…
+GET  /v1/jobs/<id>                      GET /v1/jobs/<id>/files?dir=…     GET /v1/jobs/<id>/manifest
 GET  /v1/jobs/<id>/file?path=<rel>&offset=N&length=N   (≤ 8 MB, answers b64 + sha256 of the chunk)
 POST /v1/jobs                           (job spec: workflow | steps | script | reproduce | install | benchmark)
 POST /v1/jobs/<id>/steps                (append to an open job)
-POST /v1/jobs/<id>/cancel | /retry | /finalize | /pin
+POST /v1/jobs/<id>/cancel | /retry | /finalize | /pin | /library   (library: casa records a Library save result)
 POST /v1/uploads  → {upload, chunk_bytes}   PUT /v1/uploads/<u>?offset=N (b64 body ≤ 8 MB)   POST /v1/uploads/<u>/finish {sha256}
 POST /v1/lock/acquire | /v1/lock/renew | /v1/lock/release
 GET  /v1/assets?kind&q   GET /v1/assets/<id>   POST /v1/assets {from_job, path, kind, title, tags}   DELETE /v1/assets/<id>
@@ -780,6 +778,72 @@ Claude can *look at* the previews (the Read tool on PNGs).
 are.** Their only change is the lease in `src/imagegen.ts` (§3.3), which
 makes them share the GPU lock. `comfy_status` gains nothing.
 `harness_capabilities` reports the lock holder, including imagegen jobs.
+
+### 10.4 As built (WP7)
+
+What WP7 implemented, where it differs from or adds to §10.1–10.3:
+
+- **Files**: `runner/src/harness.mjs` (op + allow-list + the eight tools),
+  registered in `runner/src/runner.mjs` (`case 'harness'`, `harnessOps`) and
+  `runner/src/team.mjs` (`harnessTools`, one prompt line); `src/harness.ts`
+  (class `Harness`: link calls, wake, ownership, chunk relay, Library saves,
+  the GPU lease), `src/harness-routes.ts`, wired in `src/server.ts` (cookie
+  skip `isAgentHarnessPath`). Tests: `test/harness.test.mjs` (fake harnessd
+  behind the real runner op, real routes, real tools over HTTP),
+  `runner/test/harness.test.mjs`.
+- **Allow-list additions**: `GET /v1/jobs/<id>/manifest` (job summaries) and
+  `POST /v1/jobs/<id>/library` (casa writes back each Library result so a
+  final is never saved twice). Upload ids are `up_[0-9a-f]{4,32}`, asset ids
+  `as_[a-z0-9_-]+`. Query keys are allow-listed per route. PUT parts go to the
+  daemon as raw `application/octet-stream`.
+- **Upload part PUT** carries `sid` in the query (its body is the raw part):
+  `PUT /api/v1/harness/agent/uploads/:u?offset=N&sid=…` → `{received, sha256}`.
+  `POST /uploads` answers `chunk_bytes: 33554432` (casa's part size; casa
+  re-chunks to 8 MB). Uploads are remembered by casa (in memory, 15 min) so
+  one runner cannot use another's upload; a casa restart forgets them
+  ("stage it again").
+- **`file`** buffers at most the requested range (≤ 32 MB) in memory, never
+  on disk, so `x-sha256` (of the range) is known up front; each 8 MB link
+  chunk is checked against the daemon's sha256 (409 `checksum_mismatch`).
+  Devon's `GET /jobs/:id/file` streams the whole file chunk by chunk.
+- **Library**: casa saves when it SEES a job `done` (on any `job` read, and
+  from an in-memory watcher started at submit, 15 s polls, up to 24 h): the
+  outputs the job's `spec.save` names (`finals` = `final:true`), each without
+  a `library` result yet. Results (item id + rev, or the refusal) go back to
+  the daemon via `/library`; the job view adds `library.link`. Note format:
+  `harness job hj_… · <workflow@ver | kind> · <engine op, …> · seed N ·
+  validated pass|fail|n/a · <path>`. Tags `harness` + the kind's family.
+  Over-cap files are refused before streaming and recorded as `library.error`.
+- **Project default (Q1, manager's decision)**: the caller's `project`, else
+  **`Image-3D harness`** (not the caller's casa project).
+- **Owner**: `runner:<r>/<first 8 hex chars of the sid>` (non-hex sids padded),
+  Devon's admin routes see all jobs.
+- **jobs**: casa asks the daemon for up to 200 jobs and filters by the owner
+  prefix `runner:<r>/` (the daemon's `owner=` is an exact match). WP1 may add
+  a prefix filter later; casa then just narrows the query.
+- **API check**: `health.api` / `capabilities.api` ≠ 1 → 409 `harness_outdated`.
+  A daemon 401 (token mismatch) is 503 `harness_down`.
+- **Offline job reads**: 503 `harness_offline` with `last_state` from a small
+  in-memory cache of the last state casa saw.
+- **Wake**: synchronous in the request: WoL, ≤ 90 s for the runner, ≤ 90 s for
+  `GET /v1/health`, then submit (the runner tools wait 240 s for that answer).
+- **Script jobs** go to the daemon as `kind:"script"` with one step
+  `{name:"script", engine, op:"script", code|file, args, outputs, gpu,
+  timeout_s, inputs:{n:"input:n"}}`.
+- **Tool args** as §10.3, plus: inputs may also be `{name, upload}`;
+  `harness_file` accepts `download_to` as a synonym for `local_path` on get;
+  `harness_job` takes `download_dir`. Waiting tools always read the job back
+  once (so summaries and Library links are present).
+- **GPU lease in `src/imagegen.ts`**: holder `imagegen:<job id>`, ttl 120 s,
+  acquire polled every `pollMs` (≤ 3 s, inside WP1's 30 s waiter window) while
+  `granted:false` (job `queued`, `waiting_for: "waiting for harness job …"`,
+  15 min timeout still applies, nothing sent to ComfyUI); renewed every 20 s
+  while ComfyUI runs (not on every poll); released after `/free` (and on any
+  failure). If the harness cannot be asked (asleep, no `harness1`, daemon down
+  or absent, any daemon error), the job goes ahead and records
+  `gpu_lease: "not used: …"`; the reason is in the casa log.
+- **No `scripts/casa-harness`**: the design names no CLI for Devon; his admin
+  routes exist for a later Lab card.
 
 ## 11. Repo layout and delivery
 

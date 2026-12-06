@@ -113,12 +113,16 @@ export class Harness {
   /** Library saves in flight per job, so two readers never save twice. */
   private readonly saving = new Map<string, Promise<void>>();
   private readonly watching = new Set<string>();
+  private closed = false;
 
   constructor(private readonly d: HarnessDeps) {
     this.runner = d.runner || DEFAULT_RUNNER;
     this.now = d.now ?? Date.now;
     this.sleep = d.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
   }
+
+  /** Stop the background watchers (casa shutting down; tests). */
+  close(): void { this.closed = true; }
 
   label(): string { return this.d.hub.machine?.(this.runner) ?? this.runner; }
 
@@ -240,7 +244,8 @@ export class Harness {
   }
 
   private async summarise(j: any): Promise<any> {
-    const out = { ...j, previews: Array.isArray(j.previews) ? j.previews : [], manifest: null as unknown, validation_summary: null as unknown };
+    const outputs = Array.isArray(j.outputs) ? j.outputs.map((o: any) => (o?.library?.item_id ? { ...o, library: { ...o.library, link: `${this.d.publicBase || ''}/#library/${o.library.item_id}` } } : o)) : [];
+    const out = { ...j, outputs, previews: Array.isArray(j.previews) ? j.previews : [], manifest: null as unknown, validation_summary: null as unknown };
     if (TERMINAL.has(j.state) || j.state === 'idle') {
       const m = await this.call<any>('GET', `/v1/jobs/${j.id}/manifest`).catch(() => null);
       if (m) out.manifest = { harness: m.harness ?? null, workflow: m.workflow ?? null, inputs: (m.inputs ?? []).map((i: any) => ({ name: i.name, sha256: i.sha256, bytes: i.bytes })),
@@ -514,13 +519,15 @@ export class Harness {
   // --------------------------------------------------------- Library ---
   /** Background: once a submitted job finishes, save its finals (in-memory; on restart the next read does it). */
   private watch(id: string) {
-    if (this.watching.has(id)) return;
+    if (this.closed || this.watching.has(id)) return;
     this.watching.add(id);
     const every = this.d.watchMs ?? 15_000;
     void (async () => {
       try {
-        for (let i = 0; i < 24 * 3600_000 / every; i++) {
+        const until = this.now() + 24 * 3600_000;
+        while (!this.closed && this.now() < until) {
           await this.sleep(every);
+          if (this.closed) break;
           if (!this.d.hub.online(this.runner)) continue;
           const j = await this.call<any>('GET', `/v1/jobs/${id}`).catch(() => null);
           if (!j) continue;
