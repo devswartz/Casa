@@ -76,8 +76,11 @@ Every manager and worker started by casa, on every runner, has:
   output; previews only if there is none). `save: false` keeps them out of the
   Library; `download_dir` (and `download_to` for `generate_image`) copies them
   to the caller's machine to look at.
-- A typical generation takes 20–60 s, plus loading the 16 GB checkpoint
-  (~20–40 s) when the model was unloaded after the previous job.
+- Measured on homepc (2026-12-06): a 1024×1024 engraving image takes about
+  **40 s** end to end in ComfyUI, model load included, in the gentle memory
+  mode (below; ~20 s with the model kept in VRAM, 4 steps ≈ 8 s); casa adds a few seconds of polling and the
+  Library save. Example: Library item `b7e51ce1b9798c7c` (project Cribbage
+  board), seed 1234.
 
 ## HTTP API (any runner, bearer)
 
@@ -137,9 +140,17 @@ the Library holds the kept copy, so that folder can be emptied any time.
 Interactive, Limited, never SYSTEM, never elevated, hidden via
 `conhost --headless`), triggered at logon and every 5 minutes (a no-op while
 the supervisor lives, one instance by mutex). The supervisor starts ComfyUI
-with `--listen 127.0.0.1 --port 8188 --disable-auto-launch` and restarts it
+with `--listen 127.0.0.1 --port 8188 --disable-auto-launch
+--disable-dynamic-vram --disable-smart-memory` and restarts it
 whenever it exits (10 s, doubling up to 5 min while it keeps crashing).
-Stopping the task stops ComfyUI. No power setting is touched and nothing holds
+Stopping the task stops ComfyUI.
+
+**GPU memory**: the two `--disable-*` flags make ComfyUI move the model back
+to RAM after every job, so Devon's GPU is free between jobs (measured: 0.3 GB
+held after a job, against 8.1 GB with ComfyUI 0.47's default dynamic VRAM,
+which `/free` did not release). The price is speed: ~40 s instead of ~20 s per
+1024² job. To trade back, run the supervisor with `-KeepInVram` (edit the
+task's arguments). No power setting is touched and nothing holds
 the PC awake (`-WakeToRun` is not set).
 
 **Restart ComfyUI** (from a homepc session or PowerShell on homepc):

@@ -13,10 +13,15 @@
     folder) is adopted, not duplicated: the supervisor waits for it to exit.
   * When the task is stopped (its conhost ends) it stops ComfyUI and exits.
   * Log: <Root>\casa\comfyui.log, rotated at 5 MB into .1 ... .3.
+  * Gentle on Devon's GPU: --disable-dynamic-vram --disable-smart-memory, so
+    models go back to RAM after every job and the VRAM is free for his own
+    apps (measured 2026-12-06: 8.1 GB held idle without them, 0.3 GB with;
+    a 1024x1024 FLUX schnell job takes ~40 s instead of ~20 s). -KeepInVram
+    drops the two flags.
   It never changes power settings and never holds the PC awake.
 #>
 [CmdletBinding()]
-param([string]$Root = 'C:\ComfyUI', [int]$Port = 8188)
+param([string]$Root = 'C:\ComfyUI', [int]$Port = 8188, [switch]$KeepInVram)
 $ErrorActionPreference = 'Continue'
 $Portable = Join-Path $Root 'ComfyUI_windows_portable'
 $Py = Join-Path $Portable 'python_embeded\python.exe'
@@ -62,6 +67,7 @@ while ($true) {
     $err = Join-Path $Root 'casa\comfyui.err.log'
     foreach ($f in $out, $err) { if ((Test-Path $f) -and (Get-Item $f).Length -gt 5MB) { Move-Item $f "$f.1" -Force } }
     $argv = @('-s', "`"$Main`"", '--windows-standalone-build', '--listen', '127.0.0.1', '--port', "$Port", '--disable-auto-launch')
+    if (-not $KeepInVram) { $argv += @('--disable-dynamic-vram', '--disable-smart-memory') }
     Write-Log "starting ComfyUI: $Py $($argv -join ' ')"
     $p = Start-Process -FilePath $Py -ArgumentList $argv -WorkingDirectory $Portable -WindowStyle Hidden -PassThru `
       -RedirectStandardOutput $out -RedirectStandardError $err
