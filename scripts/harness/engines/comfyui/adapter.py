@@ -659,6 +659,8 @@ def main():
         else:
             raise StepError("bad_input", "comfyui has no op %r (ops: graph, template, health)" % op)
     except StepError as e:
+        if e.code != "comfyui_down" and step.p.get("free", True):
+            step.free()  # a failed run may still hold models in VRAM
         hx.fail(e.code, e.msg, e.detail)
     except OSError as e:
         if getattr(e, "errno", None) == 28:

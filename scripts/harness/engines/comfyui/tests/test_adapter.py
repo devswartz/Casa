@@ -104,7 +104,7 @@ def test_execution_errors_map(tmp_path, comfy, mode, code):
     comfy.mode = mode
     p, r, _ = run_adapter(tmp_path, comfy, params={"graph": {"9": {"class_type": "SaveImage", "inputs": {}}}})
     assert r["error"]["code"] == code and "KSampler" in r["error"]["message"]
-    assert comfy.interrupts >= 1 or True
+    assert comfy.free_calls == [{"unload_models": True, "free_memory": True}]   # failed runs release VRAM too
 
 
 def test_comfyui_down(tmp_path, comfy):
