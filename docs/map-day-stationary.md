@@ -20,9 +20,9 @@ A gap row is a **stationary silence** and is shown by its place only if ALL hold
 
 1. A fix exists at/before the gap start and one at/after its end.
 2. The silence is under 12 h (`HELD_MAX_MS`, same bound as the live "held at a place" rule).
-3. The last fix before was a stop: speed unknown or under 2 m/s (`HELD_SLOW_MPS`).
-4. The first fix after is within 500 m (`HELD_NEAR_M`) of that last fix, i.e. the next movement starts from where they were.
-5. A name exists: saved place last seen, else the saved place on the last fix, else the town from the offline gazetteer (`src/area-names.ts`, no network, no paid service). "Unknown area" is not a name.
+3. The last fix before was a stop: speed unknown or under 2 m/s (`HELD_SLOW_MPS`). **Exempt when the row before the gap is a drive ending there**: a drive's arrival fix still carries driving speed.
+4. The first fix after is within 1.5 km (`HELD_NEAR_M`) of that last fix, i.e. the next movement starts from where they were. (Was 500 m; real fixes before and after a long silence differ by GPS drift: 502 m and 506 m on 2026-12-06 failed it by metres.)
+5. A name exists: saved place last seen, else the saved place on the last fix, else the town of the last fix from the offline gazetteer (`src/area-names.ts`, no network, no paid service), else the town of the next fix. "Unknown area" is not a name.
 
 Otherwise it stays a hatched **No location** (fail visibly): resurfacing far
 away, going quiet mid-drive, silences over 12 h, and the live open tail.
@@ -34,8 +34,16 @@ sentence ignores held gaps. Not used: battery/heartbeat (not stored historically
 
 ## What the row looks like
 
-Held: the place or town name in normal stop style, sub line
-`8:01 AM – 12:00 PM · no updates`. Unknown: hatched, `No location`, plus
-`· last seen at X` when known.
+Held: exactly a normal stop: the place or town name and the time range
+(`8:01 AM – 12:00 PM`), no extra hint (the "no updates" text was removed
+2026-12-06: confusing to non-technical users). Unknown: hatched, `No location`,
+plus `· last seen at X` when known.
+
+## 2026-12-06 real data (why the first rule missed)
+
+Speed was NULL on every fix (so the speed condition was not the cause). The
+two gaps failed only the 500 m test: Bend City 8:01 AM-12:00 PM, last fix to
+next fix 502 m (saved place Bend City); 12:05-2:30 PM, 506 m (no saved place,
+named by the gazetteer town). Both now resolve as held at 1.5 km.
 
 Tests: `test/people.test.mjs` ("held gap"), `test/map.test.mjs`.

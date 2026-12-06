@@ -2380,10 +2380,10 @@ test('a rate-limited request makes no call at all', async () => {
 
 // ------------------------------------------- stationary silence (held gap) ---
 
-function nightShape(next, { speed, nextAfterMin = 5 * 60, at = HOME } = {}) {
+function nightShape(next, { speed, nextAfterMin = 5 * 60, at = HOME, prior = MID } = {}) {
   const { people } = store();
   const t0 = Date.UTC(2026, 11, 5, 15, 0);
-  people.ingest({ person: 'person_one', ts_ms: t0 - 20 * MIN, lat: MID.lat, lon: MID.lon, source: 'casa:ios' });
+  people.ingest({ person: 'person_one', ts_ms: t0 - 20 * MIN, lat: prior.lat, lon: prior.lon, source: 'casa:ios' });
   people.ingest({ person: 'person_one', ts_ms: t0, lat: at.lat, lon: at.lon, speed, source: 'casa:ios' });
   people.ingest({ person: 'person_one', ts_ms: t0 + nextAfterMin * MIN, lat: next.lat, lon: next.lon, source: 'casa:ios' });
   return people.timeline('person_one', '2026-12-05', 'UTC').visits.find((q) => q.gap);
@@ -2406,7 +2406,7 @@ test('held gap: unsaved spot is named by the town from the offline gazetteer', (
 
 test('held gap: stays UNKNOWN when the next fix is far, the last fix was fast, or it was too long', () => {
   assert.equal(nightShape(WORK, { speed: 0 }).held_name, null, 'resurfaced far away: they travelled unreported');
-  assert.equal(nightShape(north(HOME, 300), { speed: 25 }).held_name, null, 'went quiet mid-drive');
+  assert.equal(nightShape(north(HOME, 300), { speed: 25, prior: HOME }).held_name, null, 'went quiet mid-drive (no drive row before it)');
   assert.equal(nightShape(north(HOME, 300), { speed: 0, nextAfterMin: 13 * 60 }).held_name, null, 'over 12 h reads stale');
 });
 
@@ -2416,4 +2416,31 @@ test('held gap: a hole with no later fix (the live tail) is never held', () => {
   people.ingest({ person: 'person_one', ts_ms: t0, lat: HOME.lat, lon: HOME.lon, speed: 0, source: 'casa:ios' });
   const day = people.timeline('person_one', '2026-12-05', 'UTC').visits;
   assert.ok(day.every((q) => q.held_name === null));
+});
+
+test('held gap: GPS jitter and drive arrivals — 502 m apart still reads as stayed; 2 km does not', () => {
+  assert.equal(nightShape(north(HOME, 502), { speed: 0 }).held_name, 'Home', '502 m failed the old 500 m rule');
+  assert.equal(nightShape(north(HOME, 1400), { speed: 0 }).held_name, 'Home');
+  assert.equal(nightShape(north(HOME, 2000), { speed: 0 }).held_name, null, 'resurfaced a few km away stays unknown');
+});
+
+test('held gap: a drive that ends at the silence does not need a slow last fix', () => {
+  const shape = (next) => {
+    const { people } = store();
+    const t0 = Date.UTC(2026, 11, 5, 15, 0);
+    // a real drive row: several fixes MID -> HOME, the arrival fix still at 25 m/s
+    for (const [m, f] of [[-12, 0], [-9, 0.3], [-6, 0.6], [-3, 0.9]]) {
+      people.ingest({ person: 'person_one', ts_ms: t0 + m * MIN, lat: MID.lat + (HOME.lat - MID.lat) * f,
+        lon: MID.lon + (HOME.lon - MID.lon) * f, speed: 25, source: 'casa:ios' });
+    }
+    people.ingest({ person: 'person_one', ts_ms: t0, lat: HOME.lat, lon: HOME.lon, speed: 25, source: 'casa:ios' });
+    people.ingest({ person: 'person_one', ts_ms: t0 + 5 * 60 * MIN, lat: next.lat, lon: next.lon, source: 'casa:ios' });
+    const day = people.timeline('person_one', '2026-12-05', 'UTC').visits;
+    const i = day.findIndex((q) => q.gap);
+    return { gap: day[i], before: day[i - 1] };
+  };
+  const a = shape(north(HOME, 300));
+  assert.equal(a.before?.kind, 'journey');
+  assert.equal(a.gap.held_name, 'Home');
+  assert.equal(shape(north(HOME, 2000)).gap.held_name, null, 'resurfacing a few km away stays unknown');
 });

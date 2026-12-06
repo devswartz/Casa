@@ -1440,9 +1440,9 @@ function visitRow(v, from) {
      line: "1:06 PM – 3:30 PM · last seen at Gym". */
   /* A STATIONARY silence (server's `held_name`, rule in src/people.ts
      heldGap): the phone said nothing because it sat still. It is called by
-     its place, in the normal stop style, with a quiet "no updates" hint. */
+     its place, in exactly the normal stop style (no extra hint). */
   if (v.gap && v.held_name) {
-    return { name: v.held_name, sub: `${sub} · no updates`, value: peopleDur(ms) };
+    return { name: v.held_name, sub, value: peopleDur(ms) };
   }
   const lastSeen = v.gap && v.last_place_name ? ` · last seen at ${v.last_place_name}` : '';
   return {

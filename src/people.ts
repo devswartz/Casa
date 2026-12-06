@@ -504,7 +504,7 @@ export const HELD_MAX_MS = 12 * 60 * 60 * 1000;
 /** Stationary-silence rule (see `heldGap`): a last fix at or above this speed was mid-move. */
 export const HELD_SLOW_MPS = 2;
 /** The next fix must surface within this of the last one for the silence to read as "stayed". */
-export const HELD_NEAR_M = 500;
+export const HELD_NEAR_M = 1500;
 
 /**
  * A COLLAR's own fuses (Tractive power-saving: it reports every 8-12 h when
@@ -3751,13 +3751,16 @@ export class People {
      * turns on is exactly the same on a thinned track as on the full one.
      */
     const now = Date.now();
+    let prevKind: Visit['kind'] | null = null;
     return {
       visits: rows.map((r) => {
         const v = this.toVisit(r, start, end);
-        const held = r.gap === 1 ? this.heldGap(key, r) : null;
+        const kind = visitKind(v, fixesInVisit(t.track, v, now));
+        const held = r.gap === 1 ? this.heldGap(key, r, prevKind === 'journey') : null;
+        prevKind = kind;
         return {
           ...v,
-          kind: visitKind(v, fixesInVisit(t.track, v, now)),
+          kind,
           held_name: held?.name ?? null,
           held_place_id: held?.place_id ?? null,
         };
@@ -3821,17 +3824,19 @@ export class People {
    *  2. the silence is under HELD_MAX_MS — the same 12 h the live "held at a
    *     place" rule trusts. Longer reads as stale;
    *  3. the last fix before was a STOP, not mid-drive: speed unknown or under
-   *     HELD_SLOW_MPS. A phone that went quiet at 30 m/s went somewhere;
-   *  4. the first fix after is within HELD_NEAR_M of the last one before —
+   *     HELD_SLOW_MPS. A phone that went quiet at 30 m/s went somewhere.
+   *     EXEMPT when the row before is a journey ending there: the arrival fix
+   *     of a drive still carries driving speed (the 2026-12-06 Bend City gap);
+   *  4. the first fix after is within HELD_NEAR_M (1.5 km) of the last one before —
    *     the next movement starts from where the person was. If it surfaces
    *     far away they travelled while unreported, and that stays unknown;
    *  5. a name exists: the saved place last seen (`last_place`), else the
-   *     saved place containing the last fix, else the gazetteer's town.
+   *     saved place containing the last fix, else the gazetteer's town (of the last fix, else of the next one).
    *     "Unknown area" is not a name.
    *
    * Read-time only: no schema change, the stored hole is untouched.
    */
-  private heldGap(person: string, r: VisitRow): { name: string; place_id: string | null } | null {
+  private heldGap(person: string, r: VisitRow, afterDrive = false): { name: string; place_id: string | null } | null {
     if (r.left_ms === null || r.left_ms - r.arrived_ms >= HELD_MAX_MS) return null;
     const before = this.db.prepare(
       'SELECT ts,lat,lon,speed,place_id FROM location_points WHERE person=? AND ts<=? ORDER BY ts DESC LIMIT 1',
@@ -3841,11 +3846,11 @@ export class People {
       'SELECT lat,lon FROM location_points WHERE person=? AND ts>=? ORDER BY ts ASC LIMIT 1',
     ).get(person, r.left_ms) as { lat: number; lon: number } | undefined;
     if (!before || !after) return null;
-    if (before.speed !== null && before.speed >= HELD_SLOW_MPS) return null;
+    if (!afterDrive && before.speed !== null && before.speed >= HELD_SLOW_MPS) return null;
     if (haversineM(before.lat, before.lon, after.lat, after.lon) > HELD_NEAR_M) return null;
     const id = r.last_place ?? before.place_id;
     if (id !== null) return { name: this.placeName(id), place_id: id };
-    const town = namedArea(before.lat, before.lon);
+    const town = namedArea(before.lat, before.lon) ?? namedArea(after.lat, after.lon);
     return town ? { name: town, place_id: null } : null;
   }
 
