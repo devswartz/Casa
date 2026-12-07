@@ -48,11 +48,12 @@ export function switcherHtml(cur) {
  * A thumbnail. `url` may be empty (placeholder only). `shape` is 'square'
  * (book covers), 'poster' (2:3), or 'wide' (16:9). `glyph` is the placeholder's
  * icon; `label` is printed small under it so a coverless title is still told
- * apart from its neighbours. The <img> is lazy and decodes off the main thread.
+ * apart from its neighbours. `photo` marks the picture as openable full screen
+ * (web/assets/photo-viewer.js). The <img> is lazy and decodes off the main thread.
  */
-export function artHtml(url, { shape = 'poster', glyph = 'movie', label = '', cls = '', eager = false } = {}) {
+export function artHtml(url, { shape = 'poster', glyph = 'movie', label = '', cls = '', eager = false, photo = false } = {}) {
   return `<span class="md-art ${shape} ${cls}"><span class="md-ph" aria-hidden="true">${svg(glyph)}${label ? `<em>${esc(label)}</em>` : ''}</span>${url
-    ? `<img ${eager ? '' : 'loading="lazy" '}decoding="async" alt="" src="${esc(url)}" data-art="1">` : ''}`;
+    ? `<img ${eager ? '' : 'loading="lazy" '}decoding="async" alt="" src="${esc(url)}" data-art="1"${photo ? ' data-photo="1"' : ''}>` : ''}`;
 }
 /** artHtml leaves the box open so a caller can add overlays (badges, progress); close it with this. */
 export const artEnd = '</span>';

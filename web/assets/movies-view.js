@@ -21,9 +21,9 @@ import { sampleNoteHtml } from './media-view.js?v=64';
  * the lazy picture on top. A picture that fails is removed by media-view.js's
  * wireArt(), uncovering the placeholder; the box's aspect ratio never changes.
  */
-export function pic(url, label = '', { glyph = 'movie', eager = false } = {}) {
+export function pic(url, label = '', { glyph = 'movie', eager = false, photo = false } = {}) {
   return `<span class="md-ph" aria-hidden="true">${svg(glyph)}${label ? `<em>${esc(label)}</em>` : ''}</span>${url
-    ? `<img ${eager ? '' : 'loading="lazy" '}decoding="async" alt="" src="${esc(url)}" data-art="1">` : ''}`;
+    ? `<img ${eager ? '' : 'loading="lazy" '}decoding="async" alt="" src="${esc(url)}" data-art="1"${photo ? ' data-photo="1"' : ''}>` : ''}`;
 }
 
 /* ------------------------------------------------------------- helpers -- */
@@ -271,7 +271,7 @@ function hero(backdrop, poster, title, meta, extra = '') {
   return `<section class="mv-hero">
     ${backdrop ? `<div class="mv-bg" style="background-image:url('${esc(backdrop)}')"></div>` : ''}
     <div class="mv-hrow">
-      <span class="mv-art tall">${pic(poster, title, { eager: true })}</span>
+      <span class="mv-art tall">${pic(poster, title, { eager: true, photo: true })}</span>
       <div class="mv-htxt"><h2>${esc(title)}</h2><p class="mv-meta">${meta}</p>${extra}</div>
     </div></section>`;
 }

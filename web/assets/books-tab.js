@@ -13,6 +13,7 @@
  */
 import { esc } from './parts.js?v=64';
 import { wireArt } from './media-view.js?v=64';
+import { wirePhotos } from './photo-viewer.js?v=64';
 import {
   backBar, countText, detailHtml, emptyHtml, errorHtml, filterSort, gridHtml, homeHtml, libraryHeadHtml,
   loadingHtml, normBook, normDetail, serverSort,
@@ -149,7 +150,7 @@ export function createBooksTab({ $, api, player }) {
     const v = el();
     if (v.dataset.wired) return;
     v.dataset.wired = '1';
-    wireArt(v);
+    wireArt(v); wirePhotos(v);
     v.addEventListener('click', (ev) => {
       const t = ev.target;
       if (t.closest('[data-back]')) { ev.preventDefault(); return history.length > 1 ? history.back() : (location.hash = 'books'); }

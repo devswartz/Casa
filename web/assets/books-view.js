@@ -243,7 +243,7 @@ export function detailHtml(d, now = null) {
     : `<button type="button" class="mv-go" data-playbook="${esc(d.id)}">${svg('play_arrow')}${started ? `Resume ${clock(d.progress.current_sec)}` : d.progress.finished ? 'Listen again' : 'Play'}</button>`;
   return `<section class="bk-hero">
       <div class="bk-hbg" style="${d.cover ? `background-image:url('${esc(coverUrl(d.cover, 120))}')` : ''}"></div>
-      ${cover(d, 480, { cls: 'big', eager: true })}${artEnd}
+      ${cover(d, 480, { cls: 'big', eager: true, photo: true })}${artEnd}
       <h2>${esc(d.title)}</h2>${d.subtitle ? `<p class="bk-sub">${esc(d.subtitle)}</p>` : ''}
       ${d.author ? `<p class="bk-by">${esc(d.author)}</p>` : ''}
       ${d.narrator ? `<p class="bk-meta">Narrated by ${esc(d.narrator)}</p>` : ''}
@@ -281,7 +281,7 @@ export function playerHtml(b, chapters, duration) {
   return `<div class="bkp-sheet" role="dialog" aria-label="Audiobook player">
     <header class="bkp-top"><button type="button" data-p="collapse" aria-label="Minimise player">${svg('chevron_left')}</button>
       <span>Now playing</span><button type="button" data-p="chapters" aria-label="Chapters"${chapters.length ? '' : ' hidden'}>${svg('format_list_bulleted')}</button></header>
-    <div class="bkp-cover">${cover(b, 600, { cls: 'big', eager: true })}${artEnd}</div>
+    <div class="bkp-cover">${cover(b, 600, { cls: 'big', eager: true, photo: true })}${artEnd}</div>
     <div class="bkp-titles"><b>${esc(b.title)}</b><small>${esc(b.author)}</small><em data-r="chapter"></em></div>
     <div class="bkp-msg" data-r="msg" hidden></div>
     <div class="bkp-scrub">

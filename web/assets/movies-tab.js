@@ -20,6 +20,7 @@ import {
 } from './movies-view.js?v=64';
 import { openPlayer } from './movies-player.js?v=64';
 import { wireArt } from './media-view.js?v=64';
+import { wirePhotos } from './photo-viewer.js?v=64';
 
 const PAGE = 60;
 const P = '/api/v1/movies';
@@ -328,7 +329,7 @@ export function createMoviesTab({ $, api }) {
 
   function wire() {
     const v = el();
-    wireArt(v);
+    wireArt(v); wirePhotos(v);
     v.onclick = (ev) => {
       const t = ev.target;
       if (t.closest('[data-back]')) return history.back();

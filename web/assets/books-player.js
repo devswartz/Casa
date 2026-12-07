@@ -26,6 +26,7 @@
  */
 import { svg } from './icons.js?v=64';
 import { wireArt } from './media-view.js?v=64';
+import { wirePhotos } from './photo-viewer.js?v=64';
 import {
   SPEEDS, chapterAt, chaptersPop, clampSpeed, clock, coverUrl, errorHtml, miniHtml, nextChapterTarget, normSession,
   playerHtml, prevChapterTarget, sleepPop, sleepText, speedLabel, speedPop, trackAt,
@@ -66,7 +67,7 @@ export function createBooksPlayer({ api, onChange = () => {} }) {
   holder.hidden = true; holder.className = 'bk-audio';
   holder.append(...els);
   document.body.append(mini, sheet, holder);
-  wireArt(mini); wireArt(sheet);
+  wireArt(mini); wireArt(sheet); wirePhotos(sheet);
 
   function mkAudio() {
     const a = new Audio();

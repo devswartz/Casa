@@ -9,6 +9,8 @@
  * FAILS VISIBLY: no WebGL, a failed conversion, a file that will not parse —
  * each shows what went wrong plus Download, never an empty box.
  */
+import { wirePhotos } from './photo-viewer.js?v=64';
+
 export const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 export const CATS = [['all', 'All'], ['drawing', 'Drawings'], ['cad', 'CAD'], ['image', 'Images'], ['pdf', 'PDFs'], ['other', 'Other']];
 export const EXPIRY = [['', 'Never expires'], ['1', '1 day'], ['7', '7 days'], ['30', '30 days']];
@@ -147,7 +149,8 @@ export function mountViewer(host, o) {
     return { destroy() {} };
   }
   if (o.view === 'image') {
-    host.innerHTML = `<a href="${esc(o.file)}" target="_blank" rel="noopener"><img class="libimg" src="${esc(o.file)}" alt=""></a>`;
+    host.innerHTML = `<a href="${esc(o.file)}" target="_blank" rel="noopener"><img class="libimg" src="${esc(o.file)}" alt="" data-photo="1" data-full="${esc(o.file)}"></a>`;
+    wirePhotos(host);
     host.querySelector('img').addEventListener('error', () => fail('This image could not be shown in the browser.'));
     return { destroy() {} };
   }
