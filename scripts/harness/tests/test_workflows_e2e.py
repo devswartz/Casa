@@ -238,6 +238,13 @@ class E2E:
         return st, (json.loads(resp.read_text()) if resp.is_file() else None)
 
 
+BACKENDS_OK = {"pymeshlab": {"status": "ok", "reason": None, "missing_filters": []},
+               "fast_simplification": {"status": "ok", "reason": None}}
+BACKENDS_BLOCKED = {"pymeshlab": {"status": "blocked", "reason": "PyMeshLab plugins blocked by Windows App Control (test)",
+                                  "missing_filters": [], "safe_plugins": []},
+                    "fast_simplification": {"status": "ok", "reason": None}}
+
+
 @pytest.fixture(scope="module")
 def e2e(tmp_path_factory):
     old = os.environ.get("HX_BLENDER_EEVEE")
@@ -245,8 +252,10 @@ def e2e(tmp_path_factory):
     root = tmp_path_factory.mktemp("wp6") / "root"
     os.makedirs(root / "engines" / "geometry", exist_ok=True)
     lock = hashlib.sha256((ROOT / "engines" / "geometry" / "uv.lock").read_bytes()).hexdigest()
+    # the probe record install.py writes on a PC where PyMeshLab works: the main runs cover the PyMeshLab path
+    # (the degraded path is test_repair_validate_degraded_without_pymeshlab, below)
     (root / "engines" / "geometry" / "installed.json").write_text(json.dumps(
-        {"engine": "geometry", "python": str(GEO_PY), "lock_sha256": lock}))
+        {"engine": "geometry", "python": str(GEO_PY), "lock_sha256": lock, "backends": BACKENDS_OK}))
     E = E2E(root)
     # Blender: a real install job (install.py + the daemon's health step) from the local archive
     t0 = time.time()
@@ -453,3 +462,28 @@ def test_game_character_rigged_glb(e2e):
     assert "character_LOD3" in names and any(n.startswith("UCX_character") for n in names)
     rep = json.loads(e2e.final(j, "report")[0].read_text())
     assert rep["profile"] == "game.character"
+
+
+def test_repair_validate_degraded_without_pymeshlab(tmp_path):
+    """The fallback path: an installed.json whose probe says PyMeshLab is blocked (Windows App Control). The job must
+    still finish, and say so (metrics.backend / warnings), instead of loading PyMeshLab."""
+    root = tmp_path / "root"
+    os.makedirs(root / "engines" / "geometry", exist_ok=True)
+    lock = hashlib.sha256((ROOT / "engines" / "geometry" / "uv.lock").read_bytes()).hexdigest()
+    (root / "engines" / "geometry" / "installed.json").write_text(json.dumps(
+        {"engine": "geometry", "python": str(GEO_PY), "lock_sha256": lock, "backends": BACKENDS_BLOCKED}))
+    E = E2E(root)
+    try:
+        ov, of = icosphere(3, 10.0)
+        E.submit("repair_degraded", "3d.repair_validate", {"units": "mm"},
+                 {"mesh": E.upload("open.obj", obj_bytes(ov, of[:-6]))})
+        j, _ = E.wait("repair_degraded", timeout=900)
+        assert j["state"] == "done", j["error"]
+        rep = json.loads(E.final(j, "report")[0].read_text())
+        assert rep["topology"]["watertight"] and rep["topology"]["boundary_edges"] == 0
+        _, rr = E.step(j, "repair")
+        assert rr["ok"]
+        blob = json.dumps(rr)
+        assert "pymeshlab" not in rr.get("metrics", {}).get("backend", "") or "fallback" in blob.lower() or "blocked" in blob.lower(), rr
+    finally:
+        E.h.stop()
