@@ -44,8 +44,12 @@ def self_intersections(mesh, max_tris):
             why = "pymeshlab self-intersection filter failed: %s" % e
     try:
         from . import _selfx
-        n = len(_selfx.self_intersecting_faces(mesh.vertices, mesh.faces))
-        return {"count": int(n), "backend": "trimesh+scipy", "method": _selfx.METHOD, "fallback_reason": why}
+        found, info = _selfx.self_intersections_bounded(mesh.vertices, mesh.faces)
+        if not info["complete"]:
+            return {"count": None, "backend": "trimesh+scipy", "fallback_reason": why,
+                    "method": "stopped: %s (at least %d faces intersect; the check is bounded)" % (
+                        info["reason"], len(found)), "limit": info["reason"]}
+        return {"count": int(len(found)), "backend": "trimesh+scipy", "method": _selfx.METHOD, "fallback_reason": why}
     except Exception as e:
         return {"count": None, "backend": None, "method": "unavailable: pymeshlab (%s); fallback failed: %s" % (why, e),
                 "fallback_reason": why}
@@ -248,6 +252,8 @@ def run(ctx):
         outs.append({"name": "thickness", "path": os.path.abspath(ctx.outpath("thickness.png")), "kind": "image/png"})
     wt = rep["wall_thickness"]
     si = rep["self_intersections"]
+    if si.get("limit"):
+        ctx.warnings.append("validate: self_intersections not counted: the fallback check hit its limit (%s)" % si["limit"])
     if si.get("fallback_reason"):
         B.fallback_warning(ctx, "validate", "self_intersections via %s" % (si.get("backend") or "nothing (count null)"),
                            si["fallback_reason"])

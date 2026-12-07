@@ -303,3 +303,56 @@ def test_health_probe_backends_rewrites_record(make_req, tmp_path, monkeypatch, 
     assert info["backends"]["pymeshlab"]["status"] == "partial"
     assert info["backends"]["pymeshlab"]["missing_filters"] == ["compute_selection_by_self_intersections_per_face"]
     assert r["metrics"]["pymeshlab"]["status"] == "partial" and r["metrics"]["degraded_ops"] == ["script", "validate"]
+
+
+# ----------------------------------------------------------------- bounded self-intersection fallback
+def _relief_mesh(make_req, tmp_path):
+    """A heightmap relief from the real heightmap_to_solid op: flat plateaus + a bottom fan of big
+    triangles (the shape that once drove an unbounded broad phase to 19 GB)."""
+    from PIL import Image
+    yy, xx = np.mgrid[0:160, 0:160]
+    h = ((np.hypot(xx - 80, yy - 80) < 40) * 0.6 + ((xx // 40 + yy // 40) % 2) * 0.3) * 255
+    img = tmp_path / "relief.png"
+    Image.fromarray(h.astype(np.uint8)).save(img)
+    req, d = make_req("heightmap_to_solid", {"image": img}, {"width_mm": 80.0, "relief_mm": 2.0, "base_mm": 1.6,
+                                                              "max_res": 160}, "relief")
+    from conftest import run_op
+    r = run_op(req, d)
+    assert r["ok"], r["error"]
+    return out_path(r, "mesh")
+
+
+def test_selfx_relief_is_bounded_in_memory_and_time(make_req, tmp_path):
+    p = _relief_mesh(make_req, tmp_path)
+    assert len(trimesh.load(p, process=False).faces) >= 25000
+    code = ("import sys, time, resource, json; sys.path.insert(0, %r); import trimesh; from ops import _selfx\n"
+            "m = trimesh.load(%r, process=False); t = time.time()\n"
+            "f, info = _selfx.self_intersections_bounded(m.vertices, m.faces)\n"
+            "print(json.dumps({'n': int(len(f)), 'complete': info['complete'], 's': time.time() - t,"
+            " 'rss_mb': resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024}))" % (str(GEO), p))
+    out = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True, timeout=300)
+    assert out.returncode == 0, out.stderr[-2000:]
+    res = json.loads(out.stdout.strip().splitlines()[-1])
+    print("relief selfx:", res)
+    assert res["complete"] and res["n"] == 0          # a heightmap solid does not self-intersect
+    assert res["rss_mb"] < 1000, res                   # was 18-19 GB with the centroid-radius broad phase
+    assert res["s"] < 60, res
+
+
+def test_selfx_budget_stops_visibly(make_req, tmp_path, record, monkeypatch):
+    sys.path.insert(0, str(GEO))
+    from ops import _selfx
+    m = two_spheres(overlap=0.7)
+    monkeypatch.setattr(_selfx, "MAX_PAIRS", 1000)
+    monkeypatch.setattr(_selfx, "CHUNK_PAIRS", 500)
+    found, info = _selfx.self_intersections_bounded(m.vertices, m.faces)
+    assert info["complete"] is False and "candidate pairs > 1000" in info["reason"]
+    with pytest.raises(RuntimeError):
+        _selfx.self_intersecting_faces(m.vertices, m.faces)
+    # through validate: count null, the limit named, and a warning
+    record(BLOCKED)
+    from ops import _backends as B, validate
+    B._cache.clear()
+    si = validate.self_intersections(m, 500_000)
+    B._cache.clear()
+    assert si["count"] is None and si["limit"] == "candidate pairs > 1000" and "stopped" in si["method"]
