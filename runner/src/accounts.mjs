@@ -15,23 +15,20 @@
  * a session that hit a limit waited hours for the reset while another
  * account had room; and "I don't want constant switching").
  *
- * Devon's rule (2026-12-02): "I don't
- * entirely mind using up all of a window, but it should be right before it
- * resets, not a day in advance, especially when I have another account with
- * so much available." So, in Auto:
+ * In Auto, the STEADY policy (Devon, 2026-12-07: "make sure we keep steady
+ * use on work so that we don't get to the end of the week and can't use up
+ * capacity"; personal is on Ultra since then: weekly window only, far larger):
  *
- *   1. USE IT OR LOSE IT. An eligible account whose 7-day window resets within
- *      NEAR_RESET_MS (6 h) and still has room wins, however full it is; if
- *      several do, the earliest reset wins.
- *   2. Otherwise an account at or above WEEK_MAX (97.5%) of its week is left
- *      alone until it is near its reset, and among the rest BALANCED
- *      (Devon, 2026-12-04; docs/account-balancing.md): light demand goes to the
- *      account with the LOWEST PACE (weekly utilization over the elapsed share
- *      of its own week: the most spare for its week), kept within a small band
- *      so it does not flip-flop; heavy demand (the preferred account's 5-hour
- *      window cannot carry what runs there plus one more) spreads new sessions
- *      by 5-hour headroom, the account burning its week fastest loaded least.
- *      No reserve, no forecast, no warnings: the policy only routes.
+ *   1. WORK WHILE BEHIND. The steady account (STEADY_ACCOUNT, work) takes new
+ *      sessions while its weekly use is at or under its pace line, a straight
+ *      line from 0% at its week's start to STEADY_FINISH (97%) at its reset,
+ *      and its 5-hour window is at most STEADY_5H_MAX (90%).
+ *   2. Otherwise, and whenever work is AHEAD of its line, the other account
+ *      (personal); with several others, the most spare for its week. If none
+ *      has known or unknown room, work anyway while it can take a turn.
+ *      An account with no 5-hour window (null or absent: Ultra) has no 5-hour
+ *      limit; that is not "unknown" and never needs a probe.
+ *      (Replaced the `balanced` policy of 2026-12-04, docs/account-balancing.md.)
  *   3. NO DEFAULT (Devon, 2026-12-04: "No PC should have a default -
  *      accounts should be picked by availability"). An account whose usage is
  *      unknown is freshened with a probe first (choose(); a new phone session
@@ -39,7 +36,7 @@
  *      room, one whose usage is still unknown (not excluded) is taken by a
  *      neutral rule: the one used LEAST RECENTLY (never used counts as
  *      oldest), then alphabetical. Never by config order, never an excluded
- *      account, never one over WEEK_MAX of a known week.
+ *      account.
  *   4. If nothing is eligible the session is REFUSED, with every account's
  *      reason.
  *
@@ -47,7 +44,7 @@
  * a week (live, 2026-12-02: "work 868% projected" right after its reset) sent
  * every worker to an account with 4% left while the other had 89%.
  *
- * Pinned (Devon's choice) is honoured even above WEEK_MAX; only the hard
+ * Pinned (Devon's choice) is honoured whatever the pace; only the hard
  * exclusions below refuse it.
  *
  * Exclusions, each shown as a reason, never silent:
@@ -58,7 +55,6 @@
  *   - the 7-day window used up, or the account faulted (paid overage seen,
  *     an account mismatch, a failed probe)
  *   - numbers older than 30 minutes that a probe could not freshen
- *   - (Auto only) at or above WEEK_MAX of the week and not near its reset
  *
  * FRESHNESS. The only usage source a setup-token can read is the
  * rate_limit_event on a model response (`/api/oauth/usage` answers 429 and
@@ -123,8 +119,6 @@ export function whenOf(ms, tz = 'America/Chicago') {
   return f.format(new Date(ms));
 }
 
-const inHours = (ms) => (ms < 3_600_000 ? `${Math.max(1, Math.round(ms / 60_000))} min` : `${Math.round(ms / 3_600_000)} h`);
-
 /** Pace: the elapsed share of a week is floored at 6 h (1/28), so a fresh week reads high, never infinite. */
 export const PACE_FLOOR = 1 / 28;
 /** Hysteresis on pace: the current preferred account keeps new sessions unless another is lower by more than this. */
@@ -154,6 +148,22 @@ export const COST_SAMPLES = 40;
 /** burnOf looks back this far. */
 export const BURN_MS = 45 * 60_000;
 const H5_MS = 5 * 3_600_000;
+
+/**
+ * The steady account (Devon, 2026-12-07): its weekly allowance is use-it-or-lose-it, so it is
+ * consumed steadily and fully by its reset, and the others take the rest. Work: personal is on
+ * Ultra since 2026-12-07 (weekly only, a far larger cap). Another name on a box means no steady
+ * account there: new sessions go to the account with the most spare for its week.
+ */
+export const STEADY_ACCOUNT = 'work';
+/** Where the steady account's pace line ends at its reset: a little under 100%, so it is not run dry just before. */
+export const STEADY_FINISH = 0.97;
+/** The steady account is not picked while its 5-hour window is above this, even behind its line. */
+export const STEADY_5H_MAX = 0.9;
+/** The steady account's pace line: the share of its week it should have used by `now` (0 at the week's start, STEADY_FINISH at its reset). */
+export function steadyLine(resets, now) {
+  return STEADY_FINISH * Math.min(1, Math.max(0, 1 - (resets - now) / WEEK_MS));
+}
 
 /** Devon's pace factor for one account: weekly utilization over the elapsed share of ITS OWN week. 1 = on pace. */
 export function paceOf(u7, resets, now) {
@@ -219,22 +229,19 @@ export function assess(evals, { now = Date.now(), prev = {} } = {}) {
  * neutral tiebreak among accounts whose usage is unknown. `prev` is what the
  * last call returned ({ primary, level }), for hysteresis.
  *
- * The `balanced` policy (docs/account-balancing.md, Devon 2026-12-04):
- *   1. use it or lose it: an account whose week resets within 6 h, earliest first;
- *   2. LIGHT / MEDIUM demand (the preferred account's 5-hour window carries what
- *      runs there plus one more within FILL_MAX of what it can sustain): the
- *      account with the LOWEST pace, i.e. the most spare for its week, kept
- *      within PACE_BAND (no flip-flopping); a week at WEEK_LOW or more is used
- *      only when no other has more;
- *   3. HEAVY demand: water-fill by 5-hour headroom, the account burning its week
- *      fastest (highest pace) loaded least, a window that would run dry before
- *      its reset last;
- *   4. no account with known room: an unknown one, least recently used;
+ * The `steady` policy (Devon, 2026-12-07; docs/ops/no-default-account.md):
+ *   1. the steady account (`steady`, STEADY_ACCOUNT: work) while it is behind or
+ *      on its pace line (steadyLine: 0% at its week's start to STEADY_FINISH at
+ *      its reset) and its 5-hour window is at most STEADY_5H_MAX (an account
+ *      with no 5-hour window has no such limit);
+ *   2. otherwise, and whenever it is ahead of its line, the other account with
+ *      known room (several: the most spare for its week);
+ *   3. no other with known room: an unknown one, least recently used;
+ *   4. none: the steady account if it can still take a turn, even ahead;
  *   5. nothing: refused with every reason.
- * No reserve, no forecast, no warnings: the policy only routes.
- * Returns { account, reason, level, primary } or throws an Error whose message is the reason.
+ * Returns { account, reason, level: null, primary } or throws an Error whose message is the reason.
  */
-export function decide(evals, { mode = AUTO, tz, now = Date.now(), lastUsed = {}, prev = {} } = {}) {
+export function decide(evals, { mode = AUTO, tz, now = Date.now(), lastUsed = {}, steady = STEADY_ACCOUNT } = {}) {
   const byName = new Map(evals.map((e) => [e.name, e]));
   const why = (e) => `${e.name} ${e.why}`;
   const at = (e) => whenOf(e.resets, tz);
@@ -250,45 +257,41 @@ export function decide(evals, { mode = AUTO, tz, now = Date.now(), lastUsed = {}
     if (e.hard) throw new Error(`no account can take a session: ${why(e)}`);
     return { account: e.name, reason: null };   // nothing was chosen, so nothing to explain
   }
-  const A = assess(evals, { now, prev });
-  const I = (e) => A.info.get(e.name);
-  const week = (e) => `${pct(e.u7)} used, ${pct(I(e).elapsed)} of its week gone`;
-  const short = (e, heavy) => {
-    if (A.near.includes(e)) return `${e.name} ${pct(1 - e.u7)} left, resets ${at(e)}`;
-    if (A.full.includes(e)) return `${e.name} at ${pct(e.u7)} of its week (resets ${at(e)})`;
-    if (A.free.includes(e)) return heavy ? `${e.name} 5-hour ${pct(I(e).u5)}, ${I(e).busy} busy, ${I(e).word}` : `${e.name} ${week(e)} (${I(e).word})`;
-    return why(e);
-  };
-  const long = (e) => (A.full.includes(e)
-    ? `${e.name} is at ${pct(e.u7)} of its week; it resets ${at(e)}, beyond the ${NEAR_RESET_MS / 3_600_000}-hour use-it-or-lose-it window`
-    : why(e));
-  const vs = (b, heavy) => { const t = evals.filter((e) => e !== b).map((e) => short(e, heavy)); return t.length ? ` vs ${t.join('; ')}` : ''; };
-  const out = (b, reason) => ({ account: b.name, reason, level: A.level, primary: A.primary?.name ?? null });
-  const b = A.primary;
-  if (b && A.level === 'heavy') {
-    // Water-fill: the window that would be least full with one more session, a weekly-poor account weighted
-    // down; a window that could still carry it to its reset (fill <= 1) before one that would run dry.
-    const pool = [...A.near, ...A.free];
-    const score = (e) => I(e).fill * Math.max(0.5, Math.min(2, I(e).pace));
-    const w = pool.slice().sort((x, y) => (I(x).fill > 1) - (I(y).fill > 1) || score(x) - score(y) || I(x).pace - I(y).pace)[0];
-    const many = pool.length > 2 ? 'more than one window' : 'both windows';
-    return out(w, `${w.name}: ${pool.length > 1 ? `${many} needed: spreading` : 'its 5-hour window is busy, and no other account has room'} (${w.name} 5-hour ${pct(I(w).u5)}, ${I(w).busy} busy, ${I(w).word} for its week)${vs(w, true)}`);
+  // STEADY (Devon, 2026-12-07): the steady account (work: its week is use-it-or-lose-it) takes new
+  // sessions while it is behind or on its pace line and its 5-hour window has room; everything else, and
+  // whenever it is ahead of the line, goes to the others (personal: Ultra, weekly only, much larger).
+  const usable = (e) => !e.hard && e.fresh && Number.isFinite(e.u7) && e.u7 < 1 && Number.isFinite(e.resets);
+  const u5Of = (e) => (Number.isFinite(e.r5) && e.r5 > now && Number.isFinite(e.u5) ? e.u5 : null);
+  const out = (e, reason) => ({ account: e.name, reason, level: null, primary: e.name });
+  const s = byName.get(steady) ?? null;
+  const line = s && usable(s) ? steadyLine(s.resets, now) : null;
+  const u5 = s && usable(s) ? u5Of(s) : null;
+  const by = (e) => `${pct(e.u7)} used, ${pct(steadyLine(e.resets, now))} by now`;
+  if (s && line != null && s.u7 <= line && !(u5 != null && u5 > STEADY_5H_MAX)) {
+    return out(s, `${s.name}: behind its week, using it up steadily (${by(s)})`);
   }
-  if (b && A.near.includes(b)) return out(b, `${b.name}: ${left(b)}, resets ${at(b)} (in ${inHours(b.resets - now)}): use it or lose it${vs(b)}`);
-  if (b && A.low.length && A.low.some((e) => e !== b && I(e).pace < I(b).pace)) {
-    // A lower pace, but a week nearly used up with days to go: light work leaves its last few percent alone.
-    return out(b, `${b.name}: the most room (${week(b)}) while ${A.low.filter((e) => e !== b).map((e) => `${e.name} has ${pct(1 - e.u7)} of its week left until ${at(e)}`).join(' and ')}${vs(b)}`);
-  }
-  if (b) return out(b, `${b.name}: most spare for its week (${week(b)}: ${I(b).word})${vs(b)}`);
-  // Nothing with KNOWN room: an account whose usage is unknown, by the neutral rule.
+  // Why the steady account is not taking it, in a few words.
+  const whyNot = !s ? null
+    : line == null ? (s.hard ? `${s.name} ${s.why}` : `${s.name}'s usage is unknown`)
+    : s.u7 > line ? `${s.name} is ahead of its week (${by(s)})`
+    : `${s.name}'s 5-hour window is at ${pct(u5)}`;
+  const byPace = (a, b2) => paceOf(a.u7, a.resets, now).pace - paceOf(b2.u7, b2.resets, now).pace || (a.name < b2.name ? -1 : 1);
+  const rest = evals.filter((e) => e !== s && usable(e)).sort(byPace);
+  if (rest.length) return out(rest[0], `${rest[0].name}: ${whyNot ?? `most spare for its week (${pct(rest[0].u7)} used)`}`);
+  // Nothing else with KNOWN room: another account whose usage is unknown, by the neutral rule.
   const used = (e) => (Number.isFinite(lastUsed?.[e.name]) ? lastUsed[e.name] : 0);
   const unknown = evals.filter((e) => !e.hard && !e.fresh).sort((a, b2) => used(a) - used(b2) || (a.name < b2.name ? -1 : a.name > b2.name ? 1 : 0));
   if (unknown.length) {
     const d = unknown[0];
-    const others = evals.filter((e) => e !== d).map(long);
-    return { account: d.name, reason: `${d.name}: no account has known room, so the least recently used one whose usage is unknown (${d.name} ${d.why})${others.length ? `; ${others.join('; ')}` : ''}`, level: A.level, primary: null };
+    const others = evals.filter((e) => e !== d).map(why);
+    return { account: d.name, reason: `${d.name}: no account has known room, so the least recently used one whose usage is unknown (${d.name} ${d.why})${others.length ? `; ${others.join('; ')}` : ''}`, level: null, primary: null };
   }
-  throw new Error(`no account can take a session: ${evals.map(long).join('; ')}`);
+  // Last: the steady account while it can still take a turn, even ahead of its line or with a busy 5-hour window.
+  if (s && line != null) {
+    const others = evals.filter((e) => e !== s).map(why);
+    return out(s, `${s.name}: ${others.join('; ')}, so ${s.name} although ${s.u7 > line ? 'it is ahead of its week' : `its 5-hour window is at ${pct(u5)}`}`);
+  }
+  throw new Error(`no account can take a session: ${evals.map(why).join('; ')}`);
 }
 
 export class AccountBook {
@@ -677,7 +680,7 @@ export class AccountBook {
 
   /** decide() with this book's settings and hysteresis memory, which a pick updates. */
   decided(evals) {
-    const r = decide(evals, { mode: this.names.length === 1 ? AUTO : this.mode, tz: this.o.tz, now: this.now(), lastUsed: Object.fromEntries(this.lastUsed), prev: this.route });
+    const r = decide(evals, { mode: this.names.length === 1 ? AUTO : this.mode, tz: this.o.tz, now: this.now(), lastUsed: Object.fromEntries(this.lastUsed) });
     if (r.level) {
       const was = this.route.level;
       this.route = { primary: r.primary ?? this.route.primary, level: r.level };
@@ -695,7 +698,7 @@ export class AccountBook {
     if (this.names.length < 2 || this.mode !== AUTO) return null;
     const A = assess(this.names.map((n) => this.evaluateNow(n)), { now: this.now(), prev: this.route });
     return {
-      level: A.usable.length ? A.level : null,
+      level: null,   // the steady policy (decide) routes on the week and the 5-hour cap, not on demand
       accounts: A.usable.map((e) => { const i = A.info.get(e.name); return { name: e.name, pace: Math.round(i.pace * 100) / 100, word: i.word, busy: i.busy }; }),
     };
   }

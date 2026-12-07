@@ -139,3 +139,34 @@ test('routing (balanced router): pace words per account from an ONLINE runner; n
   assert.equal(routingOf({ level: 'heavy' }, ['work']), null);
   assert.deepEqual(routingOf({ level: 'loud', accounts: [{ name: 'work', pace: 'x', word: 'ahead' }] }, ['work']), { level: null, accounts: [] });
 });
+
+test('NO 5-HOUR WINDOW (personal on Ultra since 2026-12-07): absent, not stale, not a problem; older 5h readings ignored', () => {
+  const ultra = (ts, u7) => ({ ts, runner: 'ct105', five_hour_util: null, five_hour_resets: null, seven_day_util: u7, seven_day_resets: R7 });
+  // A 5-hour reading from before the upgrade (its window reset 30 min ago), then weekly-only readings.
+  const before = { ...snap(NOW - 6 * 3_600_000, 0.2, 'ct105', 0.5), five_hour_resets: Math.round(NOW / 1000) - 1800 };
+  const rows = [before, ultra(NOW - 20 * 60_000, 0.21), ultra(NOW - 60_000, 0.22)];
+  const p = accountsView([CT105], (n) => (n === 'personal' ? rows : []), NOW).find((a) => a.name === 'personal');
+  assert.equal(p.limits.five_hour.absent, true);
+  assert.equal(p.limits.five_hour.util, null, 'the pre-upgrade 50% is not shown');
+  assert.equal(p.limits.five_hour.error, null);
+  assert.equal(p.limits.five_hour.forecast, null);
+  assert.equal(p.limits.seven_day.util, 0.22);
+  assert.equal(p.stale, false);
+  assert.deepEqual(p.problems, []);
+  // A runner's live reading without five_hour counts the same.
+  const live = { ...CT105, accounts: [acct('work'), acct('personal', { usage: { at: NOW - 30_000, windows: { seven_day: { utilization: 0.23, resetsAt: R7 } } } })] };
+  const q = accountsView([live], (n) => (n === 'personal' ? [before] : []), NOW).find((a) => a.name === 'personal');
+  assert.equal(q.limits.five_hour.absent, true);
+  assert.equal(q.limits.seven_day.util, 0.23);
+  // Never a 5-hour reading at all: absent too.
+  assert.equal(accountsView([CT105], (n) => (n === 'personal' ? [ultra(NOW - 60_000, 0.2)] : []), NOW).find((a) => a.name === 'personal').limits.five_hour.absent, true);
+  // One weekly-only row while the 5-hour window is still live does NOT hide it (partial rows are normal).
+  const mixed = [snap(NOW - 10 * 60_000, 0.3, 'ct105', 0.4), ultra(NOW - 60_000, 0.31)];
+  const m = accountsView([CT105], (n) => (n === 'personal' ? mixed : []), NOW).find((a) => a.name === 'personal');
+  assert.equal(m.limits.five_hour.util, 0.4);
+  assert.ok(!m.limits.five_hour.absent);
+  // An account that has 5-hour readings keeps them.
+  const w = accountsView([CT105], (n) => (n === 'work' ? [snap(NOW - 60_000, 0.3)] : []), NOW).find((a) => a.name === 'work');
+  assert.equal(w.limits.five_hour.util, 0.1);
+  assert.ok(!w.limits.five_hour.absent);
+});

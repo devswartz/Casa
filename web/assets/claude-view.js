@@ -639,7 +639,9 @@ export function newSessionAccountWords(r) {
   if (accts.length === 1) return `${accountLabel(accts[0].name)} subscription`;
   if (!accts.length) return 'no Claude token on this PC';
   const pin = r.worker_account && r.worker_account !== 'auto' ? r.worker_account : null;
-  return pin ? `${accountLabel(pin)} subscription (pinned)` : `${accts.map((a) => accountLabel(a.name)).join(' or ')}: whichever has the most spare for its week`;
+  if (pin) return `${accountLabel(pin)} subscription (pinned)`;
+  const words = accts.map((a) => accountLabel(a.name)).join(' or ');
+  return accts.some((a) => a.name === 'work') ? `${words}: Work while it is behind its week, else the other` : `${words}: whichever has the most spare for its week`;
 }
 
 // ------------------------------------------------------------ the home ---

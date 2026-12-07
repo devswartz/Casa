@@ -172,7 +172,7 @@ test('gap 1: every account is checked once at start-up, and again when its token
     accounts: [{ name: 'work', tokenFile: '/w' }, { name: 'personal', tokenFile: '/p' }],
     readToken: (n) => { if (!tokens[n]) throw enoent(); return tokens[n]; },
     now: () => clock, log: () => {},
-    probe: async (n) => { probes.push(n); return n === 'work' ? win(0.4, R_WORK) : win(0.1, R_PERSONAL); },
+    probe: async (n) => { probes.push(n); return n === 'work' ? win(0.6, R_WORK) : win(0.1, R_PERSONAL); },
   });
   assert.deepEqual(await b.checkAccounts(), ['work'], 'start-up: the account with a token is checked');
   assert.equal(b.evaluateNow('personal').why, 'has no token on this PC');
@@ -180,7 +180,7 @@ test('gap 1: every account is checked once at start-up, and again when its token
   clock += 60_000;
   tokens.personal = TOKENS.personal;   // Devon puts the token on the PC
   assert.deepEqual(await b.checkAccounts(), ['personal'], 'the new token is checked at once, not at the next launch');
-  assert.equal(b.pickNow().account, 'personal', 'and it gets work: the most room');
+  assert.equal(b.pickNow().account, 'personal', 'and it gets work: work is ahead of its week');
   // A changed token drops its old numbers and is re-checked.
   tokens.work = tok('X');
   clock += 60_000;

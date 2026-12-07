@@ -1,5 +1,9 @@
 # Account balancing: which Claude account a session runs on
 
+> **Superseded 2026-12-07** by the `steady` policy (work used up steadily over its week, personal on Ultra
+> takes the rest): `docs/ops/no-default-account.md`, "Steady use of work". This document describes the
+> `balanced` policy it replaced.
+
 Status: **implemented (2026-12-04) as `balanced` without reserve or forecast**,
 per Devon's answers to section 8; what the runner actually does, and how it
 differs from the proposal in sections 3-7, is **section 9**. Sections 1-8 are

@@ -3,6 +3,11 @@
 Devon's question: *"With the data we are gathering on usage, can you tell what the usage cap is on my
 plans, and does that change depending on the day?"*
 
+> **Update, 2026-12-07: personal is now on Ultra.** From 2026-12-07 the personal account has no 5-hour
+> window, only the weekly one, and its weekly cap is much larger than work's. The per-account cap numbers
+> below were measured before the upgrade: they still describe work, but are **outdated for personal**
+> (its 5-hour figures no longer apply at all). Routing changed with it: `docs/ops/no-default-account.md`.
+
 ## Short answer
 
 - **Weekly cap: about 1,100 casa usage units on both accounts** (work ≈ 1,120, personal ≈ 1,070). This is

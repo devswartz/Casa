@@ -281,9 +281,19 @@ export interface SnapRow { ts: number; five_hour_util: number | null; five_hour_
  * Both windows of one account from its raw claude_ratelimits rows: what the
  * Usage view's account card and the Claude list header's machine chips show.
  */
-type Win = ReturnType<typeof burnRate> & { forecast: Forecast | null };
+type Win = ReturnType<typeof burnRate> & { forecast: Forecast | null; absent?: true };
 export function windowsOf(rows: SnapRow[], now = Date.now(), s: Pick<UsageSettings, 'pace_floor_pct' | 'pace_red_pct'> = DEFAULT_SETTINGS): { five_hour: Win; seven_day: Win } {
+  // A plan without a window (personal on Ultra since 2026-12-07: weekly only, no 5-hour window): readings
+  // of the other window keep arriving, but none of this one since its last window reset (or ever). Then it
+  // is `absent`: no numbers, no forecast, no error, because the window does not exist, which is not "no
+  // data". A row carrying only one window is normal, so one such row alone never hides a live window.
   const one = (k: 'five_hour' | 'seven_day'): Win => {
+    const o = k === 'five_hour' ? 'seven_day' : 'five_hour';
+    const last = rows.reduce<SnapRow | null>((m, x) => (x[`${k}_util`] != null && (!m || x.ts >= m.ts) ? x : m), null);
+    const gone = !last ? -Infinity : last[`${k}_resets`] != null ? last[`${k}_resets`]! * 1000 : Infinity;
+    if (rows.some((x) => x[`${k}_util`] == null && x[`${o}_util`] != null && x.ts > gone)) {
+      return { util: null, as_of: null, resets: null, per_hour: null, eta: null, limited_by: null, error: null, forecast: null, absent: true };
+    }
     const w = burnRate(rows.filter((x) => x[`${k}_util`] != null).map((x) => ({ ts: x.ts, util: x[`${k}_util`]!, resets: x[`${k}_resets`] })), now);
     // A snapshot from before the reset says nothing about the window now: no forecast, no colour.
     const live = w.util != null && w.as_of != null && w.resets != null && w.resets * 1000 > now;

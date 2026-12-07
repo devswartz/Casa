@@ -92,7 +92,11 @@ export function runnerCodeHtml(r, ov, now = Date.now()) {
 export function routingWords(r) {
   if (!multiAccount(r)) return '';
   const pin = r.worker_account && r.worker_account !== 'auto' ? r.worker_account : null;
-  return pin ? `Every new session runs on ${accountLabel(pin)} (pinned).` : 'Each new session runs on the account with the most spare for its week; when work is heavy, new sessions spread across accounts. There is no default.';
+  if (pin) return `Every new session runs on ${accountLabel(pin)} (pinned).`;
+  // The runner's steady policy (runner/src/accounts.mjs decide): work is used up steadily over its week, the others take the rest.
+  return (r.accounts || []).some((a) => a.name === 'work')
+    ? 'Each new session runs on Work while Work is behind its week, so its weekly allowance is used up steadily by its reset; otherwise on the other account. There is no default.'
+    : 'Each new session runs on the account with the most spare for its week. There is no default.';
 }
 
 /**

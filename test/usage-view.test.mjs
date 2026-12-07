@@ -5,7 +5,7 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { STALE_MS, chipUsageHtml, curveSvg, forecastWords, heatHtml, meterHtml, popoverUsageRows, settingsHtml, span, usageHtml, windowView } from '../web/assets/usage-view.js';
+import { STALE_MS, chipUsageHtml, curveSvg, forecastWords, heatHtml, meterHtml, popoverUsageRows, runsOutLine, settingsHtml, span, usageHtml, windowView } from '../web/assets/usage-view.js';
 
 const S = { cap: 150000, nudge_ctx: 200000, nudge_active_min: 15, resume_idle_min: 60, resume_ctx: 100000 };
 const NOW = 1_800_000_000_000;
@@ -211,5 +211,46 @@ import { paceFactor, accountUsageCardsHtml } from '../web/assets/usage-view.js';
     const young = sideUsageHtml({ accounts: [acct(0.02, 9)] }, NOW);
     assert.match(young, /class="upace neutral"[^>]*>—<\/span>/);
     assert.doesNotMatch(accountUsageCardsHtml({ accounts: [acct(0.02, 9)] }, NOW), /Ahead of its week ·/);
+  });
+}
+
+// ---- a plan with no 5-hour window (personal on Ultra since 2026-12-07) ----
+{
+  const wk = 7 * 86_400_000;
+  const absent = { util: null, as_of: null, resets: null, per_hour: null, eta: null, limited_by: null, error: null, forecast: null, absent: true };
+  const seven = { util: 0.3, as_of: NOW - 60_000, resets: (NOW + 0.5 * wk) / 1000, per_hour: 0.01, forecast: { tone: 'neutral', judged: true, early: 0 } };
+  const ultra = { name: 'personal', online: true, as_of: NOW - 60_000, machines: [], problems: [], pace: { pace: 0.6, word: 'behind' }, limits: { five_hour: absent, seven_day: seven } };
+  const work = { name: 'work', online: true, as_of: NOW - 60_000, machines: [], problems: [], pace: { pace: 1, word: 'on pace' },
+    limits: { five_hour: { util: 0.2, as_of: NOW - 60_000, resets: NOW / 1000 + 3600 }, seven_day: { util: 0.5, as_of: NOW - 60_000, resets: (NOW + 0.5 * wk) / 1000 } } };
+  const rows = (html, name) => html.split('<h4><i></i>').find((x) => x.startsWith(name)) ?? '';
+
+  test('NO 5-HOUR WINDOW: the sidebar and the Claude usage cards hide the 5h row, never a "—"; work keeps its own', () => {
+    const ov = { accounts: [ultra, work] };
+    for (const html of [sideUsageHtml(ov, NOW), accountUsageCardsHtml(ov, NOW)]) {
+      const p = rows(html, 'Personal');
+      assert.doesNotMatch(p, /<span>5h<\/span>/, 'no 5h row for personal');
+      assert.doesNotMatch(p, /<b>—<\/b>/, 'and no dash');
+      assert.match(p, /<span>7d<\/span><u style="--p:30%"><\/u><b>30%<\/b>/);
+      assert.doesNotMatch(p, /Runs out|Needs a look|No reading yet/, 'no forecast or fault from the missing window');
+      assert.match(rows(html, 'Work'), /<span>5h<\/span><u style="--p:20%"><\/u><b>20%<\/b>/);
+    }
+    // The pace factor comes from its week alone.
+    assert.deepEqual(paceFactor(ultra, NOW), { text: '×0.6', tone: 'neutral', value: 0.6 });
+    assert.match(accountUsageCardsHtml({ accounts: [ultra] }, NOW), /Behind its week · 0\.6/);
+  });
+
+  test('NO 5-HOUR WINDOW: chips, popover, forecast and the Usage page leave it out; a never-seen 5h window is still a dash', () => {
+    assert.equal(windowView(absent, NOW).state, 'absent');
+    assert.equal(forecastWords(absent, NOW), '');
+    assert.equal(runsOutLine(absent, NOW), '');
+    const chip = chipUsageHtml(ultra.limits, NOW);
+    assert.doesNotMatch(chip, /5h/);
+    assert.match(chip, /<s>7d<\/s>/);
+    assert.deepEqual(popoverUsageRows(ultra.limits, NOW).map((r) => r[0]), ['7-day', 'As of']);
+    const page = usageHtml({ ...empty, problems: [], accounts: [{ account: 'personal', machines: ['CT105'], online: true, five_hour: absent, seven_day: seven, weighted_today: 0, weighted_week: 0, weighted_last_hour: 0, efficiency: { score: null } }] }, NOW);
+    assert.doesNotMatch(page, /5-hour/);
+    assert.match(page, /7-day/);
+    // No reading at all (not absent): still "—", visibly.
+    assert.match(sideUsageHtml({ accounts: [{ ...ultra, limits: { five_hour: null, seven_day: seven } }] }, NOW), /<span>5h<\/span><u style="--p:0%"><\/u><b>—<\/b>/);
   });
 }

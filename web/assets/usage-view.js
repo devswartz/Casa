@@ -58,9 +58,11 @@ export const ago = (ms, now = Date.now()) => (now - ms < 60_000 ? 'just now' : `
  * glance. Never a guess: no snapshot ever, or one from before the window
  * reset, is "—" and uncoloured. The colour is the server's pace forecast;
  * `stale` greys the number. Judged against the viewer's clock, since the page
- * can sit open past a reset.
+ * can sit open past a reset. A window the plan does not have (`absent`, from
+ * the server: personal on Ultra has no 5-hour window) is 'absent': not drawn.
  */
 export function windowView(w, now = Date.now(), staleMs = STALE_MS) {
+  if (w?.absent) return { state: 'absent', text: '', u: null, tone: 'neutral', stale: false };
   if (!w || w.util == null) return { state: 'none', text: '—', u: null, tone: 'neutral', stale: false };
   if (w.resets != null && w.resets * 1000 <= now) return { state: 'reset', text: '—', u: null, tone: 'neutral', stale: false };
   const u = w.util <= 1 ? w.util : w.util / 100;
@@ -70,6 +72,7 @@ export function windowView(w, now = Date.now(), staleMs = STALE_MS) {
 /** The forecast in words: "On pace to run out Thu 2:10 PM, about 1 day 14 h before reset". */
 export function forecastWords(w, now = Date.now()) {
   const v = windowView(w, now);
+  if (v.state === 'absent') return '';
   if (v.state === 'none') return 'no snapshot yet: one arrives when a session runs on this account';
   if (v.state === 'reset') return `reset at ${dayTime(w.resets * 1000, now)}; no snapshot since`;
   const f = w.forecast;
@@ -83,6 +86,7 @@ export function chipUsageHtml(limits, now = Date.now(), staleMs = STALE_MS) {
   if (!limits) return '';
   const one = (label, w) => {
     const v = windowView(w, now, staleMs);
+    if (v.state === 'absent') return '';
     return `<span class="cw ${v.tone}${v.stale ? ' stale' : ''}" data-state="${v.state}"><s>${label}</s>${v.u != null ? `<i class="ubar"><i style="width:${Math.min(100, v.u * 100).toFixed(0)}%"></i></i>` : ''}<b>${v.text}</b></span>`;
   };
   return `<span class="cuse">${one('5h', limits.five_hour)}${one('7d', limits.seven_day)}</span>`;
@@ -96,7 +100,7 @@ export function popoverUsageRows(limits, now = Date.now(), staleMs = STALE_MS) {
     const head = v.state === 'ok' ? `<b class="cpv ${v.tone}${v.stale ? ' stale' : ''}">${v.text}</b>${w.resets ? ` · resets ${esc(dayTime(w.resets * 1000, now))}` : ''}` : '<b class="cpv">—</b>';
     return `${head}<br><s class="cfc">${esc(forecastWords(w, now))}</s>`;
   };
-  const rows = [['5-hour', one(limits.five_hour)], ['7-day', one(limits.seven_day)]];
+  const rows = [['5-hour', limits.five_hour], ['7-day', limits.seven_day]].filter(([, w]) => !w?.absent).map(([k, w]) => [k, one(w)]);
   const at = Math.max(limits.five_hour?.as_of ?? 0, limits.seven_day?.as_of ?? 0);
   if (at) rows.push(['As of', `<span class="${now - at > staleMs ? 'cstale' : ''}">${esc(ago(at, now))}</span>`]);
   return rows;
@@ -111,6 +115,7 @@ function problemsHtml(list = []) {
 }
 
 function windowHtml(label, w, now) {
+  if (w?.absent) return '';   // the plan has no such window (Ultra: no 5-hour window)
   if (!w || w.util == null) return `<div class="uwin bad"><span>${label}</span><b>—</b><s>${esc(w?.error || 'no data')}</s></div>`;
   const u = w.util <= 1 ? w.util : w.util / 100;
   // The colour and the words are the pace forecast, the same one the list header uses.
@@ -403,8 +408,10 @@ function paceBadge(a, now, staleMs) {
   return `<span class="upace ${pace.tone}" title="Weekly pace: 7-day use over the share of the week gone. Above 1 runs out early, below 1 leaves some over.">${pace.text}</span>`;
 }
 
+/** One window's bar; '' for a window the plan does not have (no "—" row for it). */
 function acctBar(label, w, now, staleMs) {
   const v = windowView(w, now, staleMs);
+  if (v.state === 'absent') return '';
   const hot = v.tone === 'red' ? ' bad' : v.tone === 'amber' ? ' warn' : '';
   return `<div class="uhbar${hot}${v.stale ? ' stale' : ''}"><span>${label}</span><u style="--p:${v.u != null ? Math.min(100, v.u * 100).toFixed(0) : 0}%"></u><b>${v.text}</b></div>`;
 }

@@ -158,7 +158,7 @@ test('machines section: per machine, plain words, no developer copy, a problem o
   assert.equal((html.match(/<section class="mcard /g) || []).length, 2);
   assert.match(html, /HomeLab/);
   assert.match(html, /data-wacct="auto"/, 'the Auto/Personal/Work control moved here');
-  assert.match(html, /most spare for its week/);
+  assert.match(html, /Work while Work is behind its week/);
   assert.doesNotMatch(html, /Last error|<dt>Problem/);
   assert.doesNotMatch(html, /Managers stay on|projected use/);
   const faulty = machinesSectionHtml({ ...OV, rejected: [], runners: [{ ...OV.runners[1], fault: { code: 'billing', detail: 'API key in env' } }] }, {}, NOW);
