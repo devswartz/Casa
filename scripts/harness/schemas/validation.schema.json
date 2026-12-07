@@ -1,0 +1,92 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://casa.local/harness/schemas/validation.schema.json",
+  "title": "harness.validation/1 (geometry op validate)",
+  "type": "object",
+  "required": ["schema", "file", "sha256", "units", "counts", "topology", "geometry", "checks", "profile", "pass", "seconds"],
+  "additionalProperties": false,
+  "properties": {
+    "schema": {"const": "harness.validation/1"},
+    "file": {"type": "string"},
+    "sha256": {"$ref": "common.schema.json#/$defs/sha256"},
+    "units": {
+      "type": "object", "required": ["declared", "assumed", "scale_to_mm"], "additionalProperties": false,
+      "properties": {"declared": {"enum": ["mm", "cm", "m", "in", "unknown"]}, "assumed": {"type": "boolean"},
+                     "scale_to_mm": {"type": "number", "exclusiveMinimum": 0}}
+    },
+    "counts": {
+      "type": "object", "required": ["vertices", "triangles", "components"],
+      "properties": {"vertices": {"type": "integer", "minimum": 0}, "triangles": {"type": "integer", "minimum": 0},
+                     "components": {"type": "integer", "minimum": 0}, "degenerate_faces": {"type": "integer", "minimum": 0},
+                     "duplicate_faces": {"type": "integer", "minimum": 0},
+                     "uv_islands": {"type": ["integer", "null"], "minimum": 0}}
+    },
+    "topology": {
+      "type": "object", "required": ["watertight", "manifold"],
+      "properties": {
+        "watertight": {"type": "boolean"}, "manifold": {"type": "boolean"},
+        "non_manifold_edges": {"type": "integer", "minimum": 0}, "non_manifold_vertices": {"type": "integer", "minimum": 0},
+        "boundary_edges": {"type": "integer", "minimum": 0}, "holes": {"type": "integer", "minimum": 0},
+        "euler": {"type": "integer"}, "genus": {"type": ["integer", "null"]},
+        "normals_consistent": {"type": "boolean"}, "outward_oriented": {"type": "boolean"},
+        "flipped_faces": {"type": "integer", "minimum": 0}
+      }
+    },
+    "self_intersections": {"type": "object", "required": ["count", "method"],
+                           "properties": {"count": {"type": ["integer", "null"], "minimum": 0}, "method": {"type": "string"}}},
+    "geometry": {
+      "type": "object", "required": ["bbox_mm"],
+      "properties": {
+        "bbox_mm": {"type": "array", "items": {"type": "number", "minimum": 0}, "minItems": 3, "maxItems": 3},
+        "volume_mm3": {"type": ["number", "null"]}, "area_mm2": {"type": "number", "minimum": 0},
+        "centroid_mm": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
+        "manifold3d_status": {"type": "string"}
+      }
+    },
+    "wall_thickness": {
+      "type": "object", "required": ["method", "min_mm", "threshold_mm"],
+      "properties": {
+        "method": {"type": "string"}, "min_mm": {"type": ["number", "null"]}, "p01_mm": {"type": ["number", "null"]},
+        "p05_mm": {"type": ["number", "null"]}, "median_mm": {"type": ["number", "null"]},
+        "threshold_mm": {"type": "number"}, "below_threshold_pct": {"type": "number", "minimum": 0, "maximum": 100},
+        "thin_regions": {"type": "array", "items": {
+          "type": "object", "required": ["at_mm", "thickness_mm"],
+          "properties": {"at_mm": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
+                         "thickness_mm": {"type": "number"}}}},
+        "heatmap": {"type": "string"}
+      }
+    },
+    "overhangs": {
+      "type": "object", "required": ["build_axis", "max_angle_deg"],
+      "properties": {"build_axis": {"enum": ["+X", "-X", "+Y", "-Y", "+Z", "-Z"]}, "max_angle_deg": {"type": "number"},
+                     "area_mm2": {"type": "number"}, "pct": {"type": "number", "minimum": 0, "maximum": 100}}
+    },
+    "uv": {
+      "type": "object", "required": ["present"],
+      "properties": {
+        "present": {"type": "boolean"}, "channels": {"type": "integer", "minimum": 0}, "islands": {"type": "integer", "minimum": 0},
+        "overlap_pct": {"type": "number"}, "out_of_bounds_pct": {"type": "number"}, "utilisation_pct": {"type": "number"},
+        "texel_density_px_per_m": {"type": "object"}, "method": {"type": "string"}
+      }
+    },
+    "materials": {
+      "type": "object", "required": ["count"],
+      "properties": {"count": {"type": "integer", "minimum": 0}, "pbr": {"type": "array", "items": {"type": "string"}},
+                     "texture_px": {"type": "array", "items": {"type": "integer"}}}
+    },
+    "checks": {
+      "type": "array",
+      "items": {"type": "object", "required": ["id", "pass"], "additionalProperties": false,
+                "properties": {"id": {"type": "string"}, "pass": {"type": "boolean"}, "detail": {"type": "string"},
+                               "severity": {"enum": ["error", "warning"], "default": "error"}}}
+    },
+    "profile": {"type": "string", "pattern": "^(generic|(print|game)\\.[a-z0-9_.]+)$"},
+    "pass": {"type": ["boolean", "null"], "description": "null for the generic profile (numbers only, no pass/fail)."},
+    "seconds": {"type": "number", "minimum": 0}
+  },
+  "allOf": [
+    {"if": {"properties": {"profile": {"pattern": "^print\\."}}, "required": ["profile"]},
+     "then": {"if": {"properties": {"units": {"properties": {"assumed": {"const": true}}, "required": ["assumed"]}}},
+              "then": {"properties": {"pass": {"not": {"const": true}}}}}}
+  ]
+}

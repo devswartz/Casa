@@ -1,0 +1,90 @@
+{
+  "schema": "harness.workflow/1",
+  "id": "image.generate.sdxl",
+  "version": "1.0.0",
+  "summary": "Text to image with SDXL (base 1.0 or a finetune such as RealVisXL_V5.0)",
+  "params_schema": {
+    "type": "object",
+    "properties": {
+      "prompt": {
+        "description": "",
+        "type": "string"
+      },
+      "negative": {
+        "description": "",
+        "type": "string",
+        "default": "blurry, low quality, deformed, watermark, text"
+      },
+      "ckpt": {
+        "description": "checkpoint file",
+        "enum": [
+          "sd_xl_base_1.0.safetensors",
+          "RealVisXL_V5.0_fp16.safetensors"
+        ],
+        "default": "sd_xl_base_1.0.safetensors"
+      },
+      "width": {
+        "description": "",
+        "type": "integer",
+        "default": 1024
+      },
+      "height": {
+        "description": "",
+        "type": "integer",
+        "default": 1024
+      },
+      "steps": {
+        "description": "",
+        "type": "integer",
+        "default": 30
+      },
+      "cfg": {
+        "description": "",
+        "type": "number",
+        "default": 6.5
+      },
+      "sampler": {
+        "description": "ComfyUI sampler name",
+        "type": "string",
+        "default": "dpmpp_2m"
+      },
+      "scheduler": {
+        "description": "",
+        "type": "string",
+        "default": "karras"
+      },
+      "seed": {
+        "description": "random when omitted",
+        "type": "integer"
+      }
+    },
+    "required": [
+      "prompt"
+    ]
+  },
+  "inputs": {},
+  "steps": [
+    {
+      "name": "gen",
+      "engine": "comfyui",
+      "op": "template",
+      "params": {
+        "template": "image.generate.sdxl",
+        "prompt": "{{prompt}}",
+        "negative": "{{negative}}",
+        "ckpt": "{{ckpt}}",
+        "width": "{{width}}",
+        "height": "{{height}}",
+        "steps": "{{steps}}",
+        "cfg": "{{cfg}}",
+        "sampler": "{{sampler}}",
+        "scheduler": "{{scheduler}}",
+        "seed": "{{seed}}"
+      },
+      "timeout_s": 900
+    }
+  ],
+  "finals": [
+    "gen/image"
+  ]
+}

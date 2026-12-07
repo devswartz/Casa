@@ -1,0 +1,68 @@
+{
+  "schema": "harness.workflow/1",
+  "id": "image.segment",
+  "version": "1.0.0",
+  "summary": "Segment what a text prompt names: Florence-2 grounding -> boxes -> SAM 2.1 mask. Outputs: mask (white = object), overlay, boxes (Florence-2 JSON)",
+  "params_schema": {
+    "type": "object",
+    "properties": {
+      "prompt": {
+        "description": "object(s) to find, e.g. 'the red mug'",
+        "type": "string"
+      },
+      "index": {
+        "description": "which detected box(es), e.g. '0' or '0,1'; empty = all",
+        "type": "string",
+        "default": ""
+      },
+      "florence": {
+        "description": "folder name under models/LLM",
+        "type": "string",
+        "default": "Florence-2-large"
+      },
+      "sam": {
+        "description": "",
+        "type": "string",
+        "default": "sam2.1_hiera_large.safetensors"
+      },
+      "seed_pos": {
+        "description": "",
+        "type": "integer",
+        "default": 1
+      }
+    },
+    "required": [
+      "prompt"
+    ]
+  },
+  "inputs": {
+    "image": {
+      "kind": "image",
+      "required": true
+    }
+  },
+  "steps": [
+    {
+      "name": "seg",
+      "engine": "comfyui",
+      "op": "template",
+      "params": {
+        "template": "image.segment",
+        "prompt": "{{prompt}}",
+        "index": "{{index}}",
+        "florence": "{{florence}}",
+        "sam": "{{sam}}",
+        "seed_pos": "{{seed_pos}}"
+      },
+      "timeout_s": 900,
+      "inputs": {
+        "image": "input:image"
+      }
+    }
+  ],
+  "finals": [
+    "seg/mask",
+    "seg/overlay",
+    "seg/boxes"
+  ]
+}

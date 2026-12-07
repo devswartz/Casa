@@ -1,0 +1,121 @@
+{
+ "schema": "harness.workflow/1",
+ "id": "3d.image_to_mesh.hunyuan21",
+ "version": "1.0.0",
+ "summary": "Image -> untextured mesh with Hunyuan3D 2.1 (BiRefNet cut-out, DiT + FlashVDM decode), repaired, validated, clay previews. The geometry-detail default.",
+ "params_schema": {
+  "type": "object",
+  "properties": {
+   "steps": {
+    "type": "integer",
+    "minimum": 1,
+    "maximum": 100,
+    "default": 50,
+    "description": "denoising steps of the generator"
+   },
+   "octree_resolution": {
+    "type": "integer",
+    "minimum": 128,
+    "maximum": 512,
+    "default": 384,
+    "description": "surface extraction grid (higher = finer detail, more VRAM/time)"
+   },
+   "guidance": {
+    "type": "number",
+    "default": 5.0,
+    "description": "classifier-free guidance scale"
+   },
+   "num_chunks": {
+    "type": "integer",
+    "default": 8000,
+    "description": "decoder query chunk size (lower = less VRAM)"
+   },
+   "max_faces": {
+    "type": [
+     "integer",
+     "null"
+    ],
+    "default": null,
+    "description": "quadric reduction target after generation; null keeps all"
+   },
+   "rembg_model": {
+    "enum": [
+     "birefnet-general",
+     "u2net"
+    ],
+    "default": "birefnet-general",
+    "description": "background-removal model used when the image has no alpha"
+   }
+  }
+ },
+ "inputs": {
+  "image": {
+   "kind": "image",
+   "required": true
+  }
+ },
+ "steps": [
+  {
+   "name": "shape",
+   "engine": "hunyuan3d21",
+   "op": "shape",
+   "inputs": {
+    "image": "input:image"
+   },
+   "params": {
+    "steps": "{{steps}}",
+    "octree_resolution": "{{octree_resolution}}",
+    "guidance": "{{guidance}}",
+    "num_chunks": "{{num_chunks}}",
+    "max_faces": "{{max_faces}}",
+    "seed": "{{seed}}",
+    "rembg_model": "{{rembg_model}}"
+   }
+  },
+  {
+   "name": "repair",
+   "engine": "geometry",
+   "op": "repair",
+   "inputs": {
+    "mesh": "step:shape/mesh"
+   },
+   "params": {
+    "format": "glb",
+    "close_holes": true,
+    "fix_normals": true,
+    "remove_degenerate": true,
+    "remove_duplicate_faces": true,
+    "remove_small_components_pct": 0.5
+   }
+  },
+  {
+   "name": "validate",
+   "engine": "geometry",
+   "op": "validate",
+   "inputs": {
+    "mesh": "step:repair/mesh"
+   },
+   "params": {
+    "profile": "generic"
+   },
+   "continue_on_error": true
+  },
+  {
+   "name": "preview",
+   "engine": "blender",
+   "op": "render_previews",
+   "inputs": {
+    "mesh": "step:repair/mesh"
+   },
+   "params": {
+    "shading": "clay"
+   },
+   "continue_on_error": true
+  }
+ ],
+ "finals": [
+  "repair/mesh",
+  "preview/contact",
+  "validate/report"
+ ]
+}

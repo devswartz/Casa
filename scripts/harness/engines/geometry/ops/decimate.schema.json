@@ -1,0 +1,54 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": true,
+  "properties": {
+    "units": {
+      "enum": [
+        "mm",
+        "cm",
+        "m",
+        "in"
+      ],
+      "description": "Unit of the input file's coordinates. Omit to use the unit embedded in the file, else mm (assumed)."
+    },
+    "format": {
+      "enum": [
+        "ply",
+        "glb",
+        "stl",
+        "obj",
+        "3mf"
+      ],
+      "description": "Output mesh format (default glb when UVs exist, else ply)."
+    },
+    "name": {
+      "type": "string"
+    },
+    "target_tris": {
+      "type": "integer",
+      "minimum": 4
+    },
+    "ratio": {
+      "type": "number",
+      "exclusiveMinimum": 0,
+      "maximum": 1
+    },
+    "backend": {
+      "enum": [
+        "auto",
+        "meshopt",
+        "pymeshlab",
+        "pymeshlab_tex",
+        "fast_simplification"
+      ],
+      "description": "auto: UV mesh -> pymeshlab_tex (keeps UVs + material), else meshopt when installed, else pymeshlab. Where PyMeshLab is unavailable (Windows App Control) the pymeshlab backends fall back to fast_simplification (UVs reprojected per chart), with metrics.backend and a warning. fast_simplification: ask for that fallback directly."
+    },
+    "target_error": {
+      "type": "number"
+    },
+    "lock_border": {
+      "type": "boolean"
+    }
+  }
+}

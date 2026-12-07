@@ -1,0 +1,115 @@
+{
+  "schema": "harness.workflow/1",
+  "id": "image.inpaint",
+  "version": "1.0.0",
+  "summary": "Inpaint a masked region: crop around the mask, regenerate with SDXL-inpaint or FLUX.2 Klein, stitch back with blending. Mask: white = change (PNG, red channel).",
+  "params_schema": {
+    "type": "object",
+    "properties": {
+      "prompt": {
+        "description": "what should appear in the masked area",
+        "type": "string"
+      },
+      "negative": {
+        "description": "sdxl only",
+        "type": "string",
+        "default": "blurry, low quality, deformed, watermark, text"
+      },
+      "engine": {
+        "description": "",
+        "enum": [
+          "sdxl",
+          "klein"
+        ],
+        "default": "sdxl"
+      },
+      "ckpt": {
+        "description": "sdxl only",
+        "type": "string",
+        "default": "sd_xl_base_1.0_inpainting_0.1.safetensors"
+      },
+      "denoise": {
+        "description": "sdxl only",
+        "type": "number",
+        "default": 1.0
+      },
+      "grow": {
+        "description": "grow mask by px",
+        "type": "integer",
+        "default": 8
+      },
+      "blend": {
+        "description": "edge blend px",
+        "type": "integer",
+        "default": 32
+      },
+      "context": {
+        "description": "context around the mask, x of mask bbox",
+        "type": "number",
+        "default": 1.3
+      },
+      "work_size": {
+        "description": "crop is resized to this square",
+        "type": "integer",
+        "default": 1024
+      },
+      "steps": {
+        "description": "sdxl 30, klein 4",
+        "type": "integer",
+        "default": 30
+      },
+      "cfg": {
+        "description": "sdxl only",
+        "type": "number",
+        "default": 6.5
+      },
+      "seed": {
+        "description": "random when omitted",
+        "type": "integer"
+      }
+    },
+    "required": [
+      "prompt"
+    ]
+  },
+  "inputs": {
+    "image": {
+      "kind": "image",
+      "required": true
+    },
+    "mask": {
+      "kind": "image",
+      "required": true
+    }
+  },
+  "steps": [
+    {
+      "name": "fill",
+      "engine": "comfyui",
+      "op": "template",
+      "params": {
+        "template": "image.inpaint",
+        "graph_name": "graph.{{engine}}.json",
+        "prompt": "{{prompt}}",
+        "negative": "{{negative}}",
+        "ckpt": "{{ckpt}}",
+        "denoise": "{{denoise}}",
+        "grow": "{{grow}}",
+        "blend": "{{blend}}",
+        "context": "{{context}}",
+        "work_size": "{{work_size}}",
+        "steps": "{{steps}}",
+        "cfg": "{{cfg}}",
+        "seed": "{{seed}}"
+      },
+      "timeout_s": 900,
+      "inputs": {
+        "image": "input:image",
+        "mask": "input:mask"
+      }
+    }
+  ],
+  "finals": [
+    "fill/image"
+  ]
+}

@@ -1,0 +1,199 @@
+{
+ "schema": "harness.workflow/1",
+ "id": "print.from_cad",
+ "version": "1.0.0",
+ "summary": "CadQuery script -> STEP + mesh -> print.prepare (repair, validate, thickness, previews, gated STL + 3MF + STEP).",
+ "params_schema": {
+  "type": "object",
+  "required": [
+   "script"
+  ],
+  "properties": {
+   "script": {
+    "type": "string",
+    "minLength": 1,
+    "description": "CadQuery source (mm); assign `result`; PARAMS = vars"
+   },
+   "vars": {
+    "type": "object",
+    "default": {},
+    "description": "exposed to the script as PARAMS"
+   },
+   "tolerance": {
+    "type": "number",
+    "exclusiveMinimum": 0,
+    "default": 0.005,
+    "description": "mesh chord tolerance, mm"
+   },
+   "angular_tolerance": {
+    "type": "number",
+    "exclusiveMinimum": 0,
+    "default": 0.05,
+    "description": "radians"
+   },
+   "profile": {
+    "enum": [
+     "print.fdm_0.4",
+     "print.resin"
+    ],
+    "default": "print.fdm_0.4",
+    "description": "validation profile (geometry/profiles): FDM 0.4 mm nozzle (min wall 1.2 mm) or MSLA resin (min wall 0.6 mm)"
+   },
+   "thresholds": {
+    "type": "object",
+    "default": {},
+    "description": "override any profile threshold, e.g. {\"min_wall_mm\": 1.6, \"max_size_mm\": [220, 220, 250]}"
+   },
+   "allow_invalid": {
+    "type": "boolean",
+    "default": false,
+    "description": "export STL/3MF even when the profile does not pass (outputs carry meta.validated:false); default: refuse"
+   },
+   "wall_heatmap_mm": {
+    "type": "number",
+    "exclusiveMinimum": 0,
+    "default": 1.2,
+    "description": "wall thickness (mm) below which the heatmaps show red; match the profile's min wall"
+   },
+   "formats": {
+    "type": "array",
+    "items": {
+     "enum": [
+      "stl",
+      "3mf",
+      "step",
+      "obj",
+      "ply",
+      "glb"
+     ]
+    },
+    "minItems": 1,
+    "default": [
+     "stl",
+     "3mf",
+     "step"
+    ],
+    "description": "export formats; step passes the CAD STEP through unchanged"
+   },
+   "name": {
+    "type": "string",
+    "default": "part"
+   },
+   "preview_quality": {
+    "enum": [
+     "preview",
+     "final"
+    ],
+    "default": "preview",
+    "description": "render_previews quality: preview = Eevee, final = Cycles 64 spp + denoise"
+   }
+  }
+ },
+ "inputs": {},
+ "steps": [
+  {
+   "name": "cad",
+   "engine": "geometry",
+   "op": "cadquery",
+   "params": {
+    "script": "{{script}}",
+    "vars": "{{vars}}",
+    "tolerance": "{{tolerance}}",
+    "angular_tolerance": "{{angular_tolerance}}",
+    "format": "ply"
+   }
+  },
+  {
+   "name": "repair",
+   "engine": "geometry",
+   "op": "repair",
+   "inputs": {
+    "mesh": "step:cad/mesh"
+   },
+   "params": {
+    "units": "mm",
+    "format": "ply",
+    "remove_degenerate": true,
+    "remove_duplicate_faces": true,
+    "close_holes": true,
+    "fix_normals": true,
+    "via_manifold": "auto"
+   }
+  },
+  {
+   "name": "validate",
+   "engine": "geometry",
+   "op": "validate",
+   "inputs": {
+    "mesh": "step:repair/mesh"
+   },
+   "params": {
+    "profile": "{{profile}}",
+    "thresholds": "{{thresholds}}",
+    "wall_samples": 40000,
+    "seed": "{{seed}}"
+   }
+  },
+  {
+   "name": "thickness",
+   "engine": "geometry",
+   "op": "thickness_map",
+   "inputs": {
+    "mesh": "step:repair/mesh"
+   },
+   "params": {
+    "threshold_mm": "{{wall_heatmap_mm}}",
+    "samples": 40000,
+    "seed": "{{seed}}"
+   },
+   "continue_on_error": true
+  },
+  {
+   "name": "preview",
+   "engine": "blender",
+   "op": "render_previews",
+   "inputs": {
+    "mesh": "step:repair/mesh"
+   },
+   "params": {
+    "shading": "clay",
+    "quality": "{{preview_quality}}",
+    "variants": [
+     "thickness"
+    ],
+    "variant_views": [
+     "iso",
+     "front",
+     "top"
+    ],
+    "thickness_threshold": "{{wall_heatmap_mm}}"
+   },
+   "continue_on_error": true
+  },
+  {
+   "name": "export",
+   "engine": "geometry",
+   "op": "export",
+   "inputs": {
+    "mesh": "step:repair/mesh",
+    "report": "step:validate/report",
+    "step": "step:cad/step"
+   },
+   "params": {
+    "formats": "{{formats}}",
+    "name": "{{name}}",
+    "target_units": "mm",
+    "require_pass": "{{!allow_invalid}}"
+   }
+  }
+ ],
+ "finals": [
+  "export/stl",
+  "export/3mf",
+  "export/step",
+  "validate/report",
+  "thickness/heatmap",
+  "thickness/stats",
+  "preview/contact"
+ ]
+}

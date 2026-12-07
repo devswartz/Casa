@@ -1,0 +1,100 @@
+{
+  "schema": "harness.workflow/1",
+  "id": "image.normal",
+  "version": "1.0.0",
+  "summary": "Normal map from a photo (DSINE or Marigold normals) or from a height map (Sobel, OpenGL or DirectX convention)",
+  "params_schema": {
+    "type": "object",
+    "properties": {
+      "method": {
+        "description": "height = the input image is a height map",
+        "enum": [
+          "dsine",
+          "marigold",
+          "height"
+        ],
+        "default": "dsine"
+      },
+      "fov": {
+        "description": "dsine camera FOV, degrees",
+        "type": "number",
+        "default": 60.0
+      },
+      "iterations": {
+        "description": "dsine",
+        "type": "integer",
+        "default": 5
+      },
+      "resolution": {
+        "description": "",
+        "type": "integer",
+        "default": 1024
+      },
+      "strength": {
+        "description": "height method: relief height in pixels for a full black-to-white change",
+        "type": "number",
+        "default": 30.0
+      },
+      "convention": {
+        "description": "height method",
+        "enum": [
+          "opengl",
+          "directx"
+        ],
+        "default": "opengl"
+      },
+      "wrap": {
+        "description": "height method: tile-safe edges",
+        "type": "boolean",
+        "default": false
+      },
+      "steps": {
+        "description": "marigold",
+        "type": "integer",
+        "default": 4
+      },
+      "ensemble": {
+        "description": "marigold",
+        "type": "integer",
+        "default": 3
+      },
+      "seed": {
+        "description": "random when omitted",
+        "type": "integer"
+      }
+    }
+  },
+  "inputs": {
+    "image": {
+      "kind": "image",
+      "required": true
+    }
+  },
+  "steps": [
+    {
+      "name": "normal",
+      "engine": "comfyui",
+      "op": "template",
+      "params": {
+        "template": "image.normal",
+        "graph_name": "graph.{{method}}.json",
+        "fov": "{{fov}}",
+        "iterations": "{{iterations}}",
+        "resolution": "{{resolution}}",
+        "strength": "{{strength}}",
+        "convention": "{{convention}}",
+        "wrap": "{{wrap}}",
+        "steps": "{{steps}}",
+        "ensemble": "{{ensemble}}",
+        "seed": "{{seed}}"
+      },
+      "timeout_s": 900,
+      "inputs": {
+        "image": "input:image"
+      }
+    }
+  ],
+  "finals": [
+    "normal/normal"
+  ]
+}

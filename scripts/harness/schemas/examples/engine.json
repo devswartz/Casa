@@ -1,0 +1,75 @@
+{
+  "schema": "harness.engine/1",
+  "id": "hunyuan3d21",
+  "title": "Hunyuan3D 2.1 (shape + PBR paint)",
+  "version": "2.1.0",
+  "source": {
+    "repo": "https://github.com/Tencent-Hunyuan/Hunyuan3D-2.1",
+    "commit": "0123456789abcdef0123456789abcdef01234567"
+  },
+  "runtime": {
+    "kind": "venv",
+    "python": "3.10",
+    "lock": "uv.lock",
+    "path": "C:\\harness\\engines\\hunyuan3d21\\venv"
+  },
+  "entry": {
+    "argv": [
+      "{python}",
+      "-I",
+      "{repo}\\scripts\\harness\\engines\\hunyuan3d21\\adapter.py",
+      "{request}"
+    ]
+  },
+  "ops": {
+    "shape": {
+      "gpu": true,
+      "vram_mb": {
+        "typical": 10000,
+        "peak": 11000
+      },
+      "timeout_s": 1200,
+      "inputs": {
+        "image": "image"
+      },
+      "outputs": {
+        "mesh": "mesh/glb"
+      },
+      "params_schema": "ops/shape.schema.json"
+    },
+    "texture": {
+      "gpu": true,
+      "vram_mb": {
+        "typical": 11500,
+        "peak": 12500
+      },
+      "timeout_s": 2400,
+      "low_vram": {
+        "params": {
+          "offload": "sequential"
+        }
+      },
+      "inputs": {
+        "mesh": "mesh",
+        "image": "image"
+      },
+      "outputs": {
+        "mesh": "mesh/glb",
+        "textures": "texture[]"
+      }
+    }
+  },
+  "models": [
+    "hunyuan3d21.dit",
+    "hunyuan3d21.paint",
+    "hunyuan3d21.vae"
+  ],
+  "licence": "tencent-hunyuan3d-2.1-community",
+  "limits": [
+    "single object, centred, clean background works best"
+  ],
+  "health": {
+    "op": "health",
+    "timeout_s": 120
+  }
+}

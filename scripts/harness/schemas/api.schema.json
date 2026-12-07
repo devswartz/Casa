@@ -1,0 +1,234 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://casa.local/harness/schemas/api.schema.json",
+  "title": "harness HTTP API bodies (casa /api/v1/harness/agent/* and the daemon's /v1/*)",
+  "description": "Not a single document: each $defs entry is one body. Examples are examples/api.<def>.json and validate against #/$defs/<def>. casa routes: capabilities, run, script, job, jobs, cancel, files, file, uploads, save, assets. `sid` is the caller's team session id; casa strips it and writes owner/saved_by/project before forwarding to the daemon (daemon_job_spec).",
+  "$defs": {
+    "sid": {"type": "string", "minLength": 1},
+    "save_policy": {
+      "description": "\"finals\" (default), \"none\", or an explicit list of output names.",
+      "oneOf": [{"enum": ["finals", "none"]}, {"type": "array", "items": {"type": "string"}, "minItems": 1}]
+    },
+    "input_spec": {
+      "description": "A job input supplied by the caller.",
+      "oneOf": [
+        {"type": "object", "required": ["upload"], "additionalProperties": false, "properties": {"upload": {"type": "string"}}},
+        {"type": "object", "required": ["library_id"], "additionalProperties": false,
+         "properties": {"library_id": {"type": "string"}, "rev": {"type": "integer", "minimum": 1}}},
+        {"type": "object", "required": ["job", "path"], "additionalProperties": false,
+         "properties": {"job": {"$ref": "common.schema.json#/$defs/job_id"}, "path": {"$ref": "common.schema.json#/$defs/relpath"}}},
+        {"type": "object", "required": ["asset"], "additionalProperties": false, "properties": {"asset": {"type": "string"}}}
+      ]
+    },
+    "step_spec": {
+      "type": "object", "required": ["engine", "op"], "additionalProperties": false,
+      "properties": {
+        "name": {"type": "string", "pattern": "^[A-Za-z0-9_.-]+$"},
+        "engine": {"$ref": "common.schema.json#/$defs/engine_id"},
+        "op": {"$ref": "common.schema.json#/$defs/op_name"},
+        "params": {"type": "object"},
+        "inputs": {"type": "object", "additionalProperties": {"type": "string"}},
+        "seed": {"type": ["integer", "null"]},
+        "gpu": {"type": "boolean"},
+        "timeout_s": {"type": "integer", "minimum": 1, "maximum": 7200},
+        "continue_on_error": {"type": "boolean"},
+        "on_oom": {"enum": ["fail", "low_vram"]},
+        "code": {"type": "string"}, "file": {"type": "string"},
+        "args": {"type": "object"}, "outputs": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "job_summary": {
+      "description": "A harness.job/1 record plus casa's summaries.",
+      "allOf": [
+        {"$ref": "job.schema.json"},
+        {"type": "object", "properties": {
+          "manifest": {"type": ["object", "null"], "description": "Manifest summary (hashes, versions, timings)."},
+          "validation_summary": {"type": ["object", "null"], "properties": {"profile": {"type": "string"}, "pass": {"type": ["boolean", "null"]},
+                                                                              "failed_checks": {"type": "array", "items": {"type": "string"}}}},
+          "previews": {"type": "array"}}}
+      ]
+    },
+    "error_response": {
+      "type": "object", "required": ["error", "reason"], "additionalProperties": false,
+      "properties": {
+        "error": {"enum": ["harness_offline", "harness_down", "wake_failed", "runner_needs_update", "harness_outdated", "invalid",
+                           "unknown_workflow", "engine_not_installed", "model_not_installed", "model_gated", "gpu_busy_devon",
+                           "busy", "disk_low", "too_large", "not_found", "forbidden", "checksum_mismatch"]},
+        "reason": {"type": "string", "minLength": 1},
+        "last_state": {"description": "harness_offline only: the last job state casa saw."}
+      }
+    },
+
+    "capabilities_request": {
+      "type": "object", "required": ["sid"], "additionalProperties": false,
+      "properties": {"sid": {"$ref": "#/$defs/sid"}, "refresh": {"type": "boolean"}}
+    },
+    "capabilities_response": {
+      "description": "harness.capabilities/1 plus {online, machine}; cached 60 s by casa.",
+      "allOf": [
+        {"$ref": "capabilities.schema.json"},
+        {"type": "object", "required": ["online", "machine"],
+         "properties": {"online": {"type": "boolean"}, "machine": {"type": "string"}}}
+      ]
+    },
+
+    "run_request": {
+      "type": "object", "required": ["sid"], "additionalProperties": false,
+      "properties": {
+        "sid": {"$ref": "#/$defs/sid"},
+        "workflow": {"type": "string"}, "version": {"$ref": "common.schema.json#/$defs/semver"},
+        "params": {"type": "object"},
+        "steps": {"type": "array", "minItems": 1, "maxItems": 64, "items": {"$ref": "#/$defs/step_spec"}},
+        "inputs": {"type": "object", "additionalProperties": {"$ref": "#/$defs/input_spec"}},
+        "job": {"$ref": "common.schema.json#/$defs/job_id", "description": "Append steps to this open job."},
+        "open": {"type": "boolean"},
+        "title": {"type": "string"}, "project": {"type": "string"},
+        "save": {"$ref": "#/$defs/save_policy"},
+        "wake": {"type": "boolean"},
+        "wait_for_gpu_s": {"type": "integer", "minimum": 0, "maximum": 14400},
+        "reproduce": {"$ref": "common.schema.json#/$defs/job_id"},
+        "allow_drift": {"type": "boolean"},
+        "on_oom": {"enum": ["fail", "low_vram"]}
+      },
+      "oneOf": [{"required": ["workflow"]}, {"required": ["steps"]}, {"required": ["reproduce"]}]
+    },
+    "run_response": {"$ref": "#/$defs/job_summary"},
+
+    "script_request": {
+      "type": "object", "required": ["sid", "engine"], "additionalProperties": false,
+      "properties": {
+        "sid": {"$ref": "#/$defs/sid"},
+        "engine": {"$ref": "common.schema.json#/$defs/engine_id"},
+        "code": {"type": "string"}, "file": {"$ref": "common.schema.json#/$defs/relpath"},
+        "args": {"type": "object"},
+        "inputs": {"type": "object", "additionalProperties": {"$ref": "#/$defs/input_spec"}},
+        "outputs": {"type": "array", "items": {"$ref": "common.schema.json#/$defs/relpath"}},
+        "gpu": {"type": "boolean"},
+        "timeout_s": {"type": "integer", "minimum": 1, "maximum": 7200},
+        "job": {"$ref": "common.schema.json#/$defs/job_id"},
+        "wake": {"type": "boolean"}, "save": {"$ref": "#/$defs/save_policy"},
+        "title": {"type": "string"}, "project": {"type": "string"}
+      },
+      "oneOf": [{"required": ["code"]}, {"required": ["file"]}]
+    },
+    "script_response": {"$ref": "#/$defs/job_summary"},
+
+    "job_request": {
+      "type": "object", "required": ["sid", "id"], "additionalProperties": false,
+      "properties": {"sid": {"$ref": "#/$defs/sid"}, "id": {"$ref": "common.schema.json#/$defs/job_id"},
+                     "action": {"enum": ["retry", "finalize", "pin"]}}
+    },
+    "job_response": {"$ref": "#/$defs/job_summary"},
+
+    "jobs_request": {
+      "type": "object", "required": ["sid"], "additionalProperties": false,
+      "properties": {"sid": {"$ref": "#/$defs/sid"}, "state": {"$ref": "common.schema.json#/$defs/job_state"},
+                     "limit": {"type": "integer", "minimum": 1, "maximum": 200}}
+    },
+    "jobs_response": {"type": "array", "items": {"$ref": "job.schema.json"}},
+
+    "cancel_request": {
+      "type": "object", "required": ["sid", "id"], "additionalProperties": false,
+      "properties": {"sid": {"$ref": "#/$defs/sid"}, "id": {"$ref": "common.schema.json#/$defs/job_id"}}
+    },
+    "cancel_response": {"$ref": "job.schema.json"},
+
+    "files_request": {
+      "type": "object", "required": ["sid", "id"], "additionalProperties": false,
+      "properties": {"sid": {"$ref": "#/$defs/sid"}, "id": {"$ref": "common.schema.json#/$defs/job_id"}, "dir": {"type": "string"}}
+    },
+    "files_response": {
+      "type": "array",
+      "items": {"$ref": "common.schema.json#/$defs/file_ref"}
+    },
+
+    "file_request": {
+      "description": "Answer is raw bytes with headers x-sha256 and x-total-bytes (no JSON body).",
+      "type": "object", "required": ["sid", "id", "path"], "additionalProperties": false,
+      "properties": {"sid": {"$ref": "#/$defs/sid"}, "id": {"$ref": "common.schema.json#/$defs/job_id"},
+                     "path": {"$ref": "common.schema.json#/$defs/relpath"},
+                     "offset": {"type": "integer", "minimum": 0},
+                     "length": {"type": "integer", "minimum": 1, "maximum": 33554432}}
+    },
+    "file_chunk_response": {
+      "description": "Daemon GET /v1/jobs/<id>/file (<= 8 MB per chunk).",
+      "type": "object", "required": ["b64", "sha256", "offset", "length", "total_bytes"], "additionalProperties": false,
+      "properties": {"b64": {"type": "string"}, "sha256": {"$ref": "common.schema.json#/$defs/sha256"},
+                     "offset": {"type": "integer", "minimum": 0}, "length": {"type": "integer", "minimum": 0, "maximum": 8388608},
+                     "total_bytes": {"type": "integer", "minimum": 0}}
+    },
+
+    "uploads_request": {
+      "description": "Stage an input on the harness machine (POST .../uploads; parts via PUT ...?offset=N, then finish).",
+      "type": "object", "required": ["sid", "name", "bytes"], "additionalProperties": false,
+      "properties": {"sid": {"$ref": "#/$defs/sid"}, "name": {"type": "string", "minLength": 1},
+                     "bytes": {"type": "integer", "minimum": 1, "maximum": 2147483648}}
+    },
+    "uploads_response": {
+      "type": "object", "required": ["upload", "chunk_bytes"], "additionalProperties": false,
+      "properties": {"upload": {"type": "string"}, "chunk_bytes": {"type": "integer", "minimum": 1}}
+    },
+    "uploads_finish_request": {
+      "type": "object", "required": ["sid", "sha256"], "additionalProperties": false,
+      "properties": {"sid": {"$ref": "#/$defs/sid"}, "sha256": {"$ref": "common.schema.json#/$defs/sha256"}}
+    },
+
+    "save_request": {
+      "type": "object", "required": ["sid", "id", "outputs"], "additionalProperties": false,
+      "properties": {"sid": {"$ref": "#/$defs/sid"}, "id": {"$ref": "common.schema.json#/$defs/job_id"},
+                     "outputs": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+                     "project": {"type": "string"}, "title": {"type": "string"}, "note": {"type": "string"}}
+    },
+    "save_response": {
+      "description": "Library items; a refused save carries error instead of item_id.",
+      "type": "array",
+      "items": {"type": "object", "required": ["output"], "additionalProperties": false,
+                "properties": {"output": {"type": "string"}, "item_id": {"type": "string"}, "rev": {"type": "integer", "minimum": 1},
+                               "link": {"type": "string"}, "error": {"type": "string"}},
+                "oneOf": [{"required": ["item_id"]}, {"required": ["error"]}]}
+    },
+
+    "assets_request": {
+      "type": "object", "required": ["sid", "action"],
+      "properties": {
+        "sid": {"$ref": "#/$defs/sid"}, "action": {"enum": ["list", "get", "add", "remove"]},
+        "id": {"type": "string"}, "kind": {"$ref": "asset.schema.json#/properties/kind"}, "q": {"type": "string"},
+        "job": {"$ref": "common.schema.json#/$defs/job_id"}, "path": {"$ref": "common.schema.json#/$defs/relpath"},
+        "title": {"type": "string"}, "tags": {"type": "array", "items": {"type": "string"}}
+      },
+      "additionalProperties": false,
+      "allOf": [
+        {"if": {"properties": {"action": {"enum": ["get", "remove"]}}}, "then": {"required": ["id"]}},
+        {"if": {"properties": {"action": {"const": "add"}}}, "then": {"required": ["job", "path", "kind", "title"]}}
+      ]
+    },
+    "assets_response": {
+      "description": "list -> array of assets; get/add -> one asset; remove -> {removed}.",
+      "oneOf": [
+        {"type": "array", "items": {"$ref": "asset.schema.json"}},
+        {"$ref": "asset.schema.json"},
+        {"type": "object", "required": ["removed"], "additionalProperties": false, "properties": {"removed": {"type": "string"}}}
+      ]
+    },
+
+    "daemon_job_spec": {
+      "description": "POST /v1/jobs on the daemon: what casa forwards after resolving uploads/library inputs and stamping ownership.",
+      "type": "object", "required": ["owner", "saved_by", "project"], "additionalProperties": false,
+      "properties": {
+        "owner": {"$ref": "common.schema.json#/$defs/owner"}, "saved_by": {"type": "string"}, "project": {"type": "string"},
+        "workflow": {"type": "string"}, "version": {"$ref": "common.schema.json#/$defs/semver"}, "params": {"type": "object"},
+        "steps": {"type": "array", "items": {"$ref": "#/$defs/step_spec"}},
+        "inputs": {"type": "object", "additionalProperties": {"$ref": "#/$defs/input_spec"}},
+        "job": {"$ref": "common.schema.json#/$defs/job_id"}, "open": {"type": "boolean"},
+        "title": {"type": "string"}, "save": {"$ref": "#/$defs/save_policy"},
+        "wait_for_gpu_s": {"type": "integer", "minimum": 0, "maximum": 14400},
+        "reproduce": {"$ref": "common.schema.json#/$defs/job_id"}, "allow_drift": {"type": "boolean"},
+        "on_oom": {"enum": ["fail", "low_vram"]}, "kind": {"enum": ["workflow", "steps", "script", "install", "benchmark"]}
+      }
+    },
+    "lock_acquire_request": {
+      "type": "object", "required": ["holder", "ttl_s"], "additionalProperties": false,
+      "properties": {"holder": {"type": "string", "pattern": "^imagegen:.+"}, "ttl_s": {"type": "integer", "minimum": 1, "maximum": 3600}}
+    }
+  }
+}

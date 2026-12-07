@@ -1,0 +1,19 @@
+{
+  "sid": "95711655-aaaa-bbbb-cccc-1234567890ab",
+  "engine": "blender",
+  "code": "import bpy, hx\nbpy.ops.mesh.primitive_cube_add()\n",
+  "args": {
+    "teeth": 24
+  },
+  "inputs": {
+    "base": {
+      "job": "hj_20261206_143210_a3f9c1",
+      "path": "outputs/mesh.glb"
+    }
+  },
+  "outputs": [
+    "gear.glb"
+  ],
+  "gpu": false,
+  "timeout_s": 900
+}

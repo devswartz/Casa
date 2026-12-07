@@ -1,0 +1,44 @@
+[project]
+name = "harness-sf3d"
+version = "1.0.0"
+description = "Casa image & 3D harness: Stable Fast 3D (fast textured UV-unwrapped GLB; gated)"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "torch==2.5.1",
+  "torchvision==0.20.1",
+  "numpy==1.26.4",
+  "einops==0.7.0",
+  "jaxtyping==0.2.31",
+  "omegaconf==2.3.0",
+  "transformers==4.42.3",
+  "open_clip_torch==2.24.0",
+  "trimesh==4.4.1",
+  "huggingface-hub==0.23.4",
+  "pynanoinstantmeshes==0.0.3",
+  "gpytoolbox",
+  "pillow",
+  "rembg==2.0.65",
+  "onnxruntime",
+  "nvidia-ml-py",
+  "psutil",
+  "setuptools<81",
+  "texture_baker",
+  "uv_unwrapper",
+]
+
+[tool.uv]
+package = false
+environments = ["sys_platform == 'win32' and platform_machine == 'AMD64'"]
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu124" }
+torchvision = { index = "pytorch-cu124" }
+# Community prebuilt Windows wheels (YanWenKun/Comfy3D-WinPortable release r7-wheels, built for torch 2.5 + cu124,
+# cp312); sha256 pinned in uv.lock. Without them the extensions need MSVC to build.
+texture_baker = { url = "https://github.com/YanWenKun/Comfy3D-WinPortable/releases/download/r7-wheels/texture_baker-0.0.1-cp312-cp312-win_amd64.whl" }
+uv_unwrapper = { url = "https://github.com/YanWenKun/Comfy3D-WinPortable/releases/download/r7-wheels/uv_unwrapper-0.0.1-cp312-cp312-win_amd64.whl" }
+
+[[tool.uv.index]]
+name = "pytorch-cu124"
+url = "https://download.pytorch.org/whl/cu124"
+explicit = true

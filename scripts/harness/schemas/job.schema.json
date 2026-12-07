@@ -1,0 +1,91 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://casa.local/harness/schemas/job.schema.json",
+  "title": "harness.job/1 (jobs/<id>/job.json)",
+  "type": "object",
+  "required": ["schema", "id", "kind", "state", "open", "attempt", "owner", "saved_by", "project", "lock_class",
+               "steps", "outputs", "error", "created_at", "parents", "pinned"],
+  "properties": {
+    "schema": {"const": "harness.job/1"},
+    "id": {"$ref": "common.schema.json#/$defs/job_id"},
+    "kind": {"enum": ["workflow", "steps", "script", "install", "benchmark"]},
+    "workflow": {
+      "type": "object", "required": ["id", "version"], "additionalProperties": false,
+      "properties": {"id": {"type": "string"}, "version": {"$ref": "common.schema.json#/$defs/semver"}}
+    },
+    "state": {"$ref": "common.schema.json#/$defs/job_state"},
+    "open": {"type": "boolean"},
+    "attempt": {"type": "integer", "minimum": 1},
+    "owner": {"$ref": "common.schema.json#/$defs/owner"},
+    "saved_by": {"type": "string"},
+    "project": {"type": "string", "minLength": 1},
+    "title": {"type": "string"},
+    "lock_class": {"$ref": "common.schema.json#/$defs/lock_class"},
+    "position": {"type": ["integer", "null"], "minimum": 0},
+    "holder_ahead": {"type": ["string", "null"]},
+    "steps": {"type": "array", "maxItems": 64, "items": {"$ref": "#/$defs/step"}},
+    "outputs": {"type": "array", "items": {"$ref": "#/$defs/output"}},
+    "validation": {"oneOf": [{"type": "null"}, {"$ref": "common.schema.json#/$defs/relpath"}]},
+    "previews": {"type": "array", "items": {"$ref": "common.schema.json#/$defs/relpath"}},
+    "error": {
+      "oneOf": [
+        {"type": "null"},
+        {"type": "object", "required": ["code", "message"], "additionalProperties": false,
+         "properties": {"code": {"$ref": "common.schema.json#/$defs/error_code"}, "message": {"type": "string"},
+                        "detail": {}, "step": {"type": "integer", "minimum": 1}}}
+      ]
+    },
+    "created_at": {"$ref": "common.schema.json#/$defs/timestamp"},
+    "started_at": {"oneOf": [{"type": "null"}, {"$ref": "common.schema.json#/$defs/timestamp"}]},
+    "finished_at": {"oneOf": [{"type": "null"}, {"$ref": "common.schema.json#/$defs/timestamp"}]},
+    "parents": {"type": "array", "items": {"$ref": "common.schema.json#/$defs/job_id"}},
+    "pinned": {"type": "boolean"}
+  },
+  "allOf": [
+    {"if": {"properties": {"kind": {"const": "workflow"}}, "required": ["kind"]}, "then": {"required": ["workflow"]}},
+    {"if": {"properties": {"state": {"const": "failed"}}, "required": ["state"]},
+     "then": {"properties": {"error": {"type": "object"}}}}
+  ],
+  "$defs": {
+    "step": {
+      "type": "object", "required": ["n", "name", "engine", "op", "state", "progress", "error", "outputs"],
+      "additionalProperties": false,
+      "properties": {
+        "n": {"type": "integer", "minimum": 1},
+        "name": {"type": "string"},
+        "engine": {"$ref": "common.schema.json#/$defs/engine_id"},
+        "op": {"$ref": "common.schema.json#/$defs/op_name"},
+        "state": {"$ref": "common.schema.json#/$defs/step_state"},
+        "started_at": {"oneOf": [{"type": "null"}, {"$ref": "common.schema.json#/$defs/timestamp"}]},
+        "finished_at": {"oneOf": [{"type": "null"}, {"$ref": "common.schema.json#/$defs/timestamp"}]},
+        "progress": {"type": "number", "minimum": 0, "maximum": 1},
+        "progress_msg": {"type": "string"},
+        "continue_on_error": {"type": "boolean"},
+        "error": {"oneOf": [{"type": "null"}, {"$ref": "common.schema.json#/$defs/error"}]},
+        "outputs": {"type": "array", "items": {"$ref": "common.schema.json#/$defs/file_ref",
+                                               "required": ["name", "path", "kind", "sha256", "bytes"]}},
+        "stdout_tail": {"type": "array", "items": {"type": "string"}, "maxItems": 200},
+        "stderr_tail": {"type": "array", "items": {"type": "string"}, "maxItems": 200}
+      }
+    },
+    "output": {
+      "type": "object", "required": ["name", "path", "kind", "final", "library"], "additionalProperties": false,
+      "properties": {
+        "name": {"type": "string"},
+        "path": {"$ref": "common.schema.json#/$defs/relpath"},
+        "kind": {"$ref": "common.schema.json#/$defs/kind"},
+        "final": {"type": "boolean"},
+        "validated": {"type": "boolean"},
+        "library": {
+          "oneOf": [
+            {"type": "null"},
+            {"type": "object", "required": ["item_id", "rev"], "additionalProperties": false,
+             "properties": {"item_id": {"type": "string"}, "rev": {"type": "integer", "minimum": 1}}},
+            {"type": "object", "required": ["error"], "additionalProperties": false,
+             "properties": {"error": {"type": "string"}}}
+          ]
+        }
+      }
+    }
+  }
+}

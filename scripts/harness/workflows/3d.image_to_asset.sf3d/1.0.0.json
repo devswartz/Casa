@@ -1,0 +1,94 @@
+{
+ "schema": "harness.workflow/1",
+ "id": "3d.image_to_asset.sf3d",
+ "version": "1.0.0",
+ "summary": "Image -> UV-unwrapped textured GLB in seconds with SF3D (gated: available only after Devon's Hugging Face steps), validated, textured previews.",
+ "params_schema": {
+  "type": "object",
+  "properties": {
+   "texture_resolution": {
+    "enum": [
+     512,
+     1024,
+     2048
+    ],
+    "default": 1024,
+    "description": "baked texture size (px)"
+   },
+   "remesh": {
+    "enum": [
+     "none",
+     "triangle",
+     "quad"
+    ],
+    "default": "none",
+    "description": "remesh option of the generator (none | triangle | quad)"
+   },
+   "vertex_count": {
+    "type": "integer",
+    "default": -1,
+    "description": "target vertex count for remeshing (-1 = no reduction)"
+   },
+   "rembg_model": {
+    "enum": [
+     "birefnet-general",
+     "u2net"
+    ],
+    "default": "birefnet-general",
+    "description": "background-removal model used when the image has no alpha"
+   }
+  }
+ },
+ "inputs": {
+  "image": {
+   "kind": "image",
+   "required": true
+  }
+ },
+ "steps": [
+  {
+   "name": "asset",
+   "engine": "sf3d",
+   "op": "image_to_asset",
+   "inputs": {
+    "image": "input:image"
+   },
+   "params": {
+    "texture_resolution": "{{texture_resolution}}",
+    "remesh": "{{remesh}}",
+    "vertex_count": "{{vertex_count}}",
+    "rembg_model": "{{rembg_model}}",
+    "seed": "{{seed}}"
+   }
+  },
+  {
+   "name": "validate",
+   "engine": "geometry",
+   "op": "validate",
+   "inputs": {
+    "mesh": "step:asset/mesh"
+   },
+   "params": {
+    "profile": "generic"
+   },
+   "continue_on_error": true
+  },
+  {
+   "name": "preview",
+   "engine": "blender",
+   "op": "render_previews",
+   "inputs": {
+    "mesh": "step:asset/mesh"
+   },
+   "params": {
+    "shading": "textured"
+   },
+   "continue_on_error": true
+  }
+ ],
+ "finals": [
+  "asset/mesh",
+  "preview/contact",
+  "validate/report"
+ ]
+}

@@ -1,0 +1,13 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "mode": {"enum": ["humanoid", "template"], "default": "humanoid"},
+    "generate": {"type": "boolean", "default": true, "description": "humanoid: run Rigify generate (else bind the metarig itself)"},
+    "fit_width": {"type": "boolean", "default": true, "description": "stretch the metarig to the mesh's X extent (T-pose assumed, arms along X)"},
+    "weights": {"enum": ["auto", "envelope"], "default": "auto"},
+    "deform_only": {"type": "boolean", "default": true, "description": "export deform bones only"},
+    "min_weight_coverage_pct": {"type": "number", "minimum": 0, "maximum": 100, "default": 95},
+    "blend": {"type": "boolean", "default": true}
+  }
+}

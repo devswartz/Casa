@@ -1,0 +1,61 @@
+[project]
+name = "harness-hunyuan3d21"
+version = "2.1.0"
+description = "Casa image & 3D harness: Hunyuan3D 2.1 engine (shape + PBR paint) on Windows, Python 3.12"
+requires-python = ">=3.12,<3.13"
+# Upstream pins Python 3.10 + torch 2.5.1+cu124. The only prebuilt Windows wheels of the paint
+# extensions are cp312 (no MSVC on homepc), so this engine runs on 3.12 + torch 2.6.0+cu126, the
+# build kijai's custom_rasterizer wheel was compiled against. numpy stays <2 (upstream code).
+dependencies = [
+  "torch==2.6.0",
+  "torchvision==0.21.0",
+  "numpy==1.26.4",
+  "diffusers==0.30.0",
+  "transformers==4.46.0",
+  "accelerate==1.1.1",
+  "huggingface-hub==0.30.2",
+  "safetensors>=0.4.4",
+  "scipy",
+  "einops==0.8.0",
+  "opencv-python==4.10.0.84",
+  "imageio",
+  "scikit-image",
+  "pillow",
+  "trimesh==4.4.7",
+  "fast-simplification",
+  "pygltflib==1.16.3",
+  "xatlas==0.0.9",
+  "omegaconf==2.3.0",
+  "pyyaml",
+  "tqdm",
+  "psutil",
+  "pytorch-lightning==1.9.5",
+  "setuptools<81",          # lightning_fabric 1.9 imports pkg_resources (dropped from setuptools 81)
+  "torchdiffeq",
+  "timm",
+  "peft",
+  "spandrel",
+  "rembg==2.0.65",
+  "onnxruntime",
+  "nvidia-ml-py",
+  "custom_rasterizer",
+  "mesh_inpaint_processor",
+]
+
+[tool.uv]
+package = false
+environments = ["sys_platform == 'win32' and platform_machine == 'AMD64'"]
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu126" }
+torchvision = { index = "pytorch-cu126" }
+# Prebuilt Windows cp312 wheels (no compiler on homepc); pinned by commit, sha256 in uv.lock.
+# kijai's torch260.cuda126 custom_rasterizer wheel carries only sm_89 code: on the A2000 (sm_86) its CUDA
+# kernel silently draws nothing. visualbruno's cp312 build carries sm_86 and works with torch 2.6.0+cu126.
+custom_rasterizer = { url = "https://github.com/visualbruno/ComfyUI-Hunyuan3d-2-1/raw/a0b26fbb94c9a9d32720526c52e64f87e05d2b53/hy3dpaint/custom_rasterizer/dist/custom_rasterizer-0.1-cp312-cp312-win_amd64.whl" }
+mesh_inpaint_processor = { url = "https://github.com/visualbruno/ComfyUI-Hunyuan3d-2-1/raw/a0b26fbb94c9a9d32720526c52e64f87e05d2b53/hy3dpaint/DifferentiableRenderer/dist/mesh_inpaint_processor-0.0.0-cp312-cp312-win_amd64.whl" }
+
+[[tool.uv.index]]
+name = "pytorch-cu126"
+url = "https://download.pytorch.org/whl/cu126"
+explicit = true

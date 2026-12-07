@@ -1,0 +1,205 @@
+{
+ "schema": "harness.workflow/1",
+ "id": "3d.relief_from_image",
+ "version": "1.0.0",
+ "summary": "Image or heightmap -> watertight relief solid (lithophane, engraving, CNC/laser relief) -> print.prepare checks -> gated STL + 3MF. Bright = high (invert for lithophanes). For a photo, run image.heightmap first and pass its output.",
+ "params_schema": {
+  "type": "object",
+  "properties": {
+   "width_mm": {
+    "type": "number",
+    "exclusiveMinimum": 0,
+    "default": 100,
+    "description": "X size; depth follows the image aspect"
+   },
+   "relief_mm": {
+    "type": "number",
+    "minimum": 0,
+    "default": 3,
+    "description": "white = base + relief_mm"
+   },
+   "base_mm": {
+    "type": "number",
+    "exclusiveMinimum": 0,
+    "default": 1.6,
+    "description": "solid backing under the relief"
+   },
+   "invert": {
+    "type": "boolean",
+    "default": false,
+    "description": "dark = high (lithophane)"
+   },
+   "blur": {
+    "type": "number",
+    "minimum": 0,
+    "default": 0.6,
+    "description": "Gaussian sigma in pixels (kills pixel stair-steps)"
+   },
+   "gamma": {
+    "type": "number",
+    "exclusiveMinimum": 0,
+    "default": 1.0
+   },
+   "max_res": {
+    "type": "integer",
+    "minimum": 2,
+    "maximum": 2048,
+    "default": 768,
+    "description": "samples on the long side (768 -> ~1.2 M triangles; 0.13 mm per sample at 100 mm)"
+   },
+   "profile": {
+    "enum": [
+     "print.fdm_0.4",
+     "print.resin"
+    ],
+    "default": "print.fdm_0.4",
+    "description": "validation profile (geometry/profiles): FDM 0.4 mm nozzle (min wall 1.2 mm) or MSLA resin (min wall 0.6 mm)"
+   },
+   "thresholds": {
+    "type": "object",
+    "default": {},
+    "description": "override any profile threshold, e.g. {\"min_wall_mm\": 1.6, \"max_size_mm\": [220, 220, 250]}"
+   },
+   "allow_invalid": {
+    "type": "boolean",
+    "default": false,
+    "description": "export STL/3MF even when the profile does not pass (outputs carry meta.validated:false); default: refuse"
+   },
+   "wall_heatmap_mm": {
+    "type": "number",
+    "exclusiveMinimum": 0,
+    "default": 1.2,
+    "description": "wall thickness (mm) below which the heatmaps show red; match the profile's min wall"
+   },
+   "formats": {
+    "type": "array",
+    "items": {
+     "enum": [
+      "stl",
+      "3mf",
+      "obj",
+      "ply",
+      "glb"
+     ]
+    },
+    "minItems": 1,
+    "default": [
+     "stl",
+     "3mf"
+    ],
+    "description": "export formats (STL binary and 3MF with unit=millimetre by default)"
+   },
+   "name": {
+    "type": "string",
+    "default": "relief"
+   },
+   "preview_quality": {
+    "enum": [
+     "preview",
+     "final"
+    ],
+    "default": "preview",
+    "description": "render_previews quality: preview = Eevee, final = Cycles 64 spp + denoise"
+   }
+  }
+ },
+ "inputs": {
+  "image": {
+   "kind": "image",
+   "required": true
+  }
+ },
+ "steps": [
+  {
+   "name": "relief",
+   "engine": "geometry",
+   "op": "heightmap_to_solid",
+   "inputs": {
+    "image": "input:image"
+   },
+   "params": {
+    "width_mm": "{{width_mm}}",
+    "relief_mm": "{{relief_mm}}",
+    "base_mm": "{{base_mm}}",
+    "invert": "{{invert}}",
+    "blur": "{{blur}}",
+    "gamma": "{{gamma}}",
+    "max_res": "{{max_res}}",
+    "format": "ply"
+   }
+  },
+  {
+   "name": "validate",
+   "engine": "geometry",
+   "op": "validate",
+   "inputs": {
+    "mesh": "step:relief/mesh"
+   },
+   "params": {
+    "profile": "{{profile}}",
+    "thresholds": "{{thresholds}}",
+    "wall_samples": 40000,
+    "seed": "{{seed}}"
+   }
+  },
+  {
+   "name": "thickness",
+   "engine": "geometry",
+   "op": "thickness_map",
+   "inputs": {
+    "mesh": "step:relief/mesh"
+   },
+   "params": {
+    "threshold_mm": "{{wall_heatmap_mm}}",
+    "samples": 40000,
+    "seed": "{{seed}}"
+   },
+   "continue_on_error": true
+  },
+  {
+   "name": "preview",
+   "engine": "blender",
+   "op": "render_previews",
+   "inputs": {
+    "mesh": "step:relief/mesh"
+   },
+   "params": {
+    "shading": "clay",
+    "quality": "{{preview_quality}}",
+    "variants": [
+     "thickness"
+    ],
+    "variant_views": [
+     "iso",
+     "front",
+     "top"
+    ],
+    "thickness_threshold": "{{wall_heatmap_mm}}"
+   },
+   "continue_on_error": true
+  },
+  {
+   "name": "export",
+   "engine": "geometry",
+   "op": "export",
+   "inputs": {
+    "mesh": "step:relief/mesh",
+    "report": "step:validate/report"
+   },
+   "params": {
+    "formats": "{{formats}}",
+    "name": "{{name}}",
+    "target_units": "mm",
+    "require_pass": "{{!allow_invalid}}"
+   }
+  }
+ ],
+ "finals": [
+  "export/stl",
+  "export/3mf",
+  "validate/report",
+  "thickness/heatmap",
+  "thickness/stats",
+  "preview/contact"
+ ]
+}

@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://casa.local/harness/schemas/step-request.schema.json",
+  "title": "harness.step-request/1 (daemon -> adapter, steps/NNN-<name>/request.json)",
+  "type": "object",
+  "required": ["schema", "job_id", "step", "name", "engine", "op", "params", "inputs", "models", "dirs", "timeout_s"],
+  "additionalProperties": false,
+  "properties": {
+    "schema": {"const": "harness.step-request/1"},
+    "job_id": {"$ref": "common.schema.json#/$defs/job_id"},
+    "step": {"type": "integer", "minimum": 1},
+    "name": {"type": "string", "pattern": "^[A-Za-z0-9_.-]+$"},
+    "engine": {"$ref": "common.schema.json#/$defs/engine_id"},
+    "op": {"$ref": "common.schema.json#/$defs/op_name"},
+    "params": {"type": "object"},
+    "seed": {"type": ["integer", "null"]},
+    "inputs": {
+      "description": "name -> absolute path (or list of paths for kind[] inputs), already resolved by the daemon.",
+      "type": "object",
+      "additionalProperties": {"oneOf": [{"type": "string", "minLength": 1},
+                                         {"type": "array", "items": {"type": "string", "minLength": 1}}]}
+    },
+    "models": {"type": "object", "additionalProperties": {"type": "string", "minLength": 1}},
+    "dirs": {
+      "type": "object", "required": ["work", "out", "previews"], "additionalProperties": false,
+      "properties": {"work": {"type": "string"}, "out": {"type": "string"}, "previews": {"type": "string"}}
+    },
+    "args": {"type": "object", "description": "Script steps: user args exposed as hx.args."},
+    "script": {"type": "string", "description": "Script steps: absolute path of script.py."},
+    "declared_outputs": {"type": "array", "items": {"type": "string"}, "description": "Script steps: files the script must create under dirs.out."},
+    "device": {"type": "string", "pattern": "^(cpu|cuda:[0-9]+)$"},
+    "vram_budget_mb": {"type": ["integer", "null"], "minimum": 0},
+    "timeout_s": {"type": "integer", "minimum": 1, "maximum": 7200}
+  }
+}

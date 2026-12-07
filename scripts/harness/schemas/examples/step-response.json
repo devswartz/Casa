@@ -1,0 +1,31 @@
+{
+  "schema": "harness.step-response/1",
+  "ok": true,
+  "outputs": [
+    {
+      "name": "mesh",
+      "path": "C:\\harness\\jobs\\hj_20261206_143210_a3f9c1\\steps\\003-shape\\outputs\\mesh.glb",
+      "kind": "mesh/glb",
+      "meta": {
+        "tris": 412000
+      }
+    }
+  ],
+  "metrics": {
+    "torch_peak_alloc_mb": 9711,
+    "seconds": {
+      "load": 41.2,
+      "run": 88.0
+    }
+  },
+  "versions": {
+    "torch": "2.5.1+cu124",
+    "diffusers": "0.31.0",
+    "engine_commit": "0123456789abcdef0123456789abcdef01234567"
+  },
+  "model_files": [
+    "C:\\harness\\models\\hunyuan3d21\\hunyuan3d-dit-v2-1\\model.fp16.ckpt"
+  ],
+  "warnings": [],
+  "error": null
+}

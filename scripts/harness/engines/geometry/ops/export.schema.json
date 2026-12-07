@@ -1,0 +1,55 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": true,
+  "properties": {
+    "units": {
+      "enum": [
+        "mm",
+        "cm",
+        "m",
+        "in"
+      ],
+      "description": "Unit of the input file's coordinates. Omit to use the unit embedded in the file, else mm (assumed)."
+    },
+    "formats": {
+      "type": "array",
+      "items": {
+        "enum": [
+          "stl",
+          "3mf",
+          "glb",
+          "obj",
+          "ply",
+          "step"
+        ]
+      },
+      "minItems": 1,
+      "default": [
+        "stl"
+      ]
+    },
+    "target_units": {
+      "enum": [
+        "mm",
+        "cm",
+        "m",
+        "in"
+      ],
+      "description": "Unit of the input file's coordinates. Omit to use the unit embedded in the file, else mm (assumed)."
+    },
+    "name": {
+      "type": "string",
+      "default": "mesh"
+    },
+    "step_max_tris": {
+      "type": "integer",
+      "default": 20000
+    },
+    "require_pass": {
+      "type": "boolean",
+      "default": false,
+      "description": "Refuse to export (bad_input, nothing written) unless input `report` says pass:true."
+    }
+  }
+}

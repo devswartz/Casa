@@ -1,0 +1,65 @@
+{
+  "schema": "harness.workflow/1",
+  "id": "image.edit.flux2klein",
+  "version": "1.0.0",
+  "summary": "Instruction edit of an image with FLUX.2 Klein 4B (reference image + prompt, e.g. 'change the jacket to red')",
+  "params_schema": {
+    "type": "object",
+    "properties": {
+      "prompt": {
+        "description": "the edit, phrased as an instruction",
+        "type": "string"
+      },
+      "megapixels": {
+        "description": "working resolution of the reference (0.25-2)",
+        "type": "number",
+        "default": 1.0
+      },
+      "steps": {
+        "description": "",
+        "type": "integer",
+        "default": 4
+      },
+      "cfg": {
+        "description": "",
+        "type": "number",
+        "default": 1.0
+      },
+      "seed": {
+        "description": "random when omitted",
+        "type": "integer"
+      }
+    },
+    "required": [
+      "prompt"
+    ]
+  },
+  "inputs": {
+    "image": {
+      "kind": "image",
+      "required": true
+    }
+  },
+  "steps": [
+    {
+      "name": "edit",
+      "engine": "comfyui",
+      "op": "template",
+      "params": {
+        "template": "image.edit.flux2klein",
+        "prompt": "{{prompt}}",
+        "megapixels": "{{megapixels}}",
+        "steps": "{{steps}}",
+        "cfg": "{{cfg}}",
+        "seed": "{{seed}}"
+      },
+      "timeout_s": 900,
+      "inputs": {
+        "image": "input:image"
+      }
+    }
+  ],
+  "finals": [
+    "edit/image"
+  ]
+}

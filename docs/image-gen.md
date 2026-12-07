@@ -164,24 +164,38 @@ powershell -NoProfile -ExecutionPolicy Bypass -File <casa checkout>\scripts\imag
 `-NoModel` / `-NoSplit` skip the checkpoint / split parts; `-NoTask` skips the
 task. The task alone: `install-comfyui-task.ps1 -Root C:\ComfyUI [-Start]`.
 
-## FLUX.1-dev and FLUX.1-Fill-dev (inpainting): Devon's step
+## FLUX.1-dev and FLUX.1-Fill-dev (inpainting): installed 2026-12-06
 
-Both are **gated** on Hugging Face (`black-forest-labs/FLUX.1-dev`,
-`black-forest-labs/FLUX.1-Fill-dev`, non-commercial licence): downloading needs
-Devon's Hugging Face login and his acceptance of the licence on each model
-page, so they are NOT installed. What is needed from him:
+Both are **gated** on Hugging Face and under the **FLUX.1 [dev] Non-Commercial
+licence**: fine for Devon's personal use, **not for commercial use of the
+model** (don't build a paid product on them; see the licence's output terms).
+Devon accepted the licence on both BFL model pages and gave a read token, kept
+on homepc only at `C:\harness\secrets\hf_token` (never in a chat, doc or
+commit). Catalogue entries: `flux1.dev.fp8`, `flux1.fill.dev` in
+`scripts/harness/models.json` (sha256 + size recorded).
 
-1. Sign in at huggingface.co, open both model pages and accept the licence
-   ("Agree and access repository").
-2. Create a read token (Settings → Access Tokens → "Read"), and on homepc
-   download the files himself, or keep the token on homepc only for an agent
-   to use there (never paste it into a chat):
-   - `flux1-fill-dev.safetensors` (23.8 GB, from FLUX.1-Fill-dev) → `models\diffusion_models\`
-   - FLUX.1-dev: `flux1-dev.safetensors` (23.8 GB) → `models\diffusion_models\`
-     (load with "weight_dtype fp8_e4m3fn" in `UNETLoader` to fit 12 GB), or an fp8 single file → `models\checkpoints\`.
-   The text encoders and VAE they need are already installed (above).
-3. Then workflows use `UNETLoader` + `DualCLIPLoader (clip_l, t5xxl_fp8_e4m3fn, type flux)` + `VAELoader (ae)`
-   through `comfy_run`.
+| Model | File on homepc | Size | Use |
+|---|---|---|---|
+| FLUX.1-dev fp8 all-in-one (Comfy-Org's fp8 of the official weights; UNet + CLIP-L + T5-XXL fp8 + VAE) | `C:\harness\models\comfy\checkpoints\flux1-dev-fp8.safetensors` (checkpoint name `flux1-dev-fp8.safetensors`, listed by `comfy_status`) | 17.2 GB | text to image |
+| FLUX.1-Fill-dev, official bf16 | `C:\harness\models\comfy\diffusion_models\flux1-fill-dev.safetensors` (not in `comfy_status`) | 23.8 GB | inpainting / outpainting |
+
+Both folders are search paths through `extra_model_paths.yaml` (`harness` entry).
+
+**flux1-dev workflow nodes** (API format, for `comfy_run`): `CheckpointLoaderSimple`
+(`flux1-dev-fp8.safetensors`) → `CLIPTextEncode` → `FluxGuidance` (3.5) →
+`KSampler` (cfg **1**, `euler`/`simple`, 20 steps) with an empty negative
+`CLIPTextEncode`, `EmptySD3LatentImage`, `VAEDecode`, `SaveImage`. Measured:
+512×512, 20 steps: 81 s including the model load, peak VRAM 11.1 GB (12 GB card:
+leave no other GPU job running; take the harnessd lease).
+
+**Fill-dev workflow nodes**: `UNETLoader` (`flux1-fill-dev.safetensors`,
+`weight_dtype fp8_e4m3fn` to fit 12 GB) + `DualCLIPLoader` (`clip_l`,
+`t5xxl_fp8_e4m3fn`, type `flux`) + `VAELoader` (`ae`) + `LoadImage` (mask = the
+image's alpha: transparent = repaint) → `InpaintModelConditioning` (positive
+from `FluxGuidance` **30**, empty negative, vae, pixels, mask) → `KSampler`
+(cfg 1, euler/normal) → `VAEDecode` → `SaveImage`. Measured: 512×512, 20 steps, a
+centre-square mask: 107 s including the load, peak VRAM 11.8 GB; the masked
+square was repainted as asked.
 
 `comfy_status` lists the checkpoints; models loaded by `UNETLoader` live in
 `models\diffusion_models` and are not in that list (ComfyUI validates the name

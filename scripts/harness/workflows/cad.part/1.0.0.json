@@ -1,0 +1,141 @@
+{
+ "schema": "harness.workflow/1",
+ "id": "cad.part",
+ "version": "1.0.0",
+ "summary": "Parametric CadQuery part -> STEP (exact B-rep) + STL + 3MF (mm) + validation report + clay previews. Validation is reported, not enforced (use print.from_cad to gate on it).",
+ "params_schema": {
+  "type": "object",
+  "required": [
+   "script"
+  ],
+  "properties": {
+   "script": {
+    "type": "string",
+    "minLength": 1,
+    "description": "CadQuery source (mm); assign `result`; PARAMS = vars"
+   },
+   "vars": {
+    "type": "object",
+    "default": {}
+   },
+   "tolerance": {
+    "type": "number",
+    "exclusiveMinimum": 0,
+    "default": 0.005
+   },
+   "angular_tolerance": {
+    "type": "number",
+    "exclusiveMinimum": 0,
+    "default": 0.05
+   },
+   "profile": {
+    "type": "string",
+    "pattern": "^(generic|(print|game)\\.[a-z0-9_.]+)$",
+    "default": "print.fdm_0.4"
+   },
+   "thresholds": {
+    "type": "object",
+    "default": {},
+    "description": "override any profile threshold, e.g. {\"min_wall_mm\": 1.6, \"max_size_mm\": [220, 220, 250]}"
+   },
+   "formats": {
+    "type": "array",
+    "items": {
+     "enum": [
+      "step",
+      "stl",
+      "3mf",
+      "obj",
+      "ply",
+      "glb"
+     ]
+    },
+    "minItems": 1,
+    "default": [
+     "step",
+     "stl",
+     "3mf"
+    ],
+    "description": "export formats (STL binary and 3MF with unit=millimetre by default)"
+   },
+   "name": {
+    "type": "string",
+    "default": "part"
+   },
+   "preview_quality": {
+    "enum": [
+     "preview",
+     "final"
+    ],
+    "default": "preview",
+    "description": "render_previews quality: preview = Eevee, final = Cycles 64 spp + denoise"
+   }
+  }
+ },
+ "inputs": {},
+ "steps": [
+  {
+   "name": "cad",
+   "engine": "geometry",
+   "op": "cadquery",
+   "params": {
+    "script": "{{script}}",
+    "vars": "{{vars}}",
+    "tolerance": "{{tolerance}}",
+    "angular_tolerance": "{{angular_tolerance}}",
+    "format": "ply"
+   }
+  },
+  {
+   "name": "validate",
+   "engine": "geometry",
+   "op": "validate",
+   "inputs": {
+    "mesh": "step:cad/mesh"
+   },
+   "params": {
+    "profile": "{{profile}}",
+    "thresholds": "{{thresholds}}",
+    "units": "mm",
+    "seed": "{{seed}}"
+   }
+  },
+  {
+   "name": "preview",
+   "engine": "blender",
+   "op": "render_previews",
+   "inputs": {
+    "mesh": "step:cad/mesh"
+   },
+   "params": {
+    "shading": "clay",
+    "wire": true,
+    "quality": "{{preview_quality}}"
+   },
+   "continue_on_error": true
+  },
+  {
+   "name": "export",
+   "engine": "geometry",
+   "op": "export",
+   "inputs": {
+    "mesh": "step:cad/mesh",
+    "step": "step:cad/step",
+    "report": "step:validate/report"
+   },
+   "params": {
+    "formats": "{{formats}}",
+    "name": "{{name}}",
+    "units": "mm",
+    "require_pass": false
+   }
+  }
+ ],
+ "finals": [
+  "export/step",
+  "export/stl",
+  "export/3mf",
+  "validate/report",
+  "preview/contact"
+ ]
+}

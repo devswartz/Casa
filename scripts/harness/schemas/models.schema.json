@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://casa.local/harness/schemas/models.schema.json",
+  "title": "harness.models/1 (models.json catalogue)",
+  "type": "object",
+  "required": ["schema", "models"],
+  "additionalProperties": false,
+  "properties": {
+    "$comment": {"type": "string"},
+    "schema": {"const": "harness.models/1"},
+    "models": {"type": "array", "items": {"$ref": "#/$defs/model"}, "uniqueItems": true}
+  },
+  "$defs": {
+    "file": {
+      "type": "object", "required": ["file", "url", "sha256", "size"], "additionalProperties": false,
+      "properties": {
+        "file": {"type": "string", "description": "Path relative to C:\\harness\\models (or the engine's model root); forward slashes.",
+                 "pattern": "^(?!/)(?![A-Za-z]:)(?!.*\\.\\.)[^\\\\:]+$"},
+        "url": {"type": "string", "format": "uri"},
+        "sha256": {"oneOf": [{"type": "null"}, {"$ref": "common.schema.json#/$defs/sha256"}],
+                   "description": "null until the file has been installed and hashed once."},
+        "size": {"type": ["integer", "null"], "minimum": 0, "description": "Bytes; null if unknown before install."}
+      }
+    },
+    "model": {
+      "type": "object", "required": ["id", "engine", "files", "licence", "gated"], "additionalProperties": false,
+      "properties": {
+        "id": {"type": "string", "pattern": "^[a-z0-9_]+(\\.[a-z0-9_]+)+$"},
+        "engine": {"$ref": "common.schema.json#/$defs/engine_id"},
+        "files": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/file"}},
+        "licence": {"$ref": "common.schema.json#/$defs/licence_id"},
+        "gated": {"type": "boolean"},
+        "licence_url": {"type": "string", "format": "uri"},
+        "commercial": {"type": "string"},
+        "vram_mb": {"type": ["integer", "null"], "minimum": 0},
+        "notes": {"type": "string"}
+      }
+    }
+  }
+}

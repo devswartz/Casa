@@ -1,0 +1,183 @@
+{
+ "1": {
+  "class_type": "LoadImage",
+  "inputs": {
+   "image": "{{input.image}}"
+  }
+ },
+ "2": {
+  "class_type": "LoadImageMask",
+  "inputs": {
+   "image": "{{input.mask}}",
+   "channel": "red"
+  }
+ },
+ "3": {
+  "class_type": "InpaintCropImproved",
+  "inputs": {
+   "image": [
+    "1",
+    0
+   ],
+   "mask": [
+    "2",
+    0
+   ],
+   "downscale_algorithm": "bilinear",
+   "upscale_algorithm": "bicubic",
+   "preresize": false,
+   "preresize_mode": "ensure minimum resolution",
+   "preresize_min_width": 1024,
+   "preresize_min_height": 1024,
+   "preresize_max_width": 16384,
+   "preresize_max_height": 16384,
+   "mask_fill_holes": true,
+   "mask_expand_pixels": "{{grow|8}}",
+   "mask_invert": false,
+   "mask_blend_pixels": "{{blend|32}}",
+   "mask_hipass_filter": 0.1,
+   "extend_for_outpainting": false,
+   "extend_up_factor": 1.0,
+   "extend_down_factor": 1.0,
+   "extend_left_factor": 1.0,
+   "extend_right_factor": 1.0,
+   "context_from_mask_extend_factor": "{{context|1.3}}",
+   "output_resize_to_target_size": true,
+   "output_target_width": "{{work_size|1024}}",
+   "output_target_height": "{{work_size|1024}}",
+   "output_padding": "32",
+   "device_mode": "gpu (much faster)"
+  }
+ },
+ "4": {
+  "class_type": "CheckpointLoaderSimple",
+  "inputs": {
+   "ckpt_name": "{{ckpt|sd_xl_base_1.0_inpainting_0.1.safetensors}}"
+  }
+ },
+ "5": {
+  "class_type": "CLIPTextEncode",
+  "inputs": {
+   "text": "{{prompt}}",
+   "clip": [
+    "4",
+    1
+   ]
+  }
+ },
+ "6": {
+  "class_type": "CLIPTextEncode",
+  "inputs": {
+   "text": "{{negative|blurry, low quality, deformed, watermark, text}}",
+   "clip": [
+    "4",
+    1
+   ]
+  }
+ },
+ "7": {
+  "class_type": "InpaintModelConditioning",
+  "inputs": {
+   "positive": [
+    "5",
+    0
+   ],
+   "negative": [
+    "6",
+    0
+   ],
+   "vae": [
+    "4",
+    2
+   ],
+   "pixels": [
+    "3",
+    1
+   ],
+   "mask": [
+    "3",
+    2
+   ],
+   "noise_mask": true
+  }
+ },
+ "8": {
+  "class_type": "KSampler",
+  "inputs": {
+   "model": [
+    "4",
+    0
+   ],
+   "seed": "{{seed}}",
+   "steps": "{{steps|30}}",
+   "cfg": "{{cfg|6.5}}",
+   "sampler_name": "dpmpp_2m",
+   "scheduler": "karras",
+   "positive": [
+    "7",
+    0
+   ],
+   "negative": [
+    "7",
+    1
+   ],
+   "latent_image": [
+    "7",
+    2
+   ],
+   "denoise": "{{denoise|1.0}}"
+  }
+ },
+ "9": {
+  "class_type": "VAEDecode",
+  "inputs": {
+   "samples": [
+    "8",
+    0
+   ],
+   "vae": [
+    "4",
+    2
+   ]
+  }
+ },
+ "10": {
+  "class_type": "InpaintStitchImproved",
+  "inputs": {
+   "stitcher": [
+    "3",
+    0
+   ],
+   "inpainted_image": [
+    "9",
+    0
+   ]
+  }
+ },
+ "11": {
+  "class_type": "SaveImage",
+  "inputs": {
+   "images": [
+    "10",
+    0
+   ],
+   "filename_prefix": "hx/inpaint"
+  },
+  "_meta": {
+   "title": "out:image"
+  }
+ },
+ "12": {
+  "class_type": "SaveImage",
+  "inputs": {
+   "images": [
+    "3",
+    1
+   ],
+   "filename_prefix": "hx/inpaint_crop"
+  },
+  "_meta": {
+   "title": "out:crop"
+  }
+ }
+}

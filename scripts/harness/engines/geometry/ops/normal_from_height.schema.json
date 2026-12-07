@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": true,
+  "properties": {
+    "strength": {
+      "type": "number",
+      "default": 2.0
+    },
+    "convention": {
+      "enum": [
+        "opengl",
+        "directx"
+      ],
+      "default": "opengl"
+    },
+    "wrap": {
+      "type": "boolean"
+    },
+    "blur": {
+      "type": "number",
+      "minimum": 0
+    },
+    "invert": {
+      "type": "boolean"
+    }
+  }
+}

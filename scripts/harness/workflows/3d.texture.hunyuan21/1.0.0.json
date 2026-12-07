@@ -1,0 +1,130 @@
+{
+ "schema": "harness.workflow/1",
+ "id": "3d.texture.hunyuan21",
+ "version": "1.0.0",
+ "summary": "Mesh + reference image -> PBR-textured GLB (Hunyuan3D 2.1 paint, staged one model at a time to fit 12 GB), validated, textured previews.",
+ "params_schema": {
+  "type": "object",
+  "properties": {
+   "views": {
+    "type": "integer",
+    "minimum": 6,
+    "maximum": 9,
+    "default": 6,
+    "description": "number of camera views the paint model generates (6-9)"
+   },
+   "view_resolution": {
+    "enum": [
+     512,
+     768
+    ],
+    "default": 512,
+    "description": "per-view resolution of the multiview paint diffusion"
+   },
+   "texture_size": {
+    "enum": [
+     1024,
+     2048,
+     4096
+    ],
+    "default": 2048,
+    "description": "output texture atlas size (px)"
+   },
+   "tex_max_faces": {
+    "type": [
+     "integer",
+     "null"
+    ],
+    "default": 40000,
+    "description": "the paint stage simplifies to this many faces before UV unwrap"
+   },
+   "steps": {
+    "type": "integer",
+    "minimum": 4,
+    "maximum": 50,
+    "default": 15,
+    "description": "denoising steps of the generator"
+   },
+   "render_size": {
+    "enum": [
+     1024,
+     2048
+    ],
+    "default": 2048,
+    "description": "render resolution of the views baked into the atlas (1024 = less VRAM in the bake)"
+   },
+   "bake_supersample": {
+    "type": "boolean",
+    "default": true,
+    "description": "bake at 2x texture_size, then downsample"
+   },
+   "super_resolution": {
+    "type": "boolean",
+    "default": true,
+    "description": "RealESRGAN x4 of each view before baking"
+   }
+  }
+ },
+ "inputs": {
+  "mesh": {
+   "kind": "mesh",
+   "required": true
+  },
+  "image": {
+   "kind": "image",
+   "required": true
+  }
+ },
+ "steps": [
+  {
+   "name": "texture",
+   "engine": "hunyuan3d21",
+   "op": "texture",
+   "inputs": {
+    "mesh": "input:mesh",
+    "image": "input:image"
+   },
+   "params": {
+    "views": "{{views}}",
+    "view_resolution": "{{view_resolution}}",
+    "texture_size": "{{texture_size}}",
+    "max_faces": "{{tex_max_faces}}",
+    "steps": "{{steps}}",
+    "seed": "{{seed}}",
+    "render_size": "{{render_size}}",
+    "bake_supersample": "{{bake_supersample}}",
+    "super_resolution": "{{super_resolution}}"
+   }
+  },
+  {
+   "name": "validate",
+   "engine": "geometry",
+   "op": "validate",
+   "inputs": {
+    "mesh": "step:texture/mesh"
+   },
+   "params": {
+    "profile": "generic"
+   },
+   "continue_on_error": true
+  },
+  {
+   "name": "preview",
+   "engine": "blender",
+   "op": "render_previews",
+   "inputs": {
+    "mesh": "step:texture/mesh"
+   },
+   "params": {
+    "shading": "textured"
+   },
+   "continue_on_error": true
+  }
+ ],
+ "finals": [
+  "texture/mesh",
+  "texture/albedo",
+  "texture/metallic_roughness",
+  "preview/contact"
+ ]
+}

@@ -1,0 +1,57 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": true,
+  "properties": {
+    "format": {
+      "enum": [
+        "ply",
+        "glb",
+        "stl",
+        "obj",
+        "3mf"
+      ],
+      "description": "Output mesh format (default glb when UVs exist, else ply)."
+    },
+    "name": {
+      "type": "string"
+    },
+    "width_mm": {
+      "type": "number",
+      "exclusiveMinimum": 0,
+      "default": 100
+    },
+    "relief_mm": {
+      "type": "number",
+      "minimum": 0,
+      "default": 5
+    },
+    "base_mm": {
+      "type": "number",
+      "exclusiveMinimum": 0,
+      "default": 2
+    },
+    "invert": {
+      "type": "boolean"
+    },
+    "blur": {
+      "type": "number",
+      "minimum": 0
+    },
+    "gamma": {
+      "type": "number",
+      "exclusiveMinimum": 0
+    },
+    "max_res": {
+      "type": "integer",
+      "minimum": 2,
+      "default": 512
+    },
+    "min_h": {
+      "type": "number"
+    },
+    "max_h": {
+      "type": "number"
+    }
+  }
+}

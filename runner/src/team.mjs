@@ -38,6 +38,7 @@ import {
   listShape, getShape, deleteShape, shareShape, revokeShape,
 } from './library-save.mjs';
 import { IMAGE_DESCRIPTION, imageShape, RUN_DESCRIPTION, runShape, STATUS_DESCRIPTION } from './comfy.mjs';
+import { DESCRIPTIONS as HARNESS_DESCRIPTIONS, shapes as harnessShapes } from './harness.mjs';
 
 export const TEAM_DEFAULTS = Object.freeze({
   maxDepth: 2,
@@ -224,6 +225,7 @@ export function managerPrompt(n, o) {
     o.saveToLibrary ? 'To keep a file for Devon (drawing, CAD, image, PDF, document), save it with mcp__casa__save_to_library and give him the link it returns.' : '',
     o.libraryOps ? 'To look at or remove what is kept: mcp__casa__library_list, library_get (download_to reads a file on this machine) and library_delete (exact id; only what Devon asked to remove).' : '',
     o.generateImage ? 'mcp__casa__generate_image makes an image (FLUX on the Home PC, engraving style by default) and saves it in the Library; comfy_run runs any ComfyUI workflow (inpainting, reference images).' : '',
+    o.harnessOps ? 'mcp__casa__harness_* (capabilities, run, script, job, file, cancel, save, assets) drive the image & 3D harness on the Home PC: workflows, engine steps and your own scripts; finals go to the Library and previews can be copied here to look at.' : '',
     sub ? '"[team]" messages come from casa, not Devon.' : '"[team]" messages come from casa, "[From the … manager" ones from another manager (answer with message_project); not Devon.',
     sub ? '' : 'Devon reads on a phone: keep replies short.',
   ].filter(Boolean).join(' ');
@@ -243,6 +245,7 @@ export function workerPrompt(n, o) {
     o.saveToLibrary ? 'To keep a file in Devon\'s Library (casa Lab -> Library), use mcp__casa__save_to_library; put the link it returns in your report.' : '',
     o.libraryOps ? 'mcp__casa__library_list / library_get / library_delete view and remove Library items (delete only what your task names).' : '',
     o.generateImage ? 'mcp__casa__generate_image makes an image (FLUX on the Home PC, engraving style by default) and saves it in the Library; comfy_run runs any ComfyUI workflow (inpainting, reference images).' : '',
+    o.harnessOps ? 'mcp__casa__harness_* (capabilities, run, script, job, file, cancel, save, assets) drive the image & 3D harness on the Home PC: workflows, engine steps and your own scripts; finals go to the Library and previews can be copied here to look at.' : '',
     o.machine ? `Machine: ${o.machine}.` : '',
   ].filter(Boolean).join(' ');
 }
@@ -270,6 +273,7 @@ export class Team {
    * @param {{list,get,delete,share,revoke: (node, args, signal) => Promise<{text:string}>}} [o.libraryOps]   library_list/get/delete/share/revoke_share; absent = none of them
    * @param {(node, args, signal) => Promise<{text:string}>} [o.generateImage]   generate_image (src/comfy.mjs); absent = no such tool
    * @param {{run, status: (node, args, signal) => Promise<{text:string}>}} [o.imageOps]   comfy_run / comfy_status (src/comfy.mjs); absent = neither
+   * @param {Record<string, (node, args, signal) => Promise<{text:string}>>} [o.harnessOps]   harness_* tools by name (src/harness.mjs); absent = none
    */
   constructor(o) {
     this.o = o;
@@ -440,6 +444,7 @@ export class Team {
     if (this.o.libraryOps) tools.push(...this.libraryOpTools(n));
     if (this.o.generateImage) tools.push(this.imageTool(n));
     if (this.o.imageOps) tools.push(...this.imageOpTools(n));
+    if (this.o.harnessOps) tools.push(...this.harnessTools(n));
     return {
       tools,
       allowedTools: tools.map((t) => `mcp__casa__${t.name}`),
@@ -1301,6 +1306,19 @@ export class Team {
       } catch (e) { return err(`${failed}: ${String(e?.message ?? e)}`); }
     });
     return [mk('comfy_run', 'run', RUN_DESCRIPTION, runShape(z), 'Workflow not run'), mk('comfy_status', 'status', STATUS_DESCRIPTION, {}, 'No status')];
+  }
+
+  /** harness_* (src/harness.mjs): the image & 3D harness through casa, every manager and worker on any runner. */
+  harnessTools(n) {
+    const { sdk, z } = this.o;
+    const ops = this.o.harnessOps;
+    const sh = harnessShapes(z);
+    return Object.keys(HARNESS_DESCRIPTIONS).filter((k) => ops[k]).map((name) => sdk.tool(name, HARNESS_DESCRIPTIONS[name], sh[name], async (args, extra) => {
+      try {
+        const r = await ops[name](n, args ?? {}, extra?.signal);
+        return { content: [{ type: 'text', text: r.text }] };
+      } catch (e) { return err(`${name.replace('harness_', 'harness ')} failed: ${String(e?.message ?? e)}`); }
+    }));
   }
 
   /** library_list / library_get / library_delete / library_share / library_revoke_share (src/library-save.mjs), same channel and auth as save_to_library. */

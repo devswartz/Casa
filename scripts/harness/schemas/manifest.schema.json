@@ -1,0 +1,97 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://casa.local/harness/schemas/manifest.schema.json",
+  "title": "harness.manifest/1 (jobs/<id>/manifest.json)",
+  "type": "object",
+  "required": ["schema", "job_id", "kind", "harness", "host", "parents", "inputs", "steps", "outputs", "created_at"],
+  "additionalProperties": false,
+  "properties": {
+    "schema": {"const": "harness.manifest/1"},
+    "job_id": {"$ref": "common.schema.json#/$defs/job_id"},
+    "kind": {"enum": ["workflow", "steps", "script", "install", "benchmark"]},
+    "workflow": {
+      "type": "object", "required": ["id", "version", "sha256", "params"], "additionalProperties": false,
+      "properties": {"id": {"type": "string"}, "version": {"$ref": "common.schema.json#/$defs/semver"},
+                     "sha256": {"$ref": "common.schema.json#/$defs/sha256"}, "params": {"type": "object"}}
+    },
+    "harness": {
+      "type": "object", "required": ["commit", "dirty", "daemon_version"], "additionalProperties": false,
+      "properties": {"commit": {"type": "string", "pattern": "^[0-9a-f]{7,40}$"}, "dirty": {"type": "boolean"},
+                     "daemon_version": {"$ref": "common.schema.json#/$defs/semver"}}
+    },
+    "host": {
+      "type": "object", "required": ["machine", "os", "gpu", "driver", "cuda_runtime", "vram_total_mb", "ram_gb", "cpu"],
+      "properties": {
+        "machine": {"type": "string"}, "os": {"type": "string"}, "gpu": {"type": "string"},
+        "driver": {"type": "string"}, "cuda_runtime": {"type": "string"},
+        "vram_total_mb": {"type": "integer", "minimum": 0}, "ram_gb": {"type": "number", "minimum": 0}, "cpu": {"type": "string"}
+      }
+    },
+    "parents": {"type": "array", "items": {"$ref": "common.schema.json#/$defs/job_id"}},
+    "inputs": {
+      "type": "array",
+      "items": {
+        "type": "object", "required": ["name", "path", "sha256", "bytes"], "additionalProperties": false,
+        "properties": {
+          "name": {"type": "string"}, "path": {"$ref": "common.schema.json#/$defs/relpath"},
+          "sha256": {"$ref": "common.schema.json#/$defs/sha256"}, "bytes": {"type": "integer", "minimum": 0},
+          "origin": {"type": "object", "properties": {"library": {"type": "string"}, "rev": {"type": "integer"},
+                                                      "job": {"type": "string"}, "asset": {"type": "string"}, "upload": {"type": "string"}}}
+        }
+      }
+    },
+    "steps": {"type": "array", "items": {"$ref": "#/$defs/step"}},
+    "outputs": {
+      "type": "array",
+      "items": {
+        "type": "object", "required": ["name", "path", "sha256", "kind", "final"], "additionalProperties": false,
+        "properties": {
+          "name": {"type": "string"}, "path": {"$ref": "common.schema.json#/$defs/relpath"},
+          "sha256": {"$ref": "common.schema.json#/$defs/sha256"}, "kind": {"$ref": "common.schema.json#/$defs/kind"},
+          "final": {"type": "boolean"}, "validated": {"type": "boolean"},
+          "library": {"oneOf": [{"type": "null"},
+                                {"type": "object", "properties": {"item_id": {"type": "string"}, "rev": {"type": "integer"}, "error": {"type": "string"}}}]}
+        }
+      }
+    },
+    "created_at": {"$ref": "common.schema.json#/$defs/timestamp"},
+    "finished_at": {"oneOf": [{"type": "null"}, {"$ref": "common.schema.json#/$defs/timestamp"}]}
+  },
+  "$defs": {
+    "step": {
+      "type": "object",
+      "required": ["n", "name", "engine", "engine_version", "op", "params", "lock_class", "models", "inputs", "outputs", "exit_code", "attempt"],
+      "additionalProperties": false,
+      "properties": {
+        "n": {"type": "integer", "minimum": 1}, "name": {"type": "string"},
+        "engine": {"$ref": "common.schema.json#/$defs/engine_id"},
+        "engine_version": {"type": "string"}, "engine_commit": {"type": ["string", "null"]},
+        "env_lock_sha256": {"oneOf": [{"type": "null"}, {"$ref": "common.schema.json#/$defs/sha256"}]},
+        "packages": {"type": "object", "additionalProperties": {"type": "string"}},
+        "op": {"$ref": "common.schema.json#/$defs/op_name"}, "params": {"type": "object"},
+        "seed": {"type": ["integer", "null"]},
+        "deterministic": {"type": "boolean"},
+        "lock_class": {"$ref": "common.schema.json#/$defs/lock_class"},
+        "models": {"type": "array", "items": {
+          "type": "object", "required": ["id", "file", "sha256", "bytes"], "additionalProperties": false,
+          "properties": {"id": {"type": "string"}, "file": {"type": "string"},
+                         "sha256": {"$ref": "common.schema.json#/$defs/sha256"}, "bytes": {"type": "integer", "minimum": 0}}}},
+        "inputs": {"type": "array", "items": {
+          "type": "object", "required": ["name", "ref", "sha256"], "additionalProperties": false,
+          "properties": {"name": {"type": "string"}, "ref": {"type": "string"}, "sha256": {"$ref": "common.schema.json#/$defs/sha256"}}}},
+        "outputs": {"type": "array", "items": {
+          "type": "object", "required": ["name", "path", "kind", "sha256", "bytes"], "additionalProperties": false,
+          "properties": {"name": {"type": "string"}, "path": {"$ref": "common.schema.json#/$defs/relpath"},
+                         "kind": {"$ref": "common.schema.json#/$defs/kind"},
+                         "sha256": {"$ref": "common.schema.json#/$defs/sha256"}, "bytes": {"type": "integer", "minimum": 0}}}},
+        "timings_s": {"type": "object", "additionalProperties": {"type": "number", "minimum": 0}},
+        "vram_mb": {"type": "object", "properties": {"device_peak": {"type": "integer"}, "baseline": {"type": "integer"},
+                                                      "torch_peak_alloc": {"type": "integer"}}},
+        "ram_peak_mb": {"type": ["integer", "null"], "minimum": 0},
+        "exit_code": {"type": "integer"}, "attempt": {"type": "integer", "minimum": 1},
+        "script_sha256": {"oneOf": [{"type": "null"}, {"$ref": "common.schema.json#/$defs/sha256"}]},
+        "graph": {"description": "ComfyUI steps: path of the submitted API graph.", "type": "string"}
+      }
+    }
+  }
+}

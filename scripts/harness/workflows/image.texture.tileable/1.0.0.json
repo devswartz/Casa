@@ -1,0 +1,104 @@
+{
+  "schema": "harness.workflow/1",
+  "id": "image.texture.tileable",
+  "version": "1.0.0",
+  "summary": "Seamless tileable texture with SDXL (circular padding) plus derived PBR maps: albedo, 16-bit height, normal (wrapping), roughness, AO, a 2x2 tiling preview and a half-offset seam check. Derived maps are image-processing approximations, not physical measurements",
+  "params_schema": {
+    "type": "object",
+    "properties": {
+      "prompt": {
+        "description": "e.g. 'seamless mossy cobblestone texture, top-down, even lighting'",
+        "type": "string"
+      },
+      "negative": {
+        "description": "",
+        "type": "string",
+        "default": "blurry, low quality, text, watermark, perspective, shadows"
+      },
+      "ckpt": {
+        "description": "",
+        "enum": [
+          "sd_xl_base_1.0.safetensors",
+          "RealVisXL_V5.0_fp16.safetensors"
+        ],
+        "default": "sd_xl_base_1.0.safetensors"
+      },
+      "size": {
+        "description": "",
+        "type": "integer",
+        "default": 1024
+      },
+      "steps": {
+        "description": "",
+        "type": "integer",
+        "default": 30
+      },
+      "cfg": {
+        "description": "",
+        "type": "number",
+        "default": 6.5
+      },
+      "convention": {
+        "description": "",
+        "enum": [
+          "opengl",
+          "directx"
+        ],
+        "default": "opengl"
+      },
+      "normal_strength": {
+        "description": "",
+        "type": "number",
+        "default": 3.0
+      },
+      "height_black": {
+        "description": "",
+        "type": "number",
+        "default": 0.05
+      },
+      "height_white": {
+        "description": "",
+        "type": "number",
+        "default": 0.95
+      },
+      "seed": {
+        "description": "random when omitted",
+        "type": "integer"
+      }
+    },
+    "required": [
+      "prompt"
+    ]
+  },
+  "inputs": {},
+  "steps": [
+    {
+      "name": "tex",
+      "engine": "comfyui",
+      "op": "template",
+      "params": {
+        "template": "image.texture.tileable",
+        "prompt": "{{prompt}}",
+        "negative": "{{negative}}",
+        "ckpt": "{{ckpt}}",
+        "size": "{{size}}",
+        "steps": "{{steps}}",
+        "cfg": "{{cfg}}",
+        "convention": "{{convention}}",
+        "normal_strength": "{{normal_strength}}",
+        "height_black": "{{height_black}}",
+        "height_white": "{{height_white}}",
+        "seed": "{{seed}}"
+      },
+      "timeout_s": 900
+    }
+  ],
+  "finals": [
+    "tex/albedo",
+    "tex/height16",
+    "tex/normal",
+    "tex/roughness",
+    "tex/ao",
+    "tex/tiled_2x2"
+  ]
+}

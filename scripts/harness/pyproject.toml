@@ -1,0 +1,16 @@
+[project]
+name = "harnessd"
+version = "1.0.0"
+description = "casa image & 3D harness daemon (docs/image-3d-harness.md). Stdlib only at runtime."
+requires-python = ">=3.12,<3.13"
+dependencies = []
+
+[dependency-groups]
+dev = ["pytest>=8", "jsonschema>=4.18"]
+
+[tool.uv]
+package = false
+default-groups = ["dev"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

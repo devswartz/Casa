@@ -1,0 +1,16 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "method": {"enum": ["auto", "quadriflow", "instant_meshes", "decimate"], "default": "auto", "description": "auto = Instant Meshes when its binary is installed, else QuadriFlow; decimate = collapse decimation to the budget (keeps UVs, triangles, no shrinkwrap)"},
+    "target_faces": {"type": "integer", "minimum": 8, "maximum": 2000000, "default": 5000},
+    "target_tris": {"type": "integer", "minimum": 0, "maximum": 4000000, "default": 0, "description": "triangle budget; > 0 overrides target_faces (quad methods aim for target_tris/2 quads)"},
+    "preserve_sharp": {"type": "boolean", "default": false},
+    "preserve_boundary": {"type": "boolean", "default": false},
+    "smooth_normals": {"type": "boolean", "default": true},
+    "shrinkwrap": {"type": "boolean", "default": true},
+    "triangulate": {"type": "boolean", "default": false},
+    "instant_meshes_path": {"type": "string", "default": ""},
+    "blend": {"type": "boolean", "default": false}
+  }
+}

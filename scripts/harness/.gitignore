@@ -1,0 +1,12 @@
+# local dev env and caches (nothing binary enters git)
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+# local outputs of dev runs
+/outputs/
+/work/
+*.part
+# ...but cad.part is a workflow id, not a temp file
+!/workflows/cad.part/

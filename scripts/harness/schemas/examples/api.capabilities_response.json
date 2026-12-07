@@ -1,0 +1,121 @@
+{
+  "schema": "harness.capabilities/1",
+  "generated_at": "2026-12-06T14:32:10Z",
+  "harness_commit": "37b79fe1234567890abcdef1234567890abcdef1",
+  "api": 1,
+  "gpu": {
+    "name": "NVIDIA RTX A2000 12GB",
+    "vram_total_mb": 12282,
+    "vram_free_mb": 11240,
+    "baseline_mb": 780,
+    "util_pct": 3,
+    "lock": {
+      "holder": null,
+      "since": null,
+      "queue": 0
+    },
+    "devon_busy": false,
+    "comfyui": {
+      "up": true,
+      "loaded_models": []
+    }
+  },
+  "disk": {
+    "free_gb": 612,
+    "harness_gb": 188,
+    "floor_gb": 60,
+    "cap_gb": 400
+  },
+  "engines": [
+    {
+      "id": "hunyuan3d21",
+      "version": "2.1.0",
+      "installed": true,
+      "healthy": true,
+      "health_error": null,
+      "gpu": true,
+      "ops": {
+        "shape": {
+          "vram_mb": {
+            "typical": 10000,
+            "peak": 11000
+          },
+          "est_s": {
+            "cold": 140,
+            "warm": 95,
+            "basis": "benchmark 2026-12-10, 5 runs"
+          },
+          "params_schema": {
+            "type": "object"
+          }
+        }
+      },
+      "limits": [
+        "single object, centred, clean background works best"
+      ],
+      "licence": "tencent-hunyuan3d-2.1-community"
+    }
+  ],
+  "models": [
+    {
+      "id": "flux2.klein.4b",
+      "engine": "comfyui",
+      "files": [
+        {
+          "path": "C:\\harness\\models\\comfy\\diffusion_models\\flux-2-klein-4b.safetensors",
+          "bytes": 7800000000
+        }
+      ],
+      "installed": true,
+      "gated": false,
+      "licence": "apache-2.0",
+      "commercial": "yes (to verify)",
+      "vram_mb": 8500,
+      "notes": "text-to-image + reference edit"
+    }
+  ],
+  "workflows": [
+    {
+      "id": "print.prepare",
+      "version": "1.2.0",
+      "summary": "Repair, scale, validate, export STL + 3MF, preview",
+      "params_schema": {
+        "type": "object"
+      },
+      "engines": [
+        "geometry",
+        "blender"
+      ],
+      "est_s": {
+        "typical": 40
+      },
+      "available": true,
+      "missing": []
+    }
+  ],
+  "assets": {
+    "count": 42,
+    "kinds": {
+      "hdri": 4,
+      "mesh": 30,
+      "material": 8
+    }
+  },
+  "limits": {
+    "max_upload_bytes": 2147483648,
+    "chunk_bytes": 8388608,
+    "max_steps": 64,
+    "max_queue": 32,
+    "step_timeout_max_s": 7200,
+    "job_timeout_max_s": 21600,
+    "cpu_slots": 2,
+    "gpu_slots": 1,
+    "cpu_threads": 8,
+    "mem_cap_mb": {
+      "gpu": 20480,
+      "cpu": 8192
+    }
+  },
+  "online": true,
+  "machine": "homepc"
+}

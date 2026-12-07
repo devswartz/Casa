@@ -1,0 +1,84 @@
+{
+ "schema": "harness.engine/1",
+ "id": "candidates/triposg",
+ "title": "TripoSG (candidate: image -> shape, MIT)",
+ "version": "1.0.0",
+ "source": {
+  "repo": "https://github.com/VAST-AI-Research/TripoSG",
+  "commit": "fc5c40990181e2a756c4e0b1c2f4d6b5202faf8c"
+ },
+ "runtime": {
+  "kind": "venv",
+  "python": "3.12",
+  "lock": "uv.lock",
+  "path": "C:\\harness\\engines\\candidates\\triposg\\venv"
+ },
+ "entry": {
+  "argv": [
+   "{python}",
+   "-I",
+   "{repo}\\scripts\\harness\\engines\\candidates\\triposg\\adapter.py",
+   "{request}"
+  ]
+ },
+ "ops": {
+  "shape": {
+   "gpu": true,
+   "vram_mb": {
+    "typical": 9300,
+    "peak": 10000
+   },
+   "timeout_s": 1200,
+   "low_vram": {
+    "params": {
+     "offload": "model",
+     "octree_depth": 8
+    }
+   },
+   "inputs": {
+    "image": "image"
+   },
+   "outputs": {
+    "mesh": "mesh/glb",
+    "image": "image/png"
+   },
+   "params_schema": "ops/shape.schema.json"
+  },
+  "health": {
+   "gpu": true,
+   "vram_mb": {
+    "typical": 300,
+    "peak": 500
+   },
+   "timeout_s": 180,
+   "inputs": {},
+   "outputs": {
+    "health": "json"
+   }
+  },
+  "script": {
+   "gpu": true,
+   "vram_mb": {
+    "typical": 8000,
+    "peak": 9500
+   },
+   "timeout_s": 1800,
+   "inputs": {},
+   "outputs": {}
+  }
+ },
+ "models": [
+  "triposg.model",
+  "rembg.birefnet_general"
+ ],
+ "licence": "mit",
+ "limits": [
+  "shape only (no texture); pair with hunyuan3d21 texture",
+  "diso (CUDA DMC) replaced by scikit-image marching cubes (no compiler on homepc)",
+  "candidate (\u00a72.5): adopted only on measured wins"
+ ],
+ "health": {
+  "op": "health",
+  "timeout_s": 180
+ }
+}

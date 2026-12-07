@@ -1,0 +1,141 @@
+{
+  "schema": "harness.workflow/1",
+  "id": "image.controlnet.sdxl",
+  "version": "1.0.0",
+  "summary": "SDXL + ControlNet-Union (promax): make the control hint from the input image (depth / canny / lineart / normal, or none = the input already is the hint) then generate. Hint is kept as an output.",
+  "params_schema": {
+    "type": "object",
+    "properties": {
+      "prompt": {
+        "description": "",
+        "type": "string"
+      },
+      "negative": {
+        "description": "",
+        "type": "string",
+        "default": "blurry, low quality, deformed, watermark, text"
+      },
+      "hint": {
+        "description": "preprocessor applied to the input image",
+        "enum": [
+          "depth",
+          "canny",
+          "lineart",
+          "normal",
+          "none"
+        ],
+        "default": "depth"
+      },
+      "cn_type": {
+        "description": "ControlNet-Union control type; match it to the hint",
+        "enum": [
+          "auto",
+          "openpose",
+          "depth",
+          "hed/pidi/scribble/ted",
+          "canny/lineart/anime_lineart/mlsd",
+          "normal",
+          "segment",
+          "tile",
+          "repaint"
+        ],
+        "default": "depth"
+      },
+      "ckpt": {
+        "description": "",
+        "enum": [
+          "sd_xl_base_1.0.safetensors",
+          "RealVisXL_V5.0_fp16.safetensors"
+        ],
+        "default": "sd_xl_base_1.0.safetensors"
+      },
+      "strength": {
+        "description": "",
+        "type": "number",
+        "default": 0.8
+      },
+      "end_percent": {
+        "description": "",
+        "type": "number",
+        "default": 0.9
+      },
+      "width": {
+        "description": "",
+        "type": "integer",
+        "default": 1024
+      },
+      "height": {
+        "description": "",
+        "type": "integer",
+        "default": 1024
+      },
+      "steps": {
+        "description": "",
+        "type": "integer",
+        "default": 30
+      },
+      "cfg": {
+        "description": "",
+        "type": "number",
+        "default": 6.5
+      },
+      "seed": {
+        "description": "random when omitted",
+        "type": "integer"
+      }
+    },
+    "required": [
+      "prompt"
+    ]
+  },
+  "inputs": {
+    "image": {
+      "kind": "image",
+      "required": true
+    }
+  },
+  "steps": [
+    {
+      "name": "hint",
+      "engine": "comfyui",
+      "op": "template",
+      "params": {
+        "template": "image.controlnet.sdxl",
+        "graph_name": "graph.hint_{{hint}}.json",
+        "hint_resolution": 1024,
+        "depth_ckpt": "depth_anything_v2_vits.pth"
+      },
+      "timeout_s": 600,
+      "inputs": {
+        "image": "input:image"
+      }
+    },
+    {
+      "name": "gen",
+      "engine": "comfyui",
+      "op": "template",
+      "params": {
+        "template": "image.controlnet.sdxl",
+        "prompt": "{{prompt}}",
+        "negative": "{{negative}}",
+        "ckpt": "{{ckpt}}",
+        "cn_type": "{{cn_type}}",
+        "strength": "{{strength}}",
+        "end_percent": "{{end_percent}}",
+        "width": "{{width}}",
+        "height": "{{height}}",
+        "steps": "{{steps}}",
+        "cfg": "{{cfg}}",
+        "seed": "{{seed}}"
+      },
+      "timeout_s": 900,
+      "inputs": {
+        "hint": "step:hint/hint"
+      }
+    }
+  ],
+  "finals": [
+    "gen/image",
+    "hint/hint"
+  ]
+}
