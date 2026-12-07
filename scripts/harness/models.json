@@ -117,6 +117,42 @@
       "notes": "FLUX.2 VAE as shipped in the Klein 4B Comfy repo (card: Apache-2.0)."
     },
     {
+      "id": "flux1.dev.fp8",
+      "engine": "comfyui",
+      "files": [
+        {
+          "file": "comfy/checkpoints/flux1-dev-fp8.safetensors",
+          "url": "https://huggingface.co/Comfy-Org/Flux-1-Dev/resolve/main/flux1-dev-fp8.safetensors",
+          "sha256": "8e91b68084b53a7fc44ed2a3756d821e355ac1a7b6fe29be760c1db532f3d88a",
+          "size": 17246524772
+        }
+      ],
+      "licence": "flux-1-dev-non-commercial",
+      "gated": true,
+      "commercial": "no (personal/non-commercial; outputs may be used commercially per the licence, the model may not)",
+      "vram_mb": 11200,
+      "licence_url": "https://huggingface.co/black-forest-labs/FLUX.1-dev/blob/main/LICENSE.md",
+      "notes": "FLUX.1 [dev] fp8 all-in-one (UNet + CLIP-L + T5-XXL fp8 + VAE), Comfy-Org's fp8 of the gated black-forest-labs weights; licence is the FLUX.1 [dev] Non-Commercial licence. Installed 2026-12-06 with Devon's HF read token (C:\\harness\\secrets\\hf_token; licence accepted on the BFL pages). CheckpointLoaderSimple + FluxGuidance 3.5, KSampler cfg 1 euler/simple. 512x512 20 steps: 81 s incl. load, peak 11.1 GB."
+    },
+    {
+      "id": "flux1.fill.dev",
+      "engine": "comfyui",
+      "files": [
+        {
+          "file": "comfy/diffusion_models/flux1-fill-dev.safetensors",
+          "url": "https://huggingface.co/black-forest-labs/FLUX.1-Fill-dev/resolve/main/flux1-fill-dev.safetensors",
+          "sha256": "03e289f530df51d014f48e675a9ffa2141bc003259bf5f25d75b957e920a41ca",
+          "size": 23804922408
+        }
+      ],
+      "licence": "flux-1-dev-non-commercial",
+      "gated": true,
+      "commercial": "no (personal/non-commercial)",
+      "vram_mb": 11500,
+      "licence_url": "https://huggingface.co/black-forest-labs/FLUX.1-Fill-dev/blob/main/LICENSE.md",
+      "notes": "Official bf16 (no reputable fp8 single file). UNETLoader weight_dtype fp8_e4m3fn + DualCLIPLoader (clip_l, t5xxl_fp8_e4m3fn, flux) + VAELoader ae + InpaintModelConditioning; guidance 30. Installed 2026-12-06."
+    },
+    {
       "id": "flux2.klein.9b",
       "engine": "comfyui",
       "files": [
