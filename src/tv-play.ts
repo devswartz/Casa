@@ -16,7 +16,12 @@
  *              "tvbox", SupportsRemoteControl) up to ~30 s.
  *  4. PLAY     POST /Sessions/{id}/Playing?playCommand=PlayNow&itemIds=…
  *              &startPositionTicks=… (the rest of the season queued after an
- *              episode).
+ *              episode). A SERIES plays the person's own next episode: the
+ *              one they are partway through, else their next up.
+ *  5. CHECK    poll the TV's session until it reports the item playing (up to
+ *              ~45 s: a sleeping media drive takes a while). Jellyfin answers
+ *              PlayNow 204 even when the TV then can't play the file, so this
+ *              is the only proof; no proof is a failure that says so.
  *
  * It is an async JOB (~25 s): the phone POSTs, gets a job id, and polls; the
  * job carries on if the phone sleeps. Every failure ends the job with a code
@@ -50,6 +55,8 @@ export interface TvConfig {
   haInput: string;
   inputDelayMs: number;
   sessionTimeoutMs: number;
+  /** How long the TV may take to report the item playing after PlayNow. */
+  startTimeoutMs: number;
   pollMs: number;
 }
 
@@ -69,6 +76,7 @@ export function tvConfigFromEnv(e: NodeJS.ProcessEnv = process.env): TvConfig {
     haInput: (e.CASA_TV_HA_INPUT ?? '').trim() || 'HDMI 2',
     inputDelayMs: num(e.CASA_TV_INPUT_DELAY_MS, 8_000),
     sessionTimeoutMs: num(e.CASA_TV_SESSION_TIMEOUT_MS, 30_000),
+    startTimeoutMs: num(e.CASA_TV_START_TIMEOUT_MS, 45_000),
     pollMs: num(e.CASA_TV_POLL_MS, 1_500),
   };
 }
@@ -82,7 +90,8 @@ export const MAX_QUEUE = 50;
 export type TvStep = 'preparing' | 'tv_on' | 'starting_jellyfin' | 'sending' | 'playing' | 'failed';
 export type TvErrorCode =
   | 'not_configured' | 'endpoint_missing' | 'launcher_unreachable' | 'launcher_refused' | 'launcher_error'
-  | 'busy' | 'tv_on_failed' | 'tv_input_failed' | 'no_session' | 'jellyfin_error' | 'no_media_user' | 'not_found';
+  | 'busy' | 'tv_on_failed' | 'tv_input_failed' | 'no_session' | 'jellyfin_error' | 'no_media_user' | 'not_found'
+  | 'nothing_to_play' | 'play_refused' | 'not_started';
 
 export interface TvJob {
   id: string;
@@ -257,9 +266,14 @@ export class TvPlay {
   private async run(job: TvJob, fromStart: boolean): Promise<void> {
     try {
       // What to play, as THIS person: their resume point, their season.
-      const item = await this.media.itemDetail(job.user, job.item_id);
+      let item = await this.media.itemDetail(job.user, job.item_id);
+      if (item.type === 'Series') {
+        const next = await this.media.seriesNext(job.user, item.id);
+        if (!next) throw new TvError('nothing_to_play', `You've watched every episode of ${item.name}. Pick an episode to watch again.`);
+        item = await this.media.itemDetail(job.user, next.id);
+      }
       if (item.type !== 'Movie' && item.type !== 'Episode' && item.type !== 'Video') {
-        throw new TvError('not_found', `${item.name} is not something the TV can play directly (a ${item.type}); pick a movie or an episode.`);
+        throw new TvError('not_found', `${item.name} isn't something the TV can play (it's a ${item.type}); pick a movie, a show or an episode.`);
       }
       job.item_name = item.type === 'Episode' && item.series_name ? `${item.series_name} · ${item.name}` : item.name;
       let ids = [item.id];
@@ -288,8 +302,19 @@ export class TvPlay {
         this.observe(session);
         await this.flushWatch().catch((e) => console.warn(`casa: tv resume write failed: ${(e as Error).message}`));
       }
-      await this.media.sessionPlay(session.Id, ids, ticks);
+      try {
+        await this.media.sessionPlay(session.Id, ids, ticks);
+      } catch (e) {
+        if (e instanceof MediaError && e.code === 'upstream_error') {
+          throw new TvError('play_refused', `Jellyfin wouldn't send it to the TV (${e.reason}).`);
+        }
+        throw e;
+      }
       this.beginWatch(job.user, ids, session);
+
+      // 5. proof: the TV says it is playing one of ours
+      this.set(job, 'sending', 'Waiting for the TV to start playing…');
+      await this.waitForPlaying(new Set(ids));
       job.state = 'done';
       this.set(job, 'playing', `Playing on ${this.cfg.name}`);
     } catch (e) {
@@ -377,6 +402,21 @@ export class TvPlay {
         throw new TvError('no_session', `The TV isn't ready: Jellyfin didn't come up on it within ${Math.round(this.cfg.sessionTimeoutMs / 1000)} s. Open Jellyfin on the TV and try again.`);
       }
       await this.sleep(this.cfg.pollMs);
+    }
+  }
+
+  /** Poll until the TV's session reports one of `ids` playing; throws not_started after startTimeoutMs. */
+  private async waitForPlaying(ids: Set<string>): Promise<void> {
+    if (this.cfg.startTimeoutMs <= 0) return;
+    const until = this.now() + this.cfg.startTimeoutMs;
+    for (;;) {
+      await this.sleep(this.cfg.pollMs);
+      const s = await this.session().catch(() => null); // a Jellyfin blip: look again
+      const np = s?.NowPlayingItem;
+      if (np && ids.has(np.Id)) return;
+      if (this.now() >= until) {
+        throw new TvError('not_started', `The TV didn't start playing it within ${Math.round(this.cfg.startTimeoutMs / 1000)} s. It may not be able to play this file; look at the TV for its message.`);
+      }
     }
   }
 

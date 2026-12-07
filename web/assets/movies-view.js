@@ -68,9 +68,15 @@ const SERVICE = { tv: 'TV', audiobookshelf: 'Audiobookshelf', jellyfin: 'Jellyfi
  * body wins; a body that is not ours (a proxy page, a 500) still gets a reason.
  */
 export function normError(status, body) {
-  if (body && typeof body === 'object' && body.error) {
+  if (body && typeof body === 'object' && body.error && (body.reason || body.service)) {
     return { error: String(body.error), service: body.service || 'casa', status,
       reason: body.reason || `${body.error} (HTTP ${status})` };
+  }
+  // A framework refusal (e.g. Fastify's {error: 'Unsupported Media Type'}) is
+  // casa's own fault, not the TV's or Jellyfin's: say that, and keep the code.
+  if (body && typeof body === 'object' && body.error) {
+    return { error: 'casa_bug', service: 'casa', status,
+      reason: `Casa couldn't handle that request (HTTP ${status}: ${String(body.error).slice(0, 80)}). This is a casa bug, not your TV or Jellyfin.` };
   }
   return { error: 'unexpected', service: 'casa', status,
     reason: `Casa answered HTTP ${status} with something unexpected.` };
@@ -304,15 +310,37 @@ export function itemHtml(d, sel = {}, { tv = false } = {}) {
     </section>`;
 }
 
-export function episodeRow(e) {
+export function episodeRow(e, { tv = false } = {}) {
   const t = e.images?.thumb;
-  return `<button type="button" class="mv-ep" data-ep="${esc(e.id)}">
+  const row = `<button type="button" class="mv-ep" data-ep="${esc(e.id)}">
     <span class="mv-art">${pic(t ? img(t, 320) : '', '', { glyph: 'tv' })}
       <s class="mv-play">${svg('play_arrow')}</s>${progressBar(e)}</span>
     <span class="mv-et"><b>${e.episode != null ? `${e.episode}. ` : ''}${esc(e.name)}</b>
       <small>${esc(dot([runtime(e.runtime_sec), e.played ? 'Watched' : '', resumable(e) ? `Resume ${clock(e.position_sec)}` : '']))}</small>
       ${e.overview ? `<em>${esc(e.overview)}</em>` : ''}</span>
   </button>`;
+  // The TV button sits BESIDE the row's button (a button cannot hold a button).
+  return tv ? `<div class="mv-epw">${row}<button type="button" class="mv-tvchip" data-tv="${esc(e.id)}"
+    aria-label="Play ${esc(epLabel(e))} on TV" title="Play on TV">${svg('tv')}</button></div>` : row;
+}
+
+const epLabel = (e) => dot([e.season != null && e.episode != null ? `S${e.season} · E${e.episode}` : '', e.name]);
+
+/**
+ * A series' "Up next": the episode this person is partway through, else their
+ * next up (GET /series/:id/next). Plays on the phone, or on the TV.
+ */
+export function nextEpisodeHtml(e, { tv = false } = {}) {
+  if (!e) return '';
+  const resume = resumable(e);
+  return `<div class="mv-next">
+    <small>${resume ? 'Continue' : 'Up next'}</small>
+    <b>${esc(epLabel(e))}</b>
+    <div class="mv-acts">
+      <button type="button" class="mv-go" data-ep="${esc(e.id)}">${svg('play_arrow')}${resume ? `Resume ${clock(e.position_sec)}` : 'Play'}</button>
+      ${tv ? tvButton(e.id) : ''}
+    </div>
+  </div>`;
 }
 
 export function seasonsHtml(seasons, cur) {

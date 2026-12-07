@@ -171,3 +171,51 @@ test('Play on TV: body, progress, failure with reason, remote', () => {
   assert.match(playing, /signed in to Jellyfin as devswartz/);
   assert.match(tvSheetHtml({ status: { session: null } }), /Jellyfin isn't open on the TV/);
 });
+
+// ------------------------------------------- Play on TV: 415 and series ---
+import { episodeRow, nextEpisodeHtml } from '../web/assets/movies-view.js';
+import { apiHeaders } from '../web/assets/api-headers.js';
+
+test('apiHeaders: a caller\'s lowercase content-type is not doubled (the Play on TV 415)', () => {
+  const h = apiHeaders('POST', { headers: { 'content-type': 'application/json' }, body: '{}' });
+  assert.equal(h.get('content-type'), 'application/json', 'one value, never "application/json, application/json"');
+  assert.equal(h.get('x-casa'), '1');
+  assert.equal(apiHeaders('POST', { body: '{}' }).get('content-type'), 'application/json', 'JSON by default');
+  assert.equal(apiHeaders('PUT', { headers: { 'Content-Type': 'image/jpeg' }, body: 'x' }).get('content-type'), 'image/jpeg', 'a photo keeps its type');
+  const g = apiHeaders('GET', {});
+  assert.equal(g.get('x-casa'), null);
+  assert.equal(g.get('content-type'), null);
+});
+
+test('callers of api() no longer pass their own JSON content-type', () => {
+  const tab = readFileSync(new URL('../web/assets/movies-tab.js', import.meta.url), 'utf8');
+  assert.doesNotMatch(tab, /'content-type'/i);
+  const app = readFileSync(new URL('../web/assets/app.js', import.meta.url), 'utf8');
+  assert.match(app, /headers: apiHeaders\(method, opts\)/);
+});
+
+test('normError: a framework refusal reads as a casa bug, not a cryptic code', () => {
+  const e = normError(415, { statusCode: 415, code: 'FST_ERR_CTP_INVALID_MEDIA_TYPE', error: 'Unsupported Media Type', message: 'Unsupported Media Type' });
+  assert.equal(e.service, 'casa');
+  assert.equal(e.status, 415);
+  assert.match(e.reason, /^Casa couldn't handle that request \(HTTP 415: Unsupported Media Type\)\. This is a casa bug/);
+  assert.equal(normError(409, { error: 'busy', service: 'tv', reason: 'The TV box is busy.' }).reason, 'The TV box is busy.');
+});
+
+const ep = { id: 'e'.repeat(32), type: 'Episode', name: 'Pilot', season: 1, episode: 1, images: {}, position_sec: null, played: false };
+
+test('episode rows get a Play on TV button beside (never inside) the row, only when the TV is set up', () => {
+  assert.doesNotMatch(episodeRow(ep), /data-tv=/);
+  const h = episodeRow(ep, { tv: true });
+  assert.match(h, /^<div class="mv-epw"><button type="button" class="mv-ep" data-ep="e{32}">[\s\S]*<\/button><button type="button" class="mv-tvchip" data-tv="e{32}"/);
+  assert.match(h, /aria-label="Play S1 · E1 · Pilot on TV"/);
+});
+
+test('Up next: resume or play the person\'s episode, on the phone or the TV', () => {
+  assert.equal(nextEpisodeHtml(null), '');
+  const fresh = nextEpisodeHtml(ep, { tv: true });
+  assert.match(fresh, /Up next[\s\S]*S1 · E1 · Pilot[\s\S]*data-ep="e{32}"[^>]*>[\s\S]*Play<\/button>[\s\S]*data-tv="e{32}"/);
+  const part = nextEpisodeHtml({ ...ep, position_sec: 754, progress_pct: 30 }, { tv: false });
+  assert.match(part, /Continue[\s\S]*Resume 12:34/);
+  assert.doesNotMatch(part, /data-tv=/);
+});

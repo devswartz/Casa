@@ -481,6 +481,13 @@ export class DemoMedia extends Media {
       .slice(0, limit).map((n) => this.shape(user, n));
   }
 
+  /** In-progress episode of the series first, else its next up (base class contract). */
+  override async seriesNext(user: string, seriesId: string): Promise<Item | null> {
+    const want = seriesId.replace(/-/g, '').toLowerCase();
+    const r = (await this.resume(user, 100)).find((i) => i.type === 'Episode' && (i.series_id ?? '').replace(/-/g, '').toLowerCase() === want);
+    return r ?? (await this.nextUp(user, 1, seriesId))[0] ?? null;
+  }
+
   /** Jellyfin's rule: the episode after the last one watched. For one series
    *  (the detail page's "Play next") an in-progress episode counts too. */
   override async nextUp(user: string, limit = 20, seriesId?: string): Promise<Item[]> {

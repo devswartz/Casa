@@ -666,6 +666,19 @@ export class Media {
     return (d.Items ?? []).map((i) => this.item(i));
   }
 
+  /**
+   * What "play this series" means for THIS person: the episode they are partway
+   * through, else their next up (the first episode of a series they never
+   * started). null = nothing left (every episode watched).
+   */
+  async seriesNext(user: string, seriesId: string): Promise<Item | null> {
+    const q = new URLSearchParams({ userId: this.uid(user), parentId: seriesId, limit: '1', mediaTypes: 'Video', fields: LIST_FIELDS, enableUserData: 'true' });
+    const r = await this.jf<{ Items: JfItem[] }>(user, `/UserItems/Resume?${q}`);
+    const inProgress = (r.Items ?? []).find((i) => i.Type === 'Episode');
+    if (inProgress) return this.item(inProgress);
+    return (await this.nextUp(user, 1, seriesId))[0] ?? null;
+  }
+
   async latest(user: string, libraryId?: string, limit = 20): Promise<Item[]> {
     const q = new URLSearchParams({ userId: this.uid(user), limit: String(limit), fields: LIST_FIELDS, enableUserData: 'true', groupItems: 'true' });
     if (libraryId) q.set('parentId', libraryId);

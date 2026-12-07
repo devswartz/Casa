@@ -59,6 +59,7 @@ function house(o = {}) {
   const items = {
     [MOVIE]: { Id: MOVIE, Name: 'Arrival', Type: 'Movie', RunTimeTicks: 6960 * TICKS, UserData: { PlaybackPositionTicks: (o.moviePos ?? 1234) * TICKS } },
     [E(2)]: { Id: E(2), Name: 'Two', Type: 'Episode', SeriesId: SERIES, SeriesName: 'Show', ParentIndexNumber: 1, IndexNumber: 2, RunTimeTicks: 3000 * TICKS, UserData: {} },
+    [SERIES]: { Id: SERIES, Name: 'Show', Type: 'Series', UserData: {} },
     [E(3)]: { Id: E(3), Name: 'Three', Type: 'Episode', SeriesId: SERIES, SeriesName: 'Show', ParentIndexNumber: 1, IndexNumber: 3, RunTimeTicks: 3000 * TICKS, UserData: {} },
   };
   const episodes = [1, 2, 3, 4].map((n) => ({ Id: E(n), Name: `Ep ${n}`, Type: 'Episode', SeriesId: SERIES, ParentIndexNumber: 1, IndexNumber: n }))
@@ -79,6 +80,15 @@ function house(o = {}) {
     let m = u.match(/\/Items\/([0-9a-z]+)\?/);
     if (m && method === 'GET') return items[m[1]] ? json(items[m[1]]) : new Response('', { status: 404 });
     if (/\/Shows\/[0-9a-z]+\/Episodes\?/.test(u)) return json({ Items: episodes });
+    if (/\/UserItems\/Resume\?/.test(u)) return json({ Items: o.seriesResume ? [o.seriesResume] : [] });
+    if (/\/Shows\/NextUp\?/.test(u)) return json({ Items: o.seriesNextUp ? [o.seriesNextUp] : [] });
+    if (/\/Sessions\/[^/]+\/Playing\?/.test(u) && method === 'POST') {
+      if (o.playNow) return o.playNow(u);
+      // The TV client takes the command and (unless told otherwise) starts the first item.
+      const first = new URL(u).searchParams.get('itemIds').split(',')[0];
+      if (o.playStarts !== false && st.session) st.session = { ...st.session, NowPlayingItem: { Id: first }, PlayState: { PositionTicks: 0 } };
+      return new Response(null, { status: 204 });
+    }
     if (/\/Sessions\/[^/]+\/(Playing|Command)/.test(u) && method === 'POST') return new Response(null, { status: 204 });
     if (/\/UserItems\/[0-9a-z]+\/UserData\?/.test(u) && method === 'POST') return json({});
     return new Response('nope', { status: 404 });
@@ -255,6 +265,49 @@ test('an unmapped person is refused before anything is called', () => {
   assert.equal(calls.length, 0);
 });
 
+test('a SERIES plays the person\'s episode in progress, at its resume point, read as them', async () => {
+  const { tv, calls } = house({ seriesResume: { Id: E(3), Name: 'Three', Type: 'Episode', SeriesId: SERIES, ParentIndexNumber: 1, IndexNumber: 3 } });
+  const { job } = tv.start('vida', SERIES);
+  await settle(tv);
+  assert.equal(job.state, 'done', job.message);
+  assert.equal(job.item_name, 'Show · Three');
+  assert.equal(new URL(playCall(calls).url).searchParams.get('itemIds'), [E(3), E(4)].join(','));
+  const resume = calls.find((c) => /\/UserItems\/Resume\?/.test(c.url));
+  assert.equal(new URL(resume.url).searchParams.get('parentId'), SERIES);
+  assert.equal(new URL(resume.url).searchParams.get('userId'), VIDA, 'Vida\'s own place, not the TV account\'s');
+});
+
+test('a SERIES with nothing in progress plays next up; all watched says so', async () => {
+  const a = house({ seriesNextUp: { Id: E(2), Name: 'Two', Type: 'Episode', SeriesId: SERIES, ParentIndexNumber: 1, IndexNumber: 2 } });
+  const j1 = a.tv.start('devon', SERIES).job;
+  await settle(a.tv);
+  assert.equal(j1.state, 'done', j1.message);
+  assert.equal(new URL(playCall(a.calls).url).searchParams.get('itemIds').split(',')[0], E(2));
+  const b = house();
+  const j2 = b.tv.start('devon', SERIES).job;
+  await settle(b.tv);
+  assert.equal(j2.error.code, 'nothing_to_play');
+  assert.match(j2.message, /watched every episode of Show/);
+  assert.equal(playCall(b.calls), undefined);
+});
+
+test('the TV never starts the file: a failed job that says the TV may not play it', async () => {
+  const { tv } = house({ playStarts: false });
+  const { job } = tv.start('devon', MOVIE);
+  await settle(tv);
+  assert.equal(job.state, 'failed');
+  assert.equal(job.error.code, 'not_started');
+  assert.match(job.message, /The TV didn't start playing it within 45 s\. It may not be able to play this file/);
+});
+
+test('Jellyfin refusing PlayNow is said in plain words with its reason', async () => {
+  const { tv } = house({ playNow: () => new Response('Unsupported Media Type', { status: 415 }) });
+  const { job } = tv.start('devon', MOVIE);
+  await settle(tv);
+  assert.equal(job.error.code, 'play_refused');
+  assert.match(job.message, /^Jellyfin wouldn't send it to the TV \(jellyfin answered HTTP 415/);
+});
+
 // --------------------------------------------------- per-person resume ---
 
 test('TV signed in as Devon, Vida plays: her place goes into HER account on stop', async () => {
@@ -374,6 +427,25 @@ test('routes: POST play answers 202 with a job; the job is pollable by its owner
   assert.equal((await a.inject({ url: `/api/v1/movies/tv/jobs/${id}`, headers: { 'x-user': 'devon' } })).statusCode, 404);
   assert.equal(audited[0].user, 'vida');
   assert.equal(audited[0].target, MOVIE);
+});
+
+test('routes: GET /series/:id/next is the person\'s own episode (null when all watched)', async () => {
+  const { a } = await app(house({ seriesNextUp: { Id: E(2), Name: 'Two', Type: 'Episode', SeriesId: SERIES, ParentIndexNumber: 1, IndexNumber: 2 } }));
+  const r = await a.inject({ url: `/api/v1/movies/series/${SERIES}/next`, headers: { 'x-user': 'vida' } });
+  assert.equal(r.statusCode, 200);
+  assert.equal(r.json().item.id, E(2));
+  const { a: b } = await app();
+  assert.equal((await b.inject({ url: `/api/v1/movies/series/${SERIES}/next` })).json().item, null);
+  assert.equal((await b.inject({ url: '/api/v1/movies/series/..%2Fx/next' })).statusCode, 400);
+});
+
+test('routes: a JSON body with a lowercase content-type parses (the 415 was the client doubling it)', async () => {
+  const { a, tv } = await app();
+  const r = await a.inject({ method: 'POST', url: '/api/v1/movies/tv/play', headers: { 'content-type': 'application/json' }, payload: JSON.stringify({ item_id: MOVIE }) });
+  assert.equal(r.statusCode, 202);
+  await settle(tv);
+  const twice = await a.inject({ method: 'POST', url: '/api/v1/movies/tv/play', headers: { 'content-type': 'application/json, application/json' }, payload: JSON.stringify({ item_id: MOVIE }) });
+  assert.equal(twice.statusCode, 415, 'what the old app.js sent: Fastify refuses it before the route');
 });
 
 test('routes: the media gate, guests, bad ids and bad actions are refused before any call', async () => {

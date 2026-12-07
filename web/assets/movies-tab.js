@@ -16,7 +16,7 @@
 import {
   backBar, discoverCard, emptyHtml, episodeRow, errorHtml, gridHtml, itemHtml, kindChips,
   libraryHeadHtml, libraryHomeHtml, loadingHtml, moreHtml, normError, requestBody, requestsHtml,
-  resumable, seasonsHtml, titleHtml, topBar, tvPlayBody, tvSheetHtml,
+  nextEpisodeHtml, resumable, seasonsHtml, titleHtml, topBar, tvPlayBody, tvSheetHtml,
 } from './movies-view.js?v=64';
 import { openPlayer } from './movies-player.js?v=64';
 import { wireArt } from './media-view.js?v=64';
@@ -32,7 +32,7 @@ export function createMoviesTab({ $, api }) {
   const M = {
     lib: { id: null, name: '', sort: 'name', unplayed: false, items: [], total: 0 },
     disc: { kind: 'trending', page: 1, pages: 1, items: [] },
-    item: null, sel: {}, season: null, eps: [],
+    item: null, sel: {}, season: null, eps: [], next: null, tv: false,
     title: null, pick: 'all', busy: false, msg: null, poll: 0,
   };
 
@@ -90,7 +90,7 @@ export function createMoviesTab({ $, api }) {
     paint(at, backBar() + loadingHtml());
     try {
       const [d, tv] = await Promise.all([call(`${P}/items/${encodeURIComponent(id)}`), tvOn()]);
-      M.item = d; M.sel = {}; M.season = null; M.eps = [];
+      M.item = d; M.sel = {}; M.season = null; M.eps = []; M.next = null; M.tv = tv;
       paint(at, backBar() + itemHtml(d, M.sel, { tv }) + (d.type === 'Series' ? '<div id="mv-eps">' + loadingHtml('Loading episodes…') + '</div>' : ''));
       if (d.type === 'Series') await seasons(at, d);
     } catch (e) { paint(at, backBar() + errorHtml(e)); }
@@ -99,10 +99,13 @@ export function createMoviesTab({ $, api }) {
   async function seasons(at, d) {
     const box = () => (at === nav ? document.getElementById('mv-eps') : null);
     try {
-      const [ss, nu] = await Promise.all([call(`${P}/series/${encodeURIComponent(d.id)}/seasons`),
-        call(`${P}/next-up?${q({ series_id: d.id, limit: 1 })}`).catch(() => ({ items: [] }))]);
+      // "next" = this person's episode: partway through, else next up. Its
+      // failure only loses the shortcut; the seasons below still work.
+      const [ss, nx] = await Promise.all([call(`${P}/series/${encodeURIComponent(d.id)}/seasons`),
+        call(`${P}/series/${encodeURIComponent(d.id)}/next`).catch(() => ({ item: null }))]);
       if (!ss.items.length) { if (box()) box().innerHTML = emptyHtml('No seasons in the library yet.'); return; }
-      const nextSeason = nu.items[0]?.season;
+      M.next = nx.item || null;
+      const nextSeason = M.next?.season;
       const first = ss.items.find((s) => s.season === nextSeason) || ss.items.find((s) => !s.played) || ss.items[0];
       M.seasonList = ss.items;
       await episodes(at, first.id);
@@ -112,15 +115,23 @@ export function createMoviesTab({ $, api }) {
   async function episodes(at, seasonId) {
     const box = () => (at === nav ? document.getElementById('mv-eps') : null);
     M.season = seasonId;
-    if (box()) box().innerHTML = seasonsHtml(M.seasonList, seasonId) + loadingHtml('Loading episodes…');
+    const head = () => nextEpisodeHtml(M.next, { tv: M.tv }) + seasonsHtml(M.seasonList, seasonId);
+    if (box()) box().innerHTML = head() + loadingHtml('Loading episodes…');
     try {
       const d = await call(`${P}/series/${encodeURIComponent(M.item.id)}/episodes?${q({ season_id: seasonId })}`);
       M.eps = d.items;
       if (box() && M.season === seasonId) {
-        box().innerHTML = seasonsHtml(M.seasonList, seasonId)
-          + (d.items.length ? `<div class="mv-eps">${d.items.map(episodeRow).join('')}</div>` : emptyHtml('No episodes in this season yet.'));
+        box().innerHTML = head()
+          + (d.items.length ? `<div class="mv-eps">${d.items.map((e) => episodeRow(e, { tv: M.tv })).join('')}</div>` : emptyHtml('No episodes in this season yet.'));
       }
-    } catch (e) { if (box()) box().innerHTML = seasonsHtml(M.seasonList, seasonId) + errorHtml(e); }
+    } catch (e) { if (box()) box().innerHTML = head() + errorHtml(e); }
+  }
+
+  /** After playing: the person's "Up next" and the season's watched marks have moved. */
+  async function refreshSeries(at) {
+    const nx = await call(`${P}/series/${encodeURIComponent(M.item.id)}/next`).catch(() => null);
+    if (nx && at === nav) M.next = nx.item || null;
+    if (M.season) await episodes(at, M.season);
   }
 
   /* ------------------------------------------------------------- discover -- */
@@ -230,7 +241,7 @@ export function createMoviesTab({ $, api }) {
     TV.job = { state: 'running', step: 'preparing', message: 'Getting the TV box ready…', item_name: '' };
     drawSheet();
     try {
-      TV.job = await call(`${P}/tv/play`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(tvPlayBody(id, fromStart)) });
+      TV.job = await call(`${P}/tv/play`, { method: 'POST', body: JSON.stringify(tvPlayBody(id, fromStart)) });
     } catch (e) { TV.job = null; TV.err = e; return drawSheet(); }
     drawSheet();
     pollJob();
@@ -262,7 +273,7 @@ export function createMoviesTab({ $, api }) {
   }
   async function tvPost(path, body) {
     try {
-      await call(`${P}/tv/${path}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body || {}) });
+      await call(`${P}/tv/${path}`, { method: 'POST', body: JSON.stringify(body || {}) });
       return true;
     } catch (e) { TV.err = e; drawSheet(); return false; }
   }
@@ -311,7 +322,7 @@ export function createMoviesTab({ $, api }) {
   function refreshAfterPlay() {
     if (!el() || route.split('/')[0] !== 'movies') return;
     const [, a, b] = route.split('/');
-    if (a === 'item' && b) { const at = ++nav; if (M.item?.type === 'Series') episodes(at, M.season).then(() => {}); else item(at, decodeURIComponent(b)); }
+    if (a === 'item' && b) { const at = ++nav; if (M.item?.type === 'Series') refreshSeries(at); else item(at, decodeURIComponent(b)); }
     else if (!a) go(route);
   }
 
@@ -341,7 +352,7 @@ export function createMoviesTab({ $, api }) {
       }
       const ep = t.closest('[data-ep]');
       if (ep) {
-        const e = M.eps.find((x) => x.id === ep.dataset.ep);
+        const e = M.eps.find((x) => x.id === ep.dataset.ep) || (M.next?.id === ep.dataset.ep ? M.next : null);
         if (e) return playItem(e.id, e.series_name || M.item?.name || '', `S${e.season} · E${e.episode} · ${e.name}`,
           { ...M.sel, start: resumable(e) ? e.position_sec : 0 });
       }

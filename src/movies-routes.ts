@@ -139,6 +139,14 @@ export function registerMoviesRoutes(app: FastifyInstance, deps: MoviesDeps): vo
     return answer(reply, async () => ({ items: await media.seasons(p.user, req.params.id) }));
   });
 
+  // The episode "play" means for this person: partway through, else next up. item null = all watched.
+  app.get<{ Params: { id: string } }>(`${P}/series/:id/next`, async (req, reply) => {
+    const p = gate(req, reply, 'media');
+    if (!p) return;
+    if (!ID.test(req.params.id)) return badId(reply);
+    return answer(reply, async () => ({ item: await media.seriesNext(p.user, req.params.id) }));
+  });
+
   app.get<{ Params: { id: string }; Querystring: { season_id?: string } }>(`${P}/series/:id/episodes`, async (req, reply) => {
     const p = gate(req, reply, 'media');
     if (!p) return;

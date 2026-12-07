@@ -17,6 +17,7 @@ import { appDetailHtml, appsHtml } from './apps-view.js?v=64';
 import { detailHtml } from './thing-view.js?v=64';
 import { clampLevel, createLevelControl, intent, levelFromX, levelOfState, thumbX } from './slider.js?v=64';
 import { createMoviesTab } from './movies-tab.js?v=64';
+import { apiHeaders } from './api-headers.js?v=64';
 import { createBooksTab } from './books-tab.js?v=64';
 import { createBooksPlayer } from './books-player.js?v=64';
 import { SECTION_KEY, pickSection, sectionOf, switcherHtml } from './media-view.js?v=64';
@@ -88,19 +89,7 @@ async function logout() {
 /* ------------------------------------------------------------------- api */
 async function api(path, opts = {}) {
   const method = (opts.method || 'GET').toUpperCase();
-  const r = await fetch(path, {
-    ...opts,
-    credentials: 'same-origin',
-    headers: {
-      ...(opts.headers || {}),
-      // Proves the request came from this app's own code, not from someone
-      // else's page riding the cookie. The server demands it on every
-      // state-changing request; see the preHandler in src/server.ts.
-      ...(method === 'GET' || method === 'HEAD' ? {} : { 'X-Casa': '1' }),
-      // JSON unless the caller named its own type (a photo upload sends image bytes).
-      ...(opts.body && !(opts.headers && opts.headers['Content-Type']) ? { 'Content-Type': 'application/json' } : {}),
-    },
-  });
+  const r = await fetch(path, { ...opts, credentials: 'same-origin', headers: apiHeaders(method, opts) });
   if (r.status === 401) { login(); throw new Error('signed out'); }
   return r;
 }
