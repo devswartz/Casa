@@ -468,12 +468,27 @@ test('together, end to end: both cross in within moments of each other → neith
   bothWatch(r);
   const T0 = Date.now() - 60 * MIN;
   await step2(r, T0, [['devon', MID], ['vida', MID]]);
-  await step2(r, T0 + 5 * MIN, [['devon', HOME], ['vida', MID, T0 + 5 * MIN]]);
-  await step2(r, T0 + 6 * MIN, [['vida', HOME]]);                              // her phone reports a minute later
+  await step2(r, T0 + 5 * MIN, [['devon', HOME], ['vida', HOME, T0 + 5 * MIN - 10_000]]);
   await step2(r, T0 + 9 * MIN, []);
   await step2(r, T0 + 10 * MIN, []);
   assert.deepEqual(titles(r), []);
   assert.equal(r.alerts.counts.together, 2);
+});
+
+test('together, NO WAIT (2026-12-07): when her phone only reports a minute later, his arrival has already gone out', async () => {
+  // Arrivals are announced on the first confident fix inside, with no dwell
+  // to wait for her phone in. At that instant she was far: sent. Her own
+  // arrival a minute later finds him "crossed in" moments before: together.
+  const r = rig('live');
+  bothWatch(r);
+  const T0 = Date.now() - 60 * MIN;
+  await step2(r, T0, [['devon', MID], ['vida', MID]]);
+  await step2(r, T0 + 5 * MIN, [['devon', HOME], ['vida', MID, T0 + 5 * MIN]]);
+  assert.deepEqual(titles(r), [['vida', 'Home sweet home! Devon is at Home 🏠']]);
+  await step2(r, T0 + 6 * MIN, [['vida', HOME]]);
+  await step2(r, T0 + 10 * MIN, []);
+  assert.deepEqual(titles(r), [['vida', 'Home sweet home! Devon is at Home 🏠']]);
+  assert.equal(r.alerts.counts.together, 1);
 });
 
 test('not together: the other is far → the arrival is pushed immediately', async () => {
@@ -503,7 +518,8 @@ test('not together: the other\'s position near the place is stale → pushed (un
   bothWatch(r);
   const T0 = Date.now() - 60 * MIN;
   await step2(r, T0, [['devon', MID], ['vida', MID]]);
-  await step2(r, T0 + 5 * MIN, [['devon', HOME], ['vida', NEAR_HOME]]);        // Vida's last word, 4 min before Devon is confirmed
+  await step2(r, T0 + 1 * MIN, [['vida', NEAR_HOME]]);                        // Vida's last word, 4 min before Devon arrives
+  await step2(r, T0 + 5 * MIN, [['devon', HOME]]);
   await step2(r, T0 + 9 * MIN, []);
   assert.deepEqual(titles(r), [['vida', 'Home sweet home! Devon is at Home 🏠']]);
   assert.equal(r.alerts.counts.together, 0);

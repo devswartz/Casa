@@ -1,5 +1,11 @@
 # Place arrival alerts: where the seconds go (2026-12-06)
 
+> **Superseded for arrivals on 2026-12-07.** The 60 s fast path below was
+> removed. Arrivals now fire on the first confident fix inside, with no dwell
+> (Devon's decision). See `docs/place-alerts.md` "Arrival timing: no wait" and
+> the resolution in `docs/investigations/vida-arrival-latency-2026-12-07.md`.
+> The dwell timer (item 1) still applies to departures.
+
 Measured read-only on CT117 (`/opt/casa/data/casa.db`, `docker logs casa-api`).
 The sample: 58 away→place arrivals in `place_visits`, 2026-11-18 to 2026-12-06,
 for Devon and Vida. Two of them produced real pushes inside the log window.

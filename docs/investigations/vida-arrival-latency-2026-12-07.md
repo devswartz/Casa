@@ -218,3 +218,70 @@ Ordered by value for effort. None of these is implemented here.
 A combination of 1 + 2 would make a typical arrival push land about 1 minute
 after arrival. It costs no meaningful battery, and the false-alert rate
 measured above stays at zero.
+
+## Resolution (2026-12-07): arrivals fire on the crossing
+
+Devon's decision: *"I want the same crossing into home to fire the
+notification, no wait. I don't care about drive-bys."* This is option 4 above
+without its "speed falling" condition. It ships with option 7's parallel send
+but no token pruning. The rule is in `docs/place-alerts.md`, "Arrival timing:
+no wait". In short:
+
+- **What fires an ARRIVE alert.** The first confident evidence of being
+  inside, from whichever source arrives first: a fix (casa:ios or the HA
+  tracker) with accuracy ≤ 25 m whose accuracy circle lies inside the radius,
+  or a collector entry edge carrying such a fix. There is no dwell, no speed
+  test and no fix count.
+- **This arrival would have fired at 21:31:12.2, not 21:34:12.** The entry
+  edge (phone clock 21:31:12.06, fix 96 m ±2.9 m, 4 m inside) reached casa at
+  21:31:12.22 and qualifies on its own. The HA fix that opened the visit
+  qualifies 0.1 s later, and it is deduplicated. The 21:31:04 fix at 159 m did
+  not qualify, because it was outside.
+- **One alert per visit.** The dwell's later confirmation is not re-sent.
+  Jitter at the edge cannot re-alert: the alert re-arms only after the person
+  has been confidently outside (radius + 50 m) for 3 min, or after a leave
+  alert. The 15 min per-(person, place, kind) cooldown is unchanged.
+- **Leaves are unchanged.** The full 180 s dwell still applies. The timeline
+  is unchanged too (`place_visits`, folding, `CASA_LOCATION_MIN_DWELL_SEC`).
+- **The guarantee given up, for arrivals only.** An arrival alert can now
+  fire for a stop the timeline later folds away: a drive-by or a short
+  drop-off. Devon accepts this.
+- **Delivery.** All of a user's devices are now sent to in parallel, which
+  saves about 4–5 s for six devices. Stale tokens were not pruned.
+
+### Replay, 2026-12-03 → 12-07
+
+**Method.**
+- Source: a `.backup` copy of CT117's `casa.db`, opened read-only. The live
+  DB was never written. The copies were deleted afterwards.
+- All `location_points` and `collector_events` for devon, vida and miley were
+  fed in time order into a fresh `People`. Points were fed at their fix time
+  and events at their `received_ms`, with 5 s ticks.
+- Two engines ran side by side: the old one (`main`, 180 s dwell plus the
+  60 s fast path) and the new one.
+- Both ran as a dry run, with every preference on and "arrived together"
+  off. So these are alert-worthy events, not the pushes Devon received.
+
+| | old | new |
+|---|---|---|
+| Arrival alerts | 31 | 32 |
+| Leave alerts | 31 | 31 (identical people, places and times) |
+| Arrivals the new rule misses | — | 0 |
+
+**Matched arrivals (31).**
+- The new rule fires **77–188 s earlier: median 182 s, mean 174 s.**
+- Measured from the event time (the first fix inside, or the edge), new
+  alerts fire after a median of **0.06 s**, max 11.7 s. The 11 s cases are
+  ones whose first fix inside was too coarse or poked out of the radius; the
+  next fix fired.
+- Old alerts came 85–185 s after the event. Only 4 came in under 180 s:
+  85 s, 88 s, 163 s and 168 s.
+- 12 of the 32 new alerts were fired by an entry edge and 20 by a fix.
+- Caveat: casa:ios burst fixes reach casa up to 30 s after their fix time
+  (`drainInterval`). For those, the real-world gain is up to 30 s less than
+  shown. HA fixes and entry edges arrive within about 1 s.
+
+**Extra alerts (1).** Vida, Bend City, 12-06 23:17:17. This is the
+pass-through already named above: moving 2.4–6.6 m/s, and folded out of the
+timeline. It is the accepted drive-by cost. The replay produced **no** jitter
+re-alerts.

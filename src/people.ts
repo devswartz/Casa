@@ -529,6 +529,15 @@ export const COLLAR_HEARTBEAT_SLACK_MS = 2 * 60 * 1000;
 
 /** Collector edge reasons that mean "the phone saw itself leave the place". */
 const EXIT_EDGES = ['exit', 'departure_exit'];
+/**
+ * Collector edge reasons that mean "CLMonitor says the phone entered this
+ * saved place". `arrive` is the honoured entry (it carries no fix; its point
+ * follows through captureCurrent); `ignored_*` are entries the phone's own
+ * burst policy set aside, recorded WITH the fix it judged them by. Only an edge
+ * carrying a fix can vouch for an arrival on its own (place-alerts
+ * `earlyArrival()`).
+ */
+const ENTRY_EDGES = ['arrive', 'ignored_moving', 'ignored_outside'];
 
 /*
  * HELD BY THE DEPARTURE GEOFENCE (2026-12-04 15:32Z, Vida: parked at an
@@ -1537,6 +1546,8 @@ export class People {
    * own subscriber without displacing it, and so `stop()` can drop them all.
    */
   private changed = new Set<(person: string) => void>();
+  /** Who wants to know that a place ENTRY edge was stored. See `onEntryEdge()`. */
+  private entryEdgeListeners = new Set<(person: string) => void>();
   /**
    * Live points are queued while the one-time backfill runs.
    *
@@ -1888,6 +1899,17 @@ export class People {
   onChange(fn: (person: string) => void): () => void {
     this.changed.add(fn);
     return () => { this.changed.delete(fn); };
+  }
+
+  /**
+   * A collector ENTRY edge for a saved place was stored. Place alerts listen,
+   * because the edge can reach casa before any fix inside does (an entry
+   * edge's batch may carry no point at all). A key, never a position, like
+   * `onChange`. A throwing listener never costs the stored row.
+   */
+  onEntryEdge(fn: (person: string) => void): () => void {
+    this.entryEdgeListeners.add(fn);
+    return () => { this.entryEdgeListeners.delete(fn); };
   }
 
   /** Fire the listeners. A throwing listener must NEVER cost a stored point —
@@ -2369,8 +2391,37 @@ export class People {
   }
 
   /**
-   * The fixes behind the OPEN visit, for place-alerts' fast arrival path
-   * (src/place-alerts.ts `fastArrivalOk()`), READ-ONLY.
+   * The newest collector ENTRY edge that carries a fix, for place-alerts'
+   * early arrival (src/place-alerts.ts `earlyArrival()`), READ-ONLY.
+   *
+   * The edge's place, its time (phone clock), the fix's accuracy and how far
+   * INSIDE the place's radius that fix sits (`depth_m`, negative outside), and
+   * whether an exit from that place was reported after it. Null when there is
+   * none, or its place is no longer saved. Never coordinates.
+   */
+  entryEdge(person: string): {
+    place_id: string; place_name: string; ts: number; accuracy: number | null; depth_m: number; exited: boolean;
+  } | null {
+    if (this.backfilling || !this.byKey.has(person)) return null;
+    const r = this.db.prepare(
+      `SELECT ts,place,lat,lon,accuracy FROM collector_events WHERE person=? AND kind='edge'
+         AND reason IN (${ENTRY_EDGES.map(() => '?').join(',')}) AND place IS NOT NULL
+         AND lat IS NOT NULL AND lon IS NOT NULL AND ts<=? ORDER BY ts DESC, id DESC LIMIT 1`,
+    ).get(person, ...ENTRY_EDGES, Date.now() + FUTURE_TOLERANCE_MS) as
+      { ts: number; place: string; lat: number; lon: number; accuracy: number | null } | undefined;
+    if (!r) return null;
+    const place = this.places().find((q) => q.id === r.place);
+    if (!place) return null;
+    return {
+      place_id: place.id, place_name: place.name, ts: r.ts, accuracy: r.accuracy,
+      depth_m: place.radius_m - haversineM(r.lat, r.lon, place.lat, place.lon),
+      exited: this.exitedSince(person, place.id, r.ts),
+    };
+  }
+
+  /**
+   * The fixes behind the OPEN visit, for place-alerts' early arrival
+   * (src/place-alerts.ts `earlyArrival()`), READ-ONLY.
    *
    * Only for a visit at a named place. Per fix: time, reported accuracy and
    * speed, and how far INSIDE the place's radius it sits (`depth_m`, negative
@@ -3951,17 +4002,26 @@ export class People {
           lat, lon, radius, place, motion, motion_access, age_sec, unknown_keys)
        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
     );
+    let entry = false;
     const run = this.db.transaction((): number => {
       let n = 0;
       for (const e of events) {
-        n += ins.run(person, device, e.id, Math.round(e.ts_ms), receivedMs, e.kind, e.reason,
+        const added = ins.run(person, device, e.id, Math.round(e.ts_ms), receivedMs, e.kind, e.reason,
           e.burst, e.speed, e.accuracy, e.lat, e.lon, e.radius, e.place, e.motion,
           e.motion_access, e.age_sec,
           e.unknown_keys.length > 0 ? e.unknown_keys.join(',') : null).changes;
+        n += added;
+        if (added > 0 && e.kind === 'edge' && e.place && ENTRY_EDGES.includes(e.reason ?? '')) entry = true;
       }
       return n;
     });
-    return run();
+    const n = run();
+    if (entry) {
+      for (const fn of this.entryEdgeListeners) {
+        try { fn(person); } catch (err) { this.log(`people: entry-edge listener failed: ${(err as Error).message}`); }
+      }
+    }
+    return n;
   }
 
   /**

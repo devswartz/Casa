@@ -187,6 +187,9 @@ const placeAlerts = new PlaceAlerts({
   tz: env.tz,
   cfg: alertConfig(env.locationMinDwellSec),
   people,
+  /* Arrivals fire on the first confident fix inside (Devon, 2026-12-07);
+     "confidently outside" for the re-arm uses the visit machine's margin. */
+  early: { exitMarginM: env.locationExitMarginM },
   cheer: (person, placeId, arrivedMs, viewer): string | null => fun.cheer(person, placeId, arrivedMs, viewer),
   viewers: () => users.map((u) => ({ user: u.user, role: u.role, surfaceAllowed: canSurface(policy, u.role, 'people').allow })),
   push,
@@ -1107,6 +1110,8 @@ people.onChange((person) => { void driveSummaries.observe(person).catch((err) =>
 people.onChange((person) => { void liveActivities.observe(person).catch((err) => app.log.error(`live: ${(err as Error).message}`)); });
 people.onChange((person) => { void smartAlerts.observe(person).catch((err) => app.log.error(`smart-alerts: ${(err as Error).message}`)); });
 people.onChange((person) => { void placeAlerts.observe(person).catch((err) => app.log.error(`place-alerts: ${(err as Error).message}`)); });
+/* An entry edge can reach casa before any fix inside the place does. */
+people.onEntryEdge((person) => { void placeAlerts.observe(person).catch((err) => app.log.error(`place-alerts: ${(err as Error).message}`)); });
 
 const claudeWss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 * 1024 });
 

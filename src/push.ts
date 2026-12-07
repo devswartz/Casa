@@ -82,22 +82,23 @@ export class Push {
     if (!this.configured()) { out.failed = 1; out.errors.push('APNs is not configured'); return out; }
     const tokens = this.devicesFor(user);
     if (tokens.length === 0) { out.failed = 1; out.errors.push(`no device registered for ${user} (open the casa app once with notifications allowed)`); return out; }
-    for (const token of tokens) {
-      try {
-        const r = await this.send(token, payload, opts);
-        if (r.status < 400) { out.sent += 1; continue; }
-        let reason = '';
-        try { reason = String((JSON.parse(r.body) as { reason?: unknown }).reason ?? ''); } catch { /* not JSON */ }
-        if ((r.status === 400 && reason === 'BadDeviceToken') || r.status === 410) {
-          this.forget(token);
-          out.pruned += 1;
-        } else {
-          out.failed += 1;
-          out.errors.push(`APNs ${r.status} for token ${token.slice(0, 8)}…: ${r.body.slice(0, 120)}`);
-        }
-      } catch (err) {
+    /* In PARALLEL (2026-12-07): one at a time cost ~1 s per token, so the
+       sixth of six devices heard ~5 s after the first. Each token's result is
+       still tallied on its own; the order of the tallies does not matter. */
+    const results = await Promise.all(tokens.map(async (token) => {
+      try { return { token, r: await this.send(token, payload, opts) }; } catch (err) { return { token, err: err as Error }; }
+    }));
+    for (const { token, r, err } of results as Array<{ token: string; r?: { status: number; body: string }; err?: Error }>) {
+      if (err || !r) { out.failed += 1; out.errors.push((err?.message ?? 'no response').slice(0, 160)); continue; }
+      if (r.status < 400) { out.sent += 1; continue; }
+      let reason = '';
+      try { reason = String((JSON.parse(r.body) as { reason?: unknown }).reason ?? ''); } catch { /* not JSON */ }
+      if ((r.status === 400 && reason === 'BadDeviceToken') || r.status === 410) {
+        this.forget(token);
+        out.pruned += 1;
+      } else {
         out.failed += 1;
-        out.errors.push((err as Error).message.slice(0, 160));
+        out.errors.push(`APNs ${r.status} for token ${token.slice(0, 8)}…: ${r.body.slice(0, 120)}`);
       }
     }
     // Every token was dead: that is nothing delivered, and it says so.
