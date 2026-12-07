@@ -171,3 +171,43 @@ import { sideUsageHtml } from '../web/assets/usage-view.js';
     assert.doesNotMatch(html, /<b>x/);
   });
 }
+
+// ---- weekly pace factor ----
+import { paceFactor, accountUsageCardsHtml } from '../web/assets/usage-view.js';
+{
+  const wk = 7 * 86_400_000;
+  // an account `el` of the way through its week, with the router's pace `p`
+  const acct = (el, p, word = 'ahead') => ({ name: 'personal', online: true, as_of: NOW - 60_000, machines: [], pace: p == null ? null : { pace: p, word },
+    limits: { five_hour: { util: 0.2, as_of: NOW - 60_000, resets: NOW / 1000 + 3600 }, seven_day: { util: 0.5, as_of: NOW - 60_000, resets: (NOW + (1 - el) * wk) / 1000 } } });
+
+  test('PACE factor: the router number with one decimal; neutral to 1.15, amber above (the "ahead" line), red from 1.3', () => {
+    assert.deepEqual(paceFactor(acct(0.5, 1.1), NOW), { text: '×1.1', tone: 'neutral', value: 1.1 });
+    assert.equal(paceFactor(acct(0.5, 0.9, 'behind'), NOW).tone, 'neutral');
+    assert.equal(paceFactor(acct(0.5, 1.15), NOW).tone, 'neutral');
+    assert.equal(paceFactor(acct(0.5, 1.2), NOW).tone, 'amber');
+    assert.equal(paceFactor(acct(0.5, 1.3), NOW).tone, 'amber');
+    assert.equal(paceFactor(acct(0.5, 1.45), NOW).tone, 'red');
+  });
+
+  test('PACE factor: "—" early in the week, with no reset, or with no server pace', () => {
+    assert.equal(paceFactor(acct(0.03, 9), NOW).text, '—');
+    assert.equal(paceFactor(acct(0.05, 1.1), NOW).text, '×1.1');
+    const noReset = acct(0.5, 1.1); noReset.limits.seven_day.resets = null;
+    assert.equal(paceFactor(noReset, NOW).text, '—');
+    assert.equal(paceFactor(acct(0.5, null), NOW).text, '—');
+    assert.equal(paceFactor({}, NOW).value, null);
+  });
+
+  test('PACE factor: shown on the 7d row only (sidebar and card), and in the pace line, from the same number as the words', () => {
+    const ov = { accounts: [acct(0.5, 1.26)] };
+    const side = sideUsageHtml(ov, NOW);
+    assert.match(side, /<span>7d<\/span>.*class="upace amber"[^>]*>×1\.3<\/i>/s);
+    assert.equal((side.match(/class="upace [a-z]+"/g) || []).length, 1, 'not on the 5h row');
+    const card = accountUsageCardsHtml(ov, NOW);
+    assert.match(card, /class="upace amber"/);
+    assert.match(card, /Ahead of its week · 1\.3/);
+    const young = sideUsageHtml({ accounts: [acct(0.02, 9)] }, NOW);
+    assert.match(young, /class="upace neutral"[^>]*>—<\/i>/);
+    assert.doesNotMatch(accountUsageCardsHtml({ accounts: [acct(0.02, 9)] }, NOW), /Ahead of its week ·/);
+  });
+}

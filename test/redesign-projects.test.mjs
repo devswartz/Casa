@@ -276,9 +276,9 @@ test('balanced router: the account cards say each account\'s pace for its week; 
   const { machineCardHtml, demandWords } = await import('../web/assets/machines-view.js');
   const ov = { ...OV, accounts: OV.accounts.map((a, i) => ({ ...a, pace: { word: i ? 'ahead' : 'behind', pace: i ? 2.2 : 0.4 } })) };
   const html = accountUsageCardsHtml(ov, NOW);
-  assert.match(html, /<p class="uhl">Behind its week<\/p>/);
-  assert.match(html, /<p class="uhl">Ahead of its week<\/p>/);
-  assert.doesNotMatch(html, /2\.2|0\.4|pace 1/, 'no pace factors: plain words only');
+  assert.match(html, /<p class="uhl">Behind its week · 0\.4<\/p>/);
+  assert.match(html, /<p class="uhl">Ahead of its week · 2\.2<\/p>/);
+  // Devon later asked for the factor beside the words (same number, one decimal).
   assert.doesNotMatch(accountUsageCardsHtml(OV, NOW), /Behind its week|Ahead of its week|On pace for its week/, 'no pace from an older runner');
   const r = { ...OV.runners[0], accounts: [{ name: 'work' }, { name: 'personal' }], worker_account: 'auto',
     routing: { level: 'heavy', accounts: [{ name: 'work', pace: 2.2, word: 'ahead', busy: 3 }, { name: 'personal', pace: 1.02, word: 'on pace', busy: 2 }] } };

@@ -372,10 +372,36 @@ export function newWorkersLine(a, runners = []) {
   return '';
 }
 
-function acctBar(label, w, now, staleMs) {
+/** Below this share of the week elapsed the pace factor means nothing (a few % over a few hours): "—". */
+export const PACE_MIN_ELAPSED = 0.05;
+const WEEK_MS = 7 * 86_400_000;
+/** The router's "ahead" line (runner/src/accounts.mjs PACE_WORD_BAND): above 1.15 the words say "ahead". Red from 1.3. */
+export const PACE_AHEAD = 1.15;
+export const PACE_RED = 1.3;
+
+/**
+ * Devon's weekly pace factor for one account: the router's own number
+ * (a.pace.pace = 7d used / elapsed share of ITS week, the one "On pace" /
+ * "Ahead of its week" is worded from), so text and factor never disagree.
+ * "—" when the server gave none or the week is too young (or its reset
+ * unknown) for a ratio to mean anything. Tone follows the words: neutral up
+ * to 1.15, amber "ahead", red from 1.3.
+ */
+export function paceFactor(a, now = Date.now()) {
+  const p = a?.pace?.pace;
+  const resets = a?.limits?.seven_day?.resets;
+  const dash = { text: '—', tone: 'neutral', value: null };
+  if (!Number.isFinite(p) || !Number.isFinite(resets)) return dash;
+  const elapsed = 1 - (resets * 1000 - now) / WEEK_MS;
+  if (elapsed < PACE_MIN_ELAPSED || elapsed > 1) return dash;
+  return { text: `×${p.toFixed(1)}`, tone: p > PACE_RED ? 'red' : p > PACE_AHEAD ? 'amber' : 'neutral', value: p };
+}
+
+function acctBar(label, w, now, staleMs, pace) {
   const v = windowView(w, now, staleMs);
   const hot = v.tone === 'red' ? ' bad' : v.tone === 'amber' ? ' warn' : '';
-  return `<div class="uhbar${hot}${v.stale ? ' stale' : ''}"><span>${label}</span><u style="--p:${v.u != null ? Math.min(100, v.u * 100).toFixed(0) : 0}%"></u><b>${v.text}</b></div>`;
+  const pc = !pace ? '' : pace.blank ? '<i class="upace"></i>' : v.state === 'ok' ? `<i class="upace ${pace.tone}" title="Weekly pace: 7-day use over the share of the week gone. Above 1 runs out early, below 1 leaves some over.">${pace.text}</i>` : '<i class="upace"></i>';
+  return `<div class="uhbar${hot}${v.stale ? ' stale' : ''}"><span>${label}</span><u style="--p:${v.u != null ? Math.min(100, v.u * 100).toFixed(0) : 0}%"></u><b>${v.text}</b>${pc}</div>`;
 }
 
 /**
@@ -410,11 +436,11 @@ export function accountUsageCardsHtml(ov, now = Date.now()) {
       bad ? '<p class="uhl w">Needs a look: open Usage</p>' : '',
       newWorkersLine(a, ov.runners || []) ? `<p class="uhl">${esc(newWorkersLine(a, ov.runners || []))}</p>` : '',
       // Its pace for its own week, as the router sees it (read-only; no warning).
-      !stale && paceWords(a.pace?.word) ? `<p class="uhl">${esc(capital(paceWords(a.pace.word)))}</p>` : '',
+      !stale && paceWords(a.pace?.word) ? `<p class="uhl">${esc(capital(paceWords(a.pace.word)))}${paceFactor(a, now).value != null ? ` · ${paceFactor(a, now).text.slice(1)}` : ''}</p>` : '',
     ].join('');
     return `<button class="uhcard ${tone}${stale ? ' stale' : ''}" type="button" data-usage aria-label="${esc(capital(a.name))} usage, details">
       <h4><i></i>${esc(capital(a.name))}${stale ? `<em class="uhage" title="Last reading ${esc(ago(a.as_of, now))}; it refreshes when a session runs">${esc(ageShort(a.as_of, now))}</em>` : ''}${a.online ? '' : '<s>offline</s>'}</h4>
-      ${acctBar('5h', lim.five_hour, now, staleMs)}${acctBar('7d', lim.seven_day, now, staleMs)}${lines}</button>`;
+      ${acctBar('5h', lim.five_hour, now, staleMs, { blank: true })}${acctBar('7d', lim.seven_day, now, staleMs, paceFactor(a, now))}${lines}</button>`;
   }).join('')}</div>`;
 }
 
@@ -440,6 +466,6 @@ export function sideUsageHtml(ov, now = Date.now(), available = true) {
     const runout = stale ? '' : [runsOutLine(lim.seven_day, now), runsOutLine(lim.five_hour, now)].find((x) => x && x !== 'Lasts until reset') || '';
     const note = a.as_of == null ? 'No reading yet' : stale ? `Last reading ${ageShort(a.as_of, now)} ago` : bad ? 'Needs a look' : runout;
     const hot = !!runout || bad;
-    return `<div class="shacct ${tone}${stale ? ' stale' : ''}"><h4><i></i>${esc(capital(a.name))}</h4>${acctBar('5h', lim.five_hour, now, staleMs)}${acctBar('7d', lim.seven_day, now, staleMs)}${note ? `<p class="${hot ? 'w' : ''}">${esc(note)}</p>` : ''}</div>`;
+    return `<div class="shacct ${tone}${stale ? ' stale' : ''}"><h4><i></i>${esc(capital(a.name))}</h4>${acctBar('5h', lim.five_hour, now, staleMs, { blank: true })}${acctBar('7d', lim.seven_day, now, staleMs, paceFactor(a, now))}${note ? `<p class="${hot ? 'w' : ''}">${esc(note)}</p>` : ''}</div>`;
   }).join(''));
 }
