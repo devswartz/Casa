@@ -134,3 +134,40 @@ test('header window: the account chip passes its own stale threshold (30 min), n
   assert.equal(windowView(w, NOW, 30 * 60_000).stale, false);
   assert.doesNotMatch(chipUsageHtml({ five_hour: w, seven_day: w }, NOW, 30 * 60_000), /stale/);
 });
+
+// ---- the desktop sidebar's usage block ----
+import { sideUsageHtml } from '../web/assets/usage-view.js';
+{
+  const win = (util, extra = {}) => ({ util, as_of: NOW - 60_000, resets: NOW / 1000 + 86_400, ...extra });
+  const ov = {
+    accounts: [
+      { name: 'personal', online: true, as_of: NOW - 60_000, limits: { five_hour: win(0.31, { forecast: { tone: 'neutral', judged: true, early: 0 } }), seven_day: win(0.8, { forecast: { tone: 'red', judged: true, early: 3, runout: NOW + 3_600_000 } }) } },
+      { name: 'work', online: true, as_of: null, limits: { five_hour: null, seven_day: null } },
+    ],
+  };
+
+  test('SIDEBAR block: one clickable block, an entry per account with bars, % and the warning line', () => {
+    const html = sideUsageHtml(ov, NOW);
+    assert.match(html, /class="sidehub" data-usage role="button"/);
+    assert.match(html, /<h4><i><\/i>Personal<\/h4>/);
+    assert.match(html, /<h4><i><\/i>Work<\/h4>/);
+    assert.match(html, /uhbar[^"]*"><span>5h<\/span><u style="--p:31%"><\/u><b>31%<\/b>/);
+    assert.match(html, /uhbar bad"><span>7d<\/span><u style="--p:80%"><\/u><b>80%<\/b>/, 'same red threshold as the cards');
+    assert.match(html, /<p class="w">Runs out /);
+    assert.match(html, /<b>—<\/b>/, 'a missing value is a dash');
+    assert.match(html, /No reading yet/);
+  });
+
+  test('SIDEBAR block: hidden when Claude is not available, a visible error when there is nothing to show', () => {
+    assert.equal(sideUsageHtml(ov, NOW, false), '');
+    assert.match(sideUsageHtml(null, NOW), /Usage unavailable/);
+    assert.match(sideUsageHtml({ accounts: [] }, NOW), /Usage unavailable/);
+  });
+
+  test('SIDEBAR block: a stale reading is dated and not passed off as current; names are escaped', () => {
+    const html = sideUsageHtml({ account_stale_ms: 1000, accounts: [{ name: '<b>x', online: false, as_of: NOW - 3_600_000, limits: { five_hour: win(0.2), seven_day: win(0.2) } }] }, NOW);
+    assert.match(html, /Last reading 1h ago/);
+    assert.match(html, /stale/);
+    assert.doesNotMatch(html, /<b>x/);
+  });
+}

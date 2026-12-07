@@ -35,7 +35,7 @@ import { DraftStore, draftKey, guardComposerFocus, patchComposer, restoreText } 
 import { goBack, goTo, replaceWith } from './claude-nav.js?v=64';
 import { ChatCache, earlierQuery, syncQuery } from './claude-cache.js?v=64';
 import { askManagerDraft, composerChipsHtml, limitBanner, readAlongHtml, sessionSheetHtml } from './session-sheet.js?v=64';
-import { meterHtml, settingsHtml, usageHtml } from './usage-view.js?v=64';
+import { meterHtml, settingsHtml, sideUsageHtml, usageHtml } from './usage-view.js?v=64';
 import { alertsHtml } from './alerts-view.js?v=64';
 import { mountFun } from './fun-view.js?v=64';
 /* Docs, History, Smart alerts and Wrapped are opened rarely, so they are NOT
@@ -2089,6 +2089,7 @@ function claudeBadge() {
   if (!b) return;
   b.querySelector('.tabbadge')?.remove();
   b.insertAdjacentHTML('beforeend', tabBadgeHtml(needsCount(CL.ov)));
+  sideUsagePaint(); // every overview refresh already lands here: the sidebar follows it, no extra fetch
 }
 
 function claudeRepaintLists() {
@@ -3707,7 +3708,18 @@ function renderTabs() {
   $('tabs').onclick = (ev) => {
     const b = ev.target.closest('[data-view]');
     if (b) show_(b.dataset.view);   // always the tab's root, never its last detail
+    else if (ev.target.closest('[data-usage]')) show_('claude/usage');
   };
+  $('tabs').onkeydown = (ev) => { if ((ev.key === 'Enter' || ev.key === ' ') && ev.target.matches?.('[data-usage]')) { ev.preventDefault(); show_('claude/usage'); } };
+  sideUsagePaint();
+}
+
+/** The desktop sidebar's usage block, from the same overview the Claude page uses (CSS hides it on a phone). */
+function sideUsagePaint() {
+  const t = $('tabs');
+  if (!t) return;
+  t.querySelector('.sidehub')?.remove();
+  t.insertAdjacentHTML('beforeend', sideUsageHtml(CL.ov, Date.now(), CL.available === true && (S.me.surfaces || []).some((s) => s.name === 'claude')));
 }
 
 function show_(route, push = true) {

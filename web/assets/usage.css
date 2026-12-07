@@ -186,3 +186,6 @@
 .umach i{width:6px;height:6px;border-radius:50%;background:hsl(210 8% 48%)}
 .umach i.on{background:hsl(152 55% 52%)}
 .umach b{margin-left:2px;font-weight:650}
+
+/* === the desktop sidebar's usage block (sideUsageHtml); phones never see it === */
+.tabs .sidehub{display:none}

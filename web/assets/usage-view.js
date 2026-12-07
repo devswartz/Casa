@@ -417,3 +417,29 @@ export function accountUsageCardsHtml(ov, now = Date.now()) {
       ${acctBar('5h', lim.five_hour, now, staleMs)}${acctBar('7d', lim.seven_day, now, staleMs)}${lines}</button>`;
   }).join('')}</div>`;
 }
+
+// -------------------------------------------- the desktop sidebar's block ---
+/**
+ * A compact usage summary under the nav on wide layouts (hidden by CSS on a
+ * phone). Same data and same bar/threshold logic as the list's account cards
+ * (overview.accounts, acctBar, runsOutLine), so there is no second fetch. One
+ * clickable block opens Usage. '' when Claude is not available here at all; a
+ * visible "Usage unavailable" when it is but there is nothing to show.
+ */
+export function sideUsageHtml(ov, now = Date.now(), available = true) {
+  if (!available) return '';
+  const accts = ov?.accounts || [];
+  const wrap = (inner) => `<div class="sidehub" data-usage role="button" tabindex="0" aria-label="Claude usage, details">${inner}</div>`;
+  if (!accts.length) return wrap('<p class="shnone">Usage unavailable</p>');
+  const staleMs = ov.account_stale_ms || 30 * 60_000;
+  return wrap(accts.map((a) => {
+    const stale = a.as_of != null && now - a.as_of > staleMs;
+    const bad = (a.problems || []).length;
+    const tone = bad ? 'bad' : a.online ? 'on' : 'off';
+    const lim = a.limits || {};
+    const runout = stale ? '' : [runsOutLine(lim.seven_day, now), runsOutLine(lim.five_hour, now)].find((x) => x && x !== 'Lasts until reset') || '';
+    const note = a.as_of == null ? 'No reading yet' : stale ? `Last reading ${ageShort(a.as_of, now)} ago` : bad ? 'Needs a look' : runout;
+    const hot = !!runout || bad;
+    return `<div class="shacct ${tone}${stale ? ' stale' : ''}"><h4><i></i>${esc(capital(a.name))}</h4>${acctBar('5h', lim.five_hour, now, staleMs)}${acctBar('7d', lim.seven_day, now, staleMs)}${note ? `<p class="${hot ? 'w' : ''}">${esc(note)}</p>` : ''}</div>`;
+  }).join(''));
+}
