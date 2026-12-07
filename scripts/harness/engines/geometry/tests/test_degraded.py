@@ -356,3 +356,15 @@ def test_selfx_budget_stops_visibly(make_req, tmp_path, record, monkeypatch):
     si = validate.self_intersections(m, 500_000)
     B._cache.clear()
     assert si["count"] is None and si["limit"] == "candidate pairs > 1000" and "stopped" in si["method"]
+
+
+def test_fast_uv_survives_degenerate_source_triangles():
+    """A bake output with zero-area triangles once gave NaN UVs (and a glTF Blender could not import)."""
+    sys.path.insert(0, str(GEO))
+    from ops.decimate import _fast_uv
+    g, uv = _textured_sphere()
+    f = np.vstack([g.faces, [[0, 0, 1], [5, 6, 5]]])            # two zero-area faces
+    m = trimesh.Trimesh(g.vertices, f, process=False)
+    m.visual = trimesh.visual.TextureVisuals(uv=uv)
+    out, _ = _fast_uv(m, len(f) // 3)
+    assert np.isfinite(out.visual.uv).all() and np.isfinite(out.vertices).all()

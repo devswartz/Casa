@@ -50,8 +50,14 @@ def _fast_uv(mesh, target):
     dec, _ = _fast(welded, target)
     if not len(dec.faces):
         return dec, None
+    _, chart_all = A.components(faces, len(mesh.vertices))         # UV charts = components of the split mesh
+    # zero-area source triangles have no barycentric frame (NaN UVs): project onto the others only
+    live = np.nonzero(trimesh.Trimesh(mesh.vertices, faces, process=False).area_faces >
+                      1e-12 * max(float(np.ptp(mesh.vertices, axis=0).max()), 1e-12) ** 2)[0]
+    if not len(live):
+        live = np.arange(len(faces))
+    faces, chart_of = faces[live], chart_all[live]
     src = trimesh.Trimesh(mesh.vertices, faces, process=False)
-    _, chart_of = A.components(faces, len(mesh.vertices))          # UV charts = components of the split mesh
     _, _, tri_c = trimesh.proximity.closest_point(src, dec.triangles_center)
     face_chart = chart_of[tri_c]
     V, F = np.asarray(dec.vertices), np.asarray(dec.faces, np.int64)
@@ -66,8 +72,14 @@ def _fast_uv(mesh, target):
         sub = trimesh.Trimesh(mesh.vertices, faces[fid], process=False)
         p2, _, t2 = trimesh.proximity.closest_point(sub, V[corner_v[sel]])
         pts[sel], tri[sel] = p2, fid[t2]
-    bary = trimesh.triangles.points_to_barycentric(src.triangles[tri], pts)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        bary = trimesh.triangles.points_to_barycentric(src.triangles[tri], pts)
     cuv = (uv[faces[tri]] * bary[:, :, None]).sum(axis=1)
+    bad = ~np.isfinite(cuv).all(axis=1)
+    if bad.any():   # any remaining degenerate frame: the UV of the triangle's nearest corner
+        tb = src.triangles[tri[bad]]
+        near = np.linalg.norm(tb - pts[bad][:, None, :], axis=2).argmin(axis=1)
+        cuv[bad] = uv[faces[tri[bad], near]]
     key = np.c_[corner_v.astype(np.float64), np.round(cuv, 7)]
     uniq, inv = np.unique(key, axis=0, return_inverse=True)
     out = trimesh.Trimesh(V[uniq[:, 0].astype(np.int64)], inv.reshape(-1, 3), process=False)
