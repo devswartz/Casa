@@ -72,6 +72,12 @@ function house(o = {}) {
     if (u === 'http://tv.lan:8765/v1/play/prepare') return st.prepare();
     if (u === 'http://tv.lan:8765/v1/home') return json({ ok: true, state: 'home', stopped: 'jellyfin' });
     if (u.startsWith('http://ha.lan/api/services/script/')) return o.ha ? o.ha(u, init) : json([]);
+    // HA's reading of the TV: o.tvStates = answers in order (the last repeats); absent = HA can't say.
+    if (u === 'http://ha.lan/api/states/media_player.living_room_living_room_tv') {
+      if (!o.tvStates) return new Response('', { status: 404 });
+      st.stateReads = (st.stateReads ?? 0) + 1;
+      return json({ state: o.tvStates[Math.min(st.stateReads - 1, o.tvStates.length - 1)] });
+    }
     if (u === 'http://jf.lan:8096/Sessions' && method === 'GET') {
       st.polls++;
       const tv = st.polls > st.sessionsAfter && st.session ? [st.session] : [];
@@ -235,9 +241,80 @@ test('no session in time: "the TV isn\'t ready", after ~30 s of polling', async 
   const { job } = tv.start('devon', MOVIE);
   await settle(tv);
   assert.equal(job.error.code, 'no_session');
-  assert.match(job.message, /The TV isn't ready.*30 s/);
-  assert.ok(st.polls >= 15 && st.polls <= 25, `polled ${st.polls} times`);
+  assert.match(job.message, /The TV isn't ready.*45 s/);
+  assert.ok(st.polls >= 25 && st.polls <= 35, `polled ${st.polls} times`);
   assert.equal(playCall(calls), undefined);
+});
+
+test('TV off: says so, turns it on, waits for HA to report it on, then switches input and plays', async () => {
+  // before the power script: off; after: off once more, then on
+  const { tv, calls } = house({ tvStates: ['off', 'off', 'on'] });
+  const { job } = tv.start('devon', MOVIE);
+  await settle(tv);
+  assert.equal(job.state, 'done', job.message);
+  const order = calls.map((c) => c.url).filter((u) => /prepare|services\/script|api\/states|Playing\?/.test(u));
+  assert.match(order[0], /prepare$/);
+  assert.match(order[1], /api\/states/, 'reads the TV first');
+  assert.match(order[2], /tv_power_on_safe$/);
+  assert.ok(order.findIndex((u) => /tv_select_input/.test(u)) > order.findIndex((u, i) => i > 2 && /api\/states/.test(u)), 'input only after HA says on');
+  assert.equal(job.tv_turned_on, true);
+});
+
+test('TV already on: no waiting for it, no settle delay, input still selected', async () => {
+  const { tv, calls } = house({ tvStates: ['on'] });
+  const { job } = tv.start('devon', MOVIE);
+  await settle(tv);
+  assert.equal(job.state, 'done', job.message);
+  assert.equal(job.tv_turned_on, false);
+  assert.equal(calls.filter((c) => /api\/states/.test(c.url)).length, 1);
+  assert.ok(calls.some((c) => /tv_select_input/.test(c.url)));
+});
+
+test('a power command the sleeping TV drops is retried once', async () => {
+  let n = 0;
+  const { tv, calls } = house({ tvStates: ['off', 'on'], ha: (u) => (/power_on_safe/.test(u) && ++n === 1 ? new Response('boom', { status: 500 }) : json([])) });
+  const { job } = tv.start('devon', MOVIE);
+  await settle(tv);
+  assert.equal(job.state, 'done', job.message);
+  assert.equal(calls.filter((c) => /power_on_safe/.test(c.url)).length, 2);
+});
+
+test('a power command that fails twice: tv_on_failed with the reason, nothing played', async () => {
+  const { tv, calls } = house({ tvStates: ['off'], ha: (u) => (/power_on_safe/.test(u) ? new Response('TV did not turn on', { status: 500 }) : json([])) });
+  const { job } = tv.start('devon', MOVIE);
+  await settle(tv);
+  assert.equal(job.error.code, 'tv_on_failed');
+  assert.match(job.message, /Couldn't turn on the TV.*HTTP 500/);
+  assert.equal(calls.filter((c) => /power_on_safe/.test(c.url)).length, 2);
+  assert.equal(playCall(calls), undefined);
+});
+
+test('HA keeps saying the TV is off after the script "succeeded": fails plainly, never plays', async () => {
+  const { tv, calls } = house({ tvStates: ['off'] });
+  const { job } = tv.start('devon', MOVIE);
+  await settle(tv);
+  assert.equal(job.error.code, 'tv_on_failed');
+  assert.match(job.message, /still reports off/);
+  assert.equal(playCall(calls), undefined);
+});
+
+test('Jellyfin never appears: the box is asked to open it again halfway, and the failure says the TV is on', async () => {
+  const { tv, calls } = house({ tvStates: ['off', 'on'], sessionsAfter: Infinity });
+  const { job } = tv.start('devon', MOVIE);
+  await settle(tv);
+  assert.equal(job.error.code, 'no_session');
+  assert.equal(calls.filter((c) => /play\/prepare$/.test(c.url)).length, 2, 'prepare again');
+  assert.match(job.message, /The TV is on\.$/);
+});
+
+test('the second launch rescues a Jellyfin that the first one lost', async () => {
+  let prepares = 0;
+  let h;
+  h = house({ tvStates: ['off', 'on'], sessionsAfter: Infinity, prepare: () => { if (++prepares >= 2) h.st.sessionsAfter = 0; return json({ ok: true, state: 'starting' }, 202); } });
+  const { job } = h.tv.start('devon', MOVIE);
+  await settle(h.tv);
+  assert.equal(job.state, 'done', job.message);
+  assert.equal(prepares, 2);
 });
 
 test('without HA the job still plays, with a visible warning', async () => {
