@@ -1,6 +1,6 @@
 # Image & 3D harness (architecture)
 
-Status: **design, not built**. Owner of the design: the Casa manager. This is
+Status: **built** (see "Status as built" below; the sections after it are the original design plus per-WP "as built" notes). Owner of the design: the Casa manager. This is
 the contract that separate workers implement in parallel (work packages in
 §14). Builds on the image generator, which already exists (worker 61e75a7d,
 `docs/image-gen.md`): ComfyUI portable at `C:\ComfyUI`, runner op `comfy`,
@@ -25,6 +25,103 @@ rest), driver 596.51 / CUDA 13.2; one drive `C:` with ~749 GB free; Blender
 5.2.1 LTS installed system-wide (the harness does not use it); **no** Python,
 MSVC, CUDA toolkit, uv, ffmpeg or 7-Zip; the agent runs as non-admin `devsw`;
 `LongPathsEnabled=0`, so every root stays short (`C:\harness`).
+
+---
+
+## Status as built (2026-12-06)
+
+Everything below runs on homepc (RTX A2000 12 GB) as `harnessd` (task `casa-harness`, code `C:\harness\src`, fed by
+git bundles until the branch reaches main). Final integration pass on CT105: casa 1540 pass / 1 skip, runner 309 pass, harness +
+hunyuan3d21 + comfyui 281 pass / 1 skip, geometry engine 70 pass / 1 skip, blender engine 28 pass. Deployed to homepc at `5725c41`; capabilities saved at `/home/agent/harness-dev/samples/capabilities.json`.
+
+**Not live yet**: casa-side WP7 (`src/harness*.ts`, `runner/src/harness.mjs`, the MCP tools) is merged on the branch but
+**not deployed** to CT117 (`/opt/casa` has no `src/harness-routes.ts`), and the runners are not updated. Until Devon's
+manager deploys casa and updates the runners, the tools below do not exist for agents; the daemon itself is
+reachable only on homepc (`127.0.0.1:8189`, `harnessctl`). No end-to-end job through the casa path has run.
+
+### What works (measured on homepc)
+
+- Daemon, job queue, GPU lock shared with ComfyUI, Job Object memory caps, self-restart when idle, manifest, validation,
+  previews, assets, Library saves (casa side). Capabilities: **blender, comfyui, geometry, hunyuan3d21, triposg,
+  hunyuan3d2mini healthy; sf3d, spar3d not installed (gated); `flux2.klein.9b` not installed (gated)**. 28 workflows.
+- Geometry: PyMeshLab probe `ok` (58/58 plugins load, 0 missing filters, `degraded: false`). If App Control ever blocks
+  plugins, capabilities flips `degraded: true`, lists `degraded_ops`, and ops use `fast_simplification` / trimesh.
+- Image: generate / edit / img2img / inpaint / controlnet / depth / normal / heightmap / segment / upscale / tileable /
+  reference_views. 3D: image to mesh (3 generators), texture (Hunyuan PBR paint or ComfyUI projection), repair + validate,
+  relief from image, CAD (`cad.part`, `print.from_cad`), `print.prepare` (STL/3MF in mm with a profile check),
+  `game.asset` (LODs, collision, baked textures), `game.character` (rigged GLB).
+
+### How an agent calls it (MCP tools, once casa is deployed; §10.3/§10.4)
+
+| Tool | Main args |
+|---|---|
+| `harness_capabilities` | `{refresh?, engine?}` |
+| `harness_run` | `{workflow \| steps \| reproduce, params?, inputs?: [{name, path \| library_id \| job+file \| asset \| upload}], save?, project?, title?, wait? (default true, <= 20 min), wake?, download_dir?}` |
+| `harness_script` | `{engine, code \| script_path, args?, inputs?, outputs?, gpu?, timeout_s?}` (blender / cadquery / geometry scripts) |
+| `harness_job` | `{id, wait?, action?}` job + manifest + validation summary |
+| `harness_file` | `{action: get\|put\|list, job?, path?, local_path?}` |
+| `harness_cancel` / `harness_save` / `harness_assets` | `{id}` / `{job, outputs[], project?, title?, note?}` / `{action: list\|get\|add\|remove, ...}` |
+
+Typical: `harness_capabilities` first, then `harness_run {workflow:"3d.image_to_asset", inputs:[{name:"image", path:"fox.png"}], save:true}`;
+read the validation verdict and the contact sheet from `download_dir`. `generate_image` / `comfy_run` / `comfy_status` are unchanged and
+share the GPU lock.
+
+### Benchmarks and chosen defaults (homepc, single runs, seed 1234; detail in §12.1 and `docs/ops/homepc-harness-3dgen.md`)
+
+| Model | Task | Time | Peak VRAM (device GB) | Notes / verdict |
+|---|---|---|---|---|
+| FLUX.2 Klein 4B bf16 | text to image 1024², 4 steps | 78-93 s (~30-60 s is model load) | 8.1 | **default image model** (Apache-2.0); edit 75 s (8.5 GB) |
+| SDXL base 1.0 | 1024², 30 steps | 85 s | 10.2 | RealVisXL V5 is faster (54 s, 5.5 GB): the photoreal / controlnet / inpaint base |
+| SDXL + ControlNet-Union | depth or canny hint | 51-56 s | 7.9 | |
+| Klein 4B inpaint / SDXL inpaint | 1024 crop | 78 s / 56 s | 8.5 / 5.5 | |
+| FLUX.1-dev fp8 / Fill-dev fp8 | 512², 20 steps | 81 s / 107 s | 11.1 / 11.8 | non-commercial; only when named; stop other GPU users |
+| Depth Anything V2 Small / Marigold | depth | 7 s / 12 s | 0.6 / 6.0 | DA2 Small default; Marigold when commercial-safe normals are needed |
+| RealESRGAN x4 / Ultimate SD Upscale | 1024² to 4096² / 1536² | 14 s / 131 s | 4.5 / 5.5 | |
+| `image.reference_views` | 4 views | 136 s | 8.2 | views drift (see limits) |
+| Hunyuan3D 2.1 shape | 50 steps, octree 384 | 151 s step (114 s run) | 11.6 (fox 12.2) | **default shape**: best detail, watertight after floater removal |
+| Hunyuan3D-2mini turbo | 5 steps | 65-77 s step (**~10 s run**) | 6.1 | **fast / iteration shape**; slightly softer |
+| TripoSG | 50 steps | 107-135 s | 8.9-10 | candidate only: MIT, but terracing and 2-3x triangles |
+| Hunyuan3D 2.1 paint (PBR texture) | 6 views, 512, 2048 atlas | **176 s** | **11.5 torch / 12.2 device** | **default texture**; fits with the driver's sysmem fallback |
+| `3d.image_to_asset` (shape + repair + paint + validate + previews) | fox | ~6.5 min | 12.2 | default textured asset |
+| `3d.image_to_mesh.hunyuan21` end to end | teapot | ~3.3 min | 11.6 | |
+| SF3D / SPAR3D | image to textured GLB | not measured | | gated: not installed (Devon's step below) |
+
+Defaults follow the workflows' 1.0.0 parameters: licence-permissive first (Klein 4B, DA2 Small), best measured quality
+second, and the fast variant for choosing among candidates before spending 3 minutes on the winner.
+
+### Licences (commercial limits; Devon's personal use in the US is fine for all)
+
+| Model | Commercial use |
+|---|---|
+| Klein 4B, ControlNet-Union, SAM 2.1, Florence-2, RealESRGAN, TripoSG (MIT), Blender outputs | yes |
+| SDXL / RealVis / Marigold | yes, with RAIL++-M use restrictions |
+| Hunyuan3D 2.1 and 2mini | within the Tencent community licence: **not in the EU, UK or South Korea**; licence needed above 1 M MAU; outputs must not train another AI model |
+| SF3D / SPAR3D | free below **USD 1 M annual revenue**, Enterprise licence above |
+| FLUX.1-dev / Fill-dev, DSINE, 4x-UltraSharp, Depth Anything V2 Base | **no** (non-commercial) |
+
+### Known limits
+
+- **Windows App Control / PyMeshLab**: App Control blocks 4 unsigned PyMeshLab plugin DLLs and each load pops a warning on
+  Devon's screen. Generators run without PyMeshLab (trimesh + fast-simplification). The geometry engine probes PyMeshLab once
+  at install; on 2026-12-06 the probe passed (58/58 plugins), so the full path is used, and the probe can be re-run
+  (`health {probe_backends:true}`); if it ever reports blocked, ops fall back visibly (`degraded`).
+- **Paint VRAM headroom**: 12.2 GB device peak on a 12 GB card; the driver's sysmem fallback absorbs it. With Devon's apps
+  on the GPU it can `cuda_oom` (visible); retry with `low_vram` (it shortens the bake, it cannot lower the multiview peak).
+- **TripoSG terracing**: scikit-image marching cubes replaces `diso` (no compiler): visible stair-steps, some holes.
+- **Linear workflows**: no conditionals, so `3d.image_to_asset` cannot choose SF3D by itself; callers pick the
+  `.sf3d` variant when capabilities lists it. Scripts and `open` jobs cover everything non-linear.
+- **`image.reference_views` drift**: the four views are independent samples; shape and details (a spout) change between them.
+  Best effort; use `3d.texture.project` knowing the same applies.
+- GPU is shared with Devon: the harness refuses to start while he is using it (`gpu_busy_devon`).
+
+### Devon's remaining steps
+
+1. Accept the Stability AI licence on **https://huggingface.co/stabilityai/stable-fast-3d** and
+   **https://huggingface.co/stabilityai/stable-point-aware-3d** (the token at `C:\harness\secrets\hf_token` is valid but returns 403
+   on both files until each page's form is accepted; both are auto-approved). Then a worker runs `harnessctl install engine sf3d` / `spar3d`.
+2. Optional: accept the FLUX.2 [klein] 9B licence if the 9B model is wanted (`flux2.klein.9b`, not installed).
+3. Deploy casa (WP7) and update the runners; only then do the MCP tools exist.
+4. Optional later: switch harnessd to `C:\casa-runner` once the harness is on main (`homepc-harness-bootstrap.md` §2).
 
 ---
 
@@ -125,7 +222,7 @@ C:\harness\
   "title": "Hunyuan3D 2.1 (shape + PBR paint)",
   "version": "2.1.0",
   "source": {"repo": "https://github.com/Tencent-Hunyuan/Hunyuan3D-2.1", "commit": "<pinned sha>"},
-  "runtime": {"kind": "venv", "python": "3.10", "lock": "uv.lock",
+  "runtime": {"kind": "venv", "python": "3.12", "lock": "uv.lock",
               "path": "C:\\harness\\engines\\hunyuan3d21\\venv"},
   "entry": {"argv": ["{python}", "-I", "{repo}\\scripts\\harness\\engines\\hunyuan3d21\\adapter.py", "{request}"]},
   "ops": {
@@ -251,9 +348,9 @@ the last 40 stderr lines). `gpu_busy_devon` exists only at job level (§3.3).
 | `comfyui` | adapter over 61e75a7d's `C:\ComfyUI` | yes | `graph` (any API-format graph), `template` (a named graph in `scripts/harness/workflows/*/graph.json` with parameter bindings) | Custom nodes to add (WP4): `comfyui_controlnet_aux` (Depth Anything V2, DSINE normals, lineart, canny), `ComfyUI-segment-anything-2` (SAM 2.1), `ComfyUI-Florence2` (grounded masks), ComfyUI-native upscaling + Ultimate SD Upscale, Marigold (depth/normals, quality path), an inpaint crop-and-stitch node. Each pinned by commit in `scripts/harness/engines/comfyui/custom_nodes.json`. **As built (WP4):** the engine is `daemon-venv` (stdlib adapter), ops `graph`, `template`, `health`; custom nodes as listed plus `ComfyUI-KJNodes`, `ComfyUI-seamless-tiling` and the harness's own `nodes/hx_nodes` (16-bit PNG, text outputs, depth/height/normal/PBR maths); graph variants are chosen with `graph_name` (`graph.{{method}}.json`); outputs are the nodes titled `out:<name>`. `sam2`, `LLM`, `diffusers` under `ComfyUI\models` are junctions to `C:\harness\models\comfy\…` because those node packs ignore `extra_model_paths.yaml`. Details: `scripts/harness/engines/comfyui/README.md`. |
 | `geometry` | venv, Py 3.12 | no | `validate`, `repair`, `boolean`, `transform`/`scale_to`, `decimate`, `lods`, `collision`, `cadquery` (run a CadQuery script → STEP + mesh), `heightmap_to_solid`, `normal_from_height`, `export` (STL/3MF/GLB/OBJ/PLY/STEP), `preview_raster` (fallback renderer), `thickness_map` | `cadquery`, `trimesh`, `manifold3d`, `pymeshlab` (optional, §6.1.1), `fast_simplification`, `meshoptimizer` bindings (fallback: the `gltfpack` CLI, same project), `embreex` (trimesh ray acceleration), `coacd` (convex decomposition), `lib3mf` (3MF with units). |
 | `blender` | pinned portable **Blender 5.2 LTS** zip (5.2.1, unpacked with `tar.exe`, isolated from Devon's system install under `C:\Program Files\Blender Foundation`) | per op | `render_previews`, `uv_unwrap` (smart project / Lightmap pack / seams-from-angle), `bake` (high→low: normal, AO, curvature, base color, ORM; Cycles, cage extrusion), `retopo` (QuadriFlow or Instant Meshes CLI, then shrinkwrap), `remesh_voxel`, `sculpt_ops` (multires/voxel remesh/smooth via scripted operators), `assemble` (import, place, join, parent), `rig` (Rigify metarig fit, automatic weights; template armatures), `export_gltf`, `script` | Instant Meshes (BSD) binary ships in `engines\blender\tools\`. GPU: Cycles via OptiX, and Eevee always uses the GPU. Pure modelling scripts may declare `gpu:false` (Cycles CPU, no Eevee), so they run in the CPU class. |
-| `hunyuan3d21` | venv, Py 3.10, pinned commit | yes | `shape`, `texture` (PBR), `health` | Shape fits in 12 GB. Paint at defaults is ~21 GB (published), so it needs offload and must be benchmarked. If it cannot fit, `texture` falls back to the workflow route §8 `3d.texture.project` (ComfyUI multi-view → Blender projection bake). Needs the custom rasterizer and differentiable-renderer CUDA extensions (see §12 "Windows builds"). |
-| `sf3d` | venv, Py 3.11 | yes | `image_to_asset` (UV-unwrapped textured GLB, ~0.5 s run) | Gated on HF (Devon's step). Small VRAM, so it is the fast preview generator. |
-| `spar3d` | venv, Py 3.11 | yes | `image_to_asset`, `edit_points` (point-cloud stage editable between steps) | Gated (Devon's step). The point cloud is kept as an intermediate output. |
+| `hunyuan3d21` | venv, Py 3.12 + torch 2.6.0 cu126 (as built), pinned commit | yes | `shape`, `texture` (PBR), `health` | Shape fits in 12 GB. Paint at defaults was published as ~21 GB but is **measured at ~11.5 GB torch peak (12.2 GB device) and 176 s** on the A2000 with the staged pipeline (no offload; diffusers CPU offload breaks the upstream pipeline). If it ever cannot fit (Devon is using the GPU), `texture` has a `low_vram` retry and the fallback to the workflow route §8 `3d.texture.project` (ComfyUI multi-view → Blender projection bake). Needs the custom rasterizer and differentiable-renderer CUDA extensions (see §12 "Windows builds"). |
+| `sf3d` | venv, Py 3.12 + torch 2.5.1 cu124 (as built) | yes | `image_to_asset` (UV-unwrapped textured GLB, ~0.5 s run) | Gated on HF (Devon's step). Small VRAM, so it is the fast preview generator. |
+| `spar3d` | venv, Py 3.12 + torch 2.5.1 cu124 (as built) | yes | `image_to_asset`, `edit_points` (point-cloud stage editable between steps) | Gated (Devon's step). The point cloud is kept as an intermediate output. |
 | `candidates/<id>` | venv each | yes | `image_to_mesh` (+ `texture` if offered) | Evaluated slot, §2.5. Promoted to a top-level engine when it wins a benchmark. |
 
 ### 2.5 Candidates (evaluate, adopt only on measured wins)

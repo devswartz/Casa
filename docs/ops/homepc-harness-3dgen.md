@@ -163,6 +163,13 @@ shows up. TRELLIS.2 needs >= 24 GB: excluded.
 
 ## 6. What Devon must do (only for SF3D / SPAR3D; nothing else is needed)
 
+**Checked 2026-12-06 (final integration):** `C:\harness\secrets\hf_token` exists and is valid (`whoami-v2` 200), but
+`HEAD …/resolve/main/model.safetensors` returns **403 on both** `stabilityai/stable-fast-3d` and
+`stabilityai/stable-point-aware-3d` (both `gated: auto`): the token's account has not accepted either licence form yet.
+So step 1 below is the only thing missing; no install, benchmark or quality note for SF3D/SPAR3D exists yet. After
+Devon accepts, run `harnessctl install engine sf3d` and `… spar3d`, then one `3d.image_to_asset.sf3d` job on
+`samples/3dgen/inputs/fox.png` and record time / VRAM / quality in §2.
+
 Both are gated on Hugging Face and the harness never works around gating. Their install jobs currently fail with
 `model_missing: sf3d is gated on Hugging Face and cannot be installed yet. Devon's steps: a Hugging Face read
 token at C:\harness\secrets\hf_token (one line, nothing else). Nothing was installed.`

@@ -238,7 +238,8 @@ class E2E:
         return st, (json.loads(resp.read_text()) if resp.is_file() else None)
 
 
-BACKENDS_OK = {"pymeshlab": {"status": "ok", "reason": None, "missing_filters": []},
+BACKENDS_OK = {"pymeshlab": {"status": "ok", "reason": None, "missing_filters": [],
+                             "runtime_plugins": ["filter_clean", "filter_meshing", "filter_select", "io_base"]},
                "fast_simplification": {"status": "ok", "reason": None}}
 BACKENDS_BLOCKED = {"pymeshlab": {"status": "blocked", "reason": "PyMeshLab plugins blocked by Windows App Control (test)",
                                   "missing_filters": [], "safe_plugins": []},
@@ -409,6 +410,7 @@ def test_repair_validate_closes_a_hole(e2e):
     assert rep["topology"]["watertight"] and rep["topology"]["boundary_edges"] == 0
     _, rr = e2e.step(j, "repair")
     assert rr["ok"]
+    assert "pymeshlab" in rr["metrics"]["backend"], rr["metrics"]["backend"]     # installed.json says ok: the PyMeshLab path
     assert "previews/contact.png" in j["previews"]
 
 
@@ -464,9 +466,9 @@ def test_game_character_rigged_glb(e2e):
     assert rep["profile"] == "game.character"
 
 
-def test_repair_validate_degraded_without_pymeshlab(tmp_path):
-    """The fallback path: an installed.json whose probe says PyMeshLab is blocked (Windows App Control). The job must
-    still finish, and say so (metrics.backend / warnings), instead of loading PyMeshLab."""
+def test_repair_degraded_without_pymeshlab(tmp_path):
+    """The fallback path: an installed.json whose probe says PyMeshLab is blocked (Windows App Control). The repair
+    step must still finish and say which backend it used, instead of loading PyMeshLab. (Geometry only: no Blender.)"""
     root = tmp_path / "root"
     os.makedirs(root / "engines" / "geometry", exist_ok=True)
     lock = hashlib.sha256((ROOT / "engines" / "geometry" / "uv.lock").read_bytes()).hexdigest()
@@ -475,15 +477,15 @@ def test_repair_validate_degraded_without_pymeshlab(tmp_path):
     E = E2E(root)
     try:
         ov, of = icosphere(3, 10.0)
-        E.submit("repair_degraded", "3d.repair_validate", {"units": "mm"},
-                 {"mesh": E.upload("open.obj", obj_bytes(ov, of[:-6]))})
-        j, _ = E.wait("repair_degraded", timeout=900)
-        assert j["state"] == "done", j["error"]
-        rep = json.loads(E.final(j, "report")[0].read_text())
-        assert rep["topology"]["watertight"] and rep["topology"]["boundary_edges"] == 0
+        s, j = E.c.submit([{"name": "repair", "engine": "geometry", "op": "repair", "inputs": {"mesh": "input:mesh"},
+                            "params": {"units": "mm", "close_holes": True}}],
+                          inputs={"mesh": E.upload("open.obj", obj_bytes(ov, of[:-6]))}, title="degraded", project="WP6 e2e")
+        assert s == 201, j
+        j = E.c.wait(j["id"], states=("done", "failed", "cancelled", "interrupted"), timeout=300)
+        assert j["state"] == "done", j.get("error")
         _, rr = E.step(j, "repair")
-        assert rr["ok"]
-        blob = json.dumps(rr)
-        assert "pymeshlab" not in rr.get("metrics", {}).get("backend", "") or "fallback" in blob.lower() or "blocked" in blob.lower(), rr
+        assert rr["ok"], rr
+        assert rr["metrics"]["backend"] == "trimesh+manifold3d", rr["metrics"]["backend"]
+        assert any("pymeshlab unavailable" in w for w in rr["warnings"]), rr["warnings"]
     finally:
         E.h.stop()
