@@ -3705,12 +3705,18 @@ function renderTabs() {
     || (k === 'claude' && allowed.has('claude') && CL.available === true));
   $('tabs').innerHTML = show.map(([k, label, ic]) =>
     `<button class="${k === S.view || (k === 'lab' && S.view === 'docs') || (k === 'apps' && UNDER_MORE.has(S.view)) || (k === 'media' && UNDER_MEDIA.has(S.view)) ? 'sel' : ''}" data-view="${k}" type="button">${svg(ic)}<span>${label}</span>${k === 'claude' ? tabBadgeHtml(needsCount(CL.ov)) : ''}</button>`).join('');
+  // ONE listener on the stable #tabs (renderTabs and sideUsagePaint rewrite its
+  // children, so nothing is bound to them). The usage block is checked FIRST and
+  // the tab test is `button[data-view]`: <body> carries data-view too (the
+  // current panel), so a bare `closest('[data-view]')` from inside the block
+  // walks out of #tabs, matches <body>, "switches" to the current tab and the
+  // usage click was swallowed (everywhere but the very first paint).
   $('tabs').onclick = (ev) => {
-    const b = ev.target.closest('[data-view]');
+    if (ev.target.closest('[data-usage]')) { claudeGo('claude/usage'); return; } // the Details link's own path
+    const b = ev.target.closest('button[data-view]');
     if (b) show_(b.dataset.view);   // always the tab's root, never its last detail
-    else if (ev.target.closest('[data-usage]')) show_('claude/usage');
   };
-  $('tabs').onkeydown = (ev) => { if ((ev.key === 'Enter' || ev.key === ' ') && ev.target.matches?.('[data-usage]')) { ev.preventDefault(); show_('claude/usage'); } };
+  $('tabs').onkeydown = (ev) => { if ((ev.key === 'Enter' || ev.key === ' ') && ev.target.matches?.('[data-usage]')) { ev.preventDefault(); claudeGo('claude/usage'); } };
   sideUsagePaint();
 }
 
