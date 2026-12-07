@@ -17,3 +17,13 @@ Nothing was added on 2026-12-07; the mechanism already existed.
 2026-12-07: release site-v1.0.1 (image created 14:06Z) was deployed by running the
 updater script by hand: 300cc9fc… (2026-11-16) -> 88798ae0…. Backup of compose:
 `docker-compose.yml.bak-20261207`.
+
+2026-12-07 (CT115, noteapp, approved via the Notivelo manager): the noteapp
+update timers moved from every 5 min to every 1 min (`OnUnitActiveSec=1min`,
+`RandomizedDelaySec=5s`), per NoteApp `deploy/README.md` "Interval" on
+`ci/fast-release`. The shared template `/etc/systemd/system/noteapp-update@.timer`
+was replaced with the repo copy (no drop-in involved). Backup of the old unit:
+`/etc/systemd/system/noteapp-update@.timer.bak-20261207`. Restarted
+`noteapp-update@staging.timer` and `noteapp-update@prod.timer`; notivelo-site and
+notivelo-downloads timers untouched. Rollback: copy the `.bak-20261207` back over
+the template, `systemctl daemon-reload`, restart both timers.
