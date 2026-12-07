@@ -115,3 +115,12 @@ test('app.js: every sheet closes when the route changes, Ask manager prefills, a
   assert.match(css, /#ssheet\[hidden\]\{display:none!important\}/, 'the [hidden] guard');
   assert.match(readFileSync(new URL('../web/index.html', import.meta.url), 'utf8'), /session-sheet\.css\?v=/);
 });
+
+test('the Model pills wrap and share the row: no scroller, no clipped edge', () => {
+  const css = readFileSync(new URL('../web/assets/session-sheet.css', import.meta.url), 'utf8');
+  assert.match(css, /\.sgrow\[data-wrap\] \.sgseg\{[^}]*flex-wrap:wrap;overflow:visible/);
+  const ov = { runners: [{ id: 'wp', models: [{ value: 'claude-opus-4-8', label: 'Opus 4.8' }, { value: 'claude-opus-4-7', label: 'Opus 4.7' }] }], accounts: [], sessions: [] };
+  const html = sessionSheetHtml({ s: { ...MGR, model: 'claude-opus-4-7' }, ov });
+  assert.doesNotMatch(html, /data-v="claude-opus-4-7".*?Opus 4\.7<\/button>.*Opus 4\.7 \(current\)/s);
+  assert.match(html, /aria-checked="true" class="on" data-ss-set="model" data-v="claude-opus-4-7">Opus 4\.7 \(current\)/);
+});

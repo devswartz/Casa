@@ -37,6 +37,51 @@ export function modelOption(models, id) {
   return fam && models.some((m) => m.value === fam) ? fam : id;
 }
 
+/** family / version / flavour of a runner model option, from its id ("claude-opus-4-8", "opus[1m]") or else its label ("Opus 4.8"). null if neither parses. */
+export function parseModel(m) {
+  const v = String(m?.value ?? '').replace(/^claude-/, '');
+  let x = /^([a-z]+)(?:-(\d+)(?:-(\d{1,2}))?)?(?:-\d{8})?(\[[^\]]*\])?$/.exec(v);
+  if (x && x[2]) return { family: x[1], ver: [+x[2], +(x[3] || 0)], flavor: x[4] || '' };
+  const l = /^([A-Za-z]+) (\d+)(?:\.(\d+))?\s*(.*)$/.exec(String(m?.label ?? ''));
+  if (l) return { family: l[1].toLowerCase(), ver: [+l[2], +(l[3] || 0)], flavor: (x?.[4] || '') || l[4].trim().toLowerCase() };
+  return x ? { family: x[1], ver: null, flavor: x[4] || '' } : null;
+}
+
+const cmpVer = (a, b) => (a?.[0] ?? -1) - (b?.[0] ?? -1) || (a?.[1] ?? -1) - (b?.[1] ?? -1);
+
+/**
+ * The Model pills: one per family (and flavour, e.g. a 1M-context variant), the newest version only,
+ * labelled "Opus 4.8". Newest comes from parsing versions, so a new model shows up by itself.
+ * An unversioned alias ("opus") is kept only when its family has no versioned option.
+ * The session's current model, when it is not one of these, is added last as "Opus 4.6 (current)".
+ * Returns [[value, label], ...] and the value to mark selected.
+ */
+export function modelPills(models, curId) {
+  const best = new Map();
+  const out = [];
+  for (const m of models) {
+    const p = parseModel(m);
+    if (!p) { out.push({ m, order: out.length }); continue; }
+    const k = `${p.family}${p.flavor}`;
+    const have = best.get(k);
+    if (!have) { const e = { m, p, order: out.length }; best.set(k, e); out.push(e); continue; }
+    if (cmpVer(p.ver, have.p.ver) > 0) { have.m = m; have.p = p; }
+  }
+  const pills = out.map(({ m, p }) => {
+    const word = p?.ver ? `${p.family[0].toUpperCase()}${p.family.slice(1)} ${p.ver[0]}${p.ver[1] ? `.${p.ver[1]}` : ''}${p.flavor ? ` ${/^\[/.test(p.flavor) ? p.flavor.slice(1, -1) : p.flavor}` : ''}` : (m.label || m.value);
+    return [m.value, word];
+  });
+  const cur = modelOption(models, curId || '');
+  if (cur) {
+    const hit = pills.find(([v]) => v === cur);
+    if (!hit) {
+      const orig = models.find((m) => m.value === cur);
+      pills.push([cur, `${orig?.label || prettyModel(cur)} (current)`]);
+    }
+  }
+  return { pills, cur };
+}
+
 /**
  * Where this session's context stands. `hot` = the nudge threshold is
  * crossed (the same rule as the Usage nudge: `meter.nudge.on`, else context over the threshold).
@@ -87,9 +132,8 @@ export function sessionSheetHtml({ s = null, ov = null, online = true, meter = n
   const manager = s.role === 'manager' && !s.parent_id;
   const worker = !!s.parent_id;
   const models = (r?.models || []).filter((m) => m.value !== 'default');
-  const curModel = modelOption(models, s.model || '');
-  const modelOpts = models.length ? models.map((m) => [m.value, m.label]) : [['', modelWord(s, ov)]];
-  if (curModel && !models.some((m) => m.value === curModel)) modelOpts.unshift([curModel, prettyModel(curModel)]);
+  const { pills, cur: curModel } = modelPills(models, s.model || '');
+  const modelOpts = models.length ? pills : [['', modelWord(s, ov)]];
   const acct = s.account;
   const kind = manager ? 'Manager' : worker ? 'Worker' : 'Session';
   const usage = accountUsageLine(s, ov);
@@ -102,7 +146,7 @@ export function sessionSheetHtml({ s = null, ov = null, online = true, meter = n
     <h3>${esc(s.title)}</h3>
     <p class="sgsub">${[kind, esc(machineName(r, ov) || s.machine || s.runner), acct ? `${esc(accountLabel(acct))} subscription` : ''].filter(Boolean).join(' · ')}</p>
     ${acct && s.account_reason && !worker ? `<p class="sgsub">Picked: ${esc(s.account_reason)}</p>` : ''}
-    ${worker ? '' : `${row('Model', seg('model', modelOpts, curModel, !online))}
+    ${worker ? '' : `${row('Model', seg('model', modelOpts, curModel, !online), ' data-wrap')}
     ${row('Permissions', seg('mode', MODES.map(([k]) => [k, modeWord(k)]), s.mode, false))}`}
     ${manager ? row('Ask before deploy', `<label class="sgsw"><input type="checkbox" data-ss-askdeploy${askDeploy ? ' checked' : ''}><i></i><s>${askDeploy ? 'On' : 'Off'}</s></label>`) : ''}
     ${row('Context', `<span class="sgval${meter && contextState(meter)?.hot ? ' hot' : ''}">${esc(ctxLine || 'No numbers yet')}</span>`)}

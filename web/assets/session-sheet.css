@@ -31,6 +31,10 @@
 .sgseg button{flex:none;padding:7px 10px;border-radius:9px;font:inherit;font-size:13px;font-weight:650;color:var(--mute);cursor:pointer}
 .sgseg button.on{background:rgba(255,255,255,.16);color:var(--ink)}
 .sgseg button:disabled{opacity:.45}
+/* Model row: label above, pills share the width and wrap; never a sideways scroller */
+.sgrow[data-wrap]{flex-wrap:wrap}
+.sgrow[data-wrap] .sgseg{flex:1 1 100%;flex-wrap:wrap;overflow:visible;justify-content:stretch}
+.sgrow[data-wrap] .sgseg button{flex:1 1 auto;min-width:0;text-align:center}
 .sgsw{display:flex;align-items:center;gap:9px;cursor:pointer}
 .sgsw input{position:absolute;opacity:0;width:1px;height:1px}
 .sgsw i{width:44px;height:26px;border-radius:999px;background:rgba(255,255,255,.14);position:relative;transition:background .15s}
