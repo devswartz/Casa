@@ -249,7 +249,7 @@ the last 40 stderr lines). `gpu_busy_devon` exists only at job level (§3.3).
 | id | Runtime | GPU | Ops (initial) | Notes |
 |---|---|---|---|---|
 | `comfyui` | adapter over 61e75a7d's `C:\ComfyUI` | yes | `graph` (any API-format graph), `template` (a named graph in `scripts/harness/workflows/*/graph.json` with parameter bindings) | Custom nodes to add (WP4): `comfyui_controlnet_aux` (Depth Anything V2, DSINE normals, lineart, canny), `ComfyUI-segment-anything-2` (SAM 2.1), `ComfyUI-Florence2` (grounded masks), ComfyUI-native upscaling + Ultimate SD Upscale, Marigold (depth/normals, quality path), an inpaint crop-and-stitch node. Each pinned by commit in `scripts/harness/engines/comfyui/custom_nodes.json`. **As built (WP4):** the engine is `daemon-venv` (stdlib adapter), ops `graph`, `template`, `health`; custom nodes as listed plus `ComfyUI-KJNodes`, `ComfyUI-seamless-tiling` and the harness's own `nodes/hx_nodes` (16-bit PNG, text outputs, depth/height/normal/PBR maths); graph variants are chosen with `graph_name` (`graph.{{method}}.json`); outputs are the nodes titled `out:<name>`. `sam2`, `LLM`, `diffusers` under `ComfyUI\models` are junctions to `C:\harness\models\comfy\…` because those node packs ignore `extra_model_paths.yaml`. Details: `scripts/harness/engines/comfyui/README.md`. |
-| `geometry` | venv, Py 3.12 | no | `validate`, `repair`, `boolean`, `transform`/`scale_to`, `decimate`, `lods`, `collision`, `cadquery` (run a CadQuery script → STEP + mesh), `heightmap_to_solid`, `normal_from_height`, `export` (STL/3MF/GLB/OBJ/PLY/STEP), `preview_raster` (fallback renderer), `thickness_map` | `cadquery`, `trimesh`, `manifold3d`, `pymeshlab`, `meshoptimizer` bindings (fallback: the `gltfpack` CLI, same project), `embreex` (trimesh ray acceleration), `coacd` (convex decomposition), `lib3mf` (3MF with units). |
+| `geometry` | venv, Py 3.12 | no | `validate`, `repair`, `boolean`, `transform`/`scale_to`, `decimate`, `lods`, `collision`, `cadquery` (run a CadQuery script → STEP + mesh), `heightmap_to_solid`, `normal_from_height`, `export` (STL/3MF/GLB/OBJ/PLY/STEP), `preview_raster` (fallback renderer), `thickness_map` | `cadquery`, `trimesh`, `manifold3d`, `pymeshlab` (optional, §6.1.1), `fast_simplification`, `meshoptimizer` bindings (fallback: the `gltfpack` CLI, same project), `embreex` (trimesh ray acceleration), `coacd` (convex decomposition), `lib3mf` (3MF with units). |
 | `blender` | pinned portable **Blender 5.2 LTS** zip (5.2.1, unpacked with `tar.exe`, isolated from Devon's system install under `C:\Program Files\Blender Foundation`) | per op | `render_previews`, `uv_unwrap` (smart project / Lightmap pack / seams-from-angle), `bake` (high→low: normal, AO, curvature, base color, ORM; Cycles, cage extrusion), `retopo` (QuadriFlow or Instant Meshes CLI, then shrinkwrap), `remesh_voxel`, `sculpt_ops` (multires/voxel remesh/smooth via scripted operators), `assemble` (import, place, join, parent), `rig` (Rigify metarig fit, automatic weights; template armatures), `export_gltf`, `script` | Instant Meshes (BSD) binary ships in `engines\blender\tools\`. GPU: Cycles via OptiX, and Eevee always uses the GPU. Pure modelling scripts may declare `gpu:false` (Cycles CPU, no Eevee), so they run in the CPU class. |
 | `hunyuan3d21` | venv, Py 3.10, pinned commit | yes | `shape`, `texture` (PBR), `health` | Shape fits in 12 GB. Paint at defaults is ~21 GB (published), so it needs offload and must be benchmarked. If it cannot fit, `texture` falls back to the workflow route §8 `3d.texture.project` (ComfyUI multi-view → Blender projection bake). Needs the custom rasterizer and differentiable-renderer CUDA extensions (see §12 "Windows builds"). |
 | `sf3d` | venv, Py 3.11 | yes | `image_to_asset` (UV-unwrapped textured GLB, ~0.5 s run) | Gated on HF (Devon's step). Small VRAM, so it is the fast preview generator. |
@@ -532,7 +532,7 @@ them as outputs.
   "topology": {"watertight": true, "manifold": true, "non_manifold_edges": 0, "non_manifold_vertices": 0,
                "boundary_edges": 0, "holes": 0, "euler": 2, "genus": 0,
                "normals_consistent": true, "outward_oriented": true, "flipped_faces": 0},
-  "self_intersections": {"count": 0, "method": "pymeshlab per-face"},
+  "self_intersections": {"count": 0, "method": "pymeshlab per-face", "backend": "pymeshlab"},
   "geometry": {"bbox_mm": [84.2, 40.0, 12.5], "volume_mm3": 21890.4, "area_mm2": 9120.7,
                "centroid_mm": [0, 0, 6.1], "manifold3d_status": "NoError"},
   "wall_thickness": {"method": "ray-inward (embree, 20000 samples) + voxel SDF check @0.1 mm",
@@ -576,6 +576,44 @@ them as outputs.
   `bad_input` failure of the export step naming the failed checks, so the job
   ends `failed` with the report, heatmaps and previews kept as finals. Every
   export output carries `meta.validated` (the report's `pass`).
+
+### 6.1.1 PyMeshLab is optional (Windows App Control)
+
+PyMeshLab's plugins are unsigned DLLs, and on homepc Windows App Control / Smart App Control blocks
+some of them (`io_gltf.dll`, `filter_create.dll`, ...). Stock `import pymeshlab` loads **every**
+plugin, so each import retried every blocked DLL and could pop a "Part of this app has been
+blocked" notice at Devon. The geometry engine therefore never needs PyMeshLab, and loads it at most
+once per install. The policy itself is a security setting and is never changed or worked around.
+
+- **Probe, once.** `install.py` (or the `health` op with `{"probe_backends": true}`) runs
+  `ops/_pml_probe.py` in a child process: it loads PyMeshLab's core, then each plugin exactly once
+  (`load_plugin`), smoke-tests every filter the engine uses on a tiny mesh, and tries
+  `fast_simplification`. The result goes into `installed.json`:
+  `backends.pymeshlab = {status: ok|partial|blocked, reason, blocked_plugins[{plugin, file, error,
+  app_control}], loaded_plugins, missing_filters, runtime_plugins, probed_at}`. That is the only
+  round of notifications Devon can see. `health` (which the daemon runs at every start) no longer
+  imports PyMeshLab at all.
+- **Run time.** Ops never run the stock import. `ops/_backends.py` builds the `pymeshlab` package by
+  hand (core + only `runtime_plugins`, the plugins the probe proved loadable and the engine needs),
+  and an op uses PyMeshLab only when every filter it needs is outside `missing_filters`. An install
+  record without `backends` (older install.py) counts as not probed: fallbacks until re-probed.
+- **Fallbacks.** Each sets `metrics.backend` and adds a warning naming the unavailable backend and
+  why; results are never silently worse.
+
+| Op | PyMeshLab path | Fallback (`metrics.backend`) |
+|---|---|---|
+| `repair` | clean filters + `meshing_close_holes` | `trimesh+manifold3d`: weld within `merge_tol`, drop duplicate/degenerate faces, keep the two largest faces per non-manifold edge, fan-fill boundary loops ≤ `max_hole_edges`, fix winding, then the manifold3d rebuild. Still open → warning points at blender `remesh_voxel` |
+| `decimate`, `lods` (no UVs) | quadric edge collapse | meshoptimizer where installed (not Windows), else `fast_simplification` (quadric, has Windows wheels; in the lock). Open borders are not locked (said in the warning) |
+| `decimate`, `lods` (UVs) | `pymeshlab_tex` (texture-aware quadric) | `fast_simplification_uv`: decimate the seam-welded geometry, then give each face corner the UV of the closest source point inside the source UV chart its face centroid lies in; output split per (vertex, uv). UVs and the material/texture survive; seams can shift by up to a triangle |
+| `validate` `self_intersections` | per-face selection filter | `trimesh+scipy`: bounded uniform grid over triangle AABBs (big triangles kept out of the grid and joined per batch), pairs tested in chunks of ≤ 400k, pairs sharing a (welded) vertex skipped, exact edge/triangle tests. Same counts as PyMeshLab on the test meshes (1420/1420, 2836/2836 faces; 2.8 s, 0.6 GB peak at 655k tris). Above 60M candidate pairs or 120 s it stops: `count: null`, `limit` named, plus a warning. (A first version with an unbounded centroid broad phase reached 19 GB on a 25k-face relief and OOM-killed the CT105 runner three times on 2026-12-06; the relief now takes 0.2 s / 0.2 GB.) Coplanar overlaps are not counted. The report block carries `backend` and `fallback_reason` |
+| `collision` (CoACD proxy) | quadric | `fast_simplification` (`metrics.coacd.proxy_backend`) |
+| `script` | stock import | `import pymeshlab` in a script gets the probe's loaded plugins only (partial), or a clear `ImportError` (blocked) |
+
+Capabilities (§7) show the result per engine and per op. Test hooks: `HX_GEOMETRY_INSTALLED`
+(path of the installed.json to read) and `HX_PYMESHLAB_DENY=io_gltf,filter_clean` (the probe treats
+those plugins as blocked by App Control without loading them; `*` = the core).
+`engines/geometry/tests/fallback_smoke.py` runs the probe and every fallback op on a real PC without
+the daemon.
 
 ### 6.2 Preview renderer (blender op `render_previews`)
 
@@ -632,7 +670,26 @@ them as outputs.
   that op and model at comparable params). With none, `est_s` is `null` and
   `basis: "no benchmark"`, never a guess.
 - The static part is computed at startup and after installs. GPU, lock and
-  disk are live.
+  disk are live, and so is backend degradation (a `health` `probe_backends`
+  step rewrites the record without an install).
+- **Degraded engines** (§6.1.1): an engine whose `engine.json` declares optional
+  `backends` reports `degraded`, `degraded_ops`, `degraded_reason` and
+  `backends.<name>` (`status` ok|partial|blocked|unprobed, `reason`,
+  `missing_filters`, `blocked_plugins`, `probed_at`); each affected op carries
+  `degraded: true`, `fallback` and `degraded_reason`. Example (homepc-shaped
+  partial record):
+
+  ```json
+  {"id": "geometry", "degraded": true, "degraded_ops": ["repair", "script"],
+   "degraded_reason": "pymeshlab partial: PyMeshLab plugins blocked by Windows App Control on this PC (filter_clean, filter_create, io_gltf)",
+   "backends": {"pymeshlab": {"status": "partial", "reason": "PyMeshLab plugins blocked by Windows App Control on this PC (filter_clean, filter_create, io_gltf)",
+                              "missing_filters": ["meshing_merge_close_vertices", "…"], "blocked_plugins": ["filter_clean", "filter_create", "io_gltf"],
+                              "probed_at": "…"}},
+   "ops": {"repair": {"…": "…", "degraded": true,
+                      "fallback": "trimesh clean-up (merge vertices, drop duplicate/degenerate faces, drop faces on non-manifold edges, fan-fill holes, fix winding) + manifold3d rebuild",
+                      "degraded_reason": "PyMeshLab plugins blocked by Windows App Control on this PC (…); missing here: meshing_merge_close_vertices, …"},
+           "decimate": {"…": "…"}}}
+  ```
 
 ## 8. Workflow registry
 
@@ -1126,6 +1183,7 @@ story.
 | Devon using the GPU (game) | 409 `gpu_busy_devon` naming the processes; or visible `waiting_gpu` with `wait_for_gpu_s` | never preempts Devon, never preempts a running step |
 | GPU held by an imagegen job | `waiting_gpu`, `holder_ahead: "imagegen job …"` | and vice versa for imagegen |
 | ComfyUI down | comfyui steps `failed` `comfyui_down` with the reason; `capabilities.gpu.comfyui.up=false` | |
+| PyMeshLab plugins blocked (Windows App Control) | steps succeed through fallbacks: `metrics.backend` names the one used, a warning names the blocked backend; capabilities show `degraded` ops | probed once at install (§6.1.1); never loaded at run time; the policy is never changed |
 | Validation fails | data, not an error; `print.prepare` export refuses unless `allow_invalid` | output marked `validated:false` |
 | Library save refused | job `done`; that output's `library.error` carries casa's reason | file stays on homepc |
 | casa restarted | nothing lost (jobs on homepc) | |

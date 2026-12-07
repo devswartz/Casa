@@ -9,7 +9,10 @@ import time
 import numpy as np
 
 from . import _analysis as A
+from . import _backends as B
 from . import _io, _raster
+
+SELFX_FILTERS = ["compute_selection_by_self_intersections_per_face"]
 
 PROFILE_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "profiles")
 
@@ -24,18 +27,32 @@ def load_profile(name):
 
 
 def self_intersections(mesh, max_tris):
+    """-> {count, method, backend[, fallback_reason]}. PyMeshLab per-face where its select filter loads;
+    else (Windows App Control) the trimesh/scipy test in _selfx, saying why; count null only if both fail."""
     if len(mesh.faces) > max_tris:
-        return {"count": None, "method": "skipped: %d triangles > self_intersection_max_tris=%d"
-                                         % (len(mesh.faces), max_tris)}
+        return {"count": None, "backend": None, "method": "skipped: %d triangles > self_intersection_max_tris=%d"
+                                                           % (len(mesh.faces), max_tris)}
+    pml, why = B.pml_for(SELFX_FILTERS)
+    if pml is not None:
+        try:
+            ms = pml.MeshSet()
+            ms.add_mesh(pml.Mesh(np.asarray(mesh.vertices, float), np.asarray(mesh.faces, np.int32)))
+            ms.compute_selection_by_self_intersections_per_face()
+            return {"count": int(ms.current_mesh().selected_face_number()), "backend": "pymeshlab",
+                    "method": "pymeshlab per-face (count = faces involved in an intersection)"}
+        except Exception as e:
+            why = "pymeshlab self-intersection filter failed: %s" % e
     try:
-        import pymeshlab
-        ms = pymeshlab.MeshSet()
-        ms.add_mesh(pymeshlab.Mesh(np.asarray(mesh.vertices, float), np.asarray(mesh.faces, np.int32)))
-        ms.compute_selection_by_self_intersections_per_face()
-        return {"count": int(ms.current_mesh().selected_face_number()),
-                "method": "pymeshlab per-face (count = faces involved in an intersection)"}
+        from . import _selfx
+        found, info = _selfx.self_intersections_bounded(mesh.vertices, mesh.faces)
+        if not info["complete"]:
+            return {"count": None, "backend": "trimesh+scipy", "fallback_reason": why,
+                    "method": "stopped: %s (at least %d faces intersect; the check is bounded)" % (
+                        info["reason"], len(found)), "limit": info["reason"]}
+        return {"count": int(len(found)), "backend": "trimesh+scipy", "method": _selfx.METHOD, "fallback_reason": why}
     except Exception as e:
-        return {"count": None, "method": "unavailable: %s" % e}
+        return {"count": None, "backend": None, "method": "unavailable: pymeshlab (%s); fallback failed: %s" % (why, e),
+                "fallback_reason": why}
 
 
 def thickness_block(mesh, scale, threshold_mm, params, prev_dir, tpl):
@@ -234,7 +251,13 @@ def run(ctx):
         shutil.copy2(hm, ctx.outpath("thickness.png"))
         outs.append({"name": "thickness", "path": os.path.abspath(ctx.outpath("thickness.png")), "kind": "image/png"})
     wt = rep["wall_thickness"]
-    metrics = {"pass": rep["pass"], "profile": rep["profile"], "watertight": rep["topology"]["watertight"],
+    si = rep["self_intersections"]
+    if si.get("limit"):
+        ctx.warnings.append("validate: self_intersections not counted: the fallback check hit its limit (%s)" % si["limit"])
+    if si.get("fallback_reason"):
+        B.fallback_warning(ctx, "validate", "self_intersections via %s" % (si.get("backend") or "nothing (count null)"),
+                           si["fallback_reason"])
+    metrics = {"backend": {"self_intersections": si.get("backend")}, "pass": rep["pass"], "profile": rep["profile"], "watertight": rep["topology"]["watertight"],
                "tris": rep["counts"]["triangles"], "min_wall_mm": wt["min_mm"], "seconds": rep["seconds"],
                "failed_checks": [c["id"] for c in rep["checks"] if not c["pass"]]}
     return outs, metrics

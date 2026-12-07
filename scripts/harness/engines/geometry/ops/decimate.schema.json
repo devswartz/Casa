@@ -39,9 +39,10 @@
         "auto",
         "meshopt",
         "pymeshlab",
-        "pymeshlab_tex"
+        "pymeshlab_tex",
+        "fast_simplification"
       ],
-      "description": "auto: UV mesh -> pymeshlab_tex (keeps UVs + material), else meshopt when installed, else pymeshlab"
+      "description": "auto: UV mesh -> pymeshlab_tex (keeps UVs + material), else meshopt when installed, else pymeshlab. Where PyMeshLab is unavailable (Windows App Control) the pymeshlab backends fall back to fast_simplification (UVs reprojected per chart), with metrics.backend and a warning. fast_simplification: ask for that fallback directly."
     },
     "target_error": {
       "type": "number"

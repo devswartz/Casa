@@ -1,7 +1,7 @@
 {
   "schema": "harness.engine/1",
   "id": "geometry",
-  "title": "Geometry (CadQuery, trimesh, manifold3d, pymeshlab, CoACD, lib3mf; CPU)",
+  "title": "Geometry (CadQuery, trimesh, manifold3d, pymeshlab, fast_simplification, CoACD, lib3mf; CPU)",
   "version": "0.1.0",
   "source": {
     "repo": "https://github.com/devswartz/Casa",
@@ -290,7 +290,8 @@
       "inputs": {},
       "outputs": {
         "health": "mesh/ply"
-      }
+      },
+      "params_schema": "ops/health.schema.json"
     }
   },
   "models": [],
@@ -298,11 +299,70 @@
   "limits": [
     "CPU only; embree ray tracing via embreex",
     "meshoptimizer has no Windows wheel: UV meshes decimate with pymeshlab's texture-aware quadric on every OS; plain meshes fall back to pymeshlab quadric on Windows",
+    "pymeshlab is optional: where its plugins do not load (Windows App Control blocks unsigned DLLs) repair/decimate/lods/validate/collision use the fallbacks in backends.pymeshlab, and capabilities mark those ops degraded",
     "cadquery scripts run in a child interpreter with an import deny-list, not a sandbox",
     "wall thickness needs a watertight mesh"
   ],
   "health": {
     "op": "health",
     "timeout_s": 120
+  },
+  "backends": {
+    "pymeshlab": {
+      "description": "PyMeshLab (MeshLab filters). Its plugins are unsigned DLLs that Windows App Control may block, so install.py probes them once in a child process and records backends.pymeshlab in installed.json; ops load only plugins that probe proved loadable and fall back otherwise.",
+      "plugins": [
+        "filter_clean",
+        "filter_meshing",
+        "filter_select",
+        "io_base"
+      ],
+      "ops": {
+        "repair": {
+          "filters": [
+            "meshing_remove_duplicate_faces",
+            "meshing_merge_close_vertices",
+            "meshing_remove_duplicate_vertices",
+            "meshing_remove_null_faces",
+            "meshing_repair_non_manifold_edges",
+            "meshing_repair_non_manifold_vertices",
+            "meshing_remove_unreferenced_vertices",
+            "meshing_close_holes"
+          ],
+          "fallback": "trimesh clean-up (merge vertices, drop duplicate/degenerate faces, drop faces on non-manifold edges, fan-fill holes, fix winding) + manifold3d rebuild"
+        },
+        "decimate": {
+          "filters": [
+            "meshing_decimation_quadric_edge_collapse",
+            "meshing_decimation_quadric_edge_collapse_with_texture",
+            "load_new_mesh"
+          ],
+          "fallback": "fast_simplification quadric; UV meshes keep UVs by reprojecting them from the source chart (meshoptimizer first for plain meshes where installed)"
+        },
+        "lods": {
+          "filters": [
+            "meshing_decimation_quadric_edge_collapse",
+            "meshing_decimation_quadric_edge_collapse_with_texture",
+            "load_new_mesh"
+          ],
+          "fallback": "fast_simplification quadric per LOD; UV meshes keep UVs by reprojection"
+        },
+        "validate": {
+          "filters": [
+            "compute_selection_by_self_intersections_per_face"
+          ],
+          "fallback": "self_intersections via a scipy KD-tree broad phase + exact edge/triangle test (coplanar overlaps not counted)"
+        },
+        "collision": {
+          "filters": [
+            "meshing_decimation_quadric_edge_collapse"
+          ],
+          "fallback": "CoACD proxy decimated with fast_simplification"
+        },
+        "script": {
+          "filters": [],
+          "fallback": "`import pymeshlab` in a script loads only the plugins that loaded at the probe, or raises ImportError when PyMeshLab is unavailable"
+        }
+      }
+    }
   }
 }

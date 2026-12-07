@@ -57,7 +57,9 @@
         "est_s": {"type": "object", "required": ["basis"],
                   "properties": {"cold": {"type": ["number", "null"]}, "warm": {"type": ["number", "null"]},
                                  "typical": {"type": ["number", "null"]}, "basis": {"type": "string"}}},
-        "params_schema": {"type": ["object", "null"]}
+        "params_schema": {"type": ["object", "null"]},
+        "degraded": {"type": "boolean", "description": "true: an optional backend of this op is unavailable on this PC; the op still runs through `fallback`."},
+        "fallback": {"type": "string"}, "degraded_reason": {"type": "string"}
       }
     },
     "engine": {
@@ -68,7 +70,15 @@
         "health_error": {"type": ["string", "null"]}, "gpu": {"type": "boolean"},
         "ops": {"type": "object", "additionalProperties": {"$ref": "#/$defs/op"}},
         "limits": {"type": "array", "items": {"type": "string"}},
-        "licence": {"$ref": "common.schema.json#/$defs/licence_id"}
+        "licence": {"$ref": "common.schema.json#/$defs/licence_id"},
+        "degraded": {"type": "boolean", "description": "Some ops run on fallbacks because an optional backend is unavailable here (degraded_ops, ops.<op>.fallback)."},
+        "degraded_ops": {"type": "array", "items": {"type": "string"}}, "degraded_reason": {"type": "string"},
+        "backends": {"type": "object", "additionalProperties": {
+          "type": "object", "required": ["status", "reason"],
+          "properties": {"status": {"enum": ["ok", "partial", "blocked", "unprobed"]}, "reason": {"type": ["string", "null"]},
+                         "missing_filters": {"type": "array", "items": {"type": "string"}},
+                         "blocked_plugins": {"type": "array", "items": {"type": "string"}},
+                         "probed_at": {"type": ["string", "null"]}}}}
       }
     },
     "model": {

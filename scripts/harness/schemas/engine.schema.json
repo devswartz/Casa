@@ -48,6 +48,21 @@
     "health": {
       "type": "object", "required": ["op", "timeout_s"], "additionalProperties": false,
       "properties": {"op": {"$ref": "common.schema.json#/$defs/op_name"}, "timeout_s": {"type": "integer", "minimum": 1}}
+    },
+    "backends": {
+      "type": "object",
+      "description": "Optional native backends that may be unavailable on a PC (e.g. PyMeshLab plugins blocked by Windows App Control). install.py records each one's probe as installed.json backends.<name> {status: ok|partial|blocked, reason, missing_filters, blocked_plugins}; capabilities marks the listed ops degraded when the backend is blocked/unprobed, or partial and missing one of the op's filters (an op with no filters: whenever the backend is not ok).",
+      "additionalProperties": {
+        "type": "object", "required": ["ops"],
+        "properties": {
+          "description": {"type": "string"},
+          "plugins": {"type": "array", "items": {"type": "string"}},
+          "ops": {"type": "object", "propertyNames": {"$ref": "common.schema.json#/$defs/op_name"},
+                  "additionalProperties": {"type": "object", "required": ["fallback"], "additionalProperties": false,
+                                           "properties": {"filters": {"type": "array", "items": {"type": "string"}},
+                                                          "fallback": {"type": "string"}}}}
+        }
+      }
     }
   },
   "$defs": {

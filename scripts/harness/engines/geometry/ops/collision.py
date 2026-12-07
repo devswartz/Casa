@@ -15,6 +15,7 @@ import time
 import numpy as np
 import trimesh
 
+from . import _backends as B
 from . import _io
 
 
@@ -68,19 +69,31 @@ def _inline(verts, faces, kw):
 
 
 def _proxy(mesh, target):
-    """Quadric-decimated copy used as CoACD input (collision does not need render detail)."""
+    """Quadric-decimated copy used as CoACD input (collision does not need render detail).
+    -> (mesh, backend, fallback reason or None). PyMeshLab where its quadric filter loads, else
+    fast_simplification (Windows App Control; see _backends.py), else the full mesh."""
     if not target or len(mesh.faces) <= target * 1.1:
-        return mesh
-    try:
-        import pymeshlab
-        ms = pymeshlab.MeshSet()
-        ms.add_mesh(pymeshlab.Mesh(np.asarray(mesh.vertices, float), np.asarray(mesh.faces, np.int32)))
-        ms.meshing_decimation_quadric_edge_collapse(targetfacenum=int(target), preservenormal=True)
-        m = ms.current_mesh()
-        out = trimesh.Trimesh(m.vertex_matrix(), m.face_matrix(), process=False)
-        return out if len(out.faces) else mesh
-    except Exception:
-        return mesh
+        return mesh, "none", None
+    pml, why = B.pml_for(["meshing_decimation_quadric_edge_collapse"])
+    if pml is not None:
+        try:
+            ms = pml.MeshSet()
+            ms.add_mesh(pml.Mesh(np.asarray(mesh.vertices, float), np.asarray(mesh.faces, np.int32)))
+            ms.meshing_decimation_quadric_edge_collapse(targetfacenum=int(target), preservenormal=True)
+            m = ms.current_mesh()
+            out = trimesh.Trimesh(m.vertex_matrix(), m.face_matrix(), process=False)
+            if len(out.faces):
+                return out, "pymeshlab", None
+            why = "pymeshlab quadric returned no faces"
+        except Exception as e:
+            why = "pymeshlab quadric failed: %s" % e
+    ok, fs_why = B.module_status("fast_simplification")
+    if ok:
+        from .decimate import _fast
+        out, _ = _fast(mesh, target)
+        if len(out.faces):
+            return out, "fast_simplification", why
+    return mesh, "none (full mesh)", "%s; fast_simplification: %s" % (why, fs_why or "returned no faces")
 
 
 def run(ctx):
@@ -97,7 +110,10 @@ def run(ctx):
         metrics["hull"] = {"tris": int(len(h.faces)), "volume": float(h.volume),
                            "convexity": float(mesh.volume / h.volume) if mesh.is_watertight and h.volume > 0 else None}
     if mode in ("coacd", "both"):
-        src = _proxy(mesh, int(p.get("proxy_tris", 2000)))
+        src, proxy_backend, why = _proxy(mesh, int(p.get("proxy_tris", 2000)))
+        metrics["backend"] = {"proxy": proxy_backend}
+        if why:
+            B.fallback_warning(ctx, "collision", "%s for the CoACD proxy" % proxy_backend, why)
         verts = np.asarray(src.vertices, float)
         faces = np.asarray(src.faces, np.int32)
         kw = dict(threshold=float(p.get("threshold", 0.05)), max_convex_hull=int(p.get("max_convex_hull", 16)),
@@ -133,5 +149,5 @@ def run(ctx):
                      "meta": {"parts": len(parts), "units": loaded.units, **({"timed_out": True} if timed_out else {})}})
         metrics["coacd"] = {"parts": len(parts), "tris": int(sum(len(f) for _, f in parts)),
                             "parts_volume": float(vol), "threshold": kw["threshold"],
-                            "proxy_tris": int(len(faces)), "seconds": secs, "timed_out": timed_out}
+                            "proxy_tris": int(len(faces)), "proxy_backend": proxy_backend, "seconds": secs, "timed_out": timed_out}
     return outs, metrics

@@ -98,12 +98,32 @@ class Capabilities:
         return {"free_gb": round(shutil.disk_usage(self.cfg.root).free / 1e9, 1), "harness_gb": d["harness_gb"],
                 "floor_gb": self.cfg["disk_floor_gb"], "cap_gb": self.cfg["disk_cap_gb"]}
 
+    def degraded(self, engines):
+        """Copies of the cached engine entries with live backend degradation (engines.Engine.degradation)."""
+        out = []
+        for ent in engines:
+            e = self.reg.get(ent["id"])
+            deg = e.degradation() if e is not None else {"backends": {}, "ops": {}}
+            ent = dict(ent, degraded=bool(deg["ops"]), degraded_ops=sorted(deg["ops"]))
+            if deg["backends"]:
+                ent["backends"] = deg["backends"]
+            if deg["ops"]:
+                ent["degraded_reason"] = "; ".join(sorted({"%s %s: %s" % (n, b["status"], b["reason"])
+                                                           for n, b in deg["backends"].items() if b["status"] != "ok"}))
+                ops = {}
+                for name, od in ent["ops"].items():
+                    d = deg["ops"].get(name)
+                    ops[name] = dict(od, degraded=True, fallback=d["fallback"], degraded_reason=d["reason"]) if d else od
+                ent["ops"] = ops
+            out.append(ent)
+        return out
+
     def build(self):
         s = self.static()
         g, errs = self.gpu()
         doc = {"schema": "harness.capabilities/1", "generated_at": util.now_iso(),
                "harness_commit": self.hostinfo.commit, "harness_dirty": self.hostinfo.dirty, "api": API,
-               "gpu": g, "disk": self.disk(), "engines": s["engines"], "models": s["models"],
+               "gpu": g, "disk": self.disk(), "engines": self.degraded(s["engines"]), "models": s["models"],
                "workflows": s["workflows"], "assets": self.assets.counts(),
                "limits": {k: self.cfg[k] for k in ("max_upload_bytes", "chunk_bytes", "max_steps", "max_queue",
                                                    "step_timeout_max_s", "job_timeout_max_s", "cpu_slots", "gpu_slots",
