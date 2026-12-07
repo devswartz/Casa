@@ -210,12 +210,22 @@ has a reason a person can act on.
    `endpoint_missing` ("the TV box doesn't have the Play on TV endpoint
    yet"). Any other 404 or 503 is `launcher_error` with the box's reason.
    A 401 or 403 is `launcher_refused`.
-3. HA `script.tv_power_on_safe`, wait `CASA_TV_INPUT_DELAY_MS` (8 s), then
-   `script.tv_select_input {source: "HDMI 2"}`. These are blocking REST service
-   calls with a 60 s timeout, so a script error fails the job. If casa has no
-   HA, a warning says to switch the TV on by hand.
-4. Polls Jellyfin `GET /Sessions` every 1.5 s, up to 30 s, for
-   `DeviceName == tvbox` with `SupportsRemoteControl`.
+3. TV on. casa reads the TV's state from HA (`CASA_TV_HA_ENTITY`, default
+   `media_player.living_room_living_room_tv`; unreadable = treated as "maybe
+   off"). Job message "Turning on the TV…". `script.tv_power_on_safe` runs
+   (retried once after 3 s if it errors: a TV asleep on the network can drop
+   the first command), then casa polls the TV's state until it is no longer
+   off (up to 20 s; still off = `tv_on_failed` "it still reports off"), then
+   waits `CASA_TV_INPUT_DELAY_MS` (8 s) **only if it just turned the TV on**.
+   Message "Switching the TV to HDMI 2…", `script.tv_select_input
+   {source: "HDMI 2"}` (also retried once). An already-on TV skips the wait.
+   If casa has no HA, a warning says to switch the TV on by hand.
+4. Polls Jellyfin `GET /Sessions` every 1.5 s, up to 45 s
+   (`CASA_TV_SESSION_TIMEOUT_MS`), for `DeviceName == tvbox` with
+   `SupportsRemoteControl`. Message "Opening Jellyfin…". Halfway with no
+   session it calls `POST /v1/play/prepare` again (idempotent) to open Jellyfin.
+   If the job fails after casa turned the TV on, the TV is left on and the
+   reason ends with "The TV is on."
 5. `POST /Sessions/{id}/Playing?playCommand=PlayNow&itemIds=<ids>&startPositionTicks=<ticks>`
    (server credential).
 

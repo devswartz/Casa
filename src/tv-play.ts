@@ -53,6 +53,9 @@ export interface TvConfig {
   haPowerScript: string;
   haInputScript: string;
   haInput: string;
+  /** media_player whose state says whether the TV is on ('' = state is not read). */
+  haTvEntity: string;
+  /** Settle time after the TV reports on, before switching input (only when casa just turned it on). */
   inputDelayMs: number;
   sessionTimeoutMs: number;
   /** How long the TV may take to report the item playing after PlayNow. */
@@ -74,8 +77,9 @@ export function tvConfigFromEnv(e: NodeJS.ProcessEnv = process.env): TvConfig {
     haPowerScript: (e.CASA_TV_HA_POWER_SCRIPT ?? 'script.tv_power_on_safe').trim(),
     haInputScript: (e.CASA_TV_HA_INPUT_SCRIPT ?? 'script.tv_select_input').trim(),
     haInput: (e.CASA_TV_HA_INPUT ?? '').trim() || 'HDMI 2',
+    haTvEntity: (e.CASA_TV_HA_ENTITY ?? e.CASA_TV_VOLUME_ENTITY ?? '').trim() || 'media_player.living_room_living_room_tv',
     inputDelayMs: num(e.CASA_TV_INPUT_DELAY_MS, 8_000),
-    sessionTimeoutMs: num(e.CASA_TV_SESSION_TIMEOUT_MS, 30_000),
+    sessionTimeoutMs: num(e.CASA_TV_SESSION_TIMEOUT_MS, 45_000),
     startTimeoutMs: num(e.CASA_TV_START_TIMEOUT_MS, 45_000),
     pollMs: num(e.CASA_TV_POLL_MS, 1_500),
   };
@@ -105,6 +109,8 @@ export interface TvJob {
   error: { code: TvErrorCode; reason: string } | null;
   /** Non-fatal things worth saying (e.g. casa can't switch the TV on). */
   warnings: string[];
+  /** True once casa has switched the TV on for this job (so a later failure can say it is on). */
+  tv_turned_on: boolean;
   queued: number;
   start_sec: number;
   created: number;
@@ -245,7 +251,7 @@ export class TvPlay {
     const job: TvJob = {
       id: `tv${t.toString(36)}${(++seq).toString(36)}`,
       user, item_id: itemId, item_name: '', state: 'running', step: 'preparing',
-      message: 'Getting the TV box ready…', error: null, warnings: [], queued: 0, start_sec: 0, created: t, updated: t,
+      message: 'Getting the TV box ready…', error: null, warnings: [], tv_turned_on: false, queued: 0, start_sec: 0, created: t, updated: t,
     };
     this.jobs.set(job.id, job);
     const p = this.run(job, Boolean(opts.fromStart)).finally(() => this.running.delete(job.id));
@@ -292,8 +298,8 @@ export class TvPlay {
       await this.tvOn(job);
 
       // 3. wait for the TV's Jellyfin
-      this.set(job, 'starting_jellyfin', prep === 'ready' ? 'Connecting to Jellyfin on the TV…' : 'Starting Jellyfin…');
-      const session = await this.waitForSession();
+      this.set(job, 'starting_jellyfin', prep === 'ready' ? 'Connecting to Jellyfin on the TV…' : 'Opening Jellyfin…');
+      const session = await this.waitForSession(job);
 
       // 4. play
       this.set(job, 'sending', `Sending to the ${this.cfg.name}…`);
@@ -320,6 +326,10 @@ export class TvPlay {
     } catch (e) {
       job.state = 'failed';
       job.error = toTvError(e);
+      // The TV is left on (they are about to watch): say so, so nobody wonders.
+      if (job.tv_turned_on && ['no_session', 'play_refused', 'not_started', 'jellyfin_error'].includes(job.error.code)) {
+        job.error.reason += ' The TV is on.';
+      }
       this.set(job, 'failed', job.error.reason);
     }
   }
@@ -356,18 +366,59 @@ export class TvPlay {
     return body;
   }
 
-  /** HA scripts, blocking: each verifies itself and errors visibly. */
+  /** HA's idea of the TV: true on, false off/unavailable/unknown, null = not readable (not configured, HA down). */
+  private async tvIsOn(): Promise<boolean | null> {
+    if (!this.cfg.haTvEntity) return null;
+    try {
+      const res = await this.f(`${this.cfg.haUrl}/api/states/${encodeURIComponent(this.cfg.haTvEntity)}`, {
+        headers: { Authorization: `Bearer ${this.cfg.haToken}` }, signal: AbortSignal.timeout(8_000),
+      });
+      if (!res.ok) return null;
+      const st = String(((await res.json()) as { state?: string }).state ?? '');
+      return !['off', 'unavailable', 'unknown', ''].includes(st);
+    } catch { return null; }
+  }
+
+  /** Run an HA script; one retry after a short pause (a TV that was asleep on the network drops the first command). */
+  private async haScriptRetry(entity: string, data: Record<string, unknown>, code: TvErrorCode, what: string): Promise<void> {
+    try { await this.haScript(entity, data, code, what); } catch (e) {
+      if (!(e instanceof TvError)) throw e;
+      await this.sleep(3_000);
+      await this.haScript(entity, data, code, what);
+    }
+  }
+
+  /**
+   * TV on + input. The scripts wait and verify for themselves; on top of them
+   * casa reads the TV's real state (never trusting the first answer), retries a
+   * failed script once, and only settles for as long as a cold start needs.
+   */
   private async tvOn(job: TvJob): Promise<void> {
     if (this.cfg.haUrl === '' || this.cfg.haToken === '') {
       job.warnings.push("casa can't switch the TV on (no Home Assistant configured): turn it on and pick HDMI 2 yourself.");
       return;
     }
+    let wasOn: boolean | null = null;
     if (this.cfg.haPowerScript) {
-      await this.haScript(this.cfg.haPowerScript, {}, 'tv_on_failed', "Couldn't turn on the TV");
-      if (this.cfg.inputDelayMs > 0) await this.sleep(this.cfg.inputDelayMs);
+      wasOn = await this.tvIsOn();
+      if (wasOn !== true) this.set(job, 'tv_on', 'Turning on the TV…');
+      await this.haScriptRetry(this.cfg.haPowerScript, {}, 'tv_on_failed', "Couldn't turn on the TV");
+      if (wasOn !== true) {
+        job.tv_turned_on = wasOn === false;
+        // Wait for the TV itself to say it is on (the script already waited; this is the check).
+        const until = this.now() + 20_000;
+        for (;;) {
+          const on = await this.tvIsOn();
+          if (on !== false) break; // on, or unreadable: carry on as before
+          if (this.now() >= until) throw new TvError('tv_on_failed', "Couldn't turn on the TV: it still reports off after the power command and the backup. Is it plugged in?");
+          await this.sleep(this.cfg.pollMs);
+        }
+        if (this.cfg.inputDelayMs > 0) await this.sleep(this.cfg.inputDelayMs);
+      }
     }
     if (this.cfg.haInputScript) {
-      await this.haScript(this.cfg.haInputScript, { source: this.cfg.haInput }, 'tv_input_failed', `Couldn't switch the TV to ${this.cfg.haInput}`);
+      this.set(job, 'tv_on', `Switching the TV to ${this.cfg.haInput}…`);
+      await this.haScriptRetry(this.cfg.haInputScript, { source: this.cfg.haInput }, 'tv_input_failed', `Couldn't switch the TV to ${this.cfg.haInput}`);
     }
   }
 
@@ -392,14 +443,30 @@ export class TvPlay {
     }
   }
 
-  /** Poll /Sessions until the TV's controllable session appears. */
-  private async waitForSession(): Promise<JfSession> {
-    const until = this.now() + this.cfg.sessionTimeoutMs;
+  /**
+   * Poll /Sessions until the TV's controllable session appears. Halfway, if
+   * there is still none, ask the box to open Jellyfin again (idempotent: a
+   * running Jellyfin is never relaunched), because a cold box or a TV that was
+   * off can swallow the first launch.
+   */
+  private async waitForSession(job: TvJob): Promise<JfSession> {
+    const t0 = this.now();
+    const until = t0 + this.cfg.sessionTimeoutMs;
+    let relaunched = false;
     for (;;) {
       const s = findTvSession(await this.media.sessions(), this.cfg.jellyfinDevice);
       if (s) return s;
-      if (this.now() >= until) {
-        throw new TvError('no_session', `The TV isn't ready: Jellyfin didn't come up on it within ${Math.round(this.cfg.sessionTimeoutMs / 1000)} s. Open Jellyfin on the TV and try again.`);
+      const t = this.now();
+      if (t >= until) {
+        throw new TvError('no_session', `The TV isn't ready: Jellyfin didn't open on it within ${Math.round(this.cfg.sessionTimeoutMs / 1000)} s. Open Jellyfin on the TV and try again.`);
+      }
+      if (!relaunched && t - t0 >= this.cfg.sessionTimeoutMs / 2) {
+        relaunched = true;
+        this.set(job, 'starting_jellyfin', 'Opening Jellyfin…');
+        try { await this.prepare(); } catch (e) {
+          if (e instanceof TvError && e.code === 'busy') throw e; // something else took the box meanwhile
+          // otherwise keep waiting: the original launch may still land
+        }
       }
       await this.sleep(this.cfg.pollMs);
     }
