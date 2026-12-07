@@ -165,6 +165,14 @@ export interface Visit {
   /** The saved place behind `held_name`, when it is one. */
   held_place_id: string | null;
   /**
+   * Where a held gap's silence was spent: the last fix before it (the same
+   * point the name above was derived from), so tapping the row can show the
+   * place on the map. Null on every other row. Nothing the day's own track
+   * does not already carry.
+   */
+  held_lat: number | null;
+  held_lon: number | null;
+  /**
    * An unnamed, non-gap row's area from its own lat/lon ("Near Oshkosh,
    * WI"), named on this server from the built-in town list
    * (src/area-names.ts). Null on a saved place, a gap, or a row with no
@@ -3763,6 +3771,8 @@ export class People {
           kind,
           held_name: held?.name ?? null,
           held_place_id: held?.place_id ?? null,
+          held_lat: held?.lat ?? null,
+          held_lon: held?.lon ?? null,
         };
       }),
       track: t.track,
@@ -3806,6 +3816,8 @@ export class People {
       kind: r.gap === 1 ? 'gap' : 'stay',
       held_name: null,
       held_place_id: null,
+      held_lat: null,
+      held_lon: null,
     };
   }
 
@@ -3836,7 +3848,8 @@ export class People {
    *
    * Read-time only: no schema change, the stored hole is untouched.
    */
-  private heldGap(person: string, r: VisitRow, afterDrive = false): { name: string; place_id: string | null } | null {
+  private heldGap(person: string, r: VisitRow, afterDrive = false):
+  { name: string; place_id: string | null; lat: number; lon: number } | null {
     if (r.left_ms === null || r.left_ms - r.arrived_ms >= HELD_MAX_MS) return null;
     const before = this.db.prepare(
       'SELECT ts,lat,lon,speed,place_id FROM location_points WHERE person=? AND ts<=? ORDER BY ts DESC LIMIT 1',
@@ -3849,9 +3862,9 @@ export class People {
     if (!afterDrive && before.speed !== null && before.speed >= HELD_SLOW_MPS) return null;
     if (haversineM(before.lat, before.lon, after.lat, after.lon) > HELD_NEAR_M) return null;
     const id = r.last_place ?? before.place_id;
-    if (id !== null) return { name: this.placeName(id), place_id: id };
+    if (id !== null) return { name: this.placeName(id), place_id: id, lat: before.lat, lon: before.lon };
     const town = namedArea(before.lat, before.lon) ?? namedArea(after.lat, after.lon);
-    return town ? { name: town, place_id: null } : null;
+    return town ? { name: town, place_id: null, lat: before.lat, lon: before.lon } : null;
   }
 
   track(key: string, fromMs: number, toMs: number, max: number): { track: TrackPoint[]; truncated: boolean } {
