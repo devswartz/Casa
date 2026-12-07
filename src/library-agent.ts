@@ -197,7 +197,16 @@ export function registerLibraryAgentRoutes(app: FastifyInstance, d: LibraryAgent
         await new Promise<void>((resolve, reject) => {
           const out = createWriteStream(u.tmp, { flags: u.received ? 'a' : 'w', mode: 0o640 });
           let n = 0;
-          const bad = (e: Error) => { body.unpipe?.(out); out.destroy(); (body as { resume?: () => void }).resume?.(); reject(e); };
+          // Settle only once the file handle is closed: destroy() on a stream still opening
+          // would otherwise create the .part AFTER the caller's cleanup unlinked it.
+          let failed = false;
+          const bad = (e: Error) => {
+            if (failed) return;
+            failed = true;
+            body.unpipe?.(out); (body as { resume?: () => void }).resume?.();
+            out.once('close', () => reject(e));
+            out.destroy();
+          };
           body.on('data', (c: Buffer) => {
             n += c.length;
             if (n > PART_BYTES || u.received + n > u.size) return bad(fail(413, 'too_large', `more bytes than the ${u.size} declared`));
@@ -208,7 +217,7 @@ export function registerLibraryAgentRoutes(app: FastifyInstance, d: LibraryAgent
           body.on('end', () => { ended = true; });
           body.on('close', () => { if (!ended) bad(new Error('the connection closed mid-part')); });
           body.on('error', bad); out.on('error', bad);
-          out.on('finish', () => { u.received += n; resolve(); });
+          out.on('close', () => { if (!failed) { u.received += n; resolve(); } });
           body.pipe(out);
         });
       } catch (e) {
