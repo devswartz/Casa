@@ -12,12 +12,12 @@
  * Nothing here picks a track unless the person did. A failure (the play call,
  * the stream, the progress report) is drawn on screen with its reason.
  */
-import { esc } from './parts.js?v=63';
-import { svg } from './icons.js?v=63';
-import { errorHtml, methodBadges, normError, playBody, reportBody, trackSelect } from './movies-view.js?v=63';
+import { esc } from './parts.js?v=64';
+import { svg } from './icons.js?v=64';
+import { errorHtml, methodBadges, normError, playBody, reportBody, trackSelect } from './movies-view.js?v=64';
 
 const REPORT_EVERY_MS = 10_000;
-const HLS_SRC = '/assets/vendor/hls.min.js?v=63';
+const HLS_SRC = '/assets/vendor/hls.min.js?v=64';
 
 let hlsLoad = null;
 /** hls.js, loaded once. Resolves to the Hls class, or null where MSE is unavailable. */

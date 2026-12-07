@@ -124,3 +124,27 @@ test('the Model pills wrap and share the row: no scroller, no clipped edge', () 
   assert.doesNotMatch(html, /data-v="claude-opus-4-7".*?Opus 4\.7<\/button>.*Opus 4\.7 \(current\)/s);
   assert.match(html, /aria-checked="true" class="on" data-ss-set="model" data-v="claude-opus-4-7">Opus 4\.7 \(current\)/);
 });
+
+test('Compact / Hand off in "Usage details" are tappable while a turn runs (bug: both were disabled, so tapping did nothing)', () => {
+  const m = { ...METER, controllable: true };
+  const html = sessionSheetHtml({ s: { ...MGR, status: 'running' }, ov: OV, online: true, meter: m });
+  const btn = (attr) => html.match(new RegExp(`<button[^>]*${attr}[^>]*>`))[0];
+  assert.doesNotMatch(btn('data-ucompact'), /disabled/, 'a running turn queues /compact');
+  assert.doesNotMatch(btn('data-ufresh'), /disabled/);
+  assert.match(html, /Compact after this turn/);
+  // queued: a visible state, button inert
+  const q = sessionSheetHtml({ s: { ...MGR, status: 'running' }, ov: OV, online: true, meter: m, compactQ: true });
+  assert.match(q, /data-ucompact disabled>Compact queued…/);
+  assert.match(q, /runs when the current turn ends/);
+  // offline: disabled, and the card says why
+  const off = sessionSheetHtml({ s: MGR, ov: OV, online: false, meter: m });
+  assert.match(off.match(/<button[^>]*data-ucompact[^>]*>/)[0], /disabled/);
+  assert.match(off, /machine is offline/);
+});
+
+test('app.js: Compact shows sending / queued state and a failure banner, never silence', () => {
+  const app = readFileSync(new URL('../web/assets/app.js', import.meta.url), 'utf8');
+  assert.match(app, /Compact: sending…/);
+  assert.match(app, /Will compact after this turn/);
+  assert.match(app, /catch \(err\) \{ banner\(`compact: /);
+});

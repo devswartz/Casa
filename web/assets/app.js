@@ -6,43 +6,43 @@
  * it renders whatever /api/v1/rooms returns, so the curated list and the
  * policy decide what exists, never this file.
  */
-import './shell.js?v=63';   // desktop sidebar furniture, keyboard, service worker — see shell.js
-import { hueOf, svg } from './icons.js?v=63';
-import { labDetailHtml, labLibraryCardHtml, labOverviewHtml } from './lab-view.js?v=63';
-import { maintCaseDetailHtml, maintHtml } from './maint-view.js?v=63';
-import { cameraDetailHtml, camerasHtml, liveHtml, olderHtml, playerHtml } from './cameras-view.js?v=63';
-import { SPEEDS, clockOf } from './timeline-view.js?v=63';
-import { moneyCategoryHtml, moneyHtml, moneyLockedHtml } from './money-view.js?v=63';
-import { appDetailHtml, appsHtml } from './apps-view.js?v=63';
-import { detailHtml } from './thing-view.js?v=63';
-import { clampLevel, createLevelControl, intent, levelFromX, levelOfState, thumbX } from './slider.js?v=63';
-import { createMoviesTab } from './movies-tab.js?v=63';
-import { createBooksTab } from './books-tab.js?v=63';
-import { createBooksPlayer } from './books-player.js?v=63';
-import { SECTION_KEY, pickSection, sectionOf, switcherHtml } from './media-view.js?v=63';
-import { createMapTab, standDownIfRevoked } from './map-view.js?v=63';
+import './shell.js?v=64';   // desktop sidebar furniture, keyboard, service worker — see shell.js
+import { hueOf, svg } from './icons.js?v=64';
+import { labDetailHtml, labLibraryCardHtml, labOverviewHtml } from './lab-view.js?v=64';
+import { maintCaseDetailHtml, maintHtml } from './maint-view.js?v=64';
+import { cameraDetailHtml, camerasHtml, liveHtml, olderHtml, playerHtml } from './cameras-view.js?v=64';
+import { SPEEDS, clockOf } from './timeline-view.js?v=64';
+import { moneyCategoryHtml, moneyHtml, moneyLockedHtml } from './money-view.js?v=64';
+import { appDetailHtml, appsHtml } from './apps-view.js?v=64';
+import { detailHtml } from './thing-view.js?v=64';
+import { clampLevel, createLevelControl, intent, levelFromX, levelOfState, thumbX } from './slider.js?v=64';
+import { createMoviesTab } from './movies-tab.js?v=64';
+import { createBooksTab } from './books-tab.js?v=64';
+import { createBooksPlayer } from './books-player.js?v=64';
+import { SECTION_KEY, pickSection, sectionOf, switcherHtml } from './media-view.js?v=64';
+import { createMapTab, standDownIfRevoked } from './map-view.js?v=64';
 import {
   ago, askHtml, attachVerdict, composerHtml, composerModel, isHeic, MAX_IMAGES, extComposer, extHeadHtml, extViewState, latestTodos, listHtml, logHtml, machineName, md, mergeSessions, wakeButtonHtml, wakeResultHtml,
   browseRowsHtml, newHtml, newProjectHtml, sessionHeadHtml, todoHtml,
-} from './claude-view.js?v=63';
-import { archiveConfirm, archivedHtml, deleteConfirm, handoffDocHtml, handoffSheetHtml, handoffTarget, movedHtml } from './handoff-view.js?v=63';
-import { needsCount, tabBadgeHtml, wireNeeds } from './needs-view.js?v=63';
-import { defaultsHtml, teamPageHtml, teamStripHtml, workerHeadHtml } from './team-view.js?v=63';
-import { machinesSectionHtml, updateConfirm } from './machines-view.js?v=63';
-import { followDom } from './claude-scroll.js?v=63';
-import { connLine, liveSocket } from './claude-live.js?v=63';
-import { DraftStore, draftKey, guardComposerFocus, patchComposer, restoreText } from './composer.js?v=63';
-import { goBack, goTo, replaceWith } from './claude-nav.js?v=63';
-import { ChatCache, earlierQuery, syncQuery } from './claude-cache.js?v=63';
-import { askManagerDraft, composerChipsHtml, limitBanner, readAlongHtml, sessionSheetHtml } from './session-sheet.js?v=63';
-import { meterHtml, settingsHtml, usageHtml } from './usage-view.js?v=63';
-import { alertsHtml } from './alerts-view.js?v=63';
-import { mountFun } from './fun-view.js?v=63';
+} from './claude-view.js?v=64';
+import { archiveConfirm, archivedHtml, deleteConfirm, handoffDocHtml, handoffSheetHtml, handoffTarget, movedHtml } from './handoff-view.js?v=64';
+import { needsCount, tabBadgeHtml, wireNeeds } from './needs-view.js?v=64';
+import { defaultsHtml, teamPageHtml, teamStripHtml, workerHeadHtml } from './team-view.js?v=64';
+import { machinesSectionHtml, updateConfirm } from './machines-view.js?v=64';
+import { followDom } from './claude-scroll.js?v=64';
+import { connLine, liveSocket } from './claude-live.js?v=64';
+import { DraftStore, draftKey, guardComposerFocus, patchComposer, restoreText } from './composer.js?v=64';
+import { goBack, goTo, replaceWith } from './claude-nav.js?v=64';
+import { ChatCache, earlierQuery, syncQuery } from './claude-cache.js?v=64';
+import { askManagerDraft, composerChipsHtml, limitBanner, readAlongHtml, sessionSheetHtml } from './session-sheet.js?v=64';
+import { meterHtml, settingsHtml, usageHtml } from './usage-view.js?v=64';
+import { alertsHtml } from './alerts-view.js?v=64';
+import { mountFun } from './fun-view.js?v=64';
 /* Docs, History, Smart alerts and Wrapped are opened rarely, so they are NOT
    static imports: they load on first use (lazyView / lazyMount below) and stay
    out of the start-up download and the server's modulepreload list
    (src/static.ts). */
-import { archiveAllCopy, archiveItems, terminalsHtml, terminalsModel, wireSwipe } from './terminals-view.js?v=63';
+import { archiveAllCopy, archiveItems, terminalsHtml, terminalsModel, wireSwipe } from './terminals-view.js?v=64';
 
 const S = { me: null, data: null, states: new Map(), ws: null, view: 'home', route: 'home' };
 
@@ -1661,17 +1661,17 @@ const lazyMount = (load, what) => (...a) => load().then((mount) => mount(...a), 
   const h = a[0];
   if (h) h.innerHTML = `<p class="empty">${what} could not load (${esc(e?.message || e)}). Check the connection and reload Casa.</p>`;
 });
-const mountSmart = lazyMount(() => import('./smart-alerts-view.js?v=63').then((m) => m.mountSmart), 'Smart alerts');
-const mountWrapped = lazyMount(() => import('./wrapped-view.js?v=63').then((m) => m.mountWrapped), 'Wrapped');
+const mountSmart = lazyMount(() => import('./smart-alerts-view.js?v=64').then((m) => m.mountSmart), 'Smart alerts');
+const mountWrapped = lazyMount(() => import('./wrapped-view.js?v=64').then((m) => m.mountWrapped), 'Wrapped');
 /* Map → History (#map/history[/person[/day]]): its own module and map. */
 // Lab → Docs (docs/docs-reader.md). #docs and #docs/<root>/<path>[#section]; the path is
 // case-sensitive, so these routes are the one place the hash is not lower-cased.
-const DOCS = lazyView(() => import('./docs-view.js?v=63').then((m) => m.createDocs({ host: () => $('view-docs'), apiJson, go: (route) => { location.hash = route; } })), () => $('view-docs'));
+const DOCS = lazyView(() => import('./docs-view.js?v=64').then((m) => m.createDocs({ host: () => $('view-docs'), apiJson, go: (route) => { location.hash = route; } })), () => $('view-docs'));
 const routeKey = (h) => (/^docs(\/|$)/i.test(h) ? h : h.toLowerCase());
 // Lab → Library (docs/library.md): #library and #library/<id>[/<rev>]; ids are lower-case hex.
-const LIBRARY = lazyView(() => import('./library-view.js?v=63').then((m) => m.createLibrary({ host: () => $('view-library'), api, apiJson, go: (route) => { location.hash = route; } })), () => $('view-library'));
-const TV = lazyView(() => import('./tv-view.js?v=63').then((m) => m.createTv({ host: () => $('view-tv'), api, go: (route) => { location.hash = route; } })), () => $('view-tv'));
-const HISTORY = lazyView(() => import('./history-view.js?v=63').then((m) => m.createHistory({ host: () => $('view-history'), api, apiJson, go: (route) => { location.hash = route; } })), () => $('view-history'));
+const LIBRARY = lazyView(() => import('./library-view.js?v=64').then((m) => m.createLibrary({ host: () => $('view-library'), api, apiJson, go: (route) => { location.hash = route; } })), () => $('view-library'));
+const TV = lazyView(() => import('./tv-view.js?v=64').then((m) => m.createTv({ host: () => $('view-tv'), api, go: (route) => { location.hash = route; } })), () => $('view-tv'));
+const HISTORY = lazyView(() => import('./history-view.js?v=64').then((m) => m.createHistory({ host: () => $('view-history'), api, apiJson, go: (route) => { location.hash = route; } })), () => $('view-history'));
 
 /* ---------------------------------------------------------------- claude */
 /*
@@ -3037,7 +3037,19 @@ function usageClick(t) {
   const d = t.closest('[data-udays]');
   if (d) { CL.usageDays = Number(d.dataset.udays); usageLoad(); return true; }
   if (t.closest('[data-ucompact]')) {
-    confirmSheet({ title: 'Compact this session?', body: 'Claude Code summarises the conversation so far and continues from the summary. It runs in this session, on its subscription.', yes: 'Compact', onYes: async () => { if (await claudePost('compact')) usageLoadMeter(CL.sid); } });
+    confirmSheet({ title: 'Compact this session?', body: 'Claude Code summarises the conversation so far and continues from the summary. It runs in this session, on its subscription.', yes: 'Compact', onYes: async () => {
+      const sid = CL.sid;
+      const ctx = CL.meter?.ctx ?? 0;
+      banner('Compact: sending…', 'ok');
+      let ok = false;
+      try { ok = await claudePost('compact'); } catch (err) { banner(`compact: ${err.message}`); }
+      if (ok) {
+        // Visible state: queued behind the running turn, cleared once the context drops (or after 30 min).
+        CL.compactQ = { sid, ctx, at: Date.now() };
+        banner(CL.session && ['starting', 'running', 'waiting'].includes(CL.session.status) ? 'Will compact after this turn' : 'Compacting…', 'ok');
+        usageLoadMeter(sid);
+      }
+    } });
     return true;
   }
   return false;
@@ -3423,9 +3435,16 @@ function sessionSheetPaint() {
   const ext = CL.extView ? { runner: CL.extView.runner, item: claudeExtItem(), state: claudeExtState().state } : null;
   if (!ext && !CL.session) { closeSheets(); return; }
   const open = el.querySelector('.card details')?.open;
-  el.querySelector('.card').innerHTML = sessionSheetHtml({ s: CL.session, ov: CL.ov, online: ext ? !!claudeExtState().r?.online : CL.online, meter: CL.meter, events: CL.events, team: CL.team, ext });
+  el.querySelector('.card').innerHTML = sessionSheetHtml({ s: CL.session, ov: CL.ov, online: ext ? !!claudeExtState().r?.online : CL.online, meter: CL.meter, events: CL.events, team: CL.team, ext, compactQ: compactPending() });
   if (open) el.querySelector('.card details')?.setAttribute('open', '');
   el.hidden = false;
+}
+
+function compactPending() {
+  const q = CL.compactQ;
+  if (!q) return false;
+  if (q.sid !== CL.sid || Date.now() - q.at > 30 * 60_000 || (CL.meter?.ctx != null && CL.meter.ctx < q.ctx * 0.8)) { CL.compactQ = null; return false; }
+  return true;
 }
 
 function sessionSheetOpen() { CL.ss = true; sessionSheetPaint(); }

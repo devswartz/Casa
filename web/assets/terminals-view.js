@@ -17,7 +17,7 @@
  *   - `headless` is true / false / null (unknown: an older runner, or an
  *     unreadable transcript). Unknown counts as a chat — shown, not hidden.
  */
-import { esc } from './parts.js?v=63';
+import { esc } from './parts.js?v=64';
 
 const DAY = 86_400_000;
 export const SCRIPTS_PREVIEW = 2;

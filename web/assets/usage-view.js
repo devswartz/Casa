@@ -13,7 +13,7 @@
  *     checked against the page surface); every other bar is one hue, and
  *     identity is always also a label.
  */
-import { esc } from './parts.js?v=63';
+import { esc } from './parts.js?v=64';
 
 export const pct = (x, d = 0) => (x == null || !Number.isFinite(x) ? '—' : `${(100 * x).toFixed(d)}%`);
 export const ktok = (n) => (n == null ? '—' : n >= 1e6 ? `${(n / 1e6).toFixed(2)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}K` : String(Math.round(n)));
@@ -309,7 +309,7 @@ export function settingsHtml(s, saved = null) {
  * The strip above a session's transcript. `controllable` is false for
  * sessions casa did not start: they get the numbers, read-only, no buttons.
  */
-export function meterHtml(m, { controllable = false, busy = false, now = Date.now() } = {}) {
+export function meterHtml(m, { controllable = false, offline = false, running = false, pending = false, now = Date.now() } = {}) {
   if (!m) return '';
   if (m.ok === false || m.error) return `<div class="umeter bad"><b>Usage</b><span>${esc(m.error || 'unavailable')}</span></div>`;
   const s = m.settings;
@@ -325,7 +325,17 @@ export function meterHtml(m, { controllable = false, busy = false, now = Date.no
     <span><s>Score</s><b>${pct(m.score)}</b></span>
     ${curveSvg(m.curve, { cap: s.cap, nudge: s.nudge_ctx, w: 300, h: 26 })}
   </div>`;
-  const acts = (compactFirst) => (controllable ? `<div class="cacts"><button type="button" class="yes" data-ucompact${busy ? ' disabled' : ''}>${compactFirst ? 'Compact now' : 'Compact'}</button><button type="button" class="no" data-ufresh${busy || m.handoffs?.writing ? ' disabled' : ''}>Hand off</button></div>` : '<p class="usrc">Read-only: casa did not start this session, so it cannot compact it.</p>');
+  // A turn in progress does NOT disable the buttons (the card only shows while the session is active, so
+  // it nearly always is): /compact is queued and runs when the turn ends, Hand off starts its own
+  // procedure. Only an offline runner blocks them, and then the card says why.
+  const acts = (compactFirst) => {
+    if (!controllable) return '<p class="usrc">Read-only: casa did not start this session, so it cannot compact it.</p>';
+    const label = pending ? 'Compact queued…' : compactFirst ? 'Compact now' : running ? 'Compact after this turn' : 'Compact';
+    const note = offline ? '<p class="usrc uerr">The machine is offline, so nothing can be sent right now.</p>'
+      : pending ? '<p class="usrc">Compacting: /compact is queued and runs when the current turn ends.</p>'
+      : m.handoffs?.writing ? '<p class="usrc">Hand off in progress: its card is in the session below.</p>' : '';
+    return `<div class="cacts"><button type="button" class="yes" data-ucompact${offline || pending ? ' disabled' : ''}>${label}</button><button type="button" class="no" data-ufresh${offline || m.handoffs?.writing ? ' disabled' : ''}>Hand off</button></div>${note}`;
+  };
   const nudge = m.nudge?.on ? `<div class="unudge-card"><b>This session is getting expensive</b><p>${esc(m.nudge.why)}. Every response rereads the whole context.</p>${acts(false)}
     <p class="usrc">Threshold: over ${ktok(s.nudge_ctx)} and active within ${s.nudge_active_min} min · <a href="#claude/usage/settings">change</a></p></div>` : '';
   const resume = !m.nudge?.on && m.resume?.on ? `<div class="unudge-card idle"><b>Compact before resuming?</b><p>${esc(m.resume.why)}.</p>${acts(true)}

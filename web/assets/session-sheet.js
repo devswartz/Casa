@@ -4,10 +4,10 @@
  * composer chips (model · mode · context) and a worker's read-along bar.
  * Pure functions from data to HTML; app.js owns the clicks and the fetches.
  */
-import { svg } from './icons.js?v=63';
-import { esc } from './parts.js?v=63';
-import { MODES, accountLabel, accountUsageLine, archivable, handoffable, limitNote, machineName } from './claude-view.js?v=63';
-import { ktok, meterHtml } from './usage-view.js?v=63';
+import { svg } from './icons.js?v=64';
+import { esc } from './parts.js?v=64';
+import { MODES, accountLabel, accountUsageLine, archivable, handoffable, limitNote, machineName } from './claude-view.js?v=64';
+import { ktok, meterHtml } from './usage-view.js?v=64';
 
 const tokens = (n) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}k` : String(n ?? 0));
 const runnerOf = (ov, id) => (ov?.runners || []).find((r) => r.id === id) || null;
@@ -118,7 +118,7 @@ const act = (attr, label, { danger = false, disabled = false } = {}) => `<button
  * The sheet. `ctx`: { s, ov, online, meter, events, team, ext, extItem, extState }.
  * A session casa runs gets everything; a terminal session gets Hand off and Archive.
  */
-export function sessionSheetHtml({ s = null, ov = null, online = true, meter = null, events = [], team = null, ext = null } = {}) {
+export function sessionSheetHtml({ s = null, ov = null, online = true, meter = null, events = [], team = null, ext = null, compactQ = false } = {}) {
   if (ext) {
     const r = runnerOf(ov, ext.runner);
     const canHand = (r?.features || []).includes('handoff1');
@@ -153,7 +153,7 @@ export function sessionSheetHtml({ s = null, ov = null, online = true, meter = n
     ${handoffable(s) ? act('data-handoff', manager ? 'Hand off to a fresh manager' : 'Hand off to a fresh session', { disabled: !online }) : ''}
     ${handoffable(s) && !manager ? act('data-handoff data-kind="machine"', 'Move to another machine', { disabled: !online }) : ''}
     ${archivable(s) ? act(`data-archive="${esc(s.id)}"`, manager ? `Archive project chat${teamN ? ' and its team' : ''}` : 'Archive this session', { danger: true }) : ''}
-    ${usage || meter || limitNote(events) ? `<details class="sgmore"${contextState(meter)?.hot ? ' open' : ''}><summary>Usage details</summary>${usage ? `<p class="sgnum">${usage}</p>` : ''}${limitNote(events)}${meter ? meterHtml(meter, { controllable: canMeterAct, busy }) : ''}</details>` : ''}`;
+    ${usage || meter || limitNote(events) ? `<details class="sgmore"${contextState(meter)?.hot ? ' open' : ''}><summary>Usage details</summary>${usage ? `<p class="sgnum">${usage}</p>` : ''}${limitNote(events)}${meter ? meterHtml(meter, { controllable: canMeterAct, offline: !online, running: ['starting', 'running', 'waiting'].includes(s.status), pending: !!compactQ }) : ''}</details>` : ''}`;
 }
 
 /** What a worker's view has where the composer would be: why it is read-only, and the way to the manager. */

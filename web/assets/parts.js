@@ -6,7 +6,7 @@
  * Kept free of fetching and of the DOM so tools/design/*.mjs can render a page
  * to a file with the real code instead of a copy of it.
  */
-import { svg } from './icons.js?v=63';
+import { svg } from './icons.js?v=64';
 
 export const esc = (s) => String(s).replace(/[&<>"]/g,
   (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
