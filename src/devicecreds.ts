@@ -263,6 +263,27 @@ export class DeviceCreds {
     return { ...rest, last_seen: now, expires };
   }
 
+  /**
+   * WHY a bearer did not resolve, for the audit line (2026-12-07: two ingest
+   * 401s on Devon's phone were recorded as "anonymous / device credential
+   * rejected", so nobody could tell whose phone or which credential). The id
+   * is not a secret (GET /api/v1/devices lists it); the secret never appears.
+   * Read-only: never stamps last_seen. Call it only after resolve() failed.
+   */
+  explain(raw: string, nowMs = Date.now()): { id: string | null; user: string | null; why: string } {
+    const parsed = parseCredential(raw);
+    if (!parsed) return { id: null, user: null, why: 'malformed' };
+    const row = this.db.prepare('SELECT user, hash, revoked_at, expires FROM device_creds WHERE id=?').get(parsed.id) as
+      { user: string; hash: string; revoked_at: string | null; expires: number } | undefined;
+    if (!row) return { id: parsed.id, user: null, why: 'unknown credential' };
+    const want = Buffer.from(row.hash, 'hex');
+    const got = Buffer.from(sha256(parsed.secret), 'hex');
+    if (want.length !== got.length || !timingSafeEqual(want, got)) return { id: parsed.id, user: null, why: 'wrong secret' };
+    if (row.revoked_at !== null) return { id: parsed.id, user: row.user, why: `revoked ${row.revoked_at}` };
+    if (row.expires <= nowMs) return { id: parsed.id, user: row.user, why: 'expired' };
+    return { id: parsed.id, user: row.user, why: 'valid' };
+  }
+
   /** A user's live credentials. The hash never leaves this file. */
   list(user: string): DeviceCredRow[] {
     return (this.db.prepare(
@@ -309,3 +330,4 @@ export function actingRole(p: Principal, roleOf: (user: string) => string | null
   if (p.via === 'device') return roleOf(p.user);
   return p.role;
 }
+

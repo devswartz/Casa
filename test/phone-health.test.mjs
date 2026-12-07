@@ -50,7 +50,7 @@ function rig(o = {}) {
       return { sent: 1, failed: 0, pruned: 0, errors: [] };
     },
   };
-  const quiet = { devon: o.quiet ?? null };
+  const quiet = { devon: o.quiet ?? null, vida: o.vidaQuiet ?? null };
   const ph = new H.PhoneHealth({
     dataDir: o.dir ?? mkdtempSync(join(tmpdir(), 'casa-phone-')),
     tz: 'America/Chicago', mode: o.mode ?? 'live', people, push,
@@ -60,8 +60,11 @@ function rig(o = {}) {
   });
   const contact = (env = NEW_ENV, checkins = []) => { st.contact = clock.t; ph.noteContact('vida', env ? C.parseEnvelope(env) : null, checkins, clock.t); };
   const probes = () => st.pushes.filter((p) => p.payload?.casa?.kind === 'checkin');
-  const alerts = () => st.pushes.filter((p) => p.payload?.aps?.alert);
-  return { ph, st, clock, contact, probes, alerts, quiet };
+  // The viewer alerts ("Vida's phone has gone offline") vs the person's own
+  // "Casa hasn't heard from your phone" push (kind phone_silent).
+  const alerts = () => st.pushes.filter((p) => p.payload?.aps?.alert && p.payload?.casa?.kind !== 'phone_silent');
+  const selfs = () => st.pushes.filter((p) => p.payload?.casa?.kind === 'phone_silent');
+  return { ph, st, clock, contact, probes, alerts, selfs, quiet };
 }
 
 /* Run the loop minute by minute up to `untilMs`. */
@@ -196,6 +199,10 @@ test('old build (no heartbeat): never probed, never offline, health says app nee
   assert.ok(j.reasons.some((x) => /app needs update/.test(x)));
   assert.equal(r.ph.connection('vida').offline, false);
   assert.equal(r.alerts().length, 0);
+  // ...but Vida herself IS told her phone went silent (the 2026-12-05 gap):
+  // held at a saved place, so at the 12 h held fuse, not at 3 h.
+  assert.equal(r.selfs().length, 1);
+  assert.equal(r.selfs()[0].user, 'vida');
   // No envelope at all (HA path / never posted) is the same.
   const r2 = rig();
   r2.contact(null);
@@ -367,4 +374,95 @@ test('glance: an offline phone reads as the one plain line, never for yourself o
   assert.notEqual(normal.state, 'offline');
   assert.equal(G.glanceItem(x, { isMe: true, now: T0, clock, eta: null, offline: 'x' }).state, 'away');
   assert.equal(G.glanceItem({ ...x, paused: { until_ms: null } }, { isMe: false, now: T0, clock, eta: null, offline: 'x' }).state, 'paused');
+});
+
+/* ---- "Casa hasn't heard from your phone": told to the person themself ----
+   (2026-12-07, docs/investigations/devon-ha-tracker-unavailable-2026-12-07.md) */
+
+test('self silent: not held → one push to the person after 3 h, a reminder only after 24 h, settles on contact', async () => {
+  const r = rig();
+  r.st.held = false;
+  r.contact(OLD_ENV); // the build that wedged on Dec 5 sent no heartbeat
+  await run(r, T0 + 3 * HOUR);
+  assert.equal(r.selfs().length, 0, 'not at exactly 3 h');
+  await run(r, T0 + 3 * HOUR + 2 * MIN);
+  assert.equal(r.selfs().length, 1);
+  const s = r.selfs()[0];
+  assert.equal(s.user, 'vida', 'the owner of the phone, who can fix it');
+  assert.equal(s.payload.aps.alert.title, "Casa hasn't heard from your phone since 2:06 PM. Open CasaHub to fix it.");
+  assert.equal(s.payload.casa_url, 'casa://map');
+  assert.equal(r.st.pushes.filter((p) => p.payload?.casa?.kind === 'phone_silent' && p.user !== 'vida').length, 0, 'nobody else gets this one');
+  await run(r, T0 + 26 * HOUR + 50 * MIN, 5 * MIN);
+  assert.equal(r.selfs().length, 1, 'no reminder inside 24 h');
+  await run(r, T0 + 27 * HOUR + 10 * MIN, 5 * MIN);
+  assert.equal(r.selfs().length, 2, 'one reminder after 24 h');
+  assert.equal(r.selfs()[1].payload.aps.alert.title, "Casa hasn't heard from your phone since yesterday at 2:06 PM. Open CasaHub to fix it.");
+  await run(r, T0 + 50 * HOUR, 5 * MIN);
+  assert.equal(r.selfs().length, 2, 'still at most one per 24 h');
+  assert.equal(r.ph.health().people.find((p) => p.person === 'vida').self_told_ms, r.selfs()[1].at);
+  // Heard from: the silence is over; a new silence starts a new count.
+  r.contact(OLD_ENV);
+  const back = r.clock.t;
+  await run(r, back + 3 * HOUR - MIN);
+  assert.equal(r.selfs().length, 2);
+  await run(r, back + 3 * HOUR + 2 * MIN);
+  assert.equal(r.selfs().length, 3, 'a new silence is told again after 3 h');
+});
+
+test('self silent: held at a saved place waits for the 12 h held fuse (normal nights are 6-10 h)', async () => {
+  const r = rig();
+  r.contact(NEW_ENV);
+  await run(r, T0 + 10 * HOUR, 5 * MIN);
+  assert.equal(r.selfs().length, 0, 'a parked phone overnight is normal');
+  await run(r, T0 + 12 * HOUR + 5 * MIN, 5 * MIN);
+  assert.equal(r.selfs().length, 1);
+  assert.equal(r.selfs()[0].user, 'vida');
+});
+
+test('self silent: paused, quiet hours, mode off/dry-run, own switch off, never-set-up, failed push', async () => {
+  // Paused: chose silence.
+  let r = rig(); r.st.held = false; r.contact(); r.st.paused = true;
+  await run(r, T0 + 5 * HOUR, 5 * MIN);
+  assert.equal(r.selfs().length, 0);
+  // Quiet hours defer, then tell once they end (still silent).
+  r = rig({ vidaQuiet: { start: '14:00', end: '18:00' } }); r.st.held = false; r.contact();
+  await run(r, T0 + 3 * HOUR + 30 * MIN, 5 * MIN); // 17:36 CST
+  assert.equal(r.selfs().length, 0);
+  await run(r, T0 + 4 * HOUR, 5 * MIN); // past 18:00 CST
+  assert.equal(r.selfs().length, 1);
+  // Mode off / dry-run: nothing sent.
+  for (const mode of ['off', 'dry-run']) {
+    r = rig({ mode }); r.st.held = false; r.contact();
+    await run(r, T0 + 5 * HOUR, 5 * MIN);
+    assert.equal(r.selfs().length, 0, mode);
+  }
+  // Their own switch for themselves.
+  r = rig(); r.st.held = false; r.contact(); r.ph.setAlert('vida', 'vida', false);
+  await run(r, T0 + 5 * HOUR, 5 * MIN);
+  assert.equal(r.selfs().length, 0);
+  // Never heard from at all: nothing went silent.
+  r = rig(); r.st.held = false; r.st.contact = null; r.st.fix = null;
+  await run(r, T0 + 5 * HOUR, 5 * MIN);
+  assert.equal(r.selfs().length, 0);
+  // A failed send is visible and not retried every minute.
+  r = rig(); r.st.held = false; r.contact();
+  await run(r, T0 + 3 * HOUR - MIN);
+  r.st.failNext = 1;
+  await run(r, T0 + 5 * HOUR);
+  assert.equal(r.selfs().length, 1);
+  assert.match(r.ph.health().last_error, /vida \(self\): APNs 500/);
+});
+
+test('selfSilentDue(): the pure rule', () => {
+  const cfg = H.PHONE_HEALTH_DEFAULTS;
+  assert.equal(H.SELF_SILENT_MS, 3 * HOUR);
+  const b = { now: T0 + 4 * HOUR, casa: true, paused: false, held: false, last_contact_ms: T0, last_fix_ms: T0, told_ms: null, cfg };
+  assert.equal(H.selfSilentDue(b), true);
+  assert.equal(H.selfSilentDue({ ...b, held: true }), false);
+  assert.equal(H.selfSilentDue({ ...b, held: true, now: T0 + 13 * HOUR }), true);
+  assert.equal(H.selfSilentDue({ ...b, casa: false }), false);
+  assert.equal(H.selfSilentDue({ ...b, paused: true }), false);
+  assert.equal(H.selfSilentDue({ ...b, told_ms: b.now - 23 * HOUR }), false);
+  assert.equal(H.selfSilentDue({ ...b, told_ms: b.now - 24 * HOUR }), true);
+  assert.equal(H.selfSilentDue({ ...b, last_contact_ms: null, last_fix_ms: null }), false);
 });

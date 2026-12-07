@@ -86,7 +86,7 @@ const {
 } = await import('../dist/people.js');
 const {
   COLLECTOR_NAME, DeviceEnvelopes, ENVELOPE_KEYS, collectorReport, networkRead,
-  parseEnvelope,
+  parseEnvelope, collectorSummary,
 } = await import('../dist/collector.js');
 const { labDetail, labOverview } = await import('../dist/lab.js');
 const { registerRoutes } = await import('../dist/routes.js');
@@ -2709,4 +2709,36 @@ test('motion off is said in words on the Lab card, and changes no colour', () =>
   for (const quiet of [report({ motion: 'authorized' }), report({})]) {
     assert.ok(!quiet.notes.some((n) => /motion|decision/i.test(n)), quiet.notes.join('|'));
   }
+});
+
+/* 2026-12-07: a rejected credential is attributable (whose, which, why), and
+   the app's collector status reaches the audit, scalars only. */
+test('explain(): why a bearer did not resolve, never stamping last_seen', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'casa-explain-'));
+  const creds = new DeviceCreds(dir);
+  const a = creds.mint({ user: 'devon', name: 'iPhone', apnsToken: null });
+  const good = a.secret;
+  const id = good.split('.')[1];
+  assert.equal(creds.explain('nonsense').why, 'malformed');
+  assert.deepEqual(creds.explain(`casa1.${'a'.repeat(16)}.${'x'.repeat(40)}`), { id: 'a'.repeat(16), user: null, why: 'unknown credential' });
+  assert.equal(creds.explain(`casa1.${id}.${'x'.repeat(40)}`).why, 'wrong secret');
+  assert.equal(creds.explain(`casa1.${id}.${'x'.repeat(40)}`).user, null, 'a wrong secret names nobody');
+  const before = creds.list('devon').find((c) => c.id === id).last_seen;
+  assert.deepEqual(creds.explain(good), { id, user: 'devon', why: 'valid' });
+  assert.equal(creds.list('devon').find((c) => c.id === id).last_seen, before, 'explain is read-only');
+  creds.mint({ user: 'devon', name: 'iPhone', apnsToken: null }); // revokes the first
+  const x = creds.explain(good);
+  assert.equal(x.user, 'devon');
+  assert.match(x.why, /^revoked /);
+});
+
+test('collectorSummary(): whitelisted scalars of the app status, nothing else', () => {
+  assert.equal(collectorSummary(null), null);
+  assert.equal(collectorSummary('x'), null);
+  assert.equal(collectorSummary([1]), null);
+  assert.equal(collectorSummary({ lat: 43.1, lon: -88 }), null, 'coordinates never pass');
+  assert.deepEqual(collectorSummary({
+    authorization: 'whenInUse', monitoring: false, queued: 12, last_upload_ts: 1796483118,
+    last_error: 'unauthorized', has_credential: true, places: 4, lat: 1, queued_bad: 'x', precise: 'yes',
+  }), { authorization: 'whenInUse', monitoring: false, queued: 12, last_upload_ts: 1796483118, last_error: 'unauthorized' });
 });

@@ -11,7 +11,7 @@ import { frigate, jellyfin, prometheus, proxyBytes, proxyRange, proxyStream, sur
 import { footageDay, footageDays, knownCamera, previewUrl, validDay } from './footage.js';
 import { PANEL_SURFACE, labDetail, labOverview, panelNeedsProm, type LabContext } from './lab.js';
 import {
-  DeviceEnvelopes, burstIdOf, collectorReport, parseEnvelope, parseEvents,
+  DeviceEnvelopes, burstIdOf, collectorReport, collectorSummary, parseEnvelope, parseEvents,
 } from './collector.js';
 import { moneyOverview } from './money.js';
 import { appDetail, appsAvailable, appsOverview } from './apps.js';
@@ -816,7 +816,7 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
    * before. The failure direction matters — defaulting the other way would
    * leave a phone that holds nothing with nothing, and silently.
    */
-  app.post<{ Body: { token?: string; name?: string; want_collector?: boolean; has_credential?: boolean } }>(
+  app.post<{ Body: { token?: string; name?: string; want_collector?: boolean; has_credential?: boolean; collector?: unknown } }>(
     '/api/v1/devices',
     async (req, reply) => {
       const p = who(req);
@@ -871,6 +871,11 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
              either "the phone already had one" or "this member does not
              collect" without guessing. */
           has_credential: heldByShell,
+          /* What the app says its collector is doing, on every foreground
+             (2026-12-07: Devon's phone said has_credential:true for two days
+             while posting nothing, and nothing on the server said why).
+             Whitelisted scalars only, never coordinates. */
+          ...(collectorSummary(req.body?.collector) ? { collector: collectorSummary(req.body?.collector) } : {}),
         },
       });
       return {
@@ -2264,4 +2269,5 @@ function pick(attrs: Record<string, unknown> | undefined, keys: string[]): Recor
   for (const k of keys) if (attrs && attrs[k] !== undefined) out[k] = attrs[k];
   return out;
 }
+
 

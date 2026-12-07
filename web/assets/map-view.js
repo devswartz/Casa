@@ -543,6 +543,18 @@ const hasFix = (p) => num(p.lat) != null && num(p.lon) != null;
  * and that is the only distinction worth putting on a map. How old it is, is
  * said in words beside it.
  */
+/**
+ * WHY A PERSON'S PIN IS GREY, in one plain line (2026-12-07: Devon's phone
+ * went silent for 34 h and the map only greyed him out, with an age). A
+ * person (never a collar, which has its own words) who is not paused, has a
+ * position, is not recent, and is not already carrying the server's own
+ * offline line: "Phone hasn’t reported since Sat 9:05 AM". '' otherwise.
+ */
+export function staleLine(p, now = Date.now()) {
+  if (!p || isPet(p) || p.paused || num(p.last_ms) == null || isRecent(p) || offlineLine(p)) return '';
+  return `Phone hasn’t reported since ${collarSince(Number(p.last_ms), now)}`;
+}
+
 export const isRecent = (p) => num(p.last_ms) != null && !p.stale && !p.paused && !isOffline(p);
 
 /**
@@ -670,7 +682,7 @@ export function collectorStepFor(authorization) {
  *   failed       anything else, said plainly and never dressed up.
  */
 export async function enrolCollector(io) {
-  const { bridge, apiJson, shellStatus, origin, places = [], deviceToken, deviceName } = io;
+  const { bridge, apiJson, shellStatus, origin, places = [], deviceToken, deviceName, reconnect = false } = io;
   if (!bridge) return { state: 'unavailable' };
 
   const before = await shellStatus();
@@ -687,7 +699,11 @@ export async function enrolCollector(io) {
         token: apnsOrEmpty(deviceToken),
         name: deviceName || 'iPhone',
         want_collector: true,
-        has_credential: before.has_credential === true,
+        /* Reconnect (the "Not sending" card's button) asks for a fresh pass
+           even though the app holds one: the server mints, revoking the old
+           one, and the app stores the new one and re-arms. One tap, the
+           owner's own, never automatic (registerDevice explains why). */
+        has_credential: before.has_credential === true && !reconnect,
       }),
     });
   } catch {
@@ -756,6 +772,35 @@ export function standDownIfRevoked(io) {
 }
 
 /**
+ * "NOT SENDING: <why>", in plain words, or null when nothing is wrong
+ * (2026-12-07: Devon's card said "Live location is on." for two days while
+ * his phone sent Casa nothing at all). Pure: the app's own status (`shell`,
+ * from CollectorController.status()) and the server's row for you (`me`).
+ * Only facts the app or the server actually reported; an older app that
+ * does not send a key is never accused on its account.
+ */
+export const COLLECTOR_STUCK_MS = 60 * 60 * 1000;
+export function collectorProblem(shell, me, now = Date.now()) {
+  if (!shell || shell.has_credential !== true) return null;
+  const a = shell.authorization;
+  if (a === 'denied' || a === 'restricted') return 'Location access is off for CasaHub. Turn it on in Settings, set to Always.';
+  if (a === 'whenInUse') return 'Location is set to While Using. Set CasaHub to Always in Settings.';
+  if (a === 'always' && shell.monitoring === false) return 'Tracking has stopped on this phone.';
+  const err = typeof shell.last_error === 'string' ? shell.last_error : '';
+  if (err === 'unauthorized' || /^(refused|rejected)/.test(err)) return 'Casa didn’t accept the last upload.';
+  const queued = Number(shell.queued) || 0;
+  const up = num(shell.last_upload_ts);
+  if (queued > 0 && up != null && now - up * 1000 > COLLECTOR_STUCK_MS) {
+    return `${queued} ${queued === 1 ? 'location is' : 'locations are'} waiting to upload since ${collarSince(up * 1000, now)}.`;
+  }
+  /* The server's side: the app thinks it is fine, but nothing has arrived. */
+  if (me && me.is_me && me.stale === true && !me.paused && num(me.last_ms) != null) {
+    return `Casa hasn’t heard from this phone since ${collarSince(Number(me.last_ms), now)}.`;
+  }
+  return null;
+}
+
+/**
  * The one line and at most one button this gets on your own card.
  *
  * No explanation and no mechanism — the owner's rule for anything a guest or
@@ -766,6 +811,13 @@ export function collectorActsHtml(p, st) {
   const c = st.collector || {};
   if (!p || p.is_me !== true || !c.shell) return '';
   if (c.busy) return '<button class="map-pill asking" disabled type="button">Turning on…</button>';
+  /* Holding a pass but not sending: say why, and offer the one tap that
+     re-pairs (a fresh pass, re-armed). Wins over "on". */
+  const why = c.state === 'on' || c.state === 'permission' ? collectorProblem(c.shell, p, st.now || Date.now()) : null;
+  if (why && !(c.state === 'permission' && /While Using/.test(why))) {
+    return `<p class="map-fail">Not sending: ${esc(why)}</p>`
+      + '<button class="map-pill" data-map-live="reconnect" type="button">Reconnect</button>';
+  }
   switch (c.state) {
     case 'on':
       /*
@@ -1135,9 +1187,11 @@ export function heroFacts(p, people, now = Date.now()) {
   if (isPet(p) && !isRecent(p) && !p.paused) {
     return { head: `${firstName(p)}’s collar hasn’t reported since ${collarSince(Number(p.last_ms), now)}`, sub: p.place_name ? `last seen at ${p.place_name}` : where };
   }
+  /* Stale: say WHY it is grey, plainly (staleLine), and where they were. */
   if (!isRecent(p)) {
-    return { head: `Last seen ${whenWord(Number(p.last_ms), now)}${p.place_name ? ` at ${p.place_name}` : ''}`,
-      sub: p.place_name ? '' : where };
+    const whose = p.is_me ? 'Your' : `${firstName(p)}’s`;
+    return { head: `${whose} phone hasn’t reported since ${collarSince(Number(p.last_ms), now)}`,
+      sub: p.place_name ? `last seen at ${p.place_name}` : where };
   }
   const fromMe = metresFromMe(p, people);
   const rest = restSince(p);
@@ -1195,7 +1249,7 @@ export function miniRow(p, hue, initials, now, st) {
   else if (isPet(p) && recent && p.place_id === 'home') sub = `collar checks in every ${COLLAR_HOME_MIN} min at home`;
   else if (isPet(p) && !recent && !p.paused && num(p.last_ms) != null) sub = `last seen ${collarSince(Number(p.last_ms), now)}`;
   else if (offlineLine(p)) sub = offlineLine(p);
-  else if (!recent && !p.paused && num(p.last_ms) != null) sub = `last seen ${whenWord(Number(p.last_ms), now)}`;
+  else if (staleLine(p, now)) sub = staleLine(p, now);
   const name = p.is_me ? 'You' : firstName(p);
   /* Your own phone can still be asked (and fail) from here. */
   let act = '';
@@ -1316,11 +1370,14 @@ export function pinHtml(p, hue, initials, now, st, tight = false, bare = false) 
   /* Moving at driving speed: the speed rides in the label beside the age, so
      the marker itself says "on the road" without opening the card. */
   const mps = age ? liveSpeedMps(p, now) : null;
-  const cuff = mps == null ? age : `${peopleMph(mps)} · ${age}`;
+  /* Grey because the phone went silent: the label says so in words, not
+     just an age (the tight, fanned-out label keeps the short age). */
+  const why = staleLine(p, now);
+  const cuff = mps == null ? (why && !tight ? why : age) : `${peopleMph(mps)} · ${age}`;
   /* A held person has no age to print: the label is just their name. Someone
      with no fix at all still gets no label. */
   if (!cuff && !(isHeld(p) && num(p.last_ms) != null)) return mark;
-  return mark + `<s class="map-cuff${mps == null ? '' : ' go'}${tight ? ' tight' : ''}" style="--h:${esc(hue)}"${long ? ` title="${esc(long)}"` : ''}>`
+  return mark + `<s class="map-cuff${mps == null ? '' : ' go'}${tight ? ' tight' : ''}" style="--h:${esc(hue)}"${why || long ? ` title="${esc(why || long)}"` : ''}>`
     + `${name}${cuff ? `<span class="mk-age">${esc(cuff)}</span>` : ''}</s>`;
 }
 
@@ -2164,7 +2221,7 @@ export function createMapTab(deps) {
   }
 
   /** The tap. One request, one hand-down, and then the app is asked again. */
-  async function turnOnLive() {
+  async function turnOnLive(reconnect = false) {
     if (st.collector.busy) return;
     st.collector.busy = true;
     paint();
@@ -2176,6 +2233,7 @@ export function createMapTab(deps) {
       places: st.places,
       deviceToken: window.casaDeviceToken,
       deviceName: window.casaDeviceName,
+      reconnect,
     });
     st.collector.busy = false;
     st.collector.state = out.state === 'unavailable' ? null : out.state;
@@ -3533,7 +3591,7 @@ export function createMapTab(deps) {
       }
 
       const live = ev.target.closest('[data-map-live]');
-      if (live) { turnOnLive(); return; }
+      if (live) { turnOnLive(live.dataset.mapLive === 'reconnect'); return; }
 
       const trip = ev.target.closest('[data-map-trip]');
       if (trip) {

@@ -7,7 +7,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  partnerOf, heroFacts, heroHtml, miniRow, dockListHtml, personActsHtml, pauseActsHtml, mapShellHtml, mapHandleHtml, COLLAR_HOME_MIN, memberRow, pinHtml, apartHtml, showAge,
+  partnerOf, heroFacts, heroHtml, miniRow, dockListHtml, personActsHtml, pauseActsHtml, mapShellHtml, mapHandleHtml, COLLAR_HOME_MIN, memberRow, pinHtml, apartHtml, showAge, staleLine,
 } from '../web/assets/map-view.js';
 
 const NOW = Date.UTC(2026, 11, 4, 18, 0);
@@ -49,7 +49,10 @@ test('the hero line by state: driving, at a place, away, stale (with Ask), pause
   const away = { ...vida, speed_mps: null };
   assert.match(heroFacts(away, [devon, away], NOW).head, /mi from you$/);
   const stale = { ...vida, speed_mps: null, stale: true, last_ms: NOW - 5 * 60 * MIN };
-  assert.match(heroFacts(stale, [devon, stale], NOW).head, /^Last seen \d/);
+  // Stale says WHY it is grey, in plain words (2026-12-07).
+  assert.match(heroFacts(stale, [devon, stale], NOW).head, /^Vida’s phone hasn’t reported since \d/);
+  assert.match(heroFacts({ ...stale, is_me: true }, [stale], NOW).head, /^Your phone hasn’t reported since \d/);
+  assert.equal(heroFacts({ ...stale, place_name: 'Home' }, [devon, stale], NOW).sub, 'last seen at Home');
   assert.match(heroHtml(stale, '200 85%', 'V', NOW, st({ people: [devon, stale, miley] })), /data-map-ask="vida"[^>]*>Ask</);
   const paused = { ...vida, paused: { until_ms: NOW + 40 * MIN } };
   assert.match(heroFacts(paused, [devon, paused], NOW).head, /^Paused until/);
@@ -113,4 +116,27 @@ test('the rail is two buttons (Recenter, More); More is labelled; no magnifier; 
   assert.doesNotMatch(head, /people-scrub|data-map-day/);
   assert.match(head, /from you/);
   assert.doesNotMatch(head, /Vida is/, 'the partner’s card does not talk about them in the third person');
+});
+
+test('a grey (stale) person\'s pin and row say why: "Phone hasn’t reported since …" (2026-12-07)', () => {
+  const stale = { ...vida, speed_mps: null, stale: true, last_ms: NOW - 34 * 60 * MIN, place_id: 'home', place_name: 'Home' };
+  const s = st({ people: [devon, stale, miley] });
+  assert.match(staleLine(stale, NOW), /^Phone hasn’t reported since /);
+  const pin = pinHtml(stale, '200 85%', 'V', NOW, s);
+  assert.match(pin, /class="people-mk[^"]*\bold\b/, 'still grey');
+  assert.match(pin, /<span class="mk-age">Phone hasn’t reported since [^<]+<\/span>/);
+  assert.match(pin, /title="Phone hasn’t reported since /);
+  // Fanned out beside someone: the short age stays in the label, the words in the title.
+  const tight = pinHtml(stale, '200 85%', 'V', NOW, s, true);
+  assert.doesNotMatch(tight, /mk-age">Phone/);
+  assert.match(tight, /title="Phone hasn’t reported since /);
+  // Your own stale row says it too.
+  const me = { ...devon, stale: true, last_ms: NOW - 5 * 60 * MIN, speed_mps: null };
+  assert.match(miniRow(me, '200 85%', 'D', NOW, st({ people: [me, vida] })), /<i>Phone hasn’t reported since /);
+  // Never for: a fresh person, a paused one, a collar, or someone with the server's offline line.
+  assert.equal(staleLine({ ...vida, stale: false }, NOW), '');
+  assert.equal(staleLine({ ...stale, paused: { until_ms: null } }, NOW), '');
+  assert.equal(staleLine({ ...stale, kind: 'tracker' }, NOW), '');
+  assert.equal(staleLine({ ...stale, connection: { offline: true, line: "Vida's phone is offline since 2:06 PM" } }, NOW), '');
+  assert.equal(staleLine({ ...stale, last_ms: null }, NOW), '');
 });

@@ -32,7 +32,7 @@ import {
   editorSheetHtml, faultOf, fixesIn, isPet, isRecent, isRough, kindOf,
   mapHandleHtml, mapShellHtml, memberRow, peopleInitials, personActsHtml, pinHtml,
   placesSheetHtml, routeRuns, runMetres, tripRows, whenWord, whereLine,
-  collectorActsHtml, collectorPlaces, collectorStepFor, enrolCollector,
+  collectorActsHtml, collectorPlaces, collectorStepFor, enrolCollector, collectorProblem,
   standDownIfRevoked, stopTarget, stopCardHtml, tripCardHtml, tripKey, tripNav, tripTitle,
 } from '../web/assets/map-view.js';
 import { PLACE_KINDS, placeGlyph } from '../web/assets/places.js';
@@ -947,7 +947,7 @@ test('the hand-down succeeds, is verified by asking again, and reads as on', asy
     // Holds none before; holds one with full permission after.
     shellStatus: async () => (look++ === 0
       ? shellSays()
-      : shellSays({ has_credential: true, authorization: 'always' })),
+      : shellSays({ has_credential: true, authorization: 'always', monitoring: true })),
     origin: 'https://home.example',
     places: [
       { id: 'home', lat: HOME.lat, lon: HOME.lon, radius_m: 150 },
@@ -977,7 +977,7 @@ test('the hand-down succeeds, is verified by asking again, and reads as on', asy
   // Full permission already: nothing more to ask iOS for.
   assert.equal(b.sent.filter((m) => m.type === 'collectorPermission').length, 0);
   assert.match(collectorActsHtml(DEVON, stateOf({
-    collector: { shell: shellSays({ has_credential: true, authorization: 'always' }), state: 'on' },
+    collector: { shell: shellSays({ has_credential: true, authorization: 'always', monitoring: true }), state: 'on' },
   })), /Live location is on\./);
 });
 
@@ -1062,7 +1062,7 @@ test('the launch path really is wired to it — not just the module', () => {
 test('on, but degraded, is not reported as simply on', () => {
   const on = (over) => collectorActsHtml(DEVON, stateOf({
     collector: {
-      shell: shellSays({ has_credential: true, authorization: 'always', ...over }),
+      shell: shellSays({ has_credential: true, authorization: 'always', monitoring: true, ...over }),
       state: 'on',
     },
   }));
@@ -1371,4 +1371,50 @@ test('tapping a day row: stops and held gaps show their place; holes say there i
   assert.ok(dayHtml({ ...st, stop: 424242 }).includes('>Stops<'), 'a stale key is no selection');
   assert.ok(dayHtml({ ...st, stop: T0 + 240 * MIN }).includes('>Stops<'), 'a hole cannot be selected');
   assert.ok(stopCardHtml(rows[0], tg[0], T0 + 400 * MIN).includes('Home'));
+});
+
+/* 2026-12-07: Devon's card said "Live location is on." for two days while his
+   phone sent Casa nothing. Holding a pass is not the same as sending. */
+test('not sending: the card says why in plain words, and offers Reconnect', async () => {
+  const ok = shellSays({ has_credential: true, authorization: 'always', monitoring: true, queued: 0, last_upload_ts: Math.floor(T0 / 1000) - 60 });
+  assert.equal(collectorProblem(ok, DEVON, T0), null, 'a working phone is just on');
+  assert.match(collectorActsHtml(DEVON, stateOf({ collector: { shell: ok, state: 'on' } })), /Live location is on\./);
+  const cases = [
+    [{ authorization: 'denied' }, /Location access is off/],
+    [{ authorization: 'whenInUse' }, /While Using/],
+    [{ monitoring: false }, /Tracking has stopped/],
+    [{ last_error: 'rejected: http 400' }, /didn’t accept/],
+    [{ queued: 40, last_upload_ts: Math.floor((T0 - 3 * HOUR) / 1000) }, /^40 locations are waiting to upload since /],
+  ];
+  for (const [over, want] of cases) {
+    const shell = { ...ok, ...over };
+    assert.match(collectorProblem(shell, DEVON, T0) || '', want, JSON.stringify(over));
+  }
+  // The app thinks it is fine, but the server has heard nothing: still said.
+  const silentMe = { ...DEVON, stale: true, last_ms: T0 - 34 * HOUR };
+  assert.match(collectorProblem(ok, silentMe, T0), /^Casa hasn’t heard from this phone since /);
+  const html = collectorActsHtml(silentMe, stateOf({ collector: { shell: ok, state: 'on' } }));
+  assert.match(html, /<p class="map-fail">Not sending: Casa hasn’t heard from this phone since /);
+  assert.match(html, /data-map-live="reconnect"[^>]*>Reconnect</);
+  assert.doesNotMatch(html, /Live location is on/);
+  // Not holding a pass, or an older app that sends no keys: no accusation.
+  assert.equal(collectorProblem(shellSays(), DEVON, T0), null);
+  assert.equal(collectorProblem({ has_credential: true }, DEVON, T0), null);
+  // A transient rate limit is not "not sending".
+  assert.equal(collectorProblem({ ...ok, last_error: 'rate_limited' }, DEVON, T0), null);
+
+  // Reconnect asks the server for a fresh pass even though the app holds one.
+  const api = fakeApi();
+  const b = fakeBridge();
+  const out = await enrolCollector({
+    bridge: b, apiJson: api.apiJson, shellStatus: async () => ok,
+    origin: 'https://example.invalid', places: [], reconnect: true,
+  });
+  assert.equal(api.calls[0].body.has_credential, false, 'reconnect mints');
+  assert.equal(b.sent[0].credential, FIXTURE_PASS, 'and hands the new pass down');
+  assert.equal(out.state, 'on');
+  // Without reconnect, a held pass is never rotated.
+  const api2 = fakeApi();
+  await enrolCollector({ bridge: fakeBridge(), apiJson: api2.apiJson, shellStatus: async () => ok, origin: 'https://example.invalid', places: [] });
+  assert.equal(api2.calls[0].body.has_credential, true);
 });

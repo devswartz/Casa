@@ -588,7 +588,12 @@ async function principalFor(req: any): Promise<Principal> {
   const bearer = bearerFrom(req.headers as any);
   if (bearer.startsWith(CRED_PREFIX)) {
     const cred = creds.resolve(bearer);
-    if (!cred) throw new AuthError('device credential rejected');
+    if (!cred) {
+      /* Say whose and why (never the secret): an unattributed "rejected" is
+         how a phone's dead credential hid on 2026-12-05. */
+      const x = creds.explain(bearer);
+      throw new AuthError(`device credential rejected (${x.id ? `id ${x.id}` : 'no id'}${x.user ? `, ${x.user}'s` : ''}: ${x.why})`);
+    }
     return devicePrincipal(cred);
   }
   return verifyToken(bearer, users);

@@ -840,3 +840,28 @@ export function collectorReport(args: {
     people,
   };
 }
+
+
+/**
+ * The shell's collector status (ios CollectorController.status()) reduced to
+ * the scalars worth keeping in the audit line. Anything else is dropped; a
+ * non-object is null. No coordinates exist in that status, and none can get
+ * through this.
+ */
+export function collectorSummary(raw: unknown): Record<string, string | number | boolean> | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const o = raw as Record<string, unknown>;
+  const out: Record<string, string | number | boolean> = {};
+  const keep: Record<string, 'string' | 'number' | 'boolean'> = {
+    authorization: 'string', precise: 'boolean', monitoring: 'boolean', bursting: 'boolean',
+    geofences: 'boolean', queued: 'number', events_queued: 'number', last_upload_ts: 'number',
+    last_error: 'string', motion: 'string', burst_stalls: 'number', app_version: 'string',
+  };
+  for (const [k, t] of Object.entries(keep)) {
+    const v = o[k];
+    if (typeof v !== t) continue;
+    if (t === 'number' && !Number.isFinite(v as number)) continue;
+    out[k] = t === 'string' ? String(v).slice(0, 120) : (v as number | boolean);
+  }
+  return Object.keys(out).length ? out : null;
+}

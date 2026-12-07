@@ -45,6 +45,25 @@ import { inQuiet, type AlertMode, type Quiet, type Viewer } from './place-alerts
 const MIN = 60_000;
 const HOUR = 60 * MIN;
 
+/**
+ * TELL THE PERSON THEIR OWN PHONE WENT SILENT (2026-12-07; investigation
+ * docs/investigations/devon-ha-tracker-unavailable-2026-12-07.md). Devon's
+ * collector stopped for ~34 h and nobody was told: the evidence-based
+ * "offline" alert above can never fire for a build that sends no heartbeat
+ * ("unknown: app needs update", fail closed), and it only ever goes to the
+ * OTHER people, never to the owner of the phone, who is the one who can fix it.
+ *
+ * This one is deliberately simpler: no probes, no evidence beyond silence.
+ * After SELF_SILENT_MS without any contact from casa's collector, the person
+ * gets ONE push ("Casa hasn't heard from your phone since 9:05 AM. Open
+ * CasaHub to fix it."), then at most one reminder per selfRemindMs while the
+ * same silence lasts. A phone parked at a saved place (held) is quiet by
+ * design overnight (6-10 h measured, see HELD_MAX_MS in src/people.ts), so
+ * while held it waits for the map's own held fuse (12 h): the moment the map
+ * greys the person out is the moment they are told, never routinely at night.
+ */
+export const SELF_SILENT_MS = 3 * HOUR;
+
 export interface PhoneHealthCfg {
   /** A fix newer than this is live: nothing to judge. The house's stale fuse. */
   staleMs: number;
@@ -63,6 +82,15 @@ export interface PhoneHealthCfg {
   /** On demand: only after this much silence, and this long since the last probe. */
   demandSilenceMs: number;
   demandGapMs: number;
+  /**
+   * "Your phone has gone silent", told to the PERSON THEMSELF: after this
+   * much silence from casa's own collector... (see `selfSilentDue`).
+   */
+  selfSilentMs: number;
+  /** ...but while the last fix is held at a saved place / armed stop, not before this (the map's held fuse). */
+  selfHeldMs: number;
+  /** At most one reminder per this, per silence. */
+  selfRemindMs: number;
 }
 
 export const PHONE_HEALTH_DEFAULTS: PhoneHealthCfg = {
@@ -75,6 +103,9 @@ export const PHONE_HEALTH_DEFAULTS: PhoneHealthCfg = {
   probeDayMax: 10,
   demandSilenceMs: 30 * MIN,
   demandGapMs: 30 * MIN,
+  selfSilentMs: SELF_SILENT_MS,
+  selfHeldMs: 12 * HOUR,
+  selfRemindMs: 24 * HOUR,
 };
 
 /** What the server keeps of the last health report. No coordinates. */
@@ -254,6 +285,23 @@ export interface PhoneHealthDeps {
   now?: () => number;
 }
 
+/**
+ * Pure: is the "your phone is silent" push owed now? `told` is the last time
+ * it was sent for THIS silence (same last contact), or null.
+ */
+export function selfSilentDue(i: {
+  now: number; casa: boolean; paused: boolean; held: boolean;
+  last_contact_ms: number | null; last_fix_ms: number | null; told_ms: number | null; cfg: PhoneHealthCfg;
+}): boolean {
+  if (!i.casa || i.paused) return false;
+  const heard = Math.max(i.last_contact_ms ?? -Infinity, i.last_fix_ms ?? -Infinity);
+  if (!Number.isFinite(heard)) return false; // never set up: nothing went silent
+  const silence = i.now - heard;
+  const need = i.held ? Math.max(i.cfg.selfSilentMs, i.cfg.selfHeldMs) : i.cfg.selfSilentMs;
+  if (silence <= need) return false;
+  return i.told_ms === null || i.now - i.told_ms >= i.cfg.selfRemindMs;
+}
+
 const firstName = (n: string) => String(n ?? '').trim().split(/\s+/)[0] || String(n ?? '');
 
 export class PhoneHealth {
@@ -261,7 +309,7 @@ export class PhoneHealth {
   readonly cfg: PhoneHealthCfg;
   private timer: ReturnType<typeof setInterval> | null = null;
   private sending = new Set<string>();
-  readonly counts = { probes_sent: 0, probes_failed: 0, probes_answered: 0, alerts_sent: 0, alerts_would_send: 0, alerts_failed: 0, alerts_deferred: 0, back_sent: 0 };
+  readonly counts = { probes_sent: 0, probes_failed: 0, probes_answered: 0, alerts_sent: 0, alerts_would_send: 0, alerts_failed: 0, alerts_deferred: 0, back_sent: 0, self_sent: 0 };
   last_error: string | null = null;
 
   constructor(private readonly deps: PhoneHealthDeps) {
@@ -290,6 +338,12 @@ export class PhoneHealth {
         sent INTEGER NOT NULL, at_ms INTEGER NOT NULL,
         PRIMARY KEY (person, episode, viewer)
       );
+      -- "Casa hasn't heard from your phone", told to the person themself.
+      -- One row per person: the silence (last contact ms) it was told for,
+      -- and when it was last told. A new contact makes a new silence.
+      CREATE TABLE IF NOT EXISTS phone_silent_told (
+        person TEXT PRIMARY KEY, silence_ms INTEGER NOT NULL, told_ms INTEGER NOT NULL
+      );
     `);
   }
 
@@ -297,6 +351,17 @@ export class PhoneHealth {
 
   private clock = (ms: number): string =>
     new Intl.DateTimeFormat('en-US', { timeZone: this.deps.tz, hour: 'numeric', minute: '2-digit' }).format(new Date(ms));
+
+  /** "9:05 AM" today, "yesterday at 9:05 AM", "Saturday at 9:05 AM", "Nov 28 at 9:05 AM". */
+  sinceWord(ms: number, now = this.now()): string {
+    const day = (t: number) => new Intl.DateTimeFormat('en-CA', { timeZone: this.deps.tz, year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(t));
+    const days = Math.round((Date.parse(day(now)) - Date.parse(day(ms))) / (24 * HOUR));
+    const t = this.clock(ms);
+    if (days <= 0) return t;
+    if (days === 1) return `yesterday at ${t}`;
+    const fmt: Intl.DateTimeFormatOptions = days < 7 ? { timeZone: this.deps.tz, weekday: 'long' } : { timeZone: this.deps.tz, month: 'short', day: 'numeric' };
+    return `${new Intl.DateTimeFormat('en-US', fmt).format(new Date(ms))} at ${t}`;
+  }
 
   private minuteOfDay(ms: number): number {
     const parts = new Intl.DateTimeFormat('en-GB', { timeZone: this.deps.tz, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(new Date(ms));
@@ -510,6 +575,45 @@ export class PhoneHealth {
     }
   }
 
+  /**
+   * "Casa hasn't heard from your phone since …", to the person themself (see
+   * SELF_SILENT_MS). Honours their own switch for themself (phone_offline_pref
+   * viewer = person, default on), quiet hours (deferred, not dropped) and the
+   * alert mode. Settles the moment the phone is heard from.
+   */
+  private async selfSilent(pc: { key: string }, i: JudgeInput): Promise<void> {
+    if (this.deps.mode === 'off') return;
+    const heard = Math.max(i.last_contact_ms ?? -Infinity, i.last_fix_ms ?? -Infinity);
+    const row = this.db.prepare('SELECT silence_ms, told_ms FROM phone_silent_told WHERE person=?').get(pc.key) as { silence_ms: number; told_ms: number } | undefined;
+    const told = row && row.silence_ms === heard ? row.told_ms : null;
+    if (!selfSilentDue({ ...i, told_ms: told })) return;
+    if (!this.alertOn(pc.key, pc.key)) return;
+    if (inQuiet(this.deps.quietOf(pc.key), this.minuteOfDay(i.now))) { this.counts.alerts_deferred += 1; return; }
+    // Marked before the send: a failing APNs must not turn into a push a minute.
+    this.db.prepare('INSERT INTO phone_silent_told (person,silence_ms,told_ms) VALUES (?,?,?) ON CONFLICT(person) DO UPDATE SET silence_ms=excluded.silence_ms, told_ms=excluded.told_ms')
+      .run(pc.key, heard, i.now);
+    const title = `Casa hasn't heard from your phone since ${this.sinceWord(heard, i.now)}. Open CasaHub to fix it.`;
+    if (this.deps.mode === 'dry-run') {
+      this.counts.alerts_would_send += 1;
+      this.deps.log(`phone-health DRY RUN: would push to ${pc.key}: "${title}"`);
+      return;
+    }
+    const payload = { aps: { alert: { title }, sound: 'default', 'thread-id': `phone-self-${pc.key}` }, casa: { kind: 'phone_silent' }, casa_url: 'casa://map' };
+    const r = await this.deps.push.sendToUser(pc.key, payload);
+    if (r.sent > 0) { this.counts.self_sent += 1; this.deps.log(`phone-health: told ${pc.key} their phone is silent: "${title}"`); }
+    else {
+      this.counts.alerts_failed += 1;
+      this.last_error = `${pc.key} (self): ${r.errors.join('; ') || 'no push device'}`.slice(0, 300);
+      this.deps.log(`phone-health: silent-phone push to ${pc.key} FAILED: ${this.last_error}`);
+    }
+  }
+
+  /** When the person was last told their own phone is silent (this silence), for health(). */
+  private selfTold(person: string, heard: number | null): number | null {
+    const row = this.db.prepare('SELECT silence_ms, told_ms FROM phone_silent_told WHERE person=?').get(person) as { silence_ms: number; told_ms: number } | undefined;
+    return row && heard !== null && row.silence_ms === heard ? row.told_ms : null;
+  }
+
   // ------------------------------------------------------------- loop ---
   async tick(): Promise<void> {
     for (const pc of this.deps.people.list()) {
@@ -518,6 +622,7 @@ export class PhoneHealth {
         if (!i || !i.casa) continue;
         if (probeDue(i, i.held)) { await this.sendProbe(pc.key, true); i = this.input(pc.key)!; }
         await this.alerts(pc, judge(i), i.now);
+        await this.selfSilent(pc, i);
       } catch (err) {
         this.last_error = `${pc.key}: ${(err as Error).message}`;
         this.deps.log(`phone-health: tick for ${pc.key} failed: ${(err as Error).message}`);
@@ -546,7 +651,8 @@ export class PhoneHealth {
       return {
         person: pc.key, state: j.state, offline: j.offline, since_ms: j.since_ms, reasons: j.reasons,
         needs_update: j.needs_update, last_contact_ms: i.last_contact_ms, last_fix_ms: i.last_fix_ms,
-        held: i.held, last_checkin_ms: i.probe.last_checkin_ms, probe: { ...i.probe, day: i.probe.day.length },
+        held: i.held, self_told_ms: this.selfTold(pc.key, Math.max(i.last_contact_ms ?? -Infinity, i.last_fix_ms ?? -Infinity)),
+        last_checkin_ms: i.probe.last_checkin_ms, probe: { ...i.probe, day: i.probe.day.length },
         health: i.health,
       };
     });

@@ -3869,6 +3869,10 @@ async function registerDevice() {
           token,
           name: window.casaDeviceName || 'iPhone',
           has_credential: await heldByShell(),
+          /* What the collector says it is doing (set by the same answer), so
+             the server's audit can answer "holding a pass but sending
+             nothing: why?" (2026-12-07). */
+          ...(window.casaCollector ? { collector: window.casaCollector } : {}),
         }),
       });
       if (!r.apns_configured) console.warn('casa: device registered, but APNs is not configured server-side');

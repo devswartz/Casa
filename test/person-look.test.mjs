@@ -427,7 +427,8 @@ test('marker: the glyph floats — no pin body — and every state is the glyph\
   assert.match(pin, /<s class="map-cuff" style="--h:200 85%" title="now"><i class="mk-dot"><\/i><b>Vida<\/b><span class="mk-age">now<\/span><\/s>/);
   const stale = MV.pinHtml(P({ stale: true, last_ms: T0 - 5 * 3_600_000 }), '200 85%', 'V', T0, st);
   assert.ok(markOf(stale).cls.includes('old'), 'old is a class on the glyph (grey, faded)');
-  assert.ok(stale.includes('5h ago'), 'and the label still says how old');
+  // ...and the label says WHY in plain words, with when (2026-12-07; it used to be just "5h ago").
+  assert.ok(/mk-age">Phone hasn’t reported since /.test(stale), 'and the label says why it is grey, and since when');
   const sel = MV.pinHtml(P(), '200 85%', 'V', T0, { ...st, key: 'vida' });
   assert.ok(markOf(sel).cls.includes('sel'));
   const pet = MV.pinHtml(P({ kind: 'tracker', name: 'Miley' }), '150 52%', 'M', T0, st);
