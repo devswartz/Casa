@@ -185,7 +185,6 @@ html{scrollbar-color:rgba(255,255,255,.22) transparent}
 .sidehub .on h4 i{background:hsl(152 55% 52%)}
 .sidehub .bad h4 i{background:hsl(6 85% 60%)}
 .sidehub .uhbar{margin-top:3px;font-size:11px;grid-template-columns:18px 1fr 30px}
-.sidehub .uhbar:has(.upace){grid-template-columns:18px 1fr 30px 28px}
 .sidehub .shacct p{margin:3px 0 0;font-size:11px;color:var(--mute)}
 .sidehub .shacct p.w{color:hsl(38 92% 62%)}
 .sidehub .shnone{margin:0;font-size:12px;font-weight:600;color:hsl(38 92% 62%)}

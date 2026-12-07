@@ -126,7 +126,7 @@ test('account cards: Personal and Work, both bars, a plain forecast, never a sta
   assert.match(html, /<b>84%<\/b>/);
   assert.match(html, /uhbar bad/, 'a red forecast makes that bar red');
   assert.match(html, /Runs out /);
-  assert.match(html, /New sessions: whichever has the most spare for its week/);
+  assert.doesNotMatch(html, /New sessions/);
   assert.match(html, /data-usage/);
   const stale = accountUsageCardsHtml({ ...OV, accounts: [{ ...OV.accounts[0], as_of: NOW - 3 * 3600_000 }] }, NOW);
   assert.match(stale, /<em class="uhage"[^>]*>3h<\/em>/);
@@ -141,9 +141,9 @@ test('account cards: Personal and Work, both bars, a plain forecast, never a sta
   assert.equal(accountUsageCardsHtml({ accounts: [] }, NOW), '');
 });
 
-test('account cards: pinned sessions read "New sessions go here (pinned)"; a problem is stated', () => {
+test('account cards: pinned sessions read "Pinned for new sessions"; a problem is stated', () => {
   const pinned = { ...OV, runners: [{ ...OV.runners[0], worker_account: 'work' }, OV.runners[1]] };
-  assert.equal(newWorkersLine(OV.accounts[1], pinned.runners), 'New sessions go here (pinned)');
+  assert.equal(newWorkersLine(OV.accounts[1], pinned.runners), 'Pinned for new sessions');
   assert.equal(newWorkersLine(OV.accounts[0], pinned.runners), '');
   assert.equal(runsOutLine(OV.accounts[1].limits.five_hour, NOW), '');
   const bad = accountUsageCardsHtml({ ...OV, accounts: [{ ...OV.accounts[0], problems: ['HomeLab: token expired'] }] }, NOW);

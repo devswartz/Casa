@@ -149,8 +149,8 @@ import { sideUsageHtml } from '../web/assets/usage-view.js';
   test('SIDEBAR block: one clickable block, an entry per account with bars, % and the warning line', () => {
     const html = sideUsageHtml(ov, NOW);
     assert.match(html, /class="sidehub" data-usage role="button"/);
-    assert.match(html, /<h4><i><\/i>Personal<\/h4>/);
-    assert.match(html, /<h4><i><\/i>Work<\/h4>/);
+    assert.match(html, /<h4><i><\/i>Personal(?:<span class="upace[^>]*>[^<]*<\/span>)?<\/h4>/);
+    assert.match(html, /<h4><i><\/i>Work(?:<span class="upace[^>]*>[^<]*<\/span>)?<\/h4>/);
     assert.match(html, /uhbar[^"]*"><span>5h<\/span><u style="--p:31%"><\/u><b>31%<\/b>/);
     assert.match(html, /uhbar bad"><span>7d<\/span><u style="--p:80%"><\/u><b>80%<\/b>/, 'same red threshold as the cards');
     assert.match(html, /<p class="w">Runs out /);
@@ -198,16 +198,18 @@ import { paceFactor, accountUsageCardsHtml } from '../web/assets/usage-view.js';
     assert.equal(paceFactor({}, NOW).value, null);
   });
 
-  test('PACE factor: shown on the 7d row only (sidebar and card), and in the pace line, from the same number as the words', () => {
+  test('PACE factor: shown on the account title row (sidebar and card), not on the bars, and in the pace line, from the same number as the words', () => {
     const ov = { accounts: [acct(0.5, 1.26)] };
     const side = sideUsageHtml(ov, NOW);
-    assert.match(side, /<span>7d<\/span>.*class="upace amber"[^>]*>×1\.3<\/i>/s);
-    assert.equal((side.match(/class="upace [a-z]+"/g) || []).length, 1, 'not on the 5h row');
+    assert.match(side, /<h4>.*class="upace amber"[^>]*>×1\.3<\/span><\/h4>/s);
+    assert.equal((side.match(/class="upace [a-z]+"/g) || []).length, 1);
+    assert.doesNotMatch(side, /<div class="uhbar[^>]*>(?:(?!<\/div>).)*upace/s, 'not on a bar row');
     const card = accountUsageCardsHtml(ov, NOW);
-    assert.match(card, /class="upace amber"/);
+    assert.match(card, /<h4>.*class="upace amber"[^>]*>×1\.3<\/span><\/h4>/s);
+    assert.doesNotMatch(card, /<div class="uhbar[^>]*>(?:(?!<\/div>).)*upace/s, 'not on a bar row');
     assert.match(card, /Ahead of its week · 1\.3/);
     const young = sideUsageHtml({ accounts: [acct(0.02, 9)] }, NOW);
-    assert.match(young, /class="upace neutral"[^>]*>—<\/i>/);
+    assert.match(young, /class="upace neutral"[^>]*>—<\/span>/);
     assert.doesNotMatch(accountUsageCardsHtml({ accounts: [acct(0.02, 9)] }, NOW), /Ahead of its week ·/);
   });
 }

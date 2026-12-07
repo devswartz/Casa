@@ -189,9 +189,9 @@
 
 /* === the desktop sidebar's usage block (sideUsageHtml); phones never see it === */
 .tabs .sidehub{display:none}
-/* weekly pace factor on the 7d row: a fixed 4th column so the 5h and 7d bars stay the same length */
-.uhbar:has(.upace){grid-template-columns:20px 1fr 34px 32px}
-.uhbar .upace{font-style:normal;font-weight:650;font-size:10.5px;text-align:right;color:hsl(152 45% 58%)}
-.uhbar .upace.amber{color:hsl(38 92% 58%)}
-.uhbar .upace.red{color:hsl(6 85% 64%)}
-.uhbar.stale .upace{opacity:.5}
+/* weekly pace factor: right-aligned on the account title row */
+.uhcard h4 .upace,.shacct h4 .upace{margin-left:auto;font-style:normal;font-weight:650;font-size:11px;white-space:nowrap;color:hsl(152 45% 58%)}
+.uhcard h4 .upace.amber,.shacct h4 .upace.amber{color:hsl(38 92% 58%)}
+.uhcard h4 .upace.red,.shacct h4 .upace.red{color:hsl(6 85% 64%)}
+.stale .upace{opacity:.5}
+.uhcard h4 s~.upace{margin-left:6px}

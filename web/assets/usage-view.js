@@ -363,12 +363,11 @@ export function runsOutLine(w, now = Date.now()) {
   return f.early > 0 ? `Runs out ${dayTime(f.runout, now)}` : 'Lasts until reset';
 }
 
-/** Where this account's NEW sessions go, from the machines that can choose (several accounts). '' when none can. */
+/** Only a deliberate pin is worth a line (auto routing is obvious). '' otherwise. */
 export function newWorkersLine(a, runners = []) {
   const routed = (a.machines || []).filter((m) => m.multi).map((m) => runners.find((r) => r.id === m.runner)).filter(Boolean);
   if (!routed.length) return '';
-  if (routed.some((r) => r.worker_account === a.name)) return 'New sessions go here (pinned)';
-  if (routed.some((r) => !r.worker_account || r.worker_account === 'auto')) return 'New sessions: whichever has the most spare for its week';
+  if (routed.some((r) => r.worker_account === a.name)) return 'Pinned for new sessions';
   return '';
 }
 
@@ -397,11 +396,17 @@ export function paceFactor(a, now = Date.now()) {
   return { text: `×${p.toFixed(1)}`, tone: p > PACE_RED ? 'red' : p > PACE_AHEAD ? 'amber' : 'neutral', value: p };
 }
 
-function acctBar(label, w, now, staleMs, pace) {
+/** The weekly pace factor, for the account's title row ('' unless its 7d reading is current). */
+function paceBadge(a, now, staleMs) {
+  const pace = paceFactor(a, now);
+  if (windowView(a.limits?.seven_day, now, staleMs).state !== 'ok') return '';
+  return `<span class="upace ${pace.tone}" title="Weekly pace: 7-day use over the share of the week gone. Above 1 runs out early, below 1 leaves some over.">${pace.text}</span>`;
+}
+
+function acctBar(label, w, now, staleMs) {
   const v = windowView(w, now, staleMs);
   const hot = v.tone === 'red' ? ' bad' : v.tone === 'amber' ? ' warn' : '';
-  const pc = !pace ? '' : pace.blank ? '<i class="upace"></i>' : v.state === 'ok' ? `<i class="upace ${pace.tone}" title="Weekly pace: 7-day use over the share of the week gone. Above 1 runs out early, below 1 leaves some over.">${pace.text}</i>` : '<i class="upace"></i>';
-  return `<div class="uhbar${hot}${v.stale ? ' stale' : ''}"><span>${label}</span><u style="--p:${v.u != null ? Math.min(100, v.u * 100).toFixed(0) : 0}%"></u><b>${v.text}</b>${pc}</div>`;
+  return `<div class="uhbar${hot}${v.stale ? ' stale' : ''}"><span>${label}</span><u style="--p:${v.u != null ? Math.min(100, v.u * 100).toFixed(0) : 0}%"></u><b>${v.text}</b></div>`;
 }
 
 /**
@@ -439,8 +444,8 @@ export function accountUsageCardsHtml(ov, now = Date.now()) {
       !stale && paceWords(a.pace?.word) ? `<p class="uhl">${esc(capital(paceWords(a.pace.word)))}${paceFactor(a, now).value != null ? ` · ${paceFactor(a, now).text.slice(1)}` : ''}</p>` : '',
     ].join('');
     return `<button class="uhcard ${tone}${stale ? ' stale' : ''}" type="button" data-usage aria-label="${esc(capital(a.name))} usage, details">
-      <h4><i></i>${esc(capital(a.name))}${stale ? `<em class="uhage" title="Last reading ${esc(ago(a.as_of, now))}; it refreshes when a session runs">${esc(ageShort(a.as_of, now))}</em>` : ''}${a.online ? '' : '<s>offline</s>'}</h4>
-      ${acctBar('5h', lim.five_hour, now, staleMs, { blank: true })}${acctBar('7d', lim.seven_day, now, staleMs, paceFactor(a, now))}${lines}</button>`;
+      <h4><i></i>${esc(capital(a.name))}${stale ? `<em class="uhage" title="Last reading ${esc(ago(a.as_of, now))}; it refreshes when a session runs">${esc(ageShort(a.as_of, now))}</em>` : ''}${a.online ? '' : '<s>offline</s>'}${paceBadge(a, now, staleMs)}</h4>
+      ${acctBar('5h', lim.five_hour, now, staleMs)}${acctBar('7d', lim.seven_day, now, staleMs)}${lines}</button>`;
   }).join('')}</div>`;
 }
 
@@ -466,6 +471,6 @@ export function sideUsageHtml(ov, now = Date.now(), available = true) {
     const runout = stale ? '' : [runsOutLine(lim.seven_day, now), runsOutLine(lim.five_hour, now)].find((x) => x && x !== 'Lasts until reset') || '';
     const note = a.as_of == null ? 'No reading yet' : stale ? `Last reading ${ageShort(a.as_of, now)} ago` : bad ? 'Needs a look' : runout;
     const hot = !!runout || bad;
-    return `<div class="shacct ${tone}${stale ? ' stale' : ''}"><h4><i></i>${esc(capital(a.name))}</h4>${acctBar('5h', lim.five_hour, now, staleMs, { blank: true })}${acctBar('7d', lim.seven_day, now, staleMs, paceFactor(a, now))}${note ? `<p class="${hot ? 'w' : ''}">${esc(note)}</p>` : ''}</div>`;
+    return `<div class="shacct ${tone}${stale ? ' stale' : ''}"><h4><i></i>${esc(capital(a.name))}${paceBadge(a, now, staleMs)}</h4>${acctBar('5h', lim.five_hour, now, staleMs)}${acctBar('7d', lim.seven_day, now, staleMs)}${note ? `<p class="${hot ? 'w' : ''}">${esc(note)}</p>` : ''}</div>`;
   }).join(''));
 }
