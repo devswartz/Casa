@@ -212,8 +212,8 @@ Ordered by value for effort. None of these is implemented here.
    - Prune Devon's four stale iPhone tokens (`c2fe857d`, `c490845c`,
      `5f145e97`, `fa705994`; last seen 11‑29 to 12‑07 13:54), which APNs still
      accepts.
-   - Together these save ~4–5 s, and the iPhone in use is no longer last in
-     line.
+   - Together these save ~4–5 s. The send order follows an unordered SELECT,
+     so the iPhone in use may currently be the last of the six.
 
 A combination of 1 + 2 would make a typical arrival push land about 1 minute
 after arrival. It costs no meaningful battery, and the false-alert rate
