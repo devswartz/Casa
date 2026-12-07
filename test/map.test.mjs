@@ -33,7 +33,7 @@ import {
   mapHandleHtml, mapShellHtml, memberRow, peopleInitials, personActsHtml, pinHtml,
   placesSheetHtml, routeRuns, runMetres, tripRows, whenWord, whereLine,
   collectorActsHtml, collectorPlaces, collectorStepFor, enrolCollector,
-  standDownIfRevoked, tripCardHtml, tripKey, tripNav, tripTitle,
+  standDownIfRevoked, stopTarget, stopCardHtml, tripCardHtml, tripKey, tripNav, tripTitle,
 } from '../web/assets/map-view.js';
 import { PLACE_KINDS, placeGlyph } from '../web/assets/places.js';
 import { thinTrack } from '../dist/people.js';
@@ -1326,4 +1326,49 @@ test('a held (stationary) hole reads as its place in plain stop style (no hint);
   assert.ok(html.includes('Bend, OR') && !html.includes('no updates'));
   assert.equal((html.match(/class="hole"/g) || []).length, 1, 'only the unknown hole is hatched');
   assert.equal((html.match(/No location/g) || []).length, 1);
+});
+
+/* ================================================ tapping a row shows its place */
+
+test('tapping a day row: stops and held gaps show their place; holes say there is none', () => {
+  const places = [{ id: 'home', name: 'Home', lat: 41.6, lon: -93.5 }];
+  const visits = [
+    visit({ place_id: 'home', place_name: 'Home', arrived_ms: T0, left_ms: T0 + 60 * MIN, minutes: 60 }),
+    visit({ id: 2, arrived_ms: T0 + 60 * MIN, left_ms: T0 + 85 * MIN, minutes: 25 }), // the drive
+    visit({ id: 3, lat: 41.7, lon: -93.4, area_name: 'Near Ames, IA', arrived_ms: T0 + 85 * MIN, left_ms: T0 + 120 * MIN, minutes: 35 }),
+    visit({ id: 4, gap: true, lat: null, lon: null, kind: 'gap', held_name: 'Bend, OR', held_place_id: null,
+      held_lat: 44.05, held_lon: -121.3, arrived_ms: T0 + 120 * MIN, left_ms: T0 + 200 * MIN, minutes: 80 }),
+    visit({ id: 5, gap: true, lat: null, lon: null, kind: 'gap', held_name: 'Home', held_place_id: 'home',
+      held_lat: 1, held_lon: 2, arrived_ms: T0 + 200 * MIN, left_ms: T0 + 240 * MIN, minutes: 40 }),
+    visit({ id: 6, gap: true, lat: null, lon: null, kind: 'gap', held_name: null,
+      arrived_ms: T0 + 240 * MIN, left_ms: T0 + 300 * MIN, minutes: 60 }),
+  ];
+  const track = [fix(60, 0), fix(61, 600), fix(85, 4000)];
+  const rows = tripRows(visits, track, T0 + 400 * MIN);
+  const tg = rows.map((r) => stopTarget(r, places));
+  assert.equal(tg[1], null, 'a drive is handled by its trip card');
+  assert.deepEqual([tg[0].lat, tg[0].lon, tg[0].saved], [41.6, -93.5, true], 'saved place: its centre');
+  assert.deepEqual([tg[2].lat, tg[2].lon, tg[2].saved], [41.7, -93.4, false], 'unsaved stop: its own fix');
+  assert.equal(tg[2].label, 'Near Ames, IA');
+  assert.deepEqual([tg[3].lat, tg[3].lon, tg[3].label], [44.05, -121.3, 'Bend, OR'], 'held gap: the last fix');
+  assert.deepEqual([tg[4].lat, tg[4].lon], [41.6, -93.5], 'held at a saved place: the centre');
+  assert.equal(tg[5], null, 'genuine No location has no position');
+
+  const st = stateOf({ key: 'devon', places, tl: { visits, track }, now: T0 + 400 * MIN, noLoc: T0 + 240 * MIN });
+  const html = dayHtml(st);
+  assert.equal((html.match(/data-map-stop="/g) || []).length, 4, 'every located row is tappable');
+  assert.ok(html.includes(`data-map-stop="${T0 + 120 * MIN}"`));
+  assert.ok(html.includes(`data-map-trip="${T0 + 60 * MIN}"`), 'the drive still opens its route');
+  assert.ok(html.includes(`data-map-noloc="${T0 + 240 * MIN}"`));
+  assert.ok(html.includes('No location was reported'));
+  assert.ok(!dayHtml({ ...st, noLoc: null }).includes('No location was reported'), 'only after a tap');
+
+  // A selected stop swaps the list for a small card with the way back.
+  const card = dayHtml({ ...st, stop: T0 + 120 * MIN });
+  assert.ok(card.includes('map-stopcard') && card.includes('Bend, OR') && card.includes('Whole day'));
+  assert.equal((card.match(/<li /g) || []).length, 0);
+  assert.ok(card.includes('data-map-stop=""'));
+  assert.ok(dayHtml({ ...st, stop: 424242 }).includes('>Stops<'), 'a stale key is no selection');
+  assert.ok(dayHtml({ ...st, stop: T0 + 240 * MIN }).includes('>Stops<'), 'a hole cannot be selected');
+  assert.ok(stopCardHtml(rows[0], tg[0], T0 + 400 * MIN).includes('Home'));
 });

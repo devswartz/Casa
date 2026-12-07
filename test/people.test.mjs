@@ -2395,6 +2395,9 @@ test('held gap: silence at a saved place, next fix nearby, is called by the plac
   assert.equal(g.gap, true);
   assert.equal(g.held_name, 'Home');
   assert.equal(g.held_place_id, 'home');
+  // Where the silence was spent, so tapping the row can show it on the map.
+  assert.equal(g.held_lat, HOME.lat);
+  assert.equal(g.held_lon, HOME.lon);
 });
 
 test('held gap: unsaved spot is named by the town from the offline gazetteer', () => {
@@ -2402,6 +2405,8 @@ test('held gap: unsaved spot is named by the town from the offline gazetteer', (
   assert.ok(g);
   assert.ok(g.held_name && g.held_name !== 'No data' && g.held_name !== 'Unknown area', `got ${g.held_name}`);
   assert.equal(g.held_place_id, null);
+  assert.equal(g.held_lat, MID.lat);
+  assert.equal(g.held_lon, MID.lon);
 });
 
 test('held gap: stays UNKNOWN when the next fix is far, the last fix was fast, or it was too long', () => {
@@ -2415,7 +2420,7 @@ test('held gap: a hole with no later fix (the live tail) is never held', () => {
   const t0 = Date.UTC(2026, 11, 5, 15, 0);
   people.ingest({ person: 'person_one', ts_ms: t0, lat: HOME.lat, lon: HOME.lon, speed: 0, source: 'casa:ios' });
   const day = people.timeline('person_one', '2026-12-05', 'UTC').visits;
-  assert.ok(day.every((q) => q.held_name === null));
+  assert.ok(day.every((q) => q.held_name === null && q.held_lat === null && q.held_lon === null));
 });
 
 test('held gap: GPS jitter and drive arrivals — 502 m apart still reads as stayed; 2 km does not', () => {

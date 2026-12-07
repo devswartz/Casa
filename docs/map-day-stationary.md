@@ -47,3 +47,18 @@ next fix 502 m (saved place Bend City); 12:05-2:30 PM, 506 m (no saved place,
 named by the gazetteer town). Both now resolve as held at 1.5 km.
 
 Tests: `test/people.test.mjs` ("held gap"), `test/map.test.mjs`.
+
+## Tapping a row shows its place (2026-12-06)
+
+Every row of The Day is tappable on a person's card. The sheet shrinks to a
+small card (same mechanism as a trip's) so the pin is not hidden, and
+**Whole day** (or Escape) returns to the list.
+
+- **Stop at a saved place / Home**: pans and zooms to the place centre, drops a labelled pin.
+- **Unsaved stop**: same, at the row's own coordinates, labelled with the town name or "Away".
+- **Held gap**: the saved place centre, else the last fix. The API adds `held_lat` / `held_lon` (the fix the name was derived from; already visible in the day's track).
+- **Drive**: unchanged, selects the trip and fits the route start to end.
+- **"No location" hole**: nothing to show; tapping toggles a small note "No location was reported".
+
+Plain click handlers (no `window.confirm`), so they work in the iOS web view.
+Tests: `test/map.test.mjs` ("tapping a day row"), `test/people.test.mjs` (held gap lat/lon).

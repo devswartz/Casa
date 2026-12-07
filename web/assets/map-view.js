@@ -1537,6 +1537,47 @@ export function tripCardHtml(nav, now = Date.now()) {
   <button class="map-close map-alltrips" data-map-trip="" type="button">Whole day</button>`;
 }
 
+/**
+ * WHERE A TAPPED STOP IS, or null when the row has no place to show.
+ *
+ * Journeys are not handled here (they have their own card and route). A named
+ * place shows at the saved place's centre; a held gap does too when it is at
+ * one, else at the last fix the server named it from (`held_lat/lon`); an
+ * unnamed stay at its own coordinates. A hatched "No location" gap has no
+ * position and returns null: nothing is drawn for a place nobody reported.
+ */
+export function stopTarget(r, places) {
+  if (!r || r.kind === 'journey') return null;
+  const v = r.v;
+  const at = (id) => (places || []).find((p) => p.id === id && num(p.lat) != null && num(p.lon) != null);
+  const pl = at(v.place_id) || (v.gap ? at(v.held_place_id) : null);
+  let lat = pl ? Number(pl.lat) : null, lon = pl ? Number(pl.lon) : null;
+  if (lat == null) {
+    const a = v.gap ? v.held_lat : v.lat, b = v.gap ? v.held_lon : v.lon;
+    if (num(a) == null || num(b) == null) return null;
+    lat = Number(a); lon = Number(b);
+  }
+  if (v.gap && !v.held_name) return null;
+  const key = tripKey(v);
+  return key == null ? null : { key, lat, lon, label: visitRow(v, -Infinity).name, saved: !!pl };
+}
+
+/**
+ * ONE STOP, ON ITS OWN CARD: the same small card as a trip, so the dock is
+ * short and the highlighted pin on the map is not hidden behind the sheet.
+ * "Whole day" is the way back.
+ */
+export function stopCardHtml(r, target, now = Date.now()) {
+  const dur = peopleDur((r.v.left_ms == null ? now : Number(r.v.left_ms)) - Number(r.v.arrived_ms));
+  const facts = [clockSpan(r.v), dur].filter(Boolean).join(' · ');
+  return `<div class="map-tripcard map-stopcard" data-map-stopcard="1">
+    <span class="map-stopglyph" aria-hidden="true">${svg('place')}</span>
+    <span class="map-tripwhat"><b>${esc(target.label)}</b><s>${esc(facts)}</s></span>
+    <span></span>
+  </div>
+  <button class="map-close map-alltrips" data-map-stop="" type="button">Whole day</button>`;
+}
+
 /** "7:53 AM – 8:18 AM", or "– now" while it is still going. */
 const clockSpan = (v) => `${peopleClock(v.arrived_ms)} – ${v.left_ms == null ? 'now' : peopleClock(v.left_ms)}`;
 
@@ -1596,6 +1637,8 @@ export function dayHtml(st) {
    */
   const nav = tripNav(rows, st.trip);
   if (nav.at >= 0) return tripCardHtml(nav, now);
+  const picked = st.stop == null ? null : rows.find((r) => tripKey(r.v) === st.stop && stopTarget(r, st.places));
+  if (picked) return stopCardHtml(picked, stopTarget(picked, st.places), now);
 
   const items = rows.map((r) => {
     const base = visitRow(r.v, from);
@@ -1613,9 +1656,18 @@ export function dayHtml(st) {
       cls = `trip${r.rough ? ' rough' : ''}`;
       sub = [clockSpan(r.v), peopleDist(r.metres), speedFacts(r.speed)].filter(Boolean).join(' · ');
     }
-    return `<li class="${cls}"${r.kind === 'journey' ? ` data-map-trip="${r.key}" role="button" tabindex="0"` : ''}${
+    /* Every row is tappable: a journey draws its route, a stop with a place
+       shows it on the map, a hole says it has nothing to show. */
+    const tgt = stopTarget(r, st.places);
+    const rk = tripKey(r.v);
+    const tap = r.kind === 'journey' ? ` data-map-trip="${r.key}" role="button" tabindex="0"`
+      : tgt ? ` data-map-stop="${tgt.key}" role="button" tabindex="0"`
+        : rk != null ? ` data-map-noloc="${rk}" role="button" tabindex="0"` : '';
+    const note = !tgt && r.kind !== 'journey' && st.noLoc != null && st.noLoc === rk
+      ? '<s class="map-noloc">No location was reported</s>' : '';
+    return `<li class="${cls}"${tap}${
       paint ? ` style="${paint}"` : ''}>
-      <span class="rn"><b>${esc(name)}</b>${sub ? `<s>${esc(sub)}</s>` : ''}</span>
+      <span class="rn"><b>${esc(name)}</b>${sub ? `<s>${esc(sub)}</s>` : ''}${note}</span>
       <span class="rv">${esc(base.value)}</span></li>`;
   }).join('');
 
@@ -1842,7 +1894,7 @@ export function createMapTab(deps) {
     built: false, timer: 0, bump: 0, fitFor: null, hasView: false,
     L: null, map: null, tiles: null, mapErr: null,
     marks: new Map(), circles: new Map(), labels: new Map(),
-    routes: [], routeSig: '', dots: [],
+    routes: [], routeSig: '', dots: [], stop: null, noLoc: null,
     /* Live tracking (web/assets/pin-motion.js, docs/live-tracking.md): one
        motion track per person, the animation frame, the trail's live tail
        and the route cut-off the trail is clipped to. */
@@ -2219,7 +2271,8 @@ export function createMapTab(deps) {
       /* A trip on screen is the whole subject: the person's own buttons wait
          behind "Whole day" so the card stays short and the route gets the
          phone. */
-      onTrip = tripNav(rows, st.trip).at >= 0;
+      onTrip = tripNav(rows, st.trip).at >= 0
+        || (st.stop != null && rows.some((r) => tripKey(r.v) === st.stop && stopTarget(r, st.places)));
       msgs.beforePaint(scroll);
       scroll.innerHTML = (onTrip ? '' : msgs.html(sel) + find.html(sel) + liveShare.html(sel) + funCardHtml(sel) + personActsHtml(sel, v, moving)) + dayHtml(v);
       msgs.afterPaint(scroll);
@@ -2402,7 +2455,7 @@ export function createMapTab(deps) {
      * coordinates and then clipped away by a stale viewBox: present in the
      * DOM, invisible on screen.
      */
-    const fitFor = `${st.key || st.frame}@${st.key ? st.day : ''}@${st.trip ?? ''}`;
+    const fitFor = `${st.key || st.frame}@${st.key ? st.day : ''}@${st.trip ?? ''}@${st.stop ?? ''}`;
     if (pts.length && (!st.hasView || st.fitFor !== fitFor)) { fitTo(L, pts); st.fitFor = fitFor; }
     /* Once the first view has painted, warm the zoom-16 view around each
        person and Home: the view a tap on a pin opens (map-tiles.js). */
@@ -2475,6 +2528,8 @@ export function createMapTab(deps) {
          explains it. */
       const open = selectedTrip();
       if (open) return open.pts.map((t) => [t.lat, t.lon]);
+      const stop = selectedStop();
+      if (stop) return [[stop.lat, stop.lon]];
       for (const t of st.tl.track || []) if (num(t.lat) != null) pts.push([t.lat, t.lon]);
       for (const v of st.tl.visits || []) if (num(v.lat) != null) pts.push([v.lat, v.lon]);
     }
@@ -2731,6 +2786,17 @@ export function createMapTab(deps) {
     return nav.at >= 0 ? nav.list[nav.at] : null;
   };
 
+  /** The tapped stop's place, or null (none tapped, or the row has since changed). */
+  const selectedStop = () => {
+    if (st.stop == null) return null;
+    for (const r of dayRows()) {
+      if (tripKey(r.v) !== st.stop) continue;
+      const t = stopTarget(r, st.places);
+      return t ? { ...t, row: r } : null;
+    }
+    return null;
+  };
+
   /**
    * THE DAY'S JOURNEYS, drawn as what they are.
    *
@@ -2756,7 +2822,7 @@ export function createMapTab(deps) {
     // Rebuilding the vectors on every 20-second poll would flicker them, so
     // the day's identity, its length and the selection are the signature.
     const sig = `${st.key || ''}@${st.tlFor || ''}@${rows.length}@${
-      (st.tl?.track || []).length}@${st.trip ?? ''}@${st.cut ?? ''}`;
+      (st.tl?.track || []).length}@${st.trip ?? ''}@${st.stop ?? ''}@${st.cut ?? ''}`;
     if (st.routeSig === sig) return;
     st.routeSig = sig;
     for (const r of st.routes) r.remove();
@@ -2764,6 +2830,7 @@ export function createMapTab(deps) {
     st.routes = []; st.dots = [];
 
     const open = selectedTrip();
+    const stop = open ? null : selectedStop();
     const add = (layer) => { st.routes.push(layer.addTo(st.map)); return layer; };
     const draw = (r, dim) => {
       const line = routeLine(r.pts);
@@ -2781,7 +2848,19 @@ export function createMapTab(deps) {
       return line;
     };
     const journeys = rows.filter((r) => r.kind === 'journey');
-    for (const r of journeys) if (!open || r.key !== open.key) draw(r, !!open);
+    for (const r of journeys) if (!open || r.key !== open.key) draw(r, !!open || !!stop);
+    if (stop) {
+      /* A pin with the row's label, whether or not the place is saved. Not
+         interactive: it must never swallow a map tap or a long-press. */
+      add(L.marker([stop.lat, stop.lon], {
+        interactive: false, keyboard: false, zIndexOffset: 1000,
+        icon: L.divIcon({
+          className: 'map-stopmark', iconSize: [0, 0],
+          html: `<span class="pin">${svg('place')}</span><span class="lab">${esc(stop.label)}</span>`,
+        }),
+      }));
+      return;
+    }
     if (open) {
       const line = draw(open, false);
       if (line) {
@@ -2899,9 +2978,30 @@ export function createMapTab(deps) {
   function pickTrip(key) {
     const k = key == null || key === '' ? null : Number(key);
     st.trip = Number.isFinite(k) ? k : null;
-    if (st.trip != null) st.follow = false;
+    if (st.trip != null) { st.follow = false; st.stop = null; st.noLoc = null; }
     st.fitFor = null;
     remember();
+    paint();
+  }
+
+  /**
+   * Show one stop's place on the map, or the whole day with null. Same shape
+   * as pickTrip: it stops follow, and the dock shrinks to a card so the pin
+   * is visible; "Whole day" is the way back.
+   */
+  function pickStop(key) {
+    const k = key == null || key === '' ? null : Number(key);
+    st.stop = Number.isFinite(k) ? k : null;
+    st.noLoc = null;
+    if (st.stop != null) { st.follow = false; st.trip = null; }
+    st.fitFor = null;
+    paint();
+  }
+
+  /** A hatched hole has no position: say so under the row instead of doing nothing. */
+  function noLocation(key) {
+    const k = Number(key);
+    st.noLoc = st.noLoc === k ? null : k;
     paint();
   }
 
@@ -2934,7 +3034,7 @@ export function createMapTab(deps) {
   function setDay(day) {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(String(day)) || day > peopleToday() || day === st.day) return;
     st.day = day;
-    st.tl = null; st.tlFor = null; st.tlErr = null; st.fitFor = null; st.trip = null;
+    st.tl = null; st.tlFor = null; st.tlErr = null; st.fitFor = null; st.trip = null; st.stop = null; st.noLoc = null;
     remember();
     paint();
     loadTimeline().then(paint);
@@ -3442,6 +3542,11 @@ export function createMapTab(deps) {
         return;
       }
 
+      const stopEl = ev.target.closest('[data-map-stop]');
+      if (stopEl) { pickStop(stopEl.dataset.mapStop); return; }
+      const nl = ev.target.closest('[data-map-noloc]');
+      if (nl) { noLocation(nl.dataset.mapNoloc); return; }
+
       const name = ev.target.closest('[data-map-name]');
       if (name) {
         const p = (st.people || []).find((x) => x.key === name.dataset.mapName);
@@ -3469,6 +3574,12 @@ export function createMapTab(deps) {
         ev.preventDefault();
         pickTrip(tripLi.dataset.mapTrip);
       }
+      const rowLi = ev.target.closest?.('li[data-map-stop], li[data-map-noloc]');
+      if (rowLi && (ev.key === 'Enter' || ev.key === ' ')) {
+        ev.preventDefault();
+        if (rowLi.dataset.mapStop) pickStop(rowLi.dataset.mapStop); else noLocation(rowLi.dataset.mapNoloc);
+      }
+      if (ev.key === 'Escape' && st.stop != null) { pickStop(null); return; }
       if (ev.key === 'Escape' && st.more) { st.more = false; paint(); return; }
       if (st.trip != null && !ev.target.closest?.('input')) {
         if (ev.key === 'ArrowLeft') stepTrip(-1);
@@ -3602,7 +3713,7 @@ export function createMapTab(deps) {
       const k = key || null;
       if (st.key !== k) {
         st.key = k;
-        st.tl = null; st.tlFor = null; st.tlErr = null;
+        st.tl = null; st.tlFor = null; st.tlErr = null; st.stop = null; st.noLoc = null;
         const back = k ? recall(k) : null;
         /* The card is now + today (§4.5); past days are History's. */
         st.day = peopleToday();

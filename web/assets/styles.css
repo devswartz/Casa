@@ -1388,6 +1388,21 @@ body[data-view="map"]{background:#090c12}
 .map-tripwhat em{font-style:normal;font-size:11px;font-weight:620;color:var(--mute)}
 .map-alltrips{margin-top:10px;height:42px;font-size:14px}
 .map-tl li.hole .rn b{color:var(--ink-2)}
+.map-tl li[data-map-stop],.map-tl li[data-map-noloc]{cursor:pointer;border-radius:10px}
+.map-tl li[data-map-stop]:active,.map-tl li[data-map-noloc]:active{background:hsl(var(--lab) 60% / .12)}
+.map-noloc{display:block;text-decoration:none;font-size:12px;font-weight:600;color:var(--mute)}
+.map-stopcard{grid-template-columns:34px minmax(0,1fr) 34px}
+.map-stopglyph{display:grid;place-items:center;color:hsl(var(--lab) 78%)}
+.map-stopglyph svg{width:24px;height:24px}
+/* The tapped stop's pin: glyph on the coordinate, label under it. */
+.map-stopmark{position:relative;overflow:visible}
+.map-stopmark .pin{position:absolute;left:-20px;top:-46px;width:40px;height:40px;border-radius:50% 50% 50% 8px;
+  transform:rotate(-45deg);display:grid;place-items:center;background:hsl(var(--lab) 66%);color:#0b0e15;
+  box-shadow:0 0 0 3px #fff,0 3px 10px rgba(0,0,0,.5)}
+.map-stopmark .pin svg{transform:rotate(45deg);width:22px;height:22px}
+.map-stopmark .lab{position:absolute;left:0;top:6px;transform:translateX(-50%);white-space:nowrap;max-width:60vw;
+  overflow:hidden;text-overflow:ellipsis;padding:2px 8px;border-radius:9px;font-size:12.5px;font-weight:680;
+  background:rgba(11,14,21,.86);color:#fff;box-shadow:0 1px 4px rgba(0,0,0,.5)}
 
 /* --- THE PLACES LIST ---------------------------------------------------- */
 /* Each place carries its icon. Wordless recognition, and it is the only
