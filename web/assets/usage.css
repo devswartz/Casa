@@ -195,3 +195,6 @@
 .uhcard h4 .upace.red,.shacct h4 .upace.red{color:hsl(6 85% 64%)}
 .stale .upace{opacity:.5}
 .uhcard h4 s~.upace{margin-left:6px}
+/* Update when idle (machines-view.js drainHtml): Cancel's confirm stays inside the card. */
+.mdrain .mask{display:inline-block;margin-top:4px}
+.mdrain .mask .mupdbtn{margin-left:6px}

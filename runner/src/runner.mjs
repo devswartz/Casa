@@ -1171,6 +1171,8 @@ export class Runner {
     // selfUpdate's synchronous part runs inside this call: it marks
     // `updating` and stops the drain before returning its promise.
     const p = this.selfUpdate({ force: true, drained: text });
+    // casa's card stops saying "Draining" (the update's own frames take over).
+    this.sendDrain();
     return p.then((update) => ({ update }), (e) => {
       const error = String(e?.message ?? e);
       this.stopDrain();

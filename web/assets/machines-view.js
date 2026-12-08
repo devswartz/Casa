@@ -11,6 +11,11 @@ import { accountLabel, ago, asleep, lastError, machineName, multiAccount, runner
 
 const STATE = { on: 'Online', off: 'Offline', bad: 'Needs a look', asleep: 'Asleep' };
 const MAX_PROJECTS = 8;
+/** A project's live worker cap, shown on its chip ("Notivelo · 8 workers") when it differs from the runner's. */
+const capOf = (r, name) => {
+  const l = (r.project_limits || []).find((x) => x.name === name);
+  return l && Number.isFinite(l.live?.maxWorkers) ? l.live.maxWorkers : null;
+};
 const LIVE = new Set(['starting', 'running', 'waiting', 'idle']);
 const MID_TURN = new Set(['starting', 'running', 'waiting']);
 const short = (c) => (c ? String(c).slice(0, 7) : '');
@@ -77,15 +82,51 @@ export function updateStateHtml(u, now = Date.now()) {
   return `<p class="mupd merr">Update failed: ${esc(String(u.error || 'unknown error').split('\n')[0].slice(0, 300))} ${still}</p>`;
 }
 
-/** The Runner row: commit, how it compares, and Update. */
-export function runnerCodeHtml(r, ov, now = Date.now()) {
+/**
+ * A runner's drain (op drain, runner/src/runner.mjs setDrain): the words, and
+ * Cancel with its confirm INLINE in the card (`ask`: this card's Cancel was
+ * tapped; window.confirm returns false silently in the iOS web view). A
+ * drain whose update was refused says so. '' when there is none.
+ */
+export function drainHtml(r, ask = false, now = Date.now()) {
+  const d = r?.online ? r.drain : null;
+  if (!d) return '';
+  if (!d.on) return d.error ? `<p class="mupd merr">Update when idle stopped: the update was refused: ${esc(String(d.error).split('\n')[0].slice(0, 300))}</p>` : '';
+  const n = Number(d.waiting) || 0;
+  const turns = n ? `waiting for ${plural(n, 'session')} to finish a turn` : 'no turn is running';
+  const words = d.update ? `Draining: ${turns}; will update then.` : `Draining: no new sessions here; ${n ? `${plural(n, 'session')} still mid-turn` : 'nothing is mid-turn'}.`;
+  const names = (d.sessions || []).slice(0, 3).map((s) => s.title || String(s.sid).slice(0, 8));
+  const who = names.length ? ` <s>${esc(names.join(', '))}${n > names.length ? ` and ${n - names.length} more` : ''}</s>` : '';
+  const since = d.since ? ` · ${esc(ago(d.since, now).replace(/ ago$/, ''))}` : '';
+  const act = ask
+    ? `<span class="mask">Stop draining? New sessions can start here again${d.update ? ' and no update happens' : ''}. <button type="button" class="mupdbtn" data-rdrain-stop="${esc(r.id)}">Stop draining</button><button type="button" class="mupdbtn" data-rdrain-keep="${esc(r.id)}">Keep draining</button></span>`
+    : `<button type="button" class="mupdbtn" data-rdrain-cancel="${esc(r.id)}">Cancel</button>`;
+  return `<p class="mupd run mdrain">${esc(words)}${who}${since} ${act}</p>`;
+}
+
+/** The Runner row: commit, how it compares, Update, and Update when idle (drain1). `ui.drainAsk`: the runner whose drain Cancel is being confirmed. */
+export function runnerCodeHtml(r, ov, now = Date.now(), ui = {}) {
   const c = r.code;
   const busy = r.update && (r.update.state === 'running' || r.update.state === 'restarting');
   const can = r.online && (r.features || []).includes('update1');
+  const draining = !!(r.online && r.drain?.on);
   const flags = c?.commit ? [c.dirty ? 'modified' : '', c.branch && c.branch !== 'main' ? `on ${c.branch}` : ''].filter(Boolean) : [];
   const btn = can ? `<button type="button" class="mupdbtn" data-rupdate="${esc(r.id)}"${busy ? ' disabled' : ''}>${busy ? 'Updating…' : 'Update'}</button>` : '';
+  // A machine that is never idle all at once: refuse new work, let turns finish, update at the first idle moment.
+  const idle = can && !busy && !draining && (r.features || []).includes('drain1') ? `<button type="button" class="mupdbtn" data-rdrain="${esc(r.id)}">Update when idle</button>` : '';
   const hand = r.online && !can ? '<p>This runner predates remote update; update it once by hand (runner/windows/BOOTSTRAP.md on Windows).</p>' : '';
-  return `<dt>Runner</dt><dd class="mcode">${c?.commit ? `${code(c.commit)} · ` : ''}${codeWords(r, ov)}${flags.length ? ` <s>${esc(flags.join(' · '))}</s>` : ''}${btn}${updateStateHtml(r.update, now)}${hand}</dd>`;
+  return `<dt>Runner</dt><dd class="mcode">${c?.commit ? `${code(c.commit)} · ` : ''}${codeWords(r, ov)}${flags.length ? ` <s>${esc(flags.join(' · '))}</s>` : ''}${btn}${idle}${drainHtml(r, ui.drainAsk === r.id, now)}${updateStateHtml(r.update, now)}${hand}</dd>`;
+}
+
+/** The "Update when idle" confirm (a sheet, not window.confirm). */
+export function drainConfirm(r, ov, live = liveOn(r, ov)) {
+  const name = machineName(r, ov);
+  const mid = live.filter((l) => MID_TURN.has(l.status)).length;
+  const body = `${name} stops taking new sessions and new workers now; messages to sessions already there still go through, so running turns finish. `
+    + `The first moment no session is mid-turn, its runner updates to origin/main (idle sessions are closed; resume them afterwards) and restarts. `
+    + `${mid ? `${mid === 1 ? 'One session is' : `${mid} sessions are`} mid-turn now. ` : 'Nothing is mid-turn now, so it updates straight away. '}`
+    + 'Cancel any time from this card; a restart of the runner also ends it.';
+  return { title: `Update ${name} when idle?`, body, yes: 'Update when idle' };
 }
 
 /** The one-line meaning of a machine's worker routing. */
@@ -113,7 +154,7 @@ export function demandWords(r) {
   return parts.join(' · ');
 }
 
-export function machineCardHtml(r, ov, ext = {}, now = Date.now()) {
+export function machineCardHtml(r, ov, ext = {}, now = Date.now(), ui = {}) {
   const st = runnerState(r, ov);
   const since = r.online ? '' : r.last_seen ? `last seen ${ago(r.last_seen, now)}` : 'not seen yet';
   const accts = r.accounts || [];
@@ -127,16 +168,16 @@ export function machineCardHtml(r, ov, ext = {}, now = Date.now()) {
     <dl>
       <dt>${accts.length > 1 ? 'Accounts' : 'Account'}</dt><dd>${accts.map((a) => `${esc(accountLabel(a.name))}${a.token_state === 'missing' ? ' <s>no token on this PC</s>' : ''}`).join(' · ')}</dd>
       ${multiAccount(r) ? `<dt>New sessions</dt><dd>${workerAccountHtml(r)}<p>${esc(routingWords(r))}</p>${demandWords(r) ? `<p class="mdemand">${esc(demandWords(r))}</p>` : ''}</dd>` : ''}
-      ${projs.length ? `<dt>Projects</dt><dd class="mchips">${shown.map((n) => `<span>${esc(n)}</span>`).join('')}${projs.length > shown.length ? `<span class="more">+${projs.length - shown.length}</span>` : ''}</dd>` : ''}
-      ${runnerCodeHtml(r, ov, now)}
+      ${projs.length ? `<dt>Projects</dt><dd class="mchips">${shown.map((n) => `<span>${esc(n)}${capOf(r, n) != null ? ` <s>· ${esc(plural(capOf(r, n), 'worker'))}</s>` : ''}</span>`).join('')}${projs.length > shown.length ? `<span class="more">+${projs.length - shown.length}</span>` : ''}</dd>` : ''}
+      ${runnerCodeHtml(r, ov, now, ui)}
       ${err ? `<dt>Problem</dt><dd class="merr">${esc(err)}</dd>` : ''}
     </dl></section>`;
 }
 
 /** The whole section. Empty when no runner is configured. */
-export function machinesSectionHtml(ov, ext = {}, now = Date.now()) {
+export function machinesSectionHtml(ov, ext = {}, now = Date.now(), ui = {}) {
   const rs = ov?.runners || [];
   if (!rs.length) return '';
   const bad = (ov?.wake_problems || []).map((x) => `<p class="mupd merr">CASA_CLAUDE_WAKE: ${esc(x)}</p>`).join('');
-  return `<h2 class="msec">Machines</h2>${bad}<div class="mgrid">${rs.map((r) => machineCardHtml(r, ov, ext, now)).join('')}</div>`;
+  return `<h2 class="msec">Machines</h2>${bad}<div class="mgrid">${rs.map((r) => machineCardHtml(r, ov, ext, now, ui)).join('')}</div>`;
 }

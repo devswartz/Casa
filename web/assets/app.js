@@ -29,7 +29,7 @@ import {
 import { archiveConfirm, archivedHtml, deleteConfirm, handoffDocHtml, handoffSheetHtml, handoffTarget, movedHtml } from './handoff-view.js?v=64';
 import { needsCount, tabBadgeHtml, wireNeeds } from './needs-view.js?v=64';
 import { defaultsHtml, teamPageHtml, teamStripHtml, workerHeadHtml } from './team-view.js?v=64';
-import { machinesSectionHtml, updateConfirm } from './machines-view.js?v=64';
+import { drainConfirm, machinesSectionHtml, updateConfirm } from './machines-view.js?v=64';
 import { followDom } from './claude-scroll.js?v=64';
 import { connLine, liveSocket } from './claude-live.js?v=64';
 import { DraftStore, draftKey, guardComposerFocus, patchComposer, restoreText } from './composer.js?v=64';
@@ -2212,10 +2212,14 @@ function claudeTeamPageHtml(t) {
   const root = t?.root;
   const defs = root && root.role === 'manager' && !root.parent_id && root.runner && root.project ? claudeProjectDefs(root.runner, root.project) : null;
   const saved = CL.teamSaved;
+  const limSaved = CL.limitsSaved;
   CL.teamSaved = null;
+  CL.limitsSaved = null;
   const keep = $('cl-teampage')?.querySelector('details.cdefs')?.open;
-  const d = defs ? defaultsHtml(defs, saved) : '';
-  return `${teamPageHtml(t)}${saved || keep ? d.replace('<details class="cdefs">', '<details class="cdefs" open>') : d}`;
+  // The machine's live team limits for this project (runner op project_limits), when its runner reports them.
+  const lim = defs ? ((CL.ov?.runners || []).find((r) => r.id === root.runner)?.project_limits || []).find((x) => x.name === root.project) || null : null;
+  const d = defs ? defaultsHtml(defs, saved, lim, limSaved) : '';
+  return `${teamPageHtml(t)}${saved || limSaved || keep ? d.replace('<details class="cdefs">', '<details class="cdefs" open>') : d}`;
 }
 
 /** The team digest (meters come from the scanner, so it is fetched, not pushed). At most every 3 s. */
@@ -2245,6 +2249,33 @@ async function claudeTeamDefaults(form) {
     CL.ov.projects = [...(CL.ov.projects || []).filter((p) => !(p.runner === d.runner && p.project === d.project)), d];
   }
   CL.teamSaved = r.ok ? { ok: true, text: 'Saved. New workers and managers use these.' } : { ok: false, text: `Not saved: ${d.detail || d.error || r.status}` };
+  if ($('cl-teampage') && CL.teamPage) $('cl-teampage').innerHTML = claudeTeamPageHtml(CL.teamPage);
+}
+
+/** Save a project's team limits live (PATCH …/projects/:project/limits): a changed number sets it, a cleared field drops the live value. */
+async function claudeTeamLimits(form) {
+  const body = {};
+  let bad = '';
+  for (const el of form.querySelectorAll('input[name]')) {
+    const v = el.value.trim();
+    if (!v) { if (el.dataset.had) body[el.name] = null; continue; }
+    const n = Number(v);
+    if (!Number.isFinite(n)) { bad = `${el.name}: ${v} is not a number`; break; }
+    body[el.name] = n;
+  }
+  if (!bad && !Object.keys(body).length) bad = 'nothing to change';
+  if (bad) CL.limitsSaved = { ok: false, text: `Not saved: ${bad}` };
+  else {
+    try {
+      const r = await api(`/api/v1/claude/runners/${encodeURIComponent(form.dataset.runner)}/projects/${encodeURIComponent(form.dataset.project)}/limits`, { method: 'PATCH', body: JSON.stringify(body) });
+      const d = await r.json().catch(() => ({}));
+      if (r.ok) {
+        const x = (CL.ov?.runners || []).find((y) => y.id === form.dataset.runner);
+        if (x && Array.isArray(d.project_limits)) x.project_limits = d.project_limits;
+        CL.limitsSaved = { ok: true, text: 'Saved. The next worker uses these.' };
+      } else CL.limitsSaved = { ok: false, text: `Not saved: ${d.detail || d.error || r.status}` };
+    } catch (err) { CL.limitsSaved = { ok: false, text: `Not saved: ${err?.message || 'network error'}` }; }
+  }
   if ($('cl-teampage') && CL.teamPage) $('cl-teampage').innerHTML = claudeTeamPageHtml(CL.teamPage);
 }
 
@@ -2576,6 +2607,9 @@ function claudeWire(el) {
     if (wk) { if (!wk.disabled) runnerWake(wk.dataset.wake); return; }
     const ru = t.closest('[data-rupdate]');
     if (ru) { if (!ru.disabled) runnerUpdateAsk(ru.dataset.rupdate); return; }
+    // Update when idle (op drain) and its inline Cancel confirm.
+    const rd = t.closest('[data-rdrain],[data-rdrain-cancel],[data-rdrain-stop],[data-rdrain-keep]');
+    if (rd) { if (!rd.disabled) runnerDrainClick(rd); return; }
     if (t.closest('[data-proj-edit]')) { CL.ui.edit = !CL.ui.edit; claudeRepaintLists(); return; }
     if (t.closest('[data-proj-older]')) { CL.ui.older = !CL.ui.older; claudeRepaintLists(); return; }
     const bo = t.closest('[data-browse-open],[data-browse-go],[data-browse-pick],[data-browse-close],[data-browse-mk],[data-browse-mk-create],[data-browse-mk-cancel]');
@@ -2605,7 +2639,7 @@ function claudeWire(el) {
       } });
       return;
     }
-    if (t.matches('[data-askdeploy]') || t.closest('form[data-form="tdefs"]') || t.closest('details.cdefs > summary')) return; // handled on change / submit; no navigation
+    if (t.matches('[data-askdeploy]') || t.closest('form[data-form="tdefs"]') || t.closest('form[data-form="tlimits"]') || t.closest('details.cdefs > summary')) return; // handled on change / submit; no navigation
     const tp = t.closest('[data-team-page]');
     if (tp) { claudeGo(`claude/${tp.dataset.teamPage}/team`); return; }
     const row = t.closest('[data-sid]');
@@ -2662,6 +2696,7 @@ function claudeWire(el) {
     ev.preventDefault();
     if (ev.target.matches('form[data-form="usettings"]')) { usageSaveSettings(ev.target); return; }
     if (ev.target.matches('form[data-form="tdefs"]')) { claudeTeamDefaults(ev.target); return; }
+    if (ev.target.matches('form[data-form="tlimits"]')) { claudeTeamLimits(ev.target); return; }
     if (ev.target.matches('form[data-form="newproj"]')) { claudeAddProject(ev.target); return; }
     const f = ev.target.closest('form[data-rid]');
     if (f) claudeAnswer(f, 'answer');
@@ -2909,13 +2944,13 @@ async function usageLoad() {
   if (!el) return;
   if (!CL.usage) el.innerHTML = usageHtml(null);
   try { CL.usage = await apiJson(`/api/v1/claude/usage?days=${CL.usageDays}`); } catch (err) { CL.usage = { error: err.message }; }
-  if ($('cl-usage')) $('cl-usage').innerHTML = `${usageHtml(CL.usage)}<div id="cl-machines">${CL.usage?.error ? '' : machinesSectionHtml(CL.ov, CL.ext)}</div>`;
+  if ($('cl-usage')) $('cl-usage').innerHTML = `${usageHtml(CL.usage)}<div id="cl-machines">${CL.usage?.error ? '' : machinesSectionHtml(CL.ov, CL.ext, Date.now(), { drainAsk: CL.drainAsk })}</div>`;
 }
 
 /** The Usage page's Machines section follows the overview (a machine going offline, Auto/Personal/Work). */
 function usagePaintMachines() {
   const m = $('cl-machines');
-  if (m && CL.ov) m.innerHTML = machinesSectionHtml(CL.ov, CL.ext);
+  if (m && CL.ov) m.innerHTML = machinesSectionHtml(CL.ov, CL.ext, Date.now(), { drainAsk: CL.drainAsk });
 }
 
 /*
@@ -2928,6 +2963,39 @@ function runnerUpdateAsk(id, live) {
   if (!r) return;
   const c = updateConfirm(r, CL.ov, live);
   confirmSheet({ title: c.title, body: c.body, yes: c.yes, onYes: () => runnerUpdateGo(id, c.force) });
+}
+
+/*
+ * Update when idle (machines-view.js drainHtml, runner op drain): a sheet to
+ * start it; Cancel asks again INLINE on the card (CL.drainAsk), never with
+ * window.confirm. The state follows the overview (`runners[].drain`).
+ */
+function runnerDrainClick(el) {
+  const d = el.dataset;
+  if (d.rdrain) {
+    const r = (CL.ov?.runners || []).find((x) => x.id === d.rdrain);
+    if (!r) return;
+    const c = drainConfirm(r, CL.ov);
+    confirmSheet({ title: c.title, body: c.body, yes: c.yes, onYes: () => runnerDrainGo(d.rdrain, true) });
+    return;
+  }
+  if (d.rdrainCancel) { CL.drainAsk = d.rdrainCancel; usagePaintMachines(); return; }
+  if (d.rdrainKeep) { CL.drainAsk = null; usagePaintMachines(); return; }
+  if (d.rdrainStop) { el.disabled = true; runnerDrainGo(d.rdrainStop, false); }
+}
+
+async function runnerDrainGo(id, on) {
+  try {
+    const r = await api(`/api/v1/claude/runners/${encodeURIComponent(id)}/drain`, { method: 'POST', body: JSON.stringify(on ? { on: true, update: true } : { on: false }) });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) banner(`${on ? 'Update when idle not started' : 'Draining not stopped'}: ${d.detail || d.error || r.status}`);
+    else {
+      const x = (CL.ov?.runners || []).find((y) => y.id === id);
+      if (x) { x.drain = d.drain ?? null; if (d.update) x.update = d.update; }
+    }
+  } catch (err) { banner(`${on ? 'Update when idle not started' : 'Draining not stopped'}: ${err?.message || 'network error'}`); }
+  CL.drainAsk = null;
+  usagePaintMachines();
 }
 
 async function runnerUpdateGo(id, force) {

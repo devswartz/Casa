@@ -84,6 +84,8 @@
   // A project entry may carry its own "teamLimits" (same keys, any subset) for
   // teams led from that project, e.g.
   //   { "name": "Notivelo", "path": "C:\\work\\notivelo", "teamLimits": { "maxWorkers": 8 } }
+  // Limits set LIVE from casa (PATCH /api/v1/claude/runners/<r>/projects/<p>/limits)
+  // override these and live in "projectLimitsFile" (default: project-limits.json here), never in this file.
 
   // Hand off: documents handed TO this machine are written here as Markdown
   // (default ~/handoffs). Must be absolute.

@@ -108,8 +108,30 @@ export function acctChip(m) {
   return m?.account_reason && m.account ? `<span class="cacct">${esc(m.account)}</span>` : '';
 }
 
-/** Per-project team defaults: manager mode by default, ask before deploy, the three model tiers. */
-export function defaultsHtml(d, saved = null) {
+const LIMIT_FIELDS = [['maxWorkers', 'Workers at once'], ['maxDepth', 'Levels of sub-managers'], ['budgetMinutes', 'Minutes per worker'], ['budgetUnits', 'Usage units per worker']];
+
+/**
+ * A project's team limits on its machine (runner op project_limits, limits1):
+ * each field shows the live value, blank = the runner's config (shown as the
+ * placeholder). Applied to the next worker, kept across restarts. '' when the
+ * runner does not report them (older, offline).
+ */
+export function limitsHtml(d, lim, saved = null) {
+  if (!lim) return '';
+  return `<form data-form="tlimits" data-runner="${esc(d.runner)}" data-project="${esc(d.project)}">
+      <p class="cline">Team limits on this machine. Blank uses the runner's setting (shown faded). Applies to the next worker, no restart.</p>
+      <div class="ctiers">${LIMIT_FIELDS.map(([k, l]) => {
+        const live = lim.live?.[k];
+        const base = { ...(lim.effective || {}), ...(lim.config || {}) }[k];
+        return `<label><span>${l}</span><input name="${k}" inputmode="numeric" value="${live != null ? esc(String(live)) : ''}" placeholder="${base != null ? esc(String(base)) : ''}" data-had="${live != null ? '1' : ''}" autocomplete="off"></label>`;
+      }).join('')}</div>
+      ${saved ? `<p class="cline ${saved.ok ? '' : 'bad'}">${esc(saved.text)}</p>` : ''}
+      <button class="cnew csave" type="submit">Save limits</button>
+    </form>`;
+}
+
+/** Per-project team defaults: manager mode by default, ask before deploy, the three model tiers; and the machine's team limits (`lim`). */
+export function defaultsHtml(d, saved = null, lim = null, limSaved = null) {
   const m = d.models || {};
   return `<details class="cdefs"><summary>Defaults for ${esc(d.project)}</summary>
     <form data-form="tdefs" data-runner="${esc(d.runner)}" data-project="${esc(d.project)}">
@@ -119,7 +141,7 @@ export function defaultsHtml(d, saved = null) {
         `<label><span>${l}<s>${h}</s></span><input name="${k}" value="${esc(m[k] || '')}" autocomplete="off" spellcheck="false"></label>`).join('')}</div>
       ${saved ? `<p class="cline ${saved.ok ? '' : 'bad'}">${esc(saved.text)}</p>` : ''}
       <button class="cnew csave" type="submit">Save defaults</button>
-    </form></details>`;
+    </form>${limitsHtml(d, lim, limSaved)}</details>`;
 }
 
 // ---------------------------------------------------------- auto-resume ---

@@ -1,0 +1,241 @@
+/*
+ * Update when idle (runner op drain, feature drain1) and live per-project
+ * team limits (op project_limits, feature limits1) — casa's half:
+ * POST /api/v1/claude/runners/:runner/drain, POST|PATCH
+ * /api/v1/claude/runners/:runner/projects/:project/limits, the runner's
+ * `drain` / `project_limits` frames, the overview, new sessions refused while
+ * draining, and the Machines card (words, Cancel's inline confirm).
+ *
+ * Driven by a FAKE RUNNER over a real WebSocket. Synthetic data only.
+ */
+import { test, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import Fastify from 'fastify';
+import { WebSocketServer, WebSocket } from 'ws';
+import { ClaudeHub, ClaudeStore, FEATURES, authenticateRunner, checkDrain, limitsProblem, parseRunners, secretHash } from '../dist/claude.js';
+import { registerClaudeRoutes } from '../dist/claude-routes.js';
+import { drainConfirm, drainHtml, machineCardHtml } from '../web/assets/machines-view.js';
+import { defaultsHtml, limitsHtml } from '../web/assets/team-view.js';
+
+const SECRET = 'd'.repeat(48);
+const ENTRY = `workpc:work:${secretHash(SECRET)}`;
+const C = 'c'.repeat(40);
+const SID = '77777777-7777-4777-8777-777777777777';
+const until = async (p, ms = 3000) => { const t = Date.now(); while (!p()) { if (Date.now() - t > ms) throw new Error('timed out'); await new Promise((r) => setTimeout(r, 5)); } };
+const LIM = [{ name: 'Notivelo', config: {}, live: {}, effective: { maxDepth: 2, maxWorkers: 6, budgetMinutes: 90, budgetUnits: 4_000_000 } }];
+
+const closers = [];
+after(() => { for (const c of closers) c(); });
+
+async function setup() {
+  const store = new ClaudeStore(mkdtempSync(join(tmpdir(), 'casa-drain-')));
+  const audits = [];
+  const { entries } = parseRunners(ENTRY);
+  const hub = new ClaudeHub(store, entries, { push: null, audit: { log: (e) => audits.push(e) }, log: () => {}, signingSecret: 's3cret', build: { commit: C, history: [{ c: C, t: 1 }] } });
+  const wss = new WebSocketServer({ port: 0 });
+  wss.on('connection', (ws, req) => {
+    const a = authenticateRunner(req.headers.authorization, entries);
+    if (!a.ok) { ws.close(); return; }
+    hub.attachRunner(ws, a.entry, '127.0.0.1');
+  });
+  await new Promise((r) => wss.on('listening', r));
+  const app = Fastify();
+  app.addHook('preHandler', async (req) => { req.principal = { user: 'devon', role: 'admin', device: 'test' }; });
+  registerClaudeRoutes(app, { hub, policy: { surfaces: { claude: { roles: ['admin'] } } }, audit: { log: (e) => audits.push(e) }, signingSecret: 's3cret' });
+  closers.push(() => { for (const c of wss.clients) c.terminate(); wss.close(); app.close(); });
+  const inject = (method, url, payload = {}) => app.inject({ method, url, payload });
+  return { hub, store, audits, inject, url: `ws://127.0.0.1:${wss.address().port}` };
+}
+
+async function fakeRunner(url, { features = ['team1', 'update1', 'projects1', 'drain1', 'limits1'], onReq, drain = null, limits = LIM } = {}) {
+  const ws = new WebSocket(url, { headers: { Authorization: `Bearer casarun1.workpc.${SECRET}` } });
+  const got = [];
+  const reqs = [];
+  ws.on('message', (b) => {
+    const f = JSON.parse(String(b));
+    got.push(f);
+    if (f.type === 'req') {
+      reqs.push(f);
+      const data = onReq ? onReq(f) : { ok: true };
+      ws.send(JSON.stringify({ type: 'reply', rid: f.rid, ok: !(data instanceof Error), ...(data instanceof Error ? { error: data.message } : { data }) }));
+    }
+  });
+  await new Promise((r) => ws.on('open', r));
+  ws.send(JSON.stringify({ type: 'hello', v: 1, runner: 'workpc', account: 'work', machine: 'Work PC', platform: 'win32', projects: [{ name: 'Notivelo', path: 'C:/notivelo' }], models: [], commands: [], live: [], features,
+    code: { commit: C, short: C.slice(0, 7), branch: 'main', date: 1, dirty: false, dirtyFiles: [] }, drain, ...(limits ? { project_limits: limits } : {}) }));
+  await until(() => got.some((f) => f.type === 'welcome' || f.type === 'reject'));
+  return { ws, got, reqs, send: (f) => ws.send(JSON.stringify(f)) };
+}
+
+test('drain: casa welcomes drain1 and limits1; POST /drain sends op drain {on, update, by}; the state and the mid-turn count ride the overview; audited', async () => {
+  assert.ok(FEATURES.includes('drain1') && FEATURES.includes('limits1'));
+  const h = await setup();
+  const r = await fakeRunner(h.url, { onReq: (f) => (f.op === 'drain' ? { drain: { on: true, update: true, since: 5, by: 'devon', waiting: 2, sessions: [{ sid: SID, title: 'CI watch', status: 'running', role: 'worker' }] } } : { ok: true }) });
+  assert.ok(r.got.find((f) => f.type === 'welcome').features.includes('drain1'));
+  const res = await h.inject('POST', '/api/v1/claude/runners/workpc/drain', { update: true });
+  assert.equal(res.statusCode, 200, res.body);
+  assert.deepEqual(r.reqs.at(-1).args, { on: true, update: true, by: 'devon' });
+  assert.equal(res.json().drain.waiting, 2);
+  assert.equal(res.json().update, null);
+  const ov = h.hub.overview().runners[0];
+  assert.equal(ov.drain.on, true);
+  assert.equal(ov.drain.waiting, 2);
+  assert.ok(h.audits.some((a) => a.method === 'POST /api/v1/claude/runners/:runner/drain' && a.params.drain === true && a.params.update === true));
+  assert.ok(h.audits.some((a) => a.method === 'claude.runner_drain' && a.user === 'devon'));
+  // A turn ends: the runner's drain frame updates the count.
+  r.send({ type: 'drain', drain: { on: true, update: true, since: 5, by: 'devon', waiting: 1, sessions: [] } });
+  await until(() => h.hub.overview().runners[0].drain.waiting === 1);
+  // The first idle moment: the update's frames take over; the update is the drain's (by devon, force).
+  r.send({ type: 'update', id: 'u-9', state: 'running', step: 'start', text: 'Drain: no session was mid-turn after 3 min; updating now', from: C });
+  await until(() => h.hub.overview().runners[0].update);
+  const o2 = h.hub.overview().runners[0];
+  assert.equal(o2.drain, null, 'no longer draining once the update runs');
+  assert.equal(o2.update.by, 'devon');
+  assert.equal(o2.update.force, true);
+  assert.equal(o2.update.state, 'running');
+  r.ws.close();
+});
+
+test('drain: already idle, the update starts at once and its record comes back; cancel sends on:false; an agent can ask (audited under its name)', async () => {
+  const h = await setup();
+  const r = await fakeRunner(h.url, { onReq: (f) => (f.op !== 'drain' ? { ok: true } : f.args.on ? { drain: null, update: { started: true, id: 'u-1', from: C, ended: 2 } } : { cancelled: true, drain: null }) });
+  const res = await h.inject('POST', '/api/v1/claude/runners/workpc/drain', { update: true, from: 'agent', as: 'casa-manager' });
+  assert.equal(res.statusCode, 200, res.body);
+  assert.equal(res.json().update.id, 'u-1');
+  assert.match(res.json().update.steps[0].text, /nothing was mid-turn.*ending 2 idle sessions/);
+  assert.equal(r.reqs.at(-1).args.by, 'casa-manager');
+  assert.ok(h.audits.some((a) => a.user === 'casa-manager' && a.params.from === 'agent'));
+  assert.equal(h.hub.overview().runners[0].update.state, 'running');
+  const off = await h.inject('POST', '/api/v1/claude/runners/workpc/drain', { on: false, update: true });
+  assert.equal(off.statusCode, 200);
+  assert.deepEqual(r.reqs.at(-1).args, { on: false });
+  assert.equal(off.json().drain, null);
+  r.ws.close();
+});
+
+test('drain: refusals — 400 bad on/update, 404 unknown runner, 409 offline, update_unavailable without drain1, 502 with the runner\'s words', async () => {
+  const h = await setup();
+  assert.equal((await h.inject('POST', '/api/v1/claude/runners/workpc/drain', { on: 'yes' })).json().error, 'bad_on');
+  assert.equal((await h.inject('POST', '/api/v1/claude/runners/workpc/drain', { update: 1 })).json().error, 'bad_update');
+  assert.equal((await h.inject('POST', '/api/v1/claude/runners/nope/drain', {})).statusCode, 404);
+  assert.equal((await h.inject('POST', '/api/v1/claude/runners/workpc/drain', {})).json().error, 'runner_offline');
+  const old = await fakeRunner(h.url, { features: ['team1', 'update1'] });
+  const o = await h.inject('POST', '/api/v1/claude/runners/workpc/drain', { update: true });
+  assert.equal(o.statusCode, 409);
+  assert.equal(o.json().error, 'update_unavailable');
+  assert.equal(old.reqs.length, 0, 'nothing sent to a runner that predates drain1');
+  old.ws.close();
+  await until(() => !h.hub.online('workpc'));
+  const r = await fakeRunner(h.url, { onReq: () => new Error('drain not started: the update would be refused: the runner\'s checkout has uncommitted changes (runner/x.mjs)') });
+  const bad = await h.inject('POST', '/api/v1/claude/runners/workpc/drain', { update: true });
+  assert.equal(bad.statusCode, 502);
+  assert.match(bad.json().detail, /uncommitted changes/);
+  r.ws.close();
+});
+
+test('drain: while a runner drains, a NEW session there is refused 409 runner_draining (nothing sent); a refused update is shown', async () => {
+  const h = await setup();
+  const r = await fakeRunner(h.url, { drain: { on: true, update: true, since: 1, waiting: 1, sessions: [] } });
+  await assert.rejects(h.hub.start({ runner: 'workpc', project: 'Notivelo', text: 'hi', owner: 'devon' }), (e) => e.constructor.name === 'DrainingError' && /Work PC is draining for an update/.test(e.message));
+  assert.ok(!r.reqs.some((f) => f.op === 'start'));
+  const res = await h.inject('POST', '/api/v1/claude/sessions', { runner: 'workpc', project: 'Notivelo', text: 'hi' });
+  assert.equal(res.statusCode, 409, res.body);
+  assert.equal(res.json().error, 'runner_draining');
+  // The runner's update was refused at the idle moment: drain off, the reason kept.
+  r.send({ type: 'drain', drain: { on: false, error: 'the runner\'s checkout has uncommitted changes (x.mjs)', at: 2 } });
+  await until(() => h.hub.overview().runners[0].drain?.on === false);
+  const card = machineCardHtml(h.hub.overview().runners[0], h.hub.overview(), {}, 10);
+  assert.match(card, /Update when idle stopped: the update was refused: the runner&#39;s checkout has uncommitted changes|Update when idle stopped: the update was refused: the runner's checkout/);
+  r.ws.close();
+});
+
+test('checkDrain: bounded and typed; garbage is null', () => {
+  assert.equal(checkDrain(null), null);
+  assert.equal(checkDrain({ on: false }), null);
+  assert.deepEqual(checkDrain({ on: true, update: true, since: 3, waiting: -2, sessions: 'x' }), { on: true, update: true, since: 3, by: null, waiting: 0, sessions: [] });
+});
+
+test('page: the card says "Draining: waiting for N sessions to finish a turn; will update then" with Cancel; Cancel confirms INLINE; Update when idle offered only with drain1', () => {
+  const base = { id: 'workpc', online: true, machine: 'Work PC', accounts: [{ name: 'work' }], projects: [{ name: 'Notivelo', path: 'C:/n' }], features: ['update1', 'drain1'], code: { commit: C }, code_status: { state: 'behind', behind: 2, head: C } };
+  const idleCard = machineCardHtml(base, { runners: [base] }, {}, 10);
+  assert.match(idleCard, /data-rdrain="workpc">Update when idle</);
+  assert.doesNotMatch(machineCardHtml({ ...base, features: ['update1'] }, { runners: [] }, {}, 10), /Update when idle/);
+  const r = { ...base, drain: { on: true, update: true, since: 0, waiting: 3, sessions: [{ sid: SID, title: 'CI watch' }] } };
+  const card = machineCardHtml(r, { runners: [r] }, {}, 5 * 60_000);
+  assert.match(card, /Draining: waiting for 3 sessions to finish a turn; will update then\./);
+  assert.match(card, /CI watch and 2 more/);
+  assert.match(card, /data-rdrain-cancel="workpc">Cancel</);
+  assert.doesNotMatch(card, /data-rdrain="workpc"/, 'no second drain while one runs');
+  // Cancel tapped: the confirm is in the card, two buttons, no window.confirm.
+  const asked = machineCardHtml(r, { runners: [r] }, {}, 10, { drainAsk: 'workpc' });
+  assert.match(asked, /Stop draining\? New sessions can start here again and no update happens\./);
+  assert.match(asked, /data-rdrain-stop="workpc">Stop draining</);
+  assert.match(asked, /data-rdrain-keep="workpc">Keep draining</);
+  assert.equal(drainHtml({ ...r, drain: { ...r.drain, waiting: 1 } }).includes('1 session to finish a turn'), true);
+  assert.equal(drainHtml({ ...r, online: false }), '', 'an offline runner is not draining');
+  assert.match(drainHtml({ ...r, drain: { on: true, update: false, waiting: 0 } }), /Draining: no new sessions here; nothing is mid-turn\./);
+  const c = drainConfirm(base, { runners: [base], sessions: [{ runner: 'workpc', status: 'running', id: SID }] });
+  assert.equal(c.yes, 'Update when idle');
+  assert.match(c.body, /stops taking new sessions and new workers now; messages to sessions already there still go through/);
+  assert.match(c.body, /One session is mid-turn now/);
+  // The project chip shows a live worker cap.
+  const lim = { ...base, project_limits: [{ name: 'Notivelo', config: {}, live: { maxWorkers: 8 }, effective: { maxWorkers: 8 } }] };
+  assert.match(machineCardHtml(lim, { runners: [lim] }, {}, 10), /Notivelo <s>· 8 workers<\/s>/);
+});
+
+// ------------------------------------------------------------------ limits ---
+
+test('limits: PATCH and POST …/projects/:project/limits send op project_limits; the list rides the overview; audited; null drops a value', async () => {
+  const h = await setup();
+  const set = (live) => [{ ...LIM[0], live, effective: { ...LIM[0].effective, ...live } }];
+  const r = await fakeRunner(h.url, { onReq: (f) => (f.op === 'project_limits' ? { project: 'Notivelo', limits: set({ maxWorkers: 8 })[0], project_limits: set(f.args.limits.maxWorkers === null ? {} : { maxWorkers: 8 }) } : { ok: true }) });
+  assert.deepEqual(h.hub.overview().runners[0].project_limits, LIM);
+  const res = await h.inject('PATCH', '/api/v1/claude/runners/workpc/projects/Notivelo/limits', { maxWorkers: 8 });
+  assert.equal(res.statusCode, 200, res.body);
+  assert.deepEqual(r.reqs.at(-1).args, { name: 'Notivelo', limits: { maxWorkers: 8 } });
+  assert.equal(res.json().limits.effective.maxWorkers, 8);
+  assert.equal(h.hub.overview().runners[0].project_limits[0].live.maxWorkers, 8);
+  assert.ok(h.audits.some((a) => a.target === 'workpc/Notivelo' && a.params.limits.maxWorkers === 8));
+  const post = await h.inject('POST', '/api/v1/claude/runners/workpc/projects/Notivelo/limits', { maxWorkers: null, from: 'agent', as: 'casa-manager' });
+  assert.equal(post.statusCode, 200, post.body);
+  assert.deepEqual(r.reqs.at(-1).args.limits, { maxWorkers: null }, 'from/as are not limits');
+  assert.deepEqual(h.hub.overview().runners[0].project_limits[0].live, {});
+  // A frame from the runner (set elsewhere) updates the overview too.
+  r.send({ type: 'project_limits', project_limits: set({ maxDepth: 3 }) });
+  await until(() => h.hub.overview().runners[0].project_limits[0].live.maxDepth === 3);
+  r.ws.close();
+});
+
+test('limits: refusals — 400 bad_limits (casa checks like the runner), 404 unknown runner/project, 409 offline / runner_needs_update', async () => {
+  const h = await setup();
+  const url = '/api/v1/claude/runners/workpc/projects/Notivelo/limits';
+  assert.equal((await h.inject('PATCH', url, { maxWorkers: 8 })).statusCode, 404, 'offline: its projects are unknown');
+  const r = await fakeRunner(h.url, { features: ['team1', 'update1', 'projects1'] });
+  for (const [b, re] of [[{}, /no limit given/], [{ maxWorkers: 0 }, /between 1 and 50/], [{ maxWorkers: 2.5 }, /whole number/], [{ bogus: 1 }, /unknown limit bogus/], [{ budgetUnits: '9' }, /must be a number/]]) {
+    const x = await h.inject('PATCH', url, b);
+    assert.equal(x.statusCode, 400, JSON.stringify(b));
+    assert.match(x.json().detail, re);
+  }
+  assert.equal((await h.inject('PATCH', '/api/v1/claude/runners/workpc/projects/Nope/limits', { maxWorkers: 2 })).statusCode, 404);
+  assert.equal((await h.inject('PATCH', '/api/v1/claude/runners/zzz/projects/Notivelo/limits', { maxWorkers: 2 })).statusCode, 404);
+  const old = await h.inject('PATCH', url, { maxWorkers: 2 });
+  assert.equal(old.statusCode, 409);
+  assert.equal(old.json().error, 'runner_needs_update');
+  assert.equal(r.reqs.length, 0);
+  assert.equal(limitsProblem({ maxWorkers: 8, budgetMinutes: null }), null);
+  r.ws.close();
+});
+
+test('page: the project defaults carry the machine\'s team limits form (live values, config as the faded placeholder)', () => {
+  const d = { runner: 'workpc', project: 'Notivelo', models: {} };
+  const lim = { name: 'Notivelo', config: { budgetMinutes: 120 }, live: { maxWorkers: 8 }, effective: { maxDepth: 2, maxWorkers: 8, budgetMinutes: 120, budgetUnits: 4_000_000 } };
+  const html = defaultsHtml(d, null, lim);
+  assert.match(html, /data-form="tlimits" data-runner="workpc" data-project="Notivelo"/);
+  assert.match(html, /name="maxWorkers" inputmode="numeric" value="8" placeholder="8" data-had="1"/);
+  assert.match(html, /name="budgetMinutes" inputmode="numeric" value="" placeholder="120" data-had=""/);
+  assert.equal(limitsHtml(d, null), '');
+  assert.doesNotMatch(defaultsHtml(d), /tlimits/, 'an older runner: no limits form');
+});

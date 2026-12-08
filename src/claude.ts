@@ -737,7 +737,7 @@ export interface Usage { windows: Record<string, { utilization: number; resetsAt
  */
 export const PROTOCOL = 1;
 /** Frame kinds this casa accepts beyond v1's originals; sent in `welcome`. */
-export const FEATURES = ['scan1', 'team1', 'handoff1', 'accounts1', 'update1', 'xproj1', 'projects1', 'browse1', 'resume1', 'mkdir1'] as const;
+export const FEATURES = ['scan1', 'team1', 'handoff1', 'accounts1', 'update1', 'xproj1', 'projects1', 'browse1', 'resume1', 'mkdir1', 'drain1', 'limits1'] as const;
 
 /**
  * A runner's accounts (runner/src/accounts.mjs summary()): never a token.
@@ -781,7 +781,76 @@ export interface RunnerHello {
   code?: RunnerCode | null;
   /** `update1`: the id of a self_update still in flight (a link drop is not a restart). */
   updating?: string | null;
+  /** `drain1`: the runner's drain (op drain), or the last drain's refused update; null when none. */
+  drain?: RunnerDrain | null;
+  /** `limits1`: every project's team limits (config, live, effective). */
+  project_limits?: ProjectLimits[] | null;
 }
+
+/**
+ * A runner's drain (runner/src/runner.mjs setDrain): new sessions and
+ * workers refused, sends into existing ones going on; with `update`, the
+ * runner updates itself at the first moment no session is mid-turn.
+ * `waiting`: sessions still mid-turn there. `{on: false, error}`: the last
+ * drain ended because its update was refused.
+ */
+export interface RunnerDrain {
+  on: boolean; update?: boolean; since?: number | null; by?: string | null; waiting?: number;
+  sessions?: { sid: string; title: string | null; status: string; role: string }[];
+  error?: string; at?: number | null;
+}
+/** One project's team limits on a runner: from its config.jsonc, set live, and what start_worker uses. */
+export interface ProjectLimits { name: string; config: Record<string, number>; live: Record<string, number>; effective: Record<string, number> }
+
+/** The four team limits a project may override, with the runner's own ranges (runner/src/projects.mjs LIMIT_RANGE). */
+export const LIMIT_RANGE: Record<string, { min: number; max: number; int: boolean }> = {
+  maxWorkers: { min: 1, max: 50, int: true },
+  maxDepth: { min: 1, max: 6, int: true },
+  budgetMinutes: { min: 1, max: 24 * 60, int: false },
+  budgetUnits: { min: 10_000, max: 100_000_000, int: false },
+};
+
+/** A limits change (a number, or null to drop the live value) checked like the runner does; the reason, or null when fine. */
+export function limitsProblem(b: Record<string, unknown>): string | null {
+  const keys = Object.keys(b);
+  if (!keys.length) return `no limit given (known: ${Object.keys(LIMIT_RANGE).join(', ')})`;
+  for (const k of keys) {
+    const r = LIMIT_RANGE[k];
+    const v = b[k];
+    if (!r) return `unknown limit ${k} (known: ${Object.keys(LIMIT_RANGE).join(', ')})`;
+    if (v === null) continue;
+    if (typeof v !== 'number' || !Number.isFinite(v)) return `${k} must be a number (or null to drop the live value)`;
+    if (r.int && !Number.isInteger(v)) return `${k} must be a whole number`;
+    if (v < r.min || v > r.max) return `${k} must be between ${r.min} and ${r.max}`;
+  }
+  return null;
+}
+
+const numMap = (v: unknown): Record<string, number> => {
+  const out: Record<string, number> = {};
+  if (v && typeof v === 'object') for (const [k, x] of Object.entries(v as Record<string, unknown>)) if (k in LIMIT_RANGE && typeof x === 'number' && Number.isFinite(x)) out[k] = x;
+  return out;
+};
+/** A runner's project_limits list, bounded and typed; null when it is not one. */
+export function checkLimitsList(v: unknown): ProjectLimits[] | null {
+  if (!Array.isArray(v) || v.length > 200) return null;
+  return v.filter((p: any) => p && typeof p.name === 'string').map((p: any) => ({ name: String(p.name).slice(0, 120), config: numMap(p.config), live: numMap(p.live), effective: numMap(p.effective) }));
+}
+
+/** A runner's drain view, bounded and typed; null when none. */
+export function checkDrain(v: unknown): RunnerDrain | null {
+  if (!v || typeof v !== 'object') return null;
+  const d = v as Record<string, any>;
+  if (d.on !== true) return typeof d.error === 'string' ? { on: false, error: d.error.slice(0, 500), at: Number.isFinite(d.at) ? Number(d.at) : null } : null;
+  return {
+    on: true, update: d.update === true, since: Number.isFinite(d.since) ? Number(d.since) : null, by: typeof d.by === 'string' ? d.by.slice(0, 60) : null,
+    waiting: Number.isFinite(d.waiting) ? Math.max(0, Number(d.waiting)) : 0,
+    sessions: (Array.isArray(d.sessions) ? d.sessions : []).slice(0, 20).map((x: any) => ({ sid: String(x?.sid ?? ''), title: typeof x?.title === 'string' ? x.title : null, status: String(x?.status ?? ''), role: String(x?.role ?? 'session') })),
+  };
+}
+
+/** A new session on a runner that is draining (op drain): refused, 409 runner_draining. Not held: a drain can outlast the queue's TTL. */
+export class DrainingError extends Error {}
 
 /**
  * A runner's self-update as casa saw it (Update on the Machines section).
@@ -1166,6 +1235,20 @@ export class ClaudeHub {
         if (!conn.hello) return;
         return this.onUpdateFrame(conn.entry.id, f);
       }
+      case 'drain': {
+        // drain1: the runner's drain changed (on, a turn ended, cancelled, its update refused).
+        if (!conn.hello) return;
+        this.setDrainState(conn.entry.id, checkDrain(f.drain));
+        return this.broadcastOverview();
+      }
+      case 'project_limits': {
+        // limits1: a project's team limits were set live.
+        if (!conn.hello) return;
+        const list = checkLimitsList(f.project_limits);
+        if (!list) return;
+        this.setLimitsState(conn.entry.id, list);
+        return this.broadcastOverview();
+      }
       case 'delta': {
         const sid = String(f.sid);
         for (const p of this.phones) if (p.focus === sid && p.ws.readyState === 1) p.ws.send(JSON.stringify({ type: 'delta', sid, text: String(f.text ?? '') }));
@@ -1439,6 +1522,79 @@ export class ClaudeHub {
     return u;
   }
 
+  // ------------------------------------------------------------ drain ---
+  private setDrainState(runnerId: string, d: RunnerDrain | null): void {
+    const c = this.runners.get(runnerId);
+    if (c?.hello) c.hello.drain = d;
+    const last = this.lastHello.get(runnerId);
+    if (last) last.drain = d;
+  }
+
+  /**
+   * Devon's "Update when idle" (and its Cancel): op drain on the runner
+   * (runner/src/runner.mjs setDrain). On: the runner refuses new sessions and
+   * workers, lets messages into existing ones through, and with `update`
+   * updates itself (force) at the first moment nothing is mid-turn. Already
+   * idle: the update starts at once and its record is returned like
+   * updateRunner's. Off: cancelled. The state rides the overview
+   * (`runners[].drain`). 409 runner_offline / update_unavailable.
+   */
+  async drainRunner(runnerId: string, o: { on: boolean; update: boolean; by: string }): Promise<{ runner: string; drain: RunnerDrain | null; update: RunnerUpdate | null }> {
+    if (!this.entries.some((e) => e.id === runnerId)) throw new Error('unknown runner');
+    const conn = this.runners.get(runnerId);
+    if (!conn?.hello || conn.ws.readyState !== 1) throw new OfflineError(runnerId);
+    if (!(conn.hello.features ?? []).includes('drain1')) throw new UpdateUnavailableError(`${runnerId}'s runner predates "update when idle"; update it once with Update first`);
+    if (o.on && o.update && !(conn.hello.features ?? []).includes('update1')) throw new UpdateUnavailableError(`${runnerId}'s runner cannot update itself`);
+    const res = await this.request<any>(runnerId, 'drain', o.on ? { on: true, update: o.update, by: o.by } : { on: false }, 60_000);
+    let update: RunnerUpdate | null = null;
+    if (res?.update?.started === true) {
+      // Nothing was mid-turn: the runner went straight into the update.
+      const now = Date.now();
+      const id = typeof res.update.id === 'string' ? res.update.id : null;
+      const seen = this.updates.get(runnerId);
+      // Its first frames can arrive before this reply: keep their steps, name who asked.
+      if (seen && id && seen.id === id) { seen.by = o.by; seen.force = true; update = seen; } else update = {
+        id, state: 'running', from: typeof res.update.from === 'string' ? res.update.from : conn.hello.code?.commit ?? null, to: null, commits: null,
+        steps: [{ at: now, step: 'start', text: `Update started by ${o.by} (nothing was mid-turn), ending ${Number(res.update.ended) || 0} idle session${Number(res.update.ended) === 1 ? '' : 's'}` }],
+        error: null, rolled_back: null, by: o.by, force: true, started: now, ended: null, draining: null,
+      };
+      this.updates.set(runnerId, update);
+    }
+    const drain = checkDrain(res?.drain);
+    this.setDrainState(runnerId, drain);
+    this.deps.audit?.log({ user: o.by, role: 'admin', source: 'system', method: 'claude.runner_drain', target: runnerId, params: { on: o.on, update: o.update }, decision: 'allow', reason: update ? 'idle: update started at once' : drain?.on ? `waiting for ${drain.waiting ?? 0} mid-turn` : 'off' });
+    this.broadcastOverview();
+    return { runner: runnerId, drain, update };
+  }
+
+  // ------------------------------------------------------- team limits ---
+  private setLimitsState(runnerId: string, list: ProjectLimits[]): void {
+    const c = this.runners.get(runnerId);
+    if (c?.hello) c.hello.project_limits = list;
+    const last = this.lastHello.get(runnerId);
+    if (last) last.project_limits = list;
+  }
+
+  /**
+   * A project's team limits, set live (runner op project_limits, feature
+   * limits1): written by the runner to its own live-limits file (never
+   * config.jsonc), applied at its next start_worker, kept across restarts.
+   * `limits`: each key a number, or null to drop the live value.
+   */
+  async setProjectLimits(runnerId: string, project: string, limits: Record<string, number | null>): Promise<{ runner: string; project: string; limits: ProjectLimits | null; project_limits: ProjectLimits[] }> {
+    if (!this.entries.some((e) => e.id === runnerId)) throw new Error('unknown runner');
+    const conn = this.runners.get(runnerId);
+    if (!conn?.hello || conn.ws.readyState !== 1) throw new OfflineError(runnerId);
+    if (!(conn.hello.features ?? []).includes('limits1')) throw new ProjectAddError('runner_needs_update', `${runnerId}'s runner predates live team limits; update it first`);
+    const res = await this.request<any>(runnerId, 'project_limits', { name: project, limits });
+    const list = checkLimitsList(res?.project_limits);
+    if (!list) throw new Error(`${runnerId} answered project_limits with no limits list`);
+    this.setLimitsState(runnerId, list);
+    this.broadcastOverview();
+    const name = typeof res?.project === 'string' ? res.project : project;
+    return { runner: runnerId, project: name, limits: list.find((x) => x.name === name) ?? null, project_limits: list };
+  }
+
   // ------------------------------------------------------------- wake ---
   wakeEntry(runnerId: string): WakeEntry | null { return (this.deps.wake ?? []).find((w) => w.runner === runnerId) ?? null; }
 
@@ -1545,10 +1701,15 @@ export class ClaudeHub {
 
   onUpdateFrame(runnerId: string, f: any): void {
     const u = this.updates.get(runnerId);
+    // An update a drain started (op drain, update): it is the drain's, which is over now.
+    const drain = this.runners.get(runnerId)?.hello?.drain;
+    const byDrain = drain?.on ? drain : null;
+    if (byDrain) this.setDrainState(runnerId, null);
     // A frame for an update casa did not start (or forgot in a restart) is still shown.
-    const cur: RunnerUpdate = u && (!f.id || !u.id || u.id === f.id) ? u : {
+    const live = u && (u.state === 'running' || u.state === 'restarting');
+    const cur: RunnerUpdate = u && (!f.id || !u.id || u.id === f.id) && (live || !byDrain) ? u : {
       id: typeof f.id === 'string' ? f.id : null, state: 'running', from: typeof f.from === 'string' ? f.from : null, to: null, commits: null,
-      steps: [], error: null, rolled_back: null, by: 'unknown', force: false, started: Date.now(), ended: null,
+      steps: [], error: null, rolled_back: null, by: byDrain?.by ?? 'unknown', force: !!byDrain, started: Date.now(), ended: null,
     };
     const sha = (x: unknown) => (typeof x === 'string' && /^[0-9a-f]{7,40}$/.test(x) ? x : null);
     const step = { at: Date.now(), step: String(f.step ?? '').slice(0, 20), text: String(f.text ?? '').slice(0, 500) };
@@ -1935,6 +2096,8 @@ export class ClaudeHub {
         fault: h?.fault ?? null, features: h?.features ?? [], default_mode: this.defaultModeFor(en.id),
         // The runner's checkout against casa's build (src/build-info.ts), and its latest self-update.
         code: h?.code ?? null, code_status: codeStatus(h?.code ?? null, this.build), update: this.updateView(en.id), wake: this.wakeView(en.id),
+        // drain1: only while online (an offline runner's drain ended with its process). limits1: each project's team limits.
+        drain: c?.hello ? checkDrain(h?.drain) : null, project_limits: checkLimitsList(h?.project_limits) ?? null,
         // Every account sessions may use here (no default; picked by
         // availability), and Devon's Auto / <account> pin. A runner that
         // predates accounts1 shows its configured accounts with what casa
@@ -2131,6 +2294,8 @@ export class ClaudeHub {
       if (existing) throw new ManagerExistsError(existing);
     }
     if (o.bare && !(hello.features ?? []).includes('handoff1')) throw new Error(`runner ${o.runner} is too old for Hand off; update it first`);
+    // Draining for an update: no new sessions there until it has restarted (the runner would refuse too).
+    if (conn?.hello && hello.drain?.on) throw new DrainingError(`${hello.machine} is draining for an update: no new sessions until it has restarted${hello.drain.update ? ' (it updates as soon as no turn is running)' : ''}; messages to existing sessions still go through`);
     const def = this.defaultModeFor(o.runner);
     const mode: Mode = o.mode && (MODES as readonly string[]).includes(o.mode) ? o.mode : def;
     const id = o.id ?? randomUUID();

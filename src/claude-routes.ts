@@ -16,7 +16,7 @@ import type { Push } from './push.js';
 import { HandoffError, type Source, type Target } from './handoff.js';
 import { otherAccount } from './account-view.js';
 import {
-  AGENT_NAME, EVENT_PAGE, emptyPrompt, LiveSessionsError, MODES, ManagerExistsError, OfflineError, ProjectAddError, ReadOnlyError, RunnerBusyError, UpdateUnavailableError, WakeUnavailableError, WorkerReadOnlyError, teamView, teamUsage,
+  AGENT_NAME, DrainingError, EVENT_PAGE, emptyPrompt, limitsProblem, LiveSessionsError, MODES, ManagerExistsError, OfflineError, ProjectAddError, ReadOnlyError, RunnerBusyError, UpdateUnavailableError, WakeUnavailableError, WorkerReadOnlyError, teamView, teamUsage,
   type ClaudeHub, type FileIn, type ImageIn, type Mode, type SessionRow,
 } from './claude.js';
 import { archivePlan, canRetire, deleteTree, treeOf, deletedIds, hiddenProjects, setArchived, setProjectHidden, stopTree, watchForWake } from './claude-archive.js';
@@ -96,6 +96,7 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
     if (err instanceof UpdateUnavailableError) return reply.code(409).send({ error: 'update_unavailable', detail: err.message });
     if (err instanceof ProjectAddError) return reply.code(409).send({ error: err.code, detail: err.message });
     if (err instanceof RunnerBusyError) return reply.code(409).send({ error: 'runner_busy', detail: err.message });
+    if (err instanceof DrainingError) return reply.code(409).send({ error: 'runner_draining', detail: err.message });
     if (err instanceof HandoffError) return reply.code(err.code === 'not_found' ? 404 : 409).send({ error: `handoff_${err.code}`, detail: err.message });
     return reply.code(502).send({ error: 'runner_error', detail: (err as Error).message });
   };
@@ -371,6 +372,63 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
     log(p, req, req.params.runner, { update: true, force });
     try { return reply.code(202).send(await hub!.updateRunner(req.params.runner, { force, by: p.user })); } catch (err) { return fail(reply, err); }
   });
+
+  /**
+   * Drain a machine's runner (op drain, feature drain1): `on` (default true)
+   * refuses new sessions and workers there while messages into existing
+   * sessions go on; `update: true` makes the runner update itself (force:
+   * idle sessions closed, resumable) at the first moment no session is
+   * mid-turn. `on: false` cancels. 200 {runner, drain, update} (update: the
+   * record when nothing was mid-turn and it started at once). The state rides
+   * the overview (`runners[].drain`). In the runner's memory only: a restart
+   * clears it. Audited here and with the outcome (claude.runner_drain).
+   */
+  app.post<{ Params: { runner: string }; Body: { on?: unknown; update?: unknown; from?: string; as?: string } }>('/api/v1/claude/runners/:runner/drain', async (req, reply) => {
+    const p = gate(req, reply);
+    if (!p) return;
+    const b = req.body ?? {};
+    const agent = agentOf(p, b, reply);
+    if (agent === false) return;
+    if (b.on !== undefined && typeof b.on !== 'boolean') return reply.code(400).send({ error: 'bad_on', detail: 'on: true or false' });
+    if (b.update !== undefined && typeof b.update !== 'boolean') return reply.code(400).send({ error: 'bad_update', detail: 'update: true or false' });
+    if (!hub!.entries.some((e) => e.id === req.params.runner)) return notFound(reply);
+    const on = b.on !== false;
+    const update = on && b.update === true;
+    if (agent) logAgent(p, req, agent, req.params.runner, { drain: on, update });
+    else log(p, req, req.params.runner, { drain: on, update });
+    try { return await hub!.drainRunner(req.params.runner, { on, update, by: agent ?? p.user }); } catch (err) { return fail(reply, err); }
+  });
+
+  /**
+   * A project's team limits on one machine, set LIVE (runner op
+   * project_limits, feature limits1): body `{maxWorkers?, maxDepth?,
+   * budgetMinutes?, budgetUnits?}`, each a number in range or null to drop
+   * the live value (back to the runner's config). The runner keeps them in
+   * its own live-limits file (never config.jsonc), applies them at the next
+   * start_worker and after restarts. POST or PATCH. 200 {runner, project,
+   * limits: {config, live, effective}, project_limits}; 400 bad_limits; 404
+   * unknown runner or project; 409 runner_offline, runner_needs_update; 502
+   * runner_error with the runner's reason.
+   */
+  const setLimits = async (req: any, reply: any) => {
+    const p = gate(req, reply);
+    if (!p) return;
+    const { from, as, ...limits } = (req.body ?? {}) as Record<string, unknown>;
+    const agent = agentOf(p, { from: from as string | undefined, as: as as string | undefined }, reply);
+    if (agent === false) return;
+    if (!limits || typeof limits !== 'object' || Array.isArray(req.body)) return reply.code(400).send({ error: 'bad_limits', detail: 'an object, e.g. {"maxWorkers": 8}' });
+    const bad = limitsProblem(limits);
+    if (bad) return reply.code(400).send({ error: 'bad_limits', detail: bad });
+    const { runner, project } = req.params as { runner: string; project: string };
+    if (!hub!.entries.some((e) => e.id === runner)) return notFound(reply);
+    const known = hub!.runnerList().find((r) => r.id === runner)?.projects.some((x) => x.name === project);
+    if (!known) return notFound(reply);
+    if (agent) logAgent(p, req, agent, `${runner}/${project}`, { limits });
+    else log(p, req, `${runner}/${project}`, { limits });
+    try { return await hub!.setProjectLimits(runner, project, limits as Record<string, number | null>); } catch (err) { return fail(reply, err); }
+  };
+  app.post('/api/v1/claude/runners/:runner/projects/:project/limits', setLimits);
+  app.patch('/api/v1/claude/runners/:runner/projects/:project/limits', setLimits);
 
   /**
    * Wake a sleeping machine (Wake-on-LAN, sent by its waker runner on the LAN;

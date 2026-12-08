@@ -255,6 +255,88 @@ op `self_update {force?}`. The runner answers at once:
   commit. While an update runs, the runner refuses new sessions and usage
   probes.
 
+## Update when idle: drain, then update (feature `drain1`)
+
+A plain update refuses (or, with Update anyway, holds every message) while
+any session is mid-turn. A busy team (workpc's Notivelo team) is almost never
+idle all at once, so its runner never got updated. A **drain** winds the
+machine down instead:
+
+`POST /api/v1/claude/runners/:runner/drain {on?: true|false, update?: true}`
+(admin, audited; agents add `"from": "agent", "as": "<name>"`) sends op
+`drain {on, update?, by}`. While a drain is on:
+
+- **Refused** with `runner_draining: …`: op `start` (a new top-level session)
+  and a manager's `start_worker` (the manager reads the words verbatim). casa
+  answers a new chat on that machine 409 `runner_draining` without sending
+  it; it is NOT held, because a drain can outlast the 30-minute queue.
+- **Carry on as usual**: messages into existing sessions (even mid-turn),
+  resumes of a closed session, team nudges to a manager, auto-resume, Hand
+  off. Running turns finish, and no new workers start, so the team winds down
+  by itself.
+- **With `update: true`**, the checkout is checked first (dirty, not on
+  `main`: refused at once, "drain not started: …"). Then, at the FIRST moment
+  no session is starting, running or waiting (the same predicate as the
+  update's busy check), the runner calls `self_update {force: true}` in the
+  same synchronous step as the check: on every session status event, plus a
+  2 s poll as a safety net. The idle open sessions are closed (resumable, as
+  with Update anyway) and `updating` is set before any message can arrive;
+  from there it is the ordinary update (frames, rollback, exit 42). Its first
+  `update` frame says "Drain: no session was mid-turn after N min; updating
+  now". If nothing is mid-turn when the drain is asked for, the update starts
+  in that same request and the reply carries it (`{drain: null, update}`).
+- **A refused update** at the idle moment (the checkout became dirty, ...)
+  turns the drain OFF, logs it, sends an `update` frame with `state: failed`
+  ("Drain ended: the update was refused: …") and leaves `{on: false, error}`
+  in the hello's `drain` and a `drain` frame, so casa's card says so.
+- **`on: false`** cancels: new sessions and workers start again, no update.
+
+The hello's `drain` is `{on, update, since, by, waiting, sessions}` (waiting
+= sessions still mid-turn, listed up to 20) or null; `drain` frames carry the
+same whenever the mid-turn set changes. casa's Machines card shows "Draining:
+waiting for N sessions to finish a turn; will update then" with **Cancel**
+(confirmed inline in the card), and **Update when idle** beside Update.
+
+**Nothing is persisted.** The drain lives in the runner's memory: a restart
+(including the update it triggers, or any update started meanwhile) clears it.
+
+```
+bash /home/agent/casa-work-jobs/casa-api.sh POST /api/v1/claude/runners/workpc/drain \
+  '{"update":true,"from":"agent","as":"casa-manager"}'
+bash /home/agent/casa-work-jobs/casa-api.sh POST /api/v1/claude/runners/workpc/drain '{"on":false}'
+```
+
+## Live team limits per project (feature `limits1`)
+
+`POST` or `PATCH /api/v1/claude/runners/:runner/projects/:project/limits`
+with `{maxWorkers?, maxDepth?, budgetMinutes?, budgetUnits?}` (admin,
+audited; agents add `from`/`as`) sends op `project_limits {name, limits}`.
+Each value is a number in range (maxWorkers 1–50 and maxDepth 1–6, whole;
+budgetMinutes 1–1440; budgetUnits 10 000–100 000 000), or `null` to drop
+that live value. Anything else is refused (casa 400 `bad_limits`, the runner
+says the same reason) and nothing changes.
+
+- Stored in their **own file**, `projectLimitsFile` (default
+  `project-limits.json` beside the config), written atomically (temp file,
+  fsync, rename). **config.jsonc is never touched.** A file that does not
+  parse is logged at start, every set is refused until it is fixed or
+  deleted, and it is never written over.
+- Strength, lowest first: the runner's defaults, config `teamLimits`, the
+  project's own `teamLimits` in config.jsonc, then these live ones.
+- **Applied at once**: start_worker reads them at every call (the cap, depth
+  and budgets of the next worker). A running manager's system prompt keeps
+  the numbers it started with; `list_workers` shows the live cap.
+- Kept across restarts (read at start).
+- The hello's `project_limits` lists every project's `{name, config, live,
+  effective}`; the reply and a `project_limits` frame carry it after a change.
+  casa shows them in a manager's team page ("Defaults for …" → team limits on
+  this machine) and the live worker cap on the Machines card's project chip.
+
+```
+bash /home/agent/casa-work-jobs/casa-api.sh PATCH /api/v1/claude/runners/workpc/projects/Notivelo/limits \
+  '{"maxWorkers":8,"from":"agent","as":"casa-manager"}'
+```
+
 ## Adding a project live (feature `projects1`)
 
 casa's **New project** (Claude page, Projects) and
@@ -474,7 +556,9 @@ git in `src/worktree.mjs`).
   manager is in that project: `{ "name": "Notivelo", "path": "…",
   "teamLimits": { "maxWorkers": 8 } }`. It is read from the config at start
   (not through the live add-project path, which writes only name and path) and
-  is not sent to casa with the project list.
+  is not sent to casa with the project list. To change a project's limits
+  without editing the config or restarting, set them live (feature `limits1`,
+  above): they override these and persist in `project-limits.json`.
 - **State** persists in `team-state.json` beside the config. After a restart,
   in-flight workers are `lost`, with their branches kept.
 - **Library:** every manager and worker (top, sub-manager, worker, deploy)
