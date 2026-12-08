@@ -138,12 +138,12 @@ async function* teamScript(msg, options) {
   yield { type: 'result', subtype: 'success', num_turns: 1 };
 }
 
-function setup({ limits = {}, sdkOpts = {}, parentEnv = null, features = ['scan1', 'team1'], runnerOpts = {}, idleMinutes = 20 } = {}) {
+function setup({ limits = {}, sdkOpts = {}, parentEnv = null, features = ['scan1', 'team1'], runnerOpts = {}, idleMinutes = 20, projectLimits = undefined } = {}) {
   const { base, repo } = makeRepo();
   const config = parseConfig(JSON.stringify({
     runner: 'testrun', account: 'personal', machine: 'TEST', casa: 'wss://example.invalid/api/v1/claude/runner',
     secretFile: '/dev/null', tokenFile: '/dev/null', configDir: join(base, 'cfg'),
-    projects: [{ name: 'proj', path: repo }], worktreeRoot: join(base, 'worktrees'), teamLimits: limits, idleMinutes,
+    projects: [{ name: 'proj', path: repo, ...(projectLimits ? { teamLimits: projectLimits } : {}) }], worktreeRoot: join(base, 'worktrees'), teamLimits: limits, idleMinutes,
   }));
   const sdk = fakeSdk({ script: teamScript, ...sdkOpts });
   const link = fakeLink();
@@ -375,6 +375,37 @@ test('message_worker to a worker mid-turn says it is queued and points at start_
   assert.equal(idle.data.delivered, true);
   assert.equal(idle.data.queued, undefined);
   for (const s of h.r.sessions.values()) s.close();
+});
+
+test('caps: a project\'s own teamLimits override the runner\'s for its teams only', async () => {
+  const h = setup({ limits: { maxWorkers: 1, maxDepth: 2 }, projectLimits: { maxWorkers: 2 } });
+  await h.startManager();
+  assert.match(h.optsOf(MGR).systemPrompt.append, /at most 2 active workers/);
+  assert.equal((await h.call(MGR, 'start_worker', { task: 'hang', scope: { paths: ['one'] } })).error, null);
+  assert.equal((await h.call(MGR, 'start_worker', { task: 'hang', scope: { paths: ['two'] } })).error, null);
+  assert.match((await h.call(MGR, 'start_worker', { task: 'hang', scope: { paths: ['three'] } })).error, /concurrency cap: 2 workers are already active .*\(cap 2\)/);
+  assert.equal((await h.call(MGR, 'list_workers')).data.caps.max_active, 2);
+  for (const s of h.r.sessions.values()) s.close();
+});
+
+test('caps: without a project override the runner-wide limit applies', async () => {
+  const h = setup({ limits: { maxWorkers: 1 } });
+  await h.startManager();
+  assert.match(h.optsOf(MGR).systemPrompt.append, /at most 1 active workers/);
+  assert.equal((await h.call(MGR, 'start_worker', { task: 'hang', scope: { paths: ['one'] } })).error, null);
+  assert.match((await h.call(MGR, 'start_worker', { task: 'hang', scope: { paths: ['two'] } })).error, /\(cap 1\)/);
+  for (const s of h.r.sessions.values()) s.close();
+});
+
+test('caps: a project\'s teamLimits are validated like the global ones', () => {
+  const base = { runner: 'r', account: 'a', machine: 'm', casa: 'ws://x', secretFile: '/s', tokenFile: '/t' };
+  const c = parseConfig(JSON.stringify({ ...base, projects: [
+    { name: 'a', path: '/a', teamLimits: { maxWorkers: 8, maxDepth: -1, budgetMinutes: 'x', bogus: 3 } },
+    { name: 'b', path: '/b' },
+  ] }));
+  assert.deepEqual(c.projectLimits, { a: { maxWorkers: 8 } });
+  assert.deepEqual(c.projects, [{ name: 'a', path: '/a' }, { name: 'b', path: '/b' }]); // not advertised to casa
+  assert.throws(() => parseConfig(JSON.stringify({ ...base, projects: [{ name: 'a', path: '/a', teamLimits: 8 }] })), /project a teamLimits must be an object/);
 });
 
 test('caps: concurrent workers per tree, and depth', async () => {

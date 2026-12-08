@@ -265,6 +265,7 @@ export class Team {
    * @param {() => object|null} [o.accountUsage]   every account's state (AccountBook.summary)
    * @param {() => Promise<{account:string, reason:string|null}>} [o.pickAccount]   the account a NEW worker runs on; throws with the reason when none can
    * @param {object} [o.limits]                     overrides TEAM_DEFAULTS
+   * @param {(project:string) => object|null} [o.projectLimits]   per-project overrides of the limits, by the top manager's project name
    * @param {string|null} [o.statePath]
    * @param {string} o.machine
    * @param {() => number} [o.now]
@@ -292,6 +293,12 @@ export class Team {
     this.now = o.now ?? Date.now;
     this.log = o.log ?? (() => {});
     this.load();
+  }
+
+  /** The limits for the team whose top manager is `root` (a sid): the runner's, then its project's. */
+  limitsFor(root) {
+    const project = this.get(root)?.project;
+    return { ...this.L, ...((project && this.o.projectLimits?.(project)) || {}) };
   }
 
   // ------------------------------------------------------------ state ---
@@ -450,7 +457,7 @@ export class Team {
       allowedTools: tools.map((t) => `mcp__casa__${t.name}`),
       builtins: isMgr ? [...MANAGER_BUILTINS] : null,
       disallowedTools: isMgr ? [...MANAGER_DISALLOWED] : n.parent ? [...WORKER_DISALLOWED] : [],
-      systemAppend: isMgr ? managerPrompt(n, { ...this.o, ...this.L }) : workerPrompt(n, this.o),
+      systemAppend: isMgr ? managerPrompt(n, { ...this.o, ...this.limitsFor(n.root) }) : workerPrompt(n, this.o),
       keepBase: !n.parent, // the top manager is on Devon's phone; a worker is not
       // Only a worker's questions are re-routed. A TOP manager's approvals stay
       // on the phone path (RunnerSession.asks, answered only by casa).
@@ -838,11 +845,12 @@ export class Team {
     if (!(this.o.casaFeatures() ?? []).includes('team1')) throw new Error('casa has not confirmed it supports teams (feature team1); nothing was started');
     const role = a.role ?? 'worker';
     if (!['worker', 'manager', 'deploy'].includes(role)) throw new Error(`role must be worker, manager or deploy, not ${role}`);
+    const L = this.limitsFor(caller.root);
     const depth = caller.depth + 1;
-    if (depth > this.L.maxDepth) throw new Error(`depth cap: a worker here would be ${depth} levels below the top manager (cap ${this.L.maxDepth})`);
-    if (role === 'manager' && depth >= this.L.maxDepth) throw new Error(`depth cap: a manager at level ${depth} could not start workers of its own (cap ${this.L.maxDepth})`);
+    if (depth > L.maxDepth) throw new Error(`depth cap: a worker here would be ${depth} levels below the top manager (cap ${L.maxDepth})`);
+    if (role === 'manager' && depth >= L.maxDepth) throw new Error(`depth cap: a manager at level ${depth} could not start workers of its own (cap ${L.maxDepth})`);
     const active = this.activeInTree(caller.root);
-    if (active.length >= this.L.maxWorkers) throw new Error(`concurrency cap: ${active.length} workers are already active in this team (cap ${this.L.maxWorkers}); wait for one to finish or stop one`);
+    if (active.length >= L.maxWorkers) throw new Error(`concurrency cap: ${active.length} workers are already active in this team (cap ${L.maxWorkers}); wait for one to finish or stop one`);
     const task = String(a.task ?? '').trim();
     if (!task) throw new Error('task is required');
     const scope = normScope(a.scope?.paths);
@@ -850,8 +858,8 @@ export class Team {
     const m = { ...DEFAULT_MODELS, ...(this.get(caller.root)?.models ?? {}) };
     const model = String(a.model || m.standard).slice(0, 80);
     const budget = {
-      minutes: clampNum(a.budget?.minutes, 1, 24 * 60, this.L.budgetMinutes),
-      units: clampNum(a.budget?.units, 10_000, 100_000_000, this.L.budgetUnits),
+      minutes: clampNum(a.budget?.minutes, 1, 24 * 60, L.budgetMinutes),
+      units: clampNum(a.budget?.units, 10_000, 100_000_000, L.budgetUnits),
     };
     if (role === 'deploy') {
       const top = this.get(caller.root);
@@ -1133,7 +1141,7 @@ export class Team {
           return updates({
             self: { context_tokens: me.ctx, usage_units: me.usage.units },
             accounts: this.o.accountUsage?.() ?? null,
-            caps: { max_active: this.L.maxWorkers, active: this.activeInTree(me.root).length, max_depth: this.L.maxDepth },
+            caps: { max_active: this.limitsFor(me.root).maxWorkers, active: this.activeInTree(me.root).length, max_depth: this.limitsFor(me.root).maxDepth },
             workers: all.map((w) => this.describe(w)),
           });
         }),

@@ -468,7 +468,13 @@ git in `src/worktree.mjs`).
 - **Limits** (`teamLimits` in config): depth 2 below the top manager, 6 active
   workers per tree, 90 min and 4M usage units per worker (units: input 1,
   cache write 1.25, cache read 0.1, output 5, a relative weight only). Over
-  budget means stopped, and the manager is told.
+  budget means stopped, and the manager is told. A project entry may carry its
+  own `"teamLimits": {maxWorkers, maxDepth, budgetMinutes, budgetUnits}`
+  (validated the same way; only the keys given override) for teams whose top
+  manager is in that project: `{ "name": "Notivelo", "path": "…",
+  "teamLimits": { "maxWorkers": 8 } }`. It is read from the config at start
+  (not through the live add-project path, which writes only name and path) and
+  is not sent to casa with the project list.
 - **State** persists in `team-state.json` beside the config. After a restart,
   in-flight workers are `lost`, with their branches kept.
 - **Library:** every manager and worker (top, sub-manager, worker, deploy)

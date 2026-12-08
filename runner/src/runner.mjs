@@ -224,6 +224,7 @@ export class Runner {
       // account; an older one would file it under its one account.
       pickAccount: async () => (this.casaFeatures.includes('accounts1') ? this.book.choose() : { account: this.legacy, reason: null }),
       limits: this.c.teamLimits,
+      projectLimits: (name) => this.c.projectLimits?.[name] ?? null,
       statePath: this.c.teamStateFile ?? null,
       machine: this.c.machine,
       log: this.log,

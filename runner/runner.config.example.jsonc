@@ -81,6 +81,9 @@
   // Auto-resume after a usage limit: at most "autoResumeCap" (default 3) per
   // session per 24 h; its state in "resumeStateFile" (default: resume-state.json here).
   // "teamLimits": { "maxDepth": 2, "maxWorkers": 6, "budgetMinutes": 90, "budgetUnits": 4000000 }
+  // A project entry may carry its own "teamLimits" (same keys, any subset) for
+  // teams led from that project, e.g.
+  //   { "name": "Notivelo", "path": "C:\\work\\notivelo", "teamLimits": { "maxWorkers": 8 } }
 
   // Hand off: documents handed TO this machine are written here as Markdown
   // (default ~/handoffs). Must be absolute.

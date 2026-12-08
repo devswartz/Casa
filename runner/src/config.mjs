@@ -23,11 +23,13 @@ export function parseConfig(text) {
   if (!/^wss?:\/\//.test(c.casa)) throw new Error('runner config: "casa" must be a ws:// or wss:// URL');
   if (!Array.isArray(c.projects) || c.projects.length === 0) throw new Error('runner config: list at least one project');
   const seen = new Set();
+  const projectLimits = {};
   const projects = c.projects.map((p) => {
     if (!p?.name || !p?.path) throw new Error('runner config: each project needs a name and a path');
     if (!isAbsolute(p.path)) throw new Error(`runner config: project ${p.name} path must be absolute`);
     if (seen.has(p.name)) throw new Error(`runner config: duplicate project name ${p.name}`);
     seen.add(p.name);
+    if (p.teamLimits != null) projectLimits[String(p.name)] = teamLimits(p.teamLimits, `project ${p.name} teamLimits`);
     return { name: String(p.name), path: normalize(p.path) };
   });
   if (c.defaultMode != null && !MODES.includes(c.defaultMode)) throw new Error(`runner config: "defaultMode" must be one of ${MODES.join(', ')}`);
@@ -73,6 +75,8 @@ export function parseConfig(text) {
     worktreeRoot: c.worktreeRoot ? normalize(String(c.worktreeRoot)) : null,
     teamStateFile: c.teamStateFile ? String(c.teamStateFile) : null,
     teamLimits: teamLimits(c.teamLimits),
+    // Per-project overrides of teamLimits (a project entry's own "teamLimits"), by project name. Kept off the project objects: those are advertised to casa.
+    projectLimits,
     // The Hand off procedure (src/handoff.mjs): documents land here, on the
     // machine a session is handed TO. Default: ~/handoffs (main.mjs).
     handoffDir: c.handoffDir ? normalize(String(c.handoffDir)) : null,
@@ -124,8 +128,9 @@ function checkAccounts(list) {
   }
 }
 
-/** Only known, positive, finite numbers; anything else falls back to the default. */
-function teamLimits(t) {
+/** Only known, positive, finite numbers; anything else falls back to the default. A project's own block must be an object (a typo fails loudly). */
+function teamLimits(t, what) {
+  if (what && (!t || typeof t !== 'object' || Array.isArray(t))) throw new Error(`runner config: ${what} must be an object`);
   const out = {};
   for (const k of ['maxDepth', 'maxWorkers', 'budgetMinutes', 'budgetUnits']) {
     const v = t?.[k];
