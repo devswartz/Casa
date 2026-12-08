@@ -138,9 +138,9 @@ async function* teamScript(msg, options) {
   yield { type: 'result', subtype: 'success', num_turns: 1 };
 }
 
-function setup({ limits = {}, sdkOpts = {}, parentEnv = null, features = ['scan1', 'team1'], runnerOpts = {}, idleMinutes = 20, projectLimits = undefined } = {}) {
+function setup({ limits = {}, sdkOpts = {}, parentEnv = null, features = ['scan1', 'team1'], runnerOpts = {}, idleMinutes = 20, projectLimits = undefined, extraConfig = {} } = {}) {
   const { base, repo } = makeRepo();
-  const config = parseConfig(JSON.stringify({
+  const config = parseConfig(JSON.stringify({ ...extraConfig,
     runner: 'testrun', account: 'personal', machine: 'TEST', casa: 'wss://example.invalid/api/v1/claude/runner',
     secretFile: '/dev/null', tokenFile: '/dev/null', configDir: join(base, 'cfg'),
     projects: [{ name: 'proj', path: repo, ...(projectLimits ? { teamLimits: projectLimits } : {}) }], worktreeRoot: join(base, 'worktrees'), teamLimits: limits, idleMinutes,
@@ -913,7 +913,7 @@ test('a worktree root inside a project\'s repository turns teams off at probe', 
   assert.ok(r.team);
   await r.probe();
   assert.equal(r.team, null);
-  assert.deepEqual(r.hello().features, ['handoff1', 'accounts1', 'retire1', 'wake1', 'browse1', 'resume1', 'mkdir1', 'comfy1', 'harness1']); // teams off; Hand off and accounts stay
+  assert.deepEqual(r.hello().features, ['handoff1', 'accounts1', 'retire1', 'wake1', 'browse1', 'resume1', 'mkdir1', 'comfy1', 'harness1', 'drain1']); // teams off; Hand off and accounts stay
 });
 
 test('gitEnv carries no secrets', () => {
@@ -1663,4 +1663,78 @@ test('a worker stopped while waiting for the reset is never auto-resumed, and th
   assert.deepEqual(await h.r.resumer.tick(), []);
   assert.equal(h.events(w.data.sid, 'user').filter((e) => e.by === 'autoresume').length, 0);
   for (const s of h.r.sessions.values()) s.close();
+});
+
+// ------------------------------------------- drain (drain1) and live limits (limits1) ---
+
+test('drain: start_worker is refused runner_draining (the manager reads it); its own messages and running workers carry on; cancel lets workers start again', async () => {
+  const h = setup();
+  await h.startManager();
+  assert.equal((await h.call(MGR, 'start_worker', { task: 'hang', scope: { paths: ['one'] } })).error, null);
+  assert.equal((await h.req('drain', { on: true })).ok, true);
+  const refused = await h.call(MGR, 'start_worker', { task: 'hang', scope: { paths: ['two'] } });
+  assert.match(refused.error, /runner_draining: this runner is draining for an update/);
+  assert.equal([...h.r.team.nodes.values()].filter((n) => n.parent).length, 1, 'no second worker was created');
+  // Devon's message into the live manager still goes in.
+  const sent = await h.req('send', { sid: MGR, cwd: h.repo, mode: 'default', content: [{ type: 'text', text: 'how is it going' }], team: { role: 'manager' } });
+  assert.equal(sent.ok, true, sent.error);
+  assert.equal((await h.req('drain', { on: false })).data.cancelled, true);
+  assert.equal((await h.call(MGR, 'start_worker', { task: 'hang', scope: { paths: ['three'] } })).error, null);
+  for (const s of h.r.sessions.values()) s.close();
+});
+
+test('live limits: set from casa (project_limits), applied to the very next start_worker, persisted in their own file (not config.jsonc), loaded at restart', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'casa-limits-'));
+  const file = join(dir, 'project-limits.json');
+  const h = setup({ limits: { maxWorkers: 1 }, extraConfig: { projectLimitsFile: file } });
+  // parseConfig keeps the path; main.mjs defaults it beside the config.
+  assert.equal(h.r.c.projectLimitsFile, file);
+  assert.ok(h.r.hello().features.includes('limits1'));
+  assert.deepEqual(h.r.hello().project_limits, [{ name: 'proj', config: {}, live: {}, effective: { maxDepth: 2, maxWorkers: 1, budgetMinutes: 90, budgetUnits: 4_000_000 } }]);
+  await h.startManager();
+  assert.equal((await h.call(MGR, 'start_worker', { task: 'hang', scope: { paths: ['one'] } })).error, null);
+  assert.match((await h.call(MGR, 'start_worker', { task: 'hang', scope: { paths: ['two'] } })).error, /\(cap 1\)/);
+  const set = await h.req('project_limits', { name: 'proj', limits: { maxWorkers: 3, budgetMinutes: 120 } });
+  assert.equal(set.ok, true, set.error);
+  assert.deepEqual(set.data.limits.live, { maxWorkers: 3, budgetMinutes: 120 });
+  assert.equal(set.data.limits.effective.maxWorkers, 3);
+  assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), { proj: { maxWorkers: 3, budgetMinutes: 120 } });
+  // No restart: the next start_worker sees the new cap.
+  assert.equal((await h.call(MGR, 'start_worker', { task: 'hang', scope: { paths: ['two'] } })).error, null);
+  assert.equal((await h.call(MGR, 'list_workers')).data.caps.max_active, 3);
+  // Refusals: nothing changes.
+  for (const [args, re] of [
+    [{ name: 'proj', limits: { maxWorkers: 0 } }, /maxWorkers must be between 1 and 50/],
+    [{ name: 'proj', limits: { maxWorkers: 2.5 } }, /whole number/],
+    [{ name: 'proj', limits: { bogus: 1 } }, /unknown limit bogus/],
+    [{ name: 'proj', limits: {} }, /no limit given/],
+    [{ name: 'proj', limits: { maxWorkers: '8' } }, /must be a number/],
+    [{ name: 'nope', limits: { maxWorkers: 2 } }, /no project named nope/],
+  ]) assert.match((await h.req('project_limits', args)).error, re);
+  assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), { proj: { maxWorkers: 3, budgetMinutes: 120 } });
+  // null drops one live value.
+  assert.deepEqual((await h.req('project_limits', { name: 'proj', limits: { budgetMinutes: null } })).data.limits.live, { maxWorkers: 3 });
+  for (const s of h.r.sessions.values()) s.close();
+  // A new process reads them back.
+  const h2 = setup({ limits: { maxWorkers: 1 }, extraConfig: { projectLimitsFile: file } });
+  assert.deepEqual(h2.r.projectLimitsList()[0].live, { maxWorkers: 3 });
+  assert.equal(h2.r.team.limitsFor === undefined, false);
+  // Dropping the last value removes the project from the file.
+  await h2.req('project_limits', { name: 'proj', limits: { maxWorkers: null } });
+  assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), {});
+});
+
+test('live limits: a broken file is reported and never written over; no file path, no limits1', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'casa-limits-'));
+  const file = join(dir, 'project-limits.json');
+  writeFileSync(file, '{ not json');
+  const logs = [];
+  const h = setup({ extraConfig: { projectLimitsFile: file }, runnerOpts: { log: (m) => logs.push(m) } });
+  assert.ok(logs.some((m) => /live project limits NOT loaded: .*does not parse/.test(m)), logs.join('\n'));
+  assert.match((await h.req('project_limits', { name: 'proj', limits: { maxWorkers: 2 } })).error, /live limits file is broken, so nothing was changed/);
+  assert.equal(readFileSync(file, 'utf8'), '{ not json');
+  const plain = setup();
+  assert.ok(!plain.r.hello().features.includes('limits1'));
+  assert.equal(plain.r.hello().project_limits, undefined);
+  assert.match((await plain.req('project_limits', { name: 'proj', limits: { maxWorkers: 2 } })).error, /no live limits file/);
 });

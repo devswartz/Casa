@@ -55,6 +55,7 @@ const config = loadConfig(configPath);
   config.handoffDir ??= j(process.env.HOME ?? hd(), 'handoffs');
   config.accountStateFile ??= j(d(configPath), 'accounts-state.json');
   config.resumeStateFile ??= j(d(configPath), 'resume-state.json');
+  config.projectLimitsFile ??= j(d(configPath), 'project-limits.json');
 }
 const secret = readSecret(config.secretFile);
 for (const d of config.deprecated ?? []) console.warn(`[runner] ${d}`);

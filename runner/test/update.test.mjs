@@ -550,3 +550,165 @@ test('updateEnv: proxies, CAs and npm settings pass; secrets and everything else
   for (const k of ['ANTHROPIC_API_KEY', 'CLAUDE_CODE_OAUTH_TOKEN', 'AWS_SECRET_ACCESS_KEY', 'RANDOM']) assert.equal(env[k], undefined, k);
   assert.equal(env.GIT_TERMINAL_PROMPT, '0');
 });
+
+// ------------------------------------------------------------ op drain (drain1) ---
+const SID3 = '77777777-7777-4777-8777-777777777777';
+
+test('drain1: advertised; drain on refuses a NEW session (runner_draining) but lets sends into an existing session through; hello and frames carry it', async () => {
+  const fr = fakeRun();
+  const turn = slowTurn();
+  const { r, req, link } = await makeRunner(fr, { sdk: fakeSdk({ script: turn.script }) });
+  link.emit('ready', { type: 'welcome', features: ['drain1'] });
+  assert.ok(r.hello().features.includes('drain1'));
+  assert.equal(r.hello().drain, null);
+  assert.equal((await req('start', { sid: SID2, project: 'proj', mode: 'default', content: 'say hi' })).ok, true);
+  await until(() => r.live(SID2)?.status === 'idle');
+  const on = await req('drain', { on: true });
+  assert.equal(on.ok, true, on.error);
+  assert.deepEqual({ ...on.data.drain, since: 0 }, { on: true, update: false, since: 0, by: null, waiting: 0, sessions: [] });
+  // A new session: refused, with words a manager or casa can read.
+  const st = await req('start', { sid: SID3, project: 'proj', mode: 'default', content: 'x' });
+  assert.match(st.error, /^runner_draining: /);
+  assert.ok(!r.live(SID3));
+  // An existing session: its message goes in and the turn runs.
+  const sent = await req('send', { sid: SID2, cwd: proj, mode: 'default', content: 'carry on' });
+  assert.equal(sent.ok, true, sent.error);
+  await until(() => turn.started === 1);
+  await until(() => link.sent.some((f) => f.type === 'drain' && f.drain?.waiting === 1));
+  assert.equal(r.hello().drain.waiting, 1);
+  assert.deepEqual(r.hello().drain.sessions.map((s) => s.sid), [SID2]);
+  turn.release();
+  await until(() => r.live(SID2)?.status === 'idle');
+  // Without update, the idle moment changes nothing: no update, the session stays open.
+  await new Promise((res) => setTimeout(res, 30));
+  assert.equal(r.updating, null);
+  assert.ok(r.live(SID2));
+  assert.ok(!fr.st.calls.some((c) => /fetch/.test(c)));
+  // Cancel: new sessions start again.
+  const off = await req('drain', { on: false });
+  assert.deepEqual(off.data, { cancelled: true, drain: null });
+  assert.equal(r.drainState, null);
+  assert.equal((await req('start', { sid: SID3, project: 'proj', mode: 'default', content: 'say hi' })).ok, true);
+  for (const s of r.sessions.values()) s.close();
+});
+
+test('drain update: waits through a running turn (sends still go in), updates at the FIRST moment nothing is mid-turn, idle sessions closed; exits 42', async () => {
+  const fr = fakeRun();
+  const turn = slowTurn();
+  const { r, req, link, exits, frames } = await makeRunner(fr, { sdk: fakeSdk({ script: turn.script }), drainPollMs: 10 });
+  link.emit('ready', { type: 'welcome', features: ['drain1'] });
+  assert.equal((await req('start', { sid: SID2, project: 'proj', mode: 'default', content: 'say hi' })).ok, true);
+  assert.equal((await req('start', { sid: SID3, project: 'proj', mode: 'default', content: 'say hi' })).ok, true);
+  await until(() => r.live(SID2)?.status === 'idle' && r.live(SID3)?.status === 'idle');
+  assert.equal((await req('send', { sid: SID2, cwd: proj, mode: 'default', content: 'long job' })).ok, true);
+  await until(() => turn.started === 1);
+  const on = await req('drain', { on: true, update: true, by: 'devon' });
+  assert.equal(on.ok, true, on.error);
+  assert.equal(on.data.drain.waiting, 1);
+  assert.equal(on.data.drain.update, true);
+  await new Promise((res) => setTimeout(res, 50));
+  assert.equal(r.updating, null, 'not while a turn runs');
+  assert.ok(!fr.st.calls.some((c) => /fetch/.test(c)));
+  assert.ok(r.live(SID3), 'the idle session is left alone while waiting');
+  // A message into the busy session goes in too (the turn reads it at its next step).
+  assert.equal((await req('send', { sid: SID2, cwd: proj, mode: 'default', content: 'also this' })).ok, true);
+  turn.release();
+  // Its follow-up runs a second turn: still not idle.
+  await until(() => turn.started === 2);
+  assert.equal(r.updating, null);
+  turn.release();
+  await until(() => exits.length);
+  assert.equal(exits[0], EXIT_UPDATED);
+  // (Closing the two idle sessions ends their processes; no TURN was interrupted.)
+  assert.equal(turn.interruptedAtEnd, false);
+  assert.ok(!r.live(SID2) && !r.live(SID3), 'idle sessions closed (resumable)');
+  assert.equal(r.drainState, null);
+  const steps = frames().map((f) => f.step);
+  assert.equal(steps[0], 'start');
+  assert.match(frames()[0].text, /^Drain: no session was mid-turn after \d+ min; updating now \(asked by devon\)/);
+  assert.ok(steps.indexOf('fetch') > 0 && steps.includes('restart'), steps.join(','));
+});
+
+test('drain update when already idle: the update starts in the same request; the reply carries it', async () => {
+  const fr = fakeRun();
+  const { r, req, exits } = await makeRunner(fr);
+  assert.equal((await req('start', { sid: SID2, project: 'proj', mode: 'default', content: 'say hi' })).ok, true);
+  await until(() => r.live(SID2)?.status === 'idle');
+  const on = await req('drain', { on: true, update: true });
+  assert.equal(on.ok, true, on.error);
+  assert.equal(on.data.drain, null);
+  assert.equal(on.data.update.started, true);
+  assert.equal(on.data.update.ended, 1);
+  assert.ok(!r.live(SID2));
+  await until(() => exits.length);
+});
+
+test('drain update: the idle check and the update are one step — a message arriving in the same tick as the last turn end is refused retryable, never lost into a closing session', async () => {
+  const fr = fakeRun();
+  const turn = slowTurn();
+  const { r, req, both, exits } = await makeRunner(fr, { sdk: fakeSdk({ script: turn.script }), drainPollMs: 10_000 });
+  assert.equal((await req('start', { sid: SID2, project: 'proj', mode: 'default', content: 'work' })).ok, true);
+  await until(() => turn.started === 1);
+  assert.equal((await req('drain', { on: true, update: true })).ok, true);
+  turn.release();
+  // The status event that ended the turn fired the update synchronously.
+  await until(() => r.updating);
+  const [sent] = await both(['send', { sid: SID2, cwd: proj, mode: 'default', content: 'late' }], ['noop', {}]);
+  assert.match(sent.error, /^runner_updating: /, 'casa holds it and delivers after the restart');
+  await until(() => exits.length);
+});
+
+test('drain update refused (dirty checkout): drain turns OFF, the refusal is reported (update frame failed, hello drain.error), new sessions start again', async () => {
+  const dirty = [];
+  const fr = fakeRun({ dirty });
+  const turn = slowTurn();
+  const { r, req, link, exits, frames } = await makeRunner(fr, { sdk: fakeSdk({ script: turn.script }), drainPollMs: 10 });
+  link.emit('ready', { type: 'welcome', features: ['drain1'] });
+  assert.equal((await req('start', { sid: SID2, project: 'proj', mode: 'default', content: 'work' })).ok, true);
+  await until(() => turn.started === 1);
+  assert.equal((await req('drain', { on: true, update: true })).ok, true);
+  // Someone edits the checkout while the drain waits.
+  dirty.push('runner/src/x.mjs');
+  turn.release();
+  await until(() => frames().some((f) => f.state === 'failed'));
+  const f = frames().find((x) => x.state === 'failed');
+  assert.match(f.text, /^Drain ended: the update was refused: .*runner\/src\/x\.mjs/);
+  assert.equal(r.drainState, null);
+  assert.equal(r.updating, null);
+  assert.equal(r.hello().drain.on, false);
+  assert.match(r.hello().drain.error, /x\.mjs/);
+  assert.ok(link.sent.some((x) => x.type === 'drain' && x.drain?.on === false));
+  assert.equal(exits.length, 0);
+  assert.equal((await req('start', { sid: SID3, project: 'proj', mode: 'default', content: 'say hi' })).ok, true);
+  // Dirty when asked: refused at once, nothing changes, no drain.
+  await until(() => r.live(SID3)?.status === 'idle');
+  const again = await req('drain', { on: true, update: true });
+  assert.match(again.error, /^drain not started: the update would be refused: .*x\.mjs/);
+  assert.equal(r.drainState, null);
+  assert.ok(r.live(SID3), 'nothing was closed');
+  // A plain drain (no update) does not need a clean checkout.
+  assert.equal((await req('drain', { on: true })).ok, true);
+  for (const s of r.sessions.values()) s.close();
+});
+
+test('drain: cancel stops a pending update; drain on during an update is refused; update without an updater is refused', async () => {
+  const fr = fakeRun();
+  const turn = slowTurn();
+  const { r, req, exits } = await makeRunner(fr, { sdk: fakeSdk({ script: turn.script }), drainPollMs: 10 });
+  assert.equal((await req('start', { sid: SID2, project: 'proj', mode: 'default', content: 'work' })).ok, true);
+  await until(() => turn.started === 1);
+  assert.equal((await req('drain', { on: true, update: true })).ok, true);
+  assert.equal((await req('drain', { on: false })).data.cancelled, true);
+  turn.release();
+  await until(() => r.live(SID2)?.status === 'idle');
+  await new Promise((res) => setTimeout(res, 50));
+  assert.equal(r.updating, null);
+  assert.equal(exits.length, 0);
+  assert.ok(!fr.st.calls.some((c) => /fetch/.test(c)));
+  r.updating = 'u1';
+  assert.match((await req('drain', { on: true })).error, /already running/);
+  r.updating = null;
+  const plain = new Runner({ config, sdk: fakeSdk(), z: fakeZ, link: fakeLink(), readToken: () => TOKEN, parentEnv: { PATH: '/bin', HOME: root }, log: () => {} });
+  await assert.rejects(plain.handle('drain', { on: true, update: true }), /cannot update itself/);
+  for (const s of r.sessions.values()) s.close();
+});

@@ -14,9 +14,9 @@ import { MODES, RunnerSession } from './session.mjs';
 import { classify, liveRegistry, tagTranscripts } from './external.mjs';
 import { normalizeStored } from './normalize.mjs';
 import { withinProjects } from './config.mjs';
-import { addProject, checkProject } from './projects.mjs';
+import { addProject, applyLimits, checkLimits, checkProject, loadLimits, saveLimits } from './projects.mjs';
 import { listDirs, makeDir } from './browse.mjs';
-import { MANAGER_MODE, Team, textOfContent } from './team.mjs';
+import { MANAGER_MODE, Team, TEAM_DEFAULTS, textOfContent } from './team.mjs';
 import { Worktrees } from './worktree.mjs';
 import { digest, gitState, saveDoc } from './handoff.mjs';
 import { AccountBook } from './accounts.mjs';
@@ -71,8 +71,20 @@ import { saveToLibrary, libraryList, libraryGet, libraryDelete, libraryShare, li
  * `resume1`: a session whose turn ended on the usage limit is resumed by
  * itself after the reset (src/autoresume.mjs); its stream carries
  * `autoresume` events, and op `autoresume_cancel {sid}` turns it off.
+ *
+ * `drain1`: op `drain {on, update?}`. While on, NEW top-level sessions
+ * (`start`) and new workers (start_worker) are refused with
+ * `runner_draining: …`; sends into existing sessions go on as usual. With
+ * `update`, the first moment no session is mid-turn the runner runs
+ * self_update {force} in the same synchronous step. The hello's `drain` and
+ * `drain` frames (to a casa that welcomed `drain1`) carry the state. Held in
+ * memory only: a restart clears it.
+ *
+ * `limits1` (only with a live limits file, config `projectLimitsFile`): op
+ * `project_limits {name, limits}` sets a project's team limits live
+ * (src/projects.mjs); the hello's `project_limits` lists every project's.
  */
-export const RUNNER_FEATURES = Object.freeze(['team1', 'handoff1', 'accounts1', 'retire1', 'update1', 'wake1', 'projects1', 'browse1', 'resume1', 'mkdir1', 'comfy1', 'harness1']);
+export const RUNNER_FEATURES = Object.freeze(['team1', 'handoff1', 'accounts1', 'retire1', 'update1', 'wake1', 'projects1', 'browse1', 'resume1', 'mkdir1', 'comfy1', 'harness1', 'drain1', 'limits1']);
 
 /** A team node in one of these is finished or put away: an auto-resume never wakes it. */
 export const NO_RESUME_STATES = Object.freeze(['stopped', 'rotated', 'rotating', 'done', 'failed', 'blocked']);
@@ -118,6 +130,15 @@ export const MID_TURN = Object.freeze(['starting', 'running', 'waiting']);
  */
 export const UPDATING_ERROR = 'runner_updating: this runner is updating itself; casa will deliver this when it is back';
 export class UpdatingError extends Error { constructor() { super(UPDATING_ERROR); this.code = 'runner_updating'; } }
+
+/**
+ * The refusal of a NEW session or worker while the runner drains (op drain).
+ * A manager reads it from start_worker verbatim; casa treats it as "not now".
+ */
+export const DRAINING_ERROR = 'runner_draining: this runner is draining for an update and starts no new sessions or workers until it has restarted; existing sessions carry on';
+export class DrainingError extends Error { constructor() { super(DRAINING_ERROR); this.code = 'runner_draining'; } }
+/** While draining with update, how often the runner re-checks for the idle moment besides every status change. */
+export const DRAIN_POLL_MS = 2_000;
 
 /** How long an update waits for casa to ack every queued event before the tree changes, and before it exits. */
 export const FLUSH_MS = 10_000;
@@ -167,6 +188,18 @@ export class Runner {
     this.code = o.code ?? null;
     this.updating = null;    // the self_update in flight: nothing new starts meanwhile
     this.draining = null;    // {since}: the update waits for turns to end; each session closes as its turn ends
+    // Op drain (drain1): {since, update, by, timer, key}. Refuses new sessions and workers; never persisted.
+    this.drainState = null;
+    this.drainError = null;  // why the last drain ended without an update (refused), for the hello
+    // Live per-project team limits (limits1, src/projects.mjs), from their own file, never config.jsonc.
+    this.liveLimits = {};
+    this.limitsError = null;
+    if (this.c.projectLimitsFile) {
+      try { this.liveLimits = loadLimits(this.c.projectLimitsFile); } catch (e) {
+        this.limitsError = e.message;
+        (o.log ?? ((m) => console.log(`[runner] ${m}`)))(`live project limits NOT loaded: ${e.message}`);
+      }
+    }
     // A manager's "[team]" delivery that arrived while updating: kept on disk, delivered by the next process (deliverHeld).
     this.heldPath = this.c.teamStateFile ? `${String(this.c.teamStateFile).replace(/\.json$/, '')}-held.json` : null;
     const accounts = this.c.accounts ?? [{ name: this.c.account, tokenFile: this.c.tokenFile }];
@@ -224,7 +257,9 @@ export class Runner {
       // account; an older one would file it under its one account.
       pickAccount: async () => (this.casaFeatures.includes('accounts1') ? this.book.choose() : { account: this.legacy, reason: null }),
       limits: this.c.teamLimits,
-      projectLimits: (name) => this.c.projectLimits?.[name] ?? null,
+      // The config's per-project teamLimits, then the live ones (op project_limits): read at every start_worker.
+      projectLimits: (name) => ({ ...(this.c.projectLimits?.[name] ?? {}), ...(this.liveLimits[name] ?? {}) }),
+      draining: () => (this.drainState ? DRAINING_ERROR : null),
       statePath: this.c.teamStateFile ?? null,
       machine: this.c.machine,
       log: this.log,
@@ -294,9 +329,11 @@ export class Runner {
       defaultMode: this.c.defaultMode ?? null,
       usage: this.usage ?? null,
       accounts: this.accountsSummary(),
-      features: RUNNER_FEATURES.filter((f) => (f !== 'team1' || this.team) && (f !== 'update1' || this.o.updater) && (f !== 'projects1' || this.o.configPath)),
+      features: RUNNER_FEATURES.filter((f) => (f !== 'team1' || this.team) && (f !== 'update1' || this.o.updater) && (f !== 'projects1' || this.o.configPath) && (f !== 'limits1' || this.c.projectLimitsFile)),
       code: this.code,
       updating: this.updating,
+      drain: this.drainView(),
+      ...(this.c.projectLimitsFile ? { project_limits: this.projectLimitsList() } : {}),
       live: [...this.sessions.values()].filter((s) => !s.closed).map((s) => ({
         sid: s.sid, status: s.status, mode: s.mode, model: s.model, asks: s.pendingAsks(),
       })),
@@ -377,6 +414,8 @@ export class Runner {
       // Its events are already in the outbox, ahead of the close; the update
       // flushes the outbox before the tree changes and before the exit.
       if (e?.k === 'status' && this.draining && !MID_TURN.includes(e.status)) this.live(sid)?.close('closed');
+      // Op drain: a turn ended (or began). The idle moment is acted on here, synchronously.
+      if (e?.k === 'status' && this.drainState) this.drainCheck();
     };
   }
 
@@ -751,6 +790,7 @@ export class Runner {
     switch (op) {
       case 'start': {
         if (this.updating) throw new UpdatingError();
+        if (this.drainState) throw new DrainingError();
         if (this.fault) throw new Error(`runner preflight fault: ${this.fault.code} — ${this.fault.detail}`);
         const p = this.c.projects.find((x) => x.name === a.project);
         if (!p) throw new Error(`unknown project ${a.project}`);
@@ -950,6 +990,8 @@ export class Runner {
         return r;
       }
       case 'self_update': return await this.selfUpdate(a);
+      case 'drain': return await this.setDrain(a);
+      case 'project_limits': return this.setProjectLimits(a);
       case 'wake': return await (this.o.wake ?? sendWake)({ mac: a.mac, broadcast: a.broadcast, ip: a.ip });
       case 'comfy': return await (this.o.comfy ?? comfyCall)({ method: a.method, path: a.path, json: a.json, upload: a.upload });
       case 'harness': return await (this.o.harness ?? harnessCall)({ method: a.method, path: a.path, json: a.json, body_b64: a.body_b64, timeout_ms: a.timeout_ms });
@@ -1002,6 +1044,8 @@ export class Runner {
     if (live.length && !force) return { started: false, refused: 'live', live };
     const id = randomUUID();
     this.updating = id;
+    // An update under way ends any drain (op drain): it is what the drain waited for.
+    this.stopDrain();
     const send = (f) => { try { this.o.link.send({ type: 'update', id, at: Date.now(), ...f }); } catch { /* casa re-reads the commit at the next hello */ } };
     const open = [...this.sessions.values()].filter((s) => !s.closed);
     const idle = open.filter((s) => !MID_TURN.includes(s.status));
@@ -1017,6 +1061,8 @@ export class Runner {
       throw e instanceof UpdateRefused ? e : new Error(`update check failed: ${e?.message ?? e}`);
     }
     this.code = v;
+    // Started by a drain (op drain, update): said first, so the card shows why.
+    if (typeof a.drained === 'string') send({ state: 'running', step: 'start', text: a.drained, from: v.commit });
     if (idle.length) send({ state: 'running', step: 'stop', text: `Ended ${idle.length} idle session${idle.length === 1 ? '' : 's'} (Update anyway)${waiting.length ? '' : '; none was mid-turn'}`, from: v.commit });
     const work = async () => {
       if (this.draining) await this.drainTurns(send, v.commit);
@@ -1048,6 +1094,147 @@ export class Runner {
     };
     work().catch((e) => { this.endUpdate(); send({ state: 'failed', step: 'failed', text: String(e?.message ?? e), error: String(e?.message ?? e), from: v.commit, to: v.commit }); });
     return { started: true, id, from: v.commit, short: v.short, ended: idle.length, draining: waiting };
+  }
+
+  // ------------------------------------------------- drain (drain1) ---
+  /**
+   * Op drain {on, update?}: Devon's "Update when idle" for a machine whose
+   * team is never idle all at once (workpc's Notivelo team). While on:
+   *   - `start` (a new top-level session) and start_worker answer
+   *     runner_draining (DrainingError); a manager reads it verbatim;
+   *   - sends into existing sessions, resumes and team nudges carry on, so
+   *     running turns finish and the team winds down by itself;
+   *   - with `update`, the FIRST moment no session is mid-turn (MID_TURN, the
+   *     same predicate selfUpdate's check uses) the runner calls
+   *     selfUpdate({force}) in the same synchronous step as the check (from
+   *     emitFor on every status event, and a poll as a safety net): the idle
+   *     sessions are closed (resumable) and `updating` set before any message
+   *     can arrive. Success exits 42 as usual. A refusal (dirty checkout, not
+   *     on main...) turns the drain OFF and is reported: the reply (when it
+   *     fired at once), an `update` frame with state failed, and the hello's
+   *     `drain.error`.
+   * `on: false` cancels. In memory only: a restart (or any update) clears it.
+   */
+  async setDrain(a) {
+    if (a?.on === false) {
+      const was = !!this.drainState;
+      this.stopDrain();
+      this.drainError = null;
+      if (was) { this.log('drain: cancelled'); this.sendDrain(); }
+      return { cancelled: was, drain: this.drainView() };
+    }
+    if (this.updating) throw new Error('an update is already running on this runner');
+    const update = a?.update === true;
+    if (update && !this.o.updater) throw new Error('this runner cannot update itself (no updater configured)');
+    // A checkout the update would refuse (dirty, not on main) is said NOW, not hours later at the idle moment.
+    if (update) {
+      try { await this.o.updater.check(); } catch (e) { throw new Error(`drain not started: the update would be refused: ${e?.message ?? e}`); }
+      if (this.updating) throw new Error('an update is already running on this runner');
+    }
+    const prev = this.drainState;
+    clearInterval(prev?.timer);
+    this.drainState = { since: prev?.since ?? Date.now(), update, by: typeof a?.by === 'string' ? a.by.slice(0, 60) : prev?.by ?? null, timer: null, key: null };
+    this.drainError = null;
+    this.log(`drain: on${update ? '; updating at the first moment no session is mid-turn' : ''} (${this.waitingList().length} mid-turn now)`);
+    if (update) {
+      const t = setInterval(() => this.drainCheck(), this.o.drainPollMs ?? DRAIN_POLL_MS);
+      t.unref?.();
+      this.drainState.timer = t;
+    }
+    // Nothing mid-turn right now: the update starts in this same step.
+    const fired = this.drainCheck();
+    if (!fired) return { drain: this.drainView() };
+    const r = await fired;
+    if (r.error) throw new Error(`drain is off: the update was refused: ${r.error}`);
+    return { drain: null, update: r.update };
+  }
+
+  /**
+   * Called on every status event while draining (and by the poll). No await
+   * between the mid-turn check and selfUpdate's own check-mark-close.
+   * @returns {Promise<{update?: object, error?: string}>|null}   the update's start, when it fired
+   */
+  drainCheck() {
+    const d = this.drainState;
+    if (!d) return null;
+    const waiting = this.waitingList();
+    if (!waiting.length && d.update && !this.updating) return this.drainFire(d);
+    const key = waiting.map((w) => w.sid).join(',');
+    if (key !== d.key) { d.key = key; this.sendDrain(); }
+    return null;
+  }
+
+  drainFire(d) {
+    const mins = Math.max(0, Math.round((Date.now() - d.since) / 60_000));
+    const text = `Drain: no session was mid-turn after ${mins} min; updating now${d.by ? ` (asked by ${d.by})` : ''}`;
+    this.log(text);
+    // selfUpdate's synchronous part runs inside this call: it marks
+    // `updating` and stops the drain before returning its promise.
+    const p = this.selfUpdate({ force: true, drained: text });
+    return p.then((update) => ({ update }), (e) => {
+      const error = String(e?.message ?? e);
+      this.stopDrain();
+      this.drainError = { at: Date.now(), error: error.slice(0, 500) };
+      this.log(`drain: the update was REFUSED (${error}); drain is off`);
+      try { this.o.link.send({ type: 'update', id: null, at: Date.now(), state: 'failed', step: 'failed', text: `Drain ended: the update was refused: ${error}`, error: error.slice(0, 1500), from: this.code?.commit ?? null, to: this.code?.commit ?? null }); } catch { /* the hello carries drain.error */ }
+      this.sendDrain();
+      return { error };
+    });
+  }
+
+  stopDrain() {
+    if (!this.drainState) return;
+    clearInterval(this.drainState.timer);
+    this.drainState = null;
+  }
+
+  /** For the hello and `drain` frames: on, and how many sessions are still mid-turn; or the last refusal; else null. */
+  drainView() {
+    const d = this.drainState;
+    if (!d) return this.drainError ? { on: false, error: this.drainError.error, at: this.drainError.at } : null;
+    const waiting = this.waitingList();
+    return { on: true, update: d.update, since: d.since, by: d.by, waiting: waiting.length, sessions: waiting.slice(0, 20) };
+  }
+
+  sendDrain() {
+    if (!this.casaFeatures.includes('drain1')) return;
+    try { this.o.link.send({ type: 'drain', drain: this.drainView() }); } catch { /* the next hello carries it */ }
+  }
+
+  // ------------------------------------------- live team limits (limits1) ---
+  /** Every project's team limits: from config.jsonc, the live ones, and the result start_worker uses. */
+  projectLimitsList() {
+    const base = { ...TEAM_DEFAULTS, ...(this.c.teamLimits ?? {}) };
+    return this.c.projects.map((p) => {
+      const config = this.c.projectLimits?.[p.name] ?? {};
+      const live = this.liveLimits[p.name] ?? {};
+      return { name: p.name, config, live, effective: { ...base, ...config, ...live } };
+    });
+  }
+
+  /**
+   * Op project_limits {name, limits}: set (a number) or drop (null) a
+   * project's live limits. Checked (src/projects.mjs checkLimits), written to
+   * the live limits file atomically, and only then live: the next
+   * start_worker in that project's teams uses them. Never touches config.jsonc.
+   */
+  setProjectLimits(a) {
+    const file = this.c.projectLimitsFile;
+    if (!file) throw new Error('this runner has no live limits file (config "projectLimitsFile"); set teamLimits in its config by hand');
+    if (this.limitsError) throw new Error(`the live limits file is broken, so nothing was changed: ${this.limitsError}`);
+    const name = typeof a?.name === 'string' ? a.name.trim() : '';
+    const p = this.c.projects.find((x) => x.name === name) ?? this.c.projects.find((x) => x.name.toLowerCase() === name.toLowerCase());
+    if (!p) throw new Error(`no project named ${name || '(none)'} on this runner`);
+    const patch = checkLimits(a?.limits);
+    const next = applyLimits(this.liveLimits[p.name], patch);
+    const all = { ...this.liveLimits };
+    if (Object.keys(next).length) all[p.name] = next; else delete all[p.name];
+    saveLimits(file, all);
+    this.liveLimits = all;
+    this.log(`project ${p.name}: live team limits now ${JSON.stringify(next)}`);
+    const list = this.projectLimitsList();
+    if (this.casaFeatures.includes('limits1')) { try { this.o.link.send({ type: 'project_limits', project_limits: list }); } catch { /* the next hello carries it */ } }
+    return { project: p.name, limits: list.find((x) => x.name === p.name), project_limits: list };
   }
 
   /** The sessions an update is still waiting on: open and mid-turn. */

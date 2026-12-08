@@ -136,3 +136,82 @@ export function addProject(configPath, input, o) {
   projects.splice(at, 0, p);
   return { project: p, projects };
 }
+
+/*
+ * LIVE per-project team limits (feature `limits1`, op `project_limits
+ * {name, limits}`): a project's maxWorkers / maxDepth / budgetMinutes /
+ * budgetUnits set from casa with no restart and no hand edit.
+ *
+ * Kept in their own small JSON file beside the config (config
+ * `projectLimitsFile`, default `project-limits.json`), never in config.jsonc:
+ * that file is Devon's, with his comments, and add_project only ever inserts
+ * one line into it. A project's limits are, in order of strength: the
+ * runner's TEAM_DEFAULTS, config `teamLimits`, the project's own
+ * `teamLimits` in config.jsonc, then these live ones. start_worker reads them
+ * at each call, so a change applies to the very next worker.
+ */
+export const LIMIT_KEYS = Object.freeze(['maxWorkers', 'maxDepth', 'budgetMinutes', 'budgetUnits']);
+/** The range each live limit may take (start_worker clamps a budget to the same). */
+export const LIMIT_RANGE = Object.freeze({
+  maxWorkers: { min: 1, max: 50, int: true },
+  maxDepth: { min: 1, max: 6, int: true },
+  budgetMinutes: { min: 1, max: 24 * 60, int: false },
+  budgetUnits: { min: 10_000, max: 100_000_000, int: false },
+});
+
+/**
+ * A change to one project's live limits: each key a number in its range, or
+ * null to drop the live value (back to the config's). Anything else throws
+ * with the reason, nothing changed.
+ * @returns {Record<string, number|null>}
+ */
+export function checkLimits(input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('limits must be an object, e.g. {"maxWorkers": 8}');
+  const out = {};
+  for (const [k, v] of Object.entries(input)) {
+    const r = LIMIT_RANGE[k];
+    if (!r) throw new Error(`unknown limit ${k} (known: ${LIMIT_KEYS.join(', ')})`);
+    if (v === null) { out[k] = null; continue; }
+    if (typeof v !== 'number' || !Number.isFinite(v)) throw new Error(`${k} must be a number (or null to drop the live value)`);
+    if (r.int && !Number.isInteger(v)) throw new Error(`${k} must be a whole number`);
+    if (v < r.min || v > r.max) throw new Error(`${k} must be between ${r.min} and ${r.max}`);
+    out[k] = v;
+  }
+  if (!Object.keys(out).length) throw new Error(`no limit given (known: ${LIMIT_KEYS.join(', ')})`);
+  return out;
+}
+
+/** One project's stored limits with `patch` applied (null drops a key). */
+export function applyLimits(cur, patch) {
+  const next = { ...(cur ?? {}) };
+  for (const [k, v] of Object.entries(patch)) { if (v === null) delete next[k]; else next[k] = v; }
+  return next;
+}
+
+/**
+ * The live limits file: `{ "<project>": {maxWorkers: 8}, ... }`. A missing
+ * file is no live limits. A file that does not parse, or holds a value
+ * checkLimits would refuse, THROWS: the caller reports it and does not write
+ * over it (never act on bad data).
+ * @returns {Record<string, Record<string, number>>}
+ */
+export function loadLimits(path) {
+  let text;
+  try { text = readFileSync(path, 'utf8'); } catch (e) { if (e?.code === 'ENOENT') return {}; throw new Error(`${path}: ${e?.message ?? e}`); }
+  let j;
+  try { j = JSON.parse(text); } catch (e) { throw new Error(`${path} does not parse (${e?.message ?? e}); fix or delete it`); }
+  if (!j || typeof j !== 'object' || Array.isArray(j)) throw new Error(`${path} is not an object of projects; fix or delete it`);
+  const out = {};
+  for (const [name, l] of Object.entries(j)) {
+    try { out[name] = applyLimits({}, checkLimits(l)); } catch (e) { throw new Error(`${path}: project ${name}: ${e.message}; fix or delete it`); }
+  }
+  return out;
+}
+
+/** Written atomically (temp file, fsync, rename): a crash leaves the old file or the new one. */
+export function saveLimits(path, all) {
+  const tmp = `${path}.tmp-${process.pid}`;
+  const fd = openSync(tmp, 'w', 0o600);
+  try { writeFileSync(fd, `${JSON.stringify(all, null, 2)}\n`); fsyncSync(fd); } finally { closeSync(fd); }
+  renameSync(tmp, path);
+}

@@ -265,7 +265,8 @@ export class Team {
    * @param {() => object|null} [o.accountUsage]   every account's state (AccountBook.summary)
    * @param {() => Promise<{account:string, reason:string|null}>} [o.pickAccount]   the account a NEW worker runs on; throws with the reason when none can
    * @param {object} [o.limits]                     overrides TEAM_DEFAULTS
-   * @param {(project:string) => object|null} [o.projectLimits]   per-project overrides of the limits, by the top manager's project name
+   * @param {(project:string) => object|null} [o.projectLimits]   per-project overrides of the limits, by the top manager's project name (config, then live; read at every start_worker)
+   * @param {() => string|null} [o.draining]   the refusal while the runner drains (op drain), else null
    * @param {string|null} [o.statePath]
    * @param {string} o.machine
    * @param {() => number} [o.now]
@@ -843,6 +844,9 @@ export class Team {
     if (caller.role !== 'manager') throw new Error('only a manager can start workers');
     if (!['working', 'asking'].includes(caller.state)) throw new Error(`this manager is ${caller.state}`);
     if (!(this.o.casaFeatures() ?? []).includes('team1')) throw new Error('casa has not confirmed it supports teams (feature team1); nothing was started');
+    // The runner is draining for an update (op drain): no new workers; the ones running carry on.
+    const drain = this.o.draining?.();
+    if (drain) throw new Error(drain);
     const role = a.role ?? 'worker';
     if (!['worker', 'manager', 'deploy'].includes(role)) throw new Error(`role must be worker, manager or deploy, not ${role}`);
     const L = this.limitsFor(caller.root);

@@ -77,6 +77,8 @@ export function parseConfig(text) {
     teamLimits: teamLimits(c.teamLimits),
     // Per-project overrides of teamLimits (a project entry's own "teamLimits"), by project name. Kept off the project objects: those are advertised to casa.
     projectLimits,
+    // LIVE per-project limits set from casa (op project_limits, src/projects.mjs): their own file, never this one. Default beside it (main.mjs).
+    projectLimitsFile: c.projectLimitsFile ? String(c.projectLimitsFile) : null,
     // The Hand off procedure (src/handoff.mjs): documents land here, on the
     // machine a session is handed TO. Default: ~/handoffs (main.mjs).
     handoffDir: c.handoffDir ? normalize(String(c.handoffDir)) : null,
