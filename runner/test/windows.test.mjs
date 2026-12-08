@@ -86,3 +86,7 @@ test('link: a 4009 close (casa says another instance is connected) backs off for
   assert.match(src, /code === 4009[^]*this\.backoff = 300_000/);
   assert.match(src, /this\.backoff = code === 4009 \? 300_000 :/);
 });
+
+test('windows: the supervisor tells the runner where runner.log is, for its crash handlers', () => {
+  assert.match(sup, /\$env:CASA_RUNNER_LOG = \$Log/);
+});

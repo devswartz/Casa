@@ -22,6 +22,11 @@ import { Scanner, ScanPublisher } from './scanner.mjs';
 import { Updater, makeRun, updateEnv } from './update.mjs';
 import { gitEnv } from './runner.mjs';
 import { keepAwakeFor } from './awake.mjs';
+import { installCrashHandlers } from './crash.mjs';
+
+// An uncaught exception or unhandled rejection is logged with its stack (to
+// stderr and to CASA_RUNNER_LOG), then the process exits 1 for the supervisor.
+installCrashHandlers();
 
 // LOCK 1. Before anything else is even loaded: an Anthropic credential in
 // this process's own environment is a misconfiguration we refuse to run with,

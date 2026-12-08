@@ -59,6 +59,8 @@ $Entry = Join-Path $RunnerDir 'src\main.mjs'
 New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
 $Log = Join-Path $LogDir 'runner.log'
 $script:lines = 0
+# The runner appends fatal errors (uncaught exception, unhandled rejection) straight to this file (src/crash.mjs).
+$env:CASA_RUNNER_LOG = $Log
 
 # A native command's stderr arrives as ErrorRecords under 2>&1: log their text, skip blank lines.
 function Write-Out($item, [string]$prefix = '') {
