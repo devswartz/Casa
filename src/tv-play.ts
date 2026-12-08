@@ -37,7 +37,7 @@
  * The TV's own user still gets the play in its history too: that part cannot
  * be avoided without a second sign-in on the TV, and status says so.
  */
-import { Media, MediaError, type Item, type JfSession } from './movies.js';
+import { Media, MediaError, type Item, type JfSession, type JfStream, type JfMediaSource } from './movies.js';
 
 export interface TvConfig {
   /** e.g. http://192.168.12.112:8765. Empty = Play on TV is off. */
@@ -128,6 +128,42 @@ export function playQueue(item: Pick<Item, 'id' | 'type' | 'season'>, seasonEpis
   if (i < 0) return [item.id];
   const rest = seasonEpisodes.slice(i).filter((e) => e.season === item.season);
   return rest.slice(0, MAX_QUEUE).map((e) => e.id);
+}
+
+export interface StreamPick { mediaSourceId: string; audioIndex: number; subtitleIndex: number }
+
+const isEnglish = (l?: string) => /^en(g|glish)?$/i.test((l ?? '').trim());
+const isCommentary = (s: JfStream) => /commentary|director|actor/i.test(`${s.Title ?? ''} ${s.DisplayTitle ?? ''}`);
+const mainRank = (s: JfStream) => (/truehd|ac-?3|eac3/i.test(s.Codec ?? '') ? 1 : 0);
+
+/**
+ * Choose the audio track and subtitles for Play on TV, so Jellyfin's "first
+ * track with the default flag" (sometimes Russian) is never what plays.
+ * English first, commentary tracks skipped, then the main track (5.1 AC3 /
+ * TrueHD, most channels, default flag as tiebreak, then file order). No
+ * English track: the default (else first) track. Subtitles: none (-1) unless
+ * the audio isn't English and an English subtitle exists. The source played is
+ * the first (Jellyfin's own choice with no MediaSourceId). Null = nothing to pick.
+ */
+export function pickStreams(sources: JfMediaSource[]): StreamPick | null {
+  const src = sources.find((m) => (m.MediaStreams ?? []).some((s) => s.Type === 'Audio'));
+  if (!src) return null;
+  const audio = (src.MediaStreams ?? []).filter((s) => s.Type === 'Audio');
+  const plain = audio.filter((s) => !isCommentary(s));
+  const pool = plain.length ? plain : audio;
+  const eng = pool.filter((s) => isEnglish(s.Language));
+  const best = (xs: JfStream[]) => [...xs].sort((a, b) =>
+    mainRank(b) - mainRank(a) || (b.Channels ?? 0) - (a.Channels ?? 0) || Number(!!b.IsDefault) - Number(!!a.IsDefault) || a.Index - b.Index)[0];
+  const chosen: JfStream = eng.length
+    ? best(eng)!
+    : pool.find((s) => s.Index === src.DefaultAudioStreamIndex) ?? pool.find((s) => s.IsDefault) ?? pool[0]!;
+  let subtitleIndex = -1;
+  if (!isEnglish(chosen.Language)) {
+    const subs = (src.MediaStreams ?? []).filter((s) => s.Type === 'Subtitle' && isEnglish(s.Language));
+    const sub = subs.find((s) => !s.IsForced && !/commentary|sdh|forced/i.test(s.Title ?? '')) ?? subs.find((s) => !s.IsForced) ?? subs[0];
+    if (sub) subtitleIndex = sub.Index;
+  }
+  return { mediaSourceId: src.Id, audioIndex: chosen.Index, subtitleIndex };
 }
 
 /** Where to start, in ticks: the person's own resume point unless they asked for the beginning. */
@@ -308,8 +344,16 @@ export class TvPlay {
         this.observe(session);
         await this.flushWatch().catch((e) => console.warn(`casa: tv resume write failed: ${(e as Error).message}`));
       }
+      // Pick the audio/subtitles ourselves; if they can't be read, play as before (and say so in the log).
+      let pick: StreamPick | null = null;
       try {
-        await this.media.sessionPlay(session.Id, ids, ticks);
+        pick = pickStreams(await this.media.mediaSources(job.user, ids[0]!));
+        if (!pick) console.warn(`casa: tv play ${ids[0]}: no audio streams listed, playing with Jellyfin's default`);
+      } catch (e) {
+        console.warn(`casa: tv play ${ids[0]}: couldn't read the streams (${(e as Error).message}), playing with Jellyfin's default`);
+      }
+      try {
+        await this.media.sessionPlay(session.Id, ids, ticks, pick ?? undefined);
       } catch (e) {
         if (e instanceof MediaError && e.code === 'upstream_error') {
           throw new TvError('play_refused', `Jellyfin wouldn't send it to the TV (${e.reason}).`);

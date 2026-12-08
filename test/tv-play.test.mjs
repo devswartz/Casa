@@ -16,7 +16,7 @@ import assert from 'node:assert/strict';
 import Fastify from 'fastify';
 import { Media, mediaConfigFromEnv } from '../dist/movies.js';
 import { registerMoviesRoutes } from '../dist/movies-routes.js';
-import { TvPlay, tvConfigFromEnv, playQueue, startTicks, findTvSession, TICKS } from '../dist/tv-play.js';
+import { TvPlay, tvConfigFromEnv, playQueue, startTicks, findTvSession, pickStreams, TICKS } from '../dist/tv-play.js';
 
 const DEVON = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 const VIDA = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
@@ -57,7 +57,7 @@ function house(o = {}) {
     others: [{ Id: 'x', DeviceName: 'devon\'s iPhone', SupportsRemoteControl: true }, { Id: 'y', DeviceName: 'tvbox', SupportsRemoteControl: false }],
   };
   const items = {
-    [MOVIE]: { Id: MOVIE, Name: 'Arrival', Type: 'Movie', RunTimeTicks: 6960 * TICKS, UserData: { PlaybackPositionTicks: (o.moviePos ?? 1234) * TICKS } },
+    [MOVIE]: { Id: MOVIE, Name: 'Arrival', Type: 'Movie', RunTimeTicks: 6960 * TICKS, MediaSources: o.sources, UserData: { PlaybackPositionTicks: (o.moviePos ?? 1234) * TICKS } },
     [E(2)]: { Id: E(2), Name: 'Two', Type: 'Episode', SeriesId: SERIES, SeriesName: 'Show', ParentIndexNumber: 1, IndexNumber: 2, RunTimeTicks: 3000 * TICKS, UserData: {} },
     [SERIES]: { Id: SERIES, Name: 'Show', Type: 'Series', UserData: {} },
     [E(3)]: { Id: E(3), Name: 'Three', Type: 'Episode', SeriesId: SERIES, SeriesName: 'Show', ParentIndexNumber: 1, IndexNumber: 3, RunTimeTicks: 3000 * TICKS, UserData: {} },
@@ -582,4 +582,58 @@ test('a new start saves the previous person\'s place before replacing it', async
   assert.equal(w.length, 1);
   assert.match(w[0].url, new RegExp(`/UserItems/${MOVIE}/UserData\\?userId=${VIDA}`));
   assert.equal(w[0].body.PlaybackPositionTicks, 2000 * TICKS);
+});
+
+// ---- audio / subtitle picker ----
+const A = (Index, o = {}) => ({ Index, Type: 'Audio', ...o });
+const S = (Index, o = {}) => ({ Index, Type: 'Subtitle', ...o });
+const src = (streams, o = {}) => [{ Id: 'src1', MediaStreams: [{ Index: 0, Type: 'Video' }, ...streams], ...o }];
+
+test('picker: English beats a default-flagged Russian first track, no subtitles', () => {
+  const p = pickStreams(src([A(1, { Language: 'rus', IsDefault: true, Channels: 6, Codec: 'ac3' }), A(2, { Language: 'eng', Channels: 6, Codec: 'ac3' })]));
+  assert.deepEqual(p, { mediaSourceId: 'src1', audioIndex: 2, subtitleIndex: -1 });
+});
+test('picker: commentary is skipped even when it has more channels', () => {
+  const p = pickStreams(src([
+    A(1, { Language: 'eng', Title: 'Director Commentary', Channels: 6, IsDefault: true }),
+    A(2, { Language: 'eng', Title: 'Stereo', Channels: 2, Codec: 'aac' }),
+  ]));
+  assert.equal(p.audioIndex, 2);
+});
+test('picker: main track = TrueHD/AC3 then channels then default flag', () => {
+  assert.equal(pickStreams(src([A(1, { Language: 'eng', Channels: 8, Codec: 'dts' }), A(2, { Language: 'eng', Channels: 6, Codec: 'ac3' })])).audioIndex, 2);
+  assert.equal(pickStreams(src([A(1, { Language: 'eng', Channels: 2, Codec: 'aac' }), A(2, { Language: 'eng', Channels: 6, Codec: 'dts' })])).audioIndex, 2);
+  assert.equal(pickStreams(src([A(1, { Language: 'eng', Channels: 6, Codec: 'dts' }), A(2, { Language: 'eng', Channels: 6, Codec: 'dts', IsDefault: true })])).audioIndex, 2);
+});
+test('picker: no English falls back to the default track, then the first; English subtitle picked', () => {
+  const p = pickStreams(src([A(1, { Language: 'fra' }), A(2, { Language: 'jpn', IsDefault: true }), S(3, { Language: 'eng', IsForced: true }), S(4, { Language: 'eng' }), S(5, { Language: 'fra' })]));
+  assert.deepEqual(p, { mediaSourceId: 'src1', audioIndex: 2, subtitleIndex: 4 });
+  assert.equal(pickStreams(src([A(1, { Language: 'fra' }), A(2, { Language: 'jpn' })])).audioIndex, 1);
+  assert.equal(pickStreams(src([A(1, { Language: 'fra' })])).subtitleIndex, -1);
+});
+test('picker: nothing readable gives null; the source with audio is used', () => {
+  assert.equal(pickStreams([]), null);
+  assert.equal(pickStreams(src([])), null);
+  const two = [{ Id: 'a', MediaStreams: [] }, { Id: 'b', MediaStreams: [A(3, { Language: 'eng' })] }];
+  assert.equal(pickStreams(two).mediaSourceId, 'b');
+});
+
+test('PlayNow carries the picked audio track and no subtitles', async () => {
+  const sources = [{ Id: 'ms1', MediaStreams: [{ Index: 1, Type: 'Audio', Language: 'rus', IsDefault: true }, { Index: 2, Type: 'Audio', Language: 'eng' }] }];
+  const { tv, calls } = house({ sources });
+  const { job } = tv.start('devon', MOVIE);
+  await settle(tv);
+  assert.equal(job.state, 'done', job.message);
+  const q = new URL(playCall(calls).url).searchParams;
+  assert.equal(q.get('audioStreamIndex'), '2');
+  assert.equal(q.get('subtitleStreamIndex'), '-1');
+  assert.equal(q.get('mediaSourceId'), 'ms1');
+});
+
+test('unreadable streams: still plays, without track parameters', async () => {
+  const { tv, calls } = house();
+  const { job } = tv.start('devon', MOVIE);
+  await settle(tv);
+  assert.equal(job.state, 'done', job.message);
+  assert.equal(new URL(playCall(calls).url).searchParams.get('audioStreamIndex'), null);
 });

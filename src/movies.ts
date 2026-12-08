@@ -960,10 +960,19 @@ export class Media {
     return (await this.jf<JfSession[]>(null, '/Sessions')) ?? [];
   }
 
+  /** The item's media sources with their streams (for choosing audio/subtitles before PlayNow). */
+  async mediaSources(user: string, id: string): Promise<JfMediaSource[]> {
+    const i = await this.jf<JfItem>(user, `/Items/${encodeURIComponent(id)}?userId=${this.uid(user)}&fields=MediaSources,MediaStreams`);
+    return i.MediaSources ?? [];
+  }
+
   /** PlayNow on a remote session; extra ids are queued after the first. */
-  async sessionPlay(sessionId: string, itemIds: string[], startTicks: number): Promise<void> {
+  async sessionPlay(sessionId: string, itemIds: string[], startTicks: number, streams?: { mediaSourceId?: string; audioIndex?: number; subtitleIndex?: number }): Promise<void> {
     const q = new URLSearchParams({ playCommand: 'PlayNow', itemIds: itemIds.join(',') });
     if (startTicks > 0) q.set('startPositionTicks', String(Math.round(startTicks)));
+    if (streams?.mediaSourceId) q.set('mediaSourceId', streams.mediaSourceId);
+    if (streams?.audioIndex !== undefined) q.set('audioStreamIndex', String(streams.audioIndex));
+    if (streams?.subtitleIndex !== undefined) q.set('subtitleStreamIndex', String(streams.subtitleIndex));
     await this.jf(null, `/Sessions/${encodeURIComponent(sessionId)}/Playing?${q}`, { method: 'POST' }, false);
   }
 

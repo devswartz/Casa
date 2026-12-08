@@ -227,7 +227,15 @@ has a reason a person can act on.
    If the job fails after casa turned the TV on, the TV is left on and the
    reason ends with "The TV is on."
 5. `POST /Sessions/{id}/Playing?playCommand=PlayNow&itemIds=<ids>&startPositionTicks=<ticks>`
-   (server credential).
+   (server credential). Before this, casa reads the item's MediaSources and
+   picks the audio track itself (`pickStreams` in `src/tv-play.ts`): English
+   first, commentary tracks skipped, then the main track (TrueHD/AC3, most
+   channels, default flag as tiebreak); no English track falls back to the
+   default/first one. It adds `mediaSourceId`, `audioStreamIndex` and
+   `subtitleStreamIndex` (`-1` = none, unless the audio isn't English and an
+   English subtitle exists). Only the first item of a queued season gets the
+   pick; later episodes use Jellyfin's defaults. If the streams can't be read,
+   it plays without these parameters and logs a warning.
 
 **Per person: what is and is not kept separate.** The TV plays under the
 Jellyfin account signed in **on the TV** (today `devswartz`). Jellyfin cannot
