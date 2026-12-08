@@ -291,7 +291,11 @@ export function windowsOf(rows: SnapRow[], now = Date.now(), s: Pick<UsageSettin
     const o = k === 'five_hour' ? 'seven_day' : 'five_hour';
     const last = rows.reduce<SnapRow | null>((m, x) => (x[`${k}_util`] != null && (!m || x.ts >= m.ts) ? x : m), null);
     const gone = !last ? -Infinity : last[`${k}_resets`] != null ? last[`${k}_resets`]! * 1000 : Infinity;
-    if (rows.some((x) => x[`${k}_util`] == null && x[`${o}_util`] != null && x.ts > gone)) {
+    // Also absent when its last reading is long superseded by weekly-only readings even though that reading's
+    // own window has not reset yet (the Ultra switch happens mid-window: the stale 5h 0% would show for up to 5 h).
+    const after = last ? rows.filter((x) => x[`${k}_util`] == null && x[`${o}_util`] != null && x.ts > last.ts) : [];
+    const superseded = after.length >= 2 && Math.max(...after.map((x) => x.ts)) - last!.ts >= 30 * 60_000;
+    if (superseded || rows.some((x) => x[`${k}_util`] == null && x[`${o}_util`] != null && x.ts > gone)) {
       return { util: null, as_of: null, resets: null, per_hour: null, eta: null, limited_by: null, error: null, forecast: null, absent: true };
     }
     const w = burnRate(rows.filter((x) => x[`${k}_util`] != null).map((x) => ({ ts: x.ts, util: x[`${k}_util`]!, resets: x[`${k}_resets`] })), now);

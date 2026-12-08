@@ -165,6 +165,10 @@ test('NO 5-HOUR WINDOW (personal on Ultra since 2026-12-07): absent, not stale, 
   const m = accountsView([CT105], (n) => (n === 'personal' ? mixed : []), NOW).find((a) => a.name === 'personal');
   assert.equal(m.limits.five_hour.util, 0.4);
   assert.ok(!m.limits.five_hour.absent);
+  // Switched to Ultra MID-window: the last 5h reading (0%) has a reset still in the future, but two weekly-only
+  // readings an hour+ later supersede it. Absent now, not 5 h from now.
+  const mid = [{ ...snap(NOW - 2 * 3_600_000, 0, 'ct105', 0), five_hour_resets: Math.round(NOW / 1000) + 9000 }, ultra(NOW - 40 * 60_000, 0.2), ultra(NOW - 60_000, 0.21)];
+  assert.equal(accountsView([CT105], (n) => (n === 'personal' ? mid : []), NOW).find((a) => a.name === 'personal').limits.five_hour.absent, true);
   // An account that has 5-hour readings keeps them.
   const w = accountsView([CT105], (n) => (n === 'work' ? [snap(NOW - 60_000, 0.3)] : []), NOW).find((a) => a.name === 'work');
   assert.equal(w.limits.five_hour.util, 0.1);
