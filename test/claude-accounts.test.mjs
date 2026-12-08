@@ -156,7 +156,9 @@ test('usage frames are kept per ACCOUNT; one for an account the runner is not co
   r.send({ type: 'accounts', ...summary(), routing: { level: 'medium', accounts: [{ name: 'work', pace: 2.204, word: 'ahead', busy: 2 }, { name: 'personal', pace: 0.4, word: 'behind', busy: 0 }, { name: 'stranger', pace: 1, word: 'on pace' }, { name: 'work', pace: 1, word: 'fast' }] } });
   await until(() => h.hub.runnerList()[0].routing?.level === 'medium');
   assert.deepEqual(h.hub.runnerList()[0].routing.accounts, [{ name: 'work', pace: 2.2, word: 'ahead', busy: 2 }, { name: 'personal', pace: 0.4, word: 'behind', busy: 0 }]);
-  assert.deepEqual(h.hub.overview().accounts.find((a) => a.name === 'work').pace, { word: 'ahead', pace: 2.2 });
+  // The pace on the overview comes from the displayed 7-day reading, never the runner's snapshot (2.2). These
+  // readings' resets (R_WORK, 2026-12-02) have passed, so there is no pace at all rather than a stale one.
+  assert.equal(h.hub.overview().accounts.find((a) => a.name === 'work').pace, null);
   r.ws.close(); h.close();
 });
 

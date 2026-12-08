@@ -36,11 +36,27 @@ export const FIXES = {
 /** A snapshot older than this is shown greyed, with its age. */
 export const STALE_MS = 15 * 60_000;
 
-/** "Fri 4:00 AM"; today's times drop the weekday. */
+/** Whole calendar days from `now`'s date to `ms`'s date, in the viewer's time zone. */
+const calDays = (ms, now) => {
+  const a = new Date(ms), b = new Date(now);
+  return Math.round((Date.UTC(a.getFullYear(), a.getMonth(), a.getDate()) - Date.UTC(b.getFullYear(), b.getMonth(), b.getDate())) / 86_400_000);
+};
+/**
+ * A day and a time, never a bare time for the future: "Today 4:00 AM", "Tomorrow 4:00 AM",
+ * "Fri 4:00 AM" (within the week), "Fri Dec 18 4:00 AM" (further out). A PAST instant keeps the
+ * short form: today's drop the day, older ones carry the weekday.
+ */
 export const dayTime = (ms, now = Date.now()) => {
   const d = new Date(ms);
   const t = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
-  return d.toDateString() === new Date(now).toDateString() ? t : `${d.toLocaleDateString([], { weekday: 'short' })} ${t}`;
+  const n = calDays(ms, now);
+  if (ms > now) {
+    if (n <= 0) return `Today ${t}`;
+    if (n === 1) return `Tomorrow ${t}`;
+    if (n < 7) return `${d.toLocaleDateString([], { weekday: 'short' })} ${t}`;
+    return `${d.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' })} ${t}`;
+  }
+  return n === 0 ? t : `${d.toLocaleDateString([], { weekday: 'short' })} ${t}`;
 };
 /** "1 day 14 h", "3 h 20 min", "40 min". */
 export const span = (ms) => {
@@ -125,7 +141,7 @@ function windowHtml(label, w, now) {
   if (w.error) proj = `<s class="uerr">${esc(w.error)}</s>${words ? `<s>${esc(words)}</s>` : ''}`;
   else proj = `<s>${words ? `${w.forecast?.judged && w.forecast.early > 0 ? `<em>${esc(words)}</em>` : esc(words)} · ` : ''}${pct(w.per_hour, 1)}/h lately</s>`;
   return `<div class="uwin ${tone}"><span>${label}</span><b>${pct(u)}</b><i class="ubar"><i style="width:${Math.min(100, u * 100).toFixed(1)}%"></i></i>
-    <s>as of ${when(w.as_of, now)}${w.resets ? ` · resets ${when(w.resets * 1000, now)}` : ''}</s>${proj}</div>`;
+    <s>as of ${when(w.as_of, now)}${w.resets ? ` · resets ${esc(dayTime(w.resets * 1000, now))}` : ''}</s>${proj}</div>`;
 }
 
 export function accountCardHtml(a, now = Date.now()) {

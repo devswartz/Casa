@@ -51,6 +51,15 @@ export function routingOf(x: any, names: readonly string[]): Routing | null {
   return { level, accounts };
 }
 
+const WEEK_MS = 7 * 86_400_000;
+/** Same arithmetic and words as runner/src/accounts.mjs paceOf/paceWord (floor 1/28 of a week, "on pace" within 0.15 of 1). */
+export function paceOfWeek(w: { util: number | null; resets: number | null } | null | undefined, now: number): { word: PaceWord; pace: number } | null {
+  if (!w || w.util == null || w.resets == null || !Number.isFinite(w.util) || w.resets * 1000 <= now) return null;
+  const elapsed = Math.min(1, Math.max(0, 1 - (w.resets * 1000 - now) / WEEK_MS));
+  const pace = Math.round((w.util / Math.max(elapsed, 1 / 28)) * 100) / 100;
+  return { pace, word: pace > 1.15 ? 'ahead' : pace < 0.85 ? 'behind' : 'on pace' };
+}
+
 const toRow = (u: Reading, runner: string): SnapWithRunner => ({
   ts: u.at, runner,
   five_hour_util: u.windows?.five_hour?.utilization ?? null, five_hour_resets: u.windows?.five_hour?.resetsAt ?? null,
@@ -94,11 +103,13 @@ export function accountsView(runners: RunnerLike[], snaps: (account: string) => 
       if (m.fault) problems.push(`${m.machine}: ${m.fault.code}: ${m.fault.detail}`);
       if (m.runner_fault) problems.push(`${m.machine}: ${m.runner_fault.code}: ${m.runner_fault.detail}`);
     }
-    // Its pace for its own week, as an ONLINE runner's router sees it now (any one: they read the same account).
-    const seen = runners.filter((r) => r.online).map((r) => r.routing?.accounts.find((a) => a.name === name)).find(Boolean);
+    // Its pace for its own week, from the SAME 7-day reading the card shows (not a runner's routing
+    // snapshot: that is computed from the runner's own, possibly older, reading, so ct105 and the Work PC
+    // sent Personal x0.08 and x0.15 for one 13% reading that is really x0.22).
+    const pace = paceOfWeek(limits.seven_day, now);
     return {
       name, limits, as_of,
-      pace: seen ? { word: seen.word, pace: seen.pace } : null,
+      pace,
       from: newest ? (using.find((r) => r.id === newest.runner)?.machine ?? newest.runner ?? null) : null,
       stale: as_of == null || now - as_of > ACCOUNT_STALE_MS,
       online: machines.some((m) => m.online),

@@ -11,7 +11,7 @@
  */
 import { svg } from './icons.js?v=64';
 import { esc } from './parts.js?v=64';
-import { accountUsageCardsHtml, machinesDotsHtml } from './usage-view.js?v=64';
+import { accountUsageCardsHtml, machinesDotsHtml, dayTime } from './usage-view.js?v=64';
 import { activityLine, idleCrewLine, staleCrewLine, projectRowHtml, resumeBannerHtml, resumeClock, teamEventHtml, teamToolLine, teamsOf } from './team-view.js?v=64';
 import { agoShort, needsHtml } from './needs-view.js?v=64';
 import { terminalsModel } from './terminals-view.js?v=64';
@@ -328,12 +328,12 @@ export function autoResumeLine(e) {
 }
 
 /** The one subscription warning, from the latest limit event: for the header, not the transcript. */
-export function limitNote(events) {
+export function limitNote(events, now = Date.now()) {
   let e = null;
   for (const x of events || []) if (x.e.k === 'limit') e = x.e;
   const i = e?.info || {};
   if (!e || (i.status === 'allowed' && !(i.utilization >= 0.75))) return '';
-  return `<div class="cline ${i.status === 'rejected' ? 'bad' : 'warn'}">Subscription limit${i.type ? ` (${esc(String(i.type).replace(/_/g, ' '))})` : ''}: ${esc(i.status)}${i.utilization != null ? ` · ${Math.round(i.utilization * 100)}% used` : ''}${i.resetsAt ? ` · resets ${new Date(i.resetsAt * 1000).toLocaleString([], { weekday: 'short', hour: 'numeric', minute: '2-digit' })}` : ''}</div>`;
+  return `<div class="cline ${i.status === 'rejected' ? 'bad' : 'warn'}">Subscription limit${i.type ? ` (${esc(String(i.type).replace(/_/g, ' '))})` : ''}: ${esc(i.status)}${i.utilization != null ? ` · ${Math.round(i.utilization * 100)}% used` : ''}${i.resetsAt ? ` · resets ${esc(dayTime(i.resetsAt * 1000, now))}` : ''}</div>`;
 }
 
 // Everything between a person's message and the reply is folded into one muted

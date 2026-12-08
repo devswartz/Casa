@@ -5,7 +5,7 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { STALE_MS, chipUsageHtml, curveSvg, forecastWords, heatHtml, meterHtml, popoverUsageRows, runsOutLine, settingsHtml, span, usageHtml, windowView } from '../web/assets/usage-view.js';
+import { dayTime, accountCardHtml, STALE_MS, chipUsageHtml, curveSvg, forecastWords, heatHtml, meterHtml, popoverUsageRows, runsOutLine, settingsHtml, span, usageHtml, windowView } from '../web/assets/usage-view.js';
 
 const S = { cap: 150000, nudge_ctx: 200000, nudge_active_min: 15, resume_idle_min: 60, resume_ctx: 100000 };
 const NOW = 1_800_000_000_000;
@@ -254,3 +254,21 @@ import { paceFactor, accountUsageCardsHtml } from '../web/assets/usage-view.js';
     assert.match(sideUsageHtml({ accounts: [{ ...ultra, limits: { five_hour: null, seven_day: seven } }] }, NOW), /<span>5h<\/span><u style="--p:0%"><\/u><b>—<\/b>/);
   });
 }
+
+// ---- every reset label names its day ----
+test('reset labels: a future instant always carries Today / Tomorrow / weekday; past "as of" keeps the short form', () => {
+  const base = new Date(2026, 11, 8, 15, 30).getTime();            // local Tue 15:30
+  const at = (days, h, m = 0) => new Date(2026, 11, 8 + days, h, m).getTime();
+  assert.match(dayTime(at(0, 18), base), /^Today 6:00\sPM$/);
+  assert.match(dayTime(at(1, 4), base), /^Tomorrow 4:00\sAM$/);
+  assert.match(dayTime(at(3, 4), base), /^Fri 4:00\sAM$/);
+  assert.match(dayTime(at(10, 4), base), /^\w{3},? \w{3} \d+,? 4:00\sAM$|^\w{3} \w{3} \d+ 4:00\sAM$/);
+  assert.match(dayTime(at(0, 9), base), /^9:00\sAM$/, 'past, today: just the time');
+  assert.match(dayTime(at(-1, 9), base), /^Mon 9:00\sAM$/, 'past, other day: weekday');
+  const w = (resets) => ({ util: 0.5, as_of: base - 60_000, resets: resets / 1000, forecast: { tone: 'neutral', judged: false, why: 'x' } });
+  assert.match(popoverUsageRows({ seven_day: w(at(1, 4)) }, base).find((r) => r[0] === '7-day')[1], /resets Tomorrow 4:00/);
+  assert.match(popoverUsageRows({ seven_day: w(at(0, 20)) }, base).find((r) => r[0] === '7-day')[1], /resets Today 8:00/);
+  const card = accountCardHtml({ account: 'personal', machines: [], online: true, five_hour: null, seven_day: { ...w(at(1, 4)), per_hour: 0.01 } }, base);
+  assert.match(card, /resets Tomorrow 4:00/, 'the Usage page card too (it used to print the bare time up to a week away)');
+  assert.doesNotMatch(card, /resets 4:00/);
+});

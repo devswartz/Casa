@@ -9,7 +9,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { accountsView, routingOf, ACCOUNT_STALE_MS } from '../dist/account-view.js';
+import { paceOfWeek, accountsView, routingOf, ACCOUNT_STALE_MS } from '../dist/account-view.js';
 import { ClaudeHub, ClaudeStore, parseRunners, secretHash } from '../dist/claude.js';
 import { accountUsageLine, listHtml } from '../web/assets/claude-view.js';
 
@@ -128,13 +128,16 @@ test('page: a session\'s usage line is its OWN account\'s, by name', () => {
   assert.equal(accountUsageLine({ runner: 'ct105', account: 'personal' }, { ...o, accounts: [] }, NOW), '');
 });
 
-test('routing (balanced router): pace words per account from an ONLINE runner; none from an older or offline one', () => {
+test('pace factor comes from the SAME 7-day reading the card shows, not a runner routing snapshot', () => {
+  // R7 is 3 days away: 4/7 of the week is gone. A runner's own (older) routing says x0.4 / x2.2; the card's reading says otherwise.
   const routing = { level: 'light', accounts: [{ name: 'work', pace: 2.2, word: 'ahead', busy: 1 }, { name: 'personal', pace: 0.4, word: 'behind', busy: 0 }] };
-  const v = accountsView([{ ...CT105, routing }, WORKPC], () => [], NOW);
-  assert.deepEqual(v.find((a) => a.name === 'work').pace, { word: 'ahead', pace: 2.2 });
-  assert.deepEqual(v.find((a) => a.name === 'personal').pace, { word: 'behind', pace: 0.4 });
-  assert.ok(accountsView([CT105, WORKPC], () => [], NOW).every((a) => a.pace === null), 'an older runner: nothing shown');
-  assert.ok(accountsView([{ ...CT105, online: false, routing }], () => [], NOW).every((a) => a.pace === null), 'offline: never a stale pace');
+  const rows = { work: [snap(NOW - 60_000, 0.8)], personal: [snap(NOW - 60_000, 0.13)] };
+  const v = accountsView([{ ...CT105, routing }, WORKPC], (n) => rows[n] ?? [], NOW);
+  assert.deepEqual(v.find((a) => a.name === 'work').pace, { word: 'ahead', pace: 1.4 });          // 0.8 / (4/7)
+  assert.deepEqual(v.find((a) => a.name === 'personal').pace, { word: 'behind', pace: 0.23 });   // 0.13 / (4/7)
+  assert.equal(accountsView([CT105], () => [], NOW).find((a) => a.name === 'work').pace, null, 'no reading: no pace');
+  assert.equal(paceOfWeek({ util: 0.5, resets: NOW / 1000 - 1 }, NOW), null, 'a passed reset: no pace');
+  assert.equal(paceOfWeek({ util: 0.5, resets: (NOW + 3.5 * 86_400_000) / 1000 }, NOW).word, 'on pace');
   assert.equal(routingOf(null, ['work']), null);
   assert.equal(routingOf({ level: 'heavy' }, ['work']), null);
   assert.deepEqual(routingOf({ level: 'loud', accounts: [{ name: 'work', pace: 'x', word: 'ahead' }] }, ['work']), { level: null, accounts: [] });
