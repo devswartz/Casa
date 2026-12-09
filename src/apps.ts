@@ -331,6 +331,8 @@ export interface NotiveloView {
 const PUBLIC_PROD = 'probe_success{probe="public",instance!~".*staging.*"}';
 /** CT115 as the Proxmox exporter names it. */
 const GUEST = 'lxc/115';
+/** node_exporter instance label of that guest */
+const NODE = 'ct115-noteapp';
 const WINDOWS: [string, number][] = [['24 hours', 86400], ['7 days', 7 * 86400], ['30 days', 30 * 86400]];
 
 /**
@@ -786,6 +788,10 @@ export interface CapacityInput {
   cpuPeak: Got<Sample[]>;
   /** max_over_time(pve_memory_usage_bytes{id=GUEST}[24h]) */
   memPeak: Got<Sample[]>;
+  /** node_memory_MemAvailable_bytes{instance=NODE}: memory free without swapping, cache excluded */
+  avail?: Got<Sample[]>;
+  /** max_over_time((MemTotal - MemAvailable){instance=NODE}[24h:5m]): peak real use */
+  realPeak?: Got<Sample[]>;
 }
 
 function gib(v: number): string {
@@ -814,7 +820,13 @@ export function buildCapacity(i: CapacityInput): CapacityBlock {
   const memPeak = first(i.memPeak);
   const disk = m.get('pve_disk_usage_bytes')!;
   const diskSize = m.get('pve_disk_size_bytes')!;
-  const memPct = memSize ? (mem / memSize) * 100 : 0;
+  // pve's figure is the cgroup's memory.current, page cache included. When the node
+  // exporter answers, real use is size - MemAvailable and the cache is shown apart.
+  const avail = i.avail instanceof Error || i.avail == null ? null : first(i.avail);
+  const real = avail != null && memSize ? Math.min(memSize, Math.max(0, memSize - avail)) : null;
+  const realPeak = i.realPeak instanceof Error || i.realPeak == null ? null : first(i.realPeak);
+  const memShown = real ?? mem;
+  const memPct = memSize ? (memShown / memSize) * 100 : 0;
   const diskPct = diskSize ? (disk / diskSize) * 100 : 0;
   return {
     meters: [
@@ -825,9 +837,15 @@ export function buildCapacity(i: CapacityInput): CapacityBlock {
         state: level(cpu, 70, 90),
       },
       {
-        label: 'Memory', pct: memPct, value: `${gib(mem)}`,
-        sub: `of ${gib(memSize)} · ${gib(memSize - mem)} free`
-          + (memPeak != null ? ` · peak ${gib(memPeak)}` : ''),
+        label: 'Memory', pct: memPct, value: `${gib(memShown)}`,
+        sub: real != null
+          ? `in use, of ${gib(memSize)} · ${gib(memSize - real)} available`
+            + (realPeak != null ? ` · peak ${gib(realPeak)}` : '')
+          : `incl. cache, of ${gib(memSize)} · ${gib(memSize - mem)} free`
+            + (memPeak != null ? ` · peak ${gib(memPeak)}` : ''),
+        hint: real != null
+          ? `Server cache included: ${gib(mem)} of ${gib(memSize)}. The cache is reclaimable, so it does not count towards the state.`
+          : 'Includes reclaimable page cache; the exact figure was not available, so this over-states real use.',
         state: level(memPct, 80, 90),
       },
       {
@@ -964,7 +982,7 @@ async function notiveloDetail(): Promise<AppDetail> {
   const [
     [active, total, created, lastActive, events7d, prodCollectors, history, lastSeen, seenHistory, collectorErrors, connected],
     [probe, localHealth, local24, r24, r7, r30, fine, localFine],
-    [guest, cpuPeak, memPeak],
+    [guest, cpuPeak, memPeak, avail, realPeak],
     [health, users, verified, sessions, pages, notebooks, trashed, tasks, comments,
       workspaces, teams, versions, dbBytes, filesBytes, filesTotal, backupBytes, backupAge,
       backupCount, latency, sockets, uptimeSec, build, collectors, containers, statuses],
@@ -998,6 +1016,8 @@ async function notiveloDetail(): Promise<AppDetail> {
         + `|pve_memory_usage_bytes|pve_memory_size_bytes|pve_disk_usage_bytes|pve_disk_size_bytes"}`),
       q(`max_over_time(pve_cpu_usage_ratio{id="${GUEST}"}[24h])`),
       q(`max_over_time(pve_memory_usage_bytes{id="${GUEST}"}[24h])`),
+      q(`node_memory_MemAvailable_bytes{instance="${NODE}"}`),
+      q(`max_over_time((node_memory_MemTotal_bytes{instance="${NODE}"} - node_memory_MemAvailable_bytes{instance="${NODE}"})[24h:5m])`),
     ] as const),
     Promise.all([
       'notivelo_health_ok', 'notivelo_users_total', 'notivelo_users_verified_total',
@@ -1025,7 +1045,7 @@ async function notiveloDetail(): Promise<AppDetail> {
   const uptimeB = buildUptime({
     now, tz, probe, local: localHealth, local24, ratios: [r24, r7, r30], fine, localFine,
   });
-  const capacityB = buildCapacity({ now: guest, cpuPeak, memPeak });
+  const capacityB = buildCapacity({ now: guest, cpuPeak, memPeak, avail, realPeak });
 
   const H = index(health!);
   const U = index(users!);

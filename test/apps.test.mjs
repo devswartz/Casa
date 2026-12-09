@@ -231,6 +231,26 @@ test('capacity: meters, headroom and thresholds', () => {
   assert.equal(c.meters[0].state, 'ok');
 });
 
+test('capacity: memory shows real use, cache is labelled and never drives the state', () => {
+  const G = 1024 ** 3;
+  // pve says 5.5 of 6 GiB (cache), node exporter says 5.6 GiB still available
+  const now = guest({ pve_memory_usage_bytes: 5.5 * G, pve_memory_size_bytes: 6 * G });
+  const c = buildCapacity({ now, cpuPeak: [], memPeak: [s({}, 5.8 * G)],
+    avail: [s({}, 5.6 * G)], realPeak: [s({}, 0.9 * G)] });
+  const m = c.meters[1];
+  assert.equal(m.value, '410 MiB');
+  assert.match(m.sub, /in use, of 6.0 GiB · 5.6 GiB available · peak 922 MiB/);
+  assert.match(m.hint, /Server cache included: 5.5 GiB of 6.0 GiB/);
+  assert.equal(m.state, 'ok');
+  // no node exporter: honest fallback, labelled
+  const f = buildCapacity({ now, cpuPeak: [], memPeak: [], avail: [] }).meters[1];
+  assert.equal(f.value, '5.5 GiB');
+  assert.match(f.sub, /incl\. cache/);
+  assert.equal(f.state, 'bad');
+  const e = buildCapacity({ now, cpuPeak: [], memPeak: [], avail: new Error('x') }).meters[1];
+  assert.match(e.sub, /incl\. cache/);
+});
+
 test('capacity: a missing gauge is an error, not an empty bar', () => {
   const c = buildCapacity({ now: guest({ pve_disk_usage_bytes: null }), cpuPeak: [], memPeak: [] });
   assert.match(c.error, /pve_disk_usage_bytes/);
