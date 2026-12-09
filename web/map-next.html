@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>Map (next) · casa</title>
+<!-- Prototype of the vector Map tab: docs/map-next.md. Not linked from the app. -->
+<link rel="stylesheet" href="/assets/vendor/maplibre-gl.css?v=1">
+<link rel="preload" as="script" href="/assets/vendor/maplibre-gl.js?v=1">
+<style>
+  html, body { margin: 0; height: 100%; background: #f4f3ef; overscroll-behavior: none; }
+  @media (prefers-color-scheme: dark) { html, body { background: #1f2124; } }
+  #map { position: fixed; inset: 0; }
+  .mn-bar { position: fixed; z-index: 2; right: max(10px, env(safe-area-inset-right)); top: max(10px, env(safe-area-inset-top));
+    display: flex; flex-direction: column; gap: 8px; font: 600 14px/1 -apple-system, system-ui, sans-serif; }
+  .mn-bar button { border: 0; border-radius: 12px; padding: 10px 12px; background: rgba(255,255,255,.92); color: #222;
+    box-shadow: 0 1px 4px rgba(0,0,0,.25); -webkit-tap-highlight-color: transparent; }
+  .mn-bar button[aria-pressed="true"] { background: #2f6fde; color: #fff; }
+  @media (prefers-color-scheme: dark) { .mn-bar button { background: rgba(40,42,46,.92); color: #eee; } }
+  .mn-note { position: fixed; z-index: 2; left: 10px; right: 10px; bottom: max(28px, env(safe-area-inset-bottom)); display: none;
+    padding: 10px 12px; border-radius: 12px; background: #fff3cd; color: #5c4400; font: 14px/1.3 -apple-system, system-ui, sans-serif; }
+  .mn-note.on { display: block; }
+  .mn-pin { width: 40px; height: 40px; border-radius: 50%; border: 3px solid #fff; box-shadow: 0 1px 5px rgba(0,0,0,.35);
+    display: grid; place-items: center; font: 700 16px/1 -apple-system, system-ui, sans-serif; color: #fff; }
+  .mn-pin.pet { width: 34px; height: 34px; font-size: 18px; }
+</style>
+</head>
+<body>
+<div id="map" role="application" aria-label="Map"></div>
+<div class="mn-bar">
+  <button id="mn-sat" aria-pressed="false">Satellite</button>
+  <button id="mn-miley" hidden>Find Miley</button>
+</div>
+<div class="mn-note" id="mn-note" role="status"></div>
+<script src="/assets/vendor/maplibre-gl.js?v=1"></script>
+<script type="module" src="/assets/map-next.js?v=1"></script>
+</body>
+</html>

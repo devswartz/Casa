@@ -26,6 +26,9 @@ import {
 import { historyDay } from './history.js';
 import { DEVICE_SCOPE, type DeviceCreds } from './devicecreds.js';
 import { getTile, notModified, parseTile, tileCacheStatus, tileHeaders, type TileLayer } from './tiles.js';
+import { assetPath, fileExists, getVectorTile, vectorMeta } from './vectiles.js';
+import { readFile } from 'node:fs/promises';
+import { gunzipSync } from 'node:zlib';
 import { iconFor } from './icons.js';
 import { onLan } from './net.js';
 import * as agentLogin from './agentlogin.js';
@@ -2268,6 +2271,54 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
   app.get<{ Params: { z: string; x: string; y: string } }>('/api/v1/tiles/sat/:z/:x/:y', serveTile('sat'));
   // Street names over the satellite picture, requested only when zoomed right in.
   app.get<{ Params: { z: string; x: string; y: string } }>('/api/v1/tiles/lbl/:z/:x/:y', serveTile('lbl'));
+
+  /*
+   * Vector tiles from local PMTiles archives: the map-next prototype
+   * (src/vectiles.ts, docs/map-next.md). Same gate as the raster tiles.
+   * Nothing is fetched from anywhere: a tile no archive holds is 204
+   * (MapLibre draws it empty) and the client falls back to raster there.
+   */
+  app.get('/api/v1/tiles/vec/meta', async (req, reply) => {
+    const p = gate(req, reply, 'people');
+    if (!p) return;
+    return vectorMeta();
+  });
+  app.get<{ Params: { z: string; x: string; y: string } }>('/api/v1/tiles/vec/:z/:x/:y', async (req, reply) => {
+    const p = gate(req, reply, 'people');
+    if (!p) return;
+    const t = parseTile(req.params.z, req.params.x, req.params.y.replace(/\.(mvt|pbf)$/, ''));
+    if (!t) return notFound(reply);
+    let tile;
+    try { tile = await getVectorTile(t); } catch (e) {
+      // A damaged archive is a fault to see, not an empty map.
+      return reply.code(500).send({ error: 'vector_archive_failed', reason: (e as Error).message });
+    }
+    const cache = 'private, max-age=604800';
+    if (!tile) return reply.code(204).header('cache-control', cache).send();
+    if (notModified(req.headers['if-none-match'], tile.etag)) return reply.code(304).header('etag', tile.etag).header('cache-control', cache).send();
+    reply.header('content-type', 'application/vnd.mapbox-vector-tile').header('cache-control', cache).header('etag', tile.etag).header('x-tile-source', tile.archive);
+    if (tile.gzip) {
+      // Stored gzipped; every browser accepts that. Anything that does not gets it unpacked.
+      if (/\bgzip\b/.test(String(req.headers['accept-encoding'] ?? ''))) return reply.header('content-encoding', 'gzip').header('vary', 'accept-encoding').send(tile.body);
+      return reply.header('vary', 'accept-encoding').send(gunzipSync(tile.body));
+    }
+    return reply.send(tile.body);
+  });
+  const serveMapAsset = (path: string | null, type: string) => async (reply: FastifyReply) => {
+    if (!path || !(await fileExists(path))) return notFound(reply);
+    return reply.code(200).header('content-type', type).header('cache-control', 'private, max-age=604800').send(await readFile(path));
+  };
+  app.get<{ Params: { stack: string; range: string } }>('/api/v1/tiles/vec/glyphs/:stack/:range', async (req, reply) => {
+    const p = gate(req, reply, 'people');
+    if (!p) return;
+    return serveMapAsset(assetPath('glyphs', req.params.stack, req.params.range.replace(/\.pbf$/, '')), 'application/x-protobuf')(reply);
+  });
+  app.get<{ Params: { name: string } }>('/api/v1/tiles/vec/sprite/:name', async (req, reply) => {
+    const p = gate(req, reply, 'people');
+    if (!p) return;
+    const n = req.params.name;
+    return serveMapAsset(assetPath('sprite', n), n.endsWith('.png') ? 'image/png' : 'application/json')(reply);
+  });
 }
 
 function pick(attrs: Record<string, unknown> | undefined, keys: string[]): Record<string, unknown> {

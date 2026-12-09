@@ -135,6 +135,8 @@ incremental wins above, and the rest is staged:
 
 **Stage 0 — app shell (biggest load win, app-wide). Shipped; see §5a.**
 
+**Update 2026-12-09: option E was prototyped and measured; see `docs/map-next.md`** (recommendation, sizes, port plan).
+
 **Stage 1 — vector tiles behind a toggle (F, then E).** Keep Leaflet. Add a
 `vec` base in `map-tiles.js` rendered by protomaps-leaflet from a PMTiles
 archive served by casa (`/api/v1/tiles/vec/{z}/{x}/{y}.mvt`, a byte-range
