@@ -588,8 +588,8 @@ body[data-view="apps"]{--ground:248 72%}
 .nsbar{display:flex;gap:2px;height:10px;border-radius:5px;overflow:hidden}
 .nsbar i{flex-basis:0;min-width:3px}
 .nsbar .db,.nsdot.db{background:hsl(var(--a) 62%)}
-.nsbar .uploads,.nsdot.uploads{background:hsl(var(--a) 48% / .62)}
-.nsbar .backups,.nsdot.backups{background:hsl(var(--a) 30% / .5)}
+.nsbar .uploads,.nsdot.uploads{background:hsl(var(--a) 55% / .72)}
+.nsbar .backups,.nsdot.backups{background:hsl(var(--a) 40% / .55)}
 .nsparts{list-style:none;margin:6px 0 0;padding:0}
 .nspart{display:grid;grid-template-columns:10px minmax(0, 1fr) auto;gap:10px;align-items:start;padding:9px 0}
 .nspart + .nspart{box-shadow:inset 0 .75px 0 rgba(255,255,255,.055)}

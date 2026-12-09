@@ -100,8 +100,8 @@ function notesHtml(n) {
 function personNotes(p) {
   const tasks = p.tasks == null ? '' : ` · ${plural(p.tasks, 'open task')}`;
   const bar = p.notes == null ? '' : `<span class="track"><i style="width:${Math.max(1, Math.min(100, p.notesPct || 0)).toFixed(1)}%"></i></span>`;
-  return `<span class="npn${p.notes == null ? ' none' : ''}">${bar}<s><b>${p.notes == null ? '—' : p.notes.toLocaleString('en-US')}</b> ${
-    p.notes === 1 ? 'note' : 'notes'}${esc(tasks)}</s></span>`;
+  return `<span class="npn${p.notes == null ? ' none' : ''}"><s><b>${p.notes == null ? '—' : p.notes.toLocaleString('en-US')}</b> ${
+    p.notes === 1 ? 'note' : 'notes'}${esc(tasks)}</s>${bar}</span>`;
 }
 
 function peopleHtml(u) {
