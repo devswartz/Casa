@@ -78,9 +78,15 @@ least recently used then alphabetical; an account with no token on a PC is
 simply unavailable there. `/runners/<r>/worker-account {"mode":"auto"}` (or an
 account name = Devon's deliberate pin). See `docs/ops/no-default-account.md`.
 
-## iOS / TestFlight
+## iOS / App Store (TestFlight retired 2026-12-09)
 
-- TestFlight builds are **pre-authorised**: `gh workflow run ios.yml -R devswartz/Casa -f upload=true --ref main`.
+- **TestFlight is no longer used.** Devon (2026-12-09): "we are no longer using
+  TestFlight, so any major fixes require a new App Store release."
+- Web/JS changes still reach the CasaHub web-shell app instantly via a casa deploy.
+  Native changes (`ios/`) ship only via an App Store release. Batch them so one
+  release carries them.
+- App Store submission is NOT authorised unless Devon explicitly asks.
+- Legacy (for the App Store build upload only, if still used): `gh workflow run ios.yml -R devswartz/Casa -f upload=true --ref main`.
   Read the validate and upload step logs for FAILED (altool exits 0 on a closed
   train). Validate before upload.
 - Check App Store state **before and after** (`/home/agent/casa-work-jobs/asc/state.mjs`;
@@ -115,18 +121,19 @@ account name = Devon's deliberate pin). See `docs/ops/no-default-account.md`.
 | Movies & TV (Jellyfin + Jellyseerr) | `docs/manager/movies-tv.md`; survey `/home/agent/movies-tv/survey` |
 | Audiobooks (Audiobookshelf on CT102) | `/home/agent/movies-tv/survey/audiobooks.md`; chat folder `/home/agent/audiobooks` |
 | Map and place alerts | casa web Map tab; Devon toggles alerts |
-| App Store / TestFlight | iOS section above; `ios/`, `.github/workflows/ios.yml` |
+| App Store | iOS / App Store section above; `ios/`, `.github/workflows/ios.yml` |
 | Vida access | Pocket ID (`.env.idp`); per-person mapping |
 | Runners | Runners section above; `runner/` |
 | Docs reader (Lab -> Docs) | `docs/docs-reader.md`; publish a file for Devon with `scripts/casa-doc <file> [title]` |
 | Library (Lab -> Library) | `docs/library.md`; save a file for Devon with `scripts/casa-save <file> --project X --title T --note why`; open share links at `/s/<token>` |
 
-## Open items (as of 2026-12-03)
+## Open items (as of 2026-12-09)
 
 - **Vida's Pocket ID account**: Devon's step (credential).
 - **Place-alert toggles**: Devon to set.
-- **App Store 1.0.1 build 79 is in review with manual release.** The next
-  TestFlight must use marketing version **1.0.2**.
+- **App Store 1.0.1 build 79 is in review with manual release.** Marketing
+  version **1.0.2** is staged for the next App Store release (no TestFlight);
+  submit only on Devon's explicit ask.
 - **Work PC runner offline** (endpoint security killed it; do not work around
   it). When back: update it, resume Product Encyclopedia manager `997ad8f2` and
   workers `c39ea077` / `582bd1a2`, retry its handoff (#1 failed self-check;
