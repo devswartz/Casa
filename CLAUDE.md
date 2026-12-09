@@ -133,7 +133,7 @@ account name = Devon's deliberate pin). See `docs/ops/no-default-account.md`.
 - **App Store 1.0.1 build 79 is READY_FOR_SALE** (released); Devon then set the
   app to Removed From Sale on his request (updates still reach existing installs).
   **1.0.2 build 103** (not 80) is staged, AFTER_APPROVAL; Devon confirmed the App
-  Privacy label 2026-12-09 and authorised submitting it (runbook:
+  Privacy label 2026-12-09 and authorised submitting it; SUBMITTED 2026-12-09 (reviewSubmission 08f7d26d, WAITING_FOR_REVIEW; runbook:
   `/home/agent/casa-work-jobs/asc/submit-1.0.2/RUNBOOK.md`).
 - **Work PC runner offline** (endpoint security killed it; do not work around
   it). When back: update it, resume Product Encyclopedia manager `997ad8f2` and
