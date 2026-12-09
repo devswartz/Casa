@@ -39,6 +39,7 @@
 import { attachBase, attachLabels, warmAround, whenSettled } from './map-tiles.js?v=64';
 import { svg } from './icons.js?v=64';
 import { createMotion } from './pin-motion.js?v=64';
+import { createSelection, mapPeople, needsNudge, swipeOutcome } from './map-select.js?v=64';
 /* Places are their own vocabulary — a kind key, not a glyph name. See
    places.js for why the two are kept apart, and why Gym draws `exercise`
    rather than a dumbbell that collapses to a slash at picker size. This
@@ -1029,7 +1030,6 @@ export function mapShellHtml() {
   return `<div id="map-stage" class="map-stage"></div>
     <div class="map-top">
       <button id="map-faultbar" class="map-faultbar" data-map-raise="1" type="button" hidden></button>
-      <div id="map-follow" class="map-follow" hidden></div>
     </div>
     <div class="map-acts">
       <button class="people-mapbtn" data-map-fit="1" type="button"
@@ -1068,6 +1068,14 @@ const speedChip = (p, now) => {
   return v == null ? '' : `<span class="map-speed" data-map-speed="1">${esc(peopleMph(v))}</span>`;
 };
 
+/** "66%" in the card's top line; nothing when the phone does not say. */
+const battChip = (p) => {
+  const b = num(p.battery);
+  if (b == null) return '';
+  const pct = Math.max(0, Math.min(100, Math.round(b)));
+  return `<span class="map-batt${pct <= 20 && !charging(p) ? ' low' : ''}" aria-label="Battery ${pct} percent">${pct}%</span>`;
+};
+
 export function mapHandleHtml(st) {
   const sel = (st.people || []).find((p) => p.key === st.key) || null;
   if (!sel) return '<i class="map-grab"></i>';
@@ -1081,9 +1089,10 @@ export function mapHandleHtml(st) {
      with only their own age beside it. */
   const pair = sel.is_me ? apartHtml(st.people, now) : isPet(sel) ? '' : fromYouHtml(sel, st.people, now);
   return `<i class="map-grab"></i>
-    <div class="map-head"><b>${esc(sel.name)}</b>
+    <div class="map-head"><b>${esc(sel.name)}</b><i class="map-wrap" aria-hidden="true"></i>
       <s>${esc(whereLine(sel))}</s>${speedChip(sel, now)}
-      <span class="map-age${recent && age === 'now' ? ' now' : ''}">${esc(age)}</span></div>
+      <span class="map-age${recent && age === 'now' ? ' now' : ''}">${esc(age)}</span>${battChip(sel)}
+      <button class="map-cardclose" data-map-close="1" type="button" aria-label="Close ${esc(firstName(sel))}’s card">Close</button></div>
     ${pair}`;
 }
 
@@ -1939,6 +1948,9 @@ export function createMapTab(deps) {
     /* Follow is only ever entered by an explicit tap and is cancelled by any
        pan. See `wireMap`. */
     follow: false,
+    /* Who is open and the map as it was before (map-select.js). `card` is the
+       sheet's detent for an open person: 'peek' (the top line) or 'full'. */
+    sel: createSelection(), card: 'peek',
     asking: null, failed: null, askedOnOpen: false,
     /* Live location, this phone. `shell` is the app's own answer and stays
        null in a browser, which is what keeps the control off the card there
@@ -2079,6 +2091,46 @@ export function createMapTab(deps) {
     return m ? [m.lat, m.lon] : [p.lat, p.lon];
   };
 
+  /** The map as it is now, for putting it back later. */
+  const cameraNow = () => {
+    if (!st.map || !st.hasView) return null;
+    const c = st.map.getCenter();
+    return { lat: c.lat, lon: c.lng, zoom: st.map.getZoom() };
+  };
+
+  /**
+   * QUIET FOLLOW. While a card is open the map keeps the person in the part of
+   * the map that can be seen (above the sheet, left of the buttons), but only
+   * when they have walked out of it — it never re-centres a person who is
+   * already in view. Any finger on the map ends it (wireMap), with no label.
+   */
+  function followNudge(ll, animate) {
+    if (!st.map || !ll) return;
+    const size = st.map.getSize();
+    const pad = framePad();
+    const box = { left: 24, top: Math.max(0, pad.tl[1] - 20), right: size.x - 24, bottom: size.y - pad.br[1] + 10 };
+    if (!needsNudge(st.map.latLngToContainerPoint(ll), box)) return;
+    const z = st.map.getZoom();
+    const vis = { x: (pad.tl[0] + size.x - pad.br[0]) / 2, y: (pad.tl[1] + size.y - pad.br[1]) / 2 };
+    const to = st.map.unproject(st.map.project(ll, z).add([size.x / 2 - vis.x, size.y / 2 - vis.y]), z);
+    st.map.panTo(to, animate ? { animate: true, duration: 0.4 } : { animate: false });
+  }
+
+  /** Close the open card the way a swipe does: slide it away, then go back to the map. */
+  function closeCard() {
+    if (!st.key) return;
+    const dock = $id('map-dock');
+    if (!dock || reducedMotion() || st.leaving) { st.leaving = false; go('map'); return; }
+    st.leaving = true;
+    dock.classList.add('leaving');
+    setTimeout(() => {
+      st.leaving = false;
+      dock.classList.remove('leaving');
+      dock.style.transform = '';
+      go('map');
+    }, 190);
+  }
+
   /** Anyone moving on the map (fresh, not paused, a speed of 1 m/s or more). */
   const anyMoving = () => (st.people || []).some((p) => !p.paused && !p.stale && Number(p.speed_mps) >= 1);
 
@@ -2107,7 +2159,7 @@ export function createMapTab(deps) {
     liveTrail();
     if (st.follow && st.key) {
       const p = st.motion.shown(st.key);
-      if (p) st.map.panTo([p.lat, p.lon], { animate: false });
+      if (p) followNudge([p.lat, p.lon], false);
     }
     if (st.motion.active(now)) st.raf = requestAnimationFrame(tick);
   }
@@ -2315,6 +2367,7 @@ export function createMapTab(deps) {
     const v = view();
     const root = host();
     root.dataset.detent = st.detent;
+    root.dataset.card = st.key ? (st.card === 'full' || st.trip != null || st.stop != null ? 'full' : 'peek') : '';
 
     const sel = (st.people || []).find((p) => p.key === st.key) || null;
     handle.innerHTML = mapHandleHtml(v);
@@ -2343,9 +2396,7 @@ export function createMapTab(deps) {
     }
 
     /*
-     * The fault bar takes the CENTRE SLOT of the map chrome, and the follow
-     * pill stands down while it is showing: a fault outranks a label for
-     * something the reader did on purpose. They are never stacked, and the
+     * The fault bar takes the CENTRE SLOT of the map chrome. The
      * attribution never moves up into that row — a licence notice must not be
      * the thing that collides with a fault.
      */
@@ -2355,18 +2406,6 @@ export function createMapTab(deps) {
       bar.hidden = !fault;
       if (fault) bar.innerHTML = `<i></i><s>${esc(fault)}</s>`;
     }
-    /* Nor while a trip is open: the map is showing where they WERE, and a
-       "Following" label over a finished trip would be claiming the opposite. */
-    const pill = $id('map-follow');
-    if (pill) {
-      pill.hidden = !sel || !!fault || onTrip;
-      if (sel && !fault && !onTrip) {
-        pill.style.setProperty('--h', hueOf(sel, (st.people || []).findIndex((p) => p.key === sel.key)));
-        pill.innerHTML = `<i></i>Following ${esc(firstName(sel))}`
-          + '<button data-map-unfollow="1" type="button" aria-label="Stop following">×</button>';
-      }
-    }
-
     const more = $id('map-more');
     if (more) {
       more.hidden = !st.more;
@@ -2415,7 +2454,15 @@ export function createMapTab(deps) {
       root.dataset.tall = '';
       return 0;
     }
-    const h = st.detent === 'tuck' ? TUCK_PX : Math.round(dock.getBoundingClientRect().height);
+    let h = st.detent === 'tuck' ? TUCK_PX : Math.round(dock.getBoundingClientRect().height);
+    /* A person's card starts as a peek: the grabber and the top lines only.
+       The rest slides up with a drag (translate3d, no re-layout). */
+    const handle = $id('map-handle');
+    if (st.key && root.dataset.card === 'peek' && handle && h) {
+      const vis = Math.round(handle.getBoundingClientRect().bottom - dock.getBoundingClientRect().top + 8);
+      dock.style.setProperty('--dock-hide', `${Math.max(0, h - vis)}px`);
+      h = Math.min(h, vis);
+    } else dock.style.removeProperty('--dock-hide');
     if (!h) return st.peek;
     st.peek = h;
     root.style.setProperty('--peek', `${h}px`);
@@ -2485,15 +2532,17 @@ export function createMapTab(deps) {
        dock moves, so there is no invalidate-per-frame during a drag. */
     if (el.clientWidth && st.map.getSize().x !== el.clientWidth) st.map.invalidateSize({ animate: false });
 
-    const people = (st.people || []).filter(hasFix);
-    const shown = st.key ? people.filter((p) => p.key === st.key) : people;
+    const people = mapPeople(st.people, hasFix);
+    /* Everyone stays on the map; the open person is only marked (.sel). */
+    const shown = people;
+    const subject = st.key ? people.filter((p) => p.key === st.key) : people;
     const hues = new Map((st.people || []).map((p, i) => [p.key, hueOf(p, i)]));
     const ini = peopleInitials(st.people || []);
 
     /* Nothing has a position and there is not even a place to centre on, so
        there is no view to set yet — Leaflet refuses a marker without one, and
        it loads no tiles until it has one either. */
-    const pts = collect(shown);
+    const pts = collect(subject);
     if (!st.hasView && !pts.length) { note('Waiting for a position.'); return; }
     note(st.tileFault || '');
 
@@ -2526,9 +2575,7 @@ export function createMapTab(deps) {
       const sz = st.map.getSize();
       whenSettled(st.tiles, () => warmAround(TILE_URLS[st.base], spots, { w: sz.x, h: sz.y }));
     }
-    else if (st.follow && st.key && shown.length === 1) {
-      st.map.panTo(shownLL(shown[0]), { animate: true, duration: 0.4 });
-    }
+    else if (st.follow && st.key && subject.length === 1) followNudge(subject[0], true);
 
     st.groups = groupsOf(shown);
     syncPlaces(L);
@@ -2619,7 +2666,10 @@ export function createMapTab(deps) {
     const acts = seen(host().querySelector('.map-acts'));
     const right = acts ? r.right - acts.left : 0;
     const dock = seen($id('map-dock'));
-    const bottom = dock ? r.bottom - dock.top : 0;
+    /* A peeking card is measured, not read off the box mid-slide. */
+    const bottom = dock && host().dataset.card === 'peek' && st.peek
+      ? (parseFloat(getComputedStyle($id('map-dock')).bottom) || 0) + st.peek
+      : dock ? r.bottom - dock.top : 0;
     /* Sideways the LABEL is the wide part ("Vida · 38 mph · now", centred
        under the glyph), so the side insets leave room for half of one. */
     return { tl: [72, top + 12 + 44], br: [Math.max(72, right + 12 + 72), bottom + 12 + 22] };
@@ -2632,7 +2682,8 @@ export function createMapTab(deps) {
        partner under the rail was a bug (docs/map-review.md §4.1). */
     const pad = framePad();
     if (pts.length === 1) {
-      st.map.setView(pts[0], st.hasView ? Math.max(st.map.getZoom(), 15) : 16);
+      /* An open card keeps the neighbours in sight: no closer than 14. */
+      st.map.setView(pts[0], st.hasView ? Math.max(st.map.getZoom(), st.key ? 14 : 15) : 16);
       /* setView has no padding, so the centre is shifted by half the
          difference between opposite insets instead. Folded into the view
          change rather than applied afterwards with panBy(), for the
@@ -2945,21 +2996,28 @@ export function createMapTab(deps) {
     /*
      * ANY MANUAL PAN OR PINCH CANCELS FOLLOW, immediately.
      *
-     * Keyed on `originalEvent`, which is present only when a finger or a
-     * mouse started it: casa's own `panTo` and `fitBounds` carry none, so
-     * follow does not cancel itself.
+     * casa's own `panTo` and `fitBounds` carry no originalEvent and happen
+     * with no finger down, so follow does not cancel itself.
      */
+    /* Leaflet's own `dragstart` and a pinch's `zoomstart` carry no
+       originalEvent, so a finger (or wheel) on the map is noted as well. */
     const bail = (ev) => {
-      if (ev.originalEvent) st.moved = true;
-      if (!st.follow || !ev.originalEvent) return;
+      if (ev.type !== 'dragstart' && !ev.originalEvent && !st.touching) return;
+      st.moved = true; st.sel.userMoved();
       st.follow = false;
-      paint();
     };
     st.map.on('dragstart', bail);
     st.map.on('zoomstart', bail);
     /* Two people a street apart overlap when zoomed out and not when zoomed
        in, so the fan-out is re-measured at every zoom. */
     st.map.on('zoomend', () => { if (st.lastMarks) syncMarks(L, ...st.lastMarks); });
+    /* A tap on the bare map closes the open card. Taps on pins, places and
+       routes are theirs: they are `.leaflet-interactive` or marker icons. */
+    st.map.on('click', (ev) => {
+      if (!st.key || st.edit || st.sheet) return;
+      if (ev.originalEvent?.target?.closest?.('.leaflet-interactive, .leaflet-marker-icon')) return;
+      closeCard();
+    });
 
     /* Long-press to drop a pin.
      *
@@ -2975,6 +3033,12 @@ export function createMapTab(deps) {
     });
 
     const el = st.map.getContainer();
+    let touchEnd = 0;
+    const touch = () => { st.touching = true; clearTimeout(touchEnd); };
+    const untouch = () => { clearTimeout(touchEnd); st.touching = false; };
+    el.addEventListener('pointerdown', touch);
+    el.addEventListener('wheel', () => { touch(); touchEnd = setTimeout(untouch, 300); }, { passive: true });
+    for (const e of ['pointerup', 'pointercancel']) el.addEventListener(e, untouch);
     const clear = () => { if (st.press) { clearTimeout(st.press.t); st.press = null; } };
     el.addEventListener('pointerdown', (ev) => {
       // A second finger means a pinch, not a hold.
@@ -3011,16 +3075,15 @@ export function createMapTab(deps) {
   /* -------------------------------------------------------- selection -- */
 
   /**
-   * Tapping a pin or a row selects that member, AND SELECTION IS FOLLOW.
-   *
-   * There is no follow button: the map centres on them and keeps centring as
-   * fixes land, the dock becomes their card, and a "Following Devon ×" pill
-   * appears. Tapping the selected member again, or the ×, returns to the
-   * list — and the route is `#map/<key>`, so the phone's back gesture does
-   * the same thing.
+   * Tapping a pin or a row opens that member's card. The map frames them above
+   * the card and quietly keeps them in view as fixes land until a finger
+   * touches the map (no label, no lock). Tapping the same person again, the
+   * bare map, Close, or swiping the card down goes back — to the map as it was
+   * if it has not been moved since (map-select.js). The route is `#map/<key>`,
+   * so the phone's back gesture does the same thing.
    */
   function select(key) {
-    if (st.key === key) { go('map'); return; }
+    if (st.key === key) { closeCard(); return; }
     st.follow = true;
     go(`map/${key}`);
   }
@@ -3559,7 +3622,7 @@ export function createMapTab(deps) {
         return;
       }
       if (ev.target.closest('[data-map-raise]')) { st.detent = 'rest'; paint(); return; }
-      if (ev.target.closest('[data-map-unfollow]')) { go('map'); return; }
+      if (ev.target.closest('[data-map-close]')) { closeCard(); return; }
 
       const day = ev.target.closest('[data-map-day]');
       if (day) {
@@ -3729,26 +3792,44 @@ export function createMapTab(deps) {
     const handle = $id('map-handle');
     const dock = $id('map-dock');
     if (!handle || !dock) return;
+    /* The cards: the grabber and the top lines are the handle. Down far or
+       fast closes the card, a short pull steps full -> peek, up opens it, a
+       tap on the grabber toggles. Only `transform` changes while the finger is
+       down. The list keeps its own two states (rest / tuck). */
     handle.addEventListener('pointerdown', (ev) => {
       /* Not the scrubber's buttons or its day picker, which live in the handle. */
       if (ev.target.closest('button, label, input')) return;
-      st.drag = { y: ev.clientY, from: st.detent };
+      const card = !!st.key && !st.leaving;
+      const from = card ? (host().dataset.card === 'full' ? 'full' : 'peek') : st.detent;
+      st.drag = { y: ev.clientY, t: ev.timeStamp, from, card, last: ev.clientY };
       dock.classList.add('dragging');
       handle.setPointerCapture?.(ev.pointerId);
     });
     handle.addEventListener('pointermove', (ev) => {
       if (!st.drag) return;
-      const base = st.drag.from === 'tuck' ? dock.getBoundingClientRect().height - TUCK_PX : 0;
-      dock.style.transform = `translateY(${Math.max(0, base + (ev.clientY - st.drag.y))}px)`;
+      st.drag.last = ev.clientY;
+      const hide = parseFloat(dock.style.getPropertyValue('--dock-hide')) || 0;
+      const base = st.drag.card ? (st.drag.from === 'peek' ? hide : 0)
+        : st.drag.from === 'tuck' ? dock.getBoundingClientRect().height - TUCK_PX : 0;
+      dock.style.transform = `translate3d(0,${Math.max(0, base + (ev.clientY - st.drag.y))}px,0)`;
     });
     const end = (ev) => {
       if (!st.drag) return;
-      const dy = ev.clientY - st.drag.y;
+      const d = st.drag;
+      st.drag = null;
+      const dy = ev.clientY - d.y;
       dock.classList.remove('dragging');
+      if (d.card) {
+        const out = swipeOutcome(dy, Math.max(1, ev.timeStamp - d.t), d.from);
+        if (out === 'dismiss') { closeCard(); return; }
+        dock.style.transform = '';
+        st.card = out === 'tap' ? (d.from === 'peek' ? 'full' : 'peek') : out;
+        paint();
+        return;
+      }
       dock.style.transform = '';
       if (dy < -40) st.detent = 'rest';
       else if (dy > 40) st.detent = 'tuck';
-      st.drag = null;
       paint();
     };
     for (const e of ['pointerup', 'pointercancel']) handle.addEventListener(e, end);
@@ -3769,12 +3850,26 @@ export function createMapTab(deps) {
     show(key, route) {
       const k = key || null;
       if (st.key !== k) {
+        /* Selection rules live in map-select.js; the map is moved below. */
+        let back = null, hadSaved = false;
+        if (k && !st.key) { st.sel.open(k, cameraNow()); st.card = 'peek'; st.detent = 'rest'; }
+        else if (k) st.sel.switchTo(k);
+        else { hadSaved = !!st.sel.saved; back = st.sel.close(); }
+        st.leaving = false;
+        $id('map-dock')?.classList.remove('leaving');
         st.key = k;
         st.tl = null; st.tlFor = null; st.tlErr = null; st.stop = null; st.noLoc = null;
-        const back = k ? recall(k) : null;
+        const recalled = k ? recall(k) : null;
         /* The card is now + today (§4.5); past days are History's. */
         st.day = peopleToday();
-        st.fitFor = null; st.trip = back && back.day === st.day ? back.trip : null;
+        st.fitFor = null; st.trip = recalled && recalled.day === st.day ? recalled.trip : null;
+        /* Back to the list: fly to the saved map, or stay where the reader put it. */
+        if (!k && hadSaved) {
+          st.fitFor = 'pair@@@';
+          /* The sheet changing height is not the dock settling: no re-frame for it. */
+          st.lastFit = null;
+          if (back && st.map) st.map.setView([back.lat, back.lon], back.zoom, { animate: !reducedMotion(), duration: 0.5 });
+        }
         st.more = false; st.expanded = null;
         /* Leaving the person page leaves follow behind with it. */
         if (!k) { st.follow = false; st.frame = 'pair'; }

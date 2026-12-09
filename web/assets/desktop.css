@@ -127,6 +127,7 @@ html{scrollbar-color:rgba(255,255,255,.22) transparent}
   background:rgba(10,13,19,.9);box-shadow:inset .75px 0 0 rgba(255,255,255,.12)}
 .map-handle{padding:22px 18px 0;cursor:auto;touch-action:auto}
 .map-grab{display:none}
+.map-dock.leaving{transform:none!important}
 .map-scroll{padding:0 18px 22px}
 .map-top{right:calc(var(--dockw) + 12px);top:14px}
 .map-acts{right:calc(var(--dockw) + 12px);bottom:14px}
