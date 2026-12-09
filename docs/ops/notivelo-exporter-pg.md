@@ -1,8 +1,12 @@
 # Notivelo exporter → Postgres (and how casa's Notivelo card reads it)
 
-Status 2026-12-09: **prepared, not applied.** Nothing on CT115, pg-prod (CT119)
-or any credential was touched. Creating the read-only role and its password is
-Devon's step.
+Status 2026-12-09: **applied on CT115.** Role `notivelo_ro` and
+`/etc/notivelo-exporter/pg.env` (libpq `PG*` variables, root 0600) were made by
+the Unified Platform manager; the patched exporter is installed with a systemd
+drop-in `/etc/systemd/system/notivelo-exporter.service.d/pg.conf`
+(`EnvironmentFile=/etc/notivelo-exporter/pg.env`). Backups of the previous script
+and unit: `*.bak-<timestamp>` next to them. Rollback: restore the `.bak` script,
+remove the drop-in, `daemon-reload`, restart.
 
 ## What happened
 
@@ -74,25 +78,28 @@ file is a **frozen rollback copy**, so:
    grants. `pg_database_size()` needs no grant. pg_hba must allow
    `hostssl productivity notivelo_ro 192.168.12.115/32 scram-sha-256`
    (CT115's address; adjust to its real source IP).
-2. **TLS verify-full** needs the CA that signed pg-prod's server cert on CT115,
-   e.g. `/etc/notivelo-exporter/pg-ca.pem` (the same file the app container
-   uses), and the DSN host must match the certificate name.
-3. **CT115 exporter** (`/etc/notivelo-exporter.env`, root-only):
-   ```
-   NOTIVELO_PG_DSN=host=<cert-name> port=5432 dbname=productivity user=notivelo_ro password=<…> sslmode=verify-full sslrootcert=/etc/notivelo-exporter/pg-ca.pem
-   ```
-   `NOTIVELO_SERVICE_ACCOUNTS` stays as is. Install the driver
-   (`apt install python3-psycopg`; Debian 13 ships psycopg 3), copy
+2. **TLS verify-full**: `PGSSLMODE=verify-full` and
+   `PGSSLROOTCERT=/etc/notivelo/pg-prod-ca.crt` (0444, readable under
+   `ProtectSystem=strict`); `PGHOST` must match the certificate name.
+3. **CT115 exporter**: the patch connects with an **empty conninfo**, so libpq
+   reads `PGHOST/PGPORT/PGDATABASE/PGUSER/PGPASSWORD/PGSSLMODE/PGSSLROOTCERT`
+   from the environment (loaded from `pg.env` by the drop-in).
+   `NOTIVELO_PG_DSN` is still honoured as an optional override. Install
+   `python3-psycopg` (Debian 13: psycopg 3.2.6), copy
    `docs/ops/notivelo-exporter/notivelo_exporter.py` over
-   `/usr/local/bin/notivelo_exporter.py` (keep the old one as `.bak`), then
-   `systemctl restart notivelo-exporter`. The unit's `ProtectSystem=strict` is
-   fine: Postgres is a network connection.
+   `/usr/local/bin/notivelo_exporter.py`, `systemctl daemon-reload && systemctl
+   restart notivelo-exporter`. Dry run first on another port:
+   `systemd-run --wait --pipe -p EnvironmentFile=/etc/notivelo-exporter/pg.env
+   -p EnvironmentFile=/etc/notivelo-exporter.env -p Environment=EXPORTER_PORT=9102 ...`.
 4. Verify: `notivelo_collector_up{env="prod",collector="postgres"} 1`,
    `notivelo_db_backend_info{env="prod",backend="postgres"}`, and that
    `notivelo_user_last_seen_seconds` advances. Casa's card turns green by
    itself. Staging stays SQLite and keeps the `sqlite` collector label.
 5. **Backups.** The exporter's `backup_*` series read `/mnt/noteapp-backups/prod`
-   (SQLite-era archives). If Postgres backups live elsewhere, point
+   (SQLite-era archives; `noteapp_backup.sh` cron 04:20 runs `sqlite3 .backup` of
+   `noteapp.db`, which is now the frozen rollback copy: it keeps reporting fresh
+   backups that contain no Postgres data. Open item for Notivelo: a `pg_dump`
+   backup). If Postgres backups live elsewhere, point
    `ENVS["prod"]["backups"]` at them, otherwise casa will (correctly) report
    "Last production backup was N days ago".
 
@@ -118,10 +125,11 @@ timestamp columns keep the SQLite text values. If any of them is a real
 casts the literal) but `substr(created_at,1,10)` in the signups query would
 need `to_char(created_at,'YYYY-MM-DD')`.
 
-**Tested** only against a stub driver (every statement is issued and the series
-render); it has **not** run against the real database, which needs the role
-above. Check the first scrape's `collector_error_info` for a column/type
-mismatch.
+**Tested** against the real database on 2026-12-09 (dry run on :9102, then live):
+`collector_up{collector="postgres"}=1`, no query errors, per-user timestamps
+advance. `notivelo_users_total{env="prod"}` is **7**, not the raw row count 9:
+the `users` table holds 9 rows, of which the `deleted-user` placeholder and the
+exporter's own service account are excluded by design.
 
 Casa fix: `src/apps.ts` (`dbCollector`, `staleNote`, `CONNECTED_STALE_AFTER`),
 `web/assets/apps-view.js`, tests in `test/apps.test.mjs`.

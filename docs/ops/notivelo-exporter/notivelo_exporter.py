@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Prometheus exporter for the Notivelo app (prod + staging) on CT115.
 
-2026-12-09: prod reads Postgres (collector label "postgres", DSN in
-NOTIVELO_PG_DSN, see docs/ops/notivelo-exporter-pg.md); staging stays on SQLite.
+2026-12-09: prod reads Postgres (collector label "postgres", connection from the
+libpq PG* environment, or NOTIVELO_PG_DSN as override, see docs/ops/notivelo-exporter-pg.md); staging stays on SQLite.
 
 Three sources, each independent so one failing never blanks the others
 (the lesson from media_queue_size.py: a single bad call must not take the
@@ -325,9 +325,12 @@ def table_exists_pg(db, name):
 def collect_postgres(m: Metrics, env: str, cfg: dict):
     # Read-only by construction: the role only has SELECT, and the session is
     # also forced read-only. verify-full TLS comes from the DSN (see the doc).
+    # Connection: NOTIVELO_PG_DSN if set (optional override), otherwise an
+    # empty conninfo so libpq reads PGHOST/PGPORT/PGDATABASE/PGUSER/PGPASSWORD/
+    # PGSSLMODE/PGSSLROOTCERT from the environment (/etc/notivelo-exporter/pg.env).
     dsn = os.environ.get("NOTIVELO_PG_DSN", "").strip()
-    if not dsn:
-        raise RuntimeError("NOTIVELO_PG_DSN is not set")
+    if not dsn and not os.environ.get("PGHOST"):
+        raise RuntimeError("neither NOTIVELO_PG_DSN nor PGHOST is set")
     m.add("notivelo_db_present", 1, {"env": env}, "1 if the app database is reachable")
     m.add("notivelo_db_backend_info", 1, {"env": env, "backend": "postgres"}, "Which database the app runs on")
     db = psycopg.connect(dsn, autocommit=True, connect_timeout=5,
