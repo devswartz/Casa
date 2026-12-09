@@ -227,7 +227,7 @@ test('page: the Usage page\'s machine card has the Auto/Personal/Work choice; on
   const r = runner();
   const card = machineCardHtml(r, { runners: [r] }, {}, NOW);
   assert.match(card, /New sessions/);
-  assert.match(card, /runs on Work while Work is behind its week, so its weekly allowance is used up steadily by its reset; otherwise on the other account. There is no default/);
+  assert.match(card, /runs on the account whose unused week must be used fastest before its own reset \(use it or lose it\); the other is conserved\. Work is favoured while its short-term window is nearly empty, and neither is used past its ceilings\. There is no default/);
   for (const o of ['auto', 'personal', 'work']) assert.match(card, new RegExp(`data-wacct="${o}"`));
   assert.match(card, /data-wacct="auto"[^>]*aria-pressed="true"/);
   assert.match(card, /Personal · Work <s>no token on this PC<\/s>/);

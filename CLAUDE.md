@@ -73,9 +73,14 @@ New projects need no restart: the Claude page's Projects → New project, or
 README "Adding a project live"). Never hand-edit a runner's config.jsonc for it. Agent API calls carry
 `{"from":"agent","as":"<name>"}`. Account policy: there is NO default account
 on any PC; every new session (phone, manager, worker) is picked by
-availability: most room left wins, stale accounts probed first, unknown ->
-least recently used then alphabetical; an account with no token on a PC is
-simply unavailable there. `/runners/<r>/worker-account {"mode":"auto"}` (or an
+**use it or lose it** (2026-12-09): among accounts under the hard gates (5h <
+92 %, week < 97 %, +1.5 % per session started in the last 5 min), the one whose
+unused week must be burned fastest before ITS OWN reset wins (pressure =
+unused / week left); work's pressure counts 1.5x while its 5h is under 30 %
+(soft fill preference). Stale accounts probed first; unknown only when nothing
+known has room (least recently used, then alphabetical); both over -> refused
+with reasons. Env `CASA_ACCOUNT_*` on the runner tunes it. Managers' own
+sessions stay sticky. An account with no token on a PC is simply unavailable there. `/runners/<r>/worker-account {"mode":"auto"}` (or an
 account name = Devon's deliberate pin). See `docs/ops/no-default-account.md`.
 
 ## iOS / App Store (TestFlight retired 2026-12-09)
