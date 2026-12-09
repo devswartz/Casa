@@ -14,9 +14,10 @@ const sup = read('casa-runner.ps1');
 const inst = read('install-task.ps1');
 const sw = read('switch-over.ps1');
 const boot = read('BOOTSTRAP.md');
+const rep = read('repair-node-modules.ps1');
 
 test('windows: the scripts are ASCII', () => {
-  for (const [name, s] of [['casa-runner.ps1', sup], ['install-task.ps1', inst], ['switch-over.ps1', sw]]) {
+  for (const [name, s] of [['casa-runner.ps1', sup], ['install-task.ps1', inst], ['switch-over.ps1', sw], ['repair-node-modules.ps1', rep]]) {
     assert.ok(![...s].some((c) => c.charCodeAt(0) > 127), `${name} has a non-ASCII character`);
   }
 });
@@ -25,8 +26,9 @@ test('windows: the supervisor restarts at once on the runner\'s update exit code
   assert.match(sup, new RegExp(`\\$ExitUpdated = ${EXIT_UPDATED}\\b`));
   assert.match(sup, /Join-Path \$env:LOCALAPPDATA 'casa-runner'/);
   assert.match(sup, /function Invoke-Rotate/);
-  assert.match(sup, /ci --omit=dev/);
-  assert.match(sup, /node_modules\\\.package-lock\.json/);
+  // Never npm inside the live node_modules (2026-12-09): src/deps.mjs builds beside it and repoints the junction.
+  assert.match(sup, /& \$Node \(Join-Path \$RunnerDir 'src\\deps\.mjs'\) ensure/);
+  assert.ok(!/& \$Npm|npm\.cmd'\)|\bci --omit=dev --no-audit/.test(sup), 'no in-place npm ci left in the supervisor');
   assert.match(sup, /Local\\casa-runner-supervisor/, 'one supervisor per session');
   assert.match(sup, /while \(\$true\)/);
 });
@@ -60,9 +62,9 @@ test('windows: the task is hidden, at logon, the user\'s own rights (never SYSTE
   assert.doesNotMatch(inst, /Stop-ScheduledTask/, 'installing never stops the runner it runs on');
 });
 
-test('windows: BOOTSTRAP is pull, npm ci (deferred), install-task, then a detached restart, in that order', () => {
+test('windows: BOOTSTRAP is pull, dependencies (deferred to the supervisor), install-task, then a detached restart, in that order', () => {
   const at = (re) => { const i = boot.search(re); assert.ok(i >= 0, String(re)); return i; };
-  const order = [at(/## 1\. Pull/), at(/## 2\. npm ci/), at(/## 3\. Install/), at(/## 4\. Restart/)];
+  const order = [at(/## 1\. Pull/), at(/## 2\. Dependencies/), at(/## 3\. Install/), at(/## 4\. Restart/)];
   assert.deepEqual([...order].sort((a, b) => a - b), order);
   assert.match(boot, /git -C \$Repo merge --ff-only origin\/main/);
   assert.match(boot, /install-task\.ps1" -Config \$Config/);
@@ -89,4 +91,11 @@ test('link: a 4009 close (casa says another instance is connected) backs off for
 
 test('windows: the supervisor tells the runner where runner.log is, for its crash handlers', () => {
   assert.match(sup, /\$env:CASA_RUNNER_LOG = \$Log/);
+});
+
+test('windows: repair-node-modules.ps1 runs deps.mjs repair from the runner dir, lists the claude.exe holding node_modules, stops nothing', () => {
+  assert.match(rep, /& \$Node \(Join-Path \$RunnerDir 'src\\deps\.mjs'\) repair/);
+  assert.match(rep, /Name = 'claude\.exe'/);
+  assert.ok(!/Stop-Process/.test(rep), 'it never stops a session');
+  assert.match(rep, /exit \$code/);
 });

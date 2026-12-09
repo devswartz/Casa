@@ -93,6 +93,12 @@ try {
 const updater = new Updater({ run: makeRun({ env: updateEnv(gitEnv(process.env), process.env) }), configPath });
 const code = await updater.version();
 console.log(`[runner] code ${code.commit ? `${code.short} on ${code.branch}${code.dirty ? ' (MODIFIED)' : ''}` : `unknown: ${code.error}`}`);
+// Installs an earlier process left behind (src/deps.mjs): deleted once nothing
+// runs from them; one still held (a claude.exe) stays and is tried next start.
+updater.deps.gc().then((g) => {
+  if (g.removed.length) console.log(`[runner] deps: removed old install${g.removed.length === 1 ? '' : 's'} ${g.removed.join(', ')}`);
+  if (g.kept.length) console.log(`[runner] deps: still in use, kept for now: ${g.kept.join(', ')}`);
+}, (e) => console.warn(`[runner] deps: cleanup failed: ${e.message}`));
 
 let runner;
 const link = new Link({ url: config.casa, runnerId: config.runner, secret, hello: () => runner.hello() });

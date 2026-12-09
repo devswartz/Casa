@@ -11,7 +11,7 @@
 
   The task itself then:
     1. starts the supervisor task (install-task.ps1 registered it). The
-       supervisor stops the old runner, runs npm ci if the lockfile changed,
+       supervisor stops the old runner, brings node_modules up to date (deps.mjs ensure),
        and starts the new runner;
     2. after -CheckAfterSec, looks for the supervisor. If it never came up
        (for example a policy that will not run the script), it disables the

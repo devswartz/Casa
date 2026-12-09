@@ -6,7 +6,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import { mkdir, writeFile } from 'node:fs/promises';
-import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { homedir } from 'node:os';
 import { buildSdkEnv, checkAccount, checkInit } from './safety.mjs';
@@ -1087,13 +1087,30 @@ export class Runner {
       this.endUpdate();
       if (r.ok) send({ state: 'done', step: 'current', text: 'Already up to date', from: r.from, to: r.to, commits: 0 });
       else {
-        this.log(`update FAILED (${r.rolledBack ? 'rolled back' : r.rollbackError ? 'ROLLBACK FAILED' : 'nothing changed'}): ${r.error}`);
+        this.logUpdateFailure(r);
         this.code = await up.version();
-        send({ state: 'failed', step: 'failed', text: r.error, error: String(r.error).slice(0, 1500), from: r.from, to: r.from, rolled_back: r.rolledBack, rollback_error: r.rollbackError });
+        // rolled_back: the machine is back where it was (casa's card says "Rollback failed" only for false).
+        send({ state: 'failed', step: 'failed', text: r.error, error: String(r.error).slice(0, 1500), from: r.from, to: r.from, rolled_back: !r.rollbackError, rollback_error: r.rollbackError });
       }
     };
     work().catch((e) => { this.endUpdate(); send({ state: 'failed', step: 'failed', text: String(e?.message ?? e), error: String(e?.message ?? e), from: v.commit, to: v.commit }); });
     return { started: true, id, from: v.commit, short: v.short, ended: idle.length, draining: waiting };
+  }
+
+  /**
+   * A failed update, in runner.log for whoever reads it at the machine: the
+   * error, the rollback's outcome, and npm's last 40 lines (2026-12-09 the Work
+   * PC's log had no line at all, and npm's own debug log had rotated away).
+   * Written straight to the supervisor's log file (CASA_RUNNER_LOG, as
+   * src/crash.mjs does) as well as through the usual log.
+   */
+  logUpdateFailure(r) {
+    const head = `update FAILED (${r.rollbackError ? `ROLLBACK FAILED: ${r.rollbackError}` : 'nothing left changed: old commit and node_modules checked'}): ${String(r.error).split('\n')[0]}`;
+    this.log(head);
+    const body = [head, ...(r.output ? ['npm said:', ...String(r.output).split('\n').map((l) => `  [npm] ${l}`)] : [])];
+    const file = this.o.updateLogFile ?? process.env.CASA_RUNNER_LOG;
+    if (file) { try { appendFileSync(file, body.map((l) => `${new Date().toISOString()} [runner] ${l}`).join('\n') + '\n'); return; } catch { /* unwritable: fall through */ } }
+    for (const l of body.slice(1)) this.log(l);
   }
 
   // ------------------------------------------------- drain (drain1) ---

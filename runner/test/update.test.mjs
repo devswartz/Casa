@@ -11,12 +11,14 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import * as fsp from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { Runner } from '../src/runner.mjs';
 import { parseConfig } from '../src/config.mjs';
-import { EXIT_UPDATED, SMOKE, Updater, UpdateRefused, makeRun, updateEnv } from '../src/update.mjs';
+import { EXIT_UPDATED, SMOKE, Updater, UpdateRefused, fit, makeRun, updateEnv } from '../src/update.mjs';
+import { DEPS, Deps, DepsLocked, LEGACY, MARKER, RESOLVE, lockHash } from '../src/deps.mjs';
 import { gitEnv } from '../src/runner.mjs';
 import { TOKEN, fakeSdk, fakeZ } from './fake-sdk.mjs';
 import { GIT_ENV, git } from './git-repo.mjs';
@@ -25,20 +27,67 @@ const OLD = 'a'.repeat(40);
 const NEW = 'b'.repeat(40);
 const until = async (p, ms = 3000) => { const t = Date.now(); while (!p()) { if (Date.now() - t > ms) throw new Error('timeout'); await new Promise((r) => setTimeout(r, 5)); } };
 
+const LOCK_OLD = '{"lockfileVersion":3,"name":"casa-runner","packages":{"node_modules/ws":{"version":"8.18.0"}}}\n';
+const LOCK_NEW = '{"lockfileVersion":3,"name":"casa-runner","packages":{"node_modules/ws":{"version":"8.19.0"}}}\n';
+const NPM_NOISE = Array.from({ length: 50 }, (_, i) => `npm error line ${i + 1}`).join('\n');
+
+/** Writes a stand-in install of every dependency under `dir`/node_modules. */
+function fakeInstall(dir, deps = DEPS) {
+  for (const d of deps) { mkdirSync(join(dir, 'node_modules', d), { recursive: true }); writeFileSync(join(dir, 'node_modules', d, 'package.json'), '{}\n'); }
+}
+
 /**
- * A scripted git + npm + node. `fail` names a step that fails: 'npm' (the
- * first npm ci only), 'npm-always', 'smoke', 'check', 'fetch'.
+ * npm and node for any test: `npm ci` writes a stand-in install into its cwd
+ * (or fails with 50 lines of npm output), node answers the import check
+ * (RESOLVE) from the files actually there, and the smoke check.
  */
-function fakeRun({ dirty = [], branch = 'main', origin = NEW, fail = null } = {}) {
-  const st = { head: OLD, calls: [], npm: 0 };
-  const run = async (cmd, args) => {
-    const line = `${cmd === process.execPath ? 'node' : cmd} ${args.join(' ')}`;
+function fakeTools(st, { fail = null } = {}) {
+  return async (cmd, args, o = {}) => {
+    const boom = (m, output) => { const e = new Error(`${cmd} ${args[0]}: ${m}`); if (output) e.output = output; e.exitCode = 1; throw e; };
+    if (cmd === 'npm') {
+      st.npm += 1; st.npmCwd.push(o.cwd);
+      if (fail === 'npm' || (fail === 'npm-once' && st.npm === 1)) boom('npm error code EPERM', `${NPM_NOISE}\nnpm error code EPERM\nnpm error syscall unlink`);
+      fakeInstall(o.cwd);
+      return { stdout: '', stderr: '' };
+    }
+    if (cmd === process.execPath) {
+      if (args[0] === '--check') return { stdout: '', stderr: '' };
+      if (args[2] === RESOLVE) {
+        const missing = DEPS.filter((d) => !existsSync(join(o.cwd, 'node_modules', d, 'package.json'))).map((d) => `${d} (ERR_MODULE_NOT_FOUND)`);
+        return { stdout: `CASA_DEPS ${JSON.stringify(missing)}\n`, stderr: '' };
+      }
+      if (args[0] === '--input-type=module') return fail === 'smoke' ? boom('SyntaxError: Unexpected token') : { stdout: 'smoke ok\n', stderr: '' };
+    }
+    return boom('unscripted command');
+  };
+}
+
+/** A runner/ directory in the old layout: package files and a real node_modules directory. */
+function runnerDir({ deps = DEPS } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'casa-upd-dir-'));
+  writeFileSync(join(dir, 'package.json'), '{"name":"casa-runner"}\n');
+  writeFileSync(join(dir, 'package-lock.json'), LOCK_OLD);
+  fakeInstall(dir, deps);
+  return dir;
+}
+
+/**
+ * A scripted git + npm + node over a real runner/ directory. `fail` names a
+ * step that fails: 'npm', 'smoke', 'fetch'. `lock`: origin/main's lockfile.
+ */
+function fakeRun({ dirty = [], branch = 'main', origin = NEW, fail = null, lock = LOCK_NEW, deps } = {}) {
+  const st = { head: OLD, calls: [], npm: 0, npmCwd: [] };
+  const dir = runnerDir({ deps });
+  const tools = fakeTools(st, { fail });
+  const run = async (cmd, args, o) => {
+    const line = `${cmd === process.execPath ? 'node' : cmd} ${args[2] === RESOLVE ? '<import check>' : args.join(' ')}`;
     st.calls.push(line);
     const out = (stdout = '') => ({ stdout, stderr: '' });
     const boom = (m) => { throw new Error(`${line.slice(0, 60)}: ${m}`); };
     if (cmd === 'git') {
       const [a, b] = args;
       if (a === 'rev-parse' && b === '--show-toplevel') return out('/srv/casa-runner\n');
+      if (a === 'rev-parse' && b === '--show-prefix') return out('runner/\n');
       if (a === 'rev-parse' && b === 'HEAD') return out(`${st.head}\n`);
       if (a === 'rev-parse' && b === '--abbrev-ref') return out(`${branch}\n`);
       if (a === 'rev-parse' && b === 'refs/remotes/origin/main') return out(`${origin}\n`);
@@ -47,22 +96,14 @@ function fakeRun({ dirty = [], branch = 'main', origin = NEW, fail = null } = {}
       if (a === 'fetch') return fail === 'fetch' ? boom('could not resolve host') : out();
       if (a === 'merge-base') return args[2] === OLD ? out() : boom('not ancestor');
       if (a === 'rev-list') return out('3\n');
+      if (a === 'show') return out(b.endsWith('package-lock.json') ? lock : '{"name":"casa-runner"}\n');
       if (a === 'merge') { st.head = args.at(-1); return out(); }
       if (a === 'reset') { st.head = args.at(-1); return out(); }
       return boom('unscripted git');
     }
-    if (cmd === 'npm') {
-      st.npm += 1;
-      if (fail === 'npm-always' || (fail === 'npm' && st.npm === 1)) return boom('npm ERR! code EBUSY');
-      return out();
-    }
-    if (cmd === process.execPath) {
-      if (args[0] === '--check') return out();
-      if (args[0] === '--input-type=module') return fail === 'smoke' ? boom('SyntaxError: Unexpected token') : out('smoke ok\n');
-    }
-    return boom('unscripted command');
+    return tools(cmd, args, o);
   };
-  return { st, run };
+  return { st, run, dir };
 }
 
 function fakeLink() {
@@ -84,7 +125,7 @@ const config = parseConfig(JSON.stringify({
 
 async function makeRunner(fr, { sdk = fakeSdk(), link = fakeLink(), flushMs, ...extra } = {}) {
   const exits = [];
-  const updater = new Updater({ run: fr.run, runnerDir: '/srv/casa-runner/runner', configPath: '/cfg/config.jsonc', node: process.execPath });
+  const updater = new Updater({ run: fr.run, runnerDir: fr.dir, configPath: '/cfg/config.jsonc', node: process.execPath, fs: fr.fs, renameRetryMs: 1 });
   const code = await updater.version();
   const r = new Runner({ config, sdk, z: fakeZ, link, readToken: () => TOKEN, parentEnv: { PATH: '/bin', HOME: root }, log: () => {}, updater, code, exit: (c) => exits.push(c), exitDelayMs: 5, flushMs, ...extra });
   const req = async (op, args = {}) => {
@@ -150,7 +191,7 @@ test('version(): not a checkout is reported, not thrown', async () => {
   await assert.rejects(u.check(), UpdateRefused);
 });
 
-test('self_update success: fetch, ff-only merge to origin/main, npm ci, smoke; old → new; exits 42', async () => {
+test('self_update success: fetch, npm ci into a NEW install dir, node_modules relinked, ff-only merge, smoke; old → new; exits 42', async () => {
   const fr = fakeRun();
   const { r, req, exits, frames } = await makeRunner(fr);
   const res = await req('self_update', {});
@@ -160,16 +201,30 @@ test('self_update success: fetch, ff-only merge to origin/main, npm ci, smoke; o
   await until(() => exits.length);
   assert.deepEqual(exits, [EXIT_UPDATED]);
   assert.equal(EXIT_UPDATED, 42);
-  const seq = fr.st.calls.filter((c) => !/rev-parse|status|^git log|merge-base|rev-list/.test(c));
+  const seq = fr.st.calls.filter((c) => !/rev-parse|status|^git log|merge-base|rev-list|import check/.test(c));
   assert.deepEqual(seq, [
     'git fetch --quiet origin main',
-    `git merge --ff-only --quiet ${NEW}`,
+    `git show ${NEW}:runner/package.json`,
+    `git show ${NEW}:runner/package-lock.json`,
     'npm ci --omit=dev --no-audit --no-fund',
+    `git merge --ff-only --quiet ${NEW}`,
     'node --check src/main.mjs',
     `node --input-type=module -e ${SMOKE} /cfg/config.jsonc`,
   ]);
+  // npm ran in its own new directory, never in runner/, and node_modules now links to it.
+  const inst = fr.st.npmCwd[0];
+  assert.equal(dirname(inst), join(fr.dir, '.deps'));
+  assert.match(basename(inst), new RegExp(`^${lockHash(LOCK_NEW)}-`));
+  assert.equal(readFileSync(join(inst, 'package-lock.json'), 'utf8'), LOCK_NEW);
+  assert.equal(JSON.parse(readFileSync(join(inst, MARKER), 'utf8')).hash, lockHash(LOCK_NEW));
+  assert.ok(lstatSync(join(fr.dir, 'node_modules')).isSymbolicLink());
+  assert.equal(resolve(fr.dir, readlinkSync(join(fr.dir, 'node_modules'))), join(inst, 'node_modules'));
+  // The old plain directory was moved aside whole, not deleted.
+  const aside = readdirSync(fr.dir).filter((n) => n.startsWith(LEGACY));
+  assert.equal(aside.length, 1);
+  assert.ok(existsSync(join(fr.dir, aside[0], 'ws', 'package.json')));
   const f = frames();
-  assert.deepEqual(f.map((x) => x.step), ['fetch', 'merge', 'npm', 'smoke', 'done', 'restart']);
+  assert.deepEqual(f.map((x) => x.step), ['fetch', 'npm', 'merge', 'smoke', 'done', 'restart']);
   assert.ok(f.every((x) => x.id === res.data.id));
   const last = f.at(-1);
   assert.equal(last.state, 'done');
@@ -352,7 +407,7 @@ test('MID-TURN: Update anyway first, message second (same tick): the idle sessio
   let release;
   const gate = new Promise((res) => { release = res; });
   const slow = async (cmd, args, o) => { if (cmd === 'npm') await gate; return fr.run(cmd, args, o); };
-  const { r, req, both, exits, sdk } = await makeRunner({ run: slow });
+  const { r, req, both, exits, sdk } = await makeRunner({ ...fr, run: slow });
   assert.equal((await req('start', { sid: SID2, project: 'proj', mode: 'default', content: 'say hi' })).ok, true);
   await until(() => r.live(SID2)?.status === 'idle');
   const [upd, sent] = await both(['self_update', { force: true }], ['send', { sid: SID2, cwd: proj, mode: 'default', content: 'Plugged in' }]);
@@ -420,47 +475,108 @@ test('FLUSH: the update waits for casa to ack every queued event before the tree
   assert.ok(link.durable.some((f) => f.sid === SID2 && f.e?.k === 'text' && f.e.text === 'Hi there'), 'the reply was queued before the close');
 });
 
-test('self_update: npm ci fails → reset --hard to the old commit, npm ci again, stays up, reports', async () => {
+test('self_update: npm ci fails → nothing changed (no merge, live node_modules untouched), npm\'s last lines in the error and runner.log, stays up', async () => {
   const fr = fakeRun({ fail: 'npm' });
-  const { r, req, exits, frames } = await makeRunner(fr);
+  const logFile = join(mkdtempSync(join(tmpdir(), 'casa-upd-log-')), 'runner.log');
+  const { r, req, exits, frames } = await makeRunner(fr, { updateLogFile: logFile });
   assert.equal((await req('self_update')).data.started, true);
   await until(() => frames().some((f) => f.state === 'failed'));
-  const tail = fr.st.calls.slice(fr.st.calls.indexOf('npm ci --omit=dev --no-audit --no-fund'));
-  assert.deepEqual(tail.slice(0, 3), ['npm ci --omit=dev --no-audit --no-fund', `git reset --hard --quiet ${OLD}`, 'npm ci --omit=dev --no-audit --no-fund']);
+  assert.ok(!fr.st.calls.some((c) => /merge --ff-only|reset/.test(c)), 'the checkout never moved');
   assert.equal(fr.st.head, OLD);
+  assert.ok(lstatSync(join(fr.dir, 'node_modules')).isDirectory() && !lstatSync(join(fr.dir, 'node_modules')).isSymbolicLink(), 'node_modules is the same plain directory');
+  for (const d of DEPS) assert.ok(existsSync(join(fr.dir, 'node_modules', d, 'package.json')), d);
+  assert.deepEqual(readdirSync(join(fr.dir, '.deps')), [], 'the half-built install was removed');
   const f = frames().at(-1);
   assert.equal(f.state, 'failed');
-  assert.match(f.error, /EBUSY/);
-  assert.equal(f.rolled_back, true);
+  assert.match(f.error, /^npm ci failed in \.deps.* the live node_modules was not touched\n/);
+  assert.match(f.error, /npm error syscall unlink$/, 'npm\'s own last line is in the error');
+  assert.ok(f.error.length <= 1500);
+  assert.equal(f.rolled_back, true, 'casa must not say "Rollback failed": nothing was left changed');
+  assert.equal(f.rollback_error, null);
   assert.equal(f.to, OLD);
+  assert.match(frames().find((x) => x.step === 'failed').text, /^Nothing changed; still on aaaaaaa; node_modules checked: @anthropic-ai\/claude-agent-sdk, ws, zod import/);
   assert.deepEqual(exits, [], 'no restart: still on the old code');
   assert.equal(r.updating, null);
   assert.equal(r.hello().code.commit, OLD);
-  assert.ok(frames().some((x) => x.step === 'rollback'));
+  // runner.log: the summary and npm's last 40 lines, not only a log file path.
+  const log = readFileSync(logFile, 'utf8');
+  assert.match(log, /\[runner\] update FAILED \(nothing left changed: old commit and node_modules checked\): npm ci failed/);
+  assert.match(log, /\[npm\] npm error syscall unlink/);
+  assert.match(log, /\[npm\] npm error line 13\n/);
+  assert.ok(!/npm error line 12\n/.test(log), 'the last 40 lines, not all of them');
 });
 
-test('self_update: the smoke check fails → rolled back, no restart', async () => {
+test('self_update: the smoke check fails → node_modules points back at the old install, reset --hard, checked; no restart', async () => {
   const fr = fakeRun({ fail: 'smoke' });
   const { req, exits, frames } = await makeRunner(fr);
   await req('self_update');
   await until(() => frames().some((f) => f.state === 'failed'));
   assert.ok(fr.st.calls.includes(`git reset --hard --quiet ${OLD}`));
-  assert.equal(fr.st.calls.filter((c) => c.startsWith('npm ci')).length, 2);
+  assert.equal(fr.st.calls.filter((c) => c.startsWith('npm ci')).length, 1, 'the rollback needs no npm');
   assert.equal(fr.st.head, OLD);
+  const nm = lstatSync(join(fr.dir, 'node_modules'));
+  assert.ok(nm.isDirectory() && !nm.isSymbolicLink(), 'the legacy directory is back in place');
+  assert.ok(existsSync(join(fr.dir, 'node_modules', 'ws', 'package.json')));
+  assert.equal(readdirSync(fr.dir).filter((n) => n.startsWith(LEGACY)).length, 0);
   assert.match(frames().at(-1).error, /SyntaxError/);
   assert.equal(frames().at(-1).rolled_back, true);
+  assert.match(frames().find((x) => x.step === 'failed').text, /^Rolled back; still on aaaaaaa; node_modules checked/);
   assert.deepEqual(exits, []);
 });
 
-test('self_update: a failed rollback is said loudly; a failed fetch changes nothing', async () => {
-  const fr = fakeRun({ fail: 'npm-always' });
+test('self_update: already in the link layout: the old install is never touched; a failure points the link back to it', async () => {
+  const fr = fakeRun({ fail: 'smoke' });
+  // Convert the fixture to the new layout first (what a previous update leaves).
+  const d = new Deps({ dir: fr.dir, run: fr.run });
+  await d.ensure();
+  const before = readlinkSync(join(fr.dir, 'node_modules'));
+  const { req, frames } = await makeRunner(fr);
+  await req('self_update');
+  await until(() => frames().some((f) => f.state === 'failed'));
+  assert.equal(readlinkSync(join(fr.dir, 'node_modules')), before, 'pointed back at the old install');
+  assert.ok(existsSync(join(fr.dir, before, 'ws', 'package.json')));
+  assert.equal(frames().at(-1).rolled_back, true);
+});
+
+test('self_update: an unchanged lockfile reuses its install: no npm at all', async () => {
+  const fr = fakeRun({ lock: LOCK_OLD });
+  await new Deps({ dir: fr.dir, run: fr.run }).ensure();
+  const link = readlinkSync(join(fr.dir, 'node_modules'));
+  fr.st.npm = 0;
+  const { req, exits, frames } = await makeRunner(fr);
+  await req('self_update');
+  await until(() => exits.length);
+  assert.equal(fr.st.npm, 0);
+  assert.match(frames().find((x) => x.step === 'npm').text, /^Dependencies unchanged; reusing \.deps/);
+  assert.equal(readlinkSync(join(fr.dir, 'node_modules')), link);
+});
+
+test('self_update: a legacy node_modules that cannot be moved aside (a running claude.exe) aborts BEFORE any change, saying so', async () => {
+  const fr = fakeRun();
+  fr.fs = { ...fsp, rename: async (a, b) => { if (a === join(fr.dir, 'node_modules')) { const e = new Error('EPERM: operation not permitted, rename'); e.code = 'EPERM'; throw e; } return fsp.rename(a, b); } };
+  const { req, frames, exits } = await makeRunner(fr);
+  await req('self_update');
+  await until(() => frames().some((f) => f.state === 'failed'));
+  assert.ok(!fr.st.calls.some((c) => /merge --ff-only|reset/.test(c)));
+  assert.ok(lstatSync(join(fr.dir, 'node_modules')).isDirectory() && !lstatSync(join(fr.dir, 'node_modules')).isSymbolicLink());
+  const f = frames().at(-1);
+  assert.match(f.error, /plain directory \(the old layout\) and could not be moved aside \(EPERM\).*Nothing was changed/);
+  assert.match(f.error, /repair-node-modules\.ps1/);
+  assert.equal(f.rolled_back, true);
+  assert.deepEqual(exits, []);
+});
+
+test('self_update: a broken node_modules is named in the "needs a hand" message; a failed fetch changes nothing', async () => {
+  // The Work PC after 2026-12-09: a plain node_modules with ws gone.
+  const fr = fakeRun({ fail: 'npm', deps: ['@anthropic-ai/claude-agent-sdk', 'zod'] });
   const { req, frames, exits } = await makeRunner(fr);
   await req('self_update');
   await until(() => frames().some((f) => f.state === 'failed'));
   const f = frames().at(-1);
   assert.equal(f.rolled_back, false);
-  assert.match(f.rollback_error, /EBUSY/);
-  assert.ok(frames().some((x) => /ROLLBACK FAILED/.test(x.text)));
+  assert.match(f.rollback_error, /runner\/node_modules is missing ws \(ERR_MODULE_NOT_FOUND\)/);
+  const text = frames().find((x) => x.step === 'failed').text;
+  assert.match(text, /^ROLLBACK FAILED: runner\/node_modules is missing ws \(ERR_MODULE_NOT_FOUND\)\. The runner is still running aaaaaaa from memory, but needs a hand before its next restart: run `node src\/deps\.mjs repair`/);
   assert.deepEqual(exits, []);
 
   const nf = fakeRun({ fail: 'fetch' });
@@ -469,6 +585,7 @@ test('self_update: a failed rollback is said loudly; a failed fetch changes noth
   await until(() => h.frames().some((x) => x.state === 'failed'));
   assert.ok(!nf.st.calls.some((c) => /merge --ff-only|reset|npm/.test(c)));
   assert.match(h.frames().at(-1).error, /could not resolve host/);
+  assert.equal(h.frames().at(-1).rolled_back, true, 'a failed fetch is not a failed rollback');
 });
 
 test('self_update: a second request while one runs is refused', async () => {
@@ -476,7 +593,7 @@ test('self_update: a second request while one runs is refused', async () => {
   let release;
   const gate = new Promise((r) => { release = r; });
   const slow = async (cmd, args, o) => { if (cmd === 'npm') await gate; return fr.run(cmd, args, o); };
-  const { req, exits } = await makeRunner({ run: slow });
+  const { req, exits } = await makeRunner({ ...fr, run: slow });
   assert.equal((await req('self_update')).data.started, true);
   const again = await req('self_update');
   assert.equal(again.ok, false);
@@ -495,18 +612,21 @@ test('real git: fast-forwards a checkout to its origin\'s main; refuses a diverg
   git(seed, 'config', 'user.name', 'Test'); git(seed, 'config', 'user.email', 'test@example.invalid');
   mkdirSync(join(seed, 'runner'));
   writeFileSync(join(seed, 'runner', 'package.json'), '{}\n');
+  writeFileSync(join(seed, 'runner', 'package-lock.json'), LOCK_OLD);
   git(seed, 'add', '.'); git(seed, 'commit', '-q', '-m', 'one');
   git(seed, 'remote', 'add', 'origin', origin); git(seed, 'push', '-q', 'origin', 'main');
   const box = join(base, 'box');
   execFileSync('git', ['clone', '-q', origin, box], { env: GIT_ENV });
   const old = git(box, 'rev-parse', 'HEAD');
   writeFileSync(join(seed, 'runner', 'new.txt'), 'x\n');
+  writeFileSync(join(seed, 'runner', 'package-lock.json'), LOCK_NEW);
   git(seed, 'add', '.'); git(seed, 'commit', '-q', '-m', 'two'); git(seed, 'push', '-q', 'origin', 'main');
   const head = git(seed, 'rev-parse', 'HEAD');
 
   const real = makeRun({ env: GIT_ENV });
   const calls = [];
-  const run = (cmd, args, o) => { calls.push(cmd); return cmd === 'git' ? real(cmd, args, o) : Promise.resolve({ stdout: '', stderr: '' }); };
+  const tools = fakeTools({ npm: 0, npmCwd: [] });
+  const run = (cmd, args, o) => { calls.push(cmd); return cmd === 'git' ? real(cmd, args, o) : tools(cmd, args, o); };
   const u = new Updater({ run, runnerDir: join(box, 'runner') });
   const v = await u.check();
   assert.equal(v.commit, old);
@@ -517,6 +637,11 @@ test('real git: fast-forwards a checkout to its origin\'s main; refuses a diverg
   assert.equal(res.commits, 1);
   assert.equal(git(box, 'rev-parse', 'HEAD'), head);
   assert.ok(calls.includes('npm'));
+  // The lockfile npm installed from is origin/main's, read out of git before the merge.
+  const inst = resolve(join(box, 'runner'), readlinkSync(join(box, 'runner', 'node_modules')), '..');
+  assert.equal(readFileSync(join(inst, 'package-lock.json'), 'utf8'), LOCK_NEW);
+  // The link and the install dir are untracked: the checkout is still clean.
+  assert.equal((await u.check()).dirty, false);
 
   // A tracked edit: refused by the real `git status`.
   writeFileSync(join(box, 'runner', 'package.json'), '{"x":1}\n');

@@ -24,9 +24,11 @@ This session's own Claude Code binary lives in
 `C:\casa-runner\runner\node_modules\@anthropic-ai\claude-agent-sdk-win32-x64`.
 Windows will not delete a running `.exe`, so `npm ci` from inside this session
 would fail halfway, leaving `node_modules` half-deleted under the live
-runner. Instead, step 2 marks the install as stale, and the supervisor runs
-`npm ci --omit=dev` in step 4. It does that **after** it has stopped the old
-runner, so nothing holds those files any more.
+runner. Instead the supervisor, in step 4, runs `node src\deps.mjs ensure`
+**after** it has stopped the old runner: it builds a fresh install in
+`runner\.deps\` and swaps the plain `node_modules` directory for a junction
+to it (runner/README.md, "Dependencies"). Since then nothing ever runs npm
+inside the live `node_modules`.
 
 ## 0. Facts (read-only)
 
@@ -67,15 +69,10 @@ Test-Path "$Repo\runner\windows\casa-runner.ps1", "$Repo\runner\windows\install-
 A second run prints "Already up to date". The old runner keeps running the old
 code from memory throughout.
 
-## 2. npm ci (deferred to the supervisor)
+## 2. Dependencies (deferred to the supervisor)
 
-```powershell
-$Repo = 'C:\casa-runner'
-# Mark the install stale so the supervisor runs `npm ci --omit=dev` before it
-# starts the new runner, whether or not package-lock.json changed. Removing
-# npm's hidden lockfile does not disturb the running runner.
-Remove-Item -Force -ErrorAction SilentlyContinue "$Repo\runner\node_modules\.package-lock.json"
-```
+Nothing to do here: the supervisor's `deps.mjs ensure` converts the plain
+`node_modules` directory at its first start (step 4).
 
 ## 3. Install the supervisor task
 
@@ -107,7 +104,7 @@ outside this session. It:
 
 1. starts `casa-runner-supervisor`, whose supervisor stops the old runner
    (this session then shows as *lost* in casa; resume it later if needed),
-   runs `npm ci --omit=dev`, and starts the new runner;
+   runs `node src\deps.mjs ensure`, and starts the new runner;
 2. two minutes later, checks that the supervisor is running. If it is not
    (a policy, a missing node), it disables the new task and re-enables and
    starts the old one, so the PC is not left without a runner;

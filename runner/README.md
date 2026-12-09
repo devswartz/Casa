@@ -71,7 +71,7 @@ way `/opt/casa` is:
 ```
 sudo git clone https://github.com/devswartz/Casa /opt/casa-runner
 sudo chown -R agent:agent /opt/casa-runner
-cd /opt/casa-runner/runner && npm ci --omit=dev
+cd /opt/casa-runner/runner && node src/deps.mjs ensure    # npm ci into .deps/, node_modules -> it (see "Dependencies")
 ```
 
 **The runner's secret** (>= 32 characters). It goes on BOTH sides; casa gets
@@ -112,7 +112,8 @@ journalctl -u casa-runner -f
 runner's commit against casa's build ("up to date" / "N commits behind") and
 an **Update** button (see "Remote update" below). systemd's `Restart=always`
 starts the new code when the runner exits 42. By hand, the same thing is
-`git -C /opt/casa-runner pull && (cd /opt/casa-runner/runner && npm ci --omit=dev) && sudo systemctl restart casa-runner`.
+`git -C /opt/casa-runner pull && (cd /opt/casa-runner/runner && node src/deps.mjs ensure) && sudo systemctl restart casa-runner`.
+Never `npm ci` inside `runner/` on a runner (see "Dependencies").
 A restart ends only the phone-started sessions. casa shows any that were
 mid-turn as `lost`, and they resume from the phone. **This is not
 `claude-agent.service`, and nothing here touches it.**
@@ -123,15 +124,16 @@ The same checkout and config as CT105, under `C:\casa-runner`. Windows has no
 systemd, so a small supervisor does its job: `runner\windows\casa-runner.ps1`
 starts node, starts it again whenever it exits (at once after an update's exit
 42; otherwise after 5 s, doubling while it keeps dying within a minute, up to
-5 min), runs `npm ci --omit=dev` first whenever `node_modules` is missing or
-older than `package-lock.json`, and stops any runner left over from before it
+5 min), runs `node src\deps.mjs ensure` before each start (node_modules must
+be a junction to a complete install of the current lockfile; see
+"Dependencies"), and stops any runner left over from before it
 started. A Task Scheduler task runs it at logon.
 
 **Install** (PowerShell, as Devon, not elevated):
 
 ```
 git clone https://github.com/devswartz/Casa C:\casa-runner
-cd C:\casa-runner\runner; npm ci --omit=dev
+cd C:\casa-runner\runner; node src\deps.mjs ensure
 # secret and config as for CT105, e.g. C:\Users\Devon\.config\casa-runner\config.jsonc
 powershell -NoProfile -ExecutionPolicy Bypass -File C:\casa-runner\runner\windows\install-task.ps1 -Config C:\Users\Devon\.config\casa-runner\config.jsonc -Start
 ```
@@ -191,8 +193,8 @@ starts the new task now.
 **Update**: casa's Update button, as on CT105. The runner exits 42 and the
 supervisor starts the new code. By hand: `git -C C:\casa-runner pull`, then
 `Stop-ScheduledTask casa-runner-supervisor; Start-ScheduledTask casa-runner-supervisor`.
-The supervisor runs `npm ci` itself when the lockfile changed, and stops the
-old node at its start. **The first update of a runner that predates `update1`**
+The supervisor brings the dependencies up to date itself (`deps.mjs ensure`),
+and stops the old node at its start. **The first update of a runner that predates `update1`**
 is a one-off: [windows/BOOTSTRAP.md](windows/BOOTSTRAP.md).
 
 **Logs**: `%LOCALAPPDATA%\casa-runner\runner.log` (the runner's output and
@@ -242,18 +244,92 @@ op `self_update {force?}`. The runner answers at once:
   `runner_updating: …`, which casa treats as retryable: it holds the message
   and delivers it at the next hello. The link's outbox is drained (acked by
   casa) before the tree changes and before the exit.
-- `{started: true, id, from}`. Then: `git fetch origin main`,
-  `git merge --ff-only <origin/main's sha>`, `npm ci --omit=dev`,
-  `node --check src/main.mjs`, and a smoke run of the NEW code that imports
+- `{started: true, id, from}`. Then: `git fetch origin main`; origin/main's
+  `package.json` and `package-lock.json` read out of git (`git show`) and
+  installed into a NEW directory beside the live one, or an existing install
+  of the same lockfile reused (no npm at all); `node_modules` pointed at it
+  (see "Dependencies"); `git merge --ff-only <origin/main's sha>`;
+  `node --check src/main.mjs`; and a smoke run of the NEW code that imports
   every module and the three dependencies and parses the live config. Each
   step is an ephemeral `update` frame (`{id, state, step, text, from, to}`)
-  that casa shows on the machine's card. **Any failure** resets the checkout
-  to the old commit and runs `npm ci` again, and the runner stays up on the
-  code it has in memory: "Update failed: … Still on <old>". **Success** sends
+  that casa shows on the machine's card.
+- **Any failure** leaves the machine as it was. A failed `npm ci` has changed
+  nothing (no merge yet; the live `node_modules` is never touched): "Nothing
+  changed". A later failure points `node_modules` back at the old install
+  and resets the checkout to the old commit: "Rolled back". Either way the
+  runner then checks that the old code's dependencies all import and says
+  so ("node_modules checked: … import"); the runner stays up on the code it
+  has in memory, and casa shows "Update failed: … Still on <old>". The error
+  starts with one summary line, then npm's own last lines (as many as fit
+  casa's 1500 characters); runner.log gets the summary and npm's last 40
+  lines, written straight to the supervisor's log file (`CASA_RUNNER_LOG`) as
+  well, because npm keeps only its last ten debug logs. If the check finds a
+  dependency missing, the update says `ROLLBACK FAILED: runner/node_modules is
+  missing ws (ERR_MODULE_NOT_FOUND)…` with what to run, and casa's card says
+  the checkout needs a hand before its next restart. A legacy plain
+  `node_modules` directory that cannot be moved aside (a session's claude.exe
+  runs from it) aborts the update before any change, saying so. **Success** sends
   `state: done` with `from → to`, and the process exits **42**. systemd, or
   the Windows supervisor, starts the new code, and its hello confirms the new
   commit. While an update runs, the runner refuses new sessions and usage
   probes.
+
+## Dependencies: installs beside the live one, `node_modules` a junction
+
+**Never run `npm ci` inside a runner's `runner/`.** On 2026-12-09 the Work PC's
+update ran `npm ci` in `C:\casa-runner\runner` while the runner ran; npm
+emptied most of `node_modules`, then died on `EPERM` unlinking
+`@anthropic-ai\claude-agent-sdk-win32-x64\claude.exe`, which every live
+session is running. The rollback's `npm ci` failed the same way, leaving `ws`
+gone and a runner that would crash at its next restart. Renaming a directory
+that holds a running `.exe` fails on NTFS too, so "install then rename into
+place" is no answer either. `npm ci` through a link also empties the link's
+target, so it must not run there either.
+
+`src/deps.mjs` (node builtins only, so it works with `node_modules` broken):
+
+- `runner/.deps/<lockhash>-<id>/` holds one complete install per lockfile:
+  `package.json` and `package-lock.json` copied in, `npm ci --omit=dev` run
+  THERE (a fresh directory nothing runs from, so nothing can lock it), every
+  dependency import-checked, and only then marked done (`.casa-deps.json`). A
+  failed build is removed and never reused. The lockfile hash ignores CRLF.
+- `runner/node_modules` is a **directory junction** on Windows (no admin
+  rights needed), a relative symlink on Linux, pointing at
+  `.deps/<…>/node_modules`. Node resolves `ws` through it and then works from
+  the real path inside the complete install (the layout pnpm uses on Windows).
+  Switching installs repoints the link (Linux: an atomic rename; Windows:
+  remove the junction, make the new one). Removing a junction never touches its
+  target, so a claude.exe still running from the old install keeps running.
+- At every start the runner deletes installs other than the linked one, and
+  old legacy directories, best-effort: anything still held stays for the next
+  start. An unmarked install younger than an hour may be a build in progress
+  and is left.
+- **Legacy layout** (a plain `node_modules` directory, as `npm ci` makes): it
+  is moved aside to `node_modules.legacy-<id>` the first time an install is
+  pointed at, by an update or by the supervisor at a restart (nothing holds it
+  then). If it cannot be moved, nothing is changed and the reason is said.
+
+CLI, from `runner/`: `node src/deps.mjs ensure` (make `node_modules` a link to
+a complete install of the current lockfile; reuse when it already is; then
+clean up), `repair` (always build fresh and relink; see below), `gc`,
+`check` (do all dependencies import from here?). `runner/.gitignore` ignores
+`node_modules`, `.deps/` and the legacy directories.
+
+**Repair on Windows**, while the runner and its sessions keep running:
+`powershell -NoProfile -ExecutionPolicy Bypass -File C:\casa-runner\runner\windows\repair-node-modules.ps1`.
+It lists the claude.exe processes running from `runner\`, then runs
+`deps.mjs repair`: a fresh install in `.deps\`, then
+- `node_modules` already a junction: repointed;
+- `node_modules` a plain directory nothing runs from: renamed aside, junction
+  made;
+- a plain directory a session's claude.exe runs from (cannot be renamed): it is
+  filled in from the new install package by package: each package that can be
+  moved aside becomes a junction into the install (this restores a missing
+  `ws`); the package holding the running claude.exe stays, and the output says
+  so and whether its version matches the lockfile. The supervisor converts the
+  directory to a junction at the next restart.
+It ends by checking every dependency imports and exits 1 naming what is still
+missing. It stops nothing. On Linux the same is `node src/deps.mjs repair`.
 
 ## Update when idle: drain, then update (feature `drain1`)
 
