@@ -220,10 +220,13 @@ const guest = (v = {}) => Object.entries({
 
 test('capacity: meters, headroom and thresholds', () => {
   const c = buildCapacity({ now: guest(), cpuPeak: [s({}, 0.2)], memPeak: [s({}, 1024 ** 3)] });
-  assert.deepEqual(c.meters.map((m) => m.label), ['CPU', 'Memory', 'Disk']);
+  assert.deepEqual(c.meters.map((m) => m.label), ['CPU', 'Memory', 'Server disk']);
   assert.equal(c.meters[0].value, '5.0%');
   assert.match(c.meters[0].sub, /of 4 cores · peak 20.0% today/);
-  assert.match(c.meters[1].sub, /3.5 GB free/);
+  assert.match(c.meters[1].sub, /3.5 GiB free/);
+  assert.equal(c.meters[2].value, '9.0 GiB');
+  assert.match(c.meters[2].sub, /used of 10.0 GiB · 1.0 GiB free/);
+  assert.match(c.meters[2].hint, /separate pool/);
   assert.equal(c.meters[2].state, 'bad');   // 90% disk
   assert.equal(c.meters[0].state, 'ok');
 });

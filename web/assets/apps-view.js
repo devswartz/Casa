@@ -187,7 +187,7 @@ function capacityHtml(c) {
   return sec('Capacity', 'CT115', `<div class="nmeters">${c.meters.map((m) => `<div class="nmeter ${m.state}">
       <span class="nmh"><em>${esc(m.label)}</em><b>${esc(m.value)}</b></span>
       <span class="track"><i style="width:${Math.max(1, Math.min(100, m.pct)).toFixed(1)}%"></i></span>
-      <s>${esc(m.sub)}</s></div>`).join('')}</div>`);
+      <s>${esc(m.sub)}</s>${m.hint ? `<s>${esc(m.hint)}</s>` : ''}</div>`).join('')}</div>`);
 }
 
 function notiveloHtml(d) {

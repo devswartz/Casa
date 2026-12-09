@@ -313,7 +313,7 @@ export interface UptimeBlock {
   localDay?: number | null;
 }
 
-export interface Meter { label: string; pct: number; value: string; sub: string; state: State }
+export interface Meter { label: string; pct: number; value: string; sub: string; hint?: string; state: State }
 export interface CapacityBlock { error?: string; meters?: Meter[] }
 
 export interface Fault { text: string; state: State; /** opens the "more" section */ detail: boolean }
@@ -789,7 +789,7 @@ export interface CapacityInput {
 }
 
 function gib(v: number): string {
-  return v >= 1024 ** 3 ? `${(v / 1024 ** 3).toFixed(1)} GB` : `${Math.round(v / 1024 ** 2)} MB`;
+  return v >= 1024 ** 3 ? `${(v / 1024 ** 3).toFixed(1)} GiB` : `${Math.round(v / 1024 ** 2)} MiB`;
 }
 
 export function buildCapacity(i: CapacityInput): CapacityBlock {
@@ -831,8 +831,9 @@ export function buildCapacity(i: CapacityInput): CapacityBlock {
         state: level(memPct, 80, 90),
       },
       {
-        label: 'Disk', pct: diskPct, value: `${gib(disk)}`,
-        sub: `of ${gib(diskSize)} · ${gib(diskSize - disk)} free`,
+        label: 'Server disk', pct: diskPct, value: `${gib(disk)}`,
+        sub: `used of ${gib(diskSize)} · ${gib(diskSize - disk)} free`,
+        hint: 'The server\'s own system disk. Backups and uploads are on a separate pool.',
         state: level(diskPct, 80, 90),
       },
     ],
@@ -1003,7 +1004,7 @@ async function notiveloDetail(): Promise<AppDetail> {
       'notivelo_sessions_active', 'notivelo_pages_total', 'notivelo_notebooks_total',
       'notivelo_pages_trashed', 'notivelo_tasks', 'notivelo_comments_total',
       'notivelo_workspaces_total', 'notivelo_teams_total', 'notivelo_page_versions_total',
-      'sum by (env) (notivelo_db_file_bytes)', 'notivelo_files_bytes', 'notivelo_files_total',
+      'sum by (env) (notivelo_db_size_bytes) or sum by (env) (notivelo_db_file_bytes)', 'notivelo_files_bytes', 'notivelo_files_total',
       'notivelo_backup_last_bytes', 'notivelo_backup_last_seconds', 'notivelo_backup_count',
       'notivelo_request_latency_ms', 'notivelo_sockets', 'notivelo_process_uptime_seconds',
       'notivelo_build_info', 'notivelo_collector_up', 'notivelo_container_running',
@@ -1012,7 +1013,7 @@ async function notiveloDetail(): Promise<AppDetail> {
     Promise.all([
       settle(range(REQ_RATE, 24, 900)),
       settle(range('notivelo_request_latency_ms{env="prod",stat="p95"}', 24, 900)),
-      settle(range('sum by (env) (notivelo_db_file_bytes{env="prod"})', 24 * 30, 21600)),
+      settle(range('sum by (env) (notivelo_db_size_bytes{env="prod"}) or sum by (env) (notivelo_db_file_bytes{env="prod"})', 24 * 30, 21600)),
     ] as const),
   ]);
   const pts = (x: Got<Point[]>): Point[] => (x instanceof Error ? [] : x);
