@@ -6,7 +6,8 @@ delivers no tracker events, so HA's Tractive entities freeze at their last value
 until the config entry is reloaded. Upstream issue
 [zhulik/aiotractive#238](https://github.com/zhulik/aiotractive/issues/238),
 fixed in aiotractive **2.1.1** (#241 "Fix the hanging of `Channel.listen()`"),
-which ships in **HA core 2026.12.1**. We ran 2026.11.3.
+which ships in **HA core 2026.12.1**. We ran 2026.11.3; HA was updated to
+2026.12.1 the same night (see below).
 
 ## What we saw
 
@@ -74,17 +75,35 @@ Tested on 2026-12-09:
 - The position was not faked on purpose, because that could trigger casa's
   "Miley left Home" alert.
 
+## HA core updated to 2026.12.1 (Devon approved, 2026-12-09 02:20 UTC)
+
+- The pre-update backup is `92a63672` ("Automatic backup 2026.11.3", 2026-12-08 20:20 local).
+  It is the restore point if a rollback is ever needed.
+- aiotractive in the container is now **2.1.1**. All 73 config entries are
+  `loaded`, as before. The automations are 28 on and 1 off, as before. The
+  watchdog is on. casa shows Miley fresh again (`report_ms` set, not
+  silent, battery 84).
+- New in the log after the update. None of it affects tracking:
+  - `sensor.miley_scratch_status` (a new Tractive health sensor in 2026.12)
+    fails to add: `state value 'occasional', which is not in the list of
+    options`. This is an upstream HA bug; that one entity is unavailable.
+  - `configuration.yaml:17`: `lovelace: mode: storage` "has been removed,
+    please remove it". It is harmless and the dashboards still load. Delete the
+    line at the next config edit.
+  - Not new: the HomeKit "Basement TV" startup error (`media_player.basement_tv`
+    was already missing before the update), the Alexa "communications settings"
+    warnings, and frigate's deprecated-constant warning.
+
 ## Still to do
 
-- **Update HA core to 2026.12.1** (aiotractive 2.1.1). That is the real fix;
-  the watchdog is a backstop. It needs the go-ahead, because a core update
-  restarts HA.
-- aiotractive and tractive debug logging was turned on at runtime
-  (`logger.set_level`). It is lost on an HA restart. Turn it off with
-  `logger.set_level {"aiotractive":"warning","homeassistant.components.tractive":"warning"}`.
+- Debug logging for `aiotractive` was turned on again after the restart, to
+  confirm push works on 2.1.1. It is runtime-only and is lost on the next HA
+  restart. Turn it off with `logger.set_level {"aiotractive":"warning"}`.
 - casa: nothing to change. `People.reportMs()` reads `last_reported` from
   `state_changed` events, which a same-value write does not send. So in practice
   it is the time of the last *changed* value, and the 12 h `silent` rule still
   works. The note in `docs/pet-find.md` that "the battery sensor's
   `last_reported` moves on each real hardware report" is only half true: in HA
   it also moves on the 30-min refresh, but casa never sees those moves.
+- Keep the watchdog after 2.1.1. It is cheap (one REST probe every 2 h) and only
+  reloads when HA and the Tractive cloud disagree.
