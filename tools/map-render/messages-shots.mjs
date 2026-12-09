@@ -3,7 +3,8 @@
 // sent burst, the visible no-device error, the dog's card (no button), a deep-linked
 // check-in answered with "I'm okay", and Vida's own view (member: Home/Media/Map only).
 //   PLAYWRIGHT=/path/to/playwright/index.mjs node tools/map-render/messages-shots.mjs [outdir]
-const { chromium, devices } = await import(process.env.PLAYWRIGHT || 'playwright');
+const pw = await import(process.env.PLAYWRIGHT || 'playwright');
+const { devices } = pw; const chromium = process.env.WEBKIT ? pw.webkit : pw.chromium;
 const { startMock } = await import('../movies-render/mock.mjs');
 const { mkdirSync } = await import('node:fs');
 
@@ -38,11 +39,12 @@ const T = await startMock('web', { surfaces: ['people', 'media'], extra: async (
   if (p === '/api/v1/messages') { json(res, 200, { messages: [{ id: 3, ts: NOW - 3_600_000, mine: true, text: 'Thought you’d want a smile 🌸✨', result: 'sent' }, { id: 4, ts: NOW - 3_500_000, mine: false, text: '🥰', result: 'sent' }] }); return true; }
   if (p === '/api/v1/messages/7') { json(res, 200, note); return true; }
   if (p === '/api/v1/messages/7/reply') { S.replies.push(B); json(res, 200, { ok: true, id: 8, kind: B.kind, text: 'Devon is okay · near Main St, just now', sent: 1 }); return true; }
+  if (/^\/api\/v1\/people\/\w+\/message\/propose$/.test(p)) { const L = ['Miss you! 💕🥰', 'You’re my favourite person 🌹✨💖', 'Sending you a hug 🤗🌸', '💕🫶✨']; S.pi = ((S.pi ?? -1) + 1) % L.length; json(res, 200, { kind: 'love', text: L[S.pi] }); return true; }
   const m = /^\/api\/v1\/people\/(\w+)\/message$/.exec(p);
   if (m && req.method === 'POST') {
     S.posts.push({ to: m[1], ...B });
     if (!S.devices) { json(res, 409, { error: 'no_device', reason: 'Vida hasn’t enabled notifications in CasaHub.' }); return true; }
-    const text = B.kind === 'love' ? 'Just thinking about you 💕🫶' : B.kind === 'emoji' ? B.emoji : B.kind === 'text' ? B.text : 'check-in';
+    const text = B.kind === 'love' ? B.text : B.kind === 'emoji' ? B.emoji : B.kind === 'text' ? B.text : 'check-in';
     json(res, 200, { ok: true, id: 20 + S.posts.length, kind: B.kind, text, sent: 2 }); return true;
   }
   if (p.startsWith('/api/v1/tiles')) { res.writeHead(404); res.end(); return true; }
@@ -76,8 +78,14 @@ for (const [name, dev] of [['phone', devices['iPhone 14']], ['ipad', devices['iP
   check(`${name}: the note posts as kind text`, S.posts.at(-1)?.kind === 'text' && S.posts.at(-1)?.text === 'Can’t wait to see you tonight', JSON.stringify(S.posts.at(-1)));
   await page.click('[data-msg-emoji="🌙"]'); await page.waitForTimeout(150);
   check(`${name}: a picked heart posts as kind emoji`, S.posts.at(-1)?.kind === 'emoji' && S.posts.at(-1)?.emoji === '🌙');
+  const shown = await page.locator('.msg-prev').innerText();
+  await page.click('[data-msg-shuffle="vida"]'); await page.waitForTimeout(250);
+  const shown2 = await page.locator('.msg-prev').innerText();
+  check(`${name}: shuffle changes the previewed message`, shown && shown2 && shown !== shown2, `${shown} -> ${shown2}`);
+  await shot('02b-preview');
   await page.click('[data-msg-love="vida"]'); await page.waitForTimeout(250);
-  check(`${name}: one tap posts kind love`, S.posts.at(-1)?.kind === 'love');
+  check(`${name}: one tap posts kind love with exactly the previewed text`, S.posts.at(-1)?.kind === 'love' && S.posts.at(-1)?.text === shown2, JSON.stringify(S.posts.at(-1)));
+  check(`${name}: card says Sent: <text>`, (await page.locator('.msg-sent').innerText()).includes(shown2));
   check(`${name}: hearts float up`, (await page.locator('.msg-float').count()) > 0);
   await shot('03-sent');
   await page.waitForTimeout(1800);

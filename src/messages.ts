@@ -271,8 +271,8 @@ export class Messages {
    * The line avoids the last few this sender sent this recipient, so a run of
    * taps reads as a person, not a loop.
    */
-  loveBody(sender: string, recipient: string): string {
-    const recent = this.recentBodies(sender, recipient, 4);
+  loveBody(sender: string, recipient: string, avoidBodies: string[] = []): string {
+    const recent = [...avoidBodies, ...this.recentBodies(sender, recipient, 4)];
     const n = 2 + Math.floor(this.rng() * 2);
     const used = new Set<string>();
     const hearts: string[] = [];
@@ -291,11 +291,44 @@ export class Messages {
     return `${line} ${burst}`;
   }
 
+  /**
+   * The note the button will send next, shown BEFORE it is sent (Devon,
+   * 2026-12-09). `not` is what the screen shows now, so a shuffle always
+   * changes it. The send route takes this exact text back and re-checks it
+   * with isLoveText(), so only what propose() could have made goes out.
+   */
+  propose(sender: string, recipient: string, not?: string): string {
+    const avoid = typeof not === 'string' && not ? [not] : [];
+    for (let i = 0; i < 6; i++) {
+      const b = this.loveBody(sender, recipient, avoid);
+      if (b !== not) return b;
+    }
+    return this.loveBody(sender, recipient, avoid);
+  }
+
+  /** Is `t` exactly something loveBody() can make: [a sweet line + space] then 2-3 distinct hearts? */
+  static isLoveText(t: string): boolean {
+    const burst = (rest: string, used: Set<string>): boolean => {
+      if (!rest) return used.size >= 2 && used.size <= 3;
+      if (used.size >= 3) return false;
+      return LOVE_EMOJI.some((e) => !used.has(e) && rest.startsWith(e) && burst(rest.slice(e.length), new Set([...used, e])));
+    };
+    if (burst(t, new Set())) return true;
+    return SWEET_LINES.some((l) => t.startsWith(`${l} `) && burst(t.slice(l.length + 1), new Set()));
+  }
+
   /** Validate a send request into a kind and body, or say what is wrong. */
   compose(sender: string, recipient: string, b: SendInput): { kind: MessageKind; body: string } | Refusal {
     const kind = (b.kind === undefined ? (b.text !== undefined ? 'text' : b.emoji !== undefined ? 'emoji' : 'love') : b.kind) as MessageKind;
     if (typeof kind !== 'string' || !SEND_KINDS.has(kind)) return { status: 400, error: 'bad_kind', reason: 'kind must be love, emoji, text or checkin' };
-    if (kind === 'love') return { kind, body: this.loveBody(sender, recipient) };
+    if (kind === 'love') {
+      // The text the sender saw in the preview; an older client sends none and the server picks.
+      if (b.text !== undefined) {
+        if (typeof b.text !== 'string' || !Messages.isLoveText(b.text)) return { status: 400, error: 'bad_love', reason: 'That message isn’t one of the offered ones. Shuffle for another.' };
+        return { kind, body: b.text };
+      }
+      return { kind, body: this.loveBody(sender, recipient) };
+    }
     if (kind === 'emoji') {
       if (typeof b.emoji !== 'string' || !LOVE_EMOJI.includes(b.emoji)) return { status: 400, error: 'bad_emoji', reason: 'pick one of the hearts offered' };
       return { kind, body: b.emoji };
