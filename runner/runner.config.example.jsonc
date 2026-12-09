@@ -86,6 +86,13 @@
   //   { "name": "Notivelo", "path": "C:\\work\\notivelo", "teamLimits": { "maxWorkers": 8 } }
   // Limits set LIVE from casa (PATCH /api/v1/claude/runners/<r>/projects/<p>/limits)
   // override these and live in "projectLimitsFile" (default: project-limits.json here), never in this file.
+  // Disk hygiene (README "Disk hygiene"): finished workers' worktrees are
+  // released (pushed/merged and clean) or lose only their ignored build
+  // outputs; a janitor at start and daily. New sessions/workers are refused
+  // below "minFreeGB" (default max(20 GB, 8% of the volume); env
+  // CASA_RUNNER_MIN_FREE_GB wins); managers warned below "criticalFreeGB" (5).
+  // "janitor": "on" | "dry" | "off" (env CASA_RUNNER_JANITOR wins).
+  // "minFreeGB": 20, "criticalFreeGB": 5, "janitor": "on"
 
   // Hand off: documents handed TO this machine are written here as Markdown
   // (default ~/handoffs). Must be absolute.
