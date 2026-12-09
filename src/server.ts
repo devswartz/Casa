@@ -10,6 +10,7 @@ import {
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { canRead, canSurface, canWrite, domainOf, filterStates } from './policy.js';
 import { registerRoutes } from './routes.js';
+import { startTileKeeper } from './tiles.js';
 import { warmAllThumbs } from './archive.js';
 import { Push } from './push.js';
 import { Chat } from './chat.js';
@@ -1221,6 +1222,8 @@ app.server.on('upgrade', async (request, socket, head) => {
   });
 });
 
+/* Set once the tile keeper starts (below); a no-op until then. */
+let stopTileKeeper: () => void = () => {};
 let shuttingDown = false;
 const shutdown = async () => {
   if (shuttingDown) return;
@@ -1248,6 +1251,7 @@ const shutdown = async () => {
   wrapped.close();
   await haMqtt.stop();
   maint.stop();
+  stopTileKeeper();
   nudge.stop();
   people.stop();
   ha.stop();
@@ -1266,6 +1270,13 @@ ha.start();
  * cold cache here costs nothing — the first state event catches it up.
  */
 people.start();
+/* The map's tile cache: measure and cap it now, warm Home and the most
+   visited places a little after start (src/tiles.ts startTileKeeper). */
+stopTileKeeper = startTileKeeper(() => {
+  const ps = people.placesByVisits(Date.now() - 60 * 86_400_000);
+  const home = ps.find((p) => p.id === 'home') ?? null;
+  return { home, others: ps.filter((p) => p !== home) };
+}, { info: (m) => app.log.info(m), warn: (m) => app.log.warn(m) });
 haMqtt.start();
 maint.start();
 placeAlerts.start();

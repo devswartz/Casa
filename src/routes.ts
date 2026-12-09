@@ -25,7 +25,7 @@ import {
 } from './people.js';
 import { historyDay } from './history.js';
 import { DEVICE_SCOPE, type DeviceCreds } from './devicecreds.js';
-import { getTile, notModified, parseTile, tileHeaders, type TileLayer } from './tiles.js';
+import { getTile, notModified, parseTile, tileCacheStatus, tileHeaders, type TileLayer } from './tiles.js';
 import { iconFor } from './icons.js';
 import { onLan } from './net.js';
 import * as agentLogin from './agentlogin.js';
@@ -2257,6 +2257,12 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
     if (notModified(req.headers['if-none-match'], h.etag!)) return reply.code(304).headers(h).send();
     return reply.code(200).headers(h).send(tile.body);
   };
+  /* How big the tile cache is, its cap, and how the last warm went. */
+  app.get('/api/v1/tiles/status', async (req, reply) => {
+    const p = gate(req, reply, 'people');
+    if (!p) return;
+    return tileCacheStatus();
+  });
   app.get<{ Params: { z: string; x: string; y: string } }>('/api/v1/tiles/:z/:x/:y', serveTile('map'));
   // Aerial imagery (Esri World Imagery) for the Satellite toggle.
   app.get<{ Params: { z: string; x: string; y: string } }>('/api/v1/tiles/sat/:z/:x/:y', serveTile('sat'));

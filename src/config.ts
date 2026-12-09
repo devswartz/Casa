@@ -442,6 +442,10 @@ export const env = {
   tileCacheDays: num(process.env.CASA_TILE_CACHE_DAYS, 30),
   /** In-memory hot set in front of the disk tile cache, in MB. 0 turns it off. */
   tileMemMb: num(process.env.CASA_TILE_MEM_MB, 48),
+  /** Cap on the on-disk tile cache, in MB; oldest-fetched tiles go first past it. 0 = no cap. */
+  tileCacheMb: num(process.env.CASA_TILE_CACHE_MB, 1024),
+  /** Keep the tiles around Home and the most visited places warm (small, bounded; src/tiles.ts). `off` disables. */
+  tileWarm: (process.env.CASA_TILE_WARM ?? 'on') !== 'off',
   /** An honest UA with a contactable scale, per OSM's tile usage policy. */
   tileUa: process.env.CASA_TILE_UA ?? 'casa/0.1 (private homelab; 1 household)',
 };

@@ -36,7 +36,7 @@
  * Times are 12-hour, explicitly (`hour12: true`) — a 24-hour browser locale
  * does not get to make this the one page in the house that reads 17:04.
  */
-import { attachLabels, swapTileUrl, warmAround, whenSettled } from './map-tiles.js?v=64';
+import { attachBase, attachLabels, warmAround, whenSettled } from './map-tiles.js?v=64';
 import { svg } from './icons.js?v=64';
 import { createMotion } from './pin-motion.js?v=64';
 /* Places are their own vocabulary — a kind key, not a glyph name. See
@@ -2465,10 +2465,12 @@ export function createMapTab(deps) {
         touchZoom: true, dragging: true, inertia: true, tapHold: true,
       });
       st.base = readBase();
-      st.tiles = L.tileLayer(TILE_URLS[st.base], {
-        minZoom: 3, maxZoom: 19, keepBuffer: 2, className: `people-tile ${st.base}`,
-        attribution: ATTRS[st.base],
-      }).addTo(st.map);
+      /* A coarse underlay plus the sharp layer, loading during a pan and one
+         ring beyond the screen, so panning and pinching never show grey
+         (map-tiles.js attachBase). A failed tile is said, not hidden. */
+      st.baseLayers = attachBase(L, st.map, TILE_URLS[st.base], `people-tile ${st.base}`, ATTRS[st.base],
+        (msg) => { st.tileFault = msg; note(msg); });
+      st.tiles = st.baseLayers.main;
       /* Street names over satellite only when zoomed right in (map-tiles.js). */
       st.satLabels = attachLabels(L, st.map, () => st.base);
       wireMap(L);
@@ -2493,7 +2495,7 @@ export function createMapTab(deps) {
        it loads no tiles until it has one either. */
     const pts = collect(shown);
     if (!st.hasView && !pts.length) { note('Waiting for a position.'); return; }
-    note('');
+    note(st.tileFault || '');
 
     /*
      * The map re-frames itself when the PAGE changes — the list to a person,
@@ -2555,12 +2557,9 @@ export function createMapTab(deps) {
   function setBase(b) {
     st.base = b;
     try { localStorage.setItem(BASE_KEY, b); } catch { /* private mode: lasts this visit */ }
-    if (st.tiles) {
-      if (st.tiles.options) st.tiles.options.attribution = ATTRS[b];
-      /* Not setUrl(): at a half zoom it asks for tiles like z=13.5, which
-         do not exist, and the map goes grey (map-tiles.js swapTileUrl). */
-      swapTileUrl(st.tiles, TILE_URLS[b], `people-tile ${b}`);
-    }
+    /* Not setUrl(): at a half zoom it asks for tiles like z=13.5, which do
+       not exist, and the map goes grey (map-tiles.js swapTileUrl). */
+    if (st.baseLayers) st.baseLayers.swap(TILE_URLS[b], `people-tile ${b}`, ATTRS[b]);
     st.satLabels?.sync();
     paintBase();
   }

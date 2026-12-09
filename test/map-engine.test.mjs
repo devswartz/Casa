@@ -164,5 +164,5 @@ test('Map/Satellite toggle re-adds the layer instead of setUrl() redraw (half-zo
   const { readFileSync } = await import('node:fs');
   const src = readFileSync(new URL('../web/assets/map-view.js', import.meta.url), 'utf8');
   assert.doesNotMatch(src, /\.setUrl\(/);
-  assert.match(src, /swapTileUrl\(st\.tiles, TILE_URLS\[b\]/);
+  assert.match(src, /st\.baseLayers\.swap\(TILE_URLS\[b\]/);
 });

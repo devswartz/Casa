@@ -17,6 +17,19 @@
  *     screenshots (docs/map-engine.md §4): at 17 the overlay already crowds a
  *     phone, at 18 it reads as "the street they are on".
  *
+ *  0. THE BASE ITSELF (`attachBase`): built so a pan or a pinch never shows
+ *     grey. Three things, measured on an iPhone (docs/map-engine.md §6):
+ *     - Leaflet's mobile default `updateWhenIdle` waits for the finger AND
+ *       the inertia to stop before asking for a single new tile; turned off,
+ *       tiles stream in during the pan.
+ *     - An edge buffer: one ring of tiles beyond the screen is loaded as
+ *       real tiles, so the first swipe in any direction lands on pixels that
+ *       are already there.
+ *     - An underlay two zooms coarser, drawn 4x (1024 px tiles): four
+ *       requests cover a phone screen several times over, so anything the
+ *       sharp layer has not got yet (a fast fling, a zoom out) shows a soft
+ *       version of the right place instead of a hole.
+ *
  *  2. WARMING. After the first view has settled and the phone is idle, fetch
  *     (at low priority) the tiles of the view a tap on a person opens — zoom
  *     16 around each person and Home — so that tap paints at once instead of
@@ -155,4 +168,95 @@ export function swapTileUrl(layer, url, className) {
   layer.setUrl(url, true);              // noRedraw: the re-add below draws it
   if (map) layer.addTo(map);
   return layer;
+}
+
+
+/* ---------------------------------------------------------------- base -- */
+
+/** Tiles loaded beyond each screen edge by the sharp layer. */
+export const EDGE_BUFFER_TILES = 1;
+/** How many zooms coarser the underlay is (its tiles are drawn 2^UNDER_OFFSET times larger). */
+export const UNDER_OFFSET = 2;
+
+/** Is the phone asking to save data? Then no edge buffer and no underlay. */
+function saveData() {
+  return typeof navigator !== 'undefined' && !!navigator.connection?.saveData;
+}
+
+/**
+ * Leaflet options for the base layers. Pure, for tests. `under` is the coarse
+ * underlay; otherwise the sharp layer.
+ */
+export function baseOptions(className, attribution, { under = false, lean = saveData() } = {}) {
+  const common = {
+    minZoom: 3, maxZoom: 19, className,
+    /* Leaflet's mobile default is true: no tile is requested until the pan
+       and its inertia have stopped, which is the "catching up" itself. */
+    updateWhenIdle: false,
+    updateInterval: 100,
+    updateWhenZooming: true,
+  };
+  if (under) {
+    return {
+      ...common,
+      tileSize: 256 << UNDER_OFFSET, zoomOffset: -UNDER_OFFSET,
+      minZoom: 3 + UNDER_OFFSET,           // below that the sharp layer is a few tiles anyway
+      keepBuffer: 2, edgeBufferTiles: lean ? 0 : 1, zIndex: 0,
+    };
+  }
+  return { ...common, keepBuffer: 3, edgeBufferTiles: lean ? 0 : EDGE_BUFFER_TILES, zIndex: 1, attribution };
+}
+
+/**
+ * A TileLayer that also loads `edgeBufferTiles` rings beyond the visible
+ * area. The one override is Leaflet 1.9's `_getTiledPixelBounds`, the box
+ * `_update` turns into the tile range to load (sorted centre-out, so the
+ * screen still fills first); `keepBuffer` pruning works on the same range.
+ */
+let Buffered = null;
+export function bufferedTileLayer(L, url, opts) {
+  if (!Buffered) {
+    Buffered = L.TileLayer.extend({
+      _getTiledPixelBounds(center) {
+        const b = L.TileLayer.prototype._getTiledPixelBounds.call(this, center);
+        const n = this.options.edgeBufferTiles || 0;
+        if (!n) return b;
+        const pad = this.getTileSize().multiplyBy(n);
+        return new L.Bounds(b.min.subtract(pad), b.max.add(pad));
+      },
+    });
+  }
+  return new Buffered(url, opts);
+}
+
+/**
+ * The map's base: a coarse underlay and the sharp layer over it, both from
+ * casa's proxy. `onFault(msg|'')` is told when tiles fail to load in a view
+ * (so the page can say so) and when a later view loads cleanly. Returns the
+ * layers and `swap(url, className, attribution)` for the Map/Satellite toggle.
+ */
+export function attachBase(L, map, url, className, attribution, onFault = () => {}) {
+  const lean = saveData();
+  const under = lean ? null : bufferedTileLayer(L, url, baseOptions(className, attribution, { under: true }));
+  const main = bufferedTileLayer(L, url, baseOptions(className, attribution, { lean }));
+  if (under) under.addTo(map);
+  main.addTo(map);
+  /* An upstream failure answers 502 (src/tiles.ts): the underlay may still
+     cover the hole with a soft picture, but the page must say tiles failed
+     rather than pass a blurry square off as the map. */
+  let failed = 0;
+  main.on('tileerror', () => { failed += 1; });
+  main.on('load', () => {
+    onFault(failed ? 'Some map tiles could not load; parts of the map may be blurry or missing.' : '');
+    failed = 0;
+  });
+  return {
+    main, under,
+    swap(nextUrl, nextClass, nextAttr) {
+      failed = 0;
+      if (main.options) main.options.attribution = nextAttr;
+      if (under) swapTileUrl(under, nextUrl, nextClass);
+      swapTileUrl(main, nextUrl, nextClass);
+    },
+  };
 }

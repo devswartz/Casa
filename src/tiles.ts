@@ -12,16 +12,22 @@
  * It also exists to be a good citizen of a free service. OSM's tile usage
  * policy asks for an identifying UA, no bulk downloading, and heavy caching:
  * so there is a real UA (`CASA_TILE_UA`), the cache is on disk for
- * `CASA_TILE_CACHE_DAYS`, and nothing in here ever warms it — unlike the
- * archive thumbnails, tiles are fetched only when a person is actually
- * looking at that square of the world.
+ * `CASA_TILE_CACHE_DAYS`, and the only warming is `startTileKeeper`'s small,
+ * slow, bounded one: the squares around Home and the household's most
+ * visited places, under OSM's own "no more than 250 tiles at zoom 13+"
+ * line, one upstream fetch at a time, missing or expired tiles only.
+ * Everything else is fetched only when a person is looking at it.
+ *
+ * The disk cache is capped (`CASA_TILE_CACHE_MB`): past the cap the
+ * oldest-fetched tiles go first, down to 90 % of it. `tileCacheStatus`
+ * reports the size (GET /api/v1/tiles/status).
  *
  * EVERY byte of the upstream URL and of the on-disk path comes from the
  * operator's own template plus three validated integers. There is no other
  * user input in this module, by construction — see `parseTile`.
  */
 import { createHash } from 'node:crypto';
-import { mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { env } from './config.js';
 
@@ -246,7 +252,9 @@ async function fetchAndStore(t: TileCoord, path: string, layer: TileLayer): Prom
       // PNG, and a cached half-tile would stay broken for a month.
       const tmp = `${path}.${process.pid}.tmp`;
       await writeFile(tmp, body);
+      const before = await stat(path).then((st) => st.size, () => -1);
       await rename(tmp, path);
+      noteWrite(body.byteLength - Math.max(before, 0), before < 0 ? 1 : 0);
     } catch {
       /* an unwritable cache is a performance problem, not a failure */
     }
@@ -294,4 +302,250 @@ export async function getTile(t: TileCoord, layer: TileLayer = 'map'): Promise<T
   const p = fetchAndStore(t, path, layer).finally(() => inflight.delete(key));
   inflight.set(key, p);
   return p;
+}
+
+
+/* ------------------------------------------------------------------------ *
+ * The disk cache: its size, its cap, and the small warm.
+ * ------------------------------------------------------------------------ */
+
+interface DiskFile { path: string; size: number; mtimeMs: number }
+
+/** Every cached tile file under `root` (stray `.tmp` files from a crash included, so they are evicted too). */
+async function walkTiles(root: string): Promise<DiskFile[]> {
+  const out: DiskFile[] = [];
+  const go = async (dir: string): Promise<void> => {
+    let ents;
+    try { ents = await readdir(dir, { withFileTypes: true }); } catch { return; }
+    for (const e of ents) {
+      const p = join(dir, e.name);
+      if (e.isDirectory()) await go(p);
+      else if (e.isFile()) {
+        try { const st = await stat(p); out.push({ path: p, size: st.size, mtimeMs: st.mtimeMs }); } catch { /* raced an eviction */ }
+      }
+    }
+  };
+  await go(root);
+  return out;
+}
+
+/** Running totals, set by the first scan and kept by every write and eviction. `bytes < 0`: not scanned yet. */
+const disk = { bytes: -1, files: 0, evicted: 0, evictedBytes: 0, lastEvictAt: 0 };
+let evicting: Promise<void> | null = null;
+
+function capBytes(): number { return Math.max(env.tileCacheMb, 0) * 1_048_576; }
+
+function noteWrite(deltaBytes: number, deltaFiles: number): void {
+  if (disk.bytes < 0) return;
+  disk.bytes += deltaBytes;
+  disk.files += deltaFiles;
+  if (capBytes() > 0 && disk.bytes > capBytes()) void enforceTileCap();
+}
+
+/**
+ * Scan the cache and, if it is over the cap, delete oldest-fetched first down
+ * to 90 % of the cap (so the next few writes do not trigger another scan).
+ * Oldest-FETCHED rather than least-recently-read: mtime is already what
+ * freshness is judged by, and a tile old enough to be first out is also the
+ * one closest to being refetched anyway. Single-flight.
+ */
+export function enforceTileCap(dataDir = env.dataDir): Promise<void> {
+  if (evicting) return evicting;
+  evicting = (async () => {
+    const files = await walkTiles(join(dataDir, 'tiles'));
+    let bytes = files.reduce((a, f) => a + f.size, 0);
+    let count = files.length;
+    const cap = capBytes();
+    if (cap > 0 && bytes > cap) {
+      const target = cap * 0.9;
+      files.sort((a, b) => a.mtimeMs - b.mtimeMs);
+      for (const f of files) {
+        if (bytes <= target) break;
+        try {
+          await unlink(f.path);
+          bytes -= f.size; count -= 1;
+          disk.evicted += 1; disk.evictedBytes += f.size;
+        } catch { /* already gone */ }
+      }
+      disk.lastEvictAt = Date.now();
+    }
+    disk.bytes = bytes; disk.files = count;
+  })().finally(() => { evicting = null; });
+  return evicting;
+}
+
+export interface WarmState {
+  enabled: boolean;
+  running: boolean;
+  lastRunAt: number | null;
+  lastPlanned: number;
+  lastFetched: number;
+  lastFailed: number;
+  /** Why the last run stopped early, if it did. Shown, never swallowed. */
+  lastError: string | null;
+}
+const warmState: WarmState = {
+  enabled: false, running: false, lastRunAt: null, lastPlanned: 0, lastFetched: 0, lastFailed: 0, lastError: null,
+};
+
+export interface TileCacheStatus {
+  disk_bytes: number | null;
+  disk_files: number | null;
+  cap_bytes: number;
+  evicted_files: number;
+  evicted_bytes: number;
+  memory: { entries: number; bytes: number; cap_bytes: number };
+  warm: WarmState;
+}
+
+export function tileCacheStatus(): TileCacheStatus {
+  return {
+    disk_bytes: disk.bytes < 0 ? null : disk.bytes,
+    disk_files: disk.bytes < 0 ? null : disk.files,
+    cap_bytes: capBytes(),
+    evicted_files: disk.evicted,
+    evicted_bytes: disk.evictedBytes,
+    memory: { ...tileMemoryStats(), cap_bytes: env.tileMemMb * 1_048_576 },
+    warm: { ...warmState },
+  };
+}
+
+/** For tests. */
+export function resetTileDiskStats(): void {
+  Object.assign(disk, { bytes: -1, files: 0, evicted: 0, evictedBytes: 0, lastEvictAt: 0 });
+}
+
+/* --- the warm plan ------------------------------------------------------ */
+
+/** OSM's tile policy forbids bulk-fetching more than 250 tiles at zoom 13+; stay under it, per layer, per run. */
+export const WARM_HIGH_ZOOM = 13;
+export const WARM_MAX_HIGH = 240;
+
+/** Whole tiles covering a w×h px box centred on lat/lon at zoom z (Web Mercator; same maths as map-tiles.js). */
+export function tilesCovering(lat: number, lon: number, z: number, w: number, h: number): TileCoord[] {
+  const n = 2 ** z;
+  const px = ((lon + 180) / 360) * n * 256;
+  const sn = Math.sin((Math.max(-85.05, Math.min(85.05, lat)) * Math.PI) / 180);
+  const py = (0.5 - Math.log((1 + sn) / (1 - sn)) / (4 * Math.PI)) * n * 256;
+  const x0 = Math.floor((px - w / 2) / 256), x1 = Math.floor((px + w / 2) / 256);
+  const y0 = Math.max(0, Math.floor((py - h / 2) / 256)), y1 = Math.min(n - 1, Math.floor((py + h / 2) / 256));
+  const out: TileCoord[] = [];
+  for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) out.push({ z, x: ((x % n) + n) % n, y });
+  return out;
+}
+
+/**
+ * Which tiles to keep warm, Home first. Pure.
+ *
+ * - Home, zoom 6–12: a 768 px square, the views on the way in and out of a
+ *   zoom (cheap: these are a few tiles each and shared by everything nearby).
+ * - Home, zoom 13–16: two phone screens wide, one and a half tall — the map's resting
+ *   view and the first pans from it.
+ * - Every other spot, most visited first, zoom 15–17: one phone screen, the
+ *   view a tap on that place or a person there opens.
+ * Zoom 13+ is capped at WARM_MAX_HIGH, so the least-visited spots are the
+ * ones left out.
+ */
+export function warmPlan(spots: { lat: number; lon: number }[], home: { lat: number; lon: number } | null): TileCoord[] {
+  const seen = new Set<string>();
+  const out: TileCoord[] = [];
+  let high = 0;
+  const add = (ts: TileCoord[]): void => {
+    for (const t of ts) {
+      if (t.z < TILE_MIN_Z || t.z > TILE_MAX_Z) continue;
+      const k = `${t.z}/${t.x}/${t.y}`;
+      if (seen.has(k)) continue;
+      if (t.z >= WARM_HIGH_ZOOM) { if (high >= WARM_MAX_HIGH) continue; high += 1; }
+      seen.add(k); out.push(t);
+    }
+  };
+  const ok = (p: { lat: number; lon: number } | null): p is { lat: number; lon: number } =>
+    !!p && Number.isFinite(p.lat) && Number.isFinite(p.lon) && Math.abs(p.lat) <= 85 && Math.abs(p.lon) <= 180;
+  if (ok(home)) {
+    for (let z = 6; z <= 12; z++) add(tilesCovering(home.lat, home.lon, z, 768, 768));
+    for (let z = 13; z <= 16; z++) add(tilesCovering(home.lat, home.lon, z, 780, 1280));
+  }
+  for (const z of [15, 16, 17]) {
+    for (const s of spots) if (ok(s)) add(tilesCovering(s.lat, s.lon, z, 390, 844));
+  }
+  return out;
+}
+
+/** Is this tile already on disk and fresh? (A stat only: the warm must not churn the memory hot set.) */
+async function freshOnDisk(t: TileCoord, layer: TileLayer): Promise<boolean> {
+  try {
+    const st = await stat(tilePath(env.dataDir, t, layer));
+    return st.size > 0 && Date.now() - st.mtimeMs < Math.max(env.tileCacheDays, 0) * 86_400_000;
+  } catch { return false; }
+}
+
+const sleep = (ms: number) => new Promise<void>((r) => { setTimeout(r, ms).unref?.(); });
+
+/**
+ * One warm pass: for each layer, fetch the plan's missing or expired tiles,
+ * one at a time with a pause between upstream fetches. Five failures in a row
+ * end the pass with the reason recorded (an outage is not something to hammer
+ * through); the next pass tries again.
+ */
+export async function warmTilesOnce(
+  spots: { lat: number; lon: number }[],
+  home: { lat: number; lon: number } | null,
+  { layers = ['map', 'sat'] as TileLayer[], gapMs = 1000, stopped = (): boolean => false }: { layers?: TileLayer[]; gapMs?: number; stopped?: () => boolean } = {},
+): Promise<WarmState> {
+  if (warmState.running) return { ...warmState };
+  const plan = warmPlan(spots, home);
+  Object.assign(warmState, { running: true, lastRunAt: Date.now(), lastPlanned: plan.length * layers.length, lastFetched: 0, lastFailed: 0, lastError: null });
+  try {
+    outer: for (const layer of layers) {
+      let streak = 0;
+      for (const t of plan) {
+        if (stopped()) break outer;
+        if (await freshOnDisk(t, layer)) continue;
+        const r = await getTile(t, layer);
+        if (r && r.from === 'upstream') { warmState.lastFetched += 1; streak = 0; }
+        else {
+          warmState.lastFailed += 1; streak += 1;
+          if (streak >= 5) { warmState.lastError = `${layer}: upstream failed 5 times in a row at ${t.z}/${t.x}/${t.y}; stopped this pass`; break outer; }
+        }
+        await sleep(gapMs);
+      }
+    }
+  } finally {
+    warmState.running = false;
+  }
+  return { ...warmState };
+}
+
+/**
+ * Start the cache keeper: measure (and if needed trim) the disk cache now,
+ * then warm two minutes after start and once a day after that. `spots` is
+ * asked each time, so a new place is picked up on the next pass. Returns stop().
+ */
+export function startTileKeeper(
+  spots: () => { home: { lat: number; lon: number } | null; others: { lat: number; lon: number }[] },
+  log: { info: (m: string) => void; warn: (m: string) => void } = console,
+): () => void {
+  let stopped = false;
+  void enforceTileCap().then(
+    () => log.info(`tiles: disk cache ${(disk.bytes / 1_048_576).toFixed(1)} MB in ${disk.files} files (cap ${env.tileCacheMb} MB)`),
+    (e) => log.warn(`tiles: could not measure the disk cache: ${String(e)}`),
+  );
+  warmState.enabled = env.tileWarm;
+  if (!env.tileWarm) return () => { stopped = true; };
+  const pass = async (): Promise<void> => {
+    if (stopped) return;
+    try {
+      const s = spots();
+      const r = await warmTilesOnce(s.others, s.home, { stopped: () => stopped });
+      if (r.lastError) log.warn(`tiles: warm ${r.lastError}`);
+      else if (r.lastFetched) log.info(`tiles: warmed ${r.lastFetched} tiles (${r.lastPlanned} planned)`);
+    } catch (e) {
+      warmState.lastError = String(e);
+      log.warn(`tiles: warm failed: ${String(e)}`);
+    }
+  };
+  const first = setTimeout(() => void pass(), 120_000);
+  const daily = setInterval(() => void pass(), 86_400_000);
+  first.unref?.(); daily.unref?.();
+  return () => { stopped = true; clearTimeout(first); clearInterval(daily); };
 }

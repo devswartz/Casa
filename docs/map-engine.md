@@ -263,6 +263,73 @@ caps the immutable year at its own TTL, harmless but wasteful); and anything
 that rewrites HTML at the edge (Rocket Loader, HTML minify) must stay off so
 the modulepreload tags reach the browser intact.
 
+## 5b. Pan and zoom feel already there (2026-12-09)
+
+Devon: on the iPhone, panning and zooming showed the map catching up.
+
+**Why.** Three things, in order of size:
+
+1. Leaflet's **mobile default `updateWhenIdle: true`**: on a phone, no new
+   tile is even requested until the finger is up AND the inertia has
+   stopped. Everything the pan reveals is grey until then.
+2. **Nothing beyond the screen** was loaded (`keepBuffer` only *keeps*
+   tiles you have already seen, it never fetches), and there was no coarser
+   picture underneath, so a pan or a zoom-out revealed bare background.
+3. A **server-cache miss** costs an upstream fetch on top of the tunnel
+   round trip: measured from CT117 OSM 75–250 ms, Esri 180–380 ms per tile.
+   The server cache then held 3,435 tiles / 45 MB (map ~2,060, sat 1,222,
+   labels 157), so most first looks at a new area were misses.
+
+**Measured** (WebKit, iPhone 14 emulation, warm server cache, +150 ms per
+tile request to stand in for LTE + tunnel; ad-hoc script, controlled drags
+held still before release so there is no fling):
+
+| move | before: grey, worst moment | after: grey | after: soft (underlay only) | tile requests before → after |
+|---|---|---|---|---|
+| pan 600 px down | 70 % of the screen | 0 % | ≤ 1.5 % avg | 9 → 18 |
+| pan 350/300 diagonal | 76 % | 0 % | ≤ 0.4 % avg | 12 → 24 |
+| zoom out one step | 18 % | 0 % | 0 % | 15 → 51 |
+
+With a fast fling (inertia) the old map stayed fully grey for the whole 3 s
+sample, because nothing loads until the inertia ends.
+
+**What changed.**
+
+- `map-tiles.js attachBase`: the Map tab's base is now two layers from the
+  same proxy URL:
+  - the sharp layer with `updateWhenIdle: false`, `updateInterval: 100`,
+    `keepBuffer: 3`, and an **edge buffer** of one tile ring beyond the
+    screen (`edgeBufferTiles`, a one-method override of Leaflet 1.9's
+    `_getTiledPixelBounds`; loading is still centre-out, so the screen fills
+    first);
+  - an **underlay** two zooms coarser drawn at 1024 px (`zoomOffset: -2`):
+    about four requests cover a phone screen several times over, so a fling
+    or a zoom out shows a soft picture of the right place, never a hole.
+  - Under Save-Data neither the ring nor the underlay is used.
+- **Fail visibly**: if tiles fail to load in a view (the proxy answers 502
+  when upstream is down and nothing is cached) the map note says "Some map
+  tiles could not load; parts of the map may be blurry or missing." The
+  next clean load clears it. The underlay covering a hole does not hide it.
+- **Server warm** (`src/tiles.ts startTileKeeper`): two minutes after start
+  and daily, fetch the missing or expired tiles around Home (zoom 6–12 a
+  768 px square, zoom 13–16 two phone screens wide) and the saved places,
+  most visited in the last 60 days first (zoom 15–17, one phone screen).
+  Zoom 13+ is capped at 240 tiles per layer, under OSM's "no more than 250
+  tiles at zoom 13+" bulk rule; one upstream fetch at a time with a 1 s
+  gap; five failures in a row stop the pass with the reason recorded. Map
+  and satellite (not labels). One household: ~250 tiles per layer, ~10 MB
+  in all, once a month. `CASA_TILE_WARM=off` disables it.
+- **Disk cap** (`CASA_TILE_CACHE_MB`, default 1024): measured at start and
+  kept by every write; past the cap the oldest-fetched tiles are deleted
+  down to 90 %. `GET /api/v1/tiles/status` (people surface) reports disk
+  bytes/files, cap, evictions, the memory hot set and the last warm
+  (planned, fetched, failed, error).
+
+**Not done.** A service-worker tile cache: CasaHub is a WKWebView without
+app-bound domains, where service workers do not run, and the HTTP cache
+already keeps tiles a month (`immutable`). Vector tiles: still stage 1/2
+above. The dark-map filter stays per tile (see the note in styles.css).
+
 ## 6. Deploy notes
 
 Stage 0: no new dependencies; the image writes `web/asset-version` itself.
@@ -275,6 +342,10 @@ cache (`data/tiles/lbl/` appears beside `data/tiles/sat/`, ~5 KB per label
 tile, only for areas viewed at zoom ≥ 17.5). Optional env:
 `CASA_TILE_MEM_MB` (default 48 MB of RAM), `CASA_TILE_LABEL_URL`. Normal
 pull deploy; nothing to do by hand.
+
+Pan/zoom (§5b): optional `CASA_TILE_CACHE_MB` (default 1024; CT117 had
+4.7 GB free on 2026-12-09) and `CASA_TILE_WARM` (default on). The first
+warm runs two minutes after start; check `GET /api/v1/tiles/status`.
 
 ## 7. Tools
 

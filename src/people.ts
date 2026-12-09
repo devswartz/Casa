@@ -4047,6 +4047,21 @@ export class People {
     ).all(person, fromMs, toMs) as CollectorEventRow[];
   }
 
+  /**
+   * Saved places, most visited first over the last `sinceMs` (ties and
+   * never-visited places keep the saved order). Read-only; the tile warmer
+   * (src/tiles.ts) uses it to know which squares of the world this household
+   * actually looks at.
+   */
+  placesByVisits(sinceMs: number): Place[] {
+    const rows = this.db.prepare(
+      'SELECT place_id id, COUNT(*) n FROM place_visits WHERE place_id IS NOT NULL AND arrived_ms >= ? GROUP BY place_id',
+    ).all(sinceMs) as { id: string; n: number }[];
+    const n = new Map(rows.map((r) => [r.id, r.n]));
+    return this.places().map((p, i) => ({ p, i, n: n.get(p.id) ?? 0 }))
+      .sort((a, b) => b.n - a.n || a.i - b.i).map((x) => x.p);
+  }
+
   stats(): { points: number; visits: number; oldest_ms: number | null; backfilled: boolean } {
     const p = this.db.prepare('SELECT COUNT(*) n, MIN(ts) oldest FROM location_points')
       .get() as { n: number; oldest: number | null };
