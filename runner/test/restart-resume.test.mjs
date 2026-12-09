@@ -8,7 +8,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { existsSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PAUSE_DETAIL, RESTART_RESUME_CAP, Team, UPDATE_RESUME_CAP, worktreeBranch } from '../src/team.mjs';
@@ -25,6 +25,10 @@ function setup() {
   git(repo, 'worktree', 'add', '-q', '-b', 'casa/w1', wtPath);
   const wtOther = join(base, 'wt-w5');
   git(repo, 'worktree', 'add', '-q', '-b', 'casa/other', wtOther);
+  const wtThree = join(base, 'wt-w3');
+  git(repo, 'worktree', 'add', '-q', '-b', 'casa/w1-b', wtThree);
+  const wtBoom = join(base, 'wt-boom');
+  git(repo, 'worktree', 'add', '-q', '-b', 'casa/boom', wtBoom);
   const statePath = join(mkdtempSync(join(tmpdir(), 'casa-restart-')), 'team-state.json');
   const launched = [];
   const emitted = [];
@@ -39,7 +43,7 @@ function setup() {
     sid, parent: 'mgr', root: 'mgr', depth: 1, role: 'worker', title: `task ${sid}`, cwd: wtPath, worktree: wtPath, branch: 'casa/w1',
     budget: { minutes: 90, units: 4_000_000 }, usage: { units: 0 }, started: now - 10 * 60_000, state: 'working', ...x,
   });
-  return { base, wtPath, wtOther, statePath, launched, emitted, mk, w, tick: (ms) => { now += ms; }, get now() { return now; } };
+  return { base, wtPath, wtOther, wtThree, wtBoom, statePath, launched, emitted, mk, w, tick: (ms) => { now += ms; }, get now() { return now; } };
 }
 
 test('restart: a mid-task worker is resumed once with a restart message; unsafe ones are not; the manager hears about all of them', async () => {
@@ -48,10 +52,10 @@ test('restart: a mid-task worker is resumed once with a restart message; unsafe 
   t.nodes.set('mgr', { sid: 'mgr', parent: null, root: 'mgr', depth: 0, role: 'manager', state: 'working', scope: [''], cwd: s.base });
   t.nodes.set('w1', s.w('w1'));
   t.nodes.set('w2', s.w('w2', { state: 'asking', cwd: join(s.base, 'gone'), worktree: join(s.base, 'gone') }));
-  t.nodes.set('w3', s.w('w3', { started: s.now - 91 * 60_000 }));
+  t.nodes.set('w3', s.w('w3', { started: s.now - 91 * 60_000, cwd: s.wtThree, worktree: s.wtThree }));
   t.nodes.set('w4', s.w('w4', { state: 'done' }));
   t.nodes.set('w5', s.w('w5', { cwd: s.wtOther, worktree: s.wtOther }));
-  t.nodes.set('boom', s.w('boom'));
+  t.nodes.set('boom', s.w('boom', { cwd: s.wtBoom, worktree: s.wtBoom, branch: 'casa/boom' }));
   t.save();
   await until(() => existsSync(s.statePath) && !t.saving);
 
@@ -60,11 +64,12 @@ test('restart: a mid-task worker is resumed once with a restart message; unsafe 
   for (const sid of ['w1', 'w2', 'w3', 'w5', 'boom']) assert.equal(t2.get(sid).state, 'lost', sid);
   assert.equal(t2.get('w4').state, 'done');
   const r = await t2.resumeLost();
-  assert.deepEqual(r.filter((x) => x.resumed).map((x) => x.sid), ['w1']);
+  assert.deepEqual(r.filter((x) => x.resumed).map((x) => x.sid).sort(), ['w1', 'w5']);
   const why = Object.fromEntries(r.filter((x) => !x.resumed).map((x) => [x.sid, x.why]));
   assert.match(why.w2, /working directory .*gone is missing/);
   assert.match(why.w3, /time budget \(90 min\) is used up/);
-  assert.match(why.w5, /is on casa\/other, not its branch casa\/w1/);
+  assert.equal(why.w5, undefined, 'another branch inside its OWN worktree is no reason to refuse');
+  assert.match(s.launched.find((l) => l.sid === 'w5').text, /You are on branch casa\/other \(your assigned branch was casa\/w1\); continue from there at [0-9a-f]{10}/);
   assert.match(why.boom, /the resume failed: no transcript/);
 
   // w1: its own session (resume), told why.
@@ -84,7 +89,7 @@ test('restart: a mid-task worker is resumed once with a restart message; unsafe 
   assert.equal(m.resume, true);
   assert.match(m.text, /^\[team\] Updates from your workers:/);
   assert.match(m.text, /- w1 \(task w1\) the runner restarted while it was working; resumed automatically/);
-  for (const sid of ['w2', 'w3', 'w5', 'boom']) assert.match(m.text, new RegExp(`- ${sid} \\(task ${sid}\\) LOST: the runner restarted while it was working and it was NOT resumed \\(last active [^)]+\\): `));
+  for (const sid of ['w2', 'w3', 'boom']) assert.match(m.text, new RegExp(`- ${sid} \\(task ${sid}\\) LOST: the runner restarted while it was working and it was NOT resumed \\(last active [^)]+\\): `));
   assert.doesNotMatch(m.text, /w4/);
   assert.match(m.text, /Its branch casa\/w1 and worktree .* are kept/);
 
@@ -240,4 +245,38 @@ test('update restart: marked workers resume as "runner updated; resumed" and do 
   assert.equal(resumed, UPDATE_RESUME_CAP);
   assert.match(t2.get('w1').detail, /^the runner updated while this was running \(runner update\); not resumed: already resumed/);
   t2.stopAll();
+});
+
+test('restart: real worktree hazards keep a worker lost; a worker on another branch in its own worktree resumes with the branch in the note', async () => {
+  const s2 = setup();
+  const t = s2.mk();
+  t.nodes.set('mgr', { sid: 'mgr', parent: null, root: 'mgr', depth: 0, role: 'manager', state: 'working', scope: [''], cwd: s2.base });
+  // Another branch (with a slash), own worktree, dirty file.
+  git(s2.wtOther, 'checkout', '-q', '-b', 'rewrite/core-catchup');
+  writeFileSync(join(s2.wtOther, 'new.txt'), 'x');
+  t.nodes.set('other', s2.w('other', { cwd: s2.wtOther, worktree: s2.wtOther, branch: 'casa/other' }));
+  // The project's main checkout instead of a worktree.
+  const main = s2.base + '/repo';
+  t.nodes.set('main', s2.w('main', { cwd: main, worktree: main, checkout: main, branch: 'casa/w1' }));
+  // A rebase in progress in its own worktree.
+  const gd = readFileSync(join(s2.wtPath, '.git'), 'utf8').match(/gitdir:\s*(.+)/)[1].trim();
+  mkdirSync(join(gd, 'rebase-merge'));
+  t.nodes.set('rb', s2.w('rb'));
+  // A worktree that is a plain directory (not registered).
+  const plain = join(s2.base, 'plain');
+  mkdirSync(join(plain), { recursive: true });
+  t.nodes.set('plain', s2.w('plain', { cwd: plain, worktree: plain }));
+  t.save();
+  await until(() => existsSync(s2.statePath) && !t.saving);
+  const t2 = s2.mk();
+  const r = await t2.resumeLost();
+  const why = Object.fromEntries(r.filter((x) => !x.resumed).map((x) => [x.sid, x.why]));
+  assert.deepEqual(r.filter((x) => x.resumed).map((x) => x.sid), ['other']);
+  assert.match(why.main, /main checkout, not a worker worktree/);
+  assert.match(why.rb, /middle of a rebase/);
+  assert.match(why.plain, /not a git checkout/);
+  assert.match(t2.get('rb').detail, /not resumed: .*middle of a rebase/);
+  const l = s2.launched.find((x) => x.sid === 'other');
+  assert.match(l.text, /You are on branch rewrite\/core-catchup \(your assigned branch was casa\/other\); continue from there at [0-9a-f]{10}/);
+  t2.stopAll?.();
 });

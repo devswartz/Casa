@@ -759,13 +759,28 @@ git in `src/worktree.mjs`).
   in its own Claude session and worktree with a `[runner restart]` message
   telling it to continue its task (its remaining time budget re-armed), or
   left `lost` with the reason when that is not safe: its manager gone or
-  archived, its working directory missing, its worktree not on its branch, its
+  archived, its working directory missing, its worktree unsafe (below), its
   budget used up, already resumed 3 times after restarts in 24 h (a restart
   the runner made for an update counts separately: 8 in 24 h; see "pause,
   then update"), the runner's
   preflight fault, its account at its limit (or waiting on the usage-limit
   auto-resume). Its direct manager hears about every one in a `[team]`
   update, resumed or not, with the reason.
+- **Which branch is checked out does not matter.** A worker may check out
+  any branch inside its OWN worktree (`casa/<id>-web`, `rewrite/core-catchup`),
+  so auto-resume no longer compares it with the assigned branch. It is
+  refused only for a real hazard, each said as the lost reason: the worktree
+  is missing or not a git checkout; it is the project's main checkout (a
+  plain checkout, not a linked worker worktree) or is no longer registered
+  with its repository; a rebase, merge, cherry-pick, revert or bisect is in
+  progress in it (a person must finish or abort it; nothing is resumed into
+  a half-done operation); it is locked (`git worktree lock`); or another live
+  worker or session is using the same path. The resume note (and the
+  fresh-session brief, and Devon's Resume) then says where it is: "You are on
+  branch X (your assigned branch was Y); continue from there at <sha>;
+  clean" (or "N uncommitted file(s)"; a detached HEAD is said so). Top
+  managers and phone sessions resumed by `resumePaused` have no worker
+  worktree and are unaffected.
 - **Lost workers (feature `lost1`).** The same start-up sweep also covers
   workers lost EARLIER (an older runner, an earlier crash) whose manager was
   never told. A worker whose last activity is over 24 h old is never resumed

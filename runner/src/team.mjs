@@ -33,6 +33,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { writeFile, rename, mkdir } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
+import { samePath } from './worktree.mjs';
 import {
   SAVE_DESCRIPTION, saveShape, LIST_DESCRIPTION, GET_DESCRIPTION, DELETE_DESCRIPTION, SHARE_DESCRIPTION, REVOKE_DESCRIPTION,
   listShape, getShape, deleteShape, shareShape, revokeShape,
@@ -174,6 +175,51 @@ export function worktreeBranch(dir) {
     const head = readFileSync(join(gitdir, 'HEAD'), 'utf8').trim();
     const r = /^ref:\s*refs\/heads\/(.+)$/.exec(head);
     return r ? r[1] : null;
+  } catch { return null; }
+}
+
+const IN_PROGRESS_GIT = [['rebase-merge', 'a rebase'], ['rebase-apply', 'a rebase'], ['MERGE_HEAD', 'a merge'], ['CHERRY_PICK_HEAD', 'a cherry-pick'], ['REVERT_HEAD', 'a revert'], ['BISECT_LOG', 'a bisect']];
+
+/**
+ * What a worker's worktree is right now, read from git's files (no git run):
+ * { linked, registered, gitdir, branch, head, inProgress, locked } or null
+ * when `dir` is not a git checkout. `linked` is false for a main checkout
+ * (its .git is a directory); `registered` says the main repository still
+ * lists it (its admin dir points back at this path).
+ */
+export function worktreeState(dir) {
+  try {
+    const dotgit = join(dir, '.git');
+    const st = statSync(dotgit);
+    let gitdir = dotgit;
+    let linked = false;
+    let registered = true;
+    if (st.isFile()) {
+      linked = true;
+      const m = /^gitdir:\s*(.+)$/m.exec(readFileSync(dotgit, 'utf8'));
+      if (!m) return null;
+      gitdir = m[1].trim();
+      if (!/^([a-zA-Z]:)?[\\/]/.test(gitdir)) gitdir = join(dir, gitdir);
+      try {
+        const back = readFileSync(join(gitdir, 'gitdir'), 'utf8').trim();
+        registered = samePath(back, dotgit) || samePath(dirname(back), dir);
+      } catch { registered = false; }
+    }
+    const head = readFileSync(join(gitdir, 'HEAD'), 'utf8').trim();
+    const r = /^ref:\s*refs\/heads\/(.+)$/.exec(head);
+    let sha = r ? null : (/^[0-9a-f]{7,64}$/i.test(head) ? head : null);
+    if (r) {
+      let common = gitdir;
+      try { common = join(gitdir, readFileSync(join(gitdir, 'commondir'), 'utf8').trim()); } catch { /* a main checkout */ }
+      for (const g of [gitdir, common]) {
+        try { sha = readFileSync(join(g, 'refs', 'heads', ...r[1].split('/')), 'utf8').trim(); break; } catch { /* next */ }
+      }
+      if (!sha) {
+        try { sha = readFileSync(join(common, 'packed-refs'), 'utf8').split('\n').map((l) => l.split(' ')).find((x) => x[1] === `refs/heads/${r[1]}`)?.[0] ?? null; } catch { /* none */ }
+      }
+    }
+    const busy = IN_PROGRESS_GIT.find(([f]) => existsSync(join(gitdir, f)));
+    return { linked, registered, gitdir, branch: r ? r[1] : null, head: sha, inProgress: busy ? busy[1] : null, locked: existsSync(join(gitdir, 'locked')) };
   } catch { return null; }
 }
 
@@ -856,7 +902,8 @@ export class Team {
         delete n.lostNotified;
         this.setState(n, 'working', null);
         this.armBudget(n);
-        const text = upd ? updateText(upd.at ?? at, upd.reason) : restartText(at);
+        const note = await this.worktreeNote(n).catch(() => '');
+        const text = (upd ? updateText(upd.at ?? at, upd.reason) : restartText(at)) + (note ? ` ${note}` : '');
         try {
           this.o.emit(n.sid, { k: 'user', text, by: 'restart' });
           // A message that was queued for it when the pause stopped it rides along.
@@ -906,7 +953,9 @@ export class Team {
     const s = this.o.live(sid);
     if (s && !s.closed) throw new Error('its session is open already');
     const was = n.detail;
-    const text = `${restartText(lostSince(n))} (Devon resumed you from casa.)`;
+    const w = n.branch && n.worktree ? worktreeState(n.worktree) : null;
+    const where = w ? ` You are on ${w.branch ? `branch ${w.branch}${w.branch !== n.branch ? ` (your assigned branch was ${n.branch}); continue from there` : ''}` : 'a detached HEAD'}${w.head ? ` at ${w.head.slice(0, 10)}` : ''}${w.inProgress ? `; ${w.inProgress} is in progress there: finish or abort it first` : ''}.` : '';
+    const text = `${restartText(lostSince(n))}${where} (Devon resumed you from casa.)`;
     delete n.restartLost;
     delete n.lostNotified;
     this.setState(n, 'working', null);
@@ -977,9 +1026,13 @@ export class Team {
     };
     const rep = old.report ? `Its last report (${old.report.status}): ${clipText(old.report.summary, 1500)}` : null;
     const words = old.lastText ? `Its last message: ${clipText(old.lastText, 1500)}` : null;
+    const note = await this.worktreeNote(old).catch(() => '');
+    const wsNow = wt ? worktreeState(wt) : null;
     const brief = [
       `[fresh session] You are continuing a casa worker's task in a NEW Claude Code session: the previous session (${old.sid.slice(0, 8)}) ${why}, so none of its conversation is here.`,
       old.branch ? `You are in the same ${wt ? `worktree (${wt}) ` : ''}branch ${old.branch}; build on what is there.` : `You work in ${old.cwd}, as it did.`,
+      note || null,
+      wsNow?.inProgress ? `WARNING: ${wsNow.inProgress} is in progress in this worktree: finish or abort it (git status shows how) before anything else.` : null,
       old.branch ? `Committed on ${old.branch} so far${old.target ? ` (ahead of ${old.target})` : ''}:\n${commits?.length ? commits.slice(0, 40).map((c) => `  ${c}`).join('\n') : commits ? '  (no commits yet)' : '  (could not be read: run git log)'}` : null,
       dirty?.length ? `Uncommitted files in the worktree (${dirty.length}): ${dirty.slice(0, 30).join(', ')}` : null,
       old.detail ? `Its last state: ${clipText(old.detail, 400)}` : null,
@@ -1007,6 +1060,63 @@ export class Team {
     return n;
   }
 
+  /**
+   * Why a worker's worktree is not safe to resume into, or null. A worker may
+   * check out any branch it likes INSIDE ITS OWN worktree (a -web branch, a
+   * catch-up branch for native work), so the branch is no longer compared.
+   * Real hazards only: the path is missing, it is the project's main
+   * checkout (or any non-linked checkout), no longer registered as a
+   * worktree, mid rebase/merge/cherry-pick/revert/bisect, locked, or in use
+   * by another live worker.
+   */
+  worktreeBlock(n) {
+    if (!n.worktree) {
+      // No worktree of its own recorded (a legacy worker): the old strict check.
+      const top = n.checkout ?? n.cwd;
+      const b = worktreeBranch(top);
+      return b !== n.branch ? `its folder ${top} is ${b ? `on ${b}` : 'not on a branch'}, not its branch ${n.branch}` : null;
+    }
+    const top = n.worktree;
+    if (!existsSync(top)) return `its worktree ${top} is missing`;
+    const w = worktreeState(top);
+    if (!w) return `its worktree ${top} is not a git checkout`;
+    if (!w.linked || (n.repo && samePath(n.repo, top))) return `${top} is the project's main checkout, not a worker worktree`;
+    if (!w.registered) return `its worktree ${top} is no longer registered with the repository (git worktree prune?)`;
+    if (w.inProgress) return `its worktree ${top} is in the middle of ${w.inProgress} (${w.branch ? `on ${w.branch}` : 'detached'}): needs a person to finish or abort it`;
+    if (w.locked) return `its worktree ${top} is locked`;
+    for (const o of this.nodes.values()) {
+      if (o.sid === n.sid || !ACTIVE.has(o.state)) continue;
+      if ([o.worktree, o.cwd].some((p) => p && samePath(p, top))) return `its worktree ${top} is in use by another live worker (${o.sid.slice(0, 8)})`;
+    }
+    const s = n.sid;
+    for (const o of this.nodes.values()) {
+      if (o.sid === s) continue;
+      const live = this.o.live(o.sid);
+      if (live && !live.closed && [o.worktree, o.cwd].some((p) => p && samePath(p, top))) return `its worktree ${top} is in use by another live session (${o.sid.slice(0, 8)})`;
+    }
+    return null;
+  }
+
+  /**
+   * "You are on branch X (your assigned branch was Y); continue from there."
+   * plus the HEAD sha and whether the worktree is clean, for the resume note
+   * and the fresh-session brief. '' when there is no worktree to read.
+   */
+  async worktreeNote(n) {
+    if (!n.branch) return '';
+    const top = n.worktree && !n.worktreeGone ? n.worktree : null;
+    const w = top ? worktreeState(top) : null;
+    if (!w) return '';
+    let dirty = null;
+    if (this.o.wt?.dirtyAll) dirty = await this.o.wt.dirtyAll(top).catch(() => null);
+    const where = w.branch
+      ? (w.branch === n.branch ? `You are on branch ${w.branch}` : `You are on branch ${w.branch} (your assigned branch was ${n.branch}); continue from there`)
+      : `Your worktree has a detached HEAD (your assigned branch was ${n.branch}); continue from there`;
+    const at = w.head ? ` at ${w.head.slice(0, 10)}` : '';
+    const state = dirty == null ? '' : dirty.length ? `; ${dirty.length} uncommitted file(s)` : '; clean';
+    return `${where}${at}${state}.`;
+  }
+
   /** Why a lost worker must not be resumed by itself, or null. */
   restartBlock(n, upd = null) {
     const p = this.get(n.parent);
@@ -1014,9 +1124,8 @@ export class Team {
     if (p.retired || ['stopped', 'rotated', 'done', 'failed', 'merged'].includes(p.state)) return `its manager is ${p.retired ? 'archived' : p.state}`;
     if (!n.cwd || !existsSync(n.cwd)) return `its working directory ${n.cwd ?? '(none)'} is missing`;
     if (n.branch) {
-      const top = n.worktree ?? n.checkout ?? n.cwd;
-      const b = worktreeBranch(top);
-      if (b !== n.branch) return `its worktree ${top} is ${b ? `on ${b}` : 'not on a branch'}, not its branch ${n.branch}`;
+      const bad = this.worktreeBlock(n);
+      if (bad) return bad;
     }
     const now = this.now();
     if (n.budget?.minutes && n.started && now - n.started >= n.budget.minutes * 60_000) return `its time budget (${n.budget.minutes} min) is used up`;
