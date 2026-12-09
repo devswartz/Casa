@@ -1032,16 +1032,6 @@ body[data-view="map"]{background:#090c12}
 .map-top>*{pointer-events:auto}
 .map-places-btn svg{width:19px;height:19px}
 
-/* Follow mode has to be visible and cancellable, because it is the one thing
-   on this page that moves the map on its own. */
-.map-follow{display:flex;align-items:center;gap:7px;margin:0 auto;padding:6px 7px 6px 11px;
-  border-radius:999px;font-size:12px;font-weight:620;color:var(--ink);
-  background:rgba(14,18,26,.74);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);
-  box-shadow:inset 0 0 0 .75px rgba(255,255,255,.16)}
-.map-follow i{width:7px;height:7px;border-radius:50%;background:hsl(var(--h, 282 62%) 62%)}
-.map-follow button{display:grid;place-items:center;width:20px;height:20px;border-radius:50%;
-  font-size:13px;line-height:1;color:var(--ink-2);background:rgba(255,255,255,.12);cursor:pointer}
-
 /* --- THE FAULT BAR ------------------------------------------------------ */
 /* AMBER COMES BACK, FOR EXACTLY ONE ELEMENT ON THIS TAB.
 
@@ -1253,7 +1243,22 @@ body[data-view="map"]{background:#090c12}
 /* Tucked: out of the way, down to the grabber. NEVER TO ZERO — the way back
    has to stay on screen. */
 .mapui[data-detent="tuck"] .map-dock{transform:translateY(calc(100% - 30px))}
+/* A person's card: peek (grabber + top lines) or full. Only transforms move. */
+.map-dock{will-change:transform}
+.mapui[data-card="peek"] .map-dock{transform:translate3d(0,var(--dock-hide,0px),0)}
+.mapui[data-card="full"] .map-dock{transform:translate3d(0,0,0)}
+.map-dock.leaving{transform:translate3d(0,calc(100% + 60px),0)!important}
 .map-dock.dragging{transition:none}
+.map-cardclose{flex:none;min-width:60px;min-height:44px;margin:-6px -6px -6px 0;padding:0 14px;border-radius:22px;
+  font-size:14px;font-weight:640;color:var(--ink);background:rgba(255,255,255,.1);cursor:pointer}
+.map-cardclose:active{background:rgba(255,255,255,.2)}
+.map-head b{white-space:nowrap}
+.map-batt{font-size:12.5px;font-weight:640;color:var(--ink-2);font-variant-numeric:tabular-nums}
+.map-batt.low{color:var(--warn)}
+/* The grabber is a bigger thing to hit than it looks. */
+.map-handle{padding-top:4px}
+.map-grab{position:relative;margin-top:6px}
+.map-grab::before{content:"";position:absolute;left:-30px;right:-30px;top:-14px;bottom:-14px}
 .map-handle{flex:none;padding:7px 14px 0;touch-action:none;cursor:grab}
 .map-grab{display:block;width:36px;height:4px;margin:0 auto 10px;border-radius:2px;
   background:rgba(255,255,255,.24)}
@@ -1268,6 +1273,11 @@ body[data-view="map"]{background:#090c12}
 .map-head b{font-size:15px;font-weight:660;color:var(--ink)}
 .map-head s{min-width:0;flex:1;text-decoration:none;font-size:13px;color:var(--ink-2);
   overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.map-head{flex-wrap:wrap;row-gap:2px}
+.map-head b{order:1;flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis}
+.map-head .map-cardclose{order:2}
+.map-head .map-wrap{order:3;flex-basis:100%;height:0}
+.map-head s,.map-head .map-speed,.map-head .map-age,.map-head .map-batt{order:4}
 
 /* Household distance line and live drive speed. */
 .map-apart{display:flex;align-items:baseline;flex-wrap:wrap;gap:3px 9px;margin:0 2px 9px;font-size:13px;color:var(--ink-2)}
@@ -1732,3 +1742,11 @@ body[data-view="map"]{background:#090c12}
 /* Together: the couple marker is the same faces-in-a-row, with a soft ring. */
 .people-grp.couple{padding:0 4px;border-radius:999px;box-shadow:0 0 0 2px hsl(var(--h, 330 70%) 70% / .55),0 0 14px hsl(var(--h, 330 70%) 60% / .45)}
 .map-mini .map-rowact,.map-mini .map-fail{grid-column:2/-1;margin:2px 0 1px}
+
+/* The open person: a larger pin with a halo (the filter follows the glyph's
+   own outline, so photos keep their art; no CSS ring is drawn). Everyone else
+   stays on the map exactly as they were. */
+.people-mk.sel{scale:1.28}
+.people-mk.sel b{filter:drop-shadow(0 0 1.5px #fff) drop-shadow(0 0 3px #fff) drop-shadow(0 0 9px hsl(var(--h, 200 85%) 62%))
+  drop-shadow(0 3px 4px rgba(0,0,0,.55))}
+@media (prefers-reduced-motion:reduce){.map-dock{transition:none}}
