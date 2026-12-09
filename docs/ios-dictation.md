@@ -57,10 +57,29 @@ turns the attempt's results into that text:
 - after a pause it may start a new transcript inside the same task (only the
   words since the pause): the earlier words are kept in front of it (the
   build 89 "a pause replaces my words" fix);
-- a result whose first words match the current ones is a revision, whatever
-  its timestamps say;
+- the recogniser marks the end of an utterance at a pause with a result that
+  carries `speechRecognitionMetadata` and is not final (`ended`, logged as
+  "utterance ended at a pause"). The next result is a new transcript unless
+  it carries those words on;
+- without that mark the text decides: a result that is the current words and
+  more is a revision; one that falls back to a single word, or to half the
+  words with a different second word, is a new transcript ("I went home" ->
+  "I", "I went home today" -> "I am"); otherwise the same first two words
+  mean a revision, whatever the timestamps say;
 - a final result is never a new transcript (it ends the task). If it repeats
-  the words kept from before a pause and goes on, it replaces all of them.
+  the words kept from before a pause **and then the current words**, it
+  carries the whole task and replaces all of them.
+
+**Build 79 / 103 symptom: "if I stop talking and start again it can replace
+what I dictated".** Build 89's restart test read a new sentence as a revision
+when it began with the same word as the last one ("I went home" / "I am
+tired"), when its first words were as long as everything before it ("Yes" /
+"That sounds good"), and a sentence that began like an earlier one ("I think
+so" / "I think we should go") looked like a whole-task final and wiped the
+earlier words. Fixed by the rules above; `ios/CasaTests/DictationPauseTests.swift`
+has each case. Native code: ships in an App Store release (1.0.3), not by a
+casa deploy. `ios/LinuxTests/run.sh` runs the pure dictation tests on Linux
+(swift + XCTest, no Xcode) against a copy of ComposerModel's dictation path.
 
 **Build 98 symptom: "dictation puts two copies of what I said".** Partial
 results report segment timestamps of **0**; only the final result carries

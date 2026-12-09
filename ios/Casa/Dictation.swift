@@ -42,8 +42,10 @@ final class Dictation: ObservableObject {
         /// An attempt is listening; words from now on start a new transcript.
         var began: () -> Void
         /// The whole transcript of the current attempt so far, when its first
-        /// word began (0 on partial results), and whether it is the task's final result.
-        var text: (String, TimeInterval?, Bool) -> Void
+        /// word began (0 on partial results), whether it is the task's final
+        /// result, and whether it ends an utterance (a pause; the next result
+        /// may start a new transcript inside the same task).
+        var text: (String, TimeInterval?, Bool, Bool) -> Void
         /// Called exactly once per start(): nil when it simply stopped, else
         /// the reason it could not work or stopped by itself.
         var ended: (String?) -> Void
@@ -262,15 +264,20 @@ final class Dictation: ObservableObject {
     private func handle(_ a: Attempt, result: SFSpeechRecognitionResult?, error: Error?) {
         if let result {
             let words = result.bestTranscription.formattedString
+            // iOS 17+: a non-final result with metadata closes an utterance at
+            // a pause; the recogniser then reports only the words after it.
+            let ended = !result.isFinal && result.speechRecognitionMetadata != nil
+            if ended { Dictation.log("utterance ended at a pause (words=\(!words.isEmpty))") }
             a.results += 1
             if words.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 a.emptyResults += 1
+                if ended { handlers?.text(words, nil, false, true) }
             } else {
                 let start = result.bestTranscription.segments.first?.timestamp
                 if !a.gotResult { Dictation.log("first words after \(a.buffers) buffers (start=\(start ?? -1))") }
                 a.gotResult = true
                 heardAny = true
-                handlers?.text(words, start, result.isFinal)
+                handlers?.text(words, start, result.isFinal, ended)
             }
             if result.isFinal {
                 Dictation.log("final result (words=\(a.gotResult), start=\(result.bestTranscription.segments.first?.timestamp ?? -1), userStopped=\(userStopped))")

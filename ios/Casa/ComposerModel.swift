@@ -179,8 +179,8 @@ final class ComposerModel: ObservableObject {
         let run = beginDictationInsert()
         dictation.start(.init(
             began: { [weak self] in self?.dictationListening(run: run) },
-            text: { [weak self] transcript, start, final in
-                self?.dictated(transcript, start: start, final: final, run: run)
+            text: { [weak self] transcript, start, final, ended in
+                self?.dictated(transcript, start: start, final: final, ended: ended, run: run)
             },
             ended: { [weak self] problem in self?.dictationEnded(problem, run: run) },
             note: { [weak self] line in
@@ -213,9 +213,9 @@ final class ComposerModel: ObservableObject {
     /// a pause, then the current one) replaces what it placed before. Build
     /// 98 re-anchored after the words on a suspected restart instead, and a
     /// final result misjudged as one was placed a second time.
-    func dictated(_ words: String, start: TimeInterval? = nil, final: Bool = false, run: Int) {
+    func dictated(_ words: String, start: TimeInterval? = nil, final: Bool = false, ended: Bool = false, run: Int) {
         guard run == dictationRun, let insert else { return }
-        let (t, c) = insert.apply(transcript.feed(words, start: start, final: final))
+        let (t, c) = insert.apply(transcript.feed(words, start: start, final: final, ended: ended))
         guard t != text else { return }
         setText(t, cursor: c)
         saveDraft()

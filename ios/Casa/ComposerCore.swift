@@ -192,11 +192,18 @@ struct DictationInsert: Equatable {
  *  - a result that repeats the committed words and goes on (a final that
  *    carries the whole task's transcript) replaces everything, not appends.
  *
+ * Signal 0, best: the recogniser's utterance end (`ended`: a non-final result
+ * with speechRecognitionMetadata, iOS 17+). The next result is new unless it
+ * carries the old words on.
  * Signal 1, when both times are real: the first segment's start. In a
  * continuing transcript it is fixed; after a restart it jumps forward.
- * Signal 2, otherwise: the new text does not begin with the old text's first
- * word and is shorter than the old text (a revision keeps growing; a restart
- * drops back), so a late revision of the tail never splits a sentence.
+ * Signal 2, otherwise, the text. A growing transcript keeps its words and
+ * never falls back to one word or to half its words. Builds 89-103 read the
+ * same first word as "the same speech", so "I went home" then "I am tired"
+ * replaced the first sentence (Devon: "if I stop talking and start again it
+ * can REPLACE what I dictated"); DictationPauseTests has the cases. A result
+ * with a different opening that is shorter is new, so a late revision of the
+ * tail never splits a sentence.
  */
 struct DictationTranscript: Equatable {
     /// Earlier transcripts of this attempt (before pauses), in order.
@@ -204,6 +211,10 @@ struct DictationTranscript: Equatable {
     /// The transcript the recogniser is reporting now.
     private(set) var current = ""
     private var start: TimeInterval?
+    /// The recogniser said `current` is a finished utterance (a result with
+    /// speechRecognitionMetadata that is not final): what comes next is a new
+    /// transcript unless it carries `current` on.
+    private var sealed = false
 
     /// Forget everything (a new attempt or a new dictation).
     mutating func reset() { self = DictationTranscript() }
@@ -214,16 +225,21 @@ struct DictationTranscript: Equatable {
     /// Feed one result; the attempt's whole text after it. Empty results
     /// change nothing. A `final` result ends its task, so it can never begin
     /// a new transcript: it revises the current words, or all of them.
-    mutating func feed(_ new: String, start newStart: TimeInterval? = nil, final: Bool = false) -> String {
+    /// `ended`: the recogniser marked this result as the end of an utterance.
+    mutating func feed(_ new: String, start newStart: TimeInterval? = nil, final: Bool = false, ended: Bool = false) -> String {
         let words = new.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !words.isEmpty else { return text }
-        if !committed.isEmpty, Self.repeats(Self.words(committed.joined(separator: " ")), in: Self.words(words)) {
+        guard !words.isEmpty else {
+            if ended && !final && !current.isEmpty { sealed = true }
+            return text
+        }
+        if wholeTask(words) {
             committed = []
         } else if !final, restarted(words, start: newStart) {
             committed.append(current)
         }
         current = words
         start = Self.known(newStart) ?? start
+        sealed = ended && !final
         return text
     }
 
@@ -233,11 +249,37 @@ struct DictationTranscript: Equatable {
         let words = new.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !words.isEmpty, !current.isEmpty else { return false }
         let (o, n) = (Self.words(current), Self.words(words))
+        // After an utterance end, only a transcript that carries the old words on is the same one.
+        if sealed { return !(n.count >= o.count && Self.repeats(o, in: n, orEqual: true)) }
+        // The old words and more (or the same again): the transcript growing.
+        if !o.isEmpty, Array(n.prefix(o.count)) == o { return false }
+        // A growing transcript never falls back to one word ("I went home" -> "I").
+        if n.count == 1, o.count >= 2 { return true }
         if Self.revises(o, n) { return false }
         if let a = start, let b = Self.known(newStart) { return b > a + 0.75 }
         let (fo, fn) = (o.first ?? "", n.first ?? "")
         let sameStart = !fo.isEmpty && !fn.isEmpty && (fn.hasPrefix(fo) || fo.hasPrefix(fn))
-        return !sameStart && words.count < current.count
+        // Same first word, a different second, and half the words or fewer:
+        // "I went home today" -> "I am". "I want to go" -> "I wanna go" revises.
+        if sameStart { return n.count * 2 <= o.count }
+        return words.count < current.count
+    }
+
+    /// `new` is a result carrying the whole attempt again: the committed words,
+    /// then the current ones (a final after a pause, or the transcript of a
+    /// restart that was not one). Not merely a sentence that starts like the
+    /// earlier one ("I think so" then "I think we should go").
+    private func wholeTask(_ new: String) -> Bool {
+        guard !committed.isEmpty else { return false }
+        let old = Self.words(committed.joined(separator: " "))
+        let n = Self.words(new)
+        guard Self.repeats(old, in: n) else { return false }
+        let cur = Self.words(current)
+        guard !cur.isEmpty else { return true }
+        // The current words follow the committed ones (allowing a word merged or split).
+        return [old.count, old.count - 1, old.count + 1].contains { at in
+            at > 0 && at < n.count && Self.revises(cur, Array(n.dropFirst(at)))
+        }
     }
 
     /// A start time of 0 is what partial results report: unknown, not "at 0 s".
@@ -264,9 +306,10 @@ struct DictationTranscript: Equatable {
     }
 
     /// `new` starts by repeating `old` (allowing the recogniser to change a
-    /// few words) and goes on: a final result carrying the whole transcript.
-    static func repeats(_ old: [String], in new: [String]) -> Bool {
-        guard !old.isEmpty, new.count > old.count, old.first == new.first else { return false }
+    /// few words) and goes on (or, `orEqual`, is as long): a result carrying
+    /// the whole transcript.
+    static func repeats(_ old: [String], in new: [String], orEqual: Bool = false) -> Bool {
+        guard !old.isEmpty, orEqual ? new.count >= old.count : new.count > old.count, old.first == new.first else { return false }
         let same = zip(old, new).filter { $0 == $1 }.count
         return Double(same) >= Double(old.count) * 0.6
     }
