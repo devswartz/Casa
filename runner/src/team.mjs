@@ -38,6 +38,7 @@ import {
   listShape, getShape, deleteShape, shareShape, revokeShape,
 } from './library-save.mjs';
 import { IMAGE_DESCRIPTION, imageShape, RUN_DESCRIPTION, runShape, STATUS_DESCRIPTION } from './comfy.mjs';
+import { WAKE_PC_DESCRIPTION, wakePcShape } from './wakepc.mjs';
 import { DESCRIPTIONS as HARNESS_DESCRIPTIONS, shapes as harnessShapes } from './harness.mjs';
 
 export const TEAM_DEFAULTS = Object.freeze({
@@ -258,6 +259,7 @@ export function managerPrompt(n, o) {
     o.libraryOps ? 'To look at or remove what is kept: mcp__casa__library_list, library_get (download_to reads a file on this machine) and library_delete (exact id; only what Devon asked to remove).' : '',
     o.generateImage ? 'mcp__casa__generate_image makes an image (FLUX on the Home PC, engraving style by default) and saves it in the Library; comfy_run runs any ComfyUI workflow (inpainting, reference images).' : '',
     o.harnessOps ? 'mcp__casa__harness_* (capabilities, run, script, job, file, cancel, save, assets) drive the image & 3D harness on the Home PC: workflows, engine steps and your own scripts; finals go to the Library and previews can be copied here to look at.' : '',
+    o.wakePc ? 'mcp__casa__wake_pc wakes a sleeping machine (e.g. "homepc") the way Devon\'s Wake button does, waits for it, and says why if it cannot.' : '',
     sub ? '"[team]" messages come from casa, not Devon.' : '"[team]" messages come from casa, "[From the … manager" ones from another manager (answer with message_project); not Devon.',
     sub ? '' : 'Devon reads on a phone: keep replies short.',
   ].filter(Boolean).join(' ');
@@ -278,6 +280,7 @@ export function workerPrompt(n, o) {
     o.libraryOps ? 'mcp__casa__library_list / library_get / library_delete view and remove Library items (delete only what your task names).' : '',
     o.generateImage ? 'mcp__casa__generate_image makes an image (FLUX on the Home PC, engraving style by default) and saves it in the Library; comfy_run runs any ComfyUI workflow (inpainting, reference images).' : '',
     o.harnessOps ? 'mcp__casa__harness_* (capabilities, run, script, job, file, cancel, save, assets) drive the image & 3D harness on the Home PC: workflows, engine steps and your own scripts; finals go to the Library and previews can be copied here to look at.' : '',
+    o.wakePc ? 'mcp__casa__wake_pc wakes a sleeping machine (e.g. "homepc") the way Devon\'s Wake button does, waits for it, and says why if it cannot.' : '',
     o.machine ? `Machine: ${o.machine}.` : '',
   ].filter(Boolean).join(' ');
 }
@@ -308,6 +311,7 @@ export class Team {
    * @param {(node, args, signal) => Promise<{text:string}>} [o.generateImage]   generate_image (src/comfy.mjs); absent = no such tool
    * @param {{run, status: (node, args, signal) => Promise<{text:string}>}} [o.imageOps]   comfy_run / comfy_status (src/comfy.mjs); absent = neither
    * @param {Record<string, (node, args, signal) => Promise<{text:string}>>} [o.harnessOps]   harness_* tools by name (src/harness.mjs); absent = none
+   * @param {(node, args, signal) => Promise<{text:string}>} [o.wakePc]   wake_pc (src/wakepc.mjs); absent = no such tool
    */
   constructor(o) {
     this.o = o;
@@ -490,6 +494,7 @@ export class Team {
     if (this.o.generateImage) tools.push(this.imageTool(n));
     if (this.o.imageOps) tools.push(...this.imageOpTools(n));
     if (this.o.harnessOps) tools.push(...this.harnessTools(n));
+    if (this.o.wakePc) tools.push(this.wakePcTool(n));
     return {
       tools,
       allowedTools: tools.map((t) => `mcp__casa__${t.name}`),
@@ -1433,6 +1438,17 @@ export class Team {
       } catch (e) { return err(`${failed}: ${String(e?.message ?? e)}`); }
     });
     return [mk('comfy_run', 'run', RUN_DESCRIPTION, runShape(z), 'Workflow not run'), mk('comfy_status', 'status', STATUS_DESCRIPTION, {}, 'No status')];
+  }
+
+  /** wake_pc (src/wakepc.mjs): every manager and worker, on any runner; casa's Wake path. */
+  wakePcTool(n) {
+    const { sdk, z } = this.o;
+    return sdk.tool('wake_pc', WAKE_PC_DESCRIPTION, wakePcShape(z), async (args, extra) => {
+      try {
+        const r = await this.o.wakePc(n, args ?? {}, extra?.signal);
+        return { content: [{ type: 'text', text: r.text }] };
+      } catch (e) { return err(`Not woken: ${String(e?.message ?? e)}`); }
+    });
   }
 
   /** harness_* (src/harness.mjs): the image & 3D harness through casa, every manager and worker on any runner. */

@@ -127,7 +127,7 @@ test('asleep: 503 and nothing sent unless wake; with wake it wakes, waits, runs;
   const b = make({ online: false, wakes: false, wakeWaitMs: 20 });
   const j1 = await b.gen.generate({ prompt: 'x', wake: true }, who);
   const f = await settle(b.gen, j1.id);
-  assert.equal(f.state, 'failed'); assert.match(f.error, /did not wake within 0 s.*nothing was queued/);
+  assert.equal(f.state, 'failed'); assert.match(f.error, /did not come online within 0 s; nothing was queued/);
 });
 
 test('ComfyUI down, an old runner, an unknown model, a refused graph, an execution error and a lost job are all said plainly', async () => {

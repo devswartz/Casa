@@ -32,6 +32,7 @@ import { ImageGen } from './imagegen.js';
 import { isAgentImagegenPath, registerImagegenRoutes } from './imagegen-routes.js';
 import { Harness } from './harness.js';
 import { isAgentHarnessPath, registerHarnessRoutes } from './harness-routes.js';
+import { isAgentWakePath, registerWakeAgentRoutes } from './wake-agent.js';
 import { parseRecipients } from './maint-kinds.js';
 import { registerPlaceAlertRoutes } from './place-alerts-routes.js';
 import { Messages } from './messages.js';
@@ -656,6 +657,8 @@ app.addHook('preHandler', async (req, reply) => {
   if (isAgentImagegenPath(req.method, req.url)) return;
   // And the image & 3D harness's (src/harness-routes.ts).
   if (isAgentHarnessPath(req.method, req.url)) return;
+  // And wake_pc's (src/wake-agent.ts).
+  if (isAgentWakePath(req.method, req.url)) return;
   try {
     req.principal = await principalFor(req);
     /*
@@ -1037,6 +1040,13 @@ if (claude) {
     },
     runnerFor: (h) => { const a = authenticateRunner(h, claude.entries); return a.ok ? a.entry.id : null; },
     session: (sid) => { const r = claude.store.get(sid); return r ? { runner: r.runner, role: r.role, project: r.project, title: r.title } : null; },
+  });
+  /* wake_pc (src/wake-agent.ts, runner/src/wakepc.mjs): every casa-started agent may wake a machine, same path as the Wake button. */
+  registerWakeAgentRoutes(app, {
+    hub: claude, audit,
+    runnerFor: (h) => { const a = authenticateRunner(h, claude.entries); return a.ok ? a.entry.id : null; },
+    session: (sid) => { const r = claude.store.get(sid); return r ? { runner: r.runner, role: r.role, project: r.project, title: r.title } : null; },
+    comfy: async (r) => (r === gen.runner ? (await gen.status()).comfy : null),
   });
   registerHarnessRoutes(app, {
     harness, audit,

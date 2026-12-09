@@ -103,7 +103,7 @@ export const IMAGE_DESCRIPTION =
   'Generate an image with the local AI image generator (ComfyUI + FLUX.1-schnell on Devon\'s Home PC) and save it in Devon\'s Library. ' +
   'Tuned by default for laser engraving: the prompt is wrapped in a black-and-white line-art style and the result is thresholded to pure ' +
   'black and white (style "none" and bw false turn those off). Describe the subject plainly ("a cribbage board border of oak leaves"). ' +
-  'Takes ~20-90 s. Returns the Library id and link. If the Home PC is asleep it fails saying so; wake true wakes it first (up to ~90 s). ' +
+  'Takes ~20-90 s. Returns the Library id and link. If the Home PC is asleep it fails saying so; wake true wakes it first (up to ~5 min; wake_pc says why if it cannot). ' +
   'download_to also copies the PNG to this machine so you can look at it.';
 
 export function imageShape(z) {

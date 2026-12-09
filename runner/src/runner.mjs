@@ -22,8 +22,9 @@ import { digest, gitState, saveDoc } from './handoff.mjs';
 import { AccountBook } from './accounts.mjs';
 import { overageOf, windowsOf } from './normalize.mjs';
 import { EXIT_UPDATED, UpdateRefused } from './update.mjs';
-import { sendWake } from './wake.mjs';
+import { probeHost, sendWake } from './wake.mjs';
 import { comfyCall, generateImage, runWorkflow, imageStatus } from './comfy.mjs';
+import { wakePc } from './wakepc.mjs';
 import { harnessCall, HARNESS_TOOLS } from './harness.mjs';
 import { AutoResume, CONTINUE_TEXT, SWITCH_TEXT } from './autoresume.mjs';
 import { saveToLibrary, libraryList, libraryGet, libraryDelete, libraryShare, libraryRevoke } from './library-save.mjs';
@@ -47,6 +48,8 @@ import { saveToLibrary, libraryList, libraryGet, libraryDelete, libraryShare, li
  *
  * `wake1`: op `wake {mac, broadcast, ip?}` sends a Wake-on-LAN magic packet
  * for a sleeping machine casa cannot reach (src/wake.mjs).
+ * `probe1`: op `probe {ip, ports?}` says whether that machine's OS answers TCP
+ * on the LAN (awake but no runner vs asleep/off; src/wake.mjs).
  * `comfy1`: op `comfy {method, path, json?}` calls the ComfyUI on this machine
  * at 127.0.0.1:8188 for casa's image generator (src/comfy.mjs, allowed routes only).
  * `harness1`: op `harness {method, path, json?, body_b64?, timeout_ms?}` calls
@@ -84,7 +87,7 @@ import { saveToLibrary, libraryList, libraryGet, libraryDelete, libraryShare, li
  * `project_limits {name, limits}` sets a project's team limits live
  * (src/projects.mjs); the hello's `project_limits` lists every project's.
  */
-export const RUNNER_FEATURES = Object.freeze(['team1', 'handoff1', 'accounts1', 'retire1', 'update1', 'wake1', 'projects1', 'browse1', 'resume1', 'mkdir1', 'comfy1', 'harness1', 'drain1', 'limits1']);
+export const RUNNER_FEATURES = Object.freeze(['team1', 'handoff1', 'accounts1', 'retire1', 'update1', 'wake1', 'probe1', 'projects1', 'browse1', 'resume1', 'mkdir1', 'comfy1', 'harness1', 'drain1', 'limits1']);
 
 /** A team node in one of these is finished or put away: an auto-resume never wakes it. */
 /** main.mjs waits this long after start-up before resuming the workers the last process lost. */
@@ -283,6 +286,8 @@ export class Runner {
       // harness_*: casa relays to harnessd on its harness machine (docs/image-3d-harness.md §10.3).
       harnessOps: this.o.harnessOps ?? (this.o.casaHttp ? Object.fromEntries(Object.entries(HARNESS_TOOLS)
         .map(([k, fn]) => [k, (node, args, signal) => fn({ ...this.o.casaHttp, sid: node.sid, cwd: node.cwd, args, signal })])) : null),
+      // wake_pc: casa's Wake path (src/wake-agent.ts), then watch the machine come up.
+      wakePc: this.o.wakePc ?? (this.o.casaHttp ? (node, args, signal) => wakePc({ ...this.o.casaHttp, sid: node.sid, args, signal }) : null),
       wakeDebounceMs: this.o.wakeDebounceMs,
       gateSettleMs: this.o.gateSettleMs,
       gateGraceMs: this.o.gateGraceMs,
@@ -995,6 +1000,7 @@ export class Runner {
       case 'drain': return await this.setDrain(a);
       case 'project_limits': return this.setProjectLimits(a);
       case 'wake': return await (this.o.wake ?? sendWake)({ mac: a.mac, broadcast: a.broadcast, ip: a.ip });
+      case 'probe': return await (this.o.probe ?? probeHost)({ ip: a.ip, ports: a.ports, timeout_ms: a.timeout_ms });
       case 'comfy': return await (this.o.comfy ?? comfyCall)({ method: a.method, path: a.path, json: a.json, upload: a.upload });
       case 'harness': return await (this.o.harness ?? harnessCall)({ method: a.method, path: a.path, json: a.json, body_b64: a.body_b64, timeout_ms: a.timeout_ms });
       default: throw new Error(`unknown op ${op}`);

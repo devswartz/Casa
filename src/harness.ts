@@ -35,6 +35,7 @@ export const CHUNK_BYTES = 8 * 1024 * 1024;
 /** casa's part size for agent uploads/downloads; each part is relayed as <= 8 MB link chunks. */
 export const PART_BYTES = 32 * 1024 * 1024;
 export const MAX_FILE_BYTES = 2 * 1024 * 1024 * 1024;
+/** This wait happens inside the agent's HTTP request, so it stays short; wake_pc (no request held open) waits 5 min. */
 export const WAKE_WAIT_MS = 90_000;
 export const CAPS_TTL_MS = 60_000;
 export const DEFAULT_PROJECT = 'Image-3D harness';
@@ -162,7 +163,7 @@ export class Harness {
       const wait = this.d.wakeWaitMs ?? WAKE_WAIT_MS;
       let until = this.now() + wait;
       while (!this.d.hub.online(this.runner)) {
-        if (this.now() > until) throw new HarnessError(503, 'wake_failed', `${this.label()} did not wake within ${Math.round(wait / 1000)} s (wake works from sleep only, not hibernate or shutdown); nothing was queued`);
+        if (this.now() > until) throw new HarnessError(503, 'wake_failed', `${this.label()} did not come online within ${Math.round(wait / 1000)} s; nothing was queued. Wake it first with wake_pc (it waits up to 5 min and says why if it cannot)`);
         await this.sleep(2000);
       }
       // harnessd starts at logon with its task: give it the same again.

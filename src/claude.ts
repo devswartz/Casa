@@ -902,10 +902,29 @@ export function checkProjectList(v: unknown): { name: string; path: string }[] |
 
 /** A wake casa cannot even attempt (no entry, waker offline or too old): a 409 with the reason. */
 export class WakeUnavailableError extends Error {}
+/**
+ * Why a wake failed, as plainly as casa knows. `host` is the LAN probe
+ * (ClaudeHub.probeHost): up = the OS answers, so the PC is awake and only its
+ * casa runner is missing; down = nothing answers (hibernating, shut down
+ * or unpowered, unless WOL from those is set up: docs/ops/wake-homepc.md).
+ */
+export function wakeFailText(runnerId: string, mins: number, host: { up: boolean; open: number[]; refused: number[] } | { error: string } | null): string {
+  const head = `${runnerId} did not come back within ${mins} min`;
+  if (host && 'up' in host && host.up) {
+    const ports = [...host.open, ...host.refused];
+    return `${head}, but it IS awake: its OS answers on the LAN (TCP ${ports.join(', ')}). Its casa runner is not running (it starts at sign-in: a PC restarted for updates sits at the sign-in screen); waking cannot fix that, so sign in on it or start its runner`;
+  }
+  if (host && 'up' in host) return `${head} and nothing answers on the LAN: it is hibernating, shut down or without power (wake works from sleep; from hibernate or shutdown only once Wake-on-LAN is set up for them). Press its power button`;
+  return `${head}. Wake works from sleep; from hibernate or shutdown only once Wake-on-LAN is set up for them${host && 'error' in host ? ` (could not check the LAN: ${host.error})` : ''}`;
+}
+
+/** wake_pc named a machine casa does not know: a 404 with the machines it can wake. */
+export class UnknownMachineError extends Error {}
 
 /** A wake as the page sees it. `waiting` until the machine's runner says hello. */
 export interface RunnerWake { state: 'waiting' | 'done' | 'failed'; by: string; started: number; ended: number | null; error: string | null; sent: number }
-export const WAKE_TIMEOUT_MS = 3 * 60_000;
+/** A cold boot (from hibernate or off, when WOL is set up for those) takes well over 90 s; a resume from sleep ~10-30 s. */
+export const WAKE_TIMEOUT_MS = 5 * 60_000;
 
 /** An update with no word from the runner for this long is shown as failed. */
 export const UPDATE_SILENT_MS = 20 * 60_000;
@@ -1674,7 +1693,16 @@ export class ClaudeHub {
     this.wakeTimers.delete(runnerId);
     wake.state = state;
     wake.ended = Date.now();
-    if (state === 'failed') wake.error = `${runnerId} did not come back within ${Math.round((this.deps.wakeTimeoutMs ?? WAKE_TIMEOUT_MS) / 60_000)} min. Wake works only from sleep, not hibernate or shutdown`;
+    if (state === 'failed') {
+      const mins = Math.round((this.deps.wakeTimeoutMs ?? WAKE_TIMEOUT_MS) / 60_000);
+      wake.error = wakeFailText(runnerId, mins, null);
+      // Say which failure it was: the OS answering on the LAN means it IS awake and only its runner is missing.
+      void this.probeHost(runnerId).then((h) => {
+        if (!h || this.wakes.get(runnerId) !== wake || wake.state !== 'failed') return;
+        wake.error = wakeFailText(runnerId, mins, h);
+        this.broadcastOverview();
+      });
+    }
     const secs = Math.round((wake.ended - wake.started) / 1000);
     this.deps.log(`claude: wake of ${runnerId} ${state === 'done' ? `done, online after ${secs} s` : 'FAILED: it did not come back'}`);
     this.deps.audit?.log({ user: wake.by, role: 'admin', source: 'system', method: 'claude.runner_wake', target: runnerId, params: { sent: wake.sent, seconds: secs }, decision: state === 'done' ? 'allow' : 'deny', reason: state === 'done' ? `online after ${secs} s` : wake.error!.slice(0, 300) });
@@ -1695,6 +1723,55 @@ export class ClaudeHub {
     const waker = this.runners.get(w.waker);
     const ready = !!waker?.hello && waker.ws.readyState === 1 && (waker.hello.features ?? []).includes('wake1');
     return { waker: w.waker, ready, ...(this.wakes.get(runnerId) ?? { state: null, by: null, started: null, ended: null, error: null, sent: 0 }) };
+  }
+
+  /**
+   * The runner a manager means by `name` (wake_pc): its runner id ("homepc")
+   * or its machine name in any case and spacing ("Home PC"). Only machines
+   * with a wake entry; anything else is a WakeUnavailableError naming them.
+   */
+  wakeTarget(name: string): string {
+    const norm = (v: string | null | undefined) => String(v ?? '').toLowerCase().replace(/[^a-z0-9]/g, '');
+    const want = norm(name);
+    const known = this.entries.map((e) => e.id);
+    const hit = known.find((id) => norm(id) === want || (want && norm(this.machineName(id)) === want));
+    const wakeable = (this.deps.wake ?? []).map((w) => `${w.runner}${this.machineName(w.runner) ? ` (${this.machineName(w.runner)})` : ''}`);
+    const list = wakeable.length ? `machines casa can wake: ${wakeable.join(', ')}` : 'casa has no machine it can wake (CASA_CLAUDE_WAKE is empty)';
+    if (!hit) throw new UnknownMachineError(`casa knows no machine "${name}"; ${list}`);
+    if (!this.wakeEntry(hit)) {
+      if (this.online(hit)) return hit; // up already: nothing to wake, and that is a fine answer
+      throw new WakeUnavailableError(`${hit} has no wake entry (it is not woken over the LAN); ${list}`);
+    }
+    return hit;
+  }
+
+  /**
+   * Is the machine's OS up on the LAN? Its waker runner tries a TCP handshake
+   * (op probe, runner/src/wake.mjs): asleep/off answers nothing, awake answers
+   * even with its casa runner dead. null when it cannot be asked (no entry,
+   * waker offline or predating probe1); `error` when asking failed.
+   */
+  async probeHost(runnerId: string): Promise<{ up: boolean; open: number[]; refused: number[]; at: number } | { error: string } | null> {
+    const w = this.wakeEntry(runnerId);
+    if (!w || !w.ip) return null;
+    const waker = this.runners.get(w.waker);
+    if (!waker?.hello || waker.ws.readyState !== 1 || !(waker.hello.features ?? []).includes('probe1')) return null;
+    try {
+      const r = await this.request<any>(w.waker, 'probe', { ip: w.ip }, 15_000);
+      if (typeof r?.up !== 'boolean') return { error: `${w.waker} answered probe with no result` };
+      return { up: r.up, open: Array.isArray(r.open) ? r.open : [], refused: Array.isArray(r.refused) ? r.refused : [], at: Date.now() };
+    } catch (e) { return { error: `${w.waker} could not probe ${w.ip}: ${String((e as Error).message).slice(0, 200)}` }; }
+  }
+
+  /** wake_pc's view of one machine: its runner connected?, the wake underway, and whether its OS answers on the LAN. */
+  async wakeStatus(runnerId: string) {
+    const online = this.online(runnerId);
+    return {
+      runner: runnerId, machine: this.machineName(runnerId) ?? runnerId, online,
+      last_seen: this.lastHello.get(runnerId)?.seen ?? null,
+      wake: this.wakeView(runnerId),
+      host: online ? null : await this.probeHost(runnerId),
+    };
   }
 
   private lastUpdateWord(u: RunnerUpdate): number { return u.steps.at(-1)?.at ?? u.started; }

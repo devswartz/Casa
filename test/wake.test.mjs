@@ -114,7 +114,7 @@ test('route: a machine that never comes back fails after the timeout, saying wak
   await runner(h.url, 'ct105', { onReq: okWaker });
   assert.equal((await h.post('/api/v1/claude/runners/homepc/wake')).statusCode, 202);
   await until(() => wakeOf(h.hub, 'homepc').state === 'failed');
-  assert.match(wakeOf(h.hub, 'homepc').error, /did not come back within \d+ min\. Wake works only from sleep, not hibernate or shutdown/);
+  assert.match(wakeOf(h.hub, 'homepc').error, /did not come back within \d+ min\. Wake works from sleep; from hibernate or shutdown only once Wake-on-LAN is set up/);
   assert.ok(h.audits.some((a) => a.method === 'claude.runner_wake' && a.decision === 'deny'));
   // A late hello does not rewrite a failed wake.
   await runner(h.url, 'homepc');

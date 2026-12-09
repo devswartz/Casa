@@ -32,7 +32,8 @@ import type { Library } from './library.js';
 
 export const DEFAULT_RUNNER = 'homepc';
 export const WORKFLOW_FILE = new URL('../workflows/flux-schnell-engraving.json', import.meta.url);
-export const WAKE_WAIT_MS = 90_000;
+/** The job waits in the background (the agent polls it), so it can give a cold boot time: 5 min, like the Wake button. */
+export const WAKE_WAIT_MS = 5 * 60_000;
 export const JOB_TIMEOUT_MS = 15 * 60_000;
 /** How long the machine (or ComfyUI) may be unreachable mid-job before the job fails. */
 export const GONE_GRACE_MS = 90_000;
@@ -347,7 +348,7 @@ export class ImageGen {
       await this.d.hub.wakeRunner!(this.runner, `${job.owner} (image)`).catch((e) => { throw new ImagegenError(503, 'wake_failed', String((e as Error).message)); });
       const until = this.now() + (this.d.wakeWaitMs ?? WAKE_WAIT_MS);
       while (!this.d.hub.online(this.runner)) {
-        if (this.now() > until) return this.fail(job, `${this.label()} did not wake within ${Math.round((this.d.wakeWaitMs ?? WAKE_WAIT_MS) / 1000)} s (wake works from sleep only, not hibernate or shutdown); nothing was queued`);
+        if (this.now() > until) return this.fail(job, `${this.label()} did not come online within ${Math.round((this.d.wakeWaitMs ?? WAKE_WAIT_MS) / 1000)} s; nothing was queued. wake_pc says why (asleep/off vs awake with its casa runner not running)`);
         await this.sleep(2000);
       }
       job.state = 'starting';

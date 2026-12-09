@@ -47,3 +47,42 @@ export async function sendWake(a, o = {}) {
     return { mac: mac.toString('hex').match(/../g).join(':'), bytes: packet.length, sent };
   } finally { try { sock.close(); } catch { /* already closed */ } }
 }
+
+/**
+ * Is the machine's OPERATING SYSTEM up (op `probe`, feature `probe1`)? Asked
+ * of the same LAN runner that sends the magic packet, so casa can tell
+ * "asleep or off" from "awake, but its casa runner is not running".
+ *
+ * ICMP proves nothing here (Windows drops ping by default) and neither does
+ * ARP (a sleeping NIC answers ARP itself, "ARP offload"). A TCP handshake
+ * needs the OS: a port that ACCEPTS or actively REFUSES means it is up; one
+ * that only times out says nothing. Ports: RDP, SMB, RPC, WSD, SSH.
+ */
+export const PROBE_PORTS = Object.freeze([3389, 445, 135, 5357, 22]);
+export const PROBE_TIMEOUT_MS = 1500;
+
+/**
+ * @param {{ip: string, ports?: number[], timeout_ms?: number}} a
+ * @param {{connect?: (port: number, host: string) => import('node:net').Socket}} [o]  a socket factory (tests)
+ * @returns {Promise<{ip: string, up: boolean, open: number[], refused: number[], silent: number[]}>}
+ */
+export async function probeHost(a, o = {}) {
+  const ip = String(a?.ip ?? '');
+  if (!IPV4.test(ip)) throw new Error('probe: ip must be an IPv4 address');
+  const ports = Array.isArray(a?.ports) && a.ports.length ? a.ports.map(Number) : [...PROBE_PORTS];
+  if (ports.length > 10 || !ports.every((p) => Number.isInteger(p) && p > 0 && p < 65536)) throw new Error('probe: ports must be 1-10 TCP ports');
+  const ms = Math.min(Math.max(Number(a?.timeout_ms) || PROBE_TIMEOUT_MS, 200), 5000);
+  const { createConnection } = await import('node:net');
+  const connect = o.connect ?? ((port, host) => createConnection({ port, host }));
+  const one = (port) => new Promise((done) => {
+    const s = connect(port, ip);
+    const end = (r) => { clearTimeout(t); try { s.destroy(); } catch { /* gone */ } done(r); };
+    const t = setTimeout(() => end('silent'), ms);
+    s.once('connect', () => end('open'));
+    s.once('error', (e) => end(e?.code === 'ECONNREFUSED' ? 'refused' : 'silent'));
+  });
+  const got = await Promise.all(ports.map(one));
+  const by = (k) => ports.filter((_, i) => got[i] === k);
+  const open = by('open'), refused = by('refused');
+  return { ip, up: open.length + refused.length > 0, open, refused, silent: by('silent') };
+}

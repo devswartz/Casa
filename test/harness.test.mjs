@@ -252,7 +252,7 @@ test('asleep: 503 harness_offline with nothing queued; wake wakes, waits for har
   const n = await server({ online: false, wakes: false, wakeWaitMs: 20 });
   try {
     const r = await post(n, 'run', { sid: SID, workflow: 'print.prepare', wake: true });
-    assert.equal(r.statusCode, 503); assert.equal(r.json().error, 'wake_failed'); assert.match(r.json().reason, /did not wake within 0 s.*nothing was queued/);
+    assert.equal(r.statusCode, 503); assert.equal(r.json().error, 'wake_failed'); assert.match(r.json().reason, /did not come online within 0 s; nothing was queued/);
   } finally { await n.close(); }
 });
 

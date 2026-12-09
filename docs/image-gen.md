@@ -52,6 +52,7 @@ Every manager and worker started by casa, on every runner, has:
 | `mcp__casa__generate_image {prompt, project?, title?, note?, width?, height?, steps?, seed?, model?, negative?, cfg?, style?, bw?, wake?, download_to?}` | text → image with the built-in engraving workflow; returns the Library id + link and the seed used |
 | `mcp__casa__comfy_run {workflow? \| workflow_path?, inputs?: [{name, path? \| library_id?, rev?}], outputs?, project?, title?, note?, save?, wake?, download_dir?}` | ANY ComfyUI API-format workflow (inpainting, img2img, ControlNet, …); returns every output and its Library id |
 | `mcp__casa__comfy_status {}` | homepc online/asleep, ComfyUI up, the checkpoints installed, jobs running |
+| `mcp__casa__wake_pc {machine, wait_s?}` | wakes homepc (any machine casa can wake), waits up to 300 s, says why if it cannot (docs/ops/wake-homepc.md) |
 
 - `generate_image` defaults: 1024×1024 (256–2048, rounded to 16), 4 steps,
   cfg 1, random seed (returned, so a good result can be repeated),
@@ -117,8 +118,9 @@ homepc sleeps (S3) only on battery idle; on AC its sleep is "never" (left as
 Devon set it). If it is asleep, `wake: true` (tools and HTTP) makes casa send
 its existing Wake-on-LAN (the Wake button's path: ct105's runner sends the
 magic packet, see `runner/README.md` "Waking a sleeping machine" and
-`docs/ops/wake-homepc.md`), waits up to 90 s for the runner, then up to 90 s
-for ComfyUI, then runs. If it does not come back the job fails saying so.
+`docs/ops/wake-homepc.md`), waits up to 5 min for the runner, then up to 90 s
+for ComfyUI, then runs. If it does not come back the job fails saying so;
+`wake_pc` tells why (asleep/off vs awake with no runner).
 `scripts/wake-homepc` does the same from CT105.
 
 ## On homepc

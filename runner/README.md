@@ -500,7 +500,8 @@ order (there is no default account; the order means nothing):
 
 ### Waking a sleeping machine (`wake1`)
 
-casa's Wake button wakes a machine from SLEEP (not hibernate or shutdown) with
+casa's Wake button wakes a machine from SLEEP (hibernate or shutdown only if
+Wake-on-LAN is set up for them on a wired NIC: docs/ops/wake-homepc.md) with
 a Wake-on-LAN magic packet. casa runs in Docker on another box, so an
 always-on runner on the same LAN sends it (op `wake`, `src/wake.mjs`: node
 dgram to the broadcast, 255.255.255.255 and the machine's address, UDP 9 and
@@ -513,6 +514,15 @@ CASA_CLAUDE_WAKE=homepc:08B4D2EC4F28:192.168.12.255:192.168.12.179:ct105
 `<runner>:<mac, 12 hex>:<broadcast>:<directed ip>:<waker runner>`, comma
 separated. Bad entries are logged and shown on Usage → Machines. **Update the
 waker's runner first** (it must advertise `wake1`), then casa.
+
+Every casa-started manager and worker also has **`mcp__casa__wake_pc
+{machine, wait_s?}`** (`src/wakepc.mjs`, casa's `src/wake-agent.ts`): the same
+path as the button, then it waits (default 300 s) and answers *already up*,
+*woke in N s* (timed steps), or *not reachable* with the reason. To give that
+reason the waker also **probes** the machine (op `probe`, feature `probe1`):
+a TCP handshake to 3389/445/135/5357/22 tells "the PC is awake, its runner is
+not running" from "asleep or off" (docs/ops/wake-homepc.md). Without
+`probe1` on the waker, wake_pc still works and says it could not tell.
 
 A message sent or a chat started while the machine is offline is queued AND
 wakes it automatically (audited as `<user> (auto)`; the same 10 s de-dupe as

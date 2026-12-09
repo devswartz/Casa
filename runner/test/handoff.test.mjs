@@ -84,7 +84,7 @@ function setup({ features = ['scan1', 'team1', 'handoff1'], sdkOpts = {} } = {})
 
 test('hello advertises handoff1 and accounts1 (and team1 while teams are on)', () => {
   const h = setup();
-  assert.deepEqual(h.r.hello().features, ['team1', 'handoff1', 'accounts1', 'retire1', 'wake1', 'browse1', 'resume1', 'mkdir1', 'comfy1', 'harness1', 'drain1']);
+  assert.deepEqual(h.r.hello().features, ['team1', 'handoff1', 'accounts1', 'retire1', 'wake1', 'probe1', 'browse1', 'resume1', 'mkdir1', 'comfy1', 'harness1', 'drain1']);
 });
 
 test('a manager handoff re-parents its workers: declared paths, questions and reports carry over, nothing is orphaned', async () => {
