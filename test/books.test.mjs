@@ -14,7 +14,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import Fastify from 'fastify';
-import { Books, booksConfigFromEnv, parseKeys, parseSeries, chaptersOf } from '../dist/books.js';
+import { Books, booksConfigFromEnv, parseKeys, parseSeries, chaptersOf, groupEditions, defaultEdition, editionKey, editionLabel, normTitle } from '../dist/books.js';
 import { registerBooksRoutes } from '../dist/books-routes.js';
 import { signedPath } from '../dist/sign.js';
 
@@ -54,6 +54,7 @@ const m4bItem = {
     tracks: [{ index: 1, startOffset: 0, duration: 600, title: 'Animal Farm.m4b', contentUrl: `/api/items/${M4B}/file/903`, mimeType: 'audio/mp4' }],
   },
 };
+const ebookItem = { id: 'eb00k', libraryId: EBOOKS, addedAt: 3000, media: { duration: 0, numAudioFiles: 0, metadata: { title: 'Only An Ebook', authorName: 'Someone' } } };
 const libraries = { libraries: [{ id: EBOOKS, name: 'Ebooks', mediaType: 'book' }, { id: LIB, name: 'Audiobooks', mediaType: 'book' }] };
 const meFor = (key) => key === 'key-vida'
   ? { id: VIDA_ABS, username: 'vida', mediaProgress: [] }
@@ -71,6 +72,7 @@ function fakeAbs(extra = []) {
     ['GET', /\/api\/libraries$/, () => libraries],
     ['GET', /\/api\/me$/, (u, init) => meFor(auth(init))],
     ['GET', new RegExp(`/api/libraries/${LIB}/items`), () => ({ results: [mp3Item, m4bItem], total: 2 })],
+    ['GET', new RegExp(`/api/libraries/${EBOOKS}/items`), () => ({ results: [ebookItem], total: 1 })],
     ['GET', new RegExp(`/api/items/${MP3}\\?expanded=1`), () => mp3Item],
     ['GET', new RegExp(`/api/items/${M4B}\\?expanded=1`), () => m4bItem],
   ];
@@ -186,11 +188,17 @@ test('home: continue listening is the person\'s own, unfinished, not hidden', as
   assert.equal(v.recent[1].progress.position_sec, 0);
 });
 
-test('the Ebooks library is never listed', async () => {
+test('an ebook-only library lists nothing (items without audio are skipped)', async () => {
   const { b, calls } = mk();
-  await b.items('devon', { start: 0, limit: 50 });
+  const r = await b.items('devon', { start: 0, limit: 50 });
   assert.ok(calls.some((c) => c.url.includes(`/api/libraries/${LIB}/items`)));
-  assert.ok(!calls.some((c) => c.url.includes(EBOOKS)));
+  assert.ok(!r.items.some((x) => x.title === 'Only An Ebook'));
+  assert.equal(r.total, 2);
+});
+
+test('detail: an ebook item is not found', async () => {
+  const { a } = await app([['GET', /\/api\/items\/eb00k\?expanded=1/, () => ebookItem]]);
+  assert.equal((await a.inject({ url: '/api/v1/books/items/eb00k' })).statusCode, 404);
 });
 
 test('items: sort, search, paging, small signed covers, null cover when none', async () => {
@@ -219,8 +227,8 @@ test('detail: chapters, tracks, progress, large cover', async () => {
   assert.match(d.cover_url, /\/800\?/);
 });
 
-test('detail: an item outside the Audiobooks library is not found', async () => {
-  const { a } = await app([['GET', /\/api\/items\/eb00k\?expanded=1/, () => ({ ...m4bItem, id: 'eb00k', libraryId: EBOOKS })]]);
+test('detail: an item in a library this person cannot see is not found', async () => {
+  const { a } = await app([['GET', /\/api\/items\/eb00k\?expanded=1/, () => ({ ...m4bItem, id: 'eb00k', libraryId: 'someone-elses-library' })]]);
   const r = await a.inject({ url: '/api/v1/books/items/eb00k' });
   assert.equal(r.statusCode, 404);
 });
@@ -374,4 +382,114 @@ test('audio: HEAD reports the real length without pulling the file', async () =>
   assert.equal(r.headers['accept-ranges'], 'bytes');
   assert.equal(r.rawPayload.length, 0);
   assert.ok(pulls <= 1, `pulled ${pulls} chunks`); // a web stream pre-fills one chunk; it is not drained
+});
+
+// ---------------------------------------------------------------- editions ---
+
+const FRY = '66666666-6666-4666-8666-666666666666';
+const CAST = '77777777-7777-4777-8777-777777777777';
+const hp = (id, libraryId, title, narrator, seq = '1', extra = {}) => ({
+  id, libraryId, addedAt: 5000, isMissing: false,
+  media: { coverPath: '/c.jpg', duration: 1000, numAudioFiles: 3,
+    metadata: { title, authorName: 'J.K. Rowling', narratorName: narrator, seriesName: `Harry Potter #${seq}`, ...extra }, tracks: [] },
+});
+const HP_JIM = hp('hp-jim-1', LIB, "Harry Potter and the Sorcerer's Stone", 'Jim Dale');
+const HP_FRY = hp('hp-fry-1', FRY, "Harry Potter and the Philosopher's Stone", 'Stephen Fry');
+const HP_CAST = hp('hp-cast-1', CAST, "Harry Potter and the Sorcerer's Stone", 'Hugh Laurie, Full Cast');
+const HP_JIM2 = hp('hp-jim-2', LIB, 'Harry Potter and the Chamber of Secrets', 'Jim Dale', '2');
+const HP_FRY2 = hp('hp-fry-2', FRY, 'Harry Potter and the Chamber of Secrets', 'Stephen Fry', '2');
+const hpLibs = { libraries: [
+  { id: LIB, name: 'Audiobooks', mediaType: 'book' }, { id: FRY, name: 'Harry Potter (Stephen Fry)', mediaType: 'book' },
+  { id: CAST, name: 'Harry Potter (Full Cast)', mediaType: 'book' }, { id: EBOOKS, name: 'Ebooks', mediaType: 'book' }] };
+const hpRoutes = (progress = []) => [
+  ['GET', /\/api\/libraries$/, () => hpLibs],
+  ['GET', /\/api\/me$/, () => ({ id: DEVON_ABS, username: 'admin', mediaProgress: progress })],
+  ['GET', new RegExp(`/api/libraries/${LIB}/items`), () => ({ results: [HP_JIM, HP_JIM2, m4bItem] })],
+  ['GET', new RegExp(`/api/libraries/${FRY}/items`), () => ({ results: [HP_FRY, HP_FRY2] })],
+  ['GET', new RegExp(`/api/libraries/${CAST}/items`), () => ({ results: [HP_CAST] })],
+  ['GET', /\/api\/items\/hp-fry-1\?expanded=1/, () => HP_FRY],
+];
+const ent = (item, lib, prog) => ({ item, lib, libName: `L${lib}`, prog });
+
+test('grouping: same series + sequence across libraries is one book, even when the titles differ', () => {
+  const g = groupEditions([ent(HP_JIM, 0), ent(HP_JIM2, 0), ent(HP_FRY, 1), ent(HP_FRY2, 1), ent(HP_CAST, 2)]);
+  assert.deepEqual(g.map((x) => x.map((e) => e.item.id)), [['hp-jim-1', 'hp-fry-1', 'hp-cast-1'], ['hp-jim-2', 'hp-fry-2']]);
+});
+
+test('grouping: never merges two items of the same library, or different books', () => {
+  const dupe = { ...HP_JIM, id: 'hp-jim-1b' };
+  const g = groupEditions([ent(HP_JIM, 0), ent(dupe, 0), ent(HP_FRY, 1)]);
+  assert.equal(g.length, 2);
+  assert.equal(g.flat().length, 3);
+  assert.equal(groupEditions([ent(HP_JIM, 0), ent(HP_FRY2, 1)]).length, 2);
+});
+
+test('grouping: without a series, title AND author must match; "Book 1" is never "Book 2"', () => {
+  const plain = (id, title, author) => ({ id, libraryId: 'x', media: { duration: 5, metadata: { title, authorName: author } } });
+  const a = plain('a', 'The Hobbit (Unabridged)', 'J.R.R. Tolkien');
+  assert.equal(groupEditions([ent(a, 0), ent(plain('b', 'Hobbit', 'J.R.R. Tolkien'), 1)]).length, 1);
+  assert.equal(groupEditions([ent(a, 0), ent(plain('c', 'The Hobbit', 'Someone Else'), 1)]).length, 2);
+  assert.equal(groupEditions([ent(plain('d', 'Saga, Book 1', 'X'), 0), ent(plain('e', 'Saga, Book 2', 'X'), 1)]).length, 2);
+  assert.equal(groupEditions([ent(plain('f', 'Untitled', ''), 0), ent(plain('g', 'Untitled', ''), 1)]).length, 2);
+  assert.equal(normTitle("Harry Potter & the Philosopher’s Stone!"), 'harry potter the philosophers stone');
+  assert.equal(editionKey(HP_JIM), 's|harry potter|1');
+});
+
+test('default edition: latest progress for this person, else the first library', () => {
+  const g = [ent(HP_JIM, 0), ent(HP_FRY, 1), ent(HP_CAST, 2)];
+  assert.equal(defaultEdition(g).item.id, 'hp-jim-1');
+  const p = (id, t, last) => ({ libraryItemId: id, currentTime: t, lastUpdate: last });
+  assert.equal(defaultEdition([ent(HP_JIM, 0, p('hp-jim-1', 10, 100)), ent(HP_FRY, 1, p('hp-fry-1', 5, 900)), ent(HP_CAST, 2)]).item.id, 'hp-fry-1');
+  assert.equal(defaultEdition([ent(HP_JIM, 0, p('hp-jim-1', 0, 999)), ent(HP_FRY, 1)]).item.id, 'hp-jim-1');   // untouched progress rows do not count
+});
+
+test('edition labels come from the narrator, never the title', () => {
+  assert.equal(editionLabel('Jim Dale', 'Audiobooks'), 'Jim Dale');
+  assert.equal(editionLabel('Hugh Laurie, Full Cast', 'x'), 'Full Cast');
+  assert.equal(editionLabel(null, 'Audiobooks'), 'Audiobooks');
+});
+
+test('API: all libraries are listed and a book with three editions is ONE entry', async () => {
+  const { b, calls } = mk(hpRoutes());
+  const r = await b.items('devon', { start: 0, limit: 50, sort: 'title' });
+  assert.equal(r.total, 3);                                   // HP 1, HP 2, Animal Farm
+  const one = r.items.find((x) => x.series?.sequence === '1');
+  assert.equal(one.id, 'hp-jim-1');                           // first library by default
+  assert.equal(one.title, "Harry Potter and the Sorcerer's Stone");   // the default edition's title; no narrator in it
+  assert.deepEqual(one.editions.map((e) => [e.id, e.label]), [['hp-jim-1', 'Jim Dale'], ['hp-fry-1', 'Stephen Fry'], ['hp-cast-1', 'Full Cast']]);
+  assert.equal(r.items.find((x) => x.series?.sequence === '2').editions.length, 2);
+  assert.equal(r.items.find((x) => x.title === 'Animal Farm').editions.length, 1);
+  assert.ok([LIB, FRY, CAST, EBOOKS].every((id) => calls.some((c) => c.url.includes(`/api/libraries/${id}/items`))));
+  assert.ok(!JSON.stringify(r).includes('key-devon'));
+});
+
+test('API: progress is per edition; the default is the one listened to last; search finds a narrator', async () => {
+  const prog = [{ libraryItemId: 'hp-fry-1', currentTime: 77, progress: 0.1, lastUpdate: 500 }, { libraryItemId: 'hp-jim-1', currentTime: 20, progress: 0.02, lastUpdate: 100 }];
+  const { b } = mk(hpRoutes(prog));
+  const r = await b.items('devon', { start: 0, limit: 50, q: 'laurie' });
+  assert.equal(r.total, 1);
+  const one = r.items[0];
+  assert.equal(one.id, 'hp-fry-1');
+  assert.equal(one.progress.position_sec, 77);
+  assert.deepEqual(one.editions.map((e) => e.progress.position_sec), [20, 77, 0]);
+  assert.deepEqual(one.editions.map((e) => e.last_played), [100, 500, 0]);
+  const h = await b.home('devon');
+  assert.deepEqual(h.continue_listening.map((x) => x.id), ['hp-fry-1']);   // one entry, not two
+  assert.equal(h.series.find((s) => s.name === 'Harry Potter').books.length, 2);
+});
+
+test('API: detail of any edition carries the sibling list; unknown libraries still 404', async () => {
+  const { a } = await app(hpRoutes());
+  const d = (await a.inject({ url: '/api/v1/books/items/hp-fry-1' })).json();
+  assert.equal(d.id, 'hp-fry-1');
+  assert.equal(d.narrator, 'Stephen Fry');
+  assert.deepEqual(d.editions.map((e) => e.label), ['Jim Dale', 'Stephen Fry', 'Full Cast']);
+  const st = (await a.inject({ url: '/api/v1/books/status' })).json();
+  assert.equal(st.libraries.length, 4);
+});
+
+test('CASA_ABS_LIBRARY restricts to a comma-separated list', async () => {
+  const { b } = mk(hpRoutes(), { CASA_ABS_LIBRARY: `${LIB},${FRY}` });
+  const r = await b.items('devon', { start: 0, limit: 50 });
+  assert.equal(r.items.find((x) => x.series?.sequence === '1').editions.length, 2);
 });

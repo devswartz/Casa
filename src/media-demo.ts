@@ -151,6 +151,7 @@ export class DemoBooks extends Books {
       // Day-bucketed so the list order is stable within a day.
       added_at: Math.floor(this.boot / DAY) * DAY - b.added_days_ago * DAY,
       progress,
+      editions: [{ id: b.slug, label: b.narrator ?? 'Audiobooks', narrator: b.narrator, library: 'Audiobooks (sample)', duration_sec: d, progress, last_played: p ? p.last : 0 }],
     };
   }
 

@@ -12,6 +12,9 @@
  * here and nowhere else:
  *   Book    { id, title, subtitle, author, narrator, series, duration_sec, cover,
  *             added_at (ms), progress: { current_sec, pct (0-100), finished } }
+ *   Edition { id, label, narrator, duration_sec, last_played, progress }  (one per narrated version
+ *             of the book; a book with a single version has one entry; label is the narrator, NEVER
+ *             part of the title)
  *   Detail  Book + { description, year, publisher, genres, chapters: Chapter[] }
  *   Chapter { title, start_sec, end_sec }
  *   Session { session_id, current_sec, duration_sec, tracks: Track[], chapters }
@@ -71,7 +74,31 @@ export function normBook(b) {
     cover: str(b.cover, b.cover_url, b.images?.cover) || null,
     added_at: num(b.added_at) ?? null,
     progress: normProgress(b.progress, duration),
+    editions: (Array.isArray(b.editions) ? b.editions : []).map(normEdition),
   };
+}
+
+function normEdition(e) {
+  const duration = num(e.duration_sec, e.duration) ?? 0;
+  return { id: String(e.id), label: str(e.label, e.narrator, e.library) || 'Edition', narrator: str(e.narrator),
+    duration_sec: duration, last_played: num(e.last_played) ?? 0, progress: normProgress(e.progress, duration) };
+}
+
+/** The book as the player needs it when switching to another of its editions: same title and cover,
+ *  that edition's id, narrator, length and progress. Chapters come from the new play session. */
+export function editionBook(book, ed) {
+  return { ...book, id: ed.id, narrator: ed.narrator, duration_sec: ed.duration_sec, progress: ed.progress, chapters: [] };
+}
+
+/** The edition switcher: chips labelled by narrator, the current one marked. Nothing for a single edition. */
+export function editionsHtml(book, cls = '') {
+  const eds = book.editions || [];
+  if (eds.length < 2) return '';
+  return `<div class="bk-eds ${cls}" role="group" aria-label="Edition">${eds.map((e) => {
+    const on = e.id === book.id;
+    const pct = !e.progress.finished && e.progress.current_sec > 5 ? `<small>${Math.round(e.progress.pct)}%</small>` : e.progress.finished ? `<small>${svg('check')}</small>` : '';
+    return `<button type="button" data-edition="${esc(e.id)}" class="bk-ed${on ? ' on' : ''}"${on ? ' aria-pressed="true"' : ' aria-pressed="false"'}><span>${esc(e.label)}</span>${pct}</button>`;
+  }).join('')}</div>`;
 }
 
 export function normChapters(list) {
@@ -246,6 +273,7 @@ export function detailHtml(d, now = null) {
       ${cover(d, 480, { cls: 'big', eager: true, photo: true })}${artEnd}
       <h2>${esc(d.title)}</h2>${d.subtitle ? `<p class="bk-sub">${esc(d.subtitle)}</p>` : ''}
       ${d.author ? `<p class="bk-by">${esc(d.author)}</p>` : ''}
+      ${editionsHtml(d)}
       ${d.narrator ? `<p class="bk-meta">Narrated by ${esc(d.narrator)}</p>` : ''}
       ${d.series ? `<p class="bk-meta">${esc(d.series)}</p>` : ''}
       <p class="bk-meta">${meta}</p>
@@ -283,6 +311,7 @@ export function playerHtml(b, chapters, duration) {
       <span>Now playing</span><button type="button" data-p="chapters" aria-label="Chapters"${chapters.length ? '' : ' hidden'}>${svg('format_list_bulleted')}</button></header>
     <div class="bkp-cover">${cover(b, 600, { cls: 'big', eager: true, photo: true })}${artEnd}</div>
     <div class="bkp-titles"><b>${esc(b.title)}</b><small>${esc(b.author)}</small><em data-r="chapter"></em></div>
+    ${editionsHtml(b, 'bk-eds-p')}
     <div class="bkp-msg" data-r="msg" hidden></div>
     <div class="bkp-scrub">
       <div class="bkp-track"><div class="bkp-marks">${marks}</div><i class="bkp-fill" data-r="fill"></i>

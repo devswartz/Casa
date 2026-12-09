@@ -11,7 +11,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { artHtml, pickSection, sectionOf, switcherHtml } from '../web/assets/media-view.js';
 import {
-  chapterAt, chapterMarks, clampSpeed, detailHtml, errorHtml, filterSort, gridHtml, hm, homeHtml, miniHtml,
+  chapterAt, chapterMarks, clampSpeed, detailHtml, editionBook, editionsHtml, errorHtml, filterSort, gridHtml, hm, homeHtml, miniHtml,
   nextChapterTarget, normBook, normDetail, normSession, playerHtml, prevChapterTarget, resumeCard, serverSort,
   sleepText, speedLabel, trackAt,
 } from '../web/assets/books-view.js';
@@ -142,4 +142,39 @@ test('wiring: Media is a tab, #media opens the remembered section, the build sta
     const src = readFileSync(new URL(`../web/assets/${f}`, import.meta.url), 'utf8');
     for (const m of src.matchAll(/from '(\.\/[^']+)'/g)) assert.match(m[1], /\?v=\d+$/, `${f} imports ${m[1]} without ?v=`);
   }
+});
+
+// ---------------------------------------------------------------- editions ---
+
+const eds = [
+  { id: 'a', label: 'Jim Dale', narrator: 'Jim Dale', library: 'Audiobooks', duration_sec: 1000, last_played: 0, progress: { position_sec: 0, finished: false, fraction: 0 } },
+  { id: 'b', label: 'Stephen Fry', narrator: 'Stephen Fry', library: 'HP (Fry)', duration_sec: 2000, last_played: 5, progress: { position_sec: 500, finished: false, fraction: 0.25 } },
+  { id: 'c', label: 'Full Cast', narrator: 'Hugh Laurie, Full Cast', library: 'HP (Cast)', duration_sec: 3000, last_played: 0, progress: { position_sec: 0, finished: true, fraction: 1 } },
+];
+
+test('editions: chips are labelled by narrator, mark the current one, and never touch the title', () => {
+  const b = normBook(wire({ id: 'b', title: "Harry Potter and the Sorcerer's Stone", editions: eds }));
+  const chips = editionsHtml(b);
+  assert.match(chips, /Jim Dale/); assert.match(chips, /Stephen Fry/); assert.match(chips, /Full Cast/);
+  assert.match(chips, /data-edition="b" class="bk-ed on" aria-pressed="true"/);
+  assert.match(chips, /25%/);
+  const page = detailHtml({ ...normDetail(wire({ id: 'b', editions: eds })), }, null);
+  assert.match(page, /<h2>Golden Son<\/h2>/);          // title carries no narrator
+  assert.match(page, /bk-eds/);
+  assert.match(playerHtml(b, [], 100), /data-edition="a"/);
+});
+
+test('editions: one edition draws no switcher; a book without the field still normalises', () => {
+  assert.equal(editionsHtml(normBook(wire({ editions: [eds[0]] }))), '');
+  assert.deepEqual(normBook(wire()).editions, []);
+  assert.equal(editionsHtml(normBook(wire())), '');
+});
+
+test('editions: switching keeps the title and cover, takes the edition\'s id, length and own progress', () => {
+  const b = normBook(wire({ id: 'a', title: 'Same Title', editions: eds }));
+  const e = normBook(wire({ editions: eds })).editions[1];
+  const sw = editionBook(b, e);
+  assert.equal(sw.id, 'b'); assert.equal(sw.title, 'Same Title'); assert.equal(sw.cover, b.cover);
+  assert.equal(sw.duration_sec, 2000); assert.equal(sw.progress.current_sec, 500);
+  assert.deepEqual(sw.chapters, []);
 });
