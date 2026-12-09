@@ -234,6 +234,28 @@ export interface Person {
   when: 'today' | 'week' | 'month' | 'older' | 'never';
   state: State;
   isNew: boolean;
+  /** Notes (pages) this person created, not in the trash. Null = the exporter has no figure for them: shown as a dash, never 0. */
+  notes: number | null;
+  /** Their open tasks. Null = unknown. */
+  tasks: number | null;
+  /** notes as a share of the busiest person's, 0..100, for the thin bar. Null when notes is null. */
+  notesPct: number | null;
+}
+
+/** "Notes": live pages (the app calls them pages), trash excluded, reviewer accounts left out like everywhere else. */
+export interface NotesBlock {
+  /** Why the per-person counts are missing, when only they are. */
+  error?: string;
+  /** All notes in production, reviewer accounts' notes taken out. Null when the exporter gave no total. */
+  total: number | null;
+  /** Notes in the trash (not counted in total). */
+  trashed: number | null;
+  /** Change over the last 30 days, null when there is no history to compare. */
+  delta: number | null;
+  /** 30-day trend of the total, oldest first. */
+  spark: number[] | null;
+  /** Whether the per-person counts were published at all. */
+  perPerson: boolean;
 }
 
 export interface UsersBlock {
@@ -250,6 +272,7 @@ export interface UsersBlock {
   total?: number;
   signups?: { week: number; month: number };
   people?: Person[];
+  notes?: NotesBlock;
   /** Local day keys for the per-person strips. */
   days?: string[];
   /** 7 rows (Mon..Sun) × 24 hours of moments (presence or edits, per `basis`), last 30 days. */
@@ -316,12 +339,38 @@ export interface UptimeBlock {
 export interface Meter { label: string; pct: number; value: string; sub: string; hint?: string; state: State }
 export interface CapacityBlock { error?: string; meters?: Meter[] }
 
+/** One slice of Notivelo's own storage footprint. Bytes null = the exporter gave no figure (a dash, never 0). */
+export interface SpacePart {
+  key: 'db' | 'uploads' | 'backups';
+  label: string;
+  bytes: number | null;
+  /** Share of the footprint (the parts that have a figure), 0..100. Null when bytes is null. */
+  share: number | null;
+  sub: string;
+  /** "growing ~2.1 MB/week", an estimate from the last 30 days; absent when the history is too short. */
+  growth?: string;
+}
+
+export interface StorageBlock {
+  parts: SpacePart[];
+  /** db + uploads + backups, over the parts that have a figure. Null when none do. */
+  total: number | null;
+  /** True when a part is missing, so the total and shares are of what is known. */
+  partial: boolean;
+  /** (database + uploads) / active users over 30 days: an average, not a measurement. Null when not computable. */
+  perUser: { bytes: number; users: number } | null;
+  /** CT115's system disk, a separate pool that does not grow with users. */
+  server: { used: number; size: number } | null;
+  hint: string;
+}
+
 export interface Fault { text: string; state: State; /** opens the "more" section */ detail: boolean }
 
 export interface NotiveloView {
   users: UsersBlock;
   uptime: UptimeBlock;
   capacity: CapacityBlock;
+  storage: StorageBlock;
   faults: Fault[];
   /** Whether "more" starts open: true only when a fault lives in there. */
   open: boolean;
@@ -420,6 +469,15 @@ export interface UsersInput {
   connected?: Got<Sample[]>;
   /** notivelo_user_last_active_seconds{env="prod"} over 30 days */
   history: Got<Series[]>;
+  /** notivelo_user_pages{env="prod"}: notes each person created (trash excluded). Optional. */
+  userPages?: Got<Sample[]>;
+  /** notivelo_user_tasks_open{env="prod"}. Optional. */
+  userTasks?: Got<Sample[]>;
+  /** notivelo_pages_total{env="prod"} (trash excluded) and notivelo_pages_trashed{env="prod"}. Optional. */
+  pagesTotal?: Got<Sample[]>;
+  pagesTrashed?: Got<Sample[]>;
+  /** notivelo_pages_total{env="prod"} over 30 days. Optional. */
+  pagesHistory?: Got<Point[]>;
   /**
    * notivelo_user_last_seen_seconds{env="prod"}: each user's latest session
    * refresh. An empty answer means the exporter does not publish it (yet) and
@@ -473,6 +531,38 @@ const later = (a: number | undefined, b: number | undefined) =>
 export const SEEN_ABSENT_NOTE = "Readers aren't counted yet: the exporter doesn't publish last-seen data, "
   + 'so active still means created or edited something.';
 
+/**
+ * The Notes block. The headline is the exporter's live-page total (trash is
+ * counted separately) minus the reviewer accounts' notes, so it agrees with the
+ * per-person list. A failed per-person query is an error with its reason; an
+ * absent one just means the exporter does not publish it, and rows show a dash.
+ */
+function notesBlock(input: UsersInput, people: Person[], rows: Sample[] | undefined,
+  reviewerNotes: number): NotesBlock {
+  const one = (x: Got<Sample[]> | undefined): number | null => {
+    if (x == null || x instanceof Error) return null;
+    const v = Number(x[0]?.value[1]);
+    return x[0] && Number.isFinite(v) ? v : null;
+  };
+  const exporterTotal = one(input.pagesTotal);
+  const total = exporterTotal == null ? null : Math.max(0, exporterTotal - reviewerNotes);
+  const hist = input.pagesHistory instanceof Error ? undefined : input.pagesHistory;
+  const pts = (hist ?? []).filter((p) => Number.isFinite(p.v));
+  // Reviewer notes are taken off the whole history too, so the trend is the same population as the headline.
+  const series = pts.map((p) => Math.max(0, p.v - reviewerNotes));
+  const delta = series.length >= 3 && total != null ? total - series[0]! : null;
+  const err = input.userPages instanceof Error
+    ? `Per-person note counts unavailable (${input.userPages.message})` : undefined;
+  return {
+    error: err,
+    total,
+    trashed: one(input.pagesTrashed),
+    delta,
+    spark: series.length >= 3 ? series : null,
+    perPerson: !!rows && rows.length > 0 && people.some((p) => p.notes != null),
+  };
+}
+
 export function buildUsers(input: UsersInput): UsersBlock {
   const bad = failed(input.active, input.total, input.created, input.lastActive, input.events7d,
     input.collectors, input.lastSeen);
@@ -496,6 +586,23 @@ export function buildUsers(input: UsersInput): UsersBlock {
     lastSeen: keep(input.lastSeen),
     history: keep(input.history, false)!, seenHistory: keep(input.seenHistory, false),
   };
+  // Notes. Counts are per person by display name, like everything else here;
+  // reviewer accounts' notes are taken out of the total, not just the list.
+  const okRows = (x: Got<Sample[]> | undefined): Sample[] | undefined =>
+    x == null || x instanceof Error ? undefined : x;
+  const countsOf = (rows: Sample[] | undefined) => {
+    const m = new Map<string, number>();
+    for (const r of rows ?? []) {
+      const v = Number(r.value[1]);
+      if (Number.isFinite(v) && !isExcludedUser(r.metric.user)) m.set(displayName(r.metric.user), v);
+    }
+    return m;
+  };
+  const reviewerNotes = (okRows(input.userPages) ?? []).filter((r) => isExcludedUser(r.metric.user))
+    .reduce((a, r) => a + (Number(r.value[1]) || 0), 0);
+  const noteRows = okRows(input.userPages);
+  const notesBy = countsOf(noteRows);
+  const tasksBy = countsOf(okRows(input.userTasks));
   // Present = at least one user has a last-seen value. Absent is expected until
   // the exporter ships it, and is said on the page rather than raised as a fault.
   const seenRows = ((i.lastSeen ?? []) as Sample[]).filter((s) => Number.isFinite(Number(s.value[1])));
@@ -578,9 +685,11 @@ export function buildUsers(input: UsersInput): UsersBlock {
   // Most recently active first; people never active at all last.
   const ordered = [...byName.entries()].sort(([an, a], [bn, b]) =>
     (at(b) ?? -1) - (at(a) ?? -1) || an.localeCompare(bn));
+  const maxNotes = Math.max(0, ...notesBy.values());
   const people: Person[] = ordered.map(([name, u]) => {
     const t = at(u);
     const age = t == null ? Infinity : now - t;
+    const notes = notesBy.get(name) ?? null;
     const bits = [
       basis === 'seen' ? (u.last != null ? `last edit ${ago(u.last, now)}` : 'no edits yet') : null,
       u.ev != null ? `${n0(u.ev)} edit${u.ev === 1 ? '' : 's'} this week` : null,
@@ -595,8 +704,13 @@ export function buildUsers(input: UsersInput): UsersBlock {
       when: bucketOf(t, now),
       state: age < 7 * DAY ? 'ok' : 'idle',
       isNew: u.created != null && now - u.created < 7 * DAY,
+      notes,
+      tasks: tasksBy.get(name) ?? null,
+      notesPct: notes == null ? null : (maxNotes > 0 ? (notes / maxNotes) * 100 : 0),
     };
   });
+  const notes = input.userPages === undefined && input.pagesTotal === undefined ? undefined
+    : notesBlock(input, people, noteRows, reviewerNotes);
 
   const createdAt = [...byName.values()].map((u) => u.created).filter((v): v is number => v != null);
   // The exporter's total still includes the excluded accounts. Accounts on the
@@ -625,7 +739,7 @@ export function buildUsers(input: UsersInput): UsersBlock {
       week: createdAt.filter((c) => now - c < 7 * 86400).length,
       month: createdAt.filter((c) => now - c < 30 * 86400).length,
     },
-    people, days, heat, historyError, historySince,
+    people, notes, days, heat, historyError, historySince,
     excluded: gone.size,
     excludedNote: excludedNote(gone.size),
     countMismatch: expected === byName.size ? undefined
@@ -840,6 +954,77 @@ export function buildCapacity(i: CapacityInput): CapacityBlock {
   };
 }
 
+export interface StorageInput {
+  /** Current sizes in bytes, null when the exporter has none. */
+  db: number | null;
+  uploads: number | null;
+  files: number | null;
+  /** Uploads by type, e.g. image, application. */
+  byType: Got<Sample[]> | undefined;
+  /** notivelo_backup_bytes{tier} and notivelo_backup_count{tier}. */
+  backupBytes: Got<Sample[]> | undefined;
+  backupCount: Got<Sample[]> | undefined;
+  dbHistory: Point[];
+  uploadsHistory: Point[];
+  /** Active users over 30 days (People, reviewers excluded), null when unknown. */
+  activeUsers: number | null;
+  server: { used: number; size: number } | null;
+}
+
+export const STORAGE_HINT = 'The database and uploads grow with what people write and attach. Backups keep 14 daily '
+  + 'and 8 weekly copies of both, so they multiply that growth. The server\'s system disk and its '
+  + 'program images stay put as users are added.';
+
+/** An estimate, only when 30-day history spans at least a week: bytes added per week, as text. */
+export function growthText(points: Point[]): string | undefined {
+  const pts = points.filter((p) => Number.isFinite(p.v));
+  if (pts.length < 3) return undefined;
+  const span = (pts[pts.length - 1]!.t - pts[0]!.t) / 86400;
+  if (span < 7) return undefined;
+  const perWeek = ((pts[pts.length - 1]!.v - pts[0]!.v) / span) * 7;
+  if (Math.abs(perWeek) < 1e4) return 'about flat over the last 30 days';
+  return `${perWeek > 0 ? 'growing' : 'shrinking'} ~${bytes(Math.abs(perWeek))}/week (estimate, last 30 days)`;
+}
+
+export function buildStorage(i: StorageInput): StorageBlock {
+  const sum = (x: Got<Sample[]> | undefined): number | null => {
+    if (x == null || x instanceof Error || !x.length) return null;
+    return x.reduce((a, r) => a + (Number(r.value[1]) || 0), 0);
+  };
+  const bBytes = sum(i.backupBytes);
+  const tiers = (x: Got<Sample[]> | undefined) => (x == null || x instanceof Error ? [] : x)
+    .filter((r) => Number.isFinite(Number(r.value[1])))
+    .map((r) => `${n0(Number(r.value[1]))} ${r.metric.tier ?? 'kept'}`);
+  const types = i.byType == null || i.byType instanceof Error ? [] : [...i.byType]
+    .filter((r) => r.metric.type && Number(r.value[1]) > 0)
+    .sort((a, b) => Number(b.value[1]) - Number(a.value[1]))
+    .slice(0, 2).map((r) => `${r.metric.type} ${bytes(Number(r.value[1]))}`);
+  const raw: Omit<SpacePart, 'share'>[] = [
+    { key: 'db', label: 'Database', bytes: i.db, sub: 'notes, tasks and edit history',
+      growth: growthText(i.dbHistory) },
+    { key: 'uploads', label: 'Uploads', bytes: i.uploads,
+      sub: [i.files != null ? `${n0(i.files)} file${i.files === 1 ? '' : 's'}` : null, ...types].filter(Boolean).join(' · ')
+        || 'attachments', growth: growthText(i.uploadsHistory) },
+    { key: 'backups', label: 'Backups', bytes: bBytes,
+      sub: `${tiers(i.backupCount).join(' + ') || 'copies'} kept · on a separate disk` },
+  ];
+  const known = raw.filter((p) => p.bytes != null).reduce((a, p) => a + p.bytes!, 0);
+  const anyKnown = raw.some((p) => p.bytes != null);
+  const parts: SpacePart[] = raw.map((p) => ({
+    ...p, share: p.bytes == null || known <= 0 ? null : (p.bytes / known) * 100,
+  }));
+  const content = i.db != null && i.uploads != null ? i.db + i.uploads : null;
+  return {
+    parts,
+    total: anyKnown ? known : null,
+    partial: raw.some((p) => p.bytes == null),
+    perUser: content != null && i.activeUsers != null && i.activeUsers > 0
+      ? { bytes: content / i.activeUsers, users: i.activeUsers } : null,
+    server: i.server,
+    hint: STORAGE_HINT,
+  };
+}
+
 export interface FaultInput {
   users: UsersBlock; uptime: UptimeBlock; capacity: CapacityBlock;
   health: Map<string, number>;
@@ -916,7 +1101,7 @@ export function notiveloNote(basis: UsersBlock['basis']): string {
 const REQ_RATE = 'sum(rate(notivelo_requests_total{env="prod"}[10m])) * 60';
 
 async function notiveloCard(): Promise<AppCard> {
-  const [probe, week, active, total, created, lastActive, events7d, collectors, version, spark, lastSeen, collectorErrors, connected] =
+  const [probe, week, active, total, created, lastActive, events7d, collectors, version, spark, lastSeen, collectorErrors, connected, userPages, pagesTotal] =
     await Promise.all([
       settle(instant(PUBLIC_PROD)),
       settle(instant(`avg_over_time(${PUBLIC_PROD}[7d])`)),
@@ -931,6 +1116,8 @@ async function notiveloCard(): Promise<AppCard> {
       settle(instant('notivelo_user_last_seen_seconds{env="prod"}')),
       settle(instant('notivelo_collector_error_info{env="prod"}')),
       settle(instant(CONNECTED)),
+      settle(instant('notivelo_user_pages{env="prod"}')),
+      settle(instant('notivelo_pages_total{env="prod"}')),
     ]);
   const up = first(probe);
   const w = first(week);
@@ -939,7 +1126,7 @@ async function notiveloCard(): Promise<AppCard> {
   // accounts excluded, by construction.
   const u = buildUsers({
     now: Date.now() / 1000, tz: env.tz, active, total, created, lastActive, events7d, collectors,
-    collectorErrors, connected, history: [], lastSeen, seenHistory: [],
+    collectorErrors, connected, history: [], lastSeen, seenHistory: [], userPages, pagesTotal,
   });
   const usersOk = !u.error && u.active != null && u.total != null;
   const stale = usersOk && !!u.staleNote;
@@ -952,6 +1139,7 @@ async function notiveloCard(): Promise<AppCard> {
     sub: stale ? 'User data may be out of date — the exporter looks frozen'
       : usersOk
       ? `${n0(u.active!.day)} active today · ${n0(u.active!.week)} this week · ${n0(u.total!)} users`
+        + (u.notes?.total != null ? ` · ${n0(u.notes.total)} notes` : '')
       : `User data unavailable${u.error ? ` — ${u.error}` : ''}`,
     spark: spark instanceof Error ? undefined : thin(spark),
   };
@@ -962,13 +1150,15 @@ async function notiveloDetail(): Promise<AppDetail> {
   const tz = env.tz;
   const q = (query: string) => settle(instant(query));
   const [
-    [active, total, created, lastActive, events7d, prodCollectors, history, lastSeen, seenHistory, collectorErrors, connected],
+    [active, total, created, lastActive, events7d, prodCollectors, history, lastSeen, seenHistory, collectorErrors, connected,
+      userPages, userTasks, pagesTotal, pagesTrashed, pagesHistory],
     [probe, localHealth, local24, r24, r7, r30, fine, localFine],
     [guest, cpuPeak, memPeak],
     [health, users, verified, sessions, pages, notebooks, trashed, tasks, comments,
       workspaces, teams, versions, dbBytes, filesBytes, filesTotal, backupBytes, backupAge,
-      backupCount, latency, sockets, uptimeSec, build, collectors, containers, statuses],
-    [reqSeries, latSeries, dbSeries],
+      backupCount, latency, sockets, uptimeSec, build, collectors, containers, statuses,
+      backupTotals, byType],
+    [reqSeries, latSeries, dbSeries, filesSeries],
   ] = await Promise.all([
     Promise.all([
       q('notivelo_active_users{env="prod"}'),
@@ -982,6 +1172,11 @@ async function notiveloDetail(): Promise<AppDetail> {
       settle(rangeAll('notivelo_user_last_seen_seconds{env="prod"}', 30 * 86400, 300)),
       q('notivelo_collector_error_info{env="prod"}'),
       q(CONNECTED),
+      q('notivelo_user_pages{env="prod"}'),
+      q('notivelo_user_tasks_open{env="prod"}'),
+      q('notivelo_pages_total{env="prod"}'),
+      q('notivelo_pages_trashed{env="prod"}'),
+      settle(range('notivelo_pages_total{env="prod"}', 24 * 30, 21600)),
     ] as const),
     Promise.all([
       q(PUBLIC_PROD),
@@ -1009,24 +1204,32 @@ async function notiveloDetail(): Promise<AppDetail> {
       'notivelo_request_latency_ms', 'notivelo_sockets', 'notivelo_process_uptime_seconds',
       'notivelo_build_info', 'notivelo_collector_up', 'notivelo_container_running',
       'sum by (status) (increase(notivelo_requests_by_status_total{env="prod"}[24h]))',
+      'notivelo_backup_bytes{env="prod"}', 'notivelo_files_by_type_bytes{env="prod"}',
     ].map(q)),
     Promise.all([
       settle(range(REQ_RATE, 24, 900)),
       settle(range('notivelo_request_latency_ms{env="prod",stat="p95"}', 24, 900)),
       settle(range('sum by (env) (notivelo_db_size_bytes{env="prod"}) or sum by (env) (notivelo_db_file_bytes{env="prod"})', 24 * 30, 21600)),
+      settle(range('notivelo_files_bytes{env="prod"}', 24 * 30, 21600)),
     ] as const),
   ]);
   const pts = (x: Got<Point[]>): Point[] => (x instanceof Error ? [] : x);
 
   const usersB = buildUsers({
     now, tz, active, total, created, lastActive, events7d, collectors: prodCollectors, collectorErrors, connected, history,
-    lastSeen, seenHistory,
+    lastSeen, seenHistory, userPages, userTasks, pagesTotal, pagesTrashed, pagesHistory,
   });
   const uptimeB = buildUptime({
     now, tz, probe, local: localHealth, local24, ratios: [r24, r7, r30], fine, localFine,
   });
   const capacityB = buildCapacity({ now: guest, cpuPeak, memPeak });
 
+  const gm = new Map<string, number>();
+  if (!(guest instanceof Error)) {
+    for (const r of guest) if (r.metric.__name__) gm.set(r.metric.__name__, Number(r.value[1]));
+  }
+  const server = gm.has('pve_disk_usage_bytes') && gm.has('pve_disk_size_bytes')
+    ? { used: gm.get('pve_disk_usage_bytes')!, size: gm.get('pve_disk_size_bytes')! } : null;
   const H = index(health!);
   const U = index(users!);
   const lat = index2(latency!, 'env', 'stat');
@@ -1039,6 +1242,13 @@ async function notiveloDetail(): Promise<AppDetail> {
   const allReq = st instanceof Error ? null : st.reduce((a, s) => a + Number(s.value[1] || 0), 0);
   const p95 = lat.get('prod|p95') ?? null;
   const backupAt = g(backupAge);
+
+  const storageB = buildStorage({
+    db: g(dbBytes), uploads: g(filesBytes), files: g(filesTotal), byType: byType!,
+    backupBytes: backupTotals!, backupCount: backupCount!,
+    dbHistory: pts(dbSeries), uploadsHistory: pts(filesSeries),
+    activeUsers: usersB.error ? null : usersB.active?.month ?? null, server,
+  });
 
   const faults = faultsOf({
     users: usersB, uptime: uptimeB, capacity: capacityB, health: H,
@@ -1082,7 +1292,7 @@ async function notiveloDetail(): Promise<AppDetail> {
 
   const stats: Stat[] = [
     { label: 'Sessions', value: c0(g(sessions)), sub: `${c0(g(verified))} verified users${incl}` },
-    { label: 'Pages', value: c0(g(pages)), sub: `${c0(g(notebooks))} notebooks` },
+    { label: 'Notes', value: c0(usersB.notes?.total ?? g(pages)), sub: `${c0(g(notebooks))} notebooks` },
     { label: 'p95 latency', value: p95 == null ? dash : n0(p95), unit: 'ms', state: level(p95, 300, 1000) },
     { label: '5xx today', value: c0(errors24h), sub: allReq ? `of ${n0(allReq)} requests` : undefined,
       state: errors24h == null ? 'idle' : errors24h > 0 ? 'warn' : 'ok' },
@@ -1096,7 +1306,7 @@ async function notiveloDetail(): Promise<AppDetail> {
     { name: 'Environments', value: '', head: true },
     ...envRows,
     { name: 'Content', value: '', head: true },
-    { name: 'Pages', value: c0(g(pages)),
+    { name: 'Notes', value: c0(usersB.notes?.total ?? g(pages)),
       sub: `${c0(g(trashed))} in the trash · ${c0(g(versions))} versions` },
     { name: 'Tasks', value: c0(T.get('prod|open')), sub: `open · ${c0(T.get('prod|done'))} done` },
     { name: 'Workspaces', value: c0(g(workspaces)), sub: `${c0(g(teams))} teams` },
@@ -1109,7 +1319,8 @@ async function notiveloDetail(): Promise<AppDetail> {
     {
       name: 'Last backup', value: backupAt == null ? dash : ago(backupAt, now),
       sub: [g(backupBytes) != null ? bytes(g(backupBytes)!) : null,
-            g(backupCount) != null ? `${n0(g(backupCount)!)} kept` : null].filter(Boolean).join(' · '),
+            backupCount instanceof Error || !backupCount?.length ? null
+              : `${n0(backupCount.reduce((t, r) => t + (Number(r.value[1]) || 0), 0))} kept`].filter(Boolean).join(' · '),
       state: backupAt == null ? 'warn' : now - backupAt > 172800 ? 'warn' : 'ok',
     },
     { name: 'Live now', value: '', head: true },
@@ -1133,7 +1344,7 @@ async function notiveloDetail(): Promise<AppDetail> {
       : uptimeB.up ? `Production is up on ${ver('prod') ?? 'an unknown build'}`
         : 'Production state unknown',
     stats, charts, rows,
-    notivelo: { users: usersB, uptime: uptimeB, capacity: capacityB, faults,
+    notivelo: { users: usersB, uptime: uptimeB, capacity: capacityB, storage: storageB, faults,
       open: faults.some((x) => x.detail) },
     note: notiveloNote(usersB.basis),
   };

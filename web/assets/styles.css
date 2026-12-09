@@ -563,6 +563,46 @@ body[data-view="apps"]{--ground:248 72%}
 .nstrip i{width:7px;height:7px;border-radius:2px;background:rgba(255,255,255,.07)}
 .nstrip i[style]{background:hsl(var(--a) 62% / var(--k))}
 
+/* Notes: the total beside its 30-day shape, then a thin bar per person in the list. */
+.nnotes{display:flex;align-items:center;justify-content:space-between;gap:14px;margin:0 0 12px;
+  padding:11px 13px;border-radius:var(--r-sm, 14px);background:rgba(17,22,31,.82);
+  box-shadow:inset 0 0 0 .75px rgba(255,255,255,.07)}
+.nnl{display:flex;flex-direction:column;gap:5px;min-width:0}
+.nnl em{font-style:normal;font-size:10px;font-weight:700;letter-spacing:.07em;text-transform:uppercase;color:var(--mute)}
+.nnl b{font-size:24px;font-weight:670;letter-spacing:-.02em;color:var(--ink);line-height:1}
+.nnl s{text-decoration:none;font-size:11px;color:var(--mute)}
+.nnspark{flex:0 0 38%;max-width:150px;height:34px}
+.nnspark .spark{width:100%;height:100%;display:block}
+.npn{display:flex;flex-direction:column;gap:4px;margin-top:7px}
+.npn .track{height:4px;max-width:200px}
+.npn s{text-decoration:none;font-size:11.5px;color:var(--mute)}
+.npn s b{font-weight:650;color:var(--ink-2)}
+.npn.none s b{color:var(--mute)}
+
+/* Storage: one proportional bar, then a row per part. One hue, three lightnesses. */
+.nspace{padding:12px 13px;border-radius:var(--r-sm, 14px);background:rgba(17,22,31,.82);
+  box-shadow:inset 0 0 0 .75px rgba(255,255,255,.07)}
+.nstot{display:flex;align-items:baseline;justify-content:space-between;gap:10px;margin-bottom:9px}
+.nstot b{font-size:20px;font-weight:670;letter-spacing:-.02em;color:var(--ink)}
+.nstot s{text-decoration:none;font-size:11px;color:var(--mute)}
+.nsbar{display:flex;gap:2px;height:10px;border-radius:5px;overflow:hidden}
+.nsbar i{flex-basis:0;min-width:3px}
+.nsbar .db,.nsdot.db{background:hsl(var(--a) 62%)}
+.nsbar .uploads,.nsdot.uploads{background:hsl(var(--a) 48% / .62)}
+.nsbar .backups,.nsdot.backups{background:hsl(var(--a) 30% / .5)}
+.nsparts{list-style:none;margin:6px 0 0;padding:0}
+.nspart{display:grid;grid-template-columns:10px minmax(0, 1fr) auto;gap:10px;align-items:start;padding:9px 0}
+.nspart + .nspart{box-shadow:inset 0 .75px 0 rgba(255,255,255,.055)}
+.nsdot{width:8px;height:8px;border-radius:50%;margin-top:5px}
+.nspart .rn{display:flex;flex-direction:column;gap:2px;min-width:0}
+.nspart .rn b{font-size:14px;font-weight:620;color:var(--ink)}
+.nspart .rn s{text-decoration:none;font-size:11.5px;line-height:1.4;color:var(--mute);white-space:normal}
+.nspart .rn s.ngrow{color:var(--ink-2)}
+.nspart .rv{display:flex;flex-direction:column;align-items:flex-end;gap:2px;font-size:14px;font-weight:650;color:var(--ink)}
+.nspart .rv s{text-decoration:none;font-size:11px;font-weight:500;color:var(--mute)}
+.nper{margin-top:10px}
+.nper b{font-weight:650;color:var(--ink-2)}
+
 .nheatbox .nheat{margin-top:10px;display:grid;gap:2px}
 .nhrow,.nhaxis{display:grid;grid-template-columns:28px repeat(24, 1fr);gap:2px;align-items:center}
 .nhrow em,.nhaxis em{font-style:normal;font-size:9.5px;color:var(--mute)}

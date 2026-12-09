@@ -16,7 +16,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   appsAvailableFor, buildCapacity, buildUptime, buildUsers, displayName, faultsOf,
-  heatmap, lastDays, localParts, moments, pct, perDay,
+  buildStorage, growthText, heatmap, lastDays, localParts, moments, pct, perDay,
 } from '../dist/apps.js';
 import { appDetailHtml } from '../web/assets/apps-view.js';
 
@@ -288,11 +288,11 @@ test('faults: an internet-side blip names the tunnel when the app stayed healthy
 
 // ------------------------------------------------------------------- view ---
 
-function page(users) {
+function page(users, storage) {
   return appDetailHtml({
     key: 'notivelo', title: 'Notivelo', subtitle: 'x', stats: [], charts: [], rows: [],
     notivelo: { users, uptime: buildUptime(uptimeInput()),
-      capacity: buildCapacity({ now: guest(), cpuPeak: [], memPeak: [] }), faults: [], open: false },
+      capacity: buildCapacity({ now: guest(), cpuPeak: [], memPeak: [] }), storage, faults: [], open: false },
   });
 }
 
@@ -374,4 +374,98 @@ test('users: someone connected to the app but a user timestamp over 40 min old =
   assert.match(u.staleNote ?? '', /1 person is using Notivelo right now.*old copy/);
   assert.equal(buildUsers({ ...frozen, connected: [] }).staleNote, undefined, 'nobody connected: a quiet 2 h is normal');
   assert.equal(buildUsers({ ...frozen, connected: new Error('x') }).staleNote, undefined);
+});
+
+// ------------------------------------------------------------------ notes ---
+
+const notesInput = () => ({
+  ...healthyUsersInput(),
+  userPages: [prod({ user: 'Ada Example' }, 40), prod({ user: 'Grace Example' }, 10),
+              prod({ user: 'App Review' }, 17)],
+  userTasks: [prod({ user: 'Ada Example' }, 5), prod({ user: 'Grace Example' }, 0)],
+  pagesTotal: [prod({}, 70)], pagesTrashed: [prod({}, 9)],
+  pagesHistory: [0, 1, 2, 3].map((k) => ({ t: NOW - (3 - k) * D, v: 60 + k * 3 })),
+});
+
+test('notes: total drops reviewer notes; per person; trend; missing person is null not 0', () => {
+  const u = buildUsers(notesInput());
+  assert.equal(u.notes.total, 53, '70 less the 17 reviewer notes');
+  assert.equal(u.notes.trashed, 9);
+  assert.equal(u.notes.delta, 53 - (60 - 17));
+  assert.deepEqual(u.notes.spark, [43, 46, 49, 52]);
+  const by = Object.fromEntries(u.people.map((p) => [p.name, p]));
+  assert.equal(by['Ada Example'].notes, 40);
+  assert.equal(by['Ada Example'].notesPct, 100);
+  assert.equal(by['Grace Example'].notesPct, 25);
+  assert.equal(by['Grace Example'].tasks, 0);
+  assert.equal(by['Linus Example'].notes, null);
+  assert.equal(by['Linus Example'].notesPct, null);
+  assert.equal(by['Linus Example'].tasks, null);
+  assert.deepEqual(u.people.map((p) => p.name), ['Ada Example', 'Grace Example', 'Linus Example'], 'order unchanged');
+});
+
+test('notes: view shows the total, bars, and a dash for an unknown person', () => {
+  const html = page(buildUsers(notesInput()));
+  assert.match(html, /class="nnotes"/);
+  assert.match(html, /<b>53<\/b>/);
+  assert.match(html, /\+10 in 30 days · 9 in the trash/);
+  assert.match(html, /<b>40<\/b> notes · 5 open tasks/);
+  assert.match(html, /<b>—<\/b> notes/);
+  assert.doesNotMatch(html, /Per-person notes unavailable/);
+});
+
+test('notes: a failed per-person query is an error, not zeros; absent series draws no rows', () => {
+  const bad = buildUsers({ ...notesInput(), userPages: new Error('prometheus 503') });
+  assert.match(bad.notes.error, /prometheus 503/);
+  assert.equal(bad.notes.perPerson, false);
+  assert.match(page(bad), /Per-person notes unavailable/);
+  const none = buildUsers({ ...notesInput(), userPages: [], pagesTotal: new Error('x') });
+  assert.equal(none.notes.total, null);
+  assert.match(page(none), /Note count unavailable/);
+  assert.doesNotMatch(page(none), /class="npn/);
+});
+
+// ---------------------------------------------------------------- storage ---
+
+const storageInput = (o = {}) => ({
+  db: 35e6, uploads: 14e6, files: 31,
+  byType: [prod({ type: 'image' }, 8e6), prod({ type: 'application' }, 6e6)],
+  backupBytes: [prod({ tier: 'daily' }, 240e6), prod({ tier: 'weekly' }, 30e6)],
+  backupCount: [prod({ tier: 'daily' }, 14), prod({ tier: 'weekly' }, 3)],
+  dbHistory: [{ t: NOW - D, v: 35e6 }],
+  uploadsHistory: [0, 10, 20, 30].map((k) => ({ t: NOW - (30 - k) * D, v: 8e6 + k * 0.2e6 })),
+  activeUsers: 4, server: { used: 4.5 * 1024 ** 3, size: 39 * 1024 ** 3 }, ...o,
+});
+
+test('storage: shares, per-person average, growth only with a week of history', () => {
+  const st = buildStorage(storageInput());
+  assert.equal(st.total, 35e6 + 14e6 + 270e6);
+  assert.equal(Math.round(st.parts.reduce((a, p) => a + p.share, 0)), 100);
+  assert.equal(st.perUser.bytes, 49e6 / 4);
+  assert.equal(st.parts[0].growth, undefined, 'one day of database history is not a trend');
+  assert.match(st.parts[1].growth, /growing ~1\.4 MB\/week \(estimate, last 30 days\)/);
+  assert.match(st.parts[2].sub, /14 daily \+ 3 weekly kept/);
+  assert.match(st.parts[1].sub, /image 8\.0 MB/);
+  assert.equal(growthText([]), undefined);
+});
+
+test('storage: a missing series is a dash and no share, never zero', () => {
+  const st = buildStorage(storageInput({ db: null, backupBytes: new Error('prometheus 503') }));
+  assert.equal(st.parts[0].bytes, null);
+  assert.equal(st.parts[2].bytes, null);
+  assert.equal(st.parts[0].share, null);
+  assert.equal(st.partial, true);
+  assert.equal(st.perUser, null, 'no database size, no honest per-person figure');
+  const html = page({ ...buildUsers(healthyUsersInput()) }, buildStorage(storageInput({ db: null })));
+  assert.match(html, /—<s>no figure<\/s>/);
+  assert.match(html, /shares are of what is known/);
+});
+
+test('storage: view draws the bar, rows, hint and server disk', () => {
+  const html = page(buildUsers(healthyUsersInput()), buildStorage(storageInput()));
+  assert.match(html, /where the space goes/);
+  assert.match(html, /class="nsbar"/);
+  assert.match(html, /About 12\.3 MB per active person/);
+  assert.match(html, /14 daily and 8 weekly/);
+  assert.match(html, /4\.5 GiB of 39\.0 GiB/);
 });

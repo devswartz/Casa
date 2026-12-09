@@ -77,6 +77,33 @@ function stripHtml(counts, dayKeys, unit) {
 const WHEN = { today: 'Active today', week: 'This week', month: 'This month', older: 'Earlier', never: 'Never edited' };
 const WHEN_SEEN = { ...WHEN, never: 'Not seen yet' };
 
+const plural = (n, one, many = `${one}s`) => `${n.toLocaleString('en-US')} ${n === 1 ? one : many}`;
+
+/** The total number of notes, with its 30-day shape beside it. */
+function notesHtml(n) {
+  if (!n) return '';
+  if (n.total == null) {
+    return `<div class="nerr warn"><i></i><span><b>Note count unavailable</b>
+      <s>The exporter did not report how many notes there are.</s></span></div>`;
+  }
+  const d = n.delta;
+  const trend = d == null ? '' : d === 0 ? 'no change in 30 days'
+    : `${d > 0 ? '+' : '−'}${Math.abs(d).toLocaleString('en-US')} in 30 days`;
+  const sub = [trend, n.trashed != null ? `${n.trashed.toLocaleString('en-US')} in the trash` : '']
+    .filter(Boolean).join(' · ');
+  return `<div class="nnotes"><span class="nnl"><em>Notes</em>
+      <b>${n.total.toLocaleString('en-US')}</b>${sub ? `<s>${esc(sub)}</s>` : ''}</span>
+    ${n.spark ? `<span class="nnspark">${sparkline(n.spark, 'ok')}</span>` : ''}</div>`;
+}
+
+/** One person's notes: a thin bar scaled to the busiest person, the count, and open tasks. */
+function personNotes(p) {
+  const tasks = p.tasks == null ? '' : ` · ${plural(p.tasks, 'open task')}`;
+  const bar = p.notes == null ? '' : `<span class="track"><i style="width:${Math.max(1, Math.min(100, p.notesPct || 0)).toFixed(1)}%"></i></span>`;
+  return `<span class="npn${p.notes == null ? ' none' : ''}">${bar}<s><b>${p.notes == null ? '—' : p.notes.toLocaleString('en-US')}</b> ${
+    p.notes === 1 ? 'note' : 'notes'}${esc(tasks)}</s></span>`;
+}
+
 function peopleHtml(u) {
   const seen = u.basis === 'seen';
   const when = seen ? WHEN_SEEN : WHEN;
@@ -87,7 +114,7 @@ function peopleHtml(u) {
     last = p.when;
     return `${head}<li class="nperson ${p.state}">
       <span class="rn"><b>${esc(p.name)}${p.isNew ? '<em class="nnew">new</em>' : ''}</b>
-        ${p.sub ? `<s>${esc(p.sub)}</s>` : ''}</span>
+        ${p.sub ? `<s>${esc(p.sub)}</s>` : ''}${u.notes?.perPerson ? personNotes(p) : ''}</span>
       <span class="nright"><span class="rv">${esc(p.last)}</span>${stripHtml(p.days, u.days, seen ? 'visit' : 'edit')}</span>
     </li>`;
   }).join('');
@@ -120,6 +147,8 @@ function usersHtml(u) {
       sub: u.signups.week ? `${u.signups.week} new this week`
         : u.signups.month ? `${u.signups.month} new this month` : 'none new this month' },
   ]);
+  const notes = notesHtml(u.notes)
+    + (u.notes?.error ? `<div class="nerr warn"><i></i><span><b>Per-person notes unavailable</b><s>${esc(u.notes.error)}</s></span></div>` : '');
   const hist = u.historyError
     ? `<div class="nerr warn"><i></i><span><b>Activity history unavailable</b><s>${esc(u.historyError)}</s></span></div>`
     : u.heat
@@ -132,7 +161,7 @@ function usersHtml(u) {
   // Reviewer accounts are left out server-side; this line keeps that visible.
   const excluded = u.excludedNote ? `<p class="nnote nexcl">${esc(u.excludedNote)}</p>` : '';
   return sec('People', u.basis === 'seen' ? 'active = opened the app' : 'active = created or edited something',
-    stats + note + peopleHtml(u) + excluded + hist);
+    stats + notes + note + peopleHtml(u) + excluded + hist);
 }
 
 const CAUSE = {
@@ -190,6 +219,35 @@ function capacityHtml(c) {
       <s>${esc(m.sub)}</s>${m.hint ? `<s>${esc(m.hint)}</s>` : ''}</div>`).join('')}</div>`);
 }
 
+const MB = (v) => (v >= 1e9 ? `${(v / 1e9).toFixed(2)} GB` : v >= 1e6 ? `${(v / 1e6).toFixed(1)} MB`
+  : v >= 1e3 ? `${Math.round(v / 1e3)} kB` : `${Math.round(v)} B`);
+const GIB = (v) => `${(v / 1024 ** 3).toFixed(1)} GiB`;
+
+/** Where Notivelo's own space goes: one proportional bar, then a row per part. */
+function storageHtml(st) {
+  if (!st) return '';
+  const known = st.parts.filter((p) => p.bytes != null && p.share != null);
+  const bar = known.length
+    ? `<span class="nsbar" role="img" aria-label="${esc(known.map((p) => `${p.label} ${Math.round(p.share)}%`).join(', '))}">${
+      known.map((p) => `<i class="${p.key}" style="flex-grow:${Math.max(p.share, 1.5).toFixed(2)}"></i>`).join('')}</span>`
+    : '';
+  const rows = st.parts.map((p) => `<li class="nspart">
+      <i class="nsdot ${p.key}"></i>
+      <span class="rn"><b>${esc(p.label)}</b><s>${esc(p.sub)}</s>${p.growth ? `<s class="ngrow">${esc(p.growth)}</s>` : ''}</span>
+      <span class="rv">${p.bytes == null ? '—' : esc(MB(p.bytes))}<s>${p.share == null ? 'no figure' : `${p.share < 1 ? '<1' : Math.round(p.share)}%`}</s></span>
+    </li>`).join('');
+  const per = st.perUser
+    ? `<p class="nnote nper"><b>About ${esc(MB(st.perUser.bytes))} per active person</b> — database plus uploads, divided by the ${
+      st.perUser.users} people active in 30 days. An average, and it includes the reviewer accounts' content.</p>`
+    : '<p class="nnote nper"><b>Per person: —</b> needs both the database and uploads sizes and at least one active person.</p>';
+  const server = st.server
+    ? `<p class="nnote">Server disk, a separate pool: ${GIB(st.server.used)} of ${GIB(st.server.size)} used, mostly the system and program images; it does not grow with users.</p>` : '';
+  const partial = st.partial ? '<p class="nnote">A part has no figure from the exporter, so the shares are of what is known.</p>' : '';
+  return sec('Storage', 'where the space goes',
+    `<div class="nspace">${st.total != null ? `<div class="nstot"><b>${esc(MB(st.total))}</b><s>Notivelo's own footprint</s></div>` : ''}${bar}
+      <ul class="nsparts">${rows}</ul></div>${per}${partial}<p class="nnote">${esc(st.hint)}</p>${server}`);
+}
+
 function notiveloHtml(d) {
   const v = d.notivelo;
   const detailFaults = v.faults.filter((f) => f.detail);
@@ -204,6 +262,7 @@ function notiveloHtml(d) {
     ${usersHtml(v.users)}
     ${uptimeHtml(v.uptime)}
     ${capacityHtml(v.capacity)}
+    ${storageHtml(v.storage)}
     ${more}
     ${d.note ? `<p class="note">${esc(d.note)}</p>` : ''}</div>`;
 }
