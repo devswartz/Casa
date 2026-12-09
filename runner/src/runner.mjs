@@ -450,7 +450,7 @@ export class Runner {
     const s = new RunnerSession({
       sid, cwd, mode, model, title, resume,
       extras: extras ?? this.team?.extrasFor(sid) ?? null,
-      sdk: this.o.sdk, z: this.o.z,
+      sdk: this.o.sdk, z: this.o.z, log: this.log,
       makeEnv: () => this.makeEnv(acct),
       emit: this.emitFor(sid),
       usage: (windows) => this.noteUsage(windows, acct, sid),

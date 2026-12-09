@@ -63,6 +63,26 @@ There is no "Always allow" on an approval. It used to send the SDK's
 asked again. They could also carry a `setMode` that silently changed the
 session's mode.
 
+## Kill guard (`src/killguard.mjs`)
+
+Every session on every runner (workers, managers, phone chats; Windows, Linux,
+macOS) carries a PreToolUse hook (in `options.hooks`, not `canUseTool`, which
+`bypassPermissions` never consults) that denies Bash/PowerShell commands which
+kill processes by name: `taskkill /IM node.exe` (also `//IM`, any case, claude),
+`Stop-Process -Name node*`, `Get-Process node | Stop-Process`, `pkill`/`killall`
+node or claude (`pkill -f` patterns naming them), `kill-port`, `fuser -k`,
+`... | xargs kill`, `kill $(pgrep node)`. A PID kill is denied only for the
+runner's own pid, its supervisor and the ancestors (walked once at first use);
+`kill 1234` / `taskkill /PID 1234` for any other process is allowed. Only the
+command position of each pipeline segment is inspected (through `sudo`,
+`cmd /c`, `bash -c`, `powershell -Command`/`-EncodedCommand`), so `git commit -m
+"taskkill note"` and `grep pkill` are untouched. The deny message says to kill
+the specific PID, found via `Get-NetTCPConnection -LocalPort N` / `netstat -ano`.
+Each denial is a `killguard: denied ...` line in `runner.log`. Why: three
+`taskkill //F //IM node.exe` runs from workers took the Work PC runner down
+(2026-12-07, 12-08, 12-09). It is a speed bump, not a sandbox: `node -e
+"process.kill(...)"` is out of scope.
+
 ## Install on CT105
 
 **The runner's code.** A checkout of the Casa repo, updated by pull, the same

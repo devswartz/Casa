@@ -22,6 +22,7 @@
 import { randomUUID } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
 import { basename, extname, isAbsolute, resolve } from 'node:path';
+import { makeKillGuard } from './killguard.mjs';
 import { checkAccount, checkInit } from './safety.mjs';
 import { clipInput, deltaText, normalize, overageOf, windowsOf } from './normalize.mjs';
 
@@ -74,6 +75,7 @@ export class RunnerSession {
   constructor(o) {
     if (!MODES.includes(o.mode)) throw new Error(`unknown permission mode ${o.mode}`);
     this.o = o;
+    this.killGuard = o.killGuard ?? makeKillGuard({ log: o.log ?? ((m) => console.log(`[runner] ${m}`)) });
     this.sid = o.sid;
     this.mode = o.mode;
     this.model = o.model || null;
@@ -196,7 +198,10 @@ export class RunnerSession {
       // hooks run before the permission mode is applied, and a deny wins.
       // (Not onFailure 'block': on a CLI without it the whole query would
       // fail at startup. The gate does not throw.)
-      ...(x?.preToolUse ? { hooks: { PreToolUse: [{ hooks: [(input, _id, opts) => x.preToolUse(input, opts)] }] } } : {}),
+      // Every session also carries the kill guard (src/killguard.mjs): no
+      // shell command may kill the runner by name or pid. Same group as the
+      // gate; a deny from either wins.
+      hooks: { PreToolUse: [{ hooks: [this.killGuard, ...(x?.preToolUse ? [(input, _id, opts) => x.preToolUse(input, opts)] : [])] }] },
       ...(this.o.resume ? { resume: this.sid } : { sessionId: this.sid, ...(this.o.title ? { title: this.o.title } : {}) }),
     };
   }

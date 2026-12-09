@@ -1051,6 +1051,7 @@ test('HARD GATE (replay of 02:01, past the grace): the manager goes for start_wo
   const o = h.optsOf(MGR);
   assert.equal(o.permissionMode, 'bypassPermissions', 'the mode under which canUseTool is never consulted');
   assert.equal(o.hooks.PreToolUse.length, 1, 'the gate is a PreToolUse hook');
+  assert.equal(o.hooks.PreToolUse[0].hooks.length, 2, 'kill guard + reply-first gate');
   assert.equal(o.hooks.PreToolUse[0].matcher, undefined, 'every tool, not just wait_for_workers');
   const spawns0 = h.link.durable.filter((f) => f.type === 'spawn').length;
 
@@ -1219,8 +1220,8 @@ test('HARD GATE: sub-managers and workers are never gated; casa\'s own prompts (
   const sub = await h.call(MGR, 'start_worker', { task: 'lead', role: 'manager', scope: { paths: ['s'] } });
   const w = await h.call(MGR, 'start_worker', { task: 'hang', scope: { paths: ['w'] } });
   await until(() => h.optsOf(sub.data.sid) && h.optsOf(w.data.sid));
-  assert.equal(h.optsOf(sub.data.sid).hooks, undefined, 'a sub-manager has no gate');
-  assert.equal(h.optsOf(w.data.sid).hooks, undefined, 'a worker has no gate');
+  assert.equal(h.optsOf(sub.data.sid).hooks.PreToolUse[0].hooks.length, 1, 'a sub-manager has the kill guard only, no gate');
+  assert.equal(h.optsOf(w.data.sid).hooks.PreToolUse[0].hooks.length, 1, 'a worker has the kill guard only, no gate');
   assert.equal(h.team().userArrived(sub.data.sid), false);
   assert.equal(h.team().userArrived(w.data.sid), false);
   assert.equal(h.team().devonOwed.size, 0);
