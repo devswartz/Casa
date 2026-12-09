@@ -4,7 +4,11 @@
  * Affectionate, not practical. On a person's card the main action is one tap,
  * "💕 Thinking of you", and the server picks a little burst of hearts and
  * usually a sweet line (src/messages.ts, which also avoids repeating the last
- * few). "More" opens a small picker for one particular heart, a short note
+ * few). The button SHOWS that note before it is sent (Devon, 2026-12-09): the
+ * server proposes one (GET .../message/propose), the button carries it on a
+ * second line, a small shuffle button asks for another, and a tap sends
+ * exactly that text (the server re-checks it is one it could have proposed).
+ * After a send the card says "Sent: ..." and the next proposal appears. "More" opens a small picker for one particular heart, a short note
  * (140 characters) and, low-key at the bottom, "Ask to check in". A double tap
  * on the person's card sends a heart too.
  *
@@ -94,18 +98,28 @@ export function loveHtml(p, ms, note) {
   if (!peer || !peer.can) return inbox;
   const who = firstName(p);
   const sending = ms.busy === 'love';
+  const prop = ms.prop && ms.prop.key === p.key && ms.prop.text ? ms.prop.text : null;
+  const sent = ms.sent && ms.sent.key === p.key ? `<p class="msg-sent" role="status">Sent: <q>${esc(ms.sent.text)}</q></p>` : '';
   const err = ms.err && ms.err.key === p.key ? `<p class="map-fail msg-err" role="alert">${esc(ms.err.msg)}</p>` : '';
   const hint = !peer.devices ? `<p class="msg-hint">${esc(who)} hasn’t enabled notifications in CasaHub yet.</p>` : '';
   const open = ms.open === p.key;
   return `${inbox}<section class="msg-love" data-msg-card="${esc(p.key)}">`
-    + `<button class="map-pill msg-main" data-msg-love="${esc(p.key)}" type="button"${ms.busy ? ' disabled' : ''}>${sending ? 'Sending…' : '💕 Thinking of you'}</button>`
+    + `<button class="map-pill msg-main msg-big" data-msg-love="${esc(p.key)}" type="button"${ms.busy || !prop ? ' disabled' : ''} aria-label="Send ${esc(who)}: ${esc(prop || 'thinking of you')}">`
+    + `<span class="msg-lbl">${sending ? 'Sending…' : '💕 Thinking of you'}</span><span class="msg-prev">${prop ? esc(prop) : '…'}</span></button>`
+    + `<button class="map-pill quiet msg-shuf" data-msg-shuffle="${esc(p.key)}" type="button" aria-label="Shuffle the message"${ms.busy ? ' disabled' : ''}>🔀</button>`
     + `<button class="map-pill quiet" data-msg-open="${esc(p.key)}" type="button" aria-expanded="${open}">${open ? 'Less' : 'More'}</button>`
-    + `${hint}${err}${open ? composerHtml(p, peer, ms, ms.meta) : ''}</section>`;
+    + `${sent}${hint}${err}${open ? composerHtml(p, peer, ms, ms.meta) : ''}</section>`;
 }
 
 const CSS = `
 .msg-love,.msg-in{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:0 2px 10px}
 .msg-main{font-size:12.5px;padding:7px 14px;color:#ffd6e6;background:linear-gradient(135deg,hsl(335 70% 52% / .38),hsl(15 80% 60% / .3));box-shadow:inset 0 0 0 .75px hsl(335 70% 70% / .45)}
+.msg-big{flex:1 1 150px;min-width:0;display:flex;flex-direction:column;align-items:flex-start;gap:1px;text-align:left;border-radius:16px;padding:8px 14px}
+.msg-lbl{font-size:12.5px}
+.msg-prev{font-size:15px;line-height:1.25;color:var(--ink);white-space:normal;overflow-wrap:anywhere}
+.msg-shuf{font-size:16px;padding:8px 12px}
+.msg-sent{flex-basis:100%;margin:0 2px;font-size:11.5px;color:var(--mute)}
+.msg-sent q{quotes:none;color:var(--ink-2)}
 .msg-hint,.msg-err{flex-basis:100%;margin:2px 2px 0;font-size:11.5px}
 .msg-hint{color:var(--mute)}
 .msg-more{flex-basis:100%;display:grid;gap:8px;margin-top:4px;padding:10px;border-radius:14px;background:rgba(255,255,255,.05);box-shadow:inset 0 0 0 .75px rgba(255,255,255,.08)}
@@ -166,7 +180,7 @@ export function floatHearts(at, text) {
  */
 export function createMessages(deps) {
   const { api, apiJson, banner, paint } = deps;
-  const ms = { meta: null, metaAt: 0, open: null, busy: null, err: null, draft: '', thread: null, threadFor: null, note: null, replied: null, now: Date.now(), lastTap: null, focus: null };
+  const ms = { meta: null, metaAt: 0, open: null, busy: null, err: null, draft: '', thread: null, threadFor: null, note: null, replied: null, prop: null, sent: null, now: Date.now(), lastTap: null, focus: null };
   const bodyOf = async (r) => { try { return await r.json(); } catch { return {}; } };
   const person = (key) => (deps.people() || []).find((p) => p.key === key) || null;
 
@@ -176,7 +190,28 @@ export function createMessages(deps) {
       ms.meta = await apiJson('/api/v1/messages/meta');
       ms.metaAt = Date.now();
     } catch { /* An older server, or no Map: no Message button, nothing broken. */ }
+    if (ms.sel && ms.meta) void ensureProp(ms.sel);
     paint();
+  }
+
+  /** The note the button will send, from the server. `shuffle` asks for a different one. */
+  async function loadProp(key, shuffle = false) {
+    const peer = peerOf(ms, key);
+    if (!peer || !peer.can) return;
+    const not = shuffle && ms.prop && ms.prop.key === key ? ms.prop.text : '';
+    const mine = (ms.propSeq = (ms.propSeq || 0) + 1);
+    if (!shuffle || !ms.prop || ms.prop.key !== key) ms.prop = { key, text: null };
+    try {
+      const d = await apiJson(`/api/v1/people/${encodeURIComponent(key)}/message/propose${not ? `?not=${encodeURIComponent(not)}` : ''}`);
+      if (mine === ms.propSeq) ms.prop = { key, text: d.text };
+    } catch {
+      if (mine === ms.propSeq) { ms.prop = { key, text: null }; ms.err = { key, msg: 'Couldn’t pick a message. Tap shuffle to try again.' }; }
+    }
+    paint();
+  }
+
+  function ensureProp(key) {
+    if (!ms.prop || ms.prop.key !== key || (!ms.prop.text && !ms.propLoading)) { ms.propLoading = true; return loadProp(key).finally(() => { ms.propLoading = false; }); }
   }
 
   async function loadThread(key) {
@@ -211,6 +246,7 @@ export function createMessages(deps) {
     }
     if (body.kind === 'text') ms.draft = '';
     const who = firstName(p);
+    if (body.kind === 'love') { ms.sent = { key, text: d.text }; ms.prop = { key, text: null }; void loadProp(key); }
     floatHearts(at, d.text);
     banner(body.kind === 'checkin' ? `Asked ${who} to check in.` : d.warning || `Sent to ${who} ${body.kind === 'text' ? '' : d.text || ''}`.trim(), d.warning ? undefined : 'ok');
     if (ms.open === key) void loadThread(key);
@@ -244,6 +280,13 @@ export function createMessages(deps) {
     await loadMeta(true);
   }
 
+  /** Send the previewed note; with none to show yet there is nothing to send. */
+  function sendLove(key, at) {
+    const t = ms.prop && ms.prop.key === key ? ms.prop.text : null;
+    if (!t) return;
+    return send(key, { kind: 'love', text: t }, at);
+  }
+
   const point = (ev) => (ev && ev.clientX != null ? { x: ev.clientX, y: ev.clientY } : null);
 
   return {
@@ -254,18 +297,22 @@ export function createMessages(deps) {
     show(key, route) {
       injectCss();
       if (ms.open && ms.open !== key) { ms.open = null; ms.thread = null; }
-      ms.err = null;
+      ms.err = null; ms.sel = key;
+      if (ms.sent && ms.sent.key !== key) ms.sent = null;
       const id = noteIdOf(route);
       if (id != null && (!ms.note || ms.note.id !== id)) void loadNote(id);
       if (id == null && ms.note && ms.note.from !== key) ms.note = null;
       void loadMeta();
+      if (ms.meta) void ensureProp(key);
     },
 
     /** One of ours? Then it is handled and the caller stops. */
     click(ev) {
       const t = ev.target;
       const love = t.closest?.('[data-msg-love]');
-      if (love) { send(love.dataset.msgLove, { kind: 'love' }, point(ev)); return true; }
+      if (love) { sendLove(love.dataset.msgLove, point(ev)); return true; }
+      const shuf = t.closest?.('[data-msg-shuffle]');
+      if (shuf) { if (!ms.busy) void loadProp(shuf.dataset.msgShuffle, true); return true; }
       const more = t.closest?.('[data-msg-open]');
       if (more) {
         const k = more.dataset.msgOpen;
@@ -333,7 +380,7 @@ export function createMessages(deps) {
       const last = ms.lastTap;
       if (last && last.key === key && now - last.t < DOUBLE_TAP_MS && Math.abs(ev.clientX - last.x) < 24 && Math.abs(ev.clientY - last.y) < 24) {
         ms.lastTap = null;
-        send(key, { kind: 'love' }, point(ev));
+        sendLove(key, point(ev));
         return true;
       }
       ms.lastTap = { key, t: now, x: ev.clientX, y: ev.clientY };

@@ -351,8 +351,55 @@ test('card markup: inbox, reply buttons, composer', () => {
   assert.match(V.inboxHtml({ ...note, answered_ms: 1 }, vida, {}), /You told them you’re okay/);
   assert.equal(V.inboxHtml({ ...note, mine: true }, vida, {}), '');
   assert.equal(V.inboxHtml(note, { key: 'devon', name: 'Devon' }, {}), '', 'only on the sender’s own card');
-  assert.match(V.loveHtml(vida, { meta: { peers } }, null).replace(/\s+/g, ' '), /<button class="map-pill msg-main" data-msg-love/);
+  assert.match(V.loveHtml(vida, { meta: { peers } }, null).replace(/\s+/g, ' '), /<button class="map-pill msg-main msg-big" data-msg-love/);
   assert.equal(V.noteIdOf('map/vida/msg/12'), 12);
   assert.equal(V.noteIdOf('map/vida'), null);
   assert.match(V.loveHtml(vida, { meta: { peers }, err: { key: 'vida', msg: 'Vida hasn’t enabled notifications in CasaHub.' } }, null), /role="alert">Vida hasn’t enabled/);
+});
+
+test('preview: the proposed "Thinking of you" is exactly what is sent and received', async () => {
+  const r = rig();
+  const text = r.messages.propose('devon', 'vida');
+  assert.equal(Messages.isLoveText(text), true, text);
+  const out = await r.messages.send('devon', 'admin', 'vida', { kind: 'love', text });
+  assert.equal(out.ok, true, JSON.stringify(out));
+  assert.equal(out.message.body, text);
+  assert.equal(r.pushes.at(-1).payload.aps.alert.body, text, 'the recipient’s push carries the previewed text unchanged');
+});
+
+test('preview: shuffle always changes the note; every proposal is valid', () => {
+  const r = rig();
+  let cur = r.messages.propose('devon', 'vida');
+  for (let i = 0; i < 60; i++) {
+    const next = r.messages.propose('devon', 'vida', cur);
+    assert.notEqual(next, cur);
+    assert.equal(Messages.isLoveText(next), true, next);
+    cur = next;
+  }
+});
+
+test('preview: arbitrary or malformed love text is refused (no spam through the love kind)', async () => {
+  const r = rig();
+  for (const text of ['buy crypto now', '💕', '💕💕💕💕', '💕💕', `${SWEET_LINES[0]}💕🥰`, `${SWEET_LINES[0]} 💕💕 extra`, 'Hi 💕🥰', 5, null]) {
+    const out = await r.messages.send('devon', 'admin', 'vida', { kind: 'love', text });
+    if (text === '💕💕') continue; // same heart twice is not a burst we make
+    assert.equal(out.ok, false, String(text));
+    assert.equal(out.error, 'bad_love', String(text));
+  }
+  assert.equal(r.pushes.length, 0);
+  assert.equal(Messages.isLoveText('Miss you! 💕🥰'), true);
+  assert.equal(Messages.isLoveText('💕🥰🌹'), true);
+  assert.equal(Messages.isLoveText('❤️☀️'), true);
+  assert.equal(Messages.isLoveText('💕💕'), false);
+});
+
+test('preview: the card shows the upcoming message on the button and "Sent:" after', () => {
+  const peers = [{ key: 'vida', can: true, why: null, devices: true, muted: false }];
+  const ms = { meta: { peers, emoji: LOVE_EMOJI, max_len: MAX_TEXT }, prop: { key: 'vida', text: 'Miss you! 💕🥰' }, sent: { key: 'vida', text: 'Sending you a hug 🌸✨' } };
+  const html = V.loveHtml({ key: 'vida', name: 'Vida Wolff' }, ms, null);
+  assert.match(html, /msg-prev">Miss you! 💕🥰</);
+  assert.match(html, /data-msg-shuffle="vida"/);
+  assert.match(html, /Sent: <q>Sending you a hug 🌸✨<\/q>/);
+  const none = V.loveHtml({ key: 'vida', name: 'Vida Wolff' }, { ...ms, prop: null }, null);
+  assert.match(none, /data-msg-love="vida"[^>]*disabled/, 'nothing to send until a message is shown');
 });

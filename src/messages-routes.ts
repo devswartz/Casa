@@ -9,7 +9,8 @@ import { LOVE_EMOJI, MAX_TEXT, RATE_PER_HOUR, type MessageRow, type Messages, ty
  * surface like the rest of the Map; per-person rules live in Messages.check().
  *
  *   GET  /api/v1/messages/meta            the Message button's state per person, the palette
- *   POST /api/v1/people/:key/message      {kind: love|emoji|text|checkin, emoji?, text?}
+ *   GET  /api/v1/people/:key/message/propose?not=  the "Thinking of you" note to preview {kind:'love', text}
+ *   POST /api/v1/people/:key/message      {kind: love|emoji|text|checkin, emoji?, text?}; love's text must be a proposal
  *   GET  /api/v1/messages/:id             one note, for its sender or recipient (the push deep link)
  *   POST /api/v1/messages/:id/reply       {kind: heart|okay}, the recipient only
  *   GET  /api/v1/messages?with=<key>      the two people's recent notes
@@ -53,6 +54,16 @@ export function registerMessageRoutes(app: FastifyInstance, deps: {
     const p = who(req);
     if (!deps.surfaceAllowed(p.role)) return notFound(reply);
     return { emoji: LOVE_EMOJI, max_len: MAX_TEXT, per_hour: RATE_PER_HOUR, peers: messages.peers(p.user, p.role) };
+  });
+
+  /* The note the button is about to send, so the screen can show it first.
+     `?not=` is the one on screen, so a shuffle changes it. */
+  app.get<{ Params: { key: string }; Querystring: { not?: string } }>('/api/v1/people/:key/message/propose', async (req, reply) => {
+    const p = who(req);
+    if (!deps.surfaceAllowed(p.role)) return notFound(reply);
+    const bad = messages.check(p.user, p.role, req.params.key);
+    if (bad) return bad.status === 404 ? notFound(reply) : reply.code(bad.status).send({ error: bad.error, reason: bad.reason });
+    return { kind: 'love', text: messages.propose(p.user, req.params.key, req.query?.not) };
   });
 
   app.post<{ Params: { key: string }; Body: { kind?: unknown; text?: unknown; emoji?: unknown } }>('/api/v1/people/:key/message', async (req, reply) => {
