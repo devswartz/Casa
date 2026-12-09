@@ -171,3 +171,17 @@ test('a live head with stopped earlier runs: nothing in that chain is archived',
   const [row] = foldChains([ext({ id: 'a', last: NOW - 3 * H }), ext({ id: 'b', continued_from: 'a', state: 'live', last: NOW - 1000 })]);
   assert.deepEqual(archiveItems([row]), []);
 });
+
+test('idle in terminal: its own group, watch-only, real age instead of "now", not archivable', () => {
+  const m = terminalsModel([
+    ext({ id: 'l', state: 'live', last: NOW - 30_000 }),
+    ext({ id: 'i', state: 'idle', last: NOW - 5 * 86_400_000 }),
+    ext({ id: 'r', state: 'resumable', last: NOW - H }),
+  ], { now: NOW });
+  assert.deepEqual([m.live.length, m.idle.length, m.total], [1, 1, 3]);
+  assert.equal(archiveItems(m.idle).length, 0);
+  const html = terminalsHtml(m, { now: NOW, ago: () => 'x' });
+  assert.match(html, /Idle in terminal/);
+  assert.match(html, /5d ago/); assert.match(html, /just now/); assert.doesNotMatch(html, />now</);
+  assert.doesNotMatch(html, /data-term-archive="ct105\/i"/);
+});

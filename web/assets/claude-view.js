@@ -538,12 +538,16 @@ export function projectFor(projects, cwd) {
 
 /**
  * A session found on a machine (not started by casa):
- *   live       a pid still runs it, or its transcript moved in the last 2 min.
+ *   live       its transcript moved recently (a pid still runs it, or written in the last 2 min).
  *              Watch only — never a second writer.
+ *   idle       a pid still runs it, but its transcript is quiet for 10+ min. Still watch only.
  *   offline    its machine is not connected, so nothing can be sent.
  *   resumable  sending a message continues it here (the runner re-checks).
  */
+export const IDLE_MS = 10 * 60_000;
 export function extState(x, online = true, now = Date.now()) {
+  // A pid still runs it but nothing was written for 10 min: idle in its terminal (still watch-only, never a second writer).
+  if (x?.live && typeof x?.last === 'number' && now - x.last >= IDLE_MS) return 'idle';
   if (x?.live || (typeof x?.last === 'number' && now - x.last < LIVE_MS)) return 'live';
   if (!online) return 'offline';
   return 'resumable';
@@ -734,7 +738,7 @@ export function splitOlder(projects, now = Date.now()) {
 export function homeTerminals(ov, ext = {}, now = Date.now()) {
   const m = terminalsModel(mergeSessions(ov, ext, now), { now });
   const recent = [...m.today, ...m.earlierAll].slice(0, HOME_TERMINALS);
-  return { rows: [...m.live, ...recent], live: m.live.length, total: m.total };
+  return { rows: [...m.live, ...m.idle, ...recent], live: m.live.length, idle: m.idle.length, total: m.total };
 }
 
 /** Days after which a finished worker may be archived in bulk (POST /api/v1/claude/archive-old). */
@@ -799,9 +803,9 @@ export function listHtml(ov, ext = {}, now = Date.now(), closed = {}, ui = {}) {
   const term = homeTerminals(ov, ext, now);
   const looking = runners.filter((r) => r.online && !ext[r.id]?.sessions && !ext[r.id]?.error).map((r) => machineName(r, ov));
   const failed = runners.filter((r) => ext[r.id]?.error).map((r) => `${machineName(r, ov)}: ${ext[r.id].error}`);
-  const trow = (r) => `<div class="trow${r.state === 'live' ? ' live' : ''}"><button class="tbody" type="button" data-ext-open="${esc(r.runner)}/${esc(r.id)}"><span class="tdot${r.state === 'live' ? ' run' : ''}"></span><b>${esc(r.title || 'Untitled')}</b><s>${esc([multi ? machineOf(ov, r.runner) : null, r.state === 'live' ? 'now' : agoShort(r.last, now), asleep(runners.find((x) => x.id === r.runner)) ? 'asleep' : null].filter(Boolean).join(' · '))}</s></button></div>`;
+  const trow = (r) => `<div class="trow${r.state === 'live' ? ' live' : ''}"><button class="tbody" type="button" data-ext-open="${esc(r.runner)}/${esc(r.id)}"><span class="tdot${r.state === 'live' ? ' run' : ''}"></span><b>${esc(r.title || 'Untitled')}</b><s>${esc([multi ? machineOf(ov, r.runner) : null, agoShort(r.last, now), asleep(runners.find((x) => x.id === r.runner)) ? 'asleep' : null].filter(Boolean).join(' · '))}</s></button></div>`;
   const termSec = term.total || looking.length || failed.length
-    ? `${sec('In terminals', `${term.live} live${term.total > term.live ? ` · ${term.total - term.live} earlier` : ''}`, term.total ? `<button type="button" class="hact" data-terminals>All ${term.total} (history)</button>` : '')}
+    ? `${sec('In terminals', [term.live ? `${term.live} live` : '', term.idle ? `${term.idle} idle` : '', term.total > term.live + term.idle ? `${term.total - term.live - term.idle} earlier` : ''].filter(Boolean).join(' · '), term.total ? `<button type="button" class="hact" data-terminals>All ${term.total} (history)</button>` : '')}
     ${term.rows.length ? `<div class="term glass hterm">${term.rows.map(trow).join('')}</div>` : ''}
     ${failed.map((f) => `<p class="terr">Could not list terminal sessions on ${esc(f)}</p>`).join('')}
     ${looking.length ? `<p class="cline">Looking for terminal sessions on ${esc(looking.join(' and '))}…</p>` : ''}` : '';

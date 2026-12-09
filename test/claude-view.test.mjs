@@ -178,7 +178,8 @@ test('the list is ONE list: casa\'s sessions and the machines\' own, interleaved
 
 test('live vs resumable: a live pid or a write in the last 2 min is watch-only; else resumable if its machine is up', () => {
   assert.equal(LIVE_MS, 120_000, 'the same window as the runner');
-  assert.equal(extState({ live: true, last: NOW - 86_400_000 }, true, NOW), 'live', 'a running pid, however quiet');
+  assert.equal(extState({ live: true, last: NOW - 86_400_000 }, true, NOW), 'idle', 'a running pid, quiet for days: idle in its terminal, still watch-only');
+  assert.equal(extState({ live: true, last: NOW - 5 * 60_000 }, true, NOW), 'live', 'a running pid, quiet only 5 min');
   assert.equal(extState({ live: false, last: NOW - 90_000 }, true, NOW), 'live', 'written 90 s ago: still live here even if the snapshot said not');
   assert.equal(extState({ live: false, last: NOW - 3 * 60_000 }, true, NOW), 'resumable');
   assert.equal(extState({ live: false, last: NOW - 3 * 60_000 }, false, NOW), 'offline');

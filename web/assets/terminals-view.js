@@ -1,7 +1,7 @@
 /*
  * The Terminals page (#claude/terminals): the sessions casa did NOT start.
  *
- *   Live now · Today · Scripts & probes · Earlier
+ *   Live now · Idle in terminal · Today · Scripts & probes · Earlier
  *
  * Pure functions from the merged session list to a model and then to HTML, so
  * the live page, the tests and the design renders draw the same thing. No
@@ -62,7 +62,8 @@ export function foldChains(items) {
     const [head, ...folded] = sorted;
     // Live anywhere in the chain keeps the whole chain out of reach.
     const live = sorted.some((m) => m.state === 'live');
-    return { ...head, state: live ? 'live' : head.state, folded };
+    const idle = !live && sorted.some((m) => m.state === 'idle');
+    return { ...head, state: live ? 'live' : idle ? 'idle' : head.state, folded };
   });
 }
 
@@ -75,20 +76,22 @@ export function terminalsModel(items, { machine = 'all', now = Date.now() } = {}
   const ext = items.filter((i) => i.kind === 'ext' && (machine === 'all' || i.runner === machine));
   const rows = foldChains(ext).sort((a, b) => (b.last || 0) - (a.last || 0));
   const live = rows.filter((r) => r.state === 'live');
-  const rest = rows.filter((r) => r.state !== 'live');
+  // Idle in terminal: a process still holds it but nothing was written for a while. Watch-only like live, never archivable.
+  const idle = rows.filter((r) => r.state === 'idle');
+  const rest = rows.filter((r) => r.state !== 'live' && r.state !== 'idle');
   const scripts = rest.filter((r) => r.headless === true);
   const chats = rest.filter((r) => r.headless !== true);
   const today = chats.filter((r) => bucket(r.last, now) === 'today');
   const earlier = { yesterday: [], week: [], older: [] };
   for (const r of chats) { const b = bucket(r.last, now); if (b !== 'today') earlier[b].push(r); }
   const earlierAll = [...earlier.yesterday, ...earlier.week, ...earlier.older];
-  return { live, today, scripts, earlier, earlierAll, total: rows.length, anyHeadlessKnown: ext.some((i) => i.headless === true || i.headless === false) };
+  return { live, idle, today, scripts, earlier, earlierAll, total: rows.length, anyHeadlessKnown: ext.some((i) => i.headless === true || i.headless === false) };
 }
 
 /** Every transcript an "Archive" on these rows touches: the head and its folded chain. */
 export function archiveItems(rows) {
   const out = [];
-  for (const r of rows) if (r.state !== 'live') for (const m of [r, ...(r.folded || [])]) out.push({ runner: m.runner, id: m.id, cwd: m.cwd || null, title: m.title || '(untitled)' });
+  for (const r of rows) if (r.state !== 'live' && r.state !== 'idle') for (const m of [r, ...(r.folded || [])]) out.push({ runner: m.runner, id: m.id, cwd: m.cwd || null, title: m.title || '(untitled)' });
   return out;
 }
 
@@ -104,10 +107,20 @@ export function archiveAllCopy(label, rows, machineLabel) {
 // ------------------------------------------------------------------ html ---
 const DOT = { live: 'run' };
 
+/** "now" is never printed for a row: a live row shows how long ago its transcript last moved. */
+export function whenAgo(ms, now = Date.now()) {
+  const d = now - ms;
+  if (!(ms > 0)) return '';
+  if (d < 60_000) return 'just now';
+  if (d < 3_600_000) return `${Math.floor(d / 60_000)}m ago`;
+  if (d < DAY) return `${Math.floor(d / 3_600_000)}h ago`;
+  return `${Math.floor(d / DAY)}d ago`;
+}
+
 export function rowHtml(r, { now = Date.now(), machineName = (id) => id, ago = () => '', showMachine = true, wideWhen = false } = {}) {
-  const live = r.state === 'live';
+  const live = r.state === 'live' || r.state === 'idle';
   const key = `${r.runner}/${r.id}`;
-  const when = live ? 'now' : (bucket(r.last, now) === 'today' ? ago(r.last, now) : new Date(r.last).toLocaleDateString([], { month: 'short', day: 'numeric' }));
+  const when = live ? whenAgo(r.last, now) : (bucket(r.last, now) === 'today' ? ago(r.last, now) : new Date(r.last).toLocaleDateString([], { month: 'short', day: 'numeric' }));
   const sub = [showMachine ? machineName(r.runner) : null, when].filter(Boolean).map(esc).join(' · ');
   const fold = r.folded?.length ? `<span class="tfold" data-term-fold="${esc(key)}">+${r.folded.length} earlier</span>` : '';
   const body = `<button class="tbody" type="button" data-ext-open="${esc(key)}"><span class="tdot ${DOT[r.state] || ''}"></span><b>${esc(r.title)}</b>${fold}<s>${sub}</s></button>`;
@@ -143,6 +156,8 @@ export function terminalsHtml(m, o = {}) {
   if (!m.total && o.loading) out += '<p class="empty">Loading…</p>';
 
   if (m.live.length) out += section({ title: 'Live now', count: m.live.length, body: m.live.map(R).join('') });
+
+  if (m.idle.length) out += section({ title: 'Idle in terminal', count: m.idle.length, body: m.idle.map(R).join('') }) + '<p class="tnote">A claude process is still open in each, but nothing has been written for a while. Watch only; casa never writes into them.</p>';
 
   if (m.today.length) {
     const all = open.has('today') || m.today.length <= TODAY_PREVIEW + 1;
