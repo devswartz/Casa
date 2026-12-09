@@ -92,7 +92,6 @@ account name = Devon's deliberate pin). See `docs/ops/no-default-account.md`.
 - Check App Store state **before and after** (`/home/agent/casa-work-jobs/asc/state.mjs`;
   reference: memory `reference_apple_developer.md`): no new version or submission
   appears as a side effect.
-- **App Store submission is NOT authorised** unless Devon explicitly asks.
 - A push touching `.github/workflows/` is refused (no `workflow` scope on `gh`).
 - **Apple team FK8FSAQ43V and ASC key MT78TSW2J4 are shared with Notivelo.** Every API-minted dev
   cert is "Apple Development: Created via API", so never revoke by name: on 2026-12-05 our
