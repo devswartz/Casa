@@ -110,42 +110,52 @@ Tested on 2026-12-09:
 ## Follow-up: the drive home on 2026-12-08 evening (investigated 2026-12-09)
 
 Devon said Miley's track had no points for the drive back from Wolffs.
-**Tractive did not report anything during the drive. casa dropped nothing.**
+**The Tractive cloud recorded the drive. HA never had it, so casa never had
+it.** casa dropped nothing it was given.
 
 All times are UTC. CST is UTC−6.
 
 | UTC | Source | What |
 |---|---|---|
-| 02:01 to 03:31:31 | HA `device_tracker.tracker_myxphexp` | A fix at Wolffs about every 10 min (accuracy 1–6 m). Power saving off, live tracking **off**. |
-| 03:33:14 to 03:40:44 | casa `casa:ios` (Devon's iPhone) | The drive, one fix every ~11 s, 44 points, 13–19 m/s. |
-| 03:40:50 | HA | Battery 83→82. This write re-stamps the old Wolffs position (accuracy 5). |
-| 03:40:51 | HA | The next real collar fix: **already at Home**, 5.2 km away, accuracy 1 m. |
-| 03:41:13–15 | HA | Power saving back on (Home zone). The live-tracking switch goes `unavailable`. |
-| 03:41 onwards | HA | Home at accuracy 30. Only the 30-min refreshes after that. |
+| 02:01 to 03:31:31 | HA `device_tracker.tracker_myxphexp` | One update about every 10 min at Wolffs. Power saving off, live tracking off. |
+| 03:33:14 to 03:40:44 | casa `casa:ios` (Devon's iPhone) | The drive, one fix every ~11 s, 44 points. |
+| 03:33:14, 03:35:45, 03:38:13, 03:40:47 | **Tractive cloud** | The collar's fixes during the drive: 12.4, 18.2 and 18.8 m/s, then Home. |
+| 03:40:50 | HA | Battery 83→82. This write re-stamps the old Wolffs position. |
+| 03:40:51 | HA | The next position HA had: already at Home. |
+| 03:41:15 onwards | HA + cloud | Power saving on (Home). KNOWN_WIFI fixes only, about one every 15 min, then the 12 h quiet. |
 
-- HA's own history has no state between 03:31:31 and 03:40:50. Every distinct
-  HA position in that window is in casa's `location_points` (28 Miley rows from
-  2026-12-08 13:00 to 2026-12-09 12:07 UTC). So casa's de-dup and throttle
-  removed nothing. The aiotractive 2.1.1 push channel was alive the whole time:
-  events came every ~10 min.
-- The whole 7.5-minute drive fit between two of the collar's ~10-minute
-  reports. In normal mode (live tracking off) the collar only reports that
-  often, so no fix was taken or pushed while it was moving.
-- Small artefact: casa stamps a Tractive row with HA's `last_updated`. So the
-  03:40:50 battery write is stored as "at Wolffs at 21:40:50 CST", one second
-  before the Home fix. This makes a 1-second jump on the trail. It does no harm,
-  and HA gives no separate fix time to stamp it with.
+- Cloud history (`GET graph.tractive.com/4/tracker/MYXPHEXP/positions?format=json_segments`,
+  called from inside the HA container with the integration's own login):
+  2026-12-08 03:00Z to 2026-12-09 04:00Z has **120 fixes (113 GPS, 7 KNOWN_WIFI)**.
+  Outside the power-saving zone there is a fix every ~150 s. The only big gaps
+  are power saving at Home: 12 h after 2026-12-08 03:44 and 8.4 h after 15:44.
+- From 03:00 to 04:00Z on 2026-12-09 the cloud had 18 fixes. HA had 5 distinct
+  positions. The integration's push channel only delivers the *latest*
+  position, about every 10 min. aiotractive 2.1.1 has no history call any more:
+  `Tracker.positions()` was removed.
+- Every distinct HA position in the window is in casa's `location_points`. So
+  casa's de-dup and throttle removed nothing.
+- Small artefact: casa stamps an HA collar row with HA's `last_updated`. So the
+  03:40:50 battery write is stored as "at Wolffs" one second before the Home fix.
 
-**To get a drive on the collar track**, one of these is needed. All are outside
-casa's code:
-1. Live tracking on while she travels (`switch.tracker_myxphexp_live_tracking`).
-   For example, an HA automation could turn it on when she leaves Home or
-   Wolffs and off when she arrives. It costs collar battery. It also comes back
-   `unavailable` inside the power-saving zone.
-2. Backfill from Tractive's position history (aiotractive
-   `tracker.positions(from, to)`), if the cloud has fixes between the reports.
-   This has not been checked: it needs the Tractive credentials (Devon's).
-3. Draw her drive from the phone she rode with. That is a product decision.
+**Fix: `src/tractive-history.ts`.** casa now asks the Tractive cloud for the
+collar's position history every 10 min (`CASA_TRACTIVE_HISTORY_MIN`). It reads
+from 20 min before its newest stored cloud fix, or 24 h back on the first run,
+up to now. Each fix goes through `People.ingest()` with its real fix time and
+source `tractive:cloud`, so the throttle, pause rule, places and
+`UNIQUE(person, ts, source)` all apply. The overlap between polls costs
+nothing. Status (configured, last ok, last error, counts) is on
+`/api/v1/health` as `tractive_history`. A failed poll stores nothing and keeps
+its reason. The collar's freshness and silence still come only from HA's
+sensors (`reportMs()`).
+
+**To turn it on** (credential step, Devon's or with his approval): put the
+Tractive login in `/opt/casa/.env` as `CASA_TRACTIVE_EMAIL` and
+`CASA_TRACTIVE_PASSWORD`. It is the same login HA's Tractive integration
+uses. The tracker id comes from `device_tracker.tracker_<id>` in the people
+config, or from `CASA_TRACTIVE_TRACKER`. Without them it stays off, and health
+says `configured: false`. Its first poll fills in the last 24 h. Older drives
+can be backfilled once, with a longer `MAX_LOOKBACK_MS` run, if wanted.
 
 ## Follow-up: "2 locations from Devon's phone couldn't be used"
 
@@ -154,7 +164,7 @@ casa's code:
   2026-12-09 03:43:16 UTC). On 2026-12-09 at about 12:05 UTC it showed
   `devon: 2 × bad_accuracy`, last at 03:48:09 UTC.
 - Cause: at 03:48:09 the iPhone posted two points (`req-3e`, `req-3f`) from an
-  iOS cell-tower fix at **±14,472 m** (43.42807, −88.20106). Its matching
+  iOS cell-tower fix at **±14,472 m**, about 1.6 km from Home. Its matching
   `collector_events` row is `burst_refused/already_running`, accuracy 14472.
   The server refuses a fix with accuracy over `CASA_INGEST_MAX_ACCURACY_M`
   (10 km), and counted it as a *fault*.

@@ -53,6 +53,7 @@ import { registerWrappedRoutes } from './wrapped-routes.js';
 import { registerSmartAlertRoutes } from './smart-alerts-routes.js';
 import { PetFind } from './pet-find.js';
 import { registerPetFindRoutes } from './pet-find-routes.js';
+import { TractiveHistory, trackerIdOf } from './tractive-history.js';
 import { heartbeat } from './heartbeat.js';
 
 const policy = loadPolicy();
@@ -246,6 +247,20 @@ const petFind = new PetFind({
   ha, people, log: (m) => app.log.info(m),
 });
 
+/* Miley's full track from the Tractive cloud (HA only has the latest fix). */
+const tractiveHistory = new TractiveHistory({
+  cfg: {
+    email: env.tractiveEmail,
+    password: env.tractivePassword,
+    tracker: env.tractiveTracker
+      || trackerIdOf(people.list().find((c) => c.key === env.tractivePet)?.trackers?.[0]) || '',
+    pet: env.tractivePet,
+    intervalMs: env.tractiveHistoryMin * 60_000,
+  },
+  people,
+  log: (m) => app.log.info(m),
+});
+
 if (env.devSecret) {
   app.log.warn(
     'CASA_DEV_SECRET is set: HS256 dev tokens are accepted. Unset it before publishing the hostname.',
@@ -344,6 +359,7 @@ app.get('/api/v1/health', async (req, reply) => {
     ha_notify: haNotify.stats(),
     maint: maint.stats(),
     fun: fun.stats(),
+    tractive_history: tractiveHistory.status(),
     signed_urls: env.signingSecret !== '',
   };
 });
@@ -1225,6 +1241,7 @@ const shutdown = async () => {
   smartAlerts.stop();
   phoneHealth.stop();
   petFind.stop();
+  tractiveHistory.stop();
   liveActivities.stop();
   fun.stop();
   wrapped.close();
@@ -1255,6 +1272,7 @@ driveSummaries.start();
 smartAlerts.start();
 phoneHealth.start();
 petFind.start();
+tractiveHistory.start();
 liveActivities.start();
 fun.start();
 if (env.placeAlerts !== 'live') app.log.warn(`place-alerts: mode is ${env.placeAlerts} (CASA_PLACE_ALERTS=${process.env.CASA_PLACE_ALERTS ?? ''}); nothing will be pushed`);

@@ -336,6 +336,17 @@ export const env = {
   tractiveLive: process.env.CASA_TRACTIVE_LIVE_ENTITY || '',
   tractiveBuzzer: process.env.CASA_TRACTIVE_BUZZER_ENTITY || '',
   tractiveLed: process.env.CASA_TRACTIVE_LED_ENTITY || '',
+  /**
+   * The collar's full track from the Tractive cloud (src/tractive-history.ts).
+   * HA only holds the latest position (~every 10 min); the cloud has a fix
+   * about every 150 s. All three secrets live in /opt/casa/.env only. Unset
+   * email or password = off (shown as `configured: false` on /api/v1/health).
+   * The tracker id defaults to the one in the pet's `device_tracker.tracker_<id>`.
+   */
+  tractiveEmail: process.env.CASA_TRACTIVE_EMAIL || '',
+  tractivePassword: process.env.CASA_TRACTIVE_PASSWORD || '',
+  tractiveTracker: process.env.CASA_TRACTIVE_TRACKER || '',
+  tractiveHistoryMin: num(process.env.CASA_TRACTIVE_HISTORY_MIN, 10),
   placeAlerts: (process.env.CASA_PLACE_ALERTS ?? '') === '' ? 'live' as const
     : (['live', 'dry-run', 'off'] as const).find((m) => m === process.env.CASA_PLACE_ALERTS) ?? 'off',
   /**
