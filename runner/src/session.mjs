@@ -93,6 +93,9 @@ export class RunnerSession {
     this.initSeen = false;
     this.done = null;
     this.bg = new Set();            // live background task ids (SDK background_tasks_changed)
+    // Tool calls of the main thread in flight (tool_use seen, no tool_result
+    // yet): a pause's deadline stop waits for these to finish (runner.mjs pauseStop).
+    this.tools = new Set();
     // The usage limit, this turn: the rejected rate_limit_event's reset, and
     // whether the turn was actually stopped by it (assistant `error: 'rate_limit'`).
     this.rejected = null;           // { resetsAt (s) | null, type }
@@ -283,6 +286,7 @@ export class RunnerSession {
       clearTimeout(this.idleTimer);
       this.setStatus('running');
     }
+    this.noteTools(m);
     const d = deltaText(m);
     if (d) { this.o.delta(d); return; }
     const events = await normalize(m, (img, hint) => this.o.upload({
@@ -302,6 +306,15 @@ export class RunnerSession {
       if (!this.asks.size && !this.queue.length) this.setStatus(m.subtype === 'success' ? 'idle' : 'error', m.subtype === 'success' ? null : m.subtype);
       this.armIdle();
     }
+  }
+
+  /** Keeps `tools` current: the main thread's tool_use ids until their tool_result, cleared at the turn's end. */
+  noteTools(m) {
+    if (m.parent_tool_use_id) return;
+    const blocks = Array.isArray(m.message?.content) ? m.message.content : [];
+    if (m.type === 'assistant') for (const b of blocks) { if (b?.type === 'tool_use' && b.id) this.tools.add(b.id); }
+    else if (m.type === 'user') for (const b of blocks) { if (b?.type === 'tool_result') this.tools.delete(b.tool_use_id); }
+    else if (m.type === 'result') this.tools.clear();
   }
 
   async loadCommands() {
