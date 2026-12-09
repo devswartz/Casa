@@ -766,6 +766,40 @@ git in `src/worktree.mjs`).
   preflight fault, its account at its limit (or waiting on the usage-limit
   auto-resume). Its direct manager hears about every one in a `[team]`
   update, resumed or not, with the reason.
+- **Lost workers (feature `lost1`).** The same start-up sweep also covers
+  workers lost EARLIER (an older runner, an earlier crash) whose manager was
+  never told. A worker whose last activity is over 24 h old is never resumed
+  by itself: it is listed as "needs your decision". Each direct manager gets
+  ONE `[team]` message listing its lost workers with age, reason and whether
+  each was resumed; every worker is told once (`lostNotified`, persisted), so
+  later starts say nothing new. Lost workers never count as active (the
+  `maxWorkers` cap).
+  - **A report wins.** `report` records the report at once but the state only
+    follows at the turn end; a worker whose runner died in between used to
+    come back `lost`. At load, a worker with a real (non-synthetic) report
+    and state `working`/`asking`/`lost` becomes `done`/`blocked`/`failed`
+    (this also repairs state files an older runner saved), and the sweep tells
+    casa and its manager once.
+  - **A resume that cannot open falls back.** A resume (message_worker, the
+    sweep, Devon's Resume) that ends before the model says a word, with
+    status `error` or fault `preflight_failed`/`preflight_unreadable`/`not_init`
+    (the old conversation could not be opened, e.g. its transcript is under
+    another account), continues as a NEW worker (`Team.continueFresh`) in the
+    same worktree and branch. Its brief is the original task, the branch's
+    commits, uncommitted files, last report or words, and the message it was
+    being resumed with. The old one is `stopped` with `continuedAs`. The
+    manager's tools follow the old id to the new one, and the manager is told
+    ("RESUMED IN A FRESH SESSION"). Billing faults (API key, wrong
+    credential, overage, mode mismatch) stay final. Every failure the manager
+    hears carries the fault code and detail.
+  - **Ops.** `lost_workers {project?, sweep?}` returns `{swept, lost}` (each:
+    id, title, project, manager, branch, last_active, age_ms, reason,
+    notified, auto_resume); `sweep: true` runs the sweep first.
+    `resume_lost {sid}` is Devon's Resume. casa:
+    `GET|POST /api/v1/claude/runners/<r>/lost-workers[?project=]` (POST
+    sweeps) and `POST /api/v1/claude/sessions/<id>/resume-lost`. The Claude
+    page's team list shows them in their own group, "Lost: needs resume",
+    each with its reason and a Resume button.
 - **Library:** every manager and worker (top, sub-manager, worker, deploy)
   also gets `save_to_library` (`src/library-save.mjs`), on any runner, plus
   `library_list`, `library_get`, `library_delete`, `library_share`,

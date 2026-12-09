@@ -2636,6 +2636,17 @@ function claudeWire(el) {
       })();
       return;
     }
+    const rl = t.closest('[data-resume-lost]');
+    if (rl) {
+      // Resume a lost worker (runner feature lost1): its own session, or a fresh one on its branch; its manager is told.
+      rl.disabled = true;
+      void (async () => {
+        const r = await api(`/api/v1/claude/sessions/${encodeURIComponent(rl.dataset.resumeLost)}/resume-lost`, { method: 'POST', body: '{}' });
+        if (!r.ok) { const d = await r.json().catch(() => ({})); banner(`Not resumed: ${d.detail || d.error || r.status}`); rl.disabled = false; }
+        claudeLoadTeam();
+      })();
+      return;
+    }
     if (t.closest('[data-wstop]')) {
       confirmSheet({ title: 'Stop this worker?', body: 'It stops now, and so do any workers under it. Its manager is told. Committed work stays on its branch.', yes: 'Stop', onYes: async () => {
         const r = await api(`/api/v1/claude/sessions/${CL.sid}/stop`, { method: 'POST', body: '{}' });

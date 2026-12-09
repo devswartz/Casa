@@ -19,12 +19,12 @@ import { ago } from './usage-view.js?v=64';
 /** Worker states, as words and a tone. `asking` reads from the manager's side. */
 export const STATE = {
   working: ['Working', 'run'], asking: ['Waiting on manager', 'wait'], done: ['Done', 'ok'], merged: ['Merged', 'ok'],
-  blocked: ['Blocked', 'bad'], failed: ['Failed', 'bad'], stopped: ['Stopped', 'idle'], lost: ['Session ended', 'idle'], rotated: ['Handed over', 'idle'],
+  blocked: ['Blocked', 'bad'], failed: ['Failed', 'bad'], stopped: ['Stopped', 'idle'], lost: ['Lost: needs resume', 'warn'], rotated: ['Handed over', 'idle'],
   offline: ['Runner offline', 'idle'],
 };
 /**
  * team_state is what the worker last REPORTED; it only changes when a report
- * arrives, so a worker whose session died (status 'lost'/'error') or whose
+ * arrives, so a worker whose session died (status 'lost'/'error'/'done') or whose
  * machine is gone (`runner_offline`, set from the runner list) keeps saying
  * 'working' forever. A claimed-live state is never trusted over the session's
  * own status: those workers read 'lost' / 'offline', and are never counted as
@@ -36,7 +36,8 @@ export const claimedDead = (m) => stateOf(m) === 'lost' && ACTIVE.includes(m.sta
 export function stateOf(m) {
   const claimed = m.state ?? m.team_state ?? 'working';
   if (ACTIVE.includes(claimed) || m.waiting > 0 || m.team_wait > 0) {
-    if (m.status === 'lost' || m.status === 'error') return 'lost';
+    // 'done': its session ended while it was mid-task (a runner crash filed it so): lost, never "Active 1 day 22 h ago".
+    if (m.status === 'lost' || m.status === 'error' || m.status === 'done') return 'lost';
     if (m.runner_offline) return 'offline';
   }
   return m.waiting > 0 || m.team_wait > 0 ? 'asking' : claimed;
@@ -56,7 +57,7 @@ export function summarize(rows) {
     else if (st === 'done' || st === 'merged') c.done += 1;
     else if (st === 'failed' || st === 'blocked') c.failed += 1;   // only what the worker itself reported
     else if (st === 'stopped') c.stopped += 1;
-    else if (st === 'lost') c.lost = (c.lost ?? 0) + 1;            // its session ended: stopped, not failed
+    else if (st === 'lost') c.lost = (c.lost ?? 0) + 1;            // the runner lost it mid-task: needs resume, never "working"
     else if (st === 'offline') c.offline = (c.offline ?? 0) + 1;
   }
   return c;
@@ -69,7 +70,7 @@ export function summaryLine(c) {
   if (c.done) parts.push(`${c.done} done`);
   if (c.failed) parts.push(`${c.failed} failed`);
   if (c.stopped) parts.push(`${c.stopped} stopped`);
-  if (c.lost) parts.push(`${c.lost} stopped (session ended)`);
+  if (c.lost) parts.push(`${c.lost} lost (needs resume)`);
   if (c.offline) parts.push(`${c.offline} stopped (runner offline)`);
   return parts.join(' · ') || 'No workers yet';
 }
@@ -184,6 +185,7 @@ export function workerHeadHtml(s, team) {
     ${s.account_reason ? `<p class="cmem-r">Account: ${esc(s.account_reason)}</p>` : ''}
     ${s.task ? `<details class="tout"><summary>Task</summary><pre>${esc(s.task)}</pre></details>` : ''}
     ${report ? `<div class="cwrep ${esc(report.status)}"><b>Report · ${esc(report.status)}</b><p>${esc(report.summary)}</p>${report.tests ? `<p class="tdesc">Tests: ${esc(report.tests)}</p>` : ''}</div>` : ''}
+    ${stateOf(me) === 'lost' ? `<p class="cline warn">${esc(lostLine({ ...me, detail: me.detail ?? s.detail, last_activity: me.last_activity ?? s.last_activity }))}</p><button class="cwstop cwresume" type="button" data-resume-lost="${esc(s.id)}">Resume this worker</button>` : ''}
     ${live ? '<button class="cwstop" type="button" data-wstop>Stop this worker</button>' : ''}
   </div>`;
 }
@@ -240,6 +242,7 @@ export function toneOf(m) {
   if (st === 'working') return 'run';
   if (st === 'done' || st === 'merged') return 'ok';
   if (st === 'failed' || st === 'blocked') return 'bad';
+  if (st === 'lost') return 'warn';
   return 'idle';
 }
 
@@ -254,7 +257,7 @@ export function crewWords(c) {
   if (c.done) parts.push(`${c.done} done`);
   if (c.failed) parts.push(`${c.failed} failed`);
   if (c.stopped) parts.push(`${c.stopped} stopped`);
-  if (c.lost) parts.push(`${c.lost} stopped (session ended)`);
+  if (c.lost) parts.push(`${c.lost} lost (needs resume)`);
   if (c.offline) parts.push(`${c.offline} stopped (runner offline)`);
   return parts.join(' · ');
 }
@@ -289,7 +292,7 @@ export function currentCrew(members, since = null, now = Date.now()) {
 export function crewBarHtml(members) {
   if (!members.length) return '';
   // What matters first (asking, working, failed, done), so a capped bar never hides live work behind finished work.
-  const rank = { wait: 0, run: 1, bad: 2, ok: 3, idle: 4 };
+  const rank = { wait: 0, run: 1, warn: 2, bad: 2, ok: 3, idle: 4 };
   const ms = [...members].sort((a, b) => (rank[toneOf(a)] ?? 5) - (rank[toneOf(b)] ?? 5) || (a.created_at ?? 0) - (b.created_at ?? 0));
   const shown = ms.slice(0, CREW_MAX);
   const segs = shown.map((m) => `<i class="${toneOf(m)}" title="${esc(`${m.title}: ${(STATE[stateOf(m)] || [stateOf(m)])[0]}`)}"></i>`).join('');
@@ -327,8 +330,8 @@ export function staleCrewLine(manager, members = [], machine = '') {
   const off = members.filter((m) => stateOf(m) === 'offline').length;
   const w = (n) => `${n} worker${n === 1 ? '' : 's'}`;
   if (off) return `Idle · ${machine || 'runner'} offline, ${w(off)} stopped`;
-  const lost = members.filter(claimedDead).length;
-  return lost ? `Idle · ${w(lost)} stopped (session ended)` : null;
+  const lost = members.filter((m) => stateOf(m) === 'lost').length;
+  return lost ? `Idle · ${w(lost)} lost (needs resume)` : null;
 }
 
 export function activityLine(manager, members = [], machine = '') {
@@ -375,7 +378,7 @@ export function projectRowHtml({ manager, members = [] }, { where = '', when = '
 
 // ============================================================= team strip ===
 /** Working first, then asking, failed, done, stopped. */
-const ORDER = { run: 0, wait: 1, bad: 2, ok: 3, idle: 4 };
+const ORDER = { run: 0, wait: 1, warn: 2, bad: 2, ok: 3, idle: 4 };
 const byNeed = (a, b) => ORDER[toneOf(a)] - ORDER[toneOf(b)] || (a.created_at ?? 0) - (b.created_at ?? 0);
 
 /**
@@ -400,6 +403,7 @@ export function teamStripHtml(team, { self = '', max = 2 } = {}) {
 /** The first line of a worker's report, or how long since it did anything. */
 export function workerLine(m, now = Date.now()) {
   if (m.resume_state) return resumeWords(m, now);
+  if (stateOf(m) === 'lost') return lostLine(m, now);
   if (m.latest) return String(m.latest).split('\n')[0].slice(0, 160);
   const sum = m.report?.summary;
   if (sum) return String(sum).split('\n').find((l) => l.trim())?.slice(0, 160) || '';
@@ -410,9 +414,25 @@ export function workerLine(m, now = Date.now()) {
   return '';
 }
 
-const GROUPS = [['working', 'Working', ['run', 'wait']], ['done', 'Done', ['ok']], ['stopped', 'Stopped', ['bad', 'idle']]];
+/** A lost worker's line: when it last did anything, and why it is lost (the runner's reason). */
+export function lostLine(m, now = Date.now()) {
+  const d = String(m.detail ?? '');
+  // The runner's detail is "<what happened>; not resumed: <why>": the why is what Devon needs, so it leads.
+  const not = d.split('; not resumed: ')[1];
+  const why = /needs your decision/.test(not ?? '') ? 'over 24 h: needs a decision'
+    : not ? `not resumed: ${not.replace(/^its /, '')}`
+      : d || 'the runner restarted while it was working';
+  return `${why.charAt(0).toUpperCase()}${why.slice(1, 220)} · last active ${m.last_activity ? ago(m.last_activity, now) : 'unknown'}`;
+}
 
-/** `#claude/<id>/team`: every worker, grouped Working / Done / Stopped, each with its latest line. */
+/**
+ * Lost workers have their own group (Notivelo, 2026-12-09: 21 of them sat
+ * under WORKING as "Active 1 day 22 h ago"): never counted as working, each
+ * with its reason and a Resume (runner feature lost1; its manager is told).
+ */
+const GROUPS = [['working', 'Working', ['run', 'wait']], ['lost', 'Lost: needs resume', ['warn']], ['done', 'Done', ['ok']], ['stopped', 'Stopped', ['bad', 'idle']]];
+
+/** `#claude/<id>/team`: every worker, grouped Working / Lost / Done / Stopped, each with its latest line. */
 export function teamPageHtml(team, { self = '', now = Date.now() } = {}) {
   const root = team?.root;
   const members = team?.members || [];
@@ -426,8 +446,9 @@ export function teamPageHtml(team, { self = '', now = Date.now() } = {}) {
     return `<section class="tgrp ${key}"><h3>${label}<s>${list.length}</s></h3>${list.map((m) => {
       const tone = toneOf(m);
       const st = stateOf(m);
-      const word = ['asking', 'failed', 'blocked', 'lost', 'offline', 'rotated'].includes(st) ? `<span class="tw ${tone}">${esc(STATE[st][0])}</span>` : '';
-      return `<button class="tw-row ${tone}${m.id === self ? ' self' : ''}" type="button" data-sid="${esc(m.id)}"><i class="pdot ${tone}"></i><span class="tw-b"><b>${esc(m.title)}</b>${word}</span><span class="tw-l">${esc(workerLine(m, now))}</span></button>`;
+      const word = ['asking', 'failed', 'blocked', 'offline', 'rotated'].includes(st) ? `<span class="tw ${tone}">${esc(STATE[st][0])}</span>` : '';
+      const row = `<button class="tw-row ${tone}${m.id === self ? ' self' : ''}" type="button" data-sid="${esc(m.id)}"><i class="pdot ${tone}"></i><span class="tw-b"><b>${esc(m.title)}</b>${word}</span><span class="tw-l">${esc(workerLine(m, now))}</span></button>`;
+      return st === 'lost' ? `<div class="tw-lost">${row}<button class="tw-resume" type="button" data-resume-lost="${esc(m.id)}">Resume</button></div>` : row;
     }).join('')}</section>`;
   }).join('');
   return `${head}${root && root.id !== self ? `<button class="tw-row mgr" type="button" data-sid="${esc(root.id)}"><span class="tw-b"><b>${esc(root.title)}</b><span class="tw idle">Manager</span></span></button>` : ''}${groups}`;
