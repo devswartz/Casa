@@ -164,6 +164,8 @@ export function createBooksTab({ $, api, player }) {
         if (book) player.start(book);
         return;
       }
+      const ed = t.closest('[data-edition]');
+      if (ed) { ev.preventDefault(); const id = ed.dataset.edition; if (id && id !== B.detail?.id) location.hash = `books/item/${encodeURIComponent(id)}`; return; }
       const ch = t.closest('[data-chapter]');
       if (ch && B.detail) return player.start(B.detail, { at: B.detail.chapters[Number(ch.dataset.chapter)].start_sec });
     });

@@ -28,7 +28,7 @@ import { svg } from './icons.js?v=64';
 import { wireArt } from './media-view.js?v=64';
 import { wirePhotos } from './photo-viewer.js?v=64';
 import {
-  SPEEDS, chapterAt, chaptersPop, clampSpeed, clock, coverUrl, errorHtml, miniHtml, nextChapterTarget, normSession,
+  SPEEDS, chapterAt, chaptersPop, clampSpeed, clock, coverUrl, editionBook, errorHtml, miniHtml, nextChapterTarget, normSession,
   playerHtml, prevChapterTarget, sleepPop, sleepText, speedLabel, speedPop, trackAt,
 } from './books-view.js?v=64';
 import { normError } from './movies-view.js?v=64';
@@ -419,6 +419,13 @@ export function createBooksPlayer({ api, onChange = () => {} }) {
     if (p === 'sleep') { pop.innerHTML = sleepPop(sleep); pop.hidden = false; return; }
     if (p === 'chapters') { pop.innerHTML = chaptersPop(S.chapters, chapterAt(S.chapters, pos())); pop.hidden = false;
       pop.querySelector('.on')?.scrollIntoView({ block: 'center' }); return; }
+    const ed = t.closest('[data-edition]');
+    if (ed) {
+      // Another narrator: this one's position is saved (start closes its session), the other resumes from its own.
+      const to = (S.book.editions || []).find((e) => e.id === ed.dataset.edition);
+      if (to && to.id !== S.book.id) start(editionBook(S.book, to));
+      return;
+    }
     if (p === 'pop-close' || t === pop) { pop.hidden = true; return; }
     const sp = t.closest('[data-speed]'); if (sp) { setSpeed(sp.dataset.speed); pop.innerHTML = speedPop(speed); return; }
     const sl = t.closest('[data-sleep]'); if (sl) { setSleep(sl.dataset.sleep); pop.hidden = true; return; }

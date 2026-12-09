@@ -29,8 +29,16 @@ Tests: `test/books.test.mjs` (mocked ABS).
 
   Show `reason` to the person.
 - Times are seconds (`*_sec`). `fraction` is 0..1.
-- Only the **Audiobooks** library is listed (`CASA_ABS_LIBRARY`, default the
-  library named "Audiobooks"); the Ebooks library is excluded.
+- **Every ABS book library** the person can see is listed, in ABS order (not
+  just "Audiobooks"). Items with no audio (the Ebooks library) are skipped, and
+  a library that cannot be read fails the whole call (never a partial shelf).
+  `CASA_ABS_LIBRARY` is an optional comma-separated list of library ids that
+  restricts this.
+- **Editions.** ABS cannot hold two narrations of one book in a library, so the
+  same book can be several ABS items in different libraries (Harry Potter:
+  Jim Dale / Stephen Fry / Full Cast). casa shows it as ONE entry: `Book.id`,
+  title, cover and progress are those of the **default edition**, and
+  `Book.editions` lists all of them (see below).
 
 ## Shapes
 
@@ -45,6 +53,18 @@ Book = {                       // list rows (home, items)
   series: Series|null, duration_sec: number, cover_url: string|null,
   added_at: number /* ms epoch */, progress: Progress
 }
+
+Edition = {                    // one ABS item = one narrated version
+  id,                          // the ABS item id: play, progress and detail all use it
+  label,                       // chip text, from the narrator ("Jim Dale", "Stephen Fry", "Full Cast"); never in the title
+  narrator: string|null, library: string, duration_sec: number,
+  progress: Progress,          // THIS edition's own position (per person)
+  last_played: number          // ms epoch of this person's last listen to it, 0 = never
+}
+  // Book.editions: Edition[] in ABS library order, always present, the book itself
+  // included; length 1 when there is only one version (draw no switcher).
+  // Book.id / title / progress / cover = the default edition: the one this person
+  // listened to most recently, else the first library.
 
 BookDetail = Book & {
   description: string|null,      // plain text
@@ -68,12 +88,23 @@ cover_url
 
 | Method & path | Query / body | Response |
 |---|---|---|
-| `GET /api/v1/books/status` | | `{ audiobookshelf: bool /* URL configured */, mapped: bool /* this person has a key */, user: string\|null /* ABS username the key acts as */, library: { id, name }\|null, reason? }` (never errors; `reason` says what is wrong) |
+| `GET /api/v1/books/status` | | `{ audiobookshelf: bool /* URL configured */, mapped: bool /* this person has a key */, user: string\|null /* ABS username the key acts as */, library: { id, name }\|null /* the first */, libraries: { id, name }[], reason? }` (never errors; `reason` says what is wrong) |
 | `GET /api/v1/books/home` | | `{ continue_listening: Book[], recent: Book[], series: [{ name, books: Book[] /* by sequence */, cover_url }] }` |
 | `GET /api/v1/books/items` | `start` (0), `limit` (50, max 200), `sort` = `title` (default) \| `author` \| `added` \| `recent`, `q` | `{ total, start, items: Book[] }` |
 | `GET /api/v1/books/items/:id` | | `BookDetail` |
 | `GET /api/v1/s/books/img/:id/:w` | `exp`, `sig` | JPEG bytes. Use `cover_url`; never build it. |
 
+- Grouping (`groupEditions`, src/books.ts): items of DIFFERENT libraries are
+  one book when they share series name + sequence (titles may differ:
+  "Philosopher's" vs "Sorcerer's Stone"); with no series, when normalised
+  title (case, punctuation, "(Unabridged)", a leading "The" ignored; numbers
+  kept) AND author match. Two items of the same library never merge; an item
+  with no safe key stands alone. Items listed across `home`, `items` and
+  `series` therefore appear once. `q` matches any edition (a narrator finds the book).
+  Sort `recent` uses the latest listen across editions.
+- `GET /items/:id` accepts ANY edition's id and returns that edition's chapters,
+  progress and narrator, with the whole `editions` list. `play`, `sync` and
+  `close` act on the one item id given: each edition keeps its own ABS progress.
 - `continue_listening`: this person's own ABS progress, started and not
   finished (and not hidden from Continue Listening in ABS), most recently
   listened first.
@@ -148,7 +179,7 @@ A session id belongs to the person who opened it; another person's id is
 ```
 CASA_ABS_URL=http://192.168.12.150:13378
 CASA_ABS_KEYS=devon:<ABS API key>,vida:<ABS API key>   # secrets
-CASA_ABS_LIBRARY=                                       # optional library id
+CASA_ABS_LIBRARY=                                       # optional: comma-separated library ids to restrict to
 ```
 
 ABS API keys: ABS → Settings → API Keys, one per person, each acting as that
@@ -161,3 +192,12 @@ docs/movies-tv-api.md), these routes serve three invented sample books from
 `demo/media/` (generated speech, one m4b with embedded chapters, two
 mp3-per-chapter books). Same shapes and signed URLs; `/home` adds
 `sample: true`, `/status` adds `demo: true`. Progress is in memory per casa user.
+
+## Clients and editions
+
+The web UI shows the switcher as chips (label = narrator) on the book page and
+in the full player; choosing one saves the current position, closes its
+session and opens the other edition's, resuming from that edition's own
+progress. The iOS app has no audiobook browse UI of its own: its native
+AVQueuePlayer (`ios/Casa/BookAudio.swift`) is only the sound engine and is
+handed whatever book the page loaded, so it needs no change.
