@@ -223,8 +223,12 @@ export async function cleanBuildOutputs(wt, dir, { dry = false } = {}) {
  * Returns { action: 'removed'|'cleaned'|'kept'|'skipped', why, freed, would,
  *           dry, branch, cleanup, text }.
  */
-export async function releaseWorktree(wt, { dir, branch = null, targets = [], top = null, cleanup = null, dry = false, log = () => {} }) {
+export async function releaseWorktree(wt, { dir, branch = null, targets = [], top = null, cleanup = null, reap = null, dry = false, log = () => {} }) {
   const result = (r) => ({ dir, freed: 0, would: 0, dry, ...r });
+  // Kill what the worker left running in it first (src/procguard.mjs): dev
+  // servers and test runners eat CPU and, on Windows, hold files open so the
+  // removal below would fail. Even in a dry run: that is about CPU, not disk.
+  if (reap) { try { await reap(); } catch (e) { log(`hygiene: reap before release of ${dir} failed: ${e.message}`); } }
   if (!existsSync(dir)) return result({ action: 'removed', why: 'already gone', text: 'worktree already removed' });
   if (cleanup) {
     const size = await dirSize(dir);
@@ -276,6 +280,7 @@ export class Janitor {
    * @param {() => object[]} o.nodes               team nodes (sid, state, worktree, branch, target, repo, updated, lastTs, restartLost)
    * @param {(sid:string) => boolean} o.isLive      a live (open) session for that sid
    * @param {() => string[]} o.liveDirs            cwds of every open session on this runner
+   * @param {(dir:string, node:object|null) => Promise} [o.reap]   kill leftover processes of a worktree nothing uses (src/procguard.mjs)
    * @param {(n:object, r:object) => void} [o.onReleased]   a node's worktree was removed
    * @param {() => {name:string}[]} [o.projects]    to name project folders in the report
    * @param {(name:string) => string} [o.slug]
@@ -342,6 +347,8 @@ export class Janitor {
       try {
         const busy = this.inUse(dir, node);
         if (busy) { sum.skipped += 1; sum.items.push({ ...item, action: 'skipped', why: busy }); continue; }
+        // Nothing works here any more: whatever still runs in it is a leftover (dev servers, test runners, browsers).
+        if (this.o.reap) { try { await this.o.reap(dir, node); } catch (e) { sum.errors.push(`${dir}: reap: ${e.message}`); } }
         const touched = await this.lastTouched(dir, node);
         if (!aggressive && this.now() - touched < (this.o.recentMs ?? RECENT_MS)) { sum.skipped += 1; sum.items.push({ ...item, action: 'skipped', why: 'touched in the last 24 h' }); continue; }
         if (!node && !aggressive) {

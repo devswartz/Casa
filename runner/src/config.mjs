@@ -94,6 +94,16 @@ export function parseConfig(text) {
     janitor: c.janitor != null ? String(c.janitor) : null,
     minFreeGB: Number.isFinite(c.minFreeGB) && c.minFreeGB >= 0 ? c.minFreeGB : null,
     criticalFreeGB: Number.isFinite(c.criticalFreeGB) && c.criticalFreeGB >= 0 ? c.criticalFreeGB : null,
+    // Worker processes (src/procguard.mjs, src/heavy.mjs). "workerPriority":
+    // normal|belownormal|low (env CASA_RUNNER_WORKER_PRIORITY wins; default
+    // belownormal). "heavySlots": heavy runs at once on this machine (env
+    // CASA_RUNNER_HEAVY_SLOTS; default max(1, cpus/4); 0 = no heavy guard).
+    // "heavyWaitSeconds" (env CASA_RUNNER_HEAVY_WAIT_SECONDS; default 90).
+    // "heavyDir": the slot lock files (default heavy-slots/ beside this file).
+    workerPriority: c.workerPriority != null ? String(c.workerPriority) : null,
+    heavySlots: c.heavySlots ?? null,
+    heavyWaitSeconds: c.heavyWaitSeconds ?? null,
+    heavyDir: c.heavyDir ? normalize(String(c.heavyDir)) : null,
   };
 }
 

@@ -1835,9 +1835,8 @@ test('a finished worker: build outputs cleaned and said in its report; released 
   assert.ok(existsSync(join(w.data.worktree, 'a.txt')));
   // Pushed (as a manager pushing branch:main would make it): the janitor releases it, even though it is recent, when aggressive.
   git(h.repo, 'push', '-q', 'origin', `${w.data.branch}:main`);
-  // An open (idle) worker session is live: never touched.
-  assert.equal((await h.r.runJanitor('test', true)).items[0].why, 'its worker is done (session open)');
-  h.r.live(w.data.sid).close('closed');
+  // Finishing closed its session (the reaper ends a finished worker's process and what it started).
+  await until(() => !h.r.live(w.data.sid) || h.r.live(w.data.sid).closed, 4000, 'its session closed');
   const sum = await h.r.runJanitor('test', true);
   assert.equal(sum.removed, 1, JSON.stringify(sum.items));
   assert.equal(existsSync(w.data.worktree), false);
@@ -1852,4 +1851,45 @@ test('a finished worker: build outputs cleaned and said in its report; released 
   await h.settle([w.data.sid]);
   assert.equal(n.state, 'done');
   for (const s of h.r.sessions.values()) s.close();
+});
+
+test('worker processes: a worker (only) gets the low-priority spawner and the heavy guard; slots show in the hello; stopping it reaps before the worktree goes', async () => {
+  const heavyDir = mkdtempSync(join(tmpdir(), 'casa-heavy-team-'));
+  const reaps = [];
+  let h;
+  h = setup({
+    extraConfig: { heavyDir, heavySlots: 1, heavyWaitSeconds: 1, workerPriority: 'low' },
+    runnerOpts: { reap: async (o) => { reaps.push({ ...o, wtExists: !!(o.dir && existsSync(o.dir)) }); return { killed: [], errors: [] }; } },
+  });
+  await h.startManager();
+  holdWorkers();
+  const w = await h.call(MGR, 'start_worker', { task: 'held write a.txt AAA', scope: { paths: ['a.txt'] } });
+  assert.equal(w.error, null, w.error);
+  const wo = h.optsOf(w.data.sid);
+  const mo = h.optsOf(MGR);
+  assert.equal(typeof wo.spawnClaudeCodeProcess, 'function', 'the worker is spawned by the runner');
+  assert.equal(mo.spawnClaudeCodeProcess, undefined, 'a manager keeps the SDK spawn (normal priority)');
+  assert.equal(wo.hooks.PreToolUse.length, 2);
+  assert.equal(wo.hooks.PreToolUse[1].timeout, 61);
+  assert.ok(wo.hooks.PostToolUse && wo.hooks.PostToolUseFailure);
+  assert.equal(mo.hooks.PostToolUse, undefined);
+  assert.equal(h.r.workerPriority, 'low');
+  // The worker's heavy run takes the one slot; the hello says so.
+  const pre = wo.hooks.PreToolUse[1].hooks[0];
+  assert.deepEqual(await pre({ tool_name: 'Bash', tool_input: { command: 'npm test' } }, 'tu-1', {}), { continue: true });
+  const load = h.r.hello().load;
+  assert.deepEqual({ slots: load.heavy.slots, used: load.heavy.used, owner: load.heavy.runs[0].owner, what: load.heavy.runs[0].what }, { slots: 1, used: 1, owner: `proj ${w.data.sid.slice(0, 8)}`, what: 'npm test' });
+  assert.equal(load.priority, 'low');
+  assert.ok('cpu' in load && 'cores' in load && 'hot' in load);
+  // Stop it: its session ends (slot released) and it is reaped while its worktree still exists.
+  const s = await h.call(MGR, 'stop_worker', { id: w.data.id });
+  assert.equal(s.error, null, s.error);
+  await until(() => h.r.hello().load.heavy.used === 0, 4000, 'the slot released at the session end');
+  const r = reaps.find((x) => x.dir === w.data.worktree);
+  assert.ok(r, JSON.stringify(reaps));
+  assert.equal(r.wtExists, true, 'reaped before the worktree was removed');
+  assert.equal(r.self, true);
+  assert.ok(r.protect.includes(process.pid), 'never the runner');
+  releaseHeld();
+  for (const x of h.r.sessions.values()) x.close();
 });

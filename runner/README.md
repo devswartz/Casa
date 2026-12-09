@@ -83,6 +83,104 @@ Each denial is a `killguard: denied ...` line in `runner.log`. Why: three
 (2026-12-07, 12-08, 12-09). It is a speed bump, not a sandbox: `node -e
 "process.kill(...)"` is out of scope.
 
+## Worker processes: priority, heavy slots, cleanup, load (`src/procguard.mjs`, `src/heavy.mjs`, `src/load.mjs`)
+
+Why (2026-12-09): node.js used about half the Work PC's CPU, mostly workers of
+several projects (Notivelo, Church Platform vite previews, e2e runs) running
+full test suites, e2e and dev servers at once, some after their worker had
+finished. Four guards, on every runner; only WORKERS are affected (a team node
+with a manager, role worker). Managers and phone chats are untouched.
+
+**Priority.** A worker's Claude Code is started by the runner (the SDK's
+`spawnClaudeCodeProcess`, spawning exactly like the SDK: piped stdio, hidden
+window, its forwarded abort signal; stderr drained, its tail logged on a bad
+exit) at lower priority, and everything it starts inherits it:
+
+| `workerPriority` / `CASA_RUNNER_WORKER_PRIORITY` | Linux/macOS | Windows |
+|---|---|---|
+| `belownormal` (default) | `nice -n 10` | BELOW_NORMAL_PRIORITY_CLASS |
+| `low` | `nice -n 19` | IDLE_PRIORITY_CLASS |
+| `normal` | unchanged | unchanged |
+
+POSIX starts it through `nice -n N` (which execs: same pid), because Linux
+niceness is per thread and a later `setpriority` would miss threads the CLI
+already made; it is also its own process group leader (`detached`), so the
+reaper finds orphans by group. Windows sets the class with `os.setPriority`
+right after the spawn; a child created by a BELOW_NORMAL/IDLE process inherits
+the class. A failure to lower it is a `WARNING` line, never a failed start.
+
+**Heavy slots.** A worker's Bash/PowerShell command that is a known heavy,
+long run needs one of the machine's N slots: test runners (`npm|pnpm|yarn|bun
+test`, `run test*|e2e*`, vitest, jest, mocha, `playwright test`, `cypress
+run`, `cargo test|nextest|bench`, `dotnet test`, `go test`, pytest / `python -m
+pytest`, gradle/mvn with test/check/verify), builds (`run build*`, `vite|next
+build`, `cargo build|clippy`, `dotnet build|publish`, gradle, mvn, webpack,
+msbuild, xcodebuild) and dev servers (`npm start`, `run dev|start|serve|
+preview|storybook|watch`, vite, `next dev`, `webpack serve`, storybook,
+nodemon, `dotnet watch`, `cargo run`). Only the command word of each pipeline
+segment counts (through env assignments, `cd x &&`, `timeout`, `npx`/`pnpm
+exec`, `uv|poetry run`, `bash -c`, `cmd /c`, `powershell -Command`), so `git
+commit -m "npm test"`, `grep vitest`, `npm install`, `npm run lint`, `tsc`, git,
+ls and node scripts never wait. A **targeted** test run (a test file path, or a
+name filter: `-t`, `-k`, `--grep`, `--filter`, `-run`) never needs a slot:
+that is what a busy machine tells the model to do. A glob or `./...` is not
+targeted.
+
+- Slots: `heavySlots` / `CASA_RUNNER_HEAVY_SLOTS`, default `max(1,
+  floor(cpus/4))`; `0` turns the guard off. Lock files `slot-<i>.json` in
+  `heavy-slots/` beside the config (`heavyDir`), created with O_EXCL, holding
+  the session, owner (`<project> <sid8>`), command and the runner's pid.
+- One slot per SESSION: a worker that already holds one (say its dev server
+  in the background) runs further heavy commands on it.
+- None free: the PreToolUse hook WAITS (polls every 2 s) up to
+  `heavyWaitSeconds` / `CASA_RUNNER_HEAVY_WAIT_SECONDS` (default 90; the
+  hook's timeout is that plus 60 s), then DENIES: "machine busy: K heavy runs
+  in progress (Notivelo 1a2b3c4d: npm test; ...) ... Run only the targeted
+  tests you need, do other work and retry later, or say in your report that it
+  still needs a full run."
+- Released: PostToolUse / PostToolUseFailure of a foreground run; a
+  background run (`run_in_background`, or one the CLI moved to the
+  background: `backgroundTaskId` in the tool response) when its task leaves
+  the session's `background_tasks_changed` set; every foreground run at the
+  turn's end; everything at the session's end; stale locks (the runner pid
+  that wrote it is gone, unreadable for 30 s, or older than 3 h) whenever the
+  slots are read, so a runner restart frees its predecessor's at once.
+- `runner.log`: `heavy: slot 1/2 to Notivelo 1a2b3c4d: npm test (waited 34 s)`,
+  `heavy: slot 1 free (... finished)`, `heavy: denied ...`.
+
+**Cleanup (the reaper).** When a worker stops, finishes (reports done or
+failed), fails or its session ends, the runner kills what it left running:
+the process tree of its Claude Code pid, its process group (POSIX), and with
+a worktree, every process whose cwd is inside it (Linux `/proc/<pid>/cwd`) or
+whose command line names it (Windows one `Get-CimInstance Win32_Process`
+query; macOS `ps`), with their descendants. NEVER: the runner, its
+ancestors, pid 0/1/4, the tree of any other runner child (managers, phone
+chats, other workers) or other live worker, anything in the main checkout,
+and a pid since reused by something that is not Claude Code. Windows:
+`taskkill /T /F /PID <pid>` per tree top (never `/IM`); POSIX: SIGTERM, then
+SIGKILL after 1.5 s. A finished worker's session is CLOSED first (up to 8 s),
+so a done worker no longer idles warm; the manager's next message resumes it
+as for any closed session. It runs inside `releaseWorktree` BEFORE the
+worktree is removed or cleaned (on Windows that also frees locked files),
+with the janitor mode `off` too, and the janitor reaps every worktree nothing
+uses before judging it (process lists are cached 10 s for a pass). `runner.log`:
+`reap: killed 3 process(es) of pid 1234, <worktree> (...)`.
+
+**Load.** Every 30 s: CPU percent from a delta of `os.cpus()` times (Windows
+has no load average), the 1-minute load average (POSIX), node processes every
+2 min (`/proc/<pid>/exe` on Linux, tasklist on Windows, `ps` on macOS); `hot`
+once above 85% for 5 minutes (`CPU HOT` in `runner.log`). The hello and every
+`disk` frame carry `load: {at, cpu, load1, cores, nodeProcs, hot, hotSince,
+heavy: {slots, used, runs: [{owner, what, kind, since, background}]},
+priority}`; casa's Machines card shows a Load row ("CPU 42% · load 3.5 on 16
+cores · 23 node processes", "Heavy runs: 2 of 4 slots (owners)"), red when hot.
+
+**Needs a real-PC check (Windows code paths are statically tested only):**
+BELOW_NORMAL on a worker's `claude.exe` and its children (Task Manager →
+Details → Base priority); `taskkill /T` reaping a vite/playwright tree; the
+CIM command-line sweep finding orphans of a stopped worker; node count via
+tasklist; macOS `ps` paths.
+
 ## Install on CT105
 
 **The runner's code.** A checkout of the Casa repo, updated by pull, the same
@@ -1162,6 +1260,6 @@ from the repo root.
 `src/safety.mjs` (the guards), `src/session.mjs` (one SDK session),
 `src/normalize.mjs` (SDK message to casa event), `src/runner.mjs` (requests),
 `src/link.mjs` (the socket), `src/external.mjs` (sessions not started here),
-`src/config.mjs`, `src/main.mjs`, `src/team.mjs` (teams), `src/worktree.mjs` (their git), `src/hygiene.mjs` (worktree release, janitor, disk guard). In-process MCP tools: `show_user` is
+`src/config.mjs`, `src/main.mjs`, `src/team.mjs` (teams), `src/worktree.mjs` (their git), `src/hygiene.mjs` (worktree release, janitor, disk guard), `src/procguard.mjs` (worker priority, the reaper), `src/heavy.mjs` (heavy slots), `src/load.mjs` (CPU load). In-process MCP tools: `show_user` is
 built in `RunnerSession.options()`, the team tools in `src/team.mjs`, `save_to_library`'s upload in `src/library-save.mjs`. The usage scanner is `src/scanner.mjs`; agent-to-agent
 tools belong in modules of their own beside these.

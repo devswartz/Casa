@@ -791,6 +791,20 @@ export interface RunnerHello {
   disk?: RunnerDisk | null;
   /** `disk1`: bytes of worker worktrees per project, and the janitor's last run. */
   worktrees?: RunnerWorktrees | null;
+  /** CPU load and heavy-run slots (runner/src/load.mjs, src/heavy.mjs); rides the hello and `disk` frames. */
+  load?: RunnerLoad | null;
+}
+
+/**
+ * A runner's machine load: CPU percent over its last 30 s sample, the
+ * 1-minute load average (null on Windows), node processes, `hot` after 5 min
+ * above 85%; the heavy-run slots (`heavy` null = no heavy guard) and the
+ * priority its workers run at.
+ */
+export interface RunnerLoad {
+  at: number | null; cpu: number | null; load1: number | null; cores: number | null; nodeProcs: number | null; hot: boolean; hotSince: number | null;
+  heavy: { slots: number; used: number; runs: { owner: string; what: string; kind: string | null; since: number | null; background: boolean }[] } | null;
+  priority: string | null;
 }
 
 /**
@@ -823,6 +837,21 @@ export function checkDisk(v: unknown): RunnerDisk | null {
       volume: String(x?.volume ?? '').slice(0, 200), free: finite(x?.free), total: finite(x?.total), need: finite(x?.need),
       state: ['ok', 'low', 'critical', 'unknown'].includes(x?.state) ? x.state : 'unknown', error: str(x?.error, 300),
     })),
+  };
+}
+
+/** A runner's load view, bounded and typed; null when it is not one. */
+export function checkLoad(v: unknown): RunnerLoad | null {
+  if (!v || typeof v !== 'object') return null;
+  const l = v as Record<string, any>;
+  const h = l.heavy && typeof l.heavy === 'object' ? l.heavy : null;
+  return {
+    at: finite(l.at), cpu: finite(l.cpu), load1: finite(l.load1), cores: finite(l.cores), nodeProcs: finite(l.nodeProcs), hot: l.hot === true, hotSince: finite(l.hotSince),
+    heavy: h ? {
+      slots: finite(h.slots) ?? 0, used: finite(h.used) ?? 0,
+      runs: (Array.isArray(h.runs) ? h.runs : []).slice(0, 12).map((r: any) => ({ owner: String(r?.owner ?? '').slice(0, 80), what: String(r?.what ?? '').slice(0, 80), kind: str(r?.kind, 20), since: finite(r?.since), background: r?.background === true })),
+    } : null,
+    priority: ['normal', 'belownormal', 'low'].includes(l.priority) ? l.priority : null,
   };
 }
 
@@ -1356,8 +1385,9 @@ export class ClaudeHub {
         if (!conn.hello) return;
         conn.hello.disk = checkDisk(f.disk);
         conn.hello.worktrees = checkWorktrees(f.worktrees);
+        if (f.load !== undefined) conn.hello.load = checkLoad(f.load);
         const last = this.lastHello.get(conn.entry.id);
-        if (last) { last.disk = conn.hello.disk; last.worktrees = conn.hello.worktrees; }
+        if (last) { last.disk = conn.hello.disk; last.worktrees = conn.hello.worktrees; last.load = conn.hello.load; }
         return this.broadcastOverview();
       }
       case 'pause': {
@@ -2338,6 +2368,8 @@ export class ClaudeHub {
         drain: c?.hello ? checkDrain(h?.drain) : null, pause: c?.hello ? checkPause(h?.pause) : null, project_limits: checkLimitsList(h?.project_limits) ?? null,
         // disk1: free space (only while online: an offline runner's would be stale) and worktree sizes (last known).
         disk: c?.hello ? checkDisk(h?.disk) : null, worktrees: checkWorktrees(h?.worktrees),
+        // CPU and heavy slots: only while online (an offline runner's would be stale).
+        load: c?.hello ? checkLoad(h?.load) : null,
         // Every account sessions may use here (no default; picked by
         // availability), and Devon's Auto / <account> pin. A runner that
         // predates accounts1 shows its configured accounts with what casa

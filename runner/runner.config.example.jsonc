@@ -93,6 +93,12 @@
   // CASA_RUNNER_MIN_FREE_GB wins); managers warned below "criticalFreeGB" (5).
   // "janitor": "on" | "dry" | "off" (env CASA_RUNNER_JANITOR wins).
   // "minFreeGB": 20, "criticalFreeGB": 5, "janitor": "on"
+  // Worker processes (README "Worker processes"): workers run at lower
+  // priority ("workerPriority": "normal" | "belownormal" | "low"; env
+  // CASA_RUNNER_WORKER_PRIORITY wins); heavy runs (full tests, builds, dev
+  // servers) share "heavySlots" per machine (default max(1, cpus/4); 0 = off;
+  // env CASA_RUNNER_HEAVY_SLOTS) and wait up to "heavyWaitSeconds" (90) for one.
+  // "workerPriority": "belownormal", "heavySlots": 2, "heavyWaitSeconds": 90
 
   // Hand off: documents handed TO this machine are written here as Markdown
   // (default ~/handoffs). Must be absolute.
