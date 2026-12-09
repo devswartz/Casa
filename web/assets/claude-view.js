@@ -16,6 +16,7 @@ import { activityLine, idleCrewLine, staleCrewLine, projectRowHtml, resumeBanner
 import { agoShort, needsHtml } from './needs-view.js?v=64';
 import { terminalsModel } from './terminals-view.js?v=64';
 import { handoffCardHtml } from './handoff-view.js?v=64';
+import { agentPreview, agentSender, agentTitle } from './claude-agentmsg.js?v=64';
 
 export const MODES = [
   ['default', 'Ask'], ['acceptEdits', 'Accept edits'], ['plan', 'Plan'], ['bypassPermissions', 'Bypass'],
@@ -367,19 +368,49 @@ function stepsHtml(run, log, now) {
   return `<details class="csteps${live ? ' live' : ''}${bad ? ' bad' : ''}" data-key="${esc(key)}"><summary>${svg('chevron_right')}<span>${esc(bits.join(' · '))}</span>${bad ? '<i class="sbad" title="Something failed"></i>' : ''}${live ? `<em><i class="tdot"></i>${esc(shortTool(live.name))}</em>` : ''}</summary><div class="stepsb">${cards.join('')}</div></details>`;
 }
 
+/**
+ * Agent messages the reader opened (by the group's first seq). Module state,
+ * not DOM state: the log is repainted whole on every event. Only an OPEN group
+ * puts its full text in the page, so a chat full of long manager status
+ * messages stays small and cheap to repaint.
+ */
+export const agentOpen = new Set();
+
+/** One muted row for a run of messages from the same agent; the full text only while open. */
+export function agentRowHtml(g) {
+  const key = `a-${g.items[0].seq ?? g.items[0].e.id ?? ''}`;
+  const open = agentOpen.has(key);
+  const n = g.items.length;
+  const first = n === 1 ? agentPreview(g.items[0].e) : '';
+  const body = open ? `<div class="cabody" id="${esc(key)}">${g.items.map((x) => `<p>${esc(x.e.text)}</p>`).join('')}</div>` : '';
+  return `<div class="cagent${open ? ' open' : ''}" data-key="${esc(key)}"><button type="button" class="cahd" data-agent="${esc(key)}" aria-expanded="${open}"${open ? ` aria-controls="${esc(key)}"` : ''}>`
+    + `<span class="caic" aria-hidden="true">↔</span><b>${esc(agentTitle(g.sender, n))}</b>${first ? `<s>${esc(first)}</s>` : ''}${svg('chevron_right')}</button>${body}</div>`;
+}
+
 export function logHtml(events, now = Date.now()) {
   const log = buildLog(events);
   const out = [];
   let run = [];
+  let grp = null;
   const flush = () => { if (run.length) out.push(stepsHtml(run, log, now)); run = []; };
+  const flushGrp = () => { if (grp) out.push(agentRowHtml(grp)); grp = null; };
   for (const ev of log.top) {
-    if (isFolded(ev, log)) { run.push(ev); continue; }
+    if (isFolded(ev, log)) { flushGrp(); run.push(ev); continue; }
+    const sender = agentSender(ev.e);
+    if (sender) {
+      flush();
+      if (grp && grp.sender.key === sender.key) grp.items.push(ev);
+      else { flushGrp(); grp = { sender, items: [ev] }; }
+      continue;
+    }
     const h = itemHtml(ev, log, now);
     if (!h) continue; // invisible items do not break a run
     flush();
+    flushGrp();
     out.push(h);
   }
   flush();
+  flushGrp();
   return out.filter(Boolean).join('');
 }
 

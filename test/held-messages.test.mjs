@@ -236,10 +236,10 @@ test('AGENT: a nudge sent as agent-c6 is labelled as agent-c6, audited under tha
   r.frame({ type: 'ev', id, sid: mgr.id, ts: Date.now(), e: { k: 'text', text: 'Checking the worker now.' } });
   await until(() => r.got.some((f) => f.type === 'ack' && f.ids.includes(id)));
   assert.equal(h.sent.length, 0, 'no reply push for an agent nudge');
-  // The chat shows who it was from.
+  // The chat shows who it was from, as one collapsed agent row (not Devon's bubble).
   const html = logHtml(h.store.events(mgr.id));
-  assert.match(html, /<div class="cuser agent"><div class="cfrom">From agent-c6<\/div>/);
-  assert.equal((html.match(/class="cfrom"/g) || []).length, 1, 'Devon\'s own messages carry no label');
+  assert.match(html, /class="cagent"[^>]*><button[^>]*aria-expanded="false"[^>]*><span class="caic"[^>]*>↔<\/span><b>agent-c6<\/b>/);
+  assert.equal((html.match(/class="cuser/g) || []).length, 1, 'only Devon\'s own message is a bubble');
   r.ws.close();
 });
 
