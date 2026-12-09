@@ -53,9 +53,21 @@ ssh root@192.168.12.151 'bash /opt/casa/scripts/deploy.sh'
 Runners (ct105, workpc, homepc) host Claude sessions. After `runner/` changes
 update them gently, never with force over a live turn:
 `bash /home/agent/casa-work-jobs/casa-api.sh POST /api/v1/claude/runners/<ct105|workpc|homepc>/update '{}'`
-A drain waits for busy turns and never interrupts one. ct105's runner hosts the
+For a busy machine use **pause then update** (the card's "Update when idle"):
+`POST /api/v1/claude/runners/<r>/pause {"update":true,"minutes":10}`: every
+session mid-turn is told to commit and end its turn; nothing is refused; it
+updates the first moment nothing is mid-turn or at the deadline, stopping what
+still runs at a safe point and resuming it after the restart ("runner updated;
+resumed", not counted against the crash cap). `{"on":false}` cancels. The strict
+`/drain {"update":true}` (refuses new sessions/workers, waits with no deadline,
+never interrupts) is still there as "Drain (strict)". ct105's runner hosts the
 manager's own session (idle sessions close; it resumes on the next message).
-Offline/asleep runners update when they return.
+Offline/asleep runners update when they return. Live team limits per project:
+`PATCH /api/v1/claude/runners/<r>/projects/<p>/limits {"maxWorkers":8}` (null
+drops a value; kept in `project-limits.json`, never config.jsonc). A runner's
+dependencies live in `runner/.deps/<lockhash>-<id>/`; `runner/node_modules` is
+a junction/symlink to the current one (`node src/deps.mjs ensure|repair|check`;
+runner README "Dependencies").
 New projects need no restart: the Claude page's Projects → New project, or
 `POST /api/v1/claude/runners/<runner>/projects {"name","path"}` (runner
 README "Adding a project live"). Never hand-edit a runner's config.jsonc for it. Agent API calls carry

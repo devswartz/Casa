@@ -104,21 +104,67 @@ export function drainHtml(r, ask = false, now = Date.now()) {
   return `<p class="mupd run mdrain">${esc(words)}${who}${since} ${act}</p>`;
 }
 
-/** The Runner row: commit, how it compares, Update, and Update when idle (drain1). `ui.drainAsk`: the runner whose drain Cancel is being confirmed. */
+/** A clock time, 24-hour ("14:05"), in this device's time zone. */
+const hhmm = (ms) => new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+
+/**
+ * A runner's pause then update (op pause, runner/src/runner.mjs setPause):
+ * "Pausing: N sessions finishing, update at HH:MM at the latest", and Cancel
+ * with its confirm INLINE in the card (`ask`). A pause whose update was
+ * refused says so. '' when there is none.
+ */
+export function pauseHtml(r, ask = false, now = Date.now()) {
+  const d = r?.online ? r.pause : null;
+  if (!d) return '';
+  if (!d.on) return d.error ? `<p class="mupd merr">Update when idle stopped: the update was refused: ${esc(String(d.error).split('\n')[0].slice(0, 300))}</p>` : '';
+  const n = Number(d.waiting) || 0;
+  const at = Number.isFinite(d.deadline) ? hhmm(d.deadline) : null;
+  const words = `Pausing: ${n ? `${plural(n, 'session')} finishing` : 'no turn is running'}, update at ${at ?? 'the deadline'} at the latest.`;
+  const names = (d.sessions || []).slice(0, 3).map((x) => x.title || String(x.sid).slice(0, 8));
+  const who = names.length ? ` <s>${esc(names.join(', '))}${n > names.length ? ` and ${n - names.length} more` : ''}</s>` : '';
+  const since = d.since ? ` · ${esc(ago(d.since, now).replace(/ ago$/, ''))}` : '';
+  const act = ask
+    ? `<span class="mask">Stop the pause? No update happens; sessions told to stop are told to carry on. <button type="button" class="mupdbtn" data-rpause-stop="${esc(r.id)}">Stop pause</button><button type="button" class="mupdbtn" data-rpause-keep="${esc(r.id)}">Keep pausing</button></span>`
+    : `<button type="button" class="mupdbtn" data-rpause-cancel="${esc(r.id)}">Cancel</button>`;
+  return `<p class="mupd run mdrain">${esc(words)}${who}${since} ${act}</p>`;
+}
+
+/**
+ * The Runner row: commit, how it compares, Update, and Update when idle:
+ * pause then update (pause1), with the strict drain beside it as "Drain
+ * (strict)"; a runner without pause1 gets the drain as Update when idle.
+ * `ui.drainAsk` / `ui.pauseAsk`: the runner whose Cancel is being confirmed.
+ */
 export function runnerCodeHtml(r, ov, now = Date.now(), ui = {}) {
   const c = r.code;
   const busy = r.update && (r.update.state === 'running' || r.update.state === 'restarting');
   const can = r.online && (r.features || []).includes('update1');
-  const draining = !!(r.online && r.drain?.on);
+  const draining = !!(r.online && (r.drain?.on || r.pause?.on));
   const flags = c?.commit ? [c.dirty ? 'modified' : '', c.branch && c.branch !== 'main' ? `on ${c.branch}` : ''].filter(Boolean) : [];
   const btn = can ? `<button type="button" class="mupdbtn" data-rupdate="${esc(r.id)}"${busy ? ' disabled' : ''}>${busy ? 'Updating…' : 'Update'}</button>` : '';
   // A machine that is never idle all at once: refuse new work, let turns finish, update at the first idle moment.
-  const idle = can && !busy && !draining && (r.features || []).includes('drain1') ? `<button type="button" class="mupdbtn" data-rdrain="${esc(r.id)}">Update when idle</button>` : '';
+  const f = r.features || [];
+  const quiet = can && !busy && !draining;
+  const idle = !quiet ? ''
+    : f.includes('pause1')
+      ? `<button type="button" class="mupdbtn" data-rpause="${esc(r.id)}">Update when idle</button>${f.includes('drain1') ? `<button type="button" class="mupdbtn" data-rdrain="${esc(r.id)}">Drain (strict)</button>` : ''}`
+      : f.includes('drain1') ? `<button type="button" class="mupdbtn" data-rdrain="${esc(r.id)}">Update when idle</button>` : '';
   const hand = r.online && !can ? '<p>This runner predates remote update; update it once by hand (runner/windows/BOOTSTRAP.md on Windows).</p>' : '';
-  return `<dt>Runner</dt><dd class="mcode">${c?.commit ? `${code(c.commit)} · ` : ''}${codeWords(r, ov)}${flags.length ? ` <s>${esc(flags.join(' · '))}</s>` : ''}${btn}${idle}${drainHtml(r, ui.drainAsk === r.id, now)}${updateStateHtml(r.update, now)}${hand}</dd>`;
+  return `<dt>Runner</dt><dd class="mcode">${c?.commit ? `${code(c.commit)} · ` : ''}${codeWords(r, ov)}${flags.length ? ` <s>${esc(flags.join(' · '))}</s>` : ''}${btn}${idle}${drainHtml(r, ui.drainAsk === r.id, now)}${pauseHtml(r, ui.pauseAsk === r.id, now)}${updateStateHtml(r.update, now)}${hand}</dd>`;
 }
 
-/** The "Update when idle" confirm (a sheet, not window.confirm). */
+/** The "Update when idle" confirm for pause then update (a sheet, not window.confirm). */
+export function pauseConfirm(r, ov, live = liveOn(r, ov), minutes = 10) {
+  const name = machineName(r, ov);
+  const mid = live.filter((l) => MID_TURN.has(l.status)).length;
+  const body = `Every session mid-turn on ${name} is asked to commit its work, note where it is and end its turn at a safe point. Nothing is refused meanwhile: new sessions, workers and messages still go in. `
+    + `The runner updates to origin/main the first moment no session is mid-turn, or in ${minutes} min at the latest: anything still running then is stopped at a safe point and resumed automatically after the restart. `
+    + `${mid ? `${mid === 1 ? 'One session is' : `${mid} sessions are`} mid-turn now. ` : 'Nothing is mid-turn now, so it updates straight away. '}`
+    + 'Cancel any time from this card.';
+  return { title: `Update ${name} when idle?`, body, yes: 'Update when idle', minutes };
+}
+
+/** The strict "Drain" confirm (a sheet, not window.confirm). With pause1 it is "Drain (strict)"; without, it is Update when idle. */
 export function drainConfirm(r, ov, live = liveOn(r, ov)) {
   const name = machineName(r, ov);
   const mid = live.filter((l) => MID_TURN.has(l.status)).length;
@@ -126,7 +172,8 @@ export function drainConfirm(r, ov, live = liveOn(r, ov)) {
     + `The first moment no session is mid-turn, its runner updates to origin/main (idle sessions are closed; resume them afterwards) and restarts. `
     + `${mid ? `${mid === 1 ? 'One session is' : `${mid} sessions are`} mid-turn now. ` : 'Nothing is mid-turn now, so it updates straight away. '}`
     + 'Cancel any time from this card; a restart of the runner also ends it.';
-  return { title: `Update ${name} when idle?`, body, yes: 'Update when idle' };
+  const strict = (r.features || []).includes('pause1');
+  return { title: strict ? `Drain ${name}, then update?` : `Update ${name} when idle?`, body, yes: strict ? 'Drain (strict)' : 'Update when idle' };
 }
 
 /** The one-line meaning of a machine's worker routing. */

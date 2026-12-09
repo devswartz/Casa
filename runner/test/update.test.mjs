@@ -837,3 +837,263 @@ test('drain: cancel stops a pending update; drain on during an update is refused
   await assert.rejects(plain.handle('drain', { on: true, update: true }), /cannot update itself/);
   for (const s of r.sessions.values()) s.close();
 });
+
+// ------------------------------------------------------- op pause (pause1) ---
+const SID4 = '88888888-8888-4888-8888-888888888888';
+const queued = (r, sid) => (r.live(sid)?.queue ?? []).map((m) => (typeof m.message.content === 'string' ? m.message.content : m.message.content.map((b) => b.text ?? '').join('')));
+const textsTo = (sdk, sid) => sdk.calls.prompts.filter((p) => p.session_id === sid).map((p) => (typeof p.message.content === 'string' ? p.message.content : p.message.content.map((b) => b.text ?? '').join('')));
+
+/** A turn that starts a tool call and holds it until released (or the session is interrupted). */
+function toolTurn() {
+  const t = { release: null, started: 0, texts: [] };
+  t.script = async function* (msg) {
+    const text = typeof msg.message.content === 'string' ? msg.message.content : msg.message.content.map((b) => b.text ?? '').join('');
+    t.texts.push(text);
+    if (text === 'say hi' || text.startsWith('[runner update]')) {
+      yield { type: 'assistant', parent_tool_use_id: null, message: { content: [{ type: 'text', text: 'ok' }] } };
+      yield { type: 'result', subtype: 'success', num_turns: 1 };
+      return;
+    }
+    t.started += 1;
+    const id = `tu-${t.started}`;
+    yield { type: 'assistant', parent_tool_use_id: null, message: { content: [{ type: 'tool_use', id, name: 'Bash', input: { command: 'make' } }] } };
+    await new Promise((r) => { t.release = r; });
+    yield { type: 'user', parent_tool_use_id: null, message: { content: [{ type: 'tool_result', tool_use_id: id, content: 'done' }] } };
+    yield { type: 'assistant', parent_tool_use_id: null, message: { content: [{ type: 'text', text: `Reply to: ${text}` }] } };
+    yield { type: 'result', subtype: 'success', num_turns: 1 };
+  };
+  return t;
+}
+
+test('pause1: advertised; every mid-turn session gets the notice as a queued message; nothing refused (a new session starts and is told it is young); hello and frames carry the deadline', async () => {
+  const fr = fakeRun();
+  const turn = slowTurn();
+  const { r, req, link, sdk } = await makeRunner(fr, { sdk: fakeSdk({ script: turn.script }), drainPollMs: 10 });
+  link.emit('ready', { type: 'welcome', features: ['pause1'] });
+  assert.ok(r.hello().features.includes('pause1'));
+  assert.equal(r.hello().pause, null);
+  assert.equal((await req('start', { sid: SID2, project: 'proj', mode: 'default', content: 'long job' })).ok, true);
+  await until(() => turn.started === 1);
+  const on = await req('pause', { on: true, update: true, minutes: 10, by: 'devon' });
+  assert.equal(on.ok, true, on.error);
+  const v = on.data.pause;
+  assert.equal(v.on, true);
+  assert.equal(v.minutes, 10);
+  assert.equal(v.deadline - v.since, 10 * 60_000);
+  assert.equal(v.waiting, 1);
+  assert.equal(v.by, 'devon');
+  // The notice: on its stream and queued into the session (not an interrupt).
+  await until(() => queued(r, SID2).some((t) => t.startsWith('[runner update] The runner updates in ~10 min. Commit and push your work-in-progress')));
+  assert.ok(link.durable.some((f) => f.sid === SID2 && f.e?.k === 'user' && f.e.by === 'runner' && /end your turn when you reach a safe point/.test(f.e.text)));
+  assert.equal(sdk.calls.interrupts, 0);
+  // Nothing refused: a NEW session starts, and is told it is young.
+  const st = await req('start', { sid: SID3, project: 'proj', mode: 'default', content: 'another job' });
+  assert.equal(st.ok, true, st.error);
+  await until(() => queued(r, SID3).some((t) => /Start your task as usual and commit as you go/.test(t)));
+  await until(() => link.sent.some((f) => f.type === 'pause' && f.pause?.waiting === 2));
+  assert.equal(r.hello().pause.waiting, 2);
+  assert.equal(r.updating, null);
+  const off = await req('pause', { on: false });
+  assert.equal(off.data.cancelled, true);
+  assert.equal(r.pauseState, null);
+  turn.release(); turn.release();
+  for (const s of r.sessions.values()) s.close();
+});
+
+test('pause update early: the FIRST moment no session is mid-turn the update runs (well before the deadline); exits 42', async () => {
+  const fr = fakeRun();
+  const turn = slowTurn();
+  const { r, req, exits, frames } = await makeRunner(fr, { sdk: fakeSdk({ script: turn.script }), drainPollMs: 10 });
+  assert.equal((await req('start', { sid: SID2, project: 'proj', mode: 'default', content: 'job' })).ok, true);
+  await until(() => turn.started === 1);
+  assert.equal((await req('pause', { on: true, update: true, by: 'devon' })).ok, true);
+  await new Promise((res) => setTimeout(res, 40));
+  assert.equal(r.updating, null, 'not while a turn runs');
+  turn.release();
+  // The notice queued behind the turn runs as its own short turn; then nothing is mid-turn.
+  await until(() => turn.started === 2);
+  turn.release();
+  await until(() => exits.length);
+  assert.equal(exits[0], EXIT_UPDATED);
+  assert.match(frames()[0].text, /^Pause: no session was mid-turn after \d+ min; updating now \(asked by devon\)/);
+  assert.equal(r.pauseState, null);
+});
+
+test('pause when already idle: the update starts in the same request; nobody is messaged', async () => {
+  const fr = fakeRun();
+  const { r, req, exits, sdk } = await makeRunner(fr);
+  assert.equal((await req('start', { sid: SID2, project: 'proj', mode: 'default', content: 'say hi' })).ok, true);
+  await until(() => r.live(SID2)?.status === 'idle');
+  const on = await req('pause', { on: true, update: true });
+  assert.equal(on.ok, true, on.error);
+  assert.equal(on.data.pause, null);
+  assert.equal(on.data.update.started, true);
+  assert.ok(!textsTo(sdk, SID2).some((t) => t.startsWith('[runner update]')));
+  await until(() => exits.length);
+});
+
+test('pause deadline: a session still mid-turn is stopped at a safe point (its tool call gets the grace, then the SDK interrupt), the update proceeds, and the next process resumes it told why', async () => {
+  const fr = fakeRun();
+  const turn = toolTurn();
+  const dir = mkdtempSync(join(tmpdir(), 'casa-pause-'));
+  const cfg = { ...config, resumeStateFile: join(dir, 'resume-state.json') };
+  const { r, req, link, exits, frames, sdk } = await makeRunner(fr, { sdk: fakeSdk({ script: turn.script }), drainPollMs: 10, pauseMinuteMs: 60, pauseGraceMs: 80, config: cfg });
+  assert.equal(r.pausedPath, join(dir, 'resume-state-paused.json'));
+  assert.equal((await req('start', { sid: SID2, project: 'proj', mode: 'default', content: 'long build' })).ok, true);
+  await until(() => turn.started === 1 && r.live(SID2)?.tools.size === 1);
+  const t0 = Date.now();
+  assert.equal((await req('pause', { on: true, update: true, minutes: 1, by: 'devon' })).ok, true);
+  await until(() => exits.length, 4000);
+  assert.ok(Date.now() - t0 >= 60 + 80 - 15, 'the deadline, then the tool call\'s grace');
+  assert.equal(sdk.calls.interrupts >= 1, true, 'stopped through the SDK interrupt');
+  assert.ok(link.durable.some((f) => f.sid === SID2 && f.e?.k === 'note' && /Stopped for the runner update \(paused for runner update\)/.test(f.e.text)));
+  assert.match(frames()[0].text, /^Pause: the 1-min deadline passed with 1 session mid-turn; stopping it at a safe point and updating now \(asked by devon\)/);
+  const saved = JSON.parse(readFileSync(r.pausedPath, 'utf8'));
+  assert.deepEqual(saved.entries.map((e) => [e.sid, e.kind, e.cwd]), [[SID2, 'session', proj]]);
+  turn.release();
+
+  // The next process resumes it once, in its own session, saying why.
+  const sdk2 = fakeSdk();
+  const link2 = fakeLink();
+  const r2 = new Runner({ config: cfg, sdk: sdk2, z: fakeZ, link: link2, readToken: () => TOKEN, parentEnv: { PATH: '/bin', HOME: root }, log: () => {} });
+  assert.equal(r2.pausedPath, r.pausedPath);
+  await r2.resumeLostWorkers();
+  assert.deepEqual(r2.pausedResumed, [{ sid: SID2, resumed: true }]);
+  const q = sdk2.calls.queries.find((x) => x.options.resume === SID2);
+  assert.ok(q, 'resumed from its transcript');
+  await until(() => textsTo(sdk2, SID2).some((t) => /^\[runner update\] The casa runner on this machine updated .*your turn was stopped at a safe point for it \(paused for runner update\)/.test(t)));
+  assert.ok(!existsSync(r.pausedPath), 'resumed once: the record is gone');
+  for (const s of r2.sessions.values()) s.close();
+  const r3 = new Runner({ config: cfg, sdk: fakeSdk(), z: fakeZ, link: fakeLink(), readToken: () => TOKEN, parentEnv: { PATH: '/bin', HOME: root }, log: () => {} });
+  await r3.resumeLostWorkers();
+  assert.deepEqual(r3.pausedResumed, []);
+});
+
+test('pause cancel: no update; a session told to stop is told to carry on', async () => {
+  const fr = fakeRun();
+  const turn = slowTurn();
+  const { r, req, exits, sdk, link } = await makeRunner(fr, { sdk: fakeSdk({ script: turn.script }), drainPollMs: 10, pauseMinuteMs: 50 });
+  link.emit('ready', { type: 'welcome', features: ['pause1'] });
+  assert.equal((await req('start', { sid: SID2, project: 'proj', mode: 'default', content: 'job' })).ok, true);
+  await until(() => turn.started === 1);
+  assert.equal((await req('pause', { on: true, update: true, minutes: 2 })).ok, true);
+  const off = await req('pause', { on: false });
+  assert.deepEqual(off.data, { cancelled: true, pause: null });
+  assert.ok(link.sent.some((f) => f.type === 'pause' && f.pause === null));
+  await until(() => queued(r, SID2).some((t) => /^\[runner update\] The runner update was cancelled\. Carry on/.test(t)));
+  // Past the old deadline: nothing happens.
+  await new Promise((res) => setTimeout(res, 150));
+  assert.equal(r.updating, null);
+  assert.equal(exits.length, 0);
+  assert.equal(sdk.calls.interrupts, 0);
+  assert.ok(!fr.st.calls.some((c) => /fetch/.test(c)));
+  assert.deepEqual((await req('pause', { on: false })).data, { cancelled: false, pause: null });
+  turn.release(); turn.release(); turn.release();
+  for (const s of r.sessions.values()) s.close();
+});
+
+test('pause refusals: dirty checkout (nothing changes), not on main, a drain on (and pause blocks drain), bad minutes, update:false, no updater', async () => {
+  const dirty = ['runner/src/x.mjs'];
+  const fr = fakeRun({ dirty });
+  const { r, req } = await makeRunner(fr);
+  assert.equal((await req('start', { sid: SID2, project: 'proj', mode: 'default', content: 'say hi' })).ok, true);
+  await until(() => r.live(SID2)?.status === 'idle');
+  assert.match((await req('pause', { on: true, update: true })).error, /^pause not started: the update would be refused: .*x\.mjs/);
+  assert.equal(r.pauseState, null);
+  assert.ok(r.live(SID2), 'nothing was closed');
+  dirty.length = 0;
+  const fr2 = fakeRun({ branch: 'casa/x' });
+  const b = await makeRunner(fr2);
+  assert.match((await b.req('pause', { on: true })).error, /^pause not started: the update would be refused: .*main/);
+  assert.equal((await req('drain', { on: true })).ok, true);
+  assert.match((await req('pause', { on: true })).error, /a drain is on/);
+  assert.equal((await req('drain', { on: false })).ok, true);
+  assert.match((await req('pause', { on: true, minutes: 0 })).error, /minutes must be between 1 and 120/);
+  assert.match((await req('pause', { on: true, minutes: 500 })).error, /minutes must be between 1 and 120/);
+  assert.match((await req('pause', { on: true, update: false })).error, /only for an update/);
+  const turn = slowTurn();
+  const c = await makeRunner(fakeRun(), { sdk: fakeSdk({ script: turn.script }) });
+  assert.equal((await c.req('start', { sid: SID4, project: 'proj', mode: 'default', content: 'job' })).ok, true);
+  await until(() => turn.started === 1);
+  assert.equal((await c.req('pause', { on: true })).ok, true);
+  assert.match((await c.req('drain', { on: true })).error, /a pause for an update is on/);
+  assert.equal((await c.req('pause', { on: true })).data.already, true);
+  assert.equal((await c.req('pause', { on: false })).data.cancelled, true);
+  turn.release(); turn.release();
+  const plain = new Runner({ config, sdk: fakeSdk(), z: fakeZ, link: fakeLink(), readToken: () => TOKEN, parentEnv: { PATH: '/bin', HOME: root }, log: () => {} });
+  assert.ok(!plain.hello().features.includes('pause1'));
+  await assert.rejects(plain.handle('pause', { on: true }), /cannot update itself/);
+  for (const x of [...r.sessions.values(), ...c.r.sessions.values()]) x.close();
+});
+
+test('pause: the update refused at the idle moment turns the pause off and says so', async () => {
+  const dirty = [];
+  const fr = fakeRun({ dirty });
+  const turn = slowTurn();
+  const { r, req, link, exits, frames } = await makeRunner(fr, { sdk: fakeSdk({ script: turn.script }), drainPollMs: 10 });
+  link.emit('ready', { type: 'welcome', features: ['pause1'] });
+  assert.equal((await req('start', { sid: SID2, project: 'proj', mode: 'default', content: 'job' })).ok, true);
+  await until(() => turn.started === 1);
+  assert.equal((await req('pause', { on: true })).ok, true);
+  dirty.push('runner/src/y.mjs');
+  turn.release();
+  await until(() => turn.started === 2);
+  turn.release();
+  await until(() => frames().some((f) => f.state === 'failed'));
+  assert.match(frames().find((f) => f.state === 'failed').text, /^Pause ended: the update was refused: .*y\.mjs/);
+  assert.equal(r.pauseState, null);
+  assert.equal(r.updating, null);
+  assert.equal(r.hello().pause.on, false);
+  assert.match(r.hello().pause.error, /y\.mjs/);
+  assert.equal(exits.length, 0);
+  for (const s of r.sessions.values()) s.close();
+});
+
+test('pause deadline with a team: a worker mid-tool is stopped at a safe point, marked, and after the restart resumed as "runner updated; resumed" with its manager told', async () => {
+  const { makeRepo } = await import('./git-repo.mjs');
+  const { base, repo } = makeRepo();
+  const wt = join(base, 'wt-w1');
+  git(repo, 'worktree', 'add', '-q', '-b', 'casa/w1', wt);
+  const statePath = join(base, 'team-state.json');
+  const M = 'aaaaaaaa-1111-4111-8111-111111111111';
+  const W = 'bbbbbbbb-2222-4222-8222-222222222222';
+  writeFileSync(statePath, JSON.stringify({ v: 1, nodes: [
+    { sid: M, parent: null, root: M, depth: 0, role: 'manager', project: 'p', state: 'working', scope: [''], cwd: repo, repo: { top: repo } },
+    { sid: W, parent: M, root: M, depth: 1, role: 'worker', title: 'build it', project: 'p', scope: [''], cwd: wt, worktree: wt, branch: 'casa/w1',
+      budget: { minutes: 90, units: 4_000_000 }, usage: { units: 0 }, started: Date.now(), state: 'working', account: 'personal',
+      restartResumes: [Date.now() - 1000, Date.now() - 2000, Date.now() - 3000] },
+  ] }));
+  const tcfg = parseConfig(JSON.stringify({
+    runner: 'testrun', account: 'personal', machine: 'TEST', casa: 'wss://x.invalid/', secretFile: '/dev/null', tokenFile: '/dev/null',
+    configDir: join(base, 'cfg'), projects: [{ name: 'p', path: repo }], worktreeRoot: join(base, 'worktrees'), teamStateFile: statePath,
+  }));
+  const fr = fakeRun();
+  const turn = toolTurn();
+  const { r, req, exits } = await makeRunner(fr, { sdk: fakeSdk({ script: turn.script }), config: tcfg, drainPollMs: 10, pauseMinuteMs: 40, pauseGraceMs: 40, wakeDebounceMs: 1 });
+  // The seed file reads as a restart to this first process: the worker is running again here.
+  Object.assign(r.team.get(W), { state: 'working', detail: null });
+  delete r.team.get(W).restartLost;
+  r.launch(r.team.get(W), [{ type: 'text', text: 'long build' }], true);
+  await until(() => r.live(W)?.tools.size === 1);
+  assert.equal((await req('pause', { on: true, update: true, minutes: 1 })).ok, true);
+  // The worker was told, as a queued message.
+  await until(() => queued(r, W).some((t) => t.startsWith('[runner update] The runner updates in ~')));
+  await until(() => exits.length, 4000);
+  const saved = JSON.parse(readFileSync(statePath, 'utf8')).nodes.find((n) => n.sid === W);
+  assert.equal(saved.state, 'working');
+  assert.equal(saved.updateRestart.reason, 'paused for runner update');
+  turn.release();
+
+  const sdk2 = fakeSdk();
+  const r2 = new Runner({ config: tcfg, sdk: sdk2, z: fakeZ, link: fakeLink(), readToken: () => TOKEN, log: () => {}, parentEnv: { PATH: process.env.PATH, HOME: tmpdir() }, wakeDebounceMs: 1 });
+  assert.match(r2.team.get(W).detail, /the runner updated while this was running \(paused for runner update\)/);
+  // Three crash restarts today already: an update does not count against that cap.
+  assert.deepEqual(await r2.resumeLostWorkers(), [{ sid: W, resumed: true }]);
+  const wq = sdk2.calls.queries.find((q) => q.options.resume === W);
+  assert.ok(wq);
+  assert.equal(wq.options.cwd, wt);
+  await until(() => sdk2.calls.prompts.some((p) => p.session_id === W && /^\[runner update\] The casa runner on this machine updated/.test(p.message.content[0].text)));
+  await until(() => sdk2.calls.prompts.some((p) => p.session_id === M && /^\[team\] Updates from your workers:\n- bbbbbbbb \(build it\) runner updated; resumed \(paused for runner update\)/.test(p.message.content[0].text)));
+  for (const x of r2.sessions.values()) x.close('closed');
+  r.team.stopAll(); r2.team.stopAll();
+});

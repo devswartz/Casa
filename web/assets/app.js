@@ -29,7 +29,7 @@ import {
 import { archiveConfirm, archivedHtml, deleteConfirm, handoffDocHtml, handoffSheetHtml, handoffTarget, movedHtml } from './handoff-view.js?v=64';
 import { needsCount, tabBadgeHtml, wireNeeds } from './needs-view.js?v=64';
 import { defaultsHtml, teamPageHtml, teamStripHtml, workerHeadHtml } from './team-view.js?v=64';
-import { drainConfirm, machinesSectionHtml, updateConfirm } from './machines-view.js?v=64';
+import { drainConfirm, machinesSectionHtml, pauseConfirm, updateConfirm } from './machines-view.js?v=64';
 import { followDom } from './claude-scroll.js?v=64';
 import { connLine, liveSocket } from './claude-live.js?v=64';
 import { DraftStore, draftKey, guardComposerFocus, patchComposer, restoreText } from './composer.js?v=64';
@@ -2610,6 +2610,9 @@ function claudeWire(el) {
     // Update when idle (op drain) and its inline Cancel confirm.
     const rd = t.closest('[data-rdrain],[data-rdrain-cancel],[data-rdrain-stop],[data-rdrain-keep]');
     if (rd) { if (!rd.disabled) runnerDrainClick(rd); return; }
+    // Update when idle, the gentle way (op pause) and its inline Cancel confirm.
+    const rp = t.closest('[data-rpause],[data-rpause-cancel],[data-rpause-stop],[data-rpause-keep]');
+    if (rp) { if (!rp.disabled) runnerPauseClick(rp); return; }
     if (t.closest('[data-proj-edit]')) { CL.ui.edit = !CL.ui.edit; claudeRepaintLists(); return; }
     if (t.closest('[data-proj-older]')) { CL.ui.older = !CL.ui.older; claudeRepaintLists(); return; }
     const bo = t.closest('[data-browse-open],[data-browse-go],[data-browse-pick],[data-browse-close],[data-browse-mk],[data-browse-mk-create],[data-browse-mk-cancel]');
@@ -2944,13 +2947,13 @@ async function usageLoad() {
   if (!el) return;
   if (!CL.usage) el.innerHTML = usageHtml(null);
   try { CL.usage = await apiJson(`/api/v1/claude/usage?days=${CL.usageDays}`); } catch (err) { CL.usage = { error: err.message }; }
-  if ($('cl-usage')) $('cl-usage').innerHTML = `${usageHtml(CL.usage)}<div id="cl-machines">${CL.usage?.error ? '' : machinesSectionHtml(CL.ov, CL.ext, Date.now(), { drainAsk: CL.drainAsk })}</div>`;
+  if ($('cl-usage')) $('cl-usage').innerHTML = `${usageHtml(CL.usage)}<div id="cl-machines">${CL.usage?.error ? '' : machinesSectionHtml(CL.ov, CL.ext, Date.now(), { drainAsk: CL.drainAsk, pauseAsk: CL.pauseAsk })}</div>`;
 }
 
 /** The Usage page's Machines section follows the overview (a machine going offline, Auto/Personal/Work). */
 function usagePaintMachines() {
   const m = $('cl-machines');
-  if (m && CL.ov) m.innerHTML = machinesSectionHtml(CL.ov, CL.ext, Date.now(), { drainAsk: CL.drainAsk });
+  if (m && CL.ov) m.innerHTML = machinesSectionHtml(CL.ov, CL.ext, Date.now(), { drainAsk: CL.drainAsk, pauseAsk: CL.pauseAsk });
 }
 
 /*
@@ -2982,6 +2985,39 @@ function runnerDrainClick(el) {
   if (d.rdrainCancel) { CL.drainAsk = d.rdrainCancel; usagePaintMachines(); return; }
   if (d.rdrainKeep) { CL.drainAsk = null; usagePaintMachines(); return; }
   if (d.rdrainStop) { el.disabled = true; runnerDrainGo(d.rdrainStop, false); }
+}
+
+/*
+ * Update when idle, pause then update (machines-view.js pauseHtml, runner op
+ * pause): a sheet to start it; Cancel asks again INLINE on the card
+ * (CL.pauseAsk). The state follows the overview (`runners[].pause`).
+ */
+function runnerPauseClick(el) {
+  const d = el.dataset;
+  if (d.rpause) {
+    const r = (CL.ov?.runners || []).find((x) => x.id === d.rpause);
+    if (!r) return;
+    const c = pauseConfirm(r, CL.ov);
+    confirmSheet({ title: c.title, body: c.body, yes: c.yes, onYes: () => runnerPauseGo(d.rpause, true, c.minutes) });
+    return;
+  }
+  if (d.rpauseCancel) { CL.pauseAsk = d.rpauseCancel; usagePaintMachines(); return; }
+  if (d.rpauseKeep) { CL.pauseAsk = null; usagePaintMachines(); return; }
+  if (d.rpauseStop) { el.disabled = true; runnerPauseGo(d.rpauseStop, false); }
+}
+
+async function runnerPauseGo(id, on, minutes = 10) {
+  try {
+    const r = await api(`/api/v1/claude/runners/${encodeURIComponent(id)}/pause`, { method: 'POST', body: JSON.stringify(on ? { on: true, update: true, minutes } : { on: false }) });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) banner(`${on ? 'Update when idle not started' : 'Pause not stopped'}: ${d.detail || d.error || r.status}`);
+    else {
+      const x = (CL.ov?.runners || []).find((y) => y.id === id);
+      if (x) { x.pause = d.pause ?? null; if ('drain' in d) x.drain = d.drain ?? null; if (d.update) x.update = d.update; }
+    }
+  } catch (err) { banner(`${on ? 'Update when idle not started' : 'Pause not stopped'}: ${err?.message || 'network error'}`); }
+  CL.pauseAsk = null;
+  usagePaintMachines();
 }
 
 async function runnerDrainGo(id, on) {

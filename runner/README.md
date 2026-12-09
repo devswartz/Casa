@@ -358,7 +358,87 @@ It lists the claude.exe processes running from `runner\`, then runs
 It ends by checking every dependency imports and exits 1 naming what is still
 missing. It stops nothing. On Linux the same is `node src/deps.mjs repair`.
 
-## Update when idle: drain, then update (feature `drain1`)
+## Update when idle: pause, then update (feature `pause1`)
+
+The default **Update when idle** on casa's Machines card. A drain refuses all
+new work and can wait for hours on a busy team; a pause refuses nothing and is
+bounded:
+
+`POST /api/v1/claude/runners/:runner/pause {on?: true|false, update?: true, minutes?: 10}`
+(admin, audited; agents add `"from": "agent", "as": "<name>"`; `minutes` 1-120,
+default 10; `update: false` is 400 `bad_update`) sends op
+`pause {on, update: true, minutes, by}`. A runner without `pause1` gets the
+drain instead (the reply says `fallback: "drain"`).
+
+- **Refused at once** (nothing changes) when the update would be: a dirty
+  checkout or one not on `main` ("pause not started: the update would be
+  refused: …"), or a drain is on (and a drain is refused while a pause is on).
+  A second pause while one runs answers `{already: true}` with the first.
+- **Notice.** Every session mid-turn (phone sessions, top managers,
+  sub-managers, workers) gets a queued message on its stream (`k: 'user', by:
+  'runner'`): "[runner update] The runner updates in ~N min. Commit and push
+  your work-in-progress, write down your state, and end your turn when you
+  reach a safe point. You will be resumed automatically afterwards." It is an
+  ordinary pushed message: the model reads it at its next tool result; nothing
+  is interrupted. A session that starts a turn during the pause is told once
+  too; one that did not exist when the pause began (a new worker, a new chat)
+  is **young** and told instead to start its task and commit as it goes. An
+  idle session is not messaged (that would start a turn).
+- **Nothing refused.** `start`, `start_worker`, sends, resumes and team nudges
+  all go on. A worker's turn end is **held** (`Team` `updateHold`): it is not
+  nudged for a missing report, not failed for an interrupted turn, and not
+  marked done when its session closes; it stays `working` with detail
+  "paused for runner update". A worker that reports is finished as usual.
+- **The update** runs at the FIRST moment no session is mid-turn (the drain's
+  predicate and its synchronous check-then-`self_update {force}`, on every
+  status event plus a 2 s poll), or at the **deadline**. Its first `update`
+  frame says why: "Pause: no session was mid-turn after N min; updating now"
+  or "Pause: the 10-min deadline passed with N sessions mid-turn; stopping
+  them at a safe point and updating now". At the deadline, once the update's
+  check has passed, each session still mid-turn is **stopped at a safe
+  point**: its running tool call may finish (the session tracks tool_use ids
+  until their tool_result) for up to 30 s, then the turn is ended with the
+  SDK's `interrupt()`; a note on its stream says so. What it had queued is
+  kept. The update's own drain then closes it, and the update proceeds as
+  usual (frames, rollback, exit 42).
+- **After the restart.** Just before exit 42 every active worker is marked
+  `updateRestart {at, reason}` (any `self_update` that restarts does this; a
+  pause's reason is "paused for runner update"). `Team.resumeLost` resumes it
+  with a `[runner update]` message, and its manager's `[team]` line reads
+  "runner updated; resumed (paused for runner update)". These resumes do
+  **not** count toward the 3-per-24 h crash cap; they have their own
+  allowance (`UPDATE_RESUME_CAP`, 8 per 24 h). A top manager or phone session
+  stopped at the deadline is recorded in `team-state-paused.json` (beside the
+  team state) and resumed once by the next process (`resumePaused`), told why,
+  with the same checks as an auto-resume. Managers that simply went idle are
+  closed and resume on their next message, as with any update.
+- **No restart after all** (cancelled, the update refused at the idle moment,
+  already up to date, failed and rolled back): whoever was told, held or
+  stopped is told to carry on ("[runner update] The runner update was
+  cancelled. Carry on …"). A refusal also turns the pause off with
+  `{on: false, error}` in the hello's `pause` and a `pause` frame, and an
+  `update` frame with `state: failed` ("Pause ended: the update was refused: …").
+- **`on: false`** cancels. **Nothing is persisted** but the deadline stop
+  record: the pause lives in the runner's memory. The kill guard and team
+  limits are unaffected.
+
+The hello's `pause` is `{on, update, since, deadline, minutes, by, waiting,
+sessions, told}` (`waiting`: sessions still mid-turn, listed up to 20) or
+null; `pause` frames carry the same whenever the mid-turn set changes. casa's
+Machines card shows "Pausing: N sessions finishing, update at HH:MM at the
+latest" with **Cancel** (confirmed inline), and offers **Update when idle**
+(pause) and **Drain (strict)** beside Update.
+
+```
+bash /home/agent/casa-work-jobs/casa-api.sh POST /api/v1/claude/runners/workpc/pause \
+  '{"update":true,"minutes":10,"from":"agent","as":"casa-manager"}'
+bash /home/agent/casa-work-jobs/casa-api.sh POST /api/v1/claude/runners/workpc/pause '{"on":false}'
+```
+
+## Drain (strict), then update (feature `drain1`)
+
+Still available as **Drain (strict)** on the card (and the Update when idle of
+a runner without `pause1`).
 
 A plain update refuses (or, with Update anyway, holds every message) while
 any session is mid-turn. A busy team (workpc's Notivelo team) is almost never
@@ -679,7 +759,9 @@ git in `src/worktree.mjs`).
   telling it to continue its task (its remaining time budget re-armed), or
   left `lost` with the reason when that is not safe: its manager gone or
   archived, its working directory missing, its worktree not on its branch, its
-  budget used up, already resumed 3 times after restarts in 24 h, the runner's
+  budget used up, already resumed 3 times after restarts in 24 h (a restart
+  the runner made for an update counts separately: 8 in 24 h; see "pause,
+  then update"), the runner's
   preflight fault, its account at its limit (or waiting on the usage-limit
   auto-resume). Its direct manager hears about every one in a `[team]`
   update, resumed or not, with the reason.

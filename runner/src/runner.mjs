@@ -16,7 +16,7 @@ import { normalizeStored } from './normalize.mjs';
 import { withinProjects } from './config.mjs';
 import { addProject, applyLimits, checkLimits, checkProject, loadLimits, saveLimits } from './projects.mjs';
 import { listDirs, makeDir } from './browse.mjs';
-import { MANAGER_MODE, Team, TEAM_DEFAULTS, textOfContent } from './team.mjs';
+import { ACTIVE, MANAGER_MODE, PAUSE_DETAIL, Team, TEAM_DEFAULTS, textOfContent } from './team.mjs';
 import { Worktrees } from './worktree.mjs';
 import { digest, gitState, saveDoc } from './handoff.mjs';
 import { AccountBook } from './accounts.mjs';
@@ -83,11 +83,20 @@ import { saveToLibrary, libraryList, libraryGet, libraryDelete, libraryShare, li
  * `drain` frames (to a casa that welcomed `drain1`) carry the state. Held in
  * memory only: a restart clears it.
  *
+ * `pause1` (only with an updater): op `pause {on, update, minutes?, by}`, the
+ * gentler "Update when idle". Every session mid-turn is told (a queued
+ * message, never an interrupt) to commit, note its state and end its turn;
+ * nothing is refused. The update runs at the FIRST moment no session is
+ * mid-turn, or at the deadline, when the ones still mid-turn are stopped at a
+ * safe point (the running tool call may finish, up to PAUSE_GRACE_MS) and
+ * resumed after the restart. The hello's `pause` and `pause` frames (to a
+ * casa that welcomed `pause1`) carry the state. Held in memory only.
+ *
  * `limits1` (only with a live limits file, config `projectLimitsFile`): op
  * `project_limits {name, limits}` sets a project's team limits live
  * (src/projects.mjs); the hello's `project_limits` lists every project's.
  */
-export const RUNNER_FEATURES = Object.freeze(['team1', 'handoff1', 'accounts1', 'retire1', 'update1', 'wake1', 'probe1', 'projects1', 'browse1', 'resume1', 'mkdir1', 'comfy1', 'harness1', 'drain1', 'limits1']);
+export const RUNNER_FEATURES = Object.freeze(['team1', 'handoff1', 'accounts1', 'retire1', 'update1', 'wake1', 'probe1', 'projects1', 'browse1', 'resume1', 'mkdir1', 'comfy1', 'harness1', 'drain1', 'limits1', 'pause1']);
 
 /** A team node in one of these is finished or put away: an auto-resume never wakes it. */
 /** main.mjs waits this long after start-up before resuming the workers the last process lost. */
@@ -145,6 +154,33 @@ export class DrainingError extends Error { constructor() { super(DRAINING_ERROR)
 /** While draining with update, how often the runner re-checks for the idle moment besides every status change. */
 export const DRAIN_POLL_MS = 2_000;
 
+/** Op pause (pause1): the default and the bounds of the wait before the update goes in anyway, in minutes. */
+export const PAUSE_DEFAULT_MIN = 10;
+export const PAUSE_MAX_MIN = 120;
+/** At the deadline, how long a session's running tool call may take to finish before its turn is stopped. */
+export const PAUSE_GRACE_MS = 30_000;
+/** Why a session or worker was stopped at a pause's deadline (team.mjs PAUSE_DETAIL). */
+export const PAUSE_REASON = PAUSE_DETAIL;
+/** What every session mid-turn reads when a pause starts (and any that starts a turn during it). */
+export function pauseNotice(mins) {
+  return `[runner update] The runner updates in ~${Math.max(1, Math.round(mins))} min. Commit and push your work-in-progress, write down your state, `
+    + 'and end your turn when you reach a safe point. You will be resumed automatically afterwards.';
+}
+/** A worker or session that STARTED during the pause: it may work, and is stopped and resumed like any other if still running at the deadline. */
+export function pauseYoungNotice(mins) {
+  return `[runner update] The runner updates in ~${Math.max(1, Math.round(mins))} min. Start your task as usual and commit as you go: if you are still `
+    + 'working then, your turn is stopped at a safe point and you are resumed automatically afterwards.';
+}
+/** A manager or session whose turn a pause's deadline stopped, resumed after the restart. */
+export function pauseResumeText(at) {
+  return `[runner update] The casa runner on this machine updated${at ? ` (${new Date(at).toISOString()})` : ''}; your turn was stopped at a safe point for it `
+    + `(${PAUSE_REASON}). You have been resumed automatically: continue where you left off. Background jobs and shells you had started are gone; `
+    + 'check the current state first (git status, files) and do not redo steps that are already finished.';
+}
+/** A refusal while a drain or a pause is already under way. */
+const PAUSE_DRAIN_CLASH = 'a drain is on for this runner; cancel it first (drain {on:false})';
+const DRAIN_PAUSE_CLASH = 'a pause for an update is on for this runner; cancel it first (pause {on:false})';
+
 /** How long an update waits for casa to ack every queued event before the tree changes, and before it exits. */
 export const FLUSH_MS = 10_000;
 
@@ -196,6 +232,13 @@ export class Runner {
     // Op drain (drain1): {since, update, by, timer, key}. Refuses new sessions and workers; never persisted.
     this.drainState = null;
     this.drainError = null;  // why the last drain ended without an update (refused), for the hello
+    // Op pause (pause1): {since, deadline, minutes, by, timer, poll, key, told, known}. Nothing refused; never persisted.
+    this.pauseState = null;
+    // The update a pause started: {reason, by, told, stopping, entries, queued}, until the exit or endUpdate.
+    this.pauseRun = null;
+    this.pauseError = null;  // why the last pause ended without an update (refused), for the hello
+    // Managers and sessions a pause's deadline stopped mid-turn: resumed by the next process.
+    this.pausedPath = (this.c.teamStateFile ?? this.c.resumeStateFile) ? `${String(this.c.teamStateFile ?? this.c.resumeStateFile).replace(/\.json$/, '')}-paused.json` : null;
     // Live per-project team limits (limits1, src/projects.mjs), from their own file, never config.jsonc.
     this.liveLimits = {};
     this.limitsError = null;
@@ -265,6 +308,8 @@ export class Runner {
       // The config's per-project teamLimits, then the live ones (op project_limits): read at every start_worker.
       projectLimits: (name) => ({ ...(this.c.projectLimits?.[name] ?? {}), ...(this.liveLimits[name] ?? {}) }),
       draining: () => (this.drainState ? DRAINING_ERROR : null),
+      // A pause (op pause) holds a worker's turn end: never nudged, failed or finished; resumed after the update.
+      updateHold: () => !!(this.pauseState || this.pauseRun),
       statePath: this.c.teamStateFile ?? null,
       machine: this.c.machine,
       log: this.log,
@@ -336,10 +381,11 @@ export class Runner {
       defaultMode: this.c.defaultMode ?? null,
       usage: this.usage ?? null,
       accounts: this.accountsSummary(),
-      features: RUNNER_FEATURES.filter((f) => (f !== 'team1' || this.team) && (f !== 'update1' || this.o.updater) && (f !== 'projects1' || this.o.configPath) && (f !== 'limits1' || this.c.projectLimitsFile)),
+      features: RUNNER_FEATURES.filter((f) => (f !== 'team1' || this.team) && (f !== 'update1' || this.o.updater) && (f !== 'projects1' || this.o.configPath) && (f !== 'limits1' || this.c.projectLimitsFile) && (f !== 'pause1' || this.o.updater)),
       code: this.code,
       updating: this.updating,
       drain: this.drainView(),
+      pause: this.pauseView(),
       ...(this.c.projectLimitsFile ? { project_limits: this.projectLimitsList() } : {}),
       live: [...this.sessions.values()].filter((s) => !s.closed).map((s) => ({
         sid: s.sid, status: s.status, mode: s.mode, model: s.model, asks: s.pendingAsks(),
@@ -423,6 +469,8 @@ export class Runner {
       if (e?.k === 'status' && this.draining && !MID_TURN.includes(e.status)) this.live(sid)?.close('closed');
       // Op drain: a turn ended (or began). The idle moment is acted on here, synchronously.
       if (e?.k === 'status' && this.drainState) this.drainCheck();
+      // Op pause: a session starting a turn is told (once); the idle moment is acted on here, synchronously.
+      if (e?.k === 'status' && this.pauseState) this.pauseSeen(sid, e.status);
     };
   }
 
@@ -998,6 +1046,7 @@ export class Runner {
       }
       case 'self_update': return await this.selfUpdate(a);
       case 'drain': return await this.setDrain(a);
+      case 'pause': return await this.setPause(a);
       case 'project_limits': return this.setProjectLimits(a);
       case 'wake': return await (this.o.wake ?? sendWake)({ mac: a.mac, broadcast: a.broadcast, ip: a.ip });
       case 'probe': return await (this.o.probe ?? probeHost)({ ip: a.ip, ports: a.ports, timeout_ms: a.timeout_ms });
@@ -1054,6 +1103,14 @@ export class Runner {
     this.updating = id;
     // An update under way ends any drain (op drain): it is what the drain waited for.
     this.stopDrain();
+    // ...and any pause (op pause). Started some other way (Update), the turns
+    // the pause held are still carried on if no restart follows (endUpdate).
+    if (this.pauseState) {
+      const p = this.pauseState;
+      this.stopPause();
+      this.pauseRun ??= { reason: PAUSE_REASON, by: p.by, told: p.told, stopping: [], entries: [], queued: {} };
+      this.sendPause();
+    }
     const send = (f) => { try { this.o.link.send({ type: 'update', id, at: Date.now(), ...f }); } catch { /* casa re-reads the commit at the next hello */ } };
     const open = [...this.sessions.values()].filter((s) => !s.closed);
     const idle = open.filter((s) => !MID_TURN.includes(s.status));
@@ -1065,7 +1122,7 @@ export class Runner {
     if (waiting.length) this.log(`update: draining, waiting for ${waiting.length} turn${waiting.length === 1 ? '' : 's'} to end`);
     let v;
     try { v = await up.check(); } catch (e) {
-      this.endUpdate();
+      this.endUpdate(`The runner update was refused (${String(e?.message ?? e).slice(0, 200)})`);
       throw e instanceof UpdateRefused ? e : new Error(`update check failed: ${e?.message ?? e}`);
     }
     this.code = v;
@@ -1085,6 +1142,9 @@ export class Runner {
         },
       });
       if (r.ok && r.changed) {
+        // A deliberate restart: workers carried over say "runner updated; resumed" and use the update allowance, not the crash cap.
+        const marked = this.team?.markUpdateRestart(this.pauseRun ? PAUSE_REASON : 'runner update') ?? 0;
+        if (marked) this.log(`update: ${marked} active worker${marked === 1 ? '' : 's'} will be resumed after the restart`);
         send({ state: 'done', step: 'restart', text: 'Restarting on the new code', from: r.from, to: r.to, commits: r.commits ?? null });
         this.log(`updated ${r.from.slice(0, 7)} -> ${r.to.slice(0, 7)}; exiting ${EXIT_UPDATED} for the supervisor to restart`);
         await this.flush();
@@ -1092,7 +1152,7 @@ export class Runner {
         setTimeout(() => (this.o.exit ?? ((c) => process.exit(c)))(EXIT_UPDATED), this.o.exitDelayMs ?? 1500);
         return;
       }
-      this.endUpdate();
+      this.endUpdate(r.ok ? 'The runner was already up to date, so it did not restart' : 'The runner update failed and was rolled back, so it did not restart');
       if (r.ok) send({ state: 'done', step: 'current', text: 'Already up to date', from: r.from, to: r.to, commits: 0 });
       else {
         this.logUpdateFailure(r);
@@ -1101,7 +1161,7 @@ export class Runner {
         send({ state: 'failed', step: 'failed', text: r.error, error: String(r.error).slice(0, 1500), from: r.from, to: r.from, rolled_back: !r.rollbackError, rollback_error: r.rollbackError });
       }
     };
-    work().catch((e) => { this.endUpdate(); send({ state: 'failed', step: 'failed', text: String(e?.message ?? e), error: String(e?.message ?? e), from: v.commit, to: v.commit }); });
+    work().catch((e) => { this.endUpdate('The runner update failed, so it did not restart'); send({ state: 'failed', step: 'failed', text: String(e?.message ?? e), error: String(e?.message ?? e), from: v.commit, to: v.commit }); });
     return { started: true, id, from: v.commit, short: v.short, ended: idle.length, draining: waiting };
   }
 
@@ -1141,6 +1201,7 @@ export class Runner {
    * `on: false` cancels. In memory only: a restart (or any update) clears it.
    */
   async setDrain(a) {
+    if (a?.on !== false && this.pauseState) throw new Error(DRAIN_PAUSE_CLASH);
     if (a?.on === false) {
       const was = !!this.drainState;
       this.stopDrain();
@@ -1228,6 +1289,317 @@ export class Runner {
     try { this.o.link.send({ type: 'drain', drain: this.drainView() }); } catch { /* the next hello carries it */ }
   }
 
+  // ------------------------------------------------- pause (pause1) ---
+  /**
+   * Op pause {on, update, minutes?, by}: Devon's "Update when idle", the
+   * gentle way (a drain refuses new work and can wait forever; this does
+   * neither):
+   *   - NOTICE: every session mid-turn now, and every one that starts a turn
+   *     during the pause, gets a queued message (it reaches the model at its
+   *     next tool result; nothing is interrupted): commit and push, write
+   *     down your state, end your turn at a safe point. One that STARTED
+   *     during the pause (not open and not a team node when it began) is
+   *     "young": it is told to work as usual and commit as it goes. An idle
+   *     session is not messaged (that would start a turn).
+   *   - NOTHING REFUSED: new sessions, workers and messages go in as usual.
+   *     A worker's turn end is held (team updateHold): never nudged, failed
+   *     or marked done; it waits, still working, for the update.
+   *   - BOUNDED: the update runs at the FIRST moment no session is mid-turn
+   *     (selfUpdate's own predicate, in the same synchronous step, as drain
+   *     does), or at the deadline. Then the sessions still mid-turn are
+   *     stopped at a safe point (pauseStop) and the update proceeds
+   *     (force: idle sessions closed, exit 42).
+   *   - AFTER THE RESTART: workers resume through Team.resumeLost ("runner
+   *     updated; resumed", its own allowance, not the crash cap); a manager
+   *     or session stopped at the deadline resumes too (resumePaused).
+   *   - Refused at once if the update would be (dirty, not on main) or a
+   *     drain is on. `on: false` cancels: whoever was told or held is told to
+   *     carry on. In memory only: a restart (or any update) clears it.
+   */
+  async setPause(a) {
+    if (a?.on === false) {
+      const p = this.pauseState;
+      if (!p) { this.pauseError = null; return { cancelled: false, pause: this.pauseView() }; }
+      this.stopPause();
+      this.pauseError = null;
+      this.log('pause: cancelled');
+      this.pauseRelease({ told: p.told, stopping: [], entries: [], queued: {} }, '[runner update] The runner update was cancelled. Carry on with your task where you left off.');
+      this.sendPause();
+      return { cancelled: true, pause: this.pauseView() };
+    }
+    if (this.updating) throw new Error('an update is already running on this runner');
+    if (this.drainState) throw new Error(PAUSE_DRAIN_CLASH);
+    if (a?.update === false) throw new Error('pause is only for an update (update: true); use drain to hold new sessions without one');
+    if (!this.o.updater) throw new Error('this runner cannot update itself (no updater configured)');
+    if (this.pauseState) return { pause: this.pauseView(), already: true };
+    const minutes = a?.minutes === undefined || a?.minutes === null ? PAUSE_DEFAULT_MIN : Number(a.minutes);
+    if (!Number.isFinite(minutes) || minutes < 1 || minutes > PAUSE_MAX_MIN) throw new Error(`minutes must be between 1 and ${PAUSE_MAX_MIN}`);
+    // A checkout the update would refuse (dirty, not on main) is said NOW, not at the deadline.
+    try { await this.o.updater.check(); } catch (e) { throw new Error(`pause not started: the update would be refused: ${e?.message ?? e}`); }
+    if (this.updating) throw new Error('an update is already running on this runner');
+    if (this.drainState) throw new Error(PAUSE_DRAIN_CLASH);
+    if (this.pauseState) return { pause: this.pauseView(), already: true };
+    const since = Date.now();
+    const ms = minutes * (this.o.pauseMinuteMs ?? 60_000);
+    const known = new Set([...this.sessions.keys(), ...(this.team ? [...this.team.nodes.keys()] : [])]);
+    this.pauseState = { since, deadline: since + ms, minutes, by: typeof a?.by === 'string' ? a.by.slice(0, 60) : null, timer: null, poll: null, key: null, told: new Set(), known };
+    this.pauseError = null;
+    const p = this.pauseState;
+    p.timer = setTimeout(() => { if (this.pauseState === p && !this.updating) this.pauseFire('deadline'); }, ms);
+    p.timer.unref?.();
+    p.poll = setInterval(() => this.pauseCheck(), this.o.drainPollMs ?? DRAIN_POLL_MS);
+    p.poll.unref?.();
+    const waiting = this.waitingList();
+    this.log(`pause: on; updating at the first moment no session is mid-turn, or in ${minutes} min at the latest (${waiting.length} mid-turn now)`);
+    // Nothing mid-turn right now: the update starts in this same step.
+    const fired = this.pauseCheck();
+    if (!fired) {
+      for (const w of waiting) { p.told.add(w.sid); this.pauseTell(w.sid); }
+      this.sendPause();
+      return { pause: this.pauseView() };
+    }
+    const r = await fired;
+    if (r.error) throw new Error(`pause is off: the update was refused: ${r.error}`);
+    return { pause: null, update: r.update };
+  }
+
+  /** A status event while pausing: tell a session that starts a turn (once), then look for the idle moment. */
+  pauseSeen(sid, status) {
+    const p = this.pauseState;
+    if (MID_TURN.includes(status) && !p.told.has(sid)) {
+      p.told.add(sid);
+      // Not inside the status event: the notice's own push sets the status again.
+      queueMicrotask(() => { if (this.pauseState === p) this.pauseTell(sid); });
+    }
+    this.pauseCheck();
+  }
+
+  /** The notice, as a queued message (the model reads it at its next tool result), and on the session's stream. */
+  pauseTell(sid) {
+    const p = this.pauseState;
+    const s = this.live(sid);
+    if (!p || !s || !MID_TURN.includes(s.status)) return;
+    const left = Math.max(0, p.deadline - Date.now()) / (this.o.pauseMinuteMs ?? 60_000);
+    const text = p.known.has(sid) ? pauseNotice(left) : pauseYoungNotice(left);
+    this.emitFor(sid)({ k: 'user', text, by: 'runner' });
+    s.push([{ type: 'text', text }]);
+  }
+
+  /**
+   * Called on every status event while pausing (and by the poll). No await
+   * between the mid-turn check and selfUpdate's own check-mark-close.
+   * @returns {Promise<{update?: object, error?: string}>|null}
+   */
+  pauseCheck() {
+    const p = this.pauseState;
+    if (!p || this.updating) return null;
+    const waiting = this.waitingList();
+    if (!waiting.length) return this.pauseFire('idle');
+    const key = waiting.map((w) => w.sid).join(',');
+    if (key !== p.key) { p.key = key; this.sendPause(); }
+    return null;
+  }
+
+  /**
+   * The update, now: at the idle moment, or at the deadline with sessions
+   * still mid-turn (each stopped at a safe point once the update's check has
+   * passed; the update's drain waits for them and closes each as it stops).
+   */
+  pauseFire(kind) {
+    const p = this.pauseState;
+    this.stopPause();
+    const mins = Math.max(0, Math.round((Date.now() - p.since) / 60_000));
+    const waiting = kind === 'deadline' ? this.waitingList() : [];
+    const by = p.by ? ` (asked by ${p.by})` : '';
+    const text = kind === 'idle'
+      ? `Pause: no session was mid-turn after ${mins} min; updating now${by}`
+      : `Pause: the ${p.minutes}-min deadline passed with ${waiting.length} session${waiting.length === 1 ? '' : 's'} mid-turn; stopping ${waiting.length === 1 ? 'it' : 'them'} at a safe point and updating now${by}`;
+    this.log(text);
+    const run = { reason: PAUSE_REASON, by: p.by, told: p.told, stopping: waiting.map((w) => w.sid), entries: [], queued: {} };
+    this.pauseRun = run;
+    // selfUpdate's synchronous part runs inside this call: `updating` is set before it returns.
+    const pr = this.selfUpdate({ force: true, drained: text });
+    this.sendPause();
+    return pr.then((update) => {
+      for (const sid of run.stopping) {
+        const s = this.live(sid);
+        if (s) this.pauseStop(s, run).catch((e) => this.log(`pause: stopping ${sid.slice(0, 8)} failed: ${e?.message ?? e}`));
+      }
+      return { update };
+    }, (e) => {
+      const error = String(e?.message ?? e);
+      this.pauseError = { at: Date.now(), error: error.slice(0, 500) };
+      this.log(`pause: the update was REFUSED (${error}); pause is off`);
+      try { this.o.link.send({ type: 'update', id: null, at: Date.now(), state: 'failed', step: 'failed', text: `Pause ended: the update was refused: ${error}`, error: error.slice(0, 1500), from: this.code?.commit ?? null, to: this.code?.commit ?? null }); } catch { /* the hello carries pause.error */ }
+      this.sendPause();
+      return { error };
+    });
+  }
+
+  /**
+   * A session still mid-turn at the deadline: its running tool call may
+   * finish (up to PAUSE_GRACE_MS; a stop never lands mid-write), then the
+   * turn is interrupted through the SDK. What it had queued, and who it is,
+   * are written down first (synchronously: an exit follows) so the next
+   * process resumes it. A turn that ends by itself meanwhile is left alone.
+   */
+  async pauseStop(s, run) {
+    const grace = this.o.pauseGraceMs ?? PAUSE_GRACE_MS;
+    const t0 = Date.now();
+    while (!s.closed && MID_TURN.includes(s.status) && s.tools.size && Date.now() - t0 < grace) await new Promise((r) => setTimeout(r, Math.min(250, Math.max(5, grace / 20))));
+    if (s.closed || !MID_TURN.includes(s.status)) return false;
+    const n = this.team?.get(s.sid) ?? null;
+    const queued = s.queue.map((m) => m.message?.content).flatMap((c) => (typeof c === 'string' ? [{ type: 'text', text: c }] : Array.isArray(c) ? c : []))
+      .filter((b) => !(b?.type === 'text' && String(b.text ?? '').startsWith('[runner update]')));
+    run.queued[s.sid] = queued;
+    run.entries = run.entries.filter((e) => e.sid !== s.sid);
+    run.entries.push({ sid: s.sid, kind: n ? (n.parent ? 'worker' : 'manager') : 'session', cwd: s.o.cwd, mode: s.mode, model: s.model ?? null, account: s.o.account ?? null, bare: this.bare.has(s.sid), queued, at: Date.now() });
+    this.savePaused(run);
+    const late = s.tools.size > 0;
+    this.log(`pause: stopping ${s.sid.slice(0, 8)} at the deadline${late ? ` (its tool call ran past ${Math.round(grace / 1000)} s)` : ' between tool calls'}`);
+    this.emitFor(s.sid)({ k: 'note', level: 'warn', text: `Stopped for the runner update (${PAUSE_REASON}); it is resumed automatically after the update.` });
+    await s.interrupt();
+    return true;
+  }
+
+  /**
+   * Carry on what a pause told, held or stopped, when no restart follows
+   * (cancelled, the update refused, already current, failed): held and
+   * stopped workers, stopped managers and sessions, and every live session
+   * that was told to stop. With `closedManagers`, a told top manager whose
+   * process the update closed is relaunched too.
+   */
+  pauseRelease(run, text, { closedManagers = false } = {}) {
+    const content = (sid) => [{ type: 'text', text }, ...(run.queued?.[sid] ?? [])];
+    const done = new Set();
+    const go = (sid, fn) => {
+      if (done.has(sid)) return;
+      done.add(sid);
+      try { fn(); } catch (e) { this.log(`pause: carrying on ${String(sid).slice(0, 8)} failed: ${e?.message ?? e}`); }
+    };
+    for (const n of this.team?.pauseHeldNodes() ?? []) {
+      n.pauseHeld = false;
+      if (!n.parent || !ACTIVE.has(n.state) || n.retired) continue;
+      go(n.sid, () => {
+        if (n.detail === PAUSE_DETAIL) this.team.setState(n, 'working', null);
+        this.emitFor(n.sid)({ k: 'user', text, by: 'runner' });
+        this.launch(n, content(n.sid), true);
+      });
+    }
+    for (const e of run.entries ?? []) {
+      const n = this.team?.get(e.sid);
+      go(e.sid, () => {
+        if (n) {
+          if (n.retired || NO_RESUME_STATES.includes(n.state)) return;
+          this.emitFor(e.sid)({ k: 'user', text, by: 'runner' });
+          this.launch(n, content(e.sid), true);
+          return;
+        }
+        this.emitFor(e.sid)({ k: 'user', text, by: 'runner' });
+        const s = this.reusable(e.sid);
+        if (s) s.push(content(e.sid));
+        else this.newSession({ sid: e.sid, cwd: e.cwd, mode: MODES.includes(e.mode) ? e.mode : this.fallbackMode(), model: e.model ?? undefined, resume: true, account: e.account ?? undefined, extras: e.bare ? WRITER_EXTRAS : undefined }).push(content(e.sid));
+      });
+    }
+    for (const sid of run.told ?? []) {
+      const n = this.team?.get(sid);
+      const s = this.live(sid);
+      if (n?.parent && !ACTIVE.has(n.state)) continue;
+      if (s) go(sid, () => { this.emitFor(sid)({ k: 'user', text, by: 'runner' }); s.push(content(sid)); });
+      else if (closedManagers && n && !n.parent && !n.retired && !NO_RESUME_STATES.includes(n.state)) go(sid, () => { this.emitFor(sid)({ k: 'user', text, by: 'runner' }); this.launch(n, content(sid), true); });
+    }
+    this.clearPaused();
+    if (done.size) this.log(`pause: told ${done.size} session${done.size === 1 ? '' : 's'} to carry on`);
+    return done.size;
+  }
+
+  stopPause() {
+    const p = this.pauseState;
+    if (!p) return;
+    clearTimeout(p.timer);
+    clearInterval(p.poll);
+    this.pauseState = null;
+  }
+
+  /** For the hello and `pause` frames: on (with its deadline and who is still mid-turn); or the last refusal; else null. */
+  pauseView() {
+    const p = this.pauseState;
+    if (!p) return this.pauseError ? { on: false, error: this.pauseError.error, at: this.pauseError.at } : null;
+    const waiting = this.waitingList();
+    return { on: true, update: true, since: p.since, deadline: p.deadline, minutes: p.minutes, by: p.by, waiting: waiting.length, sessions: waiting.slice(0, 20), told: p.told.size };
+  }
+
+  sendPause() {
+    if (!this.casaFeatures.includes('pause1')) return;
+    try { this.o.link.send({ type: 'pause', pause: this.pauseView() }); } catch { /* the next hello carries it */ }
+  }
+
+  savePaused(run) {
+    const body = { v: 1, at: Date.now(), reason: run.reason, entries: run.entries };
+    if (!this.pausedPath) { this.memPaused = body; return; }
+    try {
+      writeFileSync(`${this.pausedPath}.tmp`, JSON.stringify(body), { mode: 0o600 });
+      renameSync(`${this.pausedPath}.tmp`, this.pausedPath);
+    } catch (e) { this.log(`pause: stopped sessions NOT saved (they will not be resumed): ${e.message}`); }
+  }
+
+  clearPaused() {
+    this.memPaused = null;
+    if (this.pausedPath) { try { rmSync(this.pausedPath, { force: true }); } catch { /* resumed once either way */ } }
+  }
+
+  /** The last process's stopped sessions, read once and removed. */
+  takePaused() {
+    let j = this.memPaused ?? null;
+    if (this.pausedPath) { try { j = JSON.parse(readFileSync(this.pausedPath, 'utf8')); } catch { /* none */ } }
+    this.clearPaused();
+    return { at: Number.isFinite(j?.at) ? j.at : null, entries: Array.isArray(j?.entries) ? j.entries.filter((e) => e && typeof e.sid === 'string') : [] };
+  }
+
+  /**
+   * At start-up: a top manager or phone session the last process's pause
+   * stopped mid-turn is resumed once, told why. Workers are Team.resumeLost's.
+   * The same checks as an auto-resume; a refusal is said on its stream.
+   */
+  async resumePaused(paused) {
+    const out = [];
+    for (const e of paused.entries) {
+      if (e.kind === 'worker') continue;
+      const n = this.team?.get(e.sid) ?? null;
+      const manager = e.kind === 'manager';
+      let why = null;
+      if (manager && (!n || n.parent)) why = 'its team no longer knows it';
+      else if (manager && (n.retired || NO_RESUME_STATES.includes(n.state))) why = n.retired ? 'it was archived' : `it is ${n.state}`;
+      else if (!manager && this.live(e.sid)) why = 'it is already running again';
+      if (!why) {
+        if (!manager) { try { this.checkCwd(e.cwd); } catch (x) { why = x.message; } }
+        if (!why) {
+          const r = await this.resumeCheck({ sid: e.sid, cwd: e.cwd, team: manager, account: manager ? n.account : e.account });
+          if (!r.go) why = r.skip ?? r.wait ?? (r.later ? `${r.why} (until ${new Date(r.later).toISOString()})` : 'the runner cannot run it now');
+        }
+      }
+      if (why) {
+        this.log(`pause: ${e.sid.slice(0, 8)} NOT resumed after the update: ${why}`);
+        this.emitFor(e.sid)({ k: 'note', level: 'warn', text: `Not resumed after the runner update: ${why}. Send a message to carry on.` });
+        out.push({ sid: e.sid, resumed: false, why });
+        continue;
+      }
+      const text = pauseResumeText(paused.at);
+      const content = [{ type: 'text', text }, ...(Array.isArray(e.queued) ? e.queued : [])];
+      try {
+        this.emitFor(e.sid)({ k: 'user', text, by: 'restart' });
+        if (manager) this.launch(n, content, true);
+        else this.newSession({ sid: e.sid, cwd: e.cwd, mode: MODES.includes(e.mode) ? e.mode : this.fallbackMode(), model: e.model ?? undefined, resume: true, account: e.account ?? undefined, extras: e.bare ? WRITER_EXTRAS : undefined }).push(content);
+        this.log(`pause: ${manager ? 'manager' : 'session'} ${e.sid.slice(0, 8)} resumed after the update`);
+        out.push({ sid: e.sid, resumed: true });
+      } catch (x) {
+        this.log(`pause: resuming ${e.sid.slice(0, 8)} failed: ${x?.message ?? x}`);
+        out.push({ sid: e.sid, resumed: false, why: String(x?.message ?? x) });
+      }
+    }
+    return out;
+  }
+
   // ------------------------------------------- live team limits (limits1) ---
   /** Every project's team limits: from config.jsonc, the live ones, and the result start_worker uses. */
   projectLimitsList() {
@@ -1308,10 +1680,17 @@ export class Runner {
     send({ state: 'running', step: 'drained', text: `Every turn has ended (${Math.max(1, Math.round((Date.now() - since) / 60_000))} min); updating`, waiting: [], from });
   }
 
-  /** The update is over and this process carries on: take requests again, deliver what was held. */
-  endUpdate() {
+  /**
+   * The update is over and this process carries on: take requests again,
+   * deliver what was held, and carry on whatever a pause stopped or held
+   * (`why` says to them why no restart followed).
+   */
+  endUpdate(why = null) {
     this.updating = null;
     this.draining = null;
+    const run = this.pauseRun;
+    this.pauseRun = null;
+    if (run) this.pauseRelease(run, `[runner update] ${why ?? 'The runner update ended without a restart'}. You were paused for it: carry on with your task where you left off.`, { closedManagers: true });
     this.deliverHeld();
   }
 
@@ -1342,9 +1721,15 @@ export class Runner {
    * sat "lost" for 8 h after a silent exit, and nobody told their manager.
    */
   async resumeLostWorkers() {
-    if (!this.team) return [];
-    const r = await this.team.resumeLost({ check: (n) => this.restartCheck(n) });
-    if (r.length) this.log(`after the restart: ${r.filter((x) => x.resumed).length} worker(s) resumed, ${r.filter((x) => !x.resumed).length} left lost`);
+    // What the last process's pause stopped at its deadline (managers, sessions; workers' queued messages).
+    const paused = this.takePaused();
+    const queued = Object.fromEntries(paused.entries.map((e) => [e.sid, Array.isArray(e.queued) ? e.queued : []]));
+    let r = [];
+    if (this.team) {
+      r = await this.team.resumeLost({ check: (n) => this.restartCheck(n), extra: (n) => queued[n.sid] ?? [] });
+      if (r.length) this.log(`after the restart: ${r.filter((x) => x.resumed).length} worker(s) resumed, ${r.filter((x) => !x.resumed).length} left lost`);
+    }
+    this.pausedResumed = await this.resumePaused(paused);
     return r;
   }
 

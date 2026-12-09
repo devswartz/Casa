@@ -11,7 +11,7 @@ import { EventEmitter } from 'node:events';
 import { existsSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { RESTART_RESUME_CAP, Team, worktreeBranch } from '../src/team.mjs';
+import { PAUSE_DETAIL, RESTART_RESUME_CAP, Team, UPDATE_RESUME_CAP, worktreeBranch } from '../src/team.mjs';
 import { TOKEN, fakeSdk, fakeZ } from './fake-sdk.mjs';
 import { Runner } from '../src/runner.mjs';
 import { parseConfig } from '../src/config.mjs';
@@ -168,4 +168,76 @@ test('restart: end to end in a Runner, the worker\'s own session is resumed in i
   assert.ok(sdk.calls.prompts.some((p) => /\[runner restart\]/.test(JSON.stringify(p))));
   for (const x of r.sessions.values()) x.close('closed');
   r.team.stopAll?.();
+});
+
+// ------------------------------------------- pause then update (pause1) ---
+test('pause hold: while the runner pauses for an update, a worker\'s turn end is held (no nudge, no failure, not done) and a closed session keeps it working; a report still counts', async () => {
+  const s = setup();
+  let hold = true;
+  const pushed = [];
+  const t = new Team({
+    sdk: fakeSdk(), z: fakeZ, wt: {}, statePath: s.statePath, casaFeatures: () => ['team1'],
+    launch: () => {}, live: () => ({ queue: [], closed: false, bg: new Set(), push: (c) => pushed.push(c) }), sendDurable: () => {}, emit: () => {},
+    now: () => s.now, wakeDebounceMs: 1, updateHold: () => hold,
+  });
+  t.nodes.set('mgr', { sid: 'mgr', parent: null, root: 'mgr', depth: 0, role: 'manager', state: 'working', scope: [''], cwd: s.base });
+  for (const sid of ['w1', 'w2', 'w3', 'w4']) t.nodes.set(sid, s.w(sid));
+  t.turnEnded(t.get('w1'), { type: 'result', subtype: 'success' });
+  t.turnEnded(t.get('w2'), { type: 'result', subtype: 'error_during_execution' });
+  t.get('w3').report = { status: 'done', summary: 'all done' };
+  t.turnEnded(t.get('w3'), { type: 'result', subtype: 'success' });
+  t.sessionEnded('w4', 'error');
+  assert.equal(pushed.length, 0, 'no "[team] You ended your turn without calling report" nudge');
+  for (const sid of ['w1', 'w2', 'w4']) {
+    assert.equal(t.get(sid).state, 'working', sid);
+    assert.equal(t.get(sid).detail, PAUSE_DETAIL, sid);
+    assert.equal(t.get(sid).pauseHeld, true, sid);
+  }
+  assert.equal(t.get('w3').state, 'done');
+  assert.deepEqual(t.pauseHeldNodes().map((n) => n.sid), ['w1', 'w2', 'w4']);
+  // Without a pause the old rules apply.
+  hold = false;
+  t.nodes.set('w5', s.w('w5'));
+  t.turnEnded(t.get('w5'), { type: 'result', subtype: 'success' });
+  assert.equal(pushed.length, 1);
+  t.stopAll();
+});
+
+test('update restart: marked workers resume as "runner updated; resumed" and do not count against the crash cap; their own allowance stops an update loop', async () => {
+  const s = setup();
+  const t = s.mk();
+  t.nodes.set('mgr', { sid: 'mgr', parent: null, root: 'mgr', depth: 0, role: 'manager', state: 'working', scope: [''], cwd: s.base });
+  // Already at the crash cap from earlier restarts today.
+  t.nodes.set('w1', s.w('w1', { restartResumes: Array.from({ length: RESTART_RESUME_CAP }, (_, i) => s.now - (i + 1) * 60_000) }));
+  t.nodes.set('w4', s.w('w4', { state: 'done' }));
+  assert.equal(t.markUpdateRestart(PAUSE_DETAIL), 1);
+  assert.equal(t.get('w4').updateRestart, undefined);
+  let t2 = s.mk();
+  assert.equal(t2.get('w1').state, 'lost');
+  assert.match(t2.get('w1').detail, /^the runner updated while this was running \(paused for runner update\)/);
+  const r = await t2.resumeLost();
+  assert.deepEqual(r, [{ sid: 'w1', resumed: true }]);
+  const w1 = s.launched.find((l) => l.sid === 'w1');
+  assert.match(w1.text, /^\[runner update\] The casa runner on this machine updated .*\(paused for runner update\), which ended your session\. You have been resumed automatically: continue your task/);
+  assert.equal(t2.get('w1').restartResumes.length, RESTART_RESUME_CAP, 'the crash count is untouched');
+  assert.equal(t2.get('w1').updateResumes.length, 1);
+  await until(() => s.launched.some((l) => l.sid === 'mgr'));
+  assert.match(s.launched.find((l) => l.sid === 'mgr').text, /- w1 \(task w1\) runner updated; resumed \(paused for runner update\)/);
+  assert.doesNotMatch(s.launched.find((l) => l.sid === 'mgr').text, /LOST/);
+
+  // An update every few minutes: resumed up to UPDATE_RESUME_CAP times in 24 h, then left lost, saying why.
+  let resumed = 1;
+  for (let i = 0; i < UPDATE_RESUME_CAP; i++) {
+    t2.markUpdateRestart();
+    await until(() => !t2.saving);
+    t2.stopAll();
+    t2 = s.mk();
+    s.tick(60_000);
+    const x = await t2.resumeLost();
+    if (x[0]?.resumed) resumed += 1;
+    else assert.match(x[0].why, new RegExp(`already resumed ${UPDATE_RESUME_CAP} times after runner updates in 24 h`));
+  }
+  assert.equal(resumed, UPDATE_RESUME_CAP);
+  assert.match(t2.get('w1').detail, /^the runner updated while this was running \(runner update\); not resumed: already resumed/);
+  t2.stopAll();
 });

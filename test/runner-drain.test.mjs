@@ -15,9 +15,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Fastify from 'fastify';
 import { WebSocketServer, WebSocket } from 'ws';
-import { ClaudeHub, ClaudeStore, FEATURES, authenticateRunner, checkDrain, limitsProblem, parseRunners, secretHash } from '../dist/claude.js';
+import { ClaudeHub, ClaudeStore, FEATURES, authenticateRunner, checkDrain, checkPause, limitsProblem, parseRunners, secretHash } from '../dist/claude.js';
 import { registerClaudeRoutes } from '../dist/claude-routes.js';
-import { drainConfirm, drainHtml, machineCardHtml } from '../web/assets/machines-view.js';
+import { drainConfirm, drainHtml, machineCardHtml, pauseConfirm, pauseHtml } from '../web/assets/machines-view.js';
 import { defaultsHtml, limitsHtml } from '../web/assets/team-view.js';
 
 const SECRET = 'd'.repeat(48);
@@ -50,7 +50,7 @@ async function setup() {
   return { hub, store, audits, inject, url: `ws://127.0.0.1:${wss.address().port}` };
 }
 
-async function fakeRunner(url, { features = ['team1', 'update1', 'projects1', 'drain1', 'limits1'], onReq, drain = null, limits = LIM } = {}) {
+async function fakeRunner(url, { features = ['team1', 'update1', 'projects1', 'drain1', 'limits1'], onReq, drain = null, pause = null, limits = LIM } = {}) {
   const ws = new WebSocket(url, { headers: { Authorization: `Bearer casarun1.workpc.${SECRET}` } });
   const got = [];
   const reqs = [];
@@ -65,7 +65,7 @@ async function fakeRunner(url, { features = ['team1', 'update1', 'projects1', 'd
   });
   await new Promise((r) => ws.on('open', r));
   ws.send(JSON.stringify({ type: 'hello', v: 1, runner: 'workpc', account: 'work', machine: 'Work PC', platform: 'win32', projects: [{ name: 'Notivelo', path: 'C:/notivelo' }], models: [], commands: [], live: [], features,
-    code: { commit: C, short: C.slice(0, 7), branch: 'main', date: 1, dirty: false, dirtyFiles: [] }, drain, ...(limits ? { project_limits: limits } : {}) }));
+    code: { commit: C, short: C.slice(0, 7), branch: 'main', date: 1, dirty: false, dirtyFiles: [] }, drain, pause, ...(limits ? { project_limits: limits } : {}) }));
   await until(() => got.some((f) => f.type === 'welcome' || f.type === 'reject'));
   return { ws, got, reqs, send: (f) => ws.send(JSON.stringify(f)) };
 }
@@ -238,4 +238,124 @@ test('page: the project defaults carry the machine\'s team limits form (live val
   assert.match(html, /name="budgetMinutes" inputmode="numeric" value="" placeholder="120" data-had=""/);
   assert.equal(limitsHtml(d, null), '');
   assert.doesNotMatch(defaultsHtml(d), /tlimits/, 'an older runner: no limits form');
+});
+
+// ------------------------------------------------------------------- pause ---
+const PF = ['team1', 'update1', 'projects1', 'drain1', 'limits1', 'pause1'];
+
+test('pause: casa welcomes pause1; POST /pause sends op pause {on, update, minutes, by}; the deadline and the mid-turn count ride the overview; audited; NEW sessions are not refused', async () => {
+  assert.ok(FEATURES.includes('pause1'));
+  const h = await setup();
+  const view = { on: true, update: true, since: 1000, deadline: 1000 + 10 * 60_000, minutes: 10, by: 'devon', waiting: 2, told: 2, sessions: [{ sid: SID, title: 'CI watch', status: 'running', role: 'worker' }] };
+  const r = await fakeRunner(h.url, { features: PF, onReq: (f) => (f.op === 'pause' ? { pause: view } : f.op === 'start' ? { cwd: 'C:/notivelo' } : { ok: true }) });
+  assert.ok(r.got.find((f) => f.type === 'welcome').features.includes('pause1'));
+  const res = await h.inject('POST', '/api/v1/claude/runners/workpc/pause', { update: true });
+  assert.equal(res.statusCode, 200, res.body);
+  assert.deepEqual(r.reqs.at(-1).args, { on: true, update: true, minutes: 10, by: 'devon' });
+  assert.equal(r.reqs.at(-1).op, 'pause');
+  assert.equal(res.json().pause.deadline, view.deadline);
+  assert.equal(res.json().update, null);
+  const ov = h.hub.overview().runners[0];
+  assert.equal(ov.pause.on, true);
+  assert.equal(ov.pause.waiting, 2);
+  assert.ok(h.audits.some((a) => a.method === 'POST /api/v1/claude/runners/:runner/pause' && a.params.pause === true && a.params.minutes === 10));
+  assert.ok(h.audits.some((a) => a.method === 'claude.runner_pause' && a.user === 'devon'));
+  // Nothing refused: a new session goes to the runner.
+  await h.hub.start({ runner: 'workpc', project: 'Notivelo', text: 'hi', owner: 'devon' });
+  await until(() => r.reqs.some((f) => f.op === 'start'));
+  // A turn ends: the runner's pause frame updates the count.
+  r.send({ type: 'pause', pause: { ...view, waiting: 1 } });
+  await until(() => h.hub.overview().runners[0].pause.waiting === 1);
+  // The update goes in: its frames take over, and the update is the pause's (by devon, force).
+  r.send({ type: 'update', id: 'u-7', state: 'running', step: 'start', text: 'Pause: the 10-min deadline passed with 1 session mid-turn; stopping it at a safe point and updating now', from: C });
+  await until(() => h.hub.overview().runners[0].update);
+  const o2 = h.hub.overview().runners[0];
+  assert.equal(o2.pause, null, 'no longer pausing once the update runs');
+  assert.equal(o2.update.by, 'devon');
+  assert.equal(o2.update.force, true);
+  r.ws.close();
+});
+
+test('pause: minutes passed through; cancel sends on:false; already idle returns the update; an agent can ask', async () => {
+  const h = await setup();
+  const r = await fakeRunner(h.url, { features: PF, onReq: (f) => (f.op !== 'pause' ? { ok: true } : f.args.on ? { pause: null, update: { started: true, id: 'u-2', from: C, ended: 1 } } : { cancelled: true, pause: null }) });
+  const res = await h.inject('POST', '/api/v1/claude/runners/workpc/pause', { minutes: 25, from: 'agent', as: 'casa-manager' });
+  assert.equal(res.statusCode, 200, res.body);
+  assert.deepEqual(r.reqs.at(-1).args, { on: true, update: true, minutes: 25, by: 'casa-manager' });
+  assert.equal(res.json().update.id, 'u-2');
+  assert.match(res.json().update.steps[0].text, /nothing was mid-turn.*ending 1 idle session$/);
+  const off = await h.inject('POST', '/api/v1/claude/runners/workpc/pause', { on: false });
+  assert.equal(off.statusCode, 200);
+  assert.deepEqual(r.reqs.at(-1).args, { on: false });
+  assert.equal(off.json().pause, null);
+  r.ws.close();
+});
+
+test('pause: a runner without pause1 gets the drain instead (fallback), on and off', async () => {
+  const h = await setup();
+  const r = await fakeRunner(h.url, { onReq: (f) => (f.op === 'drain' ? (f.args.on ? { drain: { on: true, update: true, since: 5, waiting: 1, sessions: [] } } : { cancelled: true, drain: null }) : { ok: true }) });
+  const res = await h.inject('POST', '/api/v1/claude/runners/workpc/pause', {});
+  assert.equal(res.statusCode, 200, res.body);
+  assert.equal(r.reqs.at(-1).op, 'drain');
+  assert.deepEqual(r.reqs.at(-1).args, { on: true, update: true, by: 'devon' });
+  assert.equal(res.json().fallback, 'drain');
+  assert.equal(res.json().drain.on, true);
+  assert.equal(res.json().pause, null);
+  const off = await h.inject('POST', '/api/v1/claude/runners/workpc/pause', { on: false });
+  assert.deepEqual(r.reqs.at(-1).args, { on: false });
+  assert.equal(off.json().fallback, 'drain');
+  assert.ok(!r.reqs.some((f) => f.op === 'pause'), 'nothing a pre-pause1 runner does not know');
+  r.ws.close();
+});
+
+test('pause: refusals — 400 bad on/update/minutes, 404 unknown runner, 409 offline, 502 with the runner\'s words (dirty checkout)', async () => {
+  const h = await setup();
+  assert.equal((await h.inject('POST', '/api/v1/claude/runners/workpc/pause', { on: 'yes' })).json().error, 'bad_on');
+  assert.equal((await h.inject('POST', '/api/v1/claude/runners/workpc/pause', { update: false })).json().error, 'bad_update');
+  for (const m of [0, 121, '10', -1]) assert.equal((await h.inject('POST', '/api/v1/claude/runners/workpc/pause', { minutes: m })).json().error, 'bad_minutes', String(m));
+  assert.equal((await h.inject('POST', '/api/v1/claude/runners/nope/pause', {})).statusCode, 404);
+  assert.equal((await h.inject('POST', '/api/v1/claude/runners/workpc/pause', {})).json().error, 'runner_offline');
+  const r = await fakeRunner(h.url, { features: PF, onReq: () => new Error('pause not started: the update would be refused: the runner\'s checkout has uncommitted changes (runner/x.mjs)') });
+  const bad = await h.inject('POST', '/api/v1/claude/runners/workpc/pause', {});
+  assert.equal(bad.statusCode, 502);
+  assert.match(bad.json().detail, /pause not started: .*uncommitted changes/);
+  r.ws.close();
+});
+
+test('checkPause: bounded and typed; garbage is null; a refused update is kept', () => {
+  assert.equal(checkPause(null), null);
+  assert.equal(checkPause({ on: false }), null);
+  assert.deepEqual(checkPause({ on: false, error: 'dirty', at: 3 }), { on: false, error: 'dirty', at: 3 });
+  assert.deepEqual(checkPause({ on: true, since: 'x', deadline: 9, waiting: -2, sessions: 'x' }), { on: true, update: true, since: null, deadline: 9, minutes: null, by: null, waiting: 0, told: 0, sessions: [] });
+});
+
+test('page: Update when idle uses pause (pause1) with "Drain (strict)" beside it; the card says "Pausing: N sessions finishing, update at HH:MM at the latest" with an inline Cancel; an older runner keeps the drain', () => {
+  const base = { id: 'workpc', online: true, machine: 'Work PC', accounts: [{ name: 'work' }], projects: [{ name: 'Notivelo', path: 'C:/n' }], features: ['update1', 'drain1', 'pause1'], code: { commit: C }, code_status: { state: 'behind', behind: 2, head: C } };
+  const idle = machineCardHtml(base, { runners: [base] }, {}, 10);
+  assert.match(idle, /data-rpause="workpc">Update when idle</);
+  assert.match(idle, /data-rdrain="workpc">Drain \(strict\)</);
+  const old = machineCardHtml({ ...base, features: ['update1', 'drain1'] }, { runners: [] }, {}, 10);
+  assert.match(old, /data-rdrain="workpc">Update when idle</);
+  assert.doesNotMatch(old, /data-rpause/);
+  const deadline = new Date(2026, 11, 9, 14, 5).getTime();
+  const r = { ...base, pause: { on: true, update: true, since: deadline - 10 * 60_000, deadline, minutes: 10, waiting: 3, sessions: [{ sid: SID, title: 'CI watch' }] } };
+  const card = machineCardHtml(r, { runners: [r] }, {}, deadline - 5 * 60_000);
+  assert.match(card, /Pausing: 3 sessions finishing, update at 14:05 at the latest\./);
+  assert.match(card, /CI watch and 2 more/);
+  assert.match(card, /data-rpause-cancel="workpc">Cancel</);
+  assert.doesNotMatch(card, /data-rpause="workpc"|data-rdrain="workpc"/, 'no second pause or drain while one runs');
+  const asked = machineCardHtml(r, { runners: [r] }, {}, 10, { pauseAsk: 'workpc' });
+  assert.match(asked, /Stop the pause\? No update happens; sessions told to stop are told to carry on\./);
+  assert.match(asked, /data-rpause-stop="workpc">Stop pause</);
+  assert.match(asked, /data-rpause-keep="workpc">Keep pausing</);
+  assert.match(pauseHtml({ ...r, pause: { ...r.pause, waiting: 1 } }), /Pausing: 1 session finishing/);
+  assert.equal(pauseHtml({ ...r, online: false }), '');
+  assert.match(pauseHtml({ ...r, pause: { on: false, error: 'checkout dirty (x.mjs)' } }), /Update when idle stopped: the update was refused: checkout dirty/);
+  const c = pauseConfirm(base, { runners: [base], sessions: [{ runner: 'workpc', status: 'running', id: SID }] });
+  assert.equal(c.yes, 'Update when idle');
+  assert.equal(c.minutes, 10);
+  assert.match(c.body, /asked to commit its work, note where it is and end its turn at a safe point\. Nothing is refused/);
+  assert.match(c.body, /in 10 min at the latest: anything still running then is stopped at a safe point and resumed automatically/);
+  assert.match(c.body, /One session is mid-turn now/);
+  assert.equal(drainConfirm(base, { runners: [base] }).yes, 'Drain (strict)');
 });

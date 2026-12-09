@@ -30,7 +30,7 @@
  * Everything with a side effect (sessions, git, frames, the clock) is injected.
  */
 import { randomUUID } from 'node:crypto';
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { writeFile, rename, mkdir } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import {
@@ -134,6 +134,24 @@ export const XP_REPLY_MS = 20_000;
  */
 export const RESTART_RESUME_CAP = 3;
 export const RESTART_RESUME_WINDOW_MS = 24 * 3_600_000;
+
+/**
+ * A worker the runner stopped for a DELIBERATE update (pause then update, or
+ * any self_update that restarts) is not a crash: its resume does not count
+ * against RESTART_RESUME_CAP. It has its own, larger allowance, so a runner
+ * updated many times in a day still stops relaunching the same work at some point.
+ */
+export const UPDATE_RESUME_CAP = 8;
+/** A worker's state detail while its turn is held for a runner update (op pause). */
+export const PAUSE_DETAIL = 'paused for runner update';
+
+/** The message a worker resumed after a runner UPDATE reads (not a crash: nothing was lost but the process). */
+export function updateText(at, reason) {
+  return `[runner update] The casa runner on this machine updated${at ? ` (${new Date(at).toISOString()})` : ''}${reason ? ` (${reason})` : ''}, which ended your session. `
+    + 'You have been resumed automatically: continue your task. Background jobs and shells you had started are gone, and a question you had '
+    + 'asked your manager was not answered (ask again if you still need it). First check the current state (git status, files, test output) '
+    + 'and do not redo steps that are already finished; then carry on and report as usual when done.';
+}
 
 export function restartText(at) {
   return `[runner restart] The casa runner on this machine restarted${at ? ` (${new Date(at).toISOString()})` : ''} while you were working, which ended your session. `
@@ -302,6 +320,7 @@ export class Team {
    * @param {object} [o.limits]                     overrides TEAM_DEFAULTS
    * @param {(project:string) => object|null} [o.projectLimits]   per-project overrides of the limits, by the top manager's project name (config, then live; read at every start_worker)
    * @param {() => string|null} [o.draining]   the refusal while the runner drains (op drain), else null
+   * @param {() => boolean} [o.updateHold]   true while the runner pauses for an update (op pause): a worker's turn end is held, never nudged, failed or finished
    * @param {string|null} [o.statePath]
    * @param {string} o.machine
    * @param {() => number} [o.now]
@@ -354,14 +373,46 @@ export class Team {
       // runner saved as lost is put back.
       if (!n.parent) { if (n.state === 'lost') { n.state = 'working'; n.detail = null; } }
       else if (ACTIVE.has(n.state)) {
-        n.state = 'lost'; n.detail = 'the runner restarted while this was running';
+        n.state = 'lost';
+        n.detail = n.updateRestart ? `the runner updated while this was running (${n.updateRestart.reason ?? 'runner update'})` : 'the runner restarted while this was running';
         // resumeLost() decides, once, whether it carries on; persisted, so a
         // process that dies before deciding leaves it to the next one.
         n.restartLost = this.now();
       }
+      delete n.pauseHeld;
       this.nodes.set(n.sid, n);
     }
   }
+
+  /** The state file, written NOW (an exit follows): for marks that must survive the process. */
+  saveSync() {
+    if (!this.o.statePath) return;
+    try {
+      writeFileSync(`${this.o.statePath}.tmp`, JSON.stringify({ v: 1, nodes: [...this.nodes.values()] }, null, 1), { mode: 0o600 });
+      renameSync(`${this.o.statePath}.tmp`, this.o.statePath);
+    } catch (e) { this.log(`team state not saved: ${e.message}`); }
+  }
+
+  /**
+   * The runner is about to exit for an update it chose to make: every active
+   * worker is marked, so after the restart resumeLost says "runner updated;
+   * resumed" and counts it against UPDATE_RESUME_CAP, not the crash cap.
+   * Written synchronously. Returns how many were marked.
+   */
+  markUpdateRestart(reason = 'runner update') {
+    const at = this.now();
+    let k = 0;
+    for (const n of this.nodes.values()) {
+      if (!n.parent || !ACTIVE.has(n.state)) continue;
+      n.updateRestart = { at, reason: clipText(reason, 120) };
+      k += 1;
+    }
+    this.saveSync();
+    return k;
+  }
+
+  /** Workers whose turn end was held by a pause (op pause), for the runner to carry on if no restart follows. */
+  pauseHeldNodes() { return [...this.nodes.values()].filter((n) => n.pauseHeld); }
 
   save() {
     if (!this.o.statePath || this.saving) { if (this.saving) this.dirty = true; return; }
@@ -579,6 +630,16 @@ export class Team {
       this.tell(n, { kind: 'update', text: `update: hit the Claude usage limit${at}` }, false);
       return;
     }
+    // The runner is pausing for an update (op pause): the worker ended its
+    // turn because it was told to (or was stopped at the deadline). Not a
+    // failure, not a pause to nudge, not finished: it waits, still working,
+    // and is resumed after the update (or carried on if none restarts).
+    if (!n.report && this.o.updateHold?.()) {
+      n.paused = false;
+      n.pauseHeld = true;
+      this.setState(n, 'working', PAUSE_DETAIL);
+      return;
+    }
     if (m.subtype !== 'success') {
       this.setState(n, 'failed', `its turn ended with ${m.subtype}`);
       this.tell(n, { kind: 'failed', text: `failed: its turn ended with ${m.subtype}${n.lastText ? `. Last words: ${clipText(n.lastText, 300)}` : ''}` });
@@ -628,6 +689,14 @@ export class Team {
     if (!n || !n.parent) return;
     this.releaseAsks(n, 'Session closed.');
     if (n.state === 'asking') n.state = 'working';
+    // Closed by a pause's update (or stopped at its deadline): still working,
+    // resumed after the restart. A billing fault is still final.
+    if (ACTIVE.has(n.state) && status !== 'fault' && this.o.updateHold?.()) {
+      n.paused = false;
+      n.pauseHeld = true;
+      if (n.detail !== PAUSE_DETAIL) this.setState(n, 'working', PAUSE_DETAIL);
+      return;
+    }
     if (ACTIVE.has(n.state) && (status === 'fault' || status === 'error')) {
       this.setState(n, 'failed', `its session stopped (${status})`);
       this.tell(n, { kind: 'failed', text: `failed: its Claude Code session stopped (${status})` });
@@ -651,37 +720,49 @@ export class Team {
    * @param {(n) => Promise<string|null>} [o.check]   the runner's say: a reason not to resume (preflight fault, account at its limit), or null
    * @returns {Promise<Array<{sid:string, resumed:boolean, why?:string}>>}
    */
-  async resumeLost({ check = async () => null } = {}) {
+  async resumeLost({ check = async () => null, extra = () => [] } = {}) {
     const out = [];
     // Parents first: a sub-manager carrying on is there to hear about its own workers.
     const lost = [...this.nodes.values()].filter((n) => n.parent && n.restartLost && n.state === 'lost').sort((a, b) => (a.depth ?? 0) - (b.depth ?? 0));
     for (const n of lost) {
       const at = n.restartLost;
       delete n.restartLost;            // decided once per restart, whatever the outcome
-      let why = this.restartBlock(n);
+      // A deliberate update (pause then update, or Update): said so, and its own allowance.
+      const upd = n.updateRestart ?? null;
+      delete n.updateRestart;
+      let why = this.restartBlock(n, upd);
       if (!why) { try { why = await check(n); } catch (e) { why = e?.message ?? String(e); } }
       if (!why) {
         const now = this.now();
-        n.restartResumes = [...(n.restartResumes ?? []).filter((t) => now - t < RESTART_RESUME_WINDOW_MS), now];
+        const key = upd ? 'updateResumes' : 'restartResumes';
+        n[key] = [...(n[key] ?? []).filter((t) => now - t < RESTART_RESUME_WINDOW_MS), now];
         this.setState(n, 'working', null);
         this.armBudget(n);
-        const text = restartText(at);
+        const text = upd ? updateText(upd.at ?? at, upd.reason) : restartText(at);
         try {
           this.o.emit(n.sid, { k: 'user', text, by: 'restart' });
-          this.o.launch(n, [{ type: 'text', text }], { resume: true });
+          // A message that was queued for it when the pause stopped it rides along.
+          let more = [];
+          try { more = extra(n) ?? []; } catch { more = []; }
+          this.o.launch(n, [{ type: 'text', text }, ...more], { resume: true });
         } catch (e) { why = `the resume failed: ${e?.message ?? e}`; this.log(`resume of ${n.sid.slice(0, 8)} failed: ${e?.stack ?? e}`); }
         if (!why) {
-          this.log(`worker ${n.sid.slice(0, 8)} resumed after the runner restart`);
-          this.tell(n, { kind: 'restart', text: 'the runner restarted while it was working; resumed automatically in its own session and worktree, told to continue its task' });
+          this.log(`worker ${n.sid.slice(0, 8)} resumed after the runner ${upd ? 'update' : 'restart'}`);
+          this.tell(n, { kind: 'restart', text: upd
+            ? `runner updated; resumed (${upd.reason ?? 'runner update'}): automatically, in its own session and worktree, told to continue its task`
+            : 'the runner restarted while it was working; resumed automatically in its own session and worktree, told to continue its task' });
           out.push({ sid: n.sid, resumed: true });
           continue;
         }
         clearTimeout(this.timers.get(n.sid));
       }
-      this.setState(n, 'lost', `the runner restarted while this was running; not resumed: ${why}`);
-      this.log(`worker ${n.sid.slice(0, 8)} NOT resumed after the runner restart: ${why}`);
+      const what = upd ? `the runner updated while this was running (${upd.reason ?? 'runner update'})` : 'the runner restarted while this was running';
+      this.setState(n, 'lost', `${what}; not resumed: ${why}`);
+      this.log(`worker ${n.sid.slice(0, 8)} NOT resumed after the runner ${upd ? 'update' : 'restart'}: ${why}`);
       const keep = n.branch ? ` Its branch ${n.branch}${n.worktree ? ` and worktree ${n.worktree}` : ''} are kept.` : '';
-      this.tell(n, { kind: 'restart', text: `LOST: the runner restarted while it was working and it was NOT resumed: ${why}.${keep}` });
+      this.tell(n, { kind: 'restart', text: upd
+        ? `LOST: the runner updated while it was working (${upd.reason ?? 'runner update'}) and it was NOT resumed: ${why}.${keep}`
+        : `LOST: the runner restarted while it was working and it was NOT resumed: ${why}.${keep}` });
       out.push({ sid: n.sid, resumed: false, why });
     }
     if (!lost.length) return out;
@@ -690,7 +771,7 @@ export class Team {
   }
 
   /** Why a lost worker must not be resumed by itself, or null. */
-  restartBlock(n) {
+  restartBlock(n, upd = null) {
     const p = this.get(n.parent);
     if (!p) return 'its manager is no longer known here';
     if (p.retired || ['stopped', 'rotated', 'done', 'failed', 'merged'].includes(p.state)) return `its manager is ${p.retired ? 'archived' : p.state}`;
@@ -703,6 +784,12 @@ export class Team {
     const now = this.now();
     if (n.budget?.minutes && n.started && now - n.started >= n.budget.minutes * 60_000) return `its time budget (${n.budget.minutes} min) is used up`;
     if (n.budget?.units && (n.usage?.units ?? 0) > n.budget.units) return 'its usage budget is used up';
+    if (upd) {
+      // An update is deliberate: only its own allowance applies, never the crash cap.
+      const ups = (n.updateResumes ?? []).filter((t) => now - t < RESTART_RESUME_WINDOW_MS);
+      if (ups.length >= UPDATE_RESUME_CAP) return `already resumed ${ups.length} times after runner updates in 24 h`;
+      return null;
+    }
     const recent = (n.restartResumes ?? []).filter((t) => now - t < RESTART_RESUME_WINDOW_MS);
     if (recent.length >= RESTART_RESUME_CAP) return `already resumed ${recent.length} times after runner restarts in 24 h (a crash loop?)`;
     return null;
