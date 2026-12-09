@@ -12,11 +12,16 @@
     succeeded) restarts at once on the new code. Any other exit restarts
     after a backoff: 5 s, doubling while the runner keeps dying within a
     minute, capped at 5 min.
-  * Before each start, if runner\node_modules is missing or older than
-    runner\package-lock.json, it runs `npm ci --omit=dev` first. That is what
-    makes the first (bootstrap) update safe: it installs only after the old
-    runner, and the claude.exe its sessions run from node_modules, are gone.
-    Windows will not delete a running .exe.
+  * Before each start it runs `node src\deps.mjs ensure`: runner\node_modules
+    must be a junction to a complete install (runner\.deps\<lockhash>-<id>)
+    of the current package-lock.json. If it is not, a new install is built by
+    `npm ci --omit=dev` in a fresh directory and the junction repointed; an
+    old-layout plain node_modules directory is moved aside (nothing runs from
+    it now: the old runner is stopped). npm never runs inside the live
+    node_modules: on 2026-12-09 an in-place `npm ci` died on EPERM at a
+    running claude.exe after emptying most of it. If ensure fails, the runner
+    starts on what is there and the [deps] lines in the log say why;
+    repair-node-modules.ps1 rebuilds by hand.
   * At its own start it stops any runner left from before (a node.exe running
     main.mjs with --config or casa-runner in its command line), so a restart
     of the task, or the switch from an older task, never leaves two runners
@@ -104,8 +109,6 @@ if (-not $Node) {
   if (-not $cmd) { Write-Log 'supervisor: node.exe is not on PATH; pass -Node <path>. Exiting.'; exit 1 }
   $Node = $cmd.Source
 }
-$Npm = Join-Path (Split-Path -Parent $Node) 'npm.cmd'
-if (-not (Test-Path -LiteralPath $Npm)) { $Npm = 'npm.cmd' }
 
 function Stop-OldRunners {
   $procs = @(Get-CimInstance Win32_Process -Filter "Name = 'node.exe'" -ErrorAction SilentlyContinue |
@@ -118,17 +121,15 @@ function Stop-OldRunners {
 }
 
 function Install-DepsIfStale {
-  $lock = Join-Path $RunnerDir 'package-lock.json'
-  $stamp = Join-Path $RunnerDir 'node_modules\.package-lock.json'   # npm writes it at every install
-  if ((Test-Path -LiteralPath $stamp) -and ((Get-Item -LiteralPath $stamp -Force).LastWriteTimeUtc -ge (Get-Item -LiteralPath $lock -Force).LastWriteTimeUtc)) { return }
-  Write-Log 'supervisor: node_modules is missing or older than package-lock.json: npm ci --omit=dev'
-  Push-Location -LiteralPath $RunnerDir
+  # src/deps.mjs runs npm itself (npm.cmd beside this node), only ever in a new install directory.
+  $nodeDir = Split-Path -Parent $Node
+  if ($nodeDir -and -not (($env:Path -split ';') -contains $nodeDir)) { $env:Path = $nodeDir + ';' + $env:Path }
   try {
-    & $Npm ci --omit=dev --no-audit --no-fund 2>&1 | ForEach-Object { Write-Out $_ '[npm] ' }
-    Write-Log ("supervisor: npm ci exited {0}" -f $LASTEXITCODE)
+    & $Node (Join-Path $RunnerDir 'src\deps.mjs') ensure 2>&1 | ForEach-Object { Write-Out $_ }
+    if ($LASTEXITCODE -ne 0) { Write-Log ("supervisor: dependency check exited {0}; starting the runner on what is there (see the [deps] lines; runner\windows\repair-node-modules.ps1 rebuilds them)" -f $LASTEXITCODE) }
   } catch {
-    Write-Log ("supervisor: npm ci could not run: {0}" -f $_)
-  } finally { Pop-Location }
+    Write-Log ("supervisor: dependency check could not run: {0}" -f $_)
+  }
 }
 
 Write-Log ("supervisor: up (pid {0}); runner {1}; config {2}; node {3}" -f $PID, $RunnerDir, $Config, $Node)

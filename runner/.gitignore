@@ -1,0 +1,4 @@
+/node_modules
+/.deps/
+/node_modules.legacy-*
+/.node_modules.tmp-*

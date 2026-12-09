@@ -4,10 +4,13 @@
  *
  *   check()  the tree may be updated: a git checkout, on main, nothing modified.
  *            Fast; runs inside casa's request, so a refusal is the reply.
- *   apply()  fetch, fast-forward to origin/main, `npm ci --omit=dev`, and a
- *            smoke check that the NEW code loads and parses the LIVE config.
- *            Any failure resets to the old commit and reinstalls, and the
- *            runner stays up on the code it already has in memory.
+ *   apply()  fetch; install origin/main's dependencies into a NEW directory
+ *            and point node_modules at it (src/deps.mjs: the live install is
+ *            never deleted or rewritten in place); fast-forward; and a smoke
+ *            check that the NEW code loads and parses the LIVE config. Any
+ *            failure points node_modules back, resets to the old commit,
+ *            checks the old install still imports, and the runner stays up on
+ *            the code it already has in memory.
  *
  * On success the runner exits with EXIT_UPDATED and its supervisor starts the
  * new code: systemd's Restart=always on CT105, runner/windows/casa-runner.ps1
@@ -18,14 +21,14 @@
  */
 import { exec, execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { relative } from 'node:path';
+import { DEPS, Deps, lockHash, tailLines } from './deps.mjs';
 
 /** The exit code that means "updated, start me again". Distinct from 64 (usage) and 78 (refused env). */
 export const EXIT_UPDATED = 42;
 /** runner/ in this checkout: where package.json and src/ live. */
 export const RUNNER_DIR = fileURLToPath(new URL('..', import.meta.url));
 export const BRANCH = 'main';
-const NPM_CI = ['ci', '--omit=dev', '--no-audit', '--no-fund'];
-const NPM_TIMEOUT_MS = 15 * 60_000;
 
 /**
  * The smoke check, run by the NEW code's node in runner/: every module but the
@@ -63,6 +66,18 @@ export function updateEnv(base, parent) {
   return env;
 }
 
+/**
+ * An error for casa's card (which keeps 1500 characters and shows the first
+ * line): the summary first, then as much of npm's tail as fits, newest last.
+ */
+export function fit(summary, output, max = 1500) {
+  if (!output) return String(summary).slice(0, max);
+  const head = `${summary}\nnpm said (last lines):\n`;
+  const lines = String(output).split('\n');
+  while (lines.length && head.length + lines.join('\n').length > max) lines.shift();
+  return (head + lines.join('\n')).slice(0, max);
+}
+
 /** The last few lines of whatever a failed command said. */
 function tail(s, n = 6) {
   const lines = String(s ?? '').split(/\r?\n/).map((l) => l.trimEnd())
@@ -82,6 +97,8 @@ export function makeRun({ env, platform = process.platform } = {}) {
       const label = [cmd === process.execPath ? 'node' : cmd, ...args.map((x) => (x.length > 80 ? '<script>' : x))].join(' ');
       const e = new Error(`${label}: ${tail(stderr) || tail(stdout) || err.message}`.slice(0, 1500));
       e.exitCode = err.code;
+      // npm's own words: the last 40 lines (its debug log file is one of only ten kept).
+      if (cmd === 'npm') e.output = tailLines(stderr, 40) || tailLines(stdout, 40);
       reject(e);
     };
     const o = { cwd, env, timeout: timeoutMs, maxBuffer: 32 << 20, windowsHide: true };
@@ -103,6 +120,7 @@ export class Updater {
     this.dir = o.runnerDir ?? RUNNER_DIR;
     this.configPath = o.configPath ?? null;
     this.node = o.node ?? process.execPath;
+    this.deps = o.deps ?? new Deps({ dir: this.dir, run: this.run, node: this.node, fs: o.fs, renameRetryMs: o.renameRetryMs });
   }
 
   async git(args, o = {}) { return (await this.run('git', args, { cwd: this.root ?? this.dir, ...o })).stdout.trim(); }
@@ -168,27 +186,50 @@ export class Updater {
       return ahead ? { ok: true, changed: false, from, to: from, commits: 0 } : { ok: false, changed: false, from, to: from, error: why, rolledBack: false, rollbackError: null };
     }
     const commits = Number(await this.git(['rev-list', '--count', `${from}..${target}`]).catch(() => NaN));
+    // What has changed so far, undone in reverse on failure.
+    let prev = null; let merged = false;
     try {
       await beforeChange();
+      // 1. The target's dependencies, installed beside the live ones (src/deps.mjs):
+      //    built from the target's package.json + lockfile read out of git, BEFORE
+      //    the checkout moves, in a fresh directory nothing runs from. A failure
+      //    here has changed nothing at all.
+      const prefix = await this.git(['rev-parse', '--show-prefix'], { cwd: this.dir });
+      const blob = async (f) => (await this.run('git', ['show', `${target}:${prefix}${f}`], { cwd: this.root ?? this.dir })).stdout;
+      const pkg = await blob('package.json');
+      const lock = await blob('package-lock.json');
+      const found = await this.deps.findBuilt(lockHash(lock));
+      say('npm', found ? `Dependencies unchanged; reusing ${relative(this.dir, found)}` : 'npm ci --omit=dev into a new install directory (the live node_modules is not touched)');
+      const built = found ? { path: found } : await this.deps.prepare({ pkg, lock, npmrc: await this.deps.npmrc() });
+      // 2. node_modules -> the new install. Repointing a link never touches the
+      //    old install; a legacy plain directory that cannot be moved aside
+      //    throws here, still before any change.
+      prev = await this.deps.point(built.path);
       say('merge', `Moving ${short(from)} → ${short(target)}${Number.isFinite(commits) ? ` (${commits} commit${commits === 1 ? '' : 's'})` : ''}`);
       // The SHA, not the ref: a fetch racing this one cannot change what lands.
+      merged = true;
       await this.git(['merge', '--ff-only', '--quiet', target]);
-      say('npm', 'npm ci --omit=dev');
-      await this.run('npm', NPM_CI, { cwd: this.dir, timeoutMs: NPM_TIMEOUT_MS });
       say('smoke', 'Checking the new code loads and reads this machine\'s config');
       await this.run(this.node, ['--check', 'src/main.mjs'], { cwd: this.dir });
       await this.run(this.node, ['--input-type=module', '-e', SMOKE, ...(this.configPath ? [this.configPath] : [])], { cwd: this.dir, timeoutMs: 120_000 });
       const now = await this.git(['rev-parse', 'HEAD']);
       if (now !== target) throw new Error(`HEAD is ${short(now)} after the merge, expected ${short(target)}`);
     } catch (e) {
-      say('rollback', `Failed: ${String(e.message).split('\n')[0].slice(0, 200)}. Rolling back to ${short(from)}`);
-      let rollbackError = null;
-      try {
-        await this.git(['reset', '--hard', '--quiet', from]);
-        await this.run('npm', NPM_CI, { cwd: this.dir, timeoutMs: NPM_TIMEOUT_MS });
-      } catch (r) { rollbackError = r.message; }
-      say('failed', rollbackError ? `ROLLBACK FAILED: ${rollbackError.split('\n')[0].slice(0, 200)}. The runner is still running ${short(from)} from memory, but its checkout needs a hand before the next restart.` : `Rolled back; still on ${short(from)}`);
-      return { ok: false, changed: false, from, to: from, error: e.message, rolledBack: !rollbackError, rollbackError };
+      const touched = merged || !!prev;
+      const output = e.output ?? null;
+      const error = fit(e.message, output);
+      say('rollback', `Failed: ${String(e.message).split('\n')[0].slice(0, 200)}. ${touched ? `Rolling back to ${short(from)}` : 'Nothing was changed'}`);
+      const problems = [];
+      if (prev) { try { await this.deps.restore(prev); } catch (r) { problems.push(`node_modules could not be pointed back (${r.message})`); } }
+      if (merged) { try { await this.git(['reset', '--hard', '--quiet', from]); } catch (r) { problems.push(`git reset to ${short(from)} failed (${String(r.message).split('\n')[0]})`); } }
+      // Whatever happened above: does the old code's node_modules still work?
+      const missing = await this.deps.missing();
+      if (missing.length) problems.push(`runner/node_modules is missing ${missing.join(', ')}`);
+      const rollbackError = problems.length ? problems.join('; ') : null;
+      say('failed', rollbackError
+        ? `ROLLBACK FAILED: ${rollbackError}. The runner is still running ${short(from)} from memory, but needs a hand before its next restart: run \`node src/deps.mjs repair\` in runner/ (Windows: runner\\windows\\repair-node-modules.ps1)${merged ? ` and check the checkout is at ${short(from)}` : ''}.`
+        : `${merged || prev ? 'Rolled back' : 'Nothing changed'}; still on ${short(from)}; node_modules checked: ${DEPS.join(', ')} import`);
+      return { ok: false, changed: false, from, to: from, error, output, rolledBack: !rollbackError, rollbackError };
     }
     say('done', `Updated ${short(from)} → ${short(target)}; restarting`);
     return { ok: true, changed: true, from, to: target, commits };
