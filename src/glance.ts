@@ -83,6 +83,8 @@ export function glanceItem(x: PersonLive, opts: {
   offline?: string | null;
 }): GlanceItem {
   const { now, clock } = opts;
+  /* No age on a lock-screen line, so a reading over 3 h old is left out rather than shown as current. */
+  const battery = x.battery_at != null && now - x.battery_at < 3 * 3_600_000 ? x.battery : null;
   const first = firstName(x.name);
   const home = x.state === 'home';
   const atPlace = !!x.place_id && !home && !x.gap && x.state !== 'unknown';
@@ -121,7 +123,7 @@ export function glanceItem(x: PersonLive, opts: {
     where = area ? `${area.label}${since}` : `Out${since}`;
     wherePriv = `Out${since}`;
   }
-  const tail = offline ? '' : `${x.paused || state === 'unknown' ? '' : asOf}${pct(x.battery)}`;
+  const tail = offline ? '' : `${x.paused || state === 'unknown' ? '' : asOf}${pct(battery)}`;
 
   let sayWhere: string;
   if (x.paused) sayWhere = `${first} has paused location sharing.`;
@@ -134,7 +136,7 @@ export function glanceItem(x: PersonLive, opts: {
           : rest ? (area?.at ? `${first} has been ${area.at} since ${clock(rest, now)}.` : `${first} has been here since ${clock(rest, now)}.`)
             : area?.at ? `${first} is ${area.at}${since}.` : `${first} is out${since}.`;
     const stale = asOf ? ` That was as of ${clock(x.last_ms!, now)}.` : '';
-    const bat = x.battery != null && Number.isFinite(x.battery) ? ` Battery ${Math.round(x.battery)} percent.` : '';
+    const bat = battery != null && Number.isFinite(battery) ? ` Battery ${Math.round(battery)} percent.` : '';
     sayWhere = base + stale + bat;
   }
 
@@ -149,7 +151,7 @@ export function glanceItem(x: PersonLive, opts: {
   return {
     key: x.key, name: x.name, kind: x.kind, is_me: opts.isMe, state,
     place_name: x.paused ? null : x.place_name, since_ms: x.since_ms, last_ms: x.last_ms,
-    battery: x.battery, stale: offline ? true : x.stale && !x.held, heading_home: eta,
+    battery, stale: offline ? true : x.stale && !x.held, heading_home: eta,
     line: `${where}${tail}`, line_private: `${wherePriv}${tail}`,
     say_where: sayWhere, say_home: sayHome,
   };

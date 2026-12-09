@@ -72,6 +72,8 @@ export interface MsgLive {
   area?: { at: string | null } | null;
   last_ms: number | null;
   battery: number | null;
+  /** When `battery` was read; a reading over 3 h old is not sent as current. */
+  battery_at?: number | null;
   kind: 'person' | 'tracker';
 }
 
@@ -141,7 +143,7 @@ export function okayBody(name: string, live: MsgLive | null, paused: boolean, no
   if (paused) return `${who} is okay · sharing is paused`;
   if (!live || live.last_ms == null) return `${who} is okay · no recent location`;
   const where = live.place_name ? `at ${live.place_name}` : live.area?.at ? live.area.at : live.geocode ? `near ${live.geocode}` : 'out and about';
-  const bat = live.battery != null ? ` · 🔋 ${Math.round(live.battery)}%` : '';
+  const bat = live.battery != null && !(live.battery_at != null && Date.now() - live.battery_at > 3 * 3_600_000) ? ` · 🔋 ${Math.round(live.battery)}%` : '';
   return `${who} is okay · ${where}, ${agoWords(live.last_ms, now)}${bat}`;
 }
 

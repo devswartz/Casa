@@ -873,6 +873,23 @@ const charging = (p) => {
 };
 
 /**
+ * HOW OLD A BATTERY READING IS (never a bare number that looks live).
+ * Under 30 min: current. 30 min to 3 h: the age is added and the figure dimmed.
+ * Over 3 h, or no time known: "last known 100% (5h ago)". `battery_at` comes
+ * from the server; the fix time is not a stand-in because a phone can be
+ * heard from without telling its battery.
+ */
+export const BATT_OLD_MS = 30 * 60000;
+export const BATT_LAST_KNOWN_MS = 3 * 3600000;
+export function battAge(p, now = Date.now()) {
+  const at = num(p.battery_at);
+  if (at == null) return { level: 'last', ago: '' };
+  const d = Math.max(0, now - at);
+  const a = ago(d);
+  return d >= BATT_LAST_KNOWN_MS ? { level: 'last', ago: a } : d >= BATT_OLD_MS ? { level: 'old', ago: a } : { level: 'ok', ago: '' };
+}
+
+/**
  * Battery, or nothing at all.
  *
  * A phone whose companion app has its sensors switched off at the app level
@@ -883,9 +900,15 @@ function batteryHtml(p) {
   const b = num(p.battery);
   if (b == null) return '';
   const pct = Math.max(0, Math.min(100, Math.round(b)));
-  const chg = charging(p);
-  return `<span class="people-batt${pct <= 20 && !chg ? ' low' : ''}">
-      <b>${pct}<i>%</i></b>
+  const a = battAge(p);
+  /* A stale reading says nothing about charging or low: both are claims about now. */
+  const chg = a.level === 'ok' && charging(p);
+  const low = a.level === 'ok' && pct <= 20 && !chg;
+  const head = a.level === 'last'
+    ? `<b>last known ${pct}<i>%</i>${a.ago ? ` (${esc(a.ago)})` : ''}</b>`
+    : `<b>${pct}<i>%</i>${a.ago ? ` · ${esc(a.ago)}` : ''}</b>`;
+  return `<span class="people-batt${low ? ' low' : ''}${a.level === 'ok' ? '' : ` batt-${a.level}`}">
+      ${head}
       <span class="people-bar"><i style="width:${Math.max(4, pct)}%"></i></span>
       ${chg ? `<s>${svg('bolt')}charging</s>` : ''}
     </span>`;
@@ -1073,7 +1096,10 @@ const battChip = (p) => {
   const b = num(p.battery);
   if (b == null) return '';
   const pct = Math.max(0, Math.min(100, Math.round(b)));
-  return `<span class="map-batt${pct <= 20 && !charging(p) ? ' low' : ''}" aria-label="Battery ${pct} percent">${pct}%</span>`;
+  const a = battAge(p);
+  const low = a.level === 'ok' && pct <= 20 && !charging(p);
+  const txt = a.level === 'last' ? `last known ${pct}%${a.ago ? ` (${a.ago})` : ''}` : a.ago ? `${pct}% · ${a.ago}` : `${pct}%`;
+  return `<span class="map-batt${low ? ' low' : ''}${a.level === 'ok' ? '' : ` batt-${a.level}`}" aria-label="Battery ${esc(txt)}">${esc(txt)}</span>`;
 };
 
 export function mapHandleHtml(st) {

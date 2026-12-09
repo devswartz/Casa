@@ -38,6 +38,8 @@ export interface LiveRow {
   accuracy: number | null;
   last_ms: number | null;
   battery: number | null;
+  /** When `battery` was read. Absent (tests, older rows): the fix time stands in. */
+  battery_at?: number | null;
   battery_state: string | null;
   paused?: unknown;
   /** Collars: the device's own last report (People.live report_ms). */
@@ -106,6 +108,21 @@ export function staleFor(row: Pick<LiveRow, 'kind'>, phoneStaleMs: number): numb
 
 // ------------------------------------------------------------ battery ---
 
+/**
+ * How old a PHONE's battery reading may be and still count for the low-battery
+ * alert (fire or re-arm). Older: no decision either way. The collar keeps its
+ * own rule (`staleFor`, unchanged); the browser dims at 30 min and says
+ * "last known" at 3 h (web/assets/map-view.js).
+ */
+export const PHONE_BATTERY_FRESH_MS = 2 * HOUR;
+
+/** The reading itself is recent enough: a phone's by its own stamp, a collar's by the fix rule alone. */
+function battFresh(row: LiveRow, now: number): boolean {
+  if (row.kind === 'tracker') return true;
+  const t = row.battery_at === undefined ? row.last_ms : row.battery_at;
+  return finite(t) && t <= now + FUTURE_TOLERANCE_MS && now - t <= PHONE_BATTERY_FRESH_MS;
+}
+
 export const REARM_PCT = 30;
 export const LOW_BATT_VALUES = ['10', '15', '20'];
 
@@ -120,7 +137,7 @@ export type BattResult =
  */
 export function batteryLow(row: LiveRow, threshold: number, now: number, staleMs: number): BattResult {
   if (row.paused) return { ok: false, why: 'paused' };
-  if (!fresh(row, now, staleMs)) return { ok: false, why: 'stale' };
+  if (!fresh(row, now, staleMs) || !battFresh(row, now)) return { ok: false, why: 'stale' };
   if (!finite(row.battery) || row.battery < 0 || row.battery > 100) return { ok: false, why: 'no_reading' };
   const st = (row.battery_state ?? '').toLowerCase();
   if (st === 'charging' || st === 'full') return { ok: false, why: 'charging' };
@@ -130,7 +147,7 @@ export function batteryLow(row: LiveRow, threshold: number, now: number, staleMs
 
 /** A reading that ends a discharge cycle: charging, or well back up. Fresh only. */
 export function rearms(row: LiveRow, now: number, staleMs: number): boolean {
-  if (row.paused || !fresh(row, now, staleMs) || !finite(row.battery)) return false;
+  if (row.paused || !fresh(row, now, staleMs) || !battFresh(row, now) || !finite(row.battery)) return false;
   const st = (row.battery_state ?? '').toLowerCase();
   return st === 'charging' || st === 'full' || row.battery >= REARM_PCT;
 }

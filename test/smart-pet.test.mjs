@@ -41,6 +41,16 @@ test('batteryLow: fires on a fresh, low, discharging reading; every bad-data cas
   assert.deepEqual(batteryLow(row({ battery_state: null }), 15, NOON, 45 * MIN), { ok: true, pct: 15, notCharging: false });
 });
 
+test('a phone battery reading older than 2 h neither fires nor re-arms, however fresh the fix; a collar is unchanged', () => {
+  const oldAt = NOON - 3 * HOUR;
+  assert.equal(batteryLow(row({ battery_at: oldAt }), 15, NOON, 45 * MIN).why, 'stale');
+  assert.equal(batteryLow(row({ battery_at: null }), 15, NOON, 45 * MIN).why, 'stale', 'no timestamp: unknown age');
+  assert.equal(batteryLow(row({ battery_at: NOON - 10 * MIN }), 15, NOON, 45 * MIN).ok, true);
+  assert.equal(rearms(row({ battery: 100, battery_at: oldAt }), NOON, 45 * MIN), false);
+  assert.equal(rearms(row({ battery: 100, battery_at: NOON - MIN }), NOON, 45 * MIN), true);
+  assert.equal(batteryLow(row({ kind: 'tracker', battery_at: oldAt }), 15, NOON, 12 * HOUR).ok, true, 'collar rule untouched');
+});
+
 test('batteryLow wording: "Vida\'s phone is at 15%, not charging"; unsure and collar variants make no false claim', () => {
   const t = (w, self = false) => smartText({ kind: 'low_batt', who: 'Vida', ...w }, 0, self).title;
   assert.match(t({ pct: 15, notCharging: true }), /^Vida's phone is at 15%, not charging/);

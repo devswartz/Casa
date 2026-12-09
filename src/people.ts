@@ -222,6 +222,8 @@ export interface PersonLive {
   distance_m: number | null;
   bearing: string | null;
   battery: number | null;
+  /** When `battery` was read (HA sensor report time, else the fix it rode on); null when no battery. */
+  battery_at: number | null;
   battery_state: string | null;
   geocode: string | null;
   /**
@@ -3690,7 +3692,7 @@ export class People {
       accuracy: last?.accuracy ?? null,
       distance_m: distance,
       bearing,
-      battery: this.batteryOf(cfg, last),
+      ...this.batteryOf(cfg, last),
       battery_state: this.batteryState(cfg),
       geocode: this.entityState(cfg.geocode),
       area: last && placeId === null && !unreported && !paused ? areaOf(last.lat, last.lon) : null,
@@ -3754,14 +3756,19 @@ export class People {
     return s.state;
   }
 
-  private batteryOf(cfg: PersonConfig, last: PointRow | undefined): number | null {
+  private batteryOf(cfg: PersonConfig, last: PointRow | undefined): { battery: number | null; battery_at: number | null } {
     // The null check has to be explicit: `Number(null)` is 0, not NaN, so a
     // missing entity reported every phone as flat until the test caught it.
     const raw = this.entityState(cfg.battery);
-    if (raw !== null && Number.isFinite(Number(raw))) return Math.round(Number(raw));
+    if (raw !== null && Number.isFinite(Number(raw))) {
+      const st = this.ha.states.get(cfg.battery!);
+      const t = Date.parse(String(st?.last_reported ?? st?.last_updated ?? ''));
+      return { battery: Math.round(Number(raw)), battery_at: Number.isFinite(t) ? t : null };
+    }
     // The companion app also puts battery_level on the tracker itself on some
-    // versions, which is the only reading Vida has any chance of having.
-    return last?.battery ?? null;
+    // versions, which is the only reading Vida has any chance of having. It is
+    // as old as the fix it rode on, and says so: a number with no age looks live.
+    return last?.battery != null ? { battery: last.battery, battery_at: last.ts } : { battery: null, battery_at: null };
   }
 
   /**

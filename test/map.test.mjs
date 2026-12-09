@@ -99,7 +99,7 @@ const fix = (atMin, m) => ({ ts: T0 + atMin * MIN, ...north(m), accuracy: 10 });
 const DEVON = {
   key: 'devon', name: 'Devon', is_me: true, kind: 'person', locate: true,
   place_id: null, place_name: null, lat: HOME.lat, lon: HOME.lon,
-  distance_m: 4184, bearing: 'NNW', battery: 46, battery_state: null,
+  distance_m: 4184, bearing: 'NNW', battery: 46, battery_at: Date.now(), battery_state: null,
   last_ms: T0, since_ms: T0, stale: false, gap: false, accuracy: 12, state: 'away',
 };
 const VIDA = {
@@ -112,7 +112,7 @@ const VIDA = {
 const MILEY = {
   key: 'miley', name: 'Miley', is_me: false, kind: 'tracker', locate: false,
   place_id: 'home', place_name: 'Home', lat: HOME.lat, lon: HOME.lon,
-  distance_m: 0, bearing: null, battery: 72, battery_state: 'charging',
+  distance_m: 0, bearing: null, battery: 72, battery_at: Date.now(), battery_state: 'charging',
   last_ms: T0 - 20 * MIN, since_ms: T0 - 9 * HOUR, stale: false, gap: false,
   accuracy: 8, state: 'home',
 };

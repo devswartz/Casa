@@ -196,7 +196,7 @@ const AREA = { label: 'Near Oshkosh, WI', place: 'Oshkosh, WI', town: 'Oshkosh',
 const clock = (ms) => new Date(ms).toISOString().slice(11, 16);
 const row = (over = {}) => ({
   key: 'vida', name: 'Vida Swartz', state: 'away', place_id: null, place_name: null, since_ms: T0 - 3_600_000,
-  lat: 1, lon: 1, accuracy: 10, distance_m: 9000, bearing: null, battery: 54, battery_state: null, geocode: null,
+  lat: 1, lon: 1, accuracy: 10, distance_m: 9000, bearing: null, battery: 54, battery_at: T0, battery_state: null, geocode: null,
   area: AREA, last_ms: T0 - 30_000, speed_mps: null, speed_src: null, stale: false, held: false, held_by: null,
   rest_since_ms: null, gap: false, source: 'casa:ios', kind: 'person', locate: true, paused: null, ...over,
 });

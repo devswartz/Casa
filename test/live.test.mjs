@@ -40,7 +40,7 @@ function liveRow(key, over = {}) {
   const pc = ROSTER.find((p) => p.key === key);
   return {
     key, name: pc.name, state: 'away', place_id: null, place_name: null, since_ms: T0 - 3_600_000,
-    lat: 29.9, lon: -97, accuracy: 10, distance_m: null, bearing: null, battery: 54, battery_state: null,
+    lat: 29.9, lon: -97, accuracy: 10, distance_m: null, bearing: null, battery: 54, battery_at: T0 - 30_000, battery_state: null,
     geocode: null, last_ms: T0 - 30_000, speed_mps: null, speed_src: null, stale: false, held: false, gap: false,
     source: 'casa', kind: key === 'miley' ? 'tracker' : 'person', locate: true, paused: null, ...over,
   };
