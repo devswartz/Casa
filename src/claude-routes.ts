@@ -16,7 +16,7 @@ import type { Push } from './push.js';
 import { HandoffError, type Source, type Target } from './handoff.js';
 import { otherAccount } from './account-view.js';
 import {
-  AGENT_NAME, DrainingError, EVENT_PAGE, emptyPrompt, limitsProblem, LiveSessionsError, MODES, ManagerExistsError, OfflineError, ProjectAddError, ReadOnlyError, RunnerBusyError, UpdateUnavailableError, WakeUnavailableError, WorkerReadOnlyError, teamView, teamUsage,
+  AGENT_NAME, DrainingError, EVENT_PAGE, emptyPrompt, limitsProblem, LiveSessionsError, MODES, PAUSE_DEFAULT_MIN, PAUSE_MAX_MIN, ManagerExistsError, OfflineError, ProjectAddError, ReadOnlyError, RunnerBusyError, UpdateUnavailableError, WakeUnavailableError, WorkerReadOnlyError, teamView, teamUsage,
   type ClaudeHub, type FileIn, type ImageIn, type Mode, type SessionRow,
 } from './claude.js';
 import { archivePlan, canRetire, deleteTree, treeOf, deletedIds, hiddenProjects, setArchived, setProjectHidden, stopTree, watchForWake } from './claude-archive.js';
@@ -371,6 +371,36 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
     const force = req.body?.force === true;
     log(p, req, req.params.runner, { update: true, force });
     try { return reply.code(202).send(await hub!.updateRunner(req.params.runner, { force, by: p.user })); } catch (err) { return fail(reply, err); }
+  });
+
+  /**
+   * Pause then update (op pause, feature pause1): the default "Update when
+   * idle". Every session mid-turn on that machine is told to commit, note its
+   * state and end its turn at a safe point; nothing is refused. The runner
+   * updates at the first moment no session is mid-turn, or after `minutes`
+   * (default 10, 1-120) at the latest, stopping what still runs at a safe
+   * point and resuming it after the restart. `on: false` cancels. A runner
+   * without pause1 gets the strict drain instead (`fallback: "drain"`).
+   * 200 {runner, pause, update, drain?, fallback?}. In the runner's memory
+   * only. Audited here and with the outcome (claude.runner_pause).
+   */
+  app.post<{ Params: { runner: string }; Body: { on?: unknown; update?: unknown; minutes?: unknown; from?: string; as?: string } }>('/api/v1/claude/runners/:runner/pause', async (req, reply) => {
+    const p = gate(req, reply);
+    if (!p) return;
+    const b = req.body ?? {};
+    const agent = agentOf(p, b, reply);
+    if (agent === false) return;
+    if (b.on !== undefined && typeof b.on !== 'boolean') return reply.code(400).send({ error: 'bad_on', detail: 'on: true or false' });
+    if (b.update !== undefined && b.update !== true) return reply.code(400).send({ error: 'bad_update', detail: 'a pause is always for an update (update: true); use /drain to hold new sessions without one' });
+    if (b.minutes !== undefined && b.minutes !== null && (typeof b.minutes !== 'number' || !Number.isFinite(b.minutes) || b.minutes < 1 || b.minutes > PAUSE_MAX_MIN)) {
+      return reply.code(400).send({ error: 'bad_minutes', detail: `minutes: a number from 1 to ${PAUSE_MAX_MIN}` });
+    }
+    if (!hub!.entries.some((e) => e.id === req.params.runner)) return notFound(reply);
+    const on = b.on !== false;
+    const minutes = typeof b.minutes === 'number' ? b.minutes : PAUSE_DEFAULT_MIN;
+    if (agent) logAgent(p, req, agent, req.params.runner, { pause: on, minutes });
+    else log(p, req, req.params.runner, { pause: on, minutes });
+    try { return await hub!.pauseRunner(req.params.runner, { on, minutes, by: agent ?? p.user }); } catch (err) { return fail(reply, err); }
   });
 
   /**

@@ -737,7 +737,7 @@ export interface Usage { windows: Record<string, { utilization: number; resetsAt
  */
 export const PROTOCOL = 1;
 /** Frame kinds this casa accepts beyond v1's originals; sent in `welcome`. */
-export const FEATURES = ['scan1', 'team1', 'handoff1', 'accounts1', 'update1', 'xproj1', 'projects1', 'browse1', 'resume1', 'mkdir1', 'drain1', 'limits1'] as const;
+export const FEATURES = ['scan1', 'team1', 'handoff1', 'accounts1', 'update1', 'xproj1', 'projects1', 'browse1', 'resume1', 'mkdir1', 'drain1', 'limits1', 'pause1'] as const;
 
 /**
  * A runner's accounts (runner/src/accounts.mjs summary()): never a token.
@@ -783,6 +783,8 @@ export interface RunnerHello {
   updating?: string | null;
   /** `drain1`: the runner's drain (op drain), or the last drain's refused update; null when none. */
   drain?: RunnerDrain | null;
+  /** `pause1`: the runner's pause then update (op pause), or the last pause's refused update; null when none. */
+  pause?: RunnerPause | null;
   /** `limits1`: every project's team limits (config, live, effective). */
   project_limits?: ProjectLimits[] | null;
 }
@@ -799,6 +801,35 @@ export interface RunnerDrain {
   sessions?: { sid: string; title: string | null; status: string; role: string }[];
   error?: string; at?: number | null;
 }
+/**
+ * A runner's pause then update (runner/src/runner.mjs setPause): every
+ * session mid-turn was told to reach a safe point and end its turn; nothing
+ * is refused. The runner updates at the first moment nothing is mid-turn, or
+ * at `deadline` (ms), stopping what still runs at a safe point and resuming
+ * it after the restart. `{on: false, error}`: the last pause's update was refused.
+ */
+export interface RunnerPause {
+  on: boolean; update?: boolean; since?: number | null; deadline?: number | null; minutes?: number | null; by?: string | null; waiting?: number; told?: number;
+  sessions?: { sid: string; title: string | null; status: string; role: string }[];
+  error?: string; at?: number | null;
+}
+/** Op pause's bounds in minutes (runner/src/runner.mjs PAUSE_DEFAULT_MIN / PAUSE_MAX_MIN). */
+export const PAUSE_DEFAULT_MIN = 10;
+export const PAUSE_MAX_MIN = 120;
+
+/** A runner's pause view, bounded and typed; null when none. */
+export function checkPause(v: unknown): RunnerPause | null {
+  if (!v || typeof v !== 'object') return null;
+  const d = v as Record<string, any>;
+  if (d.on !== true) return typeof d.error === 'string' ? { on: false, error: d.error.slice(0, 500), at: Number.isFinite(d.at) ? Number(d.at) : null } : null;
+  const num = (x: unknown) => (Number.isFinite(x) ? Number(x) : null);
+  return {
+    on: true, update: true, since: num(d.since), deadline: num(d.deadline), minutes: num(d.minutes), by: typeof d.by === 'string' ? d.by.slice(0, 60) : null,
+    waiting: Number.isFinite(d.waiting) ? Math.max(0, Number(d.waiting)) : 0, told: Number.isFinite(d.told) ? Math.max(0, Number(d.told)) : 0,
+    sessions: (Array.isArray(d.sessions) ? d.sessions : []).slice(0, 20).map((x: any) => ({ sid: String(x?.sid ?? ''), title: typeof x?.title === 'string' ? x.title : null, status: String(x?.status ?? ''), role: String(x?.role ?? 'session') })),
+  };
+}
+
 /** One project's team limits on a runner: from its config.jsonc, set live, and what start_worker uses. */
 export interface ProjectLimits { name: string; config: Record<string, number>; live: Record<string, number>; effective: Record<string, number> }
 
@@ -1260,6 +1291,12 @@ export class ClaudeHub {
         this.setDrainState(conn.entry.id, checkDrain(f.drain));
         return this.broadcastOverview();
       }
+      case 'pause': {
+        // pause1: the runner's pause changed (on, a turn ended, cancelled, fired, its update refused).
+        if (!conn.hello) return;
+        this.setPauseState(conn.entry.id, checkPause(f.pause));
+        return this.broadcastOverview();
+      }
       case 'project_limits': {
         // limits1: a project's team limits were set live.
         if (!conn.hello) return;
@@ -1586,6 +1623,55 @@ export class ClaudeHub {
     return { runner: runnerId, drain, update };
   }
 
+  // ------------------------------------------------------------ pause ---
+  private setPauseState(runnerId: string, d: RunnerPause | null): void {
+    const c = this.runners.get(runnerId);
+    if (c?.hello) c.hello.pause = d;
+    const last = this.lastHello.get(runnerId);
+    if (last) last.pause = d;
+  }
+
+  /**
+   * Devon's "Update when idle" (and its Cancel), the gentle way: op pause on
+   * the runner (runner/src/runner.mjs setPause). Every session mid-turn is
+   * told to reach a safe point and end its turn; nothing is refused; the
+   * runner updates at the first moment nothing is mid-turn, or after
+   * `minutes` at the latest (what still runs then is stopped at a safe point
+   * and resumed after the restart). A runner without pause1 gets the drain
+   * instead (`fallback: 'drain'`). 409 runner_offline / update_unavailable.
+   */
+  async pauseRunner(runnerId: string, o: { on: boolean; minutes: number; by: string }): Promise<{ runner: string; pause: RunnerPause | null; drain?: RunnerDrain | null; update: RunnerUpdate | null; fallback?: 'drain' }> {
+    if (!this.entries.some((e) => e.id === runnerId)) throw new Error('unknown runner');
+    const conn = this.runners.get(runnerId);
+    if (!conn?.hello || conn.ws.readyState !== 1) throw new OfflineError(runnerId);
+    const feats = conn.hello.features ?? [];
+    if (!feats.includes('pause1')) {
+      // An older runner: the strict drain is what it has.
+      const d = await this.drainRunner(runnerId, { on: o.on, update: o.on, by: o.by });
+      return { runner: runnerId, pause: null, drain: d.drain, update: d.update, fallback: 'drain' };
+    }
+    if (o.on && !feats.includes('update1')) throw new UpdateUnavailableError(`${runnerId}'s runner cannot update itself`);
+    const res = await this.request<any>(runnerId, 'pause', o.on ? { on: true, update: true, minutes: o.minutes, by: o.by } : { on: false }, 60_000);
+    let update: RunnerUpdate | null = null;
+    if (res?.update?.started === true) {
+      // Nothing was mid-turn: the runner went straight into the update.
+      const now = Date.now();
+      const id = typeof res.update.id === 'string' ? res.update.id : null;
+      const seen = this.updates.get(runnerId);
+      if (seen && id && seen.id === id) { seen.by = o.by; seen.force = true; update = seen; } else update = {
+        id, state: 'running', from: typeof res.update.from === 'string' ? res.update.from : conn.hello.code?.commit ?? null, to: null, commits: null,
+        steps: [{ at: now, step: 'start', text: `Update started by ${o.by} (nothing was mid-turn), ending ${Number(res.update.ended) || 0} idle session${Number(res.update.ended) === 1 ? '' : 's'}` }],
+        error: null, rolled_back: null, by: o.by, force: true, started: now, ended: null, draining: null,
+      };
+      this.updates.set(runnerId, update);
+    }
+    const pause = checkPause(res?.pause);
+    this.setPauseState(runnerId, pause);
+    this.deps.audit?.log({ user: o.by, role: 'admin', source: 'system', method: 'claude.runner_pause', target: runnerId, params: { on: o.on, minutes: o.minutes }, decision: 'allow', reason: update ? 'idle: update started at once' : pause?.on ? `${pause.waiting ?? 0} mid-turn; update by ${new Date(pause.deadline ?? Date.now()).toISOString()} at the latest` : 'off' });
+    this.broadcastOverview();
+    return { runner: runnerId, pause, update };
+  }
+
   // ------------------------------------------------------- team limits ---
   private setLimitsState(runnerId: string, list: ProjectLimits[]): void {
     const c = this.runners.get(runnerId);
@@ -1780,8 +1866,11 @@ export class ClaudeHub {
     const u = this.updates.get(runnerId);
     // An update a drain started (op drain, update): it is the drain's, which is over now.
     const drain = this.runners.get(runnerId)?.hello?.drain;
-    const byDrain = drain?.on ? drain : null;
-    if (byDrain) this.setDrainState(runnerId, null);
+    const pausing = this.runners.get(runnerId)?.hello?.pause;
+    // An update a pause started is the pause's too, which is over now.
+    const byDrain = drain?.on ? drain : pausing?.on ? pausing : null;
+    if (drain?.on) this.setDrainState(runnerId, null);
+    if (pausing?.on) this.setPauseState(runnerId, null);
     // A frame for an update casa did not start (or forgot in a restart) is still shown.
     const live = u && (u.state === 'running' || u.state === 'restarting');
     const cur: RunnerUpdate = u && (!f.id || !u.id || u.id === f.id) && (live || !byDrain) ? u : {
@@ -2174,7 +2263,7 @@ export class ClaudeHub {
         // The runner's checkout against casa's build (src/build-info.ts), and its latest self-update.
         code: h?.code ?? null, code_status: codeStatus(h?.code ?? null, this.build), update: this.updateView(en.id), wake: this.wakeView(en.id),
         // drain1: only while online (an offline runner's drain ended with its process). limits1: each project's team limits.
-        drain: c?.hello ? checkDrain(h?.drain) : null, project_limits: checkLimitsList(h?.project_limits) ?? null,
+        drain: c?.hello ? checkDrain(h?.drain) : null, pause: c?.hello ? checkPause(h?.pause) : null, project_limits: checkLimitsList(h?.project_limits) ?? null,
         // Every account sessions may use here (no default; picked by
         // availability), and Devon's Auto / <account> pin. A runner that
         // predates accounts1 shows its configured accounts with what casa
