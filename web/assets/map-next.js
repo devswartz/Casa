@@ -73,8 +73,11 @@ const empty = () => ({ type: 'FeatureCollection', features: [] });
  * The whole style: basemap + satellite + raster fallback + our overlays, so a
  * light/dark switch is one setStyle() and the overlays ride along.
  */
-export function buildStyle({ origin, flavor, maxzoom, sat, fallback, data }) {
-  const base = layers('protomaps', namedFlavor(flavor), { lang: 'en' });
+/** Layers a calm phone map can do without: shop/POI icons and labels, 3D-ish building fills below z15. */
+export const LITE_DROP = /^(pois|buildings?)$/;
+
+export function buildStyle({ origin, flavor, maxzoom, sat, fallback, data, lite = false }) {
+  const base = layers('protomaps', namedFlavor(flavor), { lang: 'en' }).filter((l) => !lite || !LITE_DROP.test(l.id));
   const firstSymbol = base.findIndex((l) => l.type === 'symbol');
   const under = base.slice(0, firstSymbol);
   const labels = base.slice(firstSymbol);
@@ -206,7 +209,7 @@ async function main() {
   if (demo && !cam) Object.assign(start, { lat: 43.0389, lon: -87.9065, zoom: 13 });
 
   const state = { sat: q.get('sat') === '1', fallback: !(meta && meta.available), data: overlayData({}) };
-  const style = () => buildStyle({ origin, flavor: dark.matches ? 'dark' : 'light', maxzoom: (meta && meta.maxzoom) || 15, sat: state.sat, fallback: state.fallback, data: state.data });
+  const style = () => buildStyle({ origin, flavor: dark.matches ? 'dark' : 'light', maxzoom: (meta && meta.maxzoom) || 15, sat: state.sat, fallback: state.fallback, data: state.data, lite: q.has('lite') });
 
   const map = new ml.Map({
     container: 'map',
