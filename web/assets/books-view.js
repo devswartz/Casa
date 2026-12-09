@@ -90,6 +90,18 @@ export function editionBook(book, ed) {
   return { ...book, id: ed.id, narrator: ed.narrator, duration_sec: ed.duration_sec, progress: ed.progress, chapters: [] };
 }
 
+/** The editions list with one edition's progress moved to `sec` (just saved, or just opened), so the
+ *  switcher's chips show what Audiobookshelf now holds without a refetch. ABS marks a book finished
+ *  with under 10 s left; the same rule here. */
+export function editionsWith(editions, id, sec) {
+  return (editions || []).map((e) => {
+    if (e.id !== id || !Number.isFinite(sec)) return e;
+    const finished = e.duration_sec > 0 && e.duration_sec - sec < 10;
+    const pct = finished ? 100 : e.duration_sec > 0 ? Math.max(0, Math.min(100, (sec / e.duration_sec) * 100)) : 0;
+    return { ...e, progress: { current_sec: sec, pct, finished } };
+  });
+}
+
 /** The edition switcher: chips labelled by narrator, the current one marked. Nothing for a single edition. */
 export function editionsHtml(book, cls = '') {
   const eds = book.editions || [];

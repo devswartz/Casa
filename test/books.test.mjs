@@ -300,6 +300,25 @@ test('after a restart, ownership is checked against ABS', async () => {
   await assert.rejects(other.b.sync('devon', SESS, 5, 5), (e) => e.status === 404);
 });
 
+test('a session ABS no longer has open (expired, replaced, ABS restarted) is a 404 that says so, and is forgotten', async () => {
+  // ABS 2.36 keeps open sessions in memory: sync/close/GET on any other id answer a bare 404.
+  const { a, b, calls } = await app([playOk]);
+  await a.inject({ method: 'POST', url: `/api/v1/books/items/${MP3}/play` });
+  const s = await a.inject({ method: 'POST', url: '/api/v1/books/playback/sync', payload: { session_id: SESS, position_sec: 10 } });
+  assert.equal(s.statusCode, 404);
+  assert.equal(s.json().error, 'not_found');
+  assert.match(s.json().reason, /no longer has this listening session open/);
+  const c = await a.inject({ method: 'POST', url: '/api/v1/books/playback/close', payload: { session_id: SESS, position_sec: 10 } });
+  assert.equal(c.statusCode, 404);
+  assert.match(c.json().reason, /no longer has this listening session open/);
+  // Forgotten: the close asked ABS about the session again rather than trusting the stale entry.
+  assert.ok(calls.some((x) => x.method === 'GET' && x.url.endsWith(`/api/session/${SESS}`)));
+  // Somebody else's session is still just "no such listening session", and never forgotten for its owner.
+  const v = await a.inject({ method: 'POST', url: `/api/v1/books/items/${MP3}/play` });
+  assert.equal(v.statusCode, 200);
+  await assert.rejects(b.sync('vida', SESS, 1, 0), (e) => e.status === 404 && e.reason === 'no such listening session');
+});
+
 test('routes: gate applies, bad input refused before any upstream call', async () => {
   const { a, calls } = await app([]);
   assert.equal((await a.inject({ url: '/api/v1/books/home', headers: { 'x-deny': '1' } })).statusCode, 404);

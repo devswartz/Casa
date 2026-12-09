@@ -28,7 +28,7 @@ import { svg } from './icons.js?v=64';
 import { wireArt } from './media-view.js?v=64';
 import { wirePhotos } from './photo-viewer.js?v=64';
 import {
-  SPEEDS, chapterAt, chaptersPop, clampSpeed, clock, coverUrl, editionBook, errorHtml, miniHtml, nextChapterTarget, normSession,
+  SPEEDS, chapterAt, chaptersPop, clampSpeed, clock, coverUrl, editionBook, editionsWith, errorHtml, miniHtml, nextChapterTarget, normSession,
   playerHtml, prevChapterTarget, sleepPop, sleepText, speedLabel, speedPop, trackAt,
 } from './books-view.js?v=64';
 import { normError } from './movies-view.js?v=64';
@@ -50,6 +50,10 @@ export function createBooksPlayer({ api, onChange = () => {} }) {
   let visible = false;          // the mini bar is only drawn on Media screens
   let dragging = false;
   let timer = 0, ticker = 0, seekSync = 0;
+  // Opening a book is serialised: a second tap waits for the first to finish
+  // (its session opened and, if superseded, closed again), and only the latest
+  // tap still waiting runs. `gen` names the latest.
+  let gen = 0, chain = Promise.resolve();
 
   const els = [mkAudio(), mkAudio()];
   let ai = 0;                   // which element is live
@@ -147,7 +151,13 @@ export function createBooksPlayer({ api, onChange = () => {} }) {
   /* --------------------------------------------------------- audio events -- */
   let lastTick = 0;
   function onAudio(a, e) {
-    if (a !== live() || !S) return;
+    // An element emptied by leave() still delivers the events its old file had
+    // queued (pause, a timeupdate at 0); they arrive in order before the next
+    // file's loadedmetadata, possibly after the next edition's session is open.
+    if (a.stale) { if (e.type !== 'loadedmetadata') return; a.stale = false; }
+    // Nothing from an element while a book is being left or opened: the old
+    // file's last events must never land on (or pause) the next one.
+    if (a !== live() || !S || !S.sess || S.leaving) return;
     switch (e.type) {
       case 'timeupdate': {
         const now = performance.now();
@@ -194,13 +204,15 @@ export function createBooksPlayer({ api, onChange = () => {} }) {
    */
   async function recover(why) {
     if (S.retried) return fail({ service: 'audiobookshelf', reason: `The audio file would not play (${why}). Try again, or check Audiobookshelf.` }, true);
-    S.retried = true;
+    const s = S;
+    s.retried = true;
     const at = pos();
     try {
-      const sess = normSession(await call(`${P}/items/${encodeURIComponent(S.book.id)}/play`, { device: DEVICE }));
-      Object.assign(S, { sess, tracks: sess.tracks });
+      const sess = normSession(await call(`${P}/items/${encodeURIComponent(s.book.id)}/play`, { device: DEVICE }));
+      if (S !== s || s.leaving) return quietClose(sess.session_id);
+      Object.assign(s, { sess, tracks: sess.tracks });
       loadAt(at, true);
-    } catch (e) { fail(e, true); }
+    } catch (e) { if (S === s) fail(e, true); }
   }
 
   function fail(e, stop) {
@@ -267,27 +279,70 @@ export function createBooksPlayer({ api, onChange = () => {} }) {
   function stopSync() { clearInterval(timer); timer = 0; }
 
   let lastSyncAt = 0;
+  const round = (t) => Math.round(t * 10) / 10;
+  /**
+   * Save the position. Saves for one book run one after another (s.q), so a
+   * tick already on its way can never land after the final close. Everything
+   * after an await touches `s`, the book it was for, never whatever `S` is by
+   * then (an edition switched to meanwhile).
+   */
   async function sync(why, { keepalive = false } = {}) {
-    if (!S?.sess) return;
+    const s = S;
+    if (!s?.sess || s.leaving) return;
     lastSyncAt = Date.now();
-    const body = { session_id: S.sess.session_id, position_sec: Math.round(pos() * 10) / 10, time_listened_sec: Math.round(S.listened) };
-    const took = S.listened;
-    try {
-      await call(`${P}/playback/sync`, body, keepalive ? { keepalive: true } : {});
-      S && (S.listened = Math.max(0, S.listened - took));
-      if (S) { S.syncErr = null; S.savedAt = Date.now(); }
-    } catch (e) { if (S) S.syncErr = e; }
-    paint();
+    const body = { position_sec: round(pos()), time_listened_sec: Math.round(s.listened) };
+    const took = s.listened;
+    s.q = (s.q || Promise.resolve()).then(() => save(s, 'sync', body, keepalive)).then(() => {
+      s.listened = Math.max(0, s.listened - took); s.syncErr = null; s.savedAt = Date.now();
+    }, (e) => { s.syncErr = e; });
+    await s.q;
+    if (S === s) paint();
     return why;
   }
 
-  async function closeSession(keepalive) {
-    if (!S?.sess) return;
-    const body = { session_id: S.sess.session_id, position_sec: Math.round(pos() * 10) / 10, time_listened_sec: Math.round(S.listened) };
-    try { await call(`${P}/playback/close`, body, keepalive ? { keepalive: true } : {}); } catch { /* the page is going or the book is being replaced */ }
+  /**
+   * One sync/close call. A 404 means ABS no longer has the session open (it
+   * expired, ABS restarted, or another open from this device closed it): open
+   * a fresh session for the same edition and save into that, rather than fail
+   * every 15 s with nothing saved.
+   */
+  async function save(s, kind, body, keepalive = false) {
+    const extra = keepalive ? { keepalive: true } : {};
+    try { return await call(`${P}/playback/${kind}`, { session_id: s.sess.session_id, ...body }, extra); } catch (e) {
+      if (e?.status !== 404 || keepalive) throw e;
+      const fresh = normSession(await call(`${P}/items/${encodeURIComponent(s.book.id)}/play`, { device: DEVICE }));
+      s.sess = { ...s.sess, session_id: fresh.session_id };
+      return call(`${P}/playback/${kind}`, { session_id: fresh.session_id, ...body }, extra);
+    }
   }
 
-  addEventListener('pagehide', () => { if (S) { pause(); closeSession(true); if (NATIVE) send({ op: 'stop' }); } });
+  /** Close a session this page opened but never used (a superseded open): no position is saved. */
+  function quietClose(sid) {
+    call(`${P}/playback/close`, { session_id: sid }).catch(() => { /* ABS closes it anyway at this device's next open */ });
+  }
+
+  /**
+   * Leave the loaded book for good: its sound stops at once (both <audio>
+   * elements emptied, or the native player paused and its late events
+   * dropped), then its position is saved and its ABS session closed. Resolves
+   * to the failure, if any, so the caller can show it; never throws, so a
+   * failed close never blocks what comes next.
+   */
+  async function leave({ keepalive = false } = {}) {
+    const s = S;
+    if (!s || s.leaving) return null;
+    const at = round(pos());
+    s.leaving = true;
+    stopSync(); clearTimeout(seekSync); lastTick = 0;
+    if (NATIVE) { if (s.sess) send({ op: 'pause' }); nat.load += 1; nat.playing = nat.was = false; nat.heard = 0; }
+    else { for (const a of els) { a.stale = true; a.pause(); a.removeAttribute('src'); a.load(); } spareFor = -1; }
+    s.at = at;
+    await s.q;                       // a save already on its way lands first, never after the close
+    if (!s.sess) return null;
+    try { await save(s, 'close', { position_sec: at, time_listened_sec: Math.round(s.listened) }, keepalive); return null; } catch (e) { return e; } finally { s.sess = null; }
+  }
+
+  addEventListener('pagehide', () => { if (S) { leave({ keepalive: true }); if (NATIVE) send({ op: 'stop' }); } });
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden' && S) sync('hidden', { keepalive: true }); });
   // Anything else starting to play (the Movies & TV player) pauses the book.
   document.addEventListener('play', (e) => { if (S && e.target instanceof HTMLMediaElement && !e.target.dataset.books) pause('other'); }, true);
@@ -295,6 +350,7 @@ export function createBooksPlayer({ api, onChange = () => {} }) {
   /* ------------------------------------------------------------- controls -- */
   function play() {
     if (!S) return;
+    if (!S.sess) { if (!S.opening) start(S.book); return; }   // still opening; or the open failed / the page hid and closed it: open again
     if (S.ended) { S.ended = false; seek(0); }
     if (NATIVE) { if (S.sess) { nat.playing = true; send({ op: 'play' }); paint(); } return; }
     live().playbackRate = speed;
@@ -432,7 +488,7 @@ export function createBooksPlayer({ api, onChange = () => {} }) {
     const j = t.closest('[data-jump]'); if (j) { seek(S.chapters[Number(j.dataset.jump)].start_sec); pop.hidden = true; if (!playing()) play(); return; }
     if (t.closest('[data-retry]')) {
       // No session yet (the play call failed): ask again. Otherwise reload where we were.
-      if (!S.sess) { const b = S.book; S = null; start(b); return; }
+      if (!S.sess) { start(S.book); return; }
       S.err = null; S.retried = false; seek(pos()); play();
     }
   });
@@ -475,35 +531,63 @@ export function createBooksPlayer({ api, onChange = () => {} }) {
    * position_sec is ABS's resume point for this person; `at` overrides it
    * (a chapter tapped on the book page).
    */
-  async function start(book, { at = null, expand: open = true } = {}) {
-    if (S && S.book.id === book.id) { if (at != null) seek(at); if (!playing()) play(); if (open) expand(); return; }
-    if (S) { pause(); stopSync(); await closeSession(false); }
-    S = { book, sess: null, tracks: [], chapters: book.chapters || [], duration: book.duration_sec || 0, ti: 0, listened: 0, err: null, syncErr: null };
+  function start(book, opts = {}) {
+    const my = ++gen;
+    const run = chain.then(() => (my === gen ? open(book, opts, my) : undefined));
+    chain = run.catch(() => {});
+    return run;
+  }
+
+  async function open(book, { at = null, expand: show = true } = {}, my) {
+    if (S && S.book.id === book.id && S.sess && !S.leaving) { if (at != null) seek(at); if (!playing()) play(); if (show) expand(); return; }
+    let note = null;
+    if (S) {
+      // Another book or edition: this one is silenced, saved and closed first.
+      const old = S;
+      const e = await leave();
+      if (e) note = { ...e, reason: `the ${edLabel(old.book)} position was not saved (${e.reason})` };
+      if ((book.editions || []).some((x) => x.id === old.book.id)) book = { ...book, editions: editionsWith(book.editions, old.book.id, old.at) };
+      if (my !== gen) return;        // tapped again meanwhile: that tap opens instead
+    }
+    const s = S = { book, sess: null, tracks: [], chapters: book.chapters || [], duration: book.duration_sec || 0, ti: 0, listened: 0, err: null, syncErr: note, opening: true };
+    nat.at = 0;
     drawMini();
-    if (open) expand();
-    S.err = null;
+    if (show) expand();
     paintLoading(true);
     try {
       const raw = await call(`${P}/items/${encodeURIComponent(book.id)}/play`, { device: DEVICE });
       const sess = normSession(raw);
-      if (!S || S.book.id !== book.id) return;
-      if (!sess.tracks.length) throw { service: 'audiobookshelf', reason: 'Audiobookshelf returned no audio files for this book.' };
-      Object.assign(S, { sess, tracks: sess.tracks, chapters: sess.chapters.length ? sess.chapters : S.chapters, duration: sess.duration_sec || S.duration });
-      if (!sheet.hidden) drawSheet();
-      loadAt(at != null ? at : sess.current_sec, true);
+      if (my !== gen || S !== s) { quietClose(sess.session_id); return; }
+      if (!sess.tracks.length) { quietClose(sess.session_id); throw { service: 'audiobookshelf', reason: 'Audiobookshelf returned no audio files for this book.' }; }
+      Object.assign(s, { sess, tracks: sess.tracks, chapters: sess.chapters.length ? sess.chapters : s.chapters, duration: sess.duration_sec || s.duration });
+      if (!(sess.current_sec === 0 && book.progress?.finished)) s.book = { ...s.book, editions: editionsWith(s.book.editions, book.id, sess.current_sec) };
+      const from = at != null ? at : sess.current_sec;
+      // "End of chapter" means this edition's chapter now; its numbering is not the old one's.
+      if (sleep?.mode === 'chapter') sleep.chapter = chapterAt(s.chapters, from);
+      s.opening = false;
+      if (!sheet.hidden) drawSheet(); else drawMini();
+      loadAt(from, true);
       msChapter = -2; mediaSession(); tickOn();
-    } catch (e) { if (S) { S.err = e; paint(); } }
-    paintLoading(false);
+    } catch (e) {
+      if (S === s) {
+        // Shown in the player with Retry; the edition chips stay, so the one
+        // just left (saved above) is one tap away. Nothing keeps sounding.
+        s.opening = false; s.err = e;
+        if (NATIVE) send({ op: 'stop' });
+        paint();
+      }
+    } finally { if (my === gen) paintLoading(false); }
   }
+  const edLabel = (b) => (b.editions || []).find((e) => e.id === b.id)?.label || b.title;
   function paintLoading(on) { sheet.classList.toggle('loading', on); mini.classList.toggle('loading', on); }
 
   /** Stop and forget the book (saves the position first). */
   async function stop() {
     if (!S) return;
-    pause(); stopSync(); clearTimeout(sleep?.t); sleep = null;
-    await closeSession(false);
+    gen++;                           // an open still on its way closes its session instead
+    clearTimeout(sleep?.t); sleep = null;
+    await leave();
     if (NATIVE) send({ op: 'stop' });
-    for (const a of els) { a.removeAttribute('src'); a.load(); }
     S = null; mini.hidden = true; collapse(); document.body.classList.remove('bk-mini-on'); onChange();
   }
 

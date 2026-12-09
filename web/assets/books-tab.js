@@ -33,6 +33,7 @@ export function createBooksTab({ $, api, player }) {
     q: '', sort: safeGet(SORT_KEY) || 'recent',
     byId: new Map(),                              // any Book seen, for the play buttons
     detail: null, shownChapter: -2, shownPlaying: null,
+    playingId: null,                              // the book the player last had loaded
   };
 
   async function call(path) {
@@ -122,6 +123,17 @@ export function createBooksTab({ $, api, player }) {
     paint(at, backBar() + detailHtml(B.detail, now));
     window.scrollTo(0, y);
   }
+  /** Refetch the book page quietly (no loading screen) when it shows one of `ids`' editions. */
+  function refreshDetail(ids) {
+    const d = B.detail;
+    if (!d || !route.startsWith('books/item/') || !(d.editions || []).some((e) => ids.includes(e.id))) return;
+    const at = nav;
+    call(`${P}/items/${encodeURIComponent(d.id)}`).then((raw) => {
+      if (at !== nav || B.detail !== d) return;
+      B.detail = normDetail(raw); B.byId.set(B.detail.id, { ...B.byId.get(B.detail.id), ...B.detail });
+      drawDetail(at);
+    }, () => { /* the page keeps what it showed; the next visit fetches again and shows any error */ });
+  }
   const chapterIdx = (sec) => { const c = B.detail?.chapters || []; let i = -1; for (let k = 0; k < c.length; k++) if (sec >= c[k].start_sec) i = k; return i; };
 
   /* --------------------------------------------------------------- router -- */
@@ -139,8 +151,16 @@ export function createBooksTab({ $, api, player }) {
 
   /** The player moved: keep the book page's "Now playing" and chapter mark honest. */
   function playerChanged() {
-    if (!el() || !el().classList.contains('on') || !route.startsWith('books/item/') || !B.detail) return;
     const now = player.now();
+    const id = now?.id ?? null;
+    if (id !== B.playingId) {
+      // Another book or edition took over, and the one before was saved as it
+      // closed: lists and the book page's edition chips are out of date.
+      const was = B.playingId;
+      B.playingId = id;
+      if (was) { B.all = null; B.allSort = null; refreshDetail([was, id]); }
+    }
+    if (!el() || !el().classList.contains('on') || !route.startsWith('books/item/') || !B.detail) return;
     const here = now?.id === B.detail.id;
     if (here !== B.shownPlaying || (here && chapterIdx(now.sec) !== B.shownChapter)) drawDetail();
   }

@@ -174,6 +174,14 @@ Omit `position_sec` to close **without** saving a position. Response `{ ok: true
 A session id belongs to the person who opened it; another person's id is
 `404 not_found`.
 
+ABS keeps open sessions **in memory only** and closes one when it is idle too
+long, when ABS restarts, or when the same person opens another from the same
+`device`. `sync`/`close` on such a session answer `404 not_found` with the
+reason "Audiobookshelf no longer has this listening session open". Nothing was
+saved: the web player then opens a fresh session for the same item (`play`)
+and sends the same position into it, so a stale session is replaced once
+instead of failing every 15 s.
+
 ## Configuration (casa `.env`)
 
 ```
@@ -196,8 +204,25 @@ mp3-per-chapter books). Same shapes and signed URLs; `/home` adds
 ## Clients and editions
 
 The web UI shows the switcher as chips (label = narrator) on the book page and
-in the full player; choosing one saves the current position, closes its
-session and opens the other edition's, resuming from that edition's own
-progress. The iOS app has no audiobook browse UI of its own: its native
+in the full player; choosing one in the player switches like this
+(`web/assets/books-player.js`, pinned by `test/books-player.test.mjs`):
+
+1. The current edition is silenced at once (both `<audio>` elements emptied and
+   their late events ignored, or the native player paused and its events from
+   that load dropped).
+2. Any save already on its way lands, then `close` sends the final position.
+   A failed close does not stop the switch; it is shown as "the <narrator>
+   position was not saved (reason)".
+3. Only then is the other edition's session opened (`play`), and it starts at
+   **its own** ABS position. Speed carries over; a minutes sleep timer keeps
+   running; "end of chapter" now means the chapter of the new edition.
+4. Taps are serialised: a second tap waits for the first, only the latest
+   still waiting runs, and a session opened for a superseded tap is closed
+   unused (no position saved). If the open fails the error is shown with
+   Retry, nothing plays, and the chips still lead back to the edition just
+   left, whose position was saved in step 2.
+5. The chips show both editions' new progress at once; the book page refetches
+   quietly when the playing edition changes.
+ The iOS app has no audiobook browse UI of its own: its native
 AVQueuePlayer (`ios/Casa/BookAudio.swift`) is only the sound engine and is
 handed whatever book the page loaded, so it needs no change.

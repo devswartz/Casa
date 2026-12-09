@@ -558,21 +558,38 @@ export class Books {
 
   async sync(user: string, sid: string, position: number, listened: number): Promise<{ ok: true }> {
     this.key(user);
-    await this.ownSession(user, sid);
-    await this.abs(user, `/api/session/${encodeURIComponent(sid)}/sync`, {
-      method: 'POST', body: JSON.stringify({ currentTime: position, timeListened: listened }),
-    }, false);
+    await this.gone(sid, async () => {
+      await this.ownSession(user, sid);
+      await this.abs(user, `/api/session/${encodeURIComponent(sid)}/sync`, {
+        method: 'POST', body: JSON.stringify({ currentTime: position, timeListened: listened }),
+      }, false);
+    });
     return { ok: true };
+  }
+
+  /** ABS keeps open sessions in memory only: one that expired, was closed by
+   *  another open from the same device, or died with an ABS restart answers
+   *  404. Say that (the player then opens a fresh session and saves into it)
+   *  and forget it, instead of "no such item". */
+  private async gone(sid: string, fn: () => Promise<void>): Promise<void> {
+    try { await fn(); } catch (e) {
+      if (!(e instanceof BooksError) || e.status !== 404) throw e;
+      if (e.reason === 'no such listening session') throw e;     // somebody else's: not ours to forget
+      this.sessions.delete(sid);
+      throw new BooksError(404, 'not_found', 'audiobookshelf', 'Audiobookshelf no longer has this listening session open (it expired or was replaced)');
+    }
   }
 
   /** `position` undefined: close without saving anything (ABS skips the sync). */
   async close(user: string, sid: string, position: number | undefined, listened: number): Promise<{ ok: true }> {
     this.key(user);
-    await this.ownSession(user, sid);
-    await this.abs(user, `/api/session/${encodeURIComponent(sid)}/close`, {
-      method: 'POST',
-      ...(position !== undefined ? { body: JSON.stringify({ currentTime: position, timeListened: listened }) } : {}),
-    }, false);
+    await this.gone(sid, async () => {
+      await this.ownSession(user, sid);
+      await this.abs(user, `/api/session/${encodeURIComponent(sid)}/close`, {
+        method: 'POST',
+        ...(position !== undefined ? { body: JSON.stringify({ currentTime: position, timeListened: listened }) } : {}),
+      }, false);
+    });
     this.sessions.delete(sid);
     return { ok: true };
   }
