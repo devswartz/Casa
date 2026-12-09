@@ -317,3 +317,58 @@ test('apps never answer on a fixture-mode instance, Prometheus or not', () => {
   assert.equal(appsAvailableFor(look({ CASA_PROMETHEUS_URL: 'http://p:9090',
     CASA_FIXTURE_FILE: '/app/config/fixture-states.json' })), false);
 });
+
+// ---- Postgres era: the exporter's database collector -------------------------
+
+test('users: a postgres collector is read like the sqlite one did', () => {
+  const u = buildUsers({ ...healthyUsersInput(), collectors: [prod({ collector: 'postgres' }, 1)] });
+  assert.equal(u.error, undefined);
+  assert.equal(u.total, 3);
+});
+
+test('users: during the move a working postgres collector wins over a down sqlite one', () => {
+  const u = buildUsers({ ...healthyUsersInput(),
+    collectors: [prod({ collector: 'sqlite' }, 0), prod({ collector: 'postgres' }, 1)] });
+  assert.equal(u.error, undefined);
+});
+
+test('users: a down sqlite collector is an error carrying the exporter\'s own reason', () => {
+  const u = buildUsers({ ...healthyUsersInput(),
+    collectors: [prod({ collector: 'sqlite' }, 0), prod({ collector: 'files' }, 1)],
+    collectorErrors: [prod({ collector: 'sqlite', error: 'last_seen: unable to open database file' }, 1)] });
+  assert.match(u.error ?? '', /sqlite collector: last_seen: unable to open database file/);
+  assert.equal(u.total, undefined);
+});
+
+test('users: only non-database collectors up means no word from the database collector', () => {
+  const u = buildUsers({ ...healthyUsersInput(),
+    collectors: [prod({ collector: 'files' }, 1), prod({ collector: 'health' }, 1)] });
+  assert.match(u.error ?? '', /no word from its database collector/);
+});
+
+test('users: collector up but the newest activity is a day old is flagged as possibly frozen', () => {
+  const i = healthyUsersInput();
+  const u = buildUsers({ ...i,
+    created: i.created.map((r) => ({ ...r, value: [NOW, String(NOW - 40 * D)] })),
+    lastActive: i.lastActive.map((r) => ({ ...r, value: [NOW, String(NOW - 20 * H)] })) });
+  assert.equal(u.error, undefined);
+  assert.match(u.staleNote ?? '', /old copy of the database/);
+  const faults = faultsOf({ ...quiet(), users: u });
+  assert.ok(faults.some((f) => /old copy/.test(f.text) && f.state === 'warn'));
+  assert.match(page(u), /Data may be out of date/);
+});
+
+test('users: recent activity is not flagged', () => {
+  assert.equal(buildUsers(healthyUsersInput()).staleNote, undefined);
+});
+
+test('users: someone connected to the app but a user timestamp over 40 min old = frozen copy', () => {
+  const i = healthyUsersInput();
+  const old = (r) => ({ ...r, value: [NOW, String(NOW - 2 * H)] });
+  const frozen = { ...i, created: i.created.map((r) => ({ ...r, value: [NOW, String(NOW - 40 * D)] })),
+    lastActive: i.lastActive.map(old) };
+  const u = buildUsers({ ...frozen, connected: [prod({ channel: 'events', stat: 'users' }, 1)] });
+  assert.match(u.staleNote ?? '', /1 person is using Notivelo right now.*old copy/);
+  assert.equal(buildUsers({ ...frozen, connected: [] }).staleNote, undefined, 'nobody connected: a quiet 2 h is normal');
+  assert.equal(buildUsers({ ...frozen, connected: new Error('x') }).staleNote, undefined);
+});

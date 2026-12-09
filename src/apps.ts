@@ -263,6 +263,12 @@ export interface UsersBlock {
   excludedNote?: string;
   /** Set when the exporter's own account total disagrees with the accounts listed. */
   countMismatch?: string;
+  /**
+   * Set when the newest sign of life in the per-user data is older than
+   * STALE_AFTER while the collector says it is fine: the exporter may be
+   * reading a frozen copy of the database. Shown, never hidden.
+   */
+  staleNote?: string;
 }
 
 export interface Outage {
@@ -402,6 +408,16 @@ export interface UsersInput {
   events7d: Got<Sample[]>;
   /** notivelo_collector_up{env="prod"} */
   collectors: Got<Sample[]>;
+  /** notivelo_collector_error_info{env="prod"}: why a collector is down. Optional. */
+  collectorErrors?: Got<Sample[]>;
+  /**
+   * max(notivelo_sockets{env="prod",stat=~"users|connections"}): people connected
+   * to the app right now, read from the app itself rather than its database. An
+   * open app refreshes its session every ~15 min, so connected people while the
+   * newest per-user timestamp is over 40 minutes old means the exporter is reading
+   * a stale copy of the database. Optional; absent or failed = no such check.
+   */
+  connected?: Got<Sample[]>;
   /** notivelo_user_last_active_seconds{env="prod"} over 30 days */
   history: Got<Series[]>;
   /**
@@ -416,6 +432,26 @@ export interface UsersInput {
 }
 
 const DAY = 86400;
+
+/** Collector names that read the app's database: `sqlite` until the Postgres cutover, then `postgres`. */
+export const DB_COLLECTORS = ['postgres', 'pg', 'sqlite'] as const;
+/** Quiet this long with the collector "up" and the user data is flagged as possibly frozen. */
+export const STALE_AFTER = 12 * 3600;
+/** With someone connected to the app, user data older than this (40 min) is stale; sessions refresh every ~15 min. */
+export const CONNECTED_STALE_AFTER = 2400;
+const CONNECTED = 'max(notivelo_sockets{env="prod",stat=~"users|connections"})';
+
+/**
+ * Production's database collector. During the move both may be published; a
+ * working one wins, and a Postgres one over a SQLite one (the SQLite file is a
+ * frozen rollback copy once the app is on Postgres).
+ */
+export function dbCollector(rows: Sample[]): Sample | undefined {
+  const mine = rows.filter((r) => (DB_COLLECTORS as readonly string[]).includes(r.metric.collector ?? ''));
+  const rank = (r: Sample) => (Number(r.value[1]) === 1 ? 0 : 10)
+    + DB_COLLECTORS.indexOf(r.metric.collector as typeof DB_COLLECTORS[number]);
+  return [...mine].sort((a, b) => rank(a) - rank(b))[0];
+}
 
 /** Which "active" window an instant falls in, against the same thresholds as the counts. */
 function bucketOf(at: number | undefined, now: number): Person['when'] {
@@ -464,9 +500,17 @@ export function buildUsers(input: UsersInput): UsersBlock {
   // the exporter ships it, and is said on the page rather than raised as a fault.
   const seenRows = ((i.lastSeen ?? []) as Sample[]).filter((s) => Number.isFinite(Number(s.value[1])));
   const basis: 'seen' | 'edits' = seenRows.length ? 'seen' : 'edits';
-  const sqlite = (i.collectors as Sample[]).find((s) => s.metric.collector === 'sqlite');
-  if (!sqlite) return { error: 'The Notivelo exporter is not reporting — no word from its database collector' };
-  if (Number(sqlite.value[1]) !== 1) return { error: "The exporter cannot read production's database" };
+  const dbc = dbCollector(i.collectors as Sample[]);
+  if (!dbc) {
+    return { error: 'The Notivelo exporter is not reporting — no word from its database collector '
+      + `(looked for ${DB_COLLECTORS.join(', ')})` };
+  }
+  if (Number(dbc.value[1]) !== 1) {
+    const why = !i.collectorErrors || i.collectorErrors instanceof Error ? undefined
+      : (i.collectorErrors as Sample[]).find((e) => e.metric.collector === dbc.metric.collector)?.metric.error;
+    return { error: `The exporter cannot read production's database (${dbc.metric.collector} collector`
+      + `${why ? `: ${why}` : ' is down'})` };
+  }
 
   // The exporter's aggregates are checked for presence (on the edit basis its
   // windows are the sign it answered at all) but no number is taken from them.
@@ -558,7 +602,20 @@ export function buildUsers(input: UsersInput): UsersBlock {
   // The exporter's total still includes the excluded accounts. Accounts on the
   // page is the list itself; the exporter's figure is only a cross-check.
   const expected = total - gone.size;
+  const newest = Math.max(-Infinity, ...[...byName.values()].flatMap((u) => [u.created, u.last, u.seen])
+    .filter((v): v is number => v != null));
+  const live = !i.connected || i.connected instanceof Error ? 0
+    : Math.max(0, ...(i.connected as Sample[]).map((r) => Number(r.value[1]) || 0));
+  const staleNote = !Number.isFinite(newest) ? undefined
+    : live > 0 && now - newest > CONNECTED_STALE_AFTER
+      ? `${n0(live)} ${live === 1 ? 'person is' : 'people are'} using Notivelo right now, but the newest activity in its user `
+        + `data is ${ago(newest, now)}: the exporter is reading an old copy of the database, so these numbers are out of date`
+      : now - newest > STALE_AFTER
+        ? `The newest activity in Notivelo's user data is ${ago(newest, now)}. If people have used it since, `
+          + 'the exporter is reading an old copy of the database and these numbers are out of date'
+        : undefined;
   return {
+    staleNote,
     basis,
     seenNote: basis === 'edits' ? SEEN_ABSENT_NOTE : undefined,
     // Per person on both bases, so the counts and the list cannot disagree.
@@ -814,6 +871,7 @@ export function faultsOf(i: FaultInput): Fault[] {
   if (i.users.error) f(`User data unavailable: ${i.users.error}`, 'bad', true);
   else if (i.users.historyError) f(i.users.historyError, 'warn');
   if (i.users.countMismatch) f(i.users.countMismatch, 'warn');
+  if (i.users.staleNote) f(i.users.staleNote, 'warn');
   if (i.capacity.error) f(`Capacity unavailable: ${i.capacity.error}`, 'warn');
   for (const m of i.capacity.meters ?? []) {
     if (m.state === 'warn' || m.state === 'bad') f(`${m.label} on CT115 is at ${Math.round(m.pct)}%`, m.state);
@@ -857,7 +915,7 @@ export function notiveloNote(basis: UsersBlock['basis']): string {
 const REQ_RATE = 'sum(rate(notivelo_requests_total{env="prod"}[10m])) * 60';
 
 async function notiveloCard(): Promise<AppCard> {
-  const [probe, week, active, total, created, lastActive, events7d, collectors, version, spark, lastSeen] =
+  const [probe, week, active, total, created, lastActive, events7d, collectors, version, spark, lastSeen, collectorErrors, connected] =
     await Promise.all([
       settle(instant(PUBLIC_PROD)),
       settle(instant(`avg_over_time(${PUBLIC_PROD}[7d])`)),
@@ -870,6 +928,8 @@ async function notiveloCard(): Promise<AppCard> {
       settle(instant('notivelo_build_info{env="prod"}')),
       settle(range(REQ_RATE, 24, 900)),
       settle(instant('notivelo_user_last_seen_seconds{env="prod"}')),
+      settle(instant('notivelo_collector_error_info{env="prod"}')),
+      settle(instant(CONNECTED)),
     ]);
   const up = first(probe);
   const w = first(week);
@@ -878,18 +938,20 @@ async function notiveloCard(): Promise<AppCard> {
   // accounts excluded, by construction.
   const u = buildUsers({
     now: Date.now() / 1000, tz: env.tz, active, total, created, lastActive, events7d, collectors,
-    history: [], lastSeen, seenHistory: [],
+    collectorErrors, connected, history: [], lastSeen, seenHistory: [],
   });
   const usersOk = !u.error && u.active != null && u.total != null;
+  const stale = usersOk && !!u.staleNote;
   const ver = version instanceof Error ? undefined : version[0]?.metric.version;
   return {
     key: 'notivelo', name: 'Notivelo', icon: 'description',
     value: up == null ? 'Unknown' : up === 1 ? 'Up' : 'Down',
     unit: w != null ? `${pct(w)}% this week` : (ver ? `on ${ver}` : undefined),
-    state: up == null ? 'bad' : up !== 1 ? 'bad' : !usersOk ? 'warn' : 'ok',
-    sub: usersOk
+    state: up == null ? 'bad' : up !== 1 ? 'bad' : !usersOk || stale ? 'warn' : 'ok',
+    sub: stale ? 'User data may be out of date — the exporter looks frozen'
+      : usersOk
       ? `${n0(u.active!.day)} active today · ${n0(u.active!.week)} this week · ${n0(u.total!)} users`
-      : 'User data unavailable',
+      : `User data unavailable${u.error ? ` — ${u.error}` : ''}`,
     spark: spark instanceof Error ? undefined : thin(spark),
   };
 }
@@ -899,7 +961,7 @@ async function notiveloDetail(): Promise<AppDetail> {
   const tz = env.tz;
   const q = (query: string) => settle(instant(query));
   const [
-    [active, total, created, lastActive, events7d, prodCollectors, history, lastSeen, seenHistory],
+    [active, total, created, lastActive, events7d, prodCollectors, history, lastSeen, seenHistory, collectorErrors, connected],
     [probe, localHealth, local24, r24, r7, r30, fine, localFine],
     [guest, cpuPeak, memPeak],
     [health, users, verified, sessions, pages, notebooks, trashed, tasks, comments,
@@ -917,6 +979,8 @@ async function notiveloDetail(): Promise<AppDetail> {
       settle(rangeAll('notivelo_user_last_active_seconds{env="prod"}', 30 * 86400, 300)),
       q('notivelo_user_last_seen_seconds{env="prod"}'),
       settle(rangeAll('notivelo_user_last_seen_seconds{env="prod"}', 30 * 86400, 300)),
+      q('notivelo_collector_error_info{env="prod"}'),
+      q(CONNECTED),
     ] as const),
     Promise.all([
       q(PUBLIC_PROD),
@@ -954,7 +1018,7 @@ async function notiveloDetail(): Promise<AppDetail> {
   const pts = (x: Got<Point[]>): Point[] => (x instanceof Error ? [] : x);
 
   const usersB = buildUsers({
-    now, tz, active, total, created, lastActive, events7d, collectors: prodCollectors, history,
+    now, tz, active, total, created, lastActive, events7d, collectors: prodCollectors, collectorErrors, connected, history,
     lastSeen, seenHistory,
   });
   const uptimeB = buildUptime({

@@ -126,7 +126,9 @@ function usersHtml(u) {
       ? `<figure class="chart nheatbox"><figcaption>${u.basis === 'seen' ? 'When people use it' : 'When people edit'}<b><i>last 30 days${
         u.historySince ? `, since ${esc(u.historySince)}` : ''}</i></b></figcaption>${heatHtml(u.heat)}</figure>`
       : '';
-  const note = u.seenNote ? `<p class="nnote">${esc(u.seenNote)}</p>` : '';
+  const stale = u.staleNote
+    ? `<div class="nerr warn"><i></i><span><b>Data may be out of date</b><s>${esc(u.staleNote)}</s></span></div>` : '';
+  const note = stale + (u.seenNote ? `<p class="nnote">${esc(u.seenNote)}</p>` : '');
   // Reviewer accounts are left out server-side; this line keeps that visible.
   const excluded = u.excludedNote ? `<p class="nnote nexcl">${esc(u.excludedNote)}</p>` : '';
   return sec('People', u.basis === 'seen' ? 'active = opened the app' : 'active = created or edited something',

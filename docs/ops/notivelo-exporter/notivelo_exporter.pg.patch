@@ -1,0 +1,266 @@
+--- notivelo_exporter.orig.py	2026-12-09 10:20:00.041017947 -0600
++++ notivelo_exporter.py	2026-12-09 10:24:09.404781740 -0600
+@@ -1,6 +1,9 @@
+ #!/usr/bin/env python3
+ """Prometheus exporter for the Notivelo app (prod + staging) on CT115.
+ 
++2026-12-09: prod reads Postgres (collector label "postgres", DSN in
++NOTIVELO_PG_DSN, see docs/ops/notivelo-exporter-pg.md); staging stays on SQLite.
++
+ Three sources, each independent so one failing never blanks the others
+ (the lesson from media_queue_size.py: a single bad call must not take the
+ whole scrape down):
+@@ -22,6 +25,13 @@
+ import os
+ import re
+ import sqlite3
++
++try:  # only needed on the Postgres path
++    import psycopg
++    DB_ERRORS = (sqlite3.Error, psycopg.Error)
++except ImportError:  # pragma: no cover
++    psycopg = None
++    DB_ERRORS = (sqlite3.Error,)
+ import ssl
+ import threading
+ from concurrent.futures import ThreadPoolExecutor
+@@ -40,6 +50,9 @@
+         "url": "http://127.0.0.1:3100",
+         "backups": "/mnt/noteapp-backups/prod",
+         "container": "noteapp-prod",
++        # Since the 2026-12-09 cutover prod runs on Postgres. noteapp.db in the
++        # data dir is a frozen rollback copy and must NOT be read for metrics.
++        "db": "postgres",
+     },
+     "staging": {
+         "data": "/opt/noteapp/staging/data",
+@@ -116,14 +129,14 @@
+     try:
+         row = db.execute(sql).fetchone()
+         return default if row is None or row[0] is None else row[0]
+-    except sqlite3.Error:
++    except DB_ERRORS:
+         return default
+ 
+ 
+ def qall(db, sql):
+     try:
+         return db.execute(sql).fetchall()
+-    except sqlite3.Error:
++    except DB_ERRORS:
+         return []
+ 
+ 
+@@ -304,6 +317,182 @@
+         raise RuntimeError(f"last_seen: {last_seen_err}")
+ 
+ 
++def table_exists_pg(db, name):
++    return q1(db, "SELECT COUNT(*) FROM information_schema.tables "
++                  f"WHERE table_schema = 'notivelo' AND table_name = '{name}'") > 0
++
++
++def collect_postgres(m: Metrics, env: str, cfg: dict):
++    # Read-only by construction: the role only has SELECT, and the session is
++    # also forced read-only. verify-full TLS comes from the DSN (see the doc).
++    dsn = os.environ.get("NOTIVELO_PG_DSN", "").strip()
++    if not dsn:
++        raise RuntimeError("NOTIVELO_PG_DSN is not set")
++    m.add("notivelo_db_present", 1, {"env": env}, "1 if the app database is reachable")
++    m.add("notivelo_db_backend_info", 1, {"env": env, "backend": "postgres"}, "Which database the app runs on")
++    db = psycopg.connect(dsn, autocommit=True, connect_timeout=5,
++                         options="-c search_path=notivelo -c default_transaction_read_only=on "
++                                 "-c statement_timeout=10000")
++    try:
++        L = {"env": env}
++        now_iso = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())
++
++        ns = _sql_not_service()
++        m.add("notivelo_users_total",
++              q1(db, f"SELECT COUNT(*) FROM users WHERE id <> 'deleted-user' AND {ns}"),
++              L, "Registered users, excluding service accounts")
++        m.add("notivelo_users_verified_total",
++              q1(db, "SELECT COUNT(*) FROM users WHERE email_verified_at IS NOT NULL "
++                     f"AND id <> 'deleted-user' AND {ns}"),
++              L, "Users with a verified email address, excluding service accounts")
++        m.add("notivelo_service_accounts_total",
++              q1(db, f"SELECT COUNT(*) FROM users WHERE id <> 'deleted-user' AND NOT ({ns})"),
++              L, "Accounts excluded from the user metrics as service accounts")
++
++        live = ("SELECT COUNT(*) FROM refresh_tokens r WHERE r.revoked_at IS NULL "
++                f"AND r.used_at IS NULL AND r.expires_at > '{now_iso}' "
++                "AND EXISTS (SELECT 1 FROM users u WHERE u.id = r.user_id AND "
++                f"{_sql_not_service('u.email')})")
++        m.add("notivelo_sessions_active", q1(db, live), L, "Live refresh tokens (signed-in devices)")
++
++        # Content, excluding anything already in the trash.
++        for metric, table, help_text in [
++            ("notivelo_pages_total", "pages", "Pages not in the trash"),
++            ("notivelo_notebooks_total", "notebooks", "Notebooks not in the trash"),
++        ]:
++            m.add(metric, q1(db, f"SELECT COUNT(*) FROM {table} WHERE deleted_at IS NULL"), L, help_text)
++        m.add("notivelo_pages_trashed", q1(db, "SELECT COUNT(*) FROM pages WHERE deleted_at IS NOT NULL"),
++              L, "Pages currently in the trash")
++        m.add("notivelo_sections_total", q1(db, "SELECT COUNT(*) FROM sections"), L, "Sections")
++        m.add("notivelo_page_versions_total", q1(db, "SELECT COUNT(*) FROM page_versions"), L,
++              "Stored page version snapshots")
++
++        for status in ("open", "done"):
++            m.add("notivelo_tasks", q1(db, f"SELECT COUNT(*) FROM tasks WHERE status='{status}'"),
++                  {"env": env, "status": status}, "Tasks by status")
++        m.add("notivelo_tasks_overdue", q1(
++            db, "SELECT COUNT(*) FROM tasks WHERE status='open' AND due_date IS NOT NULL "
++                f"AND due_date < '{time.strftime('%Y-%m-%d')}'"), L, "Open tasks past their due date")
++
++        for extra, table in [("comments", "comments"), ("tags", "tags"), ("workspaces", "workspaces"),
++                             ("teams", "teams"), ("templates", "templates")]:
++            if table_exists_pg(db, table):
++                m.add(f"notivelo_{extra}_total", q1(db, f"SELECT COUNT(*) FROM {table}"), L, f"Total {extra}")
++
++        # Pages split by kind (document vs canvas), to watch the v0.3.0 conversion.
++        for kind, n in qall(db, "SELECT kind, COUNT(*) FROM pages WHERE deleted_at IS NULL GROUP BY kind"):
++            m.add("notivelo_pages_by_kind", n, {"env": env, "kind": kind or "unknown"}, "Pages by kind")
++
++        # Attachments: count and bytes, broken down by broad mime type.
++        m.add("notivelo_files_total", q1(db, "SELECT COUNT(*) FROM files"), L, "Attachment records")
++        m.add("notivelo_files_bytes", q1(db, "SELECT COALESCE(SUM(size),0) FROM files"), L,
++              "Total attachment bytes recorded in the database")
++        for mime, n, b in qall(db, "SELECT split_part(mime,'/',1) AS top, COUNT(*), "
++                                   "COALESCE(SUM(size),0) FROM files GROUP BY top"):
++            m.add("notivelo_files_by_type_total", n, {"env": env, "type": mime or "other"},
++                  "Attachments by top-level mime type")
++            m.add("notivelo_files_by_type_bytes", b, {"env": env, "type": mime or "other"},
++                  "Attachment bytes by top-level mime type")
++
++        # Devices registered for push.
++        for platform, n in qall(db, "SELECT platform, COUNT(*) FROM device_tokens GROUP BY platform"):
++            m.add("notivelo_device_tokens", n, {"env": env, "platform": platform}, "Push device tokens")
++
++        # Activity rates. The activity table stores ISO-8601 strings, so string
++        # comparison against an ISO cutoff is a correct chronological comparison.
++        for window, hours in (("1h", 1), ("24h", 24), ("7d", 168), ("30d", 720)):
++            cutoff = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(time.time() - hours * 3600))
++            m.add("notivelo_activity_events", q1(db, f"SELECT COUNT(*) FROM activity WHERE created_at > '{cutoff}'"),
++                  {"env": env, "window": window}, "Activity events in a trailing window")
++            m.add("notivelo_active_users", q1(
++                db, f"SELECT COUNT(DISTINCT actor_id) FROM activity WHERE created_at > '{cutoff}'"),
++                {"env": env, "window": window}, "Distinct users acting in a trailing window")
++
++        # Per-verb activity in the last 24h, so the dashboard can show what kind of work is happening.
++        cutoff24 = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(time.time() - 86400))
++        for verb, n in qall(db, f"SELECT verb, COUNT(*) FROM activity WHERE created_at > '{cutoff24}' GROUP BY verb"):
++            m.add("notivelo_activity_by_verb_24h", n, {"env": env, "verb": verb}, "Activity events by verb, last 24h")
++
++        # Per-user last seen: the newest refresh-token row per user. Every sign-in
++        # and every /auth/refresh inserts a row, so this tracks the app being open
++        # (~every 15 min), not just edits. Deliberately NOT q1/qall: those swallow
++        # errors, and a failed read here must surface as collector_up=0 rather than
++        # a silently missing series. Users with no rows (expired tokens are purged
++        # after 30 days) simply get no sample -- never a 0.
++        last_seen, last_seen_err = {}, None
++        try:
++            for uid, raw, epoch in db.execute(
++                    "SELECT user_id, MAX(created_at), "
++                    "CAST(EXTRACT(EPOCH FROM MAX(created_at)::timestamptz) AS BIGINT) AS last_seen "
++                    "FROM refresh_tokens GROUP BY user_id").fetchall():
++                if raw is not None and epoch is None:
++                    raise ValueError(f"unparseable refresh_tokens.created_at {str(raw)[:40]!r}")
++                if epoch is not None:
++                    last_seen[uid] = epoch
++        except Exception as e:
++            last_seen, last_seen_err = {}, e
++
++        # Per-user aggregates. Counts and timestamps only, never titles or content.
++        users = qall(db, "SELECT id, name, email, created_at FROM users "
++                             f"WHERE id <> 'deleted-user' AND {ns}")
++        for uid, name, email, created in users:
++            U = {"env": env, "user": name or email or uid, "email": email or ""}
++            m.add("notivelo_user_pages", q1(db, f"SELECT COUNT(*) FROM pages WHERE created_by='{uid}' AND deleted_at IS NULL"),
++                  U, "Pages created by a user")
++            m.add("notivelo_user_tasks_open", q1(db, f"SELECT COUNT(*) FROM tasks WHERE created_by='{uid}' AND status='open'"),
++                  U, "Open tasks created by a user")
++            m.add("notivelo_user_activity_7d", q1(db, f"SELECT COUNT(*) FROM activity WHERE actor_id='{uid}' AND created_at > '"
++                  + time.strftime('%Y-%m-%dT%H:%M:%S', time.gmtime(time.time() - 604800)) + "'"),
++                  U, "Activity events by a user in the last 7 days")
++            last = q1(db, f"SELECT MAX(created_at) FROM activity WHERE actor_id='{uid}'", default=None)
++            if last:
++                m.add("notivelo_user_last_active_seconds", iso_to_epoch(last), U,
++                      "Unix time of a user's most recent activity event")
++            if created:
++                m.add("notivelo_user_created_seconds", iso_to_epoch(created), U, "Unix time a user registered")
++            if uid in last_seen:
++                m.add("notivelo_user_last_seen_seconds", last_seen[uid], U,
++                      "Unix time of a user's most recent session refresh or sign-in")
++
++        # Signup and content-creation history, bucketed by day, for growth charts.
++        for day, n in qall(db, "SELECT substr(created_at,1,10), COUNT(*) FROM users "
++                               f"WHERE id <> 'deleted-user' AND {ns} GROUP BY 1"):
++            m.add("notivelo_signups_by_day", n, {"env": env, "day": day}, "User signups per calendar day (UTC)")
++
++        newest = q1(db, "SELECT MAX(updated_at) FROM pages", default=None)
++        if newest:
++            m.add("notivelo_last_page_edit_seconds", iso_to_epoch(newest), L,
++                  "Unix time of the most recent page edit")
++
++        # Document size. A huge ydoc relative to its text means heavy CRDT
++        # overhead, which the *client* pays on every open and keystroke -- the
++        # server only stores the blob. This is the metric that would have made
++        # a 4.4MB page obvious before anyone hit lag on it.
++        big = qall(db, "SELECT id, octet_length(ydoc), length(text) FROM pages "
++                       "WHERE ydoc IS NOT NULL ORDER BY octet_length(ydoc) DESC LIMIT 1")
++        if big:
++            pid, ydoc_len, text_len = big[0]
++            m.add("notivelo_page_ydoc_bytes_max", ydoc_len, {"env": env, "page_id": pid},
++                  "Size of the largest page document; page id only, never its title")
++            m.add("notivelo_page_text_bytes_at_max", text_len or 0, {"env": env, "page_id": pid},
++                  "Plain-text size of that same largest page, for the CRDT-overhead ratio")
++        m.add("notivelo_page_ydoc_bytes_sum", q1(db, "SELECT COALESCE(SUM(octet_length(ydoc)),0) FROM pages"),
++              L, "Total bytes of all page documents")
++        for label, floor in (("256kb", 262144), ("1mb", 1048576), ("4mb", 4194304)):
++            m.add("notivelo_pages_large", q1(db, f"SELECT COUNT(*) FROM pages WHERE octet_length(ydoc) > {floor}"),
++                  {"env": env, "over": label}, "Pages whose document exceeds a size threshold")
++
++        # Postgres: database size (works for any role) instead of SQLite page counters.
++        m.add("notivelo_db_size_bytes", q1(db, "SELECT pg_database_size(current_database())"), L,
++              "Size of the Postgres database in bytes")
++    finally:
++        db.close()
++    # Raised only after every other sqlite metric was emitted, so a last_seen
++    # failure flags the collector without blanking the rest of it.
++    if last_seen_err is not None:
++        raise RuntimeError(f"last_seen: {last_seen_err}")
++
++
+ def iso_to_epoch(s):
+     """Parse the app's ISO-8601 timestamps into unix seconds, tolerating ms and Z."""
+     if not s:
+@@ -341,7 +530,9 @@
+ def collect_files(m: Metrics, env: str, cfg: dict):
+     data = Path(cfg["data"])
+     L = {"env": env}
+-    for name in ("noteapp.db", "noteapp.db-wal", "noteapp.db-shm"):
++    # On Postgres the SQLite files are a frozen rollback copy: publishing their
++    # size would present a dead file as the live database.
++    for name in (() if cfg.get("db") == "postgres" else ("noteapp.db", "noteapp.db-wal", "noteapp.db-shm")):
+         f = data / name
+         try:
+             m.add("notivelo_db_file_bytes", f.stat().st_size, {"env": env, "file": name},
+@@ -691,13 +882,17 @@
+     return m
+ 
+ 
+-COLLECTORS = {"sqlite": collect_sqlite, "files": collect_files,
++COLLECTORS = {"sqlite": collect_sqlite, "postgres": collect_postgres, "files": collect_files,
+               "health": collect_health, "admin": collect_admin}
+ 
+ 
+ def _run(m: Metrics, names) -> None:
+     for env, cfg in ENVS.items():
+         for label in names:
++            # The database collector is published under the name of the backend
++            # it really reads, so a dashboard can tell a Postgres read from a SQLite one.
++            if label == "sqlite" and cfg.get("db") == "postgres":
++                label = "postgres"
+             start = time.time()
+             try:
+                 COLLECTORS[label](m, env, cfg)
