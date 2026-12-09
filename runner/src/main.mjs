@@ -129,6 +129,9 @@ link.on('rejected', (why) => console.error(`[runner] casa rejected the hello: ${
 link.on('overflow', () => console.error('[runner] outbox full; the oldest undelivered event was dropped'));
 
 await runner.probe();
+// Disk hygiene (src/hygiene.mjs): free space measured now, before any session
+// starts, and every few minutes; the worktree janitor a little after start, then daily.
+await runner.startHygiene();
 link.start();
 // A manager's "[team]" message that arrived while the last process drained for an update.
 runner.deliverHeld();
@@ -149,6 +152,7 @@ function stop(code = 0) {
   publisher?.stop();
   runner.resumer.stop();
   runner.stopAccountTimer();
+  runner.stopHygiene();
   for (const s of runner.sessions.values()) s.close('closed');
   awake?.stop();
   link.stop();

@@ -17,7 +17,8 @@ import { withinProjects } from './config.mjs';
 import { addProject, applyLimits, checkLimits, checkProject, loadLimits, saveLimits } from './projects.mjs';
 import { listDirs, makeDir } from './browse.mjs';
 import { ACTIVE, MANAGER_MODE, PAUSE_DETAIL, Team, TEAM_DEFAULTS, textOfContent } from './team.mjs';
-import { Worktrees } from './worktree.mjs';
+import { Worktrees, slug as wtSlug } from './worktree.mjs';
+import { AGGRESSIVE_GAP_MS, DISK_TICK_MS, DiskGuard, JANITOR_EVERY_MS, JANITOR_START_DELAY_MS, Janitor, fmtGB, janitorMode, releaseWorktree } from './hygiene.mjs';
 import { digest, gitState, saveDoc } from './handoff.mjs';
 import { AccountBook } from './accounts.mjs';
 import { overageOf, windowsOf } from './normalize.mjs';
@@ -95,8 +96,15 @@ import { saveToLibrary, libraryList, libraryGet, libraryDelete, libraryShare, li
  * `limits1` (only with a live limits file, config `projectLimitsFile`): op
  * `project_limits {name, limits}` sets a project's team limits live
  * (src/projects.mjs); the hello's `project_limits` lists every project's.
+ *
+ * `disk1`: disk hygiene (src/hygiene.mjs). The hello's `disk` (free space on
+ * the volumes holding the worktree root and the runner's data, the floor,
+ * state ok|low|critical|unknown, the refusal) and `worktrees` (bytes and
+ * count per project under the worktree root, the janitor's mode and last
+ * run); `disk` frames (to a casa that welcomed `disk1`) carry both after
+ * every measurement. Below the floor new sessions and workers are refused.
  */
-export const RUNNER_FEATURES = Object.freeze(['team1', 'handoff1', 'accounts1', 'retire1', 'update1', 'wake1', 'probe1', 'projects1', 'browse1', 'resume1', 'mkdir1', 'comfy1', 'harness1', 'drain1', 'limits1', 'pause1']);
+export const RUNNER_FEATURES = Object.freeze(['team1', 'handoff1', 'accounts1', 'retire1', 'update1', 'wake1', 'probe1', 'projects1', 'browse1', 'resume1', 'mkdir1', 'comfy1', 'harness1', 'drain1', 'limits1', 'pause1', 'disk1']);
 
 /** A team node in one of these is finished or put away: an auto-resume never wakes it. */
 /** main.mjs waits this long after start-up before resuming the workers the last process lost. */
@@ -286,6 +294,103 @@ export class Runner {
       if (this.o.checkAccountsOnReady !== false) this.checkAccounts();
     });
     this.team = this.c.teams !== false ? this.makeTeam() : null;
+    this.makeHygiene();
+  }
+
+  // ------------------------------------------------------ disk hygiene ---
+  /** The disk guard and the worktree janitor (src/hygiene.mjs). Measuring starts with startHygiene (main.mjs). */
+  makeHygiene() {
+    const root = this.worktreeRoot ?? this.c.worktreeRoot ?? join(this.o.parentEnv.HOME ?? homedir(), '.casa-runner', 'worktrees');
+    this.worktreeRoot ??= root;
+    const dataDir = this.o.configPath ? dirname(this.o.configPath) : this.c.teamStateFile ? dirname(String(this.c.teamStateFile)) : null;
+    this.hygieneMode = janitorMode(this.o.parentEnv, this.c, (m) => this.log(`WARNING ${m}`));
+    this.disk = new DiskGuard({ paths: [root, dataDir].filter(Boolean), env: this.o.parentEnv, config: this.c, log: this.log, measure: this.o.measureDisk, platform: this.o.platform });
+    const wt = this.team?.o.wt ?? this.o.worktrees ?? new Worktrees({ root, env: gitEnv(this.o.parentEnv) });
+    this.hygieneWt = wt;
+    this.janitor = new Janitor({
+      root, wt, mode: () => this.hygieneMode, log: this.log, now: this.o.now, recentMs: this.o.janitorRecentMs,
+      nodes: () => (this.team ? [...this.team.nodes.values()] : []),
+      isLive: (sid) => !!this.live(sid),
+      liveDirs: () => [...this.sessions.values()].filter((s) => !s.closed).map((s) => s.o.cwd).filter(Boolean),
+      onReleased: (n, r) => { n.worktreeGone = true; n.released = { at: Date.now(), freed: r.freed ?? 0 }; this.team?.save(); },
+      projects: () => this.c.projects, slug: (name) => wtSlug(name, 40),
+    });
+    this.diskWarnedCritical = false;
+    this.lastAggressive = 0;
+  }
+
+  /** Measure now and every DISK_TICK_MS; the janitor at start (after a delay) and daily. */
+  async startHygiene() {
+    this.hygieneOn = true;
+    await this.diskTick();
+    this.diskTimer = setInterval(() => { this.diskTick(); }, this.o.diskTickMs ?? DISK_TICK_MS);
+    this.diskTimer.unref?.();
+    this.janitorTimer = setTimeout(() => {
+      this.runJanitor('runner start');
+      this.janitorTimer = setInterval(() => this.runJanitor('daily'), JANITOR_EVERY_MS);
+      this.janitorTimer.unref?.();
+    }, this.o.janitorDelayMs ?? JANITOR_START_DELAY_MS);
+    this.janitorTimer.unref?.();
+  }
+
+  stopHygiene() { clearInterval(this.diskTimer); clearTimeout(this.janitorTimer); clearInterval(this.janitorTimer); this.hygieneOn = false; }
+
+  /** One measurement: low disk starts an aggressive janitor; critical warns every live manager once. */
+  async diskTick() {
+    let v;
+    try { v = await this.disk.check(); } catch (e) { this.log(`WARNING disk check failed: ${e.message}`); return null; }
+    if (v.state === 'low' || v.state === 'critical') {
+      this.log(`DISK ${v.state.toUpperCase()}: ${this.disk.refusal()}`);
+      if (this.hygieneMode !== 'off' && Date.now() - this.lastAggressive > (this.o.aggressiveGapMs ?? AGGRESSIVE_GAP_MS)) {
+        this.lastAggressive = Date.now();
+        this.runJanitor('disk low', true).then(() => this.disk.check()).then(() => this.sendDisk()).catch(() => {});
+      }
+    }
+    if (v.state === 'critical') {
+      if (!this.diskWarnedCritical) {
+        this.diskWarnedCritical = true;
+        const low = v.volumes.filter((x) => x.state === 'critical').map((x) => `${fmtGB(x.free)} free on ${x.volume}`).join(', ');
+        const k = this.team?.warnManagers(`Disk CRITICAL on ${this.c.machine}: ${low}. This runner refuses new sessions and workers until there is room; running sessions continue. Free space: merge or stop finished workers, delete build outputs, or ask Devon.`) ?? 0;
+        this.log(`disk critical: warned ${k} live manager(s)`);
+      }
+    } else if (v.state === 'ok' || v.state === 'low') this.diskWarnedCritical = false;
+    this.sendDisk();
+    return v;
+  }
+
+  runJanitor(reason, aggressive = false) {
+    return this.janitor.run({ reason, aggressive })
+      .then((r) => { this.sendDisk(); return r; })
+      .catch((e) => { this.log(`janitor failed: ${e?.stack ?? e}`); return null; });
+  }
+
+  /** The disk guard before a NEW session or worker: { refuse, warn }. */
+  async diskCheck() {
+    if (this.hygieneOn && (!this.disk.view || Date.now() - this.disk.view.at > 60_000)) await this.diskTick();
+    const refuse = this.disk.refusal();
+    if (refuse && this.hygieneMode !== 'off' && Date.now() - this.lastAggressive > (this.o.aggressiveGapMs ?? AGGRESSIVE_GAP_MS)) {
+      this.lastAggressive = Date.now();
+      this.runJanitor('disk low (a start was refused)', true).then(() => this.disk.check()).then(() => this.sendDisk()).catch(() => {});
+    }
+    return { refuse, warn: refuse ? null : this.disk.view?.warning ?? null };
+  }
+
+  /** Disk hygiene for one finished or stopped worker (Team o.release). null when off. */
+  async releaseNode(n, cleanup = null) {
+    if (this.hygieneMode === 'off') return null;
+    return releaseWorktree(this.hygieneWt, { dir: n.worktree, branch: n.branch, targets: [n.target], top: n.repo, cleanup, dry: this.hygieneMode === 'dry', log: this.log });
+  }
+
+  /** For the hello and `disk` frames. */
+  diskView() {
+    const v = this.disk.view;
+    if (!v) return null;
+    return { at: v.at, state: v.state, critical: v.critical, warning: v.warning, refusal: this.disk.refusal(), volumes: v.volumes.map(({ volume, free, total, need, state, error }) => ({ volume, free, total, need, state, error })) };
+  }
+
+  sendDisk() {
+    if (!this.casaFeatures.includes('disk1')) return;
+    try { this.o.link.send({ type: 'disk', disk: this.diskView(), worktrees: this.janitor.view() }); } catch { /* the next hello carries it */ }
   }
 
   makeTeam() {
@@ -308,6 +413,9 @@ export class Runner {
       // The config's per-project teamLimits, then the live ones (op project_limits): read at every start_worker.
       projectLimits: (name) => ({ ...(this.c.projectLimits?.[name] ?? {}), ...(this.liveLimits[name] ?? {}) }),
       draining: () => (this.drainState ? DRAINING_ERROR : null),
+      // Disk hygiene (src/hygiene.mjs): a finished/stopped worker's worktree, and the guard before a new worker.
+      release: (n, { cleanup } = {}) => this.releaseNode(n, cleanup),
+      diskCheck: () => this.diskCheck(),
       // A pause (op pause) holds a worker's turn end: never nudged, failed or finished; resumed after the update.
       updateHold: () => !!(this.pauseState || this.pauseRun),
       statePath: this.c.teamStateFile ?? null,
@@ -386,6 +494,8 @@ export class Runner {
       updating: this.updating,
       drain: this.drainView(),
       pause: this.pauseView(),
+      disk: this.diskView(),
+      worktrees: this.janitor?.view() ?? null,
       ...(this.c.projectLimitsFile ? { project_limits: this.projectLimitsList() } : {}),
       live: [...this.sessions.values()].filter((s) => !s.closed).map((s) => ({
         sid: s.sid, status: s.status, mode: s.mode, model: s.model, asks: s.pendingAsks(),
@@ -847,6 +957,8 @@ export class Runner {
         if (this.updating) throw new UpdatingError();
         if (this.drainState) throw new DrainingError();
         if (this.fault) throw new Error(`runner preflight fault: ${this.fault.code} — ${this.fault.detail}`);
+        const disk = await this.diskCheck();
+        if (disk.refuse) throw new Error(disk.refuse);
         const p = this.c.projects.find((x) => x.name === a.project);
         if (!p) throw new Error(`unknown project ${a.project}`);
         if (!MODES.includes(a.mode)) throw new Error(`unknown mode ${a.mode}`);
@@ -859,6 +971,7 @@ export class Runner {
         await this.freshenForPick();
         const s = this.newSession({ sid: a.sid, cwd: p.path, mode: t ? MANAGER_MODE : a.mode, model: a.model, title: a.title, resume: false, extras: a.bare ? WRITER_EXTRAS : undefined });
         s.push(a.content);
+        if (disk.warn) this.emitFor(a.sid)({ k: 'note', level: 'warn', text: disk.warn });
         // Devon's first message: he is owed a reply before any tool call.
         if (t && fromDevon(a)) this.team.userArrived(a.sid, { busy: false, text: textOfContent(a.content) });
         const node = t ? this.team.get(a.sid) : null;

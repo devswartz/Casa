@@ -737,7 +737,7 @@ export interface Usage { windows: Record<string, { utilization: number; resetsAt
  */
 export const PROTOCOL = 1;
 /** Frame kinds this casa accepts beyond v1's originals; sent in `welcome`. */
-export const FEATURES = ['scan1', 'team1', 'handoff1', 'accounts1', 'update1', 'xproj1', 'projects1', 'browse1', 'resume1', 'mkdir1', 'drain1', 'limits1', 'pause1'] as const;
+export const FEATURES = ['scan1', 'team1', 'handoff1', 'accounts1', 'update1', 'xproj1', 'projects1', 'browse1', 'resume1', 'mkdir1', 'drain1', 'limits1', 'pause1', 'disk1'] as const;
 
 /**
  * A runner's accounts (runner/src/accounts.mjs summary()): never a token.
@@ -787,6 +787,60 @@ export interface RunnerHello {
   pause?: RunnerPause | null;
   /** `limits1`: every project's team limits (config, live, effective). */
   project_limits?: ProjectLimits[] | null;
+  /** `disk1`: free space on the runner's worktree/data volumes (runner/src/hygiene.mjs DiskGuard). */
+  disk?: RunnerDisk | null;
+  /** `disk1`: bytes of worker worktrees per project, and the janitor's last run. */
+  worktrees?: RunnerWorktrees | null;
+}
+
+/**
+ * A runner's disk guard (runner/src/hygiene.mjs): `state` ok | low (new
+ * sessions and workers refused, `refusal` says why) | critical (below 5 GB)
+ * | unknown (not measured: `warning`, nothing guards the disk).
+ */
+export interface RunnerDisk {
+  at: number | null; state: 'ok' | 'low' | 'critical' | 'unknown'; warning: string | null; refusal: string | null;
+  volumes: { volume: string; free: number | null; total: number | null; need: number | null; state: string; error: string | null }[];
+}
+/** Worker worktrees under a runner's worktree root, per project, and the janitor's last pass. */
+export interface RunnerWorktrees {
+  mode: 'off' | 'dry' | 'on'; running: boolean; at: number | null; bytes: number | null;
+  projects: { project: string; worktrees: number; bytes: number }[];
+  last: { at: number; reason: string; aggressive: boolean; dry: boolean; removed: number; cleaned: number; kept: number; skipped: number; freed: number; would: number; errors: string[] } | null;
+}
+
+const finite = (x: unknown): number | null => (typeof x === 'number' && Number.isFinite(x) ? x : null);
+const str = (x: unknown, n: number): string | null => (typeof x === 'string' ? x.slice(0, n) : null);
+
+/** A runner's disk view, bounded and typed; null when it is not one. */
+export function checkDisk(v: unknown): RunnerDisk | null {
+  if (!v || typeof v !== 'object') return null;
+  const d = v as Record<string, any>;
+  const state = ['ok', 'low', 'critical', 'unknown'].includes(d.state) ? d.state : 'unknown';
+  return {
+    at: finite(d.at), state, warning: str(d.warning, 600), refusal: str(d.refusal, 600),
+    volumes: (Array.isArray(d.volumes) ? d.volumes : []).slice(0, 8).map((x: any) => ({
+      volume: String(x?.volume ?? '').slice(0, 200), free: finite(x?.free), total: finite(x?.total), need: finite(x?.need),
+      state: ['ok', 'low', 'critical', 'unknown'].includes(x?.state) ? x.state : 'unknown', error: str(x?.error, 300),
+    })),
+  };
+}
+
+/** A runner's worktree size report, bounded and typed; null when it is not one. */
+export function checkWorktrees(v: unknown): RunnerWorktrees | null {
+  if (!v || typeof v !== 'object') return null;
+  const w = v as Record<string, any>;
+  const l = w.last && typeof w.last === 'object' ? w.last : null;
+  const n = (x: unknown) => finite(x) ?? 0;
+  return {
+    mode: ['off', 'dry', 'on'].includes(w.mode) ? w.mode : 'on', running: w.running === true, at: finite(w.at), bytes: finite(w.bytes),
+    projects: (Array.isArray(w.projects) ? w.projects : []).slice(0, 50).map((p: any) => ({ project: String(p?.project ?? '').slice(0, 120), worktrees: n(p?.worktrees), bytes: n(p?.bytes) })),
+    last: l ? {
+      at: n(l.at), reason: String(l.reason ?? '').slice(0, 120), aggressive: l.aggressive === true, dry: l.dry === true,
+      removed: n(l.removed), cleaned: n(l.cleaned), kept: n(l.kept), skipped: n(l.skipped), freed: n(l.freed), would: n(l.would),
+      errors: (Array.isArray(l.errors) ? l.errors : []).slice(0, 5).map((e: unknown) => String(e).slice(0, 300)),
+    } : null,
+  };
 }
 
 /**
@@ -1289,6 +1343,15 @@ export class ClaudeHub {
         // drain1: the runner's drain changed (on, a turn ended, cancelled, its update refused).
         if (!conn.hello) return;
         this.setDrainState(conn.entry.id, checkDrain(f.drain));
+        return this.broadcastOverview();
+      }
+      case 'disk': {
+        // disk1: the runner measured its disk (every few minutes) or its janitor ran.
+        if (!conn.hello) return;
+        conn.hello.disk = checkDisk(f.disk);
+        conn.hello.worktrees = checkWorktrees(f.worktrees);
+        const last = this.lastHello.get(conn.entry.id);
+        if (last) { last.disk = conn.hello.disk; last.worktrees = conn.hello.worktrees; }
         return this.broadcastOverview();
       }
       case 'pause': {
@@ -2264,6 +2327,8 @@ export class ClaudeHub {
         code: h?.code ?? null, code_status: codeStatus(h?.code ?? null, this.build), update: this.updateView(en.id), wake: this.wakeView(en.id),
         // drain1: only while online (an offline runner's drain ended with its process). limits1: each project's team limits.
         drain: c?.hello ? checkDrain(h?.drain) : null, pause: c?.hello ? checkPause(h?.pause) : null, project_limits: checkLimitsList(h?.project_limits) ?? null,
+        // disk1: free space (only while online: an offline runner's would be stale) and worktree sizes (last known).
+        disk: c?.hello ? checkDisk(h?.disk) : null, worktrees: checkWorktrees(h?.worktrees),
         // Every account sessions may use here (no default; picked by
         // availability), and Devon's Auto / <account> pin. A runner that
         // predates accounts1 shows its configured accounts with what casa

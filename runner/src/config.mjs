@@ -86,6 +86,14 @@ export function parseConfig(text) {
     // per session per 24 h (default 3); its state beside the config file.
     autoResumeCap: Number.isInteger(c.autoResumeCap) && c.autoResumeCap >= 0 ? c.autoResumeCap : 3,
     resumeStateFile: c.resumeStateFile ? String(c.resumeStateFile) : null,
+    // Disk hygiene (src/hygiene.mjs). "janitor": off|dry|on (env
+    // CASA_RUNNER_JANITOR wins); "minFreeGB": the floor below which new
+    // sessions and workers are refused (env CASA_RUNNER_MIN_FREE_GB wins;
+    // default max(20 GB, 8% of the volume)); "criticalFreeGB" (default 5):
+    // every live manager is warned once.
+    janitor: c.janitor != null ? String(c.janitor) : null,
+    minFreeGB: Number.isFinite(c.minFreeGB) && c.minFreeGB >= 0 ? c.minFreeGB : null,
+    criticalFreeGB: Number.isFinite(c.criticalFreeGB) && c.criticalFreeGB >= 0 ? c.criticalFreeGB : null,
   };
 }
 

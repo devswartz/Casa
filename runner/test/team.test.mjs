@@ -913,7 +913,7 @@ test('a worktree root inside a project\'s repository turns teams off at probe', 
   assert.ok(r.team);
   await r.probe();
   assert.equal(r.team, null);
-  assert.deepEqual(r.hello().features, ['handoff1', 'accounts1', 'retire1', 'wake1', 'probe1', 'browse1', 'resume1', 'mkdir1', 'comfy1', 'harness1', 'drain1']); // teams off; Hand off and accounts stay
+  assert.deepEqual(r.hello().features, ['handoff1', 'accounts1', 'retire1', 'wake1', 'probe1', 'browse1', 'resume1', 'mkdir1', 'comfy1', 'harness1', 'drain1', 'disk1']); // teams off; Hand off and accounts stay
 });
 
 test('gitEnv carries no secrets', () => {
@@ -1738,4 +1738,118 @@ test('live limits: a broken file is reported and never written over; no file pat
   assert.ok(!plain.r.hello().features.includes('limits1'));
   assert.equal(plain.r.hello().project_limits, undefined);
   assert.match((await plain.req('project_limits', { name: 'proj', limits: { maxWorkers: 2 } })).error, /no live limits file/);
+});
+
+// ------------------------------------------------------- disk hygiene ---
+// src/hygiene.mjs wired into the runner and the team (test/hygiene.test.mjs has the git edge cases).
+
+const GiB = 1024 ** 3;
+function diskSetup(measure, extra = {}) {
+  const h = setup({ runnerOpts: { measureDisk: (p) => measure(p), janitorDelayMs: 3_600_000, aggressiveGapMs: 3_600_000, ...extra } });
+  return h;
+}
+
+test('disk guard: below the floor a new session and a new worker are refused verbatim; running sessions carry on', async () => {
+  let free = 50 * GiB;
+  const h = diskSetup(async () => ({ free, total: 200 * GiB }));
+  await h.r.startHygiene();
+  try {
+    await h.startManager();
+    assert.equal(h.r.hello().disk.state, 'ok');
+    assert.ok(h.r.hello().worktrees, 'the size report rides the hello');
+    free = 7 * GiB;
+    await h.r.diskTick();
+    const w = await h.call(MGR, 'start_worker', { task: 'write a.txt AAA', scope: { paths: ['a.txt'] } });
+    assert.match(w.error, /disk low: 7\.0 GB free on .*, need 20\.0 GB; clean worktrees/);
+    assert.equal([...h.r.team.nodes.values()].filter((n) => n.parent).length, 0, 'nothing was created');
+    const other = await h.req('start', { sid: 'bbbbbbbb-2222-4222-8222-222222222222', project: 'proj', mode: 'default', content: [{ type: 'text', text: 'hi' }], title: 't' });
+    assert.match(other.error, /^disk low: 7\.0 GB free/);
+    // The manager already running still takes messages.
+    const sent = await h.req('send', { sid: MGR, content: [{ type: 'text', text: 'carry on' }], cwd: h.repo });
+    assert.equal(sent.ok, true, sent.error);
+    assert.equal(h.r.hello().disk.state, 'low');
+    assert.match(h.r.hello().disk.refusal, /^disk low/);
+    // Room again: starts work.
+    free = 60 * GiB;
+    await h.r.diskTick();
+    await until(() => h.r.live(MGR)?.status === 'idle');
+    const ok = await h.call(MGR, 'start_worker', { task: 'write a.txt AAA', scope: { paths: ['a.txt'] } });
+    assert.equal(ok.error, null, ok.error);
+    await h.settle();
+  } finally { h.r.stopHygiene(); for (const s of h.r.sessions.values()) s.close(); }
+});
+
+test('disk guard: a failed measurement warns visibly (log, hello, the new worker\'s warnings) and does not refuse', async () => {
+  const logs = [];
+  const h = diskSetup(async () => { throw new Error('statfs: EPERM'); }, { log: (m) => logs.push(m) });
+  await h.r.startHygiene();
+  try {
+    await h.startManager();
+    assert.ok(h.events(MGR, 'note').some((e) => e.level === 'warn' && /disk free space NOT measured/.test(e.text)), 'said on the new session');
+    const w = await h.call(MGR, 'start_worker', { task: 'write a.txt AAA', scope: { paths: ['a.txt'] } });
+    assert.equal(w.error, null);
+    assert.ok(w.data.warnings.some((x) => /disk free space NOT measured .*EPERM/.test(x)));
+    assert.equal(h.r.hello().disk.state, 'unknown');
+    assert.match(h.r.hello().disk.warning, /NOT measured/);
+    assert.ok(logs.some((m) => /^WARNING disk free space NOT measured/.test(m)));
+    await h.settle();
+  } finally { h.r.stopHygiene(); for (const s of h.r.sessions.values()) s.close(); }
+});
+
+test('disk guard: critical warns every live manager once with a [team] note', async () => {
+  let free = 50 * GiB;
+  const h = diskSetup(async () => ({ free, total: 200 * GiB }));
+  await h.r.startHygiene();
+  try {
+    await h.startManager();
+    free = 2 * GiB;
+    await h.r.diskTick();
+    await h.r.diskTick();
+    const notes = h.events(MGR, 'user').filter((e) => /^\[team\] Disk CRITICAL on TEST: 2\.0 GB free/.test(e.text));
+    assert.equal(notes.length, 1, 'once');
+    free = 30 * GiB; await h.r.diskTick();
+    free = 2 * GiB; await h.r.diskTick();
+    assert.equal(h.events(MGR, 'user').filter((e) => /Disk CRITICAL/.test(e.text)).length, 2, 'again after recovering');
+  } finally { h.r.stopHygiene(); for (const s of h.r.sessions.values()) s.close(); }
+});
+
+test('a finished worker: build outputs cleaned and said in its report; released after its branch is pushed; message_worker puts it back', async () => {
+  const h = setup();
+  writeFileSync(join(h.repo, '.gitignore'), 'target/\n');
+  git(h.repo, 'add', '.gitignore'); git(h.repo, 'commit', '-q', '-m', 'ignore');
+  const origin = join(h.base, 'origin.git');
+  git(h.base, 'init', '-q', '--bare', origin);
+  git(h.repo, 'remote', 'add', 'origin', origin);
+  await h.startManager();
+  holdWorkers();
+  const w = await h.call(MGR, 'start_worker', { task: 'held write a.txt AAA', scope: { paths: ['a.txt'] } });
+  assert.equal(w.error, null, w.error);
+  mkdirSync(join(w.data.worktree, 'target', 'debug'), { recursive: true });
+  writeFileSync(join(w.data.worktree, 'target', 'debug', 'big'), 'B'.repeat(100_000));
+  releaseHeld();
+  await h.settle([w.data.sid]);
+  await until(() => h.events(MGR, 'user').some((e) => /reported done/.test(e.text)), 4000, 'the report');
+  const said = h.events(MGR, 'user').find((e) => /reported done/.test(e.text)).text;
+  assert.match(said, /\[worktree kept because unpushed: .*; build outputs cleaned: 0 MB\]/);
+  assert.equal(existsSync(join(w.data.worktree, 'target')), false);
+  assert.ok(existsSync(join(w.data.worktree, 'a.txt')));
+  // Pushed (as a manager pushing branch:main would make it): the janitor releases it, even though it is recent, when aggressive.
+  git(h.repo, 'push', '-q', 'origin', `${w.data.branch}:main`);
+  // An open (idle) worker session is live: never touched.
+  assert.equal((await h.r.runJanitor('test', true)).items[0].why, 'its worker is done (session open)');
+  h.r.live(w.data.sid).close('closed');
+  const sum = await h.r.runJanitor('test', true);
+  assert.equal(sum.removed, 1, JSON.stringify(sum.items));
+  assert.equal(existsSync(w.data.worktree), false);
+  const n = h.r.team.get(w.data.sid);
+  assert.equal(n.worktreeGone, true);
+  assert.ok(n.released);
+  // Its manager asks for more: the worktree comes back on its branch and the worker carries on.
+  await until(() => h.r.live(MGR)?.status === 'idle');
+  const m = await h.call(MGR, 'message_worker', { id: w.data.id, text: 'one more thing' });
+  assert.equal(m.error, null, m.error);
+  assert.equal(git(w.data.worktree, 'symbolic-ref', '--short', 'HEAD'), w.data.branch);
+  await h.settle([w.data.sid]);
+  assert.equal(n.state, 'done');
+  for (const s of h.r.sessions.values()) s.close();
 });

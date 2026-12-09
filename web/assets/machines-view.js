@@ -176,6 +176,50 @@ export function drainConfirm(r, ov, live = liveOn(r, ov)) {
   return { title: strict ? `Drain ${name}, then update?` : `Update ${name} when idle?`, body, yes: strict ? 'Drain (strict)' : 'Update when idle' };
 }
 
+/** "3.2 GB" (one decimal under 100 GB; small amounts in MB), as the runner says it (runner/src/hygiene.mjs fmtGB). */
+export function gb(bytes) {
+  const b = Math.max(0, Number(bytes) || 0);
+  if (b < 0.1 * 1024 ** 3) return `${Math.round(b / 1024 ** 2)} MB`;
+  const g = b / 1024 ** 3;
+  return `${g >= 100 ? Math.round(g) : g.toFixed(1)} GB`;
+}
+
+/**
+ * The Disk row (disk1, runner/src/hygiene.mjs): free space on the volumes
+ * holding the runner's worktrees and data, with a warning when low (new
+ * sessions and workers refused) or unmeasured; worker worktrees per project;
+ * the janitor's last pass. '' when the runner does not report it.
+ */
+export function diskHtml(r, now = Date.now()) {
+  const d = r?.online ? r.disk : null;
+  const w = r?.worktrees;
+  if (!d && !w) return '';
+  const parts = [];
+  for (const v of d?.volumes || []) {
+    if (v.free == null) { parts.push(`<p class="merr">Disk not measured on ${esc(v.volume)}: ${esc(String(v.error || 'unknown error').slice(0, 200))}</p>`); continue; }
+    const bad = v.state === 'low' || v.state === 'critical';
+    const words = `free ${gb(v.free)} on ${v.volume}${v.total ? ` of ${gb(v.total)}` : ''}${v.need ? ` · needs ${gb(v.need)}` : ''}`;
+    parts.push(bad
+      ? `<p class="merr mdisk ${esc(v.state)}">${esc(words)} · ${v.state === 'critical' ? 'CRITICAL' : 'low'}: new sessions and workers are refused until there is room</p>`
+      : `<p class="mdisk">${esc(words)}</p>`);
+  }
+  if (d?.warning && !(d.volumes || []).some((v) => v.free == null)) parts.push(`<p class="merr">${esc(d.warning)}</p>`);
+  if (w) {
+    const list = (w.projects || []).filter((p) => p.worktrees > 0);
+    const top = list.slice(0, 6).map((p) => `${p.project} ${p.worktrees} · ${gb(p.bytes)}`).join(', ');
+    parts.push(`<p>Worktrees: ${list.length ? `${esc(gb(w.bytes))} (${esc(top)}${list.length > 6 ? `, +${list.length - 6} more` : ''})` : w.at ? 'none' : 'not measured yet'}${w.at ? ` · ${esc(ago(w.at, now))}` : ''}</p>`);
+    const l = w.last;
+    const mode = w.mode === 'off' ? 'Janitor off' : w.mode === 'dry' ? 'Janitor (dry run)' : 'Janitor';
+    if (w.running) parts.push(`<p class="mupd run">${esc(mode)}: running…</p>`);
+    else if (l) {
+      const did = l.dry ? `would free ${gb(l.would)}` : `released ${l.removed}, cleaned ${l.cleaned}, freed ${gb(l.freed)}`;
+      parts.push(`<p${l.errors?.length ? ' class="merr"' : ''}>${esc(mode)}${l.aggressive ? ' (disk low)' : ''}: ${esc(did)} · ${esc(ago(l.at, now))}${l.errors?.length ? `; ${esc(plural(l.errors.length, 'error'))}: ${esc(l.errors[0].slice(0, 160))}` : ''}</p>`);
+    } else if (w.mode === 'off') parts.push(`<p>${esc(mode)}</p>`);
+  }
+  const warn = d && (d.state !== 'ok');
+  return `<dt>Disk</dt><dd class="mdiskrow${warn ? ' merr' : ''}">${parts.join('')}</dd>`;
+}
+
 /** The one-line meaning of a machine's worker routing. */
 export function routingWords(r) {
   if (!multiAccount(r)) return '';
@@ -216,6 +260,7 @@ export function machineCardHtml(r, ov, ext = {}, now = Date.now(), ui = {}) {
       <dt>${accts.length > 1 ? 'Accounts' : 'Account'}</dt><dd>${accts.map((a) => `${esc(accountLabel(a.name))}${a.token_state === 'missing' ? ' <s>no token on this PC</s>' : ''}`).join(' · ')}</dd>
       ${multiAccount(r) ? `<dt>New sessions</dt><dd>${workerAccountHtml(r)}<p>${esc(routingWords(r))}</p>${demandWords(r) ? `<p class="mdemand">${esc(demandWords(r))}</p>` : ''}</dd>` : ''}
       ${projs.length ? `<dt>Projects</dt><dd class="mchips">${shown.map((n) => `<span>${esc(n)}${capOf(r, n) != null ? ` <s>· ${esc(plural(capOf(r, n), 'worker'))}</s>` : ''}</span>`).join('')}${projs.length > shown.length ? `<span class="more">+${projs.length - shown.length}</span>` : ''}</dd>` : ''}
+      ${diskHtml(r, now)}
       ${runnerCodeHtml(r, ov, now, ui)}
       ${err ? `<dt>Problem</dt><dd class="merr">${esc(err)}</dd>` : ''}
     </dl></section>`;

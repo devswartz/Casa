@@ -198,6 +198,8 @@ const RELEASED = new Set(['merged', 'stopped', 'rotated']);
 export const pathsLive = (n) => !RELEASED.has(n.state) && !(n.state === 'done' && !n.branch);
 
 export const CACHE_WARM_MS = 60 * 60_000;
+/** How long a finished worker's report waits for disk hygiene before it goes without the result. */
+export const HYGIENE_WAIT_MS = 120_000;
 
 /** Reports landing within this long of each other reach an idle manager as ONE "[team]" message. */
 export const WAKE_DEBOUNCE_MS = 1500;
@@ -331,6 +333,8 @@ export class Team {
    * @param {{run, status: (node, args, signal) => Promise<{text:string}>}} [o.imageOps]   comfy_run / comfy_status (src/comfy.mjs); absent = neither
    * @param {Record<string, (node, args, signal) => Promise<{text:string}>>} [o.harnessOps]   harness_* tools by name (src/harness.mjs); absent = none
    * @param {(node, args, signal) => Promise<{text:string}>} [o.wakePc]   wake_pc (src/wakepc.mjs); absent = no such tool
+   * @param {(node, o:{cleanup?:Function}) => Promise<object|null>} [o.release]   disk hygiene for a finished/stopped worker's worktree (src/hygiene.mjs releaseWorktree); absent = the plain cleanup only
+   * @param {() => Promise<{refuse:string|null, warn:string|null}>} [o.diskCheck]   the disk guard before a new worker (src/hygiene.mjs DiskGuard)
    */
   constructor(o) {
     this.o = o;
@@ -521,6 +525,24 @@ export class Team {
     this.notices.get(sid).push(text);
   }
 
+  /**
+   * A runner-wide warning (the disk guard's critical level) to every top
+   * manager with an open session, now, as a "[team]" note. Returns how many.
+   */
+  warnManagers(text) {
+    let k = 0;
+    for (const n of this.nodes.values()) {
+      if (n.parent || n.retired || n.state === 'rotated' || n.state === 'stopped') continue;
+      const s = this.o.live(n.sid);
+      if (!s || s.closed) continue;
+      const body = `[team] ${text}`;
+      this.o.emit(n.sid, { k: 'user', text: body, by: 'team' });
+      s.push([{ type: 'text', text: body }]);
+      k += 1;
+    }
+    return k;
+  }
+
   /** Pending notices as a "[team]" text block, for the manager's next input. Drains them. */
   takeNotices(sid) {
     const list = this.notices.get(sid) ?? [];
@@ -648,7 +670,23 @@ export class Team {
     if (n.report) {
       const state = n.report.status === 'blocked' ? 'blocked' : n.report.status === 'failed' ? 'failed' : 'done';
       this.setState(n, state, null, { report: n.report });
-      this.tell(n, { kind: 'report', text: `reported ${n.report.status}: ${clipText(n.report.summary, 400)}` });
+      const text = `reported ${n.report.status}: ${clipText(n.report.summary, 400)}`;
+      // Finished (not blocked: that one waits for an answer in its worktree):
+      // disk hygiene first, so the report says what happened to the worktree.
+      if (state !== 'blocked' && this.o.release && n.worktree && !n.worktreeGone) {
+        const report = n.report;
+        const said = (extra) => { if (n.report === report) this.tell(n, { kind: 'report', text: `${text}${extra ? ` [${extra}]` : ''}` }); };
+        let told = false;
+        const late = setTimeout(() => { told = true; said('disk hygiene still running'); }, this.o.hygieneWaitMs ?? HYGIENE_WAIT_MS);
+        late.unref?.();
+        this.hygiene(n).then((r) => {
+          clearTimeout(late);
+          if (!told) said(r?.text ?? '');
+          else if (r?.text) this.log(`worker ${n.sid.slice(0, 8)}: ${r.text}`);
+        });
+        return;
+      }
+      this.tell(n, { kind: 'report', text });
       return;
     }
     // Ended without a report. That is a PAUSE, not the end: a worker waiting
@@ -1054,6 +1092,9 @@ export class Team {
     // The runner is draining for an update (op drain): no new workers; the ones running carry on.
     const drain = this.o.draining?.();
     if (drain) throw new Error(drain);
+    // The disk guard (src/hygiene.mjs): below the floor, no new worker; an unmeasured disk is a warning, never a silent pass.
+    const disk = this.o.diskCheck ? await this.o.diskCheck() : null;
+    if (disk?.refuse) throw new Error(disk.refuse);
     const role = a.role ?? 'worker';
     if (!['worker', 'manager', 'deploy'].includes(role)) throw new Error(`role must be worker, manager or deploy, not ${role}`);
     const L = this.limitsFor(caller.root);
@@ -1096,6 +1137,7 @@ export class Team {
     const id = sid.slice(0, 8);
     const title = clipText(a.title || task.split(/\r?\n/)[0], 80);
     const warnings = this.overlapHints(scope, caller.repo ?? caller.path ?? caller.cwd, [caller, ...this.ancestors(caller)]);
+    if (disk?.warn) warnings.push(disk.warn);
     let worktree = null;
     let branch = null;
     let base = null;
@@ -1154,16 +1196,36 @@ export class Team {
     const s = this.o.live(n.sid);
     if (s) s.close('closed');
     let cleanup = null;
+    let disk = null;
     if (n.worktree && n.repo) {
-      try { cleanup = await this.o.wt.cleanup({ top: n.repo, path: n.worktree, branch: n.branch, keepIfAhead: n.target, discard }); } catch (e) { cleanup = { kept: [`cleanup failed: ${e.message}`] }; }
-      if (cleanup.removed) n.worktreeGone = true;
+      const plain = async () => {
+        try { cleanup = await this.o.wt.cleanup({ top: n.repo, path: n.worktree, branch: n.branch, keepIfAhead: n.target, discard }); } catch (e) { cleanup = { kept: [`cleanup failed: ${e.message}`] }; }
+        if (cleanup.removed) n.worktreeGone = true;
+        return cleanup;
+      };
+      disk = await this.hygiene(n, plain);
+      if (!cleanup) await plain();
     }
-    const detail = `${why}${cleanup?.kept?.length ? `; ${cleanup.kept.join('; ')}` : ''}`;
+    const detail = `${why}${cleanup?.kept?.length ? `; ${cleanup.kept.join('; ')}` : ''}${disk?.text ? `; ${disk.text}` : ''}`;
     this.setState(n, 'stopped', detail);
     // The manager asked for it, or its own manager is going: nobody to tell.
     // A budget or Devon's Stop button: its manager must hear.
     if (by !== 'manager' && by !== 'parent') this.tell(n, { kind: 'stopped', text: `was stopped: ${detail}` });
-    return { stopped: true, cleanup };
+    return { stopped: true, cleanup, ...(disk?.text ? { disk: disk.text } : {}) };
+  }
+
+  /**
+   * Disk hygiene for a finished or stopped worker's worktree (src/hygiene.mjs):
+   * released when pushed/merged and clean, else kept with its build outputs
+   * cleaned. `plain`, when given, is the existing cleanup, run first. Never
+   * throws; null when the runner wires no hygiene (or it is off).
+   */
+  async hygiene(n, plain = null) {
+    if (!this.o.release || !n.worktree || !n.repo || n.worktreeGone && !plain) return null;
+    let r;
+    try { r = await this.o.release(n, { cleanup: plain }); } catch (e) { r = { action: 'error', text: `disk hygiene failed: ${e.message}` }; }
+    if (r?.action === 'removed') { n.worktreeGone = true; n.released = { at: this.now(), freed: r.freed ?? 0 }; this.save(); }
+    return r;
   }
 
   async merge(caller, n) {
@@ -1185,12 +1247,17 @@ export class Team {
       };
     }
     let cleanup = null;
-    try { cleanup = await this.o.wt.cleanup({ top: n.repo, path: n.worktree, branch: n.branch, keepIfAhead: caller.branch }); } catch (e) { cleanup = { kept: [`cleanup failed: ${e.message}`] }; }
-    if (cleanup?.removed) n.worktreeGone = true;
+    const plain = async () => {
+      try { cleanup = await this.o.wt.cleanup({ top: n.repo, path: n.worktree, branch: n.branch, keepIfAhead: caller.branch }); } catch (e) { cleanup = { kept: [`cleanup failed: ${e.message}`] }; }
+      if (cleanup?.removed) n.worktreeGone = true;
+      return cleanup;
+    };
+    const disk = n.worktree && !n.worktreeGone ? await this.hygiene(n, plain) : null;
+    if (!cleanup) await plain();
     n.merged = { how: r.how, head: r.head, into: caller.branch, at: this.now() };
     this.setState(n, 'merged', `${r.how} into ${caller.branch} at ${String(r.head).slice(0, 10)}`, { merged: n.merged });
-    this.o.emit(caller.sid, { k: 'note', text: `Merged ${n.sid.slice(0, 8)} into ${caller.branch} (${r.how})`, link: n.sid });
-    return { merged: true, how: r.how, head: r.head, into: caller.branch, outside_scope: outside, cleanup };
+    this.o.emit(caller.sid, { k: 'note', text: `Merged ${n.sid.slice(0, 8)} into ${caller.branch} (${r.how})${disk?.text ? `; ${disk.text}` : ''}`, link: n.sid });
+    return { merged: true, how: r.how, head: r.head, into: caller.branch, outside_scope: outside, cleanup, ...(disk?.text ? { disk: disk.text } : {}) };
   }
 
   /** Everything a manager is told about one worker. */
@@ -1365,6 +1432,13 @@ export class Team {
           const answered = this.answerAsk(t, String(text ?? ''), decision);
           if (answered) return updates({ answered: answered.text.slice(0, 200) });
           if (['stopped', 'merged', 'rotated'].includes(t.state)) throw new Error(`${t.sid.slice(0, 8)} is ${t.state}; start a new worker instead`);
+          const s0 = this.o.live(t.sid);
+          // Disk hygiene released its worktree (pushed or merged, clean): put it back on its branch first.
+          if (t.released && t.worktreeGone && t.branch && t.repo && (!s0 || s0.closed) && !existsSync(t.worktree)) {
+            try { await this.o.wt.restore({ top: t.repo, path: t.worktree, branch: t.branch }); } catch (e) { throw new Error(`${t.sid.slice(0, 8)}'s worktree was released to save disk and could not be put back (${e.message}); start a new worker instead`); }
+            t.worktreeGone = false;
+            delete t.released;
+          }
           const body = `[team] From your manager: ${String(text ?? '')}`;
           this.o.emit(t.sid, { k: 'user', text: body, by: 'manager' });
           t.report = null;

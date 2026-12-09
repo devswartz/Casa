@@ -739,7 +739,8 @@ git in `src/worktree.mjs`).
   branch, or on a worker with uncommitted files. Fast-forward when possible.
   Cleanup removes the worktree only if clean, and the branch only when it
   holds nothing unmerged (`discard` on `stop_worker` overrides). Nothing
-  rewrites history.
+  rewrites history. A kept worktree loses its build outputs (see "Disk
+  hygiene" below).
 - **Limits** (`teamLimits` in config): depth 2 below the top manager, 6 active
   workers per tree, 90 min and 4M usage units per worker (units: input 1,
   cache write 1.25, cache read 0.1, output 5, a relative weight only). Over
@@ -770,6 +771,87 @@ git in `src/worktree.mjs`).
   `library_list`, `library_get`, `library_delete`, `library_share`,
   `library_revoke_share`. Phone sessions do not. See "Saving to the Library"
   and "Viewing and deleting" below.
+
+## Disk hygiene: worktrees, janitor, disk guard (feature `disk1`)
+
+Why: on 2026-12-09 the Work PC's C: drive reached 0 bytes free. Every
+finished worker's worktree stayed on disk with GBs of Rust `target/`,
+`node_modules` and .NET `bin/obj`, hundreds of GB across projects. Part of it
+was a bug: on Windows `git worktree list` prints `C:/Users/...` while the
+runner held `C:\Users\...`, so `Worktrees.cleanup` never found the worktree,
+said it was removed, and left it (with "branch ... kept: checked out at ...").
+`samePath` (src/worktree.mjs) compares them properly now. The rest is
+`src/hygiene.mjs`. The rule throughout: **never lose work.**
+
+**Release** (`releaseWorktree`), when a worker finishes (reports `done` or
+`failed`; not `blocked`, which waits in its worktree for an answer), is
+stopped, or is merged (after the existing cleanup):
+
+- The worktree is **removed** (`git worktree remove`, never `--force`) only
+  when its HEAD is **pushed** (a remote-tracking branch contains it, as
+  known locally; no fetch) **or merged** (an ancestor of the worker's target
+  branch, the main checkout's branch, `main` or `master`) **and** it has no
+  uncommitted or untracked non-ignored files, no merge/rebase/cherry-pick/
+  revert/bisect in progress, and no `git worktree lock`. Its branch is then
+  kept or deleted by the existing rule (deleted only when it holds nothing
+  its target lacks).
+- Otherwise the worktree is **kept** and only **build outputs git ignores**
+  are deleted: the ignored directories `git clean -ndX` lists whose name is
+  one of `target`, `node_modules`, `dist`, `build`, `.next`, `.nuxt`,
+  `.svelte-kit`, `__pycache__`, `.venv`, `venv`, `.gradle`, `.turbo`,
+  `.cache`, plus `bin` and `obj` only beside a `*.csproj`/`*.fsproj`/
+  `*.vbproj`; each removed with `git clean -fdX -- <that path>` (ignored files
+  only, literal pathspecs). Source, non-ignored files and other ignored files
+  (`.env`, logs) are never touched, nor is the main checkout.
+- The result is in the manager's `[team]` message: `reported done: ...
+  [worktree released: freed 3.2 GB]` or `[worktree kept because unpushed:
+  ...; build outputs cleaned: 1.4 GB]` (dirty: `kept because dirty: N
+  uncommitted/untracked file(s)`). `stop_worker` and `merge_worker` return it
+  as `disk` and in the stop detail / merge note. The runner log has a line per
+  worktree. A report waits up to 2 min for it.
+- A released worker's manager can still `message_worker` it: its worktree is
+  put back on its branch at the same path (`Worktrees.restore`) and it
+  resumes there.
+
+**Janitor** (`Janitor`), 2 min after start and then daily: every directory
+under `worktreeRoot/<project>/` that belongs to a FINISHED worker (`done`,
+`failed`, `stopped`, `merged`, `lost` once its restart decision is made) gets
+the release above. Skipped: a worker that is working, asking, blocked,
+paused or about to be resumed; one with an open session; any worktree a live
+session's cwd is inside; anything touched in the last 24 h (the worker's last
+activity, its HEAD and HEAD reflog) unless the disk is low. An **orphan**
+(no team node) is released only when pushed/merged and clean; when the disk is
+low its build outputs are cleaned too. Each pass measures bytes per project;
+the hello's `worktrees` carries `{mode, running, at, bytes, projects:
+[{project, worktrees, bytes}], last: {removed, cleaned, kept, skipped, freed,
+would, errors}}`, shown on casa's Machines card ("Disk").
+
+**Disk guard** (`DiskGuard`): free space on the volume(s) holding
+`worktreeRoot` and the config directory, measured at start (before the link
+comes up) and every 5 min, with `fs.statfs`, falling back to PowerShell
+`DriveInfo` on Windows and `df -Pk` elsewhere. The hello's `disk` and `disk`
+frames carry `{state: ok|low|critical|unknown, volumes: [{volume, free,
+total, need, state, error}], refusal, warning}`.
+
+- Below the floor (`need`, default **max(20 GB, 8% of the volume)**) new
+  sessions (`start`) and new workers (`start_worker`) are refused with
+  `disk low: 12.0 GB free on C:, need 40.0 GB; clean worktrees (...)`,
+  which the manager reads verbatim; running sessions, sends and resumes carry
+  on. The janitor runs at once in aggressive mode (recent worktrees included;
+  at most every 15 min).
+- Below `criticalFreeGB` (default 5) every top manager with an open session
+  gets one `[team] Disk CRITICAL on <machine>: ...` note (again only after it
+  recovers and drops back).
+- A failed measurement is never a silent pass: `state: unknown`, a `WARNING`
+  log line, the hello's `warning`, a warning note on a new session and in
+  `start_worker`'s `warnings`, and a red line on the card. Starts are not
+  refused on an unmeasured disk.
+
+Settings: env `CASA_RUNNER_MIN_FREE_GB` (GB; beats config `minFreeGB`),
+config `criticalFreeGB`, env `CASA_RUNNER_JANITOR=off|dry|on` (beats config
+`janitor`; default `on`). `dry` measures and logs what would go and deletes
+nothing; `off` never scans and adds nothing to the existing stop/merge
+cleanup. The disk guard runs in every mode.
 
 ## Viewing and deleting (`library_*`)
 
@@ -1032,6 +1114,6 @@ from the repo root.
 `src/safety.mjs` (the guards), `src/session.mjs` (one SDK session),
 `src/normalize.mjs` (SDK message to casa event), `src/runner.mjs` (requests),
 `src/link.mjs` (the socket), `src/external.mjs` (sessions not started here),
-`src/config.mjs`, `src/main.mjs`, `src/team.mjs` (teams), `src/worktree.mjs` (their git). In-process MCP tools: `show_user` is
+`src/config.mjs`, `src/main.mjs`, `src/team.mjs` (teams), `src/worktree.mjs` (their git), `src/hygiene.mjs` (worktree release, janitor, disk guard). In-process MCP tools: `show_user` is
 built in `RunnerSession.options()`, the team tools in `src/team.mjs`, `save_to_library`'s upload in `src/library-save.mjs`. The usage scanner is `src/scanner.mjs`; agent-to-agent
 tools belong in modules of their own beside these.

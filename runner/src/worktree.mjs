@@ -56,6 +56,23 @@ export function denylisted(path) {
   return null;
 }
 
+/**
+ * Whether two paths name the same place. git prints forward slashes on
+ * Windows (C:/Users/...) where node's join() gives backslashes, and Windows
+ * paths are case-insensitive: compared raw, a worker's worktree was never
+ * found in `git worktree list`, so cleanup said "removed" and left it on disk
+ * with its branch "kept: checked out at" it (Work PC, 2026-12-09).
+ */
+export function samePath(a, b, platform = process.platform) {
+  if (!a || !b) return false;
+  const norm = (p) => {
+    let s = String(p).replace(/\\/g, '/').replace(/\/+$/, '');
+    if (platform === 'win32' || /^[a-zA-Z]:\//.test(s)) s = s.toLowerCase();
+    return s;
+  };
+  return norm(a) === norm(b);
+}
+
 export class Worktrees {
   /**
    * @param {object} o
@@ -181,6 +198,18 @@ export class Worktrees {
     return { path, branch, base, initial };
   }
 
+  /**
+   * Put back a worktree disk hygiene removed (src/hygiene.mjs), on its own
+   * branch at the same path, so a finished worker its manager messages again
+   * resumes where it was. Throws with git's reason.
+   */
+  async restore({ top, path, branch }) {
+    await this.g(top, 'worktree', 'prune');
+    await mkdir(dirname(path), { recursive: true });
+    await this.must(top, 'worktree', 'add', path, branch);
+    return { path, branch };
+  }
+
   /** Commits on `branch` that `target` lacks, newest first, as "sha subject". */
   async ahead(top, target, branch) {
     const out = await this.must(top, 'log', '--format=%h %s', `${target}..${branch}`);
@@ -242,7 +271,7 @@ export class Worktrees {
     let removed = false;
     let branchDeleted = false;
     const listed = await this.list(top);
-    const wt = listed.find((w) => w.path === path);
+    const wt = listed.find((w) => samePath(w.path, path));
     if (wt) {
       const dirty = discard ? [] : await this.dirtyAll(path);
       if (dirty.length) kept.push(`worktree ${path} kept: ${dirty.length} uncommitted file(s)`);
