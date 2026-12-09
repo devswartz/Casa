@@ -201,7 +201,7 @@ test('a lost worker does not block "Team finished" and the reason is visible', a
   const needs = h.hub.overview().needs;
   assert.equal(needs.length, 1);
   assert.equal(needs[0].kind, 'team');
-  assert.equal(needs[0].body, '1 worker: 1 stopped (session ended)');
+  assert.equal(needs[0].body, '1 worker: 1 lost (needs resume)');
 });
 
 /*

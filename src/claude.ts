@@ -653,7 +653,7 @@ export function teamView(hub: Pick<ClaudeHub, 'store' | 'use'>, row: SessionRow,
     const b = brief[m.id] ?? null;
     return {
       id: m.id, parent: m.parent_id, depth: m.depth, role: m.role, title: m.title, status: m.status, state: m.team_state,
-      waiting: m.team_wait, model: m.model, model_reason: m.model_reason, scope: parseJson(m.scope) ?? [], branch: m.branch,
+      waiting: m.team_wait, detail: m.detail ?? null, model: m.model, model_reason: m.model_reason, scope: parseJson(m.scope) ?? [], branch: m.branch,
       account: m.account, account_reason: m.account_reason ?? null,
       resume_state: m.resume_state ?? null, resume_at: m.resume_at ?? null,
       report: parseJson(m.report), budget: parseJson(m.budget), created_at: m.created_at, last_activity: m.last_activity,
@@ -675,15 +675,15 @@ export function teamView(hub: Pick<ClaudeHub, 'store' | 'use'>, row: SessionRow,
 export function teamSummary(members: (Pick<SessionRow, 'team_state' | 'team_wait'> & { status?: string })[]) {
   const c = { working: 0, waiting: 0, done: 0, stopped: 0, failed: 0, lost: 0 };
   for (const m of members) {
-    // A reported "working" is not trusted over a session that has ended (lost/error): never counted as running.
-    const dead = m.status === 'lost' || m.status === 'error';
+    // A reported "working" is not trusted over a session that has ended (lost/error/done): never counted as running.
+    const dead = m.status === 'lost' || m.status === 'error' || m.status === 'done';
     if (dead && (m.team_state === 'working' || m.team_state === 'asking')) { c.lost += 1; continue; }
     const st = String(m.team_state ?? '');
     if (m.team_wait > 0 || st === 'asking') c.waiting += 1;
     else if (st === 'working') c.working += 1;
     else if (st === 'done' || st === 'merged') c.done += 1;
     else if (st === 'failed' || st === 'blocked') c.failed += 1;
-    else if (st === 'lost') c.lost += 1;   // its session ended: stopped, not a failure
+    else if (st === 'lost') c.lost += 1;   // the runner lost it mid-task: needs resume, never "working"
     else if (st === 'stopped') c.stopped += 1;
   }
   return c;
@@ -1111,13 +1111,19 @@ export class ClaudeHub {
 
   /**
    * One-time repair, idempotent (runs at startup and on every runner hello):
-   * a worker whose session is lost/errored but whose team_state still says it
-   * is working/asking/waiting becomes `lost`, so it neither blocks "team
-   * finished" nor counts as live. Finished states are never touched.
+   * a worker whose session is lost/errored/ended but whose team_state still
+   * says it is working/asking/waiting becomes `lost`, so it neither blocks
+   * "team finished" nor counts as live. Finished states are never touched.
+   * `done` is included: a worker closed while its runner was away was filed
+   * as done (reconcile, before the fix below), and sat under WORKING on the
+   * phone as "Active 1 day 22 h ago" (Notivelo, Work PC, 2026-12-09). A
+   * worker that really finishes says so in its team state (done/failed/...),
+   * which this never touches; one whose "done" status lands a moment before
+   * its team event is corrected by that event.
    */
   backfillLostWorkers(): number {
     const r = this.store.db.prepare(`UPDATE claude_sessions SET team_state = 'lost', team_wait = 0
-      WHERE parent_id IS NOT NULL AND status IN ('lost', 'error') AND team_state IN (${TEAM_UNFINISHED.map(() => '?').join(', ')})`).run(...TEAM_UNFINISHED);
+      WHERE parent_id IS NOT NULL AND status IN ('lost', 'error', 'done') AND team_state IN (${TEAM_UNFINISHED.map(() => '?').join(', ')})`).run(...TEAM_UNFINISHED);
     if (r.changes) this.deps.log(`claude: ${r.changes} worker(s) on lost sessions marked team_state=lost`);
     return Number(r.changes);
   }
@@ -2062,7 +2068,8 @@ export class ClaudeHub {
       // Its first message is still held: it has not started there yet.
       if (!l && this.store.heldStart(row.id)) continue;
       if (!l) {
-        const st: Status = row.status === 'idle' ? 'done' : 'lost';
+        // An idle WORKER mid-task (paused, waiting on its jobs) did not finish: it is lost too.
+        const st: Status = row.status === 'idle' && !(row.parent_id && TEAM_UNFINISHED.includes(String(row.team_state))) ? 'done' : 'lost';
         for (const rid of this.store.pendingRids(row.id)) this.ingest(row, null, now, { k: 'answered', rid, behavior: 'deny', by: 'lost' });
         this.ingest(this.store.get(row.id)!, null, now, { k: 'status', status: st, detail: st === 'lost' ? 'the runner restarted while this was running' : null });
         continue;
@@ -2187,6 +2194,8 @@ export class ClaudeHub {
       }
     } else if (k === 'team') {
       patch.team_state = String(e.state ?? '').slice(0, 20) || null;
+      // Why it is lost (and whether it was resumed): the "Lost: needs resume" group shows it.
+      if (e.state === 'lost' && typeof e.detail === 'string') patch.detail = e.detail.slice(0, 500);
       if (e.report) patch.report = JSON.stringify(e.report).slice(0, 20_000);
       if (!(TEAM_ACTIVE as readonly string[]).includes(String(e.state))) patch.team_wait = 0;
       if (typeof e.next === 'string') patch.rotated_to = e.next;
@@ -2915,6 +2924,30 @@ export class ClaudeHub {
     if (!row.parent_id) throw new Error('not a worker session');
     if (!this.online(row.runner)) throw new OfflineError(row.runner);
     return this.request(row.runner, 'stop_worker', { sid: row.id });
+  }
+
+  /**
+   * Every worker lost on a runner (op lost_workers, feature lost1), with age,
+   * reason and whether it may be auto-resumed. `sweep`: the runner first runs
+   * its start-up sweep for workers nobody was told about (each manager hears
+   * once in one [team] message; over 24 h = needs its decision).
+   */
+  async lostWorkers(runnerId: string, o: { project?: string | null; sweep?: boolean } = {}): Promise<{ runner: string; swept: unknown[]; lost: unknown[] }> {
+    if (!this.entries.some((e) => e.id === runnerId)) throw new Error('unknown runner');
+    const conn = this.runners.get(runnerId);
+    if (!conn?.hello || conn.ws.readyState !== 1) throw new OfflineError(runnerId);
+    if (!(conn.hello.features ?? []).includes('lost1')) throw new ProjectAddError('runner_needs_update', `${runnerId}'s runner predates the lost-worker list; update it first`);
+    const res = await this.request<any>(runnerId, 'lost_workers', { project: o.project ?? null, sweep: o.sweep === true });
+    return { runner: runnerId, swept: Array.isArray(res?.swept) ? res.swept : [], lost: Array.isArray(res?.lost) ? res.lost : [] };
+  }
+
+  /** Devon's Resume on a lost worker: its own session resumes (a fresh one if that cannot open); its manager is told. */
+  async resumeLost(row: SessionRow): Promise<unknown> {
+    if (!row.parent_id) throw new Error('not a worker session');
+    if (!this.online(row.runner)) throw new OfflineError(row.runner);
+    const conn = this.runners.get(row.runner);
+    if (!(conn?.hello?.features ?? []).includes('lost1')) throw new ProjectAddError('runner_needs_update', `${row.runner}'s runner cannot resume lost workers yet; update it first`);
+    return this.request(row.runner, 'resume_lost', { sid: row.id });
   }
 
   /** The manager's "ask before deploy" toggle: stored, and told to the live runner. */

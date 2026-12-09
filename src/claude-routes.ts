@@ -253,6 +253,43 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
     try { return { ok: true, result: await hub!.stopWorker(row) }; } catch (err) { return fail(reply, err); }
   });
 
+  /** Devon's Resume on a LOST worker (runner feature lost1): its own session resumes, or a fresh one on its branch if that cannot open. Its manager is told. */
+  app.post<{ Params: { id: string } }>('/api/v1/claude/sessions/:id/resume-lost', async (req, reply) => {
+    const p = gate(req, reply);
+    if (!p) return;
+    const row = session(req, reply);
+    if (!row) return;
+    if (!row.parent_id) return reply.code(400).send({ error: 'not_a_worker' });
+    log(p, req, row.id);
+    try { return { ok: true, result: await hub!.resumeLost(row) }; } catch (err) { return fail(reply, err); }
+  });
+
+  /**
+   * "List lost workers" on one machine (runner op lost_workers, feature
+   * lost1): every worker the runner holds as lost, newest first, with
+   * last_active, age_ms, reason, notified and auto_resume. `?project=` narrows
+   * it. POST (body `{project?, sweep: true}`) first runs the runner's sweep:
+   * each direct manager is told ONCE, in one [team] message, about workers
+   * nobody told it about; lost over 24 h are "needs your decision", newer
+   * ones follow the usual auto-resume rules. 200 {runner, swept, lost}; 404
+   * unknown runner; 409 runner_offline, runner_needs_update.
+   */
+  const lostWorkers = async (req: any, reply: any) => {
+    const p = gate(req, reply);
+    if (!p) return;
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const agent = req.method === 'POST' ? agentOf(p, { from: body.from as string | undefined, as: body.as as string | undefined }, reply) : null;
+    if (agent === false) return;
+    const runner = String(req.params.runner);
+    if (!hub!.entries.some((e) => e.id === runner)) return notFound(reply);
+    const project = String((req.query?.project ?? body.project ?? '') || '').trim() || null;
+    const sweep = req.method === 'POST' && body.sweep !== false;
+    if (sweep) { if (agent) logAgent(p, req, agent, runner, { lost_sweep: project ?? 'all' }); else log(p, req, runner, { lost_sweep: project ?? 'all' }); }
+    try { return await hub!.lostWorkers(runner, { project, sweep }); } catch (err) { return fail(reply, err); }
+  };
+  app.get('/api/v1/claude/runners/:runner/lost-workers', lostWorkers);
+  app.post('/api/v1/claude/runners/:runner/lost-workers', lostWorkers);
+
   /** Devon's "Don't resume": turn off a session's auto-resume after a usage limit (runner feature resume1). Any session, worker included. */
   app.post<{ Params: { id: string } }>('/api/v1/claude/sessions/:id/autoresume/cancel', async (req, reply) => {
     const p = gate(req, reply);

@@ -154,7 +154,7 @@ export function needsView(db: Database.Database, now = Date.now()): Need[] {
       if (!members.length || members.some((m) => (TEAM_ACTIVE as readonly string[]).includes(String(m.team_state)))) continue;
       const c = teamSummary(members);
       const lost = c.lost;
-      const bits = [c.done ? `${c.done} done` : '', lost ? `${lost} stopped (session ended)` : '', c.failed ? `${c.failed} failed` : '', c.stopped ? `${c.stopped} stopped` : ''].filter(Boolean);
+      const bits = [c.done ? `${c.done} done` : '', lost ? `${lost} lost (needs resume)` : '', c.failed ? `${c.failed} failed` : '', c.stopped ? `${c.stopped} stopped` : ''].filter(Boolean);
       out.push({
         id: `team:${row.id}`, kind: 'team', sid: row.id, runner: row.runner, machine: row.machine, project: row.project, title: row.title,
         at: news, headline: 'Team finished',

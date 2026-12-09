@@ -52,9 +52,9 @@ test('project row: no workers draws no crew bar, and text is escaped', () => {
   assert.match(crewBarHtml(Array.from({ length: 15 }, (_, i) => w(`w${i}`, 'working'))), /<em>\+7<\/em>/);
 });
 
-test('toneOf maps every state to one of the five tones', () => {
+test('toneOf maps every state to one of the six tones (lost: calm amber, its own group)', () => {
   const t = (s) => toneOf({ team_state: s });
-  assert.deepEqual(['working', 'done', 'merged', 'failed', 'blocked', 'lost', 'stopped', 'rotated'].map(t), ['run', 'ok', 'ok', 'bad', 'bad', 'idle', 'idle', 'idle']);
+  assert.deepEqual(['working', 'done', 'merged', 'failed', 'blocked', 'lost', 'stopped', 'rotated'].map(t), ['run', 'ok', 'ok', 'bad', 'bad', 'warn', 'idle', 'idle']);
   assert.equal(toneOf({ waiting: 1, state: 'working' }), 'wait');
 });
 
@@ -236,7 +236,7 @@ test('stale workers: a reported "working" on a lost session or an offline runner
   assert.equal(summarize([lost, merged]).working, 0);
   const row = projectRowHtml({ manager: m, members: [lost, merged] }, { machine: 'Work PC', now: NOW });
   assert.doesNotMatch(row, /running/);
-  assert.match(row, /Idle · 1 worker stopped \(session ended\)/);
+  assert.match(row, /Idle · 1 worker lost \(needs resume\)/);
   const off = [w('w5', 'working', { status: 'running', runner_offline: true }), w('w6', 'working', { status: 'running', runner_offline: true })];
   const row2 = projectRowHtml({ manager: { ...m, runner_offline: true }, members: off }, { machine: 'Work PC', now: NOW });
   assert.match(row2, /Idle · Work PC offline, 2 workers stopped/);
@@ -252,7 +252,7 @@ test('lost and offline workers read as calm "stopped", never failed or red; real
   const c = summarize(lost);
   assert.equal(c.failed, 0);
   assert.equal(c.lost, 2);
-  assert.equal(summaryLine(c), '2 stopped (session ended)');
+  assert.equal(summaryLine(c), '2 lost (needs resume)');
   const off = [w('w3', 'working', { status: 'running', runner_offline: true })];
   assert.equal(summaryLine(summarize(off)), '1 stopped (runner offline)');
   const [line, tone] = activityLine(m, lost, 'Work PC');

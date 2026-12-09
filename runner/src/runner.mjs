@@ -104,7 +104,7 @@ import { saveToLibrary, libraryList, libraryGet, libraryDelete, libraryShare, li
  * run); `disk` frames (to a casa that welcomed `disk1`) carry both after
  * every measurement. Below the floor new sessions and workers are refused.
  */
-export const RUNNER_FEATURES = Object.freeze(['team1', 'handoff1', 'accounts1', 'retire1', 'update1', 'wake1', 'probe1', 'projects1', 'browse1', 'resume1', 'mkdir1', 'comfy1', 'harness1', 'drain1', 'limits1', 'pause1', 'disk1']);
+export const RUNNER_FEATURES = Object.freeze(['team1', 'handoff1', 'accounts1', 'retire1', 'update1', 'wake1', 'probe1', 'projects1', 'browse1', 'resume1', 'mkdir1', 'comfy1', 'harness1', 'drain1', 'limits1', 'pause1', 'disk1', 'lost1']);
 
 /** A team node in one of these is finished or put away: an auto-resume never wakes it. */
 /** main.mjs waits this long after start-up before resuming the workers the last process lost. */
@@ -489,7 +489,7 @@ export class Runner {
       defaultMode: this.c.defaultMode ?? null,
       usage: this.usage ?? null,
       accounts: this.accountsSummary(),
-      features: RUNNER_FEATURES.filter((f) => (f !== 'team1' || this.team) && (f !== 'update1' || this.o.updater) && (f !== 'projects1' || this.o.configPath) && (f !== 'limits1' || this.c.projectLimitsFile) && (f !== 'pause1' || this.o.updater)),
+      features: RUNNER_FEATURES.filter((f) => (f !== 'team1' && f !== 'lost1' || this.team) && (f !== 'update1' || this.o.updater) && (f !== 'projects1' || this.o.configPath) && (f !== 'limits1' || this.c.projectLimitsFile) && (f !== 'pause1' || this.o.updater)),
       code: this.code,
       updating: this.updating,
       drain: this.drainView(),
@@ -635,7 +635,7 @@ export class Runner {
       const current = this.sessions.get(sid) === s;
       if (current) this.sessions.delete(sid);
       this.noteBusy();
-      if (current) this.team?.sessionEnded(sid, s.status);
+      if (current) this.team?.sessionEnded(sid, s.status, { fault: s.faulted ?? null, detail: s.statusDetail ?? null });
     });
     return s;
   }
@@ -1161,6 +1161,12 @@ export class Runner {
       case 'drain': return await this.setDrain(a);
       case 'pause': return await this.setPause(a);
       case 'project_limits': return this.setProjectLimits(a);
+      case 'lost_workers': return await this.lostWorkers(a);
+      case 'resume_lost': {
+        if (!this.team) throw new Error('this runner has no teams');
+        if (this.updating || this.drainState) throw new Error('the runner is updating; try again when it is back');
+        return this.team.resumeLostByDevon(String(a.sid ?? ''));
+      }
       case 'wake': return await (this.o.wake ?? sendWake)({ mac: a.mac, broadcast: a.broadcast, ip: a.ip });
       case 'probe': return await (this.o.probe ?? probeHost)({ ip: a.ip, ports: a.ports, timeout_ms: a.timeout_ms });
       case 'comfy': return await (this.o.comfy ?? comfyCall)({ method: a.method, path: a.path, json: a.json, upload: a.upload });
@@ -1844,6 +1850,19 @@ export class Runner {
     }
     this.pausedResumed = await this.resumePaused(paused);
     return r;
+  }
+
+  /**
+   * casa's "List lost workers" (op lost_workers): every worker lost here, with
+   * age, reason and whether it may be auto-resumed. `sweep: true` first runs
+   * the start-up sweep (Team.resumeLost) for workers nobody was told about:
+   * each manager hears once; over 24 h is "needs your decision".
+   */
+  async lostWorkers(a = {}) {
+    if (!this.team) return { swept: [], lost: [] };
+    const project = a.project ? String(a.project) : null;
+    const swept = a.sweep && !this.updating ? await this.team.resumeLost({ check: (n) => this.restartCheck(n), project }) : [];
+    return { swept, lost: this.team.lostList(project) };
   }
 
   /** The runner's part of "may this lost worker carry on": the same checks as a usage-limit resume. */

@@ -745,7 +745,7 @@ test('FORCED FAULT: a worker whose preflight reports an API key never sends a pr
   await until(() => h.team().get(w.data.sid).state === 'failed', 4000, 'worker failed');
   assert.equal(h.events(w.data.sid, 'fault')[0].code, 'api_key_in_use');
   assert.equal(h.sdk.calls.prompts.length, prompts, 'the worker\'s task was never released to Claude Code');
-  await until(() => h.events(MGR, 'user').some((e) => e.by === 'team' && /session stopped \(fault\)/.test(e.text)), 4000, 'manager told');
+  await until(() => h.events(MGR, 'user').some((e) => e.by === 'team' && /session stopped \(fault: api_key_in_use: /.test(e.text)), 4000, 'manager told');
   h.r.live(MGR)?.close();
 });
 
