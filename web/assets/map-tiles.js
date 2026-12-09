@@ -18,17 +18,18 @@
  *     phone, at 18 it reads as "the street they are on".
  *
  *  0. THE BASE ITSELF (`attachBase`): built so a pan or a pinch never shows
- *     grey. Three things, measured on an iPhone (docs/map-engine.md §6):
+ *     grey, inside a memory budget an iPhone survives (see MEMORY below).
+ *     Three things, measured on an iPhone (docs/map-engine.md §5b, §5c):
  *     - Leaflet's mobile default `updateWhenIdle` waits for the finger AND
  *       the inertia to stop before asking for a single new tile; turned off,
  *       tiles stream in during the pan.
- *     - An edge buffer: one ring of tiles beyond the screen is loaded as
- *       real tiles, so the first swipe in any direction lands on pixels that
- *       are already there.
- *     - An underlay two zooms coarser, drawn 4x (1024 px tiles): four
- *       requests cover a phone screen several times over, so anything the
- *       sharp layer has not got yet (a fast fling, a zoom out) shows a soft
- *       version of the right place instead of a hole.
+ *     - An edge buffer: from zoom 14 in, one ring of tiles beyond the screen
+ *       is loaded as real tiles, so the first swipe in any direction lands
+ *       on pixels that are already there.
+ *     - An underlay one zoom coarser, drawn 2x (512 px tiles): a handful of
+ *       requests cover the screen, so anything the sharp layer has not got
+ *       yet (a fast fling, a pinch) shows a soft version of the right place
+ *       instead of a hole.
  *
  *  2. WARMING. After the first view has settled and the phone is idle, fetch
  *     (at low priority) the tiles of the view a tap on a person opens — zoom
@@ -173,10 +174,43 @@ export function swapTileUrl(layer, url, className) {
 
 /* ---------------------------------------------------------------- base -- */
 
-/** Tiles loaded beyond each screen edge by the sharp layer. */
+/*
+ * MEMORY. Every tile the base keeps is a decoded bitmap, and on the dark map
+ * each one also carries a CSS filter on a translate3d layer, which WebKit may
+ * back with its own surface at screen resolution: ~2.4 MB for a 256 px tile
+ * at 3x, ~38 MB for a 1024 px one. The first version of this file (e2c5933)
+ * kept a ring, keepBuffer 3 and a 1024 px underlay with its own ring, and let
+ * a pinch request every zoom it passed through: 32-46 tiles at rest worth
+ * ~500 MB of filtered surface, 200+ tiles over 14 levels during zoom
+ * out/in, and iPhones killed the page (black screen, or a reload) on zoom out.
+ * The budget now, measured by test/map-memory-bench.mjs (docs/map-engine.md
+ * §5c), is about the screen's worth of tiles plus one ring, with one coarse
+ * screen behind it:
+ *   - sharp layer: keepBuffer 1; the ring only at zoom EDGE_MIN_ZOOM+, where
+ *     a pan crosses ground fast enough to need it;
+ *   - during a pinch the sharp layer does NOT fetch the zooms it passes
+ *     through (updateWhenZooming false): the underlay, a few tiles a level,
+ *     is what keeps up, and the sharp tiles load where the fingers stop;
+ *   - the underlay is ONE zoom coarser at 512 px, the screen only, and only
+ *     at zoom UNDER_MIN_ZOOM+ (zoomed out, the sharp layer is a handful of
+ *     tiles the server keeps warm anyway);
+ *   - finer levels left behind by a zoom out are dropped as soon as Leaflet
+ *     prunes, instead of two levels of children being kept;
+ *   - at most MAX_INFLIGHT tile loads at once across the base, so a fast
+ *     gesture cannot queue hundreds of decodes; a tile pruned while waiting
+ *     is never fetched.
+ */
+
+/** Tiles loaded beyond each screen edge by the sharp layer (at EDGE_MIN_ZOOM and closer). */
 export const EDGE_BUFFER_TILES = 1;
-/** How many zooms coarser the underlay is (its tiles are drawn 2^UNDER_OFFSET times larger). */
-export const UNDER_OFFSET = 2;
+/** Below this tile zoom the sharp layer loads the screen only. */
+export const EDGE_MIN_ZOOM = 14;
+/** How many zooms coarser the underlay is (its 256 px tiles are drawn 2^UNDER_OFFSET times larger). */
+export const UNDER_OFFSET = 1;
+/** The underlay is only on the map from this zoom in. */
+export const UNDER_MIN_ZOOM = 12;
+/** Tile loads in flight at once, across the base layers. */
+export const MAX_INFLIGHT = 8;
 
 /** Is the phone asking to save data? Then no edge buffer and no underlay. */
 function saveData() {
@@ -194,35 +228,119 @@ export function baseOptions(className, attribution, { under = false, lean = save
        and its inertia have stopped, which is the "catching up" itself. */
     updateWhenIdle: false,
     updateInterval: 100,
-    updateWhenZooming: true,
   };
   if (under) {
     return {
       ...common,
       tileSize: 256 << UNDER_OFFSET, zoomOffset: -UNDER_OFFSET,
-      minZoom: 3 + UNDER_OFFSET,           // below that the sharp layer is a few tiles anyway
-      keepBuffer: 2, edgeBufferTiles: lean ? 0 : 1, zIndex: 0,
+      minZoom: UNDER_MIN_ZOOM,
+      /* The one layer that follows a pinch: a few tiles per level. */
+      updateWhenZooming: true,
+      keepBuffer: 0, edgeBufferTiles: 0, zIndex: 0,
     };
   }
-  return { ...common, keepBuffer: 3, edgeBufferTiles: lean ? 0 : EDGE_BUFFER_TILES, zIndex: 1, attribution };
+  return {
+    ...common,
+    updateWhenZooming: false,
+    keepBuffer: 1, edgeBufferTiles: lean ? 0 : EDGE_BUFFER_TILES, edgeMinZoom: EDGE_MIN_ZOOM,
+    zIndex: 1, attribution,
+  };
 }
 
 /**
- * A TileLayer that also loads `edgeBufferTiles` rings beyond the visible
- * area. The one override is Leaflet 1.9's `_getTiledPixelBounds`, the box
- * `_update` turns into the tile range to load (sorted centre-out, so the
- * screen still fills first); `keepBuffer` pruning works on the same range.
+ * One queue for the base's tile loads: at most `max` in flight. A queued tile
+ * that Leaflet prunes before its turn (it sets the src to a blank data URI)
+ * is skipped, never fetched. Exported for tests.
+ */
+export function tileQueue(max = MAX_INFLIGHT) {
+  const waiting = [];
+  const flying = new Set();
+  const pump = () => {
+    while (flying.size < max && waiting.length) {
+      const [img, url] = waiting.shift();
+      if (img.getAttribute('src')) continue;          // pruned (blank src) while waiting
+      flying.add(img);
+      const done = () => { img.removeEventListener('load', done); img.removeEventListener('error', done); flying.delete(img); pump(); };
+      img.addEventListener('load', done);
+      img.addEventListener('error', done);
+      img.src = url;
+    }
+  };
+  return {
+    load(img, url) { waiting.push([img, url]); pump(); },
+    get inflight() { return flying.size; },
+    get waiting() { return waiting.length; },
+  };
+}
+
+/**
+ * A TileLayer that (1) also loads `edgeBufferTiles` rings beyond the visible
+ * area from tile zoom `edgeMinZoom` in, (2) drops levels more than one zoom
+ * finer than the current one whenever it prunes, (3) loads through a shared
+ * `tileQueue` when given one (`opts.queue`), (4) always settles on the
+ * map's zoom when a move ends (see `_onMoveEnd`) and (5) lets go of a
+ * tile's parents as soon as it is opaque (`_onOpaqueTile`).
+ *
+ * (1) overrides Leaflet 1.9's `_getTiledPixelBounds`, the box `_update` turns
+ * into the tile range to load (sorted centre-out, so the screen still fills
+ * first); `keepBuffer` pruning works on the same range. (3) is Leaflet's own
+ * `createTile` with the `src` assignment handed to the queue.
  */
 let Buffered = null;
 export function bufferedTileLayer(L, url, opts) {
   if (!Buffered) {
+    const base = L.TileLayer.prototype;
     Buffered = L.TileLayer.extend({
       _getTiledPixelBounds(center) {
-        const b = L.TileLayer.prototype._getTiledPixelBounds.call(this, center);
-        const n = this.options.edgeBufferTiles || 0;
-        if (!n) return b;
+        const b = base._getTiledPixelBounds.call(this, center);
+        const o = this.options;
+        const n = o.edgeBufferTiles || 0;
+        if (!n || (o.edgeMinZoom != null && !(this._tileZoom >= o.edgeMinZoom))) return b;
         const pad = this.getTileSize().multiplyBy(n);
         return new L.Bounds(b.min.subtract(pad), b.max.add(pad));
+      },
+      /* A pinch that ends exactly on a snap zoom (or at a zoom limit) ends
+         without the plain 'zoom' event that would re-run _setView: the layer
+         keeps the tile zoom it had when the fingers went down, and the
+         `_noPrune` flag the pinch set, so it neither loads the new zoom nor
+         ever lets go of the levels it passed through. Settle it here. */
+      _onMoveEnd() {
+        const map = this._map;
+        if (!map || map._animatingZoom) return;
+        const z = Math.round(map.getZoom());
+        const inRange = z >= this.options.minZoom && z <= this.options.maxZoom;
+        if (this._noPrune || (inRange && this._clampZoom(z) !== this._tileZoom)) { this._resetView(); return; }
+        base._onMoveEnd.call(this);
+      },
+      /* Leaflet keeps a tile's parents until the tile has faded in, and
+         prunes them 250 ms after the last load or when a later fade frame
+         finds an already-opaque tile. Under load the fade outlasts the
+         first and the second never comes, so coarse parents (here drawn 2x
+         to 64x) stayed behind until the next move. Prune once the frame
+         a tile turns opaque is done, unless a pinch is still holding on. */
+      _onOpaqueTile() {
+        if (this._pruneSoon) return;
+        const raf = typeof requestAnimationFrame === 'function' ? requestAnimationFrame : (f) => setTimeout(f, 16);
+        this._pruneSoon = raf(() => { this._pruneSoon = 0; if (this._map && !this._noPrune) this._pruneTiles(); });
+      },
+      _pruneTiles() {
+        base._pruneTiles.call(this);
+        const z = this._tileZoom;
+        if (!this._map || z == null) return;
+        for (const key of Object.keys(this._tiles || {})) {
+          if (this._tiles[key].coords.z > z + 1) this._removeTile(key);
+        }
+      },
+      createTile(coords, done) {
+        const q = this.options.queue;
+        if (!q) return base.createTile.call(this, coords, done);
+        const tile = document.createElement('img');
+        L.DomEvent.on(tile, 'load', L.Util.bind(this._tileOnLoad, this, done, tile));
+        L.DomEvent.on(tile, 'error', L.Util.bind(this._tileOnError, this, done, tile));
+        tile.alt = '';
+        tile.setAttribute('role', 'presentation');
+        q.load(tile, this.getTileUrl(coords));
+        return tile;
       },
     });
   }
@@ -237,8 +355,9 @@ export function bufferedTileLayer(L, url, opts) {
  */
 export function attachBase(L, map, url, className, attribution, onFault = () => {}) {
   const lean = saveData();
-  const under = lean ? null : bufferedTileLayer(L, url, baseOptions(className, attribution, { under: true }));
-  const main = bufferedTileLayer(L, url, baseOptions(className, attribution, { lean }));
+  const queue = tileQueue();
+  const under = lean ? null : bufferedTileLayer(L, url, { ...baseOptions(className, attribution, { under: true }), queue });
+  const main = bufferedTileLayer(L, url, { ...baseOptions(className, attribution, { lean }), queue });
   if (under) under.addTo(map);
   main.addTo(map);
   /* An upstream failure answers 502 (src/tiles.ts): the underlay may still
@@ -251,7 +370,7 @@ export function attachBase(L, map, url, className, attribution, onFault = () => 
     failed = 0;
   });
   return {
-    main, under,
+    main, under, queue,
     swap(nextUrl, nextClass, nextAttr) {
       failed = 0;
       if (main.options) main.options.attribution = nextAttr;

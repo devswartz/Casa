@@ -3,7 +3,8 @@
  * loads a ring beyond the screen and sits on a coarse underlay
  * (web/assets/map-tiles.js attachBase); the server keeps Home and the most
  * visited places warm under a hard budget and caps its disk cache
- * (src/tiles.ts). docs/map-engine.md §6 has the why and the numbers.
+ * (src/tiles.ts). docs/map-engine.md §5b and §5c (memory) have the why
+ * and the numbers.
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -32,21 +33,46 @@ process.on('exit', () => { try { rmSync(dataDir, { recursive: true, force: true 
 
 /* ---------------------------------------------------------------- client */
 
-test('base layers load during a pan, one ring beyond the screen, over a 2-zoom-coarser underlay', () => {
+test('base layers load during a pan; the sharp layer rings the screen only close in; a 1-zoom-coarser 512 px underlay', () => {
   const main = mt.baseOptions('people-tile map', '© OSM', { lean: false });
   assert.equal(main.updateWhenIdle, false, 'Leaflet mobile default (true) is the "catching up"');
   assert.equal(main.edgeBufferTiles, 1);
-  assert.ok(main.keepBuffer >= 2);
+  assert.equal(main.edgeMinZoom, 14, 'no ring zoomed out');
+  assert.equal(main.keepBuffer, 1);
+  assert.equal(main.updateWhenZooming, false, 'a pinch must not fetch every zoom it passes through');
   assert.equal(main.attribution, '© OSM');
   assert.equal(main.maxZoom, 19);
   const under = mt.baseOptions('people-tile map', '© OSM', { under: true, lean: false });
-  assert.equal(under.tileSize, 1024);
-  assert.equal(under.zoomOffset, -2);
-  assert.equal(under.updateWhenIdle, false);
+  assert.equal(under.tileSize, 512, 'never 1024 px tiles again: ~38 MB each as a filtered layer at 3x');
+  assert.equal(under.zoomOffset, -1);
+  assert.equal(under.keepBuffer, 0);
+  assert.equal(under.edgeBufferTiles, 0);
+  assert.equal(under.updateWhenZooming, true, 'the underlay is what follows a pinch');
+  assert.equal(under.minZoom, mt.UNDER_MIN_ZOOM);
+  assert.ok(under.minZoom >= 12, 'no underlay zoomed far out');
   assert.ok(under.zIndex < main.zIndex, 'underlay draws under the sharp layer');
-  // The underlay asks for z-2; the proxy refuses z<1, so it must start at map zoom 3+2.
-  assert.ok(under.minZoom - 2 >= 1);
   assert.equal(mt.baseOptions('x', 'y', { lean: true }).edgeBufferTiles, 0, 'Save-Data: no extra ring');
+});
+
+test('memory budget: an iPhone screen of base tiles stays well under 150 MB even as filtered 3x layers', () => {
+  /* Worst case per layer: the screen's tile range (+1 for alignment), the
+     ring, and keepBuffer beyond it; each tile counted at drawn size x dpr^2
+     x 4 bytes (what WebKit may allocate for a filtered translate3d tile). */
+  const w = 390, h = 844, dpr = 3;
+  const kept = (o) => {
+    const ts = o.tileSize || 256, ring = o.edgeBufferTiles || 0, kb = o.keepBuffer || 0;
+    const n = (len) => Math.ceil(len / ts) + 1 + 2 * ring;
+    return { visible: n(w) * n(h), all: (n(w) + 2 * kb) * (n(h) + 2 * kb), mb: (ts * dpr) ** 2 * 4 / 1048576 };
+  };
+  const m = kept(mt.baseOptions('x', 'y', { lean: false }));
+  const u = kept(mt.baseOptions('x', 'y', { under: true, lean: false }));
+  const loaded = m.visible * m.mb + u.visible * u.mb;
+  assert.ok(loaded < 150, `${loaded.toFixed(0)} MB loaded at rest`);
+  const decoded = (m.all + u.all) * 0.25;            // 256x256x4 bitmaps, kept ones included
+  assert.ok(decoded < 25, `${decoded} MB decoded`);
+  // What e2c5933 did (ring + keepBuffer 3, 1024 px underlay with a ring) was ~10x this.
+  const old = kept({ edgeBufferTiles: 1 }).visible * m.mb + kept({ tileSize: 1024, edgeBufferTiles: 1 }).visible * (1024 * dpr) ** 2 * 4 / 1048576;
+  assert.ok(old > 4 * loaded, `${old.toFixed(0)} vs ${loaded.toFixed(0)}`);
 });
 
 /** Just enough of Leaflet for the subclass and the wiring. */
@@ -57,6 +83,12 @@ function fakeL() {
   function TileLayer(url, opts) { this._url = url; this.options = { ...opts }; this.handlers = {}; }
   TileLayer.prototype = {
     _getTiledPixelBounds() { return new Bounds(new Pt(1000, 2000), new Pt(1390, 2844)); },
+    _pruneTiles() { this.pruned = (this.pruned || 0) + 1; },
+    _removeTile(k) { delete this._tiles[k]; },
+    _onMoveEnd() { this.updated = (this.updated || 0) + 1; },
+    _resetView() { this.reset = (this.reset || 0) + 1; },
+    _clampZoom(z) { return z; },
+    createTile() { return 'stock'; },
     getTileSize() { return new Pt(this.options.tileSize || 256, this.options.tileSize || 256); },
     on(ev, fn) { (this.handlers[ev] ||= []).push(fn); return this; },
     fire(ev) { for (const f of this.handlers[ev] || []) f(); },
@@ -74,12 +106,91 @@ function fakeL() {
 test('the buffered layer widens the tile range by edgeBufferTiles whole tiles each side', () => {
   const L = fakeL();
   const a = mt.bufferedTileLayer(L, '/t/{z}/{x}/{y}.png', { edgeBufferTiles: 1 });
+  a._tileZoom = 16;
   const b = a._getTiledPixelBounds();
   assert.deepEqual([b.min.x, b.min.y, b.max.x, b.max.y], [744, 1744, 1646, 3100]);
   const big = mt.bufferedTileLayer(L, '/t', { edgeBufferTiles: 1, tileSize: 1024 })._getTiledPixelBounds();
   assert.equal(big.min.x, 1000 - 1024);
   const none = mt.bufferedTileLayer(L, '/t', { edgeBufferTiles: 0 })._getTiledPixelBounds();
   assert.deepEqual([none.min.x, none.max.x], [1000, 1390]);
+});
+
+test('the ring is only loaded from edgeMinZoom in', () => {
+  const L = fakeL();
+  const a = mt.bufferedTileLayer(L, '/t', { edgeBufferTiles: 1, edgeMinZoom: 14 });
+  a._tileZoom = 13;
+  assert.equal(a._getTiledPixelBounds().min.x, 1000, 'zoom 13: screen only');
+  a._tileZoom = 14;
+  assert.equal(a._getTiledPixelBounds().min.x, 1000 - 256, 'zoom 14: one ring');
+});
+
+test('pruning drops levels more than one zoom finer than the current one (left by a zoom out)', () => {
+  const L = fakeL();
+  const a = mt.bufferedTileLayer(L, '/t', {});
+  a._map = {};
+  a._tileZoom = 12;
+  a._tiles = { a: { coords: { z: 11 } }, b: { coords: { z: 12 } }, c: { coords: { z: 13 } }, d: { coords: { z: 14 } }, e: { coords: { z: 16 } } };
+  a._pruneTiles();
+  assert.equal(a.pruned, 1, "Leaflet's own prune still runs first");
+  assert.deepEqual(Object.keys(a._tiles), ['a', 'b', 'c']);
+});
+
+test('a move that ends on a stale tile zoom (a pinch ending on a snap) re-settles the layer', () => {
+  const L = fakeL();
+  const a = mt.bufferedTileLayer(L, '/t', { minZoom: 3, maxZoom: 19 });
+  let zoom = 16;
+  a._map = { getZoom: () => zoom, _animatingZoom: false };
+  a._tileZoom = 16; a._noPrune = false;
+  a._onMoveEnd();
+  assert.equal(a.updated, 1); assert.equal(a.reset, undefined, 'in step: the plain update');
+  a._tileZoom = 15;
+  a._onMoveEnd();
+  assert.equal(a.reset, 1, 'stale tile zoom: reset the view');
+  a._tileZoom = 16; a._noPrune = true;
+  a._onMoveEnd();
+  assert.equal(a.reset, 2, 'a pinch left pruning off: reset turns it back on');
+  a._map._animatingZoom = true; a._onMoveEnd();
+  assert.equal(a.reset, 2, 'not mid-animation');
+});
+
+test('once a tile is opaque its parents are pruned on the next frame, unless a pinch holds them', async () => {
+  const L = fakeL();
+  const a = mt.bufferedTileLayer(L, '/t', {});
+  a._map = {}; a._tileZoom = 10; a._tiles = {};
+  a._onOpaqueTile(); a._onOpaqueTile();
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(a.pruned, 1, 'one prune for a frame of tiles');
+  a._noPrune = true;
+  a._onOpaqueTile();
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(a.pruned, 1);
+});
+
+/** An <img> stand-in: src via attribute, load/error listeners. */
+function fakeImg() {
+  const h = {};
+  return {
+    src: '', getAttribute(k) { return k === 'src' ? this.src : null; },
+    addEventListener(e, f) { (h[e] ||= []).push(f); }, removeEventListener(e, f) { h[e] = (h[e] || []).filter((x) => x !== f); },
+    fire(e) { for (const f of [...(h[e] || [])]) f(); },
+  };
+}
+
+test('tile queue: at most N in flight, a tile pruned while waiting is never fetched', () => {
+  const q = mt.tileQueue(2);
+  const imgs = Array.from({ length: 5 }, fakeImg);
+  imgs.forEach((im, i) => q.load(im, `/t/${i}`));
+  assert.equal(q.inflight, 2); assert.equal(q.waiting, 3);
+  assert.deepEqual(imgs.map((i) => i.src), ['/t/0', '/t/1', '', '', '']);
+  imgs[2].src = 'data:image/gif;base64,blank';          // Leaflet pruned it
+  imgs[0].fire('load');
+  assert.equal(imgs[3].src, '/t/3', 'the pruned one was skipped');
+  assert.equal(imgs[2].src, 'data:image/gif;base64,blank');
+  imgs[1].fire('error');
+  assert.equal(imgs[4].src, '/t/4', 'an error frees the slot too');
+  imgs[3].fire('load'); imgs[4].fire('load');
+  assert.equal(q.inflight, 0); assert.equal(q.waiting, 0);
+  assert.ok(mt.MAX_INFLIGHT >= 6 && mt.MAX_INFLIGHT <= 12);
 });
 
 test('attachBase: underlay then sharp layer; a failed tile is said, a clean view clears it; swap moves both', () => {
@@ -100,6 +211,7 @@ test('attachBase: underlay then sharp layer; a failed tile is said, a clean view
   assert.equal(b.main.options.className, 'people-tile sat');
   assert.equal(b.main.options.attribution, 'Esri');
   assert.equal(map.layers.length, 2, 'both back on the map');
+  assert.ok(b.queue && b.main.options.queue === b.queue && b.under.options.queue === b.queue, 'one load queue for the base');
 });
 
 /* ---------------------------------------------------------------- server */
