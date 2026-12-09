@@ -12,8 +12,8 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { WebSocketServer, WebSocket } from 'ws';
-import { ClaudeHub, ClaudeStore, FEATURES, authenticateRunner, checkDisk, checkWorktrees, parseRunners, secretHash } from '../dist/claude.js';
-import { diskHtml, gb, machineCardHtml } from '../web/assets/machines-view.js';
+import { ClaudeHub, ClaudeStore, FEATURES, authenticateRunner, checkDisk, checkLoad, checkWorktrees, parseRunners, secretHash } from '../dist/claude.js';
+import { diskHtml, gb, loadHtml, machineCardHtml } from '../web/assets/machines-view.js';
 
 const SECRET = 'e'.repeat(48);
 const ENTRY = `workpc:work:${secretHash(SECRET)}`;
@@ -98,4 +98,60 @@ test('Machines card: Disk row says free space, the warning state, worktrees per 
   assert.match(dry, /Janitor \(dry run\): would free 9\.0 GB/);
   assert.equal(diskHtml({ ...base }, now), '', 'an older runner: no row');
   assert.match(machineCardHtml({ ...base, disk: LOW }, { runners: [] }, {}, now), /<dt>Disk<\/dt>/);
+});
+
+const LOAD = { at: 5, cpu: 42, load1: 3.5, cores: 16, nodeProcs: 23, hot: false, hotSince: null, priority: 'belownormal',
+  heavy: { slots: 4, used: 2, runs: [{ owner: 'Notivelo 1a2b3c4d', what: 'npm test', kind: 'test', since: 4, background: false }, { owner: 'Church 5e6f7a8b', what: 'npm run dev', kind: 'dev', since: 3, background: true }] } };
+
+test('load: the hello\'s load rides the overview while online; a disk frame updates it; offline it is gone', async () => {
+  const h = await setup();
+  const ws = new WebSocket(h.url, { headers: { Authorization: `Bearer casarun1.workpc.${SECRET}` } });
+  const got = [];
+  ws.on('message', (b) => got.push(JSON.parse(String(b))));
+  await new Promise((r) => ws.on('open', r));
+  ws.send(JSON.stringify({ type: 'hello', v: 1, runner: 'workpc', account: 'work', machine: 'Work PC', platform: 'win32', projects: [], models: [], commands: [], live: [], features: ['disk1'], disk: OK, worktrees: WT, load: LOAD }));
+  await until(() => got.some((f) => f.type === 'welcome'));
+  let r = h.hub.overview().runners[0];
+  assert.equal(r.load.cpu, 42);
+  assert.equal(r.load.heavy.used, 2);
+  ws.send(JSON.stringify({ type: 'disk', disk: OK, worktrees: WT, load: { ...LOAD, cpu: 97, hot: true, hotSince: Date.now() - 6 * 60_000 } }));
+  await until(() => h.hub.overview().runners[0].load?.hot === true);
+  r = h.hub.overview().runners[0];
+  assert.equal(r.load.cpu, 97);
+  ws.close();
+  await until(() => !h.hub.overview().runners[0].online);
+  assert.equal(h.hub.overview().runners[0].load, null);
+});
+
+test('checkLoad: bounded and typed; junk is null', () => {
+  assert.equal(checkLoad(null), null);
+  assert.equal(checkLoad('x'), null);
+  const l = checkLoad({ cpu: 'lots', hot: 'yes', priority: 'turbo', heavy: { slots: 2, used: 1, runs: Array(30).fill({ owner: 'o'.repeat(200), what: 'w' }) } });
+  assert.equal(l.cpu, null);
+  assert.equal(l.hot, false);
+  assert.equal(l.priority, null);
+  assert.equal(l.heavy.runs.length, 12);
+  assert.equal(l.heavy.runs[0].owner.length, 80);
+  assert.equal(checkLoad({ cpu: 5 }).heavy, null, 'no heavy guard');
+});
+
+test('Machines card: Load row says CPU, load, node processes and heavy runs K of N with their owners; hot is a warning', () => {
+  const now = Date.now();
+  const base = { id: 'workpc', online: true, machine: 'Work PC', accounts: [], projects: [], features: [] };
+  const ok = loadHtml({ ...base, load: LOAD }, now);
+  assert.match(ok, /<dt>Load<\/dt>/);
+  assert.match(ok, /CPU 42% · load 3\.5 on 16 cores · 23 node processes/);
+  assert.match(ok, /Heavy runs: 2 of 4 slots \(Notivelo 1a2b3c4d: npm test, Church 5e6f7a8b: npm run dev \(background\)\)/);
+  assert.doesNotMatch(ok, /merr/);
+  assert.doesNotMatch(ok, /priority/, 'the default priority is not worth a line');
+  const win = loadHtml({ ...base, load: { ...LOAD, load1: null, cores: 8, nodeProcs: 1, heavy: { slots: 1, used: 0, runs: [] }, priority: 'normal' } }, now);
+  assert.match(win, /CPU 42% · 8 cores · 1 node process</);
+  assert.match(win, /Heavy runs: 0 of 1 slot</);
+  assert.match(win, /Workers run at normal priority/);
+  const hot = loadHtml({ ...base, load: { ...LOAD, cpu: 96, hot: true, hotSince: now - 7 * 60_000 } }, now);
+  assert.match(hot, /class="mloadrow merr"/);
+  assert.match(hot, /CPU above 85% for 7m · CPU 96%/);
+  assert.equal(loadHtml({ ...base, online: false, load: LOAD }, now), '', 'offline: no stale numbers');
+  assert.equal(loadHtml({ ...base }, now), '', 'an older runner: no row');
+  assert.match(machineCardHtml({ ...base, load: LOAD }, { runners: [] }, {}, now), /Heavy runs: 2 of 4 slots/);
 });

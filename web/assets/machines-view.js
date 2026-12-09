@@ -220,6 +220,32 @@ export function diskHtml(r, now = Date.now()) {
   return `<dt>Disk</dt><dd class="mdiskrow${warn ? ' merr' : ''}">${parts.join('')}</dd>`;
 }
 
+/**
+ * The Load row (runner/src/load.mjs, src/heavy.mjs): CPU percent and load,
+ * node processes, heavy runs in their slots and who holds them; a warning
+ * once the CPU has stayed above 85% for 5 minutes. '' when the runner does
+ * not report it (older, or offline).
+ */
+export function loadHtml(r, now = Date.now()) {
+  const l = r?.online ? r.load : null;
+  if (!l) return '';
+  const cpu = [];
+  if (l.cpu != null) cpu.push(`CPU ${l.cpu}%`);
+  if (l.load1 != null) cpu.push(`load ${l.load1}${l.cores ? ` on ${l.cores} cores` : ''}`);
+  else if (l.cores) cpu.push(`${l.cores} cores`);
+  if (l.nodeProcs != null) cpu.push(`${l.nodeProcs} node ${l.nodeProcs === 1 ? 'process' : 'processes'}`);
+  const parts = [];
+  if (l.hot) parts.push(`<p class="merr">CPU above 85% for ${esc(l.hotSince ? ago(l.hotSince, now).replace(/ ago$/, '') : '5 min')}${cpu.length ? ` · ${esc(cpu.join(' · '))}` : ''}</p>`);
+  else parts.push(`<p>${esc(cpu.join(' · ') || 'not measured yet')}</p>`);
+  const h = l.heavy;
+  if (h) {
+    const runs = (h.runs || []).map((x) => `${x.owner}: ${x.what}${x.background ? ' (background)' : ''}`).join(', ');
+    parts.push(`<p>Heavy runs: ${h.used} of ${h.slots} ${h.slots === 1 ? 'slot' : 'slots'}${runs ? ` (${esc(runs)})` : ''}</p>`);
+  }
+  if (l.priority && l.priority !== 'belownormal') parts.push(`<p>Workers run at ${esc(l.priority === 'low' ? 'low' : 'normal')} priority</p>`);
+  return `<dt>Load</dt><dd class="mloadrow${l.hot ? ' merr' : ''}">${parts.join('')}</dd>`;
+}
+
 /** The one-line meaning of a machine's worker routing. */
 export function routingWords(r) {
   if (!multiAccount(r)) return '';
@@ -260,6 +286,7 @@ export function machineCardHtml(r, ov, ext = {}, now = Date.now(), ui = {}) {
       <dt>${accts.length > 1 ? 'Accounts' : 'Account'}</dt><dd>${accts.map((a) => `${esc(accountLabel(a.name))}${a.token_state === 'missing' ? ' <s>no token on this PC</s>' : ''}`).join(' · ')}</dd>
       ${multiAccount(r) ? `<dt>New sessions</dt><dd>${workerAccountHtml(r)}<p>${esc(routingWords(r))}</p>${demandWords(r) ? `<p class="mdemand">${esc(demandWords(r))}</p>` : ''}</dd>` : ''}
       ${projs.length ? `<dt>Projects</dt><dd class="mchips">${shown.map((n) => `<span>${esc(n)}${capOf(r, n) != null ? ` <s>· ${esc(plural(capOf(r, n), 'worker'))}</s>` : ''}</span>`).join('')}${projs.length > shown.length ? `<span class="more">+${projs.length - shown.length}</span>` : ''}</dd>` : ''}
+      ${loadHtml(r, now)}
       ${diskHtml(r, now)}
       ${runnerCodeHtml(r, ov, now, ui)}
       ${err ? `<dt>Problem</dt><dd class="merr">${esc(err)}</dd>` : ''}
