@@ -20,8 +20,12 @@
  *             worktree root that belongs to a finished worker (or to no known
  *             session) gets `release`. Skipped: anything a live session uses,
  *             and anything touched in the last 24 h unless the disk is low
- *             (aggressive). An orphan is released only when pushed/merged
- *             (aggressive: its build outputs are cleaned too). Also a size
+ *             (aggressive). Never, aggressive or not: one a session is
+ *             starting in, or whose worker was messaged or resumed in the last
+ *             GRACE_MS (10 min). Each worktree is decided and released under
+ *             its lock (WorktreeLocks, shared with the team's launches), so a
+ *             release and a launch never overlap. An orphan is released only
+ *             when pushed/merged (aggressive: its build outputs are cleaned too). Also a size
  *             report per project for the runner's hello.
  *   DiskGuard free space on the volume(s) holding the worktree root and the
  *             runner's data. Below `need` (default max(20 GB, 8% of the
@@ -38,7 +42,7 @@ import { execFile } from 'node:child_process';
 import { existsSync, readdirSync } from 'node:fs';
 import { lstat, readdir, stat, statfs } from 'node:fs/promises';
 import { dirname, isAbsolute, join, parse, resolve, sep } from 'node:path';
-import { samePath } from './worktree.mjs';
+import { samePath, WorktreeLocks } from './worktree.mjs';
 
 export const GB = 1024 ** 3;
 /** Ignored directories that are build output by name, wherever they sit in a worktree. */
@@ -48,6 +52,12 @@ export const DOTNET_DIRS = Object.freeze(['bin', 'obj']);
 const DOTNET_PROJ = /\.(cs|fs|vb)proj$/i;
 /** A worktree touched more recently than this is left alone unless the disk is low. */
 export const RECENT_MS = 24 * 3_600_000;
+/**
+ * A worktree whose worker was messaged or resumed (or any session launched
+ * in it) this recently is never released, aggressive or not: a manager's
+ * message_worker or a resume may be on its way into it (Work PC 2026-12-09).
+ */
+export const GRACE_MS = 10 * 60_000;
 export const JANITOR_EVERY_MS = 24 * 3_600_000;
 export const JANITOR_START_DELAY_MS = 2 * 60_000;
 export const DISK_TICK_MS = 5 * 60_000;
@@ -280,6 +290,7 @@ export class Janitor {
    * @param {() => object[]} o.nodes               team nodes (sid, state, worktree, branch, target, repo, updated, lastTs, restartLost)
    * @param {(sid:string) => boolean} o.isLive      a live (open) session for that sid
    * @param {() => string[]} o.liveDirs            cwds of every open session on this runner
+   * @param {import('./worktree.mjs').WorktreeLocks} [o.locks]   the team's per-worktree locks (shared with its launches)
    * @param {(dir:string, node:object|null) => Promise} [o.reap]   kill leftover processes of a worktree nothing uses (src/procguard.mjs)
    * @param {(n:object, r:object) => void} [o.onReleased]   a node's worktree was removed
    * @param {() => {name:string}[]} [o.projects]    to name project folders in the report
@@ -290,6 +301,7 @@ export class Janitor {
     this.now = o.now ?? Date.now;
     this.log = o.log ?? (() => {});
     this.running = null;
+    this.locks = o.locks ?? new WorktreeLocks({ now: this.now });
     this.last = null;      // the last run's summary
     this.sizes = null;     // { at, projects: [{project, worktrees, bytes}], bytes }
   }
@@ -342,31 +354,11 @@ export class Janitor {
     const dry = mode === 'dry';
     const nodes = this.o.nodes();
     for (const { dir, project } of await this.scan()) {
-      const node = nodes.find((n) => n.worktree && samePath(n.worktree, dir)) ?? null;
-      const item = { dir, project, sid: node?.sid ?? null, state: node?.state ?? 'orphan' };
+      const node0 = nodes.find((n) => n.worktree && samePath(n.worktree, dir)) ?? null;
+      const item = { dir, project, sid: node0?.sid ?? null, state: node0?.state ?? 'orphan' };
       try {
-        const busy = this.inUse(dir, node);
-        if (busy) { sum.skipped += 1; sum.items.push({ ...item, action: 'skipped', why: busy }); continue; }
-        // Nothing works here any more: whatever still runs in it is a leftover (dev servers, test runners, browsers).
-        if (this.o.reap) { try { await this.o.reap(dir, node); } catch (e) { sum.errors.push(`${dir}: reap: ${e.message}`); } }
-        const touched = await this.lastTouched(dir, node);
-        if (!aggressive && this.now() - touched < (this.o.recentMs ?? RECENT_MS)) { sum.skipped += 1; sum.items.push({ ...item, action: 'skipped', why: 'touched in the last 24 h' }); continue; }
-        if (!node && !aggressive) {
-          // An orphan: released only when nothing on it can be lost.
-          let info;
-          try { info = await inspect(this.o.wt, dir); } catch (e) { sum.skipped += 1; sum.items.push({ ...item, action: 'skipped', why: e.message }); continue; }
-          if (info.isMain || info.dirty.length || info.busy || info.locked || (!info.pushed.length && !info.merged)) {
-            sum.skipped += 1; sum.items.push({ ...item, action: 'skipped', why: 'orphan, not pushed/merged or not clean' }); continue;
-          }
-        }
-        const r = await releaseWorktree(this.o.wt, { dir, branch: node?.branch ?? null, targets: [node?.target], top: node?.repo ?? null, dry, log: this.log });
-        sum.items.push({ ...item, action: r.action, why: r.why ?? null, freed: r.freed, would: r.would, text: r.text });
-        if (r.action === 'removed') { sum.removed += 1; if (!dry && node) this.o.onReleased?.(node, r); }
-        else if (r.action === 'cleaned') sum.cleaned += 1;
-        else if (r.action === 'skipped') sum.skipped += 1;
-        else sum.kept += 1;
-        sum.freed += r.freed ?? 0;
-        sum.would += r.would ?? 0;
+        // Decided and done under the worktree's lock: a launch waits for it, and it re-reads everything first.
+        await this.locks.run(WorktreeLocks.key(dir), () => this.one(dir, item, { aggressive, dry, sum }));
       } catch (e) {
         sum.errors.push(`${dir}: ${e.message}`);
         sum.items.push({ ...item, action: 'error', why: e.message });
@@ -376,6 +368,37 @@ export class Janitor {
     this.last = sum;
     this.log(`janitor (${reason}${aggressive ? ', aggressive' : ''}${dry ? ', DRY RUN' : ''}): ${sum.removed} released, ${sum.cleaned} build outputs cleaned, ${sum.kept} kept, ${sum.skipped} skipped; ${dry ? `would free ${fmtGB(sum.would)}` : `freed ${fmtGB(sum.freed)}`}${sum.errors.length ? `; ${sum.errors.length} error(s): ${sum.errors.slice(0, 3).join('; ')}` : ''}`);
     return sum;
+  }
+
+  /** One worktree of a pass, under its lock. */
+  async one(dir, item, { aggressive, dry, sum }) {
+    const skip = (why) => { sum.skipped += 1; sum.items.push({ ...item, action: 'skipped', why }); };
+    const key = WorktreeLocks.key(dir);
+    if (this.locks.pending(key)) return skip('a session is starting in it');
+    // Fresh: a message or resume may have arrived while the pass worked on others.
+    const node = this.o.nodes().find((n) => n.worktree && samePath(n.worktree, dir)) ?? null;
+    const busy = this.inUse(dir, node);
+    if (busy) return skip(busy);
+    const last = Math.max(this.locks.touchedAt(key), Number(node?.touchedAt) || 0, Number(node?.resumeTry?.at) || 0);
+    if (this.now() - last < (this.o.graceMs ?? GRACE_MS)) return skip(`its worker was messaged or resumed in the last ${Math.round((this.o.graceMs ?? GRACE_MS) / 60_000)} min`);
+    // Nothing works here any more: whatever still runs in it is a leftover (dev servers, test runners, browsers).
+    if (this.o.reap) { try { await this.o.reap(dir, node); } catch (e) { sum.errors.push(`${dir}: reap: ${e.message}`); } }
+    const touched = await this.lastTouched(dir, node);
+    if (!aggressive && this.now() - touched < (this.o.recentMs ?? RECENT_MS)) return skip('touched in the last 24 h');
+    if (!node && !aggressive) {
+      // An orphan: released only when nothing on it can be lost.
+      let info;
+      try { info = await inspect(this.o.wt, dir); } catch (e) { return skip(e.message); }
+      if (info.isMain || info.dirty.length || info.busy || info.locked || (!info.pushed.length && !info.merged)) return skip('orphan, not pushed/merged or not clean');
+    }
+    const r = await releaseWorktree(this.o.wt, { dir, branch: node?.branch ?? null, targets: [node?.target], top: node?.repo ?? null, dry, log: this.log });
+    sum.items.push({ ...item, action: r.action, why: r.why ?? null, freed: r.freed, would: r.would, text: r.text });
+    if (r.action === 'removed') { sum.removed += 1; if (!dry && node) this.o.onReleased?.(node, r); }
+    else if (r.action === 'cleaned') sum.cleaned += 1;
+    else if (r.action === 'skipped') sum.skipped += 1;
+    else sum.kept += 1;
+    sum.freed += r.freed ?? 0;
+    sum.would += r.would ?? 0;
   }
 
   /** Bytes per project folder under the root. */

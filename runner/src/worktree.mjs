@@ -199,15 +199,57 @@ export class Worktrees {
   }
 
   /**
-   * Put back a worktree disk hygiene removed (src/hygiene.mjs), on its own
-   * branch at the same path, so a finished worker its manager messages again
-   * resumes where it was. Throws with git's reason.
+   * Put back a worker's worktree that is gone (disk hygiene released it, or
+   * someone removed it) at the same path, so its next session has somewhere
+   * to run. In order:
+   *   1. its local branch still exists: `git worktree add <path> <branch>`;
+   *   2. only `origin/<branch>` has it (the branch was deleted locally, e.g.
+   *      after a merge): the local branch is recreated at that tip;
+   *   3. neither (merged and deleted everywhere): a FRESH branch of the same
+   *      name from the first of `fallback` that resolves (the merge target,
+   *      then main/master). The caller tells the manager.
+   * Returns { path, branch, how: 'branch'|'origin'|'fresh', from, base }.
+   * Throws with every reason when none works.
    */
-  async restore({ top, path, branch }) {
+  async restore({ top, path, branch, fallback = [] }) {
     await this.g(top, 'worktree', 'prune');
     await mkdir(dirname(path), { recursive: true });
-    await this.must(top, 'worktree', 'add', path, branch);
-    return { path, branch };
+    const has = async (ref) => (await this.g(top, 'rev-parse', '--verify', '--quiet', `${ref}^{commit}`)).code === 0;
+    const why = [];
+    if (await has(`refs/heads/${branch}`)) {
+      const r = await this.g(top, 'worktree', 'add', path, branch);
+      if (r.code === 0) return { path, branch, how: 'branch', from: branch, base: await this.must(path, 'rev-parse', 'HEAD') };
+      // A branch that exists but cannot be checked out (checked out elsewhere): no silent fallback.
+      throw new Error(`git worktree add ${branch} failed: ${(r.stderr || r.stdout).trim().slice(0, 400)}`);
+    }
+    why.push(`no local branch ${branch}`);
+    let remote = `refs/remotes/origin/${branch}`;
+    if (!(await has(remote))) {
+      // Not known locally: ask origin once (a branch pushed from elsewhere). No origin = nothing to ask.
+      const o = await this.g(top, 'remote', 'get-url', 'origin');
+      if (o.code === 0) {
+        const f = await this.g(top, 'fetch', '--quiet', 'origin', `+refs/heads/${branch}:${remote}`);
+        if (f.code !== 0) why.push(`origin has no ${branch} (${(f.stderr || f.stdout).trim().split('\n').pop()?.slice(0, 160) || `fetch exit ${f.code}`})`);
+      } else why.push('no remote origin');
+    }
+    if (await has(remote)) {
+      const r = await this.g(top, 'worktree', 'add', '-b', branch, path, remote);
+      if (r.code === 0) return { path, branch, how: 'origin', from: `origin/${branch}`, base: await this.must(path, 'rev-parse', 'HEAD') };
+      why.push(`git worktree add from origin/${branch} failed: ${(r.stderr || r.stdout).trim().slice(0, 200)}`);
+    }
+    const tried = [];
+    for (const f of [...new Set(fallback.filter(Boolean))]) {
+      tried.push(f);
+      if (!(await has(f))) continue;
+      const base = await this.must(top, 'rev-parse', '--verify', `${f}^{commit}`);
+      const r = await this.g(top, 'worktree', 'add', '-b', branch, path, base);
+      if (r.code === 0) return { path, branch, how: 'fresh', from: f, base };
+      why.push(`git worktree add from ${f} failed: ${(r.stderr || r.stdout).trim().slice(0, 200)}`);
+      break;
+    }
+    if (!tried.length) why.push('no main branch to start a fresh worktree from');
+    else if (!why.some((w) => w.startsWith('git worktree add from'))) why.push(`none of ${tried.join(', ')} exists to start a fresh worktree from`);
+    throw new Error(why.join('; '));
   }
 
   /** Commits on `branch` that `target` lacks, newest first, as "sha subject". */
@@ -301,4 +343,67 @@ export class Worktrees {
     }
     return { removed, kept, branchDeleted };
   }
+}
+
+/**
+ * One lock per worktree (by path; a worker without one by sid), shared by
+ * everything that removes a worktree (turn-end hygiene, stop/merge cleanup,
+ * the janitor, the session-end reaper) and everything that starts a session
+ * in one (message_worker, a resume, continueFresh, Devon's Resume, an
+ * auto-resume). Work PC 2026-12-09: hygiene removed worker 8a24158c's
+ * worktree while its resume was launching into it; the spawn's missing cwd
+ * came back from the SDK as "native binary exists but failed to launch".
+ *
+ *   run(key, fn)  fn runs alone for that key (a promise chain): a launch
+ *                 waits for an in-flight release to finish, then restores.
+ *   intend(key)   says, synchronously, that a session is about to start
+ *                 there; returns the function that withdraws it. A release
+ *                 that gets the lock while any intent is held does nothing.
+ *   touchedAt(key) the last message/resume intent: the janitor's grace period
+ *                 (a first start does not count).
+ */
+export class WorktreeLocks {
+  constructor({ now = Date.now } = {}) {
+    this.now = now;
+    this.chains = new Map();   // key -> tail promise
+    this.intents = new Map();  // key -> count
+    this.touched = new Map();  // key -> ms
+  }
+
+  static key(path, sid = null) {
+    if (!path) return `sid:${sid ?? ''}`;
+    let s = String(path).replace(/\\/g, '/').replace(/\/+$/, '');
+    if (process.platform === 'win32' || /^[a-zA-Z]:\//.test(s)) s = s.toLowerCase();
+    return s;
+  }
+
+  run(key, fn) {
+    const prev = this.chains.get(key) ?? Promise.resolve();
+    const p = prev.then(() => fn());
+    const tail = p.catch(() => {});
+    this.chains.set(key, tail);
+    tail.then(() => { if (this.chains.get(key) === tail) this.chains.delete(key); });
+    return p;
+  }
+
+  /** Resolves once everything queued for `key` so far has finished. */
+  settle(key) { return this.chains.get(key) ?? Promise.resolve(); }
+
+  busy(key) { return this.chains.has(key); }
+
+  intend(key, { touch = true } = {}) {
+    this.intents.set(key, (this.intents.get(key) ?? 0) + 1);
+    if (touch) this.touched.set(key, this.now());
+    let done = false;
+    return () => {
+      if (done) return;
+      done = true;
+      const n = (this.intents.get(key) ?? 1) - 1;
+      if (n > 0) this.intents.set(key, n); else this.intents.delete(key);
+    };
+  }
+
+  pending(key) { return this.intents.get(key) ?? 0; }
+
+  touchedAt(key) { return this.touched.get(key) ?? 0; }
 }

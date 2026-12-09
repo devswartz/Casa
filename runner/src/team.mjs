@@ -30,10 +30,11 @@
  * Everything with a side effect (sessions, git, frames, the clock) is injected.
  */
 import { randomUUID } from 'node:crypto';
-import { existsSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { writeFile, rename, mkdir } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { samePath } from './worktree.mjs';
+import { samePath, WorktreeLocks } from './worktree.mjs';
+import { FINISHED } from './hygiene.mjs';
 import {
   SAVE_DESCRIPTION, saveShape, LIST_DESCRIPTION, GET_DESCRIPTION, DELETE_DESCRIPTION, SHARE_DESCRIPTION, REVOKE_DESCRIPTION,
   listShape, getShape, deleteShape, shareShape, revokeShape,
@@ -419,6 +420,8 @@ export class Team {
     this.xpWait = new Map();      // project_msg frame id -> resolve (casa's project_msg_result)
     this.now = o.now ?? Date.now;
     this.log = o.log ?? (() => {});
+    // One lock per worktree: releases and launches never overlap (WorktreeLocks).
+    this.locks = o.locks ?? new WorktreeLocks({ now: this.now });
     this.load();
   }
 
@@ -823,7 +826,8 @@ export class Team {
       if (n.detail !== PAUSE_DETAIL) this.setState(n, 'working', PAUSE_DETAIL);
       return;
     }
-    const reason = info?.fault ? `${info.fault.code}: ${clipText(info.fault.detail ?? '', 300)}` : info?.detail ? clipText(info.detail, 300) : '';
+    // The whole fault (a launch failure carries its cwd, exit code and stderr: session.mjs launchFailure).
+    const reason = info?.fault ? `${info.fault.code}: ${clipText(info.fault.detail ?? '', 2000)}` : info?.detail ? clipText(info.detail, 600) : '';
     const said = `${status}${reason ? `: ${reason}` : ''}`;
     // A RESUME that died before the model said a word (its old conversation
     // could not be opened): carry on in a fresh session on the same branch.
@@ -893,7 +897,12 @@ export class Team {
       delete n.updateRestart;
       const age = this.now() - lostSince(n);
       const old = age > (this.o.lostMaxAgeMs ?? LOST_AUTO_MAX_AGE_MS);
-      let why = old ? `it was lost ${ago_(age)} ago (over 24 h), so it is not resumed by itself: needs your decision (message_worker to resume it, or stop_worker)` : this.restartBlock(n, upd);
+      let why = null;
+      // A worktree that is gone (released, removed) is put back first; failing that, the reason.
+      if (!old && n.worktree && n.branch && n.repo && !existsSync(n.worktree)) {
+        try { await this.locks.run(this.lockKey(n), () => this.ensureWorktree(n)); } catch (e) { why = e.message; }
+      }
+      why ??= old ? `it was lost ${ago_(age)} ago (over 24 h), so it is not resumed by itself: needs your decision (message_worker to resume it, or stop_worker)` : this.restartBlock(n, upd);
       if (!why) { try { why = await check(n); } catch (e) { why = e?.message ?? String(e); } }
       if (!why) {
         const now = this.now();
@@ -993,6 +1002,7 @@ export class Team {
    */
   relaunch(n, content, by) {
     n.resumeTry = { at: this.now(), by, text: clipText(textOfContent(content), 4000) };
+    n.touchedAt = this.now();
     try { return this.o.launch(n, content, { resume: true }); } catch (e) { delete n.resumeTry; throw e; }
   }
 
@@ -1006,6 +1016,19 @@ export class Team {
    * its worktree passes to the new one. Its manager is told.
    */
   async continueFresh(old, why, tried = null) {
+    // Its worktree may have been released meanwhile (Work PC 2026-12-09: the
+    // fresh session launched into a folder hygiene was removing). Nothing
+    // releases it from here on, and it is put back before anything reads it.
+    const key = this.lockKey(old);
+    const drop = this.locks.intend(key);
+    old.touchedAt = this.now();
+    try {
+      if (old.worktree && old.branch && old.repo) await this.locks.run(key, () => this.ensureWorktree(old));
+      return await this.continueFreshIn(old, why, tried);
+    } finally { drop(); }
+  }
+
+  async continueFreshIn(old, why, tried) {
     const sid = randomUUID();
     const id = sid.slice(0, 8);
     const now = this.now();
@@ -1021,7 +1044,7 @@ export class Team {
       scope: old.scope, task: old.task, title: old.title, model: old.model, modelReason: old.modelReason ?? null, budget: old.budget,
       account: old.account ?? null, accountReason: old.accountReason ?? null,
       state: 'working', detail: null, report: null, lastText: null, askDeploy: false, models: null,
-      usage: { input: 0, output: 0, cache_read: 0, cache_write: 0, units: 0 }, ctx: null, lastTs: now,
+      usage: { input: 0, output: 0, cache_read: 0, cache_write: 0, units: 0 }, ctx: null, lastTs: now, touchedAt: now,
       started: now, updated: now, continues: old.sid,
     };
     const rep = old.report ? `Its last report (${old.report.status}): ${clipText(old.report.summary, 1500)}` : null;
@@ -1512,7 +1535,6 @@ export class Team {
         return cleanup;
       };
       disk = await this.hygiene(n, plain);
-      if (!cleanup) await plain();
     }
     const detail = `${why}${cleanup?.kept?.length ? `; ${cleanup.kept.join('; ')}` : ''}${disk?.text ? `; ${disk.text}` : ''}`;
     this.setState(n, 'stopped', detail);
@@ -1525,15 +1547,126 @@ export class Team {
   /**
    * Disk hygiene for a finished or stopped worker's worktree (src/hygiene.mjs):
    * released when pushed/merged and clean, else kept with its build outputs
-   * cleaned. `plain`, when given, is the existing cleanup, run first. Never
-   * throws; null when the runner wires no hygiene (or it is off).
+   * cleaned. `plain`, when given (stop_worker, merge_worker), is the existing
+   * cleanup: run first by the release, or after it when the release did not.
+   * Everything runs under the worktree's lock, and nothing is removed while a
+   * session is about to start in it, or (at a turn end) once its manager has
+   * messaged it again (releaseBlock). Never throws; null when nothing ran.
    */
   async hygiene(n, plain = null) {
-    if (!this.o.release || !n.worktree || !n.repo || n.worktreeGone && !plain) return null;
+    if (!n.worktree || !n.repo) { if (plain) await plain(); return null; }
+    const key = this.lockKey(n);
+    return this.locks.run(key, async () => {
+      const why = this.releaseBlock(n, key, { turnEnd: !plain });
+      if (why) {
+        this.log(`hygiene: ${n.worktree} left alone: ${why}`);
+        return { action: 'skipped', why, text: `worktree kept: ${why}` };
+      }
+      let ran = false;
+      const p = plain ? async () => { ran = true; return plain(); } : null;
+      let r = null;
+      if (this.o.release && !(n.worktreeGone && !plain)) {
+        try { r = await this.o.release(n, { cleanup: p }); } catch (e) { r = { action: 'error', text: `disk hygiene failed: ${e.message}` }; }
+        if (r?.action === 'removed') { n.worktreeGone = true; n.released = { at: this.now(), freed: r.freed ?? 0 }; this.save(); }
+      }
+      if (plain && !ran) await plain();
+      return r;
+    });
+  }
+
+  /** The lock key of a node's worktree (its sid when it has none). */
+  lockKey(n) { return WorktreeLocks.key(n.worktree, n.sid); }
+
+  /**
+   * Why a node's worktree must not be released now, or null. A session about
+   * to start in it always wins. At a turn end (`turnEnd`) the worker must
+   * still be finished: its manager's message makes it working again, and
+   * another worker continuing in the same worktree (continueFresh) keeps it.
+   */
+  releaseBlock(n, key = this.lockKey(n), { turnEnd = false } = {}) {
+    if (this.locks.pending(key)) return 'a session is starting in it';
+    if (!turnEnd) return null;
+    if (!FINISHED.includes(n.state)) return `its worker is ${n.state} again`;
+    for (const o of this.nodes.values()) {
+      if (o.sid === n.sid || !o.worktree || !samePath(o.worktree, n.worktree)) continue;
+      const live = this.o.live(o.sid);
+      if (ACTIVE.has(o.state) || (live && !live.closed)) return `worker ${o.sid.slice(0, 8)} works in it`;
+    }
+    return null;
+  }
+
+  /**
+   * Called (synchronously) as a team node's session is created, before it
+   * spawns: says a session is starting in its worktree (so no release takes
+   * it), waits for any release in flight, and makes sure the worktree is
+   * there (ensureWorktree). Resolves { finish, note }: `finish` withdraws
+   * the intent once the launch has been answered. Rejects when the worktree
+   * is missing and cannot be restored.
+   */
+  prepareLaunch(n, { resume = false } = {}) {
+    const key = this.lockKey(n);
+    // A resume starts the janitor's grace period; a worker's first start does not.
+    const drop = this.locks.intend(key, { touch: resume });
+    if (resume) n.touchedAt = this.now();
+    // The usual case, synchronously: nothing queued on it and the worktree is there.
+    if (!this.locks.busy(key) && this.worktreeOk(n)) return { finish: drop, note: null };
+    return this.locks.run(key, () => this.ensureWorktree(n))
+      .then((r) => ({ finish: drop, note: r?.workerNote ?? null }), (e) => { drop(); throw e; });
+  }
+
+  /** True when a node's working directory is there and, if it has a worktree, that is a registered one. */
+  worktreeOk(n) {
+    if (n.cwd && !existsSync(n.cwd)) return false;
+    if (!n.worktree || !n.branch || !n.repo) return true;
+    return !!worktreeState(n.worktree)?.registered;
+  }
+
+  /**
+   * A worker's worktree is there, valid and registered, or is put back
+   * (Worktrees.restore: its branch, else origin/<branch>, else a fresh branch
+   * from its merge target / main, its manager told). Call under its lock.
+   * null when nothing was needed; else { how, from, base, note, workerNote }.
+   * Throws "worktree missing and could not be restored: <reason>".
+   */
+  async ensureWorktree(n, { tell = true } = {}) {
+    if (!n.parent) return null;
+    const fail = (why) => new Error(`worktree missing and could not be restored: ${why}`);
+    if (!n.worktree || !n.branch || !n.repo) {
+      if (n.cwd && !existsSync(n.cwd)) throw fail(`its working directory ${n.cwd} does not exist and it has no worktree of its own to restore`);
+      return null;
+    }
+    const path = n.worktree;
+    if (existsSync(path)) {
+      const w = worktreeState(path);
+      if (w?.registered) {
+        if (n.worktreeGone) { n.worktreeGone = false; delete n.released; this.save(); }
+        if (n.cwd && !existsSync(n.cwd)) throw fail(`its worktree ${path} is there but its working directory ${n.cwd} is not`);
+        return null;
+      }
+      let entries;
+      try { entries = readdirSync(path); } catch (e) { throw fail(`${path} exists but cannot be read (${e.code ?? e.message})`); }
+      if (entries.length) throw fail(`${path} exists but is ${w ? 'no longer registered with the repository' : 'not a git worktree'}; it was left as it is (${entries.length} entr${entries.length === 1 ? 'y' : 'ies'})`);
+    }
+    if (!existsSync(n.repo)) throw fail(`its repository ${n.repo} is missing`);
+    const main = await this.o.wt.branchOf?.(n.repo).catch(() => null);
     let r;
-    try { r = await this.o.release(n, { cleanup: plain }); } catch (e) { r = { action: 'error', text: `disk hygiene failed: ${e.message}` }; }
-    if (r?.action === 'removed') { n.worktreeGone = true; n.released = { at: this.now(), freed: r.freed ?? 0 }; this.save(); }
-    return r;
+    try { r = await this.o.wt.restore({ top: n.repo, path, branch: n.branch, fallback: [n.target, main, 'main', 'master'] }); } catch (e) { throw fail(e.message); }
+    n.worktreeGone = false;
+    delete n.released;
+    if (r.how === 'fresh') n.base = r.base;
+    n.restored = { at: this.now(), how: r.how, from: r.from };
+    this.save();
+    if (n.cwd && !existsSync(n.cwd)) throw fail(`${path} was restored (${r.how}) but its working directory ${n.cwd} is not in it`);
+    const at = String(r.base ?? '').slice(0, 10);
+    const note = r.how === 'branch' ? `its worktree ${path} had been removed (released to save disk); put back on its branch ${n.branch}`
+      : r.how === 'origin' ? `its worktree had been removed and its local branch ${n.branch} deleted; restored from origin/${n.branch} at ${at}`
+        : `its work is merged (branch ${n.branch} no longer exists here or on origin); continuing in a fresh worktree from ${r.from} at ${at}, on a new ${n.branch}`;
+    const workerNote = r.how === 'branch' ? null
+      : r.how === 'origin' ? `Your worktree was removed and your local branch deleted; it was recreated from origin/${n.branch} (at ${at}). Check git log before carrying on.`
+        : `Your branch ${n.branch} no longer exists (its work was merged, then the branch deleted), so your worktree was recreated as a NEW ${n.branch} from ${r.from} (at ${at}). Your earlier commits are in ${r.from} already; build on it.`;
+    this.log(`worker ${n.sid.slice(0, 8)}: ${note}`);
+    if (tell && r.how !== 'branch') this.tell(n, { kind: 'restart', text: note });
+    return { ...r, note, workerNote };
   }
 
   async merge(caller, n) {
@@ -1560,8 +1693,7 @@ export class Team {
       if (cleanup?.removed) n.worktreeGone = true;
       return cleanup;
     };
-    const disk = n.worktree && !n.worktreeGone ? await this.hygiene(n, plain) : null;
-    if (!cleanup) await plain();
+    const disk = await this.hygiene(n, plain);
     n.merged = { how: r.how, head: r.head, into: caller.branch, at: this.now() };
     this.setState(n, 'merged', `${r.how} into ${caller.branch} at ${String(r.head).slice(0, 10)}`, { merged: n.merged });
     this.o.emit(caller.sid, { k: 'note', text: `Merged ${n.sid.slice(0, 8)} into ${caller.branch} (${r.how})${disk?.text ? `; ${disk.text}` : ''}`, link: n.sid });
@@ -1742,26 +1874,36 @@ export class Team {
           const answered = this.answerAsk(t, String(text ?? ''), decision);
           if (answered) return updates({ answered: answered.text.slice(0, 200) });
           if (['stopped', 'merged', 'rotated'].includes(t.state)) throw new Error(`${t.sid.slice(0, 8)} is ${t.state}; start a new worker instead`);
-          const s0 = this.o.live(t.sid);
-          // Disk hygiene released its worktree (pushed or merged, clean): put it back on its branch first.
-          if (t.released && t.worktreeGone && t.branch && t.repo && (!s0 || s0.closed) && !existsSync(t.worktree)) {
-            try { await this.o.wt.restore({ top: t.repo, path: t.worktree, branch: t.branch }); } catch (e) { throw new Error(`${t.sid.slice(0, 8)}'s worktree was released to save disk and could not be put back (${e.message}); start a new worker instead`); }
-            t.worktreeGone = false;
-            delete t.released;
-          }
-          const body = `[team] From your manager: ${String(text ?? '')}`;
-          this.o.emit(t.sid, { k: 'user', text: body, by: 'manager' });
-          t.report = null;
-          this.nudged.delete(t.sid);
-          const s = this.o.live(t.sid);
-          // Mid-turn, the message waits for the worker's current step: say so,
-          // so an unrelated job is not silently queued behind its work.
-          const busy = t.state === 'working' && s && !s.closed && MID_TURN.has(s.status);
-          this.setState(t, 'working');
-          if (s && !s.closed) s.push([{ type: 'text', text: body }]);
-          else this.relaunch(t, [{ type: 'text', text: body }], 'manager');
+          // A release of its worktree in flight (its turn-end hygiene, the
+          // janitor) finishes first; none starts while this holds the intent.
+          // Then a closed worker's worktree is made sure of (put back if it was released).
+          const key = this.lockKey(t);
+          const drop = this.locks.intend(key);
+          let restored = null;
+          let s;
+          let busy = false;
+          try {
+            await this.locks.settle(key);
+            const s0 = this.o.live(t.sid);
+            if (!s0 || s0.closed) {
+              try { restored = await this.locks.run(key, () => this.ensureWorktree(t, { tell: false })); } catch (e) { throw new Error(`${t.sid.slice(0, 8)}: ${e.message}; start a new worker instead`); }
+            }
+            const body = `[team] From your manager: ${String(text ?? '')}${restored?.workerNote ? `\n\n[casa] ${restored.workerNote}` : ''}`;
+            this.o.emit(t.sid, { k: 'user', text: body, by: 'manager' });
+            t.report = null;
+            t.touchedAt = this.now();
+            this.nudged.delete(t.sid);
+            s = this.o.live(t.sid);
+            // Mid-turn, the message waits for the worker's current step: say so,
+            // so an unrelated job is not silently queued behind its work.
+            busy = t.state === 'working' && s && !s.closed && MID_TURN.has(s.status);
+            this.setState(t, 'working');
+            if (s && !s.closed) s.push([{ type: 'text', text: body }]);
+            else this.relaunch(t, [{ type: 'text', text: body }], 'manager');
+          } finally { drop(); }
           return updates({
             delivered: true, resumed: !s || s.closed,
+            ...(restored ? { worktree: restored.note } : {}),
             ...(busy ? { queued: `${t.sid.slice(0, 8)} is busy with "${clipText(t.title, 80)}"; it will see this when its current step ends. If this is a separate task, start_worker instead.` } : {}),
           });
         }),

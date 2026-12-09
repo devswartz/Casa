@@ -400,7 +400,9 @@ export class Runner {
     const wt = this.team?.o.wt ?? this.o.worktrees ?? new Worktrees({ root, env: gitEnv(this.o.parentEnv) });
     this.hygieneWt = wt;
     this.janitor = new Janitor({
-      root, wt, mode: () => this.hygieneMode, log: this.log, now: this.o.now, recentMs: this.o.janitorRecentMs,
+      root, wt, mode: () => this.hygieneMode, log: this.log, now: this.o.now, recentMs: this.o.janitorRecentMs, graceMs: this.o.janitorGraceMs,
+      // The team's per-worktree locks: a janitor release and a worker's launch never overlap.
+      locks: this.team?.locks,
       nodes: () => (this.team ? [...this.team.nodes.values()] : []),
       isLive: (sid) => !!this.live(sid),
       liveDirs: () => [...this.sessions.values()].filter((s) => !s.closed).map((s) => s.o.cwd).filter(Boolean),
@@ -625,7 +627,7 @@ export class Runner {
         this.commands = (await q.supportedCommands()).map((c) => ({ name: c.name, description: String(c.description ?? '').slice(0, 200), hint: c.argumentHint ?? '' }));
       }
     } catch (e) {
-      this.fault = { code: 'preflight_failed', detail: String(e?.message ?? e).slice(0, 300) };
+      this.fault = { code: 'preflight_failed', detail: String(e?.message ?? e).slice(0, 4000) };
     } finally {
       release();
       try { await q?.interrupt?.(); } catch { /* not started */ }
@@ -708,10 +710,16 @@ export class Runner {
     this.team?.setAccount?.(sid, acct, pick.reason);
     // A worker: lower priority, its pid known to the reaper, the heavy guard on its shell commands.
     const wn = extras === WRITER_EXTRAS ? null : this.workerNode(sid);
-    const spawner = wn && !this.o.noSpawner ? makeSpawner({ level: this.workerPriority, log: this.log, onSpawn: (pid) => { s.pid = pid; this.workerPids.set(sid, pid); } }) : null;
+    const spawner = wn && !this.o.noSpawner ? makeSpawner({ level: this.workerPriority, log: this.log, onSpawn: (pid) => { s.pid = pid; this.workerPids.set(sid, pid); }, onProc: (info) => { s.proc = info; } }) : null;
+    // A team node with a parent (a worker or sub-manager): its worktree is
+    // made sure of before its process spawns (team.mjs prepareLaunch: waits
+    // for an in-flight release, restores a released one). Registered NOW,
+    // synchronously, so no release can start in between.
+    const tn = extras === WRITER_EXTRAS ? null : this.team?.get(sid);
+    const prepare = tn?.parent ? () => this.team.prepareLaunch(tn, { resume: !!resume }) : null;
     const heavy = wn && this.heavy ? new HeavyGuard({ slots: this.heavy, sid, owner: `${wn.project ?? 'worker'} ${sid.slice(0, 8)}`, waitMs: this.heavyWaitMs, log: this.log }) : null;
     const s = new RunnerSession({
-      spawner, heavy,
+      spawner, heavy, prepare, retryMs: this.o.launchRetryMs,
       sid, cwd, mode, model, title, resume,
       extras: extras ?? this.team?.extrasFor(sid) ?? null,
       sdk: this.o.sdk, z: this.o.z, log: this.log,
@@ -742,7 +750,11 @@ export class Runner {
       const pid = s.pid ?? null;
       if (pid && !s.reaped) {
         const n = this.team?.get(sid);
-        if (current && n && FINISHED.includes(n.state)) this.reapNode(n).catch(() => {});
+        // Under its worktree's lock, and only if nothing is starting in it meanwhile (a resume, continueFresh's successor).
+        if (current && n && FINISHED.includes(n.state)) {
+          const key = this.team.lockKey(n);
+          this.team.locks.run(key, () => (this.team.locks.pending(key) || !FINISHED.includes(n.state) ? this.reapNode(n, { sweep: false }) : this.reapNode(n))).catch(() => {});
+        }
         else this.reap({ pid, self: true }).then(() => { if (this.workerPids.get(sid) === pid) this.workerPids.delete(sid); }).catch(() => {});
       }
     });

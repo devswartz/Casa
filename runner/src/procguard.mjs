@@ -60,7 +60,7 @@ export function priorityValue(level) {
  * stderr is drained (a full pipe would stall the CLI) and its tail logged
  * when the process exits badly.
  */
-export function makeSpawner({ level = DEFAULT_WORKER_PRIORITY, onSpawn = () => {}, onExit = () => {}, log = () => {}, spawnFn = nodeSpawn, setPriority = osSetPriority, platform = process.platform, nice = findNice(platform) } = {}) {
+export function makeSpawner({ level = DEFAULT_WORKER_PRIORITY, onSpawn = () => {}, onExit = () => {}, onProc = () => {}, log = () => {}, spawnFn = nodeSpawn, setPriority = osSetPriority, platform = process.platform, nice = findNice(platform) } = {}) {
   const value = priorityValue(level);
   return ({ command, args, cwd, env, signal }) => {
     // POSIX: through `nice -n N` (it execs: same pid), so every thread and
@@ -71,9 +71,15 @@ export function makeSpawner({ level = DEFAULT_WORKER_PRIORITY, onSpawn = () => {
       ? spawnFn(nice, ['-n', String(value), command, ...args], { cwd, env, signal, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, detached: true })
       : spawnFn(command, args, { cwd, env, signal, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, ...(platform === 'win32' ? {} : { detached: true }) });
     let tail = '';
-    child.stderr?.on('data', (d) => { tail = (tail + d.toString('utf8')).slice(-4000); });
+    // What a launch failure's detail needs (session.mjs launchFailure): pid, exit code, stderr tail, spawn error.
+    const info = { pid: child.pid ?? null, exitCode: undefined, signal: null, stderr: '', error: null };
+    try { onProc(info); } catch { /* bookkeeping only */ }
+    child.stderr?.on('data', (d) => { tail = (tail + d.toString('utf8')).slice(-4000); info.stderr = tail; });
     child.stderr?.on('error', () => {});
+    child.once?.('error', (e) => { info.error = e; });
     child.once('exit', (code, sig) => {
+      info.exitCode = code;
+      info.signal = sig ?? null;
       if (code && code !== 0 && tail.trim()) log(`claude process ${child.pid} exited ${code}: ${tail.trim().split('\n').slice(-3).join(' | ').slice(0, 500)}`);
       try { onExit(child.pid, code, sig); } catch { /* bookkeeping only */ }
     });

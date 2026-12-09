@@ -20,11 +20,15 @@
  * phone being in a pocket for an hour is the normal case.
  */
 import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { readFile, stat } from 'node:fs/promises';
 import { basename, extname, isAbsolute, resolve } from 'node:path';
 import { makeKillGuard } from './killguard.mjs';
 import { checkAccount, checkInit } from './safety.mjs';
 import { clipInput, deltaText, normalize, overageOf, windowsOf } from './normalize.mjs';
+
+/** A launch that fails is tried once more after this long. */
+export const RETRY_MS = 2000;
 
 export const MODES = Object.freeze(['default', 'acceptEdits', 'plan', 'bypassPermissions']);
 
@@ -91,6 +95,7 @@ export class RunnerSession {
     this.gate = new Promise((res, rej) => { this.gateOpen = res; this.gateShut = rej; });
     this.gate.catch(() => {});
     this.initSeen = false;
+    this.attempt = 0;               // the launch attempt whose prompt stream is current (run)
     this.done = null;
     this.bg = new Set();            // live background task ids (SDK background_tasks_changed)
     // Tool calls of the main thread in flight (tool_use seen, no tool_result
@@ -124,10 +129,13 @@ export class RunnerSession {
   }
 
   // -------------------------------------------------------------- input ---
-  async *input() {
+  async *input(attempt = 0) {
     // NOTHING is yielded until gate 1 has passed. Holding the generator here
     // is what makes the preflight free: no prompt exists to bill.
     await this.gate;
+    // A launch that failed and was retried (run): its process is gone, and
+    // its generator must not take the queued prompt from the retry's.
+    if (attempt !== this.attempt) return;
     while (!this.closed) {
       if (this.queue.length) { yield this.queue.shift(); continue; }
       await new Promise((r) => { this.wake = r; });
@@ -208,6 +216,8 @@ export class RunnerSession {
       hooks: this.hooks(x),
       // A worker's process at lower priority, its pid known for the reaper (src/procguard.mjs).
       ...(this.o.spawner ? { spawnClaudeCodeProcess: this.o.spawner } : {}),
+      // The CLI's stderr tail, for a launch failure's detail (launchFailure).
+      stderr: (d) => { this.stderrTail = (String(this.stderrTail ?? '') + String(d)).slice(-4000); },
       ...(this.o.resume ? { resume: this.sid } : { sessionId: this.sid, ...(this.o.title ? { title: this.o.title } : {}) }),
     };
   }
@@ -229,17 +239,84 @@ export class RunnerSession {
     };
   }
 
-  async run() {
-    const q = this.o.sdk.query({ prompt: this.input(), options: this.options() });
-    this.q = q;
+  log(m) { (this.o.log ?? ((x) => console.log(`[runner] ${x}`)))(m); }
 
-    // GATE 1 — free, before any prompt leaves.
+  /**
+   * A launch that failed before Claude Code answered, in full: the SDK's
+   * message (never clipped short: "native binary ... exists but failed to
+   * launch" is how the SDK words a spawn ENOENT, and a missing working
+   * directory gives exactly that), the error's code/syscall, the process's
+   * exit code and stderr tail when known, and whether the cwd exists.
+   * Returns { detail (for the fault; the cause first), full (for runner.log) }.
+   */
+  async launchFailure(e) {
+    const msg = String(e?.message ?? e);
+    // The process's exit lands just after the SDK's error; give it a moment.
+    if (this.proc && this.proc.exitCode === undefined && !this.proc.error) await new Promise((r) => { const t = setTimeout(r, 250); t.unref?.(); });
+    const cwd = this.o.cwd;
+    const cwdOk = !!cwd && existsSync(cwd);
+    const p = this.proc ?? {};
+    const code = e?.code ?? p.error?.code ?? null;
+    const facts = [
+      code ? `code ${code}` : null,
+      e?.syscall ? `syscall ${e.syscall}` : null,
+      p.exitCode != null ? `exit code ${p.exitCode}` : p.signal ? `killed by ${p.signal}` : p.pid ? null : 'no process started',
+      `cwd ${cwd ?? '(none)'} ${cwdOk ? 'exists' : 'is MISSING'}`,
+    ].filter(Boolean);
+    const tail = String(p.stderr || this.stderrTail || '').trim().slice(-1500);
+    const extra = `${facts.join('; ')}${tail ? `; stderr: ${tail}` : '; no stderr'}`;
+    const missing = !cwdOk && (/failed to launch|ENOENT|spawn/i.test(msg) || code === 'ENOENT');
+    const detail = missing
+      ? `working directory missing: ${cwd} does not exist, so Claude Code could not start in it (the SDK said: ${msg}) [${extra}]`
+      : `could not read Claude Code's account state: ${msg} [${extra}]`;
+    return { detail: detail.slice(0, 4000), full: detail };
+  }
+
+  async run() {
+    // GATE 1 — free, before any prompt leaves. Before it, a worker's
+    // worktree is made sure of (team.mjs prepareLaunch: waits for an
+    // in-flight release, restores a released worktree). One retry after
+    // RETRY_MS for a launch that fails (Work PC 2026-12-09): the retry runs
+    // the preparation again, so a worktree removed meanwhile is put back.
     let info;
+    let finish = null;
     try {
-      info = await q.accountInfo();
-    } catch (e) {
-      return this.fault({ code: 'preflight_failed', detail: `could not read Claude Code's account state: ${String(e?.message ?? e).slice(0, 200)}` });
-    }
+      for (let attempt = 0; ; attempt++) {
+        if (this.o.prepare) {
+          let p;
+          // Synchronous when nothing needs doing (no wait, no restore): the process spawns at once.
+          try { p = this.o.prepare(); if (typeof p?.then === 'function') p = await p; } catch (e) {
+            return this.fault({ code: 'worktree_missing', detail: String(e?.message ?? e).slice(0, 4000) });
+          }
+          if (p?.finish) { finish?.(); finish = p.finish; }
+          if (p?.note) {
+            this.o.emit({ k: 'note', level: 'warn', text: p.note });
+            this.queue.unshift({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: `[casa] ${p.note}` }] }, parent_tool_use_id: null, session_id: this.sid });
+          }
+        }
+        if (this.closed) { this.setStatus('done'); return; }
+        this.attempt = attempt;
+        this.proc = null;
+        this.stderrTail = '';
+        const q = this.o.sdk.query({ prompt: this.input(attempt), options: this.options() });
+        this.q = q;
+        try {
+          info = await q.accountInfo();
+          break;
+        } catch (e) {
+          const why = await this.launchFailure(e);
+          this.log(`session ${String(this.sid).slice(0, 8)} preflight failed (attempt ${attempt + 1}): ${why.full}`);
+          // Not retried: a transcript that does not exist (the team falls back to a fresh session).
+          if (attempt === 0 && !this.closed && !/no conversation found/i.test(why.full)) {
+            try { if (q.close) q.close(); else q.return?.(); } catch { /* gone */ }
+            await new Promise((r) => { const t = setTimeout(r, this.o.retryMs ?? RETRY_MS); t.unref?.(); });
+            if (this.closed) { this.setStatus('done'); return; }
+            continue;
+          }
+          return this.fault({ code: 'preflight_failed', detail: why.detail });
+        }
+      }
+    } finally { finish?.(); }
     const f1 = checkAccount(info);
     if (f1) return this.fault(f1);
     // `name`: the account this session ACTUALLY runs on, at every launch and
@@ -249,7 +326,7 @@ export class RunnerSession {
     this.o.emit({ k: 'account', name: this.o.account ?? null, reason: this.o.accountReason ?? null, tokenSource: info.tokenSource, apiKeySource: info.apiKeySource ?? 'none', provider: info.apiProvider ?? null, subscription: info.subscriptionType ?? null });
     this.gateOpen();
 
-    for await (const m of q) {
+    for await (const m of this.q) {
       if (this.faulted) break;
       await this.handle(m);
     }
