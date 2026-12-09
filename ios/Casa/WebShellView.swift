@@ -169,6 +169,19 @@ struct WebShellView: UIViewRepresentable {
             BookAudio.instance?.pageReplaced()
         }
 
+        /// iOS killed the page's web content process (memory pressure, e.g. a
+        /// heavy map). WKWebView then shows a blank black view until someone
+        /// reloads it, and the user's only way out was force-closing the
+        /// app. Reload in place instead: the session cookie survives, and
+        /// the page comes back on the same path (didCommit resets the bar).
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            if webView.url != nil {
+                webView.reload()
+            } else if let url = URL(string: casaOrigin + lastPath) {
+                webView.load(URLRequest(url: url))
+            }
+        }
+
         /// Hands the APNs token to the web layer, which owns the session and
         /// so is the only side that can register it. An empty token is
         /// delivered too: the page reads that as "not yet" and waits for the

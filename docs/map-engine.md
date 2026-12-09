@@ -307,6 +307,8 @@ sample, because nothing loads until the inertia ends.
   - an **underlay** two zooms coarser drawn at 1024 px (`zoomOffset: -2`):
     about four requests cover a phone screen several times over, so a fling
     or a zoom out shows a soft picture of the right place, never a hole.
+    (**Superseded by §5c**: this cost too much memory and crashed iPhones on
+    zoom out; now one zoom coarser at 512 px, a smaller ring, keepBuffer 1.)
   - Under Save-Data neither the ring nor the underlay is used.
 - **Fail visibly**: if tiles fail to load in a view (the proxy answers 502
   when upstream is down and nothing is cached) the map note says "Some map
@@ -331,6 +333,71 @@ sample, because nothing loads until the inertia ends.
 app-bound domains, where service workers do not run, and the HTTP cache
 already keeps tiles a month (`immutable`). Vector tiles: still stage 1/2
 above. The dark-map filter stays per tile (see the note in styles.css).
+
+## 5c. Zoom out crashed the page on iPhone (2026-12-09)
+
+Devon: after §5b, zooming out on the Map tab reloaded the page or left a
+black screen (CasaHub and Safari) that only a force-close cleared. iOS was
+killing the page's web content process for memory.
+
+**Why.** On the dark map every tile carries a CSS filter on a `translate3d`
+layer, which WebKit may give its own surface at screen resolution:
+~2.4 MB for a 256 px tile at 3x, **~38 MB for a 1024 px one**. §5b kept
+keepBuffer 3 plus a ring on the sharp layer, a 1024 px underlay with its own
+ring and keepBuffer 2, and both layers fetched every zoom a pinch passed
+through (`updateWhenZooming`), with Leaflet's `noPrune` keeping each level
+until the pinch ended. Two Leaflet races then kept coarse parents (drawn up
+to 64x) after the gesture: a pinch ending exactly on a snap zoom never
+re-ran `_setView`, and a parent is only let go once its child has faded in,
+which the 250 ms post-load prune can miss.
+
+**Measured** (`test/map-memory-bench.mjs`, WebKit, iPhone 14 at 390x664 @3x,
+every tile 150 ms, dark map; "layer MB" = filtered tiles x drawn size x 9 x 4,
+the worst case; RSS is Linux WebKit's web process, a proxy):
+
+| | before §5b (c20e10d^) | §5b (e2c5933) | now |
+|---|---|---|---|
+| tiles at rest, z4–18 | 6–12 | 24–46 | 8–36 |
+| layer MB at rest | 14–27 | 54–644 (z5–12 ≈ 630) | 18–122 |
+| 10 pinches 16→10→16: peak tiles / levels | 74 / 7 | 178–215 / 13–14 | 60–73 / 10–11 |
+| … peak decoded bitmaps | 15.5 MB | 42–51 MB | 13–18 MB |
+| … settled after: layer MB | 27 | 500 – 97,555 (parents left at 64x) | 103.5 every run (6/6) |
+| … web process RSS peak | 418 MB | 479–519 MB | 423–437 MB |
+| … grey, average over the gesture | 51 % | 9–16 % | 33–45 % |
+| six one-step pinch-outs: grey avg / max | — | 0 / 0 | 0.1–2 % / 5–28 % |
+| pan 600 px in 450 ms: grey max | 50 % | 0 | 0 |
+
+The fast 6-zoom pinch (0.9 s) is greyer than §5b: the sharp layer no longer
+fetches mid-pinch and the underlay is one level behind at that speed. A
+normal one-step zoom out stays almost clean, and a pan stays clean.
+
+**What changed** (`web/assets/map-tiles.js`, comment "MEMORY"):
+
+- sharp layer: `keepBuffer` 1; the ring only at tile zoom 14+
+  (`EDGE_MIN_ZOOM`); `updateWhenZooming: false`, so a pinch loads where the
+  fingers stop, not every level on the way;
+- underlay: **one** zoom coarser at **512 px** (`zoomOffset -1`), screen
+  only (`keepBuffer 0`, no ring), only at zoom 12+ (`UNDER_MIN_ZOOM`); it is
+  the layer that follows a pinch, a few tiles per level;
+- `_pruneTiles` also drops levels more than one zoom finer than the current
+  one (what a zoom out leaves); `_onMoveEnd` re-settles a layer whose tile
+  zoom is stale or whose pruning a pinch left off; `_onOpaqueTile` prunes
+  parents as soon as the child is opaque;
+- `tileQueue`: at most `MAX_INFLIGHT` (8) base tile loads at once; a tile
+  Leaflet prunes while waiting is never fetched. Leaflet already blanks a
+  removed tile's `src`, and the Map/Satellite swap removes the layers (all
+  tiles released) before re-adding them; the bench counts confirm nothing
+  accumulates.
+- iOS (`ios/Casa/WebShellView.swift`): `webViewWebContentProcessDidTerminate`
+  reloads the page, so if iOS does kill it, the map comes back instead of a
+  black screen. Ships with the next TestFlight build.
+
+The History view's small map is a plain `L.tileLayer` and is untouched.
+
+Run: `NODE_PATH=~/.npm/_npx/e41f203b7505f1fb/node_modules node
+test/map-memory-bench.mjs [map-tiles.js] [--base map|sat] [--json f]`
+(pass an older map-tiles.js via `git show <rev>:web/assets/map-tiles.js` to
+compare). `test/map-instant.test.mjs` holds the budget arithmetic.
 
 ## 6. Deploy notes
 
