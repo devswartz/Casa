@@ -803,6 +803,7 @@ export interface RunnerHello {
  */
 export interface RunnerLoad {
   at: number | null; cpu: number | null; load1: number | null; cores: number | null; nodeProcs: number | null; hot: boolean; hotSince: number | null;
+  noLoadAvg: boolean; errors: { cpu?: string; load1?: string; nodeProcs?: string };
   heavy: { slots: number; used: number; runs: { owner: string; what: string; kind: string | null; since: number | null; background: boolean }[] } | null;
   priority: string | null;
 }
@@ -847,6 +848,8 @@ export function checkLoad(v: unknown): RunnerLoad | null {
   const h = l.heavy && typeof l.heavy === 'object' ? l.heavy : null;
   return {
     at: finite(l.at), cpu: finite(l.cpu), load1: finite(l.load1), cores: finite(l.cores), nodeProcs: finite(l.nodeProcs), hot: l.hot === true, hotSince: finite(l.hotSince),
+    noLoadAvg: l.noLoadAvg === true,
+    errors: Object.fromEntries((['cpu', 'load1', 'nodeProcs'] as const).filter((k) => typeof l.errors?.[k] === 'string').map((k) => [k, String(l.errors[k]).slice(0, 160)])),
     heavy: h ? {
       slots: finite(h.slots) ?? 0, used: finite(h.used) ?? 0,
       runs: (Array.isArray(h.runs) ? h.runs : []).slice(0, 12).map((r: any) => ({ owner: String(r?.owner ?? '').slice(0, 80), what: String(r?.what ?? '').slice(0, 80), kind: str(r?.kind, 20), since: finite(r?.since), background: r?.background === true })),

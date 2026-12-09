@@ -325,7 +325,7 @@ export class Runner {
       } catch (e) { warn(`heavy guard off: ${e.message}`); this.heavy = null; }
     }
     this.workerPids = new Map();   // sid -> pid of its Claude Code process (workers only)
-    this.loadMon = new LoadMonitor({ log: this.log, onChange: () => this.sendDisk(), ...(this.o.loadMonitor ?? {}) });
+    this.loadMon = new LoadMonitor({ log: this.log, onChange: () => this.sendDisk(), onSample: () => this.sendDisk(), ...(this.o.loadMonitor ?? {}) });
     this.log(`worker processes: priority ${this.workerPriority}; heavy slots ${this.heavy ? `${hc.slots} (wait ${Math.round(hc.waitMs / 1000)} s)` : 'off'}`);
   }
 

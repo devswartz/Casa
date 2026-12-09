@@ -229,14 +229,20 @@ export function diskHtml(r, now = Date.now()) {
 export function loadHtml(r, now = Date.now()) {
   const l = r?.online ? r.load : null;
   if (!l) return '';
+  // A number is shown, or why there is none: 'measuring…' only in the first minute of a reading, else 'unavailable: <reason>'.
+  const er = l.errors || {};
+  const stale = l.at != null && now - l.at > 3 * 60_000;
+  const fresh = l.at == null || now - l.at < 60_000;
+  const none = (key, label) => (er[key] ? `${label} unavailable: ${er[key]}` : stale ? `${label} unavailable: no fresh reading (runner last measured ${ago(l.at, now)})` : fresh ? `${label} measuring…` : `${label} unavailable: no reading`);
   const cpu = [];
-  if (l.cpu != null) cpu.push(`CPU ${l.cpu}%`);
-  if (l.load1 != null) cpu.push(`load ${l.load1}${l.cores ? ` on ${l.cores} cores` : ''}`);
-  else if (l.cores) cpu.push(`${l.cores} cores`);
-  if (l.nodeProcs != null) cpu.push(`${l.nodeProcs} node ${l.nodeProcs === 1 ? 'process' : 'processes'}`);
+  cpu.push(l.cpu != null && !stale ? `CPU ${l.cpu}%` : none('cpu', 'CPU'));
+  if (l.noLoadAvg) cpu.push(`load —${l.cores ? ` (${l.cores} cores)` : ''}`);
+  else if (l.load1 != null && !stale) cpu.push(`load ${l.load1}${l.cores ? ` on ${l.cores} cores` : ''}`);
+  else cpu.push(none('load1', 'load'));
+  cpu.push(l.nodeProcs != null && !stale ? `${l.nodeProcs} node ${l.nodeProcs === 1 ? 'process' : 'processes'}` : none('nodeProcs', 'node processes'));
   const parts = [];
   if (l.hot) parts.push(`<p class="merr">CPU above 85% for ${esc(l.hotSince ? ago(l.hotSince, now).replace(/ ago$/, '') : '5 min')}${cpu.length ? ` · ${esc(cpu.join(' · '))}` : ''}</p>`);
-  else parts.push(`<p>${esc(cpu.join(' · ') || 'not measured yet')}</p>`);
+  else parts.push(`<p${stale || Object.keys(er).length ? ' class="merr"' : ''}>${esc(cpu.join(' · '))}</p>`);
   const h = l.heavy;
   if (h) {
     const runs = (h.runs || []).map((x) => `${x.owner}: ${x.what}${x.background ? ' (background)' : ''}`).join(', ');

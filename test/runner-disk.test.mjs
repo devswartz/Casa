@@ -100,7 +100,7 @@ test('Machines card: Disk row says free space, the warning state, worktrees per 
   assert.match(machineCardHtml({ ...base, disk: LOW }, { runners: [] }, {}, now), /<dt>Disk<\/dt>/);
 });
 
-const LOAD = { at: 5, cpu: 42, load1: 3.5, cores: 16, nodeProcs: 23, hot: false, hotSince: null, priority: 'belownormal',
+const LOAD = { at: Date.now(), cpu: 42, noLoadAvg: false, errors: {}, load1: 3.5, cores: 16, nodeProcs: 23, hot: false, hotSince: null, priority: 'belownormal',
   heavy: { slots: 4, used: 2, runs: [{ owner: 'Notivelo 1a2b3c4d', what: 'npm test', kind: 'test', since: 4, background: false }, { owner: 'Church 5e6f7a8b', what: 'npm run dev', kind: 'dev', since: 3, background: true }] } };
 
 test('load: the hello\'s load rides the overview while online; a disk frame updates it; offline it is gone', async () => {
@@ -144,12 +144,23 @@ test('Machines card: Load row says CPU, load, node processes and heavy runs K of
   assert.match(ok, /Heavy runs: 2 of 4 slots \(Notivelo 1a2b3c4d: npm test, Church 5e6f7a8b: npm run dev \(background\)\)/);
   assert.doesNotMatch(ok, /merr/);
   assert.doesNotMatch(ok, /priority/, 'the default priority is not worth a line');
-  const win = loadHtml({ ...base, load: { ...LOAD, load1: null, cores: 8, nodeProcs: 1, heavy: { slots: 1, used: 0, runs: [] }, priority: 'normal' } }, now);
-  assert.match(win, /CPU 42% · 8 cores · 1 node process</);
+  const win = loadHtml({ ...base, load: { ...LOAD, load1: null, noLoadAvg: true, cores: 8, nodeProcs: 1, heavy: { slots: 1, used: 0, runs: [] }, priority: 'normal' } }, now);
+  assert.match(win, /CPU 42% · load — \(8 cores\) · 1 node process</);
   assert.match(win, /Heavy runs: 0 of 1 slot</);
   assert.match(win, /Workers run at normal priority/);
   const hot = loadHtml({ ...base, load: { ...LOAD, cpu: 96, hot: true, hotSince: now - 7 * 60_000 } }, now);
   assert.match(hot, /class="mloadrow merr"/);
+  // Never a blank or 'null': measuring only while fresh, else the reason, else stale is said.
+  const first = loadHtml({ ...base, load: { ...LOAD, at: now - 2000, cpu: null, nodeProcs: null, load1: null } }, now);
+  assert.match(first, /CPU measuring…/);
+  assert.doesNotMatch(first, /null/);
+  const bad = loadHtml({ ...base, load: { ...LOAD, cpu: null, nodeProcs: null, errors: { cpu: 'os.cpus() returned nothing', nodeProcs: 'tasklist exited 1: denied' } } }, now);
+  assert.match(bad, /CPU unavailable: os\.cpus\(\) returned nothing/);
+  assert.match(bad, /node processes unavailable: tasklist exited 1: denied/);
+  assert.match(bad, /class="merr"/);
+  const old = loadHtml({ ...base, load: { ...LOAD, at: now - 10 * 60_000 } }, now);
+  assert.match(old, /CPU unavailable: no fresh reading \(runner last measured/);
+  assert.doesNotMatch(old, /CPU 42%/);
   assert.match(hot, /CPU above 85% for 7m · CPU 96%/);
   assert.equal(loadHtml({ ...base, online: false, load: LOAD }, now), '', 'offline: no stale numbers');
   assert.equal(loadHtml({ ...base }, now), '', 'an older runner: no row');

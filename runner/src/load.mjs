@@ -28,9 +28,9 @@ export function cpuPercent(a, b) {
   return total > 0 ? Math.max(0, Math.min(100, Math.round((busy / total) * 100))) : null;
 }
 
-/** How many node processes run (best effort; null when it cannot tell). */
+/** How many node processes run. Throws (with the reason) when it cannot tell. */
 export async function countNode({ platform = process.platform, exec = run } = {}) {
-  try {
+  {
     if (platform === 'linux') {
       let n = 0;
       for (const d of readdirSync('/proc')) {
@@ -44,16 +44,19 @@ export async function countNode({ platform = process.platform, exec = run } = {}
     }
     if (platform === 'win32') {
       const r = await exec('tasklist', ['/FI', 'IMAGENAME eq node.exe', '/FO', 'CSV', '/NH'], { timeout: 15_000, windowsHide: true });
-      return r.code === 0 ? r.stdout.split(/\r?\n/).filter((l) => /^"node\.exe"/i.test(l)).length : null;
+      if (r.code !== 0) throw new Error(`tasklist exited ${r.code}${r.timedOut ? ' (timed out)' : ''}: ${String(r.stderr || r.stdout || '').trim().slice(0, 120)}`);
+      return r.stdout.split(/\r?\n/).filter((l) => /^"node\.exe"/i.test(l)).length;
     }
     const r = await exec('ps', ['-axo', 'comm='], { timeout: 10_000 });
-    return r.code === 0 ? r.stdout.split('\n').filter((l) => /(^|\/)node$/.test(l.trim())).length : null;
-  } catch { return null; }
+    if (r.code !== 0) throw new Error(`ps exited ${r.code}: ${String(r.stderr || '').trim().slice(0, 120)}`);
+    return r.stdout.split('\n').filter((l) => /(^|\/)node$/.test(l.trim())).length;
+  }
 }
 
 export class LoadMonitor {
-  constructor({ cpus = osCpus, loadavg = osLoadavg, count = countNode, now = Date.now, platform = process.platform, log = () => {}, onChange = () => {} } = {}) {
-    Object.assign(this, { cpus, loadavg, count, now, platform, log, onChange });
+  constructor({ cpus = osCpus, loadavg = osLoadavg, count = countNode, now = Date.now, platform = process.platform, log = () => {}, onChange = () => {}, onSample = () => {} } = {}) {
+    Object.assign(this, { cpus, loadavg, count, now, platform, log, onChange, onSample });
+    this.errors = {};
     this.prev = null;
     this.cpu = null;
     this.at = null;
@@ -64,9 +67,16 @@ export class LoadMonitor {
   }
 
   async sample() {
-    const snap = this.cpus();
-    if (this.prev) this.cpu = cpuPercent(this.prev, snap);
-    this.prev = snap;
+    try {
+      const snap = this.cpus();
+      if (!Array.isArray(snap) || !snap.length) throw new Error('os.cpus() returned nothing');
+      if (this.prev) {
+        this.cpu = cpuPercent(this.prev, snap);
+        if (this.cpu == null) throw new Error('no CPU time elapsed between samples');
+      }
+      this.prev = snap;
+      delete this.errors.cpu;
+    } catch (e) { this.cpu = null; this.errors.cpu = e.message; }
     this.at = this.now();
     if (this.cpu != null && this.cpu > HOT_PCT) this.hotSince ??= this.at;
     else if (this.cpu != null) this.hotSince = null;
@@ -76,7 +86,12 @@ export class LoadMonitor {
       this.log(hot ? `CPU HOT: above ${HOT_PCT}% for ${Math.round((this.at - this.hotSince) / 60_000)} min` : 'CPU back to normal');
       this.onChange(this.view());
     }
-    if (this.now() - this.lastCount >= COUNT_MS) { this.lastCount = this.now(); this.nodeProcs = await this.count({ platform: this.platform }); }
+    if (this.now() - this.lastCount >= COUNT_MS) {
+      this.lastCount = this.now();
+      try { this.nodeProcs = await this.count({ platform: this.platform }); delete this.errors.nodeProcs; } catch (e) { this.nodeProcs = null; this.errors.nodeProcs = e.message; }
+    }
+    // Every sample is pushed (the runner sends it to casa), so the card never shows an old reading.
+    try { this.onSample(this.view()); } catch { /* the next sample sends it */ }
     return this.view();
   }
 
@@ -88,9 +103,19 @@ export class LoadMonitor {
 
   stop() { clearInterval(this.timer); }
 
-  /** For the hello: { at, cpu (%), load1, cores, nodeProcs, hot, hotSince }. */
+  /**
+   * For the hello and `disk` frames: { at, cpu (%), load1, cores, nodeProcs, hot, hotSince, errors }.
+   * `errors.cpu` / `errors.nodeProcs` / `errors.load1` say why a number is missing; a null number with no
+   * error is still being measured. load1 is null on Windows (no load average there): `noLoadAvg` says so.
+   */
   view() {
-    const l = this.platform === 'win32' ? null : this.loadavg()[0];
-    return { at: this.at, cpu: this.cpu, load1: Number.isFinite(l) ? Math.round(l * 100) / 100 : null, cores: this.cpus().length, nodeProcs: this.nodeProcs, hot: this.hot, hotSince: this.hot ? this.hotSince : null };
+    const errors = { ...this.errors };
+    let load1 = null;
+    if (this.platform !== 'win32') {
+      try { const l = this.loadavg()[0]; if (Number.isFinite(l)) load1 = Math.round(l * 100) / 100; else errors.load1 = 'os.loadavg() gave no number'; } catch (e) { errors.load1 = e.message; }
+    }
+    let cores = null;
+    try { cores = this.cpus().length || null; } catch { /* cpu error already recorded */ }
+    return { at: this.at, cpu: this.cpu, load1, noLoadAvg: this.platform === 'win32', cores, nodeProcs: this.nodeProcs, hot: this.hot, hotSince: this.hot ? this.hotSince : null, errors };
   }
 }
