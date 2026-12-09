@@ -30,7 +30,7 @@
  * Everything with a side effect (sessions, git, frames, the clock) is injected.
  */
 import { randomUUID } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { writeFile, rename, mkdir } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import {
@@ -125,6 +125,38 @@ export const DEFAULT_MODELS = Object.freeze({ light: 'haiku', standard: 'sonnet'
 
 /** How long message_project waits for casa to confirm before saying it is still on its way. */
 export const XP_REPLY_MS = 20_000;
+
+/**
+ * A worker the last runner process left mid-task is resumed once per restart
+ * (resumeLost), at most this many times in RESTART_RESUME_WINDOW_MS: a runner
+ * in a crash loop does not keep relaunching the same work.
+ */
+export const RESTART_RESUME_CAP = 3;
+export const RESTART_RESUME_WINDOW_MS = 24 * 3_600_000;
+
+export function restartText(at) {
+  return `[runner restart] The casa runner on this machine restarted${at ? ` (${new Date(at).toISOString()})` : ''} while you were working, which ended your session. `
+    + 'It has been resumed automatically: continue your task. Background jobs and shells you had started are gone, and a question you had '
+    + 'asked your manager was not answered (ask again if you still need it). First check the current state (git status, files, test output) '
+    + 'and do not redo steps that are already finished; then carry on and report as usual when done.';
+}
+
+/** The branch a worktree's HEAD names (read from its files, no git), or null. */
+export function worktreeBranch(dir) {
+  try {
+    const dotgit = join(dir, '.git');
+    let gitdir = dotgit;
+    if (statSync(dotgit).isFile()) {
+      const m = /^gitdir:\s*(.+)$/m.exec(readFileSync(dotgit, 'utf8'));
+      if (!m) return null;
+      gitdir = m[1].trim();
+      if (!/^([a-zA-Z]:)?[\\/]/.test(gitdir)) gitdir = join(dir, gitdir);
+    }
+    const head = readFileSync(join(gitdir, 'HEAD'), 'utf8').trim();
+    const r = /^ref:\s*refs\/heads\/(.+)$/.exec(head);
+    return r ? r[1] : null;
+  } catch { return null; }
+}
 
 /** States running right now. */
 export const ACTIVE = new Set(['working', 'asking']);
@@ -317,7 +349,12 @@ export class Team {
       // casa happened to resume it (2026-12-02, TV box). A manager an older
       // runner saved as lost is put back.
       if (!n.parent) { if (n.state === 'lost') { n.state = 'working'; n.detail = null; } }
-      else if (ACTIVE.has(n.state)) { n.state = 'lost'; n.detail = 'the runner restarted while this was running'; }
+      else if (ACTIVE.has(n.state)) {
+        n.state = 'lost'; n.detail = 'the runner restarted while this was running';
+        // resumeLost() decides, once, whether it carries on; persisted, so a
+        // process that dies before deciding leaves it to the next one.
+        n.restartLost = this.now();
+      }
       this.nodes.set(n.sid, n);
     }
   }
@@ -596,6 +633,84 @@ export class Team {
       this.setState(n, 'done', 'stopped without a report; its last message stands in', { report: n.report });
       this.tell(n, { kind: 'report', text: `stopped without a report (idle, no background jobs). Its last message: ${clipText(n.lastText ?? '(none)', 400)}` });
     }
+  }
+
+  // ------------------------------------------------- after a restart ---
+  /**
+   * Workers the last runner process left mid-task (load() marked them lost):
+   * each is resumed once, in its own session and worktree, with a message
+   * saying the runner restarted, or, where that is not safe, left lost with
+   * the reason. Either way its direct parent hears it in a "[team]" update.
+   *
+   * @param {object} [o]
+   * @param {(n) => Promise<string|null>} [o.check]   the runner's say: a reason not to resume (preflight fault, account at its limit), or null
+   * @returns {Promise<Array<{sid:string, resumed:boolean, why?:string}>>}
+   */
+  async resumeLost({ check = async () => null } = {}) {
+    const out = [];
+    // Parents first: a sub-manager carrying on is there to hear about its own workers.
+    const lost = [...this.nodes.values()].filter((n) => n.parent && n.restartLost && n.state === 'lost').sort((a, b) => (a.depth ?? 0) - (b.depth ?? 0));
+    for (const n of lost) {
+      const at = n.restartLost;
+      delete n.restartLost;            // decided once per restart, whatever the outcome
+      let why = this.restartBlock(n);
+      if (!why) { try { why = await check(n); } catch (e) { why = e?.message ?? String(e); } }
+      if (!why) {
+        const now = this.now();
+        n.restartResumes = [...(n.restartResumes ?? []).filter((t) => now - t < RESTART_RESUME_WINDOW_MS), now];
+        this.setState(n, 'working', null);
+        this.armBudget(n);
+        const text = restartText(at);
+        try {
+          this.o.emit(n.sid, { k: 'user', text, by: 'restart' });
+          this.o.launch(n, [{ type: 'text', text }], { resume: true });
+        } catch (e) { why = `the resume failed: ${e?.message ?? e}`; this.log(`resume of ${n.sid.slice(0, 8)} failed: ${e?.stack ?? e}`); }
+        if (!why) {
+          this.log(`worker ${n.sid.slice(0, 8)} resumed after the runner restart`);
+          this.tell(n, { kind: 'restart', text: 'the runner restarted while it was working; resumed automatically in its own session and worktree, told to continue its task' });
+          out.push({ sid: n.sid, resumed: true });
+          continue;
+        }
+        clearTimeout(this.timers.get(n.sid));
+      }
+      this.setState(n, 'lost', `the runner restarted while this was running; not resumed: ${why}`);
+      this.log(`worker ${n.sid.slice(0, 8)} NOT resumed after the runner restart: ${why}`);
+      const keep = n.branch ? ` Its branch ${n.branch}${n.worktree ? ` and worktree ${n.worktree}` : ''} are kept.` : '';
+      this.tell(n, { kind: 'restart', text: `LOST: the runner restarted while it was working and it was NOT resumed: ${why}.${keep}` });
+      out.push({ sid: n.sid, resumed: false, why });
+    }
+    if (!lost.length) return out;
+    this.save();
+    return out;
+  }
+
+  /** Why a lost worker must not be resumed by itself, or null. */
+  restartBlock(n) {
+    const p = this.get(n.parent);
+    if (!p) return 'its manager is no longer known here';
+    if (p.retired || ['stopped', 'rotated', 'done', 'failed', 'merged'].includes(p.state)) return `its manager is ${p.retired ? 'archived' : p.state}`;
+    if (!n.cwd || !existsSync(n.cwd)) return `its working directory ${n.cwd ?? '(none)'} is missing`;
+    if (n.branch) {
+      const top = n.worktree ?? n.checkout ?? n.cwd;
+      const b = worktreeBranch(top);
+      if (b !== n.branch) return `its worktree ${top} is ${b ? `on ${b}` : 'not on a branch'}, not its branch ${n.branch}`;
+    }
+    const now = this.now();
+    if (n.budget?.minutes && n.started && now - n.started >= n.budget.minutes * 60_000) return `its time budget (${n.budget.minutes} min) is used up`;
+    if (n.budget?.units && (n.usage?.units ?? 0) > n.budget.units) return 'its usage budget is used up';
+    const recent = (n.restartResumes ?? []).filter((t) => now - t < RESTART_RESUME_WINDOW_MS);
+    if (recent.length >= RESTART_RESUME_CAP) return `already resumed ${recent.length} times after runner restarts in 24 h (a crash loop?)`;
+    return null;
+  }
+
+  /** The rest of a worker's time budget, from its start (a new process has no timer for it). */
+  armBudget(n) {
+    if (!n.budget?.minutes) return;
+    clearTimeout(this.timers.get(n.sid));
+    const left = Math.max(0, (n.started ?? this.now()) + n.budget.minutes * 60_000 - this.now());
+    const t = setTimeout(() => { if (ACTIVE.has(n.state)) this.stopNode(n, { why: `over its time budget (${n.budget.minutes} min)`, by: 'budget' }); }, left);
+    t.unref?.();
+    this.timers.set(n.sid, t);
   }
 
   // ------------------------------------------------------ notifications ---

@@ -67,14 +67,27 @@ $script:lines = 0
 # The runner appends fatal errors (uncaught exception, unhandled rejection) straight to this file (src/crash.mjs).
 $env:CASA_RUNNER_LOG = $Log
 
+# The runner's last stderr lines, kept for the "exited N" record (see the main loop).
+$script:errTail = New-Object System.Collections.Generic.Queue[string]
+$ErrTailLines = 40
+
 # A native command's stderr arrives as ErrorRecords under 2>&1: log their text, skip blank lines.
-function Write-Out($item, [string]$prefix = '') {
-  $t = if ($item -is [System.Management.Automation.ErrorRecord]) { $item.Exception.Message } else { "$item" }
-  if ($t -and $t.Trim()) { Write-Log ($prefix + $t) }
+function Write-Out($item, [string]$prefix = '', [switch]$Tail) {
+  $isErr = $item -is [System.Management.Automation.ErrorRecord]
+  $t = if ($isErr) { $item.Exception.Message } else { "$item" }
+  if ($t -and $t.Trim()) {
+    Write-Log ($prefix + $t)
+    if ($Tail -and $isErr) { $script:errTail.Enqueue($t); while ($script:errTail.Count -gt $ErrTailLines) { [void]$script:errTail.Dequeue() } }
+  }
 }
 
+# The heartbeat runspace and node (src/crash.mjs) append to the same file: a
+# write that meets one of them is retried, not silently dropped.
 function Write-Log([string]$text) {
-  try { Add-Content -LiteralPath $Log -Value ('{0} {1}' -f (Get-Date -Format 'yyyy-MM-ddTHH:mm:ss.fffzzz'), $text) -Encoding UTF8 } catch { }
+  $line = '{0} {1}' -f (Get-Date -Format 'yyyy-MM-ddTHH:mm:ss.fffzzz'), $text
+  for ($try = 1; $try -le 5; $try++) {
+    try { Add-Content -LiteralPath $Log -Value $line -Encoding UTF8 -ErrorAction Stop; break } catch { Start-Sleep -Milliseconds (20 * $try) }
+  }
   $script:lines++
   if ($script:lines % 200 -eq 0) { Invoke-Rotate }
 }
@@ -132,6 +145,30 @@ function Install-DepsIfStale {
   }
 }
 
+# After a non-zero exit: the runner's last stderr lines, and whether node
+# itself logged the exit. src/crash.mjs writes "[runner] process exit: code N"
+# for EVERY in-process exit (process.exit, a fatal JS error); without it the
+# process was ended from outside: TerminateProcess (taskkill /F, or a Node/
+# libuv process.kill(), both of which leave exit code 1; Stop-Process leaves
+# -1), endpoint security, or a crash in native code.
+function Write-ExitRecord([int]$code) {
+  if ($script:errTail.Count) {
+    Write-Log ("supervisor: the runner's last {0} stderr line(s) before it exited {1}:" -f $script:errTail.Count, $code)
+    foreach ($l in $script:errTail) { Write-Log ("supervisor:   | {0}" -f $l) }
+  } else { Write-Log ("supervisor: the runner wrote nothing to stderr before it exited {0}" -f $code) }
+  $own = $false
+  try {
+    $tail = @(Get-Content -LiteralPath $Log -Tail 500 -ErrorAction Stop)
+    for ($i = $tail.Count - 1; $i -ge 0; $i--) {
+      if ($tail[$i] -match 'supervisor: starting the runner') { break }
+      if ($tail[$i] -match '\[runner\] process exit: code') { $own = $true; break }
+    }
+  } catch { }
+  if (-not $own) {
+    Write-Log ("supervisor: the runner did NOT log its own exit: it was ended from outside the process (TerminateProcess: taskkill /F or a Node process.kill() exit 1; endpoint security; or a native crash), not by a JavaScript error")
+  }
+}
+
 Write-Log ("supervisor: up (pid {0}); runner {1}; config {2}; node {3}" -f $PID, $RunnerDir, $Config, $Node)
 Write-Log ("supervisor: previous supervisor's last heartbeat: {0}" -f $(if ($prevBeat) { $prevBeat } else { 'none recorded' }))
 try {
@@ -173,7 +210,9 @@ try {
       }
       if ((Get-Date) -ge $next) {
         $now = Get-Date -Format 'yyyy-MM-ddTHH:mm:ss.fffzzz'
-        try { Add-Content -LiteralPath $Log -Value ('{0} supervisor: heartbeat (pid {1})' -f $now, $SupPid) -Encoding UTF8 } catch { }
+        for ($try = 1; $try -le 5; $try++) {
+          try { Add-Content -LiteralPath $Log -Value ('{0} supervisor: heartbeat (pid {1})' -f $now, $SupPid) -Encoding UTF8 -ErrorAction Stop; break } catch { Start-Sleep -Milliseconds (20 * $try) }
+        }
         try { Set-Content -LiteralPath $Stamp -Value $now -Encoding UTF8 } catch { }
         $next = (Get-Date).AddSeconds($Sec)
       }
@@ -191,7 +230,8 @@ while ($true) {
   Write-Log 'supervisor: starting the runner'
   Push-Location -LiteralPath $RunnerDir
   try {
-    & $Node $Entry --config $Config 2>&1 | ForEach-Object { Write-Out $_ }
+    $script:errTail.Clear()
+    & $Node $Entry --config $Config 2>&1 | ForEach-Object { Write-Out $_ -Tail }
     $code = $LASTEXITCODE
   } catch {
     Write-Log ("supervisor: could not start node: {0}" -f $_)
@@ -205,6 +245,7 @@ while ($true) {
     if ($ran -lt 60) { $quick++ } else { $quick = 0 }
     $delay = [int][Math]::Min(300, 5 * [Math]::Pow(2, [Math]::Max(0, $quick - 1)))
     Write-Log ("supervisor: the runner exited {0} after {1}s; starting it again in {2}s" -f $code, $ran, $delay)
+    if ($code -ne 0) { Write-ExitRecord $code }
   }
   Start-Sleep -Seconds $delay
 }

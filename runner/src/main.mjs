@@ -11,22 +11,19 @@
  * supervisor runner/windows/casa-runner.ps1 under a logon task does. Both
  * start it again after it exits 42 following a self-update (src/update.mjs).
  */
+// First: every way this process ends leaves a line in runner.log (src/crash.mjs).
+import './early.mjs';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { forbiddenInParent, parseTokenFile } from './safety.mjs';
 import { loadConfig, readSecret } from './config.mjs';
 import { Link, authHeader } from './link.mjs';
 import { httpBase } from './library-save.mjs';
-import { Runner } from './runner.mjs';
+import { Runner, RESTART_RESUME_DELAY_MS } from './runner.mjs';
 import { Scanner, ScanPublisher } from './scanner.mjs';
 import { Updater, makeRun, updateEnv } from './update.mjs';
 import { gitEnv } from './runner.mjs';
 import { keepAwakeFor } from './awake.mjs';
-import { installCrashHandlers } from './crash.mjs';
-
-// An uncaught exception or unhandled rejection is logged with its stack (to
-// stderr and to CASA_RUNNER_LOG), then the process exits 1 for the supervisor.
-installCrashHandlers();
 
 // LOCK 1. Before anything else is even loaded: an Anthropic credential in
 // this process's own environment is a misconfiguration we refuse to run with,
@@ -92,7 +89,7 @@ try {
 // proxy/CA settings (a corporate network), nothing else.
 const updater = new Updater({ run: makeRun({ env: updateEnv(gitEnv(process.env), process.env) }), configPath });
 const code = await updater.version();
-console.log(`[runner] code ${code.commit ? `${code.short} on ${code.branch}${code.dirty ? ' (MODIFIED)' : ''}` : `unknown: ${code.error}`}`);
+console.log(`[runner] pid ${process.pid}, node ${process.version}; code ${code.commit ? `${code.short} on ${code.branch}${code.dirty ? ' (MODIFIED)' : ''}` : `unknown: ${code.error}`}`);
 // Installs an earlier process left behind (src/deps.mjs): deleted once nothing
 // runs from them; one still held (a claude.exe) stays and is tried next start.
 updater.deps.gc().then((g) => {
@@ -138,6 +135,10 @@ runner.deliverHeld();
 // Sessions waiting for a usage limit to reset, including any the last process scheduled.
 runner.resumer.start();
 runner.startAccountTimer();
+// Workers the last process left mid-task: resumed once each (or left lost,
+// with the reason) and their managers told. A little later, so the link is
+// up and a claude.exe the old process left behind has exited.
+setTimeout(() => runner.resumeLostWorkers().catch((e) => console.error(`[runner] resuming lost workers failed: ${e?.stack ?? e}`)), RESTART_RESUME_DELAY_MS);
 runner.resumer.tick().catch(() => {});
 
 // After a self-update the code is EXIT_UPDATED (42): systemd's Restart=always
