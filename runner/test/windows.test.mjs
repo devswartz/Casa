@@ -99,3 +99,13 @@ test('windows: repair-node-modules.ps1 runs deps.mjs repair from the runner dir,
   assert.ok(!/Stop-Process/.test(rep), 'it never stops a session');
   assert.match(rep, /exit \$code/);
 });
+
+test('windows: a non-zero exit is recorded with the stderr tail and whether node logged its own exit', () => {
+  // Work PC 2026-12-08: "exited 1 after 5612s" with nothing before it.
+  assert.match(sup, /& \$Node \$Entry --config \$Config 2>&1 \| ForEach-Object \{ Write-Out \$_ -Tail \}/);
+  assert.match(sup, /if \(\$code -ne 0\) \{ Write-ExitRecord \$code \}/);
+  assert.match(sup, /'\\\[runner\\\] process exit: code'/, 'matches the line src/crash.mjs writes');
+  assert.match(sup, /did NOT log its own exit/);
+  // A write that meets another writer is retried, not dropped (main loop and heartbeat).
+  assert.equal(sup.match(/-ErrorAction Stop; break \} catch \{ Start-Sleep -Milliseconds/g)?.length, 2);
+});
