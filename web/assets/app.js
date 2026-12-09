@@ -23,7 +23,7 @@ import { createBooksPlayer } from './books-player.js?v=64';
 import { SECTION_KEY, pickSection, sectionOf, switcherHtml } from './media-view.js?v=64';
 import { createMapTab, standDownIfRevoked } from './map-view.js?v=64';
 import {
-  ago, askHtml, attachVerdict, composerHtml, composerModel, isHeic, MAX_IMAGES, extComposer, extHeadHtml, extViewState, latestTodos, listHtml, logHtml, machineName, md, mergeSessions, wakeButtonHtml, wakeResultHtml,
+  ago, askHtml, attachVerdict, composerHtml, composerModel, isHeic, MAX_IMAGES, extComposer, extHeadHtml, extViewState, agentOpen, latestTodos, listHtml, logHtml, machineName, md, mergeSessions, wakeButtonHtml, wakeResultHtml,
   browseRowsHtml, newHtml, newProjectHtml, sessionHeadHtml, todoHtml,
 } from './claude-view.js?v=64';
 import { archiveConfirm, archivedHtml, deleteConfirm, handoffDocHtml, handoffSheetHtml, handoffTarget, movedHtml } from './handoff-view.js?v=64';
@@ -2588,6 +2588,8 @@ function claudeWire(el) {
   el.onclick = async (ev) => {
     const t = ev.target;
     if (t.closest('[data-back]')) { goBack(CLNAV); return; }
+    const ag = t.closest('[data-agent]');
+    if (ag) { const k = ag.dataset.agent; if (!agentOpen.delete(k)) agentOpen.add(k); claudePaintLog(); $('cl-log')?.querySelector(`[data-agent="${k}"]`)?.focus({ preventScroll: true }); return; }
     if (t.closest('[data-earlier]')) { claudeLoadEarlier(t.closest('[data-earlier]')); return; }
     if (t.closest('.cn')) return; // a Needs-you card: needs-view.js owns its clicks (claudeWireNeeds)
     const wa = t.closest('[data-wacct]');
