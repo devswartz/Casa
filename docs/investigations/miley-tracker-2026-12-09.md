@@ -106,3 +106,62 @@ Tested on 2026-12-09:
   it also moves on the 30-min refresh, but casa never sees those moves.
 - Keep the watchdog after 2.1.1. It is cheap (one REST probe every 2 h) and only
   reloads when HA and the Tractive cloud disagree.
+
+## Follow-up: the drive home on 2026-12-08 evening (investigated 2026-12-09)
+
+Devon said Miley's track had no points for the drive back from Wolffs.
+**Tractive did not report anything during the drive. casa dropped nothing.**
+
+All times are UTC. CST is UTC−6.
+
+| UTC | Source | What |
+|---|---|---|
+| 02:01 to 03:31:31 | HA `device_tracker.tracker_myxphexp` | A fix at Wolffs about every 10 min (accuracy 1–6 m). Power saving off, live tracking **off**. |
+| 03:33:14 to 03:40:44 | casa `casa:ios` (Devon's iPhone) | The drive, one fix every ~11 s, 44 points, 13–19 m/s. |
+| 03:40:50 | HA | Battery 83→82. This write re-stamps the old Wolffs position (accuracy 5). |
+| 03:40:51 | HA | The next real collar fix: **already at Home**, 5.2 km away, accuracy 1 m. |
+| 03:41:13–15 | HA | Power saving back on (Home zone). The live-tracking switch goes `unavailable`. |
+| 03:41 onwards | HA | Home at accuracy 30. Only the 30-min refreshes after that. |
+
+- HA's own history has no state between 03:31:31 and 03:40:50. Every distinct
+  HA position in that window is in casa's `location_points` (28 Miley rows from
+  2026-12-08 13:00 to 2026-12-09 12:07 UTC). So casa's de-dup and throttle
+  removed nothing. The aiotractive 2.1.1 push channel was alive the whole time:
+  events came every ~10 min.
+- The whole 7.5-minute drive fit between two of the collar's ~10-minute
+  reports. In normal mode (live tracking off) the collar only reports that
+  often, so no fix was taken or pushed while it was moving.
+- Small artefact: casa stamps a Tractive row with HA's `last_updated`. So the
+  03:40:50 battery write is stored as "at Wolffs at 21:40:50 CST", one second
+  before the Home fix. This makes a 1-second jump on the trail. It does no harm,
+  and HA gives no separate fix time to stamp it with.
+
+**To get a drive on the collar track**, one of these is needed. All are outside
+casa's code:
+1. Live tracking on while she travels (`switch.tracker_myxphexp_live_tracking`).
+   For example, an HA automation could turn it on when she leaves Home or
+   Wolffs and off when she arrives. It costs collar battery. It also comes back
+   `unavailable` inside the power-saving zone.
+2. Backfill from Tractive's position history (aiotractive
+   `tracker.positions(from, to)`), if the cloud has fixes between the reports.
+   This has not been checked: it needs the Tractive credentials (Devon's).
+3. Draw her drive from the phone she rode with. That is a product decision.
+
+## Follow-up: "2 locations from Devon's phone couldn't be used"
+
+- The bar is the in-memory `refused` count on `/api/v1/people`. It covers
+  24 h and is reset when casa restarts (the casa container restarted
+  2026-12-09 03:43:16 UTC). On 2026-12-09 at about 12:05 UTC it showed
+  `devon: 2 × bad_accuracy`, last at 03:48:09 UTC.
+- Cause: at 03:48:09 the iPhone posted two points (`req-3e`, `req-3f`) from an
+  iOS cell-tower fix at **±14,472 m** (43.42807, −88.20106). Its matching
+  `collector_events` row is `burst_refused/already_running`, accuracy 14472.
+  The server refuses a fix with accuracy over `CASA_INGEST_MAX_ACCURACY_M`
+  (10 km), and counted it as a *fault*.
+- Nothing was lost. The phone's GPS fixes before and after were stored:
+  519 `casa:ios` points for Devon in the 24 h. So the iPhone **is** posting
+  now. The earlier "TestFlight not posting" problem no longer shows.
+- Fix (branch `casa/59a5b665-…`): an accuracy over the cap is now refused as
+  `coarse_fix`, and that reason is in `INGEST_ROUTINE`. A coarse cell fix is
+  still not stored, but it no longer lights the amber bar. A negative accuracy
+  is still `bad_accuracy` and still a fault.

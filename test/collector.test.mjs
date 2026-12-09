@@ -836,10 +836,12 @@ test('an implausible fix is refused AND counted, and the count reaches the map',
   assert.equal(r.statusCode, 200);
   const body = r.json();
   assert.deepEqual(body.results.map((x) => x.reason ?? 'stored'), [
-    'null_island', 'bad_accuracy', 'bad_accuracy', 'implausible_speed', 'stored',
+    'null_island', 'coarse_fix', 'bad_accuracy', 'implausible_speed', 'stored',
   ]);
   assert.equal(body.stored, 1, 'one bad reading must not fail a batch');
-  assert.equal(body.refused, 4);
+  /* The 40 km circle is refused but routine: it is not counted as a fault,
+     so the map's "couldn't be used" bar does not fire on an iOS cell fix. */
+  assert.equal(body.refused, 3);
   assert.equal(pointCount(h.db, 'person_one'), before + 1,
     'a refused fix reached the store');
 
@@ -850,12 +852,12 @@ test('an implausible fix is refused AND counted, and the count reaches the map',
    */
   const people = await h.app.inject({ method: 'GET', url: '/api/v1/people' });
   const refused = people.json().refused;
-  assert.equal(refused.total, 4);
+  assert.equal(refused.total, 3);
   assert.equal(refused.people.length, 1);
   assert.equal(refused.people[0].key, 'person_one');
-  assert.equal(refused.people[0].count, 4);
+  assert.equal(refused.people[0].count, 3);
   assert.deepEqual(refused.people[0].reasons,
-    { null_island: 1, bad_accuracy: 2, implausible_speed: 1 });
+    { null_island: 1, bad_accuracy: 1, implausible_speed: 1 });
   assert.ok(refused.people[0].last_ms >= now - MIN);
   assert.ok(refused.since_ms < now);
 
@@ -888,6 +890,10 @@ test('a plausible drive is not refused, and jitter is not a teleport', () => {
   // With no predecessor, only the fix's own shape can be judged.
   assert.equal(implausibleFix(null, { ts: now, lat: 64.1466, lon: -21.9426 }), null);
   assert.equal(implausibleFix(null, { ts: now, lat: 0, lon: 0 }), 'null_island');
+  // The 2026-12-09 refusal: an iOS cell fix, ±14472 m. Coarse, not wrong.
+  assert.equal(implausibleFix(null, { ts: now, lat: HOME.lat, lon: HOME.lon, accuracy: 14472 }), 'coarse_fix');
+  assert.equal(implausibleFix(null, { ts: now, lat: HOME.lat, lon: HOME.lon, accuracy: -1 }), 'bad_accuracy');
+  assert.equal(implausibleFix(null, { ts: now, lat: HOME.lat, lon: HOME.lon, accuracy: 9_999 }), null);
   assert.equal(implausibleFix(null, { ts: now, lat: HOME.lat, lon: HOME.lon, accuracy: null }), null);
   assert.equal(implausibleFix(null, { ts: now, lat: HOME.lat, lon: HOME.lon, accuracy: 240 }), null);
 });
@@ -899,7 +905,9 @@ test('routine refusals are never counted as faults', () => {
   // meaning anything.
   // …plus 'paused': the person chose not to share, and their phone keeps
   // sending by design (pause sharing, 2026-12-03).
-  assert.deepEqual([...INGEST_ROUTINE].sort(), ['duplicate', 'paused', 'throttled']);
+  // …plus 'coarse_fix': an iOS cell-tower fix (±14 km) is vague, not wrong
+  // (2026-12-09: it put "couldn't be used" on the map for a full day).
+  assert.deepEqual([...INGEST_ROUTINE].sort(), ['coarse_fix', 'duplicate', 'paused', 'throttled']);
   for (const reason of INGEST_ROUTINE) {
     assert.equal(isIngestFault(reason), false);
     r.note('person_one', reason);

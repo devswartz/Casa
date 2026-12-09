@@ -1116,9 +1116,13 @@ export class LocateLimiter {
  *  · `null_island` — 0,0. `fixOf()` already refuses it on the HA path,
  *    because `{latitude: null, longitude: 5}` once arrived as a point in the
  *    Gulf of Guinea and anchored a trail and a distance-from-home.
- *  · `bad_accuracy` — negative, or a radius so large the fix names a county.
- *    Distinct from `locationPlaceAccuracyMax`, which keeps a coarse fix and
- *    only forbids it to change which place somebody is at.
+ *  · `bad_accuracy` — a negative radius, which is not a measurement at all.
+ *  · `coarse_fix` — a radius so large the fix names a county. Refused like
+ *    the others, but ROUTINE (see `INGEST_ROUTINE`): iOS hands out a
+ *    cell-tower fix of ±14 km when it wakes the app with no GPS, and that is
+ *    an honest answer, not a wrong one. Distinct from
+ *    `locationPlaceAccuracyMax`, which keeps a coarse fix and only forbids it
+ *    to change which place somebody is at.
  *  · `implausible_speed` — further from the previous fix than anything can
  *    travel in the time between them. This is the one that catches a cached
  *    fix from last week stamped `now`, or a transposed coordinate.
@@ -1139,8 +1143,10 @@ export function implausibleFix(
 ): string | null {
   if (next.lat === 0 && next.lon === 0) return 'null_island';
   const acc = next.accuracy;
-  if (acc !== undefined && acc !== null && Number.isFinite(acc)
-    && (acc < 0 || acc > maxAccuracyM)) return 'bad_accuracy';
+  if (acc !== undefined && acc !== null && Number.isFinite(acc)) {
+    if (acc < 0) return 'bad_accuracy';
+    if (acc > maxAccuracyM) return 'coarse_fix';
+  }
   if (!prev) return null;
   const dt = next.ts - prev.ts;
   if (dt <= 0) return null;
@@ -1164,7 +1170,13 @@ export const INGEST_ROUTINE: ReadonlySet<string> = new Set(['throttled', 'duplic
   /* The person paused sharing. Their phone keeps sending (no native change)
      and every one of those is refused on purpose — counting them would put
      an amber "couldn't be used" bar on the map for the whole pause. */
-  'paused']);
+  'paused',
+  /* A cell-tower fix (±14 km) from an iOS wake without GPS. It is refused —
+     it is not a position worth a trail point — but it is the phone telling
+     the truth about a vague fix, not a reading that is WRONG. Counting it put
+     "2 locations from Devon's phone couldn't be used" on the map for a day
+     on 2026-12-09 while every point of his drive home had been stored. */
+  'coarse_fix']);
 
 /** True when this refusal means a reading was WRONG, not merely redundant. */
 export const isIngestFault = (reason: string | undefined | null): boolean =>
