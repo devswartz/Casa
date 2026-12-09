@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Leaflet baseline (map-next perf)</title>
+<link rel="stylesheet" href="/assets/vendor/leaflet.css">
+<style>html,body{margin:0;height:100%}#map{position:fixed;inset:0;background:#e8e6e1}</style>
+</head><body><div id="map"></div>
+<script src="/assets/vendor/leaflet.js"></script>
+<script type="module">
+// The live Map tab's base exactly as map-view.js builds it (same options and
+// attachBase from web/assets/map-tiles.js), with the same demo overlays as
+// /map-next?demo=1, so the two engines are measured on equal terms.
+import { attachBase } from '/assets/map-tiles.js';
+import { demoData } from '/assets/map-next.js';
+const q = new URLSearchParams(location.search);
+const sat = q.get('sat') === '1';
+const map = L.map('map', { attributionControl: false, zoomControl: false, minZoom: 3, maxZoom: 19, zoomSnap: 0.5 })
+  .setView([43.0389, -87.9065], 13);
+attachBase(L, map, sat ? '/api/v1/tiles/sat/{z}/{x}/{y}.jpg' : '/api/v1/tiles/{z}/{x}/{y}.png', `people-tile ${sat ? 'sat' : 'map'}`, '');
+const d = demoData();
+L.polyline(d.track.map((p) => [p.lat, p.lon]), { color: '#2f6fde', weight: 4 }).addTo(map);
+for (const p of d.places) L.circle([p.lat, p.lon], { radius: p.radius_m, color: '#2f6fde', weight: 1.5, fillOpacity: 0.12 }).addTo(map);
+for (const p of d.people) L.marker([p.lat, p.lon], { icon: L.divIcon({ className: 'pin', html: '<div style="width:40px;height:40px;border-radius:50%;background:#2a6;border:3px solid #fff"></div>', iconSize: [40, 40] }) }).addTo(map);
+globalThis.__leaflet = map;
+</script></body></html>
