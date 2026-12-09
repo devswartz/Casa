@@ -94,11 +94,10 @@ Tested on 2026-12-09:
     was already missing before the update), the Alexa "communications settings"
     warnings, and frigate's deprecated-constant warning.
 
-## Still to do
+## Verified and remaining notes
 
-- Debug logging for `aiotractive` was turned on again after the restart, to
-  confirm push works on 2.1.1. It is runtime-only and is lost on the next HA
-  restart. Turn it off with `logger.set_level {"aiotractive":"warning"}`.
+- On 2.1.1, push `tracker_status` events arrived at 02:31 UTC, confirmed with
+  temporary debug logging. Debug logging was turned back off (`warning`) afterwards.
 - casa: nothing to change. `People.reportMs()` reads `last_reported` from
   `state_changed` events, which a same-value write does not send. So in practice
   it is the time of the last *changed* value, and the 12 h `silent` rule still
