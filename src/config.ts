@@ -346,6 +346,8 @@ export const env = {
   tractiveEmail: process.env.CASA_TRACTIVE_EMAIL || '',
   tractivePassword: process.env.CASA_TRACTIVE_PASSWORD || '',
   tractiveTracker: process.env.CASA_TRACTIVE_TRACKER || '',
+  /** Poll gap (minutes) while Miley is out / not power saving, and while home / power saving. */
+  tractiveHistoryActiveMin: num(process.env.CASA_TRACTIVE_HISTORY_ACTIVE_MIN, 2),
   tractiveHistoryMin: num(process.env.CASA_TRACTIVE_HISTORY_MIN, 10),
   placeAlerts: (process.env.CASA_PLACE_ALERTS ?? '') === '' ? 'live' as const
     : (['live', 'dry-run', 'off'] as const).find((m) => m === process.env.CASA_PLACE_ALERTS) ?? 'off',

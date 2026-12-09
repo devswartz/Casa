@@ -49,8 +49,18 @@ export interface TractiveCfg {
   tracker: string;
   /** casa's key for the pet whose collar this is. */
   pet: string;
-  intervalMs: number;
+  /** Poll gap while the collar is out (not power saving). Default 2 min. */
+  activeMs?: number;
+  /** Poll gap while it is home / power saving. Default 10 min. */
+  idleMs?: number;
+  /** @deprecated old single interval; used as idleMs when idleMs is unset. */
+  intervalMs?: number;
 }
+
+/** Backoff after a 429 / 5xx: 10, 20, 40, then capped at 60 min. */
+export const BACKOFF_BASE_MS = 10 * MIN;
+export const BACKOFF_CAP_MS = 60 * MIN;
+export const MIN_INTERVAL_MS = MIN;
 
 /** One fix as the positions endpoint returns it. */
 interface RawFix {
@@ -71,6 +81,7 @@ export interface TractiveDeps {
   people: {
     ingest(p: { person: string; ts_ms: number; lat: number; lon: number; accuracy?: number | null; speed?: number | null; course?: number | null; source: string }): { stored: boolean; reason?: string };
     presence(person: string, source?: string): { fix_ts: number } | null;
+    live?(): Array<{ key: string; power_saving?: boolean }>;
   };
   log: (m: string) => void;
   fetch?: Fetch;
@@ -132,6 +143,18 @@ export interface TractiveStatus {
   last_fetched: number;
   last_stored: number;
   stored_total: number;
+  /** Which interval is in force: `active` (out, 2 min) or `idle` (home / power saving, 10 min). */
+  mode: 'active' | 'idle';
+  /** Consecutive 429/5xx answers; 0 when healthy. While > 0 the gap is the backoff, not the interval. */
+  backoff: number;
+  /** Gap until the next poll, ms, and the wall-clock time it is due (null when not scheduled). */
+  next_poll_ms: number | null;
+  next_poll_at: number | null;
+}
+
+/** A thrown Tractive failure that says whether the cloud asked us to slow down. */
+class TractiveHttpError extends Error {
+  constructor(msg: string, readonly status: number) { super(msg); }
 }
 
 export class TractiveHistory {
@@ -139,6 +162,7 @@ export class TractiveHistory {
   private readonly now: () => number;
   private token: { value: string; user: string; expires_ms: number } | null = null;
   private timer: NodeJS.Timeout | null = null;
+  private stopped = true;
   private running = false;
   private st: TractiveStatus;
 
@@ -149,6 +173,7 @@ export class TractiveHistory {
       configured: this.configured(), tracker: deps.cfg.tracker || null,
       last_ok_ms: null, last_error: null, last_error_ms: null,
       last_fetched: 0, last_stored: 0, stored_total: 0,
+      mode: 'idle', backoff: 0, next_poll_ms: null, next_poll_at: null,
     };
   }
 
@@ -159,19 +184,47 @@ export class TractiveHistory {
 
   status(): TractiveStatus { return { ...this.st }; }
 
+  /**
+   * Out (not power saving, or no reading to say otherwise is NOT assumed):
+   * poll fast. Home / power saving, or the pet is unknown to People: slow.
+   * Unknown never speeds the poll up, so bad data cannot burn rate limit.
+   */
+  mode(): 'active' | 'idle' {
+    try {
+      const row = this.deps.people.live?.().find((r) => r.key === this.deps.cfg.pet);
+      return row && row.power_saving !== true ? 'active' : 'idle';
+    } catch { return 'idle'; }
+  }
+
+  /** Gap to the next poll: the backoff if the cloud pushed back, else the interval for the current mode. */
+  nextDelayMs(): number {
+    const c = this.deps.cfg;
+    if (this.st.backoff > 0) return Math.min(BACKOFF_CAP_MS, BACKOFF_BASE_MS * 2 ** (this.st.backoff - 1));
+    const idle = Math.max(MIN_INTERVAL_MS, c.idleMs ?? c.intervalMs ?? 10 * MIN);
+    const active = Math.max(MIN_INTERVAL_MS, c.activeMs ?? 2 * MIN);
+    return this.mode() === 'active' ? Math.min(active, idle) : idle;
+  }
+
+  private schedule(delay: number): void {
+    if (this.stopped) return;
+    if (this.timer) clearTimeout(this.timer);
+    this.st = { ...this.st, mode: this.mode(), next_poll_ms: delay, next_poll_at: this.now() + delay };
+    this.timer = setTimeout(() => { void this.poll(); }, delay);
+    this.timer.unref();
+  }
+
   start(): void {
     if (!this.configured()) {
       this.deps.log('tractive-history: not configured (CASA_TRACTIVE_EMAIL / _PASSWORD / tracker); the collar track is HA-only');
       return;
     }
-    const run = () => { void this.poll(); };
-    setTimeout(run, 30_000).unref();
-    this.timer = setInterval(run, Math.max(MIN, this.deps.cfg.intervalMs));
-    this.timer.unref();
+    this.stopped = false;
+    this.schedule(30_000);
   }
 
   stop(): void {
-    if (this.timer) clearInterval(this.timer);
+    this.stopped = true;
+    if (this.timer) clearTimeout(this.timer);
     this.timer = null;
   }
 
@@ -183,7 +236,7 @@ export class TractiveHistory {
       if (!r.ok) {
         if (r.status === 401 || r.status === 403) this.token = null;
         /* Only the status: a Tractive error body could echo the login. */
-        throw new Error(`Tractive answered ${r.status} for ${path.split('?')[0]!.replace(/\/[A-Z0-9]{6,}\//, '/<tracker>/')}`);
+        throw new TractiveHttpError(`Tractive answered ${r.status} for ${path.split('?')[0]!.replace(/\/[A-Z0-9]{6,}\//, '/<tracker>/')}`, r.status);
       }
       return await r.json();
     } catch (e) {
@@ -240,15 +293,17 @@ export class TractiveHistory {
       }
       this.st = {
         ...this.st, last_ok_ms: now, last_fetched: fixes.length, last_stored: stored,
-        stored_total: this.st.stored_total + stored,
+        stored_total: this.st.stored_total + stored, backoff: 0,
       };
       if (stored) this.deps.log(`tractive-history: ${stored} new fix(es) of ${fixes.length} for ${c.pet}`);
     } catch (e) {
       const msg = (e as Error).message || String(e);
-      this.st = { ...this.st, last_error: msg, last_error_ms: this.now() };
+      const slow = e instanceof TractiveHttpError && (e.status === 429 || e.status >= 500);
+      this.st = { ...this.st, last_error: msg, last_error_ms: this.now(), backoff: slow ? this.st.backoff + 1 : this.st.backoff };
       this.deps.log(`tractive-history: poll failed: ${msg}`);
     } finally {
       this.running = false;
+      if (!this.stopped) this.schedule(this.nextDelayMs());
     }
     return this.status();
   }

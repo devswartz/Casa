@@ -255,7 +255,8 @@ const tractiveHistory = new TractiveHistory({
     tracker: env.tractiveTracker
       || trackerIdOf(people.list().find((c) => c.key === env.tractivePet)?.trackers?.[0]) || '',
     pet: env.tractivePet,
-    intervalMs: env.tractiveHistoryMin * 60_000,
+    activeMs: env.tractiveHistoryActiveMin * 60_000,
+    idleMs: env.tractiveHistoryMin * 60_000,
   },
   people,
   log: (m) => app.log.info(m),

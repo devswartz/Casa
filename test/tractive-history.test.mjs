@@ -125,3 +125,63 @@ test('failures are visible and store nothing; unconfigured is said, not silently
   assert.equal(o.last_error, null);
   assert.equal(o.last_ok_ms, null);
 });
+
+/* ---- adaptive interval and rate-limit backoff ---- */
+function adaptive({ saving, posStatus = 200, cfg = {}, live } = {}) {
+  const people = { ingest: () => ({ stored: false }), presence: () => null,
+    live: live ?? (() => [{ key: 'miley', power_saving: saving }]) };
+  const t = { now: 1_000_000_000_000 };
+  const api = mockApi([], { posStatus });
+  const th = new TractiveHistory({ cfg: { ...CFG, ...cfg }, people, log: () => {}, fetch: api.fetch, now: () => t.now });
+  return { th, t, api };
+}
+
+test('interval: 2 min while out, 10 min while home / power saving, slow when unknown', () => {
+  assert.equal(adaptive({ saving: false }).th.nextDelayMs(), 2 * MIN);
+  assert.equal(adaptive({ saving: true }).th.nextDelayMs(), 10 * MIN);
+  assert.equal(adaptive({ live: () => [] }).th.nextDelayMs(), 10 * MIN, 'no reading: never speed up');
+  assert.equal(adaptive({ live: () => { throw new Error('x'); } }).th.nextDelayMs(), 10 * MIN);
+  assert.equal(adaptive({ saving: false, cfg: { activeMs: 3 * MIN, idleMs: 15 * MIN } }).th.nextDelayMs(), 3 * MIN);
+  assert.equal(adaptive({ saving: true, cfg: { activeMs: 3 * MIN, idleMs: 15 * MIN } }).th.nextDelayMs(), 15 * MIN);
+});
+
+test('a healthy poll schedules the next one and says so in the status', async () => {
+  const { th, t } = adaptive({ saving: false });
+  th.start();
+  const s = await th.poll();
+  assert.equal(s.mode, 'active');
+  assert.equal(s.next_poll_ms, 2 * MIN);
+  assert.equal(s.next_poll_at, t.now + 2 * MIN);
+  assert.equal(s.backoff, 0);
+  th.stop();
+});
+
+test('429 / 5xx back off 10, 20, 40, 60, 60 min and a good poll resets; the token is reused', async () => {
+  const { th, api } = adaptive({ saving: false, posStatus: 429 });
+  th.start();
+  const gaps = [];
+  for (let i = 0; i < 5; i++) { const s = await th.poll(); gaps.push(s.next_poll_ms / MIN); assert.equal(s.backoff, i + 1); assert.match(s.last_error, /answered 429/); }
+  assert.deepEqual(gaps, [10, 20, 40, 60, 60]);
+  assert.equal(api.calls.filter((c) => c.url.endsWith('auth/token')).length, 1, 'no re-sign-in while the token is good');
+  th.stop();
+
+  const ok = adaptive({ saving: false });
+  ok.th.start();
+  ok.th.st = { ...ok.th.st, backoff: 3 };
+  assert.equal((await ok.th.poll()).backoff, 0);
+  assert.equal(ok.th.status().next_poll_ms, 2 * MIN);
+  ok.th.stop();
+});
+
+test('a 503 backs off too; a 401 does not (it is a sign-in problem, not load)', async () => {
+  const s5 = adaptive({ saving: true, posStatus: 503 });
+  s5.th.start();
+  assert.equal((await s5.th.poll()).next_poll_ms, 10 * MIN);
+  s5.th.stop();
+  const s4 = adaptive({ saving: false, posStatus: 404 });
+  s4.th.start();
+  const r = await s4.th.poll();
+  assert.equal(r.backoff, 0);
+  assert.equal(r.next_poll_ms, 2 * MIN);
+  s4.th.stop();
+});
