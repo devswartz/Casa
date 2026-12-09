@@ -60,10 +60,11 @@ export class Push {
       /* A reinstall or new build mints a new token; APNs keeps delivering to
          the old one, so one phone would ring once per token. A token is
          superseded when the same user+name registered a newer one after this
-         token last checked in (the app re-registers on every launch). */
+         token last checked in (the app re-registers on every launch). A token with
+         no device name is never superseded: nothing says it is the same phone. */
       .prepare(`SELECT d.token FROM devices d WHERE d.user = ?
                 AND NOT EXISTS (SELECT 1 FROM devices n WHERE n.user = d.user
-                  AND COALESCE(n.name,'') = COALESCE(d.name,'') AND n.token <> d.token
+                  AND d.name IS NOT NULL AND d.name <> '' AND n.name = d.name AND n.token <> d.token
                   AND n.created_at > d.last_seen)`)
       .all(user)
       .map((r) => (r as { token: string }).token);
