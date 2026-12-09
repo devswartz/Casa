@@ -180,7 +180,7 @@ test('gap 1: every account is checked once at start-up, and again when its token
   clock += 60_000;
   tokens.personal = TOKENS.personal;   // Devon puts the token on the PC
   assert.deepEqual(await b.checkAccounts(), ['personal'], 'the new token is checked at once, not at the next launch');
-  assert.equal(b.pickNow().account, 'personal', 'and it gets work: work is ahead of its week');
+  assert.equal(b.pickNow().account, 'personal', 'and it gets work: its unused week must be burned faster than work\'s');
   // A changed token drops its old numbers and is re-checked.
   tokens.work = tok('X');
   clock += 60_000;

@@ -647,7 +647,7 @@ hello lists it, so either side can deploy first):
   does casa resuming the manager with `send`.
 - The `account` event carries `name`, the account the session actually runs on
   at every launch and resume, and `reason`, why it was picked when there was a
-  choice ("work: most room left, …"; null otherwise). casa moves the session's
+  choice ("work: its week resets in …"; null otherwise). casa moves the session's
   row to that account, keeps the reason on it, and notes a change on the
   session.
 - `start` and `send` carry `from` (`devon`, `handoff`, `casa`). A top
@@ -1025,38 +1025,37 @@ casa's `CASA_CLAUDE_RUNNERS` order and an old `"account"` key mean nothing.
 A new phone session or manager first freshens every account whose numbers are
 stale or unchecked (a probe, waiting at most `PICK_WAIT_MS`, 20 s); a new
 worker does the same inside `choose()`. The pick and its reason are said on
-the session's stream ("Running on the work account: work: most room left, …")
+the session's stream ("Running on the work account: work: its week resets in …")
 and stored on casa's row.
 
 The routing rule for a new session:
 
-- **Auto**, Devon's rule of 2026-12-02: use a window up
-  right before it resets, not a day in advance.
-  1. *Use it or lose it*: an account whose 7-day window resets within 6 hours
-     (`NEAR_RESET_MS`) and still has room wins, however full it is; if several
-     do, the earliest reset wins.
-  2. Otherwise an account at or above 97.5% of its week (`WEEK_MAX`) is left
-     alone ("is at 98% of its week; it resets Fri 04:00, beyond the 6-hour
-     use-it-or-lose-it window"), and the account with the most room left wins:
-     `work: most room left, 89% of its week left (resets Wed 10:00) vs personal
-     at 98% of its week (resets Fri 04:00)`. Times are in Devon's time zone (`tz`).
-  3. If no account has KNOWN room (every probe capped or failed to give
-     numbers), an account whose usage is still unknown and that is not
-     excluded is taken by a NEUTRAL rule: the one a session started on least
-     recently (never used counts as oldest; `lastUsed` in the state file),
-     then alphabetical. So unknown accounts take turns; config order never
-     decides. An account known to be over 97.5% of its week is never taken
-     this way.
-  4. Otherwise nothing qualifies. A new worker is refused, naming every
+- **Auto**, use it or lose it (Devon, 2026-12-09; full rule, settings and a
+  decision table in `docs/ops/no-default-account.md`):
+  1. *Hard gates*: known numbers, 5-hour window under 92 %
+     (`FIVE_HOUR_CEILING`), week under 97 % (`WEEK_CEILING`); each session
+     started on an account in the last 5 min counts +1.5 % of its 5-hour
+     window (the reservation).
+  2. *Pressure*: unused share of the week / share of the week still to run, by
+     each account's OWN reset (`pressureOf`). The higher wins; the other is
+     conserved: `personal: its week resets in 16 h with 25% unused (work
+     conserved: …)`.
+  3. *Work's 5-hour window*: while under 30 % and work's pressure is at least
+     0.7, work's pressure counts 1.5x (near-ties go to work).
+  4. Nothing under the gates with known numbers: an account whose usage is
+     still unknown, least recently used (never used counts as oldest), then
+     alphabetical, said plainly. Config order never decides.
+  5. Otherwise nothing qualifies. A new worker is refused, naming every
      account's reason. A phone session or manager stays on its account if it
      has one, else goes to the account (with a usable token) whose limit
      resets first, with a warning note on its stream saying no account has
      room, so the turn meets the limit visibly and auto-resume takes over.
      With no usable token at all, `start` fails with the reason.
-  No burn-rate projection: a burst of readings minutes apart, extrapolated
-  over a week, once sent every worker to the nearly full one.
+  All thresholds come from `CASA_ACCOUNT_*` in the runner's environment
+  (`policyFromEnv`). No burn-rate projection: a burst of readings minutes
+  apart, extrapolated over a week, once sent every worker to the nearly full one.
 - **Pinned** (`worker_account {mode: "<account>"}` from casa's machine
-  popover): every new session on that account, even above 97.5% of its week
+  popover): every new session on that account, even over its ceilings
   (Devon chose it: a deliberate choice, not a default), refused (never
   swapped) if a hard exclusion below applies.
 

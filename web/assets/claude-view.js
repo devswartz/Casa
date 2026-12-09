@@ -676,7 +676,7 @@ export function newSessionAccountWords(r) {
   const pin = r.worker_account && r.worker_account !== 'auto' ? r.worker_account : null;
   if (pin) return `${accountLabel(pin)} subscription (pinned)`;
   const words = accts.map((a) => accountLabel(a.name)).join(' or ');
-  return accts.some((a) => a.name === 'work') ? `${words}: Work while it is behind its week, else the other` : `${words}: whichever has the most spare for its week`;
+  return `${words}: whichever must be used soonest before its weekly reset${accts.some((a) => a.name === 'work') ? ' (Work favoured while its 5-hour window is nearly empty)' : ''}`;
 }
 
 // ------------------------------------------------------------ the home ---

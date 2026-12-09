@@ -9,8 +9,9 @@ Devon: "No PC should have a default - accounts should be picked by availability.
   1. stale or never-checked accounts are probed first (a phone session or
      manager waits at most 20 s; a worker inside `choose()`);
   2. use-it-or-lose-it (week resets within 6 h), else **most room left**
-     (replaced by the `balanced` policy on 2026-12-04, and that by the
-     **steady** policy on 2026-12-07: see "Steady use of work" below);
+     (replaced by the `balanced` policy on 2026-12-04, that by the
+     **steady** policy on 2026-12-07, and that by **use it or lose it** on
+     2026-12-09: see below);
   3. no account with known room: an unknown (not excluded) account by a
      neutral rule, **least recently used, then alphabetical**. Never config
      order;
@@ -31,7 +32,85 @@ Devon: "No PC should have a default - accounts should be picked by availability.
 - A manual pin (`worker-account {"mode":"<account>"}`) stays: it is Devon's
   deliberate choice. `auto` = by availability.
 
-## Steady use of work (2026-12-07)
+## Use it or lose it (2026-12-09) — the current rule
+
+Devon: "I want a healthy chunk of the 5 hour to be filled on the work account
+always. That account should fill first, since there is no 5 hour on personal;
+personal should work as overflow and be the backup once work is full." Then,
+refined the same day: the two weeks reset at different times (work Wed 10:00,
+personal Fri 04:00 Chicago), so the rule is **reset-aware**: "on a Thursday,
+personal at 75% used and work at 50% used -> use personal (its allowance is
+about to reset and the remainder is wasted) and conserve work (its reset is
+days away)". This **replaces the steady pace line** below: work is no longer
+sent away merely for being "ahead of its week".
+
+Every new session in Auto (phone chat, manager, worker, including workers a
+manager starts on ct105), `decide()` in `runner/src/accounts.mjs`:
+
+1. **Hard gates.** An account takes a new session only with known numbers, its
+   5-hour window under **92 %** and its week under **97 %**. Each session
+   started on an account in the last **5 min** counts as **+1.5 %** of its
+   5-hour window (an in-memory reservation, so a burst of starts does not all
+   land on work before its readings catch up).
+2. **Pressure.** For each account that passes: *unused share of its week* ÷
+   *share of its week still to run* (`pressureOf()`). 1 = on pace to be used up
+   exactly at its reset; above 1 it must be burned faster than steady or the
+   rest is lost. **The higher pressure wins**; the other is conserved.
+3. **Work's 5-hour window, a soft preference.** While work's 5-hour use is
+   under **30 %** and work's own pressure is at least **0.7**, work's pressure
+   counts **1.5x**: near-ties go to work so its 5-hour window gets filled, but
+   a clearly higher personal pressure still wins.
+4. **Nothing passes the gates with known numbers**: an account whose usage is
+   still unknown after its probe (least recently used, then alphabetical),
+   said plainly. Unknown is never counted as room ahead of a known account.
+5. **Nothing at all**: refused with every reason, e.g. `no account can take a
+   session: work's 5h window is full (95%, ceiling 92%); personal's week is
+   nearly used (98%, ceiling 97%)`. A phone session or manager then goes to
+   the account that resets first with a warning note, as before.
+
+Reasons (on the session's stream and casa's `account_reason`), for example:
+
+- `personal: its week resets in 16 h with 25% unused (work conserved: 50% unused, resets in 6 d; needs 2.63x pace vs 0.58x)`
+- `work: its 5h window is empty and its week is on pace, so work fills it first (needs 0.96x pace vs personal 1.05x)`
+- `personal: work's 5h window is full (95%, ceiling 92%), so personal (its week resets in 5 d with 70% unused)`
+- `work: personal has no token on this PC, so work (its week resets in 3 d with 70% unused)`
+
+Decision table (work's 5-hour window resets in 2 h; personal is Ultra, no 5-hour window):
+
+| Work | Personal | Picked | Why |
+|---|---|---|---|
+| 50 % used, resets in 6 d, 5h 10 % | 75 % used, resets in 16 h | personal | Devon's Thursday: personal 2.63x vs work 0.58x |
+| 2 % used, resets in 7 d, 5h 0 % | 56 % used, resets in 38 h | personal | 1.95x beats work 0.99x even with work's bonus (1.48) |
+| 45 % used, 4 d, 5h 0 % | 40 % used, 4 d | work | near tie: work 0.96x x1.5 beats 1.05x |
+| 45 % used, 4 d, 5h 50 % | 40 % used, 4 d | personal | no bonus over the 30 % floor |
+| 30 % used, 3 d, 5h 95 % | 30 % used, 5 d | personal | work's 5h over 92 % |
+| 98 % used, 1 d, 5h 10 % | 60 % used, 2 d | personal | work's week over 97 % |
+| 80 % used, 4 d, 5h 10 % | 20 % used, 5 d | personal | work spent too fast (0.35x, no bonus) |
+| 70 % used, 2 d, 5h 60 % | 98 % used, 1 d | work | personal's week over 97 % |
+| usage unknown | 40 % used, 3 d | personal | known room beats unknown |
+| 30 % used, 3 d, 5h 40 % | no token on this PC | work | the only account here |
+| 30 % used, 3 d, 5h 89 % + 2 starts just now | 50 % used, 3 d | personal | 89 + 3 = 92 % reaches the ceiling |
+| 30 % used, 3 d, 5h 95 % | 98 % used, 1 d | refused | both over a ceiling |
+
+Settings, read from the runner's environment at start-up (shares `0.92` or
+percents `92`; a bad value is ignored with a log line):
+`CASA_ACCOUNT_5H_CEILING` (0.92), `CASA_ACCOUNT_WEEK_CEILING` (0.97),
+`CASA_ACCOUNT_5H_FLOOR` (0.30), `CASA_ACCOUNT_FILL_BONUS` (1.5),
+`CASA_ACCOUNT_FILL_MIN_PRESSURE` (0.7), `CASA_ACCOUNT_RESERVE` (0.015),
+`CASA_ACCOUNT_RESERVE_MIN` (5), `CASA_ACCOUNT_FILL` (work). The runner's
+summary (`routing.policy`, `routing.accounts[].pressure`) carries the live values.
+
+Unchanged: the **pin** (`worker-account {"mode":"<account>"}`) overrides all of
+this; an account with **no token on a PC** is unavailable there; sessions stay
+**sticky** (a manager's own session and its resumes keep their account until it
+is at its limit; only new sessions are routed) and **fail over** at a limit;
+stale accounts are **probed first**. The cards still show each account's pace
+words ("Ahead of its week") as information; they no longer route anything.
+
+**Needs a runner update** to take effect (the picker is in the runner); casa
+only displays the reasons and the Machines-card wording.
+
+## Steady use of work (2026-12-07) — superseded 2026-12-09
 
 Devon: "make sure we keep steady use on work so that we don't get to the end
 of the week and can't use up capacity." Personal was upgraded to **Ultra** on
