@@ -87,6 +87,8 @@ import { saveToLibrary, libraryList, libraryGet, libraryDelete, libraryShare, li
 export const RUNNER_FEATURES = Object.freeze(['team1', 'handoff1', 'accounts1', 'retire1', 'update1', 'wake1', 'projects1', 'browse1', 'resume1', 'mkdir1', 'comfy1', 'harness1', 'drain1', 'limits1']);
 
 /** A team node in one of these is finished or put away: an auto-resume never wakes it. */
+/** main.mjs waits this long after start-up before resuming the workers the last process lost. */
+export const RESTART_RESUME_DELAY_MS = 15_000;
 export const NO_RESUME_STATES = Object.freeze(['stopped', 'rotated', 'rotating', 'done', 'failed', 'blocked']);
 
 /** The usage check's whole session: one Haiku turn, no tools, no settings, not persisted. */
@@ -1325,6 +1327,29 @@ export class Runner {
   readHeld() {
     if (!this.heldPath) return this.memHeld ?? [];
     try { const j = JSON.parse(readFileSync(this.heldPath, 'utf8')); return Array.isArray(j) ? j : []; } catch { return []; }
+  }
+
+  /**
+   * At start-up (main.mjs, a little after the link starts): workers the last
+   * process left mid-task are resumed once, or left lost with the reason, and
+   * their managers told (Team.resumeLost). Work PC 2026-12-08: eight workers
+   * sat "lost" for 8 h after a silent exit, and nobody told their manager.
+   */
+  async resumeLostWorkers() {
+    if (!this.team) return [];
+    const r = await this.team.resumeLost({ check: (n) => this.restartCheck(n) });
+    if (r.length) this.log(`after the restart: ${r.filter((x) => x.resumed).length} worker(s) resumed, ${r.filter((x) => !x.resumed).length} left lost`);
+    return r;
+  }
+
+  /** The runner's part of "may this lost worker carry on": the same checks as a usage-limit resume. */
+  async restartCheck(n) {
+    if (this.updating || this.draining) return 'the runner is updating';
+    if (this.resumer.get(n.sid)?.state === 'scheduled') return 'it is waiting for its usage limit to reset; the auto-resume carries it on then';
+    const r = await this.resumeCheck({ sid: n.sid, team: true, account: n.account });
+    if (r.go) return null;
+    if (r.later) return `${r.why} (until ${new Date(r.later).toISOString()})`;
+    return r.skip ?? r.wait ?? 'the runner cannot run it now';
   }
 
   /**

@@ -201,6 +201,13 @@ is a one-off: [windows/BOOTSTRAP.md](windows/BOOTSTRAP.md).
 the supervisor's own lines, including a `supervisor: heartbeat` line every
 minute, and at each start the previous supervisor's last heartbeat plus the
 task's last result, so time of death is pinned to within a minute), rotated at 5 MB into `runner.log.1` … `.5`.
+Every in-process exit leaves `[runner] process exit: code N` (src/crash.mjs;
+an uncaught error first leaves `FATAL …` with its stack), a `[runner] memory:`
+line comes every 10 minutes (a `WARNING` near the heap limit), and a fatal V8
+error writes a diagnostic report beside the log. After a non-zero exit the
+supervisor logs the runner's last 40 stderr lines and, when node did not log
+its own exit, says it was **ended from outside** (TerminateProcess: on Windows
+`taskkill /F` and a Node/libuv `process.kill()` both leave exit code 1).
 `Get-Content $env:LOCALAPPDATA\casa-runner\runner.log -Tail 50 -Wait` follows
 it. The bootstrap's switch-over writes `switch-over.log` beside it.
 
@@ -636,7 +643,16 @@ git in `src/worktree.mjs`).
   without editing the config or restarting, set them live (feature `limits1`,
   above): they override these and persist in `project-limits.json`.
 - **State** persists in `team-state.json` beside the config. After a restart,
-  in-flight workers are `lost`, with their branches kept.
+  in-flight workers (`working`/`asking`) are `lost`, with their branches kept,
+  and 15 s after start-up each is decided once (`Team.resumeLost`): resumed
+  in its own Claude session and worktree with a `[runner restart]` message
+  telling it to continue its task (its remaining time budget re-armed), or
+  left `lost` with the reason when that is not safe: its manager gone or
+  archived, its working directory missing, its worktree not on its branch, its
+  budget used up, already resumed 3 times after restarts in 24 h, the runner's
+  preflight fault, its account at its limit (or waiting on the usage-limit
+  auto-resume). Its direct manager hears about every one in a `[team]`
+  update, resumed or not, with the reason.
 - **Library:** every manager and worker (top, sub-manager, worker, deploy)
   also gets `save_to_library` (`src/library-save.mjs`), on any runner, plus
   `library_list`, `library_get`, `library_delete`, `library_share`,

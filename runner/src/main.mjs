@@ -19,7 +19,7 @@ import { forbiddenInParent, parseTokenFile } from './safety.mjs';
 import { loadConfig, readSecret } from './config.mjs';
 import { Link, authHeader } from './link.mjs';
 import { httpBase } from './library-save.mjs';
-import { Runner } from './runner.mjs';
+import { Runner, RESTART_RESUME_DELAY_MS } from './runner.mjs';
 import { Scanner, ScanPublisher } from './scanner.mjs';
 import { Updater, makeRun, updateEnv } from './update.mjs';
 import { gitEnv } from './runner.mjs';
@@ -135,6 +135,10 @@ runner.deliverHeld();
 // Sessions waiting for a usage limit to reset, including any the last process scheduled.
 runner.resumer.start();
 runner.startAccountTimer();
+// Workers the last process left mid-task: resumed once each (or left lost,
+// with the reason) and their managers told. A little later, so the link is
+// up and a claude.exe the old process left behind has exited.
+setTimeout(() => runner.resumeLostWorkers().catch((e) => console.error(`[runner] resuming lost workers failed: ${e?.stack ?? e}`)), RESTART_RESUME_DELAY_MS);
 runner.resumer.tick().catch(() => {});
 
 // After a self-update the code is EXIT_UPDATED (42): systemd's Restart=always
