@@ -6,7 +6,18 @@
  * verified against the real CLI on 2026-12-01), `accountInfo()` answers before
  * any prompt, and nothing is "sent" until the prompt iterable yields.
  */
-export function fakeSdk({ script, initMode, accountOverride } = {}) {
+import { existsSync } from 'node:fs';
+
+/** What the real SDK (0.3.333) says when the spawn fails with ENOENT: a missing cwd gives exactly this. */
+export const LAUNCH_FAILED = "Claude Code native binary at C:\\fake\\claude.exe exists but failed to launch. This usually means the binary does not match this system's libc — e.g. spawning a musl-linked binary on a glibc Linux host fails because the musl dynamic loader (/lib/ld-musl-*) is missing. Specify a matching binary with options.pathToClaudeCodeExecutable.";
+
+/**
+ * `checkCwd`: accountInfo fails the way the real SDK does when the working
+ * directory is missing (Work PC 2026-12-09). `failLaunches`: that many
+ * launches fail first (a transient failure).
+ */
+export function fakeSdk({ script, initMode, accountOverride, checkCwd = false, failLaunches = 0 } = {}) {
+  let failsLeft = failLaunches;
   const calls = { queries: [], prompts: [], interrupts: 0, modes: [], models: [], renamed: [] };
 
   function query({ prompt, options }) {
@@ -44,11 +55,15 @@ export function fakeSdk({ script, initMode, accountOverride } = {}) {
       }
     })();
     return Object.assign(gen, {
-      accountInfo: async () => (typeof accountOverride === 'function' ? accountOverride(options) : accountOverride) ?? ({
+      accountInfo: async () => {
+        if (checkCwd && options.cwd && !existsSync(options.cwd)) throw new Error(LAUNCH_FAILED);
+        if (failsLeft > 0) { failsLeft -= 1; throw new Error('Claude Code process exited with code 3221225794'); }
+        return (typeof accountOverride === 'function' ? accountOverride(options) : accountOverride) ?? ({
         tokenSource: env.CLAUDE_CODE_OAUTH_TOKEN ? 'CLAUDE_CODE_OAUTH_TOKEN' : undefined,
         ...(env.ANTHROPIC_API_KEY ? { apiKeySource: 'ANTHROPIC_API_KEY' } : {}),
         apiProvider: 'firstParty',
-      }),
+      });
+      },
       supportedModels: async () => [{ value: 'default', displayName: 'Default' }, { value: 'haiku', displayName: 'Haiku' }],
       supportedCommands: async () => [{ name: 'review', description: 'Review', argumentHint: '' }],
       interrupt: async () => { interrupted = true; calls.interrupts += 1; },

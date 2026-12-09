@@ -1893,3 +1893,215 @@ test('worker processes: a worker (only) gets the low-priority spawner and the he
   releaseHeld();
   for (const x of h.r.sessions.values()) x.close();
 });
+
+// ------------------------------------------- release vs launch (2026-12-09) ---
+// Work PC, runner d6be06a: worker 8a24158c's turn-end hygiene removed its
+// worktree while message_worker's resume launched into it; the spawn's missing
+// cwd came back as "native binary ... exists but failed to launch", and the
+// fresh-session fallback failed the same way. The fake SDK's checkCwd fails a
+// launch exactly so.
+
+/** A started worker that reported done; `push` its branch to a bare origin. */
+async function doneWorker(h, { origin = true } = {}) {
+  if (origin) {
+    const o = join(h.base, 'origin.git');
+    git(h.base, 'init', '-q', '--bare', o);
+    git(h.repo, 'remote', 'add', 'origin', o);
+  }
+  await h.startManager();
+  holdWorkers();
+  const w = await h.call(MGR, 'start_worker', { task: 'held write a.txt AAA', scope: { paths: ['a.txt'] } });
+  assert.equal(w.error, null, w.error);
+  return w.data;
+}
+
+/** Holds Worktrees.cleanup AFTER it removed the worktree, until `gate` resolves. */
+function holdAfterRemoval(h) {
+  const st = { gate: null, removed: 0 };
+  const wt = h.r.team.o.wt;
+  const real = wt.cleanup.bind(wt);
+  wt.cleanup = async (a) => { const r = await real(a); st.removed += 1; if (st.gate) await st.gate.promise; return r; };
+  return st;
+}
+
+test('RACE: message_worker during the worker\'s own turn-end release waits for it, puts the worktree back and resumes (no "failed to launch")', async () => {
+  const h = setup({ sdkOpts: { checkCwd: true } });
+  const w = await doneWorker(h);
+  const hold = holdAfterRemoval(h);
+  hold.gate = Promise.withResolvers();
+  // Pushed before it finishes: its turn-end hygiene will release (remove) the worktree.
+  let pushed = false;
+  const realReap = h.r.reap.bind(h.r);
+  h.r.reap = async (o) => { if (!pushed) { git(h.repo, 'push', '-q', 'origin', w.branch); pushed = true; } return realReap(o); };
+  releaseHeld();
+  await until(() => hold.removed === 1, 6000, 'the release to remove the worktree');
+  assert.equal(existsSync(w.worktree), false, 'removed; the release has not returned yet');
+  // The manager messages it NOW, mid-release: exactly the incident's window.
+  const pending = h.call(MGR, 'message_worker', { id: w.id, text: 'one more thing' });
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(h.sdk.calls.queries.filter((q) => q.options.resume === w.sid).length, 0, 'no launch while the release holds the worktree');
+  hold.gate.resolve();
+  const m = await pending;
+  assert.equal(m.error, null, m.error);
+  assert.match(m.data.worktree, /put back on its branch/);
+  assert.equal(git(w.worktree, 'symbolic-ref', '--short', 'HEAD'), w.branch);
+  await h.settle([w.sid]);
+  const n = h.r.team.get(w.sid);
+  assert.equal(h.events(w.sid, 'fault').length, 0, JSON.stringify(h.events(w.sid, 'fault')));
+  assert.equal(n.continuedAs, undefined, 'its own session resumed; no fresh-session fallback');
+  assert.equal(n.state, 'done');
+  assert.match(n.report.summary, /follow-up/);
+  for (const s of h.r.sessions.values()) s.close();
+});
+
+test('RACE, other order: a release that gets the lock while a launch is pending, or within 10 min of a message (aggressive too), leaves the worktree alone', async () => {
+  const h = setup({ sdkOpts: { checkCwd: true } });
+  const w = await doneWorker(h);
+  releaseHeld();
+  await h.settle([w.sid]);
+  await until(() => h.events(MGR, 'user').some((e) => /reported done/.test(e.text)), 4000, 'the report');
+  git(h.repo, 'push', '-q', 'origin', w.branch);
+  const n = h.r.team.get(w.sid);
+  // A launch is pending (registered synchronously as its session is created): no release, turn-end or stop alike.
+  const key = h.r.team.lockKey(n);
+  const drop = h.r.team.locks.intend(key);
+  const r1 = await h.r.team.hygiene(n);
+  assert.equal(r1.action, 'skipped');
+  assert.match(r1.why, /a session is starting in it/);
+  const j1 = await h.r.runJanitor('test', true);
+  assert.equal(j1.removed, 0, JSON.stringify(j1.items));
+  assert.ok(existsSync(w.worktree));
+  drop();
+  // A message stamps the grace period the janitor keeps, aggressive or not (hygiene.test.mjs: janitor grace).
+  const t0 = Date.now();
+  await until(() => h.r.live(MGR)?.status === 'idle');
+  const m = await h.call(MGR, 'message_worker', { id: w.id, text: 'again' });
+  assert.equal(m.error, null, m.error);
+  assert.ok(n.touchedAt >= t0, 'message_worker stamps touchedAt');
+  assert.ok(h.r.team.locks.touchedAt(key) >= t0);
+  await h.settle([w.sid]);
+  for (const s of h.r.sessions.values()) s.close();
+});
+
+test('a done worker whose worktree was released resumes fine on message_worker; one whose resume fails continues fresh in the restored worktree', async () => {
+  let noTranscript = null;
+  const h = setup({ sdkOpts: { checkCwd: true, accountOverride: (o) => { if (o.resume && o.resume === noTranscript) throw new Error(`No conversation found with session ID: ${o.resume}`); return null; } } });
+  const w = await doneWorker(h);
+  releaseHeld();
+  await h.settle([w.sid]);
+  git(h.repo, 'push', '-q', 'origin', w.branch);
+  await until(() => !h.r.live(w.sid) || h.r.live(w.sid).closed, 4000, 'its session closed');
+  const j = await h.r.runJanitor('test', true);
+  assert.equal(j.removed, 1, JSON.stringify(j.items));
+  assert.equal(existsSync(w.worktree), false);
+  // Its transcript cannot be opened: the resume fails, and the fresh session runs in the put-back worktree.
+  noTranscript = w.sid;
+  await until(() => h.r.live(MGR)?.status === 'idle');
+  const m = await h.call(MGR, 'message_worker', { id: w.id, text: 'one more thing' });
+  assert.equal(m.error, null, m.error);
+  const n = h.r.team.get(w.sid);
+  await until(() => n.continuedAs, 6000, 'the fresh-session fallback');
+  const nu = h.r.team.get(n.continuedAs);
+  await until(() => h.events(nu.sid, 'init').length === 1, 4000, 'the fresh session to start');
+  assert.equal(h.events(nu.sid, 'fault').length, 0, JSON.stringify(h.events(nu.sid, 'fault')));
+  assert.equal(nu.worktree, w.worktree);
+  assert.equal(git(w.worktree, 'symbolic-ref', '--short', 'HEAD'), w.branch);
+  for (const s of h.r.sessions.values()) s.close();
+});
+
+test('continueFresh on a released worktree puts it back first and launches there', async () => {
+  const h = setup({ sdkOpts: { checkCwd: true } });
+  const w = await doneWorker(h);
+  releaseHeld();
+  await h.settle([w.sid]);
+  git(h.repo, 'push', '-q', 'origin', w.branch);
+  await until(() => !h.r.live(w.sid) || h.r.live(w.sid).closed, 4000, 'its session closed');
+  assert.equal((await h.r.runJanitor('test', true)).removed, 1);
+  const n = h.r.team.get(w.sid);
+  n.state = 'working';
+  const nu = await h.r.team.continueFresh(n, 'its old session could not be resumed (test)');
+  assert.ok(existsSync(w.worktree));
+  await until(() => h.events(nu.sid, 'init').length === 1, 4000, 'the fresh session to start');
+  assert.equal(h.events(nu.sid, 'fault').length, 0, JSON.stringify(h.events(nu.sid, 'fault')));
+  assert.equal(git(w.worktree, 'symbolic-ref', '--short', 'HEAD'), w.branch);
+  for (const s of h.r.sessions.values()) s.close();
+});
+
+test('branch deleted locally after its worktree was released: restored from origin/<branch> (fetched when not known locally)', async () => {
+  const h = setup({ sdkOpts: { checkCwd: true } });
+  const w = await doneWorker(h);
+  releaseHeld();
+  await h.settle([w.sid]);
+  git(h.repo, 'push', '-q', 'origin', w.branch);
+  const tip = git(h.repo, 'rev-parse', w.branch);
+  await until(() => !h.r.live(w.sid) || h.r.live(w.sid).closed, 4000, 'its session closed');
+  assert.equal((await h.r.runJanitor('test', true)).removed, 1);
+  git(h.repo, 'branch', '-D', w.branch);
+  git(h.repo, 'update-ref', '-d', `refs/remotes/origin/${w.branch}`);
+  await until(() => h.r.live(MGR)?.status === 'idle');
+  const m = await h.call(MGR, 'message_worker', { id: w.id, text: 'one more thing' });
+  assert.equal(m.error, null, m.error);
+  assert.match(m.data.worktree, new RegExp(`restored from origin/${w.branch.replace(/[/]/g, '\\/')}`));
+  assert.equal(git(w.worktree, 'rev-parse', 'HEAD'), tip);
+  assert.equal(git(w.worktree, 'symbolic-ref', '--short', 'HEAD'), w.branch);
+  await h.settle([w.sid]);
+  assert.equal(h.events(w.sid, 'fault').length, 0);
+  assert.match(h.events(w.sid, 'user').at(-1).text, /recreated from origin\//);
+  for (const s of h.r.sessions.values()) s.close();
+});
+
+test('branch merged and deleted everywhere: a fresh worktree from main on a new branch, and its manager is told', async () => {
+  const h = setup({ sdkOpts: { checkCwd: true } });
+  const w = await doneWorker(h, { origin: false });
+  releaseHeld();
+  await h.settle([w.sid]);
+  git(h.repo, 'merge', '-q', '--no-ff', '-m', 'merge it', w.branch);
+  await until(() => !h.r.live(w.sid) || h.r.live(w.sid).closed, 4000, 'its session closed');
+  const j = await h.r.runJanitor('test', true);
+  assert.equal(j.removed, 1, JSON.stringify(j.items));
+  if (git(h.repo, 'branch', '--list', w.branch)) git(h.repo, 'branch', '-D', w.branch);
+  const main = git(h.repo, 'rev-parse', 'main');
+  // Devon's Resume / a restart resume (no tool call to answer): the manager hears it as a [team] update.
+  const n = h.r.team.get(w.sid);
+  await until(() => h.r.live(MGR)?.status === 'idle');
+  const m = await h.call(MGR, 'message_worker', { id: w.id, text: 'one more thing' });
+  assert.equal(m.error, null, m.error);
+  assert.match(m.data.worktree, /its work is merged .*continuing in a fresh worktree from main/);
+  assert.equal(git(w.worktree, 'rev-parse', 'HEAD'), main);
+  assert.equal(n.base, main);
+  await h.settle([w.sid]);
+  assert.match(h.events(w.sid, 'user').at(-1).text, /\[casa\] Your branch .* no longer exists/);
+  assert.equal(h.events(w.sid, 'fault').length, 0);
+  // The same through a launch the runner makes itself (e.g. Devon's Resume): told as a [team] update.
+  await until(() => !h.r.live(w.sid) || h.r.live(w.sid).closed, 4000, 'its session closed');
+  n.touchedAt = 0;
+  h.r.team.locks.touched.clear();
+  git(h.repo, 'merge', '-q', '--no-ff', '-m', 'again', w.branch);
+  if (existsSync(w.worktree)) assert.equal((await h.r.runJanitor('test', true)).removed, 1);
+  if (git(h.repo, 'branch', '--list', w.branch)) git(h.repo, 'branch', '-D', w.branch);
+  n.state = 'lost';
+  h.r.team.resumeLostByDevon(w.sid);
+  await until(() => h.events(w.sid, 'init').length >= 3, 4000, 'its session');
+  await until(() => (h.r.team.inbox.get(MGR) ?? []).some((i) => /its work is merged/.test(i.text)) || h.events(MGR, 'user').some((e) => /its work is merged/.test(e.text)), 4000, 'the manager told');
+  for (const s of h.r.sessions.values()) s.close();
+});
+
+test('worktree missing and not restorable: a clear error, no launch', async () => {
+  const h = setup({ sdkOpts: { checkCwd: true } });
+  const w = await doneWorker(h);
+  releaseHeld();
+  await h.settle([w.sid]);
+  git(h.repo, 'push', '-q', 'origin', w.branch);
+  await until(() => !h.r.live(w.sid) || h.r.live(w.sid).closed, 4000, 'its session closed');
+  assert.equal((await h.r.runJanitor('test', true)).removed, 1);
+  // Something else took the folder: never deleted, never launched into.
+  mkdirSync(w.worktree, { recursive: true });
+  writeFileSync(join(w.worktree, 'notes.txt'), 'someone else\'s\n');
+  const before = h.sdk.calls.queries.length;
+  await until(() => h.r.live(MGR)?.status === 'idle');
+  const m = await h.call(MGR, 'message_worker', { id: w.id, text: 'one more thing' });
+  assert.match(m.error, /worktree missing and could not be restored: .* exists but is not a git worktree; it was left as it is/);
+  assert.equal(h.sdk.calls.queries.length, before);
+  assert.ok(existsSync(join(w.worktree, 'notes.txt')));
+  for (const s of h.r.sessions.values()) s.close();
+});

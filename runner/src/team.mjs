@@ -1553,7 +1553,7 @@ export class Team {
    * session is about to start in it, or (at a turn end) once its manager has
    * messaged it again (releaseBlock). Never throws; null when nothing ran.
    */
-  async hygiene(n, plain = null) {
+  async hygiene(n, plain = null, { release = true } = {}) {
     if (!n.worktree || !n.repo) { if (plain) await plain(); return null; }
     const key = this.lockKey(n);
     return this.locks.run(key, async () => {
@@ -1565,7 +1565,7 @@ export class Team {
       let ran = false;
       const p = plain ? async () => { ran = true; return plain(); } : null;
       let r = null;
-      if (this.o.release && !(n.worktreeGone && !plain)) {
+      if (release && this.o.release && !(n.worktreeGone && !plain)) {
         try { r = await this.o.release(n, { cleanup: p }); } catch (e) { r = { action: 'error', text: `disk hygiene failed: ${e.message}` }; }
         if (r?.action === 'removed') { n.worktreeGone = true; n.released = { at: this.now(), freed: r.freed ?? 0 }; this.save(); }
       }
@@ -1648,7 +1648,7 @@ export class Team {
       if (entries.length) throw fail(`${path} exists but is ${w ? 'no longer registered with the repository' : 'not a git worktree'}; it was left as it is (${entries.length} entr${entries.length === 1 ? 'y' : 'ies'})`);
     }
     if (!existsSync(n.repo)) throw fail(`its repository ${n.repo} is missing`);
-    const main = await this.o.wt.branchOf?.(n.repo).catch(() => null);
+    const main = await Promise.resolve(this.o.wt.branchOf?.(n.repo)).catch(() => null);
     let r;
     try { r = await this.o.wt.restore({ top: n.repo, path, branch: n.branch, fallback: [n.target, main, 'main', 'master'] }); } catch (e) { throw fail(e.message); }
     n.worktreeGone = false;
@@ -1693,7 +1693,7 @@ export class Team {
       if (cleanup?.removed) n.worktreeGone = true;
       return cleanup;
     };
-    const disk = await this.hygiene(n, plain);
+    const disk = await this.hygiene(n, plain, { release: !!n.worktree && !n.worktreeGone });
     n.merged = { how: r.how, head: r.head, into: caller.branch, at: this.now() };
     this.setState(n, 'merged', `${r.how} into ${caller.branch} at ${String(r.head).slice(0, 10)}`, { merged: n.merged });
     this.o.emit(caller.sid, { k: 'note', text: `Merged ${n.sid.slice(0, 8)} into ${caller.branch} (${r.how})${disk?.text ? `; ${disk.text}` : ''}`, link: n.sid });

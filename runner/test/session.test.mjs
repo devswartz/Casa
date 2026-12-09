@@ -10,11 +10,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { RunnerSession, mimeOf } from '../src/session.mjs';
 import { buildSdkEnv } from '../src/safety.mjs';
-import { TOKEN, askScript, fakeSdk, fakeZ } from './fake-sdk.mjs';
+import { LAUNCH_FAILED, TOKEN, askScript, fakeSdk, fakeZ } from './fake-sdk.mjs';
+import { rmSync } from 'node:fs';
 
 const PARENT = { PATH: '/usr/bin', HOME: '/home/test' };
 
-function harness({ sdk, mode = 'default', env } = {}) {
+function harness({ sdk, mode = 'default', env, extra = {} } = {}) {
   const events = [];
   const deltas = [];
   const files = [];
@@ -24,7 +25,7 @@ function harness({ sdk, mode = 'default', env } = {}) {
     makeEnv: env ?? (() => buildSdkEnv({ parent: PARENT, token: TOKEN })),
     emit: (e) => events.push(e), delta: (t) => deltas.push(t),
     upload: (f) => { files.push(f); return `fid-${files.length}`; },
-    idleMs: 60_000,
+    idleMs: 60_000, log: () => {}, ...extra,
   });
   const until = async (pred, ms = 2000) => {
     const t0 = Date.now();
@@ -278,4 +279,58 @@ test('usage windows are read from unifiedWindows and handed up; turns keep only 
   assert.equal(t.api_ms, 40);
   assert.deepEqual(t.usage, { input: 1, output: 2, cache_read: 3, cache_write: 4 });
   h.s.close();
+});
+
+test('a launch into a missing working directory: the fault says so, in full (SDK text, cwd, stderr), after one retry (Work PC 2026-12-09)', async () => {
+  const sdk = fakeSdk({ checkCwd: true });
+  const logs = [];
+  const { s, events, until } = harness({ sdk, extra: { retryMs: 10, log: (m) => logs.push(m) } });
+  rmSync(s.o.cwd, { recursive: true, force: true });
+  s.start(text('hi'));
+  await until(() => events.some((e) => e.k === 'fault'));
+  const f = events.find((e) => e.k === 'fault');
+  assert.equal(f.code, 'preflight_failed');
+  assert.match(f.detail, /^working directory missing: .* does not exist, so Claude Code could not start in it/);
+  assert.ok(f.detail.includes(LAUNCH_FAILED), 'the SDK message whole, not clipped at 200 characters');
+  assert.match(f.detail, /cwd .* is MISSING/);
+  assert.match(f.detail, /no stderr/);
+  assert.equal(sdk.calls.queries.length, 2, 'tried twice');
+  assert.equal(sdk.calls.prompts.length, 0, 'no prompt was ever sent');
+  assert.equal(logs.filter((l) => /preflight failed \(attempt [12]\)/.test(l)).length, 2);
+});
+
+test('a transient launch failure is retried once after a pause; the session then runs normally, its prompt sent once', async () => {
+  const sdk = fakeSdk({ failLaunches: 1 });
+  const { s, events, until } = harness({ sdk, extra: { retryMs: 10 } });
+  s.start(text('hi'));
+  await until(() => s.status === 'idle');
+  assert.equal(events.filter((e) => e.k === 'fault').length, 0);
+  assert.equal(sdk.calls.queries.length, 2);
+  assert.equal(sdk.calls.prompts.length, 1, 'the failed attempt never took the prompt');
+  s.close();
+});
+
+test('the launch detail carries the process exit code and stderr tail when the spawner saw them', async () => {
+  const sdk = fakeSdk({ failLaunches: 2 });
+  const { s, events, until } = harness({ sdk, extra: { retryMs: 10 } });
+  const q0 = sdk.query;
+  sdk.query = (a) => { const q = q0(a); s.proc = { pid: 4242, exitCode: 3221225794, signal: null, stderr: 'Error: EPERM: operation not permitted, open settings.json', error: null }; return q; };
+  s.start(text('hi'));
+  await until(() => events.some((e) => e.k === 'fault'));
+  const f = events.find((e) => e.k === 'fault');
+  assert.match(f.detail, /^could not read Claude Code's account state: Claude Code process exited with code 3221225794 \[/);
+  assert.match(f.detail, /exit code 3221225794/);
+  assert.match(f.detail, /cwd .* exists/);
+  assert.match(f.detail, /stderr: Error: EPERM/);
+});
+
+test('a session whose preparation (the worktree) fails is a visible worktree_missing fault; no process starts', async () => {
+  const sdk = fakeSdk();
+  const { s, events, until } = harness({ sdk, extra: { prepare: async () => { throw new Error('worktree missing and could not be restored: no local branch x; no remote origin; none of main exists to start a fresh worktree from'); } } });
+  s.start(text('hi'));
+  await until(() => events.some((e) => e.k === 'fault'));
+  const f = events.find((e) => e.k === 'fault');
+  assert.equal(f.code, 'worktree_missing');
+  assert.match(f.detail, /worktree missing and could not be restored: no local branch x/);
+  assert.equal(sdk.calls.queries.length, 0);
 });

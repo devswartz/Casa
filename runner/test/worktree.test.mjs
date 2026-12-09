@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { slug } from '../src/worktree.mjs';
+import { slug, WorktreeLocks } from '../src/worktree.mjs';
 
 import { GIT_ENV, git, makeRepo } from './git-repo.mjs';
 
@@ -126,4 +126,62 @@ test('a branch with no new commits is deleted on cleanup', async () => {
   const w = await wt.create({ top: repo, project: 'p', id: 'ffff0001', task: 'f', fromBranch: 'main' });
   const c = await wt.cleanup({ top: repo, path: w.path, branch: w.branch, keepIfAhead: 'main' });
   assert.deepEqual(c, { removed: true, kept: [], branchDeleted: true });
+});
+
+test('restore: its branch, else origin/<branch>, else fresh from a fallback; nothing at all is an error with every reason', async () => {
+  const { base, repo, wt } = makeRepo();
+  const origin = join(base, 'origin.git');
+  git(base, 'init', '-q', '--bare', origin);
+  git(repo, 'remote', 'add', 'origin', origin);
+  const w = await wt.create({ top: repo, project: 'p', id: 'rst00001', task: 'restore me', fromBranch: 'main' });
+  writeFileSync(join(w.path, 'n.txt'), 'n\n');
+  git(w.path, 'add', 'n.txt'); git(w.path, 'commit', '-q', '-m', 'n');
+  const tip = git(w.path, 'rev-parse', 'HEAD');
+  git(repo, 'push', '-q', 'origin', w.branch);
+  git(repo, 'worktree', 'remove', w.path);
+  let r = await wt.restore({ top: repo, path: w.path, branch: w.branch, fallback: ['main'] });
+  assert.equal(r.how, 'branch');
+  git(repo, 'worktree', 'remove', w.path);
+  git(repo, 'branch', '-D', w.branch);
+  git(repo, 'update-ref', '-d', `refs/remotes/origin/${w.branch}`);
+  r = await wt.restore({ top: repo, path: w.path, branch: w.branch, fallback: ['main'] });
+  assert.equal(r.how, 'origin', 'fetched from origin: not known locally');
+  assert.equal(git(w.path, 'rev-parse', 'HEAD'), tip);
+  git(repo, 'worktree', 'remove', w.path);
+  git(repo, 'branch', '-D', w.branch);
+  git(origin, 'branch', '-D', w.branch);
+  git(repo, 'update-ref', '-d', `refs/remotes/origin/${w.branch}`);
+  r = await wt.restore({ top: repo, path: w.path, branch: w.branch, fallback: [null, 'nope', 'main'] });
+  assert.equal(r.how, 'fresh');
+  assert.equal(r.from, 'main');
+  assert.equal(git(w.path, 'rev-parse', 'HEAD'), git(repo, 'rev-parse', 'main'));
+  git(repo, 'worktree', 'remove', w.path);
+  git(repo, 'branch', '-D', w.branch);
+  await assert.rejects(wt.restore({ top: repo, path: w.path, branch: w.branch, fallback: ['nope'] }), /no local branch casa\/rst00001-restore-me; origin has no .*; none of nope exists to start a fresh worktree from/);
+  assert.equal(existsSync(w.path), false);
+});
+
+test('WorktreeLocks: one at a time per key, other keys free; intents and settle', async () => {
+  const L = new WorktreeLocks();
+  const order = [];
+  let open;
+  const a = L.run('k', () => new Promise((r) => { open = r; })).then(() => order.push('release'));
+  const b = L.run('k', () => { order.push('launch'); });
+  await L.run('other', () => order.push('other'));
+  assert.deepEqual(order, ['other']);
+  assert.ok(L.busy('k'));
+  const drop = L.intend('k');
+  assert.equal(L.pending('k'), 1);
+  assert.ok(L.touchedAt('k') > 0);
+  open();
+  await Promise.all([a, b]);
+  assert.deepEqual(order, ['other', 'release', 'launch']);
+  await L.settle('k');
+  assert.equal(L.busy('k'), false);
+  drop(); drop();
+  assert.equal(L.pending('k'), 0);
+  // A throwing holder does not jam the chain.
+  await assert.rejects(L.run('k', () => { throw new Error('x'); }), /x/);
+  assert.equal(await L.run('k', () => 7), 7);
+  assert.equal(WorktreeLocks.key('C:\\Users\\X\\wt\\'), 'c:/users/x/wt');
 });

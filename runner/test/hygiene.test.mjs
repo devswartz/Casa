@@ -11,7 +11,7 @@ import { join } from 'node:path';
 import {
   DiskGuard, GB, Janitor, buildOutputs, dirSize, fmtGB, janitorMode, measureFree, releaseWorktree,
 } from '../src/hygiene.mjs';
-import { samePath } from '../src/worktree.mjs';
+import { samePath, WorktreeLocks } from '../src/worktree.mjs';
 import { git, makeRepo } from './git-repo.mjs';
 
 const put = (dir, rel, text = 'x') => { mkdirSync(join(dir, rel, '..'), { recursive: true }); writeFileSync(join(dir, rel), text); };
@@ -140,10 +140,10 @@ test('the main checkout is never touched', async () => {
 // ---------------------------------------------------------------- janitor ---
 
 const OLD = Date.now() - 3 * 24 * 3_600_000;
-function janitor(f, nodes, { live = [], liveDirs = [], mode = 'on' } = {}) {
+function janitor(f, nodes, { live = [], liveDirs = [], mode = 'on', locks } = {}) {
   const released = [];
   const j = new Janitor({
-    root: join(f.base, 'worktrees'), wt: f.wt, mode: () => mode,
+    root: join(f.base, 'worktrees'), wt: f.wt, mode: () => mode, locks,
     nodes: () => nodes, isLive: (sid) => live.includes(sid), liveDirs: () => liveDirs,
     onReleased: (n) => released.push(n.sid), projects: () => [{ name: 'Proj' }], slug: (n) => n.toLowerCase(),
   });
@@ -277,4 +277,40 @@ test('helpers: janitorMode, fmtGB, dirSize', async () => {
   put(f.base, 'sz/d/b', 'y'.repeat(500));
   assert.equal(await dirSize(join(f.base, 'sz')), 1500);
   assert.equal(await dirSize(join(f.base, 'nope')), 0);
+});
+
+test('janitor grace (Work PC 2026-12-09): never, aggressive or not, a worktree a session is starting in or whose worker was messaged in the last 10 min; under the shared lock', async () => {
+  const f = await fixture('grce0001');
+  git(f.repo, 'push', '-q', 'origin', f.w.branch);
+  age(f.w.path);
+  const node = { sid: 'grce0001-x', state: 'done', worktree: f.w.path, branch: f.w.branch, target: 'main', repo: f.repo, updated: OLD, lastTs: OLD, touchedAt: Date.now() - 60_000 };
+  const locks = new WorktreeLocks();
+  const { j, released } = janitor(f, [node], { locks });
+  const s1 = await j.run({ reason: 'disk low', aggressive: true });
+  assert.equal(s1.items[0].action, 'skipped');
+  assert.match(s1.items[0].why, /messaged or resumed in the last 10 min/);
+  node.touchedAt = Date.now() - 11 * 60_000;
+  // A launch pending in that worktree (the team's intent): skipped too.
+  const key = WorktreeLocks.key(f.w.path);
+  const drop = locks.intend(key, { touch: false });
+  const s2 = await j.run({ reason: 'disk low', aggressive: true });
+  assert.match(s2.items[0].why, /a session is starting in it/);
+  drop();
+  // A launch holding the lock: the pass waits for it, then decides on what is true THEN (the worker is working again).
+  let open;
+  const held = locks.run(key, () => new Promise((r) => { open = r; }));
+  const pass = j.run({ reason: 'disk low', aggressive: true });
+  await new Promise((r) => setTimeout(r, 50));
+  assert.ok(existsSync(f.w.path), 'nothing removed while the launch holds the lock');
+  node.state = 'working';
+  open();
+  await held;
+  const s3 = await pass;
+  assert.match(s3.items[0].why, /its worker is working/);
+  assert.ok(existsSync(f.w.path));
+  // Finished, past the grace, nothing pending: released as before.
+  node.state = 'done';
+  const s4 = await j.run({ reason: 'disk low', aggressive: true });
+  assert.equal(s4.items[0].action, 'removed', JSON.stringify(s4.items));
+  assert.deepEqual(released, ['grce0001-x']);
 });

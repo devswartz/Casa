@@ -957,8 +957,59 @@ stopped, or is merged (after the existing cleanup):
   as `disk` and in the stop detail / merge note. The runner log has a line per
   worktree. A report waits up to 2 min for it.
 - A released worker's manager can still `message_worker` it: its worktree is
-  put back on its branch at the same path (`Worktrees.restore`) and it
-  resumes there.
+  put back at the same path (`Worktrees.restore`) and it resumes there. See
+  "Release vs launch" below for the order of attempts.
+
+**Release vs launch** (Work PC, 2026-12-09). Worker 8a24158c's turn-end
+hygiene was removing its worktree while `message_worker`'s resume launched
+into it. Node's spawn reports a missing cwd as ENOENT, and the SDK words that
+as "Claude Code native binary at ...claude.exe exists but failed to launch".
+The fresh-session fallback then launched into the same missing folder.
+Now:
+
+- **One lock per worktree** (`WorktreeLocks` in `src/worktree.mjs`, keyed by
+  path, shared by the team and the janitor). Turn-end hygiene, stop/merge
+  cleanup, each janitor item, and the reaper at session end each run under
+  it. So does every launch's preparation.
+- **Launch intent.** A team node's session registers an intent synchronously
+  when the runner creates it (`Team.prepareLaunch`). `message_worker` and
+  `continueFresh` do the same before their first await. A release that gets
+  the lock while any intent is held does nothing and logs `left alone: a
+  session is starting in it`. A turn-end release also skips a worker that
+  is no longer finished (its manager messaged it again) and a worktree
+  another worker continues in. A launch waits for an in-flight release, then
+  restores.
+- **Before ANY team node's process spawns** (`message_worker`, a restart
+  resume, Devon's Resume, an auto-resume, a pause resume, `continueFresh`),
+  its worktree is checked. If it is valid and registered, the launch goes
+  ahead at once (synchronously). If not, `Worktrees.restore` tries, in order:
+  1. its local branch at the same path;
+  2. `origin/<branch>` (fetched if not known locally), which recreates the
+     local branch;
+  3. a **fresh** branch of the same name from its merge target, then the main
+     checkout's branch, then `main`/`master`.
+
+  On case 3 the manager is told `its work is merged (branch X no longer
+  exists here or on origin); continuing in a fresh worktree from main`, and
+  the worker gets a `[casa]` note. A non-empty folder that is not a worktree
+  is never touched. Failing all of these is a `worktree_missing` fault,
+  `worktree missing and could not be restored: <every reason>`, with no
+  launch. `message_worker` returns that as its error.
+- **Janitor grace.** A worktree whose worker was messaged or resumed in the
+  last 10 min (`GRACE_MS`; `touchedAt`, the resume attempt, or the lock's
+  last intent) is never released, aggressive or not. Neither is one with a
+  pending launch. Each item re-reads the team's nodes under its lock.
+- **Launch failures in full.** A preflight that fails is tried once more
+  after 2 s (`RETRY_MS`; not for "No conversation found", which is
+  deterministic). The retry runs the preparation again, so a vanished
+  worktree is put back. The fault detail (up to 4000 chars; whole in
+  runner.log as `preflight failed (attempt N): ...`) keeps the SDK's message
+  unclipped. It adds the error code and syscall, the process's exit code
+  and stderr tail (workers: from the spawner; others: the SDK's `stderr`
+  callback), and `cwd <path> exists|is MISSING`. With the cwd missing the
+  detail starts `working directory missing: <cwd> does not exist, so Claude
+  Code could not start in it`. The manager's `failed:` / fresh-session
+  messages carry up to 2000 chars of it.
 
 **Janitor** (`Janitor`), 2 min after start and then daily: every directory
 under `worktreeRoot/<project>/` that belongs to a FINISHED worker (`done`,
@@ -966,7 +1017,9 @@ under `worktreeRoot/<project>/` that belongs to a FINISHED worker (`done`,
 the release above. Skipped: a worker that is working, asking, blocked,
 paused or about to be resumed; one with an open session; any worktree a live
 session's cwd is inside; anything touched in the last 24 h (the worker's last
-activity, its HEAD and HEAD reflog) unless the disk is low. An **orphan**
+activity, its HEAD and HEAD reflog) unless the disk is low; and, even when
+the disk is low, anything with a launch pending or messaged/resumed in the
+last 10 min. An **orphan**
 (no team node) is released only when pushed/merged and clean; when the disk is
 low its build outputs are cleaned too. Each pass measures bytes per project;
 the hello's `worktrees` carries `{mode, running, at, bytes, projects:
