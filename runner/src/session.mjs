@@ -205,8 +205,27 @@ export class RunnerSession {
       // Every session also carries the kill guard (src/killguard.mjs): no
       // shell command may kill the runner by name or pid. Same group as the
       // gate; a deny from either wins.
-      hooks: { PreToolUse: [{ hooks: [this.killGuard, ...(x?.preToolUse ? [(input, _id, opts) => x.preToolUse(input, opts)] : [])] }] },
+      hooks: this.hooks(x),
+      // A worker's process at lower priority, its pid known for the reaper (src/procguard.mjs).
+      ...(this.o.spawner ? { spawnClaudeCodeProcess: this.o.spawner } : {}),
       ...(this.o.resume ? { resume: this.sid } : { sessionId: this.sid, ...(this.o.title ? { title: this.o.title } : {}) }),
+    };
+  }
+
+  /**
+   * PreToolUse: the kill guard and the top manager's gate in one group; a
+   * worker's heavy guard (src/heavy.mjs) in its own, with a timeout longer
+   * than its wait. PostToolUse(Failure): the heavy guard releases its slot.
+   */
+  hooks(x) {
+    const h = this.o.heavy;
+    const pre = [{ hooks: [this.killGuard, ...(x?.preToolUse ? [(input, _id, opts) => x.preToolUse(input, opts)] : [])] }];
+    if (!h) return { PreToolUse: pre };
+    const post = [{ hooks: [async (input, id) => h.post(input, id)] }];
+    return {
+      PreToolUse: [...pre, { hooks: [(input, id, opts) => h.pre(input, id, opts)], timeout: Math.ceil(h.waitMs / 1000) + 60 }],
+      PostToolUse: post,
+      PostToolUseFailure: post,
     };
   }
 
@@ -278,6 +297,7 @@ export class RunnerSession {
     if (m.type === 'system' && m.subtype === 'background_tasks_changed') {
       // A level signal: replace the set. Ambient tasks (watchers) are not work.
       this.bg = new Set((m.tasks ?? []).filter((t) => !t.ambient).map((t) => t.task_id));
+      try { this.o.heavy?.bgTasks((m.tasks ?? []).map((t) => t.task_id)); } catch { /* bookkeeping only */ }
       if (!this.bg.size && this.status === 'idle') this.armIdle();
       return;
     }
@@ -296,6 +316,7 @@ export class RunnerSession {
     }));
     for (const e of events) this.o.emit(e);
     if (m.type === 'result') {
+      try { this.o.heavy?.turnEnded(); } catch { /* bookkeeping only */ }
       // Before the status change: auto-resume (src/autoresume.mjs) and the
       // team (turnEnded) both read `limited`.
       if (this.hitLimit) {
@@ -439,7 +460,11 @@ export class RunnerSession {
     Promise.resolve(this.q?.interrupt?.()).catch(() => {}).finally(() => { try { this.q?.return?.(); } catch { /* gone */ } });
   }
 
-  cleanup() { clearTimeout(this.idleTimer); this.closed = true; }
+  cleanup() {
+    clearTimeout(this.idleTimer);
+    this.closed = true;
+    try { this.o.heavy?.ended(); } catch { /* bookkeeping only */ }
+  }
 
   // --------------------------------------------------------- show_user ---
   async showUser({ path, caption }) {

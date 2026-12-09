@@ -18,8 +18,13 @@ import { addProject, applyLimits, checkLimits, checkProject, loadLimits, saveLim
 import { listDirs, makeDir } from './browse.mjs';
 import { ACTIVE, MANAGER_MODE, PAUSE_DETAIL, Team, TEAM_DEFAULTS, textOfContent } from './team.mjs';
 import { Worktrees, slug as wtSlug } from './worktree.mjs';
-import { AGGRESSIVE_GAP_MS, DISK_TICK_MS, DiskGuard, JANITOR_EVERY_MS, JANITOR_START_DELAY_MS, Janitor, fmtGB, janitorMode, releaseWorktree } from './hygiene.mjs';
+import { AGGRESSIVE_GAP_MS, DISK_TICK_MS, DiskGuard, FINISHED, JANITOR_EVERY_MS, JANITOR_START_DELAY_MS, Janitor, fmtGB, janitorMode, releaseWorktree } from './hygiene.mjs';
 import { digest, gitState, saveDoc } from './handoff.mjs';
+import { HeavyGuard, HeavySlots, heavyConfig } from './heavy.mjs';
+import { LoadMonitor } from './load.mjs';
+import { listProcesses, makeSpawner, reapWorker, workerPriority } from './procguard.mjs';
+import { ancestorPids } from './killguard.mjs';
+import { samePath } from './worktree.mjs';
 import { AccountBook } from './accounts.mjs';
 import { overageOf, windowsOf } from './normalize.mjs';
 import { EXIT_UPDATED, UpdateRefused } from './update.mjs';
@@ -295,6 +300,93 @@ export class Runner {
     });
     this.team = this.c.teams !== false ? this.makeTeam() : null;
     this.makeHygiene();
+    this.makeProcGuard();
+  }
+
+  // --------------------------------------------------- worker processes ---
+  /**
+   * Worker priority, heavy-command slots, the reaper and the CPU monitor
+   * (src/procguard.mjs, src/heavy.mjs, src/load.mjs). Slots live in
+   * `heavy-slots/` beside the runner's data (config "heavyDir"); without a
+   * data dir, or with heavySlots 0, there is no heavy guard.
+   */
+  makeProcGuard() {
+    const warn = (m) => this.log(`WARNING ${m}`);
+    this.workerPriority = workerPriority(this.o.parentEnv, this.c, warn);
+    const hc = heavyConfig(this.o.parentEnv, this.c, warn);
+    this.heavyWaitMs = hc.waitMs;
+    const dataDir = this.o.configPath ? dirname(this.o.configPath) : this.c.teamStateFile ? dirname(String(this.c.teamStateFile)) : null;
+    const dir = this.c.heavyDir ?? (dataDir ? join(dataDir, 'heavy-slots') : null);
+    this.heavy = null;
+    if (dir && hc.slots > 0) {
+      try {
+        this.heavy = new HeavySlots({ dir, slots: hc.slots, log: this.log });
+        this.heavy.list();   // drops slots a previous runner process left
+      } catch (e) { warn(`heavy guard off: ${e.message}`); this.heavy = null; }
+    }
+    this.workerPids = new Map();   // sid -> pid of its Claude Code process (workers only)
+    this.loadMon = new LoadMonitor({ log: this.log, onChange: () => this.sendDisk(), ...(this.o.loadMonitor ?? {}) });
+    this.log(`worker processes: priority ${this.workerPriority}; heavy slots ${this.heavy ? `${hc.slots} (wait ${Math.round(hc.waitMs / 1000)} s)` : 'off'}`);
+  }
+
+  /** A worker (not a manager, not a phone chat) of this runner's team. */
+  workerNode(sid) {
+    const n = this.team?.get(sid);
+    return n && n.parent && n.role !== 'manager' ? n : null;
+  }
+
+  /** For the hello and `disk` frames: CPU, load, node processes, heavy slots, worker priority. */
+  loadView() {
+    return { ...this.loadMon.view(), heavy: this.heavy?.view() ?? null, priority: this.workerPriority };
+  }
+
+  /**
+   * Kill what a worker left running (src/procguard.mjs reapWorker): its
+   * session is closed first (up to 8 s), then the tree of its Claude Code
+   * process, its process group, and (with `sweep`) whatever runs in its
+   * worktree. Never the runner, its ancestors, another session's tree, or
+   * anything in the main checkout. Never throws.
+   */
+  async reapNode(n, { sweep = true } = {}) {
+    try {
+      const s = this.live(n.sid);
+      if (s) s.reaped = true;   // its session end need not reap again
+      if (s && !s.closed) {
+        s.close('closed');
+        await Promise.race([s.done, new Promise((r) => { const t = setTimeout(r, this.o.reapCloseMs ?? 8000); t.unref?.(); })]);
+      }
+      const pid = this.workerPids.get(n.sid) ?? null;
+      const dir = sweep && n.worktree && !(n.repo && samePath(n.worktree, n.repo)) && !(this.c.projects ?? []).some((p) => samePath(p.path, n.worktree)) ? n.worktree : null;
+      if (!pid && !dir) return null;
+      const r = await this.reap({ pid, self: true, dir });
+      if (pid) this.workerPids.delete(n.sid);
+      return r;
+    } catch (e) { this.log(`reap ${n.sid.slice(0, 8)} failed: ${e?.message ?? e}`); return null; }
+  }
+
+  /** reapWorker with the runner's protections: itself, its ancestors, and every other session's process tree. */
+  reap(o) {
+    const own = new Set([...this.workerPids.entries()].filter(([sid]) => this.live(sid) && !this.live(sid).closed).map(([, pid]) => pid));
+    own.delete(o.pid);
+    return (this.o.reap ?? reapWorker)({
+      pidMatch: /claude/i,   // a pid reused by something else since is not ours
+      ...o,
+      protect: ancestorPids(),
+      // The runner's other children (managers, phone chats, other workers) and their trees.
+      others: (procs) => [...new Set([...procs.filter((p) => p.ppid === process.pid && p.pid !== o.pid).map((p) => p.pid), ...own])],
+      list: (a) => this.processList(a),
+      log: this.log,
+    });
+  }
+
+  /** One process list serves every reap within 10 s (a janitor pass reaps many worktrees; on Windows each list is a CIM query). */
+  processList(a) {
+    const now = Date.now();
+    if (this.procCache && now - this.procCache.at < 10_000) return this.procCache.list;
+    const list = (this.o.listProcesses ?? listProcesses)(a);
+    this.procCache = { at: now, list };
+    list.catch(() => { if (this.procCache?.list === list) this.procCache = null; });
+    return list;
   }
 
   // ------------------------------------------------------ disk hygiene ---
@@ -312,6 +404,7 @@ export class Runner {
       nodes: () => (this.team ? [...this.team.nodes.values()] : []),
       isLive: (sid) => !!this.live(sid),
       liveDirs: () => [...this.sessions.values()].filter((s) => !s.closed).map((s) => s.o.cwd).filter(Boolean),
+      reap: (dir, node) => (node ? this.reapNode({ ...node, worktree: dir }) : this.reap({ dir })),
       onReleased: (n, r) => { n.worktreeGone = true; n.released = { at: Date.now(), freed: r.freed ?? 0 }; this.team?.save(); },
       projects: () => this.c.projects, slug: (name) => wtSlug(name, 40),
     });
@@ -331,9 +424,10 @@ export class Runner {
       this.janitorTimer.unref?.();
     }, this.o.janitorDelayMs ?? JANITOR_START_DELAY_MS);
     this.janitorTimer.unref?.();
+    this.loadMon.start(this.o.loadSampleMs);
   }
 
-  stopHygiene() { clearInterval(this.diskTimer); clearTimeout(this.janitorTimer); clearInterval(this.janitorTimer); this.hygieneOn = false; }
+  stopHygiene() { clearInterval(this.diskTimer); clearTimeout(this.janitorTimer); clearInterval(this.janitorTimer); this.loadMon?.stop(); this.hygieneOn = false; }
 
   /** One measurement: low disk starts an aggressive janitor; critical warns every live manager once. */
   async diskTick() {
@@ -377,8 +471,9 @@ export class Runner {
 
   /** Disk hygiene for one finished or stopped worker (Team o.release). null when off. */
   async releaseNode(n, cleanup = null) {
-    if (this.hygieneMode === 'off') return null;
-    return releaseWorktree(this.hygieneWt, { dir: n.worktree, branch: n.branch, targets: [n.target], top: n.repo, cleanup, dry: this.hygieneMode === 'dry', log: this.log });
+    // Leftover processes first, whatever the janitor mode: they eat CPU and, on Windows, lock files the removal needs.
+    if (this.hygieneMode === 'off') { await this.reapNode(n); return null; }
+    return releaseWorktree(this.hygieneWt, { dir: n.worktree, branch: n.branch, targets: [n.target], top: n.repo, cleanup, reap: () => this.reapNode(n), dry: this.hygieneMode === 'dry', log: this.log });
   }
 
   /** For the hello and `disk` frames. */
@@ -390,7 +485,7 @@ export class Runner {
 
   sendDisk() {
     if (!this.casaFeatures.includes('disk1')) return;
-    try { this.o.link.send({ type: 'disk', disk: this.diskView(), worktrees: this.janitor.view() }); } catch { /* the next hello carries it */ }
+    try { this.o.link.send({ type: 'disk', disk: this.diskView(), worktrees: this.janitor.view(), load: this.loadView() }); } catch { /* the next hello carries it */ }
   }
 
   makeTeam() {
@@ -496,6 +591,7 @@ export class Runner {
       pause: this.pauseView(),
       disk: this.diskView(),
       worktrees: this.janitor?.view() ?? null,
+      load: this.loadMon ? this.loadView() : null,
       ...(this.c.projectLimitsFile ? { project_limits: this.projectLimitsList() } : {}),
       live: [...this.sessions.values()].filter((s) => !s.closed).map((s) => ({
         sid: s.sid, status: s.status, mode: s.mode, model: s.model, asks: s.pendingAsks(),
@@ -610,7 +706,12 @@ export class Runner {
     if (pick.reason && !(resume && before && before !== acct)) this.emitFor(sid)({ k: 'note', ...(pick.warn ? { level: 'warn' } : {}), text: `Running on the ${acct} account: ${pick.reason}.` });
     this.book.setSessionAccount(sid, acct);
     this.team?.setAccount?.(sid, acct, pick.reason);
+    // A worker: lower priority, its pid known to the reaper, the heavy guard on its shell commands.
+    const wn = extras === WRITER_EXTRAS ? null : this.workerNode(sid);
+    const spawner = wn && !this.o.noSpawner ? makeSpawner({ level: this.workerPriority, log: this.log, onSpawn: (pid) => { s.pid = pid; this.workerPids.set(sid, pid); } }) : null;
+    const heavy = wn && this.heavy ? new HeavyGuard({ slots: this.heavy, sid, owner: `${wn.project ?? 'worker'} ${sid.slice(0, 8)}`, waitMs: this.heavyWaitMs, log: this.log }) : null;
     const s = new RunnerSession({
+      spawner, heavy,
       sid, cwd, mode, model, title, resume,
       extras: extras ?? this.team?.extrasFor(sid) ?? null,
       sdk: this.o.sdk, z: this.o.z, log: this.log,
@@ -636,6 +737,14 @@ export class Runner {
       if (current) this.sessions.delete(sid);
       this.noteBusy();
       if (current) this.team?.sessionEnded(sid, s.status, { fault: s.faulted ?? null, detail: s.statusDetail ?? null });
+      // A worker's process is gone: what it left running in its process tree
+      // or group goes too; its worktree as well once the worker is finished.
+      const pid = s.pid ?? null;
+      if (pid && !s.reaped) {
+        const n = this.team?.get(sid);
+        if (current && n && FINISHED.includes(n.state)) this.reapNode(n).catch(() => {});
+        else this.reap({ pid, self: true }).then(() => { if (this.workerPids.get(sid) === pid) this.workerPids.delete(sid); }).catch(() => {});
+      }
     });
     return s;
   }
