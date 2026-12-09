@@ -141,6 +141,30 @@ export function agentJobsDone(db: Database.Database, now = Date.now()): string[]
     .all(now - AGENT_JOB_GRACE_MS, ...TEAM_ACTIVE) as { id: string }[]).map((r) => r.id);
 }
 
+/** Worker states that mean the work is over. NOT 'lost' (needs a decision), 'rotated' or 'blocked'. */
+export const FINISHED_STATES = ['done', 'failed', 'stopped', 'merged'];
+
+/**
+ * Finished workers / sub-managers quiet for `days` days: what the bulk
+ * "archive old" archives. Hide-only (archived = 1, like any archive). A row
+ * qualifies only when it is a worker (parent_id set, so never a top manager
+ * or a phone chat), its team_state is finished, its process is not open, it
+ * has nothing pending, and nothing under it is unfinished (a sub-manager with
+ * a live team is kept). Lost/error rows with an unfinished state are kept.
+ */
+export function oldFinishedWorkers(db: Database.Database, days: number, now = Date.now()): SessionRow[] {
+  const all = db.prepare(`SELECT s.*, (SELECT COUNT(*) FROM claude_pending p WHERE p.session_id = s.id) AS pending FROM claude_sessions s WHERE s.archived = 0 AND s.parent_id IS NOT NULL`).all() as SessionRow[];
+  const done = (m: SessionRow) => FINISHED_STATES.includes(String(m.team_state)) && !LIVE.includes(m.status) && !(m.pending > 0);
+  const byId = new Map(all.map((m) => [m.id, m]));
+  const blocked = new Set<string>();   // ancestors of anything unfinished
+  for (const m of all) {
+    if (done(m)) continue;
+    for (let p = m.parent_id, n = 0; p && n < 50 && !blocked.has(p); p = byId.get(p)?.parent_id ?? null, n += 1) blocked.add(p);
+  }
+  const cutoff = now - days * 86_400_000;
+  return all.filter((m) => done(m) && !blocked.has(m.id) && m.last_activity < cutoff);
+}
+
 // ------------------------------------------------------------- projects ---
 
 export interface HiddenProject { runner: string; project: string; hidden_at: number | null; hidden_by: string | null }

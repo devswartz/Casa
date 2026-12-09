@@ -84,7 +84,7 @@ test('Archive: its own page off the home; moved sessions link where they went; t
   const ext = { lab: { sessions: [{ id: 't3', title: 'quiet', cwd: '/h', last: Date.now() - 600_000 }, { id: 't4', title: 'busy', cwd: '/h', last: Date.now(), live: true }], older: true } };
   const list = listHtml(ov, ext, Date.now());
   assert.match(list, /data-archive-page/, 'the home ends in an Archive row');
-  assert.match(list, /data-terminals>All 2</, 'the Terminals page has the rest, and older pages');
+  assert.match(list, /data-terminals>All 2 \(history\)</, 'the Terminals page has the rest, and older pages');
   assert.doesNotMatch(list, /data-sel=|data-select|data-filter/, 'no select mode or filter on the home: swipe and Archive all live on the Terminals page');
 });
 

@@ -2022,7 +2022,7 @@ function claudePaintSide() {
 
 /** What the home draws beyond the overview: whether Projects is in Edit, and whether its older rows are open. */
 function claudeListUi() {
-  return { edit: CL.ui.edit, older: CL.ui.older };
+  return { edit: CL.ui.edit, older: CL.ui.older, oldArch: CL.ui.oldArch };
 }
 
 /**
@@ -2616,6 +2616,7 @@ function claudeWire(el) {
     const rp = t.closest('[data-rpause],[data-rpause-cancel],[data-rpause-stop],[data-rpause-keep]');
     if (rp) { if (!rp.disabled) runnerPauseClick(rp); return; }
     if (t.closest('[data-proj-edit]')) { CL.ui.edit = !CL.ui.edit; claudeRepaintLists(); return; }
+    if (t.closest('[data-arch-old],[data-arch-old-yes],[data-arch-old-cancel]')) { archiveOldClick(t); return; }
     if (t.closest('[data-proj-older]')) { CL.ui.older = !CL.ui.older; claudeRepaintLists(); return; }
     const bo = t.closest('[data-browse-open],[data-browse-go],[data-browse-pick],[data-browse-close],[data-browse-mk],[data-browse-mk-create],[data-browse-mk-cancel]');
     if (bo && t.closest('form[data-form="newproj"]')) { if (!bo.disabled) claudeBrowse(bo); return; }
@@ -3277,6 +3278,21 @@ async function claudeArchive(id) {
     if (CL.sid === id || (CL.session && CL.session.root_id === id)) goBack(CLNAV);
   };
   confirmSheet({ ...archiveConfirm(s, plan), onYes: () => go(false) });
+}
+
+/** Bulk "archive finished workers older than 5 days": count first (dry run), then an inline confirm. */
+async function archiveOldClick(t) {
+  const post = (dry) => apiJson('/api/v1/claude/archive-old', { method: 'POST', body: JSON.stringify({ days: 5, dry_run: dry }) });
+  const paint = (st) => { CL.ui.oldArch = st; claudeRepaintLists(); };
+  if (t.closest('[data-arch-old-cancel]')) { paint(undefined); return; }
+  try {
+    if (t.closest('[data-arch-old]')) { paint({ busy: true }); const d = await post(true); paint({ n: d.count }); return; }
+    paint({ ...CL.ui.oldArch, busy: true });
+    const d = await post(false);
+    paint(undefined);
+    banner(`Archived ${d.count} finished worker${d.count === 1 ? '' : 's'}.`, 'ok');
+    try { CL.ov = await apiJson('/api/v1/claude'); claudeRepaintLists(); } catch { /* the overview frame follows */ }
+  } catch (err) { paint({ error: `Not archived: ${err.message}` }); }
 }
 
 async function claudeArchivedAct(path, opts, what) {

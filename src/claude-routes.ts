@@ -19,7 +19,7 @@ import {
   AGENT_NAME, DrainingError, EVENT_PAGE, emptyPrompt, limitsProblem, LiveSessionsError, MODES, PAUSE_DEFAULT_MIN, PAUSE_MAX_MIN, ManagerExistsError, OfflineError, ProjectAddError, ReadOnlyError, RunnerBusyError, UpdateUnavailableError, WakeUnavailableError, WorkerReadOnlyError, teamView, teamUsage,
   type ClaudeHub, type FileIn, type ImageIn, type Mode, type SessionRow,
 } from './claude.js';
-import { archivePlan, canRetire, deleteTree, treeOf, deletedIds, hiddenProjects, setArchived, setProjectHidden, stopTree, watchForWake } from './claude-archive.js';
+import { archivePlan, oldFinishedWorkers, canRetire, deleteTree, treeOf, deletedIds, hiddenProjects, setArchived, setProjectHidden, stopTree, watchForWake } from './claude-archive.js';
 
 const notFound = (reply: any) => reply.code(404).send({ error: 'not_found' });
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -678,6 +678,38 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
     // An older runner wakes the manager to report its stopped workers; catch that (see watchForWake).
     if (r.stopped && !r.retired) void watchForWake(hub!, row, r.mark);
     return { ok: true, archived: true, ids: plan.ids.length, stopped: r.stopped, closed: r.closed, retired: r.retired, forced: needsStop && !r.closed && !r.stopped && !r.retired };
+  });
+
+  /**
+   * Bulk "archive old": every finished worker / sub-manager (team_state done,
+   * failed, stopped, merged; never lost, never live, never a manager with a
+   * live team, never a top manager or phone chat) quiet for `days` days.
+   * Hide-only: sets the archived flag (reversible from Archive); no worktree,
+   * branch or transcript is touched, nothing is stopped or deleted.
+   * `dry_run` returns the counts and changes nothing. Admin; audited.
+   */
+  app.post<{ Body: { days?: number; dry_run?: boolean; from?: string; as?: string } }>('/api/v1/claude/archive-old', async (req, reply) => {
+    const p = gate(req, reply);
+    if (!p) return;
+    if (p.role !== 'admin') return reply.code(403).send({ error: 'admin_only', detail: 'archiving in bulk is an admin action' });
+    const agent = agentOf(p, req.body ?? {}, reply);
+    if (agent === false) return;
+    const days = Number(req.body?.days ?? 5);
+    if (!Number.isFinite(days) || days < 1 || days > 3650) return reply.code(400).send({ error: 'bad_days', detail: 'days: a number from 1 to 3650' });
+    const dry = req.body?.dry_run === true;
+    const rows = oldFinishedWorkers(hub!.store.db, days);
+    const by: Record<string, { runner: string; project: string | null; count: number }> = {};
+    for (const r of rows) { const k = `${r.runner}/${r.project ?? ''}`; (by[k] ??= { runner: r.runner, project: r.project ?? null, count: 0 }).count += 1; }
+    const groups = Object.values(by).sort((a, b) => b.count - a.count);
+    const runners: Record<string, number> = {};
+    for (const g of groups) runners[g.runner] = (runners[g.runner] ?? 0) + g.count;
+    const params = { days, dry_run: dry, count: rows.length };
+    if (agent) logAgent(p, req, agent, 'archive-old', params); else log(p, req, 'archive-old', params);
+    if (dry) return { ok: true, dry_run: true, days, count: rows.length, runners, projects: groups };
+    const ids = rows.map((r) => r.id);
+    setArchived(hub!.store.db, ids, true);
+    if (ids.length) { hub!.broadcastOverview(); void hub!.cancelArchivedResumes(); }
+    return { ok: true, dry_run: false, days, count: ids.length, runners, projects: groups, ids };
   });
 
   /**

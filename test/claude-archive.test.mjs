@@ -466,3 +466,29 @@ test('retire1 only applies to a manager: a plain live session is still closed wi
   assert.equal(r.reqs('stop_manager').length, 0);
   h.close();
 });
+
+test('archive-old: only finished, quiet workers; never live, lost, a live team, a manager or a phone chat; dry run changes nothing', async () => {
+  const { call, store, hub, r, mgr, close } = await withTree();
+  await spawn(r, F1, { parent: W1, root: mgr.id, depth: 2 });          // merged, under the LIVE sub-manager W1
+  await spawn(r, F2, { parent: mgr.id, root: mgr.id });                // lost
+  const REC = '77777777-aaaa-4aaa-8aaa-777777777777';
+  await spawn(r, REC, { parent: mgr.id, root: mgr.id });               // done, but recent
+  await r.ev(F1, { k: 'team', state: 'merged' }); await r.ev(F1, { k: 'status', status: 'done' });
+  await r.ev(F2, { k: 'team', state: 'lost' });
+  await r.ev(REC, { k: 'team', state: 'done' }); await r.ev(REC, { k: 'status', status: 'done' });
+  const chat = await hub.start({ runner: 'ct105', project: 'proj', text: 'chat', owner: 'devon' });
+  const day = 86_400_000;
+  const age = (id, days) => store.db.prepare('UPDATE claude_sessions SET last_activity = ? WHERE id = ?').run(Date.now() - days * day, id);
+  for (const id of [W1, SUBW, W2, F1, F2, mgr.id, chat.id]) age(id, 9);
+  age(REC, 1);
+  assert.equal((await call('POST', '/api/v1/claude/archive-old', { days: 0 })).statusCode, 400);
+  const dry = (await call('POST', '/api/v1/claude/archive-old', { days: 5, dry_run: true })).json();
+  assert.equal(dry.count, 2); assert.equal(dry.ids, undefined); assert.equal(dry.runners.ct105, 2);
+  assert.deepEqual(archivedFlags(store, [W2]), [0], 'a dry run changes nothing');
+  const res = (await call('POST', '/api/v1/claude/archive-old', { days: 5, from: 'agent', as: 'tester' })).json();
+  assert.deepEqual([...res.ids].sort(), [W2, F1].sort());
+  // F1 (merged) is archived while its sub-manager W1, which still has a live team, is kept; F2 is lost; REC is recent; the manager and the chat are not workers.
+  assert.deepEqual(archivedFlags(store, [W2, F1, F2, REC, W1, SUBW, mgr.id, chat.id]), [1, 1, 0, 0, 0, 0, 0, 0]);
+  assert.equal((await call('POST', '/api/v1/claude/archive-old', { days: 5, dry_run: true })).json().count, 0, 'idempotent');
+  close();
+});

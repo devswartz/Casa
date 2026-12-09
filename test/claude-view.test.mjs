@@ -172,7 +172,7 @@ test('the list is ONE list: casa\'s sessions and the machines\' own, interleaved
   const term = html.slice(html.indexOf('<b>In terminals</b>'));
   assert.ok(term.indexOf('terminal newest') < term.indexOf('terminal middle') && term.indexOf('terminal middle') < term.indexOf('>work<'));
   assert.doesNotMatch(term, /stale copy/, 'a taken-over session is casa\'s');
-  assert.match(term, /<span>1 live<\/span><button type="button" class="hact" data-terminals>All 3<\/button>/);
+  assert.match(term, /<span>1 live · 2 earlier<\/span><button type="button" class="hact" data-terminals>All 3 \(history\)<\/button>/);
   assert.doesNotMatch(html, /data-filter|cselhint|data-select/, 'no filter segment, no select hint');
 });
 
@@ -397,7 +397,9 @@ test('Projects: managers quiet for 24 h+ sit behind "See older (N)" and are all 
   const open = listHtml(ov, {}, NOW, {}, { older: true });
   assert.match(open, /Hide older/); assert.ok(open.includes('StaleOne') && open.includes('StaleTwo') && open.includes('FreshOne'));
   assert.ok(!listHtml({ ...ov, sessions: [ov.sessions[0]] }, {}, NOW).includes('See older'));
-  assert.match(listHtml({ ...ov, sessions_truncated: 3 }, {}, NOW), /3 older worker sessions not shown/);
+  assert.match(listHtml({ ...ov, sessions_truncated: 3 }, {}, NOW), /3 older worker sessions are kept out of this list\. Open a project for its full team, or archive the finished ones\./);
+  assert.match(listHtml({ ...ov, sessions_truncated: 3 }, {}, NOW), /data-arch-old>Archive finished workers older than 5 days/);
+  assert.match(listHtml({ ...ov, sessions_truncated: 3 }, {}, NOW, {}, { oldArch: { n: 12 } }), /Archive 12 finished workers older than 5 days\?[\s\S]*data-arch-old-yes[\s\S]*data-arch-old-cancel/);
 });
 
 test('"See older" toggles: every UI flag the click handler flips is handed to listHtml by claudeListUi', () => {

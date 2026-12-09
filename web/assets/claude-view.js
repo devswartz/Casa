@@ -737,6 +737,20 @@ export function homeTerminals(ov, ext = {}, now = Date.now()) {
   return { rows: [...m.live, ...recent], live: m.live.length, total: m.total };
 }
 
+/** Days after which a finished worker may be archived in bulk (POST /api/v1/claude/archive-old). */
+export const ARCHIVE_OLD_DAYS = 5;
+/** The quiet bulk-archive action under the truncated line. st: undefined | {busy} | {n} (asked, n = how many) | {error}. */
+export function archiveOldHtml(st) {
+  const d = ARCHIVE_OLD_DAYS;
+  if (st?.error) return `<p class="cline terr">${esc(st.error)}</p>`;
+  if (st && typeof st.n === 'number') {
+    if (!st.n) return `<p class="cline">No finished workers older than ${d} days.</p><p class="cline"><button type="button" class="hact" data-arch-old-cancel>OK</button></p>`;
+    return `<p class="cline">Archive ${st.n} finished worker${st.n === 1 ? '' : 's'} older than ${d} days? They are only hidden; Archive brings them back.</p>
+      <p class="cline"><button type="button" class="hact" data-arch-old-yes${st.busy ? ' disabled' : ''}>${st.busy ? 'Archiving…' : `Archive ${st.n}`}</button> <button type="button" class="hact" data-arch-old-cancel>Cancel</button></p>`;
+  }
+  return `<p class="cline"><button type="button" class="hact" data-arch-old${st?.busy ? ' disabled' : ''}>${st?.busy ? 'Counting…' : `Archive finished workers older than ${d} days`}</button></p>`;
+}
+
 const sec = (title, note = '', action = '') => `<div class="hsec"><b>${title}</b>${note !== '' ? `<span>${note}</span>` : ''}${action}</div>`;
 
 export function listHtml(ov, ext = {}, now = Date.now(), closed = {}, ui = {}) {
@@ -776,7 +790,7 @@ export function listHtml(ov, ext = {}, now = Date.now(), closed = {}, ui = {}) {
   const projSec = `${sec('Projects', projects.length || '', projActs ? `<span class="hacts">${projActs}</span>` : '')}
     ${projRows ? `<div class="hprojs">${projRows}</div>` : `<p class="hempty">${allProjects.length ? 'Nothing active in the last 24 hours.' : 'No projects yet. + starts one.'}</p>`}
     ${olderProjects.length ? `<button type="button" class="hact holder" data-proj-older aria-expanded="${!!ui.older}">${ui.older ? 'Hide older' : `See older (${olderProjects.length})`}</button>` : ''}
-    ${ov.sessions_truncated > 0 ? `<p class="cline">${ov.sessions_truncated} older worker session${ov.sessions_truncated === 1 ? '' : 's'} not shown here. Open a project for its full team.</p>` : ''}`;
+    ${ov.sessions_truncated > 0 ? `<p class="cline">${ov.sessions_truncated} older worker session${ov.sessions_truncated === 1 ? ' is' : 's are'} kept out of this list. Open a project for its full team, or archive the finished ones.</p>${archiveOldHtml(ui.oldArch)}` : ''}`;
 
   const usage = accountUsageCardsHtml(ov, now);
   const usageSec = usage ? `${sec('Usage', machinesDotsHtml(runners), '<button type="button" class="hact" data-usage>Details</button>')}${usage}` : '';
@@ -787,7 +801,7 @@ export function listHtml(ov, ext = {}, now = Date.now(), closed = {}, ui = {}) {
   const failed = runners.filter((r) => ext[r.id]?.error).map((r) => `${machineName(r, ov)}: ${ext[r.id].error}`);
   const trow = (r) => `<div class="trow${r.state === 'live' ? ' live' : ''}"><button class="tbody" type="button" data-ext-open="${esc(r.runner)}/${esc(r.id)}"><span class="tdot${r.state === 'live' ? ' run' : ''}"></span><b>${esc(r.title || 'Untitled')}</b><s>${esc([multi ? machineOf(ov, r.runner) : null, r.state === 'live' ? 'now' : agoShort(r.last, now), asleep(runners.find((x) => x.id === r.runner)) ? 'asleep' : null].filter(Boolean).join(' · '))}</s></button></div>`;
   const termSec = term.total || looking.length || failed.length
-    ? `${sec('In terminals', term.live ? `${term.live} live` : '', term.total ? `<button type="button" class="hact" data-terminals>All ${term.total}</button>` : '')}
+    ? `${sec('In terminals', `${term.live} live${term.total > term.live ? ` · ${term.total - term.live} earlier` : ''}`, term.total ? `<button type="button" class="hact" data-terminals>All ${term.total} (history)</button>` : '')}
     ${term.rows.length ? `<div class="term glass hterm">${term.rows.map(trow).join('')}</div>` : ''}
     ${failed.map((f) => `<p class="terr">Could not list terminal sessions on ${esc(f)}</p>`).join('')}
     ${looking.length ? `<p class="cline">Looking for terminal sessions on ${esc(looking.join(' and '))}…</p>` : ''}` : '';
