@@ -179,6 +179,27 @@ export function worktreeBranch(dir) {
 
 /** States running right now. */
 export const ACTIVE = new Set(['working', 'asking']);
+/** The state a worker's own report puts it in. */
+export const reportState = (r) => (r?.status === 'blocked' ? 'blocked' : r?.status === 'failed' ? 'failed' : 'done');
+
+/**
+ * A worker lost longer ago than this (its last activity) is never resumed by
+ * itself: its manager is told and decides (Notivelo, 2026-12-09: 21 workers
+ * lost across three Work PC crashes over two days).
+ */
+export const LOST_AUTO_MAX_AGE_MS = 24 * 3_600_000;
+/** When a lost worker last did anything: the moment it was lost, near enough. */
+export const lostSince = (n) => n.lastTs ?? n.updated ?? n.started ?? 0;
+
+/**
+ * Faults a RESUME can cause without anything being wrong with billing: the
+ * Claude Code process could not open the old conversation (its transcript is
+ * gone, or lives under another account's config), so the preflight found no
+ * process to ask. A resume that ends like this, before the model said a word,
+ * falls back to a fresh session (Team.continueFresh). Billing faults (API key,
+ * wrong credential, overage, mode mismatch) are final and never retried.
+ */
+export const FRESH_FAULTS = new Set(['preflight_failed', 'preflight_unreadable', 'not_init']);
 /** RunnerSession statuses mid-turn (runner.mjs MID_TURN; not imported: runner imports this file). */
 const MID_TURN = new Set(['starting', 'running', 'waiting']);
 const RELEASED = new Set(['merged', 'stopped', 'rotated']);
@@ -376,6 +397,21 @@ export class Team {
       // casa happened to resume it (2026-12-02, TV box). A manager an older
       // runner saved as lost is put back.
       if (!n.parent) { if (n.state === 'lost') { n.state = 'working'; n.detail = null; } }
+      // A worker that already called report is finished, whatever its state
+      // says: report() records the report at once but the state only follows
+      // at its turn end, so a runner that died in between left it "working"
+      // (then "lost"). Work PC 2026-12-07/08: ba07d384 and 8fa2b580 had
+      // reported done and sat lost for two days. message_worker clears the
+      // report, so a stored one is always the worker's latest word. Also
+      // repairs state files an older runner saved as lost.
+      else if (n.report && !n.report.synthetic && (ACTIVE.has(n.state) || n.state === 'lost')) {
+        n.state = reportState(n.report);
+        n.detail = `reported ${n.report.status} before the runner restarted`;
+        delete n.restartLost;
+        delete n.updateRestart;
+        // The sweep (resumeLost) tells casa and the manager once.
+        n.reportRepaired = this.now();
+      }
       else if (ACTIVE.has(n.state)) {
         n.state = 'lost';
         n.detail = n.updateRestart ? `the runner updated while this was running (${n.updateRestart.reason ?? 'runner update'})` : 'the runner restarted while this was running';
@@ -599,6 +635,8 @@ export class Team {
       if (m?.type === 'assistant') { n.paused = false; this.setState(n, 'working'); }
       else if (m?.type === 'system' && m.subtype === 'background_tasks_changed') this.setState(n, 'working', pausedDetail(this.o.live(n.sid)));
     }
+    // The resumed session is talking: the resume worked, nothing to fall back from.
+    if (m?.type === 'assistant' && n.resumeTry) delete n.resumeTry;
     if (m?.type === 'assistant' && !m.parent_tool_use_id) {
       const blocks = m.message?.content ?? [];
       const text = blocks.filter((b) => b.type === 'text').map((b) => b.text).join('\n').trim();
@@ -668,7 +706,7 @@ export class Team {
       return;
     }
     if (n.report) {
-      const state = n.report.status === 'blocked' ? 'blocked' : n.report.status === 'failed' ? 'failed' : 'done';
+      const state = reportState(n.report);
       this.setState(n, state, null, { report: n.report });
       const text = `reported ${n.report.status}: ${clipText(n.report.summary, 400)}`;
       // Finished (not blocked: that one waits for an answer in its worktree):
@@ -721,8 +759,12 @@ export class Team {
     this.save();
   }
 
-  /** A session ended (closed, error, fault). */
-  sessionEnded(sid, status) {
+  /**
+   * A session ended (closed, error, fault). `info`: the runner's view of how
+   * (`fault` {code, detail}, `detail` its last status detail), so the reason
+   * reaches the manager instead of a bare "(fault)".
+   */
+  sessionEnded(sid, status, info = {}) {
     const n = this.get(sid);
     if (!n || !n.parent) return;
     this.releaseAsks(n, 'Session closed.');
@@ -735,9 +777,23 @@ export class Team {
       if (n.detail !== PAUSE_DETAIL) this.setState(n, 'working', PAUSE_DETAIL);
       return;
     }
+    const reason = info?.fault ? `${info.fault.code}: ${clipText(info.fault.detail ?? '', 300)}` : info?.detail ? clipText(info.detail, 300) : '';
+    const said = `${status}${reason ? `: ${reason}` : ''}`;
+    // A RESUME that died before the model said a word (its old conversation
+    // could not be opened): carry on in a fresh session on the same branch.
+    const tried = n.resumeTry;
+    delete n.resumeTry;
+    if (tried && ACTIVE.has(n.state) && (status === 'error' || (status === 'fault' && FRESH_FAULTS.has(info?.fault?.code)))) {
+      this.continueFresh(n, `its old session could not be resumed (${said})`, tried).catch((e) => {
+        this.log(`fresh continuation of ${n.sid.slice(0, 8)} failed: ${e?.stack ?? e}`);
+        this.setState(n, 'failed', `its session stopped (${said}); a fresh session could not start: ${e?.message ?? e}`);
+        this.tell(n, { kind: 'failed', text: `failed: its Claude Code session could not be resumed (${said}) and a fresh session could not start: ${e?.message ?? e}` });
+      });
+      return;
+    }
     if (ACTIVE.has(n.state) && (status === 'fault' || status === 'error')) {
-      this.setState(n, 'failed', `its session stopped (${status})`);
-      this.tell(n, { kind: 'failed', text: `failed: its Claude Code session stopped (${status})` });
+      this.setState(n, 'failed', `its session stopped (${said})`);
+      this.tell(n, { kind: 'failed', text: `failed: its Claude Code session stopped (${said})` });
     } else if (n.state === 'working' && n.paused) {
       // Closed idle after a pause: nothing can resume it now but its manager.
       n.paused = false;
@@ -749,31 +805,55 @@ export class Team {
 
   // ------------------------------------------------- after a restart ---
   /**
-   * Workers the last runner process left mid-task (load() marked them lost):
-   * each is resumed once, in its own session and worktree, with a message
-   * saying the runner restarted, or, where that is not safe, left lost with
-   * the reason. Either way its direct parent hears it in a "[team]" update.
+   * The lost-worker sweep, at every runner start (main.mjs, via the runner's
+   * resumeLostWorkers) and on casa's "List lost workers" (op lost_workers):
+   *   - a worker the last process left mid-task (load() marked it lost,
+   *     restartLost) is resumed once, in its own session and worktree, with a
+   *     message saying the runner restarted; where that is not safe it stays
+   *     lost with the reason;
+   *   - a worker lost EARLIER (an older runner, an earlier crash) whose
+   *     manager was never told is handled the same way, once;
+   *   - either way, one lost longer than LOST_AUTO_MAX_AGE_MS ago is never
+   *     resumed by itself: it is listed as "needs your decision";
+   *   - a worker whose stored report load() let win (it had reported before
+   *     the crash) is told to casa and its manager as reported.
+   * Each direct parent hears about all of its workers in ONE "[team]"
+   * message (tell() + the wake debounce). Every worker is told once: the
+   * `lostNotified` mark is persisted, so a later start says nothing new.
    *
    * @param {object} [o]
    * @param {(n) => Promise<string|null>} [o.check]   the runner's say: a reason not to resume (preflight fault, account at its limit), or null
-   * @returns {Promise<Array<{sid:string, resumed:boolean, why?:string}>>}
+   * @param {(n) => object[]} [o.extra]   content queued for it when a pause stopped it
+   * @param {string|null} [o.project]   only this project's workers (casa's per-project button)
+   * @returns {Promise<Array<{sid:string, resumed:boolean, why?:string, decision?:true, reported?:string}>>}
    */
-  async resumeLost({ check = async () => null, extra = () => [] } = {}) {
+  async resumeLost({ check = async () => null, extra = () => [], project = null } = {}) {
     const out = [];
+    const mine = (n) => n.parent && (!project || n.project === project);
+    // Reported before the crash: done (or blocked/failed) after all. casa and the manager hear it once.
+    for (const n of [...this.nodes.values()].filter((x) => mine(x) && x.reportRepaired)) {
+      delete n.reportRepaired;
+      this.setState(n, n.state, n.detail, { report: n.report });
+      this.tell(n, { kind: 'report', text: `reported ${n.report.status} before the runner restarted (it was not marked finished then; it is now): ${clipText(n.report.summary, 400)}` });
+      out.push({ sid: n.sid, resumed: false, reported: n.report.status });
+    }
     // Parents first: a sub-manager carrying on is there to hear about its own workers.
-    const lost = [...this.nodes.values()].filter((n) => n.parent && n.restartLost && n.state === 'lost').sort((a, b) => (a.depth ?? 0) - (b.depth ?? 0));
+    const lost = [...this.nodes.values()].filter((n) => mine(n) && n.state === 'lost' && (n.restartLost || !n.lostNotified)).sort((a, b) => (a.depth ?? 0) - (b.depth ?? 0));
     for (const n of lost) {
-      const at = n.restartLost;
+      const at = n.restartLost ?? lostSince(n);
       delete n.restartLost;            // decided once per restart, whatever the outcome
       // A deliberate update (pause then update, or Update): said so, and its own allowance.
       const upd = n.updateRestart ?? null;
       delete n.updateRestart;
-      let why = this.restartBlock(n, upd);
+      const age = this.now() - lostSince(n);
+      const old = age > (this.o.lostMaxAgeMs ?? LOST_AUTO_MAX_AGE_MS);
+      let why = old ? `it was lost ${ago_(age)} ago (over 24 h), so it is not resumed by itself: needs your decision (message_worker to resume it, or stop_worker)` : this.restartBlock(n, upd);
       if (!why) { try { why = await check(n); } catch (e) { why = e?.message ?? String(e); } }
       if (!why) {
         const now = this.now();
         const key = upd ? 'updateResumes' : 'restartResumes';
         n[key] = [...(n[key] ?? []).filter((t) => now - t < RESTART_RESUME_WINDOW_MS), now];
+        delete n.lostNotified;
         this.setState(n, 'working', null);
         this.armBudget(n);
         const text = upd ? updateText(upd.at ?? at, upd.reason) : restartText(at);
@@ -782,7 +862,7 @@ export class Team {
           // A message that was queued for it when the pause stopped it rides along.
           let more = [];
           try { more = extra(n) ?? []; } catch { more = []; }
-          this.o.launch(n, [{ type: 'text', text }, ...more], { resume: true });
+          this.relaunch(n, [{ type: 'text', text }, ...more], 'restart');
         } catch (e) { why = `the resume failed: ${e?.message ?? e}`; this.log(`resume of ${n.sid.slice(0, 8)} failed: ${e?.stack ?? e}`); }
         if (!why) {
           this.log(`worker ${n.sid.slice(0, 8)} resumed after the runner ${upd ? 'update' : 'restart'}`);
@@ -792,20 +872,139 @@ export class Team {
           out.push({ sid: n.sid, resumed: true });
           continue;
         }
+        delete n.resumeTry;
         clearTimeout(this.timers.get(n.sid));
       }
-      const what = upd ? `the runner updated while this was running (${upd.reason ?? 'runner update'})` : 'the runner restarted while this was running';
+      // What happened, without a reason from an earlier sweep stacked on it.
+      const base = String(n.detail ?? '').split('; not resumed: ')[0] || 'the runner restarted while this was running';
+      const what = upd ? `the runner updated while this was running (${upd.reason ?? 'runner update'})` : base;
+      n.lostNotified = this.now();
       this.setState(n, 'lost', `${what}; not resumed: ${why}`);
       this.log(`worker ${n.sid.slice(0, 8)} NOT resumed after the runner ${upd ? 'update' : 'restart'}: ${why}`);
       const keep = n.branch ? ` Its branch ${n.branch}${n.worktree ? ` and worktree ${n.worktree}` : ''} are kept.` : '';
+      const when = ` (last active ${ago_(age)} ago)`;
       this.tell(n, { kind: 'restart', text: upd
-        ? `LOST: the runner updated while it was working (${upd.reason ?? 'runner update'}) and it was NOT resumed: ${why}.${keep}`
-        : `LOST: the runner restarted while it was working and it was NOT resumed: ${why}.${keep}` });
-      out.push({ sid: n.sid, resumed: false, why });
+        ? `LOST: the runner updated while it was working (${upd.reason ?? 'runner update'}) and it was NOT resumed${when}: ${why}.${keep}`
+        : `LOST: the runner restarted while it was working and it was NOT resumed${when}: ${why}.${keep}` });
+      out.push({ sid: n.sid, resumed: false, why, ...(old ? { decision: true } : {}) });
     }
-    if (!lost.length) return out;
+    if (!out.length) return out;
     this.save();
     return out;
+  }
+
+  /**
+   * Devon's Resume on a lost worker (casa's "Lost: needs resume" group, op
+   * resume_lost): its own session is resumed with the restart message (a
+   * resume that cannot open falls back to a fresh session), and its manager
+   * is told it was Devon.
+   */
+  resumeLostByDevon(sid) {
+    const n = this.get(sid);
+    if (!n || !n.parent) throw new Error('not a worker on this runner');
+    if (n.state !== 'lost') throw new Error(`this worker is ${n.state}, not lost`);
+    const s = this.o.live(sid);
+    if (s && !s.closed) throw new Error('its session is open already');
+    const was = n.detail;
+    const text = `${restartText(lostSince(n))} (Devon resumed you from casa.)`;
+    delete n.restartLost;
+    delete n.lostNotified;
+    this.setState(n, 'working', null);
+    this.armBudget(n);
+    this.o.emit(n.sid, { k: 'user', text, by: 'restart' });
+    try { this.relaunch(n, [{ type: 'text', text }], 'devon'); } catch (e) {
+      clearTimeout(this.timers.get(n.sid));
+      this.setState(n, 'lost', was);
+      throw new Error(`the resume failed: ${e?.message ?? e}`);
+    }
+    this.tell(n, { kind: 'restart', text: `Devon resumed it from casa (it was lost${was ? `: ${clipText(was, 200)}` : ''}); told to continue its task` });
+    return { resumed: true, sid };
+  }
+
+  /** Every worker currently lost (casa's "List lost workers"), newest first. */
+  lostList(project = null) {
+    const now = this.now();
+    return [...this.nodes.values()].filter((n) => n.parent && n.state === 'lost' && (!project || n.project === project))
+      .sort((a, b) => lostSince(b) - lostSince(a))
+      .map((n) => {
+        const age = now - lostSince(n);
+        const old = age > (this.o.lostMaxAgeMs ?? LOST_AUTO_MAX_AGE_MS);
+        return {
+          id: n.sid.slice(0, 8), sid: n.sid, title: n.title ?? null, project: n.project ?? null, manager: n.parent, branch: n.branch ?? null,
+          last_active: lostSince(n) || null, age_ms: age, reason: n.detail ?? null, notified: n.lostNotified ?? null,
+          auto_resume: old ? 'no: lost over 24 h ago, needs its manager\'s decision' : n.restartLost ? 'pending: decided at this start' : 'no: already decided (see reason)',
+        };
+      });
+  }
+
+  /**
+   * Resume a worker's own (closed) session with `content`. Marked, so a
+   * resume that dies before the model speaks falls back to a fresh session
+   * (sessionEnded -> continueFresh) instead of failing the worker.
+   */
+  relaunch(n, content, by) {
+    n.resumeTry = { at: this.now(), by, text: clipText(textOfContent(content), 4000) };
+    try { return this.o.launch(n, content, { resume: true }); } catch (e) { delete n.resumeTry; throw e; }
+  }
+
+  /**
+   * A worker whose session cannot be resumed carries on as a NEW worker
+   * (new session id, so no clash with the old transcript) in the same
+   * worktree and branch, briefed with its original task plus what the branch
+   * already has (commits, uncommitted files) and its last report and words.
+   * The old one is stopped with a pointer (`continuedAs`; its manager's
+   * message_worker/get_result/merge_worker on the old id reach the new one);
+   * its worktree passes to the new one. Its manager is told.
+   */
+  async continueFresh(old, why, tried = null) {
+    const sid = randomUUID();
+    const id = sid.slice(0, 8);
+    const now = this.now();
+    const wt = old.worktree && !old.worktreeGone ? old.worktree : null;
+    let commits = null;
+    let dirty = null;
+    if (old.branch && old.repo && this.o.wt?.ahead) commits = await this.o.wt.ahead(old.repo, old.target ?? old.base, old.branch).catch(() => null);
+    if (wt && this.o.wt?.dirtyAll) dirty = await this.o.wt.dirtyAll(wt).catch(() => null);
+    const n = {
+      sid, parent: old.parent, root: old.root, depth: old.depth, role: old.role, project: old.project, cwd: old.cwd,
+      repo: old.repo ?? null, sub: old.sub ?? '', checkout: old.checkout ?? null, branch: old.branch ?? null, base: old.base ?? null, worktree: old.worktree ?? null,
+      lockCwd: old.lockCwd ?? null, target: old.target ?? null, targetCheckout: old.targetCheckout ?? null,
+      scope: old.scope, task: old.task, title: old.title, model: old.model, modelReason: old.modelReason ?? null, budget: old.budget,
+      account: old.account ?? null, accountReason: old.accountReason ?? null,
+      state: 'working', detail: null, report: null, lastText: null, askDeploy: false, models: null,
+      usage: { input: 0, output: 0, cache_read: 0, cache_write: 0, units: 0 }, ctx: null, lastTs: now,
+      started: now, updated: now, continues: old.sid,
+    };
+    const rep = old.report ? `Its last report (${old.report.status}): ${clipText(old.report.summary, 1500)}` : null;
+    const words = old.lastText ? `Its last message: ${clipText(old.lastText, 1500)}` : null;
+    const brief = [
+      `[fresh session] You are continuing a casa worker's task in a NEW Claude Code session: the previous session (${old.sid.slice(0, 8)}) ${why}, so none of its conversation is here.`,
+      old.branch ? `You are in the same ${wt ? `worktree (${wt}) ` : ''}branch ${old.branch}; build on what is there.` : `You work in ${old.cwd}, as it did.`,
+      old.branch ? `Committed on ${old.branch} so far${old.target ? ` (ahead of ${old.target})` : ''}:\n${commits?.length ? commits.slice(0, 40).map((c) => `  ${c}`).join('\n') : commits ? '  (no commits yet)' : '  (could not be read: run git log)'}` : null,
+      dirty?.length ? `Uncommitted files in the worktree (${dirty.length}): ${dirty.slice(0, 30).join(', ')}` : null,
+      old.detail ? `Its last state: ${clipText(old.detail, 400)}` : null,
+      rep, words,
+      tried?.text ? `The message it was being resumed with: ${clipText(tried.text, 2000)}` : null,
+      'First check the current state (git log, git status, test output) and do not redo what is finished; then carry on and report as usual.',
+      `\nThe original task:\n${old.task ?? '(not recorded)'}`,
+    ].filter(Boolean).join('\n');
+    this.nodes.set(sid, n);
+    for (const c of this.children(old.sid)) c.parent = sid;
+    old.continuedAs = sid;
+    // The worktree is the new worker's now: the janitor and merge go by it, not by the stopped one.
+    old.worktree = null;
+    old.checkout = null;
+    this.setState(old, 'stopped', `${why}; continued in a fresh session ${id} on the same ${old.branch ? 'branch' : 'folder'}`, { continuedAs: sid });
+    this.o.sendDurable({
+      type: 'spawn', id: randomUUID(), sid, parent: n.parent, root: n.root, depth: n.depth, role: n.role,
+      project: n.project, cwd: n.cwd, title: n.title, task: clipText(brief, 8000), model: n.model, model_reason: n.modelReason,
+      scope: n.scope, branch: n.branch, worktree: n.worktree, base: n.base, budget: n.budget, account: n.account, account_reason: n.accountReason, ts: now,
+    });
+    this.armBudget(n);
+    this.o.launch(n, [{ type: 'text', text: brief }], { resume: false, account: n.account });
+    this.log(`worker ${old.sid.slice(0, 8)} could not be resumed (${why}); continued as ${id}`);
+    this.tell(n, { kind: 'restart', text: `RESUMED IN A FRESH SESSION: ${old.sid.slice(0, 8)} ${why}, so it continues as ${id} (same ${old.branch ? `branch ${old.branch}` : 'folder'}), briefed with its task, the branch's commits and its last report/words. Use ${id} from now on (messages to ${old.sid.slice(0, 8)} reach it too).` });
+    return n;
   }
 
   /** Why a lost worker must not be resumed by itself, or null. */
@@ -1388,8 +1587,10 @@ export class Team {
     };
     const mine = () => this.subtree(n.sid);
     const pick = (id) => {
-      const t = this.resolveId(id, mine());
+      let t = this.resolveId(id, mine());
       if (!t) throw new Error(`no worker ${id} in your team`);
+      // Continued in a fresh session (continueFresh): the old id reaches the new worker.
+      for (let i = 0; i < 10 && t.continuedAs && this.get(t.continuedAs); i++) t = this.get(t.continuedAs);
       return t;
     };
     // `extra` is the MCP call's context; its `signal` aborts when the turn is interrupted.
@@ -1449,7 +1650,7 @@ export class Team {
           const busy = t.state === 'working' && s && !s.closed && MID_TURN.has(s.status);
           this.setState(t, 'working');
           if (s && !s.closed) s.push([{ type: 'text', text: body }]);
-          else this.o.launch(t, [{ type: 'text', text: body }], { resume: true });
+          else this.relaunch(t, [{ type: 'text', text: body }], 'manager');
           return updates({
             delivered: true, resumed: !s || s.closed,
             ...(busy ? { queued: `${t.sid.slice(0, 8)} is busy with "${clipText(t.title, 80)}"; it will see this when its current step ends. If this is a separate task, start_worker instead.` } : {}),

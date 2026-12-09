@@ -84,7 +84,7 @@ test('restart: a mid-task worker is resumed once with a restart message; unsafe 
   assert.equal(m.resume, true);
   assert.match(m.text, /^\[team\] Updates from your workers:/);
   assert.match(m.text, /- w1 \(task w1\) the runner restarted while it was working; resumed automatically/);
-  for (const sid of ['w2', 'w3', 'w5', 'boom']) assert.match(m.text, new RegExp(`- ${sid} \\(task ${sid}\\) LOST: the runner restarted while it was working and it was NOT resumed: `));
+  for (const sid of ['w2', 'w3', 'w5', 'boom']) assert.match(m.text, new RegExp(`- ${sid} \\(task ${sid}\\) LOST: the runner restarted while it was working and it was NOT resumed \\(last active [^)]+\\): `));
   assert.doesNotMatch(m.text, /w4/);
   assert.match(m.text, /Its branch casa\/w1 and worktree .* are kept/);
 

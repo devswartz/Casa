@@ -108,6 +108,7 @@ export class RunnerSession {
     if (this.status === status && !detail) return;
     if (this.status === 'fault' && status !== 'fault') return;   // a fault is final
     this.status = status;
+    this.statusDetail = detail;
     this.o.emit({ k: 'status', status, detail });
   }
 
