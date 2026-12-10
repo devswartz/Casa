@@ -19,6 +19,7 @@ import {
   AGENT_NAME, DrainingError, EVENT_PAGE, emptyPrompt, limitsProblem, LiveSessionsError, MODES, PAUSE_DEFAULT_MIN, PAUSE_MAX_MIN, ManagerExistsError, OfflineError, ProjectAddError, ReadOnlyError, RunnerBusyError, UpdateUnavailableError, WakeUnavailableError, WorkerReadOnlyError, teamView, teamUsage,
   type ClaudeHub, type FileIn, type ImageIn, type Mode, type SessionRow,
 } from './claude.js';
+import { hideAgentsPref, leadProblem, normaliseHideAgents, setHideAgentsPref, setProjectLead } from './claude-groups.js';
 import { archivePlan, oldFinishedWorkers, canRetire, deleteTree, treeOf, deletedIds, hiddenProjects, setArchived, setProjectHidden, stopTree, watchForWake } from './claude-archive.js';
 
 const notFound = (reply: any) => reply.code(404).send({ error: 'not_found' });
@@ -170,6 +171,21 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
     if (typeof req.body?.chat_done !== 'boolean') return reply.code(400).send({ error: 'bad_chat_done', detail: 'chat_done must be true or false' });
     deps.push.setChatDonePref(p.user, req.body.chat_done);
     return { chat_done: req.body.chat_done };
+  });
+
+  // "Hide agents that report to a manager", per user (src/claude-groups.ts). null = never chosen (the page defaults to on).
+  app.get('/api/v1/claude/view-prefs', async (req, reply) => {
+    const p = gate(req, reply);
+    if (!p) return;
+    return { hide_agents: hideAgentsPref(hub!.store.db, p.user) };
+  });
+  app.put<{ Body: { hide_agents?: unknown } }>('/api/v1/claude/view-prefs', async (req, reply) => {
+    const p = gate(req, reply);
+    if (!p) return;
+    const v = normaliseHideAgents(req.body?.hide_agents);
+    if (!v) return reply.code(400).send({ error: 'bad_hide_agents', detail: 'hide_agents: {on: boolean, scope?: "all"|"selected", projects?: string[]}' });
+    setHideAgentsPref(hub!.store.db, p.user, v);
+    return { hide_agents: v };
   });
 
   app.get('/api/v1/claude', async (req, reply) => {
@@ -778,6 +794,29 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
     setProjectHidden(hub!.store.db, runner, project, hidden, p.user);
     hub!.broadcastOverview();
     return { ok: true, hidden };
+  });
+
+  /**
+   * A project's lead: another project on the same runner whose manager this
+   * project's manager works for ("Suite Files" -> "Suite"). `{lead: null}`
+   * clears it. With "Hide agents" on, the manager folds into the lead's row.
+   */
+  app.put<{ Params: { runner: string; project: string }; Body: { lead?: unknown; from?: string; as?: string } }>('/api/v1/claude/projects/:runner/:project/lead', async (req, reply) => {
+    const p = gate(req, reply);
+    if (!p) return;
+    const { runner, project } = req.params;
+    if (!hub!.entries.some((e) => e.id === runner) || !project || project.length > 200) return notFound(reply);
+    const raw = req.body?.lead;
+    if (raw !== null && (typeof raw !== 'string' || !raw.trim() || raw.length > 200)) return reply.code(400).send({ error: 'bad_lead', detail: 'lead: a project name on the same runner, or null' });
+    const lead = raw === null ? null : String(raw).trim();
+    const bad = leadProblem(hub!.store.db, runner, project, lead);
+    if (bad) return reply.code(400).send({ error: 'bad_lead', detail: bad });
+    const agent = agentOf(p, req.body ?? {}, reply);
+    if (agent === false) return;
+    if (agent) logAgent(p, req, agent, `${runner}/${project}`, { lead }); else log(p, req, `${runner}/${project}`, { lead });
+    setProjectLead(hub!.store.db, runner, project, lead, agent ?? p.user);
+    hub!.broadcastOverview();
+    return { ok: true, runner, project, lead };
   });
 
   // ------------------------------------------------- compact / fresh start ---

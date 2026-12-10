@@ -1,7 +1,7 @@
 /** "Hide agents that report to a manager": a per-device view setting; never hides what needs Devon. */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { loadAgentPrefs, saveAgentPrefs, appliesTo, needsDevon, splitAgents, agentsBlockHtml, agentPrefsHtml, KEY } from '../web/assets/agent-visibility.js';
+import { loadAgentPrefs, saveAgentPrefs, localAgentPrefs, pickAgentPrefs, foldLeads, hideSwitchHtml, leadPickerHtml, appliesTo, needsDevon, splitAgents, agentsBlockHtml, agentPrefsHtml, KEY } from '../web/assets/agent-visibility.js';
 import { listHtml } from '../web/assets/claude-view.js';
 
 const NOW = Date.parse('2026-12-10T12:00:00Z');
@@ -10,11 +10,21 @@ const wk = (id, root, extra = {}) => ({ id, parent_id: root, root_id: root, role
 const store = () => { const m = new Map(); return { getItem: (k) => m.get(k) ?? null, setItem: (k, v) => m.set(k, v) }; };
 const ov = (sessions, needs = []) => ({ runners: [{ id: 'workpc', online: true, name: 'Work PC' }], sessions, needs });
 
-test('default is OFF; garbage storage falls back to off', () => {
-  assert.deepEqual(loadAgentPrefs(store()), { on: false, scope: 'all', projects: [] });
+test('default is ON (it was off per device and Devon never saw it work); garbage storage falls back to the default', () => {
+  assert.deepEqual(loadAgentPrefs(store()), { on: true, scope: 'all', projects: [] });
+  assert.equal(localAgentPrefs(store()), null);
   const s = store(); s.setItem(KEY, '{nope');
-  assert.equal(loadAgentPrefs(s).on, false);
-  assert.equal(loadAgentPrefs({ getItem() { throw new Error('private'); } }).on, false);
+  assert.equal(loadAgentPrefs(s).on, true);
+  assert.equal(loadAgentPrefs({ getItem() { throw new Error('private'); } }).on, true);
+  const off = store(); saveAgentPrefs({ on: false, scope: 'all', projects: [] }, off);
+  assert.equal(loadAgentPrefs(off).on, false, 'an explicit off is kept');
+});
+
+test('the account choice wins; a device choice migrates up once; else the default', () => {
+  assert.deepEqual(pickAgentPrefs({ on: false, scope: 'all', projects: [] }, { on: true }), { prefs: { on: false, scope: 'all', projects: [] }, push: false });
+  assert.deepEqual(pickAgentPrefs(null, { on: false, scope: 'selected', projects: ['A'] }), { prefs: { on: false, scope: 'selected', projects: ['A'] }, push: true });
+  assert.deepEqual(pickAgentPrefs(null, null), { prefs: { on: true, scope: 'all', projects: [] }, push: false });
+  assert.deepEqual(pickAgentPrefs({ on: 'x' }, null).prefs.on, true);
 });
 
 test('prefs round-trip per device', () => {
@@ -89,4 +99,60 @@ test('home list: hidden agents fold under the manager; needs-you agents stay; of
   // Needs-you cards are untouched by the setting
   const needs = [{ id: 'q1', kind: 'question', sid: 'g', project: 'Unified', title: 'agent g', at: NOW, ask: { input: { questions: [] } } }];
   assert.match(listHtml(ov(sessions, needs), {}, NOW, {}, { agents: { on: true, scope: 'all', projects: [] } }), /agent g/);
+});
+
+// The live shape (2026-12-10): one top-level manager per Suite project, workers under each.
+const SUITE = ['Suite', 'Suite Files', 'Suite Lists', 'Suite Documents', 'Suite Spreadsheets', 'Suite Presentations'];
+const suiteSessions = (extra = {}) => SUITE.flatMap((p, i) => [
+  mgr(`m${i}`, p, { title: p, last_activity: NOW - (i + 1) * 60_000, ...(extra[p] || {}) }),
+  wk(`m${i}w1`, `m${i}`, { project: p }), wk(`m${i}w2`, `m${i}`, { project: p, team_state: 'done', status: 'done' }),
+]);
+const LEADS = SUITE.slice(1).map((p) => ({ runner: 'workpc', project: p, lead: 'Suite' }));
+const rowsOf = (html) => [...html.matchAll(/class="prow[^"]*" type="button" data-sid="([^"]+)"/g)].map((m) => m[1]);
+
+test('Suite: the setting alone leaves six manager rows; with leads they fold into Suite', () => {
+  const on = { agents: { on: true, scope: 'all', projects: [] } };
+  assert.equal(rowsOf(listHtml(ov(suiteSessions()), {}, NOW, {}, on)).length, 6, 'nothing links them without a lead');
+  const o = { ...ov(suiteSessions()), project_leads: LEADS };
+  const html = listHtml(o, {}, NOW, {}, on);
+  assert.deepEqual(rowsOf(html), ['m0']);
+  assert.match(html, /5 managers · 2 agents · 6 working/);
+  const open = listHtml(o, {}, NOW, {}, { ...on, agentsOpen: { m0: true } });
+  for (const id of ['m1', 'm2', 'm3', 'm4', 'm5']) assert.match(open, new RegExp(`data-sid="${id}"`));
+  assert.match(open, /Suite Files<\/b><span class="tw run">Manager/);
+  // off: leads change nothing
+  assert.equal(rowsOf(listHtml(o, {}, NOW, {}, { agents: { on: false } })).length, 6);
+  // scope: a part folds when either it or its lead is selected
+  assert.deepEqual(rowsOf(listHtml(o, {}, NOW, {}, { agents: { on: true, scope: 'selected', projects: ['Suite'] } })), ['m0']);
+  assert.equal(rowsOf(listHtml(o, {}, NOW, {}, { agents: { on: true, scope: 'selected', projects: ['Other'] } })).length, 6);
+});
+
+test('Suite: a part that needs Devon keeps its row; a lead with no live manager folds nothing; cycles fold nothing', () => {
+  const on = { on: true, scope: 'all', projects: [] };
+  const teams = (sessions) => SUITE.map((p, i) => ({ manager: sessions.find((s) => s.id === `m${i}`), members: sessions.filter((s) => s.root_id === `m${i}` && s.parent_id) }));
+  const asked = suiteSessions({ 'Suite Lists': { pending: 1 } });
+  assert.deepEqual(foldLeads(teams(asked), LEADS, on).map((t) => t.manager.id).sort(), ['m0', 'm2']);
+  const failed = suiteSessions().map((s) => (s.id === 'm3w2' ? { ...s, team_state: 'failed' } : s));
+  assert.ok(foldLeads(teams(failed), LEADS, on).some((t) => t.manager.id === 'm3'), 'a failed agent keeps its manager visible');
+  const t = teams(suiteSessions());
+  assert.equal(foldLeads(t.slice(1), LEADS, on).length, 5, 'Suite archived: the parts show as before');
+  assert.equal(foldLeads(t, [{ runner: 'workpc', project: 'Suite', lead: 'Suite Files' }, { runner: 'workpc', project: 'Suite Files', lead: 'Suite' }], on).length, 6);
+  assert.equal(foldLeads(t, LEADS.map((l) => ({ ...l, runner: 'ct105' })), on).length, 6, 'a lead is per machine');
+  // a busy part keeps its lead's row in the last-24h list
+  const quiet = suiteSessions({ Suite: { last_activity: NOW - 3 * 86_400_000 } });
+  const f = foldLeads(teams(quiet), LEADS, on);
+  assert.equal(f.length, 1);
+  assert.equal(f[0].at, NOW - 2 * 60_000);
+});
+
+test('the Hide agents switch is on the home without opening anything; Edit offers Reports to', () => {
+  const o = { ...ov(suiteSessions()), project_leads: LEADS };
+  const html = listHtml(o, {}, NOW, {}, { agents: { on: true, scope: 'all', projects: [] } });
+  assert.match(html, /role="switch" aria-checked="true" data-agents-quick/);
+  assert.match(listHtml(o, {}, NOW, {}, { agents: { on: false } }), /aria-checked="false" data-agents-quick/);
+  assert.match(hideSwitchHtml({ on: true }, true), /aria-pressed="true"/);
+  const runners = [{ id: 'workpc', online: true, projects: SUITE.map((name) => ({ name })) }];
+  const ed = listHtml({ ...o, runners }, {}, NOW, {}, { agents: { on: false }, edit: true });
+  assert.match(ed, /data-proj-lead data-runner="workpc" data-project="Suite Files"><option value="">nobody<\/option>.*<option value="Suite" selected>/);
+  assert.equal(leadPickerHtml(wk('w', 'm'), ['A']), '', 'workers have no picker');
 });
