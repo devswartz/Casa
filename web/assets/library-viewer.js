@@ -4,6 +4,8 @@
  *
  *   model / cad  -> three.js (web/assets/vendor/three-viewer.js, loaded only here)
  *   dxf / svg    -> a pan/zoom drawing (an <img>, so a drawing can never run script)
+ *   markdown     -> rendered (marked + DOMPurify, both vendored) with a Source toggle and Copy
+ *   html         -> a sandboxed <iframe> (no same-origin, no network: src/library-routes.ts HTML_CSP), Rendered / Source / Open full screen
  *   image, pdf   -> inline;  anything else -> Download
  *
  * FAILS VISIBLY: no WebGL, a failed conversion, a file that will not parse —
@@ -17,7 +19,7 @@ export const EXPIRY = [['', 'Never expires'], ['1', '1 day'], ['7', '7 days'], [
 export const fmtSize = (n) => (n >= 1073741824 ? `${(n / 1073741824).toFixed(1)} GB` : n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : n >= 1024 ? `${Math.round(n / 1024)} KB` : `${n} B`);
 export const fmtDate = (ms) => new Date(ms).toLocaleDateString([], { day: 'numeric', month: 'short', year: 'numeric' });
 const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
-export const TYPE_LABEL = { model: '3D', cad: '3D', dxf: 'Drawing', svg: 'Drawing', image: 'Photo', pdf: 'PDF', none: 'File' };
+export const TYPE_LABEL = { model: '3D', cad: '3D', dxf: 'Drawing', svg: 'Drawing', image: 'Photo', pdf: 'PDF', markdown: 'Markdown', html: 'HTML', none: 'File' };
 
 /** Items matching the type chip and the search (title, note, tags, project, file name). */
 export function filterItems(items, { q = '', cat = 'all' } = {}) {
@@ -167,10 +169,117 @@ export function mountViewer(host, o) {
       <p class="libnote libpdfopen"><a href="${esc(o.file)}" target="_blank" rel="noopener">Open full screen</a></p>`;
     return { destroy() {} };
   }
+  if (o.view === 'markdown') return textDoc(host, o, fail, 'markdown');
+  if (o.view === 'html') return textDoc(host, o, fail, 'html');
   if (o.view === 'svg' || o.view === 'dxf') return panZoom(host, o.view === 'dxf' ? o.viewUrl : o.file, fail);
   if (o.view === 'model' || o.view === 'cad') return model(host, o, fail);
   host.innerHTML = `<div class="libnoview">${typeIcon(o.category)}<p>${esc(String(o.ext || '').replace(/^\./, '').toUpperCase() || 'This')} files open in their own app. Download it to look inside.</p></div>`;
   return { destroy() {} };
+}
+
+// ---------------------------------------------------- Markdown and HTML ---
+
+/** Over this many bytes a document is not rendered/fetched without asking (the file stays downloadable). */
+export const DOC_LIMITS = { markdown: 2 * 1048576, html: 8 * 1048576, source: 1048576 };
+
+/** Markdown text -> safe HTML. `marked` and `purify` are injected so tests and the page share one code path. Every
+ *  link opens in a new tab, no-referrer; only http(s)/mailto/# links and http(s)/data-image pictures survive;
+ *  no <style>, <form>, <script>, inline style, or event handler (DOMPurify drops the last two by default). */
+export function markdownToHtml(text, marked, purify) {
+  const raw = marked.parse(String(text), { gfm: true, async: false });
+  purify.addHook?.('afterSanitizeAttributes', (n) => {
+    if (n.tagName === 'A') {
+      const h = n.getAttribute('href') || '';
+      if (h && !h.startsWith('#')) { n.setAttribute('target', '_blank'); n.setAttribute('rel', 'noopener noreferrer'); }
+    } else if (n.tagName === 'IMG') {
+      const src = n.getAttribute('src') || '';
+      if (!/^(https?:|data:image\/(png|jpe?g|gif|webp|avif))/i.test(src)) { n.replaceWith(n.ownerDocument.createTextNode(`[image: ${n.getAttribute('alt') || src.slice(0, 60)}]`)); return; }
+      n.setAttribute('referrerpolicy', 'no-referrer'); n.setAttribute('loading', 'lazy');
+    } else if (n.tagName === 'INPUT') {
+      if (n.getAttribute('type') !== 'checkbox') n.remove(); else n.setAttribute('disabled', '');
+    }
+  });
+  try {
+    return purify.sanitize(raw, { FORBID_TAGS: ['style', 'form', 'textarea', 'select', 'button', 'iframe', 'object', 'embed', 'link', 'meta', 'base'], FORBID_ATTR: ['style', 'srcset', 'formaction'], ADD_ATTR: ['target'] });
+  } finally { purify.removeHook?.('afterSanitizeAttributes'); }
+}
+
+/** Copy text; true on success. Falls back to a hidden textarea where the async clipboard is refused (web views). */
+export async function copyText(text) {
+  try { await navigator.clipboard.writeText(text); return true; } catch { /* try the old way */ }
+  try {
+    const t = document.createElement('textarea'); t.value = text; t.setAttribute('readonly', ''); t.style.cssText = 'position:fixed;top:0;left:0;opacity:0';
+    document.body.append(t); t.select(); const ok = document.execCommand('copy'); t.remove(); return !!ok;
+  } catch { return false; }
+}
+
+/**
+ * Markdown and HTML documents: a bar (Rendered | Source, Copy / Open full screen) over the body.
+ * Markdown is fetched, parsed by marked and sanitised by DOMPurify. HTML is never put in this page: it is the
+ * `htmlUrl` in a sandboxed iframe (scripts allowed, unique origin, CSP without network), fetched as text only for Source.
+ */
+function textDoc(host, o, fail, kind) {
+  let alive = true; let text = null; let mode = 'rendered'; let loading = null; let forced = false;
+  const limit = DOC_LIMITS[kind];
+  host.innerHTML = `<div class="libdoc libdoc-${kind}"><div class="libdocbar"><span class="libseg" role="tablist">
+      <button type="button" class="on" data-mode="rendered">Rendered</button><button type="button" data-mode="source">Source</button></span>
+      <span class="libdocacts"><button type="button" data-copy ${kind === 'html' ? 'hidden' : ''}>Copy</button>
+      ${kind === 'html' && o.htmlUrl ? `<a href="${esc(o.htmlUrl)}" target="_blank" rel="noopener" data-full>Open full screen</a>` : ''}</span></div>
+    <p class="libdocmsg" data-msg hidden></p><div class="libdocbody" data-body></div></div>`;
+  const body = host.querySelector('[data-body]'); const msg = host.querySelector('[data-msg]');
+  const note = (t, err = false) => { msg.hidden = !t; msg.textContent = t || ''; msg.classList.toggle('err', err); };
+  const isBig = () => o.size > limit && !forced;
+  const download = `<a href="${esc(o.download)}" download>Download</a>`;
+  const getText = () => (loading ||= (o.size > 16 * 1048576 ? Promise.reject(new Error(`it is ${fmtSize(o.size)}, too large to show here; Download it`)) : fetch(o.file, { credentials: 'same-origin' }).then(async (r) => {
+    if (!r.ok) throw new Error(`the server answered ${r.status}`);
+    text = await r.text(); return text;
+  })));
+  async function show() {
+    note('');
+    host.querySelectorAll('[data-mode]').forEach((b) => b.classList.toggle('on', b.dataset.mode === mode));
+    if (kind === 'html' && mode === 'rendered') {
+      if (isBig()) { body.innerHTML = `<p class="libnote">This page is ${esc(fmtSize(o.size))}, large for a phone. <button type="button" data-force>Show it anyway</button> or ${download}.</p>`; return; }
+      body.innerHTML = '<p class="libnote">Loading…</p>';
+      try {
+        const head = await fetch(o.htmlUrl, { method: 'HEAD', credentials: 'same-origin' });
+        if (!head.ok) throw new Error(`the server answered ${head.status}`);
+      } catch (e) { if (alive) { body.innerHTML = ''; note(`The page could not be shown: ${e.message}.`, true); } return; }
+      if (!alive || mode !== 'rendered') return;
+      body.innerHTML = `<iframe class="libhtml" title="${esc(o.filename)}" sandbox="allow-scripts allow-popups allow-popups-to-escape-sandbox" referrerpolicy="no-referrer" src="${esc(o.htmlUrl)}"></iframe>
+        <p class="libnote">Runs isolated: it cannot reach Casa or the network.</p>`;
+      return;
+    }
+    // Rendered Markdown, or the raw text of either.
+    if (kind === 'markdown' && mode === 'rendered' && isBig()) { body.innerHTML = `<p class="libnote">This file is ${esc(fmtSize(o.size))}, large for a phone. <button type="button" data-force>Render it anyway</button>, <button type="button" data-showsrc>see the source</button> or ${download}.</p>`; return; }
+    body.innerHTML = '<p class="libnote">Loading…</p>';
+    try { await getText(); } catch (e) { if (alive) { loading = null; body.innerHTML = ''; note(`Could not load the file: ${e.message}.`, true); } return; }
+    if (!alive) return;
+    if (mode === 'source') {
+      const cut = text.length > DOC_LIMITS.source;
+      body.innerHTML = `<pre class="libsrc"></pre>${cut ? `<p class="libnote">Showing the first ${esc(fmtSize(DOC_LIMITS.source))} of ${esc(fmtSize(o.size))}. ${download} for the rest.</p>` : ''}`;
+      body.querySelector('pre').textContent = cut ? text.slice(0, DOC_LIMITS.source) : text;
+      return;
+    }
+    try {
+      const [{ marked }, purify] = await Promise.all([import('./vendor/marked.esm.js?v=64'), import('./vendor/purify.es.mjs?v=64').then((m) => m.default)]);
+      if (!alive || mode !== 'rendered') return;
+      body.innerHTML = `<article class="libmd">${markdownToHtml(text, marked, purify)}</article>`;
+      if (!body.querySelector('.libmd').textContent.trim() && !body.querySelector('.libmd img')) body.querySelector('.libmd').innerHTML = '<p class="libnote">This file is empty.</p>';
+    } catch (e) { body.innerHTML = ''; note(`The document could not be rendered: ${e?.message || e}. Source still works.`, true); }
+  }
+  host.addEventListener('click', async (e) => {
+    const t = e.target.closest('button'); if (!t) return;
+    if (t.dataset.mode) { mode = t.dataset.mode; show(); }
+    else if (t.hasAttribute('data-force')) { forced = true; show(); }
+    else if (t.hasAttribute('data-showsrc')) { mode = 'source'; show(); }
+    else if (t.hasAttribute('data-copy')) {
+      try { await getText(); } catch (err) { note(`Could not load the file to copy: ${err.message}.`, true); return; }
+      const ok = await copyText(text); note(ok ? 'Copied.' : 'Copy was refused by this browser; use Source and select the text.', !ok);
+      if (ok) setTimeout(() => { if (alive && msg.textContent === 'Copied.') note(''); }, 1800);
+    }
+  });
+  show();
+  return { destroy() { alive = false; } };
 }
 
 /** Calls `fn` on a quick second tap/click (<= 300 ms, within 30 px) of a single pointer; also on native dblclick.

@@ -7,6 +7,7 @@
  *   POST   /api/v1/library?filename=&project=&title=&note=&tags=&replaces=&saved_by=
  *                                              body = the raw file (application/octet-stream)
  *   DELETE /api/v1/library/:id[?rev=]          the item, or one revision
+ *   GET    /api/v1/library/:id/html[?rev=]       an HTML page, served sandboxed (CSP sandbox, no network)
  *   GET    /api/v1/library/:id/file[?rev=&dl=1]  the original
  *   GET    /api/v1/library/:id/view[?rev=]     the converted mesh (GLB) or drawing (SVG)
  *   GET    /api/v1/library/:id/thumb[?rev=]    the grid thumbnail (WebP; made on first request if missing; 404 = show the type icon)
@@ -16,6 +17,7 @@
  *
  * PUBLIC (no session, by design — Devon's decision): an open share link.
  *   GET /s/:token            a standalone viewer page (no Casa chrome, nothing else reachable)
+ *   GET /s/:token/html        a shared HTML page, sandboxed (CSP sandbox, no network)
  *   GET /s/:token/file[?dl=1] the shared revision's file
  *   GET /s/:token/view       its converted mesh / drawing
  *   GET /s/:token/thumb      its thumbnail (the page's poster and link-preview image)
@@ -45,6 +47,11 @@ const INLINE_VIEWS = new Set(['image', 'pdf', 'svg']);
 const FILE_CSP = "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; sandbox";
 const PDF_CSP = "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; object-src 'self'; frame-ancestors 'self'";
 
+/** A saved HTML page, framed by the viewer (or opened full screen). Scripts may run, but in an opaque origin
+ *  (`sandbox` without allow-same-origin): no cookies, no casa API, no storage; and no network at all
+ *  (default-src 'none'; only data:/blob: pictures and fonts), so it cannot phone home either. */
+const HTML_CSP = "sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox; default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'";
+
 export function contentDisposition(kind: 'inline' | 'attachment', filename: string): string {
   const ascii = filename.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_').slice(0, 150) || 'download';
   return `${kind}; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(filename).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`)}`;
@@ -63,6 +70,15 @@ async function sendFile(reply: FastifyReply, path: string, o: { type: string; fi
 function fileReply(lib: Library, reply: FastifyReply, rev: Rev, dl: boolean, cache: string) {
   const inline = !dl && INLINE_VIEWS.has(rev.view);
   return sendFile(reply, lib.blobPath(rev.sha256), { type: inline ? rev.mime : 'application/octet-stream', filename: rev.filename, inline, cache, pdf: rev.view === 'pdf' });
+}
+async function htmlReply(lib: Library, reply: FastifyReply, rev: Rev, cache: string) {
+  if (rev.view !== 'html') return reply.code(404).send({ error: 'not_found', reason: 'this file is not an HTML page' });
+  const path = lib.blobPath(rev.sha256);
+  const st = await stat(path).catch(() => null);
+  if (!st || !st.isFile()) return reply.code(404).send({ error: 'not_found', reason: 'the stored file is missing' });
+  return reply.header('content-type', 'text/html; charset=utf-8').header('content-length', String(st.size)).header('content-disposition', contentDisposition('inline', rev.filename))
+    .header('x-content-type-options', 'nosniff').header('content-security-policy', HTML_CSP).header('cross-origin-resource-policy', 'same-origin')
+    .header('referrer-policy', 'no-referrer').header('cache-control', cache).send(createReadStream(path));
 }
 function viewReply(lib: Library, reply: FastifyReply, rev: Rev, cache: string) {
   const kind = Library.derivedKind(rev.view);
@@ -100,7 +116,7 @@ const esc = (s: string) => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`)
 /** The standalone page behind an open link: title, the viewer, Download. Nothing else. */
 export function sharePageHtml(o: { token: string; title: string; rev: Rev; v: string; base?: string }): string {
   const cfg = { token: o.token, title: o.title, filename: o.rev.filename, ext: o.rev.ext, view: o.rev.view, size: o.rev.size,
-    derived: o.rev.derived ?? null, file: `/s/${o.token}/file`, viewUrl: `/s/${o.token}/view`, download: `/s/${o.token}/file?dl=1`,
+    derived: o.rev.derived ?? null, file: `/s/${o.token}/file`, viewUrl: `/s/${o.token}/view`, htmlUrl: `/s/${o.token}/html`, download: `/s/${o.token}/file?dl=1`,
     thumb: o.rev.thumb === 'ok' ? `/s/${o.token}/thumb` : null };
   // A link pasted into Messages shows the title and the thumbnail (only this revision's; absolute URL as the protocol wants).
   const og = `<meta property="og:title" content="${esc(o.title)}"><meta property="og:type" content="website">${
@@ -182,6 +198,7 @@ export function registerLibraryRoutes(app: FastifyInstance, d: LibraryRouteDeps)
   }));
   app.get('/api/v1/library/:id/file', guard(async (req, reply) => fileReply(lib, reply, lib.pickRev(idOf(req), one(q(req).rev)), one(q(req).dl) === '1', 'private, max-age=300')));
   app.get('/api/v1/library/:id/view', guard(async (req, reply) => viewReply(lib, reply, lib.pickRev(idOf(req), one(q(req).rev)), 'private, max-age=300')));
+  app.get('/api/v1/library/:id/html', guard(async (req, reply) => htmlReply(lib, reply, lib.pickRev(idOf(req), one(q(req).rev)), 'private, max-age=300')));
   app.get('/api/v1/library/:id/thumb', guard(async (req, reply) => thumbReply(lib, reply, lib.pickRev(idOf(req), one(q(req).rev)), 'private, max-age=86400')));
   app.post('/api/v1/library/:id/reconvert', guard(async (req) => ({ rev: await lib.reconvert(idOf(req), one(q(req).rev)) })));
   app.post('/api/v1/library/:id/share', guard(async (req, reply) => {
@@ -220,5 +237,6 @@ export function registerLibraryRoutes(app: FastifyInstance, d: LibraryRouteDeps)
   }, true));
   app.get('/s/:token/file', pub(async (o, req, reply) => fileReply(lib, reply, o.rev, one(q(req).dl) === '1', 'private, no-cache')));
   app.get('/s/:token/view', pub(async (o, _req, reply) => viewReply(lib, reply, o.rev, 'private, no-cache')));
+  app.get('/s/:token/html', pub(async (o, _req, reply) => htmlReply(lib, reply, o.rev, 'private, no-cache')));
   app.get('/s/:token/thumb', pub(async (o, _req, reply) => thumbReply(lib, reply, o.rev, 'private, no-cache')));
 }

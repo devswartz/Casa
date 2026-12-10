@@ -825,3 +825,71 @@ test('double-tap: pointer events, 300 ms window, small movement; a drag or a slo
   const v = readFileSync(new URL('../web/assets/library-viewer.js', import.meta.url), 'utf8');
   assert.match(v, /attachDoubleTap\(canvas,/, 'the 3D view resets on double-tap too');
 });
+
+// ---- Markdown and HTML viewers
+
+test('classify: .md/.markdown and .html/.htm get their own viewers', () => {
+  for (const n of ['a.md', 'B.MARKDOWN']) assert.equal(classify(n).view, 'markdown');
+  for (const n of ['a.html', 'b.HTM']) assert.equal(classify(n).view, 'html');
+  assert.equal(classify('a.txt').view, 'none');
+});
+
+test('routes: an HTML page is served sandboxed with no network; a non-HTML file has no /html', async () => {
+  const { f, up } = await app();
+  const page = '<!doctype html><script>fetch("/api/v1/library")</script><h1>hi</h1>';
+  const h = (await up({ filename: 'report.html', project: 'P', title: 'Report' }, page)).json();
+  assert.equal(h.rev.view, 'html');
+  const r = await f.inject(`/api/v1/library/${h.item.id}/html?rev=${h.rev.id}`);
+  assert.equal(r.statusCode, 200);
+  assert.equal(r.body, page);
+  assert.match(r.headers['content-type'], /^text\/html/);
+  const csp = r.headers['content-security-policy'];
+  assert.match(csp, /^sandbox allow-scripts /);
+  assert.ok(!/allow-same-origin/.test(csp), 'no same-origin: no cookies, no casa API');
+  for (const d of ["default-src 'none'", "form-action 'none'", "base-uri 'none'", "frame-ancestors 'self'"]) assert.ok(csp.includes(d), d);
+  assert.ok(!/connect-src|https?:/.test(csp), 'no network');
+  assert.equal(r.headers['x-content-type-options'], 'nosniff');
+  assert.ok(!r.headers['x-frame-options'], 'the viewer frames it');
+  assert.match((await f.inject(`/api/v1/library/${h.item.id}/file`)).headers['content-disposition'], /^attachment/, '/file never serves it as a page');
+  const md = (await up({ filename: 'n.md', project: 'P', title: 'Notes' }, '# hi')).json();
+  assert.equal(md.rev.view, 'markdown');
+  assert.equal((await f.inject(`/api/v1/library/${md.item.id}/html`)).statusCode, 404, 'only HTML has /html');
+  const { token } = (await f.inject({ method: 'POST', url: `/api/v1/library/${h.item.id}/share`, payload: {} })).json();
+  const s = await f.inject(`/s/${token}/html`);
+  assert.equal(s.statusCode, 200);
+  assert.match(s.headers['content-security-policy'], /^sandbox allow-scripts /);
+  const sp = await f.inject(`/s/${token}`);
+  assert.match(sp.body, /&#34;htmlUrl&#34;:&#34;\/s\/[^&]+\/html&#34;/);
+  assert.equal((await f.inject(`/s/${'A'.repeat(32)}/html`)).statusCode, 404);
+});
+
+test('routes: /html is admin only', async () => {
+  let role = 'admin';
+  const { f, up } = await app(() => role);
+  const h = (await up({ filename: 'a.html', project: 'P' }, '<p>x</p>')).json();
+  assert.equal((await f.inject(`/api/v1/library/${h.item.id}/html`)).statusCode, 200);
+  for (role of ['member', null]) assert.equal((await f.inject(`/api/v1/library/${h.item.id}/html`)).statusCode, 404);
+});
+
+test('markdownToHtml: GFM through marked, then through the sanitiser with a strict config', async () => {
+  const { marked } = await import('../web/assets/vendor/marked.esm.js');
+  let cfg = null; const hooks = [];
+  const purify = { addHook: (n, fn) => hooks.push([n, fn]), removeHook: () => hooks.pop(), sanitize: (h, c) => { cfg = c; return h; } };
+  const html = UI.markdownToHtml('# T\n\n- [x] done\n- [ ] todo\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n```js\nlet x = 1;\n```\n\n> q\n\n[l](https://e.com) `c` ![i](https://e.com/i.png)', marked, purify);
+  for (const s of ['<h1', 'type="checkbox"', '<table>', '<pre><code class="language-js">', '<blockquote>', '<a href="https://e.com">', '<code>c</code>', '<img']) assert.ok(html.includes(s), s);
+  for (const t of ['style', 'form', 'iframe', 'object', 'embed', 'link', 'base']) assert.ok(cfg.FORBID_TAGS.includes(t), `forbids ${t}`);
+  assert.ok(cfg.FORBID_ATTR.includes('style'));
+  assert.equal(hooks.length, 0, 'the hook is removed again');
+});
+
+test('markdown/html viewers: vendored locally, no CDN, big files are capped with a notice', () => {
+  const viewer = readFileSync(new URL('../web/assets/library-viewer.js', import.meta.url), 'utf8');
+  assert.match(viewer, /import\('\.\/vendor\/marked\.esm\.js\?v=[0-9a-f]+'\)/);
+  assert.match(viewer, /import\('\.\/vendor\/purify\.es\.mjs\?v=[0-9a-f]+'\)/);
+  assert.ok(!/https?:\/\/(?!www\.w3\.org)/.test(viewer.replace(/\/\/ .*|\/\*[\s\S]*?\*\//g, '').replace(/`[^`]*e\.com[^`]*`/g, '')), 'no CDN');
+  assert.match(viewer, /sandbox="allow-scripts allow-popups allow-popups-to-escape-sandbox"/);
+  assert.ok(!/sandbox="[^"]*allow-same-origin/.test(viewer), 'the iframe never gets allow-same-origin');
+  assert.ok(UI.DOC_LIMITS.markdown > 0 && UI.DOC_LIMITS.html > UI.DOC_LIMITS.markdown);
+  assert.ok(existsSync(new URL('../web/assets/vendor/marked.LICENSE.txt', import.meta.url)));
+  assert.equal(UI.TYPE_LABEL.markdown, 'Markdown');
+});

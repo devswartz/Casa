@@ -209,6 +209,33 @@ sha256, saved_at, saved_by, revision number (the chain is `revs.item_id` + `n`).
   inserts. Hatches, dimensions-as-geometry beyond their block, and 3D
   entities are skipped. Output is static SVG with every text escaped.
 
+### Markdown and HTML
+
+`.md`/`.markdown` (view `markdown`) and `.html`/`.htm` (view `html`) have their own
+viewers, in the app and on `/s/<token>`. Revisions saved before this (stored as
+`none`) get the viewer their extension earns (`Library.rev()`). Both follow the
+selected revision and have a **Rendered | Source** toggle.
+
+- **Markdown**: fetched as text, parsed by vendored **marked** (GFM: tables,
+  task lists, fenced code, strikethrough) and sanitised by vendored
+  **DOMPurify** (`web/assets/vendor/marked.esm.js`, `purify.es.mjs`, licences
+  beside them; no CDN). `markdownToHtml()` in `library-viewer.js` also forbids
+  `style/form/iframe/object/embed/link/base`, inline `style`, and anything but
+  `http(s)`/`mailto`/`#` links; pictures must be `http(s)` or `data:image`
+  (others become `[image: alt]`); links open in a new tab, no-referrer; code
+  blocks and tables scroll sideways. **Copy** copies the raw text.
+- **HTML**: never put in the Casa page. It is `GET /api/v1/library/:id/html[?rev=]`
+  (share: `/s/:token/html`) inside `<iframe sandbox="allow-scripts allow-popups
+  allow-popups-to-escape-sandbox">` (no `allow-same-origin`). The route also sends
+  `Content-Security-Policy: sandbox allow-scripts …; default-src 'none'; img-src
+  data: blob:; …` so even **Open full screen** (the same URL in its own tab) is an
+  opaque origin: scripts run, but there are no cookies, no Casa API, no storage and
+  no network. External CDNs/fonts/images therefore do not load; self-contained
+  pages do. `/file` still serves HTML as a download only. Source is the raw text.
+- **Size**: Markdown over 2 MB and HTML over 8 MB show a notice with "render
+  anyway" / Download; Source shows the first 1 MB with a notice; over 16 MB the
+  text is not fetched at all. A failed fetch/render says why in the viewer.
+
 ## Browsing (Lab → Library)
 
 - **Lab** shows a Library card (count, projects, last update, a strip of the

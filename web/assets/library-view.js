@@ -158,7 +158,7 @@ export function createLibrary({ host, api, apiJson, go }) {
     el().innerHTML = itemHtml(it, r, { origin: location.origin });
     const base = `/api/v1/library/${it.id}`;
     S.viewer = mountViewer(el().querySelector('[data-viewer]'), { view: r.view, ext: r.ext, category: r.category, filename: r.filename, size: r.size, derived: r.derived,
-      file: `${base}/file?rev=${r.id}`, viewUrl: `${base}/view?rev=${r.id}`, download: `${base}/file?rev=${r.id}&dl=1`,
+      file: `${base}/file?rev=${r.id}`, viewUrl: `${base}/view?rev=${r.id}`, htmlUrl: `${base}/html?rev=${r.id}`, download: `${base}/file?rev=${r.id}&dl=1`,
       thumb: r.thumb === 'ok' ? `${base}/thumb?rev=${r.id}` : null });
   }
 

@@ -58,7 +58,7 @@ export const EXPIRY_DAYS = [1, 7, 30] as const;
 export type Category = 'drawing' | 'cad' | 'image' | 'pdf' | 'other';
 /** How the file is shown: `model` loads the original in the 3D viewer, `cad`
     shows the converted mesh, `dxf` the converted drawing, `none` = download. */
-export type View = 'model' | 'cad' | 'svg' | 'dxf' | 'image' | 'pdf' | 'none';
+export type View = 'model' | 'cad' | 'svg' | 'dxf' | 'image' | 'pdf' | 'markdown' | 'html' | 'none';
 type Kind = { category: Category; view: View; mime: string; convert?: 'step' | 'iges' | 'brep' };
 
 const K = (category: Category, view: View, mime: string, convert?: Kind['convert']): Kind => ({ category, view, mime, ...(convert ? { convert } : {}) });
@@ -76,6 +76,8 @@ const EXT: Record<string, Kind> = {
   '.gif': K('image', 'image', 'image/gif'), '.webp': K('image', 'image', 'image/webp'), '.avif': K('image', 'image', 'image/avif'),
   '.heic': K('image', 'image', 'image/heic'),
   '.pdf': K('pdf', 'pdf', 'application/pdf'),
+  '.md': K('other', 'markdown', 'text/markdown'), '.markdown': K('other', 'markdown', 'text/markdown'),
+  '.html': K('other', 'html', 'text/html'), '.htm': K('other', 'html', 'text/html'),
 };
 const OTHER: Kind = K('other', 'none', 'application/octet-stream');
 export function classify(filename: string): Kind & { ext: string } {
@@ -222,6 +224,8 @@ export class Library {
 
   private rev(row: any): Rev {
     const r: Rev = { ...row, tags: JSON.parse(row.tags) };
+    // Revisions saved before Markdown/HTML had viewers are stored as 'none': show them with the viewer their extension earns now.
+    if (r.view === 'none') r.view = classify(r.filename).view;
     const kind = Library.derivedKind(r.view);
     if (kind) {
       const d = this.db.prepare('SELECT status, error FROM derived WHERE sha256 = ? AND kind = ?').get(r.sha256, kind) as { status: 'ok' | 'failed'; error: string | null } | undefined;
