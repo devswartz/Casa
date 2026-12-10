@@ -39,6 +39,7 @@ import { DraftStore, draftKey, guardComposerFocus, patchComposer, restoreText } 
 import { goBack, goTo, replaceWith } from './claude-nav.js?v=64';
 import { ChatCache, earlierQuery, syncQuery } from './claude-cache.js?v=64';
 import { askManagerDraft, composerChipsHtml, limitBanner, readAlongHtml, sessionSheetHtml } from './session-sheet.js?v=64';
+import { loadAgentPrefs, saveAgentPrefs } from './agent-visibility.js?v=64';
 import { meterHtml, settingsHtml, sideUsageHtml, usageHtml } from './usage-view.js?v=64';
 import { alertsHtml } from './alerts-view.js?v=64';
 import { mountFun } from './fun-view.js?v=64';
@@ -1766,7 +1767,8 @@ const CL = {
   form: {}, sending: false,
   np: { form: {}, st: {}, browse: null }, // New project: the form's values and {busy, error}
   closed: {}, // list groups the viewer collapsed, by key; outlives every repaint
-  ui: { edit: false, older: false }, // the home's Projects section in Edit (Archive / Hide project on each row)
+  agents: loadAgentPrefs(),   // 'Hide agents that report to a manager' (this device, agent-visibility.js)
+  ui: { edit: false, older: false, agentsPanel: false, agentsOpen: {} }, // the home's Projects section in Edit (Archive / Hide project on each row)
   team: null, teamTimer: 0, teamSaved: null, // the open session's team (strip, worker head)
   follow: null, listY: null, sideY: 0, // see claude-scroll.js / claude-nav.js
 };
@@ -2097,7 +2099,7 @@ function claudePaintSide() {
 
 /** What the home draws beyond the overview: whether Projects is in Edit, and whether its older rows are open. */
 function claudeListUi() {
-  return { edit: CL.ui.edit, older: CL.ui.older, oldArch: CL.ui.oldArch };
+  return { edit: CL.ui.edit, older: CL.ui.older, oldArch: CL.ui.oldArch, agents: CL.agents, agentsPanel: CL.ui.agentsPanel, agentsOpen: CL.ui.agentsOpen };
 }
 
 /**
@@ -2690,6 +2692,17 @@ function claudeWire(el) {
     // Update when idle, the gentle way (op pause) and its inline Cancel confirm.
     const rp = t.closest('[data-rpause],[data-rpause-cancel],[data-rpause-stop],[data-rpause-keep]');
     if (rp) { if (!rp.disabled) runnerPauseClick(rp); return; }
+    if (t.closest('[data-agents-prefs]')) { CL.ui.agentsPanel = !CL.ui.agentsPanel; claudeRepaintLists(); return; }
+    const agt = t.closest('[data-agents-toggle]');
+    if (agt) { const id = agt.dataset.agentsToggle; CL.ui.agentsOpen[id] = !CL.ui.agentsOpen[id]; claudeRepaintLists(); return; }
+    const agp = t.closest('[data-agpref]');
+    if (agp) {
+      const k = agp.dataset.agpref;
+      if (k === 'on') CL.agents = { ...CL.agents, on: agp.checked };
+      else if (k === 'scope') CL.agents = { ...CL.agents, scope: agp.value };
+      else CL.agents = { ...CL.agents, projects: agp.checked ? [...new Set([...CL.agents.projects, agp.value])] : CL.agents.projects.filter((x) => x !== agp.value) };
+      saveAgentPrefs(CL.agents); claudeRepaintLists(); return;
+    }
     if (t.closest('[data-proj-edit]')) { CL.ui.edit = !CL.ui.edit; claudeRepaintLists(); return; }
     if (t.closest('[data-arch-old],[data-arch-old-yes],[data-arch-old-cancel]')) { archiveOldClick(t); return; }
     if (t.closest('[data-proj-older]')) { CL.ui.older = !CL.ui.older; claudeRepaintLists(); return; }

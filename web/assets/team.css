@@ -154,3 +154,16 @@
 .tw-l{grid-column:2;font-size:12.5px;color:var(--mute);overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}
 .tw-row.mgr .tw-l{grid-column:1}
 @media (min-width:1024px){ .tstrip{flex-wrap:wrap;overflow:visible} }
+
+/* Hide agents that report to a manager (agent-visibility.js) */
+.pagw{margin:0 0 8px}
+.pagw .prow{margin-bottom:0}
+.pagents{margin:2px 0 0}
+.pagbtn{display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%;min-height:36px;padding:6px 14px;border:0;border-radius:0 0 var(--r-sm) var(--r-sm);background:rgba(255,255,255,.05);color:var(--mute);font:inherit;font-size:12.5px;cursor:pointer}
+.pagbtn:hover{background:rgba(255,255,255,.09)}
+.pagpeek{display:flex;flex-direction:column;gap:2px;margin-top:2px}
+.pagset{margin:8px 0;padding:10px 12px;border-radius:var(--r-sm);background:rgba(255,255,255,.05)}
+.pagscope{display:flex;flex-wrap:wrap;gap:6px 16px;margin-top:8px;font-size:13px}
+.pagscope[hidden]{display:none}
+.pagpick{flex-basis:100%;display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:4px 12px;margin-top:4px}
+.pagpick label{display:flex;gap:6px;align-items:center;min-height:32px}

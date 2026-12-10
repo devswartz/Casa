@@ -14,6 +14,7 @@ import { esc } from './parts.js?v=64';
 import { accountUsageCardsHtml, machinesDotsHtml, dayTime } from './usage-view.js?v=64';
 import { activityLine, idleCrewLine, staleCrewLine, projectRowHtml, resumeBannerHtml, resumeClock, teamEventHtml, teamToolLine, teamsOf } from './team-view.js?v=64';
 import { agoShort, needsHtml } from './needs-view.js?v=64';
+import { agentPrefsHtml, agentsBlockHtml, splitAgents } from './agent-visibility.js?v=64';
 import { terminalsModel } from './terminals-view.js?v=64';
 import { handoffCardHtml } from './handoff-view.js?v=64';
 import { agentPreview, agentSender, agentTitle } from './claude-agentmsg.js?v=64';
@@ -780,18 +781,21 @@ export function listHtml(ov, ext = {}, now = Date.now(), closed = {}, ui = {}) {
   const shown = ui.older ? [...projects, ...olderProjects] : projects;
   const projRows = shown.map((t) => {
     const m = t.manager;
-    const row = projectRowHtml(t, {
+    const { shown: crew, hidden } = splitAgents(t.members, m, ui.agents, ov.needs);
+    const row = projectRowHtml({ manager: m, members: crew }, {
       where: [multi ? machineOf(ov, m.runner) : '', asleep(runners.find((r) => r.id === m.runner)) ? 'asleep' : ''].filter(Boolean).join(' · '),
       when: agoShort(m.last_activity || m.created_at || now, now),
       machine: machineOf(ov, m.runner),
       suffix: m.role === 'manager' && rank(m) > 1 ? `· ${rank(m)}` : '',
     });
-    if (!ui.edit) return row;
+    const ag = agentsBlockHtml(m, hidden, !!ui.agentsOpen?.[m.id], now);
+    if (!ui.edit) return ag ? `<div class="pagw">${row}${ag}</div>` : row;
     const hide = m.project ? `<button type="button" class="hpe" data-hide-project="${esc(m.project)}" data-hide-runner="${esc(m.runner)}">Hide project</button>` : '';
-    return `<div class="hpw">${row}<div class="hpedit"><button type="button" class="hpe" data-archive="${esc(m.id)}">Archive</button>${hide}</div></div>`;
+    return `<div class="hpw">${row}${ag}<div class="hpedit"><button type="button" class="hpe" data-archive="${esc(m.id)}">Archive</button>${hide}</div></div>`;
   }).join('');
-  const projActs = `${runners.length ? '<button type="button" class="hact" data-proj-new>New project</button>' : ''}${allProjects.length ? `<button type="button" class="hact" data-proj-edit aria-pressed="${!!ui.edit}">${ui.edit ? 'Done' : 'Edit'}</button>` : ''}`;
+  const projActs = `${runners.length ? '<button type="button" class="hact" data-proj-new>New project</button>' : ''}${allProjects.length ? `<button type="button" class="hact" data-agents-prefs aria-pressed="${!!ui.agentsPanel}" title="Hide agents that report to a manager">Agents</button><button type="button" class="hact" data-proj-edit aria-pressed="${!!ui.edit}">${ui.edit ? 'Done' : 'Edit'}</button>` : ''}`;
   const projSec = `${sec('Projects', projects.length || '', projActs ? `<span class="hacts">${projActs}</span>` : '')}
+    ${ui.agentsPanel ? agentPrefsHtml(ui.agents || { on: false, scope: 'all', projects: [] }, [...new Set(mgrs.map((t) => t.manager.project).filter(Boolean))].sort()) : ''}
     ${projRows ? `<div class="hprojs">${projRows}</div>` : `<p class="hempty">${allProjects.length ? 'Nothing active in the last 24 hours.' : 'No projects yet. + starts one.'}</p>`}
     ${olderProjects.length ? `<button type="button" class="hact holder" data-proj-older aria-expanded="${!!ui.older}">${ui.older ? 'Hide older' : `See older (${olderProjects.length})`}</button>` : ''}
     ${ov.sessions_truncated > 0 ? `<p class="cline">${ov.sessions_truncated} older worker session${ov.sessions_truncated === 1 ? ' is' : 's are'} kept out of this list. Open a project for its full team, or archive the finished ones.</p>${archiveOldHtml(ui.oldArch)}` : ''}`;
