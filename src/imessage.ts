@@ -279,6 +279,8 @@ export interface IMessageDeps {
   socket?: { eio?: 3 | 4; backoff?: (n: number) => number };
 }
 
+const SEARCH_SCAN = 1000;
+
 export class IMError extends Error {
   constructor(public status: number, public code: string, message: string) { super(message); }
 }
@@ -521,11 +523,26 @@ export class IMessage {
     const term = q.trim();
     if (term.length < 2) return [];
     await this.loadContacts();
-    const list = await this.run((bb) => bb.post<Raw[]>('message/query', {
-      limit: Math.min(limit, 100), offset: 0, sort: 'DESC', with: ['chat', 'handle', 'attachment'],
-      where: [{ statement: 'message.text LIKE :term', args: { term: `%${term.replace(/[%_]/g, '')}%` } }],
-    }));
-    return (Array.isArray(list) ? list : []).map((m) => normMessage(m, this.nameOf));
+    // SQL LIKE only sees message.text, which macOS 13+ leaves NULL for most messages (the body is
+    // in attributedBody, which BlueBubbles' where-clause cannot query; verified on a real server:
+    // 2 of 6 messages had text). So also scan the newest messages and match their decoded text here.
+    const like = `%${term.replace(/[%_]/g, '')}%`;
+    const [byText, recent] = await this.run(async (bb) => Promise.all([
+      bb.post<Raw[]>('message/query', {
+        limit: Math.min(limit, 100), offset: 0, sort: 'DESC', with: ['chat', 'handle', 'attachment'],
+        where: [{ statement: 'message.text LIKE :term', args: { term: like } }],
+      }),
+      bb.post<Raw[]>('message/query', { limit: SEARCH_SCAN, offset: 0, sort: 'DESC', with: ['chat', 'handle', 'attachment'] }),
+    ]));
+    const needle = term.toLowerCase();
+    const seen = new Set<string>();
+    const out: Message[] = [];
+    for (const raw of [...(Array.isArray(byText) ? byText : []), ...(Array.isArray(recent) ? recent : [])]) {
+      const m = normMessage(raw, this.nameOf);
+      if (seen.has(m.guid) || !(m.text ?? '').toLowerCase().includes(needle)) continue;
+      seen.add(m.guid); out.push(m);
+    }
+    return out.sort((a, b) => b.at - a.at).slice(0, limit);
   }
 
   /* -------------------------------------------------------------- write */

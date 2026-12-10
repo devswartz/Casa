@@ -41,7 +41,7 @@ export async function startMockBB(o = {}) {
   let n = 0;
   const msg = (chat, p) => {
     const handle = p.isFromMe ? null : { address: p.from ?? chat.participants[0].address, service: chat.guid.split(';')[0] };
-    const m = { guid: p.guid ?? `msg-${++n}`, text: p.text ?? '', isFromMe: !!p.isFromMe, handle, dateCreated: p.at ?? t0 + n * 60_000,
+    const m = { guid: p.guid ?? `msg-${++n}`, noSqlText: p.noSqlText, text: p.text ?? '', isFromMe: !!p.isFromMe, handle, dateCreated: p.at ?? t0 + n * 60_000,
       dateDelivered: p.isFromMe ? (p.at ?? t0) + 1000 : null, dateRead: null, dateEdited: null, dateRetracted: null, itemType: 0, error: 0,
       attachments: p.attachments ?? [], associatedMessageGuid: p.associatedMessageGuid ?? null, associatedMessageType: p.associatedMessageType ?? null,
       threadOriginatorGuid: p.threadOriginatorGuid ?? null, expressiveSendStyleId: null, balloonBundleId: null, chats: [{ guid: chat.guid, displayName: chat.displayName, participants: chat.participants, style: chat.style }] };
@@ -51,6 +51,7 @@ export async function startMockBB(o = {}) {
   const [dm, fam, sms] = state.chats;
   for (let i = 0; i < 60; i++) msg(dm, { text: `hello ${i}`, isFromMe: i % 2 === 1 });
   msg(fam, { text: 'dinner at 6?', from: 'bob@example.com' });
+  msg(fam, { text: 'brunch tomorrow', from: 'bob@example.com', noSqlText: true, at: t0 - 86400000 }); // macOS 13+: text only in attributedBody
   msg(fam, { text: '', attachments: [{ guid: 'att-png', mimeType: 'image/png', transferName: 'IMG_0001.png', totalBytes: PNG.length }] });
   msg(sms, { text: 'Your code is 1234' });
   state.addMessage = (chatGuid, p) => msg(state.chats.find((c) => c.guid === chatGuid), p);
@@ -92,7 +93,7 @@ export async function startMockBB(o = {}) {
       let list = [...state.messages];
       if (body?.after) list = list.filter((x) => x.dateCreated > body.after);
       const where = body?.where?.[0];
-      if (where) { const term = String(Object.values(where.args)[0]).replace(/%/g, '').toLowerCase(); list = list.filter((x) => x.text.toLowerCase().includes(term)); }
+      if (where) { const term = String(Object.values(where.args)[0]).replace(/%/g, '').toLowerCase(); list = list.filter((x) => !x.noSqlText && x.text.toLowerCase().includes(term)); }
       list.sort((a, b) => (body?.sort === 'ASC' ? a.dateCreated - b.dateCreated : b.dateCreated - a.dateCreated));
       return ok(res, list.slice(0, body?.limit ?? 100));
     }

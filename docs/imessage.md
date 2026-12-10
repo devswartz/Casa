@@ -192,3 +192,15 @@ supported: set `CASA_BB_EIO=3`), `chat-read-status-changed`/`typing-indicator`
 payload shapes, HEIC/CAF playback in browsers, and link-preview payloads (casa
 shows a plain link card from the URL, no rich title/image yet). Contact photos
 and group icons are not fetched (initials instead).
+
+## Verified on the real server (2026-12-10)
+
+BlueBubbles 1.9.12 on macOS 15.8.3, Private API deliberately off (no SIP change).
+Confirmed: `server/info` fields `private_api`/`helper_connected`/`os_version`/`server_version`;
+`chat/query` has no `hasUnreadMessage` (casa's own read marks are used); Engine.IO v4 socket
+connects (status `live: true`); banner "Private API off", sends use `method: apple-script`;
+tapback/reply/edit/unsend buttons are hidden and the API says why. **Search:** on macOS 13+
+`message.text` is NULL for most messages (body is in `attributedBody`, which where-clauses
+cannot query), so SQL LIKE alone missed them; casa now also scans the newest 1000 messages
+and matches decoded text locally. Not exercised (no sends): attachment upload field names,
+typing/read event shapes, HEIC/CAF.

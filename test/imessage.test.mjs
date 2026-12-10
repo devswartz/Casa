@@ -237,6 +237,7 @@ test('chats and threads: names from contacts, unread, pin/mute, paging back, sea
     const s = (await r.req('GET', '/api/v1/imessage/search?q=dinner')).json();
     assert.equal(s.messages.length, 1);
     assert.equal(s.messages[0].chat, 'iMessage;+;chat123');
+    assert.equal((await r.req('GET', '/api/v1/imessage/search?q=BRUNCH')).json().messages.length, 1, 'found though SQL text is NULL');
     const ct = (await r.req('GET', '/api/v1/imessage/contacts?q=bob')).json().contacts;
     assert.deepEqual(ct, [{ name: 'Bob Builder', address: 'bob@example.com' }]);
     assert.deepEqual((await r.req('GET', '/api/v1/imessage/contacts?q=555010')).json().contacts.map((c) => c.name), ['Alice Example']);
