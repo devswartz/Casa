@@ -182,7 +182,7 @@ export function registerIMessageRoutes(app: FastifyInstance, d: IMessageRouteDep
   app.post('/api/v1/imessage/messages/:guid/edit', guard(async (req) => { await im.edit(P(req).guid, B(req).text, B(req).part); audit(req, 'POST /api/v1/imessage/edit'); return { ok: true }; }));
   app.post('/api/v1/imessage/messages/:guid/unsend', guard(async (req) => { await im.unsend(P(req).guid, B(req).part); audit(req, 'POST /api/v1/imessage/unsend'); return { ok: true }; }));
   app.get('/api/v1/imessage/search', guard(async (req) => ({ messages: await im.search(String(Q(req).q ?? '')) })));
-  app.get('/api/v1/imessage/contacts', guard(async (req) => ({ contacts: await im.searchContacts(String(Q(req).q ?? '')) })));
+  app.get('/api/v1/imessage/contacts', guard(async (req) => ({ contacts: await im.searchContacts(String(Q(req).q ?? ''), Q(req).fresh === '1') })));
   app.get('/api/v1/imessage/availability', guard(async (req) => im.availability(String(Q(req).address ?? ''))));
   app.get('/api/v1/imessage/settings', guard(async () => im.settings()));
   app.patch('/api/v1/imessage/settings', guard(async (req) => im.setSettings(B(req))));

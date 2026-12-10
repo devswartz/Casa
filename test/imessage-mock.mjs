@@ -22,6 +22,10 @@ export async function startMockBB(o = {}) {
     contacts: [
       { displayName: 'Alice Example', phoneNumbers: [{ address: '+1 (555) 010-0001' }], emails: [] },
       { firstName: 'Bob', lastName: 'Builder', phoneNumbers: [], emails: [{ address: 'bob@example.com' }] },
+      { firstName: 'Elijah', lastName: 'Herring', phoneNumbers: [{ address: '+1 (555) 020-0001' }], emails: [] },
+      { firstName: 'Jake', lastName: 'Sherry', phoneNumbers: [{ address: '+1 (555) 020-0002', label: '_$!<Mobile>!$_' }, { address: '+1 (555) 020-0012', label: '_$!<Home>!$_' }], emails: [{ address: 'jake@example.com' }] },
+      { firstName: 'Jacob', lastName: 'Keiderling', phoneNumbers: [{ address: '+1 (555) 020-0003' }], emails: [] },
+      { firstName: 'Ja', lastName: 'Rule', phoneNumbers: [{ address: '+1 (555) 020-0004' }], emails: [] },
     ],
     chats: [
       { guid: 'iMessage;-;+15550100001', chatIdentifier: '+15550100001', displayName: '', style: 45, isArchived: false, participants: [{ address: '+15550100001', service: 'iMessage' }] },

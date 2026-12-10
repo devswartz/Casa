@@ -281,6 +281,16 @@ export interface IMessageDeps {
 
 const SEARCH_SCAN = 1000;
 
+export interface ContactAddr { address: string; label: string | null; kind: 'phone' | 'email' }
+interface ContactEntry { name: string; addresses: ContactAddr[]; at?: number }
+export interface ContactHit { name: string; addresses: ContactAddr[]; rank: number; recent: boolean }
+function addAddr(e: ContactEntry, x: Raw, kind: 'phone' | 'email') {
+  const address = str(x?.address);
+  if (!address || e.addresses.some((a) => normAddress(a.address) === normAddress(address))) return;
+  const label = str(x?.label).replace(/^_\$!<(.*)>!\$_$/, '$1').toLowerCase() || null;
+  e.addresses.push({ address, label, kind });
+}
+
 export class IMError extends Error {
   constructor(public status: number, public code: string, message: string) { super(message); }
 }
@@ -298,7 +308,7 @@ export class IMessage {
   private listeners = new Set<(f: Frame) => void>();
   private viewers = new Map<object, { visible: boolean; at: number }>();
   private chats: { at: number; list: Raw[] } | null = null;
-  private contacts: { at: number; map: Map<string, string>; list: Array<{ name: string; addresses: string[] }> } | null = null;
+  private contacts: { at: number; map: Map<string, string>; list: ContactEntry[] } | null = null;
   private contactsLoading: Promise<void> | null = null;
   private seen = new Set<string>();
   private typing = new Map<string, number>();
@@ -424,17 +434,22 @@ export class IMessage {
     if (this.contactsLoading) return this.contactsLoading;
     this.contactsLoading = (async () => {
       try {
+        // BlueBubbles returns the whole address book in one call (no paging); verified
+        // against the real server. Several entries may share one person, so merge by name.
         const list = await this.run((bb) => bb.get<Raw[]>('contact'));
         const map = new Map<string, string>();
-        const out: Array<{ name: string; addresses: string[] }> = [];
+        const byName = new Map<string, ContactEntry>();
         for (const c of Array.isArray(list) ? list : []) {
-          const name = str(c.displayName) || [str(c.firstName), str(c.lastName)].filter(Boolean).join(' ');
+          const name = str(c.displayName) || [str(c.firstName), str(c.lastName)].filter(Boolean).join(' ') || str(c.nickname);
           if (!name) continue;
-          const addrs = [...(c.phoneNumbers ?? []), ...(c.emails ?? [])].map((x: Raw) => str(x?.address)).filter(Boolean);
-          for (const a of addrs) map.set(normAddress(a), name);
-          out.push({ name, addresses: addrs });
+          const key = name.toLowerCase();
+          const e = byName.get(key) ?? { name, addresses: [] };
+          for (const x of (Array.isArray(c.phoneNumbers) ? c.phoneNumbers : [])) addAddr(e, x, 'phone');
+          for (const x of (Array.isArray(c.emails) ? c.emails : [])) addAddr(e, x, 'email');
+          byName.set(key, e);
         }
-        this.contacts = { at: this.now(), map, list: out };
+        for (const e of byName.values()) for (const a of e.addresses) map.set(normAddress(a.address), e.name);
+        this.contacts = { at: this.now(), map, list: [...byName.values()] };
       } catch (e) {
         // Contacts are a nicety: without them, addresses show. Keep the old map.
         this.d.log(`imessage: contacts unavailable (${(e as Error).message})`);
@@ -444,20 +459,48 @@ export class IMessage {
     return this.contactsLoading;
   }
 
-  async searchContacts(q: string): Promise<Array<{ name: string; address: string }>> {
-    await this.loadContacts();
-    const n = q.trim().toLowerCase();
-    if (!n) return [];
-    const digits = n.replace(/\D/g, '');
-    const out: Array<{ name: string; address: string }> = [];
-    for (const c of this.contacts?.list ?? []) {
-      const hitName = c.name.toLowerCase().includes(n);
-      for (const a of c.addresses) {
-        if (hitName || a.toLowerCase().includes(n) || (digits.length >= 3 && a.replace(/\D/g, '').includes(digits))) out.push({ name: c.name, address: a });
-      }
-      if (out.length >= 30) break;
+  /** People to message: address-book contacts plus people already texted (1:1 chats) who
+   *  are not in the address book. Empty query = recents. Ranked: name prefix, word start,
+   *  substring, then address digits. One result per person with every address. */
+  async searchContacts(q: string, force = false): Promise<ContactHit[]> {
+    await this.loadContacts(force);
+    let chats: Raw[] = [];
+    try { chats = await this.rawChats(); } catch { /* recents are optional */ }
+    const recent = new Map<string, { at: number; address: string }>();
+    const known = new Set<string>(this.contacts?.map.keys() ?? []);
+    const strangers: ContactEntry[] = [];
+    for (const c of chats) {
+      const parts: Raw[] = Array.isArray(c.participants) ? c.participants : [];
+      if (parts.length !== 1 || c.isArchived) continue;
+      const address = str(parts[0]?.address);
+      if (!address) continue;
+      const at = Number(c.lastMessage?.dateCreated) || 0;
+      const name = this.nameOf(address);
+      if (name) recent.set(name.toLowerCase(), { at, address });
+      else if (!known.has(normAddress(address))) { known.add(normAddress(address)); strangers.push({ name: address, addresses: [{ address, label: null, kind: address.includes('@') ? 'email' : 'phone' }], at }); }
     }
-    return out;
+    const all: ContactEntry[] = [...(this.contacts?.list ?? []), ...strangers];
+    const n = q.trim().toLowerCase();
+    const hit = (e: ContactEntry, rank: number, at = 0): ContactHit => ({ name: e.name, addresses: e.addresses, rank, recent: at > 0 });
+    if (!n) {
+      return all.map((e) => ({ e, at: e.at ?? recent.get(e.name.toLowerCase())?.at ?? 0 })).filter((x) => x.at > 0)
+        .sort((a, b) => b.at - a.at).slice(0, 12).map((x) => hit(x.e, 0, x.at));
+    }
+    const digits = n.replace(/\D/g, '');
+    const toks = n.split(/\s+/).filter(Boolean);
+    const out: ContactHit[] = [];
+    for (const e of all) {
+      const name = e.name.toLowerCase();
+      const words = name.split(/[\s.\-_@]+/).filter(Boolean);
+      let rank = Infinity;
+      if (name.startsWith(n)) rank = 0;
+      else if (toks.every((t) => words.some((w) => w.startsWith(t)))) rank = words[0]?.startsWith(toks[0]!) ? 1 : 2;
+      else if (name.includes(n)) rank = 4;
+      else if (e.addresses.some((a) => a.address.toLowerCase().includes(n) || (digits.length >= 3 && a.address.replace(/\D/g, '').includes(digits)))) rank = 5;
+      if (rank === Infinity) continue;
+      out.push(hit(e, rank, e.at ?? recent.get(name)?.at ?? 0));
+    }
+    return out.sort((a, b) => a.rank - b.rank || Number(b.recent) - Number(a.recent) || a.name.localeCompare(b.name)).slice(0, 40);
   }
 
   async availability(address: string): Promise<{ imessage: boolean | null }> {

@@ -239,8 +239,23 @@ test('chats and threads: names from contacts, unread, pin/mute, paging back, sea
     assert.equal(s.messages[0].chat, 'iMessage;+;chat123');
     assert.equal((await r.req('GET', '/api/v1/imessage/search?q=BRUNCH')).json().messages.length, 1, 'found though SQL text is NULL');
     const ct = (await r.req('GET', '/api/v1/imessage/contacts?q=bob')).json().contacts;
-    assert.deepEqual(ct, [{ name: 'Bob Builder', address: 'bob@example.com' }]);
-    assert.deepEqual((await r.req('GET', '/api/v1/imessage/contacts?q=555010')).json().contacts.map((c) => c.name), ['Alice Example']);
+    assert.equal(ct.length, 1);
+    assert.equal(ct[0].name, 'Bob Builder');
+    assert.deepEqual(ct[0].addresses, [{ address: 'bob@example.com', label: null, kind: 'email' }]);
+    assert.deepEqual((await r.req('GET', '/api/v1/imessage/contacts?q=5550100001')).json().contacts.map((c) => c.name), ['Alice Example']);
+    // ranking: name prefix first ("Ja Rule", then Jake/Jacob by word start), substring last (Elijah)
+    const ja = (await r.req('GET', '/api/v1/imessage/contacts?q=ja')).json().contacts.map((c) => c.name);
+    assert.deepEqual(ja.slice(0, 3).sort(), ['Ja Rule', 'Jacob Keiderling', 'Jake Sherry']);
+    assert.equal(ja[3], 'Elijah Herring');
+    // one person, every address, labels cleaned
+    const jake = (await r.req('GET', '/api/v1/imessage/contacts?q=jake sh')).json().contacts[0];
+    assert.deepEqual(jake.addresses.map((a) => [a.address, a.label, a.kind]), [['+1 (555) 020-0002', 'mobile', 'phone'], ['+1 (555) 020-0012', 'home', 'phone'], ['jake@example.com', null, 'email']]);
+    // phone digits, formatted differently from the stored form
+    assert.equal((await r.req('GET', '/api/v1/imessage/contacts?q=555-020-0012')).json().contacts[0].name, 'Jake Sherry');
+    // people texted but not in the address book show up; recents first when empty
+    assert.ok((await r.req('GET', '/api/v1/imessage/contacts?q=5550109999')).json().contacts.some((c) => c.addresses[0].address === '+15550109999'));
+    const rec = (await r.req('GET', '/api/v1/imessage/contacts?q=')).json().contacts;
+    assert.ok(rec.length >= 1 && rec.every((c) => c.recent));
     assert.deepEqual((await r.req('GET', '/api/v1/imessage/availability?address=%2B15550109999')).json(), { imessage: false });
   } finally { await r.done(); }
 });
@@ -524,4 +539,17 @@ test('sidebar badge: unread count, hidden at 0, red dot for a fault; desktop-onl
   const desk = readFileSync(new URL('../web/assets/desktop.css', import.meta.url), 'utf8');
   assert.match(base, /\[data-view="imessage"\]\{display:none\}/);
   assert.match(desk, /\[data-view="imessage"\]\{display:flex\}/);
+});
+
+test('new-message helpers: highlight, address detection, rows', () => {
+  assert.equal(V.hl('Jake Sherry', 'ja'), '<mark>Ja</mark>ke Sherry');
+  assert.equal(V.hl('<b>', 'x'), '&lt;b&gt;');
+  assert.equal(V.hl('Jake Sherry', 'ja sh'), '<mark>ja</mark>'.replace('ja', 'Ja') + 'ke <mark>Sh</mark>erry');
+  assert.ok(V.looksLikeAddress('+1 555 123 4567') && V.looksLikeAddress('a@b.co') && !V.looksLikeAddress('ja') && !V.looksLikeAddress('12345'));
+  const hit = { name: 'Jake', addresses: [{ address: '+15550200002', label: 'mobile', kind: 'phone' }, { address: 'j@x.com', label: null, kind: 'email' }] };
+  assert.deepEqual(V.buildRows([hit], 'ja', [], -1).map((r) => r.type), ['contact']);
+  assert.deepEqual(V.buildRows([hit], 'ja', [], 0).map((r) => r.type), ['contact', 'addr', 'addr']);
+  assert.deepEqual(V.buildRows([], '555 123 4567', []).map((r) => r.type), ['raw']);
+  assert.deepEqual(V.buildRows([hit], '+1 555 020 0002', []).map((r) => r.type), ['contact'], 'no raw row when a contact already has it');
+  assert.deepEqual(V.buildRows([], '555 123 4567', [{ address: '5551234567' }]).map((r) => r.type), [], 'already a chip');
 });

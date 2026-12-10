@@ -122,6 +122,43 @@ const initials = (name) => {
   const w = String(name || '?').replace(/[^\p{L}\p{N} ]/gu, '').trim().split(/\s+/).filter(Boolean);
   return ((w[0]?.[0] || '#') + (w.length > 1 ? w[w.length - 1][0] : '')).toUpperCase();
 };
+/** Highlight the typed text inside a result name/address (escaped HTML). */
+export function hl(text, q) {
+  const t = String(text ?? ''); const n = String(q ?? '').trim().toLowerCase();
+  if (!n) return esc(t);
+  const i = t.toLowerCase().indexOf(n);
+  if (i < 0) {
+    // word-by-word for "ja ke" style queries
+    const toks = n.split(/\s+/).filter(Boolean); let out = ''; let rest = t;
+    for (const w of toks) { const j = rest.toLowerCase().indexOf(w); if (j < 0) continue; out += esc(rest.slice(0, j)) + `<mark>${esc(rest.slice(j, j + w.length))}</mark>`; rest = rest.slice(j + w.length); }
+    return out ? out + esc(rest) : esc(t);
+  }
+  return `${esc(t.slice(0, i))}<mark>${esc(t.slice(i, i + n.length))}</mark>${esc(t.slice(i + n.length))}`;
+}
+/** A phone number (7+ digits) or an email: something worth a "Send to …" row. */
+export function looksLikeAddress(q) {
+  const v = String(q ?? '').trim();
+  return /^[^\s@,]+@[^\s@,]+\.[^\s@,]+$/.test(v) || (/^\+?[\d\s().-]+$/.test(v) && v.replace(/\D/g, '').length >= 7);
+}
+/** Flat, keyboard-navigable rows: contacts (a multi-address one expands into its
+ *  addresses), then a "Send to <typed>" row unless a result already has that address. */
+export function buildRows(hits, q, recips = [], expand = -1) {
+  const have = new Set(recips.map((r) => String(r.address).toLowerCase().replace(/\D/g, '') || String(r.address).toLowerCase()));
+  const rows = [];
+  hits.forEach((hit, idx) => {
+    const open = idx === expand && hit.addresses.length > 1;
+    rows.push({ type: 'contact', hit, idx, open });
+    if (open) for (const a of hit.addresses) rows.push({ type: 'addr', name: hit.name, address: a.address, label: a.label, kind: a.kind });
+  });
+  const v = String(q ?? '').trim();
+  if (looksLikeAddress(v)) {
+    const k = (x) => String(x).includes('@') ? String(x).toLowerCase() : String(x).replace(/\D/g, '');
+    const dup = hits.some((h) => h.addresses.some((a) => k(a.address).endsWith(k(v)) || k(v).endsWith(k(a.address)) && k(a.address).length >= 10));
+    if (!dup && !have.has(k(v))) rows.push({ type: 'raw', address: v });
+  }
+  return rows;
+}
+
 export function avatarHtml(chat, size = 44) {
   if (chat?.is_group && chat.participants?.length > 1) {
     const [a, b] = chat.participants;
@@ -200,7 +237,7 @@ export function createIMessage({ host, api, apiJson, go }) {
     route: null, shown: false, chats: null, chatErr: null, status: null, typing: new Set(), open: null, compose: false,
     msgs: new Map(), more: new Map(), loading: false, older: false, threadErr: null, reply: null, edit: null, q: '', results: null,
     settings: null, settingsOpen: false, ws: null, wsTries: 0, wsTimer: 0, focusTimer: 0, typingSent: 0, typingStop: 0,
-    recips: [], found: [], avail: null, sending: false, pickFor: null,
+    recips: [], hits: null, hitErr: null, rows: [], sel: 0, expand: -1, toq: '', availMap: {}, sending: false, pickFor: null,
   };
   const root = () => host();
   const isWide = () => matchMedia('(min-width: 900px)').matches;
@@ -449,34 +486,105 @@ export function createIMessage({ host, api, apiJson, go }) {
   }
 
   /* ---- new conversation */
+  // The shell is built once; typing only repaints chips and the result list, so the
+  // input keeps focus and text.
+  const addrKey = (a) => String(a).includes('@') ? String(a).toLowerCase() : String(a).replace(/\D/g, '').slice(-10);
+  const availOf = (r) => S.availMap[addrKey(r.address)] ?? null;
+  function sendService() { return S.recips.length && S.recips.every((r) => availOf(r) === 'SMS') ? 'SMS' : 'iMessage'; }
   function paintCompose(el) {
-    el.dataset.chat = '';
-    const avail = S.recips.length === 1 && S.avail ? S.avail : null;
-    el.innerHTML = `<header class="imhead"><button type="button" class="imback" data-back aria-label="Back">‹</button><span class="imhname"><b>New message</b></span></header>
-      <div class="imto"><span>To:</span>${S.recips.map((r, i) => `<em class="imchip">${esc(r.name || r.address)}<button type="button" data-unrecip="${i}" aria-label="Remove">✕</button></em>`).join('')}
-        <input data-to placeholder="Name, number or email" autocomplete="off" inputmode="email"></div>
-      ${avail ? `<p class="imavail ${avail === 'iMessage' ? '' : 'sms'}">Will send as ${esc(avail)}</p>` : ''}
-      <div class="imfound" data-found>${S.found.map((f, i) => `<button type="button" data-pickfound="${i}"><b>${esc(f.name)}</b><s>${esc(f.address)}</s></button>`).join('')}</div>
-      <div class="imspacer"></div>
-      <form class="imcompose" data-newform><div class="imcrow"><textarea rows="1" data-newtext placeholder="Message"></textarea><button type="submit" class="imsend${avail === 'SMS' ? ' sms' : ''}" data-send aria-label="Send">↑</button></div></form>`;
-    el.querySelector('[data-to]')?.focus();
+    if (el.dataset.chat !== '__new') {
+      el.dataset.chat = '__new';
+      el.innerHTML = `<header class="imhead imnewhead"><button type="button" class="imcancel" data-back>Cancel</button><span class="imhname"><b>New message</b></span><span class="imhsp"></span></header>
+        <div class="imto" data-toRow><label for="imto-in">To:</label><span class="imchips" data-chips></span>
+          <input id="imto-in" data-to placeholder="Name, number or email" autocomplete="off" spellcheck="false" aria-label="Recipient"></div>
+        <div class="imfound" data-found role="listbox"></div>
+        <div class="imspacer"></div>
+        <form class="imcompose" data-newform><div class="imcrow"><textarea rows="1" data-newtext placeholder="Message"></textarea><button type="submit" class="imsend" data-send aria-label="Send">↑</button></div></form>`;
+      el.querySelector('[data-to]')?.focus();
+      loadHits('');
+    }
+    paintChips(); paintFound();
   }
-  let findTimer = 0;
-  function findContacts(q) {
+  function paintChips() {
+    const c = root()?.querySelector('[data-chips]'); if (!c) return;
+    c.innerHTML = S.recips.map((r, i) => `<em class="imchip ${availOf(r) === 'SMS' ? 'sms' : ''}" title="${esc(r.address)}"><i class="imcdot"></i>${esc(r.name || r.address)}<button type="button" data-unrecip="${i}" aria-label="Remove ${esc(r.name || r.address)}">✕</button></em>`).join('');
+    const send = root().querySelector('[data-send]'); if (send) send.classList.toggle('sms', sendService() === 'SMS');
+  }
+  const pill = (r) => { const a = availOf(r); return a ? `<i class="imsvc ${a === 'SMS' ? 'sms' : ''}">${a}</i>` : ''; };
+  function paintFound() {
+    const f = root()?.querySelector('[data-found]'); if (!f) return;
+    const q = S.toq.trim();
+    const rows = S.rows = buildRows(S.hits || [], q, S.recips, S.expand);
+    if (S.hitErr) { f.innerHTML = `<div class="imerr"><p>Could not load contacts: ${esc(S.hitErr)}</p><button type="button" data-retryfind>Retry</button></div>`; return; }
+    if (S.hits === null) { f.innerHTML = '<p class="imempty">Loading contacts…</p>'; return; }
+    if (!rows.length) { f.innerHTML = `<p class="imempty">${q ? `No contacts match “${esc(q)}”.<br>Type a full number or email to message someone new.` : 'No recent conversations. Type a name, number or email.'}</p>`; return; }
+    S.sel = Math.max(0, Math.min(S.sel, rows.length - 1));
+    let html = q ? '' : '<div class="imsec">Recent</div>';
+    rows.forEach((r, i) => {
+      const on = i === S.sel ? ' sel' : '';
+      if (r.type === 'raw') {
+        html += `<button type="button" role="option" class="imfrow raw${on}" data-pickrow="${i}"><span class="imav" style="--s:38px;--h:${hueOf(r.address)}">＋</span><span class="imftxt"><b>Send to ${esc(r.address)}</b><s>${r.address.includes('@') ? 'Email' : 'Number'}</s></span>${pill(r)}</button>`;
+      } else if (r.type === 'addr') {
+        html += `<button type="button" role="option" class="imfrow sub${on}" data-pickrow="${i}"><span class="imftxt"><b>${hl(r.address, q)}</b><s>${esc(r.label || (r.kind === 'email' ? 'email' : 'phone'))}</s></span>${pill(r)}</button>`;
+      } else {
+        const a = r.hit.addresses;
+        const secondary = a.length > 1 ? `${a.length} ways to reach · choose` : `${esc(a[0].address)}${a[0].label ? ` · ${esc(a[0].label)}` : ''}`;
+        html += `<button type="button" role="option" class="imfrow${on}${r.open ? ' open' : ''}" data-pickrow="${i}"><span class="imav" style="--s:38px;--h:${hueOf(a[0].address)}">${esc(initials(r.hit.name))}</span><span class="imftxt"><b>${hl(r.hit.name, q)}</b><s>${secondary}</s></span>${a.length > 1 ? `<i class="imchev">${r.open ? '▾' : '▸'}</i>` : pill({ address: a[0].address })}</button>`;
+      }
+    });
+    f.innerHTML = html;
+    f.querySelector('.sel')?.scrollIntoView({ block: 'nearest' });
+    // Availability for the typed number/email and each single-address row on screen.
+    for (const r of rows) { if (r.type === 'raw') checkAvail(r.address); else if (r.type === 'contact' && r.hit.addresses.length === 1) checkAvail(r.hit.addresses[0].address); else if (r.type === 'addr') checkAvail(r.address); }
+  }
+  const inflight = new Set();
+  async function checkAvail(address) {
+    const k = addrKey(address);
+    if (k in S.availMap || inflight.has(k) || inflight.size > 6) return;
+    inflight.add(k);
+    try { const a = await apiJson(`/api/v1/imessage/availability?address=${encodeURIComponent(address)}`); S.availMap[k] = a.imessage === false ? 'SMS' : a.imessage ? 'iMessage' : null; }
+    catch { /* unknown stays blank */ } finally { inflight.delete(k); }
+    if (S.compose) { paintChips(); paintFound(); }
+  }
+  let findTimer = 0, findSeq = 0;
+  function loadHits(q, fresh = false) {
     clearTimeout(findTimer);
     findTimer = setTimeout(async () => {
-      if (!q.trim()) { S.found = []; } else { try { S.found = (await apiJson(`/api/v1/imessage/contacts?q=${encodeURIComponent(q)}`)).contacts; } catch { S.found = []; } }
-      const f = root()?.querySelector('[data-found]');
-      if (f) f.innerHTML = S.found.map((x, i) => `<button type="button" data-pickfound="${i}"><b>${esc(x.name)}</b><s>${esc(x.address)}</s></button>`).join('');
-    }, 200);
+      const seq = ++findSeq;
+      try {
+        const d = await apiJson(`/api/v1/imessage/contacts?q=${encodeURIComponent(q)}${fresh ? '&fresh=1' : ''}`);
+        if (seq !== findSeq) return;
+        S.hits = d.contacts; S.hitErr = null;
+      } catch (e) { if (seq !== findSeq) return; S.hits = []; S.hitErr = e.message || 'failed'; }
+      S.sel = 0; S.expand = -1;
+      if (S.compose) paintFound();
+    }, q ? 120 : 0);
   }
-  async function addRecip(r) {
-    S.recips.push(r); S.found = []; S.avail = null;
-    paintThread();
-    if (S.recips.length === 1) {
-      try { const a = await apiJson(`/api/v1/imessage/availability?address=${encodeURIComponent(r.address)}`); S.avail = a.imessage === false ? 'SMS' : a.imessage ? 'iMessage' : null; } catch { S.avail = null; }
-      if (S.compose) paintThread();
+  function addRecip(r) {
+    if (S.recips.some((x) => addrKey(x.address) === addrKey(r.address))) return;
+    S.recips.push({ name: r.name || null, address: r.address });
+    const to = root()?.querySelector('[data-to]'); if (to) { to.value = ''; to.focus(); }
+    S.toq = ''; S.expand = -1; S.sel = 0; S.hits = null; paintChips(); paintFound(); loadHits('');
+    checkAvail(r.address);
+  }
+  function pickRow(i) {
+    const r = S.rows?.[i]; if (!r) return;
+    if (r.type === 'raw') return addRecip({ name: null, address: r.address });
+    if (r.type === 'addr') return addRecip({ name: r.name, address: r.address });
+    if (r.hit.addresses.length === 1) return addRecip({ name: r.hit.name, address: r.hit.addresses[0].address });
+    S.expand = S.expand === r.idx ? -1 : r.idx; paintFound();
+  }
+  function composeKey(ev, to) {
+    const n = S.rows?.length || 0;
+    if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') { ev.preventDefault(); if (n) { S.sel = (S.sel + (ev.key === 'ArrowDown' ? 1 : -1) + n) % n; paintFound(); } return; }
+    if (ev.key === 'Enter' || ev.key === ',' || ev.key === 'Tab' && to.value.trim()) {
+      if (!to.value.trim()) { if (ev.key === 'Enter' && S.recips.length) root().querySelector('[data-newtext]')?.focus(); return; }
+      ev.preventDefault();
+      if (n) pickRow(S.sel); else if (looksLikeAddress(to.value)) addRecip({ name: null, address: to.value.trim().replace(/,$/, '') });
+      return;
     }
+    if (ev.key === 'Backspace' && !to.value && S.recips.length) { S.recips.pop(); paintChips(); return; }
+    if (ev.key === 'Escape') { ev.preventDefault(); if (to.value) { to.value = ''; S.toq = ''; loadHits(''); } else go('imessage'); }
   }
 
   /* ---- actions */
@@ -587,8 +695,10 @@ export function createIMessage({ host, api, apiJson, go }) {
       const cp = t.closest('[data-copy]'); if (cp) { const m = S.msgs.get(S.open)?.find((x) => x.guid === cp.dataset.copy); if (m) navigator.clipboard?.writeText(m.text).then(() => toast('Copied'), () => {}); return; }
       if (t.closest('[data-cancelreply]')) { if (S.edit) { const ta = el.querySelector('[data-text]'); if (ta) ta.value = ''; } S.reply = null; S.edit = null; paintReply(); return; }
       const jump = t.closest('[data-jump]'); if (jump) { el.querySelector(`[data-msg="${CSS.escape(jump.dataset.jump)}"]`)?.scrollIntoView({ block: 'center', behavior: 'smooth' }); return; }
-      const pf = t.closest('[data-pickfound]'); if (pf) { const f = S.found[Number(pf.dataset.pickfound)]; if (f) addRecip(f); return; }
-      const ur = t.closest('[data-unrecip]'); if (ur) { S.recips.splice(Number(ur.dataset.unrecip), 1); S.avail = null; paintThread(); return; }
+      const pf = t.closest('[data-pickrow]'); if (pf) { pickRow(Number(pf.dataset.pickrow)); return; }
+      if (t.closest('[data-retryfind]')) { S.hits = null; S.hitErr = null; paintFound(); loadHits(S.toq, true); return; }
+      const ur = t.closest('[data-unrecip]'); if (ur) { S.recips.splice(Number(ur.dataset.unrecip), 1); paintChips(); root().querySelector('[data-to]')?.focus(); return; }
+      if (t.closest('[data-toRow]') && !t.closest('button')) { root().querySelector('[data-to]')?.focus(); return; }
       // Tap a bubble (touch): show its actions.
       const msg = t.closest('.immsg');
       if (msg && !t.closest('a,button,video,audio')) { for (const n of el.querySelectorAll('.immsg.acts-on')) if (n !== msg) n.classList.remove('acts-on'); msg.classList.toggle('acts-on'); }
@@ -605,20 +715,13 @@ export function createIMessage({ host, api, apiJson, go }) {
       const ta = ev.target.closest('[data-text],[data-newtext]');
       if (ta) { grow(ta); if (ta.matches('[data-text]') && !S.edit) typingOn(); return; }
       const to = ev.target.closest('[data-to]');
-      if (to) findContacts(to.value);
+      if (to) { S.toq = to.value; loadHits(to.value); }
     });
     el.addEventListener('keydown', (ev) => {
       const ta = ev.target.closest('[data-text],[data-newtext]');
       if (ta && ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing && !('ontouchstart' in window && !isWide())) { ev.preventDefault(); ta.form?.requestSubmit(); return; }
       const to = ev.target.closest('[data-to]');
-      if (to && (ev.key === 'Enter' || ev.key === ',') && to.value.trim()) {
-        ev.preventDefault();
-        const v = to.value.trim().replace(/,$/, '');
-        to.value = '';
-        addRecip(S.found[0] && ev.key === 'Enter' && S.found[0].name.toLowerCase().includes(v.toLowerCase()) ? S.found[0] : { name: null, address: v });
-        return;
-      }
-      if (to && ev.key === 'Backspace' && !to.value && S.recips.length) { S.recips.pop(); S.avail = null; paintThread(); }
+      if (to) { composeKey(ev, to); return; }
       if (ev.target.closest('[data-q]') && ev.key === 'Escape') { ev.target.value = ''; S.q = ''; S.results = null; paintList(); ev.target.blur(); }
     });
     el.addEventListener('submit', async (ev) => {
@@ -632,11 +735,11 @@ export function createIMessage({ host, api, apiJson, go }) {
       } else if (ev.target.matches('[data-newform]')) {
         const ta = ev.target.querySelector('[data-newtext]');
         const pending = ev.target.closest('[data-thread]').querySelector('[data-to]')?.value.trim();
-        if (pending) { S.recips.push({ name: null, address: pending }); }
+        if (pending && looksLikeAddress(pending) && !S.recips.some((r) => addrKey(r.address) === addrKey(pending))) { S.recips.push({ name: null, address: pending }); }
         if (!S.recips.length || !ta.value.trim()) { toast(!S.recips.length ? 'Add a recipient' : 'Write a message'); return; }
         try {
-          const d = await post('/api/v1/imessage/chats', { addresses: S.recips.map((r) => r.address), text: ta.value, service: S.avail === 'SMS' ? 'SMS' : 'iMessage' });
-          S.recips = []; S.found = []; S.avail = null;
+          const d = await post('/api/v1/imessage/chats', { addresses: S.recips.map((r) => r.address), text: ta.value, service: sendService() });
+          S.recips = []; S.hits = null; S.toq = '';
           if (S.chats && !S.chats.some((c) => c.guid === d.chat.guid)) S.chats.unshift(d.chat);
           go(chatRoute(d.chat.guid));
         } catch (e) { toast(`Not sent: ${e.message}`); }
@@ -730,7 +833,7 @@ export function createIMessage({ host, api, apiJson, go }) {
         focus();
         loadChats();
       }
-      if (r.compose !== S.compose) { S.recips = []; S.found = []; S.avail = null; }
+      if (r.compose !== S.compose) { S.recips = []; S.hits = null; S.toq = ''; S.expand = -1; S.sel = 0; S.hitErr = null; const t = root()?.querySelector('[data-thread]'); if (t) t.dataset.chat = ''; }
       S.compose = r.compose;
       S.open = r.chat;
       paintList();

@@ -218,3 +218,12 @@ tapback/reply/edit/unsend buttons are hidden and the API says why. **Search:** o
 cannot query), so SQL LIKE alone missed them; casa now also scans the newest 1000 messages
 and matches decoded text locally. Not exercised (no sends): attachment upload field names,
 typing/read event shapes, HEIC/CAF.
+
+## New message: finding people
+
+`GET /api/v1/imessage/contacts?q=` returns one entry per **person** (`{name, addresses:[{address,label,kind}], rank, recent}`), merged by name, labels cleaned (`mobile`, `home`).
+BlueBubbles' `GET /contact` returns the whole address book in one call (no paging); casa caches it 10 minutes (`&fresh=1` reloads; the sheet's Retry uses it).
+People already texted (1:1 chats) who are not in the address book are included, and an empty query returns **recents** (last-message order).
+Ranking: name prefix, then word-start of every typed word, then substring, then phone digits / email; ties: recent first, then A-Z.
+The sheet (`#imessage/new`): To: chip input (several recipients make a group chat via `chat/new` with all addresses), keyboard up/down/Enter/Tab/comma/Backspace/Esc, a multi-address contact expands into a picker, a typed number or email gets a "Send to …" row, iMessage (blue) / SMS (green) pill from `handle/availability/imessage`; SMS only when every recipient is SMS-only.
+**The result list can only be as complete as the Mac's address book**: casa shows what BlueBubbles returns. If contacts are missing, check that the Mac's Contacts are signed in to iCloud (System Settings → Apple ID → iCloud → Contacts) and that BlueBubbles has the Contacts permission.
