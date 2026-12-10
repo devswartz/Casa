@@ -41,6 +41,8 @@ export async function startMockBB(o = {}) {
     },
     sockets: new Set(),
     refuseSocket: false,
+    sendFail: null,   // { sms?: bool, status, message }: the next send/new-chat fails like BlueBubbles does
+    unavailable: [],  // extra address fragments that are not on iMessage
   };
   let n = 0;
   const msg = (chat, p) => {
@@ -80,7 +82,7 @@ export async function startMockBB(o = {}) {
     if (p === 'server/info') return ok(res, { os_version: '14.6', server_version: '1.9.9', private_api: state.privateApi, helper_connected: state.helper, detected_icloud: 'devon@icloud.example' });
     if (p === 'chat/query') return ok(res, state.chats.map((c) => ({ ...c, lastMessage: lastOf(c) })).sort((a, b) => (b.lastMessage?.dateCreated ?? 0) - (a.lastMessage?.dateCreated ?? 0)));
     if (p === 'contact') return ok(res, state.contacts);
-    if (p === 'handle/availability/imessage') return ok(res, { available: !/9999/.test(u.searchParams.get('address') ?? '') });
+    if (p === 'handle/availability/imessage') return ok(res, { available: !/9999/.test(u.searchParams.get('address') ?? '') && !state.unavailable.some((x) => (u.searchParams.get('address') ?? '').includes(x)) });
     if ((m = /^chat\/([^/]+)\/message$/.exec(p))) {
       const guid = decodeURIComponent(m[1]);
       const before = Number(u.searchParams.get('before')) || Infinity;
@@ -101,6 +103,7 @@ export async function startMockBB(o = {}) {
       list.sort((a, b) => (body?.sort === 'ASC' ? a.dateCreated - b.dateCreated : b.dateCreated - a.dateCreated));
       return ok(res, list.slice(0, body?.limit ?? 100));
     }
+    if ((p === 'message/text' || p === 'chat/new' || p === 'message/attachment') && state.sendFail && (state.sendFail.sms === undefined || state.sendFail.sms === /^SMS|^SMS;/.test(body?.chatGuid ?? body?.service ?? ''))) return fail(res, state.sendFail.status, state.sendFail.message);
     if (p === 'message/text') {
       const c = state.chats.find((x) => x.guid === body.chatGuid);
       if (!c) return fail(res, 404, 'Chat does not exist');
@@ -113,7 +116,7 @@ export async function startMockBB(o = {}) {
     if (p === 'message/react') return ok(res, msg(state.chats.find((x) => x.guid === body.chatGuid), { isFromMe: true, text: `Loved “x”`, associatedMessageGuid: `p:0/${body.selectedMessageGuid}`, associatedMessageType: body.reaction }));
     if ((m = /^message\/([^/]+)\/(edit|unsend)$/.exec(p))) return ok(res, { guid: decodeURIComponent(m[1]) });
     if (p === 'chat/new') {
-      const c = { guid: `iMessage;-;${body.addresses[0]}`, chatIdentifier: body.addresses[0], displayName: '', style: 45, isArchived: false, participants: body.addresses.map((a) => ({ address: a, service: body.service })) };
+      const c = { guid: `${body.service === 'SMS' ? 'SMS' : 'iMessage'};-;${body.addresses[0]}`, chatIdentifier: body.addresses[0], displayName: '', style: 45, isArchived: false, participants: body.addresses.map((a) => ({ address: a, service: body.service })) };
       state.chats.push(c);
       msg(c, { text: body.message, isFromMe: true });
       return ok(res, { ...c, lastMessage: lastOf(c) });

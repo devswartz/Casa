@@ -227,3 +227,34 @@ People already texted (1:1 chats) who are not in the address book are included, 
 Ranking: name prefix, then word-start of every typed word, then substring, then phone digits / email; ties: recent first, then A-Z.
 The sheet (`#imessage/new`): To: chip input (several recipients make a group chat via `chat/new` with all addresses), keyboard up/down/Enter/Tab/comma/Backspace/Esc, a multi-address contact expands into a picker, a typed number or email gets a "Send to …" row, iMessage (blue) / SMS (green) pill from `handle/availability/imessage`; SMS only when every recipient is SMS-only.
 **The result list can only be as complete as the Mac's address book**: casa shows what BlueBubbles returns. If contacts are missing, check that the Mac's Contacts are signed in to iCloud (System Settings → Apple ID → iCloud → Contacts) and that BlueBubbles has the Contacts permission.
+
+## Texting Android / non-iMessage numbers (SMS) and send errors
+
+**It works only if the Mac can send text messages.** On the iPhone: Settings →
+Messages → **Text Message Forwarding** → turn on this Mac. Messages on the Mac
+must be signed in. Without that, casa gets an error from the Mac and says so.
+
+How a new message picks the service (server, `IMessage.newChat`): casa asks
+the Mac `handle/availability/imessage` for every recipient. One recipient who is
+not on iMessage → `chat/new` with `service: "SMS"` (chat guid `SMS;-;+1…`),
+same send method as everything else (AppleScript while the Private API is off).
+Availability unknown → iMessage, unless the page asked for SMS. Several
+recipients with any SMS-only member → refused (`sms_group`, 409) with no send:
+group text (MMS) is not supported from casa. An email that is not on iMessage →
+`not_imessage` (an email cannot get an SMS). The green SMS pill/chip and send
+button show before sending; the bubble footer says "Sent as SMS" (or "Not
+delivered · check Text Message Forwarding").
+
+Send errors (`IMessage.sendFailure`) are plain sentences naming the cause and
+the next step; BlueBubbles' own text is only the bracketed detail. Codes:
+`unreachable` (Mac off / BlueBubbles down), `timeout` (not known whether it
+went; look before retrying), `mac_permission` (-1743: allow BlueBubbles under
+Automation → Messages), `sms_failed` (Text Message Forwarding), `invalid_address`,
+`not_imessage`, `sms_group`, `send_failed`, `private_api_off` (replies, effects,
+tapbacks, edit, unsend need the Private API; plain texts do not). The New
+message sheet shows the reason inline with **Retry** and keeps the text; the
+thread composer keeps the text and shows the reason in a long toast.
+
+Not verified on the real Mac: the exact BlueBubbles error text when forwarding
+is off (the mapping treats any BlueBubbles failure on an SMS send as that
+cause, with the raw detail attached, so the real text is never hidden).

@@ -322,8 +322,9 @@ test('new conversation and attachment upload reach BlueBubbles', async () => {
     await r.im.probe();
     const n = await r.req('POST', '/api/v1/imessage/chats', { addresses: ['+15550102222'], text: 'hello new', service: 'SMS' });
     assert.equal(n.status, 201);
+    // the Mac says this number IS on iMessage, so the page's SMS hint does not win
     assert.equal(n.json().chat.guid, 'iMessage;-;+15550102222');
-    assert.equal(r.mock.state.calls.find((c) => c.path === '/api/v1/chat/new').body.service, 'SMS');
+    assert.equal(r.mock.state.calls.find((c) => c.path === '/api/v1/chat/new').body.service, 'iMessage');
     assert.equal((await r.req('POST', '/api/v1/imessage/chats', { addresses: [], text: 'x' })).status, 400);
     const g = encodeURIComponent('iMessage;-;+15550100001');
     const up = await r.req('POST', `/api/v1/imessage/chats/${g}/attachment?name=photo.png`, PNG, { 'content-type': 'image/png' });
@@ -472,6 +473,60 @@ test('page socket: refused without the gate; status on connect; focus pauses pus
 
 /* -------------------------------------------------------------- the page */
 
+test('new message to a non-iMessage number goes out as SMS; failures are plain language with a next step', async () => {
+  const r = await rig();
+  try {
+    await r.im.probe();
+    const ok = await r.req('POST', '/api/v1/imessage/chats', { addresses: ['+15550109999'], text: 'hi android' });
+    assert.equal(ok.status, 201);
+    const call = r.mock.state.calls.filter((c) => c.path === '/api/v1/chat/new').at(-1);
+    assert.equal(call.body.service, 'SMS');
+    assert.equal(call.body.method, r.im.privateApi ? 'private-api' : 'apple-script');
+    assert.equal(ok.json().chat.guid, 'SMS;-;+15550109999');
+    assert.equal(ok.json().chat.service, 'SMS');
+    // SMS send fails -> Text Message Forwarding named, with the iPhone path
+    r.mock.state.sendFail = { sms: true, status: 500, message: 'Failed to send message: AppleScript error 1728' };
+    const bad = await r.req('POST', '/api/v1/imessage/chats', { addresses: ['+15550109999'], text: 'again' });
+    assert.equal(bad.status, 502);
+    assert.equal(bad.json().error, 'sms_failed');
+    assert.match(bad.json().reason, /Text Message Forwarding/);
+    assert.match(bad.json().reason, /Settings → Messages/);
+    // the same failure when sending into an existing SMS thread
+    const g = encodeURIComponent('SMS;-;+15550109999');
+    const bt = await r.req('POST', `/api/v1/imessage/chats/${g}/send`, { text: 'x' });
+    assert.equal(bt.json().error, 'sms_failed');
+    // an iMessage-side failure is not blamed on forwarding
+    r.mock.state.sendFail = { status: 500, message: 'Not authorized to send Apple events to Messages (-1743)' };
+    const perm = await r.req('POST', '/api/v1/imessage/chats', { addresses: ['+15550102222'], text: 'x' });
+    assert.equal(perm.json().error, 'mac_permission');
+    assert.match(perm.json().reason, /Automation/);
+    r.mock.state.sendFail = { sms: false, status: 500, message: 'boom' };
+    const gen = await r.req('POST', '/api/v1/imessage/chats', { addresses: ['+15550102222'], text: 'x' });
+    assert.equal(gen.json().error, 'send_failed');
+    assert.match(gen.json().reason, /Retry/);
+    r.mock.state.sendFail = null;
+    // groups: an SMS-only member means MMS, which is not supported; says so, sends nothing
+    const before = r.mock.state.calls.filter((c) => c.path === '/api/v1/chat/new').length;
+    const grp = await r.req('POST', '/api/v1/imessage/chats', { addresses: ['+15550102222', '+15550109999'], text: 'x' });
+    assert.equal(grp.status, 409);
+    assert.equal(grp.json().error, 'sms_group');
+    assert.match(grp.json().reason, /MMS/);
+    assert.equal(r.mock.state.calls.filter((c) => c.path === '/api/v1/chat/new').length, before);
+    // an email that is not on iMessage cannot be texted
+    r.mock.state.unavailable.push('nobody@');
+    const em = await r.req('POST', '/api/v1/imessage/chats', { addresses: ['nobody@example.com'], text: 'x' });
+    assert.equal(em.json().error, 'not_imessage');
+    // Private API off: reply needs it, and the words say what to do
+    r.mock.state.privateApi = false;
+    await r.im.probe();
+    const g2 = encodeURIComponent('iMessage;-;+15550100001');
+    const rp = await r.req('POST', `/api/v1/imessage/chats/${g2}/send`, { text: 'x', reply_to: 'abc' });
+    assert.equal(rp.json().error, 'private_api_off');
+    assert.match(rp.json().reason, /Private API/);
+    assert.match(rp.json().reason, /Messages on the Mac/);
+  } finally { await r.done(); }
+});
+
 test('view helpers: routes, reactions folded, day separators, receipts, banner text', () => {
   assert.deepEqual(V.parseRoute('imessage'), { chat: null, compose: false });
   assert.deepEqual(V.parseRoute(`imessage/${encodeURIComponent('iMessage;-;+1555')}`), { chat: 'iMessage;-;+1555', compose: false });
@@ -492,6 +547,8 @@ test('view helpers: routes, reactions folded, day separators, receipts, banner t
   assert.equal(V.receipt(msgs[4]), 'Read');
   assert.equal(V.receipt({ from_me: true, delivered_at: 1 }), 'Delivered');
   assert.equal(V.receipt({ from_me: true, error: 4 }), 'Not delivered');
+  assert.equal(V.receipt({ from_me: true, service: 'SMS', delivered_at: 1 }), 'Sent as SMS');
+  assert.match(V.receipt({ from_me: true, service: 'SMS', error: 3 }), /Text Message Forwarding/);
   assert.equal(V.bannerHtml({ state: 'ok', live: true, reason: '' }), '');
   assert.match(V.bannerHtml({ state: 'unreachable', live: false, reason: 'The Mac is unreachable: x' }), /Mac is unreachable/);
   assert.match(V.bannerHtml({ state: 'private_api_off', live: true, reason: 'off <b>' }), /off &lt;b&gt;/);

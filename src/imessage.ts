@@ -422,7 +422,27 @@ export class IMessage {
   }
   private get privateApi(): boolean { return this.status.private_api && this.status.helper; }
   private needPrivate(what: string): void {
-    if (!this.privateApi) throw new IMError(409, 'private_api_off', `${what} needs the BlueBubbles Private API (with its helper connected) on the Mac.`);
+    if (!this.privateApi) throw new IMError(409, 'private_api_off', `${what} needs BlueBubbles' Private API, which is off on the Mac, so casa cannot do it. Turn on the Private API in BlueBubbles on the Mac (it needs SIP disabled), or do this from Messages on the Mac. Plain texts still send.`);
+  }
+
+  /**
+   * A failed SEND, in words Devon can act on. BlueBubbles' own message is kept as
+   * the detail, never as the headline. `sms` = the conversation is a text
+   * message (SMS) one, where the usual cause is Text Message Forwarding.
+   */
+  private sendFailure(e: unknown, o: { sms: boolean; number?: boolean }): unknown {
+    if (!(e instanceof IMError)) return e;
+    const detail = e.message.replace(/\s+/g, ' ').slice(0, 200);
+    if (e.code === 'unreachable') {
+      if (/did not answer/.test(e.message)) return new IMError(504, 'timeout', 'The Mac took too long to answer, so it is not known whether the message went out. Look in the conversation (and Messages on the Mac) before you retry, so it is not sent twice.');
+      return new IMError(502, 'unreachable', `casa cannot reach the Mac, so nothing was sent. Check that the Mac is on, awake, and that BlueBubbles is running, then Retry. (${detail})`);
+    }
+    if (e.code !== 'bluebubbles_error') return e;
+    if (/-1743|not authori[sz]ed|automation|permission/i.test(e.message)) return new IMError(502, 'mac_permission', `macOS is blocking BlueBubbles from controlling Messages. On the Mac open System Settings → Privacy & Security → Automation and allow BlueBubbles to control Messages, then Retry. (${detail})`);
+    if (o.sms) return new IMError(502, 'sms_failed', `The Mac could not send this as a text message (SMS). Most likely Text Message Forwarding is off for this Mac. On the iPhone open Settings → Messages → Text Message Forwarding and turn on this Mac, make sure Messages on the Mac is signed in, then Retry. (${detail})`);
+    if (/invalid|not a valid|badly formed|can't parse|cannot parse/i.test(e.message)) return new IMError(400, 'invalid_address', `That does not look like a valid phone number or email. Check it (include the area code) and Retry. (${detail})`);
+    if (o.number && /buddy|not registered|imessage|service/i.test(e.message)) return new IMError(502, 'not_imessage', `That number is not on iMessage and the Mac could not text it. Turn on Text Message Forwarding (iPhone Settings → Messages → Text Message Forwarding → this Mac) to send it as an SMS, then Retry. (${detail})`);
+    return new IMError(502, 'send_failed', `The Mac refused the message. Check that Messages on the Mac is open and signed in, then Retry. (${detail})`);
   }
 
   /* ----------------------------------------------------------- contacts */
@@ -601,7 +621,7 @@ export class IMessage {
     if (typeof b.reply_to === 'string' && b.reply_to) { body.selectedMessageGuid = b.reply_to; body.partIndex = Number(b.part) || 0; }
     if (typeof b.effect === 'string' && /^com\.apple\.[\w.]+$/.test(b.effect)) body.effectId = b.effect;
     if (typeof b.subject === 'string' && b.subject.trim()) body.subject = b.subject.slice(0, 200);
-    const m = await this.run((bb) => bb.post<Raw>('message/text', body));
+    const m = await this.run((bb) => bb.post<Raw>('message/text', body)).catch((e) => { throw this.sendFailure(e, { sms: /^(SMS|RCS)/i.test(guid) }); });
     this.chats = null;
     return normMessage(m ?? {}, this.nameOf, guid);
   }
@@ -613,7 +633,7 @@ export class IMessage {
     fd.set('name', file.name);
     fd.set('method', this.method());
     fd.set('attachment', new Blob([new Uint8Array(file.data)], { type: file.type || 'application/octet-stream' }), file.name);
-    const r = await this.run((bb) => bb.raw('message/attachment', { method: 'POST', body: fd, timeoutMs: 120_000 }));
+    const r = await this.run((bb) => bb.raw('message/attachment', { method: 'POST', body: fd, timeoutMs: 120_000 })).catch((e) => { throw this.sendFailure(e, { sms: /^(SMS|RCS)/i.test(guid) }); });
     const j = await r.json().catch(() => ({})) as { data?: Raw };
     this.chats = null;
     return normMessage(j.data ?? {}, this.nameOf, guid);
@@ -657,8 +677,18 @@ export class IMessage {
     if (!addrs.length || addrs.length > 30) throw new IMError(400, 'invalid', 'Add at least one recipient');
     const text = typeof b.text === 'string' ? b.text : '';
     if (!text.trim()) throw new IMError(400, 'invalid', 'Write the first message');
-    const service = b.service === 'SMS' ? 'SMS' : 'iMessage';
-    const c = await this.run((bb) => bb.post<Raw>('chat/new', { addresses: addrs, message: text, method: this.method(), service, tempGuid: `temp-${randomUUID()}` }));
+    // The Mac decides: a number that is not on iMessage goes out as an SMS
+    // (needs Text Message Forwarding), an unknown answer is tried as iMessage.
+    const avail = await Promise.all(addrs.map((a) => this.availability(a).then((r) => r.imessage))).catch((e) => { throw this.sendFailure(e, { sms: false }); });
+    const isEmail = (a: string) => a.includes('@');
+    if (addrs.length > 1) {
+      const off = addrs.filter((_a, i) => avail[i] === false);
+      if (off.length) throw new IMError(409, 'sms_group', `${off.join(', ')} ${off.length > 1 ? 'are' : 'is'} not on iMessage, and a group text (MMS) cannot be sent from casa. Message ${off.length > 1 ? 'them' : 'that person'} on their own, or remove them from the group.`);
+    }
+    if (addrs.length === 1 && avail[0] === false && isEmail(addrs[0]!)) throw new IMError(409, 'not_imessage', `${addrs[0]} is not on iMessage, and an email address cannot receive a text message. Use their phone number instead.`);
+    const service = addrs.length === 1 && (avail[0] === false || (avail[0] === null && b.service === 'SMS')) ? 'SMS' : 'iMessage';
+    const c = await this.run((bb) => bb.post<Raw>('chat/new', { addresses: addrs, message: text, method: this.method(), service, tempGuid: `temp-${randomUUID()}` }))
+      .catch((e) => { throw this.sendFailure(e, { sms: service === 'SMS', number: addrs.some((a) => !isEmail(a)) }); });
     this.chats = null;
     if (!c?.guid) throw new IMError(502, 'bluebubbles_error', 'BlueBubbles did not return the new conversation');
     return this.chatOf(c);

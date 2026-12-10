@@ -82,8 +82,9 @@ export function listTime(t, now = Date.now()) {
 
 export function receipt(m) {
   if (!m?.from_me) return '';
-  if (m.error) return 'Not delivered';
+  if (m.error) return m.service === 'SMS' ? 'Not delivered · check Text Message Forwarding' : 'Not delivered';
   if (m.read_at) return 'Read';
+  if (m.service === 'SMS') return 'Sent as SMS';
   if (m.delivered_at) return 'Delivered';
   return 'Sent';
 }
@@ -594,12 +595,12 @@ export function createIMessage({ host, api, apiJson, go }) {
     if (!r.ok) throw new Error(d.reason || `${r.status}`);
     return d;
   }
-  function toast(msg) {
+  function toast(msg, ms = 4200) {
     const el = root()?.querySelector('[data-thread]') || root();
     const t = document.createElement('div');
     t.className = 'imtoast'; t.textContent = msg;
     el?.appendChild(t);
-    setTimeout(() => t.remove(), 4200);
+    setTimeout(() => t.remove(), ms);
   }
   async function send(text) {
     const guid = S.open;
@@ -618,7 +619,7 @@ export function createIMessage({ host, api, apiJson, go }) {
       const c = cur(); if (c && d.message?.guid) { c.last = d.message; sortChats(); paintList(); }
       paintThread(true);
       return true;
-    } catch (e) { toast(`Not sent: ${e.message}`); return false; } finally { S.sending = false; paintComposerState(); typingOff(); }
+    } catch (e) { toast(`Not sent: ${e.message}`, 9000); return false; } finally { S.sending = false; paintComposerState(); typingOff(); }
   }
   async function sendFiles(files) {
     const guid = S.open;
@@ -696,6 +697,7 @@ export function createIMessage({ host, api, apiJson, go }) {
       if (t.closest('[data-cancelreply]')) { if (S.edit) { const ta = el.querySelector('[data-text]'); if (ta) ta.value = ''; } S.reply = null; S.edit = null; paintReply(); return; }
       const jump = t.closest('[data-jump]'); if (jump) { el.querySelector(`[data-msg="${CSS.escape(jump.dataset.jump)}"]`)?.scrollIntoView({ block: 'center', behavior: 'smooth' }); return; }
       const pf = t.closest('[data-pickrow]'); if (pf) { pickRow(Number(pf.dataset.pickrow)); return; }
+      if (t.closest('[data-retrynew]')) { root()?.querySelector('[data-newform]')?.requestSubmit(); return; }
       if (t.closest('[data-retryfind]')) { S.hits = null; S.hitErr = null; paintFound(); loadHits(S.toq, true); return; }
       const ur = t.closest('[data-unrecip]'); if (ur) { S.recips.splice(Number(ur.dataset.unrecip), 1); paintChips(); root().querySelector('[data-to]')?.focus(); return; }
       if (t.closest('[data-toRow]') && !t.closest('button')) { root().querySelector('[data-to]')?.focus(); return; }
@@ -737,12 +739,19 @@ export function createIMessage({ host, api, apiJson, go }) {
         const pending = ev.target.closest('[data-thread]').querySelector('[data-to]')?.value.trim();
         if (pending && looksLikeAddress(pending) && !S.recips.some((r) => addrKey(r.address) === addrKey(pending))) { S.recips.push({ name: null, address: pending }); }
         if (!S.recips.length || !ta.value.trim()) { toast(!S.recips.length ? 'Add a recipient' : 'Write a message'); return; }
+        const errBox = ev.target.closest('[data-thread]').querySelector('[data-newerr]'); if (errBox) errBox.remove();
         try {
           const d = await post('/api/v1/imessage/chats', { addresses: S.recips.map((r) => r.address), text: ta.value, service: sendService() });
           S.recips = []; S.hits = null; S.toq = '';
           if (S.chats && !S.chats.some((c) => c.guid === d.chat.guid)) S.chats.unshift(d.chat);
           go(chatRoute(d.chat.guid));
-        } catch (e) { toast(`Not sent: ${e.message}`); }
+        } catch (e) {
+          // Stays on the sheet with the reason and a Retry; the text is kept.
+          const t = ev.target.closest('[data-thread]'); t.querySelector('[data-newerr]')?.remove();
+          const box = document.createElement('div'); box.className = 'imerr'; box.dataset.newerr = '';
+          box.innerHTML = `<p><b>Not sent.</b> ${esc(e.message)}</p><button type="button" data-retrynew>Retry</button>`;
+          t.querySelector('.imspacer')?.before(box);
+        }
       }
     });
     el.addEventListener('scroll', (ev) => {
