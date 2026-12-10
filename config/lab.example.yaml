@@ -63,3 +63,23 @@ patterns:
   drive_free: sensor.drive_{drive}_free_gb
   drive_temp: sensor.drive_{drive}_temperature
   drive_health: binary_sensor.drive_{drive}_health_problem
+
+# Lab → Builds (docs/builds.md): the Apple apps whose builds casa watches.
+# Order = order on the card. No secrets here: the shared secret and the GitHub
+# token live in .env or secrets/ on the box (docs/builds.md "Secrets").
+#   key                  matches notify.sh's `app` and the webhook's ?app=
+#   repo, workflow       for "Ship to TestFlight" (workflow_dispatch testflight=true)
+#   nightly              true => STALE when no event for expected_hours (default 26)
+#   expected_hours       optional; set it on a non-nightly app to watch it too
+#   asc_app_id / xcode_cloud_product   optional: place signed Apple webhooks without ?app=
+builds:
+  apps:
+    - key: exampleapp
+      name: Example App
+      repo: example-owner/example-app
+      workflow: apple.yml
+      nightly: true
+    - key: otherapp
+      name: Other App
+      repo: example-owner/other-app
+      nightly: false

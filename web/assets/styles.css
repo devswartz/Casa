@@ -1793,3 +1793,45 @@ body[data-view="map"]{background:#090c12}
 .people-mk.sel b{filter:drop-shadow(0 0 1.5px #fff) drop-shadow(0 0 3px #fff) drop-shadow(0 0 9px hsl(var(--h, 200 85%) 62%))
   drop-shadow(0 3px 4px rgba(0,0,0,.55))}
 @media (prefers-reduced-motion:reduce){.map-dock{transition:none}}
+
+/* Lab → Builds (web/assets/builds-view.js, docs/builds.md): one row per app. */
+.bld{margin-top:12px;padding:12px 13px;border-radius:var(--r-sm, 14px);background:rgba(17,22,31,.82);
+  box-shadow:inset 0 0 0 .75px rgba(255,255,255,.08), 0 10px 24px -18px #000}
+.bld.bad{box-shadow:inset 0 0 0 .75px hsl(0 70% 60% / .5), 0 10px 24px -18px #000}
+.bld-hd{display:flex;align-items:center;gap:7px;text-decoration:none;color:var(--mute)}
+.bld-hd em{font-style:normal;font-size:11px;font-weight:700;letter-spacing:.08em;text-transform:uppercase}
+.bld-hd .pgo{margin-left:auto;font-style:normal}
+.bld-row{padding:10px 0 2px;border-top:1px solid rgba(255,255,255,.07);margin-top:10px}
+.bld-row:first-of-type{border-top:0}
+.bld-top{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
+.bld-name{font-size:15px;font-weight:650;color:var(--ink)}
+.bld-flag{font-size:10.5px;font-weight:750;letter-spacing:.06em;padding:2px 6px;border-radius:6px}
+.bld-flag.bad{background:hsl(0 70% 55% / .2);color:hsl(0 80% 75%)}
+.bld-flag.run{background:hsl(210 70% 55% / .2);color:hsl(210 80% 78%)}
+.bld p{margin:5px 0 0;font-size:12.5px;line-height:1.4;color:var(--ink-2);overflow-wrap:anywhere}
+.bld p a{color:hsl(210 70% 75%)}
+.bld .bld-tf b{color:var(--ink);font-weight:650}
+.bld .bld-tf.none{color:var(--mute)}
+.bld .bld-run{color:hsl(210 70% 78%)}
+.bld .bld-bad{color:hsl(0 75% 74%)}
+.bld .bld-note,.bld .bld-why{color:var(--mute);font-size:12px}
+.bld-act{margin-top:8px}
+.bld-ship{min-height:40px;padding:0 14px;border:0;border-radius:10px;font-size:14px;font-weight:650;
+  background:hsl(210 60% 42%);color:#fff;cursor:pointer;width:100%}
+.bld-ship:disabled{background:rgba(255,255,255,.1);color:var(--mute);cursor:default}
+@media (min-width:600px){ .bld-ship{width:auto} }
+.bld-h3{margin:18px 2px 8px;font-size:13px;font-weight:620;color:var(--ink-2)}
+.bld-evs{list-style:none;margin:0;padding:0;font-size:12.5px;color:var(--ink-2)}
+.bld-ev{padding:7px 2px;border-top:1px solid rgba(255,255,255,.06);overflow-wrap:anywhere}
+.bld-ev b{font-weight:650}
+.bld-ev.failure b{color:hsl(0 75% 74%)}
+.bld-ev.success b{color:hsl(140 50% 70%)}
+.bld-ev s{text-decoration:none;color:var(--mute)}
+.bld-ev span{color:var(--mute)}
+.bld-sheet .bld-ref{display:flex;flex-direction:column;gap:5px;margin:10px 0;font-size:13px;color:var(--ink-2)}
+.bld-sheet select{min-height:40px;font-size:16px;border-radius:10px;padding:0 10px;background:#181c21;color:var(--ink);
+  border:1px solid rgba(255,255,255,.15)}
+.bld-sheet .bld-msg{font-size:13px;line-height:1.4;overflow-wrap:anywhere}
+.bld-sheet .bld-msg.ok{color:hsl(140 50% 72%)}
+.bld-sheet .bld-msg.bad{color:hsl(0 75% 74%)}
+.bld-sheet .bld-msg a{color:hsl(210 70% 75%)}

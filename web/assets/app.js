@@ -9,6 +9,7 @@
 import './shell.js?v=64';   // desktop sidebar furniture, keyboard, service worker — see shell.js
 import { hueOf, svg } from './icons.js?v=64';
 import { labDetailHtml, labLibraryCardHtml, labOverviewHtml } from './lab-view.js?v=64';
+import { buildsCardHtml, buildsDetailHtml, shipSheetHtml } from './builds-view.js?v=64';
 import { maintCaseDetailHtml, maintHtml } from './maint-view.js?v=64';
 import { cameraDetailHtml, camerasHtml, liveHtml, olderHtml, playerHtml } from './cameras-view.js?v=64';
 import { SPEEDS, clockOf } from './timeline-view.js?v=64';
@@ -697,7 +698,64 @@ function openStream() {
  * metric names, no entity ids and no units — see src/lab.ts for why. How it
  * is drawn lives in lab-view.js, which the design loop imports directly.
  */
-const LAB = { panels: null, actions: [], links: [], detail: null, key: null, at: 0, timer: 0, err: null, lib: undefined };
+const LAB = { panels: null, actions: [], links: [], detail: null, key: null, at: 0, timer: 0, err: null, lib: undefined, builds: undefined, ship: null };
+
+/*
+ * Lab → Builds (web/assets/builds-view.js, docs/builds.md). `LAB.builds` is
+ * GET /api/builds: undefined while loading, null when not this person's (404:
+ * no card), {err} when it failed (said on the card).
+ */
+async function loadBuilds(app = null) {
+  try {
+    const r = await api('/api/builds' + (app ? '?app=' + encodeURIComponent(app) : ''));
+    if (r.status === 404 && !app) return null;
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) return { err: d.reason || d.error || `HTTP ${r.status}` };
+    return d;
+  } catch (e) { return { err: e.message }; }
+}
+
+/* The Ship sheet lives in the Lab view itself, so a repaint redraws it from LAB.ship. */
+function shipPaint(el) {
+  el.querySelector('[data-bsheet]')?.remove();
+  if (LAB.ship) el.insertAdjacentHTML('beforeend', shipSheetHtml(LAB.ship));
+}
+
+async function shipClick(ev, el) {
+  const open = ev.target.closest('[data-bship]');
+  if (open) {
+    const key = open.dataset.bship;
+    const row = (LAB.builds?.apps || []).find((r) => r.key === key);
+    LAB.ship = { app: key, name: row?.name || key, refs: ['main'], ref: 'main', msg: 'Loading tags…', kind: '' };
+    shipPaint(el);
+    try {
+      const r = await api(`/api/builds/${encodeURIComponent(key)}/refs`);
+      const d = await r.json().catch(() => ({}));
+      if (LAB.ship?.app !== key) return true;
+      LAB.ship = { ...LAB.ship, refs: d.refs || ['main'], msg: r.ok ? '' : `Tags unavailable (${d.reason || r.status}); main only.`, kind: r.ok ? '' : 'bad' };
+    } catch (e) { if (LAB.ship) LAB.ship = { ...LAB.ship, msg: `Tags unavailable: ${e.message}`, kind: 'bad' }; }
+    shipPaint(el);
+    return true;
+  }
+  const sheet = ev.target.closest('[data-bsheet]');
+  if (!sheet) return false;
+  if (ev.target.closest('[data-bno]') || ev.target === sheet) { const done = LAB.ship?.done; LAB.ship = null; shipPaint(el); if (done) renderLab(LAB.key); return true; }
+  if (ev.target.closest('[data-byes]') && LAB.ship && !LAB.ship.busy) {
+    const ref = sheet.querySelector('[data-bref]')?.value || 'main';
+    LAB.ship = { ...LAB.ship, ref, busy: true, msg: 'Asking GitHub to start the workflow…', kind: '' };
+    shipPaint(el);
+    try {
+      const r = await api(`/api/builds/${encodeURIComponent(LAB.ship.app)}/dispatch`, { method: 'POST', body: JSON.stringify({ ref }) });
+      const d = await r.json().catch(() => ({}));
+      LAB.ship = r.ok
+        ? { ...LAB.ship, busy: false, done: true, kind: 'ok', url: d.url, msg: `Started from ${d.ref}.${d.note ? ' ' + d.note : ''} The row shows it as queued until the pipeline reports.` }
+        : { ...LAB.ship, busy: false, kind: 'bad', msg: `Not started: ${d.reason || d.error || `HTTP ${r.status}`}` };
+    } catch (e) { LAB.ship = { ...LAB.ship, busy: false, kind: 'bad', msg: `Not started: ${e.message}` }; }
+    shipPaint(el);
+    return true;
+  }
+  return true;
+}
 
 /*
  * Renewing the agent's login. Three taps, a browser trip, and a paste.
@@ -824,8 +882,10 @@ async function renderLab(key = null) {
       for (const d of el.querySelectorAll('details.mnt-case[open]')) void maintCase(d);
       return;
     }
-    if (key) el.innerHTML = LAB.detail ? labDetailHtml(LAB.detail) : '<p class="empty">loading…</p>';
-    else el.innerHTML = LAB.panels ? labOverviewHtml(LAB.panels, LAB.at, LAB.actions, LAB.links) : '<p class="empty">loading…</p>';
+    if (key === 'builds') el.innerHTML = buildsDetailHtml(LAB.builds, LAB.detail?.events || []);
+    else if (key) el.innerHTML = LAB.detail ? labDetailHtml(LAB.detail) : '<p class="empty">loading…</p>';
+    else el.innerHTML = LAB.panels ? labOverviewHtml(LAB.panels, LAB.at, LAB.actions, LAB.links) + buildsCardHtml(LAB.builds) : '<p class="empty">loading…</p>';
+    shipPaint(el);
   };
 
   // <details> toggle does not bubble: one capturing listener, added once.
@@ -840,6 +900,7 @@ async function renderLab(key = null) {
   // Wired before the fetch, so a tap during the first load is not swallowed.
   el.onclick = async (ev) => {
     if (ev.target.closest('[data-back]')) { history.back(); return; }
+    if (await shipClick(ev, el)) return;
     // The one thing Lab does rather than shows. It is a real Claude Code
     // session on CT105, so the button says what happened and then goes quiet:
     // the script returns nothing to report, and the session is connected to
@@ -869,6 +930,13 @@ async function renderLab(key = null) {
   try {
     if (key === 'maintenance') {
       LAB.detail = { ...(await apiJson('/api/v1/maint/overview')), key: 'maintenance' };
+    } else if (key === 'builds') {
+      const b = await loadBuilds();
+      LAB.builds = b;
+      if (b === null) throw new Error('404');
+      // Every app's recent events, newest first, for the list under the card.
+      const evs = await Promise.all((b.apps || []).map((a) => loadBuilds(a.key).then((x) => x?.events || [])));
+      LAB.detail = { key: 'builds', events: evs.flat().sort((x, y) => y.at - x.at) };
     } else if (key) {
       LAB.detail = await apiJson('/api/v1/lab/' + encodeURIComponent(key));
     } else {
@@ -877,6 +945,7 @@ async function renderLab(key = null) {
       LAB.actions = d.actions || [];
       LAB.links = d.links || [];
       LAB.at = d.generated || Date.now();
+      LAB.builds = await loadBuilds();
     }
   } catch (err) {
     LAB.err = /404/.test(err.message) ? 'That panel is not available to you.' : err.message;
@@ -891,6 +960,8 @@ async function renderLab(key = null) {
     // flow and whatever is half-typed into the code box, and the only number
     // on it moves once a day.
     if (LAB.key === 'agent') return;
+    // Nor under an open Ship sheet: its result must stay readable.
+    if (LAB.ship) return;
     renderLab(LAB.key);
   }, 30_000);
 }

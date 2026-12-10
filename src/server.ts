@@ -57,6 +57,10 @@ import { PetFind } from './pet-find.js';
 import { registerPetFindRoutes } from './pet-find-routes.js';
 import { TractiveHistory, trackerIdOf } from './tractive-history.js';
 import { heartbeat } from './heartbeat.js';
+import { readFileSync } from 'node:fs';
+import YAML from 'yaml';
+import { BuildStore, parseBuildsConfig } from './builds.js';
+import { isAgentBuildsRead, isBuildEventsPath, readSecret, registerBuildsRoutes } from './builds-routes.js';
 
 const policy = loadPolicy();
 const users = loadUsers();
@@ -659,6 +663,11 @@ app.addHook('preHandler', async (req, reply) => {
   if (isAgentHarnessPath(req.method, req.url)) return;
   // And wake_pc's (src/wake-agent.ts).
   if (isAgentWakePath(req.method, req.url)) return;
+  // Apple build events carry their own credential (bearer, signed webhook or
+  // per-app URL key; src/builds-routes.ts). Exact method+path match.
+  if (isBuildEventsPath(req.method, req.url)) return;
+  // An agent reads build status with its runner's bearer (checked by the route).
+  if (isAgentBuildsRead(req.method, req.url, req.headers.authorization)) return;
   try {
     req.principal = await principalFor(req);
     /*
@@ -1006,6 +1015,30 @@ const claude = claudeAvailableFor((k) => (k === 'CASA_FIXTURE_FILE' ? env.fixtur
 if (claude) app.log.info(`claude: built from ${claude.build.commit ? claude.build.commit.slice(0, 7) : 'an unknown commit (no build-info.json; runner versions are shown without a head)'}`);
 if (claude) app.log.info(`claude: ${claudeRunners.entries.length} runner(s) configured: ${claudeRunners.entries.map((e) => `${e.id}/${e.accounts.join('+')}`).join(', ')}`);
 registerClaudeRoutes(app, { hub: claude, policy, audit, signingSecret: env.signingSecret, push });
+/* Apple build status (src/builds.ts, docs/builds.md): event intake from
+   notify.sh / Xcode Cloud / App Store Connect, the Lab Builds card, the Ship
+   to TestFlight button. Apps in lab.yaml `builds:`; secrets in .env or
+   /secrets. Off on the reviewer demo. */
+registerBuildsRoutes(app, {
+  store: new BuildStore(env.dataDir),
+  audit,
+  enabled: !ha.isFixture,
+  apps: () => {
+    try { return parseBuildsConfig(YAML.parse(readFileSync(env.labPath, 'utf8'))); }
+    catch (e) { return { apps: [], problems: [`${env.labPath}: ${(e as Error).message}`] }; }
+  },
+  secret: () => readSecret('CASA_BUILDS_TOKEN', '/secrets/builds-token'),
+  webhookSecret: () => readSecret('CASA_BUILDS_WEBHOOK_SECRET', '/secrets/builds-webhook-secret') || readSecret('CASA_BUILDS_TOKEN', '/secrets/builds-token'),
+  githubToken: () => readSecret('CASA_GITHUB_DISPATCH_TOKEN', '/secrets/github-dispatch-token'),
+  push,
+  pushTo: process.env.CASA_BUILDS_PUSH_TO || 'devon',
+  canView: (req) => {
+    const p = (req as any).principal as Principal | undefined;
+    return !!p && canSurface(policy, p.role, maintSurface()).allow;
+  },
+  runnerFor: (h) => { if (!claude) return null; const a = authenticateRunner(h, claude.entries); return a.ok ? a.entry.id : null; },
+  log: (m) => app.log.warn(m),
+});
 /* Agents on any runner save to the Library with the runner's own credential
    (src/library-agent.ts, runner/src/library-save.mjs). No runners, no route. */
 if (claude) {
