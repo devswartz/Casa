@@ -9,6 +9,7 @@ const gzipAsync = promisify(gzip);
 const TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
   '.svg': 'image/svg+xml',
@@ -266,7 +267,7 @@ export async function appShell(root: string): Promise<Shell> {
  * background for every request after that.
  * ------------------------------------------------------------------------- */
 
-const COMPRESSIBLE = new Set(['.js', '.css', '.html', '.json', '.svg', '.webmanifest']);
+const COMPRESSIBLE = new Set(['.js', '.mjs', '.css', '.html', '.json', '.svg', '.webmanifest']);
 const MIN_COMPRESS = 1024;
 const MAX_COMPRESS = 8 * 1024 * 1024;
 const packed = new Map<string, { sig: string; body: Promise<Buffer> }>();
