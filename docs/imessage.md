@@ -1,0 +1,194 @@
+# Messages (iMessage via BlueBubbles)
+
+More → **Messages** (`#imessage`) lets Devon read and send iMessage/SMS from
+casa's web UI (desktop two-pane, phone/iPad stacked, CasaHub web shell). It
+goes through a **BlueBubbles server on Devon's Mac**, with the **Private API**
+enabled.
+
+```
+browser ──(casa session)──> casa-api (CT117) ──(LAN/Tailscale, ?password=)──> BlueBubbles on the Mac
+                                   ▲ socket.io (new-message, typing, …)
+```
+
+- **Devon only**: the same admin gate as the Library (`maintSurface()`), 404 for
+  anyone else; `/api/v1/me` carries `imessage: true` only for him.
+- The **browser never talks to the Mac** and never sees the BlueBubbles URL or
+  password. Attachments come through casa's proxy.
+- Message bodies are **never logged or stored by casa**; only BlueBubbles holds
+  them. The audit log records the act ("POST /api/v1/imessage/send"), not the
+  recipient or the text. The password is scrubbed from every error and log line.
+
+Code: `src/imessage-bb.ts` (REST client + a minimal socket.io/Engine.IO v4
+client over `ws`, no new dependency), `src/imessage.ts` (status, normalising,
+realtime, catch-up, push, prefs), `src/imessage-routes.ts` (HTTP, attachment
+proxy/cache, the page's socket), `web/assets/imessage-view.js` + `imessage.css`.
+Tests: `test/imessage.test.mjs` against the mock server `test/imessage-mock.mjs`.
+
+## Configure casa (CT117)
+
+Put the server URL and password in **`/opt/casa/secrets/bluebubbles.json`**
+(mounted read-only at `/secrets` in the container; gitignored):
+
+```json
+{ "url": "http://<mac-tailscale-name-or-lan-ip>:1234", "password": "<BlueBubbles server password>" }
+```
+
+`chmod 600` it. Alternatives (env in `/opt/casa/.env`): `CASA_BB_URL` +
+`CASA_BB_PASSWORD` or `CASA_BB_PASSWORD_FILE`; `CASA_BB_CONFIG_FILE` moves the
+JSON. The file is re-read on each call, so **no restart is needed** after
+creating or changing it (press "Check again" on the banner, or wait ≤ 60 s).
+
+Other knobs: `CASA_IMESSAGE_PUSH_TO` (default `devon`), `CASA_IMESSAGE_CACHE_MB`
+(attachment cache cap, default 512).
+
+## Mac setup (Devon's steps)
+
+1. **Install** BlueBubbles Server from <https://bluebubbles.app/install>
+   (the `.dmg` from GitHub releases), drag to Applications, open it. Sign in to
+   Messages on the Mac with Devon's Apple ID first and check iMessage works there.
+2. **Permissions** (System Settings → Privacy & Security), add *BlueBubbles*:
+   - **Full Disk Access** (reads `~/Library/Messages/chat.db`),
+   - **Accessibility** (AppleScript fallback sending),
+   - Contacts (so names show; casa reads them through `GET /api/v1/contact`).
+3. **Server password**: in BlueBubbles → Settings, set a long random password.
+   That is what goes in `secrets/bluebubbles.json`.
+4. **Private API** (reactions, replies, edit, unsend, typing, read receipts,
+   effects, reliable sending):
+   - Follow <https://docs.bluebubbles.app/private-api/installation> for the
+     Mac's macOS version. It requires **disabling SIP** (Recovery mode →
+     Terminal → `csrutil disable`, reboot); on Apple Silicon also
+     **Reduced Security** with "Allow user management of kernel extensions…"
+     as that guide says, and on macOS 13+ the library-validation steps it lists.
+   - In BlueBubbles → Settings → Private API: turn it **on**; BlueBubbles
+     injects its helper bundle into Messages. "Private API Status" must read
+     **Connected**. casa shows a yellow banner "Private API off" or "Private API
+     helper not connected" otherwise.
+5. **Reachability from CT117**: the simplest is **Tailscale** on the Mac (the
+   tailnet already reaches the LAN); use `http://<mac>.<tailnet>.ts.net:1234`
+   or the Mac's LAN IP with a DHCP reservation. In BlueBubbles' Connection
+   settings choose **"Manual / Dynamic DNS"** (or LAN URL) rather than the
+   Cloudflare/ngrok proxy — casa talks to it directly; no public exposure is
+   needed. Keep the default port (1234) or note the one you pick.
+6. **Keep it awake**: BlueBubbles → Settings → "Keep macOS awake" on;
+   System Settings → Energy: prevent automatic sleep, "Start up automatically
+   after a power failure"; set BlueBubbles to **start at login**. Stay logged
+   in (Messages must be running in a user session).
+7. **Auto-update off**: BlueBubbles → Settings → disable auto install of
+   updates (a server update can break the Private API helper until it is
+   re-checked); macOS automatic major upgrades off too (a macOS upgrade
+   re-enables SIP checks and may need a newer helper).
+8. **Socket / webhooks**: nothing to add. casa uses BlueBubbles' built-in
+   socket.io endpoint (`/socket.io/`, Engine.IO v4) with the same password.
+   No webhook needs to be configured. Leave "Encrypt communications" off (that
+   is for the Android client's proxy; casa's link is on the tailnet/LAN).
+9. Optional: in BlueBubbles settings turn on **HEIC → JPEG conversion** for
+   attachments, so photos show in desktop Chrome/Firefox (Safari shows HEIC).
+
+## What the page does
+
+- **List**: pinned first, then newest; unread dot; group names (or the
+  members' first names), initials avatars; last message preview; "typing…".
+  Search filters names locally and, from 2 characters, searches message text
+  (BlueBubbles `message/query` LIKE). ⚙︎ = notification settings.
+- **Thread**: pages back 50 at a time as you scroll up, day separators,
+  bubbles (blue iMessage / green SMS / grey received), sender names in groups,
+  Delivered / Read time / Not delivered on the last sent, typing dots,
+  tapbacks shown on bubbles and sent from ♡, reply quotes (↩) and replying,
+  Edited / unsent states, link cards, images (thumbnail, tap for full), video,
+  audio, files. Hover (desktop) or tap (phone) a bubble for its actions:
+  tapback, reply, copy, edit (own, 15 min), undo send (own, 2 min).
+- **Compose**: Enter sends, Shift+Enter newline (phones: the send button),
+  ＋ or paste or drag-drop for attachments (≤ 100 MB), placeholder and send
+  colour say iMessage vs Text Message. Pin and mute in the thread header.
+- **New** (✎, `#imessage/new`): contact search, chips, raw number/email,
+  "Will send as iMessage/SMS" from BlueBubbles' availability check.
+- **Shortcuts**: ⌘/Ctrl+K or `/` search, ⌘/Ctrl+N new, Alt+↑/↓ previous/next
+  conversation, Esc cancels a reply/edit or clears search.
+- Effects/subject lines are supported by the API route (`effect`, `subject`)
+  but have no UI yet.
+
+### Status banner (never empty-as-success)
+
+| state | banner | what works |
+|---|---|---|
+| `not_configured` | BlueBubbles is not set up | nothing; list is a 503 with the reason |
+| `unreachable` | Mac unreachable (reason) | nothing; calls are 502 with the reason |
+| `auth_failed` | BlueBubbles refused casa | nothing (wrong password) |
+| `private_api_off` | Private API off | read, send via AppleScript |
+| `helper_down` | Private API helper not connected | as above |
+| `ok`, link down | Live updates reconnecting | everything; live updates resume after reconnect |
+| `ok` | (none) | everything |
+
+The status is probed every 60 s (`ping` + `server/info`) and on "Check again".
+
+### Realtime, reconnect and catch-up
+
+casa-api keeps one socket.io link to the Mac (reconnect with backoff 1 s → 60 s,
+jitter, and a watchdog that drops a link that stops pinging). After **every**
+(re)connect it asks `message/query {after: lastSeen}` and runs each missed
+message through the same path as a live one (de-duplicated by guid), then tells
+open pages to refresh. Pages get frames over `WS /api/v1/imessage/stream` and
+reconnect themselves too.
+
+### Push
+
+New incoming messages go to Devon's phone (`src/push.ts`, `casa://imessage/<chat>`):
+not his own messages, not group events, **not muted chats**, **not while
+Messages is open and visible in casa** (the page reports focus every 30 s),
+not messages older than 15 min found by catch-up. Title = sender (+ group
+name), body = text (tapbacks/attachments in words). Setting **"Hide message
+text in notifications"** sends "New message" instead. Push can be turned off.
+
+Pins, mutes, read marks and these settings live in `data/imessage.json`
+(read marks: "unread" = the last message is incoming and newer than when casa
+or the Mac last marked the chat read).
+
+### Attachments
+
+`GET /api/v1/imessage/attachments/<guid>[?thumb=1][&dl=1]`: session required;
+inline only for images (not SVG), video and audio; anything else is
+`application/octet-stream` as a download; `nosniff`, `CSP sandbox`. Cached on
+disk in `data/imessage-cache/` (LRU, cap `CASA_IMESSAGE_CACHE_MB`, files over
+100 MB served but not kept, over 400 MB refused), with HTTP Range so iOS can
+play video.
+
+## Verification checklist (once the Mac is up)
+
+1. On CT117: `curl -s "http://<mac>:1234/api/v1/ping?password=…"` → `pong`
+   (proves reachability; do not paste the password anywhere else).
+2. Create `secrets/bluebubbles.json`; open More → Messages: no banner (or a
+   clear one). Lab audit shows no password.
+3. `GET /api/v1/imessage/status` → `state: ok`, `private_api: true`,
+   `helper: true`, `live: true`.
+4. Conversation list matches the Mac's Messages (names from Contacts, groups,
+   SMS chats green).
+5. Open a long thread, scroll up: earlier pages load; day separators right.
+6. Send a text to yourself / a test contact; it shows Delivered, then Read.
+7. Tapback, reply in thread, edit within 15 min, undo send within 2 min:
+   each shows on the iPhone.
+8. Typing on the iPhone shows dots in casa; typing in casa shows dots there.
+9. Send a photo from desktop (drag-drop and paste) and from the phone (＋).
+   Receive a photo, a video (plays on iPhone/iPad), a voice note, a PDF.
+10. New conversation to a number with no iMessage: "Will send as SMS"; sends.
+11. Lock the phone, close casa, have someone message: push with sender + text.
+    Mute that chat: no push. Turn on "Hide text": "New message". Keep Messages
+    open on the desktop: no push.
+12. Sleep the Mac/stop BlueBubbles: banner "Mac unreachable" within 60 s;
+    bring it back, send a message meanwhile from another device: it appears
+    (catch-up) without reload, pushed once.
+13. Turn the Private API off: yellow banner, sending still works (AppleScript),
+    tapback/reply buttons disappear.
+14. As Vida (or any non-admin): `/api/v1/imessage/chats` → 404, no Messages on More.
+
+## Unverified against a real server
+
+Built against BlueBubbles' REST v1 docs and a mock. To confirm on the real Mac:
+field names in `server/info` (`private_api`, `helper_connected`), whether
+`chat/query` returns `hasUnreadMessage` (casa uses its own read marks
+otherwise), tapback `associatedMessageType` as number vs string (both handled),
+the `message/query` `where` syntax for search, the multipart field names for
+`message/attachment`, the socket.io Engine.IO version (v4 assumed; EIO 3 is
+supported: set `CASA_BB_EIO=3`), `chat-read-status-changed`/`typing-indicator`
+payload shapes, HEIC/CAF playback in browsers, and link-preview payloads (casa
+shows a plain link card from the URL, no rich title/image yet). Contact photos
+and group icons are not fetched (initials instead).

@@ -27,6 +27,9 @@ import { Docs, parseRoots } from './docs.js';
 import { registerDocsRoutes } from './docs-routes.js';
 import { Library } from './library.js';
 import { registerLibraryRoutes } from './library-routes.js';
+import { IMessage } from './imessage.js';
+import { imessageSocket, registerIMessageRoutes } from './imessage-routes.js';
+import { readBBConfig } from './imessage-bb.js';
 import { isAgentLibraryPath, registerLibraryAgentRoutes } from './library-agent.js';
 import { ImageGen } from './imagegen.js';
 import { isAgentImagegenPath, registerImagegenRoutes } from './imagegen-routes.js';
@@ -756,6 +759,8 @@ app.get('/api/v1/me', async (req) => {
     surfaces,
     // The Library (More tab) is Devon's only: the same gate as its routes.
     library: canSurface(policy, p.role, maintSurface()).allow,
+    // iMessage (More → Messages, docs/imessage.md): Devon's only, the same gate.
+    imessage: canSurface(policy, p.role, maintSurface()).allow,
     visible_entities: visible,
   };
 });
@@ -932,6 +937,30 @@ registerLibraryRoutes(app, {
     const p = (req as any).principal as Principal | undefined;
     return !!p && canSurface(policy, p.role, maintSurface()).allow;
   },
+});
+/* iMessage through BlueBubbles on Devon's Mac (src/imessage.ts, docs/imessage.md):
+   admin-only like the Library. casa-api is the only thing that talks to the Mac;
+   the URL and password live in secrets/bluebubbles.json (or CASA_BB_*). */
+const imessage = new IMessage({
+  dataDir: env.dataDir,
+  config: () => readBBConfig(process.env, (f) => { try { return readFileSync(f, 'utf8'); } catch { return null; } }),
+  push, pushTo: process.env.CASA_IMESSAGE_PUSH_TO?.trim() || 'devon',
+  socket: { eio: process.env.CASA_BB_EIO === '3' ? 3 : 4 },
+  log: (m) => app.log.info(m),
+});
+const imCanView = (role: string) => canSurface(policy, role, maintSurface()).allow;
+registerIMessageRoutes(app, {
+  im: imessage, audit, dataDir: env.dataDir,
+  cache: { capBytes: (Number(process.env.CASA_IMESSAGE_CACHE_MB) || 512) * 1024 * 1024 },
+  canView: (req) => {
+    const p = (req as any).principal as Principal | undefined;
+    return !!p && imCanView(p.role);
+  },
+});
+const imSocket = imessageSocket(imessage, (request) => {
+  const sid = readCookie(request.headers.cookie, SID);
+  const row = sid ? sessions.get(sid) : null;
+  return !!row && imCanView(row.role);
 });
 registerPlaceAlertRoutes(app, {
   alerts: placeAlerts, people, audit,
@@ -1181,6 +1210,7 @@ const claudeWss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 * 
 const stopHeartbeats = [
   heartbeat(wss),
   heartbeat(claudeWss, { onDead: () => app.log.warn('claude: a socket missed two pongs; terminated') }),
+  heartbeat(imSocket.wss),
 ];
 
 /** The Claude page's two sockets: runners dialling in, and the phone. */
@@ -1224,6 +1254,10 @@ app.server.on('upgrade', async (request, socket, head) => {
   const url = request.url ?? '';
   if (url.startsWith('/api/v1/claude/')) {
     await claudeUpgrade(request, socket, head, url);
+    return;
+  }
+  if (url.split('?')[0] === '/api/v1/imessage/stream') {
+    imSocket.handle(request, socket, head);
     return;
   }
   if (!url.startsWith('/api/v1/stream')) {
@@ -1284,6 +1318,7 @@ const shutdown = async () => {
      browser's poll is the floor under all of this anyway. */
   for (const stop of stopHeartbeats) stop();
   placeAlerts.stop();
+  imessage.stop();
   driveSummaries.stop();
   smartAlerts.stop();
   phoneHealth.stop();
@@ -1322,6 +1357,7 @@ stopTileKeeper = startTileKeeper(() => {
 }, { info: (m) => app.log.info(m), warn: (m) => app.log.warn(m) });
 haMqtt.start();
 maint.start();
+imessage.start();
 placeAlerts.start();
 driveSummaries.start();
 smartAlerts.start();

@@ -1,0 +1,485 @@
+/*
+ * iMessage through BlueBubbles (src/imessage*.ts, web/assets/imessage-view.js;
+ * docs/imessage.md), against the mock server in test/imessage-mock.mjs.
+ *
+ * Asserted: config + password scrubbing; normalising chats/messages/tapbacks/
+ * group events; the push rule; every banner state (not configured, Mac
+ * unreachable, password refused, Private API off, helper down, ok, live link
+ * reconnecting); admin-only routes (404 otherwise); chats, threads, paging,
+ * contacts, send (private-api vs AppleScript), reply/react/edit/unsend gated on
+ * the Private API; attachment proxy (safe types, nosniff, cache, Range, no
+ * password leak); live events -> page frames and pushes (muted, viewing, hide
+ * text); reconnect catch-up; the page's socket; the view's pure helpers.
+ */
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, writeFileSync, readdirSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import http from 'node:http';
+import Fastify from 'fastify';
+import WebSocket from 'ws';
+import { startMockBB, PNG } from './imessage-mock.mjs';
+
+const { readBBConfig, scrub, backoffMs, BBClient } = await import('../dist/imessage-bb.js');
+const { IMessage, normMessage, normChat, reactionOf, targetOf, normAddress, pushDecision, CATCHUP_PUSH_MAX_AGE_MS } = await import('../dist/imessage.js');
+const { registerIMessageRoutes, imessageSocket, parseRange, safeType } = await import('../dist/imessage-routes.js');
+const V = await import('../web/assets/imessage-view.js');
+
+const waitFor = async (fn, ms = 4000, what = 'condition') => {
+  const end = Date.now() + ms;
+  while (Date.now() < end) { if (await fn()) return; await new Promise((r) => setTimeout(r, 20)); }
+  throw new Error(`timed out waiting for ${what}`);
+};
+
+function fakePush() {
+  const sent = [];
+  return { sent, sendToUser: async (user, payload) => { sent.push({ user, payload }); return { sent: 1, failed: 0, pruned: 0, errors: [] }; } };
+}
+
+async function rig(o = {}) {
+  const mock = o.mock ?? await startMockBB(o.mockOpts);
+  const data = mkdtempSync(join(tmpdir(), 'imsg-'));
+  const push = fakePush();
+  const logs = [];
+  let cfg = o.cfg === undefined ? { url: mock.url, password: mock.password } : o.cfg;
+  const im = new IMessage({ dataDir: data, config: () => cfg, push, pushTo: 'devon', log: (m) => logs.push(m), probeMs: 3_600_000, socket: { backoff: () => 50 }, now: o.now });
+  const app = Fastify();
+  const who = { admin: true };
+  app.addHook('preHandler', async (req) => { req.principal = { user: who.admin ? 'devon' : 'vida', role: who.admin ? 'admin' : 'member' }; });
+  const audits = [];
+  registerIMessageRoutes(app, { im, audit: { log: (e) => audits.push(e) }, canView: () => who.admin, dataDir: data, cache: { capBytes: 6000, maxFileBytes: 5000 } });
+  await app.ready();
+  const req = async (method, url, payload, headers) => {
+    const r = await app.inject({ method, url, payload, headers });
+    return { status: r.statusCode, headers: r.headers, json: () => JSON.parse(r.body), body: r.rawPayload };
+  };
+  const done = async () => { im.stop(); await app.close(); await mock.close(); };
+  return { mock, im, app, req, push, logs, audits, who, data, setCfg: (c) => { cfg = c; }, done };
+}
+
+/* ------------------------------------------------------------------ units */
+
+test('config: env, _FILE, secrets json; scrub hides the password raw and encoded', () => {
+  const files = { '/pw': 'p@ss word\n', '/secrets/bluebubbles.json': JSON.stringify({ url: 'http://mac:1234/', password: 'fromfile' }) };
+  const rf = (p) => files[p] ?? null;
+  assert.deepEqual(readBBConfig({ CASA_BB_URL: 'http://a:1/', CASA_BB_PASSWORD: 'x' }, rf), { url: 'http://a:1', password: 'x' });
+  assert.deepEqual(readBBConfig({ CASA_BB_URL: 'http://a:1', CASA_BB_PASSWORD_FILE: '/pw' }, rf), { url: 'http://a:1', password: 'p@ss word' });
+  assert.deepEqual(readBBConfig({}, rf), { url: 'http://mac:1234', password: 'fromfile' });
+  assert.equal(readBBConfig({}, () => null), null);
+  assert.equal(readBBConfig({}, () => '{bad json'), null);
+  assert.equal(scrub('http://x/?password=p%40ss%20word and p@ss word', 'p@ss word'), 'http://x/?password=*** and ***');
+  const b = new BBClient({ url: 'http://m', password: 'pw' });
+  assert.match(b.url('chat/x', { limit: 5 }), /\/api\/v1\/chat\/x\?limit=5&password=pw$/);
+  assert.ok(backoffMs(0, () => 0.5) === 1000 && backoffMs(3, () => 0.5) === 8000 && backoffMs(20, () => 0.5) === 60000);
+});
+
+test('normalise: tapbacks (numbers and strings), targets, addresses, group events, links, attachments', () => {
+  assert.deepEqual(reactionOf(2000), { type: 'love', remove: false });
+  assert.deepEqual(reactionOf(3003), { type: 'laugh', remove: true });
+  assert.deepEqual(reactionOf('-question'), { type: 'question', remove: true });
+  assert.equal(reactionOf('nope'), null);
+  assert.deepEqual(targetOf('p:2/ABC'), { guid: 'ABC', part: 2 });
+  assert.deepEqual(targetOf('bp:ABC'), { guid: 'ABC', part: 0 });
+  assert.equal(normAddress('+1 (555) 010-0001'), normAddress('5550100001'));
+  assert.equal(normAddress('Bob@Example.com'), 'bob@example.com');
+  const names = (a) => ({ '5550100001': 'Alice' })[normAddress(a)] ?? null;
+  const r = normMessage({ guid: 'r1', text: 'Loved “hi”', isFromMe: false, handle: { address: '+15550100001', service: 'iMessage' }, dateCreated: 5, associatedMessageGuid: 'p:0/M1', associatedMessageType: 2000 }, names, 'c');
+  assert.equal(r.kind, 'reaction');
+  assert.deepEqual(r.reaction, { target: 'M1', part: 0, type: 'love', emoji: null, remove: false });
+  assert.equal(r.sender.name, 'Alice');
+  const ev = normMessage({ guid: 'e', itemType: 2, groupTitle: 'Fam', isFromMe: true, dateCreated: 1 }, names, 'c');
+  assert.equal(ev.kind, 'event');
+  assert.equal(ev.text, 'You named the conversation “Fam”');
+  const l = normMessage({ guid: 'l', text: 'look https://example.com/a?b=1 ok￼', dateCreated: 1, dateRetracted: 9, dateEdited: 8,
+    attachments: [{ guid: 'a', mimeType: 'image/jpeg', transferName: 'x.jpg', totalBytes: 3 }, { guid: 'p', transferName: 'x.pluginPayloadAttachment' }] }, names, 'SMS;-;+1');
+  assert.equal(l.link, 'https://example.com/a?b=1');
+  assert.equal(l.text, 'look https://example.com/a?b=1 ok');
+  assert.equal(l.unsent, true);
+  assert.equal(l.edited_at, 8);
+  assert.equal(l.attachments.length, 1);
+  assert.equal(l.service, 'SMS');
+  const c = normChat({ guid: 'iMessage;+;chat1', style: 43, displayName: '', participants: [{ address: '+15550100001' }, { address: 'x@y.z' }] }, names, { unread: true, pinned: false, muted: false });
+  assert.equal(c.is_group, true);
+  assert.equal(c.name, 'Alice, x@y.z');
+});
+
+test('push rule: own, muted, viewing, too old are quiet; group title; hide text; attachments and tapbacks in words', () => {
+  const base = { kind: 'message', text: 'hi there', from_me: false, sender: { address: '+1', name: 'Alice' }, attachments: [], reaction: null };
+  const p = (m, o = {}) => pushDecision({ message: { ...base, ...m }, chat: { name: 'Family', is_group: true }, muted: false, viewing: false, hideText: false, enabled: true, ageMs: 0, ...o });
+  assert.deepEqual(p({}), { push: true, title: 'Alice · Family', body: 'hi there' });
+  assert.equal(p({ from_me: true }).push, false);
+  assert.equal(p({}, { muted: true }).why, 'chat muted');
+  assert.equal(p({}, { viewing: true }).why, 'Messages open in casa');
+  assert.equal(p({}, { enabled: false }).push, false);
+  assert.equal(p({}, { ageMs: CATCHUP_PUSH_MAX_AGE_MS + 1 }).push, false);
+  assert.equal(p({}, { hideText: true }).body, 'New message');
+  assert.equal(p({ text: '', attachments: [{ mime: 'image/heic', sticker: false }] }).body, 'Photo');
+  assert.equal(p({ kind: 'reaction', text: '', reaction: { type: 'love', remove: false, emoji: null } }).body, 'Reacted ♥');
+  assert.equal(pushDecision({ message: { ...base }, chat: { name: 'Alice', is_group: false }, muted: false, viewing: false, hideText: false, enabled: true, ageMs: 0 }).title, 'Alice');
+});
+
+test('attachments: safe types and Range parsing', () => {
+  assert.deepEqual(safeType('image/png'), { type: 'image/png', inline: true });
+  assert.deepEqual(safeType('text/html'), { type: 'application/octet-stream', inline: false });
+  assert.deepEqual(safeType('image/svg+xml'), { type: 'application/octet-stream', inline: false });
+  assert.deepEqual(parseRange('bytes=0-9', 100), [0, 9]);
+  assert.deepEqual(parseRange('bytes=90-', 100), [90, 99]);
+  assert.deepEqual(parseRange('bytes=-10', 100), [90, 99]);
+  assert.equal(parseRange('bytes=200-', 100), 'bad');
+  assert.equal(parseRange(undefined, 100), null);
+});
+
+/* ---------------------------------------------------------- banner states */
+
+test('status: not configured, then ok with the live link, never the password in a reply', async () => {
+  const r = await rig({ cfg: null });
+  try {
+    let s = (await r.req('GET', '/api/v1/imessage/status')).json().status;
+    assert.equal(s.state, 'connecting');
+    s = (await r.req('POST', '/api/v1/imessage/status/check')).json().status;
+    assert.equal(s.state, 'not_configured');
+    assert.match(s.reason, /not configured/);
+    const chats = await r.req('GET', '/api/v1/imessage/chats');
+    assert.equal(chats.status, 503, 'not configured is an error, never an empty list');
+    assert.equal(chats.json().error, 'not_configured');
+    r.setCfg({ url: r.mock.url, password: r.mock.password });
+    s = (await r.req('POST', '/api/v1/imessage/status/check')).json().status;
+    assert.equal(s.state, 'ok');
+    assert.equal(s.private_api, true);
+    assert.equal(s.server_version, '1.9.9');
+    await waitFor(() => r.im.getStatus().live, 4000, 'socket');
+    const body = (await r.req('GET', '/api/v1/imessage/status')).body.toString();
+    assert.ok(!body.includes(r.mock.password));
+  } finally { await r.done(); }
+});
+
+test('status: password refused, Private API off, helper down, Mac unreachable, live link reconnecting', async () => {
+  const r = await rig();
+  try {
+    r.setCfg({ url: r.mock.url, password: 'wrong' });
+    let s = await r.im.probe();
+    assert.equal(s.state, 'auth_failed');
+    assert.ok(!JSON.stringify(s).includes('wrong'));
+    r.setCfg({ url: r.mock.url, password: r.mock.password });
+    r.mock.state.privateApi = false;
+    s = await r.im.probe();
+    assert.equal(s.state, 'private_api_off');
+    assert.match(s.reason, /Private API is off/);
+    r.mock.state.privateApi = true; r.mock.state.helper = false;
+    assert.equal((await r.im.probe()).state, 'helper_down');
+    r.mock.state.helper = true;
+    assert.equal((await r.im.probe()).state, 'ok');
+    await waitFor(() => r.im.getStatus().live, 4000, 'socket');
+    r.mock.state.refuseSocket = true;
+    r.mock.dropSockets();
+    await waitFor(() => !r.im.getStatus().live, 2000, 'socket down');
+    s = r.im.getStatus();
+    assert.equal(s.state, 'ok');
+    assert.match(s.reason, /reconnecting/);
+    r.mock.state.refuseSocket = false;
+    await waitFor(() => r.im.getStatus().live, 4000, 'socket back');
+    // The Mac goes away entirely: unreachable, and calls fail with the reason.
+    const dead = http.createServer(); await new Promise((ok) => dead.listen(0, '127.0.0.1', ok));
+    const port = dead.address().port; await new Promise((ok) => dead.close(ok));
+    r.setCfg({ url: `http://127.0.0.1:${port}`, password: 'pw-unreach' });
+    s = await r.im.probe();
+    assert.equal(s.state, 'unreachable');
+    assert.match(s.reason, /Mac is unreachable/);
+    const c = await r.req('GET', '/api/v1/imessage/chats?fresh=1');
+    assert.equal(c.status, 502);
+    assert.equal(c.json().status.state, 'unreachable');
+    assert.ok(!r.logs.join('\n').includes('pw-unreach') && !r.logs.join('\n').includes(r.mock.password), 'no password in logs');
+  } finally { await r.done(); }
+});
+
+/* ------------------------------------------------------------------ routes */
+
+test('routes are Devon-only: 404 for anyone else', async () => {
+  const r = await rig();
+  try {
+    r.who.admin = false;
+    for (const [m, u] of [['GET', '/api/v1/imessage/status'], ['GET', '/api/v1/imessage/chats'], ['GET', '/api/v1/imessage/attachments/att-png'], ['POST', '/api/v1/imessage/chats/x/send']]) {
+      assert.equal((await r.req(m, u, m === 'POST' ? {} : undefined)).status, 404, `${m} ${u}`);
+    }
+  } finally { await r.done(); }
+});
+
+test('chats and threads: names from contacts, unread, pin/mute, paging back, search', async () => {
+  const r = await rig();
+  try {
+    await r.im.probe();
+    const { chats } = (await r.req('GET', '/api/v1/imessage/chats')).json();
+    assert.equal(chats.length, 3);
+    const fam = chats.find((c) => c.guid === 'iMessage;+;chat123');
+    assert.equal(fam.name, 'Family');
+    assert.equal(fam.is_group, true);
+    assert.deepEqual(fam.participants.map((p) => p.name), ['Alice Example', 'Bob Builder']);
+    const dm = chats.find((c) => c.guid === 'iMessage;-;+15550100001');
+    assert.equal(dm.name, 'Alice Example');
+    assert.equal(chats.find((c) => c.guid.startsWith('SMS')).service, 'SMS');
+    // pin moves it to the top; mute is remembered
+    const g = encodeURIComponent('SMS;-;+15550109999');
+    assert.deepEqual((await r.req('PATCH', `/api/v1/imessage/chats/${g}`, { pinned: true, muted: true })).json(), { pinned: true, muted: true });
+    const again = (await r.req('GET', '/api/v1/imessage/chats')).json().chats;
+    assert.equal(again[0].guid, 'SMS;-;+15550109999');
+    assert.equal(again[0].muted, true);
+    // thread: newest first, then page back with `before`
+    const gd = encodeURIComponent(dm.guid);
+    const p1 = (await r.req('GET', `/api/v1/imessage/chats/${gd}/messages?limit=25`)).json();
+    assert.equal(p1.messages.length, 25);
+    assert.equal(p1.more, true);
+    assert.equal(p1.messages[0].text, 'hello 59');
+    const oldest = p1.messages.at(-1).at;
+    const p2 = (await r.req('GET', `/api/v1/imessage/chats/${gd}/messages?limit=25&before=${oldest}`)).json();
+    assert.equal(p2.messages[0].text, 'hello 34');
+    assert.ok(p2.messages.every((m) => m.at < oldest));
+    const s = (await r.req('GET', '/api/v1/imessage/search?q=dinner')).json();
+    assert.equal(s.messages.length, 1);
+    assert.equal(s.messages[0].chat, 'iMessage;+;chat123');
+    const ct = (await r.req('GET', '/api/v1/imessage/contacts?q=bob')).json().contacts;
+    assert.deepEqual(ct, [{ name: 'Bob Builder', address: 'bob@example.com' }]);
+    assert.deepEqual((await r.req('GET', '/api/v1/imessage/contacts?q=555010')).json().contacts.map((c) => c.name), ['Alice Example']);
+    assert.deepEqual((await r.req('GET', '/api/v1/imessage/availability?address=%2B15550109999')).json(), { imessage: false });
+  } finally { await r.done(); }
+});
+
+test('unread: an incoming last message after the read mark; mark read clears it and tells the Mac', async () => {
+  let t = Date.now();
+  const r = await rig({ now: () => t });
+  try {
+    await r.im.probe();
+    const id = 'iMessage;+;chat123';
+    r.mock.state.addMessage(id, { text: 'new!', from: 'bob@example.com', at: t + 1000 });
+    t += 5000;
+    let fam = (await r.req('GET', '/api/v1/imessage/chats?fresh=1')).json().chats.find((c) => c.guid === id);
+    assert.equal(fam.unread, true);
+    const rd = (await r.req('POST', `/api/v1/imessage/chats/${encodeURIComponent(id)}/read`, {})).json();
+    assert.deepEqual(rd, { remote: true });
+    assert.ok(r.mock.state.calls.some((c) => c.path === `/api/v1/chat/${encodeURIComponent(id)}/read`));
+    fam = (await r.req('GET', '/api/v1/imessage/chats')).json().chats.find((c) => c.guid === id);
+    assert.equal(fam.unread, false);
+  } finally { await r.done(); }
+});
+
+test('send: Private API method when on, AppleScript when off; reply/react/edit/unsend need it (409 with the reason)', async () => {
+  const r = await rig();
+  try {
+    await r.im.probe();
+    const g = encodeURIComponent('iMessage;-;+15550100001');
+    const sent = await r.req('POST', `/api/v1/imessage/chats/${g}/send`, { text: 'hi from casa', reply_to: 'msg-5' });
+    assert.equal(sent.status, 200);
+    assert.equal(sent.json().message.from_me, true);
+    assert.equal(sent.json().message.reply_to, 'msg-5');
+    let call = r.mock.state.calls.filter((c) => c.path === '/api/v1/message/text').at(-1);
+    assert.equal(call.body.method, 'private-api');
+    assert.equal(call.body.selectedMessageGuid, 'msg-5');
+    assert.match(call.body.tempGuid, /^temp-/);
+    assert.ok(r.audits.some((a) => a.method === 'POST /api/v1/imessage/send' && !JSON.stringify(a).includes('hi from casa')), 'audited without the body');
+    assert.equal((await r.req('POST', `/api/v1/imessage/chats/${g}/react`, { target: 'msg-5', type: 'love' })).status, 200);
+    assert.equal(r.mock.state.calls.find((c) => c.path === '/api/v1/message/react').body.reaction, 'love');
+    assert.equal((await r.req('POST', `/api/v1/imessage/chats/${g}/react`, { target: 'msg-5', type: 'love', remove: true })).status, 200);
+    assert.equal(r.mock.state.calls.filter((c) => c.path === '/api/v1/message/react').at(-1).body.reaction, '-love');
+    assert.equal((await r.req('POST', '/api/v1/imessage/messages/msg-6/edit', { text: 'fixed' })).status, 200);
+    assert.equal((await r.req('POST', '/api/v1/imessage/messages/msg-6/unsend', {})).status, 200);
+    assert.equal((await r.req('POST', `/api/v1/imessage/chats/${g}/typing`, { on: true })).status, 200);
+    assert.ok(r.mock.state.calls.some((c) => c.method === 'POST' && c.path.endsWith('/typing')));
+    assert.equal((await r.req('POST', `/api/v1/imessage/chats/${g}/send`, { text: '  ' })).status, 400);
+
+    r.mock.state.privateApi = false;
+    await r.im.probe();
+    assert.equal((await r.req('POST', `/api/v1/imessage/chats/${g}/send`, { text: 'plain' })).status, 200);
+    call = r.mock.state.calls.filter((c) => c.path === '/api/v1/message/text').at(-1);
+    assert.equal(call.body.method, 'apple-script');
+    const no = await r.req('POST', `/api/v1/imessage/chats/${g}/react`, { target: 'msg-5', type: 'love' });
+    assert.equal(no.status, 409);
+    assert.equal(no.json().error, 'private_api_off');
+    assert.equal((await r.req('POST', `/api/v1/imessage/chats/${g}/send`, { text: 'x', reply_to: 'msg-5' })).status, 409);
+    assert.equal((await r.req('POST', '/api/v1/imessage/messages/msg-6/unsend', {})).status, 409);
+    assert.deepEqual((await r.req('POST', `/api/v1/imessage/chats/${g}/read`, {})).json(), { remote: false });
+  } finally { await r.done(); }
+});
+
+test('new conversation and attachment upload reach BlueBubbles', async () => {
+  const r = await rig();
+  try {
+    await r.im.probe();
+    const n = await r.req('POST', '/api/v1/imessage/chats', { addresses: ['+15550102222'], text: 'hello new', service: 'SMS' });
+    assert.equal(n.status, 201);
+    assert.equal(n.json().chat.guid, 'iMessage;-;+15550102222');
+    assert.equal(r.mock.state.calls.find((c) => c.path === '/api/v1/chat/new').body.service, 'SMS');
+    assert.equal((await r.req('POST', '/api/v1/imessage/chats', { addresses: [], text: 'x' })).status, 400);
+    const g = encodeURIComponent('iMessage;-;+15550100001');
+    const up = await r.req('POST', `/api/v1/imessage/chats/${g}/attachment?name=photo.png`, PNG, { 'content-type': 'image/png' });
+    assert.equal(up.status, 200);
+    assert.equal(up.json().message.attachments[0].guid, 'att-up');
+    const call = r.mock.state.calls.find((c) => c.path === '/api/v1/message/attachment');
+    assert.match(call.ctype, /^multipart\/form-data/);
+    assert.ok(call.bytes > PNG.length);
+  } finally { await r.done(); }
+});
+
+test('attachment proxy: inline safe types, HTML as a download, nosniff, cached, Range, cap', async () => {
+  const r = await rig();
+  try {
+    await r.im.probe();
+    const a = await r.req('GET', '/api/v1/imessage/attachments/att-png');
+    assert.equal(a.status, 200);
+    assert.equal(a.headers['content-type'], 'image/png');
+    assert.equal(a.headers['x-content-type-options'], 'nosniff');
+    assert.match(a.headers['content-disposition'], /^inline; filename="IMG_0001.png"/);
+    assert.deepEqual(a.body, PNG);
+    const downloads = () => r.mock.state.calls.filter((c) => c.path.endsWith('/download')).length;
+    const before = downloads();
+    const b = await r.req('GET', '/api/v1/imessage/attachments/att-png');
+    assert.deepEqual(b.body, PNG);
+    assert.equal(downloads(), before, 'second read is from the cache');
+    const h = await r.req('GET', '/api/v1/imessage/attachments/att-html');
+    assert.equal(h.headers['content-type'], 'application/octet-stream');
+    assert.match(h.headers['content-disposition'], /^attachment;/);
+    assert.match(h.headers['content-security-policy'], /sandbox/);
+    const v = await r.req('GET', '/api/v1/imessage/attachments/att-big', undefined, { range: 'bytes=100-199' });
+    assert.equal(v.status, 206);
+    assert.equal(v.headers['content-range'], 'bytes 100-199/4096');
+    assert.equal(v.body.length, 100);
+    assert.equal(v.headers['content-type'], 'video/mp4');
+    // the cap (6000 bytes) evicts the least recently used: png + html + big > cap
+    const bins = readdirSync(join(r.data, 'imessage-cache')).filter((f) => f.endsWith('.bin'));
+    assert.ok(r.data && bins.length >= 1 && bins.length <= 3);
+    const miss = await r.req('GET', '/api/v1/imessage/attachments/nope');
+    assert.equal(miss.status, 502);
+    assert.ok(!miss.body.toString().includes(r.mock.password));
+  } finally { await r.done(); }
+});
+
+/* --------------------------------------------------------------- realtime */
+
+test('live: new message -> page frame + push (sender, group, text); muted, own and viewing are quiet; hide text', async () => {
+  const r = await rig();
+  try {
+    await r.im.probe();
+    await r.im.listChats();
+    await waitFor(() => r.im.getStatus().live, 4000, 'socket');
+    const frames = [];
+    r.im.subscribe((f) => frames.push(f));
+    const fam = r.mock.state.chats[1];
+    const m1 = r.mock.state.addMessage(fam.guid, { text: 'are you coming?', from: 'bob@example.com', at: Date.now() });
+    r.mock.emit('new-message', m1);
+    await waitFor(() => r.push.sent.length === 1, 3000, 'push');
+    assert.equal(r.push.sent[0].user, 'devon');
+    assert.deepEqual(r.push.sent[0].payload.aps.alert, { title: 'Bob Builder · Family', body: 'are you coming?' });
+    assert.equal(r.push.sent[0].payload.casa_url, `casa://imessage/${encodeURIComponent(fam.guid)}`);
+    const f = frames.find((x) => x.type === 'message');
+    assert.equal(f.message.guid, m1.guid);
+    assert.equal(f.chat.guid, fam.guid);
+    // the same message again (socket + catch-up overlap) is not pushed twice
+    r.mock.emit('new-message', m1);
+    // own message: no push
+    r.mock.emit('new-message', r.mock.state.addMessage(fam.guid, { text: 'mine', isFromMe: true, at: Date.now() }));
+    // muted chat: no push
+    r.im.setChatPref(fam.guid, { muted: true });
+    r.mock.emit('new-message', r.mock.state.addMessage(fam.guid, { text: 'muted one', from: 'bob@example.com', at: Date.now() }));
+    r.im.setChatPref(fam.guid, { muted: false });
+    // Messages open and visible in casa: no push
+    const viewer = {};
+    r.im.setViewer(viewer, true);
+    r.mock.emit('new-message', r.mock.state.addMessage(fam.guid, { text: 'while viewing', from: 'bob@example.com', at: Date.now() }));
+    await waitFor(() => r.im.pushes.skipped >= 2, 3000, 'skips');
+    r.im.setViewer(viewer, false);
+    r.im.setSettings({ hide_text: true });
+    r.mock.emit('new-message', r.mock.state.addMessage(fam.guid, { text: 'secret words', from: 'bob@example.com', at: Date.now() }));
+    await waitFor(() => r.push.sent.length === 2, 3000, 'second push');
+    assert.equal(r.push.sent[1].payload.aps.alert.body, 'New message');
+    assert.ok(!JSON.stringify(r.push.sent[1]).includes('secret words'));
+    // typing, read, updated
+    r.mock.emit('typing-indicator', { display: true, guid: fam.guid });
+    await waitFor(() => frames.some((x) => x.type === 'typing' && x.on), 2000, 'typing');
+    assert.deepEqual(r.im.typingNow(), [fam.guid]);
+    r.mock.emit('updated-message', { ...m1, dateRead: Date.now() });
+    await waitFor(() => frames.some((x) => x.type === 'updated' && x.message.read_at), 2000, 'updated');
+    r.mock.emit('chat-read-status-changed', { chatGuid: fam.guid, read: true });
+    await waitFor(() => frames.some((x) => x.type === 'read' && x.chat === fam.guid), 2000, 'read');
+    assert.ok(!r.logs.join('\n').includes('are you coming'), 'message bodies are not logged');
+  } finally { await r.done(); }
+});
+
+test('reconnect: messages that arrived while the link was down are caught up and pushed once', async () => {
+  const r = await rig();
+  try {
+    await r.im.probe();
+    await waitFor(() => r.im.getStatus().live, 4000, 'socket');
+    // Prime last-seen through a live message.
+    const dm = r.mock.state.chats[0];
+    r.mock.emit('new-message', r.mock.state.addMessage(dm.guid, { text: 'first', at: Date.now() - 2000 }));
+    await waitFor(() => r.push.sent.length === 1, 3000, 'first push');
+    r.mock.state.refuseSocket = true;
+    r.mock.dropSockets();
+    await waitFor(() => !r.im.getStatus().live, 2000, 'down');
+    r.mock.state.addMessage(dm.guid, { text: 'missed while down', at: Date.now() - 1000 });
+    r.mock.state.addMessage(dm.guid, { text: 'ancient', at: Date.now() - CATCHUP_PUSH_MAX_AGE_MS - 60_000 });
+    r.mock.state.refuseSocket = false;
+    await waitFor(() => r.push.sent.length === 2, 5000, 'catch-up push');
+    assert.equal(r.push.sent[1].payload.aps.alert.body, 'missed while down');
+    const q = r.mock.state.calls.filter((c) => c.path === '/api/v1/message/query').at(-1);
+    assert.equal(q.body.sort, 'ASC');
+    assert.ok(q.body.after > 0);
+    await new Promise((ok) => setTimeout(ok, 150));
+    assert.equal(r.push.sent.length, 2, 'nothing pushed twice; the old one is not pushed');
+  } finally { await r.done(); }
+});
+
+test('page socket: refused without the gate; status on connect; focus pauses pushes', async () => {
+  const mock = await startMockBB();
+  const data = mkdtempSync(join(tmpdir(), 'imsg-ws-'));
+  const im = new IMessage({ dataDir: data, config: () => ({ url: mock.url, password: mock.password }), push: fakePush(), pushTo: 'devon', log: () => {}, socket: { backoff: () => 50 } });
+  let allow = false;
+  const s = imessageSocket(im, () => allow);
+  const srv = http.createServer();
+  srv.on('upgrade', (req, sock, head) => s.handle(req, sock, head));
+  await new Promise((ok) => srv.listen(0, '127.0.0.1', ok));
+  const url = `ws://127.0.0.1:${srv.address().port}/api/v1/imessage/stream`;
+  try {
+    await assert.rejects(new Promise((ok, no) => { const w = new WebSocket(url); w.on('open', ok); w.on('error', no); w.on('unexpected-response', (_q, res) => no(new Error(String(res.statusCode)))); }), /404/);
+    allow = true;
+    const w = new WebSocket(url);
+    const got = [];
+    w.on('message', (b) => got.push(JSON.parse(String(b))));
+    await new Promise((ok) => w.on('open', ok));
+    await waitFor(() => got.some((f) => f.type === 'status'), 2000, 'status frame');
+    assert.equal(im.viewing(), false);
+    w.send(JSON.stringify({ type: 'focus', visible: true }));
+    await waitFor(() => im.viewing(), 2000, 'viewing');
+    w.close();
+    await waitFor(() => !im.viewing(), 2000, 'viewer dropped');
+  } finally { im.stop(); s.wss.close(); await new Promise((ok) => srv.close(ok)); await mock.close(); }
+});
+
+/* -------------------------------------------------------------- the page */
+
+test('view helpers: routes, reactions folded, day separators, receipts, banner text', () => {
+  assert.deepEqual(V.parseRoute('imessage'), { chat: null, compose: false });
+  assert.deepEqual(V.parseRoute(`imessage/${encodeURIComponent('iMessage;-;+1555')}`), { chat: 'iMessage;-;+1555', compose: false });
+  assert.deepEqual(V.parseRoute('imessage/new'), { chat: null, compose: true });
+  assert.equal(V.parseRoute('library'), null);
+  const day = 86_400_000, t = Date.UTC(2026, 11, 9, 15);
+  const msgs = [
+    { guid: 'a', kind: 'message', text: 'one', at: t, from_me: false, attachments: [] },
+    { guid: 'r1', kind: 'reaction', at: t + 10, from_me: true, reaction: { target: 'a', part: 0, type: 'love', remove: false } },
+    { guid: 'r2', kind: 'reaction', at: t + 20, from_me: false, sender: { address: 'x' }, reaction: { target: 'a', part: 0, type: 'laugh', remove: false } },
+    { guid: 'r3', kind: 'reaction', at: t + 30, from_me: true, reaction: { target: 'a', part: 0, type: 'love', remove: true } },
+    { guid: 'b', kind: 'message', text: 'two', at: t + day, from_me: true, attachments: [], delivered_at: t + day + 1, read_at: t + day + 5 },
+  ];
+  const folded = V.foldReactions(msgs);
+  assert.deepEqual(folded.get('a').map((x) => [x.type, x.mine]), [['laugh', false]]);
+  const rows = V.threadRows(msgs, 'UTC');
+  assert.deepEqual(rows.map((x) => x.kind), ['day', 'msg', 'day', 'msg']);
+  assert.equal(V.receipt(msgs[4]), 'Read');
+  assert.equal(V.receipt({ from_me: true, delivered_at: 1 }), 'Delivered');
+  assert.equal(V.receipt({ from_me: true, error: 4 }), 'Not delivered');
+  assert.equal(V.bannerHtml({ state: 'ok', live: true, reason: '' }), '');
+  assert.match(V.bannerHtml({ state: 'unreachable', live: false, reason: 'The Mac is unreachable: x' }), /Mac is unreachable/);
+  assert.match(V.bannerHtml({ state: 'private_api_off', live: true, reason: 'off <b>' }), /off &lt;b&gt;/);
+  assert.equal(V.esc('<a href="x">'), '&lt;a href=&quot;x&quot;&gt;');
+  assert.match(V.linkify('see https://ex.com/a?b=1&c=2 now'), /<a href="https:\/\/ex.com\/a\?b=1&amp;c=2" target="_blank" rel="noopener noreferrer">/);
+  assert.equal(V.linkify('javascript:alert(1)'), 'javascript:alert(1)');
+});

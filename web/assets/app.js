@@ -1620,6 +1620,8 @@ async function renderApps(key = null) {
     } else {
       const allowed = new Set((S.me.surfaces || []).map((x) => x.name));
       const links = MORE_LINKS.filter(([, , , surf]) => allowed.has(surf));
+      // Messages (iMessage via BlueBubbles on the Mac): Devon only, /me says so.
+      if (S.me.imessage === true) links.unshift(['imessage', 'Messages', 'forum', null, 'iMessage from the Mac']);
       const top = links.length ? `<div class="agrid mlinks">${links.map(([route, label, ic, , sub]) =>
         `<button class="acard idle" data-go="${route}" type="button"><span class="ahd">${svg(ic)}<em>${esc(label)}</em>${svg('chevron_right')}</span><span class="psub">${esc(sub)}</span></button>`).join('')}</div>` : '';
       // No app dashboards (the reviewer demo's invented house has none): with
@@ -1727,9 +1729,11 @@ const mountWrapped = lazyMount(() => import('./wrapped-view.js?v=64').then((m) =
 // Lab → Docs (docs/docs-reader.md). #docs and #docs/<root>/<path>[#section]; the path is
 // case-sensitive, so these routes are the one place the hash is not lower-cased.
 const DOCS = lazyView(() => import('./docs-view.js?v=64').then((m) => m.createDocs({ host: () => $('view-docs'), apiJson, go: (route) => { location.hash = route; } })), () => $('view-docs'));
-const routeKey = (h) => (/^docs(\/|$)/i.test(h) ? h : h.toLowerCase());
+const routeKey = (h) => (/^(docs|imessage)(\/|$)/i.test(h) ? h.replace(/^imessage/i, 'imessage') : h.toLowerCase());
 // Lab → Library (docs/library.md): #library and #library/<id>[/<rev>]; ids are lower-case hex.
 const LIBRARY = lazyView(() => import('./library-view.js?v=64').then((m) => m.createLibrary({ host: () => $('view-library'), api, apiJson, go: (route) => { location.hash = route; } })), () => $('view-library'));
+// More → Messages (docs/imessage.md): #imessage[/<chat guid>|/new]. Chat guids keep their case (routeKey).
+const IMESSAGE = lazyView(() => import('./imessage-view.js?v=64').then((m) => m.createIMessage({ host: () => $('view-imessage'), api, apiJson, go: (route) => { location.hash = route; } })), () => $('view-imessage'));
 const TV = lazyView(() => import('./tv-view.js?v=64').then((m) => m.createTv({ host: () => $('view-tv'), api, go: (route) => { location.hash = route; } })), () => $('view-tv'));
 const HISTORY = lazyView(() => import('./history-view.js?v=64').then((m) => m.createHistory({ host: () => $('view-history'), api, apiJson, go: (route) => { location.hash = route; } })), () => $('view-history'));
 
@@ -3876,7 +3880,7 @@ async function renderAlerts() {
 // opens the section this device used last.
 const TABS = [['home', 'Home', 'home'], ['map', 'Map', 'place'], ['media', 'Media', 'headphones'], ['lab', 'Lab', 'monitoring'],
               ['apps', 'More', 'grid_view'], ['claude', 'Claude', 'terminal']];
-const UNDER_MORE = new Set(['apps', 'cameras', 'money', 'tv', 'library']);
+const UNDER_MORE = new Set(['apps', 'cameras', 'money', 'tv', 'library', 'imessage']);
 const UNDER_MEDIA = new Set(['media', 'books', 'movies']);
 const MORE_LINKS = [['cameras', 'Cameras', 'videocam', 'cameras', 'Live, clips and timeline'],
                     ['money', 'Money', 'account_balance_wallet', 'finance', 'Balances and spending'],
@@ -3892,7 +3896,7 @@ function renderTabs() {
     || (k === 'map' && allowed.has('people') && !MAP.denied())
     || (k === 'lab' && allowed.has('metrics'))
     || (k === 'media' && allowed.has('media'))
-    || (k === 'apps' && (allowed.has('apps') || MORE_LINKS.some(([, , , surf]) => allowed.has(surf)) || S.me.library === true))
+    || (k === 'apps' && (allowed.has('apps') || MORE_LINKS.some(([, , , surf]) => allowed.has(surf)) || S.me.library === true || S.me.imessage === true))
     // The surface AND a 200 from the API: absent (404) on an instance with no
     // runners, which is every instance but the house's own.
     || (k === 'claude' && allowed.has('claude') && CL.available === true));
@@ -3959,6 +3963,7 @@ function show_(route, push = true) {
   else if (panel === 'history') HISTORY.show(route);
   else if (panel === 'docs') DOCS.show(route);
   else if (panel === 'library') LIBRARY.show(route);
+  else if (panel === 'imessage') IMESSAGE.show(route);
   else if (view === 'map') MAP.show(sub || null, route);
   else if (view === 'claude') renderClaude(route);
   if (view !== 'claude') { closeSheets(); document.body.classList.remove('csess'); if (CL.follow) { CL.follow.stop(); CL.follow = null; } if (CL.sid || CL.route) { CL.sid = null; CL.route = null; claudeFocus(); } nativeComposerSync(); }
@@ -3972,6 +3977,7 @@ function show_(route, push = true) {
   if (panel !== 'history') HISTORY.hide();
   if (panel !== 'docs') DOCS.hide();
   if (panel !== 'library') LIBRARY.hide();
+  if (panel !== 'imessage') IMESSAGE.hide();
 }
 
 /**
@@ -4150,7 +4156,7 @@ async function bootUi() {
   openStream();
   // A push lands on /claude/<id> (casa://claude/<id> through the native
   // shell's router); the app itself routes by hash.
-  if (!location.hash && /^\/(claude|map|alerts|docs)(\/|$)/.test(location.pathname)) history.replaceState({}, '', '/#' + location.pathname.slice(1));
+  if (!location.hash && (/^\/(claude|map|alerts|docs)(\/|$)/.test(location.pathname) || /^\/imessage(\/|$)/.test(location.pathname))) history.replaceState({}, '', '/#' + location.pathname.slice(1));
   const want = routeKey(location.hash.slice(1) || '');
   if (want && want !== 'home') show_(want, false);
   // Back closes the live picture first, and only then leaves the tab.
