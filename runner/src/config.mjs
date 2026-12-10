@@ -21,6 +21,10 @@ export function parseConfig(text) {
   const deprecated = [];
   const accounts = parseAccounts(c, deprecated);
   if (!/^wss?:\/\//.test(c.casa)) throw new Error('runner config: "casa" must be a ws:// or wss:// URL');
+  // Optional fallback URL(s), tried in order when "casa" cannot be reached
+  // (src/link.mjs). ct105: LAN primary, the public tunnel as fallback.
+  const casaFallback = c.casaFallback == null ? [] : [].concat(c.casaFallback);
+  for (const u of casaFallback) if (typeof u !== 'string' || !/^wss?:\/\//.test(u)) throw new Error('runner config: "casaFallback" must be a ws:// or wss:// URL or a list of them');
   if (!Array.isArray(c.projects) || c.projects.length === 0) throw new Error('runner config: list at least one project');
   const seen = new Set();
   const projectLimits = {};
@@ -49,6 +53,7 @@ export function parseConfig(text) {
     deprecated,
     machine: String(c.machine),
     casa: String(c.casa),
+    casaFallback: casaFallback.map(String),
     secretFile: String(c.secretFile),
     accountStateFile: c.accountStateFile ? String(c.accountStateFile) : null,
     tz: c.tz ? String(c.tz) : 'America/Chicago',

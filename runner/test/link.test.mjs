@@ -127,3 +127,35 @@ test('a full outbox drops the oldest and says so', () => {
   assert.deepEqual([...link.outbox.keys()], ['b', 'c']);
   assert.deepEqual(dropped, ['a']);
 });
+
+test('fallback URLs: an unreachable primary moves on to the fallback; a drop of an open fallback link tries the primary again', async () => {
+  const s = await server();
+  // A port nothing listens on: grab one, then close it.
+  const dead = await server();
+  const deadUrl = dead.url;
+  await new Promise((r) => dead.wss.close(r));
+  const link = new Link({ url: deadUrl, fallback: [s.url], runnerId: 'ct105', secret: SECRET, hello: () => ({}) });
+  link.backoff = 50;
+  link.start();
+  await until(() => link.ready);
+  assert.equal(link.url, s.url, 'connected through the fallback');
+  s.sockets[0].terminate();
+  await until(() => !link.ready);
+  assert.equal(link.urlIndex, 0, 'an open link that drops goes back to the primary first');
+  link.backoff = 50;
+  await until(() => link.ready && s.sockets.length === 2);
+  assert.equal(link.url, s.url);
+  link.stop();
+  s.wss.close();
+});
+
+test('a single URL behaves exactly as before', async () => {
+  const s = await server();
+  const link = new Link({ url: s.url, runnerId: 'ct105', secret: SECRET, hello: () => ({}) });
+  link.start();
+  await until(() => link.ready);
+  assert.deepEqual(link.urls, [s.url]);
+  assert.equal(link.url, s.url);
+  link.stop();
+  s.wss.close();
+});
