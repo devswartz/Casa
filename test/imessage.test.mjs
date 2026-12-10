@@ -44,6 +44,7 @@ async function rig(o = {}) {
   const logs = [];
   let cfg = o.cfg === undefined ? { url: mock.url, password: mock.password } : o.cfg;
   const im = new IMessage({ dataDir: data, config: () => cfg, push, pushTo: 'devon', log: (m) => logs.push(m), probeMs: 3_600_000, socket: { backoff: () => 50 }, now: o.now });
+  if (o.phonePush !== false) { im.setSettings({ push: true }); }   // phone push is OFF by default; the push-path tests opt in
   const app = Fastify();
   const who = { admin: true };
   app.addHook('preHandler', async (req) => { req.principal = { user: who.admin ? 'devon' : 'vida', role: who.admin ? 'admin' : 'member' }; });
@@ -312,7 +313,7 @@ test('send: Private API method when on, AppleScript when off; reply/react/edit/u
     assert.equal(no.json().error, 'private_api_off');
     assert.equal((await r.req('POST', `/api/v1/imessage/chats/${g}/send`, { text: 'x', reply_to: 'msg-5' })).status, 409);
     assert.equal((await r.req('POST', '/api/v1/imessage/messages/msg-6/unsend', {})).status, 409);
-    assert.deepEqual((await r.req('POST', `/api/v1/imessage/chats/${g}/read`, {})).json(), { remote: false });
+    assert.deepEqual((await r.req('POST', `/api/v1/imessage/chats/${g}/read`, {})).json(), { remote: false, why: 'private_api_off' });
   } finally { await r.done(); }
 });
 
@@ -552,4 +553,79 @@ test('new-message helpers: highlight, address detection, rows', () => {
   assert.deepEqual(V.buildRows([], '555 123 4567', []).map((r) => r.type), ['raw']);
   assert.deepEqual(V.buildRows([hit], '+1 555 020 0002', []).map((r) => r.type), ['contact'], 'no raw row when a contact already has it');
   assert.deepEqual(V.buildRows([], '555 123 4567', [{ address: '5551234567' }]).map((r) => r.type), [], 'already a chip');
+});
+
+test('phone push is OFF by default (an old saved push:true is ignored) and can be re-enabled', async () => {
+  const r = await rig({ phonePush: false });
+  try {
+    assert.equal(r.im.settings().push, false);
+    await r.im.probe();
+    await waitFor(() => r.im.getStatus().live, 4000, 'socket');
+    r.mock.emit('new-message', r.mock.state.addMessage(r.mock.state.chats[0].guid, { text: 'hello', at: Date.now() }));
+    await waitFor(() => r.im.pushes.skipped >= 1, 3000, 'skip');
+    assert.equal(r.push.sent.length, 0);
+    assert.equal(r.im.setSettings({ push: true }).push, true);
+  } finally { await r.done(); }
+  const { writeFileSync } = await import('node:fs');
+  const d = mkdtempSync(join(tmpdir(), 'imsg-old-'));
+  writeFileSync(join(d, 'imessage.json'), JSON.stringify({ push: true }));
+  const im = new IMessage({ dataDir: d, config: () => null, push: fakePush(), pushTo: 'devon', log: () => {} });
+  assert.equal(im.settings().push, false);
+  im.stop();
+});
+
+test('mark read: tells the Mac when Private API is on; says why when it cannot (never a silent success)', async () => {
+  const r = await rig();
+  try {
+    await r.im.probe();
+    const g = encodeURIComponent(r.mock.state.chats[0].guid);
+    assert.deepEqual((await r.req('POST', `/api/v1/imessage/chats/${g}/read`, {})).json(), { remote: true });
+    r.mock.state.privateApi = false;
+    await r.im.probe();
+    assert.deepEqual((await r.req('POST', `/api/v1/imessage/chats/${g}/read`, {})).json(), { remote: false, why: 'private_api_off' });
+    // Private API on but the Mac refuses: still 200 with the reason, local mark kept, logged.
+    r.mock.state.privateApi = true;
+    await r.im.probe();
+    r.mock.state.calls.length = 0;
+    r.mock.state.failRead = true;
+    assert.deepEqual((await r.req('POST', `/api/v1/imessage/chats/${g}/read`, {})).json(), { remote: false, why: 'mac_refused' });
+  } finally { await r.done(); }
+});
+
+test('desktop notifier: rule, text, tag per chat, hide text, sound, click focuses the chat; never without permission', async () => {
+  const N = await import('../web/assets/imessage-notify.js');
+  const now = 1_000_000;
+  const fr = (m = {}, chat = {}) => ({ type: 'message', message: { guid: 'g1', chat: 'c1', at: now, text: 'hi there', from_me: false, kind: 'message', sender: { name: 'Alice', address: 'a@x' }, ...m }, chat: { guid: 'c1', name: 'Alice', is_group: false, muted: false, ...chat } });
+  const ctx = (o = {}) => ({ enabled: true, permission: 'granted', viewing: false, seen: new Set(), now, ...o });
+  assert.equal(N.shouldNotify(fr(), ctx()).show, true);
+  for (const [why, f, c] of [['off', fr(), { enabled: false }], ['perm', fr(), { permission: 'default' }], ['own', fr({ from_me: true }), {}], ['event', fr({ kind: 'event' }), {}],
+    ['tapback', fr({ kind: 'reaction' }), {}], ['muted', fr({}, { muted: true }), {}], ['viewing', fr(), { viewing: true }], ['old', fr({ at: now - N.MAX_AGE_MS - 1 }), {}],
+    ['dup', fr(), { seen: new Set(['g1']) }], ['updated', { ...fr(), type: 'updated' }, {}]]) assert.equal(N.shouldNotify(f, ctx(c)).show, false, why);
+  assert.deepEqual(N.notificationFor(fr(), { hideText: false }), { title: 'Alice', body: 'hi there', tag: 'imessage-c1', guid: 'c1' });
+  assert.equal(N.notificationFor(fr(), { hideText: true }).body, 'New message');
+  assert.equal(N.notificationFor(fr({}, { is_group: true, name: 'Family' }), { hideText: false }).title, 'Alice · Family');
+
+  const made = []; const nav = []; let perm = 'default'; let rang = 0;
+  function FakeN(title, o) { made.push({ title, ...o }); this.close = () => {}; Object.defineProperty(FakeN, 'last', { value: this, configurable: true }); }
+  Object.defineProperty(FakeN, 'permission', { get: () => perm });
+  FakeN.requestPermission = async () => { perm = 'granted'; return perm; };
+  const store = new Map();
+  const win = { location: { hash: '#home' }, focus() { nav.push('focus'); } };
+  const doc = { visibilityState: 'visible', hasFocus: () => true };
+  const nt = N.createNotifier({ storage: { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, v) }, N: FakeN, doc, win, go: (r) => nav.push(r), now: () => now, audio: () => ({ play: () => { rang++; } }) });
+  assert.equal(nt.onFrame(fr()).show, false, 'not enabled yet');
+  assert.equal(await nt.enable(), 'granted');
+  assert.equal(nt.settings().enabled, true);
+  assert.equal(nt.onFrame(fr()).show, true);
+  assert.equal(made.length, 1); assert.equal(made[0].tag, 'imessage-c1'); assert.equal(made[0].silent, true); assert.equal(rang, 0);
+  FakeN.last.onclick(); assert.deepEqual(nav, ['focus', 'imessage/c1']);
+  win.location.hash = '#imessage/c1';
+  assert.equal(nt.onFrame(fr({ guid: 'g2' })).why, 'Messages open and focused');
+  doc.hasFocus = () => false;
+  nt.set('sound', true); nt.set('hideText', true);
+  assert.equal(nt.onFrame(fr({ guid: 'g3', text: 'secret' })).show, true, 'Messages open but window not focused');
+  assert.equal(made[1].body, 'New message'); assert.equal(made[1].silent, false); assert.equal(rang, 1);
+  // unsupported browser (no Notification)
+  const un = N.createNotifier({ storage: { getItem: () => null, setItem() {} }, N: undefined, doc, win });
+  assert.equal(un.permission(), 'unsupported'); assert.equal(await un.enable(), 'unsupported'); assert.equal(un.onFrame(fr()).show, false);
 });

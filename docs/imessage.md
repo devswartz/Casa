@@ -5,8 +5,9 @@ casa's web UI. It is a **desktop-only sidebar item**, directly below Claude
 (2026-12-10): shown only at the desktop layout (window >= 1024 px, the same
 breakpoint as `desktop.css`/`DESKTOP`; iPad follows it too), only for the admin
 (`/me.imessage`). It is **not** on the phone tab bar or under More, and a phone
-that opens `#imessage` is sent home. Push notifications are unchanged (they
-open `casa://imessage/<chat>`; on a phone that lands on home). It
+that opens `#imessage` is sent home. **No push to the phone** (Devon,
+2026-12-10: the iPhone already notifies him); notifications come from the desktop
+browser, see "Notifications" below. It
 goes through a **BlueBubbles server on Devon's Mac**, with the **Private API**
 enabled.
 
@@ -144,14 +145,51 @@ message through the same path as a live one (de-duplicated by guid), then tells
 open pages to refresh. Pages get frames over `WS /api/v1/imessage/stream` and
 reconnect themselves too.
 
-### Push
+### Notifications (2026-12-10)
 
-New incoming messages go to Devon's phone (`src/push.ts`, `casa://imessage/<chat>`):
-not his own messages, not group events, **not muted chats**, **not while
-Messages is open and visible in casa** (the page reports focus every 30 s),
-not messages older than 15 min found by catch-up. Title = sender (+ group
-name), body = text (tapbacks/attachments in words). Setting **"Hide message
-text in notifications"** sends "New message" instead. Push can be turned off.
+**Phone push is OFF by default** and stays off: it would duplicate the iPhone's
+own iMessage notifications. The code path remains (`pushDecision` in
+`src/imessage.ts`, sent through `src/push.ts` as `casa://imessage/<chat>`) behind
+the setting **"Push new messages to my phone"** (⚙︎ in Messages; stored as
+`phonePush` in `data/imessage.json`; an older saved `push: true` is deliberately
+ignored). When on: not own messages, group events, muted chats, not while
+Messages is open and visible, nothing older than 15 min; "Hide message text in
+phone push" sends "New message".
+
+**Desktop notifications** (`web/assets/imessage-notify.js`) arrive on Devon's
+Windows desktop browser/PWA ("at work" = that machine; no location logic). They
+run only at desktop width (>= 1024 px, the sidebar badge's gate) and never on a
+phone/iPad-width/iOS shell. They ride the badge's socket
+(`/api/v1/imessage/stream`), so they work while casa is open in any tab,
+including a background tab. Title = sender (+ group), body = text; one
+notification per chat (`tag`), so a new message replaces the last. Not shown for
+own messages, group events, tapbacks, muted chats, messages older than 5 min
+(catch-up), or while the Messages view is open **and** the window is focused.
+Clicking one focuses the window and opens that chat.
+
+**To enable (once per browser):** open casa, Messages → ⚙︎ → **Enable desktop
+notifications**, then **Allow** in the browser's prompt. Then optionally "Hide
+message text on this computer" and "Play a sound". Settings are per browser
+(localStorage). If the browser blocked it, the panel says so: allow notifications
+for home.devswartz.com in the site settings (lock icon), reload.
+
+**With the tab closed nothing arrives.** That needs Web Push (a push-capable
+service worker + VAPID keys + subscriptions stored server-side). casa's
+`web/sw.js` only caches the shell and there is no web-push infrastructure, so it
+was not built: possible follow-up if Devon wants alerts with casa closed.
+
+### Marking read (clears the iPhone's notification)
+
+Opening a chat (visible and focused) marks it read in casa at once, and, debounced
+(0.6 s per chat), calls BlueBubbles `POST /api/v1/chat/:guid/read`, which marks
+it read on the Mac so the iPhone's notification clears. **That needs the Private
+API.** When it is off (or the Mac refuses) the endpoint answers
+`{remote:false, why:'private_api_off'|'mac_refused'}` and the thread shows
+*"Marked read in Casa only: turn on Private API to clear iPhone notifications"*.
+Casa's own unread state works either way. Research: BlueBubbles' REST API has no
+Private-API-free way to mark a chat read (the read endpoint is Private API only;
+`message/query`/`chat/query` only read state). The only other route is
+UI-scripting Messages on the Mac, which is deliberately not done.
 
 Pins, mutes, read marks and these settings live in `data/imessage.json`
 (read marks: "unread" = the last message is incoming and newer than when casa
@@ -184,12 +222,15 @@ play video.
 9. Send a photo from desktop (drag-drop and paste) and from the phone (＋).
    Receive a photo, a video (plays on iPhone/iPad), a voice note, a PDF.
 10. New conversation to a number with no iMessage: "Will send as SMS"; sends.
-11. Lock the phone, close casa, have someone message: push with sender + text.
-    Mute that chat: no push. Turn on "Hide text": "New message". Keep Messages
-    open on the desktop: no push.
+11. Phone push is off: lock the phone, have someone message: casa sends no push.
+    On the Windows desktop (casa open, another tab): Enable desktop notifications;
+    a message shows sender + text, replacing the chat's previous one; click opens
+    the chat. Mute the chat / open and focus Messages / "Hide text": none / "New
+    message". At phone width nothing shows. With Private API on, reading a chat
+    in casa clears the iPhone notification; off, the thread says it is casa-only.
 12. Sleep the Mac/stop BlueBubbles: banner "Mac unreachable" within 60 s;
     bring it back, send a message meanwhile from another device: it appears
-    (catch-up) without reload, pushed once.
+    (catch-up) without reload.
 13. Turn the Private API off: yellow banner, sending still works (AppleScript),
     tapback/reply buttons disappear.
 14. As Vida (or any non-admin): `/api/v1/imessage/chats` → 404, no Messages in the sidebar. On a phone width: no Messages item anywhere, `#imessage` goes home.

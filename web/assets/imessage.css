@@ -179,3 +179,5 @@ body[data-view="imessage"]{background:#090c12}
 .imspacer{flex:1}
 .imthread .imcompose[data-newform]{margin-top:auto}
 #view-imessage .imto input,#view-imessage .imto input:focus{outline:none!important;border:0!important;box-shadow:none!important;background:none!important;border-radius:0}
+.imreadnote{margin:0 14px 6px;padding:6px 10px;border-radius:10px;background:rgba(255,190,60,.14);color:var(--ink);font-size:12.5px}
+.imsettings .imbtn{justify-self:start;padding:7px 12px}

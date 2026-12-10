@@ -13,7 +13,7 @@
  *   realtime   socket events fanned out to the open pages; after every
  *              (re)connect a catch-up asks message/query for everything since
  *              the last message seen, so a dropped link loses nothing.
- *   push       new incoming messages to Devon's phone (pushDecision): not for
+ *   push       (OFF by default, Devon 2026-12-10) new incoming messages to the phone (pushDecision): not for
  *              his own, not muted chats, not while the Messages page is open
  *              and visible, sender + text unless "hide text" is on.
  *   prefs      pins, mutes, read marks, hide-text, last seen: a small JSON
@@ -233,7 +233,8 @@ export interface Prefs {
   pinned: string[];
   muted: string[];
   hideText: boolean;
-  push: boolean;
+  /** Push to the phone (src/push.ts). OFF by default and stored under its own key: an older `push: true` is NOT honoured (Devon, 2026-12-10: the iPhone already notifies). */
+  phonePush: boolean;
 }
 
 class PrefStore {
@@ -248,7 +249,7 @@ class PrefStore {
       since: Number(d.since) || now, lastSeenAt: Number(d.lastSeenAt) || 0,
       readAt: d.readAt && typeof d.readAt === 'object' ? d.readAt : {},
       pinned: Array.isArray(d.pinned) ? d.pinned.map(String) : [], muted: Array.isArray(d.muted) ? d.muted.map(String) : [],
-      hideText: d.hideText === true, push: d.push !== false,
+      hideText: d.hideText === true, phonePush: d.phonePush === true,
     };
     try { mkdirSync(dataDir, { recursive: true }); } catch { /* */ }
   }
@@ -638,13 +639,20 @@ export class IMessage {
     await this.run((bb) => bb.post(`message/${encodeURIComponent(msg)}/unsend`, { partIndex: Number(part) || 0 }));
   }
 
-  async markRead(guid: string): Promise<{ remote: boolean }> {
+  /** casa's own read mark always lands. `remote` says whether the Mac was told too (that is what clears the iPhone's notification);
+   *  when it was not, `why` says so, so the page can show it instead of pretending (never a silent success). */
+  async markRead(guid: string): Promise<{ remote: boolean; why?: string }> {
     this.prefs.data.readAt[guid] = this.now();
     this.prefs.save(true);
     this.emit({ type: 'read', chat: guid });
-    if (!this.privateApi) return { remote: false };
-    await this.run((bb) => bb.post(`chat/${encodeURIComponent(guid)}/read`));
-    return { remote: true };
+    if (!this.privateApi) return { remote: false, why: 'private_api_off' };
+    try {
+      await this.run((bb) => bb.post(`chat/${encodeURIComponent(guid)}/read`));
+      return { remote: true };
+    } catch (e) {
+      this.d.log(`imessage: mark read on the Mac failed (${(e as Error).message})`);
+      return { remote: false, why: 'mac_refused' };
+    }
   }
 
   async typingSignal(guid: string, on: boolean): Promise<void> {
@@ -666,10 +674,10 @@ export class IMessage {
 
   /* -------------------------------------------------------------- prefs */
 
-  settings() { const p = this.prefs.data; return { hide_text: p.hideText, push: p.push, push_to: this.d.pushTo }; }
+  settings() { const p = this.prefs.data; return { hide_text: p.hideText, push: p.phonePush, push_to: this.d.pushTo }; }
   setSettings(b: { hide_text?: unknown; push?: unknown }) {
     if (typeof b.hide_text === 'boolean') this.prefs.data.hideText = b.hide_text;
-    if (typeof b.push === 'boolean') this.prefs.data.push = b.push;
+    if (typeof b.push === 'boolean') this.prefs.data.phonePush = b.push;
     this.prefs.save();
     return this.settings();
   }
@@ -767,7 +775,7 @@ export class IMessage {
     if (msg.from_me) return true;
     const d = pushDecision({
       message: msg, chat, muted: !!chatGuid && this.prefs.data.muted.includes(chatGuid), viewing: this.viewing(),
-      hideText: this.prefs.data.hideText, enabled: this.prefs.data.push, ageMs: catchUp ? this.now() - at : 0,
+      hideText: this.prefs.data.hideText, enabled: this.prefs.data.phonePush, ageMs: catchUp ? this.now() - at : 0,
     });
     if (!d.push) { this.pushes.skipped++; return true; }
     const payload = { aps: { alert: { title: d.title, body: d.body }, sound: 'default', 'thread-id': `imessage-${chatGuid ?? 'x'}` }, casa_url: `casa://imessage/${encodeURIComponent(chatGuid ?? '')}` };

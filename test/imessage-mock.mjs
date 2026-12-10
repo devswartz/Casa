@@ -87,7 +87,7 @@ export async function startMockBB(o = {}) {
       const limit = Number(u.searchParams.get('limit')) || 25;
       return ok(res, state.messages.filter((x) => x.chats[0].guid === guid && x.dateCreated < before).sort((a, b) => b.dateCreated - a.dateCreated).slice(0, limit));
     }
-    if ((m = /^chat\/([^/]+)\/read$/.exec(p))) return ok(res, null);
+    if ((m = /^chat\/([^/]+)\/read$/.exec(p))) return state.failRead ? fail(res, 500, 'Private API read failed') : ok(res, null);
     if ((m = /^chat\/([^/]+)\/typing$/.exec(p))) return ok(res, null);
     if ((m = /^chat\/([^/]+)$/.exec(p)) && req.method === 'GET') {
       const c = state.chats.find((x) => x.guid === decodeURIComponent(m[1]));

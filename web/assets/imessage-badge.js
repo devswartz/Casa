@@ -13,7 +13,7 @@
  *   unreadCount(chats)   chats the user has not read, muted ones excluded
  *   isFault(status)      the status says the Mac / BlueBubbles is not working
  *   badgeHtml(count, fault)  the sidebar badge ('' for no unread and no fault)
- *   startBadge({ apiJson, onChange })  -> { stop(), state() }
+ *   startBadge({ apiJson, onChange, onFrame })  -> { stop(), state() }
  */
 export const unreadCount = (chats) => (Array.isArray(chats) ? chats.filter((c) => c.unread && !c.muted).length : 0);
 
@@ -25,7 +25,7 @@ export function badgeHtml(count, fault) {
   return count > 0 ? `<i class="tabbadge" aria-label="${count} unread">${count > 9 ? '9+' : count}</i>` : '';
 }
 
-export function startBadge({ apiJson, onChange, WS = globalThis.WebSocket, loc = globalThis.location }) {
+export function startBadge({ apiJson, onChange, onFrame, WS = globalThis.WebSocket, loc = globalThis.location }) {
   const st = { count: 0, fault: false };
   let ws = null, timer = 0, poll = 0, tries = 0, dead = false, wait = 0;
   const set = (count, fault) => { if (count !== st.count || fault !== st.fault) { st.count = count; st.fault = fault; onChange(st); } };
@@ -43,6 +43,7 @@ export function startBadge({ apiJson, onChange, WS = globalThis.WebSocket, loc =
     mine.onopen = () => { tries = 0; read(); };
     mine.onmessage = (ev) => {
       let f; try { f = JSON.parse(ev.data); } catch { return; }
+      try { onFrame?.(f); } catch { /* a notifier fault must not stop the badge */ }
       if (f.type === 'status') set(st.count, isFault(f.status));
       else if (['message', 'read', 'refresh', 'updated'].includes(f.type)) soon();
     };
