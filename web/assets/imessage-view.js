@@ -233,11 +233,11 @@ export function messageHtml(m, o) {
 
 /* ------------------------------------------------------------------- view */
 
-export function createIMessage({ host, api, apiJson, go }) {
+export function createIMessage({ host, api, apiJson, go, notifier = null }) {
   const S = {
     route: null, shown: false, chats: null, chatErr: null, status: null, typing: new Set(), open: null, compose: false,
     msgs: new Map(), more: new Map(), loading: false, older: false, threadErr: null, reply: null, edit: null, q: '', results: null,
-    settings: null, settingsOpen: false, ws: null, wsTries: 0, wsTimer: 0, focusTimer: 0, typingSent: 0, typingStop: 0,
+    settings: null, settingsOpen: false, readNote: new Set(), readTimers: new Map(), dn: null, ws: null, wsTries: 0, wsTimer: 0, focusTimer: 0, typingSent: 0, typingStop: 0,
     recips: [], hits: null, hitErr: null, rows: [], sel: 0, expand: -1, toq: '', availMap: {}, sending: false, pickFor: null,
   };
   const root = () => host();
@@ -283,11 +283,28 @@ export function createIMessage({ host, api, apiJson, go }) {
     paintThread(true);
     markRead();
   }
+  /** casa's own mark is immediate; telling the Mac (which clears the iPhone's notification) is debounced per chat. When the Mac
+   *  could not be told, the thread says so (readNote): never a silent success. */
   function markRead() {
     const c = cur();
     if (!c || !S.shown || document.visibilityState !== 'visible') return;
     if (c.unread) { c.unread = false; paintList(); }
-    api(`/api/v1/imessage/chats/${encodeURIComponent(c.guid)}/read`, { method: 'POST', body: '{}' }).catch(() => {});
+    const guid = c.guid;
+    clearTimeout(S.readTimers.get(guid));
+    S.readTimers.set(guid, setTimeout(async () => {
+      S.readTimers.delete(guid);
+      try {
+        const r = await (await api(`/api/v1/imessage/chats/${encodeURIComponent(guid)}/read`, { method: 'POST', body: '{}' })).json();
+        if (r.remote !== true) S.readNote.add(guid); else S.readNote.delete(guid);
+      } catch { S.readNote.add(guid); }
+      paintReadNote();
+    }, 600));
+  }
+  function paintReadNote() {
+    const el = root()?.querySelector('[data-readnote]');
+    if (!el) return;
+    el.innerHTML = S.open && S.readNote.has(S.open)
+      ? '<div class="imreadnote" role="status">Marked read in Casa only: turn on Private API to clear iPhone notifications</div>' : '';
   }
 
   /* ---- live socket */
@@ -384,10 +401,19 @@ export function createIMessage({ host, api, apiJson, go }) {
     const el = root()?.querySelector('[data-settingsbox]');
     if (!el) return;
     if (!S.settingsOpen || !S.settings) { el.innerHTML = ''; return; }
+    const d = notifier?.settings();
+    const perm = notifier?.permission();
+    const dn = !notifier ? '' : perm === 'unsupported' ? '<p>This browser cannot show desktop notifications.</p>'
+      : perm === 'denied' ? '<p><b>Desktop notifications are blocked</b> for this site: allow them in the browser\'s site settings (lock icon in the address bar), then reload.</p>'
+      : !(d.enabled && perm === 'granted') ? '<button type="button" class="imbtn" data-dn-enable>Enable desktop notifications</button>'
+      : `<label><input type="checkbox" data-dn="enabled" checked> Desktop notifications on</label>
+         <label><input type="checkbox" data-dn="hideText" ${d.hideText ? 'checked' : ''}> Hide message text on this computer</label>
+         <label><input type="checkbox" data-dn="sound" ${d.sound ? 'checked' : ''}> Play a sound</label>`;
     el.innerHTML = `<div class="imsettings">
-      <label><input type="checkbox" data-set="push" ${S.settings.push ? 'checked' : ''}> Notify my phone about new messages</label>
-      <label><input type="checkbox" data-set="hide_text" ${S.settings.hide_text ? 'checked' : ''}> Hide message text in notifications</label>
-      <p>Muted conversations never notify. Nothing is sent while Messages is open here.</p></div>`;
+      ${notifier ? `<b>Desktop notifications (this browser)</b>${dn}<p>Shown only while casa is open in this browser (a background tab is fine), never for muted chats, and not while Messages is open and focused.${S.dnMsg ? ` <b>${esc(S.dnMsg)}</b>` : ''}</p>` : ''}
+      <b>Phone</b>
+      <label><input type="checkbox" data-set="push" ${S.settings.push ? 'checked' : ''}> Push new messages to my phone (off by default: the iPhone already notifies you)</label>
+      <label><input type="checkbox" data-set="hide_text" ${S.settings.hide_text ? 'checked' : ''}> Hide message text in phone push</label></div>`;
   }
   function paintHead() {
     const el = root()?.querySelector('[data-head]');
@@ -408,6 +434,7 @@ export function createIMessage({ host, api, apiJson, go }) {
     if (!el.querySelector('[data-scroll]') || el.dataset.chat !== S.open) {
       el.dataset.chat = S.open;
       el.innerHTML = `<header class="imhead" data-head></header>
+        <div data-readnote></div>
         <div class="imscroll" data-scroll><div class="imolder" data-olderbox></div><div class="immsgs" data-msgs></div><div data-typing></div></div>
         <div class="imdrop" data-drop hidden>Drop to send</div>
         <form class="imcompose" data-compose>
@@ -421,7 +448,7 @@ export function createIMessage({ host, api, apiJson, go }) {
       S.reply = null; S.edit = null;
       toBottom = true;
     }
-    paintHead();
+    paintHead(); paintReadNote();
     const box = el.querySelector('[data-msgs]');
     const sc = el.querySelector('[data-scroll]');
     const fromBottom = sc.scrollHeight - sc.scrollTop - sc.clientHeight;
@@ -679,6 +706,11 @@ export function createIMessage({ host, api, apiJson, go }) {
       if (t.closest('[data-retry]')) { S.chatErr = null; paintList(); loadChats(true); return; }
       if (t.closest('[data-retrythread]')) { S.threadErr = null; openChat(S.open); return; }
       if (t.closest('[data-recheck]')) { try { S.status = (await post('/api/v1/imessage/status/check')).status; } catch { /* banner stays */ } paintBanner(); if (!S.chats || S.chatErr) loadChats(true); return; }
+      if (t.closest('[data-dn-enable]') && notifier) {
+        const p = await notifier.enable();
+        S.dnMsg = p === 'granted' ? 'Desktop notifications are on.' : p === 'denied' ? '' : 'Permission was not granted.';
+        paintSettings(); return;
+      }
       if (t.closest('[data-settings]')) {
         S.settingsOpen = !S.settingsOpen;
         if (S.settingsOpen && !S.settings) { try { S.settings = await apiJson('/api/v1/imessage/settings'); } catch (e) { toast(e.message); S.settingsOpen = false; } }
@@ -708,6 +740,8 @@ export function createIMessage({ host, api, apiJson, go }) {
     el.addEventListener('change', async (ev) => {
       const f = ev.target.closest('[data-file]');
       if (f) { await sendFiles([...f.files]); f.value = ''; return; }
+      const dn = ev.target.closest('[data-dn]');
+      if (dn && notifier) { notifier.set(dn.dataset.dn, dn.checked); if (dn.dataset.dn === 'enabled' && !dn.checked) S.dnMsg = ''; paintSettings(); return; }
       const s = ev.target.closest('[data-set]');
       if (s) { try { S.settings = await post('/api/v1/imessage/settings', { [s.dataset.set]: s.checked }, 'PATCH'); } catch (e) { toast(e.message); } paintSettings(); }
     });
