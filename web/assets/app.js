@@ -29,6 +29,7 @@ import {
 } from './claude-view.js?v=64';
 import { archiveConfirm, archivedHtml, deleteConfirm, handoffDocHtml, handoffSheetHtml, handoffTarget, movedHtml } from './handoff-view.js?v=64';
 import { needsCount, tabBadgeHtml, wireNeeds } from './needs-view.js?v=64';
+import { startBadge, badgeHtml as imBadgeHtml } from './imessage-badge.js?v=64';
 import { defaultsHtml, teamPageHtml, teamStripHtml, workerHeadHtml } from './team-view.js?v=64';
 import { drainConfirm, machinesSectionHtml, pauseConfirm, updateConfirm } from './machines-view.js?v=64';
 import { followDom } from './claude-scroll.js?v=64';
@@ -1620,8 +1621,6 @@ async function renderApps(key = null) {
     } else {
       const allowed = new Set((S.me.surfaces || []).map((x) => x.name));
       const links = MORE_LINKS.filter(([, , , surf]) => allowed.has(surf));
-      // Messages (iMessage via BlueBubbles on the Mac): Devon only, /me says so.
-      if (S.me.imessage === true) links.unshift(['imessage', 'Messages', 'forum', null, 'iMessage from the Mac']);
       const top = links.length ? `<div class="agrid mlinks">${links.map(([route, label, ic, , sub]) =>
         `<button class="acard idle" data-go="${route}" type="button"><span class="ahd">${svg(ic)}<em>${esc(label)}</em>${svg('chevron_right')}</span><span class="psub">${esc(sub)}</span></button>`).join('')}</div>` : '';
       // No app dashboards (the reviewer demo's invented house has none): with
@@ -3878,9 +3877,27 @@ async function renderAlerts() {
 // Media (Devon, 2026-12-03) is a tab of its own, holding Audiobooks and Movies
 // & TV; its routes are #books… and #movies…, which both light it, and #media
 // opens the section this device used last.
+// Messages (iMessage via BlueBubbles, docs/imessage.md) is a DESKTOP sidebar item
+// directly below Claude, Devon only, never on a phone: renderTabs() leaves it out
+// below 1024 px, desktop.css (loaded only from 1024 px) is what shows it, and
+// show_() sends a narrow window that lands on #imessage home.
 const TABS = [['home', 'Home', 'home'], ['map', 'Map', 'place'], ['media', 'Media', 'headphones'], ['lab', 'Lab', 'monitoring'],
-              ['apps', 'More', 'grid_view'], ['claude', 'Claude', 'terminal']];
-const UNDER_MORE = new Set(['apps', 'cameras', 'money', 'tv', 'library', 'imessage']);
+              ['apps', 'More', 'grid_view'], ['claude', 'Claude', 'terminal'], ['imessage', 'Messages', 'forum']];
+const imDesktop = () => S.me?.imessage === true && matchMedia('(min-width:1024px)').matches;
+const IMB = { h: null, count: 0, fault: false };
+/** Starts / stops the sidebar badge with the window: it exists only while the item does. */
+function imBadgeSync() {
+  if (imDesktop()) {
+    if (!IMB.h) IMB.h = startBadge({ apiJson, onChange: (st) => { IMB.count = st.count; IMB.fault = st.fault; imBadgePaint(); } });
+  } else if (IMB.h) { IMB.h.stop(); IMB.h = null; IMB.count = 0; IMB.fault = false; }
+}
+function imBadgePaint() {
+  const b = document.querySelector('#tabs [data-view="imessage"]');
+  if (!b) return;
+  b.querySelector('.tabbadge')?.remove();
+  b.insertAdjacentHTML('beforeend', imBadgeHtml(IMB.count, IMB.fault));
+}
+const UNDER_MORE = new Set(['apps', 'cameras', 'money', 'tv', 'library']);
 const UNDER_MEDIA = new Set(['media', 'books', 'movies']);
 const MORE_LINKS = [['cameras', 'Cameras', 'videocam', 'cameras', 'Live, clips and timeline'],
                     ['money', 'Money', 'account_balance_wallet', 'finance', 'Balances and spending'],
@@ -3896,12 +3913,14 @@ function renderTabs() {
     || (k === 'map' && allowed.has('people') && !MAP.denied())
     || (k === 'lab' && allowed.has('metrics'))
     || (k === 'media' && allowed.has('media'))
-    || (k === 'apps' && (allowed.has('apps') || MORE_LINKS.some(([, , , surf]) => allowed.has(surf)) || S.me.library === true || S.me.imessage === true))
+    || (k === 'apps' && (allowed.has('apps') || MORE_LINKS.some(([, , , surf]) => allowed.has(surf)) || S.me.library === true))
     // The surface AND a 200 from the API: absent (404) on an instance with no
     // runners, which is every instance but the house's own.
-    || (k === 'claude' && allowed.has('claude') && CL.available === true));
+    || (k === 'claude' && allowed.has('claude') && CL.available === true)
+    || (k === 'imessage' && imDesktop()));
+  imBadgeSync();
   $('tabs').innerHTML = show.map(([k, label, ic]) =>
-    `<button class="${k === S.view || (k === 'lab' && S.view === 'docs') || (k === 'apps' && UNDER_MORE.has(S.view)) || (k === 'media' && UNDER_MEDIA.has(S.view)) ? 'sel' : ''}" data-view="${k}" type="button">${svg(ic)}<span>${label}</span>${k === 'claude' ? tabBadgeHtml(needsCount(CL.ov)) : ''}</button>`).join('');
+    `<button class="${k === S.view || (k === 'lab' && S.view === 'docs') || (k === 'apps' && UNDER_MORE.has(S.view)) || (k === 'media' && UNDER_MEDIA.has(S.view)) ? 'sel' : ''}" data-view="${k}" type="button">${svg(ic)}<span>${label}</span>${k === 'claude' ? tabBadgeHtml(needsCount(CL.ov)) : k === 'imessage' ? imBadgeHtml(IMB.count, IMB.fault) : ''}</button>`).join('');
   // ONE listener on the stable #tabs (renderTabs and sideUsagePaint rewrite its
   // children, so nothing is bound to them). The usage block is checked FIRST and
   // the tab test is `button[data-view]`: <body> carries data-view too (the
@@ -3931,6 +3950,8 @@ function show_(route, push = true) {
   // #media is not a screen: it is whichever section this device used last.
   if (String(route).split('/')[0] === 'media') { route = mediaSection(); push = true; }
   if (route === 'alerts') { route = 'map/alerts'; push = true; }
+  // Messages is desktop-only: a phone (or a narrowed window) that lands on it goes home.
+  if (String(route).split('/')[0] === 'imessage' && !imDesktop()) { route = 'home'; push = true; }
   const [view, sub] = String(route).split('/');
   // Map → Place alerts is a screen of its own inside the Map tab.
   const panel = view === 'map' && sub === 'alerts' ? 'alerts' : view === 'map' && sub === 'smart' ? 'smart' : view === 'map' && sub === 'fun' ? 'fun' : view === 'map' && sub === 'history' ? 'history' : view === 'map' && sub === 'wrapped' ? 'wrapped' : view;
@@ -4161,6 +4182,8 @@ async function bootUi() {
   if (want && want !== 'home') show_(want, false);
   // Back closes the live picture first, and only then leaves the tab.
   addEventListener('popstate', () => { if (CAM.live) closeLive(true); });
+  // Crossing the desktop breakpoint adds or removes the Messages item (and its badge).
+  matchMedia('(min-width:1024px)').addEventListener('change', () => { if (S.view === 'imessage' && !imDesktop()) show_('home'); else renderTabs(); });
   addEventListener('hashchange', () => {
     const v = routeKey(location.hash.slice(1) || 'home');
     if (v !== S.route) show_(v, false);

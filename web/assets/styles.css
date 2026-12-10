@@ -1835,3 +1835,6 @@ body[data-view="map"]{background:#090c12}
 .bld-sheet .bld-msg.ok{color:hsl(140 50% 72%)}
 .bld-sheet .bld-msg.bad{color:hsl(0 75% 74%)}
 .bld-sheet .bld-msg a{color:hsl(210 70% 75%)}
+
+/* Messages is a desktop-sidebar item (desktop.css re-shows it); never on a phone. */
+.tabs [data-view="imessage"]{display:none}

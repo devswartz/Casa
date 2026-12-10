@@ -189,3 +189,10 @@ html{scrollbar-color:rgba(255,255,255,.22) transparent}
 .sidehub .shacct p{margin:3px 0 0;font-size:11px;color:var(--mute)}
 .sidehub .shacct p.w{color:hsl(38 92% 62%)}
 .sidehub .shnone{margin:0;font-size:12px;font-weight:600;color:hsl(38 92% 62%)}
+
+/* Messages (iMessage): a sidebar item only on a computer. This file is loaded
+   from 1024 px up, so on a phone the rule below never exists and the item stays hidden. */
+.tabs [data-view="imessage"]{position:relative}
+.tabs [data-view="imessage"] .tabbadge{position:static;margin-left:auto}
+.tabs [data-view="imessage"] .tabbadge.imfault{min-width:10px;width:10px;height:10px;padding:0;background:hsl(6 85% 60%)}
+/* shown on a computer */ .tabs [data-view="imessage"]{display:flex}

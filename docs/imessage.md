@@ -1,9 +1,23 @@
 # Messages (iMessage via BlueBubbles)
 
-More → **Messages** (`#imessage`) lets Devon read and send iMessage/SMS from
-casa's web UI (desktop two-pane, phone/iPad stacked, CasaHub web shell). It
+**Messages** (`#imessage`) lets Devon read and send iMessage/SMS from
+casa's web UI. It is a **desktop-only sidebar item**, directly below Claude
+(2026-12-10): shown only at the desktop layout (window >= 1024 px, the same
+breakpoint as `desktop.css`/`DESKTOP`; iPad follows it too), only for the admin
+(`/me.imessage`). It is **not** on the phone tab bar or under More, and a phone
+that opens `#imessage` is sent home. Push notifications are unchanged (they
+open `casa://imessage/<chat>`; on a phone that lands on home). It
 goes through a **BlueBubbles server on Devon's Mac**, with the **Private API**
 enabled.
+
+**Sidebar badge** (`web/assets/imessage-badge.js`): the number of unread,
+unmuted chats (hidden at 0; 9+ above nine). It reads `/api/v1/imessage/chats`
+and then follows the page socket (`/api/v1/imessage/stream`: message, read,
+refresh frames re-read the list; 2-minute poll as a safety net), so it is right
+before the page was ever opened. A **red dot** replaces the number when the Mac
+cannot be used (status `unreachable`, `auth_failed`, `not_configured`) or the
+list cannot be read; warnings (Private API off, reconnecting) stay on the
+page's banner. It only runs while the item is on screen.
 
 ```
 browser ──(casa session)──> casa-api (CT117) ──(LAN/Tailscale, ?password=)──> BlueBubbles on the Mac
@@ -156,7 +170,7 @@ play video.
 
 1. On CT117: `curl -s "http://<mac>:1234/api/v1/ping?password=…"` → `pong`
    (proves reachability; do not paste the password anywhere else).
-2. Create `secrets/bluebubbles.json`; open More → Messages: no banner (or a
+2. Create `secrets/bluebubbles.json`; open Messages (desktop sidebar): no banner (or a
    clear one). Lab audit shows no password.
 3. `GET /api/v1/imessage/status` → `state: ok`, `private_api: true`,
    `helper: true`, `live: true`.
@@ -178,7 +192,7 @@ play video.
     (catch-up) without reload, pushed once.
 13. Turn the Private API off: yellow banner, sending still works (AppleScript),
     tapback/reply buttons disappear.
-14. As Vida (or any non-admin): `/api/v1/imessage/chats` → 404, no Messages on More.
+14. As Vida (or any non-admin): `/api/v1/imessage/chats` → 404, no Messages in the sidebar. On a phone width: no Messages item anywhere, `#imessage` goes home.
 
 ## Unverified against a real server
 

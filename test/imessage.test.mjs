@@ -484,3 +484,44 @@ test('view helpers: routes, reactions folded, day separators, receipts, banner t
   assert.match(V.linkify('see https://ex.com/a?b=1&c=2 now'), /<a href="https:\/\/ex.com\/a\?b=1&amp;c=2" target="_blank" rel="noopener noreferrer">/);
   assert.equal(V.linkify('javascript:alert(1)'), 'javascript:alert(1)');
 });
+
+test('sidebar badge: unread count, hidden at 0, red dot for a fault; desktop-only wiring', async () => {
+  const B = await import('../web/assets/imessage-badge.js');
+  const chats = [{ unread: true }, { unread: true, muted: true }, { unread: false }, { unread: true }];
+  assert.equal(B.unreadCount(chats), 2);
+  assert.equal(B.unreadCount(null), 0);
+  assert.equal(B.badgeHtml(0, false), '');
+  assert.match(B.badgeHtml(3, false), />3</);
+  assert.match(B.badgeHtml(12, false), />9\+</);
+  assert.match(B.badgeHtml(3, true), /imfault/);
+  assert.doesNotMatch(B.badgeHtml(3, true), />3</);
+  for (const s of ['unreachable', 'auth_failed', 'not_configured']) assert.equal(B.isFault({ state: s }), true, s);
+  for (const s of ['ok', 'connecting', 'private_api_off', 'helper_down']) assert.equal(B.isFault({ state: s }), false, s);
+
+  // live: a socket 'message' frame re-reads the list; a failed read is a fault, not zero
+  let n = 1, fail = false; const seen = [];
+  class FakeWS { constructor() { FakeWS.i = this; setTimeout(() => this.onopen?.(), 0); } close() { this.onclose?.(); } }
+  const h = B.startBadge({ apiJson: async () => { if (fail) throw new Error('down'); return { chats: Array.from({ length: n }, () => ({ unread: true })), status: { state: 'ok' } }; },
+    onChange: (st) => seen.push({ ...st }), WS: FakeWS, loc: { protocol: 'https:', host: 'x' } });
+  await waitFor(() => seen.some((s) => s.count === 1));
+  n = 3; FakeWS.i.onmessage({ data: JSON.stringify({ type: 'message' }) });
+  await waitFor(() => h.state().count === 3);
+  FakeWS.i.onmessage({ data: JSON.stringify({ type: 'status', status: { state: 'unreachable' } }) });
+  assert.equal(h.state().fault, true);
+  FakeWS.i.onmessage({ data: JSON.stringify({ type: 'status', status: { state: 'ok' } }) });
+  assert.equal(h.state().fault, false);
+  fail = true; await h.refresh(); assert.equal(h.state().fault, true);
+  h.stop();
+
+  const { readFileSync } = await import('node:fs');
+  const app = readFileSync(new URL('../web/assets/app.js', import.meta.url), 'utf8');
+  assert.match(app, /\['claude', 'Claude', 'terminal'\], \['imessage', 'Messages', 'forum'\]\]/, 'Messages is directly below Claude');
+  assert.doesNotMatch(app, /links\.unshift\(\['imessage'/, 'gone from More');
+  assert.doesNotMatch(app, /UNDER_MORE = new Set\([^)]*imessage/);
+  assert.match(app, /k === 'imessage' && imDesktop\(\)/, 'tab only at desktop width, admin only');
+  assert.match(app, /=== 'imessage' && !imDesktop\(\)\) \{ route = 'home'/, 'phone redirected home');
+  const base = readFileSync(new URL('../web/assets/styles.css', import.meta.url), 'utf8');
+  const desk = readFileSync(new URL('../web/assets/desktop.css', import.meta.url), 'utf8');
+  assert.match(base, /\[data-view="imessage"\]\{display:none\}/);
+  assert.match(desk, /\[data-view="imessage"\]\{display:flex\}/);
+});
