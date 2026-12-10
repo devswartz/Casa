@@ -1,9 +1,11 @@
 /*
  * The runner's one connection to casa: dialled OUT, authenticated, resilient.
  *
- * Out, because the work PC sits behind NAT and a corporate network, and the
- * homelab runner cannot reach casa's port directly either (CT117's DOCKER-USER
- * chain drops CT105). Both go to the public hostname over TLS; one code path.
+ * Out, because the work PC sits behind NAT and a corporate network. The work
+ * PC dials the public hostname over TLS. ct105 dials casa's LAN port first
+ * (ws://192.168.12.151:3200, since 2026-12-10: Cloudflare tunnel blips dropped
+ * it 13 times that day) with the public URL as its automatic fallback
+ * (config "casaFallback"). One code path either way.
  *
  * Authentication is a bearer header on the upgrade request:
  *     Authorization: Bearer casarun1.<runner-id>.<secret>
@@ -41,6 +43,8 @@ export class Link extends EventEmitter {
   /**
    * @param {object} o
    * @param {string} o.url        wss://…/api/v1/claude/runner
+   * @param {string[]} [o.fallback] tried in order when a connection attempt
+   *   fails before it opens; any drop of an OPEN link goes back to o.url
    * @param {string} o.runnerId
    * @param {string} o.secret
    * @param {() => object} o.hello  builds the hello frame at each (re)connect
@@ -57,21 +61,28 @@ export class Link extends EventEmitter {
     this.backoff = 1000;
     this.stopped = false;
     this.lastError = null;
+    this.urls = [o.url, ...(o.fallback ?? [])];
+    this.urlIndex = 0;
   }
+
+  /** The URL the current (or next) connection dials. */
+  get url() { return this.urls[this.urlIndex]; }
 
   start() { this.connect(); }
 
   connect() {
     if (this.stopped) return;
     const WS = this.o.WebSocketImpl ?? WebSocket;
-    const ws = new WS(this.o.url, { headers: { Authorization: authHeader(this.o.runnerId, this.o.secret) }, handshakeTimeout: 15_000 });
+    const ws = new WS(this.url, { headers: { Authorization: authHeader(this.o.runnerId, this.o.secret) }, handshakeTimeout: 15_000 });
     this.ws = ws;
     let missed = 0;
     let beat = null;
     let unreachable = false;
+    let opened = false;
     const alive = () => { missed = 0; };
     ws.on('pong', alive);
     ws.on('open', () => {
+      opened = true;
       this.backoff = 1000;
       this.lastError = null; // a reason from an earlier connection would mislabel this one's close
       beat = setInterval(() => {
@@ -127,14 +138,25 @@ export class Link extends EventEmitter {
       this.lastClose = { code, reason: String(reason ?? '') };
       this.emit('down', this.lastClose);
       if (this.stopped) return;
+      // Several URLs (LAN first, tunnel second): an attempt that never opened
+      // moves on to the next one at once; a drop of an open link starts again
+      // from the primary, so a fallback is only used while it is needed.
+      let wait = this.backoff;
+      if (this.urls.length > 1) {
+        if (opened) this.urlIndex = 0;
+        else {
+          this.urlIndex = (this.urlIndex + 1) % this.urls.length;
+          if (this.urlIndex !== 0 && code !== 4009) wait = Math.min(wait, 1000);
+        }
+      }
       // casa keeps a live first instance and refuses a second (src/claude.ts
       // attachRunner): this process is the duplicate. Retry rarely, so the
       // working one is left alone and the fault stays visible on casa's page.
       if (code === 4009) {
         this.lastError = 'another instance of this runner is already connected to casa; this one is a duplicate (retrying every 5 min)';
         this.backoff = 300_000;
+        wait = this.backoff;
       }
-      const wait = this.backoff;
       this.backoff = code === 4009 ? 300_000 : Math.min(this.backoff * 2, 60_000);
       setTimeout(() => this.connect(), wait); // NOT unref: this timer is what keeps the process alive while the link is down
     });

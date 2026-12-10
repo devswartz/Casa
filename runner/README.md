@@ -213,6 +213,14 @@ chmod 600 /home/agent/.config/casa-runner/config.jsonc
 token, already there). It is re-read at each session start, so renewing it
 needs no restart.
 
+**LAN link (since 2026-12-10).** ct105 dials casa on the LAN,
+`"casa": "ws://192.168.12.151:3200/api/v1/claude/runner"`, with
+`"casaFallback": "wss://home.devswartz.com/api/v1/claude/runner"`: Cloudflare
+tunnel blips no longer drop it. Auth is the same bearer either way (casa takes
+no trust from LAN or tunnel headers). An attempt that never opens moves to the
+next URL at once; a drop of an open link starts again from the primary. The
+journal's `connected to casa at <url>` line says which one is in use.
+
 **Run it once in the foreground** before installing the unit:
 `cd /opt/casa-runner/runner && node src/main.mjs --config ~/.config/casa-runner/config.jsonc`.
 You should see `preflight ok` and then `connected to casa as ct105`.

@@ -98,7 +98,7 @@ updater.deps.gc().then((g) => {
 }, (e) => console.warn(`[runner] deps: cleanup failed: ${e.message}`));
 
 let runner;
-const link = new Link({ url: config.casa, runnerId: config.runner, secret, hello: () => runner.hello() });
+const link = new Link({ url: config.casa, fallback: config.casaFallback, runnerId: config.runner, secret, hello: () => runner.hello() });
 // The usage scanner reads every transcript under the Claude config dir (not
 // only casa's sessions) and publishes per-response usage to casa. Read-only;
 // it never calls a model. See src/scanner.mjs.
@@ -114,14 +114,15 @@ runner = new Runner({
   config, sdk, z, link, readToken, parentEnv: process.env, sdkVersion, onSession: (sid) => scanner?.noteCasa(sid),
   updater, code, exit: (c) => stop(c), awake, configPath,
   // save_to_library uploads to the host the link dials, with the link's credential (src/library-save.mjs).
-  casaHttp: { base: httpBase(config.casa), auth: authHeader(config.runner, secret) },
+  // A getter: it follows the URL the link is on now (LAN or its fallback).
+  casaHttp: { get base() { return httpBase(link.url); }, auth: authHeader(config.runner, secret) },
 });
 const publisher = scanner ? new ScanPublisher({
   scanner, link, account: config.legacyAccount, intervalMs: config.scanIntervalSec * 1000,
   log: (m) => console.log(`[runner] ${m}`),
 }) : null;
 
-link.on('ready', () => console.log(`[runner] connected to casa as ${config.runner} (${config.accounts.map((a) => a.name).join(', ')} on ${config.machine}${config.accounts.length > 1 ? '; each session picked by availability' : ''})`));
+link.on('ready', () => console.log(`[runner] connected to casa at ${link.url} as ${config.runner} (${config.accounts.map((a) => a.name).join(', ')} on ${config.machine}${config.accounts.length > 1 ? '; each session picked by availability' : ''})`));
 link.on('down', (c) => console.log(`[runner] link down (close ${c?.code ?? '?'}${c?.reason ? ` ${c.reason}` : ''})${link.lastError ? `: ${link.lastError}` : ''}; reconnecting`));
 link.on('refused', (code) => console.error(`[runner] casa REFUSED this runner (HTTP ${code}). Check the runner id and secret on both sides.`));
 link.on('unreachable', (code) => console.error(`[runner] casa unreachable (HTTP ${code} from the proxy: tunnel, network or casa down); retrying`));

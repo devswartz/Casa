@@ -14,8 +14,13 @@
   // A display name for the machine.
   "machine": "CT105",
 
-  // casa's runner endpoint. Always the public hostname: the runner dials OUT.
+  // casa's runner endpoint: the runner dials OUT. Off the LAN (work PC) the
+  // public hostname. On the homelab LAN (ct105) casa's own port, with the
+  // public hostname as "casaFallback": tried at once when the primary cannot
+  // be reached; the next drop of an open link goes back to the primary.
   "casa": "wss://home.devswartz.com/api/v1/claude/runner",
+  // "casa": "ws://192.168.12.151:3200/api/v1/claude/runner",
+  // "casaFallback": "wss://home.devswartz.com/api/v1/claude/runner",   // or a list
 
   // The runner's shared secret (>= 32 chars), one line. Mode 0600.
   "secretFile": "/home/agent/.config/casa-runner/secret",
