@@ -48,7 +48,9 @@ Every new session in Auto (phone chat, manager, worker, including workers a
 manager starts on ct105), `decide()` in `runner/src/accounts.mjs`:
 
 1. **Hard gates.** An account takes a new session only with known numbers, its
-   5-hour window under **92 %** and its week under **97 %**. Each session
+   5-hour window under **92 %** and its week under **97 %** (**99.5 %** within
+   **12 h** of that account's own weekly reset, so the last of a week is used
+   rather than lost; the 5-hour ceiling still applies). Each session
    started on an account in the last **5 min** counts as **+1.5 %** of its
    5-hour window (an in-memory reservation, so a burst of starts does not all
    land on work before its readings catch up).
@@ -59,7 +61,13 @@ manager starts on ct105), `decide()` in `runner/src/accounts.mjs`:
 3. **Work's 5-hour window, a soft preference.** While work's 5-hour use is
    under **30 %** and work's own pressure is at least **0.7**, work's pressure
    counts **1.5x**: near-ties go to work so its 5-hour window gets filled, but
-   a clearly higher personal pressure still wins.
+   a clearly higher personal pressure still wins. **Never global** (Devon,
+   2026-12-10: "if personal is near its reset with unused allowance, use
+   personal and conserve work"): the bonus is **off while another eligible
+   account resets within 24 h with more than 2 % of its week unused**; the true
+   pressures then decide. The case that prompted it: work 3 % used, 6 days
+   left, 5h 1 % (1.13x, 1.70 with the bonus) vs personal 91 % used resetting in
+   9 h (1.68x) went to work, wasting personal's 9 %; now personal.
 4. **Nothing passes the gates with known numbers**: an account whose usage is
    still unknown after its probe (least recently used, then alphabetical),
    said plainly. Unknown is never counted as room ahead of a known account.
@@ -71,6 +79,8 @@ manager starts on ct105), `decide()` in `runner/src/accounts.mjs`:
 Reasons (on the session's stream and casa's `account_reason`), for example:
 
 - `personal: its week resets in 16 h with 25% unused (work conserved: 50% unused, resets in 6 d; needs 2.63x pace vs 0.58x)`
+- `personal: resets in 9 h with 9% unused, wasting it otherwise; work conserved (needs 1.68x pace vs work 1.13x, its 5h fill preference set aside)`
+- `personal: its week resets in 3 h with 2% unused, its ceiling raised to 99.5% this close to its reset (work conserved: …)`
 - `work: its 5h window is empty and its week is on pace, so work fills it first (needs 0.96x pace vs personal 1.05x)`
 - `personal: work's 5h window is full (95%, ceiling 92%), so personal (its week resets in 5 d with 70% unused)`
 - `work: personal has no token on this PC, so work (its week resets in 3 d with 70% unused)`
@@ -82,6 +92,9 @@ Decision table (work's 5-hour window resets in 2 h; personal is Ultra, no 5-hour
 | 50 % used, resets in 6 d, 5h 10 % | 75 % used, resets in 16 h | personal | Devon's Thursday: personal 2.63x vs work 0.58x |
 | 2 % used, resets in 7 d, 5h 0 % | 56 % used, resets in 38 h | personal | 1.95x beats work 0.99x even with work's bonus (1.48) |
 | 45 % used, 4 d, 5h 0 % | 40 % used, 4 d | work | near tie: work 0.96x x1.5 beats 1.05x |
+| 3 % used, 6 d, 5h 1 % | 91 % used, resets in 9 h | personal | 2026-12-10: personal would waste 9 % at its reset, so no bonus: 1.68x vs 1.13x |
+| 3 % used, 6 d, 5h 1 % | 78 % used, resets in 25 h | work | outside 24 h the bonus is back: 1.13x x1.5 beats 1.31x |
+| 50 % used, 4 d, 5h 50 % | 98 % used, resets in 3 h | personal | near its reset its ceiling is 99.5 %: 1.12x vs 0.88x |
 | 45 % used, 4 d, 5h 50 % | 40 % used, 4 d | personal | no bonus over the 30 % floor |
 | 30 % used, 3 d, 5h 95 % | 30 % used, 5 d | personal | work's 5h over 92 % |
 | 98 % used, 1 d, 5h 10 % | 60 % used, 2 d | personal | work's week over 97 % |
@@ -96,7 +109,11 @@ Settings, read from the runner's environment at start-up (shares `0.92` or
 percents `92`; a bad value is ignored with a log line):
 `CASA_ACCOUNT_5H_CEILING` (0.92), `CASA_ACCOUNT_WEEK_CEILING` (0.97),
 `CASA_ACCOUNT_5H_FLOOR` (0.30), `CASA_ACCOUNT_FILL_BONUS` (1.5),
-`CASA_ACCOUNT_FILL_MIN_PRESSURE` (0.7), `CASA_ACCOUNT_RESERVE` (0.015),
+`CASA_ACCOUNT_FILL_MIN_PRESSURE` (0.7), `CASA_ACCOUNT_WASTE_H` (24) and
+`CASA_ACCOUNT_WASTE_MIN_UNUSED` (0.02: the bonus is off while another account
+resets within that many hours with more than that unused),
+`CASA_ACCOUNT_NEAR_RESET_H` (12) and `CASA_ACCOUNT_WEEK_CEILING_NEAR_RESET`
+(0.995), `CASA_ACCOUNT_RESERVE` (0.015),
 `CASA_ACCOUNT_RESERVE_MIN` (5), `CASA_ACCOUNT_FILL` (work). The runner's
 summary (`routing.policy`, `routing.accounts[].pressure`) carries the live values.
 

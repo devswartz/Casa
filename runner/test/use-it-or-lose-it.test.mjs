@@ -11,7 +11,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   AccountBook, COST_K, COST_PRIOR, DEFAULT_POLICY, FILL_ACCOUNT, FILL_BONUS, FILL_FLOOR, FILL_MIN_PRESSURE, FIVE_HOUR_CEILING,
-  RESERVE_MS, RESERVE_PER_SESSION, STALE_MS, WEEK_CEILING, WEEK_S, decide, dur, paceOf, paceWord, policyFromEnv, pressureOf,
+  NEAR_RESET_CEILING_MS, RESERVE_MS, RESERVE_PER_SESSION, STALE_MS, WASTE_MIN_UNUSED, WASTE_WINDOW_MS, WEEK_CEILING, WEEK_CEILING_NEAR_RESET, WEEK_S, decide, dur, paceOf, paceWord, policyFromEnv, pressureOf,
 } from '../src/accounts.mjs';
 
 const H = 3_600_000;
@@ -36,6 +36,10 @@ test('constants and pressure: unused week over the share of the week still to ru
   assert.equal(FILL_MIN_PRESSURE, 0.7);
   assert.equal(RESERVE_PER_SESSION, 0.015);
   assert.equal(RESERVE_MS, 5 * 60_000);
+  assert.equal(WASTE_WINDOW_MS, 24 * H);
+  assert.equal(WASTE_MIN_UNUSED, 0.02);
+  assert.equal(NEAR_RESET_CEILING_MS, 12 * H);
+  assert.equal(WEEK_CEILING_NEAR_RESET, 0.995);
   assert.deepEqual(policyFromEnv({}), { ...DEFAULT_POLICY });
   assert.equal(pressureOf(0.5, NOW + WEEK / 2, NOW), 1, 'half used, half left: on pace');
   assert.ok(Math.abs(pressureOf(0.56, NOW + 38 * H, NOW) - 0.44 / (38 / 168)) < 1e-9);
@@ -73,6 +77,47 @@ test('near tie with work\'s 5h window empty -> work (the soft bonus); the same w
   assert.match(w.reason, /^work: its week resets in 2 d with 80% unused \(personal conserved/);
 });
 
+test("Devon's 2026-12-10 case: personal 9% unused resetting in 9 h vs work 3% used with 6 days left, 5h 1% -> personal (no fill bonus while personal would waste)", () => {
+  const evs = [work(0.03, 6 * D, 0.01), ultra(0.91, 9 * H)];
+  const r = decide(evs, { now: NOW });
+  assert.equal(r.account, 'personal');
+  assert.equal(r.reason, 'personal: resets in 9 h with 9% unused, wasting it otherwise; work conserved (needs 1.68x pace vs work 1.13x, its 5h fill preference set aside)');
+  // The bonus alone would have flipped it (1.13 x 1.5 = 1.70 > 1.68): with personal's reset beyond 24 h it applies again.
+  assert.ok(pressureOf(0.03, NOW + 6 * D, NOW) * FILL_BONUS > pressureOf(0.91, NOW + 9 * H, NOW));
+  const far = decide([work(0.03, 6 * D, 0.01), ultra(0.78, 25 * H)], { now: NOW });
+  assert.ok(pressureOf(0.78, NOW + 25 * H, NOW) < pressureOf(0.03, NOW + 6 * D, NOW) * FILL_BONUS);
+  assert.equal(far.account, 'work', 'outside the 24 h window the soft fill preference is back');
+  // 2% or less unused at personal's reset is not worth setting the preference aside for.
+  assert.equal(decide([work(0.45, 4 * D, 0), ultra(0.981, 3 * H)], { now: NOW }).account, 'work');
+  // Work's raw pressure higher than the wasting account's: work still (the preference is off, pressure is not).
+  const w2 = decide([work(0.03, 6 * D, 0.01), ultra(0.97, 10 * H)], { now: NOW });
+  assert.equal(w2.account, 'work');
+  assert.match(w2.reason, /^work: its week resets in 6 d with 97% unused \(personal conserved/);
+  // Configurable: a 6 h waste window gives work its bonus back at 9 h.
+  assert.equal(decide(evs, { now: NOW, policy: policyFromEnv({ CASA_ACCOUNT_WASTE_H: '6' }) }).account, 'work');
+  // No fill account involved: unaffected.
+  assert.equal(decide([work(0.03, 6 * D, 0.6), ultra(0.91, 9 * H)], { now: NOW }).account, 'personal');
+});
+
+test('near its reset (< 12 h) an account may use its week up to 99.5%; the 5h ceiling still applies', () => {
+  // Personal 98% used resetting in 3 h: over the usual 97%, under 99.5% this close -> it takes the session.
+  const r = decide([work(0.5, 4 * D, 0.5), ultra(0.98, 3 * H)], { now: NOW });
+  assert.equal(r.account, 'personal');
+  assert.equal(r.reason, 'personal: its week resets in 3 h with 2% unused, its ceiling raised to 99.5% this close to its reset (work conserved: 50% unused, resets in 4 d; needs 1.12x pace vs 0.88x)');
+  // 13 h from its reset the usual 97% ceiling holds.
+  assert.match(decide([work(0.5, 4 * D, 0.5), ultra(0.98, 13 * H)], { now: NOW }).reason, /^work: personal's week is nearly used \(98%, ceiling 97%\)/);
+  // At 99.5% even near the reset: over.
+  assert.throws(() => decide([work(0.5, 4 * D, 0.95), ultra(0.996, 3 * H)], { now: NOW }), /personal's week is nearly used \(100%, ceiling 99\.5%\)/);
+  // Work near its reset: the raised week ceiling, but its 5h ceiling still holds.
+  assert.equal(decide([work(0.98, 3 * H, 0.5), ultra(0.5, 5 * D)], { now: NOW }).account, 'work');
+  assert.match(decide([work(0.98, 3 * H, 0.95), ultra(0.5, 5 * D)], { now: NOW }).reason, /^personal: work's 5h window is full \(95%, ceiling 92%\)/);
+  // Configurable.
+  const p = policyFromEnv({ CASA_ACCOUNT_NEAR_RESET_H: '2', CASA_ACCOUNT_WEEK_CEILING_NEAR_RESET: '99' });
+  assert.equal(p.nearResetMs, 2 * H);
+  assert.equal(p.weekCeilingNearReset, 0.99);
+  assert.equal(decide([work(0.5, 4 * D, 0.5), ultra(0.98, 3 * H)], { now: NOW, policy: p }).account, 'work');
+});
+
 test('work 5h at 95% (or at the 92% ceiling) -> personal; work weekly 98% -> personal', () => {
   const r = decide([work(0.30, 3 * D, 0.95), ultra(0.30, 5 * D)], { now: NOW });
   assert.equal(r.account, 'personal');
@@ -81,8 +126,8 @@ test('work 5h at 95% (or at the 92% ceiling) -> personal; work weekly 98% -> per
   const k = decide([work(0.98, D, 0.1), ultra(0.6, 2 * D)], { now: NOW });
   assert.equal(k.account, 'personal');
   assert.match(k.reason, /^personal: work's week is nearly used \(98%, ceiling 97%\)/);
-  // And the other way: personal at its weekly ceiling -> work, whatever the pressure.
-  assert.equal(decide([work(0.7, 2 * D, 0.6), ultra(0.98, H)], { now: NOW }).account, 'work');
+  // And the other way: personal at its weekly ceiling (more than 12 h from its reset) -> work.
+  assert.equal(decide([work(0.7, 2 * D, 0.6), ultra(0.98, 13 * H)], { now: NOW }).account, 'work');
 });
 
 test('both over a ceiling (or exhausted) -> refused with a clear message', () => {
@@ -134,7 +179,7 @@ test('the pin overrides the policy', () => {
 test('policy: from the env (share or percent), bad values ignored with a log line; passed to decide', () => {
   const logs = [];
   const p = policyFromEnv({ CASA_ACCOUNT_5H_CEILING: '80', CASA_ACCOUNT_WEEK_CEILING: '0.9', CASA_ACCOUNT_RESERVE: '2', CASA_ACCOUNT_RESERVE_MIN: '10', CASA_ACCOUNT_5H_FLOOR: '50', CASA_ACCOUNT_FILL_BONUS: '2', CASA_ACCOUNT_FILL_MIN_PRESSURE: '0.5' }, (m) => logs.push(m));
-  assert.deepEqual({ ...p }, { fill: 'work', fiveHourCeiling: 0.8, weekCeiling: 0.9, reservePerSession: 0.02, reserveMs: 10 * 60_000, fillFloor: 0.5, fillBonus: 2, fillMinPressure: 0.5 });
+  assert.deepEqual({ ...p }, { fill: 'work', fiveHourCeiling: 0.8, weekCeiling: 0.9, reservePerSession: 0.02, reserveMs: 10 * 60_000, fillFloor: 0.5, fillBonus: 2, fillMinPressure: 0.5, wasteWindowMs: 24 * H, wasteMinUnused: 0.02, nearResetMs: 12 * H, weekCeilingNearReset: 0.995 });
   assert.deepEqual(logs, []);
   const q = policyFromEnv({ CASA_ACCOUNT_5H_CEILING: 'lots', CASA_ACCOUNT_FILL: 'Bad Name', CASA_ACCOUNT_FILL_BONUS: '0.5' }, (m) => logs.push(m));
   assert.equal(q.fiveHourCeiling, FIVE_HOUR_CEILING);

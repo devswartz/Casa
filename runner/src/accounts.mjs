@@ -30,8 +30,14 @@
  *      5-hour window): while work's 5-hour use is under FILL_FLOOR (30%) and its
  *      own pressure is at least FILL_MIN_PRESSURE (0.7), its pressure counts
  *      FILL_BONUS (1.5x): near-ties go to work, a clearly higher other still wins.
+ *      NEVER GLOBAL (Devon, 2026-12-10): the bonus is off while another eligible
+ *      account resets within WASTE_WINDOW_MS (24 h) with more than WASTE_MIN_UNUSED
+ *      (2%) unused; then the true pressures decide and the soon-to-reset allowance
+ *      is not wasted (work 1.14x with an empty 5h vs personal 9% unused in 9 h
+ *      1.68x: personal, not work's 1.71x with the bonus).
  *   3. HARD GATES: an account's 5-hour window under FIVE_HOUR_CEILING (92%) and
- *      its week under WEEK_CEILING (97%). Sessions started on an account in the
+ *      its week under WEEK_CEILING (97%; WEEK_CEILING_NEAR_RESET 99.5% within
+ *      NEAR_RESET_CEILING_MS, 12 h, of its own reset). Sessions started on an account in the
  *      last RESERVE_MS (5 min) count RESERVE_PER_SESSION (1.5%) each of extra
  *      5-hour use, because readings lag behind a burst of starts. Nothing under
  *      the gates with known numbers: an unknown one (below), else refused with
@@ -108,6 +114,8 @@ export const SESSIONS_KEPT = 2000;
 
 const sha = (s) => createHash('sha256').update(String(s)).digest('hex').slice(0, 16);
 const pct = (x) => `${Math.round(x * 100)}%`;
+/** A ceiling, to a tenth of a percent when it has one (99.5%). */
+const pctC = (x) => `${Math.round(x * 1000) / 10}%`;
 
 /** Does reset instant `a` (seconds) fall on fingerprint `b`, allowing whole-week rolls? */
 export function sameReset(a, b, tol = SAME_RESET_S) {
@@ -177,10 +185,24 @@ export const FILL_FLOOR = 0.30;
 export const FILL_MIN_PRESSURE = 0.7;
 /** ...its pressure counts FILL_BONUS times in the comparison: near-ties go to work, a clearly higher other still wins. */
 export const FILL_BONUS = 1.5;
+/**
+ * Never let a soon-to-reset allowance go to waste (Devon, 2026-12-10: "resets are different per
+ * account; if personal is near its reset with unused allowance, use personal and conserve work";
+ * the work-fills-first preference must NOT apply globally). While another eligible account resets
+ * within WASTE_WINDOW_MS with more than WASTE_MIN_UNUSED of its week unused, work's FILL_BONUS is
+ * off: the accounts are compared on their true pressure alone.
+ */
+export const WASTE_WINDOW_MS = 24 * 3_600_000;
+export const WASTE_MIN_UNUSED = 0.02;
+/** Within NEAR_RESET_CEILING_MS of its own weekly reset an account's week ceiling rises to WEEK_CEILING_NEAR_RESET: the last of it is used, not lost. */
+export const NEAR_RESET_CEILING_MS = 12 * 3_600_000;
+export const WEEK_CEILING_NEAR_RESET = 0.995;
 export const DEFAULT_POLICY = Object.freeze({
   fill: FILL_ACCOUNT, fiveHourCeiling: FIVE_HOUR_CEILING, weekCeiling: WEEK_CEILING,
   fillFloor: FILL_FLOOR, fillBonus: FILL_BONUS, fillMinPressure: FILL_MIN_PRESSURE,
   reservePerSession: RESERVE_PER_SESSION, reserveMs: RESERVE_MS,
+  wasteWindowMs: WASTE_WINDOW_MS, wasteMinUnused: WASTE_MIN_UNUSED,
+  nearResetMs: NEAR_RESET_CEILING_MS, weekCeilingNearReset: WEEK_CEILING_NEAR_RESET,
 });
 
 /**
@@ -193,6 +215,10 @@ export const DEFAULT_POLICY = Object.freeze({
  *   CASA_ACCOUNT_5H_FLOOR        work's soft preference while its 5h is under this (0.30 or 30)
  *   CASA_ACCOUNT_FILL_BONUS      ...its pressure counts this many times (1.5)
  *   CASA_ACCOUNT_FILL_MIN_PRESSURE ...if its own pressure is at least this (0.7)
+ *   CASA_ACCOUNT_WASTE_H         ...and no other account resets within this many hours (24)
+ *   CASA_ACCOUNT_WASTE_MIN_UNUSED   with more than this of its week unused (0.02 or 2)
+ *   CASA_ACCOUNT_NEAR_RESET_H    within this many hours of its weekly reset (12) an account's
+ *   CASA_ACCOUNT_WEEK_CEILING_NEAR_RESET  week ceiling is this instead (0.995 or 99.5)
  * A value that does not parse is ignored with a log line (never a silent 0).
  */
 export function policyFromEnv(env = process.env, log = () => {}) {
@@ -209,6 +235,8 @@ export function policyFromEnv(env = process.env, log = () => {}) {
   share('CASA_ACCOUNT_WEEK_CEILING', 'weekCeiling');
   share('CASA_ACCOUNT_RESERVE', 'reservePerSession', 0.5);
   share('CASA_ACCOUNT_5H_FLOOR', 'fillFloor');
+  share('CASA_ACCOUNT_WASTE_MIN_UNUSED', 'wasteMinUnused');
+  share('CASA_ACCOUNT_WEEK_CEILING_NEAR_RESET', 'weekCeilingNearReset');
   const num = (k, key, lo, hi) => {
     const raw = env[k];
     if (raw == null || raw === '') return;
@@ -217,6 +245,14 @@ export function policyFromEnv(env = process.env, log = () => {}) {
   };
   num('CASA_ACCOUNT_FILL_BONUS', 'fillBonus', 1, 10);
   num('CASA_ACCOUNT_FILL_MIN_PRESSURE', 'fillMinPressure', 0, 10);
+  const hours = (k, key) => {
+    const raw = env[k];
+    if (raw == null || raw === '') return;
+    const v = Number(raw);
+    if (Number.isFinite(v) && v >= 0 && v <= 168) p[key] = v * 3_600_000; else log(`accounts: ${k}=${raw} ignored (want hours 0-168)`);
+  };
+  hours('CASA_ACCOUNT_WASTE_H', 'wasteWindowMs');
+  hours('CASA_ACCOUNT_NEAR_RESET_H', 'nearResetMs');
   const m = env.CASA_ACCOUNT_RESERVE_MIN;
   if (m != null && m !== '') {
     const v = Number(m);
@@ -316,9 +352,12 @@ export function assess(evals, { now = Date.now(), prev = {} } = {}) {
  * defaulting to DEFAULT_POLICY (AccountBook passes policyFromEnv):
  *   1. eligible: known numbers, 5-hour use plus `reserved` under `fiveHourCeiling`,
  *      week under `weekCeiling`;
+ *      (`weekCeilingNearReset` instead within `nearResetMs` of its own weekly reset);
  *   2. among the eligible, the highest pressureOf() (unused week / week left), work's
  *      times `fillBonus` while its 5-hour use is under `fillFloor` and its pressure is
- *      at least `fillMinPressure`; ties: the earlier weekly reset, then the name;
+ *      at least `fillMinPressure`, UNLESS another eligible account resets within
+ *      `wasteWindowMs` with more than `wasteMinUnused` unused (it would be wasted);
+ *      ties: the earlier weekly reset, then the name;
  *   3. none eligible: an account whose usage is unknown (its probe already tried),
  *      least recently used, then alphabetical, said plainly;
  *   4. nothing: refused with every reason.
@@ -352,25 +391,33 @@ export function decide(evals, { mode = AUTO, tz, now = Date.now(), lastUsed = {}
   /** 5-hour use including sessions just started here (the reservation); null without a 5-hour window. */
   const u5Of = (e) => (has5(e) ? (live5(e) ? e.u5 : 0) + res(e) : null);
   const just = (e) => (res(e) ? `, counting ${pct(res(e))} just started` : '');
+  /** The account's week ceiling: raised near ITS OWN reset so the last of the allowance is used, not lost. */
+  const ceil7 = (e) => (e.resets - now < P.nearResetMs ? Math.max(P.weekCeiling, P.weekCeilingNearReset) : P.weekCeiling);
   /** Why a known account is over a ceiling, or null when it is under both. */
-  const over = (e) => (e.u7 >= P.weekCeiling ? `${e.name}'s week is nearly used (${pct(e.u7)}, ceiling ${pct(P.weekCeiling)})`
+  const over = (e) => (e.u7 >= ceil7(e) ? `${e.name}'s week is nearly used (${pct(e.u7)}, ceiling ${pctC(ceil7(e))})`
     : u5Of(e) != null && u5Of(e) >= P.fiveHourCeiling ? `${e.name}'s 5h window is full (${pct(u5Of(e))}${just(e)}, ceiling ${pct(P.fiveHourCeiling)})` : null);
   const eligible = (e) => usable(e) && !over(e);
   const whyOut = (e) => (e.hard ? `${e.name} ${e.why}` : !usable(e) ? `${e.name}'s usage is unknown (${e.why})` : over(e));
   const out = (e, reason) => ({ account: e.name, reason, level: null, primary: e.name });
   const ok = evals.filter(eligible);
   if (ok.length) {
+    /** Would this account's unused week be lost at a reset that is close (use it or lose it, never wasted)? */
+    const wasting = (e) => e.resets - now < P.wasteWindowMs && 1 - e.u7 > P.wasteMinUnused;
     const sc = new Map(ok.map((e) => {
       const p = pressureOf(e.u7, e.resets, now);
       const u5 = u5Of(e);
-      const bonus = e.name === fill && u5 != null && u5 < P.fillFloor && p >= P.fillMinPressure ? P.fillBonus : 1;
-      return [e.name, { p, bonus, score: p * bonus }];
+      const wants = e.name === fill && u5 != null && u5 < P.fillFloor && p >= P.fillMinPressure;
+      // Work's fill preference is never global: off while another account would waste allowance at its near reset.
+      const off = wants && ok.some((o) => o !== e && wasting(o));
+      const bonus = wants && !off ? P.fillBonus : 1;
+      return [e.name, { p, bonus, off, score: p * bonus }];
     }));
     const S = (e) => sc.get(e.name);
     ok.sort((a, b2) => S(b2).score - S(a).score || a.resets - b2.resets || (a.name < b2.name ? -1 : 1));
     const w = ok[0];
     const rest = evals.filter((e) => e !== w);
-    const weekWords = (e) => `its week resets in ${dur(e.resets - now)} with ${pct(1 - e.u7)} unused`;
+    const raised = (e) => (e.u7 >= P.weekCeiling ? `, its ceiling raised to ${pctC(ceil7(e))} this close to its reset` : '');
+    const weekWords = (e) => `its week resets in ${dur(e.resets - now)} with ${pct(1 - e.u7)} unused${raised(e)}`;
     if (ok.length === 1) {
       // The only account under its ceilings: say why each other one is not.
       const whys = rest.map(whyOut).filter(Boolean);
@@ -378,6 +425,10 @@ export function decide(evals, { mode = AUTO, tz, now = Date.now(), lastUsed = {}
     }
     const r = ok[1];
     const pw = (e) => S(e).p.toFixed(2);
+    if (S(r).off && wasting(w) && S(r).p * P.fillBonus > S(w).p) {
+      // The bonus would have sent this to work: say why it did not.
+      return out(w, `${w.name}: resets in ${dur(w.resets - now)} with ${pct(1 - w.u7)} unused, wasting it otherwise${raised(w)}; ${r.name} conserved (needs ${pw(w)}x pace vs ${r.name} ${pw(r)}x, its 5h fill preference set aside)`);
+    }
     if (S(w).bonus > 1 && S(w).p < S(r).p) {
       const u5 = u5Of(w);
       return out(w, `${w.name}: its 5h window is ${u5 < 0.005 ? 'empty' : `only ${pct(u5)} used`} and its week is on pace, so ${w.name} fills it first (needs ${pw(w)}x pace vs ${r.name} ${pw(r)}x)`);
@@ -818,7 +869,7 @@ export class AccountBook {
     const A = assess(this.names.map((n) => this.evaluateNow(n)), { now: this.now(), prev: this.route });
     return {
       level: null,   // the fill-first policy (decide) routes on the 5-hour and weekly ceilings, not on demand
-      policy: { rule: 'use-it-or-lose-it', fill: this.policy.fill, five_hour_ceiling: this.policy.fiveHourCeiling, week_ceiling: this.policy.weekCeiling, five_hour_floor: this.policy.fillFloor, fill_bonus: this.policy.fillBonus },
+      policy: { rule: 'use-it-or-lose-it', fill: this.policy.fill, five_hour_ceiling: this.policy.fiveHourCeiling, week_ceiling: this.policy.weekCeiling, five_hour_floor: this.policy.fillFloor, fill_bonus: this.policy.fillBonus, waste_window_h: this.policy.wasteWindowMs / 3_600_000, waste_min_unused: this.policy.wasteMinUnused, near_reset_h: this.policy.nearResetMs / 3_600_000, week_ceiling_near_reset: this.policy.weekCeilingNearReset },
       accounts: A.usable.map((e) => { const i = A.info.get(e.name); return { name: e.name, pace: Math.round(i.pace * 100) / 100, word: i.word, busy: i.busy, pressure: Math.round(pressureOf(e.u7, e.resets, this.now()) * 100) / 100 }; }),
     };
   }

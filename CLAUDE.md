@@ -77,7 +77,9 @@ on any PC; every new session (phone, manager, worker) is picked by
 92 %, week < 97 %, +1.5 % per session started in the last 5 min), the one whose
 unused week must be burned fastest before ITS OWN reset wins (pressure =
 unused / week left); work's pressure counts 1.5x while its 5h is under 30 %
-(soft fill preference). Stale accounts probed first; unknown only when nothing
+(soft fill preference), but NEVER while another account resets within 24 h
+with more than 2 % unused (2026-12-10: a soon-to-reset allowance is never wasted; work is
+conserved). Within 12 h of its own reset an account's week ceiling is 99.5 %. Stale accounts probed first; unknown only when nothing
 known has room (least recently used, then alphabetical); both over -> refused
 with reasons. Env `CASA_ACCOUNT_*` on the runner tunes it. Managers' own
 sessions stay sticky. An account with no token on a PC is simply unavailable there. `/runners/<r>/worker-account {"mode":"auto"}` (or an
