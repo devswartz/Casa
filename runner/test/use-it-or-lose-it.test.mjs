@@ -179,7 +179,7 @@ test('the pin overrides the policy', () => {
 test('policy: from the env (share or percent), bad values ignored with a log line; passed to decide', () => {
   const logs = [];
   const p = policyFromEnv({ CASA_ACCOUNT_5H_CEILING: '80', CASA_ACCOUNT_WEEK_CEILING: '0.9', CASA_ACCOUNT_RESERVE: '2', CASA_ACCOUNT_RESERVE_MIN: '10', CASA_ACCOUNT_5H_FLOOR: '50', CASA_ACCOUNT_FILL_BONUS: '2', CASA_ACCOUNT_FILL_MIN_PRESSURE: '0.5' }, (m) => logs.push(m));
-  assert.deepEqual({ ...p }, { fill: 'work', fiveHourCeiling: 0.8, weekCeiling: 0.9, reservePerSession: 0.02, reserveMs: 10 * 60_000, fillFloor: 0.5, fillBonus: 2, fillMinPressure: 0.5, wasteWindowMs: 24 * H, wasteMinUnused: 0.02, nearResetMs: 12 * H, weekCeilingNearReset: 0.995 });
+  assert.deepEqual({ ...p }, { fill: 'work', fiveHourCeiling: 0.8, workerFiveHourCeiling: 0.85, weekCeiling: 0.9, reservePerSession: 0.02, reserveMs: 10 * 60_000, fillFloor: 0.5, fillBonus: 2, fillMinPressure: 0.5, wasteWindowMs: 24 * H, wasteMinUnused: 0.02, nearResetMs: 12 * H, weekCeilingNearReset: 0.995 });
   assert.deepEqual(logs, []);
   const q = policyFromEnv({ CASA_ACCOUNT_5H_CEILING: 'lots', CASA_ACCOUNT_FILL: 'Bad Name', CASA_ACCOUNT_FILL_BONUS: '0.5' }, (m) => logs.push(m));
   assert.equal(q.fiveHourCeiling, FIVE_HOUR_CEILING);
@@ -333,4 +333,18 @@ test('book: each NEW session on an account reserves 1.5% of its 5-hour window fo
   assert.equal(b.evaluateNow('work').reserved, 0);
   assert.equal(b.pickNow().account, 'work', 'the reservation lapses');
   assert.equal(b.summary().routing.policy.rule, 'use-it-or-lose-it');
+});
+
+test('book: a NEW WORKER prefers 5-hour headroom (85 %); a phone session keeps 92 %; none under 85 % falls back (2026-12-10)', async () => {
+  const { b } = book();
+  // Work must be burned fast (resets in a day, 80 % unused) but its 5h window is at 88 %.
+  b.note('work', w(0.2, NOW / 1000 + 86_400, 0.88, NOW / 1000 + 3600));
+  b.note('personal', weekOnly(0.1, R7P));
+  assert.equal(b.pickNow().account, 'work', 'a phone session: 88 % is under the 92 % ceiling');
+  const c = await b.choose();
+  assert.equal(c.account, 'personal', 'a worker would meet work\'s 5h limit mid-task');
+  assert.match(c.reason, /work's 5h window is full \(88%.*ceiling 85%\)/);
+  // Personal nearly out too: the ordinary ceilings decide rather than refusing the worker.
+  b.note('personal', weekOnly(0.98, R7P));
+  assert.equal((await b.choose()).account, 'work');
 });

@@ -849,8 +849,19 @@ git in `src/worktree.mjs`).
   hygiene" below).
 - **Limits** (`teamLimits` in config): depth 2 below the top manager, 6 active
   workers per tree, 90 min and 4M usage units per worker (units: input 1,
-  cache write 1.25, cache read 0.1, output 5, a relative weight only). Over
-  budget means stopped, and the manager is told. A project entry may carry its
+  cache write 1.25, cache read 0.1, output 5, a relative weight only). A
+  budget is not a kill switch (2026-12-10: 22 workers were cut off mid-tool by
+  the usage budget and 18 by the time budget in ten days, each leaving
+  uncommitted work and no report; Devon saw it as "workers hit a message limit
+  and stop"). At 80 % of either budget (`BUDGET_WARN`) the worker gets a
+  `[casa] budget:` message (plan your finish, tell your manager if it will not
+  fit) and its manager an update, not woken. At 100 % the worker is told to
+  commit and call `report` now, its row shows `budget used up: finishing …;
+  stopped at HH:MM UTC`, and its manager is woken: it may raise the budget with
+  `message_worker {id, text, budget: {minutes?, units?}}` (new totals, never
+  lowered; the worker is told). Only past the grace (`BUDGET_GRACE_MS` 15 min
+  or `BUDGET_GRACE_UNITS` 15 % more units) is it stopped, and the manager is
+  told, as before. A worker that reports in time simply finishes. A project entry may carry its
   own `"teamLimits": {maxWorkers, maxDepth, budgetMinutes, budgetUnits}`
   (validated the same way; only the keys given override) for teams whose top
   manager is in that project: `{ "name": "Notivelo", "path": "…",
@@ -1216,7 +1227,16 @@ The routing rule for a new session:
 - **Pinned** (`worker_account {mode: "<account>"}` from casa's machine
   popover): every new session on that account, even over its ceilings
   (Devon chose it: a deliberate choice, not a default), refused (never
-  swapped) if a hard exclusion below applies.
+  swapped) if a hard exclusion below applies. The pin decides where sessions
+  START: a running session that meets the pinned account's limit fails over
+  by availability like any other (2026-12-10; before, it was parked until the
+  pinned account reset), said on its stream (`pinned to personal, which is at
+  its limit, so carried on by availability: …`).
+- **A new worker prefers 5-hour headroom**: `choose()` first applies a 5-hour
+  ceiling of 85 % (`CASA_ACCOUNT_WORKER_5H_CEILING`) instead of 92 %, since a
+  worker runs for an hour or more; with no account under it the ordinary
+  ceilings decide (never a refusal just for this). Phone sessions and managers
+  keep 92 %.
 
 An account is excluded, with the reason on the worker card and in the
 manager's `list_workers`, when its token file is missing (a PC may hold only

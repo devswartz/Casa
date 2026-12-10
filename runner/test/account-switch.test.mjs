@@ -118,6 +118,23 @@ test('a session that hits its limit carries on at once on the other account, wit
   h.r.live(SID)?.close();
 });
 
+test('a pin picks where sessions start, but a session at the pinned account\'s limit still carries on elsewhere (2026-12-10)', async () => {
+  let clock = T0;
+  const h = await makeRunner({ now: () => clock, usage: { personal: win(0.85, R_PERSONAL), work: win(0.30, R_WORK) }, limitOn: 'personal' });
+  h.r.book.setMode('personal');
+  await start(h);
+  assert.equal(h.sdk.calls.queries[0].options.env.CLAUDE_CODE_OAUTH_TOKEN, TOKENS.personal, 'the pin: personal, though work has more room');
+  await until(() => h.events('autoresume').length === 1, 4000, 'autoresume frame');
+  const ar = h.events('autoresume')[0];
+  assert.match(ar.why, /limit was hit on the personal account; continuing on work now/, 'not parked until personal resets');
+  clock += 2 * SWITCH_DELAY_MS;
+  assert.deepEqual(await h.r.resumer.tick(), [SID]);
+  await until(() => h.r.live(SID)?.status === 'idle', 4000, 'resumed turn');
+  assert.equal(h.tokenOf(), TOKENS.work);
+  assert.ok(h.events('note').some((e) => /Continuing on the work account \(was personal\): pinned to personal, which is at its limit/.test(e.text)));
+  h.r.live(SID)?.close();
+});
+
 test('a live idle process on a limited account is replaced when Devon writes, not pushed into', async () => {
   let clock = T0;
   const h = await makeRunner({ now: () => clock, usage: { personal: win(0.85, R_PERSONAL), work: win(0.30, R_WORK) }, limitOn: 'work' });

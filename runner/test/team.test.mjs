@@ -633,14 +633,54 @@ test('stop: the worktree goes, a branch with commits stays; Devon\'s Stop reache
   h.r.live(MGR)?.close();
 });
 
-test('a worker over its usage budget is stopped and its manager told', async () => {
+test('a worker over its usage budget is told to finish, gets a grace, then is stopped and its manager told', async () => {
   const h = setup();
   await h.startManager();
   const w = await h.call(MGR, 'start_worker', { task: 'burn', scope: { paths: ['b'] }, budget: { units: 10_000 } });
-  await until(() => h.team().get(w.data.sid).state === 'stopped', 4000, 'budget stop');
-  assert.match(h.team().get(w.data.sid).detail, /usage budget/);
-  await until(() => h.events(MGR, 'user').some((e) => e.by === 'team' && /usage budget/.test(e.text)), 4000, 'manager told');
+  const n = h.team().get(w.data.sid);
+  await until(() => n.budgetOver, 4000, 'grace');
+  assert.equal(n.state, 'working', 'not killed mid-step: it gets a grace to commit and report');
+  assert.equal(n.budgetOver.kind, 'units');
+  assert.match(n.detail, /^budget used up: finishing \(commit \+ report\); stopped at \d\d:\d\d UTC/, 'shown on its row');
+  assert.ok(h.events(w.data.sid, 'user').some((e) => e.by === 'casa' && /used your whole usage budget .*commit what you have.*call report/.test(e.text)), 'the worker is told');
+  await until(() => h.events(MGR, 'user').some((e) => e.by === 'team' && /used its whole usage budget.*message_worker it with a larger budget/.test(e.text)), 4000, 'manager told of the grace');
+  // The grace runs out: stopped, as before, and the manager hears it.
+  n.budgetOver.at -= 16 * 60_000;
+  h.team().checkBudget(n);
+  await until(() => n.state === 'stopped', 4000, 'budget stop');
+  assert.match(n.detail, /over its usage budget .*told to commit and report 16 min ago/);
+  await until(() => h.events(MGR, 'user').some((e) => e.by === 'team' && /was stopped: over its usage budget/.test(e.text)), 4000, 'manager told');
   h.r.live(MGR)?.close();
+});
+
+test('budget: a warning at 80 %, and the manager can raise it (out of the grace)', async () => {
+  const h = setup();
+  await h.startManager();
+  const w = await h.call(MGR, 'start_worker', { task: 'hang', scope: { paths: ['c'] }, budget: { units: 1_000_000, minutes: 60 } });
+  const n = h.team().get(w.data.sid);
+  n.usage.units = 850_000;
+  h.team().checkBudget(n);
+  assert.equal(n.budgetWarned, true);
+  assert.equal(n.budgetOver ?? null, null);
+  assert.ok(h.events(w.data.sid, 'user').some((e) => e.by === 'casa' && /used 85 % of your usage budget \(850K of 1000K usage units\)/.test(e.text)));
+  n.usage.units = 1_050_000;
+  h.team().checkBudget(n);
+  assert.ok(n.budgetOver, 'in its grace');
+  const r = await h.call(MGR, 'message_worker', { id: w.data.id, text: 'carry on', budget: { units: 3_000_000 } });
+  assert.equal(r.error, null);
+  assert.equal(n.budget.units, 3_000_000);
+  assert.equal(n.budgetOver, null, 'out of the grace');
+  assert.equal(n.budgetWarned, false);
+  assert.ok(h.events(w.data.sid, 'user').some((e) => e.by === 'manager' && /raised your budget to 60 minutes and 3000K usage units/.test(e.text)));
+  // Never lowered.
+  h.team().raiseBudget(n, { units: 10 });
+  assert.equal(n.budget.units, 3_000_000);
+  // The time budget too: 50 of 60 minutes is a warning.
+  n.usage.units = 0; n.started = Date.now() - 50 * 60_000;
+  h.team().checkBudget(n);
+  assert.equal(n.budgetWarned, true);
+  assert.ok(h.events(w.data.sid, 'user').some((e) => e.by === 'casa' && /of your time budget \(50 of 60 minutes\)/.test(e.text)));
+  for (const s of h.r.sessions.values()) s.close();
 });
 
 // A worker's pause is not its end (AudioBooks, 2026-12-02): it ends turns to

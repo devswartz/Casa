@@ -197,7 +197,15 @@ export const WASTE_MIN_UNUSED = 0.02;
 /** Within NEAR_RESET_CEILING_MS of its own weekly reset an account's week ceiling rises to WEEK_CEILING_NEAR_RESET: the last of it is used, not lost. */
 export const NEAR_RESET_CEILING_MS = 12 * 3_600_000;
 export const WEEK_CEILING_NEAR_RESET = 0.995;
+/**
+ * A NEW WORKER prefers an account whose 5-hour window is under this (2026-12-10): a worker
+ * runs for an hour or more, so one started at 91 % would meet the limit mid-task. Only a
+ * preference: with no account under it, the ordinary ceilings decide (a refused worker is a
+ * stop too). Phone sessions and managers keep FIVE_HOUR_CEILING.
+ */
+export const WORKER_FIVE_HOUR_CEILING = 0.85;
 export const DEFAULT_POLICY = Object.freeze({
+  workerFiveHourCeiling: WORKER_FIVE_HOUR_CEILING,
   fill: FILL_ACCOUNT, fiveHourCeiling: FIVE_HOUR_CEILING, weekCeiling: WEEK_CEILING,
   fillFloor: FILL_FLOOR, fillBonus: FILL_BONUS, fillMinPressure: FILL_MIN_PRESSURE,
   reservePerSession: RESERVE_PER_SESSION, reserveMs: RESERVE_MS,
@@ -209,6 +217,7 @@ export const DEFAULT_POLICY = Object.freeze({
  * The policy from the runner's environment, each value optional:
  *   CASA_ACCOUNT_FILL            the fill-first account (default work)
  *   CASA_ACCOUNT_5H_CEILING      0.92 or 92 (percent)
+ *   CASA_ACCOUNT_WORKER_5H_CEILING  a new worker's preferred 5h ceiling (0.85 or 85)
  *   CASA_ACCOUNT_WEEK_CEILING    0.97 or 97
  *   CASA_ACCOUNT_RESERVE         per session started, 0.015 or 1.5
  *   CASA_ACCOUNT_RESERVE_MIN     how long a start counts, minutes (5)
@@ -232,6 +241,7 @@ export function policyFromEnv(env = process.env, log = () => {}) {
     p[key] = v;
   };
   share('CASA_ACCOUNT_5H_CEILING', 'fiveHourCeiling');
+  share('CASA_ACCOUNT_WORKER_5H_CEILING', 'workerFiveHourCeiling');
   share('CASA_ACCOUNT_WEEK_CEILING', 'weekCeiling');
   share('CASA_ACCOUNT_RESERVE', 'reservePerSession', 0.5);
   share('CASA_ACCOUNT_5H_FLOOR', 'fillFloor');
@@ -843,14 +853,22 @@ export class AccountBook {
    * now (never waits on a probe): the same rule as choose(). Throws with the
    * reason when no account can take it.
    */
-  pickNow() {
+  pickNow({ failover = false } = {}) {
+    // A session already running that is at its limit (failover) is carried on
+    // by availability even under a pin (Devon, 2026-12-10: workers must not
+    // stop at a limit): the pin chooses where NEW sessions start, it does not
+    // park a running one until its account resets while another has room.
+    if (failover && this.names.length > 1 && this.mode !== AUTO) {
+      const r = decide(this.names.map((n) => this.evaluateNow(n)), { mode: AUTO, tz: this.o.tz, now: this.now(), lastUsed: Object.fromEntries(this.lastUsed), policy: this.policy });
+      return { account: r.account, reason: r.account === this.mode ? r.reason : `pinned to ${this.mode}, which is at its limit, so carried on by availability: ${r.reason ?? r.account}` };
+    }
     const evals = this.names.length > 1 && this.mode !== AUTO ? [this.evaluateNow(this.mode)] : this.names.map((n) => this.evaluateNow(n));
     return this.decided(evals);
   }
 
   /** decide() with this book's settings and hysteresis memory, which a pick updates. */
-  decided(evals) {
-    const r = decide(evals, { mode: this.names.length === 1 ? AUTO : this.mode, tz: this.o.tz, now: this.now(), lastUsed: Object.fromEntries(this.lastUsed), policy: this.policy });
+  decided(evals, policy = this.policy) {
+    const r = decide(evals, { mode: this.names.length === 1 ? AUTO : this.mode, tz: this.o.tz, now: this.now(), lastUsed: Object.fromEntries(this.lastUsed), policy });
     if (r.level) {
       const was = this.route.level;
       this.route = { primary: r.primary ?? this.route.primary, level: r.level };
@@ -880,6 +898,13 @@ export class AccountBook {
     if (this.names.length === 1) evals.push(await this.evaluate(this.names[0], { probe: false }));
     else if (this.mode !== AUTO) evals.push(await this.evaluate(this.mode));
     else for (const n of this.names) evals.push(await this.evaluate(n));
+    // A worker runs long: first only accounts with 5-hour headroom (WORKER_FIVE_HOUR_CEILING), else the ordinary ceilings.
+    const strict = Math.min(this.policy.fiveHourCeiling, this.policy.workerFiveHourCeiling ?? this.policy.fiveHourCeiling);
+    if (evals.length > 1 && this.mode === AUTO && strict < this.policy.fiveHourCeiling) {
+      try {
+        return this.decided(evals, { ...this.policy, fiveHourCeiling: strict });
+      } catch { /* none under the worker ceiling: the ordinary rule below */ }
+    }
     return this.decided(evals);
   }
 

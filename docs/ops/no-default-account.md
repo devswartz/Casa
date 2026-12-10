@@ -117,8 +117,34 @@ resets within that many hours with more than that unused),
 `CASA_ACCOUNT_RESERVE_MIN` (5), `CASA_ACCOUNT_FILL` (work). The runner's
 summary (`routing.policy`, `routing.accounts[].pressure`) carries the live values.
 
+## Workers that "hit a limit and stop" (2026-12-10)
+
+Devon: "I keep having workers hit a message limit and then stopping." The
+evidence (casa's `claude_events`, 2026-12-01 to 12-10): the last real
+subscription limit was hit on **2026-12-07** (two Work PC workers, personal's
+5-hour window; both failed over to work within a minute), and every limit hit
+since 12-03 was auto-resumed or failed over. What stopped workers was casa's
+own **per-worker budget**: **22** workers stopped "over its usage budget
+(4014K of 4000K units)" and **18** "over its time budget", killed mid-tool
+(turn `error_during_execution`, state stopped), mostly long Opus workers on the
+Work PC. Changes:
+
+- **Budget**: a warning at 80 %, a grace at 100 % (commit and report; 15 min
+  or 15 % more units), the manager can raise it (`message_worker` `budget`),
+  stopped only past the grace (runner README, team "Limits").
+- **Pin**: a running session at the pinned account's limit fails over by
+  availability instead of waiting for the reset; the pin still decides where
+  new sessions start.
+- **New workers** prefer accounts whose 5-hour window is under **85 %**
+  (`CASA_ACCOUNT_WORKER_5H_CEILING`), falling back to the 92 % rule.
+
+Not covered: per-model weekly limits (`seven_day_opus`) are recorded as the
+account's whole week (conservative; none seen in the data); the near-reset
+99.5 % ceiling still lets a worker start just before a week runs out, relying on
+failover (or the wait for the reset) when it does.
+
 Unchanged: the **pin** (`worker-account {"mode":"<account>"}`) overrides all of
-this; an account with **no token on a PC** is unavailable there; sessions stay
+this for new sessions (a running one at its limit still fails over, 2026-12-10); an account with **no token on a PC** is unavailable there; sessions stay
 **sticky** (a manager's own session and its resumes keep their account until it
 is at its limit; only new sessions are routed) and **fail over** at a limit;
 stale accounts are **probed first**. The cards still show each account's pace
@@ -155,7 +181,7 @@ Every new session in Auto (phone, manager, worker), `decide()` in
    ahead of its week`). Nothing at all: refused, with every reason.
 
 Unchanged: the **pin** (`worker-account {"mode":"<account>"}`) overrides all of
-this; sessions stay **sticky** and **fail over** when their account hits a
+this for new sessions (a running one at its limit still fails over, 2026-12-10); sessions stay **sticky** and **fail over** when their account hits a
 limit or errors; stale accounts (no reading for 30 min) are probed first. The
 steady account is the one named `work` (`STEADY_ACCOUNT`); a box without one
 routes to the account with the most spare for its week. The `balanced`

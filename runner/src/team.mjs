@@ -53,6 +53,20 @@ export const TEAM_DEFAULTS = Object.freeze({
 });
 
 /**
+ * A worker's budget is not a kill switch (Devon, 2026-12-10: "I keep having
+ * workers hit a message limit and then stopping"; 22 workers were cut off
+ * mid-tool by the usage budget and 18 by the time budget in ten days, each
+ * leaving uncommitted work and no report). At BUDGET_WARN of either budget
+ * the worker is told to plan its finish; at 100 % it is told to commit and
+ * report NOW and gets a grace (BUDGET_GRACE_UNITS more of its usage budget,
+ * BUDGET_GRACE_MS more time); only past the grace is it stopped. Its manager
+ * hears each step and can raise the budget (message_worker `budget`).
+ */
+export const BUDGET_WARN = 0.8;
+export const BUDGET_GRACE_UNITS = 0.15;
+export const BUDGET_GRACE_MS = 15 * 60_000;
+
+/**
  * What a top manager is told when it tries a tool while Devon is owed a reply
  * and the grace (GATE_GRACE_MS) has passed (the PreToolUse gate, Team.gate). Devon, 2026-12-02: a manager read his
  * message and went straight into start_worker and a 50-minute wait, then told
@@ -363,7 +377,7 @@ export function workerPrompt(n, o) {
       : `This project is not a git repository: you share ${n.cwd} with other workers, so stay strictly inside your scope.`,
     'Send progress or status with mcp__casa__update_manager (no answer comes). Ask your manager (AskUserQuestion or mcp__casa__ask_manager) only what you cannot continue without: it blocks you until answered.',
     'When finished or stuck, call mcp__casa__report once (status done|blocked|failed, summary, files changed, tests and results, anything your manager must know), then stop.',
-    `Budget: about ${n.budget.minutes} minutes and ${Math.round(n.budget.units / 1000)}K usage units; past either you are stopped.`,
+    `Budget: about ${n.budget.minutes} minutes and ${Math.round(n.budget.units / 1000)}K usage units. At ${Math.round(BUDGET_WARN * 100)} % of either you are told to plan your finish; at 100 % you must commit and call report within ${BUDGET_GRACE_MS / 60_000} minutes, or you are stopped. If the task needs more, tell your manager early (it can raise your budget).`,
     o.saveToLibrary ? 'To keep a file in Devon\'s Library (casa Lab -> Library), use mcp__casa__save_to_library; put the link it returns in your report.' : '',
     o.libraryOps ? 'mcp__casa__library_list / library_get / library_delete view and remove Library items (delete only what your task names).' : '',
     o.generateImage ? 'mcp__casa__generate_image makes an image (FLUX on the Home PC, engraving style by default) and saves it in the Library; comfy_run runs any ComfyUI workflow (inpainting, reference images).' : '',
@@ -708,9 +722,7 @@ export class Team {
         n.usage.units = Math.round(unitsOf(n.usage));
         if (!m.parent_tool_use_id) n.ctx = add.input + add.cache_read + add.cache_write;
         n.lastTs = this.now();
-        if (n.parent && n.budget?.units && n.usage.units > n.budget.units && ACTIVE.has(n.state)) {
-          queueMicrotask(() => this.stopNode(n, { why: `over its usage budget (${Math.round(n.usage.units / 1000)}K of ${Math.round(n.budget.units / 1000)}K units)`, by: 'budget' }));
-        }
+        if (n.parent && n.budget?.units && ACTIVE.has(n.state)) queueMicrotask(() => this.checkBudget(n));
       }
     }
     if (m?.type === 'result') queueMicrotask(() => this.turnEnded(n, m));
@@ -1164,14 +1176,104 @@ export class Team {
     return null;
   }
 
-  /** The rest of a worker's time budget, from its start (a new process has no timer for it). */
+  /** The next point of a worker's time budget (its warning, its end, the end of its grace), from its start; a new process has no timer for it. */
   armBudget(n) {
-    if (!n.budget?.minutes) return;
     clearTimeout(this.timers.get(n.sid));
-    const left = Math.max(0, (n.started ?? this.now()) + n.budget.minutes * 60_000 - this.now());
-    const t = setTimeout(() => { if (ACTIVE.has(n.state)) this.stopNode(n, { why: `over its time budget (${n.budget.minutes} min)`, by: 'budget' }); }, left);
+    if (!n.budget?.minutes || !n.parent) return;
+    const start = n.started ?? this.now();
+    const span = n.budget.minutes * 60_000;
+    const points = [start + span * BUDGET_WARN, start + span, n.budgetOver ? n.budgetOver.at + BUDGET_GRACE_MS : Infinity];
+    // A step already due (a restart past the warning, say) runs at once.
+    const missed = (!n.budgetWarned && this.now() >= points[0]) || (!n.budgetOver && this.now() >= points[1]);
+    const next = missed ? this.now() : points.find((t) => t > this.now());
+    if (next === undefined) return;
+    const t = setTimeout(() => { if (ACTIVE.has(n.state)) { this.checkBudget(n); this.armBudget(n); } }, Math.max(0, next - this.now()));
     t.unref?.();
     this.timers.set(n.sid, t);
+  }
+
+  /** How much of its budget a worker has used: { units, time } as shares (null without that budget). */
+  budgetUse(n) {
+    const b = n.budget ?? {};
+    return {
+      units: b.units ? (n.usage?.units ?? 0) / b.units : null,
+      time: b.minutes ? (this.now() - (n.started ?? this.now())) / (b.minutes * 60_000) : null,
+    };
+  }
+
+  /** "3410K of 4000K usage units" / "76 of 90 minutes". */
+  budgetWords(n, kind) {
+    return kind === 'units'
+      ? `${Math.round((n.usage?.units ?? 0) / 1000)}K of ${Math.round(n.budget.units / 1000)}K usage units`
+      : `${Math.round((this.now() - (n.started ?? this.now())) / 60_000)} of ${n.budget.minutes} minutes`;
+  }
+
+  /**
+   * Warn, give grace, or stop (BUDGET_WARN above). The worker hears it as a
+   * "[casa] budget" message at its next step; its manager as an update
+   * (not woken) and, at the stop, as before.
+   */
+  checkBudget(n) {
+    if (!n.parent || !n.budget || !ACTIVE.has(n.state) || n.budgetStopping) return;
+    const u = this.budgetUse(n);
+    const kinds = ['units', 'time'].filter((k) => u[k] != null).sort((a, b) => u[b] - u[a]);
+    if (!kinds.length) return;
+    const k = kinds[0];
+    if (n.budgetOver) {
+      const g = n.budgetOver;
+      const unitsOut = n.budget.units && (n.usage?.units ?? 0) > n.budget.units * (1 + BUDGET_GRACE_UNITS);
+      const timeOut = this.now() - g.at >= BUDGET_GRACE_MS;
+      if (!unitsOut && !timeOut) return;
+      const what = g.kind === 'units' ? 'usage' : 'time';
+      n.budgetStopping = true;
+      this.stopNode(n, { why: `over its ${what} budget (${this.budgetWords(n, g.kind)}); it was told to commit and report ${Math.round((this.now() - g.at) / 60_000)} min ago and had not finished`, by: 'budget' });
+      return;
+    }
+    const kindWord = k === 'units' ? 'usage' : 'time';
+    if (u[k] >= 1) {
+      n.budgetOver = { at: this.now(), kind: k };
+      n.budgetWarned = true;
+      const graceUnits = n.budget.units ? Math.round((n.budget.units * BUDGET_GRACE_UNITS) / 1000) : null;
+      this.budgetSay(n, `[casa] budget: you have used your whole ${kindWord} budget (${this.budgetWords(n, k)}). Finish NOW: do not start anything new; commit what you have on your branch, then call report (status done if the task is finished, else blocked with exactly what is left and where you got to). You are stopped in ${BUDGET_GRACE_MS / 60_000} minutes${graceUnits ? ` or after about ${graceUnits}K more units` : ''}, whichever comes first, unless your manager raises your budget.`);
+      this.tell(n, { kind: 'update', text: `update: used its whole ${kindWord} budget (${this.budgetWords(n, k)}); told to commit and report within ${BUDGET_GRACE_MS / 60_000} min, then it is stopped. To let it carry on, message_worker it with a larger budget.` });
+      // The Claude page shows it on the worker's row (team_state detail), with the time it is stopped at.
+      this.setState(n, n.state, `budget used up: finishing (commit + report); stopped at ${new Date(this.now() + BUDGET_GRACE_MS).toISOString().slice(11, 16)} UTC unless its manager raises it`);
+      this.armBudget(n);
+      return;
+    }
+    if (u[k] >= BUDGET_WARN && !n.budgetWarned) {
+      n.budgetWarned = true;
+      this.budgetSay(n, `[casa] budget: you have used ${Math.round(u[k] * 100)} % of your ${kindWord} budget (${this.budgetWords(n, k)}). Plan your finish: commit as you go, and keep enough to call report before it runs out. If the task cannot be finished within it, say so to your manager now with update_manager (it can raise your budget).`);
+      this.tell(n, { kind: 'update', text: `update: at ${Math.round(u[k] * 100)} % of its ${kindWord} budget (${this.budgetWords(n, k)}); told to plan its finish` }, false);
+      this.save();
+    }
+  }
+
+  /** A "[casa] budget" line into a worker's own conversation (its next step sees it). */
+  budgetSay(n, text) {
+    this.o.emit(n.sid, { k: 'user', text, by: 'casa' });
+    const s = this.o.live(n.sid);
+    if (s && !s.closed) s.push([{ type: 'text', text }]);
+  }
+
+  /**
+   * The manager raises a worker's budget (message_worker `budget`): new totals,
+   * never lower than now. A worker in its grace is out of it once under both.
+   */
+  raiseBudget(n, b) {
+    const cur = n.budget ?? {};
+    const minutes = Number.isFinite(b?.minutes) ? Math.min(24 * 60, Math.max(cur.minutes ?? 0, Math.round(b.minutes))) : cur.minutes;
+    const units = Number.isFinite(b?.units) ? Math.min(100_000_000, Math.max(cur.units ?? 0, Math.round(b.units))) : cur.units;
+    n.budget = { ...cur, minutes, units };
+    const u = this.budgetUse(n);
+    if ((u.units ?? 0) < 1 && (u.time ?? 0) < 1 && n.budgetOver) {
+      n.budgetOver = null;
+      if (/^budget used up/.test(n.detail ?? '')) n.detail = null;
+    }
+    if ((u.units ?? 0) < BUDGET_WARN && (u.time ?? 0) < BUDGET_WARN) n.budgetWarned = false;
+    this.armBudget(n);
+    this.save();
+    return n.budget;
   }
 
   // ------------------------------------------------------ notifications ---
@@ -1505,9 +1607,7 @@ export class Team {
       project: n.project, cwd, title, task: clipText(task, 8000), model, model_reason: n.modelReason,
       scope, branch, worktree, base, budget, account: n.account, account_reason: n.accountReason, ts: this.now(),
     });
-    const timer = setTimeout(() => { if (ACTIVE.has(n.state)) this.stopNode(n, { why: `over its time budget (${budget.minutes} min)`, by: 'budget' }); }, budget.minutes * 60_000);
-    timer.unref?.();
-    this.timers.set(sid, timer);
+    this.armBudget(n);
     try {
       this.o.launch(n, [{ type: 'text', text: task }], { resume: false, account: n.account });
     } catch (e) {
@@ -1867,10 +1967,15 @@ export class Team {
         }),
       ),
       sdk.tool('message_worker', 'Send a worker a message. If it is waiting on a question, this answers it; for a tool approval pass decision allow or deny. Otherwise the text is its next instruction (a finished worker resumes).',
-        { id: z.string(), text: z.string(), decision: z.enum(['allow', 'deny']).optional() },
-        wrap(async ({ id, text, decision }) => {
+        { id: z.string(), text: z.string(), decision: z.enum(['allow', 'deny']).optional(),
+          budget: z.object({ minutes: z.number().optional(), units: z.number().optional() }).optional().describe('Raise this worker\'s budget to these new totals (minutes from its start; usage units), e.g. after it says it is running out') },
+        wrap(async ({ id, text, decision, budget }) => {
           const t = pick(id);
           if (t.parent !== n.sid) throw new Error(`${t.sid.slice(0, 8)} belongs to sub-manager ${t.parent.slice(0, 8)}; message that manager instead`);
+          if (budget && !['stopped', 'merged', 'rotated'].includes(t.state)) {
+            const nb = this.raiseBudget(t, budget);
+            text = `${String(text ?? '')}\n\n[casa] budget: your manager raised your budget to ${nb.minutes} minutes and ${Math.round(nb.units / 1000)}K usage units.`;
+          }
           const answered = this.answerAsk(t, String(text ?? ''), decision);
           if (answered) return updates({ answered: answered.text.slice(0, 200) });
           if (['stopped', 'merged', 'rotated'].includes(t.state)) throw new Error(`${t.sid.slice(0, 8)} is ${t.state}; start a new worker instead`);

@@ -782,7 +782,8 @@ export class Runner {
     if (known && !this.book.atLimit(known)) return { account: known, reason: null };
     this.book.freshenStale();
     try {
-      const p = this.book.pickNow();
+      // `known` is here only when it is at its limit: carry it on wherever there is room (even under a pin).
+      const p = this.book.pickNow({ failover: !!known });
       if (known && this.book.atLimit(p.account)) return { account: known, reason: null };
       return p;
     } catch (e) {
