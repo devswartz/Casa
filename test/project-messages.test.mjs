@@ -5,7 +5,7 @@
  * runner and delivers into the target manager's chat exactly as an agent's
  * send: labelled "From <project> manager", no reply owed, no push. Offline
  * targets queue (and wake). Unknown or ambiguous names answer with the names.
- * A pair stops after XP_PAIR_MAX messages until Devon writes to either chat.
+ * A pair stops after XP_PAIR_MAX messages in a rolling XP_PAIR_WINDOW_MS (or until Devon writes).
  *
  * FAKE RUNNERS over a real WebSocket. Synthetic data only.
  */
@@ -15,7 +15,7 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { WebSocketServer, WebSocket } from 'ws';
-import { ClaudeHub, ClaudeStore, XP_PAIR_MAX, authenticateRunner, parseRunners, parseWake, secretHash } from '../dist/claude.js';
+import { ClaudeHub, ClaudeStore, XP_PAIR_MAX, XP_PAIR_WINDOW_MS, authenticateRunner, parseRunners, parseWake, secretHash } from '../dist/claude.js';
 
 const SECRETS = { ct105: 'c'.repeat(48), workpc: 'w'.repeat(48), homepc: 'h'.repeat(48) };
 const ENTRIES = Object.entries(SECRETS).map(([id, s]) => `${id}:${id === 'ct105' ? 'personal' : 'work'}:${secretHash(s)}`).join(',');
@@ -201,7 +201,7 @@ test(`LOOP GUARD: ${XP_PAIR_MAX} messages per pair (both ways) without Devon, th
   const before = work.sends().length;
   let r = await work.msg(pet.id, 'Drawing Automation', 'one more');
   assert.equal(r.ok, false);
-  assert.match(r.error, new RegExp(`^Refused: ${XP_PAIR_MAX} messages between Petersen app and Drawing Automation since Devon last wrote to either\\. Stop here and tell Devon`));
+  assert.match(r.error, new RegExp(`^Refused: ${XP_PAIR_MAX} messages between Petersen app and Drawing Automation in the last 15 minutes .*try again in ~\\d+ min; or tell Devon what you need`));
   r = await work.msg(draw.id, 'Petersen app', 'the other way too');
   assert.equal(r.ok, false);
   assert.equal(work.sends().length, before, 'nothing delivered while tripped');
@@ -211,6 +211,22 @@ test(`LOOP GUARD: ${XP_PAIR_MAX} messages per pair (both ways) without Devon, th
   r = await work.msg(pet.id, 'Drawing Automation', 'after Devon');
   assert.equal(r.ok, true, r.error);
   void notes;
+});
+
+test('LOOP GUARD: the window rolls: after XP_PAIR_WINDOW_MS the pair may send again without Devon', async () => {
+  const h = await setup();
+  const work = await runner(h, 'workpc');
+  const pet = await mgr(h, 'workpc', 'Petersen app');
+  await mgr(h, 'workpc', 'Drawing Automation');
+  const real = Date.now;
+  let t = real();
+  Date.now = () => t;
+  try {
+    for (let i = 0; i < XP_PAIR_MAX; i++) assert.equal((await work.msg(pet.id, 'Drawing Automation', `p${i}`)).ok, true);
+    assert.equal((await work.msg(pet.id, 'Drawing Automation', 'x')).ok, false);
+    t += XP_PAIR_WINDOW_MS + 1000;
+    assert.equal((await work.msg(pet.id, 'Drawing Automation', 'later')).ok, true);
+  } finally { Date.now = real; }
 });
 
 test('REPLAY: the same frame id twice (a lost ack) is delivered once and answered twice', async () => {

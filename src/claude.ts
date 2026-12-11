@@ -618,11 +618,14 @@ export type QueueOp = 'send' | 'start';
 export const QUEUE_TTL_MS = 30 * 60_000;
 /**
  * Project-to-project messages (a top manager's message_project) allowed
- * between one pair of projects, both directions together, before Devon writes
- * to either manager again. The count lives in memory: it is a runaway guard,
- * not a record (the audit log is the record).
+ * between one pair of projects, both directions together, per rolling
+ * XP_PAIR_WINDOW_MS (also cleared when Devon writes to either manager). A
+ * runaway guard only: a real ping-pong loop still hits it within minutes, but
+ * normal coordination never waits on Devon. In memory, not a record (the audit
+ * log is the record).
  */
-export const XP_PAIR_MAX = 6;
+export const XP_PAIR_MAX = 30;
+export const XP_PAIR_WINDOW_MS = 15 * 60_000;
 /** How often held messages are retried and expired (besides hello and the end of an update). */
 export const QUEUE_TICK_MS = 30_000;
 
@@ -1096,8 +1099,8 @@ export class ClaudeHub {
   readonly pushStats = { sent: 0, failed: 0, pruned: 0, last_error: null as string | null };
   /** Top managers Devon is owed a reply by (owedFrom); `armed` once the model can have read him. */
   private readonly owed = new Map<string, { at: number; armed: boolean }>();
-  /** Project pairs ("runner/project|runner/project") -> messages since Devon last wrote to either (XP_PAIR_MAX). */
-  private readonly xpPairs = new Map<string, number>();
+  /** Project pairs ("runner/project|runner/project") -> send timestamps within the rolling XP_PAIR_WINDOW_MS (XP_PAIR_MAX). */
+  private readonly xpPairs = new Map<string, number[]>();
   /** Recent project_msg frames by id (in flight or done), so a replayed frame is answered, not delivered twice. */
   private readonly xpDone = new Map<string, Promise<Record<string, unknown>>>();
   /** Top managers whose latest input is another project's message: that turn's "finished" pushes nothing. */
@@ -2629,7 +2632,7 @@ export class ClaudeHub {
     return this.online(runnerId) ? [...(this.runners.get(runnerId)!.hello!.features ?? [])] : [];
   }
 
-  /** Devon wrote to a manager: its project's message counts (XP_PAIR_MAX) start again. */
+  /** Devon wrote to a manager: its project's message history (XP_PAIR_MAX) is cleared. */
   private devonWrote(row: SessionRow): void {
     const me = `${row.runner}/${row.project}`;
     for (const k of this.xpPairs.keys()) if (k.split('|').includes(me)) this.xpPairs.delete(k);
@@ -2681,9 +2684,12 @@ export class ClaudeHub {
     }
     const to = hits[0]!;
     const pair = [`${from.runner}/${from.project}`, `${to.runner}/${to.project}`].sort().join('|');
-    const n = this.xpPairs.get(pair) ?? 0;
-    if (n >= XP_PAIR_MAX) {
-      const why = `Refused: ${n} messages between ${from.project} and ${to.project} since Devon last wrote to either. Stop here and tell Devon what you need; the count starts again when he writes to either manager.`;
+    const now = Date.now();
+    const recent = (this.xpPairs.get(pair) ?? []).filter((t) => now - t < XP_PAIR_WINDOW_MS);
+    this.xpPairs.set(pair, recent);
+    if (recent.length >= XP_PAIR_MAX) {
+      const mins = Math.max(1, Math.ceil((recent[0]! + XP_PAIR_WINDOW_MS - now) / 60_000));
+      const why = `Refused: ${recent.length} messages between ${from.project} and ${to.project} in the last ${XP_PAIR_WINDOW_MS / 60_000} minutes (runaway guard); try again in ~${mins} min; or tell Devon what you need. It also clears when Devon writes to either manager.`;
       audit('deny', why, to);
       throw new Error(why);
     }
@@ -2691,7 +2697,7 @@ export class ClaudeHub {
     const body = `[From the ${from.project} manager (${this.machineOf(from)}); answer with message_project({project: ${JSON.stringify(me)}}) if it needs one.]\n\n${text.slice(0, 20_000)}`;
     let res: { queued: boolean };
     try { res = await this.send(to, { text: body, by: `${from.project} manager`, from: 'agent', xp: true }); } catch (e) { audit('deny', (e as Error).message, to); throw e; }
-    this.xpPairs.set(pair, n + 1);
+    (this.xpPairs.get(pair) ?? recent).push(Date.now());
     audit('allow', res.queued ? 'queued' : 'delivered', to);
     const where_ = `${to.project} (${this.machineOf(to)})`;
     return res.queued
