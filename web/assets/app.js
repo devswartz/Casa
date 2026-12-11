@@ -1734,7 +1734,7 @@ const routeKey = (h) => (/^(docs|imessage)(\/|$)/i.test(h) ? h.replace(/^imessag
 // Lab → Library (docs/library.md): #library and #library/<id>[/<rev>]; ids are lower-case hex.
 const LIBRARY = lazyView(() => import('./library-view.js?v=64').then((m) => m.createLibrary({ host: () => $('view-library'), api, apiJson, go: (route) => { location.hash = route; } })), () => $('view-library'));
 // More → Messages (docs/imessage.md): #imessage[/<chat guid>|/new]. Chat guids keep their case (routeKey).
-const IMESSAGE = lazyView(() => import('./imessage-view.js?v=64').then((m) => m.createIMessage({ host: () => $('view-imessage'), notifier: IMNOTE, api, apiJson, go: (route) => { location.hash = route; } })), () => $('view-imessage'));
+const IMESSAGE = lazyView(() => import('./imessage-view.js?v=65').then((m) => m.createIMessage({ host: () => $('view-imessage'), notifier: IMNOTE, api, apiJson, go: (route) => { location.hash = route; } })), () => $('view-imessage'));
 const TV = lazyView(() => import('./tv-view.js?v=64').then((m) => m.createTv({ host: () => $('view-tv'), api, go: (route) => { location.hash = route; } })), () => $('view-tv'));
 const HISTORY = lazyView(() => import('./history-view.js?v=64').then((m) => m.createHistory({ host: () => $('view-history'), api, apiJson, go: (route) => { location.hash = route; } })), () => $('view-history'));
 

@@ -181,3 +181,22 @@ body[data-view="imessage"]{background:#090c12}
 #view-imessage .imto input,#view-imessage .imto input:focus{outline:none!important;border:0!important;box-shadow:none!important;background:none!important;border-radius:0}
 .imreadnote{margin:0 14px 6px;padding:6px 10px;border-radius:10px;background:rgba(255,190,60,.14);color:var(--ink);font-size:12.5px}
 .imsettings .imbtn{justify-self:start;padding:7px 12px}
+
+/* Staged attachments: a tray above the input; nothing is sent until Send/Enter. */
+.imtray{display:flex;flex-wrap:wrap;gap:8px}
+.imtray:not(:empty){padding:0 2px 8px}
+.imt{display:flex;align-items:center;gap:8px;max-width:280px;padding:5px 6px 5px 5px;border-radius:12px;background:rgba(255,255,255,.07);border:.75px solid var(--line);font-size:12.5px}
+.imt.error{border-color:rgba(255,95,87,.6)}
+.imt-th{width:44px;height:44px;border-radius:8px;object-fit:cover;flex:none}
+.imt-ic{display:grid;place-items:center;width:44px;height:44px;font-size:22px;flex:none}
+.imt-nm{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1}
+.imt-nm b{font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:150px}
+.imt-sub{color:var(--mute)}
+.imt-err{color:#ff8a82;white-space:normal;max-width:200px}
+.imt-bar{display:block;height:3px;border-radius:2px;background:rgba(255,255,255,.12);overflow:hidden}
+.imt-bar i{display:block;width:40%;height:100%;background:var(--accent);animation:imtbar 1s ease-in-out infinite alternate}
+@keyframes imtbar{from{margin-left:0}to{margin-left:60%}}
+.imt button{background:none;color:var(--mute);cursor:pointer;flex:none}
+.imt .imt-retry{color:var(--accent);font-weight:600;padding:2px 6px}
+.imt .imt-x{width:24px;height:24px;border-radius:50%;background:rgba(255,255,255,.1)}
+.imt .imt-x:disabled{opacity:.4;cursor:default}

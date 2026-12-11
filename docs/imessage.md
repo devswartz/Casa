@@ -113,8 +113,20 @@ Other knobs: `CASA_IMESSAGE_PUSH_TO` (default `devon`), `CASA_IMESSAGE_CACHE_MB`
   audio, files. Hover (desktop) or tap (phone) a bubble for its actions:
   tapback, reply, copy, edit (own, 15 min), undo send (own, 2 min).
 - **Compose**: Enter sends, Shift+Enter newline (phones: the send button),
-  ＋ or paste or drag-drop for attachments (≤ 100 MB), placeholder and send
-  colour say iMessage vs Text Message. Pin and mute in the thread header.
+  placeholder and send colour say iMessage vs Text Message.
+- **Attachments are staged, never sent on paste.** ＋ (pick), paste and
+  drag-drop (≤ 100 MB each, several at once) put files in a tray above the
+  input: thumbnails for images, name + size chips for other files, each with
+  ✕ (Esc removes the newest). Pasting an image with text on the clipboard
+  stages the image. Send (button or Enter) uploads the attachments in order,
+  then sends the typed text as a **separate text message right after**:
+  iMessage through BlueBubbles has no true captions. The send button is on
+  when there is text or at least one attachment. A file leaves the tray only
+  after its upload succeeds; on failure it stays with the reason and a Retry
+  (the caption stays in the box; the later files and the text wait). An
+  over-limit file is staged with a plain error and no Retry. Progress is a
+  moving "Sending…" bar (fetch has no upload progress). Staged files are per
+  chat and live only in the open page. Pin and mute in the thread header.
 - **New** (✎, `#imessage/new`): contact search, chips, raw number/email,
   "Will send as iMessage/SMS" from BlueBubbles' availability check.
 - **Shortcuts**: ⌘/Ctrl+K or `/` search, ⌘/Ctrl+N new, Alt+↑/↓ previous/next

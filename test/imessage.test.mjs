@@ -686,3 +686,110 @@ test('desktop notifier: rule, text, tag per chat, hide text, sound, click focuse
   const un = N.createNotifier({ storage: { getItem: () => null, setItem() {} }, N: undefined, doc, win });
   assert.equal(un.permission(), 'unsupported'); assert.equal(await un.enable(), 'unsupported'); assert.equal(un.onFrame(fr()).show, false);
 });
+
+/* ------------------------------------------------- staged attachments (helpers) */
+
+test('staging helpers: sizes, send-button rule, oversize files are staged with a plain error', () => {
+  assert.equal(V.fileSize(900), '900 B');
+  assert.equal(V.fileSize(2048), '2 KB');
+  assert.equal(V.fileSize(3.5 * 1024 * 1024), '3.5 MB');
+  assert.equal(V.fileSize(40 * 1024 * 1024), '40 MB');
+  assert.equal(V.canSend('', []), false);
+  assert.equal(V.canSend('   ', undefined), false);
+  assert.equal(V.canSend('hi', []), true);
+  assert.equal(V.canSend('', [{}]), true);
+  let n = 0;
+  const [a, b, c] = V.stageFiles([{ name: 'a.png', type: 'image/png', size: 10 }, { name: '', type: 'image/png', size: 5 }, { name: 'big.mov', type: 'video/quicktime', size: V.UPLOAD_MAX + 1 }], () => ++n);
+  assert.deepEqual([a.id, b.id, c.id], [1, 2, 3]);
+  assert.equal(a.state, 'ready');
+  assert.equal(b.name, 'Pasted image');
+  assert.equal(c.state, 'error'); assert.ok(c.fatal); assert.match(c.err, /Too big.*limit is 100 MB/);
+  const html = V.trayHtml([a, c, { ...b, state: 'error', err: 'Not sent: x', fatal: false }, { ...a, id: 9, state: 'sending' }], () => 'blob:t');
+  assert.match(html, /data-attrm="1"/);
+  assert.equal((html.match(/data-attretry/g) || []).length, 1, 'retry only on a retryable failure, not an oversize file');
+  assert.match(html, /<img class="imt-th" src="blob:t"/);
+  assert.match(html, /disabled/, 'cannot remove while it is sending');
+  assert.doesNotMatch(V.trayHtml([{ ...a, name: '<b>x</b>' }]), /<b>x<\/b>/, 'names are escaped');
+});
+
+/* ----------------------------------------- staged attachments (headless Chromium) */
+
+{
+  const { existsSync } = await import('node:fs');
+  const { createRequire } = await import('node:module');
+  let pw = null;
+  try { pw = createRequire('/home/agent/x32-simulator/package.json')('playwright'); } catch { /* none */ }
+  const HAVE = pw && existsSync(pw.chromium.executablePath());
+  test('real browser: paste/drop/pick stage in a tray; Enter sends attachments then the caption; failure keeps it with Retry', { skip: !HAVE && 'playwright/chromium not available' }, async () => {
+    const r = await rig();
+    const { readFileSync } = await import('node:fs');
+    const WEB = new URL('../web/', import.meta.url).pathname;
+    const web = Fastify();
+    web.get('/', async (_q, rep) => rep.type('text/html').send(`<!doctype html><meta charset=utf-8><link rel=stylesheet href=/w/assets/imessage.css><body style="margin:0;background:#0d1016;color:#e8ecf2;font:14px system-ui"><section id="view-imessage" class="view imui" style="height:860px"></section>
+      <script type=module>import { createIMessage } from '/w/assets/imessage-view.js';
+      const api = (p, o = {}) => fetch(p, typeof o.body === 'string' ? { ...o, headers: { 'content-type': 'application/json', ...o.headers } } : o); const apiJson = async (p, o) => { const r = await api(p, o); if (!r.ok) throw new Error(p + ' ' + r.status); return r.json(); };
+      window.IM = createIMessage({ host: () => document.getElementById('view-imessage'), api, apiJson, go: (x) => { location.hash = x; IM.show(x); } }); IM.show(location.hash.slice(1) || 'imessage'); window.ready = true;</script>`));
+    web.get('/w/*', async (q, rep) => { const f = join(WEB, q.params['*']); return rep.type(f.endsWith('.css') ? 'text/css' : 'text/javascript').send(readFileSync(f)); });
+    web.all('/api/*', async (q, rep) => { const x = await r.app.inject({ method: q.method, url: q.url, payload: q.body, headers: { 'content-type': q.headers['content-type'] || 'application/json' } }); return rep.code(x.statusCode).headers({ 'content-type': x.headers['content-type'] }).send(x.rawPayload); });
+    web.addContentTypeParser('*', { parseAs: 'buffer' }, (_q, b, d) => d(null, b));
+    await web.listen({ port: 0, host: '127.0.0.1' });
+    const url = `http://127.0.0.1:${web.server.address().port}/`;
+    const browser = await pw.chromium.launch();
+    try {
+      const page = await browser.newPage({ viewport: { width: 1400, height: 860 } });
+      await page.goto(`${url}#imessage/${encodeURIComponent('iMessage;-;+15550100001')}`);
+      await page.waitForSelector('[data-text]');
+      const sends = () => r.mock.state.calls.filter((c) => /^\/api\/v1\/message\/(text|attachment)$/.test(c.path)).map((c) => c.path.replace("/api/v1/", ""));
+      const before = sends().length;
+      const pasteImage = (name = 'shot.png', withText = false) => page.evaluate(async ({ b64, name, withText }) => {
+        const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+        const dt = new DataTransfer(); dt.items.add(new File([bytes], name, { type: 'image/png' })); if (withText) dt.setData('text/plain', 'some text');
+        document.querySelector('[data-text]').dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+      }, { b64: PNG.toString('base64'), name, withText });
+      await pasteImage('shot.png', true);
+      await pasteImage('two.png');
+      await page.waitForSelector('.imt');
+      assert.equal(await page.locator('.imt').count(), 2);
+      assert.equal(await page.locator('.imt-th').count(), 2);
+      assert.equal(await page.locator('[data-text]').inputValue(), '', 'clipboard text is not typed in when an image is pasted');
+      assert.equal(sends().length, before, 'staged, not sent');
+      assert.equal(await page.locator('[data-send]').isDisabled(), false, 'send is live with attachments only');
+      await page.screenshot({ path: '/tmp/imessage-staged.png' });
+      await page.locator('[data-attrm]').first().click();
+      assert.equal(await page.locator('.imt').count(), 1, 'x removes one');
+      await page.locator('[data-file]').setInputFiles({ name: 'notes.pdf', mimeType: 'application/pdf', buffer: Buffer.from('%PDF-1.4 test') });
+      assert.equal(await page.locator('.imt').count(), 2);
+      assert.match(await page.locator('.imt').last().innerText(), /notes\.pdf[\s\S]*13 B/, 'file chip: name and size');
+      await page.keyboard.press('Escape');
+      assert.equal(await page.locator('.imt').count(), 1, 'Esc removes the newest');
+      // failure: stays staged with the reason and Retry
+      r.mock.state.sendFail = { status: 500, message: 'Mac said no' };
+      await page.locator('[data-text]').fill('look at this');
+      await page.keyboard.press('Enter');
+      await page.waitForSelector('.imt.error');
+      assert.match(await page.locator('.imt-err').innerText(), /Not sent/);
+      assert.equal(await page.locator('.imt').count(), 1, 'kept on failure');
+      assert.equal(await page.locator('[data-text]').inputValue(), 'look at this', 'caption kept');
+      await page.screenshot({ path: '/tmp/imessage-staged-failed.png' });
+      r.mock.state.sendFail = null;
+      await page.locator('[data-attretry]').click();
+      await waitFor(async () => (await page.locator('.imt').count()) === 0, 4000, 'retry success clears the tray');
+      assert.equal(await page.locator('[data-text]').inputValue(), 'look at this', 'retry sends only that file; caption waits');
+      // Enter with attachment + caption: attachment then text
+      await pasteImage('three.png');
+      await page.waitForSelector('.imt');
+      const mark = sends().length;
+      await page.keyboard.press('Enter');
+      await waitFor(async () => sends().length >= mark + 2, 4000, 'attachment and caption sent');
+      assert.deepEqual(sends().slice(mark), ['message/attachment', 'message/text']);
+      assert.equal(await page.locator('.imt').count(), 0);
+      assert.equal(await page.locator('[data-text]').inputValue(), '');
+      await page.screenshot({ path: '/tmp/imessage-sent.png' });
+      // plain text paste still types normally and nothing is staged
+      await page.locator('[data-text]').focus();
+      await page.evaluate(() => { const dt = new DataTransfer(); dt.setData('text/plain', 'hello'); document.querySelector('[data-text]').dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true })); });
+      assert.equal(await page.locator('.imt').count(), 0);
+      assert.equal(await page.locator('[data-send]').isDisabled(), true, 'empty composer: send disabled');
+    } finally { await browser.close(); await web.close(); await r.done(); }
+  });
+}

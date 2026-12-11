@@ -14,7 +14,7 @@
  * failed load says why with Retry, never an empty list.
  *
  * Shortcuts (desktop): Enter send · Shift+Enter newline · Esc cancel reply /
- * leave search · ⌘/Ctrl+K or / search · ⌘/Ctrl+N new · Alt+↑/↓ previous/next chat.
+ * leave search (Esc also removes the newest staged attachment) · ⌘/Ctrl+K or / search · ⌘/Ctrl+N new · Alt+↑/↓ previous/next chat.
  */
 
 /* ------------------------------------------------------------ pure helpers */
@@ -29,6 +29,30 @@ export function parseRoute(route) {
   if (!rest) return { chat: null, compose: false };
   if (rest === 'new') return { chat: null, compose: true };
   try { return { chat: decodeURIComponent(rest), compose: false }; } catch { return { chat: null, compose: false }; }
+}
+export const UPLOAD_MAX = 100 * 1024 * 1024;
+export function fileSize(n) {
+  n = Number(n) || 0;
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${Math.round(n / 1024)} KB`;
+  return `${(n / 1024 / 1024).toFixed(n < 10 * 1024 * 1024 ? 1 : 0)} MB`;
+}
+// The send button is live when there is text or at least one attachment waiting.
+export const canSend = (text, staged) => !!String(text ?? '').trim() || (staged?.length ?? 0) > 0;
+// Pasted/dropped/picked files become tray entries; a file over the limit is staged
+// with its error shown (so Devon sees why) and is never uploaded.
+export function stageFiles(files, nextId) {
+  return [...files].map((f) => ({
+    id: nextId(), file: f, name: f.name || (String(f.type).startsWith('image/') ? 'Pasted image' : 'File'), size: f.size, mime: f.type || '',
+    state: f.size > UPLOAD_MAX ? 'error' : 'ready', err: f.size > UPLOAD_MAX ? `Too big: ${fileSize(f.size)}. The limit is ${fileSize(UPLOAD_MAX)}. Remove it and send something smaller.` : '', fatal: f.size > UPLOAD_MAX,
+  }));
+}
+export function trayHtml(items, thumb = (it) => '') {
+  return items.map((it) => {
+    const img = it.mime.startsWith('image/');
+    const sub = it.state === 'error' ? `<span class="imt-err">${esc(it.err)}</span>` : it.state === 'sending' ? '<span class="imt-sub">Sending…</span><span class="imt-bar"><i></i></span>' : `<span class="imt-sub">${esc(fileSize(it.size))}</span>`;
+    return `<div class="imt ${it.state}" data-att="${it.id}">${img ? `<img class="imt-th" src="${esc(thumb(it))}" alt="">` : '<span class="imt-ic">📄</span>'}<span class="imt-nm"><b>${esc(it.name)}</b>${sub}</span>${it.state === 'error' && !it.fatal ? `<button type="button" class="imt-retry" data-attretry="${it.id}">Retry</button>` : ''}<button type="button" class="imt-x" data-attrm="${it.id}" aria-label="Remove ${esc(it.name)}"${it.state === 'sending' ? ' disabled' : ''}>✕</button></div>`;
+  }).join('');
 }
 export const chatRoute = (guid) => `imessage/${encodeURIComponent(guid)}`;
 
@@ -239,6 +263,7 @@ export function createIMessage({ host, api, apiJson, go, notifier = null }) {
     msgs: new Map(), more: new Map(), loading: false, older: false, threadErr: null, reply: null, edit: null, q: '', results: null,
     settings: null, settingsOpen: false, readNote: new Set(), readTimers: new Map(), dn: null, ws: null, wsTries: 0, wsTimer: 0, focusTimer: 0, typingSent: 0, typingStop: 0,
     recips: [], hits: null, hitErr: null, rows: [], sel: 0, expand: -1, toq: '', availMap: {}, sending: false, pickFor: null,
+    staged: new Map(), attSeq: 0, uploading: false,
   };
   const root = () => host();
   const isWide = () => matchMedia('(min-width: 900px)').matches;
@@ -436,9 +461,10 @@ export function createIMessage({ host, api, apiJson, go, notifier = null }) {
       el.innerHTML = `<header class="imhead" data-head></header>
         <div data-readnote></div>
         <div class="imscroll" data-scroll><div class="imolder" data-olderbox></div><div class="immsgs" data-msgs></div><div data-typing></div></div>
-        <div class="imdrop" data-drop hidden>Drop to send</div>
+        <div class="imdrop" data-drop hidden>Drop to attach</div>
         <form class="imcompose" data-compose>
           <div class="imreplybox" data-replybox></div>
+          <div class="imtray" data-tray></div>
           <div class="imcrow">
             <label class="imattach" title="Attach"><input type="file" multiple data-file hidden>＋</label>
             <textarea rows="1" data-text placeholder="${c.service === 'SMS' ? 'Text Message' : 'iMessage'}" enterkeyhint="send"></textarea>
@@ -448,7 +474,7 @@ export function createIMessage({ host, api, apiJson, go, notifier = null }) {
       S.reply = null; S.edit = null;
       toBottom = true;
     }
-    paintHead(); paintReadNote();
+    paintHead(); paintReadNote(); paintTray();
     const box = el.querySelector('[data-msgs]');
     const sc = el.querySelector('[data-scroll]');
     const fromBottom = sc.scrollHeight - sc.scrollTop - sc.clientHeight;
@@ -510,7 +536,69 @@ export function createIMessage({ host, api, apiJson, go, notifier = null }) {
     const btn = root()?.querySelector('[data-send]');
     const s = S.status;
     const down = !s || ['not_configured', 'unreachable', 'auth_failed'].includes(s.state);
-    if (btn) btn.disabled = down || S.sending;
+    const ta = root()?.querySelector('[data-text]');
+    if (btn) btn.disabled = down || S.sending || S.uploading || !canSend(ta?.value, S.staged.get(S.open));
+  }
+  /* ---- staged attachments: pasted / dropped / picked files wait in a tray above the input */
+  const thumbs = new Map();
+  const thumbOf = (it) => { let u = thumbs.get(it.id); if (!u) { u = URL.createObjectURL(it.file); thumbs.set(it.id, u); } return u; };
+  const dropThumb = (id) => { const u = thumbs.get(id); if (u) { URL.revokeObjectURL(u); thumbs.delete(id); } };
+  function paintTray() {
+    const tray = root()?.querySelector('[data-tray]');
+    if (tray) tray.innerHTML = trayHtml(S.staged.get(S.open) || [], thumbOf);
+    paintComposerState();
+  }
+  function stage(files) {
+    const guid = S.open;
+    if (!guid || !files.length) return;
+    S.staged.set(guid, [...(S.staged.get(guid) || []), ...stageFiles(files, () => ++S.attSeq)]);
+    paintTray();
+    root()?.querySelector('[data-text]')?.focus();
+  }
+  function unstage(guid, id) {
+    const list = (S.staged.get(guid) || []).filter((x) => x.id !== id);
+    if (list.length) S.staged.set(guid, list); else S.staged.delete(guid);
+    dropThumb(id);
+    if (guid === S.open) paintTray();
+  }
+  // Uploads one tray entry. Success removes it; failure keeps it staged with the reason.
+  async function uploadOne(guid, it) {
+    it.state = 'sending'; it.err = ''; if (guid === S.open) paintTray();
+    try {
+      const r = await api(`/api/v1/imessage/chats/${encodeURIComponent(guid)}/attachment?name=${encodeURIComponent(it.name)}`, { method: 'POST', body: it.file, headers: { 'content-type': it.mime || 'application/octet-stream' } });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(r.status === 413 ? 'Too big for the Mac to take. Remove it and send something smaller.' : d.reason || `Upload failed (${r.status})`);
+      const list = S.msgs.get(guid) || [];
+      if (d.message?.guid && !list.some((m) => m.guid === d.message.guid)) { list.push(d.message); S.msgs.set(guid, list); }
+      const c = S.chats?.find((x) => x.guid === guid); if (c && d.message?.guid) { c.last = d.message; sortChats(); paintList(); }
+      unstage(guid, it.id);
+      if (guid === S.open) paintThread(true);
+      return true;
+    } catch (e) {
+      it.state = 'error'; it.err = `Not sent: ${e.message}`;
+      if (guid === S.open) paintTray();
+      return false;
+    }
+  }
+  async function retryOne(id) {
+    const guid = S.open, it = (S.staged.get(guid) || []).find((x) => x.id === id);
+    if (!it || S.uploading || it.fatal) return;
+    S.uploading = true; paintComposerState();
+    try { await uploadOne(guid, it); } finally { S.uploading = false; paintComposerState(); }
+  }
+  // Send: attachments first (in order), then the typed text as its own message right
+  // after (iMessage through BlueBubbles has no true captions). Stops at the first failure.
+  async function sendStaged(ta) {
+    const guid = S.open, items = (S.staged.get(guid) || []).slice();
+    if (S.uploading || S.sending) return;
+    S.uploading = true; paintComposerState();
+    try {
+      for (const it of items) { if (it.fatal) { it.state = 'error'; paintTray(); return; } if (!(await uploadOne(guid, it))) return; }
+    } finally { S.uploading = false; paintComposerState(); }
+    const text = ta.value;
+    if (!text.trim()) return;
+    ta.value = ''; grow(ta); paintComposerState();
+    if (!(await send(text)) && !ta.value && !S.edit) { ta.value = text; grow(ta); paintComposerState(); }
   }
 
   /* ---- new conversation */
@@ -648,22 +736,6 @@ export function createIMessage({ host, api, apiJson, go, notifier = null }) {
       return true;
     } catch (e) { toast(`Not sent: ${e.message}`, 9000); return false; } finally { S.sending = false; paintComposerState(); typingOff(); }
   }
-  async function sendFiles(files) {
-    const guid = S.open;
-    if (!guid) return;
-    for (const f of files) {
-      if (f.size > 100 * 1024 * 1024) { toast(`${f.name} is over 100 MB`); continue; }
-      toast(`Sending ${f.name}…`);
-      try {
-        const r = await api(`/api/v1/imessage/chats/${encodeURIComponent(guid)}/attachment?name=${encodeURIComponent(f.name)}`, { method: 'POST', body: f, headers: { 'content-type': f.type || 'application/octet-stream' } });
-        const d = await r.json().catch(() => ({}));
-        if (!r.ok) throw new Error(d.reason || `${r.status}`);
-        const list = S.msgs.get(guid) || [];
-        if (d.message?.guid && !list.some((m) => m.guid === d.message.guid)) list.push(d.message);
-        paintThread(true);
-      } catch (e) { toast(`${f.name} not sent: ${e.message}`); }
-    }
-  }
   function typingOn() {
     if (!S.open || !privateApi()) return;
     const now = Date.now();
@@ -699,6 +771,8 @@ export function createIMessage({ host, api, apiJson, go, notifier = null }) {
     el.addEventListener('click', async (ev) => {
       const t = ev.target;
       if (!t.closest('.impick') && !t.closest('[data-react]')) el.querySelector('.impick')?.remove();
+      const rm = t.closest('[data-attrm]'); if (rm) { unstage(S.open, Number(rm.dataset.attrm)); return; }
+      const rt = t.closest('[data-attretry]'); if (rt) { retryOne(Number(rt.dataset.attretry)); return; }
       const row = t.closest('[data-chat]');
       if (row) { S.q && S.results && (S.results = S.results); go(chatRoute(row.dataset.chat)); return; }
       if (t.closest('[data-new]')) { go('imessage/new'); return; }
@@ -739,7 +813,7 @@ export function createIMessage({ host, api, apiJson, go, notifier = null }) {
     });
     el.addEventListener('change', async (ev) => {
       const f = ev.target.closest('[data-file]');
-      if (f) { await sendFiles([...f.files]); f.value = ''; return; }
+      if (f) { stage([...f.files]); f.value = ''; return; }
       const dn = ev.target.closest('[data-dn]');
       if (dn && notifier) { notifier.set(dn.dataset.dn, dn.checked); if (dn.dataset.dn === 'enabled' && !dn.checked) S.dnMsg = ''; paintSettings(); return; }
       const s = ev.target.closest('[data-set]');
@@ -749,7 +823,7 @@ export function createIMessage({ host, api, apiJson, go, notifier = null }) {
       const q = ev.target.closest('[data-q]');
       if (q) { S.q = q.value; S.results = null; paintList(); searchSoon(); return; }
       const ta = ev.target.closest('[data-text],[data-newtext]');
-      if (ta) { grow(ta); if (ta.matches('[data-text]') && !S.edit) typingOn(); return; }
+      if (ta) { grow(ta); if (ta.matches('[data-text]')) { paintComposerState(); if (!S.edit) typingOn(); } return; }
       const to = ev.target.closest('[data-to]');
       if (to) { S.toq = to.value; loadHits(to.value); }
     });
@@ -765,6 +839,7 @@ export function createIMessage({ host, api, apiJson, go, notifier = null }) {
       if (ev.target.matches('[data-compose]')) {
         const ta = ev.target.querySelector('[data-text]');
         const text = ta.value;
+        if (!S.edit && S.staged.get(S.open)?.length) { await sendStaged(ta); return; }
         if (!text.trim()) return;
         ta.value = ''; grow(ta);
         if (!(await send(text)) && !ta.value && !S.edit) { ta.value = text; grow(ta); }
@@ -805,7 +880,7 @@ export function createIMessage({ host, api, apiJson, go, notifier = null }) {
     el.addEventListener('paste', (ev) => {
       if (!ev.target.closest('[data-text]')) return;
       const files = [...(ev.clipboardData?.files || [])];
-      if (files.length) { ev.preventDefault(); sendFiles(files); }
+      if (files.length) { ev.preventDefault(); stage(files); }  // an image wins over any text on the clipboard
     });
     let depth = 0;
     const dropEl = () => el.querySelector('[data-drop]');
@@ -815,7 +890,7 @@ export function createIMessage({ host, api, apiJson, go, notifier = null }) {
     el.addEventListener('drop', (ev) => {
       depth = 0; const d = dropEl(); if (d) d.hidden = true;
       if (!S.open || !ev.dataTransfer?.files?.length) return;
-      ev.preventDefault(); sendFiles([...ev.dataTransfer.files]);
+      ev.preventDefault(); stage([...ev.dataTransfer.files]);
     });
   }
   const grow = (ta) => { ta.style.height = 'auto'; ta.style.height = `${Math.min(ta.scrollHeight, 180)}px`; };
@@ -856,7 +931,9 @@ export function createIMessage({ host, api, apiJson, go, notifier = null }) {
       if (n) go(chatRoute(n.guid));
       return;
     }
-    if (ev.key === 'Escape' && (S.reply || S.edit)) { S.reply = null; S.edit = null; paintReply(); }
+    if (ev.key === 'Escape' && (S.reply || S.edit)) { S.reply = null; S.edit = null; paintReply(); return; }
+    const st = S.staged.get(S.open);
+    if (ev.key === 'Escape' && st?.length && ev.target.closest?.('[data-compose]') && !S.uploading) { const last = st[st.length - 1]; if (last.state !== 'sending') unstage(S.open, last.id); }
   }
   const onVis = () => { focus(); if (document.visibilityState === 'visible' && S.shown) { if (!S.ws) connect(); if (S.open) markRead(); } };
 
