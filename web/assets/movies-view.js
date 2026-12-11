@@ -12,9 +12,9 @@
  *   - Track pickers start on "Default" and a body only names a track when the
  *     person actually chose one, so the file's own defaults stand.
  */
-import { esc } from './parts.js?v=66';
-import { svg } from './icons.js?v=66';
-import { sampleNoteHtml } from './media-view.js?v=66';
+import { esc } from './parts.js?v=67';
+import { svg } from './icons.js?v=67';
+import { sampleNoteHtml } from './media-view.js?v=67';
 
 /**
  * What goes inside an .mv-art box: a placeholder (glyph + title) underneath and
@@ -251,11 +251,20 @@ export function gridHtml(items, empty = 'Nothing here.') {
   return items.length ? `<div class="mv-grid">${items.map((i) => posterCard(i)).join('')}</div>` : emptyHtml(empty);
 }
 
-export function libraryHeadHtml(name, sort, unplayed) {
+/** Case-insensitive substring filter on the title (what the library search box does). */
+export const filterByTitle = (items, text) => {
+  const t = String(text || '').trim().toLowerCase();
+  return t ? items.filter((i) => String(i.name || '').toLowerCase().includes(t)) : items;
+};
+
+export function libraryHeadHtml(name, sort, unplayed, text = '') {
   return `<div class="mv-bar2"><h2>${esc(name)}</h2>
     <label class="mv-sort"><select data-sort="1" aria-label="Sort">${SORTS.map(([k, l]) =>
       `<option value="${k}"${k === sort ? ' selected' : ''}>${l}</option>`).join('')}</select></label>
-    <button type="button" class="mv-toggle${unplayed ? ' on' : ''}" data-unplayed="1">Unwatched</button></div>`;
+    <button type="button" class="mv-toggle${unplayed ? ' on' : ''}" data-unplayed="1">Unwatched</button></div>
+    <div class="mv-search mv-lsearch"><span>${svg('search')}</span>
+      <input type="search" data-lfilter="1" value="${esc(text)}" autocomplete="off" autocapitalize="off" enterkeyhint="search"
+        placeholder="Filter by title" aria-label="Filter by title"></div>`;
 }
 
 export const moreHtml = (shown, total) => (shown < total

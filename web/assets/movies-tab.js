@@ -15,12 +15,12 @@
  */
 import {
   backBar, discoverCard, emptyHtml, episodeRow, errorHtml, gridHtml, itemHtml, kindChips,
-  libraryHeadHtml, libraryHomeHtml, loadingHtml, moreHtml, normError, requestBody, requestsHtml,
+  filterByTitle, libraryHeadHtml, libraryHomeHtml, loadingHtml, moreHtml, normError, requestBody, requestsHtml,
   nextEpisodeHtml, resumable, seasonsHtml, titleHtml, topBar, tvInlineHtml, tvMiniHtml, tvPlayBody, tvSheetHtml,
-} from './movies-view.js?v=66';
-import { openPlayer } from './movies-player.js?v=66';
-import { wireArt } from './media-view.js?v=66';
-import { wirePhotos } from './photo-viewer.js?v=66';
+} from './movies-view.js?v=67';
+import { openPlayer } from './movies-player.js?v=67';
+import { wireArt } from './media-view.js?v=67';
+import { wirePhotos } from './photo-viewer.js?v=67';
 
 const PAGE = 60;
 const P = '/api/v1/movies';
@@ -30,8 +30,9 @@ export function createMoviesTab({ $, api }) {
   let nav = 0;                       // bumps on every screen change; stale async results drop out
   let route = 'movies';
   let player = null;
+  let shown = false;                 // the mini bar belongs to the Media tab only (set by app.js)
   const M = {
-    lib: { id: null, name: '', sort: 'name', unplayed: false, items: [], total: 0 },
+    lib: { id: null, name: '', sort: 'added', unplayed: false, text: '', items: [], total: 0 },
     disc: { kind: 'trending', page: 1, pages: 1, items: [] },
     item: null, sel: {}, season: null, eps: [], next: null, tv: false,
     title: null, pick: 'all', busy: false, msg: null, poll: 0,
@@ -62,18 +63,41 @@ export function createMoviesTab({ $, api }) {
     } catch (e) { paint(at, topBar('library') + errorHtml(e)); }
   }
 
+  // The grid under the filter box: the typed title narrows what is loaded; "Show more" only when not filtering.
+  const libBody = () => {
+    const L = M.lib, f = filterByTitle(L.items, L.text);
+    return gridHtml(f, L.text.trim() ? `Nothing in this library matches “${L.text.trim()}”.` : 'Nothing in this library.')
+      + (!L.text.trim() && (L.items.length || L.total) ? moreHtml(L.items.length, L.total) : '');
+  };
+  /** Live filter: a filter needs the whole list, so the rest is fetched (200 at a time) the first time text is typed. */
+  async function libFilter(text) {
+    const L = M.lib, at = nav, id = L.id;
+    L.text = text;
+    const grid = () => { const g = el()?.querySelector('#mv-lgrid'); if (g && at === nav) g.innerHTML = libBody(); };
+    grid();
+    if (!text.trim()) return;
+    try {
+      while (L.id === id && at === nav && L.items.length < L.total && L.text.trim()) {
+        const d = await call(`${P}/libraries/${encodeURIComponent(id)}/items?${q({ start: L.items.length, limit: 200, sort: L.sort, played: L.unplayed ? 'false' : '' })}`);
+        if (!d.items.length) break;
+        L.items = [...L.items, ...d.items]; L.total = d.total;
+        grid();
+      }
+    } catch (e) { if (at === nav && el()) paint(at, backBar('Library') + errorHtml(e)); }
+  }
+
   async function library(at, id) {
     const L = M.lib;
-    if (L.id !== id) Object.assign(L, { id, name: '', sort: 'name', unplayed: false, items: [], total: 0 });
-    const draw = (extra = '') => paint(at, backBar('Library') + libraryHeadHtml(L.name || 'Library', L.sort, L.unplayed)
-      + gridHtml(L.items, 'Nothing in this library.') + (L.items.length || L.total ? moreHtml(L.items.length, L.total) : '') + extra);
+    if (L.id !== id) Object.assign(L, { id, name: '', sort: 'added', unplayed: false, text: '', items: [], total: 0 });
+    const draw = (extra = '') => paint(at, backBar('Library') + libraryHeadHtml(L.name || 'Library', L.sort, L.unplayed, L.text)
+      + `<div id="mv-lgrid">${libBody()}</div>` + extra);
     draw(L.items.length ? '' : loadingHtml());
     try {
       if (!L.name) {
         const libs = await call(`${P}/libraries`);
         L.name = libs.libraries.find((l) => l.id === id)?.name || 'Library';
       }
-      const d = await call(`${P}/libraries/${encodeURIComponent(id)}/items?${q({ start: L.items.length, limit: PAGE, sort: L.sort, played: L.unplayed ? 'false' : '' })}`);
+      const d = await call(`${P}/libraries/${encodeURIComponent(id)}/items?${q({ start: L.items.length, limit: L.text.trim() ? 200 : PAGE, sort: L.sort, played: L.unplayed ? 'false' : '' })}`);
       L.items = [...L.items, ...d.items]; L.total = d.total;
       draw();
     } catch (e) { paint(at, backBar('Library') + errorHtml(e)); }
@@ -248,7 +272,7 @@ export function createMoviesTab({ $, api }) {
   /** The mini bar: body-level, so it survives tab changes. Hidden while the web player is open. */
   function drawMini() {
     let b = document.getElementById('mvtvb');
-    const html = tvActive() && !player && !TV.open ? tvMiniHtml(TV.status) : '';
+    const html = shown && tvActive() && !player && !TV.open ? tvMiniHtml(TV.status) : '';
     if (!html) { b?.remove(); document.body.classList.remove('mvtvb-on'); return; }
     if (!b) {
       b = document.createElement('div');
@@ -457,6 +481,7 @@ export function createMoviesTab({ $, api }) {
       if (pl && M.title) return playLibraryItem(pl.dataset.playlib, M.title.title);
       if (t.closest('[data-request]')) return request(nav);
     };
+    v.oninput = (ev) => { if (ev.target.matches('[data-lfilter]')) void libFilter(ev.target.value); };
     v.onchange = (ev) => {
       const t = ev.target;
       if (t.matches('[data-sort]')) { M.lib.sort = t.value; M.lib.items = []; M.lib.total = 0; return library(nav, M.lib.id); }
@@ -496,5 +521,7 @@ export function createMoviesTab({ $, api }) {
     /** Close the player if it is open (the back gesture, a tab change). */
     closePlayer() { player?.close(); },
     playing: () => Boolean(player),
+    /** The TV mini bar shows only on Media screens; polling carries on while hidden. */
+    setVisible(v) { shown = Boolean(v); drawMini(); },
   };
 }

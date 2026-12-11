@@ -254,3 +254,4 @@ body[data-view="movies"]{background:radial-gradient(118% 40% at 50% -6%,hsl(215 
 .mvtvb-b svg{width:24px;height:24px}
 body.md-on .mvtvb{bottom:calc(70px + env(safe-area-inset-bottom))}
 body.mvtvb-on #view-movies{padding-bottom:calc(150px + env(safe-area-inset-bottom))}
+.mv-lsearch{margin:0 0 12px}

@@ -274,3 +274,24 @@ test('Up next: resume or play the person\'s episode, on the phone or the TV', ()
   assert.match(part, /Continue[\s\S]*Resume 12:34/);
   assert.doesNotMatch(part, /data-tv=/);
 });
+
+// ---------------------------------------------- library filter + default sort ---
+import { filterByTitle, libraryHeadHtml } from '../web/assets/movies-view.js';
+test('library: title filter is case-insensitive substring; head has the box and Recently added selected', () => {
+  const items = [{ name: 'The Holiday' }, { name: 'Arrival' }, { name: 'Holiday Inn' }];
+  assert.deepEqual(filterByTitle(items, '  HOLI ').map((i) => i.name), ['The Holiday', 'Holiday Inn']);
+  assert.equal(filterByTitle(items, '').length, 3);
+  assert.equal(filterByTitle(items, 'zzz').length, 0);
+  const h = libraryHeadHtml('Movies', 'added', false, 'ho"');
+  assert.match(h, /<option value="added" selected>Recently added/);
+  assert.match(h, /data-lfilter="1"[^>]*value="ho&quot;"/);
+});
+
+test('movies tab: library defaults to Recently added; mini bar only on Media', async () => {
+  const { readFileSync } = await import('node:fs');
+  const tab = readFileSync(new URL('../web/assets/movies-tab.js', import.meta.url), 'utf8');
+  assert.doesNotMatch(tab, /sort: 'name'/);
+  assert.match(tab, /shown && tvActive\(\) && !player && !TV\.open/);
+  const app = readFileSync(new URL('../web/assets/app.js', import.meta.url), 'utf8');
+  assert.match(app, /MOVIES\.setVisible\(Boolean\(sec\)\)/);
+});

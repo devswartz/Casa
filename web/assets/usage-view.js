@@ -13,7 +13,7 @@
  *     checked against the page surface); every other bar is one hue, and
  *     identity is always also a label.
  */
-import { esc } from './parts.js?v=66';
+import { esc } from './parts.js?v=67';
 
 export const pct = (x, d = 0) => (x == null || !Number.isFinite(x) ? '—' : `${(100 * x).toFixed(d)}%`);
 export const ktok = (n) => (n == null ? '—' : n >= 1e6 ? `${(n / 1e6).toFixed(2)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}K` : String(Math.round(n)));
