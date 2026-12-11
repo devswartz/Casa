@@ -7,6 +7,7 @@
  */
 import { readFileSync } from 'node:fs';
 import { isAbsolute, normalize, relative } from 'node:path';
+import { stripJsonc } from './jsonc.mjs';
 import { MODES } from './session.mjs';
 import { ACCOUNT_NAME } from './accounts.mjs';
 
@@ -15,7 +16,7 @@ export function stripComments(text) {
 }
 
 export function parseConfig(text) {
-  const c = JSON.parse(stripComments(text));
+  const c = JSON.parse(stripJsonc(text));
   const need = (k) => { if (!c[k]) throw new Error(`runner config: "${k}" is required`); return c[k]; };
   need('runner'); need('machine'); need('casa'); need('secretFile');
   const deprecated = [];

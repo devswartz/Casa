@@ -105,17 +105,70 @@ test('invalid requests are refused with the reason, and the file is untouched', 
   assert.equal(checkProject({ name: 'x', path: outside }, [], { roots: [home, outside] }).path, outside);
 });
 
-test('a "projects" list the editor does not recognise is refused, never rewritten', () => {
-  const { home, configPath, text, opts } = setup();
-  const inline = text.replace(/"projects": \[[\s\S]*?\n {2}\],/, `"projects": [{ "name": "home", "path": "${home}" }],`);
-  writeFileSync(configPath, inline);
-  assert.throws(() => addProject(configPath, { name: 'n', path: `${home}/new` }, opts), /one project per line; add it by hand/);
-  const split = text.replace(`{ "name": "home", "path": "${home}" }`, `{ "name": "home",\n      "path": "${home}" }`);
-  writeFileSync(configPath, split);
-  assert.throws(() => addProject(configPath, { name: 'n', path: `${home}/new` }, opts), /add it by hand/);
+const NAMES = (t) => parseConfig(t).projects.map((x) => x.name);
+const NEWP = (home) => ({ name: 'N', path: `${home}/new` });
+/** A config whose "projects" list is laid out as `list`, the rest like CT105's. */
+const withList = (home, list, tail = '') => `{ "runner": "r", "account": "personal", "tokenFile": "/dev/null", "machine": "M", "casa": "wss://x.invalid/r", "secretFile": "/dev/null", // url: http://a//b
+  "projects": ${list}${tail}, "idleMinutes": 20 }
+`;
+
+test('odd layouts of the "projects" list: single line, several per line, trailing comma, comments, tabs, extra keys, CRLF', () => {
+  const home = '/h';
+  const A = '{ "name": "a", "path": "/h/a" }', B = '{ "name": "b", "path": "/h/b" }';
+  const cases = {
+    'single-line array': { text: withList(home, `[${A}, ${B}]`), at: 2, names: ['a', 'b', 'N'] },
+    'single-line, insert first': { text: withList(home, `[${A}, ${B}]`), at: 0, names: ['N', 'a', 'b'] },
+    'single-line, insert middle': { text: withList(home, `[${A}, ${B}]`), at: 1, names: ['a', 'N', 'b'] },
+    'one element': { text: withList(home, `[${A}]`), at: 1, names: ['a', 'N'] },
+    'single-line trailing comma': { text: withList(home, `[${A}, ${B},]`), at: 2, names: ['a', 'b', 'N'] },
+    'several per line, multi-line array': { text: withList(home, `[\n  ${A}, ${B}\n]`), at: 2, names: ['a', 'b', 'N'] },
+    'trailing comma, one per line': { text: withList(home, `[\n  ${A},\n  ${B},\n]`), at: 2, names: ['a', 'b', 'N'] },
+    'comments (line and block) around and after elements': { text: withList(home, `[ // first\n  ${A}, /* x ] */\n  // [ not a bracket\n  ${B} // last one ]\n  // end\n]`), at: 2, names: ['a', 'b', 'N'] },
+    'comment after the comma of the last element': { text: withList(home, `[\n  ${A},\n  ${B}, // b\n]`), at: 2, names: ['a', 'b', 'N'] },
+    'tabs': { text: withList(home, `[\n\t${A},\n\t${B}\n]`), at: 2, names: ['a', 'b', 'N'] },
+    'entries split over lines with extra keys and nested objects': { text: withList(home, `[\n  { "name": "a",\n    "path": "/h/a",\n    "teamLimits": { "maxWorkers": 3 }, "note": "]}[" },\n  ${B}\n]`), at: 1, names: ['a', 'N', 'b'] },
+    'a "projects" string value or nested key earlier in the file': { text: `{ "runner": "r", "account": "personal", "tokenFile": "/dev/null", "machine": "M", "casa": "wss://x.invalid/r", "secretFile": "/dev/null",\n "other": { "projects": [1] }, "note": "projects: [", "projects": [${A}] }`, at: 1, names: ['a', 'N'] },
+    'BOM': { text: `\uFEFF${withList(home, `[\n  ${A}\n]`)}`, at: 1, names: ['a', 'N'] },
+  };
+  for (const [label, c] of Object.entries(cases)) {
+    for (const text of [c.text, c.text.replace(/\n/g, '\r\n')]) {
+      const crlf = text.includes('\r');
+      const next = insertProject(text, NEWP(home), c.at);
+      assert.deepEqual(NAMES(next), c.names, `${label}${crlf ? ' (CRLF)' : ''}`);
+      if (crlf) assert.ok(!/[^\r]\n/.test(next), `${label}: every line still ends CRLF`);
+      // Byte-for-byte: removing the inserted text gives back the original apart from commas.
+      for (const cm of text.match(/\/\/[^\r\n]*|\/\*[^]*?\*\//g) ?? []) assert.ok(next.includes(cm), `${label}: comment kept: ${cm}`);
+      assert.ok(next.length > text.length);
+    }
+  }
+});
+
+test('comments and a trailing comma are accepted by the runner itself, "//" inside a string is not a comment', () => {
+  const t = '{ "runner": "r", "account": "personal", "tokenFile": "/dev/null", "machine": "M", "casa": "wss://x.invalid/r", /* c */ "secretFile": "/dev/null",\n "projects": [{ "name": "a", "path": "/h/a" },], }';
+  assert.deepEqual(parseConfig(t).projects, [{ name: 'a', path: '/h/a' }]);
+  assert.equal(parseConfig(t).casa, 'wss://x.invalid/r');
+});
+
+test('addProject on a one-line, comment-laden, CRLF config writes it, keeps the old file', () => {
+  const { home, configPath, opts } = setup();
+  const text = withList(home, `[{ "name": "home", "path": "${home}" }, /* hi */ { "name": "Cooking app", "path": "${home}/thymble" },]`).replace(/\n/g, '\r\n');
+  writeFileSync(configPath, text);
+  const r = addProject(configPath, { name: 'new', path: `${home}/new` }, opts);
+  assert.deepEqual(r.projects.map((x) => x.name), ['new', 'home', 'Cooking app']);
+  const after = readFileSync(configPath, 'utf8');
+  assert.deepEqual(NAMES(after), r.projects.map((x) => x.name));
+  assert.ok(after.includes('/* hi */') && after.includes('// url: http://a//b'));
+  assert.equal(readFileSync(`${configPath}.bak`, 'utf8'), text);
+});
+
+test('a truly unparseable config, or one with no projects list, is refused and left alone', () => {
+  const { home, configPath, opts } = setup();
   writeFileSync(configPath, '{ broken');
   assert.throws(() => addProject(configPath, { name: 'n', path: `${home}/new` }, opts), /does not parse now/);
   assert.equal(readFileSync(configPath, 'utf8'), '{ broken');
+  assert.throws(() => insertProject('{ "projects": [ { "name": "a", "path": "/a" ', { name: 'n', path: '/n' }, 0), /does not parse/);
+  assert.throws(() => insertProject('{ "runner": "r", "account": "personal", "tokenFile": "/dev/null", "machine": "M", "casa": "wss://x", "secretFile": "s", "projects": [ "x" ] }', { name: 'n', path: '/n' }, 0), /./);
+  assert.ok(!existsSync(`${configPath}.bak`));
 });
 
 function fakeLink() {

@@ -4,8 +4,8 @@
  *
  * The runner checks the request, writes it into its own config file and only
  * then changes the list it advertises. The file is JSONC with Devon's
- * comments in it, so it is never re-serialised: one line is inserted into the
- * "projects" array, the whole file is parsed again and must give exactly the
+ * comments in it, so it is never re-serialised: one project is inserted into the
+ * "projects" array (found with a JSONC-aware tokenizer, any layout), the whole file is parsed again and must give exactly the
  * expected list (else nothing is written and the reason is returned), the old
  * file is kept as `<config>.bak`, and the new one replaces it atomically.
  *
@@ -17,6 +17,7 @@
 import { copyFileSync, readFileSync, renameSync, statSync, writeFileSync, openSync, fsyncSync, closeSync, realpathSync } from 'node:fs';
 import { isAbsolute, normalize } from 'node:path';
 import { parseConfig, withinProjects } from './config.mjs';
+import { findArray } from './jsonc.mjs';
 
 export const PROJECT_NAME_MAX = 60;
 
@@ -65,45 +66,55 @@ export function placeProject(projects, p) {
 }
 
 /**
- * The config text with one project line inserted, comments and layout intact.
- * Throws (writing nothing) unless the result parses to exactly `want`.
+ * The config text with one project inserted into the "projects" array, every
+ * other byte (comments, CRLF, tabs, odd layouts) untouched. The array is found
+ * with a string/comment-aware tokenizer (src/jsonc.mjs), so a one-line array,
+ * several projects per line, a trailing comma or extra keys in an entry all
+ * work. Throws (writing nothing) unless the result parses to exactly the old
+ * config plus `p` at index `at`.
  */
 export function insertProject(text, p, at) {
+  let before;
+  try { before = parseConfig(text); } catch (e) { throw new Error(`the config file does not parse (${e?.message ?? e}); fix it by hand first`); }
+  let arr;
+  try { arr = findArray(text, 'projects'); } catch (e) { throw new Error(`cannot find the "projects" list in the config file (${e?.message ?? e}); add the project by hand`); }
+  const els = arr.elements;
+  if (els.length !== before.projects.length) throw new Error('the "projects" list is not what the editor expected; add the project by hand');
+  if (at < 0 || at > els.length) throw new Error('internal: bad insert position');
   const eol = text.includes('\r\n') ? '\r\n' : '\n';
-  const lines = text.split(/\r?\n/);
-  const start = lines.findIndex((l) => /^\s*"projects"\s*:\s*\[\s*$/.test(l));
-  const unknown = 'the config file\'s "projects" list is not laid out one project per line; add it by hand';
-  if (start === -1) throw new Error(unknown);
-  const entries = [];
-  let end = -1;
-  for (let i = start + 1; i < lines.length; i++) {
-    const l = lines[i];
-    if (/^\s*\]/.test(l)) { end = i; break; }
-    if (/^\s*(\/\/.*)?$/.test(l)) continue;
-    let e;
-    try { e = JSON.parse(l.trim().replace(/,$/, '')); } catch { throw new Error(unknown); }
-    if (!e || typeof e !== 'object' || !e.name || !e.path) throw new Error(unknown);
-    entries.push({ i, indent: /^\s*/.exec(l)[0] });
-  }
-  if (end === -1 || !entries.length) throw new Error(unknown);
-  const before = parseConfig(text);
-  if (entries.length !== before.projects.length) throw new Error(unknown);
-  const line = (indent) => `${indent}{ "name": ${JSON.stringify(p.name)}, "path": ${JSON.stringify(p.path)} }`;
-  const out = [...lines];
-  if (at < entries.length) {
-    const e = entries[at];
-    out.splice(e.i, 0, `${line(e.indent)},`);
+  const obj = `{ "name": ${JSON.stringify(p.name)}, "path": ${JSON.stringify(p.path)} }`;
+  const lineStart = (o) => Math.max(text.lastIndexOf('\n', o - 1), text.lastIndexOf('\r', o - 1)) + 1;
+  // The indent of an element that begins its own line, else null (it shares the line).
+  const ownLine = (el) => { const pre = text.slice(lineStart(el.s), el.s); return /^[ \t]*$/.test(pre) ? pre : null; };
+  let next;
+  if (at < els.length) {
+    const el = els[at];
+    const indent = ownLine(el);
+    next = indent !== null
+      ? text.slice(0, el.s - indent.length) + `${indent}${obj},${eol}` + text.slice(el.s - indent.length)
+      : `${text.slice(0, el.s)}${obj}, ${text.slice(el.s)}`;
   } else {
-    const last = entries[entries.length - 1];
-    out[last.i] = out[last.i].replace(/\s*$/, '').replace(/,?$/, ',');
-    out.splice(last.i + 1, 0, line(last.indent));
+    const last = els[els.length - 1];
+    const indent = ownLine(last);
+    const afterLast = arr.comma === -1 ? last.e : arr.comma + 1;
+    const trailing = arr.comma !== -1 ? ',' : '';
+    // What follows on the last element's line: only blanks and a comment, or more list.
+    const rest = /^[ \t]*(?:\/\/[^\r\n]*|\/\*[^\r\n]*?\*\/[ \t]*)?(?=\r?\n|$)/.exec(text.slice(afterLast));
+    if (indent !== null && rest) {
+      const eolAt = afterLast + rest[0].length;
+      const comma = arr.comma === -1 ? [[last.e, ',']] : [];
+      next = text.slice(0, last.e) + comma.map((c) => c[1]).join('') + text.slice(last.e, eolAt) + `${eol}${indent}${obj}${trailing}` + text.slice(eolAt);
+    } else {
+      // Shares its line: add inline, so a trailing comma (if any) still follows the new one.
+      next = `${text.slice(0, last.e)}, ${obj}${text.slice(last.e)}`;
+    }
   }
-  const next = out.join(eol);
   const want = [...before.projects];
   want.splice(at, 0, p);
-  const after = parseConfig(next);
+  let after;
+  try { after = parseConfig(next); } catch (e) { throw new Error(`adding the project would leave the config unreadable (${e?.message ?? e}); config left as it was`); }
   if (JSON.stringify(after.projects) !== JSON.stringify(want) || JSON.stringify({ ...after, projects: null }) !== JSON.stringify({ ...before, projects: null })) {
-    throw new Error('adding the line would change more than the project list; config left as it was');
+    throw new Error('adding the project would change more than the project list; config left as it was');
   }
   return next;
 }

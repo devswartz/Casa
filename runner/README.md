@@ -639,15 +639,20 @@ runner:
   so a symlink out does not count), not already a project, not inside the
   runner's own folders (worktrees, the config's folder), and, with teams on,
   not in a git repository that holds `worktreeRoot`;
-- **writes** it into the config file by inserting ONE line into the
-  `"projects"` array, never re-serialising (the file's comments stay). The new
-  project goes just before the first project that contains it, so `home`
-  (`/home/agent`) stays last; otherwise it is appended. The edited text must
-  parse to exactly the old config plus that project, or nothing is written.
-  The old file is kept as `<config>.bak`; the new one is written to a temp
-  file, fsynced and renamed over it. A list not laid out one project per line
-  is refused ("add it by hand"). The file is read fresh, so a hand edit since
-  start-up is the base;
+- **writes** it into the config file by splicing ONE project into the
+  `"projects"` array, never re-serialising. The array is found with a small
+  JSONC tokenizer (`src/jsonc.mjs`: strings, `//` and block comments aware), so
+  any layout works: one-line array, several per line, trailing commas,
+  comments, tabs, CRLF (kept), a BOM, entries with extra keys. Every other
+  byte stays as it was. The new project goes just before the first project that
+  contains it, so `home` (`/home/agent`) stays last; otherwise it is appended.
+  The edited text must parse to exactly the old config plus that project, or
+  nothing is written. The old file is kept as `<config>.bak`; the new one is
+  written to a temp file, fsynced and renamed over it. Only a file that does
+  not parse at all (or has no `"projects"` array) is refused, with the reason.
+  The runner's own config reader accepts the same JSONC (comments anywhere,
+  trailing commas). The file is read fresh, so a hand edit since start-up is
+  the base;
 - **then** goes live: the reply is `{project, projects}`, a `projects
   {projects}` frame goes to a casa that welcomed `projects1`, and every later
   hello carries the list.
