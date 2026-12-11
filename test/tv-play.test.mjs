@@ -465,9 +465,105 @@ test('status says whose account the TV is in', async () => {
   assert.equal(d.session.paused, true);
   assert.equal(d.session.position_sec, 60);
   assert.equal(d.session.can_volume, true);
+  // Vida did not start this: she sees that the TV is in use, never the title.
   const v = await tv.status('vida');
   assert.equal(v.session.your_account, false);
+  assert.equal(v.session.other, true);
+  assert.equal(v.session.now_playing, null);
+  assert.equal(v.session.position_sec, null);
+});
+
+test('what Vida started through casa is hers to see and control, while the TV is on Devon\'s account', async () => {
+  const { tv, calls, st } = house();
+  await tv.start('vida', MOVIE); await settle(tv);
+  st.session = { ...st.session, NowPlayingItem: { Id: MOVIE, Name: 'Arrival', RunTimeTicks: 6960 * TICKS }, PlayState: { PositionTicks: 90 * TICKS } };
+  const v = await tv.status('vida');
+  assert.equal(v.session.other, false);
+  assert.equal(v.session.now_playing.name, 'Arrival');
   assert.match(v.note, /signed in to Jellyfin as devswartz/);
+  await tv.control('vida', 'pause');
+  // Devon owns the TV's account, so it is his too.
+  assert.equal((await tv.status('devon')).session.other, false);
+  // But something else playing there is not Vida's.
+  st.session = { ...st.session, NowPlayingItem: { Id: E(2), Name: 'Two' } };
+  assert.equal((await tv.status('vida')).session.other, true);
+  const before = calls.filter((c) => c.method === 'POST').length;
+  await assert.rejects(tv.control('vida', 'stop'), (e) => e.code === 'not_yours');
+  await assert.rejects(tv.home('vida'), (e) => e.code === 'not_yours');
+  assert.equal(calls.filter((c) => c.method === 'POST').length, before, 'nothing reached Jellyfin or the box');
+});
+
+test('status: tracks, selected indexes, capabilities, queue and quiet TV', async () => {
+  const { tv, st } = house();
+  st.session = tvSession({
+    SupportedCommands: ['VolumeUp', 'VolumeDown', 'ToggleMute', 'SetVolume', 'SetAudioStreamIndex', 'SetSubtitleStreamIndex'],
+    LastActivityDate: new Date(1_000_000 - 400_000).toISOString(),
+    NowPlayingItem: { Id: MOVIE, Name: 'Arrival', RunTimeTicks: 6960 * TICKS, MediaStreams: [
+      { Index: 0, Type: 'Video' }, { Index: 1, Type: 'Audio', DisplayTitle: 'English - TrueHD 7.1' }, { Index: 2, Type: 'Audio', DisplayTitle: 'French - AC3' },
+      { Index: 3, Type: 'Subtitle', DisplayTitle: 'English - SRT' }] },
+    PlayState: { PositionTicks: 60 * TICKS, VolumeLevel: 35, AudioStreamIndex: 2, SubtitleStreamIndex: 3 },
+    NowPlayingQueue: [{ Id: MOVIE }, { Id: E(2) }],
+  });
+  const s = (await tv.status('devon')).session;
+  assert.deepEqual(s.audio, [{ index: 1, label: 'English - TrueHD 7.1' }, { index: 2, label: 'French - AC3' }]);
+  assert.deepEqual(s.subtitles, [{ index: 3, label: 'English - SRT' }]);
+  assert.equal(s.audio_index, 2); assert.equal(s.subtitle_index, 3); assert.equal(s.volume, 35);
+  assert.equal(s.can_set_volume && s.can_mute && s.can_audio && s.can_subtitles && s.has_queue, true);
+  assert.equal(s.device, 'tvbox');
+  assert.equal(s.unresponsive, true);
+  assert.equal(s.quiet_sec, 400);
+});
+
+test('status: no session says whether HA thinks the TV is off; Jellyfin down is an error with its reason', async () => {
+  const off = house({ sessionsAfter: Infinity, tvStates: ['off'] });
+  const a = await off.tv.status('devon');
+  assert.equal(a.session, null); assert.equal(a.tv_on, false);
+  const down = house({ throwFor: /\/Sessions$/ });
+  const b = await down.tv.status('devon');
+  assert.equal(b.session, null); assert.match(b.error, /./);
+});
+
+test('remote: absolute seek, volume level, audio and subtitle go to Jellyfin the right way', async () => {
+  const { tv, calls, st } = house();
+  st.session = tvSession({ SupportedCommands: ['SetVolume', 'SetAudioStreamIndex', 'SetSubtitleStreamIndex'],
+    NowPlayingItem: { Id: MOVIE, RunTimeTicks: 100 * TICKS }, PlayState: { PositionTicks: 10 * TICKS } });
+  await tv.control('devon', 'seek_to', { seconds: 42 });
+  await tv.control('devon', 'seek_to', { seconds: 9999 });
+  await tv.control('devon', 'set_volume', { value: 55 });
+  await tv.control('devon', 'set_audio', { value: 2 });
+  await tv.control('devon', 'set_subtitle', { value: -1 });
+  const posts = calls.filter((c) => c.method === 'POST');
+  assert.equal(posts[0].url, `http://jf.lan:8096/Sessions/${SID}/Playing/Seek?seekPositionTicks=${42 * TICKS}`);
+  assert.equal(posts[1].url, `http://jf.lan:8096/Sessions/${SID}/Playing/Seek?seekPositionTicks=${98 * TICKS}`, 'never to the very end');
+  assert.deepEqual(posts[2].body, { Name: 'SetVolume', Arguments: { Volume: '55' } });
+  assert.deepEqual(posts[3].body, { Name: 'SetAudioStreamIndex', Arguments: { Index: '2' } });
+  assert.deepEqual(posts[4].body, { Name: 'SetSubtitleStreamIndex', Arguments: { Index: '-1' } });
+});
+
+test('remote: a command the TV client does not list is refused plainly, not sent', async () => {
+  const { tv, calls, st } = house();
+  st.session = tvSession({ NowPlayingItem: { Id: MOVIE }, PlayState: {} });
+  await assert.rejects(tv.control('devon', 'set_audio', { value: 2 }), (e) => e.code === 'unsupported' && /audio track/.test(e.reason));
+  assert.equal(calls.filter((c) => c.method === 'POST').length, 0);
+});
+
+test('routes: control validates its numbers; someone else\'s playback is a 403 with a reason', async () => {
+  const h = house();
+  h.st.session = tvSession({ SupportedCommands: ['SetVolume'], NowPlayingItem: { Id: MOVIE, RunTimeTicks: 100 * TICKS }, PlayState: { PositionTicks: 5 * TICKS } });
+  const { a, calls } = await app(h);
+  const post = (payload, user = 'devon') => a.inject({ method: 'POST', url: '/api/v1/movies/tv/control', headers: { 'x-user': user }, payload });
+  for (const bad of [{ action: 'seek_to', seconds: -1 }, { action: 'set_volume', value: 101 }, { action: 'set_volume' }, { action: 'set_audio', value: -1 },
+    { action: 'set_subtitle', value: 1.5 }, { action: 'seek', seconds: 0 }, { action: 'nope' }]) {
+    assert.equal((await post(bad)).statusCode, 400, JSON.stringify(bad));
+  }
+  assert.equal(calls.filter((c) => c.method === 'POST').length, 0);
+  assert.equal((await post({ action: 'set_volume', value: 30 })).statusCode, 200);
+  assert.equal((await post({ action: 'seek_to', seconds: 20 })).statusCode, 200);
+  const r = await post({ action: 'pause' }, 'vida');
+  assert.equal(r.statusCode, 403);
+  assert.equal(r.json().error, 'not_yours');
+  assert.match(r.json().reason, /Someone else/);
+  assert.equal((await post({ action: 'set_audio', value: 1 })).statusCode, 409, 'unsupported by this client');
 });
 
 test('home: stops, then closes Jellyfin on the box', async () => {

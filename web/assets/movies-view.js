@@ -12,9 +12,9 @@
  *   - Track pickers start on "Default" and a body only names a track when the
  *     person actually chose one, so the file's own defaults stand.
  */
-import { esc } from './parts.js?v=64';
-import { svg } from './icons.js?v=64';
-import { sampleNoteHtml } from './media-view.js?v=64';
+import { esc } from './parts.js?v=65';
+import { svg } from './icons.js?v=65';
+import { sampleNoteHtml } from './media-view.js?v=65';
 
 /**
  * What goes inside an .mv-art box: a placeholder (glyph + title) underneath and
@@ -437,29 +437,102 @@ export function tvSheetHtml({ job = null, status = null, err = null, name = 'Liv
       <p class="mvtv-fine">This takes about half a minute. You can lock the phone; it carries on.</p>`;
   }
   const s = status?.session;
-  const np = s?.now_playing;
   const warn = (job?.warnings || []).map((w) => `<p class="mv-note">${esc(w)}</p>`).join('');
   const note = status?.note ? `<p class="mvtv-fine">${esc(status.note)}</p>` : '';
+  const np = s?.now_playing;
   if (!s) {
-    return head(name) + warn + `<p class="mv-empty">Jellyfin isn't open on the TV.</p>
-      <div class="mv-acts"><button type="button" class="mv-alt" data-tvhome="1">${svg('home')}TV box home</button></div>`;
+    return head(name) + warn + tvGoneHtml(status, name)
+      + `<div class="mv-acts"><button type="button" class="mv-alt" data-tvhome="1">${svg('home')}TV box home</button></div>`;
   }
-  const title = np ? (np.series_name ? `${np.series_name} · ${np.name}` : np.name) : 'Nothing playing';
-  const pos = s.position_sec != null && np?.runtime_sec ? `${clock(s.position_sec)} / ${clock(np.runtime_sec)}` : '';
-  const bar = s.position_sec != null && np?.runtime_sec
-    ? `<i class="mvtv-bar" style="--p:${Math.min(100, (100 * s.position_sec) / np.runtime_sec).toFixed(1)}%"></i>` : '';
-  return head(np ? `Playing on ${name}` : name, title) + warn
-    + (np ? `${bar}<p class="mvtv-pos">${esc(pos)}${s.paused ? ' · Paused' : ''}</p>
+  if (s.other) return head(name) + warn + tvOtherHtml();
+  return head(np ? `Playing on ${name}` : name, tvTitle(np)) + warn + tvRemoteHtml(s)
+    + `<div class="mv-acts"><button type="button" class="mv-alt" data-tvhome="1">${svg('power_settings_new')}Done watching</button></div>` + note;
+}
+
+/* ------------------------------------------------ the remote, wherever it sits -- */
+// One remote, drawn in three places: the sheet (above), the item page where
+// playback was started, and the mini bar that stays while a TV session is
+// active. `s` is GET /tv's `session` (src/tv-play.ts TvStatus). Position is
+// interpolated by the tab between polls (data-tvpos), so the seek bar moves live.
+
+export const tvTitle = (np) => (np ? (np.series_name ? `${np.series_name} · ${np.name}` : np.name) : 'Nothing playing');
+
+/** "Nothing is open on the TV": the plain reason, TV off or not. */
+export function tvGoneHtml(status, name = 'the TV') {
+  if (status?.error) return `<div class="mv-err" role="alert"><p>Couldn't reach Jellyfin to see the TV: ${esc(status.error)}</p></div>`;
+  const why = status?.tv_on === false ? `The TV looks switched off, so nothing is playing on ${name}.`
+    : "Jellyfin isn't open on the TV, so there's nothing to control. Playback may have ended.";
+  return `<p class="mv-empty" role="status">${esc(why)}</p>`;
+}
+
+export const tvOtherHtml = () => '<p class="mv-empty" role="status">Someone else is watching on the TV right now. Their playback isn\'t shown here and can\'t be controlled from your account.</p>';
+
+/** Everything the remote shows about "now": the seek bar, times, buttons, tracks. */
+export function tvRemoteHtml(s) {
+  const np = s?.now_playing;
+  if (!np) return '<p class="mv-empty">Jellyfin is open on the TV, nothing is playing.</p>';
+  const run = np.runtime_sec || 0;
+  const pos = Math.min(s.position_sec ?? 0, run || Infinity);
+  const quiet = s.unresponsive
+    ? `<p class="mv-note" role="alert">The TV hasn't reported in for ${s.quiet_sec >= 120 ? `${Math.round(s.quiet_sec / 60)} minutes` : `${s.quiet_sec} seconds`}. It may be switched off or asleep, so these buttons might not work.</p>` : '';
+  const sk = (secs, label) => `<button type="button" data-tvc="seek" data-s="${secs}" aria-label="${secs < 0 ? 'Back' : 'Forward'} ${Math.abs(secs)} seconds"${s.can_seek ? '' : ' disabled'}>${label}</button>`;
+  const tracks = (kind, list, cur, label, off) => `<label class="mvtv-pick"><span>${label}</span><select data-tv${kind}="1" aria-label="${label}">
+    ${off ? `<option value="-1"${cur === -1 || cur == null ? ' selected' : ''}>Off</option>` : ''}
+    ${list.map((t) => `<option value="${t.index}"${t.index === cur ? ' selected' : ''}>${esc(t.label)}</option>`).join('')}</select></label>`;
+  return `${quiet}<div class="mvtv-now" data-tvnow data-tvpos="${pos}" data-tvrun="${run}" data-tvpaused="${s.paused ? 1 : 0}">
+    <input type="range" class="mvtv-seek" data-tvseek min="0" max="${run || 1}" step="1" value="${pos}" style="--p:${run ? ((100 * pos) / run).toFixed(1) : 0}%"
+      aria-label="Position" ${s.can_seek && run ? '' : 'disabled'}>
+    <p class="mvtv-pos"><span data-tvtime>${clock(pos)}</span><span>${s.paused ? 'Paused' : 'Playing'}</span><span>${run ? clock(run) : ''}</span></p>
     <div class="mvtv-remote">
-      <button type="button" data-tvc="seek" data-s="-30" aria-label="Back 30 seconds">−30</button>
+      ${s.has_queue ? `<button type="button" data-tvc="previous" aria-label="Previous">${svg('skip_previous')}</button>` : ''}
+      ${sk(-30, '−30')}${sk(-10, '−10')}
       <button type="button" class="big" data-tvc="playpause" aria-label="${s.paused ? 'Play' : 'Pause'}">${svg(s.paused ? 'play_arrow' : 'pause')}</button>
-      <button type="button" data-tvc="seek" data-s="30" aria-label="Forward 30 seconds">+30</button>
+      ${sk(10, '+10')}${sk(30, '+30')}
+      ${s.has_queue ? `<button type="button" data-tvc="next" aria-label="Next">${svg('skip_next')}</button>` : ''}
     </div>
     <div class="mvtv-row">
+      <button type="button" data-tvc="stop" aria-label="Stop">${svg('stop')}Stop</button>
+      ${s.can_mute ? `<button type="button" data-tvc="mute" aria-pressed="${s.muted ? 'true' : 'false'}">${s.muted ? 'Unmute' : 'Mute'}</button>` : ''}
       ${s.can_volume ? `<button type="button" data-tvc="volume_down" aria-label="Volume down">Vol −</button>
       <button type="button" data-tvc="volume_up" aria-label="Volume up">Vol +</button>` : ''}
-      <button type="button" data-tvc="next" aria-label="Next">${svg('skip_next')}</button>
-      <button type="button" data-tvc="stop" aria-label="Stop">${svg('stop')}</button>
-    </div>` : '<p class="mv-empty">Jellyfin is open on the TV.</p>')
-    + `<div class="mv-acts"><button type="button" class="mv-alt" data-tvhome="1">${svg('power_settings_new')}Done watching</button></div>` + note;
+    </div>
+    ${s.can_set_volume && s.volume != null ? `<label class="mvtv-pick"><span>Volume ${Math.round(s.volume)}</span>
+      <input type="range" class="mvtv-vol" data-tvvol min="0" max="100" step="1" value="${Math.round(s.volume)}" style="--p:${Math.round(s.volume)}%" aria-label="Volume"></label>` : ''}
+    ${s.can_audio || s.can_subtitles ? `<div class="mvtv-picks">
+      ${s.can_audio ? tracks('audio', s.audio, s.audio_index, 'Audio', false) : ''}
+      ${s.can_subtitles ? tracks('sub', s.subtitles, s.subtitle_index, 'Subtitles', true) : ''}</div>` : ''}
+  </div>`;
+}
+
+/**
+ * The panel on a movie/episode page while THAT title (or, on a series page,
+ * one of its episodes) is playing on the TV. null = not playing here.
+ */
+export function tvInlineHtml(status, itemId, seriesId = null, name = 'the TV') {
+  const s = status?.session;
+  const np = s?.now_playing;
+  if (!s || s.other || !np) return '';
+  if (np.id !== itemId && !(seriesId && np.series_id === seriesId)) return '';
+  return `<section class="mvtv-inline" aria-label="Playing on ${esc(name)}">
+    <header class="mvtv-ih"><b>${svg('tv')}Playing on ${esc(name)}</b>${np.id !== itemId ? `<small>${esc(tvTitle(np))}</small>` : ''}</header>
+    ${tvRemoteHtml(s)}</section>`;
+}
+
+/**
+ * The bar that stays while something plays on the TV, on every screen. Tapping
+ * its text opens the full remote; play/pause and stop work from it directly.
+ */
+export function tvMiniHtml(status) {
+  const s = status?.session;
+  const np = s?.now_playing;
+  if (!s || s.other || !np) return '';
+  const run = np.runtime_sec || 0;
+  const pos = Math.min(s.position_sec ?? 0, run || Infinity);
+  return `<div class="mvtvb-p" data-tvnow data-tvpos="${pos}" data-tvrun="${run}" data-tvpaused="${s.paused ? 1 : 0}" style="--p:${run ? ((100 * pos) / run).toFixed(1) : 0}%"></div>
+    <button type="button" class="mvtvb-t" data-tvopen="1" aria-label="Open the TV remote">
+      <b>${esc(tvTitle(np))}</b>
+      <small>${s.unresponsive ? 'The TV isn\'t answering · ' : ''}${s.paused ? 'Paused' : 'Playing'} on ${esc(status.name || 'the TV')} · <span data-tvtime>${clock(pos)}</span>${run ? ` / ${clock(run)}` : ''}</small>
+    </button>
+    <button type="button" class="mvtvb-b" data-tvc="playpause" aria-label="${s.paused ? 'Play' : 'Pause'}">${svg(s.paused ? 'play_arrow' : 'pause')}</button>
+    <button type="button" class="mvtvb-b" data-tvc="stop" aria-label="Stop">${svg('stop')}</button>`;
 }

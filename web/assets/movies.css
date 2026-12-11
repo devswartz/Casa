@@ -210,3 +210,47 @@ body[data-view="movies"]{background:radial-gradient(118% 40% at 50% -6%,hsl(215 
   padding:11px 18px;border-radius:999px;background:#f6f7f9;color:#10141b;font-weight:650;font-size:14px;box-shadow:0 8px 30px #0007;
   animation:mvtvt 3.2s ease both}
 @keyframes mvtvt{0%{opacity:0;transform:translate(-50%,-10px)}8%,85%{opacity:1;transform:translate(-50%,0)}100%{opacity:0}}
+
+/* The TV remote beyond the sheet: seek bar, picks, the inline panel and the mini bar */
+.mvtv-now{display:block}
+.mvtv-seek,.mvtv-vol{-webkit-appearance:none;appearance:none;display:block;width:100%;height:28px;margin:0;background:transparent;touch-action:none}
+.mvtv-seek::-webkit-slider-runnable-track,.mvtv-vol::-webkit-slider-runnable-track{height:5px;border-radius:3px;background:linear-gradient(90deg,var(--mv-acc,#7cc4ff) var(--p),rgba(255,255,255,.16) var(--p))}
+.mvtv-seek::-moz-range-track,.mvtv-vol::-moz-range-track{height:5px;border-radius:3px;background:linear-gradient(90deg,var(--mv-acc,#7cc4ff) var(--p),rgba(255,255,255,.16) var(--p))}
+.mvtv-seek::-webkit-slider-thumb,.mvtv-vol::-webkit-slider-thumb{-webkit-appearance:none;width:18px;height:18px;margin-top:-6.5px;border-radius:50%;background:#f6f7f9;border:0}
+.mvtv-seek::-moz-range-thumb,.mvtv-vol::-moz-range-thumb{width:18px;height:18px;border-radius:50%;background:#f6f7f9;border:0}
+.mvtv-seek:disabled{opacity:.45}
+.mvtv-pos{display:flex;justify-content:space-between;margin:0 0 8px}
+.mvtv-remote{gap:8px}
+.mvtv-remote button{min-width:44px;height:44px;padding:0 6px;font-size:14px;border-radius:12px}
+.mvtv-remote button.big{width:60px;height:60px;min-width:60px;padding:0}
+.mvtv-remote svg{width:26px;height:26px}
+.mvtv-remote button.big svg{width:30px;height:30px}
+.mvtv-pick{display:flex;align-items:center;gap:10px;margin:8px 0;font-size:13.5px;color:var(--ink-2,#ccc)}
+.mvtv-pick>span{flex:0 0 74px}
+.mvtv-pick select{flex:1;min-width:0;height:38px;border-radius:10px;background:rgba(255,255,255,.1);color:inherit;border:0;padding:0 10px;font:inherit}
+.mvtv-pick select option{color:#111}
+.mvtv-picks{margin-top:4px}
+.mvtv-row button[aria-pressed=true]{background:#f6f7f9;color:#10141b}
+.mvtv .mv-note{margin:0 0 8px}
+.mvtv-inline{margin:0 0 16px;padding:14px;border-radius:18px;background:rgba(255,255,255,.07);box-shadow:inset 0 0 0 .75px rgba(255,255,255,.14)}
+.mvtv-ih{margin-bottom:6px}
+.mvtv-ih b{display:flex;align-items:center;gap:8px;font-size:15.5px}
+.mvtv-ih svg{width:20px;height:20px}
+.mvtv-ih small{display:block;color:var(--ink-2,#bbb);font-size:12.5px;margin-top:2px}
+.mvtv-inline .mvtv-remote button,.mvtv-inline .mvtv-row button{background:rgba(255,255,255,.12);color:inherit}
+.mvtv-inline .mvtv-remote button.big{background:#f6f7f9;color:#10141b}
+.mvtv-inline .mvtv-row{display:flex;gap:8px;justify-content:center;flex-wrap:wrap;margin-bottom:6px}
+.mvtv-inline button{border:0;display:inline-flex;align-items:center;justify-content:center;gap:4px;font-weight:680;cursor:pointer}
+.mvtv-inline .mvtv-row button{min-width:58px;height:44px;border-radius:12px;padding:0 10px}
+.mvtv-inline .mvtv-remote{display:flex;justify-content:center;margin:8px 0}
+.mvtvb{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(70px + env(safe-area-inset-bottom));z-index:8;width:min(560px,calc(100% - 16px));
+  display:flex;align-items:center;gap:4px;padding:6px 8px 6px 14px;border-radius:16px;background:#1d2430;color:#fff;box-shadow:0 8px 28px #0008,inset 0 0 0 .75px rgba(255,255,255,.16);overflow:hidden}
+.mvtvb-p{position:absolute;left:0;right:0;top:0;height:3px;background:rgba(255,255,255,.14)}
+.mvtvb-p::after{content:'';position:absolute;inset:0 auto 0 0;width:var(--p);background:var(--mv-acc,#7cc4ff)}
+.mvtvb-t{flex:1;min-width:0;text-align:left;background:none;border:0;color:inherit;padding:4px 0;cursor:pointer}
+.mvtvb-t b{display:block;font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mvtvb-t small{display:block;font-size:12px;color:var(--ink-2,#b8c0cc);font-variant-numeric:tabular-nums;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mvtvb-b{width:42px;height:42px;border-radius:50%;display:grid;place-items:center;background:rgba(255,255,255,.12);border:0;color:inherit;cursor:pointer}
+.mvtvb-b svg{width:24px;height:24px}
+body.md-on .mvtvb{bottom:calc(70px + env(safe-area-inset-bottom))}
+body.mvtvb-on #view-movies{padding-bottom:calc(150px + env(safe-area-inset-bottom))}

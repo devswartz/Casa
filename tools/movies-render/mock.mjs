@@ -58,10 +58,17 @@ export function startMock(webroot, { media = '/tmp/mv-media', surfaces = ['media
     no_session: "The TV isn't ready: Jellyfin didn't come up on it within 30 s. Open Jellyfin on the TV and try again.",
     launcher_unreachable: "Couldn't reach the TV box (EHOSTUNREACH). Is it switched on?",
   };
+  // The TV's session as GET /tv answers it (src/tv-play.ts TvStatus.session).
+  const tvSession = (o = {}) => ({ now_playing: { id: hex(1), name: 'Blade Runner 2049', series_name: null, series_id: null, season: null, episode: null, runtime_sec: 9840 },
+    position_sec: 2523.0, paused: false, muted: false, volume: 60, can_seek: true, can_volume: true, can_set_volume: true, can_mute: true, can_audio: true, can_subtitles: true,
+    device: 'tvbox', audio: [{ index: 1, label: 'English - TrueHD 7.1' }, { index: 2, label: 'English - AC3 5.1' }, { index: 3, label: 'French - AC3' }],
+    subtitles: [{ index: 4, label: 'English - SRT' }, { index: 6, label: 'Spanish - SRT' }], audio_index: 1, subtitle_index: -1, has_queue: false, quiet_sec: 2, unresponsive: false,
+    other: false, your_account: true, ...o });
+  T.tv.mkSession = tvSession;
   const tvJob = (id) => {
     const j = T.tv.jobs[id]; const step = T.tv.steps[j.n];
     const failed = step in FAIL; const done = step === 'playing';
-    if (done && !T.tv.session) T.tv.session = { now_playing: { id: hex(1), name: 'Blade Runner 2049', series_name: null, season: null, episode: null, runtime_sec: 9840 }, position_sec: 2523, paused: false, muted: false, volume: 60, can_seek: true, can_volume: true, your_account: false };
+    if (done && !T.tv.session) T.tv.session = tvSession();
     return { id, user: 'devon', item_id: hex(1), item_name: j.item_name, state: failed ? 'failed' : done ? 'done' : 'running', step: failed ? 'failed' : step,
       message: failed ? FAIL[step] : MSG[step], error: failed ? { code: step, reason: FAIL[step] } : null, warnings: [], queued: 0, start_sec: 6, created: 0, updated: 0 };
   };
@@ -89,7 +96,8 @@ export function startMock(webroot, { media = '/tmp/mv-media', surfaces = ['media
       if (T.fail.all) return err(res, 502, 'upstream_unreachable', 'jellyfin', 'Jellyfin at 192.168.12.150:8096 refused the connection (is the container running?).');
       if (r === 'home') return json(res, 200, { libraries: [{ id: hex(90), name: 'Movies', kind: 'movies' }, { id: hex(91), name: 'TV Shows', kind: 'tvshows' }],
         resume: [withResume(movies[0]), ep(2, 1, { position_sec: 900, progress_pct: 31 })], next_up: [ep(2, 2), ep(1, 1)], latest: movies.slice(3, 9) });
-      if (r === 'tv') return json(res, 200, { enabled: T.tv.enabled, name: 'Living Room TV', session: T.tv.session,
+      if (r === 'tv') { const se = T.tv.session, now = Date.now(); if (se && se.now_playing && !se.paused && T.tv.last) se.position_sec += (now - T.tv.last) / 1000; T.tv.last = now; }
+      if (r === 'tv') return json(res, 200, { enabled: T.tv.enabled, name: 'Living Room TV', session: T.tv.session, tv_on: T.tv.tvOn ?? null, ...(T.tv.statusError ? { error: T.tv.statusError } : {}),
         note: T.tv.session && !T.tv.session.your_account ? 'The TV is signed in to Jellyfin as devswartz, so what you watch there also shows in that account. casa saves your place in your own account when you stop.' : null });
       if (r === 'tv/play' && req.method === 'POST') {
         T.tv.posts.push(B);
@@ -102,7 +110,18 @@ export function startMock(webroot, { media = '/tmp/mv-media', surfaces = ['media
       const tj = r.match(/^tv\/jobs\/(.+)$/);
       if (tj) { const j = T.tv.jobs[tj[1]]; if (!j) return err(res, 404, 'not_found', 'tv', 'no such Play on TV job'); j.n = Math.min(j.n + 1, T.tv.steps.length - 1); return json(res, 200, tvJob(tj[1])); }
       if (r === 'tv/control' && req.method === 'POST') { T.tv.posts.push(B); if (!T.tv.session) return err(res, 409, 'no_session', 'tv', "Nothing is open on the TV: Jellyfin isn't running there.");
-        if (B.action === 'playpause' && T.tv.session) T.tv.session.paused = !T.tv.session.paused; return json(res, 200, { ok: true, action: B.action }); }
+        const se = T.tv.session;
+        if (se.other) return err(res, 403, 'not_yours', 'tv', 'Someone else is watching on the TV, so casa will not control it for you.');
+        if (T.tv.failControl) return err(res, 502, 'jellyfin_error', 'tv', T.tv.failControl);
+        if (B.action === 'playpause') se.paused = !se.paused;
+        if (B.action === 'seek') se.position_sec = Math.max(0, se.position_sec + B.seconds);
+        if (B.action === 'seek_to') se.position_sec = B.seconds;
+        if (B.action === 'mute') se.muted = !se.muted;
+        if (B.action === 'set_volume') se.volume = B.value;
+        if (B.action === 'set_audio') se.audio_index = B.value;
+        if (B.action === 'set_subtitle') se.subtitle_index = B.value;
+        if (B.action === 'stop') T.tv.session = { ...se, now_playing: null };
+        return json(res, 200, { ok: true, action: B.action }); }
       if (r === 'tv/home' && req.method === 'POST') { T.tv.posts.push({ home: true }); T.tv.session = null; return json(res, 200, { ok: true, stopped: true }); }
       if (r === 'libraries') return json(res, 200, { libraries: [{ id: hex(90), name: 'Movies' }, { id: hex(91), name: 'TV Shows' }] });
       if (/^libraries\/.+\/items$/.test(r)) { const start = +u.searchParams.get('start') || 0; const limit = +u.searchParams.get('limit') || 60;

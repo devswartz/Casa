@@ -95,7 +95,7 @@ export type TvStep = 'preparing' | 'tv_on' | 'starting_jellyfin' | 'sending' | '
 export type TvErrorCode =
   | 'not_configured' | 'endpoint_missing' | 'launcher_unreachable' | 'launcher_refused' | 'launcher_error'
   | 'busy' | 'tv_on_failed' | 'tv_input_failed' | 'no_session' | 'jellyfin_error' | 'no_media_user' | 'not_found'
-  | 'nothing_to_play' | 'play_refused' | 'not_started';
+  | 'nothing_to_play' | 'play_refused' | 'not_started' | 'not_yours' | 'unsupported';
 
 export interface TvJob {
   id: string;
@@ -180,26 +180,55 @@ export function findTvSession(sessions: JfSession[], device: string): JfSession 
   return hits[0] ?? null;
 }
 
-export type TvAction = 'playpause' | 'pause' | 'unpause' | 'stop' | 'seek' | 'next' | 'previous' | 'volume_up' | 'volume_down' | 'mute';
-export const TV_ACTIONS: TvAction[] = ['playpause', 'pause', 'unpause', 'stop', 'seek', 'next', 'previous', 'volume_up', 'volume_down', 'mute'];
+export type TvAction = 'playpause' | 'pause' | 'unpause' | 'stop' | 'seek' | 'seek_to' | 'next' | 'previous' | 'volume_up' | 'volume_down' | 'mute' | 'set_volume' | 'set_audio' | 'set_subtitle';
+export const TV_ACTIONS: TvAction[] = ['playpause', 'pause', 'unpause', 'stop', 'seek', 'seek_to', 'next', 'previous', 'volume_up', 'volume_down', 'mute', 'set_volume', 'set_audio', 'set_subtitle'];
+
+/** What an action needs besides its name: seconds (seek: relative, seek_to: absolute), or a value (volume 0-100, a stream index; -1 = subtitles off). */
+export interface TvArgs { seconds?: number; value?: number }
+
+export interface TvTrack { index: number; label: string }
+
+/** Seconds without a word from the TV's Jellyfin before casa says it may be off. */
+export const TV_QUIET_SEC = 180;
 
 export interface TvStatus {
   enabled: boolean;
   name: string;
   /** null = Jellyfin is not open on the TV (normal on the launcher's home screen). */
   session: null | {
-    now_playing: null | { id: string; name: string; series_name: string | null; season: number | null; episode: number | null; runtime_sec: number | null };
+    now_playing: null | { id: string; name: string; series_name: string | null; series_id: string | null; season: number | null; episode: number | null; runtime_sec: number | null };
     position_sec: number | null;
     paused: boolean;
     muted: boolean;
     volume: number | null;
     can_seek: boolean;
     can_volume: boolean;
+    can_set_volume: boolean;
+    can_mute: boolean;
+    can_audio: boolean;
+    can_subtitles: boolean;
+    /** The TV client's own name for itself (Jellyfin DeviceName). */
+    device: string;
+    audio: TvTrack[];
+    subtitles: TvTrack[];
+    audio_index: number | null;
+    /** -1 = off */
+    subtitle_index: number | null;
+    /** More than one item is queued (an episode's season), so Next/Previous mean something. */
+    has_queue: boolean;
+    /** Seconds since Jellyfin last heard from the TV; null = unknown. */
+    quiet_sec: number | null;
+    /** quiet_sec is past TV_QUIET_SEC: the TV may have been switched off. */
+    unresponsive: boolean;
+    /** Someone else's playback: nothing about it is shown or controllable. */
+    other: boolean;
     /** True when the TV is signed in as this person, so Jellyfin keeps their history itself. */
     your_account: boolean;
   };
   /** Said whenever the TV is not signed in as this person. */
   note: string | null;
+  /** With no Jellyfin session: does Home Assistant say the TV is on? null = can't tell. */
+  tv_on?: boolean | null;
   /** Set when Jellyfin could not be asked; the button stays, pressing it reports the failure. */
   error?: string;
 }
@@ -220,6 +249,9 @@ export class TvPlay {
   private starts = new Map<string, number[]>();
   private controls = new Map<string, number[]>();
   private watch: Watch | null = null;
+  /** Who last started something on the TV through casa, and what (the TV's own account is Devon's, so Vida's playback needs this to be hers to control). */
+  private starter: { user: string; ids: Set<string> } | null = null;
+  private streamCache = new Map<string, { audio: TvTrack[]; subtitles: TvTrack[] }>();
   private timer: NodeJS.Timeout | null = null;
   /** Job promises, for tests. */
   readonly running = new Map<string, Promise<void>>();
@@ -361,6 +393,7 @@ export class TvPlay {
         throw e;
       }
       this.beginWatch(job.user, ids, session);
+      this.starter = { user: job.user, ids: new Set(ids) };
 
       // 5. proof: the TV says it is playing one of ours
       this.set(job, 'sending', 'Waiting for the TV to start playing…');
@@ -537,6 +570,35 @@ export class TvPlay {
     return findTvSession(await this.media.sessions(), this.cfg.jellyfinDevice);
   }
 
+  /** Is this TV session this person's to see and drive: their own account, or what they started through casa. */
+  private owns(user: string, s: JfSession): boolean {
+    if (norm(s.UserId) === this.media.person(user).jellyfinUserId) return true;
+    const np = s.NowPlayingItem;
+    if (!np) return true; // Jellyfin open with nothing playing: nothing to leak
+    return this.starter?.user === user && this.starter.ids.has(np.Id);
+  }
+
+  /** The item's audio and subtitle tracks: from the session if it lists them, else read once from Jellyfin. */
+  private async tracks(user: string, s: JfSession): Promise<{ audio: TvTrack[]; subtitles: TvTrack[] }> {
+    const np = s.NowPlayingItem!;
+    let streams = np.MediaStreams;
+    if (!streams?.length) {
+      const hit = this.streamCache.get(np.Id);
+      if (hit) return hit;
+      try { streams = (await this.media.mediaSources(user, np.Id))[0]?.MediaStreams ?? []; } catch { streams = []; }
+    }
+    const label = (x: JfStream, kind: string) => (x.DisplayTitle || x.Title || [x.Language, x.Codec].filter(Boolean).join(' ') || `${kind} ${x.Index}`).trim();
+    const out = {
+      audio: streams.filter((x) => x.Type === 'Audio').map((x) => ({ index: x.Index, label: label(x, 'Audio') })),
+      subtitles: streams.filter((x) => x.Type === 'Subtitle').map((x) => ({ index: x.Index, label: label(x, 'Subtitles') })),
+    };
+    if (!np.MediaStreams?.length && (out.audio.length || out.subtitles.length)) {
+      if (this.streamCache.size > 20) this.streamCache.clear();
+      this.streamCache.set(np.Id, out);
+    }
+    return out;
+  }
+
   async status(user: string): Promise<TvStatus> {
     if (!this.enabled()) return { enabled: false, name: this.cfg.name, session: null, note: null };
     const me = this.media.person(user).jellyfinUserId;
@@ -544,37 +606,67 @@ export class TvPlay {
     try { s = await this.session(); } catch (e) {
       return { enabled: true, name: this.cfg.name, session: null, note: null, error: toTvError(e).reason };
     }
-    const mine = !!s && norm(s.UserId) === me;
-    const np = s?.NowPlayingItem;
-    const ps = s?.PlayState ?? {};
+    if (!s) return { enabled: true, name: this.cfg.name, session: null, note: null, tv_on: await this.tvIsOn() };
+    const mine = norm(s.UserId) === me;
+    const owned = this.owns(user, s);
+    const np = owned ? s.NowPlayingItem : undefined;
+    const ps = s.PlayState ?? {};
+    const cmds = s.SupportedCommands ?? [];
+    const tr = np ? await this.tracks(user, s) : { audio: [], subtitles: [] };
+    const last = s.LastActivityDate ? Date.parse(s.LastActivityDate) : NaN;
+    const quiet = Number.isFinite(last) ? Math.max(0, Math.round((this.now() - last) / 1000)) : null;
+    const queue = s.NowPlayingQueue?.length ?? 0;
     return {
       enabled: true,
       name: this.cfg.name,
-      session: s ? {
+      session: {
         now_playing: np ? {
-          id: np.Id, name: np.Name ?? '', series_name: np.SeriesName ?? null,
+          id: np.Id, name: np.Name ?? '', series_name: np.SeriesName ?? null, series_id: np.SeriesId ?? null,
           season: np.ParentIndexNumber ?? null, episode: np.IndexNumber ?? null,
           runtime_sec: np.RunTimeTicks ? Math.round(np.RunTimeTicks / TICKS) : null,
         } : null,
-        position_sec: ps.PositionTicks !== undefined ? Math.round(ps.PositionTicks / TICKS) : null,
-        paused: Boolean(ps.IsPaused),
+        position_sec: owned && ps.PositionTicks !== undefined ? Math.round(ps.PositionTicks / TICKS) : null,
+        paused: owned && Boolean(ps.IsPaused),
         muted: Boolean(ps.IsMuted),
         volume: typeof ps.VolumeLevel === 'number' ? ps.VolumeLevel : null,
         can_seek: ps.CanSeek !== false,
-        can_volume: (s.SupportedCommands ?? []).includes('VolumeUp'),
+        can_volume: cmds.includes('VolumeUp'),
+        can_set_volume: cmds.includes('SetVolume'),
+        can_mute: cmds.includes('ToggleMute') || cmds.includes('Mute'),
+        can_audio: cmds.includes('SetAudioStreamIndex') && tr.audio.length > 1,
+        can_subtitles: cmds.includes('SetSubtitleStreamIndex') && tr.subtitles.length > 0,
+        device: s.DeviceName ?? this.cfg.jellyfinDevice,
+        audio: tr.audio,
+        subtitles: tr.subtitles,
+        audio_index: typeof ps.AudioStreamIndex === 'number' ? ps.AudioStreamIndex : null,
+        subtitle_index: typeof ps.SubtitleStreamIndex === 'number' ? ps.SubtitleStreamIndex : null,
+        has_queue: queue > 1 || (np?.Type === 'Episode' && queue === 0),
+        quiet_sec: quiet,
+        unresponsive: quiet !== null && quiet > TV_QUIET_SEC,
+        other: !owned,
         your_account: mine,
-      } : null,
-      note: s && !mine
+      },
+      note: !mine && owned && np
         ? `The TV is signed in to Jellyfin as ${s.UserName ?? 'another account'}, so what you watch there also shows in that account. casa saves your place in your own account when you stop.`
         : null,
     };
   }
 
   /** One remote press. Throws TvError('no_session') when Jellyfin is not open on the TV. */
-  async control(user: string, action: TvAction, seconds?: number): Promise<void> {
+  async control(user: string, action: TvAction, args: number | TvArgs = {}): Promise<void> {
+    const a: TvArgs = typeof args === 'number' ? { seconds: args } : args;
     this.media.person(user);
     const s = await this.session();
     if (!s) throw new TvError('no_session', "Nothing is open on the TV: Jellyfin isn't running there.");
+    if (!this.owns(user, s)) throw new TvError('not_yours', 'Someone else is watching on the TV, so casa will not control it for you.');
+    const cmds = s.SupportedCommands ?? [];
+    const need = (c: string, what: string) => {
+      if (!cmds.includes(c)) throw new TvError('unsupported', `The TV's Jellyfin can't ${what} from here.`);
+    };
+    const nowPlaying = () => {
+      if (!s.NowPlayingItem) throw new TvError('no_session', 'Nothing is playing on the TV.');
+      return s.NowPlayingItem;
+    };
     switch (action) {
       case 'playpause': return this.media.sessionPlaystate(s.Id, 'PlayPause');
       case 'pause': return this.media.sessionPlaystate(s.Id, 'Pause');
@@ -585,7 +677,14 @@ export class TvPlay {
         const pos = s.PlayState?.PositionTicks;
         if (pos === undefined || !s.NowPlayingItem) throw new TvError('no_session', 'Nothing is playing on the TV.');
         const max = s.NowPlayingItem.RunTimeTicks ?? Number.MAX_SAFE_INTEGER;
-        const to = Math.min(Math.max(0, pos + Math.round((seconds ?? 0) * TICKS)), max);
+        const to = Math.min(Math.max(0, pos + Math.round((a.seconds ?? 0) * TICKS)), max);
+        return this.media.sessionPlaystate(s.Id, 'Seek', to);
+      }
+      case 'seek_to': {
+        const np = nowPlaying();
+        const max = np.RunTimeTicks ?? Number.MAX_SAFE_INTEGER;
+        // Never to the very end: that is a Stop with extra steps.
+        const to = Math.min(Math.max(0, Math.round((a.seconds ?? 0) * TICKS)), Math.max(0, max - 2 * TICKS));
         return this.media.sessionPlaystate(s.Id, 'Seek', to);
       }
       case 'stop':
@@ -596,6 +695,17 @@ export class TvPlay {
       case 'volume_up': return this.media.sessionCommand(s.Id, 'VolumeUp');
       case 'volume_down': return this.media.sessionCommand(s.Id, 'VolumeDown');
       case 'mute': return this.media.sessionCommand(s.Id, 'ToggleMute');
+      case 'set_volume':
+        need('SetVolume', 'set the volume level');
+        return this.media.sessionCommandWith(s.Id, 'SetVolume', { Volume: String(Math.round(a.value ?? 0)) });
+      case 'set_audio':
+        need('SetAudioStreamIndex', 'change the audio track');
+        nowPlaying();
+        return this.media.sessionCommandWith(s.Id, 'SetAudioStreamIndex', { Index: String(Math.round(a.value ?? 0)) });
+      case 'set_subtitle':
+        need('SetSubtitleStreamIndex', 'change subtitles');
+        nowPlaying();
+        return this.media.sessionCommandWith(s.Id, 'SetSubtitleStreamIndex', { Index: String(Math.round(a.value ?? -1)) });
     }
   }
 
@@ -605,6 +715,7 @@ export class TvPlay {
     if (!this.enabled()) throw new TvError('not_configured', 'Play on TV is not set up on this casa.');
     let stopped = false;
     const s = await this.session().catch(() => null);
+    if (s && !this.owns(user, s)) throw new TvError('not_yours', 'Someone else is watching on the TV, so casa will not stop it for you.');
     if (s?.NowPlayingItem) {
       this.observe(s);
       await this.media.sessionPlaystate(s.Id, 'Stop');

@@ -245,7 +245,7 @@ export function registerMoviesRoutes(app: FastifyInstance, deps: MoviesDeps): vo
   const tvErr = (reply: FastifyReply, e: unknown) => {
     const t = toTvError(e);
     const status = t.code === 'not_configured' ? 503 : t.code === 'no_media_user' ? 403 : t.code === 'busy' ? 409
-      : t.code === 'no_session' ? 409 : t.code === 'not_found' ? 404 : 502;
+      : t.code === 'not_yours' ? 403 : t.code === 'unsupported' ? 409 : t.code === 'no_session' ? 409 : t.code === 'not_found' ? 404 : 502;
     return reply.code(status).send({ error: t.code, service: 'tv', reason: t.reason });
   };
   const tvGate = (req: any, reply: any): Principal | null => {
@@ -288,18 +288,24 @@ export function registerMoviesRoutes(app: FastifyInstance, deps: MoviesDeps): vo
     return j;
   });
 
-  app.post<{ Body: { action?: string; seconds?: number } }>(`${P}/tv/control`, async (req, reply) => {
+  app.post<{ Body: { action?: string; seconds?: number; value?: number } }>(`${P}/tv/control`, async (req, reply) => {
     const p = tvGate(req, reply);
     if (!p) return;
     const action = String(req.body?.action ?? '') as TvAction;
     const seconds = Number(req.body?.seconds ?? 0);
-    if (!TV_ACTIONS.includes(action) || (action === 'seek' && (!Number.isFinite(seconds) || seconds === 0 || Math.abs(seconds) > 3600))) {
-      return reply.code(400).send({ error: 'bad_request', service: 'casa', reason: `action is one of ${TV_ACTIONS.join(', ')}; seek needs seconds (±3600)` });
+    const value = Number(req.body?.value);
+    const bad = (why: string) => reply.code(400).send({ error: 'bad_request', service: 'casa', reason: why });
+    if (!TV_ACTIONS.includes(action)) return bad(`action is one of ${TV_ACTIONS.join(', ')}`);
+    if (action === 'seek' && (!Number.isFinite(seconds) || seconds === 0 || Math.abs(seconds) > 3600)) return bad('seek needs seconds (±3600)');
+    if (action === 'seek_to' && (!Number.isFinite(seconds) || seconds < 0 || seconds > 86_400)) return bad('seek_to needs seconds (0 to 86400)');
+    if (action === 'set_volume' && !(Number.isFinite(value) && value >= 0 && value <= 100)) return bad('set_volume needs value 0 to 100');
+    if ((action === 'set_audio' || action === 'set_subtitle') && !(Number.isInteger(value) && value >= (action === 'set_subtitle' ? -1 : 0) && value < 1000)) {
+      return bad(`${action} needs value: a stream index${action === 'set_subtitle' ? ' (-1 = off)' : ''}`);
     }
     if (!deps.tv?.enabled()) return tvErr(reply, new TvError('not_configured', 'Play on TV is not set up on this casa.'));
     if (!deps.tv.allowControl(p.user)) return reply.code(429).send({ error: 'rate_limited', service: 'tv', reason: 'too many remote presses; slow down' });
     try {
-      await deps.tv.control(p.user, action, seconds);
+      await deps.tv.control(p.user, action, { seconds, value });
       if (action === 'stop') tvAudit(p, `POST ${P}/tv/control`, 'stop', {}, true);
       return { ok: true, action };
     } catch (e) { return tvErr(reply, e); }

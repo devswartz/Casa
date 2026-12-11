@@ -165,11 +165,66 @@ test('Play on TV: body, progress, failure with reason, remote', () => {
   const playing = tvSheetHtml({ status: { name: 'Living Room TV', note: 'The TV is signed in to Jellyfin as devswartz', session: {
     now_playing: { id: 'c', name: 'Arrival', series_name: null, runtime_sec: 6960 }, position_sec: 1200, paused: true, can_volume: false } } });
   assert.match(playing, /Playing on Living Room TV/);
-  assert.match(playing, /20:00 \/ 1:56:00 · Paused/);
+  assert.match(playing, /20:00<\/span><span>Paused<\/span><span>1:56:00/);
   assert.match(playing, /data-tvc="seek" data-s="-30"/);
   assert.doesNotMatch(playing, /volume_up/, 'no volume buttons when the client cannot do volume');
   assert.match(playing, /signed in to Jellyfin as devswartz/);
   assert.match(tvSheetHtml({ status: { session: null } }), /Jellyfin isn't open on the TV/);
+});
+
+// ------------------------------------------------- the remote everywhere ---
+import { tvInlineHtml, tvMiniHtml, tvRemoteHtml } from '../web/assets/movies-view.js';
+const SES = (o = {}) => ({ now_playing: { id: 'm1', name: 'Arrival', series_name: null, series_id: null, runtime_sec: 6960 }, position_sec: 600, paused: false,
+  muted: false, volume: 40, can_seek: true, can_volume: true, can_set_volume: true, can_mute: true, can_audio: true, can_subtitles: true, device: 'tvbox',
+  audio: [{ index: 1, label: 'English TrueHD' }, { index: 3, label: 'French' }], subtitles: [{ index: 4, label: 'English' }], audio_index: 1, subtitle_index: -1,
+  has_queue: false, quiet_sec: 3, unresponsive: false, other: false, your_account: true, ...o });
+
+test('remote: seek bar, ±10/±30, stop, mute, volume, audio and subtitle pickers', () => {
+  const h = tvRemoteHtml(SES());
+  assert.match(h, /type="range" class="mvtv-seek"[^>]*max="6960"[^>]*value="600"/);
+  for (const n of ['-30', '-10', '10', '30']) assert.match(h, new RegExp(`data-tvc="seek" data-s="${n}"`));
+  assert.match(h, /data-tvc="stop"/);
+  assert.match(h, /data-tvc="mute"[^>]*>Mute</);
+  assert.match(h, /data-tvvol/);
+  assert.match(h, /<select data-tvaudio="1"[\s\S]*<option value="1" selected>English TrueHD/);
+  assert.match(h, /<select data-tvsub="1"[\s\S]*<option value="-1" selected>Off/);
+  assert.doesNotMatch(h, /data-tvc="next"|data-tvc="previous"/, 'a movie has no next/previous');
+  assert.match(tvRemoteHtml(SES({ has_queue: true })), /data-tvc="previous"[\s\S]*data-tvc="next"/);
+});
+
+test('remote: only what the TV supports is offered; a quiet TV says so', () => {
+  const h = tvRemoteHtml(SES({ can_volume: false, can_set_volume: false, can_mute: false, can_audio: false, can_subtitles: false, can_seek: false }));
+  assert.doesNotMatch(h, /data-tvc="mute"|volume_|data-tvvol|<select/);
+  assert.match(h, /class="mvtv-seek"[^>]*disabled/);
+  assert.match(tvRemoteHtml(SES({ unresponsive: true, quiet_sec: 400 })), /role="alert">The TV hasn't reported in for 7 minutes/);
+});
+
+test('inline panel shows only for the title that is playing (or its series), never someone else\'s', () => {
+  const st = (o) => ({ name: 'Living Room TV', session: SES(o) });
+  assert.match(tvInlineHtml(st(), 'm1', null, 'Living Room TV'), /Playing on Living Room TV/);
+  assert.equal(tvInlineHtml(st(), 'zzz'), '');
+  const ep = st({ now_playing: { id: 'e1', name: 'Two', series_name: 'Show', series_id: 's1', runtime_sec: 3000 } });
+  assert.match(tvInlineHtml(ep, 's1', 's1', 'TV'), /Show · Two/);
+  assert.equal(tvInlineHtml(st({ other: true, now_playing: null }), 'm1'), '');
+  assert.equal(tvInlineHtml({ session: null }, 'm1'), '');
+});
+
+test('mini bar: title, progress, play/pause and stop; nothing when idle or someone else\'s', () => {
+  const h = tvMiniHtml({ name: 'Living Room TV', session: SES({ paused: true }) });
+  assert.match(h, /Arrival/);
+  assert.match(h, /Paused on Living Room TV/);
+  assert.match(h, /data-tvc="playpause" aria-label="Play"/);
+  assert.match(h, /data-tvc="stop"/);
+  assert.match(h, /data-tvopen/);
+  assert.equal(tvMiniHtml({ session: null }), '');
+  assert.equal(tvMiniHtml({ session: SES({ other: true, now_playing: null }) }), '');
+});
+
+test('gone states are plain words: TV off, Jellyfin closed, Jellyfin unreachable', () => {
+  assert.match(tvSheetHtml({ status: { name: 'Living Room TV', session: null, tv_on: false } }), /TV looks switched off/);
+  assert.match(tvSheetHtml({ status: { session: null, tv_on: true } }), /Playback may have ended/);
+  assert.match(tvSheetHtml({ status: { session: null, error: 'Jellyfin is unreachable (ECONNREFUSED)' } }), /role="alert"[^>]*>\s*<p>Couldn't reach Jellyfin[^<]*ECONNREFUSED/);
+  assert.match(tvSheetHtml({ status: { session: SES({ other: true, now_playing: null }) } }), /Someone else is watching/);
 });
 
 // ------------------------------------------- Play on TV: 415 and series ---

@@ -196,8 +196,9 @@ export interface JfSession {
   Id: string; DeviceName?: string; DeviceId?: string; Client?: string;
   UserId?: string; UserName?: string;
   SupportsRemoteControl?: boolean; SupportedCommands?: string[]; PlayableMediaTypes?: string[];
-  NowPlayingItem?: { Id: string; Name?: string; Type?: string; SeriesName?: string; ParentIndexNumber?: number; IndexNumber?: number; RunTimeTicks?: number };
-  PlayState?: { PositionTicks?: number; IsPaused?: boolean; IsMuted?: boolean; VolumeLevel?: number; CanSeek?: boolean };
+  NowPlayingItem?: { Id: string; Name?: string; Type?: string; SeriesName?: string; SeriesId?: string; ParentIndexNumber?: number; IndexNumber?: number; RunTimeTicks?: number; MediaStreams?: JfStream[] };
+  PlayState?: { PositionTicks?: number; IsPaused?: boolean; IsMuted?: boolean; VolumeLevel?: number; CanSeek?: boolean; AudioStreamIndex?: number; SubtitleStreamIndex?: number };
+  NowPlayingQueue?: Array<{ Id: string }>;
   LastActivityDate?: string;
 }
 
@@ -985,6 +986,11 @@ export class Media {
   /** A general command: VolumeUp, VolumeDown, ToggleMute. */
   async sessionCommand(sessionId: string, command: string): Promise<void> {
     await this.jf(null, `/Sessions/${encodeURIComponent(sessionId)}/Command/${encodeURIComponent(command)}`, { method: 'POST' }, false);
+  }
+
+  /** A general command with arguments: SetVolume {Volume}, SetAudioStreamIndex {Index}, SetSubtitleStreamIndex {Index}. */
+  async sessionCommandWith(sessionId: string, name: string, args: Record<string, string>): Promise<void> {
+    await this.jf(null, `/Sessions/${encodeURIComponent(sessionId)}/Command`, { method: 'POST', body: JSON.stringify({ Name: name, Arguments: args }) }, false);
   }
 
   /**

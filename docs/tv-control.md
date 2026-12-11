@@ -58,3 +58,29 @@ and Vida, never a guest). Render check: `node tools/tv-render/run.mjs`.
 ### Icons: `GET /api/v1/tv/games/:id/icon`
 
 Same gate as the rest (`media`, not a guest). `:id` must be in the box's own games list (checked against a cached list), then casa fetches exactly `/v1/games/<id>/icon` with the bearer (no redirects followed). Images only (png/jpeg/webp/gif), <= 512 KB, cached in memory 10 min, `Cache-Control: private, max-age=3600`, `nosniff`. Unknown id or no icon -> 404; the page then shows a letter tile.
+
+## Remote for a movie playing on the TV (Movies & TV)
+
+Play on TV (`src/tv-play.ts`, `/api/v1/movies/tv`) now carries a full remote that sits where playback was
+started and follows it:
+
+- **The sheet** after pressing Play on TV, **an inline panel** on the movie / episode / series page of the
+  title that is playing, and **a mini bar** (`#mvtvb`, above the tab bar, every screen, hidden while the web
+  player is open) while a TV session is active. One 3 s poll of `GET /tv` feeds all three; between polls the
+  position is interpolated each second. Nothing is polled when nothing plays.
+- Controls: play/pause, seek bar (drag sends `seek_to`), -30/-10/+10/+30, previous/next (only with a queue),
+  stop, mute, vol -/+ , a volume slider (only if the client lists `SetVolume`), audio and subtitle pickers (only
+  if the client lists the command and the item has the tracks). Only what the client supports is drawn.
+- `POST /tv/control {action, seconds?, value?}`: actions `playpause pause unpause stop seek(rel) seek_to(abs)
+  next previous volume_up volume_down mute set_volume(0-100) set_audio(index) set_subtitle(index, -1 off)`.
+  `set_*` go to Jellyfin as `POST /Sessions/{id}/Command` bodies `{Name, Arguments}`; a command the TV client does
+  not list is `409 unsupported` with the reason. Never sends Jellyfin tokens to the browser.
+- `GET /tv` session adds `device, can_set_volume, can_mute, can_audio, can_subtitles, audio[], subtitles[],
+  audio_index, subtitle_index, has_queue, quiet_sec, unresponsive, other`; `tv_on` (HA's reading) when there is no session.
+- **Per person.** The TV session belongs to the account signed in on the TV (Devon's). A person sees and drives it
+  if it is their own Jellyfin user, or if they started the playing item through casa (`starter`, in memory: lost
+  on a casa restart). Anyone else gets `other:true` (no title, no position) and `403 not_yours` on control/home.
+- **Plain failures.** No session: "TV looks switched off" (HA says off) or "Jellyfin isn't open... playback may
+  have ended"; Jellyfin unreachable: the reason; no word from the TV for 3 min: "may be switched off or asleep"
+  (controls stay); a refused press shows its reason in the sheet or a toast.
+- Render check: `PW=<playwright index.mjs> node tools/movies-render/tv.mjs [outdir]` (phone + desktop, mock casa).

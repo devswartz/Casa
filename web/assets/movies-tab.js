@@ -16,11 +16,11 @@
 import {
   backBar, discoverCard, emptyHtml, episodeRow, errorHtml, gridHtml, itemHtml, kindChips,
   libraryHeadHtml, libraryHomeHtml, loadingHtml, moreHtml, normError, requestBody, requestsHtml,
-  nextEpisodeHtml, resumable, seasonsHtml, titleHtml, topBar, tvPlayBody, tvSheetHtml,
-} from './movies-view.js?v=64';
-import { openPlayer } from './movies-player.js?v=64';
-import { wireArt } from './media-view.js?v=64';
-import { wirePhotos } from './photo-viewer.js?v=64';
+  nextEpisodeHtml, resumable, seasonsHtml, titleHtml, topBar, tvInlineHtml, tvMiniHtml, tvPlayBody, tvSheetHtml,
+} from './movies-view.js?v=65';
+import { openPlayer } from './movies-player.js?v=65';
+import { wireArt } from './media-view.js?v=65';
+import { wirePhotos } from './photo-viewer.js?v=65';
 
 const PAGE = 60;
 const P = '/api/v1/movies';
@@ -51,7 +51,7 @@ export function createMoviesTab({ $, api }) {
   const q = (o) => new URLSearchParams(Object.entries(o).filter(([, v]) => v != null && v !== '')).toString();
 
   /** Paint `html`, unless the person has moved on since `at`. */
-  function paint(at, html) { if (at === nav && el()) el().innerHTML = html; }
+  function paint(at, html) { if (at === nav && el()) { el().innerHTML = html; drawInline(); } }
 
   /* -------------------------------------------------------------- screens -- */
   async function home(at) {
@@ -195,8 +195,11 @@ export function createMoviesTab({ $, api }) {
 
   /* ----------------------------------------------------------- play on TV -- */
   // src/tv-play.ts does the work as a job (~25 s); the sheet polls it, then
-  // becomes a small remote. A failure shows its reason; nothing is silent.
-  const TV = { info: null, at: 0, job: null, status: null, err: null, item: null, timer: 0, open: false };
+  // becomes the remote. The same remote also sits on the item page where
+  // playback started (#mvtvi) and in a mini bar (#mvtvb) that stays on every
+  // screen while a TV session is active. One status poll feeds all three; a
+  // failure shows its reason; nothing is silent.
+  const TV = { info: null, at: 0, job: null, status: null, err: null, item: null, timer: 0, open: false, got: 0, drag: false, clock: 0 };
 
   /** Is Play on TV set up? Cached for a minute; an error just hides the button. */
   async function tvOn() {
@@ -207,6 +210,7 @@ export function createMoviesTab({ $, api }) {
     return Boolean((await TV.info).enabled);
   }
   const tvName = () => TV.status?.name || 'Living Room TV';
+  const tvActive = () => Boolean(TV.status?.session?.now_playing && !TV.status.session.other);
 
   function sheet() {
     let s = document.getElementById('mvtv');
@@ -218,16 +222,20 @@ export function createMoviesTab({ $, api }) {
       s.setAttribute('aria-label', 'Play on TV');
       s.innerHTML = '<div class="mvtv-scrim" data-tvx="1"></div><div class="mvtv-card"></div>';
       document.body.appendChild(s);
-      s.onclick = onSheetClick;
+      s.onclick = onRemoteClick;
+      wireRemoteInputs(s);
     }
     return s;
   }
+  /** True while a slider is being dragged or a menu is open: a redraw would snatch it. */
+  const holding = () => TV.drag || Boolean(document.activeElement?.matches?.('.mvtv-pick select'));
   function drawSheet() {
     if (!TV.open) return;
+    if (holding() && TV.job == null) return;
     sheet().querySelector('.mvtv-card').innerHTML = tvSheetHtml({ job: TV.job, status: TV.status, err: TV.err, name: tvName() });
   }
   function closeSheet() {
-    TV.open = false; clearTimeout(TV.timer);
+    TV.open = false;
     document.getElementById('mvtv')?.remove();
   }
   function toast(msg) {
@@ -237,14 +245,65 @@ export function createMoviesTab({ $, api }) {
     setTimeout(() => t.remove(), 3200);
   }
 
+  /** The mini bar: body-level, so it survives tab changes. Hidden while the web player is open. */
+  function drawMini() {
+    let b = document.getElementById('mvtvb');
+    const html = tvActive() && !player && !TV.open ? tvMiniHtml(TV.status) : '';
+    if (!html) { b?.remove(); document.body.classList.remove('mvtvb-on'); return; }
+    if (!b) {
+      b = document.createElement('div');
+      b.id = 'mvtvb'; b.className = 'mvtvb'; b.setAttribute('role', 'region'); b.setAttribute('aria-label', 'Playing on the TV');
+      b.onclick = onRemoteClick;
+      document.body.appendChild(b);
+    }
+    b.innerHTML = html;
+    document.body.classList.add('mvtvb-on');
+  }
+  /** The panel on the page of the title that is playing on the TV (or a series with an episode playing). */
+  function drawInline() {
+    const v = el();
+    const host = v && route.split('/')[1] === 'item' ? v.querySelector('.mv-body') : null;
+    let box = document.getElementById('mvtvi');
+    const html = host && M.item && TV.status ? tvInlineHtml(TV.status, M.item.id, M.item.type === 'Series' ? M.item.id : null, tvName()) : '';
+    if (!html || !host) { box?.remove(); return; }
+    if (holding() && box) return;
+    if (!box) { box = document.createElement('div'); box.id = 'mvtvi'; host.prepend(box); wireRemoteInputs(box); box.onclick = onRemoteClick; }
+    box.innerHTML = html;
+  }
+  const drawAll = () => { drawSheet(); drawMini(); drawInline(); tickClock(); };
+
+  /** Between polls the position keeps moving (unless paused), so the bars are live to the second. */
+  function tickClock() {
+    clearInterval(TV.clock);
+    if (!document.querySelector('[data-tvnow]')) return;
+    const paint = () => {
+      const dt = (Date.now() - TV.got) / 1000;
+      for (const n of document.querySelectorAll('[data-tvnow]')) {
+        const run = Number(n.dataset.tvrun), base = Number(n.dataset.tvpos);
+        const pos = Math.min(run || Infinity, base + (n.dataset.tvpaused === '1' ? 0 : dt));
+        const t = n.querySelector('[data-tvtime]');
+        if (t && !TV.drag) t.textContent = clockText(pos);
+        const r = n.querySelector('.mvtv-seek');
+        if (r && !TV.drag) { r.value = String(Math.floor(pos)); r.style.setProperty('--p', `${run ? (100 * pos) / run : 0}%`); }
+        if (n.classList.contains('mvtvb-p')) n.style.setProperty('--p', `${run ? (100 * pos) / run : 0}%`);
+      }
+    };
+    TV.clock = setInterval(paint, 1000);
+  }
+  const clockText = (sec) => {
+    const s = Math.max(0, Math.floor(sec)), h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), r = s % 60;
+    const p = (n) => String(n).padStart(2, '0');
+    return h ? `${h}:${p(m)}:${p(r)}` : `${m}:${p(r)}`;
+  };
+
   async function playOnTv(id, fromStart = false) {
     TV.open = true; TV.err = null; TV.status = null; TV.item = id;
     TV.job = { state: 'running', step: 'preparing', message: 'Getting the TV box ready…', item_name: '' };
-    drawSheet();
+    drawAll();
     try {
       TV.job = await call(`${P}/tv/play`, { method: 'POST', body: JSON.stringify(tvPlayBody(id, fromStart)) });
-    } catch (e) { TV.job = null; TV.err = e; return drawSheet(); }
-    drawSheet();
+    } catch (e) { TV.job = null; TV.err = e; return drawAll(); }
+    drawAll();
     pollJob();
   }
   function pollJob() {
@@ -253,45 +312,79 @@ export function createMoviesTab({ $, api }) {
     TV.timer = setTimeout(async () => {
       try {
         TV.job = await call(`${P}/tv/jobs/${encodeURIComponent(TV.job.id)}`);
-      } catch (e) { TV.err = e; return drawSheet(); }
+      } catch (e) { TV.err = e; return drawAll(); }
       if (TV.job.state === 'done') {
         toast(TV.job.message);
         await refreshTv();
         return;
       }
-      drawSheet();
+      drawAll();
       pollJob();
     }, 1200);
   }
-  /** The remote's view of the TV: refreshed every 4 s while the sheet is open. */
+  /**
+   * The TV as the remote sees it. Polled every 3 s while the sheet is open or
+   * something is playing (5 s when the tab is in the background), and not at
+   * all when there is nothing to show: the next check is a screen opening or a
+   * Play on TV press.
+   */
   async function refreshTv() {
     clearTimeout(TV.timer);
-    if (!TV.open) return;
-    try { TV.status = await call(`${P}/tv`); TV.err = null; } catch (e) { TV.err = e; }
+    if (!(await tvOn())) return;
+    try { TV.status = await call(`${P}/tv`); TV.err = null; TV.got = Date.now(); } catch (e) { if (TV.open) TV.err = e; else TV.status = { ...(TV.status || {}), error: e.reason || 'casa could not be reached' }; }
     if (TV.job?.state === 'done') TV.job = { ...TV.job, state: 'shown' };
-    drawSheet();
-    TV.timer = setTimeout(refreshTv, 4000);
+    drawAll();
+    if (TV.open || tvActive()) TV.timer = setTimeout(refreshTv, document.hidden ? 5000 : 3000);
   }
   async function tvPost(path, body) {
     try {
       await call(`${P}/tv/${path}`, { method: 'POST', body: JSON.stringify(body || {}) });
+      TV.err = null;
       return true;
-    } catch (e) { TV.err = e; drawSheet(); return false; }
+    } catch (e) {
+      // A refused press is said where the person is looking: the sheet, else a toast.
+      if (TV.open) { TV.err = e; drawAll(); } else toast(e.reason || 'The TV did not answer.');
+      return false;
+    }
   }
-  async function onSheetClick(ev) {
+  const press = async (body) => { if (await tvPost('control', body)) setTimeout(refreshTv, 600); else setTimeout(refreshTv, 1500); };
+
+  async function onRemoteClick(ev) {
     const t = ev.target;
-    if (t.closest('[data-tvx]')) { closeSheet(); return refreshAfterPlay(); }
+    if (t.closest('[data-tvx]')) { closeSheet(); drawMini(); return refreshAfterPlay(); }
+    if (t.closest('[data-tvopen]')) { TV.open = true; TV.job = null; TV.err = null; drawAll(); refreshTv(); return; }
     if (t.closest('[data-tvretry]') && TV.item) return playOnTv(TV.item);
     const c = t.closest('[data-tvc]');
     if (c) {
       c.disabled = true;
-      if (await tvPost('control', { action: c.dataset.tvc, ...(c.dataset.s ? { seconds: Number(c.dataset.s) } : {}) })) setTimeout(refreshTv, 700);
-      return;
+      return press({ action: c.dataset.tvc, ...(c.dataset.s ? { seconds: Number(c.dataset.s) } : {}) });
     }
     if (t.closest('[data-tvhome]')) {
       t.closest('[data-tvhome]').disabled = true;
-      if (await tvPost('home')) { closeSheet(); toast('Stopped. The TV box is back on its home screen.'); refreshAfterPlay(); }
+      if (await tvPost('home')) { closeSheet(); toast('Stopped. The TV box is back on its home screen.'); await refreshTv(); drawAll(); refreshAfterPlay(); }
     }
+  }
+  /** Sliders and menus: send on release / change, and hold redraws while a finger is on them. */
+  function wireRemoteInputs(root) {
+    const rel = () => setTimeout(() => { TV.drag = false; }, 400);
+    root.addEventListener('pointerdown', (ev) => { if (ev.target.closest('.mvtv-seek,.mvtv-vol')) TV.drag = true; });
+    root.addEventListener('pointerup', rel);
+    root.addEventListener('pointercancel', rel);
+    root.addEventListener('input', (ev) => {
+      const r = ev.target.closest('.mvtv-seek,.mvtv-vol');
+      if (!r) return;
+      TV.drag = true;
+      r.style.setProperty('--p', `${(100 * Number(r.value)) / Number(r.max || 1)}%`);
+      const t = r.closest('[data-tvnow]')?.querySelector('[data-tvtime]');
+      if (t && r.matches('.mvtv-seek')) t.textContent = clockText(Number(r.value));
+    });
+    root.addEventListener('change', (ev) => {
+      const t = ev.target;
+      if (t.matches('.mvtv-seek')) { rel(); return press({ action: 'seek_to', seconds: Number(t.value) }); }
+      if (t.matches('.mvtv-vol')) { rel(); return press({ action: 'set_volume', value: Number(t.value) }); }
+      if (t.matches('select[data-tvaudio]')) { t.blur(); return press({ action: 'set_audio', value: Number(t.value) }); }
+      if (t.matches('select[data-tvsub]')) { t.blur(); return press({ action: 'set_subtitle', value: Number(t.value) }); }
+    });
   }
 
   /* --------------------------------------------------------------- router -- */
@@ -316,7 +409,8 @@ export function createMoviesTab({ $, api }) {
   /* --------------------------------------------------------------- events -- */
   function playItem(id, name, sub, opts) {
     player?.close();
-    player = openPlayer({ api, itemId: id, title: name, sub, opts, onClose: () => { player = null; refreshAfterPlay(); } });
+    player = openPlayer({ api, itemId: id, title: name, sub, opts, onClose: () => { player = null; drawMini(); refreshAfterPlay(); } });
+    drawMini();
   }
 
   // Resume points moved while the player was open; redraw what the screen shows.
@@ -392,10 +486,13 @@ export function createMoviesTab({ $, api }) {
   /** Play a title that Discover says is in the library: look it up for its name, then play. */
   function playLibraryItem(id, name) { playItem(id, name, '', {}); }
 
+  // A TV session already running (started earlier, or from another device) gets its bar on any screen.
+  setTimeout(() => { void refreshTv().catch(() => {}); }, 2500);
+
   return {
     /** Called by app.js's router with the whole route, e.g. "movies/item/abc". */
-    show(r) { wire(); go(r); },
-    hide() { clearTimeout(M.poll); nav++; closeSheet(); },
+    show(r) { wire(); go(r); void refreshTv(); },
+    hide() { clearTimeout(M.poll); nav++; closeSheet(); drawMini(); drawInline(); },
     /** Close the player if it is open (the back gesture, a tab change). */
     closePlayer() { player?.close(); },
     playing: () => Boolean(player),
