@@ -113,6 +113,7 @@ export async function startMockBB(o = {}) {
       const c = state.chats.find((x) => raw.includes(Buffer.from(x.guid)));
       return ok(res, msg(c ?? dm, { text: '', isFromMe: true, attachments: [{ guid: 'att-up', mimeType: 'image/png', transferName: 'up.png', totalBytes: 10 }] }));
     }
+    if (p === 'message/react' && state.reactFail) return fail(res, 500, 'The Private API helper did not answer');
     if (p === 'message/react') return ok(res, msg(state.chats.find((x) => x.guid === body.chatGuid), { isFromMe: true, text: `Loved “x”`, associatedMessageGuid: `p:0/${body.selectedMessageGuid}`, associatedMessageType: body.reaction }));
     if ((m = /^message\/([^/]+)\/(edit|unsend)$/.exec(p))) return ok(res, { guid: decodeURIComponent(m[1]) });
     if (p === 'chat/new') {

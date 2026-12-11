@@ -22,7 +22,7 @@ import WebSocket from 'ws';
 import { startMockBB, PNG } from './imessage-mock.mjs';
 
 const { readBBConfig, scrub, backoffMs, BBClient } = await import('../dist/imessage-bb.js');
-const { IMessage, normMessage, normChat, reactionOf, targetOf, normAddress, pushDecision, CATCHUP_PUSH_MAX_AGE_MS } = await import('../dist/imessage.js');
+const { IMessage, normMessage, normChat, reactionOf, targetOf, normAddress, pushDecision, clipText, CATCHUP_PUSH_MAX_AGE_MS } = await import('../dist/imessage.js');
 const { registerIMessageRoutes, imessageSocket, parseRange, safeType } = await import('../dist/imessage-routes.js');
 const V = await import('../web/assets/imessage-view.js');
 
@@ -790,6 +790,254 @@ test('staging helpers: sizes, send-button rule, oversize files are staged with a
       await page.evaluate(() => { const dt = new DataTransfer(); dt.setData('text/plain', 'hello'); document.querySelector('[data-text]').dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true })); });
       assert.equal(await page.locator('.imt').count(), 0);
       assert.equal(await page.locator('[data-send]').isDisabled(), true, 'empty composer: send disabled');
+    } finally { await browser.close(); await web.close(); await r.done(); }
+  });
+}
+
+/* ------------------------------------------------------------------- emoji */
+
+const E = await import('../web/assets/imessage-emoji.js');
+const FAMILY = '👨‍👩‍👧‍👦', FLAG = '🇺🇸', THUMB = '👍🏽', HEART = '❤️', PRIDE = '🏳️‍🌈';
+
+test('emoji set: built in, every category filled, compact, no network', async () => {
+  const { readFileSync, statSync } = await import('node:fs');
+  const dir = new URL('../web/assets/', import.meta.url).pathname;
+  assert.deepEqual(E.EMOJI_CATS.map((c) => c.id), ['smileys', 'people', 'animals', 'food', 'activities', 'travel', 'objects', 'symbols', 'flags']);
+  for (const c of E.EMOJI_CATS) assert.ok(E.byCategory(c.id).length >= 50, `${c.id} has emoji`);
+  assert.ok(E.allEmoji().length > 1200);
+  assert.ok(statSync(`${dir}imessage-emoji-data.js`).size < 100_000, 'data under 100 KB');
+  assert.doesNotMatch(readFileSync(`${dir}imessage-emoji-data.js`, 'utf8') + readFileSync(`${dir}imessage-emoji.js`, 'utf8'), /https?:\/\//, 'no CDN or network');
+  const seen = new Set(E.allEmoji().map((x) => x.e));
+  for (const e of ['😀', '👍', HEART, FAMILY, PRIDE, FLAG, '🔥', '🎉', '🍕', '✈️']) assert.ok(seen.has(e), `${e} present`);
+});
+
+test('emoji search: by name and keyword; skin tones; recents in localStorage (and a broken store is harmless)', () => {
+  assert.ok(E.searchEmoji('grin')[0].name.includes('grinning'));
+  assert.ok(E.searchEmoji('thumbsup').some((x) => x.e === '👍'));
+  assert.ok(E.searchEmoji('heart eyes').some((x) => x.e === '😍'), 'every word must match');
+  assert.ok(E.searchEmoji('pizza').some((x) => x.e === '🍕'));
+  assert.deepEqual(E.searchEmoji('zzzzqqq'), []);
+  assert.deepEqual(E.searchEmoji('  '), []);
+  const thumb = E.allEmoji().find((x) => x.e === '👍');
+  assert.equal(E.withTone(thumb, 3), '👍🏽');
+  assert.equal(E.withTone(thumb, 0), '👍');
+  assert.equal(E.withTone(E.allEmoji().find((x) => x.e === '😀'), 4), '😀', 'a face takes no tone');
+  assert.equal(E.withTone('✌️', 2), '✌🏼', 'variation selector dropped before the tone');
+  const mem = new Map(); const store = { getItem: (k) => mem.get(k) ?? null, setItem: (k, v) => mem.set(k, v) };
+  assert.deepEqual(E.loadRecents(store), []);
+  E.pushRecent(store, '😀'); E.pushRecent(store, FAMILY); E.pushRecent(store, '😀');
+  assert.deepEqual(E.loadRecents(store), ['😀', FAMILY], 'newest first, no duplicates');
+  for (let i = 0; i < 40; i++) E.pushRecent(store, String.fromCodePoint(0x1F600 + i));
+  assert.equal(E.loadRecents(store).length, E.RECENT_MAX);
+  mem.set(E.RECENT_KEY, '{not json'); assert.deepEqual(E.loadRecents(store), []);
+  assert.deepEqual(E.loadRecents(null), []);
+  assert.doesNotThrow(() => E.pushRecent({ getItem: () => { throw new Error('x'); }, setItem: () => { throw new Error('x'); } }, '😀'));
+});
+
+test(':shortcode: found only when typed right before the caret; matches by name and alias; insert keeps text around it', () => {
+  assert.deepEqual(E.shortcodeAt('hi :smi', 7), { start: 3, end: 7, query: 'smi' });
+  assert.deepEqual(E.shortcodeAt(':fire', 5), { start: 0, end: 5, query: 'fire' });
+  assert.equal(E.shortcodeAt('meet at 12:30', 13), null, 'a time is not a shortcode');
+  assert.equal(E.shortcodeAt('see http://x', 8), null);
+  assert.equal(E.shortcodeAt('hi :s', 5), null, 'needs two letters');
+  assert.equal(E.shortcodeAt('hi :smile and more', 3 + 6 + 4), null, 'caret must be right after it');
+  const m = E.shortcodeMatches('smi');
+  assert.ok(m.length > 1 && m.length <= 8 && m.every((x) => /smi/.test(x.code)));
+  assert.equal(E.shortcodeMatches('thumbs')[0].e, '👍', 'name starts with it, best first');
+  assert.equal(E.shortcodeMatches('+1')[0].e, '👍');
+  assert.equal(E.shortcodeMatches('fire')[0].e, '🔥');
+  assert.deepEqual(E.shortcodeMatches('x'), []);
+  const a = E.insertAt('hi :smi there', 3, 7, '😀');
+  assert.deepEqual(a, { value: 'hi 😀 there', caret: 3 + '😀'.length });
+  assert.deepEqual(E.insertAt('abc', 1, 2, FAMILY), { value: `a${FAMILY}c`, caret: 1 + FAMILY.length }, 'replaces the selection');
+  assert.deepEqual(E.insertAt('', undefined, undefined, '😀'), { value: '😀', caret: 2 });
+});
+
+test('emoji text is never cut in the middle: clip (view and server), ZWJ, flags, tones, variation selectors', () => {
+  const cases = [FAMILY, FLAG, THUMB, HEART, PRIDE, '5️⃣', '😀'];
+  for (const e of cases) {
+    const s = `${'a'.repeat(4)}${e}${'b'.repeat(10)}`;
+    for (const n of [5, 6]) {
+      for (const out of [E.clip(s, n), V_clip(s, n)]) {
+        assert.ok(!/[\ud800-\udbff]$|^[\udc00-\udfff]/.test(out.replace(/…$/, '')), `no lone surrogate for ${e} at ${n}`);
+        const cut = out.replace(/…$/, '');
+        const stripped = cut.slice(4);
+        assert.ok(stripped === '' || stripped.startsWith(e) || !e.startsWith(stripped), `${e} not split at ${n}: ${JSON.stringify(out)}`);
+      }
+    }
+  }
+  assert.equal(E.clip(`aaa${FAMILY}bb`, 4), 'aaa…');
+  assert.equal(E.clip(FAMILY.repeat(4), 3), `${FAMILY}${FAMILY}…`);
+  assert.equal(E.clip(FAMILY.repeat(3), 3), FAMILY.repeat(3), 'exactly 3 characters: kept');
+  assert.equal(E.clip('short', 90), 'short');
+  assert.equal(E.clip(`${FAMILY}${FAMILY}${FAMILY}x`, 3, ''), FAMILY.repeat(3));
+  const long = (FAMILY + FLAG + THUMB).repeat(80);
+  const body = pushDecision({ message: { kind: 'message', text: long, from_me: false, sender: { name: 'A' }, attachments: [], at: Date.now() }, chat: { is_group: false, name: 'A' }, ageMs: 0, muted: false, viewing: false, hideText: false, enabled: true }).body;
+  assert.ok(/…$/.test(body) && [...new Intl.Segmenter().segment(body)].length === 180, 'push body is 180 characters');
+  assert.ok(!/[\ud800-\udbff]…$/.test(body), 'push body never ends in half a pair');
+  assert.equal(clipText(`${'x'.repeat(179)}${FAMILY}`, 180), `${'x'.repeat(179)}${FAMILY}`, 'under the limit in characters though over in UTF-16 units: kept whole');
+});
+function V_clip(s, n) { return clipText(s, n); }
+
+test('emoji-only messages: 1-3 emoji are big, anything else is a normal bubble', () => {
+  for (const [t, n] of [['😀', 1], ['😀😂', 2], [`${FAMILY} ${FLAG} ${THUMB}`, 3], [HEART, 1], ['5️⃣', 1], [PRIDE, 1], [' 🎉 ', 1]]) assert.equal(E.emojiOnlyCount(t), n, t);
+  for (const t of ['😀😀😀😀', 'hi 😀', '1', '12', '©', 'a', '', '😀!', 'ok']) assert.equal(E.emojiOnlyCount(t), 0, JSON.stringify(t));
+  const o = { reactions: new Map(), byGuid: new Map(), group: false, last: false, privateApi: true };
+  const html = (text, extra = {}) => V.messageHtml({ guid: 'g1', text, from_me: true, attachments: [], at: Date.now(), ...extra }, o);
+  assert.match(html('😂'), /class="imbubble imbig n1"/);
+  assert.match(html('🎉🎉'), /imbig n2/);
+  assert.doesNotMatch(html('hello 😂'), /imbig/);
+  assert.doesNotMatch(html('😂', { subject: 'Re' }), /imbig/);
+  assert.doesNotMatch(html('😂', { unsent: true }), /imbig/);
+  // they stay intact in the list preview, bubbles, quotes and the new-message rows
+  assert.match(V.chatRowHtml({ guid: 'c', name: 'Mum 🌷', participants: [{ address: '+1' }], last: { text: `Love you ${FAMILY}`, from_me: true, at: 1 } }, { now: 2 }), new RegExp(`You: Love you ${FAMILY}`));
+  assert.match(V.chatRowHtml({ guid: 'c', name: 'Mum 🌷', participants: [{ address: '+1' }], last: { text: 'x', at: 1 } }, { now: 2 }), /Mum 🌷/);
+  assert.match(V.messageHtml({ guid: 'g2', text: 'ok', from_me: false, attachments: [], at: 1, reply_to: 'q' }, { ...o, byGuid: new Map([['q', { guid: 'q', text: FAMILY.repeat(120), from_me: true }]]) }), new RegExp(`${FAMILY}…`), 'a long quote is cut between emoji');
+  assert.equal(V.avatarHtml({ name: '🌷 Garden club', participants: [{ address: 'x' }] }).includes('>🌷<'), true, 'an emoji-led name shows its emoji');
+  assert.match(V.avatarHtml({ name: '𝓙ane Doe', participants: [{ address: 'x' }] }), />𝓙D</, 'astral letters are whole');
+  assert.match(V.hl(`Pizza 🍕 night`, '🍕'), /<mark>🍕<\/mark>/);
+});
+
+test('picker and shortcode markup: categories, search, recents, tone; suggestions are escaped', () => {
+  const h = V.pickerHtml({ recents: ['😀', FAMILY], tone: 0 });
+  for (const c of E.EMOJI_CATS) assert.match(h, new RegExp(`data-cat="${c.id}"`));
+  assert.match(h, /data-cat="recent"/); assert.match(h, /Recently used/);
+  assert.equal((h.match(/data-emocat=/g) || []).length, 10, 'a tab per category plus recents');
+  assert.equal((h.match(/data-tone=/g) || []).length, 6);
+  assert.doesNotMatch(V.pickerHtml({ recents: [] }), /data-cat="recent"/);
+  const t = V.pickerHtml({ tone: 3 });
+  assert.match(t, /data-e="👍🏽"/); assert.match(t, /aria-pressed="true"/);
+  const s = V.pickerHtml({ q: 'pizza' });
+  assert.match(s, /data-e="🍕"/); assert.doesNotMatch(s, /data-emocat/, 'no tabs while searching');
+  assert.match(V.pickerHtml({ q: '<b>zzzqq' }), /No emoji match “&lt;b&gt;zzzqq”/);
+  const sc = V.shortcodeHtml(E.shortcodeMatches('thumbs'), 0);
+  assert.match(sc, /class="imsc-i sel"/); assert.match(sc, /data-scpick="1"/); assert.match(sc, /:thumbsup:|:thumbs_up_sign:/);
+});
+
+test('sending emoji through BlueBubbles keeps every code point (ZWJ, surrogate pairs, variation selectors, tones)', async () => {
+  const r = await rig();
+  try {
+    await r.im.probe();
+    const g = encodeURIComponent('iMessage;-;+15550100001');
+    const text = `${FAMILY} ${FLAG} ${THUMB} ${HEART} ${PRIDE} 5️⃣ 𝓙 日本語\nline 2 😀`;
+    const sent = await r.req('POST', `/api/v1/imessage/chats/${g}/send`, { text });
+    assert.equal(sent.status, 200);
+    assert.equal(r.mock.state.calls.filter((c) => c.path === '/api/v1/message/text').at(-1).body.message, text, 'BlueBubbles received the exact text');
+    assert.equal(sent.json().message.text, text, 'and it comes back the same');
+    const sub = await r.req('POST', `/api/v1/imessage/chats/${g}/send`, { text: 'x', subject: `${'s'.repeat(199)}${FAMILY}` });
+    assert.equal(sub.status, 200);
+    const sb = r.mock.state.calls.filter((c) => c.path === '/api/v1/message/text').at(-1).body.subject;
+    assert.ok(!/[\ud800-\udbff]$/.test(sb) && sb.length <= 200 + FAMILY.length, 'subject not cut inside an emoji');
+    const th = await r.req('GET', `/api/v1/imessage/chats/${g}/messages?limit=5`);
+    assert.ok(th.json().messages.some((m) => m.text === text));
+    // a tapback still reaches BlueBubbles
+    assert.equal((await r.req('POST', `/api/v1/imessage/chats/${g}/react`, { target: 'msg-5', type: 'laugh' })).status, 200);
+    assert.equal(r.mock.state.calls.filter((c) => c.path === '/api/v1/message/react').at(-1).body.reaction, 'laugh');
+    assert.equal((await r.req('POST', `/api/v1/imessage/chats/${g}/react`, { target: 'msg-5', type: 'bogus' })).status, 400);
+  } finally { await r.done(); }
+});
+
+{
+  const { existsSync } = await import('node:fs');
+  const { createRequire } = await import('node:module');
+  let pw2 = null;
+  try { pw2 = createRequire('/home/agent/x32-simulator/package.json')('playwright'); } catch { /* none */ }
+  const HAVE2 = pw2 && existsSync(pw2.chromium.executablePath());
+  test('real browser: emoji picker inserts at the caret and keeps focus, :shortcodes complete, big emoji bubble, right-click tapback', { skip: !HAVE2 && 'playwright/chromium not available' }, async () => {
+    const r = await rig();
+    const { readFileSync } = await import('node:fs');
+    const WEB = new URL('../web/', import.meta.url).pathname;
+    await r.im.probe();
+    r.mock.state.addMessage('iMessage;-;+15550100001', { text: '🎉', isFromMe: false });
+    const web = Fastify();
+    web.get('/', async (_q, rep) => rep.type('text/html').send(`<!doctype html><meta charset=utf-8><link rel=stylesheet href=/w/assets/imessage.css><body style="margin:0;background:#0d1016;color:#e8ecf2;font:14px system-ui"><section id="view-imessage" class="view imui" style="height:860px"></section>
+      <script type=module>import { createIMessage } from '/w/assets/imessage-view.js';
+      const api = (p, o = {}) => fetch(p, typeof o.body === 'string' ? { ...o, headers: { 'content-type': 'application/json', ...o.headers } } : o); const apiJson = async (p, o) => { const r = await api(p, o); if (!r.ok) throw new Error(p + ' ' + r.status); return r.json(); };
+      window.IM = createIMessage({ host: () => document.getElementById('view-imessage'), api, apiJson, go: (x) => { location.hash = x; IM.show(x); } }); IM.show(location.hash.slice(1) || 'imessage'); window.ready = true;</script>`));
+    web.get('/w/*', async (q, rep) => { const f = join(WEB, q.params['*']); return rep.type(f.endsWith('.css') ? 'text/css' : 'text/javascript').send(readFileSync(f)); });
+    web.all('/api/*', async (q, rep) => { const x = await r.app.inject({ method: q.method, url: q.url, payload: q.body, headers: { 'content-type': q.headers['content-type'] || 'application/json' } }); return rep.code(x.statusCode).headers({ 'content-type': x.headers['content-type'] }).send(x.rawPayload); });
+    await web.listen({ port: 0, host: '127.0.0.1' });
+    const url = `http://127.0.0.1:${web.server.address().port}/`;
+    const browser = await pw2.chromium.launch();
+    try {
+      const page = await browser.newPage({ viewport: { width: 1400, height: 860 } });
+      await page.goto(`${url}#imessage/${encodeURIComponent('iMessage;-;+15550100001')}`);
+      await page.waitForSelector('[data-text]');
+      const ta = page.locator('[data-text]');
+      // picker: open, search, pick in the middle of the text
+      await ta.fill('hello world'); await ta.evaluate((el) => el.setSelectionRange(5, 5));
+      await page.locator('[data-emoji]').click();
+      await page.waitForSelector('.imemo');
+      assert.ok(await page.locator('[data-emosearch]').evaluate((el) => el === document.activeElement), 'search box is focused');
+      assert.equal(await page.locator('.imemo-tab').count(), 9);
+      await page.locator('.imemo-tab').nth(4).click();
+      await page.screenshot({ path: '/tmp/imessage-emoji-picker.png' });
+      await page.locator('[data-emosearch]').fill('pizza');
+      await page.locator('.imemo-e[data-e="🍕"]').click();
+      assert.equal(await page.locator('.imemo').count(), 0, 'closes on pick');
+      assert.equal(await ta.inputValue(), 'hello🍕 world', 'inserted at the caret');
+      assert.ok(await ta.evaluate((el) => el === document.activeElement), 'textarea keeps focus');
+      assert.equal(await ta.evaluate((el) => el.selectionStart), 'hello🍕'.length);
+      assert.deepEqual(JSON.parse(await page.evaluate(() => localStorage.getItem('casa.imessage.emoji.recent'))), ['🍕']);
+      // recents row, Escape, outside click
+      await page.locator('[data-emoji]').click();
+      assert.equal(await page.locator('[data-cat="recent"] .imemo-e').first().getAttribute('data-e'), '🍕');
+      await page.keyboard.press('Escape');
+      assert.equal(await page.locator('.imemo').count(), 0, 'Esc closes');
+      assert.ok(await ta.evaluate((el) => el === document.activeElement), 'and returns to the composer');
+      await page.locator('[data-emoji]').click();
+      await page.locator('.imhead').click();
+      assert.equal(await page.locator('.imemo').count(), 0, 'outside tap closes');
+      // skin tone sticks
+      await page.locator('[data-emoji]').click();
+      await page.locator('[data-tone="3"]').click();
+      await page.locator('[data-emosearch]').fill('thumbs up');
+      assert.match(await page.locator('.imemo-e').first().getAttribute('data-e'), /👍🏽/);
+      await page.keyboard.press('Escape');
+      // :shortcode
+      await ta.fill(''); await ta.focus();
+      await page.keyboard.type('great :fire');
+      await page.waitForSelector('.imsc');
+      assert.equal(await page.locator('.imsc-i').first().locator('.imsc-e').innerText(), '🔥');
+      await page.screenshot({ path: '/tmp/imessage-emoji-shortcode.png' });
+      await page.keyboard.press('Tab');
+      assert.equal(await ta.inputValue(), 'great 🔥', 'Tab inserts');
+      assert.equal(await page.locator('.imsc').count(), 0);
+      const before = r.mock.state.calls.filter((c) => c.path === '/api/v1/message/text').length;
+      await page.keyboard.type(' :thumbsup');
+      await page.waitForSelector('.imsc');
+      await page.keyboard.press('Enter');
+      assert.match(await ta.inputValue(), /^great 🔥 👍/, 'Enter inserts and does not send');
+      assert.equal(r.mock.state.calls.filter((c) => c.path === '/api/v1/message/text').length, before);
+      await page.keyboard.type(' :sm'); await page.waitForSelector('.imsc');
+      await page.keyboard.press('Escape');
+      assert.equal(await page.locator('.imsc').count(), 0, 'Esc closes the list');
+      await ta.fill('at 12:30'); assert.equal(await page.locator('.imsc').count(), 0, 'times are left alone');
+      await ta.fill(':grinning'); await page.waitForSelector('.imsc');
+      await page.locator('.imsc-i').first().click();
+      assert.equal(await ta.inputValue(), '😀');
+      assert.ok(!(await ta.inputValue()).includes(':'));
+      // send emoji text: bytes survive
+      await ta.fill(`${FAMILY} ${THUMB}`); await page.keyboard.press('Enter');
+      await waitFor(() => r.mock.state.calls.some((c) => c.path === '/api/v1/message/text' && c.body.message === `${FAMILY} ${THUMB}`), 4000, 'emoji text reached BlueBubbles');
+      await waitFor(async () => (await page.locator('.imbubble.imbig.n2').count()) >= 1, 4000, 'sent emoji bubble is big');
+      // emoji-only message from them is big, with no bubble colour
+      await waitFor(async () => (await page.locator('.imbubble.imbig.n1').count()) >= 1, 4000, 'big emoji');
+      const bg = await page.locator('.imbubble.imbig').first().evaluate((el) => getComputedStyle(el).backgroundColor);
+      assert.equal(bg, 'rgba(0, 0, 0, 0)');
+      assert.ok(await page.locator('.imbubble.imbig.n1').first().evaluate((el) => parseFloat(getComputedStyle(el).fontSize)) > 40);
+      await page.screenshot({ path: '/tmp/imessage-emoji-bubbles.png' });
+      // right-click on a bubble: tapback row, picks send via BlueBubbles
+      await page.locator('.imbubble').first().click({ button: 'right' });
+      await page.waitForSelector('.impick');
+      assert.equal(await page.locator('.impick [data-tap]').count(), 6);
+      await page.locator('[data-tap="laugh"]').click();
+      await waitFor(() => r.mock.state.calls.some((c) => c.path === '/api/v1/message/react' && c.body.reaction === 'laugh'), 4000, 'tapback sent');
+      // a refusal is shown plainly
+      r.mock.state.reactFail = true;
+      await page.locator('.imbubble').first().click({ button: 'right' });
+      await page.locator('[data-tap="love"]').click();
+      await page.waitForSelector('.imtoast');
     } finally { await browser.close(); await web.close(); await r.done(); }
   });
 }

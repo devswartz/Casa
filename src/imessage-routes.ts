@@ -192,7 +192,7 @@ export function registerIMessageRoutes(app: FastifyInstance, d: IMessageRouteDep
     sub.post('/api/v1/imessage/chats/:guid/attachment', { bodyLimit: UPLOAD_MAX_BYTES }, guard(async (req) => {
       const data = req.body as Buffer;
       if (!Buffer.isBuffer(data) || data.length === 0) throw new IMError(400, 'invalid', 'Send the file as the request body');
-      const name = String(Q(req).name ?? 'attachment').replace(/[/\\\0]/g, '_').slice(0, 200) || 'attachment';
+      const name = String(Q(req).name ?? 'attachment').replace(/[/\\\0]/g, '_').slice(0, 200).replace(/[\ud800-\udbff]$/, '') || 'attachment';
       const m = await im.sendAttachment(P(req).guid, { name, type: String(req.headers['content-type'] ?? '').split(';')[0] || 'application/octet-stream', data });
       audit(req, 'POST /api/v1/imessage/attachment');
       return { message: m };

@@ -9,7 +9,7 @@
  * File, it is never read into memory here.
  * FAILS VISIBLY: every refusal is the server's own reason, per file, with Retry.
  */
-import { esc, fmtSize } from './library-viewer.js?v=72';
+import { esc, fmtSize } from './library-viewer.js?v=73';
 
 export const DEFAULT_PROJECT = 'Uploads';
 /** Cloudflare (free plan) refuses a request body over 100 MB at the edge, before casa sees it. */

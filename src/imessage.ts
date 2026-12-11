@@ -84,6 +84,15 @@ export interface Chat {
 
 const REACTIONS = ['love', 'like', 'dislike', 'laugh', 'emphasize', 'question', 'emoji'];
 
+const GRAPHEMES = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+/** At most `max` visible characters, "…" when cut. Never splits a surrogate pair, a ZWJ sequence, a flag,
+ *  a skin tone or a variation selector (a plain .slice() on UTF-16 units does). */
+export function clipText(s: string, max: number, ell = '…'): string {
+  if (s.length <= max) return s;
+  const g = [...GRAPHEMES.segment(s)];
+  return g.length <= max ? s : `${g.slice(0, Math.max(0, ell ? max - 1 : max)).map((x) => x.segment).join('')}${ell}`;
+}
+
 /** BlueBubbles gives tapbacks as numbers (2000-2006 add, 3000-3006 remove) or as strings ("love", "-love"). */
 export function reactionOf(t: unknown, emoji?: unknown): { type: string; remove: boolean } | null {
   if (typeof t === 'number') {
@@ -216,7 +225,7 @@ export function pushDecision(i: PushInput): { push: false; why: string } | { pus
   if (m.kind === 'reaction' && m.reaction) body = `${m.reaction.remove ? 'Removed a' : 'Reacted'} ${m.reaction.emoji || TAPBACK_WORD[m.reaction.type] || 'tapback'}${m.text ? ` · ${m.text}` : ''}`;
   if (!body && m.attachments.length) body = attachmentWords(m.attachments);
   if (!body) body = 'New message';
-  return { push: true, title, body: body.length > 180 ? `${body.slice(0, 179)}…` : body };
+  return { push: true, title, body: clipText(body, 180) };
 }
 const TAPBACK_WORD: Record<string, string> = { love: '♥', like: '👍', dislike: '👎', laugh: 'Ha ha', emphasize: '‼', question: '?' };
 function attachmentWords(a: Attachment[]): string {
@@ -433,7 +442,7 @@ export class IMessage {
    */
   private sendFailure(e: unknown, o: { sms: boolean; number?: boolean }): unknown {
     if (!(e instanceof IMError)) return e;
-    const detail = e.message.replace(/\s+/g, ' ').slice(0, 200);
+    const detail = clipText(e.message.replace(/\s+/g, ' '), 200);
     if (e.code === 'unreachable') {
       if (/did not answer/.test(e.message)) return new IMError(504, 'timeout', 'The Mac took too long to answer, so it is not known whether the message went out. Look in the conversation (and Messages on the Mac) before you retry, so it is not sent twice.');
       return new IMError(502, 'unreachable', `casa cannot reach the Mac, so nothing was sent. Check that the Mac is on, awake, and that BlueBubbles is running, then Retry. (${detail})`);
@@ -621,7 +630,7 @@ export class IMessage {
     if (b.reply_to || b.effect || b.subject) this.needPrivate(b.reply_to ? 'Replying in a thread' : b.effect ? 'A send effect' : 'A subject line');
     if (typeof b.reply_to === 'string' && b.reply_to) { body.selectedMessageGuid = b.reply_to; body.partIndex = Number(b.part) || 0; }
     if (typeof b.effect === 'string' && /^com\.apple\.[\w.]+$/.test(b.effect)) body.effectId = b.effect;
-    if (typeof b.subject === 'string' && b.subject.trim()) body.subject = b.subject.slice(0, 200);
+    if (typeof b.subject === 'string' && b.subject.trim()) body.subject = clipText(b.subject, 200, '');
     const m = await this.run((bb) => bb.post<Raw>('message/text', body)).catch((e) => { throw this.sendFailure(e, { sms: /^(SMS|RCS)/i.test(guid) }); });
     this.chats = null;
     return normMessage(m ?? {}, this.nameOf, guid);

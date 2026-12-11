@@ -112,8 +112,36 @@ Other knobs: `CASA_IMESSAGE_PUSH_TO` (default `devon`), `CASA_IMESSAGE_CACHE_MB`
   Edited / unsent states, link cards, images (thumbnail, tap for full), video,
   audio, files. Hover (desktop) or tap (phone) a bubble for its actions:
   tapback, reply, copy, edit (own, 15 min), undo send (own, 2 min).
+  **Tapbacks** (love, like, dislike, laugh, emphasize, question; Private API,
+  `message/react`) can be sent three ways: the ♡ on hover/tap, **right-click**
+  a bubble (desktop), or **press and hold** it (touch). Tapping your current
+  tapback again removes it. A refusal (Private API off, Mac error) shows as a
+  toast with the reason, never silently.
 - **Compose**: Enter sends, Shift+Enter newline (phones: the send button),
   placeholder and send colour say iMessage vs Text Message.
+- **Emoji** (`web/assets/imessage-emoji.js` + `imessage-emoji-data.js`, ~37 KB,
+  built in: no network, no CDN; generated from the Unicode emoji code points and
+  names, plus a hand-kept list of ZWJ sequences, keycaps and ~100 flags).
+  - 🙂 beside the input (thread and New message) opens a popover (a bottom sheet
+    on a phone): search by name or keyword ("thumbsup", "heart eyes"), tabs for
+    smileys, people, animals, food, activities, travel, objects, symbols, flags,
+    a **Recently used** row (24, `localStorage` `casa.imessage.emoji.recent`),
+    and a skin-tone choice (`casa.imessage.emoji.tone`; applies to people emoji).
+    A pick inserts **at the caret** (over a selection), keeps the input focused
+    and closes the popover; Esc or a tap outside closes it too.
+  - **`:shortcode`**: typing `:smi` (two letters or more, at the start of a word,
+    so "12:30" and "http://" are left alone) lists up to 8 matches above the
+    input; ↑/↓ move, **Tab or Enter** inserts (Enter does not send while the list
+    is open), a tap inserts, Esc dismisses. Names are the Unicode names
+    (`:thumbs_up_sign:`) plus common aliases (`:thumbsup:`, `:+1:`, `:fire:`, `:joy:`).
+  - **1-3 emoji only** messages are drawn large with no bubble, like iMessage.
+  - **Text is never cut inside an emoji.** Server: `clipText()` in
+    `src/imessage.ts` (push body, send subject, error detail) and the view's
+    `clip()` (reply/quote previews) cut on grapheme boundaries, so a surrogate
+    pair, ZWJ family, flag, skin tone or variation selector stays whole. Sent
+    text goes to BlueBubbles as UTF-8 JSON untouched (the test sends a family,
+    flag, tone, heart, rainbow flag, keycap and astral letters and checks the
+    bytes that arrive). List previews are cut by CSS, not by code.
 - **Attachments are staged, never sent on paste.** ＋ (pick), paste and
   drag-drop (≤ 100 MB each, several at once) put files in a tray above the
   input: thumbnails for images, name + size chips for other files, each with
