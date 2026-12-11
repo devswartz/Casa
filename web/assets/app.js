@@ -39,7 +39,7 @@ import { DraftStore, draftKey, guardComposerFocus, patchComposer, restoreText } 
 import { goBack, goTo, replaceWith } from './claude-nav.js?v=64';
 import { ChatCache, earlierQuery, syncQuery } from './claude-cache.js?v=64';
 import { askManagerDraft, composerChipsHtml, limitBanner, readAlongHtml, sessionSheetHtml } from './session-sheet.js?v=64';
-import { loadAgentPrefs, saveAgentPrefs } from './agent-visibility.js?v=64';
+import { loadAgentPrefs, localAgentPrefs, pickAgentPrefs, saveAgentPrefs } from './agent-visibility.js?v=64';
 import { meterHtml, settingsHtml, sideUsageHtml, usageHtml } from './usage-view.js?v=64';
 import { alertsHtml } from './alerts-view.js?v=64';
 import { mountFun } from './fun-view.js?v=64';
@@ -1767,7 +1767,7 @@ const CL = {
   form: {}, sending: false,
   np: { form: {}, st: {}, browse: null }, // New project: the form's values and {busy, error}
   closed: {}, // list groups the viewer collapsed, by key; outlives every repaint
-  agents: loadAgentPrefs(),   // 'Hide agents that report to a manager' (this device, agent-visibility.js)
+  agents: loadAgentPrefs(),   // 'Hide agents that report to a manager' (this device's copy; the account's choice replaces it, claudeSyncAgentPrefs)
   ui: { edit: false, older: false, agentsPanel: false, agentsOpen: {} }, // the home's Projects section in Edit (Archive / Hide project on each row)
   team: null, teamTimer: 0, teamSaved: null, // the open session's team (strip, worker head)
   follow: null, listY: null, sideY: 0, // see claude-scroll.js / claude-nav.js
@@ -1855,6 +1855,27 @@ async function probeClaude() {
     if (r.ok) CL.ov = await r.json();
   } catch { CL.available = false; }
   renderTabs();
+  if (CL.available) claudeSyncAgentPrefs();
+}
+
+/**
+ * 'Hide agents' is the account's choice (GET/PUT /api/v1/claude/view-prefs).
+ * This device's copy paints first; the server's replaces it. An account that
+ * never chose takes this device's old per-device choice.
+ */
+async function claudeSyncAgentPrefs() {
+  try {
+    const d = await apiJson('/api/v1/claude/view-prefs');
+    const { prefs, push } = pickAgentPrefs(d.hide_agents, localAgentPrefs());
+    CL.agents = prefs; saveAgentPrefs(prefs);
+    if (push) claudePutAgentPrefs(prefs);
+    claudeRepaintLists();
+  } catch { /* offline or an older server: this device's copy stands */ }
+}
+function claudePutAgentPrefs(p) {
+  api('/api/v1/claude/view-prefs', { method: 'PUT', body: JSON.stringify({ hide_agents: p }) })
+    .then((r) => { if (!r.ok) banner(`'Hide agents' was not saved to your account (${r.status}); it applies on this device only.`); })
+    .catch(() => banner("'Hide agents' was not saved to your account (offline); it applies on this device only."));
 }
 
 function claudeSocket() {
@@ -2692,6 +2713,7 @@ function claudeWire(el) {
     // Update when idle, the gentle way (op pause) and its inline Cancel confirm.
     const rp = t.closest('[data-rpause],[data-rpause-cancel],[data-rpause-stop],[data-rpause-keep]');
     if (rp) { if (!rp.disabled) runnerPauseClick(rp); return; }
+    if (t.closest('[data-agents-quick]')) { CL.agents = { ...CL.agents, on: !CL.agents.on }; saveAgentPrefs(CL.agents); claudePutAgentPrefs(CL.agents); claudeRepaintLists(); return; }
     if (t.closest('[data-agents-prefs]')) { CL.ui.agentsPanel = !CL.ui.agentsPanel; claudeRepaintLists(); return; }
     const agt = t.closest('[data-agents-toggle]');
     if (agt) { const id = agt.dataset.agentsToggle; CL.ui.agentsOpen[id] = !CL.ui.agentsOpen[id]; claudeRepaintLists(); return; }
@@ -2701,7 +2723,7 @@ function claudeWire(el) {
       if (k === 'on') CL.agents = { ...CL.agents, on: agp.checked };
       else if (k === 'scope') CL.agents = { ...CL.agents, scope: agp.value };
       else CL.agents = { ...CL.agents, projects: agp.checked ? [...new Set([...CL.agents.projects, agp.value])] : CL.agents.projects.filter((x) => x !== agp.value) };
-      saveAgentPrefs(CL.agents); claudeRepaintLists(); return;
+      saveAgentPrefs(CL.agents); claudePutAgentPrefs(CL.agents); claudeRepaintLists(); return;
     }
     if (t.closest('[data-proj-edit]')) { CL.ui.edit = !CL.ui.edit; claudeRepaintLists(); return; }
     if (t.closest('[data-arch-old],[data-arch-old-yes],[data-arch-old-cancel]')) { archiveOldClick(t); return; }
@@ -2824,6 +2846,7 @@ function claudeWire(el) {
   };
   el.onchange = (ev) => {
     const t = ev.target;
+    if (t.matches('[data-proj-lead]')) { claudeSetLead(t); return; }
     if (t.matches('[data-attach]')) { claudeAttach(t); return; }
     if (t.matches('[data-askdeploy]')) { claudeAskDeploy(t.checked).then((ok) => { if (!ok) t.checked = !t.checked; }); return; }
     if (t.matches('[data-ctl="mode"]')) { claudePost('mode', { mode: t.value }); return; }
@@ -3566,6 +3589,14 @@ async function claudeHideProject(runner, project, hidden) {
   try { CL.ov = await apiJson('/api/v1/claude'); } catch { /* the overview frame follows */ }
   if (CL.route === 'claude/new') { CL.form = { ...CL.form, project: null }; renderClaude(CL.route); }
   if (CL.route === 'claude/archive') claudeLoadArchived();
+}
+
+/** Edit → "Reports to": a project's lead (src/claude-groups.ts). The overview frame repaints the list. */
+async function claudeSetLead(sel) {
+  const { runner, project } = sel.dataset;
+  const r = await api(`/api/v1/claude/projects/${encodeURIComponent(runner)}/${encodeURIComponent(project)}/lead`, { method: 'PUT', body: JSON.stringify({ lead: sel.value || null }) });
+  if (!r.ok) { const d = await r.json().catch(() => ({})); banner(`Not changed: ${d.detail || d.error || r.status}`); }
+  try { CL.ov = await apiJson('/api/v1/claude'); claudeRepaintLists(); } catch { /* the overview frame follows */ }
 }
 
 /** Clicks the archive pieces own. True when handled. */

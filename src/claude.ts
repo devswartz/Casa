@@ -48,6 +48,7 @@ import { signedPath } from './sign.js';
 import { UsageService, UsageStore } from './usage.js';
 import { Handoffs, type HandoffTimeouts } from './handoff.js';
 import { agentJobsDone, deletedIds, migrateArchive, setArchived, treeOf, withHiddenProjects } from './claude-archive.js';
+import { migrateGroups, projectLeads } from './claude-groups.js';
 import { accountsView, routingOf, ACCOUNT_STALE_MS, type Routing } from './account-view.js';
 import { needsView } from './claude-needs.js';
 import { codeStatus, type BuildInfo, type RunnerCode } from './build-info.js';
@@ -334,6 +335,8 @@ export class ClaudeStore {
     for (const [n, t] of [['repo_url', 'TEXT'], ['repo_branch', 'TEXT'], ['repo_seen_at', 'INTEGER']]) if (!pc.has(n!)) this.db.exec(`ALTER TABLE claude_projects ADD COLUMN ${n} ${t}`);
     // Migration: hidden projects and deleted-session tombstones (src/claude-archive.ts).
     migrateArchive(this.db);
+    // Migration: project leads and per-user view prefs (src/claude-groups.ts).
+    migrateGroups(this.db);
     // Migration: when Devon last looked at a session (the Needs-you cards).
     if (!new Set((this.db.prepare('PRAGMA table_info(claude_sessions)').all() as { name: string }[]).map((c) => c.name)).has('seen_at')) this.db.exec('ALTER TABLE claude_sessions ADD COLUMN seen_at INTEGER');
     // Migration: a manager's notify_devon card (claude-needs.ts).
@@ -2408,6 +2411,8 @@ export class ClaudeHub {
       account_stale_ms: ACCOUNT_STALE_MS,
       ...(() => { const l = this.store.listTrunc(); return { sessions: l.rows, sessions_truncated: l.truncated }; })(),
       projects: this.store.allProjectSettings(),
+      // "Suite Files" -> "Suite": a project's lead (src/claude-groups.ts); its manager folds into the lead's row.
+      project_leads: projectLeads(this.store.db),
       rejected: this.rejected.slice(0, 5),
       wake_problems: this.deps.wakeProblems ?? [],
       push: { configured: this.deps.push?.configured() ?? false, ...this.pushStats },

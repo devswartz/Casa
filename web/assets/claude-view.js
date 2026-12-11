@@ -14,7 +14,7 @@ import { esc } from './parts.js?v=64';
 import { accountUsageCardsHtml, machinesDotsHtml, dayTime } from './usage-view.js?v=64';
 import { activityLine, idleCrewLine, staleCrewLine, projectRowHtml, resumeBannerHtml, resumeClock, teamEventHtml, teamToolLine, teamsOf } from './team-view.js?v=64';
 import { agoShort, needsHtml } from './needs-view.js?v=64';
-import { agentPrefsHtml, agentsBlockHtml, splitAgents } from './agent-visibility.js?v=64';
+import { agentPrefsHtml, agentsBlockHtml, foldLeads, hideSwitchHtml, leadPickerHtml, splitAgents } from './agent-visibility.js?v=64';
 import { terminalsModel } from './terminals-view.js?v=64';
 import { handoffCardHtml } from './handoff-view.js?v=64';
 import { agentPreview, agentSender, agentTitle } from './claude-agentmsg.js?v=64';
@@ -731,7 +731,7 @@ export function homeProjects(ov) {
 export const PROJECT_FRESH_MS = 24 * 3600 * 1000;
 /** The Projects rows split at 24 h of quiet: the default list, and the older ones behind "See older (N)". */
 export function splitOlder(projects, now = Date.now()) {
-  const at = (t) => t.manager.last_activity || t.manager.created_at || 0;
+  const at = (t) => t.at ?? (t.manager.last_activity || t.manager.created_at || 0);   // t.at: a folded group's newest (foldLeads)
   return { recent: projects.filter((t) => now - at(t) < PROJECT_FRESH_MS), older: projects.filter((t) => now - at(t) >= PROJECT_FRESH_MS) };
 }
 
@@ -774,9 +774,11 @@ export function listHtml(ov, ext = {}, now = Date.now(), closed = {}, ui = {}) {
   const head = `<div class="hhead"><h1>Claude</h1>${v ? `<button type="button" class="hverdict ${v[0]}" data-usage title="Machines and usage"><i></i><span>${esc(v[1])}</span></button>` : ''}<button class="hplus" data-new type="button" aria-label="New session" title="New session">${svg('add')}</button></div>`;
 
   // Projects. Two live managers on one project: the older keeps the plain name, the next are "· 2", "· 3".
-  const allProjects = homeProjects(ov);
+  const unfolded = homeProjects(ov);
+  // With "Hide agents" on, a project that reports to another (its lead) folds into the lead's row.
+  const allProjects = foldLeads(unfolded, ov.project_leads, ui.agents, ov.needs);
   const { recent: projects, older: olderProjects } = splitOlder(allProjects, now);
-  const mgrs = allProjects.filter((t) => t.manager.role === 'manager');
+  const mgrs = unfolded.filter((t) => t.manager.role === 'manager');
   const rank = (m) => mgrs.filter((x) => x.manager.runner === m.runner && x.manager.project === m.project && (x.manager.created_at || 0) < (m.created_at || 0)).length + 1;
   const shown = ui.older ? [...projects, ...olderProjects] : projects;
   const projRows = shown.map((t) => {
@@ -788,14 +790,15 @@ export function listHtml(ov, ext = {}, now = Date.now(), closed = {}, ui = {}) {
       machine: machineOf(ov, m.runner),
       suffix: m.role === 'manager' && rank(m) > 1 ? `· ${rank(m)}` : '',
     });
-    const ag = agentsBlockHtml(m, hidden, !!ui.agentsOpen?.[m.id], now);
+    const ag = agentsBlockHtml(m, hidden, !!ui.agentsOpen?.[m.id], now, t.subs || []);
     if (!ui.edit) return ag ? `<div class="pagw">${row}${ag}</div>` : row;
     const hide = m.project ? `<button type="button" class="hpe" data-hide-project="${esc(m.project)}" data-hide-runner="${esc(m.runner)}">Hide project</button>` : '';
-    return `<div class="hpw">${row}${ag}<div class="hpedit"><button type="button" class="hpe" data-archive="${esc(m.id)}">Archive</button>${hide}</div></div>`;
+    const lead = leadPickerHtml(m, (runners.find((r) => r.id === m.runner)?.projects || []).map((x) => x.name), ov.project_leads);
+    return `<div class="hpw">${row}${ag}<div class="hpedit"><button type="button" class="hpe" data-archive="${esc(m.id)}">Archive</button>${hide}${lead}</div></div>`;
   }).join('');
-  const projActs = `${runners.length ? '<button type="button" class="hact" data-proj-new>New project</button>' : ''}${allProjects.length ? `<button type="button" class="hact" data-agents-prefs aria-pressed="${!!ui.agentsPanel}" title="Hide agents that report to a manager">Agents</button><button type="button" class="hact" data-proj-edit aria-pressed="${!!ui.edit}">${ui.edit ? 'Done' : 'Edit'}</button>` : ''}`;
+  const projActs = `${runners.length ? '<button type="button" class="hact" data-proj-new>New project</button>' : ''}${allProjects.length ? `${hideSwitchHtml(ui.agents || { on: true }, !!ui.agentsPanel)}<button type="button" class="hact" data-proj-edit aria-pressed="${!!ui.edit}">${ui.edit ? 'Done' : 'Edit'}</button>` : ''}`;
   const projSec = `${sec('Projects', projects.length || '', projActs ? `<span class="hacts">${projActs}</span>` : '')}
-    ${ui.agentsPanel ? agentPrefsHtml(ui.agents || { on: false, scope: 'all', projects: [] }, [...new Set(mgrs.map((t) => t.manager.project).filter(Boolean))].sort()) : ''}
+    ${ui.agentsPanel ? agentPrefsHtml(ui.agents || { on: true, scope: 'all', projects: [] }, [...new Set(mgrs.map((t) => t.manager.project).filter(Boolean))].sort()) : ''}
     ${projRows ? `<div class="hprojs">${projRows}</div>` : `<p class="hempty">${allProjects.length ? 'Nothing active in the last 24 hours.' : 'No projects yet. + starts one.'}</p>`}
     ${olderProjects.length ? `<button type="button" class="hact holder" data-proj-older aria-expanded="${!!ui.older}">${ui.older ? 'Hide older' : `See older (${olderProjects.length})`}</button>` : ''}
     ${ov.sessions_truncated > 0 ? `<p class="cline">${ov.sessions_truncated} older worker session${ov.sessions_truncated === 1 ? ' is' : 's are'} kept out of this list. Open a project for its full team, or archive the finished ones.</p>${archiveOldHtml(ui.oldArch)}` : ''}`;
