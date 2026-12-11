@@ -46,10 +46,10 @@ import { DESCRIPTIONS as HARNESS_DESCRIPTIONS, shapes as harnessShapes } from '.
 export const TEAM_DEFAULTS = Object.freeze({
   maxDepth: 2,
   maxWorkers: 6,
-  budgetMinutes: 90,
+  budgetMinutes: 240,
   // Input-token equivalents: input 1, cache write 1.25, cache read 0.1, output 5
   // (API list-price RATIOS, used as a relative weight only, never as money).
-  budgetUnits: 4_000_000,
+  budgetUnits: 12_000_000,
 });
 
 /**

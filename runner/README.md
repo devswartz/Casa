@@ -848,7 +848,7 @@ git in `src/worktree.mjs`).
   rewrites history. A kept worktree loses its build outputs (see "Disk
   hygiene" below).
 - **Limits** (`teamLimits` in config): depth 2 below the top manager, 6 active
-  workers per tree, 90 min and 4M usage units per worker (units: input 1,
+  workers per tree, 240 min and 12M usage units per worker (units: input 1,
   cache write 1.25, cache read 0.1, output 5, a relative weight only). A
   budget is not a kill switch (2026-12-10: 22 workers were cut off mid-tool by
   the usage budget and 18 by the time budget in ten days, each leaving

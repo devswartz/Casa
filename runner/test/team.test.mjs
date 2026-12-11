@@ -1731,7 +1731,7 @@ test('live limits: set from casa (project_limits), applied to the very next star
   // parseConfig keeps the path; main.mjs defaults it beside the config.
   assert.equal(h.r.c.projectLimitsFile, file);
   assert.ok(h.r.hello().features.includes('limits1'));
-  assert.deepEqual(h.r.hello().project_limits, [{ name: 'proj', config: {}, live: {}, effective: { maxDepth: 2, maxWorkers: 1, budgetMinutes: 90, budgetUnits: 4_000_000 } }]);
+  assert.deepEqual(h.r.hello().project_limits, [{ name: 'proj', config: {}, live: {}, effective: { maxDepth: 2, maxWorkers: 1, budgetMinutes: 240, budgetUnits: 12_000_000 } }]);
   await h.startManager();
   assert.equal((await h.call(MGR, 'start_worker', { task: 'hang', scope: { paths: ['one'] } })).error, null);
   assert.match((await h.call(MGR, 'start_worker', { task: 'hang', scope: { paths: ['two'] } })).error, /\(cap 1\)/);
