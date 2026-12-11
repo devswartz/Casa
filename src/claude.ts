@@ -48,7 +48,7 @@ import { signedPath } from './sign.js';
 import { UsageService, UsageStore } from './usage.js';
 import { Handoffs, type HandoffTimeouts } from './handoff.js';
 import { agentJobsDone, deletedIds, migrateArchive, setArchived, treeOf, withHiddenProjects } from './claude-archive.js';
-import { migrateGroups, projectLeads } from './claude-groups.js';
+import { migrateGroups, projectLeads, topLeadOf } from './claude-groups.js';
 import { accountsView, routingOf, ACCOUNT_STALE_MS, type Routing } from './account-view.js';
 import { needsView } from './claude-needs.js';
 import { codeStatus, type BuildInfo, type RunnerCode } from './build-info.js';
@@ -2426,6 +2426,12 @@ export class ClaudeHub {
     });
   }
 
+  /** Is this top manager's project folded under a live lead project (stored or name-prefix lead)? */
+  private foldedUnderLead(row: SessionRow): boolean {
+    const live = new Set((this.store.db.prepare("SELECT DISTINCT project FROM claude_sessions WHERE runner = ? AND role = 'manager' AND parent_id IS NULL AND archived = 0 AND moved_to IS NULL").all(row.runner) as { project: string }[]).map((r) => r.project));
+    return topLeadOf(this.store.db, row.runner, row.project, live) !== null;
+  }
+
   // -------------------------------------------------------------- push ---
   async notify(row: SessionRow, why: 'waiting' | 'done' | 'error' | 'fault', e: Record<string, unknown>): Promise<void> {
     const push = this.deps.push;
@@ -2440,6 +2446,8 @@ export class ClaudeHub {
     if (row.role === 'manager' && why === 'done') {
       if (this.store.team(row.id).some((w) => (TEAM_ACTIVE as readonly string[]).includes(String(w.team_state)))) return;
       batch = this.store.team(row.id).length > 0;
+      // A sub-manager's finished team is part of its lead's card, not a push of its own.
+      if (batch && this.foldedUnderLead(row)) return;
     }
     // Devon is looking at this session right now: the page already shows it.
     if (this.watching(row.id)) return;

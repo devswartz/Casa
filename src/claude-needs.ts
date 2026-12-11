@@ -29,6 +29,7 @@
  */
 import type Database from 'better-sqlite3';
 import { hiddenProjects } from './claude-archive.js';
+import { topLeadOf } from './claude-groups.js';
 import { TEAM_ACTIVE, teamSummary, type SessionRow } from './claude.js';
 
 export type NeedKind = 'question' | 'plan' | 'approval' | 'notify' | 'fault' | 'team';
@@ -55,6 +56,17 @@ export interface Need {
   ask?: NeedAsk;
   /** notify only: the manager marked it urgent. */
   urgent?: boolean;
+  /**
+   * Set when this project is folded under a lead project (stored lead or name
+   * prefix, src/claude-groups.ts) whose manager is live. The page merges a
+   * `team` card into the lead's card and labels the others "Lead › Project",
+   * unless "Show every project as its own card" is on (web/assets/needs-view.js).
+   */
+  lead?: string;
+  /** The lead manager's session id (to open / to hang a merged card on). */
+  lead_sid?: string;
+  /** team only: the finished team's counts, so a lead's card can add its sub-managers up. */
+  crew?: { total: number; done: number; lost: number; failed: number; stopped: number };
 }
 
 /** Fault and team-finished cards drop off after this long even if never opened. */
@@ -122,6 +134,16 @@ export function needsView(db: Database.Database, now = Date.now()): Need[] {
   const rows = db.prepare(`SELECT s.*, CASE WHEN s.role = 'manager' AND s.parent_id IS NULL AND s.title_custom = 0 THEN s.project ELSE s.title END AS title
     FROM claude_sessions s WHERE s.archived = 0 AND s.parent_id IS NULL AND s.kind != 'handoff_writer' AND s.moved_to IS NULL`).all() as SessionRow[];
   const out: Need[] = [];
+  const live = new Map<string, Set<string>>();
+  const mgrOf = new Map<string, string>();
+  for (const r of rows) {
+    if (r.role !== 'manager') continue;
+    if (!live.has(r.runner)) live.set(r.runner, new Set());
+    live.get(r.runner)!.add(r.project);
+    const k = `${r.runner}\u0000${r.project}`;
+    const o = rows.find((x) => x.id === mgrOf.get(k));
+    if (!o || r.created_at < o.created_at) mgrOf.set(k, r.id);
+  }
   const pendQ = db.prepare('SELECT body, ts FROM claude_pending WHERE session_id = ? ORDER BY ts');
   const teamQ = db.prepare('SELECT team_state, team_wait FROM claude_sessions WHERE root_id = ? AND parent_id IS NOT NULL');
   for (const row of rows) {
@@ -158,9 +180,15 @@ export function needsView(db: Database.Database, now = Date.now()): Need[] {
       out.push({
         id: `team:${row.id}`, kind: 'team', sid: row.id, runner: row.runner, machine: row.machine, project: row.project, title: row.title,
         at: news, headline: 'Team finished',
+        crew: { total: members.length, done: c.done, lost, failed: c.failed, stopped: c.stopped },
         body: `${members.length} ${members.length === 1 ? 'worker' : 'workers'}: ${bits.join(' · ') || 'all finished'}`,
       });
     }
+  }
+  for (const n of out) {
+    const lead = topLeadOf(db, n.runner, n.project, live.get(n.runner) ?? new Set());
+    const lsid = lead ? mgrOf.get(`${n.runner}\u0000${lead}`) : undefined;
+    if (lead && lsid && lsid !== n.sid) { n.lead = lead; n.lead_sid = lsid; }
   }
   return out.sort((a, b) => KIND_ORDER[a.kind] - KIND_ORDER[b.kind] || b.at - a.at);
 }

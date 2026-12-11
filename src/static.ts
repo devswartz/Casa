@@ -156,7 +156,7 @@ async function sendShell(req: any, reply: any, root: string): Promise<unknown> {
  * hand or generated at build time: in the image those files have already been
  * stamped with the build's `?v=<hash>` (Dockerfile), so the hinted URLs are
  * byte-for-byte the URLs the imports resolve to (a mismatch would download
- * every module twice), and in a dev checkout they say `?v=68` and match just
+ * every module twice), and in a dev checkout they say `?v=69` and match just
  * the same. Dynamic `import()` is deliberately NOT followed: a lazily loaded
  * view stays lazy. It is recomputed whenever any file in the graph changes
  * (one stat per module per shell load, nothing per asset).
@@ -176,7 +176,7 @@ export function staticImports(source: string): string[] {
 }
 
 /** Every module reachable through static imports from `entry` (a root-relative
-    URL such as `/assets/app.js?v=68`), entry first, each URL once, exactly as
+    URL such as `/assets/app.js?v=69`), entry first, each URL once, exactly as
     the browser will resolve it. Only same-origin `.js` files that exist under
     `root` are followed; anything else is left to the browser. */
 export async function moduleGraph(root: string, entry: string): Promise<{ urls: string[]; deps: Array<[string, number]> }> {
@@ -313,7 +313,7 @@ async function compressedFile(file: string, stat: { size: number; mtimeMs: numbe
  * root (Dockerfile). A request whose `?v=` is that hash names bytes that can
  * never change behind that URL, so it may be cached for a year without
  * revalidation. Any other `?v=` (an old page after a deploy) and every dev
- * checkout (no `asset-version` file, URLs say `?v=68` while files change) keep
+ * checkout (no `asset-version` file, URLs say `?v=69` while files change) keep
  * `no-cache`, exactly as before.
  * ------------------------------------------------------------------------- */
 

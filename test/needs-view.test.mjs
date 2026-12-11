@@ -82,3 +82,42 @@ test('the stylesheet is linked, and every display rule has a [hidden] guard', ()
   const css = readFileSync(new URL('../web/assets/claude-home.css', import.meta.url), 'utf8');
   for (const sel of ['.cn-acts', '.cn-form']) assert.match(css, new RegExp(`\\${sel}\\[hidden\\]\\{display:none\\}`));
 });
+
+// ---- sub-managers fold into their lead's card (2026-12-11) ----
+{
+  const { foldNeeds } = await import('../web/assets/needs-view.js');
+  const crew = (total, done, stopped = 0) => ({ total, done, lost: 0, failed: 0, stopped });
+  const lead = { id: 'team:L', kind: 'team', sid: 'L', runner: 'workpc', machine: 'W', project: 'Suite', title: 'Suite', at: NOW - 5000, headline: 'Team finished', body: '59 workers: 59 done', crew: crew(59, 59) };
+  const sub = (k, n, d, st) => ({ id: `team:S${k}`, kind: 'team', sid: `S${k}`, runner: 'workpc', machine: 'W', project: `Suite P${k}`, title: `Suite P${k}`, at: NOW - k, headline: 'Team finished', body: '', crew: crew(n, d, st), lead: 'Suite', lead_sid: 'L' });
+  const subQ = { ...Q, id: 'question:S9:r', sid: 'S9', project: 'Suite Documents', title: 'Suite Documents', lead: 'Suite', lead_sid: 'L' };
+
+  test('sub-manager team cards merge into the lead card; counts add up; each part opens', () => {
+    needsReset();
+    const list = [lead, sub(1, 100, 100), sub(2, 80, 78, 2)];
+    const out = foldNeeds(list, { on: true });
+    assert.equal(out.length, 1);
+    assert.equal(out[0].subs.length, 2);
+    assert.equal(needsCount({ needs: list }, { on: true }), 1);
+    const html = needsHtml(list, NOW, { on: true });
+    assert.match(html, /\+ 2 sub-managers: 180 workers: 178 done · 2 stopped/);
+    assert.match(html, /59 workers: 59 done/);
+    assert.match(html, /data-act="open" data-sid="S2">Suite P2</);
+  });
+
+  test('no lead card yet: one is made on the lead session; questions stay, labelled Suite › Documents', () => {
+    needsReset();
+    const out = foldNeeds([sub(1, 5, 5), subQ], {});
+    assert.equal(out.length, 2);
+    const q = out.find((n) => n.kind === 'question');
+    assert.equal(q.title, 'Suite › Suite Documents');
+    const t = out.find((n) => n.kind === 'team');
+    assert.equal(t.sid, 'L');
+    assert.equal(t.subs.length, 1);
+  });
+
+  test('the flat toggle shows everything separately as before', () => {
+    const list = [lead, sub(1, 5, 5), subQ];
+    assert.equal(foldNeeds(list, { flat: true }).length, 3);
+    assert.equal(needsCount({ needs: list }, { flat: true }), 3);
+  });
+}

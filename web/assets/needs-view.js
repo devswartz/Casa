@@ -19,14 +19,57 @@
  *   needsCount(overview)           the number
  *   tabBadgeHtml(n)                the Claude tab's badge markup ('' for 0)
  */
-import { esc } from './parts.js?v=68';
+import { esc } from './parts.js?v=69';
 
 const KIND = {
   question: ['Question', 'wait'], plan: ['Plan to approve', 'wait'], approval: ['Approval', 'wait'],
   fault: ['Fault', 'bad'], team: ['Done', 'done'], notify: ['Needs you', 'wait'],
 };
 
-export const needsCount = (ov) => (Array.isArray(ov?.needs) ? ov.needs.length : 0);
+/**
+ * The list as the page shows it. A project folded under a lead (the server sets
+ * need.lead / lead_sid, same rule as foldLeads) does not stand alone:
+ *   - its finished-team card merges into the lead's team card (counts add up,
+ *     `subs` lists the parts so each can be opened); no lead card yet = one is
+ *     made on the lead's session;
+ *   - anything else (question, approval, fault, notify) stays, labelled
+ *     "Lead › Project".
+ * prefs.flat ("Show every project as its own card") returns the list as is.
+ */
+export function foldNeeds(needs, prefs) {
+  const list = Array.isArray(needs) ? needs : [];
+  if (prefs?.flat || !list.some((n) => n.lead && n.lead_sid)) return list;
+  const out = [];
+  const leadCards = new Map();   // lead_sid -> merged card
+  const subTeams = [];
+  for (const n of list) {
+    if (!n.lead || !n.lead_sid) { out.push(n); continue; }
+    if (n.kind === 'team') { subTeams.push(n); continue; }
+    out.push({ ...n, title: `${n.lead} › ${n.project}` });
+  }
+  for (const n of out) if (n.kind === 'team' && !n.lead) leadCards.set(n.sid, n);
+  const sum = (a, b) => ({ total: a.total + b.total, done: a.done + b.done, lost: a.lost + b.lost, failed: a.failed + b.failed, stopped: a.stopped + b.stopped });
+  const groups = new Map();
+  for (const t of subTeams) { const g = groups.get(t.lead_sid) || []; g.push(t); groups.set(t.lead_sid, g); }
+  for (const [sid, g] of groups) {
+    const total = g.reduce((a, t) => sum(a, t.crew || { total: 0, done: 0, lost: 0, failed: 0, stopped: 0 }), { total: 0, done: 0, lost: 0, failed: 0, stopped: 0 });
+    const subs = g.map((t) => ({ sid: t.sid, project: t.project, crew: t.crew || null, at: t.at }));
+    const at = Math.max(...g.map((t) => t.at));
+    const own = leadCards.get(sid);
+    if (own) { const i = out.indexOf(own); out[i] = { ...own, subs, subCrew: total, at: Math.max(own.at, at) }; }
+    else out.push({ id: `team:${sid}`, kind: 'team', sid, runner: g[0].runner, machine: g[0].machine, project: g[0].lead, title: g[0].lead, at, headline: 'Team finished', body: '', subs, subCrew: total });
+  }
+  const order = { question: 0, plan: 0, approval: 0, notify: 0, fault: 1, team: 2 };
+  return out.sort((a, b) => (order[a.kind] ?? 3) - (order[b.kind] ?? 3) || b.at - a.at);
+}
+
+/** "180 workers: 178 done · 2 stopped" from a crew. */
+function crewText(c) {
+  const bits = [c.done ? `${c.done} done` : '', c.lost ? `${c.lost} lost` : '', c.failed ? `${c.failed} failed` : '', c.stopped ? `${c.stopped} stopped` : ''].filter(Boolean);
+  return `${c.total} ${c.total === 1 ? 'worker' : 'workers'}: ${bits.join(' · ') || 'all finished'}`;
+}
+
+export const needsCount = (ov, prefs) => foldNeeds(ov?.needs, prefs).length;
 
 /** The Claude tab's badge: the count, capped, or nothing. */
 export const tabBadgeHtml = (n) => (n > 0 ? `<i class="tabbadge" aria-label="${n} waiting for you">${n > 9 ? '9+' : n}</i>` : '');
@@ -82,14 +125,15 @@ export function needHtml(n, now = Date.now()) {
     <div class="cn-k"><i class="cn-dot"></i><span>${esc(label)} · ${esc(n.title || n.project)}</span><s>${esc(agoShort(n.at, now))}</s></div>
     <h3>${esc(n.headline)}</h3>
     ${n.body ? `<p>${esc(n.body)}</p>` : ''}
+    ${n.subs?.length ? `<p class="cn-subs">+ ${n.subs.length} sub-manager${n.subs.length === 1 ? '' : 's'}: ${esc(crewText(n.subCrew))}</p><div class="cn-acts cn-sublist">${n.subs.map((x) => `<button type="button" class="cn-b" data-act="open" data-sid="${esc(x.sid)}">${esc(x.project)}</button>`).join('')}</div>` : ''}
     ${formHtml(n)}
     <div class="cn-acts" ${answerable && open ? 'hidden' : ''}>${acts}</div>
   </article>`;
 }
 
 /** The section: '' when nothing needs Devon (it takes no room at all then). */
-export function needsHtml(needs, now = Date.now()) {
-  const list = Array.isArray(needs) ? needs : [];
+export function needsHtml(needs, now = Date.now(), prefs) {
+  const list = foldNeeds(needs, prefs);
   if (!list.length) return '';
   return `<section class="cn-sec" id="cl-needs"><div class="cn-h">Needs you <b>${list.length}</b></div>${list.map((n) => needHtml(n, now)).join('')}</section>`;
 }
@@ -163,7 +207,7 @@ export function wireNeeds(root, io) {
     const card = b?.closest('.cn');
     if (!b || !card) return;
     const act = b.dataset.act;
-    if (act === 'open') io.open(card.dataset.sid);
+    if (act === 'open') io.open(b.dataset.sid || card.dataset.sid);
     else if (act === 'toggle') { const id = card.dataset.id; if (OPEN.has(id)) OPEN.delete(id); else OPEN.add(id); io.repaint(); }
     else send(card, act);
   });

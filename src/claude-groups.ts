@@ -68,3 +68,30 @@ export function setHideAgentsPref(db: Database.Database, user: string, p: HideAg
   db.prepare(`INSERT INTO claude_view_prefs (user, hide_agents, updated_at) VALUES (?, ?, ?)
     ON CONFLICT (user) DO UPDATE SET hide_agents = excluded.hide_agents, updated_at = excluded.updated_at`).run(user, JSON.stringify(p), Date.now());
 }
+
+/**
+ * The top lead of `project` on `runner` among `live` (project names that have a
+ * live manager on that runner), or null. Same rule as foldLeads in
+ * web/assets/agent-visibility.js: the stored lead (claude_projects.lead) or,
+ * with none, the longest other live project whose name plus a space starts
+ * this one's ("Suite Documents" -> "Suite"); follows a chain to its top; a
+ * cycle or a lead with no live manager folds nothing.
+ */
+export function topLeadOf(db: Database.Database, runner: string, project: string, live: ReadonlySet<string>): string | null {
+  const stored = new Map(projectLeads(db).filter((l) => l.runner === runner).map((l) => [l.project, l.lead]));
+  const leadFor = (p: string): string => {
+    const s = stored.get(p);
+    if (s) return s;
+    let best = '';
+    for (const n of live) if (n !== p && p.startsWith(`${n} `) && n.length > best.length) best = n;
+    return best;
+  };
+  let cur = project;
+  const seen = new Set([cur]);
+  for (;;) {
+    const l = leadFor(cur);
+    if (!l || !live.has(l)) return cur === project ? null : cur;
+    if (seen.has(l)) return null;
+    seen.add(l); cur = l;
+  }
+}

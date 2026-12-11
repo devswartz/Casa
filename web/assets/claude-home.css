@@ -148,3 +148,4 @@
   #view-claude.split #cl-team:has(.tstrip):not(:has(.cwhead)){position:sticky;top:52px;z-index:6;background:linear-gradient(#0b0e14 85%,transparent)}
 }
 .holder{display:block;margin:8px auto 0;padding:8px 12px}
+.cn-subs{margin-top:6px}.cn-sublist{flex-wrap:wrap}

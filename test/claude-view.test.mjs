@@ -296,7 +296,7 @@ test('the home\'s order: Needs you, Projects, Usage, In terminals, then Archive'
 test('app.js: the home is wired (badge, needs, edit, terminals, archive); a send to a terminal session takes it over first', () => {
   const app = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '../web/assets/app.js'), 'utf8');
   assert.equal((app.match(/listHtml\(CL\.ov, CL\.ext, Date\.now\(\), CL\.closed, claudeListUi\(\)\)/g) || []).length, 2, 'the phone home and the desktop column draw the same home');
-  assert.match(app, /\$\{k === 'claude' \? tabBadgeHtml\(needsCount\(CL\.ov\)\) : /, 'the Claude tab carries the needs count');
+  assert.match(app, /\$\{k === 'claude' \? tabBadgeHtml\(needsCount\(CL\.ov, CL\.agents\)\) : /, 'the Claude tab carries the needs count');
   assert.match(app, /if \(f\.type === 'overview'\) \{\n    CL\.ov = f;\n    claudeBadge\(\);/, 'and follows every overview');
   assert.match(app, /claudeWireNeeds\(el\);/);
   assert.match(app, /if \(t\.closest\('\.cn'\)\) return;/, 'a needs card is never opened by the row handler underneath');

@@ -14,6 +14,7 @@ import Database from 'better-sqlite3';
 import { WebSocketServer, WebSocket } from 'ws';
 import { ClaudeHub, ClaudeStore, authenticateRunner, parseRunners, secretHash } from '../dist/claude.js';
 import { needsView, pendingNeed } from '../dist/claude-needs.js';
+import { setProjectLead } from '../dist/claude-groups.js';
 import { setProjectHidden } from '../dist/claude-archive.js';
 
 const SECRET = 'r'.repeat(48);
@@ -309,4 +310,21 @@ test('seen_at and attention_at are casa\'s clock, not the runner\'s event ts', a
   // The next real turn, from the same fast-clock runner, still reads as new news.
   h.hub.ingest(h.store.get(m.id), null, ahead - 1_800_000, TURN);
   assert.ok(h.store.get(m.id).attention_at > h.store.get(m.id).seen_at);
+});
+
+test('a sub-manager project is tagged with its stored lead; its finished team carries counts', async () => {
+  const h = await setup();
+  const lead = await mgr(h, 'proj');
+  const sub = await mgr(h, 'other');
+  setProjectLead(h.store.db, 'ct105', 'other', 'proj', 'test');
+  await h.spawn(W1, sub.id, sub.id);
+  await h.ev(W1, { k: 'team', state: 'done' });
+  await h.ev(W1, { k: 'status', status: 'done' });
+  await h.ev(sub.id, { k: 'status', status: 'idle' });
+  const n = h.hub.overview().needs.find((x) => x.sid === sub.id);
+  assert.equal(n.kind, 'team');
+  assert.equal(n.lead, 'proj');
+  assert.equal(n.lead_sid, lead.id);
+  assert.equal(n.crew.total, 1);
+  assert.equal(n.crew.done, 1);
 });

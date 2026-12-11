@@ -35,3 +35,16 @@ The lead is the stored one (`claude_projects.lead`) or, with none, the longest
 other project on the runner whose name plus a space starts this one's
 ("Suite Files" -> "Suite"). **Hide agents -> options -> Show every project as
 its own card** (`hide_agents.flat`) restores the flat list.
+
+## Needs-you list (2026-12-11)
+
+A folded sub-manager no longer adds its own "Done · Suite Documents" card.
+The server tags each need with `lead` / `lead_sid` (`topLeadOf`, same rule as
+the fold above; a lead with no live manager folds nothing) and a team card with
+`crew` counts. `foldNeeds` (needs-view.js) merges sub-manager team cards into
+the lead's card ("+ 5 sub-managers: 180 workers: 178 done · 2 stopped", a button
+per part opens it; with no lead card yet one is made on the lead's session).
+Questions, plans, approvals, faults and notifies from a part stay, titled
+"Suite › Suite Documents". The tab badge counts the folded list. A part's
+"Your team finished" push is skipped (it is in the lead's). **Show every
+project as its own card** (`flat`) restores the old list.
