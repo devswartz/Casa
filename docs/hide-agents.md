@@ -20,3 +20,18 @@ projects or only chosen ones). Code: `web/assets/agent-visibility.js`,
   `overview.project_leads`. With the setting on, the part's manager (and its
   team) folds into the lead manager's row ("5 managers · 34 agents"), unless it
   or one of its agents needs Devon. No live lead manager = nothing folds.
+
+## Sub-managers always fold (2026-12-11)
+
+Folding a project into its lead no longer depends on **Hide agents**. Devon's
+account had it off, so the five `Suite *` cards stayed on the list even though
+the lead links were set (checked live: `project_leads` held all five ->
+`Suite`). Now a project whose lead is another project on the same runner never
+draws its own card; it is a row in the lead card's "N sub-managers" button
+(tap: name, state, agents working / done, last activity; tap a row to open
+it). The lead card's status line and crew bar count the parts' agents, and
+"N need you" shows on the button when any part (or its agents) needs Devon.
+The lead is the stored one (`claude_projects.lead`) or, with none, the longest
+other project on the runner whose name plus a space starts this one's
+("Suite Files" -> "Suite"). **Hide agents -> options -> Show every project as
+its own card** (`hide_agents.flat`) restores the flat list.

@@ -179,3 +179,4 @@
 .hlead select{font:inherit;font-size:12.5px;max-width:130px;min-width:0}
 .hsec:has(.hswitch){flex-wrap:wrap;align-items:center}
 .hsec .hacts:has(.hswitch){flex-wrap:wrap;justify-content:flex-end;align-items:center;gap:4px 12px}
+.pagbtn.need{color:var(--ink);box-shadow:inset 0 0 0 1px hsl(38 95% 60% / .5)}

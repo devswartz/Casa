@@ -16,7 +16,7 @@
 import type Database from 'better-sqlite3';
 
 export interface ProjectLead { runner: string; project: string; lead: string }
-export interface HideAgentsPref { on: boolean; scope: 'all' | 'selected'; projects: string[] }
+export interface HideAgentsPref { on: boolean; scope: 'all' | 'selected'; projects: string[]; flat?: true }
 
 export function migrateGroups(db: Database.Database): void {
   const pc = new Set((db.prepare('PRAGMA table_info(claude_projects)').all() as { name: string }[]).map((c) => c.name));
@@ -61,7 +61,7 @@ export function normaliseHideAgents(v: unknown): HideAgentsPref | null {
   const o = v as Record<string, unknown>;
   if (typeof o.on !== 'boolean') return null;
   const projects = Array.isArray(o.projects) ? o.projects.filter((p): p is string => typeof p === 'string' && p.length <= 200).slice(0, 200) : [];
-  return { on: o.on, scope: o.scope === 'selected' ? 'selected' : 'all', projects };
+  return { on: o.on, scope: o.scope === 'selected' ? 'selected' : 'all', projects, ...(o.flat === true ? { flat: true as const } : {}) };
 }
 
 export function setHideAgentsPref(db: Database.Database, user: string, p: HideAgentsPref): void {

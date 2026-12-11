@@ -9,15 +9,15 @@
  * a live checklist pinned above the conversation, subagents as one folded
  * group with their own steps inside, ExitPlanMode as a plan to approve.
  */
-import { svg } from './icons.js?v=67';
-import { esc } from './parts.js?v=67';
-import { accountUsageCardsHtml, machinesDotsHtml, dayTime } from './usage-view.js?v=67';
-import { activityLine, idleCrewLine, staleCrewLine, projectRowHtml, resumeBannerHtml, resumeClock, teamEventHtml, teamToolLine, teamsOf } from './team-view.js?v=67';
-import { agoShort, needsHtml } from './needs-view.js?v=67';
-import { agentPrefsHtml, agentsBlockHtml, foldLeads, hideSwitchHtml, leadPickerHtml, splitAgents } from './agent-visibility.js?v=67';
-import { terminalsModel } from './terminals-view.js?v=67';
-import { handoffCardHtml } from './handoff-view.js?v=67';
-import { agentPreview, agentSender, agentTitle } from './claude-agentmsg.js?v=67';
+import { svg } from './icons.js?v=68';
+import { esc } from './parts.js?v=68';
+import { accountUsageCardsHtml, machinesDotsHtml, dayTime } from './usage-view.js?v=68';
+import { activityLine, idleCrewLine, staleCrewLine, projectRowHtml, resumeBannerHtml, resumeClock, teamEventHtml, teamToolLine, teamsOf } from './team-view.js?v=68';
+import { agoShort, needsHtml } from './needs-view.js?v=68';
+import { agentPrefsHtml, agentsBlockHtml, foldLeads, hideSwitchHtml, leadPickerHtml, splitAgents } from './agent-visibility.js?v=68';
+import { terminalsModel } from './terminals-view.js?v=68';
+import { handoffCardHtml } from './handoff-view.js?v=68';
+import { agentPreview, agentSender, agentTitle } from './claude-agentmsg.js?v=68';
 
 export const MODES = [
   ['default', 'Ask'], ['acceptEdits', 'Accept edits'], ['plan', 'Plan'], ['bypassPermissions', 'Bypass'],
@@ -775,7 +775,7 @@ export function listHtml(ov, ext = {}, now = Date.now(), closed = {}, ui = {}) {
 
   // Projects. Two live managers on one project: the older keeps the plain name, the next are "· 2", "· 3".
   const unfolded = homeProjects(ov);
-  // With "Hide agents" on, a project that reports to another (its lead) folds into the lead's row.
+  // A project that reports to another (its lead) folds into the lead's row.
   const allProjects = foldLeads(unfolded, ov.project_leads, ui.agents, ov.needs);
   const { recent: projects, older: olderProjects } = splitOlder(allProjects, now);
   const mgrs = unfolded.filter((t) => t.manager.role === 'manager');
@@ -784,17 +784,22 @@ export function listHtml(ov, ext = {}, now = Date.now(), closed = {}, ui = {}) {
   const projRows = shown.map((t) => {
     const m = t.manager;
     const { shown: crew, hidden } = splitAgents(t.members, m, ui.agents, ov.needs);
-    const row = projectRowHtml({ manager: m, members: crew }, {
+    // The folded sub-managers' agents count in this card's status line and crew bar.
+    const rolled = (t.subs || []).flatMap((x) => x.members || []);
+    const row = projectRowHtml({ manager: m, members: [...crew, ...rolled] }, {
       where: [multi ? machineOf(ov, m.runner) : '', asleep(runners.find((r) => r.id === m.runner)) ? 'asleep' : ''].filter(Boolean).join(' · '),
       when: agoShort(m.last_activity || m.created_at || now, now),
       machine: machineOf(ov, m.runner),
       suffix: m.role === 'manager' && rank(m) > 1 ? `· ${rank(m)}` : '',
+      now,
     });
-    const ag = agentsBlockHtml(m, hidden, !!ui.agentsOpen?.[m.id], now, t.subs || []);
+    const ag = agentsBlockHtml(m, hidden, !!ui.agentsOpen?.[m.id], now, t.subs || [], ov.needs);
     if (!ui.edit) return ag ? `<div class="pagw">${row}${ag}</div>` : row;
     const hide = m.project ? `<button type="button" class="hpe" data-hide-project="${esc(m.project)}" data-hide-runner="${esc(m.runner)}">Hide project</button>` : '';
     const lead = leadPickerHtml(m, (runners.find((r) => r.id === m.runner)?.projects || []).map((x) => x.name), ov.project_leads);
-    return `<div class="hpw">${row}${ag}<div class="hpedit"><button type="button" class="hpe" data-archive="${esc(m.id)}">Archive</button>${hide}${lead}</div></div>`;
+    const names = (runners.find((r) => r.id === m.runner)?.projects || []).map((x) => x.name);
+    const subEdit = (t.subs || []).map((x) => `<span class="hsub"><b>${esc(x.manager.project)}</b>${leadPickerHtml(x.manager, names, ov.project_leads)}</span>`).join('');
+    return `<div class="hpw">${row}${ag}<div class="hpedit"><button type="button" class="hpe" data-archive="${esc(m.id)}">Archive</button>${hide}${lead}${subEdit}</div></div>`;
   }).join('');
   const projActs = `${runners.length ? '<button type="button" class="hact" data-proj-new>New project</button>' : ''}${allProjects.length ? `${hideSwitchHtml(ui.agents || { on: true }, !!ui.agentsPanel)}<button type="button" class="hact" data-proj-edit aria-pressed="${!!ui.edit}">${ui.edit ? 'Done' : 'Edit'}</button>` : ''}`;
   const projSec = `${sec('Projects', projects.length || '', projActs ? `<span class="hacts">${projActs}</span>` : '')}

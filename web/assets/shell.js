@@ -25,7 +25,7 @@
 export const DESKTOP = '(min-width: 1024px)';
 
 /** The worker's URL. `?v=` is stamped with the asset hash by the image build. */
-export const SW_URL = '/sw.js?v=67';
+export const SW_URL = '/sw.js?v=68';
 
 /**
  * Are we inside CasaHub, the native iOS shell?
