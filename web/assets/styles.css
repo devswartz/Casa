@@ -1838,3 +1838,13 @@ body[data-view="map"]{background:#090c12}
 
 /* Messages is a desktop-sidebar item (desktop.css re-shows it); never on a phone. */
 .tabs [data-view="imessage"]{display:none}
+
+/* Home: the doors sheet (doorsSheet in app.js) */
+.rows li.door .rn s{white-space:normal}
+.rows li.door.warn .rn s{color:#ffb454}
+.rows li.door.bad .rn s{color:#ff7a70}
+.rows li.door.ok .rn s{color:#7fd99a}
+.dacts{display:flex;gap:8px}
+.dbtn{appearance:none;border:0;border-radius:12px;padding:9px 14px;min-height:40px;font:inherit;font-size:13.5px;font-weight:650;
+  color:var(--ink);background:rgba(255,255,255,.1);cursor:pointer}
+.dbtn.un{background:rgba(255,180,84,.2);color:#ffd08a}

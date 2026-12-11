@@ -6,48 +6,49 @@
  * it renders whatever /api/v1/rooms returns, so the curated list and the
  * policy decide what exists, never this file.
  */
-import './shell.js?v=65';   // desktop sidebar furniture, keyboard, service worker — see shell.js
-import { hueOf, svg } from './icons.js?v=65';
-import { labDetailHtml, labLibraryCardHtml, labOverviewHtml } from './lab-view.js?v=65';
-import { buildsCardHtml, buildsDetailHtml, shipSheetHtml } from './builds-view.js?v=65';
-import { maintCaseDetailHtml, maintHtml } from './maint-view.js?v=65';
-import { cameraDetailHtml, camerasHtml, liveHtml, olderHtml, playerHtml } from './cameras-view.js?v=65';
-import { SPEEDS, clockOf } from './timeline-view.js?v=65';
-import { moneyCategoryHtml, moneyHtml, moneyLockedHtml } from './money-view.js?v=65';
-import { appDetailHtml, appsHtml } from './apps-view.js?v=65';
-import { detailHtml } from './thing-view.js?v=65';
-import { clampLevel, createLevelControl, intent, levelFromX, levelOfState, thumbX } from './slider.js?v=65';
-import { createMoviesTab } from './movies-tab.js?v=65';
-import { apiHeaders } from './api-headers.js?v=65';
-import { createBooksTab } from './books-tab.js?v=65';
-import { createBooksPlayer } from './books-player.js?v=65';
-import { SECTION_KEY, pickSection, sectionOf, switcherHtml } from './media-view.js?v=65';
-import { createMapTab, standDownIfRevoked } from './map-view.js?v=65';
+import './shell.js?v=66';   // desktop sidebar furniture, keyboard, service worker — see shell.js
+import { hueOf, svg } from './icons.js?v=66';
+import { labDetailHtml, labLibraryCardHtml, labOverviewHtml } from './lab-view.js?v=66';
+import { buildsCardHtml, buildsDetailHtml, shipSheetHtml } from './builds-view.js?v=66';
+import { maintCaseDetailHtml, maintHtml } from './maint-view.js?v=66';
+import { cameraDetailHtml, camerasHtml, liveHtml, olderHtml, playerHtml } from './cameras-view.js?v=66';
+import { SPEEDS, clockOf } from './timeline-view.js?v=66';
+import { doorFacts, settle, resultText } from './doors.js?v=66';
+import { moneyCategoryHtml, moneyHtml, moneyLockedHtml } from './money-view.js?v=66';
+import { appDetailHtml, appsHtml } from './apps-view.js?v=66';
+import { detailHtml } from './thing-view.js?v=66';
+import { clampLevel, createLevelControl, intent, levelFromX, levelOfState, thumbX } from './slider.js?v=66';
+import { createMoviesTab } from './movies-tab.js?v=66';
+import { apiHeaders } from './api-headers.js?v=66';
+import { createBooksTab } from './books-tab.js?v=66';
+import { createBooksPlayer } from './books-player.js?v=66';
+import { SECTION_KEY, pickSection, sectionOf, switcherHtml } from './media-view.js?v=66';
+import { createMapTab, standDownIfRevoked } from './map-view.js?v=66';
 import {
   ago, askHtml, attachVerdict, composerHtml, composerModel, isHeic, MAX_IMAGES, extComposer, extHeadHtml, extViewState, agentOpen, latestTodos, listHtml, logHtml, machineName, md, mergeSessions, wakeButtonHtml, wakeResultHtml,
   browseRowsHtml, newHtml, newProjectHtml, sessionHeadHtml, todoHtml,
-} from './claude-view.js?v=65';
-import { archiveConfirm, archivedHtml, deleteConfirm, handoffDocHtml, handoffSheetHtml, handoffTarget, movedHtml } from './handoff-view.js?v=65';
-import { needsCount, tabBadgeHtml, wireNeeds } from './needs-view.js?v=65';
-import { startBadge, badgeHtml as imBadgeHtml } from './imessage-badge.js?v=65';
-import { createNotifier } from './imessage-notify.js?v=65';
-import { defaultsHtml, teamPageHtml, teamStripHtml, workerHeadHtml } from './team-view.js?v=65';
-import { drainConfirm, machinesSectionHtml, pauseConfirm, updateConfirm } from './machines-view.js?v=65';
-import { followDom } from './claude-scroll.js?v=65';
-import { connLine, liveSocket } from './claude-live.js?v=65';
-import { DraftStore, draftKey, guardComposerFocus, patchComposer, restoreText } from './composer.js?v=65';
-import { goBack, goTo, replaceWith } from './claude-nav.js?v=65';
-import { ChatCache, earlierQuery, syncQuery } from './claude-cache.js?v=65';
-import { askManagerDraft, composerChipsHtml, limitBanner, readAlongHtml, sessionSheetHtml } from './session-sheet.js?v=65';
-import { loadAgentPrefs, localAgentPrefs, pickAgentPrefs, saveAgentPrefs } from './agent-visibility.js?v=65';
-import { meterHtml, settingsHtml, sideUsageHtml, usageHtml } from './usage-view.js?v=65';
-import { alertsHtml } from './alerts-view.js?v=65';
-import { mountFun } from './fun-view.js?v=65';
+} from './claude-view.js?v=66';
+import { archiveConfirm, archivedHtml, deleteConfirm, handoffDocHtml, handoffSheetHtml, handoffTarget, movedHtml } from './handoff-view.js?v=66';
+import { needsCount, tabBadgeHtml, wireNeeds } from './needs-view.js?v=66';
+import { startBadge, badgeHtml as imBadgeHtml } from './imessage-badge.js?v=66';
+import { createNotifier } from './imessage-notify.js?v=66';
+import { defaultsHtml, teamPageHtml, teamStripHtml, workerHeadHtml } from './team-view.js?v=66';
+import { drainConfirm, machinesSectionHtml, pauseConfirm, updateConfirm } from './machines-view.js?v=66';
+import { followDom } from './claude-scroll.js?v=66';
+import { connLine, liveSocket } from './claude-live.js?v=66';
+import { DraftStore, draftKey, guardComposerFocus, patchComposer, restoreText } from './composer.js?v=66';
+import { goBack, goTo, replaceWith } from './claude-nav.js?v=66';
+import { ChatCache, earlierQuery, syncQuery } from './claude-cache.js?v=66';
+import { askManagerDraft, composerChipsHtml, limitBanner, readAlongHtml, sessionSheetHtml } from './session-sheet.js?v=66';
+import { loadAgentPrefs, localAgentPrefs, pickAgentPrefs, saveAgentPrefs } from './agent-visibility.js?v=66';
+import { meterHtml, settingsHtml, sideUsageHtml, usageHtml } from './usage-view.js?v=66';
+import { alertsHtml } from './alerts-view.js?v=66';
+import { mountFun } from './fun-view.js?v=66';
 /* Docs, History, Smart alerts and Wrapped are opened rarely, so they are NOT
    static imports: they load on first use (lazyView / lazyMount below) and stay
    out of the start-up download and the server's modulepreload list
    (src/static.ts). */
-import { archiveAllCopy, archiveItems, terminalsHtml, terminalsModel, wireSwipe } from './terminals-view.js?v=65';
+import { archiveAllCopy, archiveItems, terminalsHtml, terminalsModel, wireSwipe } from './terminals-view.js?v=66';
 
 const S = { me: null, data: null, states: new Map(), ws: null, view: 'home', route: 'home' };
 
@@ -277,7 +278,7 @@ function renderHome() {
     <div class="house glass">
       <button class="hc ${unlocked.length ? 'warn' : 'ok'}" data-act="lock" type="button">
         <span class="chip">${svg('lock')}</span>
-        <b>${unlocked.length ? 'Unlocked' : 'Locked'}</b><s>${unlocked.length ? 'Lock up' : 'Front &amp; back'}</s></button>
+        <b>${unlocked.length ? 'Unlocked' : 'Locked'}</b><s>${unlocked.length ? 'Lock or unlock' : 'Front &amp; back'}</s></button>
       <button class="hc ${gOpen ? 'warn' : ''}" data-act="garage" type="button">
         <span class="chip">${svg('garage')}</span>
         <b>${gOpen ? 'Open' : 'Closed'}</b><s>Garage</s></button>
@@ -608,6 +609,71 @@ async function tileAction(t) {
   await act(id, on ? 'turn_off' : 'turn_on');
 }
 
+/**
+ * The doors: each lock with what Home Assistant says it is now, and the move
+ * that undoes it. Locking is one tap; UNLOCKING is always confirmed first (an
+ * in-page sheet, not window.confirm). Either way the answer shown is what the
+ * lock REPORTS afterwards, or a plain failure; never "done" on a guess.
+ * Who and when is already on the audit row of POST /api/v1/action.
+ */
+function doorsSheet() {
+  const h = $('view-home').dataset;
+  const doors = (h.locks || '').split(',').filter(Boolean).map((id) => ({ id, name: friendly(id) }));
+  const paint = () => {
+    $('pick-title').textContent = 'Doors';
+    const anyUnlocked = doors.some((d) => live({ entity_id: d.id, state: '' }).state !== 'locked');
+    $('pick-note').hidden = false;
+    $('pick-note').textContent = doors.length ? 'What each lock reports right now.' : 'No locks are available.';
+    const html = doors.map((d) => {
+      const f = doorFacts(live({ entity_id: d.id, state: '' }).state);
+      const btn = (v, label) => `<button type="button" class="dbtn ${v === 'unlock' ? 'un' : ''}" data-door="${esc(d.id)}" data-do="${v}">${label}</button>`;
+      return `<li class="door ${f.tone}"><span class="rn"><b>${esc(d.name)}</b><s>${esc(f.word)}</s></span>
+        <span class="dacts">${f.canLock ? btn('lock', 'Lock') : ''}${f.canUnlock ? btn('unlock', 'Unlock') : ''}</span></li>`;
+    }).join('') + (anyUnlocked && h.lockUp
+      ? `<li class="door"><span class="rn"><b>Lock everything</b><s>The Lock up shortcut</s></span>
+         <span class="dacts"><button type="button" class="dbtn" data-lockall="1">Lock up</button></span></li>` : '');
+    if ($('pick-list').dataset.html !== html) { $('pick-list').dataset.html = html; $('pick-list').innerHTML = html; }
+  };
+  const run = async (id, verb) => {
+    const name = friendly(id);
+    $('pick').hidden = true;
+    banner(`${verb === 'unlock' ? 'Unlocking' : 'Locking'} ${name}…`, 'ok');
+    if (!await act(id, verb)) return;            // act() already said why, in words
+    const r = await settle(() => live({ entity_id: id, state: '' }).state, verb === 'unlock' ? 'unlocked' : 'locked');
+    banner(resultText(name, verb, r), r.ok ? 'ok' : '');
+  };
+  paint();
+  $('pick').hidden = false;
+  $('pick-no').onclick = () => { $('pick').hidden = true; };
+  $('pick-list').onclick = (ev) => {
+    if (ev.target.closest('[data-lockall]')) {
+      $('pick').hidden = true;
+      return (async () => {
+        if (!await act(h.lockUp, 'turn_on')) return;
+        const bad = [];
+        for (const d of doors) {
+          const r = await settle(() => live({ entity_id: d.id, state: '' }).state, 'locked');
+          if (!r.ok) bad.push(resultText(d.name, 'lock', r));
+        }
+        banner(bad.length ? bad.join(' ') : 'Everything is locked.', bad.length ? '' : 'ok');
+      })();
+    }
+    const b = ev.target.closest('[data-door]');
+    if (!b) return;
+    const id = b.dataset.door, verb = b.dataset.do;
+    if (verb === 'lock') return run(id, 'lock');
+    $('pick').hidden = true;
+    confirmSheet({
+      title: `Unlock ${friendly(id)}?`,
+      body: 'The door will unlock. This is always confirmed first, and is recorded with your name.',
+      yes: 'Unlock', onYes: () => run(id, 'unlock'),
+    });
+  };
+  // The locks report while the sheet is open (locking -> locked): keep the words true.
+  clearInterval(doorsSheet.t);
+  doorsSheet.t = setInterval(() => { if ($('pick').hidden) clearInterval(doorsSheet.t); else paint(); }, 800);
+}
+
 async function houseAction(kind) {
   const h = $('view-home').dataset;
   if (kind === 'alloff') { if (await act(h.allOff, 'turn_on')) banner('All lights off.', 'ok'); return; }
@@ -620,21 +686,7 @@ async function houseAction(kind) {
       onYes: () => act(h.garage, open ? 'close_cover' : 'open_cover'),
     });
   }
-  if (kind === 'lock') {
-    const ids = (h.locks || '').split(',').filter(Boolean);
-    const anyUnlocked = ids.some((id) => live({ entity_id: id, state: '' }).state !== 'locked');
-    if (anyUnlocked) {
-      return confirmSheet({
-        title: 'Lock the house?', body: 'Locks the front and back doors.',
-        yes: 'Lock up', onYes: () => act(h.lockUp, 'turn_on'),
-      });
-    }
-    return confirmSheet({
-      title: 'Unlock both doors?',
-      body: 'Both doors will unlock. This is always confirmed first.',
-      yes: 'Unlock', onYes: async () => { for (const id of ids) await act(id, 'unlock'); },
-    });
-  }
+  if (kind === 'lock') return doorsSheet();
   if (kind === 'warm' || kind === 'cool') {
     const id = $('view-home').dataset.climate;
     const a = live({ entity_id: id, state: '' }).attributes;
@@ -1724,19 +1776,19 @@ const lazyMount = (load, what) => (...a) => load().then((mount) => mount(...a), 
   const h = a[0];
   if (h) h.innerHTML = `<p class="empty">${what} could not load (${esc(e?.message || e)}). Check the connection and reload Casa.</p>`;
 });
-const mountSmart = lazyMount(() => import('./smart-alerts-view.js?v=65').then((m) => m.mountSmart), 'Smart alerts');
-const mountWrapped = lazyMount(() => import('./wrapped-view.js?v=65').then((m) => m.mountWrapped), 'Wrapped');
+const mountSmart = lazyMount(() => import('./smart-alerts-view.js?v=66').then((m) => m.mountSmart), 'Smart alerts');
+const mountWrapped = lazyMount(() => import('./wrapped-view.js?v=66').then((m) => m.mountWrapped), 'Wrapped');
 /* Map → History (#map/history[/person[/day]]): its own module and map. */
 // Lab → Docs (docs/docs-reader.md). #docs and #docs/<root>/<path>[#section]; the path is
 // case-sensitive, so these routes are the one place the hash is not lower-cased.
-const DOCS = lazyView(() => import('./docs-view.js?v=65').then((m) => m.createDocs({ host: () => $('view-docs'), apiJson, go: (route) => { location.hash = route; } })), () => $('view-docs'));
+const DOCS = lazyView(() => import('./docs-view.js?v=66').then((m) => m.createDocs({ host: () => $('view-docs'), apiJson, go: (route) => { location.hash = route; } })), () => $('view-docs'));
 const routeKey = (h) => (/^(docs|imessage)(\/|$)/i.test(h) ? h.replace(/^imessage/i, 'imessage') : h.toLowerCase());
 // Lab → Library (docs/library.md): #library and #library/<id>[/<rev>]; ids are lower-case hex.
-const LIBRARY = lazyView(() => import('./library-view.js?v=65').then((m) => m.createLibrary({ host: () => $('view-library'), api, apiJson, go: (route) => { location.hash = route; } })), () => $('view-library'));
+const LIBRARY = lazyView(() => import('./library-view.js?v=66').then((m) => m.createLibrary({ host: () => $('view-library'), api, apiJson, go: (route) => { location.hash = route; } })), () => $('view-library'));
 // More → Messages (docs/imessage.md): #imessage[/<chat guid>|/new]. Chat guids keep their case (routeKey).
-const IMESSAGE = lazyView(() => import('./imessage-view.js?v=65').then((m) => m.createIMessage({ host: () => $('view-imessage'), notifier: IMNOTE, api, apiJson, go: (route) => { location.hash = route; } })), () => $('view-imessage'));
-const TV = lazyView(() => import('./tv-view.js?v=65').then((m) => m.createTv({ host: () => $('view-tv'), api, go: (route) => { location.hash = route; } })), () => $('view-tv'));
-const HISTORY = lazyView(() => import('./history-view.js?v=65').then((m) => m.createHistory({ host: () => $('view-history'), api, apiJson, go: (route) => { location.hash = route; } })), () => $('view-history'));
+const IMESSAGE = lazyView(() => import('./imessage-view.js?v=66').then((m) => m.createIMessage({ host: () => $('view-imessage'), notifier: IMNOTE, api, apiJson, go: (route) => { location.hash = route; } })), () => $('view-imessage'));
+const TV = lazyView(() => import('./tv-view.js?v=66').then((m) => m.createTv({ host: () => $('view-tv'), api, go: (route) => { location.hash = route; } })), () => $('view-tv'));
+const HISTORY = lazyView(() => import('./history-view.js?v=66').then((m) => m.createHistory({ host: () => $('view-history'), api, apiJson, go: (route) => { location.hash = route; } })), () => $('view-history'));
 
 /* ---------------------------------------------------------------- claude */
 /*
