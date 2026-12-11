@@ -131,7 +131,7 @@ test('drain: refusals — 400 bad on/update, 404 unknown runner, 409 offline, up
   await until(() => !h.hub.online('workpc'));
   const r = await fakeRunner(h.url, { onReq: () => new Error('drain not started: the update would be refused: the runner\'s checkout has uncommitted changes (runner/x.mjs)') });
   const bad = await h.inject('POST', '/api/v1/claude/runners/workpc/drain', { update: true });
-  assert.equal(bad.statusCode, 502);
+  assert.equal(bad.statusCode, 422);
   assert.match(bad.json().detail, /uncommitted changes/);
   r.ws.close();
 });
@@ -317,7 +317,7 @@ test('pause: refusals — 400 bad on/update/minutes, 404 unknown runner, 409 off
   assert.equal((await h.inject('POST', '/api/v1/claude/runners/workpc/pause', {})).json().error, 'runner_offline');
   const r = await fakeRunner(h.url, { features: PF, onReq: () => new Error('pause not started: the update would be refused: the runner\'s checkout has uncommitted changes (runner/x.mjs)') });
   const bad = await h.inject('POST', '/api/v1/claude/runners/workpc/pause', {});
-  assert.equal(bad.statusCode, 502);
+  assert.equal(bad.statusCode, 422);
   assert.match(bad.json().detail, /pause not started: .*uncommitted changes/);
   r.ws.close();
 });

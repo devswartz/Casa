@@ -132,7 +132,7 @@ test('POST …/projects refusals: bad input 400, unknown runner 404, offline, ol
   assert.equal(d.json().error, 'project_exists');
   assert.match(d.json().detail, /Cooking app/);
   const bad = await h.post('/api/v1/claude/runners/ct105/projects', { name: 'Nope', path: '/nope' });
-  assert.equal(bad.statusCode, 502);
+  assert.equal(bad.statusCode, 422);
   assert.equal(bad.json().detail, '/nope does not exist on this machine');
   assert.deepEqual(names(h), ['Cooking app', 'home'], 'a refusal changes nothing');
   r.ws.close();
@@ -142,7 +142,7 @@ test('a runner reply without a list is an error, never an emptied project list',
   const h = await setup();
   const r = await fakeRunner(h.url, { onAdd: () => ({ ok: true }) });
   const res = await h.post('/api/v1/claude/runners/ct105/projects', { name: 'X', path: '/home/agent/x' });
-  assert.equal(res.statusCode, 502);
+  assert.equal(res.statusCode, 422);
   assert.match(res.json().detail, /no project list/);
   assert.deepEqual(names(h), ['Cooking app', 'home']);
   r.ws.close();
@@ -239,7 +239,7 @@ test('GET …/dirs refusals: unknown runner 404, offline 409, old runner 409 and
   await until(() => !h.hub.online('ct105'));
   const r = await fakeRunner(h.url);
   const bad = await h.get('/api/v1/claude/runners/ct105/dirs?path=/etc');
-  assert.equal(bad.statusCode, 502);
+  assert.equal(bad.statusCode, 422);
   assert.match(bad.json().detail, /outside the folders/);
   r.ws.close();
 });
@@ -341,7 +341,7 @@ test('POST …/dirs: relayed as make_dir (trimmed), answers the new folder\'s li
   assert.deepEqual(r.got.find((f) => f.op === 'make_dir').args, { parent: '/home/agent/a', name: 'garden' });
   assert.ok(h.audits.some((a) => a.method === 'POST /api/v1/claude/runners/:runner/dirs'));
   const taken = await h.post('/api/v1/claude/runners/ct105/dirs', { parent: '/home/agent', name: 'taken' });
-  assert.equal(taken.statusCode, 502);
+  assert.equal(taken.statusCode, 422);
   assert.match(taken.json().detail, /already exists/);
   r.ws.close();
 });

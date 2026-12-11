@@ -406,7 +406,7 @@ test('take-over over HTTP: re-checked on the runner, history copied in without s
   assert.equal((await take({ confirm: true, cwd: '/elsewhere' })).statusCode, 400, 'only inside a project');
   live = true;
   const refused = await take({ confirm: true, cwd: '/srv/proj/sub', title: 'Lights' });
-  assert.equal(refused.statusCode, 502);
+  assert.equal(refused.statusCode, 422);
   assert.match(refused.json().detail, /may still be live/);
   assert.ok(!store.get(TID), 'a live one is never adopted');
 

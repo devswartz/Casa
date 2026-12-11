@@ -138,7 +138,7 @@ test('route: waker offline or without wake1, no wake entry, unknown runner, a se
   await until(() => !h.hub.online('ct105'));
   const bad = await runner(h.url, 'ct105', { onReq: (f) => (f.op === 'wake' ? new Error('wake: the MAC must be 12 hex digits') : { ok: true }) });
   r = await h.post('/api/v1/claude/runners/homepc/wake');
-  assert.equal(r.statusCode, 502);
+  assert.equal(r.statusCode, 422);
   assert.match(r.json().detail, /12 hex/);
   assert.equal(wakeOf(h.hub, 'homepc').state, null);
   bad.ws.close();

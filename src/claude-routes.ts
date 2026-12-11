@@ -99,7 +99,9 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
     if (err instanceof RunnerBusyError) return reply.code(409).send({ error: 'runner_busy', detail: err.message });
     if (err instanceof DrainingError) return reply.code(409).send({ error: 'runner_draining', detail: err.message });
     if (err instanceof HandoffError) return reply.code(err.code === 'not_found' ? 404 : 409).send({ error: `handoff_${err.code}`, detail: err.message });
-    return reply.code(502).send({ error: 'runner_error', detail: (err as Error).message });
+    // 422, not 502: Cloudflare (home.devswartz.com) replaces the body of any
+    // origin 502 with "error code: 502", so the reason would never reach the page.
+    return reply.code(422).send({ error: 'runner_error', detail: (err as Error).message });
   };
 
   /**
@@ -344,7 +346,7 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
    * the runner checks the folder (exists, under its user's home or a
    * configured root), writes it into its config file with comments intact and
    * advertises it with no restart. 404 unknown runner; 409 runner_offline,
-   * runner_needs_update, project_exists; 502 runner_error with the runner's
+   * runner_needs_update, project_exists; 422 runner_error with the runner's
    * reason (no such folder, outside the allowed roots, ...). Agents may call
    * it with `from: 'agent', as: '<name>'` (audited under that name).
    */
@@ -368,7 +370,7 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
    * user's home) on a machine, from its runner (op list_dirs, feature browse1).
    * Same gate as adding a project; the runner confines it to the user's home
    * (or a configured root) and returns directory names only. 404 unknown
-   * runner; 409 runner_offline, runner_needs_update; 502 runner_error with the
+   * runner; 409 runner_offline, runner_needs_update; 422 runner_error with the
    * runner's reason (not a folder, outside the allowed roots, ...).
    */
   app.get<{ Params: { runner: string }; Querystring: { path?: string } }>('/api/v1/claude/runners/:runner/dirs', async (req, reply) => {
@@ -389,7 +391,7 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
    * checks the name for every OS, and refuses anything that already exists:
    * nothing is ever overwritten or deleted. Answers like GET …/dirs for the
    * new folder, plus `created`. 400 parent_required / name_invalid; 404
-   * unknown runner; 409 runner_offline, runner_needs_update; 502 runner_error
+   * unknown runner; 409 runner_offline, runner_needs_update; 422 runner_error
    * with the runner's reason (exists, reserved name, outside the roots, ...).
    */
   app.post<{ Params: { runner: string }; Body: { parent?: unknown; name?: unknown; from?: string; as?: string } }>('/api/v1/claude/runners/:runner/dirs', async (req, reply) => {
@@ -490,7 +492,7 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
    * its own live-limits file (never config.jsonc), applies them at the next
    * start_worker and after restarts. POST or PATCH. 200 {runner, project,
    * limits: {config, live, effective}, project_limits}; 400 bad_limits; 404
-   * unknown runner or project; 409 runner_offline, runner_needs_update; 502
+   * unknown runner or project; 409 runner_offline, runner_needs_update; 422
    * runner_error with the runner's reason.
    */
   const setLimits = async (req: any, reply: any) => {

@@ -181,7 +181,7 @@ test('route: unknown runner 404; offline 409; a runner without update1 is told t
   await until(() => !h.hub.online('ct105'));
   const dirty = await fakeRunner(h.url, { onReq: (f) => (f.op === 'self_update' ? new Error("the runner's checkout has uncommitted changes (runner/src/x.mjs); commit or discard them by hand first") : { ok: true }) });
   const d = await h.post('/api/v1/claude/runners/ct105/update');
-  assert.equal(d.statusCode, 502);
+  assert.equal(d.statusCode, 422);
   assert.match(d.json().detail, /uncommitted changes \(runner\/src\/x\.mjs\)/);
   dirty.ws.close();
 });

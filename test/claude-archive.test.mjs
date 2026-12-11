@@ -167,7 +167,7 @@ test('archive: a refused stop archives nothing; an offline runner is refused unl
   const { store, call, r, mgr, hub, close } = await withTree({ onReq: (f) => (f.op === 'stop_worker' ? new Error('worktree busy') : { ok: true }) });
   const tree = [mgr.id, W1, SUBW, W2];
   const res = await call('POST', `/api/v1/claude/sessions/${mgr.id}/archive`, {});
-  assert.equal(res.statusCode, 502);
+  assert.equal(res.statusCode, 422);
   assert.match(res.json().detail, /worktree busy/);
   assert.deepEqual(archivedFlags(store, tree), [0, 0, 0, 0], 'nothing archived on a half-known state');
   assert.equal(r.reqs('close').length, 0);
@@ -435,7 +435,7 @@ test('retire1: an idle manager is still retired; a refused stop_manager archives
   const { store, call, r, mgr, close } = await withTree({ features: ['team1', 'retire1'], onReq: (f) => (f.op === 'stop_manager' && fail ? new Error('git busy') : f.op === 'unretire' ? new Error('gone') : { retired: true, stopped: 0, closed: false }) });
   const tree = [mgr.id, W1, SUBW, W2];
   const bad = await call('POST', `/api/v1/claude/sessions/${mgr.id}/archive`, {});
-  assert.equal(bad.statusCode, 502);
+  assert.equal(bad.statusCode, 422);
   assert.deepEqual(archivedFlags(store, tree), [0, 0, 0, 0]);
 
   // Nothing running at all: the manager is retired anyway, so no late report can wake it.
