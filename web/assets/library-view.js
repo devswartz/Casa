@@ -16,8 +16,8 @@
 import {
   EXPIRY, ago, chipsHtml, chipsUseful, esc, fetchAsFile, filterItems, fmtDate, fmtSize, inCasaHub, itemGridHtml, mountViewer,
   projectGridHtml, projectHref, projectsOf, shareState, skeletonHtml, thumbHtml, typeIcon, wireThumbs, TYPE_LABEL,
-} from './library-viewer.js?v=75';
-import { DEFAULT_PROJECT, bannerOf, pastedName, panelHtml, pickerHtml, resultText, titleOf, tooBig, uploadFile } from './library-upload.js?v=75';
+} from './library-viewer.js?v=76';
+import { DEFAULT_PROJECT, bannerOf, pastedName, panelHtml, pickerHtml, resultText, titleOf, tooBig, uploadFile } from './library-upload.js?v=76';
 
 /** { id, rev } for an item, { project } for a project page, all null for the landing page; null if not a Library route. */
 export function parseLibraryRoute(route) {

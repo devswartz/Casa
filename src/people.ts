@@ -279,6 +279,15 @@ export interface PersonLive {
    */
   rest_since_ms: number | null;
   /**
+   * Held only: the newest moment the phone itself vouched the person is still
+   * at the held place, epoch ms — a fix, or a CONFIRMATION (a contact while
+   * held from a phone reporting Always, precise and geofences up; see
+   * src/phone-health.ts KEEP_UP_MS, which asks for one every 20 min). Never
+   * older than the last fix; null when not held or nothing newer is known.
+   * The map shows it as "Still there at 9:40 AM".
+   */
+  confirmed_ms: number | null;
+  /**
    * True when the open row is really a SILENCE rather than a whereabouts: the
    * phone has not reported for longer than VISIT_GAP_MS and the last fix
    * resolved to no named place. `state` is then 'unknown' and `since_ms` is
@@ -508,6 +517,12 @@ const VISIT_GAP_MS = 2 * 60 * 60 * 1000;
  * NOT a fabrication: it only ever holds the place the last accepted fix put
  * them in, never an away stretch (that is VISIT_GAP_MS's unreported rule),
  * and a collector `edge` EXIT for that place after the fix ends it at once.
+ *
+ * Counted from the last CONTACT, not the last fix, and since 2026-12-11 Casa
+ * keeps that contact current itself: while held, phone health asks for a
+ * check-in every 20 min (src/phone-health.ts KEEP_UP_MS) and an answer is a
+ * confirmation (`PersonLive.confirmed_ms`, "Still there at 9:40 AM"). So this
+ * fuse only blows for a phone that has really stopped answering.
  */
 export const HELD_MAX_MS = 12 * 60 * 60 * 1000;
 
@@ -1575,6 +1590,22 @@ export class People {
 
   /** The three locate limits. In memory; see LocateLimiter. */
   private readonly locateLimit = new LocateLimiter();
+
+  /** Phone health's confirmations ("still there at …"); see setConfirmSource. */
+  private confirmSource: ((person: string) => number | null) | null = null;
+
+  /**
+   * Where `confirmed_ms` comes from (PhoneHealth.confirmedAt). Optional: with
+   * none, a held person's confirmation is their last fix only.
+   */
+  setConfirmSource(fn: ((person: string) => number | null) | null): void { this.confirmSource = fn; }
+
+  private confirmedOf(key: string, held: boolean, lastTs: number | undefined): number | null {
+    if (!held || lastTs === undefined) return null;
+    let c: number | null = null;
+    try { c = this.confirmSource?.(key) ?? null; } catch { c = null; }
+    return c !== null && Number.isFinite(c) && c > lastTs ? Math.min(c, Date.now()) : null;
+  }
 
   /**
    * Every pause, past and present, per person — mirrored from
@@ -3708,6 +3739,7 @@ export class People {
       stale: last ? Math.max(0, Date.now() - contact) > (collarJudged ? (power_saving ? COLLAR_SILENT_MS : COLLAR_POSITION_OLD_MS) : held ? HELD_MAX_MS : env.locationStaleSec * 1000) : true,
       held,
       held_by,
+      confirmed_ms: collarJudged ? null : this.confirmedOf(key, held, last?.ts),
       rest_since_ms: pr && held_by === 'departure' ? this.restingSince(key, { ts: pr.fix_ts, lat: pr.lat, lon: pr.lon, accuracy: pr.accuracy, speed: pr.speed }) : null,
       gap: unreported,
       source: last?.source ?? null,

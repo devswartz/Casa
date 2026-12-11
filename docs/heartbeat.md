@@ -1,7 +1,7 @@
 # Phone health: telling "resting" from "disconnected"
 
-Status: built on branch `casa/a5520fe8-heartbeat-and-phone-heal` (2026-12-04).
-Not deployed. The iOS half needs a TestFlight build (1.0.2). Code:
+Status: live (1.0.2). Keep-up added 2026-12-11 (below). Originally built on branch `casa/a5520fe8-heartbeat-and-phone-heal` (2026-12-04).
+Code:
 `src/phone-health.ts`, `ios/Casa/CollectorHeartbeat.swift`; tests:
 `test/phone-health.test.mjs`, `ios/CasaTests/CollectorHeartbeatTests.swift`.
 
@@ -87,6 +87,63 @@ Technical states in `/api/v1/health` (`phone_health.people[]`):
 Each row also has `reasons[]`, `needs_update`, `last_contact_ms`,
 `last_fix_ms`, `last_checkin_ms`, `held`, the probe bookkeeping and the last
 `health` report.
+
+## Keep-up: a parked phone stays current (2026-12-11)
+
+Devon (2026-12-11): "I can't have location appearing as stale." and "It needs
+to keep up." Vida's phone sat at Wolffs for 14 h with no new fix and, on a
+pre-1.0.2 build (never probed), no contact for 9 h overnight, so the Map said
+"Vida's phone hasn't reported" while the phone was healthy.
+
+While a person is **held** (a saved place with no reported exit, or the armed
+departure circle; `presence('casa:ios').held`), Casa now asks instead of
+waiting:
+
+- A **keep-up check-in** every **20 min** (`CASA_KEEP_UP_MIN`, `0` = off): the
+  same silent push as the probe, ref `k-…`, so the 1.0.2 app answers it with
+  no app change. Every **60 min** instead when the last report said Low Power
+  Mode, background app refresh off, or battery ≤ 20 % and not charging. At most
+  80 a day (a full day at 20 min is 72).
+- Only for a build that answers (`heartbeat`), with a push device, not paused,
+  and a last report that **vouches for the hold**: Always, precise not off,
+  geofences not stood down. Otherwise nothing is asked and the existing rules
+  apply.
+- **Not evidence when unanswered.** iOS may withhold background pushes. A
+  keep-up is never `pending`; after 2 unanswered it stops until the phone is
+  heard from again, and the sparse probe (3 h, 3 h, 6 h …) decides "offline"
+  exactly as before. A keep-up is never sent while a sparse probe is pending.
+- A **confirmation** is any contact while held from a phone whose report vouches
+  for the hold (`PhoneHealth.noteContact`, read after the batch's points and
+  events are stored, so an exit in the same batch has already ended the hold).
+  It is persisted (`phone_probe.last_confirm_ms`), survives restarts, and is
+  dropped the moment the hold ends or a newer fix arrives.
+
+What people see: `/api/v1/people` rows carry `confirmed_ms` (held only, newer
+than the last fix). The partner card says "At Wolffs since 7:20 PM" and, under
+it, **"Still there at 9:40 AM"**; your own row says
+"still there at 9:40 AM". Never on a stale, paused, offline or not-held row.
+`GET /api/v1/health` → `phone_health.people[]` adds `confirmed_ms`,
+`keep_up_due`, `saving_power`, `probe.keep_pending`, `probe.last_keep_ms`.
+
+Faults stay visible: a phone that stops answering still goes stale after the
+12 h held fuse (counted from its last contact) and offline after the sparse
+probes; "location is turned off" still comes from the phone's own report.
+
+**What the 1.0.2 app cannot do: send new coordinates.** Its check-in answer is
+an events-only batch: `prepareCheckin()` re-arms the collector and heals the
+departure circle (`requestLocation()` only when the circle is missing), then
+posts `checkin`. So a confirmation is the geofence's word ("has not left"), not
+a new fix. Two ways to get real fresh coordinates, neither done here:
+
+1. **Native (App Store release):** in `CollectorController.prepareCheckin`,
+   when the freshest fix is older than ~5 min, `captureCurrent(trigger:
+   "checkin")` and wait for it (bounded, inside the push's ~30 s), then drain
+   the uploader before the check-in posts. The server already accepts the
+   point; every keep-up would then refresh `last_ms` with a real fix.
+2. **Home Assistant companion app:** `notify.mobile_app_vidas_phone` exists and
+   answers `request_location_update` with a fresh HA fix. It needs a `locate:`
+   line in `config/people.yaml` (box config) and lifting LocateLimiter's
+   signed-off "no timer" rule (2026-11-29), so it is Devon's call.
 
 ## Health with every contact
 
@@ -225,4 +282,5 @@ Code paths: `CollectorController.start()` → `rearm()` → `startMonitorLoop()`
 | offline after | 2 unanswered scheduled probes (4 with Low Power Mode / BAR off) |
 | daily cap | 10 probes |
 | on demand | 30 min silence, 30 min gap |
+| keep-up while held | 20 min (`CASA_KEEP_UP_MIN`), 60 min saving power, stop after 2 unanswered, 80 a day (a full day at 20 min is 72) |
 | tick | 60 s |

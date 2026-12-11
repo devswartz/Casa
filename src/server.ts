@@ -236,18 +236,23 @@ const smartAlerts = new SmartAlerts({
 
 /* Phone health (docs/heartbeat.md): health with every contact, a SPARSE silent
    check-in probe only after hours of silence, and the one evidence-based
-   "phone is offline" judgement plus its alert (default on per viewer). */
+   "phone is offline" judgement plus its alert (default on per viewer). And
+   the KEEP-UP: while someone is held at a place, a check-in every
+   CASA_KEEP_UP_MIN (20) so the map can say "Still there at 9:40 AM" instead
+   of going stale on a parked, healthy phone (KEEP_UP_MS). */
 const phoneHealth = new PhoneHealth({
   dataDir: env.dataDir,
   tz: env.tz,
   mode: env.placeAlerts,
-  cfg: { staleMs: env.locationStaleSec * 1000 },
+  cfg: { staleMs: env.locationStaleSec * 1000, keepUpMs: env.keepUpMin * 60_000 },
   people,
   push,
   viewers: () => users.map((u) => ({ user: u.user, role: u.role, surfaceAllowed: canSurface(policy, u.role, 'people').allow })),
   quietOf: (v) => placeAlerts.quiet(v),
   log: (m) => app.log.info(m),
 });
+
+people.setConfirmSource((k) => phoneHealth.confirmedAt(k));
 
 /* Find Miley (B4): Tractive live mode / buzzer / LED through HA's switches. */
 const petFind = new PetFind({

@@ -64,6 +64,43 @@ const HOUR = 60 * MIN;
  */
 export const SELF_SILENT_MS = 3 * HOUR;
 
+/*
+ * KEEPING A PARKED PHONE CURRENT (Devon, 2026-12-11: "I can't have location
+ * appearing as stale." / "It needs to keep up.").
+ *
+ * A phone held at a place sends nothing on its own: the collector throttles at
+ * rest and only an exit geofence wakes it. Vida's phone sat at Wolffs for 14 h
+ * with no new fix and (on a pre-1.0.2 build) no contact for 9 h overnight, and
+ * the map called her stale while the phone was fine.
+ *
+ * So while someone is held, Casa ASKS instead of waiting: a KEEP-UP check-in
+ * (the same silent push as the liveness probe) every KEEP_UP_MS. The answer is
+ * a contact carrying the phone's health envelope, and a contact while held
+ * from a phone whose own report says Always, precise, geofences up is a
+ * CONFIRMATION: the place's exit geofence (or the armed departure circle) is
+ * live and has not fired, so the person is still there. That time is kept as
+ * `last_confirm_ms` and shown as "Still there at 9:40 AM".
+ *
+ * NOT EVIDENCE OF ANYTHING WHEN UNANSWERED. iOS may withhold background
+ * pushes (budget, Low Power Mode), so a keep-up never counts towards
+ * "offline": it is not `pending`. After KEEP_UP_UNANSWERED unanswered keep-ups
+ * it stops until the phone is heard from again, leaving iOS's push budget to
+ * the sparse scheduled probes, which still decide "offline" exactly as before.
+ *
+ * Power: every KEEP_UP_SAVING_MS instead when the last report said Low Power
+ * Mode, background refresh off, or battery at/below KEEP_UP_LOW_BATTERY and
+ * not charging. At most keepUpDayMax a day.
+ *
+ * What it can NOT do with the 1.0.2 app: bring new coordinates. The app's
+ * check-in answer is an events-only batch (it re-arms the geofences, it does
+ * not take a fix). The confirmation is the geofence's word, not a new fix;
+ * a check-in that also captures one fix needs a native change (docs/heartbeat.md).
+ */
+export const KEEP_UP_MS = 20 * MIN;
+export const KEEP_UP_SAVING_MS = 60 * MIN;
+export const KEEP_UP_LOW_BATTERY = 20;
+export const KEEP_UP_UNANSWERED = 2;
+
 export interface PhoneHealthCfg {
   /** A fix newer than this is live: nothing to judge. The house's stale fuse. */
   staleMs: number;
@@ -91,6 +128,16 @@ export interface PhoneHealthCfg {
   selfHeldMs: number;
   /** At most one reminder per this, per silence. */
   selfRemindMs: number;
+  /** Keep-up check-in cadence while held (0 = off). See KEEP_UP_MS. */
+  keepUpMs: number;
+  /** ...while the phone is saving power (Low Power Mode, BAR off, low battery). */
+  keepUpSavingMs: number;
+  /** Keep-ups per person per rolling day. */
+  keepUpDayMax: number;
+  /** Battery % at or below which (not charging) the saving cadence applies. */
+  keepUpLowBattery: number;
+  /** Unanswered keep-ups after which they stop until the next contact. */
+  keepUpUnanswered: number;
 }
 
 export const PHONE_HEALTH_DEFAULTS: PhoneHealthCfg = {
@@ -106,6 +153,11 @@ export const PHONE_HEALTH_DEFAULTS: PhoneHealthCfg = {
   selfSilentMs: SELF_SILENT_MS,
   selfHeldMs: 12 * HOUR,
   selfRemindMs: 24 * HOUR,
+  keepUpMs: KEEP_UP_MS,
+  keepUpSavingMs: KEEP_UP_SAVING_MS,
+  keepUpDayMax: 80,
+  keepUpLowBattery: KEEP_UP_LOW_BATTERY,
+  keepUpUnanswered: KEEP_UP_UNANSWERED,
 };
 
 /** What the server keeps of the last health report. No coordinates. */
@@ -140,6 +192,17 @@ export interface ProbeState {
   last_error: string | null;
   /** Sends in the rolling day, newest first (ms). */
   day: number[];
+  /** Keep-up check-ins sent since the last contact (never evidence; see KEEP_UP_MS). */
+  keep_pending: number;
+  /** Newest keep-up sent. */
+  last_keep_ms: number | null;
+  /** Keep-ups in the rolling day, newest first (ms). */
+  keep_day: number[];
+  /**
+   * Newest CONFIRMATION: a contact while held from a phone whose report does
+   * not contradict the hold (Always, precise, geofences up). See KEEP_UP_MS.
+   */
+  last_confirm_ms: number | null;
 }
 
 /** Technical state, for /api/v1/health and logs only. */
@@ -253,6 +316,44 @@ export function probeDue(i: JudgeInput, held: boolean): boolean {
   return p.last_sched_ms !== null && now - p.last_sched_ms >= gap;
 }
 
+/** Does this report leave the hold vouched for? Always, precise, geofences up. Null fields (unknown) do not contradict. */
+export function reportVouches(h: HealthReport | null): boolean {
+  if (!h || h.heartbeat === null) return false;
+  if (h.authorization !== null && !ALWAYS.has(h.authorization)) return false;
+  return h.precise !== false && h.geofences !== false;
+}
+
+/** Is the phone saving power by its last report? (Keep-ups then slow down.) */
+export function savingPower(h: HealthReport | null, cfg: PhoneHealthCfg): boolean {
+  if (!h) return false;
+  if (h.low_power === true) return true;
+  if (h.background_refresh != null && h.background_refresh !== 'available') return true;
+  const charging = h.battery_state === 'charging' || h.battery_state === 'full';
+  return h.battery_level !== null && h.battery_level <= cfg.keepUpLowBattery && !charging;
+}
+
+/**
+ * Pure: is a KEEP-UP check-in due now? Only for a held person on a build that
+ * answers, whose last report vouches for the hold, with no fresh fix, when the
+ * newest confirmation (or fix) is older than the cadence and no probe of any
+ * kind went out within it. Stops after `keepUpUnanswered` unanswered keep-ups
+ * until the phone is heard from (they are not evidence; see KEEP_UP_MS).
+ */
+export function keepUpDue(i: JudgeInput, held: boolean): boolean {
+  const { cfg, probe: p, now } = i;
+  if (cfg.keepUpMs <= 0 || !held) return false;
+  if (!i.casa || i.paused || i.probe_blocked) return false;
+  if (!reportVouches(i.health)) return false;
+  if (p.pending > 0) return false; // the sparse probe owns a silence it is already judging
+  if (p.keep_pending >= cfg.keepUpUnanswered) return false;
+  if (p.keep_day.filter((t) => now - t < 24 * HOUR).length >= cfg.keepUpDayMax) return false;
+  const gap = savingPower(i.health, cfg) ? Math.max(cfg.keepUpMs, cfg.keepUpSavingMs) : cfg.keepUpMs;
+  const known = Math.max(p.last_confirm_ms ?? -Infinity, i.last_fix_ms ?? -Infinity);
+  if (Number.isFinite(known) && now - known < gap) return false;
+  if (p.last_sent_ms !== null && now - p.last_sent_ms < gap) return false;
+  return true;
+}
+
 /** The one plain line, or null. `clock` → "3:12 PM". */
 export function offlineLine(first: string, j: Judgement, clock: (ms: number) => string): string | null {
   if (!j.offline) return null;
@@ -309,7 +410,7 @@ export class PhoneHealth {
   readonly cfg: PhoneHealthCfg;
   private timer: ReturnType<typeof setInterval> | null = null;
   private sending = new Set<string>();
-  readonly counts = { probes_sent: 0, probes_failed: 0, probes_answered: 0, alerts_sent: 0, alerts_would_send: 0, alerts_failed: 0, alerts_deferred: 0, back_sent: 0, self_sent: 0 };
+  readonly counts = { probes_sent: 0, probes_failed: 0, probes_answered: 0, keepups_sent: 0, keepups_answered: 0, alerts_sent: 0, alerts_would_send: 0, alerts_failed: 0, alerts_deferred: 0, back_sent: 0, self_sent: 0 };
   last_error: string | null = null;
 
   constructor(private readonly deps: PhoneHealthDeps) {
@@ -377,7 +478,8 @@ export class PhoneHealth {
 
   probeOf(person: string): ProbeState {
     const r = this.db.prepare('SELECT state FROM phone_probe WHERE person=?').get(person) as { state: string } | undefined;
-    const blank: ProbeState = { pending: 0, last_sched_ms: null, last_sent_ms: null, last_ref: null, last_answer_ms: null, last_checkin_ms: null, last_error: null, day: [] };
+    const blank: ProbeState = { pending: 0, last_sched_ms: null, last_sent_ms: null, last_ref: null, last_answer_ms: null, last_checkin_ms: null, last_error: null, day: [],
+      keep_pending: 0, last_keep_ms: null, keep_day: [], last_confirm_ms: null };
     if (!r) return blank;
     try { return { ...blank, ...(JSON.parse(r.state) as Partial<ProbeState>) }; } catch { return blank; }
   }
@@ -385,6 +487,7 @@ export class PhoneHealth {
   private saveProbe(person: string, p: ProbeState): void {
     const now = this.now();
     p.day = p.day.filter((t) => now - t < 24 * HOUR).slice(0, 50);
+    p.keep_day = p.keep_day.filter((t) => now - t < 24 * HOUR).slice(0, 200);
     this.db.prepare('INSERT INTO phone_probe (person,state) VALUES (?,?) ON CONFLICT(person) DO UPDATE SET state=excluded.state')
       .run(person, JSON.stringify(p));
   }
@@ -413,16 +516,50 @@ export class PhoneHealth {
           .run(person, nowMs, JSON.stringify(rep));
       }
       const p = this.probeOf(person);
-      if (p.pending > 0 || checkins.length > 0) {
+      let dirty = false;
+      if (p.pending > 0 || checkins.length > 0 || p.keep_pending > 0) {
         if (p.last_sent_ms !== null) { p.last_answer_ms = nowMs; this.counts.probes_answered += p.pending > 0 ? 1 : 0; }
         if (checkins.length > 0) p.last_checkin_ms = nowMs;
+        if (p.keep_pending > 0) this.counts.keepups_answered += 1;
         p.pending = 0;
         p.last_sched_ms = null;
-        this.saveProbe(person, p);
+        p.keep_pending = 0;
+        dirty = true;
       }
+      /* CONFIRMATION: heard from while held, and the phone's own newest report
+         says the geofence that would break the hold is live. Read AFTER the
+         batch's points and events are stored (routes.ts), so an exit edge or a
+         new fix in the same batch has already ended the hold. */
+      if (this.confirms(person)) { p.last_confirm_ms = nowMs; dirty = true; }
+      if (dirty) this.saveProbe(person, p);
     } catch (err) {
       this.deps.log(`phone-health: contact for ${person} not recorded: ${(err as Error).message}`);
     }
+  }
+
+  /** Would a contact right now confirm `person` still at their held place? */
+  private confirms(person: string): boolean {
+    const pc = this.deps.people.list().find((x) => x.key === person);
+    if (!pc || pc.collector !== 'casa') return false;
+    try { if (this.deps.people.isPaused(person)) return false; } catch { return false; }
+    const pr = this.deps.people.presence(person, 'casa:ios');
+    return pr?.held === true && reportVouches(this.healthOf(person));
+  }
+
+  /**
+   * The newest confirmation for `person` (epoch ms), or null. Only while the
+   * hold still stands: once the phone reports leaving, an old confirmation
+   * says nothing. People.one() reads this (setConfirmSource) for
+   * `confirmed_ms`.
+   */
+  confirmedAt(person: string): number | null {
+    try {
+      const c = this.probeOf(person).last_confirm_ms;
+      if (c === null) return null;
+      const pr = this.deps.people.presence(person, 'casa:ios');
+      if (!pr?.held || c < pr.fix_ts) return null;
+      return Math.min(c, this.now());
+    } catch { return null; }
   }
 
   // ---------------------------------------------------------- judging ---
@@ -466,21 +603,22 @@ export class PhoneHealth {
   }
 
   // ----------------------------------------------------------- probes ---
-  private async sendProbe(person: string, scheduled: boolean): Promise<boolean> {
+  private async sendProbe(person: string, scheduled: boolean, keep = false): Promise<boolean> {
     if (this.sending.has(person)) return false;
     this.sending.add(person);
     try {
-      const ref = randomUUID().slice(0, 12);
+      const ref = (keep ? 'k-' : '') + randomUUID().slice(0, 12);
       const payload = { aps: { 'content-available': 1 }, casa: { kind: 'checkin', ref } };
       const res = await this.deps.push.sendToUser(person, payload, { pushType: 'background', priority: 5 });
       const now = this.now();
       const p = this.probeOf(person);
-      p.day.unshift(now);
+      if (keep) p.keep_day.unshift(now); else p.day.unshift(now);
       if (res.sent > 0) {
         p.last_sent_ms = now; p.last_ref = ref; p.last_error = null;
         if (scheduled) { p.pending += 1; p.last_sched_ms = now; }
-        this.counts.probes_sent += 1;
-        this.deps.log(`phone-health: ${scheduled ? 'scheduled' : 'on-demand'} probe to ${person} (pending ${p.pending})`);
+        if (keep) { p.keep_pending += 1; p.last_keep_ms = now; this.counts.keepups_sent += 1; }
+        else this.counts.probes_sent += 1;
+        this.deps.log(`phone-health: ${keep ? 'keep-up' : scheduled ? 'scheduled' : 'on-demand'} probe to ${person} (pending ${p.pending}${keep ? `, keep-up ${p.keep_pending}` : ''})`);
       } else {
         p.last_error = res.errors.join('; ').slice(0, 200) || 'not sent';
         this.counts.probes_failed += 1;
@@ -621,6 +759,7 @@ export class PhoneHealth {
         let i = this.input(pc.key);
         if (!i || !i.casa) continue;
         if (probeDue(i, i.held)) { await this.sendProbe(pc.key, true); i = this.input(pc.key)!; }
+        else if (keepUpDue(i, i.held)) { await this.sendProbe(pc.key, false, true); i = this.input(pc.key)!; }
         await this.alerts(pc, judge(i), i.now);
         await this.selfSilent(pc, i);
       } catch (err) {
@@ -652,7 +791,9 @@ export class PhoneHealth {
         person: pc.key, state: j.state, offline: j.offline, since_ms: j.since_ms, reasons: j.reasons,
         needs_update: j.needs_update, last_contact_ms: i.last_contact_ms, last_fix_ms: i.last_fix_ms,
         held: i.held, self_told_ms: this.selfTold(pc.key, Math.max(i.last_contact_ms ?? -Infinity, i.last_fix_ms ?? -Infinity)),
-        last_checkin_ms: i.probe.last_checkin_ms, probe: { ...i.probe, day: i.probe.day.length },
+        last_checkin_ms: i.probe.last_checkin_ms, confirmed_ms: this.confirmedAt(pc.key),
+        keep_up_due: keepUpDue(i, i.held), saving_power: savingPower(i.health, this.cfg),
+        probe: { ...i.probe, day: i.probe.day.length, keep_day: i.probe.keep_day.length },
         health: i.health,
       };
     });

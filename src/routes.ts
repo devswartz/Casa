@@ -2163,18 +2163,6 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
      * `events` key gets no `events` key back, so an older client's response is
      * unchanged.
      */
-    /*
-     * PHONE HEALTH: every contact answers any outstanding check-in probe, and
-     * a new build's envelope carries its health. Check-ins are read even while
-     * paused (they carry no coordinates); nothing here can cost a point.
-     */
-    if (deps.phoneHealth) {
-      try {
-        const checkins = parseEvents(body.events, now, FUTURE_TOLERANCE_MS, INGEST_PAST_MS).events
-          .filter((e) => e.kind === 'checkin').map((e) => ({ ref: e.ref }));
-        deps.phoneHealth.noteContact(me.key, envelope, checkins, now);
-      } catch (err) { req.log.warn({ err: String(err) }, 'phone health not recorded'); }
-    }
     let eventsOut: { received: number; stored: number; refused: number } | null = null;
     /* Paused: decision events carry coordinates, so they are dropped like
        the points — counted as received, none stored. */
@@ -2196,6 +2184,21 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
         req.log.warn({ err: String(err) }, 'collector events not recorded');
         eventsOut = { received: Array.isArray(body.events) ? body.events.length : 0, stored: 0, refused: 0 };
       }
+    }
+    /*
+     * PHONE HEALTH: every contact answers any outstanding check-in probe, and
+     * a new build's envelope carries its health. AFTER the points and the
+     * events are stored: a contact while held is a confirmation ("still
+     * there"), so an exit edge in this same batch must already have ended the
+     * hold (src/phone-health.ts KEEP_UP_MS). Check-ins are read even while
+     * paused (they carry no coordinates); nothing here can cost a point.
+     */
+    if (deps.phoneHealth) {
+      try {
+        const checkins = parseEvents(body.events, now, FUTURE_TOLERANCE_MS, INGEST_PAST_MS).events
+          .filter((e) => e.kind === 'checkin').map((e) => ({ ref: e.ref }));
+        deps.phoneHealth.noteContact(me.key, envelope, checkins, now);
+      } catch (err) { req.log.warn({ err: String(err) }, 'phone health not recorded'); }
     }
     /*
      * Routine ingest is NOT audited.

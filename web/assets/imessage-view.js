@@ -17,7 +17,7 @@
  * leave search (Esc also removes the newest staged attachment) · ⌘/Ctrl+K or / search · ⌘/Ctrl+N new · Alt+↑/↓ previous/next chat.
  */
 
-import { EMOJI_CATS, TONES, TONE_KEY, allEmoji, byCategory, withTone, searchEmoji, loadRecents, pushRecent, shortcodeAt, shortcodeMatches, slashAt, slashMatches, popupKey, insertAt, clip, graphemes, emojiOnlyCount } from './imessage-emoji.js?v=75';
+import { EMOJI_CATS, TONES, TONE_KEY, allEmoji, byCategory, withTone, searchEmoji, loadRecents, pushRecent, shortcodeAt, shortcodeMatches, slashAt, slashMatches, popupKey, insertAt, clip, graphemes, emojiOnlyCount } from './imessage-emoji.js?v=76';
 
 /* ------------------------------------------------------------ pure helpers */
 

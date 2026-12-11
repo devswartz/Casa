@@ -54,6 +54,8 @@ function rig(o = {}) {
   const ph = new H.PhoneHealth({
     dataDir: o.dir ?? mkdtempSync(join(tmpdir(), 'casa-phone-')),
     tz: 'America/Chicago', mode: o.mode ?? 'live', people, push,
+    // The sparse-probe tests run without the keep-up (its own tests turn it on).
+    cfg: { keepUpMs: 0, ...(o.cfg ?? {}) },
     viewers: () => [{ user: 'devon', role: 'admin', surfaceAllowed: true }, { user: 'vida', role: 'member', surfaceAllowed: true }],
     quietOf: (v) => quiet[v] ?? null,
     log: () => {}, now: () => clock.t,

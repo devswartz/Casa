@@ -309,6 +309,8 @@ export const env = {
    *  how long a tracker may sit unchanged before a tracker behind it in the
    *  person's list is allowed to speak. */
   locationStaleSec: num(process.env.CASA_LOCATION_STALE_SEC, 2700),
+  /** Keep-up check-in cadence for a phone held at a place, minutes; 0 turns it off (src/phone-health.ts KEEP_UP_MS). */
+  keepUpMin: num(process.env.CASA_KEEP_UP_MIN, 20),
   /** Hysteresis. A place is ENTERED at its radius but only LEFT this much
    *  past it, so a motionless phone jittering across a boundary does not
    *  manufacture a visit per fix. */

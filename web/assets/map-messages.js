@@ -26,7 +26,7 @@
  * styles.css, so this feature does not collide with the other work on that
  * file. They use the house's own variables and `map-pill`.
  */
-import { esc } from './parts.js?v=75';
+import { esc } from './parts.js?v=76';
 
 const firstName = (p) => String((p && (p.name || p.key)) || '').split(/\s+/)[0];
 
