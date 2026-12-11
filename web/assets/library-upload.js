@@ -9,9 +9,23 @@
  * File, it is never read into memory here.
  * FAILS VISIBLY: every refusal is the server's own reason, per file, with Retry.
  */
-import { esc, fmtSize } from './library-viewer.js?v=71';
+import { esc, fmtSize } from './library-viewer.js?v=72';
 
 export const DEFAULT_PROJECT = 'Uploads';
+/** Cloudflare (free plan) refuses a request body over 100 MB at the edge, before casa sees it. */
+export const EDGE_BYTES = 100 * 1024 * 1024;
+
+/**
+ * The file picker. CasaHub's WKWebView opens the picker reliably only when the
+ * finger lands ON the <input type=file> itself: a detached input created in
+ * JS and .click()ed (what 32b4819 did) opened nothing / fired no change there,
+ * so no request ever left the phone. So the real input covers the button,
+ * transparent (the Claude composer's attach button, which works on the
+ * phone, does the same). Not display:none, no `accept` (a phone then offers
+ * Photos, Files and the camera). The view listens for `change` on it.
+ */
+export const pickerHtml = (label, cls = '') =>
+  `<label class="libbtn libpick ${cls}">${esc(label)}<input type="file" multiple data-upinput aria-label="${esc(label)}"></label>`;
 export const SAVED_BY = 'Devon · web upload';
 
 /** "plan.final.pdf" -> "plan.final"; a name with no extension is kept. */
@@ -29,6 +43,7 @@ export function tooBig(file, limits) {
   if (!file.size) return 'This file is empty.';
   const cap = limits?.file_limit_bytes;
   if (cap > 0 && file.size > cap) return `This file is ${fmtSize(file.size)}; the Library accepts files up to ${fmtSize(cap)}.`;
+  if (file.size > EDGE_BYTES) return `This file is ${fmtSize(file.size)}; uploads over the internet are limited to ${fmtSize(EDGE_BYTES)} (Cloudflare). Ask an agent to save it from a machine on the network.`;
   return null;
 }
 
@@ -62,18 +77,35 @@ export function uploadFile(file, name, meta, { onProgress, makeXhr = () => new X
     x.onabort = () => reject(new Error('Cancelled.'));
     x.onload = () => {
       let j = {};
-      try { j = JSON.parse(x.responseText || '{}'); } catch { /* an edge error page is not JSON */ }
+      let raw = '';
+      try { j = JSON.parse(x.responseText || '{}'); } catch { raw = String(x.responseText || '').replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 160); }
       if (x.status >= 200 && x.status < 300 && j.item && j.rev) { resolve(j); return; }
+      if (x.status >= 200 && x.status < 300) { reject(new Error(`The server answered ${x.status} but did not confirm the save${raw ? `: ${raw}` : ''}. Check the Library before retrying.`)); return; }
       if (x.status === 401) reject(new Error('You are signed out. Reload the page and sign in again.'));
       else if (x.status === 404 && !j.reason) reject(new Error('The Library is not available to you.'));
       else if (x.status === 413 && !j.reason) reject(new Error('The server refused the file as too large (limit at the network edge). Try a smaller file.'));
-      else reject(new Error(j.reason || j.message || `The server answered ${x.status}.`));
+      else if (j.reason || j.message) reject(new Error(j.reason || j.message));
+      // Cloudflare replaces an origin 5xx body with its own ("error code: 502"): say what it means.
+      else if (x.status >= 500) reject(new Error(`The server answered ${x.status}${raw ? ` (${raw})` : ''}: casa is down or restarting. Retry in a minute.`));
+      else reject(new Error(`The server answered ${x.status}${raw ? ` (${raw})` : ''}.`));
     };
     x.send(file);
   });
 }
 
-const STATE_TEXT = { queued: 'Ready', sending: 'Uploading…', done: '', error: '' };
+const STATE_TEXT = { queued: 'Waiting…', sending: 'Uploading…', done: '', error: '' };
+
+/** The line that stays at the top of the panel after a run: what was saved where, and what failed. */
+export function bannerOf(files) {
+  const done = files.filter((f) => f.state === 'done'); const bad = files.filter((f) => f.state === 'error');
+  if (!done.length && !bad.length) return null;
+  const projects = [...new Set(done.map((f) => f.project))];
+  const one = projects.length === 1 ? projects[0] : null;
+  const parts = [];
+  if (done.length) parts.push(`Uploaded ${done.length} ${done.length === 1 ? 'file' : 'files'}${one ? ` to “${one}”` : ''}.`);
+  if (bad.length) parts.push(`${bad.length} ${bad.length === 1 ? 'file' : 'files'} not saved: see below.`);
+  return { ok: !bad.length, text: parts.join(' '), href: one ? `#library/p/${encodeURIComponent(one)}` : null };
+}
 
 /** The upload panel from state: { open, project, note, tags, files:[{id,name,size,title,state,pct,msg,link}] }. */
 export function panelHtml(up, { projects = [], busy = false } = {}) {
@@ -88,7 +120,8 @@ export function panelHtml(up, { projects = [], busy = false } = {}) {
   const queued = up.files.filter((f) => f.state === 'queued' || f.state === 'error' && !f.fatal).length;
   return `<section class="libup" data-uppanel aria-label="Upload to the Library">
     <div class="libup-head"><b>Upload</b><button type="button" class="libup-x" data-upclose aria-label="Close upload">×</button></div>
-    <div class="libup-drop" data-updrop>Drop files here, paste, or <button type="button" class="libbtn" data-uppick>Choose files</button></div>
+    ${up.banner ? `<p class="libup-banner ${up.banner.ok ? 'ok' : 'bad'}" role="status">${esc(up.banner.text)}${up.banner.href ? ` <a href="${esc(up.banner.href)}">Show</a>` : ''}</p>` : ''}
+    <div class="libup-drop" data-updrop>Drop files here, paste, or ${pickerHtml('Choose files')}</div>
     <div class="libup-fields">
       <label>Project <input data-upproject list="libup-projects" value="${esc(up.project)}" placeholder="${DEFAULT_PROJECT}" maxlength="80" autocomplete="off" autocapitalize="words"></label>
       <datalist id="libup-projects">${projects.map((p) => `<option value="${esc(p)}">`).join('')}</datalist>
@@ -96,7 +129,7 @@ export function panelHtml(up, { projects = [], busy = false } = {}) {
       <label>Tags <input data-uptags value="${esc(up.tags)}" placeholder="optional, separated by commas" maxlength="200" autocomplete="off" autocapitalize="none"></label>
     </div>
     ${rows ? `<ul class="libup-list">${rows}</ul>` : ''}
-    <div class="libacts"><button type="button" class="libbtn primary" data-upgo ${busy || !queued ? 'disabled' : ''}>${busy ? 'Uploading…' : queued > 1 ? `Upload ${queued} files` : 'Upload'}</button></div>
+    ${busy || queued ? `<div class="libacts"><button type="button" class="libbtn primary" data-upgo ${busy ? 'disabled' : ''}>${busy ? 'Uploading…' : queued > 1 ? `Upload ${queued} files` : 'Upload'}</button></div>` : ''}
     <p class="libnote">Saving a file with the same title in the same project adds a new version; nothing is overwritten.</p>
   </section>`;
 }

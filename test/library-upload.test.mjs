@@ -93,8 +93,33 @@ test('panelHtml: closed is empty; rows show title, progress, error with Retry, d
   assert.match(h, /<button[^>]*data-upgo >Upload 2 files|data-upgo[^>]*>Upload 2 files/);
 });
 
-test('wiring: Upload button, drop and paste are in the Library view; assets are v=71', () => {
+test('wiring: the picker is a real input under the finger (CasaHub), change is handled, drop and paste; assets are v=72', () => {
   const v = readFileSync(new URL('../web/assets/library-view.js', import.meta.url), 'utf8');
-  for (const s of ['data-upbtn', "'drop'", "'paste'", 'library-upload.js?v=71', 'input.multiple|i.multiple']) assert.ok(new RegExp(s.replace('?', '\\?')).test(v), s);
-  assert.ok(!/accept\s*=/.test(v), 'no accept filter, so a phone offers Photos and Files');
+  for (const s of ["pickerHtml('Upload'", "'change'", '[data-upinput]', "'drop'", "'paste'", 'library-upload.js?v=72']) assert.ok(v.includes(s), s);
+  assert.ok(!/createElement\('input'\)/.test(v), 'no detached input clicked from script: CasaHub ignores it');
+  const h = U.pickerHtml('Upload', 'libupbtn');
+  assert.match(h, /^<label class="libbtn libpick libupbtn">Upload<input type="file" multiple data-upinput/);
+  assert.ok(!/accept=|hidden|display:\s*none/.test(h), 'not hidden, no accept filter (a phone offers Photos, Files, camera)');
+  const css = readFileSync(new URL('../web/assets/library.css', import.meta.url), 'utf8');
+  assert.match(css, /\.libpick input\{position:absolute;inset:0[^}]*opacity:0/);
+});
+
+test('tooBig: over the Cloudflare edge limit is refused before sending, with the reason', () => {
+  assert.match(U.tooBig(file('a', 150 * 1048576), { file_limit_bytes: 500 * 1048576 }), /limited to 100\.0 MB \(Cloudflare\)/);
+  assert.equal(U.tooBig(file('a', 99 * 1048576), { file_limit_bytes: 500 * 1048576 }), null);
+});
+
+test('uploadFile: an edge 5xx says what it means; a 2xx without a saved item is not success', async () => {
+  const run = (status, body) => U.uploadFile(file('a.pdf'), 'a.pdf', {}, { makeXhr: () => new FakeXhr(status, body) });
+  await assert.rejects(run(502, 'error code: 502'), /answered 502 \(error code: 502\): casa is down/);
+  await assert.rejects(run(422, { error: 'x', reason: 'runner said no' }), /runner said no/);
+  await assert.rejects(run(200, '<html>login</html>'), /did not confirm the save: login/);
+});
+
+test('bannerOf: what was saved where stays on screen; failures are counted', () => {
+  assert.equal(U.bannerOf([{ state: 'queued' }]), null);
+  assert.deepEqual(U.bannerOf([{ state: 'done', project: 'Garage' }, { state: 'done', project: 'Garage' }]),
+    { ok: true, text: 'Uploaded 2 files to “Garage”.', href: '#library/p/Garage' });
+  const b = U.bannerOf([{ state: 'done', project: 'A b' }, { state: 'error' }]);
+  assert.equal(b.ok, false); assert.match(b.text, /Uploaded 1 file to “A b”\. 1 file not saved/); assert.equal(b.href, '#library/p/A%20b');
 });

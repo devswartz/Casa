@@ -40,29 +40,52 @@ Devon can put files in himself: **Upload** in the Library's top bar (list pages)
 files **dropped** on the page (desktop), or **pasted** (a screenshot or a copied
 file). Intentional saving is unchanged: nothing is collected unless he picks it.
 
-- The button opens the system picker with multiple files and no type filter, so
-  CasaHub / Safari on a phone offer Photos, Files and the camera.
-- Picked files queue in a panel: **Project** (type a new one or pick an existing
-  one from the list; default the project you are in, else `Uploads`), a **Title**
-  per file (default the file name without its extension), one **Note** and
-  optional **Tags** for the batch. A pasted picture is named `Pasted <date time>.<ext>`.
+- **The button IS the file input.** A real `<input type="file" multiple>` covers
+  the Upload button (and the panel's Choose files), transparent, not `display:none`,
+  no `accept` filter, so the finger lands on the input and CasaHub / Safari offer
+  Photos, Files and the camera. The view handles the input's `change` event,
+  copies `input.files`, then clears the input (choosing the same file again still
+  fires). **Never** create a detached input in JS and `.click()` it: that is what
+  the first version did, and in CasaHub's WKWebView it opened nothing / fired no
+  `change`, so Devon's upload on 2026-12-11 never sent a request (casa's logs had
+  no `POST /api/v1/library` at all; the server path through Cloudflare was fine).
+  The Claude composer's attach button uses the same covering-input pattern.
+  No native (`ios/`) change is needed: WKWebView handles file inputs itself.
+- **Choosing sends at once** (as do drop and paste): no second "Upload" tap. The
+  panel opens with a row per file: Project (default the project you are in, else
+  `Uploads`; change it before choosing the next files), one Note and optional Tags
+  apply to the next files sent. Title defaults to the file name without its
+  extension, and can be edited on a refused row before **Retry**. A pasted picture
+  is named `Pasted <date time>.<ext>`.
 - It uses the agents' door, `POST /api/v1/library?filename=&project=&title=&note=&tags=&saved_by=`
   (raw body, admin session, `X-Casa` header, same `guard`): no second route. The
   browser streams the `File` with an XHR (for per-file progress) and casa streams it
   to disk, hashing as it goes, so every cap in **Storage cap** applies (500 MB per
   file, 4 GB total, free-space floor). `saved_by` is `Devon · web upload`.
-- Files go one at a time. A file over the cap or empty is refused in the page
-  before sending; any refusal from casa (library full, disk low, too big, a bad
-  file name, signed out, no connection) is shown under that file in the server's
-  own words, with **Retry** (not for a file that can never fit). The others carry on.
+- **Cloudflare caps a request body at 100 MB** (free plan) before casa sees it, so
+  the page refuses a file over 100 MB itself, saying so (ask an agent to save it
+  from the LAN instead).
+- **Status never disappears.** Each row keeps its state (uploading with %, saved
+  with **Open**, or refused in the server's own words with **Retry**) until the
+  panel is closed; after a run a banner says "Uploaded N files to “P”" with a link
+  to the project (and how many were not saved), and the list refreshes so the new
+  item shows. A Cloudflare 5xx (body `error code: 502`) is shown as
+  "The server answered 502 (error code: 502): casa is down or restarting"; a 2xx
+  that does not confirm a saved item is a failure, not success. A refresh that
+  fails says so in the banner.
 - **Same title = new version.** Saving a title that already exists in the project
   stacks a revision (HTTP 200 not 201), and the row says "Already in “P”: saved as
-  version N of “T”" with an **Open** link. Otherwise "Saved to “P”".
-- Dropped or pasted files on an item page take you to its project list, with the
-  files queued. Closing the panel clears the queue; a refused file does not stop the rest.
+  version N of “T”". Otherwise "Saved to “P”".
+- Dropped or pasted files on an item page take you to its project list, sending.
 
-Code: `web/assets/library-upload.js` (query, XHR upload, panel markup),
-`library-view.js` (button, drag-drop, paste, queue). Test: `test/library-upload.test.mjs`.
+Code: `web/assets/library-upload.js` (picker markup, query, XHR upload, panel,
+banner), `library-view.js` (change/drop/paste wiring, queue). Tests:
+`test/library-upload.test.mjs` (pure) and `test/library-upload-browser.test.mjs`
+(headless Chromium, phone and desktop: the tap lands on the input, a real file
+chooser, the request's query/headers/body, banner, refreshed list, a 502 with
+Retry). Chromium cannot reproduce WKWebView's refusal of a detached input; the
+browser test pins the property that matters there (the element under the
+finger is the file input).
 
 ## Saving from an agent (any runner)
 

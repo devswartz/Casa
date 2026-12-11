@@ -16,8 +16,8 @@
 import {
   EXPIRY, ago, chipsHtml, chipsUseful, esc, fetchAsFile, filterItems, fmtDate, fmtSize, inCasaHub, itemGridHtml, mountViewer,
   projectGridHtml, projectHref, projectsOf, shareState, skeletonHtml, thumbHtml, typeIcon, wireThumbs, TYPE_LABEL,
-} from './library-viewer.js?v=71';
-import { DEFAULT_PROJECT, pastedName, panelHtml, resultText, titleOf, tooBig, uploadFile } from './library-upload.js?v=71';
+} from './library-viewer.js?v=72';
+import { DEFAULT_PROJECT, bannerOf, pastedName, panelHtml, pickerHtml, resultText, titleOf, tooBig, uploadFile } from './library-upload.js?v=72';
 
 /** { id, rev } for an item, { project } for a project page, all null for the landing page; null if not a Library route. */
 export function parseLibraryRoute(route) {
@@ -88,7 +88,7 @@ export function itemHtml(it, rev, { now = Date.now(), origin = '' } = {}) {
 
 export function createLibrary({ host, api, apiJson, go }) {
   const S = { q: '', cat: 'all', data: null, err: null, item: null, viewer: null, token: 0, file: null, project: undefined, search: false, active: false, paint: null,
-    up: { open: false, project: '', note: '', tags: '', files: [], busy: false, seq: 0 } };
+    up: { open: false, project: '', note: '', tags: '', files: [], busy: false, seq: 0, banner: null } };
   const el = () => host();
   const toast = (t) => {
     let b = el().querySelector('.dtoast');
@@ -109,26 +109,24 @@ export function createLibrary({ host, api, apiJson, go }) {
   const slot = () => el().querySelector('[data-upslot]');
   function renderUp() { const s = slot(); if (s) s.innerHTML = panelHtml(up, { projects: projectNames(), busy: up.busy }); }
   const fileRow = (id) => up.files.find((f) => f.id === id);
+  /** Chosen, dropped or pasted files: shown at once and sent at once (choosing IS the intent; a second
+   *  "Upload" tap was easy to miss). Each row keeps its status until the panel is closed. */
   function addFiles(list, pasted = false) {
     const files = [...list].filter((f) => f && typeof f.size === 'number');
     if (!files.length) return;
+    up.banner = null;
     if (!up.open || !up.files.length) up.project = projectNamed(S.project)?.name ?? (S.project || DEFAULT_PROJECT);
     up.open = true;
     for (const file of files) {
       const name = pasted && /^image\.\w+$/i.test(file.name || '') ? pastedName(file) : (file.name || pastedName(file));
-      const f = { id: ++up.seq, file, name, size: file.size, title: titleOf(name), state: 'queued', pct: 0, msg: '', link: '', fatal: false };
+      const f = { id: ++up.seq, file, name, size: file.size, title: titleOf(name), state: 'queued', pct: 0, msg: '', link: '', fatal: false, project: '' };
       const why = tooBig(file, S.data?.usage);
       if (why) Object.assign(f, { state: 'error', msg: why, fatal: true });
       up.files.push(f);
     }
-    if (S.item || !slot()) { go(S.item ? projectHref(S.item.project).slice(1) : 'library'); return; }  // the panel lives on the list pages
-    renderUp(); slot()?.scrollIntoView?.({ block: 'nearest' });
-  }
-  function pick() {
-    const i = document.createElement('input');
-    i.type = 'file'; i.multiple = true;   // no `accept`: on a phone that offers Photos, Files and the camera
-    i.onchange = () => { addFiles(i.files); };
-    i.click();
+    if (S.item || !slot()) go(S.item ? projectHref(S.item.project).slice(1) : 'library');  // the panel lives on the list pages
+    else { renderUp(); slot()?.scrollIntoView?.({ block: 'nearest' }); }
+    void runUploads();
   }
   async function runUploads() {
     if (up.busy) return;
@@ -145,18 +143,19 @@ export function createLibrary({ host, api, apiJson, go }) {
             if (row) { const bar = row.querySelector('.libbar'); bar?.querySelector('i')?.style.setProperty('width', `${f.pct}%`); bar?.setAttribute('aria-valuenow', f.pct); row.querySelector('[data-upmsg]').firstChild.textContent = f.msg; }
           },
         });
-        f.state = 'done'; f.pct = 100; f.msg = resultText(out); f.link = `#library/${out.item.id}`; any = true;
+        f.state = 'done'; f.pct = 100; f.msg = resultText(out); f.link = `#library/${out.item.id}`; f.project = out.item.project; any = true;
       } catch (e) { f.state = 'error'; f.msg = String(e.message || e); f.fatal = false; }
       renderUp();
     }
-    up.busy = false; renderUp();
+    up.busy = false; up.banner = bannerOf(up.files); renderUp();
     if (any) {
-      try { S.data = await apiJson('/api/v1/library'); S.err = null; S.paint?.(); renderUp(); } catch { toast('Saved, but the list could not refresh. Reload the page.'); }
+      try { S.data = await apiJson('/api/v1/library'); S.err = null; S.paint?.(); renderUp(); } catch (e) {
+        up.banner = { ...(up.banner || {}), ok: false, text: `${up.banner?.text || 'Saved.'} The list could not refresh (${e.message || e}); reload the page.` }; renderUp();
+      }
     }
   }
   function onUpClick(t) {
-    if (t.closest('[data-upbtn], [data-uppick]')) { pick(); return true; }
-    if (t.closest('[data-upclose]')) { if (up.busy) { toast('Wait for the upload to finish.'); return true; } up.open = false; up.files = []; renderUp(); return true; }
+    if (t.closest('[data-upclose]')) { if (up.busy) { toast('Wait for the upload to finish.'); return true; } up.open = false; up.files = []; up.banner = null; renderUp(); return true; }
     if (t.closest('[data-upgo]')) { void runUploads(); return true; }
     const rm = t.closest('[data-upremove]');
     if (rm) { up.files = up.files.filter((f) => f.id !== Number(rm.dataset.upremove)); renderUp(); return true; }
@@ -207,7 +206,7 @@ export function createLibrary({ host, api, apiJson, go }) {
     };
     const name = project === null ? 'Library' : (projectNamed(project)?.name ?? '');
     el().innerHTML = `<div class="dbar libtop"><button class="back" data-back type="button">‹ ${project === null ? 'More' : 'Library'}</button><b></b>
-        <button type="button" class="libbtn libupbtn" data-upbtn>Upload</button>
+        ${pickerHtml('Upload', 'libupbtn')}
         <button type="button" class="libsearchbtn${S.search ? ' on' : ''}" data-searchbtn aria-label="Search">${typeIcon('search')}</button></div>
       <div class="dsearch libsearch" data-searchrow ${S.search ? '' : 'hidden'}><input type="search" data-q placeholder="${project === null ? 'Search everything' : 'Search this project'}" value="${esc(S.q)}" autocapitalize="none" autocomplete="off"></div>
       <header class="libintro"><h1 data-title>${esc(name)}</h1><p data-sub></p></header>
@@ -257,6 +256,14 @@ export function createLibrary({ host, api, apiJson, go }) {
     document.addEventListener('paste', (ev) => {
       if (!S.active || !ev.clipboardData?.files?.length) return;
       ev.preventDefault(); addFiles(ev.clipboardData.files, true);
+    });
+    // The picker's own change event (library-upload.js pickerHtml). Copy the list first, then clear the
+    // input so choosing the same file again still fires.
+    root.addEventListener('change', (ev) => {
+      const t = ev.target;
+      if (!t.matches?.('[data-upinput]')) return;
+      const files = [...(t.files || [])]; t.value = '';
+      addFiles(files);
     });
     const relist = () => showList(S.project);
     root.addEventListener('click', async (ev) => {
