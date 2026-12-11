@@ -5,7 +5,7 @@
  * can run them; the picker itself is in imessage-view.js. The data is built in
  * (imessage-emoji-data.js): no network, no CDN.
  */
-import { EMOJI_CATS, EMOJI_DATA } from './imessage-emoji-data.js?v=73';
+import { EMOJI_CATS, EMOJI_DATA } from './imessage-emoji-data.js?v=74';
 
 export { EMOJI_CATS };
 export const RECENT_KEY = 'casa.imessage.emoji.recent';
@@ -25,7 +25,8 @@ export function allEmoji() {
       const i = l.indexOf(' ');
       const [base, extra = ''] = l.slice(i + 1).split('|');
       const alias = extra.split(' ').filter(Boolean);
-      ALL.push({ e: l.slice(0, i), name: `${base} ${extra}`.trim(), cat: id, tone, alias, code: base.split(' ').join('_').replace(/[^a-z0-9_+-]/g, '') });
+      const name = `${base} ${extra}`.trim();
+      ALL.push({ e: l.slice(0, i), name, hay: name.split(' '), cat: id, tone, alias, code: base.split(' ').join('_').replace(/[^a-z0-9_+-]/g, '') });
     }
   }
   return ALL;
@@ -48,7 +49,7 @@ export function searchEmoji(q, limit = 120) {
   if (!words.length) return [];
   const scored = [];
   for (const it of allEmoji()) {
-    const hay = it.name.split(' ');
+    const hay = it.hay;
     let score = 0;
     for (const w of words) {
       let s = -1;
@@ -88,12 +89,47 @@ export function shortcodeMatches(query, limit = 8) {
   if (q.length < 2) return [];
   const out = [];
   for (const it of allEmoji()) {
-    const words = it.name.split(' ');
+    const words = it.hay;
     let s = -1;
     if (it.alias.includes(q) || it.code.startsWith(q)) s = 0; else if (it.alias.some((a) => a.startsWith(q)) || words.some((w) => w.startsWith(q))) s = 1; else if (it.code.includes(q)) s = 2;
     if (s >= 0) out.push([s, it.code.length, it]);
   }
   return out.sort((a, b) => a[0] - b[0] || a[1] - b[1]).slice(0, limit).map((x) => x[2]);
+}
+
+/* ---- "/smi": keyboard-only insert at the caret */
+const SLASH_RE = /(?:^|\s)\/([^\s/][^/\n]{0,29})?$/;
+/** The "/query" being typed right before the caret, or null. Only a "/" at the start of the text or after whitespace counts (a link, a fraction or "and/or" never do). */
+export function slashAt(value, caret) {
+  const before = String(value ?? '').slice(0, caret);
+  const m = SLASH_RE.exec(before);
+  if (!m) return null;
+  const query = (m[1] ?? '').replace(/\s+$/, '').toLowerCase();
+  const start = before.length - 1 - (m[1] ?? '').length;
+  return { start, end: caret, query };
+}
+/** Results for "/query": the search; an empty query lists recents, else the first smileys. */
+export function slashMatches(query, recents = [], limit = 40) {
+  if (String(query ?? '').trim()) return searchEmoji(query, limit);
+  const all = allEmoji();
+  const rec = recents.map((e) => all.find((x) => x.e === e) || { e, name: 'recently used', hay: ['recently', 'used'], alias: [], code: '', tone: false, cat: 'recent' });
+  return (rec.length ? rec : all.filter((x) => x.cat === 'smileys')).slice(0, limit);
+}
+/**
+ * One key press for an open suggestion list of `n` rows with row `sel` highlighted.
+ * kind 'slash': Tab / Shift+Tab / arrows cycle, Enter inserts, Esc closes.
+ * kind 'colon': Tab and Enter insert, arrows cycle, Esc closes.
+ * Returns { act: 'accept'|'move'|'close'|null, sel } (act null: leave the key alone, e.g. Enter sends).
+ */
+export function popupKey(kind, sel, n, key, shift = false) {
+  if (!n) return { act: null, sel };
+  const step = (d) => ({ act: 'move', sel: (sel + d + n) % n });
+  if (key === 'Escape') return { act: 'close', sel };
+  if (key === 'Enter') return { act: 'accept', sel };
+  if (key === 'ArrowDown') return step(1);
+  if (key === 'ArrowUp') return step(-1);
+  if (key === 'Tab') return kind === 'colon' ? { act: 'accept', sel } : step(shift ? -1 : 1);
+  return { act: null, sel };
 }
 
 /** Put `str` where the selection is. Returns the new value and caret (after the inserted text). */

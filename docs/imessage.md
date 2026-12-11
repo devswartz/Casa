@@ -134,6 +134,22 @@ Other knobs: `CASA_IMESSAGE_PUSH_TO` (default `devon`), `CASA_IMESSAGE_CACHE_MB`
     input; ↑/↓ move, **Tab or Enter** inserts (Enter does not send while the list
     is open), a tap inserts, Esc dismisses. Names are the Unicode names
     (`:thumbs_up_sign:`) plus common aliases (`:thumbsup:`, `:+1:`, `:fire:`, `:joy:`).
+  - **`/query`** (keyboard, desktop): typing `/` at the start of the text or after
+    whitespace opens a list at the caret; what you type after it (`/smi`) stays in the
+    input as the search (a space may be part of it: `/heart eyes`). Emoji + name per row,
+    about 8 visible, the rest scrolls; the first row is highlighted. **Tab / ↓** next,
+    **Shift+Tab / ↑** previous (wraps), **Enter** replaces `/query` with the highlighted
+    emoji (does not send), **Esc** closes and leaves the text (and stays closed for that
+    `/word`), no match or Backspace past the `/` closes it. A bare `/` lists recents.
+    `http://x/y`, `1/2`, `and/or` never trigger it, and with no list open Enter still
+    sends. Off on touch-only devices (`pointer: fine` only: Enter is a newline there and
+    there is no Tab); `:shortcode` and 🙂 work everywhere. `:shortcode` shares the engine
+    (`slashAt`/`shortcodeAt` + `popupKey` in `imessage-emoji.js`); there Tab still inserts.
+  - **The menu opens instantly**: when the Messages view first renders, an idle callback
+    parses the data, precomputes the search words and builds the category grid once as
+    real DOM (per skin tone); opening only re-parents it. Sections use
+    `content-visibility:auto`. The files are versioned (`?v=`) and the service worker
+    serves them cache-first, so nothing is fetched on open. Test: `emojiStats.builds`.
   - **1-3 emoji only** messages are drawn large with no bubble, like iMessage.
   - **Text is never cut inside an emoji.** Server: `clipText()` in
     `src/imessage.ts` (push body, send subject, error detail) and the view's

@@ -17,7 +17,7 @@
  * leave search (Esc also removes the newest staged attachment) · ⌘/Ctrl+K or / search · ⌘/Ctrl+N new · Alt+↑/↓ previous/next chat.
  */
 
-import { EMOJI_CATS, TONES, TONE_KEY, allEmoji, byCategory, withTone, searchEmoji, loadRecents, pushRecent, shortcodeAt, shortcodeMatches, insertAt, clip, graphemes, emojiOnlyCount } from './imessage-emoji.js?v=73';
+import { EMOJI_CATS, TONES, TONE_KEY, allEmoji, byCategory, withTone, searchEmoji, loadRecents, pushRecent, shortcodeAt, shortcodeMatches, slashAt, slashMatches, popupKey, insertAt, clip, graphemes, emojiOnlyCount } from './imessage-emoji.js?v=74';
 
 /* ------------------------------------------------------------ pure helpers */
 
@@ -235,8 +235,13 @@ const fmtSize = (n) => (n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixe
 const EMOJI_BTN = '<button type="button" class="imemoji" data-emoji aria-label="Emoji" aria-haspopup="dialog" title="Emoji">🙂</button>';
 
 /** The emoji popover (a bottom sheet on a phone): search, tone, category tabs, "Recently used", the grid. */
-export function pickerHtml({ recents = [], tone = 0, q = '' } = {}) {
-  const btn = (it) => `<button type="button" class="imemo-e" data-e="${esc(withTone(it, tone))}" title="${esc(it.name.split(' ').slice(0, 5).join(' '))}">${esc(withTone(it, tone))}</button>`;
+const emojiBtn = (it, tone) => `<button type="button" class="imemo-e" data-e="${esc(withTone(it, tone))}" title="${esc(it.name.split(' ').slice(0, 5).join(' '))}">${esc(withTone(it, tone))}</button>`;
+/** The category sections (the ~1,800-button part). The view builds this once per skin tone and reuses the DOM. */
+export const categoriesHtml = (tone = 0) => EMOJI_CATS.map((c) => `<section data-cat="${c.id}"><h4>${esc(c.label)}</h4><div class="imemo-grid">${byCategory(c.id).map((it) => emojiBtn(it, tone)).join('')}</div></section>`).join('');
+
+/** `cached`: leave the category sections out; the caller puts its prebuilt DOM there. */
+export function pickerHtml({ recents = [], tone = 0, q = '', cached = false } = {}) {
+  const btn = (it) => emojiBtn(it, tone);
   const query = String(q).trim();
   let body;
   if (query) {
@@ -244,7 +249,7 @@ export function pickerHtml({ recents = [], tone = 0, q = '' } = {}) {
     body = hits.length ? `<div class="imemo-grid">${hits.map(btn).join('')}</div>` : `<p class="imemo-none">No emoji match “${esc(query)}”.</p>`;
   } else {
     const rec = recents.length ? `<section data-cat="recent"><h4>Recently used</h4><div class="imemo-grid">${recents.map((e) => `<button type="button" class="imemo-e" data-e="${esc(e)}">${esc(e)}</button>`).join('')}</div></section>` : '';
-    body = rec + EMOJI_CATS.map((c) => `<section data-cat="${c.id}"><h4>${esc(c.label)}</h4><div class="imemo-grid">${byCategory(c.id).map(btn).join('')}</div></section>`).join('');
+    body = rec + (cached ? '' : categoriesHtml(tone));
   }
   const tabs = (recents.length ? [{ id: 'recent', icon: '🕘', label: 'Recently used' }] : []).concat(EMOJI_CATS)
     .map((c) => `<button type="button" class="imemo-tab" data-emocat="${c.id}" title="${esc(c.label)}" aria-label="${esc(c.label)}">${c.icon}</button>`).join('');
@@ -256,6 +261,11 @@ export function pickerHtml({ recents = [], tone = 0, q = '' } = {}) {
 /** The ":smi" suggestions above the composer. */
 export function shortcodeHtml(items, sel = 0) {
   return items.map((it, i) => `<button type="button" role="option" class="imsc-i${i === sel ? ' sel' : ''}" data-scpick="${i}" aria-selected="${i === sel}"><span class="imsc-e">${esc(it.e)}</span><i>:${esc(it.alias[0] && it.alias[0].length < it.code.length ? it.alias[0] : it.code)}:</i></button>`).join('');
+}
+
+/** The "/smi" popup: emoji and name per row, up to 8 visible, the rest scrolls. */
+export function slashHtml(items, sel = 0) {
+  return items.map((it, i) => `<button type="button" role="option" class="imsc-i${i === sel ? ' sel' : ''}" data-scpick="${i}" aria-selected="${i === sel}"><span class="imsc-e">${esc(it.e)}</span><span class="imsc-n">${esc(it.name.split(' ').slice(0, 4).join(' '))}</span></button>`).join('');
 }
 
 export function messageHtml(m, o) {
@@ -288,6 +298,9 @@ export function messageHtml(m, o) {
 }
 
 /* ------------------------------------------------------------------- view */
+
+/** Counters the tests read: how many times the grid DOM was built, and whether the idle warm-up ran. */
+export const emojiStats = { builds: 0, warmed: false };
 
 export function createIMessage({ host, api, apiJson, go, notifier = null }) {
   const S = {
@@ -809,11 +822,25 @@ export function createIMessage({ host, api, apiJson, go, notifier = null }) {
     e.box.remove(); S.emo = null;
     if (refocus && e.ta.isConnected) e.ta.focus({ preventScroll: true });
   }
+  /** The category sections as live DOM, built once per skin tone and reused by every open (a re-parent, not a rebuild). */
+  const browse = new Map();
+  function browseEl(tone) {
+    let el = browse.get(tone);
+    if (!el) { el = document.createElement('div'); el.dataset.browse = ''; el.innerHTML = categoriesHtml(tone); browse.set(tone, el); emojiStats.builds++; }
+    return el;
+  }
+  /** After the view first renders, when the browser is idle: parse the data, build the search index and the grid, so the first open is instant. */
+  function warmEmoji() {
+    const go = () => { try { allEmoji(); searchEmoji('a', 1); browseEl(savedTone()); emojiStats.warmed = true; } catch { /* the first open builds it instead */ } };
+    (typeof requestIdleCallback === 'function' ? requestIdleCallback : (f) => setTimeout(f, 300))(go, { timeout: 2000 });
+  }
   function paintEmoji() {
     const e = S.emo; if (!e) return;
     const keep = e.box.querySelector('[data-emosearch]')?.matches(':focus');
     const pos = e.box.querySelector('[data-emoscroll]')?.scrollTop || 0;
-    e.box.innerHTML = pickerHtml({ recents: loadRecents(store()), tone: e.tone, q: e.q });
+    const q = String(e.q).trim();
+    e.box.innerHTML = pickerHtml({ recents: loadRecents(store()), tone: e.tone, q: e.q, cached: !q });
+    if (!q) e.box.querySelector('[data-emoscroll]')?.appendChild(browseEl(e.tone));
     const inp = e.box.querySelector('[data-emosearch]');
     if (keep && inp) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
     const sc = e.box.querySelector('[data-emoscroll]'); if (sc) sc.scrollTop = pos;
@@ -852,19 +879,55 @@ export function createIMessage({ host, api, apiJson, go, notifier = null }) {
     return !!t.closest('[data-emo]');
   }
   function closeShortcode() { if (S.sc) { S.sc.box.remove(); S.sc = null; } }
+  /** "/" needs a real keyboard: on a touch phone Enter is a newline and there is no Tab, so only ":" and the 🙂 button apply there. */
+  const slashOk = () => { try { return matchMedia('(pointer: fine)').matches; } catch { return true; } };
+  /** The caret's x inside the textarea (a hidden mirror of its text up to the caret), so the popup sits at the caret. */
+  function caretLeft(ta) {
+    const cs = getComputedStyle(ta), m = document.createElement('div');
+    for (const k of ['fontFamily', 'fontSize', 'fontWeight', 'letterSpacing', 'textTransform', 'paddingLeft', 'paddingRight', 'borderLeftWidth', 'borderRightWidth', 'boxSizing', 'tabSize']) m.style[k] = cs[k];
+    Object.assign(m.style, { position: 'absolute', visibility: 'hidden', whiteSpace: 'pre-wrap', wordWrap: 'break-word', width: `${ta.clientWidth}px`, top: '0', left: '0' });
+    m.textContent = ta.value.slice(0, ta.selectionStart);
+    const mark = document.createElement('span'); mark.textContent = '\u200b'; m.appendChild(mark);
+    ta.parentNode.appendChild(m);
+    const x = mark.offsetLeft; m.remove();
+    return x;
+  }
+  function placeSlash(c) {
+    const form = c.ta.closest('form'); if (!form) return;
+    const f = form.getBoundingClientRect(), t = c.ta.getBoundingClientRect();
+    const w = c.box.offsetWidth || 260;
+    const left = Math.max(8, Math.min(t.left - f.left + caretLeft(c.ta) - c.ta.scrollLeft, f.width - w - 8));
+    c.box.style.left = `${left}px`;
+  }
   function updateShortcode(ta) {
-    const hit = ta.selectionStart === ta.selectionEnd ? shortcodeAt(ta.value, ta.selectionStart) : null;
-    const items = hit ? shortcodeMatches(hit.query) : [];
+    const caret = ta.selectionStart === ta.selectionEnd ? ta.selectionStart : null;
+    let kind = 'colon', hit = caret == null ? null : (slashOk() ? slashAt(ta.value, caret) : null);
+    if (hit) kind = 'slash'; else hit = caret == null ? null : shortcodeAt(ta.value, caret);
+    // Esc on a token keeps it dismissed until the caret leaves that token
+    if (hit && S.scOff && S.scOff.ta === ta && S.scOff.start === hit.start && S.scOff.kind === kind) { closeShortcode(); return; }
+    if (!hit) S.scOff = null;
+    const items = !hit ? [] : kind === 'slash' ? slashMatches(hit.query, loadRecents(store())) : shortcodeMatches(hit.query);
     if (!items.length) { closeShortcode(); return; }
-    if (S.sc && S.sc.ta !== ta) closeShortcode();
+    if (S.sc && (S.sc.ta !== ta || S.sc.kind !== kind)) closeShortcode();
     if (!S.sc) {
       const box = document.createElement('div');
-      box.className = 'imsc'; box.setAttribute('role', 'listbox'); box.setAttribute('aria-label', 'Emoji suggestions'); box.dataset.sc = '';
+      box.className = kind === 'slash' ? 'imsc imsc-slash' : 'imsc'; box.setAttribute('role', 'listbox'); box.setAttribute('aria-label', 'Emoji suggestions'); box.dataset.sc = '';
       ta.closest('form').appendChild(box);
-      S.sc = { ta, box, items, sel: 0, hit };
+      S.sc = { ta, box, items, sel: 0, hit, kind, q: null };
     }
-    Object.assign(S.sc, { items, hit, sel: Math.min(S.sc.sel, items.length - 1) });
-    S.sc.box.innerHTML = shortcodeHtml(items, S.sc.sel);
+    const sameQ = S.sc.q === hit.query;
+    Object.assign(S.sc, { items, hit, q: hit.query, sel: sameQ ? Math.min(S.sc.sel, items.length - 1) : 0 });
+    paintShortcode();
+    if (kind === 'slash') placeSlash(S.sc);
+  }
+  function paintShortcode() {
+    const c = S.sc; if (!c) return;
+    c.box.innerHTML = (c.kind === 'slash' ? slashHtml : shortcodeHtml)(c.items, c.sel);
+    c.box.querySelector('.sel')?.scrollIntoView?.({ block: 'nearest' });
+  }
+  function dismissShortcode() {
+    if (S.sc) S.scOff = { ta: S.sc.ta, start: S.sc.hit.start, kind: S.sc.kind };
+    closeShortcode();
   }
   function acceptShortcode(i = S.sc?.sel) {
     const c = S.sc; const it = c?.items[i]; if (!it) return;
@@ -959,6 +1022,9 @@ export function createIMessage({ host, api, apiJson, go, notifier = null }) {
       if (to) { S.toq = to.value; loadHits(to.value); }
     });
     el.addEventListener('focusout', (ev) => { if (S.sc && ev.target === S.sc.ta) closeShortcode(); });
+    // moving the caret by key or click re-reads what is before it (the list follows or goes away)
+    el.addEventListener('keyup', (ev) => { const ta = ev.target.closest('[data-text],[data-newtext]'); if (ta && S.sc && ['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(ev.key)) updateShortcode(ta); });
+    el.addEventListener('click', (ev) => { const ta = ev.target.closest('[data-text],[data-newtext]'); if (ta && S.sc) updateShortcode(ta); });
     el.addEventListener('keydown', (ev) => {
       const ta = ev.target.closest('[data-text],[data-newtext]');
       if (ev.target.closest('[data-emosearch]')) {
@@ -968,10 +1034,12 @@ export function createIMessage({ host, api, apiJson, go, notifier = null }) {
       }
       if (S.emo && ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); closeEmoji(); return; }
       if (ta && S.sc && S.sc.ta === ta && !ev.isComposing) {
-        const n = S.sc.items.length;
-        if (ev.key === 'Tab' || ev.key === 'Enter') { ev.preventDefault(); ev.stopPropagation(); acceptShortcode(); return; }
-        if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') { ev.preventDefault(); S.sc.sel = (S.sc.sel + (ev.key === 'ArrowDown' ? 1 : -1) + n) % n; S.sc.box.innerHTML = shortcodeHtml(S.sc.items, S.sc.sel); return; }
-        if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); closeShortcode(); return; }
+        const k = popupKey(S.sc.kind, S.sc.sel, S.sc.items.length, ev.key, ev.shiftKey);
+        if (k.act) {
+          ev.preventDefault(); ev.stopPropagation();
+          if (k.act === 'accept') acceptShortcode(); else if (k.act === 'close') dismissShortcode(); else { S.sc.sel = k.sel; paintShortcode(); }
+          return;
+        }
       }
       if (ta && ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing && !('ontouchstart' in window && !isWide())) { ev.preventDefault(); ta.form?.requestSubmit(); return; }
       const to = ev.target.closest('[data-to]');
@@ -1088,6 +1156,7 @@ export function createIMessage({ host, api, apiJson, go, notifier = null }) {
       if (!el) return;
       if (!S.shown) {
         S.shown = true;
+        warmEmoji();
         if (!el.querySelector('.imwrap')) { el.innerHTML = frameHtml(); wire(el); }
         addEventListener('keydown', onKey);
         document.addEventListener('visibilitychange', onVis);

@@ -11,7 +11,7 @@
  * FAILS VISIBLY: no WebGL, a failed conversion, a file that will not parse —
  * each shows what went wrong plus Download, never an empty box.
  */
-import { wirePhotos } from './photo-viewer.js?v=73';
+import { wirePhotos } from './photo-viewer.js?v=74';
 
 export const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 export const CATS = [['all', 'All'], ['drawing', 'Drawings'], ['cad', 'CAD'], ['image', 'Images'], ['pdf', 'PDFs'], ['other', 'Other']];
@@ -261,7 +261,7 @@ function textDoc(host, o, fail, kind) {
       return;
     }
     try {
-      const [{ marked }, purify] = await Promise.all([import('./vendor/marked.esm.js?v=73'), import('./vendor/purify.es.mjs?v=73').then((m) => m.default)]);
+      const [{ marked }, purify] = await Promise.all([import('./vendor/marked.esm.js?v=74'), import('./vendor/purify.es.mjs?v=74').then((m) => m.default)]);
       if (!alive || mode !== 'rendered') return;
       body.innerHTML = `<article class="libmd">${markdownToHtml(text, marked, purify)}</article>`;
       if (!body.querySelector('.libmd').textContent.trim() && !body.querySelector('.libmd img')) body.querySelector('.libmd').innerHTML = '<p class="libnote">This file is empty.</p>';
@@ -335,7 +335,7 @@ function model(host, o, fail) {
   host.innerHTML = `<div class="lib3d">${o.thumb ? `<img class="libposter" src="${esc(o.thumb)}" alt="">` : ''}<p class="libnote" data-st>Loading the 3D viewer…</p></div>`;
   const st = (t) => { const p = host.querySelector('[data-st]'); if (p) p.textContent = t; };
   (async () => {
-    const T = await import('./vendor/three-viewer.js?v=73');
+    const T = await import('./vendor/three-viewer.js?v=74');
     if (!alive) return;
     const url = o.view === 'cad' ? o.viewUrl : o.file;
     st(o.view === 'model' && o.size ? `Loading the model (${fmtSize(o.size)})…` : 'Loading the model…');

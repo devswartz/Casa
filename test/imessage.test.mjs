@@ -898,6 +898,51 @@ test('emoji-only messages: 1-3 emoji are big, anything else is a normal bubble',
   assert.match(V.hl(`Pizza 🍕 night`, '🍕'), /<mark>🍕<\/mark>/);
 });
 
+test('"/query" trigger: only at the start or after whitespace; never in a URL, fraction or path', () => {
+  const at = (v, c = v.length) => E.slashAt(v, c);
+  assert.deepEqual(at('/'), { start: 0, end: 1, query: '' });
+  assert.deepEqual(at('/smi'), { start: 0, end: 4, query: 'smi' });
+  assert.deepEqual(at('hi /smi'), { start: 3, end: 7, query: 'smi' });
+  assert.deepEqual(at('hi\n/Smi'), { start: 3, end: 7, query: 'smi' }, 'after a newline');
+  assert.equal(at('heart eyes /heart eyes').query, 'heart eyes', 'a query may hold a space');
+  for (const v of ['http://x/y', 'https://a.b', '1/2', 'and/or', 'a/b', 'x /y/z', '/ foo']) assert.equal(at(v), null, v);
+  assert.deepEqual(at('hi /'), { start: 3, end: 4, query: '' });
+  assert.equal(at('hi /smi there', 7).query, 'smi', 'reads what is before the caret');
+  assert.equal(at('/' + 'a'.repeat(40)), null, 'a long run stops being a query');
+});
+
+test('"/query" results and keys: first row highlighted, Tab/Shift+Tab/arrows cycle, Enter inserts, Esc closes, otherwise keys are left alone', () => {
+  const m = E.slashMatches('smi'); assert.ok(m.length > 3 && m.every((x) => x.name.includes('smi')));
+  assert.ok(E.slashMatches('').length > 0, 'a bare "/" lists something');
+  assert.equal(E.slashMatches('', ['🍕'])[0].e, '🍕', 'recents first');
+  assert.deepEqual(E.slashMatches('zzzqq'), []);
+  const k = (kind, sel, n, key, sh) => E.popupKey(kind, sel, n, key, sh);
+  assert.deepEqual(k('slash', 0, 5, 'Tab'), { act: 'move', sel: 1 });
+  assert.deepEqual(k('slash', 4, 5, 'Tab'), { act: 'move', sel: 0 }, 'wraps');
+  assert.deepEqual(k('slash', 0, 5, 'Tab', true), { act: 'move', sel: 4 }, 'Shift+Tab wraps back');
+  assert.deepEqual(k('slash', 2, 5, 'ArrowDown'), { act: 'move', sel: 3 });
+  assert.deepEqual(k('slash', 0, 5, 'ArrowUp'), { act: 'move', sel: 4 });
+  assert.deepEqual(k('slash', 2, 5, 'Enter'), { act: 'accept', sel: 2 });
+  assert.deepEqual(k('colon', 2, 5, 'Tab'), { act: 'accept', sel: 2 }, ':shortcode keeps Tab = insert');
+  assert.deepEqual(k('slash', 2, 5, 'Escape'), { act: 'close', sel: 2 });
+  for (const key of ['a', ' ', 'Backspace', 'Shift']) assert.equal(k('slash', 0, 5, key).act, null, key);
+  assert.equal(k('slash', 0, 0, 'Enter').act, null, 'no list: Enter is not taken (it sends)');
+  assert.equal(k('colon', 0, 0, 'Tab').act, null);
+  assert.match(V.slashHtml(E.slashMatches('pizza'), 0), /class="imsc-i sel"[^>]*>.*imsc-e">🍕.*imsc-n">[^<]*pizza/);
+});
+
+test('emoji menu opens without heavy work: data and search words are built once, the grid is cached DOM, sections skip off-screen layout', async () => {
+  assert.equal(E.allEmoji(), E.allEmoji(), 'one parsed list, reused');
+  assert.ok(E.allEmoji().every((x) => Array.isArray(x.hay)), 'search words are precomputed');
+  const { readFileSync } = await import('node:fs');
+  const src = readFileSync(new URL('../web/assets/imessage-view.js', import.meta.url), 'utf8');
+  assert.match(src, /requestIdleCallback/, 'warmed when idle');
+  assert.match(src, /browse\.get\(tone\)/, 'grid DOM cached per tone');
+  assert.match(V.pickerHtml({ cached: true }), /imemo-scroll/);
+  assert.doesNotMatch(V.pickerHtml({ cached: true }), /data-cat="smileys"/, 'the cached path leaves the 1,800 buttons out of the string');
+  assert.match(readFileSync(new URL('../web/assets/imessage.css', import.meta.url), 'utf8'), /imemo-scroll section\{content-visibility:auto/);
+});
+
 test('picker and shortcode markup: categories, search, recents, tone; suggestions are escaped', () => {
   const h = V.pickerHtml({ recents: ['😀', FAMILY], tone: 0 });
   for (const c of E.EMOJI_CATS) assert.match(h, new RegExp(`data-cat="${c.id}"`));
@@ -1017,6 +1062,73 @@ test('sending emoji through BlueBubbles keeps every code point (ZWJ, surrogate p
       await page.locator('.imsc-i').first().click();
       assert.equal(await ta.inputValue(), '😀');
       assert.ok(!(await ta.inputValue()).includes(':'));
+      // "/smi": keyboard-only insert at the caret
+      const sends = () => r.mock.state.calls.filter((c) => c.path === '/api/v1/message/text').length;
+      const s0 = sends();
+      await ta.fill(''); await ta.focus();
+      await page.keyboard.type('hi /smi');
+      await page.waitForSelector('.imsc-slash');
+      assert.equal(await page.locator('.imsc-slash .imsc-i.sel').count(), 1, 'one row is highlighted');
+      assert.equal(await page.locator('.imsc-slash .imsc-i').first().getAttribute('aria-selected'), 'true', 'first result pre-highlighted');
+      assert.ok(await page.locator('.imsc-slash .imsc-n').first().innerText(), 'name shown');
+      assert.equal(await ta.inputValue(), 'hi /smi', 'typed text stays as the query');
+      assert.ok(await ta.evaluate((el) => el === document.activeElement), 'textarea keeps focus');
+      await page.screenshot({ path: '/tmp/imessage-emoji-slash.png' });
+      const row = (i) => page.locator('.imsc-slash .imsc-i').nth(i).locator('.imsc-e').innerText();
+      const second = await row(1), first = await row(0);
+      await page.keyboard.press('Tab');
+      assert.equal(await page.locator('.imsc-slash .imsc-i.sel .imsc-e').innerText(), second, 'Tab moves to the next');
+      await page.keyboard.press('Shift+Tab');
+      assert.equal(await page.locator('.imsc-slash .imsc-i.sel .imsc-e').innerText(), first, 'Shift+Tab goes back');
+      await page.keyboard.press('ArrowDown'); await page.keyboard.press('ArrowDown'); await page.keyboard.press('ArrowUp');
+      assert.equal(await page.locator('.imsc-slash .imsc-i.sel .imsc-e').innerText(), second, 'arrows too');
+      await page.keyboard.press('Tab'); await page.keyboard.press('Shift+Tab'); await page.keyboard.press('Shift+Tab');
+      assert.equal(await page.locator('.imsc-slash .imsc-i.sel .imsc-e').innerText(), first, 'Shift+Tab wraps around');
+      assert.ok(await page.locator('.imsc-slash').evaluate((el) => el.scrollHeight >= el.clientHeight && el.clientHeight <= 8 * 40), 'at most about 8 rows visible');
+      await page.keyboard.press('Enter');
+      assert.equal(await ta.inputValue(), `hi ${first}`, 'Enter replaces "/smi" with the highlighted emoji');
+      assert.equal(sends(), s0, 'Enter inserted, did not send');
+      assert.equal(await page.locator('.imsc').count(), 0);
+      // /smi + Enter straight away; Escape cancels and leaves the text; Backspace past "/" closes
+      await ta.fill(''); await page.keyboard.type('/pizza'); await page.waitForSelector('.imsc-slash');
+      await page.keyboard.press('Enter');
+      assert.equal(await ta.inputValue(), '🍕');
+      await page.keyboard.type(' /pizza'); await page.waitForSelector('.imsc-slash');
+      await page.keyboard.press('Escape');
+      assert.equal(await page.locator('.imsc').count(), 0, 'Esc closes');
+      assert.equal(await ta.inputValue(), '🍕 /pizza', 'Esc leaves what was typed');
+      await page.keyboard.type('s'); assert.equal(await page.locator('.imsc').count(), 0, 'stays dismissed for the same /token');
+      await ta.fill(''); await page.keyboard.type('/pi'); await page.waitForSelector('.imsc-slash');
+      await page.keyboard.press('Backspace'); await page.keyboard.press('Backspace');
+      assert.equal(await page.locator('.imsc-slash').count(), 1, 'a bare "/" still lists');
+      await page.keyboard.press('Backspace');
+      assert.equal(await page.locator('.imsc').count(), 0, 'Backspace past "/" closes');
+      // no match closes, and then Enter sends
+      await ta.fill(''); await page.keyboard.type('/zzzqq'); assert.equal(await page.locator('.imsc').count(), 0, 'no match, no list');
+      await page.keyboard.press('Enter');
+      await waitFor(() => sends() === s0 + 1, 4000, 'Enter with no list open still sends');
+      // never inside a URL or a fraction
+      for (const t of ['http://x/y', 'see 1/2', 'and/or', 'a/b/pizza']) { await ta.fill(''); await page.keyboard.type(t); assert.equal(await page.locator('.imsc').count(), 0, `${t} is left alone`); }
+      assert.equal(sends(), s0 + 1);
+      // ":" still works beside it
+      await ta.fill(''); await page.keyboard.type(':pizza'); await page.waitForSelector('.imsc:not(.imsc-slash)');
+      await page.keyboard.press('Tab'); assert.equal(await ta.inputValue(), '🍕');
+      await ta.fill('');
+      // fast open: the grid DOM was built once (warm-up) and every open reuses it
+      const stats = () => page.evaluate(async () => { const m = await import('/w/assets/imessage-view.js'); return { ...m.emojiStats }; });
+      await waitFor(async () => (await stats()).warmed, 4000, 'idle warm-up ran');
+      const st0 = await stats(); assert.ok(st0.builds >= 1);
+      const marks = [];
+      for (let i = 0; i < 2; i++) {
+        await page.locator('[data-emoji]').click(); await page.waitForSelector('.imemo');
+        marks.push(await page.evaluate(() => { const b = document.querySelector('[data-browse]'); b.__mark ??= Math.random(); return { m: b.__mark, n: b.querySelectorAll('.imemo-e').length }; }));
+        await page.keyboard.press('Escape');
+      }
+      assert.ok(marks[0].n > 1200); assert.equal(marks[0].m, marks[1].m, 'second open reuses the same built DOM');
+      assert.equal((await stats()).builds, st0.builds, 'no rebuild on open');
+      const ms = await page.evaluate(async () => { const b = document.querySelector('[data-emoji]'); const t = performance.now(); b.click(); await new Promise((f) => requestAnimationFrame(f)); return performance.now() - t; });
+      assert.ok(ms < 250, `opens fast (${ms.toFixed(0)} ms)`);
+      await page.keyboard.press('Escape');
       // send emoji text: bytes survive
       await ta.fill(`${FAMILY} ${THUMB}`); await page.keyboard.press('Enter');
       await waitFor(() => r.mock.state.calls.some((c) => c.path === '/api/v1/message/text' && c.body.message === `${FAMILY} ${THUMB}`), 4000, 'emoji text reached BlueBubbles');

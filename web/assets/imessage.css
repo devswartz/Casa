@@ -219,6 +219,7 @@ body[data-view="imessage"]{background:#090c12}
 .imemo-tab:hover{background:rgba(255,255,255,.1);opacity:1}
 .imemo-scroll{flex:1;min-height:0;overflow-y:auto;overscroll-behavior:contain;padding:0 6px 8px;-webkit-overflow-scrolling:touch}
 .imemo-scroll h4{margin:10px 4px 4px;font-size:11.5px;font-weight:600;letter-spacing:.05em;text-transform:uppercase;color:var(--mute)}
+.imemo-scroll section{content-visibility:auto;contain-intrinsic-size:auto 230px}
 .imemo-grid{display:grid;grid-template-columns:repeat(8,1fr);gap:1px}
 .imemo-e{aspect-ratio:1;border-radius:8px;font-size:22px;line-height:1;background:none;cursor:pointer;padding:0}
 .imemo-e:hover,.imemo-e:focus-visible{background:rgba(255,255,255,.14);outline:none}
@@ -228,8 +229,10 @@ body[data-view="imessage"]{background:#090c12}
   .imemo-e{font-size:26px}
 }
 .imsc{position:absolute;z-index:7;left:52px;bottom:calc(100% + 4px);min-width:220px;max-width:min(360px,calc(100% - 64px));display:flex;flex-direction:column;padding:4px;border-radius:12px;background:#2d323c;box-shadow:0 10px 30px -8px #000}
-.imsc-i{display:flex;align-items:center;gap:10px;padding:6px 10px;border-radius:8px;background:none;color:var(--ink);font:inherit;font-size:14px;text-align:left;cursor:pointer}
+.imsc-i{flex:none;display:flex;align-items:center;gap:10px;padding:6px 10px;border-radius:8px;background:none;color:var(--ink);font:inherit;font-size:14px;text-align:left;cursor:pointer}
 .imsc-i.sel,.imsc-i:hover{background:var(--blue);color:#fff}
+.imsc-slash{left:52px;width:max-content;min-width:200px;max-width:min(320px,calc(100% - 16px));max-height:calc(8 * 36px + 8px);overflow-y:auto;overscroll-behavior:contain}
+.imsc-n{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .imsc-e{font-size:20px;line-height:1}
 .imsc-i i{font-style:normal;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .imbubble.imbig{background:none!important;padding:0 2px;line-height:1.15}
