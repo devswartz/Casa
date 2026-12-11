@@ -5,6 +5,9 @@
  *   #library/p/<project>   that project's items as a grid of thumbnails, newest first
  *   #library/<id>[/<rev>]  one item: a large preview, title, note, Download, Share, versions
  *
+ * Upload (docs/library.md): the Upload button, files dropped on the page, or pasted, queue in a panel
+ * (project, title, note, tags), then go through the same save door agents use (library-upload.js).
+ *
  * Search sits behind the magnifier in the top bar: on the landing page it
  * looks across every project, on a project page inside that project.
  * Data: /api/v1/library (src/library-routes.ts). Viewers: library-viewer.js.
@@ -13,7 +16,8 @@
 import {
   EXPIRY, ago, chipsHtml, chipsUseful, esc, fetchAsFile, filterItems, fmtDate, fmtSize, inCasaHub, itemGridHtml, mountViewer,
   projectGridHtml, projectHref, projectsOf, shareState, skeletonHtml, thumbHtml, typeIcon, wireThumbs, TYPE_LABEL,
-} from './library-viewer.js?v=70';
+} from './library-viewer.js?v=71';
+import { DEFAULT_PROJECT, pastedName, panelHtml, resultText, titleOf, tooBig, uploadFile } from './library-upload.js?v=71';
 
 /** { id, rev } for an item, { project } for a project page, all null for the landing page; null if not a Library route. */
 export function parseLibraryRoute(route) {
@@ -83,7 +87,8 @@ export function itemHtml(it, rev, { now = Date.now(), origin = '' } = {}) {
 }
 
 export function createLibrary({ host, api, apiJson, go }) {
-  const S = { q: '', cat: 'all', data: null, err: null, item: null, viewer: null, token: 0, file: null, project: undefined, search: false };
+  const S = { q: '', cat: 'all', data: null, err: null, item: null, viewer: null, token: 0, file: null, project: undefined, search: false, active: false, paint: null,
+    up: { open: false, project: '', note: '', tags: '', files: [], busy: false, seq: 0 } };
   const el = () => host();
   const toast = (t) => {
     let b = el().querySelector('.dtoast');
@@ -96,6 +101,78 @@ export function createLibrary({ host, api, apiJson, go }) {
     if (navigator.share) { try { await navigator.share({ url, title }); return; } catch (e) { if (e?.name === 'AbortError') return; } }
     try { await navigator.clipboard.writeText(url); toast('Link copied'); } catch { toast(url); }
   };
+
+
+  // ---------------------------------------------------------------- upload ---
+  const up = S.up;
+  const projectNames = () => (S.data ? projectsOf(S.data.items).map((p) => p.name) : []);
+  const slot = () => el().querySelector('[data-upslot]');
+  function renderUp() { const s = slot(); if (s) s.innerHTML = panelHtml(up, { projects: projectNames(), busy: up.busy }); }
+  const fileRow = (id) => up.files.find((f) => f.id === id);
+  function addFiles(list, pasted = false) {
+    const files = [...list].filter((f) => f && typeof f.size === 'number');
+    if (!files.length) return;
+    if (!up.open || !up.files.length) up.project = projectNamed(S.project)?.name ?? (S.project || DEFAULT_PROJECT);
+    up.open = true;
+    for (const file of files) {
+      const name = pasted && /^image\.\w+$/i.test(file.name || '') ? pastedName(file) : (file.name || pastedName(file));
+      const f = { id: ++up.seq, file, name, size: file.size, title: titleOf(name), state: 'queued', pct: 0, msg: '', link: '', fatal: false };
+      const why = tooBig(file, S.data?.usage);
+      if (why) Object.assign(f, { state: 'error', msg: why, fatal: true });
+      up.files.push(f);
+    }
+    if (S.item || !slot()) { go(S.item ? projectHref(S.item.project).slice(1) : 'library'); return; }  // the panel lives on the list pages
+    renderUp(); slot()?.scrollIntoView?.({ block: 'nearest' });
+  }
+  function pick() {
+    const i = document.createElement('input');
+    i.type = 'file'; i.multiple = true;   // no `accept`: on a phone that offers Photos, Files and the camera
+    i.onchange = () => { addFiles(i.files); };
+    i.click();
+  }
+  async function runUploads() {
+    if (up.busy) return;
+    up.busy = true; renderUp();
+    let any = false;
+    for (const f of up.files) {
+      if (f.state !== 'queued') continue;
+      f.state = 'sending'; f.pct = 0; f.msg = 'Uploading…'; renderUp();
+      try {
+        const out = await uploadFile(f.file, f.name, { project: up.project, title: f.title, note: up.note, tags: up.tags }, {
+          onProgress: (a, b) => {
+            f.pct = Math.min(100, Math.round((a / b) * 100)); f.msg = `Uploading… ${f.pct}%`;
+            const row = el().querySelector(`[data-upfile="${f.id}"]`);
+            if (row) { const bar = row.querySelector('.libbar'); bar?.querySelector('i')?.style.setProperty('width', `${f.pct}%`); bar?.setAttribute('aria-valuenow', f.pct); row.querySelector('[data-upmsg]').firstChild.textContent = f.msg; }
+          },
+        });
+        f.state = 'done'; f.pct = 100; f.msg = resultText(out); f.link = `#library/${out.item.id}`; any = true;
+      } catch (e) { f.state = 'error'; f.msg = String(e.message || e); f.fatal = false; }
+      renderUp();
+    }
+    up.busy = false; renderUp();
+    if (any) {
+      try { S.data = await apiJson('/api/v1/library'); S.err = null; S.paint?.(); renderUp(); } catch { toast('Saved, but the list could not refresh. Reload the page.'); }
+    }
+  }
+  function onUpClick(t) {
+    if (t.closest('[data-upbtn], [data-uppick]')) { pick(); return true; }
+    if (t.closest('[data-upclose]')) { if (up.busy) { toast('Wait for the upload to finish.'); return true; } up.open = false; up.files = []; renderUp(); return true; }
+    if (t.closest('[data-upgo]')) { void runUploads(); return true; }
+    const rm = t.closest('[data-upremove]');
+    if (rm) { up.files = up.files.filter((f) => f.id !== Number(rm.dataset.upremove)); renderUp(); return true; }
+    const rt = t.closest('[data-upretry]');
+    if (rt) { const f = fileRow(Number(rt.dataset.upretry)); if (f) { f.state = 'queued'; f.msg = ''; f.pct = 0; renderUp(); void runUploads(); } return true; }
+    return false;
+  }
+  function onUpInput(t) {
+    if (t.matches('[data-upproject]')) up.project = t.value;
+    else if (t.matches('[data-upnote]')) up.note = t.value;
+    else if (t.matches('[data-uptags]')) up.tags = t.value;
+    else if (t.matches('[data-uptitle]')) { const f = fileRow(Number(t.dataset.uptitle)); if (f) f.title = t.value; }
+    else return false;
+    return true;
+  }
+  const hasFiles = (ev) => [...(ev.dataTransfer?.types || [])].includes('Files');
 
   /** The project a page shows, matched without regard to case (routes arrive lower-cased). */
   const projectNamed = (name) => (S.data ? projectsOf(S.data.items).find((p) => p.name.toLowerCase() === String(name).toLowerCase()) : null);
@@ -130,17 +207,19 @@ export function createLibrary({ host, api, apiJson, go }) {
     };
     const name = project === null ? 'Library' : (projectNamed(project)?.name ?? '');
     el().innerHTML = `<div class="dbar libtop"><button class="back" data-back type="button">‹ ${project === null ? 'More' : 'Library'}</button><b></b>
+        <button type="button" class="libbtn libupbtn" data-upbtn>Upload</button>
         <button type="button" class="libsearchbtn${S.search ? ' on' : ''}" data-searchbtn aria-label="Search">${typeIcon('search')}</button></div>
       <div class="dsearch libsearch" data-searchrow ${S.search ? '' : 'hidden'}><input type="search" data-q placeholder="${project === null ? 'Search everything' : 'Search this project'}" value="${esc(S.q)}" autocapitalize="none" autocomplete="off"></div>
       <header class="libintro"><h1 data-title>${esc(name)}</h1><p data-sub></p></header>
-      <div class="libchips" data-chips></div><div class="libbody" data-llist></div><div data-usage></div>`;
+      <div data-upslot></div><div class="libchips" data-chips></div><div class="libbody" data-llist></div><div data-usage></div>`;
+    S.paint = paint; renderUp();
     paint();
     try { S.data = await apiJson('/api/v1/library'); S.err = null; } catch (e) { S.err = /404/.test(e.message) ? 'The Library is not available to you.' : `Could not load the Library: ${e.message}`; }
     if (tok === S.token) paint();
   }
 
   async function showItem({ id, rev }, keep = false) {
-    const tok = ++S.token; stopViewer(); S.file = null;
+    const tok = ++S.token; stopViewer(); S.file = null; S.paint = null;
     if (!keep || S.item?.id !== id) {
       el().innerHTML = `<div class="dbar libtop"><button class="back" data-back type="button">‹ Library</button><b></b></div>
         <div class="libitem"><div class="libview libskel"></div><div class="libhead libskel"><b></b><s></s></div></div>`;
@@ -168,9 +247,21 @@ export function createLibrary({ host, api, apiJson, go }) {
     if (root.dataset.lwired) return;
     root.dataset.lwired = '1';
     wireThumbs(root);
+    // Drag files onto the page (desktop), or paste them (a screenshot, a copied file).
+    let depth = 0;
+    const undrag = () => { depth = 0; root.classList.remove('libdrag'); };
+    root.addEventListener('dragenter', (ev) => { if (hasFiles(ev)) { ev.preventDefault(); depth++; root.classList.add('libdrag'); } });
+    root.addEventListener('dragover', (ev) => { if (hasFiles(ev)) { ev.preventDefault(); ev.dataTransfer.dropEffect = 'copy'; } });
+    root.addEventListener('dragleave', (ev) => { if (hasFiles(ev) && --depth <= 0) undrag(); });
+    root.addEventListener('drop', (ev) => { if (!hasFiles(ev)) return; ev.preventDefault(); undrag(); addFiles(ev.dataTransfer.files); });
+    document.addEventListener('paste', (ev) => {
+      if (!S.active || !ev.clipboardData?.files?.length) return;
+      ev.preventDefault(); addFiles(ev.clipboardData.files, true);
+    });
     const relist = () => showList(S.project);
     root.addEventListener('click', async (ev) => {
       const t = ev.target;
+      if (onUpClick(t)) return;
       if (t.closest('[data-back]')) { ev.preventDefault(); go(S.item ? projectHref(S.item.project).slice(1) : S.project !== null ? 'library' : 'apps'); return; }
       if (t.closest('[data-retry]')) { S.err = null; S.item = null; reload(); return; }
       if (t.closest('[data-searchbtn]')) {
@@ -249,6 +340,7 @@ export function createLibrary({ host, api, apiJson, go }) {
       }
     });
     root.addEventListener('input', (ev) => {
+      if (onUpInput(ev.target)) return;
       if (!ev.target.matches('[data-q]') || !S.data) return;
       S.q = ev.target.value;
       const p = S.project === null ? null : projectNamed(S.project);
@@ -259,10 +351,10 @@ export function createLibrary({ host, api, apiJson, go }) {
   }
 
   function route(r, force = false) {
-    wire();
+    wire(); S.active = true;
     const p = parseLibraryRoute(r);
     if (!p || !p.id) return showList(p?.project ?? null);
     return showItem(p, !force);
   }
-  return { show: route, hide() { stopViewer(); S.token++; }, state: S };
+  return { show: route, hide() { stopViewer(); S.token++; S.active = false; }, state: S };
 }

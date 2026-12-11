@@ -217,3 +217,22 @@ body.libshare .libview>.libposter{opacity:1}
 .libmd img{max-width:100%;height:auto;border-radius:6px}.libmd hr{border:0;border-top:1px solid var(--dk-rule);margin:1.6em 0}
 .libmd del{opacity:.7}
 @media (min-width:900px){.libmd{padding:28px 32px 40px}.libhtml{height:80vh}}
+
+/* ---- Upload (web/assets/library-upload.js) */
+.libupbtn{margin-left:auto;margin-right:6px}
+.libup{margin:14px calc(14px + env(safe-area-inset-right)) 0 calc(14px + env(safe-area-inset-left));padding:14px 16px;border-radius:var(--rc);background:var(--card);box-shadow:var(--cardline)}
+.libup-head{display:flex;align-items:center;justify-content:space-between;font-size:17px}
+.libup-x{background:none;border:0;color:var(--mute);font-size:22px;line-height:1;padding:4px 8px;cursor:pointer}
+.libup-drop{margin:10px 0;padding:16px;border:1.5px dashed rgba(255,255,255,.18);border-radius:14px;text-align:center;color:var(--mute);font-size:14.5px}
+.libdrag .libup-drop,.libdrag .libintro{outline:2px dashed var(--accent);outline-offset:4px}
+.libdrag .libup-drop{background:rgba(80,200,240,.08);color:var(--ink)}
+.libup-fields{display:grid;gap:10px;grid-template-columns:1fr}
+@media (min-width:640px){.libup-fields{grid-template-columns:1fr 1fr 1fr}}
+.libup-fields label{display:flex;flex-direction:column;gap:4px;font-size:13px;color:var(--mute)}
+.libup input{font:inherit;font-size:16px;color:var(--ink);background:rgba(255,255,255,.06);border:1px solid var(--rule);border-radius:10px;padding:9px 11px;min-width:0}
+.libup-list{list-style:none;margin:12px 0 0;padding:0;display:grid;gap:10px}
+.libup-row{padding:10px 12px;border-radius:12px;background:rgba(255,255,255,.04);display:grid;gap:7px}
+.libup-name{display:flex;align-items:baseline;gap:8px}.libup-name b{overflow-wrap:anywhere}.libup-name s{text-decoration:none;color:var(--mute);font-size:13px}.libup-name .libup-x{margin-left:auto}
+.libup-msg{margin:0;font-size:13.5px;color:var(--mute);overflow-wrap:anywhere}
+.libup-row.error .libup-msg{color:#ff8a80}.libup-row.done .libup-msg{color:#8ee6a0}
+.libup-row .libbar{margin:0}

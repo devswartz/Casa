@@ -34,6 +34,36 @@ scripts/casa-save <file> --project NAME [--title "Title"] [--note "why"] [--tag 
   Devon's unattended admin sign-in — the same vault key and lock
   `casa-api.sh` uses, no new credential. The key travels on stdin, never argv.
 
+## Uploading from the web (desktop and phone)
+
+Devon can put files in himself: **Upload** in the Library's top bar (list pages),
+files **dropped** on the page (desktop), or **pasted** (a screenshot or a copied
+file). Intentional saving is unchanged: nothing is collected unless he picks it.
+
+- The button opens the system picker with multiple files and no type filter, so
+  CasaHub / Safari on a phone offer Photos, Files and the camera.
+- Picked files queue in a panel: **Project** (type a new one or pick an existing
+  one from the list; default the project you are in, else `Uploads`), a **Title**
+  per file (default the file name without its extension), one **Note** and
+  optional **Tags** for the batch. A pasted picture is named `Pasted <date time>.<ext>`.
+- It uses the agents' door, `POST /api/v1/library?filename=&project=&title=&note=&tags=&saved_by=`
+  (raw body, admin session, `X-Casa` header, same `guard`): no second route. The
+  browser streams the `File` with an XHR (for per-file progress) and casa streams it
+  to disk, hashing as it goes, so every cap in **Storage cap** applies (500 MB per
+  file, 4 GB total, free-space floor). `saved_by` is `Devon · web upload`.
+- Files go one at a time. A file over the cap or empty is refused in the page
+  before sending; any refusal from casa (library full, disk low, too big, a bad
+  file name, signed out, no connection) is shown under that file in the server's
+  own words, with **Retry** (not for a file that can never fit). The others carry on.
+- **Same title = new version.** Saving a title that already exists in the project
+  stacks a revision (HTTP 200 not 201), and the row says "Already in “P”: saved as
+  version N of “T”" with an **Open** link. Otherwise "Saved to “P”".
+- Dropped or pasted files on an item page take you to its project list, with the
+  files queued. Closing the panel clears the queue; a refused file does not stop the rest.
+
+Code: `web/assets/library-upload.js` (query, XHR upload, panel markup),
+`library-view.js` (button, drag-drop, paste, queue). Test: `test/library-upload.test.mjs`.
+
 ## Saving from an agent (any runner)
 
 Every casa manager and worker, on ct105, workpc or homepc, has the MCP tool:
@@ -382,10 +412,10 @@ saver; never file contents).
 
 `src/library.ts` (store), `src/library-routes.ts` (HTTP + share page),
 `src/library-convert.ts` (STEP→GLB child), `src/dxf-svg.ts`,
-`web/assets/library-view.js` (Lab page), `library-viewer.js` (viewers +
+`web/assets/library-view.js` (Lab page), `library-upload.js` (web upload), `library-viewer.js` (viewers +
 list helpers, shared), `library-share.js` (share page), `library.css`,
 `web/assets/vendor/three-viewer.js`, `scripts/casa-save`,
-`test/library.test.mjs`, `test/library-agent.test.mjs`, `test/library-agent-manage.test.mjs`,
+`test/library.test.mjs`, `test/library-upload.test.mjs`, `test/library-agent.test.mjs`, `test/library-agent-manage.test.mjs`,
 `test/dxf-svg.test.mjs`, `tools/library-render/` (screenshots and sample files).
 
 ## Deleting in the web UI, projects, and double-tap
