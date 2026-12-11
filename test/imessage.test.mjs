@@ -1107,6 +1107,20 @@ test('sending emoji through BlueBubbles keeps every code point (ZWJ, surrogate p
       await ta.fill(''); await page.keyboard.type('/zzzqq'); assert.equal(await page.locator('.imsc').count(), 0, 'no match, no list');
       await page.keyboard.press('Enter');
       await waitFor(() => sends() === s0 + 1, 4000, 'Enter with no list open still sends');
+      // mid-message, after a newline, with text after the caret; never inside a word
+      await ta.fill(''); await page.keyboard.type('lunch at noon /pizza'); await page.waitForSelector('.imsc-slash');
+      await page.keyboard.press('Enter');
+      assert.equal(await ta.inputValue(), 'lunch at noon 🍕', 'mid-message');
+      await ta.fill(''); await page.keyboard.type('line one'); await page.keyboard.press('Shift+Enter'); await page.keyboard.type('/pizza'); await page.waitForSelector('.imsc-slash');
+      await page.keyboard.press('Enter');
+      assert.equal(await ta.inputValue(), 'line one\n🍕', 'after a newline');
+      await ta.fill('see you tonight'); await page.keyboard.press('Home'); await page.keyboard.type('/pizza '); await page.keyboard.press('ArrowLeft');
+      await page.waitForSelector('.imsc-slash'); await page.keyboard.press('Enter');
+      assert.equal(await ta.inputValue(), '🍕 see you tonight', 'text after the caret is kept');
+      await ta.fill(''); await page.keyboard.type('hello /pizza'); await page.waitForSelector('.imsc-slash'); await page.keyboard.press('Escape');
+      assert.equal(await ta.inputValue(), 'hello /pizza', 'Esc leaves the text as typed');
+      for (const t of ['x a/pizza', 'https://x/pizza', 'path/to/pizza', 'a/b']) { await ta.fill(''); await page.keyboard.type(t); assert.equal(await page.locator('.imsc-slash').count(), 0, `${t} does not open the search`); }
+      await ta.fill('');
       // never inside a URL or a fraction
       for (const t of ['http://x/y', 'see 1/2', 'and/or', 'a/b/pizza']) { await ta.fill(''); await page.keyboard.type(t); assert.equal(await page.locator('.imsc').count(), 0, `${t} is left alone`); }
       assert.equal(sends(), s0 + 1);
@@ -1145,6 +1159,24 @@ test('sending emoji through BlueBubbles keeps every code point (ZWJ, surrogate p
       assert.equal(await page.locator('.impick [data-tap]').count(), 6);
       await page.locator('[data-tap="laugh"]').click();
       await waitFor(() => r.mock.state.calls.some((c) => c.path === '/api/v1/message/react' && c.body.reaction === 'laugh'), 4000, 'tapback sent');
+      // hover toolbar: stays open while the pointer travels from the bubble to the react button
+      await page.mouse.move(5, 5);
+      const hm = page.locator('.immsg.them:has(.imbubble)').last(), hb = hm.locator('.imbubble').first();
+      await hb.scrollIntoViewIfNeeded();
+      const hbox = await hb.boundingBox();
+      await page.mouse.move(hbox.x + hbox.width / 2, hbox.y + hbox.height / 2);
+      const rb = hm.locator('[data-react]');
+      await rb.waitFor({ state: 'visible' });
+      const rbox = await rb.boundingBox();
+      await page.mouse.move(rbox.x + rbox.width / 2, rbox.y + rbox.height / 2, { steps: 25 });
+      assert.ok(await rb.isVisible(), 'toolbar still there after moving onto it');
+      await rb.click();
+      await page.waitForSelector('.impick');
+      assert.equal(await page.locator('.impick [data-tap]').count(), 6);
+      await page.mouse.move(rbox.x + rbox.width / 2, rbox.y - 20, { steps: 8 });
+      assert.ok(await rb.isVisible(), 'toolbar stays while its popup is open');
+      await page.locator('[data-tap="like"]').click();
+      await waitFor(() => r.mock.state.calls.some((c) => c.path === '/api/v1/message/react' && c.body.reaction === 'like'), 4000, 'tapback from the hover toolbar sent');
       // a refusal is shown plainly
       r.mock.state.reactFail = true;
       await page.locator('.imbubble').first().click({ button: 'right' });

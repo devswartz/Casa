@@ -20,10 +20,10 @@
  *   Session { session_id, current_sec, duration_sec, tracks: Track[], chapters }
  *   Track   { index, offset_sec, duration_sec, url, mime }
  */
-import { esc } from './parts.js?v=74';
-import { svg } from './icons.js?v=74';
-import { artEnd, artHtml, sampleNoteHtml } from './media-view.js?v=74';
-import { clock, emptyHtml, errorHtml } from './movies-view.js?v=74';
+import { esc } from './parts.js?v=75';
+import { svg } from './icons.js?v=75';
+import { artEnd, artHtml, sampleNoteHtml } from './media-view.js?v=75';
+import { clock, emptyHtml, errorHtml } from './movies-view.js?v=75';
 
 export { clock, emptyHtml, errorHtml };
 

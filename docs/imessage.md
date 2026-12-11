@@ -113,7 +113,7 @@ Other knobs: `CASA_IMESSAGE_PUSH_TO` (default `devon`), `CASA_IMESSAGE_CACHE_MB`
   audio, files. Hover (desktop) or tap (phone) a bubble for its actions:
   tapback, reply, copy, edit (own, 15 min), undo send (own, 2 min).
   **Tapbacks** (love, like, dislike, laugh, emphasize, question; Private API,
-  `message/react`) can be sent three ways: the ♡ on hover/tap, **right-click**
+  `message/react`) can be sent three ways: the ☺+ on the hover toolbar (shows your current tapback; the toolbar sits flush against the bubble and stays while the pointer travels to it or its tapback row; reply, copy, edit, undo send are there too) or on tap, **right-click**
   a bubble (desktop), or **press and hold** it (touch). Tapping your current
   tapback again removes it. A refusal (Private API off, Mac error) shows as a
   toast with the reason, never silently.
@@ -355,3 +355,6 @@ thread composer keeps the text and shows the reason in a long toast.
 Not verified on the real Mac: the exact BlueBubbles error text when forwarding
 is off (the mapping treats any BlueBubbles failure on an SMS send as that
 cause, with the raw detail attached, so the real text is never hidden).
+
+
+**`/` search mid-message**: a `/` at the start, after whitespace or after a newline, anywhere in the text at the caret, opens the emoji search; Enter replaces just the `/query` (text after the caret is kept), Esc leaves it as typed. `a/b`, `https://x`, `path/to` never trigger it.

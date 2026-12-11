@@ -81,7 +81,7 @@ body[data-view="imessage"]{background:#090c12}
 .imday s{text-decoration:none;font-weight:400}
 .imevent{text-align:center;margin:8px 20px;font-size:12px;color:var(--mute)}
 
-.immsg{position:relative;display:flex;flex-direction:column;align-items:flex-start;margin:2px 0;max-width:min(78%,560px)}
+.immsg{position:relative;display:flex;flex-direction:column;align-items:flex-start;margin:2px 0;max-width:min(78%,560px);width:fit-content}
 .immsg.me{align-items:flex-end;margin-left:auto}
 .imwho{margin:6px 0 2px 12px;font-size:11.5px;color:var(--mute)}
 .imbubble{position:relative;padding:8px 13px;border-radius:19px;background:var(--them);color:var(--ink);font-size:15.5px;line-height:1.36;overflow-wrap:anywhere;white-space:pre-wrap}
@@ -112,12 +112,13 @@ body[data-view="imessage"]{background:#090c12}
 .imlink{margin-top:3px}
 .imfoot{min-height:0;font-size:11px;color:var(--mute);margin:2px 6px 0}
 .imfoot:empty{display:none}
-.imacts{position:absolute;top:50%;transform:translateY(-50%);left:calc(100% + 4px);display:none;gap:2px;white-space:nowrap;z-index:2}
-.immsg.me .imacts{left:auto;right:calc(100% + 4px)}
+.imacts{position:absolute;top:50%;transform:translateY(-50%);left:100%;display:none;gap:2px;white-space:nowrap;z-index:2;padding:0 0 0 8px}
+.immsg.me .imacts{left:auto;right:100%;padding:0 8px 0 0}
 .imacts button{width:28px;height:28px;border-radius:50%;background:#262b34;color:var(--ink-2);font-size:13px;cursor:pointer}
-.imacts button:hover{background:#343a45;color:#fff}
-@media (hover:hover){.immsg:hover .imacts{display:flex}}
-.immsg.acts-on .imacts{display:flex;position:static;transform:none;margin-top:4px}
+.imacts button:hover,.imacts button:focus-visible{background:#343a45;color:#fff}
+.imacts button.on{background:var(--blue);color:#fff}
+@media (hover:hover){.immsg:hover .imacts,.immsg:focus-within .imacts,.immsg:has(.impick) .imacts{display:flex}}
+.immsg.acts-on .imacts{display:flex;position:static;transform:none;margin-top:4px;padding:0}
 .impick{position:absolute;z-index:4;bottom:calc(100% + 4px);display:flex;gap:4px;padding:5px 7px;border-radius:22px;background:#2d323c;box-shadow:0 8px 24px -8px #000}
 .immsg.me .impick{right:0}
 .impick button{width:34px;height:34px;border-radius:50%;font-size:18px;background:none;cursor:pointer}

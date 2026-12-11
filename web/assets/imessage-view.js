@@ -17,7 +17,7 @@
  * leave search (Esc also removes the newest staged attachment) · ⌘/Ctrl+K or / search · ⌘/Ctrl+N new · Alt+↑/↓ previous/next chat.
  */
 
-import { EMOJI_CATS, TONES, TONE_KEY, allEmoji, byCategory, withTone, searchEmoji, loadRecents, pushRecent, shortcodeAt, shortcodeMatches, slashAt, slashMatches, popupKey, insertAt, clip, graphemes, emojiOnlyCount } from './imessage-emoji.js?v=74';
+import { EMOJI_CATS, TONES, TONE_KEY, allEmoji, byCategory, withTone, searchEmoji, loadRecents, pushRecent, shortcodeAt, shortcodeMatches, slashAt, slashMatches, popupKey, insertAt, clip, graphemes, emojiOnlyCount } from './imessage-emoji.js?v=75';
 
 /* ------------------------------------------------------------ pure helpers */
 
@@ -279,8 +279,9 @@ export function messageHtml(m, o) {
   if (m.link && !m.unsent) { try { host = new URL(m.link).hostname.replace(/^www\./, ''); } catch { /* */ } }
   const big = !m.unsent && !m.subject ? emojiOnlyCount(m.text) : 0;   // 1-3 emoji only: drawn large, like iMessage
   const sender = group && !mine && o.showName ? `<span class="imwho">${esc(m.sender?.name || m.sender?.address || '')}</span>` : '';
+  const myTap = reacts.find((r) => r.mine);
   const acts = m.unsent ? '' : `<span class="imacts" data-acts>
-      ${privateApi ? `<button type="button" data-react="${esc(m.guid)}" title="Tapback">♡</button><button type="button" data-reply="${esc(m.guid)}" title="Reply">↩</button>` : ''}
+      ${privateApi ? `<button type="button" data-react="${esc(m.guid)}" class="${myTap ? 'on' : ''}" title="${myTap ? 'Your tapback (change or remove)' : 'React'}" aria-label="React" aria-haspopup="true">${myTap ? esc(TAP[myTap.type] || myTap.emoji || '☺') : '☺+'}</button><button type="button" data-reply="${esc(m.guid)}" title="Reply">↩</button>` : ''}
       ${m.text ? `<button type="button" data-copy="${esc(m.guid)}" title="Copy">⧉</button>` : ''}
       ${privateApi && mine && m.text && Date.now() - m.at < 15 * 60_000 ? `<button type="button" data-edit="${esc(m.guid)}" title="Edit">✎</button>` : ''}
       ${privateApi && mine && Date.now() - m.at < 2 * 60_000 ? `<button type="button" data-unsend="${esc(m.guid)}" title="Undo send">⌫</button>` : ''}
@@ -798,10 +799,12 @@ export function createIMessage({ host, api, apiJson, go, notifier = null }) {
     post(`/api/v1/imessage/chats/${encodeURIComponent(S.open)}/typing`, { on: false }).catch(() => {});
   }
   function pickTapback(guid, anchor) {
-    root().querySelector('.impick')?.remove();
+    const was = root().querySelector('.impick');
+    was?.remove();
+    if (was && was.dataset.for === guid && anchor.matches?.('[data-react]')) return;   // the react button again closes the row
     const mine = foldReactions(S.msgs.get(S.open) || []).get(guid)?.find((r) => r.mine)?.type;
     const p = document.createElement('div');
-    p.className = 'impick';
+    p.className = 'impick'; p.dataset.for = guid;
     p.innerHTML = TAPBACKS.map(([t, e]) => `<button type="button" data-tap="${t}" class="${t === mine ? 'on' : ''}" aria-label="${t}">${e}</button>`).join('');
     p.onclick = async (ev) => {
       const b = ev.target.closest('[data-tap]');
@@ -949,7 +952,7 @@ export function createIMessage({ host, api, apiJson, go, notifier = null }) {
       if (!t.closest('.impick') && !t.closest('[data-react]')) el.querySelector('.impick')?.remove();
       const rm = t.closest('[data-attrm]'); if (rm) { unstage(S.open, Number(rm.dataset.attrm)); return; }
       const rt = t.closest('[data-attretry]'); if (rt) { retryOne(Number(rt.dataset.attretry)); return; }
-      const row = t.closest('[data-chat]');
+      const row = t.closest('.imrow[data-chat]');   // not the thread section, which also carries data-chat (that swallowed every click inside a thread, the tapback button included)
       if (row) { S.q && S.results && (S.results = S.results); go(chatRoute(row.dataset.chat)); return; }
       if (t.closest('[data-new]')) { go('imessage/new'); return; }
       if (t.closest('[data-back]')) { go('imessage'); return; }
