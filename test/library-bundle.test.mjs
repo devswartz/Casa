@@ -12,7 +12,37 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { spawnSync } from 'node:child_process';
+import { inflateRawSync } from 'node:zlib';
 import Fastify from 'fastify';
+
+// Pure-Node zip check (the build image has no unzip): EOCD -> central directory -> local header -> data; CRC32 + sizes verified.
+const CRC = new Int32Array(256).map((_, n) => { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; return c; });
+const crc32 = (b) => { let c = -1; for (const x of b) c = CRC[(c ^ x) & 255] ^ (c >>> 8); return (c ^ -1) >>> 0; };
+function readZip(buf) {
+  let e = buf.length - 22;
+  while (e >= 0 && buf.readUInt32LE(e) !== 0x06054b50) e--;
+  assert.ok(e >= 0, 'end-of-central-directory record present');
+  const n = buf.readUInt16LE(e + 10), cdSize = buf.readUInt32LE(e + 12); let p = buf.readUInt32LE(e + 16);
+  assert.equal(p + cdSize, e, 'central directory ends at the EOCD');
+  const out = [];
+  for (let i = 0; i < n; i++) {
+    assert.equal(buf.readUInt32LE(p), 0x02014b50, 'central header signature');
+    const method = buf.readUInt16LE(p + 10), crc = buf.readUInt32LE(p + 16), csize = buf.readUInt32LE(p + 20), usize = buf.readUInt32LE(p + 24);
+    const nl = buf.readUInt16LE(p + 28), xl = buf.readUInt16LE(p + 30), cl = buf.readUInt16LE(p + 32), lo = buf.readUInt32LE(p + 42);
+    const name = buf.toString('utf8', p + 46, p + 46 + nl);
+    assert.equal(buf.readUInt32LE(lo), 0x04034b50, 'local header signature: ' + name);
+    assert.equal(buf.toString('utf8', lo + 30, lo + 30 + buf.readUInt16LE(lo + 26)), name, 'local name matches central name');
+    const ds = lo + 30 + buf.readUInt16LE(lo + 26) + buf.readUInt16LE(lo + 28);
+    const raw = buf.subarray(ds, ds + csize);
+    assert.ok(method === 0 || method === 8, 'method ' + method);
+    const data = method === 8 ? inflateRawSync(raw) : raw;
+    assert.equal(data.length, usize, 'size: ' + name);
+    assert.equal(crc32(data), crc, 'crc32: ' + name);
+    out.push({ name, data });
+    p += 46 + nl + xl + cl;
+  }
+  return out;
+}
 
 const { Library } = await import('../dist/library.js');
 const { registerLibraryRoutes } = await import('../dist/library-routes.js');
@@ -116,8 +146,9 @@ test('zip: a valid, exactly-sized archive with every file; duplicate names kept 
   const py = spawnSync('python3', ['-I', '-c', 'import zipfile,sys; z=zipfile.ZipFile(sys.argv[1]); assert z.testzip() is None; print("|".join(n+":"+str(len(z.read(n))) for n in z.namelist()))', zf], { encoding: 'utf8' });
   assert.equal(py.status, 0, py.stderr);
   assert.equal(py.stdout.trim(), `same.txt:3|same (2).txt:7|ünï.pdf:${7 + 200000}`);
-  const un = spawnSync('unzip', ['-tq', zf], { encoding: 'utf8' });
-  assert.equal(un.status, 0, un.stdout + un.stderr);
+  const ents = readZip(buf);
+  assert.deepEqual(ents.map((x) => `${x.name}:${x.data.length}`), ['same.txt:3', 'same (2).txt:7', `ünï.pdf:${7 + 200000}`]);
+  assert.equal(ents[1].data.toString(), 'two two');
   assert.deepEqual(zipNames(['a/b.txt', '.hidden', 'A.txt', 'a.txt']), ['a_b.txt', '_hidden', 'A.txt', 'a (2).txt']);
 });
 
