@@ -372,6 +372,46 @@ the file ("Preparing…"), then **Save to Files…** hands it to the share sheet
 (a share sheet needs a fresh tap). `home.devswartz.com/s/…` links stay in-app
 (the host is in `inAppHosts`). Not yet checked on a real iPhone.
 
+## Bundle links (several files, one link)
+
+Select files in a Library list and share them as ONE open link.
+
+- **Select** (button in the top bar of a project page, and of search results on the
+  landing page) or **press-and-hold** a card: a checkbox shows in each card's corner,
+  tapping a card toggles it instead of opening it, and a bar at the foot shows the count,
+  **Select all / none**, **Share link** and **Done**. Outside select mode nothing changes
+  (tap opens, Upload button untouched). Select all means what the page is showing (the
+  filter and search apply).
+- **Share link** -> expiry (1 / 7 / 30 days, default 7) -> **Create link** -> the link with
+  **Copy** and **Share…** (the native share sheet, where `navigator.share` exists). Each file
+  is pinned to the revision on screen (its latest), so a newer version saved later is not
+  published through the old link.
+- The landing page lists **Shared links** (files, state, expiry, views) with Share…, Copy and
+  **Revoke**. Revoking uses the same `DELETE /api/v1/library/shares/:token` as a single link.
+- `https://home.devswartz.com/s/<token>` for a bundle is a plain, mobile-friendly list:
+  each file's name, type, size, **Open** (images, PDFs, SVGs) and **Download**, plus
+  **Download all** (a zip). No sign-in. Same 32-char token space, headers, rate limits and
+  the same "This link is not valid" page for unknown / revoked / expired.
+- A bundle token opens only its own files, **by position** (`/s/<token>/b/<n>/file[?dl=1]`,
+  `/b/<n>/thumb`, `/zip`); nothing else of the Library is reachable, and a single-item token
+  does not open these routes (nor a bundle token the single-item ones). A file deleted from
+  the Library drops out of its bundle; when none are left the link is dead.
+- **The zip** is streamed (stored, no compression, no temp file) with an exact
+  `Content-Length`, so a cut download is detectable. Limit: **1 GB** in total
+  (`CASA_LIBRARY_ZIP_MAX_BYTES`, never above 3.5 GB: no ZIP64) and at most 100 files per
+  link. Over the zip cap the page shows why and has no "Download all" (the link is still
+  made; files download one at a time; the create reply carries `zip_problem`); the `/zip`
+  route answers 413 with the same sentence. A missing stored file is a 500 naming it.
+  Duplicate file names are made unique inside the zip ("same (2).txt").
+- API (admin only): `POST /api/v1/library/bundle {items:[id | {id, rev?}], days?}` -> 201
+  `{token, url, expires_at, files, zip_problem, ...}`; `GET /api/v1/library/bundles`.
+  Tables `bundles` / `bundle_items` (cascade on item/revision delete). The agent tools
+  (`library_share`, `library_get`, ...) are unchanged and do not see bundles.
+- Code: `src/library.ts` (`shareBundle`, `openBundle`, `revokeBundle`), `src/library-zip.ts`,
+  `src/library-routes.ts`, `web/assets/library-view.js` (select mode, dialog),
+  `library-share.js`, `library.css`. Tests: `test/library-bundle.test.mjs`,
+  `test/library-select-browser.test.mjs` (headless Chromium, phone and desktop).
+
 ## Storage cap
 
 CT117's root disk is small (16 GB), so the Library cannot grow without limit.

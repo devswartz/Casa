@@ -13,7 +13,9 @@
  *   GET    /api/v1/library/:id/thumb[?rev=]    the grid thumbnail (WebP; made on first request if missing; 404 = show the type icon)
  *   POST   /api/v1/library/:id/reconvert[?rev=]
  *   POST   /api/v1/library/:id/share {rev?, days?}   a new open link
- *   DELETE /api/v1/library/shares/:token       revoke it
+ *   POST   /api/v1/library/bundle {items:[id | {id, rev?}], days?}   ONE open link to several files
+ *   GET    /api/v1/library/bundles             every bundle link with its files
+ *   DELETE /api/v1/library/shares/:token       revoke it (a single-item link or a bundle)
  *
  * PUBLIC (no session, by design — Devon's decision): an open share link.
  *   GET /s/:token            a standalone viewer page (no Casa chrome, nothing else reachable)
@@ -21,6 +23,8 @@
  *   GET /s/:token/file[?dl=1] the shared revision's file
  *   GET /s/:token/view       its converted mesh / drawing
  *   GET /s/:token/thumb      its thumbnail (the page's poster and link-preview image)
+ * A BUNDLE token (several files) answers the same /s/:token with a list page, and only these, by position in the bundle:
+ *   GET /s/:token/b/:n/file[?dl=1]   file n of the bundle   GET /s/:token/b/:n/thumb   GET /s/:token/zip   all of them, streamed
  * These live outside /api/, so the session hook never sees them; they read
  * ONLY the share row and the one revision it pins. Every miss (unknown,
  * revoked, expired, malformed) is the same 404, and the whole path is rate
@@ -30,7 +34,8 @@ import { createReadStream } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { Audit } from './audit.js';
-import { Library, LibraryError, LIMITS, type Rev } from './library.js';
+import { Library, LibraryError, LIMITS, type Bundle, type Rev } from './library.js';
+import { zipLength, zipMaxBytes, zipNames, zipStream, type ZipEntry } from './library-zip.js';
 
 export interface LibraryRouteDeps {
   library: Library; audit: Audit;
@@ -136,6 +141,60 @@ ${og}
 <script type="module" src="/assets/library-share.js?v=${esc(o.v)}"></script>
 </body></html>`;
 }
+const TYPE_LABEL: Record<string, string> = { model: '3D', cad: '3D', dxf: 'Drawing', svg: 'Drawing', image: 'Photo', pdf: 'PDF', markdown: 'Markdown', html: 'HTML', none: 'File' };
+export function fmtBytes(n: number): string {
+  if (n < 1024) return `${n} B`;
+  const u = ['KB', 'MB', 'GB']; let v = n / 1024; let i = 0;
+  while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
+  return `${v >= 100 || Number.isInteger(v) ? Math.round(v) : v.toFixed(1)} ${u[i]}`;
+}
+
+/** What a bundle's zip would be: its entries, or why there can be none (too big, a file missing). */
+export async function bundleZipPlan(lib: Library, b: Bundle): Promise<{ entries: ZipEntry[]; bytes: number } | { error: string; status: number }> {
+  const names = zipNames(b.files.map((f) => f.rev.filename));
+  const entries: ZipEntry[] = [];
+  for (const [i, f] of b.files.entries()) {
+    const path = lib.blobPath(f.rev.sha256);
+    const st = await stat(path).catch(() => null);
+    if (!st || !st.isFile()) return { error: `${f.rev.filename} is missing on the server, so the zip cannot be made`, status: 500 };
+    entries.push({ name: names[i]!, path, size: st.size, mtime: f.rev.saved_at });
+  }
+  const bytes = zipLength(entries);
+  if (bytes > zipMaxBytes()) return { error: `These files add up to ${fmtBytes(bytes)}, over the ${fmtBytes(zipMaxBytes())} limit for one zip. Download them one at a time.`, status: 413 };
+  return { entries, bytes };
+}
+
+/** The standalone page behind a bundle link: the files (name, type, size) with Open / Download each, and Download all. */
+export function bundlePageHtml(o: { token: string; b: Bundle; v: string; base?: string; zip: { ok: boolean; bytes?: number; reason?: string } }): string {
+  const n = o.b.files.length;
+  const title = n === 1 ? o.b.files[0]!.rev.filename : `${n} files`;
+  const total = o.b.files.reduce((a, f) => a + f.rev.size, 0);
+  const rows = o.b.files.map((f) => {
+    const r = f.rev; const base = `/s/${o.token}/b/${f.n}`;
+    const ext = r.ext.replace(/^\./, '').toUpperCase();
+    const th = r.thumb === 'ok' ? `<img class="libtimg" src="${esc(`${base}/thumb`)}" alt="" loading="lazy">` : '';
+    return `<li class="libbrow"><span class="libth t-${esc(r.category)}"><i class="libph"><em>${esc(ext.slice(0, 5))}</em></i>${th}</span>
+<span class="libbname"><b>${esc(r.filename)}</b><s>${esc(TYPE_LABEL[r.view] ?? 'File')}${ext && ext !== (TYPE_LABEL[r.view] ?? '').toUpperCase() ? ` · ${esc(ext)}` : ''} · ${esc(fmtBytes(r.size))}</s></span>
+<span class="libbacts">${INLINE_VIEWS.has(r.view) ? `<a class="libbtn" href="${esc(base)}/file" target="_blank" rel="noopener">Open</a>` : ''}<a class="libbtn" href="${esc(base)}/file?dl=1" download>Download</a></span></li>`;
+  }).join('\n');
+  const zip = o.zip.ok ? `<a class="libbtn primary" href="/s/${esc(o.token)}/zip" download>Download all (zip${o.zip.bytes ? `, ${esc(fmtBytes(o.zip.bytes))}` : ''})</a>`
+    : `<p class="liberr">${esc(o.zip.reason || 'The zip is not available.')}</p>`;
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="robots" content="noindex,nofollow"><meta name="referrer" content="no-referrer">
+<title>${esc(title)}</title>
+<meta property="og:title" content="${esc(title)}"><meta property="og:type" content="website">
+<link rel="stylesheet" href="/assets/library.css?v=${esc(o.v)}">
+</head><body class="libshare">
+<main id="libshare" data-bundle="${esc(JSON.stringify({ title, n }))}" class="libbundle">
+<header><h1>${esc(title)}</h1><p>${n} ${n === 1 ? 'file' : 'files'} · ${esc(fmtBytes(total))}</p>${zip}</header>
+<ul class="libblist">
+${rows}
+</ul>
+</main>
+<script type="module" src="/assets/library-share.js?v=${esc(o.v)}"></script>
+</body></html>`;
+}
 const DEAD_PAGE = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="robots" content="noindex,nofollow"><title>Link not valid</title></head>
 <body style="margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0d1016;color:#d4d8df;font:17px/1.5 system-ui,-apple-system,sans-serif;text-align:center;padding:24px;box-sizing:border-box">
@@ -169,6 +228,11 @@ export function registerLibraryRoutes(app: FastifyInstance, d: LibraryRouteDeps)
     await lib.precheck(n);
     return { ok: true, usage: await lib.usage() };
   }));
+  const bundleOut = (b: Bundle, zipProblem: string | null) => ({
+    token: b.token, url: linkOf(b.token), created_at: b.created_at, expires_at: b.expires_at, revoked_at: b.revoked_at, created_by: b.created_by, views: b.views,
+    last_view_at: b.last_view_at, zip_problem: zipProblem,
+    files: b.files.map((f) => ({ item_id: f.item_id, rev_id: f.rev.id, title: f.title, filename: f.rev.filename, size: f.rev.size, view: f.rev.view })) });
+  app.get('/api/v1/library/bundles', guard(async () => ({ bundles: lib.bundles().map((b) => bundleOut(b, null)) })));
   app.get('/api/v1/library/:id', guard(async (req) => {
     const it = lib.detail(idOf(req));
     return { ...it, shares: it.shares.map((s) => ({ ...s, url: linkOf(s.token) })) };
@@ -207,7 +271,16 @@ export function registerLibraryRoutes(app: FastifyInstance, d: LibraryRouteDeps)
     audit(req, 'POST /api/v1/library/share', { id: s.item_id, rev: s.rev_id, expires_at: s.expires_at });
     return reply.code(201).send({ ...s, url: linkOf(s.token) });
   }));
+  app.post('/api/v1/library/bundle', guard(async (req, reply) => {
+    const b = (req.body && typeof req.body === 'object' ? req.body : {}) as { items?: unknown; days?: unknown };
+    const made = lib.shareBundle(b.items, { days: b.days, by: who(req).user });
+    audit(req, 'POST /api/v1/library/bundle', { files: made.files.map((f) => ({ id: f.item_id, rev: f.rev.id })), expires_at: made.expires_at });
+    const plan = await bundleZipPlan(lib, made);
+    return reply.code(201).send(bundleOut(made, 'error' in plan ? plan.error : null));
+  }));
   app.delete('/api/v1/library/shares/:token', guard(async (req) => {
+    const bd = lib.revokeBundle((req.params as { token: string }).token);
+    if (bd) { audit(req, 'DELETE /api/v1/library/shares', { bundle: bd.files.map((f) => f.item_id) }); return bundleOut(bd, null); }
     const s = lib.revoke((req.params as { token: string }).token);
     audit(req, 'DELETE /api/v1/library/shares', { id: s.item_id, rev: s.rev_id });
     return { ...s, url: linkOf(s.token) };
@@ -230,11 +303,57 @@ export function registerLibraryRoutes(app: FastifyInstance, d: LibraryRouteDeps)
       }
       return fn(open, req, reply);
     };
-  app.get('/s/:token', pub(async (o, _req, reply) => {
+  // Bundle links: same token space, same misses, same limits. Files are addressed by position inside THIS bundle only.
+  const pubBundle = (fn: (b: Bundle, req: FastifyRequest, reply: FastifyReply) => Promise<unknown>, count = false) =>
+    async (req: FastifyRequest, reply: FastifyReply) => {
+      const ip = ipOf(req);
+      reply.header('x-robots-tag', 'noindex, nofollow').header('referrer-policy', 'no-referrer').header('x-content-type-options', 'nosniff');
+      if (!perMinute(ip)) return reply.code(429).header('retry-after', '60').type('text/plain; charset=utf-8').send('Too many requests. Try again in a minute.');
+      const b = lib.openBundle((req.params as { token: string }).token, count);
+      if (!b) {
+        if (!misses(ip)) return reply.code(429).header('retry-after', '600').type('text/plain; charset=utf-8').send('Too many requests.');
+        return reply.code(404).header('cache-control', 'no-store').header('content-security-policy', "default-src 'none'; style-src 'unsafe-inline'").type('text/html; charset=utf-8').send(DEAD_PAGE);
+      }
+      return fn(b, req, reply);
+    };
+  const fileN = (b: Bundle, req: FastifyRequest) => {
+    const n = (req.params as { n: string }).n;
+    return /^\d{1,3}$/.test(n) ? b.files.find((f) => f.n === Number(n)) : undefined;
+  };
+  app.get('/s/:token/b/:n/file', pubBundle(async (b, req, reply) => {
+    const f = fileN(b, req);
+    return f ? fileReply(lib, reply, f.rev, one(q(req).dl) === '1', 'private, no-cache') : reply.code(404).send({ error: 'not_found', reason: 'no such file in this link' });
+  }));
+  app.get('/s/:token/b/:n/thumb', pubBundle(async (b, req, reply) => {
+    const f = fileN(b, req);
+    return f ? thumbReply(lib, reply, f.rev, 'private, no-cache') : reply.code(404).send({ error: 'not_found', reason: 'no such file in this link' });
+  }));
+  app.get('/s/:token/zip', pubBundle(async (b, _req, reply) => {
+    const plan = await bundleZipPlan(lib, b);
+    if ('error' in plan) return reply.code(plan.status).header('cache-control', 'no-store').type('text/plain; charset=utf-8').send(plan.error);
+    return reply.header('content-type', 'application/zip').header('content-length', String(plan.bytes))
+      .header('content-disposition', contentDisposition('attachment', `Library files (${b.files.length}).zip`))
+      .header('cache-control', 'private, no-cache').header('cross-origin-resource-policy', 'same-origin').send(zipStream(plan.entries));
+  }));
+
+  app.get('/s/:token', async (req, reply) => {
+    // A single-file link renders its viewer; otherwise try a bundle. Same token shape, so one lookup order.
+    const tok = (req.params as { token: string }).token;
+    if (lib.openShare(tok)) return singlePage(req, reply);
+    return bundlePage(req, reply);
+  });
+  const bundlePage = pubBundle(async (b, _req, reply) => {
+    const v = (await d.assetVersion()) ?? '55';
+    const plan = await bundleZipPlan(lib, b);
+    const zip = 'error' in plan ? { ok: false, reason: plan.error } : { ok: true, bytes: plan.bytes };
+    return reply.type('text/html; charset=utf-8').header('cache-control', 'no-store').header('content-security-policy', PAGE_CSP)
+      .header('x-frame-options', 'DENY').send(bundlePageHtml({ token: b.token, b, v, base: d.publicBase, zip }));
+  }, true);
+  const singlePage = pub(async (o, _req, reply) => {
     const v = (await d.assetVersion()) ?? '55';
     return reply.type('text/html; charset=utf-8').header('cache-control', 'no-store').header('content-security-policy', PAGE_CSP)
       .header('x-frame-options', 'DENY').send(sharePageHtml({ token: o.share.token, title: o.title, rev: o.rev, v, base: d.publicBase }));
-  }, true));
+  }, true);
   app.get('/s/:token/file', pub(async (o, req, reply) => fileReply(lib, reply, o.rev, one(q(req).dl) === '1', 'private, no-cache')));
   app.get('/s/:token/view', pub(async (o, _req, reply) => viewReply(lib, reply, o.rev, 'private, no-cache')));
   app.get('/s/:token/html', pub(async (o, _req, reply) => htmlReply(lib, reply, o.rev, 'private, no-cache')));

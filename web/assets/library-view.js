@@ -16,8 +16,8 @@
 import {
   EXPIRY, ago, chipsHtml, chipsUseful, esc, fetchAsFile, filterItems, fmtDate, fmtSize, inCasaHub, itemGridHtml, mountViewer,
   projectGridHtml, projectHref, projectsOf, shareState, skeletonHtml, thumbHtml, typeIcon, wireThumbs, TYPE_LABEL,
-} from './library-viewer.js?v=76';
-import { DEFAULT_PROJECT, bannerOf, pastedName, panelHtml, pickerHtml, resultText, titleOf, tooBig, uploadFile } from './library-upload.js?v=76';
+} from './library-viewer.js?v=77';
+import { DEFAULT_PROJECT, bannerOf, pastedName, panelHtml, pickerHtml, resultText, titleOf, tooBig, uploadFile } from './library-upload.js?v=77';
 
 /** { id, rev } for an item, { project } for a project page, all null for the landing page; null if not a Library route. */
 export function parseLibraryRoute(route) {
@@ -86,8 +86,41 @@ export function itemHtml(it, rev, { now = Date.now(), origin = '' } = {}) {
     </div>`;
 }
 
+/** The "Shared links" list on the landing page: one row per bundle link (several files, one link). */
+export function bundlesHtml(list, { now = Date.now() } = {}) {
+  if (!list?.length) return '';
+  return `<h3>Shared links <i>${list.length}</i></h3><div class="dlist" data-bundlelist>${list.map((b) => {
+    const st = shareState(b, now);
+    const names = b.files.slice(0, 3).map((f) => f.title).join(', ') + (b.files.length > 3 ? ` +${b.files.length - 3} more` : '');
+    return `<div class="drow libsharerow"><b>${b.files.length} ${b.files.length === 1 ? 'file' : 'files'} · ${st === 'live' ? 'Open link' : st === 'revoked' ? 'Revoked' : 'Expired'}</b>
+      <s>${esc(names)}</s>
+      <s>made ${esc(fmtDate(b.created_at))} · ${b.expires_at ? `${st === 'expired' ? 'expired' : 'expires'} ${esc(fmtDate(b.expires_at))}` : 'never expires'} · ${b.views} ${b.views === 1 ? 'view' : 'views'}</s>
+      ${st === 'live' ? `<span class="librow2"><button type="button" class="libbtn" data-sendlink="${esc(b.url)}">Share…</button><button type="button" class="libbtn" data-copylink="${esc(b.url)}">Copy</button><button type="button" class="libbtn" data-revoke="${esc(b.token)}">Revoke</button></span>` : ''}</div>`;
+  }).join('')}</div>`;
+}
+
+/** The bar shown while files are selected: count, select all / none, Share link, Done. */
+export function selBarHtml(n, total) {
+  return `<span class="libselcount" aria-live="polite">${n ? `${n} selected` : 'Select files'}</span>
+    <button type="button" class="libbtn" data-selall>${n && n >= total ? 'Select none' : 'Select all'}</button>
+    <button type="button" class="libbtn primary" data-selshare${n ? '' : ' disabled'}>Share link</button>
+    <button type="button" class="libbtn" data-seldone>Done</button>`;
+}
+
+/** The share dialog's body: expiry, then (after Create) the link with Copy and the share sheet. */
+export function bundleDialogHtml({ n, days = '7', url = '', error = '', busy = false, canShare = false }) {
+  const files = `${n} ${n === 1 ? 'file' : 'files'}`;
+  if (url) return `<p>One link for <b>${files}</b>. Anyone with it can open and download them. No sign-in.</p><p class="liblink">${esc(url)}</p>
+    <span class="librow2">${canShare ? `<button type="button" class="libbtn primary" data-sendlink="${esc(url)}">Share…</button>` : ''}<button type="button" class="libbtn${canShare ? '' : ' primary'}" data-copylink="${esc(url)}">Copy</button><button type="button" class="libbtn" data-dlgclose>Done</button></span>`;
+  return `<p>One link for <b>${files}</b>: anyone with it can open and download them (and the whole set as a zip). No sign-in.</p>
+    <div class="librow2"><select data-bexp>${EXPIRY.filter(([v]) => v).map(([v, l]) => `<option value="${v}"${v === String(days) ? ' selected' : ''}>${esc(l)}</option>`).join('')}</select>
+      <button type="button" class="libbtn primary" data-bmk${busy ? ' disabled' : ''}>${busy ? 'Making…' : 'Create link'}</button>
+      <button type="button" class="libbtn" data-dlgclose>Cancel</button></div>${error ? `<p class="liberr" role="alert">${esc(error)}</p>` : ''}`;
+}
+
 export function createLibrary({ host, api, apiJson, go }) {
-  const S = { q: '', cat: 'all', data: null, err: null, item: null, viewer: null, token: 0, file: null, project: undefined, search: false, active: false, paint: null,
+  const S = { sel: { on: false, ids: new Set(), lp: null, lpFired: false, dlg: null }, bundles: null, bundlesErr: null,
+    q: '', cat: 'all', data: null, err: null, item: null, viewer: null, token: 0, file: null, project: undefined, search: false, active: false, paint: null,
     up: { open: false, project: '', note: '', tags: '', files: [], busy: false, seq: 0, banner: null } };
   const el = () => host();
   const toast = (t) => {
@@ -176,16 +209,105 @@ export function createLibrary({ host, api, apiJson, go }) {
   /** The project a page shows, matched without regard to case (routes arrive lower-cased). */
   const projectNamed = (name) => (S.data ? projectsOf(S.data.items).find((p) => p.name.toLowerCase() === String(name).toLowerCase()) : null);
 
+  // ---------------------------------------------------------------- select ---
+  // Select mode (button, or press-and-hold a card, or the checkbox that shows in the corner): tapping a card toggles it
+  // instead of opening it; the bar offers "Share link" for the lot (ONE link, docs/library.md "Bundle links").
+  const sel = S.sel;
+  /** The items a list page is showing now (what "Select all" means). */
+  const visibleItems = () => {
+    if (!S.data) return [];
+    if (S.project === null) return S.q.trim() ? filterItems(S.data.items, { q: S.q }) : [];
+    const p = projectNamed(S.project);
+    return p ? filterItems(p.items, { q: S.q, cat: chipsUseful(p.items) ? S.cat : 'all' }) : [];
+  };
+  function paintSel() {
+    const root = el(); if (!root) return;
+    const l = root.querySelector('[data-llist]'); if (!l) return;
+    const canSelect = S.project !== null || !!S.q.trim();
+    const btn = root.querySelector('[data-selbtn]');
+    if (btn) { btn.hidden = !canSelect; btn.classList.toggle('on', sel.on); }
+    if (!canSelect && sel.on) { sel.on = false; sel.ids.clear(); }
+    l.classList.toggle('libselecting', sel.on);
+    for (const c of l.querySelectorAll('.libitemcard[data-itemid]')) { const on = sel.ids.has(c.dataset.itemid); c.classList.toggle('sel', on); c.setAttribute('aria-pressed', on ? 'true' : 'false'); }
+    const bar = root.querySelector('[data-selbar]');
+    if (bar) { bar.hidden = !sel.on; if (sel.on) bar.innerHTML = selBarHtml(sel.ids.size, visibleItems().length); }
+  }
+  function clearSel() { sel.on = false; sel.ids.clear(); sel.dlg = null; sel.lpFired = false; clearTimeout(sel.lp); }
+  function toggleSel(id) { if (sel.ids.has(id)) sel.ids.delete(id); else sel.ids.add(id); paintSel(); }
+  function renderDlg() {
+    const d = el().querySelector('[data-sharedlg]'); if (!d) return;
+    d.hidden = !sel.dlg;
+    if (sel.dlg) d.querySelector('[data-dlgbody]').innerHTML = bundleDialogHtml({ n: sel.ids.size, canShare: !!navigator.share, ...sel.dlg });
+  }
+  async function makeBundle() {
+    const d = sel.dlg; if (!d || d.busy) return;
+    const days = el().querySelector('[data-bexp]')?.value || '7';
+    const items = (S.data?.items || []).filter((it) => sel.ids.has(it.id)).map((it) => ({ id: it.id, rev: it.head.id }));
+    Object.assign(d, { days, busy: true, error: '' }); renderDlg();
+    try {
+      const r = await api('/api/v1/library/bundle', { method: 'POST', body: JSON.stringify({ items, days: Number(days) }) });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(j.reason || `the server answered ${r.status}`);
+      Object.assign(d, { busy: false, url: j.url, n: j.files.length });
+      if (j.zip_problem) d.error = `Note: “Download all” will not work: ${j.zip_problem}`;
+      if (S.project === null) void loadBundles();
+    } catch (e) { Object.assign(d, { busy: false, error: `Could not make a link: ${e.message || e}` }); }
+    renderDlg();
+  }
+  async function loadBundles() {
+    try { S.bundles = (await apiJson('/api/v1/library/bundles')).bundles; S.bundlesErr = null; } catch (e) { S.bundlesErr = `Could not load the shared links: ${e.message || e}`; }
+    const b = el().querySelector('[data-bundles]');
+    if (b) b.innerHTML = S.q.trim() ? '' : S.bundlesErr ? `<p class="derr">${esc(S.bundlesErr)}</p>` : bundlesHtml(S.bundles);
+  }
+  /** Press-and-hold a card to start selecting (touch and mouse); the click that ends the hold must not open the item. */
+  function wireSelect(root) {
+    const slop = 10; let at = null;
+    root.addEventListener('pointerdown', (ev) => {
+      const card = ev.target.closest?.('.libitemcard[data-itemid]');
+      if (!card || (ev.pointerType === 'mouse' && ev.button !== 0) || sel.on) return;
+      at = { x: ev.clientX, y: ev.clientY }; clearTimeout(sel.lp);
+      sel.lp = setTimeout(() => { sel.lpFired = true; sel.on = true; sel.ids.add(card.dataset.itemid); paintSel(); navigator.vibrate?.(15); }, 450);
+    });
+    const cancel = () => { clearTimeout(sel.lp); at = null; if (sel.lpFired) setTimeout(() => { sel.lpFired = false; }, 500); };
+    root.addEventListener('pointermove', (ev) => { if (at && Math.hypot(ev.clientX - at.x, ev.clientY - at.y) > slop) cancel(); });
+    root.addEventListener('pointerup', cancel); root.addEventListener('pointercancel', cancel);
+    root.addEventListener('scroll', cancel, true);
+    root.addEventListener('contextmenu', (ev) => { if (ev.target.closest?.('.libitemcard') && (sel.on || sel.lpFired)) ev.preventDefault(); });
+    root.addEventListener('click', (ev) => {
+      if (sel.lpFired) { sel.lpFired = false; ev.preventDefault(); ev.stopPropagation(); return; }
+      const card = ev.target.closest?.('.libitemcard[data-itemid]');
+      if (card && sel.on) { ev.preventDefault(); ev.stopPropagation(); toggleSel(card.dataset.itemid); }
+    }, true);
+  }
+  /** Clicks on the select button, bar and dialog. True when it was one of ours. */
+  function onSelClick(t) {
+    if (t.closest('[data-selbtn]')) { sel.on = !sel.on; if (!sel.on) sel.ids.clear(); paintSel(); return true; }
+    if (t.closest('[data-seldone]')) { sel.on = false; sel.ids.clear(); paintSel(); return true; }
+    if (t.closest('[data-selall]')) {
+      const vis = visibleItems();
+      if (sel.ids.size >= vis.length && vis.every((it) => sel.ids.has(it.id))) sel.ids.clear(); else for (const it of vis) sel.ids.add(it.id);
+      paintSel(); return true;
+    }
+    if (t.closest('[data-selshare]')) { if (sel.ids.size) { sel.dlg = { days: '7', url: '', error: '', busy: false }; renderDlg(); } return true; }
+    if (t.closest('[data-bmk]')) { void makeBundle(); return true; }
+    if (t.closest('[data-dlgclose]')) {
+      const done = !!sel.dlg?.url; sel.dlg = null; renderDlg();
+      if (done) { sel.on = false; sel.ids.clear(); paintSel(); }
+      return true;
+    }
+    return false;
+  }
+
   /** The landing page (project === null) or one project's grid. Shows what it already has at once, then refreshes. */
   async function showList(project = null) {
     const tok = ++S.token; S.item = null; stopViewer();
-    if (S.project !== project) { S.cat = 'all'; S.q = ''; S.search = false; }
+    if (S.project !== project) { S.cat = 'all'; S.q = ''; S.search = false; clearSel(); }
     S.project = project;
     const paint = () => {
       const root = el(); const l = root.querySelector('[data-llist]');
       if (!l) return;
       const t = root.querySelector('[data-title]'); const sub = root.querySelector('[data-sub]'); const c = root.querySelector('[data-chips]');
-      if (S.err) { l.innerHTML = `<p class="derr">${esc(S.err)} <button type="button" data-retry>Retry</button></p>`; return; }
+      if (S.err) { l.innerHTML = `<p class="derr">${esc(S.err)} <button type="button" data-retry>Retry</button></p>`; paintSel(); return; }
       if (!S.data) { l.innerHTML = skeletonHtml(project ? 6 : 4); return; }
       const now = Date.now();
       const u = root.querySelector('[data-usage]'); if (u) u.innerHTML = project || !S.data.items.length ? '' : usageHtml(S.data.usage);
@@ -195,6 +317,7 @@ export function createLibrary({ host, api, apiJson, go }) {
         if (sub) sub.textContent = S.data.items.length ? `${ps.length} ${ps.length === 1 ? 'project' : 'projects'} · ${S.data.items.length} ${S.data.items.length === 1 ? 'item' : 'items'}` : '';
         c.innerHTML = '';
         l.innerHTML = S.q.trim() ? itemGridHtml(filterItems(S.data.items, { q: S.q }), now, { project: true }) : projectGridHtml(S.data.items, now);
+        paintSel();
         return;
       }
       const p = projectNamed(project);
@@ -203,22 +326,28 @@ export function createLibrary({ host, api, apiJson, go }) {
       if (sub) sub.textContent = `${p.items.length} ${p.items.length === 1 ? 'item' : 'items'} · Updated ${ago(p.updated, now)}`;
       c.innerHTML = chipsUseful(p.items) ? chipsHtml(p.items, S.cat) : '';
       l.innerHTML = itemGridHtml(filterItems(p.items, { q: S.q, cat: chipsUseful(p.items) ? S.cat : 'all' }), now);
+      paintSel();
     };
     const name = project === null ? 'Library' : (projectNamed(project)?.name ?? '');
     el().innerHTML = `<div class="dbar libtop"><button class="back" data-back type="button">‹ ${project === null ? 'More' : 'Library'}</button><b></b>
         ${pickerHtml('Upload', 'libupbtn')}
+        <button type="button" class="libselbtn${sel.on ? ' on' : ''}" data-selbtn hidden>Select</button>
         <button type="button" class="libsearchbtn${S.search ? ' on' : ''}" data-searchbtn aria-label="Search">${typeIcon('search')}</button></div>
       <div class="dsearch libsearch" data-searchrow ${S.search ? '' : 'hidden'}><input type="search" data-q placeholder="${project === null ? 'Search everything' : 'Search this project'}" value="${esc(S.q)}" autocapitalize="none" autocomplete="off"></div>
       <header class="libintro"><h1 data-title>${esc(name)}</h1><p data-sub></p></header>
-      <div data-upslot></div><div class="libchips" data-chips></div><div class="libbody" data-llist></div><div data-usage></div>`;
+      <div data-upslot></div><div class="libchips" data-chips></div><div class="libbody" data-llist></div><div data-bundles></div><div data-usage></div>
+      <div class="libselbar" data-selbar hidden></div>
+      <div class="libdlg" data-sharedlg hidden><div class="libdlgbox" role="dialog" aria-modal="true" aria-label="Share link"><h3>Share link</h3><div data-dlgbody></div></div></div>`;
     S.paint = paint; renderUp();
     paint();
     try { S.data = await apiJson('/api/v1/library'); S.err = null; } catch (e) { S.err = /404/.test(e.message) ? 'The Library is not available to you.' : `Could not load the Library: ${e.message}`; }
     if (tok === S.token) paint();
+    if (tok === S.token && project === null) await loadBundles();
+    if (tok === S.token) renderDlg();
   }
 
   async function showItem({ id, rev }, keep = false) {
-    const tok = ++S.token; stopViewer(); S.file = null; S.paint = null;
+    const tok = ++S.token; stopViewer(); S.file = null; S.paint = null; clearSel();
     if (!keep || S.item?.id !== id) {
       el().innerHTML = `<div class="dbar libtop"><button class="back" data-back type="button">‹ Library</button><b></b></div>
         <div class="libitem"><div class="libview libskel"></div><div class="libhead libskel"><b></b><s></s></div></div>`;
@@ -266,9 +395,10 @@ export function createLibrary({ host, api, apiJson, go }) {
       addFiles(files);
     });
     const relist = () => showList(S.project);
+    wireSelect(root);
     root.addEventListener('click', async (ev) => {
       const t = ev.target;
-      if (onUpClick(t)) return;
+      if (onUpClick(t) || onSelClick(t)) return;
       if (t.closest('[data-back]')) { ev.preventDefault(); go(S.item ? projectHref(S.item.project).slice(1) : S.project !== null ? 'library' : 'apps'); return; }
       if (t.closest('[data-retry]')) { S.err = null; S.item = null; reload(); return; }
       if (t.closest('[data-searchbtn]')) {
@@ -354,6 +484,8 @@ export function createLibrary({ host, api, apiJson, go }) {
       root.querySelector('[data-llist]').innerHTML = S.project === null
         ? (S.q.trim() ? itemGridHtml(filterItems(S.data.items, { q: S.q }), Date.now(), { project: true }) : projectGridHtml(S.data.items))
         : itemGridHtml(filterItems(p ? p.items : [], { q: S.q, cat: S.cat }));
+      paintSel();
+      if (S.project === null) { const b = root.querySelector('[data-bundles]'); if (b) b.innerHTML = S.q.trim() || S.bundlesErr ? '' : bundlesHtml(S.bundles); }
     });
   }
 
@@ -363,5 +495,5 @@ export function createLibrary({ host, api, apiJson, go }) {
     if (!p || !p.id) return showList(p?.project ?? null);
     return showItem(p, !force);
   }
-  return { show: route, hide() { stopViewer(); S.token++; S.active = false; }, state: S };
+  return { show: route, hide() { stopViewer(); S.token++; S.active = false; clearSel(); }, state: S };
 }

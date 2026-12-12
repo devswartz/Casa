@@ -101,6 +101,11 @@ export interface Rev {
 export interface Item { id: string; project: string; title: string; created_at: number; updated_at: number; head: Rev; revisions: number; shared: number }
 export interface Share { token: string; item_id: string; rev_id: string; created_at: number; expires_at: number | null; revoked_at: number | null; created_by: string; views: number; last_view_at: number | null }
 
+/** One link to several files: each pinned to a revision (the latest when the link was made). */
+export interface BundleFile { n: number; item_id: string; title: string; rev: Rev }
+export interface Bundle { token: string; created_at: number; expires_at: number | null; revoked_at: number | null; created_by: string; views: number; last_view_at: number | null; files: BundleFile[] }
+export const BUNDLE_MAX_FILES = 100;
+
 export interface SaveMeta { filename?: unknown; project?: unknown; title?: unknown; note?: unknown; tags?: unknown; replaces?: unknown; saved_by?: unknown }
 export interface Usage {
   /** Bytes held: each stored original once, plus the converted files made from them. */
@@ -212,7 +217,12 @@ export class Library {
         PRIMARY KEY (sha256, kind));
       CREATE TABLE IF NOT EXISTS shares (token TEXT PRIMARY KEY, item_id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
         rev_id TEXT NOT NULL REFERENCES revs(id) ON DELETE CASCADE, created_at INTEGER NOT NULL, expires_at INTEGER, revoked_at INTEGER,
-        created_by TEXT NOT NULL, views INTEGER NOT NULL DEFAULT 0, last_view_at INTEGER);`);
+        created_by TEXT NOT NULL, views INTEGER NOT NULL DEFAULT 0, last_view_at INTEGER);
+      CREATE TABLE IF NOT EXISTS bundles (token TEXT PRIMARY KEY, created_at INTEGER NOT NULL, expires_at INTEGER, revoked_at INTEGER,
+        created_by TEXT NOT NULL, views INTEGER NOT NULL DEFAULT 0, last_view_at INTEGER);
+      CREATE TABLE IF NOT EXISTS bundle_items (token TEXT NOT NULL REFERENCES bundles(token) ON DELETE CASCADE, pos INTEGER NOT NULL,
+        item_id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE, rev_id TEXT NOT NULL REFERENCES revs(id) ON DELETE CASCADE,
+        PRIMARY KEY (token, pos));`);
   }
   close(): void { this.db.close(); }
 
@@ -550,6 +560,59 @@ export class Library {
     return s;
   }
 
+  private expiry(days: unknown): number | null {
+    if (days === undefined || days === null || days === 0 || days === 'never' || days === '') return null;
+    const d = Number(days);
+    if (!(EXPIRY_DAYS as readonly number[]).includes(d)) throw inv(`expiry must be one of ${EXPIRY_DAYS.join(', ')} days, or never`);
+    return this.now() + d * 86_400_000;
+  }
+
+  /** ONE open link to several files (docs/library.md "Bundle links"). Each entry is an item id, or {id, rev} to pin a revision;
+   *  without `rev` the item's latest revision at this moment is pinned. */
+  shareBundle(entries: unknown, opts: { days?: unknown; by?: string } = {}): Bundle {
+    if (!Array.isArray(entries) || !entries.length) throw inv('pick at least one file');
+    if (entries.length > BUNDLE_MAX_FILES) throw inv(`a link can hold at most ${BUNDLE_MAX_FILES} files`);
+    const picked: Rev[] = [];
+    for (const e of entries) {
+      const id = typeof e === 'string' ? e : (e as { id?: unknown })?.id;
+      const rev = typeof e === 'object' && e ? (e as { rev?: unknown }).rev : undefined;
+      if (typeof id !== 'string' || !id) throw inv('each file needs an item id');
+      if (picked.some((r) => r.item_id === id)) throw inv('the same item is listed twice');
+      picked.push(this.pickRev(id, typeof rev === 'string' && rev ? rev : undefined));
+    }
+    const expires = this.expiry(opts.days);
+    const token = randomBytes(24).toString('base64url');
+    this.db.transaction(() => {
+      this.db.prepare('INSERT INTO bundles (token, created_at, expires_at, revoked_at, created_by) VALUES (?,?,?,NULL,?)')
+        .run(token, this.now(), expires, (opts.by ?? 'unknown').slice(0, 80));
+      picked.forEach((r, i) => this.db.prepare('INSERT INTO bundle_items (token, pos, item_id, rev_id) VALUES (?,?,?,?)').run(token, i, r.item_id, r.id));
+    })();
+    return this.bundleRow(token)!;
+  }
+
+  private bundleFiles(token: string): BundleFile[] {
+    const rows = this.db.prepare('SELECT bi.pos, bi.item_id, bi.rev_id, i.title FROM bundle_items bi JOIN items i ON i.id = bi.item_id WHERE bi.token = ? ORDER BY bi.pos').all(token) as
+      { pos: number; item_id: string; rev_id: string; title: string }[];
+    const out: BundleFile[] = [];
+    for (const r of rows) { const rev = this.getRev(r.rev_id); if (rev) out.push({ n: r.pos, item_id: r.item_id, title: r.title, rev }); }
+    return out;
+  }
+  private bundleRow(token: string): Bundle | null {
+    const b = this.db.prepare('SELECT * FROM bundles WHERE token = ?').get(token) as Omit<Bundle, 'files'> | undefined;
+    return b ? { ...b, files: this.bundleFiles(token) } : null;
+  }
+  /** Every bundle link, newest first, with the files still in the Library (a deleted file drops out of its bundle). */
+  bundles(): Bundle[] {
+    return (this.db.prepare('SELECT token FROM bundles ORDER BY created_at DESC, rowid DESC').all() as { token: string }[]).map((r) => this.bundleRow(r.token)!);
+  }
+
+  /** Revoke a bundle link now. Null when `token` is not a bundle (the caller then tries a single-item share). */
+  revokeBundle(token: string): Bundle | null {
+    if (!this.db.prepare('SELECT 1 FROM bundles WHERE token = ?').get(token)) return null;
+    this.db.prepare('UPDATE bundles SET revoked_at = ? WHERE token = ? AND revoked_at IS NULL').run(this.now(), token);
+    return this.bundleRow(token);
+  }
+
   revoke(token: string): Share {
     const s = this.db.prepare('SELECT * FROM shares WHERE token = ?').get(token) as Share | undefined;
     if (!s) throw new LibraryError(404, 'not_found', 'no such link');
@@ -568,5 +631,16 @@ export class Library {
     if (!rev || !it) return null;
     if (count) this.db.prepare('UPDATE shares SET views = views + 1, last_view_at = ? WHERE token = ?').run(this.now(), token);
     return { share: s, rev, title: it.title };
+  }
+
+  /** The public side of a bundle: a live bundle token -> its files. Same null for unknown, revoked, expired, or every file deleted. */
+  openBundle(token: string, count = false): Bundle | null {
+    if (!Library.TOKEN_RE.test(token)) return null;
+    const b = this.db.prepare('SELECT * FROM bundles WHERE token = ?').get(token) as Omit<Bundle, 'files'> | undefined;
+    if (!b || b.revoked_at !== null || (b.expires_at !== null && b.expires_at <= this.now())) return null;
+    const files = this.bundleFiles(token);
+    if (!files.length) return null;
+    if (count) this.db.prepare('UPDATE bundles SET views = views + 1, last_view_at = ? WHERE token = ?').run(this.now(), token);
+    return { ...b, files };
   }
 }

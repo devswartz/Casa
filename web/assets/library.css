@@ -242,3 +242,40 @@ body.libshare .libview>.libposter{opacity:1}
 .libup-banner{margin:10px 0 0;padding:9px 12px;border-radius:12px;font-size:14.5px;overflow-wrap:anywhere}
 .libup-banner.ok{background:rgba(110,220,140,.12);color:#8ee6a0}.libup-banner.bad{background:rgba(255,120,110,.12);color:#ff8a80}
 .libup-banner a{color:inherit;font-weight:650}
+
+/* ---- select mode (Library lists): a checkbox in each card's corner, a bar at the foot, a share dialog */
+.libselbtn{margin-right:4px;padding:7px 14px;border-radius:999px;font:inherit;font-size:14.5px;font-weight:620;color:var(--ink-2);background:rgba(255,255,255,.07);border:0;box-shadow:inset 0 0 0 .75px rgba(255,255,255,.12)}
+.libselbtn.on{background:hsl(196 90% 64%);color:#071017;box-shadow:none}
+.libselbtn[hidden]{display:none}
+.libitemcard{-webkit-user-select:none;user-select:none}
+.libchk{position:absolute;z-index:2;top:8px;left:8px;width:26px;height:26px;border-radius:50%;display:none;background:rgba(9,12,18,.55);box-shadow:inset 0 0 0 2px rgba(255,255,255,.85);-webkit-backdrop-filter:blur(4px);backdrop-filter:blur(4px)}
+.libselecting .libchk{display:block}
+.libitemcard.sel .libchk{background:hsl(196 90% 64%);box-shadow:inset 0 0 0 2px hsl(196 90% 64%)}
+.libitemcard.sel .libchk::after{content:"";position:absolute;left:8px;top:4px;width:6px;height:12px;border:solid #071017;border-width:0 3px 3px 0;transform:rotate(45deg)}
+.libitemcard.sel{box-shadow:inset 0 0 0 2.5px hsl(196 90% 64%),0 12px 28px -20px #000}
+.libselecting{padding-bottom:84px}
+.libselbar{position:fixed;z-index:40;left:0;right:0;bottom:0;display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:10px 14px calc(10px + env(safe-area-inset-bottom));background:rgba(13,17,24,.94);-webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px);border-top:1px solid rgba(255,255,255,.1)}
+.libselbar[hidden]{display:none}
+.libselcount{flex:1 1 100%;font-weight:640;font-size:15px}
+.libselbar .libbtn{flex:1 1 0;min-height:42px;padding:8px 10px;font-size:14.5px}
+.libselbar .libbtn:disabled{opacity:.45}
+@media (min-width:640px){.libselbar{padding-left:max(14px,calc((100vw - 1180px)/2));padding-right:max(14px,calc((100vw - 1180px)/2))}.libselcount{flex:1 1 auto}.libselbar .libbtn{flex:0 0 auto}}
+.libdlg{position:fixed;z-index:50;inset:0;display:flex;align-items:flex-end;justify-content:center;background:rgba(0,0,0,.55)}
+.libdlg[hidden]{display:none}
+.libdlgbox{width:100%;max-width:480px;box-sizing:border-box;padding:18px 16px calc(18px + env(safe-area-inset-bottom));border-radius:18px 18px 0 0;background:#141a24;box-shadow:inset 0 0 0 .75px rgba(255,255,255,.12);color:var(--ink-2);font-size:14.5px}
+.libdlgbox h3{margin:0 0 8px;color:var(--ink)}
+.libdlgbox p{margin:0 0 12px}
+.libdlgbox select{flex:1;font:inherit;font-size:15px;color:var(--ink);background:rgba(255,255,255,.07);border:0;box-shadow:inset 0 0 0 .75px rgba(255,255,255,.12);border-radius:12px;padding:9px 12px;min-height:46px}
+@media (min-width:640px){.libdlg{align-items:center}.libdlgbox{border-radius:18px}}
+
+/* ---- the open page for a bundle link: a plain list of files */
+body.libshare .libbundle header{order:0;margin:0 2px 16px}
+.libblist{order:1;list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:10px}
+.libbrow{display:flex;align-items:center;gap:12px;padding:10px;border-radius:var(--rc);background:var(--card);box-shadow:var(--cardline)}
+.libbrow .libth{flex:0 0 64px;width:64px;aspect-ratio:1;border-radius:10px}
+.libbname{flex:1 1 auto;min-width:0}
+.libbname b{display:block;font-size:15px;font-weight:640;overflow-wrap:anywhere;line-height:1.3}
+.libbname s{display:block;margin-top:2px;text-decoration:none;font-size:12.5px;color:var(--mute)}
+.libbacts{flex:0 0 auto;display:flex;gap:8px}
+.libbacts .libbtn{min-height:38px;padding:7px 14px;font-size:14px}
+@media (max-width:520px){.libbrow{flex-wrap:wrap}.libbacts{flex:1 1 100%}.libbacts .libbtn{flex:1 1 0}}
