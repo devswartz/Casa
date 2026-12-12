@@ -131,3 +131,42 @@ service when its unlock did not take effect:
 
 `rest_command` calls are not retried by HA; casa's dedupe makes it safe to call
 twice for the same event.
+
+### Camera alerts (Frigate person at front/back door)
+
+Live since 2026-12-11. The `Frigate: person at Front Door` / `Back Door`
+automations (ids `frigate_person_front_door`, `frigate_person_back_door`) keep
+the HA Companion `notify.mobile_app_devons_iphone` action and add a second,
+`continue_on_error` action right after it, so a Casa failure never blocks the
+Companion push. It calls a second rest_command, `casa_notify_camera`, which uses
+the same URL and the same `casa_notify_token_header` secret as `casa_notify`, but
+also sends `url` (default `/cameras`) and `cooldown_s` (default 180):
+
+```yaml
+rest_command:
+  casa_notify_camera:
+    url: "https://home.devswartz.com/api/v1/notify/ha"
+    method: POST
+    headers:
+      Authorization: !secret casa_notify_token_header
+    content_type: "application/json"
+    timeout: 15
+    payload: >-
+      {{ {"title": title, "body": body | default(""), "key": key,
+          "url": url | default("/cameras"), "cooldown_s": cooldown_s | default(180),
+          "urgent": false, "source": "home-assistant-camera"} | tojson }}
+```
+
+```yaml
+    - action: rest_command.casa_notify_camera
+      continue_on_error: true
+      data:
+        title: "Person at Front Door"
+        body: "{{ who }} detected"
+        key: "frigate-front_door"     # frigate-back_door for the back door
+        url: "/cameras"
+        cooldown_s: 180
+```
+
+The automation's own 3-minute `delay` plus Casa's 180 s per-key dedupe means one
+push per camera per 3 minutes. A tap opens the Cameras page.
