@@ -20,7 +20,7 @@ const P = '/api/v1/tv';
 const STATUS: Record<TvControlCode, number> = {
   not_configured: 503, not_found: 404, bad_request: 400, rate_limited: 429, busy: 409,
   launcher_unreachable: 502, launcher_refused: 502, launcher_busy: 409, launcher_unavailable: 503, launcher_rate_limited: 429, launcher_rejected: 502, endpoint_missing: 501, launcher_error: 502,
-  ha_unreachable: 502, ha_error: 502,
+  ha_unreachable: 502, ha_error: 502, box_not_waking: 504,
 };
 
 export function registerTvRoutes(app: FastifyInstance, deps: TvRoutesDeps): void {
@@ -80,14 +80,6 @@ export function registerTvRoutes(app: FastifyInstance, deps: TvRoutesDeps): void
     });
   });
 
-  app.post<{ Body: { hdmi?: number } }>(`${P}/input`, async (req, reply) => {
-    const p = tvGate(req, reply);
-    if (!p) return;
-    const hdmi = Number(req.body?.hdmi);
-    if (!Number.isInteger(hdmi) || hdmi < 1 || hdmi > 3) return reply.code(400).send({ error: 'bad_request', service: 'tv', reason: 'hdmi is 1, 2 or 3' });
-    return act(req, reply, p, 'input', `input hdmi ${hdmi}`, {}, async () => reply.code(202).send(tv.startJob(p.user, 'input', hdmi).job));
-  });
-
   app.get<{ Params: { id: string } }>(`${P}/power/:id`, async (req, reply) => {
     const p = tvGate(req, reply);
     if (!p) return;
@@ -96,23 +88,23 @@ export function registerTvRoutes(app: FastifyInstance, deps: TvRoutesDeps): void
     return j;
   });
 
-  app.post<{ Body: { tile?: unknown; game?: unknown } }>(`${P}/launch`, async (req, reply) => {
+  // A tile tap: opens the app at once when the TV and box are on, else starts (or joins)
+  // the one power-on job that ends by opening it. 200 {ok} = opened, 202 = a job to follow.
+  app.post<{ Body: { tile?: unknown; game?: unknown; label?: unknown } }>(`${P}/launch`, async (req, reply) => {
     const p = tvGate(req, reply);
     if (!p) return;
     const b = req.body ?? {};
-    return act(req, reply, p, 'launch', `launch ${String(b.tile ?? b.game ?? '').slice(0, 64)}`, {}, async () => ({ ok: true, ...(await tv.launch(b)) }));
+    return act(req, reply, p, 'launch', `launch ${String(b.tile ?? b.game ?? '').slice(0, 64)}`, {}, async () => {
+      const r = await tv.open(p.user, b, b.label);
+      if ('job' in r) return reply.code(202).send(r.job);
+      return { ok: true, ...r.result };
+    });
   });
 
   app.post(`${P}/home`, async (req, reply) => {
     const p = tvGate(req, reply);
     if (!p) return;
     return act(req, reply, p, 'home', 'home', {}, async () => ({ ok: true, ...(await tv.home()) }));
-  });
-
-  app.post(`${P}/camera`, async (req, reply) => {
-    const p = tvGate(req, reply);
-    if (!p) return;
-    return act(req, reply, p, 'camera', 'camera', {}, async () => ({ ok: true, ...(await tv.camera()) }));
   });
 
   app.post<{ Body: { key?: unknown; repeat?: unknown } }>(`${P}/nav`, async (req, reply) => {

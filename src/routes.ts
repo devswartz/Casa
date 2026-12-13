@@ -1,5 +1,5 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
-import { env, loadFeatured, loadHouse } from './config.js';
+import { env, loadFeatured, loadHouse, loadTv } from './config.js';
 import type { Policy } from './policy.js';
 import { canRead, canSurface, canWrite, domainOf, filterStates } from './policy.js';
 import { hasFreshStepUp, type Principal } from './auth.js';
@@ -471,7 +471,7 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
   if (tv) app.addHook('onClose', async () => tv.close());
   registerMoviesRoutes(app, { media: mb.media, audit, gate, signingSecret: mb.secret, tv });
   // The TV remote (More -> TV); the demo gets an unconfigured one, which says so.
-  registerTvRoutes(app, { tv: deps.tvControl ?? new TvControl(tvControlConfigFromEnv(mb.demo ? {} : process.env)), audit, gate });
+  registerTvRoutes(app, { tv: deps.tvControl ?? new TvControl(tvControlConfigFromEnv(mb.demo ? {} : process.env, mb.demo ? {} : loadTv())), audit, gate });
   registerBooksRoutes(app, { books: mb.books, audit, gate, signingSecret: mb.secret });
   if (mb.media instanceof DemoMedia) {
     registerMediaDemoRoutes(app, mb.media, mb.secret);

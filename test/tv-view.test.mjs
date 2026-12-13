@@ -7,52 +7,86 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { tvHtml, jobHtml, stepsHtml, reasonOf, gameIcon, repeatFor, createTv, HOLD_DELAY_MS, HOLD_GAP_MS, MIN_GAP_MS, PRESS_BUDGET, BACKOFF_MS } from '../web/assets/tv-view.js';
+import { tvHtml, jobHtml, stepsHtml, reasonOf, gameIcon, repeatFor, createTv, appRunning, HOLD_DELAY_MS, HOLD_GAP_MS, MIN_GAP_MS, PRESS_BUDGET, BACKOFF_MS } from '../web/assets/tv-view.js';
 
 const status = (over = {}) => ({
   name: 'Living Room TV', configured: { launcher: true, power: true, input: true, volume: false, nav: true, text: true },
-  launcher: { ok: true, error: null, status: {} }, now: 'Home screen',
+  launcher: { ok: true, error: null, status: {} }, now: 'Home screen', power_state: 'on', tv: 'on', box: { awake: true, sleeping: null }, activity: { kind: 'launcher', id: null, ready: true },
   games: [{ id: 'slice', title: 'Slice' }, { id: 'beat-blade', title: 'Beat <Blade>' }], games_error: null, power: null, ...over,
 });
 
-test('remote first: power, remote with volume, now, apps and games, text', () => {
-  const h = tvHtml({ status: status({ configured: { launcher: true, power: true, input: true, volume: true, nav: true, text: true } }) });
+const VOL = { launcher: true, power: true, input: true, volume: true, nav: true, text: true };
+const JOB_STEPS = [{ key: 'tv_on', label: 'Turning the TV on' }, { key: 'tv_input', label: 'Switching the TV to the box' }, { key: 'box_wake', label: 'Waking the TV box' }, { key: 'open', label: 'Opening Slice' }];
+
+test('order: ONE power button, the apps and games, then the remote with volume', () => {
+  const h = tvHtml({ status: status({ configured: VOL }) });
   const at = (re) => h.search(re);
-  const order = [/data-sec="power"/, /data-sec="remote"/, /data-key="up"/, /data-vol="up"/, /class="tv-now"/, /data-sec="apps"/, /data-tile="jellyfin"/, /data-sec="text"/].map(at);
+  const order = [/data-sec="power"/, /data-power="off"/, /data-sec="apps"/, /data-tile="jellyfin"/, /data-sec="remote"/, /data-key="up"/, /data-vol="up"/].map(at);
   assert.ok(order.every((n) => n >= 0), String(order));
   assert.deepEqual(order, [...order].sort((a, b) => a - b), 'sections out of order: ' + order);
-  assert.ok(at(/data-key="down"/) < at(/data-sec="apps"/));
-  assert.ok(at(/data-key="play_pause"/) < at(/data-sec="apps"/));
+  assert.equal((h.match(/data-power=/g) || []).length, 1, 'one power button');
 });
 
-test('page: power, tiles for Jellyfin and each game, Home, the d-pad; titles are escaped', () => {
+test('page: nothing technical or redundant: no On/Off pair, HDMI, Menu, Play/pause, Home tile, camera', () => {
+  for (const st of [status(), status({ power_state: 'off' })]) {
+    const h = tvHtml({ status: st });
+    assert.doesNotMatch(h, /HDMI|data-input|data-key="menu"|data-key="play_pause"|data-home|Home screen<\/span>|camera/i);
+  }
+  assert.equal(tvHtml({ status: status() }).match(/data-power="(on|off)"/g).length, 1);
+});
+
+test('power button shows the combined state: On (tap to turn off), Off (tap to turn on), Turning on…', () => {
+  const on = tvHtml({ status: status() });
+  assert.match(on, /data-power="off"[^>]*>[^]*<b>On<\/b>/);
+  const off = tvHtml({ status: status({ power_state: 'off' }) });
+  assert.match(off, /data-power="on"[^>]*>[^]*<b>Off<\/b>/);
+  const busy = tvHtml({ status: status({ power_state: 'off' }), job: { id: 'j', kind: 'launch', state: 'running', step: 'box_wake', steps: JOB_STEPS, notes: [], message: 'Waking the TV box…' } });
+  assert.match(busy, /<b>Turning on…<\/b>/);
+  assert.match(busy, /data-power="on"[^>]*disabled/);
+  assert.match(busy, /<li class="done"><i><\/i>Turning the TV on/);
+  assert.match(busy, /<li class="now"><i><\/i>Waking the TV box/);
+  assert.match(busy, /<li class="next"><i><\/i>Opening Slice/);
+  assert.match(busy, /Waking the TV box…/);
+  assert.match(tvHtml({ status: status(), job: { id: 'j', kind: 'off', state: 'running', step: 'tv_off', steps: [{ key: 'tv_off', label: 'Turning the TV off' }], notes: [], message: 'Turning the TV off…' } }), /<b>Turning off…<\/b>/);
+});
+
+test('the remote is hidden (not greyed) unless the TV and box are on; the apps stay so a tap can turn it on', () => {
+  const off = tvHtml({ status: status({ power_state: 'off' }) });
+  assert.doesNotMatch(off, /data-key=|data-sec="remote"|data-vol=|data-kb/);
+  assert.match(off, /data-tile="jellyfin"/);
+  assert.match(off, /data-game="slice"/);
+  const running = tvHtml({ status: status(), job: { id: 'j', kind: 'on', state: 'running', step: 'tv_on', steps: JOB_STEPS, notes: [], message: 'x' } });
+  assert.doesNotMatch(running, /data-key=/);
+  const on = tvHtml({ status: status() });
+  for (const re of [/data-key="up"/, /data-key="down"/, /data-key="left"/, /data-key="right"/, /data-key="ok"/, /data-key="back"/, /data-key="home"/]) assert.match(on, re);
+  assert.equal((on.match(/data-hold/g) || []).length, 4, 'only the arrows repeat when held');
+  assert.doesNotMatch(on, /disabled/);
+});
+
+test('page: tiles for Jellyfin and each game, titles escaped', () => {
   const h = tvHtml({ status: status() });
-  for (const re of [/data-power="on"/, /data-power="off"/, /data-input="2"/, /data-tile="jellyfin"/, /data-game="slice"/, /data-game="beat-blade"/, /data-home/, /data-key="up"/, /data-key="ok"/, /data-key="back"/, /Home screen/]) assert.match(h, re);
+  for (const re of [/data-tile="jellyfin"/, /data-game="slice"/, /data-game="beat-blade"/]) assert.match(h, re);
   assert.match(h, /Beat &lt;Blade&gt;/);
-  assert.match(h, /data-hold/);
-  assert.equal((h.match(/data-hold/g) || []).length, 4, 'only the arrows repeat when held');
 });
 
-test('page: volume says "not set up" without an entity, and shows buttons with one', () => {
-  assert.match(tvHtml({ status: status() }), /Volume isn't set up on this casa/);
-  const v = tvHtml({ status: status({ configured: { launcher: true, power: true, input: true, volume: true, nav: true, text: true } }) });
-  assert.match(v, /data-vol="up"/);
-  assert.doesNotMatch(v, /Volume isn't set up/);
+test('page: volume buttons only with an entity; nothing says "not set up" for it', () => {
+  assert.doesNotMatch(tvHtml({ status: status() }), /data-vol=|Volume isn't set up/);
+  assert.match(tvHtml({ status: status({ configured: VOL }) }), /data-vol="up"/);
 });
 
-test('page: an unreachable TV box shows its reason and no dead remote; power stays', () => {
-  const h = tvHtml({ status: status({ launcher: { ok: false, error: 'TV box not reachable: ETIMEDOUT. Is it switched on?', status: null }, games: [] }) });
-  assert.match(h, /role="alert"[^>]*>TV box not reachable: ETIMEDOUT/);
+test('page: the box not answering while the TV is on says so with a Try again; the tiles stay (a tap wakes it)', () => {
+  const h = tvHtml({ status: status({ launcher: { ok: false, error: 'TV box not reachable: ETIMEDOUT.', status: null }, box: { awake: false, sleeping: null } }) });
+  assert.match(h, /role="alert">The TV box isn't answering[^]*data-retry/);
   assert.doesNotMatch(h, /data-key=/);
-  assert.doesNotMatch(h, /data-tile=/);
-  assert.match(h, /data-power="on"/);
+  assert.match(h, /data-tile="jellyfin"/);
+  assert.doesNotMatch(tvHtml({ status: status({ power_state: 'off', launcher: { ok: false, error: 'x', status: null } }) }), /role="alert"/, 'a box that sleeps while the TV is off is normal');
 });
 
-test('page: power not configured is said, buttons absent; a running job disables them', () => {
+test('page: power not configured is said; the box alone still works', () => {
   const h = tvHtml({ status: status({ configured: { launcher: true, power: false, input: false, volume: false } }) });
-  assert.match(h, /Power isn't set up on this casa/);
-  const running = tvHtml({ status: status(), job: { id: 'j', kind: 'on', state: 'running', step: 'waiting', message: 'TV is starting up…' } });
-  assert.match(running, /data-power="on"[^>]*disabled/);
+  assert.match(h, /TV power isn't set up on this casa/);
+  assert.match(h, /data-power="off"[^>]*disabled/);
+  assert.match(tvHtml({ status: status({ configured: { launcher: false, power: false } }) }), /The TV isn't set up on this casa/);
 });
 
 test('page: casa itself unreachable says so with a retry; loading is not an error', () => {
@@ -60,17 +94,17 @@ test('page: casa itself unreachable says so with a retry; loading is not an erro
   assert.match(tvHtml({ status: null }), /loading/);
 });
 
-test('job: steps are marked done/now/next, a failure shows its reason, a finish says signal not confirmed', () => {
-  const run = stepsHtml({ kind: 'on', state: 'running', step: 'waiting' });
-  assert.match(run, /<li class="done"><i><\/i>Turning on/);
-  assert.match(run, /<li class="now"><i><\/i>Warming up/);
-  assert.match(run, /<li class="next"><i><\/i>Selecting HDMI 2/);
-  const bad = jobHtml({ kind: 'on', state: 'failed', step: 'selecting_input', message: "Couldn't switch the TV to HDMI 2: Home Assistant answered HTTP 500." });
+test('job: a failure names the step that failed, says why, and offers Try again; a finished job shows nothing', () => {
+  const bad = jobHtml({ kind: 'launch', state: 'failed', step: 'failed', error: { step: 'box_wake', code: 'box_not_waking', reason: "The TV box didn't wake" }, steps: JOB_STEPS, message: "The TV box didn't wake (no answer in 90 s)." });
   assert.match(bad, /role="alert"/);
-  assert.match(bad, /class="bad"/);
-  assert.match(bad, /Home Assistant answered HTTP 500/);
-  assert.match(jobHtml({ kind: 'on', state: 'done', step: 'done', message: 'Sent: on, HDMI 2. Signal not confirmed: check the picture on the TV.' }), /Signal not confirmed/);
+  assert.match(bad, /<li class="done"><i><\/i>Turning the TV on/);
+  assert.match(bad, /<li class="bad"><i><\/i>Waking the TV box/);
+  assert.match(bad, /<li class="next"><i><\/i>Opening Slice/);
+  assert.match(bad, /The TV box didn't wake/);
+  assert.match(bad, /data-retry-job[^>]*>Try again/);
+  assert.equal(jobHtml({ kind: 'on', state: 'done', step: 'done', steps: JOB_STEPS, message: 'The TV and the TV box are on.' }), '');
   assert.equal(jobHtml(null), '');
+  assert.match(jobHtml({ kind: 'off', state: 'running', step: 'tv_off', steps: [{ key: 'tv_off', label: 'Turning the TV off' }], notes: ["The TV box can't be put to sleep yet, so it was left on."], message: 'Turning the TV off…' }), /left on/);
 });
 
 test('reasonOf: the server reason, else the status', () => {
@@ -80,7 +114,7 @@ test('reasonOf: the server reason, else the status', () => {
 
 // ------------------------------------------------------------ interaction ---
 
-function rig({ navDelay = 0, fail = null, failFirst = 0, st = null, textFail = null } = {}) {
+function rig({ navDelay = 0, fail = null, failFirst = 0, st = null, textFail = null, routes = {} } = {}) {
   let now = 1000;
   const q = [];
   const timers = {
@@ -93,6 +127,7 @@ function rig({ navDelay = 0, fail = null, failFirst = 0, st = null, textFail = n
   const times = [];
   const api = async (path, opts = {}) => {
     reqs.push({ path, body: opts.body ? JSON.parse(opts.body) : null, at: now });
+    if (routes[path]) { const r = routes[path](opts, reqs.length); if (r) return r; }
     if (path.endsWith('/text') && textFail) return { ok: false, status: textFail.status, json: async () => textFail.body };
     if (path.endsWith('/nav')) {
       navN++;
@@ -239,16 +274,19 @@ test('game tiles: an icon over a letter tile; no icon, or one that failed, is ju
   assert.match(h, /data-game="beat-blade"[^>]*><span class="tv-ic"[^>]*><b>B<\/b><\/span>/);
 });
 
-test('text box: disabled at the home screen with the reason; enabled in an app or on an older box', () => {
-  const home = tvHtml({ status: status({ activity: { kind: 'launcher', id: null, ready: true } }) });
-  assert.match(home, /<input name="t"[^>]*disabled/);
-  assert.match(home, /<button type="submit" disabled>/);
-  assert.match(home, /Open an app and focus a text field first/);
+test('keyboard: a button only while an app is running (or unknown); the box opens on demand; never at the home screen or while off', () => {
+  const home = tvHtml({ status: status(), kb: true });
+  assert.doesNotMatch(home, /data-kb|name="t"/);
+  assert.equal(appRunning(status({ activity: { kind: 'launcher' } })), false);
   for (const activity of [{ kind: 'app', id: 'jellyfin', ready: true }, { kind: 'game', id: 'slice', ready: true }, undefined, { kind: null, id: null, ready: null }]) {
-    const h = tvHtml({ status: status({ activity }) });
-    assert.doesNotMatch(h, /<input name="t"[^>]*disabled/, JSON.stringify(activity));
-    assert.doesNotMatch(h, /focus a text field first/);
+    const shut = tvHtml({ status: status({ activity }) });
+    assert.match(shut, /data-kb[^>]*aria-expanded="false"[^>]*>Keyboard/, JSON.stringify(activity));
+    assert.doesNotMatch(shut, /name="t"/, 'closed until asked');
+    const open = tvHtml({ status: status({ activity }), kb: true });
+    assert.match(open, /<input name="t"/);
+    assert.doesNotMatch(open, /disabled|focus a text field first/);
   }
+  assert.doesNotMatch(tvHtml({ status: status({ power_state: 'off', activity: { kind: 'app', id: 'x' } }), kb: true }), /data-kb|name="t"/);
 });
 
 test('typing at home (409) and no typing (503) show the plain sentence; success says typed', async () => {
@@ -273,4 +311,80 @@ test('wiring: More lists TV for the media surface; #tv is a lazy view under More
   assert.match(app, /UNDER_MORE = new Set\(\[[^\]]*'tv'/);
   assert.match(app, /import\('\.\/tv-view\.js\?v=\d+'\)/);
   assert.match(readFileSync(new URL('../web/index.html', import.meta.url), 'utf8'), /id="view-tv"[^]*|tv\.css/);
+});
+
+// ------------------------------------------------------ taps and the job ---
+
+const tap = (r, dataset, label = '') => r.host.onclick({ detail: 1, target: { closest: () => ({ dataset, querySelector: () => ({ textContent: label }), textContent: label }) } });
+const job = (over = {}) => ({ id: 'pw1', kind: 'launch', by: 'devon', state: 'running', step: 'tv_on', steps: JOB_STEPS, message: 'Turning the TV on…', notes: [], target: { game: 'slice' }, error: null, signal_confirmed: false, ...over });
+const sent = (r, p) => r.reqs.filter((x) => x.path === p);
+
+test('tap a game while off: the launch answers with a job, the page shows its steps and follows it to the end', async () => {
+  let polls = 0;
+  const r = rig({ st: status({ power_state: 'off' }), routes: {
+    '/api/v1/tv/launch': () => ({ ok: true, status: 202, json: async () => job() }),
+    '/api/v1/tv/power/pw1': () => ({ ok: true, status: 200, json: async () => (++polls < 3 ? job({ step: 'box_wake', message: 'Waking the TV box…' }) : job({ state: 'done', step: 'done', message: 'Slice is open.' })) }),
+  } });
+  r.tv.show(); await r.advance(0);
+  tap(r, { game: 'slice' }, 'Slice'); await r.advance(0);
+  assert.deepEqual(sent(r, '/api/v1/tv/launch').map((x) => x.body), [{ game: 'slice', label: 'Slice' }]);
+  assert.match(r.host.innerHTML, /<b>Turning on…<\/b>/);
+  assert.match(r.host.innerHTML, /Turning the TV on/);
+  await r.advance(1600);
+  assert.match(r.host.innerHTML, /<li class="now"><i><\/i>Waking the TV box/);
+  await r.advance(5000);
+  assert.ok(polls >= 3);
+  assert.doesNotMatch(r.host.innerHTML, /tv-job/, 'a finished job shows nothing');
+});
+
+test('tap a game while on: the launch answers at once, no job is drawn', async () => {
+  const r = rig();
+  r.tv.show(); await r.advance(0);
+  tap(r, { tile: 'jellyfin' }, 'Jellyfin'); await r.advance(0);
+  assert.deepEqual(sent(r, '/api/v1/tv/launch').map((x) => x.body), [{ tile: 'jellyfin', label: 'Jellyfin' }]);
+  assert.doesNotMatch(r.host.innerHTML, /tv-job|role="alert"/);
+});
+
+test('the one power button sends on or off, nothing else', async () => {
+  const r = rig({ st: status({ power_state: 'off' }) });
+  r.tv.show(); await r.advance(0);
+  tap(r, { power: 'on' }); await r.advance(0);
+  assert.deepEqual(sent(r, '/api/v1/tv/power').map((x) => x.body), [{ action: 'on' }]);
+});
+
+test('a failed job says the step and why, and Try again sends the same tap again', async () => {
+  let n = 0;
+  const r = rig({ st: status({ power_state: 'off' }), routes: {
+    '/api/v1/tv/launch': () => ({ ok: true, status: 202, json: async () => (++n === 1
+      ? job({ state: 'failed', step: 'failed', message: "The TV box didn't wake (no answer in 90 s).", error: { step: 'box_wake', code: 'box_not_waking', reason: "The TV box didn't wake" } })
+      : job({ id: 'pw2' })) }),
+  } });
+  r.tv.show(); await r.advance(0);
+  tap(r, { game: 'slice' }, 'Slice'); await r.advance(0);
+  assert.match(r.host.innerHTML, /role="alert"[^]*The TV box didn't wake[^]*<li class="bad"><i><\/i>Waking the TV box[^]*data-retry-job/);
+  tap(r, { retryJob: '' }); await r.advance(0);
+  assert.equal(sent(r, '/api/v1/tv/launch').length, 2, 'the same request again');
+  assert.deepEqual(sent(r, '/api/v1/tv/launch')[1].body, { game: 'slice', label: 'Slice' });
+  assert.match(r.host.innerHTML, /Turning on…/);
+});
+
+test('a refused tap (casa says why) is shown in plain words with Try again, never silent', async () => {
+  let n = 0;
+  const r = rig({ routes: { '/api/v1/tv/launch': () => (++n === 1 ? { ok: false, status: 409, json: async () => ({ reason: 'The TV is still switching off; wait for it to finish.' }) } : null) } });
+  r.tv.show(); await r.advance(0);
+  tap(r, { game: 'slice' }, 'Slice'); await r.advance(0);
+  assert.match(r.host.innerHTML, /role="alert">The TV is still switching off; wait for it to finish\. <button[^>]*data-retry-note/);
+  tap(r, { retryNote: '' }); await r.advance(0);
+  assert.equal(sent(r, '/api/v1/tv/launch').length, 2);
+  assert.doesNotMatch(r.host.innerHTML, /data-retry-note/);
+});
+
+test('Keyboard opens and closes the typing box', async () => {
+  const r = rig({ st: status({ activity: { kind: 'app', id: 'jellyfin', ready: true } }) });
+  r.tv.show(); await r.advance(0);
+  assert.doesNotMatch(r.host.innerHTML, /name="t"/);
+  tap(r, { kb: '' }); await r.advance(0);
+  assert.match(r.host.innerHTML, /name="t"/);
+  tap(r, { kb: '' }); await r.advance(0);
+  assert.doesNotMatch(r.host.innerHTML, /name="t"/);
 });

@@ -17,9 +17,9 @@
  * failed / blocked / lost report, anything in Needs-you) and a "waiting on
  * manager" agent whose manager cannot answer. Those stay on the row.
  */
-import { esc } from './parts.js?v=77';
-import { stateOf, toneOf, workerLine, STATE } from './team-view.js?v=77';
-import { agoShort } from './needs-view.js?v=77';
+import { esc } from './parts.js?v=78';
+import { stateOf, toneOf, workerLine, STATE } from './team-view.js?v=78';
+import { agoShort } from './needs-view.js?v=78';
 
 export const KEY = 'casa.claude.hideAgents';
 export const DEFAULTS = { on: true, scope: 'all', projects: [] };

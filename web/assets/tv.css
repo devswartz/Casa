@@ -5,16 +5,21 @@
 #view-tv button:disabled{opacity:.4;cursor:default}
 #view-tv .tv-row{display:flex;gap:8px}
 #view-tv .tv-row>*{flex:1;min-width:0}
-#view-tv .tv-big,#view-tv .tv-key,#view-tv .tv-tile{min-height:52px;border:0;border-radius:14px;background:rgba(17,22,31,.82);
+#view-tv .tv-power-btn,#view-tv .tv-key,#view-tv .tv-tile{min-height:52px;border:0;border-radius:14px;background:rgba(17,22,31,.82);
   box-shadow:inset 0 0 0 .75px rgba(255,255,255,.1);font-size:15px;font-weight:620;display:flex;align-items:center;justify-content:center;gap:7px;padding:8px}
-#view-tv .tv-big{flex-direction:column;gap:3px;min-height:64px}
-#view-tv .tv-big svg{width:24px;height:24px;color:hsl(var(--lab) 66%)}
-#view-tv .tv-big.off svg{color:var(--warn)}
-#view-tv .tv-big:active:not(:disabled),#view-tv .tv-key:active,#view-tv .tv-tile:active{background:rgba(70,110,150,.55);transform:scale(.98)}
+#view-tv .tv-power-btn{width:100%;flex-direction:column;gap:2px;min-height:112px;margin-top:6px}
+#view-tv .tv-power-btn svg{width:36px;height:36px;color:var(--mute)}
+#view-tv .tv-power-btn b{font-size:24px}
+#view-tv .tv-power-btn small{font-size:13px;font-weight:500;color:var(--mute)}
+#view-tv .tv-power-btn.on svg{color:var(--ok)}
+#view-tv .tv-power-btn.on{background:hsl(var(--lab) 50% / .28)}
+#view-tv .tv-power-btn.busy svg{color:hsl(var(--lab) 66%);animation:tvspin 1.4s linear infinite}
+#view-tv .tv-power-btn:active:not(:disabled),#view-tv .tv-key:active,#view-tv .tv-tile:active{background:rgba(70,110,150,.55);transform:scale(.98)}
+#view-tv .tv-job button,#view-tv .tv-note button,#view-tv .tv-err button{min-height:44px;padding:0 16px;border-radius:11px;border:0;background:rgba(255,255,255,.12);margin-top:8px}
+#view-tv .tv-remote{margin-top:6px}
 #view-tv .tv-tiles{display:grid;grid-template-columns:repeat(2,1fr);gap:8px}
 #view-tv .tv-tile{min-height:64px;font-size:16px;text-align:center}
 #view-tv .tv-tile svg{width:22px;height:22px;color:hsl(var(--lab) 66%)}
-#view-tv .tv-tile.home{background:rgba(255,255,255,.06)}
 #view-tv .tv-pad{display:grid;grid-template-columns:repeat(3,1fr);grid-template-rows:repeat(3,64px);gap:8px;margin:0}
 #view-tv .tv-pad .tv-key{min-height:0;border-radius:18px}
 #view-tv .tv-pad .up{grid-area:1/2}
@@ -53,7 +58,6 @@
 #view-tv .dhd .back svg{transform:rotate(180deg)}
 #view-tv .dhd .back{min-height:44px;min-width:60px;margin-top:-6px}
 #view-tv .tv-power{margin-top:4px}
-#view-tv .tv-power .tv-big{min-height:56px;flex-direction:row}
 #view-tv .tv-remote h3{margin-top:12px}
 #view-tv .tv-rc{display:flex;gap:10px;margin-bottom:8px}
 #view-tv .tv-rc .tv-pad{flex:1 1 0;min-width:0}

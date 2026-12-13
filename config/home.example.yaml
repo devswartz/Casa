@@ -82,3 +82,10 @@ featured:
   - light.porch
   - light.porch_lamp
   - switch.patio_outlet
+
+# The living-room TV box (More -> TV). All optional; the deployment's own
+# config/home.yaml carries the real values. Supplying them is a config change only.
+tv:
+  # box_mac: "aa:bb:cc:dd:ee:ff"     # turns on Wake-on-LAN when "On" finds the box asleep
+  # box_broadcast: "192.168.12.255"  # the LAN's broadcast address (default 255.255.255.255)
+  # box_sleep: true                  # "Off" also puts the box to sleep (default false)

@@ -471,6 +471,21 @@ export function loadFeatured(path = env.homePath): string[] {
   }
 }
 
+/**
+ * The `tv:` block of config/home.yaml: how the TV box is woken and put to
+ * sleep. Keys: box_mac ("aa:bb:cc:dd:ee:ff": enables Wake-on-LAN), box_broadcast
+ * (the LAN broadcast address, default 255.255.255.255), box_sleep (true: "Off"
+ * also puts the box to sleep). A missing file or block is "none of it", not an error.
+ */
+export function loadTv(path = env.homePath): { box_mac?: unknown; box_broadcast?: unknown; box_sleep?: unknown } {
+  try {
+    const doc = YAML.parse(readFileSync(path, 'utf8')) as { tv?: Record<string, unknown> } | null;
+    return doc?.tv && typeof doc.tv === 'object' ? doc.tv : {};
+  } catch {
+    return {};
+  }
+}
+
 /** Which entities the Lab panels read. House-specific, so not in the repo. */
 export interface LabMap {
   drives: string[];

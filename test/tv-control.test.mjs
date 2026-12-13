@@ -2,8 +2,10 @@
  * TV control (src/tv-control.ts + /api/v1/tv routes) against a FAKE launcher
  * and a FAKE Home Assistant, in one fake fetch. Nothing reaches a real TV.
  *
- * Pinned down: the power job's states in order (HA on -> wait -> HDMI 2 -> done,
- * "signal not confirmed"), repeated taps joining one job, every failure ending
+ * Pinned down: ONE power action for the TV and the box (on = TV on -> input ->
+ * wake the box -> wait for the launcher; off = box sleep (if enabled) -> TV off),
+ * a tile tap that powers on first then opens (or opens at once when all is on),
+ * repeated taps joining one job, a box that never wakes failing visibly, every failure ending
  * with its reason, an unreachable launcher/HA never reading as success, nav
  * limits, the same gate as Play on TV, the audit trail without tokens or typed
  * text, and tvbox-session-switch never being called.
@@ -11,7 +13,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import Fastify from 'fastify';
-import { TvControl, tvControlConfigFromEnv, nowLine, activityOf, NAV_KEYS } from '../dist/tv-control.js';
+import { TvControl, tvControlConfigFromEnv, nowLine, activityOf, boxOf, magicPacket, NAV_KEYS } from '../dist/tv-control.js';
 import { registerTvRoutes } from '../dist/tv-routes.js';
 
 const env = {
@@ -27,7 +29,7 @@ const json = (b, status = 200) => new Response(JSON.stringify(b), { status, head
 /** A launcher + HA in one fake fetch. `o.<route>` overrides an answer. */
 function house(o = {}, e = env) {
   const calls = [];
-  const st = { muted: false, gate: null };
+  const st = { muted: false, gate: null, tv: 'on', down: 0, sleepStatus: null };
   const f = async (url, init = {}) => {
     const u = String(url);
     const method = init.method ?? 'GET';
@@ -36,55 +38,116 @@ function house(o = {}, e = env) {
     if (o[key]) return o[key](init);
     if (u.startsWith(e.CASA_HA_URL ?? 'http://ha.lan')) {
       if (o.ha) { const r = o.ha(u, init); if (r) return r; }
-      if (/\/api\/states\//.test(u)) return json({ state: 'on', attributes: { is_volume_muted: st.muted } });
+      if (/\/api\/states\//.test(u)) return json({ state: st.tv, attributes: { is_volume_muted: st.muted } });
       if (/volume_mute/.test(u)) st.muted = JSON.parse(init.body).is_volume_muted;
       if (st.gate && /script\/tv_power_on_safe/.test(u)) await st.gate;
+      if (/script\/tv_power_on_safe/.test(u)) st.tv = 'on';
+      if (/script\/tv_off/.test(u)) st.tv = 'off';
       return json([]);
     }
-    if (key === 'GET /v1/status') return json({ activity: 'launcher', jellyfin: false, camera: false });
+    if (key === 'GET /v1/status') {
+      if (st.down > 0) { st.down--; throw Object.assign(new Error('fetch failed'), { cause: { code: 'ECONNREFUSED' } }); }
+      return json({ activity: 'launcher', jellyfin: false, ...(st.sleepStatus ? { sleep: st.sleepStatus } : {}) });
+    }
     if (key === 'GET /v1/games') return json({ games: [{ id: 'slice', title: 'Slice' }, { id: 'beat-blade', title: 'Beat Blade', icon_url: '/v1/games/beat-blade/icon' }, { bad: 1 }, { id: '../etc', title: 'x' }] });
     if (key === 'GET /v1/games/beat-blade/icon') return new Response(PNG, { status: 200, headers: { 'content-type': 'image/png' } });
-    if (/^POST \/v1\/(launch|home|camera|nav|text)$/.test(key)) return json({ ok: true, key: init.body ? JSON.parse(init.body).key : undefined });
+    if (/^POST \/v1\/(launch|home|nav|text)$/.test(key)) return json({ ok: true, key: init.body ? JSON.parse(init.body).key : undefined });
     return json({ error: 'no route' }, 404);
   };
   const sleeps = [];
   const sleep = (ms) => { sleeps.push(ms); return Promise.resolve(); };
   let t = 1_000_000;
-  const tv = new TvControl(tvControlConfigFromEnv(e), f, sleep, () => t);
-  return { tv, calls, sleeps, st, tick: (ms) => { t += ms; } };
+  const wols = [];
+  const tv = new TvControl(tvControlConfigFromEnv(e), f, sleep, () => t, async (mac, bc) => { wols.push([mac, bc]); });
+  return { tv, calls, sleeps, wols, st, tick: (ms) => { t += ms; } };
 }
 const settle = async (tv) => { while (tv.running.size) await Promise.all([...tv.running.values()]); };
 const scripts = (calls) => calls.filter((c) => /services\/script/.test(c.url)).map((c) => c.url.split('/').pop());
 
 // ------------------------------------------------------------------ power ---
 
-test('power on: HA on script, a wait, then HDMI 2; ends "sent, signal not confirmed"', async () => {
-  const { tv, calls, sleeps } = house();
-  const { job } = tv.startJob('devon', 'on');
+const stepsOf = (job) => job.steps.map((x) => x.key);
+const launcherCalls = (calls) => calls.filter((c) => c.url.startsWith(env.CASA_TV_LAUNCHER_URL) && c.method === 'POST').map((c) => `${c.url.replace(env.CASA_TV_LAUNCHER_URL, '')}${c.body && Object.keys(c.body).length ? ' ' + JSON.stringify(c.body) : ''}`);
+
+test('power on: TV on, then the box input, then wake the box; HDMI is never named to the page', async () => {
+  const h = house();
+  h.st.tv = 'off';
+  const { job } = h.tv.startJob('devon', 'on');
   assert.equal(job.state, 'running');
-  assert.equal(job.step, 'turning_on');
-  await settle(tv);
+  assert.equal(job.step, 'tv_on');
+  assert.deepEqual(stepsOf(job), ['tv_on', 'tv_input', 'box_wake']);
+  await settle(h.tv);
   assert.equal(job.state, 'done');
-  assert.deepEqual(scripts(calls), ['tv_power_on_safe', 'tv_select_input']);
-  assert.deepEqual(sleeps, [8000]);
-  assert.deepEqual(calls.find((c) => /tv_select_input/.test(c.url)).body, { source: 'HDMI 2' });
-  assert.match(job.message, /signal not confirmed/i);
+  assert.deepEqual(scripts(h.calls), ['tv_power_on_safe', 'tv_select_input']);
+  assert.deepEqual(h.sleeps, [8000]);
+  assert.deepEqual(h.calls.find((c) => /tv_select_input/.test(c.url)).body, { source: 'HDMI 2' });
+  assert.doesNotMatch(JSON.stringify(job), /HDMI/);
   assert.equal(job.signal_confirmed, false);
   assert.equal(job.error, null);
+  assert.deepEqual(h.wols, [], 'the box already answered: no Wake-on-LAN');
 });
 
-test('power on: the job passes through turning_on, waiting, selecting_input in order', async () => {
-  const seen = [];
-  const step = () => [...tv.jobs.values()][0]?.step;
-  const tv = new TvControl(tvControlConfigFromEnv(env), async () => { seen.push(step()); return json([]); },
-    () => { seen.push(step()); return Promise.resolve(); }, () => 1);
-  tv.startJob('devon', 'on');
-  await settle(tv);
-  assert.deepEqual([...new Set(seen)], ['turning_on', 'waiting', 'selecting_input']);
-});
-
-test('repeated taps join the running job; a different action is refused as busy', async () => {
+test('power on with the TV already on skips the TV script but still selects the input', async () => {
   const h = house();
+  const { job } = h.tv.startJob('devon', 'on');
+  await settle(h.tv);
+  assert.equal(job.state, 'done');
+  assert.deepEqual(scripts(h.calls), ['tv_select_input']);
+  assert.deepEqual(h.sleeps, []);
+});
+
+test('a sleeping box is woken with Wake-on-LAN when tv.box_mac is set, then waited for', async () => {
+  const mac = 'aa:bb:cc:dd:ee:ff';
+  const h = house({}, { ...env, CASA_TV_BOX_MAC: mac, CASA_TV_BOX_BROADCAST: '192.168.12.255' });
+  h.st.tv = 'off'; h.st.down = 3;
+  const { job } = h.tv.startJob('devon', 'on');
+  await settle(h.tv);
+  assert.equal(job.state, 'done');
+  assert.deepEqual(h.wols, [[mac, '192.168.12.255']]);
+  assert.ok(h.sleeps.includes(3000), 'polled the launcher while it woke');
+});
+
+test('no MAC configured: no Wake-on-LAN, just waits for the launcher and says so', async () => {
+  const h = house();
+  h.st.down = 2;
+  const { job } = h.tv.startJob('devon', 'on');
+  await settle(h.tv);
+  assert.equal(job.state, 'done');
+  assert.deepEqual(h.wols, []);
+  assert.match(job.notes.join(' '), /waiting for it to wake by itself/);
+});
+
+test('a box that never wakes is a visible failure at the box step ("TV box didn\'t wake")', async () => {
+  const h = house();
+  h.st.down = Infinity;
+  const { job } = h.tv.startJob('devon', 'on');
+  await settle(h.tv);
+  assert.equal(job.state, 'failed');
+  assert.equal(job.error.code, 'box_not_waking');
+  assert.equal(job.error.step, 'box_wake');
+  assert.match(job.message, /TV box didn't wake/);
+  assert.equal(h.sleeps.length, 30, '90 s in 3 s polls');
+});
+
+test('a malformed MAC is refused at start-up, not at 2 a.m.', () => {
+  assert.throws(() => new TvControl(tvControlConfigFromEnv({ ...env, CASA_TV_BOX_MAC: 'nope' })), /not a MAC address/);
+  assert.equal(magicPacket('aa:bb:cc:dd:ee:ff').length, 102);
+  assert.equal(tvControlConfigFromEnv(env, { box_mac: 'aa:bb:cc:dd:ee:ff', box_sleep: true }).boxSleep, true, 'the config file supplies the MAC and sleep');
+  assert.equal(tvControlConfigFromEnv(env, { box_mac: 'aa:bb:cc:dd:ee:ff' }).boxMac, 'aa:bb:cc:dd:ee:ff');
+  assert.equal(tvControlConfigFromEnv(env).boxSleep, false, 'sleep is off by default');
+});
+
+test('boxOf: awake unless the box says it is sleeping or still starting; no sleep block is fine', () => {
+  assert.deepEqual(boxOf({ activity: 'launcher' }), { awake: true, sleeping: null });
+  assert.deepEqual(boxOf({ sleep: { sleeping: true } }), { awake: false, sleeping: true });
+  assert.deepEqual(boxOf({ sleep: { state: 'asleep' } }), { awake: false, sleeping: true });
+  assert.deepEqual(boxOf({ sleep: { sleeping: false }, ready: true }), { awake: true, sleeping: false });
+  assert.equal(boxOf({ ready: false }).awake, false);
+});
+
+test('repeated taps join the running job; the opposite action is refused as busy', async () => {
+  const h = house();
+  h.st.tv = 'off';
   let release; h.st.gate = new Promise((r) => { release = r; });
   const a = h.tv.startJob('devon', 'on');
   const b = h.tv.startJob('vida', 'on');
@@ -97,32 +160,152 @@ test('repeated taps join the running job; a different action is refused as busy'
   assert.equal(h.tv.startJob('devon', 'off').reused, false, 'free again once finished');
 });
 
-test('power off runs script.tv_off only', async () => {
+test('power off runs script.tv_off only; box sleep is off by default', async () => {
   const { tv, calls } = house();
   const { job } = tv.startJob('devon', 'off');
+  assert.deepEqual(stepsOf(job), ['tv_off']);
   await settle(tv);
   assert.equal(job.state, 'done');
   assert.deepEqual(scripts(calls), ['tv_off']);
+  assert.deepEqual(launcherCalls(calls), []);
 });
 
-test('input: HDMI 2 only runs the input script', async () => {
-  const { tv, calls } = house();
-  const { job } = tv.startJob('devon', 'input', 2);
-  await settle(tv);
+test('power off with tv.box_sleep: the box is put to sleep first, then the TV is turned off', async () => {
+  const h = house({}, { ...env, CASA_TV_BOX_SLEEP: 'true' });
+  const { job } = h.tv.startJob('devon', 'off');
+  assert.deepEqual(stepsOf(job), ['box_sleep', 'tv_off']);
+  await settle(h.tv);
   assert.equal(job.state, 'done');
-  assert.deepEqual(scripts(calls), ['tv_select_input']);
-  assert.match(job.message, /signal not confirmed/i);
+  assert.deepEqual(launcherCalls(h.calls), ['/v1/sleep {"now":true}']);
+  const order = h.calls.map((c) => c.url).filter((u) => /\/v1\/sleep|tv_off/.test(u)).map((u) => u.split('/').pop());
+  assert.deepEqual(order, ['sleep', 'tv_off']);
 });
 
-test('HA failure on the on script stops the job with the reason; the input is not attempted', async () => {
-  const { tv, calls } = house({ ha: (u) => (/power_on_safe/.test(u) ? json({ message: 'tv not found' }, 500) : null) });
-  const { job } = tv.startJob('devon', 'on');
-  await settle(tv);
+test('box sleep on an old launcher (404 / 501) is skipped with a note; the TV still goes off', async () => {
+  for (const status of [404, 501]) {
+    const h = house({ 'POST /v1/sleep': () => json({ error: 'no route' }, status) }, { ...env, CASA_TV_BOX_SLEEP: '1' });
+    const { job } = h.tv.startJob('devon', 'off');
+    await settle(h.tv);
+    assert.equal(job.state, 'done', String(status));
+    assert.match(job.notes.join(' '), /can't be put to sleep yet/);
+    assert.deepEqual(scripts(h.calls), ['tv_off']);
+  }
+});
+
+test('box sleep that fails for another reason fails the job before the TV is touched', async () => {
+  const h = house({ 'POST /v1/sleep': () => json({ error: 'boom' }, 500) }, { ...env, CASA_TV_BOX_SLEEP: '1' });
+  const { job } = h.tv.startJob('devon', 'off');
+  await settle(h.tv);
+  assert.equal(job.state, 'failed');
+  assert.equal(job.error.step, 'box_sleep');
+  assert.deepEqual(scripts(h.calls), []);
+});
+
+test('tile tap with the TV and box off: TV on -> input -> wake box -> THEN open, in that order, one job', async () => {
+  const h = house();
+  h.st.tv = 'off'; h.st.down = 2;
+  const r = await h.tv.open('devon', { game: 'slice' }, 'Slice');
+  assert.ok('job' in r && !r.reused);
+  assert.deepEqual(stepsOf(r.job), ['tv_on', 'tv_input', 'box_wake', 'open']);
+  await settle(h.tv);
+  assert.equal(r.job.state, 'done');
+  assert.equal(r.job.message, 'Slice is open.');
+  const order = h.calls.map((c) => c.url).filter((u) => /script|\/v1\/launch/.test(u)).map((u) => u.split('/').pop());
+  assert.deepEqual(order, ['tv_power_on_safe', 'tv_select_input', 'launch']);
+  assert.deepEqual(launcherCalls(h.calls), ['/v1/launch {"game":"slice"}'], 'the label is casa\'s, never sent to the box');
+});
+
+test('tile tap with everything on opens at once: no job, no power scripts', async () => {
+  const h = house();
+  const r = await h.tv.open('devon', { tile: 'jellyfin' });
+  assert.equal(r.ready, true);
+  assert.deepEqual(scripts(h.calls), []);
+  assert.deepEqual(launcherCalls(h.calls), ['/v1/launch {"tile":"jellyfin"}']);
+  assert.equal(h.tv.jobs.size, 0);
+});
+
+test('tile tap with the TV on but the box asleep wakes the box and opens, without touching the TV script', async () => {
+  const h = house();
+  h.st.down = 1;
+  const r = await h.tv.open('devon', { game: 'slice' }, 'Slice');
+  await settle(h.tv);
+  assert.equal(r.job.state, 'done');
+  assert.ok(!scripts(h.calls).includes('tv_power_on_safe'));
+  assert.deepEqual(launcherCalls(h.calls), ['/v1/launch {"game":"slice"}']);
+});
+
+test('tile tap when the box never wakes: a visible failure, the app is never launched', async () => {
+  const h = house();
+  h.st.tv = 'off'; h.st.down = Infinity;
+  const r = await h.tv.open('devon', { game: 'slice' }, 'Slice');
+  await settle(h.tv);
+  assert.equal(r.job.state, 'failed');
+  assert.equal(r.job.error.step, 'box_wake');
+  assert.match(r.job.message, /TV box didn't wake/);
+  assert.deepEqual(launcherCalls(h.calls), []);
+});
+
+test('concurrent tile taps join ONE job; a later tap changes what opens at the end', async () => {
+  const h = house();
+  h.st.tv = 'off'; h.st.down = 1;
+  let release; h.st.gate = new Promise((r) => { release = r; });
+  const [a, b, c] = await Promise.all([
+    h.tv.open('devon', { game: 'slice' }, 'Slice'),
+    h.tv.open('vida', { game: 'slice' }, 'Slice'),
+    h.tv.open('devon', { tile: 'jellyfin' }, 'Jellyfin'),
+  ]);
+  assert.equal(a.job.id, b.job.id);
+  assert.equal(a.job.id, c.job.id);
+  assert.equal(h.tv.jobs.size, 1);
+  release();
+  await settle(h.tv);
+  assert.deepEqual(scripts(h.calls), ['tv_power_on_safe', 'tv_select_input'], 'one run');
+  assert.deepEqual(launcherCalls(h.calls), ['/v1/launch {"tile":"jellyfin"}'], 'launched once, the last choice');
+  assert.equal(a.job.steps.filter((x) => x.key === 'open').length, 1);
+});
+
+test('a tap while the TV is switching off is refused as busy', async () => {
+  const h = house();
+  let release; h.st.gate = new Promise((r) => { release = r; });
+  h.tv.startJob('devon', 'off');
+  await assert.rejects(() => h.tv.open('devon', { game: 'slice' }), (e) => e.code === 'busy' && /switching off/.test(e.reason));
+  release();
+  await settle(h.tv);
+});
+
+test('power not set up: a tile tap just launches (nothing else to do)', async () => {
+  const h = house({}, { ...env, CASA_HA_TOKEN: '' });
+  const r = await h.tv.open('devon', { game: 'slice' });
+  assert.equal(r.ready, true);
+});
+
+test('status: power_state follows the TV; the box has its own flag; games survive a sleeping box', async () => {
+  const h = house();
+  let s = await h.tv.status();
+  assert.equal(s.power_state, 'on');
+  assert.equal(s.tv, 'on');
+  assert.deepEqual(s.box, { awake: true, sleeping: null });
+  assert.equal(s.games.length, 2);
+  h.st.tv = 'off'; h.st.down = 1;
+  s = await h.tv.status();
+  assert.equal(s.power_state, 'off');
+  assert.equal(s.launcher.ok, false);
+  assert.equal(s.box.awake, false);
+  assert.deepEqual(s.games.map((g) => g.id), ['slice', 'beat-blade'], 'tiles stay so a tap can wake the box');
+  assert.equal(s.games_error, null);
+});
+
+test('HA failure on the on script stops the job with the reason and the step; the input is not attempted', async () => {
+  const h = house({ ha: (u) => (/power_on_safe/.test(u) ? json({ message: 'tv not found' }, 500) : null) });
+  h.st.tv = 'off';
+  const { job } = h.tv.startJob('devon', 'on');
+  await settle(h.tv);
   assert.equal(job.state, 'failed');
   assert.equal(job.step, 'failed');
+  assert.equal(job.error.step, 'tv_on');
   assert.equal(job.error.code, 'ha_error');
   assert.match(job.error.reason, /Couldn't turn on the TV.*HTTP 500.*tv not found/);
-  assert.deepEqual(scripts(calls), ['tv_power_on_safe']);
+  assert.deepEqual(scripts(h.calls), ['tv_power_on_safe']);
 });
 
 test('HA unreachable on the input step is a failed job, not a done one', async () => {
@@ -131,7 +314,8 @@ test('HA unreachable on the input step is a failed job, not a done one', async (
   await settle(tv);
   assert.equal(job.state, 'failed');
   assert.equal(job.error.code, 'ha_unreachable');
-  assert.match(job.error.reason, /HDMI 2.*Home Assistant is unreachable \(ECONNREFUSED\)/);
+  assert.equal(job.error.step, 'tv_input');
+  assert.match(job.error.reason, /TV box.*Home Assistant is unreachable \(ECONNREFUSED\)/);
 });
 
 test('no Home Assistant: power is "not configured", say so up front', () => {
@@ -157,7 +341,7 @@ test('status: launcher status and games, capabilities, a plain Now line; bad gam
   assert.deepEqual(s.activity, { kind: 'launcher', id: null, ready: null });
   assert.deepEqual(s.configured, { launcher: true, power: true, input: true, volume: true, nav: true, text: true });
   assert.equal(s.now, 'Home screen');
-  assert.ok(calls.every((c) => c.auth === 'Bearer launcher-secret-token'));
+  assert.ok(calls.filter((c) => c.url.startsWith(env.CASA_TV_LAUNCHER_URL)).every((c) => c.auth === 'Bearer launcher-secret-token'));
 });
 
 test('status: an unreachable launcher says why and lists nothing, never looks empty-but-fine', async () => {
@@ -202,15 +386,14 @@ test('status: activity_kind and ready reach the page, the Now line names the run
   assert.deepEqual(s.activity, { kind: 'game', id: 'slice', ready: true });
 });
 
-test('launch: tile or game, exactly one, a plain name; home; camera', async () => {
+test('launch: tile or game, exactly one, a plain name; home', async () => {
   const { tv, calls } = house();
   await tv.launch({ tile: 'jellyfin' });
   await tv.launch({ game: 'beat-blade' });
   await tv.home();
-  await tv.camera();
   assert.deepEqual(calls.map((c) => [c.method, c.url.replace(env.CASA_TV_LAUNCHER_URL, ''), c.body]), [
     ['POST', '/v1/launch', { tile: 'jellyfin' }], ['POST', '/v1/launch', { game: 'beat-blade' }],
-    ['POST', '/v1/home', {}], ['POST', '/v1/camera', {}]]);
+    ['POST', '/v1/home', {}]]);
   for (const bad of [{}, { tile: 'a', game: 'b' }, { game: '../x' }, { tile: '' }, { game: 'a b' }]) {
     await assert.rejects(() => tv.launch(bad), (e) => e.code === 'bad_request');
   }
@@ -324,9 +507,9 @@ test('volume: HA media_player up/down; mute toggles from the current state', asy
 test('volume: not configured without CASA_TV_VOLUME_ENTITY (visible, no HA call)', async () => {
   const { CASA_TV_VOLUME_ENTITY, ...rest } = env;
   const { tv, calls } = house({}, rest);
-  assert.equal((await tv.status()).configured.volume, false);
   await assert.rejects(() => tv.volume('devon', 'up'), (e) => e.code === 'not_configured');
   assert.equal(calls.filter((c) => /ha\.lan/.test(c.url)).length, 0);
+  assert.equal((await tv.status()).configured.volume, false);
 });
 
 // ----------------------------------------------------------------- routes ---
@@ -362,6 +545,7 @@ test('routes: Vida (member) is allowed like Play on TV; the gate asked is `media
 
 test('routes: power returns 202 + a job to poll; coalesces; poll reaches done', async () => {
   const h = house();
+  h.st.tv = 'off';
   let release; h.st.gate = new Promise((r) => { release = r; });
   const { a, tv, audited } = await app(h);
   const r = await post(a, '/api/v1/tv/power', { action: 'on' });
@@ -379,16 +563,32 @@ test('routes: power returns 202 + a job to poll; coalesces; poll reaches done', 
   assert.equal(audited[0].target, 'power on');
 });
 
-test('routes: input, launch, home, nav, volume, text each act and are audited', async () => {
-  const { a, tv, audited, calls } = await app();
-  assert.equal((await post(a, '/api/v1/tv/input', { hdmi: 2 })).statusCode, 202);
+test('routes: launch (200 when all is on, 202 + one job when not), home, nav, volume, text each act and are audited', async () => {
+  const h = house();
+  let release;
+  const { a, tv, audited, calls } = await app(h);
+  assert.equal((await post(a, '/api/v1/tv/input', { hdmi: 2 })).statusCode, 404, 'no HDMI route any more');
+  assert.equal((await post(a, '/api/v1/tv/camera', {})).statusCode, 404, 'no camera route any more');
+  audited.length = 0;
+  const ok = await post(a, '/api/v1/tv/launch', { game: 'slice' });
+  assert.equal(ok.statusCode, 200);
+  assert.equal(ok.json().ok, true);
+  h.st.tv = 'off';
+  h.st.gate = new Promise((r) => { release = r; });
+  const l1 = await post(a, '/api/v1/tv/launch', { game: 'slice', label: 'Slice' });
+  assert.equal(l1.statusCode, 202);
+  assert.deepEqual(l1.json().steps.map((x) => x.key), ['tv_on', 'tv_input', 'box_wake', 'open']);
+  assert.equal((await post(a, '/api/v1/tv/launch', { game: 'slice' })).json().id, l1.json().id, 'joins');
+  release();
   await settle(tv);
-  assert.equal((await post(a, '/api/v1/tv/launch', { game: 'slice' })).json().ok, true);
+  assert.equal((await a.inject({ url: `/api/v1/tv/power/${l1.json().id}` })).json().state, 'done');
+  audited.length = 0;
+  assert.equal((await post(a, '/api/v1/tv/launch', { game: 'slice' })).statusCode, 200);
   assert.equal((await post(a, '/api/v1/tv/home', {})).json().ok, true);
   assert.deepEqual((await post(a, '/api/v1/tv/nav', { key: 'left', repeat: 3 })).json(), { ok: true, key: 'left' });
   assert.equal((await post(a, '/api/v1/tv/volume', { action: 'up' })).json().action, 'up');
   assert.equal((await post(a, '/api/v1/tv/text', { text: 'my secret pw' })).json().ok, true);
-  assert.deepEqual(audited.map((e) => e.target), ['input hdmi 2', 'launch slice', 'home', 'nav left', 'volume up', 'text']);
+  assert.deepEqual(audited.map((e) => e.target), ['launch slice', 'home', 'nav left', 'volume up', 'text']);
   assert.ok(audited.every((e) => e.decision === 'allow' && e.source === 'ui'));
   assert.equal(audited.at(-1).params.chars, 12);
   assert.doesNotMatch(JSON.stringify(audited), /my secret pw|secret-token/, 'typed text and tokens never reach the audit log');
@@ -398,7 +598,7 @@ test('routes: input, launch, home, nav, volume, text each act and are audited', 
 test('routes: bad input is 400, a missing feature 503/501, a rate limit 429, an unreachable box 502 (all with a reason)', async () => {
   const { a } = await app(house({ 'POST /v1/nav': () => json({ error: 'no route' }, 404) }));
   assert.equal((await post(a, '/api/v1/tv/power', { action: 'toggle' })).statusCode, 400);
-  assert.equal((await post(a, '/api/v1/tv/input', { hdmi: 9 })).statusCode, 400);
+  assert.equal((await post(a, '/api/v1/tv/launch', { game: '../x' })).statusCode, 400);
   assert.equal((await post(a, '/api/v1/tv/nav', { key: 'up', repeat: 99 })).statusCode, 400);
   const miss = await post(a, '/api/v1/tv/nav', { key: 'up' });
   assert.equal(miss.statusCode, 501);
@@ -423,6 +623,7 @@ test('routes: bad input is 400, a missing feature 503/501, a rate limit 429, an 
 test('no token ever appears in a reply, a job or an error; tvbox-session-switch is never called', async () => {
   const h = house({ ha: (u) => (/power_on_safe/.test(u) ? json({ message: 'bad token ha-secret-token' }, 401) : null),
     'POST /v1/launch': () => json({ reason: 'rejected launcher-secret-token' }, 500) });
+  h.st.tv = 'off';
   const { a, tv, calls } = await app(h);
   const out = [];
   out.push((await post(a, '/api/v1/tv/power', { action: 'on' })).body);
@@ -434,7 +635,7 @@ test('no token ever appears in a reply, a job or an error; tvbox-session-switch 
   for (const o of out) assert.doesNotMatch(o, /secret-token/);
   assert.match(out[1], /\*\*\*/, 'the echoed secret was masked');
   // exercise every action, then check what was ever called
-  for (const [u, b] of [['power', { action: 'off' }], ['launch', { game: 'slice' }], ['home', {}], ['camera', {}], ['nav', { key: 'ok' }], ['volume', { action: 'mute' }]]) await post(a, `/api/v1/tv/${u}`, b);
+  for (const [u, b] of [['power', { action: 'off' }], ['launch', { game: 'slice' }], ['home', {}], ['nav', { key: 'ok' }], ['volume', { action: 'mute' }]]) await post(a, `/api/v1/tv/${u}`, b);
   await settle(tv);
   assert.ok(calls.length > 8);
   assert.ok(calls.every((c) => !/session[-_]?switch/i.test(c.url)), 'forbidden endpoint untouched');

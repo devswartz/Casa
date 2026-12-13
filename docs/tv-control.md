@@ -1,10 +1,72 @@
 # TV control (More -> TV)
 
-A quick remote for the living-room TV and the TV box, from the phone: power
-on/off, HDMI 2, apps and games, a d-pad, volume. Server `src/tv-control.ts`,
-routes `src/tv-routes.ts`, page `web/assets/tv-view.js` (`#tv`, lazy, listed in
-More for anyone with the `media` surface: the same gate as Play on TV, so Devon
-and Vida, never a guest). Render check: `node tools/tv-render/run.mjs`.
+A very simple remote for the living-room TV and the TV box, built for someone
+who does not want to think about it:
+
+- **One power button** for the TV and the box together: *On*, *Off*, or
+  *Turning on…* with the step it is on.
+- **Apps and games** under it (Jellyfin + the box's games, with icons). Tapping
+  one when the TV or box is off turns them on first, then opens it: one job, its
+  steps shown.
+- **The remote** (arrows, OK, Back, Home, volume if set up) is only drawn while the
+  TV and box are on, not greyed out. A **Keyboard** button (shown only while an
+  app runs, never at the home screen) opens the typing box.
+- No HDMI/input button, no Menu or Play/pause, no camera, no separate On and Off.
+  Every failure is plain words with the step that failed and a **Try again**.
+
+Server `src/tv-control.ts`, routes `src/tv-routes.ts`, page `web/assets/tv-view.js`
+(`#tv`, lazy, listed in More for anyone with the `media` surface: the same gate as
+Play on TV, so Devon and Vida, never a guest). Tests: `test/tv-control.test.mjs`
+(orchestration, fake launcher + HA), `test/tv-view.test.mjs` (page, taps, job
+following). `tools/tv-render/run.mjs` is the old manual Playwright render and
+predates this layout.
+
+## What "On" and "Off" do
+
+| | Steps (the page shows these, from the job's own `steps`) |
+|---|---|
+| **On** | `tv_on` Home Assistant `script.tv_power_on_safe` (skipped if HA already says the TV is on) -> `tv_input` `script.tv_select_input` with the box's input (`CASA_TV_HA_INPUT`, default `HDMI 2`; internal, never shown) -> `box_wake` wake the box and wait for the launcher |
+| **Off** | `box_sleep` (only if `tv.box_sleep` is on) -> `tv_off` `script.tv_off` |
+| **Tap an app** | If HA says the TV is on **and** the launcher answers: open it at once (`200 {ok}`, no job). Otherwise start (or join) the On job with a final `open` step (`202` job). Power not set up on this casa: just open it. |
+
+One job at a time. A second tap while it runs **joins** it (a later tile tap
+changes which app opens at the end; the app is opened once). Off while turning
+on, or the reverse, is `409 busy`. The power button's state is HA's reading of
+the TV (`power_state`); the box has its own `box:{awake,sleeping}` (awake = the
+launcher answers, is `ready`, and does not say it sleeps).
+
+### Box wake (isolated hook: `TvControl.boxWake`)
+
+If the launcher already answers there is nothing to do. Otherwise: with
+`tv.box_mac` set, send Wake-on-LAN (magic packet, UDP 9 and 7, to
+`tv.box_broadcast`, repeated every ~30 s while waiting); with none, add the note
+"waiting for it to wake by itself". Then poll the launcher every 3 s for up to 90 s.
+Never answering fails the job at `box_wake`: "The TV box didn't wake (no answer in
+90 s)...". Supplying the MAC later is a config change only.
+
+### Box sleep (isolated hook: `TvControl.boxSleep`)
+
+Only when `tv.box_sleep` is true (default **false**, until a supervised test):
+`POST /v1/sleep {now:true}` before the TV goes off. A box without it (404/501) or
+that does not answer is skipped with a note ("The TV box can't be put to sleep
+yet, so it was left on."), and the TV still goes off. Any other refusal fails the
+job at `box_sleep` and the TV is left alone. The launcher's sleep block in
+`/v1/status` (`sleep.sleeping` / `sleep.asleep` / `sleep.state: sleeping|asleep`)
+is read tolerantly; no block = unknown.
+
+### Config (`tv:` block of config/home.yaml, read by `loadTv` in src/config.ts)
+
+```yaml
+tv:
+  box_mac: "aa:bb:cc:dd:ee:ff"     # enables Wake-on-LAN
+  box_broadcast: "192.168.12.255"  # default 255.255.255.255
+  box_sleep: true                  # "Off" also puts the box to sleep (default false)
+```
+Env overrides: `CASA_TV_BOX_MAC`, `CASA_TV_BOX_BROADCAST`, `CASA_TV_BOX_SLEEP`,
+`CASA_TV_BOX_WAKE_WAIT_MS` (90000), `CASA_TV_BOX_WAKE_POLL_MS` (3000). A malformed
+MAC stops casa from starting rather than failing at night. Tiles survive a sleeping
+box because casa remembers the last games list (until casa restarts; icons need the
+box, so they show as letters until it is awake).
 
 ## Environment (CT117 `.env` only)
 
@@ -13,8 +75,8 @@ and Vida, never a guest). Render check: `node tools/tv-render/run.mjs`.
 | `CASA_TV_LAUNCHER_URL`, `CASA_TV_LAUNCHER_TOKEN` | none | TV box launcher (shared with Play on TV). Empty = apps/remote "not set up". |
 | `CASA_HA_URL`, `CASA_HA_TOKEN` | none | Home Assistant, for power/input/volume. |
 | `CASA_TV_HA_POWER_SCRIPT` | `script.tv_power_on_safe` | run first on "On" |
-| `CASA_TV_INPUT_DELAY_MS` | `8000` | wait between the two scripts |
-| `CASA_TV_HA_INPUT_SCRIPT` / `CASA_TV_HA_INPUT` | `script.tv_select_input` / `HDMI 2` | called with `{source: "HDMI 2"}` |
+| `CASA_TV_INPUT_DELAY_MS` | `8000` | wait after the TV on script, before the input script (only when casa turned the TV on) |
+| `CASA_TV_HA_INPUT_SCRIPT` / `CASA_TV_HA_INPUT` | `script.tv_select_input` / `HDMI 2` | the box's input; called with `{source: "HDMI 2"}` as a step of On, never shown in the UI |
 | `CASA_TV_HA_OFF_SCRIPT` | `script.tv_off` | "Off" |
 | `CASA_TV_VOLUME_ENTITY` | empty = "Volume isn't set up" | a `media_player.*`. Found read-only in HA: `media_player.living_room_living_room_tv` (the Roku TV; supports volume step and mute, not set-level). |
 | `CASA_TV_NAV_MAX_REPEAT` / `CASA_TV_NAV_PER_MIN` / `CASA_TV_NAV_PER_5S` | `10` / `300` / `30` | per call repeat cap; presses per person per minute and per 5 s (repeat counts N) |
@@ -23,16 +85,16 @@ and Vida, never a guest). Render check: `node tools/tv-render/run.mjs`.
 
 ## casa API (`/api/v1/tv`, all audited: who and what, never tokens or typed text)
 
-- `GET status` -> `{name, configured:{launcher,power,input,volume,nav,text}, launcher:{ok,error,status}, now, activity:{kind,id,ready}, games:[{id,title,icon}], games_error, power: job|null}`. An unreachable box is `launcher.ok=false` with the reason.
-- `POST power {action:"on"|"off"}` -> `202` job; `POST input {hdmi:1..3}` -> `202` job; `GET power/:id` polls. Job: `{id, kind, state: running|done|failed, step: turning_on|waiting|selecting_input|turning_off|done|failed, message, error:{code,reason}, signal_confirmed:false}`. One job at a time; the same action joins it, another is `409 busy`. Finish text is "sent, signal not confirmed": HA "on, HDMI 2" is not proof of picture.
-- `POST launch {tile}|{game}`, `POST home`, `POST camera`, `POST nav {key, repeat?}`, `POST text {text}` (<=200 chars), `POST volume {action: up|down|mute}` (mute toggles from HA's current state).
-- Errors: `{error, service:"tv", reason}`: 400 bad request, 429 rate limit (casa's or the box's), 409 busy / the box can't do that here, 404 no such game icon, 501 box lacks the endpoint, 502 box/HA unreachable or refused, 503 not configured / box not ready.
+- `GET status` -> `{name, configured:{launcher,power,input,volume,nav,text}, launcher:{ok,error,status}, now, activity:{kind,id,ready}, games:[{id,title,icon}], games_error, power: job|null, tv: on|off|unknown, box:{awake,sleeping}, power_state: on|off}`. An unreachable box is `launcher.ok=false` with the reason.
+- `POST power {action:"on"|"off"}` -> `202` job; `GET power/:id` polls. Job: `{id, kind: on|off|launch, state: running|done|failed, step: box_sleep|tv_off|tv_on|tv_input|box_wake|open|done|failed, steps:[{key,label}], message, notes[], target, error:{code,reason,step}, signal_confirmed:false}`. One job at a time; the same kind joins it, the opposite is `409 busy`. HA "on" is not proof of picture (`signal_confirmed` stays false). `POST input` and `POST camera` are gone.
+- `POST launch {tile}|{game}[, label]` -> `200 {ok}` when the TV and box are already on, else `202` job (the On job ending with `open`; `label` is only for the step text, never sent to the box). `POST home`, `POST nav {key, repeat?}`, `POST text {text}` (<=200 chars), `POST volume {action: up|down|mute}` (mute toggles from HA's current state).
+- Errors: `{error, service:"tv", reason}`: 400 bad request, 429 rate limit (casa's or the box's), 409 busy / the box can't do that here, 404 no such game icon, 501 box lacks the endpoint, 502 box/HA unreachable or refused, 503 not configured / box not ready, 504 `box_not_waking`.
 
 ## The TV box launcher contract (live; bearer token; spec in the TV box repo's docs/LAUNCHER.md)
 
 - `GET /v1/status` -> `{activity: 'launcher'|<tile id>|'game:<id>', activity_kind: launcher|app|game, jellyfin, camera, ready}`. casa's "Now" line: `ready:false` -> "TV box starting…", game -> "Playing Slice", app -> "Jellyfin", launcher -> "Home screen". An older box without `activity_kind` still works (falls back to `activity`). `GET status` also returns `activity:{kind,id,ready}`.
 - `GET /v1/games` -> items `{id, title, icon_url}`. The icon needs the bearer, so casa proxies it (below); the page never sees the box URL.
-- `POST /v1/launch`, `/v1/home`, `/v1/camera` as before.
+- `POST /v1/launch`, `/v1/home` as before (casa no longer calls `/v1/camera`; it is gone on the launcher).
 - `POST /v1/nav {key: up|down|left|right|ok|back|home|menu|play_pause, repeat?: 1..10}` -> `{ok,key[,repeat]}`. At home it drives the controller d-pad; with an app/game running `home` stops it and other keys go to the focused window (ok=Enter, back=Esc, play_pause=media key). App key delivery is untested on the box so far.
 - `POST /v1/text {text}` (1..200 ASCII) types into the running app's focused field.
 
@@ -53,7 +115,7 @@ and Vida, never a guest). Render check: `node tools/tv-render/run.mjs`.
 
 - **Server** (`navPer5s`, `CASA_TV_NAV_PER_5S`, default **30**): per person, per sliding 5 s, a `repeat:N` counts N; past it `429 rate_limited` "Too fast: easing off." (plus the per-minute `CASA_TV_NAV_PER_MIN`). Refused presses never reach the box.
 - **Page**: hold-to-repeat sends one request in flight, **>= 200 ms apart (<= 5/s)**, and keeps to **25 presses per 5 s counting repeat**. A long hold escalates to `repeat:2` (after 1.2 s) and `repeat:3` (after 2.5 s) per request instead of more requests. On a 429 it stops, pauses 2 s and resumes at the next press. The same refusal (e.g. `ok` on a system tile, 409) is shown once inline, not redrawn per press.
-- The text box is disabled at the home screen (`activity.kind == launcher`) with the reason.
+- The typing box is behind a Keyboard button, shown only while an app runs (never at the home screen); the launcher cannot say whether a text field is focused, so a 409 on Send is shown in plain words.
 
 ### Icons: `GET /api/v1/tv/games/:id/icon`
 

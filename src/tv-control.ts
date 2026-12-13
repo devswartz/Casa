@@ -1,21 +1,28 @@
 /**
- * TV control: a quick remote for the living-room TV and the TV box, from the
- * phone (More -> TV). Contract and what the TV box must provide: docs/tv-control.md.
+ * TV control: a very simple remote for the living-room TV and the TV box, from
+ * the phone (More -> TV). Contract and what the TV box must provide: docs/tv-control.md.
  *
- *  - TV power and input are Home Assistant scripts (script.tv_power_on_safe,
- *    then ~8 s later script.tv_select_input "HDMI 2"; script.tv_off). They take
- *    long, so they run as ONE background job at a time (POST returns a job the
- *    phone polls); repeated taps join the running job instead of stacking.
+ *  - ONE power action covers the TV and the TV box. "On" = TV on (Home Assistant
+ *    script.tv_power_on_safe) -> TV to the box's input (internal, never in the UI)
+ *    -> wake the box -> wait until the launcher answers. "Off" = box to sleep
+ *    (only if config enables it) -> TV off. A tile tap (launch) first makes sure
+ *    all that is done, as the SAME job, then opens the app/game.
+ *  - It is ONE background job at a time (POST returns a job the phone polls);
+ *    repeated taps join the running job instead of stacking.
  *  - Apps, games, home and the d-pad go to the TV box launcher
  *    (CASA_TV_LAUNCHER_URL / _TOKEN, the same box Play on TV uses).
  *  - Volume is an optional Home Assistant media_player (CASA_TV_VOLUME_ENTITY).
+ *  - The two box steps are isolated hooks: boxWake() (Wake-on-LAN when
+ *    tv.box_mac is configured, then waits for the launcher) and boxSleep()
+ *    (POST /v1/sleep {now:true} when tv.box_sleep is on; 404/501 = skipped).
  *
- * HONESTY. HA saying "on, HDMI 2" is not proof the TV shows the box's picture;
- * a finished job says "sent, signal not confirmed". An unreachable launcher or
- * Home Assistant is an error with its reason, never a silent success or an
- * empty list. casa NEVER calls tvbox-session-switch (it would end the
- * Moonlight/streaming session): see FORBIDDEN.
+ * HONESTY. HA saying "on" is not proof the TV shows the box's picture; a
+ * finished job says "signal not confirmed" in its data. An unreachable launcher
+ * or Home Assistant is an error with its reason and the step that failed,
+ * never a silent success. casa NEVER calls tvbox-session-switch (it would end
+ * the Moonlight/streaming session): see FORBIDDEN.
  */
+import { createSocket } from 'node:dgram';
 import { tvConfigFromEnv, type TvConfig } from './tv-play.js';
 
 export interface TvControlConfig extends TvConfig {
@@ -31,9 +38,24 @@ export interface TvControlConfig extends TvConfig {
    * past 40 per 5 s TOTAL across every client, so one person stays well under.
    */
   navPer5s: number;
+  /** TV box network card, "aa:bb:cc:dd:ee:ff". '' = no Wake-on-LAN (just wait for the launcher). */
+  boxMac: string;
+  /** Where the magic packet goes (the LAN's broadcast address). */
+  boxBroadcast: string;
+  /** Put the box to sleep on "Off" (POST /v1/sleep). Off until a supervised test says so. */
+  boxSleep: boolean;
+  /** How long to wait for the box's launcher after switching on, ms. */
+  boxWakeWaitMs: number;
+  /** Gap between launcher checks while waiting, ms. */
+  boxWakePollMs: number;
 }
 
-export function tvControlConfigFromEnv(e: NodeJS.ProcessEnv = process.env): TvControlConfig {
+/** The `tv:` block of config/home.yaml (src/config.ts loadTv): box_mac, box_broadcast, box_sleep. */
+export interface TvFileConfig { box_mac?: unknown; box_broadcast?: unknown; box_sleep?: unknown }
+
+const MAC = /^([0-9a-f]{2}[:-]){5}[0-9a-f]{2}$/i;
+
+export function tvControlConfigFromEnv(e: NodeJS.ProcessEnv = process.env, file: TvFileConfig = {}): TvControlConfig {
   const n = (v: string | undefined, d: number) => (v !== undefined && v !== '' && Number.isFinite(Number(v)) ? Number(v) : d);
   return {
     ...tvConfigFromEnv(e),
@@ -42,13 +64,18 @@ export function tvControlConfigFromEnv(e: NodeJS.ProcessEnv = process.env): TvCo
     maxRepeat: Math.max(1, n(e.CASA_TV_NAV_MAX_REPEAT, 10)),
     navPerMin: Math.max(1, n(e.CASA_TV_NAV_PER_MIN, 300)),
     navPer5s: Math.max(1, n(e.CASA_TV_NAV_PER_5S, 30)),
+    boxMac: String(e.CASA_TV_BOX_MAC ?? file.box_mac ?? '').trim(),
+    boxBroadcast: String(e.CASA_TV_BOX_BROADCAST ?? file.box_broadcast ?? '').trim() || '255.255.255.255',
+    boxSleep: /^(1|true|yes|on)$/i.test(String(e.CASA_TV_BOX_SLEEP ?? file.box_sleep ?? '')),
+    boxWakeWaitMs: n(e.CASA_TV_BOX_WAKE_WAIT_MS, 90_000),
+    boxWakePollMs: Math.max(1, n(e.CASA_TV_BOX_WAKE_POLL_MS, 3_000)),
   };
 }
 
 /** Never called, by anyone, for any reason. */
 export const FORBIDDEN = /session[-_]?switch/i;
 
-export const NAV_KEYS = ['up', 'down', 'left', 'right', 'ok', 'back', 'home', 'menu', 'play_pause'] as const;
+export const NAV_KEYS = ['up', 'down', 'left', 'right', 'ok', 'back', 'home', 'menu', 'play_pause'] as const; // the page uses up/down/left/right/ok/back/home
 export type NavKey = (typeof NAV_KEYS)[number];
 export type VolumeAction = 'up' | 'down' | 'mute';
 export const VOLUME_ACTIONS: VolumeAction[] = ['up', 'down', 'mute'];
@@ -61,7 +88,7 @@ const GAMES_TTL_MS = 60_000;
 export type TvControlCode =
   | 'not_configured' | 'not_found' | 'bad_request' | 'rate_limited' | 'busy'
   | 'launcher_unreachable' | 'launcher_refused' | 'launcher_busy' | 'launcher_unavailable' | 'launcher_rate_limited' | 'launcher_rejected' | 'endpoint_missing' | 'launcher_error'
-  | 'ha_unreachable' | 'ha_error';
+  | 'ha_unreachable' | 'ha_error' | 'box_not_waking';
 
 export class TvControlError extends Error {
   /** Seconds the box asked us to wait (429 Retry-After), when it said. */
@@ -69,8 +96,12 @@ export class TvControlError extends Error {
   constructor(public code: TvControlCode, public reason: string) { super(reason); }
 }
 
-export type PowerKind = 'on' | 'off' | 'input';
-export type PowerStep = 'turning_on' | 'waiting' | 'selecting_input' | 'turning_off' | 'done' | 'failed';
+export type PowerKind = 'on' | 'off' | 'launch';
+/** The step a job is on. */
+export type PowerStep = 'box_sleep' | 'tv_off' | 'tv_on' | 'tv_input' | 'box_wake' | 'open' | 'done' | 'failed';
+
+/** What a launch job opens once the TV and the box are up. */
+export interface LaunchTarget { tile?: string; game?: string; label?: string }
 
 export interface PowerJob {
   id: string;
@@ -78,9 +109,15 @@ export interface PowerJob {
   by: string;
   state: 'running' | 'done' | 'failed';
   step: PowerStep;
+  /** The steps this job will run, in order, with the words the page shows. */
+  steps: Array<{ key: PowerStep; label: string }>;
   /** What to show right now. */
   message: string;
-  error: { code: TvControlCode; reason: string } | null;
+  /** Plain notes about steps that were skipped ("TV box sleep isn't set up"). */
+  notes: string[];
+  /** The app/game a launch job opens at the end. */
+  target: LaunchTarget | null;
+  error: { code: TvControlCode; reason: string; step: PowerStep } | null;
   /** HA reported the commands as sent; casa cannot see the TV's picture. */
   signal_confirmed: false;
   created: number;
@@ -113,10 +150,37 @@ export interface TvControlStatus {
   games: Game[];
   games_error: string | null;
   power: PowerJob | null;
+  /** The TV, as Home Assistant reads it. 'unknown' = HA not set up or not answering. */
+  tv: 'on' | 'off' | 'unknown';
+  /** The TV box: awake = the launcher answers and does not say it sleeps. */
+  box: { awake: boolean; sleeping: boolean | null };
+  /** The one state the power button shows: 'on' when the TV is on, else 'off'. */
+  power_state: 'on' | 'off';
 }
 
 type Fetch = typeof fetch;
 type Sleep = (ms: number) => Promise<void>;
+/** Sends a Wake-on-LAN magic packet. Injectable so tests never touch the network. */
+export type Wol = (mac: string, broadcast: string) => Promise<void>;
+
+/** The magic packet: 6 x 0xFF, then the MAC 16 times. */
+export function magicPacket(mac: string): Buffer {
+  if (!MAC.test(mac)) throw new Error(`"${mac}" is not a MAC address (aa:bb:cc:dd:ee:ff)`);
+  const m = Buffer.from(mac.replace(/[:-]/g, ''), 'hex');
+  return Buffer.concat([Buffer.alloc(6, 0xff), ...Array.from({ length: 16 }, () => m)]);
+}
+
+const sendWol: Wol = (mac, broadcast) => new Promise((resolve, reject) => {
+  const pkt = magicPacket(mac);
+  const sock = createSocket('udp4');
+  sock.once('error', (e) => { sock.close(); reject(e); });
+  sock.bind(0, () => {
+    sock.setBroadcast(true);
+    // Port 9 (discard) is the usual; 7 for the few cards that listen there.
+    let left = 2;
+    for (const port of [9, 7]) sock.send(pkt, port, broadcast, (e) => { if (e) { sock.close(); return reject(e); } if (--left === 0) { sock.close(); resolve(); } });
+  });
+});
 
 let seq = 0;
 
@@ -125,6 +189,7 @@ export class TvControl {
   private navHits = new Map<string, Array<[number, number]>>();
   private textHits = new Map<string, number[]>();
   private volHits = new Map<string, number[]>();
+  private lastGames: Game[] = [];
   private gameIds: { ids: Set<string>; at: number } | null = null;
   private icons = new Map<string, { at: number; type: string; body: Buffer }>();
   /** Job promises, for tests. */
@@ -135,10 +200,12 @@ export class TvControl {
     private f: Fetch = (...a) => fetch(...a),
     private sleep: Sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
     private now: () => number = Date.now,
+    private wol: Wol = sendWol,
   ) {
     for (const s of [cfg.haPowerScript, cfg.haInputScript, cfg.haOffScript]) {
       if (FORBIDDEN.test(s)) throw new Error(`TV control must never call ${s}`);
     }
+    if (cfg.boxMac !== '' && !MAC.test(cfg.boxMac)) throw new Error(`tv.box_mac "${cfg.boxMac}" is not a MAC address (aa:bb:cc:dd:ee:ff)`);
   }
 
   capabilities(): Capabilities {
@@ -218,12 +285,36 @@ export class TvControl {
     return null;
   }
 
-  async launch(target: { tile?: unknown; game?: unknown }): Promise<Record<string, any>> {
-    const tile = target.tile, game = target.game;
+  /** Validate what to open: exactly one of tile or game, a plain name. */
+  private target(t: { tile?: unknown; game?: unknown }): LaunchTarget {
+    const tile = t.tile, game = t.game;
     if ((tile === undefined) === (game === undefined)) throw this.fail('bad_request', 'Send either tile or game.');
     const v = String(tile ?? game);
     if (!NAME.test(v)) throw this.fail('bad_request', 'That name is not valid.');
-    return this.launcher('POST', '/v1/launch', tile !== undefined ? { tile: v } : { game: v });
+    return tile !== undefined ? { tile: v } : { game: v };
+  }
+
+  private launchBody(t: LaunchTarget): Record<string, string> { return t.tile !== undefined ? { tile: t.tile } : { game: t.game! }; }
+
+  /** Open an app or game on the box RIGHT NOW (no power checks). */
+  async launch(target: { tile?: unknown; game?: unknown }): Promise<Record<string, any>> {
+    return this.launcher('POST', '/v1/launch', this.launchBody(this.target(target)));
+  }
+
+  /**
+   * A tile tap. Checks the TV and the box; if both are up it opens the app at
+   * once (`{ready:true}`), otherwise it starts, or joins, the one power-on job
+   * that finishes by opening the app (`{job}`). Power not set up on this casa
+   * = just launch, as before.
+   */
+  async open(user: string, t: { tile?: unknown; game?: unknown }, label?: unknown): Promise<{ job: PowerJob; reused: boolean } | { ready: true; result: Record<string, any> }> {
+    const target = this.target(t);
+    if (typeof label === 'string' && label.trim()) target.label = label.trim().slice(0, 60);
+    if (this.runningJob()) return this.startJob(user, 'launch', target);
+    if (!this.capabilities().power) return { ready: true, result: await this.launcher('POST', '/v1/launch', this.launchBody(target)) };
+    const [tv, box] = await Promise.all([this.tvState(), this.boxState()]);
+    if (tv === 'on' && box.awake) return { ready: true, result: await this.launcher('POST', '/v1/launch', this.launchBody(target)) };
+    return this.startJob(user, 'launch', target);
   }
 
   /**
@@ -265,7 +356,6 @@ export class TvControl {
   }
 
   async home(): Promise<Record<string, any>> { return this.launcher('POST', '/v1/home'); }
-  async camera(): Promise<Record<string, any>> { return this.launcher('POST', '/v1/camera'); }
 
   /** One d-pad/remote key, optionally repeated (a held arrow). */
   async nav(user: string, key: unknown, repeat?: unknown): Promise<Record<string, any>> {
@@ -311,13 +401,16 @@ export class TvControl {
     const out: TvControlStatus = {
       name: this.cfg.name, configured,
       launcher: { ok: false, error: null, status: null }, now: null, activity: { kind: null, id: null, ready: null }, games: [], games_error: null, power: this.latest(),
+      tv: 'unknown', box: { awake: false, sleeping: null }, power_state: 'off',
     };
+    out.tv = await this.tvState();
+    out.power_state = out.tv === 'on' ? 'on' : 'off';
     if (!configured.launcher) {
       out.launcher.error = 'The TV box is not set up on this casa (CASA_TV_LAUNCHER_URL / CASA_TV_LAUNCHER_TOKEN).';
       return out;
     }
     const [st, gm] = await Promise.allSettled([this.launcher('GET', '/v1/status'), this.launcher('GET', '/v1/games')]);
-    if (st.status === 'fulfilled') { out.launcher = { ok: true, error: null, status: st.value }; out.activity = activityOf(st.value); }
+    if (st.status === 'fulfilled') { out.launcher = { ok: true, error: null, status: st.value }; out.activity = activityOf(st.value); out.box = boxOf(st.value); }
     else out.launcher.error = (st.reason as Error).message;
     if (gm.status === 'fulfilled') {
       const list = Array.isArray(gm.value) ? gm.value : Array.isArray(gm.value.games) ? gm.value.games : null;
@@ -327,13 +420,33 @@ export class TvControl {
           icon: typeof g.icon_url === 'string' || typeof g.icon === 'string' ? `/api/v1/tv/games/${encodeURIComponent(g.id)}/icon` : null,
         }));
         this.gameIds = { ids: new Set(out.games.map((g) => g.id)), at: this.now() };
+        this.lastGames = out.games;
       } else out.games_error = 'The TV box sent a games list casa could not read.';
+    } else if (!out.launcher.ok && this.lastGames.length) {
+      // A sleeping box has no list: show the last one so a tile tap can still wake it.
+      out.games = this.lastGames;
     } else out.games_error = (gm.reason as Error).message;
     if (st.status === 'fulfilled') out.now = nowLine(st.value, out.games);
     return out;
   }
 
   // --------------------------------------------------------- power jobs ---
+
+  /** The TV as Home Assistant reads it. Never throws: unknown is a state. */
+  async tvState(): Promise<'on' | 'off' | 'unknown'> {
+    if (!this.capabilities().power || this.cfg.haTvEntity === '') return 'unknown';
+    try {
+      const cur = await (await this.ha(`/api/states/${encodeURIComponent(this.cfg.haTvEntity)}`, { method: 'GET' }, 'TV state')).json() as any;
+      const v = String(cur?.state ?? '');
+      return v === 'on' || v === 'playing' || v === 'idle' || v === 'paused' ? 'on' : v === 'off' || v === 'standby' ? 'off' : 'unknown';
+    } catch { return 'unknown'; }
+  }
+
+  /** Is the TV box up: the launcher answers, is ready, and does not say it is asleep. Never throws. */
+  async boxState(): Promise<{ awake: boolean; sleeping: boolean | null }> {
+    if (!this.capabilities().launcher) return { awake: false, sleeping: null };
+    try { return boxOf(await this.launcher('GET', '/v1/status')); } catch { return { awake: false, sleeping: null }; }
+  }
 
   job(id: string): PowerJob | null { return this.jobs.get(id) ?? null; }
   private latest(): PowerJob | null {
@@ -347,63 +460,136 @@ export class TvControl {
     return null;
   }
 
-  /**
-   * Start (or join) a power/input job. The same action while one runs returns
-   * that job (`reused`), a different one is refused with 'busy'.
-   */
-  startJob(user: string, kind: PowerKind, hdmi = 2): { job: PowerJob; reused: boolean } {
-    const cap = this.capabilities();
-    if (kind === 'input' ? !cap.input : !cap.power) {
-      throw this.fail('not_configured', 'TV power is not set up on this casa (Home Assistant URL/token or the TV scripts are missing).');
+  private plan(kind: PowerKind, target: LaunchTarget | null): PowerJob['steps'] {
+    if (kind === 'off') {
+      return [
+        ...(this.cfg.boxSleep && this.capabilities().launcher ? [{ key: 'box_sleep' as const, label: 'Putting the TV box to sleep' }] : []),
+        { key: 'tv_off', label: 'Turning the TV off' },
+      ];
     }
+    return [
+      { key: 'tv_on', label: 'Turning the TV on' },
+      { key: 'tv_input', label: 'Switching the TV to the box' },
+      ...(this.capabilities().launcher ? [{ key: 'box_wake' as const, label: 'Waking the TV box' }] : []),
+      ...(target ? [{ key: 'open' as const, label: `Opening ${target.label ?? 'it'}` }] : []),
+    ];
+  }
+
+  /**
+   * Start (or join) a power job. ONE job at a time. Another tap that wants the
+   * TV on joins the running job (a tile tap hands it the app to open at the
+   * end); "off" while it is switching on, or the reverse, is refused as busy.
+   */
+  startJob(user: string, kind: PowerKind, target: LaunchTarget | null = null): { job: PowerJob; reused: boolean } {
+    const cap = this.capabilities();
+    if (!cap.power) throw this.fail('not_configured', 'TV power is not set up on this casa (Home Assistant URL/token or the TV scripts are missing).');
+    if (kind === 'launch' && !target) throw this.fail('bad_request', 'Send either tile or game.');
     const busy = this.runningJob();
     if (busy) {
-      if (busy.kind === kind) return { job: busy, reused: true };
-      throw this.fail('busy', `The TV is still ${busy.kind === 'off' ? 'switching off' : busy.kind === 'on' ? 'switching on' : 'changing input'}; wait for it to finish.`);
+      if ((busy.kind === 'off') !== (kind === 'off')) {
+        throw this.fail('busy', `The TV is still ${busy.kind === 'off' ? 'switching off' : 'switching on'}; wait for it to finish.`);
+      }
+      if (kind === 'launch' && target && busy.kind !== 'off' && busy.step !== 'open') {
+        busy.target = target;
+        if (!busy.steps.some((s) => s.key === 'open')) busy.steps.push({ key: 'open', label: `Opening ${target.label ?? 'it'}` });
+        else busy.steps = busy.steps.map((s) => (s.key === 'open' ? { ...s, label: `Opening ${target.label ?? 'it'}` } : s));
+      }
+      return { job: busy, reused: true };
     }
     const t = this.now();
     for (const [id, j] of this.jobs) if (j.state !== 'running' && t - j.updated > 3_600_000) this.jobs.delete(id);
+    const steps = this.plan(kind, kind === 'launch' ? target : null);
     const job: PowerJob = {
       id: `pw${t.toString(36)}${(++seq).toString(36)}`, kind, by: user, state: 'running',
-      step: kind === 'off' ? 'turning_off' : kind === 'on' ? 'turning_on' : 'selecting_input',
-      message: kind === 'off' ? 'Turning the TV off…' : kind === 'on' ? 'Turning the TV on…' : `Selecting HDMI ${hdmi}…`,
+      step: steps[0]!.key, steps, message: '', notes: [], target: kind === 'launch' ? target : null,
       error: null, signal_confirmed: false, created: t, updated: t,
     };
+    job.message = this.stepText(job, job.step);
     this.jobs.set(job.id, job);
-    const p = this.runJob(job, hdmi).finally(() => this.running.delete(job.id));
+    const p = this.runJob(job).finally(() => this.running.delete(job.id));
     this.running.set(job.id, p);
     return { job, reused: false };
   }
 
-  private set(job: PowerJob, step: PowerStep, message: string): void { job.step = step; job.message = message; job.updated = this.now(); }
-  private source(hdmi: number): string { return hdmi === 2 ? this.cfg.haInput : `HDMI ${hdmi}`; }
+  private stepText(job: PowerJob, step: PowerStep): string {
+    const label = job.steps.find((s) => s.key === step)?.label;
+    return label ? `${label}…` : '';
+  }
+  private set(job: PowerJob, step: PowerStep, message?: string): void { job.step = step; job.message = message ?? this.stepText(job, step); job.updated = this.now(); }
+  private note(job: PowerJob, text: string): void { job.notes.push(this.scrub(text)); job.updated = this.now(); }
 
-  private async runJob(job: PowerJob, hdmi: number): Promise<void> {
+  private async runJob(job: PowerJob): Promise<void> {
     try {
       if (job.kind === 'off') {
+        if (job.steps.some((s) => s.key === 'box_sleep')) { this.set(job, 'box_sleep'); await this.boxSleep(job); }
+        this.set(job, 'tv_off');
         await this.haScript(this.cfg.haOffScript, {}, "Couldn't turn the TV off");
         job.state = 'done';
-        this.set(job, 'done', 'Off command sent. The TV may take a moment to switch off.');
-      } else {
-        if (job.kind === 'on') {
-          await this.haScript(this.cfg.haPowerScript, {}, "Couldn't turn on the TV");
-          this.set(job, 'waiting', 'TV is starting up…');
-          if (this.cfg.inputDelayMs > 0) await this.sleep(this.cfg.inputDelayMs);
-          if (this.cfg.haInputScript === '' || !this.capabilities().input) {
-            job.state = 'done';
-            this.set(job, 'done', 'On command sent. Pick the input on the TV yourself; signal not confirmed.');
-            return;
-          }
-        }
-        this.set(job, 'selecting_input', `Selecting HDMI ${hdmi}…`);
-        await this.haScript(this.cfg.haInputScript, { source: this.source(hdmi) }, `Couldn't switch the TV to HDMI ${hdmi}`);
-        job.state = 'done';
-        this.set(job, 'done', `Sent: on, HDMI ${hdmi}. Signal not confirmed: check the picture on the TV.`);
+        this.set(job, 'done', 'The TV is off.');
+        return;
       }
+      // On, or on-then-open. Each step is skipped when it is already true.
+      this.set(job, 'tv_on');
+      if ((await this.tvState()) !== 'on') {
+        await this.haScript(this.cfg.haPowerScript, {}, "Couldn't turn on the TV");
+        if (this.cfg.inputDelayMs > 0) await this.sleep(this.cfg.inputDelayMs);
+      }
+      this.set(job, 'tv_input');
+      if (this.cfg.haInputScript === '' || !this.capabilities().input) this.note(job, "The TV's input isn't set up: pick the TV box on the TV yourself.");
+      else await this.haScript(this.cfg.haInputScript, { source: this.cfg.haInput }, "Couldn't switch the TV to the TV box");
+      if (job.steps.some((s) => s.key === 'box_wake')) { this.set(job, 'box_wake'); await this.boxWake(job); }
+      // A tap that joined while this ran may have added the app to open.
+      if (job.target) {
+        this.set(job, 'open', `Opening ${job.target.label ?? 'it'}…`);
+        await this.launcher('POST', '/v1/launch', this.launchBody(job.target));
+      }
+      job.state = 'done';
+      this.set(job, 'done', job.target ? `${job.target.label ?? 'It'} is open.` : 'The TV and the TV box are on.');
     } catch (e) {
       job.state = 'failed';
-      job.error = { code: e instanceof TvControlError ? e.code : 'ha_error', reason: this.scrub((e as Error).message) };
+      const code = e instanceof TvControlError ? e.code : 'ha_error';
+      job.error = { code, reason: this.scrub((e as Error).message), step: job.step };
       this.set(job, 'failed', job.error.reason);
+    }
+  }
+
+  /**
+   * BOX WAKE (isolated hook). If the launcher already answers the box is awake:
+   * nothing to do. Otherwise, with tv.box_mac configured, send Wake-on-LAN
+   * (to tv.box_broadcast); with none, just wait. Either way wait up to
+   * boxWakeWaitMs (90 s) for the launcher; never answering fails the job with
+   * "TV box didn't wake". Supplying the MAC later is a config change only.
+   */
+  private async boxWake(job: PowerJob): Promise<void> {
+    if ((await this.boxState()).awake) return;
+    const polls = Math.max(1, Math.ceil(this.cfg.boxWakeWaitMs / this.cfg.boxWakePollMs));
+    const wake = async () => {
+      try { await this.wol(this.cfg.boxMac, this.cfg.boxBroadcast); }
+      catch (e) { this.note(job, `Wake-on-LAN couldn't be sent (${(e as Error).message}).`); }
+    };
+    if (this.cfg.boxMac !== '') await wake();
+    else this.note(job, 'No wake address is set for the TV box, so casa is waiting for it to wake by itself.');
+    for (let i = 1; i <= polls; i++) {
+      await this.sleep(this.cfg.boxWakePollMs);
+      if ((await this.boxState()).awake) return;
+      // The packet can be missed while the box is still shutting down: repeat it now and then.
+      if (this.cfg.boxMac !== '' && i % 10 === 0) await wake();
+    }
+    throw this.fail('box_not_waking', `The TV box didn't wake (no answer in ${Math.round(this.cfg.boxWakeWaitMs / 1000)} s). Check it is plugged in, then try again.`);
+  }
+
+  /**
+   * BOX SLEEP (isolated hook), only when tv.box_sleep is on: POST /v1/sleep
+   * {now:true}. A box without it (404/501) or one that does not answer is
+   * skipped with a note: the TV still goes off.
+   */
+  private async boxSleep(job: PowerJob): Promise<void> {
+    try {
+      await this.launcher('POST', '/v1/sleep', { now: true });
+    } catch (e) {
+      if (e instanceof TvControlError && e.code === 'endpoint_missing') this.note(job, "The TV box can't be put to sleep yet, so it was left on.");
+      else if (e instanceof TvControlError && e.code === 'launcher_unreachable') this.note(job, "The TV box didn't answer, so it wasn't put to sleep.");
+      else throw e;
     }
   }
 
@@ -453,6 +639,17 @@ export class TvControl {
     await svc('volume_mute', { is_volume_muted: muted });
     return { ok: true, action: 'mute', muted };
   }
+}
+
+/**
+ * Is the box up, from /v1/status. Tolerant of the launcher's sleep block (not
+ * all boxes have it yet): `sleep.sleeping` / `sleep.asleep` true, or a state of
+ * "sleeping"/"asleep", means asleep; no block means unknown (null).
+ */
+export function boxOf(st: Record<string, any>): { awake: boolean; sleeping: boolean | null } {
+  const sl = st.sleep && typeof st.sleep === 'object' ? st.sleep : null;
+  const sleeping = sl ? (sl.sleeping === true || sl.asleep === true || /^(sleeping|asleep)$/i.test(String(sl.state ?? ''))) : null;
+  return { awake: sleeping !== true && st.ready !== false, sleeping };
 }
 
 /** What the box says it is doing (/v1/status: activity, activity_kind, ready). */

@@ -36,26 +36,26 @@
  * Times are 12-hour, explicitly (`hour12: true`) — a 24-hour browser locale
  * does not get to make this the one page in the house that reads 17:04.
  */
-import { attachBase, attachLabels, warmAround, whenSettled } from './map-tiles.js?v=77';
-import { svg } from './icons.js?v=77';
-import { createMotion } from './pin-motion.js?v=77';
-import { createSelection, mapPeople, needsNudge, swipeOutcome } from './map-select.js?v=77';
+import { attachBase, attachLabels, warmAround, whenSettled } from './map-tiles.js?v=78';
+import { svg } from './icons.js?v=78';
+import { createMotion } from './pin-motion.js?v=78';
+import { createSelection, mapPeople, needsNudge, swipeOutcome } from './map-select.js?v=78';
 /* Places are their own vocabulary — a kind key, not a glyph name. See
    places.js for why the two are kept apart, and why Gym draws `exercise`
    rather than a dumbbell that collapses to a slash at picker size. This
    module must never map a kind to a glyph itself. */
-import { PLACE_KINDS, placeGlyph } from './places.js?v=77';
-import { badgeGlyph, burst, cheersDue, funCardHtml, loadSeen, moodBadgeHtml, moodOf, saveSeen, statusBubbleHtml, statusChipHtml, toastText } from './fun-view.js?v=77';
-import { esc, statsHtml } from './parts.js?v=77';
-import { offlineLine, isOffline } from './connection.js?v=77';
-import { createMessages } from './map-messages.js?v=77';
-import { createFind, collarSince } from './pet-find.js?v=77';
-import { createLiveShare } from './on-my-way.js?v=77';
-import { fmtShortDistance, fmtSpeed } from './units.js?v=77';
+import { PLACE_KINDS, placeGlyph } from './places.js?v=78';
+import { badgeGlyph, burst, cheersDue, funCardHtml, loadSeen, moodBadgeHtml, moodOf, saveSeen, statusBubbleHtml, statusChipHtml, toastText } from './fun-view.js?v=78';
+import { esc, statsHtml } from './parts.js?v=78';
+import { offlineLine, isOffline } from './connection.js?v=78';
+import { createMessages } from './map-messages.js?v=78';
+import { createFind, collarSince } from './pet-find.js?v=78';
+import { createLiveShare } from './on-my-way.js?v=78';
+import { fmtShortDistance, fmtSpeed } from './units.js?v=78';
 /* The line itself: loose readings dropped, split at silences, thinned and
    curved. Pure arithmetic, kept in its own module so it is testable alone. */
-import { GAP_MS, goodFixes, routeLine } from './route-line.js?v=77';
-import { fanOffsets, glyphHtml, glyphKind, lookSheetHtml, photoFailed, photoRowHtml, previewHtml, ringHue, shortAgo } from './map-look.js?v=77';
+import { GAP_MS, goodFixes, routeLine } from './route-line.js?v=78';
+import { fanOffsets, glyphHtml, glyphKind, lookSheetHtml, photoFailed, photoRowHtml, previewHtml, ringHue, shortAgo } from './map-look.js?v=78';
 
 /* One hue per person, so the dot on the map and the row in the dock are
    plainly the same object. Red and amber are left out on purpose: in this app
@@ -1915,9 +1915,9 @@ function loadLeaflet() {
   leafletLoading = new Promise((resolve, reject) => {
     const css = document.createElement('link');
     css.rel = 'stylesheet';
-    css.href = '/assets/vendor/leaflet.css?v=77';
+    css.href = '/assets/vendor/leaflet.css?v=78';
     const js = document.createElement('script');
-    js.src = '/assets/vendor/leaflet.js?v=77';
+    js.src = '/assets/vendor/leaflet.js?v=78';
     let pending = 2;
     const done = () => { if (--pending === 0) (window.L ? resolve(window.L) : reject(new Error('leaflet defined no L'))); };
     css.onload = done;
