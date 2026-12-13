@@ -48,6 +48,10 @@ export interface TvControlConfig extends TvConfig {
   boxWakeWaitMs: number;
   /** Gap between launcher checks while waiting, ms. */
   boxWakePollMs: number;
+  /** After the launcher answers, how long the box gets to turn the TV on and pick its input itself, ms. */
+  boxTvWaitMs: number;
+  /** After "sleep now", how long the TV gets to read off before casa turns it off itself, ms. */
+  boxOffWaitMs: number;
 }
 
 /** The `tv:` block of config/home.yaml (src/config.ts loadTv): box_mac, box_broadcast, box_sleep. */
@@ -69,6 +73,8 @@ export function tvControlConfigFromEnv(e: NodeJS.ProcessEnv = process.env, file:
     boxSleep: /^(1|true|yes|on)$/i.test(String(e.CASA_TV_BOX_SLEEP ?? file.box_sleep ?? '')),
     boxWakeWaitMs: n(e.CASA_TV_BOX_WAKE_WAIT_MS, 90_000),
     boxWakePollMs: Math.max(1, n(e.CASA_TV_BOX_WAKE_POLL_MS, 3_000)),
+    boxTvWaitMs: n(e.CASA_TV_BOX_TV_WAIT_MS, 25_000),
+    boxOffWaitMs: n(e.CASA_TV_BOX_OFF_WAIT_MS, 10_000),
   };
 }
 
@@ -98,7 +104,7 @@ export class TvControlError extends Error {
 
 export type PowerKind = 'on' | 'off' | 'launch';
 /** The step a job is on. */
-export type PowerStep = 'box_sleep' | 'tv_off' | 'tv_on' | 'tv_input' | 'box_wake' | 'open' | 'done' | 'failed';
+export type PowerStep = 'box_sleep' | 'tv_off' | 'tv_on' | 'tv_input' | 'box_wake' | 'tv_wait' | 'open' | 'done' | 'failed';
 
 /** What a launch job opens once the TV and the box are up. */
 export interface LaunchTarget { tile?: string; game?: string; label?: string }
@@ -496,13 +502,32 @@ export class TvControl {
   // --------------------------------------------------------- power jobs ---
 
   /** The TV as Home Assistant reads it. Never throws: unknown is a state. */
-  async tvState(): Promise<'on' | 'off' | 'unknown'> {
-    if (!this.capabilities().power || this.cfg.haTvEntity === '') return 'unknown';
+  async tvState(): Promise<'on' | 'off' | 'unknown'> { return (await this.tvInfo()).state; }
+
+  /** The TV and, when Home Assistant says, the input it shows ('' = not said). Never throws. */
+  async tvInfo(): Promise<{ state: 'on' | 'off' | 'unknown'; source: string }> {
+    if (!this.capabilities().power || this.cfg.haTvEntity === '') return { state: 'unknown', source: '' };
     try {
       const cur = await (await this.ha(`/api/states/${encodeURIComponent(this.cfg.haTvEntity)}`, { method: 'GET' }, 'TV state')).json() as any;
       const v = String(cur?.state ?? '');
-      return v === 'on' || v === 'playing' || v === 'idle' || v === 'paused' ? 'on' : v === 'off' || v === 'standby' ? 'off' : 'unknown';
-    } catch { return 'unknown'; }
+      const src = cur?.attributes?.source;
+      return {
+        state: v === 'on' || v === 'playing' || v === 'idle' || v === 'paused' ? 'on' : v === 'off' || v === 'standby' ? 'off' : 'unknown',
+        source: typeof src === 'string' ? src.trim() : '',
+      };
+    } catch { return { state: 'unknown', source: '' }; }
+  }
+
+  /** What the box last did to the TV (/v1/status sleep.tv, else GET /v1/sleep). null = the box says nothing. */
+  async boxTvRecord(): Promise<{ last_action: string; ok: boolean; at: number; input_selected: boolean } | null> {
+    let rec: any = null;
+    try { const st = await this.launcher('GET', '/v1/status'); rec = st?.sleep?.tv ?? null; } catch { return null; }
+    if (!rec) { try { const sl = await this.launcher('GET', '/v1/sleep'); rec = sl?.tv ?? sl?.sleep?.tv ?? null; } catch { /* an old box */ } }
+    if (!rec || typeof rec !== 'object') return null;
+    let ts = Number(rec.ts);
+    if (!Number.isFinite(ts) && typeof rec.ts_iso === 'string') ts = Date.parse(rec.ts_iso) / 1000;
+    if (!Number.isFinite(ts)) return null;
+    return { last_action: String(rec.last_action ?? ''), ok: rec.ok === true, at: ts > 1e12 ? ts : ts * 1000, input_selected: rec.input_selected === true || rec.input_selected === 'HDMI 2' };
   }
 
   /** Is the TV box up: the launcher answers, is ready, and does not say it is asleep. Never throws. */
@@ -527,13 +552,14 @@ export class TvControl {
     if (kind === 'off') {
       return [
         ...(this.cfg.boxSleep && this.capabilities().launcher ? [{ key: 'box_sleep' as const, label: 'Putting the TV box to sleep' }] : []),
-        { key: 'tv_off', label: 'Turning the TV off' },
+        { key: 'tv_off', label: this.cfg.boxSleep && this.capabilities().launcher ? 'Making sure the TV is off' : 'Turning the TV off' },
       ];
     }
+    // The box is primary: it turns the TV on and picks its input itself. casa's own TV steps are added only if it did not.
+    const box = this.capabilities().launcher;
     return [
-      { key: 'tv_on', label: 'Turning the TV on' },
-      { key: 'tv_input', label: 'Switching the TV to the box' },
-      ...(this.capabilities().launcher ? [{ key: 'box_wake' as const, label: 'Waking the TV box' }] : []),
+      ...(box ? [{ key: 'box_wake' as const, label: 'Waking the TV box' }, { key: 'tv_wait' as const, label: 'Waiting for the TV' }]
+        : [{ key: 'tv_on' as const, label: 'Turning the TV on' }, { key: 'tv_input' as const, label: 'Switching the TV to the box' }]),
       ...(target ? [{ key: 'open' as const, label: `Opening ${target.label ?? 'it'}` }] : []),
     ];
   }
@@ -583,24 +609,16 @@ export class TvControl {
 
   private async runJob(job: PowerJob): Promise<void> {
     try {
-      if (job.kind === 'off') {
-        if (job.steps.some((s) => s.key === 'box_sleep')) { this.set(job, 'box_sleep'); await this.boxSleep(job); }
-        this.set(job, 'tv_off');
-        await this.haScript(this.cfg.haOffScript, {}, "Couldn't turn the TV off");
-        job.state = 'done';
-        this.set(job, 'done', 'The TV is off.');
-        return;
+      if (job.kind === 'off') { await this.runOff(job); return; }
+      // On, or on-then-open. The box wakes first and turns the TV on itself; casa steps in only if it did not.
+      if (job.steps.some((s) => s.key === 'box_wake')) {
+        this.set(job, 'box_wake');
+        const woke = await this.boxWake(job);
+        this.set(job, 'tv_wait');
+        await this.waitForBoxTv(job, woke);
+      } else {
+        await this.casaTvOn(job, true, true);
       }
-      // On, or on-then-open. Each step is skipped when it is already true.
-      this.set(job, 'tv_on');
-      if ((await this.tvState()) !== 'on') {
-        await this.haScript(this.cfg.haPowerScript, {}, "Couldn't turn on the TV");
-        if (this.cfg.inputDelayMs > 0) await this.sleep(this.cfg.inputDelayMs);
-      }
-      this.set(job, 'tv_input');
-      if (this.cfg.haInputScript === '' || !this.capabilities().input) this.note(job, "The TV's input isn't set up: pick the TV box on the TV yourself.");
-      else await this.haScript(this.cfg.haInputScript, { source: this.cfg.haInput }, "Couldn't switch the TV to the TV box");
-      if (job.steps.some((s) => s.key === 'box_wake')) { this.set(job, 'box_wake'); await this.boxWake(job); }
       // A tap that joined while this ran may have added the app to open.
       if (job.target) {
         this.set(job, 'open', `Opening ${job.target.label ?? 'it'}…`);
@@ -620,11 +638,12 @@ export class TvControl {
    * BOX WAKE (isolated hook). If the launcher already answers the box is awake:
    * nothing to do. Otherwise, with tv.box_mac configured, send Wake-on-LAN
    * (to tv.box_broadcast); with none, just wait. Either way wait up to
-   * boxWakeWaitMs (90 s) for the launcher; never answering fails the job with
+   * boxWakeWaitMs (90 s) for the launcher (resolves to when the wake began, null if it was already awake); never answering fails the job with
    * "TV box didn't wake". Supplying the MAC later is a config change only.
    */
-  private async boxWake(job: PowerJob): Promise<void> {
-    if ((await this.boxState()).awake) return;
+  private async boxWake(job: PowerJob): Promise<number | null> {
+    if ((await this.boxState()).awake) return null;
+    const startedAt = this.now();
     const polls = Math.max(1, Math.ceil(this.cfg.boxWakeWaitMs / this.cfg.boxWakePollMs));
     const wake = async () => {
       try { await this.wol(this.cfg.boxMac, this.cfg.boxBroadcast); }
@@ -634,7 +653,7 @@ export class TvControl {
     else this.note(job, 'No wake address is set for the TV box, so casa is waiting for it to wake by itself.');
     for (let i = 1; i <= polls; i++) {
       await this.sleep(this.cfg.boxWakePollMs);
-      if ((await this.boxState()).awake) return;
+      if ((await this.boxState()).awake) return startedAt;
       // The packet can be missed while the box is still shutting down: repeat it now and then.
       if (this.cfg.boxMac !== '' && i % 10 === 0) await wake();
     }
@@ -646,13 +665,91 @@ export class TvControl {
    * {now:true}. A box without it (404/501) or one that does not answer is
    * skipped with a note: the TV still goes off.
    */
-  private async boxSleep(job: PowerJob): Promise<void> {
+  private async boxSleep(job: PowerJob): Promise<boolean> {
     try {
       await this.launcher('POST', '/v1/sleep', { now: true });
+      return true;
     } catch (e) {
       if (e instanceof TvControlError && e.code === 'endpoint_missing') this.note(job, "The TV box can't be put to sleep yet, so it was left on.");
       else if (e instanceof TvControlError && e.code === 'launcher_unreachable') this.note(job, "The TV box didn't answer, so it wasn't put to sleep.");
       else throw e;
+      return false;
+    }
+  }
+
+  /** OFF. The box turns the TV off as it goes to sleep; casa checks the TV really reads off and does it itself if not. */
+  private async runOff(job: PowerJob): Promise<void> {
+    let boxDid = false;
+    if (job.steps.some((s) => s.key === 'box_sleep')) { this.set(job, 'box_sleep'); boxDid = await this.boxSleep(job); }
+    this.set(job, 'tv_off');
+    if (boxDid) {
+      const polls = Math.ceil(this.cfg.boxOffWaitMs / this.cfg.boxWakePollMs) + 1;
+      for (let i = 0; i < polls; i++) {
+        await this.sleep(i === 0 ? Math.min(1_000, this.cfg.boxWakePollMs) : this.cfg.boxWakePollMs);
+        if ((await this.tvState()) === 'off') { job.state = 'done'; this.set(job, 'done', 'The TV and the TV box are off.'); return; }
+      }
+      this.note(job, "The TV box didn't turn the TV off; Casa did.");
+      this.set(job, 'tv_off', 'Turning the TV off myself…');
+    }
+    await this.haScript(this.cfg.haOffScript, {}, "Couldn't turn the TV off");
+    let seen = await this.tvState();
+    for (let i = 0; i < 3 && seen === 'on'; i++) { await this.sleep(2_000); seen = await this.tvState(); }
+    if (seen === 'on') throw this.fail('ha_error', 'The TV still shows as on after turning it off. Try again.');
+    if (seen === 'unknown') this.note(job, "casa couldn't check that the TV went off.");
+    job.state = 'done';
+    this.set(job, 'done', seen === 'off' ? 'The TV is off.' : 'The TV was told to turn off.');
+  }
+
+  /** Put a step in the job's list before "open" (once). */
+  private addStep(job: PowerJob, key: PowerStep, label: string): void {
+    if (job.steps.some((s) => s.key === key)) return;
+    const at = job.steps.findIndex((s) => s.key === 'open');
+    job.steps.splice(at < 0 ? job.steps.length : at, 0, { key, label });
+  }
+
+  /**
+   * Wait (up to boxTvWaitMs) for the box's own TV handling after it woke: the TV
+   * on and its input the box's, from Home Assistant or from the box's own TV
+   * record (ok, and newer than the wake). Then, only if it is still not so,
+   * casa does it. A box that was already awake never turns the TV on by itself,
+   * so there is nothing to wait for.
+   */
+  private async waitForBoxTv(job: PowerJob, wokeAt: number | null): Promise<void> {
+    const polls = Math.ceil(this.cfg.boxTvWaitMs / this.cfg.boxWakePollMs);
+    let tvOn = false, inputOk = false;
+    for (let i = 0; i <= (wokeAt === null ? 0 : polls); i++) {
+      if (i > 0) await this.sleep(this.cfg.boxWakePollMs);
+      const info = await this.tvInfo();
+      const rec = wokeAt === null ? null : await this.boxTvRecord();
+      const fresh = !!rec && rec.ok && rec.at >= wokeAt! && (rec.last_action === 'on' || rec.last_action === 'input');
+      tvOn = info.state === 'on' || (info.state === 'unknown' && fresh);
+      inputOk = info.source !== '' ? info.source.toLowerCase() === this.cfg.haInput.toLowerCase()
+        : fresh && (rec!.last_action === 'input' || rec!.input_selected);
+      if (tvOn && inputOk) return;
+    }
+    await this.casaTvOn(job, !tvOn, !inputOk, wokeAt !== null);
+  }
+
+  /** casa's own TV power / input, the fallback (and the only way when there is no box). */
+  private async casaTvOn(job: PowerJob, power: boolean, input: boolean, boxTried = false): Promise<void> {
+    if (!boxTried) {
+      // No box to do it (or it was already awake): look at the TV ourselves.
+      const info = await this.tvInfo();
+      power = info.state !== 'on';
+      input = !(info.state === 'on' && info.source !== '' && info.source.toLowerCase() === this.cfg.haInput.toLowerCase());
+    }
+    if (boxTried) this.note(job, power ? "The TV box didn't turn the TV on; Casa did." : "The TV box didn't switch the TV to its input; Casa did.");
+    if (power) {
+      this.addStep(job, 'tv_on', 'Turning the TV on myself');
+      this.set(job, 'tv_on', boxTried ? 'Turning the TV on myself…' : undefined);
+      await this.haScript(this.cfg.haPowerScript, {}, "Couldn't turn on the TV");
+      if (this.cfg.inputDelayMs > 0) await this.sleep(this.cfg.inputDelayMs);
+    }
+    if (input) {
+      this.addStep(job, 'tv_input', 'Switching the TV to the box');
+      this.set(job, 'tv_input');
+      if (this.cfg.haInputScript === '' || !this.capabilities().input) this.note(job, "The TV's input isn't set up: pick the TV box on the TV yourself.");
+      else await this.haScript(this.cfg.haInputScript, { source: this.cfg.haInput }, "Couldn't switch the TV to the TV box");
     }
   }
 

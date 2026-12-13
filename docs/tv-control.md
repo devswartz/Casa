@@ -52,8 +52,8 @@ colour sits in tokens at the top of tv.css.
 
 | | Steps (the page shows these, from the job's own `steps`) |
 |---|---|
-| **On** | `tv_on` Home Assistant `script.tv_power_on_safe` (skipped if HA already says the TV is on) -> `tv_input` `script.tv_select_input` with the box's input (`CASA_TV_HA_INPUT`, default `HDMI 2`; internal, never shown) -> `box_wake` wake the box and wait for the launcher |
-| **Off** | `box_sleep` (only if `tv.box_sleep` is on) -> `tv_off` `script.tv_off` |
+| **On** | **The box is primary and turns the TV on itself.** `box_wake` wake the box (WoL if it does not answer) and wait for the launcher (90 s) -> `tv_wait` "Waiting for the TV": up to ~25 s (`CASA_TV_BOX_TV_WAIT_MS`) for the box's own TV handling, then **only if needed** the fallback steps `tv_on` ("Turning the TV on myself": HA `script.tv_power_on_safe`) and/or `tv_input` (`script.tv_select_input` with `CASA_TV_HA_INPUT`, default `HDMI 2`; never shown). With no launcher configured the job is just `tv_on` -> `tv_input`. |
+| **Off** | `box_sleep` (only if `tv.box_sleep` is on): `POST /v1/sleep {now:true}`, the box turns the TV off via Roku ECP and suspends -> `tv_off` "Making sure the TV is off": the TV must read off within ~10 s (`CASA_TV_BOX_OFF_WAIT_MS`), else casa runs `script.tv_off` itself and notes it. Casa **never says off unless it read the TV as off**. |
 | **Tap an app** | If HA says the TV is on **and** the launcher answers: open it at once (`200 {ok}`, no job). Otherwise start (or join) the On job with a final `open` step (`202` job). Power not set up on this casa: just open it. |
 
 One job at a time. A second tap while it runs **joins** it (a later tile tap
@@ -62,24 +62,41 @@ on, or the reverse, is `409 busy`. The power button's state is HA's reading of
 the TV (`power_state`); the box has its own `box:{awake,sleeping}` (awake = the
 launcher answers, is `ready`, and does not say it sleeps).
 
-### Box wake (isolated hook: `TvControl.boxWake`)
+### Box wake and the box's own TV handling (`boxWake`, `waitForBoxTv`)
 
-If the launcher already answers there is nothing to do. Otherwise: with
+If the launcher already answers there is nothing to wake. Otherwise: with
 `tv.box_mac` set, send Wake-on-LAN (magic packet, UDP 9 and 7, to
 `tv.box_broadcast`, repeated every ~30 s while waiting); with none, add the note
 "waiting for it to wake by itself". Then poll the launcher every 3 s for up to 90 s.
 Never answering fails the job at `box_wake`: "The TV box didn't wake (no answer in
-90 s)...". Supplying the MAC later is a config change only.
+90 s)...".
 
-### Box sleep (isolated hook: `TvControl.boxSleep`)
+After a wake the box (not casa) turns the TV on at ~12-13 s and selects HDMI 2 at
+~16-17 s (it never sends a power key if the TV is already on; it sends nothing if
+already on HDMI 2). casa polls every 3 s for up to ~25 s for: the TV on **and** the
+input right, read from Home Assistant (state, `source` attribute = `CASA_TV_HA_INPUT`)
+**or** from the box's own TV record (`/v1/status` `sleep.tv`, else `GET /v1/sleep`:
+`last_action` `input`, or `on` with `input_selected`, `ok:true`, `ts` newer than the
+wake). Still not so afterwards -> casa drives the missing part (power and/or input)
+with its existing scripts and notes "The TV box didn't turn the TV on; Casa did." (or
+"...didn't switch the TV to its input; Casa did."). If the box was **already awake**
+(someone turned the TV off), it will not act by itself, so casa goes straight to its
+scripts with no wait and no note. If HA shows the TV on and its input is not said by
+HA, casa sends the input (idempotent). The box's raw TV record is never shown on the
+page.
 
-Only when `tv.box_sleep` is true (default **false**, until a supervised test):
-`POST /v1/sleep {now:true}` before the TV goes off. A box without it (404/501) or
-that does not answer is skipped with a note ("The TV box can't be put to sleep
-yet, so it was left on."), and the TV still goes off. Any other refusal fails the
-job at `box_sleep` and the TV is left alone. The launcher's sleep block in
-`/v1/status` (`sleep.sleeping` / `sleep.asleep` / `sleep.state: sleeping|asleep`)
-is read tolerantly; no block = unknown.
+### Box sleep and TV off (`boxSleep`, `runOff`)
+
+Only when `tv.box_sleep` is true (the kill switch; default **false**): `POST
+/v1/sleep {now:true}` (TV off in ~0.8 s, box silent in ~4.4 s). Then the TV state is
+polled (first after 1 s, then every 3 s, ~10 s); off -> "The TV and the TV box are
+off." Not off -> note "The TV box didn't turn the TV off; Casa did.", run
+`script.tv_off`, and read the TV again: still on -> the job FAILS ("still shows as
+on"); HA unknown -> done with a note that casa couldn't check. A launcher that does
+not answer (or is old: 404/501) is a note ("The TV box didn't answer, so it wasn't
+put to sleep.") and casa turns the TV off itself. Any other refusal fails the job at
+`box_sleep` and the TV is left alone. With `box_sleep` false: TV off only, as before,
+and also verified. The box sleeps itself after 30 min of no input (nothing playing).
 
 ### Config (`tv:` block of config/home.yaml, read by `loadTv` in src/config.ts)
 
@@ -90,7 +107,7 @@ tv:
   box_sleep: true                  # "Off" also puts the box to sleep (default false)
 ```
 Env overrides: `CASA_TV_BOX_MAC`, `CASA_TV_BOX_BROADCAST`, `CASA_TV_BOX_SLEEP`,
-`CASA_TV_BOX_WAKE_WAIT_MS` (90000), `CASA_TV_BOX_WAKE_POLL_MS` (3000). A malformed
+`CASA_TV_BOX_WAKE_WAIT_MS` (90000), `CASA_TV_BOX_WAKE_POLL_MS` (3000), `CASA_TV_BOX_TV_WAIT_MS` (25000), `CASA_TV_BOX_OFF_WAIT_MS` (10000). A malformed
 MAC stops casa from starting rather than failing at night. Tiles survive a sleeping
 box because casa remembers the last games list (until casa restarts; icons need the
 box, so they show as letters until it is awake).
@@ -129,7 +146,7 @@ Built by `TvControl.displayOf` into `status.display` (`tv`, `box`: `{dot, word, 
 ## casa API (`/api/v1/tv`, all audited: who and what, never tokens or typed text)
 
 - `GET status` -> `{name, configured:{launcher,power,input,volume,nav,text}, launcher:{ok,error,status}, now, activity:{kind,id,ready}, games:[{id,title,icon}], games_error, power: job|null, tv: on|off|unknown, box:{awake,sleeping}, power_state: on|off, display}`. An unreachable box is `launcher.ok=false` with the reason.
-- `POST power {action:"on"|"off"}` -> `202` job; `GET power/:id` polls. Job: `{id, kind: on|off|launch, state: running|done|failed, step: box_sleep|tv_off|tv_on|tv_input|box_wake|open|done|failed, steps:[{key,label}], message, notes[], target, error:{code,reason,step}, signal_confirmed:false}`. One job at a time; the same kind joins it, the opposite is `409 busy`. HA "on" is not proof of picture (`signal_confirmed` stays false). `POST input` and `POST camera` are gone.
+- `POST power {action:"on"|"off"}` -> `202` job; `GET power/:id` polls. Job: `{id, kind: on|off|launch, state: running|done|failed, step: box_sleep|tv_off|tv_on|tv_input|box_wake|tv_wait|open|done|failed, steps:[{key,label}], message, notes[], target, error:{code,reason,step}, signal_confirmed:false}`. One job at a time; the same kind joins it, the opposite is `409 busy`. HA "on" is not proof of picture (`signal_confirmed` stays false). `POST input` and `POST camera` are gone.
 - `POST launch {tile}|{game}[, label]` -> `200 {ok}` when the TV and box are already on, else `202` job (the On job ending with `open`; `label` is only for the step text, never sent to the box). `POST home`, `POST nav {key, repeat?}`, `POST text {text}` (<=200 chars), `POST volume {action: up|down|mute}` (mute toggles from HA's current state).
 - Errors: `{error, service:"tv", reason}`: 400 bad request, 429 rate limit (casa's or the box's), 409 busy / the box can't do that here, 404 no such game icon, 501 box lacks the endpoint, 502 box/HA unreachable or refused, 503 not configured / box not ready, 504 `box_not_waking`.
 
