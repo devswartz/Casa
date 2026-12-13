@@ -225,3 +225,18 @@ test('UI: New session offers the sleeping machine; starting there wakes it (no b
   assert.match(newHtml(ov(sleeper()), {}), /Starting wakes it/);
   assert.match(newHtml(ov({ ...sleeper({}, { wake: null }) }), {}), /No runner is online/);
 });
+
+test('sendWakePacket (the TV box): the default waker sends it with the box address; offline / too old / no waker are plain refusals', async () => {
+  const { hub, url } = await setup();
+  const box = { mac: '6c:4b:90:b0:a3:57', broadcast: '192.168.12.255', ip: '192.168.12.112' };
+  await assert.rejects(hub.sendWakePacket(box), /ct105, which sends them on the LAN, is offline/);
+  const ct = await runner(url, 'ct105', { onReq: okWaker });
+  assert.deepEqual(await hub.sendWakePacket(box), { by: 'ct105', sent: 2 }, 'the waker of the first CASA_CLAUDE_WAKE entry');
+  assert.deepEqual(ct.wakeReqs().at(-1).args, box, 'the box address goes with it, for the directed packet');
+  await assert.rejects(hub.sendWakePacket(box, 'homepc'), /homepc, which sends them on the LAN, is offline/);
+  const none = await setup({ wake: '' });
+  await assert.rejects(none.hub.sendWakePacket(box), /no runner on the LAN is set to send them/);
+  const old = await setup();
+  await runner(old.url, 'ct105', { features: ['accounts1'] });
+  await assert.rejects(old.hub.sendWakePacket(box), /predates wake/);
+});

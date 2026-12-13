@@ -35,7 +35,7 @@ import * as agentLogin from './agentlogin.js';
 import { Media, mediaConfigFromEnv } from './movies.js';
 import { registerMoviesRoutes } from './movies-routes.js';
 import { TvPlay, tvConfigFromEnv } from './tv-play.js';
-import { TvControl, tvControlConfigFromEnv } from './tv-control.js';
+import { TvControl, tvControlConfigFromEnv, type WolRelay } from './tv-control.js';
 import { registerTvRoutes } from './tv-routes.js';
 import { Books, booksConfigFromEnv } from './books.js';
 import { registerBooksRoutes } from './books-routes.js';
@@ -58,6 +58,8 @@ export interface Deps {
   tv?: TvPlay;
   /** TV remote (src/tv-control.ts). Built from the environment when not handed one (tests do). */
   tvControl?: TvControl;
+  /** Sends the TV box's magic packet from a runner on the LAN (server.ts: ClaudeHub.sendWakePacket). */
+  tvWakeRelay?: WolRelay;
   /** Audiobooks. Built from the environment when not handed one (tests do). */
   books?: Books;
   /** Map icons. Absent (older tests): every row is served with no icon. */
@@ -471,7 +473,7 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
   if (tv) app.addHook('onClose', async () => tv.close());
   registerMoviesRoutes(app, { media: mb.media, audit, gate, signingSecret: mb.secret, tv });
   // The TV remote (More -> TV); the demo gets an unconfigured one, which says so.
-  registerTvRoutes(app, { tv: deps.tvControl ?? new TvControl(tvControlConfigFromEnv(mb.demo ? {} : process.env, mb.demo ? {} : loadTv())), audit, gate });
+  registerTvRoutes(app, { tv: deps.tvControl ?? new TvControl(tvControlConfigFromEnv(mb.demo ? {} : process.env, mb.demo ? {} : loadTv()), undefined, undefined, undefined, undefined, mb.demo ? null : deps.tvWakeRelay ?? null), audit, gate });
   registerBooksRoutes(app, { books: mb.books, audit, gate, signingSecret: mb.secret });
   if (mb.media instanceof DemoMedia) {
     registerMediaDemoRoutes(app, mb.media, mb.secret);

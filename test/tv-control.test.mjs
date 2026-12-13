@@ -13,6 +13,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import Fastify from 'fastify';
+import { readFileSync } from 'node:fs';
 import { TvControl, tvControlConfigFromEnv, nowLine, activityOf, boxOf, magicPacket, NAV_KEYS } from '../dist/tv-control.js';
 import { registerTvRoutes } from '../dist/tv-routes.js';
 
@@ -48,6 +49,10 @@ function house(o = {}, e = env) {
       if (/script\/tv_off/.test(u)) st.tv = 'off';
       return json([]);
     }
+    if (key === 'GET /v1/health' && !o.noHealth) {
+      if (st.down > 0) { st.down--; st.wasDown = true; throw Object.assign(new Error('fetch failed'), { cause: { code: 'EHOSTUNREACH' } }); }
+      return json({ ok: true });
+    }
     if (key === 'GET /v1/status') {
       if (st.down > 0) { st.down--; st.wasDown = true; throw Object.assign(new Error('fetch failed'), { cause: { code: 'ECONNREFUSED' } }); }
       if (st.wasDown && st.boxTv !== 'none') {
@@ -66,9 +71,11 @@ function house(o = {}, e = env) {
   const sleeps = [];
   const sleep = (ms) => { sleeps.push(ms); return Promise.resolve(); };
   let t = 1_000_000;
-  const wols = [];
-  const tv = new TvControl(tvControlConfigFromEnv(e), f, sleep, () => t, async (mac, bc) => { wols.push([mac, bc]); });
-  return { tv, calls, sleeps, wols, st, tick: (ms) => { t += ms; } };
+  // wols: casa's own packets, [mac, [{to, port}]] per round. relays: the LAN runner's, [{mac, broadcast, ip}, waker] per round.
+  const wols = [], relays = [];
+  const relay = o.relay === null ? null : async (a, waker) => { relays.push([a, waker]); if (o.relay) return o.relay(a, waker); return { by: waker || 'ct105', sent: 6 }; };
+  const tv = new TvControl(tvControlConfigFromEnv(e), f, sleep, () => t, async (mac, targets) => { wols.push([mac, targets]); return targets.length; }, relay);
+  return { tv, calls, sleeps, wols, relays, st, tick: (ms) => { t += ms; } };
 }
 const settle = async (tv) => { while (tv.running.size) await Promise.all([...tv.running.values()]); };
 const scripts = (calls) => calls.filter((c) => /services\/script/.test(c.url)).map((c) => c.url.split('/').pop());
@@ -113,7 +120,8 @@ test('a sleeping box is woken with Wake-on-LAN when tv.box_mac is set, then wait
   const { job } = h.tv.startJob('devon', 'on');
   await settle(h.tv);
   assert.equal(job.state, 'done');
-  assert.deepEqual(h.wols, [[mac, '192.168.12.255']]);
+  assert.equal(h.wols.length, 3, 'a burst of 3 rounds');
+  assert.deepEqual(h.wols[0], [mac, [{ to: '192.168.12.255', port: 9 }, { to: '192.168.12.255', port: 7 }]], 'no box IP (the launcher is a name): broadcast only');
   assert.ok(h.sleeps.includes(3000), 'polled the launcher while it woke');
 });
 
@@ -295,7 +303,7 @@ test('status: power_state follows the TV; the box has its own flag; games surviv
   assert.equal(s.tv, 'on');
   assert.deepEqual(s.box, { awake: true, sleeping: null });
   assert.equal(s.games.length, 2);
-  h.st.tv = 'off'; h.st.down = 1;
+  h.st.tv = 'off'; h.st.down = 2; // status and the health check behind it both fail
   s = await h.tv.status();
   assert.equal(s.power_state, 'off');
   assert.equal(s.launcher.ok, false);
@@ -757,7 +765,11 @@ test('display: box not ready yet is Waking…', async () => {
 
 test('display: unreachable box is red with the reason; it was seen asleep-bound -> Asleep; Last seen kept', async () => {
   let up = true, sleepy = false;
-  const h = house({ 'GET /v1/status': () => { if (!up) throw Object.assign(new Error('fetch failed'), { cause: { code: 'EHOSTUNREACH' } }); return json({ activity: 'launcher', ready: true, ts: 1000 - 5, sleep: sleepy ? { decision: 'SUSPEND' } : {} }); } });
+  const down = () => { throw Object.assign(new Error('fetch failed'), { cause: { code: 'EHOSTUNREACH' } }); };
+  const h = house({
+    'GET /v1/status': () => { if (!up) down(); return json({ activity: 'launcher', ready: true, ts: 1000 - 5, sleep: sleepy ? { decision: 'SUSPEND' } : {} }); },
+    'GET /v1/health': () => { if (!up) down(); return json({ ok: true }); },
+  });
   await h.tv.status();
   up = false;
   let b = (await h.tv.status()).display.box;
@@ -802,9 +814,10 @@ test('ON from fully off: casa wakes the box (WoL); the box turns the TV on and p
   const { job } = h.tv.startJob('devon', 'on');
   await settle(h.tv);
   assert.equal(job.state, 'done', job.message);
-  assert.equal(h.wols.length, 1);
+  assert.equal(h.wols.length, 3);
   assert.deepEqual(scripts(h.calls), []);
-  assert.deepEqual(job.notes, []);
+  assert.equal(job.notes.length, 1);
+  assert.match(job.notes[0], /^24 wake packets sent in 3 rounds \(18 from ct105 on the LAN, 6 from casa\); the TV box answered \d+ s after the first\.$/);
   assert.deepEqual(stepsOf(job), ['box_wake', 'tv_wait']);
   assert.ok(!h.sleeps.includes(8000), 'no input delay: casa did not drive the TV');
 });
@@ -927,4 +940,107 @@ test('OFF with box_sleep false (the kill switch): TV off only, the box is never 
   assert.equal(job.message, 'The TV is off.');
   assert.deepEqual(launcherCalls(h.calls), []);
   assert.deepEqual(scripts(h.calls), ['tv_off']);
+});
+
+// ------------------------------- Wake-on-LAN that reaches the LAN (2026-12-13) ---
+// casa-api sits on a Docker bridge: tcpdump on CT117 saw its broadcast on the
+// bridge and never on eth0, so the box slept on. The packets now go out from a
+// runner on the LAN (ClaudeHub.sendWakePacket -> the runner's `wake` op) as well
+// as casa's own directed packet to the box's address.
+
+const lanEnv = { ...env, CASA_TV_LAUNCHER_URL: 'http://192.168.12.112:8765', CASA_TV_BOX_MAC: '6c:4b:90:b0:a3:57', CASA_TV_BOX_BROADCAST: '192.168.12.255' };
+const REAL_STATUS = JSON.parse(readFileSync(new URL('./fixtures/tv-status-awake-2026-12-13.json', import.meta.url), 'utf8'));
+
+test('WoL: a burst of 3 rounds 1 s apart, then one every ~10 s; broadcast 9+7 and the box address 9 from casa, and the LAN runner each round', async () => {
+  const h = house({}, lanEnv);
+  // 1 failed health before the wake, then 8 more polls (3 s) before it answers.
+  h.st.tv = 'off'; h.st.down = 9; h.st.boxTv = 'on';
+  const { job } = h.tv.startJob('devon', 'on');
+  await settle(h.tv);
+  assert.equal(job.state, 'done', job.message);
+  assert.deepEqual(h.sleeps.slice(0, 3), [1000, 1000, 3000], 'burst gaps, then the first poll');
+  assert.equal(h.wols.length, 5, '3 in the burst + a resend after 12 s and 24 s of waiting');
+  for (const [mac, targets] of h.wols) {
+    assert.equal(mac, '6c:4b:90:b0:a3:57');
+    assert.deepEqual(targets, [{ to: '192.168.12.255', port: 9 }, { to: '192.168.12.255', port: 7 }, { to: '192.168.12.112', port: 9 }]);
+  }
+  assert.equal(h.relays.length, 5);
+  assert.deepEqual(h.relays[0], [{ mac: '6c:4b:90:b0:a3:57', broadcast: '192.168.12.255', ip: '192.168.12.112' }, ''], 'the box address comes from the launcher URL; waker defaults on the server');
+  assert.match(job.notes.join(' '), /^45 wake packets sent in 5 rounds \(30 from ct105 on the LAN, 15 from casa\); the TV box answered \d+ s after the first\.$/);
+  assert.deepEqual(scripts(h.calls), [], 'the box turned the TV on itself');
+});
+
+test('WoL: tv.box_ip and tv.box_waker from the config file are used; a bad box_ip is refused at start-up', async () => {
+  const cfg = tvControlConfigFromEnv({ ...env, CASA_TV_BOX_MAC: 'aa:bb:cc:dd:ee:ff' }, { box_ip: '192.168.12.50', box_waker: 'ct105' });
+  assert.equal(cfg.boxIp, '192.168.12.50');
+  assert.equal(cfg.boxWaker, 'ct105');
+  assert.equal(tvControlConfigFromEnv(env).boxIp, '', 'a launcher by name: no directed packet');
+  assert.equal(tvControlConfigFromEnv(lanEnv).boxIp, '192.168.12.112');
+  assert.equal(tvControlConfigFromEnv(lanEnv).boxWakeResendMs, 10_000);
+  assert.throws(() => new TvControl(tvControlConfigFromEnv({ ...lanEnv, CASA_TV_BOX_IP: 'tv.lan' })), /not an IPv4 address/);
+  const h = house({}, { ...lanEnv, CASA_TV_BOX_WAKER: 'homelab2' });
+  h.st.down = 2;
+  h.tv.startJob('devon', 'on');
+  await settle(h.tv);
+  assert.equal(h.relays[0][1], 'homelab2');
+});
+
+test('WoL: the LAN runner offline is said plainly once, casa still sends its own packets and keeps waiting', async () => {
+  const h = house({ relay: async () => { throw new Error('ct105, which sends them on the LAN, is offline'); } }, lanEnv);
+  h.st.down = 3; h.st.boxTv = 'on';
+  const { job } = h.tv.startJob('devon', 'on');
+  await settle(h.tv);
+  assert.equal(job.state, 'done');
+  assert.equal(h.wols.length, 3);
+  const notes = job.notes.join(' | ');
+  assert.equal(job.notes.filter((n) => /from the LAN couldn't be sent: ct105, which sends them on the LAN, is offline/.test(n)).length, 1, notes);
+  assert.match(notes, /9 wake packets sent in 3 rounds \(none from the LAN runner, 9 from casa\)/);
+});
+
+test('WoL: no LAN runner wired says that only casa\'s own packets went out', async () => {
+  const h = house({ relay: null }, lanEnv);
+  h.st.down = 2; h.st.boxTv = 'on';
+  const { job } = h.tv.startJob('devon', 'on');
+  await settle(h.tv);
+  assert.equal(job.state, 'done');
+  assert.match(job.notes.join(' '), /No runner on the LAN is set to send wake packets/);
+});
+
+test('WoL: a box that never answers fails with how many packets were sent, resending all along', async () => {
+  const h = house({}, lanEnv);
+  h.st.tv = 'off'; h.st.down = Infinity;
+  const { job } = h.tv.startJob('devon', 'on');
+  await settle(h.tv);
+  assert.equal(job.state, 'failed');
+  assert.equal(job.error.code, 'box_not_waking');
+  // 90 s in 3 s polls = 30 polls; a resend every 4th poll (12 s) except the last = 7, + 3 in the burst.
+  assert.equal(h.wols.length, 10);
+  assert.match(job.message, /^The TV box didn't wake \(no answer in 90 s after 90 wake packets\)\./);
+  assert.match(job.notes.at(-1), /^90 wake packets sent in 10 rounds \(60 from ct105 on the LAN, 30 from casa\); the TV box never answered\.$/);
+});
+
+test('liveness is /v1/health: an up box whose /v1/status fails is still awake; asleep only when status says so', async () => {
+  const h = house({ 'GET /v1/status': () => json({ error: 'boom' }, 500) }, lanEnv);
+  assert.deepEqual(await h.tv.boxState(), { awake: true, sleeping: null });
+  const s = await h.tv.status();
+  assert.equal(s.box.awake, true);
+  assert.equal(s.display.box.word, 'Awake');
+  assert.match(s.display.box.reason, /status didn't come through/);
+  const h2 = house({ 'GET /v1/status': () => json({ ready: true, sleep: { state: 'sleeping' } }) }, lanEnv);
+  assert.deepEqual(await h2.tv.boxState(), { awake: false, sleeping: true });
+  const h3 = house({}, lanEnv); h3.st.down = 1;
+  assert.deepEqual(await h3.tv.boxState(), { awake: false, sleeping: null }, 'health unreachable = not awake');
+  // A box with no /v1/health yet (404): /v1/status alone, as before.
+  const h4 = house({ noHealth: true }, lanEnv);
+  assert.deepEqual(await h4.tv.boxState(), { awake: true, sleeping: null });
+  assert.ok(h4.calls.some((c) => c.url.endsWith('/v1/health')), 'asked health first');
+});
+
+test('the REAL /v1/status of an awake box (2026-12-13 fixture) reads as awake, with its sleep countdown', async () => {
+  assert.deepEqual(boxOf(REAL_STATUS), { awake: true, sleeping: false }, 'sleep.decision "stay", no sleep.state: awake');
+  const h = house({ 'GET /v1/status': () => json(REAL_STATUS) }, lanEnv);
+  assert.deepEqual(await h.tv.boxState(), { awake: true, sleeping: false });
+  const s = await h.tv.status();
+  assert.equal(s.display.box.word, 'Awake');
+  assert.equal(s.display.sleeps_in_min, 26);
 });

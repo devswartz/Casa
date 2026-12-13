@@ -1,0 +1,99 @@
+{
+  "ts": 1797199049.35,
+  "ts_iso": "2026-12-13T21:57:29Z",
+  "uptime_s": 17250.5,
+  "state": "home",
+  "activity": "launcher",
+  "activity_kind": "launcher",
+  "game": null,
+  "title": null,
+  "tile": "play-here",
+  "since": null,
+  "pid": null,
+  "jellyfin": false,
+  "player": {
+    "backend": "none",
+    "available": false
+  },
+  "ready": true,
+  "input": {
+    "idle_s": 2220.2,
+    "last_kind": "api",
+    "pad_idle_s": null,
+    "api_idle_s": 2220.2,
+    "since_start": false
+  },
+  "sleep": {
+    "updated": 1797199033.915,
+    "updated_iso": "2026-12-13T15:57:13-0600",
+    "uptime_s": 17235,
+    "mode": "suspend",
+    "config_problems": [],
+    "kill_switch": false,
+    "enabled": true,
+    "keep_awake_until": null,
+    "decision": "stay",
+    "path": null,
+    "would_sleep": false,
+    "idle_seconds": 261,
+    "idle_needed_s": 1800,
+    "input_idle_seconds": 2205,
+    "tv_state": "on",
+    "tv": {
+      "state": "on",
+      "off": false,
+      "other_source": false,
+      "roku_power_mode": "PowerOn",
+      "roku_app": "HDMI 2",
+      "roku_app_id": "tvinput.hdmi2",
+      "ha_state": "on",
+      "source": "roku-ecp+ha",
+      "off_seconds": null,
+      "off_needed_s": 120,
+      "off_path": false,
+      "control": true,
+      "last_action": "on",
+      "ok": true,
+      "ts": 1797198731.789,
+      "ts_iso": "2026-12-13T15:52:11-0600",
+      "detail": "TV turned on; switched 562859 -> tvinput.hdmi2",
+      "input_selected": true,
+      "why": "resume",
+      "took_s": 9.43,
+      "power_was": "Ready",
+      "input_was": "562859"
+    },
+    "stop_activity": null,
+    "next_sleep_in": 1539,
+    "blockers": [
+      "idle for 4.4 min (< 30 min)"
+    ],
+    "doubts": [],
+    "can_suspend": "yes",
+    "wol": {
+      "iface": "enp1s0f0",
+      "wake_on": "g",
+      "carrier": true
+    },
+    "last_wake_s_ago": 312,
+    "last_action": {
+      "at": "2026-12-13T13:10:05-0600",
+      "action": "suspend",
+      "why": "auto (idle)",
+      "suspend_at": "2026-12-13T13:10:05-0600"
+    },
+    "now_result": null,
+    "would_suspend_since": null,
+    "daemon_started": "2026-12-13T12:39:36-0600",
+    "status_age_s": 15.4,
+    "daemon": "running"
+  },
+  "camera": {
+    "on": false,
+    "service": "stopped",
+    "error": "",
+    "hands": "disabled",
+    "rate": "off"
+  },
+  "_note": "Real GET /v1/status from the TV box, 2026-12-13 15:57 local, awake (captured inside casa-api; no token in it). Trimmed camera block only."
+}

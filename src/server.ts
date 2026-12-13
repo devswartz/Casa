@@ -905,7 +905,12 @@ const maintSurface = () => (policy.surfaces as Record<string, unknown>)['mainten
 /* A quiet text link on Lab, not a card or a tab (docs/maintenance-layer.md §11). */
 const labLinks = (role: string) => (canSurface(policy, role, maintSurface()).allow
   ? [{ key: 'maintenance', label: 'Maintenance' }, { key: 'docs', label: 'Docs' }] : []);
-registerRoutes(app, { policy, audit, ha, push, chat, people, creds, accents: personAccents, avatars, fun, presenceFault, labLinks, phoneHealth });
+/* The TV box's magic packet goes out from a runner on the LAN: casa's own broadcast stops at the Docker bridge (docs/tv-control.md). `claude` is built below; this runs only at request time. */
+const tvWakeRelay = async (a: { mac: string; broadcast: string; ip: string }, waker: string) => {
+  if (!claude) throw new Error('the Claude runners are not set up on this casa');
+  return claude.sendWakePacket(a, waker);
+};
+registerRoutes(app, { policy, audit, ha, push, chat, people, creds, accents: personAccents, avatars, fun, presenceFault, labLinks, phoneHealth, tvWakeRelay });
 /* Home Assistant -> phone push (src/ha-notify.ts, docs/ha-notify.md). */
 const haNotify = new HaNotify({
   dataDir: env.dataDir, audit, token: () => process.env.CASA_HA_NOTIFY_TOKEN ?? '',

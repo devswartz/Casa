@@ -1809,6 +1809,25 @@ export class ClaudeHub {
   }
 
   // ------------------------------------------------------------- wake ---
+  /**
+   * A magic packet for something that is not a runner (the TV box,
+   * src/tv-control.ts): casa sits on a Docker bridge and its own broadcast never
+   * reaches the LAN, so a runner on the LAN sends it (op `wake`: the broadcast,
+   * 255.255.255.255 and `ip`, UDP 9 and 7). `waker` '' = the waker of the first
+   * CASA_CLAUDE_WAKE entry. Rejects with the plain reason when it cannot.
+   */
+  async sendWakePacket(a: { mac: string; broadcast: string; ip: string }, waker = ''): Promise<{ by: string; sent: number }> {
+    const by = waker || (this.deps.wake ?? [])[0]?.waker || '';
+    if (!by) throw new WakeUnavailableError('no runner on the LAN is set to send them (tv.box_waker, or a CASA_CLAUDE_WAKE entry)');
+    const r = this.runners.get(by);
+    if (!r?.hello || r.ws.readyState !== 1) throw new WakeUnavailableError(`${by}, which sends them on the LAN, is offline`);
+    if (!(r.hello.features ?? []).includes('wake1')) throw new WakeUnavailableError(`${by}'s runner predates wake; update it first`);
+    const res = await this.request<any>(by, 'wake', { mac: a.mac, broadcast: a.broadcast, ip: a.ip }, 20_000);
+    const sent = Array.isArray(res?.sent) ? res.sent.length : 0;
+    if (!sent) throw new Error(`${by} reported no packet sent`);
+    return { by, sent };
+  }
+
   wakeEntry(runnerId: string): WakeEntry | null { return (this.deps.wake ?? []).find((w) => w.runner === runnerId) ?? null; }
 
   /**

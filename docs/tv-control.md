@@ -59,17 +59,48 @@ colour sits in tokens at the top of tv.css.
 One job at a time. A second tap while it runs **joins** it (a later tile tap
 changes which app opens at the end; the app is opened once). Off while turning
 on, or the reverse, is `409 busy`. The power button's state is HA's reading of
-the TV (`power_state`); the box has its own `box:{awake,sleeping}` (awake = the
-launcher answers, is `ready`, and does not say it sleeps).
+the TV (`power_state`); the box has its own `box:{awake,sleeping}`. Liveness is
+`GET /v1/health`: awake = health answers and `/v1/status` (detail only) does not
+say it sleeps (`sleep.sleeping`/`asleep`, or `sleep.state` sleeping/asleep) or
+`ready:false`. A status that fails while health answers is still **awake** (the
+page shows Awake with "its status didn't come through"). A box with no
+`/v1/health` (404) falls back to `/v1/status` alone. The real awake payload
+(2026-12-13: `sleep.decision:"stay"`, no `sleep.state`) is the fixture
+`test/fixtures/tv-status-awake-2026-12-13.json`.
 
 ### Box wake and the box's own TV handling (`boxWake`, `waitForBoxTv`)
 
-If the launcher already answers there is nothing to wake. Otherwise: with
-`tv.box_mac` set, send Wake-on-LAN (magic packet, UDP 9 and 7, to
-`tv.box_broadcast`, repeated every ~30 s while waiting); with none, add the note
-"waiting for it to wake by itself". Then poll the launcher every 3 s for up to 90 s.
-Never answering fails the job at `box_wake`: "The TV box didn't wake (no answer in
-90 s)...".
+If the box already answers there is nothing to wake. Otherwise, with
+`tv.box_mac` set, send Wake-on-LAN: a **burst of 3 rounds 1 s apart**, then **a
+round every ~10 s** (`CASA_TV_BOX_WAKE_RESEND_MS`) while polling `/v1/health`
+every 3 s for up to 90 s. One round is:
+
+1. **From a runner on the LAN** (`ClaudeHub.sendWakePacket` -> the runner's
+   `wake` op, the same one the PC Wake button uses): `tv.box_broadcast`,
+   255.255.255.255 and the box's address, each UDP 9 and 7 (6 datagrams). This
+   is the packet that actually wakes the box. The runner is `tv.box_waker`, else
+   the waker of the first `CASA_CLAUDE_WAKE` entry (ct105 today).
+2. **From casa itself**: `tv.box_broadcast` UDP 9 and 7, and the box's address
+   UDP 9 (3 datagrams).
+
+**Why the relay** (2026-12-13, Devon's tap did not wake the box; job
+`pwmxmdmgar1`): casa-api runs on a Docker bridge (`casa_default`, 172.18.0.0/16).
+tcpdump on CT117 showed its packets to 192.168.12.255 arriving on the bridge and
+**never leaving on eth0** (the host takes a subnet broadcast as its own; CT105
+saw nothing), while `send()` reported success, so the job had no error note and
+just timed out. Its packet to the box's own address does leave eth0 (NAT), but
+only while CT117 still has the box in its ARP cache, which a box asleep for a
+while is not. `network_mode: host` would fix casa's own broadcast too, but it
+changes how every port and outbound connection of casa-api works; the LAN runner
+already exists for exactly this, so it is used instead (no compose change).
+
+The job's notes say plainly what went out and what the box did, e.g. "24 wake
+packets sent in 3 rounds (18 from ct105 on the LAN, 6 from casa); the TV box
+answered 14 s after the first." A LAN runner that is offline is a note once
+("The wake packets from the LAN couldn't be sent: ct105, which sends them on the
+LAN, is offline."), and casa still sends its own and waits. With no MAC, the note
+is "waiting for it to wake by itself". Never answering fails the job at
+`box_wake`: "The TV box didn't wake (no answer in 90 s after N wake packets)...".
 
 After a wake the box (not casa) turns the TV on at ~12-13 s and selects HDMI 2 at
 ~16-17 s (it never sends a power key if the TV is already on; it sends nothing if
@@ -104,10 +135,12 @@ and also verified. The box sleeps itself after 30 min of no input (nothing playi
 tv:
   box_mac: "aa:bb:cc:dd:ee:ff"     # enables Wake-on-LAN
   box_broadcast: "192.168.12.255"  # default 255.255.255.255
+  box_ip: "192.168.12.112"         # directed packet; default the launcher URL's IPv4 host
+  box_waker: ct105                 # LAN runner that sends the packet; default the first CASA_CLAUDE_WAKE waker
   box_sleep: true                  # "Off" also puts the box to sleep (default false)
 ```
-Env overrides: `CASA_TV_BOX_MAC`, `CASA_TV_BOX_BROADCAST`, `CASA_TV_BOX_SLEEP`,
-`CASA_TV_BOX_WAKE_WAIT_MS` (90000), `CASA_TV_BOX_WAKE_POLL_MS` (3000), `CASA_TV_BOX_TV_WAIT_MS` (25000), `CASA_TV_BOX_OFF_WAIT_MS` (10000). A malformed
+Env overrides: `CASA_TV_BOX_MAC`, `CASA_TV_BOX_BROADCAST`, `CASA_TV_BOX_IP`, `CASA_TV_BOX_WAKER`, `CASA_TV_BOX_SLEEP`,
+`CASA_TV_BOX_WAKE_WAIT_MS` (90000), `CASA_TV_BOX_WAKE_RESEND_MS` (10000), `CASA_TV_BOX_WAKE_POLL_MS` (3000), `CASA_TV_BOX_TV_WAIT_MS` (25000), `CASA_TV_BOX_OFF_WAIT_MS` (10000). A malformed
 MAC stops casa from starting rather than failing at night. Tiles survive a sleeping
 box because casa remembers the last games list (until casa restarts; icons need the
 box, so they show as letters until it is awake).

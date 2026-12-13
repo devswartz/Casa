@@ -42,6 +42,16 @@ export interface TvControlConfig extends TvConfig {
   boxMac: string;
   /** Where the magic packet goes (the LAN's broadcast address). */
   boxBroadcast: string;
+  /** The box's own LAN address, for a directed packet ('' = none). Default: the launcher URL's host when it is an IPv4 address. */
+  boxIp: string;
+  /**
+   * The runner on the LAN that sends the magic packet for casa (its `wake` op).
+   * casa runs on a Docker bridge, so its own broadcast never reaches the LAN.
+   * '' = the waker of the first CASA_CLAUDE_WAKE entry (server.ts decides).
+   */
+  boxWaker: string;
+  /** While waiting for a woken box, send another round of packets this often, ms. */
+  boxWakeResendMs: number;
   /** Put the box to sleep on "Off" (POST /v1/sleep). Off until a supervised test says so. */
   boxSleep: boolean;
   /** How long to wait for the box's launcher after switching on, ms. */
@@ -55,9 +65,15 @@ export interface TvControlConfig extends TvConfig {
 }
 
 /** The `tv:` block of config/home.yaml (src/config.ts loadTv): box_mac, box_broadcast, box_sleep. */
-export interface TvFileConfig { box_mac?: unknown; box_broadcast?: unknown; box_sleep?: unknown }
+export interface TvFileConfig { box_mac?: unknown; box_broadcast?: unknown; box_sleep?: unknown; box_ip?: unknown; box_waker?: unknown }
 
 const MAC = /^([0-9a-f]{2}[:-]){5}[0-9a-f]{2}$/i;
+const IPV4 = /^(25[0-5]|2[0-4]\d|1?\d?\d)(\.(25[0-5]|2[0-4]\d|1?\d?\d)){3}$/;
+
+/** The host of a URL when it is a literal IPv4 address, else ''. */
+function hostIpv4(url: string): string {
+  try { const h = new URL(url).hostname; return IPV4.test(h) ? h : ''; } catch { return ''; }
+}
 
 export function tvControlConfigFromEnv(e: NodeJS.ProcessEnv = process.env, file: TvFileConfig = {}): TvControlConfig {
   const n = (v: string | undefined, d: number) => (v !== undefined && v !== '' && Number.isFinite(Number(v)) ? Number(v) : d);
@@ -70,6 +86,9 @@ export function tvControlConfigFromEnv(e: NodeJS.ProcessEnv = process.env, file:
     navPer5s: Math.max(1, n(e.CASA_TV_NAV_PER_5S, 30)),
     boxMac: String(e.CASA_TV_BOX_MAC ?? file.box_mac ?? '').trim(),
     boxBroadcast: String(e.CASA_TV_BOX_BROADCAST ?? file.box_broadcast ?? '').trim() || '255.255.255.255',
+    boxIp: String(e.CASA_TV_BOX_IP ?? file.box_ip ?? hostIpv4(tvConfigFromEnv(e).launcherUrl)).trim(),
+    boxWaker: String(e.CASA_TV_BOX_WAKER ?? file.box_waker ?? '').trim(),
+    boxWakeResendMs: Math.max(1, n(e.CASA_TV_BOX_WAKE_RESEND_MS, 10_000)),
     boxSleep: /^(1|true|yes|on)$/i.test(String(e.CASA_TV_BOX_SLEEP ?? file.box_sleep ?? '')),
     boxWakeWaitMs: n(e.CASA_TV_BOX_WAKE_WAIT_MS, 90_000),
     boxWakePollMs: Math.max(1, n(e.CASA_TV_BOX_WAKE_POLL_MS, 3_000)),
@@ -183,8 +202,24 @@ export const STATUS_STALE_MS = 120_000;
 
 type Fetch = typeof fetch;
 type Sleep = (ms: number) => Promise<void>;
-/** Sends a Wake-on-LAN magic packet. Injectable so tests never touch the network. */
-export type Wol = (mac: string, broadcast: string) => Promise<void>;
+/** One magic-packet datagram's destination. */
+export interface WolTarget { to: string; port: number }
+/**
+ * Sends magic packets from casa itself, one per target; resolves to how many
+ * went out. Injectable so tests never touch the network. NOTE: from casa's
+ * Docker bridge only the DIRECTED packet (the box's own address) reaches the
+ * LAN; the broadcast stops at the host. That is why the waker relay exists.
+ */
+export type Wol = (mac: string, targets: WolTarget[]) => Promise<number>;
+/**
+ * Asks a runner on the LAN to send the magic packet (its `wake` op: the
+ * broadcast, 255.255.255.255 and the box's address, UDP 9 and 7). Resolves to
+ * which runner sent it and how many datagrams; rejects with the reason it could not.
+ */
+export type WolRelay = (a: { mac: string; broadcast: string; ip: string }, waker: string) => Promise<{ by: string; sent: number }>;
+/** Rounds of packets sent at once when a wake starts, this far apart (ms). */
+export const WOL_BURST = 3;
+export const WOL_BURST_GAP_MS = 1_000;
 
 /** The magic packet: 6 x 0xFF, then the MAC 16 times. */
 export function magicPacket(mac: string): Buffer {
@@ -193,17 +228,17 @@ export function magicPacket(mac: string): Buffer {
   return Buffer.concat([Buffer.alloc(6, 0xff), ...Array.from({ length: 16 }, () => m)]);
 }
 
-const sendWol: Wol = (mac, broadcast) => new Promise((resolve, reject) => {
+const sendWol: Wol = async (mac, targets) => {
   const pkt = magicPacket(mac);
   const sock = createSocket('udp4');
-  sock.once('error', (e) => { sock.close(); reject(e); });
-  sock.bind(0, () => {
-    sock.setBroadcast(true);
-    // Port 9 (discard) is the usual; 7 for the few cards that listen there.
-    let left = 2;
-    for (const port of [9, 7]) sock.send(pkt, port, broadcast, (e) => { if (e) { sock.close(); return reject(e); } if (--left === 0) { sock.close(); resolve(); } });
-  });
-});
+  try {
+    await new Promise<void>((res, rej) => { sock.once('error', rej); sock.bind(0, () => { try { sock.setBroadcast(true); res(); } catch (e) { rej(e); } }); });
+    let sent = 0;
+    // One failing destination (e.g. no route) does not stop the others.
+    for (const t of targets) { if (await new Promise<boolean>((res) => sock.send(pkt, t.port, t.to, (e) => res(!e)))) sent++; }
+    return sent;
+  } finally { try { sock.close(); } catch { /* already closed */ } }
+};
 
 let seq = 0;
 
@@ -224,12 +259,17 @@ export class TvControl {
     private sleep: Sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
     private now: () => number = Date.now,
     private wol: Wol = sendWol,
+    private relay: WolRelay | null = null,
   ) {
     for (const s of [cfg.haPowerScript, cfg.haInputScript, cfg.haOffScript]) {
       if (FORBIDDEN.test(s)) throw new Error(`TV control must never call ${s}`);
     }
     if (cfg.boxMac !== '' && !MAC.test(cfg.boxMac)) throw new Error(`tv.box_mac "${cfg.boxMac}" is not a MAC address (aa:bb:cc:dd:ee:ff)`);
+    if (cfg.boxIp !== '' && !IPV4.test(cfg.boxIp)) throw new Error(`tv.box_ip "${cfg.boxIp}" is not an IPv4 address`);
   }
+
+  /** The LAN runner that sends the magic packet (server.ts wires it once the Claude hub exists). */
+  setWakeRelay(relay: WolRelay | null): void { this.relay = relay; }
 
   capabilities(): Capabilities {
     const launcher = this.cfg.launcherUrl !== '' && this.cfg.launcherToken !== '';
@@ -436,7 +476,11 @@ export class TvControl {
     }
     const [st, gm] = await Promise.allSettled([this.launcher('GET', '/v1/status'), this.launcher('GET', '/v1/games')]);
     if (st.status === 'fulfilled') { out.launcher = { ok: true, error: null, status: st.value }; out.activity = activityOf(st.value); out.box = boxOf(st.value); }
-    else out.launcher.error = (st.reason as Error).message;
+    else {
+      out.launcher.error = (st.reason as Error).message;
+      // Status failed: is the box up anyway? Health decides awake, so a box that is up never reads as asleep.
+      try { await this.launcher('GET', '/v1/health'); out.box = { awake: true, sleeping: null }; } catch { /* down, as status said */ }
+    }
     if (gm.status === 'fulfilled') {
       const list = Array.isArray(gm.value) ? gm.value : Array.isArray(gm.value.games) ? gm.value.games : null;
       if (list) {
@@ -491,6 +535,10 @@ export class TvControl {
       }
       return d;
     }
+    if (out.box.awake) {
+      d.box = { dot: 'ok', word: 'Awake', reason: `its status didn't come through (${(out.launcher.error ?? '').replace(/\.$/, '')})`, seen_at: now };
+      return d;
+    }
     const seen = this.boxSeen?.at ?? null;
     const why = (out.launcher.error ?? "the TV box didn't answer").replace(/\.$/, '');
     if (waking) d.box = { dot: 'working', word: 'Waking…', reason: null, seen_at: seen };
@@ -530,10 +578,21 @@ export class TvControl {
     return { last_action: String(rec.last_action ?? ''), ok: rec.ok === true, at: ts > 1e12 ? ts : ts * 1000, input_selected: rec.input_selected === true || rec.input_selected === 'HDMI 2' };
   }
 
-  /** Is the TV box up: the launcher answers, is ready, and does not say it is asleep. Never throws. */
+  /**
+   * Is the TV box up? Liveness is GET /v1/health (tiny, always answers when the
+   * box runs); /v1/status only adds detail: a box that says it is asleep or not
+   * ready yet is not awake, but a status that fails while health answers does
+   * NOT make an up box read as asleep. A box with no /v1/health (404) falls back
+   * to /v1/status alone. Never throws.
+   */
   async boxState(): Promise<{ awake: boolean; sleeping: boolean | null }> {
     if (!this.capabilities().launcher) return { awake: false, sleeping: null };
-    try { return boxOf(await this.launcher('GET', '/v1/status')); } catch { return { awake: false, sleeping: null }; }
+    try { await this.launcher('GET', '/v1/health'); }
+    catch (e) {
+      if (!(e instanceof TvControlError && e.code === 'endpoint_missing')) return { awake: false, sleeping: null };
+      try { return boxOf(await this.launcher('GET', '/v1/status')); } catch { return { awake: false, sleeping: null }; }
+    }
+    try { return boxOf(await this.launcher('GET', '/v1/status')); } catch { return { awake: true, sleeping: null }; }
   }
 
   job(id: string): PowerJob | null { return this.jobs.get(id) ?? null; }
@@ -635,29 +694,62 @@ export class TvControl {
   }
 
   /**
-   * BOX WAKE (isolated hook). If the launcher already answers the box is awake:
-   * nothing to do. Otherwise, with tv.box_mac configured, send Wake-on-LAN
-   * (to tv.box_broadcast); with none, just wait. Either way wait up to
-   * boxWakeWaitMs (90 s) for the launcher (resolves to when the wake began, null if it was already awake); never answering fails the job with
-   * "TV box didn't wake". Supplying the MAC later is a config change only.
+   * BOX WAKE (isolated hook). If the box already answers it is awake: nothing
+   * to do. Otherwise, with tv.box_mac configured, send Wake-on-LAN: a burst of
+   * WOL_BURST rounds WOL_BURST_GAP_MS apart, then a round every
+   * boxWakeResendMs while waiting. A round is (1) the LAN waker runner's
+   * packets (broadcast, 255.255.255.255 and the box's address, UDP 9 and 7):
+   * the only broadcast that really reaches the LAN, since casa sits on a
+   * Docker bridge whose host keeps subnet broadcasts to itself (2026-12-13:
+   * tcpdump saw casa's packets on the bridge and never on eth0); and (2)
+   * casa's own (broadcast UDP 9 and 7, which only help on a host-network
+   * install, and the box's address UDP 9, which leaves the host but needs the
+   * box still in its ARP cache). Wait up to boxWakeWaitMs for /v1/health
+   * (resolves to when the wake began, null if it was already awake); never
+   * answering fails the job with "TV box didn't wake". The job's notes say
+   * how many packets went out, from where, and what the box did.
    */
   private async boxWake(job: PowerJob): Promise<number | null> {
     if ((await this.boxState()).awake) return null;
     const startedAt = this.now();
     const polls = Math.max(1, Math.ceil(this.cfg.boxWakeWaitMs / this.cfg.boxWakePollMs));
-    const wake = async () => {
-      try { await this.wol(this.cfg.boxMac, this.cfg.boxBroadcast); }
-      catch (e) { this.note(job, `Wake-on-LAN couldn't be sent (${(e as Error).message}).`); }
+    const mac = this.cfg.boxMac, bc = this.cfg.boxBroadcast, ip = this.cfg.boxIp;
+    const sent = { rounds: 0, casa: 0, lan: 0, by: '' };
+    const problems = new Set<string>();
+    const round = async () => {
+      sent.rounds++;
+      const targets: WolTarget[] = [{ to: bc, port: 9 }, { to: bc, port: 7 }, ...(ip ? [{ to: ip, port: 9 }] : [])];
+      try { sent.casa += await this.wol(mac, targets); }
+      catch (e) { problems.add(`casa couldn't send its own wake packets (${(e as Error).message}).`); }
+      if (!this.relay) { problems.add('No runner on the LAN is set to send wake packets for casa, so only casa\'s own went out, and its broadcast cannot leave casa\'s server.'); return; }
+      try { const r = await this.relay({ mac, broadcast: bc, ip }, this.cfg.boxWaker); sent.lan += r.sent; sent.by = r.by; }
+      catch (e) { problems.add(`The wake packets from the LAN couldn't be sent: ${(e as Error).message}.`); }
     };
-    if (this.cfg.boxMac !== '') await wake();
-    else this.note(job, 'No wake address is set for the TV box, so casa is waiting for it to wake by itself.');
+    const total = () => sent.casa + sent.lan;
+    const tally = () => `${total()} wake packet${total() === 1 ? '' : 's'} sent in ${sent.rounds} round${sent.rounds === 1 ? '' : 's'}`
+      + ` (${sent.lan > 0 ? `${sent.lan} from ${sent.by} on the LAN` : 'none from the LAN runner'}, ${sent.casa} from casa)`;
+    if (mac !== '') {
+      for (let b = 0; b < WOL_BURST; b++) { if (b > 0) await this.sleep(WOL_BURST_GAP_MS); await round(); }
+    } else this.note(job, 'No wake address is set for the TV box, so casa is waiting for it to wake by itself.');
+    for (const p of problems) this.note(job, p);
+    let sinceResend = 0;
     for (let i = 1; i <= polls; i++) {
       await this.sleep(this.cfg.boxWakePollMs);
-      if ((await this.boxState()).awake) return startedAt;
-      // The packet can be missed while the box is still shutting down: repeat it now and then.
-      if (this.cfg.boxMac !== '' && i % 10 === 0) await wake();
+      if ((await this.boxState()).awake) {
+        if (mac !== '') this.note(job, `${tally()}; the TV box answered ${Math.round((this.now() - startedAt) / 1000)} s after the first.`);
+        return startedAt;
+      }
+      // The packet can be missed while the box is still shutting down: repeat it while waiting.
+      sinceResend += this.cfg.boxWakePollMs;
+      if (mac !== '' && sinceResend >= this.cfg.boxWakeResendMs && i < polls) {
+        sinceResend = 0;
+        const before = problems.size;
+        await round();
+        for (const p of [...problems].slice(before)) this.note(job, p);
+      }
     }
-    throw this.fail('box_not_waking', `The TV box didn't wake (no answer in ${Math.round(this.cfg.boxWakeWaitMs / 1000)} s). Check it is plugged in, then try again.`);
+    if (mac !== '') this.note(job, `${tally()}; the TV box never answered.`);
+    throw this.fail('box_not_waking', `The TV box didn't wake (no answer in ${Math.round(this.cfg.boxWakeWaitMs / 1000)} s${mac !== '' ? ` after ${total()} wake packets` : ''}). Check it is plugged in, then try again.`);
   }
 
   /**
