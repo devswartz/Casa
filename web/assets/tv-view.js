@@ -18,8 +18,8 @@
  * request instead of sending more requests. It stops the moment a finger lifts,
  * and on a 429 it stops, pauses, and carries on at the next press.
  */
-import { esc } from './parts.js?v=79';
-import { svg } from './icons.js?v=79';
+import { esc } from './parts.js?v=80';
+import { svg } from './icons.js?v=80';
 
 const POLL_MS = 1500;
 const STATUS_MS = 10_000;
@@ -56,11 +56,49 @@ export function jobHtml(job) {
   return `<div class="tv-job busy" role="status">${stepsHtml(job)}<p>${esc(job.message)}</p>${(job.notes || []).map((n) => `<p class="tv-off">${esc(n)}</p>`).join('')}</div>`;
 }
 
-/** A game's icon over a letter tile: the letter is what shows when there is no icon or it fails. */
-export function gameIcon(g, bad) {
+/** A stable hue (0..359) per title, so a tile keeps its colour from one visit to the next. */
+export function hueOf(id) {
+  let h = 0;
+  for (const c of String(id || '')) h = (h * 31 + c.codePointAt(0)) % 360;
+  // Skip the muddy olive band; it reads as "broken" next to the others.
+  return h >= 55 && h < 95 ? (h + 120) % 360 : h;
+}
+
+/**
+ * A game's artwork: a gradient in its own hue with a big initial, the icon over it
+ * (and a blurred copy of it behind, for colour). The initial is what shows when there
+ * is no icon, it failed, or the box is asleep (icons need the box): never a grey box.
+ */
+export function gameIcon(g, bad, live = true) {
   const letter = esc((String(g.title || g.id).trim()[0] || '?').toUpperCase());
-  const img = g.icon && !bad?.has(g.id) ? `<img src="${esc(g.icon)}" alt="" loading="lazy" decoding="async" data-icon="${esc(g.id)}">` : '';
-  return `<span class="tv-ic" aria-hidden="true"><b>${letter}</b>${img}</span>`;
+  const src = g.icon && live && !bad?.has(g.id) ? esc(g.icon) : '';
+  const img = src ? `<img class="tv-bg" src="${src}" alt="" loading="lazy" decoding="async" data-icon="${esc(g.id)}"><img class="tv-fg" src="${src}" alt="" loading="lazy" decoding="async" data-icon="${esc(g.id)}">` : '';
+  return `<span class="tv-ic tv-art${src ? ' has-img' : ''}" style="--h:${hueOf(g.id)}" aria-hidden="true"><b>${letter}</b>${img}</span>`;
+}
+
+/** An original glyph for the Jellyfin tile: a play mark in a soft ring (not Jellyfin's logo). */
+const PLAY_GLYPH = '<svg class="tv-glyph" viewBox="0 0 64 64" aria-hidden="true"><circle cx="32" cy="32" r="27" fill="rgba(255,255,255,.16)" stroke="rgba(255,255,255,.55)" stroke-width="1.6"/><circle cx="32" cy="32" r="20" fill="none" stroke="rgba(255,255,255,.22)" stroke-width="1.2"/><path d="M26.5 22.2c0-2 2.2-3.2 3.9-2.1l14.3 9.5c1.5 1 1.5 3.3 0 4.3l-14.3 9.5c-1.7 1.1-3.9-.1-3.9-2.1z" fill="#fff"/></svg>';
+
+/** Which tile is being opened right now: the running job's target, or a tap still in flight. 'g:<id>' / 't:<tile>'. */
+export function openingKey(m) {
+  const t = m.job?.state === 'running' && m.job.target ? m.job.target : m.opening;
+  return t ? (t.game ? `g:${t.game}` : t.tile ? `t:${t.tile}` : null) : null;
+}
+
+/** Which tile is on screen on the TV now (only when the TV and box are on and answering). */
+export function activeKey(s) {
+  const a = s?.activity;
+  if (!a?.id) return null;
+  if (a.kind === 'game') return `g:${a.id}`;
+  if (a.kind === 'app' && a.id === 'jellyfin') return 't:jellyfin';
+  return null;
+}
+
+/** One poster tile: artwork, name, and a badge when it is opening or on screen. */
+function tileHtml({ data, label, art, sub = '', cls = '', opening, active }) {
+  const badge = opening ? '<em class="tv-badge busy" role="status"><i></i>Opening…</em>'
+    : active ? '<em class="tv-badge on"><i></i>On screen</em>' : '';
+  return `<button class="tv-tile ${cls}${opening ? ' opening' : ''}${active ? ' active' : ''}" ${data} data-label="${esc(label)}" type="button"${opening ? ' aria-busy="true"' : ''}${active ? ' aria-current="true"' : ''}>${art}<span class="tv-name">${esc(label)}${sub}</span>${badge}</button>`;
 }
 
 const NOT_SET_UP = (what) => `<p class="tv-off">${esc(what)} isn't set up on this casa.</p>`;
@@ -104,7 +142,7 @@ export function statusHtml(m) {
   return `<ul class="tv-status" aria-label="TV and TV box status">${row('TV', d.tv, 'tv')}${row('TV box', box, 'box')}</ul>${extra.length ? `<p class="tv-extra">${extra.join(' · ')}</p>` : ''}`;
 }
 
-/** The whole page from a model: { status, statusErr, statusAt, job, note, kb, badIcons }. */
+/** The whole page from a model: { status, statusErr, statusAt, job, opening, note, kb, badIcons }. */
 export function tvHtml(m) {
   const s = m.status;
   const cap = s?.configured || {};
@@ -119,28 +157,31 @@ export function tvHtml(m) {
   const boxUp = !!s.launcher?.ok;
   const word = running ? (job.kind === 'off' ? 'Turning off…' : 'Turning on…') : on ? 'On' : 'Off';
   const power = !cap.power && !cap.launcher ? NOT_SET_UP('The TV')
-    : `<button class="tv-power-btn ${on && !running ? 'on' : ''} ${running ? 'busy' : ''}" data-power="${on ? 'off' : 'on'}" type="button" ${cap.power && !running ? '' : 'disabled'} aria-live="polite">${svg('power_settings_new')}<b>${esc(word)}</b><small>${running ? 'Please wait' : on ? 'Tap to turn off' : 'Tap to turn on'}</small></button>
-      ${!cap.power ? NOT_SET_UP('TV power') : ''}${jobHtml(job)}`;
-  const tiles = !cap.launcher ? '' : `<section class="tv-apps" data-sec="apps"><h3>Apps and games</h3><div class="tv-tiles">
-      <button class="tv-tile" data-tile="jellyfin" type="button">${svg('play_arrow')}<span>Jellyfin</span></button>
-      ${s.games.map((g) => `<button class="tv-tile" data-game="${esc(g.id)}" type="button">${gameIcon(g, m.badIcons)}<span>${esc(g.title)}</span></button>`).join('')}
-    </div>${s.games_error && boxUp ? `<p class="tv-off" role="alert">Games: ${esc(s.games_error)}</p>` : ''}</section>`;
-  const key = (k, label, cls = '', hold = false) =>
-    `<button class="tv-key ${cls}" data-key="${k}" ${hold ? 'data-hold' : ''} type="button" aria-label="${esc(label)}">${k.length < 6 && cls.startsWith('arrow') ? svg('arrow_upward') : esc(label)}</button>`;
-  const volume = cap.volume
-    ? `<div class="tv-vol" role="group" aria-label="Volume"><button class="tv-key" data-vol="up" type="button" aria-label="Volume up">Vol +</button><button class="tv-key" data-vol="mute" type="button">Mute</button><button class="tv-key" data-vol="down" type="button" aria-label="Volume down">Vol −</button></div>`
-    : '';
+    : `<button class="tv-power-btn ${on && !running ? 'on' : ''} ${running ? 'busy' : ''}" data-power="${on ? 'off' : 'on'}" type="button" ${cap.power && !running ? '' : 'disabled'} aria-live="polite"><span class="tv-disc" aria-hidden="true">${svg('power_settings_new')}</span><span class="tv-pwt"><b>${esc(word)}</b><small>${running ? 'Please wait' : on ? 'Tap to turn off' : 'Tap to turn on'}</small></span></button>
+      ${!cap.power ? NOT_SET_UP('TV power') : ''}`;
   const live = on && boxUp && !running;
-  const remote = !live ? '' : `<section class="tv-remote" data-sec="remote">
-    <div class="tv-rc"><div class="tv-pad" role="group" aria-label="Remote">
-      ${key('up', 'Up', 'arrow up', true)}${key('left', 'Left', 'arrow left', true)}${key('ok', 'OK', 'okk')}${key('right', 'Right', 'arrow right', true)}${key('down', 'Down', 'arrow down', true)}
+  const opening = openingKey(m);
+  const active = live && !m.statusErr ? activeKey(s) : null;
+  const tiles = !cap.launcher ? '' : `<section class="tv-apps" data-sec="apps"><h3>Apps and games</h3><div class="tv-tiles">
+      ${tileHtml({ data: 'data-tile="jellyfin"', label: 'Jellyfin', cls: 'tv-hero', sub: '<small>Movies and shows</small>', art: `<span class="tv-art tv-jf" aria-hidden="true">${PLAY_GLYPH}</span>`, opening: opening === 't:jellyfin', active: active === 't:jellyfin' })}
+      ${s.games.map((g) => tileHtml({ data: `data-game="${esc(g.id)}"`, label: g.title || g.id, art: gameIcon(g, m.badIcons, boxUp), opening: opening === `g:${g.id}`, active: active === `g:${g.id}` })).join('')}
+    </div>${s.games_error && boxUp ? `<p class="tv-off" role="alert">Games: ${esc(s.games_error)}</p>` : ''}</section>`;
+  const ARROW_ROT = { up: -90, right: 0, down: 90, left: 180 };
+  const key = (k, label, cls = '', hold = false, glyph = '') =>
+    `<button class="tv-key ${cls}" data-key="${k}" ${hold ? 'data-hold' : ''} type="button" aria-label="${esc(label)}">${glyph}${ARROW_ROT[k] !== undefined ? `<span class="tv-arr" style="--r:${ARROW_ROT[k]}deg">${svg('chevron_right')}</span>` : `<span>${esc(label)}</span>`}</button>`;
+  const volume = cap.volume
+    ? `<div class="tv-volw"><div class="tv-vol" role="group" aria-label="Volume"><button class="tv-key" data-vol="up" type="button" aria-label="Volume up"><span aria-hidden="true">+</span></button><button class="tv-key tv-mute" data-vol="mute" type="button">Mute</button><button class="tv-key" data-vol="down" type="button" aria-label="Volume down"><span aria-hidden="true">−</span></button></div><span class="tv-cap" aria-hidden="true">Volume</span></div>`
+    : '';
+  const remote = !live ? '' : `<section class="tv-remote tv-card" data-sec="remote">
+    <div class="tv-rc"><div class="tv-pad tv-dial" role="group" aria-label="Arrows and OK">
+      ${key('up', 'Up', 'tv-wedge up', true)}${key('right', 'Right', 'tv-wedge right', true)}${key('down', 'Down', 'tv-wedge down', true)}${key('left', 'Left', 'tv-wedge left', true)}${key('ok', 'OK', 'tv-ok')}
     </div>${volume}</div>
-    <div class="tv-row">${key('back', 'Back')}${key('home', 'Home')}${appRunning(s) ? `<button class="tv-key" data-kb type="button" aria-expanded="${m.kb ? 'true' : 'false'}">Keyboard</button>` : ''}</div>
+    <div class="tv-row tv-pills">${key('back', 'Back', 'tv-pill', false, svg('chevron_left'))}${key('home', 'Home', 'tv-pill', false, svg('home'))}${appRunning(s) ? `<button class="tv-key tv-pill" data-kb type="button" aria-expanded="${m.kb ? 'true' : 'false'}">Keyboard</button>` : ''}</div>
     ${m.kb && appRunning(s) ? `<form class="tv-text" data-text><input name="t" type="text" maxlength="200" placeholder="Type on the TV" autocomplete="off" autocapitalize="none" spellcheck="false" aria-label="Type on the TV"><button type="submit">Send</button></form>` : ''}
     </section>`;
   const note = m.note ? `<p class="tv-note ${m.note.bad ? 'bad' : ''}" role="${m.note.bad ? 'alert' : 'status'}">${esc(m.note.text)}${m.note.bad && m.retry ? ' <button type="button" data-retry-note>Try again</button>' : ''}</p>` : '';
   // Order is the design: power, apps and games, the remote (only while on).
-  return `${head}<section class="tv-power" data-sec="power">${power}${statusHtml(m)}</section>${note}${tiles}${remote}`;
+  return `${head}<section class="tv-power tv-card" data-sec="power">${power}${statusHtml(m)}${cap.power || cap.launcher ? jobHtml(job) : ''}</section>${note}${tiles}${remote}`;
 }
 
 /** The reason out of an error reply, or what we know of one that is not ours. */
@@ -157,7 +198,7 @@ export function reasonOf(status, body) {
 }
 
 export function createTv({ host, api, go, now = Date.now, timers = { setTimeout: (...a) => setTimeout(...a), clearTimeout: (t) => clearTimeout(t), setInterval: (...a) => setInterval(...a), clearInterval: (t) => clearInterval(t) } }) {
-  const S = { status: null, statusAt: 0, statusErr: null, job: null, note: null, kb: false, retry: null, on: false, token: 0, badIcons: new Set() };
+  const S = { opening: null, status: null, statusAt: 0, statusErr: null, job: null, note: null, kb: false, retry: null, on: false, token: 0, badIcons: new Set() };
   let pollT = null, statusT = null, holdT = null, holding = null, holdSince = 0;
   let inflight = false, pending = null, lastSent = -Infinity, backoffUntil = 0;
   const sent = []; // [at, presses] inside the budget window
@@ -225,13 +266,18 @@ export function createTv({ host, api, go, now = Date.now, timers = { setTimeout:
   async function start(path, body) {
     S.retry = () => start(path, body);
     S.note = null;
+    // The tapped tile says "Opening…" until the job (which carries it as its target) or the box answers.
+    const opening = body.tile || body.game ? body : null;
+    if (opening) { S.opening = opening; paint(); }
     try {
       const r = await call(path, body);
       if (r && Array.isArray(r.steps)) {
         S.job = r; paint();
         if (r.state === 'running') follow(r.id); else refresh();
-      } else { S.job = null; paint(); refresh(); }
-    } catch (e) { say(e.message, true); }
+      } else { S.job = null; paint(); await refresh(); }
+    } catch (e) { say(e.message, true); } finally {
+      if (S.opening === opening && opening) { S.opening = null; paint(); }
+    }
   }
 
   const say = (text, bad = false) => { S.note = { text, bad }; paint(); };
@@ -300,7 +346,7 @@ export function createTv({ host, api, go, now = Date.now, timers = { setTimeout:
       if (t.dataset.kb !== undefined) { S.kb = !S.kb; paint(); if (S.kb) el().querySelector('[data-text] input')?.focus?.(); return; }
       if (t.dataset.power) return void start('/api/v1/tv/power', { action: t.dataset.power });
       if (t.dataset.tile || t.dataset.game) {
-        const label = (t.querySelector('span:last-child')?.textContent || '').trim();
+        const label = (t.dataset.label ?? t.querySelector('.tv-name')?.textContent ?? '').trim();
         return void start('/api/v1/tv/launch', t.dataset.tile ? { tile: t.dataset.tile, label } : { game: t.dataset.game, label });
       }
       if (t.dataset.vol) return void act(`Volume ${t.dataset.vol}`, '/api/v1/tv/volume', { action: t.dataset.vol });
@@ -316,7 +362,7 @@ export function createTv({ host, api, go, now = Date.now, timers = { setTimeout:
     // An icon that will not load falls back to its letter tile, and is not retried on every repaint.
     root.addEventListener('error', (ev) => {
       const id = ev.target?.dataset?.icon;
-      if (id) { S.badIcons.add(id); ev.target.remove(); }
+      if (id && !S.badIcons.has(id)) { S.badIcons.add(id); paint(); }
     }, true);
     for (const type of ['pointerup', 'pointercancel', 'pointerleave', 'lostpointercapture']) root.addEventListener(type, stopHold, true);
     root.onsubmit = async (ev) => {

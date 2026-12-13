@@ -18,8 +18,35 @@ Server `src/tv-control.ts`, routes `src/tv-routes.ts`, page `web/assets/tv-view.
 (`#tv`, lazy, listed in More for anyone with the `media` surface: the same gate as
 Play on TV, so Devon and Vida, never a guest). Tests: `test/tv-control.test.mjs`
 (orchestration, fake launcher + HA), `test/tv-view.test.mjs` (page, taps, job
-following). `tools/tv-render/run.mjs` is the old manual Playwright render and
-predates this layout.
+following). Render check: `PLAYWRIGHT=<playwright index.mjs> node tools/tv-render/run.mjs [outdir]`
+(mock casa, 390x844 phone, states off / on / launching / failed / box unreachable, dark and
+light colour scheme; it also checks target sizes, wedge hit areas, reduced motion).
+
+## The look (`web/assets/tv.css`)
+
+Glass cards over the app's photograph, like the rest of casa; the app has one theme
+(dark, see `web/assets/styles.css`), so a phone in light mode shows the same page. Every
+colour sits in tokens at the top of tv.css.
+
+- **Power card**: one pill with a round disc. On = the disc lit green with a soft glow
+  ring; turning on/off = an amber arc spinning round the disc. The status rows are chips
+  directly under it (a red one widens to carry its reason and Last seen), then a running
+  or failed job's steps.
+- **Apps and games**: poster tiles, three across on a phone (four from 520px). Jellyfin
+  comes first, two tiles wide, in a purple-to-blue gradient with an original play mark
+  (not Jellyfin's logo). Each game gets a stable hue from its id (`hueOf`): a gradient
+  with its big initial, and the launcher icon over it with a blurred copy behind for
+  colour. No icon, a failed icon, or a sleeping box (icons need the box) = the gradient
+  and initial, never a grey box or a broken image.
+- **Tile states**: the tile being opened (the job's `target`, or a tap still waiting for
+  the box) dims under a spinner and "Opening…" with a blue ring; the one on the TV now
+  (`activity` game id, or the Jellyfin app) has a green ring and an "On screen" band.
+  "On screen" is only claimed while the TV is on, the box answers and casa is reachable.
+- **Remote card**: a round dial of four wedge-shaped buttons (their hit areas are the
+  wedges, via clip-path) around a blue OK; volume as a vertical rocker (+ / Mute / −);
+  Back, Home and Keyboard as pills. Every control has a text label or aria-label,
+  focus rings show on keyboard focus, and `prefers-reduced-motion` stops every animation
+  and press effect.
 
 ## What "On" and "Off" do
 

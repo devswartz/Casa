@@ -7,7 +7,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { tvHtml, jobHtml, stepsHtml, reasonOf, gameIcon, repeatFor, createTv, appRunning, HOLD_DELAY_MS, HOLD_GAP_MS, MIN_GAP_MS, PRESS_BUDGET, BACKOFF_MS } from '../web/assets/tv-view.js';
+import { tvHtml, jobHtml, stepsHtml, reasonOf, gameIcon, hueOf, openingKey, activeKey, repeatFor, createTv, appRunning, HOLD_DELAY_MS, HOLD_GAP_MS, MIN_GAP_MS, PRESS_BUDGET, BACKOFF_MS } from '../web/assets/tv-view.js';
 
 const status = (over = {}) => ({
   name: 'Living Room TV', configured: { launcher: true, power: true, input: true, volume: false, nav: true, text: true },
@@ -258,13 +258,79 @@ test('reasonOf: plain sentences for 429/409/501/503 when casa sent none; never a
 test('game tiles: an icon over a letter tile; no icon, or one that failed, is just the letter', () => {
   const g = { id: 'slice', title: 'Slice', icon: '/api/v1/tv/games/slice/icon' };
   const withIcon = gameIcon(g);
-  assert.match(withIcon, /<b>S<\/b><img src="\/api\/v1\/tv\/games\/slice\/icon"/);
-  assert.doesNotMatch(gameIcon({ ...g, icon: null }), /<img/);
+  assert.match(withIcon, /class="tv-ic tv-art has-img" style="--h:\d+" aria-hidden="true"><b>S<\/b><img class="tv-bg" src="\/api\/v1\/tv\/games\/slice\/icon"[^>]*><img class="tv-fg" src="\/api\/v1\/tv\/games\/slice\/icon"/);
+  assert.equal((withIcon.match(/data-icon="slice"/g) || []).length, 2, 'both copies fall back together on an error');
+  assert.doesNotMatch(gameIcon({ ...g, icon: null }), /<img|has-img/);
   assert.doesNotMatch(gameIcon(g, new Set(['slice'])), /<img/);
+  assert.doesNotMatch(gameIcon(g, null, false), /<img/, 'a sleeping box serves no icons: the letter tile, no broken image');
   assert.match(gameIcon({ id: 'x', title: '<b>' }), /<b>&lt;<\/b>/);
   const h = tvHtml({ status: status({ games: [g, { id: 'beat-blade', title: 'Beat <Blade>', icon: null }] }) });
-  assert.match(h, /data-game="slice"[^>]*><span class="tv-ic"[^>]*><b>S<\/b><img/);
-  assert.match(h, /data-game="beat-blade"[^>]*><span class="tv-ic"[^>]*><b>B<\/b><\/span>/);
+  assert.match(h, /data-game="slice" data-label="Slice" type="button"[^>]*><span class="tv-ic tv-art has-img"[^>]*><b>S<\/b><img/);
+  assert.match(h, /data-game="beat-blade" data-label="Beat &lt;Blade&gt;"[^>]*><span class="tv-ic tv-art"[^>]*><b>B<\/b><\/span><span class="tv-name">Beat &lt;Blade&gt;<\/span>/);
+  assert.doesNotMatch(tvHtml({ status: status({ launcher: { ok: false, error: 'asleep' }, games: [g] }) }), /<img/, 'no icons while the box is asleep');
+});
+
+test('tile colour: one stable hue per title, never the muddy olive band', () => {
+  assert.equal(hueOf('slice'), hueOf('slice'));
+  assert.notEqual(hueOf('slice'), hueOf('beat-blade'));
+  for (const id of ['a', 'slice', 'beat-blade', 'slice-python', 'star-hop', 'x'.repeat(40), '']) {
+    const h = hueOf(id);
+    assert.ok(Number.isInteger(h) && h >= 0 && h < 360 && !(h >= 55 && h < 95), `${id}: ${h}`);
+  }
+});
+
+test('Jellyfin is a hero tile first in the grid: its own gradient, an inline glyph, a plain subtitle', () => {
+  const h = tvHtml({ status: status() });
+  assert.ok(h.indexOf('data-tile="jellyfin"') < h.indexOf('data-game='));
+  assert.match(h, /class="tv-tile tv-hero[^"]*" data-tile="jellyfin" data-label="Jellyfin"[^>]*><span class="tv-art tv-jf" aria-hidden="true"><svg class="tv-glyph"/);
+  assert.match(h, /<span class="tv-name">Jellyfin<small>Movies and shows<\/small><\/span>/);
+});
+
+test('tiles: the one being opened says Opening… (job target or a tap in flight); the one on screen is marked', () => {
+  const off = status({ power_state: 'off' });
+  const j = { id: 'j', kind: 'launch', state: 'running', step: 'tv_on', steps: JOB_STEPS, notes: [], message: 'x', target: { game: 'slice', label: 'Slice' } };
+  const h = tvHtml({ status: off, job: j });
+  assert.match(h, /class="tv-tile  opening" data-game="slice"[^>]*aria-busy="true"[^]*?<em class="tv-badge busy" role="status"><i><\/i>Opening…<\/em>/);
+  assert.equal((h.match(/Opening…<\/em>/g) || []).length, 1, 'only the tapped tile');
+  assert.equal(openingKey({ job: j }), 'g:slice');
+  assert.equal(openingKey({ job: { ...j, state: 'done' } }), null);
+  assert.equal(openingKey({ opening: { tile: 'jellyfin' } }), 't:jellyfin');
+  assert.match(tvHtml({ status: status(), opening: { tile: 'jellyfin' } }), /tv-hero opening" data-tile="jellyfin"/);
+  const on = tvHtml({ status: status({ activity: { kind: 'game', id: 'beat-blade', ready: true } }) });
+  assert.match(on, /class="tv-tile  active" data-game="beat-blade"[^>]*aria-current="true"[^>]*>[^]*?On screen<\/em>/);
+  assert.equal((on.match(/aria-current/g) || []).length, 1);
+  assert.match(tvHtml({ status: status({ activity: { kind: 'app', id: 'jellyfin', ready: true } }) }), /tv-hero active" data-tile="jellyfin"/);
+  // never claimed while the TV is off, the box is down, or casa can't be reached
+  for (const m of [{ status: status({ power_state: 'off', activity: { kind: 'game', id: 'slice' } }) }, { status: status({ launcher: { ok: false }, activity: { kind: 'game', id: 'slice' } }) }, { status: status({ activity: { kind: 'game', id: 'slice' } }), statusErr: 'x' }]) {
+    assert.doesNotMatch(tvHtml(m), /aria-current|On screen/);
+  }
+  assert.equal(activeKey({ activity: { kind: 'launcher', id: null } }), null);
+});
+
+test('remote: a round dial of four wedges around OK, a volume rocker, Back and Home pills, all labelled', () => {
+  const h = tvHtml({ status: status({ configured: VOL, activity: { kind: 'app', id: 'jellyfin', ready: true } }) });
+  assert.match(h, /<div class="tv-pad tv-dial" role="group" aria-label="Arrows and OK">/);
+  for (const k of ['up', 'right', 'down', 'left']) assert.match(h, new RegExp(`class="tv-key tv-wedge ${k}" data-key="${k}" data-hold type="button" aria-label="${k[0].toUpperCase()}${k.slice(1)}"`));
+  assert.match(h, /class="tv-key tv-ok" data-key="ok"[^>]*aria-label="OK"><span>OK<\/span>/);
+  assert.match(h, /class="tv-vol" role="group" aria-label="Volume"><button[^>]*data-vol="up"[^>]*aria-label="Volume up"[^]*data-vol="mute"[^>]*>Mute<[^]*data-vol="down"[^>]*aria-label="Volume down"/);
+  assert.match(h, /tv-pill" data-key="back"[^>]*aria-label="Back"><svg[^]*<span>Back<\/span>/);
+  assert.match(h, /tv-pill" data-key="home"[^>]*aria-label="Home"><svg[^]*<span>Home<\/span>/);
+  assert.match(h, /tv-pill" data-kb[^>]*>Keyboard/);
+});
+
+test('power: a disc and the words; the status rows sit directly under it, the job steps after them', () => {
+  const h = tvHtml({ status: status({ power_state: 'off', display: { tv: { dot: 'off', word: 'Off' }, box: { dot: 'off', word: 'Asleep' } } }), job: { id: 'j', kind: 'on', state: 'running', step: 'tv_on', steps: JOB_STEPS, notes: [], message: 'x' } });
+  assert.match(h, /class="tv-power-btn  busy"[^>]*><span class="tv-disc" aria-hidden="true"><svg[^]*<\/span><span class="tv-pwt"><b>Turning on…<\/b><small>Please wait<\/small><\/span><\/button>/);
+  assert.ok(h.indexOf('tv-power-btn') < h.indexOf('tv-status') && h.indexOf('tv-status') < h.indexOf('tv-job'));
+  assert.match(tvHtml({ status: status() }), /class="tv-power-btn on "/);
+});
+
+test('css: focus rings, 48px-class targets, and nothing moves under prefers-reduced-motion', () => {
+  const css = readFileSync(new URL('../web/assets/tv.css', import.meta.url), 'utf8');
+  assert.match(css, /#view-tv button:focus-visible\{outline:/);
+  const rm = css.slice(css.indexOf('@media (prefers-reduced-motion:reduce)'));
+  assert.match(rm, /animation:none!important;transition:none!important/);
+  for (const anim of css.matchAll(/animation:(tv\w+)/g)) assert.ok(['tvspin', 'tvpulse', 'tvglow'].includes(anim[1]));
 });
 
 test('keyboard: a button only while an app is running (or unknown); the box opens on demand; never at the home screen or while off', () => {
@@ -336,6 +402,16 @@ test('tap a game while on: the launch answers at once, no job is drawn', async (
   tap(r, { tile: 'jellyfin' }, 'Jellyfin'); await r.advance(0);
   assert.deepEqual(sent(r, '/api/v1/tv/launch').map((x) => x.body), [{ tile: 'jellyfin', label: 'Jellyfin' }]);
   assert.doesNotMatch(r.host.innerHTML, /tv-job|role="alert"/);
+});
+
+test('a tile tap while on says Opening… on that tile until the box answers, then lets go', async () => {
+  let release;
+  const r = rig({ routes: { '/api/v1/tv/launch': () => new Promise((res) => { release = () => res({ ok: true, status: 200, json: async () => ({ ok: true }) }); }) } });
+  r.tv.show(); await r.advance(0);
+  tap(r, { game: 'beat-blade' }, 'Beat Blade'); await r.advance(0);
+  assert.match(r.host.innerHTML, /opening" data-game="beat-blade"[^]*?Opening…/);
+  release(); await r.advance(0);
+  assert.doesNotMatch(r.host.innerHTML, /Opening…|aria-busy/);
 });
 
 test('the one power button sends on or off, nothing else', async () => {
