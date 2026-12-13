@@ -83,9 +83,25 @@ box, so they show as letters until it is awake).
 
 `tvbox-session-switch` is never called, and a script of that name cannot be configured.
 
+## Status rows (under the power button)
+
+Two quiet rows, a coloured dot plus words (colour is never the only signal), and a third muted line only when useful:
+
+| Row | Words | Dot |
+|---|---|---|
+| TV | On / Off / Not responding (HA didn't answer, or no TV entity) | green / grey / red |
+| TV box | Awake / Asleep / Waking… / Not responding | green / grey / amber / red |
+| muted line | `Jellyfin: <title>` (`(paused)` noted) or `Playing <game>`; `Sleeps in N min when idle` | only while the box is awake |
+
+Built by `TvControl.displayOf` into `status.display` (`tv`, `box`: `{dot, word, reason, seen_at}`, `playing`, `sleeps_in_min`) and drawn by `statusHtml` in tv-view.js.
+- **Never stale, never silent.** If the box's `ts` is older than 2 min (`STATUS_STALE_MS`), the box answered nothing, or this page's own status call failed / is older than 2 min, the row says "Not responding" with the reason and "Last seen HH:MM"; old values (playing, sleeps-in) are not shown.
+- Box asleep: the launcher reports `sleep.sleeping`/`state`; a box that stops answering after it said `sleep.decision` = `SUSPEND` (or `last_action` suspend) shows Asleep, any other silence is Not responding. A running power job at `box_wake`/`open` shows Waking…, and a `ready:false` box too.
+- `Sleeps in N min` comes from `sleep.next_sleep_in` and only when `sleep.mode` is `suspend`, auto-sleep is on (`enabled` not false, no `kill_switch`); dry-run or unknown is omitted. The jellyfin line needs `status.player` `{available, status: playing|paused, title}`.
+- Refreshes on the existing 10 s status poll and right after a power job ends; no extra poll.
+
 ## casa API (`/api/v1/tv`, all audited: who and what, never tokens or typed text)
 
-- `GET status` -> `{name, configured:{launcher,power,input,volume,nav,text}, launcher:{ok,error,status}, now, activity:{kind,id,ready}, games:[{id,title,icon}], games_error, power: job|null, tv: on|off|unknown, box:{awake,sleeping}, power_state: on|off}`. An unreachable box is `launcher.ok=false` with the reason.
+- `GET status` -> `{name, configured:{launcher,power,input,volume,nav,text}, launcher:{ok,error,status}, now, activity:{kind,id,ready}, games:[{id,title,icon}], games_error, power: job|null, tv: on|off|unknown, box:{awake,sleeping}, power_state: on|off, display}`. An unreachable box is `launcher.ok=false` with the reason.
 - `POST power {action:"on"|"off"}` -> `202` job; `GET power/:id` polls. Job: `{id, kind: on|off|launch, state: running|done|failed, step: box_sleep|tv_off|tv_on|tv_input|box_wake|open|done|failed, steps:[{key,label}], message, notes[], target, error:{code,reason,step}, signal_confirmed:false}`. One job at a time; the same kind joins it, the opposite is `409 busy`. HA "on" is not proof of picture (`signal_confirmed` stays false). `POST input` and `POST camera` are gone.
 - `POST launch {tile}|{game}[, label]` -> `200 {ok}` when the TV and box are already on, else `202` job (the On job ending with `open`; `label` is only for the step text, never sent to the box). `POST home`, `POST nav {key, repeat?}`, `POST text {text}` (<=200 chars), `POST volume {action: up|down|mute}` (mute toggles from HA's current state).
 - Errors: `{error, service:"tv", reason}`: 400 bad request, 429 rate limit (casa's or the box's), 409 busy / the box can't do that here, 404 no such game icon, 501 box lacks the endpoint, 502 box/HA unreachable or refused, 503 not configured / box not ready, 504 `box_not_waking`.

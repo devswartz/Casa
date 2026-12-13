@@ -74,13 +74,6 @@ test('page: volume buttons only with an entity; nothing says "not set up" for it
   assert.match(tvHtml({ status: status({ configured: VOL }) }), /data-vol="up"/);
 });
 
-test('page: the box not answering while the TV is on says so with a Try again; the tiles stay (a tap wakes it)', () => {
-  const h = tvHtml({ status: status({ launcher: { ok: false, error: 'TV box not reachable: ETIMEDOUT.', status: null }, box: { awake: false, sleeping: null } }) });
-  assert.match(h, /role="alert">The TV box isn't answering[^]*data-retry/);
-  assert.doesNotMatch(h, /data-key=/);
-  assert.match(h, /data-tile="jellyfin"/);
-  assert.doesNotMatch(tvHtml({ status: status({ power_state: 'off', launcher: { ok: false, error: 'x', status: null } }) }), /role="alert"/, 'a box that sleeps while the TV is off is normal');
-});
 
 test('page: power not configured is said; the box alone still works', () => {
   const h = tvHtml({ status: status({ configured: { launcher: true, power: false, input: false, volume: false } }) });
@@ -387,4 +380,68 @@ test('Keyboard opens and closes the typing box', async () => {
   assert.match(r.host.innerHTML, /name="t"/);
   tap(r, { kb: '' }); await r.advance(0);
   assert.doesNotMatch(r.host.innerHTML, /name="t"/);
+});
+
+// ------------------------------------------------------------ status rows ---
+
+const disp = (over = {}) => ({ tv: { dot: 'ok', word: 'On', reason: null, seen_at: 1 }, box: { dot: 'ok', word: 'Awake', reason: null, seen_at: 1 }, playing: null, sleeps_in_min: null, ...over });
+const rows = (m) => tvHtml({ status: status({ display: disp(), ...m.s }), ...m.m });
+
+test('rows: TV on, box awake: two green rows with words, nothing else', () => {
+  const h = rows({ s: {}, m: {} });
+  assert.match(h, /<li class="tv-st ok" data-row="tv"><i class="tv-dot" aria-hidden="true"><\/i><span class="tv-lbl">TV<\/span><b>On<\/b>/);
+  assert.match(h, /data-row="box"[^]*<span class="tv-lbl">TV box<\/span><b>Awake<\/b>/);
+  assert.doesNotMatch(h, /tv-extra|Last seen/);
+  assert.ok(h.indexOf('data-power') < h.indexOf('tv-status') && h.indexOf('tv-status') < h.indexOf('data-sec="apps"'), 'directly under the power button, above the tiles');
+});
+
+test('rows: TV off, box asleep: grey, plain words, no alarm', () => {
+  const h = rows({ s: { power_state: 'off', display: disp({ tv: { dot: 'off', word: 'Off', reason: null }, box: { dot: 'off', word: 'Asleep', reason: null } }) }, m: {} });
+  assert.match(h, /tv-st off[^]*<b>Off<\/b>[^]*tv-st off[^]*<b>Asleep<\/b>/);
+  assert.doesNotMatch(h, /role="alert"|Last seen/);
+});
+
+test('rows: waking is amber, and a running wake job overrides an old status', () => {
+  const w = rows({ s: { display: disp({ box: { dot: 'working', word: 'Waking…', reason: null } }) }, m: {} });
+  assert.match(w, /tv-st working[^]*<b>Waking…<\/b>/);
+  const job = { id: 'j', kind: 'launch', state: 'running', step: 'box_wake', steps: JOB_STEPS, notes: [], message: 'x' };
+  const o = rows({ s: { display: disp({ box: { dot: 'off', word: 'Asleep', reason: null } }) }, m: { job } });
+  assert.match(o, /tv-st working[^]*<b>Waking…<\/b>/);
+});
+
+test('rows: box unreachable is red with the reason and Last seen, never silent', () => {
+  const at = new Date(2026, 11, 13, 14, 5).getTime();
+  const h = rows({ s: { display: disp({ box: { dot: 'bad', word: 'Not responding', reason: 'TV box not reachable: ETIMEDOUT', seen_at: at } }) }, m: {} });
+  assert.match(h, /tv-st bad[^]*<b>Not responding<\/b><small>TV box not reachable: ETIMEDOUT · Last seen \d{1,2}:05/);
+});
+
+test('rows: a failed or stale page status is "not responding" + Last seen, old values not shown live', () => {
+  const at = new Date(2026, 11, 13, 9, 41).getTime();
+  const failed = tvHtml({ status: status({ display: disp({ playing: 'Jellyfin: Arrival', sleeps_in_min: 5 }) }), statusErr: 'Casa can\'t be reached.', statusAt: at });
+  assert.equal((failed.match(/<b>Not responding<\/b>/g) || []).length, 2);
+  assert.match(failed, /casa can't be reached · Last seen \d{1,2}:41/);
+  assert.doesNotMatch(failed, /Awake|Arrival|Sleeps in/);
+  const stale = tvHtml({ status: status({ display: disp() }), statusAt: at, nowMs: at + 3 * 60_000 });
+  assert.equal((stale.match(/<b>Not responding<\/b>/g) || []).length, 2);
+  assert.match(stale, /no recent answer · Last seen/);
+  const fresh = tvHtml({ status: status({ display: disp() }), statusAt: at, nowMs: at + 60_000 });
+  assert.match(fresh, /<b>Awake<\/b>/);
+});
+
+test('rows: playing and sleeps-in are one muted line, only when awake; unknown sleep is omitted', () => {
+  const both = rows({ s: { display: disp({ playing: 'Jellyfin: <Arrival>', sleeps_in_min: 18 }) }, m: {} });
+  assert.match(both, /<p class="tv-extra">Jellyfin: &lt;Arrival&gt; · Sleeps in 18 min when idle<\/p>/);
+  assert.match(rows({ s: { display: disp({ playing: 'Playing Slice' }) }, m: {} }), /<p class="tv-extra">Playing Slice<\/p>/);
+  assert.doesNotMatch(rows({ s: { display: disp({ box: { dot: 'off', word: 'Asleep', reason: null }, playing: 'Playing Slice', sleeps_in_min: 4 }) }, m: {} }), /tv-extra/);
+});
+
+test('rows: no row for a TV or box this casa has no control of; old servers without display show none', () => {
+  assert.doesNotMatch(rows({ s: { display: disp({ tv: null }) }, m: {} }), /data-row="tv"/);
+  assert.doesNotMatch(tvHtml({ status: status() }), /tv-status/);
+});
+
+test('rows: refreshed right after a power job finishes, on the existing interval only', async () => {
+  const src = readFileSync(new URL('../web/assets/tv-view.js', import.meta.url), 'utf8');
+  assert.match(src, /else refresh\(\);/);
+  assert.equal((src.match(/timers\.setInterval\(/g) || []).length, 1); assert.match(src, /STATUS_MS = 10_000/);
 });

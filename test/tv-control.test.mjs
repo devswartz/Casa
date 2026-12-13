@@ -707,3 +707,77 @@ test('routes: a launcher 429 is a 429 with Retry-After; 409/503 on text carry th
   assert.equal(t2.json().reason, "Typing isn't available on the TV box right now.");
   assert.equal((await post(b.a, '/api/v1/tv/nav', { key: 'up' })).json().reason, 'The TV box has no input device.');
 });
+
+// --------------------------------------------------- status rows (display) ---
+
+const stJson = (over) => ({ 'GET /v1/status': () => json({ activity: 'launcher', activity_kind: 'launcher', ready: true, ts: 1000, ...over }) });
+
+test('display: TV on + box awake, with a Sleeps-in minute count only when auto-sleep is really on', async () => {
+  const { tv } = house(stJson({ sleep: { mode: 'suspend', enabled: true, next_sleep_in: 1080 } }));
+  const d = (await tv.status()).display;
+  assert.equal(d.tv.dot, 'ok'); assert.equal(d.tv.word, 'On');
+  assert.equal(d.box.dot, 'ok'); assert.equal(d.box.word, 'Awake');
+  assert.equal(d.sleeps_in_min, 18);
+  for (const sleep of [{ mode: 'dry-run', enabled: true, next_sleep_in: 60 }, { mode: 'suspend', enabled: false, next_sleep_in: 60 }, { mode: 'suspend', enabled: true, next_sleep_in: null }, { mode: 'suspend', kill_switch: true, next_sleep_in: 60 }]) {
+    assert.equal((await house(stJson({ sleep })).tv.status()).display.sleeps_in_min, null, JSON.stringify(sleep));
+  }
+  assert.equal((await house(stJson({})).tv.status()).display.sleeps_in_min, null, 'unknown is omitted');
+});
+
+test('display: TV off and box asleep (the box says so)', async () => {
+  const h = house(stJson({ sleep: { sleeping: true } }));
+  h.st?.tv;
+  const d = (await h.tv.status()).display;
+  assert.equal(d.box.dot, 'off'); assert.equal(d.box.word, 'Asleep');
+});
+
+test('display: TV off is grey; an unanswering TV is red with a reason, never silent', async () => {
+  const off = house({ ha: (u) => (/\/api\/states\//.test(u) ? json({ state: 'off' }) : null) });
+  const d = (await off.tv.status()).display;
+  assert.deepEqual([d.tv.dot, d.tv.word], ['off', 'Off']);
+  const gone = house({ ha: (u) => { if (/\/api\/states\//.test(u)) throw new Error('fetch failed'); return null; } });
+  const g = (await gone.tv.status()).display;
+  assert.deepEqual([g.tv.dot, g.tv.word], ['bad', 'Not responding']);
+  assert.match(g.tv.reason, /Home Assistant/);
+});
+
+test('display: box not ready yet is Waking…', async () => {
+  const d = (await house(stJson({ ready: false })).tv.status()).display;
+  assert.deepEqual([d.box.dot, d.box.word, d.playing], ['working', 'Waking…', null]);
+});
+
+test('display: unreachable box is red with the reason; it was seen asleep-bound -> Asleep; Last seen kept', async () => {
+  let up = true, sleepy = false;
+  const h = house({ 'GET /v1/status': () => { if (!up) throw Object.assign(new Error('fetch failed'), { cause: { code: 'EHOSTUNREACH' } }); return json({ activity: 'launcher', ready: true, ts: 1000 - 5, sleep: sleepy ? { decision: 'SUSPEND' } : {} }); } });
+  await h.tv.status();
+  up = false;
+  let b = (await h.tv.status()).display.box;
+  assert.deepEqual([b.dot, b.word], ['bad', 'Not responding']);
+  assert.match(b.reason, /EHOSTUNREACH/);
+  assert.equal(b.seen_at, 995_000, 'Last seen is the last good answer');
+  up = true; sleepy = true; await h.tv.status(); up = false;
+  b = (await h.tv.status()).display.box;
+  assert.deepEqual([b.dot, b.word], ['off', 'Asleep'], 'it said it was about to suspend');
+});
+
+test('display: a status older than 2 minutes is not shown as live', async () => {
+  const d = (await house(stJson({ ts: 1000 - 600 })).tv.status()).display;
+  assert.deepEqual([d.box.dot, d.box.word], ['bad', 'Not responding']);
+  assert.match(d.box.reason, /old/);
+  assert.equal(d.box.seen_at, 400_000, 'Last seen is the box timestamp');
+  assert.equal(d.playing, null);
+});
+
+test('display: playing line is Jellyfin: <title> (paused noted) or the running game, only when awake', async () => {
+  const jf = (player) => house(stJson({ activity: 'jellyfin', activity_kind: 'app', jellyfin: true, player }));
+  assert.equal((await jf({ available: true, status: 'playing', title: 'Arrival' }).tv.status()).display.playing, 'Jellyfin: Arrival');
+  assert.equal((await jf({ available: true, status: 'paused', title: 'Arrival' }).tv.status()).display.playing, 'Jellyfin: Arrival (paused)');
+  assert.equal((await jf({ available: false }).tv.status()).display.playing, null);
+  assert.equal((await house(stJson({ activity: 'game:slice', activity_kind: 'game' })).tv.status()).display.playing, 'Playing Slice');
+  assert.equal((await house(stJson({ activity: 'game:slice', activity_kind: 'game', sleep: { sleeping: true } })).tv.status()).display.playing, null);
+});
+
+test('display: no TV box configured -> no box row', async () => {
+  const d = (await house({}, {}).tv.status()).display;
+  assert.deepEqual([d.tv, d.box], [null, null]);
+});

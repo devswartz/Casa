@@ -18,8 +18,8 @@
  * request instead of sending more requests. It stops the moment a finger lifts,
  * and on a 429 it stops, pauses, and carries on at the next press.
  */
-import { esc } from './parts.js?v=78';
-import { svg } from './icons.js?v=78';
+import { esc } from './parts.js?v=79';
+import { svg } from './icons.js?v=79';
 
 const POLL_MS = 1500;
 const STATUS_MS = 10_000;
@@ -68,7 +68,43 @@ const NOT_SET_UP = (what) => `<p class="tv-off">${esc(what)} isn't set up on thi
 /** Does the box have an app (not the home screen) open? Unknown counts as yes: the box may be older. */
 export const appRunning = (s) => s?.activity?.kind !== 'launcher';
 
-/** The whole page from a model: { status, statusErr, job, note, kb, badIcons }. */
+/** A status older than this is not shown as live (same as the server's). */
+export const STALE_MS = 120_000;
+const hhmm = (ms) => new Date(ms).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+const seenLine = (ms) => (ms ? `Last seen ${hhmm(ms)}` : 'Not seen yet');
+
+/**
+ * The two quiet rows under the power button (coloured dot + words) and, only when
+ * useful, a muted line: what is playing and when the box will sleep. Never shows
+ * an old answer as live: a failed or stale status is "Not responding" + "Last seen".
+ * `m.statusAt` = when casa last answered this page (ms); `m.nowMs` = clock, for tests.
+ */
+export function statusHtml(m) {
+  const s = m.status, d = s?.display;
+  if (!s || !d || (!d.tv && !d.box)) return '';
+  const t = m.nowMs ?? Date.now();
+  const lost = !!m.statusErr || (m.statusAt && t - m.statusAt > STALE_MS);
+  const row = (label, r, why) => {
+    if (!r) return '';
+    const bad = lost || r.dot === 'bad';
+    const dot = lost ? 'bad' : r.dot;
+    const word = lost ? 'Not responding' : r.word;
+    const note = lost ? `${m.statusErr ? "casa can't be reached" : 'no recent answer'} · ${seenLine(m.statusAt)}`
+      : r.dot === 'bad' ? [r.reason, r.seen_at ? seenLine(r.seen_at) : ''].filter(Boolean).join(' · ') : '';
+    return `<li class="tv-st ${dot}" data-row="${why}"><i class="tv-dot" aria-hidden="true"></i><span class="tv-lbl">${label}</span><b>${esc(word)}</b>${bad && note ? `<small>${esc(note)}</small>` : ''}</li>`;
+  };
+  // A power job that is waking the box: show it, whatever the last status said.
+  const waking = !lost && m.job?.state === 'running' && (m.job.step === 'box_wake' || m.job.step === 'open') && d.box && d.box.dot !== 'ok';
+  const box = waking ? { ...d.box, dot: 'working', word: 'Waking…', reason: null } : d.box;
+  const extra = [];
+  if (!lost && box?.dot === 'ok') {
+    if (d.playing) extra.push(esc(d.playing));
+    if (d.sleeps_in_min) extra.push(`Sleeps in ${d.sleeps_in_min} min when idle`);
+  }
+  return `<ul class="tv-status" aria-label="TV and TV box status">${row('TV', d.tv, 'tv')}${row('TV box', box, 'box')}</ul>${extra.length ? `<p class="tv-extra">${extra.join(' · ')}</p>` : ''}`;
+}
+
+/** The whole page from a model: { status, statusErr, statusAt, job, note, kb, badIcons }. */
 export function tvHtml(m) {
   const s = m.status;
   const cap = s?.configured || {};
@@ -85,10 +121,6 @@ export function tvHtml(m) {
   const power = !cap.power && !cap.launcher ? NOT_SET_UP('The TV')
     : `<button class="tv-power-btn ${on && !running ? 'on' : ''} ${running ? 'busy' : ''}" data-power="${on ? 'off' : 'on'}" type="button" ${cap.power && !running ? '' : 'disabled'} aria-live="polite">${svg('power_settings_new')}<b>${esc(word)}</b><small>${running ? 'Please wait' : on ? 'Tap to turn off' : 'Tap to turn on'}</small></button>
       ${!cap.power ? NOT_SET_UP('TV power') : ''}${jobHtml(job)}`;
-  // Box asleep is normal while the TV is off; with the TV on it needs a word.
-  const boxDown = on && !running && cap.launcher && !boxUp
-    ? `<div class="tv-err" role="alert">The TV box isn't answering. Tap an app to wake it, or <button type="button" data-retry>Try again</button></div>` : '';
-  const now = on && boxUp && !running && s.now ? `<p class="tv-now">${esc(s.now)}</p>` : '';
   const tiles = !cap.launcher ? '' : `<section class="tv-apps" data-sec="apps"><h3>Apps and games</h3><div class="tv-tiles">
       <button class="tv-tile" data-tile="jellyfin" type="button">${svg('play_arrow')}<span>Jellyfin</span></button>
       ${s.games.map((g) => `<button class="tv-tile" data-game="${esc(g.id)}" type="button">${gameIcon(g, m.badIcons)}<span>${esc(g.title)}</span></button>`).join('')}
@@ -108,7 +140,7 @@ export function tvHtml(m) {
     </section>`;
   const note = m.note ? `<p class="tv-note ${m.note.bad ? 'bad' : ''}" role="${m.note.bad ? 'alert' : 'status'}">${esc(m.note.text)}${m.note.bad && m.retry ? ' <button type="button" data-retry-note>Try again</button>' : ''}</p>` : '';
   // Order is the design: power, apps and games, the remote (only while on).
-  return `${head}<section class="tv-power" data-sec="power">${power}${now}</section>${boxDown}${note}${tiles}${remote}`;
+  return `${head}<section class="tv-power" data-sec="power">${power}${statusHtml(m)}</section>${note}${tiles}${remote}`;
 }
 
 /** The reason out of an error reply, or what we know of one that is not ours. */
@@ -125,7 +157,7 @@ export function reasonOf(status, body) {
 }
 
 export function createTv({ host, api, go, now = Date.now, timers = { setTimeout: (...a) => setTimeout(...a), clearTimeout: (t) => clearTimeout(t), setInterval: (...a) => setInterval(...a), clearInterval: (t) => clearInterval(t) } }) {
-  const S = { status: null, statusErr: null, job: null, note: null, kb: false, retry: null, on: false, token: 0, badIcons: new Set() };
+  const S = { status: null, statusAt: 0, statusErr: null, job: null, note: null, kb: false, retry: null, on: false, token: 0, badIcons: new Set() };
   let pollT = null, statusT = null, holdT = null, holding = null, holdSince = 0;
   let inflight = false, pending = null, lastSent = -Infinity, backoffUntil = 0;
   const sent = []; // [at, presses] inside the budget window
@@ -159,7 +191,7 @@ export function createTv({ host, api, go, now = Date.now, timers = { setTimeout:
     try {
       const st = await call('/api/v1/tv/status');
       if (mine !== S.token) return;
-      S.status = st; S.statusErr = null;
+      S.status = st; S.statusErr = null; S.statusAt = now();
       // A power job that was already running (another phone, a reload): follow it.
       if (st.power && (!S.job || S.job.id === st.power.id || st.power.state === 'running')) { S.job = st.power; if (st.power.state === 'running') follow(st.power.id); }
     } catch (e) {

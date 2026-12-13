@@ -156,7 +156,24 @@ export interface TvControlStatus {
   box: { awake: boolean; sleeping: boolean | null };
   /** The one state the power button shows: 'on' when the TV is on, else 'off'. */
   power_state: 'on' | 'off';
+  /** The two quiet status rows under the power button (plain facts; the page words them). */
+  display: StatusDisplay;
 }
+
+/** A row's dot: ok = green, off = grey, working = amber, bad = red (always with a reason in words). */
+export type Dot = 'ok' | 'off' | 'working' | 'bad';
+export interface StatusDisplay {
+  /** null = this casa has no TV power control: no row. */
+  tv: { dot: Dot; word: string; reason: string | null; seen_at: number | null } | null;
+  /** null = no TV box configured: no row. */
+  box: { dot: Dot; word: string; reason: string | null; seen_at: number | null } | null;
+  /** 'Jellyfin: <title>' or 'Playing <game>', only while the box is awake. */
+  playing: string | null;
+  /** Whole minutes until auto-sleep, only when it is really going to happen. */
+  sleeps_in_min: number | null;
+}
+/** A status older than this is not shown as live. */
+export const STATUS_STALE_MS = 120_000;
 
 type Fetch = typeof fetch;
 type Sleep = (ms: number) => Promise<void>;
@@ -402,11 +419,13 @@ export class TvControl {
       name: this.cfg.name, configured,
       launcher: { ok: false, error: null, status: null }, now: null, activity: { kind: null, id: null, ready: null }, games: [], games_error: null, power: this.latest(),
       tv: 'unknown', box: { awake: false, sleeping: null }, power_state: 'off',
+      display: { tv: null, box: null, playing: null, sleeps_in_min: null },
     };
     out.tv = await this.tvState();
     out.power_state = out.tv === 'on' ? 'on' : 'off';
     if (!configured.launcher) {
       out.launcher.error = 'The TV box is not set up on this casa (CASA_TV_LAUNCHER_URL / CASA_TV_LAUNCHER_TOKEN).';
+      out.display = this.displayOf(out);
       return out;
     }
     const [st, gm] = await Promise.allSettled([this.launcher('GET', '/v1/status'), this.launcher('GET', '/v1/games')]);
@@ -427,7 +446,51 @@ export class TvControl {
       out.games = this.lastGames;
     } else out.games_error = (gm.reason as Error).message;
     if (st.status === 'fulfilled') out.now = nowLine(st.value, out.games);
+    out.display = this.displayOf(out);
     return out;
+  }
+
+  /** The last time the box answered, and whether it had said it was about to sleep. */
+  private boxSeen: { at: number; sleepy: boolean } | null = null;
+
+  /** The two status rows. Never shows an old answer as live: past STATUS_STALE_MS it is "not responding" with "Last seen". */
+  private displayOf(out: TvControlStatus): StatusDisplay {
+    const cap = out.configured, now = this.now();
+    const d: StatusDisplay = { tv: null, box: null, playing: null, sleeps_in_min: null };
+    if (cap.power) {
+      d.tv = out.tv === 'on' ? { dot: 'ok', word: 'On', reason: null, seen_at: now }
+        : out.tv === 'off' ? { dot: 'off', word: 'Off', reason: null, seen_at: now }
+        : { dot: 'bad', word: 'Not responding', reason: this.cfg.haTvEntity === '' ? "casa doesn't know which TV to ask" : "Home Assistant didn't answer", seen_at: null };
+    }
+    if (!cap.launcher) return d;
+    const st = out.launcher.status as Record<string, any> | null;
+    const job = this.runningJob();
+    const waking = job?.step === 'box_wake' || job?.step === 'open';
+    if (out.launcher.ok && st) {
+      const ts = typeof st.ts === 'number' && Number.isFinite(st.ts) ? Math.round(st.ts * 1000) : now;
+      this.boxSeen = { at: ts, sleepy: false };
+      const sl = st.sleep && typeof st.sleep === 'object' ? st.sleep : null;
+      if (sl && (sl.decision === 'SUSPEND' || sl.last_action?.action === 'suspend')) this.boxSeen.sleepy = true;
+      if (now - ts > STATUS_STALE_MS) {
+        d.box = { dot: 'bad', word: 'Not responding', reason: "the TV box's last report is old", seen_at: ts };
+        return d;
+      }
+      if (out.box.sleeping === true) d.box = { dot: 'off', word: 'Asleep', reason: null, seen_at: ts };
+      else if (st.ready === false) d.box = { dot: 'working', word: 'Waking…', reason: null, seen_at: ts };
+      else {
+        d.box = { dot: 'ok', word: 'Awake', reason: null, seen_at: ts };
+        d.playing = playingLine(st, out.games);
+        const left = sl && sl.mode === 'suspend' && sl.enabled !== false && sl.kill_switch !== true && typeof sl.next_sleep_in === 'number' && sl.next_sleep_in >= 0 ? sl.next_sleep_in : null;
+        if (left !== null) d.sleeps_in_min = Math.max(1, Math.ceil(left / 60));
+      }
+      return d;
+    }
+    const seen = this.boxSeen?.at ?? null;
+    const why = (out.launcher.error ?? "the TV box didn't answer").replace(/\.$/, '');
+    if (waking) d.box = { dot: 'working', word: 'Waking…', reason: null, seen_at: seen };
+    else if (this.boxSeen?.sleepy) d.box = { dot: 'off', word: 'Asleep', reason: null, seen_at: seen };
+    else d.box = { dot: 'bad', word: 'Not responding', reason: why, seen_at: seen };
+    return d;
   }
 
   // --------------------------------------------------------- power jobs ---
@@ -659,6 +722,17 @@ export function activityOf(s: Record<string, any>): Activity {
   if (!kind && a) kind = a === 'launcher' ? 'launcher' : a.startsWith('game:') ? 'game' : null;
   const id = a && a !== 'launcher' ? a.replace(/^game:/, '') : null;
   return { kind, id: kind === 'launcher' ? null : id, ready: typeof s.ready === 'boolean' ? s.ready : null };
+}
+
+/** "Jellyfin: <title>" while Jellyfin plays or is paused, "Playing <game>" for a game; else null. */
+export function playingLine(s: Record<string, any>, games: Game[] = []): string | null {
+  const a = activityOf(s);
+  if (a.kind === 'game' && a.id) return `Playing ${games.find((g) => g.id === a.id)?.title ?? humanize(a.id)}`;
+  const p = s.player && typeof s.player === 'object' ? s.player : null;
+  if (a.kind === 'app' && a.id === 'jellyfin' && p && p.available === true && typeof p.title === 'string' && p.title.trim() && (p.status === 'playing' || p.status === 'paused')) {
+    return `Jellyfin: ${p.title.trim()}${p.status === 'paused' ? ' (paused)' : ''}`;
+  }
+  return null;
 }
 
 const humanize = (id: string) => id.replace(/[_-]+/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
