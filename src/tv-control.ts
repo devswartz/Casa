@@ -548,7 +548,11 @@ export class TvControl {
     const seen = this.boxSeen?.at ?? null;
     const why = (out.launcher.error ?? "the TV box didn't answer").replace(/\.$/, '');
     if (waking) d.box = { dot: 'working', word: 'Waking…', reason: null, seen_at: seen };
-    else if (this.boxSeen?.sleepy) d.box = { dot: 'off', word: 'Asleep', reason: null, seen_at: seen };
+    // Asleep when it said it was about to suspend, or when the TV reads off: the box
+    // sleeps with the TV (its own auto-sleep or Off), and casa's memory of the last
+    // answer is gone after a restart. A dead box shows up at the next wake (box_wake
+    // fails with the reason); a silent box while the TV is on is a fault (red).
+    else if (this.boxSeen?.sleepy || out.tv === 'off') d.box = { dot: 'off', word: 'Asleep', reason: null, seen_at: seen };
     else d.box = { dot: 'bad', word: 'Not responding', reason: why, seen_at: seen };
     return d;
   }

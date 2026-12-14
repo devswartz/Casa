@@ -783,6 +783,19 @@ test('display: unreachable box is red with the reason; it was seen asleep-bound 
   assert.deepEqual([b.dot, b.word], ['off', 'Asleep'], 'it said it was about to suspend');
 });
 
+test('display: an unanswering box while the TV reads off is Asleep (grey), even with nothing remembered (casa just restarted)', async () => {
+  const down = () => { throw Object.assign(new Error('fetch failed'), { cause: { code: 'EHOSTUNREACH' } }); };
+  const h = house({ 'GET /v1/status': down, 'GET /v1/health': down, 'GET /v1/games': down });
+  h.st.tv = 'off';
+  const d = (await h.tv.status()).display;
+  assert.deepEqual([d.tv.dot, d.tv.word], ['off', 'Off']);
+  assert.deepEqual([d.box.dot, d.box.word, d.box.reason, d.box.seen_at], ['off', 'Asleep', null, null]);
+  h.st.tv = 'on';
+  const b = (await h.tv.status()).display.box;
+  assert.deepEqual([b.dot, b.word], ['bad', 'Not responding'], 'TV on and the box silent is a fault');
+  assert.match(b.reason, /EHOSTUNREACH/);
+});
+
 test('display: a status older than 2 minutes is not shown as live', async () => {
   const d = (await house(stJson({ ts: 1000 - 600 })).tv.status()).display;
   assert.deepEqual([d.box.dot, d.box.word], ['bad', 'Not responding']);
