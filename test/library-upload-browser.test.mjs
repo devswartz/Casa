@@ -84,6 +84,7 @@ for (const [label, viewport] of [['phone', { width: 390, height: 844 }], ['deskt
         assert.match(await page.locator('.libup-row.done').innerText(), /garage plan\.txt[\s\S]*Saved to “Uploads”[\s\S]*Open/);
         // The list refreshed: the new project is on the landing page.
         await page.waitForFunction(() => /Uploads/.test(document.querySelector('[data-llist]')?.textContent || ''), null, { timeout: 5000 });
+        await page.waitForFunction((re) => new RegExp(re).test(document.querySelector('[data-sub]')?.textContent || ''), '1 project · 1 item', { timeout: 5000 });
         assert.match(await page.locator('[data-sub]').innerText(), /1 project · 1 item/);
 
         // An edge failure: the reason shows, stays, and Retry sends it again.
@@ -97,6 +98,7 @@ for (const [label, viewport] of [['phone', { width: 390, height: 844 }], ['deskt
         await page.waitForFunction(() => document.querySelectorAll('.libup-row.done').length === 2, null, { timeout: 8000 });
         assert.equal(t.posts.length, 3);
         assert.match(await page.locator('.libup-banner').innerText(), /Uploaded 2 files to “Uploads”/);
+        await page.waitForFunction((re) => new RegExp(re).test(document.querySelector('[data-sub]')?.textContent || ''), '1 project · 2 items', { timeout: 5000 });
         assert.match(await page.locator('[data-sub]').innerText(), /1 project · 2 items/);
       } finally { await browser.close(); t.srv.close(); }
     });

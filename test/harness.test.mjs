@@ -189,7 +189,7 @@ const SESSIONS = {
 async function server(o = {}) {
   const daemon = await fakeDaemon(o);
   const data = mkdtempSync(join(tmpdir(), 'harness-lib-'));
-  const library = new Library({ dataDir: data });
+  const library = new Library({ dataDir: data, freeBytes: async () => 1e12 });
   const hub = fakeHub(daemon, o);
   const logs = [];
   const harness = new Harness({ hub, library, publicBase: 'https://home.example', sleep: () => new Promise((r) => setTimeout(r, 1)), wakeWaitMs: o.wakeWaitMs ?? 2000, watchMs: 5, log: (m) => logs.push(m) });

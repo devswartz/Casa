@@ -48,9 +48,12 @@ test('the spawner: a real worker process runs at nice 10 (belownormal) / 19 (low
     cleanup.push(child.pid);
     assert.deepEqual(seen, [child.pid]);
     await until(async () => (await kids(child.pid)).length > 0, 5000, 'the sleeper');
-    assert.equal(getPriority(child.pid), Math.max(nice, getPriority()), level);
+    // `nice -n N` is an INCREMENT on the parent's own niceness (clamped at 19): a test
+    // run from a niced shell (npm under a low-priority session) starts from that base.
+    const want = level === 'normal' ? getPriority() : Math.min(19, getPriority() + nice);
+    assert.equal(getPriority(child.pid), want, level);
     const [k] = await kids(child.pid);
-    assert.equal(getPriority(k), Math.max(nice, getPriority()), `${level}: inherited by the child`);
+    assert.equal(getPriority(k), want, `${level}: inherited by the child`);
     if (linux) {
       const stat = readFileSync(`/proc/${child.pid}/stat`, 'utf8');
       assert.equal(Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[2]), child.pid, 'a process group leader');

@@ -32,7 +32,7 @@ const SESSIONS = {
 
 async function make() {
   const data = mkdtempSync(join(tmpdir(), 'libagent-'));
-  const lib = new Library({ dataDir: data, convert: async (_i, o) => writeFileSync(o, 'glb') });
+  const lib = new Library({ dataDir: data, freeBytes: async () => 1e12, convert: async (_i, o) => writeFileSync(o, 'glb') });
   const audit = [];
   const f = Fastify();
   const stop = registerLibraryAgentRoutes(f, {
