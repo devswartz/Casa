@@ -13,7 +13,7 @@ import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { WebSocketServer, WebSocket } from 'ws';
 import {
-  DEFAULT_SETTINGS, PACE_MIN_ELAPSED, UsageService, WINDOW_MS, paceForecast, windowsOf, UsageStore, burnRate, extractHandoff, nudgeFor, replay, resumeWarnFor, sumEff, validateSettings, weightFor, weighted,
+  DEFAULT_SETTINGS, PACE_MIN_ELAPSED, projectOf, UsageService, WINDOW_MS, paceForecast, windowsOf, UsageStore, burnRate, extractHandoff, nudgeFor, replay, resumeWarnFor, sumEff, validateSettings, weightFor, weighted,
 } from '../dist/usage.js';
 import { ClaudeHub, ClaudeStore, FEATURES, authenticateRunner, parseRunners, secretHash } from '../dist/claude.js';
 
@@ -384,4 +384,40 @@ test('overview: each runner\'s accounts carry their windows (the list header ref
   assert.equal(w.limits.five_hour.util, null, 'the work account has never reported: no number, not zero');
   hub.useStore.setSettings({ pace_floor_pct: 0 }, 't');
   assert.equal(hub.overview().runners[0].accounts[0].limits.five_hour.forecast.judged, true, 'the floor setting reaches the header');
+});
+
+// ------------------------------------------------------ by project ---
+
+test('BY PROJECT: worktrees roll up to the project, Linux and Windows paths', () => {
+  assert.equal(projectOf('/home/agent/.config/casa-runner/worktrees/casa/84d0fe28'), 'casa');
+  assert.equal(projectOf('/home/agent/.casa-runner/worktrees/notivelo/ad94eaa5/web'), 'notivelo');
+  assert.equal(projectOf('C:\\Users\\d\\AppData\\Roaming\\casa-runner\\worktrees\\notivelo\\ad94eaa5'), 'notivelo');
+  assert.equal(projectOf('C:/Users/d/.casa-runner/worktrees/Notivelo/ad94eaa5'), 'notivelo');
+  assert.equal(projectOf('/home/agent/casa/.claude/worktrees/fix-x'), 'casa');
+  assert.equal(projectOf('D:\\code\\Notivelo\\.claude\\worktrees\\fix-x'), 'notivelo');
+  assert.equal(projectOf('/home/agent/casa/'), 'casa');
+  assert.equal(projectOf('C:\\Code\\Notivelo'), 'notivelo');
+  assert.equal(projectOf('C:\\'), 'c:');
+  assert.equal(projectOf(null), '(unknown)');
+});
+
+test('BY PROJECT: one row per project, an Other row for the rest, shares sum to 100%', () => {
+  const st = new UsageStore(new Database(':memory:'));
+  const now = Date.now();
+  const rows = [];
+  const casa = ['/home/agent/casa', '/home/agent/.config/casa-runner/worktrees/casa/aa', '/home/agent/.config/casa-runner/worktrees/casa/bb', '/home/agent/casa/.claude/worktrees/x'];
+  casa.forEach((cwd, i) => rows.push(row(`c${i}`, { sid: `sc${i}`, ts: now - 1000, cwd, out: 100 })));
+  for (let i = 0; i < 20; i++) rows.push(row(`p${i}`, { sid: `sp${i}`, ts: now - 1000, cwd: `/srv/proj${i}`, out: 1 }));
+  st.ingestScan('ct105', 'personal', { rows });
+  const o = service(st).overview({ now });
+  assert.equal(o.projects.length, 16);
+  assert.equal(o.projects[0].key, 'casa');
+  assert.equal(o.projects[0].sessions, 4);
+  assert.equal(o.projects[0].responses, 4);
+  const other = o.projects.at(-1);
+  assert.equal(other.key, 'Other (6 projects)');
+  assert.equal(other.responses, 6);
+  assert.equal(other.sessions, 6);
+  close(o.projects.reduce((a, p) => a + p.share, 0), 1, 1e-9);
+  assert.ok(other.score > 0 && other.score <= 1);
 });

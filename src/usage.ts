@@ -236,6 +236,38 @@ export function burnRate(snaps: Snap[], now = Date.now()): {
     : { ...base, per_hour: perHour, eta: null, limited_by: 'reset', error: null };
 }
 
+// ------------------------------------------------------------- projects ---
+
+/**
+ * The project a working directory belongs to, as a short name. Workers run in
+ * worktrees, so the raw cwd names the worker, not the project:
+ *   <...>/casa-runner/worktrees/<project>/<id>   (runner-owned; `.casa-runner` on
+ *                                                 a home-dir layout; either separator)
+ *   <repo>/.claude/worktrees/<name>              (Claude Code's own; the repo's name)
+ * Anything else is the folder's own name. Case-folded so Windows paths merge.
+ */
+export function projectOf(cwd: string | null | undefined): string {
+  if (!cwd) return '(unknown)';
+  const runner = /[\\/]\.?casa-runner[\\/]worktrees[\\/]([^\\/]+)/i.exec(cwd);
+  if (runner) return runner[1]!.toLowerCase();
+  const inRepo = /^(.*?)[\\/]\.claude[\\/]worktrees(?:[\\/]|$)/i.exec(cwd);
+  const root = (inRepo ? inRepo[1]! : cwd).replace(/[\\/]+$/, '');
+  const name = root.split(/[\\/]/).pop() ?? '';
+  return (name && !/^[a-z]:$/i.test(name) ? name : root || cwd).toLowerCase();
+}
+
+/** The first `n` groups, then one "Other (k projects)" row for the rest, so the shares add up to the whole. */
+export function withRemainder(groups: any[], n: number, share: (x: number) => number | null): any[] {
+  if (groups.length <= n + 1) return groups;
+  const rest = groups.slice(n);
+  const o = { key: `Other (${rest.length} projects)`, weighted: 0, actual: 0, ideal: 0, rereads: 0, restores: 0, responses: 0, sessions: 0, other: rest.length };
+  for (const g of rest) {
+    o.weighted += g.weighted; o.actual += g.actual; o.ideal += g.ideal; o.rereads += g.rereads; o.restores += g.restores;
+    o.responses += g.responses; o.sessions += g.sessions ?? 0;
+  }
+  return [...groups.slice(0, n), { ...o, share: share(o.weighted), score: o.actual > 0 ? o.ideal / o.actual : null }];
+}
+
 // ------------------------------------------------------- pace forecast ---
 
 /** Each plan window's length. */
@@ -633,7 +665,7 @@ export class UsageService {
         if (!r.agent_id) { (g.curve ??= []).push([r.ts, s.ctx]); }
         if (r.sidechain) g.sub = (g.sub ?? 0) + s.actual;
       });
-      add(byProject, project, s, (g) => { (g.sessions ??= new Set()).add(r.session_id); });
+      add(byProject, projectOf(project), s, (g) => { (g.sessions ??= new Set()).add(r.session_id); });
       add(bySource, src, s);
       add(byModel, r.model, s);
       const tools = r.tools.length ? r.tools : ['(no tool call)'];
@@ -732,7 +764,7 @@ export class UsageService {
       accounts,
       sessions: sessions.slice(0, 25), session_count: sessions.length,
       top10_share: share(top10), top1_share: sessions[0]?.share ?? null,
-      projects: sortW(byProject).slice(0, 15),
+      projects: withRemainder(sortW(byProject), 15, share),
       sources: sortW(bySource),
       models: sortW(byModel),
       tools: [...byTool.values()].sort((a, b) => b.weighted - a.weighted).slice(0, 15).map((g) => ({ ...g, share: share(g.weighted) })),

@@ -13,7 +13,7 @@
  *     checked against the page surface); every other bar is one hue, and
  *     identity is always also a label.
  */
-import { esc } from './parts.js?v=83';
+import { esc } from './parts.js?v=84';
 
 export const pct = (x, d = 0) => (x == null || !Number.isFinite(x) ? '—' : `${(100 * x).toFixed(d)}%`);
 export const ktok = (n) => (n == null ? '—' : n >= 1e6 ? `${(n / 1e6).toFixed(2)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}K` : String(Math.round(n)));
@@ -270,8 +270,8 @@ export function usageHtml(d, now = Date.now()) {
       </section>
       <section class="ucard"><h3><b>By source</b></h3>${barsHtml(d.sources, (x) => SOURCE[x.key] || x.key, (x) => `<s>${pct(x.score)}</s>`)}
         ${src('casa = in casa\'s session index; cron = a non-interactive entrypoint (claude -p, Agent SDK scripts); interactive = the terminal UI (tmux, Remote Control).')}</section>
-      <section class="ucard"><h3><b>By project</b></h3>${barsHtml(d.projects, (x) => String(x.key).replace(/^.*[\\/]([^\\/]+[\\/][^\\/]+)$/, '$1'), (x) => `<s>${pct(x.score)}</s>`)}
-        ${src('The session\'s working directory. Right column: efficiency score.')}</section>
+      <section class="ucard"><h3><b>By project</b></h3>${barsHtml(d.projects, (x) => String(x.key), (x) => `<s>${pct(x.score)}</s>`)}
+        ${src('The session\'s project: a worker\'s worktree counts toward its project. Right column: efficiency score.')}</section>
       <section class="ucard"><h3><b>By model</b></h3>${barsHtml(d.models)}${src('Per-response model id from the transcript.')}</section>
       <section class="ucard"><h3><b>By tool</b></h3>${barsHtml(d.tools)}
         ${src('Weighted use of the responses that CALLED each tool (split evenly when one response called several). The tool\'s output is paid for by the next response.')}</section>
