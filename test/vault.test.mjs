@@ -78,6 +78,11 @@ function fakeServer(v, { clientId } = {}) {
       state.lastForm = form; state.logins++;
       if (state.mode === 'refuse') return json(400, { error: 'invalid_grant', error_description: 'Username or password is incorrect. Try again' });
       if (clientId && form.get('grant_type') !== 'client_credentials') return json(400, { error: 'invalid_grant' });
+      // Vaultwarden: password grant needs exactly 'api offline_access'; client_credentials exactly 'api'.
+      const want = form.get('grant_type') === 'password' ? 'api offline_access' : form.get('grant_type') === 'client_credentials' ? 'api' : null;
+      if (form.get('scope') !== want) return json(400, { error: 'invalid_scope', error_description: `Scope (${form.get('scope')}) not supported` });
+      if (state.mode === 'newdevice') return json(400, { error: 'invalid_grant', error_description: 'New device verification required' });
+      if (state.mode === 'twofactor') return json(400, { error: 'invalid_grant', error_description: 'Two factor required.', TwoFactorProviders: ['1'] });
       return json(200, { access_token: `tok${state.logins}`, expires_in: 7200, token_type: 'Bearer' });
     }
     if (u.pathname === '/api/sync') {
@@ -347,4 +352,19 @@ test('routes: rate limited per session, with the reason; other sessions unaffect
 test('masterKey: PBKDF2 matches a direct derivation', async () => {
   const k = await masterKey('pw', 'A@B.c', { kdf: 0, iterations: 5 });
   assert.deepEqual(k, pbkdf2Sync('pw', 'a@b.c', 5, 32, 'sha256'));
+});
+
+test('two-step and new-device logins give a clear, distinct reason', async () => {
+  for (const [mode, code, re] of [['twofactor', 'two_factor', /two-step/], ['newdevice', 'new_device', /new device/]]) {
+    const { vault, srv } = setup();
+    srv.state.mode = mode;
+    await assert.rejects(() => vault.search('x'), (e) => e.code === code && re.test(e.message) && /API key/.test(e.message));
+  }
+});
+
+test('password grant uses scope "api offline_access" and client "web"', async () => {
+  const { vault, srv } = setup();
+  await vault.search('x');
+  assert.equal(srv.state.lastForm.get('scope'), 'api offline_access');
+  assert.equal(srv.state.lastForm.get('client_id'), 'web');
 });

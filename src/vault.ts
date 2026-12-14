@@ -313,6 +313,9 @@ export class Vault {
       if (what === 'login' && (b?.twoFactorProviders || b?.twoFactorProviders2)) {
         throw new VaultError(502, 'two_factor', 'the vault asks for two-step login; give the server an API key (client_id/client_secret, docs/vault.md) instead of the password grant');
       }
+      if (what === 'login' && /new device|device verification/i.test(`${msg} ${String(b?.error ?? '')}`)) {
+        throw new VaultError(502, 'new_device', 'the vault wants to verify a new device (it e-mails a code), which the server cannot answer; give the server an API key (client_id/client_secret, docs/vault.md) instead of the password grant');
+      }
       throw new VaultError(502, what === 'login' ? 'login_refused' : 'vault_error', `the vault answered ${r.status} during ${what}${msg ? `: ${msg}` : ''}`);
     }
     if (body === null) throw new VaultError(502, 'vault_error', `the vault sent an unreadable reply during ${what}`);
@@ -329,14 +332,15 @@ export class Vault {
       pre = await this.req(`${base}/api/accounts/prelogin`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email: cfg.email }) }, 'prelogin') as Record<string, unknown>;
     }
     const key = mk ?? await masterKey(cfg.password, cfg.email, { kdf: Number(pre.kdf ?? 0), iterations: Number(pre.kdfIterations), memory: pre.kdfMemory as number | null, parallelism: pre.kdfParallelism as number | null });
-    const form = new URLSearchParams({ scope: 'api', deviceType: String(DEVICE_TYPE), deviceIdentifier: deviceId(cfg.email), deviceName: 'casa-vault' });
+    // Bitwarden clients: the password grant asks for 'api offline_access'; the API-key grant for 'api' only. Vaultwarden refuses the other combination with 400 "Scope (api) not supported".
+    const form = new URLSearchParams({ scope: cfg.client_id ? 'api' : 'api offline_access', deviceType: String(DEVICE_TYPE), deviceIdentifier: deviceId(cfg.email), deviceName: 'casa-vault' });
     if (cfg.client_id) {
       form.set('grant_type', 'client_credentials'); form.set('client_id', cfg.client_id); form.set('client_secret', cfg.client_secret ?? '');
     } else {
-      form.set('grant_type', 'password'); form.set('client_id', 'cli'); form.set('username', cfg.email);
+      form.set('grant_type', 'password'); form.set('client_id', 'web'); form.set('username', cfg.email);
       form.set('password', await masterPasswordHash(key, cfg.password));
     }
-    const t = await this.req(`${base}/identity/connect/token`, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json', 'device-type': String(DEVICE_TYPE) }, body: form.toString() }, 'login') as Record<string, unknown>;
+    const t = await this.req(`${base}/identity/connect/token`, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json', 'device-type': String(DEVICE_TYPE), 'auth-email': Buffer.from(cfg.email).toString('base64url') }, body: form.toString() }, 'login') as Record<string, unknown>;
     const token = typeof t.access_token === 'string' ? t.access_token : '';
     if (!token) throw new VaultError(502, 'login_refused', 'the vault accepted the login but sent no access token');
     return { token, expires: this.now() + Math.max(60, Number(t.expires_in ?? 3600) - 60) * 1000, mk: key };

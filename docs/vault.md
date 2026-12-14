@@ -125,7 +125,7 @@ ssh root@192.168.12.151 'chown 1000:1000 /opt/casa/secrets/vault.json; chmod 600
 master password is always needed: it is what decrypts. `client_id` /
 `client_secret` are optional but strongly preferred: the API-key login skips
 two-step login and Vaultwarden's new-device e-mail checks, which the password
-grant may hit. Give both or neither.
+grant may hit (both are reported as `two_factor` / `new_device` with the reason). The password grant sends scope `api offline_access` and client `web`; the API-key grant scope `api` (Vaultwarden 1.37 rejects the other combination with "Scope (api) not supported"). Give both or neither.
 
 ### Creating the dedicated read-only reader (preferred)
 
