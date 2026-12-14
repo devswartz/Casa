@@ -114,6 +114,8 @@ for (const [label, viewport] of [['phone', { width: 390, height: 844 }], ['deskt
         // Locking needs no confirmation.
         await page.locator('[data-act="lock"]').click();
         await page.locator('[data-door="lock.back_door"][data-do="lock"]').click();
+        // The click only starts the request; wait for the server to have seen it.
+        for (let i = 0; i < 100 && t.calls.length < 2; i++) await new Promise((r) => setTimeout(r, 50));
         assert.deepEqual(t.calls.at(-1) && [t.calls.at(-1).entity_id, t.calls.at(-1).service], ['lock.back_door', 'lock']);
         assert.equal(await page.locator('#sheet').isHidden(), true, 'locking is not behind a sheet');
       } finally { await browser.close(); t.srv.close(); }
@@ -128,6 +130,11 @@ test('real click: HA down is an error, not success; a lock that never moves is r
     await down.attach(page);
     await page.goto(down.url);
     await page.waitForSelector('[data-act="lock"]');
+    // Wait for the stream snapshot AND the home re-render it schedules (120 ms
+    // debounce): a re-render rebuilds #view-home and would wipe the banner, so
+    // clicking before it settles made this flaky under load.
+    await page.waitForFunction(() => /Unlocked/.test(document.querySelector('[data-act="lock"]')?.textContent || ''));
+    await page.waitForTimeout(400);
     await page.locator('[data-act="lock"]').click();
     await page.locator('[data-door="lock.back_door"][data-do="lock"]').click();
     await page.waitForFunction(() => /did not work/.test(document.querySelector('.banner')?.textContent || ''), null, { timeout: 5000 });
@@ -142,6 +149,7 @@ test('real click: HA down is an error, not success; a lock that never moves is r
     await stuck.attach(page);
     await page.goto(stuck.url);
     await page.waitForSelector('[data-act="lock"]');
+    await page.waitForFunction(() => /Unlocked/.test(document.querySelector('[data-act="lock"]')?.textContent || ''));
     await page.locator('[data-act="lock"]').click();
     await page.locator('[data-door="lock.back_door"][data-do="lock"]').click();
     for (let i = 0; i < 60; i++) { await page.clock.runFor(500); await page.waitForTimeout(20); }

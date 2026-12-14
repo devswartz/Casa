@@ -68,7 +68,7 @@ function fakeHub(o = {}) {
 }
 function make(o = {}) {
   const data = mkdtempSync(join(tmpdir(), 'imagegen-'));
-  const library = new Library({ dataDir: data });
+  const library = new Library({ dataDir: data, freeBytes: async () => 1e12 });
   const hub = fakeHub(o);
   const gen = new ImageGen({ hub, library, publicBase: 'https://home.example', sleep: () => new Promise((r) => setTimeout(r, 1)), pollMs: 1, goneGraceMs: 50, wakeWaitMs: o.wakeWaitMs ?? 2000 });
   return { gen, hub, library, data };

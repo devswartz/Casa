@@ -248,10 +248,12 @@ export function registerLibraryAgentRoutes(app: FastifyInstance, d: LibraryAgent
         share = { url: `${d.publicBase || ''}/s/${s.token}`, expires_at: s.expires_at };
       }
       audit(runner, 'POST /api/v1/library/agent', { id: out.item.id, rev: out.rev.n, project: out.item.project, sha256: out.rev.sha256.slice(0, 12), saved_by: out.rev.saved_by, shared: m.share_days ?? null });
-      return reply.code(out.created ? 201 : 200).send({
+      const payload = {
         item_id: out.item.id, rev_id: out.rev.id, rev: out.rev.n, title: out.item.title, project: out.item.project, created: out.created,
         size: out.rev.size, saved_by: out.rev.saved_by, link, preview: out.rev.derived ?? null, share,
-      });
+      };
+      await drop(u);   // the temp file is gone BEFORE the caller hears "saved" (send() would reply ahead of the finally)
+      return reply.code(out.created ? 201 : 200).send(payload);
     } finally { await drop(u); }
   }));
 

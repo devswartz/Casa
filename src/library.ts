@@ -314,7 +314,16 @@ export class Library {
     try {
       await new Promise<void>((resolve, reject) => {
         const out = createWriteStream(tmp, { mode: 0o640 });
-        const fail = (e: Error) => { body.unpipe?.(out); out.destroy(); body.resume?.(); reject(e); };
+        // Reject only once the file is closed: destroy() on a stream whose open() is still
+        // in flight creates the file AFTER the caller's unlink, leaving a stray .part.
+        let failed = false;   // the first error wins; later ones (a write into the destroyed stream) are noise
+        const fail = (e: Error) => {
+          if (failed) return;
+          failed = true;
+          body.unpipe?.(out); body.resume?.();
+          if (out.closed) return reject(e);
+          out.once('close', () => reject(e)); out.destroy();
+        };
         body.on('data', (c: Buffer) => {
           size += c.length; mine.n = size;
           const fileCap = this.fileCap();

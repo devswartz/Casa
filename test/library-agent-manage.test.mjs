@@ -34,7 +34,7 @@ const sha = (b) => createHash('sha256').update(b).digest('hex');
 
 async function make() {
   const data = mkdtempSync(join(tmpdir(), 'libmanage-'));
-  const lib = new Library({ dataDir: data, convert: async (_i, o) => writeFileSync(o, 'glb') });
+  const lib = new Library({ dataDir: data, freeBytes: async () => 1e12, convert: async (_i, o) => writeFileSync(o, 'glb') });
   const audit = [];
   const f = Fastify();
   const stop = registerLibraryAgentRoutes(f, {
