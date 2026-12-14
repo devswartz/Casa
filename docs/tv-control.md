@@ -126,8 +126,9 @@ selected HDMI 2.
 
 After a wake the box (not casa) turns the TV on at ~12-13 s and selects HDMI 2 at
 ~16-17 s (it never sends a power key if the TV is already on; it sends nothing if
-already on HDMI 2). casa polls every 2 s (`CASA_TV_BOX_TV_POLL_MS`) for up to ~25 s for: the TV on **and** the
-input right, read from Home Assistant (state, `source` attribute = `CASA_TV_HA_INPUT`)
+already on HDMI 2). casa polls every 1 s (`CASA_TV_BOX_TV_POLL_MS`) for up to ~25 s for: the TV on **and** the
+input right, read from Home Assistant (state, `source` attribute = `CASA_TV_HA_INPUT`, compared ignoring case and
+the kind of space: the Roku names it `HDMI\u00a02` with a no-break space, `sameInput`)
 **or** from the box's own TV record (`/v1/status` `sleep.tv`, else `GET /v1/sleep`:
 `last_action` `input`, or `on` with `input_selected`, `ok:true`, `ts` newer than the
 wake). Still not so afterwards -> casa drives the missing part (power and/or input)
@@ -162,7 +163,7 @@ tv:
   box_sleep: true                  # "Off" also puts the box to sleep (default false)
 ```
 Env overrides: `CASA_TV_BOX_MAC`, `CASA_TV_BOX_BROADCAST`, `CASA_TV_BOX_IP`, `CASA_TV_BOX_WAKER`, `CASA_TV_BOX_SLEEP`,
-`CASA_TV_BOX_WAKE_WAIT_MS` (90000), `CASA_TV_BOX_WAKE_RESEND_MS` (10000), `CASA_TV_BOX_WAKE_POLL_MS` (3000), `CASA_TV_BOX_TV_WAIT_MS` (25000), `CASA_TV_BOX_OFF_WAIT_MS` (10000). A malformed
+`CASA_TV_BOX_WAKE_WAIT_MS` (90000), `CASA_TV_BOX_WAKE_RESEND_MS` (10000), `CASA_TV_BOX_WAKE_POLL_MS` (1000), `CASA_TV_BOX_PROBE_MS` (1500), `CASA_TV_BOX_TV_POLL_MS` (1000), `CASA_TV_BOX_TV_WAIT_MS` (25000), `CASA_TV_STATUS_PROBE_MS` (2000), `CASA_TV_BOX_OFF_WAIT_MS` (10000). A malformed
 MAC stops casa from starting rather than failing at night. Tiles survive a sleeping
 box because casa remembers the last games list (until casa restarts; icons need the
 box, so they show as letters until it is awake).
@@ -265,3 +266,46 @@ started and follows it:
 ## Stored games list
 
 The last games list the box returned is kept in `<CASA_DATA>/tv-games.json` (override: `CASA_TV_GAMES_FILE`; no data dir, e.g. demo = memory only). It is rewritten whenever the box returns a fresh list and loaded on start, so after a casa-api restart a sleeping box still shows its games tiles next to Jellyfin. An unreadable or invalid file is logged (`tv: stored games list ... is unreadable`) and ignored: Jellyfin only until the box answers, which then rewrites it.
+
+## Speed (2026-12-14: "the TV page is slow", "~1 min to a working box")
+
+Measured from casa's own log and the box's `/v1/status` for a real wake at 17:32 on 2026-12-14:
+
+| | from the tap | whose |
+|---|---|---|
+| WoL out, box resumed (`last_wake_s_ago`) | +5 s | the box (resume); casa's first probe before the packets was up to 1.5 s of it |
+| box switched the TV to HDMI 2 (`sleep.tv.ts`, took 7.2 s of Roku/HDMI) | +13.5 s | the box + TV |
+| casa marked the job done, the page showed On | **+41 s** | **casa: ~26 s** |
+
+The 26 s was a string compare: HA reports the input as `HDMI\u00a02` (no-break space)
+and casa compared it to `HDMI 2`, so `tv_wait` never saw the input right, sat out its
+whole 25 s and then sent the input again itself. Fixes:
+
+- **Input compare** ignores the kind of space and case (`sameInput`), and a fresh box TV
+  record saying it selected the input is enough even while HA still shows the old input
+  (HA reads the TV on its own poll).
+- **`tv_wait` polls every 1 s** (was 2 s); the page follows a job every 1 s (was 1.5 s).
+- **WoL without the first probe** when the page's status read the box as silent within the
+  last 2 min (a magic packet to an awake box does nothing). If the very first probe then
+  answers, the box was up all along and is treated as already awake.
+
+Page load (`GET /api/v1/tv/status`): it read HA, *then* the box's status and games
+(10 s caps), *then* on failure a health probe (another 10 s). With the box asleep it took
+**6.2 s** (EHOSTUNREACH after ~3 s, twice); up to 20 s when the box does not answer at all.
+On top of that the page's 10 s refresh started a new read while one was still out and threw
+the slow one away, so a status slower than 10 s was never drawn ("loading…" for good). Now:
+
+- HA, `/v1/status`, `/v1/games` and `/v1/health` are asked **at once**, each box request capped
+  at `CASA_TV_STATUS_PROBE_MS` (2 s; health at `CASA_TV_BOX_PROBE_MS`, 1.5 s). Callers that
+  arrive while a read is out share it. An awake box still answers in ~20 ms.
+- The page never starts a read while one is out, and **draws at once** from the last answer's
+  name, set-up and games (`localStorage` `casa.tv.page`, never a state): the power button says
+  "Checking…" and is disabled, no status rows or remote, tiles tappable (the server decides
+  on/open/wake). If casa does not answer, the stand-in goes and the error with Try again shows.
+
+Measured on CT105 (`TvControl.status()` against the real HA; box address an unused LAN IP =
+EHOSTUNREACH like the sleeping box, or a black-holed one): before **6.2 s** / **20.0 s**, after
+**2.0 s** / **2.0 s**; the real awake box **0.04 s**. The page itself draws the stored tiles at
+once. Expected wake (same 17:32 timeline): job done ~1 s after the box's input switch, about
+**+15 s** from the tap instead of +41 s; the remaining ~13 s is the box's resume and the
+Roku's HDMI switch.

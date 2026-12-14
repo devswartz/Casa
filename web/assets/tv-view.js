@@ -18,10 +18,10 @@
  * request instead of sending more requests. It stops the moment a finger lifts,
  * and on a 429 it stops, pauses, and carries on at the next press.
  */
-import { esc } from './parts.js?v=85';
-import { svg } from './icons.js?v=85';
+import { esc } from './parts.js?v=86';
+import { svg } from './icons.js?v=86';
 
-const POLL_MS = 1500;
+const POLL_MS = 1000;
 const STATUS_MS = 10_000;
 /** Holding an arrow: wait, then one request at a time with a pause between. */
 export const HOLD_DELAY_MS = 420;
@@ -142,9 +142,33 @@ export function statusHtml(m) {
   return `<ul class="tv-status" aria-label="TV and TV box status">${row('TV', d.tv, 'tv')}${row('TV box', box, 'box')}</ul>${extra.length ? `<p class="tv-extra">${extra.join(' · ')}</p>` : ''}`;
 }
 
-/** The whole page from a model: { status, statusErr, statusAt, job, opening, note, kb, badIcons }. */
+/** Where the page keeps the last answer's lasting parts (name, what is set up, games) to draw at once next time. */
+export const CACHE_KEY = 'casa.tv.page';
+
+/**
+ * What the page draws before casa answers: the last name, set-up and games, with NO
+ * state (no On/Off, no status rows, no remote): `checking` makes the power button
+ * "Checking…" and disabled. Tiles stay tappable: the server decides on/open/wake.
+ * null when there is nothing usable stored.
+ */
+export function cachedStatus(raw) {
+  let c;
+  try { c = typeof raw === 'string' ? JSON.parse(raw) : null; } catch { return null; }
+  if (!c || typeof c !== 'object' || !c.configured || typeof c.configured !== 'object' || !Array.isArray(c.games)) return null;
+  const games = c.games.filter((g) => g && typeof g.id === 'string').map((g) => ({ id: g.id, title: String(g.title ?? g.id), icon: typeof g.icon === 'string' ? g.icon : null }));
+  return {
+    name: typeof c.name === 'string' ? c.name : null, configured: c.configured, games, games_error: null,
+    launcher: { ok: false, error: null, status: null }, now: null, activity: { kind: null, id: null, ready: null },
+    tv: 'unknown', box: { awake: false, sleeping: null }, power_state: 'off', power: null, display: null,
+  };
+}
+/** The parts of a live answer worth keeping (never its state). */
+export const cacheOf = (s) => JSON.stringify({ name: s.name, configured: s.configured, games: s.games });
+
+/** The whole page from a model: { status, checking, statusErr, statusAt, job, opening, note, kb, badIcons }. */
 export function tvHtml(m) {
   const s = m.status;
+  const checking = !!m.checking;
   const cap = s?.configured || {};
   const head = `<div class="dhd"><button class="back" data-back type="button">${svg('chevron_right')}More</button><h2>TV</h2>
     <p>${esc(s?.name || 'Living Room TV')}</p></div>`;
@@ -155,11 +179,11 @@ export function tvHtml(m) {
   const running = job?.state === 'running';
   const on = s.power_state === 'on';
   const boxUp = !!s.launcher?.ok;
-  const word = running ? (job.kind === 'off' ? 'Turning off…' : 'Turning on…') : on ? 'On' : 'Off';
+  const word = running ? (job.kind === 'off' ? 'Turning off…' : 'Turning on…') : checking ? 'Checking…' : on ? 'On' : 'Off';
   const power = !cap.power && !cap.launcher ? NOT_SET_UP('The TV')
-    : `<button class="tv-power-btn ${on && !running ? 'on' : ''} ${running ? 'busy' : ''}" data-power="${on ? 'off' : 'on'}" type="button" ${cap.power && !running ? '' : 'disabled'} aria-live="polite"><span class="tv-disc" aria-hidden="true">${svg('power_settings_new')}</span><span class="tv-pwt"><b>${esc(word)}</b><small>${running ? 'Please wait' : on ? 'Tap to turn off' : 'Tap to turn on'}</small></span></button>
+    : `<button class="tv-power-btn ${on && !running ? 'on' : ''} ${running ? 'busy' : ''}" data-power="${on ? 'off' : 'on'}" type="button" ${cap.power && !running && !checking ? '' : 'disabled'}${checking ? ' aria-busy="true"' : ''} aria-live="polite"><span class="tv-disc" aria-hidden="true">${svg('power_settings_new')}</span><span class="tv-pwt"><b>${esc(word)}</b><small>${running ? 'Please wait' : checking ? 'Asking the TV' : on ? 'Tap to turn off' : 'Tap to turn on'}</small></span></button>
       ${!cap.power ? NOT_SET_UP('TV power') : ''}`;
-  const live = on && boxUp && !running;
+  const live = on && boxUp && !running && !checking;
   const opening = openingKey(m);
   const active = live && !m.statusErr ? activeKey(s) : null;
   const tiles = !cap.launcher ? '' : `<section class="tv-apps" data-sec="apps"><h3>Apps and games</h3><div class="tv-tiles">
@@ -197,8 +221,8 @@ export function reasonOf(status, body) {
   return e ? String(e).replace(/_/g, ' ') : `casa answered HTTP ${status}`;
 }
 
-export function createTv({ host, api, go, now = Date.now, timers = { setTimeout: (...a) => setTimeout(...a), clearTimeout: (t) => clearTimeout(t), setInterval: (...a) => setInterval(...a), clearInterval: (t) => clearInterval(t) } }) {
-  const S = { opening: null, status: null, statusAt: 0, statusErr: null, job: null, note: null, kb: false, retry: null, on: false, token: 0, badIcons: new Set() };
+export function createTv({ host, api, go, now = Date.now, store = globalThis.localStorage, timers = { setTimeout: (...a) => setTimeout(...a), clearTimeout: (t) => clearTimeout(t), setInterval: (...a) => setInterval(...a), clearInterval: (t) => clearInterval(t) } }) {
+  const S = { checking: false, opening: null, status: null, statusAt: 0, statusErr: null, job: null, note: null, kb: false, retry: null, on: false, token: 0, badIcons: new Set() };
   let pollT = null, statusT = null, holdT = null, holding = null, holdSince = 0;
   let inflight = false, pending = null, lastSent = -Infinity, backoffUntil = 0;
   const sent = []; // [at, presses] inside the budget window
@@ -227,19 +251,24 @@ export function createTv({ host, api, go, now = Date.now, timers = { setTimeout:
     return data;
   }
 
+  let refreshing = false;
   async function refresh() {
     const mine = ++S.token;
+    refreshing = true;
     try {
       const st = await call('/api/v1/tv/status');
       if (mine !== S.token) return;
-      S.status = st; S.statusErr = null; S.statusAt = now();
+      S.status = st; S.statusErr = null; S.statusAt = now(); S.checking = false;
+      try { store?.setItem(CACHE_KEY, cacheOf(st)); } catch { /* private mode, full: just slower next time */ }
       // A power job that was already running (another phone, a reload): follow it.
       if (st.power && (!S.job || S.job.id === st.power.id || st.power.state === 'running')) { S.job = st.power; if (st.power.state === 'running') follow(st.power.id); }
     } catch (e) {
       if (mine !== S.token) return;
       S.statusErr = e.message;
-      if (e.status === 404 || e.status === 403) S.statusErr = 'The TV page is not available to this account.';
-    }
+      if (e.status === 404 || e.status === 403) { S.statusErr = 'The TV page is not available to this account.'; S.status = null; }
+      // The stored tiles were only a stand-in: casa did not answer, so say so (the error page, with Try again).
+      if (S.checking) { S.status = null; S.checking = false; }
+    } finally { if (mine === S.token) refreshing = false; }
     paint();
   }
 
@@ -341,7 +370,7 @@ export function createTv({ host, api, go, now = Date.now, timers = { setTimeout:
       const t = ev.target.closest('button');
       if (!t) return;
       if (t.dataset.back !== undefined) return go('apps');
-      if (t.dataset.retry !== undefined) { S.statusErr = null; S.status = null; paint(); return void refresh(); }
+      if (t.dataset.retry !== undefined) { S.statusErr = null; S.status = null; S.checking = false; paint(); return void refresh(); }
       if (t.dataset.retryJob !== undefined || t.dataset.retryNote !== undefined) return void S.retry?.();
       if (t.dataset.kb !== undefined) { S.kb = !S.kb; paint(); if (S.kb) el().querySelector('[data-text] input')?.focus?.(); return; }
       if (t.dataset.power) return void start('/api/v1/tv/power', { action: t.dataset.power });
@@ -379,12 +408,20 @@ export function createTv({ host, api, go, now = Date.now, timers = { setTimeout:
       if (S.on) return;
       S.on = true;
       wire();
+      // Draw the last tiles at once (state unknown, "Checking…") instead of "loading…" while casa asks the TV.
+      if (!S.status) {
+        let raw = null;
+        try { raw = store?.getItem(CACHE_KEY) ?? null; } catch { /* no storage */ }
+        const c = cachedStatus(raw);
+        if (c) { S.status = c; S.checking = true; }
+      }
       paint();
       refresh();
-      statusT = timers.setInterval(() => { if (S.job?.state !== 'running' && !holding) refresh(); }, STATUS_MS);
+      // Never start a read while one is still out: a slow answer would be thrown away by the next and never drawn.
+      statusT = timers.setInterval(() => { if (S.job?.state !== 'running' && !holding && !refreshing) refresh(); }, STATUS_MS);
     },
     hide() {
-      S.on = false; S.token++;
+      S.on = false; S.token++; refreshing = false;
       stopHold();
       for (const t of [pollT]) if (t) timers.clearTimeout(t);
       pollT = null;

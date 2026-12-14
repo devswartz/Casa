@@ -7,7 +7,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { tvHtml, jobHtml, stepsHtml, reasonOf, gameIcon, hueOf, openingKey, activeKey, repeatFor, createTv, appRunning, HOLD_DELAY_MS, HOLD_GAP_MS, MIN_GAP_MS, PRESS_BUDGET, BACKOFF_MS } from '../web/assets/tv-view.js';
+import { tvHtml, jobHtml, stepsHtml, reasonOf, gameIcon, hueOf, openingKey, activeKey, repeatFor, createTv, appRunning, cachedStatus, cacheOf, CACHE_KEY, HOLD_DELAY_MS, HOLD_GAP_MS, MIN_GAP_MS, PRESS_BUDGET, BACKOFF_MS } from '../web/assets/tv-view.js';
 
 const status = (over = {}) => ({
   name: 'Living Room TV', configured: { launcher: true, power: true, input: true, volume: false, nav: true, text: true },
@@ -107,7 +107,7 @@ test('reasonOf: the server reason, else the status', () => {
 
 // ------------------------------------------------------------ interaction ---
 
-function rig({ navDelay = 0, fail = null, failFirst = 0, st = null, textFail = null, routes = {} } = {}) {
+function rig({ navDelay = 0, fail = null, failFirst = 0, st = null, textFail = null, routes = {}, store = null } = {}) {
   let now = 1000;
   const q = [];
   const timers = {
@@ -132,7 +132,7 @@ function rig({ navDelay = 0, fail = null, failFirst = 0, st = null, textFail = n
     return { ok: true, status: 200, json: async () => (path.endsWith('/status') ? st || status() : { ok: true }) };
   };
   const host = { innerHTML: '', querySelector: () => null, addEventListener() {} };
-  const tv = createTv({ host: () => host, api, go: () => {}, now: () => now, timers });
+  const tv = createTv({ host: () => host, api, go: () => {}, now: () => now, timers, store });
   const flush = async () => { for (let i = 0; i < 20; i++) await Promise.resolve(); };
   const advance = async (ms) => {
     const end = now + ms;
@@ -520,4 +520,72 @@ test('rows: refreshed right after a power job finishes, on the existing interval
   const src = readFileSync(new URL('../web/assets/tv-view.js', import.meta.url), 'utf8');
   assert.match(src, /else refresh\(\);/);
   assert.equal((src.match(/timers\.setInterval\(/g) || []).length, 1); assert.match(src, /STATUS_MS = 10_000/);
+});
+
+// ------------------------------------------------ page speed (2026-12-14) ---
+
+const memStore = (init = {}) => { const m = new Map(Object.entries(init)); return { getItem: (k) => (m.has(k) ? m.get(k) : null), setItem: (k, v) => m.set(k, String(v)), m }; };
+
+test('cachedStatus keeps only name, set-up and games, never a state; junk is null', () => {
+  const c = cachedStatus(cacheOf(status({ power_state: 'on', launcher: { ok: true } })));
+  assert.equal(c.power_state, 'off');
+  assert.equal(c.launcher.ok, false);
+  assert.equal(c.display, null);
+  assert.deepEqual(c.games.map((g) => g.id), ['slice', 'beat-blade']);
+  for (const bad of [null, '', '{', '[]', '{"games":[]}', '{"configured":{}}']) assert.equal(cachedStatus(bad), null, String(bad));
+});
+
+test('checking (drawn from the stored tiles): "Checking…" disabled power, tiles tappable, no status rows, no remote', () => {
+  const h = tvHtml({ status: cachedStatus(cacheOf(status())), checking: true });
+  assert.match(h, /data-power="on"[^>]*disabled[^>]*>[^]*<b>Checking…<\/b>/);
+  assert.match(h, /data-tile="jellyfin"/);
+  assert.match(h, /data-game="slice"/);
+  assert.doesNotMatch(h, /tv-status|data-sec="remote"|On screen|loading…/);
+});
+
+test('show(): draws the stored tiles at once, then the live answer, and stores its games for next time', async () => {
+  const store = memStore({ [CACHE_KEY]: cacheOf(status({ games: [{ id: 'old', title: 'Old' }] })) });
+  let answer;
+  const r = rig({ store, routes: { '/api/v1/tv/status': () => new Promise((res) => { answer = res; }) } });
+  r.tv.show();
+  assert.match(r.host.innerHTML, /Checking…/);
+  assert.match(r.host.innerHTML, /data-game="old"/);
+  answer({ ok: true, status: 200, json: async () => status() });
+  await r.advance(0);
+  assert.doesNotMatch(r.host.innerHTML, /Checking…/);
+  assert.match(r.host.innerHTML, /<b>On<\/b>/);
+  assert.deepEqual(JSON.parse(store.m.get(CACHE_KEY)).games.map((g) => g.id), ['slice', 'beat-blade']);
+});
+
+test('show() with stored tiles but casa unreachable: the stand-in goes, the error and Try again show', async () => {
+  const store = memStore({ [CACHE_KEY]: cacheOf(status()) });
+  const r = rig({ store, routes: { '/api/v1/tv/status': () => { throw new Error('offline'); } } });
+  r.tv.show(); await r.advance(0);
+  assert.match(r.host.innerHTML, /Casa can't be reached[^]*data-retry/);
+  assert.doesNotMatch(r.host.innerHTML, /Checking…|data-game=/);
+});
+
+test('no stored tiles: "loading…" as before', async () => {
+  const r = rig({ store: memStore(), routes: { '/api/v1/tv/status': () => new Promise(() => {}) } });
+  r.tv.show();
+  assert.match(r.host.innerHTML, /loading…/);
+});
+
+test('a status slower than the 10 s interval is still drawn: the interval never starts a read while one is out', async () => {
+  let tick, answer, n = 0;
+  const r = rig({ routes: { '/api/v1/tv/status': () => { n++; return new Promise((res) => { answer = res; }); } } });
+  r.timers.setInterval = (fn) => { tick = fn; return {}; };
+  r.tv.show();
+  tick(); tick();
+  assert.equal(n, 1, 'no second read while the first is out');
+  answer({ ok: true, status: 200, json: async () => status() });
+  await r.advance(0);
+  assert.match(r.host.innerHTML, /<b>On<\/b>/);
+  tick();
+  assert.equal(n, 2, 'the next tick reads again');
+});
+
+test('a running power job is followed every second', () => {
+  const src = readFileSync(new URL('../web/assets/tv-view.js', import.meta.url), 'utf8');
+  assert.match(src, /const POLL_MS = 1000;/);
 });

@@ -64,6 +64,8 @@ export interface TvControlConfig extends TvConfig {
   boxWakePollMs: number;
   /** One /v1/health check while waking gives up after this long, ms (a sleeping box would otherwise hold it for 10 s). */
   boxProbeMs: number;
+  /** Each box request behind the page's status (status, games, health) gives up after this long, ms. */
+  statusProbeMs: number;
   /** Gap between checks of the box's own TV handling (tv_wait) and of the TV going off, ms. */
   boxTvPollMs: number;
   /** After the launcher answers, how long the box gets to turn the TV on and pick its input itself, ms. */
@@ -102,7 +104,8 @@ export function tvControlConfigFromEnv(e: NodeJS.ProcessEnv = process.env, file:
     boxWakeWaitMs: n(e.CASA_TV_BOX_WAKE_WAIT_MS, 90_000),
     boxWakePollMs: Math.max(1, n(e.CASA_TV_BOX_WAKE_POLL_MS, 1_000)),
     boxProbeMs: Math.max(1, n(e.CASA_TV_BOX_PROBE_MS, 1_500)),
-    boxTvPollMs: Math.max(1, n(e.CASA_TV_BOX_TV_POLL_MS, 2_000)),
+    statusProbeMs: Math.max(1, n(e.CASA_TV_STATUS_PROBE_MS, 2_000)),
+    boxTvPollMs: Math.max(1, n(e.CASA_TV_BOX_TV_POLL_MS, 1_000)),
     boxTvWaitMs: n(e.CASA_TV_BOX_TV_WAIT_MS, 25_000),
     boxOffWaitMs: n(e.CASA_TV_BOX_OFF_WAIT_MS, 10_000),
   };
@@ -120,6 +123,8 @@ export const TEXT_MAX = 200;
 const ICON_MAX_BYTES = 512 * 1024;
 const ICON_TTL_MS = 600_000;
 const GAMES_TTL_MS = 60_000;
+/** A status read that found the box silent is trusted this long by a wake (skip the first probe, send packets at once), ms. */
+const SILENT_FRESH_MS = 120_000;
 
 export type TvControlCode =
   | 'not_configured' | 'not_found' | 'bad_request' | 'rate_limited' | 'busy'
@@ -503,7 +508,23 @@ export class TvControl {
 
   // -------------------------------------------------------------- status ---
 
-  async status(): Promise<TvControlStatus> {
+  /** One status read at a time: callers that arrive while it runs share it (phones poll every 10 s). */
+  private statusRun: Promise<TvControlStatus> | null = null;
+  /** When the box last failed to answer a status read (ms), cleared when it answers: a wake soon after sends its packets at once. */
+  private boxSilentAt: number | null = null;
+
+  /**
+   * The page's whole state. Home Assistant, the box's status, its games and its
+   * health are asked at the same time, each capped at a few seconds (a sleeping
+   * box is EHOSTUNREACH after ~3 s or never answers), so the page never waits on
+   * one after another. An awake box answers in milliseconds.
+   */
+  status(): Promise<TvControlStatus> {
+    if (!this.statusRun) this.statusRun = this.readStatus().finally(() => { this.statusRun = null; });
+    return this.statusRun;
+  }
+
+  private async readStatus(): Promise<TvControlStatus> {
     const configured = this.capabilities();
     const out: TvControlStatus = {
       name: this.cfg.name, configured,
@@ -511,20 +532,26 @@ export class TvControl {
       tv: 'unknown', box: { awake: false, sleeping: null }, power_state: 'off',
       display: { tv: null, box: null, playing: null, sleeps_in_min: null },
     };
-    out.tv = await this.tvState();
-    out.power_state = out.tv === 'on' ? 'on' : 'off';
+    const tvP = this.tvState();
     if (!configured.launcher) {
+      out.tv = await tvP;
+      out.power_state = out.tv === 'on' ? 'on' : 'off';
       out.launcher.error = 'The TV box is not set up on this casa (CASA_TV_LAUNCHER_URL / CASA_TV_LAUNCHER_TOKEN).';
       out.display = this.displayOf(out);
       return out;
     }
-    const [st, gm] = await Promise.allSettled([this.launcher('GET', '/v1/status'), this.launcher('GET', '/v1/games')]);
+    const ms = this.cfg.statusProbeMs;
+    // Health goes out with the others (not after status failed): it decides awake, so a box that is up never reads as asleep.
+    const [tv, st, gm, hl] = await Promise.allSettled([tvP, this.launcher('GET', '/v1/status', undefined, ms),
+      this.launcher('GET', '/v1/games', undefined, ms), this.launcher('GET', '/v1/health', undefined, Math.min(ms, this.cfg.boxProbeMs))]);
+    out.tv = tv.status === 'fulfilled' ? tv.value : 'unknown';
+    out.power_state = out.tv === 'on' ? 'on' : 'off';
     if (st.status === 'fulfilled') { out.launcher = { ok: true, error: null, status: st.value }; out.activity = activityOf(st.value); out.box = boxOf(st.value); }
     else {
       out.launcher.error = (st.reason as Error).message;
-      // Status failed: is the box up anyway? Health decides awake, so a box that is up never reads as asleep.
-      try { await this.launcher('GET', '/v1/health'); out.box = { awake: true, sleeping: null }; } catch { /* down, as status said */ }
+      if (hl.status === 'fulfilled') out.box = { awake: true, sleeping: null };
     }
+    this.boxSilentAt = out.launcher.ok || out.box.awake ? null : this.now();
     if (gm.status === 'fulfilled') {
       const list = Array.isArray(gm.value) ? gm.value : Array.isArray(gm.value.games) ? gm.value.games : null;
       if (list) {
@@ -791,9 +818,12 @@ export class TvControl {
    * The job's notes say how long it took and how many packets went out.
    */
   private async boxWake(job: PowerJob, t0: number): Promise<number | null> {
-    if ((await this.boxState(this.cfg.boxProbeMs)).awake) return null;
-    const startedAt = this.now();
     const mac = this.cfg.boxMac, bc = this.cfg.boxBroadcast, ip = this.cfg.boxIp;
+    // The page read the box as silent a moment ago: send the first packets now, not after a probe that will time out
+    // (a magic packet to an awake box does nothing). Otherwise ask first, so an awake box gets none.
+    const silent = mac !== '' && this.boxSilentAt !== null && this.now() - this.boxSilentAt < SILENT_FRESH_MS;
+    if (!silent && (await this.boxState(this.cfg.boxProbeMs)).awake) return null;
+    const startedAt = this.now();
     const sent = { rounds: 0, casa: 0, lan: 0, by: '' };
     const problems = new Set<string>();
     const round = async () => {
@@ -820,9 +850,11 @@ export class TvControl {
     };
     const fire = () => { lastRound = this.now(); void round(); };
     if (mac !== '') fire(); // round 0 at once; the probe below is the first one after it
-    for (;;) {
+    for (let first = true; ; first = false) {
       const tick = this.now();
       if ((await this.boxState(this.cfg.boxProbeMs)).awake) {
+        // Answering the very first probe, a moment after the packets, means it was up all along (a resume takes seconds).
+        if (silent && first) { this.boxSilentAt = null; return null; }
         flush();
         const after = this.now() - t0;
         this.note(job, `TV box awake after ${this.secs(after)} from the tap${mac !== '' ? ` (${this.secs(this.now() - startedAt)} after the first wake packet; ${tally()})` : ''}.`);
@@ -904,8 +936,8 @@ export class TvControl {
       const rec = wokeAt === null ? null : await this.boxTvRecord();
       const fresh = !!rec && rec.ok && rec.at >= wokeAt! && (rec.last_action === 'on' || rec.last_action === 'input');
       tvOn = info.state === 'on' || (info.state === 'unknown' && fresh);
-      inputOk = info.source !== '' ? info.source.toLowerCase() === this.cfg.haInput.toLowerCase()
-        : fresh && (rec!.last_action === 'input' || rec!.input_selected);
+      // HA's word (it can lag the TV by a poll) or the box's own fresh record (read off the TV at once) is enough.
+      inputOk = sameInput(info.source, this.cfg.haInput) || (fresh && (rec!.last_action === 'input' || rec!.input_selected));
       if (tvOn && inputOk) {
         if (wokeAt !== null) this.note(job, `Picture ready after ${this.secs(this.now() - t0)} from the tap (TV on, input confirmed).`);
         return;
@@ -921,7 +953,7 @@ export class TvControl {
       // No box to do it (or it was already awake): look at the TV ourselves.
       const info = await this.tvInfo();
       power = info.state !== 'on' && !powerSent;
-      input = !(info.state === 'on' && info.source !== '' && info.source.toLowerCase() === this.cfg.haInput.toLowerCase());
+      input = !(info.state === 'on' && sameInput(info.source, this.cfg.haInput));
     }
     if (boxTried) this.note(job, power ? "The TV box didn't turn the TV on; Casa did." : "The TV box didn't switch the TV to its input; Casa did.");
     if (power) {
@@ -1009,6 +1041,16 @@ export function activityOf(s: Record<string, any>): Activity {
 }
 
 /** "Jellyfin: <title>" while Jellyfin plays or is paused, "Playing <game>" for a game; else null. */
+/**
+ * Is the TV's input (as Home Assistant names it) the one casa wants? Roku names
+ * its inputs with a no-break space ('HDMI\u00a02'), so spaces of any kind and
+ * case are ignored. '' (HA does not say) is never a match.
+ */
+export function sameInput(a: string, b: string): boolean {
+  const norm = (x: string) => x.replace(/[\s\u00a0\u2007\u202f]+/g, ' ').trim().toLowerCase();
+  return norm(a) !== '' && norm(a) === norm(b);
+}
+
 export function playingLine(s: Record<string, any>, games: Game[] = []): string | null {
   const a = activityOf(s);
   if (a.kind === 'game' && a.id) return `Playing ${games.find((g) => g.id === a.id)?.title ?? humanize(a.id)}`;

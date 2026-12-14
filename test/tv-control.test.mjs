@@ -14,7 +14,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import Fastify from 'fastify';
 import { readFileSync } from 'node:fs';
-import { TvControl, tvControlConfigFromEnv, nowLine, activityOf, boxOf, magicPacket, NAV_KEYS } from '../dist/tv-control.js';
+import { TvControl, tvControlConfigFromEnv, nowLine, activityOf, boxOf, magicPacket, NAV_KEYS, sameInput } from '../dist/tv-control.js';
 import { registerTvRoutes } from '../dist/tv-routes.js';
 
 const env = {
@@ -56,7 +56,7 @@ function house(o = {}, e = env) {
     if (key === 'GET /v1/status') {
       if (st.down > 0) { st.down--; st.wasDown = true; throw Object.assign(new Error('fetch failed'), { cause: { code: 'ECONNREFUSED' } }); }
       if (st.wasDown && st.boxTv !== 'none') {
-        st.tv = 'on'; st.source = st.boxTv === 'on' ? 'HDMI 2' : 'HDMI 1';
+        st.tv = 'on'; st.source = st.boxTv === 'on' ? (st.onSource ?? 'HDMI 2') : 'HDMI 1';
         st.rec = { last_action: st.boxTv === 'on' ? 'input' : 'on', ok: true, ts: (t + 1000) / 1000, input_selected: st.boxTv === 'on' };
       }
       const sl = { ...(st.sleepStatus ?? {}), ...(st.rec ? { tv: st.rec } : {}) };
@@ -73,10 +73,10 @@ function house(o = {}, e = env) {
   // The fake clock moves only when something sleeps (or a test ticks it), so timings in notes are exact.
   const sleep = (ms) => { sleeps.push(ms); t += ms; return Promise.resolve(); };
   // wols: casa's own packets, [mac, [{to, port}]] per round. relays: the LAN runner's, [{mac, broadcast, ip}, waker] per round.
-  const wols = [], relays = [];
+  const wols = [], relays = [], wolAt = []; // wolAt: how many fetches had gone out when each round of casa's packets did
   const relay = o.relay === null ? null : async (a, waker) => { relays.push([a, waker]); if (o.relay) return o.relay(a, waker); return { by: waker || 'ct105', sent: 6 }; };
-  const tv = new TvControl(tvControlConfigFromEnv(e), f, sleep, () => t, async (mac, targets) => { wols.push([mac, targets]); return targets.length; }, relay);
-  return { tv, calls, sleeps, wols, relays, st, tick: (ms) => { t += ms; } };
+  const tv = new TvControl(tvControlConfigFromEnv(e), f, sleep, () => t, async (mac, targets) => { wols.push([mac, targets]); wolAt.push(calls.length); return targets.length; }, relay);
+  return { tv, calls, sleeps, wols, wolAt, relays, st, tick: (ms) => { t += ms; } };
 }
 const settle = async (tv) => { while (tv.running.size) await Promise.all([...tv.running.values()]); };
 const scripts = (calls) => calls.filter((c) => /services\/script/.test(c.url)).map((c) => c.url.split('/').pop());
@@ -861,7 +861,7 @@ test('ON where the box wakes but the TV stays off: casa powers it again and sets
   assert.match(job.notes.join(' '), /TV box didn't turn the TV on; Casa did/);
   assert.deepEqual(stepsOf(job), ['box_wake', 'tv_wait', 'tv_on', 'tv_input']);
   assert.equal(job.steps.find((x) => x.key === 'tv_on').label, 'Turning the TV on myself');
-  assert.equal(h.sleeps.filter((x) => x === 2000).length >= 12, true, 'gave the box its ~25 s first, polling every 2 s');
+  assert.equal(h.sleeps.filter((x) => x === 1000).length >= 25, true, 'gave the box its ~25 s first, polling every second');
 });
 
 test('ON where the box turns the TV on but leaves the wrong input: only the input is sent', async () => {
@@ -1200,4 +1200,107 @@ test('a corrupt stored games list is logged and ignored: Jellyfin only, then ref
     assert.equal(s2.games.length, 2, 'the box answering again repairs the file');
     assert.equal(JSON.parse(rf(join(dir, 'tv-games.json'), 'utf8')).length, 2);
   }
+});
+
+// ----------------------------------------------- speed (2026-12-14) ---
+
+test('sameInput: Roku names inputs with a no-break space; spaces and case do not matter, empty never matches', () => {
+  assert.equal(sameInput('HDMI\u00a02', 'HDMI 2'), true);
+  assert.equal(sameInput(' hdmi  2 ', 'HDMI 2'), true);
+  assert.equal(sameInput('HDMI\u00a01\u00a0(ARC)', 'HDMI 2'), false);
+  assert.equal(sameInput('', 'HDMI 2'), false);
+  assert.equal(sameInput('', ''), false);
+});
+
+test('ON with HA naming the input "HDMI\\u00a02" (the real Roku): done as soon as the box switched it, no 25 s wait, no input from casa', async () => {
+  const h = house({}, boxEnv);
+  h.st.tv = 'off'; h.st.down = 2; h.st.boxTv = 'on'; h.st.onSource = 'HDMI\u00a02';
+  const { job } = h.tv.startJob('devon', 'on');
+  await settle(h.tv);
+  assert.equal(job.state, 'done');
+  assert.deepEqual(scripts(h.calls), ['tv_power_on_safe'], 'only the parallel power-on: the box picked the input');
+  assert.deepEqual(stepsOf(job), ['box_wake', 'tv_wait']);
+  assert.ok(h.sleeps.reduce((a, b) => a + b, 0) < 5000, `waited ${h.sleeps.join('+')} ms, not the 25 s fallback`);
+  assert.match(job.notes.join(' '), /Picture ready after .* \(TV on, input confirmed\)/);
+});
+
+test('ON where HA still shows the old input but the box\'s fresh record says it switched: trusted, no casa input', async () => {
+  const h = house({}, boxEnv);
+  h.st.tv = 'off'; h.st.down = 2; h.st.boxTv = 'on'; h.st.onSource = 'Home';
+  const { job } = h.tv.startJob('devon', 'on');
+  await settle(h.tv);
+  assert.equal(job.state, 'done');
+  assert.deepEqual(scripts(h.calls), ['tv_power_on_safe']);
+  assert.ok(h.sleeps.reduce((a, b) => a + b, 0) < 5000);
+});
+
+test('status asks Home Assistant and the box (status, games, health) all at once, each with a short cap', async () => {
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const h = house({ ha: (u) => (/api\/states\//.test(u) ? gate.then(() => json({ state: 'on', attributes: {} })) : null) });
+  const p = h.tv.status();
+  await new Promise((r) => setImmediate(r));
+  const box = h.calls.filter((c) => c.url.startsWith(env.CASA_TV_LAUNCHER_URL)).map((c) => c.url.replace(env.CASA_TV_LAUNCHER_URL, '')).sort();
+  assert.deepEqual(box, ['/v1/games', '/v1/health', '/v1/status'], 'the box is asked while HA is still answering');
+  release();
+  const s = await p;
+  assert.equal(s.tv, 'on');
+  assert.equal(s.launcher.ok, true);
+  assert.equal(tvControlConfigFromEnv(env).statusProbeMs, 2000);
+  assert.equal(tvControlConfigFromEnv({ ...env, CASA_TV_STATUS_PROBE_MS: '1200' }).statusProbeMs, 1200);
+});
+
+test('status with the box asleep: health failing too keeps it not awake; a status that fails while health answers is Awake', async () => {
+  const down = () => { throw Object.assign(new Error('fetch failed'), { cause: { code: 'EHOSTUNREACH' } }); };
+  const asleep = house({ 'GET /v1/status': down, 'GET /v1/health': down, 'GET /v1/games': down });
+  asleep.st.tv = 'off';
+  const a = await asleep.tv.status();
+  assert.equal(a.box.awake, false);
+  assert.equal(a.display.box.word, 'Asleep');
+  const up = house({ 'GET /v1/status': down });
+  const b = await up.tv.status();
+  assert.equal(b.box.awake, true);
+  assert.equal(b.display.box.word, 'Awake');
+});
+
+test('two pages asking for status at once share one read of the box', async () => {
+  const h = house();
+  const [a, b] = await Promise.all([h.tv.status(), h.tv.status()]);
+  assert.equal(a, b);
+  assert.equal(h.calls.filter((c) => c.url.endsWith('/v1/status')).length, 1);
+  await h.tv.status();
+  assert.equal(h.calls.filter((c) => c.url.endsWith('/v1/status')).length, 2, 'a later call reads afresh');
+});
+
+test('a wake right after the page saw the box silent sends its first packets before any probe', async () => {
+  const h = house({}, boxEnv);
+  h.st.tv = 'off'; h.st.down = 1000;
+  await h.tv.status();
+  h.st.down = 3;
+  const before = h.calls.length;
+  const { job } = h.tv.startJob('devon', 'on');
+  await settle(h.tv);
+  assert.equal(job.state, 'done');
+  assert.deepEqual(h.calls.slice(before, h.wolAt[0]).filter((c) => c.url.startsWith(env.CASA_TV_LAUNCHER_URL)), [], 'round 0 went out before the job asked the box anything');
+  assert.equal(h.wols.length >= 1, true);
+});
+
+test('a box seen silent that came up by itself before the tap is treated as already awake (no 25 s wait for its TV)', async () => {
+  const h = house({}, boxEnv);
+  h.st.tv = 'off'; h.st.down = 1000;
+  await h.tv.status();
+  h.st.down = 0; h.st.wasDown = false;
+  const { job } = h.tv.startJob('devon', 'on');
+  await settle(h.tv);
+  assert.equal(job.state, 'done');
+  assert.ok(!h.sleeps.includes(1000), `no wake polling and no wait for the box's TV: ${h.sleeps.join(',')}`);
+  assert.doesNotMatch(job.notes.join(' '), /TV box awake after/);
+});
+
+test('without a recent silent status a wake still probes first, and an awake box gets no packets', async () => {
+  const h = house({}, boxEnv);
+  const { job } = h.tv.startJob('devon', 'on');
+  await settle(h.tv);
+  assert.equal(job.state, 'done');
+  assert.deepEqual(h.wols, []);
 });
