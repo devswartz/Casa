@@ -203,6 +203,10 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
     private var monitoredPlaceCount = 0
     private var monitoredRegions = 0
     private var lastKept: CLLocation?
+    /// The newest fix this process has seen with a VALID travelling speed —
+    /// the clock for CollectorCadence's SETTLING window. In memory only: after
+    /// a relaunch it is nil, which is the conservative rest gate.
+    private var lastTravelledAt: Date?
     /// Why the last KEPT point was kept. Diagnostic only: it rides out in the
     /// device envelope, alongside the per-point `trigger` on each fix. This
     /// one is the batch's last word — useful when the points in a batch are
@@ -1158,6 +1162,7 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
         if burst.running {
             record("burst_refused", "already_running", fix: fix, motion: motion,
                    age: burstLastLiveUpdate.map { Int(Date().timeIntervalSince($0)) })
+            captureWakeFix(fix, trigger)
             return
         }
         var e = evidence(fix: fix, motion: motion)
@@ -1171,6 +1176,7 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
             if answer == .start("speed") || answer == .start("motion_automotive") {
                 startBurst(reason: "foreground_" + answer.reason, fix: fix, motion: motion)
             } else {
+                captureWakeFix(fix, trigger)
                 armDeparture(from: fix, why: "foreground")
             }
             return
@@ -1183,10 +1189,41 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
             /* A stale fix says nothing about where the phone is now, so it
                is not a resting spot either. */
             if why == "stale_fix" { return }
+            captureWakeFix(fix, trigger)
             /* The policy just called this phone at rest. That is a resting
                spot, so the departure geofence moves here. */
             armDeparture(from: fix, why: why)
         }
+    }
+
+    /*
+     * THE WAKE FIX IS A POINT TOO (2026-12-14, docs/investigations/
+     * map-lag-ymca-2026-12-14.md, fix 3).
+     *
+     * A refused wake — `already_running`, an at-rest refusal, a foreground
+     * that starts nothing — used to put its fix on the `burst_refused` EVENT
+     * only. Events carry the moment of the DECISION, not the fix's own time,
+     * so the server cannot promote them to points without acting on data of
+     * unknown age; and nothing else stored it. Vida's walk from the car into
+     * the YMCA (22:16:08, ~45 m on) and Devon's at 22:16:47 both reached casa
+     * that way and the Map kept showing the parked car.
+     *
+     * Now the fix also goes through `capture(…, forced: false)`, so it is a
+     * normal point stamped with ITS OWN timestamp, judged by the cadence
+     * (with SETTLING right after a drive) and then by the server's existing
+     * 25 m / 60 s throttle. No new server path; nothing of unknown age.
+     *
+     * Only a fresh fix (`policy.freshFix`, the same bound that lets a fix
+     * speak for speed): the foreground hands over `manager.location`, which
+     * can be hours old after a relaunch. A significant change's fix is already
+     * a forced point by the time it gets here, so this is a no-op for it.
+     */
+    private func captureWakeFix(_ fix: CLLocation?, _ trigger: CollectorBurstPolicy.Trigger) {
+        guard let fix, fix.horizontalAccuracy >= 0,
+              Date().timeIntervalSince(fix.timestamp) <= policy.freshFix else { return }
+        capture(fix, trigger: trigger == .foreground ? "foreground" : "wake", forced: false)
+        /* The foreground's own drain ran before CoreMotion answered. */
+        CollectorUploader.shared.drain()
     }
 
     /// What the policy reads. Every fix must now be FRESH to speak for speed,
@@ -1811,14 +1848,24 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
     private func capture(_ location: CLLocation, trigger: String, forced: Bool) {
         guard location.horizontalAccuracy >= 0 else { return }   // negative means the fix is invalid
 
+        let speed: CLLocationSpeed? = location.speed >= 0 ? location.speed : nil
+        /* Every valid fix, kept or not and forced or not, may move the
+           settling clock: the drive's last burst fix is what starts it. */
+        if cadence.travelling(speed: speed),
+           lastTravelledAt.map({ location.timestamp > $0 }) ?? true {
+            lastTravelledAt = location.timestamp
+        }
+
         if !forced, let previous = lastKept {
             let elapsed = location.timestamp.timeIntervalSince(previous.timestamp)
             let moved = location.distance(from: previous)
             /* Speed is handed over only when Core Location says it is valid.
                A negative speed is "I do not know", not "stopped", and
                CollectorCadence infers motion differently in that case. */
-            guard cadence.keep(elapsed: elapsed, moved: moved,
-                               speed: location.speed >= 0 ? location.speed : nil)
+            guard cadence.keep(elapsed: elapsed, moved: moved, speed: speed,
+                               settling: cadence.settling(
+                                   sinceTravelled: lastTravelledAt.map { location.timestamp.timeIntervalSince($0) }),
+                               uncertainty: location.horizontalAccuracy + max(previous.horizontalAccuracy, 0))
             else { return }
         }
 
@@ -1829,7 +1876,7 @@ final class CollectorController: NSObject, CLLocationManagerDelegate {
             lat: location.coordinate.latitude,
             lon: location.coordinate.longitude,
             accuracy: location.horizontalAccuracy,
-            speed: location.speed >= 0 ? location.speed : nil,
+            speed: speed,
             course: location.course >= 0 ? location.course : nil,
             battery: battery,
             trigger: trigger,

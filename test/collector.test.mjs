@@ -2528,6 +2528,72 @@ test('decisions are persisted, and "why no burst at T" is one query', async () =
   assert.ok(rows.every((x) => Math.abs(x.received_ms - Date.now()) < 60_000));
 });
 
+/*
+ * THE WALK FROM THE CAR (docs/investigations/map-lag-ymca-2026-12-14.md, fix 3).
+ *
+ * The phone held a fix ~45 m on, 107 s after the parked point, and sent it
+ * only on a `burst_refused` event. An event carries the DECISION's time, not
+ * the fix's, so the server must never turn it into a point: that would be
+ * acting on a fix of unknown age. The iOS fix is to send the same fix as a
+ * normal POINT with its own timestamp (trigger 'foreground' or 'wake'), which
+ * this route already judges on its 25 m / 60 s throttle. Both halves here:
+ * the event alone moves nothing, the point does, and a point with no
+ * timestamp is refused out loud rather than stamped with the server's clock.
+ */
+test('a wake fix moves the map only as a timestamped point, never from its event', async () => {
+  const h = await harness();
+  const secret = (await enrol(h)).body.collector.credential;
+  const T = Date.now() - 10 * MIN;
+  const parked = { lat: WORK.lat, lon: WORK.lon, ts_ms: T, trigger: 'slc', accuracy: 8.6 };
+  const walked = { lat: WORK.lat + 45 / 111_320, lon: WORK.lon, accuracy: 18.2 };
+  assert.equal((await post(h, secret, { points: [parked] })).json().stored, 1);
+
+  // The event alone, exactly as builds before this fix sent it.
+  const evOnly = await post(h, secret, {
+    events: [ev({ ts: T + 107_000, kind: 'burst_refused', reason: 'already_running', age: 0,
+      lat: walked.lat, lon: walked.lon, accuracy: walked.accuracy, motion: 'walking' })],
+  });
+  assert.equal(evOnly.statusCode, 200, evOnly.payload);
+  assert.equal(evOnly.json().events.stored, 1);
+  assert.equal(pointCount(h.db, 'person_one'), 1, 'an event fix of unknown age became a point');
+  assert.equal(h.people.lastPoint('person_one').ts, T);
+
+  // The same fix as a point with its own timestamp: stored, and now the newest.
+  const wake = await post(h, secret, {
+    points: [{ ...walked, ts_ms: T + 107_000, trigger: 'foreground' }],
+  });
+  assert.equal(wake.json().stored, 1, JSON.stringify(wake.json().results));
+  const last = h.people.lastPoint('person_one');
+  assert.equal(last.ts, T + 107_000);
+  assert.ok(Math.abs(last.lat - walked.lat) < 1e-9);
+  assert.equal(h.db.prepare('SELECT trigger FROM location_points WHERE person=? AND ts=?')
+    .get('person_one', T + 107_000).trigger, 'foreground');
+
+  // The phone records each wake twice; the repeat is the same point.
+  const again = await post(h, secret, {
+    points: [{ ...walked, ts_ms: T + 107_000, trigger: 'foreground' }],
+  });
+  assert.equal(again.json().stored, 0);
+  assert.equal(pointCount(h.db, 'person_one'), 2);
+
+  // The server's throttle still applies to wake points: 20 s and ~10 m is not kept.
+  const jitter = await post(h, secret, {
+    points: [{ lat: walked.lat + 10 / 111_320, lon: walked.lon, ts_ms: T + 127_000, trigger: 'wake' }],
+  });
+  assert.equal(jitter.json().stored, 0);
+  assert.equal(jitter.json().results[0].reason, 'throttled');
+
+  // A fix of unknown age is refused, visibly, and moves nothing.
+  const ageless = await post(h, secret, {
+    points: [{ lat: walked.lat + 200 / 111_320, lon: walked.lon, trigger: 'wake' }],
+  });
+  assert.equal(ageless.statusCode, 200);
+  assert.equal(ageless.json().stored, 0);
+  assert.equal(ageless.json().results[0].reason, 'missing_timestamp');
+  assert.equal(h.people.lastPoint('person_one').ts, T + 107_000);
+  assert.equal(pointCount(h.db, 'person_one'), 2);
+});
+
 test('a batch of ONLY events is accepted; a batch of nothing is still 400', async () => {
   const h = await harness();
   const secret = (await enrol(h)).body.collector.credential;
