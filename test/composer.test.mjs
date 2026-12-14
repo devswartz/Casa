@@ -82,7 +82,9 @@ test('app.js: patched, per-session, one send path for web and native', () => {
   assert.match(app, /AbortSignal\.timeout\(SEND_TIMEOUT_MS\)/, 'a hung send cannot leave Send dead');
   assert.match(app, /window\.casaComposer = \{[\s\S]*?claudeSend\(undefined, \{ text/, 'native sends go through claudeSend');
   assert.match(app, /messageHandlers\?\.casaComposer/, 'native mode only when the shell has the handler');
-  assert.match(app, /!ev\.isComposing/, 'Enter never sends mid-composition');
+  assert.match(readFileSync(new URL('../web/assets/composer.js', import.meta.url), 'utf8'), /!ev\.isComposing/, 'Enter never sends mid-composition');
+  assert.match(app, /enterSends\(ev\)/);
+  assert.doesNotMatch(app, /matchMedia\('\(hover:hover\)'\)/, 'Enter-to-send no longer needs hover:hover');
 });
 
 test('shouldRestoreFocus: gives back only a focus the page took from a typist', async () => {
@@ -93,4 +95,19 @@ test('shouldRestoreFocus: gives back only a focus the page took from a typist', 
   assert.equal(r({ windowFocused: false, sinceUser: 5000, sinceTyped: 800 }), false, 'the window lost focus, not the box');
   assert.equal(r({ sinceUser: 5000, sinceTyped: 60_000 }), false, 'not typing any more');
   assert.equal(r({ sinceUser: 5000 }), false, 'never typed');
+});
+
+test('enterSends: desktop (even with touch/pen) sends, touch-only phones do not', async () => {
+  const { enterSends, touchOnly } = await import('../web/assets/composer.js');
+  const mm = (coarse, fine) => (q) => ({ matches: q.includes('any-pointer') ? fine : coarse });
+  const enter = { key: 'Enter' };
+  assert.equal(enterSends(enter, mm(false, true)), true, 'mouse desktop');
+  assert.equal(enterSends(enter, mm(true, true)), true, 'Windows touchscreen laptop with a mouse/pen');
+  assert.equal(enterSends(enter, mm(true, false), { userAgent: 'iPhone' }), false, 'phone/tablet: newline');
+  assert.equal(touchOnly(undefined, null), false, 'no matchMedia: not touch-only');
+  assert.equal(touchOnly(mm(true, false), { userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120' }), false, 'Windows UA is never touch-only');
+  assert.equal(touchOnly(mm(true, false), { userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0) Safari' }), true);
+  assert.equal(enterSends({ key: 'Enter', shiftKey: true }, mm(false, true)), false, 'Shift+Enter = newline');
+  assert.equal(enterSends({ key: 'Enter', isComposing: true }, mm(false, true)), false, 'IME composing');
+  assert.equal(enterSends({ key: 'a' }, mm(false, true)), false);
 });

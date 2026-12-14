@@ -36,7 +36,7 @@ import { defaultsHtml, teamPageHtml, teamStripHtml, workerHeadHtml } from './tea
 import { drainConfirm, machinesSectionHtml, pauseConfirm, updateConfirm } from './machines-view.js?v=80';
 import { followDom } from './claude-scroll.js?v=80';
 import { connLine, liveSocket } from './claude-live.js?v=80';
-import { DraftStore, draftKey, guardComposerFocus, patchComposer, restoreText } from './composer.js?v=80';
+import { DraftStore, draftKey, enterSends, guardComposerFocus, patchComposer, restoreText } from './composer.js?v=80';
 import { goBack, goTo, replaceWith } from './claude-nav.js?v=80';
 import { ChatCache, earlierQuery, syncQuery } from './claude-cache.js?v=80';
 import { askManagerDraft, composerChipsHtml, limitBanner, readAlongHtml, sessionSheetHtml } from './session-sheet.js?v=80';
@@ -2931,7 +2931,7 @@ function claudeWire(el) {
   el.onkeydown = (ev) => {
     if (claudeBrowseKey(ev)) return;
     // Enter sends on a hardware keyboard; on a phone, the send button does. Never mid-composition (an IME's Enter commits the word).
-    if (ev.target.matches?.('[data-input]') && ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing && matchMedia('(hover:hover)').matches) { ev.preventDefault(); claudeSend(); }
+    if (ev.target.matches?.('[data-input]') && enterSends(ev)) { ev.preventDefault(); claudeSend(); }
   };
   // Send and Stop must not take focus from the input: on a phone that drops the
   // keyboard, the page jumps under the finger and the click lands elsewhere.

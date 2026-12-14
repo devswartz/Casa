@@ -198,3 +198,21 @@ export function guardComposerFocus(doc, win, find, { now = () => Date.now(), ret
   }, true);
   return () => clearTimeout(timer);
 }
+
+/*
+ * Does Enter send in a message box? Yes on any desktop (Windows/Mac/Linux, with
+ * or without a touchscreen); no on a phone/tablet with no hardware keyboard,
+ * where Enter is a newline. "Touch-only" = the primary pointer is coarse AND no
+ * fine pointer (mouse/trackpad/pen) exists. `(hover:hover)` was the old test and
+ * is false on many Windows touch machines, so Enter stopped sending there.
+ */
+export function touchOnly(mm = (typeof matchMedia === 'function' ? matchMedia : null), nav = (typeof navigator === 'object' ? navigator : null)) {
+  // A Windows/ChromeOS/desktop-Linux browser is never a phone, whatever it claims about its pointer
+  // (remote desktop, virtual HID drivers and some webviews all report no hover / coarse).
+  if (nav && /Windows NT|CrOS|X11; Linux/.test(nav.userAgent || '') && !/Android/.test(nav.userAgent)) return false;
+  if (!mm) return false;
+  try { return mm('(pointer:coarse)').matches && !mm('(any-pointer:fine)').matches; } catch { return false; }
+}
+export function enterSends(ev, mm, nav) {
+  return ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing && ev.keyCode !== 229 && !touchOnly(mm, nav);
+}
