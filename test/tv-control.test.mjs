@@ -1155,3 +1155,49 @@ test('the REAL /v1/status of an awake box (2026-12-13 fixture) reads as awake, w
   assert.equal(s.display.box.word, 'Awake');
   assert.equal(s.display.sleeps_in_min, 26);
 });
+
+// ------------------------------------------------- stored games list ---
+
+test('games list is stored on disk and a restarted casa shows it while the box sleeps', async () => {
+  const { mkdtempSync, readFileSync: rf } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const dir = mkdtempSync(join(tmpdir(), 'tvgames-'));
+  const e = { ...env, CASA_DATA: dir };
+  const h1 = house({}, e);
+  assert.equal((await h1.tv.status()).games.length, 2);
+  assert.deepEqual(JSON.parse(rf(join(dir, 'tv-games.json'), 'utf8')).map((g) => g.id), ['slice', 'beat-blade']);
+  // A new process: the box is asleep from the first request.
+  const h2 = house({}, e);
+  h2.st.tv = 'off'; h2.st.down = 2;
+  const s = await h2.tv.status();
+  assert.equal(s.launcher.ok, false);
+  assert.deepEqual(s.games.map((g) => g.id), ['slice', 'beat-blade']);
+  assert.equal(s.games_error, null);
+  assert.equal(s.games[1].icon, '/api/v1/tv/games/beat-blade/icon');
+});
+
+test('a corrupt stored games list is logged and ignored: Jellyfin only, then refreshed by the box', async () => {
+  const { mkdtempSync, writeFileSync, readFileSync: rf } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  for (const bad of ['{not json', '{"a":1}', '[{"id":"../x","title":"x"}]']) {
+    const dir = mkdtempSync(join(tmpdir(), 'tvgames-'));
+    writeFileSync(join(dir, 'tv-games.json'), bad);
+    const warns = [];
+    const w = console.warn; console.warn = (m) => warns.push(String(m));
+    let h;
+    let asleep = true;
+    try { h = house({ 'GET /v1/games': () => { if (asleep) throw Object.assign(new Error('fetch failed'), { cause: { code: 'EHOSTUNREACH' } }); return json({ games: [{ id: 'slice', title: 'Slice' }, { id: 'beat-blade', title: 'Beat Blade' }] }); } }, { ...env, CASA_DATA: dir }); } finally { console.warn = w; }
+    assert.equal(warns.length, 1, bad);
+    assert.match(warns[0], /unreadable.*ignoring/);
+    h.st.tv = 'off'; h.st.down = 2; // status, health
+    const s = await h.tv.status();
+    assert.deepEqual(s.games, [], 'no tiles from a bad file');
+    assert.ok(s.games_error, 'the fault is visible');
+    asleep = false; h.st.down = 0;
+    const s2 = await h.tv.status();
+    assert.equal(s2.games.length, 2, 'the box answering again repairs the file');
+    assert.equal(JSON.parse(rf(join(dir, 'tv-games.json'), 'utf8')).length, 2);
+  }
+});

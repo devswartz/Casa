@@ -23,10 +23,14 @@
  * the Moonlight/streaming session): see FORBIDDEN.
  */
 import { createSocket } from 'node:dgram';
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { tvConfigFromEnv, type TvConfig } from './tv-play.js';
 
 export interface TvControlConfig extends TvConfig {
   haOffScript: string;
+  /** Where the last games list is kept across restarts ('' = memory only: demo, tests). */
+  gamesFile: string;
   /** media_player entity for volume/mute. '' = volume is "not configured". */
   volumeEntity: string;
   /** Most key presses one /nav call may repeat. */
@@ -83,6 +87,7 @@ export function tvControlConfigFromEnv(e: NodeJS.ProcessEnv = process.env, file:
   const n = (v: string | undefined, d: number) => (v !== undefined && v !== '' && Number.isFinite(Number(v)) ? Number(v) : d);
   return {
     ...tvConfigFromEnv(e),
+    gamesFile: String(e.CASA_TV_GAMES_FILE ?? (e.CASA_DATA ? join(e.CASA_DATA, 'tv-games.json') : '')).trim(),
     haOffScript: (e.CASA_TV_HA_OFF_SCRIPT ?? 'script.tv_off').trim(),
     volumeEntity: (e.CASA_TV_VOLUME_ENTITY ?? '').trim(),
     maxRepeat: Math.max(1, n(e.CASA_TV_NAV_MAX_REPEAT, 10)),
@@ -272,6 +277,39 @@ export class TvControl {
     }
     if (cfg.boxMac !== '' && !MAC.test(cfg.boxMac)) throw new Error(`tv.box_mac "${cfg.boxMac}" is not a MAC address (aa:bb:cc:dd:ee:ff)`);
     if (cfg.boxIp !== '' && !IPV4.test(cfg.boxIp)) throw new Error(`tv.box_ip "${cfg.boxIp}" is not an IPv4 address`);
+    this.lastGames = this.loadGames();
+  }
+
+  /** The games list from the last time the box answered (data/tv-games.json); a bad file is logged and ignored. */
+  private loadGames(): Game[] {
+    const file = this.cfg.gamesFile;
+    if (!file) return [];
+    let raw: string;
+    try { raw = readFileSync(file, 'utf8'); } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') console.warn(`tv: cannot read stored games list ${file}: ${(e as Error).message}; showing Jellyfin only until the box answers`);
+      return [];
+    }
+    try {
+      const v = JSON.parse(raw);
+      if (!Array.isArray(v)) throw new Error('not a list');
+      return v.map((g: any) => {
+        if (!g || typeof g.id !== 'string' || !NAME.test(g.id) || typeof g.title !== 'string' || !(g.icon == null || typeof g.icon === 'string')) throw new Error('bad entry');
+        return { id: g.id, title: g.title, icon: g.icon ?? null };
+      });
+    } catch (e) {
+      console.warn(`tv: stored games list ${file} is unreadable (${(e as Error).message}); ignoring it, showing Jellyfin only until the box answers`);
+      return [];
+    }
+  }
+  private saveGames(games: Game[]): void {
+    const file = this.cfg.gamesFile;
+    if (!file) return;
+    try {
+      mkdirSync(dirname(file), { recursive: true });
+      const tmp = `${file}.tmp`;
+      writeFileSync(tmp, JSON.stringify(games));
+      renameSync(tmp, file);
+    } catch (e) { console.warn(`tv: could not store the games list at ${file}: ${(e as Error).message}`); }
   }
 
   /** The LAN runner that sends the magic packet (server.ts wires it once the Claude hub exists). */
@@ -496,6 +534,7 @@ export class TvControl {
         }));
         this.gameIds = { ids: new Set(out.games.map((g) => g.id)), at: this.now() };
         this.lastGames = out.games;
+        this.saveGames(out.games);
       } else out.games_error = 'The TV box sent a games list casa could not read.';
     } else if (!out.launcher.ok && this.lastGames.length) {
       // A sleeping box has no list: show the last one so a tile tap can still wake it.

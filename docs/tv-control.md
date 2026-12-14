@@ -261,3 +261,7 @@ started and follows it:
   have ended"; Jellyfin unreachable: the reason; no word from the TV for 3 min: "may be switched off or asleep"
   (controls stay); a refused press shows its reason in the sheet or a toast.
 - Render check: `PW=<playwright index.mjs> node tools/movies-render/tv.mjs [outdir]` (phone + desktop, mock casa).
+
+## Stored games list
+
+The last games list the box returned is kept in `<CASA_DATA>/tv-games.json` (override: `CASA_TV_GAMES_FILE`; no data dir, e.g. demo = memory only). It is rewritten whenever the box returns a fresh list and loaded on start, so after a casa-api restart a sleeping box still shows its games tiles next to Jellyfin. An unreadable or invalid file is logged (`tv: stored games list ... is unreadable`) and ignored: Jellyfin only until the box answers, which then rewrites it.
