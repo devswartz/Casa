@@ -166,6 +166,33 @@ test('AGENT JOB: a manager an agent starts is a standing project manager, never 
   r.ws.close();
 });
 
+test('AGENT JOB: a manager an agent starts is not an agent job: it shows in Projects with its team (Stavro Graphics vanished)', async () => {
+  const h = await setup();
+  const r = await fakeRunner(h.url);
+  const s = await startAgent(h, { manager: true });
+  assert.equal(s.spawned_by ?? null, null, 'not marked as the agent\'s job');
+  const start = r.got.find((f) => f.type === 'req' && f.op === 'start');
+  assert.equal(start.args.from, 'agent', 'its first message is still the agent\'s');
+  assert.equal(users(h, s.id)[0].agent, 'agent-c6');
+  assert.deepEqual(homeProjects(h.hub.overview()).map((t) => t.manager.id), [s.id], 'a Projects row');
+  r.ws.close();
+});
+
+test('AGENT JOB: migration clears the agent-job mark on top managers stored before the rule, not on plain agent jobs', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'casa-agentjobs-mig-'));
+  const store = new ClaudeStore(dir);
+  const base = { runner: 'ct105', account: 'personal', machine: 'm', project: 'proj', cwd: '/p', title: 't', status: 'idle', mode: 'default', model: null, owner: 'devon',
+    created_at: 1, last_activity: 1, fault: null, detail: null, tokens_in: 0, tokens_out: 0, origin: 'casa', api_key_source: null, archived: 0, kind: 'session' };
+  store.create({ ...base, id: 'mgr', role: 'manager', root_id: 'mgr' });
+  store.create({ ...base, id: 'job' });
+  store.update('mgr', { spawned_by: 'casa-worker-x' });
+  store.update('job', { spawned_by: 'casa-worker-x' });
+  store.db.close();
+  const again = new ClaudeStore(dir);
+  assert.equal(again.get('mgr').spawned_by, null);
+  assert.equal(again.get('job').spawned_by, 'casa-worker-x');
+});
+
 test('AGENT JOB: Devon\'s own start is unchanged (a project, pushes, never auto-archived)', async () => {
   const h = await setup();
   const r = await fakeRunner(h.url);

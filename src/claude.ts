@@ -347,6 +347,9 @@ export class ClaudeStore {
     // Migration: a held message may be a new session's FIRST message (op 'start'), held for a sleeping machine.
     // Migration: sessions an agent started (SessionRow.spawned_by).
     if (!sc.has('spawned_by')) this.db.exec('ALTER TABLE claude_sessions ADD COLUMN spawned_by TEXT');
+    // A project's manager is never an agent's job, whoever started it (start()): clear the mark on
+    // managers an agent started before that rule, or the Projects list, Needs-you and pushes skip them.
+    this.db.exec("UPDATE claude_sessions SET spawned_by = NULL WHERE spawned_by IS NOT NULL AND role = 'manager' AND parent_id IS NULL");
     // Migration: auto-resume after a usage limit (SessionRow.resume_state).
     for (const [n, t] of [['resume_state', 'TEXT'], ['resume_at', 'INTEGER'], ['resume_note', 'TEXT']]) if (!sc.has(n!)) this.db.exec(`ALTER TABLE claude_sessions ADD COLUMN ${n} ${t}`);
     // Migration: when a session last did something that needs Devon (claude-needs.ts), seeded from its
@@ -2624,7 +2627,10 @@ export class ClaudeHub {
       ...(o.manager ? { role: 'manager' as const, root_id: id, ask_deploy: settings.ask_deploy ? 1 : 0, team_state: 'working' } : {}),
     });
     if (mode !== def) this.store.update(id, { mode_pinned: 1 });
-    if (o.spawnedBy) this.store.update(id, { spawned_by: o.spawnedBy });
+    // A manager is a standing project (Devon's Projects list, Needs-you, pushes), even one an agent
+    // started for him; only a plain session an agent starts is that agent's job. The first message
+    // still records the agent (by/agent) and goes as from: 'agent'.
+    if (o.spawnedBy && !o.manager) this.store.update(id, { spawned_by: o.spawnedBy });
     if (o.firstEvent) this.ingest(this.store.get(id)!, null, now, o.firstEvent);
     if (!conn?.hello) {
       const { blocks, fids } = this.content(id, o.text, o.images ?? [], []);
