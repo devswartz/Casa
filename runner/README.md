@@ -1315,6 +1315,19 @@ Accounts so far: `personal`, `work`, and `stavro` (third, 2026-12-14).
    own `config.jsonc`. Work PC is offline and Home PC asleep: they pick it up
    when they return and are updated.
 
+**Windows (Home PC, Work PC)**: the token step is
+`powershell -NoProfile -ExecutionPolicy Bypass -File C:\casa-runner\scripts\add-claude-account.ps1 <name>`
+(after `git -C C:\casa-runner pull`). It runs `claude setup-token` with a temp
+`CLAUDE_CONFIG_DIR` (the PC's login is untouched); log in as the new account in
+the browser and paste the code back. A transcript captures the printed
+`sk-ant-oat...` token (hidden-prompt paste if it cannot), writes
+`CLAUDE_CODE_OAUTH_TOKEN=<token>` (no BOM) to
+`%USERPROFILE%\.claude-token-<name>.env`, limits it to the current user with
+`icacls`, deletes the transcript and temp dir, and prints only `saved <path>`
+plus the `tokenFile` line. Put that path in the `accounts` entry of
+`C:\Users\Devon\.config\casa-runner\config.jsonc` with doubled backslashes:
+`{ "name": "stavro", "tokenFile": "C:\\Users\\Devon\\.claude-token-stavro.env" }`.
+
 ## Auto-resume after a usage limit (feature `resume1`)
 
 Every session the runner hosts (phone session, manager, worker; no opt-in)
