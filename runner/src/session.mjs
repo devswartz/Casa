@@ -38,6 +38,7 @@ const MIME = {
   '.pdf': 'application/pdf', '.txt': 'text/plain', '.md': 'text/markdown', '.json': 'application/json',
   '.csv': 'text/csv', '.log': 'text/plain',
 };
+const fmtK = (n) => (Number.isFinite(n) ? `${Math.round(n / 1000)}K` : '?');
 export const mimeOf = (name) => MIME[extname(String(name)).toLowerCase()] ?? 'application/octet-stream';
 
 /** Appended to Claude Code's own system prompt for every phone session. */
@@ -71,6 +72,7 @@ export function systemAppend(account, machine) {
  * @param {number} [o.maxFileBytes]
  * @param {string} o.account
  * @param {string} o.machine
+ * @param {number} [o.compactAt]  where this session should auto-compact (tokens; its env sets it); checked once after init
  * @param {object} [o.extras]   a team session's additions (src/team.mjs extrasFor):
  *        { tools, allowedTools, builtins, disallowedTools, systemAppend, keepBase,
  *          routeAsk, observe, preToolUse, hidesShowUser }
@@ -106,6 +108,10 @@ export class RunnerSession {
     this.rejected = null;           // { resetsAt (s) | null, type }
     this.hitLimit = false;
     this.limited = null;            // set when a turn ENDED on the limit; cleared by the next push
+    // Context (src/context.mjs): the main thread's last prompt size, and the
+    // compactions seen in this process. Carried on each turn event.
+    this.ctx = null;
+    this.compactions = 0;
   }
 
   // ------------------------------------------------------------- status ---
@@ -352,7 +358,18 @@ export class RunnerSession {
       });
       this.model = m.model;
       this.loadCommands();
+      this.checkCompact();
       return;
+    }
+    if (m.type === 'system' && m.subtype === 'compact_boundary') {
+      const c = m.compact_metadata ?? {};
+      this.compactions += 1;
+      if (Number.isFinite(c.post_tokens)) this.ctx = c.post_tokens;
+      this.log(`session ${String(this.sid).slice(0, 8)} compacted (${c.trigger ?? '?'}): ${fmtK(c.pre_tokens)} -> ${fmtK(c.post_tokens)} tokens; compaction ${this.compactions} of this process`);
+    }
+    if (m.type === 'assistant' && !m.parent_tool_use_id && m.message?.usage) {
+      const u = m.message.usage;
+      this.ctx = (u.input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0);
     }
     if (m.type === 'rate_limit_event') {
       // GATE 3 — overage. A subscription session that has spilled onto paid
@@ -391,7 +408,11 @@ export class RunnerSession {
       name: `${hint || 'image'}${img.mime === 'image/jpeg' ? '.jpg' : '.png'}`,
       mime: img.mime, data: Buffer.from(img.data, 'base64'),
     }));
-    for (const e of events) this.o.emit(e);
+    for (const e of events) {
+      // Per-turn context size and compactions, for the next usage analysis.
+      if (e.k === 'turn') { e.context = this.ctx; e.compactions = this.compactions; }
+      this.o.emit(e);
+    }
     if (m.type === 'result') {
       try { this.o.heavy?.turnEnded(); } catch { /* bookkeeping only */ }
       // Before the status change: auto-resume (src/autoresume.mjs) and the
@@ -414,6 +435,27 @@ export class RunnerSession {
     if (m.type === 'assistant') for (const b of blocks) { if (b?.type === 'tool_use' && b.id) this.tools.add(b.id); }
     else if (m.type === 'user') for (const b of blocks) { if (b?.type === 'tool_result') this.tools.delete(b.tool_use_id); }
     else if (m.type === 'result') this.tools.clear();
+  }
+
+  /**
+   * Once per process: does Claude Code's own auto-compact threshold match
+   * what this session's env asked for? getContextUsage 'summary' answers
+   * locally (no model call, no token-count calls). A log line either way.
+   */
+  async checkCompact() {
+    const want = this.o.compactAt;
+    if (!want || this.compactChecked || typeof this.q?.getContextUsage !== 'function') return;
+    this.compactChecked = true;
+    const id = String(this.sid).slice(0, 8);
+    try {
+      const u = await this.q.getContextUsage({ detail: 'summary' });
+      const got = u?.autoCompactThreshold;
+      this.compactSeen = Number.isFinite(got) ? got : null;
+      if (u?.isAutoCompactEnabled === false) this.log(`WARNING session ${id}: auto-compaction is DISABLED in Claude Code (settings or DISABLE_AUTO_COMPACT); wanted ${fmtK(want)}`);
+      else if (!Number.isFinite(got)) this.log(`session ${id}: Claude Code reported no auto-compact threshold; wanted ${fmtK(want)}`);
+      else if (Math.abs(got - want) > 2000) this.log(`WARNING session ${id}: Claude Code compacts at ${fmtK(got)}, not the ${fmtK(want)} asked for (window ${fmtK(u.rawMaxTokens ?? u.maxTokens)}, model ${u.model ?? '?'})`);
+      else this.log(`session ${id} auto-compacts at ${fmtK(got)} (model ${u.model ?? '?'})`);
+    } catch (e) { this.log(`session ${id}: could not read the auto-compact threshold: ${String(e?.message ?? e).slice(0, 200)}`); }
   }
 
   async loadCommands() {

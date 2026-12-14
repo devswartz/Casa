@@ -121,7 +121,14 @@ export async function normalize(m, takeImage) {
     }];
   }
   if (m?.type === 'system' && m.subtype === 'compact_boundary') {
-    return [{ k: 'note', text: 'Conversation compacted' }];
+    // `compact` is for usage analysis (casa keeps the event body as it is).
+    const c = m.compact_metadata ?? {};
+    const k = (n) => (Number.isFinite(n) ? `${Math.round(n / 1000)}K` : null);
+    const sizes = k(c.pre_tokens) ? `: ${k(c.pre_tokens)}${k(c.post_tokens) ? ` -> ${k(c.post_tokens)}` : ''} tokens` : '';
+    return [{
+      k: 'note', text: `Conversation compacted${c.trigger === 'auto' ? ' automatically' : ''}${sizes}`,
+      compact: { trigger: c.trigger ?? null, pre: c.pre_tokens ?? null, post: c.post_tokens ?? null },
+    }];
   }
   if (m?.type === 'system' && m.subtype === 'api_retry') {
     return [{ k: 'note', level: 'warn', text: `Retrying after an API error${m.error ? `: ${String(m.error).slice(0, 200)}` : ''}` }];

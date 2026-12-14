@@ -35,6 +35,7 @@ import { writeFile, rename, mkdir } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { samePath, WorktreeLocks } from './worktree.mjs';
 import { FINISHED } from './hygiene.mjs';
+import { CONTEXT_DEFAULTS, NUDGE_MARK, kTok, nudgeDecision, nudgeText } from './context.mjs';
 import {
   SAVE_DESCRIPTION, saveShape, LIST_DESCRIPTION, GET_DESCRIPTION, DELETE_DESCRIPTION, SHARE_DESCRIPTION, REVOKE_DESCRIPTION,
   listShape, getShape, deleteShape, shareShape, revokeShape,
@@ -356,7 +357,7 @@ export function managerPrompt(n, o) {
     `Limits: at most ${o.maxWorkers} active workers in this team, ${o.maxDepth} levels below the top manager; each worker has a time and usage budget.`,
     sub
       ? 'When your part is merged into your branch and verified, call mcp__casa__report once (status, summary, what changed), then stop.'
-      : 'list_workers shows your own context ("self"): compact_self past ~150K tokens; rotate_self (Hand off) at a phase end.',
+      : `list_workers shows your own context ("self"): compact_self past ~${kTok((o.context ?? CONTEXT_DEFAULTS).nudgeAt || 150_000)} tokens; rotate_self (Hand off) at a phase end. casa reminds you when your context passes that.`,
     o.saveToLibrary ? 'To keep a file for Devon (drawing, CAD, image, PDF, document), save it with mcp__casa__save_to_library and give him the link it returns.' : '',
     o.libraryOps ? 'To look at or remove what is kept: mcp__casa__library_list, library_get (download_to reads a file on this machine) and library_delete (exact id; only what Devon asked to remove).' : '',
     o.generateImage ? 'mcp__casa__generate_image makes an image (FLUX on the Home PC, engraving style by default) and saves it in the Library; comfy_run runs any ComfyUI workflow (inpainting, reference images).' : '',
@@ -434,6 +435,8 @@ export class Team {
     this.xpWait = new Map();      // project_msg frame id -> resolve (casa's project_msg_result)
     this.now = o.now ?? Date.now;
     this.log = o.log ?? (() => {});
+    // Context control (src/context.mjs): the manager nudge's thresholds.
+    this.ctxCfg = { ...CONTEXT_DEFAULTS, ...(o.context ?? {}) };
     // One lock per worktree: releases and launches never overlap (WorktreeLocks).
     this.locks = o.locks ?? new WorktreeLocks({ now: this.now });
     this.load();
@@ -725,7 +728,31 @@ export class Team {
         if (n.parent && n.budget?.units && ACTIVE.has(n.state)) queueMicrotask(() => this.checkBudget(n));
       }
     }
+    if (m?.type === 'system' && m.subtype === 'compact_boundary') {
+      const c = m.compact_metadata ?? {};
+      n.compactions = (n.compactions ?? 0) + 1;
+      n.lastCompact = { at: this.now(), trigger: c.trigger ?? null, pre: c.pre_tokens ?? null, post: c.post_tokens ?? null };
+      if (Number.isFinite(c.post_tokens)) n.ctx = c.post_tokens;
+      this.save();
+    }
     if (m?.type === 'result') queueMicrotask(() => this.turnEnded(n, m));
+  }
+
+  /**
+   * A manager's turn ended: past nudgeAt tokens of context it is told so, once,
+   * and again only after another nudgeEvery of growth. A notice, so it rides
+   * the manager's NEXT input (Devon's message, a worker wake, a tool result):
+   * no turn of its own, nothing on Devon's screen. Not while it hands off.
+   */
+  nudgeContext(n) {
+    if (n.role !== 'manager' || n.state === 'rotating' || n.retired) return;
+    const d = nudgeDecision(n.ctx, n.ctxNudged ?? null, this.ctxCfg);
+    n.ctxNudged = d.last;
+    if (!d.nudge) return;
+    const list = (this.notices.get(n.sid) ?? []).filter((t) => !t.startsWith(NUDGE_MARK));
+    list.push(nudgeText(n.ctx, this.ctxCfg));
+    this.notices.set(n.sid, list);
+    this.log(`manager ${n.sid.slice(0, 8)} context ${kTok(n.ctx)}: told to compact_self or rotate_self`);
   }
 
   turnEnded(n, m) {
@@ -734,6 +761,7 @@ export class Team {
     const more = s && (s.queue.length > 0);
     if (n.role === 'manager') {
       if (n.state === 'rotating') { this.finishRotation(n); return; }
+      this.nudgeContext(n);
       // A manager's turn is over: deliver anything its workers sent meanwhile.
       if (!more) this.kick(n.sid);
       this.save();
@@ -1808,7 +1836,7 @@ export class Team {
       id: n.sid.slice(0, 8), parent: n.parent?.slice(0, 8) ?? null, role: n.role, title: n.title, state: n.state, detail: n.detail ?? null,
       process: s ? s.status : 'closed', model: n.model, model_reason: n.modelReason, scope: n.scope, branch: n.branch,
       account: n.account ?? null, account_reason: n.accountReason ?? null,
-      context_tokens: n.ctx, cache: idle == null ? null : idle < CACHE_WARM_MS ? 'warm' : 'cold',
+      context_tokens: n.ctx, compactions: n.compactions ?? 0, cache: idle == null ? null : idle < CACHE_WARM_MS ? 'warm' : 'cold',
       usage_units: n.usage.units, budget: n.budget, last_activity_min_ago: idle == null ? null : Math.round(idle / 60_000),
       question: this.asksOf(n.sid)[0]?.text ?? null,
       ...this.progress(n),
@@ -1959,7 +1987,7 @@ export class Team {
           const me = self();
           const all = mine();
           return updates({
-            self: { context_tokens: me.ctx, usage_units: me.usage.units },
+            self: { context_tokens: me.ctx, compactions: me.compactions ?? 0, usage_units: me.usage.units },
             accounts: this.o.accountUsage?.() ?? null,
             caps: { max_active: this.limitsFor(me.root).maxWorkers, active: this.activeInTree(me.root).length, max_depth: this.limitsFor(me.root).maxDepth },
             workers: all.map((w) => this.describe(w)),

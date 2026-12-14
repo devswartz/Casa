@@ -104,6 +104,11 @@
   // servers) share "heavySlots" per machine (default max(1, cpus/4); 0 = off;
   // env CASA_RUNNER_HEAVY_SLOTS) and wait up to "heavyWaitSeconds" (90) for one.
   // "workerPriority": "belownormal", "heavySlots": 2, "heavyWaitSeconds": 90
+  // Context control (README "Context control"): where sessions auto-compact,
+  // in tokens (0 = Claude Code's own default, ~967K on a 1M-window model),
+  // and when a manager is told its context is large. Env CASA_COMPACT_*_AT,
+  // CASA_MANAGER_NUDGE_AT / _EVERY win. The defaults:
+  // "compact": { "workerAt": 150000, "managerAt": 300000, "phoneAt": 0, "nudgeAt": 150000, "nudgeEvery": 50000 }
 
   // Hand off: documents handed TO this machine are written here as Markdown
   // (default ~/handoffs). Must be absolute.
