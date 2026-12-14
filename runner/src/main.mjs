@@ -129,6 +129,8 @@ link.on('unreachable', (code) => console.error(`[runner] casa unreachable (HTTP 
 link.on('rejected', (why) => console.error(`[runner] casa rejected the hello: ${why}`));
 link.on('overflow', () => console.error('[runner] outbox full; the oldest undelivered event was dropped'));
 
+// casa-vault's 127.0.0.1 relay (src/vault.mjs), before any session's environment is built.
+await runner.startVault();
 await runner.probe();
 // Disk hygiene (src/hygiene.mjs): free space measured now, before any session
 // starts, and every few minutes; the worktree janitor a little after start, then daily.
@@ -154,6 +156,7 @@ function stop(code = 0) {
   runner.resumer.stop();
   runner.stopAccountTimer();
   runner.stopHygiene();
+  runner.vault?.stop();
   for (const s of runner.sessions.values()) s.close('closed');
   awake?.stop();
   link.stop();

@@ -211,6 +211,11 @@ Code: `src/library-agent.ts`, `runner/src/library-save.mjs`
 (`libraryOpTools`). Tests: `test/library-agent-manage.test.mjs`,
 `runner/test/library-save.test.mjs`.
 
+Related: agents read Devon's vault (read-only) the same way, with the
+runner's bearer and a team session: `casa-vault` in a worker's shell,
+`mcp__casa__vault_search` for managers; see `docs/vault.md`. Never save a
+secret to the Library.
+
 ## Storage (CT117)
 
 ```

@@ -1178,6 +1178,33 @@ to the casa project's name; `replaces` is an item id (new revision of it).
   may or may not be saved: check the Library before saving again.
 - `scripts/casa-save` on CT105 still works (vault key over ssh) as the fallback.
 
+## Reading the vault (`casa-vault`, `vault_search`)
+
+Read-only lookups in Devon's vault through casa (casa `docs/vault.md`). No vault
+credential is ever on a runner: casa on CT117 holds the only login.
+
+- **Workers / deploy workers:** `casa-vault search <words>`, `casa-vault get
+  <name-or-id> [--field password|username|notes|totp|uri|<custom>]`,
+  `casa-vault status` in their shell. The value goes to stdout only, to be piped
+  into a file or command; never into chat or a report.
+- **Managers** (no shell): `mcp__casa__vault_search {query}` returns ids,
+  names, types, usernames and folders, never a value.
+- **How:** `src/vault.mjs`'s `VaultRelay` listens on `127.0.0.1:<random>`
+  (started by `main.mjs` before the first session). Every TEAM session's env
+  (`makeEnv(account, sid)`) gets `CASA_VAULT_URL`, `CASA_VAULT_TOKEN` (random,
+  one per session, revoked when the session ends) and `<config dir>/bin` first
+  on `PATH` (`Path`, `;` on Windows). `startVault()` copies `scripts/casa-vault`
+  there at every start, alone (nothing else of `scripts/` goes on PATH) and with
+  LF line endings (Git for Windows checks out CRLF by default); Claude Code's
+  Git Bash runs it on Windows. The relay adds the link's bearer and the sid and calls casa's
+  `POST /api/v1/vault/agent/{search,item,status}` on the host the link dials;
+  casa checks it is a team session of this runner, audits it (never the value)
+  and rate-limits it. The runner's bearer never enters a session; the relay
+  caches and logs nothing.
+- **Failures** carry casa's reason (not configured, vault unreachable, wrong
+  password, ambiguous name with the candidates). A relay that did not start is
+  logged; `casa-vault` then says it is not available in that session.
+
 ## Image generator (`comfy1`, `generate_image`, `comfy_run`)
 
 casa's image generator (casa `docs/image-gen.md`): ComfyUI + FLUX on homepc,
@@ -1447,5 +1474,5 @@ from the repo root.
 `src/normalize.mjs` (SDK message to casa event), `src/runner.mjs` (requests),
 `src/link.mjs` (the socket), `src/external.mjs` (sessions not started here),
 `src/config.mjs`, `src/main.mjs`, `src/team.mjs` (teams), `src/worktree.mjs` (their git), `src/hygiene.mjs` (worktree release, janitor, disk guard), `src/procguard.mjs` (worker priority, the reaper), `src/heavy.mjs` (heavy slots), `src/load.mjs` (CPU load). In-process MCP tools: `show_user` is
-built in `RunnerSession.options()`, the team tools in `src/team.mjs`, `save_to_library`'s upload in `src/library-save.mjs`. The usage scanner is `src/scanner.mjs`; agent-to-agent
+built in `RunnerSession.options()`, the team tools in `src/team.mjs`, `save_to_library`'s upload in `src/library-save.mjs`, casa-vault's relay and `vault_search` in `src/vault.mjs`. The usage scanner is `src/scanner.mjs`; agent-to-agent
 tools belong in modules of their own beside these.

@@ -8,7 +8,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { appendFileSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
-import { homedir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { buildSdkEnv, checkAccount, checkInit } from './safety.mjs';
 import { MODES, RunnerSession } from './session.mjs';
 import { classify, liveRegistry, tagTranscripts } from './external.mjs';
@@ -35,6 +35,7 @@ import { harnessCall, HARNESS_TOOLS } from './harness.mjs';
 import { compactAtFor, compactEnv, contextConfig, kTok, kindOf } from './context.mjs';
 import { AutoResume, CONTINUE_TEXT, SWITCH_TEXT } from './autoresume.mjs';
 import { saveToLibrary, libraryList, libraryGet, libraryDelete, libraryShare, libraryRevoke } from './library-save.mjs';
+import { VaultRelay, installCli, sessionVaultEnv, vaultSearch } from './vault.mjs';
 
 /**
  * Feature flags this runner speaks beyond protocol v1 (sent in hello).
@@ -303,6 +304,8 @@ export class Runner {
     // and when a manager is told its context is large.
     this.ctxCfg = contextConfig(this.o.parentEnv, this.c, (m) => this.log(`WARNING ${m}`));
     this.log(`context: workers compact at ${this.ctxCfg.workerAt ? kTok(this.ctxCfg.workerAt) : 'Claude Code default'}, managers at ${this.ctxCfg.managerAt ? kTok(this.ctxCfg.managerAt) : 'Claude Code default'}, phone sessions at ${this.ctxCfg.phoneAt ? kTok(this.ctxCfg.phoneAt) : 'Claude Code default'}; managers nudged ${this.ctxCfg.nudgeAt ? `from ${kTok(this.ctxCfg.nudgeAt)}, every ${kTok(this.ctxCfg.nudgeEvery)}` : 'never'}`);
+    // casa-vault (src/vault.mjs): the 127.0.0.1 relay behind casa-vault, for team sessions. Started by startVault().
+    this.vault = o.vaultRelay !== undefined ? o.vaultRelay : (o.casaHttp ? new VaultRelay({ casa: () => ({ base: o.casaHttp.base, auth: o.casaHttp.auth }), log: this.log }) : null);
     this.team = this.c.teams !== false ? this.makeTeam() : null;
     this.makeHygiene();
     this.makeProcGuard();
@@ -544,6 +547,8 @@ export class Runner {
         .map(([k, fn]) => [k, (node, args, signal) => fn({ ...this.o.casaHttp, sid: node.sid, cwd: node.cwd, args, signal })])) : null),
       // wake_pc: casa's Wake path (src/wake-agent.ts), then watch the machine come up.
       wakePc: this.o.wakePc ?? (this.o.casaHttp ? (node, args, signal) => wakePc({ ...this.o.casaHttp, sid: node.sid, args, signal }) : null),
+      // vault_search (src/vault.mjs): managers only; names and ids, never values.
+      vaultSearch: this.o.vaultSearch ?? (this.o.casaHttp ? (node, args, signal) => vaultSearch({ ...this.o.casaHttp, sid: node.sid, args, signal }) : null),
       wakeDebounceMs: this.o.wakeDebounceMs,
       gateSettleMs: this.o.gateSettleMs,
       gateGraceMs: this.o.gateGraceMs,
@@ -572,15 +577,26 @@ export class Runner {
   /** Only if casa sent no valid mode: this machine's default, else casa's. */
   fallbackMode() { return this.c.defaultMode ?? 'bypassPermissions'; }
 
-  makeEnv(account, compactAt = 0) {
+  makeEnv(account, compactAt = 0, sid = null) {
     if (!account) throw new Error('makeEnv: an account is required (there is no default account)');
-    return buildSdkEnv({
+    const env = buildSdkEnv({
       parent: this.o.parentEnv,
       token: this.o.readToken(account),
       configDir: this.c.configDir ?? undefined,
       // The session's compaction point (src/context.mjs); config extraEnv wins.
       extra: { ...compactEnv(compactAt), ...this.c.extraEnv },
     });
+    // A team session gets casa-vault: the relay's address, its own token, <config dir>/bin first on PATH (src/vault.mjs).
+    return sid && this.vault && this.team?.get(sid) ? sessionVaultEnv(env, this.vault.envFor(sid), { binDir: this.vaultBin }) : env;
+  }
+
+  /** The casa-vault relay; a failure is logged and leaves sessions without casa-vault (it says so), never stops the runner. */
+  async startVault() {
+    if (!this.vault) return;
+    try { await this.vault.start(); } catch (e) { this.log(`casa-vault relay did not start: ${String(e?.message ?? e)}`); return; }
+    // The script, alone, beside the runner's config (or in the temp dir): <dir>/bin/casa-vault, first on team sessions' PATH.
+    const dir = join(this.o.configPath ? dirname(this.o.configPath) : join(tmpdir(), `casa-runner-${this.c.runner}`), 'bin');
+    try { this.vaultBin = await installCli(dir); } catch (e) { this.log(`casa-vault not installed in ${dir}: ${String(e?.message ?? e)}`); }
   }
 
   /**
@@ -745,7 +761,7 @@ export class Runner {
       sid, cwd, mode, model, title, resume,
       extras: extras ?? this.team?.extrasFor(sid) ?? null,
       sdk: this.o.sdk, z: this.o.z, log: this.log,
-      makeEnv: () => this.makeEnv(acct, compactAt),
+      makeEnv: () => this.makeEnv(acct, compactAt, sid),
       compactAt,
       emit: this.emitFor(sid),
       usage: (windows) => this.noteUsage(windows, acct, sid),
@@ -765,7 +781,7 @@ export class Runner {
       // A process replaced by a relaunch on another account (reusable) is not
       // the session ending: the new one carries on under the same sid.
       const current = this.sessions.get(sid) === s;
-      if (current) this.sessions.delete(sid);
+      if (current) { this.sessions.delete(sid); this.vault?.revoke(sid); }
       this.noteBusy();
       if (current) this.team?.sessionEnded(sid, s.status, { fault: s.faulted ?? null, detail: s.statusDetail ?? null });
       // A worker's process is gone: what it left running in its process tree

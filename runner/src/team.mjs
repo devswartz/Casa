@@ -42,6 +42,7 @@ import {
 } from './library-save.mjs';
 import { IMAGE_DESCRIPTION, imageShape, RUN_DESCRIPTION, runShape, STATUS_DESCRIPTION } from './comfy.mjs';
 import { WAKE_PC_DESCRIPTION, wakePcShape } from './wakepc.mjs';
+import { VAULT_SEARCH_DESCRIPTION, vaultSearchShape } from './vault.mjs';
 import { DESCRIPTIONS as HARNESS_DESCRIPTIONS, shapes as harnessShapes } from './harness.mjs';
 
 export const TEAM_DEFAULTS = Object.freeze({
@@ -371,6 +372,7 @@ export function managerPrompt(n, o) {
     o.generateImage ? 'mcp__casa__generate_image makes an image (FLUX on the Home PC, engraving style by default) and saves it in the Library; comfy_run runs any ComfyUI workflow (inpainting, reference images).' : '',
     o.harnessOps ? 'mcp__casa__harness_* (capabilities, run, script, job, file, cancel, save, assets) drive the image & 3D harness on the Home PC: workflows, engine steps and your own scripts; finals go to the Library and previews can be copied here to look at.' : '',
     o.wakePc ? 'mcp__casa__wake_pc wakes a sleeping machine (e.g. "homepc") the way Devon\'s Wake button does, waits for it, and says why if it cannot.' : '',
+    o.vaultSearch ? 'Devon\'s vault (read-only, whole vault): mcp__casa__vault_search finds items (ids, names, usernames; never values). A worker reads a value with `casa-vault get <id> --field password` in its shell. Never put a secret in chat, a report or a brief: tell workers to pipe it straight into the file or command that needs it.' : '',
     sub ? '"[team]" messages come from casa, not Devon.' : '"[team]" messages come from casa, "[From the … manager" ones from another manager (answer with message_project); not Devon.',
     sub ? '' : 'Devon reads on a phone: keep replies short.',
   ].filter(Boolean).join(' ');
@@ -392,6 +394,7 @@ export function workerPrompt(n, o) {
     o.generateImage ? 'mcp__casa__generate_image makes an image (FLUX on the Home PC, engraving style by default) and saves it in the Library; comfy_run runs any ComfyUI workflow (inpainting, reference images).' : '',
     o.harnessOps ? 'mcp__casa__harness_* (capabilities, run, script, job, file, cancel, save, assets) drive the image & 3D harness on the Home PC: workflows, engine steps and your own scripts; finals go to the Library and previews can be copied here to look at.' : '',
     o.wakePc ? 'mcp__casa__wake_pc wakes a sleeping machine (e.g. "homepc") the way Devon\'s Wake button does, waits for it, and says why if it cannot.' : '',
+    o.vaultSearch ? 'Devon\'s vault, read-only: `casa-vault search <words>`, `casa-vault get <name-or-id> [--field password|username|notes|totp|uri|<custom>]` in your shell. Never print a secret in chat or a report: pipe it straight into the file or command that needs it (e.g. `casa-vault get <id> --field password > file`).' : '',
     o.machine ? `Machine: ${o.machine}.` : '',
   ].filter(Boolean).join(' ');
 }
@@ -424,6 +427,7 @@ export class Team {
    * @param {{run, status: (node, args, signal) => Promise<{text:string}>}} [o.imageOps]   comfy_run / comfy_status (src/comfy.mjs); absent = neither
    * @param {Record<string, (node, args, signal) => Promise<{text:string}>>} [o.harnessOps]   harness_* tools by name (src/harness.mjs); absent = none
    * @param {(node, args, signal) => Promise<{text:string}>} [o.wakePc]   wake_pc (src/wakepc.mjs); absent = no such tool
+   * @param {(node, args, signal) => Promise<{text:string}>} [o.vaultSearch]   vault_search for managers (src/vault.mjs); absent = no such tool, no casa-vault prompt line
    * @param {(node, o:{cleanup?:Function}) => Promise<object|null>} [o.release]   disk hygiene for a finished/stopped worker's worktree (src/hygiene.mjs releaseWorktree); absent = the plain cleanup only
    * @param {() => Promise<{refuse:string|null, warn:string|null}>} [o.diskCheck]   the disk guard before a new worker (src/hygiene.mjs DiskGuard)
    */
@@ -678,6 +682,7 @@ export class Team {
     if (this.o.imageOps) tools.push(...this.imageOpTools(n));
     if (this.o.harnessOps) tools.push(...this.harnessTools(n));
     if (this.o.wakePc) tools.push(this.wakePcTool(n));
+    if (isMgr && this.o.vaultSearch) tools.push(this.vaultSearchTool(n));
     return {
       tools,
       allowedTools: tools.map((t) => `mcp__casa__${t.name}`),
@@ -2202,6 +2207,17 @@ export class Team {
         const r = await this.o.wakePc(n, args ?? {}, extra?.signal);
         return { content: [{ type: 'text', text: r.text }] };
       } catch (e) { return err(`Not woken: ${String(e?.message ?? e)}`); }
+    });
+  }
+
+  /** vault_search (src/vault.mjs): managers only (they have no shell for casa-vault); names and ids, never a value. */
+  vaultSearchTool(n) {
+    const { sdk, z } = this.o;
+    return sdk.tool('vault_search', VAULT_SEARCH_DESCRIPTION, vaultSearchShape(z), async (args, extra) => {
+      try {
+        const r = await this.o.vaultSearch(n, args ?? {}, extra?.signal);
+        return { content: [{ type: 'text', text: r.text }] };
+      } catch (e) { return err(`Vault search failed: ${String(e?.message ?? e)}`); }
     });
   }
 
