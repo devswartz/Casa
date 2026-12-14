@@ -1191,7 +1191,7 @@ credential is ever on a runner: casa on CT117 holds the only login.
   names, types, usernames and folders, never a value.
 - **How:** `src/vault.mjs`'s `VaultRelay` listens on `127.0.0.1:<random>`
   (started by `main.mjs` before the first session). Every TEAM session's env
-  (`makeEnv(account, sid)`) gets `CASA_VAULT_URL`, `CASA_VAULT_TOKEN` (random,
+  (`makeEnv(account, compactAt, sid)`) gets `CASA_VAULT_URL`, `CASA_VAULT_TOKEN` (random,
   one per session, revoked when the session ends) and `<config dir>/bin` first
   on `PATH` (`Path`, `;` on Windows). `startVault()` copies `scripts/casa-vault`
   there at every start, alone (nothing else of `scripts/` goes on PATH) and with
