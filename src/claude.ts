@@ -227,6 +227,8 @@ export const TEAM_ACTIVE = ['working', 'asking'] as const;
 /** Team states that mean "not finished": a session that is lost/errored while in one becomes `lost`. */
 export const TEAM_UNFINISHED: readonly string[] = ['working', 'asking', 'waiting'];
 export const DEFAULT_MODELS = { light: 'haiku', standard: 'sonnet', heavy: 'opus' } as const;
+/** A manager session's model when none was chosen (Devon, 2026-12-14); workers use the tiers above. Same constant in runner/src/team.mjs. */
+export const DEFAULT_MANAGER_MODEL = process.env.CASA_MANAGER_MODEL || 'opus';
 export interface ProjectSettings {
   runner: string; project: string; manager_default: boolean; ask_deploy: boolean; models: { light: string; standard: string; heavy: string };
   updated_at: number | null; updated_by: string | null;
@@ -1449,7 +1451,7 @@ export class ClaudeHub {
       if (old.role !== 'manager' || old.parent_id) throw new Error('only a top manager rotates');
       this.store.create({
         id: sid, runner: old.runner, account: old.account, machine: old.machine, project: old.project, cwd: old.cwd,
-        title: old.title, status: 'starting', mode: old.mode, model: old.model, owner: old.owner, created_at: now, last_activity: now,
+        title: old.title, status: 'starting', mode: old.mode, model: old.model || DEFAULT_MANAGER_MODEL, owner: old.owner, created_at: now, last_activity: now,
         fault: null, detail: null, tokens_in: 0, tokens_out: 0, origin: 'casa', api_key_source: null, archived: 0,
         role: 'manager', root_id: sid, ask_deploy: old.ask_deploy, team_state: 'working', title_custom: old.title_custom ?? 0,
       });
@@ -2610,12 +2612,13 @@ export class ClaudeHub {
     const mode: Mode = o.mode && (MODES as readonly string[]).includes(o.mode) ? o.mode : def;
     const id = o.id ?? randomUUID();
     if (this.store.get(id)) throw new Error('session id already in use');
+    const model = o.model || (o.manager ? DEFAULT_MANAGER_MODEL : null);
     const now = Date.now();
     // An attachment-only first message is named after its first file.
     const title = o.title ? String(o.title).slice(0, 120) : titleFrom(o.text || o.files?.[0]?.name || '');
     this.store.create({
       id, runner: o.runner, account: this.initialAccount(o.runner), machine: hello.machine, project: project.name, cwd: project.path,
-      title, status: 'starting', mode, model: o.model || null, owner: o.owner, created_at: now, last_activity: now,
+      title, status: 'starting', mode, model: model, owner: o.owner, created_at: now, last_activity: now,
       fault: null, detail: null, tokens_in: 0, tokens_out: 0, origin: 'casa', api_key_source: null, archived: o.archived ? 1 : 0,
       kind: o.kind ?? 'session',
       ...(o.manager ? { role: 'manager' as const, root_id: id, ask_deploy: settings.ask_deploy ? 1 : 0, team_state: 'working' } : {}),
@@ -2636,7 +2639,7 @@ export class ClaudeHub {
       const from = o.spawnedBy ? 'agent' : o.from ?? 'devon';
       if (o.manager && from === 'devon') { this.owedFrom(id, false); this.devonWrote(this.store.get(id)!); }
       const team = this.teamArg(this.store.get(id)!);
-      await this.request(o.runner, 'start', { sid: id, project: project.name, content: blocks, model: o.model || null, mode, title, from, ...(team ? { team } : {}), ...(o.bare ? { bare: true } : {}) });
+      await this.request(o.runner, 'start', { sid: id, project: project.name, content: blocks, model, mode, title, from, ...(team ? { team } : {}), ...(o.bare ? { bare: true } : {}) });
     } catch (err) {
       this.ingest(this.store.get(id)!, null, Date.now(), { k: 'status', status: 'error', detail: (err as Error).message });
       throw err;

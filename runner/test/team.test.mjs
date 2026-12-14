@@ -2145,3 +2145,28 @@ test('worktree missing and not restorable: a clear error, no launch', async () =
   assert.ok(existsSync(join(w.worktree, 'notes.txt')));
   for (const s of h.r.sessions.values()) s.close();
 });
+
+// ------------------------------------------- manager default model (Opus) ---
+
+test('MANAGER MODEL: a manager with no model runs Opus, a sub-manager too, a worker its tier; an explicit model wins', async () => {
+  const h = setup();
+  await h.startManager();
+  assert.equal(h.optsOf(MGR).model, 'opus', 'top manager default');
+  const sub = await h.call(MGR, 'start_worker', { task: 'lead part two', role: 'manager', scope: { paths: ['two'] } });
+  assert.equal(sub.data.model, 'opus', 'sub-manager default');
+  const w = await h.call(MGR, 'start_worker', { task: 'write a.txt A', scope: { paths: ['a.txt'] } });
+  assert.equal(w.data.model, 'sonnet', 'worker keeps the standard tier');
+  const sub2 = await h.call(MGR, 'start_worker', { task: 'lead three', role: 'manager', scope: { paths: ['three'] }, model: 'haiku' });
+  assert.equal(sub2.data.model, 'haiku', 'explicit model honoured');
+  const h2 = setup();
+  const res = await h2.req('start', { sid: MGR, project: 'proj', mode: 'default', model: 'sonnet', content: [{ type: 'text', text: 'go' }], title: 't', team: { role: 'manager' } });
+  assert.equal(res.ok, true, res.error);
+  assert.equal(h2.optsOf(MGR).model, 'sonnet', 'Devon chose sonnet');
+});
+
+test('MANAGER MODEL: a plain (non-manager) session still gets no model of its own', async () => {
+  const h = setup();
+  const res = await h.req('start', { sid: MGR, project: 'proj', mode: 'default', content: [{ type: 'text', text: 'go' }], title: 't' });
+  assert.equal(res.ok, true, res.error);
+  assert.equal(h.optsOf(MGR).model, undefined);
+});

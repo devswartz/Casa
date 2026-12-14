@@ -16,7 +16,7 @@ import { normalizeStored } from './normalize.mjs';
 import { withinProjects } from './config.mjs';
 import { addProject, applyLimits, checkLimits, checkProject, loadLimits, saveLimits } from './projects.mjs';
 import { listDirs, makeDir } from './browse.mjs';
-import { ACTIVE, MANAGER_MODE, PAUSE_DETAIL, Team, TEAM_DEFAULTS, textOfContent } from './team.mjs';
+import { ACTIVE, DEFAULT_MANAGER_MODEL, MANAGER_MODE, PAUSE_DETAIL, Team, TEAM_DEFAULTS, textOfContent } from './team.mjs';
 import { Worktrees, slug as wtSlug } from './worktree.mjs';
 import { AGGRESSIVE_GAP_MS, DISK_TICK_MS, DiskGuard, FINISHED, JANITOR_EVERY_MS, JANITOR_START_DELAY_MS, Janitor, fmtGB, janitorMode, releaseWorktree } from './hygiene.mjs';
 import { digest, gitState, saveDoc } from './handoff.mjs';
@@ -716,6 +716,8 @@ export class Runner {
     // for an in-flight release, restores a released one). Registered NOW,
     // synchronously, so no release can start in between.
     const tn = extras === WRITER_EXTRAS ? null : this.team?.get(sid);
+    // A manager with no model chosen runs the manager default (Opus), not the CLI's own (Sonnet).
+    if (!model && tn?.role === 'manager') model = DEFAULT_MANAGER_MODEL;
     const prepare = tn?.parent ? () => this.team.prepareLaunch(tn, { resume: !!resume }) : null;
     const heavy = wn && this.heavy ? new HeavyGuard({ slots: this.heavy, sid, owner: `${wn.project ?? 'worker'} ${sid.slice(0, 8)}`, waitMs: this.heavyWaitMs, log: this.log }) : null;
     const s = new RunnerSession({

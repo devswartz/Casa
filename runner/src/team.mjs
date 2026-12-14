@@ -140,6 +140,14 @@ export const WORKER_DISALLOWED = Object.freeze([
 
 export const DEFAULT_MODELS = Object.freeze({ light: 'haiku', standard: 'sonnet', heavy: 'opus' });
 
+/**
+ * The model a MANAGER session (top manager or sub-manager) runs when nobody
+ * chose one (Devon, 2026-12-14: managers default to Opus; workers keep the
+ * tiers above). An explicit model always wins. Env CASA_MANAGER_MODEL tunes
+ * it; casa has the same constant in src/claude.ts.
+ */
+export const DEFAULT_MANAGER_MODEL = process.env.CASA_MANAGER_MODEL || 'opus';
+
 /** How long message_project waits for casa to confirm before saying it is still on its way. */
 export const XP_REPLY_MS = 20_000;
 
@@ -1541,7 +1549,7 @@ export class Team {
     const scope = normScope(a.scope?.paths);
     if (caller.depth > 0 && !within(scope, caller.scope)) throw new Error(`scope ${showScope(scope)} is outside this sub-manager's own scope ${showScope(caller.scope)}`);
     const m = { ...DEFAULT_MODELS, ...(this.get(caller.root)?.models ?? {}) };
-    const model = String(a.model || m.standard).slice(0, 80);
+    const model = String(a.model || (role === 'manager' ? DEFAULT_MANAGER_MODEL : m.standard)).slice(0, 80);
     const budget = {
       minutes: clampNum(a.budget?.minutes, 1, 24 * 60, L.budgetMinutes),
       units: clampNum(a.budget?.units, 10_000, 100_000_000, L.budgetUnits),
