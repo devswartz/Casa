@@ -87,6 +87,10 @@ struct CollectorCadence {
     /// A displacement smaller than this can be GPS jitter from a phone sitting
     /// still, so it may never be used on its own as evidence of travel.
     var jitterCeiling: CLLocationDistance = 100
+    /// SETTLING (2026-12-14): for this long after the phone last travelled, a
+    /// phone at rest is kept on the TRAVELLING distance gate (25 m) instead of
+    /// rest's 60 m. See `settling(sinceTravelled:)`.
+    var settlingWindow: TimeInterval = 600
 
     /// The pre-2026-11-30 tuning, kept so a test can show what it could not do.
     /// Nothing but tests may use this.
@@ -94,7 +98,7 @@ struct CollectorCadence {
         movingSpeed: .greatestFiniteMagnitude,   // nothing ever counted as travelling
         movingMinInterval: 60, movingMinMetres: 60,
         restMinInterval: 60, restMinMetres: 60,
-        heartbeat: 300, jitterCeiling: 100
+        heartbeat: 300, jitterCeiling: 100, settlingWindow: 0
     )
 
     /// Is the phone travelling?
@@ -216,17 +220,52 @@ struct CollectorCadence {
         return true
     }
 
+    /*
+     * SETTLING: THE WALK FROM THE CAR TO THE DOOR (2026-12-14).
+     *
+     * docs/investigations/map-lag-ymca-2026-12-14.md. Vida parked at the YMCA;
+     * her last point was the parked car at 22:14:21. At 22:16:08 her phone
+     * held a fix ~45 m on, walking in — 107 s later, so the time half of the
+     * rest gate was met, but 45 m is under rest's 60 m and it was dropped. The
+     * Map showed her pulling in for the next five minutes.
+     *
+     * For `settlingWindow` after the phone last reported a travelling speed,
+     * a fix at rest is judged on the TRAVELLING gate (>= 10 s and >= 25 m)
+     * instead. "Since it last travelled" rather than "since an arrival edge"
+     * because her arrival was refused (`ignored_moving`, still at 5 m/s), and
+     * because a car park that is not one of casa's places has no edge at all.
+     *
+     * The cost is bounded twice: it ends 10 minutes after the drive, so a
+     * parked phone is back on the rest gate long before night; and the
+     * distance must also beat the two fixes' combined accuracy, so a parked
+     * phone's jitter (8 m fix, then 18 m fix) cannot pass as a walk.
+     */
+    /// Is the phone within `settlingWindow` of the last time it travelled?
+    /// `sinceTravelled` is the fix's own time minus the last travelling fix's
+    /// time; nil (never seen travelling, e.g. after a relaunch) and negative
+    /// (a fix older than that) are both "no" — the conservative rest gate.
+    func settling(sinceTravelled: TimeInterval?) -> Bool {
+        guard let s = sinceTravelled, s >= 0 else { return false }
+        return s <= settlingWindow
+    }
+
     /// Whether a fix that is NOT an edge is worth keeping.
     ///
     /// Edges — arrival, departure, a significant change — never reach this:
     /// they are `forced` at the call site and are the points the timeline is
     /// derived from.
-    func keep(elapsed: TimeInterval, moved: CLLocationDistance, speed: CLLocationSpeed?) -> Bool {
+    ///
+    /// `settling` and `uncertainty` (the two fixes' accuracies added) only
+    /// change the answer for a phone at rest; see SETTLING above.
+    func keep(elapsed: TimeInterval, moved: CLLocationDistance, speed: CLLocationSpeed?,
+              settling: Bool = false, uncertainty: CLLocationDistance = 0) -> Bool {
         if elapsed >= heartbeat { return true }
         if travelling(speed: speed, elapsed: elapsed, moved: moved) {
             return elapsed >= movingMinInterval && moved >= movingMinMetres
         }
-        return elapsed >= restMinInterval && moved >= restMinMetres
+        if elapsed >= restMinInterval && moved >= restMinMetres { return true }
+        guard settling else { return false }
+        return elapsed >= movingMinInterval && moved >= movingMinMetres && moved > uncertainty
     }
 }
 

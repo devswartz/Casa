@@ -148,6 +148,54 @@ final class CollectorCadenceTests: XCTestCase {
         XCTAssertFalse(now.keep(elapsed: -600, moved: 500, speed: 25))
     }
 
+    // MARK: - settling: the walk from the car to the door (2026-12-14)
+
+    /*
+     * MEASURED. docs/investigations/map-lag-ymca-2026-12-14.md: Vida's last
+     * point was the parked car at 22:14:21 (±8.6 m); at 22:16:08 her phone
+     * held a fix ~45 m on (±18.2 m), walking in, with no speed. 107 s and
+     * 45 m: rest's 60 m refused it, and the Map showed the car for five
+     * minutes. Her last travelling fix was 22:13:38 (3.5 m/s), 150 s before.
+     */
+    func testTheWalkFromTheCarIsKeptWhileSettling() {
+        let settling = now.settling(sinceTravelled: 150)
+        XCTAssertTrue(settling)
+        XCTAssertFalse(now.keep(elapsed: 107, moved: 45, speed: nil),
+                       "outside the settling window the rest gate still applies — this is the drop")
+        XCTAssertTrue(now.keep(elapsed: 107, moved: 45, speed: nil,
+                               settling: settling, uncertainty: 8.6 + 18.2))
+        // Devon's, same afternoon: 112 s and 53 m after his parked point.
+        XCTAssertTrue(now.keep(elapsed: 112, moved: 53, speed: nil,
+                               settling: true, uncertainty: 4.5 + 10.0))
+    }
+
+    func testSettlingStillNeedsTheTravellingGate() {
+        // Under 25 m, or under 10 s, is not a walk.
+        XCTAssertFalse(now.keep(elapsed: 120, moved: 24, speed: nil, settling: true, uncertainty: 0))
+        XCTAssertFalse(now.keep(elapsed: 9, moved: 40, speed: nil, settling: true, uncertainty: 0))
+        XCTAssertTrue(now.keep(elapsed: 10, moved: 25, speed: nil, settling: true, uncertainty: 0))
+    }
+
+    func testSettlingJitterInsideTheCombinedAccuracyIsNotAWalk() {
+        // A parked phone: an 8 m fix then a 30 m fix, 35 m apart. Jitter.
+        XCTAssertFalse(now.keep(elapsed: 60, moved: 35, speed: 0, settling: true, uncertainty: 8 + 30))
+        XCTAssertTrue(now.keep(elapsed: 60, moved: 39, speed: 0, settling: true, uncertainty: 8 + 30))
+    }
+
+    func testSettlingEndsTenMinutesAfterTheDrive() {
+        XCTAssertTrue(now.settling(sinceTravelled: 0))
+        XCTAssertTrue(now.settling(sinceTravelled: 600))
+        XCTAssertFalse(now.settling(sinceTravelled: 601))
+        XCTAssertFalse(now.settling(sinceTravelled: nil), "never seen travelling (a relaunch) is the rest gate")
+        XCTAssertFalse(now.settling(sinceTravelled: -1), "a fix older than the drive is not settling")
+        XCTAssertFalse(old.settling(sinceTravelled: 1), "the old tuning had no settling window")
+        // Past the window the rest rule is exactly the old one, both ways.
+        for (elapsed, moved) in [(107.0, 45.0), (59.0, 80.0), (61.0, 61.0), (300.0, 1.0)] {
+            XCTAssertEqual(now.keep(elapsed: elapsed, moved: moved, speed: 0, settling: false, uncertainty: 0),
+                           old.keep(elapsed: elapsed, moved: moved, speed: 0))
+        }
+    }
+
     // MARK: - when a significant change is worth opening the GPS for
 
     func testArmingTheSpineAtHomeDoesNotOpenAFortyFiveMinuteGpsSession() {

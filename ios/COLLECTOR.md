@@ -539,7 +539,7 @@ is written against:
 | `burst_reason` | short string, or null — e.g. `"left home"`, `"significant change"`, `"45 minute cap, still moving"`, `"restarted after a stall"` |
 | `spine` | bool — is significant-location-change armed |
 | `launches` | integer — `CollectorGuards.launchesInWindow()` |
-| `last_trigger` | `"burst"` \| `"slc"` \| `"place"`, or null |
+| `last_trigger` | `"burst"` \| `"slc"` \| `"place"` \| `"departure"` \| `"foreground"` \| `"wake"`, or null |
 | `network` | `"wifi"` \| `"cellular"` \| `"other"` \| `"none"`, or null |
 | `network_known` | bool — has `NWPathMonitor` produced a path yet |
 | `network_at_place` | bool, or null — is this wifi network one learned inside a saved place |
@@ -567,7 +567,7 @@ different halves. Per point:
 
 | key | type |
 |---|---|
-| `trigger` | `"burst"` \| `"slc"` \| `"place"` — the value `CollectorFix.trigger` already held |
+| `trigger` | `"burst"` \| `"slc"` \| `"place"` (and since 2026-12-14 `"foreground"` / `"wake"`, see §11) — the value `CollectorFix.trigger` already held |
 
 The envelope's `last_trigger` is the batch's last word, which is what you want
 when a batch is a backlog and the question is what the phone is doing *now*;
@@ -1781,3 +1781,37 @@ envelopes lack `heartbeat`.
 - Before the first unlock after a reboot the Keychain is locked. A check-in
   then sends nothing, and the collector waits for
   `protectedDataDidBecomeAvailable` to re-arm.
+
+## 11. The walk from the car: wake fixes become points (2026-12-14)
+
+Investigation: `docs/investigations/map-lag-ymca-2026-12-14.md` (fix 3).
+After parking at the YMCA, Vida's and Devon's phones each held a fix ~45–53 m
+on, walking in, about two minutes after their last point. Both reached casa
+only on `burst_refused already_running` events (a foreground wake), so the Map
+kept showing the parked car. Two causes, two changes, **phone side only**:
+
+1. **The wake fix is now a point.** `decide()` runs the wake fix through
+   `capture(…, forced: false)` (trigger `"foreground"` for a foreground,
+   `"wake"` otherwise) at every refusal: `already_running`, an at-rest
+   refusal, a foreground that starts nothing. Only a fix younger than
+   `policy.freshFix` (120 s); not after `stale_fix`. The point carries the
+   fix's **own** timestamp, so the server ingests it through its existing
+   path and 25 m / 60 s throttle. Events still carry only the decision time
+   and the server still never promotes an event's fix to a point (pinned in
+   `test/collector.test.mjs`, "a wake fix moves the map only as a timestamped
+   point, never from its event").
+2. **Settling.** For `settlingWindow` (600 s) after the phone last held a
+   fix with a valid travelling speed, a fix at rest is judged on the
+   travelling gate (≥ 10 s and ≥ 25 m) instead of rest's 60 s / 60 m, and
+   must also move further than the two fixes' accuracies added (so a parked
+   phone's jitter does not pass). Keyed on "last travelled", not on an
+   arrival edge: Vida's arrival was refused (`ignored_moving`), and a shop car
+   park has no edge at all. In memory only; a relaunch falls back to the rest
+   gate. `CollectorCadenceTests` "settling" section; runnable on Linux with
+   `ios/LinuxTests/cadence.sh`.
+
+Why not the alternative (a `fix_ts` on events, promoted by the server): it
+needs a new server ingest path that turns diagnostic rows into map points,
+and every build older than the field would have to be told apart from one
+that sent a wrong value. Sending a normal point uses the path every other fix
+already takes. **Ships only with an App Store release.**
