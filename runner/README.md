@@ -1293,6 +1293,28 @@ casa refuses a
 hello whose accounts are not all in its `CASA_CLAUDE_RUNNERS` entry, so
 **update casa's `.env` before adding an account to a runner.**
 
+### Adding an account
+
+Accounts so far: `personal`, `work`, and `stavro` (third, 2026-12-14).
+
+1. **Token**: on a machine with a browser run `bash /home/agent/claude-add-account.sh <name>`
+   (name `[a-z0-9-]+`). It runs `claude setup-token` in an isolated
+   `CLAUDE_CONFIG_DIR` (the existing login is untouched), asks you to paste the
+   printed token at a hidden prompt, writes
+   `CLAUDE_CODE_OAUTH_TOKEN=<token>` to `~/.claude-token-<name>.env` (mode 600)
+   and prints only `saved`.
+2. **Casa first**: add the name to the runner's entry in casa's
+   `CASA_CLAUDE_RUNNERS` (`.env` on CT117), else casa refuses the hello.
+3. **Runner**: add `{ "name": "<name>", "tokenFile": "<path>" }` to `accounts` in
+   that runner's `config.jsonc` (ct105: `~/.config/casa-runner/config.jsonc`).
+   The config is read at start-up, so the runner needs an update/restart to see
+   a new entry (the token file itself is re-read with no restart).
+4. **Per machine**: a PC with no token file for the account just reports "no
+   token on this PC" (unavailable there, not a fault). Windows runners (Home PC,
+   Work PC) need the token file on that machine plus the `accounts` entry in its
+   own `config.jsonc`. Work PC is offline and Home PC asleep: they pick it up
+   when they return and are updated.
+
 ## Auto-resume after a usage limit (feature `resume1`)
 
 Every session the runner hosts (phone session, manager, worker; no opt-in)
