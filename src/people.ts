@@ -3757,7 +3757,7 @@ export class People {
   /**
    * The live_fixes / heading_deg pair for one(). Empty whenever the row is
    * not a live position: paused, a silence, or stale by the same fuse `stale`
-   * uses. Only fixes inside LIVE_FIXES_MS of the newest are sent.
+   * uses. Only fixes inside LIVE_FIXES_MS of NOW are sent (a parked phone's old drive-in is not replayed).
    */
   private liveOf(
     clean: LiveFix[], last: PointRow | undefined, paused: boolean, unreported: boolean,
@@ -3766,8 +3766,7 @@ export class People {
     const none = { live_fixes: [], heading_deg: null };
     if (!last || paused || unreported || !clean.length) return none;
     if (Math.max(0, nowMs - contact) > (collar ? COLLAR_POSITION_OLD_MS : held ? HELD_MAX_MS : env.locationStaleSec * 1000)) return none;
-    const newest = clean[clean.length - 1]!.ts;
-    const live = clean.filter((f) => newest - f.ts <= LIVE_FIXES_MS);
+    const live = clean.filter((f) => nowMs - f.ts <= LIVE_FIXES_MS);
     return { live_fixes: live, heading_deg: liveHeading(live) };
   }
 

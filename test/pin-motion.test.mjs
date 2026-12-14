@@ -200,3 +200,19 @@ test('a parked loop woken by a new fix does not pay off seconds of correction in
   const p = tr.frame(now);
   assert.ok(distM(before, p) < 1, `jumped ${distM(before, p).toFixed(2)} m`);
 });
+
+test('first load with a newest fix older than LAG_MAX_MS sits on it: no replay of the arrival', () => {
+  const t0 = 1_000_000;
+  const list = [0, 10, 20, 30, 40].map((s) => at(t0 + s * 1000, s * 18));
+  const newest = list[list.length - 1];
+  const now = newest.ts + 150_000; // 2.5 min after the last fix (Vida at the YMCA)
+  const tr = new MotionTrack();
+  tr.push(list, { now });
+  assert.equal(tr.vt, newest.ts, 'display time starts at the newest fix');
+  assert.ok(Math.abs(north(tr.frame(now)) - north(newest)) < 1, 'pin is on the newest fix from the first frame');
+  assert.ok(Math.abs(north(tr.frame(now + 5_000)) - north(newest)) < 1, 'and stays there');
+  // Positive control: a fresh newest fix still starts playback behind it.
+  const live = new MotionTrack();
+  live.push(list, { now: newest.ts + 2_000 });
+  assert.ok(live.vt < newest.ts, 'a live drive still plays back behind the newest fix');
+});

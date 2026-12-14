@@ -36,26 +36,26 @@
  * Times are 12-hour, explicitly (`hour12: true`) — a 24-hour browser locale
  * does not get to make this the one page in the house that reads 17:04.
  */
-import { attachBase, attachLabels, warmAround, whenSettled } from './map-tiles.js?v=84';
-import { svg } from './icons.js?v=84';
-import { createMotion } from './pin-motion.js?v=84';
-import { createSelection, mapPeople, needsNudge, swipeOutcome } from './map-select.js?v=84';
+import { attachBase, attachLabels, warmAround, whenSettled } from './map-tiles.js?v=85';
+import { svg } from './icons.js?v=85';
+import { createMotion } from './pin-motion.js?v=85';
+import { createSelection, mapPeople, needsNudge, swipeOutcome } from './map-select.js?v=85';
 /* Places are their own vocabulary — a kind key, not a glyph name. See
    places.js for why the two are kept apart, and why Gym draws `exercise`
    rather than a dumbbell that collapses to a slash at picker size. This
    module must never map a kind to a glyph itself. */
-import { PLACE_KINDS, placeGlyph } from './places.js?v=84';
-import { badgeGlyph, burst, cheersDue, funCardHtml, loadSeen, moodBadgeHtml, moodOf, saveSeen, statusBubbleHtml, statusChipHtml, toastText } from './fun-view.js?v=84';
-import { esc, statsHtml } from './parts.js?v=84';
-import { offlineLine, isOffline } from './connection.js?v=84';
-import { createMessages } from './map-messages.js?v=84';
-import { createFind, collarSince } from './pet-find.js?v=84';
-import { createLiveShare } from './on-my-way.js?v=84';
-import { fmtShortDistance, fmtSpeed } from './units.js?v=84';
+import { PLACE_KINDS, placeGlyph } from './places.js?v=85';
+import { badgeGlyph, burst, cheersDue, funCardHtml, loadSeen, moodBadgeHtml, moodOf, saveSeen, statusBubbleHtml, statusChipHtml, toastText } from './fun-view.js?v=85';
+import { esc, statsHtml } from './parts.js?v=85';
+import { offlineLine, isOffline } from './connection.js?v=85';
+import { createMessages } from './map-messages.js?v=85';
+import { createFind, collarSince } from './pet-find.js?v=85';
+import { createLiveShare } from './on-my-way.js?v=85';
+import { fmtShortDistance, fmtSpeed } from './units.js?v=85';
 /* The line itself: loose readings dropped, split at silences, thinned and
    curved. Pure arithmetic, kept in its own module so it is testable alone. */
-import { GAP_MS, goodFixes, routeLine } from './route-line.js?v=84';
-import { fanOffsets, glyphHtml, glyphKind, lookSheetHtml, photoFailed, photoRowHtml, previewHtml, ringHue, shortAgo } from './map-look.js?v=84';
+import { GAP_MS, goodFixes, routeLine } from './route-line.js?v=85';
+import { fanOffsets, glyphHtml, glyphKind, lookSheetHtml, photoFailed, photoRowHtml, previewHtml, ringHue, shortAgo } from './map-look.js?v=85';
 
 /* One hue per person, so the dot on the map and the row in the dock are
    plainly the same object. Red and amber are left out on purpose: in this app
@@ -602,6 +602,14 @@ export function stillThere(p, now = Date.now()) {
   const c = num(p.confirmed_ms);
   if (c == null || (num(p.last_ms) != null && c <= Number(p.last_ms))) return '';
   return `Still there at ${whenWord(c, now)}`;
+}
+
+/** "spot from 4:14 PM" for a held person whose last fix is over 2 min old, else ''. */
+export const SPOT_OLD_MS = 120_000;
+export function spotAge(p, now = Date.now()) {
+  if (!p || isPet(p) || !isHeld(p) || !isRecent(p)) return '';
+  const l = num(p.last_ms);
+  return l == null || now - Number(l) <= SPOT_OLD_MS ? '' : `spot from ${whenWord(Number(l), now)}`;
 }
 
 export const restSince = (p) => (p.held && p.held_by === 'departure' && !p.paused ? num(p.rest_since_ms) : null);
@@ -1250,11 +1258,11 @@ export function heroFacts(p, people, now = Date.now()) {
   if (p.place_name) {
     const since = num(p.since_ms);
     const word = since == null ? '' : ` since ${whenWord(since, now)}`;
-    return { head: `At ${p.place_name}${word}`, sub: stillThere(p, now) };
+    return { head: `At ${p.place_name}${word}`, sub: [spotAge(p, now), stillThere(p, now)].filter(Boolean).join(' · ') };
   }
   /* Held at an unsaved stop: the phone armed its departure geofence and is
      quiet on purpose. Say so, and say when it last reported (the age chip). */
-  if (rest != null) return { head: `Here since ${whenWord(rest, now)}`, sub: [where, you, stillThere(p, now)].filter(Boolean).join(' · ') };
+  if (rest != null) return { head: `Here since ${whenWord(rest, now)}`, sub: [where, you, spotAge(p, now), stillThere(p, now)].filter(Boolean).join(' · ') };
   return you ? { head: you, sub: where } : { head: where || 'Somewhere', sub: '' };
 }
 
@@ -1299,7 +1307,7 @@ export function miniRow(p, hue, initials, now, st) {
   else if (isPet(p) && !recent && !p.paused && num(p.last_ms) != null) sub = `last seen ${collarSince(Number(p.last_ms), now)}`;
   else if (offlineLine(p)) sub = offlineLine(p);
   else if (staleLine(p, now)) sub = staleLine(p, now);
-  else if (stillThere(p, now)) sub = stillThere(p, now).replace(/^S/, 's');
+  else if (spotAge(p, now) || stillThere(p, now)) sub = [spotAge(p, now), stillThere(p, now)].filter(Boolean).join(' · ').replace(/(^|· )S(?=till)/g, '$1s').replace(/^S/, 's');
   const name = p.is_me ? 'You' : firstName(p);
   /* Your own phone can still be asked (and fail) from here. */
   let act = '';
@@ -1915,9 +1923,9 @@ function loadLeaflet() {
   leafletLoading = new Promise((resolve, reject) => {
     const css = document.createElement('link');
     css.rel = 'stylesheet';
-    css.href = '/assets/vendor/leaflet.css?v=84';
+    css.href = '/assets/vendor/leaflet.css?v=85';
     const js = document.createElement('script');
-    js.src = '/assets/vendor/leaflet.js?v=84';
+    js.src = '/assets/vendor/leaflet.js?v=85';
     let pending = 2;
     const done = () => { if (--pending === 0) (window.L ? resolve(window.L) : reject(new Error('leaflet defined no L'))); };
     css.onload = done;

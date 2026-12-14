@@ -231,7 +231,7 @@ test('Vida at Wolffs, last fix 14 h old, phone answering: at Wolffs, not stale, 
     assert.equal(M.staleLine(row), '');
     const f = M.heroFacts(row, [row]);
     assert.match(f.head, /^At Wolffs since /);
-    assert.match(f.sub, /^Still there at \d{1,2}:\d{2}\s?[AP]M$/);
+    assert.match(f.sub, /^spot from [^·]+ · Still there at \d{1,2}:\d{2}\s?[AP]M$/);
     assert.equal(M.ageOf(row, Date.now()), '', 'no "14h ago" beside a held person');
     // Devon's own row reads the same way ("still there").
     const me = { ...row, is_me: true };
@@ -275,4 +275,13 @@ test('the keep-up runs off the real store: held → asked after 20 min of nothin
     await s.ph.tick();
     assert.equal(s.pushes.length, 1, 'not again inside the cadence');
   } finally { s.done(); }
+});
+
+test('spotAge: a held person whose fix is over 2 min old says when the spot is from; a fresh one does not', () => {
+  const now = Date.now();
+  const held = (ago) => ({ key: 'vida', held: true, place_name: 'YMCA', last_ms: now - ago, stale: false, connection: { offline: false } });
+  assert.match(M.spotAge(held(3 * MIN), now), /^spot from \d{1,2}:\d{2}\s?[AP]M$/);
+  assert.equal(M.spotAge(held(90_000), now), '');
+  assert.equal(M.spotAge({ ...held(3 * MIN), held: false }, now), '', 'only for a held person');
+  assert.match(M.heroFacts({ ...held(3 * MIN), is_me: false }, []).sub, /^spot from /);
 });

@@ -308,7 +308,11 @@ export class MotionTrack {
          is in steady state at once instead of coasting ahead on a guess
          (and being pulled back at the first corner). */
       const span = this.newest.ts - this.fixes[0].ts;
-      const moving = this.fixes.length > 1 && !this.newest.still && !reduced;
+      /* A newest fix older than the lag ceiling is history, not a live drive:
+         sit on it rather than replaying the arrival. */
+      const old = now + skew - this.newest.ts > o.LAG_MAX_MS;
+      if (old) this.fixes[this.fixes.length - 1] = { ...this.newest, still: true }; // and do not coast on it
+      const moving = this.fixes.length > 1 && !this.newest.still && !reduced && !old;
       if (moving) this.period = clamp(span / (this.fixes.length - 1), o.LAG_MIN_MS, o.LAG_MAX_MS);
       this.age = Math.max(o.START_AGE_MS, clamp(now + skew - this.newest.ts, 0, o.LAG_MAX_MS));
       this.vt = moving ? Math.max(this.fixes[0].ts, this.newest.ts - this.lag()) : this.newest.ts;

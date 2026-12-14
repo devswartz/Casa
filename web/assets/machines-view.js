@@ -5,9 +5,9 @@
  * casa's build with an Update button (runner/src/update.mjs), and a fault only
  * when there is one. Pure functions from the overview to HTML.
  */
-import { esc } from './parts.js?v=84';
-import { paceWords } from './usage-view.js?v=84';
-import { accountLabel, ago, asleep, lastError, machineName, multiAccount, runnerState, wakeButtonHtml, wakeNote, wakeResultHtml, workerAccountHtml } from './claude-view.js?v=84';
+import { esc } from './parts.js?v=85';
+import { paceWords } from './usage-view.js?v=85';
+import { accountLabel, ago, asleep, lastError, machineName, multiAccount, runnerState, wakeButtonHtml, wakeNote, wakeResultHtml, workerAccountHtml } from './claude-view.js?v=85';
 
 const STATE = { on: 'Online', off: 'Offline', bad: 'Needs a look', asleep: 'Asleep' };
 const MAX_PROJECTS = 8;

@@ -86,10 +86,10 @@ test('/people rows carry relay-free live fixes and a heading while moving', () =
     assert.equal(row.heading_deg, 0);
     assert.equal(row.speed_mps, 18, 'the relay no longer hides the reported speed');
     assert.equal(row.speed_src, 'reported');
-    // Window: a fix more than LIVE_FIXES_MS older than the newest is not sent.
-    people.ingest({ person: 'person_one', ts_ms: t + 11_000 + LIVE_FIXES_MS + 5_000, ...north(2000), accuracy: 3, speed: 18, course: 0, source: 'casa:ios' });
+    // Window: a fix more than LIVE_FIXES_MS older than NOW is not sent.
+    people.ingest({ person: 'person_one', ts_ms: t + 11_000 + LIVE_FIXES_MS - 40_000, ...north(2000), accuracy: 3, speed: 18, course: 0, source: 'casa:ios' });
     const later = people.one('person_one');
-    assert.ok(later.live_fixes.every((f) => later.live_fixes.at(-1).ts - f.ts <= LIVE_FIXES_MS));
+    assert.ok(later.live_fixes.length >= 1 && later.live_fixes.every((f) => Date.now() - f.ts <= LIVE_FIXES_MS));
   } finally { done(); }
 });
 
@@ -116,5 +116,19 @@ test('stale: an old fix sends no live fixes', () => {
     const row = people.one('person_one');
     assert.equal(row.stale, true);
     assert.deepEqual(row.live_fixes, []);
+  } finally { done(); }
+});
+
+test('live_fixes are windowed on now, not on the newest fix: a parked phone replays nothing', () => {
+  const { people, done } = store();
+  try {
+    const t = Date.now() - 150_000;
+    people.ingest({ person: 'person_one', ts_ms: t - 20_000, ...north(0), accuracy: 3, speed: 18, course: 0, source: 'casa:ios' });
+    people.ingest({ person: 'person_one', ts_ms: t, ...north(200), accuracy: 3, speed: 18, course: 0, source: 'casa:ios' });
+    const row = people.one('person_one');
+    assert.deepEqual(row.live_fixes, [], 'newest fix is 150 s old: nothing inside the last 120 s');
+    const t2 = Date.now() - 10_000;
+    people.ingest({ person: 'person_one', ts_ms: t2, ...north(400), accuracy: 3, speed: 18, course: 0, source: 'casa:ios' });
+    assert.ok(people.one('person_one').live_fixes.length >= 1, 'positive control: a fresh fix is sent');
   } finally { done(); }
 });
