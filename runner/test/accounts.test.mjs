@@ -406,7 +406,7 @@ test('runner: no default — the manager and a worker each run on work while its
   // casa hears each account's usage under its own name.
   await until(() => h.link.sent.some((f) => f.type === 'usage' && f.account === 'work'), 4000, 'work usage frame');
   assert.ok(h.link.sent.some((f) => f.type === 'accounts' && f.accounts.length === 2));
-  const lw = await h.call(MGR, 'list_workers');
+  const lw = await h.call(MGR, 'list_workers', { detail: true });
   assert.equal(lw.data.workers[0].account, 'work');
   assert.deepEqual(lw.data.accounts.accounts.map((a) => a.name), ['personal', 'work']);
   // The hello carries the summary and never a token.

@@ -112,7 +112,7 @@ test('a manager handoff re-parents its workers: declared paths, questions and re
   assert.match(h.optsOf(NEW).systemPrompt.append, /MANAGER for project "proj"/);
 
   // The new manager sees and drives the same team; the busy worker's paths still hint.
-  const list = await h.call(NEW, 'list_workers');
+  const list = await h.call(NEW, 'list_workers', { detail: true });
   assert.deepEqual(list.data.workers.map((x) => x.id).sort(), [busy.data.id, done.data.id].sort());
   const clash = await h.call(NEW, 'start_worker', { task: 'x', scope: { paths: ['r/inner'] } });
   assert.match(clash.data.warnings[0], new RegExp(`r/inner overlaps r of ${busy.data.id}`));

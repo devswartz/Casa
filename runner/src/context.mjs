@@ -22,6 +22,13 @@
  *   CASA_COMPACT_PHONE_AT      plain phone sessions         default 0
  *   CASA_MANAGER_NUDGE_AT      a manager is told at         default 150000 (0 = never)
  *   CASA_MANAGER_NUDGE_EVERY   and again per this growth    default 50000
+ *   CASA_MANAGER_IDLE_COMPACT_AT   a manager idle with this    default 80000 (0 = never)
+ *                                  much context is compacted
+ *   CASA_MANAGER_IDLE_COMPACT_MIN  after this many idle min    default 50 (under the 1 h cache life)
+ *   CASA_MANAGER_ROTATE_HOURS      a manager this old is told  default 48 (0 = never)
+ *                                  to rotate_self at its next phase end
+ *   CASA_MANAGER_ROTATE_COMPACTIONS  or after this many         default 3 (0 = never)
+ *                                  compactions
  * A CLAUDE_CODE_AUTO_COMPACT_WINDOW in config "extraEnv" wins over all of it.
  */
 
@@ -37,7 +44,14 @@ export const CONTEXT_DEFAULTS = Object.freeze({
   phoneAt: 0,
   nudgeAt: 150_000,
   nudgeEvery: 50_000,
+  idleCompactAt: 80_000,
+  idleCompactMin: 50,
+  rotateHours: 48,
+  rotateCompactions: 3,
 });
+
+/** Settings that are not Claude Code compaction points (no MIN_AT clamp). */
+const PLAIN = new Set(['nudgeAt', 'idleCompactAt', 'idleCompactMin', 'rotateHours', 'rotateCompactions']);
 
 const ENV = Object.freeze({
   workerAt: 'CASA_COMPACT_WORKER_AT',
@@ -45,6 +59,10 @@ const ENV = Object.freeze({
   phoneAt: 'CASA_COMPACT_PHONE_AT',
   nudgeAt: 'CASA_MANAGER_NUDGE_AT',
   nudgeEvery: 'CASA_MANAGER_NUDGE_EVERY',
+  idleCompactAt: 'CASA_MANAGER_IDLE_COMPACT_AT',
+  idleCompactMin: 'CASA_MANAGER_IDLE_COMPACT_MIN',
+  rotateHours: 'CASA_MANAGER_ROTATE_HOURS',
+  rotateCompactions: 'CASA_MANAGER_ROTATE_COMPACTIONS',
 });
 
 /** "150000", "150k", "150K", 150000 -> 150000; anything else -> NaN. */
@@ -58,7 +76,8 @@ export function parseTokens(v) {
 
 /**
  * The runner's context settings: env > config.compact > defaults.
- * @returns {{workerAt:number, managerAt:number, phoneAt:number, nudgeAt:number, nudgeEvery:number}}
+ * @returns {{workerAt:number, managerAt:number, phoneAt:number, nudgeAt:number, nudgeEvery:number,
+ *   idleCompactAt:number, idleCompactMin:number, rotateHours:number, rotateCompactions:number}}
  */
 export function contextConfig(env = {}, config = {}, warn = () => {}) {
   const c = config?.compact && typeof config.compact === 'object' ? config.compact : {};
@@ -71,7 +90,7 @@ export function contextConfig(env = {}, config = {}, warn = () => {}) {
       if (!Number.isFinite(n) || n < 0) { warn(`${from}=${raw} is not a token count; ignored`); continue; }
       val = n;
     }
-    if (key.endsWith('At') && key !== 'nudgeAt' && val > 0 && val < MIN_AT) {
+    if (key.endsWith('At') && !PLAIN.has(key) && val > 0 && val < MIN_AT) {
       warn(`${key} ${val} is under Claude Code's lowest compaction point; using ${MIN_AT}`);
       val = MIN_AT;
     }
@@ -119,3 +138,32 @@ export function nudgeDecision(ctx, last, cfg) {
 export const NUDGE_MARK = 'Your context is ';
 export const nudgeText = (ctx, cfg) =>
   `${NUDGE_MARK}${kTok(ctx)} tokens (over ${kTok(cfg.nudgeAt)}): compact_self now, or rotate_self (Hand off) at the next phase end. Every turn re-reads all of it.`;
+
+/**
+ * Idle compaction (docs/ops/token-economy.md "Manager idle"): a manager whose
+ * turn ended with at least `idleCompactAt` tokens of context is kept open past
+ * the ordinary idle close and, still idle after `idleCompactMin` minutes (the
+ * prompt cache lives 1 h), is sent /compact, so the next message after a long
+ * gap rewrites a summary instead of the whole conversation. Returns the delay
+ * in ms, or null (leave the session to the ordinary idle close).
+ */
+export function idleCompactMs(ctx, cfg) {
+  if (!cfg.idleCompactAt || !cfg.idleCompactMin || !Number.isFinite(ctx) || ctx < cfg.idleCompactAt) return null;
+  return cfg.idleCompactMin * 60_000;
+}
+
+export const ROTATE_MARK = 'This manager session ';
+/**
+ * Should a manager be told to rotate (age or compactions over the cap)? `last`
+ * is when it was last told (null = never); once, then again every 24 h.
+ * Returns the reason text, or null.
+ */
+export function rotateDue({ started, compactions, now, last }, cfg) {
+  if (last != null && now - last < 24 * 3_600_000) return null;
+  const h = Number.isFinite(started) ? (now - started) / 3_600_000 : 0;
+  const old = cfg.rotateHours > 0 && h >= cfg.rotateHours;
+  const many = cfg.rotateCompactions > 0 && (compactions ?? 0) >= cfg.rotateCompactions;
+  if (!old && !many) return null;
+  const why = [old ? `is ${Math.floor(h)} h old` : null, many ? `has compacted ${compactions} times` : null].filter(Boolean).join(' and ');
+  return `${ROTATE_MARK}${why}: rotate_self (Hand off) at your next phase end, so a fresh session carries on with a small context. Not now if you are mid-task.`;
+}

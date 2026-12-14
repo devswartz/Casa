@@ -15,7 +15,7 @@ import { join } from 'node:path';
 import { Runner, fromDevon, gitEnv } from '../src/runner.mjs';
 import { parseConfig } from '../src/config.mjs';
 import {
-  MANAGER_BUILTINS, Team, UPDATE_GAP_MS, WAKE_DEBOUNCE_MS, WORKER_DISALLOWED, managerPrompt, normScope, overlaps, unitsOf, within, workerPrompt,
+  MANAGER_BUILTINS, Team, UPDATE_GAP_MS, accountLines, capList, capText, collapseHints, WAKE_DEBOUNCE_MS, WORKER_DISALLOWED, managerPrompt, normScope, overlaps, unitsOf, within, workerPrompt,
 } from '../src/team.mjs';
 import { isForbidden } from '../src/safety.mjs';
 import { GIT_ENV, git, makeRepo } from './git-repo.mjs';
@@ -130,6 +130,13 @@ async function* teamScript(msg, options) {
   if (text === 'limit') { yield* limitTurn(LIMIT_RESET); return; }
   if (/^\[auto-resume\]/.test(text)) {
     await toolIn(options, 'report')({ status: 'done', summary: 'carried on after the reset' });
+    yield { type: 'result', subtype: 'success', num_turns: 1 };
+    return;
+  }
+  if (text === 'longreport') {
+    const summary = Array.from({ length: 60 }, (_, i) => `Step ${i + 1} changed the parser so that case ${i} is handled.`).join(' ');
+    await toolIn(options, 'report')({ status: 'done', summary, files_changed: Array.from({ length: 45 }, (_, i) => `src/f${i}.mjs`),
+      tests: 'npm test\n312 tests\n312 pass\n0 fail\n' + 'x'.repeat(400), notes: 'n'.repeat(900) });
     yield { type: 'result', subtype: 'success', num_turns: 1 };
     return;
   }
@@ -295,12 +302,12 @@ test('two workers on separate files edit and commit in their own worktrees; the 
   // (The test's manager is idle between tool calls, so an early report may
   // already have woken it; name both workers.)
   await h.settle([w1.data.sid, w2.data.sid]);
-  const wait = await h.call(MGR, 'wait_for_workers', { ids: [w1.data.id, w2.data.id], mode: 'all', timeout_sec: 5 });
+  const wait = await h.call(MGR, 'wait_for_workers', { ids: [w1.data.id, w2.data.id], mode: 'all', timeout_sec: 5, detail: true });
   assert.equal(wait.data.result, 'snapshot');
   assert.equal(wait.data.running, 0);
   assert.deepEqual(wait.data.workers.map((w) => w.state).sort(), ['done', 'done']);
 
-  const g1 = await h.call(MGR, 'get_result', { id: w1.data.id });
+  const g1 = await h.call(MGR, 'get_result', { id: w1.data.id, detail: true });
   assert.equal(g1.data.report.status, 'done');
   assert.deepEqual(g1.data.files, ['a.txt']);
   assert.equal(g1.data.commits.length, 1);
@@ -384,7 +391,7 @@ test('caps: a project\'s own teamLimits override the runner\'s for its teams onl
   assert.equal((await h.call(MGR, 'start_worker', { task: 'hang', scope: { paths: ['one'] } })).error, null);
   assert.equal((await h.call(MGR, 'start_worker', { task: 'hang', scope: { paths: ['two'] } })).error, null);
   assert.match((await h.call(MGR, 'start_worker', { task: 'hang', scope: { paths: ['three'] } })).error, /concurrency cap: 2 workers are already active .*\(cap 2\)/);
-  assert.equal((await h.call(MGR, 'list_workers')).data.caps.max_active, 2);
+  assert.equal((await h.call(MGR, 'list_workers', { detail: true })).data.caps.max_active, 2);
   for (const s of h.r.sessions.values()) s.close();
 });
 
@@ -426,7 +433,7 @@ test('caps: concurrent workers per tree, and depth', async () => {
   assert.match((await h.call(sub.data.sid, 'start_worker', { task: 'x', scope: { paths: ['two/a'] } })).error, /concurrency cap/);
   h.team().L.maxWorkers = 6;
   // Its workers must stay inside its scope, and cannot be managers at depth 2.
-  assert.match((await h.call(sub.data.sid, 'start_worker', { task: 'x', scope: { paths: ['one'] } })).error, /outside this sub-manager's own scope/);
+  assert.match((await h.call(sub.data.sid, 'start_worker', { task: 'x', scope: { paths: ['one'] } })).error, /outside your own scope/);
   assert.match((await h.call(sub.data.sid, 'start_worker', { task: 'x', role: 'manager', scope: { paths: ['two/a'] } })).error, /depth cap: a manager at level 2/);
   const leaf = await h.call(sub.data.sid, 'start_worker', { task: 'hang', scope: { paths: ['two/a'] } });
   assert.equal(leaf.error, null, 'a sub-worker inside its manager\'s scope does not collide with that manager');
@@ -474,7 +481,7 @@ test('a worker\'s question reaches its MANAGER, never the phone; message_worker 
   const ans = await h.call(MGR, 'message_worker', { id: w.data.id, text: 'Blue' });
   assert.equal(ans.error, null);
   await h.settle([w.data.sid]);
-  const g = await h.call(MGR, 'get_result', { id: w.data.id });
+  const g = await h.call(MGR, 'get_result', { id: w.data.id, detail: true });
   assert.match(g.data.report.summary, /"Which colour\?":"Blue"/);
   assert.deepEqual(h.events(w.data.sid, 'wanswer').map((e) => [e.by, e.text]), [['manager', 'Blue']]);
   h.r.live(MGR)?.close();
@@ -485,12 +492,12 @@ test('ask_manager blocks the worker until its manager answers', async () => {
   await h.startManager();
   const w = await h.call(MGR, 'start_worker', { task: 'askm', scope: { paths: ['d'] } });
   await h.settle([w.data.sid]);
-  const wait = await h.call(MGR, 'wait_for_workers', { timeout_sec: 5 });
+  const wait = await h.call(MGR, 'wait_for_workers', { timeout_sec: 5, detail: true });
   assert.equal(wait.data.workers[0].state, 'asking');
   assert.match(wait.data.workers[0].question, /May I delete tmp/);
   await h.call(MGR, 'message_worker', { id: w.data.id, text: 'yes, only tmp/' });
   await h.settle([w.data.sid]);
-  assert.match((await h.call(MGR, 'get_result', { id: w.data.id })).data.report.summary, /Your manager answered: yes, only tmp\//);
+  assert.match((await h.call(MGR, 'get_result', { id: w.data.id, detail: true })).data.report.summary, /Your manager answered: yes, only tmp\//);
   h.r.live(MGR)?.close();
 });
 
@@ -855,7 +862,7 @@ test('rotate_self: a new manager starts from the handoff when the turn ends, and
   const o = h.optsOf(spawn.sid);
   assert.equal(o.sessionId, spawn.sid);
   assert.ok(o.allowedTools.includes('mcp__casa__merge_worker'));
-  const list = await h.call(spawn.sid, 'list_workers');
+  const list = await h.call(spawn.sid, 'list_workers', { detail: true });
   assert.deepEqual(list.data.workers.map((x) => x.id), [w.data.id]);
   for (const s of h.r.sessions.values()) s.close();
 });
@@ -865,7 +872,7 @@ test('list_workers reports context, cache, usage and the caps; compact_self queu
   await h.startManager();
   const w = await h.call(MGR, 'start_worker', { task: 'write a.txt x', scope: { paths: ['a.txt'] }, model: 'haiku', model_reason: 'cheap' });
   await h.settle();
-  const l = await h.call(MGR, 'list_workers');
+  const l = await h.call(MGR, 'list_workers', { detail: true });
   assert.equal(l.data.self.context_tokens, 1110);
   assert.deepEqual(l.data.caps, { max_active: 6, active: 0, max_depth: 2 });
   const x = l.data.workers[0];
@@ -1101,7 +1108,7 @@ test('HARD GATE (replay of 02:01, past the grace): the manager goes for start_wo
   assert.deepEqual(log.slice(-5), ['devon: start hang', 'start_worker:DENIED', 'start_worker:ran', 'wait_for_workers:ran', 'wait:snapshot:running=1']);
   // The refusal the model saw, word for word.
   assert.equal(log.denials.length, 1);
-  assert.match(log.denials[0], /^You haven't replied to Devon yet and he's been waiting \d+s\. His message \(the one you just read\): "devon: start hang"\. Write him a one-line reply now, then continue\.$/);
+  assert.match(log.denials[0], /^You haven't replied to Devon yet and he's been waiting \d+s\. His message \(the one you just read\): "devon: start hang"\. Write him a one-line reply now, then continue\. casa kept this start_worker call: after your reply, call start_worker \{"again":true\} instead of repeating it\.$/);
   assert.ok(h.events(MGR, 'note').some((e) => /Refused mcp__casa__start_worker: Devon has not had a reply yet/.test(e.text)), 'the refusal is visible on the stream');
   // His reply reached the stream BEFORE anything was started.
   const d = h.link.durable;
@@ -1110,6 +1117,7 @@ test('HARD GATE (replay of 02:01, past the grace): the manager goes for start_wo
   assert.ok(replyAt >= 0 && spawnAt > replyAt, 'his reply first, then the worker');
   assert.equal(d.filter((f) => f.type === 'spawn').length, spawns0 + 1, 'one worker, started after the reply');
   assert.equal(h.team().devonOwed.has(MGR), false);
+  assert.equal(h.team().heldStart.has(MGR), false, 'the kept call is dropped once a start succeeds');
   for (const s of h.r.sessions.values()) s.close();
 });
 
@@ -1742,7 +1750,7 @@ test('live limits: set from casa (project_limits), applied to the very next star
   assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), { proj: { maxWorkers: 3, budgetMinutes: 120 } });
   // No restart: the next start_worker sees the new cap.
   assert.equal((await h.call(MGR, 'start_worker', { task: 'hang', scope: { paths: ['two'] } })).error, null);
-  assert.equal((await h.call(MGR, 'list_workers')).data.caps.max_active, 3);
+  assert.equal((await h.call(MGR, 'list_workers', { detail: true })).data.caps.max_active, 3);
   // Refusals: nothing changes.
   for (const [args, re] of [
     [{ name: 'proj', limits: { maxWorkers: 0 } }, /maxWorkers must be between 1 and 50/],
@@ -2169,4 +2177,164 @@ test('MANAGER MODEL: a plain (non-manager) session still gets no model of its ow
   const res = await h.req('start', { sid: MGR, project: 'proj', mode: 'default', content: [{ type: 'text', text: 'go' }], title: 't' });
   assert.equal(res.ok, true, res.error);
   assert.equal(h.optsOf(MGR).model, undefined);
+});
+
+// ------------------------------------------- compact manager tools (token waste) ---
+
+test('capText cuts at a sentence or line end and says how much is left; capList counts the rest', () => {
+  assert.equal(capText('short.', 100), 'short.');
+  const t = 'One sentence here. Two sentence here. Three sentence here.';
+  assert.equal(capText(t, 45), 'One sentence here. Two sentence here. … (21 more chars: get_result detail:true)');
+  assert.match(capText('line one is long enough\nline two goes past', 30, 'x'), /^line one is long enough … \(\d+ more chars: x\)$/);
+  assert.match(capText('a'.repeat(50), 20), /^a{20} … \(30 more chars/);
+  assert.deepEqual(capList([1, 2, 3], 3), [1, 2, 3]);
+  assert.deepEqual(capList([1, 2, 3, 4, 5], 2), [1, 2, '… 3 more']);
+  assert.equal(capList(null, 2), null);
+});
+
+test('collapseHints: at most 3 kept as they are, more become one line with a count and 3 examples', () => {
+  const h = (i) => `worker w${i} "t${i}" also covers src: any conflict shows at merge`;
+  assert.deepEqual(collapseHints([h(1), h(2)]), [h(1), h(2)]);
+  const one = collapseHints([1, 2, 3, 4, 5, 6, 7].map(h));
+  assert.equal(one.length, 1);
+  assert.match(one[0], /^7 live workers overlap these paths/);
+  assert.equal((one[0].match(/worker w\d/g) ?? []).length, 3);
+});
+
+test('accountLines: one line per account (both windows, resets, faults) and the routing', () => {
+  const now = 1_800_000_000_000;
+  const lines = accountLines({ mode: 'auto', accounts: [
+    { name: 'personal', token_state: 'ok', usage: { windows: { five_hour: { utilization: 0.42, resetsAt: now / 1000 + 2 * 3600 }, seven_day: { utilization: 0.613, resetsAt: now / 1000 + 3 * 86400 } } } },
+    { name: 'work', token_state: 'missing', usage: null, fault: { code: 'usage_unreadable', detail: 'HTTP 500' } },
+  ] }, now);
+  assert.deepEqual(lines, [
+    'personal: 5h 42% (resets in 2 h), week 61% (resets in 3 d)',
+    'work: 5h ?, week ?, token missing, fault: HTTP 500',
+    'new workers: casa picks the account per worker',
+  ]);
+  assert.equal(accountLines({ mode: 'work', accounts: [] }).at(-1), 'new workers: pinned to work');
+  assert.equal(accountLines(null), null);
+});
+
+test('get_result is compact by default (capped summary, notes, files, one-line tests; no budget/usage/account); detail:true gives the full report', async () => {
+  const h = setup();
+  await h.startManager();
+  const w = await h.call(MGR, 'start_worker', { task: 'longreport', scope: { paths: ['r'] } });
+  assert.equal(w.error, null, w.error);
+  await h.settle();
+  const c = await h.call(MGR, 'get_result', { id: w.data.id });
+  assert.equal(c.error, null, c.error);
+  assert.equal(c.data.status, 'done');
+  assert.ok(c.data.summary.length < 1600, `summary ${c.data.summary.length}`);
+  assert.match(c.data.summary, /\.\s… \(\d+ more chars: get_result detail:true\)$/, 'cut at a sentence end, with the marker');
+  assert.match(c.data.notes, /more chars: get_result detail:true/);
+  assert.equal(c.data.files_changed.length, 26);
+  assert.equal(c.data.files_changed.at(-1), '… 20 more');
+  assert.ok(!c.data.tests.includes('\n') && c.data.tests.length < 260);
+  for (const k of ['budget', 'usage', 'account', 'account_reason', 'cache', 'report']) assert.equal(k in c.data, false, `${k} is not in the compact form`);
+  assert.ok('branch' in c.data && 'commits' in c.data && 'merged' in c.data);
+  const d = await h.call(MGR, 'get_result', { id: w.data.id, detail: true });
+  assert.equal(d.data.report.summary.length > 2000, true);
+  assert.equal(d.data.report.files_changed.length, 45);
+  assert.ok('budget' in d.data);
+  assert.ok(JSON.stringify(c.data).length < JSON.stringify(d.data).length * 0.6, "compact is much smaller");
+  for (const s of h.r.sessions.values()) s.close();
+});
+
+test('list_workers is compact by default: active or unread workers as one line each, a hidden count, self/caps lines; all:true and detail:true still work', async () => {
+  const h = setup({ limits: { maxWorkers: 8 } });
+  await h.startManager();
+  const done = await h.call(MGR, 'start_worker', { task: 'write a.txt A', scope: { paths: ['a.txt'] } });
+  await h.settle();
+  await h.call(MGR, 'get_result', { id: done.data.id }); // read: no unread news left
+  const live = await h.call(MGR, 'start_worker', { task: 'hang', title: 'the long one', scope: { paths: ['b'] } });
+  assert.equal(live.error, null, live.error);
+  const c = await h.call(MGR, 'list_workers');
+  assert.equal(c.error, null, c.error);
+  assert.equal(typeof c.data.self, 'string');
+  assert.match(c.data.self, /^context .*compaction/);
+  assert.match(c.data.caps, /^1 of 8 active/);
+  assert.equal(c.data.workers.length, 1);
+  assert.match(c.data.workers[0], new RegExp(`^${live.data.id.slice(0, 8)} working .*"the long one"`));
+  assert.match(c.data.hidden, /^1 finished\/stopped not shown \(all:true\); done, not merged: /);
+  assert.ok(JSON.stringify(c.data).length < 3000);
+  const all = await h.call(MGR, 'list_workers', { all: true });
+  assert.equal(all.data.workers.length, 2);
+  assert.equal(all.data.hidden, undefined);
+  const full = await h.call(MGR, 'list_workers', { detail: true });
+  assert.ok(Array.isArray(full.data.workers) && typeof full.data.workers[0] === 'object', 'detail: the old full objects');
+  assert.equal(typeof full.data.self, 'object');
+  const snap = await h.call(MGR, 'wait_for_workers', {});
+  assert.equal(typeof snap.data.workers[0], 'string', 'wait_for_workers: one line per worker');
+  const snapFull = await h.call(MGR, 'wait_for_workers', { detail: true });
+  assert.equal(typeof snapFull.data.workers[0], 'object');
+  for (const s of h.r.sessions.values()) s.close();
+});
+
+test('list_workers stays under 3 KB for a team of 8 active and 30 finished workers', async () => {
+  const h = setup({ limits: { maxWorkers: 8 } });
+  await h.startManager();
+  const team = h.team();
+  const me = team.get(MGR);
+  for (let i = 0; i < 38; i++) {
+    const sid = `bbbbbb${String(i).padStart(2, '0')}-2222-4222-8222-222222222222`;
+    team.nodes.set(sid, { ...me, sid, parent: MGR, role: 'worker', depth: 1, title: `Task number ${i} with a fairly long descriptive title`, state: i < 8 ? 'working' : 'done',
+      model: 'sonnet', ctx: 60_000 + i * 1000, lastText: `I am working through step ${i} of the plan and found ${'something interesting '.repeat(10)}`, lastTextAt: Date.now() - 60_000,
+      report: i < 8 ? null : { status: 'done', summary: 'x'.repeat(5000), files_changed: [], tests: 'ok', notes: null, at: Date.now() }, branch: `casa/b${i}`, merged: i % 2 === 0, usage: { units: 0 } });
+  }
+  const c = await h.call(MGR, 'list_workers');
+  const full = await h.call(MGR, 'list_workers', { detail: true });
+  const size = JSON.stringify(c.data, null, 1).length;
+  assert.equal(c.data.workers.length, 8);
+  assert.ok(size < 3000, `compact list_workers is ${size} chars`);
+  assert.ok(JSON.stringify(full.data, null, 1).length > 4 * size);
+  for (const s of h.r.sessions.values()) s.close();
+});
+
+const nodeOf = (h, id) => [...h.team().nodes.values()].find((x) => x.sid.startsWith(id));
+
+test('start_worker: a refused call is kept; {"again":true} retries it once the cause is fixed, with given fields replacing its own', async () => {
+  const h = setup({ limits: { maxWorkers: 1 } });
+  await h.startManager();
+  const first = await h.call(MGR, 'start_worker', { task: 'hang', scope: { paths: ['one'] } });
+  assert.equal(first.error, null);
+  const refused = await h.call(MGR, 'start_worker', { task: 'write two.txt T', title: 'second', scope: { paths: ['two.txt'] } });
+  assert.match(refused.error, /\(cap 1\)/);
+  assert.match(refused.error, new RegExp(`${first.data.id.slice(0, 8)}`), 'the cap message names the active workers');
+  assert.match(refused.error, /casa kept this call: .*start_worker \{"again":true\}/);
+  assert.equal((await h.call(MGR, 'stop_worker', { id: first.data.id })).error, null);
+  const again = await h.call(MGR, 'start_worker', { again: true, title: 'second, retried' });
+  assert.equal(again.error, null, again.error);
+  assert.equal(nodeOf(h, again.data.id).title, 'second, retried');
+  assert.equal(nodeOf(h, again.data.id).task ?? 'write two.txt T', 'write two.txt T');
+  assert.match((await h.call(MGR, 'start_worker', { again: true })).error, /nothing kept to start again/);
+  for (const s of h.r.sessions.values()) s.close();
+});
+
+test('start_worker scope: missing or empty paths mean the whole tree, absolute paths inside the project and globs are taken with a warning', async () => {
+  const h = setup({ limits: { maxWorkers: 8 } });
+  await h.startManager();
+  const none = await h.call(MGR, 'start_worker', { task: 'hang' });
+  assert.equal(none.error, null, none.error);
+  assert.deepEqual(nodeOf(h, none.data.id).scope, ['']);
+  assert.ok(none.data.warnings.some((w) => /no scope\.paths given: using \(whole tree\)/.test(w)));
+  const abs = await h.call(MGR, 'start_worker', { task: 'hang', scope: { paths: [join(h.repo, 'src/x'), 'docs/**', 'lib/*.mjs'] } });
+  assert.equal(abs.error, null, abs.error);
+  assert.deepEqual(nodeOf(h, abs.data.id).scope, ['src/x', 'docs', 'lib']);
+  assert.ok(abs.data.warnings.some((w) => /taken as src\/x/.test(w)));
+  assert.ok(abs.data.warnings.some((w) => /lib\/\*\.mjs is a glob: using its directory lib/.test(w)));
+  const out = await h.call(MGR, 'start_worker', { task: 'hang', scope: { paths: ['/etc/passwd'] } });
+  assert.match(out.error, /is not inside the project .*give paths relative to it/);
+  for (const s of h.r.sessions.values()) s.close();
+});
+
+test('normScope: the strict form (no notes) still refuses what start_worker now accepts', () => {
+  assert.throws(() => normScope([]), /at least one path/);
+  assert.throws(() => normScope(['/abs/x'], { root: '/abs' }), /not inside the project/);
+  assert.throws(() => normScope(['src/*.js']), /not glob patterns/);
+  const notes = [];
+  assert.deepEqual(normScope([], { notes, dflt: ['sub'] }), ['sub']);
+  assert.deepEqual(normScope('src', { notes }), ['src']);
+  assert.deepEqual(normScope(['C:\\work\\proj\\src'], { notes, root: 'C:/work/proj' }), ['src']);
+  assert.throws(() => normScope(['../x'], { notes }), /climbs out of the project/);
 });

@@ -13,7 +13,7 @@ import { Runner } from '../src/runner.mjs';
 import { parseConfig } from '../src/config.mjs';
 import { normalize } from '../src/normalize.mjs';
 import {
-  COMPACT_MARGIN, CONTEXT_DEFAULTS, MIN_AT, compactAtFor, compactEnv, contextConfig, kindOf, nudgeDecision, nudgeText, parseTokens,
+  COMPACT_MARGIN, CONTEXT_DEFAULTS, MIN_AT, ROTATE_MARK, compactAtFor, compactEnv, contextConfig, idleCompactMs, kindOf, nudgeDecision, nudgeText, parseTokens, rotateDue,
 } from '../src/context.mjs';
 import { makeRepo } from './git-repo.mjs';
 import { TOKEN, fakeSdk, fakeZ } from './fake-sdk.mjs';
@@ -97,7 +97,7 @@ function setup({ extra = {}, parentEnv = {} } = {}) {
 
 test('context settings: defaults, config "compact", env wins, "150k" accepted, nonsense warned and ignored, floor at Claude Code\'s minimum', () => {
   assert.deepEqual(contextConfig({}, {}), { ...CONTEXT_DEFAULTS });
-  assert.deepEqual(CONTEXT_DEFAULTS, { workerAt: 150_000, managerAt: 300_000, phoneAt: 0, nudgeAt: 150_000, nudgeEvery: 50_000 });
+  assert.deepEqual(CONTEXT_DEFAULTS, { workerAt: 150_000, managerAt: 300_000, phoneAt: 0, nudgeAt: 150_000, nudgeEvery: 50_000, idleCompactAt: 80_000, idleCompactMin: 50, rotateHours: 48, rotateCompactions: 3 });
   assert.equal(parseTokens('150k'), 150_000);
   assert.equal(parseTokens('1M'), 1_000_000);
   assert.equal(parseTokens(' 200000 '), 200_000);
@@ -174,7 +174,7 @@ test('runner: a worker compacts at 150K, a manager at 300K, a phone session at C
   await until(() => h.logs.some((l) => l.startsWith(`session ${w.data.sid.slice(0, 8)} auto-compacts at 150K`)), 4000, 'worker check logged');
   assert.ok(h.logs.some((l) => l.startsWith(`session ${MGR.slice(0, 8)} auto-compacts at 300K`)), h.logs.join('\n'));
   assert.ok(!h.logs.some((l) => l.includes(PHONE.slice(0, 8)) && /auto-compacts/.test(l)), 'nothing set, nothing checked');
-  assert.ok(h.logs.some((l) => /^context: workers compact at 150K, managers at 300K, phone sessions at Claude Code default; managers nudged from 150K, every 50K$/.test(l)));
+  assert.ok(h.logs.some((l) => /^context: workers compact at 150K, managers at 300K, phone sessions at Claude Code default; managers nudged from 150K, every 50K; idle managers compacted from 80K after 50 min; told to rotate after 48 h or 3 compactions$/.test(l)));
 });
 
 test('runner: config extraEnv CLAUDE_CODE_AUTO_COMPACT_WINDOW wins; env CASA_COMPACT_WORKER_AT=0 leaves workers on the default', async () => {
@@ -228,7 +228,7 @@ test('manager nudge: past 150K it rides the NEXT input (no turn of its own), onc
   assert.equal(t.notices.get(MGR), undefined, '170K is under 160K + 50K: not again');
 
   await h.say('ctx 215000');
-  const list = await h.call(MGR, 'list_workers');
+  const list = await h.call(MGR, 'list_workers', { detail: true });
   assert.match(list.data.notice, /Your context is 215K tokens/, 'a manager tool result carries it too');
   assert.equal(list.data.self.context_tokens, 215_000);
 
@@ -242,10 +242,87 @@ test('manager nudge: past 150K it rides the NEXT input (no turn of its own), onc
   assert.equal(note.e.text, 'Conversation compacted automatically: 160K -> 20K tokens');
   const turn = h.link.durable.filter((f) => f.type === 'ev' && f.sid === MGR && f.e.k === 'turn').at(-1);
   assert.deepEqual([turn.e.context, turn.e.compactions], [21_000, 1], 'each turn event carries the context size and compactions');
-  assert.equal((await h.call(MGR, 'list_workers')).data.self.compactions, 1);
+  assert.equal((await h.call(MGR, 'list_workers', { detail: true })).data.self.compactions, 1);
 
   // A manager handing off is not nudged.
   t.get(MGR).state = 'rotating';
   t.nudgeContext(Object.assign(t.get(MGR), { ctx: 400_000 }));
   assert.equal(t.notices.get(MGR), undefined);
+});
+
+// ------------------------------------------------- manager idle and age ---
+
+test('idle compaction: only at or over idleCompactAt, after idleCompactMin minutes; 0 turns it off; env and config set it unclamped', () => {
+  const cfg = { ...CONTEXT_DEFAULTS };
+  assert.equal(idleCompactMs(79_999, cfg), null);
+  assert.equal(idleCompactMs(80_000, cfg), 50 * 60_000);
+  assert.equal(idleCompactMs(NaN, cfg), null);
+  assert.equal(idleCompactMs(500_000, { ...cfg, idleCompactAt: 0 }), null);
+  assert.equal(idleCompactMs(500_000, { ...cfg, idleCompactMin: 0 }), null);
+  const c = contextConfig({ CASA_MANAGER_IDLE_COMPACT_AT: '40k', CASA_MANAGER_IDLE_COMPACT_MIN: '45' }, { compact: { rotateHours: 24, rotateCompactions: 0 } });
+  assert.deepEqual([c.idleCompactAt, c.idleCompactMin, c.rotateHours, c.rotateCompactions], [40_000, 45, 24, 0], 'not clamped to MIN_AT like the compaction points');
+});
+
+test('rotate nudge: past 48 h or 3 compactions, once per 24 h; either cap 0 is off', () => {
+  const H = 3_600_000;
+  const now = 1_800_000_000_000;
+  const cfg = { ...CONTEXT_DEFAULTS };
+  assert.equal(rotateDue({ started: now - 47 * H, compactions: 2, now, last: null }, cfg), null);
+  assert.match(rotateDue({ started: now - 49 * H, compactions: 0, now, last: null }, cfg), /^This manager session is 49 h old: rotate_self \(Hand off\) at your next phase end/);
+  assert.match(rotateDue({ started: now - H, compactions: 3, now, last: null }, cfg), /has compacted 3 times/);
+  assert.match(rotateDue({ started: now - 50 * H, compactions: 4, now, last: null }, cfg), /is 50 h old and has compacted 4 times/);
+  assert.equal(rotateDue({ started: now - 50 * H, compactions: 4, now, last: now - 23 * H }, cfg), null, 'told under 24 h ago');
+  assert.ok(rotateDue({ started: now - 50 * H, compactions: 4, now, last: now - 25 * H }, cfg));
+  assert.equal(rotateDue({ started: now - 500 * H, compactions: 9, now, last: null }, { ...cfg, rotateHours: 0, rotateCompactions: 0 }), null);
+});
+
+test('manager rotate nudge rides its next input once; never for a worker or sub-manager', async () => {
+  const h = setup();
+  await h.startManager();
+  const t = h.r.team;
+  const me = t.get(MGR);
+  me.started = Date.now() - 49 * 3_600_000;
+  t.nudgeContext(me);
+  assert.equal(t.notices.get(MGR)?.length, 1);
+  assert.ok(t.notices.get(MGR)[0].startsWith(ROTATE_MARK));
+  assert.ok(h.logs.some((l) => /told to rotate_self/.test(l)), h.logs.filter((l) => /rotate/.test(l)).join('\n'));
+  const sent = await h.say('next');
+  assert.match(sent, /This manager session is 49 h old: rotate_self/);
+  t.nudgeContext(me);
+  assert.equal(t.notices.get(MGR), undefined, 'not again within 24 h');
+  const sub = { ...me, sid: 'eeeeeeee-5555-4555-8555-555555555555', parent: MGR, rotateNudged: null };
+  t.nudgeContext(sub);
+  assert.equal(t.notices.get(sub.sid), undefined);
+});
+
+test('manager idle: over 80K at turn end, it is sent /compact once after the idle delay (same session), then idle-closes as usual; under it, it just closes', async () => {
+  const h = setup({ extra: { idleMinutes: 0.004 } });   // ~240 ms ordinary idle close
+  await h.startManager();
+  h.r.team.ctxCfg.idleCompactMin = 0.002;                // ~120 ms for the test
+  const s0 = h.r.live(MGR);
+  await h.say('ctx 120000');
+  const before = h.sdk.calls.prompts.length;
+  await until(() => h.sdk.calls.prompts.some((m, i) => i >= before && textOf(m) === '/compact'), 2000, 'the idle /compact');
+  assert.equal(h.r.live(MGR), s0, 'the same session: nothing closed or restarted');
+  assert.ok(h.logs.some((l) => /idle \d+ min with 120K of context: compacting before the prompt cache expires/.test(l)));
+  assert.ok(h.link.durable.some((f) => f.type === 'ev' && f.sid === MGR && f.e.k === 'note' && /compacting before the prompt cache expires/.test(f.e.text) && !f.e.compact));
+  await until(() => !h.r.live(MGR) || h.r.live(MGR).closed, 3000, 'the ordinary idle close afterwards');
+  assert.equal(h.sdk.calls.prompts.filter((m) => textOf(m) === '/compact').length, 1, 'once');
+
+  // A small context: no compaction, just the idle close.
+  await h.say('ctx 20000');
+  const n0 = h.sdk.calls.prompts.length;
+  await until(() => !h.r.live(MGR) || h.r.live(MGR).closed, 3000, 'idle close');
+  assert.equal(h.sdk.calls.prompts.slice(n0).some((m) => textOf(m) === '/compact'), false);
+});
+
+test('manager idle: a message before the delay cancels the idle compaction (never interrupts a turn)', async () => {
+  const h = setup({ extra: { idleMinutes: 5 } });
+  await h.startManager();
+  h.r.team.ctxCfg.idleCompactMin = 0.005;                // ~300 ms
+  await h.say('ctx 120000');
+  await h.say('ctx 30000');                              // within the delay; the new turn ends small
+  await new Promise((r) => setTimeout(r, 500));
+  assert.equal(h.sdk.calls.prompts.some((m) => textOf(m) === '/compact'), false);
+  h.r.live(MGR)?.close();
 });

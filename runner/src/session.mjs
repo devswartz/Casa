@@ -158,6 +158,7 @@ export class RunnerSession {
     };
     this.queue.push(msg);
     this.limited = null;
+    this.idleCompacted = false;   // real input: a later long idle may compact again (armIdle)
     clearTimeout(this.idleTimer);
     this.setStatus(this.asks.size ? 'waiting' : 'running');
     this.wake?.();
@@ -465,11 +466,31 @@ export class RunnerSession {
     } catch { /* optional */ }
   }
 
+  /**
+   * The idle close, or for a manager with a large context the idle COMPACT
+   * (src/context.mjs idleCompactMs): kept open past the ordinary idle close,
+   * then sent /compact while the prompt cache is still warm, so the next
+   * message after a long gap rewrites a summary, not the whole conversation.
+   * Only when nothing is in flight (no turn, question, queued input or
+   * background job), and once: the compaction's own turn end arms the
+   * ordinary close. Same session id, nothing lost.
+   */
   armIdle() {
     clearTimeout(this.idleTimer);
-    const ms = this.o.idleMs ?? 20 * 60_000;
+    let plan = null;
+    if (!this.idleCompacted) { try { plan = this.o.extras?.idleCompact?.() ?? null; } catch { plan = null; } }
+    const ms = plan ?? this.o.idleMs ?? 20 * 60_000;
     this.idleTimer = setTimeout(() => {
-      if (!this.asks.size && !this.queue.length && !this.bg.size) this.close('idle');
+      if (this.closed || this.asks.size || this.queue.length || this.bg.size) return;
+      if (plan != null && this.status === 'idle') {
+        this.log(`session ${String(this.sid).slice(0, 8)}: idle ${Math.round(ms / 60_000)} min with ${fmtK(this.ctx)} of context: compacting before the prompt cache expires`);
+        this.o.emit({ k: 'note', text: `Idle with ${fmtK(this.ctx)} of context: compacting before the prompt cache expires` });
+        this.o.emit({ k: 'user', text: '/compact', by: 'team', command: true });
+        this.push('/compact');
+        this.idleCompacted = true;
+        return;
+      }
+      this.close('idle');
     }, ms);
     this.idleTimer.unref?.();
   }

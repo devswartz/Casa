@@ -35,7 +35,7 @@ import { writeFile, rename, mkdir } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { samePath, WorktreeLocks } from './worktree.mjs';
 import { FINISHED } from './hygiene.mjs';
-import { CONTEXT_DEFAULTS, NUDGE_MARK, kTok, nudgeDecision, nudgeText } from './context.mjs';
+import { CONTEXT_DEFAULTS, NUDGE_MARK, ROTATE_MARK, idleCompactMs, kTok, nudgeDecision, nudgeText, rotateDue } from './context.mjs';
 import {
   SAVE_DESCRIPTION, saveShape, LIST_DESCRIPTION, GET_DESCRIPTION, DELETE_DESCRIPTION, SHARE_DESCRIPTION, REVOKE_DESCRIPTION,
   listShape, getShape, deleteShape, shareShape, revokeShape,
@@ -152,6 +152,8 @@ export const DEFAULT_MANAGER_MODEL = process.env.CASA_MANAGER_MODEL || 'opus';
 
 /** How long message_project waits for casa to confirm before saying it is still on its way. */
 export const XP_REPLY_MS = 20_000;
+/** How long a refused start_worker call stays kept for `again: true`. */
+export const HELD_START_MS = 30 * 60_000;
 
 /**
  * A worker the last runner process left mid-task is resumed once per restart
@@ -300,18 +302,44 @@ export const UPDATE_GAP_MS = 60_000;
 
 // ------------------------------------------------------------- scopes ---
 
-/** Repo-relative, forward-slash, no `..`, no absolute paths. '' = the whole tree. */
-export function normScope(paths) {
-  if (!Array.isArray(paths) || paths.length === 0) throw new Error('scope.paths must list at least one path (use "." for the whole tree)');
-  if (paths.length > 40) throw new Error('scope.paths: at most 40 paths');
+/**
+ * Repo-relative, forward-slash, no `..`, no absolute paths. '' = the whole tree.
+ * With `o.notes` (start_worker) it is lenient where the intent is plain, and
+ * says what it did in `o.notes`: no paths -> `o.dflt` (else the whole tree);
+ * an absolute path inside `o.root` -> made relative; a glob -> its directory.
+ * Without it (the strict form) those are errors.
+ */
+export function normScope(paths, o = {}) {
+  const lenient = Array.isArray(o.notes);
+  const say = (t) => { if (lenient) o.notes.push(t); };
+  if (paths == null || (Array.isArray(paths) && paths.length === 0) || (lenient && typeof paths === 'string' && !paths.trim())) {
+    if (!lenient) throw new Error('scope.paths must list at least one path (use "." for the whole tree)');
+    const d = o.dflt ?? [''];
+    say(`no scope.paths given: using ${showScope(d)}`);
+    return [...d];
+  }
+  if (lenient && typeof paths === 'string') paths = [paths];
+  if (!Array.isArray(paths)) throw new Error('scope.paths must be a list of repo-relative paths, e.g. {"paths":["src"]} ("." = everything)');
+  if (paths.length > 40) throw new Error('scope.paths: at most 40 paths (name parent directories instead, or "." for everything)');
+  const roots = [o.root].flat().filter(Boolean).map((r) => String(r).replace(/\\/g, '/').replace(/\/+$/, ''));
   const out = [];
   for (const raw of paths) {
     let p = String(raw ?? '').trim().replace(/\\/g, '/');
-    if (/^([a-z]:)?\//i.test(p)) throw new Error(`scope path ${p} must be relative to the project`);
+    if (/^([a-z]:)?\//i.test(p)) {
+      const root = roots.find((r) => p.toLowerCase() === r.toLowerCase() || p.toLowerCase().startsWith(`${r.toLowerCase()}/`));
+      if (!lenient || !root) throw new Error(`scope path ${p} is not inside the project${roots.length ? ` (${roots[0]})` : ''}: give paths relative to it, e.g. "src" ("." = everything); files outside the project need no scope`);
+      p = p.slice(root.length).replace(/^\/+/, '') || '.';
+      say(`scope path ${raw} taken as ${p}`);
+    }
     p = p.replace(/\/\*\*?$/, '').replace(/\/+$/, '').replace(/^(\.\/)+/, '');
     if (p === '.' || p === '*' || p === '**') p = '';
-    if (p.split('/').some((seg) => seg === '..')) throw new Error(`scope path ${raw} climbs out of the project`);
-    if (/[*?[\]]/.test(p)) throw new Error(`scope path ${raw}: name files or directories, not glob patterns`);
+    if (p.split('/').some((seg) => seg === '..')) throw new Error(`scope path ${raw} climbs out of the project: give paths inside it ("." = everything)`);
+    if (/[*?[\]]/.test(p)) {
+      if (!lenient) throw new Error(`scope path ${raw}: name files or directories, not glob patterns`);
+      const segs = p.split('/');
+      p = segs.slice(0, segs.findIndex((x) => /[*?[\]]/.test(x))).join('/');
+      say(`scope path ${raw} is a glob: using its directory ${p || '(whole tree)'}`);
+    }
     out.push(p.replace(/\/{2,}/g, '/'));
   }
   return [...new Set(out)];
@@ -334,6 +362,42 @@ export function unitsOf(u) {
 }
 
 const clipText = (s, n) => { const t = String(s ?? ''); return t.length > n ? `${t.slice(0, n)}…` : t; };
+/**
+ * `s` cut to about `n` characters at a line or sentence end, with a marker
+ * saying how much is left and how to get it (`how`). Short text is unchanged.
+ */
+export function capText(s, n, how = 'get_result detail:true') {
+  const t = String(s ?? '').trim();
+  if (t.length <= n) return t;
+  const head = t.slice(0, n);
+  let cut = head.lastIndexOf('\n');
+  for (const m of head.matchAll(/[.!?;](?=\s)/g)) if (m.index + 1 > cut) cut = m.index + 1;
+  if (cut < n * 0.6) cut = head.lastIndexOf(' ');
+  if (cut < n * 0.6) cut = n;
+  return `${t.slice(0, cut).trimEnd()} … (${t.length - cut} more chars: ${how})`;
+}
+/** A list cut to `n` items, the rest counted. */
+export const capList = (a, n) => (!Array.isArray(a) ? a ?? null : a.length <= n ? a : [...a.slice(0, n), `… ${a.length - n} more`]);
+/** start_worker's overlap hints: a count plus at most 3 examples instead of one line per past worker. */
+export function collapseHints(hints, max = 3) {
+  if (hints.length <= max) return hints;
+  return [`${hints.length} live workers overlap these paths (any conflict shows at merge), e.g.: ${hints.slice(0, max).map((h) => clipText(h.split(':')[0], 160)).join('; ')}`];
+}
+const pct = (u) => (Number.isFinite(u) ? `${Math.round(u * 100)}%` : '?');
+/** One line per account from AccountBook.summary(): usage of both windows, faults, token state. */
+export function accountLines(sum, now = Date.now()) {
+  if (!sum || !Array.isArray(sum.accounts)) return null;
+  const left = (s) => { if (!Number.isFinite(s)) return ''; const h = (s * 1000 - now) / 3_600_000; return h <= 0 ? '' : ` (resets in ${h < 48 ? `${Math.round(h)} h` : `${Math.round(h / 24)} d`})`; };
+  const lines = sum.accounts.map((a) => {
+    const w = a.usage?.windows ?? {};
+    const bits = [`5h ${pct(w.five_hour?.utilization)}${left(w.five_hour?.resetsAt)}`, `week ${pct(w.seven_day?.utilization)}${left(w.seven_day?.resetsAt)}`];
+    if (a.token_state && a.token_state !== 'ok') bits.push(`token ${a.token_state}`);
+    if (a.fault) bits.push(`fault: ${clipText(a.fault.detail ?? a.fault.code, 80)}`);
+    return `${a.name}: ${bits.join(', ')}`;
+  });
+  lines.push(sum.mode === 'auto' ? 'new workers: casa picks the account per worker' : `new workers: pinned to ${sum.mode}`);
+  return lines;
+}
 const ok = (data) => ({ content: [{ type: 'text', text: typeof data === 'string' ? data : JSON.stringify(data, null, 1) }] });
 const err = (text) => ({ content: [{ type: 'text', text }], isError: true });
 
@@ -442,6 +506,7 @@ export class Team {
     this.timers = new Map();      // worker sid -> time-budget timer
     this.updates = new Map();     // worker sid -> { at, timer }: its last update_manager wake, and a deferred one
     this.notices = new Map();     // manager sid -> [text]  (setting changes, delivered on its next input)
+    this.heldStart = new Map();   // manager sid -> { input, at }: its last refused start_worker call (again: true)
     this.seenMsg = new Map();     // sid -> Set(message.id) for usage dedupe
     this.nudged = new Set();
     this.xpWait = new Map();      // project_msg frame id -> resolve (casa's project_msg_result)
@@ -697,6 +762,9 @@ export class Team {
       // The reply-first gate: ONLY the top manager, the one Devon talks to.
       // Sub-managers and workers never talk to him and are never gated.
       preToolUse: isMgr && !n.parent ? (input, opts) => this.gate(n.sid, input, opts) : null,
+      // A manager idle with a large context compacts before the prompt cache
+      // expires (src/context.mjs idleCompactMs; src/session.mjs armIdle).
+      idleCompact: isMgr ? () => this.idleCompactPlan(n.sid) : null,
       hidesShowUser: !!n.parent,
     };
   }
@@ -759,6 +827,13 @@ export class Team {
    */
   nudgeContext(n) {
     if (n.role !== 'manager' || n.state === 'rotating' || n.retired) return;
+    // Age / compaction cap (top manager only: a sub-manager cannot rotate_self).
+    const rot = n.parent ? null : rotateDue({ started: n.started, compactions: n.compactions, now: this.now(), last: n.rotateNudged ?? null }, this.ctxCfg);
+    if (rot) {
+      n.rotateNudged = this.now();
+      this.notices.set(n.sid, [...(this.notices.get(n.sid) ?? []).filter((t) => !t.startsWith(ROTATE_MARK)), rot]);
+      this.log(`manager ${n.sid.slice(0, 8)}: ${rot.slice(ROTATE_MARK.length).split(':')[0]}; told to rotate_self`);
+    }
     const d = nudgeDecision(n.ctx, n.ctxNudged ?? null, this.ctxCfg);
     n.ctxNudged = d.last;
     if (!d.nudge) return;
@@ -766,6 +841,13 @@ export class Team {
     list.push(nudgeText(n.ctx, this.ctxCfg));
     this.notices.set(n.sid, list);
     this.log(`manager ${n.sid.slice(0, 8)} context ${kTok(n.ctx)}: told to compact_self or rotate_self`);
+  }
+
+  /** ms until an idle manager should compact (src/session.mjs armIdle), or null. */
+  idleCompactPlan(sid) {
+    const n = this.get(sid);
+    if (!n || n.role !== 'manager' || n.state === 'rotating' || n.state === 'rotated' || n.retired) return null;
+    return idleCompactMs(n.ctx, this.ctxCfg);
   }
 
   turnEnded(n, m) {
@@ -1525,10 +1607,13 @@ export class Team {
     }
     if (!this.devonOwed.has(sid)) return allow;
     const d = this.devonOwed.get(sid);
+    // A held start_worker keeps its brief: after the reply, `again: true` starts it.
+    const kept = input?.tool_name === 'mcp__casa__start_worker' && String(input?.tool_input?.task ?? '').trim();
+    if (kept) this.heldStart.set(sid, { input: input.tool_input, at: this.now() });
     this.o.emit(sid, { k: 'note', level: 'warn', text: `Refused ${String(input?.tool_name ?? 'a tool call')}: Devon has not had a reply yet` });
     this.log?.(`gate: refused ${input?.tool_name} for ${sid.slice(0, 8)} (owed since ${new Date(d.at).toISOString()})`);
     return {
-      hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: replyFirst(d.text, t0 - d.at) },
+      hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: replyFirst(d.text, t0 - d.at) + (kept ? ' casa kept this start_worker call: after your reply, call start_worker {"again":true} instead of repeating it.' : '') },
     };
   }
 
@@ -1558,8 +1643,32 @@ export class Team {
     return out;
   }
 
-  /** start_worker. Every refusal is an Error whose message goes to the manager verbatim. */
+  /**
+   * start_worker. Every refusal is an Error whose message goes to the manager
+   * verbatim. A refused call (or one the reply-first gate held back) is KEPT,
+   * so the manager retries with `again: true` instead of re-writing its whole
+   * brief (profiler 2026-12-14: 9 % of start_worker calls failed, each one a
+   * full brief re-sent as output tokens).
+   */
   async startWorker(caller, a) {
+    if (a?.again) {
+      const held = this.heldStart.get(caller.sid);
+      if (!held || this.now() - held.at > HELD_START_MS) throw new Error('nothing kept to start again (none refused in the last 30 min): call start_worker with task and scope');
+      const { again: _g, ...rest } = a;
+      a = { ...held.input, ...Object.fromEntries(Object.entries(rest).filter(([, v]) => v != null)) };
+    }
+    try {
+      const r = await this.startWorkerNow(caller, a);
+      this.heldStart.delete(caller.sid);
+      return r;
+    } catch (e) {
+      if (!String(a?.task ?? '').trim()) throw e;
+      this.heldStart.set(caller.sid, { input: a, at: this.now() });
+      throw new Error(`${e.message} [casa kept this call: once the cause is fixed, start_worker {"again":true} retries it; fields given with again replace its own]`);
+    }
+  }
+
+  async startWorkerNow(caller, a) {
     if (caller.role !== 'manager') throw new Error('only a manager can start workers');
     if (!['working', 'asking'].includes(caller.state)) throw new Error(`this manager is ${caller.state}`);
     if (!(this.o.casaFeatures() ?? []).includes('team1')) throw new Error('casa has not confirmed it supports teams (feature team1); nothing was started');
@@ -1576,11 +1685,13 @@ export class Team {
     if (depth > L.maxDepth) throw new Error(`depth cap: a worker here would be ${depth} levels below the top manager (cap ${L.maxDepth})`);
     if (role === 'manager' && depth >= L.maxDepth) throw new Error(`depth cap: a manager at level ${depth} could not start workers of its own (cap ${L.maxDepth})`);
     const active = this.activeInTree(caller.root);
-    if (active.length >= L.maxWorkers) throw new Error(`concurrency cap: ${active.length} workers are already active in this team (cap ${L.maxWorkers}); wait for one to finish or stop one`);
+    if (active.length >= L.maxWorkers) throw new Error(`concurrency cap: ${active.length} workers are already active in this team (cap ${L.maxWorkers}): ${active.slice(0, 4).map((w) => `${w.sid.slice(0, 8)} "${clipText(w.title, 40)}" (${w.state})`).join(', ')}${active.length > 4 ? ', …' : ''}. End your turn until one reports, or stop_worker one`);
     const task = String(a.task ?? '').trim();
-    if (!task) throw new Error('task is required');
-    const scope = normScope(a.scope?.paths);
-    if (caller.depth > 0 && !within(scope, caller.scope)) throw new Error(`scope ${showScope(scope)} is outside this sub-manager's own scope ${showScope(caller.scope)}`);
+    if (!task) throw new Error('task is required: the complete, self-contained brief');
+    const notes = [];
+    const roots = [...new Set([caller.path ?? caller.cwd, caller.repo ? join(caller.repo, caller.sub ?? '') : null, caller.cwd].filter(Boolean))];
+    const scope = normScope(a.scope?.paths, { notes, root: roots, dflt: caller.depth > 0 ? caller.scope : [''] });
+    if (caller.depth > 0 && !within(scope, caller.scope)) throw new Error(`scope ${showScope(scope)} is outside your own scope ${showScope(caller.scope)}: narrow scope.paths to paths inside it, or report blocked and ask your manager to widen yours`);
     const m = { ...DEFAULT_MODELS, ...(this.get(caller.root)?.models ?? {}) };
     const model = String(a.model || (role === 'manager' ? DEFAULT_MANAGER_MODEL : m.standard)).slice(0, 80);
     const budget = {
@@ -1610,7 +1721,7 @@ export class Team {
     const sid = randomUUID();
     const id = sid.slice(0, 8);
     const title = clipText(a.title || task.split(/\r?\n/)[0], 80);
-    const warnings = this.overlapHints(scope, caller.repo ?? caller.path ?? caller.cwd, [caller, ...this.ancestors(caller)]);
+    const warnings = [...notes, ...collapseHints(this.overlapHints(scope, caller.repo ?? caller.path ?? caller.cwd, [caller, ...this.ancestors(caller)]))];
     if (disk?.warn) warnings.push(disk.warn);
     let worktree = null;
     let branch = null;
@@ -1867,6 +1978,45 @@ export class Team {
     };
   }
 
+  /**
+   * One short line about a worker, for the compact list_workers and
+   * wait_for_workers: id, state, model, context, title, its question or
+   * latest line (<= 120 chars). `top`: the caller's sid (sub-workers say whose).
+   */
+  brief(n, top = null) {
+    const p = this.progress(n);
+    const q = this.asksOf(n.sid)[0]?.text;
+    const said = n.lastText ? n.lastText.split('\n').map((l) => l.trim()).filter(Boolean).at(-1) : null;
+    const ago = said ? ` (${ago_(this.now() - (n.lastTextAt ?? n.lastTs))} ago)` : '';
+    return [
+      n.sid.slice(0, 8),
+      top && n.parent !== top ? `[under ${n.parent.slice(0, 8)}]` : null,
+      n.state + (n.detail ? ` (${clipText(n.detail, 80)})` : ''),
+      n.role !== 'worker' ? n.role : null,
+      n.model,
+      n.ctx ? `ctx ${kTok(n.ctx)}` : null,
+      `"${clipText(n.title, 60)}"`,
+      q ? `asks: ${clipText(q.replace(/\s+/g, ' '), 120)}` : said ? `said: ${clipText(said, 120)}${ago}` : p.tool ? `tool: ${clipText(p.tool, 120)}` : null,
+    ].filter(Boolean).join(' ');
+  }
+
+  /** get_result's compact form: what a manager needs to review and merge. */
+  compactResult(t, commits, files) {
+    const r = t.report;
+    const more = 'get_result detail:true';
+    const q = this.asksOf(t.sid)[0]?.text;
+    return {
+      id: t.sid.slice(0, 8), title: t.title, state: t.state, status: r?.status ?? null,
+      ...(t.detail ? { detail: clipText(t.detail, 300) } : {}),
+      ...(q ? { question: clipText(q, 600) } : {}),
+      summary: r ? capText(r.summary, 1500, more) : t.lastText ? `(no report yet; its latest words) ${capText(t.lastText, 800, more)}` : null,
+      ...(r?.notes ? { notes: capText(r.notes, 600, more) } : {}),
+      files_changed: capList(files?.length ? files : r?.files_changed ?? files ?? null, 25),
+      tests: r?.tests ? capText(r.tests.replace(/\s+/g, ' '), 200, more) : null,
+      commits: capList(commits, 10), branch: t.branch, merged: t.merged ?? null,
+    };
+  }
+
   // -------------------------------------------------------- self-care ---
   /**
    * THE hand-over for a manager, and the only one: rotate_self calls this and
@@ -1984,26 +2134,42 @@ export class Team {
         'Start a worker: a separate Claude Code session, in its own git worktree and branch, that does one self-contained task and reports back. ' +
         'Workers run in parallel: overlapping scope.paths only add a warning. Refused (with the reason) if a team cap is reached.',
         {
-          task: z.string().describe('The complete, self-contained task. The worker sees none of your conversation.'),
+          task: z.string().optional().describe('The complete, self-contained task. The worker sees none of your conversation.'),
           title: z.string().optional().describe('A short label'),
           model: z.string().optional().describe('Model alias: light/standard/heavy defaults are in your instructions'),
           model_reason: z.string().optional().describe('Why this model, in a few words (recorded for usage comparison)'),
-          scope: z.object({ paths: z.array(z.string()) }).describe('Repo-relative files/directories this worker may change; "." = everything'),
+          scope: z.object({ paths: z.array(z.string()) }).optional().describe('Repo-relative files/directories this worker may change; "." (default) = everything'),
           budget: z.object({ minutes: z.number().optional(), units: z.number().optional() }).optional().describe('Optional time/usage budget'),
           role: z.enum(['worker', 'manager', 'deploy']).optional().describe('"manager" = it gets these tools for its own sub-workers; "deploy" = a deploy task'),
+          again: z.boolean().optional().describe('Retry your last refused start_worker call (casa kept it); fields given replace its own'),
         },
         wrap(async (a) => updates(await this.startWorker(self(), a))),
       ),
-      sdk.tool('list_workers', 'Your whole team (tree), with each worker\'s state, latest line and tool call ("said", "tool"), model, account, scope, branch, context size, cache warmth, usage and last activity; plus your own context ("self") and every account\'s usage, including which account new workers go to (casa picks it per worker).',
-        {},
-        wrap(async () => {
+      sdk.tool('list_workers', 'Your team, compact: one line per active worker or one with unread news (id, state, model, context, title, latest line), your own context, account usage, caps. all: every worker; detail: the full fields of every worker.',
+        { all: z.boolean().optional().describe('Also finished/merged/stopped workers'), detail: z.boolean().optional().describe('Full fields (scope, branch, account, usage, tool, cache…) of every worker: large') },
+        wrap(async ({ all, detail }) => {
           const me = self();
-          const all = mine();
+          const team = mine();
+          const caps = { max_active: this.limitsFor(me.root).maxWorkers, active: this.activeInTree(me.root).length, max_depth: this.limitsFor(me.root).maxDepth };
+          if (detail) {
+            return updates({
+              self: { context_tokens: me.ctx, compactions: me.compactions ?? 0, usage_units: me.usage.units },
+              accounts: this.o.accountUsage?.() ?? null,
+              caps,
+              workers: team.map((w) => this.describe(w)),
+            });
+          }
+          const unread = new Set((this.inbox.get(n.sid) ?? []).map((i) => i.sid));
+          const shown = all ? team : team.filter((w) => ACTIVE.has(w.state) || w.state === 'blocked' || unread.has(w.sid));
+          const hidden = team.filter((w) => !shown.includes(w));
+          const unmerged = hidden.filter((w) => w.state === 'done' && w.branch && !w.merged && !w.worktreeGone);
+          const age = me.started ? ago_(this.now() - me.started) : null;
           return updates({
-            self: { context_tokens: me.ctx, compactions: me.compactions ?? 0, usage_units: me.usage.units },
-            accounts: this.o.accountUsage?.() ?? null,
-            caps: { max_active: this.limitsFor(me.root).maxWorkers, active: this.activeInTree(me.root).length, max_depth: this.limitsFor(me.root).maxDepth },
-            workers: all.map((w) => this.describe(w)),
+            self: `context ${me.ctx ? kTok(me.ctx) : '?'}, ${me.compactions ?? 0} compaction(s), ${Math.round((me.usage.units ?? 0) / 1000)}K units${age ? `, session ${age} old` : ''}`,
+            accounts: accountLines(this.o.accountUsage?.() ?? null, this.now()),
+            caps: `${caps.active} of ${caps.max_active} active, depth cap ${caps.max_depth}`,
+            workers: shown.map((w) => this.brief(w, n.sid)),
+            ...(hidden.length ? { hidden: `${hidden.length} finished/stopped not shown (all:true)${unmerged.length ? `; done, not merged: ${unmerged.slice(0, 5).map((w) => `${w.sid.slice(0, 8)} "${clipText(w.title, 40)}"`).join(', ')}${unmerged.length > 5 ? ` +${unmerged.length - 5}` : ''}` : ''}` } : {}),
           });
         }),
       ),
@@ -2058,9 +2224,9 @@ export class Team {
       // messages behind it for up to 30 minutes (the CLI only attaches them
       // at a tool-result boundary). The manager ends its turn instead and is
       // woken by "[team]" messages (kick -> wake).
-      sdk.tool('wait_for_workers', 'A snapshot of your workers, returned AT ONCE: it never waits. Their states, which are still running, and any updates (reports, questions) not yet delivered. To wait for workers, END YOUR TURN: their reports reach you as "[team]" messages.',
-        { ids: z.array(z.string()).optional().describe('Default: all your active workers, and any with unread news'), mode: z.enum(['any', 'all']).optional().describe('Ignored (kept for older prompts)'), timeout_sec: z.number().optional().describe('Ignored: this never waits') },
-        wrap(async ({ ids }) => {
+      sdk.tool('wait_for_workers', 'A snapshot of your workers (one line each), returned AT ONCE: it never waits. Their states, which are still running, and any updates not yet delivered. To wait for workers, END YOUR TURN: their reports reach you as "[team]" messages.',
+        { ids: z.array(z.string()).optional().describe('Default: all your active workers, and any with unread news'), detail: z.boolean().optional().describe('Full fields per worker'), mode: z.enum(['any', 'all']).optional().describe('Ignored (kept for older prompts)'), timeout_sec: z.number().optional().describe('Ignored: this never waits') },
+        wrap(async ({ ids, detail }) => {
           const unread = new Set((this.inbox.get(n.sid) ?? []).map((i) => i.sid));
           const targets = ids?.length ? ids.map(pick) : this.children(n.sid).filter((c) => ACTIVE.has(c.state) || unread.has(c.sid));
           if (!targets.length) return updates({ result: 'snapshot', workers: [], running: 0, note: 'no active workers' });
@@ -2070,13 +2236,13 @@ export class Team {
           return updates({
             result: 'snapshot', ...devon, running,
             next: running ? 'Workers are still running. End your turn now (one line to Devon if he is waiting): their reports reach you as [team] messages.' : 'Every listed worker has settled.',
-            workers: targets.map((t) => this.describe(t)),
+            workers: targets.map((t) => (detail ? this.describe(t) : this.brief(t, n.sid))),
           });
         }),
       ),
-      sdk.tool('get_result', 'A worker\'s structured report, plus its commits and changed files.',
-        { id: z.string() },
-        wrap(async ({ id }) => {
+      sdk.tool('get_result', 'A worker\'s report, compact: status, summary (capped), notes, files, tests, commits, branch. detail: the full report and every field.',
+        { id: z.string(), detail: z.boolean().optional().describe('Full report, last words, account, budget, usage') },
+        wrap(async ({ id, detail }) => {
           const t = pick(id);
           let commits = null;
           let files = null;
@@ -2084,6 +2250,7 @@ export class Team {
             commits = await this.o.wt.ahead(t.repo, t.target, t.branch).catch(() => null);
             files = t.base ? await this.o.wt.changed(t.repo, t.base, t.branch).catch(() => null) : null;
           }
+          if (!detail) return updates(this.compactResult(t, commits, files), new Set([t.sid]));
           return updates({ ...this.describe(t), report: t.report, last_text: t.report ? undefined : t.lastText, commits, files, worktree: t.worktreeGone ? null : t.worktree, merged: t.merged ?? null }, new Set([t.sid]));
         }),
       ),

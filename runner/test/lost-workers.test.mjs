@@ -54,7 +54,7 @@ test('lost 1: lost workers never count as active, so they do not hold the team c
   t.get('run').state = 'working';   // load() saw a restart; it runs again in this process
   assert.equal(t.activeInTree('mgr').length, 1, 'only the running worker');
   const list = t.managerTools(t.get('mgr')).find((x) => x.name === 'list_workers');
-  return list.handler({}).then((r) => {
+  return list.handler({ detail: true }).then((r) => {
     const d = JSON.parse(r.content[0].text);
     assert.equal(d.caps.active, 1);
     t.stopAll();

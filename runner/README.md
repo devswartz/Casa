@@ -181,7 +181,7 @@ Details → Base priority); `taskkill /T` reaping a vite/playwright tree; the
 CIM command-line sweep finding orphans of a stopped worker; node count via
 tasklist; macOS `ps` paths.
 
-## Context control: compaction points and the manager nudge (`src/context.mjs`)
+## Context control: compaction points, the manager nudge, idle compaction and rotation (`src/context.mjs`)
 
 Why (usage analysis, 2026-12): the average turn re-read 170K tokens of
 context, 43 % of the cost was turns above 200K, and in 10 days there were
@@ -230,6 +230,34 @@ result), so it never starts a turn of its own and is not a separate event on
 Devon's screen. Never while the manager is handing off (`rotating`). Log line
 `manager <id> context 162K: told to compact_self or rotate_self`. The
 manager backstop (300K) only catches a manager that ignores it.
+
+**An idle manager is compacted before its prompt cache expires.** The cache
+lives 1 h; the first message after a longer gap re-writes the whole
+conversation into it (14-25 % of manager tokens in the 2026-12 profile). When
+a manager's turn ends with at least `idleCompactAt` (80K,
+`CASA_MANAGER_IDLE_COMPACT_AT`, 0 = never) of context, its session is not
+idle-closed after `idleMinutes`; after `idleCompactMin` (50,
+`CASA_MANAGER_IDLE_COMPACT_MIN`) idle minutes the runner pushes `/compact`
+into the same session (cache still warm, so the compaction reads at the
+cache price) and then idle-closes it as usual. It fires once per idle spell,
+only when nothing is in flight (no queued input, open question or background
+job), never while handing off. Any message before then cancels it, so no turn
+is interrupted, and the session id never changes. Log
+`session <id>: idle 50 min with 120K of context: compacting before the prompt
+cache expires`, plus a `note` event (without `compact`, so it is not
+double-counted; the compaction itself is counted as usual). Simpler options
+were weighed: compacting on the NEXT message saves little (the cache is
+already cold), and compacting at turn end would throw context away during
+an active conversation.
+
+**Old or often-compacted managers are told to rotate.** Past `rotateHours`
+(48, `CASA_MANAGER_ROTATE_HOURS`) since its start or `rotateCompactions` (3,
+`CASA_MANAGER_ROTATE_COMPACTIONS`; 0 = never for either), a top manager gets a
+notice through the same path as the context nudge: "This manager session is
+49 h old: rotate_self (Hand off) at your next phase end, so a fresh session
+carries on with a small context. Not now if you are mid-task." Once, then
+again at most every 24 h. Never forced. Log `manager <id>: … told to
+rotate_self`.
 
 **Visible for the next analysis.**
 - runner.log: `session <id> compacted (auto|manual): 160K -> 20K tokens; compaction N of this process`.
@@ -883,6 +911,29 @@ git in `src/worktree.mjs`).
   only; `rotate_self` calls `Team.handOver()`, which asks casa to run the Hand off procedure.
   The team then moves with `Team.transfer()`). Its system prompt carries "ask before deploy" and the
   project's light/standard/heavy model tiers.
+- **Compact tool output** (every turn re-reads every earlier tool result, so
+  these sizes recur): `get_result` returns id, title, state, status, the
+  summary capped at ~1500 chars (cut at a sentence or line end, with
+  "… (N more chars: get_result detail:true)"), notes capped at 600, at most 25
+  files and 10 commits (the rest counted), tests as one line of at most 200
+  chars, branch and merged; no account, budget, cache or usage. `list_workers`
+  gives `self` and `caps` as one line each, one line per account, and one line
+  per active, blocked or unread worker (id, state, model, context, title, its
+  question or latest line ≤ 120 chars); finished workers are counted in
+  `hidden` (with the done-but-unmerged ones named). `all: true` lists every
+  worker; `wait_for_workers` lists the same one-liners. `detail: true` on any
+  of the three returns the previous full output unchanged. start_worker's
+  overlap hints become one line (a count plus 3 examples) past three.
+  Measured: a real get_result 20 KB+ -> 3.3 KB; list_workers for 8 active and
+  30 finished workers 27.7 KB -> 2.4 KB.
+- **start_worker is forgiving where the intent is plain**, and says what it
+  did in `warnings`: no or empty `scope.paths` -> the whole tree (a
+  sub-manager's worker: the sub-manager's own scope); an absolute path inside
+  the project -> made relative; a glob -> its directory. Every refusal of a
+  call carrying a task, including the reply-first gate's, keeps the call:
+  `start_worker {"again":true}` retries it (fields given with it replace the
+  kept ones; kept 30 minutes), so a long brief is not written twice. Refusal
+  messages name the fix (the concurrency cap lists the active workers).
 - **Workers** run in `bypassPermissions`. The billing guards are unchanged
   (same env builder, preflight and init gate; the init gate checks the mode is
   really bypass), and `settingSources` still loads `~/.claude`, so the guard
@@ -898,9 +949,9 @@ git in `src/worktree.mjs`).
   `casa/<id>-<slug>` under `worktreeRoot`. That defaults to `worktrees/`
   beside this config file, never inside a project; if it sits inside a
   project's repository, teams are turned off at start-up. Scope locks: a
-  start whose `scope.paths` overlap a live worker's in the same repo is
-  refused with the holder named, and a lock is held until merged or stopped.
-  Non-git projects get no worktree, only the lock, and a warning.
+  start whose `scope.paths` overlap a live worker's in the same repo starts
+  anyway with a hint naming the other worker (any conflict shows at merge).
+  Non-git projects get no worktree, and a warning.
 - **Merge:** dry-run with `git merge-tree` first. It refuses, listing the
   files, on conflict, on a dirty target checkout, on a target on another
   branch, or on a worker with uncommitted files. Fast-forward when possible.
