@@ -408,9 +408,16 @@ export const sure = {
   enabled: () => env.sureUrl !== '' && env.sureKey !== '',
   accounts: () => getJson<unknown>(`${env.sureUrl}/api/v1/accounts`, sureHeaders()),
   budgets: () => getJson<unknown>(`${env.sureUrl}/api/v1/budgets`, sureHeaders()),
-  transactions: (perPage = 25, page = 1) =>
+  /**
+   * `range` is Sure's own filter, both ends inclusive, as calendar dates. Sure
+   * answers a date that does not exist (`2026-06-31`) with a 500, caps
+   * `per_page` at 100 (asking for more silently gives 25), and serves the
+   * LAST page again for any page past the end, so walk by `total_pages`.
+   */
+  transactions: (perPage = 25, page = 1, range?: { start: string; end: string }) =>
     getJson<unknown>(
-      `${env.sureUrl}/api/v1/transactions?per_page=${perPage}&page=${page}`,
+      `${env.sureUrl}/api/v1/transactions?per_page=${perPage}&page=${page}`
+        + (range ? `&start_date=${range.start}&end_date=${range.end}` : ''),
       sureHeaders(),
     ),
   categories: () =>

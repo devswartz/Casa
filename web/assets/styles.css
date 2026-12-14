@@ -483,6 +483,27 @@ body[data-view="money"]{--ground:158 58%}
   color:var(--mute)}
 .block h3 span{letter-spacing:0;text-transform:none;font-weight:620;font-size:12px;
   color:var(--ink-2)}
+/* The month the figures below are for. Arrows are 44px targets at the edges,
+   the name in the middle; on a phone it is one line at any width. */
+.monthbar{display:flex;align-items:center;justify-content:space-between;gap:6px;margin:16px 0 10px;
+  padding:4px;border-radius:var(--r-sm, 14px);background:rgba(17,22,31,.82);
+  box-shadow:inset 0 0 0 .75px rgba(255,255,255,.07)}
+.monthbar .mb-go{flex:none;display:grid;place-items:center;width:44px;height:44px;border-radius:11px;
+  color:var(--ink);cursor:pointer}
+.monthbar .mb-go svg{width:24px;height:24px}
+.monthbar .mb-go:active{background:rgba(255,255,255,.08)}
+.monthbar .mb-go:disabled{opacity:.25;cursor:default}
+.monthbar .mb-label{min-width:0;display:flex;flex-direction:column;align-items:center;gap:2px;text-align:center}
+.monthbar .mb-label b{font-size:16px;font-weight:680;letter-spacing:-.01em;color:var(--ink);
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.monthbar .mb-label s{text-decoration:none;font-size:11px;color:var(--mute)}
+.monthbar .mb-label s[data-month]{color:hsl(var(--lab) 70%);font-weight:620;cursor:pointer}
+/* A month that could not be read, or was read short. Plain words, warm colour,
+   in the place the figures would have been. */
+.mb-err{margin:0 0 14px;padding:10px 12px;border-radius:var(--r-sm, 14px);font-size:13px;line-height:1.45;
+  color:hsl(38 92% 82%);background:hsla(38,90%,50%,.12);box-shadow:inset 0 0 0 .75px hsla(38,90%,60%,.3)}
+/* In, out, left: three across at every width, never three of four. */
+#view-money .stats.n3{grid-template-columns:repeat(3, 1fr)}
 /* a category row is a bar first and a number second */
 .rows.cat .rn .track{height:5px;margin-top:4px}
 

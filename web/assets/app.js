@@ -6,49 +6,49 @@
  * it renders whatever /api/v1/rooms returns, so the curated list and the
  * policy decide what exists, never this file.
  */
-import './shell.js?v=82';   // desktop sidebar furniture, keyboard, service worker — see shell.js
-import { hueOf, svg } from './icons.js?v=82';
-import { labDetailHtml, labLibraryCardHtml, labOverviewHtml } from './lab-view.js?v=82';
-import { buildsCardHtml, buildsDetailHtml, shipSheetHtml } from './builds-view.js?v=82';
-import { maintCaseDetailHtml, maintHtml } from './maint-view.js?v=82';
-import { cameraDetailHtml, camerasHtml, liveHtml, olderHtml, playerHtml } from './cameras-view.js?v=82';
-import { SPEEDS, clockOf } from './timeline-view.js?v=82';
-import { doorFacts, settle, resultText } from './doors.js?v=82';
-import { moneyCategoryHtml, moneyHtml, moneyLockedHtml } from './money-view.js?v=82';
-import { appDetailHtml, appsHtml } from './apps-view.js?v=82';
-import { detailHtml } from './thing-view.js?v=82';
-import { clampLevel, createLevelControl, intent, levelFromX, levelOfState, thumbX } from './slider.js?v=82';
-import { createMoviesTab } from './movies-tab.js?v=82';
-import { apiHeaders } from './api-headers.js?v=82';
-import { createBooksTab } from './books-tab.js?v=82';
-import { createBooksPlayer } from './books-player.js?v=82';
-import { SECTION_KEY, pickSection, sectionOf, switcherHtml } from './media-view.js?v=82';
-import { createMapTab, standDownIfRevoked } from './map-view.js?v=82';
+import './shell.js?v=83';   // desktop sidebar furniture, keyboard, service worker — see shell.js
+import { hueOf, svg } from './icons.js?v=83';
+import { labDetailHtml, labLibraryCardHtml, labOverviewHtml } from './lab-view.js?v=83';
+import { buildsCardHtml, buildsDetailHtml, shipSheetHtml } from './builds-view.js?v=83';
+import { maintCaseDetailHtml, maintHtml } from './maint-view.js?v=83';
+import { cameraDetailHtml, camerasHtml, liveHtml, olderHtml, playerHtml } from './cameras-view.js?v=83';
+import { SPEEDS, clockOf } from './timeline-view.js?v=83';
+import { doorFacts, settle, resultText } from './doors.js?v=83';
+import { moneyCategoryHtml, moneyHtml, moneyLockedHtml, monthStub } from './money-view.js?v=83';
+import { appDetailHtml, appsHtml } from './apps-view.js?v=83';
+import { detailHtml } from './thing-view.js?v=83';
+import { clampLevel, createLevelControl, intent, levelFromX, levelOfState, thumbX } from './slider.js?v=83';
+import { createMoviesTab } from './movies-tab.js?v=83';
+import { apiHeaders } from './api-headers.js?v=83';
+import { createBooksTab } from './books-tab.js?v=83';
+import { createBooksPlayer } from './books-player.js?v=83';
+import { SECTION_KEY, pickSection, sectionOf, switcherHtml } from './media-view.js?v=83';
+import { createMapTab, standDownIfRevoked } from './map-view.js?v=83';
 import {
   ago, askHtml, attachVerdict, composerHtml, composerModel, isHeic, MAX_IMAGES, extComposer, extHeadHtml, extViewState, agentOpen, latestTodos, listHtml, logHtml, machineName, md, mergeSessions, wakeButtonHtml, wakeResultHtml,
   browseRowsHtml, newHtml, newProjectHtml, sessionHeadHtml, todoHtml,
-} from './claude-view.js?v=82';
-import { archiveConfirm, archivedHtml, deleteConfirm, handoffDocHtml, handoffSheetHtml, handoffTarget, movedHtml } from './handoff-view.js?v=82';
-import { foldNeeds, needsCount, tabBadgeHtml, wireNeeds } from './needs-view.js?v=82';
-import { startBadge, badgeHtml as imBadgeHtml } from './imessage-badge.js?v=82';
-import { createNotifier } from './imessage-notify.js?v=82';
-import { defaultsHtml, teamPageHtml, teamStripHtml, workerHeadHtml } from './team-view.js?v=82';
-import { drainConfirm, machinesSectionHtml, pauseConfirm, updateConfirm } from './machines-view.js?v=82';
-import { followDom } from './claude-scroll.js?v=82';
-import { connLine, liveSocket } from './claude-live.js?v=82';
-import { DraftStore, draftKey, enterSends, guardComposerFocus, patchComposer, restoreText } from './composer.js?v=82';
-import { goBack, goTo, replaceWith } from './claude-nav.js?v=82';
-import { ChatCache, earlierQuery, syncQuery } from './claude-cache.js?v=82';
-import { askManagerDraft, composerChipsHtml, limitBanner, readAlongHtml, sessionSheetHtml } from './session-sheet.js?v=82';
-import { loadAgentPrefs, localAgentPrefs, pickAgentPrefs, saveAgentPrefs } from './agent-visibility.js?v=82';
-import { meterHtml, settingsHtml, sideUsageHtml, usageHtml } from './usage-view.js?v=82';
-import { alertsHtml } from './alerts-view.js?v=82';
-import { mountFun } from './fun-view.js?v=82';
+} from './claude-view.js?v=83';
+import { archiveConfirm, archivedHtml, deleteConfirm, handoffDocHtml, handoffSheetHtml, handoffTarget, movedHtml } from './handoff-view.js?v=83';
+import { foldNeeds, needsCount, tabBadgeHtml, wireNeeds } from './needs-view.js?v=83';
+import { startBadge, badgeHtml as imBadgeHtml } from './imessage-badge.js?v=83';
+import { createNotifier } from './imessage-notify.js?v=83';
+import { defaultsHtml, teamPageHtml, teamStripHtml, workerHeadHtml } from './team-view.js?v=83';
+import { drainConfirm, machinesSectionHtml, pauseConfirm, updateConfirm } from './machines-view.js?v=83';
+import { followDom } from './claude-scroll.js?v=83';
+import { connLine, liveSocket } from './claude-live.js?v=83';
+import { DraftStore, draftKey, enterSends, guardComposerFocus, patchComposer, restoreText } from './composer.js?v=83';
+import { goBack, goTo, replaceWith } from './claude-nav.js?v=83';
+import { ChatCache, earlierQuery, syncQuery } from './claude-cache.js?v=83';
+import { askManagerDraft, composerChipsHtml, limitBanner, readAlongHtml, sessionSheetHtml } from './session-sheet.js?v=83';
+import { loadAgentPrefs, localAgentPrefs, pickAgentPrefs, saveAgentPrefs } from './agent-visibility.js?v=83';
+import { meterHtml, settingsHtml, sideUsageHtml, usageHtml } from './usage-view.js?v=83';
+import { alertsHtml } from './alerts-view.js?v=83';
+import { mountFun } from './fun-view.js?v=83';
 /* Docs, History, Smart alerts and Wrapped are opened rarely, so they are NOT
    static imports: they load on first use (lazyView / lazyMount below) and stay
    out of the start-up download and the server's modulepreload list
    (src/static.ts). */
-import { archiveAllCopy, archiveItems, terminalsHtml, terminalsModel, wireSwipe } from './terminals-view.js?v=82';
+import { archiveAllCopy, archiveItems, terminalsHtml, terminalsModel, wireSwipe } from './terminals-view.js?v=83';
 
 const S = { me: null, data: null, states: new Map(), ws: null, view: 'home', route: 'home' };
 
@@ -1529,7 +1529,42 @@ function closePlayer() {
  * show the user raw — it is the normal first state of the page, so it renders
  * as a lock screen with a button rather than a red banner.
  */
-const MONEY = { data: null, locked: false, err: null };
+const MONEY = { data: null, locked: false, err: null, sel: null, months: {} };
+
+/*
+ * Earlier months. `sel` is the month chosen with the arrows (null = this one,
+ * which rides in the overview); `months` holds each one fetched, or the reason
+ * it could not be. Both live only as long as the page: a reload is back on
+ * this month, which is where the page is meant to open.
+ */
+const shownMonth = () => {
+  const now = MONEY.data?.month;
+  if (!MONEY.sel || !now) return now ?? null;
+  return MONEY.months[MONEY.sel] ?? monthStub(MONEY.sel, now.key);
+};
+
+async function loadMonth(key) {
+  const stub = monthStub(key, MONEY.data?.month?.key ?? key);
+  let r;
+  try {
+    r = await api(`/api/v1/finance/month?m=${encodeURIComponent(key)}`);
+  } catch (e) {
+    // Offline, or signed out: still an answer for this month, not a spinner.
+    MONEY.months[key] = { ...stub, loading: false, error: `${stub.label} could not be loaded: ${e.message}` };
+    return;
+  }
+  if (r.status === 403) {
+    MONEY.locked = true;
+    MONEY.err = 'Your passkey confirms it is you before any balance is shown.';
+    return;
+  }
+  const body = await r.json().catch(() => null);
+  // The server's error carries the reason and the arrows; anything else that
+  // is not a month still says which month and what came back.
+  MONEY.months[key] = r.ok && body?.key ? body
+    : body?.error ? { ...stub, ...body, loading: false }
+    : { ...stub, loading: false, error: `${stub.label} is unavailable (${r.status}).` };
+}
 
 /**
  * Move one transaction to another category. Sure's API has no way to create a
@@ -1551,6 +1586,7 @@ function recategorise(id, label) {
       // Every total on the page moves with this, so nothing is patched in
       // place: the month is fetched again and redrawn from the server's shape.
       MONEY.data = null;
+      MONEY.months = {};
       if (!r.ok) MONEY.err = `That change did not stick (${r.status}).`;
       renderMoney(String(S.route).split('/')[1] || null);
     },
@@ -1562,16 +1598,21 @@ async function renderMoney(sub) {
   const paint = () => {
     const d = MONEY.data;
     // A spending category, or one of the figures at the top of the page — the
-    // same shape either way, so one renderer draws both.
-    const cat = sub && d ? (d.categories?.[sub] ?? d.breakdowns?.[sub] ?? null) : null;
+    // same shape either way, so one renderer draws both. Categories and the
+    // in/out tiles belong to the month on screen; the balances, to today.
+    const m = shownMonth();
+    const cat = sub && d
+      ? (m?.categories?.[sub] ?? m?.breakdowns?.[sub] ?? d.breakdowns?.[sub] ?? null) : null;
     el.innerHTML = MONEY.locked ? moneyLockedHtml(MONEY.err)
       : cat ? moneyCategoryHtml(cat)
-      : MONEY.data ? moneyHtml(MONEY.data)
+      : MONEY.data ? moneyHtml(MONEY.data, m)
       : `<p class="empty">${esc(MONEY.err || 'loading…')}</p>`;
   };
   el.onclick = (ev) => {
     if (ev.target.closest('[data-unlock]')) return login({ stepUp: true, resume: { view: 'money' } });
     if (ev.target.closest('[data-back]')) return history.back();
+    const mo = ev.target.closest('[data-month]');
+    if (mo) return pickMonth(mo.dataset.month);
     // A category row carries its own destination, so this stays true however
     // the categories are named or ordered.
     const go = ev.target.closest('[data-go]');
@@ -1579,11 +1620,29 @@ async function renderMoney(sub) {
     const tx = ev.target.closest('[data-txn]');
     if (tx) recategorise(tx.dataset.txn, tx.querySelector('.rn b')?.textContent || 'This transaction');
   };
+  el.onkeydown = (ev) => {
+    const mo = ev.key === 'Enter' && ev.target.closest('[data-month]');
+    if (mo) pickMonth(mo.dataset.month);
+  };
+  /** An arrow, or "back to this month" (an empty key). Drawn at once with the
+   *  month's name; the figures follow when Sure answers. A month already
+   *  fetched is not fetched again — it is over, it cannot have changed. */
+  const pickMonth = async (key) => {
+    const now = MONEY.data?.month?.key;
+    MONEY.sel = key && key !== now ? key : null;
+    paint();
+    const want = MONEY.sel;
+    if (!want || MONEY.months[want]) return;
+    await loadMonth(want);
+    // Only redraw if this is still the month asked for and the list is still
+    // what is on screen: a quick run of taps paints the last one, not each.
+    if (S.view === 'money' && MONEY.sel === want && !String(S.route).split('/')[1]) paint();
+  };
   paint();
 
   // A detail page is a view of the month the browser is already holding.
   // Re-fetching on every tap in and back would walk Sure's paginated
-  // transactions four pages at a time for a number that cannot have changed.
+  // transactions again for a number that cannot have changed.
   if (sub && MONEY.data) return;
 
   const r = await api('/api/v1/finance/overview');
@@ -1605,9 +1664,13 @@ async function renderMoney(sub) {
     MONEY.err = null;
     MONEY.data = await r.json();
   }
+  // A past month on screen when the page was re-read (after a recategorise)
+  // is read again too, so its totals move with the change.
+  if (MONEY.data && MONEY.sel && !MONEY.months[MONEY.sel]) await loadMonth(MONEY.sel);
   // A category that has just been emptied out has no page left to show.
-  if (sub && MONEY.data && MONEY.data.categories
-      && !MONEY.data.categories[sub] && !MONEY.data.breakdowns?.[sub]) {
+  const m = shownMonth();
+  if (sub && MONEY.data && !m?.categories?.[sub] && !m?.breakdowns?.[sub]
+      && !MONEY.data.breakdowns?.[sub]) {
     return void (location.hash = 'money');
   }
   if (S.view === 'money') paint();
@@ -1777,19 +1840,19 @@ const lazyMount = (load, what) => (...a) => load().then((mount) => mount(...a), 
   const h = a[0];
   if (h) h.innerHTML = `<p class="empty">${what} could not load (${esc(e?.message || e)}). Check the connection and reload Casa.</p>`;
 });
-const mountSmart = lazyMount(() => import('./smart-alerts-view.js?v=82').then((m) => m.mountSmart), 'Smart alerts');
-const mountWrapped = lazyMount(() => import('./wrapped-view.js?v=82').then((m) => m.mountWrapped), 'Wrapped');
+const mountSmart = lazyMount(() => import('./smart-alerts-view.js?v=83').then((m) => m.mountSmart), 'Smart alerts');
+const mountWrapped = lazyMount(() => import('./wrapped-view.js?v=83').then((m) => m.mountWrapped), 'Wrapped');
 /* Map → History (#map/history[/person[/day]]): its own module and map. */
 // Lab → Docs (docs/docs-reader.md). #docs and #docs/<root>/<path>[#section]; the path is
 // case-sensitive, so these routes are the one place the hash is not lower-cased.
-const DOCS = lazyView(() => import('./docs-view.js?v=82').then((m) => m.createDocs({ host: () => $('view-docs'), apiJson, go: (route) => { location.hash = route; } })), () => $('view-docs'));
+const DOCS = lazyView(() => import('./docs-view.js?v=83').then((m) => m.createDocs({ host: () => $('view-docs'), apiJson, go: (route) => { location.hash = route; } })), () => $('view-docs'));
 const routeKey = (h) => (/^(docs|imessage)(\/|$)/i.test(h) ? h.replace(/^imessage/i, 'imessage') : h.toLowerCase());
 // Lab → Library (docs/library.md): #library and #library/<id>[/<rev>]; ids are lower-case hex.
-const LIBRARY = lazyView(() => import('./library-view.js?v=82').then((m) => m.createLibrary({ host: () => $('view-library'), api, apiJson, go: (route) => { location.hash = route; } })), () => $('view-library'));
+const LIBRARY = lazyView(() => import('./library-view.js?v=83').then((m) => m.createLibrary({ host: () => $('view-library'), api, apiJson, go: (route) => { location.hash = route; } })), () => $('view-library'));
 // More → Messages (docs/imessage.md): #imessage[/<chat guid>|/new]. Chat guids keep their case (routeKey).
-const IMESSAGE = lazyView(() => import('./imessage-view.js?v=82').then((m) => m.createIMessage({ host: () => $('view-imessage'), notifier: IMNOTE, api, apiJson, go: (route) => { location.hash = route; } })), () => $('view-imessage'));
-const TV = lazyView(() => import('./tv-view.js?v=82').then((m) => m.createTv({ host: () => $('view-tv'), api, go: (route) => { location.hash = route; } })), () => $('view-tv'));
-const HISTORY = lazyView(() => import('./history-view.js?v=82').then((m) => m.createHistory({ host: () => $('view-history'), api, apiJson, go: (route) => { location.hash = route; } })), () => $('view-history'));
+const IMESSAGE = lazyView(() => import('./imessage-view.js?v=83').then((m) => m.createIMessage({ host: () => $('view-imessage'), notifier: IMNOTE, api, apiJson, go: (route) => { location.hash = route; } })), () => $('view-imessage'));
+const TV = lazyView(() => import('./tv-view.js?v=83').then((m) => m.createTv({ host: () => $('view-tv'), api, go: (route) => { location.hash = route; } })), () => $('view-tv'));
+const HISTORY = lazyView(() => import('./history-view.js?v=83').then((m) => m.createHistory({ host: () => $('view-history'), api, apiJson, go: (route) => { location.hash = route; } })), () => $('view-history'));
 
 /* ---------------------------------------------------------------- claude */
 /*

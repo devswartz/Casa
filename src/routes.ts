@@ -13,7 +13,7 @@ import { PANEL_SURFACE, labDetail, labOverview, panelNeedsProm, type LabContext 
 import {
   DeviceEnvelopes, burstIdOf, collectorReport, collectorSummary, parseEnvelope, parseEvents,
 } from './collector.js';
-import { moneyOverview } from './money.js';
+import { monthError, moneyMonth, moneyOverview, monthKey, parseMonth } from './money.js';
 import { appDetail, appsAvailable, appsOverview } from './apps.js';
 import { signedPath, signedUrl, verify } from './sign.js';
 import { climateDetail, vacuumDetail } from './thing.js';
@@ -715,6 +715,30 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
       method: 'GET /api/v1/finance/overview', target: 'finance', decision: 'allow',
     });
     return moneyOverview();
+  });
+
+  /**
+   * Any one month: money in and out, spending by category, every transaction.
+   * `?m=YYYY-MM`, no later than this month. A Sure that cannot be reached is a
+   * 502 with the reason (and the month's arrows, so the page can still move),
+   * never an empty month.
+   */
+  app.get<{ Querystring: { m?: string } }>('/api/v1/finance/month', async (req, reply) => {
+    const p = gate(req, reply, 'finance');
+    if (!p) return;
+    if (!sure.enabled()) return notFound(reply);
+    const key = parseMonth(req.query.m);
+    if (!key) return reply.code(400).send({ error: 'm must be a month, YYYY-MM' });
+    if (key > monthKey(new Date())) return reply.code(400).send({ error: 'that month has not happened yet' });
+    audit.log({
+      user: p.user, role: p.role, device: p.device, source: 'ui',
+      method: 'GET /api/v1/finance/month', target: `finance ${key}`, decision: 'allow',
+    });
+    try {
+      return await moneyMonth(key);
+    } catch (e) {
+      return reply.code(502).send(monthError(key, e));
+    }
   });
 
   app.get<{ Querystring: { per_page?: string; page?: string } }>(
