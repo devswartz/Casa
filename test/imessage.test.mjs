@@ -1185,3 +1185,11 @@ test('sending emoji through BlueBubbles keeps every code point (ZWJ, surrogate p
     } finally { await browser.close(); await web.close(); await r.done(); }
   });
 }
+
+test('selected chat row draws no dot; unread dot stays on other rows', async () => {
+  const { readFileSync } = await import('node:fs');
+  const css = readFileSync(new URL('../web/assets/imessage.css', import.meta.url), 'utf8');
+  assert.match(css, /\.imrow\.on \.imdot\{background:none\}/);
+  assert.doesNotMatch(css, /\.imrow\.on \.imdot\{background:#fff\}/);
+  assert.match(css, /\.imdot\{[^}]*background:var\(--blue\)/);
+});

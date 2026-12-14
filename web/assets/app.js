@@ -6,49 +6,49 @@
  * it renders whatever /api/v1/rooms returns, so the curated list and the
  * policy decide what exists, never this file.
  */
-import './shell.js?v=81';   // desktop sidebar furniture, keyboard, service worker — see shell.js
-import { hueOf, svg } from './icons.js?v=81';
-import { labDetailHtml, labLibraryCardHtml, labOverviewHtml } from './lab-view.js?v=81';
-import { buildsCardHtml, buildsDetailHtml, shipSheetHtml } from './builds-view.js?v=81';
-import { maintCaseDetailHtml, maintHtml } from './maint-view.js?v=81';
-import { cameraDetailHtml, camerasHtml, liveHtml, olderHtml, playerHtml } from './cameras-view.js?v=81';
-import { SPEEDS, clockOf } from './timeline-view.js?v=81';
-import { doorFacts, settle, resultText } from './doors.js?v=81';
-import { moneyCategoryHtml, moneyHtml, moneyLockedHtml } from './money-view.js?v=81';
-import { appDetailHtml, appsHtml } from './apps-view.js?v=81';
-import { detailHtml } from './thing-view.js?v=81';
-import { clampLevel, createLevelControl, intent, levelFromX, levelOfState, thumbX } from './slider.js?v=81';
-import { createMoviesTab } from './movies-tab.js?v=81';
-import { apiHeaders } from './api-headers.js?v=81';
-import { createBooksTab } from './books-tab.js?v=81';
-import { createBooksPlayer } from './books-player.js?v=81';
-import { SECTION_KEY, pickSection, sectionOf, switcherHtml } from './media-view.js?v=81';
-import { createMapTab, standDownIfRevoked } from './map-view.js?v=81';
+import './shell.js?v=82';   // desktop sidebar furniture, keyboard, service worker — see shell.js
+import { hueOf, svg } from './icons.js?v=82';
+import { labDetailHtml, labLibraryCardHtml, labOverviewHtml } from './lab-view.js?v=82';
+import { buildsCardHtml, buildsDetailHtml, shipSheetHtml } from './builds-view.js?v=82';
+import { maintCaseDetailHtml, maintHtml } from './maint-view.js?v=82';
+import { cameraDetailHtml, camerasHtml, liveHtml, olderHtml, playerHtml } from './cameras-view.js?v=82';
+import { SPEEDS, clockOf } from './timeline-view.js?v=82';
+import { doorFacts, settle, resultText } from './doors.js?v=82';
+import { moneyCategoryHtml, moneyHtml, moneyLockedHtml } from './money-view.js?v=82';
+import { appDetailHtml, appsHtml } from './apps-view.js?v=82';
+import { detailHtml } from './thing-view.js?v=82';
+import { clampLevel, createLevelControl, intent, levelFromX, levelOfState, thumbX } from './slider.js?v=82';
+import { createMoviesTab } from './movies-tab.js?v=82';
+import { apiHeaders } from './api-headers.js?v=82';
+import { createBooksTab } from './books-tab.js?v=82';
+import { createBooksPlayer } from './books-player.js?v=82';
+import { SECTION_KEY, pickSection, sectionOf, switcherHtml } from './media-view.js?v=82';
+import { createMapTab, standDownIfRevoked } from './map-view.js?v=82';
 import {
   ago, askHtml, attachVerdict, composerHtml, composerModel, isHeic, MAX_IMAGES, extComposer, extHeadHtml, extViewState, agentOpen, latestTodos, listHtml, logHtml, machineName, md, mergeSessions, wakeButtonHtml, wakeResultHtml,
   browseRowsHtml, newHtml, newProjectHtml, sessionHeadHtml, todoHtml,
-} from './claude-view.js?v=81';
-import { archiveConfirm, archivedHtml, deleteConfirm, handoffDocHtml, handoffSheetHtml, handoffTarget, movedHtml } from './handoff-view.js?v=81';
-import { foldNeeds, needsCount, tabBadgeHtml, wireNeeds } from './needs-view.js?v=81';
-import { startBadge, badgeHtml as imBadgeHtml } from './imessage-badge.js?v=81';
-import { createNotifier } from './imessage-notify.js?v=81';
-import { defaultsHtml, teamPageHtml, teamStripHtml, workerHeadHtml } from './team-view.js?v=81';
-import { drainConfirm, machinesSectionHtml, pauseConfirm, updateConfirm } from './machines-view.js?v=81';
-import { followDom } from './claude-scroll.js?v=81';
-import { connLine, liveSocket } from './claude-live.js?v=81';
-import { DraftStore, draftKey, enterSends, guardComposerFocus, patchComposer, restoreText } from './composer.js?v=81';
-import { goBack, goTo, replaceWith } from './claude-nav.js?v=81';
-import { ChatCache, earlierQuery, syncQuery } from './claude-cache.js?v=81';
-import { askManagerDraft, composerChipsHtml, limitBanner, readAlongHtml, sessionSheetHtml } from './session-sheet.js?v=81';
-import { loadAgentPrefs, localAgentPrefs, pickAgentPrefs, saveAgentPrefs } from './agent-visibility.js?v=81';
-import { meterHtml, settingsHtml, sideUsageHtml, usageHtml } from './usage-view.js?v=81';
-import { alertsHtml } from './alerts-view.js?v=81';
-import { mountFun } from './fun-view.js?v=81';
+} from './claude-view.js?v=82';
+import { archiveConfirm, archivedHtml, deleteConfirm, handoffDocHtml, handoffSheetHtml, handoffTarget, movedHtml } from './handoff-view.js?v=82';
+import { foldNeeds, needsCount, tabBadgeHtml, wireNeeds } from './needs-view.js?v=82';
+import { startBadge, badgeHtml as imBadgeHtml } from './imessage-badge.js?v=82';
+import { createNotifier } from './imessage-notify.js?v=82';
+import { defaultsHtml, teamPageHtml, teamStripHtml, workerHeadHtml } from './team-view.js?v=82';
+import { drainConfirm, machinesSectionHtml, pauseConfirm, updateConfirm } from './machines-view.js?v=82';
+import { followDom } from './claude-scroll.js?v=82';
+import { connLine, liveSocket } from './claude-live.js?v=82';
+import { DraftStore, draftKey, enterSends, guardComposerFocus, patchComposer, restoreText } from './composer.js?v=82';
+import { goBack, goTo, replaceWith } from './claude-nav.js?v=82';
+import { ChatCache, earlierQuery, syncQuery } from './claude-cache.js?v=82';
+import { askManagerDraft, composerChipsHtml, limitBanner, readAlongHtml, sessionSheetHtml } from './session-sheet.js?v=82';
+import { loadAgentPrefs, localAgentPrefs, pickAgentPrefs, saveAgentPrefs } from './agent-visibility.js?v=82';
+import { meterHtml, settingsHtml, sideUsageHtml, usageHtml } from './usage-view.js?v=82';
+import { alertsHtml } from './alerts-view.js?v=82';
+import { mountFun } from './fun-view.js?v=82';
 /* Docs, History, Smart alerts and Wrapped are opened rarely, so they are NOT
    static imports: they load on first use (lazyView / lazyMount below) and stay
    out of the start-up download and the server's modulepreload list
    (src/static.ts). */
-import { archiveAllCopy, archiveItems, terminalsHtml, terminalsModel, wireSwipe } from './terminals-view.js?v=81';
+import { archiveAllCopy, archiveItems, terminalsHtml, terminalsModel, wireSwipe } from './terminals-view.js?v=82';
 
 const S = { me: null, data: null, states: new Map(), ws: null, view: 'home', route: 'home' };
 
@@ -1777,19 +1777,19 @@ const lazyMount = (load, what) => (...a) => load().then((mount) => mount(...a), 
   const h = a[0];
   if (h) h.innerHTML = `<p class="empty">${what} could not load (${esc(e?.message || e)}). Check the connection and reload Casa.</p>`;
 });
-const mountSmart = lazyMount(() => import('./smart-alerts-view.js?v=81').then((m) => m.mountSmart), 'Smart alerts');
-const mountWrapped = lazyMount(() => import('./wrapped-view.js?v=81').then((m) => m.mountWrapped), 'Wrapped');
+const mountSmart = lazyMount(() => import('./smart-alerts-view.js?v=82').then((m) => m.mountSmart), 'Smart alerts');
+const mountWrapped = lazyMount(() => import('./wrapped-view.js?v=82').then((m) => m.mountWrapped), 'Wrapped');
 /* Map → History (#map/history[/person[/day]]): its own module and map. */
 // Lab → Docs (docs/docs-reader.md). #docs and #docs/<root>/<path>[#section]; the path is
 // case-sensitive, so these routes are the one place the hash is not lower-cased.
-const DOCS = lazyView(() => import('./docs-view.js?v=81').then((m) => m.createDocs({ host: () => $('view-docs'), apiJson, go: (route) => { location.hash = route; } })), () => $('view-docs'));
+const DOCS = lazyView(() => import('./docs-view.js?v=82').then((m) => m.createDocs({ host: () => $('view-docs'), apiJson, go: (route) => { location.hash = route; } })), () => $('view-docs'));
 const routeKey = (h) => (/^(docs|imessage)(\/|$)/i.test(h) ? h.replace(/^imessage/i, 'imessage') : h.toLowerCase());
 // Lab → Library (docs/library.md): #library and #library/<id>[/<rev>]; ids are lower-case hex.
-const LIBRARY = lazyView(() => import('./library-view.js?v=81').then((m) => m.createLibrary({ host: () => $('view-library'), api, apiJson, go: (route) => { location.hash = route; } })), () => $('view-library'));
+const LIBRARY = lazyView(() => import('./library-view.js?v=82').then((m) => m.createLibrary({ host: () => $('view-library'), api, apiJson, go: (route) => { location.hash = route; } })), () => $('view-library'));
 // More → Messages (docs/imessage.md): #imessage[/<chat guid>|/new]. Chat guids keep their case (routeKey).
-const IMESSAGE = lazyView(() => import('./imessage-view.js?v=81').then((m) => m.createIMessage({ host: () => $('view-imessage'), notifier: IMNOTE, api, apiJson, go: (route) => { location.hash = route; } })), () => $('view-imessage'));
-const TV = lazyView(() => import('./tv-view.js?v=81').then((m) => m.createTv({ host: () => $('view-tv'), api, go: (route) => { location.hash = route; } })), () => $('view-tv'));
-const HISTORY = lazyView(() => import('./history-view.js?v=81').then((m) => m.createHistory({ host: () => $('view-history'), api, apiJson, go: (route) => { location.hash = route; } })), () => $('view-history'));
+const IMESSAGE = lazyView(() => import('./imessage-view.js?v=82').then((m) => m.createIMessage({ host: () => $('view-imessage'), notifier: IMNOTE, api, apiJson, go: (route) => { location.hash = route; } })), () => $('view-imessage'));
+const TV = lazyView(() => import('./tv-view.js?v=82').then((m) => m.createTv({ host: () => $('view-tv'), api, go: (route) => { location.hash = route; } })), () => $('view-tv'));
+const HISTORY = lazyView(() => import('./history-view.js?v=82').then((m) => m.createHistory({ host: () => $('view-history'), api, apiJson, go: (route) => { location.hash = route; } })), () => $('view-history'));
 
 /* ---------------------------------------------------------------- claude */
 /*

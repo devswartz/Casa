@@ -34,7 +34,7 @@ body[data-view="imessage"]{background:#090c12}
 .imrow.on .imprev,.imrow.on time{color:rgba(255,255,255,.85)}
 .imdot{flex:none;width:9px;height:9px;border-radius:50%;background:var(--blue);font-style:normal}
 .imdot.off{background:none}
-.imrow.on .imdot{background:#fff}
+.imrow.on .imdot{background:none}
 .imrtxt{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}
 .imrtop{display:flex;align-items:baseline;gap:6px}
 .imrtop b{flex:1;min-width:0;font-size:15px;font-weight:620;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
