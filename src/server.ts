@@ -36,6 +36,8 @@ import { isAgentImagegenPath, registerImagegenRoutes } from './imagegen-routes.j
 import { Harness } from './harness.js';
 import { isAgentHarnessPath, registerHarnessRoutes } from './harness-routes.js';
 import { isAgentWakePath, registerWakeAgentRoutes } from './wake-agent.js';
+import { isAgentVaultPath, registerVaultRoutes } from './vault-routes.js';
+import { parseVaultConfig, Vault } from './vault.js';
 import { parseRecipients } from './maint-kinds.js';
 import { registerPlaceAlertRoutes } from './place-alerts-routes.js';
 import { Messages } from './messages.js';
@@ -671,6 +673,8 @@ app.addHook('preHandler', async (req, reply) => {
   if (isAgentHarnessPath(req.method, req.url)) return;
   // And wake_pc's (src/wake-agent.ts).
   if (isAgentWakePath(req.method, req.url)) return;
+  // And casa-vault's read-only lookups (src/vault-routes.ts).
+  if (isAgentVaultPath(req.method, req.url)) return;
   // Apple build events carry their own credential (bearer, signed webhook or
   // per-app URL key; src/builds-routes.ts). Exact method+path match.
   if (isBuildEventsPath(req.method, req.url)) return;
@@ -1119,6 +1123,25 @@ if (claude) {
     runnerFor: (h) => { const a = authenticateRunner(h, claude.entries); return a.ok ? a.entry.id : null; },
     session: (sid) => { const r = claude.store.get(sid); return r ? { runner: r.runner, role: r.role, project: r.project, title: r.title } : null; },
     comfy: async (r) => (r === gen.runner ? (await gen.status()).comfy : null),
+  });
+  /* casa-vault (src/vault.ts, docs/vault.md): READ-ONLY vault lookups for team
+     sessions on any runner. The only vault login lives on this box, in
+     secrets/vault.json (CASA_VAULT_CONFIG_FILE), re-read at every unlock. */
+  const vaultFile = process.env.CASA_VAULT_CONFIG_FILE?.trim() || '/secrets/vault.json';
+  const vault = new Vault({
+    readConfig: () => {
+      let raw: string | null = null;
+      try { raw = readFileSync(vaultFile, 'utf8'); } catch { raw = null; }
+      return parseVaultConfig(raw, vaultFile === '/secrets/vault.json' ? 'secrets/vault.json' : vaultFile);
+    },
+    idleMs: (Number(process.env.CASA_VAULT_IDLE_MINUTES) || 10) * 60_000,
+    log: (m) => app.log.info(m),
+  });
+  app.addHook('onClose', async () => vault.close());
+  registerVaultRoutes(app, {
+    vault, audit,
+    runnerFor: (h) => { const a = authenticateRunner(h, claude.entries); return a.ok ? a.entry.id : null; },
+    session: (sid) => { const r = claude.store.get(sid); return r ? { runner: r.runner, role: r.role, project: r.project, title: r.title } : null; },
   });
   registerHarnessRoutes(app, {
     harness, audit,

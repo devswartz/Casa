@@ -1,0 +1,519 @@
+/*
+ * casa-vault: READ-ONLY access to Devon's Vaultwarden for casa's agents
+ * (docs/vault.md). The server holds the only login; no PC ever does.
+ *
+ * This file is the vault client: it speaks Vaultwarden's (Bitwarden's) HTTP
+ * API directly, with node:crypto, because the casa image has no `bw` CLI.
+ *
+ *   unlock  prelogin (KDF parameters) -> master key (PBKDF2-SHA256 or
+ *           Argon2id, salted with the e-mail) -> token (API key
+ *           `client_credentials`, or the password grant) -> /api/sync ->
+ *           the account key (AES-256-CBC + HMAC, the master key stretched
+ *           with HKDF-Expand) -> the RSA private key -> organisation keys.
+ *   read    names, usernames and URIs are decrypted into an in-memory index
+ *           for search; a secret field is decrypted only when asked for.
+ *   lock    after `idleMs` without a lookup every key, token and cipher is
+ *           dropped (Buffers zeroed). The next lookup unlocks again.
+ *
+ * Read-only by construction: the only requests are prelogin, token and
+ * GET /api/sync. Nothing here can write to the vault.
+ *
+ * Every failure is a VaultError with the reason (unreachable, refused login,
+ * wrong master password, not configured); never an empty answer. No secret
+ * value, password or token ever appears in an error message.
+ */
+import { argon2, createDecipheriv, createHash, createHmac, createPrivateKey, pbkdf2, privateDecrypt, constants, timingSafeEqual } from 'node:crypto';
+import { promisify } from 'node:util';
+
+const pbkdf2Async = promisify(pbkdf2);
+const argon2Async = promisify(argon2);
+
+export class VaultError extends Error {
+  constructor(public status: number, public code: string, message: string) { super(message); }
+}
+
+/** What the server needs, from /secrets/vault.json (or CASA_VAULT_CONFIG_FILE). */
+export interface VaultConfig {
+  server: string;
+  email: string;
+  /** The master password: needed to DECRYPT, whatever the login method. */
+  password: string;
+  /** A personal API key (Account settings -> Security -> Keys): avoids two-step login and new-device prompts. */
+  client_id?: string;
+  client_secret?: string;
+}
+
+/** Parse the config file's text. A missing or malformed file is `null` with the reason. */
+export function parseVaultConfig(raw: string | null, where: string): { config: VaultConfig | null; problem: string | null } {
+  if (raw === null) return { config: null, problem: `the vault is not configured on this server (no ${where}); see docs/vault.md` };
+  let j: Record<string, unknown>;
+  try { j = JSON.parse(raw) as Record<string, unknown>; } catch { return { config: null, problem: `${where} is not valid JSON; see docs/vault.md` }; }
+  const s = (k: string) => (typeof j[k] === 'string' ? (j[k] as string).trim() : '');
+  const missing = ['server', 'email', 'password'].filter((k) => !s(k));
+  if (missing.length) return { config: null, problem: `${where} lacks ${missing.join(', ')}; see docs/vault.md` };
+  const cid = s('client_id'); const csec = s('client_secret');
+  if (!!cid !== !!csec) return { config: null, problem: `${where} has only one of client_id / client_secret; give both or neither` };
+  // The password is used exactly as written (a master password may start or end with a space).
+  const password = j.password as string;
+  return { config: { server: s('server').replace(/\/+$/, ''), email: s('email'), password, ...(cid ? { client_id: cid, client_secret: csec } : {}) }, problem: null };
+}
+
+// ------------------------------------------------------------------ crypto ---
+
+/** A symmetric key: 32 bytes to encrypt, 32 to authenticate. */
+interface SymKey { enc: Buffer; mac: Buffer | null }
+
+const keyOf = (b: Buffer): SymKey => {
+  if (b.length === 64) return { enc: b.subarray(0, 32), mac: b.subarray(32, 64) };
+  if (b.length === 32) return { enc: b, mac: null };
+  throw new VaultError(502, 'bad_key', `a vault key has an unexpected length (${b.length} bytes)`);
+};
+
+/** HKDF-Expand (RFC 5869) with SHA-256, one block: Bitwarden stretches the master key this way, without the extract step. */
+export function hkdfExpand32(prk: Buffer, info: string): Buffer {
+  return createHmac('sha256', prk).update(Buffer.concat([Buffer.from(info, 'utf8'), Buffer.from([1])])).digest();
+}
+export function stretch(masterKey: Buffer): SymKey {
+  return { enc: hkdfExpand32(masterKey, 'enc'), mac: hkdfExpand32(masterKey, 'mac') };
+}
+
+export interface Kdf { kdf: number; iterations: number; memory?: number | null; parallelism?: number | null }
+
+/** The master key: PBKDF2-SHA256 (kdf 0) or Argon2id (kdf 1), salted with the lower-cased e-mail. */
+export async function masterKey(password: string, email: string, k: Kdf): Promise<Buffer> {
+  const salt = email.trim().toLowerCase();
+  if (k.kdf === 0) {
+    if (!(k.iterations >= 1)) throw new VaultError(502, 'bad_kdf', 'the vault reported no PBKDF2 iteration count');
+    return pbkdf2Async(Buffer.from(password, 'utf8'), Buffer.from(salt, 'utf8'), k.iterations, 32, 'sha256');
+  }
+  if (k.kdf === 1) {
+    const memory = Number(k.memory ?? 64) * 1024;
+    const parallelism = Number(k.parallelism ?? 4);
+    return argon2Async('argon2id', {
+      message: Buffer.from(password, 'utf8'), nonce: createHash('sha256').update(salt).digest(),
+      parallelism, tagLength: 32, memory, passes: k.iterations,
+    });
+  }
+  throw new VaultError(502, 'bad_kdf', `the account uses an unknown KDF (${k.kdf})`);
+}
+
+/** What the password grant sends instead of the password: PBKDF2(masterKey, password, 1). */
+export async function masterPasswordHash(mk: Buffer, password: string): Promise<string> {
+  return (await pbkdf2Async(mk, Buffer.from(password, 'utf8'), 1, 32, 'sha256')).toString('base64');
+}
+
+/** Decrypt a symmetric EncString ("2.iv|data|mac", or legacy "0.iv|data"). */
+export function decryptSym(enc: string, key: SymKey): Buffer {
+  const dot = enc.indexOf('.');
+  const type = dot > 0 ? Number(enc.slice(0, dot)) : 0;
+  const parts = (dot > 0 ? enc.slice(dot + 1) : enc).split('|');
+  if (type !== 2 && type !== 0) throw new VaultError(502, 'bad_cipher', `unsupported encryption type ${type}`);
+  const iv = Buffer.from(parts[0] ?? '', 'base64'); const data = Buffer.from(parts[1] ?? '', 'base64');
+  if (type === 2) {
+    if (!key.mac) throw new VaultError(502, 'bad_cipher', 'a key without a MAC half cannot open authenticated data');
+    const mac = Buffer.from(parts[2] ?? '', 'base64');
+    const want = createHmac('sha256', key.mac).update(iv).update(data).digest();
+    if (mac.length !== want.length || !timingSafeEqual(mac, want)) throw new VaultError(502, 'bad_mac', 'MAC check failed');
+  }
+  const d = createDecipheriv('aes-256-cbc', key.enc, iv);
+  return Buffer.concat([d.update(data), d.final()]);
+}
+
+/** Decrypt an asymmetric EncString ("4.data" RSA-OAEP-SHA1, "3.data" RSA-OAEP-SHA256) with the account's private key (DER, PKCS#8). */
+export function decryptRsa(enc: string, privateDer: Buffer): Buffer {
+  const dot = enc.indexOf('.');
+  const type = Number(enc.slice(0, dot));
+  const data = Buffer.from((enc.slice(dot + 1).split('|')[0]) ?? '', 'base64');
+  const hash = type === 3 || type === 5 ? 'sha256' : type === 4 || type === 6 ? 'sha1' : null;
+  if (!hash) throw new VaultError(502, 'bad_cipher', `unsupported key-wrapping type ${type}`);
+  const key = createPrivateKey({ key: privateDer, format: 'der', type: 'pkcs8' });
+  return privateDecrypt({ key, padding: constants.RSA_PKCS1_OAEP_PADDING, oaepHash: hash }, data);
+}
+
+// -------------------------------------------------------------------- TOTP ---
+
+function base32(s: string): Buffer {
+  const A = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+  const clean = s.toUpperCase().replace(/[\s=-]/g, '');
+  let bits = 0; let val = 0; const out: number[] = [];
+  for (const c of clean) {
+    const i = A.indexOf(c);
+    if (i < 0) throw new VaultError(422, 'bad_totp', 'the item\'s TOTP secret is not valid base32');
+    val = (val << 5) | i; bits += 5;
+    if (bits >= 8) { out.push((val >>> (bits - 8)) & 0xff); bits -= 8; }
+  }
+  return Buffer.from(out);
+}
+
+/** The current code for a stored TOTP (a bare base32 secret or an otpauth:// URI), like `bw get totp`. */
+export function totpNow(stored: string, nowMs: number): string {
+  let secret = stored.trim(); let digits = 6; let period = 30; let algo = 'sha1';
+  if (/^steam:\/\//i.test(secret)) throw new VaultError(422, 'bad_totp', 'Steam Guard codes are not supported');
+  if (/^otpauth:\/\//i.test(secret)) {
+    const u = new URL(secret);
+    secret = u.searchParams.get('secret') ?? '';
+    digits = Number(u.searchParams.get('digits') ?? 6) || 6;
+    period = Number(u.searchParams.get('period') ?? 30) || 30;
+    algo = (u.searchParams.get('algorithm') ?? 'SHA1').toLowerCase();
+    if (!['sha1', 'sha256', 'sha512'].includes(algo)) throw new VaultError(422, 'bad_totp', `unsupported TOTP algorithm ${algo}`);
+  }
+  const key = base32(secret);
+  const counter = Buffer.alloc(8);
+  counter.writeBigUInt64BE(BigInt(Math.floor(nowMs / 1000 / period)));
+  const h = createHmac(algo, key).update(counter).digest();
+  const off = h[h.length - 1]! & 0x0f;
+  const bin = ((h[off]! & 0x7f) << 24) | (h[off + 1]! << 16) | (h[off + 2]! << 8) | h[off + 3]!;
+  return String(bin % 10 ** digits).padStart(digits, '0');
+}
+
+// -------------------------------------------------------------------- data ---
+
+/** Lower-case the first letter of every key, recursively: Vaultwarden answers in camelCase or (older) PascalCase. */
+export function camel(v: unknown): unknown {
+  if (Array.isArray(v)) return v.map(camel);
+  if (v && typeof v === 'object') {
+    const o: Record<string, unknown> = {};
+    for (const [k, x] of Object.entries(v)) o[k.charAt(0).toLowerCase() + k.slice(1)] = camel(x);
+    return o;
+  }
+  return v;
+}
+
+export const TYPE_NAMES: Record<number, string> = { 1: 'login', 2: 'note', 3: 'card', 4: 'identity', 5: 'ssh_key' };
+
+/** A raw cipher from /api/sync (camelCased). Only the fields this file reads. */
+interface RawCipher {
+  id: string; type: number; name?: string | null; notes?: string | null; key?: string | null;
+  organizationId?: string | null; folderId?: string | null; deletedDate?: string | null; revisionDate?: string | null;
+  login?: { username?: string | null; password?: string | null; totp?: string | null; uris?: { uri?: string | null }[] | null } | null;
+  card?: Record<string, string | null> | null;
+  identity?: Record<string, string | null> | null;
+  sshKey?: { privateKey?: string | null; publicKey?: string | null; keyFingerprint?: string | null } | null;
+  fields?: { name?: string | null; value?: string | null; type?: number; linkedId?: number | null }[] | null;
+}
+
+/** One search hit. Never a secret: id, name, type, username, folder. */
+export interface VaultHit { id: string; name: string; type: string; username: string | null; folder: string | null }
+
+/** An item's description without any secret value: what it HAS, so the caller can ask for one field. */
+export interface VaultItemInfo extends VaultHit {
+  uris: string[]; organization: boolean; revision_date: string | null;
+  /** The field names `get --field` accepts for this item (built-in ones that are set, then custom field names). */
+  fields: string[];
+}
+
+interface Indexed { raw: RawCipher; hit: VaultHit; uris: string[]; key: SymKey }
+
+/** Built-in field names, by item type, to the raw path that holds them. */
+const BUILTIN: Record<string, (c: RawCipher) => string | null | undefined> = {
+  username: (c) => c.login?.username,
+  password: (c) => c.login?.password,
+  totp: (c) => c.login?.totp,
+  notes: (c) => c.notes,
+  cardholder: (c) => c.card?.cardholderName,
+  brand: (c) => c.card?.brand,
+  number: (c) => c.card?.number,
+  exp_month: (c) => c.card?.expMonth,
+  exp_year: (c) => c.card?.expYear,
+  code: (c) => c.card?.code,
+  private_key: (c) => c.sshKey?.privateKey,
+  public_key: (c) => c.sshKey?.publicKey,
+  fingerprint: (c) => c.sshKey?.keyFingerprint,
+};
+/** Linked custom fields point at a built-in one (Bitwarden's LinkedId values for logins and cards). */
+const LINKED: Record<number, string> = { 100: 'username', 101: 'password', 300: 'cardholder', 301: 'exp_month', 302: 'exp_year', 303: 'code', 304: 'brand', 305: 'number' };
+
+export interface VaultOptions {
+  /** Re-read on every unlock, so a fixed file needs no restart. */
+  readConfig: () => { config: VaultConfig | null; problem: string | null };
+  fetch?: typeof fetch;
+  now?: () => number;
+  /** Lock (drop every key) after this long without a lookup. */
+  idleMs?: number;
+  /** Re-sync when the copy in memory is older than this. */
+  syncMaxAgeMs?: number;
+  timeoutMs?: number;
+  log?: (m: string) => void;
+}
+
+interface Unlocked {
+  cfg: VaultConfig; mk: Buffer; userKey: SymKey; orgKeys: Map<string, SymKey>;
+  token: string; tokenExpires: number;
+  syncedAt: number; items: Map<string, Indexed>;
+}
+
+const DEVICE_TYPE = 25; // Linux CLI
+
+/** A stable device id per account, so Vaultwarden sees one device, not a new one per unlock. */
+function deviceId(email: string): string {
+  const h = createHash('sha256').update(`casa-vault:${email.toLowerCase()}`).digest('hex');
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-a${h.slice(17, 20)}-${h.slice(20, 32)}`;
+}
+
+const wipe = (k: SymKey | null | undefined) => { if (k) { k.enc.fill(0); k.mac?.fill(0); } };
+
+export class Vault {
+  private st: Unlocked | null = null;
+  private pending: Promise<Unlocked> | null = null;
+  private last = 0;
+  private timer: ReturnType<typeof setInterval> | null = null;
+  private lastError: { at: number; reason: string } | null = null;
+  readonly idleMs: number; readonly syncMaxAgeMs: number;
+  private f: typeof fetch; private now: () => number;
+
+  constructor(private o: VaultOptions) {
+    this.idleMs = o.idleMs ?? 10 * 60_000;
+    this.syncMaxAgeMs = o.syncMaxAgeMs ?? 60_000;
+    this.f = o.fetch ?? fetch;
+    this.now = o.now ?? Date.now;
+  }
+
+  /** For the status route and tests: never a secret. */
+  status(): { configured: boolean; problem: string | null; unlocked: boolean; items: number | null; synced_at: number | null; idle_lock_seconds: number; last_error: { at: number; reason: string } | null } {
+    const c = this.o.readConfig();
+    return { configured: !!c.config, problem: c.problem, unlocked: !!this.st, items: this.st ? this.st.items.size : null, synced_at: this.st?.syncedAt ?? null, idle_lock_seconds: Math.round(this.idleMs / 1000), last_error: this.lastError };
+  }
+
+  /** Drop every key and the decrypted index. */
+  lock(): void {
+    const s = this.st;
+    this.st = null;
+    if (!s) return;
+    s.mk.fill(0); wipe(s.userKey);
+    for (const k of s.orgKeys.values()) wipe(k);
+    for (const i of s.items.values()) wipe(i.key);
+    s.items.clear(); s.orgKeys.clear(); s.token = '';
+    if (this.timer) { clearInterval(this.timer); this.timer = null; }
+    this.o.log?.('vault: locked');
+  }
+
+  close(): void { this.lock(); }
+
+  private armIdle(): void {
+    if (this.timer) return;
+    this.timer = setInterval(() => { if (this.st && this.now() - this.last >= this.idleMs) this.lock(); }, Math.min(30_000, Math.max(1000, Math.floor(this.idleMs / 4))));
+    this.timer.unref?.();
+  }
+
+  private async req(url: string, init: RequestInit, what: string): Promise<unknown> {
+    let r: Response;
+    try {
+      r = await this.f(url, { ...init, signal: AbortSignal.timeout(this.o.timeoutMs ?? 20_000) });
+    } catch (e) {
+      const m = (e as Error)?.name === 'TimeoutError' ? `no answer within ${Math.round((this.o.timeoutMs ?? 20_000) / 1000)} s` : String((e as Error)?.message ?? e);
+      throw new VaultError(502, 'unreachable', `the vault (${new URL(url).host}) is unreachable during ${what}: ${m}`);
+    }
+    const text = await r.text().catch(() => '');
+    let body: unknown = null;
+    try { body = text ? JSON.parse(text) : null; } catch { /* not JSON */ }
+    if (!r.ok) {
+      // Bitwarden's error shapes: {error, error_description}, {message}, {ErrorModel:{Message}}. Never echo the request.
+      const b = camel(body) as Record<string, unknown> | null;
+      const msg = String(b?.error_description ?? b?.message ?? (b?.errorModel as { message?: string } | undefined)?.message ?? b?.error ?? text.slice(0, 120) ?? '').slice(0, 200);
+      if (what === 'login' && (b?.twoFactorProviders || b?.twoFactorProviders2)) {
+        throw new VaultError(502, 'two_factor', 'the vault asks for two-step login; give the server an API key (client_id/client_secret, docs/vault.md) instead of the password grant');
+      }
+      throw new VaultError(502, what === 'login' ? 'login_refused' : 'vault_error', `the vault answered ${r.status} during ${what}${msg ? `: ${msg}` : ''}`);
+    }
+    if (body === null) throw new VaultError(502, 'vault_error', `the vault sent an unreadable reply during ${what}`);
+    return camel(body);
+  }
+
+  private async login(cfg: VaultConfig, mk: Buffer | null): Promise<{ token: string; expires: number; mk: Buffer }> {
+    const base = cfg.server;
+    let pre: Record<string, unknown>;
+    try {
+      pre = await this.req(`${base}/identity/accounts/prelogin`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email: cfg.email }) }, 'prelogin') as Record<string, unknown>;
+    } catch (e) {
+      if (!(e instanceof VaultError) || e.code !== 'vault_error') throw e;
+      pre = await this.req(`${base}/api/accounts/prelogin`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email: cfg.email }) }, 'prelogin') as Record<string, unknown>;
+    }
+    const key = mk ?? await masterKey(cfg.password, cfg.email, { kdf: Number(pre.kdf ?? 0), iterations: Number(pre.kdfIterations), memory: pre.kdfMemory as number | null, parallelism: pre.kdfParallelism as number | null });
+    const form = new URLSearchParams({ scope: 'api', deviceType: String(DEVICE_TYPE), deviceIdentifier: deviceId(cfg.email), deviceName: 'casa-vault' });
+    if (cfg.client_id) {
+      form.set('grant_type', 'client_credentials'); form.set('client_id', cfg.client_id); form.set('client_secret', cfg.client_secret ?? '');
+    } else {
+      form.set('grant_type', 'password'); form.set('client_id', 'cli'); form.set('username', cfg.email);
+      form.set('password', await masterPasswordHash(key, cfg.password));
+    }
+    const t = await this.req(`${base}/identity/connect/token`, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json', 'device-type': String(DEVICE_TYPE) }, body: form.toString() }, 'login') as Record<string, unknown>;
+    const token = typeof t.access_token === 'string' ? t.access_token : '';
+    if (!token) throw new VaultError(502, 'login_refused', 'the vault accepted the login but sent no access token');
+    return { token, expires: this.now() + Math.max(60, Number(t.expires_in ?? 3600) - 60) * 1000, mk: key };
+  }
+
+  private async sync(s: Pick<Unlocked, 'token' | 'cfg'>): Promise<Record<string, unknown>> {
+    return await this.req(`${s.cfg.server}/api/sync?excludeDomains=true`, { headers: { authorization: `Bearer ${s.token}`, accept: 'application/json' } }, 'sync') as Record<string, unknown>;
+  }
+
+  /** Build the unlocked state from a sync reply: keys, then the index. */
+  private build(cfg: VaultConfig, mk: Buffer, token: string, tokenExpires: number, data: Record<string, unknown>, prev: Unlocked | null): Unlocked {
+    const profile = (data.profile ?? {}) as { key?: string; privateKey?: string; organizations?: { id: string; key?: string }[] };
+    let userKey = prev?.userKey ?? null;
+    if (!userKey) {
+      if (!profile.key) throw new VaultError(502, 'vault_error', 'the vault sent no account key');
+      try { userKey = keyOf(decryptSym(profile.key, stretch(mk))); } catch (e) {
+        if (e instanceof VaultError && e.code === 'bad_mac') throw new VaultError(502, 'unlock_failed', 'the vault could not be unlocked: the master password in the server\'s vault config is wrong');
+        throw e;
+      }
+    }
+    const orgKeys = new Map<string, SymKey>();
+    const orgs = profile.organizations ?? [];
+    if (orgs.some((o) => o.key)) {
+      if (!profile.privateKey) throw new VaultError(502, 'vault_error', 'the account belongs to organisations but the vault sent no private key');
+      const der = decryptSym(profile.privateKey, userKey);
+      for (const o of orgs) if (o.key) orgKeys.set(o.id, keyOf(decryptRsa(o.key, der)));
+      der.fill(0);
+    }
+    if (prev) {
+      // The old copy's per-item and organisation keys go; the account key is reused.
+      const shared = new Set<SymKey>([prev.userKey, ...prev.orgKeys.values()]);
+      for (const i of prev.items.values()) if (!shared.has(i.key)) wipe(i.key);
+      for (const k of prev.orgKeys.values()) wipe(k);
+    }
+    const str = (enc: string | null | undefined, k: SymKey) => (enc ? decryptSym(enc, k).toString('utf8') : null);
+    const folders = new Map<string, string>();
+    for (const f of (data.folders ?? []) as { id: string; name?: string }[]) {
+      try { const n = str(f.name, userKey); if (n) folders.set(f.id, n); } catch { /* an unreadable folder name is just not shown */ }
+    }
+    const items = new Map<string, Indexed>();
+    let bad = 0;
+    for (const c of (data.ciphers ?? []) as RawCipher[]) {
+      if (c.deletedDate) continue;
+      try {
+        const outer = c.organizationId ? orgKeys.get(c.organizationId) : userKey;
+        if (!outer) { bad++; continue; }
+        const key = c.key ? keyOf(decryptSym(c.key, outer)) : outer;
+        const name = str(c.name, key) ?? '';
+        const username = c.type === 1 ? str(c.login?.username, key) : null;
+        const uris = c.type === 1 ? (c.login?.uris ?? []).map((u) => str(u.uri, key)).filter((u): u is string => !!u) : [];
+        items.set(c.id, { raw: c, key, uris, hit: { id: c.id, name, type: TYPE_NAMES[c.type] ?? String(c.type), username, folder: c.folderId ? folders.get(c.folderId) ?? null : null } });
+      } catch { bad++; }
+    }
+    if (bad) this.o.log?.(`vault: ${bad} item(s) could not be decrypted and are left out`);
+    return { cfg, mk, userKey, orgKeys, token, tokenExpires, syncedAt: this.now(), items };
+  }
+
+  /** Unlocked and fresh (synced within syncMaxAgeMs), or a VaultError with the reason. */
+  private async ready(): Promise<Unlocked> {
+    // Idle past the limit: locked now, even if the timer has not fired yet.
+    if (this.st && !this.pending && this.now() - this.last >= this.idleMs) this.lock();
+    this.last = this.now();
+    const s = this.st;
+    if (s && this.now() - s.syncedAt < this.syncMaxAgeMs) return s;
+    if (!this.pending) {
+      this.pending = (async () => {
+        try {
+          const out = s ? await this.refresh(s) : await this.unlock();
+          this.st = out; this.lastError = null; this.armIdle();
+          return out;
+        } catch (e) {
+          const err = e instanceof VaultError ? e : new VaultError(502, 'vault_error', `vault failure: ${String((e as Error)?.message ?? e).slice(0, 200)}`);
+          this.lastError = { at: this.now(), reason: err.message };
+          // A failed refresh does not keep serving the old copy: fail visibly.
+          if (s) this.lock();
+          throw err;
+        } finally { this.pending = null; }
+      })();
+    }
+    return this.pending;
+  }
+
+  private async unlock(): Promise<Unlocked> {
+    const { config, problem } = this.o.readConfig();
+    if (!config) throw new VaultError(503, 'not_configured', problem ?? 'the vault is not configured on this server; see docs/vault.md');
+    const l = await this.login(config, null);
+    const data = await this.sync({ cfg: config, token: l.token });
+    try { return this.build(config, l.mk, l.token, l.expires, data, null); } catch (e) { l.mk.fill(0); throw e; }
+  }
+
+  private async refresh(s: Unlocked): Promise<Unlocked> {
+    let token = s.token; let expires = s.tokenExpires;
+    if (this.now() >= expires) { const l = await this.login(s.cfg, s.mk); token = l.token; expires = l.expires; }
+    let data: Record<string, unknown>;
+    try { data = await this.sync({ cfg: s.cfg, token }); } catch (e) {
+      if (!(e instanceof VaultError) || !/ 401 /.test(e.message)) throw e;
+      const l = await this.login(s.cfg, s.mk); token = l.token; expires = l.expires;
+      data = await this.sync({ cfg: s.cfg, token });
+    }
+    return this.build(s.cfg, s.mk, token, expires, data, s);
+  }
+
+  /** Items whose name, username, URI or folder contains every word of `q` (case-insensitive), names first. */
+  async search(q: string, limit = 50): Promise<{ items: VaultHit[]; total: number }> {
+    const words = q.toLowerCase().split(/\s+/).filter(Boolean);
+    if (!words.length) throw new VaultError(400, 'invalid', 'give something to search for');
+    const s = await this.ready();
+    const hits: { h: VaultHit; rank: number }[] = [];
+    for (const i of s.items.values()) {
+      const name = i.hit.name.toLowerCase();
+      const hay = [name, i.hit.username ?? '', i.hit.folder ?? '', ...i.uris].join('\n').toLowerCase();
+      if (!words.every((w) => hay.includes(w))) continue;
+      hits.push({ h: i.hit, rank: name === q.toLowerCase().trim() ? 0 : words.every((w) => name.includes(w)) ? 1 : 2 });
+    }
+    hits.sort((a, b) => a.rank - b.rank || a.h.name.localeCompare(b.h.name));
+    return { items: hits.slice(0, limit).map((x) => x.h), total: hits.length };
+  }
+
+  /** One item by exact id, or by exact name (case-insensitive) when that name is unique. */
+  private find(s: Unlocked, ref: string): Indexed {
+    const r = ref.trim();
+    if (!r) throw new VaultError(400, 'invalid', 'give an item name or id');
+    const byId = s.items.get(r) ?? s.items.get(r.toLowerCase());
+    if (byId) return byId;
+    const named = [...s.items.values()].filter((i) => i.hit.name.toLowerCase() === r.toLowerCase());
+    if (named.length === 1) return named[0]!;
+    const list = (xs: Indexed[]) => xs.slice(0, 10).map((i) => `${i.hit.id} ${JSON.stringify(i.hit.name)}${i.hit.username ? ` (${i.hit.username})` : ''}`).join('; ');
+    if (named.length > 1) throw Object.assign(new VaultError(409, 'ambiguous', `${named.length} items are named ${JSON.stringify(r)}; use the id: ${list(named)}`), { matches: named.slice(0, 10).map((i) => i.hit) });
+    const near = [...s.items.values()].filter((i) => i.hit.name.toLowerCase().includes(r.toLowerCase()));
+    throw Object.assign(new VaultError(404, 'not_found', `no item named or with id ${JSON.stringify(r)}${near.length ? `; did you mean: ${list(near)}` : ''}`), { matches: near.slice(0, 10).map((i) => i.hit) });
+  }
+
+  private fieldNames(i: Indexed): string[] {
+    const c = i.raw; const out: string[] = [];
+    for (const [k, get] of Object.entries(BUILTIN)) if (get(c)) out.push(k);
+    if (i.uris.length) out.push('uri', 'uris');
+    for (const f of c.fields ?? []) {
+      try { const n = f.name ? decryptSym(f.name, i.key).toString('utf8') : ''; if (n) out.push(n); } catch { /* unreadable name: skipped */ }
+    }
+    return out;
+  }
+
+  /** The item's description: no secret values. */
+  async info(ref: string): Promise<VaultItemInfo> {
+    const s = await this.ready();
+    const i = this.find(s, ref);
+    return { ...i.hit, uris: i.uris, organization: !!i.raw.organizationId, revision_date: i.raw.revisionDate ?? null, fields: this.fieldNames(i) };
+  }
+
+  /** One field's value, decrypted now. `totp` is the CURRENT code; `uri` the first URI, `uris` all of them (one per line). */
+  async field(ref: string, field: string): Promise<{ item: VaultHit; field: string; value: string }> {
+    const s = await this.ready();
+    const i = this.find(s, ref);
+    const f = field.trim();
+    if (!f) throw new VaultError(400, 'invalid', 'give a field name');
+    const dec = (enc: string | null | undefined) => (enc ? decryptSym(enc, i.key).toString('utf8') : null);
+    const fl = f.toLowerCase().replace(/-/g, '_');
+    let value: string | null = null; let found = false;
+    if (fl === 'name') { value = i.hit.name; found = true; }
+    else if (fl === 'uri' || fl === 'url') { value = i.uris[0] ?? null; found = true; }
+    else if (fl === 'uris' || fl === 'urls') { value = i.uris.length ? i.uris.join('\n') : null; found = true; }
+    else if (fl === 'totp') { const t = dec(i.raw.login?.totp); value = t ? totpNow(t, this.now()) : null; found = true; }
+    else if (fl === 'note') { value = dec(i.raw.notes); found = true; }
+    else if (BUILTIN[fl]) { value = dec(BUILTIN[fl]!(i.raw)); found = true; }
+    if (!found) {
+      // A custom field: exact name first, then a unique case-insensitive match.
+      const custom = (i.raw.fields ?? []).map((x) => ({ x, name: dec(x.name) ?? '' }));
+      let m = custom.filter((c) => c.name === f);
+      if (!m.length) m = custom.filter((c) => c.name.toLowerCase() === f.toLowerCase());
+      if (m.length > 1) throw new VaultError(409, 'ambiguous', `${m.length} custom fields on ${JSON.stringify(i.hit.name)} are named ${JSON.stringify(f)}`);
+      const c = m[0];
+      if (!c) throw new VaultError(404, 'no_field', `${JSON.stringify(i.hit.name)} has no field ${JSON.stringify(f)}; it has: ${this.fieldNames(i).join(', ') || 'none'}`);
+      if (c.x.type === 3 && c.x.linkedId != null) { const to = LINKED[c.x.linkedId]; value = to && BUILTIN[to] ? dec(BUILTIN[to]!(i.raw)) : null; }
+      else value = dec(c.x.value);
+      found = true;
+    }
+    if (value === null || value === '') throw new VaultError(404, 'empty_field', `${JSON.stringify(i.hit.name)} has no ${f} set; it has: ${this.fieldNames(i).join(', ') || 'none'}`);
+    return { item: i.hit, field: f, value };
+  }
+}
