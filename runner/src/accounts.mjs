@@ -499,7 +499,7 @@ export class AccountBook {
     for (const n of this.names) {
       if (j.fp?.[n]) this.fp.set(n, j.fp[n]);
       if (Array.isArray(j.snaps?.[n])) this.snaps.set(n, j.snaps[n]);
-      if (j.usage?.[n]) this.usage.set(n, j.usage[n]);
+      if (j.usage?.[n]) this.usage.set(n, { ...j.usage[n], windows: this.strip5(n, j.usage[n].windows) });
       if (j.faults?.[n]) this.faults.set(n, j.faults[n]);
     }
     for (const [sid, n] of Object.entries(j.sessions ?? {})) if (this.names.includes(n)) this.sessions.set(sid, n);
@@ -598,12 +598,27 @@ export class AccountBook {
 
   // ------------------------------------------------------------ usage ---
   /**
+   * An account configured with `"fiveHourLimit": false` has NO 5-hour window as far as routing goes
+   * (Devon, 2026-12-14: stavro works like personal on Ultra, which reports none): the five_hour
+   * reading is dropped wherever one enters (probe, rate_limit_event, saved state, a turn's limit),
+   * so it is never gated, excluded, reserved against, filled or shown.
+   */
+  noFiveHour(name) { return this.o.accounts.find((a) => a.name === name)?.fiveHourLimit === false; }
+  /** `windows` without its five_hour entry when `name` has no 5-hour limit; the same object otherwise. */
+  strip5(name, windows) {
+    if (!windows || !this.noFiveHour(name) || !('five_hour' in windows)) return windows;
+    const { five_hour: _drop, ...rest } = windows;
+    return rest;
+  }
+
+  /**
    * A reading for `name` (from a session's rate_limit_event or a probe).
    * Returns { mismatch: otherName } when it carries another account's
    * fingerprint — the caller faults the session; the reading is NOT recorded.
    */
   note(name, windows) {
     if (!this.names.includes(name) || !windows) return {};
+    windows = this.strip5(name, windows);
     const now = this.now();
     const r7 = windows.seven_day?.resetsAt;
     const acct = this.o.accounts.find((a) => a.name === name);
@@ -741,6 +756,7 @@ export class AccountBook {
   noteLimit(name, { resetsAt, type } = {}) {
     if (!this.names.includes(name) || !Number.isFinite(resetsAt)) return;
     const key = type === 'seven_day' || type === 'seven_day_opus' || type === 'seven_day_sonnet' ? 'seven_day' : 'five_hour';
+    if (key === 'five_hour' && this.noFiveHour(name)) return;
     const u = this.usage.get(name) ?? { windows: {}, at: this.now() };
     const prev = u.windows[key] ?? {};
     this.usage.set(name, { ...u, windows: { ...u.windows, [key]: { ...prev, utilization: Math.max(prev.utilization ?? 0, 1), resetsAt, status: 'rejected' } } });

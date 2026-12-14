@@ -85,6 +85,16 @@ Reasons (on the session's stream and casa's `account_reason`), for example:
 - `personal: work's 5h window is full (95%, ceiling 92%), so personal (its week resets in 5 d with 70% unused)`
 - `work: personal has no token on this PC, so work (its week resets in 3 d with 70% unused)`
 
+**An account with no 5-hour limit** (2026-12-14, Devon: "Stavro also works like
+personal, with no 5h limit"). Nothing in the code names personal: it has no 5-hour
+limit only because Ultra reports no `five_hour` window, and an absent window is no
+limit. Stavro does report one, so the runner config marks it:
+`{ "name": "stavro", "tokenFile": "...", "fiveHourLimit": false }`. The book then drops
+its `five_hour` reading on entry (probe, rate_limit_event, saved state, a 5-hour
+limit from a turn), so the 92 % gate, 97.5 % exclusion, reservation and 5h display
+never apply; the weekly gates and pressure do. `work` is unchanged (no flag).
+Needs a runner update on the machines that hold the account.
+
 Decision table (work's 5-hour window resets in 2 h; personal is Ultra, no 5-hour window):
 
 | Work | Personal | Picked | Why |

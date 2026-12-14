@@ -866,6 +866,7 @@ export class Runner {
    * casa files everything under), so a casa restart shows them at once.
    */
   noteUsage(windows, account = this.legacy, sid = null) {
+    windows = this.book.strip5(account, windows);
     const r = this.book.note(account, windows);
     if (r.mismatch) {
       const s = sid ? this.live(sid) : null;

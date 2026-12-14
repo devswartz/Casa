@@ -126,7 +126,7 @@ export function parseAccounts(c, deprecated = []) {
     if (!Array.isArray(c.accounts) || !c.accounts.length) throw new Error('runner config: "accounts" must be a non-empty list');
     list = c.accounts.map((a) => {
       if (!a?.name || !a?.tokenFile) throw new Error('runner config: each account needs a name and a tokenFile');
-      return { name: String(a.name), tokenFile: String(a.tokenFile), ...(a.allowSharedReset === true ? { allowSharedReset: true } : {}) };
+      return { name: String(a.name), tokenFile: String(a.tokenFile), ...(a.allowSharedReset === true ? { allowSharedReset: true } : {}), ...(a.fiveHourLimit === false ? { fiveHourLimit: false } : {}) };
     });
     checkAccounts(list);
     if (c.account != null) deprecated.push(`runner config: "account": ${JSON.stringify(String(c.account)).slice(0, 40)} is deprecated and ignored: there is no default account, every session is picked by availability (remove the key)`);

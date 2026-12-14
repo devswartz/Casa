@@ -487,3 +487,46 @@ test('runner: an older casa still gets the legacy hello fields it checked (accou
   assert.equal(hello.accounts.default, 'personal');
   assert.ok(hello.accounts.accounts.every((a) => !('default' in a)));
 });
+
+// ------------------------------------------- "fiveHourLimit": false ---
+// Devon, 2026-12-14: stavro works like personal on Ultra (no 5-hour window).
+
+test('fiveHourLimit:false: the 5-hour reading is dropped, so no gate, exclusion or limit; work unchanged', () => {
+  const accounts = [{ name: 'personal', tokenFile: '/p' }, { name: 'work', tokenFile: '/w' }, { name: 'stavro', tokenFile: '/s', fiveHourLimit: false }];
+  const tokens = { ...TOKENS, stavro: tok('S') };
+  const { b } = book({ tokens, accounts });
+  const full = (u7, r7) => ({ five_hour: { utilization: 0.99, resetsAt: T0 / 1000 + 3600, status: 'allowed' }, seven_day: { utilization: u7, resetsAt: r7, status: 'allowed' } });
+  const R_S = Date.UTC(2026, 11, 5, 3) / 1000;
+  b.note('stavro', full(0.2, R_S));
+  b.note('work', full(0.2, R_WORK));
+  const s = b.evaluateNow('stavro');
+  assert.equal(s.hard, false, 'a 99% 5-hour reading does not exclude stavro');
+  assert.equal(s.u5, null);
+  assert.equal(s.r5, null);
+  assert.equal(b.limitOf('stavro'), null);
+  assert.equal(b.usage.get('stavro').windows.five_hour, undefined);
+  assert.equal(b.evaluateNow('work').hard, true, 'work still has its 5-hour gate');
+  assert.match(b.evaluateNow('work').why, /5-hour/);
+  // A turn that ended on a 5-hour limit is ignored for stavro, recorded for work.
+  b.noteLimit('stavro', { resetsAt: T0 / 1000 + 3600, type: 'five_hour' });
+  assert.equal(b.limitOf('stavro'), null);
+  // A week limit still counts.
+  b.noteLimit('stavro', { resetsAt: T0 / 1000 + 3600, type: 'seven_day' });
+  assert.equal(b.limitOf('stavro')?.key, 'seven_day');
+});
+
+test('fiveHourLimit:false: saved state with a 5-hour window is stripped on load; config parses the flag', async () => {
+  const { mkdtempSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { parseAccounts } = await import('../src/config.mjs');
+  const f = join(mkdtempSync(join(tmpdir(), 'acct-')), 'state.json');
+  writeFileSync(f, JSON.stringify({ usage: { stavro: { at: T0, windows: win(0.3, R_PERSONAL, 0.99) } } }));
+  const { b } = book({ tokens: { ...TOKENS, stavro: tok('S') }, statePath: f, accounts: [{ name: 'personal', tokenFile: '/p' }, { name: 'stavro', tokenFile: '/s', fiveHourLimit: false }] });
+  assert.equal(b.usage.get('stavro').windows.five_hour, undefined);
+  assert.ok(b.usage.get('stavro').windows.seven_day);
+  const l = parseAccounts({ accounts: [{ name: 'a', tokenFile: '/a' }, { name: 'b', tokenFile: '/b', fiveHourLimit: false }, { name: 'c', tokenFile: '/c', fiveHourLimit: true }] });
+  assert.equal(l[0].fiveHourLimit, undefined);
+  assert.equal(l[1].fiveHourLimit, false);
+  assert.equal(l[2].fiveHourLimit, undefined);
+});

@@ -1264,6 +1264,15 @@ keeps workers off A until A's token file changes. Two real accounts can share a
 reset by coincidence; `"allowSharedReset": true` on the account turns the check
 off for it, deliberately.
 
+`"fiveHourLimit": false` on an account says it has **no 5-hour window** (Devon,
+2026-12-14: stavro works like personal on Ultra). Personal needs no flag: its
+API simply reports no `five_hour` window, and routing already treats an absent
+5-hour reading as no limit. For an account that DOES report one, the flag makes
+the book drop the `five_hour` reading wherever it enters (probe, rate_limit_event,
+saved state, a turn's 5-hour limit), so the 92 % gate, the 97.5 % exclusion, the
+start reservation, work's fill preference and the 5-hour display never see it.
+The week still counts. Default: absent = the window applies (work unchanged).
+
 Config (old single-account configs keep working unchanged; an `"account"`
 key beside `"accounts"` loads, is ignored and logs one deprecation line):
 
