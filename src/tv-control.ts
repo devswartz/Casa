@@ -56,8 +56,12 @@ export interface TvControlConfig extends TvConfig {
   boxSleep: boolean;
   /** How long to wait for the box's launcher after switching on, ms. */
   boxWakeWaitMs: number;
-  /** Gap between launcher checks while waiting, ms. */
+  /** Gap between /v1/health checks while the box wakes, ms (cheap: 1 s). */
   boxWakePollMs: number;
+  /** One /v1/health check while waking gives up after this long, ms (a sleeping box would otherwise hold it for 10 s). */
+  boxProbeMs: number;
+  /** Gap between checks of the box's own TV handling (tv_wait) and of the TV going off, ms. */
+  boxTvPollMs: number;
   /** After the launcher answers, how long the box gets to turn the TV on and pick its input itself, ms. */
   boxTvWaitMs: number;
   /** After "sleep now", how long the TV gets to read off before casa turns it off itself, ms. */
@@ -91,7 +95,9 @@ export function tvControlConfigFromEnv(e: NodeJS.ProcessEnv = process.env, file:
     boxWakeResendMs: Math.max(1, n(e.CASA_TV_BOX_WAKE_RESEND_MS, 10_000)),
     boxSleep: /^(1|true|yes|on)$/i.test(String(e.CASA_TV_BOX_SLEEP ?? file.box_sleep ?? '')),
     boxWakeWaitMs: n(e.CASA_TV_BOX_WAKE_WAIT_MS, 90_000),
-    boxWakePollMs: Math.max(1, n(e.CASA_TV_BOX_WAKE_POLL_MS, 3_000)),
+    boxWakePollMs: Math.max(1, n(e.CASA_TV_BOX_WAKE_POLL_MS, 1_000)),
+    boxProbeMs: Math.max(1, n(e.CASA_TV_BOX_PROBE_MS, 1_500)),
+    boxTvPollMs: Math.max(1, n(e.CASA_TV_BOX_TV_POLL_MS, 2_000)),
     boxTvWaitMs: n(e.CASA_TV_BOX_TV_WAIT_MS, 25_000),
     boxOffWaitMs: n(e.CASA_TV_BOX_OFF_WAIT_MS, 10_000),
   };
@@ -217,7 +223,7 @@ export type Wol = (mac: string, targets: WolTarget[]) => Promise<number>;
  * which runner sent it and how many datagrams; rejects with the reason it could not.
  */
 export type WolRelay = (a: { mac: string; broadcast: string; ip: string }, waker: string) => Promise<{ by: string; sent: number }>;
-/** Rounds of packets sent at once when a wake starts, this far apart (ms). */
+/** Rounds of packets sent when a wake starts: at +0, +1 s, +2 s (then one every boxWakeResendMs). */
 export const WOL_BURST = 3;
 export const WOL_BURST_GAP_MS = 1_000;
 
@@ -295,7 +301,7 @@ export class TvControl {
 
   // ------------------------------------------------------------ launcher ---
 
-  private async launcher(method: 'GET' | 'POST', path: string, body?: unknown): Promise<Record<string, any>> {
+  private async launcher(method: 'GET' | 'POST', path: string, body?: unknown, timeoutMs = 10_000): Promise<Record<string, any>> {
     if (!this.capabilities().launcher) throw this.fail('not_configured', 'The TV box is not set up on this casa (CASA_TV_LAUNCHER_URL / CASA_TV_LAUNCHER_TOKEN).');
     let res: Response;
     try {
@@ -303,11 +309,11 @@ export class TvControl {
         method,
         headers: { Authorization: `Bearer ${this.cfg.launcherToken}`, ...(method === 'POST' ? { 'Content-Type': 'application/json' } : {}) },
         ...(method === 'POST' ? { body: JSON.stringify(body ?? {}) } : {}),
-        signal: AbortSignal.timeout(10_000),
+        signal: AbortSignal.timeout(timeoutMs),
       });
     } catch (e) {
       const err = e as Error & { cause?: { code?: string } };
-      const why = err.name === 'TimeoutError' ? 'no answer in 10 s' : err.cause?.code ?? err.message;
+      const why = err.name === 'TimeoutError' ? `no answer in ${Math.round(timeoutMs / 1000)} s` : err.cause?.code ?? err.message;
       throw this.fail('launcher_unreachable', `TV box not reachable: ${why}. Is it switched on?`);
     }
     const text = await res.text().catch(() => '');
@@ -585,14 +591,14 @@ export class TvControl {
    * NOT make an up box read as asleep. A box with no /v1/health (404) falls back
    * to /v1/status alone. Never throws.
    */
-  async boxState(): Promise<{ awake: boolean; sleeping: boolean | null }> {
+  async boxState(timeoutMs = 10_000): Promise<{ awake: boolean; sleeping: boolean | null }> {
     if (!this.capabilities().launcher) return { awake: false, sleeping: null };
-    try { await this.launcher('GET', '/v1/health'); }
+    try { await this.launcher('GET', '/v1/health', undefined, timeoutMs); }
     catch (e) {
       if (!(e instanceof TvControlError && e.code === 'endpoint_missing')) return { awake: false, sleeping: null };
-      try { return boxOf(await this.launcher('GET', '/v1/status')); } catch { return { awake: false, sleeping: null }; }
+      try { return boxOf(await this.launcher('GET', '/v1/status', undefined, timeoutMs)); } catch { return { awake: false, sleeping: null }; }
     }
-    try { return boxOf(await this.launcher('GET', '/v1/status')); } catch { return { awake: true, sleeping: null }; }
+    try { return boxOf(await this.launcher('GET', '/v1/status', undefined, timeoutMs)); } catch { return { awake: true, sleeping: null }; }
   }
 
   job(id: string): PowerJob | null { return this.jobs.get(id) ?? null; }
@@ -669,12 +675,15 @@ export class TvControl {
   private async runJob(job: PowerJob): Promise<void> {
     try {
       if (job.kind === 'off') { await this.runOff(job); return; }
-      // On, or on-then-open. The box wakes first and turns the TV on itself; casa steps in only if it did not.
+      // On, or on-then-open. The TV's power-on and the box's wake start together at the tap; the box
+      // turns the TV's input itself once it is up, and casa steps in only if it did not.
       if (job.steps.some((s) => s.key === 'box_wake')) {
+        const t0 = this.now();
+        const tvPower = this.startTvPowerOn(job, t0);
         this.set(job, 'box_wake');
-        const woke = await this.boxWake(job);
+        const woke = await this.boxWake(job, t0);
         this.set(job, 'tv_wait');
-        await this.waitForBoxTv(job, woke);
+        await this.waitForBoxTv(job, woke, t0, await tvPower);
       } else {
         await this.casaTvOn(job, true, true);
       }
@@ -693,61 +702,95 @@ export class TvControl {
     }
   }
 
+  /** "3.4 s", from milliseconds. */
+  private secs(ms: number): string { return `${(Math.max(0, ms) / 1000).toFixed(1)} s`; }
+
+  /**
+   * TV POWER-ON, in parallel with the box wake (Devon, 2026-12-13): at the tap
+   * casa sends the TV's power-on through Home Assistant while the wake packets
+   * go out, instead of waiting for the box to do it ~12 s later. Skipped when
+   * HA already reads the TV as on. NEVER touches the input (the box selects
+   * HDMI 2 itself ~10 s after it resumes; the handshake wants the TV's power-on
+   * first, then the box's input). Never awaited by the wake; a failure is a
+   * note, not a job failure (the later check decides). Resolves to when the
+   * power-on was sent (null: not sent).
+   */
+  private async startTvPowerOn(job: PowerJob, t0: number): Promise<number | null> {
+    if (!this.capabilities().power) return null;
+    try {
+      if ((await this.tvInfo()).state === 'on') { this.note(job, 'The TV was already on, so casa sent no power-on.'); return null; }
+      const sentAt = this.now();
+      this.note(job, `TV power-on sent ${this.secs(sentAt - t0)} after the tap.`);
+      await this.haScript(this.cfg.haPowerScript, {}, "Couldn't turn on the TV");
+      return sentAt;
+    } catch (e) {
+      this.note(job, `The TV's power-on from casa failed (${(e as Error).message}); the box will be given the chance to do it.`);
+      return null;
+    }
+  }
+
   /**
    * BOX WAKE (isolated hook). If the box already answers it is awake: nothing
-   * to do. Otherwise, with tv.box_mac configured, send Wake-on-LAN: a burst of
-   * WOL_BURST rounds WOL_BURST_GAP_MS apart, then a round every
-   * boxWakeResendMs while waiting. A round is (1) the LAN waker runner's
-   * packets (broadcast, 255.255.255.255 and the box's address, UDP 9 and 7):
-   * the only broadcast that really reaches the LAN, since casa sits on a
-   * Docker bridge whose host keeps subnet broadcasts to itself (2026-12-13:
-   * tcpdump saw casa's packets on the bridge and never on eth0); and (2)
-   * casa's own (broadcast UDP 9 and 7, which only help on a host-network
-   * install, and the box's address UDP 9, which leaves the host but needs the
-   * box still in its ARP cache). Wait up to boxWakeWaitMs for /v1/health
-   * (resolves to when the wake began, null if it was already awake); never
-   * answering fails the job with "TV box didn't wake". The job's notes say
-   * how many packets went out, from where, and what the box did.
+   * to do. Otherwise, with tv.box_mac configured, send Wake-on-LAN: round 0 at
+   * once, rounds at +1 s and +2 s, then one every boxWakeResendMs, and probe
+   * /v1/health every boxWakePollMs (1 s, each probe capped at boxProbeMs so a
+   * sleeping box cannot hold the loop) for up to boxWakeWaitMs. Packets stop the
+   * moment health answers. A round is (1) the LAN waker runner's packets
+   * (broadcast, 255.255.255.255 and the box's address, UDP 9 and 7): the only
+   * broadcast that really reaches the LAN, since casa sits on a Docker bridge
+   * whose host keeps subnet broadcasts to itself (2026-12-13: tcpdump saw casa's
+   * packets on the bridge and never on eth0); and (2) casa's own directed
+   * packet to the box's address UDP 9 (it leaves the host, but needs the box
+   * still in its ARP cache; with no address, the broadcast on UDP 9, which only
+   * helps on a host-network install). Rounds are started, not awaited, so a slow
+   * relay cannot delay probing. Resolves to when the wake began (null if the box
+   * was already awake); never answering fails the job with "TV box didn't wake".
+   * The job's notes say how long it took and how many packets went out.
    */
-  private async boxWake(job: PowerJob): Promise<number | null> {
-    if ((await this.boxState()).awake) return null;
+  private async boxWake(job: PowerJob, t0: number): Promise<number | null> {
+    if ((await this.boxState(this.cfg.boxProbeMs)).awake) return null;
     const startedAt = this.now();
-    const polls = Math.max(1, Math.ceil(this.cfg.boxWakeWaitMs / this.cfg.boxWakePollMs));
     const mac = this.cfg.boxMac, bc = this.cfg.boxBroadcast, ip = this.cfg.boxIp;
     const sent = { rounds: 0, casa: 0, lan: 0, by: '' };
     const problems = new Set<string>();
     const round = async () => {
       sent.rounds++;
-      const targets: WolTarget[] = [{ to: bc, port: 9 }, { to: bc, port: 7 }, ...(ip ? [{ to: ip, port: 9 }] : [])];
-      try { sent.casa += await this.wol(mac, targets); }
-      catch (e) { problems.add(`casa couldn't send its own wake packets (${(e as Error).message}).`); }
-      if (!this.relay) { problems.add('No runner on the LAN is set to send wake packets for casa, so only casa\'s own went out, and its broadcast cannot leave casa\'s server.'); return; }
-      try { const r = await this.relay({ mac, broadcast: bc, ip }, this.cfg.boxWaker); sent.lan += r.sent; sent.by = r.by; }
-      catch (e) { problems.add(`The wake packets from the LAN couldn't be sent: ${(e as Error).message}.`); }
+      const targets: WolTarget[] = [{ to: ip || bc, port: 9 }];
+      const own = this.wol(mac, targets).then((n) => { sent.casa += n; }, (e) => { problems.add(`casa couldn't send its own wake packets (${(e as Error).message}).`); });
+      const lan = !this.relay
+        ? (problems.add('No runner on the LAN is set to send wake packets for casa, so only casa\'s own went out, and its broadcast cannot leave casa\'s server.'), Promise.resolve())
+        : this.relay({ mac, broadcast: bc, ip }, this.cfg.boxWaker).then((r) => { sent.lan += r.sent; sent.by = r.by; }, (e) => { problems.add(`The wake packets from the LAN couldn't be sent: ${(e as Error).message}.`); });
+      await Promise.all([own, lan]);
     };
     const total = () => sent.casa + sent.lan;
-    const tally = () => `${total()} wake packet${total() === 1 ? '' : 's'} sent in ${sent.rounds} round${sent.rounds === 1 ? '' : 's'}`
+    const tally = () => `${total()} wake packet${total() === 1 ? '' : 's'} in ${sent.rounds} round${sent.rounds === 1 ? '' : 's'}`
       + ` (${sent.lan > 0 ? `${sent.lan} from ${sent.by} on the LAN` : 'none from the LAN runner'}, ${sent.casa} from casa)`;
-    if (mac !== '') {
-      for (let b = 0; b < WOL_BURST; b++) { if (b > 0) await this.sleep(WOL_BURST_GAP_MS); await round(); }
-    } else this.note(job, 'No wake address is set for the TV box, so casa is waiting for it to wake by itself.');
-    for (const p of problems) this.note(job, p);
-    let sinceResend = 0;
-    for (let i = 1; i <= polls; i++) {
-      await this.sleep(this.cfg.boxWakePollMs);
-      if ((await this.boxState()).awake) {
-        if (mac !== '') this.note(job, `${tally()}; the TV box answered ${Math.round((this.now() - startedAt) / 1000)} s after the first.`);
+    const flushed = new Set<string>();
+    const flush = () => { for (const p of problems) if (!flushed.has(p)) { flushed.add(p); this.note(job, p); } };
+    if (mac === '') this.note(job, 'No wake address is set for the TV box, so casa is waiting for it to wake by itself.');
+    let lastRound = startedAt - this.cfg.boxWakeResendMs;
+    const due = (): boolean => {
+      if (mac === '') return false;
+      const el = this.now() - startedAt;
+      if (sent.rounds < WOL_BURST) return el >= sent.rounds * WOL_BURST_GAP_MS;
+      return this.now() - lastRound >= this.cfg.boxWakeResendMs;
+    };
+    const fire = () => { lastRound = this.now(); void round(); };
+    if (mac !== '') fire(); // round 0 at once; the probe below is the first one after it
+    for (;;) {
+      const tick = this.now();
+      if ((await this.boxState(this.cfg.boxProbeMs)).awake) {
+        flush();
+        const after = this.now() - t0;
+        this.note(job, `TV box awake after ${this.secs(after)} from the tap${mac !== '' ? ` (${this.secs(this.now() - startedAt)} after the first wake packet; ${tally()})` : ''}.`);
         return startedAt;
       }
-      // The packet can be missed while the box is still shutting down: repeat it while waiting.
-      sinceResend += this.cfg.boxWakePollMs;
-      if (mac !== '' && sinceResend >= this.cfg.boxWakeResendMs && i < polls) {
-        sinceResend = 0;
-        const before = problems.size;
-        await round();
-        for (const p of [...problems].slice(before)) this.note(job, p);
-      }
+      if (this.now() - startedAt >= this.cfg.boxWakeWaitMs) break;
+      if (due()) fire(); // the packet can be missed while the box is still shutting down
+      flush();
+      await this.sleep(Math.max(1, this.cfg.boxWakePollMs - (this.now() - tick)));
     }
+    flush();
     if (mac !== '') this.note(job, `${tally()}; the TV box never answered.`);
     throw this.fail('box_not_waking', `The TV box didn't wake (no answer in ${Math.round(this.cfg.boxWakeWaitMs / 1000)} s${mac !== '' ? ` after ${total()} wake packets` : ''}). Check it is plugged in, then try again.`);
   }
@@ -775,9 +818,9 @@ export class TvControl {
     if (job.steps.some((s) => s.key === 'box_sleep')) { this.set(job, 'box_sleep'); boxDid = await this.boxSleep(job); }
     this.set(job, 'tv_off');
     if (boxDid) {
-      const polls = Math.ceil(this.cfg.boxOffWaitMs / this.cfg.boxWakePollMs) + 1;
+      const polls = Math.ceil(this.cfg.boxOffWaitMs / this.cfg.boxTvPollMs) + 1;
       for (let i = 0; i < polls; i++) {
-        await this.sleep(i === 0 ? Math.min(1_000, this.cfg.boxWakePollMs) : this.cfg.boxWakePollMs);
+        await this.sleep(i === 0 ? Math.min(1_000, this.cfg.boxTvPollMs) : this.cfg.boxTvPollMs);
         if ((await this.tvState()) === 'off') { job.state = 'done'; this.set(job, 'done', 'The TV and the TV box are off.'); return; }
       }
       this.note(job, "The TV box didn't turn the TV off; Casa did.");
@@ -800,34 +843,41 @@ export class TvControl {
   }
 
   /**
-   * Wait (up to boxTvWaitMs) for the box's own TV handling after it woke: the TV
-   * on and its input the box's, from Home Assistant or from the box's own TV
-   * record (ok, and newer than the wake). Then, only if it is still not so,
-   * casa does it. A box that was already awake never turns the TV on by itself,
-   * so there is nothing to wait for.
+   * Wait (up to boxTvWaitMs, checking every boxTvPollMs) for the box's own TV
+   * handling after it woke: the TV on and its input the box's, from Home
+   * Assistant or from the box's own TV record (ok, and newer than the wake).
+   * Then, only if it is still not so, casa does it; the input is never sent
+   * before this point (the box is up by now). A box that was already awake never
+   * turns the TV on by itself, so there is nothing to wait for. `powerSentAt` is
+   * when casa's parallel power-on went out (null: none), so a casa-powered TV is
+   * not powered a second time. The notes get "picture ready after N s from the tap".
    */
-  private async waitForBoxTv(job: PowerJob, wokeAt: number | null): Promise<void> {
-    const polls = Math.ceil(this.cfg.boxTvWaitMs / this.cfg.boxWakePollMs);
+  private async waitForBoxTv(job: PowerJob, wokeAt: number | null, t0: number, powerSentAt: number | null): Promise<void> {
+    const polls = Math.ceil(this.cfg.boxTvWaitMs / this.cfg.boxTvPollMs);
     let tvOn = false, inputOk = false;
     for (let i = 0; i <= (wokeAt === null ? 0 : polls); i++) {
-      if (i > 0) await this.sleep(this.cfg.boxWakePollMs);
+      if (i > 0) await this.sleep(this.cfg.boxTvPollMs);
       const info = await this.tvInfo();
       const rec = wokeAt === null ? null : await this.boxTvRecord();
       const fresh = !!rec && rec.ok && rec.at >= wokeAt! && (rec.last_action === 'on' || rec.last_action === 'input');
       tvOn = info.state === 'on' || (info.state === 'unknown' && fresh);
       inputOk = info.source !== '' ? info.source.toLowerCase() === this.cfg.haInput.toLowerCase()
         : fresh && (rec!.last_action === 'input' || rec!.input_selected);
-      if (tvOn && inputOk) return;
+      if (tvOn && inputOk) {
+        if (wokeAt !== null) this.note(job, `Picture ready after ${this.secs(this.now() - t0)} from the tap (TV on, input confirmed).`);
+        return;
+      }
     }
-    await this.casaTvOn(job, !tvOn, !inputOk, wokeAt !== null);
+    await this.casaTvOn(job, !tvOn, !inputOk, wokeAt !== null, wokeAt === null ? powerSentAt !== null : false);
+    this.note(job, `Picture ready after ${this.secs(this.now() - t0)} from the tap (casa finished the TV itself).`);
   }
 
   /** casa's own TV power / input, the fallback (and the only way when there is no box). */
-  private async casaTvOn(job: PowerJob, power: boolean, input: boolean, boxTried = false): Promise<void> {
+  private async casaTvOn(job: PowerJob, power: boolean, input: boolean, boxTried = false, powerSent = false): Promise<void> {
     if (!boxTried) {
       // No box to do it (or it was already awake): look at the TV ourselves.
       const info = await this.tvInfo();
-      power = info.state !== 'on';
+      power = info.state !== 'on' && !powerSent;
       input = !(info.state === 'on' && info.source !== '' && info.source.toLowerCase() === this.cfg.haInput.toLowerCase());
     }
     if (boxTried) this.note(job, power ? "The TV box didn't turn the TV on; Casa did." : "The TV box didn't switch the TV to its input; Casa did.");
@@ -838,6 +888,8 @@ export class TvControl {
       if (this.cfg.inputDelayMs > 0) await this.sleep(this.cfg.inputDelayMs);
     }
     if (input) {
+      // casa's parallel power-on went out a moment ago: give the TV the same pause before the input.
+      if (!power && powerSent && this.cfg.inputDelayMs > 0) await this.sleep(this.cfg.inputDelayMs);
       this.addStep(job, 'tv_input', 'Switching the TV to the box');
       this.set(job, 'tv_input');
       if (this.cfg.haInputScript === '' || !this.capabilities().input) this.note(job, "The TV's input isn't set up: pick the TV box on the TV yourself.");

@@ -70,18 +70,36 @@ page shows Awake with "its status didn't come through"). A box with no
 
 ### Box wake and the box's own TV handling (`boxWake`, `waitForBoxTv`)
 
+**Start (2026-12-13, Devon's idea):** at the tap casa fires the TV's **power-on
+in parallel** with the wake (Home Assistant `script.tv_power_on_safe`; skipped,
+with a note, when HA already reads the TV as on; a failure is a note, not a job
+failure; the wake never waits for it). casa sends **no input switch** until
+`/v1/health` answers: the box selects HDMI 2 itself ~10 s after it resumes (the
+HDMI handshake is touchy: TV power-on first, then the box's input).
+
 If the box already answers there is nothing to wake. Otherwise, with
-`tv.box_mac` set, send Wake-on-LAN: a **burst of 3 rounds 1 s apart**, then **a
-round every ~10 s** (`CASA_TV_BOX_WAKE_RESEND_MS`) while polling `/v1/health`
-every 3 s for up to 90 s. One round is:
+`tv.box_mac` set, send Wake-on-LAN: **round 0 at once, rounds at +1 s and +2 s,
+then one every ~10 s** (`CASA_TV_BOX_WAKE_RESEND_MS`), and probe `/v1/health`
+**every 1 s** (`CASA_TV_BOX_WAKE_POLL_MS`; each probe gives up after 1.5 s,
+`CASA_TV_BOX_PROBE_MS`, because a sleeping box used to hold each probe for the
+full 10 s) for up to 90 s. The first probe follows the first round at once.
+Packets **stop the moment health answers**. Rounds are started, not awaited, so
+a slow relay cannot delay probing. One round is:
 
 1. **From a runner on the LAN** (`ClaudeHub.sendWakePacket` -> the runner's
    `wake` op, the same one the PC Wake button uses): `tv.box_broadcast`,
-   255.255.255.255 and the box's address, each UDP 9 and 7 (6 datagrams). This
+   255.255.255.255 and the box's address, each UDP 9 and 7 (6 datagrams; the
+   runner still sends all six: trimming them is a `runner/` change). This
    is the packet that actually wakes the box. The runner is `tv.box_waker`, else
    the waker of the first `CASA_CLAUDE_WAKE` entry (ct105 today).
-2. **From casa itself**: `tv.box_broadcast` UDP 9 and 7, and the box's address
-   UDP 9 (3 datagrams).
+2. **From casa itself**: ONE directed packet to the box's address UDP 9 (with no
+   box address, the broadcast on UDP 9; it only helps on a host-network install).
+
+Why it was slow (job `pwmxmey2mn1`, 2026-12-13, ~43 s tap -> done, 27 packets):
+the burst of 3 rounds x (6 relay + 3 casa) went out before the first probe; each
+probe of a sleeping box could hold for up to 10 s; probes were 3 s apart; and
+tv_wait polled every 3 s on top. Jobs are in memory only, so the exact notes of
+that job were gone; the timeline came from the request log.
 
 **Why the relay** (2026-12-13, Devon's tap did not wake the box; job
 `pwmxmdmgar1`): casa-api runs on a Docker bridge (`casa_default`, 172.18.0.0/16).
@@ -94,22 +112,26 @@ while is not. `network_mode: host` would fix casa's own broadcast too, but it
 changes how every port and outbound connection of casa-api works; the LAN runner
 already exists for exactly this, so it is used instead (no compose change).
 
-The job's notes say plainly what went out and what the box did, e.g. "24 wake
-packets sent in 3 rounds (18 from ct105 on the LAN, 6 from casa); the TV box
-answered 14 s after the first." A LAN runner that is offline is a note once
-("The wake packets from the LAN couldn't be sent: ct105, which sends them on the
-LAN, is offline."), and casa still sends its own and waits. With no MAC, the note
-is "waiting for it to wake by itself". Never answering fails the job at
+The job's notes give the timings, e.g. "TV power-on sent 0.0 s after the tap.",
+"TV box awake after 12.0 s from the tap (12.0 s after the first wake packet; 21 wake
+packets in 3 rounds (18 from ct105 on the LAN, 3 from casa)).", "Picture ready after
+17.0 s from the tap (TV on, input confirmed)." A LAN runner that is offline is a
+note once ("The wake packets from the LAN couldn't be sent: ct105, which sends them
+on the LAN, is offline."), and casa still sends its own and waits. With no MAC, the
+note is "waiting for it to wake by itself". Never answering fails the job at
 `box_wake`: "The TV box didn't wake (no answer in 90 s after N wake packets)...".
+The steps are honest: **"Waking the TV box"** until health answers, then
+**"Waiting for the TV"** (its own step) until the box has turned the TV on and
+selected HDMI 2.
 
 After a wake the box (not casa) turns the TV on at ~12-13 s and selects HDMI 2 at
 ~16-17 s (it never sends a power key if the TV is already on; it sends nothing if
-already on HDMI 2). casa polls every 3 s for up to ~25 s for: the TV on **and** the
+already on HDMI 2). casa polls every 2 s (`CASA_TV_BOX_TV_POLL_MS`) for up to ~25 s for: the TV on **and** the
 input right, read from Home Assistant (state, `source` attribute = `CASA_TV_HA_INPUT`)
 **or** from the box's own TV record (`/v1/status` `sleep.tv`, else `GET /v1/sleep`:
 `last_action` `input`, or `on` with `input_selected`, `ok:true`, `ts` newer than the
 wake). Still not so afterwards -> casa drives the missing part (power and/or input)
-with its existing scripts and notes "The TV box didn't turn the TV on; Casa did." (or
+with its existing scripts (the input only now, after health; the power again only if the TV still is not on) and notes "The TV box didn't turn the TV on; Casa did." (or
 "...didn't switch the TV to its input; Casa did."). If the box was **already awake**
 (someone turned the TV off), it will not act by itself, so casa goes straight to its
 scripts with no wait and no note. If HA shows the TV on and its input is not said by
@@ -120,7 +142,7 @@ page.
 
 Only when `tv.box_sleep` is true (the kill switch; default **false**): `POST
 /v1/sleep {now:true}` (TV off in ~0.8 s, box silent in ~4.4 s). Then the TV state is
-polled (first after 1 s, then every 3 s, ~10 s); off -> "The TV and the TV box are
+polled (first after 1 s, then every 2 s, ~10 s); off -> "The TV and the TV box are
 off." Not off -> note "The TV box didn't turn the TV off; Casa did.", run
 `script.tv_off`, and read the TV again: still on -> the job FAILS ("still shows as
 on"); HA unknown -> done with a note that casa couldn't check. A launcher that does
