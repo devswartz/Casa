@@ -181,6 +181,62 @@ Details → Base priority); `taskkill /T` reaping a vite/playwright tree; the
 CIM command-line sweep finding orphans of a stopped worker; node count via
 tasklist; macOS `ps` paths.
 
+## Context control: compaction points and the manager nudge (`src/context.mjs`)
+
+Why (usage analysis, 2026-12): the average turn re-read 170K tokens of
+context, 43 % of the cost was turns above 200K, and in 10 days there were
+only 5 compactions. Opus 5.5 has a 1M window, so Claude Code's own
+auto-compaction fired at ~967K: one manager lived 208 h and reached 966K.
+docs/ops/token-economy.md has the findings and the working habits.
+
+**Workers compact at 150K.** Every session's Claude Code gets
+`CLAUDE_CODE_AUTO_COMPACT_WINDOW` in its env, by kind. Claude Code then
+compacts at `window - min(max output, 20000) - 13000`, i.e. window - 33K for
+every current model, so the runner sets `threshold + 33000` (150K -> 183000).
+Verified on Claude Code 2.1.332/2.1.333 (the SDK's bundled CLI) with
+`getContextUsage()`: 183000 gives `autoCompactThreshold` 150000, the
+`autoCompactWindow` setting gives the same, and `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`
+does NOT lower it (967000 unchanged), so it is not used. The CLI floor is a
+100000 window (threshold 67K). Claude Code compacts between model calls, after
+every tool result is in: no tool call is interrupted and nothing on disk is
+touched. No runner-side `/compact` is needed.
+
+| kind | who | default | env (wins) | config.jsonc `compact.` |
+|---|---|---|---|---|
+| worker | team node with a parent, role `worker` or `deploy` | 150000 | `CASA_COMPACT_WORKER_AT` | `workerAt` |
+| manager | role `manager`, top or sub (a backstop) | 300000 | `CASA_COMPACT_MANAGER_AT` | `managerAt` |
+| phone | Devon's plain chats, the handoff writer | 0 = Claude Code's default | `CASA_COMPACT_PHONE_AT` | `phoneAt` |
+
+Values take `150000`, `150k` or `1M`; 0 means "do not set it". A
+`CLAUDE_CODE_AUTO_COMPACT_WINDOW` in config `extraEnv` overrides all of this.
+The env is set when a process launches, so a change applies to each session's
+next launch or resume (a resumed worker already past its point compacts at
+its first model call).
+
+**Checked, once per process.** After `init` the session asks Claude Code
+`getContextUsage({detail:'summary'})` (local, no model or token-count call)
+and logs `session <id> auto-compacts at 150K (model …)`, or a `WARNING` when
+Claude Code reports a different threshold or auto-compaction disabled.
+
+**Managers are told, not forced.** When a manager's turn ends with its
+context (the last main-thread prompt: input + cache read + cache write) at or
+past `nudgeAt` (150K, `CASA_MANAGER_NUDGE_AT`, 0 = never), it gets one notice:
+"Your context is N K tokens (over 150K): compact_self now, or rotate_self
+(Hand off) at the next phase end." Again only after another `nudgeEvery`
+(50K, `CASA_MANAGER_NUDGE_EVERY`) of growth; it starts over once the context
+falls below `nudgeAt` (a compaction). It is a team notice: it rides the
+manager's NEXT input (Devon's message, a worker wake, a manager tool's
+result), so it never starts a turn of its own and is not a separate event on
+Devon's screen. Never while the manager is handing off (`rotating`). Log line
+`manager <id> context 162K: told to compact_self or rotate_self`. The
+manager backstop (300K) only catches a manager that ignores it.
+
+**Visible for the next analysis.**
+- runner.log: `session <id> compacted (auto|manual): 160K -> 20K tokens; compaction N of this process`.
+- The session's `note` event: "Conversation compacted automatically: 160K -> 20K tokens" plus `compact: {trigger, pre, post}`.
+- Every `turn` event: `context` (the last main-thread prompt size) and `compactions` (this process).
+- `list_workers`: `compactions` per worker and in `self`; team state keeps `compactions`, `lastCompact`, `ctxNudged` per node.
+
 ## Install on CT105
 
 **The runner's code.** A checkout of the Casa repo, updated by pull, the same

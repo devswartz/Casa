@@ -32,6 +32,7 @@ import { probeHost, sendWake } from './wake.mjs';
 import { comfyCall, generateImage, runWorkflow, imageStatus } from './comfy.mjs';
 import { wakePc } from './wakepc.mjs';
 import { harnessCall, HARNESS_TOOLS } from './harness.mjs';
+import { compactAtFor, compactEnv, contextConfig, kTok, kindOf } from './context.mjs';
 import { AutoResume, CONTINUE_TEXT, SWITCH_TEXT } from './autoresume.mjs';
 import { saveToLibrary, libraryList, libraryGet, libraryDelete, libraryShare, libraryRevoke } from './library-save.mjs';
 
@@ -298,6 +299,10 @@ export class Runner {
       // Every account checked once at start-up (later readies: only changed tokens).
       if (this.o.checkAccountsOnReady !== false) this.checkAccounts();
     });
+    // Context control (src/context.mjs): where each kind of session compacts,
+    // and when a manager is told its context is large.
+    this.ctxCfg = contextConfig(this.o.parentEnv, this.c, (m) => this.log(`WARNING ${m}`));
+    this.log(`context: workers compact at ${this.ctxCfg.workerAt ? kTok(this.ctxCfg.workerAt) : 'Claude Code default'}, managers at ${this.ctxCfg.managerAt ? kTok(this.ctxCfg.managerAt) : 'Claude Code default'}, phone sessions at ${this.ctxCfg.phoneAt ? kTok(this.ctxCfg.phoneAt) : 'Claude Code default'}; managers nudged ${this.ctxCfg.nudgeAt ? `from ${kTok(this.ctxCfg.nudgeAt)}, every ${kTok(this.ctxCfg.nudgeEvery)}` : 'never'}`);
     this.team = this.c.teams !== false ? this.makeTeam() : null;
     this.makeHygiene();
     this.makeProcGuard();
@@ -496,6 +501,7 @@ export class Runner {
     this.worktreeRoot = root;
     return new Team({
       sdk: this.o.sdk, z: this.o.z,
+      context: this.ctxCfg,
       wt: this.o.worktrees ?? new Worktrees({ root, env: gitEnv(this.o.parentEnv) }),
       launch: (node, content, { resume, account }) => this.launch(node, content, resume, account),
       live: (sid) => this.live(sid),
@@ -566,14 +572,27 @@ export class Runner {
   /** Only if casa sent no valid mode: this machine's default, else casa's. */
   fallbackMode() { return this.c.defaultMode ?? 'bypassPermissions'; }
 
-  makeEnv(account) {
+  makeEnv(account, compactAt = 0) {
     if (!account) throw new Error('makeEnv: an account is required (there is no default account)');
     return buildSdkEnv({
       parent: this.o.parentEnv,
       token: this.o.readToken(account),
       configDir: this.c.configDir ?? undefined,
-      extra: this.c.extraEnv,
+      // The session's compaction point (src/context.mjs); config extraEnv wins.
+      extra: { ...compactEnv(compactAt), ...this.c.extraEnv },
     });
+  }
+
+  /**
+   * Where session `sid` compacts (tokens; 0 = Claude Code's default), by kind:
+   * worker/deploy, manager, or plain phone session. A
+   * CLAUDE_CODE_AUTO_COMPACT_WINDOW in config extraEnv overrides it (0 here:
+   * the runner then neither sets nor checks it).
+   */
+  compactAt(sid, extras) {
+    if (this.c.extraEnv?.CLAUDE_CODE_AUTO_COMPACT_WINDOW != null) return 0;
+    const kind = extras === WRITER_EXTRAS ? 'phone' : kindOf(this.team?.get(sid));
+    return compactAtFor(kind, this.ctxCfg ?? {});
   }
 
   hello() {
@@ -719,13 +738,15 @@ export class Runner {
     // A manager with no model chosen runs the manager default (Opus), not the CLI's own (Sonnet).
     if (!model && tn?.role === 'manager') model = DEFAULT_MANAGER_MODEL;
     const prepare = tn?.parent ? () => this.team.prepareLaunch(tn, { resume: !!resume }) : null;
+    const compactAt = this.compactAt(sid, extras);
     const heavy = wn && this.heavy ? new HeavyGuard({ slots: this.heavy, sid, owner: `${wn.project ?? 'worker'} ${sid.slice(0, 8)}`, waitMs: this.heavyWaitMs, log: this.log }) : null;
     const s = new RunnerSession({
       spawner, heavy, prepare, retryMs: this.o.launchRetryMs,
       sid, cwd, mode, model, title, resume,
       extras: extras ?? this.team?.extrasFor(sid) ?? null,
       sdk: this.o.sdk, z: this.o.z, log: this.log,
-      makeEnv: () => this.makeEnv(acct),
+      makeEnv: () => this.makeEnv(acct, compactAt),
+      compactAt,
       emit: this.emitFor(sid),
       usage: (windows) => this.noteUsage(windows, acct, sid),
       onFault: (f) => this.accountFault(acct, f),

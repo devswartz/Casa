@@ -1,0 +1,121 @@
+/*
+ * Context control: where each kind of session compacts, and when a manager is
+ * told its context is large. docs/ops/token-economy.md has the why.
+ *
+ * Mechanism (verified on Claude Code 2.1.332/2.1.333, the CLI the SDK
+ * bundles): the env var CLAUDE_CODE_AUTO_COMPACT_WINDOW sets the window
+ * Claude Code's own auto-compaction measures against, and it compacts at
+ *     window - min(model max output, 20000) - 13000
+ * i.e. window - 33000 for every current model. On Opus 5.5 (1M window) the
+ * default threshold is 967000, which is how one manager reached 966K. The
+ * CLI clamps a window under 100000 up to 100000 (threshold 67000).
+ * CLAUDE_AUTOCOMPACT_PCT_OVERRIDE was tried too and does NOT lower the
+ * threshold reported by getContextUsage(), so it is not used.
+ *
+ * Claude Code compacts between model calls, after every tool result is in:
+ * no tool call is cut short, and nothing on disk is touched.
+ *
+ * Settings (env wins over config.jsonc "compact": {...}; 0 = Claude Code's
+ * own default, i.e. no runner override):
+ *   CASA_COMPACT_WORKER_AT     workers and deploy workers   default 150000
+ *   CASA_COMPACT_MANAGER_AT    managers (backstop)          default 300000
+ *   CASA_COMPACT_PHONE_AT      plain phone sessions         default 0
+ *   CASA_MANAGER_NUDGE_AT      a manager is told at         default 150000 (0 = never)
+ *   CASA_MANAGER_NUDGE_EVERY   and again per this growth    default 50000
+ * A CLAUDE_CODE_AUTO_COMPACT_WINDOW in config "extraEnv" wins over all of it.
+ */
+
+/** Tokens between the window Claude Code is given and where it compacts. */
+export const COMPACT_MARGIN = 33_000;
+/** Claude Code's smallest accepted window, and so the lowest threshold. */
+export const MIN_WINDOW = 100_000;
+export const MIN_AT = MIN_WINDOW - COMPACT_MARGIN;
+
+export const CONTEXT_DEFAULTS = Object.freeze({
+  workerAt: 150_000,
+  managerAt: 300_000,
+  phoneAt: 0,
+  nudgeAt: 150_000,
+  nudgeEvery: 50_000,
+});
+
+const ENV = Object.freeze({
+  workerAt: 'CASA_COMPACT_WORKER_AT',
+  managerAt: 'CASA_COMPACT_MANAGER_AT',
+  phoneAt: 'CASA_COMPACT_PHONE_AT',
+  nudgeAt: 'CASA_MANAGER_NUDGE_AT',
+  nudgeEvery: 'CASA_MANAGER_NUDGE_EVERY',
+});
+
+/** "150000", "150k", "150K", 150000 -> 150000; anything else -> NaN. */
+export function parseTokens(v) {
+  if (typeof v === 'number') return Number.isFinite(v) ? Math.round(v) : NaN;
+  const m = /^\s*(\d+(?:\.\d+)?)\s*([kKmM]?)\s*$/.exec(String(v ?? ''));
+  if (!m) return NaN;
+  const mult = m[2] === '' ? 1 : /k/i.test(m[2]) ? 1000 : 1_000_000;
+  return Math.round(Number(m[1]) * mult);
+}
+
+/**
+ * The runner's context settings: env > config.compact > defaults.
+ * @returns {{workerAt:number, managerAt:number, phoneAt:number, nudgeAt:number, nudgeEvery:number}}
+ */
+export function contextConfig(env = {}, config = {}, warn = () => {}) {
+  const c = config?.compact && typeof config.compact === 'object' ? config.compact : {};
+  const out = {};
+  for (const key of Object.keys(CONTEXT_DEFAULTS)) {
+    let val = CONTEXT_DEFAULTS[key];
+    for (const [raw, from] of [[c[key], `config "compact.${key}"`], [env[ENV[key]], ENV[key]]]) {
+      if (raw == null || raw === '') continue;
+      const n = parseTokens(raw);
+      if (!Number.isFinite(n) || n < 0) { warn(`${from}=${raw} is not a token count; ignored`); continue; }
+      val = n;
+    }
+    if (key.endsWith('At') && key !== 'nudgeAt' && val > 0 && val < MIN_AT) {
+      warn(`${key} ${val} is under Claude Code's lowest compaction point; using ${MIN_AT}`);
+      val = MIN_AT;
+    }
+    if (key === 'nudgeEvery' && val < 1000) { if (val !== CONTEXT_DEFAULTS.nudgeEvery) warn(`nudgeEvery ${val} is too small; using ${CONTEXT_DEFAULTS.nudgeEvery}`); val = CONTEXT_DEFAULTS.nudgeEvery; }
+    out[key] = val;
+  }
+  return out;
+}
+
+/**
+ * Which setting a session falls under: 'manager' (any team node with role
+ * manager, top or sub), 'worker' (a team node with a parent: worker or
+ * deploy), else 'phone'. The handoff writer (WRITER_EXTRAS) is 'phone'.
+ */
+export function kindOf(node) {
+  if (!node) return 'phone';
+  if (node.role === 'manager') return 'manager';
+  return node.parent ? 'worker' : 'phone';
+}
+
+/** The threshold (tokens) for a kind, or 0 for "leave Claude Code's default". */
+export function compactAtFor(kind, cfg) {
+  return (kind === 'manager' ? cfg.managerAt : kind === 'worker' ? cfg.workerAt : cfg.phoneAt) || 0;
+}
+
+/** The env additions that make Claude Code compact at `at` tokens ({} for 0). */
+export function compactEnv(at) {
+  return at > 0 ? { CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(at + COMPACT_MARGIN) } : {};
+}
+
+export const kTok = (n) => `${Math.round(Number(n) / 1000)}K`;
+
+/**
+ * Should a manager at `ctx` tokens be told now? `last` is the context it was
+ * last told at (null = never, or reset after its context fell below `at`).
+ * Returns { nudge: boolean, last: number|null } (the new `last`).
+ */
+export function nudgeDecision(ctx, last, cfg) {
+  if (!cfg.nudgeAt || !Number.isFinite(ctx)) return { nudge: false, last };
+  if (ctx < cfg.nudgeAt) return { nudge: false, last: null };   // compacted or rotated: start over
+  if (last == null || ctx >= last + cfg.nudgeEvery) return { nudge: true, last: ctx };
+  return { nudge: false, last };
+}
+
+export const NUDGE_MARK = 'Your context is ';
+export const nudgeText = (ctx, cfg) =>
+  `${NUDGE_MARK}${kTok(ctx)} tokens (over ${kTok(cfg.nudgeAt)}): compact_self now, or rotate_self (Hand off) at the next phase end. Every turn re-reads all of it.`;
