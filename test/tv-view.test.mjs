@@ -11,12 +11,12 @@ import { tvHtml, jobHtml, stepsHtml, reasonOf, gameIcon, hueOf, openingKey, acti
 
 const status = (over = {}) => ({
   name: 'Living Room TV', configured: { launcher: true, power: true, input: true, volume: false, nav: true, text: true },
-  launcher: { ok: true, error: null, status: {} }, now: 'Home screen', power_state: 'on', tv: 'on', box: { awake: true, sleeping: null }, activity: { kind: 'launcher', id: null, ready: true },
+  launcher: { ok: true, error: null, status: {} }, now: 'Home screen', power_state: 'on', tv: 'on', box: { awake: true }, activity: { kind: 'launcher', id: null, ready: true },
   games: [{ id: 'slice', title: 'Slice' }, { id: 'beat-blade', title: 'Beat <Blade>' }], games_error: null, power: null, ...over,
 });
 
 const VOL = { launcher: true, power: true, input: true, volume: true, nav: true, text: true };
-const JOB_STEPS = [{ key: 'tv_on', label: 'Turning the TV on' }, { key: 'tv_input', label: 'Switching the TV to the box' }, { key: 'box_wake', label: 'Waking the TV box' }, { key: 'open', label: 'Opening Slice' }];
+const JOB_STEPS = [{ key: 'tv_on', label: 'Turning the TV on' }, { key: 'tv_input', label: 'Switching the TV to the box' }, { key: 'box_wake', label: 'Checking the TV box' }, { key: 'open', label: 'Opening Slice' }];
 
 test('order: ONE power button, the apps and games, then the remote with volume', () => {
   const h = tvHtml({ status: status({ configured: VOL }) });
@@ -40,13 +40,13 @@ test('power button shows the combined state: On (tap to turn off), Off (tap to t
   assert.match(on, /data-power="off"[^>]*>[^]*<b>On<\/b>/);
   const off = tvHtml({ status: status({ power_state: 'off' }) });
   assert.match(off, /data-power="on"[^>]*>[^]*<b>Off<\/b>/);
-  const busy = tvHtml({ status: status({ power_state: 'off' }), job: { id: 'j', kind: 'launch', state: 'running', step: 'box_wake', steps: JOB_STEPS, notes: [], message: 'Waking the TV box…' } });
+  const busy = tvHtml({ status: status({ power_state: 'off' }), job: { id: 'j', kind: 'launch', state: 'running', step: 'box_wake', steps: JOB_STEPS, notes: [], message: 'Checking the TV box…' } });
   assert.match(busy, /<b>Turning on…<\/b>/);
   assert.match(busy, /data-power="on"[^>]*disabled/);
   assert.match(busy, /<li class="done"><i><\/i>Turning the TV on/);
-  assert.match(busy, /<li class="now"><i><\/i>Waking the TV box/);
+  assert.match(busy, /<li class="now"><i><\/i>Checking the TV box/);
   assert.match(busy, /<li class="next"><i><\/i>Opening Slice/);
-  assert.match(busy, /Waking the TV box…/);
+  assert.match(busy, /Checking the TV box…/);
   assert.match(tvHtml({ status: status(), job: { id: 'j', kind: 'off', state: 'running', step: 'tv_off', steps: [{ key: 'tv_off', label: 'Turning the TV off' }], notes: [], message: 'Turning the TV off…' } }), /<b>Turning off…<\/b>/);
 });
 
@@ -88,12 +88,12 @@ test('page: casa itself unreachable says so with a retry; loading is not an erro
 });
 
 test('job: a failure names the step that failed, says why, and offers Try again; a finished job shows nothing', () => {
-  const bad = jobHtml({ kind: 'launch', state: 'failed', step: 'failed', error: { step: 'box_wake', code: 'box_not_waking', reason: "The TV box didn't wake" }, steps: JOB_STEPS, message: "The TV box didn't wake (no answer in 90 s)." });
+  const bad = jobHtml({ kind: 'launch', state: 'failed', step: 'failed', error: { step: 'box_wake', code: 'box_not_waking', reason: "The TV box isn't answering" }, steps: JOB_STEPS, message: "The TV box isn't answering (no answer in 90 s)." });
   assert.match(bad, /role="alert"/);
   assert.match(bad, /<li class="done"><i><\/i>Turning the TV on/);
-  assert.match(bad, /<li class="bad"><i><\/i>Waking the TV box/);
+  assert.match(bad, /<li class="bad"><i><\/i>Checking the TV box/);
   assert.match(bad, /<li class="next"><i><\/i>Opening Slice/);
-  assert.match(bad, /The TV box didn't wake/);
+  assert.match(bad, /The TV box isn't answering/);
   assert.match(bad, /data-retry-job[^>]*>Try again/);
   assert.equal(jobHtml({ kind: 'on', state: 'done', step: 'done', steps: JOB_STEPS, message: 'The TV and the TV box are on.' }), '');
   assert.equal(jobHtml(null), '');
@@ -262,12 +262,12 @@ test('game tiles: an icon over a letter tile; no icon, or one that failed, is ju
   assert.equal((withIcon.match(/data-icon="slice"/g) || []).length, 2, 'both copies fall back together on an error');
   assert.doesNotMatch(gameIcon({ ...g, icon: null }), /<img|has-img/);
   assert.doesNotMatch(gameIcon(g, new Set(['slice'])), /<img/);
-  assert.doesNotMatch(gameIcon(g, null, false), /<img/, 'a sleeping box serves no icons: the letter tile, no broken image');
+  assert.doesNotMatch(gameIcon(g, null, false), /<img/, 'a silent box serves no icons: the letter tile, no broken image');
   assert.match(gameIcon({ id: 'x', title: '<b>' }), /<b>&lt;<\/b>/);
   const h = tvHtml({ status: status({ games: [g, { id: 'beat-blade', title: 'Beat <Blade>', icon: null }] }) });
   assert.match(h, /data-game="slice" data-label="Slice" type="button"[^>]*><span class="tv-ic tv-art has-img"[^>]*><b>S<\/b><img/);
   assert.match(h, /data-game="beat-blade" data-label="Beat &lt;Blade&gt;"[^>]*><span class="tv-ic tv-art"[^>]*><b>B<\/b><\/span><span class="tv-name">Beat &lt;Blade&gt;<\/span>/);
-  assert.doesNotMatch(tvHtml({ status: status({ launcher: { ok: false, error: 'asleep' }, games: [g] }) }), /<img/, 'no icons while the box is asleep');
+  assert.doesNotMatch(tvHtml({ status: status({ launcher: { ok: false, error: 'asleep' }, games: [g] }) }), /<img/, 'no icons while the box does not answer');
 });
 
 test('tile colour: one stable hue per title, never the muddy olive band', () => {
@@ -319,7 +319,7 @@ test('remote: a round dial of four wedges around OK, a volume rocker, Back and H
 });
 
 test('power: a disc and the words; the status rows sit directly under it, the job steps after them', () => {
-  const h = tvHtml({ status: status({ power_state: 'off', display: { tv: { dot: 'off', word: 'Off' }, box: { dot: 'off', word: 'Asleep' } } }), job: { id: 'j', kind: 'on', state: 'running', step: 'tv_on', steps: JOB_STEPS, notes: [], message: 'x' } });
+  const h = tvHtml({ status: status({ power_state: 'off', display: { tv: { dot: 'off', word: 'Off' }, box: { dot: 'ok', word: 'Awake' } } }), job: { id: 'j', kind: 'on', state: 'running', step: 'tv_on', steps: JOB_STEPS, notes: [], message: 'x' } });
   assert.match(h, /class="tv-power-btn  busy"[^>]*><span class="tv-disc" aria-hidden="true"><svg[^]*<\/span><span class="tv-pwt"><b>Turning on…<\/b><small>Please wait<\/small><\/span><\/button>/);
   assert.ok(h.indexOf('tv-power-btn') < h.indexOf('tv-status') && h.indexOf('tv-status') < h.indexOf('tv-job'));
   assert.match(tvHtml({ status: status() }), /class="tv-power-btn on "/);
@@ -382,7 +382,7 @@ test('tap a game while off: the launch answers with a job, the page shows its st
   let polls = 0;
   const r = rig({ st: status({ power_state: 'off' }), routes: {
     '/api/v1/tv/launch': () => ({ ok: true, status: 202, json: async () => job() }),
-    '/api/v1/tv/power/pw1': () => ({ ok: true, status: 200, json: async () => (++polls < 3 ? job({ step: 'box_wake', message: 'Waking the TV box…' }) : job({ state: 'done', step: 'done', message: 'Slice is open.' })) }),
+    '/api/v1/tv/power/pw1': () => ({ ok: true, status: 200, json: async () => (++polls < 3 ? job({ step: 'box_wake', message: 'Checking the TV box…' }) : job({ state: 'done', step: 'done', message: 'Slice is open.' })) }),
   } });
   r.tv.show(); await r.advance(0);
   tap(r, { game: 'slice' }, 'Slice'); await r.advance(0);
@@ -390,7 +390,7 @@ test('tap a game while off: the launch answers with a job, the page shows its st
   assert.match(r.host.innerHTML, /<b>Turning on…<\/b>/);
   assert.match(r.host.innerHTML, /Turning the TV on/);
   await r.advance(1600);
-  assert.match(r.host.innerHTML, /<li class="now"><i><\/i>Waking the TV box/);
+  assert.match(r.host.innerHTML, /<li class="now"><i><\/i>Checking the TV box/);
   await r.advance(5000);
   assert.ok(polls >= 3);
   assert.doesNotMatch(r.host.innerHTML, /tv-job/, 'a finished job shows nothing');
@@ -425,12 +425,12 @@ test('a failed job says the step and why, and Try again sends the same tap again
   let n = 0;
   const r = rig({ st: status({ power_state: 'off' }), routes: {
     '/api/v1/tv/launch': () => ({ ok: true, status: 202, json: async () => (++n === 1
-      ? job({ state: 'failed', step: 'failed', message: "The TV box didn't wake (no answer in 90 s).", error: { step: 'box_wake', code: 'box_not_waking', reason: "The TV box didn't wake" } })
+      ? job({ state: 'failed', step: 'failed', message: "The TV box isn't answering (no answer in 90 s).", error: { step: 'box_wake', code: 'box_not_waking', reason: "The TV box isn't answering" } })
       : job({ id: 'pw2' })) }),
   } });
   r.tv.show(); await r.advance(0);
   tap(r, { game: 'slice' }, 'Slice'); await r.advance(0);
-  assert.match(r.host.innerHTML, /role="alert"[^]*The TV box didn't wake[^]*<li class="bad"><i><\/i>Waking the TV box[^]*data-retry-job/);
+  assert.match(r.host.innerHTML, /role="alert"[^]*The TV box isn't answering[^]*<li class="bad"><i><\/i>Checking the TV box[^]*data-retry-job/);
   tap(r, { retryJob: '' }); await r.advance(0);
   assert.equal(sent(r, '/api/v1/tv/launch').length, 2, 'the same request again');
   assert.deepEqual(sent(r, '/api/v1/tv/launch')[1].body, { game: 'slice', label: 'Slice' });
@@ -460,7 +460,7 @@ test('Keyboard opens and closes the typing box', async () => {
 
 // ------------------------------------------------------------ status rows ---
 
-const disp = (over = {}) => ({ tv: { dot: 'ok', word: 'On', reason: null, seen_at: 1 }, box: { dot: 'ok', word: 'Awake', reason: null, seen_at: 1 }, playing: null, sleeps_in_min: null, ...over });
+const disp = (over = {}) => ({ tv: { dot: 'ok', word: 'On', reason: null, seen_at: 1 }, box: { dot: 'ok', word: 'Awake', reason: null, seen_at: 1 }, playing: null, tv_off_in_min: null, ...over });
 const rows = (m) => tvHtml({ status: status({ display: disp(), ...m.s }), ...m.m });
 
 test('rows: TV on, box awake: two green rows with words, nothing else', () => {
@@ -471,18 +471,18 @@ test('rows: TV on, box awake: two green rows with words, nothing else', () => {
   assert.ok(h.indexOf('data-power') < h.indexOf('tv-status') && h.indexOf('tv-status') < h.indexOf('data-sec="apps"'), 'directly under the power button, above the tiles');
 });
 
-test('rows: TV off, box asleep: grey, plain words, no alarm', () => {
-  const h = rows({ s: { power_state: 'off', display: disp({ tv: { dot: 'off', word: 'Off', reason: null }, box: { dot: 'off', word: 'Asleep', reason: null } }) }, m: {} });
-  assert.match(h, /tv-st off[^]*<b>Off<\/b>[^]*tv-st off[^]*<b>Asleep<\/b>/);
+test('rows: TV off, box awake: the TV is grey, the box stays green, no alarm', () => {
+  const h = rows({ s: { power_state: 'off', display: disp({ tv: { dot: 'off', word: 'Off', reason: null } }) }, m: {} });
+  assert.match(h, /tv-st off[^]*<b>Off<\/b>[^]*tv-st ok[^]*<b>Awake<\/b>/);
   assert.doesNotMatch(h, /role="alert"|Last seen/);
 });
 
-test('rows: waking is amber, and a running wake job overrides an old status', () => {
+test('rows: a box that is still starting is amber, and a running box check overrides an old status', () => {
   const w = rows({ s: { display: disp({ box: { dot: 'working', word: 'Waking…', reason: null } }) }, m: {} });
   assert.match(w, /tv-st working[^]*<b>Waking…<\/b>/);
   const job = { id: 'j', kind: 'launch', state: 'running', step: 'box_wake', steps: JOB_STEPS, notes: [], message: 'x' };
-  const o = rows({ s: { display: disp({ box: { dot: 'off', word: 'Asleep', reason: null } }) }, m: { job } });
-  assert.match(o, /tv-st working[^]*<b>Waking…<\/b>/);
+  const o = rows({ s: { display: disp({ box: { dot: 'bad', word: 'Not responding', reason: 'x' } }) }, m: { job } });
+  assert.match(o, /tv-st working[^]*<b>Checking…<\/b>/);
 });
 
 test('rows: box unreachable is red with the reason and Last seen, never silent', () => {
@@ -493,10 +493,10 @@ test('rows: box unreachable is red with the reason and Last seen, never silent',
 
 test('rows: a failed or stale page status is "not responding" + Last seen, old values not shown live', () => {
   const at = new Date(2026, 11, 13, 9, 41).getTime();
-  const failed = tvHtml({ status: status({ display: disp({ playing: 'Jellyfin: Arrival', sleeps_in_min: 5 }) }), statusErr: 'Casa can\'t be reached.', statusAt: at });
+  const failed = tvHtml({ status: status({ display: disp({ playing: 'Jellyfin: Arrival', tv_off_in_min: 5 }) }), statusErr: 'Casa can\'t be reached.', statusAt: at });
   assert.equal((failed.match(/<b>Not responding<\/b>/g) || []).length, 2);
   assert.match(failed, /casa can't be reached · Last seen \d{1,2}:41/);
-  assert.doesNotMatch(failed, /Awake|Arrival|Sleeps in/);
+  assert.doesNotMatch(failed, /Awake|Arrival|TV turns off in/);
   const stale = tvHtml({ status: status({ display: disp() }), statusAt: at, nowMs: at + 3 * 60_000 });
   assert.equal((stale.match(/<b>Not responding<\/b>/g) || []).length, 2);
   assert.match(stale, /no recent answer · Last seen/);
@@ -504,11 +504,11 @@ test('rows: a failed or stale page status is "not responding" + Last seen, old v
   assert.match(fresh, /<b>Awake<\/b>/);
 });
 
-test('rows: playing and sleeps-in are one muted line, only when awake; unknown sleep is omitted', () => {
-  const both = rows({ s: { display: disp({ playing: 'Jellyfin: <Arrival>', sleeps_in_min: 18 }) }, m: {} });
-  assert.match(both, /<p class="tv-extra">Jellyfin: &lt;Arrival&gt; · Sleeps in 18 min when idle<\/p>/);
+test('rows: playing and TV-off-in are one muted line, only when awake; unknown is omitted', () => {
+  const both = rows({ s: { display: disp({ playing: 'Jellyfin: <Arrival>', tv_off_in_min: 18 }) }, m: {} });
+  assert.match(both, /<p class="tv-extra">Jellyfin: &lt;Arrival&gt; · TV turns off in 18 min when idle<\/p>/);
   assert.match(rows({ s: { display: disp({ playing: 'Playing Slice' }) }, m: {} }), /<p class="tv-extra">Playing Slice<\/p>/);
-  assert.doesNotMatch(rows({ s: { display: disp({ box: { dot: 'off', word: 'Asleep', reason: null }, playing: 'Playing Slice', sleeps_in_min: 4 }) }, m: {} }), /tv-extra/);
+  assert.doesNotMatch(rows({ s: { display: disp({ box: { dot: 'bad', word: 'Not responding', reason: 'x' }, playing: 'Playing Slice', tv_off_in_min: 4 }) }, m: {} }), /tv-extra/);
 });
 
 test('rows: no row for a TV or box this casa has no control of; old servers without display show none', () => {

@@ -257,7 +257,7 @@ test('wiring: the route, the client and the asset version', () => {
   const app = readFileSync(new URL('../web/assets/app.js', import.meta.url), 'utf8');
   assert.match(app, /\/api\/v1\/finance\/month\?m=/);
   assert.match(app, /moneyHtml\(MONEY\.data, m\)/);
-  assert.match(app, /from '\.\/money-view\.js\?v=86'/);
+  assert.match(app, /from '\.\/money-view\.js\?v=87'/);
   // the old silent fallback is gone: a failed read is not an empty month
   const src = readFileSync(new URL('../src/money.ts', import.meta.url), 'utf8');
   assert.doesNotMatch(src, /catch\(\(\) => \[\] as Txn\[\]\)/);

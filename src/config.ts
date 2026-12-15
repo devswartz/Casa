@@ -472,15 +472,14 @@ export function loadFeatured(path = env.homePath): string[] {
 }
 
 /**
- * The `tv:` block of config/home.yaml: how the TV box is woken and put to
- * sleep. Keys: box_mac ("aa:bb:cc:dd:ee:ff": enables Wake-on-LAN), box_broadcast
+ * The `tv:` block of config/home.yaml: how the TV box is reached (Wake-on-LAN is a harmless no-op now). Keys: box_mac ("aa:bb:cc:dd:ee:ff": enables Wake-on-LAN), box_broadcast
  * (the LAN broadcast address, default 255.255.255.255), box_ip (the box's own
  * address for a directed packet; default the launcher URL's IPv4 host),
  * box_waker (the LAN runner that sends the packet; default the first
- * CASA_CLAUDE_WAKE entry's waker), box_sleep (true: "Off" also puts the box to
- * sleep). A missing file or block is "none of it", not an error.
+ * CASA_CLAUDE_WAKE entry's waker). (box_sleep is gone: the box never suspends,
+ * "Off" always asks it to turn the TV off.) A missing file or block is "none of it", not an error.
  */
-export function loadTv(path = env.homePath): { box_mac?: unknown; box_broadcast?: unknown; box_sleep?: unknown; box_ip?: unknown; box_waker?: unknown } {
+export function loadTv(path = env.homePath): { box_mac?: unknown; box_broadcast?: unknown; box_ip?: unknown; box_waker?: unknown } {
   try {
     const doc = YAML.parse(readFileSync(path, 'utf8')) as { tv?: Record<string, unknown> } | null;
     return doc?.tv && typeof doc.tv === 'object' ? doc.tv : {};

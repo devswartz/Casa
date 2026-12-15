@@ -18,8 +18,8 @@
  * request instead of sending more requests. It stops the moment a finger lifts,
  * and on a 429 it stops, pauses, and carries on at the next press.
  */
-import { esc } from './parts.js?v=86';
-import { svg } from './icons.js?v=86';
+import { esc } from './parts.js?v=87';
+import { svg } from './icons.js?v=87';
 
 const POLL_MS = 1000;
 const STATUS_MS = 10_000;
@@ -67,7 +67,7 @@ export function hueOf(id) {
 /**
  * A game's artwork: a gradient in its own hue with a big initial, the icon over it
  * (and a blurred copy of it behind, for colour). The initial is what shows when there
- * is no icon, it failed, or the box is asleep (icons need the box): never a grey box.
+ * is no icon, it failed, or the box does not answer (icons need the box): never a grey box.
  */
 export function gameIcon(g, bad, live = true) {
   const letter = esc((String(g.title || g.id).trim()[0] || '?').toUpperCase());
@@ -113,7 +113,7 @@ const seenLine = (ms) => (ms ? `Last seen ${hhmm(ms)}` : 'Not seen yet');
 
 /**
  * The two quiet rows under the power button (coloured dot + words) and, only when
- * useful, a muted line: what is playing and when the box will sleep. Never shows
+ * useful, a muted line: what is playing and when the TV will turn itself off. Never shows
  * an old answer as live: a failed or stale status is "Not responding" + "Last seen".
  * `m.statusAt` = when casa last answered this page (ms); `m.nowMs` = clock, for tests.
  */
@@ -133,11 +133,11 @@ export function statusHtml(m) {
   };
   // A power job that is waking the box: show it, whatever the last status said.
   const waking = !lost && m.job?.state === 'running' && (m.job.step === 'box_wake' || m.job.step === 'open') && d.box && d.box.dot !== 'ok';
-  const box = waking ? { ...d.box, dot: 'working', word: 'Waking…', reason: null } : d.box;
+  const box = waking ? { ...d.box, dot: 'working', word: 'Checking…', reason: null } : d.box;
   const extra = [];
   if (!lost && box?.dot === 'ok') {
     if (d.playing) extra.push(esc(d.playing));
-    if (d.sleeps_in_min) extra.push(`Sleeps in ${d.sleeps_in_min} min when idle`);
+    if (d.tv_off_in_min) extra.push(`TV turns off in ${d.tv_off_in_min} min when idle`);
   }
   return `<ul class="tv-status" aria-label="TV and TV box status">${row('TV', d.tv, 'tv')}${row('TV box', box, 'box')}</ul>${extra.length ? `<p class="tv-extra">${extra.join(' · ')}</p>` : ''}`;
 }
@@ -159,7 +159,7 @@ export function cachedStatus(raw) {
   return {
     name: typeof c.name === 'string' ? c.name : null, configured: c.configured, games, games_error: null,
     launcher: { ok: false, error: null, status: null }, now: null, activity: { kind: null, id: null, ready: null },
-    tv: 'unknown', box: { awake: false, sleeping: null }, power_state: 'off', power: null, display: null,
+    tv: 'unknown', box: { awake: false }, power_state: 'off', power: null, display: null,
   };
 }
 /** The parts of a live answer worth keeping (never its state). */

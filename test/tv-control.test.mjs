@@ -3,9 +3,9 @@
  * and a FAKE Home Assistant, in one fake fetch. Nothing reaches a real TV.
  *
  * Pinned down: ONE power action for the TV and the box (on = TV on -> input ->
- * wake the box -> wait for the launcher; off = box sleep (if enabled) -> TV off),
+ * check the box answers; off = the box turns the TV off and stays awake -> casa checks the TV),
  * a tile tap that powers on first then opens (or opens at once when all is on),
- * repeated taps joining one job, a box that never wakes failing visibly, every failure ending
+ * repeated taps joining one job, a silent box failing visibly, every failure ending
  * with its reason, an unreachable launcher/HA never reading as success, nav
  * limits, the same gate as Play on TV, the audit trail without tokens or typed
  * text, and tvbox-session-switch never being called.
@@ -31,7 +31,7 @@ const json = (b, status = 200) => new Response(JSON.stringify(b), { status, head
 function house(o = {}, e = env) {
   const calls = [];
   // boxTv: what the FAKE box does to the TV after a wake: 'none' (nothing), 'on' (on + HDMI 2), 'wrong' (on, other input).
-  // boxOff: whether POST /v1/sleep turns the TV off. `rec` = the tv record the box reports.
+  // boxOff: whether POST /v1/sleep turns the TV off (the box stays awake). `rec` = the tv record the box reports.
   const st = { muted: false, gate: null, tv: 'on', down: 0, sleepStatus: null, source: undefined, boxTv: 'none', boxOff: true, rec: null, wasDown: false };
   const f = async (url, init = {}) => {
     const u = String(url);
@@ -62,7 +62,7 @@ function house(o = {}, e = env) {
       const sl = { ...(st.sleepStatus ?? {}), ...(st.rec ? { tv: st.rec } : {}) };
       return json({ activity: 'launcher', jellyfin: false, ...(Object.keys(sl).length ? { sleep: sl } : {}) });
     }
-    if (key === 'POST /v1/sleep') { if (st.boxOff) st.tv = 'off'; return json({ ok: true }); }
+    if (key === 'POST /v1/sleep') { if (st.boxOff) st.tv = 'off'; return json({ ok: true, result: 'tv-off' }); }
     if (key === 'GET /v1/games') return json({ games: [{ id: 'slice', title: 'Slice' }, { id: 'beat-blade', title: 'Beat Blade', icon_url: '/v1/games/beat-blade/icon' }, { bad: 1 }, { id: '../etc', title: 'x' }] });
     if (key === 'GET /v1/games/beat-blade/icon') return new Response(PNG, { status: 200, headers: { 'content-type': 'image/png' } });
     if (/^POST \/v1\/(launch|home|nav|text)$/.test(key)) return json({ ok: true, key: init.body ? JSON.parse(init.body).key : undefined });
@@ -114,29 +114,29 @@ test('power on with the TV already on skips the TV script but still selects the 
   assert.deepEqual(h.sleeps, []);
 });
 
-test('a sleeping box is woken with Wake-on-LAN when tv.box_mac is set, then waited for', async () => {
+test('a silent box with tv.box_mac gets ONE harmless Wake-on-LAN round, is not waited for, and the job fails visibly', async () => {
   const mac = 'aa:bb:cc:dd:ee:ff';
   const h = house({}, { ...env, CASA_TV_BOX_MAC: mac, CASA_TV_BOX_BROADCAST: '192.168.12.255' });
-  h.st.tv = 'off'; h.st.down = 5;
+  h.st.tv = 'off'; h.st.down = Infinity;
   const { job } = h.tv.startJob('devon', 'on');
   await settle(h.tv);
-  assert.equal(job.state, 'done');
-  assert.equal(h.wols.length, 3, 'a burst of 3 rounds');
+  assert.equal(job.state, 'failed');
+  assert.equal(h.wols.length, 1, 'one round, no burst, no resending');
   assert.deepEqual(h.wols[0], [mac, [{ to: '192.168.12.255', port: 9 }]], 'no box IP (the launcher is a name): the broadcast on 9 only');
-  assert.ok(h.sleeps.includes(1000), 'polled the launcher every second while it woke');
+  assert.deepEqual(h.sleeps, [], 'no waiting for the box to wake');
 });
 
-test('no MAC configured: no Wake-on-LAN, just waits for the launcher and says so', async () => {
+test('no MAC configured: no Wake-on-LAN, and a silent box fails the job at once', async () => {
   const h = house();
-  h.st.down = 2;
+  h.st.down = Infinity;
   const { job } = h.tv.startJob('devon', 'on');
   await settle(h.tv);
-  assert.equal(job.state, 'done');
+  assert.equal(job.state, 'failed');
   assert.deepEqual(h.wols, []);
-  assert.match(job.notes.join(' '), /waiting for it to wake by itself/);
+  assert.deepEqual(h.sleeps, []);
 });
 
-test('a box that never wakes is a visible failure at the box step ("TV box didn\'t wake")', async () => {
+test('a box that does not answer is a visible failure at the box step, with the reason, at once', async () => {
   const h = house();
   h.st.down = Infinity;
   const { job } = h.tv.startJob('devon', 'on');
@@ -144,23 +144,22 @@ test('a box that never wakes is a visible failure at the box step ("TV box didn\
   assert.equal(job.state, 'failed');
   assert.equal(job.error.code, 'box_not_waking');
   assert.equal(job.error.step, 'box_wake');
-  assert.match(job.message, /TV box didn't wake/);
-  assert.equal(h.sleeps.length, 90, '90 s in 1 s polls');
+  assert.match(job.message, /^The TV box isn't answering\. Check it is plugged in and on the network, then try again\.$/);
+  assert.deepEqual(h.sleeps, [], 'no 90 s wait');
+  assert.deepEqual(scripts(h.calls), [], 'the TV is not touched when the box is gone');
 });
 
 test('a malformed MAC is refused at start-up, not at 2 a.m.', () => {
   assert.throws(() => new TvControl(tvControlConfigFromEnv({ ...env, CASA_TV_BOX_MAC: 'nope' })), /not a MAC address/);
   assert.equal(magicPacket('aa:bb:cc:dd:ee:ff').length, 102);
-  assert.equal(tvControlConfigFromEnv(env, { box_mac: 'aa:bb:cc:dd:ee:ff', box_sleep: true }).boxSleep, true, 'the config file supplies the MAC and sleep');
-  assert.equal(tvControlConfigFromEnv(env, { box_mac: 'aa:bb:cc:dd:ee:ff' }).boxMac, 'aa:bb:cc:dd:ee:ff');
-  assert.equal(tvControlConfigFromEnv(env).boxSleep, false, 'sleep is off by default');
+    assert.equal(tvControlConfigFromEnv(env, { box_mac: 'aa:bb:cc:dd:ee:ff' }).boxMac, 'aa:bb:cc:dd:ee:ff');
+  assert.equal('boxSleep' in tvControlConfigFromEnv(env, { box_sleep: true }), false, 'box_sleep is gone: the box never suspends');
 });
 
-test('boxOf: awake unless the box says it is sleeping or still starting; no sleep block is fine', () => {
-  assert.deepEqual(boxOf({ activity: 'launcher' }), { awake: true, sleeping: null });
-  assert.deepEqual(boxOf({ sleep: { sleeping: true } }), { awake: false, sleeping: true });
-  assert.deepEqual(boxOf({ sleep: { state: 'asleep' } }), { awake: false, sleeping: true });
-  assert.deepEqual(boxOf({ sleep: { sleeping: false }, ready: true }), { awake: true, sleeping: false });
+test('boxOf: awake unless the box says it is still starting (ready:false); a sleep block does not matter', () => {
+  assert.deepEqual(boxOf({ activity: 'launcher' }), { awake: true });
+  assert.deepEqual(boxOf({ sleep: { state: 'tv-off/idle', idle_action: 'tv-off' }, ready: true }), { awake: true }, 'TV off is not box asleep');
+  assert.deepEqual(boxOf({ sleep: { sleeping: true } }), { awake: true }, 'the old sleeping flag is ignored');
   assert.equal(boxOf({ ready: false }).awake, false);
 });
 
@@ -179,49 +178,69 @@ test('repeated taps join the running job; the opposite action is refused as busy
   assert.equal(h.tv.startJob('devon', 'off').reused, false, 'free again once finished');
 });
 
-test('power off runs script.tv_off only; box sleep is off by default', async () => {
-  const { tv, calls } = house();
-  const { job } = tv.startJob('devon', 'off');
-  assert.deepEqual(stepsOf(job), ['tv_off']);
-  await settle(tv);
-  assert.equal(job.state, 'done');
-  assert.deepEqual(scripts(calls), ['tv_off']);
-  assert.deepEqual(launcherCalls(calls), []);
-});
-
-test('power off with tv.box_sleep: the box is put to sleep and turns the TV off; casa only checks', async () => {
-  const h = house({}, { ...env, CASA_TV_BOX_SLEEP: 'true' });
+test('power off with no launcher: script.tv_off only, verified', async () => {
+  const h = house({}, { ...env, CASA_TV_LAUNCHER_URL: '', CASA_TV_LAUNCHER_TOKEN: '' });
   const { job } = h.tv.startJob('devon', 'off');
-  assert.deepEqual(stepsOf(job), ['box_sleep', 'tv_off']);
+  assert.deepEqual(stepsOf(job), ['tv_off']);
   await settle(h.tv);
   assert.equal(job.state, 'done');
-  assert.deepEqual(launcherCalls(h.calls), ['/v1/sleep {"now":true}']);
-  assert.deepEqual(scripts(h.calls), [], 'the box turned the TV off and casa saw it read off: no TV command from casa');
+  assert.deepEqual(scripts(h.calls), ['tv_off']);
+  assert.deepEqual(launcherCalls(h.calls), []);
 });
 
-test('box sleep on an old launcher (404 / 501) is skipped with a note; the TV still goes off', async () => {
+test('power off asks the box to turn the TV off (it stays awake) and casa only checks', async () => {
+  const h = house();
+  const { job } = h.tv.startJob('devon', 'off');
+  assert.deepEqual(stepsOf(job), ['box_tv_off', 'tv_off']);
+  assert.deepEqual(job.steps.map((x) => x.label), ['Asking the TV box to turn the TV off', 'Making sure the TV is off']);
+  await settle(h.tv);
+  assert.equal(job.state, 'done');
+  assert.equal(job.message, 'The TV is off.');
+  assert.deepEqual(launcherCalls(h.calls), ['/v1/sleep {"now":true}']);
+  assert.deepEqual(scripts(h.calls), [], 'the box turned the TV off and casa saw it read off: no TV command from casa');
+  assert.deepEqual(job.notes, []);
+});
+
+test('power off on a launcher not yet updated (409 although the TV-off happens): no error, the TV reading decides', async () => {
+  const h = house({ 'POST /v1/sleep': () => { h.st.tv = 'off'; return json({ error: 'cannot sleep now' }, 409); } });
+  const { job } = h.tv.startJob('devon', 'off');
+  await settle(h.tv);
+  assert.equal(job.state, 'done');
+  assert.equal(job.error, null);
+  assert.deepEqual(job.notes, []);
+  assert.deepEqual(scripts(h.calls), []);
+  // the same 409 when the TV did NOT go off: casa does it itself and says so
+  const h2 = house({ 'POST /v1/sleep': () => json({ error: 'cannot sleep now' }, 409) });
+  const j2 = h2.tv.startJob('devon', 'off').job;
+  await settle(h2.tv);
+  assert.equal(j2.state, 'done');
+  assert.deepEqual(scripts(h2.calls), ['tv_off']);
+  assert.match(j2.notes.join(' '), /TV box didn't turn the TV off; Casa did/);
+});
+
+test('power off on an old launcher (404 / 501) is skipped with a note; casa turns the TV off', async () => {
   for (const status of [404, 501]) {
-    const h = house({ 'POST /v1/sleep': () => json({ error: 'no route' }, status) }, { ...env, CASA_TV_BOX_SLEEP: '1' });
+    const h = house({ 'POST /v1/sleep': () => json({ error: 'no route' }, status) });
     const { job } = h.tv.startJob('devon', 'off');
     await settle(h.tv);
     assert.equal(job.state, 'done', String(status));
-    assert.match(job.notes.join(' '), /can't be put to sleep yet/);
+    assert.match(job.notes.join(' '), /can't turn the TV off yet/);
     assert.deepEqual(scripts(h.calls), ['tv_off']);
   }
 });
 
-test('box sleep that fails for another reason fails the job before the TV is touched', async () => {
-  const h = house({ 'POST /v1/sleep': () => json({ error: 'boom' }, 500) }, { ...env, CASA_TV_BOX_SLEEP: '1' });
+test('power off where the box fails for another reason fails the job before the TV is touched', async () => {
+  const h = house({ 'POST /v1/sleep': () => json({ error: 'boom' }, 500) });
   const { job } = h.tv.startJob('devon', 'off');
   await settle(h.tv);
   assert.equal(job.state, 'failed');
-  assert.equal(job.error.step, 'box_sleep');
+  assert.equal(job.error.step, 'box_tv_off');
   assert.deepEqual(scripts(h.calls), []);
 });
 
-test('tile tap with the TV and box off: wake box -> the box turns the TV on -> THEN open, in that order, one job', async () => {
+test('tile tap with the TV off: the box is checked, casa powers the TV and sets the input, THEN the app opens, one job', async () => {
   const h = house();
-  h.st.tv = 'off'; h.st.down = 2; h.st.boxTv = 'on';
+  h.st.tv = 'off';
   const r = await h.tv.open('devon', { game: 'slice' }, 'Slice');
   assert.ok('job' in r && !r.reused);
   assert.deepEqual(stepsOf(r.job), ['box_wake', 'tv_wait', 'open']);
@@ -229,7 +248,7 @@ test('tile tap with the TV and box off: wake box -> the box turns the TV on -> T
   assert.equal(r.job.state, 'done');
   assert.equal(r.job.message, 'Slice is open.');
   const order = h.calls.map((c) => c.url).filter((u) => /script|\/v1\/launch/.test(u)).map((u) => u.split('/').pop());
-  assert.deepEqual(order, ['tv_power_on_safe', 'launch'], 'casa sent only the power-on, in parallel; the box chose the input');
+  assert.deepEqual(order, ['tv_power_on_safe', 'tv_select_input', 'launch']);
   assert.deepEqual(launcherCalls(h.calls), ['/v1/launch {"game":"slice"}'], 'the label is casa\'s, never sent to the box');
 });
 
@@ -242,16 +261,6 @@ test('tile tap with everything on opens at once: no job, no power scripts', asyn
   assert.equal(h.tv.jobs.size, 0);
 });
 
-test('tile tap with the TV on but the box asleep wakes the box and opens, without touching the TV script', async () => {
-  const h = house();
-  h.st.down = 1;
-  const r = await h.tv.open('devon', { game: 'slice' }, 'Slice');
-  await settle(h.tv);
-  assert.equal(r.job.state, 'done');
-  assert.ok(!scripts(h.calls).includes('tv_power_on_safe'));
-  assert.deepEqual(launcherCalls(h.calls), ['/v1/launch {"game":"slice"}']);
-});
-
 test('tile tap when the box never wakes: a visible failure, the app is never launched', async () => {
   const h = house();
   h.st.tv = 'off'; h.st.down = Infinity;
@@ -259,7 +268,7 @@ test('tile tap when the box never wakes: a visible failure, the app is never lau
   await settle(h.tv);
   assert.equal(r.job.state, 'failed');
   assert.equal(r.job.error.step, 'box_wake');
-  assert.match(r.job.message, /TV box didn't wake/);
+  assert.match(r.job.message, /TV box isn't answering/);
   assert.deepEqual(launcherCalls(h.calls), []);
 });
 
@@ -297,19 +306,19 @@ test('power not set up: a tile tap just launches (nothing else to do)', async ()
   assert.equal(r.ready, true);
 });
 
-test('status: power_state follows the TV; the box has its own flag; games survive a sleeping box', async () => {
+test('status: power_state follows the TV; the box has its own flag; games survive a silent box', async () => {
   const h = house();
   let s = await h.tv.status();
   assert.equal(s.power_state, 'on');
   assert.equal(s.tv, 'on');
-  assert.deepEqual(s.box, { awake: true, sleeping: null });
+  assert.deepEqual(s.box, { awake: true });
   assert.equal(s.games.length, 2);
   h.st.tv = 'off'; h.st.down = 2; // status and the health check behind it both fail
   s = await h.tv.status();
   assert.equal(s.power_state, 'off');
   assert.equal(s.launcher.ok, false);
   assert.equal(s.box.awake, false);
-  assert.deepEqual(s.games.map((g) => g.id), ['slice', 'beat-blade'], 'tiles stay so a tap can wake the box');
+  assert.deepEqual(s.games.map((g) => g.id), ['slice', 'beat-blade'], 'tiles stay so a tap still shows them');
   assert.equal(s.games_error, null);
 });
 
@@ -731,23 +740,25 @@ test('routes: a launcher 429 is a 429 with Retry-After; 409/503 on text carry th
 
 const stJson = (over) => ({ 'GET /v1/status': () => json({ activity: 'launcher', activity_kind: 'launcher', ready: true, ts: 1000, ...over }) });
 
-test('display: TV on + box awake, with a Sleeps-in minute count only when auto-sleep is really on', async () => {
-  const { tv } = house(stJson({ sleep: { mode: 'suspend', enabled: true, next_sleep_in: 1080 } }));
+test('display: TV on + box awake, with a TV-off-in minute count only when the idle TV-off is really coming', async () => {
+  const idle = (o = {}) => ({ state: 'awake', idle_action: 'tv-off', enabled: true, next_sleep_in: 1080, ...o });
+  const { tv } = house(stJson({ sleep: idle() }));
   const d = (await tv.status()).display;
   assert.equal(d.tv.dot, 'ok'); assert.equal(d.tv.word, 'On');
   assert.equal(d.box.dot, 'ok'); assert.equal(d.box.word, 'Awake');
-  assert.equal(d.sleeps_in_min, 18);
-  for (const sleep of [{ mode: 'dry-run', enabled: true, next_sleep_in: 60 }, { mode: 'suspend', enabled: false, next_sleep_in: 60 }, { mode: 'suspend', enabled: true, next_sleep_in: null }, { mode: 'suspend', kill_switch: true, next_sleep_in: 60 }]) {
-    assert.equal((await house(stJson({ sleep })).tv.status()).display.sleeps_in_min, null, JSON.stringify(sleep));
+  assert.equal(d.tv_off_in_min, 18);
+  for (const sleep of [idle({ state: 'tv-off/idle' }), idle({ enabled: false }), idle({ next_sleep_in: null }), idle({ kill_switch: true }), { mode: 'suspend', enabled: true, next_sleep_in: 60 }]) {
+    assert.equal((await house(stJson({ sleep })).tv.status()).display.tv_off_in_min, null, JSON.stringify(sleep));
   }
-  assert.equal((await house(stJson({})).tv.status()).display.sleeps_in_min, null, 'unknown is omitted');
+  assert.equal((await house(stJson({})).tv.status()).display.tv_off_in_min, null, 'unknown is omitted');
 });
 
-test('display: TV off and box asleep (the box says so)', async () => {
-  const h = house(stJson({ sleep: { sleeping: true } }));
-  h.st?.tv;
+test('display: TV off by the box (tv-off/idle): the TV row is grey, the box is still Awake (green)', async () => {
+  const h = house(stJson({ sleep: { state: 'tv-off/idle', idle_action: 'tv-off', last_action: { action: 'tv-off', why: 'idle' } } }));
+  h.st.tv = 'off';
   const d = (await h.tv.status()).display;
-  assert.equal(d.box.dot, 'off'); assert.equal(d.box.word, 'Asleep');
+  assert.deepEqual([d.tv.dot, d.tv.word], ['off', 'Off']);
+  assert.deepEqual([d.box.dot, d.box.word], ['ok', 'Awake']);
 });
 
 test('display: TV off is grey; an unanswering TV is red with a reason, never silent', async () => {
@@ -765,35 +776,31 @@ test('display: box not ready yet is Waking…', async () => {
   assert.deepEqual([d.box.dot, d.box.word, d.playing], ['working', 'Waking…', null]);
 });
 
-test('display: unreachable box is red with the reason; it was seen asleep-bound -> Asleep; Last seen kept', async () => {
-  let up = true, sleepy = false;
+test('display: unreachable box is red with the reason and Last seen, whatever it last said', async () => {
+  let up = true;
   const down = () => { throw Object.assign(new Error('fetch failed'), { cause: { code: 'EHOSTUNREACH' } }); };
   const h = house({
-    'GET /v1/status': () => { if (!up) down(); return json({ activity: 'launcher', ready: true, ts: 1000 - 5, sleep: sleepy ? { decision: 'SUSPEND' } : {} }); },
+    'GET /v1/status': () => { if (!up) down(); return json({ activity: 'launcher', ready: true, ts: 1000 - 5, sleep: { last_action: { action: 'tv-off' } } }); },
     'GET /v1/health': () => { if (!up) down(); return json({ ok: true }); },
   });
   await h.tv.status();
   up = false;
-  let b = (await h.tv.status()).display.box;
+  const b = (await h.tv.status()).display.box;
   assert.deepEqual([b.dot, b.word], ['bad', 'Not responding']);
   assert.match(b.reason, /EHOSTUNREACH/);
   assert.equal(b.seen_at, 995_000, 'Last seen is the last good answer');
-  up = true; sleepy = true; await h.tv.status(); up = false;
-  b = (await h.tv.status()).display.box;
-  assert.deepEqual([b.dot, b.word], ['off', 'Asleep'], 'it said it was about to suspend');
 });
 
-test('display: an unanswering box while the TV reads off is Asleep (grey), even with nothing remembered (casa just restarted)', async () => {
+test('display: an unanswering box is red Not responding even while the TV reads off (the box never sleeps)', async () => {
   const down = () => { throw Object.assign(new Error('fetch failed'), { cause: { code: 'EHOSTUNREACH' } }); };
   const h = house({ 'GET /v1/status': down, 'GET /v1/health': down, 'GET /v1/games': down });
-  h.st.tv = 'off';
-  const d = (await h.tv.status()).display;
-  assert.deepEqual([d.tv.dot, d.tv.word], ['off', 'Off']);
-  assert.deepEqual([d.box.dot, d.box.word, d.box.reason, d.box.seen_at], ['off', 'Asleep', null, null]);
-  h.st.tv = 'on';
-  const b = (await h.tv.status()).display.box;
-  assert.deepEqual([b.dot, b.word], ['bad', 'Not responding'], 'TV on and the box silent is a fault');
-  assert.match(b.reason, /EHOSTUNREACH/);
+  for (const tv of ['off', 'on']) {
+    h.st.tv = tv;
+    const d = (await h.tv.status()).display;
+    assert.deepEqual([d.box.dot, d.box.word], ['bad', 'Not responding'], tv);
+    assert.match(d.box.reason, /EHOSTUNREACH/);
+    assert.equal(d.box.seen_at, null);
+  }
 });
 
 test('display: a status older than 2 minutes is not shown as live', async () => {
@@ -804,13 +811,12 @@ test('display: a status older than 2 minutes is not shown as live', async () => 
   assert.equal(d.playing, null);
 });
 
-test('display: playing line is Jellyfin: <title> (paused noted) or the running game, only when awake', async () => {
+test('display: playing line is Jellyfin: <title> (paused noted) or the running game', async () => {
   const jf = (player) => house(stJson({ activity: 'jellyfin', activity_kind: 'app', jellyfin: true, player }));
   assert.equal((await jf({ available: true, status: 'playing', title: 'Arrival' }).tv.status()).display.playing, 'Jellyfin: Arrival');
   assert.equal((await jf({ available: true, status: 'paused', title: 'Arrival' }).tv.status()).display.playing, 'Jellyfin: Arrival (paused)');
   assert.equal((await jf({ available: false }).tv.status()).display.playing, null);
   assert.equal((await house(stJson({ activity: 'game:slice', activity_kind: 'game' })).tv.status()).display.playing, 'Playing Slice');
-  assert.equal((await house(stJson({ activity: 'game:slice', activity_kind: 'game', sleep: { sleeping: true } })).tv.status()).display.playing, null);
 });
 
 test('display: no TV box configured -> no box row', async () => {
@@ -819,62 +825,13 @@ test('display: no TV box configured -> no box row', async () => {
 });
 
 
-// ------------------------------------------- box-first power (2026-12-13) ---
+// ------------------------------------- the box never suspends (2026-12-14) ---
+// The launcher stays awake: Off = stop any game + TV off over ECP, On = WoL (a harmless
+// no-op) + TV on in parallel. casa checks the box once and never waits for it to wake.
 
-const boxEnv = { ...env, CASA_TV_BOX_MAC: 'aa:bb:cc:dd:ee:ff', CASA_TV_BOX_SLEEP: 'true' };
+const boxEnv = { ...env, CASA_TV_BOX_MAC: 'aa:bb:cc:dd:ee:ff' };
 
-test('ON from fully off: casa wakes the box (WoL) and powers the TV in parallel; the box picks the input; casa sends NO input command', async () => {
-  const h = house({}, boxEnv);
-  h.st.tv = 'off'; h.st.down = 5; h.st.boxTv = 'on';
-  const { job } = h.tv.startJob('devon', 'on');
-  await settle(h.tv);
-  assert.equal(job.state, 'done', job.message);
-  assert.equal(h.wols.length, 3);
-  assert.deepEqual(scripts(h.calls), ['tv_power_on_safe'], 'only the parallel power-on; the box picks the input');
-  assert.deepEqual(job.notes, [
-    'TV power-on sent 0.0 s after the tap.',
-    'TV box awake after 4.0 s from the tap (4.0 s after the first wake packet; 21 wake packets in 3 rounds (18 from ct105 on the LAN, 3 from casa)).',
-    'Picture ready after 4.0 s from the tap (TV on, input confirmed).',
-  ]);
-  assert.deepEqual(stepsOf(job), ['box_wake', 'tv_wait']);
-  assert.ok(!h.sleeps.includes(8000), 'no input delay: casa did not drive the input');
-});
-
-test('ON: the box also counts as done by its own TV record (HA says nothing about the input)', async () => {
-  // HA reports no source attribute at all; only the box's record proves the input.
-  const h2 = house({ ha: (u) => (/\/api\/states\//.test(u) ? json({ state: h2.st.tv, attributes: {} }) : null) }, boxEnv);
-  h2.st.tv = 'off'; h2.st.down = 1; h2.st.boxTv = 'on';
-  const { job } = h2.tv.startJob('devon', 'on');
-  await settle(h2.tv);
-  assert.equal(job.state, 'done');
-  assert.deepEqual(scripts(h2.calls), ['tv_power_on_safe']);
-});
-
-test('ON where the box wakes but the TV stays off: casa powers it again and sets the input, and says so', async () => {
-  // The power script does nothing to the (fake) TV: neither the parallel start nor the box lights it.
-  const h = house({ ha: (u) => (/script\/tv_power_on_safe/.test(u) ? json([]) : null) }, boxEnv);
-  h.st.tv = 'off'; h.st.down = 2; h.st.boxTv = 'none';
-  const { job } = h.tv.startJob('devon', 'on');
-  await settle(h.tv);
-  assert.equal(job.state, 'done');
-  assert.deepEqual(scripts(h.calls), ['tv_power_on_safe', 'tv_power_on_safe', 'tv_select_input']);
-  assert.match(job.notes.join(' '), /TV box didn't turn the TV on; Casa did/);
-  assert.deepEqual(stepsOf(job), ['box_wake', 'tv_wait', 'tv_on', 'tv_input']);
-  assert.equal(job.steps.find((x) => x.key === 'tv_on').label, 'Turning the TV on myself');
-  assert.equal(h.sleeps.filter((x) => x === 1000).length >= 25, true, 'gave the box its ~25 s first, polling every second');
-});
-
-test('ON where the box turns the TV on but leaves the wrong input: only the input is sent', async () => {
-  const h = house({}, boxEnv);
-  h.st.tv = 'off'; h.st.down = 2; h.st.boxTv = 'wrong';
-  const { job } = h.tv.startJob('devon', 'on');
-  await settle(h.tv);
-  assert.equal(job.state, 'done');
-  assert.deepEqual(scripts(h.calls), ['tv_power_on_safe', 'tv_select_input'], 'the parallel power-on, then only the input');
-  assert.match(job.notes.join(' '), /didn't switch the TV to its input; Casa did/);
-});
-
-test('ON with the box already awake and the TV off (someone turned it off): straight to casa, no waiting for the box', async () => {
+test('ON with the box up and the TV off (someone turned it off): straight to casa, no waiting, no packets', async () => {
   const h = house({}, boxEnv);
   h.st.tv = 'off';
   const { job } = h.tv.startJob('devon', 'on');
@@ -882,41 +839,81 @@ test('ON with the box already awake and the TV off (someone turned it off): stra
   assert.equal(job.state, 'done');
   assert.deepEqual(scripts(h.calls), ['tv_power_on_safe', 'tv_select_input']);
   assert.deepEqual(h.wols, []);
-  assert.ok(!h.sleeps.includes(3000), 'did not wait for the box');
+  assert.deepEqual(stepsOf(job), ['box_wake', 'tv_wait', 'tv_input']);
+  assert.deepEqual(job.steps.map((x) => x.label).slice(0, 2), ['Checking the TV box', 'Waiting for the TV']);
+  assert.match(job.notes.join(' '), /TV power-on sent 0\.0 s after the tap/);
+  assert.match(job.notes.join(' '), /Picture ready after 8\.0 s from the tap \(casa finished the TV itself\)/);
   assert.doesNotMatch(job.notes.join(' '), /TV box didn't/, 'no claim that the box failed: it was never going to do it');
 });
 
-test('ON with the box awake and the TV already on its input: nothing is sent at all', async () => {
+test('ON with the box up and the TV already on its input: nothing is sent at all', async () => {
   const h = house({}, boxEnv);
   h.st.source = 'HDMI 2';
   const { job } = h.tv.startJob('devon', 'on');
   await settle(h.tv);
   assert.equal(job.state, 'done');
   assert.deepEqual(scripts(h.calls), []);
+  assert.deepEqual(h.wols, []);
 });
 
-test('tile tap while everything is off: the box wakes, handles the TV, then the app opens (casa sends only the power-on)', async () => {
+test('ON with the TV on but another input: only the input is sent', async () => {
   const h = house({}, boxEnv);
-  h.st.tv = 'off'; h.st.down = 2; h.st.boxTv = 'on';
-  const r = await h.tv.open('devon', { tile: 'jellyfin' }, 'Jellyfin');
+  h.st.source = 'HDMI 1';
+  const { job } = h.tv.startJob('devon', 'on');
   await settle(h.tv);
-  assert.equal(r.job.state, 'done');
-  assert.deepEqual(scripts(h.calls), ['tv_power_on_safe']);
-  assert.deepEqual(launcherCalls(h.calls), ['/v1/launch {"tile":"jellyfin"}']);
+  assert.equal(job.state, 'done');
+  assert.deepEqual(scripts(h.calls), ['tv_select_input']);
 });
 
-test('OFF: the box turns the TV off; casa verifies it reads off and sends no TV command', async () => {
+test('the TV power-on starts at the tap, in parallel with the box check, and the check never waits for the script', async () => {
+  const h = house({}, boxEnv);
+  h.st.tv = 'off';
+  let release; h.st.gate = new Promise((r) => { release = r; }); // the power script hangs for a long time
+  const { job } = h.tv.startJob('devon', 'on');
+  for (let i = 0; i < 200 && job.step !== 'tv_wait'; i++) await new Promise((r) => setImmediate(r));
+  assert.ok(scripts(h.calls).includes('tv_power_on_safe'), 'the power-on was sent');
+  assert.equal(job.step, 'tv_wait', 'the box check finished while the power script was still running');
+  release();
+  await settle(h.tv);
+  assert.equal(job.state, 'done');
+});
+
+test('a TV already on: no parallel power-on is sent, and the note says so', async () => {
+  const h = house({}, boxEnv);
+  const { job } = h.tv.startJob('devon', 'on');
+  await settle(h.tv);
+  assert.deepEqual(scripts(h.calls), ['tv_select_input']);
+  assert.match(job.notes[0], /already on, so casa sent no power-on/);
+});
+
+test('no input switch from casa before the box check passes', async () => {
+  const h = house({}, boxEnv);
+  h.st.tv = 'off';
+  let healthSeen = false, inputBeforeHealth = false;
+  const f0 = h.tv.f;
+  h.tv.f = (u, i) => {
+    if (String(u).endsWith('/v1/health')) healthSeen = true;
+    if (/tv_select_input/.test(String(u)) && !healthSeen) inputBeforeHealth = true;
+    return f0(u, i);
+  };
+  const { job } = h.tv.startJob('devon', 'on');
+  await settle(h.tv);
+  assert.equal(job.state, 'done');
+  assert.equal(inputBeforeHealth, false);
+});
+
+test('OFF: the box turns the TV off and stays awake; casa verifies it reads off and sends no TV command', async () => {
   const h = house({}, boxEnv);
   const { job } = h.tv.startJob('devon', 'off');
   await settle(h.tv);
   assert.equal(job.state, 'done');
-  assert.equal(job.message, 'The TV and the TV box are off.');
+  assert.equal(job.message, 'The TV is off.');
   assert.deepEqual(launcherCalls(h.calls), ['/v1/sleep {"now":true}']);
   assert.deepEqual(scripts(h.calls), []);
   assert.deepEqual(job.notes, []);
 });
 
-test('OFF where the TV stays on after the box slept: casa turns it off itself, with a note, and verifies', async () => {
+test('OFF where the TV stays on after the box was asked: casa turns it off itself, with a note, and verifies', async () => {
   const h = house({}, boxEnv);
   h.st.boxOff = false;
   const { job } = h.tv.startJob('devon', 'off');
@@ -950,60 +947,26 @@ test('OFF with the launcher unreachable: casa turns the TV off and says the box 
   assert.match(job.notes.join(' '), /box didn't answer/);
 });
 
-test('OFF with box_sleep false (the kill switch): TV off only, the box is never touched, and it is verified', async () => {
-  const h = house({}, { ...env, CASA_TV_BOX_SLEEP: 'false' });
-  const { job } = h.tv.startJob('devon', 'off');
-  assert.deepEqual(stepsOf(job), ['tv_off']);
-  await settle(h.tv);
-  assert.equal(job.state, 'done');
-  assert.equal(job.message, 'The TV is off.');
-  assert.deepEqual(launcherCalls(h.calls), []);
-  assert.deepEqual(scripts(h.calls), ['tv_off']);
-});
-
-// ------------------------------- Wake-on-LAN that reaches the LAN (2026-12-13) ---
-// casa-api sits on a Docker bridge: tcpdump on CT117 saw its broadcast on the
-// bridge and never on eth0, so the box slept on. The packets now go out from a
-// runner on the LAN (ClaudeHub.sendWakePacket -> the runner's `wake` op) as well
-// as casa's own directed packet to the box's address.
+// ------------------------------- Wake-on-LAN (harmless now) (2026-12-13) ---
+// casa-api sits on a Docker bridge: its own broadcast never reaches the LAN, so
+// the packets go out from a runner on the LAN as well as casa's directed packet.
+// The box no longer suspends, so a round is only sent when it is silent, once.
 
 const lanEnv = { ...env, CASA_TV_LAUNCHER_URL: 'http://192.168.12.112:8765', CASA_TV_BOX_MAC: '6c:4b:90:b0:a3:57', CASA_TV_BOX_BROADCAST: '192.168.12.255' };
 const REAL_STATUS = JSON.parse(readFileSync(new URL('./fixtures/tv-status-awake-2026-12-13.json', import.meta.url), 'utf8'));
 
-test('WoL: rounds at +0, +1 s, +2 s, then every 10 s; casa sends one directed packet per round, the LAN runner the rest', async () => {
+test('WoL: a silent box gets one round: casa sends one directed packet, the LAN runner the rest; then the job fails at once', async () => {
   const h = house({}, lanEnv);
-  // health fails at +0 s (the first check) and on every 1 s probe until +22 s; it answers at +23 s.
-  h.st.tv = 'off'; h.st.down = 24; h.st.boxTv = 'on';
+  h.st.tv = 'off'; h.st.down = Infinity;
   const { job } = h.tv.startJob('devon', 'on');
   await settle(h.tv);
-  assert.equal(job.state, 'done', job.message);
-  assert.deepEqual(h.sleeps.slice(0, 3), [1000, 1000, 1000], 'probed every second');
-  assert.equal(h.wols.length, 5, '+0, +1, +2, then +12 and +22 (10 s after the previous round)');
-  for (const [mac, targets] of h.wols) {
-    assert.equal(mac, '6c:4b:90:b0:a3:57');
-    assert.deepEqual(targets, [{ to: '192.168.12.112', port: 9 }], 'one directed packet, no UDP 7, no 255.255.255.255');
-  }
-  assert.equal(h.relays.length, 5);
-  assert.deepEqual(h.relays[0], [{ mac: '6c:4b:90:b0:a3:57', broadcast: '192.168.12.255', ip: '192.168.12.112' }, ''], 'the box address comes from the launcher URL; waker defaults on the server');
-  assert.match(job.notes.join(' '), /TV box awake after 23\.0 s from the tap \(23\.0 s after the first wake packet; 35 wake packets in 5 rounds \(30 from ct105 on the LAN, 5 from casa\)\)/);
-  assert.deepEqual(scripts(h.calls), ['tv_power_on_safe'], 'the box chose the input');
-});
-
-test('WoL: the very first round goes out before any waiting; the first probe is right after it; nothing is sent after health answers', async () => {
-  const h = house({}, lanEnv);
-  const order = [];
-  const f0 = h.tv.f;
-  h.tv.f = (u, i) => { if (String(u).endsWith('/v1/health')) order.push('probe'); return f0(u, i); };
-  const w0 = h.tv.wol;
-  h.tv.wol = async (m, t) => { order.push('packet'); return w0(m, t); };
-  h.st.tv = 'off'; h.st.down = 2; h.st.boxTv = 'on';
-  const { job } = h.tv.startJob('devon', 'on');
-  await settle(h.tv);
-  assert.equal(job.state, 'done');
-  // probe (asleep) -> round 0 -> probe (still asleep, +0) -> sleep 1 s -> probe answers: no second round.
-  assert.deepEqual(order.slice(0, 4), ['probe', 'packet', 'probe', 'probe']);
-  assert.equal(h.wols.length, 1, 'stopped sending the moment health answered');
+  assert.equal(job.state, 'failed');
+  assert.equal(h.wols.length, 1);
+  assert.deepEqual(h.wols[0], ['6c:4b:90:b0:a3:57', [{ to: '192.168.12.112', port: 9 }]], 'one directed packet, no UDP 7, no 255.255.255.255');
   assert.equal(h.relays.length, 1);
+  assert.deepEqual(h.relays[0], [{ mac: '6c:4b:90:b0:a3:57', broadcast: '192.168.12.255', ip: '192.168.12.112' }, ''], 'the box address comes from the launcher URL; waker defaults on the server');
+  assert.match(job.message, /^The TV box isn't answering \(7 wake packets sent, no reply\)\. Check it is plugged in/);
+  assert.deepEqual(h.sleeps, []);
 });
 
 test('fast path: a box that already answers gets no wake packets and no waiting', async () => {
@@ -1017,143 +980,67 @@ test('fast path: a box that already answers gets no wake packets and no waiting'
   assert.deepEqual(scripts(h.calls), []);
 });
 
-test('the TV power-on starts in PARALLEL with the wake, before the box answers, and never waits for the script', async () => {
-  const h = house({}, boxEnv);
-  h.st.tv = 'off'; h.st.down = 3; h.st.boxTv = 'on';
-  let release; h.st.gate = new Promise((r) => { release = r; }); // the power script hangs for a long time
-  const { job } = h.tv.startJob('devon', 'on');
-  for (let i = 0; i < 50; i++) await Promise.resolve();
-  for (let i = 0; i < 200 && job.step !== 'tv_wait'; i++) await new Promise((r) => setImmediate(r));
-  assert.ok(scripts(h.calls).includes('tv_power_on_safe'), 'the power-on was sent');
-  assert.equal(job.step, 'tv_wait', 'the wake finished while the power script was still running');
-  release();
-  await settle(h.tv);
-  assert.equal(job.state, 'done');
-});
-
-test('no input switch from casa until health answers; then only if the box did not select it', async () => {
-  const h = house({}, boxEnv);
-  h.st.tv = 'off'; h.st.down = 4; h.st.boxTv = 'none';
-  let inputBeforeHealth = false, healthSeen = false;
-  const f0 = h.tv.f;
-  h.tv.f = (u, i) => {
-    if (String(u).endsWith('/v1/health') && h.st.down <= 0) healthSeen = true;
-    if (/tv_select_input/.test(String(u)) && !healthSeen) inputBeforeHealth = true;
-    return f0(u, i);
-  };
-  const { job } = h.tv.startJob('devon', 'on');
-  await settle(h.tv);
-  assert.equal(job.state, 'done');
-  assert.equal(inputBeforeHealth, false);
-  assert.deepEqual(scripts(h.calls), ['tv_power_on_safe', 'tv_select_input'], 'the box did not select HDMI 2 within the wait: casa did, after');
-  assert.match(job.notes.join(' '), /didn't switch the TV to its input; Casa did/);
-});
-
-test('timings in the notes: tap -> power-on sent, tap -> box awake, tap -> picture ready', async () => {
-  const h = house({}, boxEnv);
-  h.st.tv = 'off'; h.st.down = 12; h.st.boxTv = 'on';
-  const { job } = h.tv.startJob('devon', 'on');
-  await settle(h.tv);
-  assert.equal(job.notes.length, 3, job.notes.join(' | '));
-  assert.match(job.notes[0], /^TV power-on sent 0\.0 s after the tap\.$/);
-  assert.match(job.notes[1], /^TV box awake after 11\.0 s from the tap/);
-  assert.match(job.notes[2], /^Picture ready after 11\.0 s from the tap \(TV on, input confirmed\)\.$/);
-});
-
-test('a TV already on: no parallel power-on is sent, and the note says so', async () => {
-  const h = house({}, boxEnv);
-  h.st.down = 2; h.st.boxTv = 'on';
-  const { job } = h.tv.startJob('devon', 'on');
-  await settle(h.tv);
-  assert.deepEqual(scripts(h.calls), []);
-  assert.match(job.notes[0], /already on, so casa sent no power-on/);
-});
-
-test('the step text is honest: "Waking the TV box" until health answers, then "Waiting for the TV"', async () => {
-  const h = house({}, boxEnv);
-  h.st.tv = 'off'; h.st.down = 3; h.st.boxTv = 'on';
-  const seen = [];
-  const s0 = h.tv.sleep;
-  h.tv.sleep = (ms) => { seen.push(`${job.step}:${job.message}`); return s0(ms); };
-  const { job } = h.tv.startJob('devon', 'on');
-  await settle(h.tv);
-  assert.ok(seen.length > 0 && seen.every((x) => x === 'box_wake:Waking the TV box…'), seen.join(' | '));
-  assert.deepEqual(job.steps.map((x) => x.label), ['Waking the TV box', 'Waiting for the TV']);
-});
-
 test('WoL: tv.box_ip and tv.box_waker from the config file are used; a bad box_ip is refused at start-up', async () => {
   const cfg = tvControlConfigFromEnv({ ...env, CASA_TV_BOX_MAC: 'aa:bb:cc:dd:ee:ff' }, { box_ip: '192.168.12.50', box_waker: 'ct105' });
   assert.equal(cfg.boxIp, '192.168.12.50');
   assert.equal(cfg.boxWaker, 'ct105');
   assert.equal(tvControlConfigFromEnv(env).boxIp, '', 'a launcher by name: no directed packet');
   assert.equal(tvControlConfigFromEnv(lanEnv).boxIp, '192.168.12.112');
-  assert.equal(tvControlConfigFromEnv(lanEnv).boxWakeResendMs, 10_000);
   assert.throws(() => new TvControl(tvControlConfigFromEnv({ ...lanEnv, CASA_TV_BOX_IP: 'tv.lan' })), /not an IPv4 address/);
   const h = house({}, { ...lanEnv, CASA_TV_BOX_WAKER: 'homelab2' });
-  h.st.down = 2;
+  h.st.down = Infinity;
   h.tv.startJob('devon', 'on');
   await settle(h.tv);
   assert.equal(h.relays[0][1], 'homelab2');
 });
 
-test('WoL: the LAN runner offline is said plainly once, casa still sends its own packets and keeps waiting', async () => {
+test('WoL: the LAN runner offline is said plainly once; casa still sends its own packet; the job fails with the count', async () => {
   const h = house({ relay: async () => { throw new Error('ct105, which sends them on the LAN, is offline'); } }, lanEnv);
-  h.st.down = 3; h.st.boxTv = 'on';
-  const { job } = h.tv.startJob('devon', 'on');
-  await settle(h.tv);
-  assert.equal(job.state, 'done');
-  assert.equal(h.wols.length, 2);
-  const notes = job.notes.join(' | ');
-  assert.equal(job.notes.filter((n) => /from the LAN couldn't be sent: ct105, which sends them on the LAN, is offline/.test(n)).length, 1, notes);
-  assert.match(notes, /2 wake packets in 2 rounds \(none from the LAN runner, 2 from casa\)/);
-});
-
-test('WoL: no LAN runner wired says that only casa\'s own packets went out', async () => {
-  const h = house({ relay: null }, lanEnv);
-  h.st.down = 2; h.st.boxTv = 'on';
-  const { job } = h.tv.startJob('devon', 'on');
-  await settle(h.tv);
-  assert.equal(job.state, 'done');
-  assert.match(job.notes.join(' '), /No runner on the LAN is set to send wake packets/);
-});
-
-test('WoL: a box that never answers fails with how many packets were sent, resending all along', async () => {
-  const h = house({}, lanEnv);
-  h.st.tv = 'off'; h.st.down = Infinity;
+  h.st.down = Infinity;
   const { job } = h.tv.startJob('devon', 'on');
   await settle(h.tv);
   assert.equal(job.state, 'failed');
-  assert.equal(job.error.code, 'box_not_waking');
-  // rounds at +0, +1, +2, then every 10 s up to the 90 s limit: +12 ... +82 = 8 more.
-  assert.equal(h.wols.length, 11);
-  assert.match(job.message, /^The TV box didn't wake \(no answer in 90 s after 77 wake packets\)\./);
-  assert.match(job.notes.at(-1), /^77 wake packets in 11 rounds \(66 from ct105 on the LAN, 11 from casa\); the TV box never answered\.$/);
+  assert.equal(h.wols.length, 1);
+  assert.equal(job.notes.filter((n) => /from the LAN couldn't be sent: ct105, which sends them on the LAN, is offline/.test(n)).length, 1, job.notes.join(' | '));
+  assert.match(job.message, /1 wake packet sent, no reply/);
 });
 
-test('liveness is /v1/health: an up box whose /v1/status fails is still awake; asleep only when status says so', async () => {
+test('WoL: no LAN runner wired: only casa\'s own packet goes out', async () => {
+  const h = house({ relay: null }, lanEnv);
+  h.st.down = Infinity;
+  const { job } = h.tv.startJob('devon', 'on');
+  await settle(h.tv);
+  assert.equal(job.state, 'failed');
+  assert.equal(h.wols.length, 1);
+  assert.match(job.message, /1 wake packet sent/);
+});
+
+test('liveness is /v1/health: an up box whose /v1/status fails is still awake', async () => {
   const h = house({ 'GET /v1/status': () => json({ error: 'boom' }, 500) }, lanEnv);
-  assert.deepEqual(await h.tv.boxState(), { awake: true, sleeping: null });
+  assert.deepEqual(await h.tv.boxState(), { awake: true });
   const s = await h.tv.status();
   assert.equal(s.box.awake, true);
   assert.equal(s.display.box.word, 'Awake');
   assert.match(s.display.box.reason, /status didn't come through/);
-  const h2 = house({ 'GET /v1/status': () => json({ ready: true, sleep: { state: 'sleeping' } }) }, lanEnv);
-  assert.deepEqual(await h2.tv.boxState(), { awake: false, sleeping: true });
+  const h2 = house({ 'GET /v1/status': () => json({ ready: false }) }, lanEnv);
+  assert.deepEqual(await h2.tv.boxState(), { awake: false }, 'ready:false is still starting');
   const h3 = house({}, lanEnv); h3.st.down = 1;
-  assert.deepEqual(await h3.tv.boxState(), { awake: false, sleeping: null }, 'health unreachable = not awake');
+  assert.deepEqual(await h3.tv.boxState(), { awake: false }, 'health unreachable = not awake');
   // A box with no /v1/health yet (404): /v1/status alone, as before.
   const h4 = house({ noHealth: true }, lanEnv);
-  assert.deepEqual(await h4.tv.boxState(), { awake: true, sleeping: null });
+  assert.deepEqual(await h4.tv.boxState(), { awake: true });
   assert.ok(h4.calls.some((c) => c.url.endsWith('/v1/health')), 'asked health first');
 });
 
-test('the REAL /v1/status of an awake box (2026-12-13 fixture) reads as awake, with its sleep countdown', async () => {
-  assert.deepEqual(boxOf(REAL_STATUS), { awake: true, sleeping: false }, 'sleep.decision "stay", no sleep.state: awake');
+test('the REAL /v1/status of an awake box (2026-12-13 fixture) reads as awake; the new tv-off sleep block gives the idle countdown', async () => {
+  assert.deepEqual(boxOf(REAL_STATUS), { awake: true });
   const h = house({ 'GET /v1/status': () => json(REAL_STATUS) }, lanEnv);
-  assert.deepEqual(await h.tv.boxState(), { awake: true, sleeping: false });
+  assert.deepEqual(await h.tv.boxState(), { awake: true });
   const s = await h.tv.status();
   assert.equal(s.display.box.word, 'Awake');
-  assert.equal(s.display.sleeps_in_min, 26);
+  assert.equal(s.display.tv_off_in_min, null, 'the old suspend block has no idle_action: no countdown');
+  const now = house({ 'GET /v1/status': () => json({ ...REAL_STATUS, sleep: { state: 'awake', idle_action: 'tv-off', enabled: true, next_sleep_in: 1560 } }) }, lanEnv);
+  assert.equal((await now.tv.status()).display.tv_off_in_min, 26);
 });
 
 // ------------------------------------------------- stored games list ---
@@ -1212,28 +1099,6 @@ test('sameInput: Roku names inputs with a no-break space; spaces and case do not
   assert.equal(sameInput('', ''), false);
 });
 
-test('ON with HA naming the input "HDMI\\u00a02" (the real Roku): done as soon as the box switched it, no 25 s wait, no input from casa', async () => {
-  const h = house({}, boxEnv);
-  h.st.tv = 'off'; h.st.down = 2; h.st.boxTv = 'on'; h.st.onSource = 'HDMI\u00a02';
-  const { job } = h.tv.startJob('devon', 'on');
-  await settle(h.tv);
-  assert.equal(job.state, 'done');
-  assert.deepEqual(scripts(h.calls), ['tv_power_on_safe'], 'only the parallel power-on: the box picked the input');
-  assert.deepEqual(stepsOf(job), ['box_wake', 'tv_wait']);
-  assert.ok(h.sleeps.reduce((a, b) => a + b, 0) < 5000, `waited ${h.sleeps.join('+')} ms, not the 25 s fallback`);
-  assert.match(job.notes.join(' '), /Picture ready after .* \(TV on, input confirmed\)/);
-});
-
-test('ON where HA still shows the old input but the box\'s fresh record says it switched: trusted, no casa input', async () => {
-  const h = house({}, boxEnv);
-  h.st.tv = 'off'; h.st.down = 2; h.st.boxTv = 'on'; h.st.onSource = 'Home';
-  const { job } = h.tv.startJob('devon', 'on');
-  await settle(h.tv);
-  assert.equal(job.state, 'done');
-  assert.deepEqual(scripts(h.calls), ['tv_power_on_safe']);
-  assert.ok(h.sleeps.reduce((a, b) => a + b, 0) < 5000);
-});
-
 test('status asks Home Assistant and the box (status, games, health) all at once, each with a short cap', async () => {
   let release;
   const gate = new Promise((r) => { release = r; });
@@ -1250,13 +1115,13 @@ test('status asks Home Assistant and the box (status, games, health) all at once
   assert.equal(tvControlConfigFromEnv({ ...env, CASA_TV_STATUS_PROBE_MS: '1200' }).statusProbeMs, 1200);
 });
 
-test('status with the box asleep: health failing too keeps it not awake; a status that fails while health answers is Awake', async () => {
+test('status with the box silent: health failing too keeps it not awake (red); a status that fails while health answers is Awake', async () => {
   const down = () => { throw Object.assign(new Error('fetch failed'), { cause: { code: 'EHOSTUNREACH' } }); };
-  const asleep = house({ 'GET /v1/status': down, 'GET /v1/health': down, 'GET /v1/games': down });
-  asleep.st.tv = 'off';
-  const a = await asleep.tv.status();
+  const silent = house({ 'GET /v1/status': down, 'GET /v1/health': down, 'GET /v1/games': down });
+  silent.st.tv = 'off';
+  const a = await silent.tv.status();
   assert.equal(a.box.awake, false);
-  assert.equal(a.display.box.word, 'Asleep');
+  assert.equal(a.display.box.word, 'Not responding');
   const up = house({ 'GET /v1/status': down });
   const b = await up.tv.status();
   assert.equal(b.box.awake, true);
@@ -1272,29 +1137,28 @@ test('two pages asking for status at once share one read of the box', async () =
   assert.equal(h.calls.filter((c) => c.url.endsWith('/v1/status')).length, 2, 'a later call reads afresh');
 });
 
-test('a wake right after the page saw the box silent sends its first packets before any probe', async () => {
+test('an On right after the page saw the box silent sends its one packet before any probe', async () => {
   const h = house({}, boxEnv);
   h.st.tv = 'off'; h.st.down = 1000;
   await h.tv.status();
-  h.st.down = 3;
   const before = h.calls.length;
   const { job } = h.tv.startJob('devon', 'on');
   await settle(h.tv);
-  assert.equal(job.state, 'done');
-  assert.deepEqual(h.calls.slice(before, h.wolAt[0]).filter((c) => c.url.startsWith(env.CASA_TV_LAUNCHER_URL)), [], 'round 0 went out before the job asked the box anything');
-  assert.equal(h.wols.length >= 1, true);
+  assert.equal(job.state, 'failed');
+  assert.deepEqual(h.calls.slice(before, h.wolAt[0]).filter((c) => c.url.startsWith(env.CASA_TV_LAUNCHER_URL)), [], 'the packet went out before the job asked the box anything');
+  assert.equal(h.wols.length, 1);
 });
 
-test('a box seen silent that came up by itself before the tap is treated as already awake (no 25 s wait for its TV)', async () => {
+test('a box seen silent that came up by itself before the tap: one harmless packet, then the job goes on', async () => {
   const h = house({}, boxEnv);
   h.st.tv = 'off'; h.st.down = 1000;
   await h.tv.status();
-  h.st.down = 0; h.st.wasDown = false;
+  h.st.down = 0;
   const { job } = h.tv.startJob('devon', 'on');
   await settle(h.tv);
   assert.equal(job.state, 'done');
-  assert.ok(!h.sleeps.includes(1000), `no wake polling and no wait for the box's TV: ${h.sleeps.join(',')}`);
-  assert.doesNotMatch(job.notes.join(' '), /TV box awake after/);
+  assert.equal(h.wols.length, 1);
+  assert.deepEqual(h.sleeps, [8000], 'only the input pause');
 });
 
 test('without a recent silent status a wake still probes first, and an awake box gets no packets', async () => {
