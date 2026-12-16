@@ -10,7 +10,7 @@ import {
   apartHtml, apartLine, dropSpikes, liveSpeedMps, mapHandleHtml, memberRow, pairSpeedMps,
   peopleMph, speedFacts, tripCardHtml, tripNav, tripRows, tripSpeeds,
 } from '../web/assets/map-view.js';
-import { liveSpeed, pairSpeedMps as srvPair, reportedSpeedMps } from '../dist/people.js';
+import { liveSpeed, pairSpeedMps as srvPair, reportedSpeedMps, splitJourney } from '../dist/people.js';
 
 const NOW = 1_800_000_000_000;
 const LAT = 41.0, LON = -90.0;
@@ -151,6 +151,41 @@ test('the trip card carries average and top beside distance, and omits them when
   assert.match(tripCardHtml(tripNav(rows, rows[0].key), NOW + 300_000), /avg 34 mph · top 34 mph/);
   const bare = tripRows([v], [fx(0, 0), fx(285, 4000)], NOW + 300_000);
   assert.doesNotMatch(tripCardHtml(tripNav(bare, bare[0].key), NOW + 300_000), /mph/);
+});
+
+/*
+ * 2026-12-16, Vida's card: "From Wolffs · 7:46 AM – 8:50 AM · 11 mi · 1h 4m ·
+ * top 64 mph · The only trip · rough route". The shape of the real fixes: a
+ * fix every ~11 s for 15 minutes at 40-64 mph, then parked somewhere unsaved
+ * (fixes +1, +4, +9 min), then HA relaying the parked fix 40 min later. One
+ * away row covered all of it. The server now cuts the row where it parked.
+ */
+test('a drive that parks somewhere unsaved: the card shows the drive, not the parking', () => {
+  const MPS = 25;
+  const pts = [];
+  for (let s = 0; s <= 900; s += 11) pts.push(fx(s, s * MPS, { accuracy: 2, speed: s > 300 && s < 340 ? 28.6 : MPS }));
+  for (const [s, dn] of [[960, 0], [1140, 15], [1440, 5], [3840, 15]]) pts.push(fx(s, 900 * MPS + dn, { accuracy: 7, speed: null }));
+  const home = { id: 1, arrived_ms: NOW - 3_600_000, left_ms: NOW, place_id: 'wolffs', place_name: 'Wolffs', kind: 'stay', lat: LAT, lon: LON };
+  const row = { id: 2, arrived_ms: NOW, left_ms: NOW + 3_840_000, place_id: null, place_name: 'Away', kind: 'journey',
+    lat: LAT, lon: LON, minutes: 64, gap: false, area_name: null };
+  const at = NOW + 4_000_000;
+  const card = (visits) => { const rows = tripRows(visits, pts, at); const k = rows.find((r) => r.kind === 'journey').key; return tripCardHtml(tripNav(rows, k), at); };
+
+  // Before: the whole row was the trip.
+  const before = card([home, row]);
+  assert.match(before, /1h 4m/);
+  assert.match(before, /rough route/, 'the 40-minute parked silence was drawn as a dashed leg');
+  assert.doesNotMatch(before, /avg/, 'too little of the row was moving for an average');
+
+  // After: the server's split.
+  const parts = splitJourney(row, pts);
+  assert.deepEqual(parts.map((p) => p.kind), ['journey', 'stay']);
+  const after = card([home, ...parts]);
+  assert.match(after, /From Wolffs/);
+  assert.match(after, /16 min/);
+  assert.match(after, /avg 5\d mph · top 64 mph/);
+  assert.match(after, /The only trip/);
+  assert.doesNotMatch(after, /rough route/);
 });
 
 /* ---------------------------------------------------------- the household */

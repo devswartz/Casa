@@ -195,7 +195,9 @@ export interface Visit {
    *   'journey'  an away row with at least two fixes in it whose first and
    *              last are more than one place radius apart. Travel has to be
    *              evidenced by fixes that MOVED; an interval alone never
-   *              promotes anything.
+   *              promotes anything. `timeline()` then cuts a journey at
+   *              every stop inside it (`splitJourney`), so a drive that
+   *              parks somewhere unsaved ends where it parked.
    */
   kind: 'stay' | 'journey' | 'gap';
 }
@@ -1032,6 +1034,98 @@ export function visitKind(
   const a = pts[0]!;
   const b = pts[pts.length - 1]!;
   return haversineM(a.lat, a.lon, b.lat, b.lon) > radiusM ? 'journey' : 'stay';
+}
+
+/**
+ * WHERE A JOURNEY ROW ACTUALLY MOVED (2026-12-16).
+ *
+ * The store opens an away row when someone leaves a saved place and closes it
+ * only at the next saved place or the next hole. Arriving somewhere UNSAVED
+ * therefore ends nothing: Vida's drive from Wolffs on 2026-12-16 was 15
+ * minutes of 40-64 mph and then a phone parked for 50 minutes in one spot,
+ * all one row, and the trip card said "7:46 AM – 8:50 AM · 11 mi · 1h 4m ·
+ * top 64 mph · rough route". Every figure was computed faithfully off the
+ * wrong interval: the duration counted the parking, the average could not
+ * stand (most of the row's time had no movement), and the 40-minute silence
+ * while parked was drawn as a dashed "rough" leg of the route.
+ *
+ * So a journey row is cut, on read, at every STOP inside it, by the same rule
+ * src/trips.ts uses for the drive push (its rule 2): a run of fixes all
+ * within `radiusM` of the run's first fix spanning at least `minMs`. A stop
+ * becomes an unnamed stay (its area named like any other); what lies between
+ * stops is re-judged by `visitKind` and stays a journey only if it still
+ * moved. A move keeps its door-to-door distance: it runs to the stop's FIRST
+ * fix. A red light or a crawl through traffic is shorter than `minMs` or
+ * wider than `radiusM` and never splits a drive.
+ *
+ * Every piece keeps the stored row's id (it is a slice of that row; nothing
+ * is written). A row with no stop inside comes back unchanged, as one piece.
+ */
+export const JOURNEY_STOP_MIN_MS = 5 * 60_000;
+export const JOURNEY_STOP_RADIUS_M = 120;
+
+export function splitJourney(
+  v: Visit,
+  pts: readonly TrackPoint[],
+  window: { from: number; to: number } = { from: -Infinity, to: Infinity },
+  radiusM = env.placeRadiusM,
+  stopRadiusM = JOURNEY_STOP_RADIUS_M,
+  minMs = JOURNEY_STOP_MIN_MS,
+): Visit[] {
+  const p = pts.filter((t) => Number.isFinite(t.ts) && Number.isFinite(t.lat) && Number.isFinite(t.lon))
+    .slice().sort((a, b) => a.ts - b.ts);
+  const n = p.length;
+  if (v.kind !== 'journey' || n < 3) return [v];
+  const stops: Array<[number, number]> = [];
+  for (let i = 0; i < n;) {
+    const a = p[i]!;
+    let j = i + 1;
+    while (j < n && haversineM(a.lat, a.lon, p[j]!.lat, p[j]!.lon) <= stopRadiusM) j++;
+    if (j - 1 > i && p[j - 1]!.ts - a.ts >= minMs) { stops.push([i, j - 1]); i = j; } else i++;
+  }
+  if (!stops.length) return [v];
+
+  const end = v.left_ms;
+  const piece = (from: number, to: number | null, kind: Visit['kind'], at: readonly TrackPoint[]): Visit => {
+    const lat = kind === 'stay' ? at.reduce((s, q) => s + q.lat, 0) / at.length : v.lat;
+    const lon = kind === 'stay' ? at.reduce((s, q) => s + q.lon, 0) / at.length : v.lon;
+    const clipEnd = Math.min(to ?? Date.now(), window.to);
+    return {
+      ...v,
+      arrived_ms: from,
+      left_ms: to,
+      minutes: Math.max(0, Math.round((clipEnd - Math.max(from, window.from)) / 60_000)),
+      lat, lon,
+      area_name: kind === 'stay' && lat != null && lon != null ? namedArea(lat, lon) : v.area_name,
+      kind,
+    };
+  };
+  const out: Visit[] = [];
+  const push = (x: Visit) => {
+    if (x.left_ms !== null && x.left_ms <= x.arrived_ms) return;
+    const prev = out[out.length - 1];
+    if (prev && prev.kind === 'stay' && x.kind === 'stay') { prev.left_ms = x.left_ms; prev.minutes += x.minutes; return; }
+    out.push(x);
+  };
+  let cursor = 0;            // first fix not yet placed in a stop
+  let at = v.arrived_ms;     // where the next piece begins
+  for (const [lo, hi] of stops) {
+    if (lo > 0) {
+      const move = p.slice(Math.max(0, cursor - 1), lo + 1);
+      push(piece(at, p[lo]!.ts, visitKind(v, move, radiusM), move));
+      at = p[lo]!.ts;
+    }
+    const stopEnd = hi === n - 1 ? end : p[hi]!.ts;
+    push(piece(at, stopEnd, 'stay', p.slice(lo, hi + 1)));
+    if (stopEnd === null) return out;
+    at = stopEnd;
+    cursor = hi + 1;
+  }
+  if (at !== end) {
+    const move = p.slice(Math.max(0, cursor - 1));
+    push(piece(at, end, visitKind(v, move, radiusM), move));
+  }
+  return out;
 }
 
 /* ------------------------------------------------- asking a phone to report -
@@ -3862,12 +3956,15 @@ export class People {
     const now = Date.now();
     let prevKind: Visit['kind'] | null = null;
     return {
-      visits: rows.map((r) => {
+      visits: rows.flatMap((r) => {
         const v = this.toVisit(r, start, end);
-        const kind = visitKind(v, fixesInVisit(t.track, v, now));
+        const pts = fixesInVisit(t.track, v, now);
+        const kind = visitKind(v, pts);
+        // The stored row's verdict: a hole after a drive that parked somewhere
+        // unsaved is still "after a drive" for heldGap's arrival-speed rule.
         const held = r.gap === 1 ? this.heldGap(key, r, prevKind === 'journey') : null;
         prevKind = kind;
-        return {
+        const row: Visit = {
           ...v,
           kind,
           held_name: held?.name ?? null,
@@ -3875,6 +3972,7 @@ export class People {
           held_lat: held?.lat ?? null,
           held_lon: held?.lon ?? null,
         };
+        return kind === 'journey' ? splitJourney(row, pts, { from: start, to: end }) : [row];
       }),
       track: t.track,
       truncated: t.truncated,
