@@ -161,10 +161,11 @@ export function addProject(configPath, input, o) {
  * `teamLimits` in config.jsonc, then these live ones. start_worker reads them
  * at each call, so a change applies to the very next worker.
  */
-export const LIMIT_KEYS = Object.freeze(['maxWorkers', 'maxDepth', 'budgetMinutes', 'budgetUnits']);
+export const LIMIT_KEYS = Object.freeze(['maxWorkers', 'selfMax', 'maxDepth', 'budgetMinutes', 'budgetUnits']);
 /** The range each live limit may take (start_worker clamps a budget to the same). */
 export const LIMIT_RANGE = Object.freeze({
   maxWorkers: { min: 1, max: 50, int: true },
+  selfMax: { min: 1, max: 50, int: true },
   maxDepth: { min: 1, max: 6, int: true },
   budgetMinutes: { min: 1, max: 24 * 60, int: false },
   budgetUnits: { min: 10_000, max: 100_000_000, int: false },
@@ -180,6 +181,13 @@ export function checkLimits(input) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('limits must be an object, e.g. {"maxWorkers": 8}');
   const out = {};
   for (const [k, v] of Object.entries(input)) {
+    // Devon's temporary approval (request_more_workers) is set only by his
+    // answer on the phone (setApproval); a limits change may only drop it.
+    if (k === 'approved') {
+      if (v !== null) throw new Error('approved is set only by Devon approving a manager\'s request_more_workers; a limits change may only drop it (null)');
+      out[k] = null;
+      continue;
+    }
     const r = LIMIT_RANGE[k];
     if (!r) throw new Error(`unknown limit ${k} (known: ${LIMIT_KEYS.join(', ')})`);
     if (v === null) { out[k] = null; continue; }
@@ -214,9 +222,58 @@ export function loadLimits(path) {
   if (!j || typeof j !== 'object' || Array.isArray(j)) throw new Error(`${path} is not an object of projects; fix or delete it`);
   const out = {};
   for (const [name, l] of Object.entries(j)) {
-    try { out[name] = applyLimits({}, checkLimits(l)); } catch (e) { throw new Error(`${path}: project ${name}: ${e.message}; fix or delete it`); }
+    try {
+      if (!l || typeof l !== 'object' || Array.isArray(l)) checkLimits(l);
+      const { approved, ...nums } = l;
+      const v = Object.keys(nums).length ? applyLimits({}, checkLimits(nums)) : {};
+      if (approved != null) v.approved = checkApproval(approved);
+      out[name] = v;
+    } catch (e) { throw new Error(`${path}: project ${name}: ${e.message}; fix or delete it`); }
   }
   return out;
+}
+
+/*
+ * TIERED WORKER CAP (Devon, 2026-12-15). A project's team has three tiers:
+ *   maxWorkers  the SOFT cap (default 6): the normal size of a team. Not
+ *               enforced: the manager is told when it goes past it.
+ *   selfMax     what the manager may use on its own judgement, without asking
+ *               (default 8). The hard cap without an approval is the larger
+ *               of selfMax and maxWorkers, so an older live maxWorkers of 10
+ *               still allows 10; to LOWER the hard cap, set selfMax.
+ *   approved    {ceiling: 10|12, until, at, why}: Devon's TEMPORARY approval
+ *               for heavy use, set only by his answer to the manager's
+ *               request_more_workers card (never by a limits change, never by
+ *               an agent). It lapses by itself at `until` (APPROVAL_MS after he
+ *               approved); asking again renews it.
+ * Workers already running above the cap when an approval lapses carry on;
+ * only new starts are refused until the team is back under the cap.
+ */
+export const APPROVAL_CEILINGS = Object.freeze([10, 12]);
+export const APPROVAL_MS = 4 * 3_600_000;
+
+/** A stored approval, checked: {ceiling: 10|12, until, at?, why?}. Throws with the reason. */
+export function checkApproval(a) {
+  if (!a || typeof a !== 'object' || Array.isArray(a)) throw new Error('approved must be an object {ceiling, until}');
+  if (!APPROVAL_CEILINGS.includes(a.ceiling)) throw new Error(`approved.ceiling must be one of ${APPROVAL_CEILINGS.join(', ')}`);
+  if (typeof a.until !== 'number' || !Number.isFinite(a.until)) throw new Error('approved.until must be a time (ms)');
+  const out = { ceiling: a.ceiling, until: a.until };
+  if (typeof a.at === 'number' && Number.isFinite(a.at)) out.at = a.at;
+  if (typeof a.why === 'string' && a.why) out.why = a.why.slice(0, 500);
+  return out;
+}
+
+/**
+ * A team's worker caps from its limits (TEAM_DEFAULTS, config, live):
+ * `soft` (maxWorkers), `free` (what the manager may use unasked), `cap` (the
+ * hard cap right now) and `approval` (Devon's, while unexpired, else null).
+ */
+export function workerCaps(L, now = Date.now()) {
+  const soft = L?.maxWorkers ?? 6;
+  const free = Math.max(soft, L?.selfMax ?? soft);
+  const a = L?.approved && L.approved.until > now ? L.approved : null;
+  const expired = L?.approved && !a ? L.approved : null;
+  return { soft, free, cap: a ? Math.max(free, a.ceiling) : free, approval: a, expired };
 }
 
 /** Written atomically (temp file, fsync, rename): a crash leaves the old file or the new one. */

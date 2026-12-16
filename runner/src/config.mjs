@@ -162,7 +162,7 @@ function checkAccounts(list) {
 function teamLimits(t, what) {
   if (what && (!t || typeof t !== 'object' || Array.isArray(t))) throw new Error(`runner config: ${what} must be an object`);
   const out = {};
-  for (const k of ['maxDepth', 'maxWorkers', 'budgetMinutes', 'budgetUnits']) {
+  for (const k of ['maxDepth', 'maxWorkers', 'selfMax', 'budgetMinutes', 'budgetUnits']) {
     const v = t?.[k];
     if (Number.isFinite(v) && v > 0) out[k] = v;
   }
