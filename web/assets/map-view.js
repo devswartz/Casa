@@ -1572,8 +1572,8 @@ function visitRow(v, from) {
 /**
  * Today's open away row, cut at the moment the phone went quiet.
  *
- * `timeline()` renders the stored table faithfully and deliberately does not
- * split a row at read time, so today can come back as "Away 10:04 PM – now"
+ * `timeline()` renders the stored table faithfully and does not split a row
+ * at a silence (it only cuts a journey at the stops inside it), so today can come back as "Away 10:04 PM – now"
  * for the very person whose position casa has not heard since 10:04 PM. Both
  * are true of the table; only one is true of the day. The wall-clock rule is
  * applied here instead: the part of an open away stretch that follows the

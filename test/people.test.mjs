@@ -37,7 +37,7 @@ process.env.CASA_HA_TOKEN = '';
 const {
   People, loadPeople, haversineM, bearingOf, resolvePlace, shouldStore, thinTrack,
   LocateLimiter, LOCATE_MESSAGE, LOCATE_SERVICE_PREFIX, fixesInVisit, locateServiceOk,
-  visitKind,
+  visitKind, splitJourney, JOURNEY_STOP_MIN_MS,
 } = await import('../dist/people.js');
 const { env } = await import('../dist/config.js');
 
@@ -496,7 +496,9 @@ test('an out-of-order point is kept but does not walk the visit machine back', (
 function walkTheDay(people) {
   const seq = [
     [0, HOME], [5, HOME], [10, HOME],
-    [15, MID], [20, MID],
+    /* Still moving at 20: the same spot twice five minutes apart is a stop
+       (splitJourney), and this walk is a drive straight through. */
+    [15, MID], [20, north(MID, 600)],
     [25, WORK], [30, WORK], [35, WORK],
     [40, MID],
     [45, HOME], [50, HOME],
@@ -2448,4 +2450,106 @@ test('held gap: a drive that ends at the silence does not need a slow last fix',
   assert.equal(a.before?.kind, 'journey');
   assert.equal(a.gap.held_name, 'Home');
   assert.equal(shape(north(HOME, 2000)).gap.held_name, null, 'resurfacing a few km away stays unknown');
+});
+
+/* ---------------------------------------- a journey that parks somewhere ---
+ *
+ * 2026-12-16, Vida: "From Wolffs · 7:46 AM – 8:50 AM · 11 mi · 1h 4m · top
+ * 64 mph · rough route". The real fixes: 15 minutes of driving at 40-64 mph
+ * with a fix every ~11 s, then the phone parked at an UNSAVED spot (fixes at
+ * +1, +4 and +9 min, all within ~40 m), then an HA relay of the parked fix
+ * stamped 40 min later. Nothing closes an away row at an unsaved place, so the
+ * whole 64 minutes was one journey. The pattern below is that shape on
+ * made-up coordinates.
+ */
+const east = (base, m) => ({ lat: base.lat, lon: base.lon + m / (111195 * Math.cos(base.lat * Math.PI / 180)) });
+const S = 1000;
+
+/** Drive east from `from` for `driveS` seconds at `mps`, a fix every 11 s; then park. */
+function parkedDrive(t0, from = HOME, { driveS = 15 * 60, mps = 25, park = [60, 240, 540, 2940] } = {}) {
+  const pts = [];
+  let s = 0;
+  for (; s <= driveS; s += 11) pts.push({ ts: t0 + s * S, ...east(from, s * mps), accuracy: 2, speed: mps });
+  const end = east(from, driveS * mps);
+  park.forEach((p, i) => pts.push({ ts: t0 + (driveS + p) * S, ...north(end, (i % 2) * 20), accuracy: 7, speed: i < 2 ? 0 : null }));
+  return pts;
+}
+
+const awayRow = (pts, left = pts.at(-1).ts) => ({
+  id: 485, person: 'person_one', place_id: null, place_name: 'Away',
+  arrived_ms: pts[0].ts, left_ms: left, minutes: Math.round((left - pts[0].ts) / MIN),
+  lat: pts[0].lat, lon: pts[0].lon, gap: false, last_place_id: null, last_place_name: null,
+  held_name: null, held_place_id: null, held_lat: null, held_lon: null, area_name: null, kind: 'journey',
+});
+
+test('splitJourney: a drive that parks somewhere unsaved ends where it parked', () => {
+  const pts = parkedDrive(T0);
+  const v = awayRow(pts);
+  assert.equal(visitKind(v, pts), 'journey');
+  const parts = splitJourney(v, pts);
+  assert.deepEqual(parts.map((p) => p.kind), ['journey', 'stay']);
+  const [drive, parked] = parts;
+  assert.equal(drive.arrived_ms, v.arrived_ms);
+  // The drive runs to the stop's first fix (door to door: the first parked
+  // fix, a minute after the wheels stopped), never to the late relay.
+  assert.equal(drive.left_ms - drive.arrived_ms, 16 * MIN);
+  assert.equal(parked.arrived_ms, drive.left_ms);
+  assert.equal(parked.left_ms, v.left_ms, 'the stored row\'s end is kept: nothing is invented or dropped');
+  assert.equal(drive.minutes + parked.minutes, v.minutes);
+  assert.equal(parked.place_id, null);
+  assert.ok(Math.abs(parked.lon - pts.at(-1).lon) < 0.001, 'the stay sits where the phone parked');
+  assert.ok(parts.every((p) => p.id === v.id), 'every piece is a slice of the stored row');
+});
+
+test('splitJourney: an open row that parks stays open as a stay', () => {
+  const pts = parkedDrive(T0, HOME, { park: [60, 240, 540] });
+  const parts = splitJourney(awayRow(pts, null), pts);
+  assert.deepEqual(parts.map((p) => p.kind), ['journey', 'stay']);
+  assert.equal(parts[1].left_ms, null);
+  assert.notEqual(parts[0].left_ms, null, 'the drive itself is over');
+});
+
+test('splitJourney: a stop in the middle makes two drives; a red light makes none', () => {
+  const first = parkedDrive(T0, HOME, { driveS: 600, park: [60, 300, 600] });
+  const again = parkedDrive(first.at(-1).ts + 60 * S, first.at(-1), { driveS: 600, park: [] });
+  const pts = [...first, ...again];
+  const parts = splitJourney(awayRow(pts), pts);
+  assert.deepEqual(parts.map((p) => p.kind), ['journey', 'stay', 'journey']);
+  assert.equal(parts[2].left_ms, pts.at(-1).ts);
+
+  // Two minutes held at a light: under JOURNEY_STOP_MIN_MS, so one drive.
+  const light = parkedDrive(T0, HOME, { driveS: 600, park: [30, 60, 90, 120] });
+  const go = parkedDrive(light.at(-1).ts + 11 * S, light.at(-1), { driveS: 600, park: [] });
+  const pts2 = [...light, ...go];
+  assert.ok(120 * S < JOURNEY_STOP_MIN_MS);
+  assert.deepEqual(splitJourney(awayRow(pts2), pts2).map((p) => p.kind), ['journey']);
+});
+
+test('splitJourney: a drive with no stop in it comes back untouched', () => {
+  const pts = parkedDrive(T0, HOME, { park: [] });
+  const v = awayRow(pts);
+  assert.deepEqual(splitJourney(v, pts), [v]);
+  // Only journeys are ever cut.
+  assert.deepEqual(splitJourney({ ...v, kind: 'stay' }, pts), [{ ...v, kind: 'stay' }]);
+});
+
+test('timeline: leaving Home and parking somewhere unsaved is a trip, then a stay', () => {
+  const { people } = store();
+  const t0 = T0 + 10 * MIN;
+  people.ingest({ person: 'person_one', ts_ms: T0, ...HOME, accuracy: 6, source: 'casa:ios' });
+  people.ingest({ person: 'person_one', ts_ms: T0 + 5 * MIN, ...HOME, accuracy: 6, source: 'casa:ios' });
+  // A minute apart so the store keeps them (CASA_LOCATION_MIN_SEC=60 here).
+  for (const p of parkedDrive(t0, HOME, { driveS: 15 * 60, park: [] }).filter((_, i) => i % 6 === 0)) {
+    people.ingest({ person: 'person_one', ts_ms: p.ts, lat: p.lat, lon: p.lon, accuracy: 6, speed: 25, source: 'casa:ios' });
+  }
+  const end = east(HOME, 15 * 60 * 25);
+  for (const m of [16, 19, 24, 64]) {
+    people.ingest({ person: 'person_one', ts_ms: t0 + m * MIN, ...end, accuracy: 7, speed: 0, source: 'casa:ios' });
+  }
+  const day = people.timeline('person_one', '2026-11-20', 'UTC');
+  const kinds = day.visits.map((v) => `${v.kind}:${v.place_id ?? '-'}`);
+  assert.deepEqual(kinds, ['stay:home', 'journey:-', 'stay:-'], kinds.join(' '));
+  const trip = day.visits[1];
+  assert.ok(trip.minutes >= 14 && trip.minutes <= 16, `the trip is ${trip.minutes} min, not the parking`);
+  assert.ok(day.visits[2].minutes >= 40, 'the parked time is a stay');
 });
