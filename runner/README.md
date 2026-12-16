@@ -1377,30 +1377,53 @@ and stored on casa's row.
 
 The routing rule for a new session:
 
-- **Auto**, use it or lose it (Devon, 2026-12-09; full rule, settings and a
-  decision table in `docs/ops/no-default-account.md`):
+- **Auto**, use it or lose it (Devon, 2026-12-09; urgency, spread and the
+  capacity forecast 2026-12-16; full rule, settings, simulator and decision
+  table in `docs/ops/no-default-account.md`):
   1. *Hard gates*: known numbers, 5-hour window under 92 %
-     (`FIVE_HOUR_CEILING`), week under 97 % (`WEEK_CEILING`); each session
-     started on an account in the last 5 min counts +1.5 % of its 5-hour
-     window (the reservation).
-  2. *Pressure*: unused share of the week / share of the week still to run, by
-     each account's OWN reset (`pressureOf`). The higher wins; the other is
-     conserved: `personal: its week resets in 16 h with 25% unused (work
-     conserved: …)`.
-  3. *Work's 5-hour window*: while under 30 % and work's pressure is at least
-     0.7, work's pressure counts 1.5x (near-ties go to work).
-  4. Nothing under the gates with known numbers: an account whose usage is
+     (`FIVE_HOUR_CEILING`), week under 97 % (`WEEK_CEILING`; 99.5 % within
+     12 h of its own reset); each session started on an account in the last
+     5 min counts +1.5 % of its 5-hour window (the reservation).
+  2. *Spread* (never block): a 5-hour account whose 5-hour use would reach its
+     cap within 2 h (or by its window's end) at its load plus this session
+     (max(measured burn, (busy + 1) x the learned session cost)) goes last
+     while another account has room.
+  3. *At risk*: an account that resets within 24 h with more than 2 % unused,
+     then a 5-hour account behind its pace line by more than 2 %.
+  4. *Urgency*: unused share x burn hours / hours left to its TARGET, a day
+     before its reset (`urgencyOf`; time floored at 1 h, so past the target it
+     is very urgent, never cut off), plus a 5-hour account's pace deficit. Burn
+     hours = hours of flat-out use one week takes (work 90, stavro 120,
+     personal 24: personal, with no 5-hour limit, can be burned hard at the end
+     and so stays lowest until late). The higher wins; the other is conserved:
+     `stavro: its week resets in 36 h with 28% unused, 19% behind its pace
+     (work conserved: …; urgency 2.90 vs 0.59)`.
+  5. *Work's 5-hour window*: while under 30 % and work is not ahead of its pace,
+     its urgency counts 1.5x (near-ties go to work); off while another account
+     is at risk (3).
+  6. Nothing under the gates with known numbers: an account whose usage is
      still unknown, least recently used (never used counts as oldest), then
      alphabetical, said plainly. Config order never decides.
-  5. Otherwise nothing qualifies. A new worker is refused, naming every
+  7. Otherwise nothing qualifies. A new worker is refused, naming every
      account's reason. A phone session or manager stays on its account if it
      has one, else goes to the account (with a usable token) whose limit
      resets first, with a warning note on its stream saying no account has
      room, so the turn meets the limit visibly and auto-resume takes over.
      With no usable token at all, `start` fails with the reason.
   All thresholds come from `CASA_ACCOUNT_*` in the runner's environment
-  (`policyFromEnv`). No burn-rate projection: a burst of readings minutes
-  apart, extrapolated over a week, once sent every worker to the nearly full one.
+  (`policyFromEnv`; the list is in the header of `src/accounts.mjs`).
+- **Capacity forecast** (`forecastOf`, `AccountBook.forecast()`): at the burn of
+  the last 72 h, per account and in total (in work-weeks: allowances work 1,
+  stavro 3, personal 3, `CASA_ACCOUNT_ALLOWANCE`), does demand run every account
+  dry, or past what their 5-hour limits can take, within 3 days, before a reset
+  brings relief? On the hello/accounts frame as `accounts.forecast` (`warn`,
+  `why` allowance|rate, `text`, `runs_out_at`, `relief`, `short_by`, per-account
+  `remaining`/`rate_per_day`) and logged. `forecast.alert` `{id, at, text}` gets
+  a NEW id at most once per 12 h while the warning holds, and only once a day of
+  readings backs the rate; a new id sends an accounts frame at once (for a push).
+- **Simulator**: `node scripts/account-sim.mjs --seeds 40 --load 0.95 --stints
+  0.4 --forecast` runs the old and new pickers over seeded weeks with the real
+  reset times and prints blocks, 5-hour hits, waste and forecast lead.
 - **Pinned** (`worker_account {mode: "<account>"}` from casa's machine
   popover): every new session on that account, even over its ceilings
   (Devon chose it: a deliberate choice, not a default), refused (never

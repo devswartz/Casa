@@ -20,21 +20,37 @@
  * its week". The two accounts reset at different times (work Wed 10:00, personal
  * Fri 04:00 Chicago), and what is unused at a reset is lost:
  *
- *   1. PRESSURE. For each account, pressureOf() = unused share of its week /
- *      share of its week still to run (1 = on pace to be used up exactly at its
- *      reset). The account with the HIGHER pressure takes the new session:
- *      Devon's Thursday example, personal 75% used resetting in 16 h vs work 50%
- *      used resetting in 6 days -> personal, work conserved.
+ *   1. URGENCY (2026-12-16, replacing the plain pressure ratio of 2026-12-09).
+ *      urgencyOf() = unused share of the week x the account's BURN HOURS / hours
+ *      left to its own target, i.e. the share of the time left it would have to
+ *      run flat out to use its week up by its TARGET, a day before its reset
+ *      (TARGET_LEAD_MS, Devon 2026-12-16; the last day is buffer). Burn hours = how many hours of flat-out
+ *      use one whole week takes (BURN_HOURS, configurable): an account with a
+ *      5-hour limit can only burn so much an hour (work: one full 5h window is
+ *      ~5% of its week, so ~90 h), so it needs a steady draw-down and turns
+ *      urgent early; personal (no 5h limit) can be burned hard at the end, so it
+ *      stays low until its reset is near. Plus, for an account with a 5-hour
+ *      window, its PACE DEFICIT (elapsed share of its week - used share, when
+ *      positive) x PACE_WEIGHT: the pace line pulls its use forward. The HIGHEST
+ *      score takes the new session, except that accounts AT RISK come first: one
+ *      that would waste allowance at a reset within WASTE_WINDOW_MS (Devon,
+ *      2026-12-10), then a 5h account behind its pace line by more than
+ *      PACE_SLACK; the score orders accounts within each tier.
+ *      A freshly reset account is never urgent;
+ *      one behind its pace with little time left is. Live case (2026-12-16):
+ *      work 8% used, 6 d 20 h left (0.50) vs stavro 72% used, 36 h left, 6%
+ *      behind its pace (0.99): stavro. The 2026-12-09 ratio had them at 0.94x
+ *      vs 1.29x, and work's 1.5x fill bonus flipped it to work (1.41) whenever
+ *      its 5h dipped under 30%.
  *   2. WORK'S 5-HOUR WINDOW, a soft preference (Devon: "a healthy chunk of the 5
  *      hour to be filled on the work account always"; personal on Ultra has no
  *      5-hour window): while work's 5-hour use is under FILL_FLOOR (30%) and its
- *      own pressure is at least FILL_MIN_PRESSURE (0.7), its pressure counts
- *      FILL_BONUS (1.5x): near-ties go to work, a clearly higher other still wins.
- *      NEVER GLOBAL (Devon, 2026-12-10): the bonus is off while another eligible
- *      account resets within WASTE_WINDOW_MS (24 h) with more than WASTE_MIN_UNUSED
- *      (2%) unused; then the true pressures decide and the soon-to-reset allowance
- *      is not wasted (work 1.14x with an empty 5h vs personal 9% unused in 9 h
- *      1.68x: personal, not work's 1.71x with the bonus).
+ *      week is not ahead of its pace line by more than PACE_SLACK (2%), its score
+ *      counts FILL_BONUS (1.5x): near-ties go to work. NEVER GLOBAL: the bonus is
+ *      off while another eligible account resets within WASTE_WINDOW_MS (24 h)
+ *      with more than WASTE_MIN_UNUSED (2%) unused (Devon, 2026-12-10), or has a
+ *      5-hour window and is behind its pace by more than PACE_SLACK (2026-12-16:
+ *      it cannot catch up later; work right after its reset has all week).
  *   3. HARD GATES: an account's 5-hour window under FIVE_HOUR_CEILING (92%) and
  *      its week under WEEK_CEILING (97%; WEEK_CEILING_NEAR_RESET 99.5% within
  *      NEAR_RESET_CEILING_MS, 12 h, of its own reset). Sessions started on an account in the
@@ -180,11 +196,33 @@ export const WEEK_CEILING = 0.97;
 /** Each session started on an account in the last RESERVE_MS counts as this much extra 5-hour use (readings lag behind starts). */
 export const RESERVE_PER_SESSION = 0.015;
 export const RESERVE_MS = 5 * 60_000;
-/** Work's soft preference: while its 5-hour window is under FILL_FLOOR and its own pressure at least FILL_MIN_PRESSURE... */
+/** Work's soft preference: while its 5-hour window is under FILL_FLOOR and its week not ahead of its pace line by more than PACE_SLACK... */
 export const FILL_FLOOR = 0.30;
-export const FILL_MIN_PRESSURE = 0.7;
-/** ...its pressure counts FILL_BONUS times in the comparison: near-ties go to work, a clearly higher other still wins. */
+/** ...its score counts FILL_BONUS times in the comparison: near-ties go to work, a clearly higher other still wins. */
 export const FILL_BONUS = 1.5;
+/**
+ * BURN HOURS (2026-12-16): how many hours of flat-out use one account's whole week takes, i.e. its
+ * week allowance over the most it can burn per hour. A 5-hour limit caps that rate: work's full 5h
+ * window measured ~5.3% of its week (CT105 snapshots, 2026-12-16), so ~94 h; stavro has a much larger
+ * allowance behind a 5h limit too (more hours); personal has no 5h limit and can be burned hard at
+ * the end (few hours). Per-account; an account not named here takes BURN_HOURS_5H when it has a
+ * 5-hour window, else BURN_HOURS_NO_5H. Configurable (policyFromEnv; `burnHours` on an account in the
+ * runner config).
+ */
+export const BURN_HOURS = Object.freeze({ work: 90, stavro: 120, personal: 24 });
+export const BURN_HOURS_5H = 90;
+export const BURN_HOURS_NO_5H = 24;
+/**
+ * TARGET (Devon, 2026-12-16): every account is planned to run dry TARGET_LEAD_MS (a day) BEFORE its
+ * reset, not at the last minute; the last day is buffer. Time left, the pace line and urgency all count
+ * to reset - TARGET_LEAD_MS. A target, not a cutoff: inside the last day an account with allowance left
+ * is simply very urgent (time left floored at 1 h).
+ */
+export const TARGET_LEAD_MS = 24 * 3_600_000;
+/** An account with a 5-hour window adds its pace deficit (elapsed share - used share, when positive) times this to its urgency. */
+export const PACE_WEIGHT = 1;
+/** "Behind" / "ahead" of the pace line means by more than this share of the week. */
+export const PACE_SLACK = 0.02;
 /**
  * Never let a soon-to-reset allowance go to waste (Devon, 2026-12-10: "resets are different per
  * account; if personal is near its reset with unused allowance, use personal and conserve work";
@@ -204,13 +242,37 @@ export const WEEK_CEILING_NEAR_RESET = 0.995;
  * stop too). Phone sessions and managers keep FIVE_HOUR_CEILING.
  */
 export const WORKER_FIVE_HOUR_CEILING = 0.85;
+/**
+ * SPREAD (Devon, 2026-12-16: "the goal is to never block"): a 5h account whose 5-hour use would
+ * reach SPREAD_FIVE_HOUR within SPREAD_HORIZON_MS (or by its window's end, if sooner) at its current
+ * load plus the new session ranks below every account with more room, whatever its urgency: no
+ * account runs into its 5-hour cap while another has room (a session there would meet the limit
+ * mid-turn). Load = max(measured 5-hour burn, (sessions busy there + 1) x the learned cost of one
+ * session). Only an ordering: with every account that close, urgency decides as usual.
+ */
+export const SPREAD_FIVE_HOUR = 1;
+export const SPREAD_HORIZON_MS = 2 * 3_600_000;
+/**
+ * ALLOWANCE (Devon, 2026-12-16): each account's weekly allowance relative to work's (work the light
+ * one; stavro and personal the same, larger). Used only by the capacity forecast, which adds weeks
+ * up across accounts; the picker compares each account against its own week. A guess, not measured:
+ * configurable (CASA_ACCOUNT_ALLOWANCE, `allowance` on an account in the runner config).
+ */
+export const ALLOWANCE = Object.freeze({ work: 1, stavro: 3, personal: 3 });
+/** CAPACITY FORECAST: warn when the recent burn (over FORECAST_RATE_MS) would run every account dry within FORECAST_HORIZON_MS... */
+export const FORECAST_HORIZON_MS = 3 * 86_400_000;
+export const FORECAST_RATE_MS = 72 * 3_600_000;   // simulated: 24 h warns on every busy weekday; 72 h keeps the lead (median 36-45 h) with a third of the false alarms
+/** ...with a fresh alert (a push) at most once per FORECAST_ALERT_EVERY_MS while the condition holds. */
+export const FORECAST_ALERT_EVERY_MS = 12 * 3_600_000;
 export const DEFAULT_POLICY = Object.freeze({
   workerFiveHourCeiling: WORKER_FIVE_HOUR_CEILING,
   fill: FILL_ACCOUNT, fiveHourCeiling: FIVE_HOUR_CEILING, weekCeiling: WEEK_CEILING,
-  fillFloor: FILL_FLOOR, fillBonus: FILL_BONUS, fillMinPressure: FILL_MIN_PRESSURE,
+  fillFloor: FILL_FLOOR, fillBonus: FILL_BONUS, paceSlack: PACE_SLACK, paceWeight: PACE_WEIGHT,
+  burnHours: BURN_HOURS, burnHours5h: BURN_HOURS_5H, burnHoursNo5h: BURN_HOURS_NO_5H, targetLeadMs: TARGET_LEAD_MS,
   reservePerSession: RESERVE_PER_SESSION, reserveMs: RESERVE_MS,
   wasteWindowMs: WASTE_WINDOW_MS, wasteMinUnused: WASTE_MIN_UNUSED,
   nearResetMs: NEAR_RESET_CEILING_MS, weekCeilingNearReset: WEEK_CEILING_NEAR_RESET,
+  spreadFiveHour: SPREAD_FIVE_HOUR, spreadHorizonMs: SPREAD_HORIZON_MS, allowance: ALLOWANCE, forecastHorizonMs: FORECAST_HORIZON_MS, forecastRateMs: FORECAST_RATE_MS,
 });
 
 /**
@@ -222,10 +284,21 @@ export const DEFAULT_POLICY = Object.freeze({
  *   CASA_ACCOUNT_RESERVE         per session started, 0.015 or 1.5
  *   CASA_ACCOUNT_RESERVE_MIN     how long a start counts, minutes (5)
  *   CASA_ACCOUNT_5H_FLOOR        work's soft preference while its 5h is under this (0.30 or 30)
- *   CASA_ACCOUNT_FILL_BONUS      ...its pressure counts this many times (1.5)
- *   CASA_ACCOUNT_FILL_MIN_PRESSURE ...if its own pressure is at least this (0.7)
+ *   CASA_ACCOUNT_FILL_BONUS      ...its score counts this many times (1.5)
+ *   CASA_ACCOUNT_PACE_SLACK      ...if its week is not ahead of its pace line by more than this,
+ *                                and no other 5h account is behind it by more (0.02 or 2)
  *   CASA_ACCOUNT_WASTE_H         ...and no other account resets within this many hours (24)
  *   CASA_ACCOUNT_WASTE_MIN_UNUSED   with more than this of its week unused (0.02 or 2)
+ *   CASA_ACCOUNT_BURN_H          burn hours per account, merged over the defaults: "work=90,stavro=120,personal=24"
+ *   CASA_ACCOUNT_BURN_H_5H       burn hours of an unnamed account with a 5-hour window (90)
+ *   CASA_ACCOUNT_BURN_H_NO5H     ...and of one without (24)
+ *   CASA_ACCOUNT_PACE_WEIGHT     weight of a 5h account's pace deficit in its score (1)
+ *   CASA_ACCOUNT_TARGET_LEAD_H   plan each account to run dry this many hours before its reset (24, 0-144)
+ *   CASA_ACCOUNT_SPREAD_5H       a 5h account whose 5-hour use would reach this (1 or 100: its cap)...
+ *   CASA_ACCOUNT_SPREAD_H        ...within this many hours at its load plus one session ranks below any with more room (2)
+ *   CASA_ACCOUNT_ALLOWANCE       weekly allowances relative to work, for the forecast: "work=1,stavro=3,personal=3"
+ *   CASA_ACCOUNT_FORECAST_H      warn when the recent burn runs every account dry within this many hours (72)
+ *   CASA_ACCOUNT_FORECAST_RATE_H ...the burn measured over this many recent hours (72)
  *   CASA_ACCOUNT_NEAR_RESET_H    within this many hours of its weekly reset (12) an account's
  *   CASA_ACCOUNT_WEEK_CEILING_NEAR_RESET  week ceiling is this instead (0.995 or 99.5)
  * A value that does not parse is ignored with a log line (never a silent 0).
@@ -246,7 +319,9 @@ export function policyFromEnv(env = process.env, log = () => {}) {
   share('CASA_ACCOUNT_RESERVE', 'reservePerSession', 0.5);
   share('CASA_ACCOUNT_5H_FLOOR', 'fillFloor');
   share('CASA_ACCOUNT_WASTE_MIN_UNUSED', 'wasteMinUnused');
+  share('CASA_ACCOUNT_PACE_SLACK', 'paceSlack');
   share('CASA_ACCOUNT_WEEK_CEILING_NEAR_RESET', 'weekCeilingNearReset');
+  share('CASA_ACCOUNT_SPREAD_5H', 'spreadFiveHour');
   const num = (k, key, lo, hi) => {
     const raw = env[k];
     if (raw == null || raw === '') return;
@@ -254,7 +329,23 @@ export function policyFromEnv(env = process.env, log = () => {}) {
     if (Number.isFinite(v) && v >= lo && v <= hi) p[key] = v; else log(`accounts: ${k}=${raw} ignored (want ${lo}-${hi})`);
   };
   num('CASA_ACCOUNT_FILL_BONUS', 'fillBonus', 1, 10);
-  num('CASA_ACCOUNT_FILL_MIN_PRESSURE', 'fillMinPressure', 0, 10);
+  num('CASA_ACCOUNT_PACE_WEIGHT', 'paceWeight', 0, 100);
+  num('CASA_ACCOUNT_BURN_H_5H', 'burnHours5h', 1, 168);
+  num('CASA_ACCOUNT_BURN_H_NO5H', 'burnHoursNo5h', 1, 168);
+  const perAccount = (k, key, lo, hi) => {
+    const raw = env[k];
+    if (raw == null || raw === '') return;
+    const m = { ...p[key] };
+    for (const part of String(raw).split(',').map((x) => x.trim()).filter(Boolean)) {
+      const [n, v] = part.split('=').map((x) => x.trim());
+      const h = Number(v);
+      if (ACCOUNT_NAME.test(n ?? '') && Number.isFinite(h) && h >= lo && h <= hi) m[n] = h;
+      else log(`accounts: ${k} part "${part}" ignored (want name=value, ${lo}-${hi})`);
+    }
+    p[key] = Object.freeze(m);
+  };
+  perAccount('CASA_ACCOUNT_BURN_H', 'burnHours', 1, 168);
+  perAccount('CASA_ACCOUNT_ALLOWANCE', 'allowance', 0.01, 100);
   const hours = (k, key) => {
     const raw = env[k];
     if (raw == null || raw === '') return;
@@ -263,6 +354,14 @@ export function policyFromEnv(env = process.env, log = () => {}) {
   };
   hours('CASA_ACCOUNT_WASTE_H', 'wasteWindowMs');
   hours('CASA_ACCOUNT_NEAR_RESET_H', 'nearResetMs');
+  hours('CASA_ACCOUNT_FORECAST_H', 'forecastHorizonMs');
+  hours('CASA_ACCOUNT_SPREAD_H', 'spreadHorizonMs');
+  hours('CASA_ACCOUNT_FORECAST_RATE_H', 'forecastRateMs');
+  const lead = env.CASA_ACCOUNT_TARGET_LEAD_H;
+  if (lead != null && lead !== '') {
+    const v = Number(lead);
+    if (Number.isFinite(v) && v >= 0 && v <= 144) p.targetLeadMs = v * 3_600_000; else log(`accounts: CASA_ACCOUNT_TARGET_LEAD_H=${lead} ignored (want hours 0-144)`);
+  }
   const m = env.CASA_ACCOUNT_RESERVE_MIN;
   if (m != null && m !== '') {
     const v = Number(m);
@@ -285,6 +384,86 @@ export const PRESSURE_FLOOR = 1 / 168;
 export function pressureOf(u7, resets, now) {
   const left = Math.min(1, Math.max(0, (resets - now) / WEEK_MS));
   return Math.max(0, 1 - u7) / Math.max(left, PRESSURE_FLOOR);
+}
+/**
+ * URGENCY (2026-12-16): unused share of the week x `burnH` (hours of flat-out use one whole week
+ * takes) / hours left to ITS OWN TARGET (its reset minus `leadMs`, floored at 1 h) = the share of
+ * the time left the account would have to run flat out to use its week up by then. Plus, with
+ * `pace` (an account with a 5-hour window), pace x its deficit against the same target (deficitOf).
+ */
+export function urgencyOf(u7, resets, now, burnH, pace = 0, leadMs = 0) {
+  const leftH = Math.max(1, (resets - leadMs - now) / 3_600_000);
+  return (Math.max(0, 1 - u7) * burnH) / leftH + pace * Math.max(0, deficitOf(u7, resets, now, leadMs));
+}
+/** An evaluation's urgency under `policy` (decide routes on it; the routing summary shows it). */
+/** An account's burn hours under `P`: its own, else the default for accounts with / without a 5-hour window. */
+export const burnHoursOf = (name, has5, P = DEFAULT_POLICY) => P.burnHours?.[name] ?? (has5 ? P.burnHours5h : P.burnHoursNo5h);
+export function scoreOf(e, now, policy = DEFAULT_POLICY) {
+  const P = { ...DEFAULT_POLICY, ...policy };
+  const has5 = e.u5 != null || e.r5 != null;
+  const burnH = burnHoursOf(e.name, has5, P);
+  return urgencyOf(e.u7, e.resets, now, burnH, has5 ? P.paceWeight : 0, P.targetLeadMs);
+}
+/**
+ * The readings an account keeps (2026-12-16): every one from the last SNAP_FULL_MS (costOf and burnOf
+ * look there), older ones thinned to one per SNAP_THIN_MS, so a busy afternoon (a reading a minute)
+ * no longer pushes the days the capacity forecast measures out of the newest 300. At most SNAP_MAX.
+ */
+export const SNAP_FULL_MS = 6 * 3_600_000;
+export const SNAP_THIN_MS = 25 * 60_000;
+export const SNAP_MAX = 900;
+export function thinSnaps(s, now) {
+  const out = [];
+  for (const x of s) {
+    const last = out.at(-1);
+    if (x.ts >= now - SNAP_FULL_MS || !last || x.ts - last.ts >= SNAP_THIN_MS || !(Math.abs(x.r7 - last.r7) <= SAME_RESET_S)) out.push(x);   // a new week (sameReset allows whole-week rolls) is kept
+  }
+  return out.slice(-SNAP_MAX);
+}
+
+/**
+ * CAPACITY FORECAST (Devon, 2026-12-16): at the recent burn, when does every account run dry, and
+ * is that before the next reset brings fresh allowance? Walks the horizon hour by hour: the demand
+ * (the sum of each account's recent burn, in work-weeks per hour) is drawn from the soonest-resetting
+ * account with allowance left first (as the picker does), each at most allowance / burn hours per hour
+ * (its 5-hour cap); a reset refills that account. The first hour with demand left over is when we
+ * run out. Pure.
+ * @param {{name:string, allowance:number, u7:number, resets:number, rate:number|null, burnH:number}[]} list
+ *   u7 the used share of its week (an account out of reach, e.g. no token, is simply not listed);
+ *   resets in ms; rate in work-weeks per hour (null: unknown, counted 0)
+ * @returns {{ warn:boolean, why:'allowance'|'rate'|null, rate:number, remaining:number, runsOutAt:number|null, relief:{name:string, at:number}|null,
+ *   shortBy:number, horizonMs:number, accounts:{name:string, remaining:number, rate:number, resets:number}[] }}
+ *   shortBy: demand not met within the horizon, in work-weeks; relief: the first reset at or after runsOutAt;
+ *   why: 'allowance' when the weeks run dry, 'rate' when allowance is left but the demand outpaces what
+ *   the accounts can burn per hour (their 5-hour limits: sessions would block)
+ */
+export function forecastOf(list, now, { horizonMs = FORECAST_HORIZON_MS, stepMs = 3_600_000 } = {}) {
+  const A = list.filter((a) => Number.isFinite(a.u7) && Number.isFinite(a.resets) && a.allowance > 0)
+    .map((a) => ({ ...a, left: Math.max(0, 1 - a.u7) * a.allowance, next: a.resets, cap: (a.allowance / Math.max(1, a.burnH ?? 24)) * (stepMs / 3_600_000) }));
+  const rate = A.reduce((x, a) => x + (Number.isFinite(a.rate) && a.rate > 0 ? a.rate : 0), 0);
+  const remaining = A.reduce((x, a) => x + a.left, 0);
+  const accounts = A.map((a) => ({ name: a.name, remaining: a.left, rate: Number.isFinite(a.rate) ? a.rate : null, resets: a.resets }));
+  let runsOutAt = null; let shortBy = 0; let why = null;
+  for (let t = now; t < now + horizonMs; t += stepMs) {
+    for (const a of A) while (t >= a.next) { a.left = a.allowance; a.next += WEEK_MS; }
+    let need = rate * (stepMs / 3_600_000);
+    for (const a of [...A].sort((x, y) => x.next - y.next)) {
+      const take = Math.min(need, a.left, a.cap);
+      a.left -= take; need -= take;
+    }
+    if (need > 1e-9) { if (runsOutAt == null) { runsOutAt = t; why = A.some((a) => a.left > 1e-9) ? 'rate' : 'allowance'; } shortBy += need; }
+  }
+  const after = runsOutAt == null ? [] : A.map((a) => ({ name: a.name, at: a.resets > runsOutAt ? a.resets : a.resets + Math.ceil((runsOutAt - a.resets) / WEEK_MS) * WEEK_MS })).sort((x, y) => x.at - y.at);
+  return { warn: runsOutAt != null, why, rate, remaining, runsOutAt, relief: after[0] ?? null, shortBy, horizonMs, accounts };
+}
+
+/**
+ * How far an account is BEHIND its pace line: the elapsed share of its week minus the used share
+ * (negative: ahead). With `leadMs` the line reaches 100% that long BEFORE the reset (the target).
+ */
+export function deficitOf(u7, resets, now, leadMs = 0) {
+  const span = Math.max(WEEK_MS - leadMs, 3_600_000);
+  return Math.min(1, Math.max(0, (WEEK_MS - (resets - now)) / span)) - u7;
 }
 /** "16 h", "2 d 4 h", "40 min". */
 export function dur(ms) {
@@ -363,10 +542,13 @@ export function assess(evals, { now = Date.now(), prev = {} } = {}) {
  *   1. eligible: known numbers, 5-hour use plus `reserved` under `fiveHourCeiling`,
  *      week under `weekCeiling`;
  *      (`weekCeilingNearReset` instead within `nearResetMs` of its own weekly reset);
- *   2. among the eligible, the highest pressureOf() (unused week / week left), work's
- *      times `fillBonus` while its 5-hour use is under `fillFloor` and its pressure is
- *      at least `fillMinPressure`, UNLESS another eligible account resets within
- *      `wasteWindowMs` with more than `wasteMinUnused` unused (it would be wasted);
+ *   2. among the eligible, the highest urgencyOf() (unused week x its burn hours / hours
+ *      left, plus `paceWeight` x its pace deficit when it has a 5-hour window), work's
+ *      times `fillBonus` while its 5-hour use is under `fillFloor` and its week is not
+ *      ahead of its pace by more than `paceSlack`, UNLESS another eligible account is AT
+ *      RISK: it resets within `wasteWindowMs` with more than `wasteMinUnused` unused (it
+ *      would be wasted; this tier first) or has a 5-hour window and is behind its
+ *      pace by more than `paceSlack` (then this one); the score orders each tier;
  *      ties: the earlier weekly reset, then the name;
  *   3. none eligible: an account whose usage is unknown (its probe already tried),
  *      least recently used, then alphabetical, said plainly;
@@ -391,10 +573,11 @@ export function decide(evals, { mode = AUTO, tz, now = Date.now(), lastUsed = {}
     if (e.hard) throw new Error(`no account can take a session: ${why(e)}`);
     return { account: e.name, reason: null };   // nothing was chosen, so nothing to explain
   }
-  // USE IT OR LOSE IT (Devon, 2026-12-09): the account whose unused week must be burned fastest to be
-  // used by its own reset takes the session; work gets a soft bonus while its 5-hour window is nearly
-  // empty (that window is use-it-or-lose-it too, and personal has none). Hard gates: the ceilings.
-  const usable = (e) => !e.hard && e.fresh && Number.isFinite(e.u7) && e.u7 < 1 && Number.isFinite(e.resets);
+  // USE IT OR LOSE IT (Devon, 2026-12-09; urgency 2026-12-16): the account that would have to run flat
+  // out for the largest share of its time left to use its week takes the session, a 5h account behind
+  // its pace line more so; work gets a soft bonus while its 5-hour window is nearly empty (that window
+  // is use-it-or-lose-it too, and personal has none). Hard gates: the ceilings.
+  const usable = (e) => !e.hard && e.fresh && Number.isFinite(e.u7) && Number.isFinite(e.resets);   // 100% used is known and over its ceiling, said so
   const has5 = (e) => e.u5 != null || e.r5 != null;   // Ultra: no 5-hour window at all
   const live5 = (e) => Number.isFinite(e.r5) && e.r5 > now && Number.isFinite(e.u5);
   const res = (e) => (Number.isFinite(e.reserved) && e.reserved > 0 ? e.reserved : 0);
@@ -413,21 +596,42 @@ export function decide(evals, { mode = AUTO, tz, now = Date.now(), lastUsed = {}
   if (ok.length) {
     /** Would this account's unused week be lost at a reset that is close (use it or lose it, never wasted)? */
     const wasting = (e) => e.resets - now < P.wasteWindowMs && 1 - e.u7 > P.wasteMinUnused;
-    const sc = new Map(ok.map((e) => {
-      const p = pressureOf(e.u7, e.resets, now);
+    const def = (e) => deficitOf(e.u7, e.resets, now, P.targetLeadMs);
+    /** A 5h account behind its pace line: it cannot catch up with a burst later. */
+    const behind = (e) => has5(e) && def(e) > P.paceSlack;
+    const risk = (e) => wasting(e) || behind(e);
+    /** SPREAD: a 5h account that would near its cap soon at its load plus this session ranks below any with more room (never block). */
+    const ahead = (e) => {
       const u5 = u5Of(e);
-      const wants = e.name === fill && u5 != null && u5 < P.fillFloor && p >= P.fillMinPressure;
-      // Work's fill preference is never global: off while another account would waste allowance at its near reset.
-      const off = wants && ok.some((o) => o !== e && wasting(o));
+      if (u5 == null) return null;
+      const per = (Number.isFinite(e.busy) && e.busy > 0 ? e.busy : 0) + 1;
+      const load = Math.max(Number.isFinite(e.burn) ? e.burn : 0, per * (Number.isFinite(e.cost) && e.cost > 0 ? e.cost : COST_PRIOR));
+      const h = Math.min(P.spreadHorizonMs, live5(e) ? e.r5 - now : Infinity) / 3_600_000;
+      return u5 + load * h;
+    };
+    const warm = (e) => ahead(e) != null && ahead(e) >= P.spreadFiveHour;
+    const roomy = ok.some((e) => !warm(e));
+    const hot = (e) => roomy && warm(e);
+    const sc = new Map(ok.map((e) => {
+      const p = scoreOf(e, now, P);
+      const u5 = u5Of(e);
+      const wants = e.name === fill && u5 != null && u5 < P.fillFloor && def(e) >= -P.paceSlack;
+      // Work's fill preference is never global: off while another account would waste allowance at its
+      // near reset, or is a 5h account behind its pace (it cannot catch up later; work has time).
+      const off = wants && ok.some((o) => o !== e && risk(o));
       const bonus = wants && !off ? P.fillBonus : 1;
-      return [e.name, { p, bonus, off, score: p * bonus }];
+      return [e.name, { p, bonus, off, score: p * bonus, risk: wasting(e) ? 2 : behind(e) ? 1 : 0, hot: hot(e) ? 1 : 0 }];
     }));
     const S = (e) => sc.get(e.name);
-    ok.sort((a, b2) => S(b2).score - S(a).score || a.resets - b2.resets || (a.name < b2.name ? -1 : 1));
+    // AT RISK first: allowance lost at a reset within the waste window (Devon, 2026-12-10: never wasted),
+    // then a 5h account behind its pace line (it cannot catch up with a burst later); then the higher score.
+    // SPREAD before all of it: an account near its 5-hour cap goes last while another has room.
+    ok.sort((a, b2) => S(a).hot - S(b2).hot || S(b2).risk - S(a).risk || S(b2).score - S(a).score || a.resets - b2.resets || (a.name < b2.name ? -1 : 1));
     const w = ok[0];
     const rest = evals.filter((e) => e !== w);
     const raised = (e) => (e.u7 >= P.weekCeiling ? `, its ceiling raised to ${pctC(ceil7(e))} this close to its reset` : '');
-    const weekWords = (e) => `its week resets in ${dur(e.resets - now)} with ${pct(1 - e.u7)} unused${raised(e)}`;
+    const behindWords = (e) => (behind(e) ? `, ${pct(def(e))} behind its pace` : '');
+    const weekWords = (e) => `its week resets in ${dur(e.resets - now)} with ${pct(1 - e.u7)} unused${behindWords(e)}${raised(e)}`;
     if (ok.length === 1) {
       // The only account under its ceilings: say why each other one is not.
       const whys = rest.map(whyOut).filter(Boolean);
@@ -435,15 +639,21 @@ export function decide(evals, { mode = AUTO, tz, now = Date.now(), lastUsed = {}
     }
     const r = ok[1];
     const pw = (e) => S(e).p.toFixed(2);
-    if (S(r).off && wasting(w) && S(r).p * P.fillBonus > S(w).p) {
-      // The bonus would have sent this to work: say why it did not.
-      return out(w, `${w.name}: resets in ${dur(w.resets - now)} with ${pct(1 - w.u7)} unused, wasting it otherwise${raised(w)}; ${r.name} conserved (needs ${pw(w)}x pace vs ${r.name} ${pw(r)}x, its 5h fill preference set aside)`);
+    const top = [...ok].sort((a, b2) => S(b2).risk - S(a).risk || S(b2).score - S(a).score)[0];
+    if (top !== w && S(top).hot) {
+      // Spread: the most urgent account is near its 5-hour cap; this one has room.
+      return out(w, `${w.name}: ${top.name}'s 5h window is ${pct(u5Of(top))} used${just(top)} and would reach ${pct(Math.min(ahead(top), 9.99))} soon at its load, so the load spreads to ${w.name} (${weekWords(w)}; urgency ${pw(w)} vs ${top.name} ${pw(top)})`);
+    }
+    if (S(w).risk > S(r).risk && S(r).p * (S(r).off ? P.fillBonus : 1) > S(w).p) {
+      // The score (or work's bonus) would have sent this elsewhere: say why it did not.
+      const lose = wasting(w) ? 'wasting it otherwise' : `${pct(def(w))} behind its pace`;
+      return out(w, `${w.name}: resets in ${dur(w.resets - now)} with ${pct(1 - w.u7)} unused, ${lose}${raised(w)}; ${r.name} conserved (urgency ${pw(w)} vs ${r.name} ${pw(r)}${S(r).off ? ', its 5h fill preference set aside' : ''})`);
     }
     if (S(w).bonus > 1 && S(w).p < S(r).p) {
       const u5 = u5Of(w);
-      return out(w, `${w.name}: its 5h window is ${u5 < 0.005 ? 'empty' : `only ${pct(u5)} used`} and its week is on pace, so ${w.name} fills it first (needs ${pw(w)}x pace vs ${r.name} ${pw(r)}x)`);
+      return out(w, `${w.name}: its 5h window is ${u5 < 0.005 ? 'empty' : `only ${pct(u5)} used`} and its week is on pace, so ${w.name} fills it first (urgency ${pw(w)} vs ${r.name} ${pw(r)})`);
     }
-    return out(w, `${w.name}: ${weekWords(w)} (${r.name} conserved: ${pct(1 - r.u7)} unused, resets in ${dur(r.resets - now)}; needs ${pw(w)}x pace vs ${pw(r)}x)`);
+    return out(w, `${w.name}: ${weekWords(w)} (${r.name} conserved: ${pct(1 - r.u7)} unused, resets in ${dur(r.resets - now)}; urgency ${pw(w)} vs ${pw(r)})`);
   }
   // No account under its ceilings with known numbers: an unknown one (its probe already tried), least recently used, said plainly.
   const used = (e) => (Number.isFinite(lastUsed?.[e.name]) ? lastUsed[e.name] : 0);
@@ -486,6 +696,13 @@ export class AccountBook {
     this.tokenSeen = new Map();  // name -> the token hash last looked at (null: none), for tokenChanges()
     this.route = { primary: null, level: 'light' };   // decide()'s hysteresis memory (not persisted: it re-forms in a call or two)
     this.policy = { ...DEFAULT_POLICY, ...(o.policy ?? policyFromEnv(process.env, this.log)) };
+    // `burnHours` on an account in the runner config wins over the env and the defaults.
+    const bh = Object.fromEntries(o.accounts.filter((a) => Number.isFinite(a.burnHours) && a.burnHours >= 1 && a.burnHours <= 168).map((a) => [a.name, a.burnHours]));
+    if (Object.keys(bh).length) this.policy.burnHours = Object.freeze({ ...this.policy.burnHours, ...bh });
+    // ...and so does `allowance` (relative to work's week, for the capacity forecast).
+    const al = Object.fromEntries(o.accounts.filter((a) => Number.isFinite(a.allowance) && a.allowance > 0 && a.allowance <= 100).map((a) => [a.name, a.allowance]));
+    if (Object.keys(al).length) this.policy.allowance = Object.freeze({ ...this.policy.allowance, ...al });
+    this.alert = null;           // the capacity forecast's last alert { id, at, text } (in memory only: at most one per FORECAST_ALERT_EVERY_MS)
     this.starts = new Map();     // name -> [ms] new sessions started on it lately: the reservation (in memory only)
     this.refused5 = new Map();   // name -> ms: a 5-hour refusal on a fiveHourLimit:false account, until its reset (in memory only)
     this.load();
@@ -643,9 +860,74 @@ export class AccountBook {
     this.usage.set(name, { windows, at: now });
     const s = (this.snaps.get(name) ?? []).filter((x) => x.ts >= now - 8 * 86_400_000);
     s.push({ ts: now, u7: windows.seven_day?.utilization ?? null, r7: r7 ?? null, u5: windows.five_hour?.utilization ?? null, r5: windows.five_hour?.resetsAt ?? null, busy: this.busyOn(name) });
-    this.snaps.set(name, s.slice(-300));
+    this.snaps.set(name, thinSnaps(s, now));
     this.save();
+    if (this.forecast()?.alert?.fresh) this.o.changed?.();   // a new capacity alert: casa hears it now, not at the next hello
     return {};
+  }
+
+  /**
+   * `name`'s recent burn in work-weeks per hour: the rise of its weekly use over the last
+   * `forecastRateMs` (a reset in between is skipped), times its allowance, over the time measured:
+   * that window, or less when its kept readings (the newest 300) start later. 0 with no readings.
+   */
+  rateOf(name) {
+    const now = this.now();
+    const all = this.snaps.get(name) ?? [];
+    const from = Math.max(now - this.policy.forecastRateMs, all[0]?.ts ?? now);
+    const s = all.filter((x) => x.ts >= from && Number.isFinite(x.u7));
+    let du = 0;
+    for (let i = 1; i < s.length; i += 1) if (sameReset(s[i].r7, s[i - 1].r7)) du += Math.max(0, s[i].u7 - s[i - 1].u7);
+    const spanH = (now - from) / 3_600_000;
+    return { rate: du ? (du * (this.policy.allowance?.[name] ?? 1)) / Math.max(1, spanH) : 0, spanH: all.length ? spanH : null };
+  }
+
+  /**
+   * The CAPACITY FORECAST (forecastOf) on this book's readings, with an alert when it warns: a new
+   * alert (a new id, which casa turns into one push to Devon) at most once per FORECAST_ALERT_EVERY_MS
+   * while the warning holds. null with under 2 h of readings or one account.
+   */
+  forecast() {
+    if (this.names.length < 2) return null;
+    const now = this.now();
+    const P = this.policy;
+    const all = [...this.snaps.values()].flat().filter((x) => x.ts >= now - P.forecastRateMs);
+    const oldest = Math.min(...all.map((x) => x.ts));
+    const spanH = (now - oldest) / 3_600_000;
+    if (!all.length || !(spanH >= 2)) return null;
+    const list = [];
+    for (const name of this.names) {
+      const u = this.usage.get(name);
+      const w = u?.windows?.seven_day;
+      if (!this.tokenState(name).ok || !w || !Number.isFinite(w.utilization) || !Number.isFinite(w.resetsAt)) continue;
+      const has5 = !!u.windows.five_hour && !this.noFiveHour(name);
+      const r = this.rateOf(name);
+      list.push({ name, allowance: P.allowance?.[name] ?? 1, u7: w.utilization, resets: w.resetsAt * 1000, rate: r.rate, spanH: r.spanH, burnH: burnHoursOf(name, has5, P) });
+    }
+    // The alert (a push) waits until every account's readings cover a day (or the whole rate window if shorter): a rate from a busy hour is not a trend.
+    const spans = list.map((a) => a.spanH).filter((x) => x != null);
+    const coverage = spans.length ? Math.min(...spans) : 0;
+    const trusted = coverage >= Math.min(24, P.forecastRateMs / 3_600_000) - 0.5;
+    if (list.length < 2) return null;
+    const f = forecastOf(list, now, { horizonMs: P.forecastHorizonMs });
+    const r2 = (x) => Math.round(x * 100) / 100;
+    const when = f.runsOutAt <= now ? 'now' : `in ${dur(f.runsOutAt - now)}`;
+    const relief = f.relief ? `, ${dur(Math.max(0, f.relief.at - f.runsOutAt))} before ${f.relief.name} resets` : '';
+    const text = !f.warn ? null : f.why === 'rate'
+      ? `At the last ${Math.round(spanH)} h's burn (${r2(f.rate * 24)} work-weeks a day) demand outpaces what the accounts with room can take per hour (their 5-hour limits) ${when}${relief}: sessions would block (${r2(f.remaining)} work-weeks left across accounts)`
+      : `At the last ${Math.round(spanH)} h's burn (${r2(f.rate * 24)} work-weeks a day) every account runs dry ${when}${relief} (${r2(f.remaining)} work-weeks left across accounts)`;
+    let alert = null;
+    if (f.warn && trusted) {
+      const fresh = !this.alert || now - this.alert.at >= FORECAST_ALERT_EVERY_MS;
+      if (fresh) { this.alert = { id: `capacity-${now}`, at: now, text }; this.log(`accounts: capacity warning: ${text}`); }
+      alert = { id: this.alert.id, at: this.alert.at, text, fresh };
+    }
+    return {
+      warn: f.warn, why: f.why, text, alert, horizon_h: P.forecastHorizonMs / 3_600_000, rate_window_h: r2(spanH), coverage_h: r2(coverage),
+      rate_per_day: r2(f.rate * 24), remaining: r2(f.remaining), runs_out_at: f.runsOutAt, relief: f.relief,
+      short_by: r2(f.shortBy), unit: 'work-weeks',
+      accounts: f.accounts.map((a) => ({ name: a.name, remaining: r2(a.remaining), rate_per_day: a.rate == null ? null : r2(a.rate * 24), resets: a.resets })),
+    };
   }
 
   /** Sessions mid-turn on `name` now (0 without the runner's callback). */
@@ -916,8 +1198,8 @@ export class AccountBook {
     const A = assess(this.names.map((n) => this.evaluateNow(n)), { now: this.now(), prev: this.route });
     return {
       level: null,   // the fill-first policy (decide) routes on the 5-hour and weekly ceilings, not on demand
-      policy: { rule: 'use-it-or-lose-it', fill: this.policy.fill, five_hour_ceiling: this.policy.fiveHourCeiling, week_ceiling: this.policy.weekCeiling, five_hour_floor: this.policy.fillFloor, fill_bonus: this.policy.fillBonus, waste_window_h: this.policy.wasteWindowMs / 3_600_000, waste_min_unused: this.policy.wasteMinUnused, near_reset_h: this.policy.nearResetMs / 3_600_000, week_ceiling_near_reset: this.policy.weekCeilingNearReset },
-      accounts: A.usable.map((e) => { const i = A.info.get(e.name); return { name: e.name, pace: Math.round(i.pace * 100) / 100, word: i.word, busy: i.busy, pressure: Math.round(pressureOf(e.u7, e.resets, this.now()) * 100) / 100 }; }),
+      policy: { rule: 'use-it-or-lose-it', score: 'urgency', target_lead_h: this.policy.targetLeadMs / 3_600_000, burn_hours: this.policy.burnHours, pace_weight: this.policy.paceWeight, pace_slack: this.policy.paceSlack, fill: this.policy.fill, five_hour_ceiling: this.policy.fiveHourCeiling, week_ceiling: this.policy.weekCeiling, five_hour_floor: this.policy.fillFloor, fill_bonus: this.policy.fillBonus, waste_window_h: this.policy.wasteWindowMs / 3_600_000, waste_min_unused: this.policy.wasteMinUnused, near_reset_h: this.policy.nearResetMs / 3_600_000, week_ceiling_near_reset: this.policy.weekCeilingNearReset },
+      accounts: A.usable.map((e) => { const i = A.info.get(e.name); return { name: e.name, pace: Math.round(i.pace * 100) / 100, word: i.word, busy: i.busy, pressure: Math.round(pressureOf(e.u7, e.resets, this.now()) * 100) / 100, urgency: Math.round(scoreOf(e, this.now(), this.policy) * 100) / 100 }; }),
     };
   }
 
@@ -946,6 +1228,7 @@ export class AccountBook {
     return {
       mode: this.mode,
       routing: this.routing(),
+      forecast: (({ alert, ...f }) => ({ ...f, alert: alert ? { id: alert.id, at: alert.at, text: alert.text } : null }))(this.forecast() ?? { alert: null, warn: false, text: null }),
       accounts: this.names.map((name) => {
         const f = this.activeFault(name);
         const t = this.tokenState(name);

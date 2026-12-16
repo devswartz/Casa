@@ -10,8 +10,9 @@ Devon: "No PC should have a default - accounts should be picked by availability.
      manager waits at most 20 s; a worker inside `choose()`);
   2. use-it-or-lose-it (week resets within 6 h), else **most room left**
      (replaced by the `balanced` policy on 2026-12-04, that by the
-     **steady** policy on 2026-12-07, and that by **use it or lose it** on
-     2026-12-09: see below);
+     **steady** policy on 2026-12-07, that by **use it or lose it** on
+     2026-12-09, and that refined to **urgency, spread and a capacity
+     forecast** on 2026-12-16: see below);
   3. no account with known room: an unknown (not excluded) account by a
      neutral rule, **least recently used, then alphabetical**. Never config
      order;
@@ -32,7 +33,203 @@ Devon: "No PC should have a default - accounts should be picked by availability.
 - A manual pin (`worker-account {"mode":"<account>"}`) stays: it is Devon's
   deliberate choice. `auto` = by availability.
 
-## Use it or lose it (2026-12-09) — the current rule
+## Urgency, spread and the capacity forecast (2026-12-16) — the current rule
+
+**Why it changed.** On 2026-12-16 19:36Z the picker sent new sessions to work
+(8 % used, 164 h left, 5h at 51 %) while stavro (72 % used, resets in 36 h, 5h at
+19 %) sat with 28 % of a large week still to use. Under the 2026-12-09 rule work's
+pressure was 0.92 / (164/168) = 0.94; its 5h window was under 30 %, so the fill
+bonus made it 1.41, above stavro's 0.28 / (36/168) = 1.29. Stavro was 36 h from
+its reset, outside the 24 h waste window, so nothing switched the bonus off. The
+flaw: pressure treats every account's week as the same size and the same
+burnable speed. Stavro's week is about three of work's, and behind a 5-hour limit
+it cannot be burned in its last day, so it had to start earlier.
+
+Devon's model (2026-12-16): **work** is the light allowance with a 5-hour limit;
+**stavro** has a large allowance (the same as personal's) behind a 5-hour limit;
+**personal** has a large allowance and **no** 5-hour limit, so it can be burned
+hard at the end and stays lowest priority until late. Each account is planned to
+run dry **a day before its reset** (a target, not a cutoff). And **the goal is to
+never block**: a session should always find an account with room, 5-hour windows
+included.
+
+Every new session in Auto, `decide()` in `runner/src/accounts.mjs`:
+
+1. **Hard gates** (unchanged): known numbers, 5h < **92 %**, week < **97 %**
+   (**99.5 %** within **12 h** of its own reset), **+1.5 %** of the 5-hour window
+   per session started there in the last **5 min**. An account at 100 % is out
+   (`personal's week is nearly used (100%, ceiling 97%)`).
+2. **Spread.** A 5-hour account whose 5-hour use would reach its cap
+   (`spreadFiveHour`, 100 %) within **2 h** (or by its window's end, if sooner)
+   at its load plus this session ranks **last** while any account has more room.
+   Load = max(the measured 5-hour burn, (sessions busy there + 1) x the learned
+   cost of one session). Only an ordering: when every account is that close, the
+   usual order decides, and nothing is refused on a projection.
+3. **At risk first**: (a) an account that resets within **24 h** with more than
+   **2 %** unused (never waste a soon-to-reset allowance, 2026-12-10), then
+   (b) a 5-hour account **behind its pace line** by more than **2 %**: it cannot
+   catch up with a burst later. The pace line runs from 0 at its week's start to
+   100 % at its target (reset - 24 h).
+4. **Urgency** within a tier: `unused x burnHours / hours to target` plus, for a
+   5-hour account, how far it is behind its pace (`urgencyOf`). Hours to target
+   are floored at 1 h, so an account past its target with allowance left is very
+   urgent, never cut off. **Burn hours** = hours of flat-out use one whole week
+   takes: work **90** (a full 5-hour window measured at about 5.3 % of its week
+   on CT105, so about 94 h), stavro **120** (a guess: a larger week behind a
+   5-hour limit), personal **24** (no 5-hour limit). An account not named takes 90
+   with a 5-hour window, 24 without.
+5. **Work's 5-hour window, a soft preference** (kept): while work's 5h is under
+   **30 %** and work is not ahead of its pace line, its urgency counts **1.5x**.
+   It is off while another account is at risk (3).
+6. Unknown accounts, refusals, pins, sticky sessions, the worker 85 % 5h
+   preference and "no token on this PC": unchanged (sections below).
+
+Reasons, for example:
+
+- `stavro: its week resets in 36 h with 28% unused, 19% behind its pace (work conserved: 92% unused, resets in 6 d 20 h; urgency 2.90 vs 0.59)` (the 2026-12-16 live case)
+- `personal: its week resets in 23 h with 100% unused (stavro conserved: …; urgency 24.00 vs 0.83)`
+- `work: its week resets in 5 d with 90% unused, 23% behind its pace (personal conserved: 100% unused, resets in 5 d; urgency 1.08 vs 0.25)`
+- `work: stavro's 5h window is 70% used and would reach 120% soon at its load, so the load spreads to work (its week resets in 6 d with 90% unused; …)`
+- `work: its 5h window is empty and its week is on pace, so work fills it first (urgency 0.63 vs stavro 0.86)`
+
+Decision table (5-hour windows reset in 2-3 h; personal has none):
+
+| Work | Stavro | Personal | Picked | Why |
+|---|---|---|---|---|
+| 2 % used, 7 d, 5h 0 % | 70 % used, 38 h, 5h 20 % | — | stavro | behind its pace (20 %): urgency 2.77 vs 0.62 (Devon's case) |
+| 80 % used, 1 d, 5h 0 % | 2 % used, 7 d | — | work | at its target with 20 % left: 18.20 vs 0.82 |
+| 80 % used, 6 d, 5h 0 % | 2 % used, 7 d | — | stavro | work far ahead of its pace |
+| 2 % used, 7 d, 5h 0 % | 2 % used, 7 d, 5h 20 % | — | work | near tie, work's fill preference (0.93 vs 0.82) |
+| 2 % used, 7 d, 5h 50 % | 2 % used, 7 d, 5h 20 % | — | stavro | no fill preference over 30 % |
+| 10 % used, 6 d, 5h 10 % | 30 % used, 38 h, 5h 70 %, 4 busy | — | work | spread: stavro would reach 120 % of its 5h |
+| 2 % used, 7 d, 5h 0 % | 2 % used, 7 d | 0 % used, 23 h | personal | past its target, would be wasted |
+| 2 % used, 7 d, 5h 50 % | 70 % used, 38 h | 100 % used, 41 h | stavro | personal out at 100 % |
+| 10 % used, 5 d, 5h 10 % | — | 0 % used, 5 d | work | work behind its pace; personal burns hard later |
+| 3 % used, 6 d, 5h 1 % | — | 91 % used, 9 h | personal | 9 % would be wasted at its reset |
+| 50 % used, 6 d, 5h 10 % | — | 75 % used, 16 h | personal | Devon's Thursday: 6.00 vs 0.38 |
+
+### Capacity forecast
+
+`forecastOf()`, run by `AccountBook.forecast()` on every reading. At the burn of
+the last **72 h** (each account's rise in weekly use, times its allowance), walk
+the next **3 days** hour by hour: demand is drawn from the soonest-resetting
+account with allowance left, each at most `allowance / burnHours` an hour (its
+5-hour limit); a reset refills that account. The first hour with demand left
+over is when we run out:
+
+- `why: 'allowance'`: every account runs dry;
+- `why: 'rate'`: allowance is left, but the accounts with room cannot take the
+  demand per hour (their 5-hour limits), so sessions would block.
+
+Allowances are in **work-weeks** (work 1, stavro 3, personal 3; a guess,
+`CASA_ACCOUNT_ALLOWANCE`). The runner's summary (hello and accounts frames)
+carries `accounts.forecast`: `{warn, why, text, alert, horizon_h, rate_window_h,
+coverage_h, rate_per_day, remaining, runs_out_at, relief:{name, at}, short_by,
+unit, accounts:[{name, remaining, rate_per_day, resets}]}`, for example `At the
+last 72 h's burn (1.92 work-weeks a day) demand outpaces what the accounts with
+room can take per hour (their 5-hour limits) in 24 h, 3 d 12 h before personal
+resets: sessions would block (2.64 work-weeks left across accounts)`.
+
+`forecast.alert` (`{id, at, text}`) is what a push should key on: a **new id** at
+most once per **12 h** while the warning holds, and only once every account's
+readings cover a day (a rate from one busy hour is not a trend). A new alert is
+logged (`accounts: capacity warning: …`) and sends an accounts frame at once.
+**Casa does not push it yet**: casa pushes only session events today, so
+`src/claude.ts` needs to send one push per new `accounts.forecast.alert.id`. The
+rate limiting is already done here.
+
+Readings are kept densely for 6 h and thinned to one per 25 min before that
+(`thinSnaps`, at most 900), so a busy afternoon no longer pushes the days the
+forecast measures out of the newest 300.
+
+### Simulator
+
+`runner/scripts/account-sim.mjs` is a deterministic, seeded multi-week run of the
+three accounts with their **real reset times** (UTC: work Wed 16:00, stavro Fri
+08:00, personal Fri 10:00). Work's 5-hour cap is 5.3 % of its week, stavro's
+12.5 %, personal has none. Load is Poisson arrivals on a workday shape plus
+bursts of 3-6 workers, and optional **heavy stints** (6-10 workers for 3-6 h).
+It compares the old picker (2026-12-10) with the current one:
+
+```
+node runner/scripts/account-sim.mjs --seeds 40 --weeks 5 --load 0.95 [--stints 0.4] [--forecast]
+    [--burn work=90,stavro=120,personal=24] [--lead 24] [--spread 100] [--spread-h 2] [--forecast-rate 72]
+```
+
+Results, 40 seeds x 5 weeks. A refused pick is a 5-minute step in which a
+waiting session found no account; "unserved" is demand never served, as a share
+of the total allowance:
+
+| Load (share of total allowance) | Picker | 5h-limit hits | Refused picks | Unserved | Wasted: work / stavro / personal |
+|---|---|---|---|---|---|
+| 0.8 | old | 340 | 0 | 0.08 % | 1.7 / 18.3 / 22.3 % |
+| 0.8 | new | 22 | 0 | 0.02 % | 3.1 / 2.3 / 37.8 % |
+| 0.8 + heavy stints | old | 364 | 33 | 0.20 % | 0.8 / 10.6 / 12.4 % |
+| 0.8 + heavy stints | new | 52 | 57 | 0.23 % | 2.7 / 1.2 / 21.1 % |
+| 0.95 | old | 326 | 226 | 0.53 % | 0.2 / 4.9 / 5.4 % |
+| 0.95 | new | 34 | 317 | 0.64 % | 1.0 / 1.2 / 8.7 % |
+| 1.15 (overuse) | old | 409 | 7232 | — | 0 / 0 / 0 % |
+| 1.15 (overuse) | new | 183 | 7324 | — | 0 / 0 / 0 % |
+
+- **5-hour hits fall about 90 %** (a session meeting a full window mid-turn):
+  spread keeps each 5-hour account under its cap while another has room.
+- **Stavro's waste falls from 18 % to 2 %**: it starts on time.
+- **Personal is held back** for the end and absorbs bursts. At a light load it
+  is what is left over (its waste is unused capacity, not lost work).
+- **Blocks** happen only when demand reaches the allowance. Every refusal, for
+  both pickers, is on **Thursday night**: stavro and personal are dry before
+  their Friday resets, and work, freshly reset on Wednesday, is held by its
+  5-hour limit. That is capacity exhaustion, not picking. The new picker serves
+  about the same work (0.1 % of the allowance more unserved at load 0.95)
+  while hitting the 5-hour wall 90 % less often.
+- **Spread** is what removes the 5-hour hits: with it off (20 seeds, load 0.8)
+  they are 439 instead of 23, with the same blocks. A spread threshold set far
+  below the cap (e.g. 9 %) is harmful: everything goes to personal, which runs
+  dry early, and later bursts have nowhere to go. Keep it at 100 %.
+- **The cost of holding personal back**: at load 0.95 the new picker leaves
+  about 0.1 % more of the allowance unserved than the old one (more refused
+  steps on Thursday night). In light weeks personal goes unused; in heavy weeks
+  it is dry by Thursday evening. Starting personal earlier (higher burn hours
+  for it, or a longer target lead) made this worse in the simulator, not better.
+- **Forecast**: at load 0.95, 38 of 43 refusal episodes were warned at least
+  12 h ahead (median lead 44 h); at 1.15, 160 of 160 (median 47 h); with heavy
+  stints, 10 of 10 (median 36 h). A 72 h rate window keeps that lead with about
+  a third of the false-alarm hours of a 24 h window. Other knobs (pace slack,
+  pace weight, target lead, burn hours) barely move the results.
+
+### Settings (runner environment, read at start-up; a bad value is ignored with a log line)
+
+| Env | Default | Meaning |
+|---|---|---|
+| `CASA_ACCOUNT_5H_CEILING` | 0.92 | 5-hour gate (share or percent) |
+| `CASA_ACCOUNT_WORKER_5H_CEILING` | 0.85 | a new worker's preferred 5-hour ceiling |
+| `CASA_ACCOUNT_WEEK_CEILING` | 0.97 | weekly gate |
+| `CASA_ACCOUNT_NEAR_RESET_H` / `CASA_ACCOUNT_WEEK_CEILING_NEAR_RESET` | 12 / 0.995 | raised weekly gate near its own reset |
+| `CASA_ACCOUNT_RESERVE` / `CASA_ACCOUNT_RESERVE_MIN` | 0.015 / 5 | reservation per session started, and for how long |
+| `CASA_ACCOUNT_TARGET_LEAD_H` | 24 | plan each account dry this many hours before its reset (0-144) |
+| `CASA_ACCOUNT_BURN_H` | `work=90,stavro=120,personal=24` | burn hours per account (merged; 1-168) |
+| `CASA_ACCOUNT_BURN_H_5H` / `CASA_ACCOUNT_BURN_H_NO5H` | 90 / 24 | burn hours of an unnamed account with / without a 5-hour window |
+| `CASA_ACCOUNT_PACE_WEIGHT` | 1 | weight of a 5-hour account's pace deficit in its urgency |
+| `CASA_ACCOUNT_PACE_SLACK` | 0.02 | "behind" / "ahead" means by more than this |
+| `CASA_ACCOUNT_WASTE_H` / `CASA_ACCOUNT_WASTE_MIN_UNUSED` | 24 / 0.02 | at risk of waste: resets within this with more than this unused |
+| `CASA_ACCOUNT_FILL` | work | the fill-first account |
+| `CASA_ACCOUNT_5H_FLOOR` / `CASA_ACCOUNT_FILL_BONUS` | 0.30 / 1.5 | its soft preference while its 5h is under the floor |
+| `CASA_ACCOUNT_SPREAD_5H` / `CASA_ACCOUNT_SPREAD_H` | 1 / 2 | spread: 5-hour use projected to reach this (share, at most 1 = the cap) within this many hours |
+| `CASA_ACCOUNT_ALLOWANCE` | `work=1,stavro=3,personal=3` | weekly allowances relative to work's (forecast only) |
+| `CASA_ACCOUNT_FORECAST_H` | 72 | forecast horizon, hours |
+| `CASA_ACCOUNT_FORECAST_RATE_H` | 72 | burn measured over this many recent hours |
+
+`CASA_ACCOUNT_FILL_MIN_PRESSURE` is gone (the urgency rule replaced pressure);
+if set, it is ignored. `burnHours` and `allowance` can also be set on an
+account in the runner config. The live values are in the runner's summary
+(`routing.policy`; `routing.accounts[].urgency` beside `pressure`).
+
+## Use it or lose it (2026-12-09) — refined 2026-12-16 (above)
+
+Kept: the hard gates, the waste window, the near-reset ceiling, the reservation and
+work's soft preference. Replaced: *pressure* by *urgency* (step 2 below) and the
+preference's 0.7 minimum pressure. The examples and the table below show the 2026-12-09
+numbers.
 
 Devon: "I want a healthy chunk of the 5 hour to be filled on the work account
 always. That account should fill first, since there is no 5 hour on personal;

@@ -10,8 +10,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  AccountBook, COST_K, COST_PRIOR, DEFAULT_POLICY, FILL_ACCOUNT, FILL_BONUS, FILL_FLOOR, FILL_MIN_PRESSURE, FIVE_HOUR_CEILING,
-  NEAR_RESET_CEILING_MS, RESERVE_MS, RESERVE_PER_SESSION, STALE_MS, WASTE_MIN_UNUSED, WASTE_WINDOW_MS, WEEK_CEILING, WEEK_CEILING_NEAR_RESET, WEEK_S, decide, dur, paceOf, paceWord, policyFromEnv, pressureOf,
+  AccountBook, BURN_HOURS, BURN_HOURS_5H, BURN_HOURS_NO_5H, COST_K, COST_PRIOR, DEFAULT_POLICY, FILL_ACCOUNT, FILL_BONUS, FILL_FLOOR, FIVE_HOUR_CEILING, PACE_SLACK, PACE_WEIGHT,
+  NEAR_RESET_CEILING_MS, RESERVE_MS, RESERVE_PER_SESSION, SPREAD_FIVE_HOUR, SPREAD_HORIZON_MS, STALE_MS, TARGET_LEAD_MS, WASTE_MIN_UNUSED, WASTE_WINDOW_MS, WEEK_CEILING, WEEK_CEILING_NEAR_RESET, WEEK_S, decide, deficitOf, dur, paceOf, paceWord, policyFromEnv, pressureOf, scoreOf, urgencyOf,
 } from '../src/accounts.mjs';
 
 const H = 3_600_000;
@@ -26,6 +26,8 @@ const unk = (name, why = 'usage never seen') => ({ name, hard: false, fresh: fal
 const ultra = (u7, left) => ev('personal', u7, left, { u5: null, r5: null });
 /** Work with a live 5-hour window at `u5` (resetting in 2 h). */
 const work = (u7, left, u5, x = {}) => ev('work', u7, left, { u5, r5: NOW + 2 * H, ...x });
+/** Stavro: as large a week as personal, but behind a 5-hour limit (window resetting in 3 h). */
+const stavro = (u7, left, u5 = 0.2, x = {}) => ev('stavro', u7, left, { u5, r5: NOW + 3 * H, ...x });
 
 test('constants and pressure: unused week over the share of the week still to run', () => {
   assert.equal(FILL_ACCOUNT, 'work');
@@ -33,7 +35,14 @@ test('constants and pressure: unused week over the share of the week still to ru
   assert.equal(WEEK_CEILING, 0.97);
   assert.equal(FILL_FLOOR, 0.30);
   assert.equal(FILL_BONUS, 1.5);
-  assert.equal(FILL_MIN_PRESSURE, 0.7);
+  assert.equal(PACE_SLACK, 0.02);
+  assert.equal(PACE_WEIGHT, 1);
+  assert.deepEqual({ ...BURN_HOURS }, { work: 90, stavro: 120, personal: 24 });
+  assert.equal(BURN_HOURS_5H, 90);
+  assert.equal(BURN_HOURS_NO_5H, 24);
+  assert.equal(TARGET_LEAD_MS, 24 * H);
+  assert.equal(SPREAD_FIVE_HOUR, 1);
+  assert.equal(SPREAD_HORIZON_MS, 2 * H);
   assert.equal(RESERVE_PER_SESSION, 0.015);
   assert.equal(RESERVE_MS, 5 * 60_000);
   assert.equal(WASTE_WINDOW_MS, 24 * H);
@@ -44,66 +53,134 @@ test('constants and pressure: unused week over the share of the week still to ru
   assert.equal(pressureOf(0.5, NOW + WEEK / 2, NOW), 1, 'half used, half left: on pace');
   assert.ok(Math.abs(pressureOf(0.56, NOW + 38 * H, NOW) - 0.44 / (38 / 168)) < 1e-9);
   assert.ok(Number.isFinite(pressureOf(0.5, NOW, NOW)), 'at its reset: high, never infinite');
+  // Urgency: unused x burn hours / hours left (+ pace x deficit). Half used, half a week left, 84 burn hours: 0.5.
+  assert.equal(urgencyOf(0.5, NOW + WEEK / 2, NOW, 84), 0.5);
+  assert.ok(Math.abs(deficitOf(0.3, NOW + WEEK / 2, NOW) - 0.2) < 1e-9, '50% of the week gone, 30% used: 20% behind');
+  assert.ok(Math.abs(urgencyOf(0.3, NOW + WEEK / 2, NOW, 84, 1) - (0.7 + 0.2)) < 1e-9);
+  assert.ok(Math.abs(urgencyOf(0.9, NOW + WEEK / 2, NOW, 84, 1) - 0.1) < 1e-9, 'ahead of pace: no deficit term');
+  // The target: with a 24 h lead the same account has 60 h, not 84, and its pace line runs over 6 days.
+  assert.ok(Math.abs(urgencyOf(0.5, NOW + WEEK / 2, NOW, 84, 0, TARGET_LEAD_MS) - 0.5 * 84 / 60) < 1e-9);
+  assert.ok(Math.abs(deficitOf(0.3, NOW + WEEK / 2, NOW, TARGET_LEAD_MS) - (3.5 / 6 - 0.3)) < 1e-9);
+  assert.equal(urgencyOf(0.5, NOW + 20 * H, NOW, 24, 0, TARGET_LEAD_MS), 12, 'past its target: 1 h floor, very urgent, not cut off');
+  assert.equal(urgencyOf(0.5, NOW, NOW, 24), 12, 'at its reset: 1 h floor, never infinite');
+  // scoreOf: a 5-hour window means the pace term and the 5h default; none means neither.
+  assert.equal(scoreOf(ev('x', 0.5, WEEK / 2, { u5: 0.1, r5: NOW + H }), NOW), urgencyOf(0.5, NOW + WEEK / 2, NOW, BURN_HOURS_5H, 1, TARGET_LEAD_MS));
+  assert.equal(scoreOf(ev('x', 0.3, WEEK / 2), NOW), urgencyOf(0.3, NOW + WEEK / 2, NOW, BURN_HOURS_NO_5H, 0, TARGET_LEAD_MS));
   assert.equal(dur(16 * H), '16 h');
   assert.equal(dur(6 * D + 23 * H), '6 d 23 h');
   assert.equal(dur(40 * 60_000), '40 min');
 });
 
-test("Devon's Thursday example: personal 75% resetting in 16 h vs work 50% in 6 days -> personal, work conserved", () => {
+test("Devon's Thursday example: personal 75% resetting in 16 h vs work 50% in 6 days (ahead of its pace) -> personal, work conserved", () => {
   const r = decide([work(0.50, 6 * D, 0.10), ultra(0.75, 16 * H)], { now: NOW });
   assert.equal(r.account, 'personal');
-  assert.equal(r.reason, 'personal: its week resets in 16 h with 25% unused (work conserved: 50% unused, resets in 6 d; needs 2.63x pace vs 0.58x)');
+  assert.equal(r.reason, 'personal: its week resets in 16 h with 25% unused (work conserved: 50% unused, resets in 6 d; urgency 6.00 vs 0.38)');
 });
 
-test("today's real numbers: work 2% with 7 days left, 5h empty; personal 56% with 38 h left -> personal (the bonus does not override)", () => {
-  const r = decide([work(0.02, 7 * D - H, 0), ultra(0.56, 38 * H)], { now: NOW });
-  assert.equal(r.account, 'personal');
-  assert.match(r.reason, /^personal: its week resets in 38 h with 44% unused \(work conserved: 98% unused, resets in 6 d 23 h; needs 1\.95x pace vs 0\.99x\)$/);
+test('personal (no 5h limit, burnable hard at the end) stays lowest until its reset is near; at 100% it is out', () => {
+  // Idle with 5 days left: loses to a 5h account behind its pace (work 10% used, 2 of its 6 target days gone)...
+  const behind = decide([work(0.10, 5 * D, 0.4), ultra(0, 5 * D)], { now: NOW });
+  assert.equal(behind.account, 'work');
+  assert.match(behind.reason, /^work: its week resets in 5 d with 90% unused, 23% behind its pace \(personal conserved: 100% unused, resets in 5 d; urgency 1\.08 vs 0\.25\)$/);
+  // ...and even to a freshly reset one (0.62 vs 0.25: a fresh 5h week is a steady draw-down, personal can catch up later).
+  assert.equal(decide([work(0.02, 7 * D - H, 0.4), ultra(0, 5 * D)], { now: NOW }).account, 'work');
+  assert.equal(decide([work(0.02, 7 * D - H, 0), ultra(0.56, 38 * H)], { now: NOW }).account, 'work', 'personal 44% unused in 38 h: about 11 h flat out, not yet (0.75 vs work 0.62 x 1.5)');
+  // Idle with a day left: past its target (a day before its reset), about to be wasted -> personal.
+  const idle = decide([work(0.02, 7 * D - H, 0), stavro(0.02, 7 * D - 2 * H)], { now: NOW });
+  assert.equal(idle.account, 'work', 'control: without personal, fresh work fills its empty 5h first');
+  const late = decide([work(0.02, 7 * D - H, 0), stavro(0.02, 7 * D - 2 * H), ultra(0, 23 * H)], { now: NOW });
+  assert.equal(late.account, 'personal');
+  assert.match(late.reason, /^personal: its week resets in 23 h with 100% unused \(stavro conserved/);
+  // Personal at 100% with 41 h left: out (its week is used), the others decide.
+  const gone = decide([work(0.02, 7 * D - H, 0.5), stavro(0.70, 38 * H), ev('personal', 1, 41 * H, { u5: null, r5: null })], { now: NOW });
+  assert.equal(gone.account, 'stavro');
+  assert.throws(() => decide([ev('personal', 1, 41 * H, { u5: null, r5: null }), hard('work', 'has no token on this PC')], { now: NOW }), /personal's week is nearly used \(100%, ceiling 97%\)/);
 });
 
-test('near tie with work\'s 5h window empty -> work (the soft bonus); the same with work\'s 5h half used -> personal', () => {
-  const r = decide([work(0.45, 4 * D, 0), ultra(0.40, 4 * D)], { now: NOW });
+test("Devon's 2026-12-16 case: work just reset (2% used, 7 d left, 5h nearly empty) vs stavro 70% used with 38 h left -> stavro", () => {
+  const gone = hard('personal', 'has used its week (100%), resets in 41 h');
+  // Target a day before each reset: work 0.98 x 90 / 143 h = 0.62 (a fresh week: no urgency);
+  // stavro 0.30 x 120 / 14 h + 20% behind its pace = 2.77.
+  for (const u5 of [0, 0.1, 0.29, 0.41]) {
+    const r = decide([work(0.02, 7 * D - H, u5), stavro(0.70, 38 * H), gone], { now: NOW });
+    assert.equal(r.account, 'stavro', `work 5h at ${u5}`);
+  }
+  assert.equal(decide([work(0.02, 7 * D - H, 0), stavro(0.70, 38 * H), gone], { now: NOW }).reason,
+    'stavro: its week resets in 38 h with 30% unused, 20% behind its pace (work conserved: 98% unused, resets in 6 d 23 h; urgency 2.77 vs 0.62)');
+  // Before 2026-12-16 the pressure ratio (0.99x vs 1.33x) plus work's 1.5x fill bonus (1.48) gave it to work whenever its 5h was under 30%.
+  assert.ok(pressureOf(0.02, NOW + 7 * D - H, NOW) * FILL_BONUS > pressureOf(0.70, NOW + 38 * H, NOW));
+  // The live reading (CT105 accounts-state.json, 2026-12-16 19:36Z): work 8% / 6 d 20 h / 5h 51%, stavro 72% / 36 h / 5h 19%.
+  const live = decide([work(0.08, 164.4 * H, 0.51), stavro(0.72, 36.4 * H, 0.19), gone], { now: NOW });
+  assert.equal(live.account, 'stavro');
+  assert.match(live.reason, /^stavro: its week resets in 36 h with 28% unused, 19% behind its pace \(work conserved: 92% unused, resets in 6 d 20 h; urgency 2\.90 vs 0\.59\)$/);
+  // Stavro's 5h full: the hard gate still sends it to work.
+  assert.equal(decide([work(0.02, 7 * D - H, 0), stavro(0.70, 38 * H, 0.95), gone], { now: NOW }).account, 'work');
+});
+
+test('work 80% used 6 days into its week vs stavro fresh -> work (behind its pace); 80% used 1 day in -> stavro', () => {
+  const fresh = stavro(0.02, 7 * D - H, 0.1);
+  // 20% unused at 24 h: at its target already (1 h floor), about to be wasted; stavro fresh: 0.98 x 120 / 143 = 0.82.
+  const r = decide([work(0.80, D, 0.4), fresh], { now: NOW });
   assert.equal(r.account, 'work');
-  assert.equal(r.reason, 'work: its 5h window is empty and its week is on pace, so work fills it first (needs 0.96x pace vs personal 1.05x)');
-  assert.match(decide([work(0.45, 4 * D, 0.12), ultra(0.40, 4 * D)], { now: NOW }).reason, /^work: its 5h window is only 12% used/);
-  assert.equal(decide([work(0.45, 4 * D, 0.5), ultra(0.40, 4 * D)], { now: NOW }).account, 'personal');
-  // No bonus when work's own week is being spent too fast (pressure under 0.7), even with an empty 5h window.
-  assert.equal(decide([work(0.80, 4 * D, 0), ultra(0.70, 5 * D)], { now: NOW }).account, 'personal');
-  // A 5-hour window that has reset counts as empty.
-  assert.equal(decide([work(0.45, 4 * D, 0.95, { r5: NOW - 60_000 }), ultra(0.40, 4 * D)], { now: NOW }).account, 'work');
-  // Work clearly behind its week wins on pressure alone, saying personal is conserved.
-  const w = decide([work(0.20, 2 * D, 0.6), ultra(0.30, 5 * D)], { now: NOW });
-  assert.equal(w.account, 'work');
-  assert.match(w.reason, /^work: its week resets in 2 d with 80% unused \(personal conserved/);
+  assert.match(r.reason, /^work: its week resets in 24 h with 20% unused, 20% behind its pace \(stavro conserved: 98% unused, resets in 6 d 23 h; urgency 18\.20 vs 0\.82\)$/);
+  // Far ahead of its pace (20% left for 6 days): no bonus even with an empty 5h -> stavro.
+  assert.equal(decide([work(0.80, 6 * D, 0), fresh], { now: NOW }).account, 'stavro');
+  // Both freshly reset, work's 5h empty: a near tie (0.62 x 1.5 = 0.93 vs 0.82), the soft fill preference -> work; 5h half used -> stavro.
+  assert.equal(decide([work(0.02, 7 * D - H, 0), fresh], { now: NOW }).account, 'work');
+  assert.equal(decide([work(0.02, 7 * D - H, 0.5), fresh], { now: NOW }).account, 'stavro');
 });
 
-test("Devon's 2026-12-10 case: personal 9% unused resetting in 9 h vs work 3% used with 6 days left, 5h 1% -> personal (no fill bonus while personal would waste)", () => {
+test("near tie with work's 5h window empty -> work (the soft bonus); work's 5h half used -> stavro", () => {
+  // Both on their pace lines (half of the 6 days to target gone), 72 h to target: work 0.50 x 90 / 72 = 0.63, stavro 0.51 x 120 / 72 = 0.86.
+  const r = decide([work(0.50, 4 * D, 0), stavro(0.49, 4 * D)], { now: NOW });
+  assert.equal(r.account, 'work');
+  assert.equal(r.reason, 'work: its 5h window is empty and its week is on pace, so work fills it first (urgency 0.63 vs stavro 0.86)');
+  assert.match(decide([work(0.50, 4 * D, 0.12), stavro(0.49, 4 * D)], { now: NOW }).reason, /^work: its 5h window is only 12% used/);
+  assert.equal(decide([work(0.50, 4 * D, 0.5), stavro(0.49, 4 * D)], { now: NOW }).account, 'stavro');
+  // No bonus when work's own week is ahead of its pace line, even with an empty 5h window.
+  assert.equal(decide([work(0.60, 4 * D, 0), stavro(0.49, 4 * D)], { now: NOW }).account, 'stavro');
+  // None while stavro is behind its pace (it cannot catch up later; work has time).
+  assert.equal(decide([work(0.50, 4 * D, 0), stavro(0.44, 4 * D)], { now: NOW }).account, 'stavro');
+  // A 5-hour window that has reset counts as empty.
+  assert.equal(decide([work(0.50, 4 * D, 0.95, { r5: NOW - 60_000 }), stavro(0.49, 4 * D)], { now: NOW }).account, 'work');
+});
+
+test("Devon's 2026-12-10 case: personal 9% unused resetting in 9 h vs work 3% used with 6 days left, 5h 1% -> personal (a soon-to-reset allowance is never wasted)", () => {
   const evs = [work(0.03, 6 * D, 0.01), ultra(0.91, 9 * H)];
   const r = decide(evs, { now: NOW });
   assert.equal(r.account, 'personal');
-  assert.equal(r.reason, 'personal: resets in 9 h with 9% unused, wasting it otherwise; work conserved (needs 1.68x pace vs work 1.13x, its 5h fill preference set aside)');
-  // The bonus alone would have flipped it (1.13 x 1.5 = 1.70 > 1.68): with personal's reset beyond 24 h it applies again.
-  assert.ok(pressureOf(0.03, NOW + 6 * D, NOW) * FILL_BONUS > pressureOf(0.91, NOW + 9 * H, NOW));
-  const far = decide([work(0.03, 6 * D, 0.01), ultra(0.78, 25 * H)], { now: NOW });
-  assert.ok(pressureOf(0.78, NOW + 25 * H, NOW) < pressureOf(0.03, NOW + 6 * D, NOW) * FILL_BONUS);
-  assert.equal(far.account, 'work', 'outside the 24 h window the soft fill preference is back');
-  // 2% or less unused at personal's reset is not worth setting the preference aside for.
+  assert.equal(r.reason, 'personal: its week resets in 9 h with 9% unused (work conserved: 97% unused, resets in 6 d; urgency 2.16 vs 0.86)');
+  // Outside the 24 h window personal (22% unused in 25 h) waits an hour more; work is 14% behind its pace.
+  assert.equal(decide([work(0.03, 6 * D, 0.01), ultra(0.78, 25 * H)], { now: NOW }).reason, 'work: resets in 6 d with 97% unused, 14% behind its pace; personal conserved (urgency 0.86 vs personal 5.28)');
+  assert.equal(decide([work(0.03, 6 * D, 0.01), ultra(0.78, 25 * H)], { now: NOW }).account, 'work');
+  // 2% or less unused at personal's reset is not worth it.
   assert.equal(decide([work(0.45, 4 * D, 0), ultra(0.981, 3 * H)], { now: NOW }).account, 'work');
-  // Work's raw pressure higher than the wasting account's: work still (the preference is off, pressure is not).
-  const w2 = decide([work(0.03, 6 * D, 0.01), ultra(0.97, 10 * H)], { now: NOW });
-  assert.equal(w2.account, 'work');
-  assert.match(w2.reason, /^work: its week resets in 6 d with 97% unused \(personal conserved/);
-  // Configurable: a 6 h waste window gives work its bonus back at 9 h.
+  // Configurable: a 6 h waste window gives it back to work at 9 h.
   assert.equal(decide(evs, { now: NOW, policy: policyFromEnv({ CASA_ACCOUNT_WASTE_H: '6' }) }).account, 'work');
-  // No fill account involved: unaffected.
+  // With work's 5h busy too.
   assert.equal(decide([work(0.03, 6 * D, 0.6), ultra(0.91, 9 * H)], { now: NOW }).account, 'personal');
+});
+
+test('burn hours and pace weight are configurable (env; `burnHours` on an account in the runner config)', () => {
+  const logs = [];
+  const p = policyFromEnv({ CASA_ACCOUNT_BURN_H: 'work=40,stavro=160,bad name=3,x=0', CASA_ACCOUNT_BURN_H_5H: '50', CASA_ACCOUNT_BURN_H_NO5H: '10', CASA_ACCOUNT_PACE_WEIGHT: '2', CASA_ACCOUNT_PACE_SLACK: '5' }, (m) => logs.push(m));
+  assert.deepEqual({ ...p.burnHours }, { work: 40, stavro: 160, personal: 24 });
+  assert.equal(p.burnHours5h, 50);
+  assert.equal(p.burnHoursNo5h, 10);
+  assert.equal(p.paceWeight, 2);
+  assert.equal(p.paceSlack, 0.05);
+  assert.equal(logs.length, 2, logs.join('\n'));
+  // Work at 40 burn hours is less urgent than stavro fresh at 160: the fill bonus no longer covers it.
+  const evs = [work(0.02, 7 * D - H, 0), stavro(0.02, 7 * D - 2 * H, 0.1)];
+  assert.equal(decide(evs, { now: NOW }).account, 'work');
+  assert.equal(decide(evs, { now: NOW, policy: p }).account, 'stavro');
 });
 
 test('near its reset (< 12 h) an account may use its week up to 99.5%; the 5h ceiling still applies', () => {
   // Personal 98% used resetting in 3 h: over the usual 97%, under 99.5% this close -> it takes the session.
   const r = decide([work(0.5, 4 * D, 0.5), ultra(0.98, 3 * H)], { now: NOW });
   assert.equal(r.account, 'personal');
-  assert.equal(r.reason, 'personal: its week resets in 3 h with 2% unused, its ceiling raised to 99.5% this close to its reset (work conserved: 50% unused, resets in 4 d; needs 1.12x pace vs 0.88x)');
+  assert.equal(r.reason, 'personal: resets in 3 h with 2% unused, wasting it otherwise, its ceiling raised to 99.5% this close to its reset; work conserved (urgency 0.48 vs work 0.63)');
   // 13 h from its reset the usual 97% ceiling holds.
   assert.match(decide([work(0.5, 4 * D, 0.5), ultra(0.98, 13 * H)], { now: NOW }).reason, /^work: personal's week is nearly used \(98%, ceiling 97%\)/);
   // At 99.5% even near the reset: over.
@@ -140,7 +217,7 @@ test('both over a ceiling (or exhausted) -> refused with a clear message', () =>
 test('no token on this PC: that account is simply unavailable', () => {
   const a = decide([work(0.3, 3 * D, 0.4), hard('personal', 'has no token on this PC')], { now: NOW });
   assert.equal(a.account, 'work');
-  assert.equal(a.reason, 'work: personal has no token on this PC, so work (its week resets in 3 d with 70% unused)');
+  assert.equal(a.reason, 'work: personal has no token on this PC, so work (its week resets in 3 d with 70% unused, 37% behind its pace)');
   assert.equal(decide([hard('work', 'has no token on this PC'), ultra(0.1, 3 * D)], { now: NOW }).account, 'personal');
   assert.throws(() => decide([work(0.3, 3 * D, 0.95), hard('personal', 'has no token on this PC')], { now: NOW }), /work's 5h window is full/);
 });
@@ -162,9 +239,9 @@ test('reservation: sessions just started count as extra 5-hour load, for the gat
   const r = decide([work(0.3, 3 * D, 0.89, { reserved: 0.03 }), ultra(0.5, 3 * D)], { now: NOW });
   assert.equal(r.account, 'personal');
   assert.equal(r.reason, "personal: work's 5h window is full (92%, counting 3% just started, ceiling 92%), so personal (its week resets in 3 d with 50% unused)");
-  // 28% + 3% reserved is over the 30% floor: no bonus, so the near tie goes to personal.
-  assert.equal(decide([work(0.45, 4 * D, 0.28), ultra(0.40, 4 * D)], { now: NOW }).account, 'work');
-  assert.equal(decide([work(0.45, 4 * D, 0.28, { reserved: 0.03 }), ultra(0.40, 4 * D)], { now: NOW }).account, 'personal');
+  // 28% + 3% reserved is over the 30% floor: no bonus, so the near tie goes to stavro.
+  assert.equal(decide([work(0.50, 4 * D, 0.28), stavro(0.49, 4 * D)], { now: NOW }).account, 'work');
+  assert.equal(decide([work(0.50, 4 * D, 0.28, { reserved: 0.03 }), stavro(0.49, 4 * D)], { now: NOW }).account, 'stavro');
 });
 
 test('the pin overrides the policy', () => {
@@ -178,8 +255,8 @@ test('the pin overrides the policy', () => {
 
 test('policy: from the env (share or percent), bad values ignored with a log line; passed to decide', () => {
   const logs = [];
-  const p = policyFromEnv({ CASA_ACCOUNT_5H_CEILING: '80', CASA_ACCOUNT_WEEK_CEILING: '0.9', CASA_ACCOUNT_RESERVE: '2', CASA_ACCOUNT_RESERVE_MIN: '10', CASA_ACCOUNT_5H_FLOOR: '50', CASA_ACCOUNT_FILL_BONUS: '2', CASA_ACCOUNT_FILL_MIN_PRESSURE: '0.5' }, (m) => logs.push(m));
-  assert.deepEqual({ ...p }, { fill: 'work', fiveHourCeiling: 0.8, workerFiveHourCeiling: 0.85, weekCeiling: 0.9, reservePerSession: 0.02, reserveMs: 10 * 60_000, fillFloor: 0.5, fillBonus: 2, fillMinPressure: 0.5, wasteWindowMs: 24 * H, wasteMinUnused: 0.02, nearResetMs: 12 * H, weekCeilingNearReset: 0.995 });
+  const p = policyFromEnv({ CASA_ACCOUNT_5H_CEILING: '80', CASA_ACCOUNT_WEEK_CEILING: '0.9', CASA_ACCOUNT_RESERVE: '2', CASA_ACCOUNT_RESERVE_MIN: '10', CASA_ACCOUNT_5H_FLOOR: '50', CASA_ACCOUNT_FILL_BONUS: '2' }, (m) => logs.push(m));
+  assert.deepEqual({ ...p }, { ...DEFAULT_POLICY, fiveHourCeiling: 0.8, weekCeiling: 0.9, reservePerSession: 0.02, reserveMs: 10 * 60_000, fillFloor: 0.5, fillBonus: 2 });
   assert.deepEqual(logs, []);
   const q = policyFromEnv({ CASA_ACCOUNT_5H_CEILING: 'lots', CASA_ACCOUNT_FILL: 'Bad Name', CASA_ACCOUNT_FILL_BONUS: '0.5' }, (m) => logs.push(m));
   assert.equal(q.fiveHourCeiling, FIVE_HOUR_CEILING);
@@ -242,10 +319,10 @@ test('book: personal with NO 5-hour window is fresh, not stale or unknown, and i
   for (let i = 0; i < 5; i += 1) await b.choose();
   await b.freshenStale(1000);
   assert.deepEqual(probes, [], 'no probe loop for a missing 5-hour window');
-  // Work (60% used, half its week left: 0.8x, 5h only 20% used: x1.5) vs personal (10% used, 6 days left: 1.05x): work.
+  // Work (40% unused in 60 h to its target: 0.60) vs personal (90% unused, 6 days left, no 5-hour limit: 0.18): work.
   const r = await b.choose();
   assert.equal(r.account, 'work');
-  assert.match(r.reason, /^work: its 5h window is only 20% used/);
+  assert.match(r.reason, /^work: its week resets in 3 d 12 h with 40% unused \(personal conserved: 90% unused, resets in 6 d; urgency 0\.60 vs 0\.18\)$/);
   // The summary shows no fault and a pace word for it.
   const s = b.summary();
   assert.equal(s.accounts.find((a) => a.name === 'personal').fault, null);
@@ -300,7 +377,9 @@ test('book: evaluateNow carries the 5-hour picture; burn is measured; routing sh
   assert.equal(s.routing.level, null);
   assert.equal(s.routing.accounts.find((a) => a.name === 'work').word, 'ahead');
   assert.equal(s.routing.accounts.find((a) => a.name === 'personal').word, 'behind');
-  assert.equal(b.pickNow().account, 'personal');
+  // Ahead of its pace, work still has the more urgent week (33% unused in 60 h to its target: 0.50)
+  // than personal (91% unused, 6 days left, burnable hard at the end: 0.18).
+  assert.equal(b.pickNow().account, 'work');
 });
 
 test('book: an older state file (snaps without r5/busy) loads and routes', async () => {
