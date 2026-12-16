@@ -487,6 +487,7 @@ export class AccountBook {
     this.route = { primary: null, level: 'light' };   // decide()'s hysteresis memory (not persisted: it re-forms in a call or two)
     this.policy = { ...DEFAULT_POLICY, ...(o.policy ?? policyFromEnv(process.env, this.log)) };
     this.starts = new Map();     // name -> [ms] new sessions started on it lately: the reservation (in memory only)
+    this.refused5 = new Map();   // name -> ms: a 5-hour refusal on a fiveHourLimit:false account, until its reset (in memory only)
     this.load();
   }
 
@@ -740,6 +741,9 @@ export class AccountBook {
         if (!out || x.resetsAt * 1000 > out.resetsAt) out = { key, resetsAt: x.resetsAt * 1000 };
       }
     }
+    // A 5-hour refusal on an account configured without a 5-hour window (noteLimit).
+    const r5 = this.refused5.get(name);
+    if (Number.isFinite(r5) && r5 > now && (!out || r5 > out.resetsAt)) out = { key: 'five_hour', resetsAt: r5 };
     return out;
   }
 
@@ -756,7 +760,16 @@ export class AccountBook {
   noteLimit(name, { resetsAt, type } = {}) {
     if (!this.names.includes(name) || !Number.isFinite(resetsAt)) return;
     const key = type === 'seven_day' || type === 'seven_day_opus' || type === 'seven_day_sonnet' ? 'seven_day' : 'five_hour';
-    if (key === 'five_hour' && this.noFiveHour(name)) return;
+    if (key === 'five_hour' && this.noFiveHour(name)) {
+      // A turn REFUSED on a 5-hour window proves the account has one, whatever the config says
+      // (2026-12-16: stavro, configured fiveHourLimit:false, hit its 5-hour limit and 12 sessions
+      // waited an hour on it while work had room). Count the refusal until its reset, so the
+      // sessions fail over, and say the config is wrong.
+      this.refused5.set(name, resetsAt * 1000);
+      this.log(`accounts: ${name} hit a 5-hour limit though it is configured "fiveHourLimit": false; counted as at its limit until its reset. Remove that flag from ${name} in the runner config.`);
+      this.o.changed?.();
+      return;
+    }
     const u = this.usage.get(name) ?? { windows: {}, at: this.now() };
     const prev = u.windows[key] ?? {};
     this.usage.set(name, { ...u, windows: { ...u.windows, [key]: { ...prev, utilization: Math.max(prev.utilization ?? 0, 1), resetsAt, status: 'rejected' } } });

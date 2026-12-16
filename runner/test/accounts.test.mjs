@@ -507,12 +507,25 @@ test('fiveHourLimit:false: the 5-hour reading is dropped, so no gate, exclusion 
   assert.equal(b.usage.get('stavro').windows.five_hour, undefined);
   assert.equal(b.evaluateNow('work').hard, true, 'work still has its 5-hour gate');
   assert.match(b.evaluateNow('work').why, /5-hour/);
-  // A turn that ended on a 5-hour limit is ignored for stavro, recorded for work.
-  b.noteLimit('stavro', { resetsAt: T0 / 1000 + 3600, type: 'five_hour' });
-  assert.equal(b.limitOf('stavro'), null);
   // A week limit still counts.
   b.noteLimit('stavro', { resetsAt: T0 / 1000 + 3600, type: 'seven_day' });
   assert.equal(b.limitOf('stavro')?.key, 'seven_day');
+});
+
+test('fiveHourLimit:false: a turn REFUSED on a 5-hour limit still counts until its reset (2026-12-16)', () => {
+  const accounts = [{ name: 'work', tokenFile: '/w' }, { name: 'stavro', tokenFile: '/s', fiveHourLimit: false }];
+  const { b, clock } = book({ tokens: { ...TOKENS, stavro: tok('S') }, accounts });
+  b.note('stavro', { seven_day: { utilization: 0.7, resetsAt: Date.UTC(2026, 11, 5, 3) / 1000, status: 'allowed' } });
+  assert.equal(b.atLimit('stavro'), false);
+  b.noteLimit('stavro', { resetsAt: T0 / 1000 + 3600, type: 'five_hour' });
+  assert.deepEqual(b.limitOf('stavro'), { key: 'five_hour', resetsAt: T0 + 3_600_000 });
+  assert.equal(b.atLimit('stavro'), true, 'its sessions fail over');
+  // A later reading (five_hour stripped) does not clear it before the reset...
+  b.note('stavro', { seven_day: { utilization: 0.7, resetsAt: Date.UTC(2026, 11, 5, 3) / 1000, status: 'allowed' } });
+  assert.equal(b.atLimit('stavro'), true);
+  // ...the reset does.
+  clock.t = T0 + 3_600_001;
+  assert.equal(b.limitOf('stavro'), null);
 });
 
 test('fiveHourLimit:false: saved state with a 5-hour window is stripped on load; config parses the flag', async () => {
