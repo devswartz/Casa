@@ -8,6 +8,7 @@
  *   #kitchen/edit/<id>    edit; #kitchen/edit/new a new one (or an imported draft)
  *   #kitchen/shop         the shopping list
  *   #kitchen/plan         the week plan
+ *   #kitchen/receipts     receipts: add, review, confirm (receipts-view.js, docs/receipts.md)
  *
  * FAILS VISIBLY: every failed call shows casa's reason in plain words (import
  * says why a page or photo could not be read); nothing is ever an empty list
@@ -15,6 +16,7 @@
  */
 import { esc } from './parts.js?v=93';
 import { svg } from './icons.js?v=93';
+import { createReceipts } from './receipts-view.js?v=93';
 
 /** 1.5 → "1 ½", 0.333 → "⅓" (the server's formatQty, with glyphs). */
 export function fmtQty(n) {
@@ -92,7 +94,7 @@ function art(r, cls = 'kc-art') {
     : `<span class="${cls} none" style="--h:${hue(r.title)}"><b>${letter}</b></span>`;
 }
 
-const TABS = [['', 'Recipes', 'menu_book'], ['shop', 'Shopping', 'shopping_cart'], ['plan', 'Plan', 'schedule']];
+const TABS = [['', 'Recipes', 'menu_book'], ['shop', 'Shopping', 'shopping_cart'], ['plan', 'Plan', 'schedule'], ['receipts', 'Receipts', 'description']];
 
 export function createKitchen({ host, api, go, confirm: ask = (m) => globalThis.confirm(m) }) {
   const S = {
@@ -114,19 +116,20 @@ export function createKitchen({ host, api, go, confirm: ask = (m) => globalThis.
     if (!r.ok) {
       const msg = data && typeof data.error === 'string' && data.error !== 'not_found' ? data.error
         : r.status === 404 ? 'Not found (it may have been deleted).' : `casa answered HTTP ${r.status}`;
-      const err = new Error(msg); err.status = r.status; throw err;
+      const err = new Error(msg); err.status = r.status; err.data = data; throw err;
     }
     return data;
   }
   const json = (method, body) => ({ method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body ?? {}) });
   const say = (text, bad = false) => { S.note = { text, bad }; paint(); };
+  const RX = createReceipts({ call, json, say, paint: () => paint(), go: (r) => go(r), ask: (m) => ask(m) });
 
   /* ------------------------------------------------------------ paint */
 
   function head() {
     const tabs = TABS.map(([k, label, ic]) => `<button type="button" class="kt${S.tab === k ? ' on' : ''}" data-go="kitchen${k ? '/' + k : ''}" aria-pressed="${S.tab === k}">${svg(ic)}<span>${label}</span></button>`).join('');
     const [, a] = S.route.split('/');
-    const back = a === 'r' || a === 'edit' ? 'Recipes' : 'More';
+    const back = a === 'r' || a === 'edit' ? 'Recipes' : a === 'receipts' ? RX.backLabel(S.route.split('/')) : 'More';
     return `<div class="dhd"><button class="back" data-back type="button">${svg('chevron_left')}<span>${back}</span></button><h2>Kitchen</h2></div>
       <nav class="ktabs" aria-label="Kitchen">${tabs}</nav>
       ${S.note ? `<p class="knote${S.note.bad ? ' bad' : ''}" role="${S.note.bad ? 'alert' : 'status'}">${esc(S.note.text)}</p>` : ''}`;
@@ -301,6 +304,7 @@ export function createKitchen({ host, api, go, confirm: ask = (m) => globalThis.
     else if (a === 'edit') body = editHtml();
     else if (a === 'shop') body = shopHtml();
     else if (a === 'plan') body = planHtml();
+    else if (a === 'receipts') body = RX.html(S.route.split('/'));
     else body = recipesHtml();
     // Keep what is being typed in the add box across a repaint.
     const typed = el().querySelector('[data-add] textarea')?.value ?? '';
@@ -349,7 +353,7 @@ export function createKitchen({ host, api, go, confirm: ask = (m) => globalThis.
   function route(r) {
     S.route = r || 'kitchen';
     const [, a, b] = S.route.split('/');
-    S.tab = a === 'shop' ? 'shop' : a === 'plan' ? 'plan' : '';
+    S.tab = a === 'shop' || a === 'plan' || a === 'receipts' ? a : '';
     if (timer) { clearInterval(timer); timer = null; }
     if (a === 'r' && b) loadRecipe(b);
     else if (a === 'edit') {
@@ -361,6 +365,7 @@ export function createKitchen({ host, api, go, confirm: ask = (m) => globalThis.
       // The list is shared: someone else may be ticking things off in the shop.
       timer = setInterval(() => { if (!S.editItem && !document.hidden) loadShop(); }, 15_000);
     } else if (a === 'plan') loadPlan();
+    else if (a === 'receipts') RX.route(S.route.split('/'));
     else { paint(); loadRecipes(); }
   }
 
@@ -374,12 +379,13 @@ export function createKitchen({ host, api, go, confirm: ask = (m) => globalThis.
       // Explicit targets, not history.back(): a link straight to a recipe must not leave casa.
       const [, a, b] = S.route.split('/');
       S.note = null;
-      go(a === 'edit' && b !== 'new' ? `kitchen/r/${b}` : a === 'r' || a === 'edit' ? 'kitchen' : 'apps');
+      go(a === 'receipts' ? RX.back(S.route.split('/')) : a === 'edit' && b !== 'new' ? `kitchen/r/${b}` : a === 'r' || a === 'edit' ? 'kitchen' : 'apps');
       return;
     }
     const g = t.closest('[data-go]');
     if (g) { S.note = null; if (g.dataset.go === 'kitchen/edit/new') { S.draft = { title: '', ingredients: [], steps: [], tags: [] }; S.draftVia = null; S.draftWarn = []; } go(g.dataset.go); return; }
     if (t.closest('[data-reload]')) { route(S.route); return; }
+    if (S.route.startsWith('kitchen/receipts') && await RX.onClick(ev)) return;
     const f = t.closest('[data-filter]');
     if (f) {
       const v = f.dataset.filter;
@@ -455,6 +461,7 @@ export function createKitchen({ host, api, go, confirm: ask = (m) => globalThis.
   async function onSubmit(ev) {
     const f = ev.target;
     ev.preventDefault();
+    if (S.route.startsWith('kitchen/receipts') && await RX.onSubmit(ev)) return;
     if (f.matches('[data-import-url]')) {
       S.importing = true; S.importErr = null; paint();
       try {
@@ -518,6 +525,7 @@ export function createKitchen({ host, api, go, confirm: ask = (m) => globalThis.
 
   async function onChange(ev) {
     const t = ev.target;
+    if (S.route.startsWith('kitchen/receipts') && await RX.onChange(ev)) return;
     if (t.matches('[data-import-photo]') && t.files?.[0]) {
       const file = t.files[0];
       S.importing = true; S.importErr = null; paint();
@@ -541,6 +549,7 @@ export function createKitchen({ host, api, go, confirm: ask = (m) => globalThis.
 
   function onInput(ev) {
     const t = ev.target;
+    if (S.route.startsWith('kitchen/receipts') && RX.onInput(ev)) return;
     if (t.matches('[data-q]')) {
       S.q = t.value;
       clearTimeout(qTimer);
@@ -571,7 +580,7 @@ export function createKitchen({ host, api, go, confirm: ask = (m) => globalThis.
       S.on = true;
       wire();
       const prev = S.route;
-      if (r !== prev || !S.on) S.note = r.startsWith('kitchen/r/') && prev.startsWith('kitchen/edit') ? S.note : null;
+      if (r !== prev || !S.on) S.note = (r.startsWith('kitchen/r/') && prev.startsWith('kitchen/edit')) || (r.startsWith('kitchen/receipts') && prev.startsWith('kitchen/receipts')) ? S.note : null;
       route(r);
     },
     hide() {

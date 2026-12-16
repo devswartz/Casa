@@ -15,6 +15,7 @@ import { cameraDetailHtml, camerasHtml, liveHtml, olderHtml, playerHtml } from '
 import { SPEEDS, clockOf } from './timeline-view.js?v=93';
 import { doorFacts, settle, resultText } from './doors.js?v=93';
 import { moneyCategoryHtml, moneyHtml, moneyLockedHtml, monthStub } from './money-view.js?v=93';
+import { moneyReceiptsHtml } from './receipts-view.js?v=93';
 import { appDetailHtml, appsHtml } from './apps-view.js?v=93';
 import { detailHtml } from './thing-view.js?v=93';
 import { clampLevel, createLevelControl, intent, levelFromX, levelOfState, thumbX } from './slider.js?v=93';
@@ -1530,6 +1531,9 @@ function closePlayer() {
  * as a lock screen with a button rather than a red banner.
  */
 const MONEY = { data: null, locked: false, err: null, sel: null, months: {} };
+/** The Money tab's Receipts block, per month key (docs/receipts.md). `off`: this
+ *  person has no receipts (Kitchen closed to them), so the block is not drawn. */
+const MRX = { by: {}, err: {}, busy: false, off: false, asked: {} };
 
 /*
  * Earlier months. `sel` is the month chosen with the arrows (null = this one,
@@ -1595,6 +1599,8 @@ function recategorise(id, label) {
 
 async function renderMoney(sub) {
   const el = $('view-money');
+  // Receipts may have been confirmed in Kitchen since: read them again on each visit (what is held stays on screen meanwhile).
+  if (!sub) MRX.asked = {};
   const paint = () => {
     const d = MONEY.data;
     // A spending category, or one of the figures at the top of the page — the
@@ -1605,8 +1611,42 @@ async function renderMoney(sub) {
       ? (m?.categories?.[sub] ?? m?.breakdowns?.[sub] ?? d.breakdowns?.[sub] ?? null) : null;
     el.innerHTML = MONEY.locked ? moneyLockedHtml(MONEY.err)
       : cat ? moneyCategoryHtml(cat)
-      : MONEY.data ? moneyHtml(MONEY.data, m)
+      : MONEY.data ? moneyHtml(MONEY.data, m) + receiptsBlock(m?.key || MONEY.data.month?.key)
       : `<p class="empty">${esc(MONEY.err || 'loading…')}</p>`;
+  };
+  /** Receipts for the month on screen: drawn from what is held, fetched once per month. */
+  const receiptsBlock = (key) => {
+    if (MRX.off || !key) return '';
+    if (!MRX.asked[key]) { MRX.asked[key] = true; loadMoneyReceipts(key); }
+    return `<section class="block" id="money-receipts">${moneyReceiptsHtml(MRX.by[key], MRX.err[key], MRX.busy)}</section>`;
+  };
+  const loadMoneyReceipts = async (key) => {
+    try {
+      const r = await api(`/api/v1/receipts/money/summary?m=${encodeURIComponent(key)}`);
+      if (r.status === 404) { MRX.off = true; } else if (!r.ok) {
+        const d = await r.json().catch(() => null);
+        MRX.err[key] = `Receipts are unavailable: ${d?.error || `casa answered HTTP ${r.status}`}.`;
+        MRX.asked[key] = false;
+      } else { MRX.by[key] = await r.json(); MRX.err[key] = null; }
+    } catch (e) { MRX.err[key] = `Receipts are unavailable (${e?.message || e}).`; MRX.asked[key] = false; }
+    if (S.view === 'money' && !String(S.route).split('/')[1]) paint();
+  };
+  el.onchange = async (ev) => {
+    const inp = ev.target.closest('[data-money-receipt]');
+    const file = inp?.files?.[0];
+    if (!file) return;
+    const key = shownMonth()?.key || MONEY.data?.month?.key;
+    MRX.busy = true; MRX.err[key] = null; paint();
+    try {
+      const r = await api('/api/v1/receipts?from=money', { method: 'POST', headers: { 'Content-Type': file.type || 'application/octet-stream' }, body: file });
+      const d = await r.json().catch(() => null);
+      const id = d?.receipt?.id ?? d?.receipt_id;
+      // Read or not, the receipt opens in Kitchen -> Receipts: the draft to check, or the reason it failed.
+      if (id) { MRX.by = {}; MRX.asked = {}; location.hash = `kitchen/receipts/${id}`; }
+      else MRX.err[key] = d?.error || `The receipt was not added (HTTP ${r.status}).`;
+    } catch (e) { MRX.err[key] = `The receipt was not added (${e?.message || e}).`; }
+    MRX.busy = false;
+    if (S.view === 'money') paint();
   };
   el.onclick = (ev) => {
     if (ev.target.closest('[data-unlock]')) return login({ stepUp: true, resume: { view: 'money' } });

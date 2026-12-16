@@ -517,3 +517,111 @@ test('draftFromBody: keeps untouched header fields; Vida cannot set the card or 
   assert.equal(f.tax_cents, 5);
   assert.throws(() => draftFromBody({ purchased_at: 'soon' }, cur, true), /not a date/);
 });
+
+/* ------------------------------------------------------------------ web */
+
+test('web: amounts, live check and the PUT body agree with the server', async () => {
+  const W = await import('../web/assets/receipts-view.js');
+  assert.equal(W.parseDollars('12.99'), 1299);
+  assert.equal(W.parseDollars('$1,234.5'), 123450);
+  assert.equal(W.parseDollars('3.00-'), -300);
+  assert.equal(W.parseDollars('.5'), 50);
+  assert.equal(W.parseDollars(''), null);
+  assert.ok(Number.isNaN(W.parseDollars('abc')));
+  assert.equal(W.toDollars(-300), '-3.00');
+  assert.equal(W.toDollars(null), '');
+
+  const stored = {
+    merchant: 'Costco', chain: 'Costco', purchased_at: '2026-12-10T14:32', subtotal_cents: 1000, tax_cents: 50, total_cents: 1050,
+    payment_last4: '9876', visibility: 'household',
+    lines: [
+      { line_no: 1, raw: '123 MILK 12.00', kind: 'item', item_code: '123', description: 'MILK', qty: null, line_cents: 1200, unit_price_cents: null, applies_to: null },
+      { line_no: 2, raw: '/123 2.00-', kind: 'discount', item_code: '123', description: 'Coupon', qty: null, line_cents: -200, unit_price_cents: null, applies_to: 1 },
+    ],
+  };
+  const e = W.editOf(stored);
+  assert.equal(e.date, '2026-12-10');
+  assert.equal(e.time, '14:32');
+  assert.equal(e.lines[1].amount, '2.00', 'a discount is edited as the amount off');
+  let c = W.liveCheck(e);
+  assert.equal(c.ok, true, c.notes.join(' '));
+  e.total = '10.60';
+  c = W.liveCheck(e);
+  assert.equal(c.ok, false);
+  assert.equal(c.delta, -10);
+  assert.match(c.notes.join(' '), /off by/);
+  e.total = '10.50';
+
+  // The body round-trips through the server's parser to the same cents.
+  const { draftFromBody } = await import('../dist/receipts-routes.js');
+  const { checkReceipt } = await import('../dist/receipts.js');
+  const cur = { ...stored, store_number: null, location: null, currency: 'USD', items_sold: null, payment_method: null, warnings: [] };
+  const d = draftFromBody(W.bodyOf(e, false), cur, false);
+  assert.equal(d.purchased_at, '2026-12-10T14:32');
+  assert.equal(d.total_cents, 1050);
+  assert.equal(d.lines[0].line_cents, 1200);
+  assert.equal(d.lines[1].applies_to, 1);
+  assert.equal(d.payment_last4, '9876', 'a household edit keeps the stored card');
+  const lines = d.lines.map((l) => (l.kind === 'discount' ? { ...l, line_cents: -Math.abs(l.line_cents) } : l));
+  assert.equal(checkReceipt({ ...d, lines }).ok, true);
+  assert.equal('budget_category' in W.bodyOf(e, false).lines[0], false, 'no Money fields from a household edit');
+
+  // Removing a line moves the discounts that pointed past it.
+  const e2 = W.editOf({ ...stored, lines: [{ ...stored.lines[0], line_no: 1 }, { ...stored.lines[0], line_no: 2 }, { ...stored.lines[1], applies_to: 2 }] });
+  W.dropLine(e2, 0);
+  assert.equal(e2.lines[1].applies_to, '1');
+  W.dropLine(e2, 0);
+  assert.equal(e2.lines[0].applies_to, '');
+});
+
+test('web: list rows and the Money block show failures and escape text', async () => {
+  const W = await import('../web/assets/receipts-view.js');
+  const row = W.receiptRowHtml({ id: 7, merchant: '<b>x</b>', purchased_at: '2026-12-10', total_cents: 1050, status: 'failed', line_count: 0 });
+  assert.match(row, /data-go="kitchen\/receipts\/7"/);
+  assert.match(row, /Could not read/);
+  assert.doesNotMatch(row, /<b>x<\/b>/);
+  assert.match(W.moneyReceiptsHtml(null, 'Receipts are unavailable: boom.'), /role="alert"[^>]*>Receipts are unavailable: boom\./);
+  const html = W.moneyReceiptsHtml({ summary: { month: '2026-12', receipts: 1, total_cents: 1050, tax_cents: 50, categories: [{ category: null, cents: 1050, lines: 1 }] }, receipts: [{ id: 1, status: 'needs_review', total_cents: 99 }] });
+  assert.match(html, /1 confirmed receipt: \$10\.50 including \$0\.50 tax/);
+  assert.match(html, /No category yet/);
+  assert.match(html, /1 receipt is not confirmed yet/);
+  assert.match(html, /data-money-receipt/);
+});
+
+test('web: wiring (Kitchen tab, Money block, stylesheet)', () => {
+  const kv = readFileSync(new URL('../web/assets/kitchen-view.js', import.meta.url), 'utf8');
+  const app = readFileSync(new URL('../web/assets/app.js', import.meta.url), 'utf8');
+  const css = readFileSync(new URL('../web/assets/kitchen.css', import.meta.url), 'utf8');
+  assert.match(kv, /\['receipts', 'Receipts', 'description'\]/);
+  assert.match(kv, /from '\.\/receipts-view\.js\?v=\d+'/);
+  assert.match(app, /import \{ moneyReceiptsHtml \} from '\.\/receipts-view\.js\?v=\d+'/);
+  assert.match(app, /\/api\/v1\/receipts\/money\/summary/);
+  assert.match(css, /#view-kitchen \.rline/);
+});
+
+test('web: every receipt state renders (draft, needs review, confirmed with Money, failed)', async () => {
+  const W = await import('../web/assets/receipts-view.js');
+  const base = {
+    id: 3, merchant: 'Costco', chain: 'Costco', purchased_at: '2026-12-10', subtotal_cents: 1000, tax_cents: 50, total_cents: 1050,
+    extractor: 'parser:costco', uploaded_by: 'vida', file: '3.pdf', file_type: 'application/pdf', warnings: ['E flag unknown'], visibility: 'household',
+    payment_last4: '9876', payment_method: 'Visa', sure_txn_id: null, sure_txn: null,
+    lines: [{ line_no: 1, raw: '123 MILK 10.00', kind: 'item', item_code: '123', description: 'MILK', qty: 2, line_cents: 1000, discount_cents: 0, tax_alloc_cents: 50, budget_category: 'Groceries', applies_to: null }],
+  };
+  for (const [status, finance, want] of [
+    ['draft', false, /Adds up/], ['needs_review', true, /Card \(last 4\)/], ['confirmed', true, /Find the bank transaction/],
+    ['confirmed', false, /Reopen to edit/], ['failed', false, /could not read this receipt[\s\S]*Read it again/],
+  ]) {
+    let out = '';
+    const ctl = W.createReceipts({
+      call: async (p) => (p.endsWith('/categories') ? { categories: ['Groceries'] } : { receipt: { ...base, status, error: status === 'failed' ? 'No key.' : null }, finance }),
+      json: () => ({}), say: () => {}, go: () => {}, ask: () => true,
+      paint: () => { out = ctl.html(['kitchen', 'receipts', '3']); },
+    });
+    ctl.route(['kitchen', 'receipts', '3']);
+    await new Promise((r) => setTimeout(r, 5));
+    assert.match(out, want, `${status} finance=${finance}`);
+    assert.match(out, /href="\/api\/v1\/receipts\/3\/file"/);
+    assert.match(out, /E flag unknown/);
+    if (!finance) assert.doesNotMatch(out, /Budget category|9876/);
+  }
+});

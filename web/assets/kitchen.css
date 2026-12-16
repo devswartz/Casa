@@ -23,7 +23,7 @@
 #view-kitchen svg{width:20px;height:20px;flex:none}
 
 /* ---- tabs: a segmented pill */
-#view-kitchen .ktabs{display:grid;grid-template-columns:repeat(3,1fr);gap:4px;padding:4px;border-radius:999px;background:var(--k-card);
+#view-kitchen .ktabs{display:grid;grid-template-columns:repeat(4,1fr);gap:4px;padding:4px;border-radius:999px;background:var(--k-card);
   box-shadow:inset 0 0 0 .75px var(--k-line);backdrop-filter:blur(22px);-webkit-backdrop-filter:blur(22px)}
 #view-kitchen .kt{min-height:44px;border-radius:999px;display:flex;align-items:center;justify-content:center;gap:6px;font-weight:600;font-size:14.5px;color:var(--ink-2)}
 #view-kitchen .kt.on{background:rgba(255,255,255,.14);color:var(--ink);box-shadow:inset 0 1px 0 rgba(255,255,255,.12)}
@@ -150,6 +150,72 @@
 #view-kitchen .kmeal small{font-size:11.5px;font-weight:700;text-transform:uppercase;letter-spacing:.05em;color:var(--mute)}
 #view-kitchen .kx{width:40px;height:40px;flex:none;display:grid;place-items:center;color:var(--mute);border-radius:50%}
 #view-kitchen .kplan-add{padding:6px 0 10px}
+
+/* ---- receipts (receipts-view.js) */
+#view-kitchen .rlist{list-style:none;margin:0;padding:4px 10px;display:flex;flex-direction:column}
+#view-kitchen .rlist li+li{border-top:.75px solid rgba(255,255,255,.07)}
+#view-kitchen .rrow{width:100%;min-height:56px;display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 4px;text-align:left}
+#view-kitchen .rrow-t,#view-kitchen .rhead>div,#view-kitchen .rcl-t{min-width:0;display:flex;flex-direction:column;gap:2px}
+#view-kitchen .rrow-t b,#view-kitchen .rcl-t b{font-size:15px;font-weight:620;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#view-kitchen .rrow-t small,#view-kitchen .rhead small,#view-kitchen .rcl-t small{font-size:12.5px;color:var(--mute)}
+#view-kitchen .rrow-r{flex:none;display:flex;flex-direction:column;align-items:flex-end;gap:4px}
+#view-kitchen .rrow-r .kbtn{min-height:36px}
+#view-kitchen .rstat{font-size:11px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;padding:3px 8px;border-radius:999px;background:var(--k-fill);color:var(--ink-2)}
+#view-kitchen .rstat.ok{background:hsl(150 50% 40% / .22);color:var(--ink)}
+#view-kitchen .rstat.warn{background:hsl(40 90% 55% / .2);color:hsl(40 95% 70%)}
+#view-kitchen .rstat.bad{background:rgba(255,120,100,.16);color:var(--warn)}
+#view-kitchen .rstat.done{background:var(--k-acc);color:#1b1208}
+#view-kitchen .rhead{display:flex;align-items:center;justify-content:space-between;gap:10px}
+#view-kitchen .rhead b{font-size:18px;font-weight:680}
+#view-kitchen .rmeta{align-items:center;margin-top:0}
+#view-kitchen .klink{display:inline-flex;align-items:center;gap:5px;text-decoration:none}
+#view-kitchen .rsmall{margin:8px 2px 0;font-size:12.5px;line-height:1.45;color:var(--mute)}
+#view-kitchen .rsmall.bad{color:var(--warn)}
+#view-kitchen .kerr p{margin:4px 0 0}
+#view-kitchen .knote svg{width:16px;height:16px;vertical-align:-3px}
+#view-kitchen .rlines{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:8px}
+#view-kitchen .rline{padding:8px 10px 10px;border-radius:16px;background:var(--k-fill)}
+#view-kitchen .rline.bad{box-shadow:inset 0 0 0 1px var(--warn)}
+#view-kitchen .rline.disc{background:hsl(150 40% 40% / .12)}
+#view-kitchen .rl-top{display:flex;align-items:center;gap:8px}
+#view-kitchen .rl-top select{width:auto;min-height:36px;padding:6px 10px;font-size:14px}
+#view-kitchen .rl-no{font-size:12.5px;font-weight:700;color:var(--mute);min-width:28px}
+#view-kitchen .rl-top .kx{margin-left:auto}
+#view-kitchen .rline .krow{margin-top:6px}
+#view-kitchen .rline .kfield{flex-basis:70px}
+#view-kitchen .rline .kfield.grow{flex-basis:160px}
+#view-kitchen .rraw{margin:6px 2px 0;font:12px/1.3 ui-monospace,Menlo,monospace;color:var(--mute);overflow-wrap:anywhere}
+#view-kitchen .rtot{display:grid;grid-template-columns:1fr auto;gap:4px 12px;font-size:14.5px}
+#view-kitchen .rtot span{color:var(--ink-2)}
+#view-kitchen .rtot b{text-align:right;font-variant-numeric:tabular-nums}
+#view-kitchen .rtot .big{font-size:18px}
+#view-kitchen .rclines{list-style:none;margin:12px 0 0;padding:0}
+#view-kitchen .rcl{display:flex;justify-content:space-between;gap:10px;padding:8px 2px;border-top:.75px solid rgba(255,255,255,.07)}
+#view-kitchen .rcl.disc .rcl-t b{font-weight:500;color:var(--ink-2)}
+#view-kitchen .rcl-a{flex:none;font-variant-numeric:tabular-nums}
+#view-kitchen .rcat{margin-top:4px;min-height:36px;padding:6px 10px;font-size:14px}
+#view-kitchen .kbtn.dis{opacity:.5;pointer-events:none}
+@media (max-width:400px){
+  #view-kitchen .kt{font-size:13px;gap:4px}
+  #view-kitchen .kt svg{display:none}
+}
+/* The Money tab's Receipts block (moneyReceiptsHtml) */
+#view-money .rx-add{display:inline-flex;align-items:center;gap:4px;min-height:36px;padding:0 12px;border-radius:999px;cursor:pointer;
+  background:rgba(255,255,255,.1);color:var(--ink);letter-spacing:0;text-transform:none;font-size:12.5px;font-weight:620}
+#view-money .rx-add svg{width:16px;height:16px}
+#view-money .rx-cats,#view-money .rlist{list-style:none;margin:8px 0 0;padding:4px 12px;border-radius:var(--r-sm, 14px);background:rgba(17,22,31,.82)}
+#view-money .rx-cat{display:flex;justify-content:space-between;gap:10px;padding:8px 0;font-size:14px;color:var(--ink-2)}
+#view-money .rx-cat b{color:var(--ink);font-variant-numeric:tabular-nums}
+#view-money .rx-cat+.rx-cat,#view-money .rlist li+li{border-top:.75px solid rgba(255,255,255,.07)}
+#view-money .rrow{width:100%;min-height:52px;display:flex;align-items:center;justify-content:space-between;gap:10px;padding:6px 0;text-align:left;
+  font:inherit;color:var(--ink);background:none;border:0;cursor:pointer}
+#view-money .rrow-t{min-width:0;display:flex;flex-direction:column;gap:2px}
+#view-money .rrow-t b{font-size:14.5px;font-weight:620}
+#view-money .rrow-t small{font-size:12px;color:var(--mute)}
+#view-money .rrow-r{flex:none;display:flex;flex-direction:column;align-items:flex-end;gap:3px}
+#view-money .rstat{font-size:10.5px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;color:var(--mute)}
+#view-money .rstat.bad,#view-money .note.bad{color:var(--warn)}
+#view-money .rstat.warn,#view-money .note.warn{color:hsl(40 95% 70%)}
 
 @media (min-width:700px){
   #view-kitchen .kgrid{grid-template-columns:repeat(3,1fr)}

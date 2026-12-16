@@ -2409,8 +2409,12 @@ test('NO authorization decision reads the envelope, anywhere', () => {
     'the envelope is read before the points are stored');
   // The two gates in front of every read are untouched by it: neither
   // `gate()` nor `maySeePerson()` mentions the ledger.
-  const gate = routes.slice(routes.indexOf('const gate = ('), routes.indexOf('// ------------------------------------------------------------- cameras ---'));
+  // The gate body is the exported surfaceGate (receipts' Money routes share it); the inner gate() only delegates.
+  const gate = routes.slice(routes.indexOf('export function surfaceGate('), routes.indexOf('const COLOUR_MODES'));
   assert.ok(gate.length > 200);
+  const inner = routes.slice(routes.indexOf('const gate = ('), routes.indexOf('// ------------------------------------------------------------- cameras ---'));
+  assert.match(inner, /surfaceGate\(policy, audit, req, reply, surface\)/);
+  assert.ok(!/envelope/i.test(inner), 'the surface gate now reads the envelope');
   assert.ok(!/envelope/i.test(gate), 'the surface gate now reads the envelope');
   const may = routes.slice(routes.indexOf('const maySeePerson'), routes.indexOf('const maySeePerson') + 300);
   assert.ok(!/envelope/i.test(may), 'maySeePerson now reads the envelope');
