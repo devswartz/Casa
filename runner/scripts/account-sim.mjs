@@ -12,10 +12,11 @@
  *   --forecast: run the capacity forecast hourly and score it against the refusals that follow.
  *
  * Model (all shares of each account's OWN week unless said otherwise; units = work's week = 1):
- *   - allowance: work 1, stavro 3, personal 3 (Devon: stavro and personal the same, work light);
- *   - 5-hour cap: work 5.3% of its week per 5h window (measured on CT105), stavro 12.5% of its
- *     week (its 120 burn hours), personal none; a window starts at the first use after the last one
- *     ended, exactly like Anthropic's;
+ *   - allowance: work 1, stavro 2, personal 2 (MEASURED 2026-12-16 from casa.db, Dec 1-16: the median
+ *     weighted units per point of weekly rise gave 1 : 1.89 : 2.01; Devon confirmed ~2x; `--allow`);
+ *   - 5-hour cap: a full 5h window is 10% of work's week and 12.5% of stavro's (MEASURED: 21 and 5
+ *     windows, rise of the week over the rise of the window; `--cap5`), personal none; a window starts
+ *     at the first use after the last one ended, exactly like Anthropic's;
  *   - resets (UTC): work Wed 16:00, stavro Fri 08:00, personal Fri 10:00 (live, 2026-12-16);
  *   - sessions: Poisson arrivals, weekday 09-18 full rate, evenings 0.6, nights (00-08) 0.05,
  *     weekends 0.5, plus bursts (a manager starting 3-6 workers at once); each runs an exponential
@@ -38,9 +39,9 @@ const STEP = 5 * 60_000;
 const T0 = Date.UTC(2026, 11, 7);
 
 export const ACCOUNTS = [
-  { name: 'work', allowance: 1, cap5: 0.053, resetAt: T0 + 2 * D + 16 * H },
-  { name: 'stavro', allowance: 3, cap5: 0.125, resetAt: T0 + 4 * D + 8 * H },
-  { name: 'personal', allowance: 3, cap5: null, resetAt: T0 + 4 * D + 10 * H },
+  { name: 'work', allowance: 1, cap5: 0.10, resetAt: T0 + 2 * D + 16 * H },
+  { name: 'stavro', allowance: 2, cap5: 0.125, resetAt: T0 + 4 * D + 8 * H },
+  { name: 'personal', allowance: 2, cap5: null, resetAt: T0 + 4 * D + 10 * H },
 ];
 
 /** Mulberry32: small, fast, deterministic. */
@@ -107,7 +108,7 @@ export function simulate(pick, { seed = 1, weeks = 5, load = 0.9, accounts = ACC
   for (let t = T0; t < T0 + WEEK; t += STEP) rateSum += rateAt(t);
   const perArrival = (1 - BURST_P + BURST_P * MEAN_BURST) * (MEAN_MIN / 60) * MEAN_BURN;
   const scale = (load * total) / (rateSum * perArrival);
-  const A = accounts.map((a) => ({ ...a, used: 0, w5: null, used5: 0, reset: a.resetAt, cycles: [], at24: null, hits5: 0, max5: 0, forced: 0 }));
+  const A = accounts.map((a) => ({ ...a, used: 0, w5: null, used5: 0, reset: a.resetAt, cycles: [], at24: null, hits5: 0, max5: 0, forced: 0, hits5x: 0 }));
   const by = new Map(A.map((a) => [a.name, a]));
   const sessions = [];
   let refused = 0; let unserved = 0; let picks = 0; let demand = 0; let blockedH = 0;
@@ -173,7 +174,11 @@ export function simulate(pick, { seed = 1, weeks = 5, load = 0.9, accounts = ACC
       demand += s.burn * STEP / H;
       let a = s.acct;
       if (!a || full(a, now)) {
-        if (a) { if (a.cap5 != null && a.used < a.allowance) a.hits5++; a.forced++; }
+        if (a) {
+          // A 5h-limit hit; "avoidable" when another account had room at that moment (else it is the overload's, like a refusal).
+          if (a.cap5 != null && a.used < a.allowance) { a.hits5++; if (A.some((o) => o !== a && !full(o, now))) a.hits5x++; }
+          a.forced++;
+        }
         s.acct = a = choose(now);
         if (!a || full(a, now)) { unserved += s.burn * STEP / H; blockedH += STEP / H; s.acct = null; continue; }
       }
@@ -194,7 +199,7 @@ export function simulate(pick, { seed = 1, weeks = 5, load = 0.9, accounts = ACC
   for (const a of A) {
     const n = a.cycles.length || 1;
     const avg = (f) => a.cycles.reduce((s, c) => s + f(c), 0) / n;
-    out[a.name] = { weeks: a.cycles.length, at24: avg((c) => c.at24), atReset: avg((c) => c.atReset), wasted: avg((c) => 1 - c.atReset), hits5: a.hits5, max5: a.max5, forced: a.forced };
+    out[a.name] = { weeks: a.cycles.length, at24: avg((c) => c.at24), atReset: avg((c) => c.atReset), wasted: avg((c) => 1 - c.atReset), hits5: a.hits5, hits5x: a.hits5x, max5: a.max5, forced: a.forced };
   }
   // Forecast score: each refusal EPISODE (a refused hour with none in the 24 h before) was warned if a
   // warning ran unbroken from at least 12 h before it; a warning hour is a FALSE ALARM when no refusal
@@ -221,10 +226,10 @@ export function compare(pickers, { seeds = 20, ...o } = {}) {
     const acc = {};
     for (const name of Object.keys(runs[0].accounts)) {
       const m = (k) => runs.reduce((s, r) => s + r.accounts[name][k], 0) / runs.length;
-      acc[name] = { at24: m('at24'), atReset: m('atReset'), wasted: m('wasted'), hits5: m('hits5'), max5: Math.max(...runs.map((r) => r.accounts[name].max5)), forced: m('forced') };
+      acc[name] = { at24: m('at24'), atReset: m('atReset'), wasted: m('wasted'), hits5: m('hits5'), hits5x: m('hits5x'), max5: Math.max(...runs.map((r) => r.accounts[name].max5)), forced: m('forced') };
     }
     const avg = (f) => runs.reduce((s, r) => s + f(r), 0) / runs.length;
-    res[label] = { demand: avg((r) => r.demand), accounts: acc, refused: avg((r) => r.refused), blockedH: avg((r) => r.blockedH), hits5: avg((r) => Object.values(r.accounts).reduce((s, a) => s + a.hits5, 0)), unserved: avg((r) => r.unserved) };
+    res[label] = { demand: avg((r) => r.demand), accounts: acc, refused: avg((r) => r.refused), blockedH: avg((r) => r.blockedH), hits5: avg((r) => Object.values(r.accounts).reduce((s, a) => s + a.hits5, 0)), hits5x: avg((r) => Object.values(r.accounts).reduce((s, a) => s + a.hits5x, 0)), unserved: avg((r) => r.unserved) };
     if (runs[0].forecast) {
       const sum = (k) => runs.reduce((s, r) => s + r.forecast[k], 0);
       const leads = runs.flatMap((r) => r.forecast.leads).sort((a, b) => a - b);
@@ -239,7 +244,7 @@ export function table(res) {
   const rows = ['| picker | account | used by target (reset-24h) | used by reset | wasted | 5h-limit hits | max 5h | forced moves |', '|---|---|---|---|---|---|---|---|'];
   for (const [label, r] of Object.entries(res)) {
     for (const [n, a] of Object.entries(r.accounts)) rows.push(`| ${label} | ${n} | ${pc(a.at24)} | ${pc(a.atReset)} | ${pc(a.wasted)} | ${a.hits5.toFixed(1)} | ${a.max5 > 0 ? pc(a.max5) : '-'} | ${a.forced.toFixed(1)} |`);
-    rows.push(`| ${label} | (all) | demand ${pc(r.demand)} of the allowance | blocks: ${r.refused.toFixed(1)} refused picks, ${r.blockedH.toFixed(1)} session-h waiting | | ${r.hits5.toFixed(1)} | | |`);
+    rows.push(`| ${label} | (all) | demand ${pc(r.demand)} of the allowance | unserved ${pc(r.unserved)} | blocks: ${r.refused.toFixed(1)} refused picks, ${r.blockedH.toFixed(1)} session-h waiting | ${r.hits5.toFixed(1)} | | |`);
   }
   return rows.join('\n');
 }
@@ -254,6 +259,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   if (arg('spread')) env.CASA_ACCOUNT_SPREAD_5H = arg('spread');
   if (arg('spread-h')) env.CASA_ACCOUNT_SPREAD_H = arg('spread-h');
   if (arg('forecast-rate')) env.CASA_ACCOUNT_FORECAST_RATE_H = arg('forecast-rate');
+  if (arg('allow')) env.CASA_ACCOUNT_ALLOWANCE = arg('allow');
   const policy = policyFromEnv(env, (m) => console.error(m));
   const o = { seeds: Number(arg('seeds', 40)), weeks: Number(arg('weeks', 5)), load: Number(arg('load', 0.9)), stints: Number(arg('stints', 0)), forecast: process.argv.includes('--forecast') ? policy : null };
   const res = compare({ old: pickWith(legacyDecide), new: pickWith(decide, policy) }, o);
