@@ -42,9 +42,9 @@ test('soon reset with unused allowance is named, not averaged away', () => {
 
 test('stale, missing or reset-passed data is a visible no data, never a guess', () => {
   assert.equal(paceSummary([], null, NOW).verdict, 'nodata');
-  const s = paceSummary([acct('work', 0.5, 84), acct('stavro', 0.5, 84, { stale: true })], null, NOW, al);
+  const s = paceSummary([acct('work', 0.5, 84), acct('stavro', 0.5, 84, { stale: true, as_of: NOW - 20 * H })], null, NOW, al);
   assert.equal(s.verdict, 'nodata');
-  assert.match(s.line, /^No data: Stavro \(reading is old\)/);
+  assert.match(s.line, /^No data: Stavro \(reading is 20h old\)/);
   assert.equal(paceSummary([acct('work', 0.5, -1)], null, NOW).verdict, 'nodata');
   assert.equal(paceSummary([{ name: 'work', as_of: null, stale: true, limits: null }], null, NOW).verdict, 'nodata');
   assert.equal(paceSummary([acct('work', null, 84)], null, NOW).verdict, 'nodata');
@@ -64,9 +64,30 @@ test('card and chip render; no data is shown as a fault', () => {
   const html = paceCardHtml({ pace: ok }, NOW);
   assert.match(html, /Ramp up/); assert.match(html, /class="pcrow cool"/); assert.match(html, /--m:58%/);
   assert.match(paceChipHtml({ pace: ok }), /pts vs pace/);
-  const bad = paceSummary([acct('work', 0.5, 84, { stale: true })], null, NOW, al);
+  const bad = paceSummary([acct('work', 0.5, 84, { stale: true, as_of: NOW - 20 * H })], null, NOW, al);
   assert.match(paceCardHtml({ pace: bad }, NOW), /No data/);
-  assert.match(paceCardHtml({ pace: bad }, NOW), /no data: reading is old/);
+  assert.match(paceCardHtml({ pace: bad }, NOW), /no data: reading is 20h old/);
   assert.equal(paceCardHtml({}, NOW), '');
   assert.ok(WEEK_MS > 0);
+});
+
+test('a full weekly reading stays valid until its own reset, however old', () => {
+  const p = acct('personal', 1, 30, { stale: true, as_of: NOW - 40 * H });
+  const a = paceAccount(p, NOW);
+  assert.ok(a.ok && a.full && a.used === 1 && a.age_ms === null);
+  const s = paceSummary([acct('work', 0.55, 84), p], null, NOW, al);
+  assert.notEqual(s.verdict, 'nodata');
+  const html = paceCardHtml({ pace: s }, NOW);
+  assert.match(html, /100% used · resets in 30h/); assert.match(html, /--p:100%/);
+  // after its reset the old reading is no longer valid
+  assert.equal(paceAccount(acct('personal', 1, -1, { stale: true, as_of: NOW - 40 * H }), NOW).ok, false);
+});
+
+test('an old reading from the current window is used under 12h, labelled; older is no data', () => {
+  const a = paceAccount(acct('work', 0.55, 84, { stale: true, as_of: NOW - 5 * H }), NOW);
+  assert.ok(a.ok); assert.equal(a.age_ms, 5 * H);
+  assert.match(paceCardHtml({ pace: paceSummary([acct('work', 0.55, 84, { stale: true, as_of: NOW - 5 * H })], null, NOW, al) }, NOW), /\(as of 5h ago\)/);
+  assert.equal(paceAccount(acct('work', 0.55, 84, { stale: true, as_of: NOW - 13 * H }), NOW).ok, false);
+  // a fresh reading shows no age
+  assert.equal(paceAccount(acct('work', 0.55, 84), NOW).age_ms, null);
 });

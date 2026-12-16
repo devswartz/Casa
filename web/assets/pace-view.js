@@ -2,12 +2,13 @@
 const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const cap = (s) => s.charAt(0).toUpperCase() + s.slice(1);
 const when = (t) => new Date(t).toLocaleString('en-US', { weekday: 'short', hour: '2-digit', minute: '2-digit', hour12: false }).replace(',', '');
+const ago = (ms) => { const h = ms / 3_600_000; return h < 1 ? `${Math.max(1, Math.round(ms / 60_000))}m` : `${Math.round(h)}h`; };
 const left = (t, now) => { const h = Math.max(0, (t - now) / 3_600_000); return h < 36 ? `${Math.round(h)}h` : `${Math.round(h / 24)}d`; };
 
 function rowHtml(a, now) {
   if (!a.ok) return `<div class="pcrow nod"><span>${esc(cap(a.name))}</span><u></u><b>no data: ${esc(a.why)}</b></div>`;
   return `<div class="pcrow ${a.word === 'ahead' ? 'hot' : a.word === 'behind' ? 'cool' : ''}" title="${esc(cap(a.name))}: used ${Math.round(a.used * 100)}%, should be ~${Math.round(a.expected * 100)}% by now; aims to run dry ${esc(when(a.dry_by))}, resets ${esc(when(a.resets))}">
-    <span>${esc(cap(a.name))}</span><u style="--p:${Math.round(a.used * 100)}%;--m:${Math.round(a.expected * 100)}%"><i></i></u><b>${Math.round(a.used * 100)}% · resets ${esc(left(a.resets, now))}</b></div>`;
+    <span>${esc(cap(a.name))}</span><u style="--p:${Math.round(a.used * 100)}%;--m:${Math.round(a.expected * 100)}%"><i></i></u><b>${a.full ? `100% used · resets in ${esc(left(a.resets, now))}` : `${Math.round(a.used * 100)}% · resets ${esc(left(a.resets, now))}${a.age_ms != null ? ` (as of ${ago(a.age_ms)} ago)` : ''}`}</b></div>`;
 }
 
 export function paceCardHtml(ov, now = Date.now()) {
