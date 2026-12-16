@@ -306,3 +306,46 @@ does not read Alexa items in this mode; the two-way mirror above does.
 - Import confidence review (per-field flags), multi-page / multi-photo import.
 - Nutrition, ratings, "cooked on" history, the larder learning layer.
 - Drag-and-drop in the plan grid; copying last week.
+
+## Crouton import
+
+Kitchen → Recipes → **From Crouton** takes a Crouton export (the `.zip`, or
+one or more `.crumb` files) and imports its recipes. Code: `src/kitchen-crouton.ts`
+(pure parser, zip reader, staging), routes in `src/kitchen-routes.ts`, tests
+`test/kitchen-crouton.test.mjs` (synthetic fixtures only; never commit real
+recipes or photos).
+
+Flow (same `home` surface gate as the rest of the Kitchen, audited):
+
+1. `POST /api/v1/kitchen/import/crouton[?session=<id>&name=<file>]`, body = the raw
+   file (`application/octet-stream`; a zip is detected by its first bytes). The
+   body is **streamed to disk**, then each `.crumb` entry is inflated to a
+   staging file (`<dataDir>/kitchen/import/<session>/cN.crumb`) one at a time,
+   CRC-checked, capped (300 MB upload, 40 MB per entry, 1 GB total, 5000 files;
+   zip64 refused). Names inside the zip are never used as paths. Returns the
+   **preview**: `{session, files, summary:{recipes,new,existing,duplicate,failed,with_photo}, items:[{title,status,reason,warnings}]}`.
+   Nothing is saved yet. Passing `session` adds more files to the same preview.
+2. `POST …/import/crouton/<session>/commit` creates the new recipes
+   (`created_by` = the caller) and their photo. Returns `{imported, existing, duplicate, failed:[{title,reason}], warnings, ids}`.
+   A clean commit deletes the staging; staging older than 6 h is swept.
+   `GET`/`DELETE …/crouton/<session>` re-read / cancel.
+
+Mapping (a `.crumb` is JSON, one recipe): `name`→title, `serves`→servings,
+`duration`→prep, `cookingDuration`→cook (total = sum), `webLink`→source URL
+(`source_type` url, else manual), ingredients by `order` with
+`quantityType` mapped to canonical units (`ITEM` = count, no unit;
+`secondaryAmount` = range upper end; `SECTION` rows become the group heading),
+steps by `order` (`isSection` rows become step group headings), `notes` and
+`neutritionalInfo` (appended as "Nutrition (from Crouton)") →notes, first of
+`images` (else `sourceImage`; base64, **embedded**) → photo via the usual
+`storePhoto`. Tags are kept if present. Crouton folders are only ids with no
+names, so they are not imported. Unknown units stay in the raw line with a note.
+
+**De-duplication** is by title (case/space-insensitive) + source URL (ignoring
+`www.`, scheme, trailing slash, fragment), against recipes already in the Kitchen
+and within the upload; a repeat is reported ("already in Kitchen" / "repeated in
+the file") and skipped, so re-importing is idempotent. Failing visibly: a recipe
+with neither ingredients nor steps, or a file that is not valid JSON, is listed
+with its reason and not imported; a recipe with ingredients but no steps imports
+with a note. Known limit: two *different* recipes with the same title and no
+source collapse to one (the second is listed as repeated).

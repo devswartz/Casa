@@ -253,3 +253,7 @@
 #view-kitchen .kmirror .grow{flex:1;min-width:0}
 #view-kitchen .kmirror small{display:block;color:var(--mute);font-size:12.5px}
 #view-kitchen .kmirror small.kwarn{color:var(--warn)}
+#view-kitchen .kcrouton{margin-top:10px;padding:12px 14px;border-radius:16px;background:rgba(127,127,127,.1);font-size:14px;line-height:1.4}
+#view-kitchen .kcrouton p{margin:0 0 6px}
+#view-kitchen .kcrouton ul{margin:6px 0;padding-left:18px;max-height:220px;overflow:auto}
+#view-kitchen .kcrouton details{margin:4px 0 8px}

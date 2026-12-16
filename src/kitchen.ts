@@ -651,6 +651,11 @@ export class Kitchen {
       .map(({ ing: _ing, ...r }) => r);
   }
 
+  /** Title and source of every recipe (for Crouton's de-duplication). */
+  recipeSources(): Array<{ title: string; source_url: string | null }> {
+    return this.db.prepare('SELECT title, source_url FROM kitchen_recipes').all() as any[];
+  }
+
   tags(): string[] {
     const all = new Set<string>();
     for (const r of this.db.prepare('SELECT tags FROM kitchen_recipes').all() as any[]) for (const t of JSON.parse(r.tags)) all.add(t);

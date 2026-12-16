@@ -18,9 +18,9 @@
  * says why a page or photo could not be read); nothing is ever an empty list
  * standing in for an error.
  */
-import { esc } from './parts.js?v=97';
-import { svg } from './icons.js?v=97';
-import { createReceipts } from './receipts-view.js?v=97';
+import { esc } from './parts.js?v=98';
+import { svg } from './icons.js?v=98';
+import { createReceipts } from './receipts-view.js?v=98';
 
 /** 1.5 → "1 ½", 0.333 → "⅓" (the server's formatQty, with glyphs). */
 export function fmtQty(n) {
@@ -140,7 +140,7 @@ export function createKitchen({ host, api, go, confirm: ask = (m) => globalThis.
     on: false, route: 'kitchen', tab: '', note: null,
     recipes: null, tags: [], q: '', tag: '', fav: false, listErr: null,
     recipe: null, recipeErr: null, want: null,
-    draft: null, draftVia: null, draftWarn: [], importing: false, importErr: null, saving: false,
+    draft: null, draftVia: null, draftWarn: [], importing: false, importErr: null, crouton: null, croutonResult: null, saving: false,
     shop: null, shopErr: null, editItem: null,
     store: '', manage: false, detail: null, detailErr: null, hist: null,
     week: mondayOf(todayIso()), plan: null, planErr: null, adding: null,
@@ -175,6 +175,25 @@ export function createKitchen({ host, api, go, confirm: ask = (m) => globalThis.
       ${S.note ? `<p class="knote${S.note.bad ? ' bad' : ''}" role="${S.note.bad ? 'alert' : 'status'}">${esc(S.note.text)}</p>` : ''}`;
   }
 
+  /** The Crouton preview ("N recipes, M new, K already in Kitchen") and, after Import, what happened. */
+  function croutonHtml() {
+    if (S.croutonResult) {
+      const r = S.croutonResult;
+      return `<div class="kcrouton" role="status"><p><b>Imported ${r.imported}</b> new recipe${r.imported === 1 ? '' : 's'}${r.existing ? `; ${r.existing} already in Kitchen` : ''}${r.duplicate ? `; ${r.duplicate} repeated in the file` : ''}.</p>
+        ${r.failed.length ? `<p class="kerr" role="alert">${r.failed.length} could not be imported:</p><ul>${r.failed.map((f) => `<li>${esc(f.title)}: ${esc(f.reason)}</li>`).join('')}</ul>` : ''}
+        ${r.warnings.length ? `<details><summary>${r.warnings.length} note${r.warnings.length === 1 ? '' : 's'}</summary><ul>${r.warnings.map((w) => `<li>${esc(w)}</li>`).join('')}</ul></details>` : ''}
+        <button type="button" class="kbtn ghost" data-crouton-close>Done</button></div>`;
+    }
+    const c = S.crouton;
+    if (!c) return '';
+    const m = c.summary;
+    const odd = c.items.filter((i) => i.status !== 'new' || i.warnings.length);
+    return `<div class="kcrouton"><p><b>${m.recipes} recipe${m.recipes === 1 ? '' : 's'}</b>: ${m.new} new, ${m.existing} already in Kitchen${m.duplicate ? `, ${m.duplicate} repeated in the file (skipped)` : ''}${m.failed ? `, ${m.failed} cannot be imported` : ''}. ${m.with_photo} new with a photo.</p>
+      ${odd.length ? `<details${m.failed ? ' open' : ''}><summary>Details</summary><ul>${odd.map((i) => `<li>${esc(i.title)}: ${esc(i.status === 'failed' ? i.reason : i.status === 'existing' ? 'already in Kitchen' : i.status === 'duplicate' ? 'repeated in the file' : i.warnings.join(' '))}</li>`).join('')}</ul></details>` : ''}
+      <div class="krow small"><button type="button" class="kbtn pri" data-crouton-go${m.new && !S.importing ? '' : ' disabled'}>${S.importing ? 'Importing…' : m.new ? `Import ${m.new} new` : 'Nothing new to import'}</button>
+        <button type="button" class="kbtn ghost" data-crouton-close>Cancel</button></div></div>`;
+  }
+
   function recipesHtml() {
     const chips = [`<button type="button" class="kchip${!S.fav && !S.tag ? ' on' : ''}" data-filter="">All</button>`,
       `<button type="button" class="kchip${S.fav ? ' on' : ''}" data-filter="fav">★ Favourites</button>`,
@@ -183,7 +202,9 @@ export function createKitchen({ host, api, go, confirm: ask = (m) => globalThis.
         <form data-import-url class="krow"><input type="url" name="url" inputmode="url" placeholder="Paste a recipe link" aria-label="Recipe link" required>
           <button type="submit" class="kbtn pri"${S.importing ? ' disabled' : ''}>${S.importing ? 'Reading…' : 'Import'}</button></form>
         <div class="krow small"><label class="kbtn ghost">${svg('photo_library')}<span>From a photo</span><input type="file" accept="image/*" data-import-photo hidden></label>
+          <label class="kbtn ghost">${svg('folder')}<span>From Crouton</span><input type="file" accept=".zip,.crumb,application/zip" multiple data-import-crouton hidden></label>
           <button type="button" class="kbtn ghost" data-go="kitchen/edit/new">${svg('add')}<span>Type one in</span></button></div>
+        ${croutonHtml()}
         ${S.importErr ? `<p class="kerr" role="alert">${esc(S.importErr)}</p>` : ''}
       </div>`;
     let list;
@@ -524,6 +545,19 @@ export function createKitchen({ host, api, go, confirm: ask = (m) => globalThis.
     const g = t.closest('[data-go]');
     if (g) { S.note = null; if (g.dataset.go === 'kitchen/edit/new') { S.draft = { title: '', ingredients: [], steps: [], tags: [] }; S.draftVia = null; S.draftWarn = []; } go(g.dataset.go); return; }
     if (t.closest('[data-reload]')) { route(S.route); return; }
+    if (t.closest('[data-crouton-close]')) {
+      if (S.crouton) call(`/api/v1/kitchen/import/crouton/${S.crouton.session}`, { method: 'DELETE' }).catch(() => {});
+      S.crouton = null; S.croutonResult = null; paint(); return;
+    }
+    if (t.closest('[data-crouton-go]') && S.crouton && !S.importing) {
+      S.importing = true; S.importErr = null; paint();
+      try {
+        S.croutonResult = await call(`/api/v1/kitchen/import/crouton/${S.crouton.session}/commit`, json('POST', {}));
+        S.crouton = null; S.recipes = null; route(S.route);
+      } catch (e) { S.importErr = e.message; }
+      S.importing = false; paint();
+      return;
+    }
     if (S.route.startsWith('kitchen/receipts') && await RX.onClick(ev)) return;
     const f = t.closest('[data-filter]');
     if (f) {
@@ -721,6 +755,22 @@ export function createKitchen({ host, api, go, confirm: ask = (m) => globalThis.
     if (t.matches('[data-store-pick]')) {
       const v = t.value;
       try { S.shop = await call(`/api/v1/kitchen/shopping/${t.dataset.storePick}`, json('PATCH', { store_id: v === 'auto' ? 'auto' : Number(v) })); paint(); } catch (e) { say(e.message, true); }
+      return;
+    }
+    if (t.matches('[data-import-crouton]') && t.files?.length) {
+      const files = [...t.files];
+      t.value = '';
+      S.importing = true; S.importErr = null; S.croutonResult = null; S.crouton = null; paint();
+      try {
+        let d = null;
+        for (const file of files) {
+          const q = new URLSearchParams({ name: file.name });
+          if (d) q.set('session', d.session);
+          d = await call(`/api/v1/kitchen/import/crouton?${q}`, { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: file });
+        }
+        S.crouton = d;
+      } catch (e) { S.importErr = e.message; }
+      S.importing = false; paint();
       return;
     }
     if (t.matches('[data-import-photo]') && t.files?.[0]) {

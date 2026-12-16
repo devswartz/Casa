@@ -1,14 +1,20 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
-import { readFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { createWriteStream } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { open, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
+import { Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import type { Principal } from './auth.js';
 import type { Audit } from './audit.js';
 import { CATEGORIES, Kitchen, KitchenError, isIsoDate, mondayOf, parseIngredientLine, formatQty } from './kitchen.js';
 import { fetchImage, importFromPhoto, importFromUrl, storePhoto, type FetchLike, type RecipeLlm } from './kitchen-import.js';
+import { CrumbError, dedupeKey, ensureDir, extractCrumbs, reviewStage, stageFiles, stageId, sweepStages } from './kitchen-crouton.js';
 import type { KitchenCatalog } from './kitchen-catalog.js';
 import { registerCatalogRoutes, type CatalogRouteDeps } from './kitchen-catalog-routes.js';
 
 const UPLOAD_MAX = 12 * 1024 * 1024;
+const CROUTON_UPLOAD_MAX = 300 * 1024 * 1024;
 const IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'image/heic', 'image/heif', 'image/gif', 'application/octet-stream'];
 
 /**
@@ -155,6 +161,117 @@ export function registerKitchenRoutes(app: FastifyInstance, deps: {
     const out = await importFromUrl(req.body?.url, { llm: deps.llm(), fetch: deps.fetch });
     log(p, 'POST /api/v1/kitchen/import/url', String(req.body?.url ?? '').slice(0, 300), { via: out.via });
     return out;
+  }));
+
+  /* ----------------------------------------- Crouton import (docs/kitchen.md) */
+
+  const stageRoot = join(dirname(kitchen.photosDir), 'import');
+  const committing = new Set<string>();
+  const existingKeys = () => new Set(kitchen.recipeSources().map((r) => dedupeKey(r.title, r.source_url)));
+  const summarise = (items: Awaited<ReturnType<typeof reviewStage>>) => {
+    const n = (s: string) => items.filter((i) => i.status === s).length;
+    return {
+      recipes: items.length - n('failed'), new: n('new'), existing: n('existing'), duplicate: n('duplicate'), failed: n('failed'),
+      with_photo: items.filter((i) => i.status === 'new' && i.has_photo).length,
+    };
+  };
+  const previewOf = async (session: string) => {
+    const items = await reviewStage(join(stageRoot, session), existingKeys());
+    return {
+      session, files: items.length, summary: summarise(items),
+      items: items.slice(0, 500).map(({ title, status, reason, warnings }) => ({ title, status, reason, warnings })),
+    };
+  };
+
+  app.register(async (sub) => {
+    // The body is streamed to disk, never buffered (a Crouton export is ~70 MB).
+    sub.addContentTypeParser(['application/zip', 'application/x-zip-compressed', 'application/octet-stream'], (_req, payload, done) => done(null, payload));
+
+    sub.post('/api/v1/kitchen/import/crouton', { bodyLimit: CROUTON_UPLOAD_MAX }, guard(async (req, reply, p) => {
+      const session = req.query?.session === undefined ? randomBytes(12).toString('hex') : stageId(req.query.session);
+      if (!session) return reply.code(400).send({ error: 'Unknown import session.' });
+      const dir = join(stageRoot, session);
+      await ensureDir(dir);
+      void sweepStages(stageRoot);
+      const tmp = join(dir, `upload-${randomBytes(4).toString('hex')}.tmp`);
+      let size = 0;
+      try {
+        await pipeline(req.raw, new Transform({
+          transform(chunk, _e, cb) { size += chunk.length; size > CROUTON_UPLOAD_MAX ? cb(new CrumbError('The upload is larger than 300 MB.')) : cb(null, chunk); },
+        }), createWriteStream(tmp));
+        if (!size) throw new CrumbError('Send the Crouton export (.zip) or a .crumb file as the request body.');
+        const fh = await open(tmp, 'r');
+        const head = Buffer.alloc(4);
+        await fh.read(head, 0, 4, 0);
+        await fh.close();
+        const have = (await stageFiles(dir)).length;
+        if (head.toString('latin1') === 'PK\u0003\u0004' || head.toString('latin1') === 'PK\u0005\u0006') {
+          const r = await extractCrumbs(tmp, dir, have);
+          if (!r.files) throw new CrumbError('That zip has no .crumb recipes in it.');
+        } else {
+          const file = join(dir, `c${have + 1}.crumb`);
+          await rename(tmp, file);
+          await writeFile(`${file}.name`, String(req.query?.name ?? 'recipe.crumb').slice(0, 200));
+        }
+      } catch (e) {
+        await rm(tmp, { force: true });
+        if (!(await stageFiles(dir)).length) await rm(dir, { recursive: true, force: true });
+        if (e instanceof CrumbError) return reply.code(400).send({ error: e.message });
+        throw e;
+      }
+      await rm(tmp, { force: true });
+      const out = await previewOf(session);
+      log(p, 'POST /api/v1/kitchen/import/crouton', session, { bytes: size, ...out.summary });
+      return out;
+    }));
+  });
+
+  app.get('/api/v1/kitchen/import/crouton/:session', guard(async (req, reply) => {
+    const s = stageId(req.params.session);
+    if (!s || !(await stageFiles(join(stageRoot, s)).catch(() => [])).length) return notFound(reply);
+    return previewOf(s);
+  }));
+
+  app.delete('/api/v1/kitchen/import/crouton/:session', guard(async (req, reply) => {
+    const s = stageId(req.params.session);
+    if (!s) return notFound(reply);
+    await rm(join(stageRoot, s), { recursive: true, force: true });
+    return { ok: true };
+  }));
+
+  /** Import what is new. Safe to repeat: the same title + source is never added twice. */
+  app.post('/api/v1/kitchen/import/crouton/:session/commit', guard(async (req, reply, p) => {
+    const s = stageId(req.params.session);
+    const dir = s ? join(stageRoot, s) : '';
+    if (!s || !(await stageFiles(dir).catch(() => [])).length) return notFound(reply);
+    if (committing.has(s)) return reply.code(409).send({ error: 'That import is already running.' });
+    committing.add(s);
+    try {
+      const items = await reviewStage(dir, existingKeys(), true);
+      const imported: Array<{ id: number; title: string }> = [];
+      const failed: Array<{ title: string; reason: string }> = items.filter((i) => i.status === 'failed').map((i) => ({ title: i.title, reason: i.reason ?? 'unreadable' }));
+      const warnings: string[] = [];
+      for (const it of items) {
+        if (it.status !== 'new' || !it.parsed) continue;
+        let id: number;
+        try { id = kitchen.createRecipe(it.parsed.recipe, p.user); } catch (e) {
+          failed.push({ title: it.title, reason: e instanceof KitchenError ? e.message : String((e as Error)?.message ?? e).slice(0, 200) });
+          continue;
+        }
+        imported.push({ id, title: it.title });
+        for (const w of it.warnings) warnings.push(`${it.title}: ${w}`);
+        if (it.parsed.photo_b64) {
+          try { kitchen.setPhoto(id, await storePhoto(kitchen.photosDir, id, Buffer.from(it.parsed.photo_b64, 'base64')), p.user); } catch (e) {
+            warnings.push(`${it.title}: saved without the picture (${e instanceof KitchenError ? e.message : String((e as Error)?.message ?? e).slice(0, 100)})`);
+          }
+        }
+      }
+      // Kept for a retry only when something failed to save; a clean run clears it.
+      if (!failed.length) await rm(dir, { recursive: true, force: true });
+      const out = { imported: imported.length, existing: items.filter((i) => i.status === 'existing').length, duplicate: items.filter((i) => i.status === 'duplicate').length, failed, warnings, ids: imported.map((i) => i.id) };
+      log(p, 'POST /api/v1/kitchen/import/crouton/:session/commit', s, { imported: out.imported, existing: out.existing, duplicate: out.duplicate, failed: failed.length });
+      return out;
+    } finally { committing.delete(s); }
   }));
 
   /* --------------------------------------------------------- shopping */

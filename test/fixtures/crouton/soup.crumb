@@ -1,0 +1,12 @@
+{"name":"  Tomato Soup ","uuid":"AAAA","serves":4,"duration":10,"cookingDuration":30,"webLink":"https://www.example.com/tomato-soup/","sourceName":"example.com","isPublicRecipe":false,"defaultScale":1,"folderIDs":["F1"],"tags":[],"neutritionalInfo":"Calories: 200 calories,\nProtein: 4 g,","notes":"Better the next day.","images":[],
+"ingredients":[
+{"uuid":"1","order":2,"ingredient":{"uuid":"i2","name":"salt, to taste"}},
+{"uuid":"0","order":0,"ingredient":{"uuid":"i0","name":"Soup"},"quantity":{"quantityType":"SECTION"}},
+{"uuid":"3","order":1,"ingredient":{"uuid":"i1","name":"ripe tomatoes, chopped"},"quantity":{"quantityType":"POUND","amount":2}},
+{"uuid":"4","order":3,"ingredient":{"uuid":"i3","name":"olive oil"},"quantity":{"quantityType":"TABLESPOON","amount":1.5,"secondaryAmount":2}},
+{"uuid":"5","order":4,"ingredient":{"uuid":"i4","name":"eggs"},"quantity":{"quantityType":"ITEM","amount":2}},
+{"uuid":"6","order":5,"ingredient":{"uuid":"i5","name":"mystery"},"quantity":{"quantityType":"WIDGETS","amount":3}}],
+"steps":[
+{"uuid":"s2","order":2,"isSection":false,"step":"Blend until smooth."},
+{"uuid":"s0","order":0,"isSection":true,"step":"On the stove"},
+{"uuid":"s1","order":1,"isSection":false,"step":"Simmer everything for 30 minutes."}]}
