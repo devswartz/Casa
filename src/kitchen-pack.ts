@@ -154,9 +154,9 @@ export function parsePrice(v: unknown): number | null {
 
 /**
  * The store to put an item in, from the best fresh unit price per store.
- * Hysteresis: an item already at a store stays unless another is at least
- * `minPct` % AND `minMicroDelta` cheaper per unit, so lists do not churn
- * every time a price arrives. Null when nothing is priced.
+ * Hysteresis: an item already at a priced store stays unless another is
+ * more than `minPct` % cheaper per unit, so lists do not churn every time a
+ * price arrives. With nothing priced the current store (or null) stands.
  */
 export function pickStore(current: number | null, offers: Array<{ store_id: number; unit_price_micro: number }>, minPct = 5): number | null {
   if (!offers.length) return current;
