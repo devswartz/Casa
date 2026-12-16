@@ -622,9 +622,9 @@ test('routes: the Alexa mirror switch and sync', async () => {
 
 test('web: match choices put Claude first with its confidence, then candidates, then keep as typed', async () => {
   const { matchChoices, needsMatch, money } = await import('../web/assets/kitchen-view.js');
-  const row = { checked: false, match_state: 'suggested', match_info: { candidates: [{ item_id: 3, name: 'green onions', score: 0.4 }, { item_id: 4, name: 'onions', score: 0.5 }], llm: { item_id: 3, new_name: null, confidence: 0.93, reason: 'synonym' } } };
+  const row = { name: 'scallions', checked: false, match_state: 'suggested', match_info: { candidates: [{ item_id: 3, name: 'green onions', score: 0.4 }, { item_id: 4, name: 'onions', score: 0.5 }], llm: { item_id: 3, new_name: null, confidence: 0.93, reason: 'synonym' } } };
   const m = matchChoices(row);
-  assert.deepEqual(m.choices.map((c) => [c.kind, c.label, c.conf ?? null]), [['item', 'green onions', 0.93], ['item', 'onions', null], ['free', 'Keep as typed', null]]);
+  assert.deepEqual(m.choices.map((c) => [c.kind, c.label, c.conf ?? null]), [['item', 'green onions', 0.93], ['item', 'onions', null], ['new', 'New item: scallions', null], ['free', 'Keep as typed', null]]);
   assert.equal(m.reason, 'synonym');
   const n = matchChoices({ match_info: { candidates: [], llm: { item_id: null, new_name: 'toilet paper', category: 'Household', confidence: 0.55 } } });
   assert.deepEqual(n.choices.map((c) => c.kind), ['new', 'free']);

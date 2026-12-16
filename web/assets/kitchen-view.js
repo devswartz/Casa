@@ -128,6 +128,7 @@ export function matchChoices(i) {
   }
   if (llm?.new_name) out.push({ kind: 'new', name: llm.new_name, category: llm.category ?? null, label: `New item: ${llm.new_name}`, conf: llm.confidence, best: true });
   for (const c of cands.slice(0, 3)) if (!out.some((o) => o.item_id === c.item_id)) out.push({ kind: 'item', item_id: c.item_id, label: c.name, conf: null, best: false });
+  if (!llm?.new_name && i.name) out.push({ kind: 'new', name: i.name, category: null, label: `New item: ${i.name}`, conf: null, best: false });
   out.push({ kind: 'free', label: 'Keep as typed' });
   return { choices: out, reason: llm?.reason || '', error: info.llm_error || '' };
 }
