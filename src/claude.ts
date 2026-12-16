@@ -927,12 +927,29 @@ export function checkPause(v: unknown): RunnerPause | null {
   };
 }
 
-/** One project's team limits on a runner: from its config.jsonc, set live, and what start_worker uses. */
-export interface ProjectLimits { name: string; config: Record<string, number>; live: Record<string, number>; effective: Record<string, number> }
+/**
+ * Devon's TEMPORARY approval for more workers in one project (the manager's
+ * request_more_workers, answered on his phone): the cap is `ceiling` (10 or
+ * 12) until `until` (ms), then it reverts by itself. The runner reports it
+ * only while it holds.
+ */
+export interface WorkerApproval { ceiling: number; until: number; at: number | null }
 
-/** The four team limits a project may override, with the runner's own ranges (runner/src/projects.mjs LIMIT_RANGE). */
+/**
+ * One project's team limits on a runner: from its config.jsonc, set live, and
+ * what start_worker uses. Worker cap tiers (runner/src/projects.mjs
+ * workerCaps): maxWorkers is the soft cap (normal team size), selfMax what
+ * the manager may use unasked, `approved` Devon's temporary higher ceiling.
+ */
+export interface ProjectLimits { name: string; config: Record<string, number>; live: Record<string, number>; effective: Record<string, number>; approved?: WorkerApproval | null }
+
+/** The ceilings Devon may approve (runner/src/projects.mjs APPROVAL_CEILINGS). */
+export const APPROVAL_CEILINGS = [10, 12] as const;
+
+/** The team limits a project may override, with the runner's own ranges (runner/src/projects.mjs LIMIT_RANGE). */
 export const LIMIT_RANGE: Record<string, { min: number; max: number; int: boolean }> = {
   maxWorkers: { min: 1, max: 50, int: true },
+  selfMax: { min: 1, max: 50, int: true },
   maxDepth: { min: 1, max: 6, int: true },
   budgetMinutes: { min: 1, max: 24 * 60, int: false },
   budgetUnits: { min: 10_000, max: 100_000_000, int: false },
@@ -945,11 +962,30 @@ export function limitsProblem(b: Record<string, unknown>): string | null {
   for (const k of keys) {
     const r = LIMIT_RANGE[k];
     const v = b[k];
+    // Devon's approval is set only by his answer to request_more_workers; a limits change may only drop it.
+    if (k === 'approved') { if (v !== null) return 'approved is set only by Devon approving a manager\'s request_more_workers; a limits change may only drop it (null)'; continue; }
     if (!r) return `unknown limit ${k} (known: ${Object.keys(LIMIT_RANGE).join(', ')})`;
     if (v === null) continue;
     if (typeof v !== 'number' || !Number.isFinite(v)) return `${k} must be a number (or null to drop the live value)`;
     if (r.int && !Number.isInteger(v)) return `${k} must be a whole number`;
     if (v < r.min || v > r.max) return `${k} must be between ${r.min} and ${r.max}`;
+  }
+  return null;
+}
+
+/** What a manager may use without Devon (runner TEAM_DEFAULTS.selfMax): an agent may not set a cap above it. */
+export const AGENT_CAP_MAX = 8;
+
+/**
+ * An AGENT's limits change (body from:"agent"): it may not raise maxWorkers
+ * or selfMax above AGENT_CAP_MAX. Above that only Devon raises the cap: his
+ * answer to request_more_workers, or his own change from the page. The
+ * reason, or null when fine.
+ */
+export function agentLimitsProblem(b: Record<string, unknown>): string | null {
+  for (const k of ['maxWorkers', 'selfMax']) {
+    const v = b[k];
+    if (typeof v === 'number' && v > AGENT_CAP_MAX) return `an agent may not set ${k} above ${AGENT_CAP_MAX}; for more workers the top manager calls request_more_workers, which asks Devon`;
   }
   return null;
 }
@@ -962,7 +998,15 @@ const numMap = (v: unknown): Record<string, number> => {
 /** A runner's project_limits list, bounded and typed; null when it is not one. */
 export function checkLimitsList(v: unknown): ProjectLimits[] | null {
   if (!Array.isArray(v) || v.length > 200) return null;
-  return v.filter((p: any) => p && typeof p.name === 'string').map((p: any) => ({ name: String(p.name).slice(0, 120), config: numMap(p.config), live: numMap(p.live), effective: numMap(p.effective) }));
+  return v.filter((p: any) => p && typeof p.name === 'string').map((p: any) => ({ name: String(p.name).slice(0, 120), config: numMap(p.config), live: numMap(p.live), effective: numMap(p.effective), approved: checkApproval(p.approved) }));
+}
+
+/** A runner's reported approval, typed; null when none or not one (an unknown ceiling is not shown as approved). */
+export function checkApproval(v: unknown): WorkerApproval | null {
+  if (!v || typeof v !== 'object') return null;
+  const a = v as Record<string, unknown>;
+  if (!(APPROVAL_CEILINGS as readonly number[]).includes(a.ceiling as number) || typeof a.until !== 'number' || !Number.isFinite(a.until)) return null;
+  return { ceiling: a.ceiling as number, until: a.until, at: typeof a.at === 'number' && Number.isFinite(a.at) ? a.at : null };
 }
 
 /** A runner's drain view, bounded and typed; null when none. */

@@ -16,7 +16,7 @@ import type { Push } from './push.js';
 import { HandoffError, type Source, type Target } from './handoff.js';
 import { otherAccount } from './account-view.js';
 import {
-  AGENT_NAME, DrainingError, EVENT_PAGE, emptyPrompt, limitsProblem, LiveSessionsError, MODES, PAUSE_DEFAULT_MIN, PAUSE_MAX_MIN, ManagerExistsError, OfflineError, ProjectAddError, ReadOnlyError, RunnerBusyError, UpdateUnavailableError, WakeUnavailableError, WorkerReadOnlyError, teamView, teamUsage,
+  AGENT_NAME, agentLimitsProblem, DrainingError, EVENT_PAGE, emptyPrompt, limitsProblem, LiveSessionsError, MODES, PAUSE_DEFAULT_MIN, PAUSE_MAX_MIN, ManagerExistsError, OfflineError, ProjectAddError, ReadOnlyError, RunnerBusyError, UpdateUnavailableError, WakeUnavailableError, WorkerReadOnlyError, teamView, teamUsage,
   type ClaudeHub, type FileIn, type ImageIn, type Mode, type SessionRow,
 } from './claude.js';
 import { hideAgentsPref, leadProblem, normaliseHideAgents, setHideAgentsPref, setProjectLead } from './claude-groups.js';
@@ -486,13 +486,14 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
 
   /**
    * A project's team limits on one machine, set LIVE (runner op
-   * project_limits, feature limits1): body `{maxWorkers?, maxDepth?,
-   * budgetMinutes?, budgetUnits?}`, each a number in range or null to drop
+   * project_limits, feature limits1): body `{maxWorkers?, selfMax?, maxDepth?,
+   * budgetMinutes?, budgetUnits?, approved?: null}`, each a number in range or null to drop
    * the live value (back to the runner's config). The runner keeps them in
    * its own live-limits file (never config.jsonc), applies them at the next
    * start_worker and after restarts. POST or PATCH. 200 {runner, project,
    * limits: {config, live, effective}, project_limits}; 400 bad_limits; 404
-   * unknown runner or project; 409 runner_offline, runner_needs_update; 422
+   * unknown runner or project; 403 needs_devon (an agent raising maxWorkers
+   * or selfMax above 8: only Devon does that); 409 runner_offline, runner_needs_update; 422
    * runner_error with the runner's reason.
    */
   const setLimits = async (req: any, reply: any) => {
@@ -504,6 +505,9 @@ export function registerClaudeRoutes(app: FastifyInstance, deps: {
     if (!limits || typeof limits !== 'object' || Array.isArray(req.body)) return reply.code(400).send({ error: 'bad_limits', detail: 'an object, e.g. {"maxWorkers": 8}' });
     const bad = limitsProblem(limits);
     if (bad) return reply.code(400).send({ error: 'bad_limits', detail: bad });
+    // Tiered cap: above selfMax (8) only Devon raises it, never an agent through this route.
+    const agentBad = agent ? agentLimitsProblem(limits) : null;
+    if (agentBad) return reply.code(403).send({ error: 'needs_devon', detail: agentBad });
     const { runner, project } = req.params as { runner: string; project: string };
     if (!hub!.entries.some((e) => e.id === runner)) return notFound(reply);
     const known = hub!.runnerList().find((r) => r.id === runner)?.projects.some((x) => x.name === project);

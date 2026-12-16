@@ -63,8 +63,15 @@ resumed", not counted against the crash cap). `{"on":false}` cancels. The strict
 never interrupts) is still there as "Drain (strict)". ct105's runner hosts the
 manager's own session (idle sessions close; it resumes on the next message).
 Offline/asleep runners update when they return. Live team limits per project:
-`PATCH /api/v1/claude/runners/<r>/projects/<p>/limits {"maxWorkers":8}` (null
-drops a value; kept in `project-limits.json`, never config.jsonc). A runner's
+`PATCH /api/v1/claude/runners/<r>/projects/<p>/limits {"selfMax":8}` (null
+drops a value; kept in `project-limits.json`, never config.jsonc). Worker cap
+is TIERED (2026-12-15): `maxWorkers` 6 is the soft cap (normal size, not
+enforced), `selfMax` 8 is what a manager uses unasked; above 8 the top manager
+calls `request_more_workers {want:10|12, why}`, which asks Devon on his phone
+(Approve 10 / Approve 12 / Deny) and, if approved, raises that project's cap
+for 4 h, then it reverts by itself. Only Devon's answer sets it; agents' PATCH
+above 8 is refused (403 needs_devon); `{"approved":null}` ends one early
+(runner README "Tiered worker cap"). A runner's
 dependencies live in `runner/.deps/<lockhash>-<id>/`; `runner/node_modules` is
 a junction/symlink to the current one (`node src/deps.mjs ensure|repair|check`;
 runner README "Dependencies").

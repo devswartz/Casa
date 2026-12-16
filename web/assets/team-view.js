@@ -12,9 +12,9 @@
  *     deploy" toggle and the team's total;
  *   - a worker's view is read-only: no composer, one Stop button.
  */
-import { svg } from './icons.js?v=87';
-import { esc } from './parts.js?v=87';
-import { ago } from './usage-view.js?v=87';
+import { svg } from './icons.js?v=88';
+import { esc } from './parts.js?v=88';
+import { ago } from './usage-view.js?v=88';
 
 /** Worker states, as words and a tone. `asking` reads from the manager's side. */
 export const STATE = {
@@ -109,7 +109,18 @@ export function acctChip(m) {
   return m?.account_reason && m.account ? `<span class="cacct">${esc(m.account)}</span>` : '';
 }
 
-const LIMIT_FIELDS = [['maxWorkers', 'Workers at once'], ['maxDepth', 'Levels of sub-managers'], ['budgetMinutes', 'Minutes per worker'], ['budgetUnits', 'Usage units per worker']];
+const LIMIT_FIELDS = [['maxWorkers', 'Workers normally'], ['selfMax', 'Workers without asking'], ['maxDepth', 'Levels of sub-managers'], ['budgetMinutes', 'Minutes per worker'], ['budgetUnits', 'Usage units per worker']];
+
+/**
+ * Devon's temporary approval for more workers (the manager's
+ * request_more_workers, src/claude.ts WorkerApproval) in a few words, '' when
+ * none or lapsed: "Up to 12 workers until 14:31 (Devon approved)".
+ */
+export function approvalWords(lim, now = Date.now()) {
+  const a = lim?.approved;
+  if (!a || !Number.isFinite(a.until) || a.until <= now) return '';
+  return `Up to ${a.ceiling} workers until ${resumeClock(a.until, now)} (Devon approved)`;
+}
 
 /**
  * A project's team limits on its machine (runner op project_limits, limits1):
@@ -117,10 +128,12 @@ const LIMIT_FIELDS = [['maxWorkers', 'Workers at once'], ['maxDepth', 'Levels of
  * placeholder). Applied to the next worker, kept across restarts. '' when the
  * runner does not report them (older, offline).
  */
-export function limitsHtml(d, lim, saved = null) {
+export function limitsHtml(d, lim, saved = null, now = Date.now()) {
   if (!lim) return '';
+  const approved = approvalWords(lim, now);
   return `<form data-form="tlimits" data-runner="${esc(d.runner)}" data-project="${esc(d.project)}">
-      <p class="cline">Team limits on this machine. Blank uses the runner's setting (shown faded). Applies to the next worker, no restart.</p>
+      <p class="cline">Team limits on this machine. Blank uses the runner's setting (shown faded). Applies to the next worker, no restart. A manager may go from "normally" up to "without asking" on its own; more needs your approval (temporary, 4 h).</p>
+      ${approved ? `<p class="cline warn"><b>${esc(approved)}</b></p>` : ''}
       <div class="ctiers">${LIMIT_FIELDS.map(([k, l]) => {
         const live = lim.live?.[k];
         const base = { ...(lim.effective || {}), ...(lim.config || {}) }[k];

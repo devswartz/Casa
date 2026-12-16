@@ -5,16 +5,23 @@
  * casa's build with an Update button (runner/src/update.mjs), and a fault only
  * when there is one. Pure functions from the overview to HTML.
  */
-import { esc } from './parts.js?v=87';
-import { paceWords } from './usage-view.js?v=87';
-import { accountLabel, ago, asleep, lastError, machineName, multiAccount, runnerState, wakeButtonHtml, wakeNote, wakeResultHtml, workerAccountHtml } from './claude-view.js?v=87';
+import { esc } from './parts.js?v=88';
+import { paceWords } from './usage-view.js?v=88';
+import { accountLabel, ago, asleep, lastError, machineName, multiAccount, runnerState, wakeButtonHtml, wakeNote, wakeResultHtml, workerAccountHtml } from './claude-view.js?v=88';
+import { resumeClock } from './team-view.js?v=88';
 
 const STATE = { on: 'Online', off: 'Offline', bad: 'Needs a look', asleep: 'Asleep' };
 const MAX_PROJECTS = 8;
-/** A project's live worker cap, shown on its chip ("Notivelo · 8 workers") when it differs from the runner's. */
-const capOf = (r, name) => {
+/**
+ * A project's chip note: Devon's temporary approval ("12 workers until 14:31"),
+ * else its live worker cap ("8 workers") when it differs from the runner's; null when neither.
+ */
+const capOf = (r, name, now = Date.now()) => {
   const l = (r.project_limits || []).find((x) => x.name === name);
-  return l && Number.isFinite(l.live?.maxWorkers) ? l.live.maxWorkers : null;
+  if (!l) return null;
+  const a = l.approved;
+  if (a && Number.isFinite(a.until) && a.until > now) return `${plural(a.ceiling, 'worker')} until ${resumeClock(a.until, now)}`;
+  return Number.isFinite(l.live?.maxWorkers) ? plural(l.live.maxWorkers, 'worker') : null;
 };
 const LIVE = new Set(['starting', 'running', 'waiting', 'idle']);
 const MID_TURN = new Set(['starting', 'running', 'waiting']);
@@ -291,7 +298,7 @@ export function machineCardHtml(r, ov, ext = {}, now = Date.now(), ui = {}) {
     <dl>
       <dt>${accts.length > 1 ? 'Accounts' : 'Account'}</dt><dd>${accts.map((a) => `${esc(accountLabel(a.name))}${a.token_state === 'missing' ? ' <s>no token on this PC</s>' : ''}`).join(' · ')}</dd>
       ${multiAccount(r) ? `<dt>New sessions</dt><dd>${workerAccountHtml(r)}<p>${esc(routingWords(r))}</p>${demandWords(r) ? `<p class="mdemand">${esc(demandWords(r))}</p>` : ''}</dd>` : ''}
-      ${projs.length ? `<dt>Projects</dt><dd class="mchips">${shown.map((n) => `<span>${esc(n)}${capOf(r, n) != null ? ` <s>· ${esc(plural(capOf(r, n), 'worker'))}</s>` : ''}</span>`).join('')}${projs.length > shown.length ? `<span class="more">+${projs.length - shown.length}</span>` : ''}</dd>` : ''}
+      ${projs.length ? `<dt>Projects</dt><dd class="mchips">${shown.map((n) => `<span>${esc(n)}${capOf(r, n, now) != null ? ` <s>· ${esc(capOf(r, n, now))}</s>` : ''}</span>`).join('')}${projs.length > shown.length ? `<span class="more">+${projs.length - shown.length}</span>` : ''}</dd>` : ''}
       ${loadHtml(r, now)}
       ${diskHtml(r, now)}
       ${runnerCodeHtml(r, ov, now, ui)}

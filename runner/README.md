@@ -682,9 +682,9 @@ bash /home/agent/casa-work-jobs/casa-api.sh POST /api/v1/claude/runners/workpc/d
 ## Live team limits per project (feature `limits1`)
 
 `POST` or `PATCH /api/v1/claude/runners/:runner/projects/:project/limits`
-with `{maxWorkers?, maxDepth?, budgetMinutes?, budgetUnits?}` (admin,
+with `{maxWorkers?, selfMax?, maxDepth?, budgetMinutes?, budgetUnits?}` (admin,
 audited; agents add `from`/`as`) sends op `project_limits {name, limits}`.
-Each value is a number in range (maxWorkers 1–50 and maxDepth 1–6, whole;
+Each value is a number in range (maxWorkers, selfMax 1–50 and maxDepth 1–6, whole;
 budgetMinutes 1–1440; budgetUnits 10 000–100 000 000), or `null` to drop
 that live value. Anything else is refused (casa 400 `bad_limits`, the runner
 says the same reason) and nothing changes.
@@ -709,6 +709,44 @@ says the same reason) and nothing changes.
 bash /home/agent/casa-work-jobs/casa-api.sh PATCH /api/v1/claude/runners/workpc/projects/Notivelo/limits \
   '{"maxWorkers":8,"from":"agent","as":"casa-manager"}'
 ```
+
+### Tiered worker cap (Devon, 2026-12-15)
+
+A team's worker cap has three tiers (`src/projects.mjs` `workerCaps`):
+
+| Tier | Limit | Default | Who |
+|---|---|---|---|
+| Soft cap: a team's normal size | `maxWorkers` | 6 | not enforced; `start_worker` adds a warning past it |
+| What a manager may use unasked | `selfMax` | 8 | the manager's own judgement |
+| Heavy use, temporary | `approved {ceiling: 10\|12, until}` | none | **only Devon**, by answering the manager's request |
+
+- **The hard cap** is `max(selfMax, maxWorkers)`, raised to `approved.ceiling`
+  while an approval is unexpired. An older live `maxWorkers` of 10 therefore
+  still allows 10; to **lower** the hard cap, set `selfMax` (and `maxWorkers`).
+- **Asking.** The top manager calls `request_more_workers {want: 10|12, why}`.
+  It raises an `AskUserQuestion` on the manager's own stream, so casa shows a
+  Needs-you card (and a push) with **Approve 10 / Approve 12 / Deny**, and the
+  tool waits for his answer. Approve sets `approved {ceiling, until: now + 4 h,
+  at, why}` in the project's entry of `project-limits.json` (written
+  atomically, kept across restarts, sent to casa as a `project_limits` frame);
+  the manager gets `{approved, cap, until, note}`. Deny (or an interrupt)
+  changes nothing and says so. Asking again renews the 4 hours.
+- **Nobody else can approve.** Sub-managers and workers do not have the tool
+  (a sub-manager's prompt says to ask its manager), the method refuses a
+  non-top caller, and a limits change (op `project_limits`, casa's PATCH) may
+  only **drop** an approval (`{"approved": null}`), never set one. casa also
+  refuses (403 `needs_devon`) an **agent's** limits change (`from: "agent"` or
+  `as`) that sets `maxWorkers` or `selfMax` above 8; Devon's own change from
+  the page is not limited.
+- **It lapses by itself** at `until`: the next `start_worker` is checked
+  against `selfMax` again (the refusal says when the approval ended). Workers
+  already running above the cap carry on; only new starts wait.
+- The hello's `project_limits` entries carry `approved` (`{ceiling, until,
+  at}` while it holds, else `null`). casa shows it in the team page's limits
+  panel ("Up to 12 workers until 14:31 (Devon approved)", beside the
+  "Workers normally" and "Workers without asking" fields) and on the Machines
+  card's project chip ("casa · 12 workers until 14:31"). `list_workers` shows
+  `caps` with `soft`, `self_max`, `max_active` and `approved`.
 
 ## Adding a project live (feature `projects1`)
 
@@ -974,7 +1012,7 @@ git in `src/worktree.mjs`).
   lowered; the worker is told). Only past the grace (`BUDGET_GRACE_MS` 15 min
   or `BUDGET_GRACE_UNITS` 15 % more units) is it stopped, and the manager is
   told, as before. A worker that reports in time simply finishes. A project entry may carry its
-  own `"teamLimits": {maxWorkers, maxDepth, budgetMinutes, budgetUnits}`
+  own `"teamLimits": {maxWorkers, selfMax, maxDepth, budgetMinutes, budgetUnits}`
   (validated the same way; only the keys given override) for teams whose top
   manager is in that project: `{ "name": "Notivelo", "path": "…",
   "teamLimits": { "maxWorkers": 8 } }`. It is read from the config at start
