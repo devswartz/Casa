@@ -33,7 +33,18 @@ existing `home` surface (admin + member, so Devon and Vida). Closed = 404
 | `kitchen_ingredients` | `recipe_id`, `position`, `raw` (the original line, kept forever), `qty`, `qty_max` (ranges like 2–3), `unit` (canonical code), `name`, `note` (preparation: "finely chopped"), `grp` (section heading: "For the sauce") |
 | `kitchen_steps` | `recipe_id`, `position`, `text`, `grp` |
 | `kitchen_favourites` | `user`, `recipe_id`, `created_at` |
-| `kitchen_shopping` | `id`, `name`, `qty`, `unit`, `note`, `category` (aisle), `checked` (0/1), `checked_by`, `checked_at`, `added_by`, `added_at`, `sources` (JSON: recipe ids/titles that contributed), `alexa_sent_at` |
+| `kitchen_shopping` | `id`, `name`, `qty`, `unit`, `note`, `category` (aisle), `checked` (0/1), `checked_by`, `checked_at`, `added_by`, `added_at`, `sources` (JSON: recipe ids/titles that contributed), `alexa_sent_at`; catalogue columns: `item_id`, `product_id`, `store_id`, `store_locked` (a person chose the store), `est_price_cents`, `price_source` (kind of the price used), `price_observed_at`, `origin` (`ui`/`api`/`recipe`/`plan`/`alexa`), `match_state` (`matched`/`unmatched`/`suggested`/`free`), `match_info` (JSON: how it matched, candidates, Claude's suggestion or why there is none), `updated_at` |
+| `kitchen_items` | the catalogue: `id`, `name`, `name_key` (unique), `category`, `dimension` (`mass`/`volume`/`count`: how it is compared), `density_g_per_ml`, `default_unit`, `created_by`, `created_at` |
+| `kitchen_item_aliases` | `alias_key` (unique) → `item_id`; `source` (`manual`/`merge`/`rename`/`confirm`) |
+| `kitchen_stores` | `id`, `name`, `chain` (`costco`/`kroger`/`walmart`/`amazon`/`aldi`/`target`/`other`), `channel` (`in_store`/`pickup`/`delivery`/`ship`/`same_day`), `location_ref`, `active`, `sort` |
+| `kitchen_products` | `id`, `item_id`, `chain`, `label` (our words, e.g. "Kirkland AP flour 2x10 lb"), `brand`, `pack_count`, `size_qty`, `size_unit`, `total_base` (g, ml or pieces); unique per chain + label |
+| `kitchen_product_prefs` | `item_id`, `store_id` → preferred `product_id` |
+| `kitchen_price_obs` | `id`, `item_id`, `product_id`, `store_id`, `price_cents`, `kind` (`paid`/`shelf`/`listed`/`estimate`), `source` (`manual`/`receipt`/`checkoff`/…), `unit_price_micro` (integer: millionths of a cent per g, ml or piece), `unit_dim`, `observed_at`, `receipt_line_id` (soft link to the receipts tables, no FK), `created_by` |
+| `kitchen_shopping_events` | per-row history: `shopping_id`, `at`, `actor` (a person, `casa` or `alexa`), `origin`, `kind` (`added`/`matched`/`assigned`/`checked`/`unchecked`/`edited`/`qty`/`merged`/`removed`/`product`), `detail` (JSON) |
+| `kitchen_alexa_mirror` | one row per Alexa item casa knows: `entity`, `uid` (null while Casa's add is not seen yet), `summary`, `shopping_id`, `base` (the status both sides last agreed on), `origin` (`casa`/`alexa`/`history`), `created_at`, `linked_at`, `last_seen_at`, `missing_since` |
+| `kitchen_api_usage` | per day, provider and endpoint: `calls`, `errors`, `input_tokens`, `output_tokens` |
+| `kitchen_llm_cache` | Claude answers by hash of (prompt version, model, words, candidates) |
+| `kitchen_settings` | `key` → `value` (`catalog_seeded`, `alexa_mirror` `on`/`off`) |
 | `kitchen_plan` | `id`, `date` (YYYY-MM-DD), `slot` (`breakfast`/`lunch`/`dinner`/`other`), `recipe_id` (null for free text), `text`, `servings`, `added_by`, `created_at` |
 
 Recipe photos are files in `<dataDir>/kitchen/photos/<id>-<rand>.jpg`,
@@ -118,6 +129,94 @@ plain reason the page shows as is:
 | Claude says it is not a recipe | 422 | "No recipe found on that page." |
 | Photo with no key | 503 | "Photo import needs the Claude key (ANTHROPIC_API_KEY), which is not set." |
 
+## Catalogue, stores and prices
+
+**Casa is the source of truth for the list.** Every row may point at a
+canonical **item** ("all-purpose flour"), a **store**, and a **product** at
+that store's chain ("Kirkland AP flour 2x10 lb"), with an estimated price and
+where that price came from. The first time the catalogue starts it seeds one
+item per distinct ingredient and list name (once; `catalog_seeded`).
+Ingredient rows do not store an `item_id` (recipe saves rewrite them); they
+resolve through names and aliases when they reach the list.
+
+- **Aliases**: renaming an item keeps the old name as an alias; merging two
+  items moves the aliases, products, prices and rows and keeps the merged
+  name as an alias; confirming a match remembers the words typed.
+- **Pack sizes** (`src/kitchen-pack.ts`, pure): "2x10 lb", "12 x 355 ml",
+  "2/16 oz", "12 pk 12 fl oz", "16 oz (pack of 4)", "24 ct", "a dozen". Each
+  becomes a count × size and a total in base units (g, ml, pieces).
+- **Unit price** = price ÷ total base, stored as an integer
+  (`unit_price_micro`) and shown per oz, per fl oz or each ("4.1¢/oz").
+  Volume and mass compare only when the item has a density.
+- **Price kinds**: `paid` (only from a receipt or a check-off, never over the
+  API), `shelf` (typed in from a shelf tag; the default), `listed` (a web
+  listing someone copied), `estimate`. Prices older than 180 days do not place
+  rows but still show in the item's history. casa never calls retailer APIs,
+  scrapes or buys anything.
+- **Receipts** (another worker's tables) feed prices with
+  `catalog.addPrice({product_id | item_id, store_id, price_cents, kind:'paid', source:'receipt', receipt_line_id})`.
+
+### Which store a row goes to
+
+Automatic, unless a person picked one. For an open row with an item, the
+store with the best fresh unit price wins, but a row already at a store stays
+unless another is **more than 5 % cheaper** (no flapping). The product is the
+preferred one at that store, else the cheapest. The estimate is unit price ×
+the row's amount when the units meet, else one pack. Choosing a store by hand
+**pins** the row (`store_locked`): new prices never move it; "Automatic"
+releases it. A new price re-places that item's unpinned rows; deleting a
+store releases its rows. Per-store lists and totals are views of the one list
+(`GET /stores/:id/list`, `totals` in `GET /shopping`).
+
+## Matching items ("add flour")
+
+Each added row (typed, from a recipe, from the plan or said to Alexa) goes
+through the deterministic resolver first (`KitchenCatalog.resolve`): exact
+name, alias, the name without amount, pack size and qualifiers ("organic",
+"large"…), then a strict fuzzy match (similarity ≥ 0.9 and 0.25 clear of the
+next). A row of an item already on the list folds into it when the units add
+up. What is left is **unmatched**, with its closest candidates.
+
+Unmatched rows go to Claude (`CASA_KITCHEN_MODEL`, default
+`claude-haiku-5-5`) in **one batched call** with each row's candidates (never
+the whole catalogue). Claude answers a candidate id or a new plain name, an
+aisle, how it is compared, and a confidence 0–1. Ids that were not
+candidates are dropped; a new name that is already a catalogue item becomes
+that item. **The answer is only a suggestion** (`match_state` `suggested`):
+the list shows a "Check these" card ("did you mean green onions? 93%",
+the other candidates, "New item: …", "Keep as typed") and nothing changes
+until a person taps. Answers are cached; tokens are metered in
+`kitchen_api_usage` and capped per day
+(`CASA_KITCHEN_NORMALIZE_DAILY_TOKEN_CAP`). With no key, over the cap or on
+an error the row stays as typed and the card says why.
+
+## Alexa list mirror (two-way, optional)
+
+Alexa is a thin mirror of Casa's list through the HA `todo` entity named by
+`CASA_KITCHEN_ALEXA_TODO` (no HA config changes). It is **off until switched
+on** in the list ("Keep in step", `PUT /alexa {on:true}`); while on, the
+one-way "Send to Alexa list" button is gone.
+
+- Adding by voice creates a Casa row (origin `alexa`, matched like any other).
+- Ticking off or deleting on Alexa ticks off or deletes in Casa, and the
+  other way round. Renames go both ways. Casa pushes names only, never
+  amounts or prices.
+- **State-based, not event-based**: each sync reads the whole list
+  (`todo/item/list`, which has uids) and does a three-way merge per item
+  against the status both sides last agreed on (`base`). Duplicate HA events
+  and repeated syncs do nothing. A sync runs 1.5 s after the entity changes,
+  every 60 s, and on "Sync now"; only one runs at a time.
+- **Echo loops**: Casa's own adds are remembered before they are sent and
+  linked by name when Alexa shows them, so they are never imported back. Not
+  seen after 10 minutes shows as unconfirmed; after a day it is sent again.
+- **The ~100-item window**: an item missing from Alexa counts as deleted only
+  when the list has fewer than 95 items. A full list (Alexa keeps ticked
+  items) is shown as a warning; clear ticked items in the Alexa app.
+- Items already on Alexa when the mirror starts link to a Casa row of the same
+  name, are imported if open, or are remembered as history if ticked.
+- HA not answering, or a malformed list: nothing changes and the status says
+  why. A refused call is shown and retried on the next sync.
+
 ## API (all under `/api/v1/kitchen`)
 
 `GET /api/v1/me` carries `kitchen: true|false` (the same gate as these
@@ -136,19 +235,38 @@ routes); the More page shows the Kitchen link only when it is true.
 | GET | `/photos/:file` | serve a stored photo |
 | POST | `/import/url` | `{url}` → draft |
 | POST | `/import/photo` | raw image body (≤ 12 MB) → draft |
-| GET | `/shopping` | the list (open first, by category; checked last) |
-| POST | `/shopping` | `{text}` (free text, parsed) or `{name, qty, unit, category}`; merges |
-| PATCH | `/shopping/:id` | `{checked}` / `{name, qty, unit, category}` |
+| GET | `/shopping` | the list (open first, by category; checked last), each row with `item_name`, `store_name`, `product_label`, `est_price`, `unit_price`, `price_age_days`, `match_info`; plus `stores`, `totals` per store and the `mirror` status |
+| POST | `/shopping` | `{text}` (free text, parsed) or `{name, qty, unit, category}`; merges, matches, places |
+| PATCH | `/shopping/:id` | `{checked}` / `{name, qty, unit, category}` / `{store_id: id | "auto"}` / `{product_id}` |
 | DELETE | `/shopping/:id` | remove |
 | POST | `/shopping/clear-checked` | remove every checked item |
 | POST | `/shopping/from-recipe` | `{recipe_id, servings?}` → add scaled ingredients, merged |
-| POST | `/shopping/send-alexa` | push open items not yet sent to the Alexa list (only when configured) |
+| POST | `/shopping/send-alexa` | push open items not yet sent to the Alexa list (only when configured; 409 while the mirror is on) |
+| GET | `/shopping/:id/history` | who did what to a row, and from where |
+| POST | `/shopping/:id/match` | `{item_id}` / `{new_item: {name, category?}}` / `{free: true}`; `remember` (default true) keeps the words as an alias |
+| GET | `/matches` | rows waiting for a person |
+| POST | `/normalize` | `{ids?}` ask Claude now about unmatched rows (409 without a key) |
+| POST | `/resolve` | `{text, price_cents?}` preview: item, pack size, unit price; changes nothing |
+| GET POST | `/items` | catalogue (`?q=`); create `{name, category?, dimension?, density_g_per_ml?}` |
+| GET PATCH DELETE | `/items/:id` | detail (aliases, products, prices, preferences, offers by unit price) / rename etc. / delete |
+| POST | `/items/:id/merge` | `{into}` |
+| POST DELETE | `/items/:id/aliases[/:alias]` | `{alias}` |
+| PUT | `/items/:id/preference` | `{store_id, product_id}` |
+| GET POST | `/stores` | `{name, chain, channel?, location_ref?}` |
+| PATCH DELETE | `/stores/:id` | edit / delete (its rows go back to automatic) |
+| GET | `/stores/:id/list` | one store's open rows and estimated total (`none` = no store) |
+| POST | `/products` | `{item_id, chain? | store_id, label, brand?, price?}`: size parsed from the label; with `store_id` + `price` records a shelf price too |
+| DELETE | `/products/:id` | delete |
+| POST DELETE | `/prices[/:id]` | `{item_id | product_id, store_id, price | price_cents, kind?, size_qty?, size_unit?, observed_at?}`; `paid` is refused here |
+| GET PUT | `/alexa` | mirror status / `{on}` |
+| POST | `/alexa/sync` | sync now (409 off or not set up, 502 with the reason) |
+| GET | `/usage` | Claude calls and tokens per day |
 | GET | `/plan?week=YYYY-MM-DD` | the 7 days from that Monday |
 | POST | `/plan` | `{date, slot, recipe_id | text, servings?}` |
 | DELETE | `/plan/:id` | remove |
 | POST | `/plan/to-shopping` | `{week}` → every recipe in that week, scaled to the planned servings, merged into the list |
 
-## Alexa shopping list (one-way, optional)
+## Alexa shopping list: one-way send (when the mirror is off)
 
 Home Assistant already has the Alexa shopping list as a `todo` entity (via the
 Alexa Devices integration), plus HA's own `todo.shopping_list`. The MVP adds
@@ -157,28 +275,26 @@ an explicit **"Send to Alexa list"** button: it calls
 open item not yet sent, and stamps `alexa_sent_at`. It is off unless
 `CASA_KITCHEN_ALEXA_TODO` names the entity (set it in CT117's `.env`; the
 entity id is not committed because it contains an e-mail address). casa
-never reads, completes or deletes Alexa items in this phase.
+does not read Alexa items in this mode; the two-way mirror above does.
 
 ## Environment
 
 | Var | Default | Purpose |
 |---|---|---|
 | `ANTHROPIC_API_KEY` | (already set on CT117) | Claude fallback and photo import |
-| `CASA_KITCHEN_MODEL` | `claude-haiku-5-5` | model for import |
-| `CASA_KITCHEN_ALEXA_TODO` | unset (button hidden) | HA `todo.*` entity for "Send to Alexa list" |
+| `CASA_KITCHEN_MODEL` | `claude-haiku-5-5` | model for import and matching |
+| `CASA_KITCHEN_NORMALIZE_DAILY_TOKEN_CAP` | `200000` | Claude tokens per day for matching list items |
+| `CASA_KITCHEN_ALEXA_TODO` | unset (no Alexa) | HA `todo.*` entity for the send button and the mirror |
 
 ## Deferred (phase 2+)
 
-- **Two-way Alexa sync.** Subscribing to the HA todo entity and mirroring
-  check-offs both ways. Gotchas already known from larder: HA's todo list is
-  a rolling ~100-item window (absent from a snapshot ≠ deleted), HA events
-  fire twice (handle idempotently), Alexa → HA takes ~25–30 s, Alexa does not
-  merge duplicates, service calls return no item ids (match by summary), and
-  echo loops must be broken.
-- Stores, per-store routing (e.g. the Costco list), trips and urgency.
+- Trips and urgency ("need it today" beats cheapest); travel cost per store.
+- A catalogue screen (rename, merge, aliases, densities) in the web UI: the
+  API is there, the view edits only through list rows.
+- Kroger product lookup (needs Devon's developer credentials) and other
+  retailer data; Costco has no API.
+- "Clear ticked items on Alexa" from Casa, to keep Alexa's window trusted.
 - Pantry / staples ("always have"), so planned recipes skip what is at home.
-- An ingredient catalogue with aliases and densities (volume ↔ mass, smarter
-  merging such as "scallion" = "green onion").
 - Cook mode (big text, wake lock, step timers).
 - Import confidence review (per-field flags), multi-page / multi-photo import.
 - Nutrition, ratings, "cooked on" history, the larder learning layer.
