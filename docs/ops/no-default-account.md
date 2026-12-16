@@ -121,7 +121,7 @@ over is when we run out:
 - `why: 'rate'`: allowance is left, but the accounts with room cannot take the
   demand per hour (their 5-hour limits), so sessions would block.
 
-Allowances are in **work-weeks** (work 1, stavro 3, personal 3; a guess,
+Allowances are in **work-weeks** (work 1, stavro 2, personal 2; measured ~1:2:2, 1:1.89:2.01;
 `CASA_ACCOUNT_ALLOWANCE`). The runner's summary (hello and accounts frames)
 carries `accounts.forecast`: `{warn, why, text, alert, horizon_h, rate_window_h,
 coverage_h, rate_per_day, remaining, runs_out_at, relief:{name, at}, short_by,
@@ -215,7 +215,7 @@ of the total allowance:
 | `CASA_ACCOUNT_FILL` | work | the fill-first account |
 | `CASA_ACCOUNT_5H_FLOOR` / `CASA_ACCOUNT_FILL_BONUS` | 0.30 / 1.5 | its soft preference while its 5h is under the floor |
 | `CASA_ACCOUNT_SPREAD_5H` / `CASA_ACCOUNT_SPREAD_H` | 1 / 2 | spread: 5-hour use projected to reach this (share, at most 1 = the cap) within this many hours |
-| `CASA_ACCOUNT_ALLOWANCE` | `work=1,stavro=3,personal=3` | weekly allowances relative to work's (forecast only) |
+| `CASA_ACCOUNT_ALLOWANCE` | `work=1,stavro=2,personal=2` | weekly allowances relative to work's (forecast only) |
 | `CASA_ACCOUNT_FORECAST_H` | 72 | forecast horizon, hours |
 | `CASA_ACCOUNT_FORECAST_RATE_H` | 72 | burn measured over this many recent hours |
 

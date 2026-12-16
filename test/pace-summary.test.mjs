@@ -7,7 +7,7 @@ const NOW = Date.UTC(2026, 11, 16, 12);
 const H = 3_600_000;
 // resets in `h` hours; util as a fraction
 const acct = (name, util, h, o = {}) => ({ name, as_of: NOW - 60_000, stale: false, limits: { seven_day: { util, resets: (NOW + h * H) / 1000 } }, ...o });
-const al = { weights: { work: 1, stavro: 3, personal: 3 }, estimated: false };
+const al = { weights: { work: 1, stavro: 2, personal: 2 }, estimated: false };
 
 test('per account: expected is measured to its own target (reset - 24h)', () => {
   // 3.5 days into week, reset in 3.5d: target in 2.5d of 6 -> elapsed 3.5/6
@@ -53,9 +53,9 @@ test('stale, missing or reset-passed data is a visible no data, never a guess', 
 test('allowancesOf: absent -> defaults estimated; measured numbers and objects; default flag', () => {
   assert.equal(allowancesOf([null, undefined]).estimated, true);
   assert.deepEqual(allowancesOf([{ work: 1, stavro: 2.6 }]), { weights: { work: 1, stavro: 2.6 }, estimated: false });
-  const m = allowancesOf([[{ name: 'work', value: 1, samples: 9 }, { name: 'stavro', value: 3, default: true }]]);
+  const m = allowancesOf([[{ name: 'work', value: 1, samples: 9 }, { name: 'stavro', value: 2, default: true }]]);
   assert.equal(m.estimated, true);
-  assert.equal(m.weights.stavro, 3);
+  assert.equal(m.weights.stavro, 2);
   assert.equal(allowancesOf([{ work: { allowance: 1 }, stavro: 'junk' }]).weights.stavro, undefined);
 });
 
