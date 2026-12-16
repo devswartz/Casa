@@ -4,7 +4,9 @@ import { join } from 'node:path';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { crc32, createInflateRaw } from 'node:zlib';
-import { formatQty, normalizeUnit, parseIngredientLine, type Ingredient, type RecipeInput } from './kitchen.js';
+import type Anthropic from '@anthropic-ai/sdk';
+import { RECIPE_SCHEMA, claudeErrorReason, draftFromModel, importFromPhoto, importFromUrl, type FetchLike, type RecipeLlm } from './kitchen-import.js';
+import { KitchenError, formatQty, normalizeUnit, parseIngredientLine, type Draft, type Ingredient, type RecipeInput } from './kitchen.js';
 
 /**
  * Crouton recipe export (.crumb files, one JSON recipe each; a Crouton
@@ -282,4 +284,217 @@ export async function reviewStage(dir: string, have: Set<string>, keep = false):
     }
   }
   return out;
+}
+
+
+/* -------------------------------------------------------------- rebuild */
+
+/**
+ * "Rebuild": re-extract a Crouton recipe through Kitchen's own pipeline, to be
+ * shown beside the original (nothing is replaced until a person accepts).
+ *   1. a source link → the URL importer (JSON-LD, else Claude on the text);
+ *   2. no link and a photo → vision (kept only if the photo is a recipe);
+ *   3. otherwise (or when those fail) → Claude tidies the Crouton text itself.
+ * Every model call goes through injected functions, so tests use fakes.
+ */
+
+export type CleanupLlm = (recipeText: string) => Promise<unknown>;
+
+const CLEANUP_SYSTEM = `You tidy a cooking recipe that was exported from a recipe app. The text may have typos, ingredient lines that mix quantity, unit and notes, and run-on steps.
+Rules (strict):
+- NEVER invent, drop or change an ingredient, a quantity or a time. Every ingredient given must appear once, in the same order, with the same amount.
+- Fix obvious spelling mistakes and stray characters. Write ingredients as "quantity unit name, preparation" (e.g. "2 cups flour, sifted"; keep ranges like 2-3).
+- One step per entry, in order, in clear sentences; split a run-on paragraph into separate steps but add no new instructions. "group" is a section heading such as "For the sauce", else null.
+- Keep title, servings and times as given. tags: up to 6 short lower-case words only if they are obvious from the text.
+- Always set is_recipe true and reason "".`;
+
+/** The Anthropic-backed cleanup, or null with no client. Reuses the recipe schema; metering is the caller's (wrap the client). */
+export function claudeCleanupLlm(opts: { client: Anthropic | null; model: string }): CleanupLlm | null {
+  const client = opts.client;
+  if (!client) return null;
+  return async (recipeText) => {
+    let msg: Anthropic.Message;
+    try {
+      msg = await client.messages.create({
+        model: opts.model, max_tokens: 16_000, system: CLEANUP_SYSTEM,
+        output_config: { effort: 'low', format: { type: 'json_schema', schema: RECIPE_SCHEMA as unknown as Record<string, unknown> } },
+        messages: [{ role: 'user', content: `<recipe>\n${recipeText}\n</recipe>\n\nTidy this recipe.` }],
+      });
+    } catch (e) { throw new KitchenError(502, `Claude could not tidy the recipe: ${claudeErrorReason(e)}`); }
+    if (msg.stop_reason === 'refusal') throw new KitchenError(502, 'Claude could not tidy the recipe: it declined.');
+    if (msg.stop_reason === 'max_tokens') throw new KitchenError(502, 'Claude could not tidy the recipe: the answer was cut off.');
+    const t = msg.content.find((b): b is Anthropic.TextBlock => b.type === 'text')?.text;
+    try { return JSON.parse(t ?? ''); } catch { throw new KitchenError(502, 'Claude could not tidy the recipe: its answer was not valid JSON.'); }
+  };
+}
+
+/** The Crouton recipe as plain text for the cleanup prompt. */
+export function recipeAsText(r: CrumbRecipe['recipe']): string {
+  const out = [`Title: ${r.title}`];
+  if (r.servings) out.push(`Servings: ${r.servings}`);
+  if (r.prep_min) out.push(`Prep: ${r.prep_min} min`);
+  if (r.cook_min) out.push(`Cook: ${r.cook_min} min`);
+  out.push('', 'Ingredients:');
+  let g: string | null | undefined;
+  for (const i of r.ingredients) { if (i.grp !== g) { g = i.grp; if (g) out.push(`[${g}]`); } out.push(`- ${i.raw}`); }
+  out.push('', 'Steps:');
+  g = undefined;
+  r.steps.forEach((x, n) => { if (x.grp !== g) { g = x.grp; if (g) out.push(`[${g}]`); } out.push(`${n + 1}. ${x.text}`); });
+  if (r.notes) out.push('', `Notes: ${r.notes}`);
+  return out.join('\n');
+}
+
+/** One at a time per site, with a gap between requests (politeness to recipe sites). */
+export class DomainGate {
+  private tails = new Map<string, Promise<unknown>>();
+  private last = new Map<string, number>();
+  constructor(private gapMs: number, private now: () => number = Date.now, private sleep: (ms: number) => Promise<void> = (ms) => new Promise((r) => setTimeout(r, ms))) {}
+  run<T>(domain: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.tails.get(domain) ?? Promise.resolve();
+    const task = prev.catch(() => {}).then(async () => {
+      const wait = (this.last.get(domain) ?? 0) + this.gapMs - this.now();
+      if (wait > 0) await this.sleep(wait);
+      try { return await fn(); } finally { this.last.set(domain, this.now()); }
+    });
+    this.tails.set(domain, task);
+    return task;
+  }
+}
+
+export interface ImageKind { type: 'dish_photo' | 'recipe_text' | null; confidence: number | null; unsure: boolean; note: string }
+export type ClassifyLlm = (jpegBase64: string) => Promise<unknown>;
+/** Below this confidence a "recipe_text" answer is not trusted and the image is treated as a dish photo. */
+export const IMAGE_CONFIDENCE = 0.7;
+
+const CLASSIFY_SCHEMA = {
+  type: 'object', additionalProperties: false, required: ['type', 'confidence'],
+  properties: { type: { type: 'string', enum: ['dish_photo', 'recipe_text'] }, confidence: { type: 'number' } },
+} as const;
+
+/** One cheap vision call on a small copy: is this a picture of the finished dish, or a photo of a recipe page/card with text? */
+export function claudeImageClassifier(opts: { client: Anthropic | null; model: string }): ClassifyLlm | null {
+  const client = opts.client;
+  if (!client) return null;
+  return async (b64) => {
+    let msg: Anthropic.Message;
+    try {
+      msg = await client.messages.create({
+        model: opts.model, max_tokens: 200,
+        system: 'You classify one image from a recipe app. "recipe_text": a photo or screenshot of a recipe as text (a cookbook page, a recipe card, a screen with ingredients or steps). "dish_photo": a picture of food or a dish, with no readable recipe. confidence is 0 to 1.',
+        output_config: { effort: 'low', format: { type: 'json_schema', schema: CLASSIFY_SCHEMA as unknown as Record<string, unknown> } },
+        messages: [{ role: 'user', content: [{ type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: b64 } }, { type: 'text', text: 'Classify this image.' }] }],
+      });
+    } catch (e) { throw new KitchenError(502, `Claude could not look at the picture: ${claudeErrorReason(e)}`); }
+    const t = msg.content.find((b): b is Anthropic.TextBlock => b.type === 'text')?.text;
+    try { return JSON.parse(t ?? ''); } catch { throw new KitchenError(502, 'Claude could not look at the picture: its answer was not valid JSON.'); }
+  };
+}
+
+/** A small upright JPEG (long side 640) for classification. */
+export async function smallJpeg(b64: string): Promise<string> {
+  const { default: sharp } = await import('sharp');
+  return (await sharp(Buffer.from(b64, 'base64')).rotate().resize({ width: 640, height: 640, fit: 'inside', withoutEnlargement: true }).jpeg({ quality: 70 }).toBuffer()).toString('base64');
+}
+
+/** The model's answer → a decision. Unsure (low confidence, odd answer) means "dish photo", said so. */
+export function imageKindOf(ans: unknown): ImageKind {
+  const o = (ans && typeof ans === 'object' ? ans : {}) as any;
+  const conf = typeof o.confidence === 'number' && Number.isFinite(o.confidence) ? Math.max(0, Math.min(1, o.confidence)) : null;
+  const type = o.type === 'recipe_text' || o.type === 'dish_photo' ? o.type : null;
+  if (!type || conf === null) return { type: 'dish_photo', confidence: conf, unsure: true, note: 'Could not tell what kind of picture this is: treated as a dish photo.' };
+  if (conf < IMAGE_CONFIDENCE) return { type: 'dish_photo', confidence: conf, unsure: true, note: `Not sure what this picture is (${type.replace('_', ' ')}, ${Math.round(conf * 100)}%): treated as a dish photo.` };
+  return { type, confidence: conf, unsure: false, note: type === 'recipe_text' ? 'A photo of the recipe itself.' : 'A photo of the dish.' };
+}
+
+export interface RebuildDeps {
+  llm: RecipeLlm | null;
+  cleanup: CleanupLlm | null;
+  /** Classify the recipe's picture (cached by the caller); null = no key, the picture is not used as a text source. */
+  classify?: ((jpegBase64: string, original: string) => Promise<unknown>) | null;
+  fetch?: FetchLike;
+  /** True while today's token budget has room (checked before every model call). */
+  budget: () => boolean;
+  gate: DomainGate;
+}
+export interface Rebuilt { via: 'json-ld' | 'claude' | 'claude-vision' | 'claude-cleanup'; draft: Draft; warnings: string[]; attempts: Array<{ via: string; error: string }>; image: ImageKind | null }
+
+const reasonOf = (e: unknown) => (e instanceof Error ? e.message : String(e)).slice(0, 240);
+
+export async function rebuildOne(c: CrumbRecipe, deps: RebuildDeps): Promise<Rebuilt> {
+  const attempts: Rebuilt['attempts'] = [];
+  const overBudget = () => new KitchenError(429, "Today's Claude token budget for Kitchen is used up.");
+  const guarded: RecipeLlm | null = deps.llm && (async (input) => {
+    if (!deps.budget()) throw overBudget();
+    return deps.llm!(input);
+  });
+  // 0. What is the picture? Only a recipe-text picture may be read as text.
+  let image: ImageKind | null = null;
+  if (c.photo_b64 && deps.classify) {
+    try {
+      if (!deps.budget()) throw overBudget();
+      image = imageKindOf(await deps.classify(await smallJpeg(c.photo_b64), c.photo_b64));
+    } catch (e) {
+      image = { type: 'dish_photo', confidence: null, unsure: true, note: `Could not classify the picture (${reasonOf(e)}): treated as a dish photo.` };
+      attempts.push({ via: 'picture', error: reasonOf(e) });
+    }
+  }
+  const url = c.recipe.source_url as string | null;
+  if (url) {
+    try {
+      let host = 'unknown';
+      try { host = new URL(url).hostname.replace(/^www\./, ''); } catch { /* checkUrl reports it */ }
+      const r = await deps.gate.run(host, () => importFromUrl(url, { llm: guarded, fetch: deps.fetch }));
+      return { via: r.via as Rebuilt['via'], draft: r.draft, warnings: r.warnings, attempts, image };
+    } catch (e) { attempts.push({ via: 'link', error: reasonOf(e) }); }
+  }
+  if (c.photo_b64 && image?.type === 'recipe_text') {
+    try {
+      const r = await importFromPhoto(Buffer.from(c.photo_b64, 'base64'), { llm: guarded });
+      return { via: 'claude-vision', draft: { ...r.draft, source_url: url }, warnings: r.warnings, attempts, image };
+    } catch (e) { attempts.push({ via: 'photo', error: reasonOf(e) }); }
+  }
+  if (!deps.cleanup) { attempts.push({ via: 'cleanup', error: 'Claude is not set up (ANTHROPIC_API_KEY).' }); throw new RebuildFailed(attempts, image); }
+  try {
+    if (!deps.budget()) throw overBudget();
+    const obj = await deps.cleanup(recipeAsText(c.recipe));
+    const draft = draftFromModel(obj, { source_url: url, source_type: url ? 'url' : 'photo' });
+    draft.source_type = url ? 'url' : 'manual';
+    return { via: 'claude-cleanup', draft, warnings: ['Tidied by Claude from the Crouton text: compare it with the original.'], attempts, image };
+  } catch (e) { attempts.push({ via: 'cleanup', error: reasonOf(e) }); throw new RebuildFailed(attempts, image); }
+}
+
+export class RebuildFailed extends Error {
+  constructor(public attempts: Array<{ via: string; error: string }>, public image: ImageKind | null = null) { super(attempts.map((a) => `${a.via}: ${a.error}`).join('; ')); }
+}
+
+export interface Counts { ingredients: number; steps: number; prep_min: number | null; cook_min: number | null; total_min: number | null; servings: number | null }
+export const countsOf = (r: { ingredients: unknown[]; steps: unknown[]; prep_min?: unknown; cook_min?: unknown; total_min?: unknown; servings?: unknown }): Counts => ({
+  ingredients: r.ingredients.length, steps: r.steps.length,
+  prep_min: (r.prep_min as number) ?? null, cook_min: (r.cook_min as number) ?? null, total_min: (r.total_min as number) ?? null, servings: (r.servings as number) ?? null,
+});
+
+const words = (t: string) => new Set(t.toLowerCase().normalize('NFKD').replace(/[^a-z0-9 ]+/g, ' ').split(/\s+/).filter((w) => w.length > 2));
+
+/** Flags for the side-by-side view, and whether the counts "look sane" (for accept-all). */
+export function compareDrafts(orig: CrumbRecipe['recipe'], rebuilt: Draft, via: string): { flags: string[]; sane: boolean; original: Counts; rebuilt: Counts } {
+  const a = countsOf(orig as any), b = countsOf(rebuilt);
+  const flags: string[] = [];
+  let sane = true;
+  const tol = (n: number) => Math.max(2, Math.round(n * (via === 'claude-cleanup' ? 0.1 : 0.3)));
+  if (a.ingredients !== b.ingredients) { flags.push(`ingredients ${a.ingredients} → ${b.ingredients}`); if (Math.abs(a.ingredients - b.ingredients) > tol(a.ingredients) || b.ingredients === 0) sane = false; }
+  if (via === 'claude-cleanup' && a.ingredients !== b.ingredients && Math.abs(a.ingredients - b.ingredients) > 1) sane = false;
+  if (a.steps !== b.steps) {
+    flags.push(`steps ${a.steps} → ${b.steps}`);
+    if (b.steps === 0 || (a.steps > 0 && (b.steps < a.steps / 2 || b.steps > a.steps * 2.5 + 2))) sane = false;
+  }
+  const t = (x: Counts) => x.total_min ?? ((x.prep_min ?? 0) + (x.cook_min ?? 0) || null);
+  const ta = t(a), tb = t(b);
+  if (ta !== tb && !(ta === null || tb === null)) { flags.push(`time ${ta} → ${tb} min`); if (tb > ta * 2 || tb < ta / 2) sane = false; }
+  else if (ta === null && tb !== null) flags.push(`time added: ${tb} min`);
+  else if (ta !== null && tb === null) flags.push(`time ${ta} → none`);
+  if (a.servings !== b.servings) flags.push(`servings ${a.servings ?? '—'} → ${b.servings ?? '—'}`);
+  const wa = words(orig.title), wb = words(rebuilt.title);
+  const shared = [...wa].filter((w) => wb.has(w)).length;
+  if (orig.title.trim().toLowerCase() !== rebuilt.title.trim().toLowerCase()) { flags.push(`title “${rebuilt.title}”`); if (shared === 0 && wa.size && wb.size) sane = false; }
+  return { flags, sane, original: a, rebuilt: b };
 }

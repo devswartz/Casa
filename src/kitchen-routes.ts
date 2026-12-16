@@ -1,15 +1,15 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { createWriteStream } from 'node:fs';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { open, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import type { Principal } from './auth.js';
 import type { Audit } from './audit.js';
-import { CATEGORIES, Kitchen, KitchenError, isIsoDate, mondayOf, parseIngredientLine, formatQty } from './kitchen.js';
+import { CATEGORIES, Kitchen, KitchenError, isIsoDate, mondayOf, parseIngredientLine, formatQty, type RecipeInput } from './kitchen.js';
 import { fetchImage, importFromPhoto, importFromUrl, storePhoto, type FetchLike, type RecipeLlm } from './kitchen-import.js';
-import { CrumbError, dedupeKey, ensureDir, extractCrumbs, reviewStage, stageFiles, stageId, sweepStages } from './kitchen-crouton.js';
+import { CrumbError, DomainGate, RebuildFailed, compareDrafts, dedupeKey, ensureDir, extractCrumbs, parseCrumb, rebuildOne, reviewStage, stageFiles, stageId, sweepStages, type CleanupLlm, type ClassifyLlm } from './kitchen-crouton.js';
 import type { KitchenCatalog } from './kitchen-catalog.js';
 import { registerCatalogRoutes, type CatalogRouteDeps } from './kitchen-catalog-routes.js';
 
@@ -39,6 +39,8 @@ export function registerKitchenRoutes(app: FastifyInstance, deps: {
   mirror?: CatalogRouteDeps['mirror'];
   /** Ask Claude about unmatched rows now; null when there is no key. */
   normalize?: CatalogRouteDeps['normalize'];
+  /** Crouton "Rebuild" (docs/kitchen.md): the metered Claude readers, the day's token budget, politeness gap, parallelism. Absent = no rebuild. */
+  rebuild?: { llm: RecipeLlm | null; cleanup: CleanupLlm | null; classify?: ClassifyLlm | null; budget: () => boolean; gapMs?: number; concurrency?: number };
 }): void {
   const { kitchen, audit } = deps;
   const who = (req: FastifyRequest) => (req as any).principal as Principal;
@@ -167,7 +169,60 @@ export function registerKitchenRoutes(app: FastifyInstance, deps: {
 
   const stageRoot = join(dirname(kitchen.photosDir), 'import');
   const committing = new Set<string>();
-  const existingKeys = () => new Set(kitchen.recipeSources().map((r) => dedupeKey(r.title, r.source_url)));
+  const existingKeys = () => new Set([...kitchen.recipeSources().map((r) => dedupeKey(r.title, r.source_url)), ...kitchen.croutonKeys()]);
+  const rbCfg = deps.rebuild;
+  const gate = new DomainGate(rbCfg?.gapMs ?? 3000);
+  const jobs = new Map<string, { queue: string[]; running: Set<string> }>();
+  const rbPath = (dir: string, f: string) => join(dir, `${f}.rebuild.json`);
+  const readRb = async (dir: string, f: string): Promise<any | null> => { try { return JSON.parse(await readFile(rbPath(dir, f), 'utf8')); } catch { return null; } };
+  const fileOf = (v: unknown) => (typeof v === 'string' && /^c\d+\.crumb$/.test(v) ? v : null);
+  const rbState = (session: string, f: string, saved: any) => {
+    const j = jobs.get(session);
+    return j?.running.has(f) ? 'running' : j?.queue.includes(f) ? 'queued' : (saved?.state ?? null);
+  };
+  const rbBrief = (session: string, f: string, saved: any) => saved || jobs.get(session)?.running.has(f) || jobs.get(session)?.queue.includes(f)
+    ? { state: rbState(session, f, saved), via: saved?.via ?? null, error: saved?.error ?? null, flags: saved?.cmp?.flags ?? [], sane: !!saved?.cmp?.sane, cached: !!saved?.cached, image: saved?.image ?? null }
+    : null;
+
+  /** Rebuild one staged recipe and save the outcome beside it (cached by content, so repeats are free). */
+  const rebuildFile = async (session: string, f: string) => {
+    const dir = join(stageRoot, session);
+    try {
+      const raw = await readFile(join(dir, f));
+      const parsed = parseCrumb(JSON.parse(raw.toString('utf8')));
+      const key = `v1:${createHash('sha256').update(raw).digest('hex')}`;
+      let res = kitchen.cacheGet(key) as any;
+      const cached = !!res;
+      if (!res) {
+        const classify = rbCfg!.classify
+          ? async (small: string, original: string) => {
+            const ck = `cls:v1:${createHash('sha256').update(original).digest('hex')}`;
+            const hit = kitchen.cacheGet(ck);
+            if (hit) return hit;
+            const ans = await rbCfg!.classify!(small);
+            kitchen.cachePut(ck, ans);
+            return ans;
+          } : null;
+        const r = await rebuildOne(parsed, { llm: rbCfg!.llm, cleanup: rbCfg!.cleanup, classify, fetch: deps.fetch, budget: rbCfg!.budget, gate });
+        res = { via: r.via, draft: r.draft, warnings: r.warnings, attempts: r.attempts, image: r.image };
+        kitchen.cachePut(key, res);
+      }
+      const cmp = compareDrafts(parsed.recipe, res.draft, res.via);
+      await writeFile(rbPath(dir, f), JSON.stringify({ state: 'done', ...res, cmp, cached }));
+    } catch (e) {
+      const attempts = e instanceof RebuildFailed ? e.attempts : [];
+      await writeFile(rbPath(dir, f), JSON.stringify({ state: 'failed', error: e instanceof Error ? e.message.slice(0, 400) : String(e), attempts, image: e instanceof RebuildFailed ? e.image : null })).catch(() => {});
+    }
+  };
+  const kick = (session: string) => {
+    const j = jobs.get(session);
+    if (!j) return;
+    while (j.running.size < (rbCfg?.concurrency ?? 4) && j.queue.length) {
+      const f = j.queue.shift()!;
+      j.running.add(f);
+      void rebuildFile(session, f).finally(() => { j.running.delete(f); if (!j.queue.length && !j.running.size) jobs.delete(session); else kick(session); });
+    }
+  };
   const summarise = (items: Awaited<ReturnType<typeof reviewStage>>) => {
     const n = (s: string) => items.filter((i) => i.status === s).length;
     return {
@@ -176,11 +231,12 @@ export function registerKitchenRoutes(app: FastifyInstance, deps: {
     };
   };
   const previewOf = async (session: string) => {
-    const items = await reviewStage(join(stageRoot, session), existingKeys());
-    return {
-      session, files: items.length, summary: summarise(items),
-      items: items.slice(0, 500).map(({ title, status, reason, warnings }) => ({ title, status, reason, warnings })),
-    };
+    const dir = join(stageRoot, session);
+    const items = await reviewStage(dir, existingKeys());
+    const shown = await Promise.all(items.slice(0, 500).map(async ({ file, title, status, reason, warnings }) => ({
+      file, title, status, reason, warnings, rebuild: rbBrief(session, file, await readRb(dir, file)),
+    })));
+    return { session, files: items.length, summary: summarise(items), items: shown, rebuild_available: !!rbCfg };
   };
 
   app.register(async (sub) => {
@@ -239,27 +295,92 @@ export function registerKitchenRoutes(app: FastifyInstance, deps: {
     return { ok: true };
   }));
 
+  const rebuildProgress = async (session: string) => {
+    const dir = join(stageRoot, session);
+    const items: Array<Record<string, unknown>> = [];
+    for (const f of await stageFiles(dir)) { const b = rbBrief(session, f, await readRb(dir, f)); if (b) items.push({ file: f, ...b }); }
+    const n = (st: string) => items.filter((i) => i.state === st).length;
+    return { progress: { total: items.length, done: n('done'), failed: n('failed'), running: n('running'), queued: n('queued') }, items };
+  };
+
+  /** Start rebuilding (all new recipes, or `files`); 4 at a time in the background. Poll GET for progress. */
+  app.post('/api/v1/kitchen/import/crouton/:session/rebuild', guard(async (req, reply, p) => {
+    const s = stageId(req.params.session);
+    const dir = s ? join(stageRoot, s) : '';
+    if (!s || !(await stageFiles(dir).catch(() => [])).length) return notFound(reply);
+    if (!rbCfg) return reply.code(503).send({ error: 'Rebuild is not available on this server.' });
+    const b = req.body ?? {};
+    let want: string[];
+    if (Array.isArray(b.files)) want = b.files.map(fileOf).filter((x: string | null): x is string => !!x);
+    else want = (await reviewStage(dir, existingKeys())).filter((i) => i.status === 'new').map((i) => i.file);
+    const job = jobs.get(s) ?? { queue: [], running: new Set<string>() };
+    let queued = 0;
+    for (const f of want) {
+      if (job.running.has(f) || job.queue.includes(f)) continue;
+      const saved = await readRb(dir, f);
+      if (saved?.state === 'done' && !b.force) continue;
+      await rm(rbPath(dir, f), { force: true });
+      job.queue.push(f); queued++;
+    }
+    if (queued) { jobs.set(s, job); kick(s); }
+    log(p, 'POST /api/v1/kitchen/import/crouton/:session/rebuild', s, { queued });
+    return { queued, ...(await rebuildProgress(s)) };
+  }));
+
+  app.get('/api/v1/kitchen/import/crouton/:session/rebuild', guard(async (req, reply) => {
+    const s = stageId(req.params.session);
+    if (!s || !(await stageFiles(join(stageRoot, s)).catch(() => [])).length) return notFound(reply);
+    return rebuildProgress(s);
+  }));
+
+  /** Both versions of one recipe for the side-by-side view. */
+  app.get('/api/v1/kitchen/import/crouton/:session/item/:file', guard(async (req, reply) => {
+    const s = stageId(req.params.session), f = fileOf(req.params.file);
+    if (!s || !f) return notFound(reply);
+    const dir = join(stageRoot, s);
+    let parsed;
+    try { parsed = parseCrumb(JSON.parse(await readFile(join(dir, f), 'utf8'))); } catch { return notFound(reply); }
+    const saved = await readRb(dir, f);
+    return { file: f, original: parsed.recipe, has_photo: !!parsed.photo_b64, rebuilt: saved?.state === 'done' ? saved.draft : null, rebuild: rbBrief(s, f, saved), warnings: saved?.warnings ?? [], attempts: saved?.attempts ?? [], image: saved?.image ?? null };
+  }));
+
   /** Import what is new. Safe to repeat: the same title + source is never added twice. */
   app.post('/api/v1/kitchen/import/crouton/:session/commit', guard(async (req, reply, p) => {
     const s = stageId(req.params.session);
     const dir = s ? join(stageRoot, s) : '';
     if (!s || !(await stageFiles(dir).catch(() => [])).length) return notFound(reply);
     if (committing.has(s)) return reply.code(409).send({ error: 'That import is already running.' });
+    if (jobs.has(s)) return reply.code(409).send({ error: 'The rebuild is still running: wait for it to finish (or import after).' });
     committing.add(s);
     try {
       const items = await reviewStage(dir, existingKeys(), true);
       const imported: Array<{ id: number; title: string }> = [];
+      let rebuiltCount = 0;
       const failed: Array<{ title: string; reason: string }> = items.filter((i) => i.status === 'failed').map((i) => ({ title: i.title, reason: i.reason ?? 'unreadable' }));
       const warnings: string[] = [];
       for (const it of items) {
         if (it.status !== 'new' || !it.parsed) continue;
         let id: number;
-        try { id = kitchen.createRecipe(it.parsed.recipe, p.user); } catch (e) {
+        const rb = await readRb(dir, it.file);
+        const choice = req.body?.choices?.[it.file] ?? (req.body?.accept_sane && rb?.state === 'done' && rb.cmp?.sane ? 'rebuilt' : 'original');
+        let input: RecipeInput = it.parsed.recipe;
+        let remotePhoto: string | null = null;
+        if (choice === 'rebuilt') {
+          if (rb?.state !== 'done') { failed.push({ title: it.title, reason: 'There is no rebuilt version of this recipe.' }); continue; }
+          const d = rb.draft, o = it.parsed.recipe;
+          input = { ...d, source_url: d.source_url ?? o.source_url, notes: [d.notes, o.notes].filter(Boolean).join('\n\n') || null, tags: [...new Set([...(d.tags ?? []), ...(o.tags as string[] ?? [])])] };
+          // A picture of the recipe text is a source, never the recipe's picture.
+          const textPic = rb.image?.type === 'recipe_text';
+          if (textPic) it.parsed.photo_b64 = null;
+          if (!it.parsed.photo_b64) remotePhoto = d.image_url ?? null;
+        }
+        try { id = kitchen.createRecipe(input, p.user); kitchen.markCrouton(dedupeKey(it.title, it.parsed.recipe.source_url as string | null), id); if (choice === 'rebuilt') rebuiltCount++; } catch (e) {
           failed.push({ title: it.title, reason: e instanceof KitchenError ? e.message : String((e as Error)?.message ?? e).slice(0, 200) });
           continue;
         }
         imported.push({ id, title: it.title });
         for (const w of it.warnings) warnings.push(`${it.title}: ${w}`);
+        if (remotePhoto) warnings.push(...(await attachImage(id, remotePhoto, p)).map((w) => `${it.title}: ${w}`));
         if (it.parsed.photo_b64) {
           try { kitchen.setPhoto(id, await storePhoto(kitchen.photosDir, id, Buffer.from(it.parsed.photo_b64, 'base64')), p.user); } catch (e) {
             warnings.push(`${it.title}: saved without the picture (${e instanceof KitchenError ? e.message : String((e as Error)?.message ?? e).slice(0, 100)})`);
@@ -268,7 +389,7 @@ export function registerKitchenRoutes(app: FastifyInstance, deps: {
       }
       // Kept for a retry only when something failed to save; a clean run clears it.
       if (!failed.length) await rm(dir, { recursive: true, force: true });
-      const out = { imported: imported.length, existing: items.filter((i) => i.status === 'existing').length, duplicate: items.filter((i) => i.status === 'duplicate').length, failed, warnings, ids: imported.map((i) => i.id) };
+      const out = { imported: imported.length, rebuilt: rebuiltCount, existing: items.filter((i) => i.status === 'existing').length, duplicate: items.filter((i) => i.status === 'duplicate').length, failed, warnings, ids: imported.map((i) => i.id) };
       log(p, 'POST /api/v1/kitchen/import/crouton/:session/commit', s, { imported: out.imported, existing: out.existing, duplicate: out.duplicate, failed: failed.length });
       return out;
     } finally { committing.delete(s); }

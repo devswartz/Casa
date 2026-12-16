@@ -44,6 +44,8 @@ import { registerPlaceAlertRoutes } from './place-alerts-routes.js';
 import { Kitchen } from './kitchen.js';
 import { registerKitchenRoutes } from './kitchen-routes.js';
 import { claudeRecipeLlm } from './kitchen-import.js';
+import { claudeCleanupLlm, claudeImageClassifier } from './kitchen-crouton.js';
+import Anthropic from '@anthropic-ai/sdk';
 import { Receipts } from './receipts.js';
 import { registerReceiptRoutes, type SureTxn } from './receipts-routes.js';
 import { claudeReceiptLlm } from './receipts-extract.js';
@@ -1012,8 +1014,29 @@ const kitchenMirror = kitchenAlexaEntity
     call: (d, sv, data) => ha.callService(d, sv, data),
   }, kitchenMirrorList(kitchen, kitchenCatalog, kitchenAskClaude), () => kitchenCatalog.setting('alexa_mirror') === 'on')
   : null;
+/* Crouton "Rebuild": its own Claude readers, metered per day (endpoint
+   `rebuild`) and held to a day cap (CASA_KITCHEN_REBUILD_DAILY_TOKEN_CAP,
+   default the normalise cap). The client is wrapped so every call is counted. */
+const kitchenRebuildClient = (() => {
+  if (!env.anthropicKey) return null;
+  const real = new Anthropic({ apiKey: env.anthropicKey, maxRetries: 1, timeout: 90_000 });
+  return { messages: { create: async (...a: Parameters<typeof real.messages.create>) => {
+    try {
+      const m = await real.messages.create(...a) as Anthropic.Message;
+      kitchenCatalog.meter('anthropic', 'rebuild', m.usage ?? {});
+      return m;
+    } catch (e) { kitchenCatalog.meter('anthropic', 'rebuild', { error: true }); throw e; }
+  } } } as unknown as Anthropic;
+})();
+const kitchenRebuildCap = Number(process.env.CASA_KITCHEN_REBUILD_DAILY_TOKEN_CAP) || env.kitchenNormalizeDailyTokenCap;
 registerKitchenRoutes(app, {
   kitchen, audit,
+  rebuild: {
+    llm: kitchenRebuildClient ? claudeRecipeLlm({ apiKey: env.anthropicKey, model: env.kitchenModel, client: kitchenRebuildClient }) : null,
+    cleanup: claudeCleanupLlm({ client: kitchenRebuildClient, model: env.kitchenModel }),
+    classify: claudeImageClassifier({ client: kitchenRebuildClient, model: env.kitchenModel }),
+    budget: () => kitchenCatalog.tokensToday('anthropic', 'rebuild') < kitchenRebuildCap,
+  },
   surfaceAllowed: (role) => canSurface(policy, role, kitchenSurface()).allow,
   llm: () => kitchenLlm,
   alexa: kitchenAlexaEntity ? { entity: kitchenAlexaEntity, call: (d, sv, data) => ha.callService(d, sv, data) } : null,

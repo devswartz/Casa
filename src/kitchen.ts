@@ -622,6 +622,12 @@ export class Kitchen {
         text TEXT, servings REAL, added_by TEXT NOT NULL, created_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS kitchen_plan_date ON kitchen_plan(date);
+      CREATE TABLE IF NOT EXISTS kitchen_crouton_seen (
+        key TEXT PRIMARY KEY, recipe_id INTEGER NOT NULL REFERENCES kitchen_recipes(id) ON DELETE CASCADE
+      );
+      CREATE TABLE IF NOT EXISTS kitchen_rebuild_cache (
+        key TEXT PRIMARY KEY, value TEXT NOT NULL, created_at TEXT NOT NULL
+      );
     `);
     this.db.pragma('foreign_keys = ON');
   }
@@ -649,6 +655,23 @@ export class Kitchen {
         return words.every((w) => hay.includes(w));
       })
       .map(({ ing: _ing, ...r }) => r);
+  }
+
+  /** Crouton keys (title + source as exported) of imported recipes that still exist: a rebuilt recipe may carry another title. */
+  croutonKeys(): string[] {
+    return (this.db.prepare('SELECT key FROM kitchen_crouton_seen').all() as Array<{ key: string }>).map((r) => r.key);
+  }
+  markCrouton(key: string, recipeId: number): void {
+    this.db.prepare('INSERT OR REPLACE INTO kitchen_crouton_seen (key, recipe_id) VALUES (?, ?)').run(key, recipeId);
+  }
+  /** Rebuild results by content hash, so a repeat run (or a new session of the same export) costs nothing. */
+  cacheGet(key: string): unknown | null {
+    const r = this.db.prepare('SELECT value FROM kitchen_rebuild_cache WHERE key = ?').get(key) as { value: string } | undefined;
+    if (!r) return null;
+    try { return JSON.parse(r.value); } catch { return null; }
+  }
+  cachePut(key: string, value: unknown): void {
+    this.db.prepare('INSERT OR REPLACE INTO kitchen_rebuild_cache (key, value, created_at) VALUES (?, ?, ?)').run(key, JSON.stringify(value), new Date().toISOString());
   }
 
   /** Title and source of every recipe (for Crouton's de-duplication). */

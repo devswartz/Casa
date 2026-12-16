@@ -11,7 +11,7 @@ import sharp from 'sharp';
 import { tmpDir } from './tmp.mjs';
 import { Kitchen } from '../dist/kitchen.js';
 import { registerKitchenRoutes } from '../dist/kitchen-routes.js';
-import { parseCrumb, dedupeKey, extractCrumbs, CrumbError } from '../dist/kitchen-crouton.js';
+import { parseCrumb, dedupeKey, extractCrumbs, CrumbError, DomainGate, compareDrafts, recipeAsText, imageKindOf } from '../dist/kitchen-crouton.js';
 
 const FX = new URL('./fixtures/crouton/', import.meta.url).pathname;
 const fx = (n) => readFileSync(join(FX, n));
@@ -41,7 +41,7 @@ function zip(files, { store = false, badCrc = false } = {}) {
   end.writeUInt32LE(dir.length, 12); end.writeUInt32LE(off, 16);
   return Buffer.concat([...parts, dir, end]);
 }
-const png = () => sharp({ create: { width: 20, height: 12, channels: 3, background: '#c33' } }).png().toBuffer();
+const png = (n = 0) => sharp({ create: { width: 20 + n, height: 12, channels: 3, background: '#c33' } }).png().toBuffer();
 
 test('parseCrumb: maps ingredients, sections, steps, times, source and notes', () => {
   const c = parseCrumb(fxJson('soup.crumb'));
@@ -113,7 +113,7 @@ test('extractCrumbs: streams deflated and stored entries, skips junk, checks CRC
 
 /* ------------------------------------------------------------- routes */
 
-async function app({ closed = false } = {}) {
+async function app({ closed = false, rebuild, fetch: fetchImpl } = {}) {
   const dir = tmpDir('casa-kitchen-');
   const kitchen = new Kitchen({ dataDir: dir });
   const f = Fastify();
@@ -122,7 +122,7 @@ async function app({ closed = false } = {}) {
     const who = req.headers['x-who'] ?? 'devon';
     req.principal = { user: who, role: who === 'devon' ? 'admin' : 'member', device: 'test' };
   });
-  registerKitchenRoutes(f, { kitchen, audit: { log: (e) => audit.push(e) }, surfaceAllowed: () => !closed, llm: () => null, alexa: null });
+  registerKitchenRoutes(f, { kitchen, audit: { log: (e) => audit.push(e) }, surfaceAllowed: () => !closed, llm: () => null, alexa: null, fetch: fetchImpl, rebuild });
   await f.ready();
   const call = async (method, url, payload, headers = {}) => {
     const r = await f.inject({ method, url, payload, headers });
@@ -207,4 +207,217 @@ test('crouton routes: bad input is a plain error, sessions are validated, closed
   const closed = await app({ closed: true });
   assert.equal((await closed.call('POST', U, Buffer.from('{}'), OCT)).status, 404);
   assert.equal((await closed.call('GET', `${U}/${'a'.repeat(24)}`)).status, 404);
+});
+
+
+/* ------------------------------------------------------------ rebuild */
+
+const ld = (o) => `<html><head><script type="application/ld+json">${JSON.stringify({ '@context': 'https://schema.org', '@type': 'Recipe', ...o })}</script></head><body></body></html>`;
+const html = (body) => new Response(body, { status: 200, headers: { 'content-type': 'text/html' } });
+const model = (o) => ({ is_recipe: true, reason: '', title: 'T', description: null, servings: null, yield_text: null, prep_min: null, cook_min: null, total_min: null, tags: [], notes: null, ...o });
+const lines = (...t) => t.map((text) => ({ text, group: null }));
+const crumb = (name, extra = {}) => JSON.stringify({
+  name, uuid: name, images: [],
+  ingredients: [{ order: 0, ingredient: { name: 'flour' }, quantity: { quantityType: 'CUP', amount: 2 } }, { order: 1, ingredient: { name: 'sugr' }, quantity: { quantityType: 'CUP', amount: 1 } }, { order: 2, ingredient: { name: 'eggs' }, quantity: { quantityType: 'ITEM', amount: 2 } }],
+  steps: [{ order: 0, isSection: false, step: 'Mix evrything. Bake it.' }],
+  ...extra,
+});
+
+function fakes({ budget = () => true } = {}) {
+  const calls = { fetch: [], llm: [], cleanup: [], classify: 0 };
+  const answer = { v: { type: 'recipe_text', confidence: 0.95 } };
+  const fetch = async (url) => {
+    calls.fetch.push(url);
+    if (url.includes('good.example')) return html(ld({ name: 'Tomato Soup Deluxe', recipeIngredient: ['2 lb tomatoes', '1 tbsp olive oil', '1 tsp salt', '1 cup stock'], recipeInstructions: ['Chop.', 'Simmer.', 'Blend.'], prepTime: 'PT10M', cookTime: 'PT30M', recipeYield: '4' }));
+    if (url.includes('weird.example')) return html(ld({ name: 'Completely Unrelated Pancakes', recipeIngredient: Array.from({ length: 14 }, (_, i) => `${i + 1} thing`), recipeInstructions: ['Do.'] }));
+    if (url.includes('dead.example')) return new Response('no', { status: 404 });
+    return new Response('x', { status: 500 });
+  };
+  const llm = async (input) => { calls.llm.push(input.kind); return model({ title: 'Card Cake', ingredients: lines('1 cup flour', '1 cup sugar', '2 eggs'), steps: lines('Mix.', 'Bake.') }); };
+  const cleanup = async (text) => {
+    calls.cleanup.push(text);
+    return model({ title: 'Plain Cake', ingredients: lines('2 cups flour', '1 cup sugar', '2 eggs'), steps: lines('Mix everything.', 'Bake it.') });
+  };
+  const classify = async () => { calls.classify++; return answer.v; };
+  return { calls, answer, rebuild: { llm, cleanup, classify, budget, gapMs: 0, concurrency: 4 }, fetch };
+}
+const JSONH = { 'content-type': 'application/json' };
+async function waitDone(call, session) {
+  for (let i = 0; i < 200; i++) {
+    const r = await call('GET', `${U}/${session}/rebuild`);
+    if (r.body.progress.queued + r.body.progress.running === 0) return r.body;
+    await new Promise((r2) => setTimeout(r2, 10));
+  }
+  throw new Error('rebuild did not finish');
+}
+
+test('compareDrafts + recipeAsText + DomainGate', async () => {
+  const orig = parseCrumb(JSON.parse(crumb('Tomato Soup', { duration: 10, cookingDuration: 30 }))).recipe;
+  const same = { title: 'Tomato Soup', servings: null, prep_min: 10, cook_min: 30, total_min: 40, ingredients: [1, 2, 3], steps: [1] };
+  assert.deepEqual(compareDrafts(orig, same, 'json-ld').flags, []);
+  assert.equal(compareDrafts(orig, same, 'json-ld').sane, true);
+  const odd = compareDrafts(orig, { ...same, title: 'Pancakes', ingredients: new Array(12).fill(1) }, 'json-ld');
+  assert.equal(odd.sane, false);
+  assert.ok(odd.flags.some((f) => /ingredients 3 → 12/.test(f)));
+  assert.ok(odd.flags.some((f) => /title/.test(f)));
+  assert.equal(compareDrafts(orig, { ...same, steps: [] }, 'json-ld').sane, false, 'a rebuild with no steps is not sane');
+  assert.equal(compareDrafts(orig, { ...same, ingredients: [1, 2, 3, 4, 5] }, 'claude-cleanup').sane, false, 'a cleanup may not add ingredients');
+  assert.match(recipeAsText(orig), /Ingredients:\n- 2 cup flour/);
+
+  let t = 0; const slept = [];
+  const g = new DomainGate(3000, () => t, async (ms) => { slept.push(ms); t += ms; });
+  const order = [];
+  await Promise.all([g.run('a.com', async () => { order.push('a1'); }), g.run('a.com', async () => { order.push('a2'); }), g.run('b.com', async () => { order.push('b1'); })]);
+  assert.deepEqual(order, ['a1', 'a2', 'b1'].sort((x, y) => order.indexOf(x) - order.indexOf(y)));
+  assert.ok(order.indexOf('a1') < order.indexOf('a2'));
+  assert.ok(slept.some((ms) => ms >= 2990), 'the second request to a site waits the gap');
+});
+
+test('rebuild: link → JSON-LD, card photo → vision, bare text → cleanup, dead link falls back; nothing replaced until accepted; cached', async () => {
+  const f = fakes();
+  const { kitchen, call, audit } = await app({ rebuild: f.rebuild, fetch: f.fetch });
+  const photo = (await png()).toString('base64');
+  const z = zip([
+    ['a.crumb', crumb('Tomato Soup', { webLink: 'https://good.example/soup' })],
+    ['b.crumb', crumb('Cake From A Card', { images: [photo] })],
+    ['c.crumb', crumb('Plain Cake')],
+    ['d.crumb', crumb('Dead Link Cake', { webLink: 'https://dead.example/x' })],
+    ['e.crumb', crumb('Mix Up', { webLink: 'https://weird.example/y' })],
+  ]);
+  const up = await call('POST', U, z, OCT);
+  const S = up.body.session;
+  assert.equal(up.body.rebuild_available, true);
+  const start = await call('POST', `${U}/${S}/rebuild`, {}, JSONH);
+  assert.equal(start.body.queued, 5);
+  const prog = await waitDone(call, S);
+  assert.deepEqual(prog.progress, { total: 5, done: 5, failed: 0, running: 0, queued: 0 });
+  const by = Object.fromEntries(prog.items.map((i, n) => [n, i]));
+  assert.deepEqual(prog.items.map((i) => i.via), ['json-ld', 'claude-vision', 'claude-cleanup', 'claude-cleanup', 'json-ld']);
+  assert.deepEqual(f.calls.llm, ['image']);
+  assert.equal(f.calls.cleanup.length, 2);
+  assert.match(f.calls.cleanup[0], /Mix evrything/, 'the cleanup sees the Crouton text');
+  assert.deepEqual(prog.items.map((i) => i.sane), [true, true, true, true, false], 'the odd page (14 ingredients, other title) is not sane');
+  assert.ok(prog.items[0].flags.some((x) => /ingredients 3 → 4/.test(x)));
+
+  const item = await call('GET', `${U}/${S}/item/c1.crumb`);
+  assert.equal(item.body.original.title, 'Tomato Soup');
+  assert.equal(item.body.rebuilt.title, 'Tomato Soup Deluxe');
+  assert.equal(item.body.rebuilt.ingredients.length, 4);
+  assert.equal((await call('GET', `${U}/${S}/item/..%2Fx`)).status, 404);
+
+  assert.equal(kitchen.listRecipes('devon').length, 0, 'rebuilding saves nothing');
+  // Default commit imports the ORIGINALS; pick the rebuilt one for the first and "accept sane" for the rest.
+  const done = await call('POST', `${U}/${S}/commit`, { choices: { 'c1.crumb': 'rebuilt' }, accept_sane: true }, JSONH);
+  assert.equal(done.status, 200);
+  assert.equal(done.body.imported, 5);
+  assert.equal(done.body.rebuilt, 4, 'four sane ones rebuilt; the odd one stays original');
+  const titles = kitchen.listRecipes('devon').map((r) => r.title).sort();
+  assert.deepEqual(titles, ['Card Cake', 'Mix Up', 'Plain Cake', 'Plain Cake', 'Tomato Soup Deluxe'].sort());
+  const soup = kitchen.getRecipe(done.body.ids[0], 'devon');
+  assert.equal(soup.ingredients.length, 4);
+  assert.equal(soup.source_url, 'https://good.example/soup');
+  assert.ok(audit.some((a) => a.method.includes('rebuild')));
+
+  // Re-uploading the same export is idempotent even though titles changed (the Crouton key is remembered).
+  const up2 = await call('POST', U, z, OCT);
+  assert.equal(up2.body.summary.new, 0);
+  assert.equal(up2.body.summary.existing, 5);
+
+  // Cache: a fresh session for the same files costs no fetch and no model call.
+  const f2 = fakes();
+  const g = await app({ rebuild: f2.rebuild, fetch: f2.fetch });
+  const u3 = await g.call('POST', U, z, OCT);
+  await g.call('POST', `${U}/${u3.body.session}/rebuild`, {}, JSONH);
+  await waitDone(g.call, u3.body.session);
+  const fetched = f2.calls.fetch.length;
+  g.kitchen; // same db: ask again with force through the cache
+  await g.call('POST', `${U}/${u3.body.session}/rebuild`, { force: true }, JSONH);
+  const p2 = await waitDone(g.call, u3.body.session);
+  assert.equal(f2.calls.fetch.length, fetched, 'cached: no second fetch');
+  assert.ok(p2.items.every((i) => i.cached));
+});
+
+test('rebuild: budget exhausted fails LLM steps visibly, JSON-LD still works; no key explains itself; commit waits for a running rebuild', async () => {
+  const f = fakes({ budget: () => false });
+  const { call } = await app({ rebuild: f.rebuild, fetch: f.fetch });
+  const z = zip([['a.crumb', crumb('Tomato Soup', { webLink: 'https://good.example/soup' })], ['c.crumb', crumb('Plain Cake')]]);
+  const S = (await call('POST', U, z, OCT)).body.session;
+  await call('POST', `${U}/${S}/rebuild`, {}, JSONH);
+  const prog = await waitDone(call, S);
+  assert.deepEqual(prog.items.map((i) => i.state), ['done', 'failed']);
+  assert.match(prog.items[1].error, /budget/);
+  assert.equal(f.calls.llm.length + f.calls.cleanup.length, 0, 'no model call over budget');
+  const bad = await call('POST', `${U}/${S}/commit`, { choices: { 'c2.crumb': 'rebuilt' } }, JSONH);
+  assert.equal(bad.body.imported, 1);
+  assert.deepEqual(bad.body.failed.map((x) => x.reason), ['There is no rebuilt version of this recipe.']);
+
+  const none = await app({ rebuild: { llm: null, cleanup: null, budget: () => true, gapMs: 0 }, fetch: f.fetch });
+  const S2 = (await none.call('POST', U, z, OCT)).body.session;
+  await none.call('POST', `${U}/${S2}/rebuild`, {}, JSONH);
+  const p3 = await waitDone(none.call, S2);
+  assert.match(p3.items[1].error, /ANTHROPIC_API_KEY/);
+
+  const off = await app({});
+  const S3 = (await off.call('POST', U, z, OCT)).body.session;
+  assert.equal((await off.call('POST', `${U}/${S3}/rebuild`, {}, JSONH)).status, 503);
+});
+
+
+test('imageKindOf: confident answers pass; low confidence or junk is an unsure dish photo', () => {
+  assert.deepEqual(imageKindOf({ type: 'recipe_text', confidence: 0.9 }), { type: 'recipe_text', confidence: 0.9, unsure: false, note: 'A photo of the recipe itself.' });
+  assert.equal(imageKindOf({ type: 'dish_photo', confidence: 0.99 }).type, 'dish_photo');
+  const low = imageKindOf({ type: 'recipe_text', confidence: 0.5 });
+  assert.equal(low.type, 'dish_photo'); assert.equal(low.unsure, true); assert.match(low.note, /Not sure/);
+  for (const junk of [null, 'x', {}, { type: 'menu', confidence: 1 }, { type: 'recipe_text' }]) {
+    const k = imageKindOf(junk);
+    assert.equal(k.type, 'dish_photo'); assert.equal(k.unsure, true);
+  }
+});
+
+test('rebuild: a dish photo is never a text source; unsure counts as a dish photo; recipe-text picture is not the recipe photo; classification cached', async () => {
+  const f = fakes();
+  const { kitchen, call } = await app({ rebuild: f.rebuild, fetch: f.fetch });
+  const photo = (await png()).toString('base64');
+  const z = zip([['b.crumb', crumb('Cake', { images: [photo] })]]);
+  const run = async (answer, force) => {
+    f.answer.v = answer;
+    const S = (await call('POST', U, z, OCT)).body.session;
+    await call('POST', `${U}/${S}/rebuild`, { force }, JSONH);
+    const p = await waitDone(call, S);
+    return { S, p, item: (await call('GET', `${U}/${S}/item/c1.crumb`)).body };
+  };
+  const dish = await run({ type: 'dish_photo', confidence: 0.95 }, true);
+  assert.equal(dish.p.items[0].via, 'claude-cleanup');
+  assert.equal(dish.p.items[0].image.type, 'dish_photo');
+  assert.deepEqual(f.calls.llm, [], 'no vision call for a dish photo');
+  assert.equal(f.calls.classify, 1);
+
+  const again = await run({ type: 'recipe_text', confidence: 0.95 }, true);
+  assert.equal(f.calls.classify, 1, 'classification is cached by the picture');
+  assert.equal(again.p.items[0].image.type, 'dish_photo');
+
+  // A different picture (new bytes) is classified afresh: unsure → dish photo, with a note.
+  const other = (await png(7)).toString('base64');
+  const z2 = zip([['b.crumb', crumb('Cake 2', { images: [other] })]]);
+  f.answer.v = { type: 'recipe_text', confidence: 0.4 };
+  const S2 = (await call('POST', U, z2, OCT)).body.session;
+  await call('POST', `${U}/${S2}/rebuild`, {}, JSONH);
+  const p2 = await waitDone(call, S2);
+  assert.equal(p2.items[0].image.unsure, true);
+  assert.match(p2.items[0].image.note, /dish photo/);
+  assert.equal(p2.items[0].via, 'claude-cleanup');
+
+  // Recipe-text picture (a third picture) → vision, and it is not saved as the recipe's photo.
+  const third = (await png(11)).toString('base64');
+  const z3 = zip([['b.crumb', crumb('Card', { images: [third] })]]);
+  f.answer.v = { type: 'recipe_text', confidence: 0.9 };
+  const S3 = (await call('POST', U, z3, OCT)).body.session;
+  await call('POST', `${U}/${S3}/rebuild`, {}, JSONH);
+  const p3 = await waitDone(call, S3);
+  assert.equal(p3.items[0].via, 'claude-vision');
+  assert.equal(p3.items[0].image.type, 'recipe_text');
+  const done = await call('POST', `${U}/${S3}/commit`, { choices: { 'c1.crumb': 'rebuilt' } }, JSONH);
+  assert.equal(done.body.imported, 1);
+  const r = kitchen.getRecipe(done.body.ids[0], 'devon');
+  assert.ok(!r.image_url, 'the recipe-text picture is not the recipe photo');
 });
