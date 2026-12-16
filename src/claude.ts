@@ -50,6 +50,7 @@ import { Handoffs, type HandoffTimeouts } from './handoff.js';
 import { agentJobsDone, deletedIds, migrateArchive, setArchived, treeOf, withHiddenProjects } from './claude-archive.js';
 import { migrateGroups, projectLeads, topLeadOf } from './claude-groups.js';
 import { forecastOf, forecastPush, type Forecast } from './claude-forecast.js';
+import { paceSummary, allowancesOf } from './pace-summary.js';
 import { accountsView, routingOf, ACCOUNT_STALE_MS, type Routing } from './account-view.js';
 import { needsView } from './claude-needs.js';
 import { codeStatus, type BuildInfo, type RunnerCode } from './build-info.js';
@@ -2465,6 +2466,8 @@ export class ClaudeHub {
         // The router's demand level and pace words, only while it is online (an offline runner's would be stale).
         routing: c?.hello ? (h?.accounts?.routing ?? null) : null,
         forecast: c?.hello ? (h?.accounts?.forecast ?? null) : null,
+        // The runner's measured allowances (work = 1), read by src/pace-summary.ts; absent from an older runner.
+        allowances: c?.hello ? ((h?.accounts as any)?.allowances ?? null) : null,
         accounts: en.accounts.map((name) => {
           const s = h?.accounts?.accounts.find((x) => x.name === name);
           return { name, token: s?.token ?? null, token_state: tokenStateOf(s), checked: s?.checked ?? null, fault: s?.fault ?? null, usage: this.usage.get(name) ?? s?.usage ?? null };
@@ -2489,6 +2492,7 @@ export class ClaudeHub {
         accounts: r.accounts.map((a) => ({ ...a, limits: limitsOf(a.name) })),
       })),
       accounts,
+      pace: paceSummary(accounts, runners.map((r) => r.forecast).find((f) => f && typeof f === 'object' && 'warn' in f && (f as any).warn) ?? runners.find((r) => r.forecast)?.forecast ?? null, now, allowancesOf(runners.map((r: any) => r.allowances))),
       needs: needsView(this.store.db, now),
       account_stale_ms: ACCOUNT_STALE_MS,
       ...(() => { const l = this.store.listTrunc(); return { sessions: l.rows, sessions_truncated: l.truncated }; })(),

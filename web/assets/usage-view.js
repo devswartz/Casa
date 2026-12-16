@@ -13,7 +13,7 @@
  *     checked against the page surface); every other bar is one hue, and
  *     identity is always also a label.
  */
-import { esc } from './parts.js?v=90';
+import { esc } from './parts.js?v=91';
 
 export const pct = (x, d = 0) => (x == null || !Number.isFinite(x) ? '—' : `${(100 * x).toFixed(d)}%`);
 export const ktok = (n) => (n == null ? '—' : n >= 1e6 ? `${(n / 1e6).toFixed(2)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}K` : String(Math.round(n)));
@@ -480,13 +480,14 @@ export function accountUsageCardsHtml(ov, now = Date.now()) {
  * clickable block opens Usage. '' when Claude is not available here at all; a
  * visible "Usage unavailable" when it is but there is nothing to show.
  */
+import { paceChipHtml } from './pace-view.js?v=91';
 export function sideUsageHtml(ov, now = Date.now(), available = true) {
   if (!available) return '';
   const accts = ov?.accounts || [];
   const wrap = (inner) => `<div class="sidehub" data-usage role="button" tabindex="0" aria-label="Claude usage, details">${inner}</div>`;
   if (!accts.length) return wrap('<p class="shnone">Usage unavailable</p>');
   const staleMs = ov.account_stale_ms || 30 * 60_000;
-  return wrap(accts.map((a) => {
+  return wrap(paceChipHtml(ov) + accts.map((a) => {
     const stale = a.as_of != null && now - a.as_of > staleMs;
     const bad = (a.problems || []).length;
     const tone = bad ? 'bad' : a.online ? 'on' : 'off';
