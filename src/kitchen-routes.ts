@@ -5,6 +5,8 @@ import type { Principal } from './auth.js';
 import type { Audit } from './audit.js';
 import { CATEGORIES, Kitchen, KitchenError, isIsoDate, mondayOf, parseIngredientLine, formatQty } from './kitchen.js';
 import { fetchImage, importFromPhoto, importFromUrl, storePhoto, type FetchLike, type RecipeLlm } from './kitchen-import.js';
+import type { KitchenCatalog } from './kitchen-catalog.js';
+import { registerCatalogRoutes, type CatalogRouteDeps } from './kitchen-catalog-routes.js';
 
 const UPLOAD_MAX = 12 * 1024 * 1024;
 const IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'image/heic', 'image/heif', 'image/gif', 'application/octet-stream'];
@@ -23,6 +25,14 @@ export function registerKitchenRoutes(app: FastifyInstance, deps: {
   fetch?: FetchLike;
   /** "Send to Alexa list": the HA todo entity and a service caller; null hides it. */
   alexa: { entity: string; call: (domain: string, service: string, data: Record<string, unknown>) => Promise<{ status: number; body: unknown }> } | null;
+  /** The catalogue (items, stores, prices, rich list rows); absent = the plain list of before. */
+  catalog?: KitchenCatalog;
+  /** After list changes: ask Claude about unmatched rows, nudge the Alexa mirror. */
+  after?: { added: (ids: number[]) => void; changed: () => void };
+  /** The Alexa mirror (null when no Alexa list is configured). */
+  mirror?: CatalogRouteDeps['mirror'];
+  /** Ask Claude about unmatched rows now; null when there is no key. */
+  normalize?: CatalogRouteDeps['normalize'];
 }): void {
   const { kitchen, audit } = deps;
   const who = (req: FastifyRequest) => (req as any).principal as Principal;
@@ -149,7 +159,23 @@ export function registerKitchenRoutes(app: FastifyInstance, deps: {
 
   /* --------------------------------------------------------- shopping */
 
-  const listView = () => ({ items: kitchen.shopping(), categories: CATEGORIES, alexa: !!deps.alexa });
+  const listView = () => {
+    const raw = kitchen.shopping();
+    const cat = deps.catalog;
+    if (!cat) return { items: raw, categories: CATEGORIES, alexa: !!deps.alexa };
+    return {
+      items: cat.decorate(raw), categories: CATEGORIES, alexa: !!deps.alexa,
+      stores: cat.stores(), totals: cat.storeTotals(raw as any), mirror: deps.mirror?.state() ?? null,
+    };
+  };
+  /** Rows were added: stamp their origin, match them, place them; then Claude and Alexa (in the background). */
+  const added = (origin: string, user: string) => {
+    if (!deps.catalog) return;
+    const unmatched = deps.catalog.afterAdd(origin, user);
+    deps.after?.added(unmatched);
+    deps.after?.changed();
+  };
+  const changed = () => deps.after?.changed();
 
   app.get('/api/v1/kitchen/shopping', guard(async () => listView()));
 
@@ -169,27 +195,49 @@ export function registerKitchenRoutes(app: FastifyInstance, deps: {
     }
     if (!lines.length) return reply.code(400).send({ error: 'Type what to add.' });
     const r = kitchen.addToShopping(lines, p.user);
+    added(b.origin === 'api' ? 'api' : 'ui', p.user);
     log(p, 'POST /api/v1/kitchen/shopping', lines.map((l) => l.name).join(', ').slice(0, 300), r);
     return { ...listView(), ...r };
   }));
 
   app.patch('/api/v1/kitchen/shopping/:id', guard(async (req, reply, p) => {
     const id = idOf(req.params.id);
-    const it = id ? kitchen.patchItem(id, req.body ?? {}, p.user) : null;
-    if (!it) return notFound(reply);
-    log(p, 'PATCH /api/v1/kitchen/shopping/:id', `${id} ${it.name}`, req.body ?? {});
+    const b = req.body ?? {};
+    const before = id ? kitchen.getItem(id) : null;
+    const it = id ? kitchen.patchItem(id, b, p.user) : null;
+    if (!it || !before) return notFound(reply);
+    const cat = deps.catalog;
+    if (cat) {
+      if (b.checked !== undefined && b.checked !== before.checked) cat.event(id!, p.user, 'ui', 'checked', { checked: it.checked });
+      for (const k of ['name', 'qty', 'unit', 'note', 'category'] as const) {
+        if (b[k] !== undefined && (it as any)[k] !== (before as any)[k]) cat.event(id!, p.user, 'ui', k === 'qty' || k === 'unit' ? 'qty' : 'edited', { field: k, from: (before as any)[k], to: (it as any)[k] });
+      }
+      if (b.name !== undefined && it.name !== before.name) cat.rematch(id!, p.user);
+      if (b.store_id !== undefined) cat.setStore(id!, b.store_id, p.user);
+      if (b.product_id !== undefined) cat.setProduct(id!, b.product_id, p.user);
+      if (b.checked === false && before.checked) cat.assign(id!);
+      if (b.qty !== undefined || b.unit !== undefined) cat.assign(id!);
+    }
+    changed();
+    log(p, 'PATCH /api/v1/kitchen/shopping/:id', `${id} ${it.name}`, b);
     return listView();
   }));
 
   app.delete('/api/v1/kitchen/shopping/:id', guard(async (req, reply, p) => {
     const id = idOf(req.params.id);
+    const it = id ? kitchen.getItem(id) : null;
     if (!id || !kitchen.removeItem(id)) return notFound(reply);
+    deps.catalog?.event(id, p.user, 'ui', 'removed', { name: it?.name });
+    changed();
     log(p, 'DELETE /api/v1/kitchen/shopping/:id', String(id));
     return listView();
   }));
 
   app.post('/api/v1/kitchen/shopping/clear-checked', guard(async (_req, _reply, p) => {
+    const gone = kitchen.shopping().filter((i) => i.checked);
     const removed = kitchen.clearChecked();
+    for (const i of gone) deps.catalog?.event(i.id, p.user, 'ui', 'removed', { name: i.name, cleared: true });
+    changed();
     log(p, 'POST /api/v1/kitchen/shopping/clear-checked', 'list', { removed });
     return { ...listView(), removed };
   }));
@@ -200,12 +248,14 @@ export function registerKitchenRoutes(app: FastifyInstance, deps: {
     if (servings !== null && !(Number.isFinite(servings) && servings > 0)) return reply.code(400).send({ error: 'servings must be a positive number' });
     const r = id ? kitchen.addRecipeToShopping(id, servings, p.user) : null;
     if (!r) return notFound(reply);
+    added('recipe', p.user);
     log(p, 'POST /api/v1/kitchen/shopping/from-recipe', String(id), { servings, ...r });
     return { ...listView(), ...r };
   }));
 
   app.post('/api/v1/kitchen/shopping/send-alexa', guard(async (_req, reply, p) => {
     if (!deps.alexa) return reply.code(409).send({ error: 'The Alexa list is not set up (CASA_KITCHEN_ALEXA_TODO).' });
+    if (deps.mirror?.state().on) return reply.code(409).send({ error: 'The Alexa mirror is on and keeps the Alexa list up to date by itself.' });
     const todo = kitchen.shopping().filter((i) => !i.checked && !i.alexa_sent_at);
     const sent: number[] = [];
     let failure: string | null = null;
@@ -254,8 +304,13 @@ export function registerKitchenRoutes(app: FastifyInstance, deps: {
     if (!isIsoDate(w)) return reply.code(400).send({ error: 'week must be YYYY-MM-DD' });
     const r = kitchen.weekToShopping(w, p.user);
     if (r.recipes === 0) return reply.code(409).send({ error: 'No recipes are planned that week (free-text meals have no ingredients).' });
+    added('plan', p.user);
     log(p, 'POST /api/v1/kitchen/plan/to-shopping', mondayOf(w), r);
     return { ...listView(), ...r };
   }));
 
+
+  if (deps.catalog) {
+    registerCatalogRoutes(app, { catalog: deps.catalog, guard: guard as any, log, listView, changed: () => changed(), normalize: deps.normalize ?? null, mirror: deps.mirror ?? null });
+  }
 }

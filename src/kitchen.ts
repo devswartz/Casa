@@ -766,6 +766,14 @@ export class Kitchen {
     })();
   }
 
+  /** One new row as given, never merged (the Alexa mirror keeps one Casa row per Alexa item). */
+  insertRow(l: { name: string; qty: number | null; unit: string | null; note?: string | null }, user: string): number {
+    const name = str(l.name, 200) ?? 'item';
+    const r = this.db.prepare('INSERT INTO kitchen_shopping (name, qty, unit, note, category, added_by, added_at, sources) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(name, l.qty, l.unit, l.note ?? null, categoryFor(name), user, new Date().toISOString(), '[]');
+    return Number(r.lastInsertRowid);
+  }
+
   patchItem(id: number, b: { checked?: unknown; name?: unknown; qty?: unknown; unit?: unknown; category?: unknown; note?: unknown }, user: string): ShoppingItem | null {
     const it = this.getItem(id);
     if (!it) return null;

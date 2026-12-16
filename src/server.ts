@@ -48,6 +48,9 @@ import { Receipts } from './receipts.js';
 import { registerReceiptRoutes, type SureTxn } from './receipts-routes.js';
 import { claudeReceiptLlm } from './receipts-extract.js';
 import { sure } from './upstreams.js';
+import { KitchenCatalog } from './kitchen-catalog.js';
+import { claudeNormalizeLlm, normalizePending } from './kitchen-normalize.js';
+import { AlexaMirror, kitchenMirrorList, readTodo } from './kitchen-alexa.js';
 import { Messages } from './messages.js';
 import { registerMessageRoutes } from './messages-routes.js';
 import { LiveActivities } from './live.js';
@@ -991,11 +994,37 @@ const imSocket = imessageSocket(imessage, (request) => {
 const kitchen = new Kitchen({ dataDir: env.dataDir });
 const kitchenSurface = () => (policy.surfaces as Record<string, unknown>)['kitchen'] ? 'kitchen' : 'home';
 const kitchenLlm = claudeRecipeLlm({ apiKey: env.anthropicKey, model: env.kitchenModel });
+/* Catalogue, stores, prices and rich list rows; Claude suggests matches for
+   words it cannot place (a person confirms); the Alexa list is a thin
+   two-way mirror, switched on in the Shopping tab (kitchen_settings). */
+const kitchenCatalog = new KitchenCatalog(kitchen.db);
+const kitchenNormalizeLlm = claudeNormalizeLlm({ apiKey: env.anthropicKey, model: env.kitchenModel });
+const kitchenNormalize = (ids?: number[]) => normalizePending(kitchenCatalog, kitchenNormalizeLlm, { model: env.kitchenModel, dailyTokenCap: env.kitchenNormalizeDailyTokenCap, ids });
+const kitchenAskClaude = (ids: number[]) => {
+  if (!ids.length) return;
+  kitchenNormalize(ids).catch((e) => app.log.warn({ err: String(e) }, 'kitchen normalise failed'));
+};
+const kitchenAlexaEntity = env.kitchenAlexaTodo;
+const kitchenMirror = kitchenAlexaEntity
+  ? new AlexaMirror(kitchen.db, {
+    entity: kitchenAlexaEntity,
+    list: () => readTodo((t, payload, ms) => ha.request(t, payload, ms), kitchenAlexaEntity),
+    call: (d, sv, data) => ha.callService(d, sv, data),
+  }, kitchenMirrorList(kitchen, kitchenCatalog, kitchenAskClaude), () => kitchenCatalog.setting('alexa_mirror') === 'on')
+  : null;
 registerKitchenRoutes(app, {
   kitchen, audit,
   surfaceAllowed: (role) => canSurface(policy, role, kitchenSurface()).allow,
   llm: () => kitchenLlm,
-  alexa: env.kitchenAlexaTodo ? { entity: env.kitchenAlexaTodo, call: (d, sv, data) => ha.callService(d, sv, data) } : null,
+  alexa: kitchenAlexaEntity ? { entity: kitchenAlexaEntity, call: (d, sv, data) => ha.callService(d, sv, data) } : null,
+  catalog: kitchenCatalog,
+  after: { added: kitchenAskClaude, changed: () => kitchenMirror?.poke() },
+  normalize: kitchenNormalizeLlm ? kitchenNormalize : null,
+  mirror: kitchenMirror ? {
+    sync: () => kitchenMirror.sync(),
+    state: () => kitchenMirror.state(),
+    setOn: (on, user) => kitchenCatalog.setSetting('alexa_mirror', on ? 'on' : 'off', user),
+  } : null,
 });
 /* Receipts (docs/receipts.md): one record of what was bought, feeding the
    Kitchen (paid prices) and Money (categories, bank link). Everyone the
@@ -1241,6 +1270,13 @@ interface Client {
 }
 const clients = new Set<Client>();
 
+/* Alexa's list changed in HA (someone spoke to Alexa): sync soon; a slow
+   tick catches anything the state event did not show (the entity's state
+   is only the open count, so a rename or a swap can leave it unchanged). */
+if (kitchenMirror) {
+  ha.onState((state: HaState) => { if (state.entity_id === kitchenAlexaEntity) kitchenMirror.poke(1500); });
+  setInterval(() => kitchenMirror.poke(0), 60_000).unref();
+}
 ha.onState((state: HaState) => {
   for (const c of clients) {
     if (!canRead(policy, c.principal.role, state.entity_id).allow) continue;

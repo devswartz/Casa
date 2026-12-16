@@ -278,6 +278,9 @@ export const env = {
   /** Receipts (docs/receipts.md): the Claude model that reads photos and PDFs. */
   receiptsModel: process.env.CASA_RECEIPTS_MODEL || process.env.CASA_KITCHEN_MODEL || 'claude-haiku-5-5',
   kitchenAlexaTodo: process.env.CASA_KITCHEN_ALEXA_TODO ?? '',
+  // Claude matching of shopping-list words to catalogue items: a daily token
+  // cap (input + output) after which rows stay as typed and say why.
+  kitchenNormalizeDailyTokenCap: num(process.env.CASA_KITCHEN_NORMALIZE_DAILY_TOKEN_CAP, 200_000),
 
   // APNs (cannot be exercised until the native shell exists)
   apnsKey: apnsKey(),
