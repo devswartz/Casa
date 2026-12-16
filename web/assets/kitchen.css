@@ -1,0 +1,156 @@
+/* More -> Kitchen (web/assets/kitchen-view.js). Phone first: every target is at
+   least 44px. Same language as TV and the Library: dark glass cards over the
+   photograph, rounded type. Colours are tokens so a second theme is one block. */
+#view-kitchen{
+  --k-acc:hsl(28 90% 62%);
+  --k-card:rgba(17,22,31,.74);
+  --k-line:rgba(255,255,255,.12);
+  --k-fill:rgba(255,255,255,.07);
+  max-width:620px;margin:0 auto;padding-bottom:28px}
+#view-kitchen .kwrap{display:flex;flex-direction:column;gap:12px}
+#view-kitchen button,#view-kitchen .kbtn{font:inherit;color:var(--ink);cursor:pointer;touch-action:manipulation;-webkit-tap-highlight-color:transparent;border:0;background:none}
+#view-kitchen button:disabled{cursor:default;opacity:.5}
+#view-kitchen :focus-visible{outline:2.5px solid var(--k-acc);outline-offset:3px}
+#view-kitchen .dhd{margin-bottom:0}
+#view-kitchen .dhd .back{min-height:44px;min-width:60px;margin-top:-6px;display:inline-flex;align-items:center;gap:2px}
+#view-kitchen .dhd .back svg{width:22px;height:22px}
+#view-kitchen h4{margin:12px 2px 8px;font-size:12px;letter-spacing:.08em;text-transform:uppercase;color:var(--ink-2);font-weight:700}
+#view-kitchen .kcard{border-radius:22px;padding:14px;background:var(--k-card);
+  backdrop-filter:blur(22px) saturate(1.6);-webkit-backdrop-filter:blur(22px) saturate(1.6);
+  box-shadow:inset 0 0 0 .75px rgba(255,255,255,.14),inset 0 1px 0 rgba(255,255,255,.08),0 12px 30px -18px rgba(0,0,0,.6)}
+#view-kitchen .kcard h4:first-child{margin-top:0}
+#view-kitchen .empty{margin:16px 4px;color:var(--mute);font-size:14.5px}
+#view-kitchen svg{width:20px;height:20px;flex:none}
+
+/* ---- tabs: a segmented pill */
+#view-kitchen .ktabs{display:grid;grid-template-columns:repeat(3,1fr);gap:4px;padding:4px;border-radius:999px;background:var(--k-card);
+  box-shadow:inset 0 0 0 .75px var(--k-line);backdrop-filter:blur(22px);-webkit-backdrop-filter:blur(22px)}
+#view-kitchen .kt{min-height:44px;border-radius:999px;display:flex;align-items:center;justify-content:center;gap:6px;font-weight:600;font-size:14.5px;color:var(--ink-2)}
+#view-kitchen .kt.on{background:rgba(255,255,255,.14);color:var(--ink);box-shadow:inset 0 1px 0 rgba(255,255,255,.12)}
+
+/* ---- messages */
+#view-kitchen .knote{margin:0;padding:11px 14px;border-radius:16px;background:hsl(150 50% 40% / .18);color:var(--ink);font-size:14px;line-height:1.4}
+#view-kitchen .knote.bad,#view-kitchen .kerr{background:rgba(255,120,100,.14);color:var(--warn)}
+#view-kitchen .kerr{margin:0;padding:11px 14px;border-radius:16px;font-size:14px;line-height:1.4}
+#view-kitchen .kwarn p{margin:0 0 6px;font-size:14px;color:var(--ink-2);line-height:1.4}
+#view-kitchen .kwarn p:last-child{margin-bottom:0}
+
+/* ---- buttons and fields */
+#view-kitchen .krow{display:flex;flex-wrap:wrap;gap:8px;align-items:flex-end;margin-top:10px}
+#view-kitchen .krow:first-child{margin-top:0}
+#view-kitchen .krow.end{justify-content:flex-end}
+#view-kitchen .kbtn{min-height:44px;padding:0 16px;border-radius:999px;background:rgba(255,255,255,.11);display:inline-flex;align-items:center;justify-content:center;gap:7px;font-weight:600;font-size:14.5px}
+#view-kitchen .kbtn.pri{background:var(--k-acc);color:#1b1208}
+#view-kitchen .kbtn.pri svg{color:#1b1208}
+#view-kitchen .kbtn.ghost{background:transparent;box-shadow:inset 0 0 0 1px var(--k-line)}
+#view-kitchen .kbtn.bad{color:var(--warn);background:rgba(255,120,100,.12)}
+#view-kitchen .kerr .kbtn{min-height:36px;margin-left:6px}
+#view-kitchen .klink{color:var(--k-acc);font-weight:600;font-size:14px;min-height:44px;padding:0 8px}
+#view-kitchen .kround{width:44px;height:44px;border-radius:50%;background:rgba(255,255,255,.11);display:grid;place-items:center;font-size:22px;font-weight:600}
+#view-kitchen .kround.sm{width:36px;height:36px}
+#view-kitchen .kfield{display:flex;flex-direction:column;gap:5px;margin-top:10px;flex:1 1 90px;min-width:0}
+#view-kitchen .krow .kfield{margin-top:0}
+#view-kitchen .kfield.grow{flex:3 1 180px}
+#view-kitchen .kfield>span{font-size:12.5px;color:var(--mute);font-weight:600;padding-left:2px}
+#view-kitchen input,#view-kitchen textarea,#view-kitchen select{font:inherit;font-size:16px;color:var(--ink);background:rgba(0,0,0,.25);border:0;border-radius:13px;
+  box-shadow:inset 0 0 0 .75px var(--k-line);padding:11px 12px;min-height:44px;width:100%;box-sizing:border-box}
+#view-kitchen textarea{resize:vertical;line-height:1.45}
+#view-kitchen select{appearance:none;-webkit-appearance:none}
+#view-kitchen input::placeholder,#view-kitchen textarea::placeholder{color:var(--mute)}
+
+/* ---- recipes list */
+#view-kitchen .kimport form{flex-wrap:nowrap}
+#view-kitchen .kimport input[type=url]{flex:1}
+#view-kitchen .krow.small .kbtn{min-height:40px;font-size:13.5px}
+#view-kitchen .ksearch{position:relative;display:flex;align-items:center}
+#view-kitchen .ksearch svg{position:absolute;left:13px;color:var(--mute);pointer-events:none}
+#view-kitchen .ksearch input{padding-left:42px;border-radius:999px;background:var(--k-card);backdrop-filter:blur(22px);-webkit-backdrop-filter:blur(22px)}
+#view-kitchen .kchips{display:flex;gap:7px;overflow-x:auto;scrollbar-width:none;padding:1px}
+#view-kitchen .kchips::-webkit-scrollbar{display:none}
+#view-kitchen .kchip{flex:none;min-height:36px;padding:0 14px;border-radius:999px;background:var(--k-card);box-shadow:inset 0 0 0 .75px var(--k-line);
+  display:inline-flex;align-items:center;font-size:13.5px;font-weight:600;color:var(--ink-2);white-space:nowrap}
+#view-kitchen .kchip.on{background:var(--k-acc);color:#1b1208;box-shadow:none}
+#view-kitchen .kchips.small{flex-wrap:wrap;margin-top:10px}
+#view-kitchen .kchips.small .kchip{min-height:28px;padding:0 11px;font-size:12.5px;background:var(--k-fill)}
+#view-kitchen .kgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px}
+#view-kitchen .kc{display:flex;flex-direction:column;text-align:left;border-radius:20px;overflow:hidden;background:var(--k-card);
+  box-shadow:inset 0 0 0 .75px rgba(255,255,255,.12),0 12px 26px -18px #000;transition:transform .14s ease}
+#view-kitchen .kc:active{transform:scale(.98)}
+#view-kitchen .kc-art{display:block;aspect-ratio:4/3;background:#1a202b;overflow:hidden}
+#view-kitchen .kc-art img{width:100%;height:100%;object-fit:cover;display:block}
+#view-kitchen .kc-art.none{display:grid;place-items:center;background:linear-gradient(135deg,hsl(var(--h) 45% 34%),hsl(calc(var(--h) + 40) 50% 20%))}
+#view-kitchen .kc-art.none b{font-size:40px;font-weight:700;color:rgba(255,255,255,.8)}
+#view-kitchen .kc-t{padding:10px 12px 2px;font-weight:650;font-size:15px;line-height:1.25;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+#view-kitchen .kc-m{padding:0 12px 11px;font-size:12.5px;color:var(--mute)}
+#view-kitchen .kstar{font-style:normal;color:var(--k-acc)}
+
+/* ---- one recipe */
+#view-kitchen .krecipe{display:flex;flex-direction:column;gap:12px}
+#view-kitchen .khero{border-radius:22px;overflow:hidden;aspect-ratio:16/10;background:#1a202b}
+#view-kitchen .khero img{width:100%;height:100%;object-fit:cover;display:block}
+#view-kitchen .ktitle{display:flex;align-items:flex-start;gap:8px}
+#view-kitchen .ktitle h3{flex:1;margin:4px 0 0;font-size:22px;line-height:1.2;letter-spacing:-.01em}
+#view-kitchen .kfav{width:44px;height:44px;flex:none;font-size:26px;line-height:1;color:var(--mute)}
+#view-kitchen .kfav.on{color:var(--k-acc)}
+#view-kitchen .kdesc{margin:8px 0 0;color:var(--ink-2);font-size:14.5px;line-height:1.45;white-space:pre-wrap}
+#view-kitchen .kmeta,#view-kitchen .kby{margin:8px 0 0;font-size:13px;color:var(--mute)}
+#view-kitchen .ksrc{color:var(--k-acc)}
+#view-kitchen .kserv{display:flex;align-items:center;gap:10px;font-weight:600}
+#view-kitchen .kserv>span{flex:1}
+#view-kitchen .kserv b{min-width:2.2em;text-align:center;font-size:18px}
+#view-kitchen .kserv small{color:var(--mute);font-weight:500}
+#view-kitchen .king,#view-kitchen .ksteps{list-style:none;margin:0;padding:0;display:flex;flex-direction:column}
+#view-kitchen .king li{padding:9px 2px;border-bottom:.75px solid rgba(255,255,255,.07);font-size:15px;line-height:1.35}
+#view-kitchen .king li:last-child{border-bottom:0}
+#view-kitchen .king b{color:var(--k-acc);font-weight:650}
+#view-kitchen .king small{color:var(--mute)}
+#view-kitchen .kgrp{color:var(--ink-2);font-weight:700;font-size:13px !important;text-transform:uppercase;letter-spacing:.05em;padding-top:14px !important;border-bottom:0 !important}
+#view-kitchen .ksteps{gap:12px}
+#view-kitchen .ksteps li{display:flex;gap:11px}
+#view-kitchen .ksteps .kn{flex:none;width:28px;height:28px;border-radius:50%;background:var(--k-fill);display:grid;place-items:center;font-size:13px;font-weight:700;color:var(--k-acc)}
+#view-kitchen .ksteps p{margin:3px 0 0;font-size:15px;line-height:1.5}
+#view-kitchen .ksteps .kgrp{padding-top:4px !important}
+
+/* ---- shopping */
+#view-kitchen .kadd{display:flex;gap:8px;align-items:flex-end;padding:8px}
+#view-kitchen .kadd textarea{flex:1;resize:none;overflow:hidden;min-height:44px;border-radius:22px;padding:11px 16px}
+#view-kitchen .kadd .kbtn{width:44px;padding:0;flex:none}
+#view-kitchen .kaisle{margin:6px 6px 6px}
+#view-kitchen .klist{list-style:none;margin:0;padding:4px 6px}
+#view-kitchen .klist.dim{opacity:.7}
+#view-kitchen .kitem{display:flex;align-items:center;gap:6px;min-height:52px;border-bottom:.75px solid rgba(255,255,255,.07)}
+#view-kitchen .klist>li:last-child{border-bottom:0}
+#view-kitchen .kcheck{width:44px;height:44px;flex:none;display:grid;place-items:center;position:relative}
+#view-kitchen .kcheck::before{content:"";position:absolute;width:26px;height:26px;border-radius:8px;box-shadow:inset 0 0 0 2px var(--mute)}
+#view-kitchen .kitem.done .kcheck::before{background:var(--ok);box-shadow:none}
+#view-kitchen .kcheck svg{position:relative;width:20px;height:20px;color:#0d1a12}
+#view-kitchen .kitem-t{flex:1;min-width:0;min-height:48px;text-align:left;display:flex;flex-direction:column;justify-content:center;padding:4px 4px;font-size:15.5px;line-height:1.3}
+#view-kitchen .kitem-t b{color:var(--k-acc);font-weight:650}
+#view-kitchen .kitem-t small{color:var(--mute);font-size:12.5px}
+#view-kitchen .kitem.done .kitem-t>span{text-decoration:line-through;color:var(--mute)}
+#view-kitchen .kitem.done .kitem-t b{color:var(--mute)}
+#view-kitchen .ktag{flex:none;font-size:11px;font-weight:700;padding:3px 8px;border-radius:999px;background:var(--k-fill);color:var(--ink-2);margin-right:6px}
+#view-kitchen .kitem-edit{padding:4px 4px 12px 50px;border-bottom:.75px solid rgba(255,255,255,.07)}
+#view-kitchen .kdone-h{display:flex;align-items:center;justify-content:space-between}
+
+/* ---- plan */
+#view-kitchen .kweek{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:4px;border-radius:999px;background:var(--k-card);
+  backdrop-filter:blur(22px);-webkit-backdrop-filter:blur(22px);box-shadow:inset 0 0 0 .75px var(--k-line)}
+#view-kitchen .kweek b{font-size:15.5px}
+#view-kitchen .kdays{list-style:none;margin:0;padding:4px 12px}
+#view-kitchen .kday{padding:8px 0;border-bottom:.75px solid rgba(255,255,255,.07)}
+#view-kitchen .kday:last-child{border-bottom:0}
+#view-kitchen .kday-h{display:flex;align-items:center;justify-content:space-between;min-height:40px}
+#view-kitchen .kday.today .kday-h b{color:var(--k-acc)}
+#view-kitchen .kday.today .kday-h b::after{content:" · today";font-weight:500;font-size:13px}
+#view-kitchen .kmeals{list-style:none;margin:0 0 4px;padding:0;display:flex;flex-direction:column;gap:6px}
+#view-kitchen .kmeals li{display:flex;align-items:center;gap:6px}
+#view-kitchen .kmeal{flex:1;min-width:0;min-height:44px;display:flex;flex-direction:column;justify-content:center;align-items:flex-start;gap:1px;padding:6px 12px;border-radius:14px;background:var(--k-fill);text-align:left;font-size:15px;font-weight:600}
+#view-kitchen .kmeal.free{font-weight:500;color:var(--ink-2)}
+#view-kitchen .kmeal small{font-size:11.5px;font-weight:700;text-transform:uppercase;letter-spacing:.05em;color:var(--mute)}
+#view-kitchen .kx{width:40px;height:40px;flex:none;display:grid;place-items:center;color:var(--mute);border-radius:50%}
+#view-kitchen .kplan-add{padding:6px 0 10px}
+
+@media (min-width:700px){
+  #view-kitchen .kgrid{grid-template-columns:repeat(3,1fr)}
+}

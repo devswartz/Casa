@@ -270,6 +270,13 @@ export const env = {
   chatModel: process.env.CASA_CHAT_MODEL ?? 'claude-opus-5',
   chatDailyTokenCap: num(process.env.CASA_CHAT_DAILY_TOKEN_CAP, 2_000_000),
 
+  // Kitchen (docs/kitchen.md): the model that reads recipe pages and photos
+  // (same ANTHROPIC_API_KEY), and the HA todo entity "Send to Alexa list"
+  // adds to. Unset = the button is hidden. Not committed: the Alexa list's
+  // entity id carries an e-mail address.
+  kitchenModel: process.env.CASA_KITCHEN_MODEL || 'claude-haiku-5-5',
+  kitchenAlexaTodo: process.env.CASA_KITCHEN_ALEXA_TODO ?? '',
+
   // APNs (cannot be exercised until the native shell exists)
   apnsKey: apnsKey(),
   apnsKeyId: process.env.CASA_APNS_KEY_ID ?? '',
