@@ -7,21 +7,28 @@ const left = (t, now) => { const h = Math.max(0, (t - now) / 3_600_000); return 
 
 function rowHtml(a, now) {
   if (!a.ok) return `<div class="pcrow nod"><span>${esc(cap(a.name))}</span><u></u><b>no data: ${esc(a.why)}</b></div>`;
-  return `<div class="pcrow ${a.word === 'ahead' ? 'hot' : a.word === 'behind' ? 'cool' : ''}" title="${esc(cap(a.name))}: used ${Math.round(a.used * 100)}%, should be ~${Math.round(a.expected * 100)}% by now; aims to run dry ${esc(when(a.dry_by))}, resets ${esc(when(a.resets))}">
-    <span>${esc(cap(a.name))}</span><u style="--p:${Math.round(a.used * 100)}%;--m:${Math.round(a.expected * 100)}%"><i></i></u><b>${a.full ? `100% used · resets in ${esc(left(a.resets, now))}` : `${Math.round(a.used * 100)}% · resets ${esc(left(a.resets, now))}${a.age_ms != null ? ` (as of ${ago(a.age_ms)} ago)` : ''}`}</b></div>`;
+  const d = a.pace_pct == null ? '–' : `${a.pace_pct}%`;
+  const used = a.full ? '100%' : `${Math.round(a.used * 100)}%`;
+  return `<div class="pcrow ${a.word === 'ahead' ? 'hot' : a.word === 'behind' ? 'cool' : ''}" title="${esc(cap(a.name))}: used ${Math.round(a.used * 100)}% of its week, should be ~${Math.round(a.expected * 100)}% by now (pace ${d}, 100% = on pace); aims to run dry ${esc(when(a.dry_by))}, resets ${esc(when(a.resets))}">
+    <span>${esc(cap(a.name))} <small>${used}</small></span><div class="ptrack"><u style="width:${Math.round((a.width ?? 1) * 100)}%;--p:${Math.round(a.used * 100)}%;--m:${Math.round(a.expected * 100)}%"><i></i></u></div><b><em class="d">${esc(d)}</em> · ${esc(left(a.resets, now))}${a.age_ms != null ? ` <small>(${ago(a.age_ms)} old)</small>` : ''}</b></div>`;
 }
 
 export function paceCardHtml(ov, now = Date.now()) {
   const p = ov?.pace;
   if (!p) return '';
-  return `<button type="button" class="pcard ${esc(p.verdict)}" data-usage aria-label="Weekly pace: ${esc(p.label)}. ${esc(p.line)}">
-    <h4><em>${esc(p.label)}</em><s>weekly pace, all accounts${p.estimated ? ' · estimated weights' : ''}</s></h4><p>${esc(p.line)}</p>
-    <div class="pcrows">${p.accounts.map((a) => rowHtml(a, now)).join('')}</div></button>`;
+  const chip = p.forecast_warn ? `<button type="button" class="pfc" data-pace-more aria-label="Capacity warning, show detail">Capacity warning</button>` : '';
+  return `<div class="pcard ${esc(p.verdict)}">
+    <div class="pcmain" data-usage role="button" tabindex="0" aria-label="Weekly pace: ${esc(p.line)}">
+    <h4><em>${esc(p.label)}</em>${p.detail ? `<b>${esc(p.detail)}</b>` : ''}</h4>
+    ${p.verdict === 'nodata' ? `<p class="pact">${esc(p.line)}</p>` : p.action ? `<p class="pact">${esc(p.action)}</p>` : ''}
+    <div class="pcrows">${p.accounts.map((a) => rowHtml(a, now)).join('')}</div></div>
+    <div class="pfoot"><s>weekly pace, all accounts${p.estimated ? ' <i class="pest" title="Allowance weights are defaults, not measured">estimated</i>' : ''}</s>${chip}</div>
+    ${p.forecast_warn ? `<p class="pmore" hidden>${esc(p.forecast_text || 'Demand is expected to outrun the weekly allowance: limits are likely.')}</p>` : ''}</div>`;
 }
 
 /** The one-line chip (desktop sidebar). */
 export function paceChipHtml(ov) {
   const p = ov?.pace;
   if (!p) return '';
-  return `<div class="pchip ${esc(p.verdict)}" title="${esc(p.line)}"><em>${esc(p.label)}</em><span>${esc(p.gap_pts == null ? 'weekly pace' : `${p.gap_pts > 0 ? '+' : ''}${p.gap_pts} pts vs pace`)}</span></div>`;
+  return `<div class="pchip ${esc(p.verdict)}" title="${esc(p.line)}"><em>${esc(p.label)}</em><span>${esc(p.pace_pct == null ? 'weekly pace' : `${p.pace_pct}% of pace`)}</span></div>`;
 }

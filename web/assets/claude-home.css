@@ -154,12 +154,21 @@
 .pcard{display:block;width:100%;text-align:left;margin:0 0 12px;padding:10px 12px;border-radius:14px;border:1px solid var(--line,#ffffff22);background:var(--glass,#ffffff10);color:inherit;font:inherit}
 .pcard h4{margin:0 0 2px;display:flex;gap:8px;align-items:baseline}
 .pcard h4 em{font-style:normal;font-weight:700;font-size:15px;white-space:nowrap}
-.pcard h4 s{text-decoration:none;opacity:.55;font-size:11px}
-.pcard>p{margin:0 0 8px;font-size:13px;opacity:.9}
+.pcard h4 b{font-weight:600;font-size:13px;opacity:.9}
+.pcmain{cursor:pointer}
+.pcard .pact{margin:0 0 8px;font-size:13px;opacity:.9}
+.pfoot{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:7px}
+.pfoot s{text-decoration:none;opacity:.5;font-size:11px}
+.pest{font-style:normal;border:1px solid #ffffff44;border-radius:6px;padding:0 4px;margin-left:4px;font-size:10px}
+.pfc{font:inherit;font-size:11px;font-weight:600;color:#f5a524;background:#f5a52422;border:0;border-radius:9px;padding:2px 8px}
+.pmore{margin:6px 0 0;font-size:12px;opacity:.85}.pmore[hidden]{display:none}
+.pcrow small{opacity:.6;font-size:11px}
+.pcrow .d{font-style:normal;font-weight:650}.pcrow.hot .d{color:#f5a524}.pcrow.cool .d{color:#4cc38a}
 .pcard.ramp h4 em{color:#4aa3ff}.pcard.ok h4 em{color:#4cc38a}.pcard.ease h4 em{color:#f5a524}.pcard.nodata h4 em{color:#ff6b6b}
 .pcrows{display:grid;gap:5px}
-.pcrow{display:grid;grid-template-columns:62px 1fr auto;gap:8px;align-items:center;font-size:12px}
-.pcrow u{position:relative;height:7px;border-radius:4px;background:#ffffff1c;overflow:visible;text-decoration:none}
+.pcrow{display:grid;grid-template-columns:88px 1fr auto;gap:8px;align-items:center;font-size:12px}
+.ptrack{min-width:0}
+.pcrow u{display:block;position:relative;height:7px;border-radius:4px;background:#ffffff1c;overflow:visible;text-decoration:none}
 .pcrow u::before{content:"";position:absolute;inset:0 auto 0 0;width:var(--p,0%);border-radius:4px;background:#4aa3ff}
 .pcrow.hot u::before{background:#f5a524}.pcrow.cool u::before{background:#4cc38a}
 .pcrow u i{position:absolute;left:var(--m,0%);top:-3px;bottom:-3px;width:2px;background:#fff;opacity:.85}
