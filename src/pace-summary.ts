@@ -14,11 +14,13 @@
  *    the used share of that account's own allowance.
  *
  * NO CONTRADICTIONS (rule): the headline is about the TOTAL and nothing else changes it. The
- * capacity forecast is a separate chip (forecast_warn/forecast_text), never part of the verdict
- * or the action. At most ONE action line: the account that resets soonest while holding spare
- * capacity (>= SOON_UNUSED unused, resets within SOON_MS, and not itself ahead of its own pace).
- * It is phrased "Shift to X: N% unused, resets in Nh" under Ease off / On pace (move work there,
- * the total is still the story) and "Use X: ..." under Ramp up. Otherwise no action line.
+ * capacity forecast is a separate chip (forecast_warn/forecast_text), never part of the verdict.
+ * The card NEVER advises switching to or using an account: switching is automatic (the runner's
+ * picker chooses an account for every new session by urgency). The one optional line, `status`,
+ * only reports what casa is already doing: "New sessions going to Stavro (resets in 33h)". It is
+ * derived from the picker's own `accounts.routing` output (the usable account with the highest
+ * urgency, which is what runner/src/accounts.mjs decide() routes on); the rules are not repeated
+ * here. No routing (one account, a pin, an older runner, nothing usable): no line.
  * An account with no fresh reading makes the verdict "no data": never a guess.
  */
 import type { AccountView } from './account-view.js';
@@ -35,8 +37,6 @@ export const ALLOWANCE_DEFAULT: Record<string, number> = { work: 1, stavro: 2, p
 export const FULL_UTIL = 0.97;
 /** An old reading from the current week window still counts for the verdict while younger than this. */
 export const OLD_OK_MS = 12 * 3_600_000;
-const SOON_MS = 2 * 86_400_000;
-const SOON_UNUSED = 0.15;
 
 export interface Allowances { weights: Record<string, number>; estimated: boolean }
 
@@ -67,14 +67,14 @@ export function allowancesOf(xs: unknown[]): Allowances {
 export interface PaceAccount {
   name: string; ok: boolean; why: string | null; weight: number;
   used: number | null; expected: number | null; gap: number | null;   // fractions of that account's week; gap = used - expected
-  pace_pct: number | null; width: number; resets: number | null; resets_in_h: number | null; full: boolean; age_ms: number | null; dry_by: number | null; word: 'ahead' | 'behind' | 'on pace' | null; use_now: boolean;
+  pace_pct: number | null; width: number; resets: number | null; resets_in_h: number | null; full: boolean; age_ms: number | null; dry_by: number | null; word: 'ahead' | 'behind' | 'on pace' | null;
 }
 export interface PaceSummary {
   verdict: 'ramp' | 'ok' | 'ease' | 'nodata'; label: string;
   /** The one number: "112% of pace" (100% = exactly on pace). Null for no data. */
   detail: string | null;
-  /** At most one short action line, never contradicts the headline (see the rule above). */
-  action: string | null;
+  /** What casa is already doing, in a few words, only when true (see the rule above). Never advice. */
+  status: string | null;
   /** Everything as one sentence (screen readers, tooltips). */
   line: string;
   estimated: boolean; pace_pct: number | null; used_pts: number | null; expected_pts: number | null;
@@ -89,7 +89,7 @@ const hoursLeft = (ms: number) => { const h = Math.max(0, ms / 3_600_000); retur
 export function paceAccount(a: Pick<AccountView, 'name' | 'limits' | 'stale' | 'as_of'>, now: number, weights: Record<string, number> = ALLOWANCE_DEFAULT): PaceAccount {
   const w = a.limits?.seven_day;
   const weight = weights[a.name] ?? 1;
-  const bad = (why: string): PaceAccount => ({ name: a.name, ok: false, why, weight, used: null, expected: null, gap: null, pace_pct: null, width: 0, resets: null, resets_in_h: null, full: false, age_ms: null, dry_by: null, word: null, use_now: false });
+  const bad = (why: string): PaceAccount => ({ name: a.name, ok: false, why, weight, used: null, expected: null, gap: null, pace_pct: null, width: 0, resets: null, resets_in_h: null, full: false, age_ms: null, dry_by: null, word: null });
   if (a.as_of == null) return bad('no reading yet');
   const age = Math.max(0, now - a.as_of);
   if (!w || (w as any).absent || w.util == null || !Number.isFinite(w.util) || w.resets == null) return bad('no weekly reading');
@@ -106,12 +106,25 @@ export function paceAccount(a: Pick<AccountView, 'name' | 'limits' | 'stale' | '
   const gap = used - expected;
   const pace = expected < MIN_EXPECTED ? null : used / expected;
   const word = pace === null ? 'on pace' : pace > 1 + PACE_BAND ? 'ahead' : pace < 1 - PACE_BAND ? 'behind' : 'on pace';
-  return { name: a.name, ok: true, why: null, weight, used, expected, gap, pace_pct: pace === null ? null : Math.round(pace * 100), width: 0, resets, resets_in_h: Math.round((resets - now) / 3_600_000), full, age_ms: a.stale && !full ? age : null, dry_by: target, word, use_now: resets - now <= SOON_MS && 1 - used >= SOON_UNUSED && word !== 'ahead' && used < FULL_UTIL };
+  return { name: a.name, ok: true, why: null, weight, used, expected, gap, pace_pct: pace === null ? null : Math.round(pace * 100), width: 0, resets, resets_in_h: Math.round((resets - now) / 3_600_000), full, age_ms: a.stale && !full ? age : null, dry_by: target, word };
 }
 
-export function paceSummary(accounts: Pick<AccountView, 'name' | 'limits' | 'stale' | 'as_of'>[], forecast: Forecast | null | undefined, now = Date.now(), al: Allowances = { weights: ALLOWANCE_DEFAULT, estimated: true }): PaceSummary {
+/**
+ * "New sessions going to Stavro (resets in 33h)": the account the picker favours now, read from the
+ * runner's `accounts.routing` (usable accounts with their urgency). Null unless that is a real choice.
+ */
+export function goingTo(routing: unknown, rows: PaceAccount[], now: number): string | null {
+  const list = (routing as any)?.accounts;
+  if (!Array.isArray(list) || list.length < 2) return null;
+  const top = list.filter((a) => a && typeof a.name === 'string' && Number.isFinite(a.urgency)).sort((x, y) => y.urgency - x.urgency)[0];
+  const row = top && rows.find((r) => r.name === top.name);
+  if (!row || row.resets == null) return null;
+  return `New sessions going to ${cap(row.name)} (resets in ${hoursLeft(row.resets - now)})`;
+}
+
+export function paceSummary(accounts: Pick<AccountView, 'name' | 'limits' | 'stale' | 'as_of'>[], forecast: Forecast | null | undefined, now = Date.now(), al: Allowances = { weights: ALLOWANCE_DEFAULT, estimated: true }, routing: unknown = null): PaceSummary {
   const rows = accounts.map((a) => paceAccount(a, now, al.weights));
-  const nodata = (line: string): PaceSummary => ({ verdict: 'nodata', label: 'No data', detail: null, action: null, line, estimated: al.estimated, pace_pct: null, used_pts: null, expected_pts: null, forecast_warn: false, forecast_text: null, accounts: rows });
+  const nodata = (line: string): PaceSummary => ({ verdict: 'nodata', label: 'No data', detail: null, status: null, line, estimated: al.estimated, pace_pct: null, used_pts: null, expected_pts: null, forecast_warn: false, forecast_text: null, accounts: rows });
   if (!rows.length) return nodata('No data: no Claude account has reported yet.');
   const missing = rows.filter((r) => !r.ok);
   if (missing.length) return nodata(`No data: ${missing.map((r) => `${cap(r.name)} (${r.why})`).join(', ')}.`);
@@ -126,7 +139,6 @@ export function paceSummary(accounts: Pick<AccountView, 'name' | 'limits' | 'sta
   const detail = pts === null ? 'too early to tell' : `${pts}% of pace`;
   const maxW = Math.max(...rows.map((r) => r.weight));
   for (const r of rows) r.width = r.weight / maxW;
-  const spare = rows.filter((r) => r.use_now).sort((x, y) => x.resets! - y.resets!)[0];
-  const action = spare ? `${verdict === 'ramp' ? 'Use' : 'Shift to'} ${cap(spare.name)}: ${pct(1 - spare.used!)}% unused, resets in ${hoursLeft(spare.resets! - now)}` : null;
-  return { verdict, label, detail, action, line: [`${label}: ${detail}`, action].filter(Boolean).join('. '), estimated: al.estimated, pace_pct: pts, used_pts: pct(used), expected_pts: pct(expected), forecast_warn: warn, forecast_text: warn ? forecast?.text ?? null : null, accounts: rows };
+  const status = goingTo(routing, rows, now);
+  return { verdict, label, detail, status, line: [`${label}: ${detail}`, status].filter(Boolean).join('. '), estimated: al.estimated, pace_pct: pts, used_pts: pct(used), expected_pts: pct(expected), forecast_warn: warn, forecast_text: warn ? forecast?.text ?? null : null, accounts: rows };
 }

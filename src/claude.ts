@@ -2492,7 +2492,7 @@ export class ClaudeHub {
         accounts: r.accounts.map((a) => ({ ...a, limits: limitsOf(a.name) })),
       })),
       accounts,
-      pace: paceSummary(accounts, runners.map((r) => r.forecast).find((f) => f && typeof f === 'object' && 'warn' in f && (f as any).warn) ?? runners.find((r) => r.forecast)?.forecast ?? null, now, allowancesOf(runners.map((r: any) => r.allowances))),
+      pace: paceSummary(accounts, runners.map((r) => r.forecast).find((f) => f && typeof f === 'object' && 'warn' in f && (f as any).warn) ?? runners.find((r) => r.forecast)?.forecast ?? null, now, allowancesOf(runners.map((r: any) => r.allowances)), runners.map((r: any) => r.routing).find((x: any) => x?.accounts?.length > 1) ?? null),
       needs: needsView(this.store.db, now),
       account_stale_ms: ACCOUNT_STALE_MS,
       ...(() => { const l = this.store.listTrunc(); return { sessions: l.rows, sessions_truncated: l.truncated }; })(),

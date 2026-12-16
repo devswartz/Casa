@@ -20,7 +20,7 @@ export function paceCardHtml(ov, now = Date.now()) {
   return `<div class="pcard ${esc(p.verdict)}">
     <div class="pcmain" data-usage role="button" tabindex="0" aria-label="Weekly pace: ${esc(p.line)}">
     <h4><em>${esc(p.label)}</em>${p.detail ? `<b>${esc(p.detail)}</b>` : ''}</h4>
-    ${p.verdict === 'nodata' ? `<p class="pact">${esc(p.line)}</p>` : p.action ? `<p class="pact">${esc(p.action)}</p>` : ''}
+    ${p.verdict === 'nodata' ? `<p class="pact">${esc(p.line)}</p>` : p.status ? `<p class="pact">${esc(p.status)}</p>` : ''}
     <div class="pcrows">${p.accounts.map((a) => rowHtml(a, now)).join('')}</div></div>
     <div class="pfoot"><s>weekly pace, all accounts${p.estimated ? ' <i class="pest" title="Allowance weights are defaults, not measured">estimated</i>' : ''}</s>${chip}</div>
     ${p.forecast_warn ? `<p class="pmore" hidden>${esc(p.forecast_text || 'Demand is expected to outrun the weekly allowance: limits are likely.')}</p>` : ''}</div>`;

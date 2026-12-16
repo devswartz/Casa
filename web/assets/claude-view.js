@@ -9,16 +9,16 @@
  * a live checklist pinned above the conversation, subagents as one folded
  * group with their own steps inside, ExitPlanMode as a plan to approve.
  */
-import { svg } from './icons.js?v=96';
-import { esc } from './parts.js?v=96';
-import { paceCardHtml } from './pace-view.js?v=96';
-import { accountUsageCardsHtml, machinesDotsHtml, dayTime } from './usage-view.js?v=96';
-import { activityLine, idleCrewLine, staleCrewLine, projectRowHtml, resumeBannerHtml, resumeClock, teamEventHtml, teamToolLine, teamsOf } from './team-view.js?v=96';
-import { agoShort, needsHtml } from './needs-view.js?v=96';
-import { agentPrefsHtml, agentsBlockHtml, foldLeads, hideSwitchHtml, leadPickerHtml, splitAgents } from './agent-visibility.js?v=96';
-import { terminalsModel } from './terminals-view.js?v=96';
-import { handoffCardHtml } from './handoff-view.js?v=96';
-import { agentPreview, agentSender, agentTitle } from './claude-agentmsg.js?v=96';
+import { svg } from './icons.js?v=97';
+import { esc } from './parts.js?v=97';
+import { paceCardHtml } from './pace-view.js?v=97';
+import { accountUsageCardsHtml, machinesDotsHtml, dayTime } from './usage-view.js?v=97';
+import { activityLine, idleCrewLine, staleCrewLine, projectRowHtml, resumeBannerHtml, resumeClock, teamEventHtml, teamToolLine, teamsOf } from './team-view.js?v=97';
+import { agoShort, needsHtml } from './needs-view.js?v=97';
+import { agentPrefsHtml, agentsBlockHtml, foldLeads, hideSwitchHtml, leadPickerHtml, splitAgents } from './agent-visibility.js?v=97';
+import { terminalsModel } from './terminals-view.js?v=97';
+import { handoffCardHtml } from './handoff-view.js?v=97';
+import { agentPreview, agentSender, agentTitle } from './claude-agentmsg.js?v=97';
 
 export const MODES = [
   ['default', 'Ask'], ['acceptEdits', 'Accept edits'], ['plan', 'Plan'], ['bypassPermissions', 'Bypass'],

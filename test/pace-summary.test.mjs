@@ -51,21 +51,22 @@ test('forecast warning is a separate flag and never changes the verdict', () => 
   assert.doesNotMatch(paceCardHtml({ pace: paceSummary(on, null, NOW, al) }, NOW), /data-pace-more/);
 });
 
-test('contradictory case: Personal exhausted, Stavro behind with spare, Work light', () => {
-  const s = paceSummary([acct('personal', 1, 35), acct('stavro', 0.8, 33), acct('work', 0.99, 100)], { warn: true, text: 'x' }, NOW, al);
-  assert.equal(s.verdict, 'ease');
-  // Devon's screenshot numbers (Work light, week just starting) are about on pace overall, with the same action
-  const d = paceSummary([acct('personal', 1, 35), acct('stavro', 0.8, 33), acct('work', 0.11, 168)], { warn: true, text: 'x' }, NOW, al);
-  assert.equal(d.verdict, 'ok'); assert.equal(d.action, 'Shift to Stavro: 20% unused, resets in 33h');
-  assert.equal(s.action, 'Shift to Stavro: 20% unused, resets in 33h');
-  assert.ok(s.action.split(' ').length <= 8);
-  // the action never names an account that is itself ahead of pace (Personal is full, Work is early/no spare expiry)
-  assert.doesNotMatch(s.action, /Personal|Work/);
-  // behind verdict uses "Use"
-  const r = paceSummary([acct('work', 0.1, 84), acct('stavro', 0.1, 30)], null, NOW, al);
-  assert.equal(r.verdict, 'ramp'); assert.match(r.action, /^Use Stavro: 90% unused, resets in 30h$/);
-  // no spare expiring: no action line
-  assert.equal(paceSummary([acct('work', 0.58, 84), acct('stavro', 0.58, 84)], null, NOW, al).action, null);
+test('no advice to switch accounts: the line only says where new sessions are already going', () => {
+  const accts = () => [acct('personal', 1, 35), acct('stavro', 0.8, 33), acct('work', 0.11, 168)];
+  const routing = { accounts: [{ name: 'stavro', urgency: 3.2 }, { name: 'work', urgency: 0.4 }] };
+  const d = paceSummary(accts(), { warn: true, text: 'x' }, NOW, al, routing);
+  assert.equal(d.verdict, 'ok');
+  assert.equal(d.status, 'New sessions going to Stavro (resets in 33h)');
+  assert.doesNotMatch(d.line, /Shift|Use /);
+  assert.equal('action' in d, false);
+  const html = paceCardHtml({ pace: d }, NOW);
+  assert.match(html, /New sessions going to Stavro/); assert.doesNotMatch(html, /Shift to|Use Stavro/);
+  // no routing (one account, a pin, an older runner): nothing shown
+  assert.equal(paceSummary(accts(), null, NOW, al).status, null);
+  assert.equal(paceSummary(accts(), null, NOW, al, { accounts: [{ name: 'stavro', urgency: 1 }] }).status, null);
+  // behind verdict does not turn into "Use X" either
+  const r = paceSummary([acct('work', 0.1, 84), acct('stavro', 0.1, 30)], null, NOW, al, { accounts: [{ name: 'stavro', urgency: 2 }, { name: 'work', urgency: 1 }] });
+  assert.equal(r.verdict, 'ramp'); assert.equal(r.status, 'New sessions going to Stavro (resets in 30h)');
 });
 
 test('bar widths follow allowance (work 1 : stavro 2 : personal 2)', () => {
