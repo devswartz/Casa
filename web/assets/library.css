@@ -279,3 +279,34 @@ body.libshare .libbundle header{order:0;margin:0 2px 16px}
 .libbacts{flex:0 0 auto;display:flex;gap:8px}
 .libbacts .libbtn{min-height:38px;padding:7px 14px;font-size:14px}
 @media (max-width:520px){.libbrow{flex-wrap:wrap}.libbacts{flex:1 1 100%}.libbacts .libbtn{flex:1 1 0}}
+
+/* readers: audio, video, text, tables, archives; delete project */
+.libth.t-audio{--h:285}.libth.t-video{--h:340}.libth.t-text{--h:120}.libth.t-archive{--h:45}
+.libth.t-audio,.libth.t-video,.libth.t-text,.libth.t-archive{background:radial-gradient(120% 95% at 50% 30%,hsl(var(--h) 22% 22%),hsl(var(--h) 18% 12%) 75%)}
+.libhead .libbadge.t-audio{--h:285}.libhead .libbadge.t-video{--h:340}.libhead .libbadge.t-text{--h:120}.libhead .libbadge.t-archive{--h:45}
+.libmedia{display:flex;flex-direction:column;align-items:center;gap:12px;padding:18px 14px;background:#0d1118}
+.libmedia .libico{width:64px;height:64px;color:hsl(285 40% 74%/.8)}
+.libmedia audio{width:100%;max-width:560px}
+.libmedia video{width:100%;max-height:70vh;background:#000;border-radius:10px}
+.libmedia .libnote{margin:0;font-size:13px;text-align:center;overflow-wrap:anywhere}
+.libdocname{font-size:13px;letter-spacing:.06em;color:var(--dk-mute)}
+.libtblwrap{overflow:auto;max-height:78vh;-webkit-overflow-scrolling:touch}
+.libtbl{border-collapse:collapse;font:12.5px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--dk-ink)}
+.libtbl th,.libtbl td{padding:5px 10px;border-bottom:1px solid var(--dk-rule);text-align:left;white-space:nowrap;max-width:360px;overflow:hidden;text-overflow:ellipsis}
+.libtbl th{position:sticky;top:0;background:#141a24;font-weight:600}
+.libarch{color:var(--ink-2,#c8ced8)}
+.libarch>.libnote{margin:12px 14px}
+.libarchbin{margin:0 14px 10px;padding:10px 12px;border-radius:10px;background:hsl(40 60% 50%/.14);color:hsl(40 80% 78%);font-size:13.5px}
+.libarchlist{list-style:none;margin:0;padding:0 0 6px;max-height:70vh;overflow:auto;font:12.5px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace;-webkit-overflow-scrolling:touch}
+.libarchlist li{display:flex;justify-content:space-between;gap:14px;padding:4px 14px;border-bottom:1px solid rgba(255,255,255,.06)}
+.libarchlist li span{overflow-wrap:anywhere;min-width:0}.libarchlist li s{text-decoration:none;color:var(--mute);white-space:nowrap}
+.libarchlist li.dir span{color:hsl(210 30% 72%)}
+.libdelproj{margin:26px 2px 6px;text-align:center}
+.libdelproj button{font:inherit;font-size:13.5px;color:#ff8a80;background:none;border:0;padding:8px 12px;cursor:pointer;opacity:.85}
+.libdelpanel{margin:22px 2px 6px;padding:14px;border-radius:14px;background:hsl(2 50% 40%/.14);box-shadow:inset 0 0 0 .75px hsl(2 70% 60%/.45);color:var(--ink-2,#c8ced8);font-size:14px}
+.libdelpanel p{margin:8px 0}.libdelpanel label{display:block;margin:10px 0}
+.libdelpanel code{font:13px ui-monospace,Menlo,monospace;color:var(--ink,#fff);overflow-wrap:anywhere}
+.libdelpanel input{display:block;width:100%;box-sizing:border-box;margin-top:6px;padding:10px;font:inherit;font-size:16px;border-radius:10px;border:0;background:#0d1118;color:var(--ink,#fff);box-shadow:inset 0 0 0 1px rgba(255,255,255,.18)}
+.libdelacts{display:flex;gap:8px}.libdelacts .libbtn{flex:1}
+.libdelpanel .libbtn.danger:disabled{opacity:.4}
+.libdelpanel .libbtn.danger{color:#fff;background:var(--warn)}

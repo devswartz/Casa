@@ -12,14 +12,15 @@
  * each shows what went wrong plus Download, never an empty box.
  */
 import { wirePhotos } from './photo-viewer.js?v=88';
+import { mediaViewer, textViewer, archiveViewer } from './library-readers.js?v=88';
 
 export const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
-export const CATS = [['all', 'All'], ['drawing', 'Drawings'], ['cad', 'CAD'], ['image', 'Images'], ['pdf', 'PDFs'], ['other', 'Other']];
+export const CATS = [['all', 'All'], ['drawing', 'Drawings'], ['cad', 'CAD'], ['image', 'Images'], ['pdf', 'PDFs'], ['audio', 'Audio'], ['video', 'Video'], ['text', 'Text'], ['archive', 'Archives'], ['other', 'Other']];
 export const EXPIRY = [['', 'Never expires'], ['1', '1 day'], ['7', '7 days'], ['30', '30 days']];
 export const fmtSize = (n) => (n >= 1073741824 ? `${(n / 1073741824).toFixed(1)} GB` : n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : n >= 1024 ? `${Math.round(n / 1024)} KB` : `${n} B`);
 export const fmtDate = (ms) => new Date(ms).toLocaleDateString([], { day: 'numeric', month: 'short', year: 'numeric' });
 const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
-export const TYPE_LABEL = { model: '3D', cad: '3D', dxf: 'Drawing', svg: 'Drawing', image: 'Photo', pdf: 'PDF', markdown: 'Markdown', html: 'HTML', none: 'File' };
+export const TYPE_LABEL = { model: '3D', cad: '3D', dxf: 'Drawing', svg: 'Drawing', image: 'Photo', pdf: 'PDF', markdown: 'Markdown', html: 'HTML', audio: 'Audio', video: 'Video', text: 'Text', archive: 'Archive', office: 'Document', binary: 'Program', none: 'File' };
 
 /** Items matching the type chip and the search (title, note, tags, project, file name). */
 export function filterItems(items, { q = '', cat = 'all' } = {}) {
@@ -66,6 +67,10 @@ const ICON_PATHS = {
   drawing: '<path d="M4 20h16"/><path d="m6 16 9.5-9.5a2.1 2.1 0 0 1 3 3L9 19H6z"/><path d="m14 8 3 3"/>',
   image: '<rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><circle cx="9" cy="10" r="1.8"/><path d="m4 17 5-4.5 4 3.5 3-2.5 4 3.5"/>',
   pdf: '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5M8.5 13h7M8.5 16.5h5"/>',
+  audio: '<path d="M9 18V6l10-2v12"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="16" r="2.5"/>',
+  video: '<rect x="3" y="5.5" width="13" height="13" rx="2.5"/><path d="m16 10.5 5-3v9l-5-3z"/>',
+  text: '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5M8.5 12.5h7M8.5 15.5h7M8.5 18.5h4"/>',
+  archive: '<rect x="3.5" y="4" width="17" height="4.5" rx="1.2"/><path d="M5 8.5V19a1.5 1.5 0 0 0 1.5 1.5h11A1.5 1.5 0 0 0 19 19V8.5M10 12.5h4"/>',
   other: '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/>',
   folder: '<path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/>',
   search: '<circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.5 4.5"/>',
@@ -173,7 +178,16 @@ export function mountViewer(host, o) {
   if (o.view === 'html') return textDoc(host, o, fail, 'html');
   if (o.view === 'svg' || o.view === 'dxf') return panZoom(host, o.view === 'dxf' ? o.viewUrl : o.file, fail);
   if (o.view === 'model' || o.view === 'cad') return model(host, o, fail);
-  host.innerHTML = `<div class="libnoview">${typeIcon(o.category)}<p>${esc(String(o.ext || '').replace(/^\./, '').toUpperCase() || 'This')} files open in their own app. Download it to look inside.</p></div>`;
+  const u = { esc, fmtSize, copyText, typeIcon };
+  if (o.view === 'audio' || o.view === 'video') return mediaViewer(host, o, o.view, fail, u);
+  if (o.view === 'text') return textViewer(host, o, fail, u);
+  if (o.view === 'archive') return archiveViewer(host, o, fail, u);
+  const extName = String(o.ext || '').replace(/^\./, '').toUpperCase();
+  const why = o.view === 'binary' ? `${extName || 'This'} is a program or binary build. It cannot be previewed or run here. Download it to use it.`
+    : o.view === 'office' ? `${extName || 'This'} documents are not previewed here yet. They open in Word, Excel, PowerPoint or Pages: Download it to read it.`
+    : o.view === 'none' && o.category === 'archive' ? `${extName || 'This'} archives cannot be listed here (only ZIP, TAR and TAR.GZ). Download it to open it.`
+    : `${extName || 'This'} files open in their own app. Download it to look inside.`;
+  host.innerHTML = `<div class="libnoview">${typeIcon(o.category)}<p>${esc(why)}</p></div>`;
   return { destroy() {} };
 }
 

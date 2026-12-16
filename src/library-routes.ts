@@ -35,6 +35,7 @@ import { stat } from 'node:fs/promises';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { Audit } from './audit.js';
 import { Library, LibraryError, LIMITS, type Bundle, type Rev } from './library.js';
+import { ARCHIVE_LIMITS, listArchive } from './library-derive.js';
 import { zipLength, zipMaxBytes, zipNames, zipStream, type ZipEntry } from './library-zip.js';
 
 export interface LibraryRouteDeps {
@@ -47,7 +48,7 @@ export interface LibraryRouteDeps {
 }
 
 /** Shown inline only when a browser renders it without running anything of ours. Everything else is an attachment. */
-const INLINE_VIEWS = new Set(['image', 'pdf', 'svg']);
+const INLINE_VIEWS = new Set(['image', 'pdf', 'svg', 'audio', 'video']);
 /** No script, no plugins, no network, and a sandbox (a unique origin) on top — except PDF, whose viewer refuses a sandbox. */
 const FILE_CSP = "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; sandbox";
 const PDF_CSP = "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; object-src 'self'; frame-ancestors 'self'";
@@ -62,19 +63,40 @@ export function contentDisposition(kind: 'inline' | 'attachment', filename: stri
   return `${kind}; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(filename).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`)}`;
 }
 
-async function sendFile(reply: FastifyReply, path: string, o: { type: string; filename: string; inline: boolean; cache: string; pdf?: boolean }) {
+/** `Range: bytes=a-b | a- | -n` against a file of `size` bytes: [start, end] inclusive, 'bad' (416), or null (no/ignored header: send it all). One range only. */
+export function parseRange(h: string | undefined, size: number): [number, number] | 'bad' | null {
+  if (!h) return null;
+  const m = /^bytes=(\d*)-(\d*)$/.exec(h.trim());
+  if (!m || (m[1] === '' && m[2] === '')) return h.trim().toLowerCase().startsWith('bytes=') ? 'bad' : null;
+  let a: number; let b: number;
+  if (m[1] === '') { const n = Number(m[2]); if (n === 0) return 'bad'; a = Math.max(0, size - n); b = size - 1; }
+  else { a = Number(m[1]); b = m[2] === '' ? size - 1 : Math.min(Number(m[2]), size - 1); }
+  if (!Number.isSafeInteger(a) || !Number.isSafeInteger(b) || a >= size || a > b) return 'bad';
+  return [a, b];
+}
+
+async function sendFile(reply: FastifyReply, path: string, o: { type: string; filename: string; inline: boolean; cache: string; pdf?: boolean; ranges?: boolean }) {
   const st = await stat(path).catch(() => null);
   if (!st || !st.isFile()) return reply.code(404).send({ error: 'not_found', reason: 'the stored file is missing' });
-  return reply.header('content-type', o.type).header('content-length', String(st.size))
+  let start = 0; let end = st.size - 1; let partial = false;
+  if (o.ranges) {
+    // Seeking in <audio>/<video> (iOS Safari insists) and "first N KB" of a big log both ask for a byte range.
+    reply.header('accept-ranges', 'bytes');
+    const r = parseRange(reply.request.headers.range, st.size);
+    if (r === 'bad') return reply.code(416).header('content-range', `bytes */${st.size}`).header('cache-control', 'no-store').send({ error: 'range_not_satisfiable', reason: 'that byte range is outside the file' });
+    if (r) { [start, end] = r; partial = true; }
+  }
+  if (partial) reply.code(206).header('content-range', `bytes ${start}-${end}/${st.size}`);
+  return reply.header('content-type', o.type).header('content-length', String(end - start + 1))
     .header('content-disposition', contentDisposition(o.inline ? 'inline' : 'attachment', o.filename))
     .header('x-content-type-options', 'nosniff').header('content-security-policy', o.pdf && o.inline ? PDF_CSP : FILE_CSP)
     .header('cross-origin-resource-policy', 'same-origin').header('referrer-policy', 'no-referrer')
-    .header('cache-control', o.cache).send(createReadStream(path));
+    .header('cache-control', o.cache).send(createReadStream(path, partial ? { start, end } : undefined));
 }
 
 function fileReply(lib: Library, reply: FastifyReply, rev: Rev, dl: boolean, cache: string) {
   const inline = !dl && INLINE_VIEWS.has(rev.view);
-  return sendFile(reply, lib.blobPath(rev.sha256), { type: inline ? rev.mime : 'application/octet-stream', filename: rev.filename, inline, cache, pdf: rev.view === 'pdf' });
+  return sendFile(reply, lib.blobPath(rev.sha256), { type: inline ? rev.mime : 'application/octet-stream', filename: rev.filename, inline, cache, pdf: rev.view === 'pdf', ranges: true });
 }
 async function htmlReply(lib: Library, reply: FastifyReply, rev: Rev, cache: string) {
   if (rev.view !== 'html') return reply.code(404).send({ error: 'not_found', reason: 'this file is not an HTML page' });
@@ -91,6 +113,17 @@ function viewReply(lib: Library, reply: FastifyReply, rev: Rev, cache: string) {
   if (rev.derived?.status !== 'ok') return reply.code(409).send({ error: 'not_converted', reason: rev.derived?.error ?? 'not converted yet' });
   const base = rev.filename.replace(/\.[^.]+$/, '');
   return sendFile(reply, lib.derivedPath(rev.sha256, kind), { type: kind === 'glb' ? 'model/gltf-binary' : 'image/svg+xml', filename: `${base}.${kind}`, inline: true, cache });
+}
+
+/** The inside of an archive: names and sizes only, read without extracting (src/library-derive.ts). */
+async function listReply(lib: Library, reply: FastifyReply, rev: Rev, cache: string) {
+  if (rev.view !== 'archive') return reply.code(404).send({ error: 'not_found', reason: 'this file is not an archive that can be listed' });
+  try {
+    const l = await listArchive(lib.blobPath(rev.sha256));
+    return reply.header('cache-control', cache).header('x-content-type-options', 'nosniff').send({ ...l, limit: ARCHIVE_LIMITS.listed });
+  } catch (e) {
+    return reply.code(422).header('cache-control', 'no-store').send({ error: 'unreadable', reason: `The contents could not be listed: ${(e as Error).message}.` });
+  }
 }
 
 /** The thumbnail, or a 404 with the reason (the page shows the type's icon instead). */
@@ -121,7 +154,7 @@ const esc = (s: string) => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`)
 /** The standalone page behind an open link: title, the viewer, Download. Nothing else. */
 export function sharePageHtml(o: { token: string; title: string; rev: Rev; v: string; base?: string }): string {
   const cfg = { token: o.token, title: o.title, filename: o.rev.filename, ext: o.rev.ext, view: o.rev.view, size: o.rev.size,
-    derived: o.rev.derived ?? null, file: `/s/${o.token}/file`, viewUrl: `/s/${o.token}/view`, htmlUrl: `/s/${o.token}/html`, download: `/s/${o.token}/file?dl=1`,
+    category: o.rev.category, derived: o.rev.derived ?? null, listUrl: `/s/${o.token}/list`, file: `/s/${o.token}/file`, viewUrl: `/s/${o.token}/view`, htmlUrl: `/s/${o.token}/html`, download: `/s/${o.token}/file?dl=1`,
     thumb: o.rev.thumb === 'ok' ? `/s/${o.token}/thumb` : null };
   // A link pasted into Messages shows the title and the thumbnail (only this revision's; absolute URL as the protocol wants).
   const og = `<meta property="og:title" content="${esc(o.title)}"><meta property="og:type" content="website">${
@@ -141,7 +174,7 @@ ${og}
 <script type="module" src="/assets/library-share.js?v=${esc(o.v)}"></script>
 </body></html>`;
 }
-const TYPE_LABEL: Record<string, string> = { model: '3D', cad: '3D', dxf: 'Drawing', svg: 'Drawing', image: 'Photo', pdf: 'PDF', markdown: 'Markdown', html: 'HTML', none: 'File' };
+const TYPE_LABEL: Record<string, string> = { model: '3D', cad: '3D', dxf: 'Drawing', svg: 'Drawing', image: 'Photo', pdf: 'PDF', markdown: 'Markdown', html: 'HTML', audio: 'Audio', video: 'Video', text: 'Text', archive: 'Archive', office: 'Document', binary: 'Program', none: 'File' };
 export function fmtBytes(n: number): string {
   if (n < 1024) return `${n} B`;
   const u = ['KB', 'MB', 'GB']; let v = n / 1024; let i = 0;
@@ -199,7 +232,7 @@ const DEAD_PAGE = `<!doctype html><html lang="en"><head><meta charset="utf-8"><m
 <meta name="robots" content="noindex,nofollow"><title>Link not valid</title></head>
 <body style="margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0d1016;color:#d4d8df;font:17px/1.5 system-ui,-apple-system,sans-serif;text-align:center;padding:24px;box-sizing:border-box">
 <p>This link is not valid.<br>It may have expired or been revoked.</p></body></html>`;
-const PAGE_CSP = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; connect-src 'self'; frame-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+const PAGE_CSP = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; media-src 'self'; connect-src 'self'; frame-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 export function registerLibraryRoutes(app: FastifyInstance, d: LibraryRouteDeps): void {
   const lib = d.library;
@@ -233,6 +266,20 @@ export function registerLibraryRoutes(app: FastifyInstance, d: LibraryRouteDeps)
     last_view_at: b.last_view_at, zip_problem: zipProblem,
     files: b.files.map((f) => ({ item_id: f.item_id, rev_id: f.rev.id, title: f.title, filename: f.rev.filename, size: f.rev.size, view: f.rev.view })) });
   app.get('/api/v1/library/bundles', guard(async () => ({ bundles: lib.bundles().map((b) => bundleOut(b, null)) })));
+  // A whole project: what deleting it would remove, and the deletion (the typed name must equal the project's name exactly).
+  app.get('/api/v1/library/projects/summary', guard(async (req) => {
+    const name = one(q(req).name) ?? '';
+    const sm = lib.projectSummary(name);
+    if (!sm.items) throw new LibraryError(404, 'not_found', 'no such project');
+    return { project: name, ...sm };
+  }));
+  app.delete('/api/v1/library/projects', guard(async (req) => {
+    const name = one(q(req).name) ?? ''; const confirm = one(q(req).confirm) ?? '';
+    if (!name || confirm !== name) throw new LibraryError(400, 'confirm_mismatch', 'Type the project name exactly to confirm; nothing was deleted.');
+    const out = await lib.removeProject(name);
+    audit(req, 'DELETE /api/v1/library/projects', { project: name, items: out.items, revisions: out.revisions, freed_bytes: out.freed_bytes });
+    return out;
+  }));
   app.get('/api/v1/library/:id', guard(async (req) => {
     const it = lib.detail(idOf(req));
     return { ...it, shares: it.shares.map((s) => ({ ...s, url: linkOf(s.token) })) };
@@ -263,6 +310,7 @@ export function registerLibraryRoutes(app: FastifyInstance, d: LibraryRouteDeps)
   app.get('/api/v1/library/:id/file', guard(async (req, reply) => fileReply(lib, reply, lib.pickRev(idOf(req), one(q(req).rev)), one(q(req).dl) === '1', 'private, max-age=300')));
   app.get('/api/v1/library/:id/view', guard(async (req, reply) => viewReply(lib, reply, lib.pickRev(idOf(req), one(q(req).rev)), 'private, max-age=300')));
   app.get('/api/v1/library/:id/html', guard(async (req, reply) => htmlReply(lib, reply, lib.pickRev(idOf(req), one(q(req).rev)), 'private, max-age=300')));
+  app.get('/api/v1/library/:id/list', guard(async (req, reply) => listReply(lib, reply, lib.pickRev(idOf(req), one(q(req).rev)), 'private, max-age=300')));
   app.get('/api/v1/library/:id/thumb', guard(async (req, reply) => thumbReply(lib, reply, lib.pickRev(idOf(req), one(q(req).rev)), 'private, max-age=86400')));
   app.post('/api/v1/library/:id/reconvert', guard(async (req) => ({ rev: await lib.reconvert(idOf(req), one(q(req).rev)) })));
   app.post('/api/v1/library/:id/share', guard(async (req, reply) => {
@@ -357,5 +405,6 @@ export function registerLibraryRoutes(app: FastifyInstance, d: LibraryRouteDeps)
   app.get('/s/:token/file', pub(async (o, req, reply) => fileReply(lib, reply, o.rev, one(q(req).dl) === '1', 'private, no-cache')));
   app.get('/s/:token/view', pub(async (o, _req, reply) => viewReply(lib, reply, o.rev, 'private, no-cache')));
   app.get('/s/:token/html', pub(async (o, _req, reply) => htmlReply(lib, reply, o.rev, 'private, no-cache')));
+  app.get('/s/:token/list', pub(async (o, _req, reply) => listReply(lib, reply, o.rev, 'private, no-cache')));
   app.get('/s/:token/thumb', pub(async (o, _req, reply) => thumbReply(lib, reply, o.rev, 'private, no-cache')));
 }

@@ -118,6 +118,17 @@ export function bundleDialogHtml({ n, days = '7', url = '', error = '', busy = f
       <button type="button" class="libbtn" data-dlgclose>Cancel</button></div>${error ? `<p class="liberr" role="alert">${esc(error)}</p>` : ''}`;
 }
 
+const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+/** The confirmation panel for deleting a project: what goes, and a field for its name. */
+export function projDelHtml(d) {
+  if (!d.summary) return `<div class="libdelpanel"><p class="libnote">${d.err ? `<span class="liberr">${esc(d.err)}</span>` : 'Checking what is in it…'}</p>${d.err ? '<button type="button" class="libbtn" data-projno>Back</button>' : ''}</div>`;
+  const sm = d.summary;
+  return `<div class="libdelpanel" role="alert"><b>Delete the project “${esc(d.name)}”?</b>
+    <p>This removes ${plural(sm.items, 'item')}${sm.revisions !== sm.items ? ` (${plural(sm.revisions, 'version')})` : ''}, all their files (${esc(fmtSize(sm.bytes))}) and every open link to them. It cannot be undone.</p>
+    <label>Type <code>${esc(d.name)}</code> to confirm<input type="text" data-projname autocomplete="off" autocapitalize="none" spellcheck="false" value="${esc(d.typed || '')}"></label>
+    ${d.err ? `<p class="liberr">${esc(d.err)}</p>` : ''}
+    <span class="libdelacts"><button type="button" class="libbtn danger" data-projgo ${d.typed === d.name && !d.busy ? '' : 'disabled'}>${d.busy ? 'Deleting…' : 'Delete project'}</button> <button type="button" class="libbtn" data-projno ${d.busy ? 'disabled' : ''}>Cancel</button></span></div>`;
+}
 export function createLibrary({ host, api, apiJson, go }) {
   const S = { sel: { on: false, ids: new Set(), lp: null, lpFired: false, dlg: null }, bundles: null, bundlesErr: null,
     q: '', cat: 'all', data: null, err: null, item: null, viewer: null, token: 0, file: null, project: undefined, search: false, active: false, paint: null,
@@ -207,6 +218,15 @@ export function createLibrary({ host, api, apiJson, go }) {
   const hasFiles = (ev) => [...(ev.dataTransfer?.types || [])].includes('Files');
 
   /** The project a page shows, matched without regard to case (routes arrive lower-cased). */
+  /** "Delete project": only on a project's own page. Asks in the page (no browser confirm: CasaHub suppresses it), and the
+   *  button stays off until the project's name has been typed exactly. */
+  function paintProjDel(p) {
+    const slot = el().querySelector('[data-projdel]'); if (!slot) return;
+    const d = S.projdel;
+    if (!d || d.name !== p.name) { slot.innerHTML = `<p class="libdelproj"><button type="button" data-delproj>Delete project…</button></p>`; return; }
+    if (slot.querySelector('[data-projname]') && !d.err && !d.busy) return;   // keep what is being typed
+    slot.innerHTML = projDelHtml(d);
+  }
   const projectNamed = (name) => (S.data ? projectsOf(S.data.items).find((p) => p.name.toLowerCase() === String(name).toLowerCase()) : null);
 
   // ---------------------------------------------------------------- select ---
@@ -301,7 +321,7 @@ export function createLibrary({ host, api, apiJson, go }) {
   /** The landing page (project === null) or one project's grid. Shows what it already has at once, then refreshes. */
   async function showList(project = null) {
     const tok = ++S.token; S.item = null; stopViewer();
-    if (S.project !== project) { S.cat = 'all'; S.q = ''; S.search = false; clearSel(); }
+    if (S.project !== project) { S.cat = 'all'; S.q = ''; S.search = false; S.projdel = null; clearSel(); }
     S.project = project;
     const paint = () => {
       const root = el(); const l = root.querySelector('[data-llist]');
@@ -324,6 +344,7 @@ export function createLibrary({ host, api, apiJson, go }) {
       if (!p) { l.innerHTML = '<div class="libempty">' + typeIcon('folder') + '<b>Nothing here any more</b><p>This project has no saved items. <a href="#library">Back to the Library</a></p></div>'; c.innerHTML = ''; return; }
       if (t) t.textContent = p.name;
       if (sub) sub.textContent = `${p.items.length} ${p.items.length === 1 ? 'item' : 'items'} · Updated ${ago(p.updated, now)}`;
+      paintProjDel(p);
       c.innerHTML = chipsUseful(p.items) ? chipsHtml(p.items, S.cat) : '';
       l.innerHTML = itemGridHtml(filterItems(p.items, { q: S.q, cat: chipsUseful(p.items) ? S.cat : 'all' }), now);
       paintSel();
@@ -335,7 +356,7 @@ export function createLibrary({ host, api, apiJson, go }) {
         <button type="button" class="libsearchbtn${S.search ? ' on' : ''}" data-searchbtn aria-label="Search">${typeIcon('search')}</button></div>
       <div class="dsearch libsearch" data-searchrow ${S.search ? '' : 'hidden'}><input type="search" data-q placeholder="${project === null ? 'Search everything' : 'Search this project'}" value="${esc(S.q)}" autocapitalize="none" autocomplete="off"></div>
       <header class="libintro"><h1 data-title>${esc(name)}</h1><p data-sub></p></header>
-      <div data-upslot></div><div class="libchips" data-chips></div><div class="libbody" data-llist></div><div data-bundles></div><div data-usage></div>
+      <div data-upslot></div><div class="libchips" data-chips></div><div class="libbody" data-llist></div><div data-bundles></div><div data-usage></div><div data-projdel></div>
       <div class="libselbar" data-selbar hidden></div>
       <div class="libdlg" data-sharedlg hidden><div class="libdlgbox" role="dialog" aria-modal="true" aria-label="Share link"><h3>Share link</h3><div data-dlgbody></div></div></div>`;
     S.paint = paint; renderUp();
@@ -365,7 +386,7 @@ export function createLibrary({ host, api, apiJson, go }) {
     el().innerHTML = itemHtml(it, r, { origin: location.origin });
     const base = `/api/v1/library/${it.id}`;
     S.viewer = mountViewer(el().querySelector('[data-viewer]'), { view: r.view, ext: r.ext, category: r.category, filename: r.filename, size: r.size, derived: r.derived,
-      file: `${base}/file?rev=${r.id}`, viewUrl: `${base}/view?rev=${r.id}`, htmlUrl: `${base}/html?rev=${r.id}`, download: `${base}/file?rev=${r.id}&dl=1`,
+      file: `${base}/file?rev=${r.id}`, viewUrl: `${base}/view?rev=${r.id}`, htmlUrl: `${base}/html?rev=${r.id}`, listUrl: `${base}/list?rev=${r.id}`, download: `${base}/file?rev=${r.id}&dl=1`,
       thumb: r.thumb === 'ok' ? `${base}/thumb?rev=${r.id}` : null });
   }
 
@@ -405,6 +426,28 @@ export function createLibrary({ host, api, apiJson, go }) {
         S.search = !S.search; if (!S.search && S.q) { S.q = ''; void relist(); return; }
         root.querySelector('[data-searchrow]').hidden = !S.search; t.closest('[data-searchbtn]').classList.toggle('on', S.search);
         if (S.search) root.querySelector('[data-q]').focus();
+        return;
+      }
+      if (t.closest('[data-delproj]') && S.project !== null) {
+        const p = projectNamed(S.project); if (!p) return;
+        S.projdel = { name: p.name, summary: null, typed: '', err: null, busy: false };
+        S.paint?.();
+        try { S.projdel.summary = await apiJson(`/api/v1/library/projects/summary?name=${encodeURIComponent(p.name)}`); } catch (e) { S.projdel.err = `Could not check the project: ${e.message || e}`; }
+        S.projdel.name === p.name && S.paint?.();
+        return;
+      }
+      if (t.closest('[data-projno]')) { S.projdel = null; S.paint?.(); return; }
+      if (t.closest('[data-projgo]') && S.projdel?.summary) {
+        const d = S.projdel; if (d.typed !== d.name || d.busy) return;
+        d.busy = true; d.err = null; S.paint?.();
+        try {
+          const r = await api(`/api/v1/library/projects?name=${encodeURIComponent(d.name)}&confirm=${encodeURIComponent(d.typed)}`, { method: 'DELETE' });
+          const j = await r.json().catch(() => ({}));
+          if (!r.ok) throw new Error(j.reason || j.message || `the server answered ${r.status}`);
+          S.projdel = null; S.data = null;
+          toast(`Deleted “${d.name}”: ${plural(j.items, 'item')}, ${fmtSize(j.freed_bytes)} freed`);
+          go('library');
+        } catch (e) { d.busy = false; d.err = `Not deleted: ${e.message || e}`; S.paint?.(); }
         return;
       }
       const chip = t.closest('[data-cat]');
@@ -478,6 +521,11 @@ export function createLibrary({ host, api, apiJson, go }) {
     });
     root.addEventListener('input', (ev) => {
       if (onUpInput(ev.target)) return;
+      if (ev.target.matches('[data-projname]') && S.projdel) {
+        S.projdel.typed = ev.target.value;
+        const go2 = el().querySelector('[data-projgo]'); if (go2) go2.disabled = S.projdel.typed !== S.projdel.name;
+        return;
+      }
       if (!ev.target.matches('[data-q]') || !S.data) return;
       S.q = ev.target.value;
       const p = S.project === null ? null : projectNamed(S.project);

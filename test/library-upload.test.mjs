@@ -93,7 +93,7 @@ test('panelHtml: closed is empty; rows show title, progress, error with Retry, d
   assert.match(h, /<button[^>]*data-upgo >Upload 2 files|data-upgo[^>]*>Upload 2 files/);
 });
 
-test('wiring: the picker is a real input under the finger (CasaHub), change is handled, drop and paste; assets are v=83', () => {
+test('wiring: the picker is a real input under the finger (CasaHub), change is handled, drop and paste; assets are v=88', () => {
   const v = readFileSync(new URL('../web/assets/library-view.js', import.meta.url), 'utf8');
   for (const s of ["pickerHtml('Upload'", "'change'", '[data-upinput]', "'drop'", "'paste'", 'library-upload.js?v=88']) assert.ok(v.includes(s), s);
   assert.ok(!/createElement\('input'\)/.test(v), 'no detached input clicked from script: CasaHub ignores it');

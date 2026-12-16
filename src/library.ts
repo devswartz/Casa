@@ -25,6 +25,8 @@ import { extname, join } from 'node:path';
 import type { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { dxfToSvg } from './dxf-svg.js';
+import { sniff } from './library-derive.js';
+import { openSync, readSync, closeSync } from 'node:fs';
 
 const MB = 1024 * 1024, GB = 1024 * MB;
 /** An env byte count: unset = the default; anything that is not a whole number is an error at startup, never a silent default. */
@@ -55,10 +57,10 @@ export const LIMITS = {
 };
 export const EXPIRY_DAYS = [1, 7, 30] as const;
 
-export type Category = 'drawing' | 'cad' | 'image' | 'pdf' | 'other';
+export type Category = 'drawing' | 'cad' | 'image' | 'pdf' | 'audio' | 'video' | 'text' | 'archive' | 'other';
 /** How the file is shown: `model` loads the original in the 3D viewer, `cad`
     shows the converted mesh, `dxf` the converted drawing, `none` = download. */
-export type View = 'model' | 'cad' | 'svg' | 'dxf' | 'image' | 'pdf' | 'markdown' | 'html' | 'none';
+export type View = 'model' | 'cad' | 'svg' | 'dxf' | 'image' | 'pdf' | 'markdown' | 'html' | 'audio' | 'video' | 'text' | 'archive' | 'office' | 'binary' | 'none';
 type Kind = { category: Category; view: View; mime: string; convert?: 'step' | 'iges' | 'brep' };
 
 const K = (category: Category, view: View, mime: string, convert?: Kind['convert']): Kind => ({ category, view, mime, ...(convert ? { convert } : {}) });
@@ -79,12 +81,45 @@ const EXT: Record<string, Kind> = {
   '.md': K('other', 'markdown', 'text/markdown'), '.markdown': K('other', 'markdown', 'text/markdown'),
   '.html': K('other', 'html', 'text/html'), '.htm': K('other', 'html', 'text/html'),
 };
+
+const AUDIO: [string, string][] = [['.wav', 'audio/wav'], ['.mp3', 'audio/mpeg'], ['.m4a', 'audio/mp4'], ['.aac', 'audio/aac'], ['.ogg', 'audio/ogg'], ['.oga', 'audio/ogg'], ['.opus', 'audio/ogg'], ['.flac', 'audio/flac'], ['.weba', 'audio/webm']];
+const VIDEO: [string, string][] = [['.mp4', 'video/mp4'], ['.m4v', 'video/mp4'], ['.mov', 'video/quicktime'], ['.webm', 'video/webm'], ['.ogv', 'video/ogg']];
+const TEXT = ['.txt', '.log', '.csv', '.tsv', '.json', '.jsonl', '.ndjson', '.yaml', '.yml', '.toml', '.ini', '.cfg', '.conf', '.xml', '.ps1', '.psm1', '.sh', '.bash', '.zsh', '.bat', '.cmd',
+  '.py', '.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.css', '.sql', '.c', '.h', '.cpp', '.hpp', '.cs', '.java', '.go', '.rs', '.rb', '.php', '.lua', '.diff', '.patch', '.rst', '.tex', '.properties', '.gcode', '.nc', '.srt', '.vtt', '.gitignore'];
+const ARCHIVE = [['.zip', 'application/zip'], ['.tar', 'application/x-tar'], ['.tgz', 'application/gzip'], ['.gz', 'application/gzip'], ['.bz2', 'application/x-bzip2'], ['.xz', 'application/x-xz'], ['.7z', 'application/x-7z-compressed'], ['.rar', 'application/vnd.rar']] as const;
+const OFFICE: [string, string][] = [['.docx', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'], ['.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'],
+  ['.pptx', 'application/vnd.openxmlformats-officedocument.presentationml.presentation'], ['.doc', 'application/msword'], ['.xls', 'application/vnd.ms-excel'], ['.ppt', 'application/vnd.ms-powerpoint'],
+  ['.odt', 'application/vnd.oasis.opendocument.text'], ['.ods', 'application/vnd.oasis.opendocument.spreadsheet'], ['.odp', 'application/vnd.oasis.opendocument.presentation'], ['.rtf', 'application/rtf']];
+const BINARY = ['.exe', '.dll', '.msi', '.so', '.dylib', '.app', '.dmg', '.apk', '.appimage', '.x86_64', '.bin', '.elf', '.deb', '.rpm', '.iso', '.pck'];
+for (const [e, m] of AUDIO) EXT[e] = K('audio', 'audio', m);
+for (const [e, m] of VIDEO) EXT[e] = K('video', 'video', m);
+for (const e of TEXT) EXT[e] = K('text', 'text', 'text/plain');
+for (const [e, m] of ARCHIVE) EXT[e] = K('archive', e === '.zip' || e === '.tar' || e === '.tgz' || e === '.gz' ? 'archive' : 'none', m);
+for (const [e, m] of OFFICE) EXT[e] = K('other', 'office', m);
+for (const e of BINARY) EXT[e] = K('other', 'binary', 'application/octet-stream');
 const OTHER: Kind = K('other', 'none', 'application/octet-stream');
 export function classify(filename: string): Kind & { ext: string } {
-  const ext = extname(filename).toLowerCase();
-  return { ext, ...(EXT[ext] ?? OTHER) };
+  let ext = extname(filename).toLowerCase();
+  if (/\.tar\.gz$/i.test(filename)) ext = '.tgz';   // one extension for the pair, like the viewer's label
+  // A .gz that is not a tar (a gzipped log) is not listable: download.
+  const k = EXT[ext] ?? OTHER;
+  if (ext === '.gz') return { ext, ...K('archive', 'none', 'application/gzip') };
+  return { ext, ...k };
 }
-
+/** classify(), and for a file whose extension tells nothing, what its first bytes say (a voice trial saved as "take1", a log with no suffix). */
+export function classifyFile(filename: string, path: string): Kind & { ext: string } {
+  const k = classify(filename);
+  if (k.view !== 'none' || k.ext in EXT) return k;
+  try {
+    const fd = openSync(path, 'r');
+    try {
+      const buf = Buffer.alloc(4096); const n = readSync(fd, buf, 0, 4096, 0);
+      const s = sniff(buf.subarray(0, n));
+      if (s) return { ...k, category: s.category, view: s.view, mime: s.mime };
+    } finally { closeSync(fd); }
+  } catch { /* unreadable: stays a download */ }
+  return k;
+}
 export class LibraryError extends Error {
   constructor(public status: number, public code: string, message: string, public extra: Record<string, unknown> = {}) { super(message); }
 }
@@ -235,7 +270,10 @@ export class Library {
   private rev(row: any): Rev {
     const r: Rev = { ...row, tags: JSON.parse(row.tags) };
     // Revisions saved before Markdown/HTML had viewers are stored as 'none': show them with the viewer their extension earns now.
-    if (r.view === 'none') r.view = classify(r.filename).view;
+    if (r.view === 'none') {
+      const k = classifyFile(r.filename, this.blobPath(r.sha256));
+      if (k.view !== 'none') { r.view = k.view; r.category = k.category; r.mime = k.mime; }
+    }
     const kind = Library.derivedKind(r.view);
     if (kind) {
       const d = this.db.prepare('SELECT status, error FROM derived WHERE sha256 = ? AND kind = ?').get(r.sha256, kind) as { status: 'ok' | 'failed'; error: string | null } | undefined;
@@ -359,7 +397,7 @@ export class Library {
     } else await unlink(tmp).catch(() => {});
     try {
 
-    const kind = classify(filename);
+    const kind = classifyFile(filename, blob);
     await this.derive(sha, kind.view, kind.convert);
     await this.makeThumb(sha, kind.view, kind.ext);
 
@@ -551,6 +589,24 @@ export class Library {
       this.db.prepare('DELETE FROM derived WHERE sha256 = ?').run(sha);
     }
     return { deleted };
+  }
+
+  /** What deleting the project `name` would remove (exact, case-sensitive match on the stored name): items, revisions, bytes of distinct files. */
+  projectSummary(name: string): { items: number; revisions: number; bytes: number } {
+    const items = this.db.prepare('SELECT id FROM items WHERE project = ?').all(name) as { id: string }[];
+    const revs = this.db.prepare('SELECT COUNT(*) AS n FROM revs WHERE item_id IN (SELECT id FROM items WHERE project = ?)').get(name) as { n: number };
+    const files = this.db.prepare('SELECT sha256, MAX(size) AS size FROM revs WHERE item_id IN (SELECT id FROM items WHERE project = ?) GROUP BY sha256').all(name) as { sha256: string; size: number }[];
+    return { items: items.length, revisions: revs.n, bytes: files.reduce((a, f) => a + f.size, 0) };
+  }
+  /** Delete every item whose project is EXACTLY `name`, through the single-item path (files, shares, derived data go with it). Irreversible. */
+  async removeProject(name: string): Promise<{ project: string; items: number; revisions: number; freed_bytes: number }> {
+    if (typeof name !== 'string' || !name) throw inv('name the project');
+    const ids = (this.db.prepare('SELECT id FROM items WHERE project = ?').all(name) as { id: string }[]).map((r) => r.id);
+    if (!ids.length) throw notFound();
+    const before = this.usedBytes().used;
+    const revisions = this.projectSummary(name).revisions;
+    for (const id of ids) await this.remove(id);
+    return { project: name, items: ids.length, revisions, freed_bytes: Math.max(0, before - this.usedBytes().used) };
   }
 
   /** A new open link to one revision (the latest unless named). `days` null = no expiry. */

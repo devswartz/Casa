@@ -246,7 +246,45 @@ sha256, saved_at, saved_by, revision number (the chain is `revs.item_id` + `n`).
 | Drawings | `.dxf` (converted to SVG), `.svg` | pan / pinch-zoom view (an `<img>`, so no script ever runs) |
 | Images | `.png .jpg .jpeg .gif .webp .avif .heic` | inline |
 | PDF | `.pdf` | inline frame + "Open the PDF full screen" (iOS shows multi-page PDFs best full screen) |
-| Other | office docs, `.dwg`, `.f3d`, … | Download (no preview: rendering Office files would need LibreOffice in the image, ~500 MB, not worth it) |
+| Audio | `.wav .mp3 .m4a .aac .ogg .oga .opus .flac .weba` | native `<audio controls preload="metadata">` (no thumbnail: the type icon) |
+| Video | `.mp4 .m4v .mov .webm .ogv` | native `<video controls playsinline>` (no thumbnail: the type icon; a codec the browser lacks says so and offers Download) |
+| Text / code | `.txt .log .csv .tsv .json .jsonl .yaml .yml .toml .ini .cfg .conf .xml .ps1 .sh .bat .py .js .ts .css .sql .c .h .cpp .cs .java .go .rs .rb .php .lua .diff .patch .srt …` | monospace viewer with Copy; `.csv`/`.tsv` open as a table with a Raw toggle |
+| Archives | `.zip .tar .tgz .tar.gz` | the contents list (names + sizes), nothing extracted; `.bz2 .xz .7z .rar` are download-only |
+| Office | `.docx .xlsx .pptx .doc .xls .ppt .odt .ods .odp .rtf` | a clear "not previewed here yet" message + Download |
+| Programs | `.exe .dll .so .dylib .msi .app .dmg .apk .AppImage .x86_64 .bin .deb .rpm .iso .pck` | "binary build, cannot be previewed or run here" + Download |
+| Other | `.dwg`, `.f3d`, anything unrecognised | Download |
+
+## Audio, video, text, archives
+
+**Type detection** (`classify`/`classifyFile` in `src/library.ts`, sniffing in `src/library-derive.ts`):
+by extension first; a file whose extension tells nothing (`take1`, `notes`, `LICENSE`) is typed by its first
+4 KB (RIFF/WAVE, ID3 or an MPEG frame, Ogg, FLAC, MP4/MOV `ftyp` brands, WebM/EBML, ZIP, gzip, tar `ustar`, or
+valid UTF-8 without NULs as text). Sniffing runs at save time and, once per process, for rows saved before
+these viewers existed (they are stored `other/none`; `Library.rev()` re-types them from name and bytes, so no migration).
+New categories (list chips and card badges): `audio`, `video`, `text`, `archive` (Office and programs stay `other`).
+Agents' `library_list type=` accepts them too.
+
+**Range requests.** `GET …/file` and `GET /s/:token/file` (and the bundle file route) send `Accept-Ranges: bytes`
+and answer one `Range` with `206` + `Content-Range`; an unsatisfiable range is `416` with `Content-Range: bytes */size`.
+iOS Safari will not play or seek `<audio>`/`<video>` without it. Audio and video are served `inline` with their real
+type (`audio/wav`, `audio/mpeg`, `audio/mp4`, `video/mp4`, `video/quicktime`, `video/webm`, …, `nosniff`); everything
+else stays an attachment. The open share page's CSP gained `media-src 'self'` so media plays there.
+
+**Text.** Shown as text only (`textContent`, never HTML; a `.html` file keeps its sandboxed viewer, `.md` its renderer).
+The first 256 KB are fetched with a `Range` request; a bigger file says "Showing the first 256 KB of 12 MB", with
+"Show first 4 MB" and Download. The cut is trimmed to the last full line. CSV/TSV: table of the first 500 rows and
+40 columns (header row sticky) with Table | Raw; the separator is `,`, tab or `;`. Copy copies what is loaded.
+
+**Archives.** `GET /api/v1/library/:id/list[?rev=]` (and `/s/:token/list`) →
+`{format, entries:[{name,size,dir,exec?}], total, total_size, truncated, binary, limit}`. A zip's central directory is read
+(zip64 included); a tar / tar.gz is walked header by header and its data skipped (gzip is inflated in memory, capped at
+4 GB walked and 30 s). Nothing is ever written to disk, so there is no zip-slip; hostile names are shown as text. At most 2000 entries are
+listed (`total` is the real count, `truncated` if the walk stopped at 200 000). `binary` is set when the listing holds
+programs/libraries (`.exe .dll .so .x86_64 …`, or a large executable-bit file), and the page then says it is a binary
+build that cannot be previewed or run, while still listing. A damaged archive is a visible `422 {reason}`, never an empty list.
+
+Thumbnails: none for these types; the cards show a per-type icon and a coloured badge (Audio, Video, Text, Archive).
+Code: `web/assets/library-readers.js` (audio/video, text, CSV, archive listing). Tests: `test/library-readers.test.mjs`.
 
 - **3D**: three.js r187 with OrbitControls and the GLTF/STL/OBJ/PLY/3MF loaders,
   bundled into ONE local file, `web/assets/vendor/three-viewer.js` (~700 KB,
@@ -466,7 +504,10 @@ Three caps, all checked before a save is accepted:
 | `GET /api/v1/library/:id` | item + `revs` (newest first) + `shares` (with `url`) |
 | `POST /api/v1/library?filename=&project=&title=&note=&tags=&replaces=&saved_by=` | raw file body (`application/octet-stream`); `201` new item / `200` new revision → `{item, rev, created, link}`; `400` invalid, `404` unknown `replaces`, `413` over a cap (`file_too_large`, `library_full`, `disk_low`; see Storage cap) |
 | `DELETE /api/v1/library/:id[?rev=]` | `{deleted:"item"|"revision"}`; files no other revision uses are removed |
-| `GET /api/v1/library/:id/file[?rev=&dl=1]` | the original |
+| `GET /api/v1/library/:id/file[?rev=&dl=1]` | the original; honours `Range` (`206`/`416`) |
+| `GET /api/v1/library/:id/list[?rev=]` | an archive's contents (`404` if not a listable archive, `422` if damaged) |
+| `GET /api/v1/library/projects/summary?name=` | `{project, items, revisions, bytes}`; `404` if no item has exactly that project name |
+| `DELETE /api/v1/library/projects?name=&confirm=` | delete a whole project (see below); `confirm` must equal `name` exactly, else `400 confirm_mismatch` |
 | `GET /api/v1/library/:id/view[?rev=]` | the GLB / SVG; `409` if the conversion failed |
 | `GET /api/v1/library/:id/thumb[?rev=]` | the WebP thumbnail; `404 {error:"no_thumbnail", reason}` when there is none |
 | `POST /api/v1/library/:id/reconvert[?rev=]` | rerun the conversion (and the thumbnail) |
@@ -481,9 +522,9 @@ saver; never file contents).
 `src/library.ts` (store), `src/library-routes.ts` (HTTP + share page),
 `src/library-convert.ts` (STEP→GLB child), `src/dxf-svg.ts`,
 `web/assets/library-view.js` (Lab page), `library-upload.js` (web upload), `library-viewer.js` (viewers +
-list helpers, shared), `library-share.js` (share page), `library.css`,
+list helpers, shared), `library-share.js` (share page), `library-readers.js` (audio/video/text/archive readers), `src/library-derive.ts` (sniffing, archive listing), `library.css`,
 `web/assets/vendor/three-viewer.js`, `scripts/casa-save`,
-`test/library.test.mjs`, `test/library-upload.test.mjs`, `test/library-agent.test.mjs`, `test/library-agent-manage.test.mjs`,
+`test/library.test.mjs`, `test/library-readers.test.mjs`, `test/library-upload.test.mjs`, `test/library-agent.test.mjs`, `test/library-agent-manage.test.mjs`,
 `test/dxf-svg.test.mjs`, `tools/library-render/` (screenshots and sample files).
 
 ## Deleting in the web UI, projects, and double-tap
@@ -503,3 +544,17 @@ list helpers, shared), `library-share.js` (share page), `library.css`,
   uses pointer events (two taps within 300 ms and 30 px; a drag, long press or
   second finger is not a tap) because iOS web views do not reliably fire
   `dblclick`; a mouse `dblclick` works too, without double-firing.
+
+## Deleting a whole project
+
+On a project's own page (not on the cards) the foot has a quiet **Delete project…**. It opens a panel in the page
+(no `confirm()`) saying how many items, versions and bytes go, and that open links go too and it cannot be undone;
+**Delete project** stays disabled until the project's name has been typed exactly (case matters). Server:
+`GET /api/v1/library/projects/summary?name=` for the numbers, then `DELETE /api/v1/library/projects?name=&confirm=`
+(admin only like every Library route; `confirm` must equal `name` or nothing happens: `400 confirm_mismatch`).
+`Library.removeProject` matches `project = ?` EXACTLY (no prefix, no case folding: "Voice" never touches "Voice Extra"
+or "voice"), and deletes each item through the same `remove()` as the single-item Delete, so revisions, share rows,
+derived files and thumbnails go, and a blob another project's revision still uses is kept. It returns
+`{project, items, revisions, freed_bytes}` (bytes actually freed) and writes the audit row
+`DELETE /api/v1/library/projects {project, items, revisions, freed_bytes}`. The page then toasts the count and space
+freed and returns to the projects grid. Not offered to agents (no MCP tool).

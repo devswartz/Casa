@@ -50,7 +50,7 @@ test('classify: categories and viewers by extension', () => {
   assert.equal(classify('d.svg').view, 'svg');
   assert.equal(classify('e.jpeg').category, 'image');
   assert.equal(classify('f.pdf').view, 'pdf');
-  assert.deepEqual([classify('g.docx').category, classify('g.docx').view], ['other', 'none']);
+  assert.deepEqual([classify('g.docx').category, classify('g.docx').view], ['other', 'office']);
   assert.equal(classify('noext').category, 'other');
 });
 
@@ -831,7 +831,7 @@ test('double-tap: pointer events, 300 ms window, small movement; a drag or a slo
 test('classify: .md/.markdown and .html/.htm get their own viewers', () => {
   for (const n of ['a.md', 'B.MARKDOWN']) assert.equal(classify(n).view, 'markdown');
   for (const n of ['a.html', 'b.HTM']) assert.equal(classify(n).view, 'html');
-  assert.equal(classify('a.txt').view, 'none');
+  assert.equal(classify('a.txt').view, 'text');
 });
 
 test('routes: an HTML page is served sandboxed with no network; a non-HTML file has no /html', async () => {
