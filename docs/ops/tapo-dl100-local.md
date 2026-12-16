@@ -7,7 +7,12 @@ pay for it or replace the locks. This sets up the community integration
 [angelvals/ha-tapo-dl100](https://github.com/angelvals/ha-tapo-dl100) next to
 SmartThings; nothing of SmartThings is removed yet.
 
-Status 2026-12-16: files installed, **HA not restarted**, no credentials entered.
+Status 2026-12-16: files installed; **HA restarted 14:49 UTC** (config check
+valid first; nothing else changed). After the restart `tapo_dl100` is loaded
+(`manifest/get` returns it, it is in the config-flow handler list), so **Tapo
+DL100** appears under Add Integration. No locks added yet: there is no Tapo or
+router login in casa-vault (searched `Tapo`, `tplink`, `tp-link`, `kasa`,
+`lock`, `router`, `archer`; positive control `claude` found items).
 
 ## What is installed
 
