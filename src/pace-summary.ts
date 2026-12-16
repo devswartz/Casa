@@ -18,6 +18,10 @@ export const TARGET_LEAD_MS = 24 * 3_600_000;
 export const PACE_BAND = 0.08;
 /** Fallback allowances (work-weeks), measured ~1:2:2 (1:1.89:2.01). Used only when the runner sends none; then "estimated". */
 export const ALLOWANCE_DEFAULT: Record<string, number> = { work: 1, stavro: 2, personal: 2 };
+/** A weekly reading at/above this cannot fall before its reset, so it stays valid until then. */
+export const FULL_UTIL = 0.97;
+/** An old reading from the current week window still counts for the verdict while younger than this. */
+export const OLD_OK_MS = 12 * 3_600_000;
 const SOON_MS = 2 * 86_400_000;
 const SOON_UNUSED = 0.15;
 
@@ -50,7 +54,7 @@ export function allowancesOf(xs: unknown[]): Allowances {
 export interface PaceAccount {
   name: string; ok: boolean; why: string | null; weight: number;
   used: number | null; expected: number | null; gap: number | null;   // fractions of that account's week; gap = used - expected
-  resets: number | null; dry_by: number | null; word: 'ahead' | 'behind' | 'on pace' | null; use_now: boolean;
+  resets: number | null; full: boolean; age_ms: number | null; dry_by: number | null; word: 'ahead' | 'behind' | 'on pace' | null; use_now: boolean;
 }
 export interface PaceSummary {
   verdict: 'ramp' | 'ok' | 'ease' | 'nodata'; label: string; line: string;
@@ -65,19 +69,23 @@ const dayName = (t: number) => new Date(t).toLocaleString('en-US', { weekday: 's
 export function paceAccount(a: Pick<AccountView, 'name' | 'limits' | 'stale' | 'as_of'>, now: number, weights: Record<string, number> = ALLOWANCE_DEFAULT): PaceAccount {
   const w = a.limits?.seven_day;
   const weight = weights[a.name] ?? 1;
-  const bad = (why: string): PaceAccount => ({ name: a.name, ok: false, why, weight, used: null, expected: null, gap: null, resets: null, dry_by: null, word: null, use_now: false });
+  const bad = (why: string): PaceAccount => ({ name: a.name, ok: false, why, weight, used: null, expected: null, gap: null, resets: null, full: false, age_ms: null, dry_by: null, word: null, use_now: false });
   if (a.as_of == null) return bad('no reading yet');
-  if (a.stale) return bad('reading is old');
+  const age = Math.max(0, now - a.as_of);
   if (!w || (w as any).absent || w.util == null || !Number.isFinite(w.util) || w.resets == null) return bad('no weekly reading');
   const resets = w.resets * 1000;
   if (resets <= now) return bad('week just reset, waiting for a reading');
+  // Usage cannot fall before the reset: a full reading is as good as new until then. Any other old reading
+  // from the current window is used (and labelled with its age) while under OLD_OK_MS.
+  const full = w.util >= FULL_UTIL;
+  if (a.stale && !full && age > OLD_OK_MS) return bad(`reading is ${Math.round(age / 3_600_000)}h old`);
   const target = resets - TARGET_LEAD_MS;
   const start = resets - WEEK_MS;
   const expected = Math.min(1, Math.max(0, (now - start) / (target - start)));
   const used = Math.min(1, Math.max(0, w.util));
   const gap = used - expected;
   const word = gap > PACE_BAND ? 'ahead' : gap < -PACE_BAND ? 'behind' : 'on pace';
-  return { name: a.name, ok: true, why: null, weight, used, expected, gap, resets, dry_by: target, word, use_now: resets - now <= SOON_MS && 1 - used >= SOON_UNUSED };
+  return { name: a.name, ok: true, why: null, weight, used, expected, gap, resets, full, age_ms: a.stale && !full ? age : null, dry_by: target, word, use_now: resets - now <= SOON_MS && 1 - used >= SOON_UNUSED };
 }
 
 export function paceSummary(accounts: Pick<AccountView, 'name' | 'limits' | 'stale' | 'as_of'>[], forecast: Forecast | null | undefined, now = Date.now(), al: Allowances = { weights: ALLOWANCE_DEFAULT, estimated: true }): PaceSummary {
