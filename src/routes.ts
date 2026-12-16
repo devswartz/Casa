@@ -114,6 +114,37 @@ function giveGrant(sub: string, surface: string): void {
 }
 
 
+/**
+ * The surface check every gated route uses: deny (audited, 404), or a
+ * step-up demand (403 step_up_required), or the principal. Exported so a
+ * module with its own routes (receipts' Money side) gates exactly the same way.
+ */
+export function surfaceGate(policy: Policy, audit: Audit, req: any, reply: any, surface: string): Principal | null {
+  const p = req.principal as Principal;
+  const d = canSurface(policy, p.role, surface);
+  if (!d.allow) {
+    audit.log({
+      user: p.user, role: p.role, device: p.device, source: 'ui',
+      method: `${req.method} ${req.url.split('?')[0]}`, target: surface,
+      decision: 'deny', reason: d.reason,
+    });
+    notFound(reply);
+    return null;
+  }
+  if (d.stepup && hasFreshStepUp(p)) giveGrant(p.sub, surface);
+  if (d.stepup && !hasFreshStepUp(p) && !hasGrant(p.sub, surface)) {
+    audit.log({
+      user: p.user, role: p.role, device: p.device, source: 'ui',
+      method: `${req.method} ${req.url.split('?')[0]}`, target: surface,
+      decision: 'stepup-required', reason: 'surface requires a fresh assertion',
+    });
+    reply.code(403).send({ error: 'step_up_required', surface, max_age_sec: env.stepUpMaxAgeSec });
+    return null;
+  }
+  return p;
+}
+
+
 const COLOUR_MODES = ['hs', 'rgb', 'rgbw', 'rgbww', 'xy'];
 function supportsBrightness(attrs: Record<string, unknown> | undefined): boolean {
   const modes = (attrs?.supported_color_modes as string[] | undefined) ?? [];
@@ -181,30 +212,7 @@ export function registerRoutes(app: FastifyInstance, deps: Deps): void {
     }),
   });
 
-  const gate = (req: any, reply: any, surface: string): Principal | null => {
-    const p = who(req);
-    const d = canSurface(policy, p.role, surface);
-    if (!d.allow) {
-      audit.log({
-        user: p.user, role: p.role, device: p.device, source: 'ui',
-        method: `${req.method} ${req.url.split('?')[0]}`, target: surface,
-        decision: 'deny', reason: d.reason,
-      });
-      notFound(reply);
-      return null;
-    }
-    if (d.stepup && hasFreshStepUp(p)) giveGrant(p.sub, surface);
-    if (d.stepup && !hasFreshStepUp(p) && !hasGrant(p.sub, surface)) {
-      audit.log({
-        user: p.user, role: p.role, device: p.device, source: 'ui',
-        method: `${req.method} ${req.url.split('?')[0]}`, target: surface,
-        decision: 'stepup-required', reason: 'surface requires a fresh assertion',
-      });
-      reply.code(403).send({ error: 'step_up_required', surface, max_age_sec: env.stepUpMaxAgeSec });
-      return null;
-    }
-    return p;
-  };
+  const gate = (req: any, reply: any, surface: string): Principal | null => surfaceGate(policy, audit, req, reply, surface);
 
   // ------------------------------------------------------------- cameras ---
   app.get('/api/v1/cameras', async (req, reply) => {

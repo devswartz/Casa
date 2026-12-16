@@ -275,6 +275,8 @@ export const env = {
   // adds to. Unset = the button is hidden. Not committed: the Alexa list's
   // entity id carries an e-mail address.
   kitchenModel: process.env.CASA_KITCHEN_MODEL || 'claude-haiku-5-5',
+  /** Receipts (docs/receipts.md): the Claude model that reads photos and PDFs. */
+  receiptsModel: process.env.CASA_RECEIPTS_MODEL || process.env.CASA_KITCHEN_MODEL || 'claude-haiku-5-5',
   kitchenAlexaTodo: process.env.CASA_KITCHEN_ALEXA_TODO ?? '',
 
   // APNs (cannot be exercised until the native shell exists)

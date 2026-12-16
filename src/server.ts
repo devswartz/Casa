@@ -9,7 +9,7 @@ import {
 } from './session.js';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { canRead, canSurface, canWrite, domainOf, filterStates } from './policy.js';
-import { registerRoutes } from './routes.js';
+import { registerRoutes, surfaceGate } from './routes.js';
 import { startTileKeeper } from './tiles.js';
 import { warmAllThumbs } from './archive.js';
 import { Push } from './push.js';
@@ -44,6 +44,10 @@ import { registerPlaceAlertRoutes } from './place-alerts-routes.js';
 import { Kitchen } from './kitchen.js';
 import { registerKitchenRoutes } from './kitchen-routes.js';
 import { claudeRecipeLlm } from './kitchen-import.js';
+import { Receipts } from './receipts.js';
+import { registerReceiptRoutes, type SureTxn } from './receipts-routes.js';
+import { claudeReceiptLlm } from './receipts-extract.js';
+import { sure } from './upstreams.js';
 import { Messages } from './messages.js';
 import { registerMessageRoutes } from './messages-routes.js';
 import { LiveActivities } from './live.js';
@@ -992,6 +996,35 @@ registerKitchenRoutes(app, {
   surfaceAllowed: (role) => canSurface(policy, role, kitchenSurface()).allow,
   llm: () => kitchenLlm,
   alexa: env.kitchenAlexaTodo ? { entity: env.kitchenAlexaTodo, call: (d, sv, data) => ha.callService(d, sv, data) } : null,
+});
+/* Receipts (docs/receipts.md): one record of what was bought, feeding the
+   Kitchen (paid prices) and Money (categories, bank link). Everyone the
+   Kitchen lets in may add and review receipts; the Money side goes through
+   the same finance gate as the Money tab. */
+const receipts = new Receipts({ dataDir: env.dataDir });
+const receiptsLlm = claudeReceiptLlm({ apiKey: env.anthropicKey, model: env.receiptsModel });
+registerReceiptRoutes(app, {
+  receipts, audit,
+  surfaceAllowed: (role) => canSurface(policy, role, kitchenSurface()).allow,
+  financeView: (p) => canSurface(policy, p.role, 'finance').allow,
+  financeGate: (req, reply) => surfaceGate(policy, audit, req, reply, 'finance'),
+  llm: () => receiptsLlm,
+  model: env.receiptsModel,
+  sureTxns: sure.enabled() ? async (range) => {
+    const all = new Map<string, SureTxn>();
+    for (let page = 1, pages = 1; page <= Math.min(pages, 10); page++) {
+      const d = (await sure.transactions(100, page, range)) as { transactions?: unknown; pagination?: { total_pages?: number } };
+      if (!d || !Array.isArray(d.transactions)) throw new Error('Sure answered without a list of transactions');
+      for (const t of d.transactions as SureTxn[]) all.set(t.id, t);
+      pages = Number(d.pagination?.total_pages) || 1;
+    }
+    return [...all.values()];
+  } : null,
+  sureCategories: sure.enabled() ? async () => {
+    const d = (await sure.categories()) as { categories?: { name?: string }[] };
+    if (!d || !Array.isArray(d.categories)) throw new Error('Sure answered without a list of categories');
+    return d.categories.map((c) => String(c.name ?? '')).filter(Boolean);
+  } : null,
 });
 registerPlaceAlertRoutes(app, {
   alerts: placeAlerts, people, audit,
