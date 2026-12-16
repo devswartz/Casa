@@ -13,8 +13,8 @@
  * says why a page or photo could not be read); nothing is ever an empty list
  * standing in for an error.
  */
-import { esc } from './parts.js?v=92';
-import { svg } from './icons.js?v=92';
+import { esc } from './parts.js?v=93';
+import { svg } from './icons.js?v=93';
 
 /** 1.5 → "1 ½", 0.333 → "⅓" (the server's formatQty, with glyphs). */
 export function fmtQty(n) {
