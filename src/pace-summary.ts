@@ -4,9 +4,8 @@
  * Each account is judged against ITS OWN week: the share of the way from its
  * week start to its target (reset minus TARGET_LEAD_H, we aim to run dry a day
  * before each reset) it should have used by now. The accounts are then combined
- * weighted by allowance (work 1, stavro 3, personal 3 work-weeks, the runner's
- * ALLOWANCE default; the runner does not send them, so casa keeps the same
- * defaults). An account that resets soon with unused allowance is named
+ * weighted by allowance (work 1, stavro 2, personal 2 work-weeks, measured ~1:2:2; the runner does
+ * not send them, so casa uses these fallback defaults and labels the result "estimated"). An account that resets soon with unused allowance is named
  * ("use it now") and is never averaged away. The forecast's warning comes
  * from the runner as is. An account with no fresh reading makes the verdict
  * "no data": never a guess.
@@ -17,8 +16,8 @@ import type { Forecast } from './claude-forecast.js';
 export const WEEK_MS = 7 * 86_400_000;
 export const TARGET_LEAD_MS = 24 * 3_600_000;
 export const PACE_BAND = 0.08;
-/** Same defaults as runner ALLOWANCE (work-weeks). */
-export const ALLOWANCE_DEFAULT: Record<string, number> = { work: 1, stavro: 3, personal: 3 };
+/** Fallback allowances (work-weeks), measured ~1:2:2 (1:1.89:2.01). Used only when the runner sends none; then "estimated". */
+export const ALLOWANCE_DEFAULT: Record<string, number> = { work: 1, stavro: 2, personal: 2 };
 const SOON_MS = 2 * 86_400_000;
 const SOON_UNUSED = 0.15;
 
