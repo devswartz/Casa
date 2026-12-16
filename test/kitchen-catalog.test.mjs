@@ -634,3 +634,43 @@ test('web: match choices put Claude first with its confidence, then candidates, 
   assert.equal(needsMatch({ match_state: 'free' }), false);
   assert.deepEqual([money(1234), money(null), money(5)], ['$12.34', '', '$0.05']);
 });
+
+/* ---------------------------------------------- receipts hooks */
+
+test('receipts hooks: lines match the catalogue; confirming writes paid unit prices; reopening forgets them', async () => {
+  const { Receipts } = await import('../dist/receipts.js');
+  const { dir, cat } = setup();
+  const flour = cat.items().find((i) => i.name === 'flour') ?? cat.createItem({ name: 'flour' }, 'devon');
+  const eggs = cat.items().find((i) => i.name === 'eggs') ?? cat.createItem({ name: 'eggs' }, 'devon');
+  const store = cat.createStore({ name: 'Costco Waukesha', chain: 'costco' }, 'devon');
+  const ks = cat.createProduct({ item_id: flour.id, chain: 'costco', label: 'KS AP FLOUR', size_qty: 10, size_unit: 'lb', pack_count: 2 }, 'devon');
+  const rx = new Receipts({ dataDir: dir, matcher: cat.receiptMatcher(), sink: cat.receiptPriceSink() });
+  const line = (raw, description, cents) => ({ raw, kind: 'item', item_code: null, code_kind: null, description, qty: 1, qty_unit: null, unit_price_cents: cents, line_cents: cents, applies_to: null, taxable: false });
+  const id = rx.create({ source: 'text', extractor: 'x', file: null, file_type: null, file_sha256: null, visibility: 'household', uploaded_by: 'vida' });
+  const check = rx.saveDraft(id, {
+    chain: 'Costco', merchant: 'Costco Wholesale', store_number: null, location: null, purchased_at: '2026-12-14',
+    subtotal_cents: 2397, tax_cents: 0, total_cents: 2397, currency: 'USD', payment_last4: null, payment_method: null, items_sold: 3, warnings: [],
+    lines: [line('KS AP FLOUR 15.99', 'KS AP FLOUR', 1599), line('EGGS 24 CT 6.99', 'eggs 24 ct', 699), line('BATTERIES 0.99', 'MYSTERY THING', 99)],
+  });
+  assert.equal(check.ok, true, JSON.stringify(check));
+  const got = rx.get(id).lines;
+  assert.deepEqual(got.map((l) => [l.item_id, l.product_id, l.match_how]), [[flour.id, ks.id, 'catalog:product'], [eggs.id, null, 'catalog:stripped'], [null, null, null]]);
+  const done = rx.confirm(id, 'vida');
+  assert.equal(done.prices.written, 2);
+  assert.match(done.prices.skipped, /1 line\(s\) are not matched/);
+  const fp = cat.prices(flour.id);
+  assert.equal(fp.length, 1);
+  assert.equal(fp[0].kind, 'paid');
+  assert.equal(fp[0].source, 'receipt');
+  assert.equal(fp[0].store_id, store.id, 'the only Costco store');
+  assert.equal(fp[0].receipt_line_id, got[0].id);
+  assert.equal(fp[0].price_cents, 1599);
+  assert.ok(fp[0].unit_price_micro > 0, 'unit price from the product pack');
+  assert.equal(cat.prices(eggs.id).length, 1);
+  // Confirming again (an edit) does not double up.
+  rx.setLine(id, got[1].line_no, { item_id: eggs.id }, 'devon');
+  assert.equal(cat.prices(eggs.id).length, 1);
+  rx.reopen(id);
+  assert.equal(cat.prices(flour.id).length, 0);
+  assert.equal(cat.prices(eggs.id).length, 0);
+});

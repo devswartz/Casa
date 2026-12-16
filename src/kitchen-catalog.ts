@@ -18,6 +18,7 @@
  */
 import type Database from 'better-sqlite3';
 import { CATEGORIES, KitchenError, categoryFor, mergeQty, nameKey, parseIngredientLine, type ShoppingItem } from './kitchen.js';
+import type { LineMatcher, PriceSink } from './receipts.js';
 import { formatCents, formatUnitPrice, packFrom, parsePackSize, pickStore, toBase, unitPriceMicro, convertUnitPrice, type PackDim } from './kitchen-pack.js';
 
 /* ------------------------------------------------------------ pure logic */
@@ -379,6 +380,68 @@ export class KitchenCatalog {
       return { state: 'exact', item_id: a.item_id, name: a.name, via: 'fuzzy', attrs, candidates };
     }
     return { state: 'unmatched', candidates, attrs };
+  }
+
+  /* ------------------------------------------- receipts (docs/receipts.md) */
+
+  /**
+   * The receipts LineMatcher: a product of the receipt's chain whose label is
+   * the line's text exactly, else the item resolve() is sure of. Anything
+   * less certain stays unmatched for a person to decide.
+   */
+  receiptMatcher(): LineMatcher {
+    return (line, ctx) => {
+      const text = String(line.description ?? line.raw ?? '').trim();
+      if (!text) return null;
+      if (ctx.chain) {
+        const p = this.db.prepare('SELECT id, item_id FROM kitchen_products WHERE chain = lower(?) AND lower(label) = lower(?)').get(ctx.chain, text) as { id: number; item_id: number } | undefined;
+        if (p) return { item_id: p.item_id, product_id: p.id, how: 'catalog:product', confidence: 1 };
+      }
+      const r = this.resolve(text);
+      if (r.state !== 'exact') return null;
+      return { item_id: r.item_id, product_id: null, how: `catalog:${r.via}`, confidence: r.via === 'fuzzy' ? 0.9 : 1 };
+    };
+  }
+
+  /**
+   * The receipts PriceSink, through addPrice (kind paid, source receipt), so
+   * unit prices are computed and open list rows are placed again. The store
+   * is the receipt's when it is a Kitchen store, else the only active Kitchen
+   * store of the receipt's chain, else none.
+   */
+  receiptPriceSink(): PriceSink {
+    return {
+      record: (receiptId, obs) => {
+        const usable = obs.filter((o) => o.item_id != null || o.product_id != null);
+        if (!usable.length) return { written: 0, skipped: obs.length ? 'No line is matched to a Kitchen item yet, so no price was recorded.' : null };
+        const rc = this.db.prepare('SELECT chain FROM receipts WHERE id = ?').get(receiptId) as { chain: string | null } | undefined;
+        const byChain = rc?.chain ? this.db.prepare('SELECT id FROM kitchen_stores WHERE chain = lower(?) AND active = 1').all(rc.chain) as { id: number }[] : [];
+        const storeFor = (id: number | null) => (id != null && this.store(id) ? id : byChain.length === 1 ? byChain[0]!.id : null);
+        let written = 0;
+        const failed: string[] = [];
+        this.db.transaction(() => {
+          this.forgetReceiptLines(usable.map((o) => o.receipt_line_id));
+          for (const o of usable) {
+            try {
+              this.addPrice({ product_id: o.product_id, item_id: o.item_id, store_id: storeFor(o.store_id), price_cents: o.price_cents, kind: 'paid', source: 'receipt', receipt_line_id: o.receipt_line_id, observed_at: o.observed_at }, o.observed_by);
+              written++;
+            } catch (e) { failed.push(String((e as Error).message).slice(0, 120)); }
+          }
+        })();
+        const notes = [obs.length - usable.length ? `${obs.length - usable.length} line(s) are not matched to a Kitchen item yet.` : '', failed.length ? `${failed.length} price(s) not recorded: ${failed[0]}` : ''].filter(Boolean);
+        return { written, skipped: notes.length ? notes.join(' ') : null };
+      },
+      forget: (lineIds) => this.forgetReceiptLines(lineIds),
+    };
+  }
+
+  private forgetReceiptLines(lineIds: number[]) {
+    if (!lineIds.length) return;
+    const items = new Set<number>();
+    const sel = this.db.prepare("SELECT DISTINCT item_id FROM kitchen_price_obs WHERE source = 'receipt' AND receipt_line_id = ?");
+    const del = this.db.prepare("DELETE FROM kitchen_price_obs WHERE source = 'receipt' AND receipt_line_id = ?");
+    for (const id of lineIds) { for (const r of sel.all(id) as { item_id: number }[]) items.add(r.item_id); del.run(id); }
+    for (const i of items) this.reassignItem(i);
   }
 
   /* ----------------------------------------------------------- stores */

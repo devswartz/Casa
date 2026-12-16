@@ -1030,7 +1030,7 @@ registerKitchenRoutes(app, {
    Kitchen (paid prices) and Money (categories, bank link). Everyone the
    Kitchen lets in may add and review receipts; the Money side goes through
    the same finance gate as the Money tab. */
-const receipts = new Receipts({ dataDir: env.dataDir });
+const receipts = new Receipts({ dataDir: env.dataDir, matcher: kitchenCatalog.receiptMatcher(), sink: kitchenCatalog.receiptPriceSink() });
 const receiptsLlm = claudeReceiptLlm({ apiKey: env.anthropicKey, model: env.receiptsModel });
 registerReceiptRoutes(app, {
   receipts, audit,
