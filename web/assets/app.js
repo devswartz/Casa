@@ -1738,6 +1738,7 @@ async function renderApps(key = null) {
       }
     } else {
       const allowed = new Set((S.me.surfaces || []).map((x) => x.name));
+      if (S.me.kitchen === true) allowed.add('kitchen');
       const links = MORE_LINKS.filter(([, , , surf]) => allowed.has(surf));
       const top = links.length ? `<div class="agrid mlinks">${links.map(([route, label, ic, , sub]) =>
         `<button class="acard idle" data-go="${route}" type="button"><span class="ahd">${svg(ic)}<em>${esc(label)}</em>${svg('chevron_right')}</span><span class="psub">${esc(sub)}</span></button>`).join('')}</div>` : '';
@@ -1851,6 +1852,8 @@ const routeKey = (h) => (/^(docs|imessage)(\/|$)/i.test(h) ? h.replace(/^imessag
 const LIBRARY = lazyView(() => import('./library-view.js?v=92').then((m) => m.createLibrary({ host: () => $('view-library'), api, apiJson, go: (route) => { location.hash = route; } })), () => $('view-library'));
 // More → Messages (docs/imessage.md): #imessage[/<chat guid>|/new]. Chat guids keep their case (routeKey).
 const IMESSAGE = lazyView(() => import('./imessage-view.js?v=92').then((m) => m.createIMessage({ host: () => $('view-imessage'), notifier: IMNOTE, api, apiJson, go: (route) => { location.hash = route; } })), () => $('view-imessage'));
+// More -> Kitchen: recipes, shopping list and week plan (docs/kitchen.md).
+const KITCHEN = lazyView(() => import('./kitchen-view.js?v=92').then((m) => m.createKitchen({ host: () => $('view-kitchen'), api, go: (route) => { location.hash = route; } })), () => $('view-kitchen'));
 const TV = lazyView(() => import('./tv-view.js?v=92').then((m) => m.createTv({ host: () => $('view-tv'), api, go: (route) => { location.hash = route; } })), () => $('view-tv'));
 const HISTORY = lazyView(() => import('./history-view.js?v=92').then((m) => m.createHistory({ host: () => $('view-history'), api, apiJson, go: (route) => { location.hash = route; } })), () => $('view-history'));
 
@@ -4067,12 +4070,14 @@ function imBadgePaint() {
   b.querySelector('.tabbadge')?.remove();
   b.insertAdjacentHTML('beforeend', imBadgeHtml(IMB.count, IMB.fault));
 }
-const UNDER_MORE = new Set(['apps', 'cameras', 'money', 'tv', 'library']);
+const UNDER_MORE = new Set(['apps', 'cameras', 'money', 'tv', 'library', 'kitchen']);
 const UNDER_MEDIA = new Set(['media', 'books', 'movies']);
 const MORE_LINKS = [['cameras', 'Cameras', 'videocam', 'cameras', 'Live, clips and timeline'],
                     ['money', 'Money', 'account_balance_wallet', 'finance', 'Balances and spending'],
                     // Same gate as Play on TV (the media surface): src/tv-routes.ts.
-                    ['tv', 'TV', 'tv', 'media', 'Power, apps and remote']];
+                    ['tv', 'TV', 'tv', 'media', 'Power, apps and remote'],
+                    // Shared by Devon and Vida; /me's `kitchen` says whether this person may open it (src/kitchen-routes.ts).
+                    ['kitchen', 'Kitchen', 'restaurant', 'kitchen', 'Recipes, shopping and meal plan']];
 // Place alerts (Devon, 2026-12-03) live inside the Map tab: #map/alerts, opened
 // from the bell on the map. The old #alerts and casa://alerts land there too.
 
@@ -4144,6 +4149,7 @@ function show_(route, push = true) {
   else if (view === 'books') BOOKS.show(route);
   else if (view === 'apps') renderApps(sub || null);
   else if (view === 'tv') TV.show(route);
+  else if (view === 'kitchen') KITCHEN.show(route);
   else if (panel === 'alerts') renderAlerts();
   // Map → Place alerts → Smart alerts: web/assets/smart-alerts-view.js wires itself.
   else if (panel === 'smart') mountSmart($('view-smart'), { api, apiJson, back: () => show_('map/alerts'), current: () => S.route === 'map/smart' });
@@ -4165,6 +4171,7 @@ function show_(route, push = true) {
   mediaChrome(view);
   if (panel !== 'map') MAP.hide();
   if (view !== 'tv') TV.hide();
+  if (view !== 'kitchen') KITCHEN.hide();
   if (panel !== 'history') HISTORY.hide();
   if (panel !== 'docs') DOCS.hide();
   if (panel !== 'library') LIBRARY.hide();

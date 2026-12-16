@@ -41,6 +41,9 @@ import { parseVaultConfig, Vault } from './vault.js';
 import { VaultOwned } from './vault-owned.js';
 import { parseRecipients } from './maint-kinds.js';
 import { registerPlaceAlertRoutes } from './place-alerts-routes.js';
+import { Kitchen } from './kitchen.js';
+import { registerKitchenRoutes } from './kitchen-routes.js';
+import { claudeRecipeLlm } from './kitchen-import.js';
 import { Messages } from './messages.js';
 import { registerMessageRoutes } from './messages-routes.js';
 import { LiveActivities } from './live.js';
@@ -769,6 +772,7 @@ app.get('/api/v1/me', async (req) => {
     surfaces,
     // The Library (More tab) is Devon's only: the same gate as its routes.
     library: canSurface(policy, p.role, maintSurface()).allow,
+    kitchen: canSurface(policy, p.role, kitchenSurface()).allow,
     // iMessage (More → Messages, docs/imessage.md): Devon's only, the same gate.
     imessage: canSurface(policy, p.role, maintSurface()).allow,
     visible_entities: visible,
@@ -976,6 +980,18 @@ const imSocket = imessageSocket(imessage, (request) => {
   const sid = readCookie(request.headers.cookie, SID);
   const row = sid ? sessions.get(sid) : null;
   return !!row && imCanView(row.role);
+});
+/* The Kitchen: shared household recipes, shopping list and week plan
+   (docs/kitchen.md). The `kitchen` surface when the policy names one, else
+   `home` (Devon and Vida). Import reads JSON-LD first, then Claude. */
+const kitchen = new Kitchen({ dataDir: env.dataDir });
+const kitchenSurface = () => (policy.surfaces as Record<string, unknown>)['kitchen'] ? 'kitchen' : 'home';
+const kitchenLlm = claudeRecipeLlm({ apiKey: env.anthropicKey, model: env.kitchenModel });
+registerKitchenRoutes(app, {
+  kitchen, audit,
+  surfaceAllowed: (role) => canSurface(policy, role, kitchenSurface()).allow,
+  llm: () => kitchenLlm,
+  alexa: env.kitchenAlexaTodo ? { entity: env.kitchenAlexaTodo, call: (d, sv, data) => ha.callService(d, sv, data) } : null,
 });
 registerPlaceAlertRoutes(app, {
   alerts: placeAlerts, people, audit,

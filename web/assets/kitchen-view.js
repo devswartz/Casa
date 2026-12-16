@@ -1,0 +1,582 @@
+/*
+ * More -> Kitchen (#kitchen): the household's recipes, shopping list and week
+ * plan. One shared set for Devon and Vida; favourites are each person's own.
+ * Design and API: docs/kitchen.md. Server: src/kitchen-routes.ts.
+ *
+ *   #kitchen              recipes (search, favourites, tags, import, new)
+ *   #kitchen/r/<id>       one recipe (scale servings, add to list, plan it)
+ *   #kitchen/edit/<id>    edit; #kitchen/edit/new a new one (or an imported draft)
+ *   #kitchen/shop         the shopping list
+ *   #kitchen/plan         the week plan
+ *
+ * FAILS VISIBLY: every failed call shows casa's reason in plain words (import
+ * says why a page or photo could not be read); nothing is ever an empty list
+ * standing in for an error.
+ */
+import { esc } from './parts.js?v=92';
+import { svg } from './icons.js?v=92';
+
+/** 1.5 → "1 ½", 0.333 → "⅓" (the server's formatQty, with glyphs). */
+export function fmtQty(n) {
+  if (n === null || n === undefined || !Number.isFinite(Number(n))) return '';
+  n = Number(n);
+  const whole = Math.floor(n + 1e-9);
+  const frac = n - whole;
+  const fr = [[0, ''], [1 / 8, '⅛'], [1 / 4, '¼'], [1 / 3, '⅓'], [3 / 8, '⅜'], [1 / 2, '½'], [5 / 8, '⅝'], [2 / 3, '⅔'], [3 / 4, '¾'], [7 / 8, '⅞'], [1, '']];
+  for (const [v, s] of fr) {
+    if (Math.abs(frac - v) < 0.02) {
+      const w = v === 1 ? whole + 1 : whole;
+      if (!s) return String(w);
+      return w ? `${w} ${s}` : s;
+    }
+  }
+  return String(Math.round(n * 100) / 100);
+}
+
+const ABBR = new Set(['ml', 'cl', 'dl', 'l', 'tsp', 'tbsp', 'fl oz', 'pt', 'qt', 'gal', 'mg', 'g', 'kg', 'oz', 'lb', 'cm']);
+const PLURAL = { pinch: 'pinches', dash: 'dashes', bunch: 'bunches', inch: 'inches', handful: 'handfuls' };
+/** "2 cups", "1 tbsp", "3" (pieces show no unit). */
+export function amount(qty, qtyMax, unit) {
+  const q = fmtQty(qty);
+  const qm = qtyMax ? fmtQty(qtyMax) : '';
+  const num = q && qm ? `${q}–${qm}` : q;
+  if (!unit || unit === 'piece') return num;
+  const many = (qtyMax ?? qty ?? 0) > 1;
+  const u = !many || ABBR.has(unit) ? unit : (PLURAL[unit] || `${unit}s`);
+  return num ? `${num} ${u}` : u;
+}
+
+/** Scale factor for showing `want` servings of a recipe made for `base`. */
+export const factorFor = (base, want) => (base && want ? want / base : 1);
+
+/** Ingredient/step lines for the editor textarea: a group heading is a line ending in ":". */
+export function linesToText(list, field = 'raw') {
+  const out = [];
+  let grp = null;
+  for (const x of list || []) {
+    if ((x.grp || null) !== grp) { grp = x.grp || null; if (grp) out.push(`${grp}:`); }
+    out.push(String(x[field] ?? '').trim());
+  }
+  return out.join('\n');
+}
+
+/** The editor textarea back to [{raw|text, grp}]. */
+export function textToLines(text, field = 'raw') {
+  const out = [];
+  let grp = null;
+  for (const line of String(text || '').split('\n')) {
+    const l = line.trim();
+    if (!l) continue;
+    if (/^[^,]{1,60}:$/.test(l) && !/^\d/.test(l)) { grp = l.slice(0, -1).trim(); continue; }
+    out.push({ [field]: l, grp });
+  }
+  return out;
+}
+
+const DAY = (iso) => new Date(`${iso}T12:00:00`).toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' });
+const todayIso = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
+export function mondayOf(iso) {
+  const d = new Date(`${iso}T12:00:00Z`);
+  d.setUTCDate(d.getUTCDate() - ((d.getUTCDay() + 6) % 7));
+  return d.toISOString().slice(0, 10);
+}
+const addDays = (iso, n) => { const d = new Date(`${iso}T12:00:00Z`); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); };
+const mins = (m) => (!m ? '' : m >= 60 ? `${Math.floor(m / 60)} h${m % 60 ? ` ${m % 60} min` : ''}` : `${m} min`);
+const hue = (s) => { let h = 0; for (const c of String(s || '')) h = (h * 31 + c.codePointAt(0)) % 360; return h; };
+const photoUrl = (f) => `/api/v1/kitchen/photos/${encodeURIComponent(f)}`;
+
+function art(r, cls = 'kc-art') {
+  const letter = esc((String(r.title || '?').trim()[0] || '?').toUpperCase());
+  return r.photo
+    ? `<span class="${cls}"><img src="${photoUrl(r.photo)}" alt="" loading="lazy" decoding="async"></span>`
+    : `<span class="${cls} none" style="--h:${hue(r.title)}"><b>${letter}</b></span>`;
+}
+
+const TABS = [['', 'Recipes', 'menu_book'], ['shop', 'Shopping', 'shopping_cart'], ['plan', 'Plan', 'schedule']];
+
+export function createKitchen({ host, api, go, confirm: ask = (m) => globalThis.confirm(m) }) {
+  const S = {
+    on: false, route: 'kitchen', tab: '', note: null,
+    recipes: null, tags: [], q: '', tag: '', fav: false, listErr: null,
+    recipe: null, recipeErr: null, want: null,
+    draft: null, draftVia: null, draftWarn: [], importing: false, importErr: null, saving: false,
+    shop: null, shopErr: null, editItem: null,
+    week: mondayOf(todayIso()), plan: null, planErr: null, adding: null,
+  };
+  let timer = null;
+  const el = () => host();
+
+  async function call(path, opts = {}) {
+    let r;
+    try { r = await api(path, opts); } catch (e) { throw new Error(`Casa can't be reached (${e?.message || e}).`); }
+    let data = null;
+    try { data = await r.json(); } catch { /* not JSON */ }
+    if (!r.ok) {
+      const msg = data && typeof data.error === 'string' && data.error !== 'not_found' ? data.error
+        : r.status === 404 ? 'Not found (it may have been deleted).' : `casa answered HTTP ${r.status}`;
+      const err = new Error(msg); err.status = r.status; throw err;
+    }
+    return data;
+  }
+  const json = (method, body) => ({ method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body ?? {}) });
+  const say = (text, bad = false) => { S.note = { text, bad }; paint(); };
+
+  /* ------------------------------------------------------------ paint */
+
+  function head() {
+    const tabs = TABS.map(([k, label, ic]) => `<button type="button" class="kt${S.tab === k ? ' on' : ''}" data-go="kitchen${k ? '/' + k : ''}" aria-pressed="${S.tab === k}">${svg(ic)}<span>${label}</span></button>`).join('');
+    const [, a] = S.route.split('/');
+    const back = a === 'r' || a === 'edit' ? 'Recipes' : 'More';
+    return `<div class="dhd"><button class="back" data-back type="button">${svg('chevron_left')}<span>${back}</span></button><h2>Kitchen</h2></div>
+      <nav class="ktabs" aria-label="Kitchen">${tabs}</nav>
+      ${S.note ? `<p class="knote${S.note.bad ? ' bad' : ''}" role="${S.note.bad ? 'alert' : 'status'}">${esc(S.note.text)}</p>` : ''}`;
+  }
+
+  function recipesHtml() {
+    const chips = [`<button type="button" class="kchip${!S.fav && !S.tag ? ' on' : ''}" data-filter="">All</button>`,
+      `<button type="button" class="kchip${S.fav ? ' on' : ''}" data-filter="fav">★ Favourites</button>`,
+      ...S.tags.map((t) => `<button type="button" class="kchip${S.tag === t ? ' on' : ''}" data-filter="tag:${esc(t)}">${esc(t)}</button>`)].join('');
+    const imp = `<div class="kcard kimport">
+        <form data-import-url class="krow"><input type="url" name="url" inputmode="url" placeholder="Paste a recipe link" aria-label="Recipe link" required>
+          <button type="submit" class="kbtn pri"${S.importing ? ' disabled' : ''}>${S.importing ? 'Reading…' : 'Import'}</button></form>
+        <div class="krow small"><label class="kbtn ghost">${svg('photo_library')}<span>From a photo</span><input type="file" accept="image/*" data-import-photo hidden></label>
+          <button type="button" class="kbtn ghost" data-go="kitchen/edit/new">${svg('add')}<span>Type one in</span></button></div>
+        ${S.importErr ? `<p class="kerr" role="alert">${esc(S.importErr)}</p>` : ''}
+      </div>`;
+    let list;
+    if (S.listErr) list = `<p class="kerr" role="alert">Recipes could not load: ${esc(S.listErr)} <button type="button" class="kbtn ghost" data-reload>Try again</button></p>`;
+    else if (!S.recipes) list = '<p class="empty">loading…</p>';
+    else if (!S.recipes.length) list = `<p class="empty">${S.q || S.fav || S.tag ? 'Nothing matches.' : 'No recipes yet. Import one from a link or a photo, or type one in.'}</p>`;
+    else {
+      list = `<div class="kgrid">${S.recipes.map((r) => `<button type="button" class="kc" data-go="kitchen/r/${r.id}">${art(r)}
+        <span class="kc-t">${esc(r.title)}${r.fav ? ' <i class="kstar" aria-label="favourite">★</i>' : ''}</span>
+        <span class="kc-m">${[r.total_min ? mins(r.total_min) : '', r.servings ? `serves ${fmtQty(r.servings)}` : ''].filter(Boolean).join(' · ') || '&nbsp;'}</span></button>`).join('')}</div>`;
+    }
+    return `${imp}
+      <div class="ksearch">${svg('search')}<input type="search" data-q value="${esc(S.q)}" placeholder="Search title, tag or ingredient" aria-label="Search recipes"></div>
+      <div class="kchips">${chips}</div>${list}`;
+  }
+
+  function recipeHtml() {
+    if (S.recipeErr) return `<p class="kerr" role="alert">${esc(S.recipeErr)}</p><button type="button" class="kbtn ghost" data-go="kitchen">All recipes</button>`;
+    const r = S.recipe;
+    if (!r) return '<p class="empty">loading…</p>';
+    const want = S.want ?? r.servings;
+    const f = factorFor(r.servings, want);
+    let grp = null;
+    const ings = (r.ingredients || []).map((i) => {
+      const h = (i.grp || null) !== grp ? ((grp = i.grp || null) ? `<li class="kgrp">${esc(grp)}</li>` : '') : '';
+      const a = amount(i.qty === null ? null : i.qty * f, i.qty_max === null ? null : i.qty_max * f, i.unit);
+      return `${h}<li><b>${esc(a)}</b> ${esc(i.name)}${i.note ? `<small>, ${esc(i.note)}</small>` : ''}</li>`;
+    }).join('');
+    grp = null;
+    let n = 0;
+    const steps = (r.steps || []).map((s) => {
+      const h = (s.grp || null) !== grp ? ((grp = s.grp || null) ? `<li class="kgrp">${esc(grp)}</li>` : '') : '';
+      return `${h}<li><span class="kn">${++n}</span><p>${esc(s.text)}</p></li>`;
+    }).join('');
+    const meta = [r.prep_min ? `Prep ${mins(r.prep_min)}` : '', r.cook_min ? `Cook ${mins(r.cook_min)}` : '', r.total_min ? `Total ${mins(r.total_min)}` : '', r.yield_text || ''].filter(Boolean);
+    let src = '';
+    if (r.source_url) { try { src = `<a class="ksrc" href="${esc(r.source_url)}" target="_blank" rel="noopener noreferrer">${esc(new URL(r.source_url).hostname.replace(/^www\./, ''))}</a>`; } catch { /* bad url */ } }
+    return `<article class="krecipe">
+      ${r.photo ? `<div class="khero"><img src="${photoUrl(r.photo)}" alt=""></div>` : ''}
+      <div class="kcard">
+        <div class="ktitle"><h3>${esc(r.title)}</h3><button type="button" class="kfav${r.fav ? ' on' : ''}" data-fav aria-pressed="${!!r.fav}" aria-label="${r.fav ? 'Remove from my favourites' : 'Add to my favourites'}">${r.fav ? '★' : '☆'}</button></div>
+        ${r.description ? `<p class="kdesc">${esc(r.description)}</p>` : ''}
+        ${meta.length || src ? `<p class="kmeta">${meta.map(esc).join(' · ')}${meta.length && src ? ' · ' : ''}${src}</p>` : ''}
+        ${r.tags?.length ? `<div class="kchips small">${r.tags.map((t) => `<span class="kchip">${esc(t)}</span>`).join('')}</div>` : ''}
+        <p class="kby">Added by ${esc(r.created_by)}${r.updated_by && r.updated_by !== r.created_by ? `, edited by ${esc(r.updated_by)}` : ''}</p>
+      </div>
+      <div class="kcard">
+        <div class="kserv"><span>Servings</span>
+          ${r.servings ? `<button type="button" class="kround" data-serv="-1" aria-label="Fewer servings">−</button><b>${fmtQty(want)}</b><button type="button" class="kround" data-serv="1" aria-label="More servings">+</button>${want !== r.servings ? `<button type="button" class="klink" data-serv="reset">reset to ${fmtQty(r.servings)}</button>` : ''}`
+            : '<small>not set (edit the recipe to scale it)</small>'}</div>
+        <h4>Ingredients</h4><ul class="king">${ings || '<li class="empty">none</li>'}</ul>
+        <div class="krow"><button type="button" class="kbtn pri" data-to-list>${svg('shopping_cart')}<span>Add to shopping list</span></button></div>
+      </div>
+      ${steps ? `<div class="kcard"><h4>Steps</h4><ol class="ksteps">${steps}</ol></div>` : ''}
+      ${r.notes ? `<div class="kcard"><h4>Notes</h4><p class="kdesc">${esc(r.notes)}</p></div>` : ''}
+      <div class="kcard">
+        <form class="krow" data-plan-it><label class="kfield grow"><span>Plan it for</span><input type="date" name="date" value="${todayIso()}" required></label>
+          <button type="submit" class="kbtn">${svg('schedule')}<span>Add to plan</span></button></form>
+        <div class="krow"><button type="button" class="kbtn" data-go="kitchen/edit/${r.id}">Edit</button>
+          <label class="kbtn">${svg('photo_library')}<span>${r.photo ? 'Change photo' : 'Add photo'}</span><input type="file" accept="image/*" data-photo hidden></label>
+          <button type="button" class="kbtn bad" data-delete>Delete</button></div>
+      </div></article>`;
+  }
+
+  function editHtml() {
+    const d = S.draft;
+    if (!d) return '<p class="empty">loading…</p>';
+    const via = S.draftVia === 'json-ld' ? 'Imported from the page\'s recipe data.' : S.draftVia === 'claude' ? 'Read by Claude from the page.' : S.draftVia === 'claude-vision' ? 'Read by Claude from the photo.' : '';
+    const warn = [via, ...(S.draftWarn || [])].filter(Boolean);
+    const v = (x) => esc(x ?? '');
+    return `<form class="kedit" data-edit>
+      ${warn.length ? `<div class="kcard kwarn" role="status">${warn.map((w) => `<p>${esc(w)}</p>`).join('')}${d.image_url && !d.id ? '<p>The page\'s picture will be saved with it.</p>' : ''}</div>` : ''}
+      <div class="kcard">
+        <label class="kfield"><span>Title</span><input name="title" value="${v(d.title)}" required maxlength="200"></label>
+        <div class="krow">
+          <label class="kfield"><span>Servings</span><input name="servings" type="number" min="0" step="any" inputmode="decimal" value="${v(d.servings)}"></label>
+          <label class="kfield"><span>Prep (min)</span><input name="prep_min" type="number" min="0" inputmode="numeric" value="${v(d.prep_min)}"></label>
+          <label class="kfield"><span>Cook (min)</span><input name="cook_min" type="number" min="0" inputmode="numeric" value="${v(d.cook_min)}"></label>
+        </div>
+        <label class="kfield"><span>Tags (comma separated)</span><input name="tags" value="${v((d.tags || []).join(', '))}" placeholder="dinner, pasta"></label>
+        <label class="kfield"><span>Source link</span><input name="source_url" type="url" inputmode="url" value="${v(d.source_url)}"></label>
+        <label class="kfield"><span>Description</span><textarea name="description" rows="2">${v(d.description)}</textarea></label>
+      </div>
+      <div class="kcard">
+        <label class="kfield"><span>Ingredients, one per line ("For the sauce:" starts a section)</span>
+          <textarea name="ingredients" rows="10" placeholder="2 cups flour&#10;1 tsp salt">${v(linesToText(d.ingredients, 'raw'))}</textarea></label>
+        <label class="kfield"><span>Steps, one per line</span><textarea name="steps" rows="8">${v(linesToText(d.steps, 'text'))}</textarea></label>
+        <label class="kfield"><span>Notes</span><textarea name="notes" rows="2">${v(d.notes)}</textarea></label>
+      </div>
+      <div class="krow end"><button type="button" class="kbtn" data-cancel>Cancel</button><button type="submit" class="kbtn pri"${S.saving ? ' disabled' : ''}>${S.saving ? 'Saving…' : 'Save recipe'}</button></div>
+    </form>`;
+  }
+
+  function itemHtml(i, cats) {
+    const a = amount(i.qty, null, i.unit);
+    const from = i.sources?.length ? `<small>for ${i.sources.map((s) => esc(s.title)).join(', ')}</small>` : '';
+    const edit = S.editItem === i.id ? `<form class="kitem-edit" data-item-edit="${i.id}">
+        <label class="kfield grow"><span>Item</span><input name="name" value="${esc(i.name)}" required></label>
+        <div class="krow"><label class="kfield"><span>Qty</span><input name="qty" type="number" step="any" min="0" inputmode="decimal" value="${esc(i.qty ?? '')}"></label>
+        <label class="kfield"><span>Unit</span><input name="unit" value="${esc(i.unit ?? '')}"></label>
+        <label class="kfield"><span>Aisle</span><select name="category">${cats.map((c) => `<option${c === i.category ? ' selected' : ''}>${esc(c)}</option>`).join('')}</select></label></div>
+        <div class="krow end"><button type="button" class="kbtn bad" data-item-del="${i.id}">Remove</button><button type="submit" class="kbtn pri">Save</button></div></form>` : '';
+    return `<li class="kitem${i.checked ? ' done' : ''}">
+      <button type="button" class="kcheck" data-check="${i.id}" aria-pressed="${i.checked}" aria-label="${i.checked ? 'Put back' : 'Got it'}: ${esc(i.name)}">${i.checked ? svg('check') : ''}</button>
+      <button type="button" class="kitem-t" data-item="${i.id}"><span>${a ? `<b>${esc(a)}</b> ` : ''}${esc(i.name)}${i.note ? ` <small>(${esc(i.note)})</small>` : ''}</span>${from}</button>
+      ${i.alexa_sent_at && !i.checked ? '<span class="ktag" title="On the Alexa list">Alexa</span>' : ''}
+    </li>${edit}`;
+  }
+
+  function shopHtml() {
+    const add = `<form class="kcard kadd" data-add><textarea name="text" rows="1" placeholder="Add an item, e.g. 2 lb chicken" aria-label="Add to the list" required></textarea><button type="submit" class="kbtn pri" aria-label="Add">${svg('add')}</button></form>`;
+    if (S.shopErr) return `${add}<p class="kerr" role="alert">The list could not load: ${esc(S.shopErr)} <button type="button" class="kbtn ghost" data-reload>Try again</button></p>`;
+    if (!S.shop) return `${add}<p class="empty">loading…</p>`;
+    const cats = S.shop.categories || [];
+    const open = S.shop.items.filter((i) => !i.checked);
+    const done = S.shop.items.filter((i) => i.checked);
+    const groups = cats.map((c) => [c, open.filter((i) => i.category === c)]).filter(([, l]) => l.length);
+    const unsent = open.filter((i) => !i.alexa_sent_at).length;
+    return `${add}
+      ${open.length ? groups.map(([c, l]) => `<h4 class="kaisle">${esc(c)}</h4><ul class="klist kcard">${l.map((i) => itemHtml(i, cats)).join('')}</ul>`).join('')
+        : '<p class="empty">The list is empty.</p>'}
+      ${S.shop.alexa && open.length ? `<div class="krow"><button type="button" class="kbtn" data-alexa${unsent ? '' : ' disabled'}>${unsent ? `Send ${unsent} to the Alexa list` : 'All on the Alexa list'}</button></div>` : ''}
+      ${done.length ? `<div class="kdone-h"><h4 class="kaisle">In the cart (${done.length})</h4><button type="button" class="klink" data-clear>Clear</button></div>
+        <ul class="klist kcard dim">${done.map((i) => itemHtml(i, cats)).join('')}</ul>` : ''}`;
+  }
+
+  function planHtml() {
+    const nav = `<div class="kweek"><button type="button" class="kround" data-week="-7" aria-label="Previous week">${svg('chevron_left')}</button>
+      <b>${S.week === mondayOf(todayIso()) ? 'This week' : `Week of ${DAY(S.week)}`}</b>
+      <button type="button" class="kround" data-week="7" aria-label="Next week">${svg('chevron_right')}</button></div>`;
+    if (S.planErr) return `${nav}<p class="kerr" role="alert">The plan could not load: ${esc(S.planErr)} <button type="button" class="kbtn ghost" data-reload>Try again</button></p>`;
+    if (!S.plan) return `${nav}<p class="empty">loading…</p>`;
+    const today = todayIso();
+    const options = (S.recipes || []).map((r) => `<option value="${r.id}">${esc(r.title)}</option>`).join('');
+    const days = S.plan.days.map((d) => {
+      const es = S.plan.entries.filter((e) => e.date === d);
+      const adding = S.adding === d ? `<form class="kplan-add" data-plan-add="${d}">
+          <label class="kfield grow"><span>Recipe</span><select name="recipe_id"><option value="">Something else…</option>${options}</select></label>
+          <label class="kfield grow"><span>or type it</span><input name="text" placeholder="Leftovers, eating out…"></label>
+          <div class="krow"><label class="kfield"><span>Meal</span><select name="slot"><option>dinner</option><option>lunch</option><option>breakfast</option><option>other</option></select></label>
+          <label class="kfield"><span>Servings</span><input name="servings" type="number" min="1" step="any" inputmode="decimal" placeholder="as written"></label></div>
+          <div class="krow end"><button type="button" class="kbtn" data-plan-cancel>Cancel</button><button type="submit" class="kbtn pri">Add</button></div></form>` : '';
+      return `<li class="kday${d === today ? ' today' : ''}"><div class="kday-h"><b>${esc(DAY(d))}</b><button type="button" class="kround sm" data-plan-open="${d}" aria-label="Add a meal on ${esc(DAY(d))}">${svg('add')}</button></div>
+        ${es.length ? `<ul class="kmeals">${es.map((e) => `<li>${e.recipe_id ? `<button type="button" class="kmeal" data-go="kitchen/r/${e.recipe_id}">` : '<span class="kmeal free">'}<small>${esc(e.slot)}${e.servings ? ` · ${fmtQty(e.servings)} servings` : ''}</small><span>${esc(e.title)}</span>${e.recipe_id ? '</button>' : '</span>'}
+          <button type="button" class="kx" data-plan-del="${e.id}" aria-label="Remove ${esc(e.title)}">${svg('close')}</button></li>`).join('')}</ul>` : ''}${adding}</li>`;
+    }).join('');
+    const any = S.plan.entries.some((e) => e.recipe_id);
+    return `${nav}<ul class="kdays kcard">${days}</ul>
+      <div class="krow"><button type="button" class="kbtn pri" data-week-list${any ? '' : ' disabled'}>${svg('shopping_cart')}<span>Add this week's ingredients to the list</span></button></div>`;
+  }
+
+  function paint() {
+    if (!S.on || !el()) return;
+    const focus = document.activeElement?.matches?.('[data-q]') ? document.activeElement.selectionStart : null;
+    const [, a, b] = S.route.split('/');
+    let body;
+    if (a === 'r') body = recipeHtml();
+    else if (a === 'edit') body = editHtml();
+    else if (a === 'shop') body = shopHtml();
+    else if (a === 'plan') body = planHtml();
+    else body = recipesHtml();
+    // Keep what is being typed in the add box across a repaint.
+    const typed = el().querySelector('[data-add] textarea')?.value ?? '';
+    const url = el().querySelector('[data-import-url] input')?.value ?? '';
+    el().innerHTML = `<div class="kwrap">${head()}${body}</div>`;
+    const ta = el().querySelector('[data-add] textarea'); if (ta && typed) ta.value = typed;
+    const ui = el().querySelector('[data-import-url] input'); if (ui && url) ui.value = url;
+    if (focus !== null) { const q = el().querySelector('[data-q]'); q?.focus(); try { q?.setSelectionRange(focus, focus); } catch { /* type=search */ } }
+    void b;
+  }
+
+  /* ------------------------------------------------------------- load */
+
+  let qTimer = null;
+  async function loadRecipes() {
+    const p = new URLSearchParams();
+    if (S.q) p.set('q', S.q);
+    if (S.tag) p.set('tag', S.tag);
+    if (S.fav) p.set('fav', '1');
+    try { const d = await call(`/api/v1/kitchen/recipes?${p}`); S.recipes = d.recipes; S.tags = d.tags; S.listErr = null; } catch (e) { S.listErr = e.message; }
+    paint();
+  }
+  async function loadAllRecipes() {
+    // The plan's picker needs every recipe, not the filtered list.
+    try { const d = await call('/api/v1/kitchen/recipes'); if (!S.q && !S.tag && !S.fav) S.recipes = d.recipes; return d.recipes; } catch { return S.recipes || []; }
+  }
+  async function loadRecipe(id) {
+    if (S.recipe?.id !== Number(id)) { S.recipe = null; S.want = null; }
+    S.recipeErr = null; paint();
+    try { S.recipe = (await call(`/api/v1/kitchen/recipes/${id}`)).recipe; } catch (e) { S.recipeErr = e.message; }
+    paint();
+  }
+  async function loadShop() {
+    try { S.shop = await call('/api/v1/kitchen/shopping'); S.shopErr = null; } catch (e) { S.shopErr = e.message; }
+    paint();
+  }
+  async function loadPlan() {
+    try {
+      const [p, all] = await Promise.all([call(`/api/v1/kitchen/plan?week=${S.week}`), loadAllRecipes()]);
+      S.plan = p; S.planRecipes = all; S.planErr = null;
+      S.recipes ||= all;
+    } catch (e) { S.planErr = e.message; }
+    paint();
+  }
+
+  function route(r) {
+    S.route = r || 'kitchen';
+    const [, a, b] = S.route.split('/');
+    S.tab = a === 'shop' ? 'shop' : a === 'plan' ? 'plan' : '';
+    if (timer) { clearInterval(timer); timer = null; }
+    if (a === 'r' && b) loadRecipe(b);
+    else if (a === 'edit') {
+      if (b === 'new') { if (!S.draft || S.draft.id) { S.draft = S.draft && !S.draft.id ? S.draft : { title: '', ingredients: [], steps: [], tags: [] }; } paint(); }
+      else if (S.recipe?.id === Number(b)) { S.draft = { ...S.recipe }; S.draftVia = null; S.draftWarn = []; paint(); }
+      else { S.draft = null; paint(); call(`/api/v1/kitchen/recipes/${b}`).then((d) => { S.draft = d.recipe; S.recipe = d.recipe; paint(); }, (e) => say(e.message, true)); }
+    } else if (a === 'shop') {
+      loadShop();
+      // The list is shared: someone else may be ticking things off in the shop.
+      timer = setInterval(() => { if (!S.editItem && !document.hidden) loadShop(); }, 15_000);
+    } else if (a === 'plan') loadPlan();
+    else { paint(); loadRecipes(); }
+  }
+
+  /* ----------------------------------------------------------- events */
+
+  const form = (f) => Object.fromEntries(new FormData(f).entries());
+
+  async function onClick(ev) {
+    const t = ev.target;
+    if (t.closest('[data-back]')) {
+      // Explicit targets, not history.back(): a link straight to a recipe must not leave casa.
+      const [, a, b] = S.route.split('/');
+      S.note = null;
+      go(a === 'edit' && b !== 'new' ? `kitchen/r/${b}` : a === 'r' || a === 'edit' ? 'kitchen' : 'apps');
+      return;
+    }
+    const g = t.closest('[data-go]');
+    if (g) { S.note = null; if (g.dataset.go === 'kitchen/edit/new') { S.draft = { title: '', ingredients: [], steps: [], tags: [] }; S.draftVia = null; S.draftWarn = []; } go(g.dataset.go); return; }
+    if (t.closest('[data-reload]')) { route(S.route); return; }
+    const f = t.closest('[data-filter]');
+    if (f) {
+      const v = f.dataset.filter;
+      S.fav = v === 'fav' ? !S.fav : false;
+      S.tag = v.startsWith('tag:') ? (S.tag === v.slice(4) ? '' : v.slice(4)) : '';
+      loadRecipes(); return;
+    }
+    const r = S.recipe;
+    if (t.closest('[data-fav]') && r) {
+      try { const d = await call(`/api/v1/kitchen/recipes/${r.id}/favourite`, json('PUT', { on: !r.fav })); r.fav = d.fav; paint(); } catch (e) { say(e.message, true); }
+      return;
+    }
+    const sv = t.closest('[data-serv]');
+    if (sv && r) {
+      const cur = S.want ?? r.servings;
+      S.want = sv.dataset.serv === 'reset' ? null : Math.max(1, cur + Number(sv.dataset.serv));
+      if (S.want === r.servings) S.want = null;
+      paint(); return;
+    }
+    if (t.closest('[data-to-list]') && r) {
+      try {
+        const d = await call('/api/v1/kitchen/shopping/from-recipe', json('POST', { recipe_id: r.id, servings: S.want ?? r.servings ?? null }));
+        S.shop = d;
+        say(`Added to the shopping list: ${d.added} new, ${d.merged} merged with what was there.`);
+      } catch (e) { say(e.message, true); }
+      return;
+    }
+    if (t.closest('[data-delete]') && r) {
+      if (!ask(`Delete “${r.title}” for everyone? Planned meals keep its name.`)) return;
+      try { await call(`/api/v1/kitchen/recipes/${r.id}`, { method: 'DELETE' }); S.recipe = null; S.recipes = null; say(`Deleted “${r.title}”.`); go('kitchen'); } catch (e) { say(e.message, true); }
+      return;
+    }
+    if (t.closest('[data-cancel]')) { const id = S.draft?.id; S.draft = null; go(id ? `kitchen/r/${id}` : 'kitchen'); return; }
+    const ck = t.closest('[data-check]');
+    if (ck && S.shop) {
+      const id = Number(ck.dataset.check);
+      const it = S.shop.items.find((i) => i.id === id);
+      if (!it) return;
+      it.checked = !it.checked; paint(); // at once; the server answer replaces it
+      try { S.shop = await call(`/api/v1/kitchen/shopping/${id}`, json('PATCH', { checked: it.checked })); paint(); } catch (e) { it.checked = !it.checked; say(e.message, true); }
+      return;
+    }
+    const itm = t.closest('[data-item]');
+    if (itm) { const id = Number(itm.dataset.item); S.editItem = S.editItem === id ? null : id; paint(); return; }
+    const del = t.closest('[data-item-del]');
+    if (del) {
+      try { S.shop = await call(`/api/v1/kitchen/shopping/${del.dataset.itemDel}`, { method: 'DELETE' }); S.editItem = null; paint(); } catch (e) { say(e.message, true); }
+      return;
+    }
+    if (t.closest('[data-clear]')) {
+      try { S.shop = await call('/api/v1/kitchen/shopping/clear-checked', json('POST')); paint(); } catch (e) { say(e.message, true); }
+      return;
+    }
+    if (t.closest('[data-alexa]')) {
+      try { const d = await call('/api/v1/kitchen/shopping/send-alexa', json('POST')); S.shop = d; say(`Sent ${d.sent} to the Alexa list.`); } catch (e) { say(e.message, true); loadShop(); }
+      return;
+    }
+    const wk = t.closest('[data-week]');
+    if (wk) { S.week = addDays(S.week, Number(wk.dataset.week)); S.plan = null; S.adding = null; paint(); loadPlan(); return; }
+    const po = t.closest('[data-plan-open]');
+    if (po) { S.adding = S.adding === po.dataset.planOpen ? null : po.dataset.planOpen; paint(); return; }
+    if (t.closest('[data-plan-cancel]')) { S.adding = null; paint(); return; }
+    const pd = t.closest('[data-plan-del]');
+    if (pd) {
+      try { await call(`/api/v1/kitchen/plan/${pd.dataset.planDel}`, { method: 'DELETE' }); loadPlan(); } catch (e) { say(e.message, true); }
+      return;
+    }
+    if (t.closest('[data-week-list]')) {
+      try { const d = await call('/api/v1/kitchen/plan/to-shopping', json('POST', { week: S.week })); S.shop = d; say(`Added ${d.recipes} recipe${d.recipes === 1 ? '' : 's'} to the list: ${d.added} new items, ${d.merged} merged.`); } catch (e) { say(e.message, true); }
+    }
+  }
+
+  async function onSubmit(ev) {
+    const f = ev.target;
+    ev.preventDefault();
+    if (f.matches('[data-import-url]')) {
+      S.importing = true; S.importErr = null; paint();
+      try {
+        const d = await call('/api/v1/kitchen/import/url', json('POST', { url: f.url.value }));
+        S.draft = d.draft; S.draftVia = d.via; S.draftWarn = d.warnings || [];
+        go('kitchen/edit/new');
+      } catch (e) { S.importErr = e.message; }
+      S.importing = false; paint();
+      return;
+    }
+    if (f.matches('[data-edit]')) {
+      const v = form(f);
+      const body = {
+        title: v.title, servings: v.servings || null, prep_min: v.prep_min || null, cook_min: v.cook_min || null,
+        total_min: S.draft?.total_min ?? null,
+        tags: String(v.tags || '').split(',').map((x) => x.trim()).filter(Boolean),
+        source_url: v.source_url || null, description: v.description || null, notes: v.notes || null,
+        ingredients: textToLines(v.ingredients, 'raw'), steps: textToLines(v.steps, 'text'),
+        source_type: S.draft?.source_type || 'manual', yield_text: S.draft?.yield_text ?? null,
+      };
+      const id = S.draft?.id;
+      if (!id && S.draft?.image_url) body.image_url = S.draft.image_url;
+      S.saving = true; paint();
+      try {
+        const d = await call(id ? `/api/v1/kitchen/recipes/${id}` : '/api/v1/kitchen/recipes', json(id ? 'PUT' : 'POST', body));
+        S.recipe = d.recipe; S.draft = null; S.recipes = null; S.want = null;
+        S.note = d.warnings?.length ? { text: d.warnings.join(' '), bad: true } : { text: 'Saved.', bad: false };
+        go(`kitchen/r/${d.recipe.id}`);
+      } catch (e) { say(e.message, true); }
+      S.saving = false; paint();
+      return;
+    }
+    if (f.matches('[data-add]')) {
+      const text = f.text.value.trim();
+      if (!text) return;
+      try { const d = await call('/api/v1/kitchen/shopping', json('POST', { text })); S.shop = d; f.text.value = ''; S.note = null; paint(); el().querySelector('[data-add] textarea')?.focus(); } catch (e) { say(e.message, true); }
+      return;
+    }
+    if (f.matches('[data-item-edit]')) {
+      const v = form(f);
+      try {
+        S.shop = await call(`/api/v1/kitchen/shopping/${f.dataset.itemEdit}`, json('PATCH', { name: v.name, qty: v.qty === '' ? null : Number(v.qty), unit: v.unit || null, category: v.category }));
+        S.editItem = null; paint();
+      } catch (e) { say(e.message, true); }
+      return;
+    }
+    if (f.matches('[data-plan-add]')) {
+      const v = form(f);
+      const body = { date: f.dataset.planAdd, slot: v.slot, servings: v.servings || null, ...(v.recipe_id ? { recipe_id: Number(v.recipe_id) } : { text: v.text }) };
+      try { await call('/api/v1/kitchen/plan', json('POST', body)); S.adding = null; loadPlan(); } catch (e) { say(e.message, true); }
+      return;
+    }
+    if (f.matches('[data-plan-it]') && S.recipe) {
+      const date = f.date.value;
+      try {
+        await call('/api/v1/kitchen/plan', json('POST', { date, slot: 'dinner', recipe_id: S.recipe.id, servings: S.want ?? null }));
+        say(`Planned for ${DAY(date)}.`);
+      } catch (e) { say(e.message, true); }
+    }
+  }
+
+  async function onChange(ev) {
+    const t = ev.target;
+    if (t.matches('[data-import-photo]') && t.files?.[0]) {
+      const file = t.files[0];
+      S.importing = true; S.importErr = null; paint();
+      try {
+        const d = await call('/api/v1/kitchen/import/photo', { method: 'POST', headers: { 'Content-Type': file.type || 'application/octet-stream' }, body: file });
+        S.draft = d.draft; S.draftVia = d.via; S.draftWarn = d.warnings || [];
+        go('kitchen/edit/new');
+      } catch (e) { S.importErr = e.message; }
+      S.importing = false; paint();
+      return;
+    }
+    if (t.matches('[data-photo]') && t.files?.[0] && S.recipe) {
+      const file = t.files[0];
+      say('Uploading the photo…');
+      try {
+        const d = await call(`/api/v1/kitchen/recipes/${S.recipe.id}/photo`, { method: 'PUT', headers: { 'Content-Type': file.type || 'application/octet-stream' }, body: file });
+        S.recipe = d.recipe; S.recipes = null; S.note = null; paint();
+      } catch (e) { say(e.message, true); }
+    }
+  }
+
+  function onInput(ev) {
+    const t = ev.target;
+    if (t.matches('[data-q]')) {
+      S.q = t.value;
+      clearTimeout(qTimer);
+      qTimer = setTimeout(loadRecipes, 200);
+    }
+    if (t.matches('[data-add] textarea')) { t.style.height = 'auto'; t.style.height = `${Math.min(t.scrollHeight, 160)}px`; }
+  }
+
+  function onKey(ev) {
+    // Enter adds (Shift+Enter is a new line for several items at once).
+    if (ev.key === 'Enter' && !ev.shiftKey && ev.target.matches('[data-add] textarea')) { ev.preventDefault(); ev.target.form.requestSubmit(); }
+  }
+
+  let wired = null;
+  function wire() {
+    const h = el();
+    if (!h || wired === h) return;
+    wired = h;
+    h.addEventListener('click', onClick);
+    h.addEventListener('submit', onSubmit);
+    h.addEventListener('change', onChange);
+    h.addEventListener('input', onInput);
+    h.addEventListener('keydown', onKey);
+  }
+
+  return {
+    show(r) {
+      S.on = true;
+      wire();
+      const prev = S.route;
+      if (r !== prev || !S.on) S.note = r.startsWith('kitchen/r/') && prev.startsWith('kitchen/edit') ? S.note : null;
+      route(r);
+    },
+    hide() {
+      S.on = false;
+      if (timer) { clearInterval(timer); timer = null; }
+    },
+  };
+}
