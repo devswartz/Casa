@@ -132,3 +132,40 @@ test('live_fixes are windowed on now, not on the newest fix: a parked phone repl
     assert.ok(people.one('person_one').live_fixes.length >= 1, 'positive control: a fresh fix is sent');
   } finally { done(); }
 });
+
+test('late HA relay: same lat/lon/accuracy as an earlier casa:ios fix, 48 min late, is refused; new coords are kept', () => {
+  const { people, done } = store();
+  try {
+    const t = Date.now() - 3 * 3600_000;
+    const key = 'person_one';
+    assert.equal(people.ingest({ person: key, ts_ms: t, ...north(0), accuracy: 3, speed: 5, course: 0, source: 'casa:ios' }).stored, true);
+    const late = people.ingest({ person: key, ts_ms: t + 48 * 60_000, ...north(0), accuracy: 3, source: 'ha:device_tracker.phone' });
+    assert.equal(late.stored, false);
+    assert.equal(late.reason, 'late_relay');
+    // Different accuracy, or different coordinates: real HA readings, kept.
+    assert.equal(people.ingest({ person: key, ts_ms: t + 50 * 60_000, ...north(0), accuracy: 9, source: 'ha:device_tracker.phone' }).stored, true);
+    assert.equal(people.ingest({ person: key, ts_ms: t + 52 * 60_000, ...north(500), accuracy: 3, source: 'ha:device_tracker.phone' }).stored, true);
+    // Outside the 6 h window it is no longer a relay (a casa fix 8 h ago, same coords).
+    const t0 = Date.now() - 8 * 3600_000;
+    people.ingest({ person: key, ts_ms: t0, ...north(900), accuracy: 3, source: 'casa:ios' });
+    assert.equal(people.ingest({ person: key, ts_ms: Date.now() - 60_000 * 5, ...north(900), accuracy: 3, source: 'ha:device_tracker.phone' }).stored, true, 'positive control: a copy beyond the window is kept');
+  } finally { done(); }
+});
+
+test('track() skips an already-stored late HA relay but keeps the row', () => {
+  const { people, done } = store();
+  try {
+    const t = Date.now() - 4 * 3600_000;
+    const key = 'person_one';
+    people.ingest({ person: key, ts_ms: t, ...north(0), accuracy: 3, source: 'casa:ios' });
+    people.db.prepare(
+      `INSERT INTO location_points (person,ts,lat,lon,accuracy,source) VALUES (?,?,?,?,?,?)`,
+    ).run(key, t + 48 * 60_000, north(0).lat, north(0).lon, 3, 'ha:device_tracker.phone');
+    people.db.prepare(
+      `INSERT INTO location_points (person,ts,lat,lon,accuracy,source) VALUES (?,?,?,?,?,?)`,
+    ).run(key, t + 60 * 60_000, north(300).lat, north(300).lon, 3, 'ha:device_tracker.phone');
+    const { track } = people.track(key, t - 1000, Date.now(), 100);
+    assert.deepEqual(track.map((p) => p.ts), [t, t + 60 * 60_000]);
+    assert.equal(people.db.prepare('SELECT COUNT(*) n FROM location_points').get().n, 3);
+  } finally { done(); }
+});

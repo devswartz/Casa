@@ -747,6 +747,13 @@ export const LIVE_FIXES_MS = 120_000;
 export const LIVE_FIXES_MAX = 16;
 /** An identical position this soon after a fix is a relay of it (same rule as trips.ts RELAY_MS). */
 export const LIVE_RELAY_MS = 60_000;
+/**
+ * HA's tracker sometimes re-relays an OLD casa:ios fix (same lat, lon AND
+ * accuracy) stamped minutes to hours late (seen up to ~5 h). A non-casa point
+ * that exactly copies an earlier casa fix of the same person from within this
+ * window is that relay, whatever the delay: ignored at ingest and at read.
+ */
+export const LATE_RELAY_WINDOW_MS = 6 * 3600_000;
 
 export interface LiveFix {
   ts: number; lat: number; lon: number;
@@ -3015,6 +3022,9 @@ export class People {
     if (this.isPaused(p.person) || this.pausedAt(p.person, ts)) {
       return { stored: false, place_id: null, reason: 'paused' };
     }
+    if (!p.source.startsWith('casa:') && this.isLateRelay(p.person, ts, p.lat, p.lon, p.accuracy ?? null)) {
+      return { stored: false, place_id: null, reason: 'late_relay' };
+    }
     const st = this.stateOf(p.person);
     /* Heard from: a forward fix that passed validation, kept or not — from
        CASA'S OWN collector only. Contact is what Home Assistant's stale fuse
@@ -4066,13 +4076,26 @@ export class People {
     return town ? { name: town, place_id: null, lat: before.lat, lon: before.lon } : null;
   }
 
+  /** True when a non-casa point at `ts` exactly copies an earlier casa fix (lat, lon, accuracy) within LATE_RELAY_WINDOW_MS. */
+  private isLateRelay(person: string, ts: number, lat: number, lon: number, accuracy: number | null): boolean {
+    return !!this.db.prepare(
+      `SELECT 1 FROM location_points WHERE person=? AND source LIKE 'casa:%' AND ts<? AND ts>=?
+          AND lat=? AND lon=? AND accuracy IS ? LIMIT 1`,
+    ).get(person, ts, ts - LATE_RELAY_WINDOW_MS, lat, lon, accuracy);
+  }
+
   track(key: string, fromMs: number, toMs: number, max: number): { track: TrackPoint[]; truncated: boolean } {
     if (!this.byKey.has(key)) return { track: [], truncated: false };
     const cap = Math.max(2, Math.min(Math.round(max) || TRACK_MAX, TRACK_MAX));
+    // Already-stored late relays (see LATE_RELAY_WINDOW_MS) are skipped here; the rows stay.
     const rows = this.db.prepare(
-      `SELECT ts,lat,lon,accuracy,speed FROM location_points
-        WHERE person=? AND ts>=? AND ts<? ORDER BY ts ASC`,
-    ).all(key, fromMs, toMs) as TrackPoint[];
+      `SELECT ts,lat,lon,accuracy,speed FROM location_points p
+        WHERE person=? AND ts>=? AND ts<?
+          AND (source LIKE 'casa:%' OR NOT EXISTS (
+            SELECT 1 FROM location_points c WHERE c.person=p.person AND c.source LIKE 'casa:%'
+              AND c.ts<p.ts AND c.ts>=p.ts-? AND c.lat=p.lat AND c.lon=p.lon AND c.accuracy IS p.accuracy))
+        ORDER BY ts ASC`,
+    ).all(key, fromMs, toMs, LATE_RELAY_WINDOW_MS) as TrackPoint[];
     if (rows.length <= cap) return { track: rows, truncated: false };
     return { track: thinTrack(rows, cap), truncated: true };
   }
