@@ -19,13 +19,14 @@ import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Fastify from 'fastify';
-import { Vault, VaultError, parseVaultConfig, hkdfExpand32, encryptSym, generatePassword, MARKER_FIELD } from '../dist/vault.js';
+import { Vault, VaultError, upstreamMessage, parseVaultConfig, hkdfExpand32, encryptSym, generatePassword, MARKER_FIELD } from '../dist/vault.js';
 import { VaultOwned } from '../dist/vault-owned.js';
 import { registerVaultRoutes, WRITE_RATE } from '../dist/vault-routes.js';
 
 const EMAIL = 'claude-agent@example.com';
 const PASSWORD = 'master pw for tests';
 const ITER = 1000;
+const USER_ID = 'user-7f3c';
 const HUMAN_PW = 'human-secret-pw-91';
 const NEW_PW = 'new-thr0waway "pw" $HOME';
 
@@ -39,7 +40,7 @@ function makeVault({ collections } = {}) {
   const der = privateKey.export({ format: 'der', type: 'pkcs8' });
   const o = (s) => enc(s, orgKey);
   const sync = {
-    profile: { key: enc(userKey, stretched), privateKey: enc(der, userKey), organizations: [{ id: 'org1', key: `4.${publicEncrypt({ key: publicKey, padding: constants.RSA_PKCS1_OAEP_PADDING, oaepHash: 'sha1' }, orgKey).toString('base64')}` }] },
+    profile: { id: USER_ID, key: enc(userKey, stretched), privateKey: enc(der, userKey), organizations: [{ id: 'org1', key: `4.${publicEncrypt({ key: publicKey, padding: constants.RSA_PKCS1_OAEP_PADDING, oaepHash: 'sha1' }, orgKey).toString('base64')}` }] },
     folders: [{ id: 'f1', name: enc('Dev', userKey) }],
     collections: collections ?? [{ id: 'col1', organizationId: 'org1', name: o('Shared'), readOnly: false }, { id: 'col2', organizationId: 'org1', name: o('Family'), readOnly: true }],
     ciphers: [
@@ -51,6 +52,9 @@ function makeVault({ collections } = {}) {
   };
   return { sync, orgKey, userKey };
 }
+
+/** Vaultwarden's err!() body: error / error_description empty, the reason in message, errorModel and validationErrors. */
+const vwError = (m) => ({ message: m, error: '', error_description: '', validationErrors: { '': [m] }, errorModel: { message: m, object: 'error' }, exceptionMessage: null, exceptionStackTrace: null, innerExceptionMessage: null, object: 'error' });
 
 function fakeServer(v) {
   const calls = []; const bodies = [];
@@ -65,6 +69,13 @@ function fakeServer(v) {
     if (!/^Bearer tok\d+$/.test(init.headers?.authorization ?? '')) return json(401, {});
     if (u.pathname === '/api/sync') return json(200, v.sync);
     if (state.mode === 'forbid') return json(400, { message: 'You don\'t have permission to add an item to this collection' });
+    // Like Vaultwarden 1.37: every cipher write must name its user (encryptedFor). Missing = a body Rocket
+    // cannot parse (its catcher's nested {error:{...}}); someone else's id = Vaultwarden's own error shape.
+    if (/^\/api\/ciphers/.test(u.pathname) && (method === 'POST' || method === 'PUT')) {
+      const b = JSON.parse(init.body); const c = u.pathname === '/api/ciphers/create' ? b.cipher : b;
+      if (!c?.encryptedFor) return json(422, { error: { code: 422, reason: 'Unprocessable Entity', description: 'The request was well-formed but was unable to be followed due to semantic errors.' } });
+      if (c.encryptedFor !== USER_ID) return json(422, vwError('Invalid user cipher'));
+    }
     const now = new Date().toISOString();
     if (method === 'POST' && u.pathname === '/api/folders') {
       const id = randomUUID(); v.sync.folders.push({ id, name: JSON.parse(init.body).name }); return json(200, { id });
@@ -118,6 +129,7 @@ test('create: into the one editable collection, encrypted with the organisation 
   const wire = srv.bodies.join('\n');
   for (const plain of [NEW_PW, 'tester', 'Test account', 'https://example.test', 'throwaway']) assert.ok(!wire.includes(plain), `nothing plain on the wire: ${plain}`);
   assert.deepEqual(JSON.parse(srv.bodies.at(-1)).collectionIds, ['col1']);
+  assert.equal(JSON.parse(srv.bodies.at(-1)).cipher.encryptedFor, USER_ID, 'Vaultwarden >= 1.34 refuses a cipher without encryptedFor (422)');
   assert.equal((await reader.field(r.id, 'password')).value, NEW_PW);
   assert.equal((await reader.field('Test account', 'username')).value, 'tester');
   assert.equal((await reader.field(r.id, 'uri')).value, 'https://example.test');
@@ -299,4 +311,31 @@ test('routes: a vault that refuses the write says why; writes are rate limited s
   r.tick(WRITE_RATE.windowMs);
   assert.equal((await r.post('add', { sid: 'wrk00000bbbb', name: 'later', generate: true })).statusCode, 200);
   await r.app.close();
+});
+
+test('errors: the vault\'s reason is told, never [object Object], never the request', async () => {
+  // Rocket's catcher (a body it could not parse), Vaultwarden's err!(), OAuth, validation errors, plain text.
+  assert.equal(upstreamMessage({ error: { code: 422, reason: 'Unprocessable Entity', description: 'The request was well-formed but was unable to be followed due to semantic errors.' } }),
+    '422 Unprocessable Entity: The request was well-formed but was unable to be followed due to semantic errors.');
+  assert.equal(upstreamMessage(vwError('Invalid user cipher')), 'Invalid user cipher');
+  assert.equal(upstreamMessage({ error: 'invalid_grant', error_description: 'Username or password is incorrect.' }), 'Username or password is incorrect.; invalid_grant');
+  assert.equal(upstreamMessage({ message: 'The model state is invalid.', validationErrors: { 'Cipher.Name': ['The field Name must be a string with a maximum length of 1000.'] } }),
+    'The model state is invalid.; Cipher.Name: The field Name must be a string with a maximum length of 1000.');
+  assert.equal(upstreamMessage(null, 'Bad Gateway'), 'Bad Gateway');
+  assert.equal(upstreamMessage({}), '');
+  assert.ok(upstreamMessage({ message: 'x'.repeat(1000) }).length <= 300);
+
+  // End to end: a 422 from the parser reaches the caller as words, and the sent values are not in it.
+  const { srv } = setup();
+  const realF = srv.f;
+  const w = new Vault({ writable: true, readConfig: () => ({ config: { server: 'https://vault.test', email: EMAIL, password: PASSWORD }, problem: null }),
+    fetch: (url, init = {}) => (init.method === 'POST' && new URL(url).pathname === '/api/ciphers/create'
+      ? Promise.resolve(new Response(JSON.stringify({ error: { code: 422, reason: 'Unprocessable Entity', description: 'semantic errors' } }), { status: 422 }))
+      : realF(url, init)) });
+  await assert.rejects(w.create({ name: 'Err test', password: NEW_PW }, 'm'), (e) => {
+    assert.ok(e instanceof VaultError);
+    assert.match(e.message, /answered 422 during create: 422 Unprocessable Entity: semantic errors/);
+    assert.ok(!/object Object/.test(e.message) && !e.message.includes(NEW_PW) && !e.message.includes('2.'));
+    return true;
+  });
 });

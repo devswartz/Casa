@@ -113,6 +113,17 @@ the read path's auth (a casa TEAM session of the calling runner), and add only:
 a POST relay route, a separate rate limit, an audit entry, and the ownership
 record.
 
+**What Vaultwarden demands of a write** (1.37.4 on CT107, found 2026-12-16 when
+every add failed with 422): each cipher body carries `encryptedFor`, the
+writing login's own user id (sync `profile.id`), even for organisation items;
+without it Rocket cannot parse the body and answers a bare 422
+(`{"error":{"code":422,"reason":…,"description":…}}`, the real reason only in
+Vaultwarden's log: `docker logs vaultwarden` on CT107, "missing field
+`encryptedFor`"); another user's id is 422 "Invalid user cipher". Org items go
+to `POST /api/ciphers/create` as `{cipher, collectionIds}`, encrypted with the
+organisation key. Errors from the vault are reported in its own words
+(message, validation errors, the parser's reason), never the request.
+
 ### The writer is a separate login in a separate file
 
 casa makes two `Vault` instances: the **reader** (`secrets/vault.json`,

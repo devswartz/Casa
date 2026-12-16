@@ -213,6 +213,40 @@ export function camel(v: unknown): unknown {
   return v;
 }
 
+/**
+ * A readable reason from a vault error body, never "[object Object]". Shapes seen:
+ * Bitwarden/Vaultwarden {message, errorModel:{message}, validationErrors:{field:[msg]}}
+ * (with error / error_description often ""), OAuth {error, error_description}, and
+ * Rocket's catcher {error:{code, reason, description}} (a request it could not parse;
+ * Vaultwarden then logs the field). Only the vault's own words are used: the request
+ * (which carries encrypted values) is never echoed. `text` is the raw reply when it
+ * was not JSON. At most 300 characters.
+ */
+export function upstreamMessage(b: Record<string, unknown> | null, text = ''): string {
+  const str = (v: unknown): string => (typeof v === 'string' ? v.trim() : typeof v === 'number' ? String(v) : '');
+  const parts: string[] = [];
+  const add = (v: unknown) => { const t = str(v); if (t && !parts.includes(t)) parts.push(t); };
+  if (b && typeof b === 'object') {
+    add(b.error_description);
+    add(b.message);
+    const em = b.errorModel as Record<string, unknown> | undefined;
+    if (em && typeof em === 'object') add(em.message);
+    const ve = b.validationErrors as Record<string, unknown> | undefined;
+    if (ve && typeof ve === 'object') {
+      for (const [k, v] of Object.entries(ve)) {
+        for (const m of Array.isArray(v) ? v : [v]) { const t = str(m); if (t) add(k ? `${k}: ${t}` : t); }
+      }
+    }
+    if (b.error && typeof b.error === 'object') {
+      const e = b.error as Record<string, unknown>;
+      const head = [str(e.code), str(e.reason)].filter(Boolean).join(' ');
+      add([head, str(e.description)].filter(Boolean).join(': '));
+    } else add(b.error);
+  } else add(text.slice(0, 120));
+  const out = parts.join('; ');
+  return out.length > 300 ? `${out.slice(0, 297)}...` : out;
+}
+
 export const TYPE_NAMES: Record<number, string> = { 1: 'login', 2: 'note', 3: 'card', 4: 'identity', 5: 'ssh_key' };
 
 /** A raw cipher from /api/sync (camelCased). Only the fields this file reads. */
@@ -282,6 +316,8 @@ interface Unlocked {
   token: string; tokenExpires: number;
   syncedAt: number; items: Map<string, Indexed>;
   folders: Map<string, string>; collections: VaultCollection[];
+  /** The login's own user id (sync profile.id): Vaultwarden >= 1.34 wants it as `encryptedFor` on every cipher write. */
+  userId: string;
 }
 
 /** What add/set may write. Absent = unchanged (set) / empty (add). Values are plain text; they are encrypted here. */
@@ -358,7 +394,7 @@ export class Vault {
     if (!r.ok) {
       // Bitwarden's error shapes: {error, error_description}, {message}, {ErrorModel:{Message}}. Never echo the request.
       const b = camel(body) as Record<string, unknown> | null;
-      const msg = String(b?.error_description ?? b?.message ?? (b?.errorModel as { message?: string } | undefined)?.message ?? b?.error ?? text.slice(0, 120) ?? '').slice(0, 200);
+      const msg = upstreamMessage(b, body === null ? text : '');
       if (what === 'login' && (b?.twoFactorProviders || b?.twoFactorProviders2)) {
         throw new VaultError(502, 'two_factor', 'the vault asks for two-step login; give the server an API key (client_id/client_secret, docs/vault.md) instead of the password grant');
       }
@@ -401,7 +437,7 @@ export class Vault {
 
   /** Build the unlocked state from a sync reply: keys, then the index. */
   private build(cfg: VaultConfig, mk: Buffer, token: string, tokenExpires: number, data: Record<string, unknown>, prev: Unlocked | null): Unlocked {
-    const profile = (data.profile ?? {}) as { key?: string; privateKey?: string; organizations?: { id: string; key?: string }[] };
+    const profile = (data.profile ?? {}) as { id?: string; key?: string; privateKey?: string; organizations?: { id: string; key?: string }[] };
     let userKey = prev?.userKey ?? null;
     if (!userKey) {
       if (!profile.key) throw new VaultError(502, 'vault_error', 'the vault sent no account key');
@@ -451,7 +487,7 @@ export class Vault {
       try { name = k && c.name ? decryptSym(c.name, k).toString('utf8') : ''; } catch { /* unreadable name: id only */ }
       collections.push({ id: c.id, organizationId: c.organizationId, name, readOnly: !!c.readOnly });
     }
-    return { cfg, mk, userKey, orgKeys, token, tokenExpires, syncedAt: this.now(), items, folders, collections };
+    return { cfg, mk, userKey, orgKeys, token, tokenExpires, syncedAt: this.now(), items, folders, collections, userId: typeof profile.id === 'string' ? profile.id : '' };
   }
 
   /** Unlocked and fresh (synced within syncMaxAgeMs), or a VaultError with the reason. */
@@ -603,6 +639,17 @@ export class Vault {
     }
   }
 
+  /**
+   * The user id a written cipher is "encrypted for". Vaultwarden (>= 1.34, web
+   * 2025.6) refuses a cipher without it (422 "missing field encryptedFor") and
+   * one naming another user ("Invalid user cipher"); Bitwarden clients send the
+   * active user's id for org items too.
+   */
+  private encryptedFor(s: Unlocked): string {
+    if (!s.userId) throw new VaultError(502, 'vault_error', 'the vault\'s sync sent no profile id, which a write must name (encryptedFor)');
+    return s.userId;
+  }
+
   /** Where a new item goes: the configured collection, the one editable collection, or "personal". Otherwise an error listing the choices. */
   private target(s: Unlocked): { organizationId: string | null; collectionId: string | null; key: SymKey; where: string } {
     const want = s.cfg.collection_id;
@@ -657,7 +704,7 @@ export class Vault {
     const e = (v: string | undefined) => (v ? encryptSym(v, t.key) : null);
     const folderId = w.folder?.trim() ? await this.folderId(s, w.folder) : null;
     const cipher = {
-      type: 1, organizationId: t.organizationId, folderId, name: e(name), notes: e(w.notes), favorite: false, reprompt: 0,
+      type: 1, organizationId: t.organizationId, folderId, encryptedFor: this.encryptedFor(s), name: e(name), notes: e(w.notes), favorite: false, reprompt: 0,
       login: { username: e(w.username), password: e(w.password), totp: null, uris: w.uri ? [{ uri: e(w.uri), match: null }] : [], passwordRevisionDate: null },
       fields: [{ type: 0, name: e(MARKER_FIELD), value: e(marker), linkedId: null }],
     };
@@ -707,7 +754,7 @@ export class Vault {
     if (w.folder !== undefined) { folderId = w.folder.trim() ? await this.folderId(s, w.folder) : null; changed.push('folder'); }
     if (!changed.length) throw new VaultError(400, 'invalid', 'nothing to change: give at least one of name, username, password, uri, notes, folder');
     const body = {
-      type: c.type, organizationId: c.organizationId ?? null, folderId, name, notes, favorite: c.favorite ?? false, reprompt: c.reprompt ?? 0,
+      type: c.type, organizationId: c.organizationId ?? null, folderId, encryptedFor: this.encryptedFor(s), name, notes, favorite: c.favorite ?? false, reprompt: c.reprompt ?? 0,
       key: c.key ?? null, login, fields: c.fields ?? [], passwordHistory: history, lastKnownRevisionDate: c.revisionDate ?? null,
     };
     await this.write(s, 'PUT', `/api/ciphers/${encodeURIComponent(i.hit.id)}`, body, 'update');
