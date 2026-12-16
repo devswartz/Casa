@@ -220,3 +220,36 @@
 @media (min-width:700px){
   #view-kitchen .kgrid{grid-template-columns:repeat(3,1fr)}
 }
+/* Catalogue: per-store tabs, prices per unit, "check these", Alexa mirror. */
+#view-kitchen .kchip small{opacity:.75;font-size:12px;margin-left:3px}
+#view-kitchen .ktotal{margin:0 6px;font-size:14px;color:var(--ink-2)}
+#view-kitchen .ktotal b{color:var(--k-acc)}
+#view-kitchen .kitem-t .kprice{color:var(--ink-2);font-size:12.5px}
+#view-kitchen .ktag.ask{background:hsl(28 90% 62% / .22);color:var(--k-acc)}
+#view-kitchen .kbtn.sm{min-height:38px;padding:0 13px;font-size:13.5px}
+#view-kitchen .kbtn small{opacity:.7;font-weight:500}
+#view-kitchen .kwarn{display:block;color:var(--warn);font-size:12.5px;margin-top:3px}
+#view-kitchen .empty.sm{margin:8px 2px;font-size:13.5px}
+#view-kitchen .kitem-more{padding:0 4px 12px 50px;border-bottom:.75px solid rgba(255,255,255,.07)}
+#view-kitchen .koffers,#view-kitchen .khist,#view-kitchen .kmatch ul,#view-kitchen .kstores ul{list-style:none;margin:8px 0 0;padding:0}
+#view-kitchen .koffers li{display:flex;align-items:center;gap:8px;min-height:44px;border-bottom:.75px solid rgba(255,255,255,.06)}
+#view-kitchen .koffers li>span:first-child{flex:1;min-width:0;font-size:14px}
+#view-kitchen .koffers small{display:block;color:var(--mute);font-size:12px}
+#view-kitchen .koffers li.on .kup{color:var(--k-acc)}
+#view-kitchen .kup{flex:none;font-weight:650;font-size:13.5px}
+#view-kitchen .kprice-add{margin-top:10px;align-items:flex-end;flex-wrap:wrap}
+#view-kitchen .khist li{font-size:13px;padding:3px 0;color:var(--ink-2)}
+#view-kitchen .khist small{color:var(--mute);margin-right:4px}
+#view-kitchen .kmatch h4{margin:0}
+#view-kitchen .kmatch li{padding:10px 0;border-bottom:.75px solid rgba(255,255,255,.07)}
+#view-kitchen .kmatch li:last-child{border-bottom:0}
+#view-kitchen .kmatch p{margin:0 0 8px;font-size:14.5px}
+#view-kitchen .kmatch p small{display:block;color:var(--mute);font-size:12.5px;margin-top:2px}
+#view-kitchen .kmatch .krow{flex-wrap:wrap;gap:6px}
+#view-kitchen .kstores li{display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:44px}
+#view-kitchen .kstores small{color:var(--mute);font-size:12.5px}
+#view-kitchen .kstores form{margin-top:10px;flex-wrap:wrap;align-items:flex-end}
+#view-kitchen .kmirror .krow{align-items:center;gap:8px}
+#view-kitchen .kmirror .grow{flex:1;min-width:0}
+#view-kitchen .kmirror small{display:block;color:var(--mute);font-size:12.5px}
+#view-kitchen .kmirror small.kwarn{color:var(--warn)}
