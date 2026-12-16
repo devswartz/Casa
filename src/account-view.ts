@@ -23,7 +23,7 @@ export interface Reading { windows: Record<string, Win>; at: number }
 export interface RunnerLike {
   id: string; machine: string | null; online: boolean;
   fault: { code: string; detail: string } | null;
-  features?: string[]; worker_account?: string; routing?: Routing | null;
+  features?: string[]; worker_account?: string; routing?: Routing | null; forecast?: { warn: boolean; text: string | null } | null;
   accounts: { name: string; token: string | null; token_state?: 'ok' | 'missing' | 'bad' | null; checked: boolean | null; fault: { code: string; detail: string; at: number } | null; usage: Reading | null }[];
 }
 

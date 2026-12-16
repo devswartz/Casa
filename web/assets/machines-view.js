@@ -5,10 +5,10 @@
  * casa's build with an Update button (runner/src/update.mjs), and a fault only
  * when there is one. Pure functions from the overview to HTML.
  */
-import { esc } from './parts.js?v=89';
-import { paceWords } from './usage-view.js?v=89';
-import { accountLabel, ago, asleep, lastError, machineName, multiAccount, runnerState, wakeButtonHtml, wakeNote, wakeResultHtml, workerAccountHtml } from './claude-view.js?v=89';
-import { resumeClock } from './team-view.js?v=89';
+import { esc } from './parts.js?v=90';
+import { paceWords } from './usage-view.js?v=90';
+import { accountLabel, ago, asleep, lastError, machineName, multiAccount, runnerState, wakeButtonHtml, wakeNote, wakeResultHtml, workerAccountHtml } from './claude-view.js?v=90';
+import { resumeClock } from './team-view.js?v=90';
 
 const STATE = { on: 'Online', off: 'Offline', bad: 'Needs a look', asleep: 'Asleep' };
 const MAX_PROJECTS = 8;
@@ -297,7 +297,7 @@ export function machineCardHtml(r, ov, ext = {}, now = Date.now(), ui = {}) {
     ${wakeResultHtml(r, now)}${wakeNote(r)}
     <dl>
       <dt>${accts.length > 1 ? 'Accounts' : 'Account'}</dt><dd>${accts.map((a) => `${esc(accountLabel(a.name))}${a.token_state === 'missing' ? ' <s>no token on this PC</s>' : ''}`).join(' · ')}</dd>
-      ${multiAccount(r) ? `<dt>New sessions</dt><dd>${workerAccountHtml(r)}<p>${esc(routingWords(r))}</p>${demandWords(r) ? `<p class="mdemand">${esc(demandWords(r))}</p>` : ''}</dd>` : ''}
+      ${multiAccount(r) ? `<dt>New sessions</dt><dd>${workerAccountHtml(r)}<p>${esc(routingWords(r))}</p>${demandWords(r) ? `<p class="mdemand">${esc(demandWords(r))}</p>` : ''}${r.forecast?.warn && r.forecast.text ? `<p class="mdemand mforecast">Usage forecast: ${esc(r.forecast.text)}</p>` : ''}</dd>` : ''}
       ${projs.length ? `<dt>Projects</dt><dd class="mchips">${shown.map((n) => `<span>${esc(n)}${capOf(r, n, now) != null ? ` <s>· ${esc(capOf(r, n, now))}</s>` : ''}</span>`).join('')}${projs.length > shown.length ? `<span class="more">+${projs.length - shown.length}</span>` : ''}</dd>` : ''}
       ${loadHtml(r, now)}
       ${diskHtml(r, now)}

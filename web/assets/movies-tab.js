@@ -17,10 +17,10 @@ import {
   backBar, discoverCard, emptyHtml, episodeRow, errorHtml, gridHtml, itemHtml, kindChips,
   filterByTitle, libraryHeadHtml, libraryHomeHtml, loadingHtml, moreHtml, normError, requestBody, requestsHtml,
   nextEpisodeHtml, resumable, seasonsHtml, titleHtml, topBar, tvInlineHtml, tvMiniHtml, tvPlayBody, tvSheetHtml,
-} from './movies-view.js?v=89';
-import { openPlayer } from './movies-player.js?v=89';
-import { wireArt } from './media-view.js?v=89';
-import { wirePhotos } from './photo-viewer.js?v=89';
+} from './movies-view.js?v=90';
+import { openPlayer } from './movies-player.js?v=90';
+import { wireArt } from './media-view.js?v=90';
+import { wirePhotos } from './photo-viewer.js?v=90';
 
 const PAGE = 60;
 const P = '/api/v1/movies';

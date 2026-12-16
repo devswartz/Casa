@@ -49,6 +49,7 @@ import { UsageService, UsageStore } from './usage.js';
 import { Handoffs, type HandoffTimeouts } from './handoff.js';
 import { agentJobsDone, deletedIds, migrateArchive, setArchived, treeOf, withHiddenProjects } from './claude-archive.js';
 import { migrateGroups, projectLeads, topLeadOf } from './claude-groups.js';
+import { forecastOf, forecastPush, type Forecast } from './claude-forecast.js';
 import { accountsView, routingOf, ACCOUNT_STALE_MS, type Routing } from './account-view.js';
 import { needsView } from './claude-needs.js';
 import { codeStatus, type BuildInfo, type RunnerCode } from './build-info.js';
@@ -322,6 +323,8 @@ export class ClaudeStore {
       );
       CREATE INDEX IF NOT EXISTS claude_queue_state ON claude_queue (state, runner, id);
       -- Per-project team defaults Devon edits on the page.
+      -- Small facts casa must remember across restarts (the last forecast alert pushed, per runner).
+      CREATE TABLE IF NOT EXISTS claude_notes (k TEXT PRIMARY KEY, v TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS claude_projects (
         runner TEXT NOT NULL, project TEXT NOT NULL, manager_default INTEGER NOT NULL DEFAULT 0,
         ask_deploy INTEGER NOT NULL DEFAULT 0, models TEXT, updated_at INTEGER, updated_by TEXT,
@@ -384,6 +387,9 @@ export class ClaudeStore {
       repo: r?.repo_url ? { url: String(r.repo_url), branch: r.repo_branch ?? null, seen_at: r.repo_seen_at ?? null } : null,
     };
   }
+
+  note(k: string): string | null { return (this.db.prepare('SELECT v FROM claude_notes WHERE k = ?').get(k) as { v: string } | undefined)?.v ?? null; }
+  setNote(k: string, v: string): void { this.db.prepare('INSERT INTO claude_notes (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v').run(k, v); }
 
   /** Records where a project's code lives. Never touches its other settings. */
   setProjectRepo(runner: string, project: string, repo: { url: string; branch: string | null }): void {
@@ -760,6 +766,8 @@ export interface AccountsSummary {
   mode: string;
   /** The router's view (balanced policy): demand level, pace per account. Absent from an older runner. */
   routing?: Routing | null;
+  /** The runner's capacity forecast (claude-forecast.ts); absent from an older runner or with under 2 accounts. */
+  forecast?: Forecast | null;
   accounts: { name: string; token: string; token_state: TokenState; usage: Usage | null; checked: boolean; fault: { code: string; detail: string; at: number } | null }[];
 }
 
@@ -1388,6 +1396,7 @@ export class ClaudeHub {
         conn.hello.accounts = a.summary;
         const last = this.lastHello.get(conn.entry.id);
         if (last) last.accounts = a.summary;
+        void this.forecastPush(conn.entry.id, a.summary.forecast);
         return this.broadcastOverview();
       }
       case 'projects': {
@@ -1547,6 +1556,7 @@ export class ClaudeHub {
       summary: {
         mode: a.mode === 'auto' || names.includes(a.mode) ? String(a.mode) : 'auto',
         routing: routingOf(a.routing, names),
+        forecast: forecastOf(a.forecast),
         accounts: a.accounts.map((x: any) => ({
           name: String(x.name), token: String(x.token ?? '').slice(0, 200), token_state: tokenStateOf(x) ?? 'bad', usage: u(x.usage), checked: !!x.checked,
           fault: x.fault ? { code: String(x.fault.code).slice(0, 40), detail: String(x.fault.detail).slice(0, 300), at: Number(x.fault.at) || 0 } : null,
@@ -1668,7 +1678,7 @@ export class ClaudeHub {
       conn.ws.close(4003, 'rejected');
       return;
     }
-    if (acc?.ok) h.accounts = acc.summary;
+    if (acc?.ok) { h.accounts = acc.summary; void this.forecastPush(conn.entry.id, acc.summary.forecast); }
     conn.hello = h;
     this.lastHello.set(conn.entry.id, { ...h, seen: Date.now() });
     // `usage` (legacy) is the hello account's reading; every account's rides the summary: a casa restart shows them at once.
@@ -2454,6 +2464,7 @@ export class ClaudeHub {
         worker_account: h?.accounts?.mode ?? 'auto',
         // The router's demand level and pace words, only while it is online (an offline runner's would be stale).
         routing: c?.hello ? (h?.accounts?.routing ?? null) : null,
+        forecast: c?.hello ? (h?.accounts?.forecast ?? null) : null,
         accounts: en.accounts.map((name) => {
           const s = h?.accounts?.accounts.find((x) => x.name === name);
           return { name, token: s?.token ?? null, token_state: tokenStateOf(s), checked: s?.checked ?? null, fault: s?.fault ?? null, usage: this.usage.get(name) ?? s?.usage ?? null };
@@ -2549,6 +2560,31 @@ export class ClaudeHub {
   watching(sid: string): boolean {
     for (const p of this.phones) if (p.focus === sid && p.visible && p.ws.readyState === 1) return true;
     return false;
+  }
+
+  /**
+   * A NEW `forecast.alert.id` from a runner is one push to Devon's phone. The id is remembered
+   * (claude_notes) before sending, so a restart or a repeated frame never re-fires; a failed send
+   * stays visible in the log and `pushStats` (never silently retried: the runner re-alerts in 12 h).
+   */
+  async forecastPush(runner: string, f: Forecast | null | undefined): Promise<void> {
+    const id = f?.alert?.id;
+    if (!f || !id) return;
+    const key = `forecast_alert:${runner}`;
+    if (this.store.note(key) === id) return;
+    this.store.setNote(key, id);
+    const push = this.deps.push;
+    if (!push?.configured()) { this.deps.log(`claude: forecast alert ${id} from ${runner} not pushed: APNs is not configured`); return; }
+    const m = forecastPush(f, Date.now());
+    const to = process.env.CASA_CLAUDE_FORECAST_PUSH_TO?.trim() || 'devon';
+    try {
+      const r = await push.sendToUser(to, { aps: { alert: m, sound: 'default', 'thread-id': 'claude-forecast' }, casa_url: 'casa://claude' });
+      this.pushStats.sent += r.sent; this.pushStats.failed += r.failed; this.pushStats.pruned += r.pruned;
+      if (r.failed) { this.pushStats.last_error = r.errors[0] ?? 'forecast push failed'; this.deps.log(`claude: forecast push for ${runner} failed: ${this.pushStats.last_error}`); }
+    } catch (err) {
+      this.pushStats.failed += 1; this.pushStats.last_error = (err as Error).message.slice(0, 160);
+      this.deps.log(`claude: forecast push for ${runner} failed: ${this.pushStats.last_error}`);
+    }
   }
 
   /** One push to each of the owner's devices; a dead token is pruned, any other failure stays visible. */
