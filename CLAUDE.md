@@ -79,14 +79,7 @@ New projects need no restart: the Claude page's Projects → New project, or
 `POST /api/v1/claude/runners/<runner>/projects {"name","path"}` (runner
 README "Adding a project live"). Never hand-edit a runner's config.jsonc for it. Agent API calls carry
 `{"from":"agent","as":"<name>"}`. Account policy: there is NO default account
-on any PC; every new session (phone, manager, worker) is picked by
-**use it or lose it** (2026-12-09): among accounts under the hard gates (5h <
-92 %, week < 97 %, +1.5 % per session started in the last 5 min), the one whose
-unused week must be burned fastest before ITS OWN reset wins (pressure =
-unused / week left); work's pressure counts 1.5x while its 5h is under 30 %
-(soft fill preference), but NEVER while another account resets within 24 h
-with more than 2 % unused (2026-12-10: a soon-to-reset allowance is never wasted; work is
-conserved). Within 12 h of its own reset an account's week ceiling is 99.5 %. Stale accounts probed first; unknown only when nothing
+on any PC; every new session is picked by urgency to a target (2026-12-16): among accounts under the hard gates (5h < 92 %, week < 97 %, 99.5 % within 12 h of reset, +1.5 % per session started in the last 5 min), a 5h-limited account about to reach its 5h cap within 3 h goes last while another has room (spread, never block); then an account resetting within 24 h with more than 2 % unused, then a 5h account behind pace; then the highest urgency = unused x burn hours (work 90, stavro 120, personal 24) / hours to a target 24 h before its real reset. Weekly allowances are measured from usage (accounts.allowances; default work 1, stavro 2, personal 2). A capacity forecast (accounts.forecast, alert at most every 12 h, pushes Devon) warns days ahead when demand outruns allowance; the Claude page has a combined pace card. Simulator: runner/scripts/account-sim.mjs. Stale accounts probed first; unknown only when nothing
 known has room (least recently used, then alphabetical); both over -> refused
 with reasons. Env `CASA_ACCOUNT_*` on the runner tunes it. Managers' own
 sessions stay sticky. An account with no token on a PC is simply unavailable there. `/runners/<r>/worker-account {"mode":"auto"}` (or an
